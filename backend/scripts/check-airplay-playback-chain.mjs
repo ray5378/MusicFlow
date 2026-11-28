@@ -579,8 +579,9 @@ console.log("===== R18 流转接续:起播即落位 + 建会话硬预算(HiVi �
   );
   check(
     "UniversalPlayer 透传 startMs(其余协议忽略即为零变化)",
-    // D6/P1 起签名追加 bridge/opts;落点仍必须是第 3 参并原样透传。
-    /playMedia\(\s*item: QueueItem,\s*baseUrl: string,\s*startMs\?: number/.test(uni)
+    // D6/P1 起签名追加 bridge/opts;5.3 起第 2 参放宽为 string | PlayContext,
+    // 落点仍必须是第 3 参并原样透传。
+    /playMedia\(\s*item: QueueItem,\s*baseUrl: string \| PlayContext,\s*startMs\?: number/.test(uni)
       && /this\.protocol\.playMedia\(item, baseUrl, startMs(?:,|\))/.test(uni),
     "UniversalPlayer 把落点参数吞掉了",
   );
@@ -811,7 +812,10 @@ console.log("===== R25 同设备双协议流转(AirPlay <-> DLNA):落点/互斥/
   );
   check(
     "DLNA playMedia 把 startMs 编进 timeOffset(起播即落位)",
-    /async playMedia\(item: QueueItem, baseUrl: string, startMs = 0[),]/.test(dlnaG)
+    // 5.3 起 DLNA playMedia 先经 normalizePlayContext 归一 v1/v2 两种入参,
+    // 但「startMs 必须编进 timeOffset」的不变量不变。
+    /async playMedia\(item: QueueItem, baseUrlArg: string \| PlayContext, startMsArg = 0[),]/.test(dlnaG)
+      && /normalizePlayContext\(baseUrlArg, startMsArg/.test(dlnaG)
       && /timeOffset: startSec/.test(dlnaG),
     "DLNA 忽略 startMs:流转/续播只能从 0 秒拉流",
   );

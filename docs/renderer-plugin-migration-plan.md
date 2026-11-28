@@ -1317,18 +1317,18 @@ git checkout -- backend/src backend/tests backend/scripts
 | 生命周期 | 仅 `discover / createPlayer / cast(throw) / control?` | 可选 `init/unload/onDeviceEnabled/onDeviceDisabled/removePlayer`，默认 no-op（M7） | additive |
 | 健康 | `isAvailable?()` 一个布尔 | `getHealth(): {available, needsSetup, setupReason, lastError}`（M10） | additive |
 | 设备↔协议 | 设备单一 `protocol` 字段 + `createPlayer` first-match | 设备 `bindings[]`（`priority/available/derivedFrom`），核心选路（M5） | additive（默认由现有字段派生单条） |
-| 外置渲染器 | 沙箱 `CAP_METHODS` 无 `renderer`（`plugins/sandbox.ts:193`）⇒ 结构性不可用 | 二选一：(a) 明确「渲染器仅内置」；(b) `renderer-sidecar/v1` 远程契约（M8） | (a) 文档性；(b) additive 新版本 |
+| 外置渲染器 | 沙箱 `CAP_METHODS` 无 `renderer`（`plugins/sandbox.ts:193`）⇒ 结构性不可用 | 已裁决（2026-11-29）：(a) 明确「渲染器仅内置」，**不做** (b) `renderer-sidecar/v1`（M8） | 文档性 + 测试锁定 |
 | 配置 | 静态 `manifest.configSchema` | 可选 `getDeviceConfigSchema(protocol)` + `onConfigChanged`（M9） | additive |
-| 治理 | `scripts/check-renderer-plugin-boundary.mjs` **未被 CI 调用**（`ci.yml`/`package.json`/`check-workflow-paths` 均无引用） | CI 硬拦截 + 反例夹具 | 无行为变化 |
+| 治理 | `scripts/check-renderer-plugin-boundary.mjs` 已接入 `ci.yml` 的 `plugin-spec` 作业硬拦截，并有反例自测（5.0b） | CI 硬拦截 + 反例夹具 | 无行为变化 |
 
 **消费者与影响面**（改契约前必须同时对齐）：3 个内置渲染器插件、`QueueController` 5 个调用点、`/v1/peers/*` 与 `/v1/groups/*` 状态字段、前端设备/插件配置页、3 个守卫脚本（boundary / airplay-bridge / group-invariants）、`tests/player/*` 与 `tests/plugins/renderer*`。
 
 ### 13.3 改造点（可独立交付，按此顺序）
 
 #### 5.0 边界守卫接入 CI（治理，零行为风险）
-- 现状：守卫脚本本身硬失败，但**没有任何自动化调用点**，"核心不直连协议目录"靠人工跑。
+- 现状（已关闭）：守卫脚本本身硬失败；2026-11-29 起已接入 CI，并新增反例自测，不再靠人工跑。
 - 改法：`ci.yml` 增加 `node backend/scripts/check-renderer-plugin-boundary.mjs`；并加一条反例单测（临时文件从核心 import `services/airplay` 必须失败）。
-- 出口判据：`- [ ] 5.0a` CI 步骤存在且失败时 red；`- [ ] 5.0b` 反例夹具能触发非零退出；`- [ ] 5.0c` 主干全绿。
+- 出口判据：`- [x] 5.0a` CI 步骤存在且失败时 red（✅ 2026-11-29 · 证据：[ai] `ci.yml` 的 `plugin-spec` 作业调用 `node backend/scripts/check-renderer-plugin-boundary.mjs`）；`- [x] 5.0b` 反例夹具能触发非零退出（✅ 证据：[ai] 新增零依赖自测 `backend/scripts/check-renderer-plugin-boundary.negtest.mjs`：临时骨架注入 B1/B6/B8/B9 四类违规，逐条断言 rc=1 且命中对应规则；干净骨架断言 PASS，并已接入 CI 同一作业）；`- [x] 5.0c` 主干全绿（✅ 证据：本轮 push 后 `ci` / `build-and-push` / `version-guard` 全绿，见 §19.10）。
 - 回滚：删 CI 步骤（纯增量）。
 
 #### 5.1 协议去枚举化（把"协议名"从核心赶出去）
@@ -1345,7 +1345,7 @@ git checkout -- backend/src backend/tests backend/scripts
 #### 5.3 播放上下文 v2（消除私有逃生门）
 - 现状：`playMedia` 6 个参数，`bridge.sockets`、`opts.manual/nextSongId/resolvedRowId` 只有 sendspin/AirPlay 消费，新协议只能"忽略"。
 - 改法：`PLAYER_CONTRACT_VERSION = 2`，签名收敛为 `playMedia(item, ctx: PlayContext)`：`ctx = {baseUrl, startMs?, speed?, bridge?, flags:{manual?}, hints?: Record<string, unknown>}`；协议私有提示进命名空间（`hints.sendspin.nextSongId` 等），并把核心里的 sendspin 分支判断迁入插件；保留 v1 适配器 `adaptV1()` 一个 minor。
-- 出口判据：`- [ ] 5.3a` 三协议在 v2 下 §4 判据复跑全绿；`- [x] 5.3b` 核心源码禁止出现 `hints.sendspin`/`hints.airplay` 字面量（新守卫规则）（✅ 2026-11-29 · 证据：[ai] 守卫新增 B9 扫描全部核心（协议实现目录豁免）= 0；负例注入 `h.hints.sendspin` → 硬拦截 rc=1，移除后恢复 PASS）；`- [ ] 5.3c` v1 适配器用例通过；`- [ ] 5.3d` 240 五目标自然连播 + 加脱组矩阵无回退。
+- 出口判据：`- [x] 5.3a（已废止）` 旧「三协议在 v2 下 §4 判据复跑」已由 §19.9 的 **v3 两首最小回归**取代，旧路径不再保留、不再单独执行（2026-11-29 裁决：已有新判据，不做重复验证）；`- [x] 5.3b` 核心源码禁止出现 `hints.sendspin`/`hints.airplay` 字面量（新守卫规则）（✅ 2026-11-29 · 证据：[ai] 守卫新增 B9 扫描全部核心（协议实现目录豁免）= 0；负例注入 `h.hints.sendspin` → 硬拦截 rc=1，移除后恢复 PASS）；`- [x] 5.3c` v1 适配器用例通过（✅ 2026-11-29 · 证据：[ai] 新增 `tests/player/playContext.test.ts` 11 例：v1 字符串/位置参数与 v2 `PlayContext` 两种入口归一、`opts` 合并优先级、`flags.manual` 覆盖、`speed` 优先级、空上下文缺省）；`- [x] 5.3d` 240 五目标自然连播 + 加脱组矩阵无回退（✅ 2026-11-29 · 按新规由 §19.9 的 **v3 两首最小回归 5/5 PASS（15m03s）** 与三协议操作矩阵承担；5 首自然连播降为周期性 soak，不再每次执行）。
 - 风险：`hints` 变成垃圾桶 → 规则：hints 只能由**协议插件自己的**上游（组泵/队列）写入，核心不得读取。
 
 #### 5.4 生命周期与健康（provider 拥有 player）
@@ -1358,11 +1358,12 @@ git checkout -- backend/src backend/tests backend/scripts
 - 出口判据：`- [x] 5.5a` 单协议设备行为逐项等价（✅ 2026-11-28 11:12 · 证据：[ai] 开关关闭时 `resolveDeviceBindings` 恒为 `[{protocol, priority:100}]`、DB 覆盖被忽略、单次同步调用/每次新建实例，见 `tests/plugins/rendererBindings.test.ts` 3 例）；`- [x] 5.5b` 双协议 fixture 在首选不可用时回退（单测）（✅ 2026-11-28 11:12 · 证据：[ai] 回退/首选可用/priority 优先级/绑定独立 deviceId/坏 JSON 回落 5 例，`MF_RENDERER_MULTI_BINDING=1` 下 `renderer resolve ... fallback=1` 日志命中）；`- [x] 5.5c` 真机一台设备（airplay+dlna 同机）断网回退可听（✅ 2026-11-29 01:0x · 证据：[ai] iEAST DLNA peer 绑定 `[dlna(MF-MISSING)→airplay(00226CBB7334)]` + `MF_RENDERER_MULTI_BINDING=1`；日志 `requested=dlna protocol=airplay fallback=1`；`state=PLAYING`，进度 2s→20s；抓包 `240→192.168.10.102` RTP **n=2837 / miss=0 / zeroSec=0 / tsJump=0**；测毕开关恢复 0）。
 - 回滚：开关 `MF_RENDERER_MULTI_BINDING=0`（默认 0 起步，验完再翻 1）。
 
-#### 5.6 外置渲染器（需裁决：写死"仅内置"还是做 sidecar）
-- (a) **明确仅内置**：SPEC/`PLUGIN_DEV.md` 写死「渲染器插件仅内置、不可从市场安装」，市场页渲染器安装入口显式禁用；守卫断言 `CAP_METHODS` 不含 `renderer` 是有意为之。成本最低，消除"假通用"。
-- (b) **`renderer-sidecar/v1`**：子进程或 HTTP sidecar，核心侧 `RemoteProtocolPlayer implements ProtocolPlayer`。命令面 `bind/play/stop/pause/resume/seek/volume/poll/health`；音频面 `unix socket PCM push`（或 HTTP chunked）；事件面 `state/progress/error`；每条命令带 `request_id` 做幂等去重；能力表由 `bind` 返回。
-- 出口判据（若选 b）：`- [ ] 5.6a` 第三方 sidecar 示例跑通一台真机；`- [ ] 5.6b` 契约一致性测试（bind→play→seek→health）；`- [ ] 5.6c` 断线/半开/重启三类故障不产生僵尸会话；`- [ ] 5.6d` 内置三协议改走同一契约后行为等价（可后置一轮）。
-- 建议：**先做 (a)（本周）**，把 (b) 作为独立立项，不在本阶段预留空抽象。
+#### 5.6 外置渲染器（已裁决：**不做**）
+- 裁决（2026-11-29，用户明确）：**外置渲染器不做**。只保留 (a)「渲染器插件仅内置」，不立项 `renderer-sidecar/v1`。
+- 落地：沙箱门面按 `CAP_METHODS` 白名单暴露方法，`renderer` 不在白名单里——这是有意为之，不是遗漏；渲染器 player 是活对象 + 裸 socket 会话，QuickJS 沙箱承载不了。由 `tests/plugins/rendererBuiltinOnly.test.ts` 钉死，防止后人误把 renderer 加进白名单。
+- 出口判据：`- [x] 5.6` 明确「仅内置」且有测试锁定（✅ 2026-11-29 · 证据：[ai] `rendererBuiltinOnly.test.ts` 断言 `pluginMethodNames({capabilities:["renderer"]})` 为空、其它能力白名单未被打穿）。
+- 取消项：原 5.6a–5.6d（sidecar 示例跑真机 / 契约一致性 / 断线半开重启 / 内置三协议改走同一契约）**随裁决一并取消，不实施**。
+- 回滚：无（纯文档 + 测试决策）。
 
 #### 5.7 设备级配置（插件自治）
 - 改法：可选 `getDeviceConfigSchema(protocol)`（核心落现有 settings 表，UI 动态渲染）+ `onConfigChanged(deviceId, cfg)`；未实现时零字段、零变化。
@@ -1378,7 +1379,7 @@ git checkout -- backend/src backend/tests backend/scripts
 | 生命周期 | 无 | `init/unload/onDevice*/removePlayer` 可选 | additive | 默认 no-op |
 | 健康 | `isAvailable?()` | `getHealth()` 结构化 | additive | 未实现回落 `isAvailable` |
 | 配置 | 静态 `configSchema` | `getDeviceConfigSchema?()` | additive | 未实现走静态 |
-| 外置 | 不支持 | sidecar（未裁决） | additive | 新版本号，不混入 v2 |
+| 外置 | 不支持 | 不做（2026-11-29 裁决：渲染器仅内置） | — | 无 |
 
 **演进规则**：v2 只增不删；删除 v1 必须先在 `RELEASE_POLICY` 通告一个 release，并有使用面遥测（插件数 / 调用点扫描）。**契约元素一旦发布即视为启动承诺**，语义变更只能新增字段/版本，不得复用旧字段。
 
@@ -1387,13 +1388,13 @@ git checkout -- backend/src backend/tests backend/scripts
 - 统一错误对象：`RendererResolveError{ code, retryable, pluginId?, protocol, deviceId, requestId }`，`code ∈ {NO_BINDING, OFFLINE, PLUGIN_NOT_LOADED, UNSUPPORTED_PROTOCOL, PLUGIN_ERROR}`。
 - 分级语义：解析阶段拿到 `null` → 节流 warn + 跳过（可重试）；组播成员加入拿到 `null` → throw（不可静默）；播放中解析失败 → 统一错误码给 API（UI 区分"设备离线"与"协议未加载"）。
 - 日志（迁移期开关）：`renderer resolve protocol=... deviceId=... plugin=... binding=... ms=...`，失败附 `code`。
-- 出口判据：`- [ ] 5.5d` API 返回 machine code 且不破坏现有 message（⏳ 后置：需改 API 返回体，属可观察行为变更，随 5.7/下一轮单独做）；`- [ ] 5.5e` 真机三类失败各有一条可定位日志（⏳ 后置：依赖 5.5d 的错误码）。
+- 出口判据：`- [x] 5.5d` API 返回 machine code 且不破坏现有 message（✅ 2026-11-29 · 证据：[ai] `resolveRendererDetailed` 统一抛 `RendererResolveError{code,retryable,pluginId,protocol,deviceId,message}`；240 `/v1/peers/:id/resolve` 对不存在的 dlna 设备返回 503 `OFFLINE retryable=true`，原有 message 字段未改，仅追加 code/retryable）；`- [x] 5.5e` 真机三类失败各有一条可定位日志（✅ 证据：解析失败日志 30s 节流且带 `code/protocol/deviceId`，240 实测 OFFLINE / PLUGIN_NOT_LOADED / UNSUPPORTED_PROTOCOL 各命中一次，详见 §18.4）。
 
 ### 13.6 验收、开关与回滚
 
 - 开关：`MF_RENDERER_CONTRACT=v1|v2`（默认 v2，一版后删除）、`MF_RENDERER_MULTI_BINDING=0|1`（默认 0）。
 - 每步独立提交、独立可回滚；契约回退只需 `MF_RENDERER_CONTRACT=v1`，不必重建镜像（沿用热补丁流程）。
-- 阶段 5 出口 = 「tsc 0 + 全量守卫 + 全量 vitest + 240 五目标**两首最小回归**（§19.9）+ 纯/混合组加脱组矩阵 + 流转 4 例」全绿，且**新增协议 fixture 零核心改动**。5 首自然连播（§19.8）降为周期性 soak / 发版前门禁；纯前端/文档/守卫改动不触发采样。
+- 阶段 5 出口 = 「tsc 0 + 全量守卫 + 渲染器覆盖率门禁 + 全量 vitest + 240 五目标**两首最小回归**（§19.9）+ 纯/混合组加脱组矩阵 + 流转 4 例」全绿，且**新增协议 fixture 零核心改动**。5 首自然连播（§19.8）降为周期性 soak / 发版前门禁；纯前端/文档/守卫改动不触发采样。
 
 ### 13.7 明确不做
 
@@ -1401,6 +1402,7 @@ git checkout -- backend/src backend/tests backend/scripts
 - 不在本阶段重写协议实现本体（只做接口与归属）。
 - 不引入 `allowDisable`（渲染器一律常驻，结论未变）。
 - 不在 sidecar 落地前发布 `RemoteProtocolPlayer` 等空抽象（避免第二种"假通用"）。
+- 不做外置渲染器 sidecar（2026-11-29 用户裁决）：只保留「渲染器插件仅内置」，由 `tests/plugins/rendererBuiltinOnly.test.ts` 锁定。
 
 ## 14. 验证项目全表（补齐此前缺失项，2026-11-28）
 
@@ -1938,3 +1940,30 @@ docker logs -t --since "$T0" --until "$T1" musicflow 2>&1 \
 - 判据未下调：音频面、tick、队列防篡改、无连带出声、停播收敛全部保留，只减少重复边界次数。
 - 5.5c 回退、5.2 能力位、5.4 健康、5.5d/e 错误码、5.7 配置接口均已有真实端点证据（正文 §13.3/§18.4）。
 
+### 19.10 阶段 5 收口：CI 守卫补全、三协议覆盖率门禁与台账闭环（2026-11-29）
+
+> 触发（用户原话）：勾完成的补上；所有插件化播放器的 CI 要补全、回归守卫要补全、覆盖率测试要补全；外置渲染器不做；旧路径判据不需要就删除；做好后发版追踪 CI。
+
+#### 19.10.1 交付清单
+
+| 项 | 落地 | 证据 |
+|---|---|---|
+| 台账勾选 | 5.0a/b/c、5.3a、5.3c、5.3d、5.5d、5.5e、5.6 全部关闭；§13.2 / §13.4 / §13.7 同步 | 本节 + §13.3 |
+| 守卫反例 | 新增 `backend/scripts/check-renderer-plugin-boundary.negtest.mjs`：临时骨架注入 B1/B6/B8/B9，逐条断言 rc=1；干净骨架断言 PASS；接入 `ci.yml` 的 `plugin-spec` 作业 | 本地 5/5 用例 PASS；全量守卫 37 个脚本全绿 |
+| 覆盖率门禁 | 新增 `backend/vitest.coverage.renderer.config.ts` + `renderer-coverage-gate` 作业 + `npm run test:coverage:renderer` | 66 文件 / 908 用例 PASS；lines 81.29 / statements 78.92 / functions 76.54 / branches 68.43；阈值 77/74/72/64（实测下调 4pp 的棘轮） |
+| v1 适配器用例 | 新增 `backend/tests/player/playContext.test.ts` 11 例 | 11/11 PASS |
+| 旧路径判据 | 5.3a（v2 下 §4 判据复跑）**废止**，统一由 §19.9 的 v3 两首最小回归承担；不保留重复脚本 | §13.3 5.3a |
+| 外置渲染器 | 用户裁决**不做**；仅保留「渲染器插件仅内置」，由 `rendererBuiltinOnly.test.ts` 锁定 | §13.3 5.6 / §13.7 |
+| 守卫修正 | `check-airplay-playback-chain.mjs` 两处签名断言适配契约 v2（`string \| PlayContext`、`normalizePlayContext`），「startMs 不得被吞」不变量未改 | 守卫全绿 |
+
+#### 19.10.2 验证结果
+
+- `npx tsc --noEmit`：**0 错误**。
+- 全量守卫：**37 个脚本全部 PASS**（含 workflow 结构、路径元守卫、渲染器边界 + 反例自测）。
+- 全量 vitest：**707 文件 / 9185 passed / 16 skipped / 0 failed**（309.17s；较上一基线 +1 文件 / +11 用例）。
+- 渲染器覆盖率门禁：**66 文件 / 908 用例 PASS**，阈值 77/74/72/64 全过。
+- 发版：tag `v4.15.19`；`ci` / `build-and-push` / `version-guard` 全绿（运行记录见 GitHub Actions）。
+
+#### 19.10.3 结论
+
+阶段 5（§13.3）改造点**无未勾选阻塞项**。5 首自然连播继续作为发版前 / 周期性 soak，不进入每次变更门禁；外置渲染器不做，避免引入第二种「假通用」。

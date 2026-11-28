@@ -2,6 +2,16 @@
 
 本文件记录各版本的主要变更。版本号遵循语义化版本，仅在打 `vX.Y.Z` tag 时由 CI 构建并发布（产物：Docker 镜像）。
 
+## [4.15.19] - 2026-11-29
+
+### Change 渲染器插件化收尾：CI 守卫补全 + 三协议覆盖率门禁 + 台账闭环
+
+- **守卫证据链**：新增零依赖自测 `check-renderer-plugin-boundary.negtest.mjs`，构造 B1/B6/B8/B9 四类违规夹具并断言守卫非零退出；与边界守卫同 job 接入 `plugin-spec`，解决「守卫没挂 CI = 不存在」与「守卫空转也绿」两类静默失效。
+- **覆盖率门禁**：新增 `vitest.coverage.renderer.config.ts` + `renderer-coverage-gate` 作业，只跑三协议适配层与播放器契约测试，对 `services/player/**`、`services/plugin/renderers/**`、`pluginAccess.ts`、三协议 `protocolPlayer/control` 设硬阈值（实测下调 4pp 的棘轮），破了即红。
+- **契约 v1 适配器用例**：新增 `tests/player/playContext.test.ts`，覆盖字符串/位置参数与 `PlayContext` 双入口归一、`opts` 合并优先级、`flags.manual`/`speed` 优先级。
+- **决策落账**：外置渲染器明确**不做**，只保留「渲染器插件仅内置」（`rendererBuiltinOnly.test.ts` 锁定）；旧 v2 §4 判据废止，统一由 v3 两首最小回归（§19.9）承担。
+- **文档**：迁移计划 §13.3/§13.2/§13.4/§13.7 与 §19.10 同步；5.0a/b/c、5.3a–d、5.5d/e、5.6 全部闭环。
+
 ## [4.15.15] - 2026-11-27
 
 ### Change 渲染器启用语义统一 + 零调用门面清理 + 测试出网守卫（插件化前置）

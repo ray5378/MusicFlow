@@ -182,6 +182,9 @@ jobs:
       # 零依赖 node 脚本,从仓库根调用(脚本自行解析 ROOT)。
       - name: 校验渲染器插件化边界(核心不直连协议实现)
         run: node backend/scripts/check-renderer-plugin-boundary.mjs
+      # 5.0b:守卫自身的反例夹具——必须证明「注入违规会红」,否则守卫可能空转。
+      - name: 校验渲染器边界守卫能被反例触发(自测夹具)
+        run: node backend/scripts/check-renderer-plugin-boundary.negtest.mjs
 
   frontend-plugin-isolation:
     name: 前端插件隔离守卫(弹窗不得耦合核心功能)
@@ -527,6 +530,38 @@ jobs:
   # (先剥注释),不启动服务、不连设备,秒级完成。动态契约见 pumpRateHotSwitch.test.ts 与
   # pumpRateTrim.test.ts;本 job 守护的是它们的**前提**(提交点 min(B,D)、原子段无 await、
   # 投递闸三道、队列非阻塞、跨进程 setRate 回布尔、prefill 档位单向下传)。
+  # 渲染器插件化覆盖率门禁:三协议适配层 + 播放器契约核心。与 fetch/airplay 门禁同构,
+  # 独立配置只跑本链路测试并对测量面设硬阈值(棘轮:实测 -4pp),破了即红。
+  renderer-coverage-gate:
+    name: 渲染器插件化覆盖率门禁(三协议 + 播放器契约)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: backend/package-lock.json
+      - name: Install dependencies
+        run: bash .github/scripts/npm-ci-backend.sh
+      - name: 跑三协议 + 契约测试并校验覆盖率阈值(不足即失败)
+        shell: bash
+        env:
+          MUSICFLOW_GUARD_NO_CONSOLE_INTERCEPT: "1"
+        run: |
+          set -o pipefail
+          cd backend
+          npx vitest run --config vitest.coverage.renderer.config.ts 2>&1 | tee /tmp/renderer-coverage.log
+      - name: 上传失败日志
+        if: failure() || cancelled()
+        uses: actions/upload-artifact@v4
+        with:
+          name: renderer-coverage-log
+          path: /tmp/renderer-coverage.log
+          if-no-files-found: ignore
+          retention-days: 3
+
   speed-switch-guard:
     name: "倍速回归守卫(S1–S38:投递闸/裁环/原子段/不换代/旋钮/幂等)"
     runs-on: ubuntu-latest

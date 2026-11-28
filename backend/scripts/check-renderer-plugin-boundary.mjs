@@ -13,7 +13,10 @@ import { join, resolve, dirname, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { execSync } from "node:child_process";
 
-const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
+// MF_GUARD_ROOT 仅供反例夹具自测(negtest)指向临时骨架;生产与 CI 不设置时仍按脚本位置解析。
+const ROOT = process.env.MF_GUARD_ROOT
+  ? resolve(process.env.MF_GUARD_ROOT)
+  : resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 const SRC = join(ROOT, "backend/src");
 const BASELINE = process.env.MFB_BASELINE || "f8227576";
 
