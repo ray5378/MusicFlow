@@ -907,6 +907,60 @@ def main():
     c.check("每会话首投 seek 上限常量未被改软", psg.COLD_START_SEEK_MAX == 1,
             "got=%s" % psg.COLD_START_SEEK_MAX)
 
+    print("== 12. 多写入者 tick 分流（A_tick 只认桥 tick）==")
+    # 真实形态（v4.15.19 CI tag）：同一 AirPlay 设备同时存在 bridge tick（无 src）与
+    # sendspin-pump tick（src=sendspin-pump）。旧分析器按 dev 合并 ⇒
+    # gen 两股交错假报 interleaved；泵 tick 无 deltaUs ⇒ 纯 sendspin 假报 p50=0。
+    cap_path = os.path.join(HERE, "baseline_cap.py")
+    wd = tempfile.mkdtemp(prefix="mf-capsrc-")
+    rows = []
+    base = 10 * 3600
+    for i in range(20):
+        ts = base + i * 2
+        t = "%02d:%02d:%02d" % (ts // 3600, (ts % 3600) // 60, ts % 60)
+        rows.append({"type": "tick", "data": {
+            "ev": "tick", "dev": "DEV_BRIDGE",
+            "gen": "10000030" if i < 10 else "12000036",
+            "state": "live", "_t": t, "deltaUs": 2_000_000, "inQueueMs": 1000,
+            "queueMs": 1000, "driftUs": 0, "timingAgeMs": 10,
+            "realigned": 0, "late": 0, "silenceChunks": 0}})
+        rows.append({"type": "tick", "data": {
+            "ev": "tick", "src": "sendspin-pump", "dev": "DEV_BRIDGE",
+            "gen": str(1 + i // 10), "state": "live", "_t": t, "inQueueMs": 3000}})
+    rows.append({"type": "tick", "data": {
+        "ev": "tick", "src": "sendspin-direct", "dev": "DEV_DIRECT",
+        "gen": None, "state": "live", "_t": "10:00:40", "inQueueMs": 0}})
+    with open(os.path.join(wd, "base.jsonl"), "w", encoding="utf-8") as f:
+        for r in rows:
+            f.write(json.dumps(r, ensure_ascii=False) + "\n")
+    out_cap = os.path.join(wd, "cap.json")
+    p_cap = subprocess.run(
+        [sys.executable, cap_path, "--window", "60", "--out", out_cap],
+        capture_output=True, text=True, timeout=180,
+        env=dict(os.environ, MF_WATCH_DIR=wd))
+    c.check("分析器：混合来源样本可跑通", p_cap.returncode == 0,
+            "rc=%s stderr=%r" % (p_cap.returncode, p_cap.stderr[-300:]))
+    cap = {}
+    if os.path.exists(out_cap):
+        with open(out_cap, encoding="utf-8") as f:
+            cap = json.load(f)
+    at = cap.get("A_tick") or {}
+    c.check("分析器：泵/直连 tick 不进 A_tick（只剩桥设备）",
+            set(at) == {"DEV_BRIDGE"}, "keys=%s" % list(at))
+    dev = at.get("DEV_BRIDGE") or {}
+    stream = dev.get("stream") or {}
+    c.check("分析器：桥 tick 样本未被泵 tick 污染", dev.get("samplesTotal") == 20,
+            "samplesTotal=%s" % dev.get("samplesTotal"))
+    c.check("分析器：gen 只随换曲单调前进（不误报 interleaved）",
+            stream.get("gens") == 2 and stream.get("genFlips") == 1
+            and stream.get("interleaved") is False, "stream=%s" % stream)
+    c.check("分析器：deltaUs 取桥值而非缺失泵值（p50=2000000）",
+            (dev.get("deltaUs") or {}).get("p50") == 2_000_000,
+            "deltaUs=%s" % (dev.get("deltaUs") or {}))
+    c.check("分析器：非桥 tick 来源有计数留痕（可审计）",
+            (cap.get("meta") or {}).get("tickSources", {}).get("sendspin-pump") == 20,
+            "tickSources=%s" % (cap.get("meta") or {}).get("tickSources"))
+
     return c.summary()
 
 

@@ -44,7 +44,8 @@ SWITCH_WINDOW_MS = int(os.environ.get("MF_SWITCH_WINDOW_MS", "15000"))
 # 不足 20 帧；必须往后看几秒才谈得上「切完有声」。与 60s 切歌间隔不重叠。
 SWITCH_FRAME_TAIL_MS = int(os.environ.get("MF_SWITCH_FRAME_TAIL_MS", "5000"))
 
-tick_by_dev = defaultdict(list)      # dev -> [(sec, data)]
+tick_by_dev = defaultdict(list)      # dev -> [(sec, data)]（仅桥 tick）
+tick_sources = defaultdict(int)      # src -> 原始 tick 行数（含不进 A_tick 的写入者）
 ring_by_dev = defaultdict(list)      # dev -> [(sec, data)]
 prog = []                            # [(sec, state, pos, dur)]
 media = []                           # [{sec, group, devs, ss}]
@@ -150,8 +151,20 @@ def load(window_min, end_at=None, max_bytes=60 * 1024 * 1024):
                 s = keep(dd.get("_t"))
                 if s is None:
                     continue
-                tick_by_dev[dd.get("dev") or "?"].append((s, dd))
+                # 同一 dev 可能有多种写入者：AirPlay 桥 tick（无 src / airplay-bridge）
+                # 与 sendspin 泵/直连 tick（src=sendspin-pump / sendspin-direct）。
+                # A 层只认桥 tick：
+                #   - 泵 tick 的 gen 是另一套计数器，按 dev 合并会让 gen 两股交错，
+                #     假报 A_tick.stream.interleaved（v4.15.19 tag 实测 53 次翻转）；
+                #   - 泵/直连 tick 没有 deltaUs，合并会把 deltaUs.p50 拖成 0，
+                #     纯 sendspin 拓扑因此假红。
+                # 其余来源只计数留痕（meta.tickSources），不参与健康判据。
+                src = str(dd.get("src") or "airplay-bridge")
+                tick_sources[src] += 1
                 rows += 1
+                if src != "airplay-bridge":
+                    continue
+                tick_by_dev[dd.get("dev") or "?"].append((s, dd))
             elif '"type": "ring"' in line:
                 try:
                     d = json.loads(line)
@@ -572,6 +585,7 @@ def main():
             "windowMin": a.window,
             "windowEnd": a.end or "file-tail",
             "rowsParsed": rows,
+            "tickSources": dict(sorted(tick_sources.items())),
             "source": JSONL,
             "sampler": "base_sampler v3",
             "codeFingerprint": code_fingerprint(),

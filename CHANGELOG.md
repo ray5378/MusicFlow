@@ -2,6 +2,15 @@
 
 本文件记录各版本的主要变更。版本号遵循语义化版本，仅在打 `vX.Y.Z` tag 时由 CI 构建并发布（产物：Docker 镜像）。
 
+## [4.15.20] - 2026-11-29
+
+### Fix Playback Baseline 假红：同一设备多写入者 tick 未分流
+
+- 根因：阶段 5 新增 `sendspin-pump` / `sendspin-direct` tick 后，`baseline_cap.py` 仍按 `dev` 合并所有 tick。同一 AirPlay 设备同时有桥 tick（gen 单调）与泵 tick（另一套 gen），合并后 gen 两股交错 ⇒ 四个含 AirPlay 的拓扑假报 `A_tick.stream.interleaved`（genFlips=53）；泵/直连 tick 没有 `deltaUs` ⇒ ss-only 假报 `deltaUs.p50=0`。
+- 修复：A 层只收 `src` 为空或 `airplay-bridge` 的 tick；泵/直连来源仅计数进 `meta.tickSources` 留痕，不参与健康判据。
+- 回归：`selftest.py` 新增第 12 节（混合来源 fixture：泵 tick 不进 A_tick、gen 不误报交错、deltaUs 取桥值、来源计数可审计），141/141 断言通过。
+- 验证：用 v4.15.19 tag 的 5 份真实采样回放，五拓扑全部 `VERDICT PASS`（ap-only 47 项、mixed 50 项、ap1/ap2 各 27 项、ss-only 10 项）。
+
 ## [4.15.19] - 2026-11-29
 
 ### Change 渲染器插件化收尾：CI 守卫补全 + 三协议覆盖率门禁 + 台账闭环
