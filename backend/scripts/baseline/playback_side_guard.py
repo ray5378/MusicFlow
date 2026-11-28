@@ -125,9 +125,13 @@ def judge(lines, mode="short", max_gap_ms=SERVO_GAP_MAX_MS,
             if topo == "sendspin" and "no-bridge" in body:
                 continue
             bad_fill.append((ep, body))
-        # tick JSON 里是 "silenceChunks":3（带引号），日志文本里是 silenceChunks=3
-        if re.search(r'silenceChunks"?\s*[:=]\s*[1-9]', body):
-            silence.append((ep, body))
+        # tick JSON 里是 "silenceChunks":3（带引号），日志文本里是 silenceChunks=3。
+        # 只认桥 tick / 显式事件：sendspin-pump/direct 的 silenceChunks 是**另一套
+        # 累计计数器**（起播预卷就从 24 起），不是桥灌静音。混进来会让所有含
+        # AirPlay 的拓扑在 v4.15.20 假报 audibleGap（实测 295~586）。
+        if not re.search(r'"src"\s*:\s*"sendspin-(?:pump|direct)"', body):
+            if re.search(r'silenceChunks"?\s*[:=]\s*[1-9]', body):
+                silence.append((ep, body))
         # 两级 stall：非致命已降级为告警，只有 fatal / 断流重锚算回归。
         if re.search(r"stall.*fatal|fatal.*stall|断流重锚|link stall", body, re.I):
             fatal_stalls.append((ep, body))

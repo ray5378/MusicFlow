@@ -852,6 +852,16 @@ def main():
     c.check("非 covered 灌静音 + silenceChunks>0 必须 FAIL",
             "audibleGap.count" in ps_metrics(r_fill), str(ps_metrics(r_fill)))
 
+    # v4.15.20 真实形态：同一日志里 sendspin-pump tick 带着累计 silenceChunks=24，
+    # 它不是桥灌静音，不得判 audibleGap；桥 tick 的 silenceChunks>0 仍必须判红（上一条）。
+    pump_noise = ps_lines()
+    pump_noise.append(
+        '%s [sendspin] sendspin-pump {"ev":"tick","src":"sendspin-pump","dev":"D",'
+        '"gen":"1","silenceChunks":24}' % _iso(1_795_700_100.0))
+    r_pump = psg.judge(pump_noise)
+    c.check("泵 tick 的累计 silenceChunks 不得判 audibleGap",
+            "audibleGap.count" not in ps_metrics(r_pump), str(ps_metrics(r_pump)))
+
     r_pre = psg.judge(ps_lines(prefetch=True))
     c.check("预取链复活必须 FAIL（v4.15.11 已整链删除）",
             "prefetch.removed" in ps_metrics(r_pre), str(ps_metrics(r_pre)))

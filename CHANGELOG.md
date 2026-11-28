@@ -2,6 +2,15 @@
 
 本文件记录各版本的主要变更。版本号遵循语义化版本，仅在打 `vX.Y.Z` tag 时由 CI 构建并发布（产物：Docker 镜像）。
 
+## [4.15.21] - 2026-11-29
+
+### Fix Playback Baseline 侧判据假红：泵 tick 累计 silenceChunks 误判为灌静音
+
+- 根因：`sendspin-pump` tick 的 `silenceChunks` 是泵侧另一套累计计数器（起播预卷即从 24 起），`playback_side_guard.py` 把日志里任何 `silenceChunks>0` 都当桥灌静音，导致四个含 AirPlay 的拓扑假报 `audibleGap.count`（实测 295~586）。
+- 修复：侧判据排除 `src=sendspin-pump/sendspin-direct` 的 tick 行；桥 tick 与显式灌静音事件仍按原规则判红。
+- 回归：`selftest.py` 增加「泵 tick 累计 silenceChunks 不得判 audibleGap」用例，142/142 断言通过。
+- 验证：用 v4.15.20 tag 的 5 份真实证据回放，`invariant_guard` 与 `playback_side_guard` 五拓扑全 PASS。
+
 ## [4.15.20] - 2026-11-29
 
 ### Fix Playback Baseline 假红：同一设备多写入者 tick 未分流
