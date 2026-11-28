@@ -34,8 +34,10 @@
       </el-table-column>
       <el-table-column :label="t('common.status')" width="104">
         <template #default="{ row }">
-          <!-- core 内置行为插件(多源组/播放优选):列表开关 = 总开关(整体启停),功能子开关在「配置」弹窗 -->
-          <el-switch v-model="row.enabled" :active-value="1" :inactive-value="0" @change="togglePlugin(row)" />
+          <!-- 内置渲染器强制启用(2026-11-27 用户裁决):开关无意义,只显示只读状态。
+               core 行为插件(同曲多源组/播放优选)仍可用列表开关整体停用。 -->
+          <el-tag v-if="isForcedOn(row)" size="small" type="success" effect="plain">{{ t('common.enabled') }}</el-tag>
+          <el-switch v-else v-model="row.enabled" :active-value="1" :inactive-value="0" @change="togglePlugin(row)" />
         </template>
       </el-table-column>
       <el-table-column :label="t('common.actions')" width="210">
@@ -63,7 +65,8 @@
         </div>
         <div class="pc-desc m-sub">{{ displayDesc(row) || "—" }}</div>
         <div class="pc-actions">
-          <el-switch v-model="row.enabled" :active-value="1" :inactive-value="0" @change="togglePlugin(row)" />
+          <el-tag v-if="isForcedOn(row)" size="small" type="success" effect="plain">{{ t('common.enabled') }}</el-tag>
+          <el-switch v-else v-model="row.enabled" :active-value="1" :inactive-value="0" @change="togglePlugin(row)" />
           <el-button size="small" type="primary" plain @click="editPlugin(row)">
             {{ hasConfig(row) ? t('common.config') : t('common.detail') }}
           </el-button>
@@ -87,6 +90,7 @@
 
 <script setup lang="ts">
 import EmptyState from "@/components/EmptyState.vue";
+import { parseManifest } from "@/utils/plugin";
 
 defineProps<{
   t: (key: string, ...args: any[]) => string;
@@ -107,6 +111,12 @@ defineProps<{
   openAddDialog: () => void;
   goMarket: () => void;
 }>();
+
+/** 内置渲染器已被后端强制启用(toggle 幂等置 1),不再展示可操作开关。 */
+function isForcedOn(row: any): boolean {
+  if (!row?.builtin) return false;
+  return parseManifest(row).type === "renderer";
+}
 </script>
 
 <style lang="scss" scoped>

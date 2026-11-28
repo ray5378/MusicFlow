@@ -121,7 +121,7 @@
         <div class="csec">
           <div class="cprogress">
             <span class="ctime">{{ formatTime(playerStore.currentTime) }}</span>
-            <el-slider :model-value="playerStore.progress" @input="(v: number | number[]) => playerStore.seekPercent(Array.isArray(v) ? v[0] : v)" :show-tooltip="false" class="cslider" />
+            <el-slider :model-value="playerStore.progress" @input="(v: number | number[]) => playerStore.seekPercent(Array.isArray(v) ? v[0] : v)" :show-tooltip="false" class="cslider" :disabled="!playerStore.canSeekRemote" />
             <span class="ctime">{{ formatTime(playerStore.duration) }}</span>
           </div>
         </div>
@@ -133,11 +133,11 @@
               <MfIcon :name="playModeIconName" :size="16" />
             </el-button>
           </el-tooltip>
-          <el-button circle @click="playerStore.prev"><MfIcon name="SkipBack" :size="22" /></el-button>
-          <el-button circle type="primary" class="cplay" @click="playerStore.togglePlay">
+          <el-button circle @click="playerStore.prev" :disabled="!playerStore.canNextPrevRemote"><MfIcon name="SkipBack" :size="22" /></el-button>
+          <el-button circle type="primary" class="cplay" @click="playerStore.togglePlay" :disabled="!playerStore.canPauseRemote && playerStore.isPlaying">
             <MfIcon :name="playerStore.isPlaying ? 'pause' : 'play'" :size="28" />
           </el-button>
-          <el-button circle @click="playerStore.next"><MfIcon name="SkipForward" :size="22" /></el-button>
+          <el-button circle @click="playerStore.next" :disabled="!playerStore.canNextPrevRemote"><MfIcon name="SkipForward" :size="22" /></el-button>
         </div>
 
         <!-- 工具：添加到歌单、喜欢、音量 -->
@@ -157,6 +157,7 @@
               @input="(v: number | number[]) => playerStore.setVolume((Array.isArray(v) ? v[0] : v) / 100)"
               :format-tooltip="(v: number) => `${Math.round(v)}%`"
               class="cvol-slider"
+              :disabled="!playerStore.canVolumeRemote"
             />
           </div>
         </div>
@@ -194,11 +195,11 @@
         </div>
       </div>
       <div class="mp-controls">
-        <button type="button" class="mp-btn" @click="playerStore.prev"><MfIcon name="SkipBack" :size="18" /></button>
-        <button type="button" class="mp-btn mp-play" :class="{ active: playerStore.isPlaying }" @click="playerStore.togglePlay">
+        <button type="button" class="mp-btn" @click="playerStore.prev" :disabled="!playerStore.canNextPrevRemote"><MfIcon name="SkipBack" :size="18" /></button>
+        <button type="button" class="mp-btn mp-play" :class="{ active: playerStore.isPlaying }" @click="playerStore.togglePlay" :disabled="!playerStore.canPauseRemote && playerStore.isPlaying">
           <MfIcon :name="playerStore.isPlaying ? 'pause' : 'play'" :size="24" />
         </button>
-        <button type="button" class="mp-btn" @click="playerStore.next"><MfIcon name="SkipForward" :size="18" /></button>
+        <button type="button" class="mp-btn" @click="playerStore.next" :disabled="!playerStore.canNextPrevRemote"><MfIcon name="SkipForward" :size="18" /></button>
         <button type="button" class="mp-btn" :class="{ active: controlsDrawerOpen }" @click="controlsDrawerOpen = !controlsDrawerOpen" :title="t('layout.playControls')">
           <MfIcon name="Headphones" :size="18" />
         </button>
@@ -226,7 +227,7 @@
         </div>
         <div class="np-progress-panel">
           <span class="np-time">{{ formatTime(playerStore.currentTime) }}</span>
-          <el-slider :model-value="playerStore.progress" @input="(v: number | number[]) => playerStore.seekPercent(Array.isArray(v) ? v[0] : v)" :show-tooltip="false" class="np-slider" />
+          <el-slider :model-value="playerStore.progress" @input="(v: number | number[]) => playerStore.seekPercent(Array.isArray(v) ? v[0] : v)" :show-tooltip="false" class="np-slider" :disabled="!playerStore.canSeekRemote" />
           <span class="np-time">{{ formatTime(playerStore.duration) }}</span>
         </div>
       </div>
@@ -247,14 +248,14 @@
             </el-button>
           </el-tooltip>
           <el-tooltip :content="t('layout.prevTrack')" placement="top">
-            <el-button circle @click="playerStore.prev" class="ctrl-btn"><MfIcon name="SkipBack" :size="20" /></el-button>
+            <el-button circle @click="playerStore.prev" class="ctrl-btn" :disabled="!playerStore.canNextPrevRemote"><MfIcon name="SkipBack" :size="20" /></el-button>
           </el-tooltip>
           <!-- 学习音频:复用同一个播放条,只在播放学习内容时多出 ±15 秒 -->
           <el-tooltip v-if="playerStore.isStudyPlaying" :content="t('study.back15')" placement="top">
             <el-button circle size="small" class="ctrl-btn" @click="playerStore.skipBy(-15)"><MfIcon name="RotateCcw" :size="16" /></el-button>
           </el-tooltip>
           <el-tooltip :content="playerStore.isPlaying ? t('layout.pause') : t('layout.play')" placement="top">
-            <el-button circle @click="playerStore.togglePlay" type="primary" class="ctrl-btn play-btn">
+            <el-button circle @click="playerStore.togglePlay" type="primary" class="ctrl-btn play-btn" :disabled="!playerStore.canPauseRemote && playerStore.isPlaying">
               <MfIcon :name="playerStore.isPlaying ? 'pause' : 'play'" :size="26" />
             </el-button>
           </el-tooltip>
@@ -262,7 +263,7 @@
             <el-button circle size="small" class="ctrl-btn" @click="playerStore.skipBy(15)"><MfIcon name="RotateCcw" :size="16" class="flip-x" /></el-button>
           </el-tooltip>
           <el-tooltip :content="t('layout.nextTrack')" placement="top">
-            <el-button circle @click="playerStore.next" class="ctrl-btn"><MfIcon name="SkipForward" :size="20" /></el-button>
+            <el-button circle @click="playerStore.next" class="ctrl-btn" :disabled="!playerStore.canNextPrevRemote"><MfIcon name="SkipForward" :size="20" /></el-button>
           </el-tooltip>
           <!-- 倍速:音乐与学习音频统一生效,常驻在播放控件最右侧 -->
           <el-select
@@ -364,7 +365,7 @@
             </template>
           <div class="volume-popover-body">
             <span class="vol-label">{{ t('layout.volume') }}</span>
-            <el-slider :model-value="playerStore.volume * 100" @input="(v: number | number[]) => playerStore.setVolume((Array.isArray(v) ? v[0] : v) / 100)" :format-tooltip="(v: number) => `${Math.round(v)}%`" class="volume-pop-slider" />
+            <el-slider :model-value="playerStore.volume * 100" @input="(v: number | number[]) => playerStore.setVolume((Array.isArray(v) ? v[0] : v) / 100)" :format-tooltip="(v: number) => `${Math.round(v)}%`" class="volume-pop-slider" :disabled="!playerStore.canVolumeRemote" />
           </div>
         </el-popover>
       </div>
@@ -451,7 +452,7 @@
         <div class="play-mode-controls">
           <div class="pm-progress">
             <span class="time">{{ formatTime(playerStore.currentTime) }}</span>
-            <el-slider :model-value="playerStore.progress" @input="(v: number | number[]) => playerStore.seekPercent(Array.isArray(v) ? v[0] : v)" :show-tooltip="false" class="pm-slider" />
+            <el-slider :model-value="playerStore.progress" @input="(v: number | number[]) => playerStore.seekPercent(Array.isArray(v) ? v[0] : v)" :show-tooltip="false" class="pm-slider" :disabled="!playerStore.canSeekRemote" />
             <span class="time">{{ formatTime(playerStore.duration) }}</span>
           </div>
           <div class="pm-buttons">
@@ -461,15 +462,15 @@
               </el-button>
             </el-tooltip>
             <el-tooltip :content="t('layout.prevTrack')" placement="top">
-              <el-button circle @click="playerStore.prev" class="ctrl-btn pm-nav-btn"><MfIcon name="SkipBack" :size="26" /></el-button>
+              <el-button circle @click="playerStore.prev" class="ctrl-btn pm-nav-btn" :disabled="!playerStore.canNextPrevRemote"><MfIcon name="SkipBack" :size="26" /></el-button>
             </el-tooltip>
             <el-tooltip :content="playerStore.isPlaying ? t('layout.pause') : t('layout.play')" placement="top">
-              <el-button circle @click="playerStore.togglePlay" type="primary" class="ctrl-btn pm-play-btn">
+              <el-button circle @click="playerStore.togglePlay" type="primary" class="ctrl-btn pm-play-btn" :disabled="!playerStore.canPauseRemote && playerStore.isPlaying">
                 <MfIcon :name="playerStore.isPlaying ? 'pause' : 'play'" :size="30" />
               </el-button>
             </el-tooltip>
             <el-tooltip :content="t('layout.nextTrack')" placement="top">
-              <el-button circle @click="playerStore.next" class="ctrl-btn pm-nav-btn"><MfIcon name="SkipForward" :size="26" /></el-button>
+              <el-button circle @click="playerStore.next" class="ctrl-btn pm-nav-btn" :disabled="!playerStore.canNextPrevRemote"><MfIcon name="SkipForward" :size="26" /></el-button>
             </el-tooltip>
             <el-tooltip :content="t('layout.addToPlaylist')" placement="top">
               <el-button circle size="small" @click="openAddToPlaylist"><MfIcon name="Plus" /></el-button>

@@ -142,10 +142,55 @@ try {
   // git 不可用(极少见)时跳过;CI 环境一定有 git
 }
 
+// ---------------- B8:核心不得出现协议名字面量(5.1b) ----------------
+// 范围 = 「解析/取播放器」的核心层;协议目录、插件实现、协议目录清单(protocols.ts)
+// 与 peer kind 解析(playerWebhook.ts,历史豁免)不在此列。
+// 规则只拦**完整字符串字面量**(`"dlna"`),不拦 `"dlna:"` 前缀拼接 —— 后者是
+// peerId 命名空间,不是协议选择。
+const B8_SCOPE = [
+  "services/player/QueueController.ts",
+  "services/player/bindings.ts",
+  "services/player/playContext.ts",
+  "services/player/UniversalPlayer.ts",
+  "services/pluginAccess.ts",
+];
+const PROTOCOL_LITERAL = /["'`](airplay|dlna|sendspin)["'`]/;
+let b8 = 0;
+for (const rel of B8_SCOPE) {
+  const abs = join(SRC, rel);
+  if (!existsSync(abs)) continue;
+  for (const [i, line] of readFileSync(abs, "utf8").split("\n").entries()) {
+    const t = line.trim();
+    if (t.startsWith("//") || t.startsWith("*") || t.startsWith("/*")) continue;
+    if (PROTOCOL_LITERAL.test(line)) {
+      hard.push("[B8] " + rel + ":" + (i + 1) + " 出现协议名字面量:" + t.slice(0, 100));
+      b8++;
+    }
+  }
+}
+
+// ---------------- B9:核心不得读取协议私有 hints(5.3b) ----------------
+// hints 只能由协议插件自己的上游(组泵/队列)写入;核心读取会让它变成逃生门。
+const HINTS_LITERAL = /hints\s*(?:\.\s*(sendspin|airplay)|\[\s*["'](sendspin|airplay)["']\s*\])/;
+let b9 = 0;
+for (const abs of files) {
+  const rel = relative(SRC, abs).split("\\").join("/");
+  if (rel.startsWith("services/plugin/renderers/")) continue; // 协议实现自己读自己的 hints
+  for (const [i, line] of readFileSync(abs, "utf8").split("\n").entries()) {
+    const t = line.trim();
+    if (t.startsWith("//") || t.startsWith("*") || t.startsWith("/*")) continue;
+    if (HINTS_LITERAL.test(line)) {
+      hard.push("[B9] " + rel + ":" + (i + 1) + " 核心读取协议私有 hints:" + t.slice(0, 100));
+      b9++;
+    }
+  }
+}
+
 // ---------------- 汇总 ----------------
 for (const h of hard) console.error("HARD " + h);
 console.log(
   "B1 白名单外越界=" + b1 + " | B2 工厂标识符=" + b2 + " | B3 缺 createPlayer=" + b3 +
+  " | B8 协议字面量=" + b8 + " | B9 hints 越界=" + b9 +
   " | 硬拦截违规=" + hard.length,
 );
 if (hard.length > 0) {

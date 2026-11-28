@@ -41,7 +41,7 @@ export const dlnaRendererManifest: PluginManifest = {
   capabilities: ["renderer"],
   // 阶段 5.1/5.2:自述归属协议 + 播放器能力位(开放集合)。核心据此筛选/查能力,不认插件名。
   protocols: ["dlna"],
-  playerCapabilities: ["play", "pause", "seek", "volume"],
+  playerCapabilities: ["play", "pause", "seek", "volume", "next_previous"],
   defaultEnabled: true,
   // 插件详情弹窗的配置表单完全由 configSchema 驱动(前端零改动)。
   // 2026-10-21:默认关闭「大文件直通」—— 网络源先整曲缓冲,完整性判官(试听/
@@ -109,6 +109,18 @@ export const dlnaRendererPlugin: RendererPlugin = {
     if (protocol !== "dlna") return null;
     if (!getCachedDevices().some((d) => d.id === deviceId)) return null;
     return createDlnaProtocolPlayer(deviceId);
+  },
+  /** 阶段 5.4 / V19:设备健康(只读发现缓存,不触发网络探测)。 */
+  getDeviceHealth(deviceId: string) {
+    const d = getCachedDevices().find((x) => x.id === deviceId);
+    if (!d) return { available: false, needsSetup: false, setupReason: "not-found", lastError: null };
+    if (d.disabled) return { available: false, needsSetup: false, setupReason: "disabled", lastError: null };
+    return {
+      available: !!d.available,
+      needsSetup: false,
+      ...(d.available ? {} : { setupReason: "offline" }),
+      lastError: null,
+    };
   },
   async discover() {
     return markStaleDevices(getCachedDevices()).map((d) => ({

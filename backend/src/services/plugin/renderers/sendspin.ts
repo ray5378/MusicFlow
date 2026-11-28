@@ -32,7 +32,7 @@ export const sendspinRendererManifest: PluginManifest = {
   capabilities: ["renderer"],
   // 阶段 5.1/5.2:自述归属协议 + 播放器能力位(开放集合)。核心据此筛选/查能力,不认插件名。
   protocols: ["sendspin"],
-  playerCapabilities: ["play", "pause", "seek", "volume"],
+  playerCapabilities: ["play", "pause", "seek", "volume", "next_previous"],
   // 默认开启(2026-11-27 用户裁决:内置渲染器一律不可停用):桥接投递与直连播放
   // 都依赖它,新装实例必须开箱可用;常驻监听 38927 端口 + mDNS 广播。
   defaultEnabled: true,
@@ -234,6 +234,16 @@ export const sendspinRendererPlugin: RendererPlugin = {
     if (protocol !== "sendspin") return null;
     if (!isSendspinClientKnown(deviceId)) return null;
     return createSendspinProtocolPlayer(deviceId);
+  },
+  /** 阶段 5.4 / V19:离线/禁用后不在客户端名单 → offline(只读视图,不探测)。 */
+  getDeviceHealth(deviceId: string) {
+    const known = isSendspinClientKnown(deviceId);
+    return {
+      available: known,
+      needsSetup: false,
+      ...(known ? {} : { setupReason: "offline" }),
+      lastError: null,
+    };
   },
   async discover() {
     return listSendspinPlayers();

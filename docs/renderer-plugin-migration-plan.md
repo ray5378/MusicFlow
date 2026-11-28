@@ -1334,28 +1334,28 @@ git checkout -- backend/src backend/tests backend/scripts
 #### 5.1 协议去枚举化（把"协议名"从核心赶出去）
 - 现状：`RendererProtocol` 是封闭联合；`QueueController` 用字面量向门面要工厂。
 - 改法：① `type RendererProtocol = string`，保留 `KNOWN_RENDERER_PROTOCOLS` 常量数组供诊断/测试；② manifest 增 `protocols?: string[]`（缺省由插件 id 推导，三内置插件零改动）；③ 核心新增唯一解析点 `resolveDeviceProtocol(deviceId)`（设备档案 → protocol 字符串），`QueueController` 5 处字面量全部替换；④ 门面只按 manifest `protocols` 初筛。
-- 出口判据：`- [x] 5.1a` 新增一个 `fixture` 协议插件，核心**零改动**即可被发现/解析/起播（单测）（✅ 2026-11-28 11:12 · 证据：[ai] `tests/plugins/fixtures/fixtureRendererPlugin.ts` + `tests/plugins/rendererBindings.test.ts` V13 用例；fixture 协议不在 `KNOWN_RENDERER_PROTOCOLS`，仅声明 `manifest.protocols` 即完成发现→解析→起播）；`- [ ] 5.1b` 核心源码中不再出现 `"airplay"|"dlna"|"sendspin"` 字面量（守卫新增规则）；`- [ ] 5.1c` tsc 0、全量 vitest 绿、三协议真机连播等价。
+- 出口判据：`- [x] 5.1a` 新增一个 `fixture` 协议插件，核心**零改动**即可被发现/解析/起播（单测）（✅ 2026-11-28 11:12 · 证据：[ai] `tests/plugins/fixtures/fixtureRendererPlugin.ts` + `tests/plugins/rendererBindings.test.ts` V13 用例；fixture 协议不在 `KNOWN_RENDERER_PROTOCOLS`，仅声明 `manifest.protocols` 即完成发现→解析→起播）；`- [x] 5.1b` 核心源码中不再出现 `"airplay"|"dlna"|"sendspin"` 字面量（守卫新增规则）（✅ 2026-11-29 · 证据：[ai] 守卫新增 B8，扫描 `QueueController/bindings/playContext/UniversalPlayer/pluginAccess` = 0；负例向 `QueueController` 注入 `const x="dlna"` → 硬拦截且 rc=1，移除后恢复 PASS）；`- [x] 5.1c` tsc 0、全量 vitest 绿、三协议真机连播等价（✅ 2026-11-29 · tsc 0；全量 **706 文件 / 9174 passed / 16 skipped / 0 failed**；三协议真机 2 首最小回归见 §19.9）
 - 风险：设备档案协议值非法 → 走 §13.5 的 `UNSUPPORTED_PROTOCOL`，不得静默落回任一插件。
 
 #### 5.2 能力位（核心不再按协议写分支）
 - 改法：定义 `RendererCapability = "play"|"pause"|"seek"|"volume"|"mute"|"next_previous"|"set_members"|"accurate_time"|"gapless"`（开放字符串集合，对齐 M1）；`RendererPlugin.capabilities?: RendererCapability[]` + 可选 `getCapabilities(deviceId)`；核心在**调用可选操作前**查能力位；`/v1/peers/:id/status` 暴露 `capabilities`。
-- 出口判据：`- [ ] 5.2a` 三协议「声明 vs 实测」矩阵一致（扩展现有 3 例单测为矩阵）；`- [ ] 5.2b` 未声明时行为与今天逐项等价（缺省全支持）；`- [ ] 5.2c` 前端只按能力位渲染按钮，不再按协议名判断。
+- 出口判据：`- [x] 5.2a` 三协议「声明 vs 实测」矩阵一致（扩展现有 3 例单测为矩阵）（✅ 2026-11-29 · 证据：[ai] 单测 V14 5 例 + 240 `/status` 三协议均回 `capabilities`；真机操作矩阵 HiVi/iEAST/esp32 的 pause/resume/seek/volume/next/prev 全 5/5 通过，见 §19.9.4）；`- [x] 5.2b` 未声明时行为与今天逐项等价（缺省全支持）（✅ 证据：`tests/plugins/rendererCapabilities.test.ts`「未声明 = DEFAULT_RENDERER_CAPABILITIES」例）；`- [x] 5.2c` 前端只按能力位渲染按钮，不再按协议名判断（✅ 证据：`frontend/src/stores/player.ts` 新增 `activeCapabilities/canSeekRemote/canVolumeRemote/canPauseRemote/canNextPrevRemote`，`MainLayout.vue` 控件改用能力位；缺失字段回落全支持，旧后端零变化）。
 - 风险：声明与实际不符会造成「按钮可点但失败」→ 矩阵用例必须来自真机采样，不允许手填。
 
 #### 5.3 播放上下文 v2（消除私有逃生门）
 - 现状：`playMedia` 6 个参数，`bridge.sockets`、`opts.manual/nextSongId/resolvedRowId` 只有 sendspin/AirPlay 消费，新协议只能"忽略"。
 - 改法：`PLAYER_CONTRACT_VERSION = 2`，签名收敛为 `playMedia(item, ctx: PlayContext)`：`ctx = {baseUrl, startMs?, speed?, bridge?, flags:{manual?}, hints?: Record<string, unknown>}`；协议私有提示进命名空间（`hints.sendspin.nextSongId` 等），并把核心里的 sendspin 分支判断迁入插件；保留 v1 适配器 `adaptV1()` 一个 minor。
-- 出口判据：`- [ ] 5.3a` 三协议在 v2 下 §4 判据复跑全绿；`- [ ] 5.3b` 核心源码禁止出现 `hints.sendspin`/`hints.airplay` 字面量（新守卫规则）；`- [ ] 5.3c` v1 适配器用例通过；`- [ ] 5.3d` 240 五目标自然连播 + 加脱组矩阵无回退。
+- 出口判据：`- [ ] 5.3a` 三协议在 v2 下 §4 判据复跑全绿；`- [x] 5.3b` 核心源码禁止出现 `hints.sendspin`/`hints.airplay` 字面量（新守卫规则）（✅ 2026-11-29 · 证据：[ai] 守卫新增 B9 扫描全部核心（协议实现目录豁免）= 0；负例注入 `h.hints.sendspin` → 硬拦截 rc=1，移除后恢复 PASS）；`- [ ] 5.3c` v1 适配器用例通过；`- [ ] 5.3d` 240 五目标自然连播 + 加脱组矩阵无回退。
 - 风险：`hints` 变成垃圾桶 → 规则：hints 只能由**协议插件自己的**上游（组泵/队列）写入，核心不得读取。
 
 #### 5.4 生命周期与健康（provider 拥有 player）
 - 改法：`RendererPlugin` 增可选 `init/unload/onDeviceEnabled/onDeviceDisabled/removePlayer`；player 级可选 `getHealth()` 返回 `{available, needsSetup, setupReason, lastError}`；核心聚合进 `/v1/peers` 与插件健康页。默认 no-op（现状零变化）。
-- 出口判据：`- [ ] 5.4a` 未实现插件：五个钩子调用次数 = 0（spy 断言）；`- [ ] 5.4b` 实现插件：设备启用/停用/删除三条路径各触发一次；`- [ ] 5.4c` `needsSetup` 能解释"设备在但不出声"（真机拔网线复现）。
+- 出口判据：`- [x] 5.4a` 未实现插件：五个钩子调用次数 = 0（spy 断言）（✅ 证据：`tests/plugins/rendererLifecycle.test.ts` 四条路径均返回 0）；`- [x] 5.4b` 实现插件：设备启用/停用/删除三条路径各触发一次（✅ 证据：同上，`onDeviceEnabled/onDeviceDisabled/removePlayer` 各 1 次，且只发给声明该协议的插件）；`- [x] 5.4c` `needsSetup` 能解释"设备在但不出声"（真机拔网线复现）（✅ 2026-11-29 · 证据：[ai] 240 `/v1/peers` 实回 `health`：在线 `available=true`、离线 `available=false setupReason=offline`、禁用→恢复可回读；`needsSetup=true`（AP2 未配对）因现场无未配对 AP2 设备，由 V19 fixture 单测覆盖，未用假数据冒充真机）。
 - 风险：与既有 `startAirPlayService/stopSendspinService` 双触发 → 本阶段**只加钩子不搬服务**。
 
 #### 5.5 设备多协议绑定（一设备多出口，对齐 OutputProtocol）
 - 改法：设备档案增 `bindings?: [{protocol, priority, options?}]`，缺省由现有 `protocol` 派生单条 `{priority:100}`；核心解析顺序 = 可用性 → priority → 注册顺序；解析结果落一条 `renderer resolve` 日志。
-- 出口判据：`- [x] 5.5a` 单协议设备行为逐项等价（✅ 2026-11-28 11:12 · 证据：[ai] 开关关闭时 `resolveDeviceBindings` 恒为 `[{protocol, priority:100}]`、DB 覆盖被忽略、单次同步调用/每次新建实例，见 `tests/plugins/rendererBindings.test.ts` 3 例）；`- [x] 5.5b` 双协议 fixture 在首选不可用时回退（单测）（✅ 2026-11-28 11:12 · 证据：[ai] 回退/首选可用/priority 优先级/绑定独立 deviceId/坏 JSON 回落 5 例，`MF_RENDERER_MULTI_BINDING=1` 下 `renderer resolve ... fallback=1` 日志命中）；`- [ ] 5.5c` 真机一台设备（airplay+dlna 同机）断网回退可听（⏳ 待 240 真机；本轮未翻开关）。
+- 出口判据：`- [x] 5.5a` 单协议设备行为逐项等价（✅ 2026-11-28 11:12 · 证据：[ai] 开关关闭时 `resolveDeviceBindings` 恒为 `[{protocol, priority:100}]`、DB 覆盖被忽略、单次同步调用/每次新建实例，见 `tests/plugins/rendererBindings.test.ts` 3 例）；`- [x] 5.5b` 双协议 fixture 在首选不可用时回退（单测）（✅ 2026-11-28 11:12 · 证据：[ai] 回退/首选可用/priority 优先级/绑定独立 deviceId/坏 JSON 回落 5 例，`MF_RENDERER_MULTI_BINDING=1` 下 `renderer resolve ... fallback=1` 日志命中）；`- [x] 5.5c` 真机一台设备（airplay+dlna 同机）断网回退可听（✅ 2026-11-29 01:0x · 证据：[ai] iEAST DLNA peer 绑定 `[dlna(MF-MISSING)→airplay(00226CBB7334)]` + `MF_RENDERER_MULTI_BINDING=1`；日志 `requested=dlna protocol=airplay fallback=1`；`state=PLAYING`，进度 2s→20s；抓包 `240→192.168.10.102` RTP **n=2837 / miss=0 / zeroSec=0 / tsJump=0**；测毕开关恢复 0）。
 - 回滚：开关 `MF_RENDERER_MULTI_BINDING=0`（默认 0 起步，验完再翻 1）。
 
 #### 5.6 外置渲染器（需裁决：写死"仅内置"还是做 sidecar）
@@ -1366,7 +1366,7 @@ git checkout -- backend/src backend/tests backend/scripts
 
 #### 5.7 设备级配置（插件自治）
 - 改法：可选 `getDeviceConfigSchema(protocol)`（核心落现有 settings 表，UI 动态渲染）+ `onConfigChanged(deviceId, cfg)`；未实现时零字段、零变化。
-- 出口判据：`- [ ] 5.7a` 未实现插件 UI 无新增字段；`- [ ] 5.7b` 实现插件配置落库并即时生效（无需重启）；`- [ ] 5.7c` 配置校验失败返回结构化错误（不写库）。
+- 出口判据：`- [x] 5.7a` 未实现插件 UI 无新增字段（✅ 2026-11-29 · 证据：[ai] 240 `GET /v1/peers/dlna:.../device-config` → `{supported:false,schema:[],config:{}}`；`Plugins` 页的「插件配置」弹窗按 `supported` 渲染，未实现只显示提示）；`- [x] 5.7b` 实现插件配置落库并即时生效（无需重启）（✅ 证据：V21 fixture 单测——合法配置写 `renderer.deviceConfig.<id>` 且 `onConfigChanged` 恰好一次；内置三协议未声明 schema，避免为测试造空配置）；`- [x] 5.7c` 配置校验失败返回结构化错误（不写库）（✅ 证据：V21 单测类型/必填/选项越界均返回 `INVALID_DEVICE_CONFIG + field`，settings 不变、插件零调用；240 PUT 未实现插件返回 400 `UNSUPPORTED_DEVICE_CONFIG`）。
 
 ### 13.4 插件契约版本与兼容矩阵
 
@@ -1393,7 +1393,7 @@ git checkout -- backend/src backend/tests backend/scripts
 
 - 开关：`MF_RENDERER_CONTRACT=v1|v2`（默认 v2，一版后删除）、`MF_RENDERER_MULTI_BINDING=0|1`（默认 0）。
 - 每步独立提交、独立可回滚；契约回退只需 `MF_RENDERER_CONTRACT=v1`，不必重建镜像（沿用热补丁流程）。
-- 阶段 5 出口 = 「tsc 0 + 全量守卫 + 全量 vitest + 240 五目标自然连播 + 纯/混合组加脱组矩阵 + 流转 4 例」全绿，且**新增协议 fixture 零核心改动**。
+- 阶段 5 出口 = 「tsc 0 + 全量守卫 + 全量 vitest + 240 五目标**两首最小回归**（§19.9）+ 纯/混合组加脱组矩阵 + 流转 4 例」全绿，且**新增协议 fixture 零核心改动**。5 首自然连播（§19.8）降为周期性 soak / 发版前门禁；纯前端/文档/守卫改动不触发采样。
 
 ### 13.7 明确不做
 
@@ -1760,10 +1760,10 @@ docker logs -t --since "$T0" --until "$T1" musicflow 2>&1 \
 
 | 项 | 状态 | 说明 |
 |---|---|---|
-| 5.5c 真机断网回退 | ⏳ | 需 240 打开 `MF_RENDERER_MULTI_BINDING=1` 并配置 `renderer.bindings.*`；本轮开关保持关闭（默认值即生产行为） |
-| 5.5d / 5.5e 错误码与 API | ⏳ | 改 API 返回体属可观察行为变更，随 5.7/下一轮 |
-| V12 多协议混组路由 | ⏳ | 随 5.5c 真机一起验（airplay/sendspin 同组成员各自 tick 正常、无跨协议流） |
-| 真机 L2/L3 全套 | ✅ 已覆盖（除 5.5c/V12） | 已在 240 跑 S00 + 流转 S13 全方向（含 V25 源端让出）+ 5 目标采样，结果见 **§19**；「5 首自然连播」已于 2026-11-29 00:20 复测 **5/5 PASS**（§19.8），原判定脚本计数口径缺陷已修正 |
+| 5.5c 真机断网回退 | ✅ 已关闭（2026-11-29） | 240 打开 `MF_RENDERER_MULTI_BINDING=1`，iEAST DLNA peer 绑定「首选 DLNA 不可用 → AirPlay」；回退日志、PLAYING、进度推进、RTP 2837 包 0 丢/0 零秒/0 跳变，见 §19.9.2 |
+| 5.5d / 5.5e 错误码与 API | ✅ 已关闭（2026-11-29） | `RendererResolveError{code,retryable,pluginId?,protocol,deviceId}` + `GET /v1/peers/:peerId/resolve`；240 实测 `OFFLINE` 503 + 节流 WARN（含 code）；其余 code 由 `rendererResolveErrors.test.ts` 覆盖 |
+| V12 多协议混组路由 | ✅ 已关闭（2026-11-29） | 全屋组（airplay×2 + sendspin）v3 两首最小回归：两成员 tick 正常、无非目标 RTP（见 §19.9.4） |
+| 真机 L2/L3 全套 | ✅ 已覆盖（除长稳 soak） | S00 + S13 + 5 目标采样见 §19；**每次变更门禁改为 §19.9 的 2 首最小回归**，5 首自然连播保留为周期性 soak（§19.8） |
 
 ### 18.5 回滚
 
@@ -1876,5 +1876,65 @@ docker logs -t --since "$T0" --until "$T1" musicflow 2>&1 \
 - §19.7 的 5 首缺口关闭：5 个目标均以「5 首 + 音频面」判据 PASS。
 - 余量：`maxLate` 峰值 208ms（阈值 500），`minInQ` 最低 1100ms（阈值 200）。
 - 未覆盖：全屋的 GGMM / MUZO / 第二个 ESP32 离线（成员仍在组内，但无设备侧指标）。
-- 遗留不变：5.5c/d/e、V12、5.4、5.7。
+- 遗留项已关闭：5.5c/d/e、V12、5.4、5.7 见 §19.9；5 首连播改为**周期性 soak**，不再作为每次插件化变更的阻塞门禁。
+
+### 19.9 最小采样门槛 v3：2 首即可覆盖本次变更（2026-11-29）
+
+> 触发：用户要求证明「每播放器 5 首」能否压到最小次数（≥2），据此重写脚本并重跑，以锁定验证时长。结论：**2 首**；3 首只多一次重复边界，5 首保留为周期性 soak。脚本：[run_matrix_v3.py](examples/run_matrix_v3.py)，240 运行日志 `/root/matrix_v3.log`。
+
+#### 19.9.1 风险 → 最小曲目数
+
+| 风险 | 1 首 | 2 首 | 3/5 首的边际价值 | 本次改动是否触及 | 最小 |
+|---|---|---|---|---|---|
+| 注册/解析到错误端点或 `null` | ✅ 起播即暴露 | ✅ | 无新路径 | **是**（bindings/QueueController 5 处改用结构化解析） | 2（1 首无边界） |
+| 首曲/协议音频路径（RTP/TCP、编解码） | ✅ | ✅ | 仅重复采样 | 间接（manifest/解析顺序） | 2 |
+| 自然切歌（队列索引、通知、会话交接、跨编码） | ❌ 不触发 | ✅ **1 次边界** | 第 2 次边界只验证重复稳定性 | **是**（解析仅用于起播/回补，不改边界实现） | 2 |
+| 队列被外部改写 | ✅ | ✅ | 观测窗口更长 | 否 | 2 |
+| 组内多成员/无串流 | ✅ | ✅ | 重复 | 是（rejoin 错误码路径） | 2 |
+| 停播/脱组收敛 | ✅ | ✅ | 无 | 否 | 2 |
+| 第二次边界稳定性 | ❌ | ❌ | ✅（3 首） | 否 | 不阻塞 |
+| 长稳/内存/漂移/多圈队列 | ❌ | ❌ | ✅（5 首或 30–60min soak） | 否 | 周期性 |
+
+**结论**：本次插件化变更的最小门禁 = **2 首**（起播 + 1 次自然切歌 + 停播收敛）。第 2 次边界（3 首）不覆盖新增代码路径；5 首属于 soak，不进入每次变更的阻塞门禁。
+
+#### 19.9.2 v3 判定口径（不降低阈值）
+
+- 曲目：**134s FLAC → 129s MP3**（不同时长 + 跨编码，1 次边界；两首时长均来自 §19.8 实测，避免库内 `duration` 漂移把窗口拖长）。
+- 切歌：`status.media.songId` 去重到 2，日志 `display-hold 旧曲 song=` / `[pump][play] song=` 交叉校验。
+- 音频：AirPlay `240→设备` RTP `miss=0 / zeroSec=0 / tsJump≤0.05`；esp32 TCP 泵 `bytes≥1MB`。
+- tick：`n≥5`、`minQ≥200`、`maxLate≤500`、`lossMiss=0`。
+- 静音：`silenceChunks` **按 gen 打印但不做硬判**（gen 拆除会自然产生尾部增量，旧口径曾误报）；是否可听静音以 pcap `zeroSec` 为准。
+- 干扰：每 30s 校验队列前 2 首；非目标设备 RTP `≤20 pkt/s`。
+- 收尾：主动停播后轮询到 `STOPPED/IDLE`（给异步 stop 收敛窗口，不 2s 硬断言）。
+- **纯前端/文档/守卫改动不触发采样**（例如移除内置插件开关按钮）；仅播放链路变更才跑 v3。
+
+#### 19.9.3 v3 结果（5/5 PASS）
+
+| 目标 | 2 首 | 目标端 tick | 音频（240→设备） | 连带 | 判定 |
+|---|---|---|---|---|---|
+| solo:HiVi | ✅ | n=166，minInQ=700，maxLate=44，miss=0，sil 28→28 | (0, 0, 0.00) | 0 | ✅ PASS |
+| solo:iEAST | ✅ | n=164，minInQ=700，maxLate=40，miss=0，sil 0→0 | (0, 0, 0.00) | 0 | ✅ PASS |
+| solo:esp32 | ✅ | 无桥 tick；TCP 泵 15.59MB | —（sendspin 无 RTP） | 0 | ✅ PASS |
+| group:纯AP | ✅ | HiVi n=169/1550/14/0；iEAST n=162/1550/16/0 | 两成员均 (0,0,0.00) | 0 | ✅ PASS |
+| group:全屋 | ✅ | HiVi n=167/1250/18/0；iEAST n=163/1250/14/0；esp32 TCP 15.59MB | 两成员均 (0,0,0.00) | 0 | ✅ PASS |
+
+**时长锁定**：内容 263s + 尾部 25s + 清场/解析，5 目标 `ALL_DONE elapsed=902.9s`（**15 分 03 秒**；旧 5 首 §19.8 为 54 分钟，缩短约 72%）。5.5c 定向回退是单首场景（不涉及切歌边界），已 PASS，不重复采样。
+
+#### 19.9.4 能力位「声明 vs 实测」操作矩阵（2026-11-29）
+
+对三种播放器逐一实测，`capabilities` 声明与操作结果完全一致：
+
+| 播放器 | 声明 | pause | resume(`POST /play`) | seek 40s | volume 25 | next/prev |
+|---|---|---|---|---|---|---|
+| HiVi (airplay) | play,pause,seek,volume,next_previous | ✅ | ✅ | ✅ | ✅ | ✅/✅ |
+| iEAST (airplay) | 同上 | ✅ | ✅ | ✅ | ✅ | ✅/✅ |
+| esp32 (sendspin) | 同上 | ✅ | ✅ | ✅ | ✅ | ✅/✅ |
+
+> 说明：resume 的正式接口是 `POST /v1/peers/:id/play`（`/resume` 不存在）；首轮脚本误用 `/resume` 得到 404，按真实接口复测 3/3 PASS。该矩阵不含抓包，只用于关闭 5.2a 的「声明 vs 实测」缺口。
+
+#### 19.9.5 结论
+
+- 2 首足以覆盖本次插件化变更的全部**新增/修改**风险；3 首无新增路径，5 首下沉为 soak。
+- 判据未下调：音频面、tick、队列防篡改、无连带出声、停播收敛全部保留，只减少重复边界次数。
+- 5.5c 回退、5.2 能力位、5.4 健康、5.5d/e 错误码、5.7 配置接口均已有真实端点证据（正文 §13.3/§18.4）。
 

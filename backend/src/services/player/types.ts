@@ -93,6 +93,24 @@ export interface QueueItem {
   genre?: string;        // 流派
 }
 
+/**
+ * 渲染器设备健康(阶段 5.4 / V19)。
+ *
+ * 存在的意义:此前只有 `isAvailable()` 一个布尔,无法区分「设备离线」「设备在线
+ * 但还没配置好」「协议插件根本没加载」三种"不出声"。这三种对用户的处置完全不同
+ * (等待 / 去配对配置 / 去启用插件),UI 必须能区分。
+ */
+export interface RendererHealth {
+  /** 设备此刻是否可用(能接收投递)。 */
+  available: boolean;
+  /** 设备在线但还不能正常出声(如 AP2 未配对、凭据缺失),需要用户操作。 */
+  needsSetup?: boolean;
+  /** 机器可读原因(offline / disabled / ap2-unpaired / plugin-not-loaded / ...)。 */
+  setupReason?: string;
+  /** 最近一次错误(已脱敏,可直接展示)。 */
+  lastError?: string | null;
+}
+
 /** 协议端点接口:DLNA / 未来 Cast 都实现这个。对照 MA 协议 player 契约。 */
 export interface ProtocolPlayer {
   playerId: string;
@@ -143,6 +161,11 @@ export interface ProtocolPlayer {
    * "设备真的在吗"。
    */
   isAvailable?(): boolean | Promise<boolean>;
+  /**
+   * 设备健康(阶段 5.4,可选)。未实现 = 未知(核心不展示 health 字段,行为零变化)。
+   * 优先级低于插件级 `RendererPlugin.getDeviceHealth`(后者由 provider 拥有设备)。
+   */
+  getHealth?(): RendererHealth | Promise<RendererHealth | null> | null;
 }
 
 /** 队列快照(对照原 QueueSnapshot,新增 ended 字段)。 */

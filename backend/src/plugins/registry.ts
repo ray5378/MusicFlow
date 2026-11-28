@@ -13,6 +13,23 @@
 import { sqlite } from "../db/index.js";
 import type { PluginManifest, PluginType, PluginCapability, LyricSongInput } from "./types.js";
 import { withScheduleFields, withBatchParallelField } from "../services/plugin/scheduleFields.js";
+import { createLogger } from "../utils/logger.js";
+
+const log = createLogger("plugin-registry");
+
+/** 渲染器插件的 init/unload 钩子(阶段 5.4)。未实现 = 零调用,异常只记日志。 */
+function fireRendererPluginHook(manifest: PluginManifest, impl: any, hook: "init" | "unload"): void {
+  if (manifest.type !== "renderer") return;
+  const fn = impl?.[hook];
+  if (typeof fn !== "function") return;
+  try {
+    Promise.resolve(fn.call(impl)).catch((e: any) => {
+      log.error(`${manifest.id} ${hook} failed`, { err: e?.message || e });
+    });
+  } catch (e: any) {
+    log.error(`${manifest.id} ${hook} threw synchronously`, { err: e?.message || e });
+  }
+}
 
 export interface RegisteredPlugin {
   manifest: PluginManifest;
@@ -29,12 +46,16 @@ const registry = new Map<string, RegisteredPlugin>();
  *  longRunning)的插件,统一注入「允许并行执行」开关(默认关,见 withBatchParallelField)。
  *  这样任何新增/第三方插件只要声明了对应能力,配置页就自动出现对应开关,无需逐个插件手写。 */
 export function registerPlugin(manifest: PluginManifest, impl: any) {
-  registry.set(manifest.id, { manifest: withBatchParallelField(withScheduleFields(manifest)), impl });
+  const normalized = withBatchParallelField(withScheduleFields(manifest));
+  registry.set(manifest.id, { manifest: normalized, impl });
+  fireRendererPluginHook(normalized, impl, "init");
 }
 
 /** Remove a plugin from the in-memory registry (used when uninstalling an
  *  external plugin). Callers must guard against removing built-ins. */
 export function unregisterPlugin(id: string): void {
+  const existing = registry.get(id);
+  if (existing) fireRendererPluginHook(existing.manifest, existing.impl, "unload");
   registry.delete(id);
 }
 

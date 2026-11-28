@@ -1074,7 +1074,17 @@ describe("GET /v1/peers/:peerId/status", () => {
     eventManager.getEventState.mockReturnValueOnce(null);
     const b = await json(await get("/v1/peers/dlna:dev1/status"));
     // queueRevision:4.12.9 起 /status 一律带队列版本号(此处 mock 默认 0)
-    expect(b).toEqual({ state: "PLAYING", position: 12, duration: 200, volume: 30, muted: false, queueRevision: 0, speed: 1 });
+    // capabilities:阶段 5.2 起按插件声明暴露能力位(内置 DLNA = play/pause/seek/volume/next_previous)
+    expect(b).toEqual({
+      state: "PLAYING",
+      position: 12,
+      duration: 200,
+      volume: 30,
+      muted: false,
+      capabilities: ["play", "pause", "seek", "volume", "next_previous"],
+      queueRevision: 0,
+      speed: 1,
+    });
   });
 
   it("dlna:GENA 事件覆盖 state/volume/muted/updatedAt,但绝不覆盖 position/duration", async () => {
@@ -1145,7 +1155,13 @@ describe("GET /v1/peers/:peerId/status", () => {
 
   it("airplay:直接回传 peer 状态", async () => {
     fns.getAirPlayPeerStatus.mockReturnValueOnce({ state: "PLAYING", media: { songId: "s" } });
-    expect(await json(await get("/v1/peers/airplay:ap1/status"))).toEqual({ state: "PLAYING", media: { songId: "s" }, queueRevision: 0, speed: 1 });
+    expect(await json(await get("/v1/peers/airplay:ap1/status"))).toEqual({
+      state: "PLAYING",
+      media: { songId: "s" },
+      capabilities: ["play", "pause", "seek", "volume", "next_previous"],
+      queueRevision: 0,
+      speed: 1,
+    });
   });
 
   it("airplay:PAUSED / IDLE 在 API 出口归一成统一词表(客户端只认 UPnP 三态)", async () => {

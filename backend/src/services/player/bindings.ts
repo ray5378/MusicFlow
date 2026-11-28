@@ -12,9 +12,11 @@
 //   插件注册顺序（由 createRendererPlayer 内部保证）；
 // - 「可用性」用同步工厂返回值判定：插件 createPlayer 返回 null = 该协议/该设备
 //   不可用（三内置插件都以自身设备表做归属校验）。禁止为了探活引入 await。
-import { createRendererPlayer } from "../pluginAccess.js";
+import { createRendererPlayer, getEnabledRendererPlugins } from "../pluginAccess.js";
 import { getSetting } from "../settings.js";
 import { createLogger } from "../../utils/logger.js";
+import { manifestProtocols } from "./protocols.js";
+import type { RendererPlugin } from "../../plugins/types.js";
 import type { ProtocolPlayer } from "./types.js";
 
 const log = createLogger("renderer-resolve");
@@ -123,4 +125,169 @@ export function resolveRendererForDevice(deviceId: string, protocol: string): Re
     return { player, binding, protocol: binding.protocol };
   }
   return null;
+}
+
+// ==================== 阶段 5.5d/5.5e:结构化解析错误 ====================
+//
+// 纪律:错误对象只增字段,不替换既有 null/异常语义。
+// - `resolveRendererForDevice` 保持原样(兼容既有调用与单测);
+// - 需要 machine code 的调用点改用 `resolveRendererDetailed`;
+// - 日志节流:同一设备+同一错误码 30s 内只 warn 一次(解析失败可能每拍发生)。
+
+export type RendererResolveErrorCode =
+  | "NO_BINDING"
+  | "OFFLINE"
+  | "PLUGIN_NOT_LOADED"
+  | "UNSUPPORTED_PROTOCOL"
+  | "PLUGIN_ERROR";
+
+export interface RendererResolveError {
+  /** 稳定机器码(API/日志同源)。 */
+  code: RendererResolveErrorCode;
+  /** 重试是否有意义(离线/插件异常可重试;未加载/不支持协议不可)。 */
+  retryable: boolean;
+  deviceId: string;
+  protocol: string;
+  /** 最近一次尝试的插件 id(能定位到 provider 时)。 */
+  pluginId?: string;
+  /** 可读细节(不用于前端分支)。 */
+  message: string;
+}
+
+export type RendererResolveOutcome =
+  | { ok: true; resolved: ResolvedRenderer }
+  | { ok: false; error: RendererResolveError };
+
+const RESOLVE_RETRYABLE: Record<RendererResolveErrorCode, boolean> = {
+  NO_BINDING: false,
+  OFFLINE: true,
+  PLUGIN_NOT_LOADED: false,
+  UNSUPPORTED_PROTOCOL: false,
+  PLUGIN_ERROR: true,
+};
+
+const resolveWarnAt = new Map<string, number>();
+const RESOLVE_WARN_INTERVAL_MS = 30_000;
+
+function warnResolve(error: RendererResolveError): void {
+  const key = `${error.protocol}\u0000${error.deviceId}\u0000${error.code}`;
+  const now = Date.now();
+  const last = resolveWarnAt.get(key) ?? 0;
+  if (now - last < RESOLVE_WARN_INTERVAL_MS) return;
+  resolveWarnAt.set(key, now);
+  log.warn(
+    `renderer resolve deviceId=${error.deviceId} protocol=${error.protocol} ` +
+      `code=${error.code} retryable=${error.retryable}` +
+      (error.pluginId ? ` plugin=${error.pluginId}` : "") +
+      ` detail=${error.message}`,
+  );
+}
+
+/**
+ * 按绑定顺序解析播放器,失败时返回结构化错误码(5.5d)。
+ *
+ * 与 `resolveRendererForDevice` 的差异:
+ * - 插件抛错**不再向外冒泡**,而是收编为 `PLUGIN_ERROR`(打 Error 日志 + 入参);
+ * - 失败落一条节流 warn,附 `code`(5.5e 真机可定位日志);
+ * - 成功日志带 `code=OK` 与耗时,便于对比改动前后。
+ */
+export function resolveRendererDetailed(deviceId: string, protocol: string): RendererResolveOutcome {
+  const started = Date.now();
+  const bindings = resolveDeviceBindings(deviceId, protocol);
+  // 插件清单只用于「协议是否有人声明」与日志定位;**取播放器始终走 createRendererPlayer**
+  // (门面才是归属判定的唯一真源)。单测会整体 mock pluginAccess,此时清单函数可能不存在。
+  const plugins =
+    typeof getEnabledRendererPlugins === "function"
+      ? getEnabledRendererPlugins().map((registered) => {
+          const impl = registered.impl as RendererPlugin | undefined;
+          return {
+            id: registered.manifest?.id ?? "unknown",
+            declared: manifestProtocols(registered.manifest ?? impl?.manifest),
+          };
+        })
+      : [];
+  if (!bindings.length) {
+    const error: RendererResolveError = {
+      code: "NO_BINDING",
+      retryable: RESOLVE_RETRYABLE.NO_BINDING,
+      deviceId,
+      protocol,
+      message: "empty binding list",
+    };
+    warnResolve(error);
+    return { ok: false, error };
+  }
+
+  let code: RendererResolveErrorCode = "OFFLINE";
+  let pluginId: string | undefined;
+  let message = `no renderer player for ${protocol}:${deviceId}`;
+
+  for (const binding of bindings) {
+    const declaredBy = plugins.find((p) => !p.declared || p.declared.includes(binding.protocol));
+    if (plugins.length > 0 && !declaredBy) {
+      code = "UNSUPPORTED_PROTOCOL";
+      message = `no enabled renderer declares protocol ${binding.protocol}`;
+      continue;
+    }
+    try {
+      const player = createRendererPlayer(binding.protocol, binding.deviceId ?? deviceId);
+      if (!player) {
+        code = plugins.length ? "OFFLINE" : "PLUGIN_NOT_LOADED";
+        pluginId = declaredBy?.id;
+        message = declaredBy
+          ? `plugin ${declaredBy.id} returned null`
+          : `no enabled renderer plugin for protocol ${binding.protocol}`;
+        continue;
+      }
+      const fallback = binding.protocol !== protocol;
+      const line =
+        `renderer resolve deviceId=${deviceId} protocol=${binding.protocol} ` +
+        `requested=${protocol}` +
+        (declaredBy ? ` plugin=${declaredBy.id}` : "") +
+        ` binding=${binding.priority ?? DEFAULT_BINDING_PRIORITY} code=OK ms=${Date.now() - started}` +
+        (fallback ? " fallback=1" : "");
+      if (fallback || multiBindingEnabled()) log.info(line);
+      else log.debug(line);
+      return { ok: true, resolved: { player, binding, protocol: binding.protocol } };
+    } catch (e: any) {
+      code = "PLUGIN_ERROR";
+      pluginId = declaredBy?.id;
+      message = String(e?.message || e);
+      // 不吞异常:原文入日志(含设备/协议/插件),同时把 code 交给调用方。
+      log.error(
+        `renderer resolve deviceId=${deviceId} protocol=${binding.protocol} ` +
+          `plugin=${declaredBy?.id ?? "unknown"} code=PLUGIN_ERROR`,
+        { err: e?.message || e },
+      );
+    }
+  }
+
+  const error: RendererResolveError = {
+    code,
+    retryable: RESOLVE_RETRYABLE[code],
+    deviceId,
+    protocol,
+    ...(pluginId ? { pluginId } : {}),
+    message,
+  };
+  warnResolve(error);
+  return { ok: false, error };
+}
+
+/** 把结构化解析错误转成可抛异常(组播成员加入等「不可静默」路径使用)。 */
+export function rendererResolveThrow(error: RendererResolveError): Error {
+  return Object.assign(
+    new Error(
+      `renderer resolve failed: code=${error.code} protocol=${error.protocol} deviceId=${error.deviceId}` +
+        (error.pluginId ? ` plugin=${error.pluginId}` : "") +
+        `: ${error.message}`,
+    ),
+    {
+      code: error.code,
+      retryable: error.retryable,
+      protocol: error.protocol,
+      deviceId: error.deviceId,
+      ...(error.pluginId ? { pluginId: error.pluginId } : {}),
+    },
+  );
 }

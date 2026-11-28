@@ -85,6 +85,8 @@ vi.mock("../../src/services/dlna/control.js", () => ({
 // 阶段 1:QueueController 经 createRendererPlayer("dlna", id) 取播放器。
 // 测试把门面接回本文件 dlna/control 的假工厂,保持原有断言(注册 / 对齐 / 拒连)。
 vi.mock("../../src/services/pluginAccess.js", () => ({
+  // 阶段 5.4/5.5d:bindings 解析错误码时会读插件清单;本文件只验队列行为,清单置空。
+  getEnabledRendererPlugins: () => [],
   createRendererPlayer: (protocol: string, deviceId: string) => {
     // 阶段 2:AirPlay 门面接回本文件 airplay/protocolPlayer 的假工厂。
     if (protocol === "airplay") {

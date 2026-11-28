@@ -25,7 +25,7 @@ export const airplayRendererManifest: PluginManifest = {
   capabilities: ["renderer"],
   // 阶段 5.1/5.2:自述归属协议 + 播放器能力位(开放集合)。核心据此筛选/查能力,不认插件名。
   protocols: ["airplay"],
-  playerCapabilities: ["play", "pause", "seek", "volume"],
+  playerCapabilities: ["play", "pause", "seek", "volume", "next_previous"],
   // 内置渲染器一律不可停用(2026-11-27 用户裁决):AirPlay 是内建投屏主链路之一,
   // 服务随进程启动常驻;停机函数仅由进程停机路径使用,管理页开关不再联动。
   defaultEnabled: true,
@@ -123,6 +123,25 @@ export const airplayRendererPlugin: RendererPlugin = {
     if (protocol !== "airplay") return null;
     if (!hasAirPlayDevice(deviceId)) return null;
     return createAirPlayPlayerForDevice(deviceId);
+  },
+  /**
+   * 阶段 5.4 / V19:设备健康。三种「不出声」在这里可区分:
+   * - 禁用 → disabled;AP2 未配对 → needsSetup + ap2-unpaired;mDNS 不在线 → offline。
+   * 只读设备视图,不发起网络探测(health 查询每 5s 一次)。
+   */
+  getDeviceHealth(deviceId: string) {
+    const d = listAirPlayDevices().find((x) => x.id === deviceId);
+    if (!d) return { available: false, needsSetup: false, setupReason: "not-found", lastError: null };
+    if (d.disabled) return { available: false, needsSetup: false, setupReason: "disabled", lastError: null };
+    if (d.ap2Capable && !d.ap2Paired) {
+      return { available: false, needsSetup: true, setupReason: "ap2-unpaired", lastError: null };
+    }
+    return {
+      available: !!d.available,
+      needsSetup: false,
+      ...(d.available ? {} : { setupReason: "offline" }),
+      lastError: null,
+    };
   },
   async discover() {
     return listAirPlayDevices().map((d) => ({

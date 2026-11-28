@@ -69,6 +69,10 @@ import {
   tryArmSendspinBorrow,
   userIdOfLocalPeer,
 } from "./shared.js";
+import { getRendererCapabilities } from "../../services/pluginAccess.js";
+import { attachRendererHealth } from "../../services/player/rendererHealth.js";
+import { deviceConfigSchema, readDeviceConfig, saveDeviceConfig } from "../../services/player/deviceConfig.js";
+import { resolveRendererDetailed } from "../../services/player/bindings.js";
 
 /** 启动期设备列表的队列瘦身:保留 isActive / total / 当前曲,丢弃整条队列与内部预探测
  *  字段(preProbe / shuffleOrder)。完整响应会把每台设备整个队列的歌曲对象都带上
@@ -87,6 +91,12 @@ function slimQueueForStartup(q: any): any {
     currentIndex: cur ? 0 : -1,
     items: cur ? [cur] : [],
   };
+}
+
+/** 阶段 5.2:按设备暴露能力位(插件声明;未声明 = 全支持)。未找到插件 → 不带字段。 */
+function capabilitiesFor(protocol: string, deviceId: string): { capabilities?: string[] } {
+  const caps = getRendererCapabilities(protocol, deviceId);
+  return caps ? { capabilities: caps } : {};
 }
 
 /**
@@ -116,8 +126,11 @@ app.get("/v1/peers", (c) => {
   // ?slim=1:Web 启动期拉「设备列表」专用,队列压成「当前曲 + total」(见 slimQueueForStartup)。
   const slim = c.req.query("slim") === "1";
   const peers = decoratePeersForClient(pm.listWithQueues(), user?.id ?? "", !!user?.isAdmin, clientIdOf(c), includeHidden);
+  // 阶段 5.4:设备型 peer 附带插件健康(离线 / 未配置 / 插件未加载)。缓存读、后台刷新,
+  // 首次无缓存不带字段(纯增量)。
+  const withHealth = attachRendererHealth(peers);
   return c.json({
-    peers: slim ? peers.map((p: any) => ({ ...p, queue: slimQueueForStartup(p.queue) })) : peers,
+    peers: slim ? withHealth.map((p: any) => ({ ...p, queue: slimQueueForStartup(p.queue) })) : withHealth,
   });
 });
 
@@ -1366,6 +1379,75 @@ app.get("/v1/peers/:peerId", (c) => {
   return c.json({ peer: { ...p, queue: getPeerManager().getQueueSnapshot(peerId) } });
 });
 
+// ==================== 阶段 5.7:设备级配置(插件自治) ====================
+// 未实现 getDeviceConfigSchema 的插件 → supported:false + 空 schema,前端不渲染任何
+// 新增字段(5.7a)。写入顺序 = 校验 → onConfigChanged → 落库;失败不写库(5.7c)。
+function devicePeer(c: any): { protocol: string; deviceId: string } | null {
+  const peerId = decodePeerId(c);
+  const parsed = parsePeerId(peerId);
+  if (!parsed || parsed.kind === "local" || parsed.kind === "group") return null;
+  return { protocol: parsed.kind, deviceId: parsed.id };
+}
+
+app.get("/v1/peers/:peerId/device-config", (c) => {
+  const target = devicePeer(c);
+  if (!target) return c.json(apiError(BusinessErrorCode.INVALID_PARAM, "errors.renderer.invalidPeerId"), 400);
+  const schema = deviceConfigSchema(target.protocol);
+  if (!schema) return c.json({ supported: false, schema: [], config: {} });
+  return c.json({ supported: true, schema, config: readDeviceConfig(target.deviceId) });
+});
+
+app.put("/v1/peers/:peerId/device-config", async (c) => {
+  const target = devicePeer(c);
+  if (!target) return c.json(apiError(BusinessErrorCode.INVALID_PARAM, "errors.renderer.invalidPeerId"), 400);
+  const body = (await c.req.json().catch(() => ({}))) as any;
+  const input = body && typeof body === "object" && "config" in body ? body.config : body;
+  const saved = await saveDeviceConfig(target.protocol, target.deviceId, input);
+  if (!saved.ok) {
+    return c.json(
+      {
+        success: false,
+        code: saved.error.code,
+        error: saved.error.message,
+        ...(saved.error.field ? { field: saved.error.field } : {}),
+      },
+      400,
+    );
+  }
+  return c.json({ success: true, supported: true, config: saved.config });
+});
+
+// ==================== 阶段 5.5d:解析诊断(machine code) ====================
+// 只用于诊断「为什么这台设备投不出去」;正常播放路径不依赖它。
+// 返回稳定的 RendererResolveError.code,便于 UI 区分「离线」与「协议未加载」。
+app.get("/v1/peers/:peerId/resolve", (c) => {
+  const target = devicePeer(c);
+  if (!target) return c.json(apiError(BusinessErrorCode.INVALID_PARAM, "errors.renderer.invalidPeerId"), 400);
+  const outcome = resolveRendererDetailed(target.deviceId, target.protocol);
+  if (outcome.ok) {
+    return c.json({
+      ok: true,
+      protocol: outcome.resolved.protocol,
+      binding: outcome.resolved.binding,
+    });
+  }
+  const err = outcome.error;
+  return c.json(
+    {
+      success: false,
+      code: err.code,
+      retryable: err.retryable,
+      protocol: err.protocol,
+      deviceId: err.deviceId,
+      ...(err.pluginId ? { pluginId: err.pluginId } : {}),
+      error: err.message,
+    },
+    err.code === "OFFLINE" || err.code === "PLUGIN_ERROR"
+      ? apiErrorStatus(BusinessErrorCode.UNAVAILABLE)
+      : apiErrorStatus(BusinessErrorCode.INVALID_PARAM),
+  );
+});
+
 app.get("/v1/peers/:peerId/status", async (c) => {
   const peerId = decodePeerId(c);
   const parsed = parsePeerId(peerId);
@@ -1406,7 +1488,7 @@ app.get("/v1/peers/:peerId/status", async (c) => {
       }
       // 队列版本号(4.12.9):客户端据此判断队列是否真的变了,只有变了才拉 /queue。
       // 此前客户端每 2s 无条件整包重拉(4216 首的群组队列 404,654 B)。
-      return c.json({ ...status, queueRevision: getQueueController().queueRevision(deviceId), speed: getQueueController().getPlaybackSpeed(deviceId) });
+      return c.json({ ...status, ...capabilitiesFor(parsed.kind, deviceId), queueRevision: getQueueController().queueRevision(deviceId), speed: getQueueController().getPlaybackSpeed(deviceId) });
     } catch (e: any) { return c.json(apiInternalError(e), 500); }
   }
   if (parsed.kind === "group") {
@@ -1491,7 +1573,7 @@ app.get("/v1/peers/:peerId/status", async (c) => {
       st.duration = hold.duration;
       st.state = "PLAYING";
     }
-    return c.json({ ...st, queueRevision: getQueueController().queueRevision(parsed.id), speed: getQueueController().getPlaybackSpeed(parsed.id) });
+    return c.json({ ...st, ...capabilitiesFor(parsed.kind, parsed.id), queueRevision: getQueueController().queueRevision(parsed.id), speed: getQueueController().getPlaybackSpeed(parsed.id) });
   }
   // sendspin:进程内播放器的实时状态(Position/Duration 由推流引擎驱动)。
   if (parsed.kind === "sendspin") {
@@ -1525,6 +1607,7 @@ app.get("/v1/peers/:peerId/status", async (c) => {
         speed: getQueueController().getPlaybackSpeed(parsed.id),
         volume: vol.volume,
         muted: vol.muted,
+        ...capabilitiesFor(parsed.kind, parsed.id),
         // 当前曲:各端靠 media.songId 变化刷新歌词/封面,缺了切歌后还挂第一首。
         // 2026-11-26 兜底:群组播放时泵组名是 ug:<gid>,裸 clientId 查 currentMedia 恒空
         // ⇒ ESP32 的 songId/封面全丢;空时按宿主组队列 currentIndex 补(duration 校验)。

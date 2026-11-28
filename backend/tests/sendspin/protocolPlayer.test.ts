@@ -13,6 +13,7 @@ import { describe, it, expect, beforeAll, afterAll, vi } from "vitest";
 vi.mock("../../src/services/pluginAccess.js", async () => {
   const real = await import("../../src/services/sendspin/protocolPlayer.js");
   return {
+    getEnabledRendererPlugins: () => [],
     createRendererPlayer: (protocol: string, deviceId: string) =>
       protocol === "sendspin" ? real.createSendspinProtocolPlayer(deviceId) : null,
   };

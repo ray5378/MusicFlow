@@ -338,6 +338,8 @@ export const usePlayerStore = defineStore("player", () => {
     // 上一次同步时的服务端队列版本号(/status 的 queueRevision)。
     // 轮询只在它变化时拉一次窗口 —— 覆盖「没换歌但队列变了」(远端插歌/删歌/排序)。
     lastQueueRevision: number | null;
+    // 服务端 /status 暴露的能力位(阶段 5.2):空 = 未知,按全支持处理(与旧后端一致)。
+    capabilities: string[];
     // 服务端预探测状态位(2026-09-11):随 queue 快照/WS 透传,仅右上角轻提示消费。
     preProbe: { ready: number; scanned: number; misses: number; exhausted: boolean; cooldownUntil: number | null; at: number } | null;
     // 当前队列的「服务端内容来源」。非 null 时起播走主通道
@@ -391,6 +393,7 @@ export const usePlayerStore = defineStore("player", () => {
         lastQueueRevision: null,
         contentOrigin: null,
         preProbe: null,
+        capabilities: [],
       };
       remoteStates.set(peerId, raw);
       // IMPORTANT: reactive Map wraps the value in a proxy on set, so the
@@ -425,6 +428,30 @@ export const usePlayerStore = defineStore("player", () => {
   const canSetPlaybackRate = computed(
     () => !isRemotePeer.value || !currentPeerId.value.startsWith("local:"),
   );
+
+  // ==================== 能力位:按设备声明渲染控件(阶段 5.2c) ====================
+  // 语义:能力位缺失 = 未知 → 全支持(保证旧后端/旧插件行为不变);只有服务端
+  // 明确声明「没有某能力」时才隐藏/禁用对应控件。绝不按协议名分支。
+  const FULL_PLAYER_CAPABILITIES = [
+    "play",
+    "pause",
+    "seek",
+    "volume",
+    "mute",
+    "next_previous",
+    "set_members",
+    "accurate_time",
+    "gapless",
+  ];
+  const activeCapabilities = computed<string[]>(() => {
+    const st = activeRemote.value;
+    if (!st || !st.capabilities.length) return FULL_PLAYER_CAPABILITIES;
+    return st.capabilities;
+  });
+  const canSeekRemote = computed(() => activeCapabilities.value.includes("seek"));
+  const canVolumeRemote = computed(() => activeCapabilities.value.includes("volume"));
+  const canPauseRemote = computed(() => activeCapabilities.value.includes("pause"));
+  const canNextPrevRemote = computed(() => activeCapabilities.value.includes("next_previous"));
   /** UI 显示用的倍速:远端态显示远端档位(轮询同步),本机态显示本地档位。 */
   const uiPlaybackRate = computed(() =>
     isRemotePeer.value ? (activeRemote.value?.speed ?? 1) : playbackRate.value,
@@ -1636,6 +1663,9 @@ export const usePlayerStore = defineStore("player", () => {
           if (typeof s.speed === "number" && !speedStale) {
             st.speed = s.speed;
           }
+          // 能力位(阶段 5.2):只按设备声明渲染控件,不再按协议名猜。
+          // 旧后端无该字段 → 空数组 → computed 回落全支持(行为不变)。
+          st.capabilities = Array.isArray(s.capabilities) ? s.capabilities.map(String) : [];
 
           const media = s.media;
           // 当前曲在本地队列里的条目(用于识别 kind=study;窗口合并保证当前曲在队列中)。
@@ -2753,6 +2783,8 @@ export const usePlayerStore = defineStore("player", () => {
     studyRate, setStudyRate, skipBy, isStudyPlaying, reportStudyProgress,
     // 倍速:远端(投屏播放器/群组)与本地共用同一控件,落点由当前播放端决定
     uiPlaybackRate, setPlaybackRate, canSetPlaybackRate,
+    // 能力位(阶段 5.2c):控件按设备声明渲染;缺失 = 全支持
+    activeCapabilities, canSeekRemote, canVolumeRemote, canPauseRemote, canNextPrevRemote,
     removeFromQueue, clearQueue, getCoverUrl, loadLyrics, updateCurrentLyric,
     toggleLyrics, togglePlaylistPanel, togglePlayMode,
     // cast lifecycle (投屏)
