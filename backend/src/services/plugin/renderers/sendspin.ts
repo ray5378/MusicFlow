@@ -255,7 +255,7 @@ export const sendspinRendererPlugin: RendererPlugin = {
   },
 
   // ---- 播放器页模块(B3) ----
-  playerPageModules(): PlayerPageModuleSchema[] {
+  playerPageModules(ctx: PlayerPageContext): PlayerPageModuleSchema[] {
     return [{
       id: "sendspin",
       titleKey: "groups.sendspinDevices",
@@ -264,17 +264,56 @@ export const sendspinRendererPlugin: RendererPlugin = {
       order: 40,
       supportsScan: true,
       layout: "list",
-      moduleActions: [],
+      // 旧页的「添加播放器」属于管理入口(POST /v1/sendspin/dial = adminMiddleware)。
+      // 新页默认生效后这个入口随旧页一起下线,等于管理员再也无法手动添加监听中的
+      // 播放器 —— 这里按权限下发给管理员,普通账号连按钮都不出现。
+      moduleActions: ctx.isAdmin ? [{
+        key: "add-dial-target",
+        labelKey: "groups.sendspinAdd",
+        icon: "Plus",
+        dialog: {
+          titleKey: "groups.sendspinAdd",
+          fields: [
+            {
+              key: "host",
+              labelKey: "groups.sendspinDialHost",
+              type: "text",
+              required: true,
+              maxlength: 253,
+              placeholderKey: "groups.sendspinDialPh",
+              helpKey: "groups.sendspinDialTip",
+            },
+            {
+              key: "port",
+              labelKey: "groups.sendspinDialPort",
+              type: "number",
+              required: true,
+              min: 1,
+              max: 65535,
+              step: 1,
+              defaultValue: 8928,
+            },
+          ],
+        },
+        request: {
+          method: "POST",
+          url: "/v1/sendspin/dial",
+          body: { host: "{{host}}", port: "{{port}}" },
+        },
+        successKey: "groups.sendspinDialStarted",
+      }] : [],
     }];
   },
   async playerPageRows(_moduleId: string, ctx: PlayerPageContext): Promise<PlayerPageRow[]> {
     const { getSendspinFront } = await import("../../../services/sendspin/index.js");
     const srv = getSendspinFront();
     if (!srv) return [];
-    const { getDeviceDisabled, listDisabledDeviceIds, listKnownDeviceIds } =
+    const { getDeviceDisabled, getDeviceLastHost, listDisabledDeviceIds, listKnownDeviceIds } =
       await import("../../../services/sendspin/deviceState.js");
     const store: any = (srv as any).pairingStore;
     const live = new Set<string>();
+    // 在线拨号连接的 host:port —— 对应的「已记住的拨号目标」不再单独出行。
+    const onlineDialKeys = new Set<string>();
     const rows: PlayerPageRow[] = [];
     const build = (dev: {
       clientId: string; name: string; roles?: string[]; legacy?: boolean; paired?: boolean;
@@ -357,6 +396,24 @@ export const sendspinRendererPlugin: RendererPlugin = {
             successKey: "groups.sendspinUnpaired",
           });
         }
+        // 明文直连 legacy 设备没有配对记录可解 —— 旧页的「解绑」解的是
+        // 「服务端记住的拨号目标」:撤销重连,连接保持、行仍在线。
+        // 新页默认生效后若丢了这条,管理员就无法停止对它的自动重拨。
+        if (dev.legacy && dev.host) {
+          actions.push({
+            key: "unbind-target",
+            labelKey: "groups.sendspinUnpair",
+            icon: "Link2Off",
+            variant: "danger",
+            confirmKey: "groups.sendspinUnbindTargetConfirm",
+            request: {
+              method: "DELETE",
+              url: "/v1/sendspin/dial-targets",
+              body: { host: dev.host, port: dev.port ?? 0 },
+            },
+            successKey: "groups.sendspinUnbound",
+          });
+        }
       }
       return {
         key: `sendspin:${cid}`,
@@ -382,6 +439,7 @@ export const sendspinRendererPlugin: RendererPlugin = {
       if (!conn.clientId) continue;
       const cid = conn.clientId;
       live.add(cid);
+      if (conn.dialed && conn.dialHost) onlineDialKeys.add(`${conn.dialHost}:${conn.dialPort ?? 0}`);
       const rec = store?.getRecord(cid);
       rows.push(build({
         clientId: cid,
@@ -392,6 +450,10 @@ export const sendspinRendererPlugin: RendererPlugin = {
         approved: store?.isApproved(cid) ?? false,
         disabled: getDeviceDisabled(cid),
         online: true,
+        // 服务端主动拨出的连接:host/port 就是「已记住的拨号目标」,在线行的
+        // 「解绑」据此撤销自动重拨(明文直连 legacy 没有配对记录可解)。
+        host: conn.dialed ? String(conn.dialHost || "") : undefined,
+        port: conn.dialed ? (Number(conn.dialPort) || 0) : undefined,
       }));
     }
     const offline = new Map<string, boolean>();
@@ -407,6 +469,68 @@ export const sendspinRendererPlugin: RendererPlugin = {
         disabled,
         online: false,
       }));
+    }
+    // ③ 已记住但当前离线的拨号目标(只有 host:port,没有 clientId)。
+    // 旧页把它们并入设备列表(连接 / 解绑);新页默认生效后不并 = 这类目标
+    // 在界面上完全消失,用户既连不上也删不掉。已经有档案行(设备连过)的按
+    // host 去重 —— 删除语义同样是「忘掉该 host 的全部目标」。
+    const knownHosts = new Set<string>();
+    for (const cid of new Set<string>([...live, ...listKnownDeviceIds(), ...listDisabledDeviceIds()])) {
+      try {
+        const h = getDeviceLastHost(cid);
+        if (h) knownHosts.add(h);
+      } catch { /* 档案不可读时按未知处理 */ }
+    }
+    const { listDialTargets } = await import("../../../services/sendspin/index.js");
+    let targets: { host?: string; port?: number }[] = [];
+    try {
+      targets = await listDialTargets();
+    } catch { /* 目标列表不可读 = 本轮不出这些行 */ }
+    for (const tg of targets) {
+      const host = String(tg?.host || "");
+      const port = Number(tg?.port) || 0;
+      if (!host || !port) continue;
+      if (onlineDialKeys.has(`${host}:${port}`)) continue;
+      if (knownHosts.has(host)) continue;
+      const targetActions: PlayerPageRow["actions"] = [];
+      // 拨号与解绑都是管理员接口(adminMiddleware),不给普通账号下发点了就 403 的按钮。
+      if (ctx.isAdmin) {
+        targetActions.push({
+          key: "reconnect-target",
+          labelKey: "groups.sendspinReconnect",
+          icon: "RefreshCw",
+          request: {
+            method: "POST",
+            url: "/v1/sendspin/dial",
+            body: { host, port },
+          },
+          successKey: "groups.sendspinDialStarted",
+        });
+        targetActions.push({
+          key: "unbind-target",
+          labelKey: "groups.sendspinUnpair",
+          icon: "Link2Off",
+          variant: "danger",
+          confirmKey: "groups.sendspinUnbindTargetConfirm",
+          request: {
+            method: "DELETE",
+            url: "/v1/sendspin/dial-targets",
+            body: { host, port },
+          },
+          successKey: "groups.sendspinUnbound",
+        });
+      }
+      rows.push({
+        key: `sendspin:target:${host}:${port}`,
+        title: `${host}:${port}`,
+        icon: "Speaker",
+        available: false,
+        tags: [
+          { textKey: "groups.sendspinTargetTag", type: "info" },
+          { textKey: "groups.offline", type: "warning" },
+        ],
+        actions: targetActions,
+      });
     }
     return rows;
   },

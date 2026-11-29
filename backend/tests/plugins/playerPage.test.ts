@@ -5,6 +5,7 @@ import { describe, it, expect } from "vitest";
 import type { PlayerPageContext, PlayerPageModuleSchema } from "../../src/plugins/types.js";
 import { clientPageManifest, clientPagePlugin } from "../../src/services/plugin/playerPage/client.js";
 import { groupPageManifest, groupPagePlugin } from "../../src/services/plugin/playerPage/group.js";
+import { sendspinRendererPlugin } from "../../src/services/plugin/renderers/sendspin.js";
 import { validatePlayerPageModules, validatePlayerPageRows } from "../../src/services/playerPage/schema.js";
 
 const ctx: PlayerPageContext = {
@@ -42,6 +43,31 @@ describe("内置 playerPage 插件(客户端 / 群组)", () => {
   it("群组成员候选 key 认领 group-members 前缀", async () => {
     expect(Array.isArray(await groupPagePlugin.options!("group-members", ctx))).toBe(true);
     expect(await groupPagePlugin.options!("unknown-key", ctx)).toBeUndefined();
+  });
+});
+
+describe("Sendspin 播放器页模块(旧页管理入口对齐)", () => {
+  const modulesOf = (c: PlayerPageContext) => {
+    expect(sendspinRendererPlugin.playerPageModules).toBeTypeOf("function");
+    return validatePlayerPageModules(sendspinRendererPlugin.playerPageModules!(c));
+  };
+
+  it("管理员可见「添加播放器」,且字段 schema 合法", () => {
+    const [mod] = modulesOf(ctx);
+    expect(mod.id).toBe("sendspin");
+    const add = mod.moduleActions.find((a) => a.key === "add-dial-target");
+    expect(add).toMatchObject({
+      labelKey: "groups.sendspinAdd",
+      request: { method: "POST", url: "/v1/sendspin/dial" },
+    });
+    expect(add?.dialog?.fields.map((f) => f.key)).toEqual(["host", "port"]);
+    // host/port 经 {{key}} 填进请求体,而不是拼进 URL。
+    expect(add?.request?.body).toEqual({ host: "{{host}}", port: "{{port}}" });
+  });
+
+  it("普通账号不下发管理动作", () => {
+    const [mod] = modulesOf({ ...ctx, isAdmin: false, perms: { use: true, manage: false } });
+    expect(mod.moduleActions).toEqual([]);
   });
 });
 
