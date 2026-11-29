@@ -75,15 +75,15 @@ afterEach(() => {
 });
 
 describe("逐设备投递窗口 — broadcast tick(修复点)", () => {
-  it("无 holdDepth ⇒ 缺省窗口:前沿 +9s 的帧不投(与旧行为一致)", () => {
+  it("无 holdDepth ⇒ 缺省窗口:前沿 +13s 的帧不投(与旧行为一致)", () => {
     const { g, srv } = groupWith(["dev-a"]);
     const now = nowUs();
     seedEpoch(g);
-    addRingFrame(g, now + 9_000_000n);
+    addRingFrame(g, now + 13_000_000n);
     srv.setBridgeBacklog({}); // 无数据
     const b = g.bridges.get("dev-a") as any;
     (g as any).bridgeBroadcastTick(now);
-    // 9s 远超缺省 2s(+ahead)窗口 ⇒ 不投
+    // 13s 远超 8s(+ahead)窗口 ⇒ 不投
     expect(b.pushed.length).toBe(0);
   });
 
@@ -117,7 +117,7 @@ describe("逐设备投递窗口 — broadcast tick(修复点)", () => {
     const { g, srv } = groupWith(["dev-a"]);
     const now = nowUs();
     seedEpoch(g);
-    addRingFrame(g, now + 9_000_000n);
+    addRingFrame(g, now + 13_000_000n);
     srv.setBridgeBacklog({ "dev-a": 100 });
     const b = g.bridges.get("dev-a") as any;
     (g as any).bridgeBroadcastTick(now);

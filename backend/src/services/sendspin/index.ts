@@ -1353,6 +1353,18 @@ function redialTick(): void {
         retryStates.delete(key);
         bumpDialEpoch(key); // 成功后同样推进代际,防止更早的在途回调再续窗口
         log.info(`sendspin 重拨成功: ${key}`);
+        // [2026-11-29] 240 ESP32 实证:设备会「先完成激活、随即关闭 socket」
+        // (admission: keep admitted),于是每 60s 被 mDNS 刷新触发一次重复拨号,
+        // 直接打断在播链路。成功回调后复查:连接已不在 ⇒ 视为重复拨号,抑制 5min。
+        const flapTimer = setTimeout(() => {
+          try {
+            if (!srv.isConnectedTo(host, port)) {
+              srv.suppressRedial(host, port, "dial-flapped");
+              log.warn(`sendspin 拨号瞬断(设备可能已有在线链路): ${key} ⇒ 抑制自动重拨 5min`);
+            }
+          } catch { /* 仅诊断增强,失败不影响主流程 */ }
+        }, 8000);
+        (flapTimer as any).unref?.();
       })
       .catch((e: any) => {
         if ((dialEpochs.get(key) ?? 0) !== epoch) return; // 旧代:忽略

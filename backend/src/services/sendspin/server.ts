@@ -60,6 +60,7 @@ import {
   BRIDGE_SELFHEAL_RETIME_SHIFT_MAX_US,
   BRIDGE_RAOP_FRAME_US,
   BRIDGE_TRANSPORT_RECOVERY_GUARD_MS,
+  LATE_FRAME_DROP_GRACE_US,
 } from "./constants.js";
 import { selfhealBus } from "./selfhealBus.js";
 import { nowUs } from "./clock.js";
@@ -129,8 +130,10 @@ const BRIDGE_DRAIN_SILENCE_SLICE_US = 25_000;
  *  上限必须覆盖音源解析预算,不能让"补静音比空窗先结束"。 */
 const BRIDGE_GAP_FILL_MAX_MS = 40_000;
 /** [治本 v3 2026-11-25] 填洞的「环头超视界量」上限(µs)。环头只比视界多出这一点点时,
- *  说明是切歌真空(真机 05:04: 环头 5.8s / 视界 5.5s ⇒ 0.3s);超过则说明内容整体
- *  在远处(如单测 ① 环头 15s),整体前移更高效 —— 否则要 38 拍(9.5s)才填得到。 */
+ *  说明是切歌/取源真空;超过则说明内容整体在远处(如单测 ① 环头 15s),整体前移更高效。
+ *  [2026-11-29 修可闻缺口] 2s → 8s:240 21:16 实证「环头超视界 5.1s」被这条门挡掉,
+ *  填洞不触发 ⇒ cand=0 连续 5s ⇒ 游标 stale ⇒ 重锚清缓冲 + 设备负向 Lost sync(-5.69s),
+ *  可闻 5s 空洞。填洞本身只覆盖 [cursor, horizon](≤5.5s),上限抬高不会灌几十秒静音。 */
 const BRIDGE_HOLE_OVERSHOOT_MAX_US = 2_000_000;
 /** [治本 v4 2026-11-25] `continuity=1` 允许「接续」的前提:时间线是干净的。
  *  `bridgeTimelineOffsetUs` 越过 ±1s 说明这条时间线已被死锁重基准打歪 —— 此时
@@ -873,6 +876,13 @@ export class SendspinGroup {
     if (this.continuityHandoff) this.continuityProgressAtMs = nowMs;
   }
   timelineBaseUs = 0n;
+  /** [R1 2026-11-29] 组级**持久**时间线尾(内容轴 µs)。跨泵代次保留:
+   *  `timelineBaseUs` 是「本泵当前游标」,泵换代后归零;这里的值只增不减,
+   *  用来给新泵锚点兜底 —— 新时间戳不得低于设备已经收过的帧,否则设备判
+   *  「时间戳倒退」并报负向 Lost sync(240 20:06 实证)。
+   *  清零点 = 已向设备发过边界的路径(`close()` 非接续 / `clearPlayback` /
+   *  `finishPlayback`),那些路径的旧时间线已作废。 */
+  timelineTailUs = 0n;
   /** 当前播曲(由 ProtocolPlayer.playMedia 写入,供 pollState/自动切歌判定)。 */
   current: { songId: string; title?: string; artist?: string; album?: string; coverArt?: string; mime?: string; durationMs: number } | null = null;
   /** 自然曲终「冻结时长」(对齐 MA `metadata_role.freeze_progress()` —— MA
@@ -1118,6 +1128,14 @@ export class SendspinGroup {
       if (min === null || f < min) min = f;
     }
     return min;
+  }
+
+  /** [R1] 直连成员**已收到**的最大内容前沿(µs)。0 = 无可用成员。
+   *  新泵锚点的兜底上界之一:任何成员收过的帧都不能被新时间戳反超(倒退)。 */
+  maxDirectMemberFrontUs(): bigint {
+    let max = 0n;
+    for (const c of this.members) if (c.issuedFrontUs > max) max = c.issuedFrontUs;
+    return max;
   }
 
 
@@ -1541,7 +1559,7 @@ export class SendspinGroup {
     // 否则游标一贴视界，投递速率就恒等于消费速率（1.0x），设备缓冲永远停在首灌
     // 水平涨不上去（真机 13:03：inQMs 卡 1575 不涨、ring 空、budgetMs 想补但无货）。
     // 设备持有 3.5s 仍 < 其容量 4.16s；切歌 lead 自适应到 3.9s。
-    const BRIDGE_FEED_CAP_US = 5_000_000;
+    const BRIDGE_FEED_CAP_US = 8_000_000;
     for (const [deviceId, handle] of this.bridges) {
       const horizonInit = now + BigInt(BRIDGE_FEED_CAP_US) + ahead;
       // [P0 2026-11-25 死锁根因] 游标缺失 ≠ 内容绝对 0。旧 `?? 0n` 在 start-seek
@@ -1588,9 +1606,16 @@ export class SendspinGroup {
         );
         if (reanchor) {
           this.bridgeReanchors.set(deviceId, (this.bridgeReanchors.get(deviceId) ?? 0) + 1);
-          try {
-            handle.sendBoundary("seek");
-          } catch { /* 单设备重锚失败不连累组 */ }
+          // [2026-11-29 修可闻缺口] 这里**不再** sendBoundary("seek"):游标落后是
+          // 「投递缺口」而不是「时间线换域」,清设备缓冲只会把同一个缺口放大成
+          // 「静音 + 设备侧负向 Lost sync」(240 21:16 实证 -5.69s / 1.7s 静音)。
+          // 只推进游标(跳过拿不到的内容),让桥 hole-fill / 自然排空承接;时间域
+          // 真正变化(换代/seek/rehost)才由对应路径发 BOUNDARY。
+          this.server.log(
+            "warn",
+            `bridge-cursor-skip dev=${deviceId} lagMs=${Math.round(Number(staleLagUs) / 1000)} ` +
+              `⇒ 只推进游标,不清缓冲/不发 BOUNDARY(避免设备负向 Lost sync)`,
+          );
         }
       } else if (cursor > ceil) {
         // 超前兜底：游标拉回 now（理论上投递循环受 horizonFinal 约束，不会触发）
@@ -3074,6 +3099,10 @@ export class SendspinGroup {
 
     // 帧头不带 send_ahead(见 sendAudio 注释),设备用的是它自己的(未协商时默认
     // 800ms)。组公共值就是我们对它的最佳估计,与锚点用的是同一个量。
+    // [R5 2026-11-29] 目标 = now + max(send_ahead, LATE_JOINER_MIN_LEAD) + 一档传输余量:
+    //   near-now(不跟随组预填充尾),回填量再按容量/字节双闸裁剪;余量只买首帧
+    //   到达后不被设备判 late 的保险(≈0.1s,不影响与老成员的同步 —— 老成员在
+    //   同一墙钟到达该 ts 时播的正是同一块)。
     const sendAheadUs = Math.max(this.commonSendAheadUs(), LATE_JOIN_MARGIN_US);
     const target = nowUs() + BigInt(sendAheadUs + LATE_JOIN_MARGIN_US);
     let startIdx = -1;
@@ -3163,11 +3192,42 @@ export class SendspinGroup {
       try {
         c.sendJson("stream/clear", {});
       } catch { /* 单成员发送失败不连累其余 */ }
+      // [R1] 设备已清缓冲 ⇒ 旧时间线的「已发未播」记账一并作废。
+      c.resetIssuedTimeline?.();
     }
     // 桥:切歌/seek 清缓冲 → BOUNDARY{track}(不拆会话;§6.2「clearPlayback 发 boundary」)。
     for (const b of this.bridges.values()) {
       try { b.sendBoundary("track"); } catch { /* 单桥失败不连累 */ }
     }
+    // [R1] 已向设备发边界 ⇒ 持久时间线尾作废,新泵从近端重锚。
+    this.timelineTailUs = 0n;
+  }
+
+  /** [R2 2026-11-29] 时间线回退幅度过大时的**受控重置**(由泵按「每首最多一次」调用)。
+   *
+   *  场景:新泵锚点被旧时间线尾抬高超过 `ANCHOR_REBASE_CLEAR_US`。继续等 = 几十秒
+   *  静默;直接回退 = 设备手里还有旧队列 ⇒ 时间戳倒退 ⇒ 负向 Lost sync。
+   *  故先让设备真正丢掉旧缓冲(`stream/clear`),再作废旧时间线记账与桥水位,
+   *  之后新泵从近端重锚就是干净的。重宣告放进 pendingAnnounces,首帧到达时兑现。
+   *  @returns 实际清掉的直连成员数。 */
+  resetTimelineForRebase(reason: string): number {
+    let n = 0;
+    for (const c of this.members) {
+      try { c.sendJson("stream/clear", {}); n++; } catch { /* 单成员失败不连累其余 */ }
+      if (!this.pendingAnnounces.includes(c)) this.pendingAnnounces.push(c);
+      c.resetIssuedTimeline?.();
+    }
+    for (const b of this.bridges.values()) {
+      try { b.sendBoundary("track"); } catch { /* 单桥失败不连累 */ }
+    }
+    this.bridgeWatermarks.clear();
+    this.timelineTailUs = 0n;
+    this.server.log(
+      "warn",
+      `sendspin boundary-shift-reset group=${this.name} reason=${reason} members=${n} ` +
+        `⇒ stream/clear + 重宣告 + 旧时间线记账作废`,
+    );
+    return n;
   }
 
   /** `silentState=true`: 只发 `stream/end` 收尾流,**不发 `group/update(stopped)`**。
@@ -3181,11 +3241,15 @@ export class SendspinGroup {
       this.server.log("info", `finishPlayback member=${c.clientId} legacy=${c.legacy} ws=${(c as any).ws?.readyState} registered=${reg === c}`);
       c.sendJson("stream/end", {});
       if (!opts?.silentState) c.sendGroupUpdate();
+      // [R1] 流已结束 ⇒ 旧时间线的已发记账作废(设备回 IDLE,不会再有旧队列)。
+      c.resetIssuedTimeline?.();
     }
     // 桥:流收尾 → BOUNDARY{stop}(airplay 侧据此进入收尾;§6.2)。
     for (const b of this.bridges.values()) {
       try { b.sendBoundary("stop"); } catch { /* 单桥失败不连累 */ }
     }
+    // [R1] 已向设备发边界 ⇒ 持久时间线尾作废。
+    this.timelineTailUs = 0n;
   }
   /** 关闭全部编码器(含 flac 的 ffmpeg 持续进程),返回关掉的数量(供回收上报)。
    *  ⚠️ BLK-02:**不得**在这里清 bridges —— seek 走 playGroupCore 内的 g.close(),
@@ -3230,6 +3294,9 @@ export class SendspinGroup {
     }
     this.keepRingForNextPush = false;
     this.recentByGroup.clear();
+    // [R1] ring 已清 + 调用方随后必发边界消息 ⇒ 持久时间线尾作废。
+    // 接续路径走上面的 keepBridgeDelivery 分支提前 return,不会误清。
+    this.timelineTailUs = 0n;
     // 桥投递定时器随 ring 清空失去数据源;桥句柄本身保留(BLK-02 热复用),
     // 下批音频进 pushFrame 或重锚 notifyBridgeGeneration 会按需重启定时器。
     // 水位一并作废(ring 已清,旧水位对应的帧不存在了)。
@@ -3323,6 +3390,26 @@ export const SINK_RECOVERY_L2_MS = 300_000;
 export const SINK_RESUME_COOLDOWN_MS = 10 * 60_000;
 export const SINK_WATCH_CONNECT_GRACE_MS = 10_000;// 建连后不判
 export const SINK_WATCH_PREFILL_MAX_MS = 60_000;  // 预填充迟迟不 settle 的硬回退(见 sampleSinkHealth)
+
+/** 直连成员投递窗口诊断状态(**仅日志**,不参与任何门控/投递判据)。 */
+type DirectSendDiag = {
+  windowStartMs: number;
+  /** 上一次 `_sendAudioNow` 的墙钟(跨窗口保留,用于窗口首帧的间隔)。 */
+  lastSendAt: number;
+  wasPlaying: boolean;
+  sentFrames: number;
+  sentBytes: number;
+  maxGapMs: number;
+  maxGapAt: number;
+  gapPlaying: boolean;
+  blockedStartMs: number;
+  blockedReason: "capacity" | "bridge" | "prefill" | null;
+  blockedMsCapacity: number;
+  blockedMsPrefill: number;
+  blockedMsBridge: number;
+  /** 收到 `client/state` 的累计条数(诊断:设备是否上报)。 */
+  clientStateCount: number;
+};
 
 export class SendspinConnection {
   id: string;
@@ -3448,11 +3535,26 @@ export class SendspinConnection {
   issuedFrontUs = 0n;
   /** 队列超上限时丢弃的最旧帧数（对齐 MA late-drop，必须可观测）。 */
   droppedByQueueCap = 0;
+  /** [R4 2026-11-29] 入队前判定「可听时刻已过」而丢弃的帧数。对齐 MA
+   *  `connection.py::_check_late_binary`：时间戳换算出的可听时刻已过去超过宽限
+   *  (`LATE_FRAME_DROP_GRACE_US`)就丢，**不重传**（协议无序号/NACK）。 */
+  lateDropped = 0;
+  private lastLateDropLogAt = 0;
   private audioGateLogAt = 0;
   /** 直连成员 tick 节流时刻(ms)。**仅日志**,不参与任何判据(见 emitDirectTick)。 */
   private directTickAt = 0;
   /** 投递闸「首次启用」日志去重（每连接只打一条，确认闸真的开了）。 */
   private audioGateLogged = false;
+
+  /** ---- 直连成员投递窗口统计(2026-11-29,**只读诊断**)----
+   *  目的:长期区分「服务端没喂动」与「设备没消费」:
+   *   - `sentFrames/sentBytes` 为 0 且 `blockedMsBridge` 高 ⇒ 服务端被门控挡住;
+   *   - 实际发送持续但听感静音 + `clientStateSeen=false` ⇒ 设备无遥测/网络侧。
+   *  **纯观测**:不参与任何门控/投递判据,不改变 `canAccept` 语义与发送顺序。
+   *  用单一对象承载,避免给每条连接加十几个散字段;10s 窗口。 */
+  private diag: DirectSendDiag | null = null;
+  /** `canAccept` 最近一次失败的具体闸门(**只读诊断**,成功时为 null)。 */
+  private lastGateBlockReason: "capacity" | "bridge" | "prefill" | null = null;
 
   /** 设备在 `client/hello` 里宣告的**最高采样率**(Hz,见 `parseHelloSupportedFormats`)。
    *  0 = 未宣告(旧固件)→ 出流按缺省 48000。用于「设置面板回显」+「出流目标采样率
@@ -3510,6 +3612,8 @@ export class SendspinConnection {
       }
       // 顺带做一次「设备是否还在消费」采样 —— 复用本心跳轮,不新增定时器。
       this.sampleSinkHealth();
+      // 顺带收口 10s 投递诊断窗口(只读):即使一帧都发不出去也按时落 gate-stat。
+      this.diagFlush();
     }, HEARTBEAT_INTERVAL_MS);
     this.heartbeatTimer.unref?.();
     ws.on("close", () => {
@@ -3852,6 +3956,8 @@ export class SendspinConnection {
     }
     const first = !this.stateReported;
     this.stateReported = true;
+    // 只读诊断计数:设备是否上报遥测(无需额外日志,现有下方日志已覆盖每条)。
+    this.diagState().clientStateCount += 1;
     // 首次上报打**完整原始 payload**(截断 600B):排查「设备到底报了什么」
     // 时不必再改代码重编。设备只在状态变化时才发,量可控。
     if (first) {
@@ -4350,6 +4456,24 @@ export class SendspinConnection {
    *  不传时视为同一值（无补偿成员）。 */
   sendAudio(tsUs: bigint, codecData: Uint8Array, baseTsUs?: bigint, durUs = BRIDGE_GEN_LOSS_FRAME_US): void {
     if (this.ws.readyState !== WebSocket.OPEN) return;
+    // [R4] 可听时刻已过的帧在入队前就丢：设备收到也只会判 late(或立刻吐字节)，
+    // 留着只会占容量/前沿记账，并把真正的迟到统计埋掉。不重传(协议无序号)。
+    if (this.frameAlreadyLate(tsUs)) {
+      this.lateDropped++;
+      const now = Date.now();
+      if (now - this.lastLateDropLogAt > 30_000) {
+        this.lastLateDropLogAt = now;
+        this.server.log(
+          "warn",
+          `sendspin 丢弃迟到帧 累计=${this.lateDropped} client=${this.clientId ?? ""} ` +
+            `tsVsNowMs=${Math.round((Number(tsUs) - now * 1000) / 1000)}`,
+        );
+      }
+      this.emitDirectTick();
+      return;
+    }
+    // 10s 窗口统计(只读):即使被门控挡住、一帧都没发,也要周期性落 gate-stat。
+    this.diagFlush();
     this.emitDirectTick();
     if (!this.audioGateOn()) {
       this._sendAudioNow(tsUs, codecData);
@@ -4416,6 +4540,7 @@ export class SendspinConnection {
         queueFrames: this.audioQueue.length,
         queueBytes: this.audioQueueBytes,
         droppedFrames: this.droppedByQueueCap,
+        lateDropped: this.lateDropped,
         deviceState: this.clientSyncState,
         available: this.clientAvailable,
         capacityBytes: this.bufferCapacityBytes,
@@ -4440,14 +4565,25 @@ export class SendspinConnection {
    *      (B, D] 重发一遍（ts 重叠 ⇒ 重复播放），D < B 会给设备留 `(D, B]` 空洞。 */
   private canAccept(bytes: number, baseTsUs: bigint, durUs: number): boolean {
     const endUs = baseTsUs + BigInt(Math.round(durUs));
-    if (this.bufferCapacityBytes > 0 && this.issuedBytes + bytes > this.bufferCapacityBytes) return false;
+    // 每道闸命中时记下原因(只读诊断):优先级与下方 return 顺序完全一致。
+    if (this.bufferCapacityBytes > 0 && this.issuedBytes + bytes > this.bufferCapacityBytes) {
+      this.lastGateBlockReason = "capacity";
+      return false;
+    }
     const b = this.group?.bridgeTrimCursorUs?.() ?? null;
-    if (b !== null && b !== 0n && endUs > b) return false;
+    if (b !== null && b !== 0n && endUs > b) {
+      this.lastGateBlockReason = "bridge";
+      return false;
+    }
     // ③ 设备侧期望水位（`prefill_buffer_ms` 档位，用户可调）：组内**统一**上界，
     //    使各成员实收前沿都贴住同一个值（相互差 <= 数帧）⇒ 取 min 时重叠极小。
     //    ⇒ 该档位实际就是「混合组改速延迟」的旋钮：设 5 秒，混合组就约 5 秒生效。
     const pfMs = this.group?.prefillWantedMsCache ?? 0;
-    if (pfMs > 0 && endUs > nowUs() + BigInt(Math.round(pfMs * 1000))) return false;
+    if (pfMs > 0 && endUs > nowUs() + BigInt(Math.round(pfMs * 1000))) {
+      this.lastGateBlockReason = "prefill";
+      return false;
+    }
+    this.lastGateBlockReason = null;
     return true;
   }
 
@@ -4460,12 +4596,21 @@ export class SendspinConnection {
       this.audioQueue.length = 0;
       this.audioQueueBytes = 0;
       this.stopAudioTimer();
+      this.diagUnblock(Date.now());
       return;
     }
+    // 心跳/发送都会调到这里:保证被门控长期挡住时窗口仍能按时收口。
+    this.diagFlush();
     let guard = 0;
     while (this.audioQueue.length > 0 && guard++ < 4096) {
       const head = this.audioQueue[0];
-      if (!this.canAccept(head.data.length, head.baseTsUs, head.durUs)) break;
+      if (!this.canAccept(head.data.length, head.baseTsUs, head.durUs)) {
+        // 只读诊断:按 canAccept 本轮实际命中的那道闸累计「无法出队」时长。
+        this.diagMarkBlocked(this.lastGateBlockReason);
+        break;
+      }
+      // 任一帧成功出队 ⇒ 阻断窗口到此结束(见 diagMarkBlocked/diagFlush)。
+      this.diagUnblock(Date.now());
       this.audioQueue.shift();
       this.audioQueueBytes -= head.data.length;
       this._sendAudioNow(head.tsUs, head.data);
@@ -4475,7 +4620,10 @@ export class SendspinConnection {
       if (endUs > this.issuedFrontUs) this.issuedFrontUs = endUs;
     }
     this.prunePlayed(nowUs());
-    if (this.audioQueue.length === 0) this.stopAudioTimer();
+    if (this.audioQueue.length === 0) {
+      this.diagUnblock(Date.now());
+      this.stopAudioTimer();
+    }
   }
 
   /** 把「已播完」的记账移出（对齐 aiosendspin `BufferTracker.prune_consumed`）。
@@ -4488,6 +4636,29 @@ export class SendspinConnection {
     }
     if (k > 0) this.issuedFrames.splice(0, k);
     if (this.issuedBytes < 0) this.issuedBytes = 0;
+  }
+
+  /** [R1] 作废旧时间线的「已发未播」记账(设备已收到 clear/end 边界时调用)。
+   *  不清的话容量闸仍把旧帧算作占用 ⇒ 新时间线首帧被误判「装不下」而卡住。 */
+  resetIssuedTimeline(): void {
+    this.audioQueue.length = 0;
+    this.audioQueueBytes = 0;
+    this.stopAudioTimer();
+    this.issuedFrames.length = 0;
+    this.issuedBytes = 0;
+    this.issuedFrontUs = 0n;
+    this.lastGateBlockReason = null;
+    this.diagUnblock(Date.now());
+  }
+
+  /** [R4] 该帧的可听时刻是否已过去超过宽限。
+   *  协议帧头不带 send_ahead(9B),设备按自己的 `ts - send_ahead` 出音;
+   *  `send_ahead` 取组公共公式(已含 output_delay),与锚点同源。 */
+  private frameAlreadyLate(tsUs: bigint): boolean {
+    if (tsUs <= 0n) return false;
+    const sendAheadUs = this.group?.commonSendAheadUs?.() ?? 0;
+    const playUs = tsUs - BigInt(Math.max(0, Math.round(sendAheadUs)));
+    return nowUs() - playUs > BigInt(LATE_FRAME_DROP_GRACE_US);
   }
 
   private ensureAudioTimer(): void {
@@ -4507,12 +4678,178 @@ export class SendspinConnection {
    *  ⚠️ 曾多塞 4B send_ahead(13B 头)，设备把其当成 FLAC 数据前 4 字节 → 首字节 0x00 ≠ 0xFF
    *     → 每包 `Serious error decoding FLAC file` → 完全无声。见 framing.ts packAudioChunk。 */
   private _sendAudioNow(tsUs: bigint, codecData: Uint8Array): void {
+    // 只读窗口统计:发送次数/字节 + 相邻两次发送的最大间隔。`lastSendAt` 跨窗口保留,
+    // 故窗口首帧的间隔由上一窗口的最后一次发送算出(需求口径)。
+    const d = this.diagState();
+    const now = Date.now();
+    const playing = this.diagPlaying();
+    if (playing) {
+      if (!d.wasPlaying) {
+        // 刚进入播放:不把暂停/空闲的空档算成发送间隔。
+        d.wasPlaying = true;
+        d.lastSendAt = 0;
+      }
+      if (d.lastSendAt > 0) {
+        const gap = now - d.lastSendAt;
+        if (gap > d.maxGapMs) {
+          d.maxGapMs = gap;
+          if (gap >= 400) {
+            d.maxGapAt = now;
+            d.gapPlaying = true;
+          }
+        }
+      }
+    } else {
+      d.wasPlaying = false;
+      d.lastSendAt = 0;
+    }
+    d.lastSendAt = now;
+    d.sentFrames += 1;
+    d.sentBytes += codecData.length;
     const pkt = packAudioChunk(tsUs, codecData);
     if (this.legacy) {
       this.ws.send(Buffer.from(pkt), { binary: true });
       return;
     }
     this._sendPlain(pkt);
+  }
+
+  /** 懒初始化诊断窗口状态(兼容测试里 `Object.create(prototype)` 的裸对象)。 */
+  private diagState() {
+    if (!this.diag) {
+      this.diag = {
+        windowStartMs: Date.now(),
+        lastSendAt: 0,
+        wasPlaying: false,
+        sentFrames: 0,
+        sentBytes: 0,
+        maxGapMs: 0,
+        maxGapAt: 0,
+        gapPlaying: false,
+        blockedStartMs: 0,
+        blockedReason: null,
+        blockedMsCapacity: 0,
+        blockedMsPrefill: 0,
+        blockedMsBridge: 0,
+        clientStateCount: 0,
+      };
+    }
+    return this.diag;
+  }
+
+  /** 「播放中」判据:组内有当前曲且未暂停。仅用于解释发送间隔,不参与门控。 */
+  private diagPlaying(): boolean {
+    const g = this.group;
+    return !!g && !!g.current && !g.paused;
+  }
+
+  /** 开始/切换阻断计时。reason 变化时先把上一段时长记到旧原因,避免串账。 */
+  private diagMarkBlocked(reason: "capacity" | "bridge" | "prefill" | null, now = Date.now()): void {
+    const d = this.diagState();
+    if (!reason) return;
+    if (d.blockedStartMs > 0 && d.blockedReason && d.blockedReason !== reason) {
+      this.diagAccrueBlocked(d, now);
+      d.blockedStartMs = now;
+    } else if (d.blockedStartMs === 0) {
+      d.blockedStartMs = now;
+    }
+    d.blockedReason = reason;
+  }
+
+  /** 成功出队 / 连接关闭:结束当前阻断段。 */
+  private diagUnblock(now: number): void {
+    const d = this.diagState();
+    if (d.blockedStartMs > 0) this.diagAccrueBlocked(d, now);
+    d.blockedStartMs = 0;
+    d.blockedReason = null;
+  }
+
+  private diagAccrueBlocked(d: DirectSendDiag, now: number): void {
+    if (d.blockedStartMs <= 0 || !d.blockedReason || now <= d.blockedStartMs) return;
+    const ms = now - d.blockedStartMs;
+    if (d.blockedReason === "capacity") d.blockedMsCapacity += ms;
+    else if (d.blockedReason === "bridge") d.blockedMsBridge += ms;
+    else d.blockedMsPrefill += ms;
+  }
+
+  /** `bridgeTrimCursorUs() - nowUs()`,桥不存在则 null。负数 = 游标已落后墙钟。 */
+  private diagBridgeCursorLeadMs(): number | null {
+    const b = this.group?.bridgeTrimCursorUs?.() ?? null;
+    if (b === null) return null;
+    return Math.round(Number(b - nowUs()) / 1000);
+  }
+
+  private diagIssuedAheadMs(): number {
+    // [2026-11-29 修指标] 必须与 issuedFrontUs 同源(host monotonic µs),
+    // 旧实现拿 Date.now()*1000 相减 ⇒ 恒为 0,误判「设备缓冲永远空」。
+    return Math.max(0, Math.round((Number(this.issuedFrontUs) - Number(nowUs())) / 1000));
+  }
+
+  /** 每 10s 收口一次窗口并输出 `sendspin-gate-stat`(仅在播放中/本窗口有发送时)。
+   *  **只读**:不改变队列、门控或发送顺序;不 await、不阻塞。 */
+  private diagFlush(): void {
+    const d = this.diagState();
+    const now = Date.now();
+    if (now - d.windowStartMs < 10_000) return;
+    // 窗口结束仍被阻断:先把 [blockStart, now] 记到当前原因,再从 now 续到下一窗口。
+    if (d.blockedStartMs > 0) {
+      this.diagAccrueBlocked(d, now);
+      d.blockedStartMs = now;
+    }
+    const g = this.group;
+    const playing = this.diagPlaying();
+    // 只对直连 sendspin 成员输出:桥成员不是 WS 连接、不走本类;空闲时也不刷屏。
+    if (playing || d.sentFrames > 0) {
+      const state = this.sinkHealth === "stalled" ? "stalled" : (this.clientSyncState ?? "live");
+      const stat = {
+        client: this.clientId ?? this.id,
+        state,
+        sentFrames: d.sentFrames,
+        sentBytes: d.sentBytes,
+        maxSendGapMs: Math.round(d.maxGapMs),
+        blockedMsCapacity: Math.round(d.blockedMsCapacity),
+        blockedMsPrefill: Math.round(d.blockedMsPrefill),
+        blockedMsBridge: Math.round(d.blockedMsBridge),
+        queueFrames: this.audioQueue?.length ?? 0,
+        queueBytes: this.audioQueueBytes ?? 0,
+        issuedAheadMs: this.diagIssuedAheadMs(),
+        bridgeCursorLeadMs: this.diagBridgeCursorLeadMs(),
+        prefillMs: g?.prefillWantedMsCache ?? 0,
+        clientStateSeen: this.stateReported === true,
+        clientStateCount: d.clientStateCount,
+        clientAvailable: this.clientAvailable,
+        clientSyncState: this.clientSyncState,
+      };
+      this.server.log("info", `sendspin-gate-stat ${JSON.stringify(stat)}`);
+      if (d.maxGapMs >= 400 && d.gapPlaying) {
+        // 只保留一条 WARN/窗口(取窗口内最大间隔),避免刷屏。
+        const gapEvt = {
+          client: this.clientId ?? this.id,
+          state,
+          gapMs: Math.round(d.maxGapMs),
+          at: new Date(d.maxGapAt || now).toISOString(),
+          queueFrames: stat.queueFrames,
+          issuedAheadMs: stat.issuedAheadMs,
+          bridgeCursorLeadMs: stat.bridgeCursorLeadMs,
+          blockedMsCapacity: stat.blockedMsCapacity,
+          blockedMsPrefill: stat.blockedMsPrefill,
+          blockedMsBridge: stat.blockedMsBridge,
+          clientStateSeen: stat.clientStateSeen,
+          available: this.clientAvailable,
+        };
+        this.server.log("warn", `sendspin-audio-gap ${JSON.stringify(gapEvt)}`);
+      }
+    }
+    // 重置本窗口累计(阻断段已按上面结转;lastSendAt/wasPlaying 跨窗口保留)。
+    d.windowStartMs = now;
+    d.sentFrames = 0;
+    d.sentBytes = 0;
+    d.maxGapMs = 0;
+    d.maxGapAt = 0;
+    d.gapPlaying = false;
+    d.blockedMsCapacity = 0;
+    d.blockedMsPrefill = 0;
+    d.blockedMsBridge = 0;
   }
 
   /** 新曲起播宣告流格式。真实播放器(9.x / sendspin-cpp / legacy)在收到

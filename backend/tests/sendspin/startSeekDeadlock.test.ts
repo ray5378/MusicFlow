@@ -430,10 +430,10 @@ describe("start-seek 死锁修复(P0)", () => {
     const epoch = (g as any).bridgeContentEpoch;
     const key = (g as any).encoderKey("pcm", 100);
     (g as any).bcEpoch.set(key, epoch);
-    (g as any).frozenSendAheadUs = 500_000; // 固定 ahead ⇒ 视界 = now+5s+0.5s = 5.5s
+    (g as any).frozenSendAheadUs = 500_000; // 固定 ahead ⇒ 视界 = now+8s+0.5s = 8.5s
     (g as any).bcCursor.set("dev-a", now + 4_000_000n); // 游标已推到 4s
-    // 环从 now+5.8s 起 1400 帧 ⇒ 4s~5.8s 之间是真空(超视界 0.3s, 填洞应在 3 拍内跨过)
-    for (let i = 0; i < 1400; i++) addRingFrame(g, now + 5_800_000n + BigInt(i) * 25_000n, epoch);
+    // 环从 now+8.8s 起 1400 帧 ⇒ 4s~8.8s 之间是真空(超视界 0.3s, 填洞应在 3 拍内跨过)
+    for (let i = 0; i < 1400; i++) addRingFrame(g, now + 8_800_000n + BigInt(i) * 25_000n, epoch);
     (g as any).deliveredPeak = 1400 * 48_000;
     (g as any).encoders.set(key, new PhaseEncoder());
 

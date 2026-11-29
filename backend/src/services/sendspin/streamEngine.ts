@@ -29,6 +29,8 @@ import {
   BRIDGE_TRACK_KEEP_QUEUE_ENABLED,
   PREFILL_BUFFER_MAX_MS,
   PREFILL_BUFFER_MIN_MS,
+  ANCHOR_REBASE_CLEAR_US,
+  ANCHOR_REBASE_SIGNIFICANT_US,
 } from "./constants.js";
 import { paceBumpBus } from "./paceBumpBus.js";
 import { streamToContentSec } from "../player/playbackSpeed.js";
@@ -1328,6 +1330,10 @@ export class GroupPump {
   /** S7 背压重查间隔(ms)；测试注入 0 —— setTimeout(0) 仍让出事件循环，
    *  用例借此验证等待**不会同步自旋**（饿死事件循环 = 看门狗误杀，2026-09-22 教训）。 */
   headroomPollMs = 100;
+  /** [2026-11-29] 背压日志节流:稳态每拍都会「启动→解除」,原样落 WARN 会刷屏,
+   *  把真正的异常埋掉。按 10s 一档落。 */
+  private headroomLogAt = 0;
+  private headroomLogged = false;
 
   /**
    * 消费驱动产出（S7，广播改造最后一环）：内容前沿超前最落后消费游标超过上限
@@ -1356,17 +1362,27 @@ export class GroupPump {
       const headroom = this.group.pumpHeadroomUs?.();
       if (headroom === null || headroom === undefined || headroom <= PUMP_LOOKAHEAD_DEFAULT_US) {
         if (waitedMs > 0) {
-          logSafe(this.server, "info", `sendspin 泵背压解除 headroomMs=${headroom ?? "null"} 共等待=${waitedMs}ms song=${this.songId}`);
+          // [2026-11-29] 只有本次「启动」日志真的落了,才配一条「解除」;否则稳态
+          // 每拍一启一解会把日志刷满。
+          if (this.headroomLogged) {
+            this.headroomLogged = false;
+            logSafe(this.server, "info", `sendspin 泵背压解除 headroomMs=${headroom ?? "null"} 共等待=${waitedMs}ms song=${this.songId}`);
+          }
         }
         return;
       }
       if (waitedMs === 0) {
-        logSafe(
-          this.server,
-          "warn",
-          `sendspin 泵背压启动 headroomMs=${Math.round(headroom / 1000)} 上限Ms=${Math.round(PUMP_LOOKAHEAD_DEFAULT_US / 1000)} song=${this.songId}` +
-            `（前沿超前最落后消费游标,暂停产出等待消费追上 —— 对齐 MA sleep_to_limit_buffer）`,
-        );
+        const nowMs = Date.now();
+        if (!this.headroomLogged && nowMs - this.headroomLogAt >= 10_000) {
+          this.headroomLogged = true;
+          this.headroomLogAt = nowMs;
+          logSafe(
+            this.server,
+            "info",
+            `sendspin 泵背压启动 headroomMs=${Math.round(headroom / 1000)} 上限Ms=${Math.round(PUMP_LOOKAHEAD_DEFAULT_US / 1000)} song=${this.songId}` +
+              `（前沿超前最落后消费游标,暂停产出等待消费追上 —— 对齐 MA sleep_to_limit_buffer;稳态每拍一启一停,日志已按 10s 节流）`,
+          );
+        }
       } else if (
         Math.floor(waitedMs / 60_000) !== Math.floor((waitedMs - this.headroomPollMs) / 60_000)
       ) {
@@ -1783,9 +1799,43 @@ export class GroupPump {
           // 取二者较大值即可:回跳只换内容,时间轴永不倒退;与真值的偏差仅数百 µs,
           // 相对 800ms 的 send_ahead 是噪声级,不影响 delta≈0 的锚点语义。
           // ★ P2:自然接续时锚点 = 接续点;否则原公式。
-          const anchor = contigUs ?? nowUs() + lead;
+          let anchor = contigUs ?? nowUs() + lead;
+          // ★ R1/R2(2026-11-29)组级持久时间线:新泵锚点不得低于「设备已经收过」的
+          //   最大内容前沿。`cursorUs` 是泵内局部游标(每次 play 从 0 起),跨泵代次
+          //   失效 —— 泵重建/子进程重启后若照旧用 now+lead,设备收到的 ts 会比旧队列
+          //   更早,直接报负向 Lost sync(240 20:06 实证)。
+          //   ① 小回退(≤ ANCHOR_REBASE_CLEAR_US):抬到旧尾,时间轴保持单调;
+          //   ② 大回退:旧尾里压着几十秒预填充,等不起 ⇒ 受控重置(clear+重宣告+
+          //      作废旧记账)后从近端重锚。仅非接续路径允许(接续时 contig 本就贴着旧尾)。
+          const tailUs = this.group.timelineTailUs ?? 0n;
+          const memberFrontUs = this.group.maxDirectMemberFrontUs?.() ?? 0n;
+          const persistentTailUs = tailUs > memberFrontUs ? tailUs : memberFrontUs;
+          if (!reseed && persistentTailUs > anchor) {
+            const shiftUs = persistentTailUs - anchor;
+            if (
+              !continuity &&
+              shiftUs > BigInt(ANCHOR_REBASE_CLEAR_US) &&
+              typeof this.group.resetTimelineForRebase === "function"
+            ) {
+              this.group.resetTimelineForRebase("pump-reanchor");
+              // 重置后旧尾/旧前沿归零,anchor 保持 near-now(设备已 clear)。
+            } else {
+              anchor = persistentTailUs;
+              if (shiftUs >= BigInt(ANCHOR_REBASE_SIGNIFICANT_US)) {
+                logSafe(
+                  this.server,
+                  "info",
+                  `sendspin boundary-shift group=${this.group.name} song=${this.songId} ` +
+                    `shiftMs=${Math.round(Number(shiftUs) / 1000)} ` +
+                    `anchorVsNowMs=${Math.round(Number(anchor - nowUs()) / 1000)} ` +
+                    `continuity=${continuity} ⇒ 抬到旧时间线尾(只向前)`,
+                );
+              }
+            }
+          }
           const clamped = anchor > cursorUs ? anchor : cursorUs;
           this.group.timelineBaseUs = clamped;
+          this.group.timelineTailUs = clamped; // [R1] 持久尾:跨泵代次保留
           cursorUs = clamped;
           tsUs = cursorUs;
           // ★ C(2026-11-03)首帧已锚定 ⇒ 空窗续静音收工:此后 tick 若再推进静音尾,
@@ -1883,6 +1933,8 @@ export class GroupPump {
           }
         }
         this.group.timelineBaseUs = cursorUs;
+        // [R1] 组级持久尾同步推进(供下一泵代次/子进程重锚兜底)。
+        this.group.timelineTailUs = cursorUs;
 
         const framePosMs = this.durationMs > 0
           ? Math.min(this.durationMs, i * FRAME_MS + FRAME_MS)

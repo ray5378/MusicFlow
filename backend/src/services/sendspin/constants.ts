@@ -196,4 +196,25 @@ export const BRIDGE_LATE_SELFHEAL_TICKS = 40;
 /** 一次自愈重锚后的冷却(ms)。 */
 export const BRIDGE_TRANSPORT_RECOVERY_GUARD_MS = 30_000;
 
+// ---- R(2026-11-29) 组级时间线：只向前重基准 / send_ahead 下限 / 迟到帧丢弃 ----
+
+/** 时间线「只向前重基准」的显著量级(µs)。对齐 MA `playback.py::ANCHOR_REBASE_SIGNIFICANT_US`。
+ *  新泵锚点被旧时间线尾抬到这个量级 ⇒ 打 `boundary-shift`,便于真机取证。 */
+export const ANCHOR_REBASE_SIGNIFICANT_US = 500_000;
+
+/** 时间线「只向前重基准」的静默容忍上限(µs)。旧时间线尾比新锚点超前超过它,
+ *  说明设备/组里还压着一个深预填充;继续等会把换曲变成几十秒静默 ⇒ 改走
+ *  `stream/clear` + 重宣告 + 作废旧时间线记账,把时间线**显式**拉回近端。 */
+export const ANCHOR_REBASE_CLEAR_US = 1_500_000;
+
+/** send_ahead 的 lead 下限(µs)。对齐 MA `push_stream.py::MIN_LEAD_FLOOR_US = 50_000`:
+ *  设备即使上报更小的 min_buffer,也必须留出这一截,否则绑定实时线程的抖动
+ *  会直接吃掉整块。 */
+export const MIN_LEAD_FLOOR_US = 50_000;
+
+/** 发送前迟到判定的宽限(µs)。对齐 MA `connection.py::_check_late_binary`
+ *  (按 role 的 output_delay 折算出可听时刻,已过才丢;player role 宽限 0 ——
+ *  本仓额外留一个补投周期,吸收调度抖动,避免把「刚好压线」的帧丢掉造成小洞)。 */
+export const LATE_FRAME_DROP_GRACE_US = 250_000;
+
 export type PskCategory = "lt" | "pr" | "sn";

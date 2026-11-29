@@ -78,9 +78,14 @@ export function computeCommonSendAhead(members: SendAheadInput[]): number {
   let maxUs = 0;
   for (const m of members) {
     const minBuffer = positiveOr(m.minBufferMs, DEFAULT_MIN_BUFFER_MS);
-    // MA:live 流不含 required_lead;我们恒为 live 推流,但设备显式报了有效值就以它兜底,
-    // 取二者较大值(保守:满足缓冲与启动开销中更严的那个)。
-    const lead = Math.max(minBuffer, positiveOr(m.requiredLeadTimeMs, 0));
+    // MA 公式:`max(min_buffer, required_lead, MIN_LEAD_FLOOR) + output_delay`。
+    // 50ms 下限见 constants.ts(MIN_LEAD_FLOOR_US):设备报小于它的值时也要留足
+    // 一截,否则实时线程的调度抖动会直接吃掉整块。
+    const lead = Math.max(
+      minBuffer,
+      positiveOr(m.requiredLeadTimeMs, 0),
+      MIN_LEAD_FLOOR_US / 1000,
+    );
     const outDelay = positiveOr(m.outputDelayMs, 0);
     const us = (lead + outDelay) * 1000;
     if (us > maxUs) maxUs = us;
@@ -97,6 +102,7 @@ export type GroupProps = {
 };
 
 import { DEFAULT_SENDSPIN_VOLUME } from "./deviceState.js";
+import { MIN_LEAD_FLOOR_US } from "./constants.js";
 
 export class SendspinGroup {
   id: string;

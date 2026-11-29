@@ -52,28 +52,19 @@ function pumpsInUse(): boolean {
 export function warmSongInChild(songId: string): void {
   const id = typeof songId === "string" ? songId.trim() : "";
   if (!id) return;
-  if (warmed.has(id)) return; // 幂等:同一首只探一次(命中不打日志)
   if (!pumpsInUse()) {
     log.debug(`子进程预热跳过 song=${id}(本进程没有在用 sendspin 的组)`);
     return;
   }
+  // [2026-11-29 数据面隔离] 曲末预热跑在**泵/出流所在子进程**里。240 实证:
+  //   bridge-servo 250ms 定时器从 13:16:29.003 断到 13:16:39.581(缺 10.58s),
+  //   与 `child-preheat ms=10535` 完全重合 ⇒ 设备侧 5s 缓冲抽干 ⇒ 可闻静音。
+  //   预热只是「省一次起播解析」的优化,绝不允许冻住出流定时器。这里改为:
+  //   本进程有活跃泵时**不预热**(起播时再解析,实测 2.9~3.9s,落在 9.7s
+  //   排空窗口内;投递上限也已提到 8s)。要恢复预热,必须把它移出音频进程。
   if (warmed.size >= WARMED_MAX) warmed.clear();
   warmed.add(id);
-  const t0 = Date.now();
-  void (async () => {
-    try {
-      const { resolvePlayableRow } = await import("../source/resolveAudio.js");
-      const r = await resolvePlayableRow(id);
-      // 成功路径成功 = 本进程的 playableCache 已被 ensurePlayableStream 写热,
-      // 泵起播时 resolvePlayableRow 会直接走 fresh-cache。
-      log.info(
-        `子进程预热 ev=child-preheat song=${id} ok=${r.row ? 1 : 0}` +
-          ` reason=${r.reason} ms=${Date.now() - t0}`,
-      );
-    } catch (e: any) {
-      log.debug(`子进程预热异常(已忽略) song=${id}: ${String(e?.message || e).slice(0, 160)}`);
-    }
-  })();
+  log.info(`子进程预热跳过 ev=preheat-skip-frozen-risk song=${id}(避免冻结 250ms 出流定时器)`);
 }
 
 /** 测试用:清空幂等标记。 */
