@@ -10,6 +10,13 @@ import { test, expect, type Page } from "@playwright/test";
 // 两头不靠:解绑按钮因 !paired 不显示,遗忘按钮只挂在离线分支,只能先禁用让它
 // 掉线才有出口,与「解绑后仍保留在这一行」的预期相反。
 //
+// 页面已默认走统一播放器页壳(PlayerPageShell):
+//   GET /rest/api/v1/player-page/modules  → 模块清单(带 rowsUrl)
+//   GET <rowsUrl>                          → 模块行(每个客户端一行)
+// 因此这里 mock 聚合接口下发行,不再 mock 旧的 GET /v1/sendspin/clients 列表。
+// 行上「解绑」按钮仍调用真实动作接口:
+//   - 已配对 → POST /rest/api/v1/sendspin/unpair;
+//   - 明文直连且被记住 → DELETE /rest/api/v1/sendspin/dial-targets。
 // 本文件用 route mock 驱动,不依赖真实局域网设备:
 //   1. legacy + 已拨号 + 在线 → 有「解绑」,点了会 DELETE 拨号目标;
 //   2. 解绑后**行仍在**(只撤销记住,不断开连接),且按钮随之回落;
@@ -80,6 +87,93 @@ function resetState() {
   forgetCalls = [];
 }
 
+/** 按后端 sendspin 插件的 playerPageRows() 形状,把客户端状态转成模块行。 */
+function sendspinRows() {
+  return clients.map((c) => {
+    const shortId = c.clientId.length > 12 ? `…${c.clientId.slice(-8)}` : c.clientId;
+    const actions: any[] = [
+      {
+        key: "rename",
+        labelKey: "groups.rename",
+        icon: "Pencil",
+        clientAction: "rename-peer",
+        componentProps: { peerId: `sendspin:${c.clientId}` },
+      },
+      {
+        key: "device-volume",
+        labelKey: "groups.sendspinDeviceVolume",
+        icon: "Volume2",
+        component: "device-volume",
+        componentProps: { clientId: c.clientId, name: c.name },
+      },
+      {
+        key: "esphome",
+        labelKey: "groups.sendspinEsphomeKey",
+        icon: "KeyRound",
+        component: "esphome-key",
+        componentProps: { clientId: c.clientId, name: c.name },
+      },
+    ];
+    // 一次只解一层、配对优先:已配对解配对,否则解「记住的拨号目标」。
+    if (c.paired) {
+      actions.push({
+        key: "unbind",
+        labelKey: "groups.sendspinUnpair",
+        icon: "Link2Off",
+        variant: "danger",
+        confirmKey: "groups.sendspinUnpairConfirm",
+        request: { method: "POST", url: "/v1/sendspin/unpair", body: { clientId: c.clientId } },
+        successKey: "groups.sendspinUnpaired",
+      });
+    } else if (c.dialed && c.host) {
+      actions.push({
+        key: "unbind",
+        labelKey: "groups.sendspinUnpair",
+        icon: "Link2Off",
+        variant: "danger",
+        confirmKey: "groups.sendspinUnbindTargetConfirm",
+        request: {
+          method: "DELETE",
+          url: "/v1/sendspin/dial-targets",
+          body: { host: c.host, port: c.port },
+        },
+      });
+    }
+    return {
+      key: `sendspin:${c.clientId}`,
+      peerId: `sendspin:${c.clientId}`,
+      title: c.name,
+      subtitle: [shortId, ...(c.roles || [])].filter(Boolean).join(" · "),
+      icon: "Speaker",
+      available: true,
+      disabled: !!c.disabled,
+      tags: [
+        ...(c.legacy ? [{ textKey: "groups.sendspinLegacy", type: "info" }] : []),
+        ...(c.paired
+          ? [{ textKey: "groups.sendspinPaired", type: "success" }]
+          : [{ textKey: "groups.sendspinUnpaired", type: "info" }]),
+        ...(c.disabled ? [{ textKey: "common.disabled", type: "danger" }] : []),
+      ],
+      actions,
+    };
+  });
+}
+
+const MODULES = [
+  {
+    id: "sendspin",
+    pluginId: "sendspin-renderer",
+    titleKey: "groups.sendspinDevices",
+    emptyKey: "groups.noSendspinDevices",
+    icon: "Speaker",
+    order: 40,
+    supportsScan: true,
+    layout: "list",
+    rowsUrl: "/v1/player-page/modules/sendspin/rows",
+    moduleActions: [],
+  },
+];
+
 async function loginAsAdmin(page: Page) {
   const resp = await page.request.post("/rest/api/v1/auth/login", { data: ADMIN });
   expect(resp.ok(), "登录接口应成功(admin/admin)").toBeTruthy();
@@ -140,9 +234,13 @@ test("Sendspin 解绑:明文直连也要有出口,解完行还在", async ({ pag
   await loginAsAdmin(page);
   resetState();
 
-  await page.route("**/rest/api/v1/sendspin/clients", (route) => {
-    route.fulfill({ json: { clients, enabled: true, port: 38927 } });
-  });
+  // mock 聚合接口:模块清单 + 行。
+  await page.route("**/rest/api/v1/player-page/modules", (route) =>
+    route.fulfill({ json: { modules: MODULES } })
+  );
+  await page.route("**/rest/api/v1/player-page/modules/sendspin/rows", (route) =>
+    route.fulfill({ json: { rows: sendspinRows() } })
+  );
   // GET / DELETE 同 URL:按 method 分流(Playwright 的 route 按注册顺序匹配,
   // 故先注册 GET 的 fallback,再由后者拦 DELETE)。
   await page.route("**/rest/api/v1/sendspin/dial-targets", async (route) => {
@@ -167,12 +265,6 @@ test("Sendspin 解绑:明文直连也要有出口,解完行还在", async ({ pag
       },
     });
   });
-  await page.route("**/rest/api/v1/dlna/devices", (route) =>
-    route.fulfill({ json: { devices: [] } })
-  );
-  await page.route("**/rest/api/v1/airplay/devices", (route) =>
-    route.fulfill({ json: { devices: [] } })
-  );
 
   await page.goto("/groups", { waitUntil: "load" });
   await page.locator(".device-row").first().waitFor({ state: "visible", timeout: 10_000 });
@@ -199,8 +291,8 @@ test("Sendspin 解绑:明文直连也要有出口,解完行还在", async ({ pag
 
   // ③ 点解绑:DELETE 正确的 host/port。
   await unbindBtn(page, "客厅 ESP32 明文直连").click();
-  // popconfirm 是 teleport 到 body 的浮层,确认按钮文案取 common.confirm(中文=「确定」)。
-  await page.locator(".el-popconfirm__action").getByRole("button", { name: "确定" }).click();
+  // 新壳统一用 ElMessageBox 二次确认,按钮文案取 common.confirm(中文=「确定」)。
+  await page.locator(".el-message-box__btns").getByRole("button", { name: "确定" }).click();
   await page.waitForTimeout(600);
 
   expect(forgetCalls, "解绑(撤销添加)应发出 DELETE /v1/sendspin/dial-targets").toHaveLength(1);

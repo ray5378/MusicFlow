@@ -1,15 +1,19 @@
 import { test, expect, type Page } from "@playwright/test";
 
 // 播放器页(Groups)设备操作按钮的手机端守卫:
-//  1. 完整交互链路:设备初始启用 → 点击「禁用」(popconfirm 确认) → 后端状态翻转 →
-//     页面重载 → 按钮变「恢复」(离线设备还出现「删除」)——全程在 390px 下断言
+//  1. 完整交互链路:设备初始启用 → 点击「禁用」(确认弹窗) → 后端状态翻转 →
+//     页面重载行 → 按钮变「恢复」(离线设备还出现「删除」)——全程在 390px 下断言
 //     设备行不横向溢出、按钮不重叠、不遮住相邻内容。
-//  2. 用 route mock 驱动状态机(GET 返回当前列表,PUT /disabled 翻转 disabled),
-//     不依赖真实局域网设备即可覆盖"禁用后按钮变多"的最坏布局组合。
+//  2. 页面已默认走统一播放器页壳(PlayerPageShell):
+//       GET /rest/api/v1/player-page/modules  → 模块清单(带 rowsUrl)
+//       GET <rowsUrl>                          → 模块行(每个设备一行)
+//     因此这里 mock 聚合接口下发行,不再 mock 旧的 GET /v1/dlna/devices 列表。
+//     行上的「禁用/恢复」按钮仍调用真实动作接口
+//     PUT /rest/api/v1/dlna/devices/:id/disabled,这条 mock 保留。
 
 const ADMIN = { username: "admin", password: "admin" };
 
-// 状态机:初始为「启用」态,PUT /disabled 翻转,GET 返回当前列表。
+// 状态机:初始为「启用」态,PUT /disabled 翻转,rows 返回当前状态。
 // 设备2 初始离线 → 禁用后出现 恢复/重命名/删除 三按钮(最宽组合)。
 let state = {
   devices: [
@@ -35,6 +39,89 @@ let state = {
     },
   ],
 };
+
+/** 按后端 dlna 插件的 playerPageRows() 形状,把设备状态转成模块行。 */
+function dlnaRows() {
+  return state.devices.map((d) => {
+    const title = (d.alias || d.name || d.id).trim();
+    const peerId = `dlna:${d.id}`;
+    const actions: any[] = [
+      {
+        key: "output",
+        labelKey: "groups.outputConfig",
+        icon: "SlidersHorizontal",
+        component: "audio-output",
+        componentProps: { peerIds: [peerId], title },
+      },
+      {
+        key: "rename",
+        labelKey: "groups.rename",
+        icon: "Pencil",
+        dialog: {
+          titleKey: "groups.renameDevice",
+          fields: [{ key: "alias", labelKey: "groups.rename", type: "text", defaultValue: d.alias || "", maxlength: 50 }],
+        },
+        request: { method: "PUT", url: `/v1/dlna/devices/${encodeURIComponent(d.id)}`, body: { alias: "{{alias}}" } },
+        successKey: "groups.renamed",
+      },
+      {
+        key: "disabled",
+        labelKey: d.disabled ? "groups.enable" : "groups.disable",
+        icon: "CircleSlash",
+        variant: d.disabled ? "default" : "danger",
+        confirmKey: d.disabled ? "groups.enableConfirm" : "groups.disableConfirm",
+        request: {
+          method: "PUT",
+          url: `/v1/dlna/devices/${encodeURIComponent(d.id)}/disabled`,
+          body: { disabled: !d.disabled },
+        },
+        successKey: d.disabled ? "groups.enabledNamed" : "groups.disabledNamed",
+      },
+    ];
+    if (!d.available) {
+      actions.push({
+        key: "delete",
+        labelKey: "groups.delete",
+        icon: "Trash2",
+        variant: "danger",
+        confirmKey: "groups.deleteDeviceConfirm",
+        request: { method: "DELETE", url: `/v1/dlna/devices/${encodeURIComponent(d.id)}` },
+        successKey: "groups.deviceDeleted",
+      });
+    }
+    return {
+      key: peerId,
+      peerId,
+      title,
+      subtitle: d.manufacturer || d.model || "",
+      icon: "Monitor",
+      available: !!d.available,
+      disabled: !!d.disabled,
+      renamed: !!d.alias,
+      tags: [
+        ...(d.available ? [] : [{ textKey: "groups.offline", type: "warning" }]),
+        ...(d.disabled ? [{ textKey: "common.disabled", type: "danger" }] : []),
+        ...(d.alias ? [{ textKey: "groups.renamed", type: "warning" }] : []),
+      ],
+      actions,
+    };
+  });
+}
+
+const MODULES = [
+  {
+    id: "dlna",
+    pluginId: "dlna-renderer",
+    titleKey: "groups.dlnaDevices",
+    emptyKey: "groups.noDlnaDevices",
+    icon: "Monitor",
+    order: 20,
+    supportsScan: true,
+    layout: "list",
+    rowsUrl: "/v1/player-page/modules/dlna/rows",
+    moduleActions: [],
+  },
+];
 
 async function loginAsAdmin(page: Page) {
   const resp = await page.request.post("/rest/api/v1/auth/login", { data: ADMIN });
@@ -99,13 +186,22 @@ async function measureRows(page: Page): Promise<string[]> {
   });
 }
 
+/** 新壳用 ElMessageBox 做二次确认(按钮文案 = common.confirm「确定」)。 */
+async function confirmDialog(page: Page) {
+  await page.locator(".el-message-box__btns").getByRole("button", { name: "确定" }).click();
+}
+
 test("播放器页设备禁用交互链路:手机端(390px)不溢出且不遮挡相邻内容", async ({ page }) => {
   await loginAsAdmin(page);
 
-  // mock:GET 返回当前状态;PUT /disabled 翻转对应设备并回包。
-  await page.route("**/rest/api/v1/dlna/devices", (route) => {
-    route.fulfill({ json: state });
-  });
+  // mock 聚合接口:模块清单 + 每个模块的行;动作接口照旧走真实 URL。
+  await page.route("**/rest/api/v1/player-page/modules", (route) =>
+    route.fulfill({ json: { modules: MODULES } })
+  );
+  await page.route("**/rest/api/v1/player-page/modules/dlna/rows", (route) =>
+    route.fulfill({ json: { rows: dlnaRows() } })
+  );
+  // PUT /disabled 翻转对应设备并回包;随后壳会重新拉 rows。
   await page.route("**/rest/api/v1/dlna/devices/*/disabled", async (route) => {
     const url = route.request().url();
     const id = decodeURIComponent(url.match(/dlna\/devices\/([^/]+)\/disabled/)?.[1] || "");
@@ -117,9 +213,6 @@ test("播放器页设备禁用交互链路:手机端(390px)不溢出且不遮挡
     };
     await route.fulfill({ json: { success: true } });
   });
-  await page.route("**/rest/api/v1/airplay/devices", (route) =>
-    route.fulfill({ json: { devices: [] } })
-  );
 
   await page.goto("/groups", { waitUntil: "load" });
   // 用更窄的 360px 视口模拟小屏手机(390 默认之外的最坏情况)。
@@ -139,7 +232,7 @@ test("播放器页设备禁用交互链路:手机端(390px)不溢出且不遮挡
   // 阶段 2:禁用「离线设备」(最宽组合 → 恢复/重命名/删除)
   const offlineRow = page.locator(".device-row").nth(1);
   await offlineRow.getByRole("button", { name: "禁用" }).click();
-  await page.locator(".el-popconfirm__action").getByRole("button", { name: "禁用" }).click();
+  await confirmDialog(page);
   await page.waitForTimeout(400); // PUT → 重载列表 → 重新渲染
   expect(
     (await measureRows(page)).join("\n"),
@@ -149,7 +242,7 @@ test("播放器页设备禁用交互链路:手机端(390px)不溢出且不遮挡
   // 阶段 3:再禁用「在线设备」(恢复/重命名组合)
   const onlineRow = page.locator(".device-row").first();
   await onlineRow.getByRole("button", { name: "禁用" }).click();
-  await page.locator(".el-popconfirm__action").getByRole("button", { name: "禁用" }).click();
+  await confirmDialog(page);
   await page.waitForTimeout(400);
   expect(
     (await measureRows(page)).join("\n"),
@@ -158,7 +251,7 @@ test("播放器页设备禁用交互链路:手机端(390px)不溢出且不遮挡
 
   // 阶段 4:恢复(反向链路)第一个设备 → 布局仍干净
   await page.locator(".device-row").first().getByRole("button", { name: "恢复" }).click();
-  await page.locator(".el-popconfirm__action").getByRole("button", { name: "恢复" }).click();
+  await confirmDialog(page);
   await page.waitForTimeout(400);
   expect(
     (await measureRows(page)).join("\n"),
