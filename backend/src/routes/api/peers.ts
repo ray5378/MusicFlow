@@ -332,11 +332,23 @@ app.post("/v1/peers/:peerId/queue/play", async (c) => {
   if (isCastPeer(parsed)) {
     // 成员被显式指派播放 → 先脱离活跃组再独立播(MA ensure_player_ungrouped)。
     await detachFromActiveGroups(parsed);
+    // 组 / AirPlay / Sendspin:起点编进本次 cast,禁止「先 0 秒起播、再 seek」。
+    // V30 客户端重连后用整队 + position 恢复进度会走到这里;二次 seek 会让桥
+    // newgen-skip/re-anchor,表现为全屋 3 台设备起播后持续秒卡顿。
+    // 跨设备 DLNA 保持既有「先起播再 seek」例外。
+    const castStartMs =
+      askPosition !== null && askPosition > 0
+        && (parsed.kind === "group" || parsed.kind === "airplay" || parsed.kind === "sendspin")
+        ? Math.round(askPosition * 1000)
+        : undefined;
     try {
-      await getQueueManager().playFrom(parsed.id, items, start, getDlnaBaseUrl(c), undefined, undefined, c.get("user")?.id);
+      await getQueueManager().playFrom(parsed.id, items, start, getDlnaBaseUrl(c), undefined, castStartMs, c.get("user")?.id);
     } catch (e: any) { return c.json(apiInternalError(e), 500); }
     let landed: number | null = null;
-    if (askPosition !== null && await seekPeerToSeconds(peerId, askPosition)) landed = askPosition;
+    if (askPosition !== null) {
+      if (castStartMs !== undefined) landed = askPosition;
+      else if (await seekPeerToSeconds(peerId, askPosition)) landed = askPosition;
+    }
     return c.json({ success: true, position: landed });
   }
   // local:起点随起播交出去(见 seekPeerToSeconds 上方注释)。

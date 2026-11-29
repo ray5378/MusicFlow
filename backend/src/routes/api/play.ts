@@ -82,17 +82,31 @@ app.post("/v1/play", async (c) => {
   // (本机上报有 TTL 与轮询间隔,反而更旧)。
   const askPosition = typeof position === "number" && Number.isFinite(position) ? Math.max(0, position) : null;
   let landedPosition: number | null = null;
+  // 组 / AirPlay / Sendspin:起点必须编进**本次 cast**(playMedia 的 startMs),不能再走
+  // 「先 0 秒起播、再 seek」—— 二次 seek 会让桥 newgen-skip/re-anchor,240 抓包实测
+  // 起播瞬间丢 0.45s 音频(HiVi/iEAST 同时 tsJump)。V30 客户端重连后恢复进度正是
+  // 走这条路径,是「重连后全屋秒卡顿」的直接触发点。
+  // ⚠️ 跨设备 DLNA 仍保持「先起播再 seek」的既有例外(红线,不得统一)。
+  const castStartMs =
+    !enqueue && askPosition !== null && askPosition > 0
+      && (parsed.kind === "group" || parsed.kind === "airplay" || parsed.kind === "sendspin")
+      ? Math.round(askPosition * 1000)
+      : undefined;
   if (isCastPeer(parsed)) {
     try {
       if (enqueue) { await getQueueManager().enqueue(parsed.id, items, baseUrl, user?.id); effectiveStart = 0; }
       // 第 5 参 contentContext 必须传:它是 QueueData 上唯一的「这条队列来自哪个内容」
       // 标记,runPlaylistAutoMatch 靠它与 opts.contentContext 严格比对来确认队列没被换掉。
       // 漏传 => 队列上 contentContext 恒 undefined => 比对恒失败 => 补齐永远不执行。
-      // 第 6 参 ownerUserId:本次播放归属用户(服务端据此写学习记录,按用户隔离)。
+      // 第 6 参 startPositionMs / 第 7 参 ownerUserId:起播即落位 + 本次播放归属用户。
       else effectiveStart = await getQueueManager()
-        .playFrom(parsed.id, items, start, baseUrl, type === "playlist" ? `playlist:${id}` : undefined, undefined, user?.id);
+        .playFrom(parsed.id, items, start, baseUrl, type === "playlist" ? `playlist:${id}` : undefined, castStartMs, user?.id);
     } catch (e: any) { return c.json(apiError(BusinessErrorCode.UPSTREAM_ERROR, e.message || "errors.player.playFailed"), apiErrorStatus(BusinessErrorCode.UPSTREAM_ERROR)); }
-    if (!enqueue && askPosition !== null && await seekPeerToSeconds(peerId, askPosition)) landedPosition = askPosition;
+    if (!enqueue && askPosition !== null) {
+      // 起点已随 cast 落位:不再二次 seek;保留回执语义(客户端据此判断是否要兜底)。
+      if (castStartMs !== undefined) landedPosition = askPosition;
+      else if (await seekPeerToSeconds(peerId, askPosition)) landedPosition = askPosition;
+    }
   } else {
     if (enqueue) { pm.localEnqueue(peerId, c.get("user")?.id, items); effectiveStart = 0; }
     else {
