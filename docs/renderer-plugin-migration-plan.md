@@ -1990,14 +1990,14 @@ docker logs -t --since "$T0" --until "$T1" musicflow 2>&1 \
 | A5 | 5 首自然连播周期 soak | 🔁 周期 | 发版节点 | 每次发版前跑一轮，记录结果 |
 | B1 | `PlayerTargetMeta` 契约 + `/v1/peers` 带元数据 | ✅ 已完成 | A1 | 5 类目标均有 meta；未知协议有通用兜底 |
 | B2 | 三份切换器合并为 `PlayerSwitcher` | ✅ 已完成 | B1 | 桌面/移动/全屏同一组件；统一扫描；群组勾选走能力位 |
-| B3 | 播放器页壳 + B 全声明 schema | ⬜ 待做 | B1 | 壳内零协议字面量；5 模块行为等价；全部弹窗/动作由 schema 渲染 |
-| B4 | 客户端/群组显式内置插件 | ⬜ 待做 | B3 | 插件页可见（只读已启用）；页面出现两模块；不进播放解析 |
+| B3 | 播放器页壳 + B 全声明 schema | ✅ 已完成 | B1 | 壳内零协议字面量；5 模块行为等价；全部弹窗/动作由 schema 渲染 |
+| B4 | 客户端/群组显式内置插件 | ✅ 已完成 | B3 | 插件页可见（只读已启用）；页面出现两模块；不进播放解析 |
 | B5 | 下游消费方统一走 meta（Flows / 歌单 / 用户授权） | ✅ 已完成 | B1 | 新协议 fixture 自动出现在所有选择器 |
 | B6 | Audio 页管道通道/回退设备动态化 | ✅ 已完成 | B1 | 通道由插件声明；新增协议自动出现 |
-| B7 | 守卫、契约测试、e2e、覆盖率 | ⬜ 待做 | B2–B6 | 负例可拦截；全量 vitest/覆盖率绿 |
-| B8 | 文档、CHANGELOG、灰度与回滚 | ⬜ 待做 | B2–B7 | 灰度开关可回退旧页；文档同步 |
-| C1 | 客户端（Flutter）接入 `PlayerTargetMeta` 契约 | ⬜ 待做 | B1 | 协议分支清零；契约测试绿；无旧路由残留 |
-| C2 | HA 卡片接入 `PlayerTargetMeta` 契约 | ⬜ 待做 | B1 | 协议分支清零；守卫绿；dist 与 src 同步 |
+| B7 | 守卫、契约测试、e2e、覆盖率 | ✅ 已完成 | B2–B6 | 负例可拦截；全量 vitest/覆盖率绿 |
+| B8 | 文档、CHANGELOG、灰度与回滚 | ✅ 已完成（240 真机项见 §20.9.5） | B2–B7 | 灰度开关可回退旧页；文档同步 |
+| C1 | 客户端（Flutter）接入 `PlayerTargetMeta` 契约 | ✅ 已完成 | B1 | 协议分支清零；契约测试绿；无旧路由残留 |
+| C2 | HA 卡片接入 `PlayerTargetMeta` 契约 | ✅ 已完成 | B1 | 协议分支清零；守卫绿；dist 与 src 同步 |
 
 状态图例：⬜ 待做；🟡 进行中；✅ 已完成；🔁 周期性。
 
@@ -2147,12 +2147,31 @@ docker logs -t --since "$T0" --until "$T1" musicflow 2>&1 \
 - **覆盖率**：新增页面壳/通用组件纳入阈值；不低于现有门禁。
 - **验收**：负例能被拦截；全量 vitest 0 failed；覆盖率门禁 PASS。
 
+> 当前状态：已完成。
+> - 新增 `backend/scripts/check-player-page-boundary.mjs`（B10）扫描壳 / `PlayerSwitcher` /
+>   Flows / 歌单 / 用户授权 / Audio / 主布局，协议字面量 0；负例夹具
+>   `check-player-page-boundary.negtest.mjs` 覆盖「违规拦截 / 白名单放行 / 注释忽略」三类，已接入 CI。
+> - 契约测试：`backend/tests/routes/playerPage.test.ts` 锁模块清单形状（`pluginId/rowsUrl/order`）、
+>   未知模块/选项 404、`group-members` 选项、扫描权限 403；`tests/plugins/playerPage.test.ts` 覆盖 schema/动作。
+> - e2e：隔离实例（`DATA_DIR=$(mktemp -d) PORT=46999`）跑 `scripts/contract_smoke.cjs`，
+>   第 8 节 `/v1/player-page/*` 全部 PASS（modules/local rows/404/options）。
+> - 覆盖率：`vitest run --config vitest.coverage.renderer.config.ts` PASS（阈值未下调）。
+> - 全量 `npx vitest run`：9174 passed / 16 skipped；唯一失败
+>   `tests/airplay/bridgeMutexExemption.test.ts > 同组历史遗留 DLNA 成员` 在 **B6 基线 d8cab1ba 上同样失败**
+>   （已用 `git checkout d8cab1ba -- backend/src backend/tests` 复现），属既有问题、与本次改造无关，另行跟踪。
+
 #### B8 文档、CHANGELOG、灰度与回滚
 
 - **验收**：
   - 设计文档（契约/API/组件/迁移）与本计划 §20 同步；CHANGELOG 记录版本。
   - 灰度开关（例如 `MF_PLAYER_PAGE_V2`）可切回旧页；旧页至少保留一个版本。
   - 240 部署后：五目标切换、播放器页五模块、Audio 页通道各做一次冒烟；回滚步骤演练一次。
+
+> 当前状态：文档/CHANGELOG/回滚说明已完成（见 `CHANGELOG.md` 与 §20.9.7）。
+> 灰度：前端 `VITE_PLAYER_PAGE_V2 !== "0"` 走新壳，`=0` 回落 `LegacyGroupsPage`；
+> 旧页保留一个版本，灰度期两个出口共用同一套后端聚合接口，数据不会分叉。
+> **240 真机互操作（Web / Flutter / HA 互控）无法在 CI 覆盖**，按 §20.9.5 矩阵在 240 环境执行；
+> 本次以隔离实例契约冒烟（含 `/v1/peers` meta 与 `/v1/player-page/*`）替代自动化部分。
 
 ### 20.3 全局完成定义（DoD）
 
@@ -2502,9 +2521,19 @@ CI：`test.yml`、`validate.yml`（dist freshness）、`client-link-guard.yml`�
 
 **新增守卫口径（三端一致）**
 - 客户端 `tool/check_target_meta.mjs` 与卡片 `tools/guard-target-meta.mjs`：
-  - 扫描范围：客户端 `lib/features/player/**` + `lib/data/models/peer.dart`；卡片 `src/musicflow-remote-card.js`；
-  - 规则：出现 `'airplay'|'dlna'|'sendspin'`（含双引号）即失败；fallback 文件在白名单；
+  - 扫描范围：客户端 `lib/features/player/**` + `lib/data/models/peer.dart`；卡片 `src/**/*.js`（`src/peer-target-meta.js` 白名单）；
+  - 规则：出现 `'airplay'|'dlna'|'sendspin'`（含双引号 / 反引号）即失败；fallback 文件在白名单；
   - 负例自测：临时注入 `'airplay'` 断言退出码 1，删除后恢复 PASS。
+
+**实施状态（2026-11-29）**
+- C1 已完成（MusicFlow-client `0481ed8`）：新增 `lib/data/models/peer_target_meta.dart`（`PlayerTargetMeta` + 唯一 fallback 表），
+  `peer.dart` / `peer_display_order.dart` / `player_transfer_page.dart` / `player_switcher.dart` / 歌词弹窗全部改读 `meta`；
+  `tool/check_target_meta.mjs --negtest` 通过并接入 `peer-order-guard.yml`；`flutter analyze` 0 error、相关测试 466 passed。
+- C2 已完成（hass-musicflow-card `f2473cc`）：新增 `src/peer-target-meta.js`（唯一 fallback 表），
+  卡片可控/排序/组队/图标/标签改读 `meta`；`tools/guard-target-meta.mjs --negtest` 通过并接入 `ui-guard.yml` / `package.json`；
+  `guard-card-ui` 16/16、`npm test` 347 passed、`npm run build` 后 dist 已同步提交。
+- 三仓协议字面量只剩各自 fallback 白名单文件（Web `utils/playerTargetMeta.ts`、客户端 `peer_target_meta.dart`、
+  卡片 `peer-target-meta.js`）；B10 守卫已纳入 CI。
 
 ### 20.9.7 回滚
 

@@ -2,6 +2,18 @@
 
 本文件记录各版本的主要变更。版本号遵循语义化版本，仅在打 `vX.Y.Z` tag 时由 CI 构建并发布（产物：Docker 镜像）。
 
+## [Unreleased]
+
+### Feat 播放器页插件化 + 播放目标元数据统一（迁移计划 §20）
+
+- 渲染器插件新增 `playerPage` 契约（模块 / 行 / 动态选项 / 扫描）；「客户端」「群组」成为显式内置插件（只读、强制启用，不进播放解析）。
+- Web 播放器页改由 `PlayerPageShell` 以 schema 渲染，零协议字面量；`VITE_PLAYER_PAGE_V2=0` 可回落 `LegacyGroupsPage`（旧页保留一个版本）。
+- Flows 目标/控制、歌单 cast 判定、用户播放器授权、Audio 页通道全部改读服务端 `meta` / 插件声明：
+  - 控制勾选项按 `meta.capabilities` 显隐；`GET /v1/access/renderers` 每行补 `meta`。
+  - 音频管道通道由插件自述聚合（`http` 归「客户端」插件）；回退写接口改为 `PUT /v1/pipeline/fallback/:protocol/:deviceId`（旧 DLNA 路径删除，历史设置键兼容）。
+- Flutter 客户端与 HA 卡片接入 `PlayerTargetMeta`：标签/图标/排序/组队/可控全部读 `meta`，各自仅保留一个 fallback 文件；协议字面量守卫（含负例）纳入 CI。
+- 验证：`tsc` / `vue-tsc` / `vite build` 通过；B8 + B10 守卫及负例 PASS；全量 vitest 9174 passed（1 项 AirPlay 既有基线失败另行跟踪）；renderer 覆盖率门禁 PASS；隔离实例 `contract_smoke.cjs` 全 PASS（含 `/v1/peers` meta 与 `/v1/player-page/*`）。
+
 ## [4.15.21] - 2026-11-29
 
 ### Fix Playback Baseline 侧判据假红：泵 tick 累计 silenceChunks 误判为灌静音
