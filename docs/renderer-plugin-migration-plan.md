@@ -1967,3 +1967,354 @@ docker logs -t --since "$T0" --until "$T1" musicflow 2>&1 \
 #### 19.10.3 结论
 
 阶段 5（§13.3）改造点**无未勾选阻塞项**。5 首自然连播继续作为发版前 / 周期性 soak，不进入每次变更门禁；外置渲染器不做，避免引入第二种「假通用」。
+
+后续改造任务与验收标准见 §20。
+
+
+## 20. 后续改造任务与验收标准（2026-11-29 冻结）
+
+> 触发（用户原话）：播放器页要变成壳，本机/AirPlay/DLNA/Sendspin/群组模块由插件声明；本机和群组做新内置插件；切换播放器弹窗也纳入；Audio 页一起改；先把方案做完整再实施。
+>
+> 已拍板：**B 全声明 schema**；本机/群组为**显式内置插件**（插件名：**客户端**、**群组**，强制启用只读）；切换器**只保留一个统一扫描入口**；配对入口**留在播放器管理页**；范围包含**播放器页 + 切换器 + 下游消费方 + Audio 页**。
+>
+> 2026-11-29 变更：B4 由「虚拟隐藏」改为「显式内置插件（客户端/群组）」；仍强制启用、不提供停用开关，避免误关核心页面模块。
+
+### 20.1 任务台账
+
+| 编号 | 任务 | 状态 | 依赖 | 验收摘要 |
+|---|---|---|---|---|
+| A1 | 死接口/空转钩子清理（cast/control、生命周期、getCapabilities、设备配置整套） | 🟡 进行中（代码已改，未提交） | 无 | 契约只剩 manifest/discover/createPlayer/getDeviceHealth；全量回归绿 |
+| A2 | `/v1/peers/:peerId/resolve` 诊断接口节流/缓存 | ⬜ 待做 | 无 | 连续调用不累积 player，日志 30s 节流 |
+| A3 | 内置渲染器开关隐藏的浏览器目检 | ⬜ 待做 | 240 可访问 | 插件页渲染器行只读“已启用”，无开关 |
+| A4 | 守卫 B8 文件清单自动维护 | ⬜ 待做 | 无 | 新增核心文件引用协议字面量时守卫自动变红 |
+| A5 | 5 首自然连播周期 soak | 🔁 周期 | 发版节点 | 每次发版前跑一轮，记录结果 |
+| B1 | `PlayerTargetMeta` 契约 + `/v1/peers` 带元数据 | ⬜ 待做 | A1 | 5 类目标均有 meta；未知协议有通用兜底 |
+| B2 | 三份切换器合并为 `PlayerSwitcher` | ⬜ 待做 | B1 | 桌面/移动/全屏同一组件；统一扫描；群组勾选走能力位 |
+| B3 | 播放器页壳 + B 全声明 schema | ⬜ 待做 | B1 | 壳内零协议字面量；5 模块行为等价；全部弹窗/动作由 schema 渲染 |
+| B4 | 客户端/群组显式内置插件 | ⬜ 待做 | B3 | 插件页可见（只读已启用）；页面出现两模块；不进播放解析 |
+| B5 | 下游消费方统一走 meta（Flows / 歌单 / 用户授权） | ⬜ 待做 | B1 | 新协议 fixture 自动出现在所有选择器 |
+| B6 | Audio 页管道通道/回退设备动态化 | ⬜ 待做 | B1 | 通道由插件声明；新增协议自动出现 |
+| B7 | 守卫、契约测试、e2e、覆盖率 | ⬜ 待做 | B2–B6 | 负例可拦截；全量 vitest/覆盖率绿 |
+| B8 | 文档、CHANGELOG、灰度与回滚 | ⬜ 待做 | B2–B7 | 灰度开关可回退旧页；文档同步 |
+
+状态图例：⬜ 待做；🟡 进行中；✅ 已完成；🔁 周期性。
+
+### 20.2 详细验收标准
+
+#### A1 死接口/空转钩子清理（进行中，阻塞后续）
+
+- **范围**：从 `RendererPlugin` 删除 `cast` / `control` / `init` / `unload` / `onDeviceEnabled` / `onDeviceDisabled` / `removePlayer` / `getCapabilities` / `getDeviceConfigSchema` / `onConfigChanged`；保留 `manifest` / `discover` / `createPlayer` / `getDeviceHealth`。
+- **连带删除**：`rendererLifecycle.ts` 与测试、`deviceConfig.ts` 与测试、`/v1/peers/:id/device-config` GET/PUT、前端 `DeviceConfigDialog.vue` 与“插件配置”按钮/文案、三个渲染器里的 `cast/control` 实现。
+- **保留**：`discover`（仍被 `/v1/plugins/renderers/devices` 使用）、`getDeviceHealth`、manifest 能力位与 `/status.capabilities`。
+- **验收**：
+  - `rg "rendererLifecycle|deviceConfig|getDeviceConfigSchema|onConfigChanged|getRendererDeviceConfigSchema|onDeviceEnabled|onDeviceDisabled|removePlayer|\.cast\(|\.control\("` 在 `backend/src backend/tests frontend/src` 无残留（`runtime.cast` 等非契约调用除外）。
+  - `npx tsc --noEmit` 0 错误；全量守卫 PASS；全量 vitest 0 failed；`vue-tsc --noEmit` + `vite build` 通过。
+  - `/v1/peers/:id/device-config` 返回 404；插件页设备配置入口消失；播放/切换行为无变化。
+  - 单独提交，不与播放器页改造混在同一 diff。
+
+> 当前状态：代码已落工作区但未提交；后端 `tsc` 已过，前端 `vue-tsc` 与全量回归未完成。**A1 未提交前不开始 B 系列。**
+
+#### A2 `/resolve` 诊断接口节流/缓存
+
+- **问题**：每次调用会创建 player 且无 dispose，频繁调用会累积资源。
+- **验收**：连续 100 次调用后进程 player 数/内存不持续增长；同一 peerId 在 TTL 内复用；日志 30s 节流；补单测。
+
+#### A3 内置渲染器开关隐藏目检
+
+- **验收**：在 240 浏览器打开插件管理页，内置 renderer 行显示只读“已启用”、无开关；桌面与移动布局各一张截图存档；不出现 JS 报错。
+
+#### A4 守卫 B8 文件清单自动维护
+
+- **验收**：新增一个核心文件写入 `"airplay"` 字面量，守卫必须 rc=1；删除后恢复 PASS；不再依赖手工维护 `B8_SCOPE`（或由清单生成 + 负例测试锁定）。
+
+#### A5 5 首自然连播 soak
+
+- **规则**：日常变更仍按 §19.9 的 2 首 v3；5 首只在发版前/周期性跑。
+- **验收**：每轮输出 5 目标结果与总时长；失败必须定位到真实缺口或判据假红，不得直接重跑掩盖。
+
+#### B1 `PlayerTargetMeta` 契约与 `/v1/peers` 元数据
+
+- **契约**：每个目标协议声明 `protocol / labelKey / icon / order / remote / canGroup / actions{scan,pair,settings} / capabilities`。
+- **接口**：`/v1/peers` 每行返回 `meta`（或独立 `GET /v1/player-targets/meta`），未知协议返回通用 meta，不默认成 DLNA。
+- **验收**：
+  - local/group/dlna/airplay/sendspin 五类目标元数据齐全；契约测试覆盖。
+  - 旧后端无 meta 时前端回落现状；旧插件无声明时默认全支持。
+  - 前端消费方不再出现 `kind === "airplay"` 之类判断（A1 后新增守卫）。
+
+#### B2 统一 `PlayerSwitcher`
+
+- **范围**：桌面底部弹层、移动端播放控制抽屉、全屏播放器设备区三份 UI 合并；删除重复模板。
+- **行为**：设备切换、本机置顶、在线/离线、队列摘要、群组管理模式、成员勾选、统一扫描入口。
+- **规则**：群组勾选由 `canGroup` / `set_members` 能力位决定，不再写死 `dlna:`/`sendspin:`；配对入口**不**进切换器，仍在播放器管理页。
+- **验收**：
+  - 三个入口使用同一组件、同一数据源；无重复列表代码。
+  - 5 类目标切换矩阵通过；群组勾选/取消、空组提示、离线置灰行为与现状一致。
+  - “刷新/扫描”一次触发所有声明了 `scan` 的插件，逐插件展示结果；不再只扫 DLNA。
+  - 浏览器 e2e + 截图；移动/桌面布局无回归。
+
+#### B3 播放器页壳 + B 全声明 schema
+
+- **壳职责**：标题、权限、加载/错误/空态、模块容器、通用确认框、toast、刷新信号；**壳内零协议字面量**。
+- **声明职责**：模块标题/图标/排序/权限/能力位；实体行字段/状态标签/条件；行操作与模块操作；弹窗表单字段与校验；动作执行结果。
+- **必须覆盖的现有能力**：
+  - 本机客户端列表与行操作；
+  - DLNA：扫描/添加、音频输出、改名、禁用、删除；
+  - AirPlay：AP2 标签、4 位 PIN 配对、链路状态、扫描、改名、禁用、删除；
+  - Sendspin：客户端/拨号目标、配对审批、ESPHome 密钥/音量/静音/测试、改名、解绑、删除、扫描/拨号；
+  - 群组：创建/编辑成员、删除、成员延迟补偿、测试延迟、音频输出。
+- **验收**：
+  - 五个模块全部由 schema + 通用组件渲染，**不新增插件专属 Vue 组件**；缺原语时扩展 schema，不开后门。
+  - 每个模块的“按钮出现条件”与现状逐项对齐（在线/离线/禁用/AP2/有 clientId/有配对记录等）。
+  - 权限：模块级 + 操作级权限过滤，普通用户看不到管理动作。
+  - schema 非法（缺 key/未知类型/重复 id）时启动即报错，不静默降级。
+  - 页面快照/e2e：五模块操作矩阵全通过；壳守卫禁止 `dlna|airplay|sendspin` 字面量。
+
+#### B4 客户端/群组显式内置插件
+
+- **定位**：两个内置插件，插件名分别为「客户端」「群组」；在插件管理页**显式可见**（manifest 名称/描述/版本），默认强制启用、只读“已启用”（与现有内置渲染器策略一致）。
+- **页面职责**：各自声明播放器页模块与动作；数据分别来自本机实例与群组接口。
+- **播放边界**：manifest 标记 `playerPageOnly: true`；`getEnabledRendererPlugins` 与播放目标解析必须过滤它们；`/v1/peers` 的 `capabilities` 不受影响；本机/群组播放仍走现有核心路径。
+- **验收**：
+  - 插件管理页出现「客户端」「群组」两行，名称/描述/版本正确，无停用开关（只读已启用）。
+  - 播放器页出现两个模块，数据与现状一致。
+  - `playerPageOnly` 不进入播放解析；单测锁定过滤规则；未来若开放停用，也不得影响播放链路。
+  - 插件列表 API、UI 快照、页面模块契约测试全部通过。
+
+#### B5 下游消费方统一走 meta
+
+- **范围**：Flows 目标选择器与列表、Flows 通用播放器控制、歌单“播放到设备”、用户播放器授权。
+- **验收**：
+  - 删除写死的 `dlna/group/airplay/sendspin` 过滤；改用 meta/目标清单。
+  - Flows 控制的 play/pause/stop/prev/next/favorite 勾选项按能力位显隐。
+  - 用一个测试协议 fixture 验证：新协议自动出现在上述所有位置，无需改这些页面。
+
+#### B6 Audio 页管道动态化
+
+- **范围**：`pipeline.switches.channels`、通道标签、回退设备设置接口。
+- **验收**：
+  - 通道由插件声明生成，现有 `http/dlna/sendspin/airplay` 行为等价。
+  - 回退设备接口改为通用协议参数，不再写死 `/pipeline/dlna/...`。
+  - 新协议 fixture 自动出现在通道开关与回退设备列表。
+
+#### B7 守卫、契约测试、e2e、覆盖率
+
+- **守卫**：新增 B10，扫描播放器页壳、`PlayerSwitcher`、Flows/歌单/用户授权/Audio 页面，禁止协议字面量与 `kind` 分支；带负例自测。
+- **契约测试**：模块清单、目标 meta、schema 校验、动作路由、`playerPageOnly` 插件过滤。
+- **e2e**：五目标切换、群组勾选、扫描、页面五模块主流程、权限差异。
+- **覆盖率**：新增页面壳/通用组件纳入阈值；不低于现有门禁。
+- **验收**：负例能被拦截；全量 vitest 0 failed；覆盖率门禁 PASS。
+
+#### B8 文档、CHANGELOG、灰度与回滚
+
+- **验收**：
+  - 设计文档（契约/API/组件/迁移）与本计划 §20 同步；CHANGELOG 记录版本。
+  - 灰度开关（例如 `MF_PLAYER_PAGE_V2`）可切回旧页；旧页至少保留一个版本。
+  - 240 部署后：五目标切换、播放器页五模块、Audio 页通道各做一次冒烟；回滚步骤演练一次。
+
+### 20.3 全局完成定义（DoD）
+
+任何 B 系列任务合并前必须同时满足：
+
+1. `tsc --noEmit` 0 错误；`vue-tsc --noEmit` + `vite build` 通过。
+2. 全量守卫 PASS（含新增 B10 负例）；全量 vitest 0 failed。
+3. 覆盖率门禁 PASS（不得下调阈值）。
+4. 播放链路有改动时：按 §19.9 跑 v3 两首（5 目标）；发版节点追加 5 首 soak。
+5. 240 冒烟：目标切换、页面模块、Audio 通道；浏览器目检截图。
+6. 文档/CHANGELOG 更新；回滚路径可执行。
+7. 工作区干净，A1 等前置清理已单独提交。
+
+### 20.4 建议顺序
+
+`A1` → `B1` → `B2` → `B3` + `B4` → `B5` → `B6` → `B7` → `B8`；`A2/A3/A4/A5` 可并行穿插。
+
+### 20.5 主要风险与对策
+
+| 风险 | 对策 |
+|---|---|
+| B 全 schema 覆盖不了 AP2 配对、ESPHome、延迟测试等特例 | 先枚举全部动作/字段（本轮盘点）；缺原语就扩展 schema，禁止插件专属前端组件 |
+| 五类目标数据形态差异大（设备/群组/本机实例） | 统一 `PlayerPageEntity` + 模块 kind；后端插件做归一化，前端只认 DTO |
+| 三份切换器合并引入交互回归 | 先行为等价搬迁，再删旧模板；截图 + e2e 对照 |
+| 权限粒度遗漏（模块可见但动作越权） | 模块级 + 操作级双权限；动作接口二次校验 |
+| 灰度期新旧页面数据不一致 | 同一后端聚合接口供新旧页共用；开关只切渲染层 |
+
+### 20.6 Schema / API 契约（冻结）
+
+> 本节是 B 系列的实现契约。原则：**后端归一化，前端只认 DTO**；壳与切换器不出现任何协议字面量，
+> 协议差异全部收在 `playerPage` 插件里。
+
+#### 20.6.1 目标元数据 `PlayerTargetMeta`
+
+```ts
+export interface PlayerTargetMeta {
+  protocol: string;            // local | group | dlna | airplay | sendspin | <任意第三方协议>
+  labelKey: string;            // 显示名 i18n key（切换器 kind 标签）
+  icon: string;                // MfIcon 名
+  order: number;               // 切换器排序；本机 / 群组固定置前
+  remote: boolean;             // 能否被遥控（本机=true,其它按现状）
+  canGroup: boolean;           // 能否进入组队候选/勾选
+  actions: { scan: boolean; pair: boolean; settings: boolean };
+  capabilities: string[];      // 播放能力位（与 manifest / 设备能力同源）
+}
+```
+
+- **来源**：内置五个协议在 `backend/src/services/playerTargetMeta.ts` 声明；第三方协议读
+  `manifest.playerCapabilities` + 可选 `manifest.playerTargetMeta`。
+- **出口**：`/v1/peers` 的每一行带 `meta`（`decoratePeersForClient` 唯一出口补齐），
+  WS `peer_snapshot` 同步携带。
+- **兜底**：未知协议返回通用 meta（`protocol=kind`、`labelKey="playerTarget.generic"`、
+  `icon="Speaker"`、`order=1000`、`remote=true`、`canGroup=false`、`actions` 全 false），
+  **绝不默认成 DLNA**。
+- **兼容**：旧后端不下发 `meta` 时，前端按 `kind` 走一份只读的本地兜底（与现状一致），
+  不得因此新增协议字面量到壳/切换器（兜底表单独放 `playerTargetMeta.fallback.ts`，守卫豁免白名单）。
+
+#### 20.6.2 `playerPage` 插件类型
+
+```ts
+// types.ts
+export type PluginType = ... | "playerPage";
+export type PluginCapability = ... | "playerPage";
+
+export interface PlayerPagePlugin {
+  manifest: PluginManifest;                                  // type="playerPage", defaultEnabled=true
+  /** 声明模块描述（标题/图标/排序/权限/布局/数据源 URL）。 */
+  modules(ctx: PlayerPageContext): PlayerPageModuleSchema[];
+  /** 按模块返回**已归一化**的行（含每行已解析的动作 URL）。 */
+  rows(moduleId: string, ctx: PlayerPageContext): PlayerPageRow[] | Promise<PlayerPageRow[]>;
+}
+```
+
+- 内置两个：`client-page`（名称「客户端」）、`group-page`（名称「群组」）。
+- **强制启用、只读**：`seedPluginRows` 播种 `enabled=1`；`BUILTIN_READONLY_ENABLED_IDS`
+  包含二者，`PUT /v1/plugins/:id/toggle` 幂等置 1；`PUT /v1/plugins/:id` 忽略 `enabled` 变更。
+- **不参与播放**：`playerPage` 不属于 `renderer` 能力，`getEnabledByCapability("renderer")`
+  天然不会枚举到；新增单测锁定「playerPage 不出现在渲染器列表 / 不出现在播放目标解析」。
+- **数据边界**：客户端模块数据来自本机实例（`pm.listWithQueues` 过滤 `kind=local && platform!=web`）；
+  群组模块数据来自群组服务。二者都不改变现有播放链路。
+
+#### 20.6.3 播放器页模块 DTO
+
+```ts
+export interface PlayerPageModuleSchema {
+  id: string;                 // local | dlna | airplay | sendspin | group（第三方自定义）
+  pluginId: string;           // 所属插件 id
+  titleKey: string;
+  noteKey?: string;
+  emptyKey: string;
+  icon: string;
+  order: number;
+  permission?: string;        // "renderer.use" | "renderer.manage"；缺省=登录即可见
+  supportsScan: boolean;
+  layout: "list" | "card";
+  rowsUrl: string;            // 壳按此拉行，不认识协议
+  moduleActions: PlayerPageActionSchema[];
+}
+
+export interface PlayerPageRow {
+  key: string;                // 稳定行键
+  title: string;              // 已按「我」的改名覆盖
+  subtitle?: string;
+  icon: string;
+  available: boolean;
+  disabled?: boolean;
+  renamed?: boolean;
+  tags: { textKey?: string; text?: string; type: "info" | "success" | "warning" | "danger" }[];
+  actions: PlayerPageActionSchema[];
+  /** card 布局专用：成员/汇总行（群组） */
+  children?: PlayerPageRow[];
+}
+
+export interface PlayerPageActionSchema {
+  key: string;
+  labelKey: string;
+  icon: string;
+  variant?: "default" | "primary" | "danger";
+  confirmKey?: string;        // 非空 = 先弹确认框
+  dialog?: { titleKey: string; fields: PlayerPageFieldSchema[] };
+  request: {
+    method: "GET" | "POST" | "PUT" | "DELETE";
+    url: string;              // 已解析（行级已带 id）
+    body?: Record<string, unknown>;   // 支持 "{{fieldKey}}" 占位
+  };
+  successKey?: string;
+  refreshRows?: boolean;      // 缺省 true
+}
+
+export interface PlayerPageFieldSchema {
+  key: string;
+  labelKey: string;
+  type: "text" | "number" | "select" | "switch" | "password" | "readonly";
+  required?: boolean;
+  min?: number;
+  max?: number;
+  step?: number;
+  options?: { labelKey: string; value: string | number }[];
+  placeholderKey?: string;
+  helpKey?: string;
+}
+```
+
+- **动作执行**：前端只做「确认 → 收集字段 → 替换占位 → 发请求 → toast → 刷新行」。
+  动作的权限、合法性、副作用全部由被调用的原接口二次校验（不信任 schema）。
+- **行内联（toggle）**：`el-switch` 用一个 `request` 的 `body` 布尔值表达；状态值由行
+  `disabled` / `tags` 决定，不引入第二套判据。
+
+#### 20.6.4 接口清单
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/v1/player-page/modules` | 返回当前用户可见模块（已按权限过滤），按 `order` 升序 |
+| GET | `/v1/player-page/modules/:id/rows` | 返回该模块归一化行；`id` 未知 → 404 |
+| POST | `/v1/player-page/scan` | 触发所有 `supportsScan` 的模块扫描，返回逐模块结果 |
+| GET | `/v1/peers` | 每行新增 `meta: PlayerTargetMeta` |
+| POST | `/v1/plugins/:id/toggle` | 对只读内置插件幂等置 1 |
+
+扫描返回：
+
+```ts
+{ results: { moduleId: string; ok: boolean; count?: number; errorKey?: string }[] }
+```
+
+#### 20.6.5 兼容与灰度
+
+- **旧页保留一个版本**：`frontend/src/views/Groups/index.vue` 保留；新壳路由仍为 `/groups`。
+- **灰度开关**：`MF_PLAYER_PAGE_V2`（前端 `VITE_PLAYER_PAGE_V2`，缺省 `true`）。关闭时渲染旧页，
+  打开时渲染 `PlayerPageShell`。开关只切渲染层，数据接口新旧共用。
+- **旧后端兼容**：`/v1/player-page/modules` 404 → 前端回落旧页并提示（不白屏）。
+
+### 20.7 安全与权限
+
+1. **模块级权限**：`PlayerPageModuleSchema.permission` 在服务端过滤；无权限的模块不出现在
+   `/v1/player-page/modules`，也不允许查询其 `rows`（404，避免探测）。
+2. **动作级权限**：壳只把动作原样转发到既有接口；既有接口的权限中间件（`adminMiddleware` /
+   `renderer.manage` / `renderer.use` / `canControlPeer`）保持唯一判据，schema 不能提权。
+3. **只读内置插件**：客户端/群组/三个渲染器在插件页显示只读「已启用」；toggle / PUT 均不能改
+   `enabled`；删除受 `isBuiltinRow` 保护。
+4. **schema 校验**：`modules()` 输出在启动/首次请求时校验（唯一 id、必填字段、动作 key 唯一、
+   `request.method` 合法、`url` 必须以 `/` 开头）；不合法 → 500 并记 error，不静默降级。
+5. **敏感字段只写不读**：Sendspin ESPHome 密钥在行 DTO 中只返回是否已配置（布尔），绝不返回明文；
+   弹窗字段 `type=password`，提交后不回显。
+6. **不泄露隐藏设备**：模块行沿用 `/v1/peers?includeHidden=1` 语义（管理页恒显 + `hidden` 标记），
+   但切换器数据源仍走默认 `/v1/peers`（隐藏即不出现）。两者不得混用。
+7. **XSS/注入**：`title/subtitle/tags.text` 一律以文本插值渲染（不使用 `v-html`）；schema 的
+   `url` 只允许站内相对路径（`/` 开头，拒绝 `//`、`http`）。
+
+### 20.8 测试矩阵
+
+| 用例 | 层 | 断言 |
+|---|---|---|
+| PTM-1 | 单测 | 五类目标 meta 齐全；未知协议落到通用 meta，不落 DLNA |
+| PTM-2 | 契约 | `/v1/peers` 每行带 `meta`；WS 快照同样带 |
+| PPT-1 | 单测 | `playerPage` 插件注册成功、强制启用、toggle 幂等置 1、不可删除 |
+| PPT-2 | 单测 | `playerPage` 不出现在渲染器列表与播放目标解析 |
+| PPM-1 | 契约 | `/modules` 按权限过滤、按 order 排序；未知 id → 404 |
+| PPM-2 | 单测 | 模块 schema 校验：重复 id / 未知 type / 非站内 url 一律报错 |
+| PPR-1 | 契约 | 五个模块行 DTO 结构完整；动作 URL 已解析；敏感字段不出现 |
+| PPS-1 | 契约 | `/scan` 触发全部 `supportsScan`，逐模块返回结果；无权限 → 403 |
+| SW-1 | e2e | 桌面弹层 / 移动抽屉共用同一组件，5 类目标切换矩阵通过 |
+| SW-2 | e2e | 统一扫描一次触发全部插件，结果面板逐项展示 |
+| PG-1 | e2e | 播放器页五模块主流程（扫描/配对/改名/禁用/删除/成员/延迟） |
+| PG-2 | e2e | 普通用户看不到管理动作；管理员可见 |
+| AUD-1 | 契约 | Audio 通道由插件声明生成，新增 fixture 协议自动出现 |
+| GRD-1 | 守卫 | 壳/切换器/Flows/歌单/用户授权/Audio 无协议字面量与 `kind` 分支 |
+| GRD-2 | 守卫负例 | 往壳里写 `"airplay"` 必须 rc=1 |
+
