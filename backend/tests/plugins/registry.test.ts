@@ -73,9 +73,9 @@ describe("plugin registry", () => {
     // (MusicFlow-plugins 仓库分发),因此内置插件已不再有 source 类型——
     // source 类型由外置插件在市场/官方注册表安装后提供。其余内置为
     // importer/recommender/sync/renderer/artist + metadata(在线标签补全 tag-provider)
-    // + core(多源组/播放优选行为插件)。
+    // + core(多源组/播放优选行为插件) + playerPage(客户端/群组播放器页提供者,B4)。
     expect([...types].sort()).toEqual([
-      "artist", "core", "importer", "metadata", "recommender", "renderer", "sync",
+      "artist", "core", "importer", "metadata", "playerPage", "recommender", "renderer", "sync",
     ]);
   });
 

@@ -165,6 +165,25 @@ const item = (id, title) => ({ songId: id, title, artist: "test", duration: 180,
   const protocolMismatch = rowsAll.filter((p) => p.meta.protocol !== p.kind);
   assert(protocolMismatch.length === 0, `meta.protocol === kind(不一致 ${protocolMismatch.length} 行)`);
 
+  // --- 8. 播放器页统一聚合接口(§20.6.4 / §20.2 B7) ---
+  // 页面只认这四个接口:模块清单 / 行 / 动态选项 / 扫描。这里锁形状 + 404 语义。
+  console.log("\n[8] /v1/player-page/* 统一聚合接口");
+  const ppModules = await call("/rest/api/v1/player-page/modules", { token, clientId: A });
+  assert(ppModules.status === 200 && Array.isArray(ppModules.body?.modules), "modules 200 + 数组");
+  const ppMods = ppModules.body?.modules || [];
+  assert(ppMods.some((m) => m.id === "local"), "客户端模块(local)在下发清单");
+  assert(ppMods.some((m) => m.id === "group"), "群组模块(group)在下发清单");
+  const rowsUrlBad = ppMods.filter((m) => typeof m.rowsUrl !== "string" || !m.rowsUrl.startsWith("/v1/player-page/modules/"));
+  assert(rowsUrlBad.length === 0, `每个模块带 rowsUrl(异常 ${rowsUrlBad.length} 个)`);
+  const ppRows = await call("/rest/api/v1/player-page/modules/local/rows", { token, clientId: A });
+  assert(ppRows.status === 200 && Array.isArray(ppRows.body?.rows), "local rows 200 + 数组");
+  const ppRows404 = await call("/rest/api/v1/player-page/modules/does-not-exist/rows", { token, clientId: A });
+  assert(ppRows404.status === 404, "未知模块 rows → 404");
+  const ppOpt404 = await call("/rest/api/v1/player-page/options/does-not-exist", { token, clientId: A });
+  assert(ppOpt404.status === 404, "未知 options → 404");
+  const ppGroupOpt = await call("/rest/api/v1/player-page/options/group-members", { token, clientId: A });
+  assert(ppGroupOpt.status === 200 && Array.isArray(ppGroupOpt.body?.options), "group-members options 数组");
+
   console.log(`\n== 结果:${failures === 0 ? "全部通过" : failures + " 项失败"} ==\n`);
   process.exit(failures === 0 ? 0 : 1);
 })().catch((e) => { console.error("脚本异常:", e); process.exit(3); });

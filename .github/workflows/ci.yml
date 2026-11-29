@@ -185,6 +185,12 @@ jobs:
       # 5.0b:守卫自身的反例夹具——必须证明「注入违规会红」,否则守卫可能空转。
       - name: 校验渲染器边界守卫能被反例触发(自测夹具)
         run: node backend/scripts/check-renderer-plugin-boundary.negtest.mjs
+      # B7:播放器页/下游(壳、切换器、Flows、歌单、用户授权、Audio)只允许读 DTO/meta,
+      # 出现协议字面量即红;同样带反例夹具自测,证明守卫不会空转。
+      - name: 校验播放器页/下游协议字面量边界
+        run: node backend/scripts/check-player-page-boundary.mjs
+      - name: 校验播放器页边界守卫能被反例触发(自测夹具)
+        run: node backend/scripts/check-player-page-boundary.negtest.mjs
 
   frontend-plugin-isolation:
     name: 前端插件隔离守卫(弹窗不得耦合核心功能)
