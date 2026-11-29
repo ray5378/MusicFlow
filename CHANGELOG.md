@@ -4,6 +4,18 @@
 
 ## [Unreleased]
 
+## [4.17.0] - 2026-11-30
+
+### Feat 渲染器插件化收口：生命周期钩子、设备级配置与换曲末块回归守卫（迁移计划阶段 5 完成）
+
+- **生命周期钩子（5.4）**：`RendererPlugin` 新增可选 `init/unload/onDeviceEnabled/onDeviceDisabled/removePlayer`；注册表注册/反注册即派发 init/unload，AirPlay/DLNA/Sendspin 的启用、停用、删除入口派发设备事件。未实现 = 零调用，钩子异常只告警、不阻断设备路径（`services/player/rendererLifecycle.ts`）。
+- **设备级配置（5.7）**：新增可选 `getDeviceConfigSchema/onConfigChanged` 契约与 `GET/PUT /v1/peers/:peerId/device-config`。保存顺序 = schema 校验 → 插件即时生效 → 落库 `renderer.deviceConfig.<deviceId>`；校验失败不写库也不调钩子；未声明 schema 的插件返回 `{supported:false,schema:[],config:{}}`（`services/player/deviceConfig.ts`）。
+- **回归守卫**：新增零依赖 `check-sendspin-tail-flush.mjs`（24 条，正向钉住「编码器 flush → 组 flushTail → 泵按尾样本推进」，反向钉死「喂零补块」「收尾绕过组基线直发」两条被否决实现）并接入 `ci.yml`；群组不变量守卫随 `pushFrame → deliverChunks` 重构更新，新增「出流唯一共用实现」断言；`ci.yml` 补挂版本守卫 job。
+- **文档**：Sendspin/AirPlay 权威方案清理过时实现说明（补齐 R1–R5 组级持久时间线、尾块交付链路、编码与协商口径），迁移计划阶段 5 台账 8/8 收口。
+- **测试修正**：cast 起点改为内建后（bed084de），「seek 失败 → position=null」用例改用真正会 seek 的跨设备 DLNA 路径；legacy 明文直通用例改用当前时刻时间戳，适配 250ms 迟到帧闸门。
+
+## [4.16.1] - 2026-11-29
+
 ### Fix 三条守卫与一条基线用例的失同步（CI 假红）
 
 - `check-airplay-playback-chain.mjs`：toggle 断言仍按 `builtinRenderer ? 1 :` 匹配，B4 已把「内置渲染器不可停用」推广为 `forcedOn`（渲染器 + 客户端/群组 playerPage），守卫随之更新为钉住集合判定与 `forcedOn ? 1 :`，语义更强。

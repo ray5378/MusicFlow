@@ -2908,12 +2908,25 @@ export class SendspinGroup {
    *  绕过组内基线会把时间线顶前(上一版实测 199.9ms + 56ms 双跳)。
    *
    *  返回:本组末块实际交付样本数(上包络增量,通常 = 残块样本数)。
-   *  调用方(pushLoop)据此推进 `cursorUs`,使下一曲锚点落在尾块**结束**处。 */
+   *  调用方(pushLoop)据此推进 `cursorUs`,使下一曲锚点落在尾块**结束**处。
+   *
+   * ## 返回值是「上包络增量」,不是「本组尾样本数」
+   * 有桥时 `pcm:100` 虚拟组每批 1:1 交付,`deliveredPeak` 已等于 fed,于是本函数返回 0
+   * —— 这**不代表尾块没发**:FLAC 组的尾帧仍按自身累计(`deliveredByGroup`)打戳并经
+   * `sendAudio` 下发。无桥时返回残块样本数,泵按它推进游标。两种形态都不得改写成
+   * 「返回单组样本数、泵再加一次」,否则会重复推进,把下一曲锚点推后一个残块。 */
   async flushTail(tsUs: bigint): Promise<number> {
     return this.deliverChunks(tsUs, null);
   }
 
-  /** pushFrame / flushTail 的共同实现:`pcm === null` 表示 flush 模式(编码器吐末块)。 */
+  /** pushFrame / flushTail 的共同实现:`pcm === null` 表示 flush 模式(编码器吐末块)。
+   *
+   * ## Lost sync 收尾链路(2026-11-30,三层缺一不可)
+   * - 编码器端:`encoding.ts::LibFlacEncoder.flush` 把残块按真实样本数写成短块帧;
+   * - 组记账(本函数):尾块与普通帧走**同一套** per-group 基线/累计/ring/桥投递/成员下发,
+   *   时间戳由 `deliveredByGroup.get(key) + jumpUs` 推出,因此尾块正好落在上一帧之后;
+   * - 泵端:`streamEngine.ts` 在 EOF 调 `flushTail(cursorUs)`,按返回值推进游标与接续锚点。
+   * flush 模式仍按成员重建编码组(否则成员全离线时拿不到尾块),但不触发「新内容到达」语义。 */
   private async deliverChunks(tsUs: bigint, pcm: Float32Array | null): Promise<number> {
     // [C 2026-11-03] 真内容到达 = 空窗结束(下一首首帧已由 streamEngine 锚在静音尾之后)。
     // flush 模式不是「新内容到达」,不触发该语义(否则会在 EOF 时误关空窗跟踪)。

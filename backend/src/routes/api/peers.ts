@@ -72,6 +72,7 @@ import {
 import { getRendererCapabilities } from "../../services/pluginAccess.js";
 import { attachRendererHealth } from "../../services/player/rendererHealth.js";
 import { resolveRendererDetailed } from "../../services/player/bindings.js";
+import { deviceConfigView, saveDeviceConfig } from "../../services/player/deviceConfig.js";
 
 /** 启动期设备列表的队列瘦身:保留 isActive / total / 当前曲,丢弃整条队列与内部预探测
  *  字段(preProbe / shuffleOrder)。完整响应会把每台设备整个队列的歌曲对象都带上
@@ -1397,6 +1398,51 @@ function devicePeer(c: any): { protocol: string; deviceId: string } | null {
   if (!parsed || parsed.kind === "local" || parsed.kind === "group") return null;
   return { protocol: parsed.kind, deviceId: parsed.id };
 }
+
+// ==================== 阶段 5.7:设备级配置(插件自治) ====================
+// 未声明 getDeviceConfigSchema 的插件 → supported:false + 空 schema + 空配置
+// (HTTP 200,前端零新增字段)。写入顺序 = 校验 → onConfigChanged → 落库;
+// 校验失败不写库、不调钩子。
+// 设备配置按 peerId 的「协议:设备 id」解析。**不**用 PeerManager.parse:
+// 它只认五个内置 kind,而渲染器协议已开放为 string(阶段 5.1),新协议 fixture
+// 也必须能读写设备配置。首个冒号前是协议,其后整体是设备 id。
+function deviceConfigPeer(c: any): { protocol: string; deviceId: string } | null {
+  const peerId = decodePeerId(c);
+  const idx = peerId.indexOf(":");
+  if (idx <= 0 || idx === peerId.length - 1) return null;
+  const protocol = peerId.slice(0, idx);
+  const deviceId = peerId.slice(idx + 1);
+  if (protocol === "local" || protocol === "group") return null;
+  return { protocol, deviceId };
+}
+
+app.get("/v1/peers/:peerId/device-config", (c) => {
+  const target = deviceConfigPeer(c);
+  if (!target) return c.json(apiError(BusinessErrorCode.INVALID_PARAM, "errors.renderer.invalidPeerId"), 400);
+  return c.json(deviceConfigView(target.protocol, target.deviceId));
+});
+
+app.put("/v1/peers/:peerId/device-config", async (c) => {
+  const target = deviceConfigPeer(c);
+  if (!target) return c.json(apiError(BusinessErrorCode.INVALID_PARAM, "errors.renderer.invalidPeerId"), 400);
+  const body = await c.req.json().catch(() => undefined);
+  const input =
+    body && typeof body === "object" && !Array.isArray(body) && "config" in (body as any)
+      ? (body as any).config
+      : body;
+  const saved = await saveDeviceConfig(target.protocol, target.deviceId, input);
+  if (!saved.ok) {
+    return c.json(
+      {
+        code: saved.error.code,
+        ...(saved.error.field ? { field: saved.error.field } : {}),
+        message: saved.error.message,
+      },
+      400,
+    );
+  }
+  return c.json({ supported: true, config: saved.config });
+});
 
 // ==================== 阶段 5.5d:解析诊断(machine code) ====================
 // 只用于诊断「为什么这台设备投不出去」;正常播放路径不依赖它。

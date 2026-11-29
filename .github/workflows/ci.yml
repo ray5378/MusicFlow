@@ -626,6 +626,32 @@ jobs:
       - name: 校验全后端日志格式与分级 9 条不变量
         run: node backend/scripts/check-log-format.mjs
 
+
+  # 换曲交接「Lost sync」回归守卫(2026-11-30)。曲末 FLAC 残块(fed % 4096)曾在交接处
+  # 被丢弃,设备在换曲点固定落后残块时长(Lost sync 21–85ms)。现行链路:编码器 flush 按
+  # 真实残块写短帧(不补零)→ SendspinGroup.flushTail 复用 pushFrame 的 per-group 基线/
+  # 累计/ring/成员下发 → pushLoop 按返回尾样本推进 cursorUs。本 job 反向钉死两条被否决的
+  # 反例:① pump 喂零补块(退化成固定 85.2ms);② 收尾直接 sendAudio(绕过组基线,199.9ms+56ms 双跳)。
+  # 零依赖 node 脚本,只读源码文本(先剥注释),秒级完成。
+  sendspin-tail-flush-guard:
+    name: "Sendspin 换曲交接末块守卫(残块经组基线交付 / 不补零 / 不绕过)"
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: 校验 flushTail 复用 deliverChunks、编码器残块按真实样本交付、泵端按尾样本推进
+        run: node backend/scripts/check-sendspin-tail-flush.mjs
+
+  # 版本守卫(2026-11-30 补挂):check-release-version.mjs 此前只挂在 version-guard.yml 的
+  # tag/main 触发上,本 CI(push/PR)从未登记 —— 版本字段被改成分支名时,只有真发版才会暴露。
+  # 脚本零依赖(无 npm install),非 tag ref 时 R1 自动跳过,只跑 R2 版本声明 + R3 workflow 静态扫描。
+  release-version-guard:
+    name: "版本守卫(版本号必须是数字,拒绝 main/分支名版本)"
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: 校验版本声明与 workflow 里的版本用法
+        run: node backend/scripts/check-release-version.mjs
+
   test:
     name: 类型检查 + 全量测试
     runs-on: ubuntu-latest

@@ -28,7 +28,7 @@
 
 ---
 
-> **基线**：MusicFlow **v4.0.19** · ESPHome **2026.9.0** · ESP32-S3-DevKitC-1（Octal PSRAM 80MHz）· 对标 Music Assistant（`aiosendspin==9.1.1`）+ [Sendspin 官方协议规范](https://github.com/Sendspin/spec)
+> **基线**：文档撰写时 MusicFlow **v4.0.19**（当前 `backend/package.json` = **v4.14.33**）· ESPHome **2026.9.0** · ESP32-S3-DevKitC-1（Octal PSRAM 80MHz）· 对标 Music Assistant（`aiosendspin==9.1.1`）+ [Sendspin 官方协议规范](https://github.com/Sendspin/spec)
 > **文档来历**：合并了仓库里此前 10 份分散的 Sendspin 文档（协议设计 / 实施计划 / 任务交接 / 真机排障 / 踩坑录 / FLAC 专项 / MA 对齐审计 / 多房流式方案 / 联调手册 / 模拟器说明），并以 v4.0.17 → v4.0.18 → v4.0.**19** 三轮真机实测的最新结论为准重写。原文档已归档到 [`docs/archive/sendspin/`](./archive/sendspin/)。
 > **怎么读**：**第一～五部分是正确做法，照做即可**；**第六部分是踩过的坑（含被推翻的旧结论），务必别重蹈**；其后是验证方法、MA 对齐、环境与附录。
 > **本文是唯一权威**。与归档文档冲突时，以本文为准。
@@ -339,7 +339,7 @@ WS text 明文期:
 2. **分片类型**：解密后 `plaintext[0]`：`0`=JSON、`2`=MORE、`3`=END（**不是 1**）。首帧 `[2, orig_type, ...payload]`，续帧 `[2|3, ...payload]`。单帧明文上限 `65519`（65535−16 AEAD tag）；首帧净荷 `65517`、续帧 `65518`；重组上限 64 MiB。
 3. **bin id 分区**：`0`=JSON、`2/3`=分片、`4`=player 音频、`8-11`=artwork、`12`=source 音频、`16-21`=visualizer。
 4. **`server/time`**：`client_transmitted`（回显）、`server_received`（接收时 `now_us()`）、`server_transmitted`（发送时**重新盖章**）。时钟 = `CLOCK_MONOTONIC_RAW` μs。`stream/start|clear|end` 的 `server_transmitted` 亦发送时盖章。
-5. **`stream/start.player`**：`{codec: opus|flac|pcm, sample_rate, channels, bit_depth, codec_header?}`。FLAC 的 `codec_header` = `base64("fLaC"\x80 + 3B len + STREAMINFO extradata)`。opus = `codec_header None`，每块一个 RFC6716 包，帧长 25ms。
+5. **`stream/start.player`**：`{codec: opus|flac|pcm, sample_rate, channels, bit_depth, codec_header?}`。FLAC 的 `codec_header` = `base64("fLaC"\x80 + 3B len + STREAMINFO extradata)`。opus = `codec_header None`，每块一个 RFC6716 包，帧长 20ms（`OPUS_FRAME_MS`）。
 6. **seek / 跳曲的流生命周期**：seek 与跳曲**只发 `stream/clear`**（清缓冲继续来块），**绝不**发 `stream/end`；track 切换只 `stream/start` 更新（gapless）；**真正结束才发 `stream/end`**。
 
 ## 2.3 编解码协商：默认 FLAC，不要默认 PCM
@@ -353,8 +353,8 @@ ESPHome 的默认 codec 偏好就是 `[flac, opus, pcm]`（FLAC 优先），Send
 | 设备 CPU | `memcpy`（极低） | FLAC 解码（S3 轻松） |
 | 服务端 CPU | 极低 | 每客户端独立编码（见第七部分对齐项） |
 
-- **正确配置**：服务端插件页 `preferred_codec: flac`；设备端 `codecs: [flac, pcm]`（去掉服务端未实现的 opus）。
-- **协商顺序**：flac 优先 → pcm 次选。裸 opus 被这类客户端拒收（9.x 明确 "only PCM and FLAC are supported"），**永远不要协商到 opus**。
+- **正确配置**：服务端插件页 `preferred_codec: flac`；设备端 `codecs: [flac, opus, pcm]`（2026.10.x 真机 hello 实测；服务端 `encoding.ts::OpusEncoder` 已具备 opus 编码能力）。
+- **协商顺序**：flac 优先 → pcm 次选。`negotiateCodec` **硬编码跳过 opus**（只从 PCM/FLAC 里选；裸 opus 常被这类客户端拒收，9.x 明确 "only PCM and FLAC are supported"），**永远不要协商到 opus**。
 - 键名兼容 `player@v1_support`（9.x 别名）与 `player_support`（老版）。代码见 `server.ts` `negotiateCodec(payload, preferred)`。
 
 ## 2.4 `codec_header` 的 last-metadata-block 位**必须为 1**
@@ -441,6 +441,24 @@ capacityLimitedPrefillMs(): number {
 
 **测试锁**：`pushFrameGroupEncode.test.ts`（10 例，含「两组相位错开 4 批共吐 2 帧 ⇒ 推进 8192」）。
 
+### 2.6.1 组级持久时间线（R1–R5，2026-11-29）
+
+上面的 ①②③ 只解决「同一泵代次内」的时间线；**跨泵代次**（子进程重启 / 泵重建 / 组迁移）
+还必须满足「只向前」：设备已经收过的内容前沿若被新泵的 `now + lead` 覆盖，会直接报负向 Lost sync。
+
+| 编号 | 规则 | 实现（唯一出处） | 破坏后的现象 |
+|---|---|---|---|
+| R1 | 组级持久尾：`timelineTailUs` 每批推进，新泵锚点不得低于 `max(旧尾, 直连成员前沿)` | `streamEngine.ts` 锚点块；`server.ts` 的 `timelineBaseUs/timelineTailUs`、`maxDirectMemberFrontUs()` | 泵重建后时间戳比旧队列更早 → 负向 `Lost sync` |
+| R2 | 小回退（≤ `ANCHOR_REBASE_SIGNIFICANT_US=500ms`）抬到旧尾保持单调；回退 > `ANCHOR_REBASE_CLEAR_US=1.5s` 且非接续 ⇒ `resetTimelineForRebase("pump-reanchor")`（`stream/clear` + 重宣告 + 作废旧记账） | 同上；常量在 `constants.ts` | 深预填充下换曲变几十秒静默，或时间轴回绕 |
+| R3 | `send_ahead = max(min_buffer, required_lead, MIN_LEAD_FLOOR=50ms) + output_delay`，组内取 max，曲内冻结 | `group.ts::computeCommonSendAhead`、`SendspinGroup.commonSendAheadUs`（`frozenSendAheadUs`） | 锚点与帧头 send_ahead 不同源 ⇒ delta≠0 ⇒ 首块即判过期 → underrun |
+| R4 | 发送前丢弃「可听时刻已过」的帧（宽限 `LATE_FRAME_DROP_GRACE_US=250ms`），计数 `lateDropped` | `server.ts` 入队前判定；`stats.lateDropped` | 迟到帧占容量/前沿，真迟到被埋；设备收到也只会判 late |
+| R5 | 晚加入回填目标 = `now + max(send_ahead, LATE_JOINER_MIN_LEAD=100ms) + 传输余量`，并按容量/字节双闸裁剪 | `server.ts::seedLateJoin` | 新成员回填到已播区间 ⇒ 一进来就跳段/失步 |
+
+**验收**（详见 §7.9）：
+- `sendspin pushLoop 退出` 里 `dbgTimelineMs == dbgProducedMs`（`|dbgDeltaMs| ≤ 1ms`）；
+- 连续 ≥3 次换曲，设备端换曲点 `Lost sync` = 0（重启/重新握手那一次除外）；
+- 接续路径 `timeline anchored ... continuity=true lastEnd=` 必须等于上一曲 `tail-flush` 的 `cursor`（±10ms）。
+
 ## 2.7 pacing 必须**绝对时刻调度**（固定 sleep 会累积漂移）
 
 ```
@@ -486,11 +504,11 @@ if (delayMs > 0) await sleep(delayMs);   // ❌ 落后时完全没有让出点
 
 `stream/end` 要等设备把缓冲播完再发，否则会砍掉尾部音频。排空期间**分段等待并持续刷新上报位置**，让进度平滑走到曲末（一次睡到底会让进度停在 `durationMs` 之前，拖后自动切歌判定）。
 
-另：`stream/end` 之后应丢弃已过期音频（对应 MA `_stream_started` 守卫）——**当前未做**，见第十部分。
+另：`stream/end` / `stream/clear` 之后到达的过期音频在入队前即丢弃（`frameAlreadyLate` + `LATE_FRAME_DROP_GRACE_US=250ms`，计数 `stats.lateDropped`；边界另调 `resetIssuedTimeline()` 作废旧记账），对齐 MA `_stream_started` 守卫，见 §2.6.1 R4 / §7.9。
 
 > **[2026-11-24 增补] 排空还有一个反面：「该跳过」**。队列里确有下一首、且下一轮起播会走接续时，
-> 曲末排空让位于接续 —— `continuityDrainSkip = contentEnded && !prefetch && continuitySlotAvailable()`
-> （`streamEngine.ts:2020`）。跳过排空后旧曲尾仍留在 ring 里按 250ms 补投窗口继续投给桥，
+> 曲末排空让位于接续 —— `continuityDrainSkip = contentEnded && continuitySlotAvailable()`
+> （`streamEngine.ts` `pushLoop`；下一首预取已于 v4.15.11 删除，判据不再有 `!prefetch`）。跳过排空后旧曲尾仍留在 ring 里按 250ms 补投窗口继续投给桥，
 > 新曲首帧接在同一条时间线上；**这个决定不可逆**（旧曲尾没被排空成静音、新曲时间线已押在
 > 「接上这条连续轴」上），所以曲末那一拍就用 `cursorUs` 一次性定死 granted / denied，
 > 起播侧与泵侧**只读**结论，不再各判一次（见文末增补 §E-1~§E-6）。
@@ -536,6 +554,31 @@ if (delayMs > 0) await sleep(delayMs);   // ❌ 落后时完全没有让出点
 >
 > **回归**：`tests/sendspin/bridgeDrainFill.test.ts` 16 例（covered / 缺口精算 / 小数排空 /
 > disabled / no-api / no-bridge）。回滚：`MF_BRIDGE_DRAIN_SILENCE=0` 整体关闭补料。
+
+### 2.10.1 曲末 FLAC 末块交付（v3，2026-11-30）
+
+块编码器（libFLAC，4096 样本/块）在曲末会把**不足一块的最后一批样本**留在编码器内部。
+旧实现只按「已吐出的整块」推进时间线、曲末直接丢弃残块 —— 在**有桥**的组里时间线由
+`pcm:100` 虚拟组（桥，逐批 1:1 交付）驱动到 fed 值，而 FLAC 组少这一块 ⇒
+换曲交接点设备固定落后「残块样本数」的时长（240 实测 21–85ms，与 `fed % 4096` 逐一吻合）。
+
+**正确做法（对齐 MA `flush()`）**：
+
+1. `SendspinGroup.flushTail(tsUs)`：对每组编码器调用 `flush()`。libFLAC `finish` 会把尾样本
+   按**真实样本数**写成合法短帧（以 `frameSamples` 为准，**不补零** —— 补零等于在换曲点白插 ≤85ms 静音）。
+2. 尾帧必须走与 `pushFrame` **完全相同**的 per-group 记账（组时间戳基线 / `deliveredByGroup` /
+   `deliveredPeak` / ring / 桥投递 / 成员 `sendAudio`），**不能**在 pump 里直接 `sendAudio`。
+3. `pushLoop` 自然收尾（`contentEnded && endReason !== "encoder-dead"`）调用 `flushTail(cursorUs)`，
+   按返回的上包络增量推进 `cursorUs`；`contentTailUs` 与下一曲接续锚点因此落在尾块**结束**处。
+
+**两次失败尝试（勿重试）**：
+
+- 在 pump 里对 `pushFrame` 喂零：零被 libFLAC 攒进**下一块**，末块仍未交付 ⇒ 退化成固定 85.2ms（整块）。
+- 收尾直接 `c.sendAudio(...)`：绕过组内 per-group 基线 ⇒ 时间线被顶前，实测 199.9ms + 56ms 双跳。
+
+**可观测**：`sendspin tail-flush song=… tailSamples=… tailMs=… fed=… endReason=… cursor=…`。
+有桥时 `tailSamples=0` 属**正常**（pcm 虚拟组已把上包络推到 fed，尾帧仍按 FLAC 组累计打戳下发）；
+无桥时 `tailSamples` = 残块样本数。
 
 ## 2.11 `client/state` 解析：**根层优先**
 
@@ -883,10 +926,10 @@ MA 的回填**不是为了对齐**（MA 同样用绝对时间戳），而是为�
 
 组里每个成员独立一格：`player_groups.member_delays_json`（成员 id `sendspin:<clientId>` / `airplay:<deviceId>` → ms，±30000 / 步进 10）。**正数 = 该设备更晚出声**；旧按协议三格（airplay/airplay2/sendspin_delay_ms）已删除，**旧值不迁移**（v4.8.0，升级后归零重调）。
 
-- **sendspin 侧生效（帧级、真·实时）**：`sendspinDelayUsOfClient(groupName, clientId)` 动态读缓存 → 逐帧下发 `c.sendAudio(ts + sendspinDelayUsOf(clientId), data)`（`server.ts:2031`）+ 迟到回填逐客户端同偏移（`server.ts:2167-2168`，`const dspDelayUs = sendspinDelayUsOf(c.clientId ?? "")`）；下一次 `pushFrame`（约 0.5~1s，取决于设备 `send_ahead`）即按新值打戳，无会话重建。
-  - `SendspinServer.groupDelayUs(groupName, clientId)` 只是 `sendspinDelayUsOfClient` 的转发口（`server.ts:455`）；单测桩 server 没有该方法时 `sendspinDelayUsOf` 兜底 `0n`（`server.ts:1933`）——这条兜底是「单测全绿、真机不生效」的经典静默失效点，已由 sendspin guard P5 钉死。
+- **sendspin 侧生效（帧级、真·实时）**：`sendspinDelayUsOfClient(groupName, clientId)` 动态读缓存 → 逐帧下发 `c.sendAudio(ts + sendspinDelayUsOf(clientId), data)`（`server.ts` `SendspinGroup.deliverChunks`）+ 迟到回填逐客户端同偏移（`server.ts` `seedLateJoin`，`const dspDelayUs = sendspinDelayUsOf(c.clientId ?? "")`）；下一次 `pushFrame`（约 0.5~1s，取决于设备 `send_ahead`）即按新值打戳，无会话重建。
+  - `SendspinServer.groupDelayUs(groupName, clientId)` 只是 `sendspinDelayUsOfClient` 的转发口（`server.ts` `SendspinServer.groupDelayUs`）；单测桩 server 没有该方法时 `sendspinDelayUsOf` 兜底 `0n`（`server.ts` `SendspinGroup.sendspinDelayUsOf`）——这条兜底是「单测全绿、真机不生效」的经典静默失效点，已由 sendspin guard P5 钉死。
 - **airplay 侧生效（桥会话锚点，v4.11.0）**：成员补偿**只**进桥锚点 —— `control.ts` 的 `bridgePrepareDevice` 传 `anchorShiftUs = getMemberDelayMs(groupId, "airplay:<deviceId>") * 1000`（组时间线模式且带 groupId 时）；桥内 `planBridgeAnchor` 得到 `mapAnchorUs = sync ? anchorUs + shiftUs : anchorUs`，而送包节拍 `beatAnchorUs` 只含组延迟补偿（`groupDelayUs(rate)`，全组同一值）。
-  - **投递戳/窗口不再带补偿**：`bridgeDeliveryShiftUs` 在 `bridgeSyncGroupTimelineEnabled()` 下恒 `0n`（`server.ts:1452`）。旧行为（补偿进投递戳）实测会造成「同刻不同内容」：+2000ms 成员 skip 4.75s / 两次 pacing rebase、-650ms 成员 `droppedFrames` 12s。
+  - **投递戳/窗口不再带补偿**：`bridgeDeliveryShiftUs` 在 `bridgeSyncGroupTimelineEnabled()` 下恒 `0n`（`server.ts` `SendspinGroup.bridgeDeliveryShiftUs`）。旧行为（补偿进投递戳）实测会造成「同刻不同内容」：+2000ms 成员 skip 4.75s / 两次 pacing rebase、-650ms 成员 `droppedFrames` 12s。
   - 锚点在**建会话时算死** ⇒ 改值必须重建该成员桥：`PUT /v1/groups/:id/delays` 的 D9 三段兜底（`bridgeRebuildDelayDevice` → 子进程 `rebuildForShift` → `reconnectRaop`；失败再 `rebuildBridgeRoutes`，最后逐成员 `bridgeJoinMember`），代价 1~2s 静音。
   - 回退开关 `MF_BRIDGE_SYNC_GROUP_TIMELINE=0` ⇒ 恢复旧口径（补偿进投递戳、锚点不含补偿）。
 - **铁律**：`ring` 的 `tsUs` 一律不打偏移（时间线唯一基准，§2.6）；同组同 gen 由 `BridgeGroupAnchorRegistry` 共享同一个 `anchorUs`，各成员只是各自锚点再平移自己的 shift ⇒ 送包节拍全组对齐、只有可听时刻按成员错开。
@@ -894,19 +937,9 @@ MA 的回填**不是为了对齐**（MA 同样用绝对时间戳），而是为�
 - 接口 `GET/PUT /v1/groups/:id/delays`（PUT 收 `{memberId, ms}`，越组 400）；细节唯一出处 [group-权威方案文档.md](./group-权威方案文档.md) §6。
 - **混合组锚点 lead 组级可配（v4.9.0）**：`player_groups.mixed_anchor_lead_ms`（0/NULL = 自动 = 常量 `BRIDGE_MIXED_GROUP_ANCHOR_LEAD_US` 默认 5000ms；>0 = 用户值，0~30000 / 步进 100）。streamEngine 重锚混合组分支组值优先（`mixedAnchorLeadUsOf` 回退常量）；**读值绕 delayCalib cache 直查 db**——子进程 fork 后 cache「写时更新、无失效广播」结构性陈旧，读频率 = 每次重锚一次，WAL 直查一致性足够；PUT 后**下一首切歌生效**，无重建。纯桥组深锚 `bridgeStartLeadUs` 与非桥分支零改动。
 
-## 5.6 下一首预解码开关（v4.11.0，缺省开）
+## 5.6 下一首预取（已删除，2026-11-26）
 
-本曲剩余 ≤ 5s 时提前解码下一首，缓存在 `ring` 的下一代次帧里；边界换曲不再等解码，由「切歌垫片」只管必要的 lead。开关只控制这套**预取态机**是否启动：关掉时边界行为（锚点 / 垫片 / 曲末排空）与本改造前逐字节一致 —— 单开关整体回退。
-
-**判定入口唯一**：`streamEngine.ts` 的 `nextTrackPrefetchEnabled()`（只有 `maybeStartNextPrefetch` 一处消费），优先级从高到低：
-
-1. 容器环境变量 `MF_BRIDGE_NEXT_TRACK_PREFETCH`（排障总闸）：`0/false/off` ⇒ 关，`1/true/on` ⇒ 开；
-2. 音频页「下一首预解码」开关：`sendspin-renderer` 插件配置的 `next_track_prefetch` 键 —— **缺省开**，只有显式写过 `false` 才关（从未配置 / 插件行缺失 / JSON 坏 ⇒ 一律按开），见 `bridgePrefetchConfig.ts`；
-3. 关闭后 `maybeStartNextPrefetch` 直接 return：不建立预取、不提前开第二代编码器，一切按无预取的旧路径走。
-
-**为什么读 plugins 表而不是 settings**：判定跑在 sendspin **子进程**里，主进程的 settings 缓存/内存态它一概看不见；plugins 表由主/子进程各自直读 sqlite（WAL 多进程安全，与 `readSendspinPluginConfig` 同口径）。**刻意不缓存** ⇒ 音频页改完下一首换歌即生效，无需重启、不打断当前播放。
-
-**守卫**：sendspin guard **P6** 钉死「缺省开 / env 优先 / 直读 plugins」三件事；`sendspinFrameDelay.test.ts` 用 `plugins` 表真实配置覆盖开/关两分支。
+S1 下一首预取已随 commit `a9ed7c76`（v4.15.11）整条删除：`next_track_prefetch` 配置键、`maybeStartNextPrefetch` 态机、`bridgePrefetchConfig.ts` 与 P6 守卫均不再存在。曲末只剩「接续跳过」与「等设备播完存量」两条路，详见文末 v4.15.11 增补。
 
 # 第六部分：踩坑记录（**特色错误必须记住**）
 
@@ -1142,6 +1175,15 @@ MA 的回填**不是为了对齐**（MA 同样用绝对时间戳），而是为�
 
 ---
 
+### 坑 C5 —— 「时间线跟 fed 一致就说明没有丢音频」（2026-11-30）
+
+- **当时判断**：`dbgProducedMs == dbgTimelineMs`、`dbgDeltaMs=0` ⇒ 时间线正确、编码器没有积压。
+- **真相**：这两项都是**上包络**口径。有桥时 `pcm:100` 虚拟组每批 1:1 交付，把 `max(累计)` 顶到 fed；
+  FLAC 组仍压着一块残块（`fed % 4096`），设备在换曲交接点固定落后这段时长。
+  「时间线自洽」不等于「每个编码组都交付完」。
+- **正解**：曲末按组 `flush()` 并走同一记账（§2.10.1）；验收看**设备端换曲点 Lost sync=0**，
+  而不是只看服务端时间线相等。
+
 # 第七部分：验证方法
 
 > 调试的总原则：**先问设备、再读源码、再抓字节、最后才调参**（§7.8）。
@@ -1198,13 +1240,12 @@ Created ring buffer with size 96000 [speaker_task]   ← 输出环形区（关�
 | `SYNC LOST (state=error)` / `synchronized` | 设备失步/恢复的时间线（服务端可自证，不必看设备串口） |
 | `Processed new codec header: flac, 48000 Hz, 2 ch, 16-bit` + `State changed to PLAYING` | FLAC 链路真正出声的铁证 |
 | `[Esphome] 6053 已连接 …` | 只读监控通道就绪 |
-| `sendspin 曲末排空跳过:接续下一首 continuity=1 next=… endUs=… song=…` | 曲末接续**承诺 granted**（`streamEngine.ts:2044`） |
-| `sendspin 曲末排空跳过:下一首预取已就绪 song=… next=… startTsUs=…` | 走 S1 预取路径（不是接续承诺，`streamEngine.ts:2012`） |
-| `sendspin 接续承诺被时间窗否决: 尾=… now=… 差=…ms song=…` | 跳过排空但窗口不过 ⇒ 本曲**不接续**（`streamEngine.ts:2033-2038`） |
-| `sendspin 接续承诺撤回(ring 将被清空,放弃 contig 锚点) committed=… next=…` | 起播侧判不接续、ring 即将被清（`streamEngine.ts:1155-1160`） |
-| `[Sendspin][continuity] group=… song=… interrupted=… continuity=… keepPrefetch=…` | 起播侧最终结论（`playerCore.ts:514-517`） |
-| `sendspin timeline anchored: base=… contig=… continuity=… lastEnd=…` | 泵侧锚点落地；`contig` 有值 = 接续（`streamEngine.ts:1638-1642`） |
-| `bridge-window-dead dev=… reason=…` | 环里有本代内容、这一拍零帧投出 = **桥断粮**（父侧唯一直接证据，`server.ts:1620-1626`） |
+| `sendspin 曲末排空跳过:接续下一首 continuity=1 next=… endUs=… song=…` | 曲末接续**承诺 granted**（`streamEngine.ts` `pushLoop`） |
+| `sendspin 接续承诺被时间窗否决: 尾=… now=… 差=…ms song=…` | 跳过排空但窗口不过 ⇒ 本曲**不接续**（`streamEngine.ts` `pushLoop`） |
+| `sendspin 接续承诺撤回(ring 将被清空,放弃 contig 锚点) committed=… next=…` | 起播侧判不接续、ring 即将被清（`streamEngine.ts` `dropContinuityHandover`） |
+| `[Sendspin][continuity] group=… song=… interrupted=… continuity=…` | 起播侧最终结论（`playerCore.ts` `[Sendspin][continuity]`） |
+| `sendspin timeline anchored: base=… contig=… continuity=… lastEnd=…` | 泵侧锚点落地；`contig` 有值 = 接续（`streamEngine.ts` `pushLoop`） |
+| `bridge-window-dead dev=… reason=…` | 环里有本代内容、这一拍零帧投出 = **桥断粮**（父侧唯一直接证据，`server.ts` `bridgeBroadcastTick`） |
 
 **设备侧关键错误字样**（`logger: level: DEBUG` 时可见）：`Failed to send audio chunk`（缓冲满逐帧拒收）、`Lost sync (Xus off)`、`Time message N/8 timed out`、`underrun`。
 > 注意：稳定播放时设备**零日志**，看计数不看有无。
@@ -1387,6 +1428,29 @@ npx vitest run src/services/sendspin/playerGroup.test.ts
 
 ---
 
+## 7.9 时间线与曲末残块验收（2026-11-30 标准）
+
+**采集（240）**：
+
+```bash
+docker logs --since 30m musicflow 2>&1 | grep -E 'pushLoop 退出|tail-flush|timeline anchored|RE-anchored|auto-advance|stream-truncated'
+grep -a 'LOSTSYNC' /tmp/esp32_6053.log | tail -30
+```
+
+**通过标准（每条独立判定，缺一不可）**：
+
+1. 每首**自然结束**都必须有一条 `tail-flush`，且 `endReason` ∈ {`stream-eof`, `cursor-reached`, `decode-exhausted`}；
+   出现 `encoder-dead` 即编码器故障，本轮判废。
+2. `pushLoop 退出` 的 `dbgTimelineMs == dbgProducedMs`（允许 ±1ms 取整误差），`|dbgDeltaMs| ≤ 1ms`。
+3. 连续 ≥3 次换曲，设备端 `Lost sync` 次数 = **0**；服务重启/重新握手那一次不计（属边界重建）。
+   若出现，单次偏移必须 < 5ms（设备硬同步阈值）且不得落在换曲点 ±2s 内。
+4. 无 `UNDERRUN` / `CHUNKFAIL` / `Failed to send audio chunk`。
+5. 接续路径 `timeline anchored ... continuity=true lastEnd=X` 中的 `X` 必须等于上一曲 `tail-flush` 的 `cursor`（±10ms）。
+6. 有桥时允许 `tailSamples=0`；无桥时必须 `tailSamples = fed % 4096`（取整误差 ≤ 2 样本）。
+
+**判废与回滚**：任一换曲点出现 ≥20ms `Lost sync`，立即用 `/root/mf_pad_rollback.sh` 回滚并保留
+`pushLoop 退出` / `tail-flush` / 设备 `LOSTSYNC` 三段日志作为证据。
+
 # 第八部分：MusicFlow vs Music Assistant 对齐表
 
 > MA 的节奏/背压逻辑在 `aiosendspin`（MA 的同步内核库），**不在 provider 里**。provider（`music_assistant/providers/sendspin/*.py`）只做 DSP、元数据、发现与桥接，同步/推流全部委托给 `aiosendspin.server`。以下为**仍在参考**的对齐清单，标注当前状态。
@@ -1432,7 +1496,7 @@ STREAMINFO 进去 → 解码器在期待 frame sync 的位置遇到文件头 →
 |---|---|---|---|---|
 | 1 | 时间同步优先级 | 独立优先级队列，writer 每轮先排空它再发音频 | 无优先级通道，靠「落后让出宏任务」（§2.9）缓解 | 部分 |
 | 2 | 背压（`buffer_capacity`） | `BufferTracker` 双闸门（字节 + 时长，`max_duration_us=30s`） | **已实现容量钳制**（预填充不越容量），但非运行时逐帧背压 | 部分 |
-| 3 | 迟到帧处理 | `drop_late=True` + 2s 宽限期 | 无 | 未做 |
+| 3 | 迟到帧处理 | `drop_late=True` + 2s 宽限期 | **已实现（2026-11-29）**：`frameAlreadyLate` 入队前丢弃，宽限 `LATE_FRAME_DROP_GRACE_US=250ms`，计数 `lateDropped`（§2.6.1 R4） | ✅ |
 | 4 | 事件循环防饿死 | 每 50 次迭代强制 `await asyncio.sleep(0)` | 落后时 `setImmediate` 让出（§2.9） | ✅ |
 | 5 | 预推深度 | producer 推到领先 60s，受客户端 buffer 约束 | 可配档位 + 容量钳制（§2.5） | ✅ |
 | 6 | 追赶策略 | 上游饥饿时整条时间线向前跳（rebase） | 落后多少补多少 | 未做 |
@@ -1535,6 +1599,8 @@ docker restart musicflow
 - **帧格式**：音频帧头 9B / 13B **随接收端固件版本**（2026.9.x = 9B，2026.10.x(rc1) = 13B，两端剥掉的字节数必须一致），回归锁在 `framing.test.ts`。
 - **时间线**：按实际产出推进（`STALL_GRACE_US` 降级）、pacing 绝对时刻调度、落后时 `setImmediate` 让出宏任务、曲末分段排空、进度上报为**可听位置** + seek 下界 + **可听前报 BUFFERING 瞬态**（`audibleStarted`，v4.8.1，三端停插值防回跳）。
 - **FLAC 链路**：asm.js 编码器 + 真实元数据流提取 `codec_header`、last-metadata-block 位 = 1、预填充档位按设备容量自动钳制（0.6 余量）、流式解码 `PcmWindow` 恒开。
+- **曲末末块**：`SendspinGroup.flushTail`（libFLAC `flush()`，与 `pushFrame` 同一 per-group 记账）交付残块，`pushLoop` 按返回增量推进 `cursorUs`（§2.10.1，2026-11-30）。
+- **时间线持久与迟到帧**：组级持久尾 `timelineTailUs` + `resetTimelineForRebase("pump-reanchor")`（R1/R2）；发送前 `frameAlreadyLate` 丢弃迟到帧并计数 `lateDropped`（R4，2026-11-29），见 §2.6.1。
 - **多房组**：命名空间 + 增量成员口 + 直播沿加入；**按 `(codec, gain)` 分组编码 + 时间线 `max-of-累计`**（修「播中加入成员 → 整组卡顿」，真机 1.44× → 1.00×）；**late-join 回填 `seedLateJoin`**（修「加入新设备很久才出声」，真机 ≈29s → ≈0.1s）；**成员级 A/V 延迟补偿**（`member_delays_json` 按成员一格，v4.8.0，见 §5.5）。
 - **音量/音色**：音量/静音改走 `server/command`（编码增益对能力设备恒 unity，根治「改群组音量要等设备缓冲播完」），配套删掉前端成员迷你音量条死控件；③ 段音色 DSP 接入 sendspin 流（与 HTTP/DLNA 同序 ②→③→⑤，组染 `group:<gid>` / 单设备染 `sendspin:<id>`）。
 - **运维**：ESPHome 6053 只读监控 + `GET /v1/sendspin/esphome`（不回显 PSK）。
@@ -1544,11 +1610,9 @@ docker restart musicflow
 
 | 项 | 说明 |
 |---|---|
-| ✅ **成员换组（已从旧组摘出，v4.0.21 修）** | 原问题：`joinGroupCore` 直接改 `conn.group`/`g.add(conn)`、**没有** `prev.remove(conn)` → 旧组 `members` 仍持有 conn，旧组推流则设备收**双流**。修复（playerCore.ts:191-213）：入组前 `old = conn.group`，若 `old && old !== g` 则先 `old.remove(conn)` + 清 `pendingAnnounces` + 空组停 pump/删组，与 MA `add_client` 第一步 `ungroup()` 对齐。⚠️ 残留待回归：`pollState` 上报语义是否仍按 epoch 路径核对。详见 §8.2 #13 / §11.3。 |
+| ✅ **成员换组（已从旧组摘出，v4.0.21 修）** | 原问题：`joinGroupCore` 直接改 `conn.group`/`g.add(conn)`、**没有** `prev.remove(conn)` → 旧组 `members` 仍持有 conn，旧组推流则设备收**双流**。修复（`playerCore.ts` `joinGroupCore`）：入组前 `old = conn.group`，若 `old && old !== g` 则先 `old.remove(conn)` + 清 `pendingAnnounces` + 空组停 pump/删组，与 MA `add_client` 第一步 `ungroup()` 对齐。⚠️ 残留待回归：`pollState` 上报语义是否仍按 epoch 路径核对。详见 §8.2 #13 / §11.3。 |
 | ✅ **加入群组时中止原独立会话（v4.0.21 修）** | 设备的独立会话即其单成员组（`conn.group`），换组时从旧组摘出后 `old.empty` 为真 → 停 pump + 关编码器 + 删组，独立会话自然中止（选项 A，与上一行同一处代码）。详见 §8.2 #13。 |
-| `stream/end` 音频丢弃守卫 | 对齐 MA `_stream_started` |
-| 迟到帧丢弃 | 对齐 MA `drop_late=True` + 2s 宽限期 |
-| 时间线 rebase | 上游饥饿时整条时间线向前跳 |
+| 时间线 rebase | 上游饥饿时整条时间线向前跳（R1/R2 只覆盖泵重建/重锚回退，见 §2.6.1） |
 | 统一时钟源 | 避免墙钟/单调钟混用（NTP slew 毒化） |
 | `PcmWindow` 环形缓冲 | 消除每次 `slice` 的线性扫描与 `evict()` 的 O(n) `shift()` |
 | 慢设备断连 | 队列溢出 → 断连重连，不拖累全组 |
@@ -1621,11 +1685,12 @@ docker restart musicflow
 |---|---|---|---|
 | 成员换组 | `add_client` 第一步 `await client.ungroup()` | **✅ 已修（v4.0.21）**：`joinGroupCore` 入组前先 `old.remove(conn)`，旧组空则停 pump + 关编码器 + 删 registry；见 §8.2 #13、`playerCore.ts` `joinGroupCore` | 修复 PR 见 4.0.21 |
 | 加入群组中止原独立会话 | `ensure_player_ungrouped` 语义 | **✅ 随换组修复自然成立**：独立播放组的 `conn.group` 即该客户端专属组，换组时它正是被 `ungroup` 的旧组 ⇒ 独立会话被中止（停 pump + 删组），无需单独机制 | 与「成员换组」同一处代码 |
-| 迟到帧 / 时间线 rebase / 统一时钟源 | aiosendspin 均有 | 未做 | §8.2 #3 / #6 / #7 |
+| 迟到帧 | aiosendspin `drop_late` | **✅ 已做（2026-11-29）**：`frameAlreadyLate` + `LATE_FRAME_DROP_GRACE_US`，见 §2.6.1 R4 | §8.2 #3 |
+| 时间线 rebase / 统一时钟源 | aiosendspin 均有 | 组级持久时间线 R1/R2 已覆盖泵重建回退（§2.6.1）；上游饥饿专项 rebase 与统一时钟源仍未做 | §8.2 #6 / #7 |
 
 > 下轮处理「迟到帧 / rebase / 统一时钟源」任一项，**先回到 §11.0 大前提**：读 aiosendspin 对应函数，对照我们代码，量化现网症状，再动手。
 >
-> **挂账项清零记录（2026-09-24）**：本轮把最后一处「MA 不对齐」——成员换组（`joinGroupCore` 未从旧组 `remove` → 双成员/双流，§8.2 #13）——补齐，并顺带让「加入群组中止原独立会话」自然成立。剩余未做项仅剩 §8.2 #1/#3/#6/#7/#9/#10/#11（迟发帧、rebase、统一时钟源等），均为性能/鲁棒性增强，非同步正确性阻塞。
+> **挂账项清零记录（2026-09-24）**：本轮把最后一处「MA 不对齐」——成员换组（`joinGroupCore` 未从旧组 `remove` → 双成员/双流，§8.2 #13）——补齐，并顺带让「加入群组中止原独立会话」自然成立。剩余未做项仅剩 §8.2 #1/#3/#6/#7/#9/#10/#11（迟发帧、rebase、统一时钟源等），均为性能/鲁棒性增强，非同步正确性阻塞（后续：#3 迟到帧已于 2026-11-29 落地，见 §2.6.1 R4）。
 
 ---
 
@@ -1889,7 +1954,7 @@ socket 按需追加)后,原「单行 `grep -F` 整串」断言恒不命中 ⇒ �
 > 触发事故：240 自动换歌后**两台桥同时断粮约 3 分钟**（2026-11-24 17:26）。
 > 修复提交 `caed89ad`，涉及 `sendspin/streamEngine.ts` / `playerCore.ts` / `server.ts` /
 > `airplay/bridgeSession.ts` / `sendspin/constants.ts`。本节**只改**「谁来判接续、判几次、
-> 按哪个时刻求值」；预取（§5.6）、排空（§2.10）、锚点 lead、投递窗口等既有结论全部不变。
+> 按哪个时刻求值」；预取（§5.6，v4.15.11 已删除）、排空（§2.10）、锚点 lead、投递窗口等既有结论全部不变。
 
 ### E-1 一句话结论
 
@@ -1992,13 +2057,13 @@ this.continuityDenied   = continuityDrainSkip && !this.continuityCommitted;
 
 | 日志 | 出处 | 判读 |
 |---|---|---|
-| `sendspin 曲末排空跳过:接续下一首 continuity=1 next=… endUs=…` | `streamEngine.ts:2044` | 承诺 granted |
-| `sendspin 接续承诺被时间窗否决: 尾=… now=… 差=…ms song=…` | `streamEngine.ts:2033-2038` | 跳过排空但窗口不过（`差` = waitUs） |
-| `sendspin 接续承诺撤回(ring 将被清空,放弃 contig 锚点) committed=… next=…` | `streamEngine.ts:1155-1160` | 起播侧判不接续，泵放弃 contig |
-| `[Sendspin][continuity] group=… song=… interrupted=… continuity=… keepPrefetch=…` | `playerCore.ts:514-517` | 起播侧最终结论 |
-| `sendspin timeline anchored: base=… contig=… continuity=… lastEnd=…` | `streamEngine.ts:1638-1642` | `contig` 有值 = 接续落地 |
+| `sendspin 曲末排空跳过:接续下一首 continuity=1 next=… endUs=…` | `streamEngine.ts` `pushLoop` | 承诺 granted |
+| `sendspin 接续承诺被时间窗否决: 尾=… now=… 差=…ms song=…` | `streamEngine.ts` `pushLoop` | 跳过排空但窗口不过（`差` = waitUs） |
+| `sendspin 接续承诺撤回(ring 将被清空,放弃 contig 锚点) committed=… next=…` | `streamEngine.ts` `dropContinuityHandover` | 起播侧判不接续，泵放弃 contig |
+| `[Sendspin][continuity] group=… song=… interrupted=… continuity=…` | `playerCore.ts` `[Sendspin][continuity]` | 起播侧最终结论 |
+| `sendspin timeline anchored: base=… contig=… continuity=… lastEnd=…` | `streamEngine.ts` `pushLoop` | `contig` 有值 = 接续落地 |
 | `bridge-generation … continuity=1 keep=queue,epoch,watermarks` | `server.ts:1011` | 桥侧按接续换代（不发任何边界消息） |
-| `bridge-window-dead dev=… reason=content-beyond-horizon\|no-frame-in-window …` | `server.ts:1620-1626` | **桥断粮在父侧的唯一直接证据** |
+| `bridge-window-dead dev=… reason=content-beyond-horizon\|no-frame-in-window …` | `server.ts` `bridgeBroadcastTick` | **桥断粮在父侧的唯一直接证据** |
 | `[anchor-content] dev=cold\|warm contentVsNowMs=… minSafeMs=… finalLeadMs=… picked=…` | `bridgeSession.ts:746-752` | 起播锚点实际取值 |
 
 **同链四级一致判据（旧称「三级」，实际四处落点，缺一不成立）**：

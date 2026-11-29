@@ -50,6 +50,12 @@ export const FLAC_BIT_DEPTH = 16;
  *      (`decoder.cpp`:`max_block_size × channels × bytes_per_sample`),
  *      4096/4608 都能正确算出,**不存在「必须 4096」**。
  *  真正决定「有没有声音」的是**「每个音频 chunk 恰好一个完整 FLAC 帧」**,与块大小取值无关。 */
+/** libFLAC 自选块大小(48kHz 实测值)。它同时是**换曲交接 Lost sync 链路**的根:
+ *  编码器要攒满一块才吐帧,曲末不足一块的样本会留在编码器里;`fed % FLAC_BLOCK_SIZE`
+ *  就是设备在换曲点会落后的样本数(240 实测 21–85ms)。交付端见
+ *  `SendspinGroup.flushTail`(server.ts)与 `pushLoop` 收尾块(streamEngine.ts),
+ *  编码器端见 `LibFlacEncoder.flush`。
+ *  ⚠️ 此值只作「首段尚未产出」时的 STREAMINFO 兜底;真实块大小以编码回调的 samples 为准。 */
 export const FLAC_BLOCK_SIZE = 4096;
 /** libFLAC 压缩级别(0..8)。**5 与 ffmpeg 默认一致**,同等压缩率下 CPU 开销最低。
  *  实时路径上比压缩率更重要的是「每帧 CPU 时间 ≪ 46.9ms」(4096 样本/48kHz 的帧长),
@@ -1152,7 +1158,13 @@ export class LibFlacEncoder implements ChunkEncoder {
    *  false 后,旧实现只 warn + 静默放空,pushLoop 降级推进把剩余整首推成静音
    *  (进度照走、切歌才恢复)。现在:原地重建(必要时模块级重载)→ **重编同一批**
    *  —— 成功则调用方无感(无缝续流);仍失败置 unhealthy 退避放空,
-   *  交给 pushLoop 降级上限(MAX_SILENT_DEGRADE)提前切歌兜底。 */
+   *  交给 pushLoop 降级上限(MAX_SILENT_DEGRADE)提前切歌兜底。
+   *
+   * ## 产出计量契约(换曲交接链的一环)
+   * 本方法**只返回本次真正吐出的帧**(缓冲期返回 `[]`),调用方按 `frameSamples` 累加
+   * 时间线;绝不能把「喂进去但还在编码器里攒着」的样本当成已交付 —— 那会让时间线
+   * 超前一块(85.33ms),设备反复 `Lost sync (75006us off)`。
+   * 曲末残块由 `flush()` 交付,见下。 */
   async encode(pcmF32: Float32Array): Promise<EncodedChunk[]> {
     if (this.closed) return [];
     // 退避:自愈刚失败过的 HEAL_BACKOFF_MS 内直接放空,避免每 25ms 一次无谓的重建尝试。
@@ -1219,7 +1231,18 @@ export class LibFlacEncoder implements ChunkEncoder {
    *  asm 堆内空转永不返回(卡死整进程事件循环,连看门狗定时器都不触发)。
    *  而组编码器缓存在多次播报/切歌间复用(`SendspinGroup.encoderFor`),播报每次必
    *  flush → 不重建则第二次播报起全链卡死。因此 flush 在取走尾帧后**原地重建**
-   *  一条新流,对象保持可用;新流的元数据回调照常重建 `codec_header`。 */
+   *  一条新流,对象保持可用;新流的元数据回调照常重建 `codec_header`。
+   *
+   * ## 换曲交接(Lost sync)链路的编码器端契约(2026-11-30)
+   * 1. 必须把**残块按真实样本数**交出去(libFLAC 的 `finish` 会写一个短块帧,
+   *    `frameSamples` = 残块样本数);**不得补零** —— 补零等于在换曲点白插 ≤85ms 静音。
+   * 2. 返回的帧必须由调用方走正常下发链路:唯一入口 `SendspinGroup.flushTail`
+   *    (server.ts),它复用 `pushFrame` 的 per-group 时间戳基线/累计/ring/桥投递;
+   *    调用方**不得**直接 `sendAudio`(绕过组基线会顶前时间线,实测 199.9ms+56ms 双跳)。
+   * 3. `pushLoop`(streamEngine.ts)在 `contentEnded` 后调用 `flushTail(cursorUs)`,
+   *    按返回值推进 `cursorUs`,下一曲接续锚点因此落在残块**结束**处。
+   * 4. `finish` 会终结整条流,故这里必须随后 `rebuildStream()`;否则下一次喂料
+   *    会写到已终结的流(as mjs 堆内空转,事件循环卡死)。 */
   async flush(): Promise<EncodedChunk[]> {
     if (this.closed || !this.encId) return [];
     this.out = [];

@@ -2155,10 +2155,15 @@ export class GroupPump {
         //      实测 199.9ms + 56ms 双跳。
         // 本版按 MA:走 `flushTail`(与 pushFrame **同一条**组基线/累计/ring/桥记账),
         // 时间线按**实测尾样本**推进 ⇒ 下一曲锚点落在尾块结束处。
+        // 链路:encoding.ts::LibFlacEncoder.flush(残块→真实短帧)
+        //   → server.ts::SendspinGroup.flushTail/deliverChunks(与 pushFrame 同一 per-group 记账)
+        //   → 本块(cursorUs → contentTailUs → 下一曲接续锚点)。
+        // 不变量:返回增量只在这里加一次;有桥时返回 0 属正常(见 flushTail 注释)。
         if (contentEnded && endReason !== "encoder-dead" && typeof this.group.flushTail === "function") {
           try {
             const tailSamples = Number(await this.group.flushTail(cursorUs)) || 0;
             if (tailSamples > 0) {
+              // 唯一一次推进:尾块从「残块起点」走到结束;下一曲锚点取此值。
               cursorUs += BigInt(Math.round((tailSamples / SAMPLE_RATE) * 1_000_000));
               this.group.timelineBaseUs = cursorUs;
               this.group.timelineTailUs = cursorUs;

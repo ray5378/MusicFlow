@@ -543,7 +543,16 @@ console.log("===== G6 组内换源上限 3 + 负缓存 TTL 统一(默认 2 小�
 console.log("===== G7 延迟补偿只作用于成员下发戳(ring 时间基准不动) =====");
 {
   const sv = code(SPIN_SERVER);
-  const pushB = bodyByName(sv, atLineStart("pushFrame"));
+  // [2026-11-30] pushFrame 已拆成「薄委托 + 共用实现」(commit 1b5bcb1b,flush 末块):
+  //   pushFrame = deliverChunks(tsUs, pcm),flushTail = deliverChunks(tsUs, null)。
+  // ring 写入 / 成员下发随实现搬到 deliverChunks —— 提交说明与代码注释都明确要求
+  // 「尾块与普通帧走**同一套** ring / 成员下发路径」。等价关系:
+  //   ① pushFrame 体内必须是 `return this.deliverChunks(tsUs, pcm)`;
+  //   ② 下面两条断言检查的 deliverChunks 就是该委托目标(不是另起的旁路实现)。
+  const entryB = bodyByName(sv, atLineStart("pushFrame"));
+  const delegates =
+    entryB !== null && /return\s+this\.deliverChunks\(\s*tsUs\s*,\s*pcm\s*\)/.test(entryB);
+  const pushB = delegates ? bodyByName(sv, atLineStart("deliverChunks")) : entryB;
   const ringLines = pushB === null ? [] : pushB.split("\n").filter((l) => l.includes("ring.push("));
   const dirty = ringLines.filter((l) => /dspDelay|DelayUs/.test(l));
   check(
@@ -556,8 +565,18 @@ console.log("===== G7 延迟补偿只作用于成员下发戳(ring 时间基准�
         : `污染行:${dirty.join(" | ").slice(0, 160)}`,
   );
   check(
+    "出流仍走唯一共用实现(pushFrame → deliverChunks;ring/成员下发不得复制成旁路)",
+    delegates && pushB !== null && pushB.includes("ring.push("),
+    delegates
+      ? "deliverChunks 体内未见 ring.push( —— 回填缓存被删/搬家?"
+      : "pushFrame 未委托 deliverChunks —— 出现第二份出流实现,上面两条断言可能盯错函数体",
+  );
+  check(
     "成员下发戳是唯一加偏移的地方:sendAudio(ts + this.sendspinDelayUsOf(c.clientId)",
-    pushB !== null && /sendAudio\(\s*ts\s*\+\s*this\.sendspinDelayUsOf\(c\.clientId/.test(pushB) && !/ts\s*\+\s*dspDelayUs/.test(pushB),
+    // [2026-11-25 234d08f2] 客户端 id 允许 `?? ""` 兜底;偏移仍必须逐成员现取。
+    pushB !== null &&
+      /sendAudio\(\s*ts\s*\+\s*this\.sendspinDelayUsOf\(\s*c\.clientId(?:\s*\?\?\s*"[^"]*")?\s*\)/.test(pushB) &&
+      !/ts\s*\+\s*dspDelayUs/.test(pushB),
     pushB === null ? miss("pushFrame") : "未见按成员偏移 sendAudio(ts + sendspinDelayUsOf(...) —— 偏移没生效或动了 ring 基准",
   );
   const lateLine = sv.split("\n").filter((l) => l.includes("sendAudio(it.tsUs"));
@@ -808,7 +827,9 @@ console.log("===== G13 延迟补偿按成员(取值口按成员 id 查表,不再
     "桥路由暖复用:playMedia 逐设备复用(在线且协议一致才沿用旧 token)",
     gppCode.includes("const reuseSpecs = (prevRoute ?? []).filter(")
       && gppCode.includes("bridgeStopDevice(r.token, r.deviceId)")
-      && gppCode.includes("prepareBridgeRoute(apOnline, reuseSpecs)"),
+      // [2026-11-29 f0192aa6] prepareBridgeRoute 增加第三个参数 sourceT0(取源计时),
+      // 复用清单 reuseSpecs 仍是第二个实参并且必须传下去 —— 不锚参数表长度。
+      && /prepareBridgeRoute\(\s*apOnline\s*,\s*reuseSpecs\b/.test(gppCode),
     "playMedia 必须逐设备复用;只停掉线/换协议那台(整组拆桥 = 每首冷启,切歌吞音根因)",
   );
   const pbrB = bodyByName(gppCode, atLineStart("prepareBridgeRoute"));
@@ -919,10 +940,16 @@ console.log("===== G14 可听前 BUFFERING 瞬态(audibleStarted ⇒ pollCore.bu
     "置位点缺失 ⇒ 进度条永远停在下界,看门狗也等不到 PLAYING",
   );
   const core14 = code(SPIN_CORE);
+  // [2026-11-29 c31f4c4a] 返回式改成多行,并追加「连续性接续豁免」(旧曲仍在桥侧出声时
+  // 不报 BUFFERING)。判定不变:必须同时满足 current / !paused / audibleStarted === false,
+  // 因此这里把函数体压平空白后锚这三个条件的组合,不锚换行与豁免调用(豁免只会让
+  // buffering 更少,不会让这条不变量失效)。
+  const poll14 = bodyByName(core14, atLineStart("pollCore"));
+  const pollFlat = poll14 === null ? "" : poll14.replace(/\s+/g, " ");
   check(
     "pollCore 必须返回 buffering(签名 + 返回字段;stub 组 undefined 退化 false)",
     core14.includes("durationMs: number; buffering: boolean }")
-      && core14.includes("buffering: !!g.current && !g.paused && (g as any).audibleStarted === false,"),
+      && pollFlat.includes("buffering: !!g.current && !g.paused && (g as any).audibleStarted === false"),
     "pollCore 丢了 buffering 字段 ⇒ 三端恢复本地插值,回跳循环回归",
   );
   check(

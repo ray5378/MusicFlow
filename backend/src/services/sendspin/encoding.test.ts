@@ -12,6 +12,7 @@
 // 且刻意与 libFLAC 自选值对齐。真正决定有声无声的是**「每包恰好一帧」**(见下方用例)。
 import { describe, it, expect } from "vitest";
 import { flacCodecHeaderB64, flacCodecHeaderFromStream, flacFrameStreamOffset, parseFlacFrameHeader, scanFlacFrameSamples, sumFlacSamples, splitFlacFrames, FLAC_BLOCK_SIZE, FLAC_BIT_DEPTH, SAMPLE_RATE, CHANNELS } from "./encoding.js";
+import { LibFlacEncoder } from "./encoding.js";
 
 describe("flacCodecHeaderB64", () => {
   it("fLaC 魔数 + 0x80 块头 + 34B STREAMINFO,解出 48k/立体声/16bit", () => {
@@ -433,5 +434,75 @@ describe("splitFlacFrames(FLAC 帧切分:一包一帧的前提)", () => {
       expect(r.frames[0].length).toBe(frame.length);
       expect(r.rest.length).toBe(0);
     }
+  });
+});
+
+// ==================== 换曲交接 Lost sync 回归:曲末残块按真实样本数交付 ====================
+//
+// 背景:FLAC 块编码器要攒满一块(4096 样本)才吐帧,曲末不足一块的残块会留在编码器里。
+// 旧实现换曲时直接丢弃 ⇒ 设备固定落后残块时长(实测 21–85ms Lost sync)。
+// 现行:`flush()` 让 libFLAC finish 把残块按**真实样本数**写成短帧(不补零),
+// 由 `SendspinGroup.flushTail` 复用 pushFrame 组基线交付,泵端按返回尾样本推进。
+//
+// 本用例用轻量 fake FLAC(block=4096:攒满才回调 full 帧,finish 回调剩余样本)钉死:
+//   encode 累计产出 = 98304,flush = 1696,两者之和 === 喂入 100000;flush 帧不补零。
+describe("LibFlacEncoder.flush 曲末残块交付(换曲交接 Lost sync 回归)", () => {
+  /** 轻量 fake libFLAC:块大小 4096,攒满才回调;finish 回调剩余样本;init 重建清零。 */
+  function makeFakeFlac(block = 4096): any {
+    let acc = 0;
+    let frameIdx = 0;
+    let write: any = null;
+    let id = 0;
+    return {
+      isReady: () => true,
+      create_libflac_encoder: () => ++id,
+      init_encoder_stream: (_id: number, w: any) => {
+        write = w;
+        acc = 0; // 每次重建清零
+      },
+      FLAC__stream_encoder_process_interleaved: (_id: number, _pcm: Int32Array, samples: number) => {
+        acc += samples;
+        while (acc >= block && write) {
+          write(new Uint8Array([0xff, 0xf8, 0x00, 0x00]), 4, block, frameIdx++);
+          acc -= block;
+        }
+        return true;
+      },
+      FLAC__stream_encoder_finish: (_id: number) => {
+        if (acc > 0 && write) {
+          write(new Uint8Array([0xff, 0xf8, 0x00, 0x00]), 4, acc, frameIdx++);
+          acc = 0;
+        }
+        return true;
+      },
+      FLAC__stream_encoder_delete: (_id: number) => true,
+    };
+  }
+
+  it("喂 100000 样本:encode=98304 + flush 残块=1696 === 喂入,flush 帧未补零", async () => {
+    const enc = new LibFlacEncoder(makeFakeFlac(4096));
+    const BATCH = 1200;
+    let fed = 0;
+    let encoded = 0;
+    for (let remaining = 100000; remaining > 0; remaining -= BATCH) {
+      const n = Math.min(BATCH, remaining);
+      const pcm = new Float32Array(n * CHANNELS);
+      const chunks = await enc.encode(pcm);
+      for (const c of chunks) encoded += c.frameSamples;
+      fed += n;
+    }
+    expect(fed).toBe(100000);
+    expect(encoded).toBe(98304); // floor(100000 / 4096) * 4096
+
+    const tail = await enc.flush();
+    const tailSamples = tail.reduce((a, c) => a + c.frameSamples, 0);
+    expect(tailSamples).toBe(1696); // 100000 - 98304
+    expect(encoded + tailSamples).toBe(fed);
+
+    // 残块按真实样本数交付 —— 不得补零成整块 4096(否则换曲点白插 ≤85ms 静音)
+    expect(tail.length).toBe(1);
+    expect(tail[0].frameSamples).toBe(1696);
+    expect(tail[0].frameSamples).not.toBe(4096);
+    enc.close();
   });
 });

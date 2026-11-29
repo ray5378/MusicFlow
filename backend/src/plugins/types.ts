@@ -553,6 +553,28 @@ export interface PipelineChannelDecl {
   order: number;
 }
 
+/** 设备级配置下拉选项(阶段 5.7 契约)。 */
+export interface DeviceConfigOption {
+  value: string;
+  label: string;
+}
+
+/** 设备级配置字段(阶段 5.7 契约;前后端唯一口径)。
+ *  - `string` 文本 / `number` 数值 / `boolean` 开关 / `select` 下拉;
+ *  - `min`/`max` 仅 number 生效,`options` 仅 select 生效;
+ *  - 未声明 schema 的插件 = 不支持设备级配置。 */
+export interface DeviceConfigField {
+  key: string;
+  label: string;
+  type: "string" | "number" | "boolean" | "select";
+  required?: boolean;
+  options?: DeviceConfigOption[];
+  default?: unknown;
+  min?: number;
+  max?: number;
+  description?: string;
+}
+
 /** Implemented by `renderer` plugins that declare "renderer". */
 export interface RendererPlugin {
   manifest: PluginManifest;
@@ -579,6 +601,27 @@ export interface RendererPlugin {
    * 返回 null 也表示「本插件不知道」,核心不展示 health。
    */
   getDeviceHealth?(deviceId: string): RendererHealth | null | Promise<RendererHealth | null>;
+
+  // ==================== 阶段 5.4:生命周期(全部可选,缺省 no-op) ====================
+  /**
+   * 插件加载钩子。**未实现 = 不调用**;实现只做自己的资源准备,不得改变现有起播时序。
+   * 挂载点 = 注册表 registerPlugin(内置/外置插件注册的唯一漏斗)。
+   */
+  init?(): void | Promise<void>;
+  /** 插件卸载钩子。未实现 = 不调用;不得改变现有停用/删除流程的时序。 */
+  unload?(): void | Promise<void>;
+  /** 设备被启用(禁用→启用)时通知 provider。未实现 = 不调用。 */
+  onDeviceEnabled?(deviceId: string): void | Promise<void>;
+  /** 设备被禁用时通知 provider。未实现 = 不调用。 */
+  onDeviceDisabled?(deviceId: string): void | Promise<void>;
+  /** 设备档案被删除时通知 provider 释放播放器/会话。未实现 = 不调用。 */
+  removePlayer?(deviceId: string): void | Promise<void>;
+
+  // ==================== 阶段 5.7:设备级配置(可选,缺省 = 不支持) ====================
+  /** 设备级配置表单。未声明 = 不支持(前端零新增字段)。 */
+  getDeviceConfigSchema?(protocol: RendererProtocol, deviceId: string): DeviceConfigField[];
+  /** 配置保存后即时生效(成功路径恰好调用一次;异常不阻断保存)。 */
+  onConfigChanged?(deviceId: string, cfg: Record<string, unknown>): void | Promise<void>;
 
   // ---- 播放器页模块(§20.6.2):协议实现留在插件里,核心只做编排 ----
   /** 该渲染器提供的播放器页模块(标题/权限/动作 schema)。 */

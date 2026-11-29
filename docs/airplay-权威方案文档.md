@@ -20,7 +20,7 @@
 >         ⇒ 656/657 条是"未来包" ⇒ 服务端物理无法补发 ⇒ 哑音数秒 ⇒ 重新同步后自愈
 > ```
 >
-> **修复（2026-10-31，投递侧 bulk backfill，v4.10.7 候选）**：换代后 tick 内等新料 ≥6s，
+> **修复（2026-10-31，投递侧 bulk backfill，v4.10.7 起（当前 4.14.33 在册））**：换代后 tick 内等新料 ≥6s，
 > 分片（每 ≥250ms 一片 + `setImmediate` 让出）一次性灌入桥会话，让 outBuf 攒起 ~6s 余量；
 > 消费端首填预算独立 300ms（`BRIDGE_PREFILL_WAIT_MS`）+ `hasInFlight` 门控。
 >
@@ -98,10 +98,10 @@
 
 ---
 
-> **基线**：MusicFlow **v4.6.77** · 后端 `backend/src/services/airplay/*`（实测 21 个 `.ts`） · 230 测试床 shairport-sync（AP1/AP2）· 真机 HiVi H5MKII / MUZO / WR320
+> **基线**：MusicFlow **v4.14.33**（本文起点 v4.6.77；2026-11-30 复核）· 后端 `backend/src/services/airplay/*`（实测 **28** 个 `.ts`） · 230 测试床 shairport-sync（AP1/AP2）· 真机 HiVi H5MKII / MUZO / WR320
 > **文档来历**：合并此前分散在 `PLAYBACK_SEEK_MA_REWORK.md`、`archive/MusicFlow-AirPlay2(E2~E5)课题立项与实施计划-2026-10-20.md`、`CHANGELOG` 4.6.5x 条目、230 真机排障记录与 `check-airplay-playback-chain.mjs` 守卫注释，并以 **2026-10-20 / 2026-10-21 / 2026-10-22 三轮 HiVi 真机实测** 的最新结论为准。
-> **怎么读**：**第一～五部分是正确做法，照做即可**；**第六部分是踩过的坑（含被推翻的旧结论），务必别重蹈**；第七部分是回归守卫清单（7 个脚本 / 310 个 `check()` 调用点(其中 1 处是 8 次展开的模板)，运行时 317 条断言；口径随 **v4.11.1** 同步）；**第八部分是 DLNA + AirPlay 合一设备的流转权威方案**（同设备双身份、双向时序、失败表、验收矩阵）；
-> **第九部分是实现级代码地图**（21 个文件逐个 + 行为→代码反查表，排障从这里开始）；**第十部分是桥接环的时间基准**（`tsUs` 唯一口径、窗口/水位/锚点/stats 判据）；**第十一部分是群组 A/V 延迟补偿 R31**（v4.8.0 起按成员一格、±30s；AirPlay 侧改完要重建/自愈该成员桥，细节唯一出处 group 权威文档 §6）。
+> **怎么读**：**第一～五部分是正确做法，照做即可**；**第六部分是踩过的坑（含被推翻的旧结论），务必别重蹈**；第七部分是回归守卫清单（7 个脚本 / 338 个 `check()` 静态调用点(其中 1 处是 8 次展开的模板)，运行时 348 条断言；**以脚本实测为准（2026-11-30）**）；**第八部分是 DLNA + AirPlay 合一设备的流转权威方案**（同设备双身份、双向时序、失败表、验收矩阵）；
+> **第九部分是实现级代码地图**（28 个文件清单 + 主要模块逐个 + 行为→代码反查表，排障从这里开始）；**第十部分是桥接环的时间基准**（`tsUs` 唯一口径、窗口/水位/锚点/stats 判据）；**第十一部分是群组 A/V 延迟补偿 R31**（v4.8.0 起按成员一格、±30s；AirPlay 侧改完要重建/自愈该成员桥，细节唯一出处 group 权威文档 §6）。
 > **本文是 AirPlay 链路的唯一权威**。与其它文档冲突时，以本文为准。
 
 ---
@@ -408,6 +408,24 @@ fork 模式首次真机验证暴露两处「子进程 RPC 永久挂起」，表�
 
 ---
 
+### 2.13.1 桥投递最新口径（2026-11-30）
+
+- **桥 → 泵的存量上行**：`bridgeSession` tick 现在同时上报 `backlogMs`（桥内垫子）与
+  `deviceLeadMs`（设备已收未播）：`bridgeStatsSink` → supervisor `bridgeHealth.record` →
+  sendspin rpc `bridgeHealth` → `SendspinServer.bridgeDeviceLeadMs`。泵侧 `bridgeHoldMs()`
+  取组内**最薄**一座桥的 `backlog + deviceLead`。
+- **曲末续静音按缺口补（方案 A）**：`holdFloor = max(BRIDGE_END_DRAIN_MARGIN_MS, bridgeHoldMs())`，
+  `silenceNeed = max(0, drainMs − max(0, contentMs − holdFloor))`。存量盖得住 ⇒ 一帧不补
+  （日志 `reason=covered`）；盖不住才补缺口。禁止再按 `extraDrainMs` 无条件灌满
+  —— 曾造成每首结尾 8s（单桥）/ 30s（群组）可闻静音。
+- **换曲起点 seek 吸收（2026-11-30）**：`reason=seek && prevReason=track && 同代次 && 距上一界 ≤10s`
+  视为「本曲起点声明」吸收（`ev: track-initial-seek-absorbed`），不清队列、不触发 FLUSH。
+  用户真实 seek 必然换代（240 实证 gen 变化），不受影响；冷启动独播时 initial-seek 实测 4–6s 才到，
+  故窗口放宽到 10s。
+- **组起播 idle 成员只读探活（2026-11-30）**：组起播对处于 idle 的 AirPlay 成员只读探活，
+  不触发其自建会话/重连，避免把空闲设备拉进第二条 RTSP 会话。
+- **组时间线 D4–D9 不变**（上表）：成员补偿只落在映射/出声锚点，绝不进送包节拍。
+
 # 第三部分：超时与预算总表
 
 | 项 | 值 | 常量 / 位置 | 破坏后果 |
@@ -501,6 +519,32 @@ HiVi H5MKII 同时以 `airplay:00226C••••••`（HiVi）与 `dlna:FF31
 
 守卫：**R25**（同设备识别 / 落点定格 / timeOffset / 基线偏移 / 冻结后再停 / 单会话）、**R28**（偏移走服务端回环流 + 停稳窗）、**R29**（反向收尾守卫）。真机记录见 §8.10。
 
+## 5.6 桥接与组时间线验收（2026-11-30 最新标准）
+
+**采集（240）**：
+
+```bash
+docker logs --since 40m musicflow 2>&1 | grep -E '\[airplay-bridge\]|ring-diag|bridge-drain-fill|track-initial-seek-absorbed|group-boundary'
+```
+
+`ring-diag` 读法：`dropOld` 必须为 0；`bufferedMs` 与 `inQMs` 同向、无持续下滑；`budgetMs` 不得长期为 0。
+
+**通过标准（每条独立判定，缺一不可）**：
+
+1. 自动换歌 ×5：`[airplay-bridge]` tick 连续、无断档（相邻 tick 间隔 ≤ 1.5 × `BRIDGE_PUSH_TICK_MS=250ms`）；
+   桥会话不重连（`RestartCount`=0，无 `reconnectRaop`）。
+2. 曲末：`bridge-drain-fill` 中 `reason=covered` 占比 = 100%（缺口分支只在设备真实缺料时出现）；
+   听感无曲末静音。
+3. 换曲：`track-initial-seek-absorbed` 出现，且**不得**紧随 FLUSH / `realign` 风暴；
+   用户真实 seek 仍必须换代（`generation` 变化）。
+4. 群组（AirPlay + Sendspin 混合）切歌 ×5：桥 tick 连续、`silenceChunks` Δ=0、
+   成员位置差 ≤ 100ms、`droppedFrames` 不增长。
+5. 回归守卫全绿：`check-airplay-bridge.mjs`（含 D4–D9 的 ⑳）、`check-airplay-playback-chain.mjs`、
+   `check-airplay-dlna-mutex.mjs`、`check-airplay-ap2-discovery.mjs`、`check-airplay-decode-af.mjs`、
+   `check-airplay-rtsp-line.mjs`、`check-airplay-stream-auth.mjs`。
+
+**判废**：任一换歌出现可闻静音/断音、桥 tick 断档 > 2s、或 `RestartCount` 增长 ⇒ 按 §9.2 回滚该阶段并留证。
+
 # 第六部分：踩坑录（**被推翻的旧结论**）
 
 1. **“seek 可以原地换流”** —— 错。AirPlay seek 必须 TEARDOWN 后重建会话；任何“复用旧会话换 streamUrl”的实现都会在真机上不出声。
@@ -526,25 +570,25 @@ HiVi H5MKII 同时以 `airplay:00226C••••••`（HiVi）与 `dlna:FF31
 
 ---
 
-# 第七部分：回归守卫（7 个脚本 / 310 个 `check()` 调用点(其中 1 处是 8 次展开的模板) ⇒ 运行时 317 条断言）
+# 第七部分：回归守卫（7 个脚本 / 338 个 `check()` 静态调用点(其中 1 处是 8 次展开的模板) ⇒ 运行时 348 条断言；2026-11-30 实测）
 
 七个零依赖 node 脚本,全部挂 `.github/workflows/ci.yml`。**它们钉的不是风格,是
 已经付过真机代价的静默故障** —— 每条断言都做过「最小违规反证」,删掉即回归对应 bug。
 
-| 脚本 | 条数 | 钉的面 | 失败时的现场表现 |
+| 脚本 | 运行时断言 | 钉的面 | 失败时的现场表现 |
 |---|---|---|---|
 | `check-airplay-stream-auth.mjs` | 19 | 取流鉴权豁免面 / token 自校验 | 裸拉曲目、或新取流端 401/无限流 |
-| `check-airplay-dlna-mutex.mjs` | 10 | 同 host 双协议互斥单一助手 | 「有进度没声音」 |
-| `check-airplay-decode-af.mjs` | 20 | 解码 `-af` 只留协议输出段 | 动态被二次压缩 / 设备无声 |
-| `check-airplay-playback-chain.mjs` | 139 | R1~R30 全链路契约 | 卡 PLAYING、误切歌、流转失败、RPC 挂死 |
+| `check-airplay-dlna-mutex.mjs` | 11 | 同 host 双协议互斥单一助手 | 「有进度没声音」 |
+| `check-airplay-decode-af.mjs` | 21 | 解码 `-af` 只留协议输出段 | 动态被二次压缩 / 设备无声 |
+| `check-airplay-playback-chain.mjs` | 149 | R1~R30 全链路契约 | 卡 PLAYING、误切歌、流转失败、RPC 挂死 |
 | `check-airplay-rtsp-line.mjs` | 6 | RTSP 请求行三段 | 部分接收端 `400` |
 | `check-airplay-ap2-discovery.mjs` | 18 | AP1 造表 / AP2 只打能力 / 投屏入口统一走桥 | 死设备、HAP 配对全挂 |
-| `check-airplay-bridge.mjs` | 98 | 桥接环 20 组不变量(①~⑰ + ⑱⑲⑳) | 慢 3.7s / underrun / 切歌无声 / Lost sync / 同刻不同内容 |
+| `check-airplay-bridge.mjs` | 124 | 桥接环 ①~⑳ 组 + ㉑㉒ | 慢 3.7s / underrun / 切歌无声 / Lost sync / 同刻不同内容 |
 
-> **条数口径**:上表 = 脚本里 `check(...)` 的**调用点数**(静态可数,`grep -c '^\s*check('` 再扣掉模板)。
-> `check-airplay-bridge.mjs` 有 1 处 `check()` 写在 `uniq()` 模板体内、被调用 8 次 ⇒ 该脚本**运行时**
-> 执行 **105** 条断言(97 固定 + 8 动态);七个脚本合计 **98+19+10+20+139+6+18 = 310** 个调用点(含该模板) ⇒
-> **运行时 309 + 8 = 317** 条。三者对不上时**以脚本实测为准**(`grep -c '^\s*check('` + `grep -c 'console.log("====='`)。
+> **条数口径**：上表 = 脚本**运行时**实际执行的断言数（`node <脚本> | grep -c '✓'`）。
+> 静态 `check(...)` 调用点合计 **338**（`grep -c '^\s*check('`：ap2 18 / bridge 117 / decode-af 20 / dlna-mutex 10 / playback-chain 148 / rtsp-line 6 / stream-auth 19）。
+> `check-airplay-bridge.mjs` 有 1 处 `check()` 写在 `uniq()` 模板体内、被调用 8 次 ⇒ 该脚本静态 117 ⇒
+> **运行时 124**。七个脚本合计静态 **338** ⇒ **运行时 348**。数字与脚本对不上时**以脚本实测为准（2026-11-30）**。
 
 ```bash
 cd backend
@@ -604,7 +648,7 @@ AirPlay handler 必须**自己校验 token**(`resolveAirPlaySession`,`403` 拒�
 | 144 | restExempt 行为单测在册(穷举放行/拒绝两面) |
 | 149 | metrics 用例已覆盖 AirPlay 出流端(预算 + 避让闸) |
 
-## 7.2 `check-airplay-dlna-mutex.mjs`(10 条)
+## 7.2 `check-airplay-dlna-mutex.mjs`(11 条)
 
 **钉什么**:同 host 双协议互斥只有**一个助手** `yieldSiblingDlnaForAirPlay`,
 助手内顺序固定为「先冻结 DLNA 队列(`getQueueController().stopPlayback`)→ 再 SOAP Stop
@@ -634,7 +678,7 @@ AirPlay handler 必须**自己校验 token**(`resolveAirPlaySession`,`403` 拒�
 | **103** | **R5 反向互斥的实现仍在 airplay/control.ts** |
 | 105 | 仍导出 stopAirPlaySessionsForHost(返回被停会话 id 列表) |
 
-## 7.3 `check-airplay-decode-af.mjs`(20 条)
+## 7.3 `check-airplay-decode-af.mjs`(21 条)
 
 **钉什么**:解码侧 `-af` **只保留协议输出段**(44100Hz / 16bit / stereo 恒 pin),链中
 **不得**出现 `loudnorm` / `alimiter` / `volume=` —— 响度归一由出流侧公共链路
@@ -670,7 +714,7 @@ AirPlay handler 必须**自己校验 token**(`resolveAirPlaySession`,`403` 拒�
 | 89 | buildAirplayAf 的函数声明只出现在 decoder.ts |
 | 95 | 两条会话路径共用同一解码器(control.ts / sessionRuntime.ts 均从 ./decoder.js 引入) |
 
-## 7.4 `check-airplay-playback-chain.mjs`(139 条,R1~R30)
+## 7.4 `check-airplay-playback-chain.mjs`(149 条,R1~R30)
 
 主守卫。**R 编号是契约编号,任何文档/PR 引用都不得重排或复用**(改规则只能新增 Rn 或
 在原编号下改文案)。R1~R9 = 状态上报/契约面;R10~R18 = 传输面;R19~R21 = 插件/请求行/音量;
@@ -780,13 +824,14 @@ renderer 插件的 `cast()` **不得自建投屏会话**(只保留 `RendererPlug
 > 行号 = 脚本里该条 `check(` 的起始行。v4.11.1 新增 `BRIDGE` / `bridge` 两行常量后整体下移 2 行;
 > 与脚本对不上时**以脚本实测为准**(`grep -n '^check(' backend/scripts/check-airplay-ap2-discovery.mjs`)。
 
-## 7.7 `check-airplay-bridge.mjs`(①~⑳ 组 / 97 个固定断言点 + 8 条 `uniq()` 动态展开 ⇒ 运行时 105 条)
+## 7.7 `check-airplay-bridge.mjs`(①~⑳ 组 + ㉑㉒ / 117 个静态 `check(` 点(含 1 处 `uniq()` 模板) ⇒ 运行时 124 条)
 
 ### 7.7.1 ①~⑰ 与脚本 `console.log` 小节逐条对齐（一条不差）
 
-> 脚本现为 **981 行 / 20 节**（`grep -c 'console.log("====='` = 20）。下方表格的行区间与逐节条数是
+> 脚本现为 **1170 行 / 23 节**（`grep -c 'console.log("====='` = 23；含第二个 ⑳ 与 ㉑㉒ 三节）。下方表格的行区间与逐节条数是
 > **v4.11.0 之前**的实测值：v4.11.0 新增了 ⑱（RAOP 重连先 TEARDOWN）/ ⑲（进程退出先 TEARDOWN）/
-> ⑳（D4~D9 组时间线族，22 条）三节，原有各节整体**向下位移**，最新行号以脚本实测为准。
+> ⑳（D4~D9 组时间线族，22 条）三节，原有各节整体**向下位移**；其后脚本又新增 ㉑（传输恢复守卫 + rejoin 上限）
+> 与 ㉒（自愈三级分级 + lateTotal 上行），最新行号以脚本实测为准。
 
 | 序号 | 行区间 | `console.log` 小节标题（逐字） | 运行时断言 |
 |---|---|---|---|
@@ -809,15 +854,15 @@ renderer 插件的 `cast()` **不得自建投屏会话**(只保留 `RendererPlug
 | ⑰ | 681-707 | RAOP 重连退避必须双层封顶(指数项与抖动项都 clamp) | 2 |
 | **合计** | 161-707 / **17 节** | — | **69**（61 固定 + 8 动态） |
 | ⑱·⑲·⑳(v4.11.0) | 729-981 / **3 节** | 重连先 TEARDOWN / 退出先 TEARDOWN / D4~D9 组时间线族 | **36**（全固定） |
-| **全脚本** | 168-981 / **20 节** | — | **105**（97 固定 + 8 动态） |
+| **全脚本（2026-11-30）** | 1170 行 / **23 节** | — | **124**（117 静态 − 1 模板 + 8 动态） |
 
 **两处口径必须说清（否则条数对不上）**:
 
-1. **③ 是唯一带动态断言的小节**。脚本里 `uniq(needle)` 是模板（`:246-249`，体内一句 `check(…)`，文案是
-   「字面量 <needle> 全仓只允许出现 1 次」），被调用 **8 次**（`:250-257`，依次 `"= 147"`、`"= 160"`、
+1. **③ 是唯一带动态断言的小节**。脚本里 `uniq(needle)` 是模板（体内一句 `check(…)`，文案是
+   「字面量 <needle> 全仓只允许出现 1 次」），被调用 **8 次**（依次 `"= 147"`、`"= 160"`、
    `"4_500_000"`、`"2_500_000"`、`"BRIDGE_MIN_BUFFER_US = 1_000_000;"`、`"384 * 1024"`、`"1536 * 1024"`、`"0.3627"`）
    ⇒ 静态扫描在 ③ 只数到 **4** 处，运行时实际执行 **11** 条。
-2. **`grep -c '^\s*check('` = 98**（含 `uniq()` 模板体内那 1 处）；减掉模板、按展开次数补回 ⇒ **97+8 = 105**。
+2. **`grep -c '^\s*check('` = 117**（含 `uniq()` 模板体内那 1 处）；减掉模板、按展开次数补回 ⇒ **116+8 = 124**。
 
 **⑮⑯⑰ 钉什么**（⑭ 之外的三条「改延迟/重连」侧不变量）：⑮ 锚点一次性（`if (this.aligner !== null) return;` 必须恰好 1 处 + `new BridgeTimelineAligner(` 全仓只 1 处）—— 若改成「热改锚点」又不换 aligner ⇒ 延迟调了没反应、或新旧锚点同时在用（整组缓慢飘音，无报错）；⑯ 群延迟补偿**只有一个落点**（`mapAnchorUs = sync ? anchorUs + shiftUs : anchorUs`，组时间线锚点基准 `anchorUs` 本身**不含**补偿），sendspin 侧不得出现 `anchorShift`、airplay 侧不得出现 `dspDelay`，否则同一偏移两头各加一次 = 双倍补偿（调 100ms 实际偏 200ms）；⑰ RAOP 重连退避**双层封顶**（`min(maxMs, base·2^(n-1))` 再 `min(maxMs, exp·jitter)`）—— 指数项不封顶 ⇒ 离线久了永不重连；抖动项不封顶 ⇒ 实际间隔超上限（重连风暴）。
 
@@ -1048,48 +1093,58 @@ npx vitest run tests/airplay tests/dlna/controlTransportGuards.test.ts tests/ser
 
 ---
 
-# 第九部分：实现级代码地图（`backend/src/services/airplay/` 全 21 个文件）
+# 第九部分：实现级代码地图（`backend/src/services/airplay/` 全 28 个文件）
 
 > 本部分解决一个具体问题:**看到现象后 30 秒内定位到该读哪个函数**。
-> 所有 `文件:行号` 以 **v4.6.77（commit `1b2a57b` 之后的 main）** 为准;
+> 所有 `文件:行号` 的**行号基线**是 **v4.6.77（commit `1b2a57b` 之后的 main）**;
 > 行号为函数**声明行**(`export ...`/`function`/方法名所在行),常量行号为 `export const` 所在行。
-> 目录实测 **21 个 `.ts`**(不含 `ap2/` 子目录),9.1~9.21 逐个覆盖,9.22 给「行为 → 代码」反查表。
+> **2026-11-30 复核**：目录实际 **28 个 `.ts`**(不含 `ap2/` 子目录)，9.0 列全 28 个，9.1~9.21 逐个展开其中 21 个主要模块，
+> 9.22 给「行为 → 代码」反查表。函数行号仍建议按**函数名 grep**，不要按 v4.6.77 的旧行号跳转。
 
 ## 9.0 文件清单与一句话职责
 
 | # | 文件 | 行数 | 一句话 | 状态归属 |
 |---|---|---|---|---|
-| 1 | `control.ts` | 1425 | 编排层:设备闸 / 双协议互斥 / peer / lastCast / 音量 / 桥 owner | 主进程内存 + DB |
-| 2 | `raop.ts` | 1097 | RAOP 协议实现:RTSP 握手 + ALAC + AES + RTP/SYNC 定速推送 | 会话对象(主进程或子进程) |
-| 3 | `bridgeSession.ts` | 875 | 桥接环接收端:listener + 对齐器 + 锚点 + RAOP 出声 | 子进程(或 in-proc) |
+| 1 | `control.ts` | 2104 | 编排层:设备闸 / 双协议互斥 / peer / lastCast / 音量 / 桥 owner | 主进程内存 + DB |
+| 2 | `raop.ts` | 1880 | RAOP 协议实现:RTSP 握手 + ALAC + AES + RTP/SYNC 定速推送 | 会话对象(主进程或子进程) |
+| 3 | `bridgeSession.ts` | 3655 | 桥接环接收端:listener + 对齐器 + 锚点 + RAOP 出声 | 子进程(或 in-proc) |
 | 4 | `sessionRuntime.ts` | 399 | 纯推流运行时(会话起停 / seek / 快照),可整体跑在子进程 | 子进程 |
-| 5 | `bridgeServer.ts` | 397 | MFAB 帧服务器:unix socket listener + 粘包解码 + stall 判定 | 子进程 |
-| 6 | `discovery.ts` | 376 | mDNS `_raop` 造表 + `_airplay` 打 AP2 能力 | 主进程内存 |
-| 7 | `bridgeSource.ts` | 353 | 桥接环发送端:会合连接 + 队列 + 硬上限 + 退避重连 | sendspin 子进程 |
+| 5 | `bridgeServer.ts` | 450 | MFAB 帧服务器:unix socket listener + 粘包解码 + stall 判定 | 子进程 |
+| 6 | `discovery.ts` | 379 | mDNS `_raop` 造表 + `_airplay` 打 AP2 能力 | 主进程内存 |
+| 7 | `bridgeSource.ts` | 355 | 桥接环发送端:会合连接 + 队列 + 硬上限 + 退避重连 | sendspin 子进程 |
 | 8 | `bridgeChannel.ts` | 301 | MFAB 帧格式(28B 头)编解码 + 流式解析 | 纯函数 |
 | 9 | `decoder.ts` | 266 | ffmpeg 解码 → 有界 PCM 队列(预填充 1.5s) | 会话内(随会话销毁) |
 | 10 | `resampler.ts` | 208 | 48k↔44.1k 多相重采样(147/160,33 抽头) | 会话内 |
-| 11 | `childMain.ts` | 176 | 子进程 RPC 分发器(11 个 op) | 子进程 |
-| 12 | `bridgeMath.ts` | 144 | 时间↔样本换算唯一出处(锚点 / 漂移 / 发送时刻) | 纯函数 |
-| 13 | `rates.ts` | 128 | 采样率 / 重采样 / 桥接全部常量唯一源 | 常量 |
+| 11 | `childMain.ts` | 308 | 子进程 RPC 分发器 | 子进程 |
+| 12 | `bridgeMath.ts` | 187 | 时间↔样本换算唯一出处(锚点 / 漂移 / 发送时刻) | 纯函数 |
+| 13 | `rates.ts` | 298 | 采样率 / 重采样 / 桥接全部常量唯一源 | 常量 |
 | 14 | `session.ts` | 90 | AirPlay 独立取流 token(落 SQLite,同 song+device 复用) | DB `airplay_stream_tokens` |
-| 15 | `protocolPlayer.ts` | 88 | `ProtocolPlayer` 薄适配器(起播即落位) | 无状态 |
-| 16 | `deviceState.ts` | 87 | 按设备音量/静音持久化 | DB `airplay_device_state` |
-| 17 | `ipcProtocol.ts` | 76 | 主↔子进程业务载荷类型(含 `BridgePrepareArgs`) | 类型 |
-| 18 | `supervisor.ts` | 75 | 子进程宿主(心跳/快照/RPC/看门狗/退避重启) | 主进程 |
-| 19 | `child.ts` | 57 | 子进程入口(装配 runtime → mainReady → 消息循环) | 子进程 |
+| 15 | `protocolPlayer.ts` | 302 | `ProtocolPlayer` 薄适配器(起播即落位) | 无状态 |
+| 16 | `deviceState.ts` | 90 | 按设备音量/静音持久化 | DB `airplay_device_state` |
+| 17 | `ipcProtocol.ts` | 144 | 主↔子进程业务载荷类型(含 `BridgePrepareArgs`) | 类型 |
+| 18 | `supervisor.ts` | 275 | 子进程宿主(心跳/快照/RPC/看门狗/退避重启) | 主进程 |
+| 19 | `child.ts` | 65 | 子进程入口(装配 runtime → mainReady → 消息循环) | 子进程 |
 | 20 | `bridgeCalib.ts` | 44 | 全局 A/V 标定位移 `bridge.avShiftMs`(无组上下文时回落) | DB `settings` |
 | 21 | `mode.ts` | 22 | fork/in-proc 三开关判定(leaf,零依赖) | 环境变量 |
+| 22 | `raopProbe.ts` | 211 | RAOP TEARDOWN 探测(S1 握手失败重试 / S3 启动 blind probe) | 主进程 |
+| 23 | `anchorCalib.ts` | 115 | S8 锚点校准判定(纯函数 + `globalThis` 状态,测量在 bridgeSession) | 纯函数 / globalThis |
+| 24 | `bridgeHealth.ts` | 94 | 桥侧缓冲水位(主进程共享单例,消费方 streamEngine) | 主进程内存 |
+| 25 | `bridgeSettleMarks.ts` | 58 | 桥 cold-settle 过的 DLNA peer 标记(TTL 20s) | 主进程内存 |
+| 26 | `selfhealExec.ts` | 36 | 自愈分级动作执行器(主进程侧,经 RPC 下发桥子进程) | 主进程 |
+| 27 | `lateFrameGuard.ts` | 13 | 过期帧判据纯函数(`LATE_FRAME_GRACE_US=1.5s`) | 纯函数 |
+| 28 | `volumeDefault.ts` | 8 | AirPlay 音量缺省值(主进程/子进程共用,无 DB 依赖) | 常量 |
 
-**另**:`group/delayCalib.ts`(116 行,目录外但属本链路)见 §11.1;`group/protocolPlayer.ts` 的桥路由编排见 §11.2。
+> 行数为 **2026-11-30 `wc -l` 实测**（合计 12357 行）；22~28 是 v4.6.77 之后新增、尚未在 9.x 逐个展开的文件。
 
-**`airplay/ap2/` 子目录（不在上表 21 个之内）**:15 文件 3067 行(`alac`/`ap2Session`/`ap2Stream`/`ap2Trace`/`bplist`/
+**另**:`group/delayCalib.ts`(170 行,目录外但属本链路)见 §11.1;`group/protocolPlayer.ts` 的桥路由编排见 §11.2。
+
+**`airplay/ap2/` 子目录（不在上表 28 个之内）**:15 文件 3067 行(`alac`/`ap2Session`/`ap2Stream`/`ap2Trace`/`bplist`/
 `hapCredentials`/`hapCrypto`/`hapPairing`/`hapSocket`/`pairingContract`/`rtpAudio`/`rtspClient`/`srp6a`/`timingClient`/`tlv8`)。
 **已实现并有 7 个协议级 QA 用例直接覆盖**(`tests/airplay/ap2Session|ap2Transport|ap2HapPairing|ap2HapCredentials|ap2Trace|ap2Audio|ap2Contract.qa*.test.ts`),
 但**未接入生产链路**:`control.ts` / `childMain.ts` 无任何静态引用,也无 flag 入口 ⇒ 设备仍一律走 `raop`。
 **不是「空目录」,也不要当成可删死代码**;接入点与验收口径见《最终实施方案》§4 P6a/P6b 与 §5。
 
-## 9.1 `control.ts`（1425 行）
+## 9.1 `control.ts`（2104 行）
 
 | 项 | 内容 |
 |---|---|
@@ -1100,7 +1155,7 @@ npx vitest run tests/airplay tests/dlna/controlTransportGuards.test.ts tests/ser
 | 上下游 | 上游:`protocolPlayer.ts`(六个传输 op)、`group/protocolPlayer.ts`(bridgePrepare/Stop)、`routes/api/*`(音量/静音/状态)、`dlna/control.ts`(反向互斥)<br>下游:`raop.ts`、`decoder.ts`、`supervisor.ts`(RPC)、`discovery.ts`、`session.ts`、`deviceState.ts`、`group/delayCalib.ts`(取 `anchorShiftUs`) |
 | 失败模式 | ①设备闸内自锁(闸内再调公开入口)→ 永久排队,日志 `[AirPlay][gate] … 排队 Nms`;②互斥顺序颠倒 → IDLE 回投反杀;③`bridgePrepare` 成功但 owner 未登记 → native cast 与桥互踩;④音量只走 SET_PARAMETER → LinkPlay 全系音量条不动 |
 
-## 9.2 `raop.ts`（1097 行）
+## 9.2 `raop.ts`（1880 行）
 
 | 项 | 内容 |
 |---|---|
@@ -1111,7 +1166,7 @@ npx vitest run tests/airplay tests/dlna/controlTransportGuards.test.ts tests/ser
 | 上下游 | 上游:`control.ts`(in-proc)、`sessionRuntime.ts`(fork)、`bridgeSession.ts`(`streamBridge` 走「桥锚点」而非内容墙钟)<br>下游:设备 RTSP/RTP |
 | 失败模式 | ①请求行缺版本段 → 严格接收端 400(:427 注释即事故记录);②`latencyFrames` 归零 → 设备跑空 underrun;③SYNC 锚用 `ts2ntp(headTs)`(含 seek 偏移)→ 内容被当成未来时间;④RECORD 期间连接关闭不 reject → 子进程 RPC 挂死(靠 `forceClose` :1082 兜底) |
 
-## 9.3 `bridgeSession.ts`（875 行）
+## 9.3 `bridgeSession.ts`（3655 行）
 
 | 项 | 内容 |
 |---|---|
@@ -1133,7 +1188,7 @@ npx vitest run tests/airplay tests/dlna/controlTransportGuards.test.ts tests/ser
 | 上下游 | 上游:`childMain.ts`(RPC)、`control.ts`(fork 路径经 RPC);下游:`raop.ts`、`decoder.ts` |
 | 失败模式 | ①`setVolumeDb` 只查 native `sessions`(:372-377),**桥会话不在其中** ⇒ 桥占用设备的播中音量到不了 RAOP(见 附录 D-1);②收尾无硬顶 → 子进程被不答 TEARDOWN 的设备挂住 |
 
-## 9.5 `bridgeServer.ts`（397 行）
+## 9.5 `bridgeServer.ts`（450 行）
 
 | 项 | 内容 |
 |---|---|
@@ -1144,7 +1199,7 @@ npx vitest run tests/airplay tests/dlna/controlTransportGuards.test.ts tests/ser
 | 上下游 | 上游:`bridgeSource.ts`(发送端 connect);下游:`bridgeSession.ts` 的 handlers |
 | 失败模式 | ①首帧不是 CONFIG / deviceId 或 token 不匹配 → `rejectSession`(:349),桥侧表现为反复重连;②粘包解析错位(magic/version/len 非法必须立即断连,:213-224);③2s 无帧(stall)→ 停推流等重连(不写静音) |
 
-## 9.6 `discovery.ts`（376 行）
+## 9.6 `discovery.ts`（379 行）
 
 | 项 | 内容 |
 |---|---|
@@ -1155,7 +1210,7 @@ npx vitest run tests/airplay tests/dlna/controlTransportGuards.test.ts tests/ser
 | 上下游 | 上游:插件启动/关闭、`rescanAirPlayDevices`;下游:`control.ts`(设备解析)、renderer discover meta |
 | 失败模式 | ①`upsertAp2` 写设备表 → 纯 AP2 广播造出 AP1 死设备(守卫 7.6);②无 A 记录时用 `.local` → 连接必失败(守卫 R16);③进程内存设备表与 DB 不同步 → 重启丢别名 |
 
-## 9.7 `bridgeSource.ts`（353 行）
+## 9.7 `bridgeSource.ts`（355 行）
 
 | 项 | 内容 |
 |---|---|
@@ -1199,7 +1254,7 @@ npx vitest run tests/airplay tests/dlna/controlTransportGuards.test.ts tests/ser
 | 上下游 | 上游:`bridgeSession.ts::resampleIn`;下游:RAOP 打包 |
 | 失败模式 | ①内联 147/160 或改抽头 → 与 `RESAMPLE_GROUP_DELAY_MS=0.3627` 不一致 ⇒ 桥整体偏移(且极难发现);②有状态但每帧重建实例 → 每帧丢失 group delay 补偿,爆音 |
 
-## 9.11 `childMain.ts`（176 行）
+## 9.11 `childMain.ts`（308 行）
 
 | 项 | 内容 |
 |---|---|
@@ -1211,7 +1266,7 @@ npx vitest run tests/airplay tests/dlna/controlTransportGuards.test.ts tests/ser
 | 上下游 | 上游:`child.ts` 消息循环、主进程 `airplaySupervisor.rpc`;下游:`sessionRuntime.ts`、`bridgeSession.ts` |
 | 失败模式 | ①op 里 await 设备不答的请求 → 子进程 RPC 挂死(靠各步硬顶 + `forceClose`);②`bridgePrepare` 前不停同设备 native 会话 → 两条链路抢同一台设备(:155);③**`setVolumeDb` 只查 native 会话表**(桥占用设备不在表里且无人接手)⇒ 桥设备音量冻结在起播值(2026-10-26 修复:`!ok` 回落 `bridgeSessions.setVolumeDb`) |
 
-## 9.12 `bridgeMath.ts`（144 行）
+## 9.12 `bridgeMath.ts`（187 行）
 
 | 项 | 内容 |
 |---|---|
@@ -1222,7 +1277,7 @@ npx vitest run tests/airplay tests/dlna/controlTransportGuards.test.ts tests/ser
 | 上下游 | 上游:`bridgeSession.ts`、`raop.ts`(:525-530 四锚点);下游:无 |
 | 失败模式 | ①用 `& 0xFFFFFFFF` 截断 → 边界 −1,352 对齐失效(守卫 ⑫);②换算里出现墙钟 → 锚点被 NTP 回拨带歪(守卫 ①) |
 
-## 9.13 `rates.ts`（128 行）
+## 9.13 `rates.ts`（298 行）
 
 | 项 | 内容 |
 |---|---|
@@ -1244,7 +1299,7 @@ npx vitest run tests/airplay tests/dlna/controlTransportGuards.test.ts tests/ser
 | 上下游 | 上游:`protocolPlayer.ts::playMedia`;下游:`routes/rest/*` 取流 handler、`assertAirPlayStreamAuth` |
 | 失败模式 | ①每次都 mint 新 token → 同曲 seek 后 `mediaUri` 变 → tracker 判「换歌」自动 advance(守卫 R22);②只放内存 Map → fork 模式下子进程看不到(<100B 之外的经典坑) |
 
-## 9.15 `protocolPlayer.ts`（88 行）
+## 9.15 `protocolPlayer.ts`（302 行）
 
 | 项 | 内容 |
 |---|---|
@@ -1255,7 +1310,7 @@ npx vitest run tests/airplay tests/dlna/controlTransportGuards.test.ts tests/ser
 | 上下游 | 上游:`player/UniversalPlayer`、`player/QueueController`、`group/protocolPlayer.ts` 的 fanOut;下游:`control.ts`、`session.ts` |
 | 失败模式 | ①`playMedia` 里「先起播再 seek」→ 第二次 RECORD 让 HiVi 永久等待(§2.8);②`pollState` 漏 `mediaUri` → 换歌判据对 AirPlay 恒不可达(守卫 R7) |
 
-## 9.16 `deviceState.ts`（87 行）
+## 9.16 `deviceState.ts`（90 行）
 
 | 项 | 内容 |
 |---|---|
@@ -1266,7 +1321,7 @@ npx vitest run tests/airplay tests/dlna/controlTransportGuards.test.ts tests/ser
 | 上下游 | 上游:`control.ts::setAirPlayVolume/setAirPlayMuted`(**唯一写口**)、`bridgeSession.ts::pushInitialVolume`(读);下游:无 |
 | 失败模式 | ①写死缺省 80 → 重启后所有播放器被强制成 80(§2.10);②删除设备时连带删行 → 设备重新上线即被重置 |
 
-## 9.17 `ipcProtocol.ts`（76 行）
+## 9.17 `ipcProtocol.ts`（144 行）
 
 | 项 | 内容 |
 |---|---|
@@ -1277,7 +1332,7 @@ npx vitest run tests/airplay tests/dlna/controlTransportGuards.test.ts tests/ser
 | 上下游 | 上游:`supervisor.ts`、`child.ts`、`childMain.ts`;下游:`rendererHost` 信封 |
 | 失败模式 | ①在载荷里带 PCM → 守卫 ④(必须二进制 MFAB 帧);②`anchorShiftUs` 字段名改动而 CPU 两侧不同步 → 标定静默失效(值 0) |
 
-## 9.18 `supervisor.ts`（75 行）
+## 9.18 `supervisor.ts`（275 行）
 
 | 项 | 内容 |
 |---|---|
@@ -1288,7 +1343,7 @@ npx vitest run tests/airplay tests/dlna/controlTransportGuards.test.ts tests/ser
 | 上下游 | 上游:`control.ts`(`airplaySupervisor.rpc(...)`)、`group/protocolPlayer.ts`(重启钩子);下游:`child.ts` |
 | 失败模式 | ①崩溃重启后不重建桥路由 → 泵侧顶着死 socket 无限退避(:60-63 的 `respawn` 钩子就是为此);②把会话态搬进主进程 → 7.98ms 节拍被前端请求打散(§1.2) |
 
-## 9.19 `child.ts`（57 行）
+## 9.19 `child.ts`（65 行）
 
 | 项 | 内容 |
 |---|---|
@@ -1340,7 +1395,7 @@ npx vitest run tests/airplay tests/dlna/controlTransportGuards.test.ts tests/ser
 | 重启音量保持 | `deviceState.ts::getAirPlayVolumeState`(:39) + `control.ts::volumeStateOf`(:118) + `startAirPlayService`(:1351) |
 | 源端收尾(客户端 reset) | `control.ts::stopAirPlaySession`(:404) / `stopAirPlay`(:1058);守卫 R29 |
 | 子进程 RPC 超时/挂死 | `supervisor.ts::airplaySupervisor`(:75) → `childMain.ts::dispatch`(:77) → `sessionRuntime.ts::stop`(:272,`STOP_DEADLINE_MS`);兜底 `raop.ts::forceClose`(:1082) |
-| 桥接环投递(谁推 PCM 给桥) | `sendspin/server.ts::bridgePushTick`(:830)→`deliverBridgeWindow`(:855);发送端 `bridgeSource.ts::enqueue`(:156) |
+| 桥接环投递(谁推 PCM 给桥) | `sendspin/server.ts::bridgePushTick` → `bridgeBroadcastTick`(每设备游标 `bcCursor` 扫共享环);发送端 `bridgeSource.ts::enqueue` |
 | 桥侧出声时刻(锚点) | `bridgeSession.ts::maybeBeginStream`(:496)→`planBridgeAnchor`(:198)→`raop.ts::streamBridge`(:908) |
 | 桥代次切换(track/seek/stop/rehost) | `bridgeSession.ts::onBoundary`(:422);发送侧 `bridgeMember.ts::sendBoundary` / `notifyGeneration` |
 | 解码归一(为什么这里没有 loudnorm) | `decoder.ts::buildAirplayAf`(:79) + `spawnDecoder`(:102);归一唯一出处 `routes/rest::resolveRequestAf` |
@@ -1400,7 +1455,7 @@ npx vitest run tests/airplay tests/dlna/controlTransportGuards.test.ts tests/ser
 时间线的原点**不是 0,也不是设备时钟**,而是**每次起播/重锚时落定的锚点**:
 
 ```
-streamEngine.ts:880-903
+streamEngine.ts::pushLoop（锚点段）
   anchor = nowUs() + lead          // lead 见下表
   clamped = max(anchor, cursorUs)  // ⚠️ 严格大于上一帧 ts,时间轴永不倒退
   group.timelineBaseUs = clamped
@@ -1409,16 +1464,22 @@ streamEngine.ts:880-903
 
 | 组形态 | `lead` | 代码 | 为什么 |
 |---|---|---|---|
-| 纯桥组(`hasBridges && !hasDirectMembers`) | `max(sendAhead, bridgeStartLeadUs([{warm:false}]))` = 4.5s | `streamEngine.ts:888` / `bridgeMath.ts:132` | 单成员就足够深,深锚收益最大 |
-| **混合组**(桥 + 直连 sendspin) | `max(sendAhead, mixedAnchorLeadUsOf(group) ?? BRIDGE_MIXED_GROUP_ANCHOR_LEAD_US)` = 自动 5s(**v4.9.0 起组级可配**) | `streamEngine.ts:921` / `sendspin/constants.ts:111` / `group/delayCalib.ts`(`mixed_anchor_lead_ms`) | 桥会话重启(0xE0)后接收端就绪窗口实测 ≈2~3s,lead 低于窗口 ⇒ 切歌吞开头 100% 复现(1.75s 吞 1~2s / 3s 吞缩短 / 5s 不吞,v4.7.6 定标取 5s);代价 = 切歌全组静默 ~5s ⇒ **v4.9.0 起前端按组调**:`player_groups.mixed_anchor_lead_ms`(NULL/0 = 自动 5000ms,>0 = 用户值,0~30000 步进 100),子进程绕 delayCalib cache 直查 db(cache 无失效广播,结构性陈旧),PUT 后下一首切歌生效、无需重建;纯桥组深锚与非桥分支不变 |
-| 无桥 + 预填充开 | `min(sendAhead, ANCHOR_SAFE_LEAD_US)` = 800ms | `streamEngine.ts:891` | 起播延迟与缓冲深度解耦 |
-| 其余 / seek 重锚 | `reseedLead ?? aheadUs` | `streamEngine.ts:892` | 保时间轴单调 |
+| 纯桥组(`hasBridges && !hasDirectMembers`) | `max(sendAhead, bridgeStartLeadUs([{warm}]), BRIDGE_PUSH_FLOOR_US + BRIDGE_PUSH_TICK_MS*1000)` = **暖 2.75s / 冷 4.5s** | `streamEngine.ts::pushLoop` / `bridgeMath.ts::bridgeStartLeadUs` / `sendspin/constants.ts`(`BRIDGE_PUSH_FLOOR_US`、`BRIDGE_PUSH_TICK_MS`) | 暖档 2.5s 恰等于投递下沿 ⇒ 显式抬到 `floor + tick`(2.75s);进程内首次起播仍走 cold 4.5s |
+| **混合组**(桥 + 直连 sendspin) | 与纯桥组**同一口径**：`max(sendAhead, bridgeStartLeadUs([{warm}]), BRIDGE_PUSH_FLOOR_US + BRIDGE_PUSH_TICK_MS*1000)` = **暖 2.75s / 冷 4.5s** | `streamEngine.ts::pushLoop` / `sendspin/constants.ts`(`BRIDGE_PUSH_FLOOR_US`、`BRIDGE_PUSH_TICK_MS`) | 2026-11-02(P3) 起**不再**有独立的混合组 lead 常量/组值：旧 `BRIDGE_MIXED_GROUP_ANCHOR_LEAD_US` 与 `mixed_anchor_lead_ms`(默认 5s、前端可逐组覆盖)已移除（DB 列保留但不再读写）；自然换歌由 P2 接续锚点接上一曲时间线尾 |
+| 无桥 + 预填充开 | `min(sendAhead, ANCHOR_SAFE_LEAD_US)` = 800ms | `streamEngine.ts::pushLoop` | 起播延迟与缓冲深度解耦 |
+| 其余 / seek 重锚 | `reseedLead ?? aheadUs` | `streamEngine.ts::pushLoop` | 保时间轴单调 |
 
-可 grep 的日志锚点(`streamEngine.ts:912`):
+可 grep 的日志锚点(`streamEngine.ts::pushLoop`):
 `sendspin timeline anchored: base=<µs> lead=<µs>us (sendAhead=<µs>us) frameMs=… frameSamples=…`,
 seek 后为 `sendspin timeline RE-anchored after seek: pos=<ms>ms base=…`。
 
 ## 10.4 桥投递窗口与水位（`sendspin/server.ts`）
+
+> **[2026-11-30 现状]** 本节的「窗口投递 / bulk 回填 / 每桥水位」是 **2026-11-25 之前的 legacy 路径**，代码已整体移除：
+> `bridgePushTick()` 现在只做曲末/断粮补静音与 `bridgeBroadcastTick()` —— 每设备独立游标 `bcCursor` 扫共享内容环，
+> 投递上沿由 `bridgeBroadcastTick` 内的 `BRIDGE_FEED_CAP_US` + `ahead` 决定，tick 仍是 `BRIDGE_PUSH_TICK_MS=250ms`；
+> `deliverBridgeWindow` / `bridgeBulkPending` 已不存在。下表保留为历史口径；现网排查以 `bridge-cursor-jump` /
+> `bridge-cursor-skip` 与 per-device `bcCursor` 为准。
 
 | 概念 | 代码 | 规则 |
 |---|---|---|
@@ -1435,8 +1496,8 @@ seek 后为 `sendspin timeline RE-anchored after seek: pos=<ms>ms base=…`。
 (守卫 ⑦ 组⑧ 钉死「体内不得出现 bridge/lead」)。
 
 > **[2026-11-24 增补]** 本节 `BRIDGE_PUSH_HORIZON_US` 是**桥侧投递窗口**上沿(决定「投哪一段」);
-> 父侧 `bridgeServoTick` 还有一层**投递视界** `BRIDGE_FEED_CAP_US`(当前 5s + `ahead`,决定「游标最多推到多远」,
-> 源:`sendspin/server.ts:1493`、`:1504`)。两层别混。8s 视界已两次证伪,详见文末增补 §A-5;
+> 父侧 `bridgeServoTick` 还有一层**投递视界** `BRIDGE_FEED_CAP_US`（2026-11-24 当时 5s + `ahead`；2026-11-25 广播投递终版改用
+> `bridgeBroadcastTick` 内常量，见本节顶部现状）。两层别混。8s 视界的历史争论详见文末增补 §A-5;
 > 窗口下沿 `lo` 不可放宽,见 §A-9 铁律 2。
 
 **窗口迁移(2026-11-02,全局,无按设备分支)**:`1.5s/2.5s ⇒ 2.5s/4.0s`(宽度保持 1.5s)。
@@ -1710,7 +1771,7 @@ routes/api/groups.ts:129  PUT /v1/groups/:id/delays  {memberId, ms}
 | **4.8.0** | **延迟补偿改按成员**:`member_delays_json`(成员 id → ms)取代三格列(旧列 DROP,值不迁移);取消 300ms 播种;取值口 `bridgeAnchorShiftUsOf(groupName, deviceId)` / `sendspinDelayUsOfClient`;PUT 改 `{memberId, ms}`(越组 400);前端改成员弹窗(§11 全节重写) |
 | **4.9.0** | **混合组切歌等待按组可配**:`player_groups.mixed_anchor_lead_ms`(可空;NULL/0 = 自动 5000ms,>0 = 用户值,0~30000 步进 100)取代混合组锚点 lead 的全局常量;消费点 `streamEngine` 混合组分支组值优先回退 `BRIDGE_MIXED_GROUP_ANCHOR_LEAD_US`,读值**绕 delayCalib cache 直查 db**(cache 懒加载+写时更新、无失效广播 ⇒ 子进程结构性陈旧);`GET/PUT /v1/groups/:id/delays` 收发 `mixedAnchorLeadMs`,前端群组卡片「切歌等待」弹窗;PUT 后下一首切歌生效、无需重建;纯桥组深锚与非桥分支不变;守卫 G19(+7 条,76→83) |
 | **4.9.1** | **删除切歌垫片组值手动口**:`player_groups.track_switch_lead_ms`(幂等 DROP 迁移)+ `getTrackLeadMs`/`setTrackLeadMs`/`trackSwitchLeadUsOf` + API 收发 `trackLeadMs` 全部移除;垫片机制本身(pendingTrackLeadUs 冷/暖动态 + 逐帧消耗)一行不动,动态自动挡不变(默认 0=自动从未生效,前端零引用);守卫相关断言反转为不存在性防复活;与混合组锚点 lead(4.9.0)是两道独立防线,分工注释已补 |
-| 未发布(本文同批) | 桥会话音量回落修复(缺陷 **D-1**):`BridgeSession.setVolumeDb`(`bridgeSession.ts:773`)+`BridgeSessionManager.setVolumeDb`(`:833`)+`childMain.ts:119` 的「native 未命中回落桥」——桥占用设备的volume RPC 不再恒落空;回归用例 `tests/airplay/bridgeVolumeRouting.test.ts`(7 个 `it`);缺陷 **D-2**(每首歌无条件 teardown+prepare 桥路由)明确**留待下一轮**,见附录 D |
+| 已发布（v4.7.x 起；当前 4.14.33 在册） | 桥会话音量回落修复(缺陷 **D-1**):`BridgeSession.setVolumeDb` + `BridgeSessionManager.setVolumeDb` + `childMain.ts` 的「native 未命中回落桥」——桥占用设备的 volume RPC 不再恒落空;回归用例 `tests/airplay/bridgeVolumeRouting.test.ts`(7 个 `it`)。缺陷 **D-2**(每首歌无条件 teardown+prepare 桥路由)已由 v4.7.x「桥路由暖复用」修复，见附录 D |
 | 未发布(`caed89ad` + `228603b2`,2026-11-24) | **曲末接续「一次定死 + 双侧只读」**:`continuityCommitted/Denied`(曲末一拍用 `cursorUs` 定死)+ `continuityNext/NextDenied`(`play()` 快照,消费即清);`continuityAgeOk()` 二次复核只判「太旧」不判「太远」;`interrupted = pump.active && !pump.naturalEnded`(修 pushLoop 收尾~auto-advance 的 ~350ms 误判);新增 `dropContinuityHandover()`(非接续分支清 ring 时同步撤回 contig 锚点);接续上限 35s→45s(与泵背压 30s + 投递视界 ≈5.5s 同源);warm 锚点 lead 保底 2.5s(已实证:240 18:51 后 `dev=warm finalLeadMs=2500` ×2;**改三重门**见 `228603b2`,仅显式 warm 且 env 未上调时生效);新增 `bridge-window-dead` / `接续承诺撤回/否决` 诊断日志。**桥侧协议与窗口不变**,口径见文末「未发布增补」§A-1~A-10 |
 
 # 附录 D：已知缺陷 / 待排期（2026-10-26 盘点）
@@ -2182,7 +2243,7 @@ late 累积    ≈ 22/秒（约占发包 18%）    ← producer 阻塞（欠料�
 - **观测代码自己有 bug**（`lossWinMiss` 从未累加 ⇒ 日志恒显 `miss=0` 假象）——指标恒零也要先怀疑观测层；
 - **对账必须同一时间窗**（拿抓包时刻 seq 比 5 分钟前的请求，得出"seq 错位"假结论）。
 
-### 5. 修复内容（投递侧 bulk backfill，v4.10.7 候选）
+### 5. 修复内容（投递侧 bulk backfill，v4.10.7 起（当前 4.14.33 在册））
 
 1. **`sendspin/server.ts` bulk 投递**：换代（`notifyBridgeGeneration`）清水位后，在桥设备挂
    `bridgeBulkPending`；`bridgePushTick` 内发现「本代新料尾部 − lo ≥ 6s」才触发
@@ -2239,6 +2300,12 @@ late 累积    ≈ 22/秒（约占发包 18%）    ← producer 阻塞（欠料�
    CI 守卫 G19 钉死「后端读写口 / API / 前端 / 旧全局常量」四类残留。
 2. **起播 lead 由后端自动决定**：沿用分档 `暖 2.5s / 冷 4.5s`（`BRIDGE_LEAD_TIERED`），
    纯桥组与混合组同一口径；冷/暖由桥会话是否热复用判定，不再依赖组级用户值。
+
+**2026-11-30 现状更正**：S1「下一首预取」已整体删除（`a9ed7c76` `remove next-track prefetch`；另见文末
+「v4.15.11 增补：下一首预解码整体删除」），`maybeStartNextPrefetch` / `keepQueueForPrefetch` 在代码中已不存在。
+曲末只剩**接续（continuity）**与**排空（drain）**两条路，不再有 `handoff=预取起点` 分支。以下第 3/5 条的
+「预取交接 / handoff」与验收表中「S1 开」行均为当时历史记录，不代表现状。
+
 3. **自然换歌走「接续」或「预取交接」**，两者都不发 BOUNDARY / 不 `RAOP FLUSH`：
    - 无 S1 预取（混合组常态）：`continuity=1`，锚点 = 上一曲**内容尾**（含曲末续静音）；
    - S1 预取就绪（纯桥组）：`handoff=预取起点`，锚点精确等于上一曲内容尾。

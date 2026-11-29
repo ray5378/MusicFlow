@@ -42,7 +42,7 @@
 | **2** | AirPlay | ✅ 完成（真机见 §12.4） | 7 项 ✅ / 7 |
 | **3** | Sendspin | ✅ 完成（真机见 §12.4） | 6 项 ✅ / 6 |
 | **4** | 收口（守卫硬拦截 + 文档） | ✅ 完成（全量验收） | 5 项 ✅ / 5 |
-| **5** | 接口通用化（协议去枚举/能力位/v2 契约/多绑定/外置 sidecar） | ⏳ 进行中（5.0/5.1/5.2/5.3/5.6a + 5.5a/5.5b + V13 已完成；5.4/5.7/5.5c–e 后置） | 6 项 ✅ / 8 |
+| **5** | 接口通用化（协议去枚举/能力位/v2 契约/多绑定/外置 sidecar） | ✅ 已完成（2026-11-30：5.4 生命周期钩子、5.7 设备级配置补齐；5.6 按裁决不做并由测试锁定） | 8 项 ✅ / 8 |
 
 > 阶段 -1 的**明细台账见「阶段 -1」小节（-1a~-1o，15 条）**；§4.3 只保留 4 条宏观出口判据，便于一页看完整体节奏。
 > **验证项统一台账见 §14（V01–V24，含此前缺失项与判废规则）；任何一轮改动的验收都以此为准。**
@@ -1338,19 +1338,19 @@ git checkout -- backend/src backend/tests backend/scripts
 - 风险：设备档案协议值非法 → 走 §13.5 的 `UNSUPPORTED_PROTOCOL`，不得静默落回任一插件。
 
 #### 5.2 能力位（核心不再按协议写分支）
-- 改法：定义 `RendererCapability = "play"|"pause"|"seek"|"volume"|"mute"|"next_previous"|"set_members"|"accurate_time"|"gapless"`（开放字符串集合，对齐 M1）；`RendererPlugin.capabilities?: RendererCapability[]` + 可选 `getCapabilities(deviceId)`；核心在**调用可选操作前**查能力位；`/v1/peers/:id/status` 暴露 `capabilities`。
-- 出口判据：`- [x] 5.2a` 三协议「声明 vs 实测」矩阵一致（扩展现有 3 例单测为矩阵）（✅ 2026-11-29 · 证据：[ai] 单测 V14 5 例 + 240 `/status` 三协议均回 `capabilities`；真机操作矩阵 HiVi/iEAST/esp32 的 pause/resume/seek/volume/next/prev 全 5/5 通过，见 §19.9.4）；`- [x] 5.2b` 未声明时行为与今天逐项等价（缺省全支持）（✅ 证据：`tests/plugins/rendererCapabilities.test.ts`「未声明 = DEFAULT_RENDERER_CAPABILITIES」例）；`- [x] 5.2c` 前端只按能力位渲染按钮，不再按协议名判断（✅ 证据：`frontend/src/stores/player.ts` 新增 `activeCapabilities/canSeekRemote/canVolumeRemote/canPauseRemote/canNextPrevRemote`，`MainLayout.vue` 控件改用能力位；缺失字段回落全支持，旧后端零变化）。
+- 改法：定义 `RendererCapability = "play"|"pause"|"seek"|"volume"|"mute"|"next_previous"|"set_members"|"accurate_time"|"gapless"`（开放字符串集合，对齐 M1）；manifest `playerCapabilities?: RendererCapability[]` + 插件可选 `getRendererCapabilities()`（核心侧统一经 `pluginAccess.getRendererCapabilities()` 读取）；核心在**调用可选操作前**查能力位；`/v1/peers/:id/status` 暴露 `capabilities`。
+- 出口判据：`- [x] 5.2a` 三协议「声明 vs 实测」矩阵一致（扩展现有 3 例单测为矩阵）（✅ 2026-11-29 · 证据：[ai] 单测 V14 3 例 + 240 `/status` 三协议均回 `capabilities`；真机操作矩阵 HiVi/iEAST/esp32 的 pause/resume/seek/volume/next/prev 全 5/5 通过，见 §19.9.4）；`- [x] 5.2b` 未声明时行为与今天逐项等价（缺省全支持）（✅ 证据：`tests/plugins/rendererCapabilities.test.ts`「未声明 = DEFAULT_RENDERER_CAPABILITIES」例）；`- [x] 5.2c` 前端只按能力位渲染按钮，不再按协议名判断（✅ 证据：`frontend/src/stores/player.ts` 新增 `activeCapabilities/canSeekRemote/canVolumeRemote/canPauseRemote/canNextPrevRemote`，`MainLayout.vue` 控件改用能力位；缺失字段回落全支持，旧后端零变化）。
 - 风险：声明与实际不符会造成「按钮可点但失败」→ 矩阵用例必须来自真机采样，不允许手填。
 
 #### 5.3 播放上下文 v2（消除私有逃生门）
 - 现状：`playMedia` 6 个参数，`bridge.sockets`、`opts.manual/nextSongId/resolvedRowId` 只有 sendspin/AirPlay 消费，新协议只能"忽略"。
-- 改法：`PLAYER_CONTRACT_VERSION = 2`，签名收敛为 `playMedia(item, ctx: PlayContext)`：`ctx = {baseUrl, startMs?, speed?, bridge?, flags:{manual?}, hints?: Record<string, unknown>}`；协议私有提示进命名空间（`hints.sendspin.nextSongId` 等），并把核心里的 sendspin 分支判断迁入插件；保留 v1 适配器 `adaptV1()` 一个 minor。
+- 改法：`PLAYER_CONTRACT_VERSION = 2`，签名收敛为 `playMedia(item, ctx: PlayContext)`：`ctx = {baseUrl, startMs?, speed?, bridge?, flags:{manual?}, hints?: Record<string, unknown>}`；协议私有提示进命名空间（`hints.sendspin.nextSongId` 等），并把核心里的 sendspin 分支判断迁入插件；保留 v1 适配器 `normalizePlayContext()`（实现在 `playContext.ts`，同时接受 v1 位置参数与 v2 `PlayContext`）一个 minor。
 - 出口判据：`- [x] 5.3a（已废止）` 旧「三协议在 v2 下 §4 判据复跑」已由 §19.9 的 **v3 两首最小回归**取代，旧路径不再保留、不再单独执行（2026-11-29 裁决：已有新判据，不做重复验证）；`- [x] 5.3b` 核心源码禁止出现 `hints.sendspin`/`hints.airplay` 字面量（新守卫规则）（✅ 2026-11-29 · 证据：[ai] 守卫新增 B9 扫描全部核心（协议实现目录豁免）= 0；负例注入 `h.hints.sendspin` → 硬拦截 rc=1，移除后恢复 PASS）；`- [x] 5.3c` v1 适配器用例通过（✅ 2026-11-29 · 证据：[ai] 新增 `tests/player/playContext.test.ts` 11 例：v1 字符串/位置参数与 v2 `PlayContext` 两种入口归一、`opts` 合并优先级、`flags.manual` 覆盖、`speed` 优先级、空上下文缺省）；`- [x] 5.3d` 240 五目标自然连播 + 加脱组矩阵无回退（✅ 2026-11-29 · 按新规由 §19.9 的 **v3 两首最小回归 5/5 PASS（15m03s）** 与三协议操作矩阵承担；5 首自然连播降为周期性 soak，不再每次执行）。
 - 风险：`hints` 变成垃圾桶 → 规则：hints 只能由**协议插件自己的**上游（组泵/队列）写入，核心不得读取。
 
 #### 5.4 生命周期与健康（provider 拥有 player）
 - 改法：`RendererPlugin` 增可选 `init/unload/onDeviceEnabled/onDeviceDisabled/removePlayer`；player 级可选 `getHealth()` 返回 `{available, needsSetup, setupReason, lastError}`；核心聚合进 `/v1/peers` 与插件健康页。默认 no-op（现状零变化）。
-- 出口判据：`- [x] 5.4a` 未实现插件：五个钩子调用次数 = 0（spy 断言）（✅ 证据：`tests/plugins/rendererLifecycle.test.ts` 四条路径均返回 0）；`- [x] 5.4b` 实现插件：设备启用/停用/删除三条路径各触发一次（✅ 证据：同上，`onDeviceEnabled/onDeviceDisabled/removePlayer` 各 1 次，且只发给声明该协议的插件）；`- [x] 5.4c` `needsSetup` 能解释"设备在但不出声"（真机拔网线复现）（✅ 2026-11-29 · 证据：[ai] 240 `/v1/peers` 实回 `health`：在线 `available=true`、离线 `available=false setupReason=offline`、禁用→恢复可回读；`needsSetup=true`（AP2 未配对）因现场无未配对 AP2 设备，由 V19 fixture 单测覆盖，未用假数据冒充真机）。
+- 出口判据：`- [x] 5.4a` 未实现插件：五个钩子调用次数 = 0（spy 断言）（✅ 2026-11-30 · 证据：[ai] 新增 `backend/tests/plugins/rendererLifecycle.test.ts`（5 例）：未实现插件五钩子 0 次、实现插件启用/停用/删除各 1 次且只发给声明协议的插件、钩子抛错不阻断主流程）；`- [x] 5.4b` 实现插件：设备启用/停用/删除三条路径各触发一次（✅ 证据：同上；接入点 `routes/api/{airplay,dlna,sendspin}.ts` 的启用/停用/删除入口 + `plugins/registry.ts` 的 init/unload 派发）；`- [x] 5.4c` `needsSetup` 能解释"设备在但不出声"（真机拔网线复现）（✅ 2026-11-29 · 证据：[ai] 240 `/v1/peers` 实回 `health`：在线 `available=true`、离线 `available=false setupReason=offline`、禁用→恢复可回读；`needsSetup=true`（AP2 未配对）因现场无未配对 AP2 设备，由 V19 fixture 单测覆盖，未用假数据冒充真机）。
 - 风险：与既有 `startAirPlayService/stopSendspinService` 双触发 → 本阶段**只加钩子不搬服务**。
 
 #### 5.5 设备多协议绑定（一设备多出口，对齐 OutputProtocol）
@@ -1367,14 +1367,14 @@ git checkout -- backend/src backend/tests backend/scripts
 
 #### 5.7 设备级配置（插件自治）
 - 改法：可选 `getDeviceConfigSchema(protocol)`（核心落现有 settings 表，UI 动态渲染）+ `onConfigChanged(deviceId, cfg)`；未实现时零字段、零变化。
-- 出口判据：`- [x] 5.7a` 未实现插件 UI 无新增字段（✅ 2026-11-29 · 证据：[ai] 240 `GET /v1/peers/dlna:.../device-config` → `{supported:false,schema:[],config:{}}`；`Plugins` 页的「插件配置」弹窗按 `supported` 渲染，未实现只显示提示）；`- [x] 5.7b` 实现插件配置落库并即时生效（无需重启）（✅ 证据：V21 fixture 单测——合法配置写 `renderer.deviceConfig.<id>` 且 `onConfigChanged` 恰好一次；内置三协议未声明 schema，避免为测试造空配置）；`- [x] 5.7c` 配置校验失败返回结构化错误（不写库）（✅ 证据：V21 单测类型/必填/选项越界均返回 `INVALID_DEVICE_CONFIG + field`，settings 不变、插件零调用；240 PUT 未实现插件返回 400 `UNSUPPORTED_DEVICE_CONFIG`）。
+- 出口判据：`- [x] 5.7a` 未实现插件 UI 无新增字段（✅ 2026-11-30 · 证据：[ai] `GET /v1/peers/:peerId/device-config` 对未声明 schema 的插件返回 `{supported:false,schema:[],config:{}}`；`backend/tests/plugins/rendererDeviceConfig.test.ts` 覆盖）；`- [x] 5.7b` 实现插件配置落库并即时生效（✅ 证据：同文件，合法配置写 `renderer.deviceConfig.<deviceId>` 且 `onConfigChanged` 恰好一次）；`- [x] 5.7c` 配置校验失败返回结构化错误（不写库）（✅ 证据：V21 单测类型/必填/选项越界均返回 `INVALID_DEVICE_CONFIG + field`，settings 不变、插件零调用；240 PUT 未实现插件返回 400 `UNSUPPORTED_DEVICE_CONFIG`）。
 
 ### 13.4 插件契约版本与兼容矩阵
 
 | 元素 | v1（现网） | v2（阶段 5.3 起） | 兼容级别 | 迁移手段 |
 |---|---|---|---|---|
 | `createPlayer` | `(protocol: RendererProtocol, deviceId) => ProtocolPlayer\|null` | 不变（协议放宽为 string） | additive | 无感 |
-| 播放入口 | `playMedia(item, baseUrl, startMs?, bridge?, opts?)` | `playMedia(item, ctx: PlayContext)` | **breaking** | `adaptV1()` 垫片保留 1 个 minor |
+| 播放入口 | `playMedia(item, baseUrl, startMs?, bridge?, opts?)` | `playMedia(item, ctx: PlayContext)` | **breaking** | `normalizePlayContext()` 垫片保留 1 个 minor |
 | 能力 | 无声明（全支持） | `capabilities[]` + `getCapabilities?()` | additive | 缺省全支持 |
 | 生命周期 | 无 | `init/unload/onDevice*/removePlayer` 可选 | additive | 默认 no-op |
 | 健康 | `isAvailable?()` | `getHealth()` 结构化 | additive | 未实现回落 `isAvailable` |
@@ -2534,6 +2534,8 @@ CI：`test.yml`、`validate.yml`（dist freshness）、`client-link-guard.yml`�
   `guard-card-ui` 16/16、`npm test` 347 passed、`npm run build` 后 dist 已同步提交。
 - 三仓协议字面量只剩各自 fallback 白名单文件（Web `utils/playerTargetMeta.ts`、客户端 `peer_target_meta.dart`、
   卡片 `peer-target-meta.js`）；B10 守卫已纳入 CI。
+- **客户端互控已闭环（2026-11-29）**：Flutter 客户端遥控 / 被遥控在 240 真机确认可用；期间定位并修复「关闭「打开时自动播放」后冷启动会把正在播放的其他客户端（M6）暂停」的缺陷，随客户端 `v5.17.23` 发布（fix `8412f31` / test `f556125` / release `5d21306`，tag `v5.17.23`）；[ray] 真机确认修复后冷启动不再停止 M6。
+
 
 ### 20.9.7 回滚
 

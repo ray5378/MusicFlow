@@ -128,11 +128,14 @@ describe("sendspin legacy 明文直通", () => {
       expect(start.payload.player.codec_header.length).toBeGreaterThan(0);
       // 音频:单帧 RAW BINARY,不分片不加密。**13B 头** = [0x04][i64 μs][i32 send_ahead],
       // data 从 13 起(Sendspin 1.0.0-rc1,ESPHome 2026.10 固件口径;2026.9 时代才是 9B)。
-      conn.sendAudio(123456789n, new Uint8Array([1, 2, 3]));
+      // 用「当前时刻 + 1s」的合成时间戳：R4 起可听时刻已过 250ms 的帧会被服务端
+      // 丢弃（LATE_FRAME_DROP_GRACE_US），本条只验 13B 帧头，不该被迟到闸门挡掉。
+      const tsUs = BigInt(Date.now()) * 1000n + 1_000_000n;
+      conn.sendAudio(tsUs, new Uint8Array([1, 2, 3]));
       await waitFor(() => binaries.length > 0);
       const f = binaries[0];
       expect(f[0]).toBe(0x04);
-      expect(f.readBigInt64BE(1)).toBe(123456789n);
+      expect(f.readBigInt64BE(1)).toBe(tsUs);
       expect([...f.subarray(13)]).toEqual([1, 2, 3]);
       expect(f.length).toBe(13 + 3);
       // 真推流:合成 20ms PCM 经组协商编码器(默认 flac)下发,legacy 端收到帧为 0x04 头。
@@ -140,13 +143,13 @@ describe("sendspin legacy 明文直通", () => {
       const srv2 = getSendspinServer()!;
       const g = srv2.group("LEGACY-STREAM-1");
       g.add(conn);
-      await g.pushFrame(987654321n, new Float32Array(1920));
+      await g.pushFrame(tsUs, new Float32Array(1920));
       // 分段 FLAC:一段 = 0.5s PCM,单帧 20ms 不足以关段 → 可能暂无可发字节,
       // 断言"不报错且帧头格式正确"即可(完整段在累积到阈值后一次性发出)。
       const af = binaries[0];
       if (af) {
         expect(af[0]).toBe(0x04);
-        expect(af.readBigInt64BE(1)).toBe(987654321n);
+        expect(af.readBigInt64BE(1)).toBe(tsUs);
         expect(af.length).toBeGreaterThan(13);
       }
     } finally {

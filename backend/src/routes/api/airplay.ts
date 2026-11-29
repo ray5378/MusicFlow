@@ -27,6 +27,11 @@ import {
   setAirPlayDisabled,
   stopAirPlaySession,
 } from "./shared.js";
+import {
+  notifyDeviceDisabled,
+  notifyDeviceEnabled,
+  notifyPlayerRemoved,
+} from "../../services/player/rendererLifecycle.js";
 // AP2 PIN 配对:直接引服务模块(shared.ts 只做转发,新出口不必再绕一层)。
 import {
   isValidAirPlayPin,
@@ -125,6 +130,8 @@ app.delete("/v1/airplay/devices/:deviceId", permMiddleware(PERM.RENDERER_MANAGE)
   // 4. 删除缓存 + DB 记录。
   const existed = deleteAirPlayDeviceRecord(deviceId);
   if (!existed) return c.json(apiError(BusinessErrorCode.NOT_FOUND, "errors.renderer.deviceNotFound"), 404);
+  // 阶段 5.4:通知 provider 释放该设备的播放器/会话(未实现 = 零调用)。
+  notifyPlayerRemoved("airplay", deviceId);
   return c.json({ success: true });
 });
 
@@ -145,6 +152,9 @@ app.put("/v1/airplay/devices/:deviceId/disabled", permMiddleware(PERM.RENDERER_M
   }
   const dev = setAirPlayDisabled(deviceId, disabled);
   if (!dev) return c.json(apiError(BusinessErrorCode.NOT_FOUND, "errors.renderer.deviceNotFound"), 404);
+  // 阶段 5.4:设备启用/停用各通知 provider 一次(未实现 = 零调用)。
+  if (disabled) notifyDeviceDisabled("airplay", deviceId);
+  else notifyDeviceEnabled("airplay", deviceId);
   // 3. 立即同步 AirPlay peer 列表(与 DLNA 禁用一致:禁用→移除 peer 并推
   //    peer_unavailable;启用→重新注册),否则隐藏的设备会一直留在 HA 卡片/切换器。
   getPeerManager().reconcileAirPlayPeers();

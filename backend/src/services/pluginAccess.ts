@@ -8,7 +8,7 @@
 
 import { getEnabledByCapability, getPluginConfig, getPluginManifest } from "../plugins/registry.js";
 import type { ProtocolPlayer } from "./player/types.js";
-import type { RendererCapability, RendererPlugin, RendererProtocol } from "../plugins/types.js";
+import type { DeviceConfigField, RendererCapability, RendererPlugin, RendererProtocol } from "../plugins/types.js";
 import { manifestProtocols, playerCapabilitiesOf } from "./player/protocols.js";
 
 /** 每日推荐能力(dailyPlaylist):候选池/生成等参数化方法。 */
@@ -228,3 +228,19 @@ export function getRendererCapabilities(
   return playerCapabilitiesOf(found.manifest ?? found.impl.manifest);
 }
 
+
+
+/**
+ * 设备级配置表单(阶段 5.7):未实现 `getDeviceConfigSchema` → null(不支持)。
+ * 实现返回空数组 = 声明支持但当前设备无字段;核心原样透出。
+ */
+export function getRendererDeviceConfigSchema(
+  protocol: RendererProtocol,
+  deviceId: string,
+): DeviceConfigField[] | null {
+  const found = findRendererPlugin(protocol);
+  const impl = found?.impl;
+  if (!impl || typeof impl.getDeviceConfigSchema !== "function") return null;
+  const schema = impl.getDeviceConfigSchema(protocol, deviceId);
+  return Array.isArray(schema) ? schema : null;
+}

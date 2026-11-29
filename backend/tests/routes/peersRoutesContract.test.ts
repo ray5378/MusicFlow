@@ -325,7 +325,9 @@ describe("POST /v1/peers/:peerId/queue/play", () => {
 
   it("cast 端:seek 落位失败 → position=null(不谎报成功落位)", async () => {
     fns.seekPeerToSeconds.mockResolvedValueOnce(false);
-    const b = await json(await post("/v1/peers/group:g1/queue/play", { items: [], position: 9 }));
+    // group/airplay/sendspin 的起点已编进 cast（bed084de：禁止先起播再 seek），
+    // 会真正走到 seekPeerToSeconds 的只剩跨设备 DLNA 这一条例外路径。
+    const b = await json(await post("/v1/peers/dlna:dev1/queue/play", { items: [], position: 9 }));
     expect(b.position).toBeNull();
   });
 

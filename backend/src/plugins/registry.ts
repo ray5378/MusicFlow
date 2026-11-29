@@ -14,6 +14,23 @@ import { sqlite } from "../db/index.js";
 import type { PluginManifest, PluginType, PluginCapability, LyricSongInput } from "./types.js";
 import { withScheduleFields, withBatchParallelField } from "../services/plugin/scheduleFields.js";
 import { registerPipelineChannel, unregisterPipelineChannel } from "../services/audio/pipelineChannels.js";
+import { createLogger } from "../utils/logger.js";
+
+const log = createLogger("plugin-registry");
+
+/** 渲染器插件的 init/unload 钩子(阶段 5.4)。未实现 = 零调用,异常只记日志。 */
+function fireRendererPluginHook(manifest: PluginManifest, impl: any, hook: "init" | "unload"): void {
+  if (manifest.type !== "renderer") return;
+  const fn = impl?.[hook];
+  if (typeof fn !== "function") return;
+  try {
+    Promise.resolve(fn.call(impl)).catch((e: any) => {
+      log.warn(`${manifest.id} ${hook} failed`, { err: e?.message || e });
+    });
+  } catch (e: any) {
+    log.warn(`${manifest.id} ${hook} threw synchronously`, { err: e?.message || e });
+  }
+}
 
 export interface RegisteredPlugin {
   manifest: PluginManifest;
@@ -32,6 +49,8 @@ const registry = new Map<string, RegisteredPlugin>();
 export function registerPlugin(manifest: PluginManifest, impl: any) {
   const normalized = withBatchParallelField(withScheduleFields(manifest));
   registry.set(manifest.id, { manifest: normalized, impl });
+  // 阶段 5.4:插件注册即加载。未实现 init 的插件零调用。
+  fireRendererPluginHook(normalized, impl, "init");
   // 音频管道通道由插件自述,注册时登记到聚合表(§20.2 B6)。
   if (impl?.pipelineChannel) registerPipelineChannel(impl.pipelineChannel);
 }
@@ -40,6 +59,8 @@ export function registerPlugin(manifest: PluginManifest, impl: any) {
  *  external plugin). Callers must guard against removing built-ins. */
 export function unregisterPlugin(id: string): void {
   const entry = registry.get(id);
+  // 阶段 5.4:插件反注册即卸载。未实现 unload 的插件零调用。
+  if (entry) fireRendererPluginHook(entry.manifest, entry.impl, "unload");
   registry.delete(id);
   const key = entry?.impl?.pipelineChannel?.key;
   if (key && ![...registry.values()].some((p) => p.impl?.pipelineChannel?.key === key)) {

@@ -15,6 +15,11 @@ import {
   plugins,
   sendspinServerOr404,
 } from "./shared.js";
+import {
+  notifyDeviceDisabled,
+  notifyDeviceEnabled,
+  notifyPlayerRemoved,
+} from "../../services/player/rendererLifecycle.js";
 
 export function registerSendspin(app: Hono): void {
 app.get("/v1/sendspin/clients", async (c) => {
@@ -133,6 +138,9 @@ app.put("/v1/sendspin/devices/:clientId/disabled", permMiddleware(PERM.RENDERER_
   const { sendspinSetDisabled } = await import("../../services/sendspin/index.js");
   const ok = await sendspinSetDisabled(clientId, disabled);
   if (!ok) return c.json(apiError(BusinessErrorCode.NOT_FOUND, "errors.renderer.deviceNotFound"), 404);
+  // 阶段 5.4:设备启用/停用各通知 provider 一次(未实现 = 零调用)。
+  if (disabled) notifyDeviceDisabled("sendspin", clientId);
+  else notifyDeviceEnabled("sendspin", clientId);
   // 广播设备列表变化(WS → 卡片 / Web 刷新),与 DLNA 端点同款。
   try { getEventManager().emitDeviceListChanged(getCachedDevices().length); } catch { /* ignore */ }
   return c.json({ success: true, disabled });
@@ -153,6 +161,8 @@ app.delete("/v1/sendspin/devices/:clientId", permMiddleware(PERM.RENDERER_MANAGE
   if (r === "not-found") {
     return c.json(apiError(BusinessErrorCode.NOT_FOUND, "errors.renderer.deviceNotFound"), 404);
   }
+  // 阶段 5.4:通知 provider 释放该设备的播放器/会话(未实现 = 零调用)。
+  notifyPlayerRemoved("sendspin", clientId);
   // 广播设备列表变化(WS → 卡片 / Web 刷新),与禁用端点同款。
   try { getEventManager().emitDeviceListChanged(getCachedDevices().length); } catch { /* ignore */ }
   return c.json({ success: true });
