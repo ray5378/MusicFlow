@@ -64,6 +64,17 @@ export function canJoinGroup(p: PeerMetaLike | null | undefined): boolean {
   return peerTargetMeta(p).canGroup;
 }
 
+/**
+ * 是否为「服务端 cast 目标」:非本机实例 + 可被遥控。
+ * Flows 目标选择、歌单「播放到设备」、播放器控制等下游统一用它,
+ * 不再写 `dlna:/airplay:/sendspin:/group:` 前缀判断(新协议由 meta.remote 自动纳入)。
+ * 本机实例(local)永远不是 cast 目标 —— 那是客户端身份,不是可投送设备。
+ */
+export function isCastTarget(p: PeerMetaLike | null | undefined): boolean {
+  if (!p || p.kind === "local") return false;
+  return peerTargetMeta(p).remote;
+}
+
 /** 目标是否声明了某个能力位。 */
 export function hasTargetCapability(p: PeerMetaLike | null | undefined, cap: string): boolean {
   const caps = peerTargetMeta(p).capabilities;

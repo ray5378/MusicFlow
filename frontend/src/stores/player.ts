@@ -293,10 +293,12 @@ export const usePlayerStore = defineStore("player", () => {
   const localPeerId = computed(() => `local:${useAuthStore().userId}`);
   const isRemotePeer = computed(() => {
     const pid = currentPeerId.value;
-    if (pid.startsWith("dlna:") || pid.startsWith("group:") || pid.startsWith("airplay:") || pid.startsWith("sendspin:")) return true;
-    // 另一台本机实例(安卓 / Windows / 别的浏览器标签页)也是「远端」:它是独立播放端,
-    // 本端只能遥控它(REST 指令下发),不能按本机处理 —— 否则会去驱动自己的 Howl。
-    return pid.startsWith("local:") && pid !== localPeerId.value;
+    if (!pid) return false;
+    // 服务端 meta 是唯一判据:非本机且可遥控即远端(新协议插件自动纳入)。
+    const p = peers.value.find((x: any) => x.peerId === pid);
+    if (p) return p.kind === "local" ? pid !== localPeerId.value : peerTargetMeta(p).remote;
+    // 列表尚未加载(冷启动)时的兜底:除自己那条本机外一律按远端处理。
+    return pid !== localPeerId.value;
   });
 
   // ==================== Remote (DLNA cast + player group) state machine ====================
@@ -2462,7 +2464,12 @@ export const usePlayerStore = defineStore("player", () => {
     // 「另一台本机实例」(安卓 / Windows / 别的浏览器标签页)与 DLNA 等一样是独立播放端,
     // 走同一条遥控路径;只有「自己那条」才留在本机分支。
     const isOtherLocal = peerId.startsWith("local:") && peerId !== localPeerId.value;
-    if (peerId.startsWith("dlna:") || peerId.startsWith("group:") || peerId.startsWith("airplay:") || peerId.startsWith("sendspin:") || isOtherLocal) {
+    // 是否远端只认 meta.remote(非本机);列表未加载时按「非自己那条本机」兜底。
+    const known = peers.value.find((x: any) => x.peerId === peerId);
+    const isRemoteTarget = known
+      ? (known.kind === "local" ? isOtherLocal : peerTargetMeta(known).remote)
+      : isOtherLocal || !peerId.startsWith("local:");
+    if (isRemoteTarget) {
       // Switching UI to control a remote peer (DLNA device, player group,
       // AirPlay device, Sendspin client or another local instance). If we don't yet have a RemoteState for it (e.g. it's a
       // device HA started playing on, or a group that was playing), create one

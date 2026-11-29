@@ -1992,7 +1992,7 @@ docker logs -t --since "$T0" --until "$T1" musicflow 2>&1 \
 | B2 | 三份切换器合并为 `PlayerSwitcher` | ✅ 已完成 | B1 | 桌面/移动/全屏同一组件；统一扫描；群组勾选走能力位 |
 | B3 | 播放器页壳 + B 全声明 schema | ⬜ 待做 | B1 | 壳内零协议字面量；5 模块行为等价；全部弹窗/动作由 schema 渲染 |
 | B4 | 客户端/群组显式内置插件 | ⬜ 待做 | B3 | 插件页可见（只读已启用）；页面出现两模块；不进播放解析 |
-| B5 | 下游消费方统一走 meta（Flows / 歌单 / 用户授权） | ⬜ 待做 | B1 | 新协议 fixture 自动出现在所有选择器 |
+| B5 | 下游消费方统一走 meta（Flows / 歌单 / 用户授权） | ✅ 已完成 | B1 | 新协议 fixture 自动出现在所有选择器 |
 | B6 | Audio 页管道通道/回退设备动态化 | ⬜ 待做 | B1 | 通道由插件声明；新增协议自动出现 |
 | B7 | 守卫、契约测试、e2e、覆盖率 | ⬜ 待做 | B2–B6 | 负例可拦截；全量 vitest/覆盖率绿 |
 | B8 | 文档、CHANGELOG、灰度与回滚 | ⬜ 待做 | B2–B7 | 灰度开关可回退旧页；文档同步 |
@@ -2064,7 +2064,7 @@ docker logs -t --since "$T0" --until "$T1" musicflow 2>&1 \
 > 全屏播放页没有设备区（不虚构第三处入口）。二者已合并为 `frontend/src/components/PlayerSwitcher.vue`：
 > 行图标 / 类别标签 / 排序（`meta.order`）/ 可组队（`meta.canGroup`）全部读 `PlayerTargetMeta`；
 > 群组管理模式与成员勾选行为等价搬迁。统一扫描走新接口 `POST /v1/player-page/scan`
-> （`backend/src/services/playerPage/scan.ts`）——由各渲染器插件实现 `scan()` 真扫，
+> （`backend/src/routes/api/playerPage.ts`）——由各渲染器插件实现 `scan()` 真扫，
 > 结果按模块回显（插件无 `scan()` 即跳过）；原 `POST /v1/dlna/scan` 保留（插件内部同源）。
 > 验证：`tsc --noEmit` 0 错误、`vue-tsc --noEmit` 0 错误、`vite build` 通过、
 > renderer 边界守卫 PASS、`check-i18n.mjs` PASS。
@@ -2104,6 +2104,20 @@ docker logs -t --since "$T0" --until "$T1" musicflow 2>&1 \
   - 删除写死的 `dlna/group/airplay/sendspin` 过滤；改用 meta/目标清单。
   - Flows 控制的 play/pause/stop/prev/next/favorite 勾选项按能力位显隐。
   - 用一个测试协议 fixture 验证：新协议自动出现在上述所有位置，无需改这些页面。
+
+> 当前状态：已完成。新增 `frontend/src/utils/playerTargetMeta.ts#isCastTarget`（非本机 + `meta.remote`）作为
+> 下游唯一入选判据：
+> - `Flows/Editor.vue`、`Flows/index.vue`：目标清单/图标改读 meta，协议枚举过滤删除；
+> - `Flows/PlayerControl.vue`：控制目标统一取 `/v1/peers?slim=1`（不再串行 4 个协议端点），
+>   勾选项与生成 URL 均按 `meta.capabilities` 显隐/裁剪；
+> - `Playlists/Detail.vue`：`isServerCastTarget` 改读 meta（非本机实例仍排除，语义不变）；
+> - `views/admin/Users/index.vue` 与后端 `GET /v1/access/renderers`：每行补 `meta`，标签改读
+>   `meta.labelKey`（不再 `kind.toUpperCase()`）。
+> `stores/player.ts` 的 `isRemotePeer` / `switchPeer` 改认 `meta.remote`（列表未加载时保留非本机兜底），
+> 新协议插件切换不再被协议前缀挡住。
+> 验证：`tsc --noEmit` 0 错误、`vue-tsc --noEmit` 0 错误、`vite build` 通过、
+> renderer 边界守卫 PASS、`playerPage` 9/9 + `playerTargetMeta` 7/7 通过、`check-i18n.mjs` PASS。
+> 新人协议 fixture 的自动化断言并入 B7。
 
 #### B6 Audio 页管道动态化
 

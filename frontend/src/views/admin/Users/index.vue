@@ -153,8 +153,8 @@
               :disabled="!!r.disabled"
               @change="(v: any) => toggleRenderer(r.deviceKey, !!v)"
             >
-              <el-tag :type="r.kind === 'group' ? 'warning' : (r.kind === 'airplay' ? 'success' : 'primary')" size="small" effect="plain" class="renderer-kind-tag">
-                {{ r.kind === 'group' ? t('admin.users.group') : r.kind.toUpperCase() }}
+              <el-tag :type="r.kind === 'group' ? 'warning' : 'primary'" size="small" effect="plain" class="renderer-kind-tag">
+                {{ t(peerTargetMeta(r).labelKey) }}
               </el-tag>
               <span class="renderer-name">{{ r.name }}</span>
               <span v-if="r.kind === 'group' && r.memberCount" class="renderer-meta">{{ t('admin.users.memberCount', { count: r.memberCount }) }}</span>
@@ -179,6 +179,7 @@ import api from "@/api";
 import { useAuthStore } from "@/stores/auth";
 import { copyText } from "@/utils/clipboard";
 import { ACCESS_CATEGORIES, ACCESS_CATEGORY_LABEL_KEYS } from "@/config/accessCategories";
+import { peerTargetMeta } from "@/utils/playerTargetMeta";
 
 const { t } = useI18n();
 const authStore = useAuthStore();

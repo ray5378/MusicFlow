@@ -83,8 +83,8 @@
                   size="small"
                   @change="(v: any) => setNodeTarget(node, p.peerId, !!v)"
                 />
-                <MfIcon :name="p.kind === 'group' ? 'Box' : 'Monitor'" class="target-icon" />
-                <span class="target-name">{{ p.kind === 'local' ? peerKindLabelOf(p, t) : p.name }}</span>
+                <MfIcon :name="peerTargetMeta(p).icon" class="target-icon" />
+                <span class="target-name">{{ p.name }}</span>
                 <span class="target-id">{{ p.peerId }}</span>
               </label>
               <label v-if="castTargets.length > 1" class="target-chip target-chip--all" :class="{ checked: nodeAllChecked(node) }">
@@ -215,7 +215,7 @@ import { useI18n } from "vue-i18n";
 import { ElMessage } from "element-plus";
 import api from "@/api";
 import IdBadge from "@/components/IdBadge.vue";
-import { peerKindLabel as peerKindLabelOf } from "@/utils/peerLabel";
+import { peerTargetMeta, isCastTarget } from "@/utils/playerTargetMeta";
 import MfIcon from "@/components/MfIcon.vue";
 
 const route = useRoute();
@@ -342,8 +342,10 @@ function duplicateNode(i: number) {
 }
 
 // ---------- 目标选择 ----------
+// 目标清单只认服务端 meta(§20.6.1):非本机实例 + 可遥控即入选,
+// 不再枚举四种协议 —— 新协议插件自动出现在这里。
 const castTargets = computed(() =>
-  (peers.value || []).filter((p: any) => (p.kind === "dlna" || p.kind === "group" || p.kind === "airplay" || p.kind === "sendspin") && p.name),
+  (peers.value || []).filter((p: any) => isCastTarget(p) && p.name),
 );
 
 function setNodeTarget(node: FlowNode, peerId: string, checked: boolean) {

@@ -60,17 +60,17 @@
         <div class="ctl-field">
           <span class="ctl-label">{{ t('flows.ctlTransport') }}</span>
           <div class="ctl-transport">
-            <el-checkbox v-model="ctl.play">{{ t('flows.ctlPlay') }}</el-checkbox>
-            <el-checkbox v-model="ctl.pause">{{ t('flows.ctlPause') }}</el-checkbox>
-            <el-checkbox v-model="ctl.stop">{{ t('flows.ctlStop') }}</el-checkbox>
-            <el-checkbox v-model="ctl.prev">{{ t('flows.ctlPrev') }}</el-checkbox>
-            <el-checkbox v-model="ctl.next">{{ t('flows.ctlNext') }}</el-checkbox>
+            <el-checkbox v-if="capOn('play')" v-model="ctl.play">{{ t('flows.ctlPlay') }}</el-checkbox>
+            <el-checkbox v-if="capOn('pause')" v-model="ctl.pause">{{ t('flows.ctlPause') }}</el-checkbox>
+            <el-checkbox v-if="capOn('pause')" v-model="ctl.stop">{{ t('flows.ctlStop') }}</el-checkbox>
+            <el-checkbox v-if="capOn('next_previous')" v-model="ctl.prev">{{ t('flows.ctlPrev') }}</el-checkbox>
+            <el-checkbox v-if="capOn('next_previous')" v-model="ctl.next">{{ t('flows.ctlNext') }}</el-checkbox>
           </div>
         </div>
 
         <div class="ctl-field">
           <span class="ctl-label">{{ t('flows.ctlActions') }}</span>
-          <el-checkbox v-model="ctl.favorite">{{ t('flows.ctlFavorite') }}</el-checkbox>
+          <el-checkbox v-if="capOn('play')" v-model="ctl.favorite">{{ t('flows.ctlFavorite') }}</el-checkbox>
         </div>
       </div>
 
@@ -90,10 +90,11 @@
 </template>
 
 <script setup lang="ts">
-import { ref, onMounted, watch } from "vue";
+import { ref, computed, onMounted, watch } from "vue";
 import { useI18n } from "vue-i18n";
 import { ElMessage } from "element-plus";
 import api from "@/api";
+import { peerTargetMeta, isCastTarget, hasTargetCapability } from "@/utils/playerTargetMeta";
 
 const { t } = useI18n();
 const ctl = ref({ device: "", mode: "", volume: null as number | null, play: false, pause: false, stop: false, prev: false, next: false, favorite: false });
@@ -118,13 +119,14 @@ function buildPlayerUrl(): string {
   }
   if (p.device) qs.push(`device=${encodeURIComponent(p.device)}`);
   if (p.mode) qs.push(`mode=${p.mode}`);
-  if (p.play) qs.push("play=1");
-  if (p.pause) qs.push("pause=1");
-  if (p.stop) qs.push("stop=1");
-  if (p.prev) qs.push("prev=1");
-  if (p.next) qs.push("next=1");
+  // 只有目标声明了对应能力位才把动作写进 URL —— 隐藏的勾选项不能残留。
+  if (p.play && capOn("play")) qs.push("play=1");
+  if (p.pause && capOn("pause")) qs.push("pause=1");
+  if (p.stop && capOn("pause")) qs.push("stop=1");
+  if (p.prev && capOn("next_previous")) qs.push("prev=1");
+  if (p.next && capOn("next_previous")) qs.push("next=1");
   if (p.volume !== null && p.volume !== undefined) qs.push(`volume=${p.volume}`);
-  if (p.favorite) qs.push("favorite=1");
+  if (p.favorite && capOn("play")) qs.push("favorite=1");
   const base = ctlTemplateUrl.value || `${location.origin}/webhook/player`;
   return qs.length ? `${base}?${qs.join("&")}` : base;
 }
@@ -176,31 +178,31 @@ async function removeToken(t: any) {
 }
 
 async function loadCtlTargets() {
-  // 四类控制目标(DLNA / 分组 / AirPlay / Sendspin)互不依赖,原先串行 4 连发 →
-  // 选择器要等 4 个 RTT 才有内容。改为并发一波拉取,合并顺序与原先完全一致。
-  // 任一接口失败只丢该类目标(单接口 catch 成 null),不影响其余三类。
-  const [d, g, a, s] = await Promise.all([
-    api.get("/rest/api/v1/dlna/devices").catch(() => null),
-    api.get("/rest/api/v1/groups").catch(() => null),
-    api.get("/rest/api/v1/airplay/devices").catch(() => null),
-    api.get("/rest/api/v1/sendspin/clients").catch(() => null),
-  ]);
-  const out: any[] = [];
-  // 禁用设备不作为控制目标(后端 peer 已过滤,这里兜底排除)。
-  for (const it of d?.data?.devices || []) {
-    if (it.disabled) continue;
-    out.push({ peerId: `dlna:${it.id}`, name: it.name || it.id, kind: "dlna", available: it.available });
+  // 控制目标统一取 `/v1/peers`(与切换器/播放器页同源),只读服务端 meta。
+  // 不再串行 4 个协议端点、不再按协议名给 available 打补丁:设备真实可见性由 peers 行决定,
+  // 新协议插件自动出现在这里。
+  try {
+    const res = await api.get("/rest/api/v1/peers?slim=1");
+    ctlTargets.value = (res.data?.peers || [])
+      .filter((p: any) => isCastTarget(p))
+      .map((p: any) => ({
+        peerId: p.peerId,
+        name: p.name || p.peerId,
+        kind: p.kind,
+        available: p.available !== false,
+        meta: peerTargetMeta(p),
+      }));
+  } catch {
+    ctlTargets.value = [];
   }
-  for (const it of g?.data?.groups || []) out.push({ peerId: `group:${it.id}`, name: it.name || it.id, kind: "group", available: true });
-  for (const it of a?.data?.devices || []) {
-    out.push({ peerId: `airplay:${it.id}`, name: it.name || it.id, kind: "airplay", available: it.available });
-  }
-  for (const it of s?.data?.clients || []) {
-    // available 取后端真实态(/v1/sendspin/clients 对离线补回的行带 available:false /
-    // offline:true),不再硬编码 true —— 否则离线 ESP32 在这被错标为在线。
-    out.push({ peerId: `sendspin:${it.clientId}`, name: it.name || it.clientId, kind: "sendspin", available: typeof it.available === "boolean" ? it.available : !it.offline });
-  }
-  ctlTargets.value = out;
+}
+
+/** 当前选中的控制目标(没选 / 选「全部设备」时为 null = 全能力)。 */
+const ctlTarget = computed(() => ctlTargets.value.find((p) => p.peerId === ctl.value.device) || null);
+
+/** 能力位显隐:目标声明了该能力位才显示对应勾选项(空能力位 = 全支持)。 */
+function capOn(cap: string): boolean {
+  return hasTargetCapability(ctlTarget.value, cap);
 }
 
 async function onCopyUrl() {

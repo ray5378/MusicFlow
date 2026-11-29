@@ -84,7 +84,7 @@ import { useI18n } from "vue-i18n";
 import { ElMessage } from "element-plus";
 import api from "@/api";
 import IdBadge from "@/components/IdBadge.vue";
-import { peerKindLabel as peerKindLabelOf } from "@/utils/peerLabel";
+import { isCastTarget } from "@/utils/playerTargetMeta";
 import PlayerControl from "./PlayerControl.vue";
 
 const router = useRouter();
@@ -131,11 +131,8 @@ function nodeSummary(n: any): string {
 
 function peerName(peerId: string): string {
   const p = peers.value.find((x) => x.peerId === peerId);
-  if (p) {
-    // 本机实例走统一口径:与自己同一个 peerId 才叫「本机」,其余显示所属模块
-    // (客户端 / 本机)—— 不能再把所有 local peer 都当「本机」。
-    return p.kind === "local" ? peerKindLabelOf(p, t) : p.name;
-  }
+  // 目标清单已按 meta 过滤(非本机 + 可遥控),这里直接用设备名。
+  if (p) return p.name;
   const id = peerId.split(":")[1] || peerId;
   return id.slice(0, 8) + "…";
 }
@@ -155,7 +152,7 @@ function hasTargets(f: any): boolean { return (f.definition?.nodes || []).some((
 async function loadPeers() {
   try {
     const res = await api.get("/rest/api/v1/peers?slim=1");
-    peers.value = (res.data?.peers || []).filter((p: any) => p.kind === "dlna" || p.kind === "group" || p.kind === "airplay" || p.kind === "sendspin");
+    peers.value = (res.data?.peers || []).filter((p: any) => isCastTarget(p));
   } catch { peers.value = []; }
 }
 

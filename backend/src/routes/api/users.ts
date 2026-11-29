@@ -12,6 +12,7 @@ import {
   userRatings,
   userRendererGrants,
 } from "../../db/schema.js";
+import { resolvePeerTargetMeta } from "../../services/playerTargetMeta.js";
 import {
   BusinessErrorCode,
   adminMiddleware,
@@ -155,6 +156,7 @@ app.put("/v1/users/:id/access", adminMiddleware, async (c) => {
 });
 
 // 可授权播放器清单:DLNA 设备、AirPlay 设备、播放器群组(管理端勾选 UI 用)。
+// 每行带 `meta`(§20.6.1) —— 前端标签/图标/排序只读它,不再按 kind 写协议分支。
 
 app.get("/v1/access/renderers", adminMiddleware, (c) => {
   const dlna = getCachedDevices().map((d) => ({
@@ -163,6 +165,7 @@ app.get("/v1/access/renderers", adminMiddleware, (c) => {
     name: d.alias || d.name || d.id,
     available: !!d.available,
     disabled: !!d.disabled,
+    meta: resolvePeerTargetMeta("dlna", d.id),
   }));
   const airplay = listAirPlayDevices().map((d: any) => ({
     kind: "airplay" as const,
@@ -170,6 +173,7 @@ app.get("/v1/access/renderers", adminMiddleware, (c) => {
     name: d.alias || d.name || d.id,
     available: !!d.available,
     disabled: !!d.disabled,
+    meta: resolvePeerTargetMeta("airplay", d.id),
   }));
   const groups = gm.listWithMembers().map((g: any) => ({
     kind: "group" as const,
@@ -177,6 +181,7 @@ app.get("/v1/access/renderers", adminMiddleware, (c) => {
     name: g.name || g.id,
     available: (g.members || []).some((m: any) => m.available),
     memberCount: (g.members || []).length,
+    meta: resolvePeerTargetMeta("group", g.id),
   }));
   return c.json({ success: true, renderers: [...dlna, ...airplay, ...groups] });
 });

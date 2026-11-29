@@ -92,6 +92,7 @@ import { useIsMobile } from "@/composables/useIsMobile";
 import SongTable from "@/components/SongTable.vue";
 import { useInfiniteList } from "@/composables/useInfiniteList";
 import { usePlayContent, isAutoMatchThrottled, markAutoMatch } from "@/composables/usePlayContent";
+import { isCastTarget } from "@/utils/playerTargetMeta";
 import { parseManifest, parseConfig } from "@/utils/plugin";
 import { Trash2 } from "lucide-vue-next";
 import { coverUrl } from "@/utils/cover";
@@ -199,11 +200,12 @@ async function playSong(song: any) {
  */
 // 「服务端 cast 目标」判定：/v1/play 对这类 peerId 走 QueueController —— 会写入
 // contentContext、并在后台把新匹配的曲目补到队尾。
+// 口径只认服务端 meta(§20.6.1):非本机实例且可遥控即算;不再写协议前缀。
 // 注意「另一台本机实例」local:<other> **不算**：服务端对它走 localPlayFrom，既不写
 // contentContext 也不补齐，那种场景仍必须由前端自己补齐。
 function isServerCastTarget(pid: string): boolean {
-  return pid.startsWith("dlna:") || pid.startsWith("group:")
-    || pid.startsWith("sendspin:") || pid.startsWith("airplay:");
+  const p = playerStore.peers.find((x: any) => x.peerId === pid);
+  return p ? isCastTarget(p) : !pid.startsWith("local:");
 }
 
 async function playAll() {
