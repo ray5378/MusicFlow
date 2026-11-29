@@ -1110,9 +1110,10 @@ export class GroupPump {
     this.reportedFloorMs = startMs;
     // 可听前报 buffering(见 SendspinGroup.audibleStarted):起播即复位。
     this.group.audibleStarted = false;
-    // [P0-C] 新一次起播(含 seek/重锚)不具备接续语义:作废旧的接续标记。
-    this.group.continuityHandoff = false;
-    this.group.continuityProgressAtMs = 0;
+    // ⚠️ 不要在这里清 continuityHandoff:接续起播(next 自然播完→新曲)会先由
+    //   playGroupCore 置位、随后才调用 pump.play();此处无条件清零会把刚置的
+    //   接续标记抹掉(2026-11-29 首次部署实测换曲仍卡 30s 的直接原因)。
+    //   非接续起播由 playCore/playGroupCore 自己复位;seek/停止另有清除点。
     // 起播跳转已由音源工厂的 `-ss` 完成(见 startMsForSource),无需再 seekTo ——
     // 此处若再调一次会 kill 刚 spawn 的 ffmpeg 并重起,白白多一次冷起空窗。
     /** pacing 锚点对:起播位置 ⇄ 现在。带 seek 起播时锚点必须是 startMs,
