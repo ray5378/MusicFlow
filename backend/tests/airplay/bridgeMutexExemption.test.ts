@@ -66,13 +66,12 @@ vi.mock("../../src/services/dlna/control.js", async (importOriginal) => ({
   getTransportState: async () => h.transport,
 }));
 
-// 桥 settle 的同组成员判定走 getGroupManager —— 用 h.groups 替身(其余导出保持真实)。
-vi.mock("../../src/services/group/index.js", async (importOriginal) => ({
-  ...(await importOriginal<any>()),
-  getGroupManager: () => ({ get: (id: string) => h.groups.get(id) }),
-}));
+// 桥 settle 的同组成员判定在 control.ts 里是**动态** import 的 getGroupManager:
+// 对 dynamic import 用 vi.mock 在这里不生效(实测拿到真实单例),改为直接替换单例的 get,
+// 判据仍只由 h.groups 决定,与线上语义一致。
 
 import { sqlite } from "../../src/db/index.js";
+import { getGroupManager } from "../../src/services/group/index.js";
 import { registerBuiltinPlugins } from "../../src/plugins/builtins.js";
 import {
   stopAirPlaySessionsForHost,
@@ -86,6 +85,8 @@ beforeAll(() => {
   if (!process.env.APP_VERSION) process.env.APP_VERSION = "1.0.0";
   registerBuiltinPlugins();
   sqlite.prepare("DELETE FROM settings").run();
+  // 组归属判定:真实单例的 get 用 h.groups 替身(h.groups 每个用例前清空)。
+  vi.spyOn(getGroupManager(), "get").mockImplementation((id: string) => h.groups.get(id) as any);
 });
 
 beforeEach(() => {

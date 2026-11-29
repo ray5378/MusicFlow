@@ -654,9 +654,12 @@ console.log("===== R19 插件默认开启 + 内置渲染器不可停用(2026-11-
   const pluginsRoute = stripComments(read("backend/src/routes/api/plugins.ts"));
   check(
     "toggle 按内置渲染器 id 集合幂等置 1(不可停用)",
+    // B4 起把「内置渲染器不可停用」推广成 forcedOn(渲染器 + 客户端/群组 playerPage 插件),
+    // 语义更强:只要内置链路命中就一律 1。这里钉住集合判定与 forcedOn 置 1 两段。
     /BUILTIN_RENDERER_IDS\.has\(/.test(pluginsRoute)
-      && /builtinRenderer \? 1 :/.test(pluginsRoute),
-    "toggle 丢失了「内置渲染器一律置 1」的判定:渲染器又能被停用了",
+      && /const forcedOn = builtinRenderer \|\| BUILTIN_PLAYER_PAGE_IDS\.has\(/.test(pluginsRoute)
+      && /forcedOn \? 1 :/.test(pluginsRoute),
+    "toggle 丢失了「内置插件一律置 1」的判定:渲染器又能被停用了",
   );
   check(
     "toggle 不得再联动内置渲染器停机(void stopXxxService 必须消失)",

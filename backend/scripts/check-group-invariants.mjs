@@ -258,7 +258,12 @@ const SPIN_IPC = "backend/src/services/sendspin/ipcProtocol.ts";
 const SPIN_SUPERVISOR = "backend/src/services/sendspin/supervisor.ts";
 const SPIN_CHILD_MAIN = "backend/src/services/sendspin/childMain.ts";
 const SPIN_INDEX = "backend/src/services/sendspin/index.ts";
-const GROUPS_VUE = "frontend/src/views/Groups/index.vue";
+// B3 起播放器页实现迁到 LegacyGroupsPage.vue,index.vue 只做灰度择页:
+// 页面相关的断言必须两个文件合起来看,否则实现搬家后守卫会读空并假红/假绿。
+const GROUPS_INDEX_VUE = "frontend/src/views/Groups/index.vue";
+const GROUPS_VUE = "frontend/src/views/Groups/LegacyGroupsPage.vue";
+const groupsPageCode = () => code(GROUPS_INDEX_VUE) + "\n" + code(GROUPS_VUE);
+const groupsPageRaw = () => read(GROUPS_INDEX_VUE) + "\n" + read(GROUPS_VUE);
 
 // ===========================================================================
 // G1 成员命名空间原样透传
@@ -374,7 +379,7 @@ console.log("===== G2 DLNA 不得入组(后端 kind allowlist 必须存在 + 前
     setGuard && deltaGuard,
     `setMembers=${setGuard} applyMemberDelta=${deltaGuard} —— 缺任一个即可用另一个口把 DLNA 塞进组`,
   );
-  const vue = stripComments(read(GROUPS_VUE));
+  const vue = stripComments(groupsPageRaw());
   const candSeg = sliceBetween(vue, "const selectableDevices", "\n});");
   check(
     "前端候选只由 airplay:/sendspin: 两个数据源拼装(不并入 DLNA 设备)",
@@ -1156,7 +1161,7 @@ console.log("===== G19 切歌等待后端自适应(手动口已删+分档lead+�
   const consts = code("backend/src/services/sendspin/constants.ts");
   const srv = code(SPIN_SERVER);
   const core = code(SPIN_CORE);
-  const fe = code(GROUPS_VUE);
+  const fe = groupsPageCode();
 
   // --- a) 手动「切歌等待」口彻底移除(后端读写口 + API + 前端 + 旧全局常量) ---
   const noBackend = !dc.includes("mixedAnchorLeadUsOf")
@@ -1455,7 +1460,7 @@ console.log("===== G19 切歌等待后端自适应(手动口已删+分档lead+�
   );
 
   // --- j) 前端:每组独立运行态 + 停止走 .../delay-test/stop ---
-  const fe = read(GROUPS_VUE);
+  const fe = groupsPageRaw();
   const feOk = fe.includes("const delayTesting = ref<Record<string, boolean>>({});") &&
     fe.includes("const delayTestBusy = ref<Record<string, boolean>>({});") &&
     fe.includes('`/rest/api/v1/groups/${g.id}/delay-test${running ? "/stop" : ""}`') &&

@@ -4,6 +4,12 @@
 
 ## [Unreleased]
 
+### Fix 三条守卫与一条基线用例的失同步（CI 假红）
+
+- `check-airplay-playback-chain.mjs`：toggle 断言仍按 `builtinRenderer ? 1 :` 匹配，B4 已把「内置渲染器不可停用」推广为 `forcedOn`（渲染器 + 客户端/群组 playerPage），守卫随之更新为钉住集合判定与 `forcedOn ? 1 :`，语义更强。
+- `check-audio-output-format.mjs` / `check-group-invariants.mjs`：B3 起播放器页实现迁到 `LegacyGroupsPage.vue`（`index.vue` 只做灰度择页），守卫仍扫旧文件导致读空假红；改为扫实现文件，并对新壳补「支持 audio-output 组件 + 插件声明入口」断言。
+- `bridgeMutexExemption.test.ts`：settle 的同组判定在实现侧是**动态** import 的 `getGroupManager`，对该模块的 `vi.mock` 不生效（实测拿到真实单例），改为直接替换单例 `get`，用例恢复为真实语义下的断言。
+
 ## [4.16.0] - 2026-11-29
 
 ### Feat 播放器页插件化 + 播放目标元数据统一（迁移计划 §20）
