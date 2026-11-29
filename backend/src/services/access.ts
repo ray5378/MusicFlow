@@ -25,6 +25,9 @@ import { apiError, BusinessErrorCode } from "../utils/errors.js";
 import { buildLocalPeerId, isOwnLocalPeer, maskLocalPeerId, userIdOfLocalPeer } from "../utils/peerId.js";
 import { getGroupManager, splitMemberId } from "./group/index.js";
 import { getHiddenPeerIds, getNameOverrides } from "./playerPrefs.js";
+// 播放目标元数据:切换器/播放器页/下游选择器只读它,不再按协议名分支(§20.6.1)。
+// 放在这个**唯一出口**补齐,`/v1/peers` 与 WS `peer_snapshot` 同时生效。
+import { resolvePeerTargetMeta } from "./playerTargetMeta.js";
 // sendspin 音量回显取值(实时优先/离线回退持久值)。此处只做「补齐字段」,
 // 不引入 sendspin 运行时依赖(peerVolume 内部才碰 sendspin/index);
 // 依赖方向 access → group → sendspin 本就存在,不新增环。
@@ -232,7 +235,15 @@ export function decoratePeersForClient<T extends { peerId: string; kind?: string
   isAdmin: boolean,
   clientId?: string | null,
   includeHidden = false,
-): (T & { self: boolean; hidden?: boolean; instancePeerId?: string; volume?: number; muted?: boolean; managedByGroup?: string })[] {
+): (T & {
+  self: boolean;
+  hidden?: boolean;
+  instancePeerId?: string;
+  volume?: number;
+  muted?: boolean;
+  managedByGroup?: string;
+  meta: ReturnType<typeof resolvePeerTargetMeta>;
+})[] {
   const myLocalPeerId = buildLocalPeerId(userId, clientId);
   const seen = new Set<string>();
   // 「成员托管」映射：设备 peerId → 正在播放的组 groupId。
@@ -253,7 +264,13 @@ export function decoratePeersForClient<T extends { peerId: string; kind?: string
   }
   // sendspin 音量/静音回显：在这个**唯一出口**补齐（实时优先、离线回退持久库值），
   // 后面的可见性/打码/隐藏剪枝/改名都不改变取值口径；其它 kind 不带这两个字段。
-  const out: (T & { self: boolean; instancePeerId?: string; volume?: number; muted?: boolean })[] = [];
+  const out: (T & {
+    self: boolean;
+    instancePeerId?: string;
+    volume?: number;
+    muted?: boolean;
+    meta: ReturnType<typeof resolvePeerTargetMeta>;
+  })[] = [];
   for (const p of filterPeersByAccess(userId, isAdmin, attachSendspinPeerVolumes(peers), clientId)) {
     const self = p.kind === "local" && p.peerId === myLocalPeerId;
     // 播放器统一化方案收敛:Web 播放器不再作为「可被遥控端」。对外列表一律隐藏
@@ -269,7 +286,9 @@ export function decoratePeersForClient<T extends { peerId: string; kind?: string
     // self 行额外带**按实例**的键供管理页写偏好用:规范形式 local:<uid> 是账号级的,
     // 拿它改名/隐藏会串到该账号的其它设备(手机上给「本机」改名,电脑上的「本机」跟着变)。
     // 管理页(侧边栏·播放器)读写一律用 instancePeerId;渲染仍用 peerId。
-    out.push({ ...p, peerId, self, ...(self && masked !== peerId ? { instancePeerId: masked } : {}) });
+    // meta 以**对外 peerId** 的 id 段解析(设备型 peerId 打码对它们恒等)。
+    const meta = resolvePeerTargetMeta(p.kind ?? "", peerId.slice(peerId.indexOf(":") + 1));
+    out.push({ ...p, peerId, self, meta, ...(self && masked !== peerId ? { instancePeerId: masked } : {}) });
   }
   const hidden = getHiddenPeerIds(userId);
   const overrides = getNameOverrides(userId);

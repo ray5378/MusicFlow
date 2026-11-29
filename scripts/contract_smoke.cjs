@@ -131,6 +131,40 @@ const item = (id, title) => ({ songId: id, title, artist: "test", duration: 180,
     "老客户端不带实例身份,不得被误判为 self",
   );
 
+  // --- 7. 播放目标元数据 meta(§20.6.1 / §20.9.6) ---
+  // `/rest/api/v1/peers` 与 WS `peer_snapshot` 共用同一出口,故这里锁列表即可。
+  // 五类内置目标必须与协议一一对应;未知协议必须落 `playerTarget.generic`,
+  // 绝不默认成 DLNA(旧实现的隐式兜底)。
+  console.log("\n[7] /v1/peers 每行带 meta(未知协议落通用)");
+  const BUILTIN_META_KINDS = ["local", "group", "dlna", "airplay", "sendspin"];
+  const rowsAll = peersA.body?.peers || [];
+  const metaMissing = rowsAll.filter((p) => !p.meta || typeof p.meta !== "object");
+  assert(metaMissing.length === 0, `每行都带 meta(缺失 ${metaMissing.length} 行)`);
+  const metaIncomplete = rowsAll.filter((p) => {
+    const m = p.meta || {};
+    return typeof m.protocol !== "string" || typeof m.labelKey !== "string"
+      || typeof m.icon !== "string" || typeof m.order !== "number"
+      || typeof m.remote !== "boolean" || typeof m.canGroup !== "boolean"
+      || !m.actions || typeof m.actions.scan !== "boolean"
+      || typeof m.actions.pair !== "boolean" || typeof m.actions.settings !== "boolean"
+      || !Array.isArray(m.capabilities);
+  });
+  assert(metaIncomplete.length === 0, `meta 字段完整(不完整 ${metaIncomplete.length} 行)`);
+  const builtinRows = rowsAll.filter((p) => BUILTIN_META_KINDS.includes(p.kind));
+  const builtinLabelBad = builtinRows.filter((p) => p.meta.labelKey !== `playerTarget.${p.kind}`);
+  assert(
+    builtinLabelBad.length === 0,
+    `内置协议 labelKey 与协议对应(异常 ${builtinLabelBad.map((p) => p.kind).join(",") || "无"})`,
+  );
+  const unknownRows = rowsAll.filter((p) => !BUILTIN_META_KINDS.includes(p.kind));
+  const unknownLabelBad = unknownRows.filter((p) => p.meta.labelKey !== "playerTarget.generic");
+  assert(
+    unknownLabelBad.length === 0,
+    `未知协议 → playerTarget.generic(未知行 ${unknownRows.length} 条,异常 ${unknownLabelBad.length} 条)`,
+  );
+  const protocolMismatch = rowsAll.filter((p) => p.meta.protocol !== p.kind);
+  assert(protocolMismatch.length === 0, `meta.protocol === kind(不一致 ${protocolMismatch.length} 行)`);
+
   console.log(`\n== 结果:${failures === 0 ? "全部通过" : failures + " 项失败"} ==\n`);
   process.exit(failures === 0 ? 0 : 1);
 })().catch((e) => { console.error("脚本异常:", e); process.exit(3); });

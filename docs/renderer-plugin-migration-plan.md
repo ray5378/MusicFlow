@@ -1988,7 +1988,7 @@ docker logs -t --since "$T0" --until "$T1" musicflow 2>&1 \
 | A3 | 内置渲染器开关隐藏的浏览器目检 | ⬜ 待做 | 240 可访问 | 插件页渲染器行只读“已启用”，无开关 |
 | A4 | 守卫 B8 文件清单自动维护 | ⬜ 待做 | 无 | 新增核心文件引用协议字面量时守卫自动变红 |
 | A5 | 5 首自然连播周期 soak | 🔁 周期 | 发版节点 | 每次发版前跑一轮，记录结果 |
-| B1 | `PlayerTargetMeta` 契约 + `/v1/peers` 带元数据 | ⬜ 待做 | A1 | 5 类目标均有 meta；未知协议有通用兜底 |
+| B1 | `PlayerTargetMeta` 契约 + `/v1/peers` 带元数据 | ✅ 已完成 | A1 | 5 类目标均有 meta；未知协议有通用兜底 |
 | B2 | 三份切换器合并为 `PlayerSwitcher` | ⬜ 待做 | B1 | 桌面/移动/全屏同一组件；统一扫描；群组勾选走能力位 |
 | B3 | 播放器页壳 + B 全声明 schema | ⬜ 待做 | B1 | 壳内零协议字面量；5 模块行为等价；全部弹窗/动作由 schema 渲染 |
 | B4 | 客户端/群组显式内置插件 | ⬜ 待做 | B3 | 插件页可见（只读已启用）；页面出现两模块；不进播放解析 |
@@ -1996,6 +1996,8 @@ docker logs -t --since "$T0" --until "$T1" musicflow 2>&1 \
 | B6 | Audio 页管道通道/回退设备动态化 | ⬜ 待做 | B1 | 通道由插件声明；新增协议自动出现 |
 | B7 | 守卫、契约测试、e2e、覆盖率 | ⬜ 待做 | B2–B6 | 负例可拦截；全量 vitest/覆盖率绿 |
 | B8 | 文档、CHANGELOG、灰度与回滚 | ⬜ 待做 | B2–B7 | 灰度开关可回退旧页；文档同步 |
+| C1 | 客户端（Flutter）接入 `PlayerTargetMeta` 契约 | ⬜ 待做 | B1 | 协议分支清零；契约测试绿；无旧路由残留 |
+| C2 | HA 卡片接入 `PlayerTargetMeta` 契约 | ⬜ 待做 | B1 | 协议分支清零；守卫绿；dist 与 src 同步 |
 
 状态图例：⬜ 待做；🟡 进行中；✅ 已完成；🔁 周期性。
 
@@ -2040,6 +2042,12 @@ docker logs -t --since "$T0" --until "$T1" musicflow 2>&1 \
   - local/group/dlna/airplay/sendspin 五类目标元数据齐全；契约测试覆盖。
   - 旧后端无 meta 时前端回落现状；旧插件无声明时默认全支持。
   - 前端消费方不再出现 `kind === "airplay"` 之类判断（A1 后新增守卫）。
+
+> 当前状态：已完成。`backend/src/services/playerTargetMeta.ts` 提供五类内置 meta + 未知协议通用兜底；
+> `access.ts` 的唯一出口 `decoratePeersForClient` 为每行补 `meta`（`/rest/api/v1/peers` 与 WS `peer_snapshot` 同源）；
+> 前端 `frontend/src/utils/playerTargetMeta.ts` 只认服务端 `meta`，按 §20.9.3 不再保留协议兜底表；
+> `scripts/contract_smoke.cjs` 新增 [7] 断言。验证：`tsc --noEmit` 0 错误、
+> `tests/services/playerTargetMeta.test.ts` 7/7 通过、renderer 边界守卫 PASS、`check-i18n.mjs` PASS、`vue-tsc --noEmit` 0 错误。
 
 #### B2 统一 `PlayerSwitcher`
 
@@ -2122,6 +2130,7 @@ docker logs -t --since "$T0" --until "$T1" musicflow 2>&1 \
 5. 240 冒烟：目标切换、页面模块、Audio 通道；浏览器目检截图。
 6. 文档/CHANGELOG 更新；回滚路径可执行。
 7. 工作区干净，A1 等前置清理已单独提交。
+8. 端侧消费方（C1 客户端 / C2 HA 卡片）按 §20.9.6 各自的门禁全绿；三仓协议字面量只剩白名单。
 
 ### 20.4 建议顺序
 
@@ -2317,4 +2326,154 @@ export interface PlayerPageFieldSchema {
 | AUD-1 | 契约 | Audio 通道由插件声明生成，新增 fixture 协议自动出现 |
 | GRD-1 | 守卫 | 壳/切换器/Flows/歌单/用户授权/Audio 无协议字面量与 `kind` 分支 |
 | GRD-2 | 守卫负例 | 往壳里写 `"airplay"` 必须 rc=1 |
+| CMT-1 | 契约（三端共用） | `/rest/api/v1/peers` 每行带 `meta`；未知协议落通用 meta，不落 DLNA |
+| CMT-2 | 契约 | WS `peer_snapshot` 与列表同源同形（同一出口函数） |
+| CMT-3 | 单测（客户端/卡片） | `meta` 缺失（旧服务端）时走**单一** fallback 表，标签/排序/组队不回归 |
+| CMT-4 | 守卫（客户端/卡片） | 播放器/切换器/流转页不出现 `dlna|airplay|sendspin` 字面量；负例注入即 rc=1 |
+| CMT-5 | 互操作 | Web / 客户端 / HA 卡片各自的 5 目标切换矩阵通过，且状态互不串台 |
+| CMT-6 | 清理 | 三仓 grep 协议字面量只命中白名单；无旧路由/旧字段调用 |
+
+## 20.9 端侧消费方纳入改造（客户端 / HA 卡片，2026-11-29 增补）
+
+> 触发（用户原话）：把 HA 卡片和客户端也纳入改造范围；如果他们有用旧的路由和旧响应字段则改为统一用新的；
+> 旧的无调用的彻底清理，不留遗留，免得以后误导。
+>
+> 本节与 §20.6 的契约**同源**：`PlayerTargetMeta` 是唯一协议差异来源。Web / 客户端 / HA 卡片
+> 三种消费方只读它，不再各自写一套 `kind === "airplay"` 之类的分支。
+
+### 20.9.1 判定结论（先给结果）
+
+| 问题 | 结论 | 证据 |
+|---|---|---|
+| 端侧是否调用本次要删的旧路由？ | **没有** | 两个仓库均无 `device-config` / `plugins/renderers` / `pipeline` / `player-page` 调用（20.9.3） |
+| 端侧是否用旧响应字段？ | 是：只读 `/rest/api/v1/peers` 的 `kind` 做协议分支 | 20.9.3 逐行清单 |
+| 清理对象是什么？ | **消费方里的协议字面量分支**，不是服务端字段 | 服务端 `kind` / `peerId` / `queue` 语义永久不变 |
+| 服务端 `meta` 要保留多久？ | 永久（加法契约，不回滚、不改语义） | §20.6.1 |
+
+> 因此不存在「端侧在用、必须保留的旧路由」。真正要彻底清掉的是**三份代码里的协议判断**。
+
+### 20.9.2 端侧契约（与 §20.6.1 完全一致）
+
+| 展示/行为 | 唯一取值来源 | 禁止写法 |
+|---|---|---|
+| 类别标签 | `meta.labelKey` → i18n | `switch (kind) { 'airplay' … }` |
+| 图标 | `meta.icon` | `kind === "airplay" ? airplay : …` |
+| 排序（本机/群组置前） | `meta.order` 升序 | `kind === "local" ? 0 : kind === "group" ? 1 : 2` |
+| 是否可遥控 | `meta.remote` | 协议枚举白名单 |
+| 是否可组队/勾选 | `meta.canGroup` | `kind === "airplay" \|\| kind === "sendspin"` |
+| 扫描/配对/设备设置入口 | `meta.actions.{scan,pair,settings}` | 按协议显示按钮 |
+| 能力位（暂停/seek/音量/切歌） | `meta.capabilities`（或 `/status.capabilities`） | 协议名判断 |
+
+**允许保留的结构性 `kind`**：`local`（self / 客户端身份）与 `group`（群组实体本身）。
+**禁止出现**：`dlna` / `airplay` / `sendspin` 三个协议字面量（fallback 表除外，见 20.9.4）。
+
+### 20.9.3 现状清单（改造点，逐文件）
+
+**客户端（`/workspace/MusicFlow-client`，Flutter）**
+
+| 文件:行 | 现状 | 改法 |
+|---|---|---|
+| `lib/data/models/peer.dart:61-82` | `kindLabel` 用 `switch(kind)` 映射 AirPlay/群组/Sendspin/DLNA | 模型透传 `meta`；标签取 `meta.labelKey` |
+| `lib/features/player/pages/player_transfer_page.dart:787` | `_canJoinGroup = kind == 'airplay' \|\| kind == 'sendspin'` | `peer.meta.canGroup` |
+| `lib/features/player/pages/player_transfer_page.dart:1363-1366` | 图标按协议分支 | `meta.icon` 映射 |
+| `lib/features/player/peer_display_order.dart:25` | 排序硬编码 group=1 | `meta.order` |
+| `lib/features/player/widgets/player_switcher.dart:70` | 图标按 kind 分支 | `meta.icon` |
+| `lib/providers/media/desktop_lyric_popup.dart:168` | `kind=='group' ? 3 : 2` | `meta.icon`/`meta.order` |
+| `lib/features/player/pages/player_transfer_page.dart:398,856,862,985` | `kind=='group'` 判定群组管理 | 保留（结构性 `group`） |
+| `lib/data/models/peer.dart` 全文 | 未解析 `meta` | 新增 `PlayerTargetMeta` 模型 + 解析 |
+
+**HA 卡片（`/workspace/hass-musicflow-card`）**
+
+| 文件:行 | 现状 | 改法 |
+|---|---|---|
+| `src/musicflow-remote-card.js:576-578` | `_filterControllable` 按 4 个协议枚举 | `meta.remote`（`local` 仍排除 web） |
+| `src/musicflow-remote-card.js:590` | `rank` 硬编码 local=0/group=1 | `meta.order` |
+| `src/musicflow-remote-card.js:2599` | 可组队判定 `airplay`/`sendspin` | `meta.canGroup` |
+| `src/musicflow-remote-card.js:3080,3085,3097` | 图标/标签按 kind | `meta.icon` / `meta.labelKey` |
+| `src/musicflow-remote-card.js:2480,2555` | 群组管理 | 保留（结构性 `group`） |
+| `src/backend-client.js:626` | `getPeers()` 不解析 meta | 原样透传（无需改路径） |
+
+**Web（本仓，随 §20.2 B 系列）**
+
+| 文件 | 处置 |
+|---|---|
+| `frontend/src/utils/peerLabel.ts`（`peerKindLabel`） | 改读 `meta.labelKey`；删除协议 switch |
+| `frontend/src/utils/playerTargetMeta.fallback.ts` | **删除**：Web 与服务端同版本发版，不再需要协议兜底；只保留「通用 meta」兜底 |
+| `frontend/src/views/Groups/index.vue`、`MainLayout.vue` | 协议分支随 B2/B3 壳化一起删除 |
+
+### 20.9.4 兼容与彻底清理规则
+
+1. **服务端只做加法**：`/v1/peers` 增加 `meta`，`kind` / `peerId` / `queue` 字段与语义**永久不变**；不新增/不改旧路由。
+2. **Web 同版本切换**：服务端与 Web 同仓发版，Web 直接要求 `meta`；删除协议兜底表，不留双路径。
+3. **客户端 / HA 卡片**分发独立、可连接任意版本服务端，因此**各自只保留一张 fallback 表**（单一文件、守卫白名单）：
+   - 客户端：`lib/data/models/peer_target_meta.dart` 内联 fallback；
+   - 卡片：`src/peer-target-meta.js` 内联 fallback；
+   - 表内只允许 5 类内置协议，新增协议必须由服务端下发，**禁止**再往端侧加分支。
+4. **删除门槛（三仓 grep）**：
+   - 服务端：`rg '"airplay"|"dlna"|"sendspin"' backend/src` 仅命中 `services/playerTargetMeta.ts`、`services/player/protocols.ts`、插件实现、协议目录；
+   - 客户端：`rg "'airplay'|'dlna'|'sendspin'" lib` 仅命中 fallback 文件；
+   - 卡片：`rg '"airplay"|"dlna"|"sendspin"' src` 仅命中 fallback 文件。
+5. **发版顺序**：服务端（B1）→ Web（B2/B3/B5/B6）→ 客户端（C1）→ 卡片（C2）。端侧旧版本继续只读 `kind`，不受影响。
+
+### 20.9.5 互操作验收矩阵（240 真机，强制）
+
+| 发起方 ↓ / 目标 → | 本机 | 群组 | DLNA | AirPlay | Sendspin |
+|---|---|---|---|---|---|
+| Web | 切换/播放/暂停/seek/音量 | 切换/成员勾选 | 同左 | 同左 | 同左 |
+| 客户端 | 同上 | 同上 | 同上 | 同上 | 同上 |
+| HA 卡片 | 同上 | 同上 | 同上 | 同上 | 同上 |
+
+- 每格至少验证：切换成功、状态/进度回显、暂停/继续、音量、队列首曲一致。
+- 反向验证：卡片遥控时 Web 与客户端的状态**不被串改**；客户端遥控时卡片状态一致。
+- 矩阵结果按群组/单设备各存一张截图 + 一段日志（`ALL_DONE` 风格）。
+
+### 20.9.6 验证方法（每仓可执行门禁）
+
+**服务端（本仓）**
+```
+cd backend && npx tsc --noEmit
+node scripts/check-renderer-plugin-boundary.mjs
+node scripts/check-renderer-plugin-boundary.negtest.mjs
+npx vitest run
+npm run test:cov
+MF_BASE=http://127.0.0.1:<port> node scripts/contract_smoke.cjs
+cd ../frontend && npx vue-tsc --noEmit && npx vite build
+node ../backend/scripts/check-i18n.mjs
+```
+`scripts/contract_smoke.cjs` 必须新增断言：`/rest/api/v1/peers` 每行含 `meta`，且未知协议 `meta.labelKey === "playerTarget.generic"`。
+
+**客户端（Flutter）**
+```
+flutter pub get
+flutter analyze --no-fatal-infos --no-fatal-warnings
+flutter test test/contract/
+flutter test
+node tool/check-l10n.mjs --gate-cjk
+node tool/check_target_meta.mjs        # C2 新增守卫(负例内置)
+```
+CI：`server-contract.yml`（起真实后端 → `contract_smoke.cjs` → `flutter test test/contract/`）、`peer-order-guard.yml`、`transfer-guard.yml`、`test-suite.yml` 全绿。
+
+**HA 卡片**
+```
+npm ci
+npm test
+npm run test:cov          # 覆盖率四维 ≥60% 阻断
+npm run build             # dist 必须与 src 同步提交
+npm run guard:client-link
+node tools/guard-target-meta.mjs       # C2 新增守卫(负例内置)
+```
+CI：`test.yml`、`validate.yml`（dist freshness）、`client-link-guard.yml`、`ui-guard.yml`、`seek-contract-guard.yml` 全绿。
+
+**新增守卫口径（三端一致）**
+- 客户端 `tool/check_target_meta.mjs` 与卡片 `tools/guard-target-meta.mjs`：
+  - 扫描范围：客户端 `lib/features/player/**` + `lib/data/models/peer.dart`；卡片 `src/musicflow-remote-card.js`；
+  - 规则：出现 `'airplay'|'dlna'|'sendspin'`（含双引号）即失败；fallback 文件在白名单；
+  - 负例自测：临时注入 `'airplay'` 断言退出码 1，删除后恢复 PASS。
+
+### 20.9.7 回滚
+
+- 服务端：`meta` 为加法字段，无需回滚；若必须回退，端侧 fallback 表自动接管。
+- Web：`VITE_PLAYER_PAGE_V2=0` 回旧播放器页（§20.6.5）。
+- 客户端/卡片：保留上一版本即可；fallback 表保证新版本也能连旧服务端。
+- 数据面：本节不改任何播放/队列接口，回滚不涉及数据迁移。
 
