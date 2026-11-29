@@ -16,15 +16,10 @@
 
 import {
   getCachedDevices,
-  castToDevice,
-  getEffectiveBaseUrl,
   deviceDisplayName,
   createDlnaProtocolPlayer,
 } from "../../../services/dlna/control.js";
 import { markStaleDevices } from "../../../services/dlna/discovery.js";
-import { db } from "../../../db/index.js";
-import { songs } from "../../../db/schema.js";
-import { eq } from "drizzle-orm";
 import type { RendererPlugin, RendererDevice, PluginManifest } from "../../../plugins/types.js";
 
 // P2-2 MIME 同步:cast 时 DIDL mime 不再查本地表,直接用 resolveDlnaOutput
@@ -135,34 +130,5 @@ export const dlnaRendererPlugin: RendererPlugin = {
         alias: d.alias || "",
       },
     }));
-  },
-  async cast(deviceId: string, songId: string) {
-    const baseUrl = getEffectiveBaseUrl();
-    if (!baseUrl) throw new Error("未确定 DLNA 流地址(请先进行一次投屏或设置 DLNA_BASE_URL)");
-    const song: any = db.select().from(songs).where(eq(songs.id, songId)).get();
-    if (!song) throw new Error("歌曲不存在");
-    // P2-2 MIME 同步:DIDL mime 必须等于出流实际格式(resolveDlnaOutput,ogg 系回退 mp3)。
-    const { resolveDlnaOutput } = await import("../../../services/audio/pipeline.js");
-    return castToDevice({
-      deviceId,
-      songId,
-      title: song.title || "未知",
-      artist: song.artist || undefined,
-      album: song.album || undefined,
-      mime: resolveDlnaOutput(song.suffix).mime,
-      baseUrl,
-      coverArt: song.coverArt || undefined,
-    });
-  },
-  async control(deviceId: string, action: string, payload?: any) {
-    const { playDevice, pauseDevice, stopDevice, seekDevice, setDeviceVolume } = await import("../../../services/dlna/control.js");
-    switch (action) {
-      case "play": return playDevice(deviceId);
-      case "pause": return pauseDevice(deviceId);
-      case "stop": return stopDevice(deviceId);
-      case "seek": return seekDevice(deviceId, payload?.seconds ?? 0);
-      case "volume": return setDeviceVolume(deviceId, payload?.volume ?? 0);
-      default: throw new Error(`不支持的渲染器操作: ${action}`);
-    }
   },
 };

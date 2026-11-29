@@ -15,8 +15,6 @@
 import type { RendererPlugin, PluginManifest } from "../../../plugins/types.js";
 import {
   listSendspinPlayers,
-  castSendspin,
-  controlSendspin,
 } from "../../../services/sendspin/control.js";
 import { isSendspinClientKnown } from "../../../services/sendspin/index.js";
 import { createSendspinProtocolPlayer } from "../../../services/sendspin/protocolPlayer.js";
@@ -247,11 +245,5 @@ export const sendspinRendererPlugin: RendererPlugin = {
   },
   async discover() {
     return listSendspinPlayers();
-  },
-  async cast(deviceId: string, songId: string) {
-    return castSendspin(deviceId, songId);
-  },
-  async control(deviceId: string, action: string, payload?: unknown) {
-    return controlSendspin(deviceId, action, payload);
   },
 };

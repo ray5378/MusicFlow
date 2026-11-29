@@ -9,7 +9,7 @@
 // goes through "hand a URL to the device" (that bypasses QueueController's
 // progress / hold / delay handling). Playback takes a `ProtocolPlayer` from the
 // renderer plugin instead (see renderer-plugin-migration-plan). This module now
-// only enumerates devices; `cast` / `control` stay on the RendererPlugin contract.
+// only enumerates devices (RendererPlugin.discover).
 
 import { getEnabledByCapability, getPluginConfig } from "./registry.js";
 import { createPluginHost } from "./host.js";

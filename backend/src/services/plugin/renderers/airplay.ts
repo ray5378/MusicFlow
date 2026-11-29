@@ -159,23 +159,4 @@ export const airplayRendererPlugin: RendererPlugin = {
       },
     }));
   },
-  // 音乐投放一律走 AirPlay 桥(airplay/protocolPlayer.ts + 组泵);插件不再自建 RAOP 会话。
-  // 保留该方法仅为满足 RendererPlugin 契约(本插件不得被当作直连投屏入口)。
-  async cast(_deviceId: string, _songId: string): Promise<{ mediaUri: string }> {
-    throw new Error("AirPlay 音乐投放已统一走桥,请使用播放器/队列接口(勿走渲染器插件 cast)");
-  },
-  async control(deviceId: string, action: string, payload?: any) {
-    const {
-      pauseAirPlay, resumeAirPlay, stopAirPlay, seekAirPlay, setAirPlayVolume, setAirPlayMuted,
-    } = await import("../../../services/airplay/control.js");
-    switch (action) {
-      case "play": return resumeAirPlay(deviceId);
-      case "pause": return pauseAirPlay(deviceId);
-      case "stop": return stopAirPlay(deviceId);
-      case "seek": return seekAirPlay(deviceId, payload?.seconds ?? 0);
-      case "volume": return setAirPlayVolume(deviceId, payload?.volume ?? 0);
-      case "mute": return setAirPlayMuted(deviceId, !!payload?.muted);
-      default: throw new Error(`不支持的渲染器操作: ${action}`);
-    }
-  },
 };

@@ -542,10 +542,6 @@ export interface RendererPlugin {
   manifest: PluginManifest;
   /** Enumerate currently available devices. */
   discover(): Promise<RendererDevice[]>;
-  /** Cast a song (by songId) to a device. Returns a session token/handle. */
-  cast(deviceId: string, songId: string): Promise<{ mediaUri: string }>;
-  /** Optional transport control (play/pause/stop/seek/volume/next/prev). */
-  control?(deviceId: string, action: string, payload?: any): Promise<any>;
   /**
    * 由插件包办播放器实例化(阶段 0 起;见 docs/renderer-plugin-migration-plan.md §2.7a)。
    * 必须**同步**返回:禁止 async / Promise;非本插件协议或非本插件设备一律返回 null。
@@ -553,40 +549,11 @@ export interface RendererPlugin {
    */
   createPlayer?(protocol: RendererProtocol, deviceId: string): ProtocolPlayer | null;
 
-  // ==================== 阶段 5.4:生命周期与健康(全部可选,缺省 no-op) ====================
-  /**
-   * 插件加载 / 卸载钩子。缺省不实现 = 零行为变化。
-   *
-   * 注意:本阶段**只加钩子不搬服务** —— startAirPlayService/stopSendspinService
-   * 仍由核心装配,避免与既有服务双触发。钩子仅供插件做自己的资源准备/清理。
-   */
-  init?(): void | Promise<void>;
-  unload?(): void | Promise<void>;
-  /** 设备被启用 / 禁用 / 从档案删除时通知 provider(各设备路径恰好触发一次)。 */
-  onDeviceEnabled?(deviceId: string): void | Promise<void>;
-  onDeviceDisabled?(deviceId: string): void | Promise<void>;
-  removePlayer?(deviceId: string): void | Promise<void>;
-
   /**
    * 设备级健康(优先于 `ProtocolPlayer.getHealth`)。未实现 = 未知。
    * 返回 null 也表示「本插件不知道」,核心不展示 health。
    */
   getDeviceHealth?(deviceId: string): RendererHealth | null | Promise<RendererHealth | null>;
-
-  /**
-   * 按设备返回能力位覆盖(可选;同步,避免状态查询被拖慢)。
-   * 未实现 / 返回空 = 用 `manifest.playerCapabilities`(再缺省 = 全支持)。
-   */
-  getCapabilities?(deviceId: string): RendererCapability[] | null;
-
-  // ==================== 阶段 5.7:设备级配置(可选,缺省 = 不支持) ====================
-  /**
-   * 设备级配置表单。返回空/未实现 = 不支持,前端不新增任何字段(5.7a)。
-   * 落库由核心统一写 settings(`renderer.deviceConfig.<deviceId>`)。
-   */
-  getDeviceConfigSchema?(protocol: RendererProtocol): ConfigField[] | null;
-  /** 配置保存后即时生效(在写库前调用;抛错 = 校验/应用失败,不写库)。 */
-  onConfigChanged?(deviceId: string, config: Record<string, unknown>): void | Promise<void>;
 }
 
 /** Implemented by `scrobbler` plugins that declare "scrobbler". */

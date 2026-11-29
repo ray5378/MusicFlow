@@ -75,7 +75,4 @@ export const fixtureRendererPlugin: RendererPlugin = {
   async discover() {
     return [{ id: FIXTURE_DEVICE_ID, name: "Fixture Speaker", type: FIXTURE_PROTOCOL, available: true }];
   },
-  async cast(): Promise<{ mediaUri: string }> {
-    throw new Error("fixture renderer 仅用于契约测试，不支持 cast");
-  },
 };

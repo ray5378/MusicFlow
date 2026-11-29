@@ -47,11 +47,6 @@ import {
   songs,
   stopDevice,
 } from "./shared.js";
-import {
-  notifyDeviceDisabled,
-  notifyDeviceEnabled,
-  notifyPlayerRemoved,
-} from "../../services/player/rendererLifecycle.js";
 
 export function registerDlna(app: Hono): void {
 app.use("/v1/dlna/devices/:deviceId/*", rendererGrantParamMiddleware("dlna"));
@@ -126,8 +121,6 @@ app.delete("/v1/dlna/devices/:deviceId", permMiddleware(PERM.RENDERER_MANAGE), a
   // 4. 删除缓存 + runtimes + DB 记录。
   const existed = deleteDeviceRecord(deviceId);
   if (!existed) return c.json(apiError(BusinessErrorCode.NOT_FOUND, "errors.renderer.deviceNotFound"), 404);
-  // 阶段 5.4:通知 provider 释放该设备的播放器/会话(未实现 = 零调用)。
-  notifyPlayerRemoved("dlna", deviceId);
   // 5. 广播设备列表变化(WS → 卡片/Web 刷新)。
   getEventManager().emitDeviceListChanged(getCachedDevices().length);
   return c.json({ success: true });
@@ -150,9 +143,6 @@ app.put("/v1/dlna/devices/:deviceId/disabled", permMiddleware(PERM.RENDERER_MANA
   }
   const dev = setDeviceDisabled(deviceId, disabled);
   if (!dev) return c.json(apiError(BusinessErrorCode.NOT_FOUND, "errors.renderer.deviceNotFound"), 404);
-  // 阶段 5.4:设备启用/停用各通知 provider 一次(未实现 = 零调用)。
-  if (disabled) notifyDeviceDisabled("dlna", deviceId);
-  else notifyDeviceEnabled("dlna", deviceId);
   // 3. 立即同步 peer 列表(禁用→移除 peer 并推 peer_unavailable;启用→重新注册)。
   getPeerManager().reconcileDlnaPeers();
   // 4. 广播设备列表变化(WS → 卡片/Web 刷新)。

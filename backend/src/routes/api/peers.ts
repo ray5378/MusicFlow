@@ -71,7 +71,6 @@ import {
 } from "./shared.js";
 import { getRendererCapabilities } from "../../services/pluginAccess.js";
 import { attachRendererHealth } from "../../services/player/rendererHealth.js";
-import { deviceConfigSchema, readDeviceConfig, saveDeviceConfig } from "../../services/player/deviceConfig.js";
 import { resolveRendererDetailed } from "../../services/player/bindings.js";
 
 /** 启动期设备列表的队列瘦身:保留 isActive / total / 当前曲,丢弃整条队列与内部预探测
@@ -1379,43 +1378,13 @@ app.get("/v1/peers/:peerId", (c) => {
   return c.json({ peer: { ...p, queue: getPeerManager().getQueueSnapshot(peerId) } });
 });
 
-// ==================== 阶段 5.7:设备级配置(插件自治) ====================
-// 未实现 getDeviceConfigSchema 的插件 → supported:false + 空 schema,前端不渲染任何
-// 新增字段(5.7a)。写入顺序 = 校验 → onConfigChanged → 落库;失败不写库(5.7c)。
+// 解析 peerId → {protocol, deviceId};供 /resolve 诊断等非播放查询使用。
 function devicePeer(c: any): { protocol: string; deviceId: string } | null {
   const peerId = decodePeerId(c);
   const parsed = parsePeerId(peerId);
   if (!parsed || parsed.kind === "local" || parsed.kind === "group") return null;
   return { protocol: parsed.kind, deviceId: parsed.id };
 }
-
-app.get("/v1/peers/:peerId/device-config", (c) => {
-  const target = devicePeer(c);
-  if (!target) return c.json(apiError(BusinessErrorCode.INVALID_PARAM, "errors.renderer.invalidPeerId"), 400);
-  const schema = deviceConfigSchema(target.protocol);
-  if (!schema) return c.json({ supported: false, schema: [], config: {} });
-  return c.json({ supported: true, schema, config: readDeviceConfig(target.deviceId) });
-});
-
-app.put("/v1/peers/:peerId/device-config", async (c) => {
-  const target = devicePeer(c);
-  if (!target) return c.json(apiError(BusinessErrorCode.INVALID_PARAM, "errors.renderer.invalidPeerId"), 400);
-  const body = (await c.req.json().catch(() => ({}))) as any;
-  const input = body && typeof body === "object" && "config" in body ? body.config : body;
-  const saved = await saveDeviceConfig(target.protocol, target.deviceId, input);
-  if (!saved.ok) {
-    return c.json(
-      {
-        success: false,
-        code: saved.error.code,
-        error: saved.error.message,
-        ...(saved.error.field ? { field: saved.error.field } : {}),
-      },
-      400,
-    );
-  }
-  return c.json({ success: true, supported: true, config: saved.config });
-});
 
 // ==================== 阶段 5.5d:解析诊断(machine code) ====================
 // 只用于诊断「为什么这台设备投不出去」;正常播放路径不依赖它。

@@ -116,7 +116,6 @@
               </template>
             </el-popconfirm>
             <el-button v-if="canUse" size="small" @click="openRenameDevice(dev)"><MfIcon name="Pencil" />{{ t('groups.rename') }}</el-button>
-            <el-button v-if="canUse" size="small" @click="openDeviceConfig(`dlna:${dev.id}`)"><MfIcon name="SlidersHorizontal" />{{ t('groups.pluginConfig') }}</el-button>
             <el-popconfirm
               v-if="canManage && !dev.available"
               :title="t('groups.deleteDeviceConfirm')"
@@ -225,7 +224,6 @@
               </template>
             </el-popconfirm>
             <el-button v-if="canUse" size="small" @click="openRenameAirPlayDevice(dev)"><MfIcon name="Pencil" />{{ t('groups.rename') }}</el-button>
-            <el-button v-if="canUse" size="small" @click="openDeviceConfig(`airplay:${dev.id}`)"><MfIcon name="SlidersHorizontal" />{{ t('groups.pluginConfig') }}</el-button>
             <el-popconfirm
               v-if="canManage && !dev.available"
               :title="t('groups.deleteDeviceConfirmShort')"
@@ -391,7 +389,6 @@
               <!-- 重命名(每用户显示名)放在解绑之前:改名的使用频率远高于解绑,
                    且解绑是破坏性操作,按惯例留在最右。 -->
               <el-button v-if="canUse" size="small" @click="openRenameSendspinDevice(dev)"><MfIcon name="Pencil" />{{ t('groups.rename') }}</el-button>
-              <el-button v-if="canUse" size="small" @click="openDeviceConfig(`sendspin:${dev.clientId}`)"><MfIcon name="SlidersHorizontal" />{{ t('groups.pluginConfig') }}</el-button>
               <!-- 解绑(统一名称,= 删除):明文直连 legacy 没有配对记录可解,它解的是
                    「被服务端记住的拨号目标」—— 撤销添加 + 清改名,连接保持、行仍在线。
                    两种解绑共用同一个按钮与入口,不再另设「遗忘」。 -->
@@ -836,7 +833,6 @@
     </el-dialog>
 
     <!-- 阶段 5.7:插件设备级配置(按 schema 动态渲染;不支持则只提示) -->
-    <DeviceConfigDialog v-model="showDeviceConfigDialog" :peer-id="deviceConfigPeerId" />
 
   </div>
 </template>
@@ -852,7 +848,6 @@ import api from "@/api";
 import IdBadge from "@/components/IdBadge.vue";
 import SendspinPairing from "@/views/Settings/SendspinPairing.vue";
 import OutputConfigDialog from "@/components/OutputConfigDialog.vue";
-import DeviceConfigDialog from "@/components/DeviceConfigDialog.vue";
 import { apiErrorText } from "@/utils/apiError";
 
 const { t } = useI18n();
@@ -899,14 +894,6 @@ const scanning = ref(false);
 const showRenameDeviceDialog = ref(false);
 const renameDeviceTarget = ref<any>(null);
 const renameDeviceName = ref("");
-// 阶段 5.7:插件设备级配置弹窗(按 peerId 打开;schema 由后端插件提供)
-const showDeviceConfigDialog = ref(false);
-const deviceConfigPeerId = ref("");
-function openDeviceConfig(peerId: string) {
-  deviceConfigPeerId.value = peerId;
-  showDeviceConfigDialog.value = true;
-}
-
 function onlineCount(g: any): number {
   return (g.members || []).filter((m: any) => m.available).length;
 }

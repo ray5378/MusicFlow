@@ -8,8 +8,9 @@
 //   2. AP2 判据 = 同时有 `_airplay` 记录 **且** `protovers ≥ 1.1`。不认「某个 features 位」:
 //      位定义只能由 230 接收器实测反证,凭记忆写死会在真机上分错级。
 //   3. `_airplay` 记录下线 ⇒ 能力翻回 false,但设备**可用性**仍由 `_raop` 的 up/down 决定。
-//   4. AP1 链路零回归:音乐投放**统一走桥** —— 渲染器插件 `cast()` 不得自建 RAOP 会话
-//      (只保留契约并直接抛错),`castToAirPlayDevice` 仍留在 control 层并由桥调用。
+//   4. AP1 链路零回归:音乐投放**统一走桥** —— 渲染器插件不提供 `cast()`(阶段 A1 已从
+//      `RendererPlugin` 契约删除),更不得自建 RAOP 会话;`castToAirPlayDevice` 仍留在
+//      control 层并由桥调用。
 //
 // 为什么要在 CI 钉死:这类破坏全静默 ——
 //   · 把 `_airplay` 记录当设备写进表 → 多出一批投不了的设备,但没有任何报错;
@@ -137,11 +138,11 @@ check(
   "renderer discover 未上报 supportsAp2",
 );
 check(
-  "**renderer 的 cast 不得自开投屏会话**(音乐投放统一走桥:只保留契约并抛错)",
+  "**renderer 不得自开投屏会话**(cast 契约已删除,音乐投放统一走桥)",
   count(rend, "castToAirPlayDevice(") === 0 &&
     !/castToAirPlay2|ap2Cast|ap2\/cast/.test(rend) &&
-    /throw new Error\(\s*[\w`"'$]*AirPlay 音乐投放已统一走桥/.test(rend),
-  "renderer 仍自建投屏会话(应改为抛错并指向播放器/队列接口)",
+    !/\bcast\s*\(\s*deviceId/.test(rend),
+  "renderer 仍自建投屏会话(应由 control 层/桥负责)",
 );
 check(
   "castToAirPlayDevice 仍在 control 层且由桥调用(AP1 直连能力未丢)",
