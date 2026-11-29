@@ -1,0 +1,93 @@
+// 先加载 access(它会拉起 online → builtins 注册链),避免 builtins 在本测试
+// 直接 import 插件实现时因循环初始化读到未完成的 manifest。
+import "../../src/services/access.js";
+import { describe, it, expect } from "vitest";
+import type { PlayerPageContext, PlayerPageModuleSchema } from "../../src/plugins/types.js";
+import { clientPageManifest, clientPagePlugin } from "../../src/services/plugin/playerPage/client.js";
+import { groupPageManifest, groupPagePlugin } from "../../src/services/plugin/playerPage/group.js";
+import { validatePlayerPageModules, validatePlayerPageRows } from "../../src/services/playerPage/schema.js";
+
+const ctx: PlayerPageContext = {
+  userId: "u1",
+  isAdmin: true,
+  clientId: null,
+  perms: { use: true, manage: true },
+};
+
+describe("内置 playerPage 插件(客户端 / 群组)", () => {
+  it("只声明 playerPage 能力,不参与播放解析", () => {
+    for (const m of [clientPageManifest, groupPageManifest]) {
+      expect(m.type).toBe("playerPage");
+      expect(m.playerPageOnly).toBe(true);
+      expect(m.capabilities).toEqual(["playerPage"]);
+      expect(m.capabilities).not.toContain("renderer");
+    }
+  });
+
+  it("模块 id / order 稳定且 schema 合法", () => {
+    const mods = validatePlayerPageModules([
+      ...clientPagePlugin.modules(ctx),
+      ...groupPagePlugin.modules(ctx),
+    ]);
+    expect(mods.map((m) => m.id)).toEqual(["local", "group"]);
+    expect(mods.find((m) => m.id === "local")!.order).toBe(10);
+    expect(mods.find((m) => m.id === "group")).toMatchObject({ layout: "card", supportsScan: false });
+  });
+
+  it("群组模块动作在无 use 权限时不下发", () => {
+    const [group] = groupPagePlugin.modules({ ...ctx, perms: { use: false, manage: false } });
+    expect(group.moduleActions).toEqual([]);
+  });
+
+  it("群组成员候选 key 认领 group-members 前缀", async () => {
+    expect(Array.isArray(await groupPagePlugin.options!("group-members", ctx))).toBe(true);
+    expect(await groupPagePlugin.options!("unknown-key", ctx)).toBeUndefined();
+  });
+});
+
+describe("playerPage schema 校验", () => {
+  const ok = (patch: Partial<PlayerPageModuleSchema> = {}): PlayerPageModuleSchema => ({
+    id: "x", titleKey: "a", emptyKey: "b", icon: "Box", order: 1,
+    supportsScan: false, layout: "list", moduleActions: [], ...patch,
+  });
+
+  it("模块 id 重复直接抛错", () => {
+    expect(() => validatePlayerPageModules([ok({ id: "same" }), ok({ id: "same" })])).toThrow(/duplicate module id/);
+  });
+
+  it("动作 key 重复直接抛错", () => {
+    const action = { key: "k", labelKey: "l", icon: "Box", request: { method: "POST" as const, url: "/v1/x" } };
+    expect(() => validatePlayerPageModules([ok({ moduleActions: [action, action] })])).toThrow(/duplicate action key/);
+  });
+
+  it("拒绝协议相对与绝对 url", () => {
+    for (const url of ["//evil.example/x", "https://evil.example/x", "v1/x"]) {
+      expect(() => validatePlayerPageModules([ok({
+        moduleActions: [{ key: "k", labelKey: "l", icon: "Box", request: { method: "POST", url } }],
+      })])).toThrow();
+    }
+  });
+
+  it("未知字段类型与未知组件直接抛错", () => {
+    expect(() => validatePlayerPageModules([ok({
+      moduleActions: [{
+        key: "k", labelKey: "l", icon: "Box",
+        dialog: { titleKey: "t", fields: [{ key: "f", labelKey: "fl", type: "rich" as any }] },
+        request: { method: "POST", url: "/v1/x" },
+      }],
+    })])).toThrow(/unknown field type/);
+
+    expect(() => validatePlayerPageModules([ok({
+      moduleActions: [{ key: "k", labelKey: "l", icon: "Box", component: "iframe" as any }],
+    })])).toThrow(/unknown component/);
+  });
+
+  it("行校验:键重复 / 缺 available 抛错", () => {
+    const row = {
+      key: "r1", title: "t", icon: "Speaker", available: true, tags: [], actions: [],
+    };
+    expect(validatePlayerPageRows("m", [row])).toHaveLength(1);
+    expect(() => validatePlayerPageRows("m", [row, { ...row }])).toThrow(/duplicate row key/);
+    expect(() => validatePlayerPageRows("m", [{ ...row, available: undefined as any }])).toThrow(/available/);
+  });
+});

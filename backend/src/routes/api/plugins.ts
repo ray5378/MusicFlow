@@ -43,6 +43,7 @@ import {
   uuidv4,
 } from "./shared.js";
 import { isQrActionMethod, withImageDataUrl } from "../../plugins/qrAction.js";
+import { BUILTIN_PLAYER_PAGE_IDS } from "../../plugins/builtins.js";
 import { clearPluginNotices } from "../../plugins/notices.js";
 import { createLogger } from "../../utils/logger.js";
 
@@ -147,7 +148,9 @@ app.put("/v1/plugins/:id/toggle", adminMiddleware, (c) => {
   // 服务启动只由 index.ts 启动门控掌握;core 行为插件(同曲多源组/播放优选)的
   // 状态开关不受影响,仍可整体停用。
   const builtinRenderer = BUILTIN_RENDERER_IDS.has(p.id) || BUILTIN_RENDERER_IDS.has(p.name);
-  const nextEnabled = builtinRenderer ? 1 : (p.enabled ? 0 : 1);
+  // 内置 playerPage 插件(客户端/群组)同样只读强制启用:幂等置 1。
+  const forcedOn = builtinRenderer || BUILTIN_PLAYER_PAGE_IDS.has(p.id) || BUILTIN_PLAYER_PAGE_IDS.has(p.name);
+  const nextEnabled = forcedOn ? 1 : (p.enabled ? 0 : 1);
   db.update(plugins).set({ enabled: nextEnabled }).where(eq(plugins.id, p.id)).run();
   return c.json({ success: true });
 });

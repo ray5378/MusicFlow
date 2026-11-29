@@ -112,10 +112,11 @@ defineProps<{
   goMarket: () => void;
 }>();
 
-/** 内置渲染器已被后端强制启用(toggle 幂等置 1),不再展示可操作开关。 */
+/** 内置渲染器 / playerPage 插件已被后端强制启用(toggle 幂等置 1),不再展示可操作开关。 */
 function isForcedOn(row: any): boolean {
   if (!row?.builtin) return false;
-  return parseManifest(row).type === "renderer";
+  const type = parseManifest(row).type;
+  return type === "renderer" || type === "playerPage";
 }
 </script>
 

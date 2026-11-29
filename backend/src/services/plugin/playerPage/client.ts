@@ -9,9 +9,10 @@ import type {
   PlayerPagePlugin,
   PlayerPageRow,
 } from "../../../plugins/types.js";
-import { getPeerManager } from "../../peer.js";
-import { decoratePeersForClient } from "../../access.js";
-import { getPeerNameOverride } from "../../playerPrefs.js";
+
+// 运行期依赖一律动态 import:插件实现被 builtins.ts 静态引用,若在此静态 import
+// access/peer/playerPrefs,会形成 builtins → 插件 → access → online → builtins 的
+// 循环初始化,拿到未完成的 manifest。动态 import 让注册阶段保持纯净。
 
 export const CLIENT_PAGE_PLUGIN_ID = "client-page";
 
@@ -58,7 +59,12 @@ export const clientPagePlugin: PlayerPagePlugin = {
     }];
   },
 
-  rows(_moduleId: string, ctx: PlayerPageContext): PlayerPageRow[] {
+  async rows(_moduleId: string, ctx: PlayerPageContext): Promise<PlayerPageRow[]> {
+    const [{ getPeerManager }, { decoratePeersForClient }, { getPeerNameOverride }] = await Promise.all([
+      import("../../peer.js"),
+      import("../../access.js"),
+      import("../../playerPrefs.js"),
+    ]);
     const peers = decoratePeersForClient(
       getPeerManager().listWithQueues(),
       ctx.userId,

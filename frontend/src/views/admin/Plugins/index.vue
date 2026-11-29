@@ -766,6 +766,7 @@ const TYPE_LABELS: Record<string, string> = {
   renderer: t('admin.plugins.type.renderer'),
   scrobbler: t('admin.plugins.type.scrobbler'),
   core: t('admin.plugins.type.core'),
+  playerPage: t('admin.plugins.type.playerPage'),
 };
 const TYPE_COLORS: Record<string, string> = {
   source: "primary",
@@ -777,6 +778,7 @@ const TYPE_COLORS: Record<string, string> = {
   renderer: "info",
   scrobbler: "info",
   core: "warning",
+  playerPage: "info",
 };
 const CAP_LABELS: Record<string, string> = {
   search: t('admin.plugins.cap.search'),
@@ -810,6 +812,7 @@ const CAP_LABELS: Record<string, string> = {
   importGate: t('admin.plugins.cap.importGate'),
   streamFallback: t('admin.plugins.cap.streamFallback'),
   preProbe: t('admin.plugins.cap.preProbe'),
+  playerPage: t('admin.plugins.cap.playerPage'),
 };
 const PERM_LABELS: Record<string, string> = {
   log: t('admin.plugins.perm.log'),
@@ -859,6 +862,7 @@ const CAP_DOCS: Record<string, string> = {
   importGate: t('admin.plugins.capDoc.importGate'),
   streamFallback: t('admin.plugins.capDoc.streamFallback'),
   preProbe: t('admin.plugins.capDoc.preProbe'),
+  playerPage: t('admin.plugins.capDoc.playerPage'),
 };
 
 // 极简 markdown 渲染（文档为受控内容,先转义再套标签,防 XSS）

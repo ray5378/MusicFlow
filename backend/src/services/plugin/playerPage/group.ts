@@ -9,10 +9,9 @@ import type {
   PlayerPagePlugin,
   PlayerPageRow,
 } from "../../../plugins/types.js";
-import { getGroupManager } from "../../group/index.js";
-import { getMemberDelays, GROUP_DELAY_MAX_MS, GROUP_DELAY_MIN_MS, GROUP_DELAY_STEP_MS } from "../../group/delayCalib.js";
-import { listAirPlayDevices } from "../../airplay/control.js";
-import { getSendspinFront } from "../../sendspin/index.js";
+
+// 同 client.ts:运行期依赖动态 import,避免 builtins → 插件 → access → online → builtins
+// 的循环初始化在注册阶段读到未完成的 manifest。
 
 export const GROUP_PAGE_PLUGIN_ID = "group-page";
 
@@ -28,7 +27,11 @@ export const groupPageManifest: PluginManifest = {
   playerPageOnly: true,
 };
 
-function memberCandidates(): { label: string; value: string }[] {
+async function memberCandidates(): Promise<{ label: string; value: string }[]> {
+  const [{ listAirPlayDevices }, { getSendspinFront }] = await Promise.all([
+    import("../../airplay/control.js"),
+    import("../../sendspin/index.js"),
+  ]);
   const out: { label: string; value: string }[] = [];
   for (const d of listAirPlayDevices()) {
     if (d.disabled || !d.selectable) continue;
@@ -74,12 +77,14 @@ export const groupPagePlugin: PlayerPagePlugin = {
     }];
   },
 
-  options(key: string) {
+  async options(key: string) {
     if (key === "group-members" || key.startsWith("group-members:")) return memberCandidates();
     return undefined;
   },
 
-  rows(_moduleId: string, ctx: PlayerPageContext): PlayerPageRow[] {
+  async rows(_moduleId: string, ctx: PlayerPageContext): Promise<PlayerPageRow[]> {
+    const [{ getGroupManager }, { getMemberDelays, GROUP_DELAY_MAX_MS, GROUP_DELAY_MIN_MS, GROUP_DELAY_STEP_MS }] =
+      await Promise.all([import("../../group/index.js"), import("../../group/delayCalib.js")]);
     const gm = getGroupManager();
     const groups = ctx.isAdmin ? gm.listWithMembers() : gm.listWithMembersForOwner(ctx.userId);
     return groups.map((g) => {

@@ -56,6 +56,9 @@ import { importGateManifest, importGatePlugin } from "../services/plugin/core/im
 import { streamFallbackManifest, streamFallbackPlugin } from "../services/plugin/core/streamFallbackPlugin.js";
 import { searchFallbackManifest, searchFallbackPlugin } from "../services/plugin/core/searchFallbackPlugin.js";
 import { preProbeManifest, preProbePlugin } from "../services/plugin/core/preProbe.js";
+// ---- playerPage(播放器页模块:客户端 / 群组,只读强制启用,不参与播放解析) ----
+import { clientPageManifest, clientPagePlugin } from "../services/plugin/playerPage/client.js";
+import { groupPageManifest, groupPagePlugin } from "../services/plugin/playerPage/group.js";
 
 export interface BuiltinPlugin {
   manifest: PluginManifest;
@@ -108,6 +111,16 @@ export const BUILTIN_ARTIST_PLUGINS: BuiltinPlugin[] = [
   { manifest: artistInfoManifest, impl: artistInfoPlugin },
 ];
 
+// ---- playerPage:播放器页模块提供者(显式内置,只读强制启用,§20.6.2) ----
+export const BUILTIN_PLAYER_PAGE_PLUGINS: BuiltinPlugin[] = [
+  { manifest: clientPageManifest, impl: clientPagePlugin },
+  { manifest: groupPageManifest, impl: groupPagePlugin },
+];
+
+/** 内置 playerPage 插件 id 集合:toggle 幂等置 1、不可删除、不参与播放解析。
+ *  用字面量而非 manifest 派生,避免 builtins ↔ 插件实现的循环初始化顺序问题。 */
+export const BUILTIN_PLAYER_PAGE_IDS = new Set(["client-page", "group-page"]);
+
 // ---- core (服务端内置行为插件:多源组 / 播放优选,端侧零改动,可随时开关) ----
 export const BUILTIN_CORE_PLUGINS: BuiltinPlugin[] = [
   { manifest: songGroupManifest, impl: songGroupPlugin },
@@ -133,6 +146,7 @@ export const BUILTIN_PLUGINS: BuiltinPlugin[] = [
   ...BUILTIN_METADATA_PLUGINS,
   ...BUILTIN_RENDERER_PLUGINS,
   ...BUILTIN_ARTIST_PLUGINS,
+  ...BUILTIN_PLAYER_PAGE_PLUGINS,
   ...BUILTIN_CORE_PLUGINS,
 ];
 
@@ -186,6 +200,10 @@ export function seedPluginRows(): number {
     if (existing.has(manifest.id)) {
       if (builtinIds.has(manifest.id)) {
         const row = db.select().from(plugins).where(eq(plugins.name, manifest.id)).get() as any;
+        // 内置 playerPage 插件(客户端/群组)只读强制启用:升级时即使历史行被关过也拉回 1。
+        if (row && manifest.type === "playerPage" && !row.enabled) {
+          db.update(plugins).set({ enabled: 1, updatedAt: now }).where(eq(plugins.name, manifest.id)).run();
+        }
         if (row && row.manifest !== JSON.stringify(manifest)) {
           db.update(plugins)
             .set({ manifest: JSON.stringify(manifest), version: manifest.version, updatedAt: now })

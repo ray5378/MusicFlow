@@ -1614,7 +1614,8 @@
         "artistInfo": "Fetches artist metadata and covers for the library",
         "importGate": "Online imports/matches must hit title + artist + album + duration before being saved",
         "streamFallback": "Re-links to an alternative source on another platform when the original URL fails",
-        "preProbe": "Scans ahead for playable sources so track switches never wait (pauses and reports on a queue-wide outage)"
+        "preProbe": "Scans ahead for playable sources so track switches never wait (pauses and reports on a queue-wide outage)",
+        "playerPage": "Declares player-page modules (clients / groups) without participating in playback resolution"
       },
       "group": {
         "schedule": "Schedule",
@@ -1635,7 +1636,8 @@
         "metadata": "Tag Provider",
         "renderer": "Cast",
         "scrobbler": "Scrobble",
-        "core": "Core"
+        "core": "Core",
+        "playerPage": "Player page"
       },
       "typeHint": {
         "source": "Enter the online source URL; then search & import as online songs.",
@@ -1646,7 +1648,8 @@
         "cover": "Acts as a cover provider under capability-priority scheduling; the first available wins.",
         "renderer": "Provides DLNA / casting; pick a device from the player.",
         "scrobbler": "Reports playback/scrobble events to external services (e.g. Last.fm).",
-        "core": "Server-side built-in behavior plugin, enabled by default. The list toggle is the master switch; sub-switches live in the Config dialog."
+        "core": "Server-side built-in behavior plugin, enabled by default. The list toggle is the master switch; sub-switches live in the Config dialog.",
+        "playerPage": "Built-in player-page module provider (clients / groups), forced on and read-only; not part of playback resolution."
       },
       "cap": {
         "search": "Online Search",
@@ -1679,7 +1682,8 @@
         "artistInfo": "Artist Info",
         "importGate": "Import Match Gate",
         "streamFallback": "Stream Fallback",
-        "preProbe": "Pre-probe"
+        "preProbe": "Pre-probe",
+        "playerPage": "Player page modules"
       },
       "perm": {
         "log": "Logs",
