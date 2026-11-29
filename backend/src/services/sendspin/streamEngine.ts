@@ -1448,6 +1448,11 @@ export class GroupPump {
      *  首帧锚点 = 墙钟 + send_ahead(MA `_resolve_channel_play_start` 的
      *  auto 模式:channel_timing 初始化为 now + min_send_ahead)。 */
     let cursorUs = 0n;
+    // [只读取证 2026-11-30] 本曲时间线推进 vs 编码器实际产出样本,
+    // 用于定位换曲交接点 42-83ms 偏移来源(时间线超前/末块补齐/首块 priming)。
+    let dbgProducedSamples = 0;
+    let dbgFedSamples = 0;
+    let dbgBaseUs = 0n;
     /** 连续零产出的累计时长(微秒),用于区分「编码器正常攒样」与「编码器失效」。 */
     let starvationUs = 0;
     this.group.timelineBaseUs = 0n; // 起播重置:锚点在首块时按当时墙钟确立
@@ -1863,12 +1868,15 @@ export class GroupPump {
         //   闸门只拦加速请求，拦不住基础节奏 —— 时间量反压必须落在提交点本身。
         //   放在锚点块之后：等待不影响首帧锚点语义（锚点用的墙钟在等待前取好，
         //   ts 按绝对时间线排程，晚推不晚播）；等待期间 pause/seek/stop 均有守卫。
+        if (dbgBaseUs === 0n) dbgBaseUs = cursorUs;
         await this.waitUntilContentHeadroom(myEpoch);
         let produced = 0;
         try {
           // pushFrame 返回本批产出包所覆盖的**总样本数**(编码器实测,见 EncodedChunk)。
           // 用 Number() 归一:最小 stub group(测试)可能返回 undefined。
           produced = Number(await this.group.pushFrame(tsUs, seg)) || 0;
+          dbgProducedSamples += produced;
+          dbgFedSamples += Math.floor(seg.length / CHANNELS);
         } catch (e) {
           // ⚠️ 别静默吞:pushFrame 抛错(编码器/连接)时此前完全无日志,表现为
           // 「decode 完成后推流戛然而止、服务端看起来一切正常但设备无声」(2026-09-17 真机)。
@@ -2135,8 +2143,39 @@ export class GroupPump {
         // 乐观窗口/自然结束的时序判定,导致切歌变重播(见 queueModes 回归)。
         if (this.durationMs > 0 && this.playCursorMs >= this.durationMs) { contentEnded = true; break; }
       }
-      logSafe(this.server, "info", `sendspin pushLoop 退出: contentEnded=${contentEnded} endReason=${endReason} running=${this.running} epochSame=${this.epoch === myEpoch} song=${this.songId}`);
+      logSafe(this.server, "info", `sendspin pushLoop 退出: contentEnded=${contentEnded} endReason=${endReason} running=${this.running} epochSame=${this.epoch === myEpoch} song=${this.songId} dbgBaseUs=${dbgBaseUs} dbgProducedSamples=${dbgProducedSamples} dbgProducedMs=${Math.round((dbgProducedSamples / SAMPLE_RATE) * 1000)} dbgTimelineMs=${Math.round((Number(cursorUs) - Number(dbgBaseUs)) / 1000)} dbgDeltaMs=${Math.round((Number(cursorUs) - Number(dbgBaseUs)) / 1000 - (dbgProducedSamples / SAMPLE_RATE) * 1000)} dbgDurMs=${this.durationMs}`);
       if (this.epoch === myEpoch) {
+        // [2026-11-30 v3 · MA 口径] 收尾 flush:把块编码器里**尚未吐出的末块**真正交付。
+        //
+        // 旧实现只推进时间线、不交付尾块 ⇒ 设备在换曲交接点固定落后「残块样本数」
+        // 的时长(240 实测 42~83ms,与残块样本数逐一吻合)。上一版两个修法都错:
+        //   ① pump 里直接 pushFrame 喂零:零被 libFLAC 攒进**下一块**,末块仍未交付
+        //      ⇒ 退化成固定 85.2ms(整块);
+        //   ② 直接 c.sendAudio():绕过组内 per-group 时间戳基线 ⇒ 时间线被顶前,
+        //      实测 199.9ms + 56ms 双跳。
+        // 本版按 MA:走 `flushTail`(与 pushFrame **同一条**组基线/累计/ring/桥记账),
+        // 时间线按**实测尾样本**推进 ⇒ 下一曲锚点落在尾块结束处。
+        if (contentEnded && endReason !== "encoder-dead" && typeof this.group.flushTail === "function") {
+          try {
+            const tailSamples = Number(await this.group.flushTail(cursorUs)) || 0;
+            if (tailSamples > 0) {
+              cursorUs += BigInt(Math.round((tailSamples / SAMPLE_RATE) * 1_000_000));
+              this.group.timelineBaseUs = cursorUs;
+              this.group.timelineTailUs = cursorUs;
+              dbgProducedSamples += tailSamples;
+            }
+            logSafe(
+              this.server,
+              "info",
+              `sendspin tail-flush song=${this.songId} tailSamples=${tailSamples} ` +
+                `tailMs=${Math.round((tailSamples / SAMPLE_RATE) * 1000)} fed=${dbgFedSamples} ` +
+                `endReason=${endReason} cursor=${cursorUs}`,
+            );
+          } catch (e) {
+            // 末块失败不得影响收尾/切歌(宁可丢 <85ms,也不能让队列卡住)。
+            logSafe(this.server, "warn", `sendspin tail-flush 失败(已忽略) song=${this.songId}: ${(e as Error)?.message || e}`);
+          }
+        }
         // ==================== 提前 EOF 判据（2026-10-27 240 生产事故） ====================
         //
         // 事故：插件源（web/汽水音乐）声明 276s，实际只吐出 ~30s 的音频就 EOF。流式窗口

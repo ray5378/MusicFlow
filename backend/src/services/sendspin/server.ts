@@ -2892,8 +2892,32 @@ export class SendspinGroup {
   }
 
   async pushFrame(tsUs: bigint, pcm: Float32Array): Promise<number> {
+    return this.deliverChunks(tsUs, pcm);
+  }
+
+  /** [2026-11-30 v3 · MA 口径] 收尾:把块编码器内部**尚未吐出的末块**取出并交付。
+   *
+   *  背景:FLAC 块编码器要攒满一块(4096 样本 ≈85.33ms)才吐帧,曲末最后一块
+   *  (< 一块)一直留在编码器里 —— 旧实现换曲时直接丢掉,设备于是固定落后
+   *  「残块样本数」的时长(240 实测 42~83ms,Lost sync 偏移与之逐一吻合)。
+   *
+   *  这里让每组编码器 `flush()`(libFLAC finish 会把不足一块的尾样本按**真实样本数**
+   *  写成合法末帧,时间线以 `frameSamples` 为准 —— 不补零,避免在换曲点白插 ≤85ms
+   *  静音),并走与 `pushFrame` **完全相同**的 per-group 基线 / `deliveredByGroup` /
+   *  `deliveredPeak` / ring / 桥投递 / 成员下发路径。绝不能让调用方直接 `sendAudio`:
+   *  绕过组内基线会把时间线顶前(上一版实测 199.9ms + 56ms 双跳)。
+   *
+   *  返回:本组末块实际交付样本数(上包络增量,通常 = 残块样本数)。
+   *  调用方(pushLoop)据此推进 `cursorUs`,使下一曲锚点落在尾块**结束**处。 */
+  async flushTail(tsUs: bigint): Promise<number> {
+    return this.deliverChunks(tsUs, null);
+  }
+
+  /** pushFrame / flushTail 的共同实现:`pcm === null` 表示 flush 模式(编码器吐末块)。 */
+  private async deliverChunks(tsUs: bigint, pcm: Float32Array | null): Promise<number> {
     // [C 2026-11-03] 真内容到达 = 空窗结束(下一首首帧已由 streamEngine 锚在静音尾之后)。
-    this.endBridgeAutoTrackGap("content");
+    // flush 模式不是「新内容到达」,不触发该语义(否则会在 EOF 时误关空窗跟踪)。
+    if (pcm) this.endBridgeAutoTrackGap("content");
     // ---- 分组:同 (codec, gain) 的成员共享一次编码 ----
     const groups = new Map<
       string,
@@ -2940,7 +2964,9 @@ export class SendspinGroup {
       const enc = this.encoderForGroup(g.codec, g.gain);
       let chunks: EncodedChunk[];
       try {
-        chunks = await enc.encode(this.scalePcm(pcm, g.gain));
+        // flush 模式:pcm === null ⇒ 取编码器内残留末块(libFLAC finish 写出真实尾帧;
+        // opus flush 补零成整帧;pcm 无残留返回空)。正常喂料仍走 encode。
+        chunks = pcm ? await enc.encode(this.scalePcm(pcm, g.gain)) : await enc.flush();
       } catch (e) {
         // 编码阶段异常带上下文再抛,便于上游区分「编码器坏了」与「连接断了」。
         throw new Error(
