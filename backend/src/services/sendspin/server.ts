@@ -144,6 +144,12 @@ const BRIDGE_CONTINUITY_OFFSET_MAX_US = 1_000_000;
  *  解码整队歌」的内存/CPU 双泄漏)。 */
 const BRIDGE_LONELY_KEEP_MS = 120_000;
 
+/** [P0-C] 连续性接续状态的最长保鲜期(ms):桥投递游标超过该时长没有前进 ⇒
+ *  视为真的断粮,`continuityHandoffLive()` 失效、组状态回到 BUFFERING。
+ *  必须大于 `BRIDGE_PUSH_TICK_MS`(250ms)并留出解码启动空窗(实测 1~2s),
+ *  但明显小于「旧曲尾巴播完」的 30s 前瞻 —— 那段期间游标一直在前进。 */
+const CONTINUITY_HANDOFF_STALE_MS = 3_000;
+
 /** 桥窗口诊断日志(bridge-window)节流间隔(µs)= 2s,与 bridgeSession 的 ev:"tick"
  *  同频,便于两侧对数。只影响日志行数,**不参与任何判据、不影响投递**。 */
 const BRIDGE_WINDOW_DIAG_THROTTLE_US = 2_000_000n;
@@ -347,6 +353,19 @@ export class SendspinServer {
   }
   /** 进行中的拨号 url → 任务(同目标单飞,见 dialPlayer)。 */
   private readonly pendingDials = new Map<string, Promise<SendspinConnection>>();
+  /** 该目标是否已有一发拨号在途(单飞闸;供 armDialTarget / mDNS 周期重查共用)。
+   *  与 `pendingDials` 同源 —— 目标匹配按 host + port,不要求 URL 字符串完全一致。 */
+  isDialing(host: string, port: number): boolean {
+    if (!host) return false;
+    for (const key of this.pendingDials.keys()) {
+      const url = key.slice("dial:".length);
+      try {
+        const u = new URL(url);
+        if (u.hostname === host && (u.port ? parseInt(u.port, 10) : 80) === port) return true;
+      } catch { /* 非法 URL 不参与匹配 */ }
+    }
+    return false;
+  }
   pairingPsk: Uint8Array;
   serverName: string;
   /** 运行时可热更新(插件配置页开关,见 PUT /v1/plugins/:id)。 */
@@ -496,7 +515,6 @@ export class SendspinServer {
         reject(e instanceof Error ? e : new Error("dial failed"));
       });
     });
-    const before = new Set(this.clients.keys());
     const conn = new SendspinConnection(this, ws);
     // 记住拨号来源:掉线重拨与忘记目标时定位用。
     try {
@@ -510,9 +528,10 @@ export class SendspinServer {
     this.log("info", `dialed ${url},等激活`);
     const t0 = Date.now();
     for (;;) {
-      for (const [id, c] of this.clients) {
-        if (!before.has(id) && c === conn) return c;
-      }
+      // ⚠️ 必须按 clientId 判「本 conn 已激活」,不能用「clients 出现了新 key」:
+      // 旧连接尚未从 clients 摘除时,同 clientId 的新 conn 只是**替换**旧值,key 不是新的
+      // ⇒ 旧写法会误判失败并触发下一拍重拨(240 真机 2.5s 连拨风暴的直接一环)。
+      if (conn.clientId && this.clients.get(conn.clientId) === conn) return conn;
       // 连接已死直接报错,不傻等超时。
       if (ws.readyState === WebSocket.CLOSED || ws.readyState === WebSocket.CLOSING) {
         throw new Error("连接在激活前断开(对方可能拒绝了握手)");
@@ -545,7 +564,12 @@ export class SendspinServer {
   }
 
   onConnectionClosed(conn: SendspinConnection): void {
-    if (conn.clientId) this.clients.delete(conn.clientId);
+    // [P0-A 代际] 只允许「当前在册的同 clientId 连接」被摘除。旧连接晚到的 close
+    // 回调若无条件 delete,会把**刚激活的新 conn** 从 clients 里抹掉 ⇒ isConnectedTo
+    // 变 false ⇒ 重拨状态机继续每 2s 拨一发,形成 240 真机上的 15 连拨风暴。
+    if (conn.clientId && this.clients.get(conn.clientId) === conn) {
+      this.clients.delete(conn.clientId);
+    }
     if (conn.group) {
       const g = conn.group;
       conn.group = null;
@@ -823,6 +847,31 @@ export class SendspinGroup {
   /** 可听进度是否已越过上报下界:未越过(静默预填充/seek 重建中)时 pollCore 报 buffering,
    *  客户端据 playbackState!=PLAYING 停止本地插值,修复「切歌进度前进~2s 又跳回 0」循环。 */
   audibleStarted = false;
+  /** [P0-C 2026-11-29] 连续性接续中:自动换歌时新曲锚在旧曲环尾、旧曲仍在可听,
+   *  但新曲自身尚未越过 `audibleStarted` 下界(泵侧按 30s 前瞻,`positionMs` 要等
+   *  旧曲尾巴播完才 > 0)。此刻音频是连续的,不能按「可听前」报 BUFFERING ——
+   *  否则 UI/HA 在换曲窗口里卡 ~35s(240 真机 08:04/08:15 两次实测)。
+   *
+   *  置位条件:接续成立 + 仍有桥在消费(bridges>0)。仅在 `noteBridgeDeliveryProgress`
+   *  观测到投递游标前进时刷新时间戳;超过 `CONTINUITY_HANDOFF_STALE_MS` 未前进
+   *  ⇒ 视为真的断粮,`continuityHandoffLive()` 返回 false,状态回到 BUFFERING。
+   *  清除:audibleStarted 变 true / 非接续起播 / stop / seek。 */
+  continuityHandoff = false;
+  /** [P0-C] 接续期间最近一次观测到「桥投递游标前进」的墙钟毫秒。 */
+  continuityProgressAtMs = 0;
+  /** [P0-C] 接续状态是否仍然有效(投递真的在前进,不是只剩一个陈旧标记)。 */
+  continuityHandoffLive(nowMs = Date.now()): boolean {
+    return (
+      this.continuityHandoff &&
+      this.hasBridges() &&
+      this.continuityProgressAtMs > 0 &&
+      nowMs - this.continuityProgressAtMs <= CONTINUITY_HANDOFF_STALE_MS
+    );
+  }
+  /** [P0-C] 桥投递游标前进时调用(见 bridgeBroadcastTick)。 */
+  noteBridgeDeliveryProgress(nowMs = Date.now()): void {
+    if (this.continuityHandoff) this.continuityProgressAtMs = nowMs;
+  }
   timelineBaseUs = 0n;
   /** 当前播曲(由 ProtocolPlayer.playMedia 写入,供 pollState/自动切歌判定)。 */
   current: { songId: string; title?: string; artist?: string; album?: string; coverArt?: string; mime?: string; durationMs: number } | null = null;
@@ -897,6 +946,9 @@ export class SendspinGroup {
   readonly bridges = new Map<string, SendspinBridgeHandle>();
   private readonly bcCursor = new Map<string, bigint>();
   private readonly bcEpoch = new Map<string, number>();
+  /** [P0-C] 上一拍的桥投递游标快照:用于判断「投递游标是否在前进」。
+   *  只喂 continuityHandoff 保鲜,**不参与任何投递判据**。 */
+  private readonly bcCursorPrev = new Map<string, bigint>();
   private isolationOn(): boolean {
     return playerIsolationEnabled();
   }
@@ -1435,6 +1487,18 @@ export class SendspinGroup {
    * 对标 MA（每播放器独立 stdin ring + PushStream 按成员水位调度）：共享的只有
    * 内容字节，游标/背压/丢弃全部 per-device —— 与 MA 语义一致。
    */
+  /** [P0-C] 记录桥投递游标是否在前进(供 continuityHandoff 保鲜)。
+   *  只读取 bcCursor、只写诊断时间戳,不改变任何投递行为。 */
+  private noteBridgeCursorProgress(): void {
+    let advanced = false;
+    for (const [id, c] of this.bcCursor) {
+      const prev = this.bcCursorPrev.get(id);
+      if (prev !== undefined && c > prev) advanced = true;
+      this.bcCursorPrev.set(id, c);
+    }
+    if (advanced) this.noteBridgeDeliveryProgress();
+  }
+
   private bridgeBroadcastTick(now: bigint): void {
     const key = this.encoderKey("pcm", 100);
     const ring = this.recentByGroup.get(key);
@@ -2135,9 +2199,12 @@ export class SendspinGroup {
       this.stopBridgePushTimer();
       this.bcCursor.clear();
       this.bcEpoch.clear();
+      this.bcCursorPrev.clear();
+      this.continuityHandoff = false;
       return;
     }
     const now = nowUs();
+    this.noteBridgeCursorProgress();
     // 控制段（两种模式共用，不能跳过）：
     //   [C 2026-11-03] 自动换歌空窗期先把静音尾追到「下沿 + 1 tick」再投递。
     //   放在 per-bridge 循环之前 —— ring 是组共享的,只需补一次。
@@ -2200,6 +2267,7 @@ export class SendspinGroup {
     // deviceId 键控,删组键是永久 no-op;重连重置语义本就要求清**该设备**游标
     // （冻结游标残留会污染 minCursorOf/pumpHeadroomUs 的 min）。
     this.bcCursor.delete(deviceId);
+    this.bcCursorPrev.delete(deviceId);
     this.server.log("info", `bridge-reset-delivery device=${deviceId} ⇒ 清水位 + 登记 bulk 预灌`);
     this.ensureBridgePushTimer();
   }
@@ -2221,6 +2289,7 @@ export class SendspinGroup {
     this.bridgeSelfhealAtMs.delete(deviceId);
     this.bridgePushDiagAt.delete(deviceId);
     this.bcCursor.delete(deviceId); // 摘桥必须同步摘游标（见上方注释,饿死链根因）
+    this.bcCursorPrev.delete(deviceId);
     if (this.bridges.size === 0) this.stopBridgePushTimer();
   }
 
@@ -2232,6 +2301,8 @@ export class SendspinGroup {
     this.bridgeBulkInFlight.clear();
     this.bridgeDiagLogAt.clear();
     this.bridgePushDiagAt.clear();
+    this.bcCursorPrev.clear();
+    this.continuityHandoff = false;
     this.stopBridgePushTimer();
   }
 
@@ -3335,6 +3406,10 @@ export class SendspinConnection {
   lastSampleAt = 0;
   /** 连接建立时刻(建连宽限与预填充硬回退的基准)。 */
   connectedAt: number = 0;
+  /** 激活(server/activate 发出)时刻。用于区分「刚连上」的连接:迁组时不要向它
+   *  立刻发 stream/end + stopped(固件会把「刚连上就 stopped」当成被拒绝而自断 WS,
+   *  240 真机 2.5s 连拨风暴的自我竞争来源)。0 = 尚未激活。 */
+  activatedAt: number = 0;
   /** 已执行到的恢复等级(0 = 仅 WARN,1 = stream/end 探针,2 = 远程重启)。 */
   sinkRecoveryLevel = 0;
   /** 上次任何一级恢复动作的时刻(SINK_RECOVERY_COOLDOWN_MS 冷却)。 */
@@ -3534,6 +3609,7 @@ export class SendspinConnection {
       if (this.roles.length === 0 && supported.length > 0) this.roles = negotiateRoles(supported);
       this.sendJson("server/activate", { activities: ["playback"], active_roles: this.roles });
       this.sendGroupUpdate();
+      this.activatedAt = Date.now();
       this.server.onConnectionActivated(this);
     }
   }
@@ -3653,6 +3729,7 @@ export class SendspinConnection {
     // Noise 路径在 onClientHello 发,这里补齐,同语义。
     this.sendJson("server/activate", { activities: ["playback"], active_roles: this.roles });
     this.sendGroupUpdate();
+    this.activatedAt = Date.now();
     this.server.onConnectionActivated(this);
   }
 
@@ -4200,6 +4277,7 @@ export class SendspinConnection {
     // spec MUST:首次 activate 后立即下发 group/update(真实客户端如 sendspin-cpp
     // 在收到它之前不认 server;此前从没发过,ESPHome 真机 ~30s 后 goodbye 离开)。
     this.sendGroupUpdate();
+    this.activatedAt = Date.now();
     this.server.onConnectionActivated(this);
   }
 

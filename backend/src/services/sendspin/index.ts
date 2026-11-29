@@ -299,6 +299,9 @@ export async function startSendspinInProcess(port?: number, hooks?: SendspinBoot
     preferredCodec: pluginCfg.preferredCodec,
     sinkAutoRestart: pluginCfg.sinkAutoRestart,
     onActivated: (conn) => {
+      // [P0-A] 设备已激活(无论入站还是我们拨出)⇒ 取消指向它的重拨窗口,
+      //   并推进代际让在途 dial 的旧回调失效 —— 这是「激活即重拨」自我竞争的闸门。
+      cancelRetryForConnection(conn);
       if (hooks?.onActivated) {
         hooks.onActivated(conn);
         return;
@@ -1061,7 +1064,32 @@ interface RetryState {
 const retryStates = new Map<string, RetryState>();
 /** 已有一发拨号在飞的 "host:port"(避免 1s tick 叠发)。 */
 const retryInFlight = new Set<string>();
+/** [P0-A 代际] "host:port" → 拨号代际。激活 / 取消 / 遗忘都会 +1;
+ *  在途 dial 的 then/catch 必须校验代际,旧回调不得再改 retryStates 或触发重拨。 */
+const dialEpochs = new Map<string, number>();
 let cleanerRegistered = false;
+
+function bumpDialEpoch(key: string): number {
+  const next = (dialEpochs.get(key) ?? 0) + 1;
+  dialEpochs.set(key, next);
+  return next;
+}
+
+/** [P0-A] 设备（入站或拨出）一旦激活，取消指向它的所有外拨/退避，并推进代际:
+ *  在途 dial 的晚到回调只会看到旧 epoch 而空转，不会再「激活即重拨」。 */
+function cancelRetryForConnection(conn: any): void {
+  const host = String(conn?.dialHost || conn?.remoteHost || "");
+  if (!host) return;
+  const keys = new Set<string>([...retryStates.keys(), ...retryInFlight]);
+  if (conn?.dialPort) keys.add(`${host}:${conn.dialPort}`);
+  for (const key of keys) {
+    const sep = key.lastIndexOf(":");
+    if (sep <= 0 || key.slice(0, sep) !== host) continue;
+    const p = Number(key.slice(sep + 1));
+    if (!Number.isInteger(p)) continue;
+    cancelRetry(host, p);
+  }
+}
 
 function dialTargetsFile(): string {
   return path.join(identityDir, "sendspin", "dial_targets.json");
@@ -1189,6 +1217,10 @@ export async function armDialTarget(host: string, port: number, src = "signal"):
     cancelRetry(host, port);
     return false;
   }
+  // [P0-A 单飞] 已有一发拨号在途就没必要再开窗(等它落地;成功则 cancelRetry,
+  //   失败仍会按窗口节奏续拨)。旧实现只看 retryStates,在成功回调删除状态与
+  //   mDNS 周期重查并发时会重新开窗叠加拨号。
+  if (typeof (srv as any).isDialing === "function" && srv.isDialing(host, port)) return false;
   // ① 先记住、再拨:即便这一发失败,设备也已进 dial_targets。旧实现写在**成功之后**
   //    (discover.ts),失败即中断 ⇒ 名单里永远没有它 ⇒ 一次失败 = 永久失联。
   await rememberDialTarget(host, port);
@@ -1264,6 +1296,7 @@ function cancelRetry(host: string, port: number): void {
   const key = `${host}:${port}`;
   retryStates.delete(key);
   retryInFlight.delete(key);
+  bumpDialEpoch(key); // [P0-A] 让在途 dial 的 then/catch 认出自己是旧代
 }
 
 /** 重试状态机的一拍。**同步**执行:拨号 fire-and-forget,单飞靠 retryInFlight
@@ -1300,6 +1333,8 @@ function redialTick(): void {
     }
     if (now < st.nextAt) continue;
     if (retryInFlight.has(key)) continue;
+    // [P0-A] 另一个入口已经在拨同一目标(如手工 dial / mDNS 窗口首发):单飞,本拍不发。
+    if (typeof (srv as any).isDialing === "function" && srv.isDialing(host, port)) continue;
     const fast = now - st.t0 < RETRY_FAST_WINDOW_MS;
     if (!fast && !st.loggedSlow) {
       st.loggedSlow = true;
@@ -1308,14 +1343,19 @@ function redialTick(): void {
     st.attempts += 1;
     st.nextAt = now + (fast ? RETRY_FAST_INTERVAL_MS : RETRY_SLOW_INTERVAL_MS);
     retryInFlight.add(key);
+    // [P0-A] 代际快照:激活/取消会让 cancelRetry bang 掉这一代,旧回调只空转。
+    const epoch = dialEpochs.get(key) ?? 0;
     srv
       .dialPlayer(`ws://${host}:${port}/sendspin`, RETRY_CONNECT_TIMEOUT_MS)
       .then(() => {
+        if ((dialEpochs.get(key) ?? 0) !== epoch) return; // 旧代:已激活/已取消,别动状态
         retryInFlight.delete(key);
         retryStates.delete(key);
+        bumpDialEpoch(key); // 成功后同样推进代际,防止更早的在途回调再续窗口
         log.info(`sendspin 重拨成功: ${key}`);
       })
       .catch((e: any) => {
+        if ((dialEpochs.get(key) ?? 0) !== epoch) return; // 旧代:忽略
         retryInFlight.delete(key);
         const msg = String(e?.message || e);
         if (!isStaleAddressError(msg)) st.addressLevelOnly = false;

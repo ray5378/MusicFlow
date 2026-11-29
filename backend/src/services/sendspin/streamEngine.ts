@@ -1110,6 +1110,9 @@ export class GroupPump {
     this.reportedFloorMs = startMs;
     // 可听前报 buffering(见 SendspinGroup.audibleStarted):起播即复位。
     this.group.audibleStarted = false;
+    // [P0-C] 新一次起播(含 seek/重锚)不具备接续语义:作废旧的接续标记。
+    this.group.continuityHandoff = false;
+    this.group.continuityProgressAtMs = 0;
     // 起播跳转已由音源工厂的 `-ss` 完成(见 startMsForSource),无需再 seekTo ——
     // 此处若再调一次会 kill 刚 spawn 的 ffmpeg 并重起,白白多一次冷起空窗。
     /** pacing 锚点对:起播位置 ⇄ 现在。带 seek 起播时锚点必须是 startMs,
@@ -1951,6 +1954,8 @@ export class GroupPump {
         // 首次越过上报下界 ⇒ 已可听,解除 buffering(严格大于:等于 floor 时仍被钳位,不可分辨)。
         if (!this.group.audibleStarted && this.group.positionMs > floorMs) {
           this.group.audibleStarted = true;
+          // [P0-C] 新曲已真正越界可听:接续状态使命结束。
+          this.group.continuityHandoff = false;
           // 新曲**真正出声**这一刻上报主进程:主进程立刻放开封面延迟并广播状态,
           //   界面第一眼就是 00:00(不必等 400ms 观察器 + 子进程 RPC 回来,实测迟 1~2s)。
           try {
@@ -2303,7 +2308,10 @@ export class GroupPump {
                 cappedDisp = this.capDisplayByElapsed(cappedDisp);
                 this.group.displayPositionMs = cappedDisp < 0 ? 0 : cappedDisp;
               }
-              if (!this.group.audibleStarted && this.group.positionMs > floorMs) this.group.audibleStarted = true;
+              if (!this.group.audibleStarted && this.group.positionMs > floorMs) {
+                this.group.audibleStarted = true;
+                this.group.continuityHandoff = false; // [P0-C] 已真正可听
+              }
               if (canFillSilence && !fillBroken && fillMs < silenceNeedMs) {
                 // 只补到缺口为止:多补的每一毫秒都会被设备原样播出。
                 const stepFillMs = Math.min(stepMs, Math.ceil(silenceNeedMs - fillMs));
@@ -2603,6 +2611,8 @@ export class GroupPump {
     this.playWallMs = Date.now();
     this.playContentMs = alignedMs;
     this.group.audibleStarted = false; // seek 重建缓冲,回到可听前
+    this.group.continuityHandoff = false; // [P0-C] seek 不是接续
+    this.group.continuityProgressAtMs = 0;
     this.group.displayPositionMs = 0; // seek 允许显示回退,单调保护从头起算
     logSafe(this.server, "info", `[pump] display-reset song=${this.songId} reason=seek`);
     // S1:拖动会改变内容位置 ⇒ 预取的「下一首从 0 起」内容不再是用得上的衔接。
@@ -2672,6 +2682,8 @@ export class GroupPump {
     this.playCursorMs = start;
     next.positionMs = start;
     next.audibleStarted = false; // 新组需重新建立缓冲,回到可听前
+    next.continuityHandoff = false; // [P0-C] 跨组流转不继承接续标记
+    next.continuityProgressAtMs = 0;
     // 上报下界 = 落点:目标端 UI/歌词立刻显示正确位置(与带 seek 起播同款语义),
     // 由 pushLoop 的重锚分支取用(见 floorMs)。
     this.reportedFloorMs = start;

@@ -353,6 +353,9 @@ export function playCore(
   // 发布位置:入参是**内容毫秒**,泵时间轴是输出流毫秒(倍速已压缩音频)⇒ 除以 rate。
   g.positionMs = seekPositionMs != null ? Math.max(0, Math.round(seekPositionMs / rate)) : 0;
   g.audibleStarted = false; // 起播即回可听前,poll 报 buffering 至首帧可听
+  // [P0-C] 单设备起播不具备「旧曲仍在桥侧可听」的接续语义:标记一律复位。
+  g.continuityHandoff = false;
+  g.continuityProgressAtMs = 0;
   // 显示位置只在**换曲**时归零:同一首的续流/重锚(曲末交接、seek 后续传)
   //   保留既有值,否则「已 pin 到时长」的显示被打回真实排空点(实测 185->176)。
   //   归属判据挂在**组**上,泵换代(新实例)不会重复清零。
@@ -402,6 +405,9 @@ export function stopCore(srv: SendspinServer | null, clientId: string, keepCurre
   clearPauseWatchdog(clientId);
   const _pg = srv?.group(clientId);
   if (_pg && !keepCurrent) _pg.paused = false;  const g = ephemeralOrReal(srv, clientId);
+  // [P0-C] 真实停止(含看门狗转 stop)一律作废接续状态。
+  (g as any).continuityHandoff = false;
+  (g as any).continuityProgressAtMs = 0;
   if (srv) {
     const p = pumpFor(srv, srv.group(clientId));
     p.stop();
@@ -517,6 +523,16 @@ export function playGroupCore(
   // 发布位置:入参是**内容毫秒**,泵时间轴是输出流毫秒(倍速已压缩音频)⇒ 除以 rate。
   g.positionMs = seekPositionMs != null ? Math.max(0, Math.round(seekPositionMs / rate)) : 0;
   g.audibleStarted = false; // 起播即回可听前,poll 报 buffering 至首帧可听
+  // [P0-C] 连续性接续:新曲锚在旧曲环尾、旧曲仍在桥侧可听 ⇒ 音频连续,
+  //   不能按「可听前」报 BUFFERING(240 实测换曲窗口 34.6s/35.0s 的假 BUFFERING)。
+  //   只在「接续成立 + 仍有桥在消费」时置位;audibleStarted 变 true / 非接续起播
+  //   / stop / seek 时清除(见 stop*Core 与 streamEngine 的 audibleStarted 写点)。
+  g.continuityHandoff = false;
+  g.continuityProgressAtMs = 0;
+  if (continuity && g.hasBridges?.() === true) {
+    g.continuityHandoff = true;
+    g.continuityProgressAtMs = Date.now();
+  }
   // 显示位置只在**换曲**时归零:同一首的续流/重锚(曲末交接、seek 后续传)
   //   保留既有值,否则「已 pin 到时长」的显示被打回真实排空点(实测 185->176)。
   //   归属判据挂在**组**上,泵换代(新实例)不会重复清零。
@@ -557,6 +573,9 @@ export function stopGroupCore(srv: SendspinServer | null, groupName: string): vo
   const g = srv.group(groupName);
   const p = pumpFor(srv, g);
   p.stop();
+  // [P0-C] 组真实停止 ⇒ 接续状态作废。
+  g.continuityHandoff = false;
+  g.continuityProgressAtMs = 0;
   // 组真实停止 ⇒ 跨曲状态作废(同 stopCore;playGroupCore 的 stop→换歌中间态不动)。
   // 可选调用:单测的最小泵桩没有该方法。
   p.cancelNextTrackPrefetch?.();
@@ -591,9 +610,24 @@ export function joinGroupCore(srv: SendspinServer | null, groupName: string, cli
   // 等价于 MA 的「先退旧组再入新组」,顺带让「加入群组中止原独立会话」(选项 A)自然成立。
   const old = conn.group;
   if (old && old !== g) {
-    // 旧流先收尾(stream/end 成对 + 组状态 stopped),再摘出 conn —— 与 leaveGroupCore 同序。
-    try { conn.sendJson("stream/end", {}); } catch { /* ignore */ }
-    try { conn.sendGroupUpdate(); } catch { /* ignore */ }
+    // [P0-B] 对**刚激活**的连接不要立刻向旧组发 `stream/end` + `group/update(stopped)`:
+    //   240 真机取证(2026-11-29 08:04/08:15):设备拨入→activated→迁组时若收到
+    //   stopped,固件会把它当成「刚连上就被服务端拒绝」并在 20–300ms 内自断 WS,
+    //   随后重拨状态机 2s 一次连拨 15 发(自我竞争)。
+    //   刚激活(2s 内)或旧组是该设备自己的 solo 空组 ⇒ 只静默摘除,不发边界消息;
+    //   长期有效的组成员迁移(真正在播的旧组)保持原行为(stream/end + stopped)。
+    const justActivated = conn.activatedAt > 0 && Date.now() - conn.activatedAt < 2_000;
+    const ownSilentSolo = old.name === clientId && !old.current;
+    if (justActivated || ownSilentSolo) {
+      log.info(
+        `[Sendspin][joinGroup] 静默摘除旧组 group=${old.name} client=${clientId} ` +
+          `justActivated=${justActivated} ownSilentSolo=${ownSilentSolo}`,
+      );
+    } else {
+      // 旧流先收尾(stream/end 成对 + 组状态 stopped),再摘出 conn —— 与 leaveGroupCore 同序。
+      try { conn.sendJson("stream/end", {}); } catch { /* ignore */ }
+      try { conn.sendGroupUpdate(); } catch { /* ignore */ }
+    }
     old.remove(conn);
     // 清掉旧组残留的延迟宣告,避免旧组 pushFrame 给已离组 conn 重发 stream/start(双流)。
     const pa = old.pendingAnnounces;
@@ -1090,7 +1124,13 @@ export function pollCore(srv: SendspinServer | null, clientId: string): { playin
     // durationMs 本身就是内容时长(current.durationMs / frozenDurationMs 均在写入时保留内容口径)。
     durationMs: (g as any).current?.durationMs ?? (g as any).frozenDurationMs ?? 0,
     // 可听前(静默预填充/seek 重建)报 buffering:stub 组无此字段(undefined)退化 false。
-    buffering: !!g.current && !g.paused && (g as any).audibleStarted === false,
+    // [P0-C] 连续性接续期间音频是连续的(旧曲仍在桥侧出声),不能报 BUFFERING;
+    //   仅在「接续标记有效 + 桥投递游标仍在前进」时豁免,断粮超时后自动回到 BUFFERING。
+    buffering:
+      !!g.current &&
+      !g.paused &&
+      (g as any).audibleStarted === false &&
+      !((g as any).continuityHandoffLive?.() === true),
     // 显示位置(真实 + 桥 lead);无该字段的组(未起播/旧组)用 positionMs 兜底。
     displayPositionMs: dispOut,
   };

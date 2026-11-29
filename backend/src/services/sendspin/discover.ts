@@ -141,6 +141,8 @@ async function onPlayerSeen(srv: SendspinServer, svc: any): Promise<void> {
   if (srv.isRedialSuppressed(host, port)) return;
   // 已在线不重复拨:拨出的按 host:port、拨入的按 host(端口未知),两路都算在线。
   if (srv.isConnectedTo(host, port)) return;
+  // [P0-A 单飞] 已有一发拨号在途(mDNS 周期重查与重试状态机并发)→ 本拍不开新窗。
+  if (typeof (srv as any).isDialing === "function" && srv.isDialing(host, port)) return;
   // ① 把发现到的设备**立即入册**并开一个重试窗口,首拨 + 2s×30 → 10s×24 的重试全部
   //    交给 index.ts 的状态机 —— 本文件不再自己 dialPlayer(避免两条拨号路径口径不一)。
   //    返回 false = 该目标已有窗口在跑(窗口内不重置进度)或已在线,无需动作。
