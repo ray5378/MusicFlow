@@ -297,6 +297,15 @@ export const sendspinRendererPlugin: RendererPlugin = {
           component: "device-volume",
           componentProps: { clientId: cid, name },
         });
+        if (!dev.paired && !dev.legacy) {
+          actions.push({
+            key: "pairing",
+            labelKey: "groups.sendspinPair",
+            icon: "Pin",
+            component: "pairing",
+            componentProps: { clientId: cid, name },
+          });
+        }
       }
       if (ctx.perms.manage) {
         actions.push({

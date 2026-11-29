@@ -1182,7 +1182,17 @@
     "delayTestFailed": "Delay test failed",
     "delaySaved": "Saved",
     "delaySavedReconnect": "Saved, AirPlay members reconnecting",
-    "delaySaveFailed": "Failed to save delay offset"
+    "delaySaveFailed": "Failed to save delay offset",
+    "platformAndroid": "Android",
+    "platformWindows": "Windows",
+    "platformIos": "iOS",
+    "platformMacos": "macOS",
+    "platformLinux": "Linux",
+    "switchTo": "Switch to this group",
+    "saved": "Saved",
+    "actionFailed": "Action failed",
+    "moduleLoadFailed": "Failed to load module",
+    "scanResults": "Scan results"
   },
   "genres": {
     "title": "Genres",

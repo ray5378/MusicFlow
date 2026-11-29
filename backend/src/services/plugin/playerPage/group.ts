@@ -119,7 +119,7 @@ export const groupPagePlugin: PlayerPagePlugin = {
         actions.push({
           key: "delay-test",
           labelKey: "groups.delayTestStart",
-          icon: "AudioWaveform",
+          icon: "AudioLines",
           confirmKey: "groups.delayTestStart",
           request: { method: "POST", url: `/v1/groups/${encodeURIComponent(g.id)}/delay-test` },
           successKey: "groups.delayTestStarted",
@@ -153,7 +153,7 @@ export const groupPagePlugin: PlayerPagePlugin = {
           actions: ctx.perms.use ? [{
             key: "delay",
             labelKey: "groups.delayMemberTitle",
-            icon: "Timer",
+            icon: "Clock",
             dialog: {
               titleKey: "groups.delayMemberTitle",
               fields: [{

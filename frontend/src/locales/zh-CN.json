@@ -1182,7 +1182,17 @@
     "delayTestFailed": "测试延迟操作失败",
     "delaySaved": "已保存",
     "delaySavedReconnect": "已保存，AirPlay 成员正在重连",
-    "delaySaveFailed": "保存延迟补偿失败"
+    "delaySaveFailed": "保存延迟补偿失败",
+    "platformAndroid": "Android",
+    "platformWindows": "Windows",
+    "platformIos": "iOS",
+    "platformMacos": "macOS",
+    "platformLinux": "Linux",
+    "switchTo": "切换到此群组",
+    "saved": "已保存",
+    "actionFailed": "操作失败",
+    "moduleLoadFailed": "模块加载失败",
+    "scanResults": "扫描结果"
   },
   "genres": {
     "title": "风格",

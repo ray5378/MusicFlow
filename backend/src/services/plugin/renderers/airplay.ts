@@ -197,7 +197,7 @@ export const airplayRendererPlugin: RendererPlugin = {
           actions.push({
             key: "pair",
             labelKey: "groups.airplayPair",
-            icon: "Link",
+            icon: "Pin",
             variant: "primary",
             component: "pairing",
             componentProps: { deviceId: d.id, name: d.displayName },
