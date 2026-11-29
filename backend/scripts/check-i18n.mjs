@@ -15,6 +15,9 @@ const SRC_DIR = join(ROOT, "frontend", "src");
 
 const EXCLUDE_DIRS = new Set(["locales", "node_modules", ".git"]);
 const SCAN_EXTS = [".vue", ".ts", ".js", ".tsx", ".jsx"];
+// 单元测试的用例名只是给开发者看的,不会出现在界面上,不参与硬编码中文判定。
+// (否则每写一条中文 it("...") 都要为它编一个翻译 key,毫无意义。)
+const TEST_FILE = /\.(?:test|spec)\.[cm]?[jt]sx?$/;
 // 非翻译文件里出现 CJK 即视为漏译(硬编码中文)。
 const CJK = /[\u3400-\u9fff\u3040-\u30ff]/;
 
@@ -108,7 +111,7 @@ function walk(dir) {
     const full = join(dir, name);
     const st = statSync(full);
     if (st.isDirectory()) out.push(...walk(full));
-    else if (SCAN_EXTS.includes(extname(name))) out.push(full);
+    else if (SCAN_EXTS.includes(extname(name)) && !TEST_FILE.test(name)) out.push(full);
   }
   return out;
 }

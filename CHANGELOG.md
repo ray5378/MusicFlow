@@ -4,6 +4,8 @@
 
 ## [Unreleased]
 
+## [4.16.0] - 2026-11-29
+
 ### Feat 播放器页插件化 + 播放目标元数据统一（迁移计划 §20）
 
 - 渲染器插件新增 `playerPage` 契约（模块 / 行 / 动态选项 / 扫描）；「客户端」「群组」成为显式内置插件（只读、强制启用，不进播放解析）。
@@ -13,6 +15,18 @@
   - 音频管道通道由插件自述聚合（`http` 归「客户端」插件）；回退写接口改为 `PUT /v1/pipeline/fallback/:protocol/:deviceId`（旧 DLNA 路径删除，历史设置键兼容）。
 - Flutter 客户端与 HA 卡片接入 `PlayerTargetMeta`：标签/图标/排序/组队/可控全部读 `meta`，各自仅保留一个 fallback 文件；协议字面量守卫（含负例）纳入 CI。
 - 验证：`tsc` / `vue-tsc` / `vite build` 通过；B8 + B10 守卫及负例 PASS；全量 vitest 9174 passed（1 项 AirPlay 既有基线失败另行跟踪）；renderer 覆盖率门禁 PASS；隔离实例 `contract_smoke.cjs` 全 PASS（含 `/v1/peers` meta 与 `/v1/player-page/*`）。
+
+### Feat 播放器页支持用户手动排序并持久化
+
+- 分区顺序与分区内设备顺序由用户自己排：拖拽 + 手机上下按钮；按 `ownerUserId` 存 `player_page_layouts`，新增 `GET/PUT /v1/player-prefs/player-page-order`（`renderer.use` 权限）。
+- 合并规则：按保存顺序排，新设备接末尾，离线/拉取失败的设备保留原槽位，加载失败的分区不覆盖已存顺序；保存失败回滚到上一次服务端确认的顺序。
+- 排序纯逻辑抽到 `frontend/src/views/Groups/playerPageLayout.ts`，供页面与单测共用。
+
+### Change 排序回归守卫
+
+- 新增零依赖 `backend/scripts/check-player-page-order.mjs` + 反例自测：钉住接口/权限/清洗上限/删用户清理/前端接线/i18n 六类契约，任一被拆即红；接入 `ci.yml` 的 `plugin-spec` job。
+- 新增前端 vitest 单测 `playerPageLayout.test.ts`（17 例：清洗/重排/离线槽位/加载失败不覆盖/移动越界）与 `frontend-unit` CI job；`check-i18n.mjs` 不再把测试用例名当作中文漏译。
+- 验证：前端 vitest 17 passed；后端 `playerPage.test.ts` 9 passed；排序守卫与负例 PASS；`vue-tsc` / `vite build` / i18n / 工作流结构与路径守卫 PASS；隔离实例 `contract_smoke` 页面排序 PUT→GET 读回一致。
 
 ## [4.15.21] - 2026-11-29
 

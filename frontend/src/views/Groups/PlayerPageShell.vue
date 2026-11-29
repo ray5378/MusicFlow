@@ -281,6 +281,13 @@ import {
   DeviceVolumeDialog,
   EsphomeKeyDialog,
 } from "@/components/playerPageDialogs";
+import {
+  mergeLayout,
+  moveItem,
+  normalizeLayout,
+  sortByOrder,
+  type PlayerPageLayout,
+} from "./playerPageLayout";
 
 interface PlayerPageFieldOption {
   labelKey: string;
@@ -377,12 +384,6 @@ interface ModuleState {
   error: string;
 }
 
-/** 按用户保存的整页顺序：modules = 分区顺序；rows = 每个分区内的设备行顺序。 */
-interface PlayerPageLayout {
-  modules: string[];
-  rows: Record<string, string[]>;
-}
-
 interface DialogOption {
   label: string;
   value: string | number;
@@ -447,20 +448,6 @@ function toRestUrl(url: string): string {
   return url.startsWith("/v1/") ? `/rest/api${url}` : url;
 }
 
-function normalizeLayout(raw: any): PlayerPageLayout {
-  const modules = Array.isArray(raw?.modules)
-    ? raw.modules.filter((x: unknown) => typeof x === "string")
-    : [];
-  const rows: Record<string, string[]> = {};
-  if (raw?.rows && typeof raw.rows === "object" && !Array.isArray(raw.rows)) {
-    for (const [key, value] of Object.entries(raw.rows as Record<string, unknown>)) {
-      if (!Array.isArray(value)) continue;
-      rows[key] = value.filter((x): x is string => typeof x === "string");
-    }
-  }
-  return { modules, rows };
-}
-
 async function loadLayout(): Promise<PlayerPageLayout> {
   try {
     const res = await api.get("/rest/api/v1/player-prefs/player-page-order");
@@ -471,37 +458,17 @@ async function loadLayout(): Promise<PlayerPageLayout> {
   }
 }
 
-/** 按保存的 key 顺序排；没记录的保持原有相对顺序接在末尾（稳定排序）。 */
-function sortByOrder<T>(items: T[], order: string[], keyOf: (item: T) => string): T[] {
-  const rank = new Map(order.map((key, i) => [key, i]));
-  const known = items
-    .filter((item) => rank.has(keyOf(item)))
-    .sort((a, b) => rank.get(keyOf(a))! - rank.get(keyOf(b))!);
-  const rest = items.filter((item) => !rank.has(keyOf(item)));
-  return [...known, ...rest];
-}
-
-/** 把当前页面状态收集成可保存的布局。
- *  设备可能暂时离线/拉行失败：离线设备的 key 仍按原位置保留，删除的 key 才丢弃。 */
+/** 把当前页面状态收集成可保存的布局（合并规则见 playerPageLayout.ts）。 */
 function currentLayout(): PlayerPageLayout {
-  const rows: Record<string, string[]> = {};
-  for (const [key, list] of Object.entries(layout.value.rows)) rows[key] = [...list];
-  for (const m of modules.value) {
-    // 行还没加载成功时不能覆盖已存顺序，否则一次网络抖动就把用户排序清掉。
-    if (m.loading || m.error) continue;
-    const visible = m.rows.map((row) => row.key);
-    const visibleSet = new Set(visible);
-    const stored = layout.value.rows[m.schema.id] || [];
-    const merged: string[] = [];
-    let vi = 0;
-    for (const key of stored) {
-      if (visibleSet.has(key)) merged.push(visible[vi++]);
-      else merged.push(key); // 离线/暂未出现：保留原位置
-    }
-    while (vi < visible.length) merged.push(visible[vi++]); // 新设备接末尾
-    rows[m.schema.id] = merged;
-  }
-  return { modules: modules.value.map((m) => m.schema.id), rows };
+  return mergeLayout(
+    layout.value,
+    modules.value.map((m) => ({
+      id: m.schema.id,
+      rowKeys: m.rows.map((row) => row.key),
+      // 行还没加载成功时不能覆盖已存顺序，否则一次网络抖动就把用户排序清掉。
+      skip: m.loading || !!m.error,
+    })),
+  );
 }
 
 function applyLayoutToState(): void {
@@ -545,13 +512,10 @@ function onModuleDrop(e: Event, targetId: string): void {
   const from = dragModuleId.value;
   dragModuleId.value = "";
   if (!from || from === targetId) return;
-  const list = [...modules.value];
-  const fromIndex = list.findIndex((m) => m.schema.id === from);
-  const toIndex = list.findIndex((m) => m.schema.id === targetId);
+  const fromIndex = modules.value.findIndex((m) => m.schema.id === from);
+  const toIndex = modules.value.findIndex((m) => m.schema.id === targetId);
   if (fromIndex < 0 || toIndex < 0) return;
-  const [item] = list.splice(fromIndex, 1);
-  list.splice(toIndex, 0, item);
-  modules.value = list;
+  modules.value = moveItem(modules.value, fromIndex, toIndex);
   void persistOrder();
 }
 
@@ -570,13 +534,10 @@ function onRowDrop(e: Event, m: ModuleState, targetKey: string): void {
   dragRow.value = null;
   // 只允许同一分区内排序：设备不属于别的分区，跨区拖动没有语义。
   if (!from || from.moduleId !== m.schema.id || from.key === targetKey) return;
-  const list = [...m.rows];
-  const fromIndex = list.findIndex((row) => row.key === from.key);
-  const toIndex = list.findIndex((row) => row.key === targetKey);
+  const fromIndex = m.rows.findIndex((row) => row.key === from.key);
+  const toIndex = m.rows.findIndex((row) => row.key === targetKey);
   if (fromIndex < 0 || toIndex < 0) return;
-  const [item] = list.splice(fromIndex, 1);
-  list.splice(toIndex, 0, item);
-  m.rows = list;
+  m.rows = moveItem(m.rows, fromIndex, toIndex);
   void persistOrder();
 }
 
@@ -584,18 +545,14 @@ function onRowDrop(e: Event, m: ModuleState, targetKey: string): void {
 function moveModule(index: number, delta: number): void {
   const next = index + delta;
   if (next < 0 || next >= modules.value.length) return;
-  const list = [...modules.value];
-  [list[index], list[next]] = [list[next], list[index]];
-  modules.value = list;
+  modules.value = moveItem(modules.value, index, next);
   void persistOrder();
 }
 
 function moveRow(m: ModuleState, index: number, delta: number): void {
   const next = index + delta;
   if (next < 0 || next >= m.rows.length) return;
-  const list = [...m.rows];
-  [list[index], list[next]] = [list[next], list[index]];
-  m.rows = list;
+  m.rows = moveItem(m.rows, index, next);
   void persistOrder();
 }
 

@@ -143,6 +143,12 @@ name: ci
 #      子进程输出层顺序、SPEC 条款、等级常量升序,以及关键路径(播放/导入/同步/鉴权)无空 catch。
 #      破坏全是静默的:格式退回旧顺序告警规则失灵、失败被错打成 info、空 catch 吞异常。
 #      动态格式单测在 utils.test.ts(正则锚行首),本守卫钉的是「格式约定本身还在不在」。
+#  31. 播放器页手动排序守卫(scripts/check-player-page-order.mjs)——接口/权限/清洗上限/
+#      删用户清理/前端接线/i18n 六类契约。排序退化在界面上只表现为「偶尔丢几条」,手测发现不了:
+#      接口被删 ⇒ 保存 404 只在内存里;权限漏 ⇒ 越权改他人排序;清洗没了 ⇒ 脏 JSON 落库;
+#      删用户不清理 ⇒ 孤儿记录;壳退回内联实现 ⇒ 用户排序失效;缺文案 ⇒ 页面显示原始 key。
+#      行为由 playerPage.test.ts(接口)+ playerPageLayout.test.ts(合并/回滚)+ contract_smoke 兜底,
+#      本守卫只钉「接线还在不在」,并带反例夹具自测。
 # 镜像发布仍由 build.yml(v* tag)负责,与本 CI 互不影响。
 
 on:
@@ -191,6 +197,29 @@ jobs:
         run: node backend/scripts/check-player-page-boundary.mjs
       - name: 校验播放器页边界守卫能被反例触发(自测夹具)
         run: node backend/scripts/check-player-page-boundary.negtest.mjs
+      # 手动排序回归守卫:后端接口/权限/清洗上限/删用户清理 + 前端接线 + i18n 六类契约,
+      # 任一被拆都会让「用户排序」静默失效;同样带反例夹具证明守卫不会空转。
+      - name: 校验播放器页手动排序链路完整
+        run: node backend/scripts/check-player-page-order.mjs
+      - name: 校验排序守卫能被反例触发(自测夹具)
+        run: node backend/scripts/check-player-page-order.negtest.mjs
+
+  # 前端纯逻辑单测:排序的合并/回滚规则(离线槽位保留、加载失败不覆盖、按保存顺序重排)。
+  # 这些规则退化后界面只表现为「排序偶尔丢几条」,人工手测很难发现,必须在合并前拦。
+  frontend-unit:
+    name: 前端单元测试(排序合并/回滚逻辑)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Install frontend deps
+        run: cd frontend && npm install
+      - name: Run frontend unit tests
+        run: cd frontend && npx vitest run
 
   frontend-plugin-isolation:
     name: 前端插件隔离守卫(弹窗不得耦合核心功能)
