@@ -88,7 +88,7 @@ import {
   setPlayerWebhookTokenEnabled, resolvePlayerWebhookOwnerName, getPlayerWebhookTokenById,
 } from "../../services/player/playerWebhook.js";
 import { getGroupManager, splitMemberId } from "../../services/group/index.js";
-import { getHiddenPeerIds, setPeerHidden, isPeerHidden, getNameOverrides, getPeerNameOverride, setPeerNameOverride } from "../../services/playerPrefs.js";
+import { getHiddenPeerIds, setPeerHidden, isPeerHidden, getNameOverrides, getPeerNameOverride, setPeerNameOverride, getPlayerPageLayout, setPlayerPageLayout } from "../../services/playerPrefs.js";
 import { getPlayerDspConfig, setPlayerDspConfig, listPlayerDspConfigs } from "../../services/playerDsp.js";
 import {
   readPipelineSwitches, updatePipelineSwitches, isDeviceFallback, setDeviceFallback,
@@ -996,6 +996,7 @@ export {
   getPeerManager,
   getPeerNameOverride,
   getPlayerDspConfig,
+  getPlayerPageLayout,
   getPlayerWebhookTokenById,
   getPlugin,
   getPluginConfig,
@@ -1128,6 +1129,7 @@ export {
   setPeerHidden,
   setPeerNameOverride,
   setPlayerDspConfig,
+  setPlayerPageLayout,
   setPlayerWebhookTokenEnabled,
   setSetting,
   shouldRefreshDevices,

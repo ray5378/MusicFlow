@@ -184,6 +184,19 @@ const item = (id, title) => ({ songId: id, title, artist: "test", duration: 180,
   const ppGroupOpt = await call("/rest/api/v1/player-page/options/group-members", { token, clientId: A });
   assert(ppGroupOpt.status === 200 && Array.isArray(ppGroupOpt.body?.options), "group-members options 数组");
 
+  // 手动排序偏好：PUT 一份顺序 → GET 必须原样读回（跨请求持久化）。
+  const wantLayout = { modules: ["group", "local"], rows: { local: ["local:order-probe"] } };
+  const ppOrderPut = await call("/rest/api/v1/player-prefs/player-page-order", {
+    method: "PUT", token, clientId: A, body: { layout: wantLayout },
+  });
+  assert(ppOrderPut.status === 200, "页面排序 PUT 200");
+  const ppOrderGet = await call("/rest/api/v1/player-prefs/player-page-order", { token, clientId: A });
+  assert(ppOrderGet.status === 200, "页面排序 GET 200");
+  assert(
+    JSON.stringify(ppOrderGet.body?.layout) === JSON.stringify(wantLayout),
+    `页面排序读回一致(${JSON.stringify(ppOrderGet.body?.layout)})`,
+  );
+
   console.log(`\n== 结果:${failures === 0 ? "全部通过" : failures + " 项失败"} ==\n`);
   process.exit(failures === 0 ? 0 : 1);
 })().catch((e) => { console.error("脚本异常:", e); process.exit(3); });

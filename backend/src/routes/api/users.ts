@@ -4,6 +4,7 @@ import {
   flows,
   localQueues,
   playerNameOverrides,
+  playerPageLayouts,
   playerPrefs,
   playerWebhookTokens,
   recommendPool,
@@ -113,6 +114,7 @@ app.delete("/v1/users/:id", adminMiddleware, (c) => {
   db.delete(userPermissions).where(eq(userPermissions.userId, id)).run();
   db.delete(userRendererGrants).where(eq(userRendererGrants.userId, id)).run();
   db.delete(playerPrefs).where(eq(playerPrefs.ownerUserId, id)).run();
+  db.delete(playerPageLayouts).where(eq(playerPageLayouts.ownerUserId, id)).run();
   db.delete(playerNameOverrides).where(eq(playerNameOverrides.ownerUserId, id)).run();
   db.delete(playerWebhookTokens).where(eq(playerWebhookTokens.ownerUserId, id)).run();
   db.delete(userRatings).where(eq(userRatings.userId, id)).run();

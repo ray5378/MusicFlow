@@ -32,10 +32,30 @@
       </div>
     </div>
 
-    <div v-for="m in modules" :key="m.schema.id" class="devices-section">
+    <div
+      v-for="(m, mi) in modules"
+      :key="m.schema.id"
+      class="devices-section"
+      @dragover.prevent
+      @drop="onModuleDrop($event, m.schema.id)"
+    >
       <div class="section-head">
+        <span
+          class="drag-handle"
+          draggable="true"
+          :title="t('groups.orderDragHint')"
+          @dragstart="onModuleDragStart($event, m.schema.id)"
+        >
+          <MfIcon name="Menu" />
+        </span>
         <h3>{{ t(m.schema.titleKey) }}</h3>
         <div class="section-head-actions">
+          <el-button size="small" text :title="t('groups.orderMoveUp')" :disabled="mi === 0" @click="moveModule(mi, -1)">
+            <MfIcon name="ChevronUp" />
+          </el-button>
+          <el-button size="small" text :title="t('groups.orderMoveDown')" :disabled="mi === modules.length - 1" @click="moveModule(mi, 1)">
+            <MfIcon name="ChevronDown" />
+          </el-button>
           <el-button
             v-for="a in m.schema.moduleActions"
             :key="a.key"
@@ -59,10 +79,14 @@
           <el-button size="small" text @click="loadRows(m)"><MfIcon name="RefreshCw" />{{ t('groups.retry') }}</el-button>
         </div>
 
-        <template v-for="row in m.rows" :key="row.key">
+        <template v-for="(row, ri) in m.rows" :key="row.key">
           <div
             class="device-row"
             :class="{ 'is-disabled': row.disabled, 'is-unavailable': !row.available }"
+            draggable="true"
+            @dragstart="onRowDragStart($event, m.schema.id, row.key)"
+            @dragover.prevent
+            @drop.stop="onRowDrop($event, m, row.key)"
           >
             <MfIcon :name="row.icon" class="device-row-icon" :class="{ offline: !row.available || row.disabled }" />
             <div class="device-row-info">
@@ -82,6 +106,12 @@
               <div v-if="rowSubtitle(row)" class="device-row-meta">{{ rowSubtitle(row) }}</div>
             </div>
             <div class="device-row-actions">
+              <el-button size="small" text :title="t('groups.orderMoveUp')" :disabled="ri === 0" @click.stop="moveRow(m, ri, -1)">
+                <MfIcon name="ChevronUp" />
+              </el-button>
+              <el-button size="small" text :title="t('groups.orderMoveDown')" :disabled="ri === m.rows.length - 1" @click.stop="moveRow(m, ri, 1)">
+                <MfIcon name="ChevronDown" />
+              </el-button>
               <div v-if="row.peerId" class="device-hide-toggle" :title="t('groups.hideToggleTitle')">
                 <el-switch
                   :model-value="isHidden(row.peerId)"
@@ -347,6 +377,12 @@ interface ModuleState {
   error: string;
 }
 
+/** 按用户保存的整页顺序：modules = 分区顺序；rows = 每个分区内的设备行顺序。 */
+interface PlayerPageLayout {
+  modules: string[];
+  rows: Record<string, string[]>;
+}
+
 interface DialogOption {
   label: string;
   value: string | number;
@@ -362,6 +398,14 @@ const loadingModules = ref(false);
 const modulesError = ref("");
 const scanning = ref(false);
 const scanResults = ref<PlayerPageScanResult[]>([]);
+
+// 手动排序：layout 是「当前看到的顺序」，savedLayout 是「服务端已保存的顺序」，
+// 保存失败时用它回滚，避免出现“看着改了、其实没存上”的假象。
+const layout = ref<PlayerPageLayout>({ modules: [], rows: {} });
+const savedLayout = ref<PlayerPageLayout>({ modules: [], rows: {} });
+// 拖拽中的临时状态（不参与渲染）。
+const dragModuleId = ref("");
+const dragRow = ref<{ moduleId: string; key: string } | null>(null);
 
 const outputState = reactive<{ visible: boolean; peerIds: string[]; title: string }>({
   visible: false,
@@ -403,12 +447,166 @@ function toRestUrl(url: string): string {
   return url.startsWith("/v1/") ? `/rest/api${url}` : url;
 }
 
+function normalizeLayout(raw: any): PlayerPageLayout {
+  const modules = Array.isArray(raw?.modules)
+    ? raw.modules.filter((x: unknown) => typeof x === "string")
+    : [];
+  const rows: Record<string, string[]> = {};
+  if (raw?.rows && typeof raw.rows === "object" && !Array.isArray(raw.rows)) {
+    for (const [key, value] of Object.entries(raw.rows as Record<string, unknown>)) {
+      if (!Array.isArray(value)) continue;
+      rows[key] = value.filter((x): x is string => typeof x === "string");
+    }
+  }
+  return { modules, rows };
+}
+
+async function loadLayout(): Promise<PlayerPageLayout> {
+  try {
+    const res = await api.get("/rest/api/v1/player-prefs/player-page-order");
+    return normalizeLayout(res.data?.layout);
+  } catch {
+    // 没权限 / 旧服务端 / 接口异常：当作没排过，页面回默认顺序，不阻断加载。
+    return { modules: [], rows: {} };
+  }
+}
+
+/** 按保存的 key 顺序排；没记录的保持原有相对顺序接在末尾（稳定排序）。 */
+function sortByOrder<T>(items: T[], order: string[], keyOf: (item: T) => string): T[] {
+  const rank = new Map(order.map((key, i) => [key, i]));
+  const known = items
+    .filter((item) => rank.has(keyOf(item)))
+    .sort((a, b) => rank.get(keyOf(a))! - rank.get(keyOf(b))!);
+  const rest = items.filter((item) => !rank.has(keyOf(item)));
+  return [...known, ...rest];
+}
+
+/** 把当前页面状态收集成可保存的布局。
+ *  设备可能暂时离线/拉行失败：离线设备的 key 仍按原位置保留，删除的 key 才丢弃。 */
+function currentLayout(): PlayerPageLayout {
+  const rows: Record<string, string[]> = {};
+  for (const [key, list] of Object.entries(layout.value.rows)) rows[key] = [...list];
+  for (const m of modules.value) {
+    // 行还没加载成功时不能覆盖已存顺序，否则一次网络抖动就把用户排序清掉。
+    if (m.loading || m.error) continue;
+    const visible = m.rows.map((row) => row.key);
+    const visibleSet = new Set(visible);
+    const stored = layout.value.rows[m.schema.id] || [];
+    const merged: string[] = [];
+    let vi = 0;
+    for (const key of stored) {
+      if (visibleSet.has(key)) merged.push(visible[vi++]);
+      else merged.push(key); // 离线/暂未出现：保留原位置
+    }
+    while (vi < visible.length) merged.push(visible[vi++]); // 新设备接末尾
+    rows[m.schema.id] = merged;
+  }
+  return { modules: modules.value.map((m) => m.schema.id), rows };
+}
+
+function applyLayoutToState(): void {
+  modules.value = sortByOrder(modules.value, layout.value.modules, (m) => m.schema.id);
+  for (const m of modules.value) {
+    m.rows = sortByOrder(m.rows, layout.value.rows[m.schema.id] || [], (row) => row.key);
+  }
+}
+
+let saveSeq = 0;
+/** 乐观保存整页顺序；只认最后一次请求，失败回滚到服务端上一次确认的顺序。 */
+async function persistOrder(): Promise<void> {
+  const seq = ++saveSeq;
+  const next = currentLayout();
+  try {
+    const res = await api.put("/rest/api/v1/player-prefs/player-page-order", { layout: next });
+    if (seq !== saveSeq) return;
+    const saved = normalizeLayout(res.data?.layout ?? next);
+    layout.value = saved;
+    savedLayout.value = saved;
+    ElMessage({ message: t("groups.orderSaved"), type: "success", grouping: true });
+  } catch {
+    if (seq !== saveSeq) return;
+    layout.value = savedLayout.value;
+    applyLayoutToState();
+    ElMessage.error(t("groups.orderSaveFailed"));
+  }
+}
+
+function onModuleDragStart(e: Event, moduleId: string): void {
+  const de = e as DragEvent;
+  dragModuleId.value = moduleId;
+  if (de.dataTransfer) {
+    de.dataTransfer.effectAllowed = "move";
+    de.dataTransfer.setData("text/plain", moduleId);
+  }
+}
+
+function onModuleDrop(e: Event, targetId: string): void {
+  e.preventDefault();
+  const from = dragModuleId.value;
+  dragModuleId.value = "";
+  if (!from || from === targetId) return;
+  const list = [...modules.value];
+  const fromIndex = list.findIndex((m) => m.schema.id === from);
+  const toIndex = list.findIndex((m) => m.schema.id === targetId);
+  if (fromIndex < 0 || toIndex < 0) return;
+  const [item] = list.splice(fromIndex, 1);
+  list.splice(toIndex, 0, item);
+  modules.value = list;
+  void persistOrder();
+}
+
+function onRowDragStart(e: Event, moduleId: string, key: string): void {
+  const de = e as DragEvent;
+  dragRow.value = { moduleId, key };
+  if (de.dataTransfer) {
+    de.dataTransfer.effectAllowed = "move";
+    de.dataTransfer.setData("text/plain", key);
+  }
+}
+
+function onRowDrop(e: Event, m: ModuleState, targetKey: string): void {
+  e.preventDefault();
+  const from = dragRow.value;
+  dragRow.value = null;
+  // 只允许同一分区内排序：设备不属于别的分区，跨区拖动没有语义。
+  if (!from || from.moduleId !== m.schema.id || from.key === targetKey) return;
+  const list = [...m.rows];
+  const fromIndex = list.findIndex((row) => row.key === from.key);
+  const toIndex = list.findIndex((row) => row.key === targetKey);
+  if (fromIndex < 0 || toIndex < 0) return;
+  const [item] = list.splice(fromIndex, 1);
+  list.splice(toIndex, 0, item);
+  m.rows = list;
+  void persistOrder();
+}
+
+/** 手机端兜底：上移/下移（原生拖拽在触屏上不可靠）。 */
+function moveModule(index: number, delta: number): void {
+  const next = index + delta;
+  if (next < 0 || next >= modules.value.length) return;
+  const list = [...modules.value];
+  [list[index], list[next]] = [list[next], list[index]];
+  modules.value = list;
+  void persistOrder();
+}
+
+function moveRow(m: ModuleState, index: number, delta: number): void {
+  const next = index + delta;
+  if (next < 0 || next >= m.rows.length) return;
+  const list = [...m.rows];
+  [list[index], list[next]] = [list[next], list[index]];
+  m.rows = list;
+  void persistOrder();
+}
+
 async function loadRows(m: ModuleState): Promise<boolean> {
   m.loading = true;
   try {
     const raw = m.schema.rowsUrl || `/rest/api/v1/player-page/modules/${encodeURIComponent(m.schema.id)}/rows`;
     const res = await api.get(toRestUrl(raw));
-    m.rows = Array.isArray(res.data?.rows) ? (res.data.rows as PlayerPageRow[]) : [];
+    const rows = Array.isArray(res.data?.rows) ? (res.data.rows as PlayerPageRow[]) : [];
+    // 行数据由插件生成，这里只按用户保存的顺序重排；没记录的接末尾。
+    m.rows = sortByOrder(rows, layout.value.rows[m.schema.id] || [], (row) => row.key);
     m.error = "";
     return true;
   } catch (e: unknown) {
@@ -427,9 +625,19 @@ async function loadModules(): Promise<void> {
   loadingModules.value = true;
   modulesError.value = "";
   try {
-    const res = await api.get("/rest/api/v1/player-page/modules");
+    const [res, stored] = await Promise.all([
+      api.get("/rest/api/v1/player-page/modules"),
+      loadLayout(),
+    ]);
+    layout.value = stored;
+    savedLayout.value = {
+      modules: [...stored.modules],
+      rows: Object.fromEntries(Object.entries(stored.rows).map(([k, v]) => [k, [...v]])) as Record<string, string[]>,
+    };
     const schemas = Array.isArray(res.data?.modules) ? (res.data.modules as PlayerPageModuleSchema[]) : [];
-    modules.value = schemas.map((schema) => ({ schema, rows: [], loading: true, error: "" }));
+    const states = schemas.map((schema) => ({ schema, rows: [], loading: true, error: "" }));
+    // 分区也按用户顺序排；新插件带来的新模块接末尾（保持后端默认 order）。
+    modules.value = sortByOrder(states, stored.modules, (m) => m.schema.id);
     await Promise.all(modules.value.map((m) => loadRows(m)));
   } catch (e: unknown) {
     if (isNotFound(e)) {
@@ -789,6 +997,10 @@ onMounted(() => {
 }
 .devices-section { margin-top: 28px; }
 .scan-panel { margin-top: 16px; }
+.drag-handle { display: inline-flex; align-items: center; cursor: grab; color: var(--fnos-text-secondary); padding: 0 4px; user-select: none; }
+.drag-handle:active { cursor: grabbing; }
+.device-row[draggable="true"] { cursor: grab; }
+.device-row[draggable="true"]:active { cursor: grabbing; }
 .section-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px; gap: 12px;
   h3 { font-size: 16px; font-weight: 600; margin: 0; color: var(--fnos-text-primary); }
 }

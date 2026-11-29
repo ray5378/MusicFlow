@@ -13,6 +13,7 @@ import {
   getNameOverrides,
   getPeerNameOverride,
   getPlayerDspConfig,
+  getPlayerPageLayout,
   getPlayerRateConfig,
   isPeerHidden,
   listPlayerDspConfigs,
@@ -25,6 +26,7 @@ import {
   setPeerHidden,
   setPeerNameOverride,
   setPlayerDspConfig,
+  setPlayerPageLayout,
   setPlayerRate,
 } from "./shared.js";
 
@@ -42,6 +44,25 @@ app.put("/v1/player-prefs/hidden", async (c) => {
   if (!peerId) return c.json(apiError(BusinessErrorCode.INVALID_PARAM, "errors.renderer.peerIdRequired"), 400);
   setPeerHidden(userId, peerId, body?.hidden === true);
   return c.json({ ok: true, hidden: isPeerHidden(userId, peerId) });
+});
+
+// ===== 播放器页「按用户级手动排序」 =====
+// 只存本人页面顺序:modules = 分区顺序,rows = 每个分区内的设备行顺序。
+// 前端拿到后与插件默认顺序合并(存的找不到就忽略,新出现的接末尾)。
+app.get("/v1/player-prefs/player-page-order", permMiddleware(PERM.RENDERER_USE), (c) => {
+  const userId = c.get("user")?.id || "";
+  return c.json({ layout: getPlayerPageLayout(userId) });
+});
+
+// PUT:整份覆盖保存。Body: { layout: { modules: string[], rows: Record<string,string[]> } }。
+app.put("/v1/player-prefs/player-page-order", permMiddleware(PERM.RENDERER_USE), async (c) => {
+  const userId = c.get("user")?.id || "";
+  const body = await c.req.json().catch(() => ({} as any));
+  const layout = body?.layout;
+  if (!layout || typeof layout !== "object" || Array.isArray(layout)) {
+    return c.json(apiError(BusinessErrorCode.INVALID_PARAM, "errors.common.paramsRequired"), 400);
+  }
+  return c.json({ ok: true, layout: setPlayerPageLayout(userId, layout) });
 });
 
 // ===== 播放器「按用户级」显示名覆盖 =====

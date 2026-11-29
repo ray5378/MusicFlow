@@ -21,13 +21,17 @@ const PLAIN = "hunter2";
 const SALT = "clientsalt123";
 const authQS = (u = "alice") => `u=${u}&t=${md5(PLAIN + SALT)}&s=${SALT}`;
 
-async function call(method: string, path: string, user = "alice") {
+async function call(method: string, path: string, user = "alice", body?: unknown) {
   const url = `/rest/api${path}${path.includes("?") ? "&" : "?"}${authQS(user)}`;
-  const res = await app.request(url, { method });
+  const res = await app.request(url, {
+    method,
+    headers: body === undefined ? {} : { "content-type": "application/json" },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
   const text = await res.text();
-  let body: any = null;
-  try { body = JSON.parse(text); } catch { body = null; }
-  return { status: res.status, body };
+  let parsed: any = null;
+  try { parsed = JSON.parse(text); } catch { parsed = null; }
+  return { status: res.status, body: parsed };
 }
 
 beforeAll(() => {
@@ -84,5 +88,42 @@ describe("GET /v1/player-page/modules", () => {
   it("扫描需要 renderer.use:无授权用户 403", async () => {
     const r = await call("POST", "/v1/player-page/scan", "bob");
     expect(r.status).toBe(403);
+  });
+});
+
+describe("播放器页手动排序偏好", () => {
+  it("按用户保存分区顺序与分区内设备顺序,读回一致", async () => {
+    const layout = {
+      modules: ["group", "local", "dlna", "airplay", "sendspin"],
+      rows: { local: ["local:b", "local:a"], group: ["g2", "g1"] },
+    };
+    const put = await call("PUT", "/v1/player-prefs/player-page-order", "alice", { layout });
+    expect(put.status).toBe(200);
+    expect(put.body.layout).toEqual(layout);
+
+    const get = await call("GET", "/v1/player-prefs/player-page-order", "alice");
+    expect(get.status).toBe(200);
+    expect(get.body.layout).toEqual(layout);
+  });
+
+  it("脏数据被清洗:去重 / 去空 / 非字符串忽略,不报错", async () => {
+    const put = await call("PUT", "/v1/player-prefs/player-page-order", "alice", {
+      layout: { modules: ["group", "group", "", 3, "local"], rows: { local: ["a", "a", null, "b"], "": ["x"] } },
+    });
+    expect(put.status).toBe(200);
+    expect(put.body.layout.modules).toEqual(["group", "local"]);
+    expect(put.body.layout.rows).toEqual({ local: ["a", "b"] });
+  });
+
+  it("布局非法(request 里没有 layout 对象) → 400", async () => {
+    const r = await call("PUT", "/v1/player-prefs/player-page-order", "alice", { layout: "nope" });
+    expect(r.status).toBe(400);
+  });
+
+  it("无 renderer.use 的普通用户读写均 403", async () => {
+    const g = await call("GET", "/v1/player-prefs/player-page-order", "bob");
+    expect(g.status).toBe(403);
+    const p = await call("PUT", "/v1/player-prefs/player-page-order", "bob", { layout: { modules: ["local"] } });
+    expect(p.status).toBe(403);
   });
 });

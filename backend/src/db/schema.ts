@@ -531,6 +531,17 @@ export const playerPrefs = sqliteTable("player_prefs", {
   pk: primaryKey({ columns: [t.ownerUserId, t.peerId] }),
 }));
 
+// player_page_layouts:播放器页「按用户级手动排序」。一个用户一行,存整页顺序:
+//   modules: ["group","local",...]                 —— 五个分区(模块)的先后
+//   rows:    { "local":["local:abc",...], ... }    —— 每个分区内的设备行顺序
+// 只影响本人页面,设备离线/删掉只是暂时不在列表里,顺序仍保留;新增设备自动接末尾。
+// 与 player_prefs(隐藏)/player_name_overrides(改名)一样是纯用户偏好,独立于权限。
+export const playerPageLayouts = sqliteTable("player_page_layouts", {
+  ownerUserId: text("owner_user_id").primaryKey(),
+  layoutJson: text("layout_json").notNull().default("{}"),
+  updatedAt: text("updated_at").default(""),
+});
+
 // player_name_overrides:播放器「按用户级」显示名覆盖。每个用户可给自己视角下的
 // 某台 DLNA/AirPlay 设备/群组(peerId)起显示名,仅影响本人界面/切换器;他人仍显示
 // 各自的改名,设备原始名(alias/name)不受影响。设置与播放器授权/隐藏互相独立。

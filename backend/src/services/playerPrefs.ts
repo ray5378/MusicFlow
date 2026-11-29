@@ -3,7 +3,7 @@
 // 使用),管理员同样受自己的隐藏影响,独立于播放器授权(user_renderer_grants)。
 // peerId = "dlna:<id>" | "airplay:<id>" | "group:<id>"。
 import { db } from "../db/index.js";
-import { playerPrefs, playerNameOverrides } from "../db/schema.js";
+import { playerPrefs, playerNameOverrides, playerPageLayouts } from "../db/schema.js";
 import { eq, and } from "drizzle-orm";
 
 /** 返回该用户隐藏的所有 peerId。ownerUserId 为空时(未登录)恒为空集。 */
@@ -73,8 +73,92 @@ export function setPeerNameOverride(ownerUserId: string, peerId: string, name: s
   else db.insert(playerNameOverrides).values({ ownerUserId, peerId, displayName, updatedAt: now }).run();
 }
 
-/** 抹掉某 peerId 在**所有用户**名下的显示名覆盖与隐藏偏好。
- *
+// ==================== 播放器页「按用户级手动排序」 ====================
+// 一个用户一行 JSON:分区(模块)顺序 + 每个分区内的设备行顺序。只影响本人页面,
+// 设备离线/删除只是暂时不在列表里,顺序仍保留;新增模块/设备自动接末尾。
+
+export interface PlayerPageLayout {
+  modules: string[];
+  rows: Record<string, string[]>;
+}
+
+const MAX_LAYOUT_MODULES = 100;
+const MAX_LAYOUT_ROW_GROUPS = 100;
+const MAX_LAYOUT_ROWS_PER_MODULE = 500;
+
+/** 只留非空字符串、去重、截断超长 —— 脏 JSON 不能让页面崩。 */
+function cleanKeyList(input: unknown, max: number): string[] {
+  if (!Array.isArray(input)) return [];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const item of input) {
+    if (typeof item !== "string") continue;
+    const key = item.trim();
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    out.push(key);
+    if (out.length >= max) break;
+  }
+  return out;
+}
+
+/** 把任意入参清洗成可安全落库/下发的布局。空对象 ⇒ `{modules:[],rows:{}}`。 */
+export function sanitizePlayerPageLayout(input: unknown): PlayerPageLayout {
+  const obj = (input && typeof input === "object" && !Array.isArray(input))
+    ? input as Record<string, unknown>
+    : {};
+  const modules = cleanKeyList(obj.modules, MAX_LAYOUT_MODULES);
+  const rows: Record<string, string[]> = {};
+  const rawRows = obj.rows;
+  if (rawRows && typeof rawRows === "object" && !Array.isArray(rawRows)) {
+    for (const [rawKey, value] of Object.entries(rawRows as Record<string, unknown>)) {
+      if (Object.keys(rows).length >= MAX_LAYOUT_ROW_GROUPS) break;
+      const moduleId = rawKey.trim();
+      if (!moduleId) continue;
+      const keys = cleanKeyList(value, MAX_LAYOUT_ROWS_PER_MODULE);
+      if (keys.length > 0) rows[moduleId] = keys;
+    }
+  }
+  return { modules, rows };
+}
+
+/** 读该用户的页面顺序;没存过 / 坏 JSON ⇒ 空布局(页面回默认顺序)。 */
+export function getPlayerPageLayout(ownerUserId: string): PlayerPageLayout {
+  if (!ownerUserId) return { modules: [], rows: {} };
+  const r = db.select().from(playerPageLayouts)
+    .where(eq(playerPageLayouts.ownerUserId, ownerUserId)).get();
+  if (!r?.layoutJson) return { modules: [], rows: {} };
+  try {
+    return sanitizePlayerPageLayout(JSON.parse(r.layoutJson));
+  } catch {
+    return { modules: [], rows: {} };
+  }
+}
+
+/** 整份覆盖保存该用户的页面顺序,返回清洗后的实际落库值。 */
+export function setPlayerPageLayout(ownerUserId: string, input: unknown): PlayerPageLayout {
+  const layout = sanitizePlayerPageLayout(input);
+  if (!ownerUserId) return layout;
+  const now = new Date().toISOString();
+  const layoutJson = JSON.stringify(layout);
+  const existing = db.select().from(playerPageLayouts)
+    .where(eq(playerPageLayouts.ownerUserId, ownerUserId)).get();
+  if (existing) {
+    db.update(playerPageLayouts).set({ layoutJson, updatedAt: now })
+      .where(eq(playerPageLayouts.ownerUserId, ownerUserId)).run();
+  } else {
+    db.insert(playerPageLayouts).values({ ownerUserId, layoutJson, updatedAt: now }).run();
+  }
+  return layout;
+}
+
+/** 用户被删除时清掉其页面顺序(与 hidden/改名同一清理口径)。 */
+export function purgePlayerPageLayout(ownerUserId: string): void {
+  if (!ownerUserId) return;
+  db.delete(playerPageLayouts).where(eq(playerPageLayouts.ownerUserId, ownerUserId)).run();
+}
+
+/** 抹掉某 peerId 在**所有用户**名下的显示名覆盖与隐藏偏好。 *
  *  用于「解绑 / 删除设备」:设备既然被解绑,谁都不该再保留它的改名与隐藏 ——
  *  否则它下次连上来会带着旧名字「复活」,而用户以为自己已经清干净了。
  *  刻意不按 ownerUserId 过滤 —— 解绑是设备级动作,不该只清发起人的那一份。

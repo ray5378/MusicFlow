@@ -644,6 +644,14 @@ export function initDatabase() {
     );
     CREATE INDEX IF NOT EXISTS idx_player_prefs_owner ON player_prefs(owner_user_id);
 
+    -- 播放器页「按用户级手动排序」:一个用户一行,JSON 存分区顺序 + 每个分区的设备顺序。
+    CREATE TABLE IF NOT EXISTS player_page_layouts (
+      owner_user_id TEXT PRIMARY KEY,
+      layout_json TEXT NOT NULL DEFAULT '{}',
+      updated_at TEXT DEFAULT '',
+      FOREIGN KEY (owner_user_id) REFERENCES users(id)
+    );
+
     -- 播放器「按用户级」显示名覆盖:用户给自己视角下的设备/群组起名,只影响本人。
     CREATE TABLE IF NOT EXISTS player_name_overrides (
       owner_user_id TEXT NOT NULL,
