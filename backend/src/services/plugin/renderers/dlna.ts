@@ -151,14 +151,15 @@ export const dlnaRendererPlugin: RendererPlugin = {
   },
 
   // ---- 播放器页模块(B3):协议数据在本插件归一化,壳只认 DTO ----
-  playerPageModules(): PlayerPageModuleSchema[] {
+  playerPageModules(ctx: PlayerPageContext): PlayerPageModuleSchema[] {
     return [{
       id: "dlna",
       titleKey: "groups.dlnaDevices",
       emptyKey: "groups.noDlnaDevices",
       icon: "Monitor",
       order: 20,
-      supportsScan: true,
+      // 扫描与 /v1/dlna/scan 同权限(renderer.use);无权限不显示点了必 403 的按钮。
+      supportsScan: !!ctx?.perms?.use,
       layout: "list",
       moduleActions: [],
     }];
@@ -178,21 +179,13 @@ export const dlnaRendererPlugin: RendererPlugin = {
             component: "audio-output",
             componentProps: { peerIds: [peerId], title: name },
           });
+          // 与旧页一致:改名是**每用户显示名**(playerPrefs),不写全局设备 alias。
           actions.push({
             key: "rename",
             labelKey: "groups.rename",
             icon: "Pencil",
-            dialog: {
-              titleKey: "groups.renameDevice",
-              fields: [{
-                key: "alias", labelKey: "groups.rename", type: "text",
-                defaultValue: d.alias || "", maxlength: 50,
-                placeholderKey: "groups.renameDevicePlaceholder",
-                helpKey: "groups.renameDeviceTip",
-              }],
-            },
-            request: { method: "PUT", url: `/v1/dlna/devices/${encodeURIComponent(d.id)}`, body: { alias: "{{alias}}" } },
-            successKey: "groups.renamed",
+            clientAction: "rename-peer",
+            componentProps: { peerId },
           });
         }
         if (ctx.perms.manage) {

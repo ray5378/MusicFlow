@@ -640,6 +640,8 @@ export interface PlayerPageFieldSchema {
   pattern?: string;
   placeholderKey?: string;
   helpKey?: string;
+  /** 数字字段专用:弹窗内显示「归零」按钮的 i18n key(如成员延迟 reset)。 */
+  resetKey?: string;
 }
 
 export interface PlayerPageActionSchema {
@@ -656,7 +658,9 @@ export interface PlayerPageActionSchema {
   /** 组件入参(如 { peerIds, title } / { clientId })。 */
   componentProps?: Record<string, unknown>;
   /** 行级客户端动作:壳调用既有 store 方法,不发请求。 */
-  clientAction?: "switch-peer" | "rename-peer";
+  clientAction?: "switch-peer" | "rename-peer" | "copy-text";
+  /** 按钮置灰(如群组无在线成员时禁用「控制」/「测试延迟」)。 */
+  disabled?: boolean;
   /** 动作请求;clientAction 存在时可省略。 */
   request?: {
     method: "GET" | "POST" | "PUT" | "DELETE";
@@ -683,7 +687,13 @@ export interface PlayerPageRow {
   renamed?: boolean;
   /** 本机行专用:peerId(壳渲染隐藏开关并用其调用 setPeerHidden)。 */
   peerId?: string;
-  tags: { textKey?: string; text?: string; type: "info" | "success" | "warning" | "danger" }[];
+  tags: {
+    textKey?: string;
+    text?: string;
+    type: "info" | "success" | "warning" | "danger";
+    /** textKey 的插值参数(如在线台数 {count})。 */
+    textParams?: Record<string, unknown>;
+  }[];
   actions: PlayerPageActionSchema[];
   /** card 布局专用:成员/汇总行。 */
   children?: PlayerPageRow[];
@@ -696,12 +706,16 @@ export interface PlayerPageModuleSchema {
   pluginId?: string;
   titleKey: string;
   noteKey?: string;
+  /** noteKey 的插值参数(如 ws 地址)。 */
+  noteParams?: Record<string, unknown>;
   emptyKey: string;
   icon: string;
   order: number;
   /** 模块级权限:renderer.use / renderer.manage;缺省 = 登录即可见。 */
   permission?: string;
   supportsScan: boolean;
+  /** 卡片可见时的静默刷新间隔(ms;缺省不轮询)。用于设备 API 连接态等易陈旧信息。 */
+  pollMs?: number;
   layout: "list" | "card";
   /** 由注册中心回填:`/v1/player-page/modules/<id>/rows`。 */
   rowsUrl?: string;

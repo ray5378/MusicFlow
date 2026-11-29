@@ -46,10 +46,11 @@ const DB_INDEX = "backend/src/db/index.ts";
 const DB_SCHEMA = "backend/src/db/schema.ts";
 const FLOW = "backend/src/services/audio/flow.ts";
 const DIALOG = "frontend/src/components/OutputConfigDialog.vue";
-// B3 起播放器页实现迁到 LegacyGroupsPage.vue,index.vue 只做灰度择页;入口断言仍钉实现文件。
-const GROUPS_PAGE = "frontend/src/views/Groups/LegacyGroupsPage.vue";
+// 旧页已删除:播放器页统一由 PlayerPageShell + 插件 schema 渲染,入口断言钉壳与插件。
 const PLAYER_PAGE_SHELL = "frontend/src/views/Groups/PlayerPageShell.vue";
+const PLAYER_PAGE_DIALOGS = "frontend/src/components/playerPageDialogs.ts";
 const PLUGIN_DLNA = "backend/src/services/plugin/renderers/dlna.ts";
+const PLUGIN_SENDSPIN = "backend/src/services/plugin/renderers/sendspin.ts";
 const PLUGIN_GROUP = "backend/src/services/plugin/playerPage/group.ts";
 const ZH = "frontend/src/locales/zh-CN.json";
 const EN = "frontend/src/locales/en-US.json";
@@ -175,11 +176,12 @@ mustLive(REST_INDEX, "resolveTargetBits(flowRateKey) === 24 ? 24 : 16", 1, "flow
 // 「控件搬家」没有任何测试能发现 —— 只能钉住入口符号。
 mustLive(DIALOG, "player-prefs/rate", 1, "输出配置弹窗必须走 /rest/api/v1/player-prefs/rate 读写");
 mustLive(DIALOG, "bits", 1, "弹窗必须有位深控件(与采样率同一个弹窗,用户 2026-10-08 拍板)");
-mustLive(GROUPS_PAGE, "OutputConfigDialog", 2, "「播放器」页(Groups)必须 import 并使用 OutputConfigDialog(用户报的正是「播放器页看不到入口」)");
-mustLive(GROUPS_PAGE, "openOutputConfig(", 4, "入口必须挂在三处:DLNA 行 + Sendspin 行 + 群组卡片(定义 1 + 调用 3)");
-// 插件化后的新壳:入口由插件声明下发(component: "audio-output"),壳负责开弹窗。
-mustLive(PLAYER_PAGE_SHELL, '"audio-output"', 1, "新播放器页壳必须支持 audio-output 组件弹窗(否则插件声明的入口无人响应)");
+mustLive(PLAYER_PAGE_DIALOGS, "OutputConfigDialog", 1, "通用弹窗注册表必须把 audio-output 指向 OutputConfigDialog(用户报的正是「播放器页看不到入口」)");
+mustLive(PLAYER_PAGE_SHELL, "AudioOutputDialog", 2, "播放器页壳必须 import 并使用 AudioOutputDialog");
+// 入口由插件声明下发(component: "audio-output"),壳负责开弹窗;三处入口都要在。
+mustLive(PLAYER_PAGE_SHELL, '"audio-output"', 1, "播放器页壳必须支持 audio-output 组件弹窗(否则插件声明的入口无人响应)");
 mustLive(PLUGIN_DLNA, 'component: "audio-output"', 1, "DLNA 插件行必须声明输出配置入口");
+mustLive(PLUGIN_SENDSPIN, 'component: "audio-output"', 1, "Sendspin 插件行必须声明输出配置入口");
 mustLive(PLUGIN_GROUP, 'component: "audio-output"', 1, "群组插件行必须声明输出配置入口");
 must(ZH, '"outputConfig"', 1, "中文文案 groups.outputConfig 必须存在");
 must(EN, '"outputConfig"', 1, "英文文案 groups.outputConfig 必须存在");

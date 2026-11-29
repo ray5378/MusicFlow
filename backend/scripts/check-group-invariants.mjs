@@ -258,10 +258,11 @@ const SPIN_IPC = "backend/src/services/sendspin/ipcProtocol.ts";
 const SPIN_SUPERVISOR = "backend/src/services/sendspin/supervisor.ts";
 const SPIN_CHILD_MAIN = "backend/src/services/sendspin/childMain.ts";
 const SPIN_INDEX = "backend/src/services/sendspin/index.ts";
-// B3 起播放器页实现迁到 LegacyGroupsPage.vue,index.vue 只做灰度择页:
-// 页面相关的断言必须两个文件合起来看,否则实现搬家后守卫会读空并假红/假绿。
+// 旧页已删除:播放器页 = index.vue + PlayerPageShell.vue,协议/群组逻辑在插件里。
+// 页面相关的断言必须把壳与其插件实现合起来看,否则实现搬家后守卫会读空并假红/假绿。
 const GROUPS_INDEX_VUE = "frontend/src/views/Groups/index.vue";
-const GROUPS_VUE = "frontend/src/views/Groups/LegacyGroupsPage.vue";
+const GROUPS_VUE = "frontend/src/views/Groups/PlayerPageShell.vue";
+const GROUP_PAGE_PLUGIN = "backend/src/services/plugin/playerPage/group.ts";
 const groupsPageCode = () => code(GROUPS_INDEX_VUE) + "\n" + code(GROUPS_VUE);
 const groupsPageRaw = () => read(GROUPS_INDEX_VUE) + "\n" + read(GROUPS_VUE);
 
@@ -379,16 +380,17 @@ console.log("===== G2 DLNA 不得入组(后端 kind allowlist 必须存在 + 前
     setGuard && deltaGuard,
     `setMembers=${setGuard} applyMemberDelta=${deltaGuard} —— 缺任一个即可用另一个口把 DLNA 塞进组`,
   );
-  const vue = stripComments(groupsPageRaw());
-  const candSeg = sliceBetween(vue, "const selectableDevices", "\n});");
+  // 旧页删除后候选由 group-page 插件的 memberCandidates() 组装。
+  const gp = stripComments(code(GROUP_PAGE_PLUGIN));
+  const candSeg = sliceBetween(gp, "async function memberCandidates", "\n}\n");
   check(
-    "前端候选只由 airplay:/sendspin: 两个数据源拼装(不并入 DLNA 设备)",
+    "建组候选只由 airplay:/sendspin: 两个数据源拼装(不并入 DLNA 设备)",
     candSeg !== null &&
       candSeg.includes("`airplay:${") &&
       candSeg.includes("`sendspin:${") &&
       count(candSeg, "dlna:") === 0,
     candSeg === null
-      ? miss("selectableDevices 计算属性")
+      ? miss("memberCandidates")
       : `候选里出现 dlna: 前缀 ${count(candSeg, "dlna:")} 处 ⇒ 用户能把 DLNA 勾进组`,
   );
 }
@@ -1459,16 +1461,17 @@ console.log("===== G19 切歌等待后端自适应(手动口已删+分档lead+�
     miss("GET delays 的 delayTest 回显字段"),
   );
 
-  // --- j) 前端:每组独立运行态 + 停止走 .../delay-test/stop ---
-  const fe = groupsPageRaw();
-  const feOk = fe.includes("const delayTesting = ref<Record<string, boolean>>({});") &&
-    fe.includes("const delayTestBusy = ref<Record<string, boolean>>({});") &&
-    fe.includes('`/rest/api/v1/groups/${g.id}/delay-test${running ? "/stop" : ""}`') &&
-    fe.includes("delayTesting.value[g.id] = !!r.data?.delayTest;");
+  // --- j) 播放器页:每组运行态来自服务端,动作按当前态切 start/stop ---
+  const gp = stripComments(code(GROUP_PAGE_PLUGIN));
+  const feOk = gp.includes("isGroupDelayTestActive(g.id)") &&
+    gp.includes('/delay-test${delayTestRunning ? "/stop" : ""}') &&
+    gp.includes('"groups.delayTestStop"') &&
+    gp.includes('"groups.delayTestStarted"') &&
+    gp.includes('"groups.delayTestStopped"');
   check(
-    "G20 前端每组独立按钮:运行态/忙碌态按 g.id 分表,动作按当前态切 start/stop,并从 GET delays 回读状态",
+    "G20 播放器页每组独立按钮:运行态按 g.id 回读,动作按当前态切 start/stop",
     feOk,
-    `前端=${feOk} ⇒ 共用全局布尔 = 一台设备在测试时全组按钮都变「停止」`,
+    `插件=${feOk} ⇒ 共用/缺失运行态 = 一台设备在测试时全组按钮都变「停止」或根本停不下来`,
   );
 }
 

@@ -259,10 +259,13 @@ export const sendspinRendererPlugin: RendererPlugin = {
     return [{
       id: "sendspin",
       titleKey: "groups.sendspinDevices",
+      noteKey: "groups.sendspinPageNote",
       emptyKey: "groups.noSendspinDevices",
       icon: "Speaker",
       order: 40,
-      supportsScan: true,
+      supportsScan: !!ctx?.perms?.use,
+      // 6053(ESPHome)连接态由服务端后台维护,页面可见时静默刷新(旧页 20s)。
+      pollMs: 20_000,
       layout: "list",
       // 旧页的「添加播放器」属于管理入口(POST /v1/sendspin/dial = adminMiddleware)。
       // 新页默认生效后这个入口随旧页一起下线,等于管理员再也无法手动添加监听中的
@@ -315,21 +318,41 @@ export const sendspinRendererPlugin: RendererPlugin = {
     // 在线拨号连接的 host:port —— 对应的「已记住的拨号目标」不再单独出行。
     const onlineDialKeys = new Set<string>();
     const rows: PlayerPageRow[] = [];
+    // 6053 桥接快照(按 host 索引):行内「已连接/未连接」必须反映实际握手结果,
+    // 不能只看有没有填密钥。读不到就当未连接,不影响设备行本身。
+    const esphomeConnectedByHost = new Map<string, boolean>();
+    try {
+      const { sendspinEsphomeStatus } = await import("../../../services/sendspin/index.js");
+      const st = await sendspinEsphomeStatus();
+      for (const d of ((st?.devices ?? []) as any[])) {
+        if (d?.host) esphomeConnectedByHost.set(String(d.host), !!d.connected);
+      }
+    } catch { /* 忽略 */ }
     const build = (dev: {
       clientId: string; name: string; roles?: string[]; legacy?: boolean; paired?: boolean;
       approved?: boolean; disabled?: boolean; host?: string; port?: number; online: boolean;
+      esphomeConnected?: boolean;
     }): PlayerPageRow => {
       const cid = dev.clientId;
       const name = dev.name || cid;
       const shortId = cid.length > 12 ? `…${cid.slice(-8)}` : cid;
-      const actions: PlayerPageRow["actions"] = [{
-        key: "rename",
-        labelKey: "groups.rename",
-        icon: "Pencil",
-        clientAction: "rename-peer",
-        componentProps: { peerId: `sendspin:${cid}` },
-      }];
+      const actions: PlayerPageRow["actions"] = [];
       if (ctx.perms.use) {
+        // 音频输出(采样率 + 位深):与 DLNA 设备行 / 群组同入口。
+        actions.push({
+          key: "output",
+          labelKey: "groups.outputConfig",
+          icon: "SlidersHorizontal",
+          component: "audio-output",
+          componentProps: { peerIds: [`sendspin:${cid}`], title: name },
+        });
+        actions.push({
+          key: "rename",
+          labelKey: "groups.rename",
+          icon: "Pencil",
+          clientAction: "rename-peer",
+          componentProps: { peerId: `sendspin:${cid}` },
+        });
         actions.push({
           key: "device-volume",
           labelKey: "groups.sendspinDeviceVolume",
@@ -355,7 +378,8 @@ export const sendspinRendererPlugin: RendererPlugin = {
           component: "esphome-key",
           componentProps: { clientId: cid, name },
         });
-        if (!dev.online) {
+        // 在线设备同样可禁用(旧页一致);离线且未禁用的不显示该按钮。
+        if (dev.online || dev.disabled) {
           actions.push({
             key: "disabled",
             labelKey: dev.disabled ? "groups.enable" : "groups.disable",
@@ -364,6 +388,8 @@ export const sendspinRendererPlugin: RendererPlugin = {
             request: { method: "PUT", url: `/v1/sendspin/devices/${encodeURIComponent(cid)}/disabled`, body: { disabled: !dev.disabled } },
             successKey: dev.disabled ? "groups.enabledNamed" : "groups.disabledNamed",
           });
+        }
+        if (!dev.online) {
           actions.push({
             key: "delete",
             labelKey: "groups.delete",
@@ -376,8 +402,14 @@ export const sendspinRendererPlugin: RendererPlugin = {
         }
       }
       if (ctx.isAdmin) {
-        if (!dev.paired && !dev.legacy && !dev.approved) {
-          actions.push({
+        // 审批 / 撤销审批:只对在线、未配对、非 legacy、未禁用的设备(旧页同判据)。
+        if (dev.online && !dev.paired && !dev.legacy && !dev.disabled) {
+          actions.push(dev.approved ? {
+            key: "unapprove",
+            labelKey: "groups.sendspinUnapprove",
+            icon: "X",
+            request: { method: "POST", url: "/v1/sendspin/approve", body: { clientId: cid, approved: false } },
+          } : {
             key: "approve",
             labelKey: "groups.sendspinApprove",
             icon: "Check",
@@ -385,7 +417,9 @@ export const sendspinRendererPlugin: RendererPlugin = {
             successKey: "groups.sendspinApproved",
           });
         }
-        if (dev.paired) {
+        // 解绑一次只解一层、配对优先(旧页语义):
+        //   已配对 → 清配对;否则若被服务端记住拨号目标 → 撤销自动重拨。
+        if (dev.paired && !dev.disabled) {
           actions.push({
             key: "unpair",
             labelKey: "groups.sendspinUnpair",
@@ -395,11 +429,7 @@ export const sendspinRendererPlugin: RendererPlugin = {
             request: { method: "POST", url: "/v1/sendspin/unpair", body: { clientId: cid } },
             successKey: "groups.sendspinUnpaired",
           });
-        }
-        // 明文直连 legacy 设备没有配对记录可解 —— 旧页的「解绑」解的是
-        // 「服务端记住的拨号目标」:撤销重连,连接保持、行仍在线。
-        // 新页默认生效后若丢了这条,管理员就无法停止对它的自动重拨。
-        if (dev.legacy && dev.host) {
+        } else if (dev.host) {
           actions.push({
             key: "unbind-target",
             labelKey: "groups.sendspinUnpair",
@@ -426,8 +456,17 @@ export const sendspinRendererPlugin: RendererPlugin = {
         available: !!dev.online,
         disabled: !!dev.disabled,
         tags: [
-          ...(dev.legacy ? [{ textKey: "groups.sendspinLegacy", type: "info" as const }] : []),
-          ...(dev.paired ? [{ textKey: "groups.sendspinPaired", type: "success" as const }] : [{ textKey: "groups.sendspinUnpaired", type: "info" as const }]),
+          // 三者互斥:已配对 / 明文直连(legacy) / 未配对。
+          ...(dev.paired
+            ? [{ textKey: "groups.sendspinPaired", type: "success" as const }]
+            : dev.legacy
+              ? [{ textKey: "groups.sendspinLegacy", type: "info" as const }]
+              : [{ textKey: "groups.sendspinUnpaired", type: "info" as const }]),
+          // 设备 API(6053)通断:与「怎么连的」并排的独立指示(旧页同款)。
+          ...(dev.legacy && dev.online ? [{
+            textKey: dev.esphomeConnected ? "groups.sendspinLinkOn" : "groups.sendspinLinkOff",
+            type: dev.esphomeConnected ? "success" as const : "info" as const,
+          }] : []),
           ...(!dev.paired && !dev.legacy && dev.approved ? [{ textKey: "groups.sendspinApproved", type: "info" as const }] : []),
           ...(dev.online ? [] : [{ textKey: "groups.offline", type: "warning" as const }]),
           ...(dev.disabled ? [{ textKey: "common.disabled", type: "danger" as const }] : []),
@@ -454,6 +493,7 @@ export const sendspinRendererPlugin: RendererPlugin = {
         // 「解绑」据此撤销自动重拨(明文直连 legacy 没有配对记录可解)。
         host: conn.dialed ? String(conn.dialHost || "") : undefined,
         port: conn.dialed ? (Number(conn.dialPort) || 0) : undefined,
+        esphomeConnected: esphomeConnectedByHost.get(String(conn.remoteHost || "")) ?? false,
       }));
     }
     const offline = new Map<string, boolean>();

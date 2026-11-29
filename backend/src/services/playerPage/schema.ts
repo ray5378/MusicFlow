@@ -68,7 +68,7 @@ function validateAction(path: string, a: PlayerPageActionSchema): void {
   if (a.component !== undefined && !["audio-output", "pairing", "device-volume", "esphome-key"].includes(a.component)) {
     fail(`${path}.component`, `unknown component "${a.component}"`);
   }
-  if (a.clientAction !== undefined && !["switch-peer", "rename-peer"].includes(a.clientAction)) {
+  if (a.clientAction !== undefined && !["switch-peer", "rename-peer", "copy-text"].includes(a.clientAction)) {
     fail(`${path}.clientAction`, `unknown clientAction "${a.clientAction}"`);
   }
   if (!a.request && !a.component && !a.clientAction) {

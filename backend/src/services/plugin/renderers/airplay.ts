@@ -175,7 +175,7 @@ export const airplayRendererPlugin: RendererPlugin = {
   },
 
   // ---- 播放器页模块(B3) ----
-  playerPageModules(): PlayerPageModuleSchema[] {
+  playerPageModules(ctx: PlayerPageContext): PlayerPageModuleSchema[] {
     return [{
       id: "airplay",
       titleKey: "groups.airplayDevices",
@@ -183,7 +183,7 @@ export const airplayRendererPlugin: RendererPlugin = {
       emptyKey: "groups.noAirplayDevices",
       icon: "Airplay",
       order: 30,
-      supportsScan: true,
+      supportsScan: !!ctx?.perms?.use,
       layout: "list",
       moduleActions: [],
     }];
@@ -194,33 +194,28 @@ export const airplayRendererPlugin: RendererPlugin = {
       .map((d) => {
         const peerId = `airplay:${d.id}`;
         const actions: PlayerPageRow["actions"] = [];
-        if (ctx.perms.manage && d.ap2Capable && !d.ap2Paired) {
+        // 已配对设备同样要能「重新配对」(设备重置/换钥匙串后需重走一次)。
+        if (ctx.perms.manage && d.ap2Capable) {
           actions.push({
             key: "pair",
-            labelKey: "groups.airplayPair",
+            labelKey: d.ap2Paired ? "groups.airplayRepair" : "groups.airplayPair",
             icon: "Pin",
             variant: "primary",
             component: "pairing",
             componentProps: { deviceId: d.id, name: d.displayName },
           });
         }
-        if (ctx.perms.manage) {
+        // 与旧页一致:改名是**每用户显示名**(renderer.use 即可),不写全局设备 alias。
+        if (ctx.perms.use) {
           actions.push({
             key: "rename",
             labelKey: "groups.rename",
             icon: "Pencil",
-            dialog: {
-              titleKey: "groups.renameDevice",
-              fields: [{
-                key: "alias", labelKey: "groups.rename", type: "text",
-                defaultValue: d.alias || "", maxlength: 50,
-                placeholderKey: "groups.renameDevicePlaceholder",
-                helpKey: "groups.renameDeviceTip",
-              }],
-            },
-            request: { method: "PUT", url: `/v1/airplay/devices/${encodeURIComponent(d.id)}`, body: { alias: "{{alias}}" } },
-            successKey: "groups.renamed",
+            clientAction: "rename-peer",
+            componentProps: { peerId },
           });
+        }
+        if (ctx.perms.manage) {
           actions.push({
             key: "disabled",
             labelKey: d.disabled ? "groups.enable" : "groups.disable",
@@ -252,8 +247,12 @@ export const airplayRendererPlugin: RendererPlugin = {
           disabled: !!d.disabled,
           renamed: !!d.alias,
           tags: [
+            ...(d.ap2Capable ? [{ text: "AP2", type: "info" as const }] : []),
             ...(d.ap2Capable ? [{ textKey: d.ap2Paired ? "groups.airplayPaired" : "groups.airplayUnpaired", type: "info" as const }] : []),
+            // 链路状态与旧页一致:在网(mDNS 可见)才亮「已连接」。
+            ...(d.available ? [{ textKey: "groups.airplayLinkOn", type: "success" as const }] : []),
             ...(d.available ? [] : [{ textKey: "groups.offline", type: "warning" as const }]),
+            ...(d.supportsRsa ? [{ textKey: "groups.rsaEnc", type: "info" as const }] : [{ textKey: "groups.noEnc", type: "info" as const }]),
             ...(d.disabled ? [{ textKey: "common.disabled", type: "danger" as const }] : []),
             ...(d.alias ? [{ textKey: "groups.renamed", type: "warning" as const }] : []),
           ],

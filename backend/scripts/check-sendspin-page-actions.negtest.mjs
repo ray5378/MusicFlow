@@ -46,7 +46,8 @@ export const spin = {
     const onlineDialKeys = new Set<string>();
     const knownHosts = new Set<string>();
     for (const dev of [] as any[]) {
-      if (dev.legacy && dev.host) rows.push({} as any);
+      if (dev.paired) rows.push({} as any);
+      else if (dev.host) rows.push({} as any);
     }
     const { listDialTargets } = await import("../../../services/sendspin/index.js");
     const targets = await listDialTargets();
@@ -144,8 +145,8 @@ expectCase(
 );
 
 expectCase(
-  "在线明文直连设备的解绑入口被删",
-  { [FILES.renderer]: RENDERER_OK.replace("if (dev.legacy && dev.host)", "if (false)") },
+  "拨号目标/明文直连设备的解绑入口被删",
+  { [FILES.renderer]: RENDERER_OK.replace("else if (dev.host)", "else if (false)") },
   1,
   "[SPIN-ROW]",
 );

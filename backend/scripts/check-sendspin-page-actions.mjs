@@ -72,7 +72,7 @@ const CHECKS = [
       { re: /listDialTargets\(\)/, desc: "行数据必须并入已记住的拨号目标" },
       { re: /sendspin:target:/, desc: "拨号目标行缺少稳定的行键" },
       { re: /url:\s*"\/v1\/sendspin\/dial-targets"/, desc: "拨号目标行必须下发解绑(DELETE dial-targets)" },
-      { re: /dev\.legacy\s*&&\s*dev\.host/, desc: "在线明文直连设备缺失「解绑」入口" },
+      { re: /else if \(dev\.host\)/, desc: "在线/离线被记住的拨号目标缺失「解绑」入口" },
       { re: /onlineDialKeys/, desc: "在线拨号连接必须去重(不与已记住目标重复出行)" },
       { re: /knownHosts/, desc: "离线目标必须按 host 与已有档案行去重" },
     ],

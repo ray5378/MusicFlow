@@ -61,6 +61,7 @@
             :key="a.key"
             size="small"
             :type="buttonType(a.variant)"
+            :disabled="a.disabled"
             @click="runAction(m, a, null)"
           >
             <MfIcon :name="a.icon" />{{ t(a.labelKey) }}
@@ -70,7 +71,7 @@
           </el-button>
         </div>
       </div>
-      <div v-if="m.schema.noteKey" class="section-note">{{ t(m.schema.noteKey) }}</div>
+      <div v-if="m.schema.noteKey" class="section-note">{{ t(m.schema.noteKey, m.schema.noteParams ?? {}) }}</div>
 
       <div class="devices-box" v-loading="m.loading && m.rows.length === 0">
         <div v-if="m.error" class="section-error">
@@ -91,7 +92,7 @@
             <MfIcon :name="row.icon" class="device-row-icon" :class="{ offline: !row.available || row.disabled }" />
             <div class="device-row-info">
               <div class="device-row-name">
-                {{ row.title }}
+                {{ rowTitle(row) }}
                 <el-tag v-if="showRenamedTag(row)" size="small" type="warning">{{ t('groups.renamed') }}</el-tag>
                 <span v-if="showOfflineTag(row)" class="device-offline-tag">{{ t('groups.offline') }}</span>
                 <el-tag v-if="showDisabledTag(row)" size="small" type="danger">{{ t('common.disabled') }}</el-tag>
@@ -127,6 +128,7 @@
                 :key="a.key"
                 size="small"
                 :type="buttonType(a.variant)"
+            :disabled="a.disabled"
                 :plain="a.variant !== 'primary' && a.variant !== 'danger'"
                 @click="runAction(m, a, row)"
               >
@@ -145,7 +147,7 @@
               <MfIcon :name="child.icon" class="device-row-icon" :class="{ offline: !child.available || child.disabled }" />
               <div class="device-row-info">
                 <div class="device-row-name">
-                  {{ child.title }}
+                  {{ rowTitle(child) }}
                   <span v-if="showOfflineTag(child)" class="device-offline-tag">{{ t('groups.offline') }}</span>
                   <el-tag
                     v-for="(tag, i) in child.tags || []"
@@ -173,6 +175,7 @@
                   :key="a.key"
                   size="small"
                   :type="buttonType(a.variant)"
+            :disabled="a.disabled"
                   :plain="a.variant !== 'primary' && a.variant !== 'danger'"
                   @click="runAction(m, a, child)"
                 >
@@ -228,14 +231,21 @@
             :inputmode="f.inputmode"
             :placeholder="f.placeholderKey ? t(f.placeholderKey) : undefined"
           />
-          <el-input-number
-            v-else-if="f.type === 'number'"
-            v-model="fieldDialog.values[f.key]"
-            :min="f.min"
-            :max="f.max"
-            :step="f.step"
-            style="width: 100%"
-          />
+          <template v-else-if="f.type === 'number'">
+            <el-input-number
+              v-model="fieldDialog.values[f.key]"
+              :min="f.min"
+              :max="f.max"
+              :step="f.step"
+              style="width: 100%"
+            />
+            <el-button
+              v-if="f.resetKey"
+              size="small"
+              text
+              @click="fieldDialog.values[f.key] = 0"
+            >{{ t(f.resetKey) }}</el-button>
+          </template>
           <el-switch v-else-if="f.type === 'switch'" v-model="fieldDialog.values[f.key]" />
           <el-select
             v-else-if="f.type === 'select'"
@@ -269,7 +279,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from "vue";
+import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, reactive, ref, watch } from "vue";
 import { useI18n } from "vue-i18n";
 import { ElMessage, ElMessageBox } from "element-plus";
 import api from "@/api";
@@ -311,6 +321,7 @@ interface PlayerPageFieldSchema {
   pattern?: string;
   placeholderKey?: string;
   helpKey?: string;
+  resetKey?: string;
 }
 
 interface PlayerPageActionSchema {
@@ -322,7 +333,8 @@ interface PlayerPageActionSchema {
   dialog?: { titleKey: string; fields: PlayerPageFieldSchema[] };
   component?: "audio-output" | "pairing" | "device-volume" | "esphome-key";
   componentProps?: Record<string, unknown>;
-  clientAction?: "switch-peer" | "rename-peer";
+  clientAction?: "switch-peer" | "rename-peer" | "copy-text";
+  disabled?: boolean;
   request?: { method: "GET" | "POST" | "PUT" | "DELETE"; url: string; body?: Record<string, unknown> };
   errorKeyMap?: Record<string, string>;
   successKey?: string;
@@ -335,6 +347,7 @@ interface PlayerPageTagSchema {
   textKey?: string;
   text?: string;
   type: PlayerPageTagType;
+  textParams?: Record<string, unknown>;
 }
 
 interface PlayerPageRow {
@@ -358,11 +371,13 @@ interface PlayerPageModuleSchema {
   pluginId?: string;
   titleKey: string;
   noteKey?: string;
+  noteParams?: Record<string, unknown>;
   emptyKey: string;
   icon: string;
   order: number;
   permission?: string;
   supportsScan: boolean;
+  pollMs?: number;
   layout: "list" | "card";
   rowsUrl?: string;
   moduleActions: PlayerPageActionSchema[];
@@ -391,8 +406,6 @@ interface DialogOption {
 
 const { t } = useI18n();
 const playerStore = usePlayerStore();
-
-const emit = defineEmits<{ (e: "unsupported"): void }>();
 
 const modules = ref<ModuleState[]>([]);
 const loadingModules = ref(false);
@@ -596,9 +609,11 @@ async function loadModules(): Promise<void> {
     // 分区也按用户顺序排；新插件带来的新模块接末尾（保持后端默认 order）。
     modules.value = sortByOrder(states, stored.modules, (m) => m.schema.id);
     await Promise.all(modules.value.map((m) => loadRows(m)));
+    startPolling();
   } catch (e: unknown) {
     if (isNotFound(e)) {
-      emit("unsupported");
+      // 旧服务端没有统一播放器页接口:旧页已删除,这里明确报错而不是留白。
+      modulesError.value = t("groups.moduleLoadFailed");
       return;
     }
     modulesError.value = apiErrorText(e, t("groups.moduleLoadFailed"));
@@ -623,7 +638,13 @@ async function runScan(): Promise<void> {
 }
 
 function tagLabel(tag: PlayerPageTagSchema): string {
-  return tag.textKey ? t(tag.textKey) : (tag.text ?? "");
+  return tag.textKey ? t(tag.textKey, tag.textParams ?? {}) : (tag.text ?? "");
+}
+
+/** 行标题:每用户改名覆盖优先(与旧页一致);无覆盖时用插件下发的 title。 */
+function rowTitle(row: PlayerPageRow): string {
+  const override = row.peerId ? playerStore.getPeerName(row.peerId) : "";
+  return override || row.title;
 }
 
 function rowSubtitle(row: PlayerPageRow): string {
@@ -636,7 +657,8 @@ function hasTagKey(row: PlayerPageRow, key: string): boolean {
 }
 
 function showRenamedTag(row: PlayerPageRow): boolean {
-  return !!row.renamed && !hasTagKey(row, "groups.renamed");
+  const override = row.peerId ? playerStore.getPeerName(row.peerId) : "";
+  return (!!override || !!row.renamed) && !hasTagKey(row, "groups.renamed");
 }
 
 function showOfflineTag(row: PlayerPageRow): boolean {
@@ -690,10 +712,16 @@ async function loadOptions(f: PlayerPageFieldSchema): Promise<void> {
     const raw = Array.isArray(res.data?.options) ? res.data.options : [];
     fieldDialog.options[f.key] = raw
       .filter((o: any) => o && (typeof o.value === "string" || typeof o.value === "number"))
-      .map((o: any) => ({
-        label: typeof o.label === "string" ? o.label : String(o.value),
-        value: o.value as string | number,
-      }));
+      .map((o: any) => {
+        let label = typeof o.label === "string" ? o.label : String(o.value);
+        const extra: string[] = [];
+        if (o.offline) extra.push(t("groups.offline"));
+        if (Array.isArray(o.groups) && o.groups.length > 0) {
+          extra.push(t("groups.alreadyIn", { names: o.groups.join("、") }));
+        }
+        if (extra.length > 0) label += `（${extra.join(" · ")}）`;
+        return { label, value: o.value as string | number };
+      });
   } catch {
     fieldDialog.options[f.key] = [];
   }
@@ -719,7 +747,7 @@ async function openFieldDialog(
   submit: (values: Record<string, any>) => Promise<boolean>,
 ): Promise<void> {
   if (!action.dialog) return;
-  fieldDialog.title = t(action.dialog.titleKey, { name: row?.title ?? "" });
+  fieldDialog.title = t(action.dialog.titleKey, { name: row ? rowTitle(row) : "" });
   fieldDialog.fields = action.dialog.fields || [];
   fieldDialog.options = {};
   fieldDialog.values = {};
@@ -808,14 +836,14 @@ async function performRequest(
 ): Promise<boolean> {
   const req = action.request;
   if (!req) {
-    ElMessage.success(t(action.successKey ?? "groups.saved", { name: row?.title ?? "" }));
+    ElMessage.success(t(action.successKey ?? "groups.saved", { name: row ? rowTitle(row) : "" }));
     return true;
   }
   const url = resolveUrl(req.url, values);
   const body = req.body === undefined ? undefined : replaceDeep(req.body, values);
   try {
     await api.request({ method: req.method, url, data: body });
-    ElMessage.success(t(action.successKey ?? "groups.saved", { name: row?.title ?? "" }));
+    ElMessage.success(t(action.successKey ?? "groups.saved", { name: row ? rowTitle(row) : "" }));
     if (action.refreshRows !== false) await loadRows(m);
     return true;
   } catch (e: unknown) {
@@ -874,9 +902,22 @@ async function runAction(
     if (!peerId) return;
     try {
       await playerStore.switchPeer(peerId);
-      ElMessage.success(t("groups.switchedTo", { name: row?.title ?? "" }));
+      void playerStore.refreshPeers();
+      ElMessage.success(t("groups.switchedTo", { name: row ? rowTitle(row) : "" }));
     } catch (e: unknown) {
       ElMessage.error(apiErrorText(e, t("groups.actionFailed")));
+    }
+    return;
+  }
+
+  if (action.clientAction === "copy-text") {
+    const text = typeof action.componentProps?.text === "string" ? action.componentProps.text : "";
+    if (!text) return;
+    try {
+      await navigator.clipboard.writeText(text);
+      ElMessage.success(t("idBadge.copied", { label: t("groups.groupId") }));
+    } catch {
+      ElMessage.error(t("idBadge.copyFailed"));
     }
     return;
   }
@@ -894,7 +935,7 @@ async function runAction(
               key: "name",
               labelKey: "groups.rename",
               type: "text",
-              defaultValue: row?.title ?? "",
+              defaultValue: row ? rowTitle(row) : "",
               maxlength: 50,
               placeholderKey: "groups.renameDevicePlaceholder",
               helpKey: "groups.renameDeviceTip",
@@ -922,7 +963,7 @@ async function runAction(
 
   if (action.confirmKey) {
     try {
-      await ElMessageBox.confirm(t(action.confirmKey, { name: row?.title ?? "" }), {
+      await ElMessageBox.confirm(t(action.confirmKey, { name: row ? rowTitle(row) : "" }), {
         confirmButtonText: t("common.confirm"),
         cancelButtonText: t("common.cancel"),
         type: "warning",
@@ -940,11 +981,41 @@ async function runAction(
   await performRequest(m, action, row, {});
 }
 
+// 模块级静默轮询:设备 API 连接态等易陈旧信息按模块声明的 pollMs 刷新。
+// 后台标签页不发请求,切回页面由 onActivated 重新起表。
+const pollTimers: ReturnType<typeof setInterval>[] = [];
+function stopPolling(): void {
+  for (const timer of pollTimers) clearInterval(timer);
+  pollTimers.length = 0;
+}
+function startPolling(): void {
+  stopPolling();
+  for (const m of modules.value) {
+    const ms = Number(m.schema.pollMs) || 0;
+    if (ms < 1000) continue;
+    pollTimers.push(setInterval(() => {
+      if (document.visibilityState !== "visible") return;
+      void loadRows(m);
+    }, ms));
+  }
+}
+
 onMounted(() => {
   playerStore.loadHiddenPrefs();
   playerStore.loadNamePrefs();
   void loadModules();
 });
+
+// 群组在其他端(手机/HA/另一管理员)变更时,WS 会 bump groupVersion —— 只刷新群组模块,
+// 不必整页重拉(旧页行为)。模块尚未加载完则跳过,onMounted 的那次拉取已是最新。
+watch(() => playerStore.groupVersion, () => {
+  const groupModule = modules.value.find((m) => m.schema.id === "group");
+  if (groupModule) void loadRows(groupModule);
+});
+
+onActivated(() => { startPolling(); });
+onDeactivated(() => { stopPolling(); });
+onBeforeUnmount(() => { stopPolling(); });
 </script>
 
 <style lang="scss" scoped>
