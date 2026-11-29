@@ -11,6 +11,7 @@
 // DLNA is untouched — this is a fully parallel subsystem.
 
 import { listAirPlayDevices, hasAirPlayDevice } from "../../../services/airplay/control.js";
+import { rescanAirPlayDevices } from "../../../services/airplay/discovery.js";
 import { createAirPlayPlayerForDevice } from "../../../services/airplay/protocolPlayer.js";
 import type { RendererPlugin, PluginManifest } from "../../../plugins/types.js";
 
@@ -158,5 +159,10 @@ export const airplayRendererPlugin: RendererPlugin = {
         ap2Protovers: d.ap2?.protovers,
       },
     }));
+  },
+  /** 真实 mDNS 重扫(与 POST /v1/airplay/scan 同源),返回本轮设备数。 */
+  async scan() {
+    await rescanAirPlayDevices();
+    return listAirPlayDevices().length;
   },
 };

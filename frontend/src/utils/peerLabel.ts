@@ -4,11 +4,12 @@
 //   - 本机实例(local)只有**与自己同一个 peerId**那台才叫「本机」;
 //   - 其余本机实例显示它所属的**模块**,与侧边栏「播放器」页模块同名:
 //     其余本机实例一律显示「客户端」(含 web 平台;不再单列「Web 播放器」模块);
-//   - 其它 kind 恒为协议名:DLNA / AirPlay / Sendspin / 群组。
+//   - 其它 kind 一律读服务端下发的 `meta.labelKey`(§20.6.1),不写协议分支。
 //
 // 历史坑:「本机」曾被当成兜底词 —— MainLayout.localPlatformTag 在 platform 为空时
 // 返回「本机」,而调用它的条件恰恰是「不是自己那条」,于是别的客户端被谎报成「本机」。
 // 本函数里「本机」只可能由 isSelf 判定产生,永远不做兜底。
+import { peerTargetMeta } from "./playerTargetMeta";
 
 export interface PeerLike {
   kind?: string;
@@ -16,6 +17,8 @@ export interface PeerLike {
   platform?: string;
   /** 服务端出口打的标记:该行是否就是调用方自己那台(优先于 peerId 比对)。 */
   self?: boolean;
+  /** 服务端下发的播放目标元数据;类别标签的唯一来源。 */
+  meta?: { labelKey?: string; [k: string]: unknown } | null;
 }
 
 /**
@@ -25,13 +28,7 @@ export interface PeerLike {
  * @param selfId  调用方自己那条的 peerId;行上没有 self 标记时用它兜底比对
  */
 export function peerKindLabel(p: PeerLike | null | undefined, t: (k: string) => string, selfId?: string | null): string {
-  const kind = p?.kind || "";
-  if (kind !== "local") {
-    if (kind === "airplay") return "AirPlay";
-    if (kind === "group") return t("layout.groupPeer");
-    if (kind === "sendspin") return "Sendspin";
-    return "DLNA";
-  }
+  if (p?.kind !== "local") return t(peerTargetMeta(p).labelKey);
   const isSelf = p?.self === true || (!!selfId && p?.peerId === selfId);
   if (isSelf) return t("layout.localPeer");
   return t("groups.clientPlayers");

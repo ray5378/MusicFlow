@@ -330,6 +330,8 @@
     "idle": "Idle",
     "noPeerAvailable": "No available players",
     "rescanPlayer": "Rescan players",
+    "scanResultTitle": "Scan results",
+    "scanResultCount": "{count} device(s)",
     "addToPlaylist": "Add to playlist",
     "unlike": "Unlike",
     "favoritesMusic": "My favorites",
@@ -376,7 +378,6 @@
     "favAdded": "Added to my favorites",
     "favRemoved": "Removed from my favorites",
     "operationFailed": "Operation failed",
-    "scanComplete": "Scan complete, found {count} DLNA device(s)",
     "scanFailed": "Scan failed"
   },
   "study": {
@@ -2177,5 +2178,13 @@
       "group": "Player Group",
       "airplay": "AirPlay Device"
     }
+  },
+  "playerTarget": {
+    "local": "This device",
+    "group": "Group",
+    "dlna": "DLNA",
+    "airplay": "AirPlay",
+    "sendspin": "Sendspin",
+    "generic": "Player"
   }
 }

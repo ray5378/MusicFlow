@@ -1989,7 +1989,7 @@ docker logs -t --since "$T0" --until "$T1" musicflow 2>&1 \
 | A4 | 守卫 B8 文件清单自动维护 | ⬜ 待做 | 无 | 新增核心文件引用协议字面量时守卫自动变红 |
 | A5 | 5 首自然连播周期 soak | 🔁 周期 | 发版节点 | 每次发版前跑一轮，记录结果 |
 | B1 | `PlayerTargetMeta` 契约 + `/v1/peers` 带元数据 | ✅ 已完成 | A1 | 5 类目标均有 meta；未知协议有通用兜底 |
-| B2 | 三份切换器合并为 `PlayerSwitcher` | ⬜ 待做 | B1 | 桌面/移动/全屏同一组件；统一扫描；群组勾选走能力位 |
+| B2 | 三份切换器合并为 `PlayerSwitcher` | ✅ 已完成 | B1 | 桌面/移动/全屏同一组件；统一扫描；群组勾选走能力位 |
 | B3 | 播放器页壳 + B 全声明 schema | ⬜ 待做 | B1 | 壳内零协议字面量；5 模块行为等价；全部弹窗/动作由 schema 渲染 |
 | B4 | 客户端/群组显式内置插件 | ⬜ 待做 | B3 | 插件页可见（只读已启用）；页面出现两模块；不进播放解析 |
 | B5 | 下游消费方统一走 meta（Flows / 歌单 / 用户授权） | ⬜ 待做 | B1 | 新协议 fixture 自动出现在所有选择器 |
@@ -2059,6 +2059,15 @@ docker logs -t --since "$T0" --until "$T1" musicflow 2>&1 \
   - 5 类目标切换矩阵通过；群组勾选/取消、空组提示、离线置灰行为与现状一致。
   - “刷新/扫描”一次触发所有声明了 `scan` 的插件，逐插件展示结果；不再只扫 DLNA。
   - 浏览器 e2e + 截图；移动/桌面布局无回归。
+
+> 当前状态：已完成。盘点结论：现网只有**两处**切换器列表（桌面底部弹层、移动端播放控制抽屉），
+> 全屏播放页没有设备区（不虚构第三处入口）。二者已合并为 `frontend/src/components/PlayerSwitcher.vue`：
+> 行图标 / 类别标签 / 排序（`meta.order`）/ 可组队（`meta.canGroup`）全部读 `PlayerTargetMeta`；
+> 群组管理模式与成员勾选行为等价搬迁。统一扫描走新接口 `POST /v1/player-page/scan`
+> （`backend/src/services/playerPage/scan.ts`）——由各渲染器插件实现 `scan()` 真扫，
+> 结果按模块回显（插件无 `scan()` 即跳过）；原 `POST /v1/dlna/scan` 保留（插件内部同源）。
+> 验证：`tsc --noEmit` 0 错误、`vue-tsc --noEmit` 0 错误、`vite build` 通过、
+> renderer 边界守卫 PASS、`check-i18n.mjs` PASS。
 
 #### B3 播放器页壳 + B 全声明 schema
 
@@ -2173,8 +2182,9 @@ export interface PlayerTargetMeta {
 - **兜底**：未知协议返回通用 meta（`protocol=kind`、`labelKey="playerTarget.generic"`、
   `icon="Speaker"`、`order=1000`、`remote=true`、`canGroup=false`、`actions` 全 false），
   **绝不默认成 DLNA**。
-- **兼容**：旧后端不下发 `meta` 时，前端按 `kind` 走一份只读的本地兜底（与现状一致），
-  不得因此新增协议字面量到壳/切换器（兜底表单独放 `playerTargetMeta.fallback.ts`，守卫豁免白名单）。
+- **兼容**：Web 与服务端同仓同版本发版，直接要求 `meta`；缺失时只落「通用 meta」
+  （`labelKey="playerTarget.generic"`），**不保留协议兜底表**（§20.9.3/20.9.4）。
+  客户端 / HA 卡片分发独立、可连任意版本服务端，各自保留**一张** fallback 表（§20.9.4）。
 
 #### 20.6.2 `playerPage` 插件类型
 

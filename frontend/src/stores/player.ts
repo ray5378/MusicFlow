@@ -14,6 +14,7 @@ import { seekTargetFromLogical, toLogicalPosition, withTimeOffset } from "@/util
 import { prefetchEnabled, prefetchNext, resetPrefetch, takePrefetched } from "@/utils/nextPrefetch";
 import { alignSeekSeconds } from "@/utils/seekGranularity";
 import { adoptPolledPosition } from "@/utils/pollPosition";
+import { peerTargetMeta } from "@/utils/playerTargetMeta";
 import { gt } from "@/locales";
 
 /**
@@ -2249,15 +2250,17 @@ export const usePlayerStore = defineStore("player", () => {
       .map((p) => (overrides[p.peerId] ? { ...p, name: overrides[p.peerId] } : p));
   }
 
-  // ==================== 切换器视图:本机置顶 + 显示名 ====================
-  // 服务端现在会返回同账号的多个本机实例(客户端 / Web),「自己那条」必须排在最顶端
-  // (与「本机」角标一起构成视角标识),其余保持后端顺序。
+  // ==================== 切换器视图:按 meta.order 排序 + 本机置顶 ====================
+  // 排序唯一来源是服务端 `meta.order`(本机 0 / 群组 10 / 设备 20+),不再写协议判断。
+  // 「自己那条」仍强制置顶(与「本机」角标一起构成视角标识);sort 稳定,
+  // 同 order 的多台设备保持后端顺序。
   //
   // 离线设备(含别的本机实例)**一律保留**在切换器里并打「离线」标记,不再剪掉:
   // 服务端对 local 只标 available=false、不删行(「自己那条」必须恒在,它是播放器
   // UI 的落点,见 WS 的 peer_unavailable 分支),这里也就没有理由再筛掉别的离线实例。
   const peersForSwitcher = computed(() => {
-    const list = peers.value || [];
+    const list = [...(peers.value || [])];
+    list.sort((a: any, b: any) => peerTargetMeta(a).order - peerTargetMeta(b).order);
     const own = localPeerId.value;
     const i = list.findIndex((p: any) => p.peerId === own);
     if (i <= 0) return list;

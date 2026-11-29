@@ -330,6 +330,8 @@
     "idle": "空闲",
     "noPeerAvailable": "暂无可用播放器",
     "rescanPlayer": "重新扫描播放器",
+    "scanResultTitle": "扫描结果",
+    "scanResultCount": "{count} 个设备",
     "addToPlaylist": "添加到歌单",
     "unlike": "取消喜欢",
     "favoritesMusic": "我喜欢的音乐",
@@ -376,7 +378,6 @@
     "favAdded": "已添加到我喜欢的音乐",
     "favRemoved": "已从我喜欢的音乐移除",
     "operationFailed": "操作失败",
-    "scanComplete": "扫描完成,发现 {count} 台 DLNA 设备",
     "scanFailed": "扫描失败"
   },
   "study": {
@@ -2177,5 +2178,13 @@
       "group": "播放器群组",
       "airplay": "AirPlay 设备"
     }
+  },
+  "playerTarget": {
+    "local": "本机",
+    "group": "群组",
+    "dlna": "DLNA",
+    "airplay": "AirPlay",
+    "sendspin": "Sendspin",
+    "generic": "播放设备"
   }
 }

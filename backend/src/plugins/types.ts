@@ -543,6 +543,11 @@ export interface RendererPlugin {
   /** Enumerate currently available devices. */
   discover(): Promise<RendererDevice[]>;
   /**
+   * 主动触发一次设备发现(可选;「重新扫描播放器」用)。
+   * 返回本轮可见设备数;未实现 = 该插件不支持扫描,统一扫描入口会跳过它。
+   */
+  scan?(): Promise<number>;
+  /**
    * 由插件包办播放器实例化(阶段 0 起;见 docs/renderer-plugin-migration-plan.md §2.7a)。
    * 必须**同步**返回:禁止 async / Promise;非本插件协议或非本插件设备一律返回 null。
    * 每次调用必须新建实例,禁止缓存(播放器持有会话状态)。

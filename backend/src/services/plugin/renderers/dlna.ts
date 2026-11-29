@@ -18,6 +18,7 @@ import {
   getCachedDevices,
   deviceDisplayName,
   createDlnaProtocolPlayer,
+  refreshDevices,
 } from "../../../services/dlna/control.js";
 import { markStaleDevices } from "../../../services/dlna/discovery.js";
 import type { RendererPlugin, RendererDevice, PluginManifest } from "../../../plugins/types.js";
@@ -130,5 +131,9 @@ export const dlnaRendererPlugin: RendererPlugin = {
         alias: d.alias || "",
       },
     }));
+  },
+  /** 真实 SSDP 重扫(与 POST /v1/dlna/scan 同源),返回本轮设备数。 */
+  async scan() {
+    return (await refreshDevices()).length;
   },
 };

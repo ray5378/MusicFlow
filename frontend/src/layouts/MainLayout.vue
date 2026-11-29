@@ -67,54 +67,9 @@
         <span class="logo-text">{{ t('layout.playControls') }}</span>
       </div>
       <div class="controls-scroll">
-        <!-- 流转播放 -->
+        <!-- 流转播放(与桌面弹层共用同一组件、同一数据源) -->
         <div class="csec">
-          <div class="ctitle">{{ t('layout.transferPlayback') }}</div>
-          <div class="controls-peer-list">
-            <div
-              v-for="p in playerStore.peersForSwitcher"
-              :key="p.peerId"
-              class="controls-peer-item"
-              :class="{ active: p.peerId === playerStore.currentPeerId, unavailable: !p.available, managing: groupManageId === p.peerId }"
-              @click="isGroupPeer(p) ? toggleGroupManage(p) : onControlsSwitchPeer(p.peerId)"
-            >
-              <MfIcon name="Speaker" class="controls-peer-icon" />
-              <div class="controls-peer-info">
-                <div class="controls-peer-name">
-                  {{ playerStore.peerDisplayName(p) }}
-                  <span class="peer-kind-tag" :class="{ 'peer-self-tag': playerStore.isSelfPeer(p) }">{{ peerKindLabel(p) }}</span>
-                  <span v-if="!p.available" class="controls-peer-offline">{{ t('layout.offline') }}</span>
-                </div>
-                <div class="controls-peer-meta">
-                  <span v-if="isGroupPeer(p) && groupManageId === p.peerId">{{ t('layout.groupManaging', { name: playerStore.peerDisplayName(p) }) }}</span>
-                  <span v-else-if="isGroupPeer(p) && (p.memberCount ?? 0) === 0">{{ t('layout.groupEmpty') }}</span>
-                  <span v-else-if="isGroupPeer(p)">{{ t('layout.groupMembersOnline', { online: p.onlineCount ?? 0, total: p.memberCount ?? 0 }) }}</span>
-                  <span v-else-if="p.queue && (p.queue.total ?? (p.queue.items?.length ?? 0)) > 0">
-                    {{ p.queue.total ?? p.queue.items?.length }} {{ t('layout.tracksUnit') }}
-                    <span v-if="p.queue.isActive">
-                      · {{ t('layout.playing') }}
-                      <span v-if="peerPlayingTitle(p)" class="controls-playing-title">· {{ peerPlayingTitle(p) }}</span>
-                    </span>
-                  </span>
-                  <span v-else>{{ t('layout.idle') }}</span>
-                </div>
-              </div>
-              <span
-                v-if="groupManageId && groupCheckable(p)"
-                class="controls-peer-gcheck"
-                :class="{ on: inSelectedGroup(p) }"
-                :title="inSelectedGroup(p) ? t('layout.groupLeave') : t('layout.groupJoin')"
-                @click.stop="toggleGroupMember(p)"
-              >✓</span>
-              <MfIcon name="Check" v-if="p.peerId === playerStore.currentPeerId && !(groupManageId && groupCheckable(p))" class="controls-peer-check" />
-            </div>
-            <div v-if="playerStore.peers.length === 0" class="controls-peer-empty">{{ t('layout.noPeerAvailable') }}</div>
-          </div>
-          <div class="controls-scan">
-            <el-button size="small" :loading="dlnaScanning" @click="scanDlnaDevices">
-              <MfIcon name="RefreshCw" />{{ t('layout.rescanPlayer') }}
-            </el-button>
-          </div>
+          <PlayerSwitcher variant="drawer" @close="controlsDrawerOpen = false" />
         </div>
 
         <!-- 播放进度 -->
@@ -296,55 +251,7 @@
                 <span class="peer-switch-label">{{ playerStore.currentPeerName }}</span>
               </el-button>
             </template>
-          <div class="peer-switcher">
-            <div class="peer-switcher-title">{{ t('layout.transferPlayback') }}</div>
-            <div class="peer-switcher-list">
-              <div
-                v-for="p in playerStore.peersForSwitcher"
-                :key="p.peerId"
-                class="peer-switcher-item"
-                :class="{ active: p.peerId === playerStore.currentPeerId, unavailable: !p.available, managing: groupManageId === p.peerId }"
-                @click="isGroupPeer(p) ? toggleGroupManage(p) : onSwitchPeer(p.peerId)"
-              >
-                <MfIcon name="Speaker" class="psi-icon" />
-                <div class="psi-info">
-                  <div class="psi-name">
-                    {{ playerStore.peerDisplayName(p) }}
-                    <span class="peer-kind-tag" :class="{ 'peer-self-tag': playerStore.isSelfPeer(p) }">{{ peerKindLabel(p) }}</span>
-                    <span v-if="!p.available" class="psi-offline">{{ t('layout.offline') }}</span>
-                  </div>
-                  <div class="psi-meta">
-                    <span v-if="isGroupPeer(p) && groupManageId === p.peerId">{{ t('layout.groupManaging', { name: playerStore.peerDisplayName(p) }) }}</span>
-                    <span v-else-if="isGroupPeer(p) && (p.memberCount ?? 0) === 0">{{ t('layout.groupEmpty') }}</span>
-                    <span v-else-if="isGroupPeer(p)">{{ t('layout.groupMembersOnline', { online: p.onlineCount ?? 0, total: p.memberCount ?? 0 }) }}</span>
-                    <span v-else-if="p.queue && (p.queue.total ?? (p.queue.items?.length ?? 0)) > 0">
-                      {{ p.queue.total ?? p.queue.items?.length }} {{ t('layout.tracksUnit') }}
-                      <span v-if="p.queue.isActive">
-                        · {{ t('layout.playing') }}
-                        <span v-if="peerPlayingTitle(p)" class="psi-playing-title">· {{ peerPlayingTitle(p) }}</span>
-                      </span>
-                    </span>
-                    <span v-else>{{ t('layout.idle') }}</span>
-                  </div>
-                </div>
-                <span
-                  v-if="groupManageId && groupCheckable(p)"
-                  class="psi-gcheck"
-                  :class="{ on: inSelectedGroup(p) }"
-                  :title="inSelectedGroup(p) ? t('layout.groupLeave') : t('layout.groupJoin')"
-                  @click.stop="toggleGroupMember(p)"
-                >✓</span>
-                <MfIcon name="Check" v-if="p.peerId === playerStore.currentPeerId && !(groupManageId && groupCheckable(p))" class="psi-check"  />
-              </div>
-              <div v-if="playerStore.peers.length === 0" class="peer-switcher-empty">{{ t('layout.noPeerAvailable') }}</div>
-            </div>
-            <div class="peer-switcher-scan">
-              <el-button size="small" :loading="dlnaScanning" @click="scanDlnaDevices">
-                <MfIcon name="RefreshCw" />{{ t('layout.rescanPlayer') }}
-              </el-button>
-            </div>
-            <div class="peer-switcher-tip">{{ t('layout.transferPlaybackTip') }}</div>
-          </div>
+          <PlayerSwitcher @close="peerSwitcherVisible = false" />
         </el-popover>
         <!-- 添加到歌单 -->
         <el-tooltip :content="t('layout.addToPlaylist')" placement="top">
@@ -552,13 +459,12 @@ import { usePlayerStore } from "@/stores/player";
 import { useFavoritesStore } from "@/stores/favorites";
 import GlobalItemUI from "@/components/GlobalItemUI.vue";
 import PreProbeNotice from "@/components/PreProbeNotice.vue";
+import PlayerSwitcher from "@/components/PlayerSwitcher.vue";
 import { ElMessage } from "element-plus";
-import { formatApiError } from "@/api";
 import api from "@/api";
 import { usePagedPlaylists } from "@/composables/usePagedPlaylists";
 import { PERM } from "@/utils/perms";
 import { coverUrl as coverArtUrl } from "@/utils/cover";
-import { peerKindLabel as peerKindLabelOf } from "@/utils/peerLabel";
 
 const { t } = useI18n();
 const route = useRoute();
@@ -835,86 +741,8 @@ async function toggleCurrentFavorite() {
   } catch (e: any) { ElMessage.error(e.message || t("layout.operationFailed")); }
 }
 
-const dlnaScanning = ref(false);
-
 const peerSwitcherVisible = ref(false);
 const volumePopoverVisible = ref(false);
-
-/* ===== 群组管理模式(动态组成员勾选) =====
-   点群组行 = 进入/退出该组的管理模式(不切遥控);管理模式下每个设备型播放器
-   (dlna / sendspin)行尾出现勾选框:勾选 = 加入群组,取消 = 退出群组,与客户端
-   「点群组选中 → 设备圆下 +/−」和 HA 卡片「群组管理模式 → 设备徽标 +/−」同一套
-   后端语义(POST /v1/groups/:id/members {add,remove})。
-   memberIds 命名空间与 peerId 一致(sendspin:<clientId> / dlna:<deviceId>;
-   历史数据里的裸 id ≡ DLNA,匹配前归一化)。 */
-const groupManageId = ref("");
-const groupMembers = ref<Set<string>>(new Set());
-const groupBusy = ref(false);
-
-function isGroupPeer(p: any): boolean {
-  return typeof p?.peerId === "string" && p.peerId.startsWith("group:");
-}
-
-// 管理模式下能被勾选的行:设备型(dlna / sendspin)。组不能嵌组,本机不进组。
-function groupCheckable(p: any): boolean {
-  if (!groupManageId.value) return false;
-  const id = String(p?.peerId || "");
-  return id.startsWith("dlna:") || id.startsWith("sendspin:");
-}
-
-function inSelectedGroup(p: any): boolean {
-  return groupMembers.value.has(String(p?.peerId || ""));
-}
-
-async function toggleGroupManage(p: any) {
-  if (!isGroupPeer(p)) return;
-  const gid = p.peerId;
-  if (groupManageId.value === gid) {
-    // 再点一次 = 退出管理模式(控制目标保持在该群组)。
-    groupManageId.value = "";
-    groupMembers.value = new Set();
-    return;
-  }
-  // 点群组 = 把 MINI 播放器栏切换为该群组 + 进入管理模式(勾选框出现)。
-  // 注意:不关弹窗/抽屉 —— 用户还要在列表里勾选成员(与 onSwitchPeer 的差异)。
-  await playerStore.switchPeer(gid);
-  if (groupBusy.value) return;
-  groupBusy.value = true;
-  try {
-    const res = await api.get("/rest/api/v1/groups");
-    const hit = (res.data?.groups || []).find((g: any) => g.id === gid.slice(6) || `group:${g.id}` === gid);
-    // 裸 id(历史数据) ≡ DLNA,统一补 dlna: 前缀再与 peerId 匹配。
-    const ids = (hit?.memberIds || []).map((m: string) =>
-      m.includes(":") ? m : `dlna:${m}`
-    );
-    groupManageId.value = gid;
-    groupMembers.value = new Set(ids);
-  } catch (e: any) {
-    ElMessage.error(formatApiError(e));
-  } finally {
-    groupBusy.value = false;
-  }
-}
-
-async function toggleGroupMember(p: any) {
-  const gid = groupManageId.value;
-  if (!gid || groupBusy.value) return;
-  const peerId = String(p.peerId);
-  const joining = !groupMembers.value.has(peerId);
-  groupBusy.value = true;
-  try {
-    await api.post(`/rest/api/v1/groups/${gid.slice(6)}/members`, joining ? { add: [peerId] } : { remove: [peerId] });
-    const next = new Set(groupMembers.value);
-    if (joining) next.add(peerId); else next.delete(peerId);
-    groupMembers.value = next;
-    ElMessage.success(joining ? t("layout.groupJoined", { name: playerStore.peerDisplayName(p) }) : t("layout.groupLeft", { name: playerStore.peerDisplayName(p) }));
-    playerStore.refreshPeers();
-  } catch (e: any) {
-    ElMessage.error(formatApiError(e));
-  } finally {
-    groupBusy.value = false;
-  }
-}
 
 /* ===== 手机端滑动/系统返回关闭所有弹窗 =====
    思路：任一弹窗（播放模式/播放列表/更多/音量/侧边栏）打开时 history.pushState
@@ -996,49 +824,6 @@ onUnmounted(() => {
   window.removeEventListener("touchmove", onSwipeTouchMove);
   window.removeEventListener("touchend", onSwipeTouchEnd);
 });
-
-async function onSwitchPeer(peerId: string) {
-  peerSwitcherVisible.value = false;
-  await playerStore.switchPeer(peerId);
-  playerStore.refreshPeers();
-}
-
-async function onControlsSwitchPeer(peerId: string) {
-  controlsDrawerOpen.value = false;
-  await playerStore.switchPeer(peerId);
-  playerStore.refreshPeers();
-}
-
-function peerPlayingTitle(p: any): string {
-  if (!p.queue || !p.queue.isActive) return "";
-  const items = p.queue.items || [];
-  const idx = p.queue.currentIndex;
-  if (idx >= 0 && items[idx]?.title) return items[idx].title;
-  return "";
-}
-
-// 别的本机实例(不是自己那条)的类别标签:按客户端上报的 platform 显示。
-// 网页端拿不到电脑名,platform 恒为 web → 「Web」;安卓/Windows 客户端各自上报。
-// 播放端类别标签:唯一口径见 utils/peerLabel(与 Flows 目标选择器共用)。
-// 关键:「本机」只属于**与自己同一个 peerId**那台;别的实例显示它所属的模块
-// (客户端 / 本机)。历史 bug 是此处兜底返回「本机」,而调用它的条件恰恰
-// 是「不是自己那条」,于是另一台客户端被谎报成「本机」。
-function peerKindLabel(p: any): string {
-  return peerKindLabelOf(p, t, playerStore.localPeerId);
-}
-
-async function scanDlnaDevices() {
-  if (dlnaScanning.value) return;
-  dlnaScanning.value = true;
-  try {
-    const res = await api.post("/rest/api/v1/dlna/scan");
-    const count = (res.data.devices || []).length;
-    await playerStore.refreshPeers();
-    ElMessage.success(t("layout.scanComplete", { count }));
-  } catch (e: any) {
-    ElMessage.error(e.response?.data?.error || t("layout.scanFailed"));
-  } finally { dlnaScanning.value = false; }
-}
 
 nextTick(() => {
   if (!authStore.isLoggedIn) return;
@@ -2008,67 +1793,9 @@ watch(controlsDrawerOpen, (open) => {
 </style>
 
 <!-- Non-scoped: el-popover teleports the popper to <body>, so scoped styles
-     won't reach it. These rules style the player-switcher popup content. -->
+     won't reach it. 切换器行/扫描结果样式见 PlayerSwitcher.vue。 -->
 <style lang="scss">
 .peer-switcher-popover.el-popover.el-popper { padding: 0 !important; }
-.peer-switcher { width: 100%; }
-.peer-switcher-title { font-size: 13px; font-weight: 600; color: var(--fnos-text-primary); padding: 12px 14px 8px; }
-.peer-switcher-list { max-height: 320px; overflow-y: auto; padding: 0 6px; }
-.peer-switcher-item {
-  display: flex; align-items: center; gap: 10px;
-  padding: 10px 12px; border-radius: 8px;
-  cursor: pointer; transition: background 0.15s;
-  color: var(--fnos-text-primary-dim);
-  &:hover { background: rgba(255, 255, 255, 0.06); }
-  &.managing { background: rgba(255, 255, 255, 0.08); }
-  &.active {
-    background: linear-gradient(90deg, rgba(246, 44, 85, 0.18) 0%, rgba(246, 44, 85, 0.04) 100%);
-    .psi-name { color: var(--fnos-red); }
-    .psi-icon { color: var(--fnos-red); }
-  }
-  &.unavailable { opacity: 0.55; }
-  .psi-icon { font-size: 18px; color: var(--fnos-text-tertiary); flex-shrink: 0; }
-  .psi-info { flex: 1; min-width: 0;
-    .psi-name {
-      font-size: 14px; font-weight: 500;
-      display: flex; align-items: center; gap: 6px;
-      white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
-    }
-    .psi-offline {
-      font-size: 11px; color: #fff;
-      background: var(--fnos-text-muted); border-radius: 8px;
-      padding: 0 6px;
-    }
-    .peer-kind-tag {
-      font-size: 10px; color: var(--fnos-text-tertiary);
-      border: 1px solid var(--fnos-text-tertiary);
-      border-radius: 4px; padding: 0 4px; flex-shrink: 0;
-      transform: scale(0.9);
-    }
-    .psi-meta {
-      font-size: 12px; color: var(--fnos-text-tertiary); margin-top: 2px;
-      white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
-      .psi-playing-title { color: var(--fnos-green); font-weight: 500; }
-    }
-  }
-  .psi-check { color: var(--fnos-red); font-size: 16px; flex-shrink: 0; }
-  .psi-gcheck {
-    flex-shrink: 0; width: 20px; height: 20px; border-radius: 50%;
-    display: inline-flex; align-items: center; justify-content: center;
-    font-size: 12px; cursor: pointer; user-select: none;
-    border: 1.5px solid var(--fnos-border, #dcdfe6); color: transparent;
-    transition: all .18s ease;
-    &:hover { border-color: var(--fnos-red); }
-    &.on { background: var(--fnos-red); border-color: var(--fnos-red); color: #fff; }
-  }
-}
-.peer-switcher-empty { text-align: center; color: var(--fnos-text-muted); font-size: 13px; padding: 20px 0; }
-.peer-switcher-scan {
-  display: flex; justify-content: center;
-  padding: 8px 12px; border-top: 1px solid rgba(255, 255, 255, 0.06);
-  .el-button { width: 100%; }
-}
-.peer-switcher-tip { font-size: 11px; color: var(--fnos-text-muted); padding: 8px 14px 12px; line-height: 1.5; }
 
 /* ===== Mobile "播放控制" drawer (同款侧边栏样式) ===== */
 .controls-logo { justify-content: flex-start; }
@@ -2082,46 +1809,6 @@ watch(controlsDrawerOpen, (open) => {
   padding: 12px 14px;
   border-bottom: 1px solid rgba(255, 255, 255, 0.06);
   &:last-child { border-bottom: none; }
-}
-.ctitle { font-size: 13px; font-weight: 600; color: var(--fnos-text-primary); margin-bottom: 8px; }
-.controls-peer-list { max-height: 220px; overflow-y: auto; }
-.controls-peer-item {
-  display: flex; align-items: center; gap: 10px;
-  padding: 8px; border-radius: 8px; cursor: pointer;
-  &:hover { background: rgba(255, 255, 255, 0.06); }
-  &.active {
-    background: linear-gradient(90deg, rgba(246, 44, 85, 0.18) 0%, rgba(246, 44, 85, 0.04) 100%);
-    .controls-peer-name { color: var(--fnos-red); }
-    .controls-peer-icon { color: var(--fnos-red); }
-  }
-  &.unavailable { opacity: 0.55; }
-  .controls-peer-icon { font-size: 18px; color: var(--fnos-text-tertiary); flex-shrink: 0; }
-  .controls-peer-info { flex: 1; min-width: 0;
-    .controls-peer-name {
-      font-size: 14px; font-weight: 500; color: var(--fnos-text-primary);
-      display: flex; align-items: center; gap: 6px;
-      white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
-    }
-    .controls-peer-offline { font-size: 11px; color: #fff; background: var(--fnos-text-muted); border-radius: 8px; padding: 0 6px; flex-shrink: 0; }
-    .controls-peer-name .peer-kind-tag { font-size: 10px; color: var(--fnos-text-tertiary); border: 1px solid var(--fnos-text-tertiary); border-radius: 4px; padding: 0 4px; flex-shrink: 0; transform: scale(0.9); }
-    .controls-peer-meta { font-size: 12px; color: var(--fnos-text-tertiary); margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-    .controls-playing-title { color: var(--fnos-yellow); }
-  }
-  .controls-peer-check { color: var(--fnos-red); font-size: 16px; flex-shrink: 0; }
-  .controls-peer-gcheck {
-    flex-shrink: 0; width: 20px; height: 20px; border-radius: 50%;
-    display: inline-flex; align-items: center; justify-content: center;
-    font-size: 12px; cursor: pointer; user-select: none;
-    border: 1.5px solid var(--fnos-border, #dcdfe6); color: transparent;
-    transition: all .18s ease;
-    &:hover { border-color: var(--fnos-red); }
-    &.on { background: var(--fnos-red); border-color: var(--fnos-red); color: #fff; }
-  }
-  &.managing { background: var(--fnos-hover, rgba(0,0,0,.04)); }
-}
-.controls-peer-empty { text-align: center; color: var(--fnos-text-muted); font-size: 13px; padding: 16px 0; }
-.controls-scan { padding-top: 8px;
-  .el-button { width: 100%; }
 }
 .cprogress { display: flex; align-items: center; gap: 10px;
   .ctime { font-size: 12px; color: var(--fnos-text-tertiary); min-width: 36px; }
