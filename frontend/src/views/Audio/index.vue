@@ -60,9 +60,9 @@
       <div class="setting-item">
         <div class="setting-label"><div class="title">{{ t('settings.pipeline.channels') }}</div></div>
         <div class="setting-value pipe-channels">
-          <label v-for="ch in PIPELINE_CHANNEL_KEYS" :key="ch" class="pipe-ch">
-            <el-switch v-model="pipelineSwitches.channels[ch]" size="small" :disabled="!pipelineSwitches.enabled" @change="saveAudio" />
-            <span>{{ t(`settings.pipeline.channel${PIPELINE_CHANNEL_LABEL[ch]}`) }}</span>
+          <label v-for="ch in pipelineChannels" :key="ch.key" class="pipe-ch">
+            <el-switch v-model="pipelineSwitches.channels[ch.key]" size="small" :disabled="!pipelineSwitches.enabled" @change="saveAudio" />
+            <span>{{ t(ch.labelKey) }}</span>
           </label>
         </div>
       </div>
@@ -98,7 +98,7 @@
         </div>
         <div class="setting-value pipe-channels pipe-devices">
           <div v-if="pipelineDevices.length === 0" class="dsp-mini">{{ t('settings.pipeline.noDevices') }}</div>
-          <label v-for="d in pipelineDevices" :key="d.deviceId" class="pipe-ch">
+          <label v-for="d in pipelineDevices" :key="`${d.protocol}:${d.deviceId}`" class="pipe-ch">
             <el-switch v-model="d.fallback" size="small" @change="saveDeviceFallback(d)" />
             <span>{{ d.name }}</span>
           </label>
@@ -283,35 +283,35 @@ const normalization = reactive<{ enabled: boolean; targetLufs: number }>({
 // 与「音色」面板同一套做法：保存后用响应回写，**归一化的真相源在服务端**。
 const pipelineSwitches = reactive<{ enabled: boolean; channels: Record<string, boolean> }>({
   enabled: true,
-  channels: { http: true, dlna: true, sendspin: true, airplay: true },
+  channels: {},
 });
+// 通道清单由服务端插件声明下发（`channelList`）：插件新增协议 → 开关自动出现。
+const pipelineChannels = ref<Array<{ key: string; labelKey: string; order: number }>>([]);
 // flow.enabled 是「允许拼连续流」（P3 的读取口），mode/durationSec 才是真正生效的交叉淡入。
 const flowForm = reactive<{ enabled: boolean; mode: "disabled" | "standard"; durationSec: number }>({
   enabled: true,
   mode: "disabled",
   durationSec: 8,
 });
-const pipelineDevices = ref<Array<{ deviceId: string; name: string; fallback: boolean }>>([]);
+const pipelineDevices = ref<Array<{ protocol: string; deviceId: string; name: string; fallback: boolean }>>([]);
 // 面板是一串独立开关，连点时逐条 PUT 会让「后发的响应」被「先发的响应」回写覆盖（回滚错觉）。
 // 照本仓既有做法（`setVolume` / `dailySaving`）做 250ms trailing 去抖，合并成一次提交。
 let audioTimer: ReturnType<typeof setTimeout> | null = null;
 
-const PIPELINE_CHANNEL_KEYS = ["http", "dlna", "sendspin", "airplay"] as const;
-// i18n 后缀 → 键名 `settings.pipeline.channel${suffix}`（首字母大写，与既有键命名一致）。
-const PIPELINE_CHANNEL_LABEL: Record<string, string> = {
-  http: "Http",
-  dlna: "Dlna",
-  sendspin: "Sendspin",
-  airplay: "Airplay",
-};
+// 通道清单由服务端插件声明下发（`channelList`）：插件新增协议 → 开关自动出现。
 
 /** 用服务端返回值回写面板。`devices` 缺席时保持原样（PUT 响应不返回设备表）。 */
 function applyAudioSettings(res: any): void {
   const sw = res?.switches;
+  if (Array.isArray(res?.channelList)) {
+    pipelineChannels.value = res.channelList
+      .map((c: any) => ({ key: String(c?.key || ""), labelKey: String(c?.labelKey || ""), order: Number(c?.order) || 0 }))
+      .filter((c: { key: string; labelKey: string }) => !!c.key && !!c.labelKey);
+  }
   if (sw) {
     pipelineSwitches.enabled = sw.enabled !== false;
-    for (const ch of PIPELINE_CHANNEL_KEYS) {
-      pipelineSwitches.channels[ch] = sw.channels?.[ch] !== false;
+    for (const ch of pipelineChannels.value) {
+      pipelineSwitches.channels[ch.key] = sw.channels?.[ch.key] !== false;
     }
   }
   const fl = res?.flow;
@@ -331,11 +331,12 @@ function applyAudioSettings(res: any): void {
   if (Array.isArray(res?.devices)) {
     pipelineDevices.value = res.devices
       .map((d: any) => ({
+        protocol: String(d?.protocol || ""),
         deviceId: String(d?.deviceId || ""),
         name: String(d?.name || d?.deviceId || ""),
         fallback: d?.fallback === true,
       }))
-      .filter((d: { deviceId: string }) => !!d.deviceId);
+      .filter((d: { protocol: string; deviceId: string }) => !!d.protocol && !!d.deviceId);
   }
 }
 
@@ -369,9 +370,12 @@ async function commitAudio(): Promise<void> {
 }
 
 /** 单设备回退：失败时把开关拨回去，避免界面显示的与库里存的不一致。 */
-async function saveDeviceFallback(d: { deviceId: string; name: string; fallback: boolean }): Promise<void> {
+async function saveDeviceFallback(d: { protocol: string; deviceId: string; name: string; fallback: boolean }): Promise<void> {
   try {
-    const res = await api.put(`/rest/api/v1/pipeline/dlna/${encodeURIComponent(d.deviceId)}`, { fallback: d.fallback });
+    const res = await api.put(
+      `/rest/api/v1/pipeline/fallback/${encodeURIComponent(d.protocol)}/${encodeURIComponent(d.deviceId)}`,
+      { fallback: d.fallback },
+    );
     d.fallback = res.data?.fallback === true;
     ElMessage.success(t("settings.pipeline.saved"));
   } catch (e: any) {

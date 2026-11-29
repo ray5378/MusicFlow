@@ -2707,10 +2707,10 @@ async function serveCastStream(
   // P5-1/P5-2 + 通道独立(L4):DLNA 是「通道开关 **且** 该设备未被单独回退」;
   // AirPlay 只看自己的通道开关(它没有单设备回退键)。`null` = 本次不带滤镜链
   // (仍是完整管道,只是空 af:D9)。
-  const { isDlnaEffectsEnabled, isChannelEnabled } = await import("../../services/audio/pipelineSwitches.js");
+  const { isDeviceEffectsEnabled, isChannelEnabled } = await import("../../services/audio/pipelineSwitches.js");
   const channel: PipelineChannel | null =
     ctx.kind === "dlna"
-      ? (isDlnaEffectsEnabled(ctx.deviceId) ? "dlna" : null)
+      ? (isDeviceEffectsEnabled("dlna", ctx.deviceId) ? "dlna" : null)
       : (isChannelEnabled("airplay") ? "airplay" : null);
 
   // 与 /rest/stream 一致支持 format/maxBitRate/timeOffset 服务端实时转码;

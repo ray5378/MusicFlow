@@ -122,6 +122,7 @@ Casts music to AirPlay speakers, TVs and other devices on the LAN as a renderer.
 
 export const airplayRendererPlugin: RendererPlugin = {
   manifest: airplayRendererManifest,
+  pipelineChannel: { key: "airplay", labelKey: "settings.pipeline.channelAirplay", order: 40 },
   /**
    * 播放器工厂(阶段 2 起,见 renderer-plugin-migration-plan §2.7a):
    * 必须同步返回;协议不匹配、或设备不在 AirPlay 设备档案中一律返回 null

@@ -542,9 +542,24 @@ export type RendererCapability =
   | "gapless"
   | (string & {});
 
+/** 音频管道通道声明(由插件自述;核心据此渲染开关,不硬编码协议)。
+ *  设置键由核心统一拼成 `pipeline.<key>`,插件只声明标识与文案。 */
+export interface PipelineChannelDecl {
+  /** 通道标识(进设置库键名,一旦发布不可改名)。 */
+  key: string;
+  /** 开关标签的 i18n key。 */
+  labelKey: string;
+  /** 面板展示顺序。 */
+  order: number;
+}
+
 /** Implemented by `renderer` plugins that declare "renderer". */
 export interface RendererPlugin {
   manifest: PluginManifest;
+  /** 本插件对应的音频管道通道(可选;缺省 = 不出现通道开关)。 */
+  pipelineChannel?: PipelineChannelDecl;
+  /** 参与「音频管道单设备回退」的设备清单(可选;未实现 = 不参与)。 */
+  pipelineFallbackDevices?(): { deviceId: string; name: string }[];
   /** Enumerate currently available devices. */
   discover(): Promise<RendererDevice[]>;
   /**
@@ -697,6 +712,8 @@ export interface PlayerPageModuleSchema {
  *  壳不做任何条件判断 —— 「按钮何时出现」= 插件只下发适用的 action。 */
 export interface PlayerPagePlugin {
   manifest: PluginManifest;
+  /** 本插件对应的音频管道通道(如「客户端」= 本机/Web 出流通道)。 */
+  pipelineChannel?: PipelineChannelDecl;
   modules(ctx: PlayerPageContext): PlayerPageModuleSchema[];
   rows(moduleId: string, ctx: PlayerPageContext): PlayerPageRow[] | Promise<PlayerPageRow[]>;
   /** 动态选项(如群组成员候选):key 全局唯一,未命中返回 undefined。 */

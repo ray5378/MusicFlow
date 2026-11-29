@@ -1993,7 +1993,7 @@ docker logs -t --since "$T0" --until "$T1" musicflow 2>&1 \
 | B3 | 播放器页壳 + B 全声明 schema | ⬜ 待做 | B1 | 壳内零协议字面量；5 模块行为等价；全部弹窗/动作由 schema 渲染 |
 | B4 | 客户端/群组显式内置插件 | ⬜ 待做 | B3 | 插件页可见（只读已启用）；页面出现两模块；不进播放解析 |
 | B5 | 下游消费方统一走 meta（Flows / 歌单 / 用户授权） | ✅ 已完成 | B1 | 新协议 fixture 自动出现在所有选择器 |
-| B6 | Audio 页管道通道/回退设备动态化 | ⬜ 待做 | B1 | 通道由插件声明；新增协议自动出现 |
+| B6 | Audio 页管道通道/回退设备动态化 | ✅ 已完成 | B1 | 通道由插件声明；新增协议自动出现 |
 | B7 | 守卫、契约测试、e2e、覆盖率 | ⬜ 待做 | B2–B6 | 负例可拦截；全量 vitest/覆盖率绿 |
 | B8 | 文档、CHANGELOG、灰度与回滚 | ⬜ 待做 | B2–B7 | 灰度开关可回退旧页；文档同步 |
 | C1 | 客户端（Flutter）接入 `PlayerTargetMeta` 契约 | ⬜ 待做 | B1 | 协议分支清零；契约测试绿；无旧路由残留 |
@@ -2126,6 +2126,18 @@ docker logs -t --since "$T0" --until "$T1" musicflow 2>&1 \
   - 通道由插件声明生成，现有 `http/dlna/sendspin/airplay` 行为等价。
   - 回退设备接口改为通用协议参数，不再写死 `/pipeline/dlna/...`。
   - 新协议 fixture 自动出现在通道开关与回退设备列表。
+
+> 当前状态：已完成。新增 `backend/src/services/audio/pipelineChannels.ts` 作为通道声明聚合表：
+> `registerPlugin()` 在注册时读取插件自述的 `pipelineChannel`（`{key,labelKey,order}`）并登记，
+> 卸载时按 key 去重撤销。归属：`playerPage/client.ts` 声明 `http`（「客户端」通道），
+> 三个渲染器插件各自声明 `dlna/sendspin/airplay`；核心 `pipelineSwitches.ts` 只按注册表聚合，
+> 不出现协议枚举。`GET /v1/pipeline/switches` 新增 `channelList`（插件声明清单），
+> `devices` 改为各插件 `pipelineFallbackDevices()` 的聚合（行带 `protocol`）；
+> 回退写接口改为 `PUT /v1/pipeline/fallback/:protocol/:deviceId`，旧 `/v1/pipeline/dlna/:deviceId` 删除。
+> 设置键仍为 `pipeline.<key>`，历史 `pipeline.dlna.fallback.<id>` 保持兼容。
+> 前端 `views/Audio/index.vue` 的通道开关/标签与回退设备全部由响应驱动，删除硬编码数组。
+> 验证：`tsc --noEmit` 0 错误、`pipelineSwitches` 13/13 + `lt2_adminContract` 11/11 通过、
+> renderer 边界守卫 PASS、AirPlay 解码 af 守卫 PASS、`vue-tsc` 0 错误、`vite build` 通过、`check-i18n.mjs` PASS。
 
 #### B7 守卫、契约测试、e2e、覆盖率
 

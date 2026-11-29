@@ -122,7 +122,7 @@ const WRITES: Array<[string, string, any]> = [
   ["PUT", "/v1/player-prefs/dsp/no-such", {}],
   ["PUT", "/v1/pipeline/switches", {}],
   ["PUT", "/v1/pipeline/measure", {}],
-  ["PUT", "/v1/pipeline/dlna/no-such", {}],
+  ["PUT", "/v1/pipeline/fallback/dlna/no-such", {}],
   ["POST", "/v1/pipeline/measure/run", {}],
   ["POST", "/v1/peers/register", {}],
   ["POST", "/v1/peers/no-such/heartbeat", {}],

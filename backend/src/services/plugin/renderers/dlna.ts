@@ -104,6 +104,11 @@ Casts music via DLNA/UPnP to speakers, TVs and other playback devices on the LAN
 
 export const dlnaRendererPlugin: RendererPlugin = {
   manifest: dlnaRendererManifest,
+  pipelineChannel: { key: "dlna", labelKey: "settings.pipeline.channelDlna", order: 20 },
+  /** 音频管道「单设备回退」候选:当前发现的 DLNA 设备(协议参数由核心拼)。 */
+  pipelineFallbackDevices() {
+    return getCachedDevices().map((d) => ({ deviceId: d.id, name: d.name || d.id }));
+  },
   /**
    * 播放器工厂(阶段 1 起,见 renderer-plugin-migration-plan §2.7a):
    * 必须同步返回;协议不匹配、或设备不在 DLNA 发现缓存中一律返回 null

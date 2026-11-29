@@ -10,33 +10,50 @@ import {
   adminMiddleware,
   apiError,
   canControlPeer,
-  getCachedDevices,
-  getMeasureStatus,
   getSetting,
-  isDlnaFallback,
+  getMeasureStatus,
   readNormalizationSettings,
   readPipelineSwitches,
   resolveFlowSettings,
-  setDlnaFallback,
   setOfflineMeasureEnabled,
   setSetting,
   startOfflineMeasure,
   updateNormalizationSettings,
   updatePipelineSwitches,
 } from "./shared.js";
+import { getEnabledPlugins } from "../../plugins/registry.js";
+import { hasPipelineChannel, listPipelineChannels } from "../../services/audio/pipelineChannels.js";
+import { isDeviceFallback, setDeviceFallback } from "../../services/audio/pipelineSwitches.js";
+
+/** 各插件声明的「单设备回退」候选(协议由插件给出,核心不枚举)。 */
+function fallbackDevices(): { protocol: string; deviceId: string; name: string; fallback: boolean }[] {
+  const out: { protocol: string; deviceId: string; name: string; fallback: boolean }[] = [];
+  for (const { impl } of getEnabledPlugins()) {
+    const protocol = impl?.pipelineChannel?.key;
+    if (!protocol || typeof impl?.pipelineFallbackDevices !== "function") continue;
+    for (const d of impl.pipelineFallbackDevices() as { deviceId: string; name?: string }[]) {
+      if (!d?.deviceId) continue;
+      out.push({
+        protocol,
+        deviceId: d.deviceId,
+        name: d.name || d.deviceId,
+        fallback: isDeviceFallback(protocol, d.deviceId),
+      });
+    }
+  }
+  return out;
+}
 
 export function registerPipeline(app: Hono): void {
 app.get("/v1/pipeline/switches", adminMiddleware, (c) => {
   const flow = resolveFlowSettings((k, d) => getSetting(k, d));
   return c.json({
     switches: readPipelineSwitches(),
+    // 通道清单由插件声明生成(客户端声明 http,渲染器各声明自己的协议)。
+    channelList: listPipelineChannels(),
     flow: { enabled: flow.enabled, mode: flow.mode, crossfade: flow.crossfade, durationSec: flow.fade.durationSec },
     normalization: readNormalizationSettings(),
-    devices: getCachedDevices().map((d) => ({
-      deviceId: d.id,
-      name: d.name || d.id,
-      fallback: isDlnaFallback(d.id),
-    })),
+    devices: fallbackDevices(),
   });
 });
 // PUT：部分更新。
@@ -69,15 +86,18 @@ app.put("/v1/pipeline/switches", adminMiddleware, async (c) => {
     normalization: readNormalizationSettings(),
   });
 });
-// PUT：某台 DLNA 设备的单独回退（D5 配套兜底）。Body: { fallback: boolean }。
-// 只作用于这台设备：其它 DLNA 设备与该设备的其它行为（音量/队列/解绑）都不受影响。
+// PUT：某台设备的单独回退（D5 配套兜底）。Body: { fallback: boolean }。
+// 协议是路径参数（`/v1/pipeline/fallback/<protocol>/<deviceId>`），核心不写死 DLNA；
+// 只作用于这台设备：其它设备与该设备的其它行为（音量/队列/解绑）都不受影响。
 
-app.put("/v1/pipeline/dlna/:deviceId", adminMiddleware, async (c) => {
+app.put("/v1/pipeline/fallback/:protocol/:deviceId", adminMiddleware, async (c) => {
+  const protocol = c.req.param("protocol") || "";
   const deviceId = c.req.param("deviceId") || "";
-  if (!deviceId) return c.json(apiError(BusinessErrorCode.INVALID_PARAM, "errors.common.paramsRequired"), 400);
+  if (!protocol || !deviceId) return c.json(apiError(BusinessErrorCode.INVALID_PARAM, "errors.common.paramsRequired"), 400);
+  if (!hasPipelineChannel(protocol)) return c.json(apiError(BusinessErrorCode.INVALID_PARAM, "errors.common.paramsRequired"), 400);
   const body = await c.req.json().catch(() => ({} as any));
-  setDlnaFallback(deviceId, body?.fallback === true);
-  return c.json({ ok: true, deviceId, fallback: isDlnaFallback(deviceId) });
+  setDeviceFallback(protocol, deviceId, body?.fallback === true);
+  return c.json({ ok: true, protocol, deviceId, fallback: isDeviceFallback(protocol, deviceId) });
 });
 
 // ===== 离线预测量（P5-3，可选优化层，默认关）=====

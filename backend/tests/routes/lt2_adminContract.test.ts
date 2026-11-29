@@ -71,6 +71,7 @@ beforeAll(() => {
       passEnc: encryptPassword(PLAIN), isAdmin: 1, isActive: 1, email: "a@b.c",
     }).run();
   }
+  // B6：管道通道/回退设备由插件声明；内置插件随服务装配注册（本文件已验证该路径）。
 });
 
 beforeEach(() => {

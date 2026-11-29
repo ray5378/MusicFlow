@@ -91,7 +91,7 @@ import { getGroupManager, splitMemberId } from "../../services/group/index.js";
 import { getHiddenPeerIds, setPeerHidden, isPeerHidden, getNameOverrides, getPeerNameOverride, setPeerNameOverride } from "../../services/playerPrefs.js";
 import { getPlayerDspConfig, setPlayerDspConfig, listPlayerDspConfigs } from "../../services/playerDsp.js";
 import {
-  readPipelineSwitches, updatePipelineSwitches, isDlnaFallback, setDlnaFallback,
+  readPipelineSwitches, updatePipelineSwitches, isDeviceFallback, setDeviceFallback,
 } from "../../services/audio/pipelineSwitches.js";
 import {
   resolveFlowSettings, FLOW_ENABLED_KEY, CROSSFADE_MODE_KEY, CROSSFADE_DURATION_KEY,
@@ -1030,7 +1030,7 @@ export {
   isBatchCapable,
   isDailyRecommendPlaylist,
   isDeviceDisabled,
-  isDlnaFallback,
+  isDeviceFallback,
   isFixedRecommendPlaylist,
   isFlowRunning,
   isIdle,
@@ -1120,9 +1120,9 @@ export {
   setArtistList,
   setDeviceAlias,
   setDeviceDisabled,
+  setDeviceFallback,
   setDeviceMute,
   setDeviceVolume,
-  setDlnaFallback,
   setOfflineMeasureEnabled,
   setPace,
   setPeerHidden,

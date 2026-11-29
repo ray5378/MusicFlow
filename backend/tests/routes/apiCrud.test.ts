@@ -315,7 +315,7 @@ describe("设置类端点 PUT→GET 回读", () => {
       ["PUT", "/v1/player-prefs/dsp/no-peer", { enabled: false }],
       ["PUT", "/v1/pipeline/switches", {}],
       ["PUT", "/v1/pipeline/measure", { enabled: false }],
-      ["PUT", "/v1/pipeline/dlna/no-device", { enabled: false }],
+      ["PUT", "/v1/pipeline/fallback/dlna/no-device", { enabled: false }],
     ] as Array<[string, string, any]>) {
       const r = await call(m, p, body);
       expect(r.status, m + " " + p + " " + r.text.slice(0, 160)).toBeLessThan(500);

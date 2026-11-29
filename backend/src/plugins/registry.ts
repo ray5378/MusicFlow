@@ -13,6 +13,7 @@
 import { sqlite } from "../db/index.js";
 import type { PluginManifest, PluginType, PluginCapability, LyricSongInput } from "./types.js";
 import { withScheduleFields, withBatchParallelField } from "../services/plugin/scheduleFields.js";
+import { registerPipelineChannel, unregisterPipelineChannel } from "../services/audio/pipelineChannels.js";
 
 export interface RegisteredPlugin {
   manifest: PluginManifest;
@@ -31,12 +32,19 @@ const registry = new Map<string, RegisteredPlugin>();
 export function registerPlugin(manifest: PluginManifest, impl: any) {
   const normalized = withBatchParallelField(withScheduleFields(manifest));
   registry.set(manifest.id, { manifest: normalized, impl });
+  // 音频管道通道由插件自述,注册时登记到聚合表(§20.2 B6)。
+  if (impl?.pipelineChannel) registerPipelineChannel(impl.pipelineChannel);
 }
 
 /** Remove a plugin from the in-memory registry (used when uninstalling an
  *  external plugin). Callers must guard against removing built-ins. */
 export function unregisterPlugin(id: string): void {
+  const entry = registry.get(id);
   registry.delete(id);
+  const key = entry?.impl?.pipelineChannel?.key;
+  if (key && ![...registry.values()].some((p) => p.impl?.pipelineChannel?.key === key)) {
+    unregisterPipelineChannel(key);
+  }
 }
 
 /** Compat shim: an OnlineProvider carries its manifest, so registering it is

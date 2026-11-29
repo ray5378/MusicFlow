@@ -44,6 +44,8 @@ function platformKey(platform?: string): string | undefined {
 
 export const clientPagePlugin: PlayerPagePlugin = {
   manifest: clientPageManifest,
+  // 本机 / Web / 客户端出流归类到「客户端」通道(B6):通道开关与回退设备都由插件声明。
+  pipelineChannel: { key: "http", labelKey: "settings.pipeline.channelHttp", order: 10 },
 
   modules(): PlayerPageModuleSchema[] {
     return [{

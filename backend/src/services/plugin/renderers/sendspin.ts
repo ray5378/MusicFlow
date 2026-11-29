@@ -229,6 +229,7 @@ Makes MusicFlow a **Sendspin Server** (port 38927) that Sendspin clients — Xbo
 
 export const sendspinRendererPlugin: RendererPlugin = {
   manifest: sendspinRendererManifest,
+  pipelineChannel: { key: "sendspin", labelKey: "settings.pipeline.channelSendspin", order: 30 },
   /**
    * 播放器工厂(阶段 3 起,见 renderer-plugin-migration-plan §2.7a):
    * 必须同步返回;协议不匹配、或 clientId 不在 Sendspin 当前客户端名单中一律返回 null
