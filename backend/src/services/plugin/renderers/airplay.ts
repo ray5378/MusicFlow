@@ -13,7 +13,14 @@
 import { listAirPlayDevices, hasAirPlayDevice } from "../../../services/airplay/control.js";
 import { rescanAirPlayDevices } from "../../../services/airplay/discovery.js";
 import { createAirPlayPlayerForDevice } from "../../../services/airplay/protocolPlayer.js";
-import type { RendererPlugin, PluginManifest } from "../../../plugins/types.js";
+import { canUseRenderer } from "../../../services/access.js";
+import type {
+  RendererPlugin,
+  PluginManifest,
+  PlayerPageContext,
+  PlayerPageModuleSchema,
+  PlayerPageRow,
+} from "../../../plugins/types.js";
 
 export const AIRPLAY_RENDERER_ID = "airplay-renderer";
 
@@ -162,6 +169,98 @@ export const airplayRendererPlugin: RendererPlugin = {
   },
   /** 真实 mDNS 重扫(与 POST /v1/airplay/scan 同源),返回本轮设备数。 */
   async scan() {
+    await rescanAirPlayDevices();
+    return listAirPlayDevices().length;
+  },
+
+  // ---- 播放器页模块(B3) ----
+  playerPageModules(): PlayerPageModuleSchema[] {
+    return [{
+      id: "airplay",
+      titleKey: "groups.airplayDevices",
+      noteKey: "groups.airplayNote",
+      emptyKey: "groups.noAirplayDevices",
+      icon: "Airplay",
+      order: 30,
+      supportsScan: true,
+      layout: "list",
+      moduleActions: [],
+    }];
+  },
+  playerPageRows(_moduleId: string, ctx: PlayerPageContext): PlayerPageRow[] {
+    return listAirPlayDevices()
+      .filter((d) => ctx.isAdmin || (!d.disabled && canUseRenderer(ctx.userId, false, `airplay:${d.id}`)))
+      .map((d) => {
+        const peerId = `airplay:${d.id}`;
+        const actions: PlayerPageRow["actions"] = [];
+        if (ctx.perms.manage && d.ap2Capable && !d.ap2Paired) {
+          actions.push({
+            key: "pair",
+            labelKey: "groups.airplayPair",
+            icon: "Link",
+            variant: "primary",
+            component: "pairing",
+            componentProps: { deviceId: d.id, name: d.displayName },
+          });
+        }
+        if (ctx.perms.manage) {
+          actions.push({
+            key: "rename",
+            labelKey: "groups.rename",
+            icon: "Pencil",
+            dialog: {
+              titleKey: "groups.renameDevice",
+              fields: [{
+                key: "alias", labelKey: "groups.rename", type: "text",
+                defaultValue: d.alias || "", maxlength: 50,
+                placeholderKey: "groups.renameDevicePlaceholder",
+                helpKey: "groups.renameDeviceTip",
+              }],
+            },
+            request: { method: "PUT", url: `/v1/airplay/devices/${encodeURIComponent(d.id)}`, body: { alias: "{{alias}}" } },
+            successKey: "groups.renamed",
+          });
+          actions.push({
+            key: "disabled",
+            labelKey: d.disabled ? "groups.enable" : "groups.disable",
+            icon: "CircleSlash",
+            variant: d.disabled ? "default" : "danger",
+            confirmKey: d.disabled ? "groups.enableConfirm" : "groups.disableConfirm",
+            request: { method: "PUT", url: `/v1/airplay/devices/${encodeURIComponent(d.id)}/disabled`, body: { disabled: !d.disabled } },
+            successKey: d.disabled ? "groups.enabledNamed" : "groups.disabledNamed",
+          });
+          if (!d.available) {
+            actions.push({
+              key: "delete",
+              labelKey: "groups.delete",
+              icon: "Trash2",
+              variant: "danger",
+              confirmKey: "groups.deleteDeviceConfirm",
+              request: { method: "DELETE", url: `/v1/airplay/devices/${encodeURIComponent(d.id)}` },
+              successKey: "groups.deviceDeleted",
+            });
+          }
+        }
+        return {
+          key: peerId,
+          peerId,
+          title: d.displayName,
+          subtitle: `${d.host}:${d.port}`,
+          icon: "Airplay",
+          available: !!d.available,
+          disabled: !!d.disabled,
+          renamed: !!d.alias,
+          tags: [
+            ...(d.ap2Capable ? [{ textKey: d.ap2Paired ? "groups.airplayPaired" : "groups.airplayUnpaired", type: "info" as const }] : []),
+            ...(d.available ? [] : [{ textKey: "groups.offline", type: "warning" as const }]),
+            ...(d.disabled ? [{ textKey: "common.disabled", type: "danger" as const }] : []),
+            ...(d.alias ? [{ textKey: "groups.renamed", type: "warning" as const }] : []),
+          ],
+          actions,
+        };
+      });
+  },
+  async playerPageScan() {
     await rescanAirPlayDevices();
     return listAirPlayDevices().length;
   },

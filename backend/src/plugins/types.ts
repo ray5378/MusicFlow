@@ -23,7 +23,8 @@ export type PluginType =
   | "renderer"    // casts audio to a device (DLNA / Chromecast / ...)
   | "scrobbler"   // reports plays to an external service (Last.fm / ListenBrainz)
   | "artist"      // fetches artist info (bio / avatar) from a data source
-  | "core";       // 服务端内置行为插件(多源组 / 播放优选等,端侧零改动,可开关)
+  | "core"        // 服务端内置行为插件(多源组 / 播放优选等,端侧零改动,可开关)
+  | "playerPage"; // 播放器页模块提供者(客户端 / 群组;不参与播放解析,见 §20.6.2)
 
 /** Optional abilities a plugin may declare. The core only calls the matching
  *  method when the capability is present. */
@@ -71,7 +72,8 @@ export type PluginCapability =
   | "streamFallback" // 换源兜底:播放原链失效时搜索替代源换链(config-only 插件,逻辑在核心)
   | "searchFallback" // 搜索兜底:插件搜索空/报错时核心改用其它已启用源插件再试(config-only,逻辑在核心)
   | "preProbe"       // 预探测:提前扫出"接下来 N 首已确认可播"的歌(config-only 插件,逻辑在核心)
-  | "playPreference"; // 播放优选:首选 Local + local 失败回退平台
+  | "playPreference" // 播放优选:首选 Local + local 失败回退平台
+  | "playerPage";     // 播放器页模块声明(模块 schema + 归一化行;不参与播放解析)
 
 export interface ConfigField {
   key: string;
@@ -204,6 +206,9 @@ export interface PluginManifest {
    *  they are the code paths that used to be hardcoded in the core — seeding
    *  them disabled would silently turn off playlist import / daily recommend. */
   defaultEnabled?: boolean;
+  /** 仅提供播放器页模块、不参与任何播放解析(客户端 / 群组内置插件)。
+   *  `getEnabledRendererPlugins` 与播放目标解析必须过滤掉这类插件(§20.6.2)。 */
+  playerPageOnly?: boolean;
   /** Importer plugins only: URL patterns this importer claims (documentation +
    *  admin UI hint; actual routing uses the impl's canHandle()). */
   urlPatterns?: string[];
@@ -559,6 +564,14 @@ export interface RendererPlugin {
    * 返回 null 也表示「本插件不知道」,核心不展示 health。
    */
   getDeviceHealth?(deviceId: string): RendererHealth | null | Promise<RendererHealth | null>;
+
+  // ---- 播放器页模块(§20.6.2):协议实现留在插件里,核心只做编排 ----
+  /** 该渲染器提供的播放器页模块(标题/权限/动作 schema)。 */
+  playerPageModules?(ctx: PlayerPageContext): PlayerPageModuleSchema[];
+  /** 按模块返回已归一化的行(动作 URL 已解析)。 */
+  playerPageRows?(moduleId: string, ctx: PlayerPageContext): PlayerPageRow[] | Promise<PlayerPageRow[]>;
+  /** 触发该模块的设备发现,返回本轮可见设备数。 */
+  playerPageScan?(moduleId: string, ctx: PlayerPageContext): Promise<number>;
 }
 
 /** Implemented by `scrobbler` plugins that declare "scrobbler". */
@@ -578,6 +591,118 @@ export interface ScrobbleEvent {
   album?: string;
   duration?: number;
   playedAt: string; // ISO timestamp
+}
+
+// ==================== 播放器页模块契约(§20.6.2 / §20.6.3) ====================
+
+/** 播放器页请求上下文:权限在服务端算好,插件不查询权限表。 */
+export interface PlayerPageContext {
+  userId: string;
+  isAdmin: boolean;
+  /** 调用方上报的临时端 ID(本机行过滤用)。 */
+  clientId?: string | null;
+  perms: { use: boolean; manage: boolean };
+}
+
+export interface PlayerPageFieldSchema {
+  key: string;
+  labelKey: string;
+  type: "text" | "number" | "select" | "switch" | "password" | "readonly";
+  required?: boolean;
+  min?: number;
+  max?: number;
+  step?: number;
+  /** 静态选项(与 optionsKey 二选一;后端已本地化时用 labelKey)。 */
+  options?: { labelKey: string; value: string | number }[];
+  /** 动态选项键:壳调用 GET /v1/player-page/options/:key 拉取(如群组成员候选)。 */
+  optionsKey?: string;
+  /** 多选(select 专用)。 */
+  multiple?: boolean;
+  defaultValue?: unknown;
+  maxlength?: number;
+  inputmode?: "text" | "numeric" | "decimal";
+  /** 前端原生校验正则(仅用于即时提示;服务端仍是唯一判据)。 */
+  pattern?: string;
+  placeholderKey?: string;
+  helpKey?: string;
+}
+
+export interface PlayerPageActionSchema {
+  key: string;
+  labelKey: string;
+  icon: string;
+  variant?: "default" | "primary" | "danger";
+  /** 非空 = 先弹确认框。 */
+  confirmKey?: string;
+  /** 弹窗字段(与 request 二选一或并用:字段值经 `{{key}}` 替换进 url/body)。 */
+  dialog?: { titleKey: string; fields: PlayerPageFieldSchema[] };
+  /** 服务端已归一化的通用弹窗组件(壳内零协议字面量)。 */
+  component?: "audio-output" | "pairing" | "device-volume" | "esphome-key";
+  /** 组件入参(如 { peerIds, title } / { clientId })。 */
+  componentProps?: Record<string, unknown>;
+  /** 行级客户端动作:壳调用既有 store 方法,不发请求。 */
+  clientAction?: "switch-peer" | "rename-peer";
+  /** 动作请求;clientAction 存在时可省略。 */
+  request?: {
+    method: "GET" | "POST" | "PUT" | "DELETE";
+    url: string;
+    body?: Record<string, unknown>;
+  };
+  /** 错误码 → i18n key(缺省用通用错误文案)。 */
+  errorKeyMap?: Record<string, string>;
+  successKey?: string;
+  /** 缺省 true。 */
+  refreshRows?: boolean;
+}
+
+export interface PlayerPageRow {
+  key: string;
+  title: string;
+  subtitle?: string;
+  /** 副标题的 i18n key(优先于 subtitle;用于平台名等需要本地化的文案)。 */
+  subtitleKey?: string;
+  subtitleParams?: Record<string, unknown>;
+  icon: string;
+  available: boolean;
+  disabled?: boolean;
+  renamed?: boolean;
+  /** 本机行专用:peerId(壳渲染隐藏开关并用其调用 setPeerHidden)。 */
+  peerId?: string;
+  tags: { textKey?: string; text?: string; type: "info" | "success" | "warning" | "danger" }[];
+  actions: PlayerPageActionSchema[];
+  /** card 布局专用:成员/汇总行。 */
+  children?: PlayerPageRow[];
+}
+
+export interface PlayerPageModuleSchema {
+  /** 模块 id(内置约定 local | dlna | airplay | sendspin | group)。 */
+  id: string;
+  /** 由注册中心回填(插件不需要自己写)。 */
+  pluginId?: string;
+  titleKey: string;
+  noteKey?: string;
+  emptyKey: string;
+  icon: string;
+  order: number;
+  /** 模块级权限:renderer.use / renderer.manage;缺省 = 登录即可见。 */
+  permission?: string;
+  supportsScan: boolean;
+  layout: "list" | "card";
+  /** 由注册中心回填:`/v1/player-page/modules/<id>/rows`。 */
+  rowsUrl?: string;
+  moduleActions: PlayerPageActionSchema[];
+}
+
+/** 显式 `playerPage` 插件(客户端 / 群组)。行数据由插件按当前状态生成,
+ *  壳不做任何条件判断 —— 「按钮何时出现」= 插件只下发适用的 action。 */
+export interface PlayerPagePlugin {
+  manifest: PluginManifest;
+  modules(ctx: PlayerPageContext): PlayerPageModuleSchema[];
+  rows(moduleId: string, ctx: PlayerPageContext): PlayerPageRow[] | Promise<PlayerPageRow[]>;
+  /** 动态选项(如群组成员候选):key 全局唯一,未命中返回 undefined。 */
+  options?(key: string, ctx: PlayerPageContext): unknown | Promise<unknown>;
+  /** 模块扫描(可选;未实现 = 该模块不可扫描)。 */
+  scan?(moduleId: string, ctx: PlayerPageContext): Promise<number>;
 }
 
 /** Minimal song shape the lyrics/cover subsystems need from a DB song row. */

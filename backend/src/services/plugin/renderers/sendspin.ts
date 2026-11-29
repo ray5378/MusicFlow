@@ -12,7 +12,13 @@
 // pairing). The discover/cast/control surface is still exposed for symmetry
 // with the other renderers and for future controller-based explicit casting.
 
-import type { RendererPlugin, PluginManifest } from "../../../plugins/types.js";
+import type {
+  RendererPlugin,
+  PluginManifest,
+  PlayerPageContext,
+  PlayerPageModuleSchema,
+  PlayerPageRow,
+} from "../../../plugins/types.js";
 import {
   listSendspinPlayers,
 } from "../../../services/sendspin/control.js";
@@ -245,5 +251,158 @@ export const sendspinRendererPlugin: RendererPlugin = {
   },
   async discover() {
     return listSendspinPlayers();
+  },
+
+  // ---- 播放器页模块(B3) ----
+  playerPageModules(): PlayerPageModuleSchema[] {
+    return [{
+      id: "sendspin",
+      titleKey: "groups.sendspinDevices",
+      emptyKey: "groups.noSendspinDevices",
+      icon: "Speaker",
+      order: 40,
+      supportsScan: true,
+      layout: "list",
+      moduleActions: [],
+    }];
+  },
+  async playerPageRows(_moduleId: string, ctx: PlayerPageContext): Promise<PlayerPageRow[]> {
+    const { getSendspinFront } = await import("../../../services/sendspin/index.js");
+    const srv = getSendspinFront();
+    if (!srv) return [];
+    const { getDeviceDisabled, listDisabledDeviceIds, listKnownDeviceIds } =
+      await import("../../../services/sendspin/deviceState.js");
+    const store: any = (srv as any).pairingStore;
+    const live = new Set<string>();
+    const rows: PlayerPageRow[] = [];
+    const build = (dev: {
+      clientId: string; name: string; roles?: string[]; legacy?: boolean; paired?: boolean;
+      approved?: boolean; disabled?: boolean; host?: string; port?: number; online: boolean;
+    }): PlayerPageRow => {
+      const cid = dev.clientId;
+      const name = dev.name || cid;
+      const shortId = cid.length > 12 ? `…${cid.slice(-8)}` : cid;
+      const actions: PlayerPageRow["actions"] = [{
+        key: "rename",
+        labelKey: "groups.rename",
+        icon: "Pencil",
+        clientAction: "rename-peer",
+        componentProps: { peerId: `sendspin:${cid}` },
+      }];
+      if (ctx.perms.use) {
+        actions.push({
+          key: "device-volume",
+          labelKey: "groups.sendspinDeviceVolume",
+          icon: "Volume2",
+          component: "device-volume",
+          componentProps: { clientId: cid, name },
+        });
+      }
+      if (ctx.perms.manage) {
+        actions.push({
+          key: "esphome",
+          labelKey: "groups.sendspinEsphomeKey",
+          icon: "KeyRound",
+          component: "esphome-key",
+          componentProps: { clientId: cid, name },
+        });
+        if (!dev.online) {
+          actions.push({
+            key: "disabled",
+            labelKey: dev.disabled ? "groups.enable" : "groups.disable",
+            icon: "CircleSlash",
+            variant: dev.disabled ? "default" : "danger",
+            request: { method: "PUT", url: `/v1/sendspin/devices/${encodeURIComponent(cid)}/disabled`, body: { disabled: !dev.disabled } },
+            successKey: dev.disabled ? "groups.enabledNamed" : "groups.disabledNamed",
+          });
+          actions.push({
+            key: "delete",
+            labelKey: "groups.delete",
+            icon: "Trash2",
+            variant: "danger",
+            confirmKey: "groups.sendspinDeleteConfirm",
+            request: { method: "DELETE", url: `/v1/sendspin/devices/${encodeURIComponent(cid)}` },
+            successKey: "groups.deviceDeleted",
+          });
+        }
+      }
+      if (ctx.isAdmin) {
+        if (!dev.paired && !dev.legacy && !dev.approved) {
+          actions.push({
+            key: "approve",
+            labelKey: "groups.sendspinApprove",
+            icon: "Check",
+            request: { method: "POST", url: "/v1/sendspin/approve", body: { clientId: cid, approved: true } },
+            successKey: "groups.sendspinApproved",
+          });
+        }
+        if (dev.paired) {
+          actions.push({
+            key: "unpair",
+            labelKey: "groups.sendspinUnpair",
+            icon: "Link2Off",
+            variant: "danger",
+            confirmKey: "groups.sendspinUnpairConfirm",
+            request: { method: "POST", url: "/v1/sendspin/unpair", body: { clientId: cid } },
+            successKey: "groups.sendspinUnpaired",
+          });
+        }
+      }
+      return {
+        key: `sendspin:${cid}`,
+        peerId: `sendspin:${cid}`,
+        title: name,
+        subtitle: dev.online
+          ? [shortId, ...(dev.roles ?? [])].filter(Boolean).join(" · ")
+          : (dev.host ? `${dev.host}:${dev.port ?? 0}` : shortId),
+        icon: "Speaker",
+        available: !!dev.online,
+        disabled: !!dev.disabled,
+        tags: [
+          ...(dev.legacy ? [{ textKey: "groups.sendspinLegacy", type: "info" as const }] : []),
+          ...(dev.paired ? [{ textKey: "groups.sendspinPaired", type: "success" as const }] : [{ textKey: "groups.sendspinUnpaired", type: "info" as const }]),
+          ...(!dev.paired && !dev.legacy && dev.approved ? [{ textKey: "groups.sendspinApproved", type: "info" as const }] : []),
+          ...(dev.online ? [] : [{ textKey: "groups.offline", type: "warning" as const }]),
+          ...(dev.disabled ? [{ textKey: "common.disabled", type: "danger" as const }] : []),
+        ],
+        actions,
+      };
+    };
+    for (const conn of (srv as any).clients.values()) {
+      if (!conn.clientId) continue;
+      const cid = conn.clientId;
+      live.add(cid);
+      const rec = store?.getRecord(cid);
+      rows.push(build({
+        clientId: cid,
+        name: conn.name || cid,
+        roles: conn.roles,
+        legacy: conn.legacy,
+        paired: !!rec,
+        approved: store?.isApproved(cid) ?? false,
+        disabled: getDeviceDisabled(cid),
+        online: true,
+      }));
+    }
+    const offline = new Map<string, boolean>();
+    for (const cid of listKnownDeviceIds()) offline.set(cid, false);
+    for (const cid of listDisabledDeviceIds()) offline.set(cid, true);
+    for (const [cid, disabled] of offline) {
+      if (live.has(cid)) continue;
+      rows.push(build({
+        clientId: cid,
+        name: cid,
+        paired: !!store?.getRecord(cid),
+        approved: store?.isApproved(cid) ?? false,
+        disabled,
+        online: false,
+      }));
+    }
+    return rows;
+  },
+  async playerPageScan() {
+    const { getSendspinFront } = await import("../../../services/sendspin/index.js");
+    const srv = getSendspinFront();
+    return srv ? (srv as any).clients.size : 0;
   },
 };

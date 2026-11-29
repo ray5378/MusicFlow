@@ -80,6 +80,7 @@ let b1 = 0;
 for (const abs of files) {
   const rel = relative(SRC, abs).split("\\").join("/");
   if (rel.startsWith("services/plugin/renderers/")) continue; // 插件侧,本就该 import 实现
+  if (rel.startsWith("services/plugin/playerPage/")) continue; // 播放器页插件侧(客户端/群组模块)
   if (PROTOCOL_DIRS.some((d) => rel.startsWith(d))) continue; // 协议实现内部互引,不属于核心越界
   const lines = readFileSync(abs, "utf8").split("\n");
   for (const line of lines) {

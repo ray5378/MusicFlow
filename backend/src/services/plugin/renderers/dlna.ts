@@ -21,7 +21,15 @@ import {
   refreshDevices,
 } from "../../../services/dlna/control.js";
 import { markStaleDevices } from "../../../services/dlna/discovery.js";
-import type { RendererPlugin, RendererDevice, PluginManifest } from "../../../plugins/types.js";
+import { canUseRenderer } from "../../../services/access.js";
+import type {
+  RendererPlugin,
+  RendererDevice,
+  PluginManifest,
+  PlayerPageContext,
+  PlayerPageModuleSchema,
+  PlayerPageRow,
+} from "../../../plugins/types.js";
 
 // P2-2 MIME 同步:cast 时 DIDL mime 不再查本地表,直接用 resolveDlnaOutput
 // (与 /rest/dlna/stream 出流 Content-Type 同一来源,ogg 系回退 mp3)。
@@ -134,6 +142,95 @@ export const dlnaRendererPlugin: RendererPlugin = {
   },
   /** 真实 SSDP 重扫(与 POST /v1/dlna/scan 同源),返回本轮设备数。 */
   async scan() {
+    return (await refreshDevices()).length;
+  },
+
+  // ---- 播放器页模块(B3):协议数据在本插件归一化,壳只认 DTO ----
+  playerPageModules(): PlayerPageModuleSchema[] {
+    return [{
+      id: "dlna",
+      titleKey: "groups.dlnaDevices",
+      emptyKey: "groups.noDlnaDevices",
+      icon: "Monitor",
+      order: 20,
+      supportsScan: true,
+      layout: "list",
+      moduleActions: [],
+    }];
+  },
+  playerPageRows(_moduleId: string, ctx: PlayerPageContext): PlayerPageRow[] {
+    return getCachedDevices()
+      .filter((d) => ctx.isAdmin || (!d.disabled && canUseRenderer(ctx.userId, false, `dlna:${d.id}`)))
+      .map((d) => {
+        const name = deviceDisplayName(d);
+        const peerId = `dlna:${d.id}`;
+        const actions: PlayerPageRow["actions"] = [];
+        if (ctx.perms.use) {
+          actions.push({
+            key: "output",
+            labelKey: "groups.outputConfig",
+            icon: "SlidersHorizontal",
+            component: "audio-output",
+            componentProps: { peerIds: [peerId], title: name },
+          });
+          actions.push({
+            key: "rename",
+            labelKey: "groups.rename",
+            icon: "Pencil",
+            dialog: {
+              titleKey: "groups.renameDevice",
+              fields: [{
+                key: "alias", labelKey: "groups.rename", type: "text",
+                defaultValue: d.alias || "", maxlength: 50,
+                placeholderKey: "groups.renameDevicePlaceholder",
+                helpKey: "groups.renameDeviceTip",
+              }],
+            },
+            request: { method: "PUT", url: `/v1/dlna/devices/${encodeURIComponent(d.id)}`, body: { alias: "{{alias}}" } },
+            successKey: "groups.renamed",
+          });
+        }
+        if (ctx.perms.manage) {
+          actions.push({
+            key: "disabled",
+            labelKey: d.disabled ? "groups.enable" : "groups.disable",
+            icon: "CircleSlash",
+            variant: d.disabled ? "default" : "danger",
+            confirmKey: d.disabled ? "groups.enableConfirm" : "groups.disableConfirm",
+            request: { method: "PUT", url: `/v1/dlna/devices/${encodeURIComponent(d.id)}/disabled`, body: { disabled: !d.disabled } },
+            successKey: d.disabled ? "groups.enabledNamed" : "groups.disabledNamed",
+          });
+          if (!d.available) {
+            actions.push({
+              key: "delete",
+              labelKey: "groups.delete",
+              icon: "Trash2",
+              variant: "danger",
+              confirmKey: "groups.deleteDeviceConfirm",
+              request: { method: "DELETE", url: `/v1/dlna/devices/${encodeURIComponent(d.id)}` },
+              successKey: "groups.deviceDeleted",
+            });
+          }
+        }
+        return {
+          key: peerId,
+          peerId,
+          title: name,
+          subtitle: d.manufacturer || d.model || "",
+          icon: "Monitor",
+          available: !!d.available,
+          disabled: !!d.disabled,
+          renamed: !!d.alias,
+          tags: [
+            ...(d.available ? [] : [{ textKey: "groups.offline", type: "warning" as const }]),
+            ...(d.disabled ? [{ textKey: "common.disabled", type: "danger" as const }] : []),
+            ...(d.alias ? [{ textKey: "groups.renamed", type: "warning" as const }] : []),
+          ],
+          actions,
+        };
+      });
+  },
+  async playerPageScan() {
     return (await refreshDevices()).length;
   },
 };
