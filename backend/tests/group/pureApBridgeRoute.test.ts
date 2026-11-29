@@ -33,7 +33,11 @@ const h = vi.hoisted(() => {
 
   const prepareCalls: Array<{ deviceId: string; token: string; protocol: string; groupId?: string; opts?: any }> = [];
   const prepareFail = new Set<string>();
+  const prepareFailWith = new Map<string, string>();
+  /** 首次 prepare 挂起(永不返回):模拟 2026-11-29 240「源未就绪时桥侧等不到回复」。 */
+  const prepareHangOnce = new Set<string>();
   const bridgeStopCalls: Array<{ token: string; deviceId?: string }> = [];
+  const bridgeSyncCalls: Array<{ gname: string; deviceIds: string[] }> = [];
   const spinPlayCalls: any[] = [];
   const transportCalls: Array<{ gname: string; op: string; arg?: any }> = [];
   const state = { groupPoll: { playing: true, paused: false, positionMs: 12_000, durationMs: 100_000 } };
@@ -85,14 +89,17 @@ const h = vi.hoisted(() => {
     for (const k of Object.keys(devStatus)) delete devStatus[k];
     prepareCalls.length = 0;
     prepareFail.clear();
+    prepareFailWith.clear();
+    prepareHangOnce.clear();
     bridgeStopCalls.length = 0;
+    bridgeSyncCalls.length = 0;
     spinPlayCalls.length = 0;
     transportCalls.length = 0;
   }
 
   return { calls, rec, groups, gm, gmVolumeWrite, apStatus, bridgeOwned, devices, devStatus,
-    prepareCalls, prepareFail, bridgeStopCalls, spinPlayCalls, transportCalls, state,
-    protoPlayer, spinPlayer, reset };
+    prepareCalls, prepareFail, prepareFailWith, prepareHangOnce, bridgeStopCalls, bridgeSyncCalls,
+    spinPlayCalls, transportCalls, state, protoPlayer, spinPlayer, reset };
 });
 
 vi.mock("../../src/services/group/index.js", async (importOriginal) => {
@@ -124,7 +131,9 @@ vi.mock("../../src/services/airplay/control.js", () => ({
   selectAirPlayBridgeProtocol: () => "raop" as const,
   bridgePrepareDevice: async (deviceId: string, token: string, protocol: string, groupId?: string, opts?: any) => {
     h.prepareCalls.push({ deviceId, token, protocol, groupId, opts });
+    if (h.prepareFailWith.has(deviceId)) throw new Error(h.prepareFailWith.get(deviceId));
     if (h.prepareFail.has(deviceId)) throw new Error("prepare failed");
+    if (h.prepareHangOnce.delete(deviceId)) return new Promise<never>(() => { /* 永不返回 */ });
     return { listening: true as const, socketPath: `/tmp/b_${deviceId}_${token}.sock` };
   },
   bridgeStopDevice: async (token: string, deviceId?: string) => {
@@ -138,8 +147,10 @@ vi.mock("../../src/services/airplay/bridgeChannel.js", () => ({
 
 vi.mock("../../src/services/sendspin/index.js", () => ({
   getSendspinFront: () => null,
-  sendspinGroupBridgeSync: async (_g: string, specs: Array<{ deviceId: string }>) =>
-    ({ synced: specs.length, backfilled: 0, confirmed: true }),
+  sendspinGroupBridgeSync: async (_g: string, specs: Array<{ deviceId: string }>) => {
+    h.bridgeSyncCalls.push({ gname: _g, deviceIds: specs.map((s) => s.deviceId) });
+    return { synced: specs.length, backfilled: 0, confirmed: true };
+  },
   sendspinGroupPoll: async () => h.state.groupPoll,
   sendspinBridgeStatus: async () => [],
   sendspinBridgeDetach: async () => true,
@@ -289,5 +300,68 @@ describe("v4.9.3 方向 A:纯 AirPlay 组强制走桥", () => {
     expect(isGroupBridgeSessionAttached("nope", "ap1")).toBe(false);
     setGroup(["dlna:d1"]);
     expect(isGroupBridgeSessionAttached("g1", "ap1")).toBe(false);
+  });
+});
+
+// 2026-11-29 240 事故回归:看门狗/桥不能只看"桥侧等待"。
+// 现场:warm-reuse prepare 在 airplay 子进程里立刻返回,主进程事件循环被取源拖住,
+// 5s cap 17.7s 才触发 → 旧代码把它当 D7,还 bridgeStopDevice 拆掉正在出声的暖会话,
+// 导致整曲静音 + 88s 空窗。修复后:超时(非设备原因)不判 D7、不拆暖会话;
+// 源就绪(泵起流)后按原 token 重 prepare 一次并 bridgeSync 补挂。
+describe("2026-11-29 240:源未就绪时桥 prepare 超时不得判死", () => {
+  it("暖复用 prepare 超时(源侧慢 20s)→ 不判 D7、不 stop 暖会话、源起流后原 token 重 prepare 并补挂", async () => {
+    vi.useFakeTimers();
+    try {
+      setGroup(["airplay:ap1"]);
+      apOn("ap1");
+      // 上一条路由仍在(warm):token 即正在出声的会话,绝不能 stop。
+      setBridgeRoutesForTest(new Map([["g1", [
+        { deviceId: "ap1", socketPath: "/tmp/b_ap1_tokWarm.sock", token: "tokWarm", protocol: "raop" as const },
+      ]]]));
+      h.prepareHangOnce.add("ap1");
+
+      const p = createGroupProtocolPlayer("g1");
+      const playing = p.playMedia(makeItem(), "http://b");
+      // 取源 20s:cap(暖 8s)先在源就绪前过期。
+      await vi.advanceTimersByTimeAsync(20_000);
+      const r = await playing;
+      await vi.advanceTimersByTimeAsync(0); // 让 void retryDeferredBridges 的微任务跑完
+
+      // ① 不判 D7、不进负缓存
+      expect(getBridgeUnavailableReason("ap1")).toBeUndefined();
+      // ② 绝不拆正在用的暖会话
+      expect(h.bridgeStopCalls).toHaveLength(0);
+      // ③ 暖复用超时仍沿用旧规格起播(泵带 1 条桥规格)
+      expect(h.spinPlayCalls).toHaveLength(1);
+      expect(h.spinPlayCalls[0].extra?.sockets).toHaveLength(1);
+      expect(h.spinPlayCalls[0].extra.sockets[0].token).toBe("tokWarm");
+      // ④ 源起流后重 prepare 一次:同 token 暖复用,并 bridgeSync 补挂
+      expect(h.prepareCalls).toHaveLength(2);
+      expect(h.prepareCalls[1].token).toBe("tokWarm");
+      expect(h.prepareCalls[1].opts?.settleDlna).toBe(false); // 源已在出流,绝不再 settle/stop
+      expect(h.bridgeSyncCalls.at(-1)?.deviceIds).toEqual(["ap1"]);
+      expect(r.mediaUri).toBe("spin-g1");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("源就绪后桥真失败(ECONNREFUSED)→ 仍正常 D7 + 30s 负缓存", async () => {
+    setGroup(["airplay:ap1"]);
+    apOn("ap1");
+    h.prepareFailWith.set("ap1", "connect ECONNREFUSED 192.168.1.9:5000");
+    const p = createGroupProtocolPlayer("g1");
+    await expect(p.playMedia(makeItem(), "http://b")).rejects.toThrow(
+      /全部成员 cast 失败/,
+    );
+    expect(getBridgeUnavailableReason("ap1")?.reason).toMatch(/ECONNREFUSED/);
+    expect(h.bridgeStopCalls).toHaveLength(0);
+    expect(h.bridgeSyncCalls).toHaveLength(0);
+    // 负缓存:下一首不再为它付握手探测
+    h.prepareCalls.length = 0;
+    await expect(p.playMedia(makeItem("s2"), "http://b")).rejects.toThrow(
+      /全部成员 cast 失败/,
+    );
+    expect(h.prepareCalls).toHaveLength(0);
   });
 });

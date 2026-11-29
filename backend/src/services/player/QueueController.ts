@@ -18,7 +18,7 @@ import { getPreProbeScheduler } from "./preProbeScheduler.js";
 import { prefetchSong, prefetchUpcoming } from "../source/prefetchCache.js";
 import { preheatNextOnDrain, resetDrainPreheat } from "./drainPreheat.js";
 import { getPrefetchSettings } from "../source/prefetchConfig.js";
-import { createGroupProtocolPlayer, getGroupStatus, hasOnlineMember } from "../group/protocolPlayer.js";
+import { createGroupProtocolPlayer, getGroupStatus, hasOnlineMember, noteGroupSourcePending } from "../group/protocolPlayer.js";
 import { checkPlayTarget } from "../playTarget.js";
 import { getGroupManager } from "../group/index.js";
 import { suffixToMime } from "../dlna/queue.js";
@@ -149,6 +149,10 @@ interface PlayerControllerLike {
   resetTracker(playerId: string): void;
   /** 起播前注入当前曲已知时长(秒),供结束判定使用。 */
   setExpectedDuration(playerId: string, seconds: number): void;
+  /** 源侧「取源中/源就绪」闸门(可选:测试替身未实现时静默跳过)。
+   *  打开期间 tracker 不累计 IDLE 卡死墙钟、tick 不返回 stalled —— 见 PlayerController。 */
+  noteSourcePending?(playerId: string, pending: boolean): void;
+  isSourcePending?(playerId: string): boolean;
   /** 曲末提前预解析下一首(C 方案)的注入点。**可选**:测试替身未实现时静默跳过,
    *  行为与改动前完全一致(tracker 侧钩子为 null,一次都不回调)。 */
   onPositionAdvance?: (playerId: string, posSec: number, durSec: number) => void;
@@ -184,6 +188,13 @@ const STALL_SKIP_LIMIT = 3;
  *  从 0 播(采样 [47.8,0.2,2.2,4.2])。起播后 8s 内 stalled 只重置 tracker,
  *  不计数、不重投、不切歌;8s 后仍按原有 15s/2 次逻辑兜底。 */
 const COLD_START_GRACE_MS = 8000;
+
+/** 源就绪后至少静音多久才允许 stalled 重投(2026-11-29 240)。
+ *  与 PlaybackTracker.STALL_TIMEOUT_MS 同值:卡死判据只从「源就绪」起算,
+ *  取源耗时(judgePlayable/resolve/桥 prepare/泵取流)一律不计入。
+ *  乐观窗口的 5s stalled(cast 已返回但设备还没报 PLAYING)也走这条闸:
+ *  源刚就绪 5s 就重投,等于把还在拉流/建桥的会话打断。 */
+const STALL_AFTER_SOURCE_READY_MS = 15_000;
 
 export class QueueController extends EventEmitter {
   private queues = new Map<string, QueueData>();
@@ -226,6 +237,11 @@ export class QueueController extends EventEmitter {
   private stallSkipStreak = new Map<string, number>();
   /** 每设备最近一次 playCurrent 的起播时刻(冷启动宽限用)。 */
   private playStartedAt = new Map<string, number>();
+  /** 每设备最近一次「开始取源」与「源就绪(cast 成功返回)」的时刻(ms)。
+   *  ① 卡死阈值只从 sourceReadyAt 起算(源侧耗时不计入);
+   *  ② stalled/D7 日志分开打 sourceWaitMs / sourceReady(2026-11-29 240 事故)。 */
+  private sourceFetchStartedAt = new Map<string, number>();
+  private sourceReadyAt = new Map<string, number>();
   /** 连续 cast **抛错**计数(key=裸 id),只在 cast 成功返回时清零。
    *  与 stallCounters 互补:后者按「同一首」计数,而 songId 一变就归 1 ——
    *  整队每首都投不出去时,它会在 all/shuffle 下随切歌不断重置 → 无界绕圈。
@@ -1275,6 +1291,24 @@ export class QueueController extends EventEmitter {
       // 放在最前:先于任何 pollState / 计数 / 重投,零副作用。
       if (!q.isActive || q.ended) return;
       if (this.advancing.has(id)) return;
+      // ── 源侧闸门(2026-11-29 240,看门狗不能只看桥侧等待) ──────────────────
+      // ① 本曲还在取源(playCurrent 未返回):设备报的是上一首的 IDLE,不是卡死。
+      //    重投/重建路由/stop 正在用的桥会话都会把还在准备的这条流打断(实测整曲静音)。
+      //    直接重置 tracker 忽略,等 cast 返回后再按 15s 判。
+      if (this.ctrls.get(id)?.isSourcePending?.(playerId)) {
+        this.ctrls.get(id)?.resetTracker(playerId);
+        const waitMs = Date.now() - (this.sourceFetchStartedAt.get(id) ?? Date.now());
+        log.warn(`[QueueController][stalled] ${playerId}: 源未就绪(sourceReady=false sourceWaitMs=${waitMs}) → 不重投不切歌,重置 tracker`);
+        return;
+      }
+      // ② 源刚就绪不足 15s(乐观窗口 5s 超时 / 残留 tick):只重置,不重投。
+      //    卡死阈值必须从源就绪起算 —— 取源/建桥的耗时不能算成"设备没出声"。
+      const readyAt = this.sourceReadyAt.get(id);
+      if (readyAt !== undefined && Date.now() - readyAt < STALL_AFTER_SOURCE_READY_MS) {
+        this.ctrls.get(id)?.resetTracker(playerId);
+        log.warn(`[QueueController][stalled] ${playerId}: 源就绪仅 ${Date.now() - readyAt}ms < ${STALL_AFTER_SOURCE_READY_MS}ms → 不重投,重置 tracker`);
+        return;
+      }
       // 暂停看门狗转停(见 pauseStopSettle.ts):设备被我们自己 stop 后位置冻结,
       // tracker 必然报 stalled —— 预期状态,不重投不切歌(2026-09-30 真机:idle_early
       // 已拦住,但「连续卡死 2 次放行切歌」正是从这条通道绕过去的)。
@@ -1376,6 +1410,9 @@ export class QueueController extends EventEmitter {
           }
         }
       }
+      const readyAtFinal = this.sourceReadyAt.get(id);
+      log.warn(`[QueueController][stalled] ${playerId}: 源已就绪(sourceReady=${readyAtFinal !== undefined}`
+        + `${readyAtFinal !== undefined ? ` 静音 ≥${Math.round((Date.now() - readyAtFinal) / 1000)}s` : ""}) → 重投当前首(优先暖复用现有 token)`);
       this.advancing.add(id);
       try {
         await this.playCurrent(id, baseUrl, undefined, "stall-reinvest");
@@ -1836,7 +1873,41 @@ export class QueueController extends EventEmitter {
     throw new Error(`playMedia 超过 ${timeoutMs}ms 未返回(cast 挂死)`);
   }
 
+  /**
+   * 起播入口(源侧闸门的外壳,2026-11-29 240)。
+   *
+   * 「取源」的范围 = playCurrent 的**全部**前置工作:judgePlayable 判跳 → resolveItem →
+   * cast(组内还含桥 prepare / 泵起流)。这段时间设备仍会报**上一首**的 IDLE,
+   * 旧逻辑把它算进 15s 卡死 → 源还没好就重投/拆桥(整曲静音 88s)。
+   *
+   * 现在进入即对 tracker 打开 sourcePending 闸门(卡死墙钟不累计、tick 不报 stalled),
+   * 组还同步对外报 BUFFERING(pos=0)。cast 成功返回/失败/任何早退都在 finally 关闭,
+   * 卡死阈值从关闭时刻(源就绪)重新起算。
+   */
   private async playCurrent(
+    deviceId: string,
+    baseUrl: string,
+    startPositionMs?: number,
+    source = "direct",
+    manual = false,
+  ): Promise<void> {
+    const player = this.players.get(deviceId);
+    const ctrl = this.ctrls.get(deviceId);
+    if (!player || !ctrl) return;
+    const playerId = player.playerId;
+    const isGroup = playerId.startsWith("group:");
+    this.sourceFetchStartedAt.set(deviceId, Date.now());
+    ctrl.noteSourcePending?.(playerId, true);
+    if (isGroup) noteGroupSourcePending(deviceId, true);
+    try {
+      await this.playCurrentInner(deviceId, baseUrl, startPositionMs, source, manual);
+    } finally {
+      ctrl.noteSourcePending?.(playerId, false);
+      if (isGroup) noteGroupSourcePending(deviceId, false);
+    }
+  }
+
+  private async playCurrentInner(
     deviceId: string,
     baseUrl: string,
     startPositionMs?: number,
@@ -2032,7 +2103,12 @@ export class QueueController extends EventEmitter {
         `${playerId} playMedia(${fullItem.songId})`,
         () => null as { mediaUri: string } | null,
       )) ?? this.abortTimedOutCast(player, playerId, fullItem.songId, castTimeoutMs);
-      log.debug(`[QueueController][cast] ${playerId} 完成 ${Date.now() - castT0}ms mediaUri=${mediaUri}`);
+      // 源就绪时刻 = cast 成功返回(拿到 mediaUri)。卡死阈值只从这里开始累计
+      // (PlaybackTracker.noteSourcePending(false) 在 playCurrent 外壳的 finally 落笔;
+      //  这里同时留一份给 stalled 分类日志与「源就绪未满 15s 不重投」的闸门)。
+      this.sourceReadyAt.set(deviceId, Date.now());
+      const srcWaitMs = Date.now() - (this.sourceFetchStartedAt.get(deviceId) ?? castT0);
+      log.debug(`[QueueController][cast] ${playerId} 完成 ${Date.now() - castT0}ms sourceWaitMs=${srcWaitMs} sourceReady=true mediaUri=${mediaUri}`);
       // cast 命令已送达 → 断开连续失败链(下面的 catch 才计失败)。
       this.castFailStreak.delete(deviceId);
       // 记下本次出流实际编码用的倍速（恢复播放时据此判断要不要重投，见 transport(play)）。
@@ -2060,6 +2136,9 @@ export class QueueController extends EventEmitter {
       void mediaUri;
     } catch (e: any) {
       log.warn(`${playerId} 投送失败`, { err: e?.message || e });
+      // cast 失败 ≠ 源就绪:清掉就绪时刻,避免「源就绪未满 15s 不重投」的闸门把
+      // 失败后的正常重试/切歌也挡住(失败分支本身已有 castFailStreak 封顶)。
+      this.sourceReadyAt.delete(deviceId);
       ctrl.endOptimistic(playerId);
       // 竞态兜底(2026-09-25):起播前的硬限制判据过关、但 cast 期间成员掉光/设备掉线 ⇒
       // 这**不是**「投不出去」,而是「现在没人可投」。必须在这里再问一次同一个判据并挂起:

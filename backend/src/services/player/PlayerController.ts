@@ -166,7 +166,7 @@ export class PlayerController {
       this.optimistic.delete(playerId);
       // debug:窗口超时 = 窗口内没等到设备报 PLAYING。这是"投出去但没播起来"的关键信号,
       // 上面还会有一条 [stalled] 决策日志;两者成对出现说明重投链路在跑。
-      log.debug(`[PlayerController][optimistic] ${playerId}: 阶段2 超时(${timeoutMs}ms 未收到 PLAYING)→ stalled`);
+      log.debug(`[PlayerController][optimistic] ${playerId}: 阶段2 超时(${timeoutMs}ms 未收到 PLAYING)sourceReady=${!this.isSourcePending(playerId)} → stalled`);
       this.onDecision("stalled", playerId);
     }, timeoutMs);
     log.debug(`[PlayerController][optimistic] ${playerId}: 阶段2 起 ${Math.round(timeoutMs / 1000)}s 等 PLAYING 计时`);
@@ -208,6 +208,24 @@ export class PlayerController {
   resetTracker(playerId: string): void {
     this.trackerOf(playerId).reset();
     this.clearPending(playerId);
+  }
+
+  /**
+   * 源侧「未就绪 / 已就绪」闸门(2026-11-29 240 事故)。
+   *
+   * QueueController.playCurrent 进入即打开(true),cast 成功返回 / 确认 PLAYING 后关闭
+   * (false)。打开期间 tracker 不累计 IDLE 卡死墙钟、tick 不返回 stalled ——
+   * 否则自动切歌时「设备仍报上一首 IDLE + 本曲还在取源」会被 15s 判死,
+   * 进而重投/重建路由、把正在用的桥会话拆掉(整曲静音)。
+   *
+   * 语义与判据全部在 PlaybackTracker,本类只做 playerId → tracker 的转述。
+   */
+  noteSourcePending(playerId: string, pending: boolean): void {
+    this.trackerOf(playerId).noteSourcePending(pending);
+  }
+
+  isSourcePending(playerId: string): boolean {
+    return this.trackerOf(playerId).isSourcePending();
   }
 
   reset(playerId: string): void {

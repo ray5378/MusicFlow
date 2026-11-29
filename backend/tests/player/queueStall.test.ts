@@ -8,9 +8,15 @@
 //      整队每首都投不出去时会在 all/shuffle 下无界绕圈。
 //   ③ 已结束/未激活的队列不被 stalled 重投 —— 阈值从(生产不可达的)60s 降到 15s 后
 //      这条路径才真正可达,而它原先全程不看 q.ended。
-import { describe, it, expect, beforeAll } from "vitest";
+import { describe, it, expect, beforeAll, afterEach, vi } from "vitest";
 import { QueueController } from "../../src/services/player/QueueController.js";
 import { PlaybackState } from "../../src/services/player/types.js";
+
+/** 只冻结 Date(不动 setTimeout):卡死阈值现在从「源就绪」起算 15s,
+ *  背靠背派发的 stalled 属于同一窗口,必须先推墙钟。 */
+function advanceClock(ms: number): void {
+  vi.setSystemTime(Date.now() + ms);
+}
 
 /** 等到条件成立(或超时)。catch 里的 stalled 派发走的是 setTimeout(0),
  *  真实定时器下要让出宏任务才能跑到。 */
@@ -43,38 +49,46 @@ function setup(opts: { castFails?: boolean; songCount?: number } = {}) {
       return { mediaUri: "x" };
     },
   } as any;
+  let sourcePending = false;
   const mockCtrl = {
     beginOptimistic: () => {}, armOptimisticTimeout: () => {}, endOptimistic: () => {},
     reportState: () => {}, resetTracker: () => {}, setExpectedDuration: () => {},
+    noteSourcePending: () => {}, isSourcePending: () => sourcePending,
   };
   qc.registerPlayer("stalltest", mockPlayer, mockCtrl);
   qc.setQueue("stalltest", Array.from({ length: songCount }, (_, i) => ({
     songId: `s${i + 1}`, title: `t${i + 1}`, mime: "audio/mpeg", duration: 180,
   })) as any, 0, "http://base");
-  return { qc, played, setCastFails: (v: boolean) => { castFails = v; } };
+  return { qc, played, setCastFails: (v: boolean) => { castFails = v; }, setSourcePending: (v: boolean) => { sourcePending = v; } };
 }
 
 describe("stalled 连续卡死放行", () => {
   beforeAll(() => {
     if (!process.env.APP_VERSION) process.env.APP_VERSION = "1.0.0";
   });
+  afterEach(() => { vi.useRealTimers(); });
 
   it("第 1 次重投同一首,第 2 次切下一首", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
     const { qc, played } = setup();
     await qc.handleDecision("stalled", "dlna:stalltest");
     expect(played).toEqual(["s1"]);
     expect(qc.snapshot("stalltest").currentIndex).toBe(0);
+    advanceClock(16_000); // 源就绪已过 15s 窗口,允许第二次决策
     await qc.handleDecision("stalled", "dlna:stalltest");
     expect(played).toEqual(["s1", "s2"]);
     expect(qc.snapshot("stalltest").currentIndex).toBe(1);
   });
 
   it("换歌后计数重置:新歌重新给一次重投机会", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
     const { qc, played } = setup();
     await qc.handleDecision("stalled", "dlna:stalltest");
+    advanceClock(16_000);
     await qc.handleDecision("stalled", "dlna:stalltest");
     expect(played).toEqual(["s1", "s2"]);
     // s2 再卡:计数按新歌重来,先重投 s2
+    advanceClock(16_000);
     await qc.handleDecision("stalled", "dlna:stalltest");
     expect(played).toEqual(["s1", "s2", "s2"]);
   });
@@ -83,10 +97,14 @@ describe("stalled 连续卡死放行", () => {
     // 240 真机(2026-10-21):主卧整段网络源不可播,每首 stall 2 次就切下一首,
     // 一路跳过 20+ 首;每首的 judgePlayable+resolve+整曲缓冲把事件循环拖到
     // /status 12s、HA 卡片与客户端全部超时(用户观感 = 容器崩溃)。
+    vi.useFakeTimers({ toFake: ["Date"] });
     const { qc, played } = setup({ songCount: 5 });
     qc.setPlayMode("stalltest", "order");
     // 每首:第 1 次 stalled 重投当前首,第 2 次切下一首;第 3 首的第 2 次触发熔断。
-    for (let i = 0; i < 6; i++) await qc.handleDecision("stalled", "dlna:stalltest");
+    for (let i = 0; i < 6; i++) {
+      if (i > 0) advanceClock(16_000);
+      await qc.handleDecision("stalled", "dlna:stalltest");
+    }
     expect(played).toEqual(["s1", "s2", "s2", "s3", "s3"]);
     const snap = qc.snapshot("stalltest");
     expect(snap.isActive).toBe(false);
@@ -135,5 +153,16 @@ describe("stalled 连续卡死放行", () => {
     await qc.handleDecision("stalled", "dlna:stalltest");
     await until(() => false, 50);
     expect(played, "已结束队列不得被重新 cast").toEqual([]);
+  });
+
+  // 2026-11-29 240:自动切歌时设备还在报上一首 IDLE(源未就绪),tracker 闸门应拦住
+  // stalled —— 即使一条 stale 的 stalled 已经派发进来,也不得重投/重建/切歌。
+  it("源未就绪(sourcePending)时 stalled 不重投不切歌,直接忽略", async () => {
+    const { qc, played, setSourcePending } = setup();
+    setSourcePending(true);
+    await qc.handleDecision("stalled", "dlna:stalltest");
+    expect(played, "源未就绪期间绝不重投").toEqual([]);
+    expect(qc.snapshot("stalltest").currentIndex).toBe(0);
+    expect(qc.snapshot("stalltest").isActive).toBe(true);
   });
 });

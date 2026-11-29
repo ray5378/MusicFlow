@@ -271,4 +271,52 @@ describe("PlaybackTracker", () => {
       expect(t.update(toCompareState(st(PlaybackState.IDLE, "u1", 0, 100)))).toBe("advance");
     });
   });
+
+  // 2026-11-29 240 事故:自动切歌时设备仍上报**上一首** IDLE,而本曲还在取源 17.7s。
+  // 旧逻辑从那一刻累计 idleSinceAt → 15s 判 stalled → 重投/拆正在用的桥 → 整曲静音。
+  describe("源侧就绪闸门(noteSourcePending)", () => {
+    it("取源 20s 期间设备报 IDLE: tick 不判 stalled", () => {
+      const t = new PlaybackTracker();
+      t.update(toCompareState(st(PlaybackState.PLAYING)));
+      t.noteSourcePending(true);
+      t.update(toCompareState(st(PlaybackState.IDLE))); // 上一首的 IDLE 残留
+      const t0 = Date.now();
+      expect(t.tick(t0 + 20_000)).toBe("none");
+      expect(t.isSourcePending()).toBe(true);
+    });
+
+    it("卡死计时从源就绪起算: 就绪前 20s + 就绪后 15s 才 stalled", () => {
+      const t = new PlaybackTracker();
+      t.update(toCompareState(st(PlaybackState.PLAYING)));
+      t.noteSourcePending(true);
+      t.update(toCompareState(st(PlaybackState.IDLE)));
+      vi.advanceTimersByTime(20_000); // 取源 20s:不计入
+      expect(t.tick(Date.now())).toBe("none");
+      t.noteSourcePending(false); // 源就绪,IDLE 时钟从此刻重新起算
+      expect(t.isSourcePending()).toBe(false);
+      expect(t.tick(Date.now() + 14_999)).toBe("none");
+      expect(t.tick(Date.now() + 15_000)).toBe("stalled");
+    });
+
+    it("源就绪时设备已 PLAYING: 不启动 IDLE 卡死计时", () => {
+      const t = new PlaybackTracker();
+      t.noteSourcePending(true);
+      t.update(toCompareState(st(PlaybackState.IDLE)));
+      vi.advanceTimersByTime(10_000);
+      t.update(toCompareState(st(PlaybackState.PLAYING, "u1", 1, 100))); // PLAYING 确认
+      t.noteSourcePending(false);
+      expect(t.tick(Date.now() + 60_000)).toBe("none");
+    });
+
+    it("setSourcePending(true) 清掉已累计的 stalled 信号(新一轮重新武装)", () => {
+      const t = new PlaybackTracker();
+      t.update(toCompareState(st(PlaybackState.IDLE)));
+      expect(t.tick(Date.now() + 15_000)).toBe("stalled");
+      t.noteSourcePending(true);
+      t.noteSourcePending(false);
+      // 就绪后重新计时,而不是沿用已派发信号。
+      expect(t.tick(Date.now() + 14_000)).toBe("none");
+      expect(t.tick(Date.now() + 15_000)).toBe("stalled");
+    });
+  });
 });

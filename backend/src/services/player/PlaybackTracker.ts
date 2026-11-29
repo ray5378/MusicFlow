@@ -117,6 +117,16 @@ export class PlaybackTracker {
   private overrunAt: number | null = null;
   /** 进入 IDLE 的时刻(ms),用于卡死兜底的墙钟累积。只在 IDLE 期间累积,离开即清。 */
   private idleSinceAt: number | null = null;
+  /** 「源侧未就绪」闸门(2026-11-29 240 事故):QueueController.playCurrent 进入即打开,
+   *  cast 成功返回(拿到 mediaUri)/ 设备确认 PLAYING 后关闭。
+   *
+   *  为什么必须有:自动切歌时 playCurrent 仍在取源(cap 硬顶 30s),而设备此刻还上报
+   *  **上一首**的 IDLE。旧逻辑从那一刻起累计 idleSinceAt,15s 后判 stalled → 重投/重建
+   *  路由 → 把正在取源的桥会话拆了(240:整曲静音 88s)。源没准备好就不是"卡死",
+   *  这段墙钟绝不能计入。闸门打开期间 idleSinceAt 不累计、tick 不返回 stalled。 */
+  private sourcePending = false;
+  /** 「源就绪」时刻(ms):闸门关闭时落笔。卡死阈值只从这里开始累计(源侧耗时不计入)。 */
+  private sourceReadyAt: number | null = null;
   /** 本次 IDLE 期间是否已派发过 stalled。同一次卡死只报一次 —— 否则 500ms 的 tick
    *  会每拍重复派发;「再来一次」由 QueueController 重投后的 resetTracker 释放。 */
   private idleStallSignaled = false;
@@ -154,6 +164,41 @@ export class PlaybackTracker {
     const v = typeof seconds === "number" && Number.isFinite(seconds) && seconds > 0 ? seconds : 0;
     if (v !== this.expectedDuration) this.overrunAt = null; // 换曲 → 重算宽限
     this.expectedDuration = v;
+  }
+
+  /**
+   * 源侧就绪闸门(见字段 sourcePending 注释)。
+   *
+   * - `true`  = 正在取源/投送:清掉已累计的 IDLE 墙钟(那段不属于卡死),并释放
+   *             已派发的 stalled 信号(新的一轮重新武装)。
+   * - `false` = 源已就绪(cast 成功 / 确认 PLAYING):卡死计时**从此刻**起算 ——
+   *             若当前仍停在 IDLE,把 idleSinceAt 落在此刻,源侧耗时不计入 15s。
+   *
+   * 幂等:重复 true/false 不重置计时(false 只在"确实从 pending 切过来"时落笔),
+   * 因为 playCurrent 的 finally 可能与 PLAYING 确认重复关闭。
+   */
+  noteSourcePending(pending: boolean): void {
+    if (pending) {
+      this.sourcePending = true;
+      this.sourceReadyAt = null;
+      this.idleSinceAt = null;
+      this.idleStallSignaled = false;
+      return;
+    }
+    if (!this.sourcePending) return;
+    this.sourcePending = false;
+    this.sourceReadyAt = Date.now();
+    // 源就绪后设备仍 IDLE:15s 从这一刻开始累计(不是从进入 IDLE 的那一刻)。
+    if (this.prev?.playbackState === PlaybackState.IDLE) this.idleSinceAt = this.sourceReadyAt;
+    this.idleStallSignaled = false;
+  }
+
+  isSourcePending(): boolean {
+    return this.sourcePending;
+  }
+
+  getSourceReadyAt(): number | null {
+    return this.sourceReadyAt;
   }
 
   /**
@@ -247,8 +292,10 @@ export class PlaybackTracker {
     // BUFFERING / PAUSED:不作为结束(瞬态屏蔽)。lastPlaying 保持,便于后续 IDLE 落入上方分支。
     // 卡死计时:只在 IDLE 期间累积,一旦离开 IDLE(PLAYING/PAUSED/BUFFERING)即清零 ——
     // 暂停/缓冲的墙钟不该算进「卡住多久」,与 MA 只对 PLAYING 计时的口径一致。
+    // 源侧未就绪(sourcePending)期间**不累积**:那是上一首的 IDLE + 本曲仍在取源,
+    // 不是卡死(2026-11-29 240:15s 判死 → 拆正在用的桥 → 整曲静音 88s)。
     if (cur === PlaybackState.IDLE) {
-      if (this.idleSinceAt === null) this.idleSinceAt = Date.now();
+      if (!this.sourcePending && this.idleSinceAt === null) this.idleSinceAt = Date.now();
     } else {
       this.idleSinceAt = null;
       this.idleStallSignaled = false;
@@ -288,12 +335,15 @@ export class PlaybackTracker {
     //    (DLNA poll=采样时刻 / DLNA GENA=事件时刻 / AirPlay=快照时刻 / sendspin=now),
     //    任何「按上报时间差」的判据都会随来源漂移。
     if (cur.playbackState === PlaybackState.IDLE) {
+      // 源侧未就绪 = 本曲还没开始播(设备报的是上一首的 IDLE):绝不判卡死。
+      if (this.sourcePending) return "none";
       if (this.idleSinceAt === null || this.idleStallSignaled) return "none";
       if (nowMs - this.idleSinceAt < STALL_TIMEOUT_MS) return "none";
       this.idleStallSignaled = true; // 同一次卡死只报一次,等 reset()/离开 IDLE 释放
       // debug:卡死兜底触发点。拖动后无声/设备已停但队列不前进时,这一行是判定依据;
       // 配合上面的 [tracker][update] 看「最后一次 IDLE 是怎么来的」(误报 or 真停)。
-      log.debug(`[tracker][tick] IDLE 持续 ${nowMs - this.idleSinceAt}ms ≥ ${STALL_TIMEOUT_MS}ms → stalled`);
+      log.debug(`[tracker][tick] IDLE 持续 ${nowMs - this.idleSinceAt}ms ≥ ${STALL_TIMEOUT_MS}ms → stalled`
+        + `(sourceReady=true sourcePending=false)`);
       return "stalled";
     }
 
