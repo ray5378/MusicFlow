@@ -28,7 +28,7 @@
 
 ---
 
-> **基线**：文档撰写时 MusicFlow **v4.0.19**（当前 `backend/package.json` = **v4.14.33**）· ESPHome **2026.9.0** · ESP32-S3-DevKitC-1（Octal PSRAM 80MHz）· 对标 Music Assistant（`aiosendspin==9.1.1`）+ [Sendspin 官方协议规范](https://github.com/Sendspin/spec)
+> **基线**：文档撰写时 MusicFlow **v4.0.19**（当前 `backend/package.json` = **v4.17.0**，2026-11-30 发版）· 设备侧实测最后验证 **2026-11-30** · ESPHome **2026.9.0** · ESP32-S3-DevKitC-1（Octal PSRAM 80MHz）· 对标 Music Assistant（`aiosendspin==9.1.1`）+ [Sendspin 官方协议规范](https://github.com/Sendspin/spec)
 > **文档来历**：合并了仓库里此前 10 份分散的 Sendspin 文档（协议设计 / 实施计划 / 任务交接 / 真机排障 / 踩坑录 / FLAC 专项 / MA 对齐审计 / 多房流式方案 / 联调手册 / 模拟器说明），并以 v4.0.17 → v4.0.18 → v4.0.**19** 三轮真机实测的最新结论为准重写。原文档已归档到 [`docs/archive/sendspin/`](./archive/sendspin/)。
 > **怎么读**：**第一～五部分是正确做法，照做即可**；**第六部分是踩过的坑（含被推翻的旧结论），务必别重蹈**；其后是验证方法、MA 对齐、环境与附录。
 > **本文是唯一权威**。与归档文档冲突时，以本文为准。
@@ -412,6 +412,9 @@ capacityLimitedPrefillMs(): number {
 
 > **⚠️ 档位名存实亡的陷阱**：如果你的 `buffer_size` 装不下想用的档位，档位会被**永远钳到更低值**。要真用上 20/25/30s，必须按 §3.2 调大设备 `buffer_size`。
 
+
+> **[2026-11-30 实测补充] 混合组的时长钳制口径**：`capacityLimitedPrefillMs()` 取 `max(实测码率, PCM 192000B/s)` 估算。240 真机日志实测「档位 15000ms → 实际 10611ms」（= 3,395,648 × 0.6 ÷ 192000）。字节闸仍用真实压缩字节（2,037,388B）封顶，**不会越容量**，但 FLAC 的时长档位会被低估约 1.8 倍（按 ~107KB/s 应约 19s）。纯 sendspin 组不受此放大影响。判读时不要把 10.6s 当成设备容量不足。
+
 ## 2.6 时间线模型：按**实际产出**推进，且聚合口径必须免疫编码器相位
 
 三层，缺一层就会出坑（B15 就是第三层没做对）：
@@ -610,6 +613,14 @@ if (delayMs > 0) await sleep(delayMs);   // ❌ 落后时完全没有让出点
 - **冷起播必须走 `playMedia`，不能只 `pump.resume()`**：`POST /peers/:id/play` → `QueueController.transport(play)` → `player.resume()`。sendspin 的 `resume()` 若只调 `pumpFor(...).resume()`，在「队列 `isActive=true` 但从未起播」时是**空操作**（`resumePlayback()` 见 `q.isActive` 直接早退）→ 无 `playMedia` / 无 `stream/start` / 无 pump = 静默。对照 DLNA：它的 `resume() = playDevice()`（重发 `SetAVTransportURI`）= 真起播，所以 DLNA 不暴露此缺口。
   修法：`protocolPlayer.resume()` 判 `pump.active` —— 在跑就原地 resume，没跑就走 `playMedia` 冷起播（需 `QueueController.resolveItem` 公开，补全 songId-only 的 item 元数据）。
 
+
+> **[2026-11-30 设备侧实测修正 —— 2.12 的「不要拨 8928」已过期]**
+> 当前固件（`esp32-player2`，uptime > 6 天）以 `ws_server` 监听 **8928** + Noise KKpsk2，**服务端主动拨 8928 是生产在用路径**（240→246:8928 实测累计 2.25GB）。设备侧 `admission arbitration` 会**保留已准入连接、拒绝重复连接**（新连接完成 Noise 握手后被 close），**不再回 `goodbye: another_server`，也不会永久抑制**。
+> - **第二实例重复拨号（实测坑）**：同一设备被两个 MusicFlow 实例同时发现时，第二个实例每 60s 拨一次（230 开发实例实测 **3,087 次/25h，约 2–3 次/分钟**；设备 65min 内 148 次新连接、145 次被拒）。每次都在 ESP32 上跑完整 Noise 握手，占用 CPU/空口。
+> - **影响实测**：churn 存在时 ping 最大 **579ms**、TCP 重传约 0.96MB/30min；清除后最大 **170ms**、0.34MB/30min，设备新连接降为 **0/min**。
+> - **判定**：① `tcpdump -ni any 'tcp port 8928 and tcp[tcpflags] & tcp-syn != 0'` 看 SYN 源 IP 是否为唯一预期服务端；② 设备 `GET http://<ip>/events`（SSE）统计 `New client connection` / `Admission arbitration: reject incoming`；③ `dial-flapped` 抑制在本固件上可能**永不触发**（成功 8s 复查时句柄短暂存在），不能依赖它自愈。
+> - **处置**：一个设备只允许一个服务实例自动拨号；第二实例必须停掉或关闭其发现/自动拨号。
+
 ## 2.13 配对（三法全量）
 
 1. **Pairing PSK**：token `SP:0` + base32(client_key(32B) ‖ pairing_psk(32B)，`2`↔`9` 转写)，直配无 PAKE。
@@ -735,6 +746,9 @@ sendspin 的 `-af` 链只算了 ②响度 + ⑤限制器 —— **是漏接，�
 
 > 其它**保持原样**：`power_save_mode: none`、`psram: octal 80MHz`、esp-idf 5.5.4、`output_power: 8.5`（双刃剑，见 §3.3）。
 
+
+> **[2026-11-30 现网实测]** `esp32-player2` 实际宣告 `buffer_capacity=3,395,648B`（约 3.24MB，低于本表推荐的 6MB）。FLAC 下可用在途约 **8.2s**，换曲停发 ~0.4s 能盖住；6MB 是 20–30s 深档位的需求，**不是 8s 在途的必要条件**。要更长在途再按上表扩容。
+
 ## 3.3 `output_power` 需要实测
 
 `8.5` 是 ESPHome 允许的**最小值**（默认 20.5dB）。降功率能减少自干扰，但**如果设备离 AP 不近，8.5dB 会导致大量重传** → 抖动。
@@ -763,6 +777,55 @@ media_source:
 - ⚠️ **调这部分时注意**：调试脚本自己连着 6053 时就是一个 client，会掩盖这个问题（观察者效应）。
 
 ---
+
+
+## 3.6 真机设备侧判定（ESP32 / v4.17.0，2026-11-30 实测）
+
+> 此前本节只有配置项，没有**在线判定基线**；2026-11-30 对 `esp32-player2`（192.168.10.246）连续 6 小时以上实测补齐。**设备侧判定必须做，否则会把「服务端全绿」误当成「设备没问题」**。
+
+### 3.6.1 设备宣告（client/hello 实测）
+
+| 项 | 实测值 |
+|---|---|
+| name / roles | `esp32-player2` / `player@v1` + `controller@v1` |
+| sample_rate | 48000 |
+| codecs | flac, opus, pcm |
+| buffer_capacity | **3,395,648 B**（3.24MiB，按 ~107KB/s 约 31.6s） |
+| min_buffer / required_lead | 500ms / 150ms |
+| available | true |
+
+### 3.6.2 生产链路与采样口径
+
+- 方向：服务端主动拨 `ws://192.168.10.246:8928/sendspin`（Noise KKpsk2），该 TCP 流累计 2.25GB。
+- 生效编码：**FLAC / 48kHz / 2ch / 16bit / 4096 样本块**（85.33ms，11.72 帧/s），实测 **~94–109 KB/s**。
+- 服务端队列 **351–352 帧（29.9–30.0s）**，已发超前 **8.16–8.25s**；队列字节 2.24–3.27MB（占容量 66%–96%）。
+- 发送节奏：每 10s **117–118 帧**；`maxSendGap` 中位 **315ms**、p95 **319ms**。
+
+### 3.6.3 设备侧可观测性（关键盲区）
+
+- `client/state` 能收到（6h 内 207 条），但 `clientSyncState=null`、`inQueueKnown=false`、`inQueueMs=null`、`deviceState=null` ⇒ **服务端看不到设备待播队列/播放器状态**；`state=live` 只是链路态，**不等于出声健康**。
+- 设备 `GET http://<ip>/events`（ESPHome SSE）可实时看固件日志（`sendspin.ws_server` / `conn_mgr` / `handshake`），**无历史回放**；排查必须在窗口内在线抓。
+- 该固件**不打印 underrun/丢帧**，不能用「设备日志无报错」证明无空窗。
+
+### 3.6.4 在线判定基线（v4.17.0，重复拨号清零后 30min）
+
+| 指标 | 实测 |
+|---|---|
+| 服务端 maxSendGap | 中位 315 / p95 319 / max 425ms（≥400 仅 1 窗） |
+| 应用层 `sendspin-audio-gap` | 0 |
+| 设备新连接 | **0/min**（修复前 1–9/min） |
+| WiFi ping（0.5s 采样） | 0 丢包；中位 4.7 / p95 34 / max 170ms（修复前 max 579ms） |
+| TCP 重传 | ~12 段/min（churn 清除前约 24 段/min） |
+| 队列 / 超前 | 351–352 帧（29.9–30.0s）/ 8.2s |
+
+### 3.6.5 曲中空窗判定顺序（服务端 → 设备 → 链路）
+
+1. **先看服务端** `sendspin-gate-stat`：`sentFrames` 与 `maxSendGap` 正常（117–118 帧/10s、≈315ms）⇒ 服务端没有断供，**不要**再去改泵/预填充。
+2. **再看设备** `/events`：`New client connection` / `reject incoming` / `Nursery connection lost` 正常应为 **0**；出现即为重复拨号或链路重建。
+3. **再看链路**：0.5s ping 的 p95/max、`ss -ti` 的 `retrans`/`cwnd`；LAN 内 p95 应 <40ms、0 丢包。
+4. 以上全正常仍可闻空窗 ⇒ 设备解码/I2S/DAC 或固件内部缓冲，**必须让固件补 underrun 计数与 RSSI 实体**才能闭环。
+
+> 2026-11-30 10:30 曲中空窗即此型：服务端 117–118 帧/10s、`maxSendGap` 314–320ms、超前 8.2s，设备侧无历史日志可回放，未能归因到服务端；后续按上述 1→4 顺序在线取证。
 
 # 第四部分：FLAC 链路专项
 
