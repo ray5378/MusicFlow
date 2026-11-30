@@ -15,13 +15,13 @@ const GKEY = "__mf_paceBumpBus_v1";
 const MAX_PENDING_MS = 2_000;
 const MAX_APPROVED_PER_APPROVE_MS = 1_000;
 
-type Bus = { pendingMs: number; approvedMs: number; pendingDeficitMs: number };
+type Bus = { pendingMs: number; approvedMs: number; pendingDeficitMs: number; catchupMs: number };
 
 function bus(): Bus {
   const g = globalThis as unknown as Record<string, Bus | undefined>;
   let b = g[GKEY];
   if (!b) {
-    b = { pendingMs: 0, approvedMs: 0, pendingDeficitMs: 0 };
+    b = { pendingMs: 0, approvedMs: 0, pendingDeficitMs: 0, catchupMs: 0 };
     g[GKEY] = b;
   }
   return b;
@@ -77,10 +77,34 @@ export const paceBumpBus = {
     return v;
   },
 
+  /**
+   * 停读恢复后的“限速追赶”额度（2026-11-30 18:46：设备连续停读 8.6s/9.6s，
+   * 恢复后泵只按实时产出，8s 设备缓冲补不回来）。与 bump 不同：不搬锚点，
+   * 只是让泵在后续若干拍里多产出，按 PACE_CATCHUP_STEP_MS 逐步释放。
+   */
+  requestCatchup(ms: number): void {
+    if (!Number.isFinite(ms) || ms <= 0) return;
+    const b = bus();
+    b.catchupMs = Math.min(b.catchupMs + Math.round(ms), 8_000);
+  },
+
+  /** 泵每拍取走一小步（用于加速产出），返回本次释放的毫秒数。 */
+  takeCatchup(maxMs: number): number {
+    const b = bus();
+    const v = Math.min(b.catchupMs, Math.max(0, Math.round(maxMs)));
+    b.catchupMs -= v;
+    return v;
+  },
+
+  peekCatchup(): number {
+    return bus().catchupMs;
+  },
+
   reset(): void {
     const b = bus();
     b.pendingMs = 0;
     b.approvedMs = 0;
     b.pendingDeficitMs = 0;
+    b.catchupMs = 0;
   },
 };

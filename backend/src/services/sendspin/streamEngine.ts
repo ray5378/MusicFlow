@@ -286,6 +286,9 @@ export const YIELD_EVERY_FRAMES = 50;
  *  给足 10 倍余量:连续 500ms 零产出才认为是编码器坏了,此时宁可时间线略偏,
  *  也不能让它彻底停摆(timestamp 冻结 → pump 永不结束 → 切歌卡死)。 */
 export const STALL_GRACE_US = 500_000;
+
+// 停读恢复追赶：泵每拍额外提前 25ms 产出（≈2× 实时），由 bus 额度逐步释放。
+const PACE_CATCHUP_STEP_MS = 25;
 /** 「编码器疑似失效」降级推进的**上限**:降级只是「攒样(≤85ms)」与「真死」之间的
  *  过渡兜底,绝不能让死编码器把整首歌唱成默剧 —— 240 生产实锤(2026-10-07):
  *  libFLAC 中途崩死后 encode 静默放空,降级推进把剩余 191s/453s 全部推成静音、
@@ -2002,6 +2005,10 @@ export class GroupPump {
         //   ⚠️ 必须取 takeApproved 而非 take：泵每 25ms 一拍、server 每 250ms 才检查，
         //   若泵直接 take 会把待审请求抢走，判据永远看不到它（2026-11-19 20:04 事故）。
         {
+          const catchupMs = paceBumpBus.takeCatchup(PACE_CATCHUP_STEP_MS);
+          if (catchupMs > 0) {
+            this.paceAnchorWall -= catchupMs;
+          }
           const bumpMs = paceBumpBus.takeApproved();
           if (bumpMs > 0) {
             this.paceAnchorWall -= bumpMs;

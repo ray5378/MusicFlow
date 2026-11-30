@@ -3653,6 +3653,9 @@ export class SendspinConnection {
       ({ durMs, peakBytes }) => {
         this.sendStallCount += 1;
         this.sendStallLastMs = Math.round(durMs);
+        // 停读恢复后按「被抽干的大致时长 ×2」申请追赶额度，由泵分拍加速补回。
+        const catchupMs = Math.min(8_000, Math.round(durMs * 2));
+        paceBumpBus.requestCatchup(catchupMs);
         this.server.log(
           "warn",
           `sendspin-send-stall ${JSON.stringify({
@@ -3660,6 +3663,7 @@ export class SendspinConnection {
             dev: this.clientId ?? this.id ?? this.remoteHost,
             durMs: Math.round(durMs),
             peakBytes,
+            catchupMs: Math.min(8_000, Math.round(durMs * 2)),
           })}`,
         );
       },

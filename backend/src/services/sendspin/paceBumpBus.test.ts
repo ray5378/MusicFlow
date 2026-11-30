@@ -30,4 +30,20 @@ describe("paceBumpBus", () => {
     paceBumpBus.add(2_000);
     expect(paceBumpBus.takeApproved()).toBe(0);
   });
+
+  it("停读追赶：额度封顶 8s，按步释放", () => {
+    paceBumpBus.requestCatchup(5_000);
+    paceBumpBus.requestCatchup(5_000);
+    expect(paceBumpBus.peekCatchup()).toBe(8_000);
+    expect(paceBumpBus.takeCatchup(25)).toBe(25);
+    expect(paceBumpBus.peekCatchup()).toBe(7_975);
+    expect(paceBumpBus.takeCatchup(10_000)).toBe(7_975);
+    expect(paceBumpBus.peekCatchup()).toBe(0);
+  });
+
+  it("reset 同时清空追赶额度", () => {
+    paceBumpBus.requestCatchup(3_000);
+    paceBumpBus.reset();
+    expect(paceBumpBus.peekCatchup()).toBe(0);
+  });
 });
