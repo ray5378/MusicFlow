@@ -28,7 +28,7 @@
 
 ---
 
-> **基线**：文档撰写时 MusicFlow **v4.0.19**（当前 `backend/package.json` = **v4.17.0**，2026-11-30 发版）· 设备侧实测最后验证 **2026-11-30** · ESPHome **2026.9.0** · ESP32-S3-DevKitC-1（Octal PSRAM 80MHz）· 对标 Music Assistant（`aiosendspin==9.1.1`）+ [Sendspin 官方协议规范](https://github.com/Sendspin/spec)
+> **基线**：文档撰写时 MusicFlow **v4.0.19**（当前发布 **v4.17.0**，2026-11-30；版本号以 git tag 为准，`backend/package.json` 仍为 4.14.33）· 设备侧实测最后验证 **2026-11-30** · ESPHome **2026.9.0** · ESP32-S3-DevKitC-1（Octal PSRAM 80MHz）· 对标 Music Assistant（`aiosendspin==9.1.1`）+ [Sendspin 官方协议规范](https://github.com/Sendspin/spec)
 > **文档来历**：合并了仓库里此前 10 份分散的 Sendspin 文档（协议设计 / 实施计划 / 任务交接 / 真机排障 / 踩坑录 / FLAC 专项 / MA 对齐审计 / 多房流式方案 / 联调手册 / 模拟器说明），并以 v4.0.17 → v4.0.18 → v4.0.**19** 三轮真机实测的最新结论为准重写。原文档已归档到 [`docs/archive/sendspin/`](./archive/sendspin/)。
 > **怎么读**：**第一～五部分是正确做法，照做即可**；**第六部分是踩过的坑（含被推翻的旧结论），务必别重蹈**；其后是验证方法、MA 对齐、环境与附录。
 > **本文是唯一权威**。与归档文档冲突时，以本文为准。
