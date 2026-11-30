@@ -52,7 +52,10 @@ export type AirplayChildEvent =
    *  主进程转给 sendspin 子进程，泵按 ms 把 pacing 墙钟基准前提、一次性多吐内容。
    *  与 `bridgeStats` 的区别：后者只上报水位（诊断用），本事件是**动作请求** ——
    *  判断留在发现者（airplay），执行权留给内容源头（sendspin）。 */
-  | { t: "bridgePaceBump"; deviceId: string; ms: number; deficitMs?: number };
+  | { t: "bridgePaceBump"; deviceId: string; ms: number; deficitMs?: number }
+  /** [2026-12-01 组锚点共享] 某台桥定锚后上报;主进程广播给同组其他 airplay 子进程。
+   *  仅在 MF_PLAYER_ISOLATION(每设备一子进程)下有意义:跨进程登记表无法直接共享。 */
+  | { t: "bridgeGroupAnchor"; deviceId: string; groupKey: string; gen: number; anchorUs: number; leadUs: number };
 
 // ------------------------- Phase 2:桥接 op 载荷(§6.2) -------------------------
 
