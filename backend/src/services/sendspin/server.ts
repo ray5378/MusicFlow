@@ -168,6 +168,12 @@ const BRIDGE_WINDOW_DIAG_THROTTLE_US = 2_000_000n;
  *  而 6s bulk + 0 排队时 16 − 0 − 1 = 15s > 6s ⇒ **健康路径行为零变化**,
  *  只在"已有存量排队"时才收紧。 */
 const BRIDGE_BULK_QUEUE_MARGIN_MS = 1_000;
+/** [2026-12-01 首波限流] 换代后第一波只投 4s（设备队列实测 4.16s、目标 3.5s），
+ *  之后按 1.5x 爬升到常规 8.5s 视界。深水位(24s+)换曲时若一次灌满，桥接收队列会
+ *  积压溢出（2026-11-30 实测 backlog=16025ms → 裁掉 11325ms ⇒ 三台同时无声）。 */
+const BRIDGE_FIRST_WAVE_US = 4_000_000n;
+const BRIDGE_FIRST_WAVE_RAMP_NUM = 3n;
+const BRIDGE_FIRST_WAVE_RAMP_DEN = 2n;
 
 /** 换代投递损失统计窗口（2026-11-20）。
  *
@@ -984,6 +990,9 @@ export class SendspinGroup {
   /** 开局 bulk 待投桥集合(换代时登记;tick 发现本代新料 ≥6s 时一次性投递,见
    *  bulkBackfillBridge)。250ms tick 供=耗=1x,接收侧水位永远起不来 —— 曲中失声根因。 */
   private bridgeBulkPending = new Set<string>();
+  /** 换代首波限流：每设备投递上沿的爬升值（µs，now 域）。达到常规视界后删除。 */
+  private readonly bridgeRampCapUs = new Map<string, bigint>();
+  private readonly bridgeRampAtUs = new Map<string, bigint>();
   /** 换代投递损失统计（见 BRIDGE_GEN_LOSS_WINDOW_US）：纯观测，不参与判据。 */
   private genLoss = new Map<string, { atUs: bigint; gen: number; frames: number }>();
   /** 桥侧报的缺口（ms）：下一次 bulk 的量上限，补到目标水位即止（见 PaceBumpSink）。 */
@@ -1534,7 +1543,12 @@ export class SendspinGroup {
       // 换代：内容时间线重锚 ⇒ 各设备游标复位到 now（重灌按新时间线走）。
       // [P0]原来是 delete ⇒ 下一拍 `?? 0n` 把游标当「内容绝对 0」，与 uptime 相减
       // 得 -296907s：**游标缺失绝不能等价于内容 0**。复位到 now 才是有效种子。
-      for (const id of this.bridges.keys()) this.bcCursor.set(id, now);
+      for (const id of this.bridges.keys()) {
+        this.bcCursor.set(id, now);
+        // [2026-12-01 首波限流] 新代次首波只给 4s，之后每拍按 1.5x 爬升。
+        this.bridgeRampCapUs.set(id, now + BRIDGE_FIRST_WAVE_US);
+        this.bridgeRampAtUs.set(id, now);
+      }
       // [P0-补]新代次:泵重新锚到 now+lead,重基准偏移必须清零(否则新时间线被叠加旧偏移)。
       this.bridgeTimelineOffsetUs = 0n;
     }
@@ -1590,6 +1604,23 @@ export class SendspinGroup {
       const targetMs = Q_TARGET_MS;
       // 投递上沿：常量 8s，不随 backlog 伸缩（MA 桥喂 CLI 封顶）
       let horizonFinal = now + BigInt(BRIDGE_FEED_CAP_US) + ahead;
+      // [2026-12-01 首波限流] 换代后按墙钟 1.5x 爬升上沿：首波 4s（设备可吞），
+      // 约 9s 后追平 8.5s 常规视界。稳态(无 ramp 记录)完全不受影响。
+      const rampBase = this.bridgeRampCapUs.get(deviceId);
+      if (rampBase !== undefined) {
+        const lastAt = this.bridgeRampAtUs.get(deviceId) ?? now;
+        const elapsed = now > lastAt ? now - lastAt : 0n;
+        const grown = rampBase + (elapsed * BRIDGE_FIRST_WAVE_RAMP_NUM) / BRIDGE_FIRST_WAVE_RAMP_DEN;
+        const capped = grown + ahead;
+        if (capped < horizonFinal) {
+          this.bridgeRampCapUs.set(deviceId, grown);
+          this.bridgeRampAtUs.set(deviceId, now);
+          horizonFinal = capped;
+        } else {
+          this.bridgeRampCapUs.delete(deviceId);
+          this.bridgeRampAtUs.delete(deviceId);
+        }
+      }
       // 超前护栏与上沿同源（投递循环自身受 horizonFinal 约束，此值只作异常兜底）
       const ceil = horizonFinal + 1_000_000n;
       // 落后护栏：判据改为「游标真的落后墙钟」。旧判据 `cursor < floor`（floor =
@@ -2322,6 +2353,8 @@ export class SendspinGroup {
    *  （配套防御:pumpHeadroomUs/minCursorOf 迭代时按 `bridges.has(id)` 再滤一层。） */
   onBridgeHandleRemoved(deviceId: string): void {
     this.bridgeWatermarks.delete(deviceId);
+    this.bridgeRampCapUs.delete(deviceId);
+    this.bridgeRampAtUs.delete(deviceId);
     this.bridgeShiftAtDelivery.delete(deviceId); // [Fix D.1]
     this.bridgeBulkPending.delete(deviceId);
     this.bridgeBulkInFlight.delete(deviceId);
@@ -2337,6 +2370,8 @@ export class SendspinGroup {
   /** 组内全部桥清空后的投递状态清理(bridgeAttach clearGroupBridges 调用)。 */
   onBridgesCleared(): void {
     this.bridgeWatermarks.clear();
+    this.bridgeRampCapUs.clear();
+    this.bridgeRampAtUs.clear();
     this.bridgeShiftAtDelivery.clear(); // [Fix D.1]
     this.bridgeBulkPending.clear();
     this.bridgeBulkInFlight.clear();
