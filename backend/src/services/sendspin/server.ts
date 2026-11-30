@@ -11,6 +11,11 @@
 // 按组公共时间戳下发(group.pushFrame)。
 
 import { paceBumpBus } from "./paceBumpBus.js";
+import {
+  SendStallMonitor,
+  SEND_STALL_ENTER_BYTES,
+  SEND_STALL_EXIT_BYTES,
+} from "./sendStallMonitor.js";
 import { createLogger, type LogLevel } from "../../utils/logger.js";
 
 /** 加压准入阈值（ms）：ring 里「当前代次、未投过、未过期」的帧总时长超过此值，
@@ -3623,11 +3628,45 @@ export class SendspinConnection {
   private reasm: Buffer | null = null;
   private reasmType = 0;
 
+  /** 短时停读埋点（见 sendStallMonitor.ts）：设备停读 >=400ms 记一条 send-stall 事件。 */
+  private sendStall: SendStallMonitor | null = null;
+  sendStallCount = 0;
+  sendStallLastMs = 0;
+  /** 发送侧背压：设备停读时暂停出队，避免窗口恢复瞬间把积压一次性倒给设备。 */
+  private sendPaused = false;
+
   constructor(server: SendspinServer, ws: WebSocket, remoteHost = "") {
     this.server = server;
     this.connectedAt = Date.now();
     this.ws = ws;
     this.remoteHost = normalizeRemoteHost(remoteHost);
+    this.sendStall = new SendStallMonitor(
+      () => Number((this.ws as unknown as { bufferedAmount?: number })?.bufferedAmount ?? 0) || 0,
+      ({ durMs, peakBytes }) => {
+        this.sendStallCount += 1;
+        this.sendStallLastMs = Math.round(durMs);
+        this.server.log(
+          "warn",
+          `sendspin-send-stall ${JSON.stringify({
+            ev: "send-stall",
+            dev: this.clientId ?? this.id ?? this.remoteHost,
+            durMs: Math.round(durMs),
+            peakBytes,
+          })}`,
+        );
+      },
+      {
+        // 与 sampleSinkHealth 同款豁免：建连 10s 内、起播预填充未 settle（60s 硬回退）。
+        isArmed: () => {
+          const now = Date.now();
+          if (now - this.connectedAt < SINK_WATCH_CONNECT_GRACE_MS) return false;
+          const grp = this.group;
+          const settled = grp ? peekPump(grp)?.prefillSettled === true : false;
+          return settled || now - this.connectedAt >= SINK_WATCH_PREFILL_MAX_MS;
+        },
+      },
+    );
+    this.sendStall.start();
     this.id = "";
     ws.on("message", (data, isBinary) => void this.onFrame(Buffer.from(data as Buffer), isBinary));
     ws.on("error", () => ws.terminate());
@@ -3657,6 +3696,7 @@ export class SendspinConnection {
     this.heartbeatTimer.unref?.();
     ws.on("close", () => {
       if (this.heartbeatTimer) { clearInterval(this.heartbeatTimer); this.heartbeatTimer = null; }
+      this.sendStall?.stop();
       // 投递队列随连接一起清（定时器不清会泄漏，队列不清会让新连接误发旧内容）。
       this.stopAudioTimer();
       this.audioQueue.length = 0;
@@ -4583,6 +4623,9 @@ export class SendspinConnection {
         deviceState: this.clientSyncState,
         available: this.clientAvailable,
         capacityBytes: this.bufferCapacityBytes,
+        sendStallCount: this.sendStallCount,
+        sendStallLastMs: this.sendStallLastMs,
+        sendPaused: this.sendPaused,
       })}`,
     );
   }
@@ -4642,6 +4685,23 @@ export class SendspinConnection {
     this.diagFlush();
     let guard = 0;
     while (this.audioQueue.length > 0 && guard++ < 4096) {
+      // 设备停读（零窗口/背压）时不把更多帧灌进 socket：留队等窗口恢复，
+      // 避免恢复瞬间把几十秒积压一次性倾倒（2026-11-30 14:47/14:49 现场）。
+      const buffered = Number((this.ws as unknown as { bufferedAmount?: number })?.bufferedAmount ?? 0) || 0;
+      if (this.sendPaused) {
+        if (buffered <= SEND_STALL_EXIT_BYTES) this.sendPaused = false;
+      } else if (buffered >= SEND_STALL_ENTER_BYTES) {
+        this.sendPaused = true;
+        this.server.log(
+          "warn",
+          `sendspin-send-pause ${JSON.stringify({
+            ev: "send-pause",
+            dev: this.clientId ?? this.id,
+            buffered,
+          })}`,
+        );
+      }
+      if (this.sendPaused) break;
       const head = this.audioQueue[0];
       if (!this.canAccept(head.data.length, head.baseTsUs, head.durUs)) {
         // 只读诊断:按 canAccept 本轮实际命中的那道闸累计「无法出队」时长。
