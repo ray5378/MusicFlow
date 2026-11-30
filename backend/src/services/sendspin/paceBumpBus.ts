@@ -9,6 +9,12 @@
  */
 const GKEY = "__mf_paceBumpBus_v1";
 
+// 2026-11-30 17:51:52 事故：pending 长期只增不减，一次 approve 放出 120s，
+// 泵把内容锚点整段前移，直连设备 sync_task 连续 Lost sync、停读 9.8s。
+// 因此积压封顶 2s、单次放行封顶 1s；超出部分直接丢弃（过期请求不再有意义）。
+const MAX_PENDING_MS = 2_000;
+const MAX_APPROVED_PER_APPROVE_MS = 1_000;
+
 type Bus = { pendingMs: number; approvedMs: number; pendingDeficitMs: number };
 
 function bus(): Bus {
@@ -27,7 +33,7 @@ export const paceBumpBus = {
   add(ms: number, deficitMs = 0): void {
     if (!Number.isFinite(ms) || ms <= 0) return;
     const b = bus();
-    b.pendingMs += Math.round(ms);
+    b.pendingMs = Math.min(b.pendingMs + Math.round(ms), MAX_PENDING_MS);
     const d = Number(deficitMs);
     if (Number.isFinite(d) && d > 0) {
       b.pendingDeficitMs = Math.max(b.pendingDeficitMs || 0, Math.round(d));
@@ -43,7 +49,7 @@ export const paceBumpBus = {
   approve(): void {
     const b = bus();
     if (b.pendingMs > 0) {
-      b.approvedMs += b.pendingMs;
+      b.approvedMs += Math.min(b.pendingMs, MAX_APPROVED_PER_APPROVE_MS);
       b.pendingMs = 0;
     }
     b.pendingDeficitMs = 0;

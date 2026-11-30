@@ -3452,7 +3452,10 @@ const BRIDGE_LOW_QUEUE_PERSIST_MS = 3_000;
  *  为什么不按"换代窗口"触发：`continuity=1` 的换代走 keep 路径、**不改帧代次**，
  *  桥侧的 `generation` 不变 ⇒ 窗口感知不到换代（240 实测 09:23 损失 5.99s 却漏触发）。
  *  直接按垫子水位判断更可靠，也不依赖任何换代信号。 */
-const BRIDGE_TOPUP_THRESHOLD_MS = 6_000;
+// 2026-11-30 实测：桥 inQueue 长期稳定在 5.52~5.55s，6s 目标不可达 ⇒ 每 6s
+// 持续请求一次 2s bump，积压后又整段放出。阈值改到可达的 5s（低于稳定水位
+// 500ms 滞回），水位正常时不再请求。
+const BRIDGE_TOPUP_THRESHOLD_MS = 5_000;
 const BRIDGE_PACE_BUMP_MS = 2_000;
 const BRIDGE_PACE_BUMP_COOLDOWN_MS = 5_000;
 /** 设备侧缓冲天花板（ms）—— 借自 MA `sendspin_bridge.py` 的 `MAX_DEVICE_BUFFER_SECONDS

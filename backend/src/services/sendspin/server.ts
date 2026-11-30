@@ -1548,7 +1548,15 @@ export class SendspinGroup {
     const minCursor = this.minCursorOf();
     const drift = minCursor > now ? minCursor - now : 0n;
     const shortOfContent = tailUs < now + BigInt(Math.round(PUMP_LOOKAHEAD_DEFAULT_US)) + drift;
-    for (let i = 0; i < 8 && paceBumpBus.peek() > 0 && shortOfContent; i++) paceBumpBus.approve();
+    // 直连成员保护：组内有 sendspin 直连成员时，pace-bump 会把内容时间线锚点
+    // 整体前移，设备 sync_task 随之 Lost sync（2026-11-30 17:51:52 一次 120s
+    // 跳变后连续 Lost sync、停读 9.8s）。桥侧靠自身水位控制，不依赖整体加速。
+    if (this.members.size > 0) {
+      const dropped = paceBumpBus.reject();
+      if (dropped > 0) this.server.log("warn", `sendspin pace-bump-rejected ms=${dropped} reason=direct-member`);
+    } else {
+      for (let i = 0; i < 8 && paceBumpBus.peek() > 0 && shortOfContent; i++) paceBumpBus.approve();
+    }
     if (!ring || ring.length === 0) return;
 
     const ahead = BigInt(this.commonSendAheadUs());
