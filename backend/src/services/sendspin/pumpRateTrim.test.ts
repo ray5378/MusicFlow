@@ -390,11 +390,17 @@ describe("SendspinConnection 逐成员投递闸(P1)", () => {
     expect(conn.canAccept(400, 0n, DUR)).toBe(true);
   });
 
-  it("② 桥游标闸:本帧末尾 > B ⇒ 拒收(D 不得超过桥游标)", () => {
+  it("② 直连成员闸:桥游标更深时以桥为准,否则放宽到 now+30s", () => {
     const t0 = nowUs();
-    const conn = fakeConn(bridgeGroup({ bridgeTrimCursorUs: () => t0 + 5_000_000n }));
-    expect(conn.canAccept(1000, t0 + 5_000_000n - 25_000n, DUR)).toBe(true);
-    expect(conn.canAccept(1000, t0 + 5_000_000n, DUR)).toBe(false);
+    // 桥游标 40s > 直连上限 30s ⇒ 仍以桥为准(只放宽不收紧,保持组内一致)
+    const deeper = fakeConn(bridgeGroup({ bridgeTrimCursorUs: () => t0 + 40_000_000n }));
+    expect(deeper.canAccept(1000, t0 + 40_000_000n - 25_000n, DUR)).toBe(true);
+    expect(deeper.canAccept(1000, t0 + 41_000_000n, DUR)).toBe(false);
+    // 桥游标 5s < 30s ⇒ 直连成员可越过桥游标,直到 now+30s(2026-11-30 30s 档)
+    const shallow = fakeConn(bridgeGroup({ bridgeTrimCursorUs: () => t0 + 5_000_000n }));
+    expect(shallow.canAccept(1000, t0 + 5_000_000n, DUR)).toBe(true);
+    expect(shallow.canAccept(1000, t0 + 29_000_000n, DUR)).toBe(true);
+    expect(shallow.canAccept(1000, t0 + 31_000_000n, DUR)).toBe(false);
   });
 
   it("③ prefill 闸:档位即旋钮 —— 5 秒档只放到 now+5s", () => {
@@ -406,11 +412,11 @@ describe("SendspinConnection 逐成员投递闸(P1)", () => {
 
   it("设备未宣告容量 ⇒ 容量闸关(大字节也放行),但桥闸仍生效", () => {
     const t0 = nowUs();
-    const g = bridgeGroup({ bridgeTrimCursorUs: () => t0 + 5_000_000n });
+    const g = bridgeGroup({ bridgeTrimCursorUs: () => t0 + 40_000_000n });
     const conn = fakeConn(g, 0);
     conn.issuedBytes = 10_000_000;
     expect(conn.canAccept(1000, t0 + 1_000_000n, DUR)).toBe(true);
-    expect(conn.canAccept(1000, t0 + 6_000_000n, DUR)).toBe(false);
+    expect(conn.canAccept(1000, t0 + 41_000_000n, DUR)).toBe(false);
   });
 
   it("无桥 / 无容量 ⇒ 投递闸不启用(纯 sendspin 组旧行为零变化)", () => {
@@ -431,8 +437,7 @@ describe("SendspinConnection 逐成员投递闸(P1)", () => {
 
   it("队列:装不下的留在队列(不丢帧),腾出空间后自动续发且顺序不乱", () => {
     const t0 = nowUs();
-    let bLimit = t0 + 100_000n;
-    const conn = fakeConn(bridgeGroup({ bridgeTrimCursorUs: () => bLimit }));
+    const conn = fakeConn(bridgeGroup(), 4_000); // 容量只够 4 帧
     for (let k = 0; k < 8; k++) {
       const ts = t0 + BigInt(k * 25_000);
       conn.sendAudio(ts, DATA, ts, DUR);
@@ -441,7 +446,7 @@ describe("SendspinConnection 逐成员投递闸(P1)", () => {
     expect(conn.audioQueue.length).toBe(4);
     expect(conn.droppedByQueueCap).toBe(0);
 
-    bLimit = t0 + 1_000_000n;
+    conn.bufferCapacityBytes = 1_000_000; // 腾出空间
     conn.pumpMemberQueue();
     expect(conn.__sent.length).toBe(8);
     expect(conn.audioQueue.length).toBe(0);

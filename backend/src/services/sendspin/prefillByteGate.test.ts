@@ -57,10 +57,10 @@ function ringSeq(ts0: bigint, n: number, durUs: number, bytes: number) {
 afterEach(() => setNowUsOverride(null));
 
 describe("SendspinGroup.prefillByteBudget:预算 = 容量 × 余量", () => {
-  it("宣告 4.8MB → 预算 = floor(4800000 × 0.6) = 2880000(字节口径硬上限的权威换算)", () => {
+  it("宣告 4.8MB → 预算 = floor(4800000 × 0.95) = 4560000(字节口径硬上限的权威换算)", () => {
     const g = makeGroup(4_800_000);
     expect(g.prefillByteBudget()).toBe(Math.floor(4_800_000 * DEVICE_BUFFER_HEADROOM_RATIO));
-    expect(g.prefillByteBudget()).toBe(2_880_000);
+    expect(g.prefillByteBudget()).toBe(4_560_000); // 4.8MB × 0.95
   });
 
   it("未宣告容量(0) → 预算 0(闸关闭,行为与旧版一致)", () => {
@@ -102,7 +102,7 @@ describe("SendspinGroup.bufferedCompressedBytes:只数「尚未播到」的真�
 });
 
 describe("核心回归:时长口径说「30s 没问题」,真实字节已爆 → 字节闸必须拦住", () => {
-  it("4.8MB / 实测平均 96011B/s:cap 换算 ≈29996ms(自认 60%),但窗口内是更密的段落 → 真实占用 4.8MB ≥ 预算 2.88MB", () => {
+  it("4.8MB / 实测平均 96011B/s:cap 换算 ≈29996ms(自认 95%),但窗口内是更密的段落 → 真实占用 4.8MB ≥ 预算 4.56MB", () => {
     // 现场数字:cap=4800000, 实测平均码率=96011B/s → 时长口径 29996ms(≈30s,自认 60%)。
     setNowUsOverride(() => 100_000_000n);
     const g = makeGroup(4_800_000);
@@ -119,7 +119,7 @@ describe("核心回归:时长口径说「30s 没问题」,真实字节已爆 →
     const realBytes = g.bufferedCompressedBytes();
     const budget = g.prefillByteBudget();
     expect(realBytes).toBeGreaterThanOrEqual(4_700_000); // ≈4.8MB 真实占用
-    expect(budget).toBe(2_880_000);
+    expect(budget).toBe(4_560_000);
     // ★ 旧判据只看 `depth < 时长目标`,会继续灌 → 爆;新字节闸在此判 false → 停灌。
     expect(realBytes >= budget).toBe(true);
   });
@@ -154,7 +154,7 @@ describe("seedLateJoin:回填也按**真实压缩字节**封顶(而非只按时�
     return { g, c, sent };
   }
 
-  it("字节预算 < 时长预算 → 回填到**真实字节**上限即停(72×40KB = 2880000B)", () => {
+  it("字节预算 < 时长预算 → 回填到**真实字节**上限即停(114×40KB = 4560000B)", () => {
     const { g, c, sent } = seedJoinFixture(4_800_000);
     // target = now + sendAhead(800ms) + margin(100ms) = 100900000。
     // 缓存从 target 起、每块 85ms/40KB、共 200 块(≈17s / 8MB,远大于预算)。
@@ -162,9 +162,9 @@ describe("seedLateJoin:回填也按**真实压缩字节**封顶(而非只按时�
     const n = g.seedLateJoin(c);
     const totalBytes = sent.reduce((a, s) => a + s.bytes, 0);
     expect(n).toBeGreaterThan(0);
-    // 预算 = 0.6×4.8MB = 2,880,000;每块 40KB → 正好 72 块(第 73 块会超预算 → break)。
-    expect(totalBytes).toBe(2_880_000);
-    expect(sent.length).toBe(72);
+    // 预算 = 0.95×4.8MB = 4,560,000;每块 40KB → 正好 114 块(第 115 块会超预算 → break)。
+    expect(totalBytes).toBe(4_560_000);
+    expect(sent.length).toBe(114);
     // 首帧必须**不在过去**:ts ≥ now + send_ahead(+margin) —— 贴住既有时间轴。
     expect(sent[0].ts).toBeGreaterThanOrEqual(100_900_000n);
     // 未宣告容量时不做字节闸,应回填更多(时长口径上限)。

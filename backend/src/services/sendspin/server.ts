@@ -808,7 +808,10 @@ export function parseHelloSupportedFormats(payload: any): { maxSampleRate: numbe
  *
  *  想用更深的档位 → 在 ESPHome 里调大 `buffer_size`(容量越大,
  *  同一比例对应的秒数越多),而不是把这个比例调高。 */
-export const DEVICE_BUFFER_HEADROOM_RATIO = 0.6;
+// [2026-11-30 水位到底] 0.6 → 0.95：字节闸是**真实压缩字节**口径（不是时长估算），
+// 5% 余量足够吸收单帧长度与记账误差；设备 buffer_capacity 本身即硬上限
+// （canAccept ① 仍按 100% 兜底）。用户口径：水位只做上限余量，设备能收多少收多少。
+export const DEVICE_BUFFER_HEADROOM_RATIO = 0.95;
 
 export class SendspinGroup {
   name: string;
@@ -2639,6 +2642,38 @@ export class SendspinGroup {
     return codec === "pcm" ? SAMPLE_RATE * 2 * 2 : SAMPLE_RATE * 2 * 2 * 0.7;
   }
 
+  /** 容量钳制专用的码率：取**容量最小**那台设备（与 `deviceCapacityBytes` 同口径）
+   *  实际编码码率，而不是「组里有桥就按 PCM」。
+   *
+   *  背景：组里混了 AirPlay 桥时 `encodedBytesPerSec()` 会强制返回 PCM
+   *  192000B/s（桥按 s16le 消费），但 ESP32 直连成员收的是 FLAC，真实码率
+   *  只有 ~106KB/s。用 PCM 口径算容量会把水位**低估近一倍**（1.73MB 算成
+   *  5.4s，实际装得下 ~9.8s）。设备环形缓冲的**硬约束**仍是字节闸
+   *  `prefillByteBudget` / `bufferedCompressedBytes`（真实压缩字节），
+   *  所以这里按实际编码码率放宽时长口径不会把设备打爆。 */
+  private capacityRateBytesPerSec(): number {
+    let minCap = 0;
+    let limitCodec: string | null = null;
+    for (const m of this.members) {
+      const b = m.bufferCapacityBytes;
+      if (b > 0 && (minCap === 0 || b < minCap)) {
+        minCap = b;
+        limitCodec = m.codec ?? null;
+      }
+    }
+    if (!limitCodec) return this.encodedBytesPerSec();
+    if (limitCodec === "pcm") return SAMPLE_RATE * 2 * 2;
+    // FLAC（或其它压缩编码）：用实测压缩码率；异常（≈PCM 量级）时回落名义 0.7×PCM。
+    if (this.pushedSamples > 0 && this.pushedBytes > 0) {
+      const secs = this.pushedSamples / SAMPLE_RATE;
+      if (secs > 0) {
+        const measured = this.pushedBytes / secs;
+        if (measured < SAMPLE_RATE * 2 * 2 * 0.95) return measured;
+      }
+    }
+    return SAMPLE_RATE * 2 * 2 * 0.7;
+  }
+
   /** 组级开环健康聚合(供 /v1/sendspin/clients 与日志消费)。
    *  任一位成员 stalled ⇒ stalled;否则有成员堆积偏高 ⇒ degraded;其余 ok。 */
   health(): "ok" | "degraded" | "stalled" {
@@ -2809,7 +2844,7 @@ export class SendspinGroup {
       return PREFILL_BUFFER_MAX_MS;
     }
     const usable = cap * DEVICE_BUFFER_HEADROOM_RATIO;
-    const byBytes = (usable / Math.max(1, this.encodedBytesPerSec())) * 1000;
+    const byBytes = (usable / Math.max(1, this.capacityRateBytesPerSec())) * 1000;
     const ms = Math.max(PREFILL_BUFFER_MIN_MS, Math.min(PREFILL_BUFFER_MAX_MS, Math.floor(byBytes)));
     this.lastCapacityPrefillMs = ms;
     return ms;
@@ -2847,10 +2882,30 @@ export class SendspinGroup {
    *  多组并存时以最满的一组为准,保守)。
    *
    *  转成 `bigint` 比较避免 ts 溢出;返回 number(字节量远小于 2^53)。 */
+  /** 容量受限设备**实际接收的编码**（与 `deviceCapacityBytes` 同口径：取容量最小者）。
+   *  混合组里直连成员收 FLAC、AirPlay 桥收 PCM，两套字节数差近 2 倍，字节闸与
+   *  码率口径都必须按**这台设备**的编码走，不能拿另一套的字节数去比。 */
+  private capacityLimitCodec(): string | null {
+    let minCap = 0;
+    let codec: string | null = null;
+    for (const m of this.members) {
+      const b = m.bufferCapacityBytes;
+      if (b > 0 && (minCap === 0 || b < minCap)) {
+        minCap = b;
+        codec = m.codec ?? null;
+      }
+    }
+    return codec;
+  }
+
   bufferedCompressedBytes(): number {
     const now = nowUs();
     let max = 0;
-    for (const ring of this.recentByGroup.values()) {
+    const limitCodec = this.capacityLimitCodec();
+    for (const [key, ring] of this.recentByGroup) {
+      // 混合组里 PCM 组字节约为 FLAC 的 2 倍；必须只比**容量受限设备**收到的那套编码，
+      // 否则 3.4MB 档会被 PCM 字节提前封顶（实测只能到 8.3s 而非 15s）。
+      if (limitCodec && key.split(":")[0] !== limitCodec) continue;
       let sum = 0;
       for (const e of ring) {
         // 尚未播完:起点 + 时长 > now。含「正在播的这一块」(略偏保守,安全)。
@@ -4664,10 +4719,22 @@ export class SendspinConnection {
       this.lastGateBlockReason = "capacity";
       return false;
     }
+    // [2026-11-30 30s 档] 直连成员放宽到 now+30s，桥游标(视界 8s)不动。
+    // 目的：ESP32 自报 buffer_capacity≈3.4MB，需覆盖 8~10s 停读。
+    // 与 0d3c0828(15s) 的区别：这里**不改** `commonSendAheadUs()`（不改全组播放轴、
+    // 不重蹈现场秒级卡顿），也**不改**桥 horizon（桥设备队列实测 ~4.2s，给深了会溢出全丢）。
+    // 只把直连成员「实收前沿」加深；取 max 只放宽不收紧，桥游标更深时仍以桥为准。
+    // 目标 30s；实际会被容量闸(①: buffer_capacity≈3.4MB / FLAC≈120KB/s ⇒ ~25-27s)
+    // 与泵 30s 前瞻自然钳住，不会真的灌满 30s。
+    const DIRECT_FEED_CAP_MS = 30_000;
     const b = this.group?.bridgeTrimCursorUs?.() ?? null;
-    if (b !== null && b !== 0n && endUs > b) {
-      this.lastGateBlockReason = "bridge";
-      return false;
+    if (b !== null && b !== 0n) {
+      const directCapUs = nowUs() + BigInt(DIRECT_FEED_CAP_MS * 1000);
+      const limitUs = b > directCapUs ? b : directCapUs;
+      if (endUs > limitUs) {
+        this.lastGateBlockReason = "bridge";
+        return false;
+      }
     }
     // ③ 设备侧期望水位（`prefill_buffer_ms` 档位，用户可调）：组内**统一**上界，
     //    使各成员实收前沿都贴住同一个值（相互差 <= 数帧）⇒ 取 min 时重叠极小。

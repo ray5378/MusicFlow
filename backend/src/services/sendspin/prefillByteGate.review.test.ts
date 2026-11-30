@@ -41,13 +41,13 @@ afterEach(() => setNowUsOverride(null));
 // ① 边界 / 反例(纯方法)
 // ---------------------------------------------------------------------------
 describe("QA①边界:prefillByteBudget 极端容量", () => {
-  it("cap=25000(ESPHome buffer_size 下限)→ 预算 15000,不静默变 0", () => {
+  it("cap=25000(ESPHome buffer_size 下限)→ 预算 23750,不静默变 0", () => {
     const g = makeGroup([25_000]);
     expect(g.deviceCapacityBytes()).toBe(25_000);
-    expect(g.prefillByteBudget()).toBe(15_000);
+    expect(g.prefillByteBudget()).toBe(23_750);
   });
 
-  it("cap=0x7FFFFFFF(极大)→ 预算 = floor(cap×0.6),无溢出/无取整错", () => {
+  it("cap=0x7FFFFFFF(极大)→ 预算 = floor(cap×0.95),无溢出/无取整错", () => {
     const g = makeGroup([0x7fffffff]);
     expect(g.prefillByteBudget()).toBe(Math.floor(0x7fffffff * DEVICE_BUFFER_HEADROOM_RATIO));
   });
@@ -131,13 +131,13 @@ describe("QA③seedLateJoin 多成员取最小容量封顶", () => {
     return { g, c, sent };
   }
 
-  it("4.8MB + 1.6MB 两成员 → 按 1.6MB×0.6 = 960000B 封顶(不是 4.8MB)", () => {
+  it("4.8MB + 1.6MB 两成员 → 按 1.6MB×0.95 = 1520000B 封顶(不是 4.8MB)", () => {
     const { g, c, sent } = fixture([4_800_000, 1_600_000]);
     const n = g.seedLateJoin(c);
     const total = sent.reduce((a, s) => a + s.bytes, 0);
     expect(n).toBeGreaterThan(0);
-    expect(total).toBe(960_000); // 24 块 × 40KB
-    expect(sent.length).toBe(24);
+    expect(total).toBe(1_520_000); // 38 块 × 40KB
+    expect(sent.length).toBe(38);
   });
 });
 
