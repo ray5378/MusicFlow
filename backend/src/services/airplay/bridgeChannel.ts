@@ -33,7 +33,7 @@ export const FRAME_HEADER_SIZE = 28;
 /** payload 上限(spec §4.2:1 MiB)。 */
 export const MAX_PAYLOAD_BYTES = 1024 * 1024;
 
-export const FRAME_TYPE = { AUDIO: 1, BOUNDARY: 2, CONFIG: 3, HEARTBEAT: 4, STATS: 5 } as const;
+export const FRAME_TYPE = { AUDIO: 1, BOUNDARY: 2, CONFIG: 3, HEARTBEAT: 4, STATS: 5, ANCHOR: 6 } as const;
 export type FrameType = (typeof FRAME_TYPE)[keyof typeof FRAME_TYPE];
 
 /** flags bit0=keyframe,bit1=paused(HEARTBEAT 专用:组泵暂停指示,Phase 5 §5.4),其余保留。 */
@@ -104,7 +104,7 @@ export class FrameDecoder {
       const version = this.buf.readUInt8(off + 4);
       if (version !== FRAME_VERSION) throw new Error(`mfab bad version ${version}`);
       const type = this.buf.readUInt8(off + 5);
-      if (type < FRAME_TYPE.AUDIO || type > FRAME_TYPE.STATS) {
+      if (type < FRAME_TYPE.AUDIO || type > FRAME_TYPE.ANCHOR) {
         throw new Error(`mfab bad frame type ${type}`);
       }
       const payloadLen = this.buf.readUInt32LE(off + 24);
@@ -168,6 +168,15 @@ export function encodeBoundary(generation: number, sequence: number, reason: Bri
   return encodeFrame({
     type: FRAME_TYPE.BOUNDARY, flags: 0, generation, sequence, tsUs: 0n,
     payload: Buffer.from(JSON.stringify({ reason }), "utf8"),
+  });
+}
+
+/** ANCHOR [2026-12-01 MA join]:组时间线零点(内容域 µs),由 sendspin 组泵在锚定
+ *  新时间线时广播给本组所有桥。桥只做映射 `A = base − 200ms`,不再自行选择组参考
+ *  (MA sendspin_bridge.py `_anchor_stream`:join=True,时间线归组不归桥)。 */
+export function encodeAnchor(generation: number, sequence: number, baseTsUs: bigint): Buffer {
+  return encodeFrame({
+    type: FRAME_TYPE.ANCHOR, flags: 0, generation, sequence, tsUs: baseTsUs, payload: new Uint8Array(0),
   });
 }
 

@@ -74,12 +74,6 @@ class AirplaySupervisor extends RendererHostSupervisor<
         } catch { /* 重建失败不拖垮宿主 */ }
       },
       onEvent: (ev, hooks) => {
-        if (ev.t === "bridgeGroupAnchor") {
-          // [2026-12-01] 隔离模式下每设备一个子进程,D7 的组锚点登记表不跨进程
-          // ⇒ 由主进程把首个定锚者的结果广播给同组其他子进程(含发送方,幂等)。
-          void airplaySupervisor.broadcastGroupAnchor(ev);
-          return;
-        }
         if (ev.t === "sessionEnded") {
           // ev 本身就是 AirplaySessionEndInfo 的形状(current/positionSec/durationSec/
           // loudnessStderr),原样交给主进程,不再只挑 loudnessStderr 传。
@@ -258,28 +252,6 @@ export class AirplaySupervisorRouter {
     }
     if (!host.isRunning()) await host.start();
     return host;
-  }
-
-  /** [2026-12-01] 组锚点跨进程广播:转给所有在跑的 airplay 子进程。
-   *  接收侧 applySharedGroupAnchor 同 key 保留先到者 ⇒ 重复广播无害。 */
-  async broadcastGroupAnchor(msg: {
-    deviceId: string;
-    groupKey: string;
-    gen: number;
-    anchorUs: number;
-    leadUs: number;
-  }): Promise<void> {
-    const params = {
-      groupKey: msg.groupKey,
-      gen: msg.gen,
-      anchorUs: msg.anchorUs,
-      leadUs: msg.leadUs,
-      fromDeviceId: msg.deviceId,
-    };
-    await Promise.all(
-      [...this.hosts.values()].map((h) =>
-        h.isRunning() ? h.rpc("bridgeGroupAnchorApply", params).catch(() => undefined) : undefined),
-    );
   }
 
   async rpc<R = unknown>(method: string, params?: unknown): Promise<R> {

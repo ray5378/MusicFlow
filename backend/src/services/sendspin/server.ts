@@ -98,6 +98,8 @@ export interface SendspinBridgeHandle {
   notifyGeneration(generation: number, reason: BridgeBoundaryReason): void;
   /** 不换代只发 BOUNDARY(clearPlayback/finishPlayback)。 */
   sendBoundary(reason: BridgeBoundaryReason): void;
+  /** [2026-12-01 MA join] 广播组时间线零点(桥只做映射,不自行定锚)。 */
+  notifyGroupBase?(baseTsUs: bigint): void;
   /** 组泵暂停/恢复指示(Phase 5 §5.4,经 HEARTBEAT flags bit1 下发;缺省无 = 桩不感知)。 */
   setPaused?(paused: boolean): void;
   start?(): void;
@@ -1358,6 +1360,17 @@ export class SendspinGroup {
       this.bridgeStartSeekDone.set(deviceId, this.bridgeContentEpoch);
     }
     return n;
+  }
+
+  /** [2026-12-01 MA join] 把本组时间线零点交给每台桥 —— 组时间线归 sendspin,
+   *  桥侧 A = base − 200ms 是纯映射,不含任何桥自己的选择。 */
+  publishBridgeGroupBase(baseTsUs: bigint): void {
+    if (baseTsUs <= 0n || this.bridges.size === 0) return;
+    for (const h of this.bridges.values()) {
+      try {
+        h.notifyGroupBase?.(baseTsUs);
+      } catch { /* 单桥失败不影响其他成员 */ }
+    }
   }
 
   pushBridgeOnlySilence(startTsUs: bigint, durUs: number): number {

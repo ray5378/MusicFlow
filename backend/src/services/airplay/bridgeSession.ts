@@ -804,10 +804,8 @@ export function planBridgeAnchor(opts: {
           const floorAllUs = floorA > useLeadPreLift ? floorA : useLeadPreLift;
           if (anchorUs < opts.nowUs + floorAllUs) anchorUs = opts.nowUs + floorAllUs;
           const firstCeilUs = contentUs - 200_000n;
-          // [2026-12-01 组锚点] 组内同源优先:共享锚点晚于本设备首帧时**不向下裁剪**。
-          // 两台桥拿到的是同一组内容,晚定锚那台只是跳过一小段头部;若各按自己首帧
-          // 裁回去,跨房间就会重新分裂(2026-11-30 16:43 实测 1.9s)。仅在 groupKey
-          // 共享路径生效,单机桥/无组上下文保持原有「宁吞新头」。
+          // [2026-12-01 MA join] 组零点优先:共享锚点晚于本设备首帧时**不向下裁剪**
+          // (同一组内容,晚到那台跳过一小段头部),否则又变回「每台按自己首帧定锚」。
           if (anchorUs > firstCeilUs && opts.groupAnchorUs === undefined) anchorUs = firstCeilUs;
         } else {
           anchorUs = opts.nowUs + useLead;
@@ -921,19 +919,6 @@ export class BridgeGroupAnchorRegistry {
 
   /** 发布锚点(同 key 已有则保留先发布者 = 首个规划者的组时间线零点与组级 lead)。
    *  [验收6/MA A] lead 与 anchor 一起登记,后到成员以同一组参考派生锚点。 */
-  /** [2026-12-01 跨进程共享] 接收同组**其他子进程**里已发布的锚点。
-   *  MF_PLAYER_ISOLATION 下每台设备一个 airplay 子进程,D7 的本地登记表天然隔离
-   *  ⇒ 由主进程中转回灌。同 key 已有则保留先到者,与 publish 语义一致。 */
-  setFromPeer(groupKey: string, gen: number, anchorUs: bigint, leadUs: bigint): void {
-    const k = `${groupKey}#${gen}`;
-    if (this.byKey.has(k)) return;
-    this.byKey.set(k, { anchorUs, leadUs, atMs: Date.now() });
-    if (this.byKey.size > this.maxEntries) {
-      const oldest = [...this.byKey.entries()].sort((a, b) => a[1].atMs - b[1].atMs)[0];
-      if (oldest) this.byKey.delete(oldest[0]);
-    }
-  }
-
   publish(groupKey: string, gen: number, anchorUs: bigint, leadUs: bigint): void {
     const k = `${groupKey}#${gen}`;
     if (this.byKey.has(k)) return;
@@ -1378,6 +1363,7 @@ export class BridgeSession {
         if (!ev.connected) log.warn(`bridge session 断开: device=${this.deviceId} reason=${ev.reason ?? "-"}`);
       },
       onBoundary: (gen, reason) => this.onBoundary(gen, reason),
+      onGroupBase: (gen, us) => this.onGroupBase(gen, us),
       onStall: (ev) => this.onLinkStall(ev),
       onHeartbeat: (gen, seq, paused) => this.onBridgeHeartbeat(paused === true),
       onOverflow: (ms) => this.onReceiveOverflow(ms),
@@ -1751,6 +1737,24 @@ export class BridgeSession {
   private lastBoundaryReason: string | null = null;
   /** 最近一次边界时刻(ms)。用于识别「track 之后紧随的同代次 seek」。 */
   private lastBoundaryAtMs = 0;
+  /** [2026-12-01 MA join] sendspin 广播的组时间线零点:桥只保存,不定锚。
+   *  A = base − 200ms(留给设备起播的常量余量),不再有「桥自己选组参考」的路径。 */
+  /** 最近一次收到的组零点(内容域 µs)与到达时刻。 */
+  private groupBaseGen = 0;
+  private groupBaseUs = 0n;
+  private groupBaseAtMs = 0;
+
+  private onGroupBase(generation: number, baseTsUs: bigint): void {
+    if (baseTsUs <= 0n) return;
+    this.groupBaseGen = generation >>> 0;
+    this.groupBaseUs = baseTsUs;
+    this.groupBaseAtMs = Date.now();
+    log.info(
+      `[airplay-bridge] group-base dev=${this.deviceId} gen=${this.groupBaseGen} ` +
+        `baseVsNowMs=${Math.round(Number(baseTsUs - nowUs()) / 1000)}`,
+    );
+  }
+
   private onBoundary(generation: number, reason: string): void {
     if (this.closed) return;
     const prevReason = this.lastBoundaryReason;
@@ -2084,16 +2088,21 @@ export class BridgeSession {
     // D7(2026-11-01):同组同 gen **共享锚点** —— 首个规划者发布,其余成员复用,
     // 保证各成员的「内容零点 = 对齐器 target 基准」与「送包节拍基准」逐 µs 同源。
     // 只在 forceNow(now 锚)且带 groupKey 时启用;AP2 出口不吃 now 锚(forceNow=false)。
-    const useSharedAnchor =
-      this.ap2Session === null && raopNowAnchorEnabled()
-      && bridgeSyncGroupTimelineEnabled() && !!this.opts.groupKey && !!this.groupAnchors;
+    // [2026-12-01 MA join] 组时间线归 sendspin:零点由组泵经 ANCHOR 帧广播,
+    // 桥只做映射 A = base − 200ms。**不再** peek/publish 组锚点 —— 那等于让桥
+    // 选择组参考(16:43 两台 1.9s 分裂的根因)。
+    const baseFresh = this.groupBaseUs > 0n && Date.now() - this.groupBaseAtMs <= 10_000;
+    if (this.groupBaseUs > 0n && !baseFresh) {
+      log.warn(`[airplay-bridge] ${JSON.stringify({
+        ev: "group-base-stale",
+        dev: this.deviceId,
+        gen: this.generation,
+        ageMs: Date.now() - this.groupBaseAtMs,
+        baseVsNowMs: Math.round(Number(this.groupBaseUs - nowUs()) / 1000),
+      })}`);
+    }
+    const sharedAnchorUs = baseFresh ? this.groupBaseUs - 200_000n : null;
     const nowHostUs = nowUs();
-    const floorLeadUs = BigInt(Math.round((latencyFrames / rate) * 1e6)) + BigInt(RAOP_SAFETY_MS * 1000);
-    const sharedAnchor = useSharedAnchor
-      ? this.groupAnchors!.peek(this.opts.groupKey!, this.generation, nowHostUs, floorLeadUs)
-      : null;
-    const sharedAnchorUs = sharedAnchor === null ? null : sharedAnchor.anchorUs;
-    const sharedAnchorLeadUs = sharedAnchor === null ? 0n : sharedAnchor.leadUs;
     // [P0-B 2026-11-25] 保留队列(S2)与新锚点必须同源:锚点不得早于**保留队列尾**的
     // 内容时刻,否则旧曲尾被排进「未来」;也不得晚于新曲首帧 −200ms,否则新曲开头被
     // D5 裁头(真机 -1607ms/-1.02s/-1.73s 三次实证)。区间为空 ⇒ 宁可丢旧曲尾巴
@@ -2180,36 +2189,19 @@ export class BridgeSession {
       shared: sharedAnchorUs !== null,
     })}`);
     this.anchoredOnce = true; // 后续 reseed/切歌按 warm 档，避免换歌多等 2 秒
-    if (useSharedAnchor) {
-      if (sharedAnchorUs !== null) {
-        log.info(`[airplay-bridge] group-anchor reuse: device=${this.deviceId} gen=${this.generation} anchorUs=${sharedAnchorUs}(leadUs=${sharedAnchorUs - nowHostUs})`);
-        if (plan.anchorUs > sharedAnchorUs) {
-          // [验收6/MA A] 组锚早于本设备自身下限(splice/minSafe)⇒ 已在 planBridgeAnchor
-          // 内抬到下限;此差值 = 该设备比组基准多出的残留。MA 出处:sendspin_bridge.py
-          // :934-945 —— 命令时刻必须落在残留音频之后,设备的 sync_adjust 不进组时间线。
-          log.info(`[airplay-bridge] ${JSON.stringify({
-            ev: "group-anchor-floormiss",
-            dev: this.deviceId,
-            gen: this.generation,
-            sharedAnchorUs: Number(sharedAnchorUs),
-            finalAnchorUs: Number(plan.anchorUs),
-            raisedUs: Number(plan.anchorUs - sharedAnchorUs),
-            sharedLeadUs: Number(sharedAnchorLeadUs),
-          })}`);
-        }
-      } else {
-        // [验收6/MA A] 发布时同时登记**组级 lead**,后到成员以它为同源参考。
-        this.groupAnchors!.publish(this.opts.groupKey!, this.generation, plan.anchorUs, plan.commandedLeadUs);
-        log.info(`[airplay-bridge] group-anchor publish: device=${this.deviceId} gen=${this.generation} anchorUs=${plan.anchorUs}(leadUs=${plan.commandedLeadUs})`);
-        try {
-          groupAnchorSink?.({
-            deviceId: this.deviceId,
-            groupKey: this.opts.groupKey!,
-            generation: this.generation,
-            anchorUs: Number(plan.anchorUs),
-            leadUs: Number(plan.commandedLeadUs),
-          });
-        } catch { /* 共享失败不影响本桥出声 */ }
+    if (sharedAnchorUs !== null) {
+      log.info(`[airplay-bridge] group-base-anchor: device=${this.deviceId} gen=${this.generation} anchorUs=${sharedAnchorUs}(leadUs=${sharedAnchorUs - nowHostUs})`);
+      if (plan.anchorUs > sharedAnchorUs) {
+        // 组零点早于本设备自身下限(splice/minSafe)⇒ planBridgeAnchor 已抬到下限;
+        // 差值 = 该设备比组基准多出的残留(MA :934-945:命令时刻必须晚于残留音频)。
+        log.info(`[airplay-bridge] ${JSON.stringify({
+          ev: "group-base-floormiss",
+          dev: this.deviceId,
+          gen: this.generation,
+          groupBaseAnchorUs: Number(sharedAnchorUs),
+          finalAnchorUs: Number(plan.anchorUs),
+          raisedUs: Number(plan.anchorUs - sharedAnchorUs),
+        })}`);
       }
     }
     if (plan.reAnchored) {
@@ -3460,23 +3452,6 @@ export function setPaceBumpSink(fn: PaceBumpSink | null): void {
   paceBumpSink = fn;
 }
 
-/** [2026-12-01 组锚点共享] 定锚结果出口:子进程交给主进程,由主进程广播给同组其他
- *  airplay 子进程(跨进程,补上 D7 本地登记表在隔离模式下失效的那一环)。
- *  anchorUs/leadUs 用 number 传输:host µs ~1e12 < 2^53,JSON 不丢精度。 */
-export interface BridgeGroupAnchorPublished {
-  deviceId: string;
-  groupKey: string;
-  generation: number;
-  anchorUs: number;
-  leadUs: number;
-}
-type GroupAnchorSink = (row: BridgeGroupAnchorPublished) => void;
-let groupAnchorSink: GroupAnchorSink | null = null;
-
-export function setBridgeGroupAnchorSink(fn: GroupAnchorSink | null): void {
-  groupAnchorSink = fn;
-}
-
 /** 桥缓冲判据(指令式,全部在 airplay 侧):跌破即计时,持续够久才发指令。 */
 const BRIDGE_LOW_QUEUE_BUMP_MS = 2_000;
 const BRIDGE_LOW_QUEUE_PERSIST_MS = 3_000;
@@ -3534,18 +3509,6 @@ export class BridgeSessionManager {
     for (const [token, s] of [...this.sessions]) {
       if (s.isClosedSession()) this.sessions.delete(token);
     }
-  }
-
-  /** [2026-12-01] 主进程中转来的同组锚点:灌入本进程登记表,后续 peek 即命中。
-   *  同代次同组只保留先到者(与 publish 一致);后到的规划者由此与本组同源。 */
-  applySharedGroupAnchor(groupKey: string, generation: number, anchorUs: number, leadUs: number): void {
-    if (!groupKey) return;
-    this.groupAnchors.setFromPeer(
-      groupKey,
-      generation >>> 0,
-      BigInt(Math.round(anchorUs)),
-      BigInt(Math.round(leadUs)),
-    );
   }
 
   list(): Array<ReturnType<BridgeSession["snapshot"]>> {

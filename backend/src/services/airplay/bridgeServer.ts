@@ -72,6 +72,8 @@ export interface BridgeServerHandlers {
   /** 返回当前 PCM backlog(ms);> overflowMs 时触发 onOverflow(实现方裁旧保新)。 */
   onAudio?: (audio: BridgeAudioEvent) => number | void;
   onBoundary?: (generation: number, reason: string) => void;
+  /** [2026-12-01] 组时间线零点(sendspin 拥有):桥据此做纯映射,不自行定锚。 */
+  onGroupBase?: (generation: number, baseTsUs: bigint) => void;
   /** paused = HEARTBEAT flags bit1(§5.4 组泵暂停指示;Phase 5)。 */
   onHeartbeat?: (generation: number, sequence: number, paused?: boolean) => void;
   onSession?: (ev: BridgeSessionEvent) => void;
@@ -293,6 +295,10 @@ export class BridgeServer {
           this.log(`overflow: backlog=${Math.round(backlog)}ms (trim oldest, keep session)`);
           this.handlers.onOverflow?.(backlog);
         }
+        return;
+      }
+      case FRAME_TYPE.ANCHOR: {
+        this.handlers.onGroupBase?.(frame.generation, frame.tsUs);
         return;
       }
       case FRAME_TYPE.BOUNDARY: {

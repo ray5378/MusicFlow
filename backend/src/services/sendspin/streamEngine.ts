@@ -1844,6 +1844,8 @@ export class GroupPump {
           const clamped = anchor > cursorUs ? anchor : cursorUs;
           this.group.timelineBaseUs = clamped;
           this.group.timelineTailUs = clamped; // [R1] 持久尾:跨泵代次保留
+          // [2026-12-01] 组零点广播给所有桥:桥只做映射(MA join),不自行定锚。
+          this.group.publishBridgeGroupBase?.(clamped);
           cursorUs = clamped;
           tsUs = cursorUs;
           // ★ C(2026-11-03)首帧已锚定 ⇒ 空窗续静音收工:此后 tick 若再推进静音尾,

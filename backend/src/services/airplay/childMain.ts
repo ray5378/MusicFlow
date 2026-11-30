@@ -11,12 +11,7 @@
 //     与 native cast 互斥:cast 到桥占用设备直接拒绝,bridgePrepare 先停同设备 native 会话。
 import { ChildRpcHost } from "../rendererHost/childHost.js";
 import { AirplaySessionRuntime } from "./sessionRuntime.js";
-import {
-  BridgeSessionManager,
-  setBridgeStatsSink,
-  setPaceBumpSink,
-  setBridgeGroupAnchorSink,
-} from "./bridgeSession.js";
+import { BridgeSessionManager, setBridgeStatsSink, setPaceBumpSink } from "./bridgeSession.js";
 import { raopOptionsProbe, raopTeardownProbe } from "./raop.js";
 import { cleanupStaleBridgeSockets } from "./bridgeChannel.js";
 import type {
@@ -81,21 +76,6 @@ export class AirplayChildController extends ChildRpcHost<AirplayChildToParent, A
         send({ t: "bridgePaceBump", deviceId: req.deviceId, ms: req.ms, deficitMs: req.deficitMs });
       } catch {
         /* 指令失败不影响推流 */
-      }
-    });
-    // [2026-12-01] 组锚点共享:本桥定锚 → 主进程 → 同组其他 airplay 子进程。
-    setBridgeGroupAnchorSink((row) => {
-      try {
-        send({
-          t: "bridgeGroupAnchor",
-          deviceId: row.deviceId,
-          groupKey: row.groupKey,
-          gen: row.generation,
-          anchorUs: row.anchorUs,
-          leadUs: row.leadUs,
-        });
-      } catch {
-        /* 共享失败不影响推流 */
       }
     });
     // hooks 里的 onChanged 要回调到本控制器(触发快照),而 super() 之前还不能用 this
@@ -272,16 +252,6 @@ export class AirplayChildController extends ChildRpcHost<AirplayChildToParent, A
           5_000,
           "device-online",
         );
-      }
-      case "bridgeGroupAnchorApply": {
-        // [2026-12-01] 主进程转来的同组锚点:灌入本地登记表(同代次只保留先到者)。
-        this.bridgeSessions.applySharedGroupAnchor(
-          String(p?.groupKey ?? ""),
-          Number(p?.gen ?? 0),
-          Number(p?.anchorUs ?? 0),
-          Number(p?.leadUs ?? 0),
-        );
-        return true;
       }
       case "bridgeStatus": {
         // 桥会话状态(诊断/soak):deviceId/token/socket/streaming/统计。

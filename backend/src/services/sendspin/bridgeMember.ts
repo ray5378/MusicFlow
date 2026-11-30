@@ -16,6 +16,7 @@ import net from "node:net";
 
 import {
   FrameSequencer,
+  encodeAnchor,
   encodeAudio,
   encodeBoundary,
   encodeConfig,
@@ -149,6 +150,13 @@ export class BridgeMember {
     this.seq.reset(gen);
     if (!(reason === "track" && BRIDGE_TRACK_KEEP_QUEUE_ENABLED)) this.source.clearQueue();
     this.source.enqueue(encodeBoundary(gen, this.seq.take(), reason));
+  }
+
+  /** [2026-12-01 MA join] 组时间线零点(内容域 µs):由组泵在锚定新时间线时广播。
+   *  桥侧据此做纯映射,不再自行选择组参考。 */
+  notifyGroupBase(baseTsUs: bigint): void {
+    if (baseTsUs <= 0n) return;
+    this.source.enqueue(encodeAnchor(this.seq.generation, this.seq.take(), baseTsUs));
   }
 
   /** 不换代只发 BOUNDARY(clearPlayback → track / finishPlayback → stop,§6.2)。
