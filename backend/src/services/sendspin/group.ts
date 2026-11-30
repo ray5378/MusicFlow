@@ -126,3 +126,14 @@ export class SendspinGroup {
     this.id = id;
   }
 }
+
+/**
+ * 直连成员的 send_ahead 下限(ms)。2026-11-30：ESP32 自报 8s 缓冲，被 18:46 的
+ * 8.6s/9.6s 停读抽干；把服务端 send_ahead 抬到 15s，让设备常驻 15s，覆盖 8~10s
+ * 停读。只作用于直连成员(bridges 不走 computeCommonSendAhead)。
+ */
+export const MIN_DIRECT_SEND_AHEAD_MS = 15_000;
+
+export function floorDirectMinBufferMs(reported: number | undefined): number | undefined {
+  return reported === undefined ? undefined : Math.max(reported, MIN_DIRECT_SEND_AHEAD_MS);
+}
