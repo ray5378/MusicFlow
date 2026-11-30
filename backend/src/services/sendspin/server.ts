@@ -76,9 +76,7 @@ import { CHANNELS, createChunkEncoder, flacCodecHeaderB64, FLAC_BIT_DEPTH, type 
 import { peekPump, stopGroupPump } from "./streamEngine.js";
 import { recordSendspinDebug } from "./debugLog.js";
 import { esphomeBridge } from "./esphomeBridge.js";
-import { computeCommonSendAhead, type SendAheadInput,
-  floorDirectMinBufferMs,
-} from "./group.js";
+import { computeCommonSendAhead, type SendAheadInput } from "./group.js";
 import { bridgeAnchorShiftUsOf, parseUserGroupId, sendspinDelayUsOfClient } from "../group/delayCalib.js";
 import { recordProbedRate } from "../playerRate.js";
 import { b64urlDecode, b64urlEncode } from "./util.js";
@@ -3405,7 +3403,7 @@ export function negotiateCodec(payload: any, preferred: SendspinCodecPreference 
 function sendAheadInputOf(c: SendspinConnection): SendAheadInput {
   return {
     latencyFuncMs: c.latencyFuncMs,
-    minBufferMs: floorDirectMinBufferMs(c.stateReported ? c.minBufferMs : undefined),
+    minBufferMs: c.stateReported ? c.minBufferMs : undefined,
     requiredLeadTimeMs: c.stateReported ? c.requiredLeadTimeMs : undefined,
     outputDelayMs: c.stateReported ? c.outputDelayMs : undefined,
   };

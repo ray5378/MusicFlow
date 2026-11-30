@@ -1,7 +1,6 @@
 import { describe, it, expect, beforeEach } from "vitest";
 import {
   computeCommonSendAhead, distributeGroupVolume, SendspinGroup, DEFAULT_MIN_BUFFER_MS,
-  floorDirectMinBufferMs,
 } from "./group.js";
 // 4.0.87:缺省音量从 100 收到 DEFAULT_SENDSPIN_VOLUME(=20)。
 import { DEFAULT_SENDSPIN_VOLUME } from "./deviceState.js";
@@ -105,20 +104,5 @@ describe("SendspinGroup", () => {
   it("默认组音量/位置", () => {
     expect(g.props.volume).toBe(DEFAULT_SENDSPIN_VOLUME);
     expect(g.props.muted).toBe(false);
-  });
-});
-
-describe("floorDirectMinBufferMs", () => {
-  it("低于 15s 抬到 15s", () => expect(floorDirectMinBufferMs(8_000)).toBe(15_000));
-  it("高于 15s 保留原值", () => expect(floorDirectMinBufferMs(20_000)).toBe(20_000));
-  it("未上报保持 undefined", () => expect(floorDirectMinBufferMs(undefined)).toBeUndefined());
-  it("经 computeCommonSendAhead 生效(含 output_delay)", () => {
-    const us = computeCommonSendAhead([{
-      latencyFuncMs: 0,
-      minBufferMs: floorDirectMinBufferMs(8_000),
-      requiredLeadTimeMs: 150,
-      outputDelayMs: 279,
-    }]);
-    expect(us).toBe(15_279_000);
   });
 });
