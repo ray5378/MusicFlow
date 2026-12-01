@@ -384,7 +384,11 @@ if [ "$TICK_TOPO" = "sendspin" ]; then
 else
   TICK_READY=0
   for i in $(seq 1 75); do
-    if docker logs "$CONTAINER" 2>&1 | grep -aq '"ev":"tick"'; then TICK_READY=1; break; fi
+    # 不能用 `docker logs | grep -q`：set -o pipefail 下 grep -q 命中即退出会把
+    # docker logs 打断（SIGPIPE=141），整条管道判失败 —— 于是「明明有 tick」也
+    # 会在 150s 后报「无 ev:tick」。grep -c 读完输入，不产生 SIGPIPE。
+    n=$(docker logs "$CONTAINER" 2>&1 | grep -ac '"ev":"tick"' || true)
+    if [ "${n:-0}" -gt 0 ]; then TICK_READY=1; break; fi
     sleep 2
   done
   if [ "$TICK_READY" -ne 1 ]; then
