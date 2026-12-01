@@ -563,7 +563,7 @@ EXTRA=()
 [ "$TICK_EXPECT" -gt 0 ] && EXTRA+=(--expect-tick-devices "$TICK_EXPECT")
 [ "$TICK_TOPO" = "sendspin" ] && EXTRA+=(--min-ticks 0)
 python3 "$REPO/backend/scripts/baseline/invariant_guard.py" \
-  --input "$WORK/cap.json" --topo "$TICK_TOPO" --require-switch "${EXTRA[@]}"
+  --input "$WORK/cap.json" --topo "$TICK_TOPO" --require-switch --profile sim "${EXTRA[@]}"
 
 # 播放侧硬判据（v4.15.11 补）：A 层水位/帧可以全绿而听感有曲末空洞
 # （泵提前收工 ⇒ 新会话首投 seek 丢帧）。判据回到服务端自己打的事件：

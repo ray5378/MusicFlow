@@ -64,6 +64,26 @@ SS_FRAME_MIN_PER_SWITCH = 20
 SILENCE_CHUNKS_MAX = 0
 INSERTED_FRAMES_MAX = 0             # 正常 0；v4.15.9 2108/设备（补帧型可听缺口）
 NEWGEN_SKIP_MAX = 0                 # 换代跳帧：真机守卫是 WARN 级，不能判 FAIL
+
+# ==================== 模拟端口径（--profile sim，2026-12-02） ====================
+#
+# **为什么必须分口径**：11-29「投递上沿 5s→8s」(f5f4d47e) 是有意设计（对齐 MA
+# MAX_DEVICE_BUFFER_SECONDS，给 5s 级源停顿留 3s 余量）。此后桥的上游 backlog
+# (tick.inQueueMs) 在 **CI 的 shairport-sync pipe 接收端**会稳定在 ~5.4s，而真机
+# 靠 ACK 节流仍停在 ~2.7s —— 同一个 3925ms 的绝对阈值，在真机是回归信号，在模拟
+# 端是稳态值，直接套用等于让 tag 的 L0 永远红（v4.16.1 后一直如此）。
+#
+# 模拟端仍**照判**所有接收端无关的硬不变量：
+#   deltaUs 带宽带/负增量、silenceChunks、insertedFrames、进度速率/回退、
+#   A_ring.inQMs 容量、dropOld、切歌证据（require-switch）。
+# 只放宽「依赖接收端时钟」的四个绝对水位：
+#   inQueueMs.p95 上沿（8s 投递 + 0.5s 余量）、overCapPct（恒对 4163 算，口径不符）、
+#   budgetMs（pipe 接收端没有 sendspin 预算，实测 105~152）、
+#   bufferedZeroPct / realigned（pipe 无真实 DAC 时钟，实测 42~50% / 139 次每分）。
+SIM_INQ_P95_MAX_MS = 8500
+SIM_BUDGET_P50_MIN_MS = 80
+SIM_BUFFERED_ZERO_MIN_PCT = 25.0
+SIM_REALIGN_PER_MIN_MAX = 300.0
 LATE_PER_MIN_MAX = 30.0             # 正常 CI 0 / 真机 ~1；抓 late 暴涨型回归
 LOSS_PER_MIN_MAX = 0.05             # 真机守卫 WARN 阈值；v4.15.9 lossMiss/Stale 0.82~1.02
 LIVE_PCT_MIN = 99.0                 # 真机守卫 FAIL 阈值
@@ -82,8 +102,17 @@ def _num(v, default=0.0):
 
 
 def judge(data, min_ticks=20, topo="airplay", expect_tick_devices=0,
-          require_switch=False):
-    """返回 [(level, dev, metric, detail), ...]；level 为 PASS/FAIL。"""
+          require_switch=False, profile="real"):
+    """返回 [(level, dev, metric, detail), ...]；level 为 PASS/FAIL。
+
+    profile="real"：真机基线的绝对口径（默认，fixtures/selftest 不变）。
+    profile="sim"：CI 模拟端（shairport-sync pipe 接收端）口径，见上方 SIM_* 注释。
+    """
+    sim = profile == "sim"
+    inh_cap = SIM_INQ_P95_MAX_MS if sim else INQ_P95_MAX_MS
+    bud_min = SIM_BUDGET_P50_MIN_MS if sim else RING_BUDGET_P50_MIN_MS
+    bz_min = SIM_BUFFERED_ZERO_MIN_PCT if sim else RING_BUFFERED_ZERO_MIN_PCT
+    realign_cap = SIM_REALIGN_PER_MIN_MAX if sim else REALIGN_PER_MIN_MAX
     out = []
     ticks = data.get("A_tick") or {}
     if topo == "sendspin":
@@ -120,12 +149,18 @@ def judge(data, min_ticks=20, topo="airplay", expect_tick_devices=0,
                     dev, "deltaUs.p50", "%.0fus band=[%d,%d]" % (p50, DELTA_P50_MIN_US, DELTA_P50_MAX_US)))
         out.append(("PASS" if neg <= DELTA_NEG_PCT_MAX else "FAIL",
                     dev, "deltaUs.negPct", "%.2f%% max=%.2f%%" % (neg, DELTA_NEG_PCT_MAX)))
-        out.append(("PASS" if p95 <= INQ_P95_MAX_MS else "FAIL",
-                    dev, "inQueueMs.p95", "%.0fms cap=%dms" % (p95, INQ_P95_MAX_MS)))
-        out.append(("PASS" if over <= INQ_OVER_CAP_PCT_MAX else "FAIL",
-                    dev, "inQueueMs.overCapPct", "%.2f%% max=%.2f%%" % (over, INQ_OVER_CAP_PCT_MAX)))
-        out.append(("PASS" if realign <= REALIGN_PER_MIN_MAX else "FAIL",
-                    dev, "realigned/min", "%.2f max=%.2f" % (realign, REALIGN_PER_MIN_MAX)))
+        out.append(("PASS" if p95 <= inh_cap else "FAIL",
+                    dev, "inQueueMs.p95", "%.0fms cap=%dms%s" % (p95, inh_cap, " (sim)" if sim else "")))
+        if sim:
+            # overCapPct 固定按 4163 设备容量算；模拟端 backlog 含 8s 投递上沿，
+            # 这个百分比恒为 100%，没有判别力 —— 显式跳过并留痕（不静默漏判）。
+            out.append(("PASS", dev, "inQueueMs.overCapPct",
+                        "sim: 跳过(vs4163 不适用; p95 已按 8.5s 上沿判)"))
+        else:
+            out.append(("PASS" if over <= INQ_OVER_CAP_PCT_MAX else "FAIL",
+                        dev, "inQueueMs.overCapPct", "%.2f%% max=%.2f%%" % (over, INQ_OVER_CAP_PCT_MAX)))
+        out.append(("PASS" if realign <= realign_cap else "FAIL",
+                    dev, "realigned/min", "%.2f max=%.2f%s" % (realign, realign_cap, " (sim)" if sim else "")))
         # 补齐：可听缺口的另一种形态。v4.15.9 反样本 silenceChunks=0 但
         # insertedFrames=2108，只判 deltaUs 会漏掉「补帧型」缺口。
         tot = d.get("totals") or {}
@@ -186,12 +221,12 @@ def judge(data, min_ticks=20, topo="airplay", expect_tick_devices=0,
             out.append(("PASS" if rq <= RING_INQ_P50_MAX_MS else "FAIL", dev,
                         "A_ring.inQMs.p50", "%.0fms cap=%dms" % (rq, RING_INQ_P50_MAX_MS)))
             bud = _num((g.get("budgetMs") or {}).get("p50"))
-            out.append(("PASS" if bud >= RING_BUDGET_P50_MIN_MS else "FAIL", dev,
-                        "A_ring.budgetMs.p50", "%.0fms min=%dms" % (bud, RING_BUDGET_P50_MIN_MS)))
+            out.append(("PASS" if bud >= bud_min else "FAIL", dev,
+                        "A_ring.budgetMs.p50", "%.0fms min=%dms%s" % (bud, bud_min, " (sim)" if sim else "")))
             bz = _num(g.get("bufferedZeroPct"))
-            out.append(("PASS" if bz >= RING_BUFFERED_ZERO_MIN_PCT else "FAIL", dev,
+            out.append(("PASS" if bz >= bz_min else "FAIL", dev,
                         "A_ring.bufferedZeroPct",
-                        "%.2f%% min=%.1f%%" % (bz, RING_BUFFERED_ZERO_MIN_PCT)))
+                        "%.2f%% min=%.1f%%%s" % (bz, bz_min, " (sim)" if sim else "")))
             drop = _num((g.get("perMin") or {}).get("dropOld"))
             out.append(("PASS" if drop <= RING_DROP_OLD_MAX_PER_MIN else "FAIL", dev,
                         "A_ring.dropOld/min", "%.3f max=%.3f" % (drop, RING_DROP_OLD_MAX_PER_MIN)))
@@ -255,6 +290,8 @@ def main(argv=None):
                     help="含 AirPlay 成员的拓扑应看到多少台 tick 设备")
     ap.add_argument("--require-switch", action="store_true",
                     help="CI 专用：必须采到 >=5 次成功切歌证据")
+    ap.add_argument("--profile", choices=("real", "sim"), default="real",
+                    help="real=真机绝对口径(默认); sim=CI pipe 接收端口径(8s 投递上沿)")
     ap.add_argument("--quiet", action="store_true")
     a = ap.parse_args(argv)
 
@@ -270,7 +307,7 @@ def main(argv=None):
 
     res = judge(data, a.min_ticks, topo=a.topo,
                 expect_tick_devices=a.expect_tick_devices,
-                require_switch=a.require_switch)
+                require_switch=a.require_switch, profile=a.profile)
     fails = [r for r in res if r[0] == "FAIL"]
     warns = [r for r in res if r[0] == "WARN"]
     if not a.quiet:
