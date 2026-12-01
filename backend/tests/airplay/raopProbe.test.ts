@@ -11,6 +11,8 @@ import {
   BRIDGE_PREPARE_RETRY_BACKOFF_MS,
   runBootClearProbes,
   raopProbeDevice,
+  probeAirplayAlive,
+  scheduleBootClearProbes,
   resetBootProbeStateForTest,
   setBridgePrepareRetrySleepForTest,
   type RaopProbeResult,
@@ -27,7 +29,11 @@ const h = vi.hoisted(() => {
   const bridgeOwned = new Set<string>();
   const activeSessions = new Set<string>();
   const ensureCalls = { value: 0 };
-  return { devices, byId, rpcCalls, rpcReply, supervisorRunning, bridgeOwned, activeSessions, ensureCalls };
+  // 本轮补充:fork 模式 / 懒启动失败 / 启动后仍未运行 三种回落口。
+  const forkMode = { value: false };
+  const ensureFail = { value: false };
+  const ensureSetsRunning = { value: true };
+  return { devices, byId, rpcCalls, rpcReply, supervisorRunning, bridgeOwned, activeSessions, ensureCalls, forkMode, ensureFail, ensureSetsRunning };
 });
 
 vi.mock("../../src/services/airplay/discovery.js", () => ({
@@ -39,7 +45,14 @@ vi.mock("../../src/services/airplay/discovery.js", () => ({
 vi.mock("../../src/services/airplay/control.js", () => ({
   isBridgeOwned: (id: string) => h.bridgeOwned.has(id),
   hasActiveSession: (id: string) => h.activeSessions.has(id),
-  ensureAirplayHost: async () => { h.ensureCalls.value++; h.supervisorRunning.value = true; },
+  ensureAirplayHost: async () => {
+    h.ensureCalls.value++;
+    if (h.ensureFail.value) throw new Error("fork failed");
+    if (h.ensureSetsRunning.value) h.supervisorRunning.value = true;
+  },
+}));
+vi.mock("../../src/services/airplay/mode.js", () => ({
+  isAirPlayForkMode: () => h.forkMode.value,
 }));
 vi.mock("../../src/services/airplay/supervisor.js", () => ({
   airplaySupervisor: {
@@ -92,6 +105,9 @@ beforeEach(() => {
   h.bridgeOwned.clear();
   h.activeSessions.clear();
   h.ensureCalls.value = 0;
+  h.forkMode.value = false;
+  h.ensureFail.value = false;
+  h.ensureSetsRunning.value = true;
   resetBootProbeStateForTest();
   setBridgePrepareRetrySleepForTest(null);
 });
@@ -345,5 +361,115 @@ describe("S3 防误杀:boot probe 绝不碰合法会话(用户 12s 内起播的�
     h.rpcCalls.length = 0;
     await runBootClearProbes(true);
     expect(h.rpcCalls).toHaveLength(0);
+  });
+});
+
+// ---------------------------------------------------------------------------
+describe("懒启动与轻量探活(probeAirplayAlive / scheduleBootClearProbes)", () => {
+  it("raopProbeDevice:fork 模式且子进程未跑 → 先 ensure 拉起再 probe", async () => {
+    h.forkMode.value = true;
+    h.supervisorRunning.value = false;
+    h.byId.set("a1", { id: "a1", host: "10.0.0.1", port: 5000 });
+    const r = await raopProbeDevice("a1");
+    expect(h.ensureCalls.value).toBe(1);
+    expect(r.reachable).toBe(true);
+    expect(h.rpcCalls).toHaveLength(1);
+  });
+
+  it("raopProbeDevice:懒启动失败 → 按未运行回落,不发 rpc", async () => {
+    h.forkMode.value = true;
+    h.supervisorRunning.value = false;
+    h.ensureFail.value = true;
+    h.byId.set("a1", { id: "a1", host: "10.0.0.1", port: 5000 });
+    const r = await raopProbeDevice("a1");
+    expect(r.reachable).toBe(false);
+    expect(r.detail).toContain("airplay 子进程未运行");
+    expect(h.rpcCalls).toHaveLength(0);
+  });
+
+  it("probeAirplayAlive:无设备 / 无地址 → false(不拉起子进程)", async () => {
+    expect(await probeAirplayAlive("ghost")).toBe(false);
+    h.byId.set("a1", { id: "a1", host: "", port: 0 });
+    expect(await probeAirplayAlive("a1")).toBe(false);
+    expect(h.ensureCalls.value).toBe(0);
+  });
+
+  it("probeAirplayAlive:fork 懒启动失败 → false", async () => {
+    h.forkMode.value = true;
+    h.supervisorRunning.value = false;
+    h.ensureFail.value = true;
+    h.byId.set("a1", { id: "a1", host: "10.0.0.1", port: 5000 });
+    expect(await probeAirplayAlive("a1")).toBe(false);
+  });
+
+  it("probeAirplayAlive:ensure 后仍未运行 → false", async () => {
+    h.forkMode.value = true;
+    h.supervisorRunning.value = false;
+    h.ensureSetsRunning.value = false;
+    h.byId.set("a1", { id: "a1", host: "10.0.0.1", port: 5000 });
+    expect(await probeAirplayAlive("a1")).toBe(false);
+    expect(h.rpcCalls).toHaveLength(0);
+  });
+
+  it("probeAirplayAlive:只读 OPTIONS,reachable 决定结果;rpc 抛错 → false", async () => {
+    h.byId.set("a1", { id: "a1", host: "10.0.0.1", port: 5000 });
+    h.rpcReply.value = { reachable: true, optionsStatus: 200, teardownStatus: 454, detail: "ok" };
+    expect(await probeAirplayAlive("a1", 900)).toBe(true);
+    expect(h.rpcCalls.at(-1)).toEqual({ op: "raopOptionsProbe", payload: { host: "10.0.0.1", port: 5000, timeoutMs: 900 } });
+
+    h.rpcReply.value = { reachable: false, optionsStatus: null, teardownStatus: null, detail: "no" };
+    expect(await probeAirplayAlive("a1")).toBe(false);
+
+    h.rpcReply.value = new Error("child busy");
+    expect(await probeAirplayAlive("a1")).toBe(false);
+  });
+
+  it("默认退避睡眠走 setBridgePrepareRetrySleepForTest 钩子(生产为 setTimeout)", async () => {
+    const slept: number[] = [];
+    setBridgePrepareRetrySleepForTest(async (ms) => { slept.push(ms); });
+    let attempts = 0;
+    const ok = await retryBridgePrepareWithProbe({
+      reason: "read ECONNRESET",
+      probe: async () => ({ reachable: true, optionsStatus: 200, teardownStatus: 454, detail: "ok" }),
+      attempt: async () => {
+        attempts++;
+        if (attempts < 2) throw new Error("read ECONNRESET");
+      },
+    });
+    expect(ok).toBe(true);
+    expect(slept).toEqual([1_500, 5_000]);
+  });
+
+  it("未注入钩子时走内置 setTimeout 退避(假定时器零耗时验证 1.5s+5s)", async () => {
+    setBridgePrepareRetrySleepForTest(null);
+    vi.useFakeTimers();
+    try {
+      const p = retryBridgePrepareWithProbe({
+        reason: "read ECONNRESET",
+        probe: async () => ({ reachable: true, optionsStatus: 200, teardownStatus: 454, detail: "ok" }),
+        attempt: async () => { throw new Error("still down"); },
+      });
+      await vi.advanceTimersByTimeAsync(6_500);
+      await expect(p).resolves.toBe(false); // 两轮都失败 → 放弃
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("scheduleBootClearProbes:注册 12s 首轮 + 45s 兜底轮且 unref;回调可执行", async () => {
+    const spy = vi.spyOn(globalThis, "setTimeout");
+    try {
+      scheduleBootClearProbes();
+      const delays = spy.mock.calls.map((c) => c[1]);
+      expect(delays).toContain(12_000);
+      expect(delays).toContain(45_000);
+      const callbacks = spy.mock.calls.map((c) => c[0] as () => void);
+      for (const r of spy.mock.results) clearTimeout(r.value as any);
+      // 真执行两个箭头函数(空设备表 → runBootClearProbes 立刻返回)
+      for (const cb of callbacks) cb();
+      await new Promise((r) => setTimeout(r, 20));
+    } finally {
+      spy.mockRestore();
+    }
   });
 });

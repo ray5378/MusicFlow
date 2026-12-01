@@ -1773,11 +1773,14 @@ export class BridgeSession {
 
   private onBoundary(generation: number, reason: string): void {
     if (this.closed) return;
+    // 旧代次必须在 1827 行赋值**之前**捕获:后面的 genChanged 判据与 prevGen 日志
+    // 都要求「边界前的代次」,直接用 this.generation 会被随后的赋值覆盖(死代码根因)。
+    const prevGen = this.generation;
     const prevReason = this.lastBoundaryReason;
     const prevAtMs = this.lastBoundaryAtMs;
     this.lastBoundaryReason = reason;
     this.lastBoundaryAtMs = Date.now();
-    log.info(`[airplay-bridge] ${JSON.stringify({ ev: "gen", dev: this.deviceId, gen: generation >>> 0, prevGen: this.generation, reason })}`);
+    log.info(`[airplay-bridge] ${JSON.stringify({ ev: "gen", dev: this.deviceId, gen: generation >>> 0, prevGen, reason })}`);
     // sticky「手动」意图必须**先**消费(下面的 keepQueue 判据要用):手动 next 在泵侧
     // 是 stop→track 两步(playFrom = stop→play),也可能被标成 rehost —— 三种都必须认,
     // 但只能在**重启型**边界上落地。
@@ -1875,12 +1878,12 @@ export class BridgeSession {
       // 新时间线零点唯一(`_drop_until_us = anchor_us`);差异取舍:MA 每曲都重锚,
       // 我们只在**非接续**(gen 变)时重锚,接续(continuity=true)上游根本不发
       // BOUNDARY,旧曲尾与新曲首帧按连续 ts 无缝衔接,等价 MA 的 splice 语义且更省。
-      const genChanged = (generation >>> 0) !== this.generation;
+      const genChanged = (generation >>> 0) !== prevGen;
       if (!genChanged) {
         void this.stopGapFiller();
         return;
       }
-      log.info(`[airplay-bridge] ${JSON.stringify({ ev: "track-reanchor", dev: this.deviceId, prevGen: this.generation, gen: generation >>> 0, keptFrames: queueFrames, note: "非接续换代 ⇒ 重新 planBridgeAnchor(MA 换曲重锚)" })}`);
+      log.info(`[airplay-bridge] ${JSON.stringify({ ev: "track-reanchor", dev: this.deviceId, prevGen, gen: generation >>> 0, keptFrames: queueFrames, note: "非接续换代 ⇒ 重新 planBridgeAnchor(MA 换曲重锚)" })}`);
       void this.stopGapFiller();
       this.firstFrameTsUs = null;
       this.aligner = null;
@@ -1900,7 +1903,7 @@ export class BridgeSession {
     log.info(`[airplay-bridge] ${JSON.stringify({
       ev: "boundary-reanchor",
       dev: this.deviceId,
-      prevGen: this.generation,
+      prevGen,
       gen: generation >>> 0,
       reason,
       note: "换代重启路径重锚(seek/rehost/手动),与 track-reanchor 等价",

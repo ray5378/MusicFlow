@@ -1737,3 +1737,119 @@ describe("取流契约:回环管道化 + 强杀回收", () => {
     expect(() => C.killDecoder(undefined)).not.toThrow();
   });
 });
+
+// ---------------------------------------------------------------------------
+// 本轮补测:桥成员补偿 / 调试注入 / 轻量重启 的主进程编排入口
+// (control.ts 基线 81.16%,缺口集中在这些「子进程 RPC 包装」的失败回落)。
+describe("桥成员补偿与自愈 RPC 包装", () => {
+  it("bridgeSetDelayDevice:未运行 / 非法值直接 false,不发 RPC", async () => {
+    expect(await C.bridgeSetDelayDevice("d-delay", 1_000)).toBe(false);
+    S.running = true;
+    expect(await C.bridgeSetDelayDevice("d-delay", Number.NaN)).toBe(false);
+    expect(sup.rpc).not.toHaveBeenCalled();
+  });
+
+  it("bridgeSetDelayDevice:运行中下发取整后的 shiftUs;RPC 抛错回落 false", async () => {
+    S.running = true;
+    sup.rpc.mockResolvedValueOnce(true);
+    expect(await C.bridgeSetDelayDevice("d-delay", 1_234.6)).toBe(true);
+    expect(sup.rpc).toHaveBeenLastCalledWith("bridgeSetDelay", { deviceId: "d-delay", shiftUs: 1_235 });
+
+    sup.rpc.mockRejectedValueOnce(new Error("child gone"));
+    expect(await C.bridgeSetDelayDevice("d-delay", 10)).toBe(false);
+  });
+
+  it("bridgeNudgeDelayDevice:0/非有限值 no-op;下发失败回滚累计量;成功带累计值", async () => {
+    expect(await C.bridgeNudgeDelayDevice("d-nudge", 0)).toBe(false);
+    expect(await C.bridgeNudgeDelayDevice("d-nudge", Number.NaN)).toBe(false);
+    expect(sup.rpc).not.toHaveBeenCalled();
+
+    S.running = false;
+    expect(await C.bridgeNudgeDelayDevice("d-nudge", 500)).toBe(false); // 未运行 → 下发失败并回滚
+
+    S.running = true;
+    sup.rpc.mockResolvedValue(true);
+    expect(await C.bridgeNudgeDelayDevice("d-nudge", 500)).toBe(true);
+    // 第二次成功时累计量应叠加(500 + 300)
+    expect(await C.bridgeNudgeDelayDevice("d-nudge", 300)).toBe(true);
+    const lastShift = sup.rpc.mock.calls.at(-1)![1] as any;
+    expect(lastShift.op).toBeUndefined();
+    expect(lastShift.deviceId).toBe("d-nudge");
+    expect(lastShift.shiftUs).toBe(800);
+  });
+
+  it("bridgeRebuildDelayDevice:清校准累计、非法/未运行/失败/成功四路", async () => {
+    expect(await C.bridgeRebuildDelayDevice("d-rb", 1_000)).toBe(false); // 未运行
+    S.running = true;
+    expect(await C.bridgeRebuildDelayDevice("d-rb", Number.NaN)).toBe(false);
+    sup.rpc.mockResolvedValueOnce(false);
+    expect(await C.bridgeRebuildDelayDevice("d-rb", 1_000)).toBe(false);
+    sup.rpc.mockRejectedValueOnce(new Error("rebuild fail"));
+    expect(await C.bridgeRebuildDelayDevice("d-rb", 1_000, "delay-change")).toBe(false);
+    sup.rpc.mockResolvedValueOnce(true);
+    expect(await C.bridgeRebuildDelayDevice("d-rb", 2_000, "user-calib")).toBe(true);
+    expect(sup.rpc).toHaveBeenLastCalledWith("bridgeRebuildDelay", {
+      deviceId: "d-rb", shiftUs: 2_000, reason: "user-calib",
+    });
+  });
+
+  it("bridgeReanchorDevice:空 id / 未运行 / 抛错 / 成功", async () => {
+    expect(await C.bridgeReanchorDevice("")).toBe(false);
+    expect(await C.bridgeReanchorDevice("d-ra")).toBe(false); // 未运行
+    S.running = true;
+    sup.rpc.mockRejectedValueOnce(new Error("boom"));
+    expect(await C.bridgeReanchorDevice("d-ra")).toBe(false);
+    sup.rpc.mockResolvedValueOnce(true);
+    expect(await C.bridgeReanchorDevice("d-ra")).toBe(true);
+    sup.rpc.mockResolvedValueOnce(undefined);
+    expect(await C.bridgeReanchorDevice("d-ra")).toBe(false);
+  });
+
+  it("bridgeDebugReconnect / bridgeDebugMarkRecovery:空 id、未运行、抛错、hit 判定", async () => {
+    expect(await C.bridgeDebugReconnect("", "x")).toBe(false);
+    expect(await C.bridgeDebugMarkRecovery("")).toBe(false);
+    expect(await C.bridgeDebugReconnect("d-dbg", "x")).toBe(false); // 未运行
+    S.running = true;
+    sup.rpc.mockRejectedValueOnce(new Error("no child"));
+    expect(await C.bridgeDebugReconnect("d-dbg", "x")).toBe(false);
+    sup.rpc.mockResolvedValueOnce({ hit: true });
+    expect(await C.bridgeDebugReconnect("d-dbg", "x")).toBe(true);
+
+    sup.rpc.mockRejectedValueOnce(new Error("no child"));
+    expect(await C.bridgeDebugMarkRecovery("d-dbg")).toBe(false);
+    sup.rpc.mockResolvedValueOnce({ hit: true });
+    expect(await C.bridgeDebugMarkRecovery("d-dbg")).toBe(true);
+  });
+
+  it("bridgeLightRestart:空 id / 未运行 / false 结果 / 抛错 / 成功", async () => {
+    expect(await C.bridgeLightRestart("", "x")).toBe(false);
+    expect(await C.bridgeLightRestart("d-lr", "x")).toBe(false);
+    S.running = true;
+    sup.rpc.mockResolvedValueOnce(false);
+    expect(await C.bridgeLightRestart("d-lr", "x")).toBe(false);
+    sup.rpc.mockRejectedValueOnce(new Error("boom"));
+    expect(await C.bridgeLightRestart("d-lr", "x")).toBe(false);
+    sup.rpc.mockResolvedValueOnce(true);
+    expect(await C.bridgeLightRestart("d-lr", "x")).toBe(true);
+  });
+
+  it("bridgeManualDevice:空 token / 未运行不发;运行中标记,失败只留 debug", async () => {
+    expect(() => C.bridgeManualDevice("")).not.toThrow();
+    await C.bridgeManualDevice("tok-m");
+    expect(sup.rpc).not.toHaveBeenCalled();
+    S.running = true;
+    sup.rpc.mockResolvedValueOnce(undefined);
+    await C.bridgeManualDevice("tok-m");
+    expect(sup.rpc).toHaveBeenLastCalledWith("bridgeManual", { token: "tok-m" });
+    sup.rpc.mockRejectedValueOnce(new Error("child gone"));
+    await expect(C.bridgeManualDevice("tok-m2")).resolves.toBeUndefined();
+  });
+
+  it("bridgeStopDevice:带 deviceId 清 owner;子进程未运行不发 RPC", async () => {
+    await expect(C.bridgeStopDevice("tok-s", "d-stop")).resolves.toBeUndefined();
+    expect(sup.rpc).not.toHaveBeenCalled();
+    S.running = true;
+    await C.bridgeStopDevice("tok-s", "d-stop");
+    expect(sup.rpc).toHaveBeenLastCalledWith("bridgeStop", { token: "tok-s" });
+  });
+});

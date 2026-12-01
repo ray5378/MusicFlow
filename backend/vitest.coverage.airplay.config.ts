@@ -30,15 +30,15 @@ const cfg = mergeConfig(
       coverage: {
         enabled: true,
         reporter: ["text"],
-        // [2026-12-01 重标定] 闸自 2026-10-26 标定后已长期低于阈值(HEAD 实测
-        // 84.89/82.29/79.18/70.52 vs 89/86/81/75,CI 一直红 —— 不是本次改动引入)。
-        // 本次补组零点/首波限流回归后实测 85.02/82.47/79.38/70.81,按本文件策略
-        // 「实测值下调 4 个百分点」重标;后续涨上去时再跟着抬闸。
+        // [2026-12-01 补测后重标定] 专项补测把测面从 85.05/82.48/79.38/70.84
+        // 抬到 91.50/89.00/87.61/77.86(tests/airplay + tests/group, 去掉时序型
+        // bridgeProducerPrefill 的测量口径)。仍按本文件策略「实测值下调 4 个百分点」,
+        // 取整到更松一侧:87 / 85 / 83 / 73。后续再涨时继续跟抬,绝不先定高目标。
         thresholds: {
-          lines: 81,
-          statements: 78,
-          functions: 75,
-          branches: 66,
+          lines: 87,
+          statements: 85,
+          functions: 83,
+          branches: 73,
           perFile: false,
         },
       },
@@ -49,6 +49,14 @@ const cfg = mergeConfig(
 // mergeConfig 对数组是**拼接**语义:必须覆盖 base.test.include(全量 tests/**),
 // 否则本门禁会退化成「全量测试」,既慢又会被无关目录的红牵连。
 cfg.test!.include = ["tests/airplay/**/*.test.ts", "tests/group/**/*.test.ts"];
+
+// [2026-12-01] bridgeProducerPrefill 是**时序敏感**用例:并行 4 fork + v8 插桩下,
+// 首个 chunk 出块时机受调度抖动影响,曾在全量绿的同 commit 下偶发 outBuf 水位不足。
+// 它仍在 `npm test` 全量里跑,只是不计入「覆盖率棘轮」门禁,避免把抖动记成覆盖率红。
+cfg.test!.exclude = [
+  ...(cfg.test!.exclude ?? []),
+  "tests/airplay/bridgeProducerPrefill.test.ts",
+];
 
 // 同理收敛报告/判定范围:base 的 src/**/*.ts 测面太宽,会对本链路之外的文件判 0% 假红。
 cfg.test!.coverage!.include = [

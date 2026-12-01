@@ -1,12 +1,12 @@
 // [2026-11-25] 帧层/链路层测试：钉直连 ingest 语义（ringBuf 非本文件覆盖对象）
 process.env.MF_PLAYER_ISOLATION = "0"; // [2026-11-25] 帧层测试：直连 ingest（env 运行时读取，普通赋值即可）
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
   encodeAudio,
@@ -335,5 +335,67 @@ describe("bridgeServer:协议违例与统计", () => {
     c2.write(encodeBoundary(9, 1, "bogus"));
     await until(() => c2.destroyed, "bad reason destroy");
     expect(server.stats().rejected).toBe(2);
+  });
+});
+
+// ---------------------------------------------------------------------------
+describe("bridgeServer:过期帧护栏 / 独立进程入口(本轮补测)", () => {
+  afterEach(() => { process.env.MF_PLAYER_ISOLATION = "0"; });
+
+  it("隔离模式下落后墙钟超过 grace 的 AUDIO 就地丢弃,绝不投给设备", async () => {
+    process.env.MF_PLAYER_ISOLATION = "1";
+    const logs: string[] = [];
+    let audio = 0;
+    const server = new BridgeServer(
+      { deviceId: "dev-1", token: "tok-1", protocol: "raop" },
+      { onAudio: () => { audio++; return 0; }, log: (...a) => logs.push(a.map(String).join(" ")) },
+    );
+    servers.push(server);
+    await server.listen(socketPath());
+
+    const client = await connectClient(server.listeningOn!);
+    client.write(encodeConfig(CFG));
+    await until(() => server.stats().sessionsAccepted === 1, "accepted");
+    // tsUs=1(epoch µs)远早于当前墙钟 ⇒ 过期帧
+    client.write(encodeAudio(1, 1, 1n, Buffer.alloc(64)));
+    await until(() => logs.some((l) => l.includes("late-drop")), "late drop log");
+    expect(audio).toBe(0); // 未投给设备
+    expect(server.stats().framesReceived).toBe(2); // 帧仍计数(便于诊断)
+    client.destroy();
+  });
+
+  it("重复 listen → 抛错(不允许同一实例起两个监听)", async () => {
+    const server = new BridgeServer({ deviceId: "dev-1", token: "tok-1", protocol: "raop" }, {});
+    servers.push(server);
+    await server.listen(socketPath());
+    await expect(server.listen(socketPath())).rejects.toThrow(/already listening/);
+  });
+
+  it("runBridgeServerMain:env 起 unix socket;SIGTERM 优雅 close 并 exit(0)", async () => {
+    const { runBridgeServerMain } = await import("../../src/services/airplay/bridgeServer.js");
+    const p = path.join(os.tmpdir(), `mfab-main-${process.pid}-${seq++}.sock`);
+    const exitSpy = vi.spyOn(process, "exit").mockImplementation((() => undefined) as any);
+    const termBefore = process.listeners("SIGTERM");
+    const intBefore = process.listeners("SIGINT");
+    try {
+      await runBridgeServerMain({
+        MFAB_DEVICE_ID: "d-main",
+        MFAB_TOKEN: "t-main",
+        MFAB_SOCKET_PATH: p,
+        MFAB_PROTOCOL: "raop",
+      } as any);
+      expect(existsSync(p)).toBe(true);
+      process.emit("SIGTERM");
+      await new Promise((r) => setTimeout(r, 100));
+      expect(exitSpy).toHaveBeenCalledWith(0);
+    } finally {
+      for (const fn of process.listeners("SIGTERM")) {
+        if (!termBefore.includes(fn)) process.removeListener("SIGTERM", fn as any);
+      }
+      for (const fn of process.listeners("SIGINT")) {
+        if (!intBefore.includes(fn)) process.removeListener("SIGINT", fn as any);
+      }
+      exitSpy.mockRestore();
+    }
   });
 });
