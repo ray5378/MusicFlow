@@ -14,6 +14,7 @@ import "../plugins/_env.js";
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import WebSocket from "ws";
 import os from "node:os";
+import net from "node:net";
 import path from "node:path";
 import fs from "node:fs";
 import { initDatabase, db, sqlite, encryptPassword } from "../../src/db/index.js";
@@ -35,9 +36,24 @@ import {
   listDialTargets,
 } from "../../src/services/sendspin/index.js";
 
-const PORT = 18941;
-const URL = `ws://127.0.0.1:${PORT}/sendspin`;
+// 端口用 listen(0) 现取,避免与并行用例(如 src/services/sendspin/playerGroup.test.ts 的
+// 18941)撞 EADDRINUSE —— CI 曾因硬编码端口把全量门禁误判失败并回滚发版。
+let PORT = 0;
+let URL = "";
 const CID = "FORGET-E2E-1";
+
+async function getFreePort(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const s = net.createServer();
+    s.unref();
+    s.on("error", reject);
+    s.listen(0, "127.0.0.1", () => {
+      const addr = s.address();
+      const p = typeof addr === "object" && addr ? addr.port : 0;
+      s.close(() => resolve(p));
+    });
+  });
+}
 // 假拨号目标(TEST-NET-3,保证不会真去拨任何东西)。
 const HOST = "203.0.113.7";
 const PORT_T = 8928;
@@ -59,6 +75,8 @@ beforeAll(async () => {
   initDatabase();
   tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "sendspin-forget-"));
   setSendspinIdentityDir(tmpDir);
+  PORT = await getFreePort();
+  URL = `ws://127.0.0.1:${PORT}/sendspin`;
   await startSendspinService(PORT);
   // 直连一个 legacy 客户端拿到真实 conn(与 sendspinMute 同款:只需 client/hello)。
   const sock = new WebSocket(URL);
