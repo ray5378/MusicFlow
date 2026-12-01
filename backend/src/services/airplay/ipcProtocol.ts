@@ -18,6 +18,10 @@ export type { AirplayCastArgs, AirplaySessionMirrorRow, AirplayRuntimeHooks, Air
 // 在当前作用域用到 AirplaySessionEndInfo,故必须再补一条 import type(2026-10-20 修 tsc)。
 import type { AirplaySessionEndInfo } from "./sessionRuntime.js";
 
+/** settings 键前缀:每台设备的 timing 心跳能力判定(capable|none)。
+ *  主进程读写,子进程不碰 DB;键名 = 前缀 + deviceId。 */
+export const TIMING_CAPABILITY_SETTING_PREFIX = "bridge.timing_capability.";
+
 /** state 快照载荷(平铺进信封)。 */
 export interface AirplaySnapshot {
   sessions: AirplaySessionMirrorRow[];
@@ -47,7 +51,7 @@ export type AirplayChildEvent =
    *     ① 校准闭环 drift 判定 ② 转发 sendspin 做逐设备投递窗口;
    *   - firstPacketLeadUs:首包预期提前量(漂移公式分项);
    *   - isAp2:AP2 会话排除出校准判定面(执行端 no-op)。 */
-  | { t: "bridgeStats"; deviceId: string; inQueueMs: number; backlogMs: number; actualSendAtUs: number | null; commandedAnchorUs: number; firstPacketLeadUs: number | null; firstFrameTsUs?: number | null; isAp2: boolean; lateTotal: number; /** [方案A 2026-11-26] 设备已收未播(ms)= tick 的 deltaUs/1000,与 backlogMs 合计才是「泵停投后桥还能撑多久」 */ deviceLeadMs: number }
+  | { t: "bridgeStats"; deviceId: string; inQueueMs: number; backlogMs: number; actualSendAtUs: number | null; commandedAnchorUs: number; firstPacketLeadUs: number | null; firstFrameTsUs?: number | null; isAp2: boolean; lateTotal: number; /** [方案A 2026-11-26] 设备已收未播(ms)= tick 的 deltaUs/1000,与 backlogMs 合计才是「泵停投后桥还能撑多久」 */ deviceLeadMs: number; /** 2026-12-01:该设备的 timing 能力判定(unknown=首次连接待判定) */ timingCapability?: "unknown" | "capable" | "none"; /** true = 本 tick 刚发生 capable↔none 变化,主进程据此落 settings(只写一次) */ timingCapabilityDirty?: boolean }
   /** 请求加压指令(2026-11-19 指令式重构)：airplay 侧判断「桥缓冲被抽干」后发出，
    *  主进程转给 sendspin 子进程，泵按 ms 把 pacing 墙钟基准前提、一次性多吐内容。
    *  与 `bridgeStats` 的区别：后者只上报水位（诊断用），本事件是**动作请求** ——
@@ -105,6 +109,10 @@ export interface BridgePrepareArgs {
   /** D7(2026-11-01):所属组 id —— 子进程只用它作「组时间线共享锚点」的键(same key
    *  = 同组同 gen 只允许一个锚点,内容零点/送包节拍逐 µs 同源)。子进程不碰 DB。 */
   groupKey?: string;
+  /** 2026-12-01:设备是否发 RAOP timing 心跳的**持久化判定**(主进程从 settings 读好下发,
+   *  子进程不碰 DB)。缺省 = 首次连接,子进程在首个会话里被动判定(零 timing 满 45s
+   *  即落 none,不重建),判定结果经 bridgeStats 回传主进程固化。 */
+  timingCapability?: "capable" | "none";
 }
 
 /** bridgePrepare 返回。Phase 3:桥会话已对设备完成 RTSP 握手(或 dry 模式仅 listener);

@@ -31,6 +31,7 @@ import { getAirPlayVolumeState, saveAirPlayVolumeState, deleteAirPlayVolumeState
 import { bridgeSocketPath } from "./bridgeChannel.js";
 import type { BridgeProtocol } from "./rates.js";
 import { AP2_PAIR_TIMEOUT_MS, bridgeSyncGroupTimelineEnabled } from "./rates.js";
+import { TIMING_CAPABILITY_SETTING_PREFIX } from "./ipcProtocol.js";
 import { getMemberDelayMs } from "../group/delayCalib.js";
 import { getSetting, setSetting } from "../settings.js";
 import { getHapCredentials } from "./ap2/hapCredentials.js";
@@ -374,6 +375,11 @@ export async function bridgePrepareDevice(
   }
   // 2026-11-11:设备落库音量/静音读一次,随 bridgePrepare 下发(子进程不碰 DB)。
   const volState = getAirPlayVolumeState(deviceId);
+  // 2026-12-01:timing 心跳能力判定持久化在 settings。空 = 首次连接 —— 子进程在首个
+  // 会话里被动判定(零 timing 满 45s ⇒ none,不重建),结果经 bridgeStats 回传后落库。
+  const persistedTimingCap = getSetting(TIMING_CAPABILITY_SETTING_PREFIX + deviceId);
+  const timingCapability =
+    persistedTimingCap === "capable" || persistedTimingCap === "none" ? persistedTimingCap : undefined;
   const r = await airplaySupervisor.rpc<{ listening: true; socketPath: string }>("bridgePrepare", {
     deviceId,
     socketPath,
@@ -420,6 +426,8 @@ export async function bridgePrepareDevice(
     // 用**同一个** anchorUs(内容零点 + 送包节拍同源),消除 RECORD 握手时差导致的
     // 几十毫秒「同刻内容错位」(抓包 best_lag=6 包)。无组上下文不下发(不共享)。
     groupKey: groupId ?? undefined,
+    // 2026-12-01:持久化的 timing 能力判定(undefined = 首次连接,桥侧被动判定后回传固化)。
+    timingCapability,
     // AP2 realtime:建链载荷(controllerId + 已切分凭据)。**只在协议确为 AP2 时下发** ——
     // RAOP 载荷逐字节不变(未配对导致 undefined 时桥侧按「AP2 载荷缺失」快速失败,
     // 主进程按 MAJ-07 回落该设备本流 solo cast,不会静默无声)。

@@ -539,7 +539,10 @@ const LIVENESS_ZOMBIE_MIN_MS = 60_000;
  *  MUZO(.102:4515)收到 122 包/秒 RTP、RTSP RECORD/OPTIONS 全 200,但 60 分钟零 timing、
  *  零重传请求、零出声 —— 旧实现把「从未收到 timing」整段豁免(判据不适用),于是永久静音。
  *  健康 MUZO/HiVi 固件实测恒 20 次/分钟(R7「正常播放停发 timing」已推翻),
- *  45s ≈ 两侧包络,不会误杀。 */
+ *  45s ≈ 两侧包络,不会误杀。
+ *  2026-12-01 补充:该窗口同时用作「设备是否会发 timing」的判定窗 —— 从未判定过的设备
+ *  满窗口仍零 timing 即落 none 并持久化到 DB(不重建,见 zeroHeartbeatRebuildAction);
+ *  只有已证 capable 的设备零 timing 会话才重建(GGMM 240A64FED051 实证:重建断 5.4~5.5s)。 */
 const NEVER_TIMING_REBUILD_MS = 45_000;
 
 /** 熔断(纯函数):10 分钟内因心跳缺失重连 ≥2 次 ⇒ 判据可疑,停用 30 分钟。
@@ -610,6 +613,102 @@ export function noteLivenessFire(
 export function resetLivenessBreaker(deviceId?: string): void {
   if (deviceId) livenessBreakerByDevice.delete(deviceId);
   else livenessBreakerByDevice.clear();
+}
+
+/** 设备 timing(NTP)心跳能力的**运行时判定**(2026-12-01,按 deviceId 跨会话保存)。
+ *
+ *  背景:GGMM(240A64FED051)固件结构上从不发 timing 请求(45s 会话 0 次,同组健康固件
+ *  ≈20 次/分钟)。旧「零心跳重建」把它误判成「接收端未接管本会话」⇒ 每 45s TEARDOWN +
+ *  重握手,每次数据面断 5.4~5.5s(240 实测 13 次/10min)。品牌不可枚举、不能预判,
+ *  因此判定改为**被动 + 持久化**(2026-12-01 二次修订,消除首次 probe 空洞):
+ *    首次连接(settings 无值)起流满 45s 零 timing ⇒ 直接 capability="none",**不重建**;
+ *    任意时刻收到 timing(timingCount>0) ⇒ capability="capable"(可撤销 none);
+ *    判定经 bridgeStats 回传主进程写入 settings(bridge.timing_capability.<deviceId>),
+ *    下次 bridgePrepare 读回下发 —— 进程重启/重连不再重复判定,也无验证重建空洞。
+ *  capable 设备的新会话若零 timing(接管失败/MUZO 僵尸)仍走原重建+熔断(有历史能力证明)。
+ */
+export type TimingHeartbeatCapability = "unknown" | "capable" | "none";
+interface TimingCapabilityState {
+  capability: TimingHeartbeatCapability;
+  /** true = 本次变化尚未回传主进程落库(bridgeStats 携带后清除)。 */
+  dirty: boolean;
+}
+const timingCapabilityByDevice = new Map<string, TimingCapabilityState>();
+
+function timingCapabilityStateOf(deviceId: string): TimingCapabilityState {
+  let s = timingCapabilityByDevice.get(deviceId);
+  if (!s) {
+    s = { capability: "unknown", dirty: false };
+    timingCapabilityByDevice.set(deviceId, s);
+  }
+  return s;
+}
+
+export function timingHeartbeatCapability(deviceId: string): TimingHeartbeatCapability {
+  return timingCapabilityStateOf(deviceId).capability;
+}
+
+/** 上报用快照:capability + dirty(主进程仅在 dirty 时落库)。 */
+export function timingCapabilityReport(deviceId: string): { capability: TimingHeartbeatCapability; dirty: boolean } {
+  const s = timingCapabilityStateOf(deviceId);
+  return { capability: s.capability, dirty: s.dirty };
+}
+
+/** 主进程落库后清除 dirty(避免每 tick 重复写 settings)。 */
+export function clearTimingCapabilityDirty(deviceId: string): void {
+  timingCapabilityStateOf(deviceId).dirty = false;
+}
+
+/** 主进程持久化值随 bridgePrepare 下发时初始化(仅 unknown 采用;不标 dirty,避免回写)。 */
+export function notePersistedTimingCapability(deviceId: string, capability: "capable" | "none"): void {
+  const s = timingCapabilityStateOf(deviceId);
+  if (s.capability === "unknown") {
+    s.capability = capability;
+    s.dirty = false;
+  }
+}
+
+/** 真收到 timing 心跳 ⇒ 判定设备具备该能力(可撤销之前的 none)。 */
+export function noteTimingHeartbeatSeen(deviceId: string): void {
+  const s = timingCapabilityStateOf(deviceId);
+  if (s.capability !== "capable") {
+    s.capability = "capable";
+    s.dirty = true;
+  }
+}
+
+/** 起流满窗口仍零 timing ⇒ 证实设备固件不发 timing,看门狗从此豁免。 */
+export function noteZeroHeartbeatProvenAbsent(deviceId: string): void {
+  const s = timingCapabilityStateOf(deviceId);
+  if (s.capability !== "none") {
+    s.capability = "none";
+    s.dirty = true;
+  }
+}
+
+/** 测试用:清空能力判定(不传 = 全清)。 */
+export function resetTimingCapability(deviceId?: string): void {
+  if (deviceId) timingCapabilityByDevice.delete(deviceId);
+  else timingCapabilityByDevice.clear();
+}
+
+/** 零心跳看门狗动作(纯函数):none=不重建 / mark-absent=首次判定落 none(不重建) /
+ *  rebuild=已证 capable 的设备本会话未被接管(保留救援)。 */
+export function zeroHeartbeatRebuildAction(opts: {
+  capability: TimingHeartbeatCapability;
+  hasTimingHeartbeat: boolean;
+  eligible: boolean;
+  streamAgeMs: number;
+  thresholdMs: number;
+  nowMs: number;
+  cooldownUntil: number;
+}): "none" | "rebuild" | "mark-absent" {
+  if (!opts.eligible || opts.hasTimingHeartbeat) return "none";
+  if (opts.streamAgeMs < opts.thresholdMs) return "none";
+  if (opts.capability === "none") return "none";
+  if (opts.capability === "unknown") return "mark-absent";
+  if (opts.nowMs < opts.cooldownUntil) return "none";
+  return "rebuild";
 }
 
 /** 看门狗触发判据(纯函数,便于测试):设备主动信号停摆超阈值且当前确在推流。
@@ -1193,6 +1292,9 @@ export interface BridgeSessionOpts {
   /** D7(2026-11-01):所属组 id(仅用于「组时间线共享锚点」,子进程不碰 DB)。
    *  缺省 = 无组上下文:该会话不参与共享(单机桥无「同刻同内容」要求)。 */
   groupKey?: string;
+  /** 2026-12-01:主进程从 settings 读回的 timing 能力判定。undefined = 首次连接,
+   *  本会话被动判定(零 timing 满 45s ⇒ none,不重建),结果经 bridgeStats 回传落库。 */
+  timingCapability?: "capable" | "none";
 }
 
 export interface BridgeSessionStats {
@@ -1350,6 +1452,8 @@ export class BridgeSession {
     this.opts = opts;
     this.deviceId = opts.deviceId;
     this.token = opts.token;
+    // 2026-12-01:主进程持久化的 timing 能力判定(跨进程/重连复用,避免重复判定)。
+    if (opts.timingCapability) notePersistedTimingCapability(this.deviceId, opts.timingCapability);
     this.waitDataMs = opts.waitDataMs ?? 1000;
     const outRate = PROTOCOL_CAPS[opts.protocol].rate;
     this.outRate = outRate;
@@ -2663,26 +2767,46 @@ export class BridgeSession {
     const livenessThresholdMs = raopBridgeLivenessMs();
     const livenessQuietMs = this.player !== null ? Date.now() - this.player.lastTimingAt : 0;
     const livenessBreaker = livenessBreakerState(this.deviceId);
-    // 无心跳设备**不能永久豁免**(P1.2,2026-11-03 MUZO 无声):livenessWatchdogShouldFire
-    // 要求 hasTimingHeartbeat,而「本会话一次 timing 都没收到」正是设备接收端没切到
-    // 本会话的指纹(RECORD/OPTIONS 照样 200、RTP 照样 122 包/秒)。旧实现整段跳过并打
-    // 「判据不适用」⇒ 设备永久静音、无任何自愈。这里独立补一条零心跳重建:
-    // 起流 ≥45s 仍 0 次 timing ⇒ TEARDOWN + 完整重握手;走同一熔断记账(连续 3 次
-    // 救不回 ⇒ 停 30min,说明设备侧已不可救,需人工断电)。
+    // 零心跳设备判定(2026-12-01 改):livenessWatchdogShouldFire 要求 hasTimingHeartbeat,
+    // 而「本会话一次 timing 都没收到」既可能是接收端没接管(MUZO 僵尸,需重建),也可能是
+    // 设备固件结构上不发 timing(GGMM,重建只会制造 5.4s 空洞)。品牌不可枚举,故改为
+    // **被动判定 + 持久化**:unknown 满窗口零 timing ⇒ 直接落 none(不重建),经
+    // bridgeStats 回传主进程写 settings;只有已证 capable 的设备零 timing 会话才重建+熔断。
     const livenessHasHeartbeat = this.player !== null && this.player.timingCount > 0;
+    // 2026-12-01:真收到过 timing 即升级 capable(可撤销之前的 none)。
+    if (livenessHasHeartbeat) noteTimingHeartbeatSeen(this.deviceId);
+    const timingCapability = timingHeartbeatCapability(this.deviceId);
     const streamAgeMs = this.streamStartedAtMs > 0 ? Date.now() - this.streamStartedAtMs : 0;
-    if (
-      !livenessHasHeartbeat &&
-      this.ap2Session === null &&
-      this.connected &&
-      this.player !== null &&
-      this.aligner !== null &&
-      !this.pausedState &&
-      !this.raopReconnectInFlight &&
-      this.raopReconnectTimer === null &&
-      streamAgeMs >= NEVER_TIMING_REBUILD_MS &&
-      Date.now() >= livenessBreaker.cooldownUntil
-    ) {
+    // 零心跳动作由纯函数决定:none=豁免;mark-absent=首次被动判定(不重建);rebuild=救援。
+    const zeroHeartbeatAction = zeroHeartbeatRebuildAction({
+      capability: timingCapability,
+      hasTimingHeartbeat: livenessHasHeartbeat,
+      eligible:
+        this.ap2Session === null &&
+        this.connected &&
+        this.player !== null &&
+        this.aligner !== null &&
+        !this.pausedState &&
+        !this.raopReconnectInFlight &&
+        this.raopReconnectTimer === null,
+      streamAgeMs,
+      thresholdMs: NEVER_TIMING_REBUILD_MS,
+      nowMs: Date.now(),
+      cooldownUntil: livenessBreaker.cooldownUntil,
+    });
+    if (zeroHeartbeatAction === "mark-absent") {
+      noteZeroHeartbeatProvenAbsent(this.deviceId);
+      log.warn(`[airplay-bridge] 零心跳判定: device=${this.deviceId} gen=${this.generation} 起流 ${Math.round(streamAgeMs / 1000)}s 仍 0 次 timing ⇒ 判定该设备固件不发 timing,落库固化并豁免看门狗(不重建,避免 5.4s 空洞)`);
+    } else if (zeroHeartbeatAction === "none") {
+      if (
+        timingCapability === "none" &&
+        streamAgeMs >= NEVER_TIMING_REBUILD_MS &&
+        this.livenessNoTimingLoggedGen !== String(this.generation)
+      ) {
+        this.livenessNoTimingLoggedGen = String(this.generation);
+        log.info(`[airplay-bridge] 零心跳豁免: device=${this.deviceId} gen=${this.generation} 已固化"不发 timing",跳过看门狗重建(设备侧正常出声即可)`);
+      }
+    } else {
       const fired = noteLivenessFire(this.deviceId, Date.now(), false);
       if (fired.disabled) {
         if (this.livenessNoTimingLoggedGen !== String(this.generation)) {
@@ -2692,7 +2816,7 @@ export class BridgeSession {
       } else {
         this.livenessReconnectInFlight = true;
         this.streamStartedAtMs = 0;
-        log.warn(`[airplay-bridge] 零心跳重建: device=${this.deviceId} gen=${this.generation} 起流 ${Math.round(streamAgeMs / 1000)}s 仍 0 次 timing 请求(健康固件恒 20 次/分钟)⇒ 设备接收端未接管本会话,先 TEARDOWN 旧会话再完整重握手(10min 内第 ${fired.firesInWindow} 次)`);
+        log.warn(`[airplay-bridge] 零心跳重建: device=${this.deviceId} gen=${this.generation} 起流 ${Math.round(streamAgeMs / 1000)}s 仍 0 次 timing 请求(该设备此前发过 timing)⇒ 先 TEARDOWN 旧会话再完整重握手(10min 内第 ${fired.firesInWindow} 次)`);
         void this.reconnectRaop()
           .catch(() => { /* 重连失败已由 scheduleRaopReconnect 接管退避 */ })
           .finally(() => {
@@ -2827,6 +2951,8 @@ export class BridgeSession {
     // 主进程转发给 sendspin 子进程执行 —— 泵是唯一能多产内容的一方,但它看不到设备侧水位。
     {
       const bridgeInQ = this.backlogMs();
+      // 2026-12-01:timing 能力判定随水位一并回传(dirty 仅变化后第一拍为 true)。
+      const capReport = timingCapabilityReport(this.deviceId);
       bridgeStatsSink?.({
         deviceId: this.deviceId,
         inQueueMs: bridgeInQ,
@@ -2840,7 +2966,10 @@ export class BridgeSession {
         // 设备已收未播(= 内容前沿相对 A′ 的超前量,§10.5)。排空/未锚期 deltaUs 可为负
         // (frontier 已落后墙钟),归 0 让下游「余量」判据不会被负值反噬。
         deviceLeadMs: Math.max(0, Math.round(deltaUs / 1000)),
+        timingCapability: capReport.capability,
+        timingCapabilityDirty: capReport.dirty,
       });
+      if (bridgeStatsSink && capReport.dirty) clearTimingCapabilityDirty(this.deviceId);
       const nowMs = Date.now();
 
       // 低缓冲自愈：桥侧**只报事实**（设备侧饿了），不设次数/时长限制。
@@ -3455,6 +3584,10 @@ type BridgeStatsSink = (row: {
    *  (本列)**;只报垫子会把「设备还能播十几秒真实音频」误判成「马上要播空」,
    *  泵据此灌静音 ⇒ 静音被设备完整播出(真机 2026-11-26 每首 8~30s 可闻静音)。 */
   deviceLeadMs: number;
+  /** 2026-12-01:该设备的 timing 能力判定(unknown=首次连接待判定)。 */
+  timingCapability?: TimingHeartbeatCapability;
+  /** true = 本 tick 刚发生 capable↔none 变化,主进程据此写 settings(只写一次)。 */
+  timingCapabilityDirty?: boolean;
 }) => void;
 let bridgeStatsSink: BridgeStatsSink | null = null;
 

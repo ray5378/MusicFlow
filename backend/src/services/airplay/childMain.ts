@@ -66,6 +66,9 @@ export class AirplayChildController extends ChildRpcHost<AirplayChildToParent, A
           lateTotal: row.lateTotal,
           // [方案A 2026-11-26] 设备已收未播 —— 泵侧曲末续静音量的必需分量。
           deviceLeadMs: row.deviceLeadMs,
+          // 2026-12-01:timing 能力判定(unknown=首次连接待判定;dirty=刚变化,主进程落库)。
+          timingCapability: row.timingCapability,
+          timingCapabilityDirty: row.timingCapabilityDirty,
         });
       } catch {
         /* 上报失败不影响推流 */
@@ -265,7 +268,7 @@ export class AirplayChildController extends ChildRpcHost<AirplayChildToParent, A
   // ------------------------- Phase 3:桥会话管理 -------------------------
 
   private async prepareBridge(args: BridgePrepareArgs): Promise<BridgePreparedResult> {
-    const { deviceId, socketPath, token, protocol, host, port, pk, et, anchorShiftUs, ap2, initialVolume, deviceVolume, deviceMuted, sameHostDlnaPeer, groupKey } = args;
+    const { deviceId, socketPath, token, protocol, host, port, pk, et, anchorShiftUs, ap2, initialVolume, deviceVolume, deviceMuted, sameHostDlnaPeer, groupKey, timingCapability } = args;
     if (!deviceId || !socketPath || !token) {
       throw new Error("bridgePrepare: deviceId/socketPath/token 必填");
     }
@@ -296,6 +299,8 @@ export class AirplayChildController extends ChildRpcHost<AirplayChildToParent, A
         ap2,
         // D7:组 id —— 同组同 gen 共享锚点的键(必须透传,否则桥上 groupKey 恒 undefined)。
         groupKey,
+        // 2026-12-01:主进程持久化的 timing 能力判定(undefined = 首次连接,被动判定)。
+        timingCapability,
         dry: !host,
       });
     } catch (e) {

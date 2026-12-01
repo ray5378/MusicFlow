@@ -22,6 +22,8 @@ import type {
   AirplaySessionEndInfo,
 } from "./ipcProtocol.js";
 import { bridgeHealth } from "./bridgeHealth.js";
+import { TIMING_CAPABILITY_SETTING_PREFIX } from "./ipcProtocol.js";
+import { setSetting } from "../settings.js";
 import { playerIsolationEnabled } from "../playerHost/isolationFlag.js";
 
 const CHILD_ENTRY = resolveChildEntry(import.meta.url);
@@ -102,6 +104,24 @@ class AirplaySupervisor extends RendererHostSupervisor<
         }
         if (ev.t === "bridgeStats") {
           bridgeHealth.record(ev.deviceId, ev.inQueueMs, ev.backlogMs, ev.deviceLeadMs);
+          // 2026-12-01:timing 能力判定固化到 settings(仅变化时写一次)。
+          // 首次连接:子进程被动判定(零 timing 满 45s ⇒ none,不重建),这里落库;
+          // 此后 bridgePrepare 会读回并下发,避免每次重启/重连重复判定。
+          if (
+            ev.timingCapabilityDirty === true &&
+            (ev.timingCapability === "capable" || ev.timingCapability === "none")
+          ) {
+            try {
+              setSetting(TIMING_CAPABILITY_SETTING_PREFIX + ev.deviceId, ev.timingCapability);
+              log.info(
+                `[airplay] timing 能力已固化: device=${ev.deviceId} capability=${ev.timingCapability}`,
+              );
+            } catch (e) {
+              log.warn(
+                `[airplay] timing 能力固化失败 device=${ev.deviceId}: ${(e as Error)?.message ?? String(e)}`,
+              );
+            }
+          }
           // [S8 校准闭环]测量 → 判定 → 微调:有首包测量且已锚定才判。
           // anchorCalib 纯函数(>500ms 显著 + 测量实例绑定 + 10s 迟滞),执行走 control 的
           // bridgeNudgeDelayDevice(动态 import,避免 airplay 内部循环依赖)。
