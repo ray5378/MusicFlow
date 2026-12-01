@@ -98,6 +98,22 @@ ts,cpu_pct,mem_mib,main_rss_mb,child_rss_mb,ffmpeg_n,playing,stall
 
 `highs.csv`：`ts,main_cpu,child_cpu,ff_cpu,ff_n,cont_cpu` —— 与 monitor 同时刻对齐，看尖峰归属。
 
+### 3.4 设备侧 stall：ESP32 TCP 背压（2026-12-01 补）
+
+`sendspin-direct` 的 `sendStallCount` / `sendStallLastMs` 是**设备侧反压**的唯一直接证据
+（AirPlay 桥同义指标是 `recv-overflow`；两者都属「服务端发得太快/链路太慢」，不是没货）。
+
+| 现象 | 判读 | 处置 |
+|---|---|---|
+| `sendStallCount` 偶发 +1，`sendStallLastMs` 600–1200ms | 空口一次抖动，深水位可吸收 | 记录，不动作 |
+| 单次 `sendStallLastMs` ≥3000ms，`queueFrames` 同时堆到 >100 | 设备消费停了 3s+；若缓冲 <10s 会直接欠料 | 查 WiFi RSSI/信道/交换机；核对 `issuedAheadMs` 余量 |
+| `sendStallCount` 持续增长（>3 次/5h） | 链路不稳，不是应用问题 | 上 WiFi 侧监控（ping/重传/RSSI），同时保留深水位 |
+
+2026-12-01 5h 实测：3 次背压（20:22:55 4006ms、21:59:07 1200ms、22:44:34 600ms），
+`droppedFrames`/`lateDropped` 全程 0、`issuedAheadMs` 最低 25.3s ⇒ 30s 档完全吸收。
+切勿只看 `sendStallCount>0` 就判故障：它计数的是**背压次数**，不是丢帧次数。
+
+
 ## 4. 标准排查顺序（体感卡一下时）
 
 1. **对时间**：记下用户卡的时刻（到分钟即可）。
