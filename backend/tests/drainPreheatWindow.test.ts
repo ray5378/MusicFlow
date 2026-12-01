@@ -1,8 +1,9 @@
-// 回归守卫(2026-11-05):曲末预热窗口由 9s 上调到 30s。
+// 回归守卫(2026-11-05):曲末预热窗口由 9s 上调到 30s;2026-12-01 再上调到 40s
+// (P2:让「建下一首独立解码窗口」完整落在窗口内)。
 //
 // 事故:240 HIVI dur=262s 那首在 9s 窗口里零 `DrainPreheat` 行 —— 设备 5s 采样 + 约 10s
 // 缓冲让上报位置永远落后真实进度,末次采样距曲末常在 20s 以上,窗口整首都没进过,于是
-// 切歌之后才现算音源(该次空窗 33s)。本文件守卫「窗口是 30s」,防止凭手感再调回个位数。
+// 切歌之后才现算音源(该次空窗 33s)。本文件守卫「窗口是 40s」,防止凭手感再调小。
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import {
   DRAIN_PREHEAT_LEAD_MS,
@@ -40,13 +41,13 @@ describe("曲末预热窗口(2026-11-05 240 现场)", () => {
 
   afterEach(() => resetDrainPreheatForTest());
 
-  it("窗口 = 30s:距曲末 31s 不预热,29s 预热", async () => {
-    expect(DRAIN_PREHEAT_LEAD_MS).toBe(30_000);
+  it("窗口 = 40s:距曲末 41s 不预热,39s 预热", async () => {
+    expect(DRAIN_PREHEAT_LEAD_MS).toBe(40_000);
     const dur = 262_000;
-    preheatNextOnDrain("dev-a", queue2(), dur - 31_000, dur);
+    preheatNextOnDrain("dev-a", queue2(), dur - 41_000, dur);
     await flush();
     expect(calls).toEqual([]);
-    preheatNextOnDrain("dev-a", queue2(), dur - 29_000, dur);
+    preheatNextOnDrain("dev-a", queue2(), dur - 39_000, dur);
     await flush();
     expect(calls).toEqual(["next-bbbb"]);
   });

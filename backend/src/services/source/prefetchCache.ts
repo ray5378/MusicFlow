@@ -61,8 +61,10 @@ import { parseBuffer } from "music-metadata";
 import {
   bufferedInFlightBytes,
   fetchWholeSongBuffered,
+  onMemStreamEvicted,
   peekMemStream,
   registerMemStream,
+  releaseMemStream,
   STREAM_BUFFER_BUDGET_MB,
   STREAM_BUFFER_MAX_FILE_MB,
 } from "./bufferedFetch.js";
@@ -78,14 +80,25 @@ const MB = 1024 * 1024;
 // 媒体获取」页即存即生效，见 prefetchConfig.ts）。下面的常量只作默认值与文档，
 // 热路径读 getPrefetchSettings()（getSetting 5s 缓存，成本可忽略）。
 
-/** 向前预取几首。1 = 只预取下一首（用户痛点集中在「切到下一首卡」）。 */
-export const PREFETCH_LOOKAHEAD = 1;
+/** 向前预取几首。2 = 下一首 + 再下一首（2026-12-01 用户拍板写死）。 */
+export const PREFETCH_LOOKAHEAD = 2;
 /** 单次预取的**总取流时长硬顶**（ms）。放宽到 120s：后台跑，用户感知不到。 */
 export const PREFETCH_DEADLINE_MS = 120_000;
 /** 单次预取的停摆判据（ms）。天翼是「慢但不停」，10s 太激进 —— 它不是停摆，只是慢。 */
 export const PREFETCH_STALL_MS = 30_000;
-/** 预取并发上限。1 = 串行。 */
-export const PREFETCH_CONCURRENCY = 1;
+/** 预取并发上限。2 = 下一首与再下一首并行（2026-12-01 用户拍板写死）。 */
+export const PREFETCH_CONCURRENCY = 2;
+/**
+ * 单候选取流的**总时长硬顶**（ms）。候选链逐个试，单个候选不能吃掉全部预算 ——
+ * 首选源 15s 都拿不下来就立即换下一个候选（2026-12-01 用户拍板「单候选 15s 快速失败」）。
+ */
+export const PREFETCH_CANDIDATE_DEADLINE_MS = 15_000;
+/**
+ * 单候选的**停摆/首连判据**（ms）。2.5s 没有任何字节推进即判这个候选不可用，
+ * 立即换下一个候选（2026-12-01 用户拍板「单候选连接 2.5s」）。后台预取放宽的总时长
+ * 只服务于「慢但持续」的源；连不上就不要再占串行通道。
+ */
+export const PREFETCH_CANDIDATE_STALL_MS = 2_500;
 /** 预算闸门系数：在途 + 预估超过 `全局预算 × 本系数` 就放弃本次预取。 */
 export const PREFETCH_BUDGET_RATIO = 0.5;
 /** 无 size 信息（web 行常为 0）时的预估字节数 —— 取 240 曲库 `w:` 行实测均值 29.3MB。 */
@@ -336,8 +349,37 @@ const inflight = new Map<string, Promise<void>>();
  *  与 inflight（按队列行 id）分开记：播放路径 bufferNetworkSource 拿到的是
  *  **解析后** id（resolvePreferredSong 之后），两边才能对上。 */
 const inflightByResolved = new Map<string, Promise<void>>();
-/** 并发闸门后的等待队列（FIFO）。 */
-const queued: string[] = [];
+/** 并发闸门后的等待队列：**按播放器分桶**（2026-12-01 用户拍板）。
+ *
+ *  历史问题：原先只有一条全局 FIFO，全屋组（投屏泵）、Web 客户端、独立播放器同时
+ *  在播时，后到者的「下一首」会被先进者的「再下一首」挤到后面 —— 每个在播播放器
+ *  都应该有自己的一份预取，而不是抢同一口锅。
+ *
+ *  设计：want / queued 按 bucketId（= 裸 playerId）分开存；drain 在**有活的桶之间
+ *  轮转**（每轮每桶只取一首），于是并发=2 时两个在播播放器的 depth0 都排得上。
+ *  全局仍然只有一份 `running`（≤ 并发上限）与一份 `inflight`/`bySong`
+ *  （同一首歌被多个桶需要时只下一份，落地后大家共享命中）。 */
+interface PrefetchBucket {
+  id: string;
+  /** 最近一次算出的「前方 N 首」（按优先序）。不在其中的排队项会被清掉。 */
+  want: string[];
+  /** 该桶的待下载队列（优先序 = want 序）。 */
+  queued: string[];
+  /** 该桶**请求过**的全部歌曲（含窗口外的即时预取，如起播前 precheck）。
+   *  播放结束时按它回收内存：只删「没有其它桶还需要」的条目，共享不误删。 */
+  owned: Set<string>;
+  lastActiveAt: number;
+}
+
+const buckets = new Map<string, PrefetchBucket>();
+/** 没有播放器上下文（测试 / 未带 bucketId 的旧调用）的默认桶。 */
+const DEFAULT_PREFETCH_BUCKET = "default";
+/** 桶空闲回收：该播放器 10 分钟没有任何队列变动/起播触发，整桶丢掉（防止 Map 无界增长）。 */
+const PREFETCH_BUCKET_TTL_MS = 10 * 60_000;
+/** 轮转游标：上次被服务过的桶，下一轮从它后面开始（保证各桶机会均等）。 */
+let lastServedBucket: string | null = null;
+/** 播放结束（桶被释放）时仍在下载的歌：落地即回收，不让「没有播放器等它」的字节驻留到 TTL。 */
+const pendingRelease = new Set<string>();
 let running = 0;
 
 /** `loopbackBase` 的引用。由出流模块在加载时 bind，或首次预取时惰性取。 */
@@ -362,22 +404,34 @@ async function ensureLoopbackBase(): Promise<void> {
 
 /** 该 songId 是否有**仍存活**的预取条目；返回 membuf token，没有 → null。
  *  不写 `lastReadAt`（不把预取条目标记成「已消费」，否则会被 120s 空闲回收提前清掉）。 */
+/** 该 songId 是否有**仍存活**的预取条目；返回 membuf token，没有 → null。
+ *  不写 `lastReadAt`（不把预取条目标记成「已消费」，否则会被 120s 空闲回收提前清掉）。
+ *
+ *  ★ 2026-12-01：先查直接 key，再查别名（队列行 id → 解析后 id）。
+ *  出流侧/泵拿到的 `sid` 可能是**队列行 id**，而字节索引登记在**解析后 id** 上
+ *  （见 bySong 注释）；只查直连 key 会让「预取明明在内存」被判 miss ⇒ 回源空窗。 */
 export function prefetchToken(songId: string): string | null {
   if (!songId) return null;
+  const direct = liveEntryFor(songId);
+  if (direct) return direct.token;
+  const resolved = alias.get(songId);
+  if (resolved && resolved !== songId) {
+    const viaAlias = liveEntryFor(resolved);
+    if (viaAlias) return viaAlias.token;
+  }
+  return null;
+}
+
+/** 取一条**仍存活**的索引条目：TTL 内 + memstream 还在。失效即删除索引与别名。 */
+function liveEntryFor(songId: string): PrefetchEntry | null {
   const e = bySong.get(songId);
   if (!e) return null;
-  if (Date.now() - e.at > prefetchEntryTtlMs()) {
+  if (Date.now() - e.at > prefetchEntryTtlMs() || !peekMemStream(e.token)) {
     bySong.delete(songId);
     dropAliasesFor(songId);
     return null;
   }
-  // 条目可能已被 sweepMemStreams 回收（TTL / 总字节上限）→ 索引同步失效。
-  if (!peekMemStream(e.token)) {
-    bySong.delete(songId);
-    dropAliasesFor(songId);
-    return null;
-  }
-  return e.token;
+  return e;
 }
 
 /** 出流侧唯一入口：命中则返回 membuf 回环 URL，未命中返回 null。 */
@@ -394,11 +448,27 @@ export function prefetchHit(songId: string): string | null {
  *  之所以要句柄而不是每次 await import:闸门 0 必须在**同步**入口就能拦下排队的请求。 */
 let playabilityReader: ((songId: string) => string) | null = null;
 
-/** 该队列行 id 的「解析后 id」是否已有存活条目（= 去重命中）。 */
+/** 该队列行 id 的「解析后 id」是否已有**存活**条目（= 去重命中）。
+ *  ★ 2026-12-01：不再只看 `bySong.has` —— 条目可能已被 sweep 回收而索引未清，
+ *  那样闸门 1 会把一次真需要的预取静默吞掉（240 实测 1.8s 空窗的根因）。 */
 function aliasLive(queueId: string): boolean {
   const resolved = alias.get(queueId);
-  return !!resolved && bySong.has(resolved);
+  return !!resolved && liveEntryFor(resolved) !== null;
 }
+
+/** membuf 回收通知（sweep / 驱逐 / TTL / 播放结束主动释放）→ 立即删索引与别名，
+ *  并把该曲从所有桶的归属集合里摘掉，不留悬空「活条目」。 */
+onMemStreamEvicted((token: string, songId?: string) => {
+  for (const [key, entry] of bySong) {
+    if (entry.token !== token) continue;
+    bySong.delete(key);
+    dropAliasesFor(key);
+  }
+  if (songId) {
+    pendingRelease.delete(songId);
+    for (const b of buckets.values()) b.owned.delete(songId);
+  }
+});
 
 /** 清掉所有指向该解析后 id 的别名，避免条目死后留下悬空别名。 */
 function dropAliasesFor(resolvedId: string): void {
@@ -407,27 +477,138 @@ function dropAliasesFor(resolvedId: string): void {
   }
 }
 
+/** 预取请求的落地形态（只用于排程计数与可观测日志，调用方多数忽略）。
+ *  - started  : 当场启动（占用并发槽）
+ *  - queued   : 并发已满，进 FIFO 等待
+ *  - cached   : 该曲已有存活预取条目（不用再下）
+ *  - inflight : 该曲正在下载
+ *  - skip     : 闸门拦下（空 id / 已判死）
+ *  ★ 2026-12-01：`taken++` 只对「真的进了预取管线」（started/queued）与「已经就绪」
+ *  （cached/inflight）计数；闸门 1 静默 return 不再吃掉 lookahead 名额。 */
+export type PrefetchRequestResult = "started" | "queued" | "cached" | "inflight" | "skip";
+
 /**
  * 预取一首（幂等）。fire-and-forget 用；返回的 promise 仅供测试等待。
  * 命中任一闸门 → 立即 resolve，不产生任何副作用。
  * **入参是队列行 id**；索引实际登记在 `resolvePreferredSong` 之后的 id 上（见 doPrefetch）。
  */
-export function prefetchSong(songId: string): Promise<void> {
-  if (!songId) return Promise.resolve();
+export function prefetchSong(songId: string, bucketId: string = DEFAULT_PREFETCH_BUCKET): Promise<void> {
+  const st = requestPrefetch(songId, bucketId);
+  if (st === "started" || st === "inflight") return inflight.get(songId) ?? Promise.resolve();
+  return Promise.resolve();
+}
+
+/** 取（或建）一个播放器预取桶。 */
+function ensureBucket(bucketId: string): PrefetchBucket {
+  const id = bucketId || DEFAULT_PREFETCH_BUCKET;
+  let b = buckets.get(id);
+  if (!b) {
+    b = { id, want: [], queued: [], owned: new Set(), lastActiveAt: Date.now() };
+    buckets.set(id, b);
+  }
+  return b;
+}
+
+/** 回收长期没有活动的桶（含其名下的预取内存）。 */
+function sweepBuckets(now = Date.now()): void {
+  for (const [id, b] of buckets) {
+    if (now - b.lastActiveAt > PREFETCH_BUCKET_TTL_MS) {
+      buckets.delete(id);
+      if (lastServedBucket === id) lastServedBucket = null;
+      releaseBucketOwned(b);
+    }
+  }
+}
+
+/** 某首歌是否仍被**其它**存活桶需要（共享内容不误删）。按解析后 id 比对，覆盖换源别名。 */
+function ownedByOtherBucket(songId: string): boolean {
+  const resolved = alias.get(songId) ?? songId;
+  for (const other of buckets.values()) {
+    for (const o of other.owned) {
+      if (o === songId) return true;
+      if ((alias.get(o) ?? o) === resolved) return true;
+    }
+  }
+  return false;
+}
+
+/** 从索引里摘掉一首预取的歌并立即释放它的内存条目。返回释放字节数。 */
+function dropPrefetchedSong(songId: string): number {
+  const resolved = alias.get(songId) ?? songId;
+  let freed = 0;
+  for (const key of new Set([songId, resolved])) {
+    const e = bySong.get(key);
+    if (!e) continue;
+    freed += releaseMemStream(e.token);
+    bySong.delete(key);
+    dropAliasesFor(key);
+  }
+  alias.delete(songId);
+  return freed;
+}
+
+/** 释放一个桶名下的预取内存：在途的先挂 pending，落地即回收。 */
+function releaseBucketOwned(b: PrefetchBucket): { songs: number; bytes: number } {
+  let songs = 0;
+  let bytes = 0;
+  for (const songId of b.owned) {
+    if (ownedByOtherBucket(songId)) continue;
+    if (inflight.has(songId) || inflightByResolved.has(songId)) {
+      pendingRelease.add(songId);
+      continue;
+    }
+    const freed = dropPrefetchedSong(songId);
+    if (freed > 0) {
+      songs++;
+      bytes += freed;
+    }
+  }
+  if (songs > 0) {
+    log.info(`[prefetch] bucket=${b.id} 播放结束回收 ${songs} 首/${Math.round(bytes / MB)}MB`);
+  }
+  return { songs, bytes };
+}
+
+/** 播放结束（停止/清空/下线/换队）时彻底回收该播放器桶：
+ *  立即删桶 + 删它名下**没有其它桶还需要**的预取内存与索引；在途的落地即回收。
+ *  返回实际释放的歌曲数与字节数（供测试与日志核对）。 */
+export function releasePrefetchBucket(bucketId: string): { songs: number; bytes: number } {
+  const id = bucketId || DEFAULT_PREFETCH_BUCKET;
+  const b = buckets.get(id);
+  if (!b) return { songs: 0, bytes: 0 };
+  buckets.delete(id);
+  if (lastServedBucket === id) lastServedBucket = null;
+  return releaseBucketOwned(b);
+}
+
+/** 同步登记入口（P1-3）：返回本次请求的落地形态，供排程侧按「真启动」计数。
+ *  `bucketId` = 播放器预取桶（裸 playerId）；缺省落 default 桶。 */
+function requestPrefetch(songId: string, bucketId: string = DEFAULT_PREFETCH_BUCKET): PrefetchRequestResult {
+  if (!songId) return "skip";
   // 闸门 0(2026-10-28):已判死 ⇒ 一个字节都不下。此前只有「已缓存 / 在途 / 并发上限」
   // 三道闸门,一首试听片段每次轮到都重新下一遍(240 实测同一首 972KB / 6h 内 5 次)。
-  if (playabilityReader?.(songId) === "unplayable") return Promise.resolve();
-  if (aliasLive(songId)) return Promise.resolve(); // 闸门 1（已缓存）
-  const pending = inflight.get(songId);
-  if (pending) return pending; // 闸门 1（在途）
-  if (running >= prefetchConcurrency()) {
-    // 闸门 2：串行排队（不并发）。
-    if (!queued.includes(songId)) queued.push(songId);
-    return Promise.resolve();
+  if (playabilityReader?.(songId) === "unplayable") return "skip";
+  const b = ensureBucket(bucketId);
+  b.lastActiveAt = Date.now();
+  // 归属登记：播放结束时按 owned 回收内存；共享曲（多桶都要）不会被单桶释放误删。
+  b.owned.add(songId);
+  if (aliasLive(songId)) return "cached"; // 闸门 1（已缓存）
+  if (inflight.has(songId)) return "inflight"; // 闸门 1（在途）
+  // 同一首歌在同一桶里只排一次（多桶之间允许各排一份，inflight 全局去重兜底）。
+  if (!b.queued.includes(songId)) b.queued.push(songId);
+  drain();
+  return inflight.has(songId) ? "started" : "queued";
+}
+
+/** 占用一个并发槽并启动（`inflight` 登记在这里，保证后续请求能看到「在途」）。
+ *  启动即从所有桶的排队里摘掉该曲 —— 避免多个桶的重复排队在落地后又被扫到。 */
+function startOne(songId: string, bucketId: string = DEFAULT_PREFETCH_BUCKET): void {
+  for (const b of buckets.values()) {
+    const i = b.queued.indexOf(songId);
+    if (i >= 0) b.queued.splice(i, 1);
   }
-  const p = runOne(songId);
+  const p = runOne(songId, bucketId);
   inflight.set(songId, p);
-  return p;
 }
 
 /**
@@ -435,7 +616,11 @@ export function prefetchSong(songId: string): Promise<void> {
  * **「下一首是谁」一律由 `peekUpcomingPositions` 算**（四种 playMode 全覆盖、只读不改状态）。
  * `n` 省略时取运行时配置（settings `lookahead`，前端「媒体获取」页可调）。
  */
-export function prefetchUpcoming(peek: QueuePeekSource | undefined, n?: number): void {
+export function prefetchUpcoming(
+  peek: QueuePeekSource | undefined,
+  n?: number,
+  bucketId: string = DEFAULT_PREFETCH_BUCKET,
+): void {
   if (!peek) return;
   const count = n ?? prefetchLookahead();
   if (count <= 0) return;
@@ -449,42 +634,89 @@ export function prefetchUpcoming(peek: QueuePeekSource | undefined, n?: number):
     // 反而排不上。多看几个位置，凑够 count 个「非判死」即停。
     // 注：闸门 0（prefetchSong 内部）仍保留 —— 这里只是不把它算进额度。
     const { positions } = peekUpcomingPositions(peek, Math.max(count, count * 4));
+    const want: string[] = [];
     let taken = 0;
     for (const p of positions) {
       if (taken >= count) break;
       const songId = peek.items?.[p]?.songId;
       if (!songId) continue;
-      if (playabilityReader?.(songId) === "unplayable") continue;
-      void prefetchSong(songId);
+      if (playabilityReader?.(songId) === "unplayable") {
+        log.info(`[prefetch] bucket=${bucketId} 落点 pos=${p} song=${songId} 跳过：已判死(unplayable)`);
+        continue;
+      }
+      const st = requestPrefetch(songId, bucketId);
+      // P1-7 三态日志：完成/失败/跳过原因都由后续 doPrefetch/attempt 记；这里记**排程**三态。
+      log.info(
+        `[prefetch] bucket=${bucketId} 落点 pos=${p} song=${songId} 排程=${st}` +
+          (st === "skip" ? "（闸门拦下，不占 lookahead 名额）" : ""),
+      );
+      // ★ 2026-12-01（P1-3）：只有真进了管线的请求才占用「向前 N 首」的额度。
+      // 此前无条件 taken++ ⇒ 一次 aliasLive 假命中就把额度吃掉，真正下一首永远排不上。
+      if (st === "skip") continue;
+      want.push(songId);
       taken++;
     }
+    // 本桶的最新窗口：清掉已经不在「前方 N 首」里的排队项（换歌/改模式后旧项作废）。
+    const b = ensureBucket(bucketId);
+    b.want = want;
+    b.lastActiveAt = Date.now();
+    b.queued = b.queued.filter((id) => want.includes(id));
   } catch (e: any) {
     // 预取绝不能影响调用方（localSetIndex / 切歌推进）。
     log.debug(`预取排程异常（已忽略）: ${String(e?.message || e).slice(0, 120)}`);
   }
 }
 
-async function runOne(songId: string): Promise<void> {
+async function runOne(songId: string, bucketId: string = DEFAULT_PREFETCH_BUCKET): Promise<void> {
   running++;
   try {
-    await doPrefetch(songId);
+    await doPrefetch(songId, bucketId);
   } catch (e: any) {
     log.debug(`[prefetch] ${songId} 异常（已忽略）: ${String(e?.message || e).slice(0, 160)}`);
   } finally {
     running--;
     inflight.delete(songId);
+    // 失败/跳过路径清掉「等待回收」标记，避免集合长期驻留（成功路径已自行消费）。
+    pendingRelease.delete(songId);
     drain();
   }
 }
 
+/**
+ * 并发闸门放行：在**有活的桶之间轮转**取下一首。
+ *
+ * 每轮每桶只取一首（该桶队列头 = 该播放器最靠前的那首），并发=2 时两个在播播放器
+ * 的 depth0 都能排上；单播放器独占时仍按自己的优先序逐首消费（行为与旧 FIFO 一致）。
+ * 全局 `running ≤ 并发上限`、同曲 `inflight` 全局去重的约束不变。
+ */
 function drain(): void {
-  while (running < prefetchConcurrency() && queued.length > 0) {
-    const next = queued.shift();
+  sweepBuckets();
+  while (running < prefetchConcurrency()) {
+    const next = pickFromBuckets();
     if (!next) break;
-    if (aliasLive(next) || inflight.has(next)) continue;
-    const p = runOne(next);
-    inflight.set(next, p);
+    if (aliasLive(next.songId) || inflight.has(next.songId)) continue;
+    lastServedBucket = next.bucketId;
+    startOne(next.songId, next.bucketId);
   }
+}
+
+/** 轮转取一个待下载项：从上次服务过的桶之后开始，跳过已缓存/在途的项。 */
+function pickFromBuckets(): { songId: string; bucketId: string } | null {
+  const ids = [...buckets.keys()];
+  if (ids.length === 0) return null;
+  const startAt = lastServedBucket ? ids.indexOf(lastServedBucket) : -1;
+  for (let i = 1; i <= ids.length; i++) {
+    const bucketId = ids[(startAt + i + ids.length) % ids.length];
+    const b = buckets.get(bucketId);
+    if (!b) continue;
+    while (b.queued.length > 0) {
+      const songId = b.queued.shift()!;
+      if (aliasLive(songId) || inflight.has(songId)) continue;
+      b.lastActiveAt = Date.now();
+      return { songId, bucketId };
+    }
+  }
+  return null;
 }
 
 /**
@@ -520,7 +752,7 @@ async function warmLocalResolve(resolvedId: string, queueId: string): Promise<vo
   }
 }
 
-async function doPrefetch(songId: string): Promise<void> {
+async function doPrefetch(songId: string, bucketId: string = DEFAULT_PREFETCH_BUCKET): Promise<void> {
   if (aliasLive(songId)) return; // 闸门 1（排队期间可能已被填上）
   const row = db.select().from(songs).where(eq(songs.id, songId)).get() as any;
   if (!row) return;
@@ -622,8 +854,10 @@ async function doPrefetch(songId: string): Promise<void> {
     const r = await fetchWholeSongBuffered(net.url, net.headers, {
       signal: ctrl.signal,
       retries: 0,
-      deadlineMs: prefetchDeadlineMs(),
-      stallMs: prefetchStallMs(),
+      // P1-5（2026-12-01）：单候选 15s 硬顶 + 2.5s 停摆判据 —— 连不上/不动就立刻
+      // 换下一个候选，不再用「整曲 120s / 停摆 30s」的全局档把一个死源耗到底。
+      deadlineMs: PREFETCH_CANDIDATE_DEADLINE_MS,
+      stallMs: PREFETCH_CANDIDATE_STALL_MS,
     });
     if (!r.ok) {
       // 静默：kind 不写任何可播性缓存（那是 PreProbe 的地盘）。
@@ -680,6 +914,17 @@ async function doPrefetch(songId: string): Promise<void> {
       log.info(`[prefetch] ${songId} 换源成功：首选 ${resolvedId} 不可用，改用组内候选 ${cand.id}`);
     }
     alias.set(songId, resolvedId);
+    // 播放结束竞态（2026-12-01）：下载途中桶已被释放 ⇒ 落地即回收，
+    // 不让「已经没有播放器等它」的字节驻留到 TTL（除非别的桶还需要它）。
+    if (pendingRelease.has(songId) || pendingRelease.has(resolvedId)) {
+      pendingRelease.delete(songId);
+      pendingRelease.delete(resolvedId);
+      if (!ownedByOtherBucket(songId) && !ownedByOtherBucket(resolvedId)) {
+        dropPrefetchedSong(songId);
+        log.info(`[prefetch] bucket=${bucketId} ${songId} 下载途中桶已释放 ⇒ 落地即回收`);
+        return "ok";
+      }
+    }
     // ★ 2026-10-21：整曲字节已完整拿到 = 这首歌**确实可播**的硬证据 —— 主动失效
     //   此前写下的负缓存。只清**这份内容实际来自的行**(cand) 与**队列行**
     //   (judgePlayable 的判跳键)；不要清 resolvedId —— 它可能是刚被判死的兄弟源，
@@ -687,7 +932,7 @@ async function doPrefetch(songId: string): Promise<void> {
     const { evictStreamFallbackCache } = await import("./online/streamFallback.js");
     evictStreamFallbackCache(cand.id);
     if (songId !== cand.id) evictStreamFallbackCache(songId);
-    log.info(`[prefetch] ${songId} → ${resolvedId} 预取完成 ${r.bytes}B/${Math.round(r.ms)}ms → 切过去即零上游`);
+    log.info(`[prefetch] bucket=${bucketId} ${songId} → ${resolvedId} 预取完成 ${r.bytes}B/${Math.round(r.ms)}ms → 切过去即零上游`);
     return "ok";
   };
   try {
@@ -720,7 +965,14 @@ async function doPrefetch(songId: string): Promise<void> {
     if (deadIds.size > 0 && deadIds.size === evaluatedIds.size && evaluatedIds.size === candidates.length && songId !== resolvedId) {
       sf?.markUnplayable(songId);
       log.info(`[prefetch] ${songId} 全部 ${candidates.length} 个候选源均判死 ⇒ 记队列行负缓存（跳下一首）`);
+      return;
     }
+    // P1-7 三态日志的「失败」态：到这儿说明没有任何候选登记成功（每个候选的失败原因
+    // 已由 attempt 内的 debug/info 逐条记录，这里补一条可 grep 的汇总）。
+    log.info(
+      `[prefetch] bucket=${bucketId} ${songId} 预取失败：${candidates.length} 个候选均未落地` +
+        `（判死 ${deadIds.size} / 已评估 ${evaluatedIds.size}）`,
+    );
   } finally {
     clearTimeout(guard);
     inflightByResolved.delete(resolvedId);
@@ -785,13 +1037,22 @@ export function resetPrefetchForTest(): void {
   alias.clear();
   inflight.clear();
   inflightByResolved.clear();
-  queued.length = 0;
+  buckets.clear();
+  lastServedBucket = null;
+  pendingRelease.clear();
   running = 0;
 }
 
-/** 观测用：当前索引条目数 / 在途数 / 排队数。 */
+/** 观测用：当前索引条目数 / 在途数 / 排队数（各桶合计）。 */
 export function prefetchStats(): { cached: number; inflight: number; queued: number; running: number } {
-  return { cached: bySong.size, inflight: inflight.size, queued: queued.length, running };
+  let queued = 0;
+  for (const b of buckets.values()) queued += b.queued.length;
+  return { cached: bySong.size, inflight: inflight.size, queued, running };
+}
+
+/** 观测用：分桶快照（id / want / queued）。用于断言「每个播放器各一份预取」。 */
+export function prefetchBucketsForTest(): Array<{ id: string; want: string[]; queued: string[] }> {
+  return [...buckets.values()].map((b) => ({ id: b.id, want: [...b.want], queued: [...b.queued] }));
 }
 
 /** 观测用：别名表（队列行 id → 解析后 id）快照。用于断言「条目回收后别名不悬空」。 */

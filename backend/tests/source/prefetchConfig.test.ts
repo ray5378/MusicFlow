@@ -42,8 +42,8 @@ afterEach(() => {
 describe("prefetchConfig 读优先级与钳制", () => {
   it("① 无记录:全部回落模块默认(默认值即文档值)", () => {
     const s = getPrefetchSettings();
-    expect(s.lookahead).toBe(1);
-    expect(s.concurrency).toBe(1);
+    expect(s.lookahead).toBe(2);
+    expect(s.concurrency).toBe(2);
     expect(s.budgetRatio).toBe(0.5);
     expect(s.deadlineSec).toBe(120);
     expect(s.stallSec).toBe(30);
@@ -118,7 +118,7 @@ describe("prefetchConfig 读优先级与钳制", () => {
       .prepare("INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES (?,?,?)")
       .run(PREFETCH_SETTINGS_KEY, "{not-json", new Date().toISOString());
     _resetSettingsCacheForTest();
-    expect(getPrefetchSettings().lookahead).toBe(1); // 回落默认
+    expect(getPrefetchSettings().lookahead).toBe(2); // 回落默认(2026-12-01 起默认 2)
   });
 
   it("⑦ 非数值字段被忽略(不写进 next,不污染别的字段)", () => {
@@ -131,7 +131,7 @@ describe("prefetchConfig 读优先级与钳制", () => {
     process.env.PREFETCH_INTEGRITY_DELTA_SEC = "25";
     setPrefetchSettings({ lookahead: 4, integrityDeltaSec: 40 });
     const s = resetPrefetchSettings();
-    expect(s.lookahead).toBe(1);
+    expect(s.lookahead).toBe(2);
     expect(s.integrityDeltaSec).toBe(25); // env 兜底回来了
   });
 

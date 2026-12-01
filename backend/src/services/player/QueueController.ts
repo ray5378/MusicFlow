@@ -15,7 +15,7 @@ import { resolveRendererDetailed, rendererResolveThrow } from "./bindings.js";
 import { PROTOCOL_AIRPLAY, PROTOCOL_DLNA, PROTOCOL_SENDSPIN } from "./protocols.js";
 import { getCachedPlayability } from "../source/online/streamFallback.js";
 import { getPreProbeScheduler } from "./preProbeScheduler.js";
-import { prefetchSong, prefetchUpcoming } from "../source/prefetchCache.js";
+import { prefetchSong, prefetchUpcoming, releasePrefetchBucket } from "../source/prefetchCache.js";
 import { preheatNextOnDrain, resetDrainPreheat } from "./drainPreheat.js";
 import { getPrefetchSettings } from "../source/prefetchConfig.js";
 import { createGroupProtocolPlayer, getGroupStatus, hasOnlineMember, noteGroupSourcePending } from "../group/protocolPlayer.js";
@@ -356,7 +356,8 @@ export class QueueController extends EventEmitter {
     // (240 现场:实际播 9b7c115f,预取却灌 efb30357)。这里与预探测共用同一个重建
     // 入口，语义不变（重建后 shuffleLen = items.length，同一次增删只重建一次）。
     if (q) this.ensureShuffleForLookahead(q);
-    prefetchUpcoming(q);
+    // 按播放器分桶（2026-12-01）：每个在播队列各一份预取，互不抢队头。
+    prefetchUpcoming(q, undefined, playerId);
   }
 
   /**
@@ -1712,7 +1713,7 @@ export class QueueController extends EventEmitter {
       log.debug(`[QueueController][judge] ${item.songId}: 命中预热结论(${warm.verdict})`);
       return warm.verdict;
     }
-    const r = await this.decidePlayable(item);
+    const r = await this.decidePlayable(item, deviceId);
     if (r.verdict === "play" && r.rowId && deviceId) {
       this.resolvedRowHints.set(deviceId, { songId: item.songId, rowId: r.rowId, at: Date.now() });
     }
@@ -1721,7 +1722,7 @@ export class QueueController extends EventEmitter {
 
   /** 可播性裁决的唯一实现(判官与预热共用,口径只此一份)。返回判官结论 +
    *  裁决出的可播行(供调用方写成 resolvedRowHints)。 */
-  private async decidePlayable(item: QueueItem): Promise<{ verdict: "skip" | "play"; rowId?: string }> {
+  private async decidePlayable(item: QueueItem, deviceId?: string): Promise<{ verdict: "skip" | "play"; rowId?: string }> {
     // 1) 缓存判定(预探测的成果)→ 零成本。热路径上多数歌在这里就返回了。
     //    正缓存(1 小时 TTL)不盲信:扫描时活、播时死是常态(直链下架),在线直链
     //    做一次短超时复核 —— 与预探测扫描共用 recheckOnlineDirect(同一把尺子)。
@@ -1762,7 +1763,7 @@ export class QueueController extends EventEmitter {
     // 事故:预取 lookahead=1 只覆盖「下一首」,而 auto-advance 连跳两首死歌后落到的那首
     // **首次不在预取窗口** ⇒ 负缓存 unknown ⇒ 直接播 ⇒ 用户听到 60s 试听片段;要等
     // 18:29:06 主进程自己的预取跑完才判死。这一闸补的就是「落点歌首次起播前先判一次」。
-    if ((await this.precheckIntegrity(item.songId, songRow)) === "skip") {
+    if ((await this.precheckIntegrity(item.songId, songRow, deviceId)) === "skip") {
       log.info(`[QueueController][judge] ${item.songId}: 起播前完整性预检判死,跳过`);
       return { verdict: "skip" };
     }
@@ -1790,7 +1791,7 @@ export class QueueController extends EventEmitter {
    *  `withTimeout(...,10_000,...)`;超时 / 预取异常 / 仍判定不出 ⇒ 一律返回 "play"。
    *  2026-10-21 240 事故就是 playCurrent 被一次 await 永久占用(HiVi 卡在《亲爱的你啊》),
    *  所以这里复用 withTimeout:超时必然继续,且不新增任何无兜底的 await。 */
-  private async precheckIntegrity(songId: string, songRow: any): Promise<"skip" | "play"> {
+  private async precheckIntegrity(songId: string, songRow: any, bucketId?: string): Promise<"skip" | "play"> {
     try {
       const cfg = getPrefetchSettings();
       const waitMs = Math.max(0, Math.min(9000, Number(cfg.precheckWaitMs) || 0));
@@ -1806,7 +1807,7 @@ export class QueueController extends EventEmitter {
       const isNet = songRow?.type === "web" || String(songRow?.path || "").startsWith("web:");
       if (!isNet) return "play";
       // 复用预取自己的 single-flight(同一首不会起第二份下载),只等它落地。
-      await withTimeout(prefetchSong(songId), waitMs, `precheck ${songId}`, () => undefined);
+      await withTimeout(prefetchSong(songId, bucketId), waitMs, `precheck ${songId}`, () => undefined);
       return getCachedPlayability(songId) === "unplayable" ? "skip" : "play";
     } catch {
       return "play"; // 预检绝不阻断起播
@@ -2029,7 +2030,7 @@ export class QueueController extends EventEmitter {
       // 跳曲后补预取:预取链通常还指着刚被判死的曲目,被跳到的新当前曲没有暖缓存,
       // 现场取源会把换歌空窗拉到十几秒(2026-11-04 240 实测 16.8s → 桥断音 5.8s)。
       // fire-and-forget,不阻塞起播;失败由预取模块记负缓存。
-      void prefetchSong(item.songId).catch(() => { /* 预取失败不挡起播 */ });
+      void prefetchSong(item.songId, deviceId).catch(() => { /* 预取失败不挡起播 */ });
       this.schedulePrefetch(deviceId);
     }
 
@@ -2867,6 +2868,9 @@ export class QueueController extends EventEmitter {
    *  resetTracker 清掉 prev 状态,避免冻结前后的残留迁移在下次播放时再触发 advance。 */
   stopPlayback(playerId: string): void {
     playerId = stripPlayerPrefix(playerId);
+    // 播放结束（用户停止 / 流转源端停止 / 冲突组被停）：立即回收该播放器的预取桶与内存，
+    // 不等 10 分钟桶 TTL / membuf 10 分钟 TTL（2026-12-01 用户要求）。
+    try { releasePrefetchBucket(playerId); } catch { /* 回收失败不影响停止 */ }
     this.clearDisplayHold(playerId);
     this.flowOwned.delete(playerId); // 用户停止 → 会话由出流侧 abort
     this.queueClock.delete(playerId); // 用户停止 → 时钟基准失效(恢复时按 lastPos 重锚)

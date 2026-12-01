@@ -209,7 +209,7 @@ export const BRIDGE_PACE_BUMP_COOLDOWN_MS = 60_000;
 export type PumpSource = (
   songId: string,
   startMs?: number,
-  opts?: { preferRowId?: string; dspFilters?: string[]; speed?: number },
+  opts?: { preferRowId?: string; dspFilters?: string[]; speed?: number; prefetchUrl?: string; prewarm?: boolean },
 ) => Promise<GroupAudio>;
 
 let injectedSource: PumpSource | null = null;
@@ -311,13 +311,52 @@ export function maxSilentDegradeUs(): number {
 async function defaultSource(
   songId: string,
   startMs = 0,
-  opts?: { preferRowId?: string; dspFilters?: string[]; speed?: number },
+  opts?: { preferRowId?: string; dspFilters?: string[]; speed?: number; prefetchUrl?: string; prewarm?: boolean },
 ): Promise<GroupAudio> {
+  // ★ P0（2026-12-01 用户拍板）：**预取命中优先**。泵跑在 fork 子进程里，读不到主进程
+  //   的 prefetchCache 索引；过去总是先 resolvePlayableRow（240 实测 local-probe 8.8s）
+  //   再去回环取字节，切歌空窗被拖到 14s。主进程在发 playMedia 时已经把
+  //   `prefetchHit(songId)` 的结果随 RPC 传下来（见 protocolPlayer），命中即
+  //   「整曲字节已在主进程内存」—— 直接用 membuf 回环地址建解码窗口，跳过解析/优选。
+  if (opts?.prefetchUrl) {
+    const durSec = await readSongDurationSec(songId);
+    log.info(
+      `[pump][${opts.prewarm ? "prewarm-source" : "switch-prefetch-hit"}] song=${songId} startMs=${startMs} → 内存回环起播（跳过 resolve）`,
+    );
+    return {
+      ...(await streamingSource(
+        { id: songId, duration: durSec },
+        startMs,
+        opts?.dspFilters,
+        songId,
+        opts?.speed,
+        opts.prefetchUrl,
+      )),
+      sourceRowId: songId,
+    };
+  }
   const { resolvePlayableRow } = await import("../source/resolveAudio.js");
   const r = await resolvePlayableRow(songId, { preferRowId: opts?.preferRowId });
   if (!r.row) throw new Error(`no playable stream for ${songId} (${r.reason})`);
   const sourceRowId = r.row.id;
+  if (startMs === 0 && !opts?.prewarm) log.info(`[pump][switch-prefetch-miss] song=${songId} resolve=${r.reason} → 正常回源起播`);
   return { ...(await streamingSource(r.row as any, startMs, opts?.dspFilters, songId, opts?.speed)), sourceRowId };
+}
+
+/** 读曲目时长（秒）。仅预取命中路径需要（不走 resolve ⇒ 拿不到 media_sources 行）；
+ *  失败按 0 处理（未知时长 → 走滑动窗口，行为安全）。 */
+async function readSongDurationSec(songId: string): Promise<number> {
+  try {
+    const [{ db }, { songs }, { eq }] = await Promise.all([
+      import("../../db/index.js"),
+      import("../../db/schema.js"),
+      import("drizzle-orm"),
+    ]);
+    const row: any = db.select().from(songs).where(eq(songs.id, songId)).get();
+    return typeof row?.duration === "number" && row.duration > 0 ? row.duration : 0;
+  } catch {
+    return 0;
+  }
 }
 
 /** 流式音源:行 → ffmpeg 直读输入 → 滑动窗口。首帧只等 2 秒预缓冲,
@@ -345,13 +384,16 @@ async function streamingSource(
   songId?: string,
   /** 倍速(2026-11-14):进 decode af 的 atempo;窗口/os 游标因此是**输出流时间轴**。 */
   speed: number = 1,
+  /** 预取命中时的现成回环地址（`/rest/membuf/:token`）。给了就**跳过** resolveRowInput /
+   *  resolveFfmpegInput —— 字节已在主进程内存，不需要也不应该再碰上游（P0 2026-12-01）。 */
+  prefetchedUrl?: string,
 ): Promise<GroupAudio> {
   const { resolveRowInput } = await import("../source/resolveAudio.js");
-  const direct = resolveRowInput(row as any);
+  const direct = prefetchedUrl ? { input: prefetchedUrl } : resolveRowInput(row as any);
   if (!direct) throw new Error("no streamable input for row");
   // songId 透传到回环 URL(sid):该曲已预取进主进程 membuf 时 ffmpeg 直读内存,
   // 不再回源(网盘 FLAC 回源实测 6.4s,足以让桥补 1.555s 静音)。
-  const source = await resolveFfmpegInput(direct, songId);
+  const source = prefetchedUrl ? direct : await resolveFfmpegInput(direct, songId);
   // startMs 同时喂给两处,**口径不同**:
   //   ① PcmWindow 的 baseSample = 输出流绝对毫秒(atempo 压缩后);
   //   ② ffmpeg `-ss` = 内容秒。
@@ -650,6 +692,17 @@ export class GroupPump {
   private dspFilters: string[] = [];
   /** 本轮音源工厂(预取复用同一工厂;测试注入音源同样走它)。 */
   private srcFn: PumpSource | null = null;
+
+  /** P2(2026-12-01):曲末预热的下一首解码窗口 —— 独立 ffmpeg、已预填充,只建窗不推帧。
+   *  `anchoredSongId` = 建窗时正在播的那首(边界接管时用它校验「确实是它的下一首」)。 */
+  private prewarm: { songId: string; audio: GroupAudio; anchoredSongId: string; at: number } | null = null;
+  private prewarmInFlight: string | null = null;
+  private prewarmAbortReason = "";
+  /** stop() 保留预热窗口的宽限期定时器：轨道切换的 stop→play 序列中间会经过 stop()，
+   *  当场丢弃会让预热白建；改为「10s 内没被 play 接管才丢」。 */
+  private prewarmDropTimer: ReturnType<typeof setTimeout> | null = null;
+  /** 出流循环上一拍墙钟(节拍抖动 >100ms ⇒ 立即中止预热,宁可现场建窗也不许冻住出流)。 */
+  private lastLoopAt = 0;
   /**
    * 播放倍速(2026-11-14;1 = 原速)。
    *
@@ -953,8 +1006,10 @@ export class GroupPump {
   /** 播放一个音频缓冲:按组时间线切帧推送,推进 positionMs。
    *  `nextSongId`(S1 2026-11-01):队列下一首(只传 id),供曲末预解码;空 = 不预取。
    *  `seedRowId`(2026-11-04 P2):主进程 `judgePlayable` 已裁决出的可播源行,供**跨进程**
-   *  首次起播直接复用(子进程的 playableCache 不跨 fork,不传就得多探一次)。 */
-  async play(songId: string, nextSongId?: string, seedRowId?: string): Promise<void> {
+   *  首次起播直接复用(子进程的 playableCache 不跨 fork,不传就得多探一次)。
+   *  `prefetchUrl`(P0 2026-12-01):主进程发的「整曲已在内存」回环地址 —— 给了就跳过
+   *  resolvePlayableRow 直接以它起播(仅新曲 startMs=0 生效;seek 重建不信旧 token)。 */
+  async play(songId: string, nextSongId?: string, seedRowId?: string, prefetchUrl?: string): Promise<void> {
     // 队列下一首(换歌空窗续静音用)。undefined = seek 重建,沿用旧提示。
     if (nextSongId !== undefined) this.nextSongId = nextSongId;
     // 新曲起播:预填充窗口重新打开(旧曲的 settle 状态不能带过来)。
@@ -995,6 +1050,10 @@ export class GroupPump {
     // 最新则亲手杀掉刚建的窗口(不能指望别人的 releaseAudio)并直接返回。
     const myEpoch = ++this.epoch;
     this.playInFlight = true;
+    // P2(2026-12-01):登记本泵为「在播」—— 曲末预热消息按曲 id 分发给在播泵。
+    activePumps.add(this);
+    // 目标不是预热曲(手动跳歌/换队列) ⇒ 旧预热立即作废,别留孤儿 ffmpeg。
+    if (this.prewarm && this.prewarm.songId !== songId) this.dropPrewarm("切到其它曲");
     // 起播位置已知(pendingSeekMs)时直接交给音源工厂,让 ffmpeg 从一开始
     // 就带 `-ss` 起 —— 省掉「建流 → 再 seekTo → 再冷起」的整段空窗。
     const startMsForSource = alignFrameMs(this.pendingSeekMs ?? 0);
@@ -1018,9 +1077,19 @@ export class GroupPump {
     });
     let srcTimer: ReturnType<typeof setTimeout> | undefined;
     try {
-      const srcPromise = (async () => {
+      // ★ P2(2026-12-01):曲末预热窗口接管 —— 命中即用已建好的窗口,跳过建窗(fm 实测
+      //   建窗 0.09~1.69s,接管后 ≈0;仅新曲 startMs=0 才认,seek 重建不信旧窗口)。
+      const prewarmedHit = startMsForSource === 0 ? this.adoptPrewarm(songId) : null;
+      if (prewarmedHit) log.info(`[pump][prewarm-adopt] song=${songId} 接管曲末预热窗口（跳过建窗）`);
+      const srcPromise = prewarmedHit ? Promise.resolve(prewarmedHit) : (async () => {
         try {
-          return await source(songId, startMsForSource, { preferRowId: reuseRowId, dspFilters, speed: this.rate });
+          return await source(songId, startMsForSource, {
+            preferRowId: reuseRowId,
+            dspFilters,
+            speed: this.rate,
+            // P0:仅新曲起播消费预取回环地址(seek 重建的 token 可能已被消费/回收)。
+            ...(startMsForSource === 0 && prefetchUrl ? { prefetchUrl } : {}),
+          });
         } catch (e) {
           // 复用命中却出不了流(源行已失效/被删/上游不可达):清掉记账,回退**完整解析**
           // 重试一次。只重试一次 —— 再失败就交给既有 onPlayFailed 愈合(跳过/换源),
@@ -1499,6 +1568,15 @@ export class GroupPump {
           this.paceAnchorMs = this.playCursorMs;
           this.paceAnchorWall = Date.now();
           continue;
+        }
+        // P2(2026-12-01):出流节拍监控 —— 循环正常 25ms 一拍;一旦被冻住 >100ms
+        // (预热/probe/GC 等),立即中止预热并丢弃已建窗口,回落到现场建窗。
+        {
+          const nowAt = Date.now();
+          if (this.lastLoopAt > 0 && nowAt - this.lastLoopAt > PREWARM_JITTER_ABORT_MS) {
+            this.abortPrewarm(`出流节拍抖动 ${nowAt - this.lastLoopAt}ms`);
+          }
+          this.lastLoopAt = nowAt;
         }
         // ==================== 倍速热切换提交(§4.2 / A12) ====================
         // 为什么放在「取帧之前」:换源后 `playCursorMs` 已折算到新输出轴,同一拍的
@@ -2618,6 +2696,87 @@ export class GroupPump {
     }
   }
 
+  /** P2(2026-12-01):曲末预热下一首 —— 建**独立** PcmWindow(独立 ffmpeg、预填充),
+   *  **不推帧、不动 ring/playCursor/时间线**;边界处由 `play()` 直接接管。
+   *
+   *  为什么不在切歌时再建:240 实测建窗 0.09~1.69s,落在排空窗口尾部就是可闻空窗;
+   *  提前 40s 建好,边界抖动只剩「换窗口」。
+   *  红线:永不抛、永不阻塞出流;窗口没在曲末被接管 ⇒ 见 stop()/切曲的 dropPrewarm。
+   */
+  prewarmNextTrack(songId: string, prefetchUrl?: string): void {
+    try {
+      if (!songId || !this.running) return;
+      if (this.songId === songId) return; // 已在播这首,无需预热
+      if (this.prewarm?.songId === songId || this.prewarmInFlight === songId) return;
+      // 只预热「本曲声明的下一首」:队列被手动改动时不预热错曲。
+      if (this.nextSongId && this.nextSongId !== songId) {
+        log.info(`[pump][prewarm-skip] song=${songId} 不是本曲声明的下一首(${this.nextSongId})`);
+        return;
+      }
+      if (this.prewarm) this.dropPrewarm("预热目标变更");
+      const anchor = this.songId;
+      const epoch = this.epoch;
+      const srcFn = this.srcFn ?? defaultSource;
+      this.prewarmInFlight = songId;
+      this.prewarmAbortReason = "";
+      const t0 = Date.now();
+      // 预热用与正片完全相同的工厂/音色/倍速;prefetchUrl 命中 ⇒ 走内存回环,免解析。
+      void (async () => {
+        try {
+          const audio = await srcFn(songId, 0, {
+            dspFilters: this.dspFilters,
+            speed: this.rate,
+            prewarm: true,
+            ...(prefetchUrl ? { prefetchUrl } : {}),
+          });
+          const buildMs = Date.now() - t0;
+          if (this.epoch !== epoch || !this.running || this.songId !== anchor || this.prewarmAbortReason) {
+            try { audio.stream?.close?.(); } catch { /* 丢弃失败不影响出流 */ }
+            log.info(
+              `[pump][prewarm-discard] song=${songId} buildMs=${buildMs} 原因=${this.prewarmAbortReason || "状态已变"}`,
+            );
+            return;
+          }
+          this.prewarm = { songId, audio, anchoredSongId: anchor, at: Date.now() };
+          log.info(`[pump][prewarm-ready] song=${songId} buildMs=${buildMs} → 曲末边界直接接管`);
+        } catch (e: any) {
+          log.info(`[pump][prewarm-fail] song=${songId} ${String(e?.message || e).slice(0, 160)}`);
+        } finally {
+          if (this.prewarmInFlight === songId) this.prewarmInFlight = null;
+        }
+      })();
+    } catch {
+      /* 预热永不影响播放主链路 */
+    }
+  }
+
+  /** 取走预热窗口:仅当「就是为当前上一首的下一首建的」时成立(防跳歌后错配)。 */
+  private adoptPrewarm(songId: string): GroupAudio | null {
+    const p = this.prewarm;
+    if (!p || p.songId !== songId || p.anchoredSongId !== this.songId) return null;
+    this.prewarm = null;
+    if (this.prewarmDropTimer) { clearTimeout(this.prewarmDropTimer); this.prewarmDropTimer = null; }
+    return p.audio;
+  }
+
+  /** 关闭并丢弃预热窗口(孤儿 ffmpeg 的唯一出口)。 */
+  private dropPrewarm(reason: string): void {
+    const p = this.prewarm;
+    this.prewarm = null;
+    if (this.prewarmDropTimer) { clearTimeout(this.prewarmDropTimer); this.prewarmDropTimer = null; }
+    if (!p) return;
+    try { p.audio.stream?.close?.(); } catch { /* ignore */ }
+    log.info(`[pump][prewarm-drop] song=${p.songId} 原因=${reason}`);
+  }
+
+  /** 出流节拍抖动过限 ⇒ 中止预热,回落到「切歌现场建窗」(宁可慢,不许卡)。 */
+  private abortPrewarm(reason: string): void {
+    if (!this.prewarm && !this.prewarmInFlight) return;
+    this.prewarmAbortReason = reason;
+    this.dropPrewarm(reason);
+    log.warn(`[pump][prewarm-abort] ${reason} → 走现场建窗`);
+  }
+
   /** 软停止(当前帧后不再推;置空 current,供 stop/切歌打断)。 */
   stop(): void {
     this.epoch++;
@@ -2629,6 +2788,17 @@ export class GroupPump {
     // 起播窗口内的 seek 归属**上一首**:stop 意味着这段播放上下文已被丢弃,
     // 若不清,playCore 的 "stop → 起播新曲" 序列会把上一次拖动带到新曲上。
     this.pendingSeekMs = null;
+    // P2:停播时**不立即丢**预热窗口 —— 轨道切换的 stop→play 序列只隔几毫秒，
+    // 立即丢会让预热白建；给 10s 宽限，没被 play 接管才真正关闭（防孤儿 ffmpeg）。
+    if (this.prewarm) {
+      if (this.prewarmDropTimer) clearTimeout(this.prewarmDropTimer);
+      this.prewarmDropTimer = setTimeout(() => {
+        this.prewarmDropTimer = null;
+        if (!this.playInFlight) this.dropPrewarm("stop 后 10s 未被接管");
+      }, 10_000);
+      this.prewarmDropTimer.unref?.();
+    }
+    activePumps.delete(this);
     // 旧曲音频立即释放(切歌瞬间,不等新解码覆盖):整包清引用,流式杀进程。
     this.releaseAudio();
   }
@@ -2818,6 +2988,22 @@ export class GroupPump {
 
 // ---- 单组 pump 池(server:group 生命周期内复用) ----
 const pumpByGroup = new WeakMap<SendspinGroup, GroupPump>();
+
+/** P2(2026-12-01):「在播泵」注册表 —— 曲末预热消息(只带 songId)按曲分发到泵。
+ *  WeakMap 不可枚举,桥组(`ug:`)的组对象也不在 `server.groups` 里,故用显式集合。 */
+const activePumps = new Set<GroupPump>();
+
+/** 出流节拍抖动上限(ms):超过即中止曲末预热(正常一拍 25ms,100ms 已是明显冻结)。 */
+export const PREWARM_JITTER_ABORT_MS = 100;
+
+/** 子进程入口:曲末预热消息 → 分发给所有在播泵(泵自己校验「是不是我的下一首」)。 */
+export function prewarmNextTrackInChild(songId: string, prefetchUrl?: string): void {
+  for (const p of activePumps) {
+    try {
+      p.prewarmNextTrack(songId, prefetchUrl);
+    } catch { /* 单个泵异常不影响其它泵 */ }
+  }
+}
 
 /** 存活泵计数(建 +1 / `stopGroupPump` -1)。WeakMap 不可枚举,而桥组的泵是按
  *  `ug:<groupId>` 的组对象建的、不在 `server.groups`(按 clientId 索引)里,

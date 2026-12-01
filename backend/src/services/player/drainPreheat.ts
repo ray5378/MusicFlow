@@ -70,7 +70,9 @@ const log = createLogger("DrainPreheat");
  * 20s 以上，等 IDLE 才换歌 = 33s 空窗。30s 覆盖 采样粒度(≤5s) + 缓冲(≈10s) +
  * 实测 2.34s 就绪 + 余量，仍明显大于曲末排空窗口(3~7s)。
  */
-export const DRAIN_PREHEAT_LEAD_MS = 30_000;
+/** 曲末预热窗口 = 曲长前 40s（P2 2026-12-01：原 30s）。
+ *  40s 让「建下一首独立解码窗口（0.09~1.69s）」完全落在窗口内，边界只剩换窗口。 */
+export const DRAIN_PREHEAT_LEAD_MS = 40_000;
 
 /** 预热执行器的返回：只要有「有没有判出可播行」＋判定路径就够，不关心行内容。 */
 export interface DrainPreheatResolveResult {
@@ -80,8 +82,10 @@ export interface DrainPreheatResolveResult {
   reason: string;
 }
 
-/** 预热执行器（测试可替换，见 setDrainPreheatExecutorForTest）。 */
-export type DrainPreheatExecutor = (songId: string) => Promise<DrainPreheatResolveResult>;
+/** 预热执行器（测试可替换，见 setDrainPreheatExecutorForTest）。
+ *  `playerId` = 裸播放器 id：预取按播放器分桶（见 prefetchCache），预热必须落到
+ *  自己的桶里，不能把别的播放器的下一首挤掉。 */
+export type DrainPreheatExecutor = (songId: string, playerId?: string) => Promise<DrainPreheatResolveResult>;
 
 /** 日志里的 resolve 结果三态：命中快缓存 / 真跑完 / 无源（或异常）。 */
 export type DrainPreheatOutcome = "done" | "skip" | "cached";
@@ -110,14 +114,14 @@ const marks = new Map<string, string>();
  * ⚠️ `resolvePlayableRow` 只读不写：不改队列、不改可播性正/负缓存、不判跳。
  *    唯一副作用是「探测成功记忆」（webdavOkCache，5 分钟）—— 那正是我们要的成绩。
  */
-async function defaultExecutor(songId: string): Promise<DrainPreheatResolveResult> {
+async function defaultExecutor(songId: string, playerId?: string): Promise<DrainPreheatResolveResult> {
   const { resolvePlayableRow } = await import("../source/resolveAudio.js");
   const r = await resolvePlayableRow(songId);
   // 字节预取：与既有 prefetchUpcoming 并存（幂等 / 五道闸门 / 并发 1 都在 prefetchCache 内）。
   // 失败绝不能冒泡:prefetchSong 内部已吞掉 runOne 的异常,这里再兜一层 —— 它读 settings
   // 的那部分(并发上限/预算)是同步的,DB 异常会当场抛。
   try {
-    void prefetchSong(songId);
+    void prefetchSong(songId, playerId);
   } catch (e: any) {
     log.debug(`曲末预热：prefetchSong 排程异常（已忽略）: ${String(e?.message || e).slice(0, 120)}`);
   }
@@ -236,7 +240,7 @@ async function runPreheat(
   const t0 = Date.now();
   let outcome: DrainPreheatOutcome = "skip";
   try {
-    const r = await executor(songId);
+    const r = await executor(songId, playerId);
     if (!r?.row) {
       outcome = "skip"; // 无源：不预热（也绝不写负缓存 —— 那是 PreProbe 的地盘）
     } else if (r.reason === "fresh-cache" || r.reason === "reuse-active") {

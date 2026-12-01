@@ -67,7 +67,7 @@ describe("QA:playback-sources/prefetch-settings 路由合同", () => {
     }
     expect(typeof body.integrityEnabled).toBe("boolean");
     // specs 供前端按同范围渲染/校验
-    expect(body.specs.lookahead).toMatchObject({ min: 1, max: 5, def: 1 });
+    expect(body.specs.lookahead).toMatchObject({ min: 1, max: 5, def: 2 });
     expect(body.specs.integrityBitrateDeltaSec.def).toBe(80);
   });
 

@@ -49,7 +49,7 @@ jobs:
         run: |
           set -o pipefail
           cd backend
-          npx vitest run tests/routes/dlnaStreamUrlGuard.test.ts tests/routes/streamRemoteFallback.test.ts tests/source/online/streamFallback.test.ts tests/source/online/streamFallbackEvict.test.ts tests/player/QueueController.test.ts tests/player/queueChangedLeakGuard.test.ts tests/rest/scrobbleMethodGuard.test.ts tests/routes/queueTransfer.test.ts tests/frontend/playerContract.test.ts tests/frontend/playContentContract.test.ts tests/services/contentOrder.test.ts 2>&1 | tee /tmp/chain-guard.log
+          npx vitest run tests/routes/dlnaStreamUrlGuard.test.ts tests/routes/streamRemoteFallback.test.ts tests/source/online/streamFallback.test.ts tests/source/online/streamFallbackEvict.test.ts tests/player/QueueController.test.ts tests/player/queueChangedLeakGuard.test.ts tests/rest/scrobbleMethodGuard.test.ts tests/routes/queueTransfer.test.ts tests/frontend/playerContract.test.ts tests/frontend/playContentContract.test.ts tests/services/contentOrder.test.ts tests/source/prefetchCache.test.ts tests/source/prefetchBucket.guard.test.ts 2>&1 | tee /tmp/chain-guard.log
 
       # 静态守卫：QueueController 的停播阈值（skipCounters/连跳 N 停）已按
       # 2026-09-09 决策整体移除（不可播逐曲移除、队列自然排空），回归即失败。
@@ -65,6 +65,34 @@ jobs:
             exit 1
           fi
           echo "OK: 无停播阈值/deadSongs 回归"
+
+      # 静态守卫：预取必须「按播放器分桶」且「播放结束立即释放内存」（2026-12-01 拍板）。
+      # 退回全局单桶 = 多播放器抢同一口锅（后开的把先开的窗口挤掉，切歌偶发长等待）；
+      # 只靠 TTL 回收 = 长期多开时未消费的预取字节驻留（每桶可达数十 MB）。
+      # 行为断言见 tests/source/prefetchCache.test.ts ⑪⑫；这里钉死符号与调用点不被删。
+      - name: "Guard - per-player prefetch buckets + release on stop"
+        shell: bash
+        run: |
+          miss=0
+          P=backend/src/services/source/prefetchCache.ts
+          for sym in \
+            "const buckets = new Map" \
+            "PREFETCH_BUCKET_TTL_MS" \
+            "function ensureBucket" \
+            "function sweepBuckets" \
+            "function ownedByOtherBucket" \
+            "export function releasePrefetchBucket" \
+            "pendingRelease"; do
+            grep -qF "$sym" "$P" || { echo "::error::预取分桶回归:缺少 $sym"; miss=1; }
+          done
+          grep -qF 'bucket=${bucketId}' "$P" || { echo "::error::预取日志缺少 bucket=<id> 取证字段"; miss=1; }
+          grep -qF 'releasePrefetchBucket(playerId)' backend/src/services/player/QueueController.ts || { echo "::error::播放停止未回收预取桶(QueueController.stopPlayback)"; miss=1; }
+          n=$(grep -cF 'releasePrefetchBucket(' backend/src/services/peer.ts || true)
+          [ "$n" -ge 3 ] || { echo "::error::本机换队/清空/下线未回收预取桶(当前 $n 处,期望 ≥3)"; miss=1; }
+          r=$(grep -cF 'releasePrefetchBucket(' backend/src/routes/api/peers.ts || true)
+          [ "$r" -ge 2 ] || { echo "::error::/stop 与 DELETE /queue 未回收预取桶(当前 $r 处,期望 ≥2)"; miss=1; }
+          if [ "$miss" -eq 0 ]; then echo "OK: 分桶预取 + 播放结束回收在位"; fi
+          exit "$miss"
 
       # 静态守卫(不依赖 vitest):Web 前端「整份内容点播必须声明队列来源」。
       # 声明来源的 plumbing 断了 → contentOrigin 恒为 null → 永远走整队推送 →

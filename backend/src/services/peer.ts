@@ -51,7 +51,7 @@ import { getGroupManager } from "./group/index.js";
 import { createLogger } from "../utils/logger.js";
 import { getAirPlayDevices, onAirPlayEvent } from "./airplay/discovery.js";
 import { getPreProbeScheduler, type QueuePeekSource } from "./player/preProbeScheduler.js";
-import { prefetchUpcoming } from "./source/prefetchCache.js";
+import { prefetchUpcoming, releasePrefetchBucket } from "./source/prefetchCache.js";
 import { getSetting } from "./settings.js";
 // Sendspin 持久设备档案:断连补占位 peer / 判定「这台设备存在过」(见 markSendspinUnavailable)。
 import { getDeviceDisabled, listKnownDeviceIds } from "./sendspin/deviceState.js";
@@ -305,6 +305,8 @@ export class PeerManager extends EventEmitter {
     if (!p.available) return;
     p.available = false;
     try { getPreProbeScheduler().clear(p.peerId); } catch { /* 预探测清理失败不阻断下线 */ }
+    // 页面关闭 = 播放结束：立即回收该端的预取桶与内存（重开页面时按需重新预取）。
+    try { releasePrefetchBucket(p.peerId); } catch { /* 回收失败不阻断下线 */ }
     this.emit("peer_unavailable", p);
   }
 
@@ -873,6 +875,8 @@ export class PeerManager extends EventEmitter {
 
   /** Replace the local queue and mark it active. */
   localPlayFrom(peerId: string, userId: string, items: QueueItem[], startIndex: number, startPosition?: number): void {
+    // 整队替换 = 上一轮播放结束：先回收旧桶的预取内存，再按新队列重新预取。
+    try { releasePrefetchBucket(peerId); } catch { /* 回收失败不挡起播 */ }
     const now = new Date().toISOString();
     // 整队替换 → 旧洗牌序列失效(惰性重建,按新 currentIndex keepCurrent)。
     this.localShuffle.delete(peerId);
@@ -899,8 +903,8 @@ export class PeerManager extends EventEmitter {
       })
       .run();
     this.scheduleLocalPreProbe(peerId);
-    // 下一首预缓冲(后台 fire-and-forget,失败全静默)。
-    void prefetchUpcoming(this.localPeekSource(peerId));
+    // 下一首预缓冲(后台 fire-and-forget,失败全静默)。bucketId = 本客户端 peerId。
+    void prefetchUpcoming(this.localPeekSource(peerId), undefined, peerId);
     // 起始位置只随**这一次**广播带出:先落 pending → 取快照(快照里带上它)
     // → 广播 → 立刻清掉。顺序不能颠倒,否则后续轮询会反复把它交给客户端,
     // 表现为「每次轮询都被拉回同一个位置」。
@@ -997,6 +1001,8 @@ export class PeerManager extends EventEmitter {
   localClear(peerId: string): void {
     const now = new Date().toISOString();
     this.localShuffle.delete(peerId);
+    // 清空队列 = 播放结束：回收该端的预取内存（不含其它端共享的条目）。
+    try { releasePrefetchBucket(peerId); } catch { /* 回收失败不阻断清队列 */ }
     db.update(localQueues).set({
       itemsJson: "[]",
       currentIndex: -1,
@@ -1020,7 +1026,7 @@ export class PeerManager extends EventEmitter {
     // 播放模式变化 → 预探测窗口位置整体重算(已探过的曲复用缓存,只补缺口)。
     this.scheduleLocalPreProbe(peerId);
     // 播放模式变了 ⇒ 「下一首是谁」整体重算,旧预取窗口作废(预取器自己去重,不重复取)。
-    void prefetchUpcoming(this.localPeekSource(peerId));
+    void prefetchUpcoming(this.localPeekSource(peerId), undefined, peerId);
     this.emit("peer_queue_changed", peerId, this.getQueueSnapshot(peerId));
   }
 
@@ -1038,7 +1044,7 @@ export class PeerManager extends EventEmitter {
     }
     this.scheduleLocalPreProbe(peerId);
     // ★ 切歌事件 = 最准的预取时机:游标刚动,立刻把下一首取进内存。
-    void prefetchUpcoming(this.localPeekSource(peerId));
+    void prefetchUpcoming(this.localPeekSource(peerId), undefined, peerId);
     this.emit("peer_queue_changed", peerId, this.getQueueSnapshot(peerId));
   }
 

@@ -84,8 +84,8 @@ interface NumSpec {
 
 /** 数值字段的取值范围/默认/env 兜底。UI 与后端共用这一份 clamp(前端也按同范围校验)。 */
 export const PREFETCH_NUM_SPECS: Record<string, NumSpec> = {
-  lookahead: { min: 1, max: 5, def: 1, int: true },
-  concurrency: { min: 1, max: 4, def: 1, int: true },
+  lookahead: { min: 1, max: 5, def: 2, int: true },
+  concurrency: { min: 1, max: 4, def: 2, int: true },
   budgetRatio: { min: 0.1, max: 1, def: 0.5 },
   deadlineSec: { min: 10, max: 600, def: 120, int: true },
   stallSec: { min: 5, max: 300, def: 30, int: true },

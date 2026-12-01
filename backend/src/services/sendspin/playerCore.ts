@@ -293,6 +293,9 @@ export function playCore(
    *  **输出流毫秒**(音频已在解码段 atempo 压缩),`seekPositionMs` 仍是**内容毫秒**,
    *  由 `armSeek` 除以倍速后落到泵时间轴。 */
   speed?: number,
+  /** P0（2026-12-01）：主进程预取命中时下发的整曲内存回环地址。给了就跳过源解析
+   *  （见 streamEngine.defaultSource）；undefined = 旧行为（完整 resolve）。 */
+  prefetchUrl?: string,
 ): void {
   clearPauseState(srv, clientId);
   if (!srv) return; // 无 server 时无推流可言(原 playMedia 在 !srv 时 throw,由调用方处理)
@@ -453,6 +456,8 @@ export function playGroupCore(
   preferRowId?: string,
   /** 倍速(2026-11-14;语义同 playCore:入参内容毫秒 → 泵内输出流毫秒)。 */
   speed?: number,
+  /** P0(2026-12-01):语义同 playCore —— 预取命中地址,跳过源解析。 */
+  prefetchUrl?: string,
 ): void {
   clearPauseState(srv, groupName);
   if (!srv) return;
@@ -556,7 +561,7 @@ export function playGroupCore(
     if (!continuity || !alreadyMembers.has(conn)) g.pendingAnnounces.push(conn);
   }
   // 后台起播:解码→按组时间线推流。不阻塞调用方(pollState 反映进度)。
-  void pump.play(item.songId, nextSongId, preferRowId).catch((e) => {
+  void pump.play(item.songId, nextSongId, preferRowId, prefetchUrl).catch((e) => {
     // MA 对齐:同 playCore —— 失败即跳歌属过渡,只发 stream/end,**不报 stopped**。
     g.current = null;
     g.frozenDurationMs = 0;

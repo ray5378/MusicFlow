@@ -818,6 +818,10 @@ export async function sendspinGroupPlay(
 ): Promise<void> {
   if (isForkMode()) {
     if (!sendspinSupervisor.isRunning()) throw new Error("sendspin 服务未运行");
+    // P0(2026-12-01):主进程查预取索引,命中把「整曲在内存」的回环地址随组起播下发。
+    const prefetchUrl = await import("../source/prefetchCache.js")
+      .then((m) => m.prefetchHit(item.songId))
+      .catch(() => null);
     await sendspinSupervisor.rpc("groupPlay", {
       group: groupName,
       members: memberIds,
@@ -827,16 +831,20 @@ export async function sendspinGroupPlay(
       ...(nextSongId ? { nextSongId } : {}),
       ...(preferRowId ? { preferRowId } : {}),
       ...(speed && speed !== 1 ? { speed } : {}),
+      ...(prefetchUrl ? { prefetchUrl } : {}),
     });
     return;
   }
   const { playGroupCore } = await import("./playerCore.js");
   const srv = getServer();
   if (!srv) throw new Error("sendspin 服务未运行");
+  const prefetchUrl = await import("../source/prefetchCache.js")
+    .then((m) => m.prefetchHit(item.songId))
+    .catch(() => null);
   // in-proc 同样透传 bridge —— 不得静默丢弃(旧注释指向不存在的 group/airplayBridge.ts,已删)。
   playGroupCore(srv, groupName, memberIds, item as any, (cid, songId, message) => {
     log.warn(`sendspin group play ${songId} failed(group=${cid}): ${message}`);
-  }, startMs, bridge?.sockets, undefined, nextSongId, preferRowId, speed);
+  }, startMs, bridge?.sockets, undefined, nextSongId, preferRowId, speed, prefetchUrl ?? undefined);
 }
 
 /** 用户组停止(成员保留,下次起播复用)。 */
@@ -1446,21 +1454,43 @@ export function isSendspinEnabled(): boolean {
   }
 }
 
-/** 曲末预热下推(2026-10-30) —— 把主进程算好的「可播结论」下发给 sendspin 子进程。
+/** 预取索引模块的惰性句柄（P2）。
+ *  **不能静态 import**：prefetchCache → preProbeScheduler → streamFallback → online/index
+ *  → plugins/builtins 会与 sendspin 主流程形成循环，触发 builtins 的 TDZ
+ *  (`Cannot access 'registered' before initialization`，2026-12-01 实测 7 个用例集挂掉)。 */
+let prefetchModPromise: Promise<typeof import("../source/prefetchCache.js")> | null = null;
+
+/** 曲末预热下推(P2 2026-12-01) —— 曲末前 40s 把「下一首 + 内存回环地址」下发给子进程。
  *
- *  背景见 `ipcProtocol` 的 `preheat` 注释:预热在主进程做、泵在子进程跑,两份
- *  module-local 缓存互不可见,泵每首都要重探 3s,直接变成换歌静音。
+ *  子进程据此**提前建好下一首的独立解码窗口**(独立 ffmpeg,预填充 2s,不推帧),
+ *  切歌边界直接接管 ⇒ 省掉建窗的 0.09~1.69s(240 实测)。
+ *
+ *  为什么地址必须由主进程带下去:预取字节索引在**主进程**,子进程看不到;让子进程
+ *  自己 resolve 会在音频进程里做网络探测,冻结出流定时器(2026-11-29 事故)。
  *
  *  门控(任一不满足即静默返回):
  *    - in-proc 模式:与主进程同一份缓存,下发等于自投自收;
  *    - supervisor 没跑:没有子进程可发(`post()` 本身也带兜底,这里少一次无用功)。
- *  永不抛:发即忘,失败只影响"这次没提前探",播放主链路不受任何影响。 */
+ *  永不抛:发即忘,失败只影响"这次没提前建窗",播放主链路不受任何影响。 */
 export function sendspinWarmPreheat(songId: string): void {
   try {
     if (!songId) return;
     if (!isForkMode()) return;
     if (!sendspinSupervisor.isRunning()) return;
-    sendspinSupervisor.post({ t: "preheat", songId });
+    void (prefetchModPromise ??= import("../source/prefetchCache.js"))
+      .then((m) => {
+        const prefetchUrl = m.prefetchHit(songId);
+        // 没命中就不下发:子进程不能自己做网络解析(会冻出流循环),交给切歌现场建窗。
+        if (!prefetchUrl) {
+          log.debug(`曲末预热跳过 song=${songId}(预取未就绪)`);
+          return;
+        }
+        if (!sendspinSupervisor.isRunning()) return;
+        sendspinSupervisor.post({ t: "preheat", songId, prefetchUrl });
+      })
+      .catch(() => {
+        /* 发即忘 */
+      });
   } catch {
     /* 发即忘 */
   }

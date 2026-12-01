@@ -21,17 +21,21 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+  PREFETCH_CANDIDATE_DEADLINE_MS,
+  PREFETCH_CANDIDATE_STALL_MS,
   PREFETCH_DEADLINE_MS,
   PREFETCH_LOOKAHEAD,
   PREFETCH_STALL_MS,
   bindLoopbackBase,
   judgePrefetchedBuffer,
   prefetchAliasesForTest,
+  prefetchBucketsForTest,
   prefetchHit,
   prefetchSong,
   prefetchStats,
   prefetchToken,
   prefetchUpcoming,
+  releasePrefetchBucket,
   resetPrefetchForTest,
 } from "../../src/services/source/prefetchCache.js";
 import { resetPrefetchSettings } from "../../src/services/source/prefetchConfig.js";
@@ -45,6 +49,7 @@ import {
   retryLoopKeysForTest,
   STREAM_BUFFER_STALL_MS,
   STREAM_BUFFER_TOTAL_TIMEOUT_MS,
+  sweepMemStreams,
 } from "../../src/services/source/bufferedFetch.js";
 import { resolveNetworkInput } from "../../src/services/source/networkInput.js";
 import { getCachedPlayability, markUnplayable, clearStreamFallbackCache } from "../../src/services/source/online/streamFallback.js";
@@ -118,15 +123,16 @@ let mode: Mode = "ok";
 let calls: Array<{ url: string; headers: any }> = [];
 /** 第 N 次调用(1-based)返回 500;0=不启用(换源测试:制造「首个候选判死、次候选取流失败」)。 */
 let failCall = 0;
-/** 第一路取流是否卡住(用于「并发闸门」:证明第二路没有提前起飞)。 */
+/** 预取并发闸门用:为真时**所有**取流都卡住,直到 releaseFirst() 放行。 */
 let blockFirst = false;
+let blockers: Array<() => void> = [];
 let releaseFirst: () => void = () => {};
 
 function installFetchStub(): void {
   vi.stubGlobal("fetch", vi.fn(async (url: any, init: any) => {
     calls.push({ url: String(url), headers: init?.headers });
-    if (blockFirst && calls.length === 1) {
-      await new Promise<void>((r) => { releaseFirst = r; });
+    if (blockFirst) {
+      await new Promise<void>((r) => { blockers.push(r); });
     }
     if (mode === "500" || (failCall > 0 && calls.length === failCall)) {
       return { status: 500, headers: { get: () => null }, body: { cancel: async () => {} } };
@@ -186,7 +192,11 @@ beforeEach(() => {
   mode = "ok";
   failCall = 0;
   blockFirst = false;
-  releaseFirst = () => {};
+  blockers = [];
+  releaseFirst = () => {
+    const bs = blockers.splice(0);
+    for (const fn of bs) fn();
+  };
   ph.probeOk.mockReset();
   ph.probeOk.mockImplementation(async () => true);
   ph.active = true;
@@ -338,27 +348,34 @@ describe("④ 五道闸门", () => {
     expect(calls.length).toBe(1);
   });
 
-  it("并发闸门:超出并发上限的排队不并发取流(第二路要等第一路取完才起飞)", async () => {
-    // PREFETCH_CONCURRENCY = 1:第一路卡住上游 ⇒ 第二路必须**还在排队**、没有发起取流。
+  it("并发闸门:并发上限=2,第三路排队(前两路并行取流)", async () => {
+    // 2026-12-01:并发常量 1→2(用户拍板,下一首 + 再下一首并行)。
+    // 两路都卡住上游时,第三路必须**还在排队**、没有发起取流。
     const second = { id: "pf-w2", type: "local", path: "w:davsrc:/dav/b.flac", size: 5 * MB };
-    sqlite
-      .prepare("INSERT INTO songs (id, title, path, type, size, duration, suffix) VALUES (?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING")
-      .run(second.id, "t", second.path, second.type, second.size, 200, "flac");
+    const third = { id: "pf-w3", type: "local", path: "w:davsrc:/dav/c.flac", size: 5 * MB };
+    const ins = sqlite.prepare(
+      "INSERT INTO songs (id, title, path, type, size, duration, suffix) VALUES (?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING",
+    );
+    ins.run(second.id, "t", second.path, second.type, second.size, 200, "flac");
+    ins.run(third.id, "t", third.path, third.type, third.size, 200, "flac");
 
     blockFirst = true;
     const p1 = prefetchSong(ROW_W.id);
     await waitFor(() => calls.length === 1); // 第一路已打到上游(此刻被闸门卡住)
     const p2 = prefetchSong(second.id);
+    await waitFor(() => calls.length === 2); // 第二路也起飞 —— 并发 2,不是串行
+    const p3 = prefetchSong(third.id);
     await new Promise((r) => setTimeout(r, 80));
-    expect(calls.length).toBe(1); // 第二路没起飞 —— 串行,不是并发
+    expect(calls.length).toBe(2); // 第三路没起飞 —— 超出并发上限
     expect(prefetchStats().queued).toBe(1);
 
+    blockFirst = false; // 后续(第三路)不再卡住
     releaseFirst();
-    await Promise.all([p1, p2]); // p2 被排队时立即 resolve,这里主要等 p1
-    await waitFor(() => calls.length === 2); // 第二路在第一路取完后才串行跟上
+    await Promise.all([p1, p2, p3]); // p3 排队时立即 resolve,这里主要等前两路
+    await waitFor(() => calls.length === 3); // 第三路在空出槽位后才跟上
     await quiesce();
-    expect(calls.length).toBe(2);
-    expect(prefetchStats()).toEqual({ cached: 2, inflight: 0, queued: 0, running: 0 });
+    expect(calls.length).toBe(3);
+    expect(prefetchStats()).toEqual({ cached: 3, inflight: 0, queued: 0, running: 0 });
   });
 });
 
@@ -440,8 +457,9 @@ describe("⑦ 预取按解析后的优选源 id 登记(同曲多源组 id 错位
     // 索引登记在解析后的兄弟 id 上 —— 出流侧 prefetchHit(resolvedId) 必须命中。
     expect(prefetchToken(ROW_G_DAV.id)).toBeTruthy();
     expect(prefetchHit(ROW_G_DAV.id)).toContain("/rest/membuf/");
-    // 钉住语义:队列 webId 本身**不**登记(出流总是先 resolve,永远查解析后 id)⇒ 未命中。
-    expect(prefetchHit(ROW_G_WEB.id)).toBeNull();
+    // 2026-12-01:队列 webId 经**别名**命中也成立 —— 泵拿到的 sid 常是队列行 id
+    // (索引仍登记在解析后 id 上,只是查询会顺着 alias 找过去)。
+    expect(prefetchHit(ROW_G_WEB.id)).toContain("/rest/membuf/");
 
     // 出流真实入口(拿的是解析后的行)命中 ⇒ 零上游。
     const src = await resolveTranscodeInput({}, { ...ROW_G_DAV }, { buffering: true });
@@ -957,12 +975,227 @@ describe("⑩ 适应度函数:预取/播放路径边界", () => {
       await quiesce();
       expect(spy).toHaveBeenCalledTimes(1);
       const opts = spy.mock.calls[0]?.[2] as { deadlineMs?: number; stallMs?: number; retries?: number } | undefined;
-      expect(opts?.deadlineMs).toBe(PREFETCH_DEADLINE_MS); // 120s 覆写,不是播放默认 18s
-      expect(opts?.stallMs).toBe(PREFETCH_STALL_MS); // 30s 覆写,不是播放默认 10s
+      // 2026-12-01:单候选取流改为 15s 硬顶 + 2.5s 停摆(用户拍板「单候选快速失败」),
+      // 不再用整首 120s/30s 的全局档把死源耗到底;全局档只作 AbortController 兜底。
+      expect(opts?.deadlineMs).toBe(PREFETCH_CANDIDATE_DEADLINE_MS);
+      expect(opts?.stallMs).toBe(PREFETCH_CANDIDATE_STALL_MS);
       expect(opts?.retries).toBe(0); // 后台预取不走瞬时重试(同 ③)
       expect(retryLoopKeysForTest()).toEqual([]); // 红线 1 复验:共享表仍空
     } finally {
       spy.mockRestore();
     }
+  });
+});
+
+// ==================== ⑪ 按播放器分桶（2026-12-01 用户拍板） ====================
+// 事故背景：全屋组（投屏泵）、Web 客户端、独立播放器同时在播时，预取只有一条全局
+// FIFO —— 后到者的「下一首」被先进者的「再下一首」挤到后面，落点歌切过去仍要现取。
+// 现在每个在播播放器各有一个预取桶，drain 在桶之间轮转（每轮每桶只取一首），
+// 全局并发/预算闸门与同曲 inflight 去重保持不变。
+describe("⑪ 按播放器分桶的预取调度", () => {
+  /** 往曲库插一行 WebDAV 网络源（走真实取流桩）。 */
+  function seedDav(id: string): void {
+    sqlite
+      .prepare("INSERT INTO songs (id, title, path, type, size, duration, suffix) VALUES (?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING")
+      .run(id, "t-" + id, `w:davsrc:/dav/${id}.flac`, "local", 5 * MB, 200, "flac");
+  }
+  /** 队列只读视图：items[0] 是当前曲，后面是前方 N 首。 */
+  function peekOf(ids: string[]): any {
+    return { items: ids.map((songId) => ({ songId })), currentIndex: 0, playMode: "order" };
+  }
+
+  it("并发=2：A 桶与 B 桶的 depth0 都排在 A 桶 depth1 之前（轮转公平）", async () => {
+    for (const id of ["bk-cur", "bk-a1", "bk-a2", "bk-b1", "bk-b2"]) seedDav(id);
+
+    blockFirst = true;
+    // 先占一个槽（它一直卡着），让后续排程都落在「等待队列」里。
+    const warm = prefetchSong("bk-cur", "bk-warm");
+    await waitFor(() => calls.length === 1);
+
+    // A 播放器：下一首 a1（抢到第二个槽，卡住）+ 再下一首 a2（排队）。
+    prefetchUpcoming(peekOf(["bk-cur", "bk-a1", "bk-a2"]), 2, "playerA");
+    await waitFor(() => calls.length === 2);
+    // B 播放器：下一首 b1、再下一首 b2（两个槽都被占，均排队）。
+    prefetchUpcoming(peekOf(["bk-cur", "bk-b1", "bk-b2"]), 2, "playerB");
+    await new Promise((r) => setTimeout(r, 30));
+
+    const buckets = prefetchBucketsForTest();
+    const a = buckets.find((b) => b.id === "playerA")!;
+    const b = buckets.find((b) => b.id === "playerB")!;
+    expect(a.want).toEqual(["bk-a1", "bk-a2"]);
+    expect(a.queued).toEqual(["bk-a2"]); // a1 已在途
+    expect(b.want).toEqual(["bk-b1", "bk-b2"]);
+    expect(b.queued).toEqual(["bk-b1", "bk-b2"]); // 两首都还没轮到
+
+    blockFirst = false;
+    releaseFirst();
+    await waitFor(() => calls.length === 5);
+    await quiesce();
+
+    const idxOf = (id: string) => calls.findIndex((c) => c.url.endsWith(`/${id}.flac`));
+    // 轮转：a1 落地后先服务 B 桶的 depth0（b1），再回头拿 A 桶的 depth1（a2）。
+    expect(idxOf("bk-b1")).toBeGreaterThanOrEqual(0);
+    expect(idxOf("bk-b1")).toBeLessThan(idxOf("bk-a2"));
+    expect(idxOf("bk-b1")).toBeLessThan(idxOf("bk-b2"));
+    await warm;
+  });
+
+  it("同一播放器换窗口：不在新 want 里的排队项被清掉，绝不跨窗口乱灌", async () => {
+    for (const id of ["bk-cur2", "bk-a1", "bk-a2", "bk-b1"]) seedDav(id);
+
+    blockFirst = true;
+    const warm = prefetchSong("bk-cur2", "bk-warm");
+    await waitFor(() => calls.length === 1);
+
+    prefetchUpcoming(peekOf(["bk-cur2", "bk-a1", "bk-a2"]), 2, "playerA");
+    await waitFor(() => calls.length === 2); // a1 在途
+    let bucket = prefetchBucketsForTest().find((x) => x.id === "playerA")!;
+    expect(bucket.queued).toEqual(["bk-a2"]);
+
+    // 用户改进度：前方变成 b1 ⇒ a2 作废（旧窗口的「再下一首」不许继续灌）。
+    prefetchUpcoming(peekOf(["bk-cur2", "bk-b1"]), 2, "playerA");
+    bucket = prefetchBucketsForTest().find((x) => x.id === "playerA")!;
+    expect(bucket.want).toEqual(["bk-b1"]);
+    expect(bucket.queued).toEqual(["bk-b1"]);
+
+    blockFirst = false;
+    releaseFirst();
+    await quiesce();
+    expect(calls.some((c) => c.url.endsWith("/bk-a2.flac"))).toBe(false);
+    await warm;
+  });
+
+  it("桶空闲回收：10 分钟没有活动的桶整桶丢掉（含排队项）", () => {
+    // 两个桶：stale 建完后不再活动；fresh 在「10 分钟后」触发一次，drain 顺带清扫。
+    prefetchUpcoming(peekOf(["ttl-cur", "ttl-a"]), 1, "stale");
+    expect(prefetchBucketsForTest().some((b) => b.id === "stale")).toBe(true);
+
+    const realNow = Date.now();
+    const spy = vi.spyOn(Date, "now").mockReturnValue(realNow + 11 * 60_000);
+    try {
+      prefetchUpcoming(peekOf(["ttl-cur", "ttl-b"]), 1, "fresh");
+    } finally {
+      spy.mockRestore();
+    }
+    const ids = prefetchBucketsForTest().map((b) => b.id);
+    expect(ids).toContain("fresh");
+    expect(ids).not.toContain("stale");
+  });
+
+  // ---- 完整性判官必须覆盖**每一个桶**的预取（2026-12-01 用户补要求）----
+  // 分桶只改调度层：字节落地前的完整性判官在 doPrefetch 内，与桶无关 ——
+  // 两个播放器同时预取时，每一路都必须过判官，不能有任何一路绕过它直接进 membuf。
+  it("两个桶同时预取：每一路都过完整性判官（HTML 假成功全被判死、不登记）", async () => {
+    seedDav("bk-j1");
+    seedDav("bk-j2");
+    mode = "html"; // 上游把错误页当 200 返回：判官判 not-audio
+    await Promise.all([
+      prefetchSong("bk-j1", "judge-A"),
+      prefetchSong("bk-j2", "judge-B"),
+    ]);
+    await quiesce();
+    // 两路都真取到了字节（不是被闸门拦下），但都没有登记成可播预取。
+    expect(calls.length).toBe(2);
+    expect(prefetchHit("bk-j1")).toBeNull();
+    expect(prefetchHit("bk-j2")).toBeNull();
+    expect(getCachedPlayability("bk-j1")).toBe("unplayable");
+    expect(getCachedPlayability("bk-j2")).toBe("unplayable");
+  });
+
+  it("多桶命中同一首歌：共享的是**已过判官**的那份内容，不会重复下载", async () => {
+    await prefetchSong(ROW_W.id, "share-A");
+    expect(calls.length).toBe(1);
+    expect(prefetchHit(ROW_W.id)).toBeTruthy();
+    // B 播放器也要这首 ⇒ 命中同一份索引，不再下第二份（内容已在 A 桶落地时判过）。
+    await prefetchSong(ROW_W.id, "share-B");
+    expect(calls.length).toBe(1);
+    expect(prefetchHit(ROW_W.id)).toBeTruthy();
+  });
+});
+
+// ==================== ⑫ 播放结束的预取内存回收（2026-12-01 用户要求） ====================
+// 分桶后每个播放器各自预取；播放一结束（停止/清空/下线/换队）必须立刻把它名下的
+// 预取内存与索引用掉，不能等 10 分钟桶 TTL / membuf TTL 才慢慢回收。
+describe("⑫ 播放结束的预取内存回收", () => {
+  function seedDav(id: string): void {
+    sqlite
+      .prepare("INSERT INTO songs (id, title, path, type, size, duration, suffix) VALUES (?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING")
+      .run(id, "t-" + id, `w:davsrc:/dav/${id}.flac`, "local", 5 * MB, 200, "flac");
+  }
+  function peekOf(ids: string[]): any {
+    return { items: ids.map((songId) => ({ songId })), currentIndex: 0, playMode: "order" };
+  }
+
+  it("释放桶：桶删除 + 未消费的预取内存与索引立即全部回收", async () => {
+    seedDav("rm-a");
+    seedDav("rm-b");
+    prefetchUpcoming(peekOf(["rm-cur", "rm-a", "rm-b"]), 2, "player-r");
+    await quiesce();
+    expect(prefetchHit("rm-a")).toBeTruthy();
+    expect(prefetchHit("rm-b")).toBeTruthy();
+    const beforeBytes = sweepMemStreams().totalBytes;
+    expect(beforeBytes).toBeGreaterThan(0);
+
+    const r = releasePrefetchBucket("player-r");
+    expect(r.songs).toBe(2);
+    expect(r.bytes).toBe(beforeBytes);
+
+    expect(prefetchHit("rm-a")).toBeNull();
+    expect(prefetchHit("rm-b")).toBeNull();
+    expect(prefetchStats().cached).toBe(0);
+    expect(prefetchBucketsForTest().some((b) => b.id === "player-r")).toBe(false);
+    expect(sweepMemStreams().totalBytes).toBe(0); // 内存真的还给了注册表
+  });
+
+  it("共享内容不误删：A 结束只回收自己独占的，B 仍需要的保留", async () => {
+    seedDav("sh-a");
+    prefetchUpcoming(peekOf(["sh-cur", "sh-a"]), 1, "share-player-A");
+    await quiesce();
+    await prefetchSong("sh-a", "share-player-B"); // 命中同一份，但归属登记到 B
+
+    const r1 = releasePrefetchBucket("share-player-A");
+    expect(r1.songs).toBe(0); // 还有 B 需要它
+    expect(prefetchHit("sh-a")).toBeTruthy();
+
+    const r2 = releasePrefetchBucket("share-player-B");
+    expect(r2.songs).toBe(1);
+    expect(prefetchHit("sh-a")).toBeNull();
+    expect(sweepMemStreams().totalBytes).toBe(0);
+  });
+
+  it("下载途中播放结束：落地即回收，不遗留索引与内存", async () => {
+    seedDav("race-a");
+    blockFirst = true;
+    const p = prefetchSong("race-a", "race-player");
+    await waitFor(() => calls.length === 1);
+
+    const r = releasePrefetchBucket("race-player");
+    expect(r.songs).toBe(0); // 在途 → 先挂起，不计入即时回收
+
+    blockFirst = false;
+    releaseFirst();
+    await p;
+    await quiesce();
+
+    expect(prefetchHit("race-a")).toBeNull();
+    expect(prefetchStats().cached).toBe(0);
+    expect(sweepMemStreams().totalBytes).toBe(0);
+  });
+
+  it("桶空闲 TTL 回收时同步释放名下预取内存", async () => {
+    seedDav("ttl2-a");
+    prefetchUpcoming(peekOf(["ttl2-cur", "ttl2-a"]), 1, "idle-player");
+    await quiesce();
+    expect(prefetchHit("ttl2-a")).toBeTruthy();
+
+    const realNow = Date.now();
+    const spy = vi.spyOn(Date, "now").mockReturnValue(realNow + 11 * 60_000);
+    try {
+      prefetchUpcoming(peekOf(["ttl2-cur", "ttl2-b"]), 1, "fresh-player");
+    } finally {
+      spy.mockRestore();
+    }
+    expect(prefetchHit("ttl2-a")).toBeNull();
+    expect(sweepMemStreams().totalBytes).toBe(0);
   });
 });

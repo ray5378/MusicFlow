@@ -368,6 +368,11 @@ function createSendspinProxyPlayer(clientId: string): ProtocolPlayer {
       // castSession/token 是主进程状态(track_changed 检测用),必须留在本侧生成。
       const streamUrl = createCastSession(item.songId, clientId, baseUrl).streamUrl;
       emitMediaChanged(clientId, item);
+      // P0（2026-12-01）：主进程查预取索引，命中就把「整曲已在内存」的回环地址随
+      // playMedia 下发 —— 子进程据此跳过 resolvePlayableRow（240 实测 8.8s）。
+      const prefetchUrl = await import("../source/prefetchCache.js")
+        .then((m) => m.prefetchHit(item.songId))
+        .catch(() => null);
       // 子进程做推流侧全部动作(收尾旧流 → 元数据 → 入组宣告 → 后台 pump);
       // RPC 只等同步段返回,解码/推流异步进行(与 in-proc 时序一致)。
       await sendspinSupervisor.rpc("playMedia", {
@@ -375,6 +380,8 @@ function createSendspinProxyPlayer(clientId: string): ProtocolPlayer {
         ...(opts?.nextSongId ? { nextSongId: opts.nextSongId } : {}),
         // 2026-11-04 P2:主进程已裁决的源行透传子进程,避免 fork 侧二次完整探测。
         ...(opts?.resolvedRowId ? { preferRowId: opts.resolvedRowId } : {}),
+        // 预取命中(整曲在内存)—— 子进程走内存回环,不再解析/回源。
+        ...(prefetchUrl ? { prefetchUrl } : {}),
         // 倍速(2026-11-14):子进程据此给解码 af 追加 atempo,并把泵时间轴按输出流口径推进。
         ...(getPlaybackSpeed(clientId) !== 1 ? { speed: getPlaybackSpeed(clientId) } : {}),
       });

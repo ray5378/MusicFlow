@@ -390,6 +390,27 @@ interface MemStreamEntry {
 
 const memStreams = new Map<string, MemStreamEntry>();
 
+/** 内存流被回收的通知（预取索引联动用，2026-12-01）。
+ *  背景：`prefetchCache` 的 `bySong/alias` 只在 `prefetchToken` 被查到时才自愈；
+ *  sweep 回收条目后索引仍留「活条目」⇒ `aliasLive()` 恒真 ⇒ `prefetchSong` 在闸门 1
+ *  静默 return（0 字节 0 日志），真正切过去时才发现 memstream 没了、回源空窗（240 实测 1.8s）。
+ *  这里在**回收点**同步通知，索引侧据此立即删条目与别名。 */
+export type MemStreamEvictedListener = (token: string, songId?: string) => void;
+const evictListeners = new Set<MemStreamEvictedListener>();
+
+/** 注册回收监听，返回注销函数。监听器异常绝不影响回收本身。 */
+export function onMemStreamEvicted(fn: MemStreamEvictedListener): () => void {
+  evictListeners.add(fn);
+  return () => { evictListeners.delete(fn); };
+}
+
+function notifyEvicted(token: string, entry: MemStreamEntry): void {
+  if (evictListeners.size === 0) return;
+  for (const fn of evictListeners) {
+    try { fn(token, entry.songId); } catch { /* 监听器异常不影响回收 */ }
+  }
+}
+
 function memCfg() {
   return {
     ttlMs: envInt("MEMBUF_TTL_MIN", MEM_STREAM_TTL_MS / 60000) * 60000,
@@ -425,7 +446,10 @@ export function registerMemStream(
   const c = memCfg();
   const now = Date.now();
   for (const [k, v] of memStreams) {
-    if (now - v.at > c.ttlMs) memStreams.delete(k);
+    if (now - v.at > c.ttlMs) {
+      memStreams.delete(k);
+      notifyEvicted(k, v);
+    }
   }
   const full = () => memStreams.size >= c.maxEntries || memTotalBytes() + buf.length > c.maxTotalBytes;
   while (memStreams.size > 0 && full()) {
@@ -441,7 +465,9 @@ export function registerMemStream(
       }
     }
     if (victim === undefined) break; // 只剩正在消费的在用条目 → 不再驱逐
+    const victimEntry = memStreams.get(victim);
     memStreams.delete(victim);
+    if (victimEntry) notifyEvicted(victim, victimEntry);
   }
   if (full()) {
     log.warn(
@@ -477,6 +503,7 @@ export function resolveMemStream(
   if (!e) return null;
   if (now - e.at > memCfg().ttlMs) {
     memStreams.delete(token);
+    notifyEvicted(token, e);
     return null;
   }
   e.at = now;
@@ -487,6 +514,18 @@ export function resolveMemStream(
 /** 测试用:清空注册表。 */
 export function resetMemStreamsForTest(): void {
   memStreams.clear();
+}
+
+/** 立即回收单条内存流（**播放结束/预取桶释放**专用，2026-12-01）。
+ *  与 sweep 的区别：不看空闲阈值、不等 TTL —— 调用方已确认「这个播放器不会再消费它」。
+ *  回收后照常通知 evict 监听器，预取索引据此同步删条目与别名。
+ *  返回释放的字节数（条目不存在 → 0）。 */
+export function releaseMemStream(token: string): number {
+  const e = memStreams.get(token);
+  if (!e) return 0;
+  memStreams.delete(token);
+  notifyEvicted(token, e);
+  return e.buf.length;
 }
 
 // ==================== 主动回收(周期清扫) ====================
@@ -513,6 +552,7 @@ export function sweepMemStreams(now: number = Date.now()): {
     const limit = e.lastReadAt !== undefined ? Math.min(c.ttlMs, MEM_STREAM_IDLE_RECYCLE_MS) : c.ttlMs;
     if (now - idleAt > limit) {
       memStreams.delete(k);
+      notifyEvicted(k, e);
       removed++;
     }
   }

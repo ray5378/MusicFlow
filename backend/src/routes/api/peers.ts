@@ -3,6 +3,7 @@ import type { Hono } from "hono";
 import { createLogger } from "../../utils/logger.js";
 import { getBridgePeerStatus } from "../../services/airplay/protocolPlayer.js";
 import { isRecentlyBridgeSettledDlnaPeer, raopSuppressDlnaResetAfterBridge } from "../../services/airplay/bridgeSettleMarks.js";
+import { releasePrefetchBucket } from "../../services/source/prefetchCache.js";
 import {
   BusinessErrorCode,
   apiErrorStatus,
@@ -583,7 +584,7 @@ app.post("/v1/peers/:peerId/queue/transfer-from", async (c) => {
           const { prefetchSong, prefetchHit } = await import("../../services/source/prefetchCache.js");
           if (!prefetchHit(warmSongId)) {
             // 不 await:预取结果由桥的回环拉流搭车消费(见上 ②③),失败也不挡流转。
-            void prefetchSong(warmSongId).catch(() => { /* 预取失败不挡流转 */ });
+            void prefetchSong(warmSongId, toPeerId).catch(() => { /* 预取失败不挡流转 */ });
           }
         } catch { /* 预热失败不挡流转 */ }
       }
@@ -757,6 +758,8 @@ app.delete("/v1/peers/:peerId/queue", (c) => {
   } else {
     pm.localClear(peerId);
   }
+  // 清空队列 = 播放结束：立即回收该端的预取内存（localClear/clear 之外再兜一层）。
+  try { releasePrefetchBucket(isCastPeer(parsed) ? parsed.id : peerId); } catch { /* 回收失败不阻断清队列 */ }
   return c.json({ success: true });
 });
 
@@ -1103,7 +1106,11 @@ app.post("/v1/peers/:peerId/stop", async (c) => {
     }
     return c.json({ success: true, ...(transportError ? { transportError } : {}) });
   }
-  if (parsed.kind === "local") return c.json(dispatchPeerCommand(peerId, "stop"));
+  if (parsed.kind === "local") {
+    // 本机停止 = 播放结束：立即回收预取内存（队列保留，重播时按需重新预取）。
+    try { releasePrefetchBucket(peerId); } catch { /* 回收失败不阻断停止 */ }
+    return c.json(dispatchPeerCommand(peerId, "stop"));
+  }
   return c.json({ success: true });
 });
 

@@ -86,7 +86,15 @@ export type SendspinHostExtra =
    *
    *  与下面 `songUnplayable`(子→主,负缓存回传)是同一类跨进程缓存断层的**反方向**。
    *  发即忘:不需要应答,子进程没起来时 `post()` 自带兜底。 */
-  | { t: "preheat"; songId: string };
+  /** 曲末预热下推(P2 2026-12-01):主进程在曲末前 40s 把「下一首」下发给子进程,
+   *  **prefetchUrl 命中时**子进程直接以内存回环建独立解码窗口(不推帧),边界接管。
+   *
+   *  旧版(2026-10-30)只让子进程重算可播结论;240 实测它反而不在音频进程里做网络解析
+   *  (会冻结 250ms 出流定时器,2026-11-29),且 P0 起播已能命中内存 ⇒ 旧 resolve-only
+   *  链路已删除(见 child.ts / preheatChild.ts 移除记录)。
+   *
+   *  发即忘:不需要应答,子进程没起来时 `post()` 自带兜底。 */
+  | { t: "preheat"; songId: string; prefetchUrl?: string };
 
 /** 子进程 → 主进程的业务事件。 */
 export type SendspinChildEvent =

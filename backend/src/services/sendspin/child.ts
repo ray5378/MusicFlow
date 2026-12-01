@@ -28,14 +28,13 @@ import {
   installChildFatalHandlers,
   installChildMessageLoop,
   bootstrapChildDatabase,
-  ensureChildPluginLayer,
   isChildPluginLayerLoaded,
   exitChildSoon,
 } from "../rendererHost/childBootstrap.js";
 import { getServer, setServer } from "./runtime.js";
 import type { ParentToSendspinChild, SendspinChildToParent } from "./ipcProtocol.js";
 import type { SendspinChildController } from "./childMain.js";
-import { warmSongInChild } from "./preheatChild.js";
+import { prewarmNextTrackInChild } from "./streamEngine.js";
 import { startIdleReclaim } from "../rendererHost/idleReclaim.js";
 
 const LOG_NAME = "sendspin-child";
@@ -125,11 +124,10 @@ installChildFatalHandlers(LOG_NAME, LABEL);
 // 消息循环先注册:提前到达的消息交给 controller(未就绪时 controller 为 null,安全丢弃)。
 installChildMessageLoop<ParentToSendspinChild>(LOG_NAME, LABEL, async (raw) => {
   if (raw.t === "preheat") {
-    // 主进程在曲末前 9s 就算好了「可播结论」;在本进程重算一次,只为把结论落进
-    // **本进程**的 module-local 缓存 —— 泵起播才能命中 fresh-cache(详见 preheatChild.ts)。
-    // 插件层按需加载:预热本身要解析音源,必须先就绪;失败只记日志,起播时还会再兜一次。
-    await ensureChildPluginLayer({ logName: LOG_NAME, label: LABEL });
-    warmSongInChild(raw.songId);
+    // P2(2026-12-01):主进程在曲末前 40s 下发的「下一首 + 内存回环地址」。
+    // 子进程据此**提前建好独立解码窗口**(不推帧),边界处泵直接接管 —— 省掉建窗耗时。
+    // 旧版 resolve-only 预热已删除:它在音频进程里做网络解析,会冻住 250ms 出流定时器。
+    prewarmNextTrackInChild(raw.songId, raw.prefetchUrl);
     return;
   }
   if (raw.t === "cfg") {

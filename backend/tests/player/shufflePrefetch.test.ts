@@ -129,7 +129,7 @@ describe("QueueController.schedulePrefetch 顺序锁", () => {
       src.indexOf("private schedulePrefetch(") + 1200,
     );
     const ensureAt = seg.indexOf("ensureShuffleForLookahead(q)");
-    const prefetchAt = seg.indexOf("prefetchUpcoming(q)");
+    const prefetchAt = seg.indexOf("prefetchUpcoming(q, undefined, playerId)");
     expect(ensureAt).toBeGreaterThanOrEqual(0);
     expect(prefetchAt).toBeGreaterThan(ensureAt);
   });
