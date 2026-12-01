@@ -641,6 +641,23 @@ export function livenessWatchdogShouldFire(opts: {
   return opts.quietMs > opts.thresholdMs;
 }
 
+/** [2026-12-01 MA join] 组零点 → 本设备表现锚点(纯映射,可单测)。
+ *
+ *  sendspin 拥有组时间线零点 `base`(内容域 µs),桥只做 `A = base − 200ms` 的坐标
+ *  变换,不参与“组参考选在哪”。base 超过 `maxAgeMs` 视为过期(中歌重启等没有新零点的
+ *  场景),返回 null 让调用方退回旧行为;0/n 表示还没收到过零点。
+ */
+export function groupBaseAnchorUs(
+  baseUs: bigint,
+  baseAtMs: number,
+  nowMs: number,
+  maxAgeMs = 10_000,
+): bigint | null {
+  if (baseUs <= 0n) return null;
+  if (nowMs - baseAtMs > maxAgeMs) return null;
+  return baseUs - 200_000n;
+}
+
 export function planBridgeAnchor(opts: {
   firstFrameTsUs: bigint;
   latencyFrames: number;
@@ -803,10 +820,9 @@ export function planBridgeAnchor(opts: {
           const floorA = minSafeUs - opts.nowUs > keepFloorUs ? minSafeUs - opts.nowUs : keepFloorUs;
           const floorAllUs = floorA > useLeadPreLift ? floorA : useLeadPreLift;
           if (anchorUs < opts.nowUs + floorAllUs) anchorUs = opts.nowUs + floorAllUs;
-          const firstCeilUs = contentUs - 200_000n;
-          // [2026-12-01 MA join] 组零点优先:共享锚点晚于本设备首帧时**不向下裁剪**
+          // [2026-12-01 MA join] 组零点优先:即使晚于本设备首帧也**不向下裁剪**
           // (同一组内容,晚到那台跳过一小段头部),否则又变回「每台按自己首帧定锚」。
-          if (anchorUs > firstCeilUs && opts.groupAnchorUs === undefined) anchorUs = firstCeilUs;
+          // 仅当下限(minSafe/splice/keepQueueTail)更高时才由上面抬升。
         } else {
           anchorUs = opts.nowUs + useLead;
         }
@@ -2091,8 +2107,8 @@ export class BridgeSession {
     // [2026-12-01 MA join] 组时间线归 sendspin:零点由组泵经 ANCHOR 帧广播,
     // 桥只做映射 A = base − 200ms。**不再** peek/publish 组锚点 —— 那等于让桥
     // 选择组参考(16:43 两台 1.9s 分裂的根因)。
-    const baseFresh = this.groupBaseUs > 0n && Date.now() - this.groupBaseAtMs <= 10_000;
-    if (this.groupBaseUs > 0n && !baseFresh) {
+    const sharedAnchorUs = groupBaseAnchorUs(this.groupBaseUs, this.groupBaseAtMs, Date.now());
+    if (this.groupBaseUs > 0n && sharedAnchorUs === null) {
       log.warn(`[airplay-bridge] ${JSON.stringify({
         ev: "group-base-stale",
         dev: this.deviceId,
@@ -2101,7 +2117,6 @@ export class BridgeSession {
         baseVsNowMs: Math.round(Number(this.groupBaseUs - nowUs()) / 1000),
       })}`);
     }
-    const sharedAnchorUs = baseFresh ? this.groupBaseUs - 200_000n : null;
     const nowHostUs = nowUs();
     // [P0-B 2026-11-25] 保留队列(S2)与新锚点必须同源:锚点不得早于**保留队列尾**的
     // 内容时刻,否则旧曲尾被排进「未来」;也不得晚于新曲首帧 −200ms,否则新曲开头被

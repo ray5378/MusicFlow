@@ -41,14 +41,17 @@ interface Recv {
   audio: { tsUs: bigint; generation: number; sequence: number; payload: Uint8Array }[];
   boundaries: [number, string][];
   heartbeats: number[];
+  /** [2026-12-01] 组时间线零点：ANCHOR 帧 → onGroupBase(gen, base)。 */
+  groupBases: [number, bigint][];
 }
 
 function recvHandlers(): { recv: Recv; handlers: BridgeServerHandlers } {
-  const recv: Recv = { audio: [], boundaries: [], heartbeats: [] };
+  const recv: Recv = { audio: [], boundaries: [], heartbeats: [], groupBases: [] };
   const handlers: BridgeServerHandlers = {
     onAudio: (a) => { recv.audio.push(a); },
     onBoundary: (gen, reason) => { recv.boundaries.push([gen, reason]); },
     onHeartbeat: (gen) => { recv.heartbeats.push(gen); },
+    onGroupBase: (gen, base) => { recv.groupBases.push([gen, base]); },
   };
   return { recv, handlers };
 }
@@ -109,6 +112,22 @@ describe("bridgeMember:socket 会合 + CONFIG 握手(§4.1)", () => {
     const st = member.stats();
     expect(st.droppedFrames).toBe(0);
     expect(st.sentFrames).toBeGreaterThanOrEqual(2);
+  });
+
+  it("notifyGroupBase:ANCHOR 以当前代次送达,base 逐位一致,0 不发", async () => {
+    const { server, member, recv } = await startPair();
+    member.notifyGeneration(9, "track");
+    member.start();
+    await until(() => server.stats().sessionsAccepted === 1, "accepted");
+
+    const base = 833_517_858_000n;
+    member.notifyGroupBase(base);
+    await until(() => recv.groupBases.length >= 1, "group-base");
+    expect(recv.groupBases[0]).toEqual([9, base]);
+
+    member.notifyGroupBase(0n); // 空零点不发送
+    await new Promise((r) => setTimeout(r, 50));
+    expect(recv.groupBases).toHaveLength(1);
   });
 
   it("notifyGeneration:清旧代次队列,BOUNDARY 先行,新帧 generation/sequence 重置", async () => {

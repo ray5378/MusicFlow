@@ -132,7 +132,7 @@ describe("bridgeChannel:28B 帧编解码(§4.2)", () => {
     expect(() => new FrameDecoder().push(badVersion)).toThrow(/version/);
 
     const badType = Buffer.from(good);
-    badType[5] = 6; // 超出 1..5
+    badType[5] = 7; // 超出 1..6(AUDIO..ANCHOR,2026-12-01 新增 ANCHOR=6)
     expect(() => new FrameDecoder().push(badType)).toThrow(/type/);
 
     const bigLen = Buffer.from(good);

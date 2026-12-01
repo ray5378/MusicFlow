@@ -168,9 +168,10 @@ describe("late-join 回填的边界", () => {
 
   it("回填量受设备容量钳制(不把设备一次灌满 → 逐帧拒收)", async () => {
     const g = groupWith();
-    // 成员宣告 200KB 容量:实测码率 = 400B / (4096/48000 s) ≈ 4687 B/s
-    //   ⇒ 可用时长 = 0.6 × 200000 / 4687 ≈ 25.6s(小于环里约 29.9s)
-    g.add(conn("A", "flac", { capacity: 200_000 }));
+    // 成员宣告 120KB 容量:实测码率 = 400B / (4096/48000 s) ≈ 4687 B/s
+    //   ⇒ 可用时长 = 0.95 × 120000 / 4687 ≈ 24.3s(小于 30s 上限、也小于环里约 29.9s)
+    // [2026-12-01] 余量 0.6→0.95 后,200KB 会算出 ~40s 被 30s 上限吞掉,故改用 120KB。
+    g.add(conn("A", "flac", { capacity: 120_000 }));
     await fill(g, 350);
 
     expect(g.capacityLimitedPrefillMs()).toBeLessThan(PREFILL_BUFFER_MAX_MS);

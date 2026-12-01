@@ -84,25 +84,26 @@ describe("capacityLimitedPrefillMs", () => {
     expect(groupWith([member("flac")]).capacityLimitedPrefillMs()).toBe(PREFILL_BUFFER_MAX_MS);
   });
 
-  // 比例 0.6 = DEVICE_BUFFER_HEADROOM_RATIO(见其注释:真机灌满 100% 会被设备
-  // 逐帧拒收 `Failed to send audio chunk`,10s 档实测 66% 占用才干净)。
-  it("★ 真机 1.6MB + PCM:钳到 5 秒(1600000 × 0.6 / 192000)", () => {
-    expect(groupWith([member("pcm", 1_600_000)]).capacityLimitedPrefillMs()).toBe(5000);
+  // 比例 0.95 = DEVICE_BUFFER_HEADROOM_RATIO(2026-12-01 由 0.6 上调:字节闸按
+  // 真实压缩字节判定,设备硬上限仍由 canAccept ① 按 100% 兜底,故只留 5% 余量)。
+  it("★ 真机 1.6MB + PCM:钳到 ~7.9 秒(1600000 × 0.95 / 192000)", () => {
+    // 1600000 × 0.95 / 192000 × 1000 = 7916.67 → floor 7916
+    expect(groupWith([member("pcm", 1_600_000)]).capacityLimitedPrefillMs()).toBe(7916);
   });
 
-  it("★ 真机 1.6MB + FLAC:按 0.7 × PCM 名义码率钳到 ~7.1 秒", () => {
-    // 1600000 × 0.6 / 134400 × 1000 = 7142.857 → floor 7142
-    expect(groupWith([member("flac", 1_600_000)]).capacityLimitedPrefillMs()).toBe(7142);
+  it("★ 真机 1.6MB + FLAC:按 0.7 × PCM 名义码率钳到 ~11.3 秒", () => {
+    // 1600000 × 0.95 / 134400 × 1000 = 11309.52 → floor 11309
+    expect(groupWith([member("flac", 1_600_000)]).capacityLimitedPrefillMs()).toBe(11309);
   });
 
-  it("★ 真机实测路径:FLAC 105052 B/s → 约 9.1 秒(实测安全水位 10s 之内)", () => {
+  it("★ 真机实测路径:FLAC 105052 B/s → 约 14.5 秒(0.95 口径安全水位 15s 之内)", () => {
     const g = groupWith([member("flac", 1_600_000)]);
     (g as any).pushedSamples = 48_000 * 10; // 10s
     (g as any).pushedBytes = 1_050_520; // 105052 B/s
-    // 1600000 × 0.6 / 105052 × 1000 = 9138.4 → floor 9138
-    expect(g.capacityLimitedPrefillMs()).toBe(9138);
-    // 必须严格小于真机验证过干净的水位(10s),否则就是把设备灌满的老问题。
-    expect(g.capacityLimitedPrefillMs()).toBeLessThan(10_000);
+    // 1600000 × 0.95 / 105052 × 1000 = 14469.0 → floor 14469
+    expect(g.capacityLimitedPrefillMs()).toBe(14469);
+    // 必须严格小于「按 0.95 余量换算的上界」,否则就是把设备灌满的老问题。
+    expect(g.capacityLimitedPrefillMs()).toBeLessThan(15_000);
   });
 
   it("容量大到装得下 30 秒 → 仍受 30s 时长上限约束(两把尺取小)", () => {
@@ -111,15 +112,15 @@ describe("capacityLimitedPrefillMs", () => {
   });
 
   it("容量小到换算不足下限 → 抬到下限,绝不返回 0/负数", () => {
-    // 25000 × 0.6 / 192000 × 1000 = 78.1 → 已低于下限 → 取下限
-    expect(groupWith([member("pcm", 25_000)]).capacityLimitedPrefillMs()).toBe(PREFILL_BUFFER_MIN_MS);
+    // 25000 × 0.95 / 192000 × 1000 = 123.7 → floor 123(仍高于 100ms 下限)
+    expect(groupWith([member("pcm", 25_000)]).capacityLimitedPrefillMs()).toBe(123);
     // 极度离谱的 1B → 同样钳到下限,不当成「不填充」
     expect(groupWith([member("pcm", 1)]).capacityLimitedPrefillMs()).toBe(PREFILL_BUFFER_MIN_MS);
   });
 
   it("多成员取最小容量 → 最保守的水位", () => {
-    // 960000 × 0.6 / 192000 = 3.0s
-    expect(groupWith([member("pcm", 1_600_000), member("pcm", 960_000)]).capacityLimitedPrefillMs()).toBe(3000);
+    // 960000 × 0.95 / 192000 = 4.75s
+    expect(groupWith([member("pcm", 1_600_000), member("pcm", 960_000)]).capacityLimitedPrefillMs()).toBe(4750);
   });
 });
 
@@ -136,9 +137,10 @@ describe("pushMeter 生命周期", () => {
   it("实测码率参与钳制:码率越高,同容量装得下的秒数越少", () => {
     const g = groupWith([member("flac", 1_600_000)]);
     const before = g.capacityLimitedPrefillMs();
-    // 模拟「实测压缩很差」= 码率翻倍 → 容量换算出的秒数减半。
+    // 模拟「实测压缩变差」= 170KB/s(仍 < 0.95×PCM 的合理性阈值)→ 秒数变少。
+    // 超过 182400 B/s 视为异常测量,会被回落名义值(见 capacityRateBytesPerSec)。
     (g as any).pushedSamples = 48_000 * 10; // 10s
-    (g as any).pushedBytes = 134_400 * 10 * 2; // 268800 B/s
+    (g as any).pushedBytes = 170_000 * 10; // 170000 B/s
     expect(g.capacityLimitedPrefillMs()).toBeLessThan(before);
   });
 });
