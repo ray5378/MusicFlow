@@ -873,12 +873,14 @@ console.log("===== ㉑ 验收10:传输恢复守卫(30s) + rejoin 上限(2) + deb
     "debug 注入口缺 childMain case / control 入口 / debug 前缀",
   );
   // ---- 既有新增机制查漏(第一轮复采已验证的信号,钉住防回退) ----
+  // 2026-12-01「组时间线零点归 sendspin」改判:group-anchor-floormiss 更名为
+  // group-base-floormiss(base 来自组泵 ANCHOR 广播,桥只做映射),ev 名同步更新。
   check(
-    "复采信号钉: track-reanchor / boundary-reanchor / anchor-splice / group-anchor-floormiss 四类诊断在场",
+    "复采信号钉: track-reanchor / boundary-reanchor / anchor-splice / group-base-floormiss 四类诊断在场",
     bs.includes('ev: "track-reanchor"')
       && bs.includes('ev: "boundary-reanchor"')
       && bs.includes('ev: "anchor-splice"')
-      && bs.includes('ev: "group-anchor-floormiss"'),
+      && bs.includes('ev: "group-base-floormiss"'),
     "四类复采信号缺一(复采脚本依赖这些 ev 名)",
   );
 }
@@ -976,15 +978,18 @@ console.log("===== ⑳ D4~D9:组时间线唯一(D4/D5/D7/D8)+ 成员补偿必生
     "缺 BridgeGroupAnchorRegistry 或 peek 的可达性校验",
   );
   check(
-    "D7: 先 peek 共享锚点、未命中才 publish 本设备规划值(同组同 gen 只有一个锚点;[验收6/MA A] publish 携带组级 lead)",
-    /this\.groupAnchors!\.peek\(\s*this\.opts\.groupKey!\s*,\s*this\.generation\s*,\s*nowHostUs\s*,\s*floorLeadUs\s*\)/.test(bs) &&
-      /this\.groupAnchors!\.publish\(\s*this\.opts\.groupKey!\s*,\s*this\.generation\s*,\s*plan\.anchorUs\s*,\s*plan\.commandedLeadUs\s*\)/.test(bs),
-    "peek / publish 调用形态不符(共享锚点可能只剩一头)",
+    "D7(2026-12-01 MA join 改判): 组时间线零点只来自 sendspin ANCHOR 广播(base),桥 join 映射、不得自建 peek/publish 共享锚点",
+    /groupBaseAnchorUs\(\s*this\.groupBaseUs\s*,\s*this\.groupBaseAtMs\s*,\s*Date\.now\(\)\s*\)/.test(bs) &&
+      /groupAnchorUs:\s*sharedAnchorUs\s*\?\?\s*undefined/.test(bs) &&
+      !/groupAnchors!?\.peek\(/.test(bs) &&
+      !/groupAnchors!?\.publish\(/.test(bs),
+    "组 base 未接入 planBridgeAnchor,或桥仍在自建 peek/publish 共享锚点(等于桥选择组参考)",
   );
   check(
-    "D7: 共享锚点只在组同步模式 + 有 groupKey 时启用(设备组行为零变化)",
-    /bridgeSyncGroupTimelineEnabled\(\)\s*&&\s*!!this\.opts\.groupKey\s*&&\s*!!this\.groupAnchors\s*;/.test(bs),
-    "未找到 `&& bridgeSyncGroupTimelineEnabled() && !!this.opts.groupKey && !!this.groupAnchors;`",
+    "D7: 组 base 过期(stale)必须告警并让 planBridgeAnchor 退回自身规划(不得把陈旧 base 当组零点)",
+    /ev:\s*"group-base-stale"/.test(bs) &&
+      /this\.groupBaseUs\s*>\s*0n\s*&&\s*sharedAnchorUs\s*===\s*null/.test(bs),
+    "缺 group-base-stale 告警或过期分支(陈旧 base 会被当成组零点)",
   );
   check(
     "D7: 管理器以 new BridgeSession(opts, this.groupAnchors, this.groupBoundaries) 注入两本登记册",

@@ -1135,14 +1135,14 @@ console.log("===== G18 跨进程判死回传 + 起播前完整性预检(第六�
     `childMain 回传 ${childSinkN} 处(应 ≥2)`,
   );
   // --- c) 起播前第六闸(保守四条 + 有界等待) ---
-  const preBody = bodyByName(qc, /private async precheckIntegrity\(songId: string, songRow: any/);
+  const preBody = bodyByName(qc, /private async precheckIntegrity\(/);
   const gateCond = !!preBody
     && /known === "unplayable"/.test(preBody)
     && /known !== "unknown" && known !== "transient"/.test(preBody)
     && /!\(dur > 0\)/.test(preBody)
     && /startsWith\("web:"\)/.test(preBody);
   const bounded = !!preBody
-    && /withTimeout\(prefetchSong\(songId\), waitMs/.test(preBody)
+    && /withTimeout\(prefetchSong\(songId(?:,\s*[^)]*)?\), waitMs/.test(preBody)
     && /Math\.min\(9000, Number\(cfg\.precheckWaitMs\)/.test(preBody)
     && /catch \{/.test(preBody);
   check(
@@ -1150,7 +1150,7 @@ console.log("===== G18 跨进程判死回传 + 起播前完整性预检(第六�
     gateCond && bounded,
     `四条=${gateCond} 有界+兜底=${bounded} ⇒ 缺保守条件 = 误杀正常歌;无上界 = playCurrent 被永久占用(2026-10-21 事故)`,
   );
-  const iPre = qc.indexOf("this.precheckIntegrity(item.songId, songRow)");
+  const iPre = qc.indexOf("this.precheckIntegrity(item.songId, songRow");
   const iRes = qc.indexOf("resolvePlayableRow(item.songId)");
   check(
     "第六闸挂在 judgePlayable 内且先于 resolvePlayableRow(判死就不必再走换源探测)",
@@ -1158,7 +1158,9 @@ console.log("===== G18 跨进程判死回传 + 起播前完整性预检(第六�
     `预检@${iPre} 换源@${iRes}`,
   );
   // --- d) 预取闸门 0:已判死不下字节 ---
-  const g0Sync = /if \(playabilityReader\?\.\(songId\) === "unplayable"\) return Promise\.resolve\(\);/.test(pfG18);
+  // 2026-12-01:requestPrefetch 改返回 "skip"|"queued"|"inflight"|"cached" 字符串
+  // （同步闸不再返回 Promise），闸门语义不变：已判死一个字节都不下。
+  const g0Sync = /if \(playabilityReader\?\.\(songId\) === "unplayable"\) return "skip";/.test(pfG18);
   const g0Auth = /playabilityReader = sf0\.getCachedPlayability;/.test(pfG18)
     && count(pfG18, "已判死(unplayable),跳过预取") >= 1;
   check(
