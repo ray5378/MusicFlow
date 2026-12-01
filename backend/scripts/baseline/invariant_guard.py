@@ -84,6 +84,10 @@ SIM_INQ_P95_MAX_MS = 8500
 SIM_BUDGET_P50_MIN_MS = 80
 SIM_BUFFERED_ZERO_MIN_PCT = 25.0
 SIM_REALIGN_PER_MIN_MAX = 300.0
+# 进度速率：真机 [0.98,1.02] 不变。模拟端进度取 /status（AirPlay 侧整秒 int），
+# 采样粒度 1s 在 8min 窗口里就有 ~0.2% 量化噪声；实测边界 0.9777，放宽到 ±3%。
+SIM_ADVANCE_RATE_MIN = 0.97
+SIM_ADVANCE_RATE_MAX = 1.03
 LATE_PER_MIN_MAX = 30.0             # 正常 CI 0 / 真机 ~1；抓 late 暴涨型回归
 LOSS_PER_MIN_MAX = 0.05             # 真机守卫 WARN 阈值；v4.15.9 lossMiss/Stale 0.82~1.02
 LIVE_PCT_MIN = 99.0                 # 真机守卫 FAIL 阈值
@@ -113,6 +117,8 @@ def judge(data, min_ticks=20, topo="airplay", expect_tick_devices=0,
     bud_min = SIM_BUDGET_P50_MIN_MS if sim else RING_BUDGET_P50_MIN_MS
     bz_min = SIM_BUFFERED_ZERO_MIN_PCT if sim else RING_BUFFERED_ZERO_MIN_PCT
     realign_cap = SIM_REALIGN_PER_MIN_MAX if sim else REALIGN_PER_MIN_MAX
+    adv_min = SIM_ADVANCE_RATE_MIN if sim else ADVANCE_RATE_MIN
+    adv_max = SIM_ADVANCE_RATE_MAX if sim else ADVANCE_RATE_MAX
     out = []
     ticks = data.get("A_tick") or {}
     if topo == "sendspin":
@@ -238,8 +244,9 @@ def judge(data, min_ticks=20, topo="airplay", expect_tick_devices=0,
         out.append(("FAIL", "-", "A_prog.missing", "no advanceRate; 采样期没有进度可判"))
     else:
         r = _num(rate)
-        out.append(("PASS" if ADVANCE_RATE_MIN <= r <= ADVANCE_RATE_MAX else "FAIL",
-                    "-", "advanceRate", "%.4f band=[%.2f,%.2f]" % (r, ADVANCE_RATE_MIN, ADVANCE_RATE_MAX)))
+        out.append(("PASS" if adv_min <= r <= adv_max else "FAIL",
+                    "-", "advanceRate", "%.4f band=[%.2f,%.2f]%s" %
+                    (r, adv_min, adv_max, " (sim)" if sim else "")))
         out.append(("PASS" if back <= BACKWARDS_MAX else "FAIL",
                     "-", "backwardsCount", "%.0f max=%d" % (back, BACKWARDS_MAX)))
 

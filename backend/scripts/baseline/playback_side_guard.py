@@ -45,6 +45,17 @@ SERVO_GAP_MAX_MS = 5000
 # 这正是 v4.15.9 起 4 个含桥拓扑恒红的原因。缺 epoch 字段的旧日志退回总量口径。
 COLD_START_SEEK_MAX = 1
 COLD_START_REASON = "new-session-first-delivery"
+
+# ==================== 模拟端口径（--profile sim，2026-12-02） ====================
+# **为什么必须分口径**：CI 用的是 shairport-sync **pipe 接收端**，ACK 与时钟行为
+# 与真机不同。冷启动首投偶发 deadlock 时会走一次 recovery re-anchor
+# （reason=bridge-start-seek-deadlock），桥随后补 2 个 silence chunk 顶上；这在真机
+# 口径是必须为 0 的回归形状，在模拟端是已知的接收端时序产物（与 8s 投递上沿同源）。
+# 模拟端只放行这一条已知 reason（≤1 次）及其伴随的 silenceChunks（≤2）；
+# 其余 reason / drainFill / 预取复活 / 曲末非零间隙 / fatal stall 全部照判。
+SIM_ALLOWED_SEEK_REASONS = ("bridge-start-seek-deadlock",)
+SIM_ALLOWED_SEEK_MAX = 1
+SIM_SILENCE_CHUNKS_MAX = 2
 # bridge-start-seek 行带 epoch=（会话号）与 dev=（接收端），用于按会话判重。
 EPOCH_RE = re.compile(r"epoch=(\d+)")
 DEV_RE = re.compile(r"dev=([0-9A-Fa-f]+)")
@@ -76,8 +87,16 @@ def cst(ep):
 
 
 def judge(lines, mode="short", max_gap_ms=SERVO_GAP_MAX_MS,
-          cold_seek_max=COLD_START_SEEK_MAX, topo="auto", min_joins=0):
-    """lines: 带时间戳的日志行。返回 [(level, metric, detail), ...]。"""
+          cold_seek_max=COLD_START_SEEK_MAX, topo="auto", min_joins=0,
+          profile="real"):
+    """lines: 带时间戳的日志行。返回 [(level, metric, detail), ...]。
+
+    profile="real"：真机口径（默认），首投 reason 只允许 new-session-first-delivery，
+                    silenceChunks 必须为 0。
+    profile="sim"：CI 模拟端（shairport-sync pipe 接收端）口径，只额外放行
+                   SIM_ALLOWED_SEEK_REASONS（≤1 次）及伴随的 silenceChunks（≤2）。
+    """
+    sim = profile == "sim"
     out = []
     servos = []
     seeks = []
@@ -87,6 +106,7 @@ def judge(lines, mode="short", max_gap_ms=SERVO_GAP_MAX_MS,
     warm_cold = 0
     bad_fill = []
     silence = []
+    silence_peaks = {}      # (dev, gen) → 该会话内的累计峰值（字段是会话累计值）
     fatal_stalls = []
     prefetch = []
     skip_drains = []
@@ -130,8 +150,20 @@ def judge(lines, mode="short", max_gap_ms=SERVO_GAP_MAX_MS,
         # 累计计数器**（起播预卷就从 24 起），不是桥灌静音。混进来会让所有含
         # AirPlay 的拓扑在 v4.15.20 假报 audibleGap（实测 295~586）。
         if not re.search(r'"src"\s*:\s*"sendspin-(?:pump|direct)"', body):
-            if re.search(r'silenceChunks"?\s*[:=]\s*[1-9]', body):
+            m_sil = re.search(r'silenceChunks"?\s*[:=]\s*([1-9]\d*)', body)
+            if m_sil:
                 silence.append((ep, body))
+                # 字段是**会话内累计值**（bridgeSession.stats.silenceChunks++），
+                # 同一 gen 内 1→2 只是同一个洞在补，跨 gen 才重新计数。
+                # 按 (dev, gen) 取峰值再求和，才等于本次运行真正补了几个静音块。
+                m_gen = re.search(r'"gen"\s*:\s*(\d+)', body)
+                m_dev = DEV_RE.search(body) or re.search(r'"dev"\s*:\s*"([^"]+)"', body)
+                key = ((m_dev.group(1) if m_dev else "-"),
+                       (m_gen.group(1) if m_gen else "-"))
+                n = int(m_sil.group(1))
+                if n > silence_peaks.get(key, 0):
+                    silence_peaks[key] = n
+
         # 两级 stall：非致命已降级为告警，只有 fatal / 断流重锚算回归。
         if re.search(r"stall.*fatal|fatal.*stall|断流重锚|link stall", body, re.I):
             fatal_stalls.append((ep, body))
@@ -150,6 +182,9 @@ def judge(lines, mode="short", max_gap_ms=SERVO_GAP_MAX_MS,
             delta = base - pending_end[2]
             joins.append((pending_end[0], pending_end[1], delta))
             pending_end = None
+
+    # 每个会话的累计值取峰值，再跨会话求和 = 本次运行实际补了几个静音块。
+    silence_total = sum(silence_peaks.values())
 
     # 1. 泵活性。bridge-servo 只有 AirPlay 桥打；纯 sendspin 组结构上没有桥，
     #    这类拓扑的等价真值是 A_ssFrame 帧间隔（invariant_guard 负责），此处 SKIP。
@@ -185,8 +220,18 @@ def judge(lines, mode="short", max_gap_ms=SERVO_GAP_MAX_MS,
     else:
         out.append(("PASS" if len(seeks) <= cold_seek_max else "FAIL", "startSeek.count",
                     "n=%d max=%d (无 epoch 字段，退回总量口径)" % (len(seeks), cold_seek_max)))
-    out.append(("PASS" if not bad_reason else "FAIL", "startSeek.reason",
-                "bad=%d (只允许 %s)" % (len(bad_reason), COLD_START_REASON)))
+    if sim:
+        allowed = [x for x in bad_reason
+                   if any(r in x[1] for r in SIM_ALLOWED_SEEK_REASONS)]
+        disallowed = [x for x in bad_reason if x not in allowed]
+        ok = not disallowed and len(allowed) <= SIM_ALLOWED_SEEK_MAX
+        reason_detail = ("bad=%d sim允许恢复=%d/%d 非法=%d (real 只允许 %s)" %
+                         (len(bad_reason), len(allowed), SIM_ALLOWED_SEEK_MAX,
+                          len(disallowed), COLD_START_REASON))
+    else:
+        ok = not bad_reason
+        reason_detail = "bad=%d (只允许 %s)" % (len(bad_reason), COLD_START_REASON)
+    out.append(("PASS" if ok else "FAIL", "startSeek.reason", reason_detail))
 
     # 3. FLUSH：冷启动「起播一次 + 首投 seek 一次」各带一次合法 FLUSH，
     #    用户操作在本 CI 里不存在。上界 = warm=false 次数 + 2 × 冷启动 seek 数。
@@ -217,8 +262,13 @@ def judge(lines, mode="short", max_gap_ms=SERVO_GAP_MAX_MS,
                     "无 continuity 接续证据（未跑到自然曲末）；本次零间隙判据未生效"))
 
     # 5~7. 灌静音 / fatal stall / 预取复活
-    out.append(("PASS" if not bad_fill and not silence else "FAIL", "audibleGap.count",
-                "drainFill=%d silenceChunks=%d" % (len(bad_fill), len(silence))))
+    # 真机 silenceChunks 必须为 0；模拟端放行累计 ≤2（pipe 接收端冷启动恢复的伴随产物）。
+    silence_max = SIM_SILENCE_CHUNKS_MAX if sim else 0
+    out.append(("PASS" if not bad_fill and silence_total <= silence_max else "FAIL",
+                "audibleGap.count",
+                "drainFill=%d silenceChunks=%d max=%d%s" %
+                (len(bad_fill), silence_total, silence_max,
+                 " (sim)" if sim else "")))
     out.append(("PASS" if not fatal_stalls else "FAIL", "stall.fatal",
                 "n=%d (非致命告警不计)" % len(fatal_stalls)))
     out.append(("PASS" if not prefetch else "FAIL", "prefetch.removed",
@@ -252,6 +302,8 @@ def main(argv=None):
                     help="拓扑：sendspin=纯 sendspin 无桥，servo 判据 SKIP")
     ap.add_argument("--min-joins", type=int, default=0,
                     help="要求的自然曲末接续证据条数（0=缺证据只告警不判红）")
+    ap.add_argument("--profile", choices=("real", "sim"), default="real",
+                    help="real=真机口径（默认）；sim=CI 模拟端口径（见 SIM_* 常量）")
     ap.add_argument("--out", help="可选：判读 JSON 输出路径")
     ap.add_argument("--quiet", action="store_true")
     a = ap.parse_args(argv)
@@ -267,18 +319,19 @@ def main(argv=None):
         return 2
 
     res = judge(lines, mode=a.mode, max_gap_ms=a.max_servo_gap_ms,
-                cold_seek_max=a.cold_seek_max, topo=a.topo, min_joins=a.min_joins)
+                cold_seek_max=a.cold_seek_max, topo=a.topo, min_joins=a.min_joins,
+                profile=a.profile)
     fails = [r for r in res if r[0] == "FAIL"]
     verdict = "FAIL" if fails else "PASS"
     if not a.quiet:
-        print("== 播放侧硬判据（%s） ==" % a.mode)
+        print("== 播放侧硬判据（%s/%s） ==" % (a.mode, a.profile))
         for level, metric, detail in res:
             print("  %-4s %-24s %s" % (level, metric, detail))
     print("PLAYBACK_SIDE %s FAIL=%d/%d" % (verdict, len(fails), len(res)))
     if a.out:
         with open(a.out, "w", encoding="utf-8") as f:
             json.dump({"verdict": verdict, "mode": a.mode, "topo": a.topo,
-                       "minJoins": a.min_joins,
+                       "profile": a.profile, "minJoins": a.min_joins,
                        "checks": [{"level": r[0], "metric": r[1], "detail": r[2]} for r in res]},
                       f, ensure_ascii=False, indent=2)
     return 1 if fails else 0

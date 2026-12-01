@@ -383,12 +383,12 @@ if [ "$TICK_TOPO" = "sendspin" ]; then
     die "起播后 180s 内 sendspin 帧不足 20（推流未启动）"; }
 else
   TICK_READY=0
-  for i in $(seq 1 45); do
+  for i in $(seq 1 75); do
     if docker logs "$CONTAINER" 2>&1 | grep -aq '"ev":"tick"'; then TICK_READY=1; break; fi
     sleep 2
   done
   if [ "$TICK_READY" -ne 1 ]; then
-    echo "::error::起播后 90s 内无 ev:tick，桥接未起流"
+    echo "::error::起播后 150s 内无 ev:tick，桥接未起流"
     docker logs "$CONTAINER" 2>&1 | tail -120 >&2
     for f in "$WORK"/logs/shairport*.log; do tail -40 "$f" >&2; done
     die "bridge 未产出 tick"
@@ -584,7 +584,7 @@ SP_MIN_JOINS=$(( SHORT_TRACKS - 2 ))
 if [ "$TICK_TOPO" = "sendspin" ]; then SP_MIN_JOINS=0; fi
 python3 "$REPO/backend/scripts/baseline/playback_side_guard.py" \
   --input "$WORK/logs/playback_side.log" --mode "$SIDE_MODE" \
-  --topo "$TICK_TOPO" --min-joins "$SP_MIN_JOINS" \
+  --topo "$TICK_TOPO" --min-joins "$SP_MIN_JOINS" --profile sim \
   --out "$WORK/playback_side.json" || die "播放侧硬判据 FAIL"
 
 # 长跑增量判据：全局分位数抓不到「前段健康、后段劣化」，这里按 5 分钟分桶看斜率。

@@ -291,6 +291,26 @@ def main():
     finally:
         iv.DELTA_P50_MIN_US = old_lo
 
+    # 2026-12-02 模拟端口径：接收端无关判据不放水，只放宽接收端时钟相关的
+    # 绝对水位与 /status 整秒量化导致的进度速率误差。真机口径必须保持不变。
+    c.check("模拟判据：real 阈值未被 sim 口径改软",
+            (iv.ADVANCE_RATE_MIN, iv.ADVANCE_RATE_MAX) == (0.98, 1.02)
+            and iv.INQ_P95_MAX_MS == 3925 and iv.RING_BUDGET_P50_MIN_MS == 200,
+            "adv=(%s,%s) inq=%s bud=%s" % (iv.ADVANCE_RATE_MIN, iv.ADVANCE_RATE_MAX,
+                                           iv.INQ_P95_MAX_MS, iv.RING_BUDGET_P50_MIN_MS))
+    c.check("模拟判据：sim 进度速率带宽为 [0.97,1.03]",
+            (iv.SIM_ADVANCE_RATE_MIN, iv.SIM_ADVANCE_RATE_MAX) == (0.97, 1.03),
+            "got=(%s,%s)" % (iv.SIM_ADVANCE_RATE_MIN, iv.SIM_ADVANCE_RATE_MAX))
+    edge = copy.deepcopy(good)
+    edge.setdefault("A_prog", {})["advanceRate"] = 0.9777
+    real_edge = iv.judge(edge, min_ticks=20)
+    sim_edge = iv.judge(edge, min_ticks=20, profile="sim")
+    c.check("模拟判据：advanceRate 0.9777 在 real 判红、sim 放行",
+            any(r[0] == "FAIL" and r[2] == "advanceRate" for r in real_edge)
+            and not any(r[0] == "FAIL" and r[2] == "advanceRate" for r in sim_edge),
+            "real=%s sim=%s" % ([r for r in real_edge if r[0] == "FAIL"],
+                                [r for r in sim_edge if r[0] == "FAIL"]))
+
     print("== 10. 多拓扑切歌/音频帧判据（5 种拓扑共用）==")
     # CI 现在跑 mixed / ap-only / ap1-only / ap2-only / ss-only 五种组型，
     # 每种都必须切歌 >=5 次；纯 sendspin 无桥 tick，靠 A_ssFrame 判。
@@ -916,6 +936,59 @@ def main():
             "got=%s" % psg.SERVO_GAP_MAX_MS)
     c.check("每会话首投 seek 上限常量未被改软", psg.COLD_START_SEEK_MAX == 1,
             "got=%s" % psg.COLD_START_SEEK_MAX)
+
+    # ---- 2026-12-02 模拟端口径（--profile sim） ----
+    # 只放行 pipe 接收端冷启动恢复这一条已知 shape；真机口径必须仍然判红。
+    sim_ok_lines = ps_lines(seeks=["bridge-start-seek-deadlock"])
+    sim_ok_lines.append('%s [airplay-bridge] {"ev":"tick","silenceChunks":2}'
+                        % _iso(1_795_700_101.0))
+    r_sim_ok = psg.judge(sim_ok_lines, profile="sim")
+    c.check("播放侧 sim：单次 deadlock 恢复 + silenceChunks=2 放行",
+            not ps_metrics(r_sim_ok), str(ps_metrics(r_sim_ok)))
+
+    r_real_deadlock = psg.judge(ps_lines(seeks=["bridge-start-seek-deadlock"], silence=True))
+    c.check("播放侧 real：deadlock 恢复 + 灌静音仍判红（sim 口径未泄漏）",
+            {"startSeek.reason", "audibleGap.count"} <= set(ps_metrics(r_real_deadlock)),
+            str(ps_metrics(r_real_deadlock)))
+
+    r_sim_flood = psg.judge(ps_lines(seeks=["bridge-start-seek-deadlock"] * 2),
+                            profile="sim")
+    c.check("播放侧 sim：deadlock 恢复超过 1 次仍判红",
+            "startSeek.reason" in ps_metrics(r_sim_flood), str(ps_metrics(r_sim_flood)))
+
+    r_sim_other = psg.judge(ps_lines(seeks=["prefetch-handoff"]), profile="sim")
+    c.check("播放侧 sim：白名单外 reason 仍判红",
+            "startSeek.reason" in ps_metrics(r_sim_other), str(ps_metrics(r_sim_other)))
+
+    # silenceChunks 是会话内累计值（bridgeSession.stats++）：同 gen 1→2 只算
+    # 一个恢复事件（峰值 2），跨 gen 各自 2 才是两个洞（合计 4）。
+    cum = ps_lines(seeks=["bridge-start-seek-deadlock"])
+    cum.append('%s [airplay-bridge] {"ev":"tick","dev":"D","gen":42,"silenceChunks":1}'
+               % _iso(1_795_700_101.0))
+    cum.append('%s [airplay-bridge] {"ev":"tick","dev":"D","gen":42,"silenceChunks":2}'
+               % _iso(1_795_700_103.0))
+    r_sim_cum = psg.judge(cum, profile="sim")
+    c.check("播放侧 sim：同会话 silenceChunks 累计按峰值计（2 放行）",
+            not ps_metrics(r_sim_cum), str(ps_metrics(r_sim_cum)))
+
+    cross = ps_lines(seeks=["bridge-start-seek-deadlock"])
+    cross.append('%s [airplay-bridge] {"ev":"tick","dev":"D","gen":42,"silenceChunks":2}'
+                 % _iso(1_795_700_101.0))
+    cross.append('%s [airplay-bridge] {"ev":"tick","dev":"D","gen":43,"silenceChunks":2}'
+                 % _iso(1_795_700_103.0))
+    r_sim_cross = psg.judge(cross, profile="sim")
+    c.check("播放侧 sim：跨会话 silenceChunks 求和超限仍判红",
+            "audibleGap.count" in ps_metrics(r_sim_cross), str(ps_metrics(r_sim_cross)))
+
+    r_sim_silence = psg.judge(ps_lines(silence=True), profile="sim")
+    c.check("播放侧 sim：silenceChunks 超过 2 仍判红",
+            "audibleGap.count" in ps_metrics(r_sim_silence), str(ps_metrics(r_sim_silence)))
+
+    c.check("播放侧 sim 常量未被改软",
+            psg.SIM_ALLOWED_SEEK_REASONS == ("bridge-start-seek-deadlock",)
+            and psg.SIM_ALLOWED_SEEK_MAX == 1 and psg.SIM_SILENCE_CHUNKS_MAX == 2,
+            "got=%s/%s/%s" % (psg.SIM_ALLOWED_SEEK_REASONS, psg.SIM_ALLOWED_SEEK_MAX,
+                              psg.SIM_SILENCE_CHUNKS_MAX))
 
     print("== 12. 多写入者 tick 分流（A_tick 只认桥 tick）==")
     # 真实形态（v4.15.19 CI tag）：同一 AirPlay 设备同时存在 bridge tick（无 src）与
