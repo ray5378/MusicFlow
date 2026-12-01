@@ -201,9 +201,18 @@ check(
   "容量闸丢了 ⇒ 无条件下发,设备侧 BufferTracker 拒收",
 );
 check(
-  "S4 闸②不超过桥投递游标(D <= B)",
-  !!canAccept && canAccept.includes("bridgeTrimCursorUs") && canAccept.includes("endUs > b"),
-  "桥游标闸丢了 ⇒ 直连成员比桥多收 (B,D] ⇒ ts 重叠重发/组内分叉",
+  "S4 闸②不超过投递游标(D <= B；直连成员另加 30s 上界)",
+  // 2026-11-30「直连 30s 档」把闸②改成了 limitUs = max(桥游标 B, now+30s)：
+  //   · B 更深（> now+30s）时 limit = B —— 桥游标仍是硬上界；
+  //   · B 更浅时 limit = now+30s —— 直连成员按 30s 档放宽（ESP32 自报容量需覆盖停读），
+  //     桥侧视界不变；裁环仍取 min(B, D)，不会把直连已收内容重投。
+  // 这里钉死新表达式本身（而不是某个变量名），防止闸被整体删掉或改回无上界。
+  !!canAccept &&
+    canAccept.includes("bridgeTrimCursorUs") &&
+    canAccept.includes("DIRECT_FEED_CAP_MS = 30_000") &&
+    canAccept.includes("const limitUs = b > directCapUs ? b : directCapUs") &&
+    canAccept.includes("endUs > limitUs"),
+  "桥游标闸丢了 ⇒ 直连成员越过 30s 上界/桥游标无界 ⇒ ts 重叠重发/组内分叉",
 );
 check(
   "S5 闸③设备侧期望水位(prefill 档位 = 用户旋钮)",
