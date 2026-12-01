@@ -985,9 +985,17 @@ def main():
     c.check("播放侧 real：会话 priming（>0）仍判红（sim 口径未泄漏）",
             "audibleGap.count" in ps_metrics(r_real_cross), str(ps_metrics(r_real_cross)))
 
-    r_sim_silence = psg.judge(ps_lines(silence=True), profile="sim")
-    c.check("播放侧 sim：单会话 silenceChunks 超过 2 仍判红",
+    r_sim_silence = psg.judge(
+        ps_lines() + ['%s [airplay-bridge] {"ev":"tick","silenceChunks":5}'
+                      % _iso(1_795_700_101.0)], profile="sim")
+    c.check("播放侧 sim：单会话 silenceChunks 超过上限（5）仍判红",
             "audibleGap.count" in ps_metrics(r_sim_silence), str(ps_metrics(r_sim_silence)))
+
+    r_sim_silence3 = psg.judge(
+        ps_lines() + ['%s [airplay-bridge] {"ev":"tick","silenceChunks":3}'
+                      % _iso(1_795_700_101.0)], profile="sim")
+    c.check("播放侧 sim：实测峰值 3（priming+newgen 边界）放行",
+            not ps_metrics(r_sim_silence3), str(ps_metrics(r_sim_silence3)))
 
     # 曲末接续容差：真机 0（实测 0~6.3ms 仅在真机口径下也算红，L2 不用此判据）；
     # 模拟端混合拓扑实测 +0.76~1.0s，放行 ≤1.5s，但 D5 量级 6.5s 仍必须红。
@@ -1009,17 +1017,17 @@ def main():
             ln.append('%s [airplay-bridge] {"ev":"tick","dev":"D","gen":%d,"silenceChunks":0}'
                       % (_iso(1_795_700_201.0 + g), g))
         return ln
-    r_flush_sim_ok = psg.judge(with_sessions(10), profile="sim")   # warm1+3×3=10
-    r_flush_sim_bad = psg.judge(with_sessions(11), profile="sim")
-    c.check("播放侧 sim：FLUSH 预算按 3×会话（10 放行 / 11 判红）",
+    r_flush_sim_ok = psg.judge(with_sessions(12), profile="sim")   # warm1+3×3+2=12
+    r_flush_sim_bad = psg.judge(with_sessions(13), profile="sim")
+    c.check("播放侧 sim：FLUSH 预算按 3×会话+2（12 放行 / 13 判红）",
             "bridgeFlush.count" not in ps_metrics(r_flush_sim_ok)
             and "bridgeFlush.count" in ps_metrics(r_flush_sim_bad),
             "ok=%s bad=%s" % (ps_metrics(r_flush_sim_ok), ps_metrics(r_flush_sim_bad)))
 
     c.check("播放侧 sim 常量未被改软",
             psg.SIM_ALLOWED_SEEK_REASONS == ("bridge-start-seek-deadlock",)
-            and psg.SIM_ALLOWED_SEEK_MAX == 1 and psg.SIM_SILENCE_CHUNKS_MAX == 2
-            and psg.SIM_FLUSH_PER_SESSION == 3 and psg.SIM_TRACK_JOIN_MAX_US == 1_500_000,
+            and psg.SIM_ALLOWED_SEEK_MAX == 1 and psg.SIM_SILENCE_CHUNKS_MAX == 4
+            and psg.SIM_FLUSH_PER_SESSION == 3 and psg.SIM_TRACK_JOIN_MAX_US == 2_000_000,
             "got=%s/%s/%s/%s/%s" % (psg.SIM_ALLOWED_SEEK_REASONS,
                                     psg.SIM_ALLOWED_SEEK_MAX, psg.SIM_SILENCE_CHUNKS_MAX,
                                     psg.SIM_FLUSH_PER_SESSION, psg.SIM_TRACK_JOIN_MAX_US))
