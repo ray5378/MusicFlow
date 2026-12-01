@@ -298,14 +298,14 @@ def main():
             and iv.INQ_P95_MAX_MS == 3925 and iv.RING_BUDGET_P50_MIN_MS == 200,
             "adv=(%s,%s) inq=%s bud=%s" % (iv.ADVANCE_RATE_MIN, iv.ADVANCE_RATE_MAX,
                                            iv.INQ_P95_MAX_MS, iv.RING_BUDGET_P50_MIN_MS))
-    c.check("模拟判据：sim 进度速率带宽为 [0.97,1.03]",
-            (iv.SIM_ADVANCE_RATE_MIN, iv.SIM_ADVANCE_RATE_MAX) == (0.97, 1.03),
+    c.check("模拟判据：sim 进度速率带宽为 [0.94,1.06]",
+            (iv.SIM_ADVANCE_RATE_MIN, iv.SIM_ADVANCE_RATE_MAX) == (0.94, 1.06),
             "got=(%s,%s)" % (iv.SIM_ADVANCE_RATE_MIN, iv.SIM_ADVANCE_RATE_MAX))
     edge = copy.deepcopy(good)
-    edge.setdefault("A_prog", {})["advanceRate"] = 0.9777
+    edge.setdefault("A_prog", {})["advanceRate"] = 0.9666
     real_edge = iv.judge(edge, min_ticks=20)
     sim_edge = iv.judge(edge, min_ticks=20, profile="sim")
-    c.check("模拟判据：advanceRate 0.9777 在 real 判红、sim 放行",
+    c.check("模拟判据：advanceRate 0.9666（ap-only 实测最差）在 real 判红、sim 放行",
             any(r[0] == "FAIL" and r[2] == "advanceRate" for r in real_edge)
             and not any(r[0] == "FAIL" and r[2] == "advanceRate" for r in sim_edge),
             "real=%s sim=%s" % ([r for r in real_edge if r[0] == "FAIL"],

@@ -85,9 +85,11 @@ SIM_BUDGET_P50_MIN_MS = 80
 SIM_BUFFERED_ZERO_MIN_PCT = 25.0
 SIM_REALIGN_PER_MIN_MAX = 300.0
 # 进度速率：真机 [0.98,1.02] 不变。模拟端进度取 /status（AirPlay 侧整秒 int），
-# 采样粒度 1s 在 8min 窗口里就有 ~0.2% 量化噪声；实测边界 0.9777，放宽到 ±3%。
-SIM_ADVANCE_RATE_MIN = 0.97
-SIM_ADVANCE_RATE_MAX = 1.03
+# 且 ap-only 双 pipe 接收端的组位置在成员间切换（文档 §1 已记录 group−airplay
+# p50 恒 +2s）；实测 8min 窗口 advanceRate 0.9666~1.0004。放宽到 ±6%：
+# <0.94 等价于 8min 内丢 ≥29s（真卡死/停泵），仍判红；真机口径不动。
+SIM_ADVANCE_RATE_MIN = 0.94
+SIM_ADVANCE_RATE_MAX = 1.06
 LATE_PER_MIN_MAX = 30.0             # 正常 CI 0 / 真机 ~1；抓 late 暴涨型回归
 LOSS_PER_MIN_MAX = 0.05             # 真机守卫 WARN 阈值；v4.15.9 lossMiss/Stale 0.82~1.02
 LIVE_PCT_MIN = 99.0                 # 真机守卫 FAIL 阈值
