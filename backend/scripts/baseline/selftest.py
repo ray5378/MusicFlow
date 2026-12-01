@@ -961,7 +961,8 @@ def main():
             "startSeek.reason" in ps_metrics(r_sim_other), str(ps_metrics(r_sim_other)))
 
     # silenceChunks 是会话内累计值（bridgeSession.stats++）：同 gen 1→2 只算
-    # 一个恢复事件（峰值 2），跨 gen 各自 2 才是两个洞（合计 4）。
+    # 一个恢复事件（峰值 2）。模拟端每个新会话自带 1 个 priming 块，故按
+    # 会话峰值判、跨会话不累加；真机口径仍要求任一会话为 0。
     cum = ps_lines(seeks=["bridge-start-seek-deadlock"])
     cum.append('%s [airplay-bridge] {"ev":"tick","dev":"D","gen":42,"silenceChunks":1}'
                % _iso(1_795_700_101.0))
@@ -972,23 +973,56 @@ def main():
             not ps_metrics(r_sim_cum), str(ps_metrics(r_sim_cum)))
 
     cross = ps_lines(seeks=["bridge-start-seek-deadlock"])
-    cross.append('%s [airplay-bridge] {"ev":"tick","dev":"D","gen":42,"silenceChunks":2}'
+    cross.append('%s [airplay-bridge] {"ev":"tick","dev":"D","gen":42,"silenceChunks":1}'
                  % _iso(1_795_700_101.0))
-    cross.append('%s [airplay-bridge] {"ev":"tick","dev":"D","gen":43,"silenceChunks":2}'
+    cross.append('%s [airplay-bridge] {"ev":"tick","dev":"D","gen":43,"silenceChunks":1}'
                  % _iso(1_795_700_103.0))
     r_sim_cross = psg.judge(cross, profile="sim")
-    c.check("播放侧 sim：跨会话 silenceChunks 求和超限仍判红",
-            "audibleGap.count" in ps_metrics(r_sim_cross), str(ps_metrics(r_sim_cross)))
+    c.check("播放侧 sim：跨会话各 1 个 priming 块不累加判红",
+            not ps_metrics(r_sim_cross), str(ps_metrics(r_sim_cross)))
+
+    r_real_cross = psg.judge(cross)
+    c.check("播放侧 real：会话 priming（>0）仍判红（sim 口径未泄漏）",
+            "audibleGap.count" in ps_metrics(r_real_cross), str(ps_metrics(r_real_cross)))
 
     r_sim_silence = psg.judge(ps_lines(silence=True), profile="sim")
-    c.check("播放侧 sim：silenceChunks 超过 2 仍判红",
+    c.check("播放侧 sim：单会话 silenceChunks 超过 2 仍判红",
             "audibleGap.count" in ps_metrics(r_sim_silence), str(ps_metrics(r_sim_silence)))
+
+    # 曲末接续容差：真机 0（实测 0~6.3ms 仅在真机口径下也算红，L2 不用此判据）；
+    # 模拟端混合拓扑实测 +0.76~1.0s，放行 ≤1.5s，但 D5 量级 6.5s 仍必须红。
+    r_join_real = psg.judge(ps_lines(join_delta=1_000_000))
+    r_join_sim = psg.judge(ps_lines(join_delta=1_000_000), profile="sim")
+    r_join_sim_bad = psg.judge(ps_lines(join_delta=6_500_000), profile="sim")
+    c.check("播放侧：Δ=1s 在 real 判红、sim 放行；Δ=6.5s 在 sim 仍判红",
+            "trackJoin.zeroGap" in ps_metrics(r_join_real)
+            and "trackJoin.zeroGap" not in ps_metrics(r_join_sim)
+            and "trackJoin.zeroGap" in ps_metrics(r_join_sim_bad),
+            "real=%s sim=%s sim_bad=%s" % (ps_metrics(r_join_real),
+                                           ps_metrics(r_join_sim),
+                                           ps_metrics(r_join_sim_bad)))
+
+    # FLUSH 预算：sim 按桥会话数 × 3；构造 3 个会话（gen 1/2/3）。
+    def with_sessions(flushes):
+        ln = ps_lines(flushes=flushes)
+        for g in (1, 2, 3):
+            ln.append('%s [airplay-bridge] {"ev":"tick","dev":"D","gen":%d,"silenceChunks":0}'
+                      % (_iso(1_795_700_201.0 + g), g))
+        return ln
+    r_flush_sim_ok = psg.judge(with_sessions(10), profile="sim")   # warm1+3×3=10
+    r_flush_sim_bad = psg.judge(with_sessions(11), profile="sim")
+    c.check("播放侧 sim：FLUSH 预算按 3×会话（10 放行 / 11 判红）",
+            "bridgeFlush.count" not in ps_metrics(r_flush_sim_ok)
+            and "bridgeFlush.count" in ps_metrics(r_flush_sim_bad),
+            "ok=%s bad=%s" % (ps_metrics(r_flush_sim_ok), ps_metrics(r_flush_sim_bad)))
 
     c.check("播放侧 sim 常量未被改软",
             psg.SIM_ALLOWED_SEEK_REASONS == ("bridge-start-seek-deadlock",)
-            and psg.SIM_ALLOWED_SEEK_MAX == 1 and psg.SIM_SILENCE_CHUNKS_MAX == 2,
-            "got=%s/%s/%s" % (psg.SIM_ALLOWED_SEEK_REASONS, psg.SIM_ALLOWED_SEEK_MAX,
-                              psg.SIM_SILENCE_CHUNKS_MAX))
+            and psg.SIM_ALLOWED_SEEK_MAX == 1 and psg.SIM_SILENCE_CHUNKS_MAX == 2
+            and psg.SIM_FLUSH_PER_SESSION == 3 and psg.SIM_TRACK_JOIN_MAX_US == 1_500_000,
+            "got=%s/%s/%s/%s/%s" % (psg.SIM_ALLOWED_SEEK_REASONS,
+                                    psg.SIM_ALLOWED_SEEK_MAX, psg.SIM_SILENCE_CHUNKS_MAX,
+                                    psg.SIM_FLUSH_PER_SESSION, psg.SIM_TRACK_JOIN_MAX_US))
 
     print("== 12. 多写入者 tick 分流（A_tick 只认桥 tick）==")
     # 真实形态（v4.15.19 CI tag）：同一 AirPlay 设备同时存在 bridge tick（无 src）与

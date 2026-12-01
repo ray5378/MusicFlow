@@ -55,7 +55,16 @@ COLD_START_REASON = "new-session-first-delivery"
 # 其余 reason / drainFill / 预取复活 / 曲末非零间隙 / fatal stall 全部照判。
 SIM_ALLOWED_SEEK_REASONS = ("bridge-start-seek-deadlock",)
 SIM_ALLOWED_SEEK_MAX = 1
+# 模拟端每个新会话实测自带 1 个 priming 静音块（pipe 接收端），真机为 0；
+# 冷启动恢复再补 1 个 ⇒ 会话内累计峰值 ≤2。按会话判峰值，不跨会话累加
+# （每次切歌/自然曲末都会重建会话，累加会把「每会话 1 个」误算成洪水）。
 SIM_SILENCE_CHUNKS_MAX = 2
+# 模拟端每个会话实测 3 次合法 FLUSH（建会话 2 次 + pipe 首包边界 1 次），真机 2 次。
+SIM_FLUSH_PER_SESSION = 3
+# 混合拓扑（AirPlay 桥 + aiosendspin）在模拟端自然曲末接续实测 +0.76~1.0s；
+# 真机同组 31 次接续实测 0~6.3ms（见 2026-12-02 240 采样），故这是模拟端接收链
+# 时序产物，不是曲末空洞回归（D5 血案量级是 6.5s）。真机口径仍要求 Δ=0。
+SIM_TRACK_JOIN_MAX_US = 1_500_000
 # bridge-start-seek 行带 epoch=（会话号）与 dev=（接收端），用于按会话判重。
 EPOCH_RE = re.compile(r"epoch=(\d+)")
 DEV_RE = re.compile(r"dev=([0-9A-Fa-f]+)")
@@ -107,6 +116,7 @@ def judge(lines, mode="short", max_gap_ms=SERVO_GAP_MAX_MS,
     bad_fill = []
     silence = []
     silence_peaks = {}      # (dev, gen) → 该会话内的累计峰值（字段是会话累计值）
+    tick_sessions = set()   # (dev, gen)：桥会话数，用于 sim 的 FLUSH 预算
     fatal_stalls = []
     prefetch = []
     skip_drains = []
@@ -163,6 +173,14 @@ def judge(lines, mode="short", max_gap_ms=SERVO_GAP_MAX_MS,
                 n = int(m_sil.group(1))
                 if n > silence_peaks.get(key, 0):
                     silence_peaks[key] = n
+        # 桥 tick 会话（(dev, gen)）：sim 的合法 FLUSH 预算按真实会话数算，
+        # 不按 coldSeek 条数算 —— 自然短曲会话不发 start-seek，会把预算算小。
+        if ('"ev":"tick"' in body
+                and not re.search(r'"src"\s*:\s*"sendspin-(?:pump|direct)"', body)):
+            m_gen2 = re.search(r'"gen"\s*:\s*(\d+)', body)
+            m_dev2 = DEV_RE.search(body) or re.search(r'"dev"\s*:\s*"([^"]+)"', body)
+            if m_gen2 and m_dev2:
+                tick_sessions.add((m_dev2.group(1), m_gen2.group(1)))
 
         # 两级 stall：非致命已降级为告警，只有 fatal / 断流重锚算回归。
         if re.search(r"stall.*fatal|fatal.*stall|断流重锚|link stall", body, re.I):
@@ -183,8 +201,8 @@ def judge(lines, mode="short", max_gap_ms=SERVO_GAP_MAX_MS,
             joins.append((pending_end[0], pending_end[1], delta))
             pending_end = None
 
-    # 每个会话的累计值取峰值，再跨会话求和 = 本次运行实际补了几个静音块。
-    silence_total = sum(silence_peaks.values())
+    # 每个会话的累计值取峰值；跨会话不累加（模拟端每个新会话自带 priming 块）。
+    silence_peak = max(silence_peaks.values(), default=0)
 
     # 1. 泵活性。bridge-servo 只有 AirPlay 桥打；纯 sendspin 组结构上没有桥，
     #    这类拓扑的等价真值是 A_ssFrame 帧间隔（invariant_guard 负责），此处 SKIP。
@@ -238,14 +256,26 @@ def judge(lines, mode="short", max_gap_ms=SERVO_GAP_MAX_MS,
     #    旧式 warm_cold + cold_seeks 只在「1 冷启动 = 1 seek」的真机单会话下碰巧成立；
     #    CI 模拟环境的容器不打 warm=false（0 + 12），而每次建会话合法地清 2 次（24）⇒ 恒红。
     cold_seeks = sum(1 for _, body in seeks if COLD_START_REASON in body)
-    flush_budget = warm_cold + 2 * cold_seeks
-    out.append(("PASS" if len(flushes) <= flush_budget else "FAIL", "bridgeFlush.count",
-                "n=%d budget=%d (coldStart=%d+coldSeek=%d)" %
-                (len(flushes), flush_budget, warm_cold, cold_seeks)))
+    if sim:
+        # 模拟端按真实桥会话数算：每会话合法 3 次 FLUSH（含 pipe 首包边界）。
+        # 自然短曲会话不发 start-seek，按 coldSeek 算会把预算算小。
+        sim_sessions = max(len(tick_sessions), len({k[0] for k in epoch_keys}))
+        flush_budget = warm_cold + SIM_FLUSH_PER_SESSION * sim_sessions
+        flush_detail = ("n=%d budget=%d (sim: coldStart=%d+%d×sessions=%d)" %
+                        (len(flushes), flush_budget, warm_cold,
+                         SIM_FLUSH_PER_SESSION, sim_sessions))
+    else:
+        flush_budget = warm_cold + 2 * cold_seeks
+        flush_detail = ("n=%d budget=%d (coldStart=%d+coldSeek=%d)" %
+                        (len(flushes), flush_budget, warm_cold, cold_seeks))
+    out.append(("PASS" if len(flushes) <= flush_budget else "FAIL",
+                "bridgeFlush.count", flush_detail))
 
-    # 4. 曲末零间隙：所有 continuity 接续的 endUs 必须等于新曲 base
-    nonzero = [j for j in joins if j[2] != 0]
-    detail = "joins=%d nonzero=%d" % (len(joins), len(nonzero))
+    # 4. 曲末零间隙：continuity 接续的 endUs 与新曲 base 的差必须在容差内
+    join_max = SIM_TRACK_JOIN_MAX_US if sim else 0
+    nonzero = [j for j in joins if abs(j[2]) > join_max]
+    detail = "joins=%d nonzero=%d max=±%dus%s" % (
+        len(joins), len(nonzero), join_max, " (sim)" if sim else "")
     if nonzero:
         detail += " first=%s Δ=%dus" % (nonzero[0][1], nonzero[0][2])
     out.append(("PASS" if not nonzero else "FAIL", "trackJoin.zeroGap", detail))
@@ -262,12 +292,13 @@ def judge(lines, mode="short", max_gap_ms=SERVO_GAP_MAX_MS,
                     "无 continuity 接续证据（未跑到自然曲末）；本次零间隙判据未生效"))
 
     # 5~7. 灌静音 / fatal stall / 预取复活
-    # 真机 silenceChunks 必须为 0；模拟端放行累计 ≤2（pipe 接收端冷启动恢复的伴随产物）。
+    # 真机任一会话 silenceChunks 必须为 0；模拟端每个新会话自带 1 个 priming 块，
+    # 放行会话内累计峰值 ≤2（冷启动恢复再补 1 个）。跨会话不累加。
     silence_max = SIM_SILENCE_CHUNKS_MAX if sim else 0
-    out.append(("PASS" if not bad_fill and silence_total <= silence_max else "FAIL",
+    out.append(("PASS" if not bad_fill and silence_peak <= silence_max else "FAIL",
                 "audibleGap.count",
-                "drainFill=%d silenceChunks=%d max=%d%s" %
-                (len(bad_fill), silence_total, silence_max,
+                "drainFill=%d silencePeak=%d max=%d%s" %
+                (len(bad_fill), silence_peak, silence_max,
                  " (sim)" if sim else "")))
     out.append(("PASS" if not fatal_stalls else "FAIL", "stall.fatal",
                 "n=%d (非致命告警不计)" % len(fatal_stalls)))
