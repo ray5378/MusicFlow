@@ -73,6 +73,34 @@ export function buildSongsPage(qp: {
   // 排序字段对应的排序列;未知字段回退为按名称
   const sortCol = (SORT_COLUMNS[sortField] || songs.title) as any;
   const orderBy = sortOrder === "desc" ? desc(sortCol) : asc(sortCol);
+  // ==================== 搜索相关度排序(2026-12-02) ====================
+  // 旧行为:带 query 时也按「标题字面序」排(默认 sortField=name)。SQLite 按 UTF-8
+  // 字节序比较中文,完全不对应"命中程度":搜「泪海」共 53 首,专辑名叫《泪海》但
+  // 歌名无关的曲目(《不要用我的爱来伤害我》《八月一日加减法》…)排在前 14,
+  // 真正的《泪海》(许茹芸)掉到第 15 位 —— 而 App 本地搜索只取前 12 条,原唱
+  // 一条都看不到。
+  // 现在:query 非空且用户**没有显式指定排序字段**时,按相关度分档:
+  //   0 歌名完全等于 → 1 歌手名完全等于 → 2 歌名前缀 → 3 歌手前缀
+  //   → 4 专辑名完全等于 → 5 歌名包含 → 6 歌手包含 → 7 专辑包含
+  // 同档按标题、id 升序(加 id 是为了分页稳定,避免同档次顺序漂移)。
+  // 显式 sortField(网页端默认 name)与 sort=recentAdded 一律保持原语义。
+  const explicitSort = !!sortField && !!SORT_COLUMNS[sortField];
+  const searchOrder: any[] | null = query && !explicitSort
+    ? [
+        sql`CASE
+          WHEN lower(trim(${songs.title})) = lower(${query}) THEN 0
+          WHEN lower(trim(${songs.artist})) = lower(${query}) THEN 1
+          WHEN ${songs.title} LIKE ${query + "%"} THEN 2
+          WHEN ${songs.artist} LIKE ${query + "%"} THEN 3
+          WHEN lower(trim(${songs.album})) = lower(${query}) THEN 4
+          WHEN ${songs.title} LIKE ${"%" + query + "%"} THEN 5
+          WHEN ${songs.artist} LIKE ${"%" + query + "%"} THEN 6
+          ELSE 7 END`,
+        asc(songs.title),
+        asc(songs.id),
+      ]
+    : null;
+  const pageOrder: any[] = searchOrder ?? [orderBy];
   // SQL-level filtering + pagination (avoids loading the whole table into memory)
   // 分区隔离:音乐面恒带 kind='music',学习内容只在学习入口出现。
   const conds: any[] = [eq(songs.kind, "music")];
@@ -99,8 +127,8 @@ export function buildSongsPage(qp: {
         ? db.select().from(songs).where(where).orderBy(desc(songs.createdAt)).limit(pageSize).offset(safeStart).all()
         : db.select().from(songs).orderBy(desc(songs.createdAt)).limit(pageSize).offset(safeStart).all())
     : (where
-        ? db.select().from(songs).where(where).orderBy(orderBy).limit(pageSize).offset(start).all()
-        : db.select().from(songs).orderBy(orderBy).limit(pageSize).offset(start).all());
+        ? db.select().from(songs).where(where).orderBy(...pageOrder).limit(pageSize).offset(start).all()
+        : db.select().from(songs).orderBy(...pageOrder).limit(pageSize).offset(start).all());
   // Batch album existence lookups for songs without their own cover (avoids N+1
   // album queries on every page). 这里只判定专辑行是否存在,不判断它有没有封面:
   // 具体图片一律由 getCoverArt 的 al- 分支解析(专辑自带封面 → 回退同专辑首支带
@@ -145,9 +173,24 @@ export function buildAlbumsPage(qp: {
     : db.select({ n: sql<number>`count(*)` }).from(albums).get();
   const total = totalRow?.n ?? 0;
   const start = (page - 1) * pageSize;
+  // 搜索相关度(2026-12-02):专辑搜索旧行为按入库时间倒序,与命中程度无关 ——
+  // 《泪海》在 8 张命中专辑里排最后。改为:名称完全等于 → 歌手完全等于 → 名称前缀
+  // → 歌手前缀 → 其余;同档按名称、id 升序。无 query 时保持入库时间倒序。
+  const albumOrder: any[] = query
+    ? [
+        sql`CASE
+          WHEN lower(trim(${albums.name})) = lower(${query}) THEN 0
+          WHEN lower(trim(${albums.artist})) = lower(${query}) THEN 1
+          WHEN ${albums.name} LIKE ${query + "%"} THEN 2
+          WHEN ${albums.artist} LIKE ${query + "%"} THEN 3
+          ELSE 4 END`,
+        asc(albums.name),
+        asc(albums.id),
+      ]
+    : [desc(albums.createdAt)];
   const rows = where
-    ? db.select().from(albums).where(where).orderBy(desc(albums.createdAt)).limit(pageSize).offset(start).all()
-    : db.select().from(albums).orderBy(desc(albums.createdAt)).limit(pageSize).offset(start).all();
+    ? db.select().from(albums).where(where).orderBy(...albumOrder).limit(pageSize).offset(start).all()
+    : db.select().from(albums).orderBy(...albumOrder).limit(pageSize).offset(start).all();
   // 收藏标记:按当前页专辑 ID 批量查收藏表(避免每行一次查询)。
   const albumStarredSet = new Set<string>();
   if (userId && rows.length) {

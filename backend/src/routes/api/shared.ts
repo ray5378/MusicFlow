@@ -344,7 +344,18 @@ export function buildArtistList(cacheKey: string, query: string): typeof artists
   const fetched = query
     ? db.select().from(artists).where(like(artists.name, `%${query}%`)).all()
     : db.select().from(artists).all();
-  const sorted = fetched.sort((a, b) => (a.name || "").localeCompare(b.name || ""));
+  // 2026-12-02 搜索相关度:名称完全等于关键词 → 以关键词开头 → 其余,同档再按
+  // localeCompare。旧实现只有字母序,搜「许茹芸」时同名前缀的长名字会排到前面。
+  const q = query.trim().toLowerCase();
+  const rank = (name: string | null): number => {
+    const n = (name || "").trim().toLowerCase();
+    if (!q || n === q) return 0;
+    if (n.startsWith(q)) return 1;
+    return 2;
+  };
+  const sorted = fetched.sort(
+    (a, b) => rank(a.name) - rank(b.name) || (a.name || "").localeCompare(b.name || ""),
+  );
   setArtistList(cacheKey, sorted);
   return sorted;
 }

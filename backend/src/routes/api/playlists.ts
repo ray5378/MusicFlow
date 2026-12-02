@@ -101,9 +101,20 @@ export function buildPlaylistsPage(qp: {
     case "name_asc":     orderByExpr = [asc(playlists.name)]; break;
     case "name_desc":    orderByExpr = [desc(playlists.name)]; break;
     default: {
+      // 搜索相关度(2026-12-02):带 query 时,名称完全等于 → 以关键词开头 → 其余,
+      // 同档再走「每日推荐优先 + 最近更新」。旧行为只有每日推荐优先 + 时间倒序,
+      // 搜「泪海」时名字就叫《泪海》的歌单可能被一堆名字里带泪海的新歌单压到后面。
+      const relevance = query
+        ? sql`CASE
+            WHEN lower(trim(${playlists.name})) = lower(${query}) THEN 0
+            WHEN ${playlists.name} LIKE ${query + "%"} THEN 1
+            ELSE 2 END`
+        : null;
       const dailyOrder = sql`CASE WHEN ${playlists.comment} LIKE ${`%${dailyRecommendTag() || "每日推荐"}%`} AND ${playlists.name} = ${dailyRecommendTag() || "每日推荐"} THEN 0 ELSE 1 END`;
       const recency = sql`COALESCE(${playlists.updatedAt}, ${playlists.createdAt})`;
-      orderByExpr = [dailyOrder, desc(recency)];
+      orderByExpr = relevance
+        ? [relevance, dailyOrder, desc(recency)]
+        : [dailyOrder, desc(recency)];
     }
   }
   const rows = (where
