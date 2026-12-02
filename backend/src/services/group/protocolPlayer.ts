@@ -15,6 +15,7 @@ import { getAirPlayStatus, isAirPlayDeviceDisabled, isAirplayBridgeEnabled, isBr
 import { bridgeSocketPath } from "../airplay/bridgeChannel.js";
 import { raopProbeDevice, retryBridgePrepareWithProbe, isBridgeHandshakeDeviceError } from "../airplay/raopProbe.js";
 import { getAirPlayDevice, rescanAirPlayDevices } from "../airplay/discovery.js";
+import { airplayLinkAvailability } from "../airplay/bridgeHealth.js";
 import type { BridgeSocketSpec } from "../sendspin/bridgeAttach.js";
 import { getSendspinFront, sendspinGroupBridgeSync } from "../sendspin/index.js";
 import { sendspinGroupName } from "../sendspin/playerCore.js";
@@ -387,6 +388,9 @@ export async function notifyAirplayDeviceOnline(deviceId: string): Promise<numbe
         log.info(`[group][bridge] ${g.id}: 设备上线补桥 device=${deviceId}(本曲剩余部分恢复出声)`);
       }
     } catch (e) {
+      // 独立通知条件 D(2026-12-02):在播组内补桥失败立即计一次链路失败 ——
+      // 设备网络层在线但 AirPlay 服务端口关闭时,这是最早、最确定的信号。
+      airplayLinkAvailability.note(deviceId, false);
       log.warn(`[group][bridge] ${g.id}: 上线补桥失败 device=${deviceId}: ${(e as Error)?.message || e}`);
     }
   }

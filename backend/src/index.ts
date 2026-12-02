@@ -504,9 +504,15 @@ getEventManager().on("device_list_changed", () => {
 import { startAirPlayService, wireAirPlayPersistence, loadPersistedAirPlayDevices, isAirPlayDeviceDisabled, isAirPlayEnabled, listAirPlayDevices } from "./services/airplay/control.js";
 import { getAirPlayDevices, getAirPlayDevice, onAirPlayEvent } from "./services/airplay/discovery.js";
 import { splitGroupMembers, startBridgeRouteReconciler } from "./services/group/protocolPlayer.js";
-import { startNotifyMonitor } from "./services/notifications.js";
+import { startNotifyMonitor, resolveNotifyDeviceIp } from "./services/notifications.js";
 import { registerNotifySources } from "./services/notifySources.js";
-import { bridgeAvailability } from "./services/airplay/bridgeHealth.js";
+import {
+  bridgeAvailability,
+  bridgeHealth,
+  airplayLinkAvailability,
+  mergeAvailabilityRows,
+  startAirplayLinkProbe,
+} from "./services/airplay/bridgeHealth.js";
 import { scheduleBootClearProbes } from "./services/airplay/raopProbe.js";
 // AirPlay 渲染器插件默认关闭(插件管理页开关):开启才启动 mDNS 服务与设备注册,
 // 关闭时零常驻资源(无网络监听/定时器/会话/peer/player)。
@@ -644,9 +650,41 @@ startBridgeRouteReconciler();
 // B1 边界:通知核心不直接 import services/airplay/*,由装配层注入设备列表与可用性快照。
 registerNotifySources({
   listDevices: listAirPlayDevices,
-  availability: () => bridgeAvailability.all(),
+  // 两份并列来源合并：桥侧状态机(A/B/C) + 链路探活(D，设备在线但服务端口不可达)。
+  availability: () => mergeAvailabilityRows(bridgeAvailability.all(), airplayLinkAvailability.all()),
 });
 startNotifyMonitor();
+
+// 独立通知条件 D(2026-12-02):主进程直接探活「在播组内 AirPlay 成员」的 RTSP 端口。
+// 不依赖子进程 bridgeStats —— 设备可能根本没有桥会话（服务端口关闭，桥永远建不起来）。
+if (isAirPlayEnabled()) {
+  startAirplayLinkProbe({
+    devices: () => {
+      const out: { deviceId: string; host: string; port: number }[] = [];
+      const seen = new Set<string>();
+      for (const g of getGroupManager().list()) {
+        let snap: ReturnType<ReturnType<typeof getQueueController>["snapshot"]> | undefined;
+        try {
+          snap = getQueueController().snapshot(g.id);
+        } catch {
+          continue;
+        }
+        if (!snap?.isActive || snap.currentIndex < 0) continue;
+        for (const id of splitGroupMembers(g.id).airplay) {
+          if (seen.has(id)) continue;
+          const d = listAirPlayDevices().find((x) => x.id === id);
+          const host = d?.host || resolveNotifyDeviceIp(id);
+          if (!host) continue;
+          seen.add(id);
+          out.push({ deviceId: id, host, port: d?.port || 5000 });
+        }
+      }
+      return out;
+    },
+    // 有活桥（10s 内有 tick 且设备仍有余量）⇒ 链路必然可达，不再开 socket。
+    isHealthy: (deviceId) => bridgeHealth.aliveIds(10_000)[deviceId] === true,
+  });
+}
 
 /** 解析队列 key(裸设备 id 或裸组 id)所落物理接收端的 host(IP/主机名)。
  *  仅供重启恢复的 per-host 互斥使用。
