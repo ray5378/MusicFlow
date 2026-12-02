@@ -9,8 +9,9 @@
 //     排空它纯属白等(实测白等 1.72s,桥侧 `bridge pacing rebase: +2987790µs`);
 //     再叠一道排空安全上限(`BRIDGE_END_DRAIN_SAFE_MAX_MS` = 8s,排空期间队列只出不进),
 //     两端取小。
-//   - 混合组 / 纯直连组:直连 sendspin 设备的缓冲**确实需要真排空**,砍短会切掉曲尾
-//     ⇒ 必须与改动前逐字节一致(不钳制、不打钳制日志)。
+//   - 纯直连组:直连 sendspin 设备的缓冲**确实需要真排空**,砍短会切掉曲尾 ⇒ 不钳制。
+//   - 有桥混合组:设备只收到桥投递游标 B 之前的内容(直连 D==B),按 B−now 钳制;
+//     拿不到游标时退回原值。
 //
 // 本文件两层验证:
 //   ① 纯函数 `capEndDrainMs`(判据 + 数值 + 边界 + 非法输入);
@@ -28,6 +29,7 @@ vi.mock("../../src/services/sendspin/index.js", () => ({
 }));
 
 import { GroupPump, overridePumpSource } from "../../src/services/sendspin/streamEngine.js";
+import { nowUs } from "../../src/utils/hostClock.js";
 import { capEndDrainMs } from "../../src/services/airplay/bridgeMath.js";
 import {
   BRIDGE_END_DRAIN_MARGIN_MS,
@@ -145,7 +147,7 @@ describe("capEndDrainMs:曲末排空量的纯桥组投递上界(纯函数)", () 
 type GroupShape = "pureBridge" | "mixed" | "direct" | "legacyStub";
 
 /** 最小 stub group:只提供 pushLoop 真正会调的接口(其余走可选调用的兜底)。 */
-function makeGroup(shape: GroupShape) {
+function makeGroup(shape: GroupShape, bridgeCursorLeadMs?: number) {
   const frames: bigint[] = [];
   const over: Record<string, unknown> = {};
   if (shape === "pureBridge") {
@@ -158,6 +160,9 @@ function makeGroup(shape: GroupShape) {
     over.hasBridges = () => false;
     over.hasDirectMembers = () => false;
   } // legacyStub:两个方法都不提供(旧桩,可选链自动退化成「无桥」)
+  if (bridgeCursorLeadMs !== undefined) {
+    over.bridgeTrimCursorUs = () => nowUs() + BigInt(Math.round(bridgeCursorLeadMs * 1000));
+  }
   const g: Record<string, any> = {
     positionMs: 0,
     timelineBaseUs: 0n,
@@ -202,7 +207,7 @@ async function waitInactive(pump: GroupPump, ms: number, what: string): Promise<
 }
 
 const DRAIN_STD_RE = /等设备播完缓冲 (\d+)ms 后再收流/;
-const DRAIN_CLAMP_RE = /纯桥组,排空量按桥投递上界钳制 (\d+)ms → (\d+)ms/;
+const DRAIN_CLAMP_RE = /(?:纯桥组|有桥混合组),排空量按桥投递上界钳制 (\d+)ms → (\d+)ms/;
 
 interface RunOpts {
   /** 注入音源时长(ms)。 */
@@ -212,6 +217,8 @@ interface RunOpts {
   prefillMs: number;
   /** 推流倍速(SENDSPIN_PUSH_SPEED),用于把真实等待压到测试可接受量级。 */
   speed: number;
+  /** 可选:模拟桥投递游标 B 相对 now 的前沿(ms);缺省 = 无实测游标。 */
+  bridgeCursorLeadMs?: number;
 }
 
 /** 跑一次完整 pushLoop(注入音源 → 自然曲终 → 曲末排空 → 退出),返回日志与测量值。 */
@@ -230,7 +237,7 @@ async function runPump(opts: RunOpts) {
     durationMs: 0, // 时长未知口径:按 EOF 收尾(不触发提前 EOF 判死)
   }));
   const recs: LogRec[] = [];
-  const { g, frames } = makeGroup(opts.shape);
+  const { g, frames } = makeGroup(opts.shape, opts.bridgeCursorLeadMs);
   const pump = new GroupPump(makeServer(recs), g);
   try {
     // ⚠️ play() 只**启动** pushLoop(推进循环 fire-and-forget),必须 waitInactive 等它收尾,
@@ -323,18 +330,40 @@ describe("pushLoop 曲末排空:纯桥组 ⇒ 按投递上界钳制(日志 + 真
   }, 30_000);
 });
 
-describe("pushLoop 曲末排空:混合组 / 纯直连组行为零变化", () => {
+describe("pushLoop 曲末排空:有桥混合组按游标钳制 / 纯直连组原值", () => {
   const speed = 8;
   const prefillMs = 10_000;
 
-  it("混合组(有桥且有直连成员)⇒ 不钳制、不打钳制日志,排空量取原值", async () => {
+  it("混合组但拿不到桥游标 ⇒ 不钳制,退回原值", async () => {
     const out = await runPump({ sourceMs: 12_000, shape: "mixed", prefillMs, speed });
     expect(out.frames).toHaveLength(out.totalFrames);
-    expect(clampLogOf(out.recs), "混合组不得出现钳制日志").toBeUndefined();
+    expect(clampLogOf(out.recs), "无实测游标时不得钳制").toBeUndefined();
     const waitMs = stdWaitMs(out.stdLog, out.recs);
     // 原值口径:内容域排空需求 > 排空安全上限也照旧等待(证明没被钳制)
     expect(waitMs * speed).toBeGreaterThan(BRIDGE_END_DRAIN_SAFE_MAX_MS);
     expect(capEndDrainMs(waitMs * speed, false).drainMs).toBe(waitMs * speed);
+  }, 40_000);
+
+  it("混合组 + 有桥游标(B≈6s)⇒ 按 B−800ms 钳制,不再按生产前沿干等", async () => {
+    const leadMs = 6_000;
+    const out = await runPump({
+      sourceMs: 12_000,
+      shape: "mixed",
+      prefillMs,
+      speed,
+      bridgeCursorLeadMs: leadMs,
+    });
+    expect(out.frames).toHaveLength(out.totalFrames);
+    const rec = clampLogOf(out.recs);
+    expect(rec, "有桥混合组必须打钳制日志").toBeTruthy();
+    expect(rec!.msg).toContain("有桥混合组");
+    const m = DRAIN_CLAMP_RE.exec(rec!.msg)!;
+    const wantCap = Math.max(0, leadMs - 800);
+    expect(Number(m[2])).toBeGreaterThanOrEqual(wantCap - 10);
+    expect(Number(m[2])).toBeLessThanOrEqual(wantCap + 10);
+    // 必须小于纯桥组安全上限,证明用的是 B−now 而非 8s 兜顶
+    expect(Number(m[2])).toBeLessThan(BRIDGE_END_DRAIN_SAFE_MAX_MS);
+    expect(stdWaitMs(out.stdLog, out.recs)).toBe(Math.round(Number(m[2]) / speed));
   }, 40_000);
 
   it("纯直连组(hasBridges=false)⇒ 不钳制,且与旧桩(无判据)等待量一致", async () => {

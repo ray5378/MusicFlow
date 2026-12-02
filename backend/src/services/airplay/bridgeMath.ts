@@ -160,22 +160,36 @@ export interface EndDrainCap {
  *  `min(contentMs − MARGIN, SAFE_MAX)`,且不得为负。
  *  推导与真机判据(退出后 8.06s 断料 ⇒ 可承诺 8000ms)见 rates.ts 该常量注释。
  *
- *  **非纯桥组**(混合组 / 纯直连组)一律原值返回 —— 直连 sendspin 设备的缓冲确实有
- *  ~9.78s,提前 advance 会让 `BOUNDARY{track}` 的 `player.flush()` 切掉它的尾巴,
- *  行为必须与引入本函数前逐字节一致。
+ *  **纯直连组**(无桥)一律原值返回 —— 直连 sendspin 设备的缓冲确实有 ~9.78s,
+ *  提前 advance 会让 `BOUNDARY{track}` 的 `player.flush()` 切掉它的尾巴。
+ *  **有桥的混合组**则由调用方传入 `deliverableCapMs`(= 桥投递游标 B − now):
+ *  直连成员与桥共用同一条投递前沿(D==B),B 之后的内容任何设备都没收到,
+ *  按生产前沿干等只会让设备提前 ~20s 放空(240 实测 sendspin 空洞 23.9s)。
  *
  *  @param rawDrainMs 排空需求(ms);非有限值/≤0 一律归 0。
  *  @param pureBridge 是否纯桥组(调用方按 hasBridges / hasDirectMembers 判定)。
+ *  @param deliverableCapMs 可选:有桥组的可投递前沿(ms)。缺省 = 不钳制。
  */
-export function capEndDrainMs(rawDrainMs: number, pureBridge: boolean): EndDrainCap {
+export function capEndDrainMs(
+  rawDrainMs: number,
+  pureBridge: boolean,
+  deliverableCapMs?: number,
+): EndDrainCap {
   const contentMs = Number.isFinite(rawDrainMs) && rawDrainMs > 0 ? rawDrainMs : 0;
-  if (!pureBridge) return { contentMs, drainMs: contentMs, clamped: false };
-  // Math.max(..., 0):contentMs 可能小于余量 ⇒ 结果是 0 而不是负数(负等待无意义)。
-  const drainMs = Math.max(
-    Math.min(contentMs - BRIDGE_END_DRAIN_MARGIN_MS, BRIDGE_END_DRAIN_SAFE_MAX_MS),
-    0,
-  );
-  return { contentMs, drainMs, clamped: drainMs < contentMs };
+  if (pureBridge) {
+    // Math.max(..., 0):contentMs 可能小于余量 ⇒ 结果是 0 而不是负数(负等待无意义)。
+    const drainMs = Math.max(
+      Math.min(contentMs - BRIDGE_END_DRAIN_MARGIN_MS, BRIDGE_END_DRAIN_SAFE_MAX_MS),
+      0,
+    );
+    return { contentMs, drainMs, clamped: drainMs < contentMs };
+  }
+  if (deliverableCapMs !== undefined && Number.isFinite(deliverableCapMs)) {
+    const cap = Math.max(0, deliverableCapMs);
+    const drainMs = Math.min(contentMs, cap);
+    return { contentMs, drainMs, clamped: drainMs < contentMs };
+  }
+  return { contentMs, drainMs: contentMs, clamped: false };
 }
 
 /** RAOP 发送节拍:sendAt(t) = audibleAt(t) − L − SAFETY(§3.3)。 */

@@ -2406,9 +2406,22 @@ export class GroupPump {
           //   RTP 完全静默 3~7s);再以桥队列硬上限兜顶(排空期间 pushLoop 已退出、队列只进不出)。
           //   ⚠️ 混合组/纯直连组**必须原值**:直连 sendspin 设备的缓冲真有 ~9.78s,提前 advance
           //   会被 BOUNDARY{track} 的 player.flush() 砍掉尾巴(见上方「只等超出旧水位的那部分」)。
-          const pureBridge =
-            this.group.hasBridges?.() === true && this.group.hasDirectMembers?.() !== true;
-          const drainCap = capEndDrainMs(rawDrainMs, pureBridge);
+          const hasBridges = this.group.hasBridges?.() === true;
+          const pureBridge = hasBridges && this.group.hasDirectMembers?.() !== true;
+          // [2026-12-02 全屋 sendspin 空洞] 有桥组的设备只能收到桥投递游标 B 之前的
+          // 内容(直连成员 D==B),而 rawDrainMs 取的是泵的**生产前沿**(可领先 30s)。
+          // 混合组原先按 raw 原值排空 ⇒ 泵干等 30s、设备 ~8s 就放空,直连成员实测
+          // 空洞 23.9s。这里用 B−now(再扣 ANCHOR_SAFE_LEAD)钳制;无桥纯直连组仍
+          // 原值(设备确实能持 30s)。
+          const bridgeCursor = this.group.bridgeTrimCursorUs?.() ?? null;
+          const deliverableCapMs =
+            hasBridges && bridgeCursor !== null && bridgeCursor > 0n
+              ? Math.max(
+                  0,
+                  Number(bridgeCursor - nowUs()) / 1000 - ANCHOR_SAFE_LEAD_US / 1000,
+                )
+              : undefined;
+          const drainCap = capEndDrainMs(rawDrainMs, pureBridge, deliverableCapMs);
           const extraDrainMs =
             Math.min(drainCap.drainMs, PREFILL_BUFFER_MAX_MS) / (this.speed > 0 ? this.speed : 1);
           if (prefillEnabled() && extraDrainMs > 0) {
@@ -2417,7 +2430,7 @@ export class GroupPump {
               logSafe(
                 this.server,
                 "info",
-                `sendspin 曲末排空:纯桥组,排空量按桥投递上界钳制 ` +
+                `sendspin 曲末排空:${pureBridge ? "纯桥组" : "有桥混合组"},排空量按桥投递上界钳制 ` +
                   `${Math.round(drainCap.contentMs)}ms → ${Math.round(drainCap.drainMs)}ms song=${this.songId}`,
               );
             }
