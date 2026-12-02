@@ -147,8 +147,7 @@ export const BRIDGE_STALL_FATAL_MS = 15_000;
  *  `BOUNDARY{track}` 会 `streamAborted + player.flush()` 把它直接砍掉 ⇒ 每首歌结尾
  *  少 2.5 秒(比边界静默严重得多)。勿把「需求 − 余量」和「上限 − 余量」混为一谈。
  *
- *  消费点:`bridgeMath.capEndDrainMs`(纯桥组用本余量;有桥混合组改用桥投递游标
- *  B−now 钳制;纯直连组原值)。 */
+ *  消费点:`bridgeMath.capEndDrainMs`(只对**纯桥组**生效;混合组/纯直连组一律原值)。 */
 export const BRIDGE_END_DRAIN_MARGIN_MS = 2_500;
 
 /** 纯桥组排空量的**硬上限**(ms)= 8s,**不再跟随** `BRIDGE_QUEUE_HARD_CAP_MS`。
