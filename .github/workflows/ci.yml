@@ -695,3 +695,18 @@ jobs:
           path: /tmp/vitest.log
           if-no-files-found: ignore
           retention-days: 3
+
+  # 搜索相关度排序(2026-12-02)。240 实测:搜「泪海」命中 53 首,旧排序把专辑同名
+  # 但歌名无关的曲目排在前 14,真正的原唱第 15 —— 客户端首屏 12 条里一条都看不到。
+  # 这条链的破坏是**静默的**:接口照样 200、既有测试不红,只是「搜出来第一条又不是它」。
+  # 静态钉住四处相关度排序接线(歌曲/专辑/歌手/歌单)与「显式 sortField 不被覆盖」,
+  # 行为回归见 backend/tests/routes/searchRanking.test.ts;负例自测证明守卫会红。
+  search-ranking-guard:
+    name: "搜索相关度排序守卫(完全命中优先 / 歌曲·专辑·歌手·歌单)"
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: 校验完全命中 > 前缀 > 包含的排序接线与显式排序优先级
+        run: node backend/scripts/check-search-ranking.mjs
+      - name: 校验守卫能被反例触发(自测夹具)
+        run: node backend/scripts/check-search-ranking.negtest.mjs
