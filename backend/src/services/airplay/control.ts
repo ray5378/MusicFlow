@@ -323,8 +323,10 @@ export function isBridgeOwned(deviceId: string): boolean {
  *  (RTSP 握手 + MFAB listener)→ 成功后登记 owner。 */
 /** 通知判定用:连接时记录设备最近一次可达 IP(settings 持久化,重启不丢)。
  *  用途:设备不可用时先 ping 该 IP —— ping 不通说明是用户主动关机/断电,
- *  不能发 webhook(否则会被接收端误判为故障并自动开机)。 */
-export const DEVICE_LAST_IP_SETTING_PREFIX = "device.last_ip.";
+ *  不能发 webhook(否则会被接收端误判为故障并自动开机)。
+ *  常量唯一定义在 services/notifySources.ts(B1:通知核心不得 import airplay)。 */
+import { DEVICE_LAST_IP_SETTING_PREFIX } from "../notifySources.js";
+export { DEVICE_LAST_IP_SETTING_PREFIX };
 
 export async function bridgePrepareDevice(
   deviceId: string,

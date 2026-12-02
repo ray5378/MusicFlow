@@ -556,11 +556,15 @@ export interface AvailabilityState {
 }
 export interface AvailabilityInput {
   nowMs: number;
-  /** 在播且未暂停/未重连/非 AP2 会话。 */
+  /** 在播且未暂停/未重连(AP2 会话只看 open + 未暂停)。 */
   eligible: boolean;
   sendErrors30s: number;
   consecutiveRebuildFailures: number;
   noneProbeDead: boolean;
+  /** AP2 控制面已死(feedback 心跳连续 3 次超时)⇒ 立即不可用。 */
+  controlDead?: boolean;
+  /** AP2 时钟停滞(NTP 回包 >5s 无更新)⇒ 立即不可用。 */
+  clockStalled?: boolean;
   prev: AvailabilityState;
 }
 export function computeAvailabilityState(
@@ -570,6 +574,8 @@ export function computeAvailabilityState(
   if (input.eligible && input.sendErrors30s === 0) s.lastHealthyTickAtMs = input.nowMs;
   const unavailableNow =
     input.noneProbeDead ||
+    input.controlDead === true ||
+    input.clockStalled === true ||
     input.consecutiveRebuildFailures >= 2 ||
     (s.lastHealthyTickAtMs > 0 && input.nowMs - s.lastHealthyTickAtMs >= 60_000);
   if (unavailableNow) {
@@ -1191,6 +1197,10 @@ export interface Ap2SessionLike {
   close(): Promise<void>;
   /** 会话状态(缺省按 open 处理;测试假件可省略)。 */
   readonly currentState?: Ap2StreamState;
+  /** 控制面已死(feedback 连续 3 次超时;假件可省略)。 */
+  readonly controlDead?: boolean;
+  /** 时钟停滞(NTP 回包 >5s 无更新;假件可省略)。 */
+  readonly clockStalled?: boolean;
   /** 累计统计(linkLoss 非空 = 链路已断,`ev=link-loss` 已在 AP2 侧记录)。 */
   readonly stats?: { sent: number; errors: number; lastError: string | null; linkLoss: string | null };
 }
@@ -3088,17 +3098,21 @@ export class BridgeSession {
     {
       const bridgeInQ = this.backlogMs();
       // 2026-12-02 设备可用性(通知用):只看「在播且未暂停」的桥会话。
+      // AP2 会话没有 player/aligner,判据改为 open + 未暂停;控制面/时钟信号直接入判。
       const availNowMs = Date.now();
+      const ap2 = this.ap2Session;
       const availEligible =
-        this.ap2Session === null &&
-        this.connected &&
-        this.player !== null &&
-        this.aligner !== null &&
-        !this.pausedState &&
-        !this.raopReconnectInFlight &&
-        this.raopReconnectTimer === null;
+        ap2 !== null
+          ? ap2.currentState === "open" && !this.pausedState
+          : this.connected &&
+            this.player !== null &&
+            this.aligner !== null &&
+            !this.pausedState &&
+            !this.raopReconnectInFlight &&
+            this.raopReconnectTimer === null;
       const availSendErrors = this.player?.audioSendErrors30s ?? 0;
       const noneProbeDead =
+        ap2 === null &&
         timingHeartbeatCapability(this.deviceId) === "none" &&
         noneCapabilityUnreachable(this.noneProbeFailures);
       const avail = computeAvailabilityState({
@@ -3107,6 +3121,8 @@ export class BridgeSession {
         sendErrors30s: availSendErrors,
         consecutiveRebuildFailures: this.consecutiveRebuildFailures,
         noneProbeDead,
+        controlDead: ap2?.controlDead === true,
+        clockStalled: ap2?.clockStalled === true,
         prev: {
           lastHealthyTickAtMs: this.lastHealthyTickAtMs,
           unavailableSinceMs: this.unavailableSinceMs,

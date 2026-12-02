@@ -501,10 +501,12 @@ getEventManager().on("device_list_changed", () => {
 // like DLNA devices, so queue/transport/restore all flow through the unified
 // controller; the DLNA chain is untouched (we only read DLNA's exported
 // createCastSession for stream URLs).
-import { startAirPlayService, wireAirPlayPersistence, loadPersistedAirPlayDevices, isAirPlayDeviceDisabled, isAirPlayEnabled } from "./services/airplay/control.js";
+import { startAirPlayService, wireAirPlayPersistence, loadPersistedAirPlayDevices, isAirPlayDeviceDisabled, isAirPlayEnabled, listAirPlayDevices } from "./services/airplay/control.js";
 import { getAirPlayDevices, getAirPlayDevice, onAirPlayEvent } from "./services/airplay/discovery.js";
 import { splitGroupMembers, startBridgeRouteReconciler } from "./services/group/protocolPlayer.js";
 import { startNotifyMonitor } from "./services/notifications.js";
+import { registerNotifySources } from "./services/notifySources.js";
+import { bridgeAvailability } from "./services/airplay/bridgeHealth.js";
 import { scheduleBootClearProbes } from "./services/airplay/raopProbe.js";
 // AirPlay 渲染器插件默认关闭(插件管理页开关):开启才启动 mDNS 服务与设备注册,
 // 关闭时零常驻资源(无网络监听/定时器/会话/peer/player)。
@@ -639,6 +641,11 @@ startFfmpegReconciler();
 startBridgeRouteReconciler();
 
 // 设备通知(音流页「通知」):10s 扫描桥设备可用性,不可用/恢复时对外发 webhook。
+// B1 边界:通知核心不直接 import services/airplay/*,由装配层注入设备列表与可用性快照。
+registerNotifySources({
+  listDevices: listAirPlayDevices,
+  availability: () => bridgeAvailability.all(),
+});
 startNotifyMonitor();
 
 /** 解析队列 key(裸设备 id 或裸组 id)所落物理接收端的 host(IP/主机名)。

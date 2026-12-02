@@ -52,7 +52,14 @@ import {
   removeAirPlayDevice,
 } from "../../src/services/airplay/discovery.js";
 import { setSetting } from "../../src/services/settings.js";
-import { DEVICE_LAST_IP_SETTING_PREFIX } from "../../src/services/airplay/control.js";
+import { DEVICE_LAST_IP_SETTING_PREFIX, listAirPlayDevices } from "../../src/services/airplay/control.js";
+import { registerNotifySources } from "../../src/services/notifySources.js";
+
+// B1:生产由 index.ts 注入数据源;测试等价接线(设备列表 + 可用性快照)。
+registerNotifySources({
+  listDevices: listAirPlayDevices,
+  availability: () => bridgeAvailability.all(),
+});
 
 interface TestServer {
   url: string;

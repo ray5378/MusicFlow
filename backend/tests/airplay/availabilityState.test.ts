@@ -71,6 +71,30 @@ describe("computeAvailabilityState:不可用判据", () => {
   });
 });
 
+describe("computeAvailabilityState:AP2 控制面/时钟信号", () => {
+  it("controlDead(feedback 连续 3 次超时)⇒ 立即不可用,不等 60s", () => {
+    const s = computeAvailabilityState(input({ nowMs: T0 + 1_000, controlDead: true }));
+    expect(s.availability).toBe("unavailable");
+    expect(s.unavailableSinceMs).toBe(T0 + 1_000);
+  });
+
+  it("clockStalled(NTP 回包 >5s)⇒ 立即不可用", () => {
+    const s = computeAvailabilityState(input({ nowMs: T0 + 1_000, clockStalled: true }));
+    expect(s.availability).toBe("unavailable");
+  });
+
+  it("信号消失后仍需连续健康 60s 才恢复", () => {
+    const down = computeAvailabilityState(input({ nowMs: T0 + 1_000, controlDead: true }));
+    expect(down.availability).toBe("unavailable");
+    const s1 = computeAvailabilityState(input({ nowMs: T0 + 30_000, prev: down }));
+    expect(s1.availability).toBe("unavailable");
+    expect(s1.healthySinceMs).toBe(T0 + 30_000);
+    const s2 = computeAvailabilityState(input({ nowMs: T0 + 90_000, prev: s1 }));
+    expect(s2.availability).toBe("ok");
+    expect(s2.recoveredAtMs).toBe(T0 + 90_000);
+  });
+});
+
 describe("computeAvailabilityState:恢复判定", () => {
   const down = base({ lastHealthyTickAtMs: T0, unavailableSinceMs: T0 + 1_000 });
 

@@ -17,8 +17,8 @@ import { execFile } from "node:child_process";
 import { sqlite } from "../db/index.js";
 import { createLogger } from "../utils/logger.js";
 import { getSetting, setSetting } from "./settings.js";
-import { DEVICE_LAST_IP_SETTING_PREFIX, listAirPlayDevices } from "./airplay/control.js";
-import { bridgeAvailability } from "./airplay/bridgeHealth.js";
+// B1 边界：通知核心不直接 import services/airplay/*，数据源由 index.ts 注入。
+import { DEVICE_LAST_IP_SETTING_PREFIX, notifyAvailability, notifyDeviceList } from "./notifySources.js";
 
 const log = createLogger("NOTIFY");
 
@@ -292,7 +292,7 @@ export interface NotifyDevice {
 }
 
 export function listNotifyDevices(): NotifyDevice[] {
-  return listAirPlayDevices().map((d) => ({
+  return notifyDeviceList().map((d) => ({
     id: d.id,
     name: d.displayName || d.name || d.id,
     host: d.host || "",
@@ -492,7 +492,7 @@ interface DeviceNotifyState {
  *  两者不一致时顺手刷新持久化值,保证重启/离线期间也有可用地址。 */
 export function resolveNotifyDeviceIp(deviceId: string): string {
   const recorded = getSetting(DEVICE_LAST_IP_SETTING_PREFIX + deviceId, "");
-  const discovered = listAirPlayDevices().find((d) => d.id === deviceId)?.host || "";
+  const discovered = notifyDeviceList().find((d) => d.id === deviceId)?.host || "";
   if (discovered && discovered !== recorded) {
     try { setSetting(DEVICE_LAST_IP_SETTING_PREFIX + deviceId, discovered); } catch { /* ignore */ }
   }
@@ -530,7 +530,7 @@ const states = new Map<string, DeviceNotifyState>();
 export async function notifyMonitorTickOnce(): Promise<void> {
   const now = Date.now();
   const hooks = listNotifyHooks().filter((h) => h.enabled && h.url);
-  const avail = bridgeAvailability.all();
+  const avail = notifyAvailability();
   if (!hooks.length) return;
   const devices = new Map(listNotifyDevices().map((d) => [d.id, d]));
   // 同一轮内多 hook 共用同一设备的 ping 结果,避免重复探活。

@@ -830,38 +830,36 @@ console.log("===== ⑲ 进程退出(SIGTERM/SIGINT)必须先 TEARDOWN AirPlay �
 //   D9 只靠 SYNC 平移 ⇒ 接收端只在 RECORD 吃映射,出声时刻其实没变;但 2026-11-03 实测
 //      「为必生效去重建会话」会把整条桥队列清空(6.28~7.60s 静音)⇒ 方案1 改回原地 retime。
 // ---------------------------------------------------------------------------
-// ㉑ 验收10:传输恢复守卫 + rejoin 上限 + debug 注入口(2026-11-25)
+// ㉑ 验收10:传输恢复守卫 + 无限重试 + debug 注入口(2026-11-25;2026-12-02 取消 give-up)
 // ---------------------------------------------------------------------------
-console.log("===== ㉑ 验收10:传输恢复守卫(30s) + rejoin 上限(2) + debug 注入口 =====");
+console.log("===== ㉑ 验收10:传输恢复守卫(慢速无限重试) + debug 注入口 =====");
 {
   const bs = code(BRIDGE_SESSION);
   const ctl = code(CONTROL);
   const child = code(CHILD_MAIN);
   const rates = code("backend/src/services/airplay/rates.ts");
   check(
-    "验收10: BRIDGE_REJOIN_ATTEMPT_MAX = 2 钉死(MA :1196-1219 (5,30);间距由 computeBridgeBackoffMs 承担)",
-    count(rates, "export const BRIDGE_REJOIN_ATTEMPT_MAX = 2;") === 1,
-    `命中 ${count(rates, "export const BRIDGE_REJOIN_ATTEMPT_MAX = 2;")} 次(应恰 1)`,
+    "验收10: 慢速无限重试钉死(首次 30s、其后 60s 封顶;rejoin 上限已取消)",
+    bs.includes("this.raopReconnectAttempt <= 1 ? 30_000 : 60_000")
+      && !rates.includes("BRIDGE_REJOIN_ATTEMPT_MAX"),
+    "未找到 30s→60s 退避或仍残留 BRIDGE_REJOIN_ATTEMPT_MAX",
   );
   check(
-    "验收10: transportGiveUp 统一闸挂在两个入口(退避排程 + 看门狗直调),且两触发面齐全",
-    bs.includes("if (this.transportGiveUp(reason)) return;")
-      && bs.includes("if (this.transportGivenUp) return;")
-      && bs.includes("raopReconnectAttempt >= BRIDGE_REJOIN_ATTEMPT_MAX")
-      && bs.includes("this.lastRecoveryAtMs > 0"),
-    "缺 scheduleRaopReconnect/reconnectRaop 任一入口或触发面",
+    "验收10: transportGiveUp 永久闸已移除(不得回退为放弃态)",
+    !bs.includes("transportGiveUp") && !bs.includes("transportGivenUp"),
+    "检测到 transportGiveUp/transportGivenUp 残留",
   );
   check(
-    "验收10: lastRecoveryAtMs 在 reconnectRaop 成功路径赋值(看门狗 TEARDOWN+重锚汇于此,单写点)",
-    /raop reconnected[\s\S]{0,400}?this\.lastRecoveryAtMs = Date\.now\(\);/.test(bs),
-    "未找到 reconnected 日志后紧跟 lastRecoveryAtMs 赋值",
+    "验收10: 重连成功路径 attempt 归零(失败后仍可继续救活)",
+    /this\.raopReconnectAttempt = 0;[\s\S]{0,200}?raop reconnected/.test(bs),
+    "未找到 raopReconnectAttempt 归零 + reconnected 日志",
   );
   check(
-    "验收10: 放弃态留痕可 grep(raop transport give-up,区分两种触发原因)",
-    bs.includes("raop transport give-up")
-      && bs.includes("rejoin attempts exhausted")
-      && bs.includes("died again within"),
-    "放弃态缺 error 留痕",
+    "验收10: 放弃态文案不得回归(raop transport give-up / rejoin attempts exhausted)",
+    !bs.includes("raop transport give-up")
+      && !bs.includes("rejoin attempts exhausted")
+      && !bs.includes("died again within"),
+    "放弃态文案仍在(应改为无限重试)",
   );
   check(
     "debug 注入口: debug/ 命名空间(childMain case + 会话侧 reason 前缀),防误挪出 debug 面",

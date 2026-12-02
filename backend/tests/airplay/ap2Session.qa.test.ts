@@ -27,7 +27,7 @@ import {
   negotiateAp2Rate,
   type Ap2AudioSink,
 } from "../../src/services/airplay/ap2/ap2Stream.js";
-import { EventTimingChannels } from "../../src/services/airplay/ap2/timingClient.js";
+import { EventTimingChannels, AP2_CLOCK_STALL_MS, ntpTimestamp } from "../../src/services/airplay/ap2/timingClient.js";
 import { AP2_RATES } from "../../src/services/airplay/rates.js";
 
 const SHARED = Buffer.alloc(32, 0x77);
@@ -42,6 +42,8 @@ interface FakeAccessory {
   dataPort: number;
   udp: DgramSocket;
   packets: Buffer[];
+  /** SET_PARAMETER 请求体（音量断言用）。 */
+  setParams: string[];
 }
 
 /** 假 accessory：加密 RTSP 上应答 SETUP(session)/RECORD/SETUP(stream)/TEARDOWN。 */
@@ -53,6 +55,7 @@ async function startFakeAccessory(): Promise<FakeAccessory> {
   const dataPort = (udp.address() as AddressInfo).port;
 
   const requests: string[] = [];
+  const setParams: string[] = [];
   const sockets: Socket[] = [];
   let streamStatus = 200;
   const srv = createServer((sock: Socket) => {
@@ -73,6 +76,7 @@ async function startFakeAccessory(): Promise<FakeAccessory> {
         const startLine = got.head.split("\r\n")[0]!;
         requests.push(startLine);
         const method = startLine.split(" ")[0]!;
+        if (method === "SET_PARAMETER") setParams.push(got.body.toString("utf8"));
         let body = Buffer.alloc(0);
         let status = 200;
         if (method === "SETUP") {
@@ -113,6 +117,7 @@ async function startFakeAccessory(): Promise<FakeAccessory> {
     dataPort,
     udp,
     packets,
+    setParams,
   };
 }
 
@@ -230,6 +235,25 @@ describe("Ap2StreamSession（假 accessory 端到端）", () => {
     }
   });
 
+  it("控制面保活与音量：POST /feedback 周期发送；SET_PARAMETER 音量报文正确", async () => {
+    const acc = await startFakeAccessory();
+    const session = await openSession(acc);
+    try {
+      await session.open();
+      // 心跳 2s 一拍：open 后 5s 内必须见到同一条控制连接上的 POST /feedback。
+      await until(() => acc.requests.some((r) => r.startsWith("POST /feedback")), 5000);
+      expect(session.controlDead).toBe(false);
+
+      session.setVolumeDb(-12.5);
+      await until(() => acc.setParams.length >= 1);
+      expect(acc.setParams[0]).toBe("volume: -12.500000\r\n");
+      expect(acc.requests.some((r) => r.startsWith("SET_PARAMETER "))).toBe(true);
+    } finally {
+      await session.close();
+      acc.close();
+    }
+  }, 10000);
+
   it("偏好 44.1k：重采样路径送达 UDP（包数与帧长正确）", async () => {
     const acc = await startFakeAccessory();
     const session = await openSession(acc, { sourceRate: 48000, preferredRate: 44100 });
@@ -270,6 +294,48 @@ describe("Ap2StreamSession（假 accessory 端到端）", () => {
     await session.close();
     expect(session.currentState).toBe("closed");
   });
+});
+
+describe("EventTimingChannels：NTP 回包解析与停滞判定", () => {
+  it("回包 → offset/rtt/最近回包；回包停止超 5s → clockStalled", async () => {
+    let reply = true;
+    const serverSockets: Socket[] = [];
+    const srv = createServer((s: Socket) => {
+      serverSockets.push(s);
+      s.on("error", () => {
+        /* ignore */
+      });
+      s.on("data", (req: Buffer) => {
+        if (!reply || req.length < 32) return;
+        const pkt = Buffer.alloc(32);
+        req.copy(pkt, 8, 16, 24); // origin 回显我方发送时刻
+        const t = Date.now() + 20; // 模拟对端时钟快 20ms
+        ntpTimestamp(t).copy(pkt, 16);
+        ntpTimestamp(t + 1).copy(pkt, 24);
+        s.write(pkt);
+      });
+    });
+    await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+    const port = (srv.address() as AddressInfo).port;
+    const ch = new EventTimingChannels();
+    try {
+      await ch.connect("127.0.0.1", { eventPort: port, timingPort: port });
+      ch.startNtp(50);
+      await until(() => ch.lastNtpReplyAtMs > 0, 3000);
+      expect(ch.clockOffsetMs).not.toBeNull();
+      expect(ch.clockRttMs).not.toBeNull();
+      expect(ch.clockStalled).toBe(false);
+
+      reply = false; // 对端不再应答（TCP 仍在，模拟时钟停滞）
+      await sleep(AP2_CLOCK_STALL_MS + 200);
+      expect(ch.clockStalled).toBe(true);
+      expect(ch.lastNtpReplyAtMs).toBeGreaterThan(0);
+    } finally {
+      ch.destroy();
+      for (const s of serverSockets) s.destroy();
+      srv.close();
+    }
+  }, 10000);
 });
 
 describe("异常路径（批 4 纪律：明确状态 + 无悬挂资源）", () => {

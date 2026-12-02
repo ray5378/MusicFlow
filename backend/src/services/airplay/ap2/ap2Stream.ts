@@ -40,6 +40,12 @@ export const AP2_REALTIME_STREAM_TYPE = 96;
 export const AP2_ALAC_CODEC = 2;
 /** 连续发送错误达到该值 ⇒ 判定 UDP 出口不可达（ICMP port unreachable 持续），收敛为 error。 */
 export const AP2_SEND_ERROR_LIMIT = 20;
+/** /feedback 心跳间隔（cliairplay AP2_FEEDBACK_INTERVAL_MS=2000）。 */
+export const AP2_FEEDBACK_INTERVAL_MS = 2000;
+/** 单次 /feedback 超时（cliairplay AP2_RTSP_FEEDBACK_TIMEOUT_MS=2000）。 */
+export const AP2_FEEDBACK_TIMEOUT_MS = 2000;
+/** 连续 /feedback 超时达到该值 ⇒ 判定控制面已死（cliairplay 同值；前两次容忍）。 */
+export const AP2_FEEDBACK_MAX_CONSECUTIVE_MISSES = 3;
 
 const log = createLogger("airplay-ap2");
 
@@ -164,6 +170,12 @@ export class Ap2StreamSession {
   private linkLossReason: string | null = null;
   /** 首包延迟分解埋点（MUSICFLOW_AP2_TRACE=1 才有实例；否则恒为 null ⇒ 打点分支零开销）。 */
   private readonly trace: Ap2OpenTrace | null;
+  /** /feedback 心跳定时器（单飞：上一拍未收敛不叠加下一拍）。 */
+  private feedbackTimer: ReturnType<typeof setTimeout> | null = null;
+  /** 连续 /feedback 超时次数（成功清零；达上限判控制面死）。 */
+  private feedbackMisses = 0;
+  /** 控制面已判死（feedback 连续 3 次超时）—— 供桥侧可用性判定。 */
+  private controlDeadFlag = false;
   /** client 事件监听器引用（cleanup 时精确摘除，避免悬挂监听）。 */
   private readonly onClientClose = (): void => this.failLink("rtsp-close", "rtsp");
   private readonly onClientError = (e: Error): void => {
@@ -184,6 +196,21 @@ export class Ap2StreamSession {
 
   get currentState(): Ap2StreamState {
     return this.state;
+  }
+
+  /** 控制面是否已死（feedback 连续超时上限）—— 桥侧可用性判据。 */
+  get controlDead(): boolean {
+    return this.controlDeadFlag;
+  }
+
+  /** 时钟是否停滞（NTP 回包 >5s 无更新）—— 桥侧可用性判据。 */
+  get clockStalled(): boolean {
+    return this.timing?.clockStalled ?? false;
+  }
+
+  /** 最近时钟偏移（ms；null = 尚无有效回包）。 */
+  get clockOffsetMs(): number | null {
+    return this.timing?.clockOffsetMs ?? null;
   }
 
   get stats(): {
@@ -299,7 +326,7 @@ export class Ap2StreamSession {
       }
       this.carry = Buffer.alloc(0);
 
-      // 4) 排水通道 + 周期 NTP（bed 丢弃；真机 NTP 应答处理留后续批次）
+      // 4) 排水通道 + 周期 NTP（timing 通道解析应答：offset/rtt + 5s 停滞判定）
       this.timing = new EventTimingChannels();
       if (eventPort && timingPort) {
         let tConn0 = 0;
@@ -334,6 +361,9 @@ export class Ap2StreamSession {
       };
       if (this.trace) this.trace.markOpenDone(nowUs());
       this.state = "open";
+      // 控制面保活：POST /feedback（cliairplay 同节奏）。先建状态再起心跳，
+      // 失败路径 failLink 才能把状态收敛到 error。
+      this.scheduleFeedback();
       return this.info;
     } catch (e) {
       this.state = "error";
@@ -454,6 +484,82 @@ export class Ap2StreamSession {
     this.state = "closed";
   }
 
+  /** 运行期音量（dB；-144=静音）。SET_PARAMETER + text/parameters（cliairplay 同报文）。
+   *  音量是旁路能力：失败只记 lastError，绝不因音量路径拆掉能出声的会话。 */
+  setVolumeDb(db: number): void {
+    const client = this.client;
+    if (!client || this.state !== "open") return;
+    const value = Number.isFinite(db) ? db : -144;
+    void client.request({
+      method: "SET_PARAMETER",
+      url: `rtsp://${this.opts.host}/${this.streamConnId}`,
+      common: {
+        dacpId: this.opts.controllerId,
+        activeRemote: this.opts.controllerId.slice(0, 10),
+        hkp: this.opts.hkp ?? 2,
+      },
+      contentType: "text/parameters",
+      body: `volume: ${value.toFixed(6)}\r\n`,
+      timeoutMs: 5000,
+    }).catch((e: Error) => {
+      this.lastError = e.message;
+      log.warn(`[airplay-ap2] volume SET_PARAMETER failed: dev=${this.opts.controllerId} db=${value.toFixed(2)} err=${e.message}`);
+    });
+  }
+
+  // ---- 控制面保活（/feedback）-------------------------------------------
+
+  /** 排下一拍 /feedback（递归 setTimeout，天然不叠拍；unref 不留悬挂定时器）。 */
+  private scheduleFeedback(): void {
+    if (this.state !== "open") return;
+    if (this.feedbackTimer) clearTimeout(this.feedbackTimer);
+    this.feedbackTimer = setTimeout(() => { void this.feedbackTick(); }, AP2_FEEDBACK_INTERVAL_MS);
+    this.feedbackTimer.unref?.();
+  }
+
+  private stopFeedback(): void {
+    if (this.feedbackTimer) clearTimeout(this.feedbackTimer);
+    this.feedbackTimer = null;
+  }
+
+  /** 一次 /feedback。cliairplay 语义：只有 ETIMEDOUT 算可容忍 miss，
+   *  连续第 3 次超时判控制面死；断链/写失败不可容忍，立即收敛。 */
+  private async feedbackTick(): Promise<void> {
+    this.feedbackTimer = null;
+    const client = this.client;
+    if (this.state !== "open" || !client) return;
+    try {
+      await client.request({
+        method: "POST",
+        url: "/feedback",
+        common: {
+          dacpId: this.opts.controllerId,
+          activeRemote: this.opts.controllerId.slice(0, 10),
+          hkp: this.opts.hkp ?? 2,
+        },
+        timeoutMs: AP2_FEEDBACK_TIMEOUT_MS,
+      });
+      this.feedbackMisses = 0;
+    } catch (e) {
+      const msg = (e as Error)?.message || String(e);
+      this.lastError = msg;
+      if (msg.includes("超时")) {
+        this.feedbackMisses += 1;
+        log.warn(`[airplay-ap2] feedback miss ${this.feedbackMisses}/${AP2_FEEDBACK_MAX_CONSECUTIVE_MISSES} dev=${this.opts.controllerId}`);
+        if (this.feedbackMisses >= AP2_FEEDBACK_MAX_CONSECUTIVE_MISSES) {
+          this.controlDeadFlag = true;
+          this.failLink("feedback-lost", "feedback");
+          return;
+        }
+      } else if (this.state === "open") {
+        this.controlDeadFlag = true;
+        this.failLink("feedback-lost", "feedback");
+        return;
+      }
+    }
+    this.scheduleFeedback();
+  }
+
   // ---- 内部：异常收敛 ---------------------------------------------------
 
   /** UDP 出口错误（异步回调：ICMP 不可达 / send 回调失败）⇒ 计数并判收敛。 */
@@ -486,6 +592,7 @@ export class Ap2StreamSession {
 
   /** 资源回收（幂等）：摘监听 → 停定时器 → 关 socket。 */
   private cleanup(): void {
+    this.stopFeedback();
     const client = this.client;
     if (client) {
       client.removeListener("close", this.onClientClose);

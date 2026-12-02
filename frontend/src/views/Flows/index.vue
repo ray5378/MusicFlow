@@ -132,7 +132,7 @@
       </div>
     </div>
 
-    <el-dialog v-model="notifyDialog" :title="notifyForm.id ? t('notify.editTitle') : t('notify.createTitle')" width="600px" destroy-on-close>
+    <el-dialog v-model="notifyDialog" :title="notifyForm.id ? t('notify.editTitle') : t('notify.createTitle')" width="600px" destroy-on-close :append-to-body="true">
       <el-form label-width="96px">
         <el-form-item :label="t('notify.name')">
           <el-input v-model="notifyForm.name" :placeholder="t('notify.namePlaceholder')" maxlength="60" />
