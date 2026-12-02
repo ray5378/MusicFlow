@@ -51,14 +51,19 @@ class FakeUdp extends EventEmitter {
   }
   connect(port: number, host: string, cb?: () => void): void {
     this.connected = { port, host };
-    if (cb) setImmediate(cb);
+    // 同步完成连接:字节级断言用例都按「sendChunk 后立刻可查 sent」编写;
+    // 连接建立窗口的排队/补发行为由下面真实 dgram 的回归用例覆盖。
+    if (cb) cb();
   }
   /** 兼容 dgram 三种重载:send(msg, port, addr) / send(msg, off, len, port, addr) / 连接态 send(msg, off, len, cb)。 */
   send(buf: Buffer, ...rest: any[]): void {
     let payload: Buffer;
     let port: number | undefined;
     let addr: string | undefined;
-    if (typeof rest[0] === "number" && typeof rest[1] === "number") {
+    if (typeof rest[0] === "function") {
+      // 连接态 send(msg, cb):目的地址已由 connect 固定
+      payload = Buffer.from(buf);
+    } else if (typeof rest[0] === "number" && typeof rest[1] === "number") {
       payload = Buffer.from(buf.subarray(rest[0], rest[0] + rest[1]));
       if (typeof rest[2] === "number") {
         port = rest[2];
@@ -358,6 +363,35 @@ describe("sendChunk:RTP 音频包位布局", () => {
     p.sendChunk(pcmChunk());
     expect(audio.sent[0].port).toBeUndefined();
     expect(audio.sent[0].addr).toBeUndefined();
+  });
+
+  // 回归守卫(4.18.10 全设备断流):连接态 dgram 在 connect 完成前 send 会同步
+  // 抛 ERR_SOCKET_BAD_PORT。sendChunk 必须入队等待,连接完成后再按序送达。
+  it("真实 dgram:connect 未完成时 sendChunk 不抛错,包在连接后送达", async () => {
+    const dgram = await import("node:dgram");
+    const server = dgram.createSocket("udp4");
+    const got: Buffer[] = [];
+    server.on("message", (m) => got.push(Buffer.from(m)));
+    await new Promise<void>((r) => server.bind(0, "127.0.0.1", () => r()));
+    const port = (server.address() as { port: number }).port;
+    const p = new RaopPlayer({ host: "127.0.0.1", port: 5000 } as any) as any;
+    const sock = dgram.createSocket({ type: "udp4" });
+    await new Promise<void>((r) => sock.bind(0, () => r()));
+    p.audioSocket = sock;
+    p.serverAudioPort = port;
+    p.started = true;
+    p.headTs = 441000;
+    p.baseTs = 441000;
+    p.startTs = 441000;
+    p.seq = 0;
+    try {
+      expect(() => p.sendChunk(pcmChunk())).not.toThrow();
+      await new Promise((r) => setTimeout(r, 150));
+      expect(got.length).toBe(1);
+    } finally {
+      sock.close();
+      server.close();
+    }
   });
 
   it("无音频 socket 或正在销毁 → 返回 false,不发包", () => {

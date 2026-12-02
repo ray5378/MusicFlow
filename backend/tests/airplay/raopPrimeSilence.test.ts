@@ -14,7 +14,11 @@ function mkPlayer(): Any {
 function fakeSocket(sent: Any[], connects: Any[] = []) {
   return {
     send: (...a: Any[]) => { sent.push(a); },
-    connect: (...a: Any[]) => { connects.push(a); },
+    connect: (...a: Any[]) => {
+      connects.push(a);
+      // 同步回调:连接态发送契约用例按「prime 后立刻查 sent」编写。
+      if (typeof a[2] === "function") (a[2] as () => void)();
+    },
   };
 }
 
@@ -42,7 +46,7 @@ describe("RaopPlayer.primeSilence(exp4 prime 修复)", () => {
     expect(connects[0][0]).toBe(6000);
     expect(connects[0][1]).toBe("127.0.0.1");
     expect(sent).toHaveLength(3);
-    for (const a of sent) expect(typeof a[3]).toBe("function");
+    for (const a of sent) expect(typeof a[1]).toBe("function");
   });
 
   it("prime 结束复位 started ⇒ 真·首包仍带 marker 位", () => {

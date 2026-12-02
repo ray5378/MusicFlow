@@ -707,6 +707,12 @@ export class RaopPlayer {
   private audioSendErrAtMs: number[] = [];
   private audioSendErrTotal = 0;
   private audioConnected = false;
+  /** 连接建立中 / 连接失败(失败则降级为非连接态发送,绝不牺牲出声)。 */
+  private audioConnectPending = false;
+  private audioConnectFailed = false;
+  /** 连接建立窗口内入队的音频包(正常在握手阶段就完成连接,队列为空)。 */
+  private audioPendingSends: Buffer[] = [];
+  private audioConnectWaiters: Array<(ok: boolean) => void> = [];
 
   /** 桥接 pacing 重锚偏移(µs):只把 sendAt 前移,**不动 RTP 映射/内容轴**。
    *  推进者两处(同一语义的两个观测点):
@@ -848,6 +854,10 @@ export class RaopPlayer {
     this.timeSocket = await mk(true);
     this.ctrlSocket = await mk(true);
     this.audioSocket = await mk(false);
+    this.audioConnected = false;
+    this.audioConnectPending = false;
+    this.audioConnectFailed = false;
+    this.audioPendingSends = [];
     this.localIp = this.audioSocket.address().address;
     // 临时验收辅助(2026-11-01,抓包「同刻同内容」验收):设备侧音频是 AES-128-CBC
     // 加密的(每设备独立会话密钥),被动抓包无法逐字节比对明文 —— 把本会话的
@@ -1122,7 +1132,12 @@ export class RaopPlayer {
     }
 
     // ---- RTP plumbing ----
+    // 音频目的端口只有 SETUP 之后才知道:先写入再建连接态 socket,并等它就绪,
+    // 保证任何 sendChunk 都发生在 connect 完成之后(连接态 dgram 在 connect
+    // 完成前 send 会同步抛错 —— 4.18.10 全设备断流的根因)。
+    this.serverAudioPort = audioPort;
     this.startUdpListeners(controlPort, timingPort);
+    await this.audioConnectReady();
     return { session: this.session || "", audioPort, controlPort, timingPort };
   }
 
@@ -1142,6 +1157,14 @@ export class RaopPlayer {
         return;
       }
       log.error("audio socket error", { host: this.opts.host, err: (e as Error)?.message || e });
+      // 连接尚未建立时的 socket 级错误(如域名解析失败):降级为非连接态发送,
+      // 绝不因为拿不到 ICMP 判据就让整条流停摆。
+      if (!this.audioConnected) {
+        this.audioConnectPending = false;
+        this.audioConnectFailed = true;
+        this.flushPendingAudioSends();
+        this.resolveAudioConnectWaiters(false);
+      }
       this.streaming = false;
     });
     this.ensureAudioConnected();
@@ -1350,13 +1373,15 @@ export class RaopPlayer {
       const nextHead = this.audioBacklog.keys().next().value as number | undefined;
       this.backlogHeadKey = nextHead === undefined ? -1 : nextHead;
     }
-    // 连接态 socket 不能带 port/address;错误由 'error' 事件/回调统一计数。
-    this.audioSocket.send(pkt, 0, pkt.length, (err) => {
-      if (err) {
-        const code = String((err as NodeJS.ErrnoException)?.code || "");
-        this.noteAudioSendError(code || "ESEND");
-      }
-    });
+    if (this.audioConnected || this.audioConnectFailed) {
+      this.sendAudioPacket(pkt);
+    } else {
+      // ⚠️ 连接态 dgram 在 connect 完成前调用 send 会**同步抛错**
+      //    (ERR_SOCKET_BAD_PORT;4.18.10 全设备断流事故根因)。连接建立中先入队,
+      //    connect 回调里按序补发;握手阶段已 await 就绪,正常不会走到这里。
+      if (this.audioPendingSends.length >= 64) this.audioPendingSends.shift();
+      this.audioPendingSends.push(pkt);
+    }
     this.lastSentTs = this.headTs >>> 0;
     this.headTs = (this.headTs + CHUNK_LEN) >>> 0;
     this.positionSec = ts2ms((this.headTs - this.baseTs) >>> 0, this.opts.sampleRate) / 1000;
@@ -1366,15 +1391,74 @@ export class RaopPlayer {
   /** 连接态音频 socket(幂等):只有连接态才能收到设备 ICMP port unreachable 回填的
    *  ECONNREFUSED —— 这是不依赖 timing/固件的「会话数据面已死」信号。 */
   private ensureAudioConnected(): void {
-    if (this.audioConnected || !this.audioSocket || this.destroying) return;
+    if (this.audioConnected || this.audioConnectPending || this.audioConnectFailed) return;
+    if (!this.audioSocket || this.destroying) return;
     if (!Number.isFinite(this.serverAudioPort) || this.serverAudioPort <= 0) return;
-    this.audioConnected = true;
+    this.audioConnectPending = true;
     try {
-      this.audioSocket.connect(this.serverAudioPort, this.opts.host, () => {});
+      this.audioSocket.connect(this.serverAudioPort, this.opts.host, () => {
+        this.audioConnectPending = false;
+        this.audioConnected = true;
+        this.flushPendingAudioSends();
+        this.resolveAudioConnectWaiters(true);
+      });
     } catch (e) {
-      this.audioConnected = false;
-      log.warn("[raop] audio socket connect 失败(降级为非连接态)", { err: (e as Error)?.message || e });
+      this.audioConnectPending = false;
+      this.audioConnectFailed = true;
+      log.warn("[raop] audio socket connect 失败(降级为非连接态发送)", { err: (e as Error)?.message || e });
+      this.flushPendingAudioSends();
+      this.resolveAudioConnectWaiters(false);
     }
+  }
+
+  /** 等连接态就绪(握手阶段收口):失败/超时返回 false,但不阻断建会话。 */
+  private audioConnectReady(timeoutMs = 1500): Promise<boolean> {
+    if (this.audioConnected) return Promise.resolve(true);
+    this.ensureAudioConnected();
+    if (this.audioConnected) return Promise.resolve(true);
+    if (!this.audioConnectPending) return Promise.resolve(false);
+    return new Promise<boolean>((resolve) => {
+      let settled = false;
+      const finish = (ok: boolean): void => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(ok);
+      };
+      const timer = setTimeout(() => finish(false), timeoutMs);
+      timer.unref?.();
+      this.audioConnectWaiters.push(finish);
+    });
+  }
+
+  private resolveAudioConnectWaiters(ok: boolean): void {
+    const waiters = this.audioConnectWaiters;
+    this.audioConnectWaiters = [];
+    for (const w of waiters) w(ok);
+  }
+
+  /** 按当前 socket 状态发一包:RTP 目的地址在连接态已由 connect 固定。 */
+  private sendAudioPacket(pkt: Buffer): void {
+    if (!this.audioSocket) return;
+    const onErr = (err: Error | null): void => {
+      if (err) this.noteAudioSendError(String((err as NodeJS.ErrnoException)?.code || "ESEND"));
+    };
+    try {
+      if (this.audioConnected) {
+        this.audioSocket.send(pkt, onErr);
+      } else {
+        // 降级路径:连接态不可用(建连失败)时沿用原非连接态发送。
+        this.audioSocket.send(pkt, 0, pkt.length, this.serverAudioPort, this.opts.host, onErr);
+      }
+    } catch (e) {
+      this.noteAudioSendError(String((e as NodeJS.ErrnoException)?.code || "ESEND"));
+    }
+  }
+
+  private flushPendingAudioSends(): void {
+    const pending = this.audioPendingSends;
+    this.audioPendingSends = [];
+    for (const pkt of pending) this.sendAudioPacket(pkt);
   }
 
   /** 记一次发送侧不可达错误(窗口只保留近 2 分钟,供 tick 观测 30s 计数)。 */
