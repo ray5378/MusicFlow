@@ -403,6 +403,24 @@ describe("SendspinConnection 逐成员投递闸(P1)", () => {
     expect(shallow.canAccept(1000, t0 + 31_000_000n, DUR)).toBe(false);
   });
 
+  it("②b 切歌首波限幅:刚建连/刚切歌只放到 now+4s,按 1.5x/秒爬升到 30s", () => {
+    const t0 = nowUs();
+    // 桥游标 1s 比直连上限浅 ⇒ 实际生效的是直连首波限幅。
+    const g = bridgeGroup({ bridgeTrimCursorUs: () => t0 + 1_000_000n });
+    const fresh: any = fakeConn(g);
+    fresh.feedRampStartMs = Date.now();
+    expect(fresh.canAccept(1000, t0 + 3_900_000n, DUR)).toBe(true);
+    expect(fresh.canAccept(1000, t0 + 4_100_000n, DUR)).toBe(false);
+    // 10s 后上限 ≈ 4s + 15s = 19s
+    fresh.feedRampStartMs = Date.now() - 10_000;
+    expect(fresh.canAccept(1000, t0 + 18_000_000n, DUR)).toBe(true);
+    expect(fresh.canAccept(1000, t0 + 20_000_000n, DUR)).toBe(false);
+    // 20s 后已爬满 30s 稳态
+    fresh.feedRampStartMs = Date.now() - 20_000;
+    expect(fresh.canAccept(1000, t0 + 29_000_000n, DUR)).toBe(true);
+    expect(fresh.canAccept(1000, t0 + 31_000_000n, DUR)).toBe(false);
+  });
+
   it("③ prefill 闸:档位即旋钮 —— 5 秒档只放到 now+5s", () => {
     const t0 = nowUs();
     const conn = fakeConn(bridgeGroup({ prefillWantedMsCache: 5000 }));

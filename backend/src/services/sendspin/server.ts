@@ -177,6 +177,13 @@ const BRIDGE_FIRST_WAVE_US = 4_000_000n;
 const BRIDGE_FIRST_WAVE_RAMP_NUM = 3n;
 const BRIDGE_FIRST_WAVE_RAMP_DEN = 2n;
 
+/** [2026-12-02 直连首波限幅] 切歌后直连成员的实收前沿从 4s 起步、每秒放宽 1.5s，
+ *  约 17s 爬回 30s 稳态。深水位一次性灌满会把只有几十 KB TCP 窗口的设备(ESP32)
+ *  打到零窗口 —— 设备读线程停几十秒后只能自愈重连(240 实测 22.7s 长静音)。 */
+const DIRECT_FEED_CAP_BASE_US = 4_000_000;
+const DIRECT_FEED_CAP_TARGET_US = 30_000_000;
+const DIRECT_FEED_RAMP_US_PER_SEC = 1_500_000;
+
 /** 换代投递损失统计窗口（2026-11-20）。
  *
  *  为什么需要：换代时投递会停顿（新代次首帧被窗口上界挡一拍 + 结构性缺口），
@@ -2728,7 +2735,7 @@ export class SendspinGroup {
     let degraded = false;
     for (const m of this.members) {
       if (m.sinkHealth === "stalled") return "stalled";
-      if (m.sinkHealth === "ok" && m.lastBufferedAmount > SINK_STALL_RECOVER_BYTES) degraded = true;
+      if (m.sinkHealth === "ok" && m.lastBufferedAmount > m.sendPauseExitBytes()) degraded = true;
     }
     return degraded ? "degraded" : "ok";
   }
@@ -2756,7 +2763,7 @@ export class SendspinGroup {
         "warn",
         `sendspin sink 疑似停摆(设备未取数): client=${who} group=${g} ` +
           `buffered=${c.lastBufferedAmount}B stalled=${c.sinkStalledSinceMs} ` +
-          `ws=${this.wsStateOf(c)}(开环检测:3 窗 ${SINK_STALL_WINDOWS}×${HEARTBEAT_INTERVAL_MS}ms 峰值 > ${SINK_STALL_THRESHOLD_BYTES}B)`,
+          `ws=${this.wsStateOf(c)}(开环检测:3 窗 ${SINK_STALL_WINDOWS}×${HEARTBEAT_INTERVAL_MS}ms 峰值 > ${c.sendPauseEnterBytes()}B)`,
       );
       return;
     }
@@ -3731,6 +3738,9 @@ export class SendspinConnection {
    *  的那个数。 */
   bufferCapacityBytes = 0;
 
+  /** 直连成员「切歌首波限幅」的起点(ms)。构造/切歌/重连时重置，见 canAccept。 */
+  private feedRampStartMs = Date.now();
+
   /** ---- 逐成员投递闸（P1，对齐 aiosendspin `BufferTracker`）----
    *  病灶：`pushFrame` 对全组 `for (const c of g.members) c.sendAudio(...)` **无条件下发**，
    *  而泵在有桥时会把环产到 30s 前瞻（`PUMP_LOOKAHEAD_DEFAULT_US`）。设备只装得下自己
@@ -4363,7 +4373,7 @@ export class SendspinConnection {
       this.sinkWatchArmed = true;
     }
     // ③ 排空过 ⇒ 设备还在消费,这一窗不能算数(清窗重计)。
-    if (this.lastBufferedAmount < SINK_STALL_RECOVER_BYTES) {
+    if (this.lastBufferedAmount < this.sendPauseExitBytes()) {
       this.sinkStallWindows = 0;
       if (this.sinkHealth !== "ok") {
         this.sinkHealth = "ok";
@@ -4378,7 +4388,7 @@ export class SendspinConnection {
       return;
     }
     // ④ 中间带(16KB~32KB)既不累加也不清窗,避免阈值附近反复横跳误报。
-    if (this.lastBufferedAmount <= SINK_STALL_THRESHOLD_BYTES) return;
+    if (this.lastBufferedAmount <= this.sendPauseEnterBytes()) return;
     this.sinkStallWindows += 1;
     if (this.sinkStallWindows < SINK_STALL_WINDOWS) return;
     // ④ 已经判过 stalled 之后,每窗都要走到这里 —— 故障态的队列**永不回落**,
@@ -4818,6 +4828,21 @@ export class SendspinConnection {
    *      `docs/按容量投递-设计方案-20261125.md` §5.2 A：
    *      组内一致要求直连成员实收前沿 D 恰好等于桥游标 B —— D > B 会把设备已收的
    *      (B, D] 重发一遍（ts 重叠 ⇒ 重复播放），D < B 会给设备留 `(D, B]` 空洞。 */
+  /** socket 背压暂停的进入阈值:按设备宣告的 buffer_capacity 自适应。
+   *  固定 32KB 对自报 3.4MB 的 ESP32 过于敏感 —— 现场正常 40KB 背压就暂停，
+   *  连切后持续 22s 不发。取容量的 1/8，钳在 [32KB, 256KB]。 */
+  sendPauseEnterBytes(): number {
+    if (this.bufferCapacityBytes <= 0) return SEND_STALL_ENTER_BYTES;
+    return Math.min(
+      262_144,
+      Math.max(SEND_STALL_ENTER_BYTES, Math.floor(this.bufferCapacityBytes / 8)),
+    );
+  }
+
+  sendPauseExitBytes(): number {
+    return Math.max(SEND_STALL_EXIT_BYTES, Math.floor(this.sendPauseEnterBytes() / 2));
+  }
+
   private canAccept(bytes: number, baseTsUs: bigint, durUs: number): boolean {
     const endUs = baseTsUs + BigInt(Math.round(durUs));
     // 每道闸命中时记下原因(只读诊断):优先级与下方 return 顺序完全一致。
@@ -4832,10 +4857,19 @@ export class SendspinConnection {
     // 只把直连成员「实收前沿」加深；取 max 只放宽不收紧，桥游标更深时仍以桥为准。
     // 目标 30s；实际会被容量闸(①: buffer_capacity≈3.4MB / FLAC≈120KB/s ⇒ ~25-27s)
     // 与泵 30s 前瞻自然钳住，不会真的灌满 30s。
-    const DIRECT_FEED_CAP_MS = 30_000;
     const b = this.group?.bridgeTrimCursorUs?.() ?? null;
     if (b !== null && b !== 0n) {
-      const directCapUs = nowUs() + BigInt(DIRECT_FEED_CAP_MS * 1000);
+      // 切歌/建连后从 4s 起步、1.5x/秒爬升到 30s:只削掉切歌瞬间的突发，
+      // 稳态(超过 ~17s)仍是原来的 30s 档。
+      const startMs = this.feedRampStartMs;
+      const rampUs = Number.isFinite(startMs) && startMs > 0
+        ? Math.min(
+            DIRECT_FEED_CAP_TARGET_US,
+            DIRECT_FEED_CAP_BASE_US +
+              Math.floor((Math.max(0, Date.now() - startMs) * DIRECT_FEED_RAMP_US_PER_SEC) / 1000),
+          )
+        : DIRECT_FEED_CAP_TARGET_US;
+      const directCapUs = nowUs() + BigInt(rampUs);
       const limitUs = b > directCapUs ? b : directCapUs;
       if (endUs > limitUs) {
         this.lastGateBlockReason = "bridge";
@@ -4876,8 +4910,8 @@ export class SendspinConnection {
       const dg = this.diagState();
       if (buffered > dg.maxBufferedBytes) dg.maxBufferedBytes = buffered;
       if (this.sendPaused) {
-        if (buffered <= SEND_STALL_EXIT_BYTES) this.sendPaused = false;
-      } else if (buffered >= SEND_STALL_ENTER_BYTES) {
+        if (buffered <= this.sendPauseExitBytes()) this.sendPaused = false;
+      } else if (buffered >= this.sendPauseEnterBytes()) {
         this.sendPaused = true;
         dg.sendPauseCount += 1;
         this.server.log(
@@ -4935,6 +4969,8 @@ export class SendspinConnection {
     this.issuedBytes = 0;
     this.issuedFrontUs = 0n;
     this.lastGateBlockReason = null;
+    // 缓冲被清空 = 一次新的起播/切歌:首波限幅从 4s 重新爬升(见 canAccept)。
+    this.feedRampStartMs = Date.now();
     this.diagUnblock(Date.now());
   }
 
