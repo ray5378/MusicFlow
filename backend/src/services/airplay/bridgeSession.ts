@@ -88,6 +88,7 @@ import { AP2_SEND_ERROR_LIMIT, Ap2StreamSession, type Ap2StreamOptions, type Ap2
 import { createLogger } from "../../utils/logger.js";
 import { PlayerRing } from "../playerHost/playerRing.js";
 import { playerIsolationEnabled } from "../playerHost/isolationFlag.js";
+import { dataPlaneLivenessAction } from "./dataPlaneLiveness.js";
 
 /**
  * exp4 实验开关(全部缺省关闭 = 现行为):
@@ -2815,6 +2816,49 @@ export class BridgeSession {
     const livenessThresholdMs = raopBridgeLivenessMs();
     const livenessQuietMs = this.player !== null ? Date.now() - this.player.lastTimingAt : 0;
     const livenessBreaker = livenessBreakerState(this.deviceId);
+    // 数据面活性看门狗(2026-12-02,通用自适应):不看固件是否发 timing/反馈,只看
+    // 「发出去的 RTP 有没有被对端网络栈拒绝」。连接态 UDP 把设备 ICMP port unreachable
+    // 回填成 ECONNREFUSED —— GGMM 实证:设备在线、RTSP OPTIONS 200,但音频口 6000 已关,
+    // 服务端所有计数都"健康",实际一个字节都没进设备。30s 内 ≥3 次即判会话死,重建。
+    const dpEligible =
+      this.ap2Session === null &&
+      this.connected &&
+      this.player !== null &&
+      this.aligner !== null &&
+      !this.pausedState &&
+      !this.raopReconnectInFlight &&
+      this.raopReconnectTimer === null;
+    const dpSendErrors = this.player?.audioSendErrors30s ?? 0;
+    const dpAction = dataPlaneLivenessAction({
+      eligible: dpEligible,
+      sendErrors30s: dpSendErrors,
+      cooldownUntil: livenessBreaker.cooldownUntil,
+      nowMs: Date.now(),
+    });
+    if (dpAction === "rebuild") {
+      const firedDp = noteLivenessFire(this.deviceId, Date.now(), false);
+      if (firedDp.disabled) {
+        const dpGen = `dp:${this.generation}`;
+        if (this.livenessNoTimingLoggedGen !== dpGen) {
+          this.livenessNoTimingLoggedGen = dpGen;
+          log.warn(`[airplay-bridge] 数据面重建熔断: device=${this.deviceId} gen=${this.generation} 连续 ${firedDp.failedRun} 次重建后仍端口不可达 ⇒ 停用 30min(设备接收端需人工处理)`);
+        }
+      } else {
+        this.livenessReconnectInFlight = true;
+        this.streamStartedAtMs = 0;
+        log.warn(`[airplay-bridge] 数据面重建: device=${this.deviceId} gen=${this.generation} 30s 内 ${dpSendErrors} 次发送不可达(设备音频口已关,ICMP port unreachable)⇒ TEARDOWN 并完整重握手(10min 内第 ${firedDp.firesInWindow} 次)`);
+        void this.reconnectRaop()
+          .catch(() => { /* 退避由 scheduleRaopReconnect 接管 */ })
+          .finally(() => {
+            this.livenessReconnectInFlight = false;
+            if (this.player) {
+              this.player.lastDeviceSignalAt = Date.now();
+              this.player.lastTimingAt = Date.now();
+            }
+          });
+      }
+    }
+
     // 零心跳设备判定(2026-12-01 改):livenessWatchdogShouldFire 要求 hasTimingHeartbeat,
     // 而「本会话一次 timing 都没收到」既可能是接收端没接管(MUZO 僵尸,需重建),也可能是
     // 设备固件结构上不发 timing(GGMM,重建只会制造 5.4s 空洞)。品牌不可枚举,故改为
@@ -3130,6 +3174,10 @@ export class BridgeSession {
       // D 组观测(2026-10-30):距设备上一次 timing 心跳的毫秒数 —— 看门狗判据的唯一
       // 输入,必须能被事后复核(null = 尚无 player)。健康期应恒 < 6000。
       timingAgeMs: this.player !== null ? Date.now() - this.player.lastTimingAt : null,
+      // [2026-12-02] 数据面:30s 内发送不可达次数(设备音频口关闭的证据)与设备反馈年龄。
+      sendErr30s: this.player?.audioSendErrors30s ?? 0,
+      sendErrTotal: this.player?.audioSendErrorTotal ?? 0,
+      devFeedbackAgeMs: this.player?.deviceFeedbackAgeMs ?? -1,
       ap2LateSkips: this.ap2LateSkips,
       ap2Degraded: this.ap2LinkLoss !== null,
       realigned: this.stats.realignments,

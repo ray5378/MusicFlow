@@ -10,9 +10,12 @@ function mkPlayer(): Any {
   return new RaopPlayer({ host: "127.0.0.1", port: 5000 }) as Any;
 }
 
-/** 假 audioSocket:记录 send(buffer, offset, length, port, address)。 */
-function fakeSocket(sent: Any[]) {
-  return { send: (...a: Any[]) => { sent.push(a); } };
+/** 假 audioSocket:记录 send 与 connect(2026-12-02 起音频 socket 为连接态)。 */
+function fakeSocket(sent: Any[], connects: Any[] = []) {
+  return {
+    send: (...a: Any[]) => { sent.push(a); },
+    connect: (...a: Any[]) => { connects.push(a); },
+  };
 }
 
 describe("RaopPlayer.primeSilence(exp4 prime 修复)", () => {
@@ -25,17 +28,21 @@ describe("RaopPlayer.primeSilence(exp4 prime 修复)", () => {
     expect(sent).toHaveLength(0);
   });
 
-  it("session 端口就绪 → prime 直接用 session 端口灌 count 包", () => {
+  it("session 端口就绪 → prime 连到 session 端口并灌 count 包(连接态发送)", () => {
     const p = mkPlayer();
     const sent: Any[] = [];
-    p.audioSocket = fakeSocket(sent);
+    const connects: Any[] = [];
+    p.audioSocket = fakeSocket(sent, connects);
     p.startTs = 12345;
     const ok = p.primeSilence(3, { session: "s1", audioPort: 6000, controlPort: 6001, timingPort: 6002 });
     expect(ok).toBe(true);
     expect(p.serverAudioPort).toBe(6000);
     expect(p.serverControlPort).toBe(6001);
+    // 连接态 socket:目的地址在 connect 时固定,逐包不再携带 port/addr
+    expect(connects[0][0]).toBe(6000);
+    expect(connects[0][1]).toBe("127.0.0.1");
     expect(sent).toHaveLength(3);
-    for (const a of sent) expect(a[3]).toBe(6000); // dgram send(buf, off, len, port, addr)
+    for (const a of sent) expect(typeof a[3]).toBe("function");
   });
 
   it("prime 结束复位 started ⇒ 真·首包仍带 marker 位", () => {

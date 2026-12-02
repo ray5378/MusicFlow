@@ -701,6 +701,12 @@ export class RaopPlayer {
   /** 桥接路径 latePackets(§3.3):sendAt 已过期仍「追发但不改 RTP 映射」的包数。
    *  连续过期说明启动 lead 不足 —— 由上层(BridgeSession stats tick)报警/重锚。 */
   private bridgeLatePackets = 0;
+  /** [2026-12-02 数据面活性] 设备音频口不可达(ICMP port unreachable → 连接态 UDP
+   *  ECONNREFUSED)的发送错误时刻表。与 timing/固件无关:GGMM 实证设备在线、
+   *  RTSP 200,但 6000 口已关,数据全丢;这是唯一能揭穿「假 live」的信号。 */
+  private audioSendErrAtMs: number[] = [];
+  private audioSendErrTotal = 0;
+  private audioConnected = false;
 
   /** 桥接 pacing 重锚偏移(µs):只把 sendAt 前移,**不动 RTP 映射/内容轴**。
    *  推进者两处(同一语义的两个观测点):
@@ -1125,10 +1131,20 @@ export class RaopPlayer {
   private startUdpListeners(controlRport: number, timingRport: number): void {
     // Audio send target; a failed socket means the stream dies with it, so log
     // it (the stream loop / session finally will tear everything down).
+    // [2026-12-02] 连接态 UDP + 错误分类:设备音频端口关闭时内核回填 ECONNREFUSED
+    // (ICMP port unreachable)。这不算致命 socket 错误 —— 计数交给数据面看门狗,
+    // 由它按「30s 内 ≥3 次」判会话死并重建,避免单包抖动直接杀流。
+    this.audioSocket!.removeAllListeners("error");
     this.audioSocket!.on("error", (e) => {
+      const code = String((e as NodeJS.ErrnoException)?.code || "");
+      if (code === "ECONNREFUSED" || code === "EHOSTUNREACH" || code === "ENETUNREACH") {
+        this.noteAudioSendError(code);
+        return;
+      }
       log.error("audio socket error", { host: this.opts.host, err: (e as Error)?.message || e });
       this.streaming = false;
     });
+    this.ensureAudioConnected();
     // Control socket: reply to loss-retransmit requests + periodic sync.
     this.ctrlSocket!.on("message", (msg) => {
       // lost packet request: 4-byte RAOP header + seqno(2) + n(2), type 0x55|0x80
@@ -1313,6 +1329,7 @@ export class RaopPlayer {
   /** Send one ALAC chunk as an RTP audio packet. Returns false when stopped. */
   sendChunk(pcm: Buffer): boolean {
     if (!this.audioSocket || this.destroying) return false;
+    this.ensureAudioConnected();
     const enc = this.rsa ? aesCbcEncrypt(pcmToAlacRaw(pcm, pcm.length / 4, CHUNK_LEN), this.aesKey, this.aesIv) : pcmToAlacRaw(pcm, pcm.length / 4, CHUNK_LEN);
     const first = this.started ? 0 : 0x80;
     if (!this.started) this.started = true;
@@ -1333,11 +1350,70 @@ export class RaopPlayer {
       const nextHead = this.audioBacklog.keys().next().value as number | undefined;
       this.backlogHeadKey = nextHead === undefined ? -1 : nextHead;
     }
-    this.audioSocket.send(pkt, 0, pkt.length, this.serverAudioPort, this.opts.host);
+    // 连接态 socket 不能带 port/address;错误由 'error' 事件/回调统一计数。
+    this.audioSocket.send(pkt, 0, pkt.length, (err) => {
+      if (err) {
+        const code = String((err as NodeJS.ErrnoException)?.code || "");
+        this.noteAudioSendError(code || "ESEND");
+      }
+    });
     this.lastSentTs = this.headTs >>> 0;
     this.headTs = (this.headTs + CHUNK_LEN) >>> 0;
     this.positionSec = ts2ms((this.headTs - this.baseTs) >>> 0, this.opts.sampleRate) / 1000;
     return true;
+  }
+
+  /** 连接态音频 socket(幂等):只有连接态才能收到设备 ICMP port unreachable 回填的
+   *  ECONNREFUSED —— 这是不依赖 timing/固件的「会话数据面已死」信号。 */
+  private ensureAudioConnected(): void {
+    if (this.audioConnected || !this.audioSocket || this.destroying) return;
+    if (!Number.isFinite(this.serverAudioPort) || this.serverAudioPort <= 0) return;
+    this.audioConnected = true;
+    try {
+      this.audioSocket.connect(this.serverAudioPort, this.opts.host, () => {});
+    } catch (e) {
+      this.audioConnected = false;
+      log.warn("[raop] audio socket connect 失败(降级为非连接态)", { err: (e as Error)?.message || e });
+    }
+  }
+
+  /** 记一次发送侧不可达错误(窗口只保留近 2 分钟,供 tick 观测 30s 计数)。 */
+  private noteAudioSendError(code: string): void {
+    const now = Date.now();
+    this.audioSendErrTotal += 1;
+    this.audioSendErrAtMs.push(now);
+    if (this.audioSendErrAtMs.length > 64) this.audioSendErrAtMs.shift();
+    // 死端口时每包都会报错(4/s),日志按「首包 + 每 20 次」抽样,避免刷屏。
+    if (this.audioSendErrTotal === 1 || this.audioSendErrTotal % 20 === 0) {
+      log.warn(`[raop] 数据面不可达 dev=${this.opts.deviceId ?? "?"} host=${this.opts.host} code=${code} 30s=${this.audioSendErrors30s} 累计=${this.audioSendErrTotal}`);
+    }
+  }
+
+  /** [2026-12-02] 近 30s 发送侧不可达错误数(ICMP port unreachable 等,capability 无关)。 */
+  get audioSendErrors30s(): number {
+    const since = Date.now() - 30_000;
+    let n = 0;
+    for (let i = this.audioSendErrAtMs.length - 1; i >= 0 && this.audioSendErrAtMs[i] >= since; i--) n += 1;
+    return n;
+  }
+
+  get audioSendErrorTotal(): number {
+    return this.audioSendErrTotal;
+  }
+
+  get lastAudioSendErrorAtMs(): number {
+    return this.audioSendErrAtMs.length > 0 ? this.audioSendErrAtMs[this.audioSendErrAtMs.length - 1] : 0;
+  }
+
+  /** 本会话设备侧是否发过任何反馈(timing 请求或 ctrl 重传请求)。 */
+  get deviceFeedbackSeen(): boolean {
+    return this.timingCount > 0 || this.lossRequests > 0;
+  }
+
+  /** 距最后一次设备侧反馈的毫秒数(从未见过返回 -1)。 */
+  get deviceFeedbackAgeMs(): number {
+    if (!this.deviceFeedbackSeen) return -1;
+    return Date.now() - Math.max(this.lastTimingAt, this.lastCtrlSignalAt);
   }
 
   private serverAudioPort = 0;

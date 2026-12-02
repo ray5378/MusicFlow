@@ -42,20 +42,28 @@ import { ntpToRtpMod } from "../../src/services/airplay/bridgeMath.js";
 
 /** 假 UDP socket:记录每一次 send,可 emit("message") 模拟设备来包。 */
 class FakeUdp extends EventEmitter {
-  sent: Array<{ buf: Buffer; port: number; addr: string }> = [];
+  sent: Array<{ buf: Buffer; port?: number; addr?: string }> = [];
   closed = false;
+  /** [2026-12-02] 连接态音频 socket:记录 connect 目标(不再逐包带地址)。 */
+  connected: { port: number; host: string } | null = null;
   constructor(private port = 6001, private addr = "192.168.1.9") {
     super();
   }
-  /** 兼容 dgram 的两种重载:send(msg, port, addr) 与 send(msg, off, len, port, addr)。 */
+  connect(port: number, host: string, cb?: () => void): void {
+    this.connected = { port, host };
+    if (cb) setImmediate(cb);
+  }
+  /** 兼容 dgram 三种重载:send(msg, port, addr) / send(msg, off, len, port, addr) / 连接态 send(msg, off, len, cb)。 */
   send(buf: Buffer, ...rest: any[]): void {
     let payload: Buffer;
-    let port: number;
-    let addr: string;
+    let port: number | undefined;
+    let addr: string | undefined;
     if (typeof rest[0] === "number" && typeof rest[1] === "number") {
       payload = Buffer.from(buf.subarray(rest[0], rest[0] + rest[1]));
-      port = rest[2];
-      addr = rest[3];
+      if (typeof rest[2] === "number") {
+        port = rest[2];
+        addr = rest[3];
+      }
     } else {
       payload = Buffer.from(buf);
       port = rest[0];
@@ -343,11 +351,13 @@ describe("sendChunk:RTP 音频包位布局", () => {
     expect(p.positionSec).toBeGreaterThan(0);
   });
 
-  it("包发往 SETUP 拿到的 server_port(音频目的端口)", () => {
-    const { p, audio } = makePlayer();
+  it("音频 socket 连接到 SETUP 的 server_port(连接态),报文不再逐包带目的地址", () => {
+    const { p, anyP, audio } = makePlayer();
+    anyP.startUdpListeners(7001, 7003);
+    expect(audio.connected).toEqual({ port: 7000, host: HOST });
     p.sendChunk(pcmChunk());
-    expect(audio.sent[0].port).toBe(7000);
-    expect(audio.sent[0].addr).toBe(HOST);
+    expect(audio.sent[0].port).toBeUndefined();
+    expect(audio.sent[0].addr).toBeUndefined();
   });
 
   it("无音频 socket 或正在销毁 → 返回 false,不发包", () => {
