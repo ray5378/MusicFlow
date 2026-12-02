@@ -38,7 +38,7 @@ STEADY_SEC=${MF_STEADY_SEC:-90}
 SWITCH_INTERVAL=${MF_SWITCH_INTERVAL:-60}   # 5 次 = 300s，8 分钟采样仍留余量
 # 手动 next 切歌永远走不到「自然曲末」，而曲末接续（零间隙）正是 2026-11-26 血案
 # 的现场。切歌阶段结束后，往媒体库里补几首**短曲**并从头发起播放，让它们自然播完、
-# 走真正的 `曲末排空跳过:接续下一首` 路径。
+# 走真正的自然曲末路径（v4.18.15 起为「桥续静音排空 → 新曲 continuity=false 落锚」）。
 # ⚠️ 不能用「seek 到曲尾」代替：seek 会重建会话 + 打空桥缓冲，实测同一接续点会
 # 多出 1.3s 偏移（Δ≠0）——那是探针自己制造的假阳性，不是被测缺陷。
 SHORT_TRACKS=${MF_SHORT_TRACKS:-4}
@@ -579,17 +579,20 @@ docker logs -t "$CONTAINER" 2>&1 \
   | grep -aE 'bridge-servo|bridge-start-seek|bridge-flush|RAOP FLUSH|warm=false|bridge-drain-fill|silenceChunks|stall|曲末排空跳过|timeline anchored: base=|next-prefetch|bridge-prefetch|bridge-track-keep' \
   > "$WORK/logs/playback_side.log" || true
 say "播放侧硬判据（$SIDE_MODE，关键日志 $(wc -l < "$WORK/logs/playback_side.log" 2>/dev/null || echo 0) 行）"
-# 最少接续证据：N 首短曲应产生 N-1 次自然接续；留 1 次余量（落锚偶发抖动），
-# 但不能为 0 —— 否则零间隙判据会静默退化成一纸空文。
-# 纯 sendspin 拓扑没有 AirPlay 桥，`曲末排空跳过` 走 no-bridge 分支、不产生接续锚点，
-# 该判据对它结构上不适用（等价真值是 A_ssFrame 帧间隔），故不设下限。
+# 最少换曲证据：N 首短曲应产生 N-1 次自然曲末换曲；留 1 次余量（落锚偶发抖动），
+# 但不能为 0 —— 否则判据会静默退化成一纸空文。
+# v4.18.15 起 BRIDGE_TRACK_KEEP_QUEUE 缺省 OFF：自然曲末不再走「接续下一首」，
+# 而是「桥续静音排空(ev=bridge-drain-fill) → 新曲 continuity=false 落锚」，
+# 故含桥拓扑显式用 cut 口径取证据；纯 sendspin 拓扑没有桥、结构上不产生该配对，
+# 该判据对它不适用（等价真值是 A_ssFrame 帧间隔），不设下限。
 SP_MIN_JOINS=$(( SHORT_TRACKS - 2 ))
 [ "$SP_MIN_JOINS" -lt 0 ] && SP_MIN_JOINS=0
-if [ "$TICK_TOPO" = "sendspin" ]; then SP_MIN_JOINS=0; fi
+SP_JOIN_MODE=cut
+if [ "$TICK_TOPO" = "sendspin" ]; then SP_MIN_JOINS=0; SP_JOIN_MODE=auto; fi
 python3 "$REPO/backend/scripts/baseline/playback_side_guard.py" \
   --input "$WORK/logs/playback_side.log" --mode "$SIDE_MODE" \
-  --topo "$TICK_TOPO" --min-joins "$SP_MIN_JOINS" --profile sim \
-  --out "$WORK/playback_side.json" || die "播放侧硬判据 FAIL"
+  --topo "$TICK_TOPO" --min-joins "$SP_MIN_JOINS" --join-mode "$SP_JOIN_MODE" \
+  --profile sim --out "$WORK/playback_side.json" || die "播放侧硬判据 FAIL"
 
 # 长跑增量判据：全局分位数抓不到「前段健康、后段劣化」，这里按 5 分钟分桶看斜率。
 # 非零退出即 job 失败（set -e），与短跑判据同等对待。

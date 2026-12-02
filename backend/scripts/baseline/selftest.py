@@ -931,6 +931,53 @@ def main():
     c.check("播放侧：接续证据不足判红", "trackJoin.coverage" in ps_metrics(r_cov),
             str(ps_metrics(r_cov)))
 
+    # ---- v4.18.15 新语义：BRIDGE_TRACK_KEEP_QUEUE 缺省 OFF ----
+    # 自然曲末 = 桥续静音排空（ev=bridge-drain-fill）→ 新曲 continuity=false 落锚，
+    # 不再有「曲末排空跳过:接续下一首」。cut 口径按这两行的配对数量取证据。
+    def cut_lines(pairs, continuity_leak=False):
+        ln = ps_lines(join_delta=None)
+        for i in range(pairs):
+            base = 477_000_000_000 + i * 30_000_000
+            ln.append("%s [sendspin] sendspin 曲末排空:桥续静音 ev=bridge-drain-fill "
+                      "dev=D bridges=2 durMs=7504 chunks=12 needMs=7504 holdMs=0 "
+                      "drainMs=8000 song=abcdef12" % _iso(1_795_700_100.0 + i * 20))
+            ln.append("%s [sendspin] sendspin timeline anchored: base=%d contig=- "
+                      "continuity=false" % (_iso(1_795_700_101.0 + i * 20), base))
+        if continuity_leak:
+            ln.append("%s [sendspin] sendspin 曲末排空跳过:接续下一首 continuity=1 "
+                      "next=abcdef12 endUs=477000000000" % _iso(1_795_700_300.0))
+            ln.append("%s [sendspin] sendspin timeline anchored: base=477000000000 "
+                      "contig=477000000000 continuity=true" % _iso(1_795_700_301.0))
+        return ln
+
+    # drain-fill-skip 不能被当成「真补了静音」的排空证据（负样本配对）
+    skip_only = ps_lines(join_delta=None)
+    for i in range(2):
+        skip_only.append("%s [sendspin] sendspin 曲末排空:桥续静音跳过 "
+                         "ev=bridge-drain-fill-skip reason=disabled bridges=2 needMs=7500 "
+                         "song=abcdef12" % _iso(1_795_700_100.0 + i * 20))
+
+    r_cut_ok = psg.judge(cut_lines(2), min_joins=2, join_mode="cut")
+    c.check("播放侧 cut：2 次 drain-fill→continuity=false 落锚满足覆盖",
+            not ps_metrics(r_cut_ok), str(ps_metrics(r_cut_ok)))
+
+    r_cut_short = psg.judge(cut_lines(1), min_joins=2, join_mode="cut")
+    c.check("播放侧 cut：换曲证据不足判红", "trackJoin.coverage" in ps_metrics(r_cut_short),
+            str(ps_metrics(r_cut_short)))
+
+    r_cut_skip = psg.judge(skip_only, min_joins=2, join_mode="cut")
+    c.check("播放侧 cut：drain-fill-skip 不计为换曲证据",
+            "trackJoin.coverage" in ps_metrics(r_cut_skip), str(ps_metrics(r_cut_skip)))
+
+    r_cut_leak = psg.judge(cut_lines(2, continuity_leak=True), min_joins=2,
+                           join_mode="cut")
+    c.check("播放侧 cut：出现接续跳过行判红（KEEP_QUEUE 应缺省 OFF）",
+            "trackJoin.mode" in ps_metrics(r_cut_leak), str(ps_metrics(r_cut_leak)))
+
+    r_cut_auto = psg.judge(cut_lines(2), min_joins=2)
+    c.check("播放侧 auto：无接续跳过行时按 cut 口径取证据",
+            not ps_metrics(r_cut_auto), str(ps_metrics(r_cut_auto)))
+
     # 5s = 容一个 2s 日志节拍；再放宽必须同时证明 6s 冻结仍判红（上一条反样本）。
     c.check("servo 上限常量未被改软", psg.SERVO_GAP_MAX_MS == 5000,
             "got=%s" % psg.SERVO_GAP_MAX_MS)

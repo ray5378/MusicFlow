@@ -17,7 +17,12 @@ baseline_cap.py 采的是 A 层水位/帧（tick/ring/ssFrame），判的是「�
                         （= 上一首提前收工、在曲中途重建会话，即曲末空洞）
   * bridge-flush        每个冷启动会话自带两次合法 FLUSH（建会话一次 + 首投 seek
                         一次，均为每设备一次）；超出即视为切歌自触发清库存
-  * 曲末排空跳过         endUs 必须等于新曲 anchored base（零间隙）；Δ≠0 就是空洞
+  * 曲末换曲            两种语义各按自己的证据判：
+                        continuity：`曲末排空跳过:接续下一首` 的 endUs 必须等于
+                        新曲 anchored base（零间隙）；Δ≠0 就是空洞。
+                        cut（v4.18.15+，BRIDGE_TRACK_KEEP_QUEUE 缺省 OFF）：
+                        `ev=bridge-drain-fill` 之后必须紧跟新曲 `continuity=false`
+                        的 anchored 落点；配对数量满足 --min-joins。
   * silenceChunks        >0 = 主动灌静音（covered 排空除外，那是设计内）
   * stall               非致命 stall 只告警；fatal 才允许断流重锚
   * 预取三链             v4.15.11 已整链删除，复活即回归
@@ -79,6 +84,13 @@ DRAIN_FILL_MARKER = "bridge-drain-fill-skip"
 # v4.15.10 的「曲末排空跳过：赌预取接住曲末」捷径，v4.15.11 整链删除后必须恒 0。
 # 旧版日志用 startTsUs=、新版用 endUs=；无论哪种格式，出现即回归。
 SKIP_DRAIN_MARKER = "曲末排空跳过:下一首预取已就绪"
+# v4.18.15 起（3c3fa7a7 把 BRIDGE_TRACK_KEEP_QUEUE 缺省改为 OFF）自然曲末不再走
+# 「接续下一首」：先把桥缓冲续静音排空（ev=bridge-drain-fill，注意别把
+# ev=bridge-drain-fill-skip 算进来），再以 continuity=false 给新曲重新落锚。
+# cut 口径的证据 = 这两行按顺序各出现一次（配对）。
+# `(?:\s|$)` 必须保留：-skip 的 skip 紧跟在 fill 后，用这个边界区分「真补了」。
+CUT_DRAIN_RE = re.compile(r"ev=bridge-drain-fill(?:\s|$)")
+CUT_ANCHOR_MARK = "continuity=false"
 
 
 def to_epoch(s):
@@ -99,7 +111,7 @@ def cst(ep):
 
 def judge(lines, mode="short", max_gap_ms=SERVO_GAP_MAX_MS,
           cold_seek_max=COLD_START_SEEK_MAX, topo="auto", min_joins=0,
-          profile="real"):
+          profile="real", join_mode="auto"):
     """lines: 带时间戳的日志行。返回 [(level, metric, detail), ...]。
 
     profile="real"：真机口径（默认），首投 reason 只允许 new-session-first-delivery，
@@ -107,6 +119,8 @@ def judge(lines, mode="short", max_gap_ms=SERVO_GAP_MAX_MS,
     profile="sim"：CI 模拟端（shairport-sync pipe 接收端）口径，只额外放行
                    SIM_ALLOWED_SEEK_REASONS（≤1 次）及会话内静音峰值
                    （≤ SIM_SILENCE_CHUNKS_MAX，跨会话不累加）。
+    join_mode="auto"：有「曲末排空跳过:接续下一首」就按 continuity 口径，否则按
+                    cut（drain-fill → continuity=false 落锚）口径取自然曲末证据。
     """
     sim = profile == "sim"
     out = []
@@ -125,6 +139,8 @@ def judge(lines, mode="short", max_gap_ms=SERVO_GAP_MAX_MS,
     skip_drains = []
     pending_end = None
     joins = []
+    pending_cut = None      # 已见到 ev=bridge-drain-fill，等待新曲 continuity=false 落锚
+    cuts = []               # (排空时刻, 落锚时刻)：cut 语义下的自然曲末证据
     bad_reason = []
 
     for line in lines:
@@ -193,16 +209,24 @@ def judge(lines, mode="short", max_gap_ms=SERVO_GAP_MAX_MS,
         if SKIP_DRAIN_MARKER in body:
             skip_drains.append((ep, body))
 
+        if CUT_DRAIN_RE.search(body):
+            pending_cut = ep
         m = re.search(r"曲末排空跳过:接续下一首.*next=([0-9a-f-]{8}).*endUs=(\d+)", body)
         if m:
             pending_end = (ep, m.group(1), int(m.group(2)))
             continue
         m2 = re.search(r"timeline anchored: base=(\d+)", body)
-        if m2 and pending_end:
-            base = int(m2.group(1))
-            delta = base - pending_end[2]
-            joins.append((pending_end[0], pending_end[1], delta))
-            pending_end = None
+        if m2:
+            if pending_end:
+                base = int(m2.group(1))
+                delta = base - pending_end[2]
+                joins.append((pending_end[0], pending_end[1], delta))
+                pending_end = None
+            # cut 语义：排空之后同一首新曲用 continuity=false 落锚，即完成一次
+            # 「自然曲末 → 新曲起播」的换曲。序号错乱（落锚在排空前）不会配对。
+            if pending_cut is not None and CUT_ANCHOR_MARK in body:
+                cuts.append((pending_cut, ep))
+                pending_cut = None
 
     # 每个会话的累计值取峰值；跨会话不累加（模拟端每个新会话自带 priming 块）。
     silence_peak = max(silence_peaks.values(), default=0)
@@ -275,25 +299,41 @@ def judge(lines, mode="short", max_gap_ms=SERVO_GAP_MAX_MS,
     out.append(("PASS" if len(flushes) <= flush_budget else "FAIL",
                 "bridgeFlush.count", flush_detail))
 
-    # 4. 曲末零间隙：continuity 接续的 endUs 与新曲 base 的差必须在容差内
+    # 4. 曲末换曲证据：两种语义各按自己的证据判。
+    #    continuity（老口径）：`曲末排空跳过:接续下一首` 的 endUs 必须等于新曲 base。
+    #    cut（v4.18.15+）：drain-fill 排空 → 新曲 continuity=false 落锚的配对数量。
+    if join_mode == "continuity":
+        eff_mode, evidence = "continuity", joins
+    elif join_mode == "cut":
+        eff_mode, evidence = "cut", cuts
+    else:
+        # auto：有接续跳过行就按老口径（兼容旧日志），否则按当前缺省的 cut 口径。
+        eff_mode, evidence = ("continuity", joins) if joins else ("cut", cuts)
     join_max = SIM_TRACK_JOIN_MAX_US if sim else 0
     nonzero = [j for j in joins if abs(j[2]) > join_max]
-    detail = "joins=%d nonzero=%d max=±%dus%s" % (
-        len(joins), len(nonzero), join_max, " (sim)" if sim else "")
+    detail = "mode=%s joins=%d cuts=%d nonzero=%d max=±%dus%s" % (
+        eff_mode, len(joins), len(cuts), len(nonzero), join_max,
+        " (sim)" if sim else "")
     if nonzero:
         detail += " first=%s Δ=%dus" % (nonzero[0][1], nonzero[0][2])
     out.append(("PASS" if not nonzero else "FAIL", "trackJoin.zeroGap", detail))
-    if min_joins > 0 and len(joins) < min_joins:
-        # CI 里专门补了「短曲从头自然播完」阶段，必须真的产生接续证据；
-        # 缺证据就判失败，否则零间隙判据会静默退化成一纸空文。
+    # cut 模式是「KEEP_QUEUE 缺省 OFF」的确定性语义：出现接续跳过行说明运行环境
+    # 又把这个开关打开了（行为漂移），直接判红，避免两套语义混跑时判据自欺。
+    if join_mode == "cut" and joins:
+        out.append(("FAIL", "trackJoin.mode",
+                    "cut 模式下出现 %d 条接续跳过（BRIDGE_TRACK_KEEP_QUEUE 应缺省 OFF）"
+                    % len(joins)))
+    if min_joins > 0 and len(evidence) < min_joins:
+        # CI 里专门补了「短曲从头自然播完」阶段，必须真的产生换曲证据；
+        # 缺证据就判失败，否则判据会静默退化成一纸空文。
         out.append(("FAIL", "trackJoin.coverage",
-                    "joins=%d < %d（要求至少 %d 次自然曲末接续证据）" %
-                    (len(joins), min_joins, min_joins)))
-    elif not joins:
+                    "mode=%s evidence=%d < %d（要求至少 %d 次自然曲末换曲证据）" %
+                    (eff_mode, len(evidence), min_joins, min_joins)))
+    elif not evidence:
         # 单次运行不一定走到曲末自然结束（例如手动 POST /next 切歌）。
         # 此时不能把「没有反例」写成「判据生效了」，显式留一条覆盖缺口。
         out.append(("WARN", "trackJoin.coverage",
-                    "无 continuity 接续证据（未跑到自然曲末）；本次零间隙判据未生效"))
+                    "无 %s 换曲证据（未跑到自然曲末）；本次判据未生效" % eff_mode))
 
     # 5~7. 灌静音 / fatal stall / 预取复活
     # 真机任一会话 silenceChunks 必须为 0；模拟端每个新会话自带 1 个 priming 块，
@@ -336,7 +376,10 @@ def main(argv=None):
                     default="auto",
                     help="拓扑：sendspin=纯 sendspin 无桥，servo 判据 SKIP")
     ap.add_argument("--min-joins", type=int, default=0,
-                    help="要求的自然曲末接续证据条数（0=缺证据只告警不判红）")
+                    help="要求的自然曲末换曲证据条数（0=缺证据只告警不判红）")
+    ap.add_argument("--join-mode", choices=("auto", "continuity", "cut"), default="auto",
+                    help="换曲证据口径：auto=有接续跳过行按 continuity，否则按 cut；"
+                         "cut=只认 drain-fill→continuity=false 配对（KEEP_QUEUE 缺省 OFF）")
     ap.add_argument("--profile", choices=("real", "sim"), default="real",
                     help="real=真机口径（默认）；sim=CI 模拟端口径（见 SIM_* 常量）")
     ap.add_argument("--out", help="可选：判读 JSON 输出路径")
@@ -355,7 +398,7 @@ def main(argv=None):
 
     res = judge(lines, mode=a.mode, max_gap_ms=a.max_servo_gap_ms,
                 cold_seek_max=a.cold_seek_max, topo=a.topo, min_joins=a.min_joins,
-                profile=a.profile)
+                profile=a.profile, join_mode=a.join_mode)
     fails = [r for r in res if r[0] == "FAIL"]
     verdict = "FAIL" if fails else "PASS"
     if not a.quiet:
@@ -367,6 +410,7 @@ def main(argv=None):
         with open(a.out, "w", encoding="utf-8") as f:
             json.dump({"verdict": verdict, "mode": a.mode, "topo": a.topo,
                        "profile": a.profile, "minJoins": a.min_joins,
+                       "joinMode": a.join_mode,
                        "checks": [{"level": r[0], "metric": r[1], "detail": r[2]} for r in res]},
                       f, ensure_ascii=False, indent=2)
     return 1 if fails else 0
