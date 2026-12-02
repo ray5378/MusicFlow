@@ -177,12 +177,17 @@ const BRIDGE_FIRST_WAVE_US = 4_000_000n;
 const BRIDGE_FIRST_WAVE_RAMP_NUM = 3n;
 const BRIDGE_FIRST_WAVE_RAMP_DEN = 2n;
 
-/** [2026-12-02 直连首波限幅] 切歌后直连成员的实收前沿从 4s 起步、每秒放宽 1.5s，
- *  约 17s 爬回 30s 稳态。深水位一次性灌满会把只有几十 KB TCP 窗口的设备(ESP32)
- *  打到零窗口 —— 设备读线程停几十秒后只能自愈重连(240 实测 22.7s 长静音)。 */
-const DIRECT_FEED_CAP_BASE_US = 4_000_000;
+/** [2026-12-02 直连首波限幅] 切歌后直连成员的实收前沿从 6s 起步、每秒放宽 2s，
+ *  约 12s 爬回 30s 稳态。深水位一次性灌满会把只有几十 KB TCP 窗口的设备(ESP32)
+ *  打到零窗口 —— 设备读线程停几十秒后只能自愈重连(240 实测 22.7s 长静音)。
+ *  原值 4s + 1.5s/秒（17s 才爬满）水位涨得太慢：曲目前段设备实际只存 4~8s，
+ *  一次网络抖动/GC 就抽干 ⇒ 可闻空洞（2026-12-02 用户现场：空洞在歌曲前段，
+ *  不在曲末）。提速但保持平缓：斜率只取 2x/秒（水位净增 1x/秒，约 11s 到容量），
+ *  起点 6s 仍低于设备容量/预填充档位；首波突发量由 sendPaused（WS 缓冲 1/8
+ *  容量、上限 256KB）继续兜住，不会回到零窗口事故。 */
+const DIRECT_FEED_CAP_BASE_US = 6_000_000;
 const DIRECT_FEED_CAP_TARGET_US = 30_000_000;
-const DIRECT_FEED_RAMP_US_PER_SEC = 1_500_000;
+const DIRECT_FEED_RAMP_US_PER_SEC = 2_000_000;
 
 /** 换代投递损失统计窗口（2026-11-20）。
  *
@@ -4859,8 +4864,8 @@ export class SendspinConnection {
     // 与泵 30s 前瞻自然钳住，不会真的灌满 30s。
     const b = this.group?.bridgeTrimCursorUs?.() ?? null;
     if (b !== null && b !== 0n) {
-      // 切歌/建连后从 4s 起步、1.5x/秒爬升到 30s:只削掉切歌瞬间的突发，
-      // 稳态(超过 ~17s)仍是原来的 30s 档。
+      // 切歌/建连后从 6s 起步、2s/秒平缓爬升到 30s:只削掉切歌瞬间的突发，
+      // 约 12s 回到 30s 档；仍比旧的 4s+1.5x 快一倍多，避免前段被一次抖动抽干。
       const startMs = this.feedRampStartMs;
       const rampUs = Number.isFinite(startMs) && startMs > 0
         ? Math.min(
@@ -4969,7 +4974,7 @@ export class SendspinConnection {
     this.issuedBytes = 0;
     this.issuedFrontUs = 0n;
     this.lastGateBlockReason = null;
-    // 缓冲被清空 = 一次新的起播/切歌:首波限幅从 4s 重新爬升(见 canAccept)。
+    // 缓冲被清空 = 一次新的起播/切歌:首波限幅从 6s 重新爬升(见 canAccept)。
     this.feedRampStartMs = Date.now();
     this.diagUnblock(Date.now());
   }
