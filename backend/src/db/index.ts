@@ -612,6 +612,34 @@ export function initDatabase() {
       updated_at TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
     );
 
+    -- 音流页「通知」:设备不可用/恢复时对外发送 webhook(如 Home Assistant)。
+    CREATE TABLE IF NOT EXISTS notify_hooks (
+      id TEXT PRIMARY KEY,
+      owner_user_id TEXT NOT NULL DEFAULT '',
+      name TEXT NOT NULL DEFAULT '',
+      url TEXT NOT NULL,
+      headers_json TEXT NOT NULL DEFAULT '{}',
+      ignore_tls INTEGER NOT NULL DEFAULT 0,
+      device_ids_json TEXT NOT NULL DEFAULT '[]',
+      repeat_max INTEGER NOT NULL DEFAULT 6,
+      enabled INTEGER NOT NULL DEFAULT 1,
+      created_at TEXT DEFAULT '',
+      updated_at TEXT DEFAULT ''
+    );
+    CREATE TABLE IF NOT EXISTS notify_deliveries (
+      id TEXT PRIMARY KEY,
+      hook_id TEXT NOT NULL,
+      device_id TEXT NOT NULL DEFAULT '',
+      device_name TEXT NOT NULL DEFAULT '',
+      event TEXT NOT NULL DEFAULT '',
+      ok INTEGER NOT NULL DEFAULT 0,
+      status_code INTEGER NOT NULL DEFAULT 0,
+      error TEXT NOT NULL DEFAULT '',
+      response_body TEXT NOT NULL DEFAULT '',
+      at TEXT NOT NULL DEFAULT ''
+    );
+    CREATE INDEX IF NOT EXISTS idx_notify_deliveries_hook ON notify_deliveries(hook_id, at DESC);
+
     -- 细粒度权限:功能权限显式覆盖 + 播放器授权(管理员在前端逐项勾选)。
     CREATE TABLE IF NOT EXISTS user_permissions (
       user_id TEXT NOT NULL,

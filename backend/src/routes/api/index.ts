@@ -31,6 +31,7 @@ import { registerGroups } from "./groups.js";
 import { registerPlay } from "./play.js";
 import { registerFlows } from "./flows.js";
 import { registerWebhook } from "./webhook.js";
+import { registerNotify } from "./notify.js";
 import { registerSystem } from "./system.js";
 import { registerStudy } from "./study.js";
 
@@ -74,6 +75,7 @@ registerGroups(apiRoutes);
 registerPlay(apiRoutes);
 registerFlows(apiRoutes);
 registerWebhook(apiRoutes);
+registerNotify(apiRoutes);
 registerSystem(apiRoutes);
 
 // 对外契约保持与拆分前一致

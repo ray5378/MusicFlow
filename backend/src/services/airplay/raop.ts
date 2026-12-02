@@ -55,6 +55,12 @@ export const RTSP_CLEANUP_TIMEOUT_MS = 2_500;
  *  三步各自 10s 串起来 = 30s,正好撞上 QueueController 的 cast 30s 硬顶 —— 真机实测
  *  HiVi 一次流转就在这 30s 上崩(2026-10-21)。健康握手实测约 1s,给 8s 足够宽松,
  *  超时则快速失败、交给上层重投,而不是把整个 cast 拖死。 */
+/** RTSP 保活周期(ms)。设备(RTSP 60s idle timeout)会在约 1 分钟内掐断会话:
+ *  GGMM 240A64FED051 实证每 58s 设备主动 FIN 活动连接 + 关 UDP 6000 ⇒ 每 60s
+ *  一次「空窗 + 重连 + 音量回落」。必须在**同一条**控制连接上周期发 OPTIONS
+ *  (新开连接不发 Session,设备不认,无法续命)。 */
+export const RAOP_RTSP_KEEPALIVE_MS = 25_000;
+
 export const HANDSHAKE_BUDGET_MS = 8_000;
 /** 握手期间单步的最小等待(预算快耗尽时也要给设备一个响应的机会)。 */
 export const RTSP_STEP_MIN_MS = 1_500;
@@ -608,6 +614,10 @@ export class RaopPlayer {
   private started = false;
   private paused = false;
   private cseq = 0;
+  /** RTSP 保活定时器(见 RAOP_RTSP_KEEPALIVE_MS)。 */
+  private keepaliveTimer: ReturnType<typeof setInterval> | null = null;
+  /** 正在等响应的 RTSP 请求数:保活要避开,防止抢走别人等的响应包。 */
+  private rtspInFlight = 0;
   private sid: string;
   private clientInstance: string;
   private challenge: string;
@@ -880,6 +890,7 @@ export class RaopPlayer {
    */
   private sendRtsp(method: string, body: string | null, contentType: string | null, extra: [string, string][] = []): Promise<{ status: number; headers: Record<string, string>; body: string }> {
     if (!this.socket) return Promise.reject(new Error("RTSP socket closed"));
+    this.rtspInFlight += 1;
     return new Promise((resolve, reject) => {
       const headers: [string, string][] = [
         ["CSeq", String(++this.cseq)],
@@ -909,6 +920,7 @@ export class RaopPlayer {
       const onErr = (e: unknown) => bad(e instanceof Error ? e : new Error(String(e)));
       const cleanup = () => {
         if (timer) { clearTimeout(timer); timer = null; }
+        this.rtspInFlight = Math.max(0, this.rtspInFlight - 1);
         sock.off("data", onData);
         sock.off("close", onClose);
         sock.off("error", onErr);
@@ -1110,6 +1122,8 @@ export class RaopPlayer {
       const tRecord = Date.now();
       const record = await this.sendRtsp("RECORD", null, null, [["Range", "npt=0-"], ["RTP-Info", rtpInfo]]);
       log.debug(`RTSP RECORD ${record.status} ${Date.now() - tRecord}ms (握手总耗时 ${Date.now() - hsT0}ms)`);
+      // 设备侧 RTSP 空闲超时(~60s)会主动掐会话:RECORD 后开始周期保活。
+      this.startRtspKeepalive();
       // libraop: Audio-Latency (frames) from the RECORD reply adjusts the latency
       // the device expects us to honor in sync packets. Ours must be >= 1s of
       // frames, matching what cliraop uses by default (MS2TS(1000, sr)); the
@@ -2022,7 +2036,24 @@ export class RaopPlayer {
    *  收尾超时兜底专用:子进程里的 RPC(cast/stop)不能因为一条不答 TEARDOWN 的
    *  设备连接被永久挂住 —— `AirplaySessionRuntime.stop()` 用硬上限包住 `stop()`,
    *  超时后调用本方法立刻释放 socket/RTP 端口。幂等。 */
+  /** 每 RAOP_RTSP_KEEPALIVE_MS 在活动控制连接上发一次 OPTIONS,续上设备侧
+   *  RTSP 空闲计时;有请求在等响应时跳过,避免抢包。 */
+  private startRtspKeepalive(): void {
+    if (this.keepaliveTimer) return;
+    this.keepaliveTimer = setInterval(() => {
+      if (this.destroying || !this.socket || this.socket.destroyed) return;
+      if (this.rtspInFlight > 0) return;
+      this.sendRtspNoWait("OPTIONS", null, null);
+    }, RAOP_RTSP_KEEPALIVE_MS);
+    this.keepaliveTimer.unref?.();
+  }
+
+  private stopRtspKeepalive(): void {
+    if (this.keepaliveTimer) { clearInterval(this.keepaliveTimer); this.keepaliveTimer = null; }
+  }
+
   forceClose(): void {
+    this.stopRtspKeepalive();
     this.destroying = true;
     this.streaming = false;
     this.paused = false;

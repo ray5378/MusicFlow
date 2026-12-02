@@ -1,19 +1,12 @@
-// [验收10 2026-11-25] 传输死亡恢复守卫 + rejoin 上限回归钉。
-// MA 出处:sendspin_bridge.py :1481-1490(恢复后 30s 内再死 ⇒ error+放弃+移出,
-// 防 churn)与 :1196-1219(BRIDGE_REJOIN_ATTEMPT_DELAYS=(5,30),两次用尽保持移出)。
-// 钉死:
-//   ① 尝试用尽(attempt ≥ BRIDGE_REJOIN_ATTEMPT_MAX)⇒ transportGiveUp,error 留痕,
-//      不再排程重连(timer 为空、attempt 不再增长);
-//   ② 30s 恢复守卫:恢复成功后守卫窗内再死 ⇒ 立即放弃(即使 attempt=0);
-//   ③ 已放弃 ⇒ reconnectRaop 直接返回(看门狗直调路径也被闸住,现场保留);
-//   ④ 正常单次死亡(首次、无恢复史)⇒ 照常排程(不误伤)。
+// 2026-12-02 用户确认:移除「重连尝试用尽 / 30s 恢复窗 ⇒ 永久 give-up」。
+// 传输死亡后改为**慢速无限重试**:30s 起步、退避封顶 60s;设备恢复即归零。
+// 本文件钉死:① 首次/后续都能排程;② 不再有 give-up 状态;③ debug 注入口只喂
+// liveness 基线;④ manager 级 debug 口按 deviceId 命中。
 import "../plugins/_env.js";
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { bridgeSocketPath } from "../../src/services/airplay/bridgeChannel.js";
 import { BridgeSession, BridgeSessionManager } from "../../src/services/airplay/bridgeSession.js";
-import { BRIDGE_REJOIN_ATTEMPT_MAX } from "../../src/services/airplay/rates.js";
-import { BRIDGE_TRANSPORT_RECOVERY_GUARD_MS } from "../../src/services/sendspin/constants.js";
 
 const sessions: BridgeSession[] = [];
 const logSpy = vi.hoisted(() => vi.fn());
@@ -44,68 +37,42 @@ afterEach(async () => {
 const giveUpLines = () =>
   logSpy.mock.calls.map((c) => c.map(String).join(" ")).filter((l) => l.includes("raop transport give-up"));
 
-describe("传输恢复守卫 + rejoin 上限(验收10/MA (5,30))", () => {
-  it("① 尝试用尽 ⇒ 放弃 + error 留痕 + 不再排程", () => {
-    const s = mk();
-    const any = s as any;
-    any.raopReconnectAttempt = BRIDGE_REJOIN_ATTEMPT_MAX;
-    any.scheduleRaopReconnect("test-exhausted");
-    expect(any.transportGivenUp).toBe(true);
-    expect(any.raopReconnectTimer ?? null).toBeNull();
-    expect(any.raopReconnectAttempt).toBe(BRIDGE_REJOIN_ATTEMPT_MAX); // 不再增长
-    expect(giveUpLines().length).toBe(1);
-    expect(giveUpLines()[0]).toContain("rejoin attempts exhausted");
-    expect(BRIDGE_REJOIN_ATTEMPT_MAX).toBe(2);
-  });
-
-  it("② 30s 恢复守卫:恢复窗内再死 ⇒ 立即放弃(即使 attempt=0)", () => {
-    const s = mk();
-    const any = s as any;
-    any.lastRecoveryAtMs = Date.now() - 5_000; // 5s 前刚恢复成功
-    any.scheduleRaopReconnect("test-within-guard");
-    expect(any.transportGivenUp).toBe(true);
-    expect(any.raopReconnectTimer ?? null).toBeNull();
-    expect(giveUpLines()[0]).toContain("died again within 30s");
-    expect(BRIDGE_TRANSPORT_RECOVERY_GUARD_MS).toBe(30_000);
-  });
-
-  it("③ 已放弃 ⇒ reconnectRaop 直接返回(看门狗直调路径同闸)", async () => {
-    const s = mk();
-    const any = s as any;
-    any.connected = true;
-    any.transportGivenUp = true;
-    const before = any.player;
-    await any.reconnectRaop();
-    expect(any.player).toBe(before);
-    expect(any.raopReconnectInFlight).toBe(false);
-  });
-
-  it("④ 首次死亡(无恢复史、attempt=0)⇒ 照常排程,不误伤", () => {
+describe("传输重连:慢速无限重试(不再 give-up)", () => {
+  it("① 首次死亡 ⇒ 排程 + attempt=1,无 give-up", () => {
     const s = mk();
     const any = s as any;
     any.scheduleRaopReconnect("test-first-death");
-    expect(any.transportGivenUp).toBe(false);
+    expect(any.transportGivenUp).toBeUndefined();
     expect(any.raopReconnectTimer).not.toBeNull();
     expect(any.raopReconnectAttempt).toBe(1);
+    expect(giveUpLines().length).toBe(0);
     clearTimeout(any.raopReconnectTimer);
   });
 
-  it("⑤ debug 注入口:debugReconnect 走同一排程路径,debugMarkRecovery 喂两个恢复基准", () => {
+  it("② 连续排程仍会继续(attempt 增长),不产生 give-up 日志", () => {
     const s = mk();
     const any = s as any;
-    any.debugReconnect("inject");
-    expect(any.raopReconnectTimer).not.toBeNull();
-    expect(any.raopReconnectAttempt).toBe(1);
-    clearTimeout(any.raopReconnectTimer);
-    // dry 会话无 player ⇒ 注入最小桩,让 debugMarkRecovery 的 liveness 基线分支也被覆盖
+    for (let i = 0; i < 5; i++) {
+      any.raopReconnectTimer = null;
+      any.scheduleRaopReconnect(`test-retry-${i}`);
+      expect(any.raopReconnectTimer).not.toBeNull();
+      clearTimeout(any.raopReconnectTimer);
+    }
+    expect(any.raopReconnectAttempt).toBe(5);
+    expect(giveUpLines().length).toBe(0);
+  });
+
+  it("③ debugMarkRecovery 只喂 liveness 基线,不再写恢复守卫窗", () => {
+    const s = mk();
+    const any = s as any;
     any.player = { lastTimingAt: 0 };
     const before = Date.now();
     any.debugMarkRecovery();
-    expect(any.lastRecoveryAtMs).toBeGreaterThanOrEqual(before);
-    expect((any.player as { lastTimingAt: number } | null)?.lastTimingAt).toBeGreaterThanOrEqual(before);
+    expect(any.lastRecoveryAtMs).toBeUndefined();
+    expect((any.player as { lastTimingAt: number }).lastTimingAt).toBeGreaterThanOrEqual(before);
   });
 
-  it("⑥ manager 级 debug 口:按 deviceId 命中,未命中返回 false", () => {
+  it("④ manager 级 debug 口:按 deviceId 命中,未命中返回 false", () => {
     const s = mk();
     const any = s as any;
     const m = new BridgeSessionManager();

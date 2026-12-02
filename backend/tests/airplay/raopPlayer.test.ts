@@ -12,7 +12,7 @@
 // MUST be the first import: re-exports the isolated DATA_DIR env for this file.
 import "../plugins/_env.js";
 
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { EventEmitter } from "events";
 import {
   generateKeyPairSync,
@@ -363,6 +363,33 @@ describe("sendChunk:RTP 音频包位布局", () => {
     p.sendChunk(pcmChunk());
     expect(audio.sent[0].port).toBeUndefined();
     expect(audio.sent[0].addr).toBeUndefined();
+  });
+
+  // 设备侧 RTSP 空闲超时(~60s):必须在活动连接上周期保活,否则每 60s 断一次。
+  it("RTSP 保活:会话建立后每 25s 在活动控制连接上发 OPTIONS", () => {
+    vi.useFakeTimers();
+    try {
+      const p = new RaopPlayer({ host: HOST, port: 5000 } as any) as any;
+      const writes: string[] = [];
+      p.socket = {
+        destroyed: false,
+        write: (b: Buffer) => { writes.push(b.toString("latin1")); return true; },
+        destroy: () => { /* noop */ },
+      };
+      p.session = "SESSION-1";
+      p.startRtspKeepalive();
+      vi.advanceTimersByTime(24_999);
+      expect(writes.length).toBe(0);
+      vi.advanceTimersByTime(1);
+      expect(writes.length).toBe(1);
+      expect(writes[0]).toContain("OPTIONS");
+      expect(writes[0]).toContain("SESSION-1");
+      p.forceClose();
+      vi.advanceTimersByTime(50_000);
+      expect(writes.length).toBe(1);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   // 回归守卫(4.18.10 全设备断流):连接态 dgram 在 connect 完成前 send 会同步

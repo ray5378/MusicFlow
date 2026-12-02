@@ -150,13 +150,15 @@ describe("noteLivenessFire:设备级熔断状态机", () => {
     expect(livenessBreakerState("dev-a").fireAt.length).toBe(1);
   });
 
-  it("窗口内第 3 次起退避 120s", () => {
+  it("窗口内第 3 次起退避 60s(封顶,不再 120s/30min)", () => {
     const t0 = 5_000_000;
     noteLivenessFire("dev-y", t0, true);
     noteLivenessFire("dev-y", t0 + 31_000, true);
     const third = noteLivenessFire("dev-y", t0 + 62_000, true);
     expect(third.firesInWindow).toBe(3);
-    expect(third.cooldownUntil).toBe(t0 + 62_000 + 120_000);
+    expect(third.cooldownUntil).toBe(t0 + 62_000 + 60_000);
+    const fourth = noteLivenessFire("dev-y", t0 + 122_000, true);
+    expect(fourth.cooldownUntil).toBe(t0 + 122_000 + 60_000);
   });
 
   it("超过 10 分钟窗口的旧记录被剔除", () => {
@@ -167,17 +169,20 @@ describe("noteLivenessFire:设备级熔断状态机", () => {
     expect(later.cooldownUntil).toBe(0);
   });
 
-  it("★ 连续 3 次重连都没救回心跳 ⇒ 停用 30min", () => {
+  it("★ 连续失败不再熔断 30min:只慢速重试(30s→60s),永不 disabled", () => {
     const t0 = 20_000_000;
     const f1 = noteLivenessFire("dev-d", t0, false);
     const f2 = noteLivenessFire("dev-d", t0 + 200_000, false);
     const f3 = noteLivenessFire("dev-d", t0 + 400_000, false);
+    const f4 = noteLivenessFire("dev-d", t0 + 600_000, false);
     expect(f1.disabled).toBe(false);
     expect(f2.disabled).toBe(false);
     expect(f2.failedRun).toBe(1);
-    expect(f3.disabled).toBe(true);
-    expect(f3.cooldownUntil).toBe(t0 + 400_000 + 1_800_000);
-    expect(livenessBreakerState("dev-d").cooldownUntil).toBe(t0 + 400_000 + 1_800_000);
+    expect(f3.disabled).toBe(false);
+    expect(f3.cooldownUntil).toBe(t0 + 400_000 + 60_000);
+    expect(f4.disabled).toBe(false);
+    expect(f4.cooldownUntil).toBe(t0 + 600_000 + 60_000);
+    expect(livenessBreakerState("dev-d").cooldownUntil).toBe(t0 + 600_000 + 60_000);
   });
 
   it("★ 只要救回一次心跳,failedRun 立刻归零(不许把正常设备钉死)", () => {

@@ -24,6 +24,37 @@ export interface BridgeHealthRow {
 
 const rows = new Map<string, BridgeHealthRow>();
 
+/** 2026-12-02:桥设备可用性（webhook 通知状态机的数据源）。
+ *  与水位同源（airplay 子进程每 2s 的 bridgeStats 事件），不依赖 RPC。 */
+export interface BridgeAvailabilityRow {
+  availability: "ok" | "unavailable";
+  unavailableSinceMs: number;
+  recoveredAtMs: number;
+  healthyForMs: number;
+  consecutiveRebuildFailures: number;
+  at: number;
+}
+interface AvailabilityStore {
+  record(deviceId: string, row: Omit<BridgeAvailabilityRow, "at">): void;
+  all(): Record<string, BridgeAvailabilityRow>;
+  reset(): void;
+}
+const AKEY = "__mf_bridgeAvailability_v1";
+const availRows = new Map<string, BridgeAvailabilityRow>();
+const existingAvail = (globalThis as unknown as Record<string, AvailabilityStore | undefined>)[AKEY];
+export const bridgeAvailability: AvailabilityStore = existingAvail ?? {
+  record(deviceId: string, row: Omit<BridgeAvailabilityRow, "at">): void {
+    availRows.set(deviceId, { ...row, at: Date.now() });
+  },
+  all(): Record<string, BridgeAvailabilityRow> {
+    const out: Record<string, BridgeAvailabilityRow> = {};
+    for (const [id, v] of availRows.entries()) out[id] = { ...v };
+    return out;
+  },
+  reset(): void { availRows.clear(); },
+};
+(globalThis as unknown as Record<string, AvailabilityStore>)[AKEY] = bridgeAvailability;
+
 /** 超过该时长未更新视为陈旧（tick 2s 一次，给 3 个周期余量）。 */
 const STALE_MS = 6_000;
 

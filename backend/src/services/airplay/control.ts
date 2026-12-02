@@ -321,6 +321,11 @@ export function isBridgeOwned(deviceId: string): boolean {
 /** 主进程编排:对一台 AirPlay 设备做 bridgePrepare(§4.1 顺序 ①)。
  *  生成 socket 路径(sha1 前 11 位 base36,<100B 断言)→ RPC 到 airplay 子进程
  *  (RTSP 握手 + MFAB listener)→ 成功后登记 owner。 */
+/** 通知判定用:连接时记录设备最近一次可达 IP(settings 持久化,重启不丢)。
+ *  用途:设备不可用时先 ping 该 IP —— ping 不通说明是用户主动关机/断电,
+ *  不能发 webhook(否则会被接收端误判为故障并自动开机)。 */
+export const DEVICE_LAST_IP_SETTING_PREFIX = "device.last_ip.";
+
 export async function bridgePrepareDevice(
   deviceId: string,
   token: string,
@@ -339,6 +344,10 @@ export async function bridgePrepareDevice(
 ): Promise<{ listening: true; socketPath: string }> {
   const dev = getAirPlayDevice(deviceId);
   if (!dev) throw new Error(`AirPlay 设备不存在: ${deviceId}`);
+  // 2026-12-02:连接时记录 IP,供「设备不可用」通知发送前做 ping 存活判定。
+  if (dev.host) {
+    try { setSetting(DEVICE_LAST_IP_SETTING_PREFIX + deviceId, dev.host); } catch { /* 落库失败不阻塞建桥 */ }
+  }
   // 懒启动(2026-11-11):开机预热已去掉,首次建桥在这里把子进程拉起来(与冷建 settle 并行)。
   if (isAirPlayForkMode()) await ensureAirplayHost();
   const socketPath = bridgeSocketPath(deviceId, token);

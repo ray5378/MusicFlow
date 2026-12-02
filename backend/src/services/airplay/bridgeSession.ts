@@ -55,7 +55,6 @@ import {
   BRIDGE_PCM_BYTES_PER_SEC,
   BRIDGE_REBASE_MIN_AHEAD_US,
   BRIDGE_RESUME_REBASE_US,
-  BRIDGE_REJOIN_ATTEMPT_MAX,
   BRIDGE_SPLICE_LEAD_MARGIN_US,
   BRIDGE_WARM_START_LEAD_US,
   PROTOCOL_CAPS,
@@ -64,12 +63,10 @@ import {
   bridgeSyncGroupTimelineEnabled,
   type BridgeProtocol,
 } from "./rates.js";
-import { computeBridgeBackoffMs } from "./bridgeSource.js";
 // S8 校准闭环/锚点 rebase 显著性:复用 contentDemand 的 500ms(零依赖,无环)。
 // 对标 MA playback.py:90 ANCHOR_REBASE_SIGNIFICANT_US(值 500_000,语义=锚点移动
 // 超 500ms 才算显著偏移)—— 广播游标跳转与 pacing rebase 共用同一「显著」阈值。
 import { CURSOR_JUMP_BEHIND_US } from "../sendspin/contentDemand.js";
-import { BRIDGE_TRANSPORT_RECOVERY_GUARD_MS } from "../sendspin/constants.js";
 import { PolyphaseResampler, floatToPcmS16, pcmS16ToFloat } from "./resampler.js";
 import { audibleAtUs, computeBridgeAnchors, driftCorrection, groupDelayUs, type BridgeAnchors } from "./bridgeMath.js";
 import { nowUs } from "../../utils/hostClock.js";
@@ -546,28 +543,74 @@ const LIVENESS_ZOMBIE_MIN_MS = 60_000;
  *  只有已证 capable 的设备零 timing 会话才重建(GGMM 240A64FED051 实证:重建断 5.4~5.5s)。 */
 const NEVER_TIMING_REBUILD_MS = 45_000;
 
-/** 熔断(纯函数):10 分钟内因心跳缺失重连 ≥2 次 ⇒ 判据可疑,停用 30 分钟。
- *  任何自动恢复都必须有失败退避 —— v4.9.8 的反面教材就是没有退避,一次误判变连环重连。 */
+/** 设备可用性状态(纯函数,2026-12-02 通知判据;独立导出便于回归测试)。
+ *  不可用 = none 探活判死 / 连续 2 次重建失败 / 数据面持续 ≥60s 无健康发送;
+ *  恢复 = 恢复健康后连续 60s 正常。 */
+export interface AvailabilityState {
+  /** 最近一次「在播且无发送错误」的时刻(0 = 尚未健康过)。 */
+  lastHealthyTickAtMs: number;
+  unavailableSinceMs: number;
+  healthySinceMs: number;
+  /** 恢复边沿时刻(持续回传,主进程据此去重发恢复通知)。 */
+  recoveredAtMs: number;
+}
+export interface AvailabilityInput {
+  nowMs: number;
+  /** 在播且未暂停/未重连/非 AP2 会话。 */
+  eligible: boolean;
+  sendErrors30s: number;
+  consecutiveRebuildFailures: number;
+  noneProbeDead: boolean;
+  prev: AvailabilityState;
+}
+export function computeAvailabilityState(
+  input: AvailabilityInput,
+): AvailabilityState & { availability: "ok" | "unavailable" } {
+  const s: AvailabilityState = { ...input.prev };
+  if (input.eligible && input.sendErrors30s === 0) s.lastHealthyTickAtMs = input.nowMs;
+  const unavailableNow =
+    input.noneProbeDead ||
+    input.consecutiveRebuildFailures >= 2 ||
+    (s.lastHealthyTickAtMs > 0 && input.nowMs - s.lastHealthyTickAtMs >= 60_000);
+  if (unavailableNow) {
+    s.healthySinceMs = 0;
+    if (s.unavailableSinceMs === 0) {
+      s.unavailableSinceMs = input.nowMs;
+      s.recoveredAtMs = 0;
+    }
+  } else if (s.unavailableSinceMs > 0 && input.eligible && input.sendErrors30s === 0) {
+    if (s.healthySinceMs === 0) s.healthySinceMs = input.nowMs;
+    if (input.nowMs - s.healthySinceMs >= 60_000) {
+      s.recoveredAtMs = input.nowMs;
+      s.unavailableSinceMs = 0;
+      s.healthySinceMs = 0;
+    }
+  }
+  return { ...s, availability: s.unavailableSinceMs > 0 ? "unavailable" : "ok" };
+}
+
+
+/** 看门狗触发节流(纯函数):10 分钟内重连 ≥2 次 ⇒ 判据可疑;并计算退避。
+ *
+ *  **不再熔断停用**:2026-12-02 起改为慢速无限重试 —— 用户要求设备持续不可用时
+ *  仍要持续尝试救活(否则断电重启后永远回不来),且外部通知负责提醒人工处理。 */
 export function livenessBreakerActive(fireAtMs: number[], nowMs: number): boolean {
   const recent = fireAtMs.filter((t) => nowMs - t < 600000);
   return recent.length >= 2;
 }
 
-/** 熔断状态 —— **按 deviceId 持久,不随 BridgeSession 销毁**(2026-10-30 修结构性失效)。
+/** 触发节流状态 —— **按 deviceId 持久,不随 BridgeSession 销毁**(2026-10-30 修结构性失效)。
  *
  *  原实现把 fireAt/cooldownUntil 放在 session 实例上,而看门狗每次触发都会重建 RAOP
  *  会话、进而重建 session 对象 ⇒ 历史随旧实例一起销毁 ⇒「窗口内 ≥2 次」的门槛永远
  *  攒不满,熔断等于摆设。240 实证:2026-10-29 10:03–10:48 连炸 10 次、间隔精确 300s,
  *  熔断一次都没生效。
  *
- *  分级策略(既不连环重连、也不把用户永久钉在无声上):
+ *  当前策略(2026-12-02 用户确认):不熔断、不放弃,慢速无限重试。
  *    - 窗口内第 1 次：立即重连(cooldown 0);
- *    - 窗口内第 2 次：最小间隔 30s;
- *    - 窗口内 ≥3 次：最小间隔 120s;
- *    - **连续 3 次重连都没把心跳救回来**(每次 fire 后 lastTimingAt 仍早于上次 fire)
- *      ⇒ 判「判据或设备侧已不可救」,停用 30min 止损并告警。
- *  只要重连后设备恢复过心跳(heartbeatSinceLastFire=true),failedRun 立刻归零,
- *  下一次该救的时候照常立刻救。 */
+ *    - 第 2 次：最小间隔 30s;
+ *    - 第 3 次及以后：最小间隔 60s(封顶)。
+ *  设备恢复后按心跳归零(failedRun),下一次该救时仍立即救。 */
 export interface LivenessBreakerState {
   fireAt: number[];
   cooldownUntil: number;
@@ -598,14 +641,8 @@ export function noteLivenessFire(
   if (s.lastFireAt > 0 && !heartbeatSinceLastFire) s.failedRun += 1;
   else s.failedRun = 0;
   s.lastFireAt = nowMs;
-  if (s.failedRun >= 2) {
-    // 连续 3 次(T0 + 两次后续)重连全部没救回心跳 ⇒ 停用 30min。
-    s.cooldownUntil = nowMs + 1800000;
-    s.fireAt = [];
-    s.failedRun = 0;
-    return { firesInWindow: 0, failedRun: 0, cooldownUntil: s.cooldownUntil, disabled: true };
-  }
-  const gap = s.fireAt.length >= 3 ? 120000 : s.fireAt.length === 2 ? 30000 : 0;
+  // 2026-12-02:取消 30min 熔断。失败只放慢节奏(30s → 60s 封顶),永不放弃。
+  const gap = s.fireAt.length >= 3 ? 60000 : s.fireAt.length === 2 ? 30000 : 0;
   s.cooldownUntil = gap > 0 ? nowMs + gap : 0;
   return { firesInWindow: s.fireAt.length, failedRun: s.failedRun, cooldownUntil: s.cooldownUntil, disabled: false };
 }
@@ -1871,16 +1908,14 @@ export class BridgeSession {
     this.scheduleRaopReconnect(`debug/${reason}`);
   }
 
-  /** [验收10/debug-only] 复采注入口:模拟一次**恢复成功** —— 同时喂两个基准:
-   *  player.lastTimingAt(liveness 静默基线,防看门狗立刻二次判定)与
-   *  lastRecoveryAtMs(30s 恢复守卫窗起点)。debug-only,语义同上。 */
+  /** [验收10/debug-only] 复采注入口:模拟一次**恢复成功** —— 喂 liveness 静默基线,
+   *  防看门狗立刻二次判定(2026-12-02 起不再有 30s give-up 守卫窗)。 */
   debugMarkRecovery(): void {
     const now = Date.now();
     if (this.player !== null) {
       (this.player as unknown as { lastTimingAt: number }).lastTimingAt = now;
     }
-    this.lastRecoveryAtMs = now;
-    log.info(`[airplay-bridge] debug mark-recovery: device=${this.deviceId} lastRecoveryAtMs=${now}`);
+    log.info(`[airplay-bridge] debug mark-recovery: device=${this.deviceId} at=${now}`);
   }
 
   markManual(): void {
@@ -2572,38 +2607,22 @@ export class BridgeSession {
    *  重连成功后重新 RECORD(新 baseTs/startNtp)并对齐器复位 —— 下一帧 AUDIO 用
    *  新会话重新锚定(新 scheduledAnchorUs)。仅推流异常断开时触发(boundary/stall
    *  不触发:那些场景会话仍健康)。 */
-  /** [验收10/MA :1481-1490] 上一次传输**恢复成功**的时刻(ms;0 = 从未恢复过)。
-   *  消费点 = transportGiveUp 的 30s 守卫:恢复后 30s 内再死 ⇒ 放弃(防 churn,
-   *  MA "died again within 30s of the previous recovery, giving up")。
-   *  写入点 = reconnectRaop 成功路径(看门狗与 send-error 两条路都汇于此)。 */
-  private lastRecoveryAtMs = 0;
-  /** [验收10/MA :1196-1219] rejoin 尝试用尽 ⇒ 保持移出(不再调度/执行重连)。
-   *  复位 = 新 BridgeSession(syncGroupBridges 重建句柄);显式重试走编排侧重建。 */
-  private transportGivenUp = false;
-  /** [验收10] 守卫/上限统一闸(§见 rates.ts BRIDGE_REJOIN_ATTEMPT_MAX 注释)。
-   *  @returns true = 已放弃,调用方不得再调度/执行重连。 */
-  private transportGiveUp(reason: string): boolean {
-    if (this.transportGivenUp) return true;
-    const withinGuard = this.lastRecoveryAtMs > 0
-      && Date.now() - this.lastRecoveryAtMs < BRIDGE_TRANSPORT_RECOVERY_GUARD_MS;
-    const exhausted = this.raopReconnectAttempt >= BRIDGE_REJOIN_ATTEMPT_MAX;
-    if (!withinGuard && !exhausted) return false;
-    this.transportGivenUp = true;
-    log.error(
-      `[airplay-bridge] raop transport give-up: device=${this.deviceId} ` +
-      (exhausted
-        ? `rejoin attempts exhausted(${BRIDGE_REJOIN_ATTEMPT_MAX}, MA (5,30))`
-        : `died again within ${BRIDGE_TRANSPORT_RECOVERY_GUARD_MS / 1000}s of previous recovery`) +
-      ` ⇒ 保持移出,等编排侧对账/用户显式重试 reason=${reason}`,
-    );
-    return true;
-  }
+  /** 连续重建失败次数(2026-12-02 通知判据:≥2 次 ⇒ 设备不可用)。 */
+  private consecutiveRebuildFailures = 0;
+  /** 可用性状态机(2026-12-02,供主进程 webhook 通知):
+   *  不可用 = 连续 2 次重建失败 / 数据面持续 ≥60s 无健康发送 / none 设备 OPTIONS 探活判死;
+   *  恢复 = 恢复健康后连续 60s 正常。仅在「在播路由内」的桥会话上运行。 */
+  private lastHealthyTickAtMs = 0;
+  private unavailableSinceMs = 0;
+  private healthySinceMs = 0;
+  private recoveredAtMs = 0;
   private scheduleRaopReconnect(reason: string): void {
     if (this.closed || this.raopReconnectTimer) return;
-    // [验收10] 守卫窗内再死 / 尝试用尽 ⇒ 放弃,不再排程(MA :1481-1490/:1196-1219)。
-    if (this.transportGiveUp(reason)) return;
+    // 2026-12-02 用户确认:移除「重连用尽/30s 恢复窗 ⇒ 永久 give-up」。
+    // 失败后慢速无限重试:30s 起步,退避封顶 60s —— 设备断电重启/网络恢复后必须能自愈。
     this.raopReconnectAttempt++;
-    const delay = computeBridgeBackoffMs(this.raopReconnectAttempt, Math.random());
+    // 用户口径:首次重试 30s,之后固定 60s(不做向下抖动,避免低于 30s 起步)。
+    const delay = this.raopReconnectAttempt <= 1 ? 30_000 : 60_000;
     log.warn(`[airplay-bridge] raop reconnect in ${delay}ms (attempt ${this.raopReconnectAttempt}, ${reason}) device=${this.deviceId}`);
     this.raopReconnectTimer = setTimeout(() => {
       this.raopReconnectTimer = null;
@@ -2620,9 +2639,6 @@ export class BridgeSession {
     // sendChunk false destroying=true),进而 .then() 再判「非正常结束」继续调度重连,
     // 形成 36s 无声死循环。重入也一并挡掉。
     if (this.raopReconnectInFlight) return;
-    // [验收10] 看门狗(arbitrateLiveness)直调路径同样受守卫/上限闸 —— 30s 恢复窗内
-    // 再死或尝试用尽 ⇒ 放弃(F6b 场景的判定点)。已放弃时不再执行,现场保留供排查。
-    if (this.transportGivenUp) return;
     this.raopReconnectInFlight = true;
     try {
       // 标记 degraded:推流停,对齐器复位,等新会话 + 新帧重锚(重连窗口内旧队列清空)。
@@ -2662,10 +2678,8 @@ export class BridgeSession {
         // 新 player 的 timingCount 从 0 起算,快照同步归零才能正确判"这一次救回来没有"。
         this.timingCountAtFire = 0;
         this.raopReconnectAttempt = 0;
+        this.consecutiveRebuildFailures = 0;
         log.info(`[airplay-bridge] raop reconnected: device=${this.deviceId}(新 RECORD,等待新代次首帧重锚)`);
-        // [验收10] 恢复成功 = 30s 守卫窗起点(看门狗与 send-error 两路都汇于此,
-        // 故只需这一处写入)。MA :1481-1490 的 recovery 语义。
-        this.lastRecoveryAtMs = Date.now();
         pushInitialVolume(player, this.deviceId, this.opts.initialVolume, this.opts.sameHostDlnaPeer, {
           volume: this.opts.deviceVolume,
           muted: this.opts.deviceMuted,
@@ -2678,7 +2692,8 @@ export class BridgeSession {
         try { if (this.player === player) oldPlayer?.forceClose(); } catch { /* ignore */ }
       } catch (e) {
         try { player.forceClose(); } catch { /* ignore */ }
-        log.warn(`[airplay-bridge] raop reconnect failed: device=${this.deviceId} err=${(e as Error)?.message || e}`);
+        this.consecutiveRebuildFailures += 1;
+        log.warn(`[airplay-bridge] raop reconnect failed: device=${this.deviceId} (连续 ${this.consecutiveRebuildFailures} 次) err=${(e as Error)?.message || e}`);
         this.scheduleRaopReconnect("reconnect failed");
       }
     } finally {
@@ -2778,10 +2793,6 @@ export class BridgeSession {
     const heartbeatSinceLastFire = this.player !== null && this.player.timingCount > this.timingCountAtFire;
     if (this.player !== null) this.timingCountAtFire = this.player.timingCount;
     const fired = noteLivenessFire(this.deviceId, Date.now(), heartbeatSinceLastFire);
-    if (fired.disabled) {
-      log.warn(`[airplay-bridge] liveness watchdog 熔断: device=${this.deviceId} 连续 3 次重连都没换回心跳 ⇒ 停用 30min(判据或设备侧已不可救,止损避免连环重连)`);
-      return;
-    }
     this.livenessReconnectInFlight = true;
     log.warn(`[airplay-bridge] liveness watchdog: device=${this.deviceId} gen=${this.generation} timing 心跳已停 ${(quietMs / 1000).toFixed(1)}s ≥ ${(thresholdMs / 1000).toFixed(0)}s 且 RTSP 探测连续 2 次不可达 ⇒ 判会话已死,先 TEARDOWN 旧会话再完整重握手(10min 内第 ${fired.firesInWindow} 次,连续未救回 ${fired.failedRun} 次)`);
     void this.reconnectRaop()
@@ -2837,26 +2848,18 @@ export class BridgeSession {
     });
     if (dpAction === "rebuild") {
       const firedDp = noteLivenessFire(this.deviceId, Date.now(), false);
-      if (firedDp.disabled) {
-        const dpGen = `dp:${this.generation}`;
-        if (this.livenessNoTimingLoggedGen !== dpGen) {
-          this.livenessNoTimingLoggedGen = dpGen;
-          log.warn(`[airplay-bridge] 数据面重建熔断: device=${this.deviceId} gen=${this.generation} 连续 ${firedDp.failedRun} 次重建后仍端口不可达 ⇒ 停用 30min(设备接收端需人工处理)`);
-        }
-      } else {
-        this.livenessReconnectInFlight = true;
-        this.streamStartedAtMs = 0;
-        log.warn(`[airplay-bridge] 数据面重建: device=${this.deviceId} gen=${this.generation} 30s 内 ${dpSendErrors} 次发送不可达(设备音频口已关,ICMP port unreachable)⇒ TEARDOWN 并完整重握手(10min 内第 ${firedDp.firesInWindow} 次)`);
-        void this.reconnectRaop()
-          .catch(() => { /* 退避由 scheduleRaopReconnect 接管 */ })
-          .finally(() => {
-            this.livenessReconnectInFlight = false;
-            if (this.player) {
-              this.player.lastDeviceSignalAt = Date.now();
-              this.player.lastTimingAt = Date.now();
-            }
-          });
-      }
+      this.livenessReconnectInFlight = true;
+      this.streamStartedAtMs = 0;
+      log.warn(`[airplay-bridge] 数据面重建: device=${this.deviceId} gen=${this.generation} 30s 内 ${dpSendErrors} 次发送不可达(设备音频口已关,ICMP port unreachable)⇒ TEARDOWN 并完整重握手(10min 内第 ${firedDp.firesInWindow} 次)`);
+      void this.reconnectRaop()
+        .catch(() => { /* 退避由 scheduleRaopReconnect 接管 */ })
+        .finally(() => {
+          this.livenessReconnectInFlight = false;
+          if (this.player) {
+            this.player.lastDeviceSignalAt = Date.now();
+            this.player.lastTimingAt = Date.now();
+          }
+        });
     }
 
     // 零心跳设备判定(2026-12-01 改):livenessWatchdogShouldFire 要求 hasTimingHeartbeat,
@@ -2900,25 +2903,18 @@ export class BridgeSession {
       }
     } else {
       const fired = noteLivenessFire(this.deviceId, Date.now(), false);
-      if (fired.disabled) {
-        if (this.livenessNoTimingLoggedGen !== String(this.generation)) {
-          this.livenessNoTimingLoggedGen = String(this.generation);
-          log.warn(`[airplay-bridge] 零心跳重建熔断: device=${this.deviceId} gen=${this.generation} 连续 ${fired.failedRun} 次重连仍 0 次 timing ⇒ 停用 30min(设备接收端已不可救,需人工断电重启)`);
-        }
-      } else {
-        this.livenessReconnectInFlight = true;
-        this.streamStartedAtMs = 0;
-        log.warn(`[airplay-bridge] 零心跳重建: device=${this.deviceId} gen=${this.generation} 起流 ${Math.round(streamAgeMs / 1000)}s 仍 0 次 timing 请求(该设备此前发过 timing)⇒ 先 TEARDOWN 旧会话再完整重握手(10min 内第 ${fired.firesInWindow} 次)`);
-        void this.reconnectRaop()
-          .catch(() => { /* 重连失败已由 scheduleRaopReconnect 接管退避 */ })
-          .finally(() => {
-            this.livenessReconnectInFlight = false;
-            if (this.player) {
-              this.player.lastDeviceSignalAt = Date.now();
-              this.player.lastTimingAt = Date.now();
-            }
-          });
-      }
+      this.livenessReconnectInFlight = true;
+      this.streamStartedAtMs = 0;
+      log.warn(`[airplay-bridge] 零心跳重建: device=${this.deviceId} gen=${this.generation} 起流 ${Math.round(streamAgeMs / 1000)}s 仍 0 次 timing 请求(该设备此前发过 timing)⇒ 先 TEARDOWN 旧会话再完整重握手(10min 内第 ${fired.firesInWindow} 次)`);
+      void this.reconnectRaop()
+        .catch(() => { /* 重连失败已由 scheduleRaopReconnect 接管退避 */ })
+        .finally(() => {
+          this.livenessReconnectInFlight = false;
+          if (this.player) {
+            this.player.lastDeviceSignalAt = Date.now();
+            this.player.lastTimingAt = Date.now();
+          }
+        });
     }
 
     // 2026-12-02: capability=none 设备的离线探活（豁免了 timing 看门狗，必须另有判据）。
@@ -2929,7 +2925,12 @@ export class BridgeSession {
           this.ap2Session === null &&
           this.connected &&
           !this.closed &&
-          this.player !== null &&
+          // 2026-12-02 240 抓包实证:GGMM 把新 RTSP 连接当「新发送端接管」——
+          // 周期性 OPTIONS 探活(新连接)到达 ~100ms 后,设备直接 FIN 掉正在播的
+          // 会话并关闭 UDP 6000 => 看门狗每 60s 重建一次(播放空窗)。
+          // 有活动会话时绝不新开连接探活:存活判据交给同连接 RTSP 保活 +
+          // 数据面 ICMP 看门狗。
+          this.player === null &&
           !this.pausedState &&
           !this.raopReconnectInFlight &&
           this.raopReconnectTimer === null &&
@@ -3086,6 +3087,38 @@ export class BridgeSession {
     // 主进程转发给 sendspin 子进程执行 —— 泵是唯一能多产内容的一方,但它看不到设备侧水位。
     {
       const bridgeInQ = this.backlogMs();
+      // 2026-12-02 设备可用性(通知用):只看「在播且未暂停」的桥会话。
+      const availNowMs = Date.now();
+      const availEligible =
+        this.ap2Session === null &&
+        this.connected &&
+        this.player !== null &&
+        this.aligner !== null &&
+        !this.pausedState &&
+        !this.raopReconnectInFlight &&
+        this.raopReconnectTimer === null;
+      const availSendErrors = this.player?.audioSendErrors30s ?? 0;
+      const noneProbeDead =
+        timingHeartbeatCapability(this.deviceId) === "none" &&
+        noneCapabilityUnreachable(this.noneProbeFailures);
+      const avail = computeAvailabilityState({
+        nowMs: availNowMs,
+        eligible: availEligible,
+        sendErrors30s: availSendErrors,
+        consecutiveRebuildFailures: this.consecutiveRebuildFailures,
+        noneProbeDead,
+        prev: {
+          lastHealthyTickAtMs: this.lastHealthyTickAtMs,
+          unavailableSinceMs: this.unavailableSinceMs,
+          healthySinceMs: this.healthySinceMs,
+          recoveredAtMs: this.recoveredAtMs,
+        },
+      });
+      this.lastHealthyTickAtMs = avail.lastHealthyTickAtMs;
+      this.unavailableSinceMs = avail.unavailableSinceMs;
+      this.healthySinceMs = avail.healthySinceMs;
+      this.recoveredAtMs = avail.recoveredAtMs;
+      const availability = avail.availability;
       // 2026-12-01:timing 能力判定随水位一并回传(dirty 仅变化后第一拍为 true)。
       const capReport = timingCapabilityReport(this.deviceId);
       bridgeStatsSink?.({
@@ -3103,6 +3136,11 @@ export class BridgeSession {
         deviceLeadMs: Math.max(0, Math.round(deltaUs / 1000)),
         timingCapability: capReport.capability,
         timingCapabilityDirty: capReport.dirty,
+        availability,
+        unavailableSinceMs: this.unavailableSinceMs,
+        recoveredAtMs: this.recoveredAtMs,
+        healthyForMs: this.healthySinceMs > 0 ? availNowMs - this.healthySinceMs : 0,
+        consecutiveRebuildFailures: this.consecutiveRebuildFailures,
       });
       if (bridgeStatsSink && capReport.dirty) clearTimingCapabilityDirty(this.deviceId);
       const nowMs = Date.now();
@@ -3673,6 +3711,14 @@ export class BridgeSession {
     /** 2026-12-02:capability=none 且连续 RTSP OPTIONS 探活失败(≈5min)⇒ 设备已不可达。
      *  主进程桥路由对账据此摘除该设备(否则断电设备的桥会一直 tick 到天荒地老)。 */
     unreachable: boolean;
+    /** 2026-12-02 通知判据:设备当前是否不可用(2 次重建失败 / 60s 无健康发送 / none 探活判死)。 */
+    availability: "ok" | "unavailable";
+    unavailableSinceMs: number;
+    /** 恢复时刻(边沿标记,持续回传直至下次不可用;主进程据此去重发恢复通知)。 */
+    recoveredAtMs: number;
+    /** 恢复健康已持续时长(ms);主进程要求 ≥60s 才发恢复通知。 */
+    healthyForMs: number;
+    consecutiveRebuildFailures: number;
   } {
     return {
       deviceId: this.deviceId,
@@ -3695,6 +3741,11 @@ export class BridgeSession {
       unreachable:
         timingHeartbeatCapability(this.deviceId) === "none" &&
         noneCapabilityUnreachable(this.noneProbeFailures),
+      availability: this.unavailableSinceMs > 0 ? "unavailable" : "ok",
+      unavailableSinceMs: this.unavailableSinceMs,
+      recoveredAtMs: this.recoveredAtMs,
+      healthyForMs: this.healthySinceMs > 0 ? Date.now() - this.healthySinceMs : 0,
+      consecutiveRebuildFailures: this.consecutiveRebuildFailures,
     };
   }
 }
@@ -3733,6 +3784,12 @@ type BridgeStatsSink = (row: {
   timingCapability?: TimingHeartbeatCapability;
   /** true = 本 tick 刚发生 capable↔none 变化,主进程据此写 settings(只写一次)。 */
   timingCapabilityDirty?: boolean;
+  /** 2026-12-02 设备可用性(webhook 通知状态机数据源)。 */
+  availability?: "ok" | "unavailable";
+  unavailableSinceMs?: number;
+  recoveredAtMs?: number;
+  healthyForMs?: number;
+  consecutiveRebuildFailures?: number;
 }) => void;
 let bridgeStatsSink: BridgeStatsSink | null = null;
 

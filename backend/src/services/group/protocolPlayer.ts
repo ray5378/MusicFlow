@@ -144,7 +144,11 @@ export async function bridgeJoinMember(
   // 同一组里 AP1 与 AP2 成员各按自己的协议出声(选择点唯一 = control.ts)。
   const protocol = selectAirPlayBridgeProtocol(deviceId);
   try {
-    await bridgePrepareDevice(deviceId, token, protocol, groupId);
+    // v4.18.12:必须带组音量 —— 缺省时子进程回落到设备库里的陈旧音量,
+    // 任何一次重连(看门狗/子进程重启)都会把用户调好的音量打回旧值。
+    await bridgePrepareDevice(deviceId, token, protocol, groupId, {
+      initialVolume: getGroupManager().getVolume(groupId),
+    });
   } catch (e) {
     // 新建的空路由必须回收:否则 activeBridgeRoutes.has(gid) 恒真,resume 的
     // ensureBridgeRouteOnResume 会误判「路由还在」而永不重建。
@@ -221,7 +225,9 @@ export async function rebuildBridgeRoutes(onlyGroupId?: string): Promise<number>
     if (onlyGroupId && groupId !== onlyGroupId) continue;
     for (const spec of route) {
       try {
-        await bridgePrepareDevice(spec.deviceId, spec.token, spec.protocol, groupId);
+        await bridgePrepareDevice(spec.deviceId, spec.token, spec.protocol, groupId, {
+          initialVolume: getGroupManager().getVolume(groupId),
+        });
         ok++;
       } catch (e) {
         log.warn(`[group][bridge] ${groupId}: 子进程重启重建失败 device=${spec.deviceId}: ${(e as Error)?.message || e}`);

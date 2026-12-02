@@ -51,7 +51,7 @@ export type AirplayChildEvent =
    *     ① 校准闭环 drift 判定 ② 转发 sendspin 做逐设备投递窗口;
    *   - firstPacketLeadUs:首包预期提前量(漂移公式分项);
    *   - isAp2:AP2 会话排除出校准判定面(执行端 no-op)。 */
-  | { t: "bridgeStats"; deviceId: string; inQueueMs: number; backlogMs: number; actualSendAtUs: number | null; commandedAnchorUs: number; firstPacketLeadUs: number | null; firstFrameTsUs?: number | null; isAp2: boolean; lateTotal: number; /** [方案A 2026-11-26] 设备已收未播(ms)= tick 的 deltaUs/1000,与 backlogMs 合计才是「泵停投后桥还能撑多久」 */ deviceLeadMs: number; /** 2026-12-01:该设备的 timing 能力判定(unknown=首次连接待判定) */ timingCapability?: "unknown" | "capable" | "none"; /** true = 本 tick 刚发生 capable↔none 变化,主进程据此落 settings(只写一次) */ timingCapabilityDirty?: boolean }
+  | { t: "bridgeStats"; deviceId: string; inQueueMs: number; backlogMs: number; actualSendAtUs: number | null; commandedAnchorUs: number; firstPacketLeadUs: number | null; firstFrameTsUs?: number | null; isAp2: boolean; lateTotal: number; /** [方案A 2026-11-26] 设备已收未播(ms)= tick 的 deltaUs/1000,与 backlogMs 合计才是「泵停投后桥还能撑多久」 */ deviceLeadMs: number; /** 2026-12-01:该设备的 timing 能力判定(unknown=首次连接待判定) */ timingCapability?: "unknown" | "capable" | "none"; /** true = 本 tick 刚发生 capable↔none 变化,主进程据此落 settings(只写一次) */ timingCapabilityDirty?: boolean; /** 2026-12-02 可用性(webhook 通知):ok/unavailable + 边沿/持续时长 */ availability?: "ok" | "unavailable"; unavailableSinceMs?: number; recoveredAtMs?: number; healthyForMs?: number; consecutiveRebuildFailures?: number }
   /** 请求加压指令(2026-11-19 指令式重构)：airplay 侧判断「桥缓冲被抽干」后发出，
    *  主进程转给 sendspin 子进程，泵按 ms 把 pacing 墙钟基准前提、一次性多吐内容。
    *  与 `bridgeStats` 的区别：后者只上报水位（诊断用），本事件是**动作请求** ——
