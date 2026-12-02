@@ -70,6 +70,11 @@ type Health = {
   /** [方案A 2026-11-26]全部有效设备的「已收未播」快照(key=deviceId)—— 与 backlogs
    *  同链上行,泵侧据此算「桥链路真实余量」。 */
   deviceLeads(): Record<string, number>;
+  /** [2026-12-02 在线判据] 仍在投流的设备快照:maxAgeMs 内有 tick,且设备侧仍有
+   *  待播内容(inQueueMs>0 或 deviceLeadMs>0)。用于前端「在线」兜底 ——
+   *  不能用 bridgeAvailability:那个状态机对 timing-capable=none 的设备会因
+   *  NTP 探测失败误判 unavailable(240 GGMM 实测:正在出声却报不可用)。 */
+  aliveIds(maxAgeMs: number): Record<string, boolean>;
   reset(): void;
 };
 const existing = (globalThis as unknown as Record<string, Health | undefined>)[GKEY];
@@ -114,6 +119,19 @@ export const bridgeHealth: Health = existing ?? {
     for (const [id, v] of rows.entries()) {
       if (now - v.at > STALE_MS) continue;
       out[id] = v.deviceLeadMs;
+    }
+    return out;
+  },
+
+  aliveIds(maxAgeMs: number): Record<string, boolean> {
+    const now = Date.now();
+    const out: Record<string, boolean> = {};
+    for (const [id, v] of rows.entries()) {
+      if (now - v.at > maxAgeMs) continue;
+      // 只有「设备侧还有待播内容」才算真的在投流;断连/断电时两者都会归 0。
+      if (v.inQueueMs <= 0 && v.deviceLeadMs <= 0) continue;
+      out[id] = true;
+      out[id.toUpperCase()] = true;
     }
     return out;
   },

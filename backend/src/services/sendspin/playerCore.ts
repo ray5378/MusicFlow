@@ -509,11 +509,26 @@ export function playGroupCore(
     // 以保住 ring 里的下曲首帧;预取路径已删,这里无条件下清(与连续时间线的
     // `continuity` 分支互斥:走这条就说明不接续,旧曲尾本就要丢)。
     g.close({ keepBridgeDelivery: false });
-    // 纯桥组 canKeepStream() 恒 false ⇒ 走 legacy 档。
-    if (g.canKeepStream()) {
+    // [2026-12-02 确定性切点] seek 重建必须**立即**切割(用户要即时反馈);手动换曲
+    // (startMs 缺省/0)则只登记延迟切点,由泵在「新曲首帧锚点确立」的那一拍兑现 ——
+    // 与桥侧新代次 BOUNDARY 同拍,所有链路共用一个内容切割点。
+    // 旧行为(此处立即 clearPlayback/finishPlayback)会让直连成员先静音、AirPlay 桥
+    // 40ms~数秒后才随首帧重锚 ⇒ 用户听感「airplay 之间 / sendspin 之间都不对齐」。
+    const isSeekRebuild = seekPositionMs != null && seekPositionMs > 0;
+    if (isSeekRebuild) {
+      // 纯桥组 canKeepStream() 恒 false ⇒ 走 legacy 档。
+      if (g.canKeepStream()) {
+        g.clearPlayback();
+      } else {
+        // MA legacy 档:只发 `stream/end` 收尾旧流,**不报 stopped**(同 playCore)。
+        g.finishPlayback({ silentState: true });
+      }
+    } else if (typeof g.deferTrackCutover === "function") {
+      g.deferTrackCutover(g.canKeepStream() ? "clear" : "end");
+    } else if (g.canKeepStream()) {
+      // 兼容无延迟切点的组实现(单测桩):退回旧立即切割。
       g.clearPlayback();
     } else {
-      // MA legacy 档:只发 `stream/end` 收尾旧流,**不报 stopped**(同 playCore)。
       g.finishPlayback({ silentState: true });
     }
     // [P0 2026-11-24] 走非接续分支 ⇒ ring 即将被清空、旧曲尾不复存在 ⇒ 必须同步撤回
@@ -565,6 +580,8 @@ export function playGroupCore(
     // MA 对齐:同 playCore —— 失败即跳歌属过渡,只发 stream/end,**不报 stopped**。
     g.current = null;
     g.frozenDurationMs = 0;
+    // [2026-12-02] 起播失败 ⇒ 未兑现的延迟切点作废(否则会在错误的流上清缓冲)。
+    g.cancelDeferredTrackCutover?.();
     g.finishPlayback({ silentState: true });
     onPlayFailed(groupName, item.songId, (e as Error)?.message || String(e));
   });
@@ -585,6 +602,8 @@ export function stopGroupCore(srv: SendspinServer | null, groupName: string): vo
   // 可选调用:单测的最小泵桩没有该方法。
   p.cancelNextTrackPrefetch?.();
   clearGroupBridges(g);
+  // [2026-12-02] 真实停止 ⇒ 未兑现的延迟切点一律作废。
+  g.cancelDeferredTrackCutover?.();
   g.positionMs = 0;
   g.current = null;
   g.frozenDurationMs = 0;

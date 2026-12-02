@@ -1864,18 +1864,24 @@ export async function setAirPlayVolume(deviceId: string, volume: number): Promis
 
   // Linkplay receivers ignore AirPlay SET_PARAMETER volume; forward through the
   // sibling DLNA RenderingControl channel (same physical device) which applies
-  // real volume. Fall back to RAOP SET_PARAMETER when no DLNA peer is found.
+  // real volume.
   const dlnaPeer = dlnaPeerOfAirPlay(deviceId);
   if (dlnaPeer) {
     try {
       await setDeviceVolume(dlnaPeer, vol);
       log.info(`volume ${vol} forwarded to DLNA device ${dlnaPeer} (same host)`);
-      return;
     } catch (e) {
       log.warn(`DLNA volume forward failed (${(e as Error)?.message}), falling back to SET_PARAMETER`);
     }
   }
 
+  // [2026-12-02] **无论 DLNA 是否转发成功，都必须再走一遍 RAOP SET_PARAMETER。**
+  // GGMM MUSIC(240A64FED051)实测：以 AirPlay 入组时，同机 DLNA(WIFIMusic)
+  // 的 SetVolume 调用成功返回，但 AirPlay 输出音量完全不变；真正生效的只有
+  // RAOP 混音器音量。旧逻辑在 DLNA 转发后直接 return ⇒ 桥建流时推的
+  // `SET_PARAMETER volume=-24.30dB(groupVol=19%)` 之后再无更新 ⇒ 用户听感
+  // 「音量非常小、拖滑块完全不变」。Linkplay(HiVi) 的 RAOP 忽略 SET_PARAMETER，
+  // 多发一条无副作用；honored 两者的设备也以 RAOP 为该 AirPlay 流的权威音量。
   const dev = getAirPlayDevice(deviceId);
   if (dev) st.supportsRsa = dev.supportsRsa;
   applyVolumeDb(deviceId, st.muted || st.volume === 0 ? -144 : degreesToDb(st.volume));
@@ -1892,11 +1898,12 @@ export async function setAirPlayMuted(deviceId: string, muted: boolean): Promise
     try {
       await setDeviceMute(dlnaPeer, muted);
       log.info(`mute=${muted} forwarded to DLNA device ${dlnaPeer}`);
-      return;
     } catch (e) {
       log.warn(`DLNA mute forward failed (${(e as Error)?.message}), falling back to SET_PARAMETER`);
     }
   }
+  // [2026-12-02] 同 setAirPlayVolume：DLNA 静音对 AirPlay 输出未必生效（GGMM），
+  // 必须同时下发 RAOP 侧音量（-144=静音 / 恢复当前音量）作为 AirPlay 流权威。
   applyVolumeDb(deviceId, muted || st.volume === 0 ? -144 : degreesToDb(st.volume));
 }
 

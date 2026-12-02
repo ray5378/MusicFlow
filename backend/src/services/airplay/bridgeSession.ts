@@ -453,11 +453,10 @@ export function raopBridgeGapFillEnabled(): boolean {
   return !(v === "0" || v === "false");
 }
 
-/** S2(2026-11-01)自然换歌保留桥队列开关。缺省 ON;`MF_BRIDGE_TRACK_KEEP_QUEUE=0/
- *  false/off` 回退到「边界清空 inQueue/outBuf」的旧行为。
- *  背景:自动换歌(track 且非手动)本应是同一时间线的纯内容替换 —— 旧曲余料已经在
- *  桥队列里、ts 全部合法,清掉只会把「旧曲尾巴 + 新曲开头」整段砍掉(§8.5 实测
- *  0.41–1.26s);保留后旧余料自然播完,新代次帧按 ts 接在其后。 */
+/** S2(2026-11-01)自然换歌保留桥队列开关。**2026-12-02 起缺省 OFF(恒清)**,
+ *  仅 `MF_BRIDGE_TRACK_KEEP_QUEUE=1/true/on` 显式开启保留(回退实验口)。
+ *  背景:接续换歌(continuity=true)不发 BOUNDARY,故桥收到的 track 边界一定是
+ *  非接续的真实切割;旧缺省 ON 会让各桥按本地残留量决定保留量 ⇒ 同组时间线分裂。 */
 // ==================== 可听位置校正 ====================
 // tick 的 commandedLeadUs = 「已写入 RAOP、但设备还要这么久才出声」的音频量。
 // 对外上报/队列推进必须减掉它，否则进度恒领先声音（240 实测 ~2.05s，与倍速无关）。
@@ -482,8 +481,15 @@ export function getBridgeLeadMs(deviceId: string): number {
 }
 
 export function bridgeTrackKeepQueueEnabled(): boolean {
+  // [2026-12-02 确定性切点] 缺省改为 **OFF(恒清)**。
+  // 背景:接续(continuity=true)路径**根本不发 BOUNDARY**,故桥侧收到的任何
+  // `BOUNDARY{track}` 在语义上一定是「非接续的真实切割」。旧缺省 ON 会让各桥按
+  // 自己队列里恰好剩多少旧代次帧来决定保留量(240 实测同一次手动 next:一台
+  // keptFrames=0、另一台 keptFrames=244095≈5.5s)⇒ 同组 AirPlay 之间内容起点
+  // 直接错开数秒,这就是「airplay 之间也不对齐」的根因。
+  // 显式 `MF_BRIDGE_TRACK_KEEP_QUEUE=1/true/on` 仅作回退实验口,生产默认不再使用。
   const v = process.env.MF_BRIDGE_TRACK_KEEP_QUEUE;
-  return !(v === "0" || v === "false" || v === "off");
+  return v === "1" || v === "true" || v === "on";
 }
 
 /** 会话活性看门狗开关(MF_BRIDGE_RAOP_LIVENESS_WATCHDOG)。缺省 ON;0/false = 关。
@@ -830,17 +836,19 @@ export function livenessWatchdogShouldFire(opts: {
 /** [2026-12-01 MA join] 组零点 → 本设备表现锚点(纯映射,可单测)。
  *
  *  sendspin 拥有组时间线零点 `base`(内容域 µs),桥只做 `A = base − 200ms` 的坐标
- *  变换,不参与“组参考选在哪”。base 超过 `maxAgeMs` 视为过期(中歌重启等没有新零点的
- *  场景),返回 null 让调用方退回旧行为;0/n 表示还没收到过零点。
+ *  变换,不参与“组参考选在哪”。映射本身**不随时间过期**:组时间线在整个代次内
+ *  一直有效(与 MA 一致 —— 其 `_drop_until_us` 也只在 START/设备重排时移动)。
+ *  「零点是否仍属于当前代次」由调用方用 `groupBaseGen === generation` 判定,
+ *  过期后由 planBridgeAnchor 的 minSafe/splice 下限夹紧,绝不因此退回本设备自锚。
+ *  0/n(未收到过)返回 null。
  */
 export function groupBaseAnchorUs(
   baseUs: bigint,
   baseAtMs: number,
-  nowMs: number,
-  maxAgeMs = 10_000,
+  /** 保留调用形状;映射不随时间失效,不再使用。 */
+  _nowMs: number,
 ): bigint | null {
-  if (baseUs <= 0n) return null;
-  if (nowMs - baseAtMs > maxAgeMs) return null;
+  if (baseUs <= 0n || baseAtMs <= 0) return null;
   return baseUs - 200_000n;
 }
 
@@ -1460,7 +1468,27 @@ export class BridgeSession {
   /** 锚点已落定(aligner 非 null ⇒ 已进入四锚点驱动)。 */
   private aligner: BridgeTimelineAligner | null = null;
   private anchors: BridgeAnchors | null = null;
-  private anchorUs: bigint | null = null;
+  /** 锚点(内容零点 A)的存储字段;所有写入统一经下方 setter。 */
+  private _anchorUs: bigint | null = null;
+  /** 最近一次锚点失效的时刻(ms);0 = 从未锚定过(以 createdAtMs 为基准)。
+   *  ⚠️ 空壳/暖复用判据只能用「无锚持续时长」,不能用「会话年龄」:
+   *  会话跨曲、跨小时复用,换曲清锚只有 ~0.3s;用年龄会把正常换曲误判成空壳
+   *  (240 实测 09:02:32 ageMs=8230943 ⇒ 30s 后强拆 RAOP ⇒ 内容轴前跳)。 */
+  private anchorLostAtMs = 0;
+  private get anchorUs(): bigint | null { return this._anchorUs; }
+  private set anchorUs(v: bigint | null) {
+    if (v === null) {
+      // 只在「从有锚 → 无锚」的那一次记起点,重复清空不刷新窗口。
+      if (this._anchorUs !== null && this.anchorLostAtMs === 0) this.anchorLostAtMs = Date.now();
+    } else {
+      this.anchorLostAtMs = 0;
+    }
+    this._anchorUs = v;
+  }
+  /** 当前「无锚持续时长」(ms):锚定过 ⇒ 从清锚时刻算;从未锚定 ⇒ 从会话创建算。 */
+  private unanchoredForMs(nowMs = Date.now()): number {
+    return nowMs - (this.anchorLostAtMs > 0 ? this.anchorLostAtMs : this.createdAtMs);
+  }
   private commandedLeadUs: bigint | null = null;
   /** [S8 校准闭环]锚定后**首块实际发出**的墙钟(µs,host 单调钟);null = 尚未发出。
    *  RAOP 路径在 pullChunk 首个成功块处记录(发送面 proxy,≤1 个节拍 before socket 写);
@@ -1564,9 +1592,9 @@ export class BridgeSession {
    *  (AP2 link-loss/error;RAOP 重连退避不算 —— 会话对象会自愈重连)。 */
   get warmReusable(): boolean {
     if (this.closed || this.ap2LinkLoss !== null || this.ap2Session?.currentState === "error") return false;
-    // 空壳会话不得暖复用：见 BRIDGE_UNANCHORED_REBUILD_MS 注释。这里只挡"超时仍无 anchor"
-    // 的，正常起播窗口（刚建 <15s）仍允许复用，避免每次 prepare 都重来一遍 RADOP 握手。
-    if (this.anchorUs === null && Date.now() - this.createdAtMs > BRIDGE_UNANCHORED_REBUILD_MS) return false;
+    // 空壳会话不得暖复用：见 BRIDGE_UNANCHORED_REBUILD_MS 注释。这里只挡"无锚已超阈值"
+    // 的，正常起播/换曲的无锚窗口仍允许复用，避免每次 prepare 都重来一遍 RAOP 握手。
+    if (this.anchorUs === null && this.unanchoredForMs() > BRIDGE_UNANCHORED_REBUILD_MS) return false;
     return true;
   }
 
@@ -1725,7 +1753,11 @@ export class BridgeSession {
    *  拿 `nowUs()` 去比"是否过期"会把每一帧都判掉（buffered 恒 0、pushed 停在 1693）。
    *  真正需要的是：按到达节奏排队（父侧本来就是 1x 投递），开局预灌一段让设备有垫子。
    */
-  private ringBuf: Array<{ tsUs: number; nFrames: number; data: Uint8Array }> = [];
+  /** [P0 2026-12-02] 环内帧必须携带**入环时的代次**:换代帧可能先于 BOUNDARY 到达,
+   *  若抽水时统一写成 `this.generation`(此刻仍是旧代次),这批新代次帧会被标成旧代次
+   *  ⇒ 被对齐器按旧代次丢弃 ⇒ 各设备首帧位置按各自队列深浅漂移(240 实测同一 next
+   *  三台 firstTs 相差 2.8s)。 */
+  private ringBuf: Array<{ tsUs: number; nFrames: number; data: Uint8Array; generation: number }> = [];
   private ringBufUs = 0;
   private ringSeq = 0;
   private ringPrefilled = false;
@@ -1759,7 +1791,7 @@ export class BridgeSession {
       this.ringDropOld += 1; // 重复/回退（换代由 reset 负责，这里只防乱序）
       return this.backlogMs();
     }
-    this.ringBuf.push({ tsUs: ts, nFrames, data: a.payload });
+    this.ringBuf.push({ tsUs: ts, nFrames, data: a.payload, generation: a.generation });
     this.ringBufUs += durUs;
     this.ringPushCount += 1;
     // 容量上限 20s：超了丢最旧（保实时）。
@@ -1854,7 +1886,8 @@ export class BridgeSession {
         this.ringSeq += 1;
         this.ingestAudioDirect({
           tsUs: BigInt(f.tsUs),
-          generation: this.generation,
+          // 用**入环代次**,不能用抽水时的 this.generation(见 ringBuf 注释)。
+          generation: f.generation !== 0 ? f.generation : this.generation,
           sequence: this.ringSeq,
           payload: f.data,
         });
@@ -1985,11 +2018,11 @@ export class BridgeSession {
     const pendingManual = this.takeManualIntent();
     const manual = reason === "stop" ? pendingManual : (pendingManual || this.takeCarriedManual());
     const queueFrames = (this.inBytes >> 2) + (this.outBuf.length >> 2);
-    // S2(2026-11-01):自然换歌(track 且非手动)= 同一时间线的**纯内容替换** ⇒
-    // 保留 inQueue/outBuf:旧曲余料已在桥队列里且 ts 全部合法,让它自然播完,
-    // 新代次帧按 ts 接在其后(清掉等于把旧曲尾 + 新曲头整段砍掉,§8.5 实测
-    // 0.41–1.26s)。只有会重启推流的边界(stop / seek / rehost / 手动)才清队列。
-    // 回退:MF_BRIDGE_TRACK_KEEP_QUEUE=0 ⇒ 与改造前逐字节一致(恒清 + stale 统计)。
+    // [2026-12-02 确定性切点] track 边界 = **真实切割,必须清空旧代次队列**。
+    // 自然换歌的接续(continuity=true)在 sendspin 侧直接早退、根本不会发 BOUNDARY,
+    // 所以「收到 BOUNDARY{track}」等价于「泵已按墙钟重立时间线」。此时若还保留各桥
+    // 自己队列里的旧代次余料,每台保留量各不相同(取决于它当时恰好排了多少)⇒ 同组
+    // 设备内容起点分裂(240 实测 0 vs 244095 帧)。保留语义只作为显式回退口存在。
     const localKeep = reason === "track" && !manual && bridgeTrackKeepQueueEnabled();
     // [S15 无缝切歌 2026-11-28] 换曲后泵会紧接着发一次**同代次** seek(
     // `bridge-start-seek reason=new-session-first-delivery`,非用户 seek)。
@@ -2308,12 +2341,19 @@ export class BridgeSession {
     // [2026-12-01 MA join] 组时间线归 sendspin:零点由组泵经 ANCHOR 帧广播,
     // 桥只做映射 A = base − 200ms。**不再** peek/publish 组锚点 —— 那等于让桥
     // 选择组参考(16:43 两台 1.9s 分裂的根因)。
-    const sharedAnchorUs = groupBaseAnchorUs(this.groupBaseUs, this.groupBaseAtMs, Date.now());
-    if (this.groupBaseUs > 0n && sharedAnchorUs === null) {
+    // 零点只按「代次」判活:同代次内始终有效(映射不因时间流逝失效),跨代次才作废。
+    // 旧实现用 10s 墙钟 TTL,把「泵没有再次广播」误当成「组时间线失效」—— 手动切歌
+    // 30s 重连后必然 shared=false,桥回退本设备自锚,这才是「sendspin 权威却对不上」的缺口。
+    const groupBaseGenOk = this.groupBaseUs > 0n && this.groupBaseGen === this.generation;
+    const sharedAnchorUs = groupBaseGenOk
+      ? groupBaseAnchorUs(this.groupBaseUs, this.groupBaseAtMs, Date.now())
+      : null;
+    if (this.groupBaseUs > 0n && !groupBaseGenOk) {
       log.warn(`[airplay-bridge] ${JSON.stringify({
-        ev: "group-base-stale",
+        ev: "group-base-gen-mismatch",
         dev: this.deviceId,
         gen: this.generation,
+        baseGen: this.groupBaseGen,
         ageMs: Date.now() - this.groupBaseAtMs,
         baseVsNowMs: Math.round(Number(this.groupBaseUs - nowUs()) / 1000),
       })}`);
@@ -3670,7 +3710,9 @@ export class BridgeSession {
     if (this.raopReconnectInFlight || this.raopReconnectTimer !== null) return false;
     if (this.backlogMs() <= 0) return false;
     const grace = graceMs > 0 ? graceMs : BRIDGE_UNANCHORED_REBUILD_MS;
-    return Date.now() - this.createdAtMs >= grace;
+    // ⚠️ 必须量「无锚持续时长」而不是「会话年龄」:会话 8 小时后仍在复用,
+    // 换曲清锚 0.33s 后用年龄判 ⇒ 立刻空壳(240 09:02:32 实测)。
+    return this.unanchoredForMs() >= grace;
   }
 
   /** 重建空壳会话（A 自检 / B 设备上线共用）。
@@ -3681,7 +3723,9 @@ export class BridgeSession {
       ev: "unanchored-rebuild",
       dev: this.deviceId,
       gen: this.generation,
-      ageMs: Date.now() - this.createdAtMs,
+      // ageMs = 无锚持续时长(判据依据);sessionAgeMs 仅作旁证,不再参与判定。
+      ageMs: this.unanchoredForMs(),
+      sessionAgeMs: Date.now() - this.createdAtMs,
       backlogMs: Math.round(this.backlogMs()),
       reason,
     })}`);

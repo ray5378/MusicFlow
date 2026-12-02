@@ -145,8 +145,8 @@ describe("BridgeGroupBoundaryRegistry", () => {
 });
 
 describe("开关与 lead 读取", () => {
-  it("bridgeTrackKeepQueueEnabled:缺省 ON,0/false/off 关", () => {
-    expect(bridgeTrackKeepQueueEnabled()).toBe(true);
+  it("bridgeTrackKeepQueueEnabled:缺省 OFF(恒清),仅 1/true/on 开启", () => {
+    expect(bridgeTrackKeepQueueEnabled()).toBe(false);
     process.env.MF_BRIDGE_TRACK_KEEP_QUEUE = "0";
     expect(bridgeTrackKeepQueueEnabled()).toBe(false);
     process.env.MF_BRIDGE_TRACK_KEEP_QUEUE = "false";
@@ -154,6 +154,8 @@ describe("开关与 lead 读取", () => {
     process.env.MF_BRIDGE_TRACK_KEEP_QUEUE = "off";
     expect(bridgeTrackKeepQueueEnabled()).toBe(false);
     process.env.MF_BRIDGE_TRACK_KEEP_QUEUE = "1";
+    expect(bridgeTrackKeepQueueEnabled()).toBe(true);
+    process.env.MF_BRIDGE_TRACK_KEEP_QUEUE = "true";
     expect(bridgeTrackKeepQueueEnabled()).toBe(true);
   });
 

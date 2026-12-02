@@ -984,10 +984,11 @@ console.log("===== ⑳ D4~D9:组时间线唯一(D4/D5/D7/D8)+ 成员补偿必生
     "组 base 未接入 planBridgeAnchor,或桥仍在自建 peek/publish 共享锚点(等于桥选择组参考)",
   );
   check(
-    "D7: 组 base 过期(stale)必须告警并让 planBridgeAnchor 退回自身规划(不得把陈旧 base 当组零点)",
-    /ev:\s*"group-base-stale"/.test(bs) &&
-      /this\.groupBaseUs\s*>\s*0n\s*&&\s*sharedAnchorUs\s*===\s*null/.test(bs),
-    "缺 group-base-stale 告警或过期分支(陈旧 base 会被当成组零点)",
+    "D7: 组 base 按代次判活(同代次不设墙钟 TTL);跨代次必须告警且不得当组零点",
+    /ev:\s*"group-base-gen-mismatch"/.test(bs) &&
+      /this\.groupBaseGen\s*===\s*this\.generation/.test(bs) &&
+      !/ev:\s*"group-base-stale"/.test(bs),
+    "组 base 仍在用墙钟 TTL,或缺 group-base-gen-mismatch 跨代次判据(陈旧 base 会被当成组零点 / 有效 base 会被丢弃)",
   );
   check(
     "D7: 管理器以 new BridgeSession(opts, this.groupAnchors, this.groupBoundaries) 注入两本登记册",

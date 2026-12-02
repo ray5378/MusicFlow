@@ -82,13 +82,14 @@ describe("groupBaseAnchorUs — base → A 的纯映射", () => {
     expect(groupBaseAnchorUs(base, 1_000, 5_000)).toBe(base - ms(200));
   });
 
-  it("超过 10s 未更新 ⇒ null（中歌重启等无新零点场景，退回旧行为）", () => {
+  it("映射不随时间过期：30s/1h 后仍是同一组零点（代次由调用方判定）", () => {
     const base = NOW + ms(5000);
-    expect(groupBaseAnchorUs(base, 0, 10_001)).toBeNull();
-    expect(groupBaseAnchorUs(base, 0, 10_000)).not.toBeNull();
+    expect(groupBaseAnchorUs(base, 1_000, 31_000)).toBe(base - ms(200));
+    expect(groupBaseAnchorUs(base, 1_000, 3_601_000)).toBe(base - ms(200));
   });
 
-  it("从未收到（0）⇒ null", () => {
+  it("从未收到（base/baseAt 为 0）⇒ null", () => {
     expect(groupBaseAnchorUs(0n, 0, 100)).toBeNull();
+    expect(groupBaseAnchorUs(NOW + ms(5000), 0, 100)).toBeNull();
   });
 });

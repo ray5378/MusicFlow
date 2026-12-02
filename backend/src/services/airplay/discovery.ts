@@ -14,7 +14,10 @@
 //     `pk` (device RSA public key, base64), `am` (model name), `flags`, `vv`;
 //     AP2 侧:`deviceid`(对齐键)/ `features` / `srcvers` / `protovers` / `gid`。
 import { Bonjour, Service, Browser } from "bonjour-service";
+import net from "node:net";
 import { createLogger } from "../../utils/logger.js";
+import { bridgeHealth } from "./bridgeHealth.js";
+import { getSetting, setSetting } from "../settings.js";
 
 const log = createLogger("AIRPLAY");
 
@@ -51,6 +54,126 @@ export interface AirPlayDevice {
 }
 
 const STALENESS_MS = 90 * 1000; // no mDNS refresh in 90s → mark unavailable
+
+/** 桥会话存活新鲜度窗口(ms):桥每 2s 上报一次 bridgeStats,给 5 个周期余量。
+ *  见 bridgeAliveDevices 注释:播放中的设备不能因为 mDNS 漏刷新被判离线。 */
+const BRIDGE_ALIVE_FRESH_MS = 10_000;
+
+/** 播放中设备「在线」兜底:桥会话存活且 availability=ok ⇒ 视为在线。
+ *
+ *  根因(240 2026-12-02):AirPlay 可用性此前只靠 `_raop._tcp` 的 90s 新鲜度 +
+ *  30s 一次的单播重查;播放本身不会刷新 mDNS 记录,容器/接收端偶尔漏收一次应答
+ *  就会翻成离线,下一次应答又翻回在线 —— 用户看到「明明正在播放,前端却显示离线」
+ *  的来回抖动。桥(RAOP/AP2 会话)每 2s 都有真实 tick,是比 mDNS 更可信的在线证据。
+ *
+ *  只在「桥行新鲜且 availability=ok」时兜底;空闲无会话时桥行会自然过期,
+ *  仍由 mDNS 的 90s 新鲜度决定,不影响「设备真的关机/断电」的离线判定。 */
+function bridgeAliveDevices(): Record<string, boolean> {
+  try {
+    // 判据 = 桥 tick 新鲜 + 设备侧仍有余量(inQueue/lead>0),见 bridgeHealth.aliveIds。
+    // 不用 bridgeAvailability:它对 timing=capable 判定失败的设备会误报 unavailable
+    // (240 GGMM 实测:RAOP 正在出声、tick 每 2s 一条,availability 却是 unavailable)。
+    return bridgeHealth.aliveIds(BRIDGE_ALIVE_FRESH_MS);
+  } catch {
+    return {}; // 读失败不阻断列表
+  }
+}
+
+function isBridgeAlive(alive: Record<string, boolean>, id: string): boolean {
+  return alive[id] === true || alive[id.toUpperCase()] === true;
+}
+
+/** 主动可达性探测阈值(ms):超过该时长没有被 mDNS 刷新,就做一次 TCP 探测。
+ *  90s 的判离线窗口里留两次探测机会。 */
+const PROBE_AFTER_MS = 60_000;
+const PROBE_TIMEOUT_MS = 1_500;
+const probing = new Set<string>();
+
+/** [2026-12-02] 对「久未收到 mDNS 通告」的设备做一次 TCP 可达性探测。
+ *
+ *  根因:部分接收端(H5MKII / GGMM 240A64FED051)对周期性 PTR/SRV 重查不回应,
+ *  lastSeen 无法续期 ⇒ 90s 后前端无故显示离线,设备其实一直在网、也能直接投播。
+ *  mDNS 是「广播发现」,不应作为唯一的在线判据;这里用投播端口做 TCP 连接,
+ *  连上即证明设备在线并续 lastSeen(与 bridgeAlive 的播放中兜底互补:
+ *  空闲时靠主动探测,播放时靠桥 tick)。
+ *  只探测陈旧设备、每设备同时最多一个探测;失败不主动置离线(交给 90s 判据)。 */
+function probeStaleDevices(): void {
+  const alive = bridgeAliveDevices();
+  const now = Date.now();
+  for (const d of devices.values()) {
+    if (now - d.lastSeen <= PROBE_AFTER_MS) continue;
+    if (isBridgeAlive(alive, d.id)) {
+      d.lastSeen = now;
+      d.available = true;
+      continue;
+    }
+    probeDevice(d);
+  }
+}
+
+/** 单设备 TCP 可达性探测(已探测中/无地址则跳过)。 */
+function probeDevice(d: AirPlayDevice): void {
+  if (probing.has(d.id) || !d.host || !d.port) return;
+  probing.add(d.id);
+  let settled = false;
+  const sock = net.connect({ host: d.host, port: d.port });
+  const finish = (ok: boolean) => {
+    if (settled) return;
+    settled = true;
+    probing.delete(d.id);
+    try { sock.destroy(); } catch { /* ignore */ }
+    if (!ok) return;
+    const dev = devices.get(d.id);
+    if (!dev) return;
+    const wasAvailable = dev.available;
+    dev.lastSeen = Date.now();
+    dev.available = true;
+    if (!wasAvailable) emit({ type: "alive", device: dev });
+  };
+  sock.setTimeout(PROBE_TIMEOUT_MS);
+  sock.once("connect", () => finish(true));
+  sock.once("timeout", () => finish(false));
+  sock.once("error", () => finish(false));
+}
+
+// ---------------------------------------------------------------------------
+// 已知地址持久化(2026-12-02)
+//
+// 根因:GMMM 这类接收端不响应周期性 mDNS 重查,重启后内存设备表只能从
+// `airplay_devices` 恢复 —— 那一层**不含地址**,host 为空 ⇒ 设备被当成离线、
+// 被组路由剔除,连 TCP 探测也无从下手(必须有 host/port 才能连)。结果就是
+// 「重启后一直离线、明明通电在线,也进不了组」。
+// 修法:发现到设备时把 host:port 落到 settings(变化才写),启动恢复持久化设备
+// 时回填地址,并立刻做一次 TCP 探测确认在线。
+// ---------------------------------------------------------------------------
+const AIRPLAY_ADDR_SETTING_PREFIX = "airplay_addr:";
+const addrMemo = new Map<string, string>();
+
+function persistDeviceAddr(d: AirPlayDevice): void {
+  if (!d.host || !d.port) return;
+  const addr = `${d.host}:${d.port}`;
+  if (addrMemo.get(d.id) === addr) return;
+  try {
+    setSetting(AIRPLAY_ADDR_SETTING_PREFIX + d.id, addr);
+    addrMemo.set(d.id, addr);
+  } catch { /* 落库失败不阻塞发现 */ }
+}
+
+/** 从 settings 读回上次已知地址并回填(仅当持久化行没有地址时)。 */
+function hydrateDeviceAddr(dev: AirPlayDevice): void {
+  if (dev.host && dev.port) return;
+  try {
+    const addr = getSetting(AIRPLAY_ADDR_SETTING_PREFIX + dev.id);
+    if (!addr) return;
+    const i = addr.lastIndexOf(":");
+    if (i <= 0) return;
+    const host = addr.slice(0, i);
+    const port = Number(addr.slice(i + 1));
+    if (!host || !Number.isFinite(port) || port <= 0) return;
+    dev.host = host;
+    dev.port = port;
+  } catch { /* 读失败保持原样 */ }
+}
 
 /** AP2 协议版本下限:低于 1.1 的 `_airplay._tcp` 广播不具备 AP2 会话语义。 */
 const AP2_MIN_PROTOVERS: [number, number] = [1, 1];
@@ -233,6 +356,8 @@ function upsert(svc: Service, available = true): void {
   }
   const first = !existing;
   devices.set(id, dev);
+  // 记住可达地址:重启后即便 mDNS 不再通告,也能恢复 host/port 并主动探测。
+  persistDeviceAddr(dev);
   if (first || !existing!.available || existing!.available !== available) {
     emit({ type: "alive", device: dev });
   }
@@ -255,6 +380,12 @@ export function startAirPlayDiscovery(): void {
     const id = deviceIdOf(svc);
     const dev = devices.get(id);
     if (dev) {
+      // 播放中的设备:mDNS 的 down 可能是漏刷新/多播丢失,不得据此翻离线。
+      if (isBridgeAlive(bridgeAliveDevices(), dev.id)) {
+        dev.lastSeen = Date.now();
+        dev.available = true;
+        return;
+      }
       dev.available = false;
       emit({ type: "byebye", id });
     }
@@ -289,6 +420,9 @@ export function startAirPlayDiscovery(): void {
     });
     // AP2 能力同样需要续期:部分接收端的 `_airplay` 记录不会主动重发 TXT。
     spinQuery(3000, (svc: Service) => upsertAp2(svc), "airplay");
+    // mDNS 重查对部分设备无效 ⇒ 4s 后(spinQuery 已回完)对仍陈旧的设备做 TCP 可达性探测。
+    const probeTimer = setTimeout(() => probeStaleDevices(), 4_000);
+    probeTimer.unref?.();
   }, 30_000);
   tick.unref?.();
   log.info("mDNS discovery started (_raop._tcp 设备表 + _airplay._tcp AP2 能力)");
@@ -355,7 +489,14 @@ export function rescanAirPlayDevices(windowMs = 2500): Promise<void> {
 /** Current device list (with staleness applied at read time). */
 export function getAirPlayDevices(): AirPlayDevice[] {
   const now = Date.now();
+  const alive = bridgeAliveDevices();
   for (const d of devices.values()) {
+    // 播放中(桥 tick 新鲜)优先于 mDNS 新鲜度:正在出声就一定在线。
+    if (isBridgeAlive(alive, d.id)) {
+      d.available = true;
+      d.lastSeen = now;
+      continue;
+    }
     if (now - d.lastSeen > STALENESS_MS) d.available = false;
   }
   return Array.from(devices.values());
@@ -363,15 +504,28 @@ export function getAirPlayDevices(): AirPlayDevice[] {
 
 export function getAirPlayDevice(id: string): AirPlayDevice | undefined {
   const d = devices.get(id);
-  if (d && Date.now() - d.lastSeen > STALENESS_MS) d.available = false;
+  if (!d) return undefined;
+  if (isBridgeAlive(bridgeAliveDevices(), d.id)) {
+    d.available = true;
+    d.lastSeen = Date.now();
+  } else if (Date.now() - d.lastSeen > STALENESS_MS) {
+    d.available = false;
+  }
   return d;
 }
 
 /** Insert a device restored from DB (offline until mDNS rediscovers it). */
 export function addPersistedAirPlayDevice(dev: AirPlayDevice): void {
+  // 持久化行不含地址:从 settings 回填上次已知 host/port(见 persistDeviceAddr)。
+  hydrateDeviceAddr(dev);
   // 持久化行不含能力:统一交给 applyAp2 依当前能力表(通常为空)判定,避免两处各写一遍。
   applyAp2(dev);
   devices.set(dev.id, dev);
+  // 有已知地址 ⇒ 立即做一次 TCP 探测,确认它到底在不在线(不依赖 mDNS 重发现)。
+  if (dev.host && dev.port) {
+    const t = setTimeout(() => probeDevice(dev), 800);
+    t.unref?.();
+  }
 }
 
 /** Remove a device (permanent user delete). */

@@ -77,7 +77,7 @@ describe("onBoundary:换曲 / 停止 / 换代重锚", () => {
     expect(s.carriedManualAt).toBeGreaterThan(0);
   });
 
-  it("track(自然换歌,换代):保留旧队列,但必须清锚点/对齐器并中止旧流(MA 换曲重锚)", () => {
+  it("track(自然换歌,换代):清空旧代次队列(单一切点),并清锚点/对齐器、中止旧流", () => {
     const s: any = mk({ groupKey: undefined });
     s.inQueue = [Buffer.alloc(4)];
     s.inBytes = 4;
@@ -89,9 +89,12 @@ describe("onBoundary:换曲 / 停止 / 换代重锚", () => {
     s.onBoundary(2, "track");
 
     expect(s.generation).toBe(2);
-    expect(s.inQueue).toHaveLength(1); // S2:旧曲余料保留
-    expect(s.inBytes).toBe(4);
-    expect(s.stats.staleFramesDropped).toBe(0);
+    // 2026-12-02 确定性切点:track 边界必是真实切割 ⇒ 旧队列一律清空,
+    // 不再按各设备本地残留量决定保留(那会让同组 AirPlay 内容起点分裂)。
+    expect(s.inQueue).toHaveLength(0);
+    expect(s.inBytes).toBe(0);
+    expect(s.outBuf.length).toBe(0);
+    expect(s.stats.staleFramesDropped).toBe(3); // inBytes 4B(1 帧)+ outBuf 8B(2 帧)
     expect(s.lastBoundaryReason).toBe("track");
     // P0-B:换代 track 必须重锚(旧实现 generation 先赋值导致此分支恒 false)
     expect(s.aligner).toBeNull();

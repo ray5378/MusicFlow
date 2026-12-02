@@ -1202,18 +1202,18 @@ describe("音量 / 静音(含 DLNA 同 host 转发)", () => {
     expect(S.setDeviceVolume).toHaveBeenCalledWith("dlna-v", 42);
   });
 
-  it("音量:DLNA 转发成功 → 绝不顺手再写一次 SET_PARAMETER", async () => {
+  it("音量:DLNA 转发成功 → 仍必须再写 RAOP SET_PARAMETER(AirPlay 流权威音量)", async () => {
     // 顺序要紧:seedSession 会覆盖整个设备表,DLNA peer 必须在会话建好之后才挂得上。
     const player = await seedSession({ host: "192.168.1.30" });
     // Fix-1:起播会话(RECORD 后)的初始音量推送是合法的 setVolumeDb 调用,
-    // 不属于本用例守护的「DLNA 转发成功后不得再写」窗口,清出窗外。
+    // 不属于本用例守护的窗口,清出窗外。
     player.setVolumeDb.mockClear();
     S.getCachedDevices.mockReturnValue([{ id: "dlna-v", location: "http://192.168.1.30/x", renderingControlUrl: "rc" }]);
     await C.setAirPlayVolume(devId(), 42);
     expect(S.setDeviceVolume).toHaveBeenCalledTimes(1);
-    // 「转发成功后 return」这条变异不改变 setDeviceVolume 的调用次数(M54 活下来
-    // 就是因为这个),它多走的那一步 applyVolumeDb 在有会话时会真的覆盖音量。
-    expect(player.setVolumeDb).not.toHaveBeenCalled();
+    // 2026-12-02:GGMM 实测 DLNA SetVolume 对 AirPlay 输出无效,唯一生效的是 RAOP
+    // 混音器音量 ⇒ 转发 DLNA 后**不得** return,必须同步 RAOP SET_PARAMETER。
+    expect(player.setVolumeDb).toHaveBeenCalledWith(decoder.degreesToDb(42));
   });
 
   it("音量:DLNA 转发失败 → 回落 RAOP SET_PARAMETER(不能两头都不调)", async () => {
@@ -1252,14 +1252,15 @@ describe("音量 / 静音(含 DLNA 同 host 转发)", () => {
     expect(C.getAirPlayStatus(d.id).muted).toBe(true);
   });
 
-  it("静音:DLNA 转发成功 → 也不再顺手写 SET_PARAMETER", async () => {
+  it("静音:DLNA 转发成功 → 仍必须再写 RAOP SET_PARAMETER(-144 静音)", async () => {
     const player = await seedSession({ host: "192.168.1.30" });
     // Fix-1:起播初始音量推送清出窗外(理由同上条用例)。
     player.setVolumeDb.mockClear();
     S.getCachedDevices.mockReturnValue([{ id: "dlna-m", location: "http://192.168.1.30/x", renderingControlUrl: "rc" }]);
     await C.setAirPlayMuted(devId(), true);
     expect(S.setDeviceMute).toHaveBeenCalledTimes(1);
-    expect(player.setVolumeDb).not.toHaveBeenCalled();
+    // 2026-12-02:同 setAirPlayVolume,DLNA 静音对 AirPlay 输出未必生效,必须同步 RAOP。
+    expect(player.setVolumeDb).toHaveBeenCalledWith(-144);
   });
 
   it("静音不改动音量读数(两个通道互相独立)", async () => {

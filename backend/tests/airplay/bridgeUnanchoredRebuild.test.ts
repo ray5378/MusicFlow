@@ -35,6 +35,25 @@ describe("空壳会话判据（有内容在投却始终无 anchor）", () => {
     expect(body).toContain("this.raopReconnectInFlight || this.raopReconnectTimer !== null");
   });
 
+  it("★判据量的是「无锚持续时长」而不是「会话年龄」（240 09:02 强拆回归）", () => {
+    const s = bs();
+    // 清锚时刻单独记：会话年龄 8 小时后，换曲清锚 0.33s 不能被判成空壳。
+    expect(s).toContain("private anchorLostAtMs = 0;");
+    expect(s).toContain("private unanchoredForMs(");
+    const i = s.indexOf("private isUnanchoredShell(");
+    expect(i).toBeGreaterThan(0);
+    const body = s.slice(i, i + 800);
+    expect(body).toContain("this.unanchoredForMs() >= grace");
+    expect(body).not.toContain("this.createdAtMs >= grace");
+  });
+
+  it("★环内帧保留入环代次（换代帧先于 BOUNDARY 到达时不得被标成旧代次）", () => {
+    const s = bs();
+    expect(s).toContain("data: a.payload, generation: a.generation");
+    expect(s).toContain("generation: f.generation !== 0 ? f.generation : this.generation");
+    expect(s).not.toContain("generation: this.generation,\n          sequence: this.ringSeq,");
+  });
+
   it("重建走 reconnectRaop（显式 TEARDOWN + 新 RECORD），并留下可 grep 的日志", () => {
     const s = bs();
     expect(s).toContain('ev: "unanchored-rebuild"');
@@ -53,7 +72,7 @@ describe("暖复用必须挡住空壳", () => {
     expect(i).toBeGreaterThan(0);
     const body = s.slice(i, i + 700);
     expect(body).toContain("this.anchorUs === null");
-    expect(body).toContain("Date.now() - this.createdAtMs > BRIDGE_UNANCHORED_REBUILD_MS");
+    expect(body).toContain("this.unanchoredForMs() > BRIDGE_UNANCHORED_REBUILD_MS");
   });
 
   it("prepare 拆旧建新时记录拒绝原因（否则现场看起来只是每次都重建）", () => {

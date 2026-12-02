@@ -1757,6 +1757,13 @@ export class GroupPump {
             //   denied   ⇒ 上面 !continuityNextDenied 已短路为 false。
             (this.continuityNext || this.continuityGates(hasBridges, isPureBridge)) &&
             this.continuityAgeOk(this.continuityFromUs);
+          // [2026-12-02 确定性切点] 手动换曲时 playGroupCore 只登记、不切割;这里在
+          //   **新曲首帧锚点确立的这一拍**兑现直连成员的 stream/clear。紧随其后的
+          //   notifyBridgeGeneration(新代次) 会发桥侧唯一一次 BOUNDARY{track} ——
+          //   两者同拍 ⇒ 直连与 AirPlay 共用同一个内容切割点,消除「同代次重锚 →
+          //   新代次重锚」双切与各链路切割时刻不一致。要求已过 canKeepStream 门禁,
+          //   legacy 组登记的是 end(与旧 finishPlayback 成员语义一致)。
+          this.group.applyDeferredTrackCutover?.();
           // ★ 桥代次钩子(§4.3,唯一落点,BLK-02 不新增 bridgeTimelineReset):
           //   这里同时持有 myEpoch 与 this.group,一次覆盖 seek/track(epoch 变)与
           //   rehost(timelineReseed 变)。seek 时 epoch 跳 2、投递路径只见最终值,

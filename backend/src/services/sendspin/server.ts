@@ -3358,6 +3358,57 @@ export class SendspinGroup {
     this.timelineTailUs = 0n;
   }
 
+  /** [2026-12-02 确定性切点] 手动换曲/非接续 track change 的**延迟切点**。
+   *
+   *  问题:旧路径在 playGroupCore 里立刻 `clearPlayback()`(直连成员此刻清缓冲并静音)
+   *  + 桥 BOUNDARY{track}(同代次重锚),约 40ms~数秒后泵首帧又发新代次 BOUNDARY
+   *  ⇒ 同一次手动 next 出现「同代次重锚 → 新代次重锚」两次切割,且直连成员与 AirPlay
+   *  桥的切割时刻不同 ⇒ 用户听感「airplay 之间、sendspin 之间都不对齐」。
+   *
+   *  解法:换曲时只登记意图,不切割;等泵产出新曲首帧、时间线零点确立即在
+   *  streamEngine 首帧分支(notifyBridgeGeneration 之前)兑现 —— 直连成员的
+   *  `stream/clear` 与桥的新代次 BOUNDARY 落在**同一拍**,全链路共用同一个内容切割点。
+   */
+  private pendingTrackCutover: "clear" | "end" | null = null;
+
+  /** 登记延迟切点(手动换曲=clear;legacy 组=end)。幂等覆盖。 */
+  deferTrackCutover(mode: "clear" | "end"): void {
+    this.pendingTrackCutover = mode;
+  }
+
+  /** 撤销未兑现的延迟切点(起播失败/真实停止/再次 close)。 */
+  cancelDeferredTrackCutover(): void {
+    this.pendingTrackCutover = null;
+  }
+
+  /** 兑现延迟切点(首帧锚点确立时由泵调用;无登记则空转)。返回是否真的切了。 */
+  applyDeferredTrackCutover(): boolean {
+    const mode = this.pendingTrackCutover;
+    if (!mode) return false;
+    this.pendingTrackCutover = null;
+    let n = 0;
+    for (const c of this.members) {
+      const reg = c.clientId ? this.server.clients.get(c.clientId) : undefined;
+      this.server.log(
+        "info",
+        `track-cutover member=${c.clientId} mode=${mode} legacy=${c.legacy} ws=${(c as any).ws?.readyState} registered=${reg === c}`,
+      );
+      try {
+        c.sendJson(mode === "clear" ? "stream/clear" : "stream/end", {});
+        n++;
+      } catch { /* 单成员失败不连累其余 */ }
+      c.resetIssuedTimeline?.();
+    }
+    // 桥不在这里发边界:紧随其后的 notifyBridgeGeneration(新代次) 会发唯一一次
+    // BOUNDARY{track} —— 与上面的直连清缓冲同拍 ⇒ 单一确定性切点。
+    this.timelineTailUs = 0n;
+    this.server.log(
+      "info",
+      `track-cutover group=${this.name} mode=${mode} members=${n} ⇒ 单一切点(直连清缓冲 + 桥换代同拍)`,
+    );
+    return true;
+  }
+
   /** [R2 2026-11-29] 时间线回退幅度过大时的**受控重置**(由泵按「每首最多一次」调用)。
    *
    *  场景:新泵锚点被旧时间线尾抬高超过 `ANCHOR_REBASE_CLEAR_US`。继续等 = 几十秒
@@ -3435,6 +3486,9 @@ export class SendspinGroup {
   close(opts?: { keepBridgeDelivery?: boolean }): number {
     // 组关闭是终态/重建入口:先撤销「只剩桥在播」的回收,避免定时器打到已废弃的组。
     this.cancelBridgeLonelyCleanup();
+    // [2026-12-02] 任何一次 close 都是新起播的起手:上一次未兑现的延迟切点必须作废,
+    // 否则失败/中断的切歌会把旧意图泄漏到下一首(在错误的一拍清缓冲)。
+    this.pendingTrackCutover = null;
     let n = 0;
     for (const e of this.encoders.values()) {
       try { e.close(); } catch { /* ignore */ }

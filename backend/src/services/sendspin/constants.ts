@@ -150,13 +150,13 @@ export const BRIDGE_CONTINUITY_MAX_WAIT_US =
 /** 接续陈旧阈值(µs):结束距现在超过它(含自动切歌的 poll 5s + 解码)⇒ 视作中断。 */
 export const BRIDGE_CONTINUITY_STALE_US =
   Number(process.env.MF_BRIDGE_CONTINUITY_STALE_MS ?? 15000) * 1000;
-/** S2 自然换歌保留桥队列(与 airplay/bridgeSession.ts 同一 env、同一缺省 ON)。
- *  这里再读一份只为让**接续锚点**能同步回退:队列都清了,时间轴连续就无从谈起。 */
-export const BRIDGE_TRACK_KEEP_QUEUE_ENABLED = !(
-  process.env.MF_BRIDGE_TRACK_KEEP_QUEUE === "0" ||
-  process.env.MF_BRIDGE_TRACK_KEEP_QUEUE === "false" ||
-  process.env.MF_BRIDGE_TRACK_KEEP_QUEUE === "off"
-);
+/** S2 自然换歌保留桥队列(与 airplay/bridgeSession.ts 同一 env、**同一缺省 OFF**)。
+ *  2026-12-02 起缺省恒清:接续路径不发 BOUNDARY,收到的 track 边界必是真实切割,
+ *  保留发送侧队列只会把旧代次帧继续送往已重锚的桥。显式 =1/true/on 才保留(回退口)。 */
+export const BRIDGE_TRACK_KEEP_QUEUE_ENABLED =
+  process.env.MF_BRIDGE_TRACK_KEEP_QUEUE === "1" ||
+  process.env.MF_BRIDGE_TRACK_KEEP_QUEUE === "true" ||
+  process.env.MF_BRIDGE_TRACK_KEEP_QUEUE === "on";
 
 /** 播中回填单桥总量上限(µs)。常态窗口宽仅 1s,远达不到;纯防御异常大帧。 */
 export const BRIDGE_BACKFILL_MAX_US = 6_000_000;
