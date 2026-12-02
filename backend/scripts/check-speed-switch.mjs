@@ -209,7 +209,8 @@ check(
   // 这里钉死新表达式本身（而不是某个变量名），防止闸被整体删掉或改回无上界。
   !!canAccept &&
     canAccept.includes("bridgeTrimCursorUs") &&
-    canAccept.includes("DIRECT_FEED_CAP_MS = 30_000") &&
+    // 常量在模块作用域（canAccept 之外），必须在整份源码里找。
+    srv.includes("DIRECT_FEED_CAP_TARGET_US = 30_000_000") &&
     canAccept.includes("const limitUs = b > directCapUs ? b : directCapUs") &&
     canAccept.includes("endUs > limitUs"),
   "桥游标闸丢了 ⇒ 直连成员越过 30s 上界/桥游标无界 ⇒ ts 重叠重发/组内分叉",

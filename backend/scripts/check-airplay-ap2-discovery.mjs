@@ -116,9 +116,12 @@ check(
   "airplay down 未接 dropAp2",
 );
 check(
-  "`_raop` 的 down 仍只把设备标记离线(AP1 行为未变)",
-  /browser\.on\("down"[\s\S]{0,160}dev\.available = false/.test(disc),
-  "raop down 分支被改动",
+  "`_raop` 的 down 仍以离线收口(播放中桥存活时不误翻离线)",
+  // 3c3fa7a7 起:播放中(mDNS down 可能是漏刷新/多播丢失)先看桥是否存活,
+  // 存活只刷新 lastSeen;真正离线仍走 dev.available = false(AP1 行为未变)。
+  /browser\.on\("down"[\s\S]{0,200}isBridgeAlive\(/.test(disc) &&
+    /browser\.on\("down"[\s\S]{0,400}dev\.available = false/.test(disc),
+  "raop down 分支被改动(桥存活保护或离线收口丢失)",
 );
 check(
   "stop 时清空能力表(避免下一轮启动残留旧能力)",
