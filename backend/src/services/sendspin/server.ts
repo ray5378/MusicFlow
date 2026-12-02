@@ -3562,6 +3562,10 @@ type DirectSendDiag = {
   blockedMsCapacity: number;
   blockedMsPrefill: number;
   blockedMsBridge: number;
+  /** 本窗口内 `ws.bufferedAmount` 的峰值（字节；诊断"发送节拍是否被客户端背压卡住"）。 */
+  maxBufferedBytes: number;
+  /** 本窗口进入 send-pause（客户端背压暂停下发）的次数。 */
+  sendPauseCount: number;
   /** 收到 `client/state` 的累计条数(诊断:设备是否上报)。 */
   clientStateCount: number;
 };
@@ -4815,10 +4819,13 @@ export class SendspinConnection {
       // 设备停读（零窗口/背压）时不把更多帧灌进 socket：留队等窗口恢复，
       // 避免恢复瞬间把几十秒积压一次性倾倒（2026-11-30 14:47/14:49 现场）。
       const buffered = Number((this.ws as unknown as { bufferedAmount?: number })?.bufferedAmount ?? 0) || 0;
+      const dg = this.diagState();
+      if (buffered > dg.maxBufferedBytes) dg.maxBufferedBytes = buffered;
       if (this.sendPaused) {
         if (buffered <= SEND_STALL_EXIT_BYTES) this.sendPaused = false;
       } else if (buffered >= SEND_STALL_ENTER_BYTES) {
         this.sendPaused = true;
+        dg.sendPauseCount += 1;
         this.server.log(
           "warn",
           `sendspin-send-pause ${JSON.stringify({
@@ -4957,6 +4964,8 @@ export class SendspinConnection {
         blockedMsCapacity: 0,
         blockedMsPrefill: 0,
         blockedMsBridge: 0,
+        maxBufferedBytes: 0,
+        sendPauseCount: 0,
         clientStateCount: 0,
       };
     }
@@ -5038,6 +5047,10 @@ export class SendspinConnection {
         blockedMsBridge: Math.round(d.blockedMsBridge),
         queueFrames: this.audioQueue?.length ?? 0,
         queueBytes: this.audioQueueBytes ?? 0,
+        sendPaused: this.sendPaused,
+        wsBufferedBytes: Math.round(Number((this.ws as unknown as { bufferedAmount?: number })?.bufferedAmount ?? 0) || 0),
+        maxWsBufferedBytes: Math.round(d.maxBufferedBytes),
+        sendPauseCount: d.sendPauseCount,
         issuedAheadMs: this.diagIssuedAheadMs(),
         bridgeCursorLeadMs: this.diagBridgeCursorLeadMs(),
         prefillMs: g?.prefillWantedMsCache ?? 0,
@@ -5055,6 +5068,11 @@ export class SendspinConnection {
           gapMs: Math.round(d.maxGapMs),
           at: new Date(d.maxGapAt || now).toISOString(),
           queueFrames: stat.queueFrames,
+          queueBytes: stat.queueBytes,
+          sendPaused: stat.sendPaused,
+          wsBufferedBytes: stat.wsBufferedBytes,
+          maxWsBufferedBytes: stat.maxWsBufferedBytes,
+          sendPauseCount: stat.sendPauseCount,
           issuedAheadMs: stat.issuedAheadMs,
           bridgeCursorLeadMs: stat.bridgeCursorLeadMs,
           blockedMsCapacity: stat.blockedMsCapacity,
@@ -5076,6 +5094,8 @@ export class SendspinConnection {
     d.blockedMsCapacity = 0;
     d.blockedMsPrefill = 0;
     d.blockedMsBridge = 0;
+    d.maxBufferedBytes = 0;
+    d.sendPauseCount = 0;
   }
 
   /** 新曲起播宣告流格式。真实播放器(9.x / sendspin-cpp / legacy)在收到

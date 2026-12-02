@@ -58,6 +58,28 @@ describe("batch runner", () => {
     _setForkImplForTest(null as any);
   });
 
+  it("子进程独立堆上限 384MB，且保留其它 NODE_OPTIONS flag", async () => {
+    const prev = process.env.NODE_OPTIONS;
+    process.env.NODE_OPTIONS = "--max-old-space-size=160 --conditions=development";
+    let seen: any = null;
+    const fake = new FakeChild((msg, f) => {
+      if (msg.type === "run") {
+        setTimeout(() => f.emit("message", { type: "result", jobId: msg.jobId, result: {}, rss: 1 }), 0);
+      }
+    });
+    setImmediate(() => fake.emit("message", { type: "ready", pid: fake.pid }));
+    _setForkImplForTest(((entry: any, args: any, opts: any) => { seen = opts; return fake; }) as any);
+    try {
+      await runBatchJob("scan", { sourceId: "s" });
+    } finally {
+      if (prev === undefined) delete process.env.NODE_OPTIONS;
+      else process.env.NODE_OPTIONS = prev;
+    }
+    expect(seen.env.NODE_OPTIONS).toContain("--max-old-space-size=384");
+    expect(seen.env.NODE_OPTIONS).toContain("--conditions=development");
+    expect(seen.env.NODE_OPTIONS).not.toContain("--max-old-space-size=160");
+  });
+
   it("ready → run → progress → result 完整链路,结果回传", async () => {
     const fake = installFake((msg, f) => {
       setTimeout(() => {

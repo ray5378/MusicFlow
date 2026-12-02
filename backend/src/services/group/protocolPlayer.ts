@@ -1229,7 +1229,7 @@ export async function reconcileBridgeRoutesOnce(): Promise<void> {
     // 侧 2:airplay 会话侧(以 deviceId:token 对账 —— 同设备换 token 的旧会话也算孤儿)
     const { airplaySupervisor } = await import("../airplay/supervisor.js");
     if (airplaySupervisor.isRunning()) {
-      type AirSess = { deviceId: string; token: string };
+      type AirSess = { deviceId: string; token: string; unreachable?: boolean };
       let sessions: AirSess[] = [];
       try { sessions = await airplaySupervisor.rpc<AirSess[]>("bridgeStatus"); } catch { sessions = []; }
       const seenAir = new Set<string>();
@@ -1243,6 +1243,20 @@ export async function reconcileBridgeRoutesOnce(): Promise<void> {
       }
       for (const k of [...bridgeOrphanFirstSeen.keys()]) {
         if (k.startsWith("air:") && !seenAir.has(k)) bridgeOrphanFirstSeen.delete(k);
+      }
+      // 2026-12-02:capability=none 的设备不发 timing，零心跳看门狗豁免后**没有任何**
+      // 「设备还在不在」的判据（240 实证 GGMM 240A64FED051 断电 78min 仍每 2s tick，
+      // 6.8h 零 TEARDOWN）。桥子进程对这类设备每 60s 做只读 RTSP OPTIONS，连续 5 次
+      // 不可达即把 snapshot.unreachable 置 true；这里按组摘路由 → TEARDOWN。
+      const unreachable = new Set(
+        sessions.filter((s) => s.unreachable === true).map((s) => s.deviceId),
+      );
+      for (const dev of unreachable) {
+        for (const [groupId, route] of [...activeBridgeRoutes]) {
+          if (!route.some((r) => r.deviceId === dev)) continue;
+          const removed = await bridgeLeaveMember(groupId, dev).catch(() => false);
+          log.warn(`[group][bridge] 设备不可达摘除: group=${groupId} device=${dev} removed=${removed}(capability=none, RTSP OPTIONS 连续失败)`);
+        }
       }
     }
   } catch (e) {

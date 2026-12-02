@@ -711,6 +711,49 @@ export function zeroHeartbeatRebuildAction(opts: {
   return "rebuild";
 }
 
+// ==================== capability=none 的离线探活（2026-12-02） ====================
+//
+// 背景（240 实证 2026-12-02）：GGMM MUSIC `240A64FED051` 固件结构上不发 timing，
+// 已被固化 capability=none 并豁免零心跳看门狗（避免每 45s TEARDOWN 的 5.4s 空洞）。
+// 但豁免的副作用是**没有任何「设备还在不在」的判据**：设备断电/mDNS 消失后（route
+// `online:false`、ageMs 66~78min 且增长），桥会话仍每 2s tick、state=live，6.8h 内
+// 一次真实 TEARDOWN 都没有 —— 服务端持续向黑洞推流，且占着 owner=bridge 让起播侧
+// 的 F4 豁免一直把它当在线（自锁）。
+//
+// 修法（只读、不改客户端、不动 playMedia 语义）：capability=none 的设备额外做一次
+// **低频 RTSP OPTIONS**（60s，与 MA 的保活同源）。连续 5 次不可达（≈5min，容忍
+// Wi-Fi 抖动/AP 重启）⇒ snapshot 里 `unreachable=true`，主进程桥路由对账
+// （group/protocolPlayer.reconcileBridgeRoutesOnce）据此把设备摘出路由
+// （bridgeLeaveMember → bridgeStopDevice/TEARDOWN）。设备恢复后按既有「设备上线」
+// 路径重新 join；即使 mDNS 没回，下一次起播的 OPTIONS 探活也会把它判回在线。
+
+/** capability=none 的探活周期（ms）。 */
+export const NONE_TIMING_PROBE_INTERVAL_MS = 60_000;
+/** 连续不可达多少轮判死（×60s ≈ 5min）。 */
+export const NONE_TIMING_PROBE_DEAD_ROUNDS = 5;
+
+/** 本轮是否该做 none 设备探活（纯函数，便于单测）。 */
+export function noneCapabilityProbeDue(opts: {
+  capability: TimingHeartbeatCapability;
+  eligible: boolean;
+  lastProbeAtMs: number;
+  nowMs: number;
+  intervalMs?: number;
+}): boolean {
+  if (!opts.eligible) return false;
+  if (opts.capability !== "none") return false;
+  return opts.nowMs - opts.lastProbeAtMs >= (opts.intervalMs ?? NONE_TIMING_PROBE_INTERVAL_MS);
+}
+
+/** 连续不可达是否已到判死门槛（纯函数，便于单测）。 */
+export function noneCapabilityUnreachable(
+  failures: number,
+  threshold = NONE_TIMING_PROBE_DEAD_ROUNDS,
+): boolean {
+  return failures >= threshold;
+}
+
+
 /** 看门狗触发判据(纯函数,便于测试):设备主动信号停摆超阈值且当前确在推流。
  *  暂停期不判(AP2 出口不判;重连进行中/已排程不重复触发)。 */
 export function livenessWatchdogShouldFire(opts: {
@@ -1430,6 +1473,11 @@ export class BridgeSession {
   private livenessProbeFailures = 0;
   /** 「本代次已打过『探测有应答 ⇒ 判良性』日志」的代次号(探测每 25s 一次,不刷屏)。 */
   private livenessProbeOkGen = "";
+  /** 2026-12-02 capability=none 的离线探活状态(见 NONE_TIMING_PROBE_*)。 */
+  private noneProbeInFlight = false;
+  private noneProbeAtMs = 0;
+  private noneProbeFailures = 0;
+  private noneProbeDeadLoggedGen = "";
   /** C-4 结构性兜底:connected 且有 player 却一直 aligner=null(无消费者)的起始时刻。 */
   private noConsumerSince = 0;
   /** v4.9.7:RAOP 会话重建期间的互斥门 —— 期间禁止 maybeBeginStream 起流,
@@ -2829,6 +2877,49 @@ export class BridgeSession {
       }
     }
 
+    // 2026-12-02: capability=none 设备的离线探活（豁免了 timing 看门狗，必须另有判据）。
+    if (
+      noneCapabilityProbeDue({
+        capability: timingCapability,
+        eligible:
+          this.ap2Session === null &&
+          this.connected &&
+          !this.closed &&
+          this.player !== null &&
+          !this.pausedState &&
+          !this.raopReconnectInFlight &&
+          this.raopReconnectTimer === null &&
+          !this.noneProbeInFlight,
+        lastProbeAtMs: this.noneProbeAtMs,
+        nowMs: Date.now(),
+      })
+    ) {
+      this.noneProbeAtMs = Date.now();
+      this.noneProbeInFlight = true;
+      void raopOptionsProbe(this.opts.host ?? "", this.opts.port ?? 5000, LIVENESS_PROBE_TIMEOUT_MS)
+        .catch(() => ({ reachable: false, status: null, detail: "probe threw" }))
+        .then((verdict) => {
+          this.noneProbeInFlight = false;
+          if (this.closed) return;
+          if (optionsProbeSaysAlive(verdict)) {
+            if (this.noneProbeFailures > 0) {
+              log.info(`[airplay-bridge] none 设备探活恢复: device=${this.deviceId} gen=${this.generation} RTSP OPTIONS ${verdict.status}`);
+            }
+            this.noneProbeFailures = 0;
+            this.noneProbeDeadLoggedGen = "";
+            return;
+          }
+          this.noneProbeFailures += 1;
+          if (
+            noneCapabilityUnreachable(this.noneProbeFailures) &&
+            this.noneProbeDeadLoggedGen !== String(this.generation)
+          ) {
+            this.noneProbeDeadLoggedGen = String(this.generation);
+            log.warn(`[airplay-bridge] none 设备不可达: device=${this.deviceId} gen=${this.generation} RTSP OPTIONS 连续 ${this.noneProbeFailures} 次失败(${verdict.detail})⇒ 主进程对账将摘除桥路由并 TEARDOWN`);
+          }
+        });
+    }
+
     if (
       Date.now() >= livenessBreaker.cooldownUntil &&
       livenessWatchdogShouldFire({
@@ -3531,6 +3622,9 @@ export class BridgeSession {
     ap2LateSkips: number;
     /** 设备侧待播缓冲(ms) = inQueue + outBuf 折算,与 tick 日志同源(backlogMs)。 */
     inQueueMs: number;
+    /** 2026-12-02:capability=none 且连续 RTSP OPTIONS 探活失败(≈5min)⇒ 设备已不可达。
+     *  主进程桥路由对账据此摘除该设备(否则断电设备的桥会一直 tick 到天荒地老)。 */
+    unreachable: boolean;
   } {
     return {
       deviceId: this.deviceId,
@@ -3550,6 +3644,9 @@ export class BridgeSession {
       linkLoss: this.ap2LinkLoss,
       ap2LateSkips: this.ap2LateSkips,
       inQueueMs: this.backlogMs(),
+      unreachable:
+        timingHeartbeatCapability(this.deviceId) === "none" &&
+        noneCapabilityUnreachable(this.noneProbeFailures),
     };
   }
 }

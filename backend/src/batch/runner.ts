@@ -32,6 +32,31 @@ const CHILD_ENTRY = fs.existsSync(path.join(here, "child.js"))
   ? path.join(here, "child.js")
   : path.join(here, "child.ts");
 
+/** 批量子进程的独立堆上限（MB，2026-12-02）。
+ *
+ *  容器 `NODE_OPTIONS=--max-old-space-size=160` 是给**主进程**定的（常驻 + 播放链路，
+ *  160MB 足够）；fork 默认继承 ⇒ 批量子进程也被压到 160MB。批量任务要一次性建大
+ *  索引/歌曲表（实测 maintenance 峰值 175MB、scan 188~191MB），于是「跑一半
+ *  `Reached heap limit` → SIGABRT」：
+ *  240 实证 2026-12-02 03:00 `[INDEX][DAILY-SCHEDULER] 批量任务子进程异常退出
+ *  (code=null, signal=SIGABRT)`，Mark-Compact 156.3→154.9MB 后 abort。
+ *
+ *  修法只动**子进程**：重写它继承的 NODE_OPTIONS 里的堆上限（保留其它 flag ——
+ *  dev 的 tsx loader 也靠 NODE_OPTIONS/execArgv 传递，整体替换会弄坏加载器）。
+ *  `execArgv` 不参与：它会在 argv 里追加，且 fork 的 execArgv 默认继承主进程，
+ *  改动面更大；只改 env 最窄、且与 dev/prod 都一致生效。 */
+const BATCH_CHILD_MAX_OLD_SPACE_MB = 384;
+
+/** 子进程 env：把继承来的 `--max-old-space-size=<n>` 换成子进程专用上限。 */
+function batchChildEnv(): NodeJS.ProcessEnv {
+  const heap = `--max-old-space-size=${BATCH_CHILD_MAX_OLD_SPACE_MB}`;
+  const cur = process.env.NODE_OPTIONS ?? "";
+  const next = /--max-old-space-size=\d+/.test(cur)
+    ? cur.replace(/--max-old-space-size=\d+/, heap)
+    : `${cur} ${heap}`.trim();
+  return { ...process.env, NODE_OPTIONS: next };
+}
+
 /** 子进程失败时透传沙箱限制错误码/修复提示(与 jobRunner 的 PluginJobState 对齐)。 */
 export class BatchJobError extends Error {
   sandboxCode?: string;
@@ -155,7 +180,10 @@ export async function runBatchJob(
       unsubscribePace = onInteractiveChange((active) => sendToChild({ type: "pace", active }));
 
       try {
-        child = forkImpl(CHILD_ENTRY, [], { stdio: ["inherit", "inherit", "inherit", "ipc"] });
+        child = forkImpl(CHILD_ENTRY, [], {
+          stdio: ["inherit", "inherit", "inherit", "ipc"],
+          env: batchChildEnv(),
+        });
       } catch (e: any) {
         settleError(new BatchJobError(`批量任务子进程启动失败: ${e?.message || e}`));
         return;

@@ -56,7 +56,7 @@
 //     → preheatNextOnDrain（**在窗口内**才继续，幂等，fire-and-forget）
 // "阈值"与"幂等"只有本文件一处真相，不在 tracker 里复制一份。
 import { peekUpcomingPositions, type QueuePeekSource } from "./preProbeScheduler.js";
-import { prefetchSong } from "../source/prefetchCache.js";
+import { prefetchHit, prefetchSong } from "../source/prefetchCache.js";
 import { getCachedPlayability } from "../source/online/streamFallback.js";
 import { createLogger } from "../../utils/logger.js";
 
@@ -101,6 +101,32 @@ const marks = new Map<string, string>();
 
 // ---------------- 执行器 ----------------
 
+/** 预取落地等待预算（ms）。放在 40s 预热窗口内：et 超时也不至于把下推拖到曲末之后。 */
+export const PREFETCH_LANDING_WAIT_MS = 20_000;
+/** 轮询间隔（ms）。只读内存索引，成本可忽略。 */
+export const PREFETCH_LANDING_POLL_MS = 200;
+
+/** 有界等待「预取字节已进内存索引」（即 `prefetchHit(songId)` 不再为空）。
+ *  纯轮询实现：`prefetchSong` 在并发已满时只是入队（promise 立刻 resolve），
+ *  不能靠它的 promise 判落地；只有命中索引才是真实可用的那一刻。
+ *  导出供单测注入虚拟时钟/命中序列。 */
+export async function waitPrefetchLanding(
+  isLanded: () => boolean,
+  budgetMs: number = PREFETCH_LANDING_WAIT_MS,
+  pollMs: number = PREFETCH_LANDING_POLL_MS,
+): Promise<boolean> {
+  if (isLanded()) return true;
+  const deadline = Date.now() + Math.max(0, budgetMs);
+  while (Date.now() < deadline) {
+    await new Promise<void>((resolve) => {
+      const t = setTimeout(resolve, pollMs);
+      t.unref?.();
+    });
+    if (isLanded()) return true;
+  }
+  return false;
+}
+
 /**
  * 真实执行器：**先 resolve，再让 prefetchSong 跑一遍字节预取**。
  *
@@ -121,7 +147,15 @@ async function defaultExecutor(songId: string, playerId?: string): Promise<Drain
   // 失败绝不能冒泡:prefetchSong 内部已吞掉 runOne 的异常,这里再兜一层 —— 它读 settings
   // 的那部分(并发上限/预算)是同步的,DB 异常会当场抛。
   try {
-    void prefetchSong(songId, playerId);
+    // [2026-12-02 修顺序竞态] `prefetchSong` 只**排程**（返回的 promise 仅覆盖"已在途"的
+    // 那次下载；并发已满时它是 `queued`，promise 立刻 resolve）⇒ 旧实现 `void` 掉后立刻
+    // 返回，下一行 warmHook 里的 `prefetchHit` 必然 miss，打「曲末预热跳过(预取未就绪)」
+    // 且幂等标记让这一首**不再重试**（240 实测 43 次/6.8h）。
+    // 这里**有界轮询落地**：等字节真正进内存索引（或预算耗尽）再返回，让下推一次命中。
+    // 等待只发生在 fire-and-forget 的预热协程里，不阻塞 tracker（红线 1 不变）；
+    // 20s 预算落在 40s 预热窗口内，超时则退回旧行为（可能 miss，但绝不会更差）。
+    void prefetchSong(songId, playerId).catch(() => { /* 落地失败:按"无命中"处理 */ });
+    await waitPrefetchLanding(() => prefetchHit(songId) !== null);
   } catch (e: any) {
     log.debug(`曲末预热：prefetchSong 排程异常（已忽略）: ${String(e?.message || e).slice(0, 120)}`);
   }

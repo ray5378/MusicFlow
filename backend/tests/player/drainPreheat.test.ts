@@ -17,6 +17,7 @@ import {
   resetDrainPreheatForTest,
   setDrainPreheatExecutorForTest,
   drainPreheatMarksForTest,
+  waitPrefetchLanding,
   type DrainPreheatResolveResult,
 } from "../../src/services/player/drainPreheat.js";
 import { PlaybackTracker } from "../../src/services/player/PlaybackTracker.js";
@@ -289,5 +290,28 @@ describe("PlaybackTracker.onPositionAdvance:纯通知接线", () => {
     expect(() => withTick.tick(nowT)).not.toThrow();
     // 位置已到时长 + 过宽限 ⇒ 照旧 advance
     expect(withTick.tick(nowT + 9_000)).toBe("advance");
+  });
+});
+
+describe("预取落地等待（修顺序竞态 2026-12-02）", () => {
+  it("已落地 ⇒ 零等待返回 true", async () => {
+    let calls = 0;
+    const ok = await waitPrefetchLanding(() => { calls++; return true; }, 1_000, 5);
+    expect(ok).toBe(true);
+    expect(calls).toBe(1);
+  });
+
+  it("稍后落地 ⇒ 轮询到命中为止", async () => {
+    let hit = false;
+    setTimeout(() => { hit = true; }, 30);
+    const ok = await waitPrefetchLanding(() => hit, 1_000, 5);
+    expect(ok).toBe(true);
+  });
+
+  it("预算耗尽仍未落地 ⇒ false（退回旧行为，绝不阻塞更久）", async () => {
+    const t0 = Date.now();
+    const ok = await waitPrefetchLanding(() => false, 40, 5);
+    expect(ok).toBe(false);
+    expect(Date.now() - t0).toBeLessThan(1_000);
   });
 });

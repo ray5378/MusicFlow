@@ -18,6 +18,8 @@ import {
   notePersistedTimingCapability,
   noteTimingHeartbeatSeen,
   noteZeroHeartbeatProvenAbsent,
+  noneCapabilityProbeDue,
+  noneCapabilityUnreachable,
   resetLivenessBreaker,
   resetTimingCapability,
   timingCapabilityReport,
@@ -145,5 +147,31 @@ describe("timing capability 状态机与持久化", () => {
     // 设备开始发 timing ⇒ capable;将来零 timing 会话才允许重建
     noteTimingHeartbeatSeen(DEV);
     expect(action({ capability: timingHeartbeatCapability(DEV) })).toBe("rebuild");
+  });
+});
+
+describe("capability=none 的离线探活（2026-12-02）", () => {
+  const due = (over: Partial<Parameters<typeof noneCapabilityProbeDue>[0]> = {}) =>
+    noneCapabilityProbeDue({
+      capability: "none",
+      eligible: true,
+      lastProbeAtMs: 0,
+      nowMs: 60_000,
+      ...over,
+    });
+
+  it("仅 capability=none 且满足周期才探活", () => {
+    expect(due()).toBe(true);
+    expect(due({ nowMs: 59_999 })).toBe(false);
+    expect(due({ capability: "capable" })).toBe(false);
+    expect(due({ capability: "unknown" })).toBe(false);
+    expect(due({ eligible: false })).toBe(false);
+    expect(due({ intervalMs: 10_000, nowMs: 10_000 })).toBe(true);
+  });
+
+  it("连续不可达 ≥5 轮才判死（容忍 Wi-Fi 抖动/AP 重启）", () => {
+    expect(noneCapabilityUnreachable(4)).toBe(false);
+    expect(noneCapabilityUnreachable(5)).toBe(true);
+    expect(noneCapabilityUnreachable(3, 3)).toBe(true);
   });
 });
