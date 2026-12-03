@@ -198,9 +198,25 @@ export const RAOP_SAFETY_MS = 50;
 // AP2 realtime 播放链(Phase 6b · T03 双出口)
 // ---------------------------------------------------------------------------
 
-/** AP2 realtime SETUP 里声明给接收端的 latencyMin(样本数 @48k,缺省 11025 ≈ 229.7ms)。
+/** [C-14/O-03] AP2 声明给接收端的 latencyMin(样本数 @48k)。
+ *
+ *  缺省保持现网 **11025 ≈ 229.7ms**(真机未标定前不改缺省,避免设备不认声明时
+ *  AP2 相对同组 RAOP 提前出声)。可用 `MF_AIRPLAY_AP2_LATENCY_MS` 按部署抬高:
+ *  MA `buffer_depth` 可选 500–3000ms、Automatic ≈ 600ms;本函数把显式值钳在
+ *  [250, 3000]ms(250 是现网缺省量级,不允许更小)。
+ *
+ *  ⚠️ 仍是**全局**配置:按设备/按组的 buffer 配置需要配置面(DB/API/UI),另列。 */
+export function ap2LatencyMinFrames(): number {
+  const raw = Number(process.env.MF_AIRPLAY_AP2_LATENCY_MS);
+  // 未配置/非法 ⇒ 现网缺省(逐字节保持 11025,不写成 250ms 换算的 12000)。
+  if (!Number.isFinite(raw) || raw <= 0) return 11_025;
+  const ms = Math.min(3000, Math.max(250, Math.round(raw)));
+  return Math.round((ms / 1000) * 48_000);
+}
+
+/** AP2 realtime SETUP 里声明给接收端的 latencyMin(见 `ap2LatencyMinFrames`)。
  *  接收端据此定抖动缓冲深度(bed: buffer = latencyMin·7/spf + 1)。 */
-export const AP2_DEFAULT_LATENCY_FRAMES = 11_025;
+export const AP2_DEFAULT_LATENCY_FRAMES = ap2LatencyMinFrames();
 
 /** AP2 发送侧**有效**提前量(帧):`sendAt_i = A + i·spf/rate − L_eff`。
  *
