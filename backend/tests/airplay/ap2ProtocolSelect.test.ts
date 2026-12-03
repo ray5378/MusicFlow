@@ -56,7 +56,7 @@ vi.mock("../../src/services/airplay/streamingPref.js", () => ({
   setAirPlayStreamingMode: () => {},
 }));
 
-import { selectAirPlayBridgeProtocol } from "../../src/services/airplay/control.js";
+import { raopEtForDevice, selectAirPlayBridgeProtocol } from "../../src/services/airplay/control.js";
 import { PROTOCOL_CAPS, type BridgeProtocol } from "../../src/services/airplay/rates.js";
 
 const FLAG = "MUSICFLOW_AIRPLAY_AP2";
@@ -228,5 +228,26 @@ describe("selectAirPlayBridgeProtocol · 契约(不抛 / 不选禁用协议)", (
     H.creds.add("ap2-paired");
     const first = selectAirPlayBridgeProtocol("ap2-paired");
     for (let i = 0; i < 5; i++) expect(selectAirPlayBridgeProtocol("ap2-paired")).toBe(first);
+  });
+});
+
+// [C03] airplay-cli compat 分支:raopcl_create 的 et 实参是 `p->et ? p->et : "0,4"`
+// (ap2_client.c::ap2_raop_compat_connect) —— 设备 TXT 缺 et 时 compat 仍要做 auth-setup。
+describe("raopEtForDevice · compat 的 et 缺省(C03)", () => {
+  it("显式 ap2-compat 且 TXT 无 et ⇒ 默认 0,4(raop.ts 据此触发 auth-setup)", () => {
+    S.modes.c = "ap2-compat";
+    expect(raopEtForDevice("c", undefined)).toBe("0,4");
+    expect(raopEtForDevice("c", "")).toBe("0,4");
+  });
+
+  it("已有 et / 非 compat 模式 ⇒ 原样返回(RAOP/AP2 旧行为零变化)", () => {
+    S.modes.c = "ap2-compat";
+    expect(raopEtForDevice("c", "0,1")).toBe("0,1");
+    S.modes.d = "auto";
+    expect(raopEtForDevice("d", undefined)).toBeUndefined();
+    S.modes.e = "raop";
+    expect(raopEtForDevice("e", undefined)).toBeUndefined();
+    S.modes.f = "ap2-realtime";
+    expect(raopEtForDevice("f", undefined)).toBeUndefined();
   });
 });

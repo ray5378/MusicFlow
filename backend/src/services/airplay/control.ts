@@ -431,7 +431,7 @@ export async function bridgePrepareDevice(
     host: dev.host,
     port: dev.port,
     pk: (dev as { pk?: string }).pk,
-    et: (dev as { et?: string }).et,
+    et: raopEtForDevice(deviceId, (dev as { et?: string }).et),
     // A/V 标定位移:HiVi 不回报 Audio-Latency ⇒ L_true 不可知,靠该值补齐常量差。
     // **正数 = 内容落点整体后移 = AirPlay 更晚出声;负数 = 更早**。
     // 有组上下文一律取按组值(用户可在播放器里逐组调);无组上下文回落全局旧值。
@@ -894,7 +894,7 @@ async function startSession(opts: AirPlayCastOptions, seekSec?: number): Promise
     host: dev.host,
     port: dev.port,
     pk: dev.pk,
-    et: dev.et,
+    et: raopEtForDevice(opts.deviceId, dev.et),
     // P2 D03:按设备加密偏好(仅 RAOP 生效;auto 保持旧行为)。
     encryptionMode: getAirPlayEncryptionMode(opts.deviceId),
     deviceId: opts.deviceId,
@@ -1386,6 +1386,18 @@ export function selectAirPlayBridgeProtocol(deviceId: string): BridgeProtocol {
 /** 桥协议是否为 AP2 realtime(载荷/出口分支的唯一判据,避免各处 startsWith 散落)。 */
 export function isAp2BridgeProtocol(protocol: BridgeProtocol): boolean {
   return protocol.startsWith("ap2-");
+}
+
+/** [C03] RAOP 建链的 `et` 口径 —— 与 airplay-cli compat 分支逐字对齐。
+ *
+ *  airplay-cli 在 `--protocol airplay2-compat` 时传
+ *  `p->et ? p->et : "0,4"`(ap2_client.c::ap2_raop_compat_connect),即设备 TXT
+ *  未给 `et` 也按默认 `"0,4"` ⇒ libraop 对 `et∋4` 执行 auth-setup。
+ *  本仓仅在**显式** `streaming_mode=ap2-compat` 时补该默认;其它模式原样返回
+ *  TXT `et`(undefined 保持 undefined,RAOP/AP2 行为零变化)。 */
+export function raopEtForDevice(deviceId: string, et?: string): string | undefined {
+  if (et && et.length > 0) return et;
+  return getAirPlayStreamingMode(deviceId) === "ap2-compat" ? "0,4" : et;
 }
 
 /** [C04 后续] 该设备是否具备 24bit hires 的**全部前置**:
@@ -1888,7 +1900,7 @@ async function castViaChild(opts: AirPlayCastOptions): Promise<void> {
     host: dev.host,
     port: dev.port,
     pk: dev.pk,
-    et: dev.et,
+    et: raopEtForDevice(opts.deviceId, dev.et),
     streamUrl: compliantUrl,
     songId: opts.songId,
     seekSec: opts.seekSec,
