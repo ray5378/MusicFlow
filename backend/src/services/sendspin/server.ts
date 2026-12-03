@@ -84,7 +84,7 @@ import type { PairingStore } from "./pairingStore.js";
 import type { PairingCoordinator } from "./pairServer.js";
 import type { BridgeBoundaryReason } from "../airplay/bridgeChannel.js";
 import type { BridgeSocketSpec } from "./bridgeAttach.js";
-import { BRIDGE_DEVICE_LEAD_CAP_US, BRIDGE_QUEUE_HARD_CAP_MS, bridgePcmFrameBytes, bridgeSyncGroupTimelineEnabled } from "../airplay/rates.js";
+import { BRIDGE_DEVICE_LEAD_CAP_US, BRIDGE_QUEUE_HARD_CAP_MS, bridgePcmFrameBytes, bridgeSyncGroupTimelineEnabled, type BridgePcmFormat } from "../airplay/rates.js";
 
 /** 桥投递句柄(sendspin 侧对一座桥的最小接口)。
  *  BridgeMember 满足该接口;单测用桩实现(纯内存)。 */
@@ -1326,7 +1326,7 @@ export class SendspinGroup {
   backfillBridge(deviceId: string): number {
     const b = this.bridges.get(deviceId);
     if (!b) return 0;
-    const ring = this.recentByGroup.get(this.encoderKey("pcm", 100));
+    const ring = this.recentByGroup.get(this.bridgeRingKeyOf(deviceId));
     if (!ring || ring.length === 0) return 0;
     const now = nowUs();
     // ★ 窗口判定在**换算后**域(ts' = ts − sendAhead)：等价于原始域边界整体 +sendAhead。
@@ -1395,6 +1395,8 @@ export class SendspinGroup {
     if (this.bridges.size === 0) return 0; // 无桥:无人消费,不写 ring(纯直连组零影响)
     if (!Number.isFinite(durUs) || durUs <= 0) return 0;
     const ring = this.ringFor(this.encoderKey("pcm", 100));
+    // [C04 后续] 有 24bit 桥时同拍写第二条 ring(s24le),两环时间线完全一致。
+    const ring24 = this.bridgeNeedsPcm24() ? this.ringFor(this.encoderKey("pcm24", 100)) : null;
     let ts = startTsUs;
     let left = Math.round(durUs);
     let n = 0;
@@ -1402,8 +1404,8 @@ export class SendspinGroup {
       const d = Math.min(BRIDGE_DRAIN_SILENCE_SLICE_US, left);
       const frames = Math.round((d * SAMPLE_RATE) / 1_000_000);
       if (frames > 0) {
-        // 全零 PCM:每帧字节随桥载体(s16le=4B / s24le=8B,与 pcm 编码器同口径)。
-        ring.push({
+        // 全零 PCM:每帧字节随桥载体(s16le=4B / s24le=8B)。
+        const entry = {
           // 与 pushFrame 同域:cursor 域(**不含**垫片)。垫片是逐帧衰减的(见
           // pendingTrackLeadUs),正常曲长(> Δ)下曲末早已归零 ⇒ 这里再加 Δ 反而
           // 让续静音比末帧内容高出 Δ,被推到窗口上沿之外、排空期又掉回 ~1pps。
@@ -1411,9 +1413,13 @@ export class SendspinGroup {
           //    该缺陷与「每首开头丢 Δ」同源,一并归 D1(窗口感知垫片)修。
           tsUs: ts,
           durUs: d,
-          data: Buffer.alloc(frames * bridgePcmFrameBytes()),
+          data: Buffer.alloc(frames * bridgePcmFrameBytes("s16le")),
           ep: this.bridgeContentEpoch,
-        });
+        };
+        ring.push(entry);
+        if (ring24) {
+          ring24.push({ ...entry, data: Buffer.alloc(frames * bridgePcmFrameBytes("s24le")) });
+        }
         n++;
       }
       ts += BigInt(d);
@@ -1623,11 +1629,14 @@ export class SendspinGroup {
     // MAX_DEVICE_BUFFER_SECONDS=8s，全仓唯一源）：投递戳 ts' = ts − ahead ⇒
     // `now + 8s + ahead` 换算到设备可听域恰好是「设备领先 8s」。
     for (const [deviceId, handle] of this.bridges) {
+      // C04 后续:按本设备载体选 ring(pcm=s16le / pcm24=s24le);缺失回落默认环
+      // (测试桩/未同步规格 ⇒ s16le,与旧行为一致)。
+      const devRing = this.recentByGroup.get(this.bridgeRingKeyOf(deviceId)) ?? ring;
       const horizonInit = now + BigInt(BRIDGE_DEVICE_LEAD_CAP_US) + ahead;
       // [P0 2026-11-25 死锁根因] 游标缺失 ≠ 内容绝对 0。旧 `?? 0n` 在 start-seek
       // delete 游标后把游标当 0 与 uptime(≈296907s)相减 ⇒ 视界 now+5.5s 永远够不着
       // 环内 now+15s 的帧 ⇒ 每拍 cand=0、游标不推进 = 永久静音。缺失时给有效种子。
-      let cursor = this.bcCursor.get(deviceId) ?? this.seedDeliveryCursor(ring, epoch, now, horizonInit);
+      let cursor = this.bcCursor.get(deviceId) ?? this.seedDeliveryCursor(devRing, epoch, now, horizonInit);
       // [2026-11-25 08:44 三阈值同源修复] v4.15.0 的 horizon/ceil 随 backlog 伸缩：
       // backlog 涨到 5s ⇒ 阈值涨到 7.5s ⇒ 投递把游标推到 7.5s；drain 消化后 backlog
       // 回落 ⇒ 阈值缩回 2.5s < 游标 ⇒ ahead 跳回 now ⇒ 相对 floor(now+2.3s) 又「落后」
@@ -1723,7 +1732,7 @@ export class SendspinGroup {
       let firstCand = 0n;
       let candCount = 0;
       let staleSkip = 0;
-      for (const e of ring) {
+      for (const e of devRing) {
         if (e.ep !== epoch) { staleSkip += 1; continue; }
         if (e.tsUs <= cursor) continue;
         if (firstCand === 0n) firstCand = e.tsUs;
@@ -1768,7 +1777,7 @@ export class SendspinGroup {
               const d = remain > 250_000n ? 250_000n : remain;
               const frames = Math.round((Number(d) * SAMPLE_RATE) / 1_000_000);
               if (frames > 0) {
-                handle.pushAudio(Buffer.alloc(frames * bridgePcmFrameBytes()), ts - ahead + shift);
+                handle.pushAudio(Buffer.alloc(frames * bridgePcmFrameBytes(this.bridgePcmFormatOf(deviceId))), ts - ahead + shift);
                 pushed += 1;
               }
               ts += d;
@@ -1928,7 +1937,7 @@ export class SendspinGroup {
             // 故游标回退到「环内最早可投帧」⇒ 两台都从同一内容点重投。
             // [P0 2026-11-25] 但**绝不 delete**:缺失游标会被下一拍当成内容 0 ⇒
             // 死锁。种子 = 环内最早当前代次帧(过期则 now,越过视界则 now)。
-            const seed = this.seedDeliveryCursor(ring, epoch, now, horizonFinal);
+            const seed = this.seedDeliveryCursor(devRing, epoch, now, horizonFinal);
             this.bcCursor.set(deviceId, seed);
             this.server.log("info", `bridge-start-seek dev=${deviceId} reason=new-session-first-delivery cursorSeedVsNowMs=${Math.round(Number(seed - now) / 1000)} epoch=${epoch}`);
           } catch { /* 单设备失败不影响其他成员 */ }
@@ -2120,10 +2129,12 @@ export class SendspinGroup {
    *  · 游标只钳不删：钳回 cutUs 后桥会从新内容重新取，不会重复（环里旧的已删）。
    */
   trimRingAfter(cutUs: bigint): number {
-    const key = this.encoderKey("pcm", 100);
-    const ring = this.recentByGroup.get(key);
+    // [C04 后续] pcm 与 pcm24 双环同源,必须同拍裁到同一 cutUs。
     let removed = 0;
-    if (ring) {
+    for (const codec of ["pcm", "pcm24"] as const) {
+      const key = this.encoderKey(codec, 100);
+      const ring = this.recentByGroup.get(key);
+      if (!ring) continue;
       for (let i = ring.length - 1; i >= 0; i--) {
         if (ring[i].ep !== this.bridgeContentEpoch) continue;
         if (ring[i].tsUs <= cutUs) break;
@@ -2578,6 +2589,23 @@ export class SendspinGroup {
   private encoderKey(codec: SendspinCodec, gain: number): string {
     return `${codec}:${gain}`;
   }
+  /** [C04 后续] 该桥消费的 PCM 载体(规格缺省 = s16le)。 */
+  private bridgePcmFormatOf(deviceId: string): BridgePcmFormat {
+    const spec = (this.bridgeSpecs ?? []).find((s) => s.deviceId === deviceId);
+    return spec?.pcmFormat === "s24le" ? "s24le" : "s16le";
+  }
+  /** 组内是否有任何桥需要 24bit ring。 */
+  private bridgeNeedsPcm24(): boolean {
+    return (this.bridgeSpecs ?? []).some((s) => s.pcmFormat === "s24le");
+  }
+  /** [C04 后续] 该桥对应的 PCM ring 键(pcm = s16le / pcm24 = s24le)。 */
+  private bridgeRingKeyOf(deviceId: string): string {
+    return this.encoderKey(this.bridgePcmFormatOf(deviceId) === "s24le" ? "pcm24" : "pcm", 100);
+  }
+  /** 桥消费的最大每帧字节(有 24bit 桥 ⇒ 8B,否则 4B);码率口径用。 */
+  private bridgeMaxFrameBytes(): number {
+    return bridgePcmFrameBytes(this.bridgeNeedsPcm24() ? "s24le" : "s16le");
+  }
   /** 取(必要时创建)某个编码组的编码器。 */
   encoderForGroup(codec: SendspinCodec, gain: number): ChunkEncoder {
     const key = this.encoderKey(codec, gain);
@@ -2698,14 +2726,14 @@ export class SendspinGroup {
       const secs = this.pushedSamples / SAMPLE_RATE;
       if (secs > 0) {
         const measured = this.pushedBytes / secs;
-        if (this.bridges.size > 0) return Math.max(measured, SAMPLE_RATE * bridgePcmFrameBytes());
+        if (this.bridges.size > 0) return Math.max(measured, SAMPLE_RATE * this.bridgeMaxFrameBytes());
         return measured;
       }
     }
     // 名义值(实测出来前只用一两帧,影响可忽略):
     //   PCM 48k/16/2 = 192000 B/s(hires 384000);FLAC 取 0.7 × PCM(偏保守 → 钳制更紧,更安全)。
     const codec = [...this.members][0]?.codec ?? "pcm";
-    if (this.bridges.size > 0) return SAMPLE_RATE * bridgePcmFrameBytes();
+    if (this.bridges.size > 0) return SAMPLE_RATE * this.bridgeMaxFrameBytes();
     return codec === "pcm" ? SAMPLE_RATE * 2 * 2 : SAMPLE_RATE * 2 * 2 * 0.7;
   }
 
@@ -3089,6 +3117,11 @@ export class SendspinGroup {
     if (this.bridges.size > 0) {
       const pcmKey = this.encoderKey("pcm", 100);
       if (!groups.has(pcmKey)) groups.set(pcmKey, { codec: "pcm", gain: 100, members: [] });
+      // [C04 后续] 有 24bit 桥 ⇒ 同源再编一条 s24le ring(供桥按设备载体消费)。
+      if (this.bridgeNeedsPcm24()) {
+        const pcm24Key = this.encoderKey("pcm24", 100);
+        if (!groups.has(pcm24Key)) groups.set(pcm24Key, { codec: "pcm24", gain: 100, members: [] });
+      }
     }
     // 组键消失(成员离场/编解码切换)即清其累计交付 —— 键重现时按当前峰值重登记
     // (峰值基线语义),防止拿陈旧累计把时间戳打回过去。

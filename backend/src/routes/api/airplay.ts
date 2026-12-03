@@ -35,9 +35,11 @@ import {
 // AP2 PIN 配对:直接引服务模块(shared.ts 只做转发,新出口不必再绕一层)。
 import {
   isValidAirPlayPin,
+  isAirPlayHiresEligible,
   pairAirPlayDevice,
   type AirPlayPairErrorCode,
 } from "../../services/airplay/control.js";
+import { setAirPlayHires } from "../../services/airplay/hiresPref.js";
 // [C-14/O-03] 按设备 AP2 抖动缓冲深度：设备配置写 airplay_device_state(与音量同表)。
 import {
   getAirPlayVolumeState,
@@ -191,6 +193,29 @@ app.put("/v1/airplay/devices/:deviceId/streaming-mode", permMiddleware(PERM.REND
   }
   setAirPlayStreamingMode(deviceId, mode);
   return c.json({ success: true, device: { id: dev.id, streamingMode: mode } });
+});
+
+// [C04 后续] 按设备 24bit hires 开关(桥 PCM s16le → s24le)。
+// Body: { enabled: boolean } —— 仅 AP2 realtime(AP2 能力 + 已配对)可开启;
+// 其它设备开启返回 400(关闭始终允许,用于清掉历史值)。
+// 设置在**下一次建桥/重连**生效;当前桥不因切换而重建。
+// 管理播放器能力:renderer.manage。
+
+app.put("/v1/airplay/devices/:deviceId/hires", permMiddleware(PERM.RENDERER_MANAGE), async (c) => {
+  const deviceId = c.req.param("deviceId")!;
+  const body = await c.req.json().catch(() => ({}));
+  const enabled = (body as any)?.enabled;
+  if (typeof enabled !== "boolean") {
+    return c.json(apiError(BusinessErrorCode.INVALID_PARAM, "hires 必须是 boolean"), 400);
+  }
+  const dev = listAirPlayDevices().find((d: any) => d.id === deviceId);
+  if (!dev) return c.json(apiError(BusinessErrorCode.NOT_FOUND, "errors.renderer.deviceNotFound"), 404);
+  const supported = isAirPlayHiresEligible(deviceId);
+  if (enabled && !supported) {
+    return c.json(apiError(BusinessErrorCode.INVALID_PARAM, "该设备不支持 24bit hires(需 AP2 realtime 且已配对)"), 400);
+  }
+  setAirPlayHires(deviceId, enabled);
+  return c.json({ success: true, device: { id: dev.id, hires: enabled, hiresSupported: supported } });
 });
 
 // 删除 AirPlay 设备(通常删除离线的)。同时清理:设备队列、peer、DB 记录。

@@ -31,7 +31,7 @@ export interface OpusEncoderLike {
   setBitrate(bitrate: number): void;
 }
 
-export type SendspinCodec = "opus" | "flac" | "pcm";
+export type SendspinCodec = "opus" | "flac" | "pcm" | "pcm24";
 export const SAMPLE_RATE = 48000;
 export const CHANNELS = 2;
 /** FLAC 目标位深。设备(sendspin-cpp)只声明 16bit 支持;而 ffmpeg 对 f32le 输入
@@ -112,6 +112,7 @@ export interface ChunkEncoder {
 export function encodeCodecParams(codec: SendspinCodec): { format: string; codecName: string } {
   if (codec === "opus") return { format: "ogg", codecName: "libopus" };
   if (codec === "flac") return { format: "flac", codecName: "flac" };
+  if (codec === "pcm24") return { format: "s24le", codecName: "pcm_s24le" };
   return { format: "s16le", codecName: "pcm_s16le" };
 }
 
@@ -944,7 +945,10 @@ function loadFlacModule(): LibFlacModule {
 /** 按 codec 创建 chunk 编码器:opus / flac → 进程内, pcm → 内联。 */
 export function createChunkEncoder(codec: SendspinCodec, bitrateKbps = 320): ChunkEncoder {
   if (codec === "opus") return new OpusEncoder(bitrateKbps);
-  if (codec === "pcm") return new PcmEncoder();
+  // pcm = 直连成员/默认桥 ring(s16le);pcm24 = hires 桥专用 ring(s24le)。
+  // 显式指定载体,避免 env 默认值(bridgePcmFormat)影响按设备分流。
+  if (codec === "pcm") return new PcmEncoder("s16le");
+  if (codec === "pcm24") return new PcmEncoder("s24le");
   // 生产路径:注入模块级重载(堆楔死自愈的最后手段);单测直接 new 不注入。
   return new LibFlacEncoder(undefined, defaultFlacModuleReloader);
 }

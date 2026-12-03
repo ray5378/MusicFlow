@@ -10,7 +10,7 @@
 //    短期 token 化地址,主进程已经持有,镜像一份只为 peerStatus.trackUri 用。
 import type { HostToChild, ChildToHost, StateEnvelope } from "../rendererHost/ipcProtocol.js";
 import type { AirplaySessionMirrorRow } from "./sessionRuntime.js";
-import type { BridgeProtocol } from "./rates.js";
+import type { BridgePcmFormat, BridgeProtocol } from "./rates.js";
 import type { BridgeMetadataPayload } from "./metadata.js";
 import type { AirPlayEncryptionMode } from "./encryptionMode.js";
 
@@ -126,6 +126,9 @@ export interface BridgePrepareArgs {
   /** P2 D03:RAOP 加密模式(用户按设备设置;auto = 按 TXT `et` 判定)。
    *  主进程从 settings 解析后下发,子进程只消费。 */
   encryption?: AirPlayEncryptionMode;
+  /** C04 后续:桥 PCM 输入载体(s16le/s24le)。主进程按设备 hires 偏好解析后下发;
+   *  子进程据此解释 AUDIO 帧字节宽(缺省 = `bridgePcmFormat()`/env)。 */
+  pcmFormat?: BridgePcmFormat;
 }
 
 /** bridgeAnnounce 参数(P2 F04):在既有桥上叠加公告(duck + 混音),不 flush/不重锚。

@@ -15,7 +15,7 @@ import {
   bridgePcmFormat,
   bridgePcmFrameBytes,
 } from "../../src/services/airplay/rates.js";
-import { PcmEncoder } from "../../src/services/sendspin/encoding.js";
+import { createChunkEncoder, PcmEncoder } from "../../src/services/sendspin/encoding.js";
 import { mixBridgeAnnouncement, type BridgeAnnouncement } from "../../src/services/airplay/announceMix.js";
 
 const sessions: BridgeSession[] = [];
@@ -85,6 +85,20 @@ describe("桥 PCM 载体口径(C04)", () => {
     expect(dv.getInt32(4, true)).toBe(-2147483648);
     expect(dv.getInt32(8, true)).toBe(1073741824); // 0.5 × 2^31
     expect(dv.getInt32(12, true)).toBe(0);
+  });
+
+  it("编码组按 codec 分流:pcm 恒 s16le(不受 env 影响)、pcm24 = s24le", async () => {
+    const old = process.env.MUSICFLOW_AP2_HIRES;
+    try {
+      process.env.MUSICFLOW_AP2_HIRES = "1"; // 旧全局开关不再影响默认 pcm 组
+      const pcm = (await createChunkEncoder("pcm").encode(new Float32Array([1, -1])))[0]!;
+      expect(pcm.data.length).toBe(4); // 2 样本 × 2B
+      const pcm24 = (await createChunkEncoder("pcm24").encode(new Float32Array([1, -1])))[0]!;
+      expect(pcm24.data.length).toBe(8); // 2 样本 × 4B
+    } finally {
+      if (old === undefined) delete process.env.MUSICFLOW_AP2_HIRES;
+      else process.env.MUSICFLOW_AP2_HIRES = old;
+    }
   });
 });
 

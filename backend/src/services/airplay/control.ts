@@ -30,7 +30,8 @@ import { createLogger } from "../../utils/logger.js";
 import { getAirPlayVolumeState, saveAirPlayVolumeState, deleteAirPlayVolumeState, DEFAULT_AIRPLAY_VOLUME } from "./deviceState.js";
 import { defaultVolumeForDevice } from "./volumeDefault.js";
 import { bridgeSocketPath } from "./bridgeChannel.js";
-import type { BridgeProtocol } from "./rates.js";
+import type { BridgePcmFormat, BridgeProtocol } from "./rates.js";
+import { getAirPlayHires } from "./hiresPref.js";
 import { coverArtUrlOf, fetchArtwork, parseWantsMetadata, type BridgeMetadataPayload } from "./metadata.js";
 import { getAirPlayEncryptionMode } from "./encryptionPref.js";
 import { getAirPlayStreamingMode } from "./streamingPref.js";
@@ -363,7 +364,7 @@ export async function bridgePrepareDevice(
     /** P2 F06:当前曲目 Now Playing(主进程解析好后随 bridgePrepare 下发;子进程不碰队列)。 */
     metadata?: BridgeMetadataPayload;
   },
-): Promise<{ listening: true; socketPath: string }> {
+): Promise<{ listening: true; socketPath: string; pcmFormat: BridgePcmFormat }> {
   const dev = getAirPlayDevice(deviceId);
   if (!dev) throw new Error(`AirPlay 设备不存在: ${deviceId}`);
   // [P1-02] 纯 AP2 设备没有 RAOP 兜底,而本仓未实现 buffered/PTP:建桥前明确失败。
@@ -417,6 +418,9 @@ export async function bridgePrepareDevice(
   // 成功后登记,接收端遥控按键才能路由回本设备(组内设备最终落到组播放器)。
   const activeRemote = activeRemoteForDevice(deviceId);
   const dacpId = getDacpId();
+  // C04 后续:桥 PCM 载体按设备(eligible + 用户开关 ⇒ s24le,否则 s16le)。
+  // 同值随 RPC 下发子进程(编码/输入解释一致),并回传泵侧写入 BridgeSocketSpec。
+  const pcmFormat = bridgePcmFormatForDevice(deviceId, protocol);
   const r = await airplaySupervisor.rpc<{ listening: true; socketPath: string }>("bridgePrepare", {
     deviceId,
     socketPath,
@@ -476,10 +480,12 @@ export async function bridgePrepareDevice(
     metadata: opts?.metadata,
     // P2 D03:按设备的 RAOP 加密偏好(auto|on|off);子进程据此覆盖 et 自动判定。
     encryption: getAirPlayEncryptionMode(deviceId),
+    // C04 后续:桥 PCM 输入载体(s16le/s24le),与回传值/泵侧 ring 同源。
+    pcmFormat,
   });
   registerBridgeOwner(deviceId, token, groupId ?? null);
   registerDacpSession(activeRemote, deviceId);
-  return r;
+  return { ...r, pcmFormat };
 }
 
 /** 主进程编排:运行中改某台 AirPlay 的成员补偿(D6,2026-11-01)。
@@ -1382,6 +1388,30 @@ export function isAp2BridgeProtocol(protocol: BridgeProtocol): boolean {
   return protocol.startsWith("ap2-");
 }
 
+/** [C04 后续] 该设备是否具备 24bit hires 的**全部前置**:
+ *  - AP2 能力(supportsAp2)且非 AP2-only;
+ *  - 已配对(有 HAP 凭据);
+ *  - 当前桥协议选择确为 `ap2-realtime`(用户强制 raop/ap2-compat 时 hires 无意义)。
+ *  纯查表、无副作用、绝不抛异常。 */
+export function isAirPlayHiresEligible(deviceId: string): boolean {
+  try {
+    const dev = getAirPlayDevice(deviceId);
+    if (!dev || dev.supportsAp2 !== true || dev.ap2Only) return false;
+    if (getHapCredentials(deviceId) === null) return false;
+    return selectAirPlayBridgeProtocol(deviceId) === "ap2-realtime";
+  } catch {
+    return false;
+  }
+}
+
+/** [C04 后续] 本次建桥的 PCM 输入载体:**唯一落点**。
+ *  eligible + 用户开关 ⇒ s24le;否则 s16le(默认,逐字节旧行为)。 */
+export function bridgePcmFormatForDevice(deviceId: string, protocol: BridgeProtocol): BridgePcmFormat {
+  return isAp2BridgeProtocol(protocol) && isAirPlayHiresEligible(deviceId) && getAirPlayHires(deviceId)
+    ? "s24le"
+    : "s16le";
+}
+
 /** AP2 realtime 桥载荷(建链所需,子进程无 DB 故在此组装):
  *  controllerId 取 settings 稳定值,credsHex 取已切分的库内凭据(未配对 ⇒ undefined)。
  *  [C-14/O-03] `latencyMin` 取设备落库的 buffer_depth(0 = 不下发 ⇒ 子进程按
@@ -1600,6 +1630,10 @@ export function listAirPlayDevices(): {
   encryption: "auto" | "on" | "off";
   /** [P2 C02/C03] 桥协议偏好:auto = 既有判据;raop/ap2-realtime/ap2-compat = 用户强制。 */
   streamingMode: "auto" | "raop" | "ap2-realtime" | "ap2-compat";
+  /** [C04 后续] 桥 PCM 24bit hires 用户开关(缺省 false;仅 AP2 realtime 生效)。 */
+  hires: boolean;
+  /** [C04 后续] 是否具备 hires 前置(AP2 能力 + 已配对 + 当前协议 = ap2-realtime)。 */
+  hiresSupported: boolean;
 }[] {
   return getAirPlayDevices().map((d) => {
     const ap2Capable = !!d.supportsAp2;
@@ -1628,6 +1662,8 @@ export function listAirPlayDevices(): {
       ap2LatencyMs,
       encryption: getAirPlayEncryptionMode(d.id),
       streamingMode: getAirPlayStreamingMode(d.id),
+      hires: getAirPlayHires(d.id),
+      hiresSupported: isAirPlayHiresEligible(d.id),
     };
   });
 }

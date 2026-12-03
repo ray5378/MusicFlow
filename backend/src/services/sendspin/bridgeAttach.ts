@@ -13,7 +13,7 @@
 
 import type { SendspinGroup, SendspinBridgeHandle } from "./server.js";
 import { BridgeMember } from "./bridgeMember.js";
-import type { BridgeProtocol } from "../airplay/rates.js";
+import type { BridgePcmFormat, BridgeProtocol } from "../airplay/rates.js";
 import { createLogger } from "../../utils/logger.js";
 
 const log = createLogger("Sendspin");
@@ -24,6 +24,8 @@ export interface BridgeSocketSpec {
   socketPath: string;
   token: string;
   protocol: BridgeProtocol;
+  /** C04 后续:该桥消费的 PCM 载体(缺省 s16le)。变化必须重建句柄,否则字节宽错配。 */
+  pcmFormat?: BridgePcmFormat;
 }
 
 /** 创建 BridgeMember 的工厂(测试注入点;生产 = 真 socket 会合)。 */
@@ -35,6 +37,7 @@ export const defaultBridgeMemberFactory: BridgeMemberFactory = (spec) =>
     socketPath: spec.socketPath,
     token: spec.token,
     protocol: spec.protocol,
+    pcmFormat: spec.pcmFormat,
     log: (...args: unknown[]) =>
       log.info(`[bridge ${spec.deviceId}] ` + args.map((a) => String(a)).join(" ")),
   });
@@ -61,6 +64,7 @@ export function syncGroupBridges(
       prev.token === spec.token &&
       prev.socketPath === spec.socketPath &&
       prev.protocol === spec.protocol &&
+      prev.pcmFormat === spec.pcmFormat &&
       bridges.has(spec.deviceId);
     if (unchanged) {
       nextSpecs.push(spec); // 热复用:句柄与连接原样保留

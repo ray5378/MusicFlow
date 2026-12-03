@@ -51,6 +51,7 @@ vi.mock("../../src/services/airplay/deviceState.js", async (importOriginal) => {
 import { registerAirplay } from "../../src/routes/api/airplay.js";
 import { getAirPlayEncryptionMode } from "../../src/services/airplay/encryptionPref.js";
 import { getAirPlayStreamingMode } from "../../src/services/airplay/streamingPref.js";
+import { getAirPlayHires } from "../../src/services/airplay/hiresPref.js";
 
 const app = new Hono();
 app.use("/rest/api/*", authMiddleware);
@@ -193,6 +194,23 @@ describe("airplay 域:桥协议偏好（P2 C02）", () => {
     expect(getAirPlayStreamingMode("ap2")).toBe("ap2-realtime");
 
     expect((await call("bob", "PUT", "/v1/airplay/devices/ap2/streaming-mode", { mode: "raop" })).status).toBe(403);
+  });
+});
+
+describe("airplay 域:24bit hires 开关（C04 后续）", () => {
+  it("非法 body 400 / 设备不存在 404 / 前提不满足开启 400 / 关闭 200", async () => {
+    expect((await call("alice", "PUT", "/v1/airplay/devices/ap2/hires", { enabled: "yes" })).status).toBe(400);
+    expect((await call("alice", "PUT", "/v1/airplay/devices/nope/hires", { enabled: true })).status).toBe(404);
+    // 真实发现层无该设备 ⇒ isAirPlayHiresEligible=false ⇒ 开启被拒
+    expect((await call("alice", "PUT", "/v1/airplay/devices/ap2/hires", { enabled: true })).status).toBe(400);
+    const off = await call("alice", "PUT", "/v1/airplay/devices/ap2/hires", { enabled: false });
+    expect(off.status).toBe(200);
+    expect(off.body.device).toMatchObject({ id: "ap2", hires: false });
+    expect(getAirPlayHires("ap2")).toBe(false);
+  });
+
+  it("普通用户无 renderer.manage ⇒ 403", async () => {
+    expect((await call("bob", "PUT", "/v1/airplay/devices/ap2/hires", { enabled: false })).status).toBe(403);
   });
 });
 

@@ -11,7 +11,7 @@ import { createDlnaProtocolPlayer, getDevice, getDeviceStatus, isDeviceAvailable
 import { getPlaybackSpeed } from "../player/playbackSpeed.js";
 import { getBridgeLeadMs } from "../airplay/bridgeSession.js";
 import { createAirPlayPlayerForDevice } from "../airplay/protocolPlayer.js";
-import { getAirPlayStatus, isAirPlayDeviceDisabled, isAirplayBridgeEnabled, isBridgeOwned, hasActiveSession, bridgePrepareDevice, bridgeStopDevice, bridgeManualDevice, selectAirPlayBridgeProtocol } from "../airplay/control.js";
+import { getAirPlayStatus, isAirPlayDeviceDisabled, isAirplayBridgeEnabled, isBridgeOwned, hasActiveSession, bridgePrepareDevice, bridgeStopDevice, bridgeManualDevice, selectAirPlayBridgeProtocol, bridgePcmFormatForDevice } from "../airplay/control.js";
 import { bridgeSocketPath } from "../airplay/bridgeChannel.js";
 import { shouldEvictDeadBridgeMember } from "../airplay/bridgeSource.js";
 import { isReceiverTakeoverError } from "../airplay/takeover.js";
@@ -183,7 +183,7 @@ export async function bridgeJoinMember(
     if (createdRoute && route.length === 0) activeBridgeRoutes.delete(groupId);
     throw e;
   }
-  const spec: BridgeSocketSpec = { deviceId, socketPath: bridgeSocketPath(deviceId, token), token, protocol };
+  const spec: BridgeSocketSpec = { deviceId, socketPath: bridgeSocketPath(deviceId, token), token, protocol, pcmFormat: bridgePcmFormatForDevice(deviceId, protocol) };
   route.push(spec);
   const groupName = sendspinGroupName(groupId);
   const r = await import("../sendspin/index.js");
@@ -870,7 +870,7 @@ export function createGroupProtocolPlayer(groupId: string): ProtocolPlayer {
       try {
         await capPromise(attempt(), capMs, `device=${d}`);
         bridgeProbeNegative.delete(d);
-        return { deviceId: d, spec: { deviceId: d, socketPath: bridgeSocketPath(d, token), token, protocol } };
+        return { deviceId: d, spec: { deviceId: d, socketPath: bridgeSocketPath(d, token), token, protocol, pcmFormat: bridgePcmFormatForDevice(d, protocol) } };
       } catch (e) {
         const reason = (e as Error)?.message || String(e);
         const bridgeWaitMs = Date.now() - t0;
@@ -912,7 +912,7 @@ export function createGroupProtocolPlayer(groupId: string): ProtocolPlayer {
           });
           if (recovered) {
             bridgeProbeNegative.delete(d);
-            return { deviceId: d, spec: { deviceId: d, socketPath: bridgeSocketPath(d, token), token, protocol } };
+            return { deviceId: d, spec: { deviceId: d, socketPath: bridgeSocketPath(d, token), token, protocol, pcmFormat: bridgePcmFormatForDevice(d, protocol) } };
           }
         }
         // D7：明确握手失败且重试无效 ⇒ 仅该台本次不播放并留可读原因；不再回落 solo cast。
@@ -963,6 +963,7 @@ export function createGroupProtocolPlayer(groupId: string): ProtocolPlayer {
           socketPath: r.socketPath ?? bridgeSocketPath(e.deviceId, e.token),
           token: e.token,
           protocol: e.protocol,
+          pcmFormat: r.pcmFormat ?? bridgePcmFormatForDevice(e.deviceId, e.protocol),
         };
         let route = activeBridgeRoutes.get(groupId);
         if (!route) { route = []; activeBridgeRoutes.set(groupId, route); }
