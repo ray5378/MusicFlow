@@ -1575,6 +1575,8 @@ export class BridgeSession {
   private livenessNoTimingLoggedGen = "";
   /** 本次起流(aligner 建立)时刻;零心跳重建用它判「起了多久还没一次 timing」。 */
   private streamStartedAtMs = 0;
+  /** [T-07/O-07] 本代次 `clock-ready` 事件是否已上报(2s tick 只报一次,不刷屏)。 */
+  private clockReadyLogged = false;
   /** P1(2026-11-03):看门狗仲裁 —— 静默只触发一次**只读** OPTIONS 探测,探测在飞时防重入。 */
   private livenessProbeInFlight = false;
   private livenessProbeAtMs = 0;
@@ -2646,6 +2648,7 @@ export class BridgeSession {
     this.streamAborted = false;
     this.lastFrontierUs = 0n;
     this.streamStartedAtMs = Date.now();
+    this.clockReadyLogged = false;
     this.emitAnchorReport(plan, latencyFrames);
     // AP2 ⇒ runAp2Output(节拍 = A + i·spf/rate − L_eff,不加 RAOP_SAFETY_MS);
     // 否则落到下面的 RAOP streamBridge(语句一行不动)。
@@ -2691,6 +2694,17 @@ export class BridgeSession {
         ...(rewindFrames > 0 ? { rewindFrames } : {}),
       })
       .then((endedBy) => {
+        // [T-07/O-07] 统一 stream-end 事件(RAOP):eof = producer 且非主动换代中止。
+        log.info(`[airplay-bridge] ${JSON.stringify({
+          ev: "stream-end",
+          dev: this.deviceId,
+          gen: this.generation,
+          proto: "raop",
+          reason: endedBy,
+          eof: endedBy === "producer" && !this.streamAborted,
+          aborted: this.streamAborted,
+          durationMs: this.streamStartedAtMs > 0 ? Date.now() - this.streamStartedAtMs : null,
+        })}`);
         // v4.9.7:只有 `send`(sendChunk 返 false,设备侧真断开)才重连。
         // `producer` = pullChunk 的 closed/streamAborted 分支 ⇒ **曲目播完**或上层主动
         // 停流,交给 onBoundary 换代处置。历史缺陷:此处不区分原因,导致每首歌播完都
@@ -2700,7 +2714,17 @@ export class BridgeSession {
         if (!this.closed && this.connected && !this.streamAborted) this.scheduleRaopReconnect("stream ended");
       })
       .catch((e) => {
-        log.warn(`bridge raop stream ended: device=${this.deviceId} err=${(e as Error)?.message || e}`);
+        // [T-07/O-07] 异常出口也用同一事件名,便于按 `ev:"stream-end"` 一把捞全。
+        log.warn(`[airplay-bridge] ${JSON.stringify({
+          ev: "stream-end",
+          dev: this.deviceId,
+          gen: this.generation,
+          proto: "raop",
+          reason: "error",
+          eof: false,
+          aborted: this.streamAborted,
+          err: (e as Error)?.message || String(e),
+        })}`);
         if (!this.closed && this.connected && !this.streamAborted) this.scheduleRaopReconnect("stream error");
       });
     this.startStatsTick();
@@ -2732,7 +2756,8 @@ export class BridgeSession {
       pull: () => (this.closed || this.streamAborted || stale() ? Promise.resolve(null) : this.pullOutChunk()),
       send: (pcm) => this.ap2Send(pcm),
       // [S8 校准闭环]首块实际发出墙钟 → 会话字段(随 bridgeStats 上报主进程)
-      onFirstSend: (wallUs) => { this.actualSendAtUs = wallUs; },
+      // [T-07/O-07] 同时落统一 `started` 事件(含 anchor 偏差)。
+      onFirstSend: (wallUs) => this.noteStarted(wallUs, "ap2"),
       nowUs: () => nowUs(),
       sleepUs: (us) => this.ap2SleepUs(us, token),
       shouldStop: () => this.closed || this.streamAborted || this.ap2LinkLoss !== null || stale(),
@@ -2772,8 +2797,19 @@ export class BridgeSession {
       })}`);
       this.streamAborted = true;
     }
-    log.info(`[airplay-bridge] ap2 stream done: device=${this.deviceId} chunks=${result.chunks} `
-      + `lateSkipped=${result.lateSkipped} stop=${result.stopReason}`);
+    // [T-07/O-07] 统一 stream-end 事件(AP2):eof = 供给自然结束且非链路故障/换代中止。
+    log.info(`[airplay-bridge] ${JSON.stringify({
+      ev: "stream-end",
+      dev: this.deviceId,
+      gen: this.generation,
+      proto: "ap2",
+      reason: result.stopReason,
+      eof: result.stopReason === "eof" && this.ap2LinkLoss === null,
+      aborted: this.streamAborted,
+      chunks: result.chunks,
+      lateSkipped: result.lateSkipped,
+      durationMs: this.streamStartedAtMs > 0 ? Date.now() - this.streamStartedAtMs : null,
+    })}`);
     // [P1-12] 边界重锚(seek/换曲/暂停重锚/resetTimeline)只中止本次输出循环,
     // **不拆会话** —— 下一帧在同一会话里重新锚定;只有链路故障/真终态才回收。
     if (stale()) {
@@ -2945,6 +2981,31 @@ export class BridgeSession {
       //   maybeBeginStream 幂等(aligner!==null 即 return),补调无副作用。
       void this.maybeBeginStream();
     }
+  }
+
+  /** [T-07/O-07] 首包已发出 ⇒ 统一 `started` 事件。
+   *  RAOP 的测量点是 producer 产出 proxy(≤1 个发送节拍误差);AP2 是精确 onFirstSend。
+   *  仍遵守 §3.5:这是**发送面**确认,绝不冒充设备播放确认。 */
+  private noteStarted(wallUs: number, proto: "raop" | "ap2"): void {
+    this.actualSendAtUs = wallUs;
+    const expected = this.anchorUs !== null && this.firstPacketLeadUs !== null
+      ? Number(this.anchorUs) - this.firstPacketLeadUs
+      : null;
+    log.info(`[airplay-bridge] ${JSON.stringify({
+      ev: "started",
+      dev: this.deviceId,
+      gen: this.generation,
+      proto,
+      atUs: wallUs,
+      commandedAnchorUs: this.anchorUs === null ? null : Number(this.anchorUs),
+      firstPacketLeadUs: this.firstPacketLeadUs,
+      startedDriftUs: expected === null ? null : wallUs - expected,
+      firstFrameTsUs: this.firstFrameTsUs === null ? null : Number(this.firstFrameTsUs),
+      latencyFrames: proto === "ap2"
+        ? this.ap2DeclaredLatencyFrames
+        : (this.player?.negotiatedLatencyFrames ?? null),
+      streamAgeMs: this.streamStartedAtMs > 0 ? Date.now() - this.streamStartedAtMs : null,
+    })}`);
   }
 
   /** §3.5 无 ack 诚实语义:只上报 scheduled anchor,绝不假装收到设备播放确认。 */
@@ -3367,6 +3428,24 @@ export class BridgeSession {
       const capReport = timingCapabilityReport(this.deviceId);
       // [P1-04] 跨成员失步数据源:相对本流起播基线的设备时钟漂移(µs)。
       const skewUs = this.memberSkewUs();
+      // [T-07/O-07] clock_ready:每代次报一次。RAOP = 已收到 timing 心跳;
+      // AP2 = timing 通道首个 NTP 应答且未停滞(无 timing 通道视为就绪)。
+      if (!this.clockReadyLogged) {
+        const isAp2 = this.ap2Session !== null;
+        const clockReady = isAp2
+          ? this.ap2Session?.clockReady === true
+          : (this.player?.timingCount ?? 0) > 0;
+        if (clockReady) {
+          this.clockReadyLogged = true;
+          log.info(`[airplay-bridge] ${JSON.stringify({
+            ev: "clock-ready",
+            dev: this.deviceId,
+            gen: this.generation,
+            proto: isAp2 ? "ap2" : "raop",
+            streamAgeMs: this.streamStartedAtMs > 0 ? Date.now() - this.streamStartedAtMs : null,
+          })}`);
+        }
+      }
       bridgeStatsSink?.({
         deviceId: this.deviceId,
         inQueueMs: bridgeInQ,
@@ -3560,7 +3639,8 @@ export class BridgeSession {
     // [S8 校准闭环]RAOP 首块发出 proxy:producer 产出即被节拍循环写入 socket
     // (≤1 个 sendAt 粒度),比真实 socket 写早 ≤1 拍 —— 校准判据 500ms 阈值下
     // 该误差可忽略。AP2 路径走 runAp2OutputLoop 的 onFirstSend(精确)。
-    if (this.actualSendAtUs === null) this.actualSendAtUs = Number(nowUs());
+    // [T-07/O-07] 首次置位时落统一 `started` 事件(之后由 plan 重置)。
+    if (this.actualSendAtUs === null) this.noteStarted(Number(nowUs()), "raop");
     return chunk;
   }
 
@@ -3764,6 +3844,7 @@ export class BridgeSession {
     this.anchorUs = null;
     this.commandedLeadUs = null;
     this.streamAborted = true;
+    this.clockReadyLogged = false;
     this.stats.skippedFrames = 0;
     this.stats.newgenSkipFrames = 0;
     // [P1-12] AP2 暖复用复位:同会话重锚,恰 1 次原地 FLUSH(不拆会话)。
