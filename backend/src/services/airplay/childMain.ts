@@ -273,7 +273,7 @@ export class AirplayChildController extends ChildRpcHost<AirplayChildToParent, A
   // ------------------------- Phase 3:桥会话管理 -------------------------
 
   private async prepareBridge(args: BridgePrepareArgs): Promise<BridgePreparedResult> {
-    const { deviceId, socketPath, token, protocol, host, port, pk, et, anchorShiftUs, ap2, initialVolume, deviceVolume, deviceMuted, sameHostDlnaPeer, groupKey, timingCapability, activeRemote, dacpId } = args;
+    const { deviceId, socketPath, token, protocol, host, port, pk, et, anchorShiftUs, ap2, initialVolume, deviceVolume, deviceMuted, sameHostDlnaPeer, groupKey, timingCapability, activeRemote, dacpId, metadata } = args;
     if (!deviceId || !socketPath || !token) {
       throw new Error("bridgePrepare: deviceId/socketPath/token 必填");
     }
@@ -309,6 +309,8 @@ export class AirplayChildController extends ChildRpcHost<AirplayChildToParent, A
         // [P1-01] DACP 遥控身份(主进程生成/登记;桥只写进 RAOP 头)。
         activeRemote,
         dacpId,
+        // P2 F06:当前曲目 Now Playing(主进程解析后下发;子进程不碰队列/DB)。
+        metadata,
         dry: !host,
       });
     } catch (e) {

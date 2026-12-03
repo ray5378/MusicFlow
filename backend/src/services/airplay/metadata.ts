@@ -29,6 +29,13 @@ export interface AirPlayMetadata {
   durationSec?: number;
 }
 
+/** 桥会话 Now Playing 载荷(主进程解析队列后随 bridgePrepare 下发,子进程不碰 DB)。
+ *  `coverArtUrl` 是主进程按 LAN baseUrl 生成的**绝对**地址,子进程异步取字节后
+ *  走 sendArtwork(与单播 cast 同一条 SET_PARAMETER 封面通道)。 */
+export interface BridgeMetadataPayload extends AirPlayMetadata {
+  coverArtUrl?: string;
+}
+
 export interface WantsMetadata {
   text: boolean;
   artwork: boolean;
@@ -108,6 +115,23 @@ export function formatProgressLine(display: number, pos: number, end: number): s
 export function coverArtUrlOf(baseUrl: string | undefined, coverArt?: string): string | undefined {
   if (!baseUrl || !coverArt) return undefined;
   return `${baseUrl.replace(/\/+$/, "")}/rest/getCoverArt?id=${encodeURIComponent(coverArt)}&size=500`;
+}
+
+/** 队列项 → 桥会话 Now Playing 载荷(纯函数,便于单测)。
+ *  `duration` 与 QueueItem 同口径(内容秒);空字段一律收敛为 undefined,
+ *  全空时返回 undefined(调用方不必发一条空元数据)。 */
+export function bridgeNowPlayingFromItem(
+  item: { title?: string; artist?: string; album?: string; coverArt?: string; duration?: number } | undefined | null,
+  baseUrl?: string,
+): BridgeMetadataPayload | undefined {
+  if (!item) return undefined;
+  const title = item.title?.trim() || undefined;
+  const artist = item.artist?.trim() || undefined;
+  const album = item.album?.trim() || undefined;
+  const durationSec = typeof item.duration === "number" && item.duration > 0 ? item.duration : undefined;
+  const coverArtUrl = coverArtUrlOf(baseUrl, item.coverArt);
+  if (!title && !artist && !album && !durationSec && !coverArtUrl) return undefined;
+  return { title, artist, album, durationSec, coverArtUrl };
 }
 
 function sniffImageMime(data: Buffer): string | null {

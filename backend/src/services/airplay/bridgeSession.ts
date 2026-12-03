@@ -69,6 +69,7 @@ import {
 // 对标 MA playback.py:90 ANCHOR_REBASE_SIGNIFICANT_US(值 500_000,语义=锚点移动
 // 超 500ms 才算显著偏移)—— 广播游标跳转与 pacing rebase 共用同一「显著」阈值。
 import { CURSOR_JUMP_BEHIND_US } from "../sendspin/contentDemand.js";
+import { fetchArtwork, type BridgeMetadataPayload } from "./metadata.js";
 import { PolyphaseResampler, floatToPcmS16, pcmS16ToFloat } from "./resampler.js";
 import { audibleAtUs, computeBridgeAnchors, driftCorrection, groupDelayUs, type BridgeAnchors } from "./bridgeMath.js";
 import { nowUs } from "../../utils/hostClock.js";
@@ -1416,6 +1417,9 @@ export interface BridgeSessionOpts {
   /** 2026-12-01:主进程从 settings 读回的 timing 能力判定。undefined = 首次连接,
    *  本会话被动判定(零 timing 满 45s ⇒ none,不重建),结果经 bridgeStats 回传落库。 */
   timingCapability?: "capable" | "none";
+  /** P2 F06:当前曲目 Now Playing(主进程从组队列/队列项解析后下发;子进程不碰 DB)。
+   *  暖复用(--warm)时由 applyNowPlaying 刷新;每次新代次 streamBridge 定锚后下发。 */
+  metadata?: BridgeMetadataPayload;
 }
 
 export interface BridgeSessionStats {
@@ -1463,6 +1467,8 @@ export class BridgeSession {
   private ap2LinkLoss: string | null = null;
   /** 因 sendAt 过久被丢弃的 AP2 块数(诊断口径,与 RAOP 的 latePackets 并列)。 */
   private ap2LateSkips = 0;
+  /** AP2 出口没有元数据通道:只记一次 debug,避免每曲刷日志。 */
+  private ap2MetadataSkippedLogged = false;
   private server: BridgeServer | null = null;
   private closed = false;
   private readonly waitDataMs: number;
@@ -1700,6 +1706,44 @@ export class BridgeSession {
     return this.opts.protocol.startsWith("ap2-");
   }
 
+  /** 主进程暖复用/播中加入时刷新 Now Playing。会话已锚定(同曲仍在推流)⇒ 立即下发;
+   *  否则等下一帧 streamBridge 写定 baseTs 后由 pushNowPlaying 发(避免 rtptime=0)。 */
+  applyNowPlaying(meta?: BridgeMetadataPayload): void {
+    this.opts.metadata = meta;
+    if (this.aligner !== null) this.pushNowPlaying();
+  }
+
+  /** 下发当前曲目 Now Playing(文本 + 时长 + 异步封面)。
+   *  ⚠️ 必须在 streamBridge 之后调用:那里才把 baseTs/startTs 写定,sendMetadata 的
+   *  RTP-Info 才有正确的曲目起点;RECORD 后立刻发会带 rtptime=0。
+   *  AP2 出口(ap2-*)没有元数据通道:跳过并只记一次 debug。 */
+  private pushNowPlaying(): void {
+    if (this.isAp2) {
+      if (!this.ap2MetadataSkippedLogged) {
+        this.ap2MetadataSkippedLogged = true;
+        log.debug(`[airplay-bridge] AP2 会话无 Now Playing 元数据通道 device=${this.deviceId}(跳过)`);
+      }
+      return;
+    }
+    const meta = this.opts.metadata;
+    const player = this.player;
+    if (!meta || !player) return;
+    if (!meta.title && !meta.artist && !meta.album && !meta.durationSec) return;
+    try {
+      player.sendMetadata(
+        { title: meta.title, artist: meta.artist, album: meta.album, durationSec: meta.durationSec },
+        { wantProgress: true },
+      );
+    } catch (e) {
+      log.warn(`push now playing failed device=${this.deviceId}: ${(e as Error)?.message || e}`);
+      return;
+    }
+    if (!meta.coverArtUrl) return;
+    // 封面异步取(失败静默);会话换代/关闭后不再往旧 player 发。
+    void fetchArtwork(meta.coverArtUrl).then((art) => {
+      if (art && this.player === player && !this.closed) player.sendArtwork(art.data, art.mime);
+    });
+  }
   /** AP2 建链:pair-verify(库内凭据)→ SETUP/RECORD → UDP 出口。
    *  与 RAOP 路径完全并列:失败 ⇒ 关 listener 并抛(错误带 stage,主进程据此回落 solo cast)。
    *  ⚠️ 出声节拍**不在这里** —— 由 runAp2Output 用唯一那次锚点驱动。 */
@@ -2727,6 +2771,9 @@ export class BridgeSession {
         })}`);
         if (!this.closed && this.connected && !this.streamAborted) this.scheduleRaopReconnect("stream error");
       });
+    // P2 F06:streamBridge 已同步写定 baseTs/startTs ⇒ 此刻发 Now Playing 的
+    // RTP-Info 才指向本代次曲目起点(每首歌/每次重锚都会走到这里)。
+    this.pushNowPlaying();
     this.startStatsTick();
   }
 
@@ -4329,6 +4376,8 @@ export class BridgeSessionManager {
       // D6(2026-11-01):暖复用必须把**可变标定**刷进现有会话 —— 否则 `PUT /groups/:id/delays`
       // 的重建请求会在这里静默丢弃新值(240 实测:两次 PUT 后 anchor 仍是旧 shift)。
       prev.applyAnchorShift(opts.anchorShiftUs ?? 0);
+      // P2 F06:暖复用会话按新曲目刷新 Now Playing(会话对象跨曲复用,opts 是唯一入口)。
+      prev.applyNowPlaying(opts.metadata);
       // D8(2026-11-01):旧会话内容轴已被本地跳段污染(skippedFrames>0)⇒ 暖复用必须重锚。
       // 否则 `bridgeSkipFrames` 平移过的 startTs 会跟着会话带进新代次 —— 240 实测该偏移
       // 跨换歌粘住(2.95s 分裂),且 tick 一直报旧 anchorUs。

@@ -33,6 +33,7 @@ import {
   stopAirPlay,
 } from "./control.js";
 import type { BridgeSocketSpec } from "../sendspin/bridgeAttach.js";
+import { bridgeNowPlayingFromItem } from "./metadata.js";
 import { toDecisecond } from "../../utils/progressPrecision.js";
 
 export function createAirPlayProtocolPlayer(deviceId: string): ProtocolPlayer {
@@ -155,6 +156,8 @@ export function createAirPlayBridgePlayer(deviceId: string): ProtocolPlayer {
       await bridgePrepareDevice(deviceId, token, protocol, null, {
         initialVolume: status.volume,
         settleDlna: !warm,
+        // P2 F06:单机桥同样下发当前曲目 Now Playing(与组播桥同一条 RAOP 通道)。
+        metadata: bridgeNowPlayingFromItem(item, baseUrl),
       });
       const spec: BridgeSocketSpec = {
         deviceId,

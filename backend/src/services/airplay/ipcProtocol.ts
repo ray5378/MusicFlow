@@ -11,6 +11,7 @@
 import type { HostToChild, ChildToHost, StateEnvelope } from "../rendererHost/ipcProtocol.js";
 import type { AirplaySessionMirrorRow } from "./sessionRuntime.js";
 import type { BridgeProtocol } from "./rates.js";
+import type { BridgeMetadataPayload } from "./metadata.js";
 
 // 业务侧常用的载荷类型从一处透出(type-only,运行时无 import)。
 export type { AirplayCastArgs, AirplaySessionMirrorRow, AirplayRuntimeHooks, AirplaySessionEndInfo } from "./sessionRuntime.js";
@@ -117,6 +118,10 @@ export interface BridgePrepareArgs {
    *  由主进程生成/登记,子进程只透传(不碰 settings/DB)。 */
   activeRemote?: string;
   dacpId?: string;
+  /** P2 F06:当前曲目 Now Playing(文本/时长/封面绝对 URL)。主进程从组队列解析
+   *  后下发 —— 子进程不碰 DB/队列。桥会话在 RAOP RECORD 后、每次新代次起流时下发;
+   *  AP2 出口没有元数据通道,忽略。 */
+  metadata?: BridgeMetadataPayload;
 }
 
 /** bridgePrepare 返回。Phase 3:桥会话已对设备完成 RTSP 握手(或 dry 模式仅 listener);

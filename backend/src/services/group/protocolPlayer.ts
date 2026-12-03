@@ -7,7 +7,7 @@
 //   - pollState → leader 派生(leader 可能是 sendspin/airplay 成员)
 //   - 成员离线自动跳过;成员增删实时读取 GroupManager,无需重新注册
 import { getGroupManager, splitMemberId } from "./index.js";
-import { createDlnaProtocolPlayer, getDevice, getDeviceStatus, isDeviceAvailable } from "../dlna/control.js";
+import { createDlnaProtocolPlayer, getDevice, getDeviceStatus, isDeviceAvailable, getEffectiveBaseUrl } from "../dlna/control.js";
 import { getPlaybackSpeed } from "../player/playbackSpeed.js";
 import { getBridgeLeadMs } from "../airplay/bridgeSession.js";
 import { createAirPlayPlayerForDevice } from "../airplay/protocolPlayer.js";
@@ -19,6 +19,7 @@ import { raopProbeDevice, retryBridgePrepareWithProbe, isBridgeHandshakeDeviceEr
 import { getAirPlayDevice, rescanAirPlayDevices } from "../airplay/discovery.js";
 import { airplayLinkAvailability } from "../airplay/bridgeHealth.js";
 import type { BridgeSocketSpec } from "../sendspin/bridgeAttach.js";
+import { bridgeNowPlayingFromItem, type BridgeMetadataPayload } from "../airplay/metadata.js";
 import { getSendspinFront, sendspinGroupBridgeSync } from "../sendspin/index.js";
 import { sendspinGroupName } from "../sendspin/playerCore.js";
 import { PlaybackState, type PlayerState, type ProtocolPlayer, type QueueItem } from "../player/types.js";
@@ -58,6 +59,28 @@ export function noteGroupSourcePending(groupId: string, pending: boolean): void 
 
 export function isGroupSourcePending(groupId: string): boolean {
   return groupSourcePending.has(groupId);
+}
+
+/** 组当前曲目的桥 Now Playing(文本/时长/封面绝对 URL),供 bridgePrepare 下发。
+ *  playMedia 起播直接传 `item`(此时快照的 currentIndex 可能被 DisplayHold 按在
+ *  旧曲上);播中加入/重建/resume 等无 item 的路径才回落到组队列快照。失败返回
+ *  undefined —— 元数据缺失绝不能阻断建桥。 */
+async function groupBridgeNowPlaying(
+  groupId: string,
+  item?: QueueItem,
+  baseUrl?: string,
+): Promise<BridgeMetadataPayload | undefined> {
+  let it: QueueItem | undefined = item;
+  if (!it) {
+    try {
+      const { getQueueController } = await import("../player/index.js");
+      const snap = getQueueController().snapshot(`group:${groupId}`);
+      if (snap && snap.currentIndex >= 0) it = snap.items[snap.currentIndex];
+    } catch {
+      return undefined;
+    }
+  }
+  return bridgeNowPlayingFromItem(it, baseUrl ?? getEffectiveBaseUrl());
 }
 
 /** 生成新的桥会话 token(§5.5 owner token;与 playMedia 路径同一格式)。 */
@@ -151,6 +174,8 @@ export async function bridgeJoinMember(
     // 任何一次重连(看门狗/子进程重启)都会把用户调好的音量打回旧值。
     await bridgePrepareDevice(deviceId, token, protocol, groupId, {
       initialVolume: getGroupManager().getVolume(groupId),
+      // P2 F06:播中加入的设备同样要拿到当前曲目 Now Playing。
+      metadata: await groupBridgeNowPlaying(groupId),
     });
   } catch (e) {
     // 新建的空路由必须回收:否则 activeBridgeRoutes.has(gid) 恒真,resume 的
@@ -247,10 +272,14 @@ export async function rebuildBridgeRoutes(onlyGroupId?: string): Promise<number>
   for (const [groupId, route] of activeBridgeRoutes) {
     // 只重建指定组:改「按组延迟补偿」时用,避免顺带把别的组的桥也断一下。
     if (onlyGroupId && groupId !== onlyGroupId) continue;
+    // P2 F06:子进程重启重建发生在曲中 —— 必须把当前曲目元数据一并补回,
+    // 否则设备 Now Playing 停在旧曲/空白。
+    const nowPlaying = await groupBridgeNowPlaying(groupId);
     for (const spec of route) {
       try {
         await bridgePrepareDevice(spec.deviceId, spec.token, spec.protocol, groupId, {
           initialVolume: getGroupManager().getVolume(groupId),
+          metadata: nowPlaying,
         });
         ok++;
       } catch (e) {
@@ -777,7 +806,7 @@ export function createGroupProtocolPlayer(groupId: string): ProtocolPlayer {
 
   /** 延迟重试的桥(源就绪后一次):timeout 在源未就绪/主进程计时被拖后时过期,
    *  不能判 D7,也不该拆掉正在用的暖会话 —— 记在这里,等泵起流后重 prepare 一次。 */
-  type DeferredBridge = { deviceId: string; protocol: BridgeSocketSpec["protocol"]; token: string };
+  type DeferredBridge = { deviceId: string; protocol: BridgeSocketSpec["protocol"]; token: string; metadata?: BridgeMetadataPayload };
 
   /** 准备桥路由:逐设备生成 token → bridgePrepare(§4.1 顺序 ①)。
    *  单设备失败(MAJ-07)→ 记入 fallback,该设备本流回落 solo cast;
@@ -799,6 +828,8 @@ export function createGroupProtocolPlayer(groupId: string): ProtocolPlayer {
     reuse?: BridgeSocketSpec[],
     /** 本次取源开始时刻(ms):日志用 sourceWaitMs,并区分"源未就绪"与"源就绪后失败"。 */
     sourceT0 = Date.now(),
+    /** P2 F06:当前曲目 Now Playing(playMedia 传 item;其余调用点回落队列快照)。 */
+    nowPlaying?: BridgeMetadataPayload,
   ): Promise<{ sockets: BridgeSocketSpec[]; failed: string[]; deferred: DeferredBridge[] } | null> {
     if (!isAirplayBridgeEnabled() || apOnline.length === 0) return null;
     // v4.9.3(§音量语义):桥会话初始音量 = player_groups 落库值(用户裁定:流转/起播
@@ -832,7 +863,7 @@ export function createGroupProtocolPlayer(groupId: string): ProtocolPlayer {
         bridgeSocketPath(d, token);
         // v4.9.4:settle 只在冷建(新 token)时做;warm 复用(同 token 哑会话)不等待 ——
         // 快路径,DLNA 早已让位(本组上一首即在播)。
-        return bridgePrepareDevice(d, token, protocol, groupId, { initialVolume: groupInitialVolume, settleDlna: !prevSpec });
+        return bridgePrepareDevice(d, token, protocol, groupId, { initialVolume: groupInitialVolume, settleDlna: !prevSpec, metadata: nowPlaying });
       };
       const capMs = prevSpec ? BRIDGE_PREPARE_WARM_CAP_MS : BRIDGE_PREPARE_COLD_CAP_MS;
       const t0 = Date.now();
@@ -856,7 +887,7 @@ export function createGroupProtocolPlayer(groupId: string): ProtocolPlayer {
             + ` sourceReady=${sourceReady} warm=${!!prevSpec} → 源就绪后重 prepare`);
           // 暖复用超时:旧会话仍在监听(没 stop 就不会断),**继续沿用旧规格**起播,
           // 同时登记一次源就绪后的重确认。丢掉 spec 会让本曲整段没有桥(240 事故)。
-          return { deviceId: d, spec: prevSpec, deferred: { deviceId: d, protocol, token } };
+          return { deviceId: d, spec: prevSpec, deferred: { deviceId: d, protocol, token, metadata: nowPlaying } };
         }
         // [P1-07] 被其他发送者接管(403/470/receiver_closed)⇒ 立即让位:
         // 不探测、不重试、不抢回(MA _yield_to_other_sender);本曲该设备不播放,下曲再试。
@@ -921,6 +952,8 @@ export function createGroupProtocolPlayer(groupId: string): ProtocolPlayer {
             initialVolume: getGroupManager().getVolume(groupId),
             // 源已在出流:绝不再对同 host DLNA 做 settle(stop),那会打断本曲。
             settleDlna: false,
+            // P2 F06:沿用在初次 prepare 时解析好的元数据;缺失再回查一次队列。
+            metadata: e.metadata ?? await groupBridgeNowPlaying(groupId),
           }),
           BRIDGE_PREPARE_COLD_CAP_MS,
           `retry-after-source device=${e.deviceId}`,
@@ -973,7 +1006,7 @@ export function createGroupProtocolPlayer(groupId: string): ProtocolPlayer {
     const apOnline = await getOnlineAirplayIdsTolerant(groupId);
     if (apOnline.length === 0) return false;
     const t0 = Date.now();
-    const prepared = await prepareBridgeRoute(apOnline);
+    const prepared = await prepareBridgeRoute(apOnline, undefined, t0, await groupBridgeNowPlaying(groupId));
     if (!prepared) {
       log.warn(`[group][bridge] ${groupId}: resume 补建桥路由失败(全部设备 prepare 失败)→ AirPlay 成员本曲静默`);
       return false;
@@ -1054,7 +1087,14 @@ export function createGroupProtocolPlayer(groupId: string): ProtocolPlayer {
       // 组也强制走桥(组内对齐;spin 成员有无不再作为路由条件,prepare 失败仍按 MAJ-07
       // 逐设备回落 solo cast);
       // 否则(无 AP 成员 / 桥禁用)"legacy-cast"(flag=0 时与旧行为逐字节同路径)。
-      const bridgeRoute = apOnline.length > 0 ? await prepareBridgeRoute(apOnline, reuseSpecs, sourceT0) : null;
+      // P2 F06:用**本次 item** 解析元数据(队列快照的 currentIndex 在换曲窗口可能
+      // 仍被 DisplayHold 按在旧曲上),随 bridgePrepare 下发到各设备桥会话。
+      const bridgeNowPlaying = apOnline.length > 0
+        ? await groupBridgeNowPlaying(groupId, item, baseUrl)
+        : undefined;
+      const bridgeRoute = apOnline.length > 0
+        ? await prepareBridgeRoute(apOnline, reuseSpecs, sourceT0, bridgeNowPlaying)
+        : null;
       // 全失败(整组退回 legacy)→ 旧会话必须回收,否则 owner=bridge 悬挂(D1 同款)。
       if (!bridgeRoute && prevRoute) await teardownBridgeRoute();
       // D6/P1:用户手动 next/prev ⇒ 给**复用中的**桥路由打 sticky「手动」标记;

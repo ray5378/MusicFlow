@@ -30,7 +30,7 @@ import { createLogger } from "../../utils/logger.js";
 import { getAirPlayVolumeState, saveAirPlayVolumeState, deleteAirPlayVolumeState, DEFAULT_AIRPLAY_VOLUME } from "./deviceState.js";
 import { bridgeSocketPath } from "./bridgeChannel.js";
 import type { BridgeProtocol } from "./rates.js";
-import { coverArtUrlOf, fetchArtwork, parseWantsMetadata } from "./metadata.js";
+import { coverArtUrlOf, fetchArtwork, parseWantsMetadata, type BridgeMetadataPayload } from "./metadata.js";
 import {
   activeRemoteForDevice,
   getDacpId,
@@ -349,6 +349,8 @@ export async function bridgePrepareDevice(
     /** v4.9.4:是否在冷建 RAOP 会话前对同 host DLNA 做 settle(冻结队列 → SOAP Stop
      *  →等 STOPPED+宽限)。缺省 = settle(冷建语义);warm 复用由编排侧显式传 false。 */
     settleDlna?: boolean;
+    /** P2 F06:当前曲目 Now Playing(主进程解析好后随 bridgePrepare 下发;子进程不碰队列)。 */
+    metadata?: BridgeMetadataPayload;
   },
 ): Promise<{ listening: true; socketPath: string }> {
   const dev = getAirPlayDevice(deviceId);
@@ -458,6 +460,9 @@ export async function bridgePrepareDevice(
     // RAOP 载荷逐字节不变(未配对导致 undefined 时桥侧按「AP2 载荷缺失」快速失败,
     // 主进程按 MAJ-07 回落该设备本流 solo cast,不会静默无声)。
     ap2: isAp2BridgeProtocol(protocol) ? buildAp2BridgePayload(deviceId) : undefined,
+    // P2 F06:当前曲目元数据(文本/时长/封面绝对 URL);桥侧在每次新代次起流时
+    // SET_PARAMETER 下发。undefined = 无队列信息,桥侧不发(保持旧行为)。
+    metadata: opts?.metadata,
   });
   registerBridgeOwner(deviceId, token, groupId ?? null);
   registerDacpSession(activeRemote, deviceId);
