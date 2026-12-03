@@ -32,7 +32,7 @@
 //   ⑭ 桥 socket 路径必须是 mfab/<短 hash>(deviceId/token 只进 hash,不进文件名);
 //   ⑮ 锚点一次性:aligner 非空必须早退(改群组延迟只能重建桥,热改=整组飘音);
 //   ⑯ 群延迟补偿只有一个落点(firstFrameTsUs + anchorShiftUs),不得两头各加一次;
-//   ⑰ RAOP 重连退避必须双层封顶(指数项 + 抖动项,否则重连风暴/永不重连);
+//   ⑰ RAOP 重连退避走 MA 阶梯 5/15/30/60/120s(自定义指数分支与抖动项仍须封顶);
 //   ⑱ 重连必须先 TEARDOWN 旧会话再 ANNOUNCE(只 forceClose ⇒ 设备接收端留在死会话上:
 //      新 RECORD 返回 200 却不收包、不发 timing、不出声,只能靠 TEARDOWN 重置);
 //   ⑲ 进程退出(SIGTERM/SIGINT)必须先把 AirPlay 会话 TEARDOWN 掉(热补丁/重启是上述
@@ -258,7 +258,9 @@ console.log("===== ③ 常量唯一源 + 取值钉死(禁止散落硬编码) ===
   uniq("= 160");
   uniq("4_500_000");
   uniq("2_500_000");
-  uniq("BRIDGE_MIN_BUFFER_US = 1_000_000;");
+  // [D15] 旧的死常量 BRIDGE_MIN_BUFFER_US 已删(契约由 FLOOR 2.5s + 3s 水位伺服承担);
+  // [B19] 唯一源改为设备领先上限 8s(MA MAX_DEVICE_BUFFER_SECONDS)。
+  uniq("BRIDGE_DEVICE_LEAD_CAP_US = 8_000_000;");
   uniq("384 * 1024");
   uniq("1536 * 1024");
   uniq("0.3627");
@@ -711,23 +713,24 @@ console.log("===== ⑯ 群延迟补偿只有一个落点(mapAnchorUs;组时间�
 // ---------------------------------------------------------------------------
 // ⑰ RAOP 重连退避必须双层封顶
 // ---------------------------------------------------------------------------
-// 2026-10-26 补:退避公式少一层 clamp 都不会报错 —— 指数项不封顶 = 设备离线久了重连间隔
-// 指数爆炸(等于永不重连,用户看到的是"设备回来也不自动恢复");抖动项不封顶 = 实际间隔
-// 超上限 ±20%(2026-10-23 桥队列被打满 → 重连风暴的直接成因之一)。
-console.log("===== ⑰ RAOP 重连退避必须双层封顶(指数项与抖动项都 clamp) =====");
+// 2026-12-03 改判(C-10 对齐 MA):默认走 `RECONNECT_DELAYS = [5,15,30,60,120]s` 阶梯,
+// 仍然在最终结果上做抖动封顶(不封顶 = 实际间隔超上限 ±20%);自定义 base/max 的指数
+// 分支也必须 clamp(不封顶 = 设备离线久了指数爆炸,用户看到"设备回来也不自动恢复")。
+console.log("===== ⑰ RAOP 重连退避 = MA 阶梯 5/15/30/60/120s + 抖动封顶 =====");
 {
   const bsSrc = code(`${SRC}/services/airplay/bridgeSource.ts`);
   check(
-    "退避 = min(maxMs, base·2^(n-1)) 再 min(maxMs, exp·jitter)(两层都封顶)",
-    /Math\.min\(\s*maxMs\s*,\s*baseMs\s*\*\s*2\s*\*\*\s*\(\s*n\s*-\s*1\s*\)\s*\)/.test(bsSrc) &&
-      /Math\.min\(\s*maxMs\s*,\s*exp\s*\*\s*jitter\s*\)/.test(bsSrc),
-    "退避封顶缺失:base·2^(n-1) 无上限 ⇒ 重连间隔指数爆炸(等于永不重连)",
+    "退避 = MA 阶梯 [5,15,30,60,120]s;指数分支 clamp;最终 min(maxMs, step·jitter)",
+    /BRIDGE_BACKOFF_STEPS_MS\s*=\s*\[\s*5_000\s*,\s*15_000\s*,\s*30_000\s*,\s*60_000\s*,\s*120_000\s*\]/.test(bsSrc) &&
+      /Math\.min\(\s*maxMs\s*,\s*baseMs\s*\*\s*2\s*\*\*\s*\(\s*n\s*-\s*1\s*\)\s*\)/.test(bsSrc) &&
+      /Math\.min\(\s*maxMs\s*,\s*step\s*\*\s*jitter\s*\)/.test(bsSrc),
+    "退避阶梯/封顶缺失:应为 MA 5/15/30/60/120s,且兜底 min(maxMs, …)",
   );
   const rates = code(RATES);
   const decl = countInSrc("BRIDGE_BACKOFF_MAX_MS =");
-  const pinned = /export\s+const\s+BRIDGE_BACKOFF_MAX_MS\s*=\s*30_000\s*;/.test(rates);
+  const pinned = /export\s+const\s+BRIDGE_BACKOFF_MAX_MS\s*=\s*120_000\s*;/.test(rates);
   check(
-    "BRIDGE_BACKOFF_MAX_MS = 30_000 且全仓只声明一次",
+    "BRIDGE_BACKOFF_MAX_MS = 120_000 且全仓只声明一次",
     pinned && decl.n === 1,
     `rates.ts 声明=${pinned} 全仓声明 ${decl.n} 处(${decl.where})`,
   );
