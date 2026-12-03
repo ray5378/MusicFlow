@@ -67,6 +67,12 @@ export class RtpRealtimeSender {
     return this.ts;
   }
 
+  /** [P1-12] FLUSH 后重新武装首包 marker：接收端以 M=1 认定新 spurt 起点。
+   *  seq/ts 保持单调（FLUSH 的 RTP-Info 已给出下一包 seq/rtptime），绝不重置。 */
+  rearmMarker(): void {
+    this.firstPacket = true;
+  }
+
   /** 打包一帧并推进 seq/ts（ts 步进 = 帧样本数，调用方传 spf）。 */
   next(alacFrame: Buffer, samplesPerFrame: number): Buffer {
     const header = Buffer.alloc(12);

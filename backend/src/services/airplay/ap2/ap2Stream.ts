@@ -534,6 +534,49 @@ export class Ap2StreamSession {
     });
   }
 
+  /** [P1-12] 原地 FLUSH:通知接收端丢弃已排队音频,**不拆会话/不重 RECORD**。
+   *  与 MA cliairplay 的 `ACTION=FLUSH` 同语义(seek/手动换曲恰 1 次 FLUSH):
+   *  - RTP-Info 指向**下一包**的 seq/rtptime(seq 跨操作严格连续,与 RAOP flush 同口径);
+   *  - FLUSH 后重新武装首包 marker(M=1),接收端据此把后续包当新 spurt 起点;
+   *  - 丢弃未编码残帧与重采样相位,新内容时间线从整帧重新开始;
+   *  - 失败只记 lastError(旁路能力,绝不因 FLUSH 失败拆掉能出声的会话)。 */
+  flush(reason = "seek"): boolean {
+    const client = this.client;
+    const sender = this.sender;
+    if (!client || !sender || this.state !== "open") return false;
+    this.carry = Buffer.alloc(0);
+    if (this.resampler) {
+      this.resampler = new PolyphaseResampler(
+        this.opts.sourceRate,
+        this.info?.agreedRate ?? this.opts.sourceRate,
+        2,
+      );
+    }
+    const seq = sender.sequence;
+    const rtptime = sender.timestamp;
+    sender.rearmMarker();
+    void client.request({
+      method: "FLUSH",
+      url: `rtsp://${this.opts.host}/${this.streamConnId}`,
+      common: {
+        dacpId: this.opts.controllerId,
+        activeRemote: this.opts.controllerId.slice(0, 10),
+        hkp: this.opts.hkp ?? 2,
+      },
+      extraHeaders: { "RTP-Info": `seq=${seq};rtptime=${rtptime}` },
+      timeoutMs: 2000,
+    }).catch((e: Error) => {
+      this.lastError = e.message;
+      // [P1-07] 403/470 ⇒ 设备已归属其他控制端,标记让位(不拆会话,由桥侧收尾)。
+      if (isReceiverTakeoverError(e)) this.takeoverSeen = true;
+      log.warn(`[airplay-ap2] flush failed: dev=${this.opts.controllerId} reason=${reason} seq=${seq} rtptime=${rtptime} err=${e.message}`);
+    });
+    log.info(`[airplay-ap2] flush ${JSON.stringify({
+      ev: "flush", dev: this.opts.controllerId, reason, seq, rtptime,
+    })}`);
+    return true;
+  }
+
   // ---- 控制面保活（/feedback）-------------------------------------------
 
   /** 排下一拍 /feedback（递归 setTimeout，天然不叠拍；unref 不留悬挂定时器）。 */

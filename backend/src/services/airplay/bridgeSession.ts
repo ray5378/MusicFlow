@@ -1211,6 +1211,8 @@ export interface Ap2SessionLike {
   setVolumeDb?(db: number): void;
   /** TEARDOWN + 资源回收(幂等)。 */
   close(): Promise<void>;
+  /** [P1-12] 原地 FLUSH(不拆会话;seek/手动换曲恰 1 次)。假件可省略。 */
+  flush?(reason?: string): boolean | void;
   /** 会话状态(缺省按 open 处理;测试假件可省略)。 */
   readonly currentState?: Ap2StreamState;
   /** 控制面已死(feedback 连续 3 次超时;假件可省略)。 */
@@ -1535,6 +1537,10 @@ export class BridgeSession {
   /** D6/P1:手动操作在泵侧先发 `stop` 再发 `track`(playFrom = stop→play)。
    *  标记必须在 stop 上**传递**给紧随的 track(否则回拨永不落地)。 */
   private carriedManualAt = 0;
+  /** [P1-12] AP2 流中止令牌:边界重锚时自增,旧 runAp2Output 即便 streamAborted 被
+   *  新流复位也不再继续拉块/发送(防一代两循环并发往同一会话写),且它是
+   *  「本次退出由边界接管 ⇒ 保留会话」的**唯一判据**(链路故障不增令牌 ⇒ 照常回收)。 */
+  private ap2AbortToken = 0;
   /** D6/P1:本次手动操作的「恰 1 次 FLUSH」是否已在 stop 边界发过(防 track 边界重复 FLUSH)。 */
   private manualFlushDone = false;
   /** D6/P1:手动 boundary 之后待应用的一次性 ts 回拨量(输出帧数;0=无)。 */
@@ -2093,6 +2099,29 @@ export class BridgeSession {
     );
   }
 
+  /** [P1-12] AP2 恰 1 次原地 FLUSH(不重连;调用点负责去重,同一次操作只落一条)。
+   *  无 flush 能力的测试假件只留日志,不影响边界状态机。 */
+  private ap2Flush(reason: string): void {
+    const session = this.ap2Session;
+    if (session === null) return;
+    let ok: boolean | void = undefined;
+    try {
+      ok = session.flush?.(reason);
+    } catch (e: any) {
+      log.warn(`[airplay-bridge] ap2 flush failed: device=${this.deviceId} reason=${reason} err=${e?.message || e}`);
+    }
+    log.info(`[airplay-bridge] ${JSON.stringify({
+      ev: "ap2-flush", dev: this.deviceId, gen: this.generation, reason, ok: ok === true,
+    })}`);
+  }
+
+  /** [P1-12] 边界重锚 ⇒ 中止旧 AP2 输出循环但**保留会话**(同会话重锚)。
+   *  自增令牌保证旧循环立即退出且绝不 close;新循环由下一帧 maybeBeginStream 起。 */
+  private markAp2ReboundAbort(): void {
+    if (this.ap2Session === null) return;
+    this.ap2AbortToken++;
+  }
+
   private onBoundary(generation: number, reason: string): void {
     if (this.closed) return;
     // 旧代次必须在 1827 行赋值**之前**捕获:后面的 genChanged 判据与 prevGen 日志
@@ -2164,7 +2193,11 @@ export class BridgeSession {
       this.commandedLeadUs = null;
       this.firstPacketLeadUs = null;
       this.streamAborted = true;
+      this.markAp2ReboundAbort();
       this.player?.flush();
+      // [P1-12] AP2:stop 边界的 FLUSH 只在「用户手动 next/prev」时发,且由
+      // manualFlushDone 阻止紧随 track 边界重复发(恰 1 次,MA 口径)。
+      if (pendingManual) this.ap2Flush("manual-stop");
       // 手动标记**传递**给紧随的 track:回拨必须在重启型边界落地(MA 口径:
       // 恰 1 次 FLUSH + 新流 ts 回拨),而 FLUSH 已经在上面这条发过了
       // ⇒ 记 manualFlushDone 防 track 边界重复 FLUSH。
@@ -2214,7 +2247,10 @@ export class BridgeSession {
       this.commandedLeadUs = null;
       this.firstPacketLeadUs = null;
       this.streamAborted = true;
+      this.markAp2ReboundAbort();
       this.player?.flush();
+      // [P1-12] AP2 同会话重锚:换曲恰 1 次原地 FLUSH(不拆会话、不重 RECORD)。
+      this.ap2Flush("track-reanchor");
       return;
     }
     // 以下为「换代重启」:seek / rehost / 用户手动 next-prev(track+manual)。
@@ -2239,7 +2275,13 @@ export class BridgeSession {
     // 热复用 RAOP 会话,推流循环立刻退出,新代次首帧重新起流
     // (player.flush 置 started=false ⇒ 新流首包带 0xE0 marker,接收端重锚)。
     this.streamAborted = true;
-    if (!(manual && this.manualFlushDone)) this.player?.flush();
+    this.markAp2ReboundAbort();
+    // [P1-12] AP2:seek/rehost/手动换曲复用同一会话,恰 1 次原地 FLUSH;
+    // stop 边界已发过(manualFlushDone)时不重复。
+    if (!(manual && this.manualFlushDone)) {
+      this.player?.flush();
+      this.ap2Flush(`boundary-${reason}`);
+    }
     if (manual) {
       // 用户操作:MA 实测「恰 1 次 FLUSH、seq +1、新流 ts 回拨 1.588–1.695s」。
       // stop 边界已发过 FLUSH 时这里不重复发(manualFlushDone)。
@@ -2383,7 +2425,9 @@ export class BridgeSession {
       // §5.4:暂停超 45s ⇒ 锚点不可达 —— 重锚到恢复时刻(新代次语义,旧内容丢弃)。
       log.warn(`[airplay-bridge] resume after ${Math.round(heldUs / 1000)}ms > 45s: re-anchor(锚点不可达,丢弃更早内容)`);
       this.streamAborted = true;
+      this.markAp2ReboundAbort();
       this.player?.flush();
+      this.ap2Flush("resume-reanchor");
       this.aligner = null;
       this.anchors = null;
       this.anchorUs = null;
@@ -2671,15 +2715,19 @@ export class BridgeSession {
     const session = this.ap2Session;
     if (!session) return;
     const rate = this.outRate;
+    // [P1-12] 本循环的代次令牌。令牌不匹配 ⇒ 已有更新的边界接管,
+    // 旧循环一律不再 close(新循环负责最终回收);链路故障不增令牌 ⇒ 照常回收。
+    const token = this.ap2AbortToken;
+    const stale = (): boolean => token !== this.ap2AbortToken;
     const result = await runAp2OutputLoop({
       // 中止后立即返回 null(不等 waitDataMs),让循环在下一个块边界就退出。
-      pull: () => (this.closed || this.streamAborted ? Promise.resolve(null) : this.pullOutChunk()),
+      pull: () => (this.closed || this.streamAborted || stale() ? Promise.resolve(null) : this.pullOutChunk()),
       send: (pcm) => this.ap2Send(pcm),
       // [S8 校准闭环]首块实际发出墙钟 → 会话字段(随 bridgeStats 上报主进程)
       onFirstSend: (wallUs) => { this.actualSendAtUs = wallUs; },
       nowUs: () => nowUs(),
-      sleepUs: (us) => this.ap2SleepUs(us),
-      shouldStop: () => this.closed || this.streamAborted || this.ap2LinkLoss !== null,
+      sleepUs: (us) => this.ap2SleepUs(us, token),
+      shouldStop: () => this.closed || this.streamAborted || this.ap2LinkLoss !== null || stale(),
       isPaused: () => this.pausedState,
       // AP2 无 RTP 映射 ⇒ 节拍即出声时刻:用出声锚点(含成员补偿;旧模式与
       // plan.anchorUs 逐字节相同 —— 那时补偿就在 anchorUs 里)。
@@ -2718,6 +2766,15 @@ export class BridgeSession {
     }
     log.info(`[airplay-bridge] ap2 stream done: device=${this.deviceId} chunks=${result.chunks} `
       + `lateSkipped=${result.lateSkipped} stop=${result.stopReason}`);
+    // [P1-12] 边界重锚(seek/换曲/暂停重锚/resetTimeline)只中止本次输出循环,
+    // **不拆会话** —— 下一帧在同一会话里重新锚定;只有链路故障/真终态才回收。
+    if (stale()) {
+      log.info(`[airplay-bridge] ${JSON.stringify({
+        ev: "ap2-session-reuse", dev: this.deviceId, gen: this.generation,
+        stop: result.stopReason,
+      })}`);
+      return;
+    }
     // 会话侧资源回收(幂等;TEARDOWN best-effort)。不在此处改协议/重建会话。
     try { await session.close(); } catch { /* 清理失败不掩盖中止原因 */ }
   }
@@ -2738,9 +2795,9 @@ export class BridgeSession {
 
   /** AP2 可中止等待(µs):按 AP2_WAIT_SLICE_MS 切片轮询中止标志 ——
    *  每个定时器都短且必然 resolve(不留悬挂句柄),中止最迟一个切片即返回。 */
-  private async ap2SleepUs(us: number): Promise<void> {
+  private async ap2SleepUs(us: number, token: number = this.ap2AbortToken): Promise<void> {
     const until = nowUs() + BigInt(Math.max(0, Math.round(us)));
-    while (!this.closed && !this.streamAborted && this.ap2LinkLoss === null && nowUs() < until) {
+    while (!this.closed && !this.streamAborted && this.ap2LinkLoss === null && token === this.ap2AbortToken && nowUs() < until) {
       const remainMs = Number(until - nowUs()) / 1000;
       const slice = Math.min(AP2_WAIT_SLICE_MS, Math.max(1, Math.ceil(remainMs)));
       await new Promise((r) => setTimeout(r, slice));
@@ -3699,6 +3756,9 @@ export class BridgeSession {
     this.streamAborted = true;
     this.stats.skippedFrames = 0;
     this.stats.newgenSkipFrames = 0;
+    // [P1-12] AP2 暖复用复位:同会话重锚,恰 1 次原地 FLUSH(不拆会话)。
+    this.markAp2ReboundAbort();
+    this.ap2Flush(`timeline-reset:${reason}`);
     // ⛔ **绝不要在这里重置 `lastResampledGen`**（2026-11-19 二次否决，4.14.15 撤回）。
     //   重置它会让复位后首帧走 `newgen-skip`（跳掉 ~2.15s 内容而不补静音），单次听感
     //   确实更好；但**每次换代都把内容轴前移 2.15s**，跑一夜后 240 实测：
