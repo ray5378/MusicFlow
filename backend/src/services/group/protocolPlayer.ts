@@ -279,12 +279,81 @@ export async function degradeBridgeMember(deviceId: string, token: string, reaso
   // 下一首起播重新走桥（prepare 成功即自动恢复）。
   bridgeUnavailable.set(deviceId, { at: Date.now(), reason: `bridge-degraded: ${reason}` });
   log.warn(`[group][bridge] ${groupId}: 链路断 → 摘桥 device=${deviceId} reason=${reason}(D7:本曲不播放,下曲重新建桥)`);
+  // [P1-08] 瞬断不再整曲静默:5s/30s 两拍重入(复用上线补桥路径);
+  // 被接管(让位)不重入 —— 绝不抢回其他发送者的设备。
+  cancelBridgeReentry(deviceId);
+  if (shouldScheduleBridgeReentry(reason)) scheduleBridgeReentry(deviceId, groupId, 0);
+  else log.info(`[group][bridge] ${groupId}: 让位模式不重入 device=${deviceId} reason=${reason}`);
   return true;
 }
 
 /** AP2 降级看门狗周期(ms):远小于 60s 对账周期 —— 链路断是**出声中断**,
  *  等一个对账周期用户听到的就是「突然没了」。 */
 export const BRIDGE_DEGRADE_POLL_MS = 5_000;
+
+/** [P1-08] link-loss 后本曲重入延迟(对齐 MA 的 5s/30s 两拍):两次都失败即本曲放弃,
+ *  下曲 prepare 自动恢复。 */
+export const BRIDGE_REENTRY_DELAYS_MS = [5_000, 30_000] as const;
+
+/** 纯函数:第 attempt(0 起)次重入延迟;越界 ⇒ null(放弃本曲)。 */
+export function nextBridgeReentryDelayMs(attempt: number): number | null {
+  return attempt >= 0 && attempt < BRIDGE_REENTRY_DELAYS_MS.length
+    ? BRIDGE_REENTRY_DELAYS_MS[attempt]!
+    : null;
+}
+
+/** 纯函数:该降级原因是否允许本曲重入。
+ *  被接管(P1-07)`receiver-taken-over:*` 必须让位,绝不重入抢回。 */
+export function shouldScheduleBridgeReentry(reason: string): boolean {
+  return !reason.startsWith("receiver-taken-over");
+}
+
+/** 本曲重入定时器(每设备至多一个;新曲/离线/重入成功/让位都会取消)。 */
+const bridgeReentryTimers = new Map<string, { timer: NodeJS.Timeout; groupId: string; attempt: number }>();
+
+/** 取消某设备已排程的本曲重入(幂等)。 */
+export function cancelBridgeReentry(deviceId: string): void {
+  const t = bridgeReentryTimers.get(deviceId);
+  if (!t) return;
+  clearTimeout(t.timer);
+  bridgeReentryTimers.delete(deviceId);
+}
+
+function scheduleBridgeReentry(deviceId: string, groupId: string, attempt: number): void {
+  cancelBridgeReentry(deviceId);
+  const delay = nextBridgeReentryDelayMs(attempt);
+  if (delay === null) {
+    log.warn(`[group][bridge] ${groupId}: link-loss 重入用尽(${BRIDGE_REENTRY_DELAYS_MS.length} 次)device=${deviceId} → 本曲放弃,下曲重建`);
+    return;
+  }
+  const timer = setTimeout(() => {
+    bridgeReentryTimers.delete(deviceId);
+    void attemptBridgeReentry(deviceId, groupId, attempt);
+  }, delay);
+  timer.unref?.();
+  bridgeReentryTimers.set(deviceId, { timer, groupId, attempt });
+  log.info(`[group][bridge] ${groupId}: link-loss 重入已排程 device=${deviceId} in ${delay}ms (${attempt + 1}/${BRIDGE_REENTRY_DELAYS_MS.length})`);
+}
+
+/** 到点重入:复用 mDNS 上线补桥路径(`notifyAirplayDeviceOnline` 自带
+ *  「组在播/未暂停/成员校验」);补成则清 bridgeUnavailable,否则排下一次。 */
+async function attemptBridgeReentry(deviceId: string, groupId: string, attempt: number): Promise<void> {
+  // 已被新曲 prepare 清标记 / 已被其他路径重新挂回 ⇒ 无事可做。
+  if (bridgeUnavailable.get(deviceId) === undefined) return;
+  if (activeBridgeRoutes.get(groupId)?.some((r) => r.deviceId === deviceId)) return;
+  let n = 0;
+  try {
+    n = await notifyAirplayDeviceOnline(deviceId);
+  } catch (e) {
+    log.warn(`[group][bridge] ${groupId}: link-loss 重入补桥失败 device=${deviceId}: ${(e as Error)?.message || e}`);
+  }
+  if (n > 0) {
+    bridgeUnavailable.delete(deviceId);
+    log.info(`[group][bridge] ${groupId}: link-loss 重入成功 device=${deviceId}(本曲剩余部分恢复出声)`);
+    return;
+  }
+  scheduleBridgeReentry(deviceId, groupId, attempt + 1);
+}
 
 let bridgeDegradeTimer: NodeJS.Timeout | null = null;
 
@@ -310,6 +379,7 @@ export function stopBridgeDegradeWatchdog(): void {
 export async function evictDeadBridgeMember(deviceId: string, reason: string): Promise<boolean> {
   const groupId = groupIdOfBridgeMember(deviceId);
   if (groupId === null) return false;
+  cancelBridgeReentry(deviceId); // [P1-08] 死成员不走 link-loss 重入
   const left = await bridgeLeaveMember(groupId, deviceId).catch((e) => {
     log.warn(`[group][bridge] ${groupId}: 死成员摘桥异常 device=${deviceId}: ${(e as Error)?.message || e}`);
     return false;
@@ -384,6 +454,7 @@ export async function checkBridgeDegradedOnce(): Promise<number> {
 /** 设备离线(mDNS byebye,§5.2):立刻从全部活跃桥路由摘除(不等重连),
  *  逐组 bridgeSync 摘泵句柄 + bridgeStop 清会话/owner;设备重新上线按「加入」处理。 */
 export async function notifyAirplayDeviceOffline(deviceId: string): Promise<number> {
+  cancelBridgeReentry(deviceId); // [P1-08] 离线即撤掉本曲重入;上线后由 mDNS alive 补桥
   let n = 0;
   for (const [groupId, route] of [...activeBridgeRoutes]) {
     if (!route.some((r) => r.deviceId === deviceId)) continue;
@@ -673,6 +744,8 @@ export function createGroupProtocolPlayer(groupId: string): ProtocolPlayer {
     const route = activeBridgeRoutes.get(groupId);
     if (!route) return;
     activeBridgeRoutes.delete(groupId);
+    // [P1-08] 组停止/换曲拆路由 ⇒ 未到点的 link-loss 重入一并取消。
+    for (const r of route) cancelBridgeReentry(r.deviceId);
     await Promise.allSettled(route.map((r) => bridgeStopDevice(r.token, r.deviceId)));
   }
 
