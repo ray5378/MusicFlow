@@ -66,6 +66,8 @@ export class AirplayChildController extends ChildRpcHost<AirplayChildToParent, A
           lateTotal: row.lateTotal,
           // [方案A 2026-11-26] 设备已收未播 —— 泵侧曲末续静音量的必需分量。
           deviceLeadMs: row.deviceLeadMs,
+          // [P1-04] 相对起播基线的设备时钟漂移(µs;主进程跨成员比较失步)。
+          memberSkewUs: row.memberSkewUs,
           // 2026-12-01:timing 能力判定(unknown=首次连接待判定;dirty=刚变化,主进程落库)。
           timingCapability: row.timingCapability,
           timingCapabilityDirty: row.timingCapabilityDirty,

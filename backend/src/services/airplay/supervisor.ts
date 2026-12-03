@@ -22,6 +22,7 @@ import type {
   AirplaySessionEndInfo,
 } from "./ipcProtocol.js";
 import { bridgeAvailability, bridgeHealth } from "./bridgeHealth.js";
+import { noteMemberSkew } from "./memberSkew.js";
 import { TIMING_CAPABILITY_SETTING_PREFIX } from "./ipcProtocol.js";
 import { setSetting } from "../settings.js";
 import { playerIsolationEnabled } from "../playerHost/isolationFlag.js";
@@ -104,6 +105,9 @@ class AirplaySupervisor extends RendererHostSupervisor<
         }
         if (ev.t === "bridgeStats") {
           bridgeHealth.record(ev.deviceId, ev.inQueueMs, ev.backlogMs, ev.deviceLeadMs);
+          // [P1-04] 跨成员失步检测:桥侧上报的是「相对起播基线的设备时钟漂移」,
+          // 主进程按组成员聚合比较(极差 >30ms 持续 4s ⇒ ev:"member-skew" 告警)。
+          noteMemberSkew(ev.deviceId, ev.memberSkewUs ?? null);
           // 2026-12-02:设备可用性(webhook 通知状态机)随水位一并落地主进程。
           if (ev.availability === "ok" || ev.availability === "unavailable") {
             bridgeAvailability.record(ev.deviceId, {

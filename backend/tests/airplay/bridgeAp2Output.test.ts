@@ -413,6 +413,16 @@ describe("BridgeSession · AP2 分支建链", () => {
     await s2.start();
     expect((s2 as any).ap2ClockGatePending).toBe(false);
   });
+
+  it("[P1-04] memberSkewUs = 相对起播基线的设备时钟漂移(AP2 timing offset)", async () => {
+    const fake = mkFakeAp2();
+    (fake as any).clockOffsetMs = 1000;
+    const s = mkSession({ ap2SessionFactory: () => fake });
+    await s.start();
+    expect(s.snapshot().memberSkewUs).toBe(0); // 首个有效采样即基线
+    (fake as any).clockOffsetMs = 1040; // 设备时钟又领先 40ms
+    expect(s.snapshot().memberSkewUs).toBe(-40_000); // ⇒ 该成员出声提前 40ms
+  });
 });
 
 describe("BridgeSession · 双出口分流(同一锚点,只落一次)", () => {

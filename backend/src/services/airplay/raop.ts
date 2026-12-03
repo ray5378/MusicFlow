@@ -19,7 +19,7 @@ import * as net from "net";
 import * as dgram from "dgram";
 import { existsSync } from "node:fs";
 import { publicEncrypt, createPublicKey, randomBytes, constants, createCipheriv } from "crypto";
-import { ntpFromHostUs, nowUs } from "../../utils/hostClock.js";
+import { ntpFromHostUs, ntpToHostUs, nowUs } from "../../utils/hostClock.js";
 import { audibleAtUs, ntpToRtpMod, sendAtUs } from "./bridgeMath.js";
 import {
   BRIDGE_REBASE_LAG_US,
@@ -204,6 +204,22 @@ export function ntpFromDate(d: Date): bigint {
 export function ts2ntp(ts: number, rate: number): bigint {
   const ntp = ((BigInt(ts) << 16n) / BigInt(rate)) << 16n;
   return ntp;
+}
+
+/** 设备 timing 请求里的 ref 时间(设备时钟,host 单调 NTP 域)→ 相对我们的偏移
+ *  (µs,正 = 设备领先)。[P1-04] 跨成员失步检测的数据源。
+ *
+ *  ⚠️ 口径:设备收到我们的 timing 应答后会把时钟对齐到我们下发的 `ntpNow()`
+ *  (host 单调纪元),因此 ref 时间可直接与 `nowUs()` 相减;误差 = 设备发送→我们
+ *  收到的单向网络延迟(同 LAN ≤ 数 ms,远小于 30ms 判定阈值)。
+ *  若设备并未对齐我们的时钟(仍用 1900 纪元的墙钟时间),差值会是数十年量级 ⇒
+ *  返回 null(不参与跨成员比较,避免把「域不同」误报成失步)。 */
+export function raopDeviceClockOffsetUs(devNtp: bigint, ourUs: bigint): number | null {
+  if (devNtp <= 0n || ourUs <= 0n) return null;
+  const diff = ntpToHostUs(devNtp) - ourUs;
+  const LIMIT = 86_400_000_000n; // 24h:超出即视为无效/不同时钟域
+  if (diff > LIMIT || diff < -LIMIT) return null;
+  return Number(diff);
 }
 
 export function ntp2ts(ntp: bigint, rate: number): number {
@@ -709,6 +725,19 @@ export class RaopPlayer {
    *  即设备时钟相对我们的速率比 ⇒ ppm。RAOP 拿不到 t4 所以算不出 NTP offset，
    *  但**速率偏差**足以解释「两台越播越不同步」。窗口 ≥30s 才输出（短窗口噪声大）。 */
   private timingRateBase: { dev: bigint; our: number } | null = null;
+  /** [P1-04 跨成员失步]设备 timing 请求 ref 时间推算的时钟偏移(µs,正 = 设备领先;
+   *  null = 尚未测到/报文时钟域不同)。BridgeSession 每次 tick 采样并折成「相对本流
+   *  起播基线的偏移变化」,主进程再跨组内成员比较。 */
+  private deviceClockOffset: number | null = null;
+  private deviceClockOffsetAtMs = 0;
+  /** 最近一次有效时钟偏移(µs;null = 不可测)。 */
+  get deviceClockOffsetUs(): number | null {
+    return this.deviceClockOffset;
+  }
+  /** 最近一次有效偏移的采样时刻(ms;0 = 从未采样)。 */
+  get deviceClockOffsetSampleMs(): number {
+    return this.deviceClockOffsetAtMs;
+  }
   /** 桥接路径 latePackets(§3.3):sendAt 已过期仍「追发但不改 RTP 映射」的包数。
    *  连续过期说明启动 lead 不足 —— 由上层(BridgeSession stats tick)报警/重锚。 */
   private bridgeLatePackets = 0;
@@ -1228,6 +1257,13 @@ export class RaopPlayer {
       {
         const devRaw = reqSendTime.readBigUInt64BE(0);
         const ourMs = Date.now();
+        // [P1-04]设备时钟偏移采样(µs):与 P1-03 的 AP2 clockReady 同源语义,但这里
+        // 由设备主动上报 ref 时间;只用于跨成员失步检测,不参与任何发送换算。
+        const offUs = raopDeviceClockOffsetUs(devRaw, nowUs());
+        if (offUs !== null) {
+          this.deviceClockOffset = offUs;
+          this.deviceClockOffsetAtMs = ourMs;
+        }
         const base = this.timingRateBase;
         if (!base) {
           this.timingRateBase = { dev: devRaw, our: ourMs };

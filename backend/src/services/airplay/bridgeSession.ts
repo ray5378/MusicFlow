@@ -1215,6 +1215,9 @@ export interface Ap2SessionLike {
   readonly clockStalled?: boolean;
   /** 时钟是否已就绪(无 timing 通道视为 true;假件可省略=无需等待)。 */
   clockReady?: boolean;
+  /** 设备时钟偏移(ms,正 = 设备领先;null = 尚未测得/无 timing 通道)。
+   *  [P1-04] 与 RAOP timing ref 推算的偏移同语义,供跨成员失步检测。 */
+  readonly clockOffsetMs?: number | null;
   /** 等首个时钟回包;假件可省略=立即就绪。 */
   waitClockReady?(timeoutMs: number): Promise<boolean>;
   /** 累计统计(linkLoss 非空 = 链路已断,`ev=link-loss` 已在 AP2 侧记录)。 */
@@ -1441,6 +1444,10 @@ export class BridgeSession {
   private ap2Session: Ap2SessionLike | null = null;
   /** AP2 起播时钟门:等首个 NTP 应答期间,maybeBeginStream 必须早退,避免抢跑。 */
   private ap2ClockGatePending = false;
+  /** [P1-04] 本流起播后的**首个**设备时钟偏移采样(µs):跨成员比较用的是「相对
+   *  基线的变化」而非绝对偏移 —— AP2 偏移是 Unix 域、RAOP 是 host 单调域,绝对值
+   *  不可比;但两者「设备时钟跳变引起的出声时刻平移」同义。新锚点/新代次时重置。 */
+  private clockOffsetBaselineUs: number | null = null;
   /** AP2 链路断开原因(`ev=link-loss` 的 reason;非空 ⇒ degraded,主进程看门狗摘桥)。 */
   private ap2LinkLoss: string | null = null;
   /** 因 sendAt 过久被丢弃的 AP2 块数(诊断口径,与 RAOP 的 latePackets 并列)。 */
@@ -1754,6 +1761,30 @@ export class BridgeSession {
   /** AP2 声明给接收端的 latencyMin(样本数;进 planBridgeAnchor 的 L 与 SETUP 同源)。 */
   private get ap2DeclaredLatencyFrames(): number {
     return Math.max(1, this.opts.ap2?.latencyMin ?? AP2_DEFAULT_LATENCY_FRAMES);
+  }
+
+  /** [P1-04] 当前设备时钟偏移(µs,正 = 设备领先;null = 不可测):
+   *  - AP2:timing 通道 NTP offset(Unix 域,由 timingClient 计算);
+   *  - RAOP:设备 timing 请求 ref 时间推算(host 单调域)。
+   *  只用于「相对起播基线的变化」,域不同不影响差值。 */
+  private currentDeviceClockOffsetUs(): number | null {
+    if (this.ap2Session !== null) {
+      const ms = this.ap2Session.clockOffsetMs;
+      return typeof ms === "number" && Number.isFinite(ms) ? Math.round(ms * 1000) : null;
+    }
+    const us = this.player?.deviceClockOffsetUs;
+    return typeof us === "number" && Number.isFinite(us) ? us : null;
+  }
+
+  /** [P1-04] 相对起播基线的出声平移估计(µs,正 = 比锚定计划更晚出声)。
+   *  设备时钟领先量增加 Δ ⇒ 更早到达计划时刻 ⇒ 出声提前 ⇒ skew = −Δ。
+   *  首个有效采样即基线(见 clockOffsetBaselineUs 注释)。 */
+  private memberSkewUs(): number | null {
+    const off = this.currentDeviceClockOffsetUs();
+    if (off === null) return null;
+    if (this.clockOffsetBaselineUs === null) this.clockOffsetBaselineUs = off;
+    const delta = off - this.clockOffsetBaselineUs;
+    return delta === 0 ? 0 : -delta; // 归零:避免 -0 参与比较/序列化
   }
 
   /** AP2 初始音量(dB,0-100 标尺 → -30..0dB,静音 → -144):与 RAOP 同源(主进程下发的
@@ -2520,6 +2551,7 @@ export class BridgeSession {
     this.anchorUs = plan.anchorUs;
     this.commandedLeadUs = plan.commandedLeadUs;
     this.actualSendAtUs = null; // 新锚点 ⇒ 首包测量重置
+    this.clockOffsetBaselineUs = null; // [P1-04] 新锚点 ⇒ 跨成员失步基线重置
     // [S8 复核②]首包预期提前量(L_eff):AP2 = 声明 latencyFrames→µs;
     // RAOP forceNow = 0(首包即发);RAOP 非 forceNow = L + SAFETY(节拍公式 A−i·帧−L−SAFETY)。
     this.firstPacketLeadUs = this.ap2Session !== null
@@ -3226,6 +3258,8 @@ export class BridgeSession {
       const availability = avail.availability;
       // 2026-12-01:timing 能力判定随水位一并回传(dirty 仅变化后第一拍为 true)。
       const capReport = timingCapabilityReport(this.deviceId);
+      // [P1-04] 跨成员失步数据源:相对本流起播基线的设备时钟漂移(µs)。
+      const skewUs = this.memberSkewUs();
       bridgeStatsSink?.({
         deviceId: this.deviceId,
         inQueueMs: bridgeInQ,
@@ -3239,6 +3273,7 @@ export class BridgeSession {
         // 设备已收未播(= 内容前沿相对 A′ 的超前量,§10.5)。排空/未锚期 deltaUs 可为负
         // (frontier 已落后墙钟),归 0 让下游「余量」判据不会被负值反噬。
         deviceLeadMs: Math.max(0, Math.round(deltaUs / 1000)),
+        memberSkewUs: skewUs,
         timingCapability: capReport.capability,
         timingCapabilityDirty: capReport.dirty,
         availability,
@@ -3330,6 +3365,8 @@ export class BridgeSession {
       skippedFrames: this.stats.skippedFrames,
       newgenSkipFrames: this.stats.newgenSkipFrames,
       driftUs: this.aligner?.lastDriftUs ?? 0,
+      // [P1-04] 相对起播基线的设备时钟漂移(µs,正 = 更晚出声;null = 不可测)。
+      memberSkewUs: this.memberSkewUs(),
       deltaUs,
       deltaP95Us: p95,
       samples: this.deltaSamples.length,
@@ -3828,6 +3865,8 @@ export class BridgeSession {
     /** 恢复健康已持续时长(ms);主进程要求 ≥60s 才发恢复通知。 */
     healthyForMs: number;
     consecutiveRebuildFailures: number;
+    /** [P1-04] 相对起播基线的设备时钟漂移(µs,正 = 更晚出声;null = 不可测)。 */
+    memberSkewUs: number | null;
   } {
     return {
       deviceId: this.deviceId,
@@ -3855,6 +3894,7 @@ export class BridgeSession {
       recoveredAtMs: this.recoveredAtMs,
       healthyForMs: this.healthySinceMs > 0 ? Date.now() - this.healthySinceMs : 0,
       consecutiveRebuildFailures: this.consecutiveRebuildFailures,
+      memberSkewUs: this.memberSkewUs(),
     };
   }
 }
@@ -3889,6 +3929,9 @@ type BridgeStatsSink = (row: {
    *  (本列)**;只报垫子会把「设备还能播十几秒真实音频」误判成「马上要播空」,
    *  泵据此灌静音 ⇒ 静音被设备完整播出(真机 2026-11-26 每首 8~30s 可闻静音)。 */
   deviceLeadMs: number;
+  /** [P1-04] 相对本流起播基线的设备时钟漂移(µs,正 = 更晚出声;null = 不可测)。
+   *  主进程据此跨组内成员比较,>30ms 判定失步并告警。 */
+  memberSkewUs: number | null;
   /** 2026-12-01:该设备的 timing 能力判定(unknown=首次连接待判定)。 */
   timingCapability?: TimingHeartbeatCapability;
   /** true = 本 tick 刚发生 capable↔none 变化,主进程据此写 settings(只写一次)。 */
