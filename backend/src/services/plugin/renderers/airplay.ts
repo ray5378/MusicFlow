@@ -299,6 +299,33 @@ export const airplayRendererPlugin: RendererPlugin = {
             successKey: "groups.airplayEncryptionSaved",
           });
         }
+        // [B08] 密码保护设备(TXT pw=true):设置访问密码后 RAOP 与会话走 Digest 认证。
+        // 密码只下发不回显(defaultValue 留空),清除 = 提交空串。
+        if (ctx.perms.manage && d.passwordRequired) {
+          actions.push({
+            key: "raop-password",
+            labelKey: d.passwordConfigured ? "groups.airplayPasswordEdit" : "groups.airplayPasswordSet",
+            icon: "KeyRound",
+            dialog: {
+              titleKey: "groups.airplayPasswordTitle",
+              fields: [{
+                key: "password",
+                labelKey: "groups.airplayPassword",
+                type: "password",
+                required: true,
+                maxlength: 128,
+                placeholderKey: "groups.airplayPasswordPlaceholder",
+                helpKey: "groups.airplayPasswordHelp",
+              }],
+            },
+            request: {
+              method: "PUT",
+              url: `/v1/airplay/devices/${encodeURIComponent(d.id)}/raop-password`,
+              body: { password: "{{password}}" },
+            },
+            successKey: "groups.airplayPasswordSaved",
+          });
+        }
         // 与旧页一致:改名是**每用户显示名**(renderer.use 即可),不写全局设备 alias。
         if (ctx.perms.use) {
           actions.push({

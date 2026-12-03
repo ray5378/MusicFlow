@@ -18,7 +18,7 @@
 import * as net from "net";
 import * as dgram from "dgram";
 import { existsSync } from "node:fs";
-import { publicEncrypt, createPublicKey, randomBytes, constants, createCipheriv, generateKeyPairSync } from "crypto";
+import { publicEncrypt, createPublicKey, randomBytes, constants, createCipheriv, generateKeyPairSync, createHash } from "crypto";
 import { ntpFromHostUs, ntpToHostUs, nowUs } from "../../utils/hostClock.js";
 import { audibleAtUs, ntpToRtpMod, sendAtUs } from "./bridgeMath.js";
 import {
@@ -67,6 +67,79 @@ export function buildAuthSetupBody(): Buffer {
   body[0] = 0x01;
   der.copy(body, 1, der.length - 32);
   return body;
+}
+
+/** [B08] RAOP 访问密码:设备对 ANNOUNCE 等请求回 401 时随 `WWW-Authenticate` 下发。
+ *  只保留本仓 Digest 计算需要的字段。 */
+export interface DigestChallenge {
+  realm: string;
+  nonce: string;
+  qop?: string;
+  opaque?: string;
+  algorithm?: string;
+  stale?: boolean;
+}
+
+const md5hex = (s: string): string => createHash("md5").update(s, "utf8").digest("hex");
+
+/** 解析 `WWW-Authenticate: Digest realm="...", nonce="..."`;非 Digest 或缺 nonce ⇒ null。 */
+export function parseDigestChallenge(header: string | undefined): DigestChallenge | null {
+  if (!header) return null;
+  const text = header.trim();
+  if (!/^digest\b/i.test(text)) return null;
+  const rest = text.slice(text.indexOf(" ") + 1);
+  const fields: Record<string, string> = {};
+  // key=value(值可带双引号);足够解析标准挑战,不做转义逗号的极端处理。
+  // ⚠️ 用 \x22 表示双引号:守卫的 stripComments 不识别正则字面量,正则里出现裸双引号
+  //    会被它当成字符串起点,把本文件后续注释也一起吞进字符串,导致桥接守卫假红。
+  const re = /([a-zA-Z0-9_-]+)\s*=\s*(?:\x22([^\x22]*)\x22|([^,\s]+))/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(rest)) !== null) fields[m[1].toLowerCase()] = m[2] !== undefined ? m[2] : m[3];
+  if (!fields.nonce) return null;
+  return {
+    realm: fields.realm ?? "",
+    nonce: fields.nonce,
+    qop: fields.qop,
+    opaque: fields.opaque,
+    algorithm: fields.algorithm,
+    stale: fields.stale === "true",
+  };
+}
+
+/**
+ * RFC 2617 Digest `Authorization` 头。
+ *
+ * 只实现 `qop=auth` / 无 qop 两种(RAOP 接收端实际报的形态);若设备只报
+ * `auth-int`,退回无 qop 公式 —— 带正文的请求用 auth-int 时哈希口径不同,
+ * 宁可按旧式挑战重试,也不发一个必然算错的 response。
+ */
+export function buildDigestAuthorization(
+  challenge: DigestChallenge,
+  opts: { method: string; uri: string; password: string; username?: string },
+): string {
+  const username = opts.username ?? "iTunes";
+  const { realm, nonce, opaque, algorithm } = challenge;
+  const offered = (challenge.qop ?? "").split(",").map((s) => s.trim().toLowerCase());
+  const qop = offered.includes("auth") ? "auth" : undefined;
+  const cnonce = randomBytes(8).toString("hex");
+  const nc = "00000001";
+  let ha1 = md5hex(`${username}:${realm}:${opts.password}`);
+  if ((algorithm ?? "").toLowerCase() === "md5-sess") ha1 = md5hex(`${ha1}:${nonce}:${cnonce}`);
+  const ha2 = md5hex(`${opts.method}:${opts.uri}`);
+  const response = qop
+    ? md5hex(`${ha1}:${nonce}:${nc}:${cnonce}:${qop}:${ha2}`)
+    : md5hex(`${ha1}:${nonce}:${ha2}`);
+  const parts = [
+    `username="${username}"`,
+    `realm="${realm}"`,
+    `nonce="${nonce}"`,
+    `uri="${opts.uri}"`,
+    `response="${response}"`,
+  ];
+  if (algorithm) parts.push(`algorithm=${algorithm}`);
+  if (qop) parts.push(`qop=${qop}`, `nc=${nc}`, `cnonce="${cnonce}"`);
+  if (opaque) parts.push(`opaque="${opaque}"`);
+  return "Digest " + parts.join(", ");
 }
 
 /** 单条 RTSP 请求的默认超时(常规操作)。 */
@@ -180,6 +253,8 @@ export class RaopRtspError extends Error {
     message: string,
     public readonly status: number,
     public readonly method: string,
+    /** 回包头(小写键);401 的 `www-authenticate` 挑战从这里取。 */
+    public readonly headers: Record<string, string> = {},
   ) {
     super(message);
     this.name = "RaopRtspError";
@@ -433,6 +508,9 @@ export interface RaopConnectOptions {
   activeRemote?: string;
   /** [P1-01] DACP-ID(16 位 hex),必须与 `_dacp._tcp` 的 DbId 一致。 */
   dacpId?: string;
+  /** [B08] AirPlay 访问密码(设备 TXT `pw=true` 时必填):401 后用 Digest 认证重发。
+   *  空/缺省 = 不做认证(旧行为:401 直接失败)。 */
+  password?: string;
 }
 
 export type PcmProducer = (ctx?: { audibleAtUs: bigint }) => Promise<Buffer | null>;
@@ -709,6 +787,10 @@ export class RaopPlayer {
   /** [P1-01] 本会话的 DACP 身份(RAOP 请求头;接收端遥控命令回传 Active-Remote)。 */
   private activeRemote: string;
   private dacpId: string;
+  /** [B08] 本会话的访问密码(Digest 认证用;空 = 不认证)。 */
+  private password: string;
+  /** [B08] 设备下发的 Digest 挑战(首次 401 解析后缓存,后续请求复用)。 */
+  private authChallenge: DigestChallenge | null = null;
 
   private socket: net.Socket | null = null;
   private ctrlSocket: dgram.Socket | null = null;
@@ -856,9 +938,11 @@ export class RaopPlayer {
       deviceId: opts.deviceId,
       activeRemote: opts.activeRemote,
       dacpId: opts.dacpId,
+      password: opts.password,
     };
     this.activeRemote = opts.activeRemote || String(randomBytes(4).readUInt32BE(0));
     this.dacpId = opts.dacpId || "";
+    this.password = (opts.password ?? "").trim();
     this.rsa = opts.encryptionMode === "on"
       ? true
       : opts.encryptionMode === "off"
@@ -1006,10 +1090,12 @@ export class RaopPlayer {
    * 「ATV/AirPlay 接收器连不上、一个字都放不出来」。用 230 上的 shairport 做 A/B 实测:
    * 无版本段 → 400;补上 `RTSP/1.0` → ANNOUNCE/SETUP/RECORD 全 200。
    */
-  private sendRtsp(method: string, body: string | Buffer | null, contentType: string | null, extra: [string, string][] = []): Promise<{ status: number; headers: Record<string, string>; body: string }> {
+  private sendRtsp(method: string, body: string | Buffer | null, contentType: string | null, extra: [string, string][] = [], authRetry = false): Promise<{ status: number; headers: Record<string, string>; body: string }> {
     if (!this.socket) return Promise.reject(new Error("RTSP socket closed"));
     this.rtspInFlight += 1;
     return new Promise((resolve, reject) => {
+      // finish() 是普通函数声明(hoisted),其中的 `this` 不指向实例 ⇒ 先捕获。
+      const self = this;
       const headers: [string, string][] = [
         ["CSeq", String(++this.cseq)],
         ["User-Agent", "iTunes/7.6.2 (Windows; N;)"],
@@ -1018,6 +1104,14 @@ export class RaopPlayer {
         ...(this.dacpId ? [["DACP-ID", this.dacpId] as [string, string]] : []),
       ];
       if (this.session) headers.push(["Session", this.session]);
+      // [B08] 已拿到挑战且配置了密码 ⇒ 本请求带 Digest Authorization。
+      if (this.authChallenge && this.password) {
+        headers.push(["Authorization", buildDigestAuthorization(this.authChallenge, {
+          method,
+          uri: this.url,
+          password: this.password,
+        })]);
+      }
       if (extra.length) headers.push(...extra);
       let head = ` ${this.url} RTSP/1.0\r\n`;
       // [C03] body 允许 Buffer(auth-setup 的 0x01+X25519 公钥是二进制);
@@ -1086,8 +1180,30 @@ export class RaopPlayer {
         }
         finish();
         function finish() {
-          if (status >= 200 && status < 300) ok({ status, headers: headersOut, body: headBody.slice(0, clen) });
-          else bad(new RaopRtspError(`RTSP ${method} failed: ${firstLine}${headBody ? " — " + headBody.slice(0, 120) : ""}`, status, method));
+          if (status >= 200 && status < 300) {
+            ok({ status, headers: headersOut, body: headBody.slice(0, clen) });
+            return;
+          }
+          // [B08] 401 + 已配置密码 + 本次尚未重试 ⇒ 解析挑战后带 Authorization 重发一次。
+          // 与具体方法无关:规范接收端可能在任何一条握手请求上要求认证。
+          if (status === 401 && !authRetry && self.password) {
+            const challenge = parseDigestChallenge(headersOut["www-authenticate"]);
+            if (challenge) {
+              self.authChallenge = challenge;
+              if (!settled) {
+                settled = true;
+                cleanup();
+                self.sendRtsp(method, body, contentType, extra, true).then(resolve, reject);
+              }
+              return;
+            }
+          }
+          bad(new RaopRtspError(
+            `RTSP ${method} failed: ${firstLine}${headBody ? " — " + headBody.slice(0, 120) : ""}`,
+            status,
+            method,
+            headersOut,
+          ));
         }
       };
       sock.on("data", onData);
@@ -1124,6 +1240,14 @@ export class RaopPlayer {
       ...(this.dacpId ? [["DACP-ID", this.dacpId] as [string, string]] : []),
     ];
     if (this.session) headers.push(["Session", this.session]);
+    // [B08] 认证挑战已缓存 ⇒ 控制类请求同样带 Digest Authorization。
+    if (this.authChallenge && this.password) {
+      headers.push(["Authorization", buildDigestAuthorization(this.authChallenge, {
+        method,
+        uri: this.url,
+        password: this.password,
+      })]);
+    }
     if (extra.length) headers.push(...extra);
     let head = ` ${this.url} RTSP/1.0\r\n`;
     // [P1-06] body 允许 Buffer(DMAP/封面是二进制);文本仍按 latin1 落字节,

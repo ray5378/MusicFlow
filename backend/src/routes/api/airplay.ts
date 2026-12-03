@@ -46,6 +46,7 @@ import {
   saveAirPlayVolumeState,
 } from "../../services/airplay/deviceState.js";
 import { setAirPlayEncryptionMode } from "../../services/airplay/encryptionPref.js";
+import { setAirPlayRaopPassword } from "../../services/airplay/raopPasswordPref.js";
 import { setAirPlayStreamingMode } from "../../services/airplay/streamingPref.js";
 
 /** 配对失败码 → HTTP 状态(用户可读懂的分类:入参/超时/落库/上游)。 */
@@ -170,6 +171,31 @@ app.put("/v1/airplay/devices/:deviceId/encryption", permMiddleware(PERM.RENDERER
   if (!dev) return c.json(apiError(BusinessErrorCode.NOT_FOUND, "errors.renderer.deviceNotFound"), 404);
   setAirPlayEncryptionMode(deviceId, mode);
   return c.json({ success: true, device: { id: dev.id, encryption: mode } });
+});
+
+// [B08] 按设备 AirPlay 访问密码(TXT `pw=true` 的设备必需)。
+// Body: { password: string } —— 空串 = 清除(恢复「未配置」状态)。
+// 设置仅用于 RAOP 握手的 401 Digest 认证;下一次建桥/重连生效。
+// 管理播放器能力:renderer.manage。
+
+app.put("/v1/airplay/devices/:deviceId/raop-password", permMiddleware(PERM.RENDERER_MANAGE), async (c) => {
+  const deviceId = c.req.param("deviceId")!;
+  const body = await c.req.json().catch(() => ({}));
+  const password = (body as any)?.password;
+  if (typeof password !== "string") {
+    return c.json(apiError(BusinessErrorCode.INVALID_PARAM, "password 必须是字符串"), 400);
+  }
+  const dev = listAirPlayDevices().find((d: any) => d.id === deviceId);
+  if (!dev) return c.json(apiError(BusinessErrorCode.NOT_FOUND, "errors.renderer.deviceNotFound"), 404);
+  setAirPlayRaopPassword(deviceId, password);
+  return c.json({
+    success: true,
+    device: {
+      id: dev.id,
+      passwordRequired: dev.passwordRequired,
+      passwordConfigured: password.trim().length > 0,
+    },
+  });
 });
 
 // [P2 C02/C03] 按设备桥协议偏好:auto / raop / ap2-realtime / ap2-compat。

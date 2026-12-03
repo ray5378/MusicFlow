@@ -85,6 +85,8 @@ export interface AirplayCastArgs {
   /** [P1-01] DACP 遥控身份(主进程生成;子进程只写进 RAOP 头,不碰 DB)。 */
   activeRemote?: string;
   dacpId?: string;
+  /** [B08] AirPlay 访问密码(主进程从 settings 解析;子进程只用于 Digest 认证)。 */
+  password?: string;
 }
 
 interface ActiveSession {
@@ -164,6 +166,7 @@ export class AirplaySessionRuntime {
       deviceId: a.deviceId,
       activeRemote: a.activeRemote,
       dacpId: a.dacpId,
+      password: a.password,
     });
     let session: RaopSession;
     try {

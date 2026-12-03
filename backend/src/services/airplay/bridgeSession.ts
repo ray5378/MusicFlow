@@ -1449,6 +1449,8 @@ export interface BridgeSessionOpts {
   metadata?: BridgeMetadataPayload;
   /** P2 D03:RAOP 加密偏好(auto|on|off);子进程只消费,来源是主进程 settings。 */
   encryption?: "auto" | "on" | "off";
+  /** [B08] AirPlay 访问密码(401 Digest 认证);子进程只消费,来源是主进程 settings。 */
+  raopPassword?: string;
 }
 
 export interface BridgeSessionStats {
@@ -1722,6 +1724,7 @@ export class BridgeSession {
       deviceId: this.opts.deviceId,
       activeRemote: this.opts.activeRemote,
       dacpId: this.opts.dacpId,
+      password: this.opts.raopPassword,
     });
     let session: RaopSession;
     try {
@@ -3112,6 +3115,7 @@ export class BridgeSession {
         deviceId: this.opts.deviceId,
         activeRemote: this.opts.activeRemote,
         dacpId: this.opts.dacpId,
+        password: this.opts.raopPassword,
       });
       try {
         const session = await player.connect();

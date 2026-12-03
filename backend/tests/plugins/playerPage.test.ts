@@ -119,6 +119,12 @@ describe("AirPlay 播放器页:MA 对齐配置回显（C03/C04）", () => {
         ap2Capable: true, ap2Paired: true, supportsRsa: true,
         streamingMode: "ap2-compat", encryption: "on", hires: false, hiresSupported: false,
       },
+      {
+        id: "locked", displayName: "书房 AirPlay", host: "10.0.0.12", port: 5000,
+        ap2Capable: false, ap2Paired: false, supportsRsa: false,
+        streamingMode: "auto", encryption: "auto", hires: false, hiresSupported: false,
+        passwordRequired: true, passwordConfigured: false,
+      },
     ]);
     const rows = validatePlayerPageRows("airplay", airplayRendererPlugin.playerPageRows!("airplay", ctx));
     const byId = (id: string) => rows.find((r) => r.key === `airplay:${id}`)!;
@@ -167,6 +173,19 @@ describe("AirPlay 播放器页:MA 对齐配置回显（C03/C04）", () => {
     const compat = byId("compat");
     expect(compat.tags.some((t) => t.textKey === "groups.airplayRouteCompat")).toBe(true);
     expect(compat.tags.some((t) => t.textKey === "groups.airplayEncOn")).toBe(true);
+
+    // [B08] 密码保护设备:下发「设置访问密码」动作(password 字段,PUT 专用端点)。
+    const locked = byId("locked");
+    const pwAct = locked.actions.find((a) => a.key === "raop-password")!;
+    expect(pwAct.labelKey).toBe("groups.airplayPasswordSet");
+    expect(pwAct.dialog?.fields[0]).toMatchObject({ key: "password", type: "password", required: true });
+    expect(pwAct.request).toMatchObject({
+      method: "PUT",
+      url: "/v1/airplay/devices/locked/raop-password",
+      body: { password: "{{password}}" },
+    });
+    // 非密码设备不下发该动作。
+    expect(ap1.actions.some((a) => a.key === "raop-password")).toBe(false);
   });
 
   it("强制 AP2 但未配对 ⇒ 回显回落 RAOP", () => {

@@ -126,6 +126,9 @@ export interface BridgePrepareArgs {
   /** P2 D03:RAOP 加密模式(用户按设备设置;auto = 按 TXT `et` 判定)。
    *  主进程从 settings 解析后下发,子进程只消费。 */
   encryption?: AirPlayEncryptionMode;
+  /** [B08] 设备 AirPlay 访问密码(401 Digest 认证用);主进程从 settings 解析后下发,
+   *  子进程不碰 DB。缺省 = 无密码(旧行为)。 */
+  raopPassword?: string;
   /** C04 后续:桥 PCM 输入载体(s16le/s24le)。主进程按设备 hires 偏好解析后下发;
    *  子进程据此解释 AUDIO 帧字节宽(缺省 = `bridgePcmFormat()`/env)。 */
   pcmFormat?: BridgePcmFormat;

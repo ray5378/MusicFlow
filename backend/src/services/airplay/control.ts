@@ -34,6 +34,7 @@ import type { BridgePcmFormat, BridgeProtocol } from "./rates.js";
 import { getAirPlayHires } from "./hiresPref.js";
 import { coverArtUrlOf, fetchArtwork, parseWantsMetadata, type BridgeMetadataPayload } from "./metadata.js";
 import { getAirPlayEncryptionMode } from "./encryptionPref.js";
+import { getAirPlayRaopPassword } from "./raopPasswordPref.js";
 import { getAirPlayStreamingMode } from "./streamingPref.js";
 import { planDeviceVolumeReport } from "./deviceVolumeReport.js";
 import {
@@ -369,9 +370,9 @@ export async function bridgePrepareDevice(
   if (!dev) throw new Error(`AirPlay 设备不存在: ${deviceId}`);
   // [P1-02] 纯 AP2 设备没有 RAOP 兜底,而本仓未实现 buffered/PTP:建桥前明确失败。
   if (dev.ap2Only) throw new Error(AIRPLAY_AP2_ONLY_REASON);
-  // [B08] 设备要求 AirPlay 访问密码:RAOP 握手未实现 Digest 认证 ⇒ 前置明确失败,
-  // 不再以「连接超时 / 无声」收场(用户可据此在设备侧关闭密码后重试)。
-  if (dev.passwordRequired) throw new Error(AIRPLAY_PASSWORD_REASON);
+  // [B08] 设备要求 AirPlay 访问密码:已实现 Digest 认证,但必须先在播放器页填写密码;
+  // 未配置时前置明确失败,不再以「连接超时 / 无声」收场。
+  if (dev.passwordRequired && !getAirPlayRaopPassword(deviceId)) throw new Error(AIRPLAY_PASSWORD_REASON);
   // 2026-12-02:连接时记录 IP,供「设备不可用」通知发送前做 ping 存活判定。
   if (dev.host) {
     try { setSetting(DEVICE_LAST_IP_SETTING_PREFIX + deviceId, dev.host); } catch { /* 落库失败不阻塞建桥 */ }
@@ -483,6 +484,8 @@ export async function bridgePrepareDevice(
     metadata: opts?.metadata,
     // P2 D03:按设备的 RAOP 加密偏好(auto|on|off);子进程据此覆盖 et 自动判定。
     encryption: getAirPlayEncryptionMode(deviceId),
+    // [B08] AirPlay 访问密码:主进程从 settings 读好后下发(子进程不碰 DB)。
+    raopPassword: getAirPlayRaopPassword(deviceId) || undefined,
     // C04 后续:桥 PCM 输入载体(s16le/s24le),与回传值/泵侧 ring 同源。
     pcmFormat,
   });
@@ -903,6 +906,8 @@ async function startSession(opts: AirPlayCastOptions, seekSec?: number): Promise
     deviceId: opts.deviceId,
     activeRemote: activeRemoteForDevice(opts.deviceId),
     dacpId: getDacpId(),
+    // [B08] 密码保护设备:401 后按 Digest 认证重发。
+    password: getAirPlayRaopPassword(opts.deviceId) || undefined,
   });
   let session: RaopSession;
   const tConn = Date.now();
@@ -1294,27 +1299,27 @@ export function _resetAirPlayControllerIdCacheForTest(): void {
  *
  *  消费方:`listAirPlayDevices`(设备视图的 `selectable` 字段)、`isAirPlayMemberSelectable`
  *  (群组准入 / cast 准入 / 前端选择器过滤的唯一后端判据)。 */
-function selectableOf(disabled: boolean, ap2Capable: boolean, ap2Paired: boolean, ap2Only = false, passwordRequired = false): boolean {
+function selectableOf(disabled: boolean, ap2Capable: boolean, ap2Paired: boolean, ap2Only = false, passwordRequired = false, passwordConfigured = false): boolean {
   // [P1-02] 纯 AP2(无 RAOP)设备本仓无 buffered/PTP 路由 ⇒ 明确不可选,
   // 而不是先让用户选中再静默失败(差距清单允许的降级路径)。
   if (ap2Only) return false;
-  // [B08] 需要访问密码的设备:握手未实现 Digest 认证 ⇒ 同样前置不可选。
-  if (passwordRequired) return false;
+  // [B08] 需要访问密码的设备:未配置密码前不可选;配置后走 Digest 认证正常放行。
+  if (passwordRequired && !passwordConfigured) return false;
   return !disabled && (!ap2Capable || ap2Paired);
 }
 
 /** [P1-02] 设备不可选的**用户可读原因**(无则 undefined)。 */
 export const AIRPLAY_AP2_ONLY_REASON =
   "该设备仅提供 AirPlay 2(无 RAOP),当前版本暂不支持 buffered/PTP 音频";
-/** [B08] 需要访问密码的设备:明确告知原因(不在握手超时里猜)。 */
+/** [B08] 需要访问密码但尚未配置:明确告知原因(不在握手超时里猜)。 */
 export const AIRPLAY_PASSWORD_REASON =
-  "该设备要求 AirPlay 访问密码,当前版本暂不支持;请在设备设置中关闭访问密码后重试";
+  "该设备要求 AirPlay 访问密码;请在播放器页为它设置访问密码后重试";
 
 export function getAirPlayUnsupportedReason(deviceId: string): string | undefined {
   const d = getAirPlayDevice(deviceId);
   if (!d) return undefined;
   if (d.ap2Only) return AIRPLAY_AP2_ONLY_REASON;
-  if (d.passwordRequired) return AIRPLAY_PASSWORD_REASON;
+  if (d.passwordRequired && !getAirPlayRaopPassword(deviceId)) return AIRPLAY_PASSWORD_REASON;
   return undefined;
 }
 
@@ -1331,6 +1336,7 @@ export function isAirPlayMemberSelectable(deviceId: string): boolean {
     ap2Capable && getHapCredentials(deviceId) !== null,
     !!d.ap2Only,
     !!d.passwordRequired,
+    !!d.passwordRequired && !!getAirPlayRaopPassword(deviceId),
   );
 }
 
@@ -1660,6 +1666,8 @@ export function listAirPlayDevices(): {
   encryption: "auto" | "on" | "off";
   /** [B08] 设备是否要求 AirPlay 访问密码(TXT pw)。 */
   passwordRequired: boolean;
+  /** [B08] 是否已在播放器页为该设备配置访问密码(配置后即可选/可建桥)。 */
+  passwordConfigured: boolean;
   /** [P2 C02/C03] 桥协议偏好:auto = 既有判据;raop/ap2-realtime/ap2-compat = 用户强制。 */
   streamingMode: "auto" | "raop" | "ap2-realtime" | "ap2-compat";
   /** [C04 后续] 桥 PCM 24bit hires 用户开关(缺省 false;仅 AP2 realtime 生效)。 */
@@ -1673,6 +1681,8 @@ export function listAirPlayDevices(): {
     const ap2Paired = ap2Capable && getHapCredentials(d.id) !== null;
     // [C-14/O-03] 同上:仅 AP2 capable 查 buffer_depth,AP1-only 设备恒 0。
     const ap2LatencyMs = ap2Capable ? (getAirPlayVolumeState(d.id)?.ap2LatencyMs ?? 0) : 0;
+    // [B08] 仅密码保护设备需要查设置(普通 AP1/AP2 部署零额外查询)。
+    const passwordConfigured = !!d.passwordRequired && !!getAirPlayRaopPassword(d.id);
     return {
       id: d.id, name: d.name, alias: d.alias || "",
       displayName: (d.alias || d.name).trim(),
@@ -1686,14 +1696,17 @@ export function listAirPlayDevices(): {
       ap2Only: !!d.ap2Only,
       supportsBuffered: !!d.supportsBuffered,
       supportsPtp: !!d.supportsPtp,
-      unsupportedReason: d.ap2Only ? AIRPLAY_AP2_ONLY_REASON : d.passwordRequired ? AIRPLAY_PASSWORD_REASON : undefined,
-      selectable: selectableOf(!!d.disabled, ap2Capable, ap2Paired, !!d.ap2Only, !!d.passwordRequired),
+      unsupportedReason: d.ap2Only
+        ? AIRPLAY_AP2_ONLY_REASON
+        : d.passwordRequired && !passwordConfigured ? AIRPLAY_PASSWORD_REASON : undefined,
+      selectable: selectableOf(!!d.disabled, ap2Capable, ap2Paired, !!d.ap2Only, !!d.passwordRequired, passwordConfigured),
       ap2: d.ap2
         ? { features: d.ap2.features, srcvers: d.ap2.srcvers, protovers: d.ap2.protovers, gid: d.ap2.gid, flags: d.ap2.flags, model: d.ap2.model }
         : undefined,
       ap2LatencyMs,
       encryption: getAirPlayEncryptionMode(d.id),
       passwordRequired: !!d.passwordRequired,
+      passwordConfigured,
       streamingMode: getAirPlayStreamingMode(d.id),
       hires: getAirPlayHires(d.id),
       hiresSupported: isAirPlayHiresEligible(d.id),
@@ -1933,6 +1946,8 @@ async function castViaChild(opts: AirPlayCastOptions): Promise<void> {
     wantsMetadata: wants,
     activeRemote: activeRemoteForDevice(opts.deviceId),
     dacpId: getDacpId(),
+    // [B08] 子进程不碰 DB:访问密码由主进程解析后随 cast 下发。
+    password: getAirPlayRaopPassword(opts.deviceId) || undefined,
   });
   registerDacpSession(activeRemoteForDevice(opts.deviceId), opts.deviceId);
   lastCast.set(opts.deviceId, {
