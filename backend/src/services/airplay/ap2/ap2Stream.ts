@@ -213,6 +213,24 @@ export class Ap2StreamSession {
     return this.timing?.clockOffsetMs ?? null;
   }
 
+  /** 时钟是否可用于起播:没有 timing 通道(设备不提供)视为无需等待;
+   *  有通道时必须已收到至少一次 NTP 应答且未停滞。 */
+  get clockReady(): boolean {
+    if (this.timing === null) return true;
+    return (this.timing.lastNtpReplyAtMs ?? 0) > 0 && !this.timing.clockStalled;
+  }
+
+  /** 等首个 NTP 应答(最多 timeoutMs)。返回是否在超时前就绪;
+   *  会话离开 open(失败/关闭)会立即返回 false,不悬挂。 */
+  async waitClockReady(timeoutMs: number): Promise<boolean> {
+    if (this.clockReady) return true;
+    const deadline = Date.now() + Math.max(0, timeoutMs);
+    while (!this.clockReady && this.state === "open" && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    return this.clockReady;
+  }
+
   get stats(): {
     sent: number;
     errors: number;

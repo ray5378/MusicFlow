@@ -25,7 +25,7 @@ import {
   type Ap2SessionLike,
 } from "../../src/services/airplay/bridgeSession.js";
 import { computeBridgeAnchors } from "../../src/services/airplay/bridgeMath.js";
-import { AP2_EFFECTIVE_LATENCY_FRAMES } from "../../src/services/airplay/rates.js";
+import { AP2_CLOCK_READY_TIMEOUT_MS, AP2_COLD_CLOCK_READY_TIMEOUT_MS, AP2_EFFECTIVE_LATENCY_FRAMES } from "../../src/services/airplay/rates.js";
 import { AP2_SEND_ERROR_LIMIT } from "../../src/services/airplay/ap2/ap2Stream.js";
 import { nowUs } from "../../src/utils/hostClock.js";
 
@@ -358,6 +358,60 @@ describe("BridgeSession · AP2 分支建链", () => {
     const s = mkSession({ ap2SessionFactory: () => boom });
     await expect(s.start()).rejects.toMatchObject({ stage: "setup" });
     expect((s as any).ap2Session).toBeNull();
+  });
+
+  it("[P1-03] 时钟未就绪:起播等待首个 NTP 应答,等待期间不锚定", async () => {
+    const fake = mkFakeAp2();
+    let release!: (v: boolean) => void;
+    const wait = vi.fn(() => new Promise<boolean>((r) => { release = r; }));
+    fake.clockReady = false;
+    fake.waitClockReady = wait;
+    const s = mkSession({ ap2SessionFactory: () => fake });
+    await s.start();
+    expect(wait).toHaveBeenCalledWith(AP2_COLD_CLOCK_READY_TIMEOUT_MS);
+    expect((s as any).ap2ClockGatePending).toBe(true);
+
+    (s as any).firstFrameTsUs = nowUs() + 300_000n;
+    await (s as any).maybeBeginStream();
+    expect((s as any).aligner).toBeNull(); // 门未放行,绝不抢跑
+
+    release(true);
+    await new Promise((r) => setTimeout(r, 0));
+    expect((s as any).ap2ClockGatePending).toBe(false);
+  });
+
+  it("[P1-03] 热启等待上限 1.5s;超时仍放行并锚定(STALLED 姿态)", async () => {
+    const fake = mkFakeAp2();
+    let release!: (v: boolean) => void;
+    const wait = vi.fn(() => new Promise<boolean>((r) => { release = r; }));
+    fake.clockReady = false;
+    fake.waitClockReady = wait;
+    const s = mkSession({ ap2SessionFactory: () => fake });
+    (s as any).anchoredOnce = true;
+    await s.start();
+    expect(wait).toHaveBeenCalledWith(AP2_CLOCK_READY_TIMEOUT_MS);
+
+    (s as any).firstFrameTsUs = nowUs() + 300_000n;
+    release(false);
+    await new Promise((r) => setTimeout(r, 0));
+    await new Promise((r) => setTimeout(r, 0));
+    expect((s as any).aligner).not.toBeNull(); // 超时也起流,不掐死设备
+  });
+
+  it("[P1-03] 时钟已就绪 / 假件无 waitClockReady ⇒ 不等待、直接起播", async () => {
+    const fake = mkFakeAp2();
+    const wait = vi.fn(async () => true);
+    fake.clockReady = true;
+    fake.waitClockReady = wait;
+    const s = mkSession({ ap2SessionFactory: () => fake });
+    await s.start();
+    expect(wait).not.toHaveBeenCalled();
+    expect((s as any).ap2ClockGatePending).toBe(false);
+
+    const plain = mkFakeAp2();
+    const s2 = mkSession({ ap2SessionFactory: () => plain });
+    await s2.start();
+    expect((s2 as any).ap2ClockGatePending).toBe(false);
   });
 });
 

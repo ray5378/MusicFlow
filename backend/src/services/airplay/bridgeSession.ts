@@ -47,6 +47,8 @@
 import { BridgeServer, type BridgeAudioEvent, type BridgeServerHandlers } from "./bridgeServer.js";
 import { bridgeSocketPath } from "./bridgeChannel.js";
 import {
+  AP2_CLOCK_READY_TIMEOUT_MS,
+  AP2_COLD_CLOCK_READY_TIMEOUT_MS,
   AP2_DEFAULT_LATENCY_FRAMES,
   AP2_EFFECTIVE_LATENCY_FRAMES,
   AP2_LATE_SKIP_US,
@@ -1211,6 +1213,10 @@ export interface Ap2SessionLike {
   readonly controlDead?: boolean;
   /** 时钟停滞(NTP 回包 >5s 无更新;假件可省略)。 */
   readonly clockStalled?: boolean;
+  /** 时钟是否已就绪(无 timing 通道视为 true;假件可省略=无需等待)。 */
+  clockReady?: boolean;
+  /** 等首个时钟回包;假件可省略=立即就绪。 */
+  waitClockReady?(timeoutMs: number): Promise<boolean>;
   /** 累计统计(linkLoss 非空 = 链路已断,`ev=link-loss` 已在 AP2 侧记录)。 */
   readonly stats?: { sent: number; errors: number; lastError: string | null; linkLoss: string | null };
 }
@@ -1433,6 +1439,8 @@ export class BridgeSession {
   private raopSession: RaopSession | null = null;
   /** AP2 realtime 会话(protocol 为 ap2-* 时非空;与 player/raopSession 互斥)。 */
   private ap2Session: Ap2SessionLike | null = null;
+  /** AP2 起播时钟门:等首个 NTP 应答期间,maybeBeginStream 必须早退,避免抢跑。 */
+  private ap2ClockGatePending = false;
   /** AP2 链路断开原因(`ev=link-loss` 的 reason;非空 ⇒ degraded,主进程看门狗摘桥)。 */
   private ap2LinkLoss: string | null = null;
   /** 因 sendAt 过久被丢弃的 AP2 块数(诊断口径,与 RAOP 的 latePackets 并列)。 */
@@ -1699,8 +1707,48 @@ export class BridgeSession {
     this.connected = true;
     log.info(`[airplay-bridge] ap2 realtime 就绪: device=${this.deviceId} rate=${this.outRate} spf=${CHUNK_LEN}`);
     this.pushAp2Volume(this.ap2InitialVolumeDb());
-    // 首帧可能早于建链完成 —— 就绪后立即补判起流(与 RAOP 路径同语义)。
-    void this.maybeBeginStream();
+    // [P1-03] 起播先等设备时钟:AP2 的 RTP 节拍依赖设备时钟,timing 未就绪就锚定
+    // 会得到“已开播但静音/漂移”的假在线。等首个 NTP 应答(冷 3s/热 1.5s),
+    // 超时仍锚定并告警 —— 对齐 MA STALLED 姿态,绝不因时钟问题掐死设备。
+    this.ap2ClockGatePending = true;
+    void this.beginAp2AfterClockReady();
+  }
+
+  /** 等 AP2 时钟就绪后补判起流。无 timing 通道/假件无 waitClockReady ⇒ 直接放行。 */
+  private async beginAp2AfterClockReady(): Promise<void> {
+    const session = this.ap2Session;
+    if (!session || this.closed) {
+      this.ap2ClockGatePending = false;
+      return;
+    }
+    const timeoutMs = this.anchoredOnce ? AP2_CLOCK_READY_TIMEOUT_MS : AP2_COLD_CLOCK_READY_TIMEOUT_MS;
+    const startedAt = Date.now();
+    let ready = true;
+    try {
+      if (session.clockReady !== true && typeof session.waitClockReady === "function") {
+        ready = await session.waitClockReady(timeoutMs);
+      }
+    } catch (e: any) {
+      ready = false;
+      log.warn(`[airplay-bridge] ap2 clock wait failed: device=${this.deviceId} err=${e?.message || e}`);
+    } finally {
+      this.ap2ClockGatePending = false;
+      const waitedMs = Date.now() - startedAt;
+      log.info(`[airplay-bridge] ${JSON.stringify({
+        ev: "ap2-clock-gate",
+        dev: this.deviceId,
+        gen: this.generation,
+        ready,
+        waitedMs,
+        timeoutMs,
+        cold: !this.anchoredOnce,
+      })}`);
+      if (!ready) {
+        log.warn(`[airplay-bridge] ap2 clock not ready after ${waitedMs}ms: device=${this.deviceId} `
+          + `⇒ anchoring anyway(MA STALLED);流可能静音直到 NTP 回包`);
+      }
+      void this.maybeBeginStream();
+    }
   }
 
   /** AP2 声明给接收端的 latencyMin(样本数;进 planBridgeAnchor 的 L 与 SETUP 同源)。 */
@@ -2307,6 +2355,8 @@ export class BridgeSession {
 
   /** 锚点落定 + 进入四锚点驱动推流(dry / 未连接 / 未 connect / 已起流均不动作)。 */
   private async maybeBeginStream(): Promise<void> {
+    // [P1-03] AP2 时钟门未放行前不起流;门在 beginAp2AfterClockReady 里关闭后会再调一次。
+    if (this.ap2ClockGatePending) return;
     if (this.opts.dry || this.closed || !this.connected || this.firstFrameTsUs === null) return;
     if (this.aligner !== null) return;
     // v4.9.7:RAOP 会话重建窗口内不起流 —— 否则会起在即将被回收的旧 player 上。

@@ -16,6 +16,12 @@ export const AP2_RATES: readonly number[] = [48000, 44100];
  *  消费点:control.ts::pairAirPlayDevice 传给 ap2Session.pairNewDevice 的 timeoutMs。 */
 export const AP2_PAIR_TIMEOUT_MS = 10_000;
 
+/** AP2 起播等首个 NTP 应答的上限:热启 1.5s、冷启 3s。
+ *  NTP 请求周期 1s;超时仍锚定并告警(对齐 MA ClockReadiness.STALLED 姿态:
+ *  时钟未就绪时流可能静音,但不能因此掐死设备)。 */
+export const AP2_CLOCK_READY_TIMEOUT_MS = 1_500;
+export const AP2_COLD_CLOCK_READY_TIMEOUT_MS = 3_000;
+
 // ---------------------------------------------------------------------------
 // 147/160 多相 FIR 重采样(48k → 44.1k)
 // ---------------------------------------------------------------------------
