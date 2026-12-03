@@ -18,8 +18,8 @@ const { airplayState, controlMock, discoveryMock, deviceStateMock } = vi.hoisted
   controlMock: {
     isAirPlayEnabled: vi.fn(() => airplayState.enabled),
     listAirPlayDevices: vi.fn(() => [
-      { id: "ap1", name: "客厅 HomePod", alias: "客厅", available: true, disabled: false },
-      { id: "ap2", name: "书房", alias: "", available: true, disabled: true },
+      { id: "ap1", name: "客厅 HomePod", alias: "客厅", available: true, disabled: false, ap2Capable: false, ap2Paired: false, ap2Only: false },
+      { id: "ap2", name: "书房", alias: "", available: true, disabled: true, ap2Capable: true, ap2Paired: true, ap2Only: false },
     ] as any[]),
     setAirPlayAlias: vi.fn((id: string, alias: string) => (id === "ap1" ? { id, alias } : undefined)),
     setAirPlayDisabled: vi.fn((id: string, disabled: boolean) => (id === "ap1" ? { id, disabled, name: "n", alias: "" } : undefined)),
@@ -50,6 +50,7 @@ vi.mock("../../src/services/airplay/deviceState.js", async (importOriginal) => {
 
 import { registerAirplay } from "../../src/routes/api/airplay.js";
 import { getAirPlayEncryptionMode } from "../../src/services/airplay/encryptionPref.js";
+import { getAirPlayStreamingMode } from "../../src/services/airplay/streamingPref.js";
 
 const app = new Hono();
 app.use("/rest/api/*", authMiddleware);
@@ -170,6 +171,28 @@ describe("airplay 域:RAOP 加密模式（P2 D03）", () => {
     expect((await call("alice", "PUT", "/v1/airplay/devices/ap1/encryption", { mode: "auto" })).status).toBe(200);
     expect(getAirPlayEncryptionMode("ap1")).toBe("auto");
     expect((await call("bob", "PUT", "/v1/airplay/devices/ap1/encryption", { mode: "on" })).status).toBe(403);
+  });
+});
+
+describe("airplay 域:桥协议偏好（P2 C02）", () => {
+  it("非法值 400 / 设备不存在 404 / ap2-realtime 前提不满足 400", async () => {
+    expect((await call("alice", "PUT", "/v1/airplay/devices/ap1/streaming-mode", { mode: "ap2-buffered" })).status).toBe(400);
+    expect((await call("alice", "PUT", "/v1/airplay/devices/nope/streaming-mode", { mode: "raop" })).status).toBe(404);
+    // ap1 无 AP2 能力 ⇒ 强制 realtime 无意义
+    expect((await call("alice", "PUT", "/v1/airplay/devices/ap1/streaming-mode", { mode: "ap2-realtime" })).status).toBe(400);
+  });
+
+  it("raop / ap2-realtime 按设备写入;普通用户 ⇒ 403", async () => {
+    const raop = await call("alice", "PUT", "/v1/airplay/devices/ap2/streaming-mode", { mode: "raop" });
+    expect(raop.status).toBe(200);
+    expect(raop.body.device).toMatchObject({ id: "ap2", streamingMode: "raop" });
+    expect(getAirPlayStreamingMode("ap2")).toBe("raop");
+
+    const ap2 = await call("alice", "PUT", "/v1/airplay/devices/ap2/streaming-mode", { mode: "ap2-realtime" });
+    expect(ap2.status).toBe(200);
+    expect(getAirPlayStreamingMode("ap2")).toBe("ap2-realtime");
+
+    expect((await call("bob", "PUT", "/v1/airplay/devices/ap2/streaming-mode", { mode: "raop" })).status).toBe(403);
   });
 });
 

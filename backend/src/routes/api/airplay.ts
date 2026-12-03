@@ -44,6 +44,7 @@ import {
   saveAirPlayVolumeState,
 } from "../../services/airplay/deviceState.js";
 import { setAirPlayEncryptionMode } from "../../services/airplay/encryptionPref.js";
+import { setAirPlayStreamingMode } from "../../services/airplay/streamingPref.js";
 
 /** 配对失败码 → HTTP 状态(用户可读懂的分类:入参/超时/落库/上游)。 */
 const AP2_PAIR_HTTP_STATUS: Record<AirPlayPairErrorCode, 400 | 500 | 502 | 504> = {
@@ -167,6 +168,28 @@ app.put("/v1/airplay/devices/:deviceId/encryption", permMiddleware(PERM.RENDERER
   if (!dev) return c.json(apiError(BusinessErrorCode.NOT_FOUND, "errors.renderer.deviceNotFound"), 404);
   setAirPlayEncryptionMode(deviceId, mode);
   return c.json({ success: true, device: { id: dev.id, encryption: mode } });
+});
+
+// [P2 C02] 按设备桥协议偏好:auto / raop / ap2-realtime。
+//   auto = 既有判据(AP2 能力 + 已配对 ⇒ realtime,否则 raop);强制值用于排障与个例。
+//   ap2-realtime 需设备具备 AP2 能力、非 AP2-only 且已配对,否则写入无意义 ⇒ 400。
+// 设置在**下一次建桥/重连**生效;当前会话不因切换而重建。
+// 管理播放器能力:renderer.manage。
+
+app.put("/v1/airplay/devices/:deviceId/streaming-mode", permMiddleware(PERM.RENDERER_MANAGE), async (c) => {
+  const deviceId = c.req.param("deviceId")!;
+  const body = await c.req.json().catch(() => ({}));
+  const mode = (body as any)?.mode;
+  if (mode !== "auto" && mode !== "raop" && mode !== "ap2-realtime") {
+    return c.json(apiError(BusinessErrorCode.INVALID_PARAM, "streaming mode 必须是 auto/raop/ap2-realtime"), 400);
+  }
+  const dev = listAirPlayDevices().find((d: any) => d.id === deviceId);
+  if (!dev) return c.json(apiError(BusinessErrorCode.NOT_FOUND, "errors.renderer.deviceNotFound"), 404);
+  if (mode === "ap2-realtime" && (!dev.ap2Capable || dev.ap2Only || !dev.ap2Paired)) {
+    return c.json(apiError(BusinessErrorCode.INVALID_PARAM, "该设备不支持 AP2 realtime(需 AP2 能力、非 AP2-only 且已配对)"), 400);
+  }
+  setAirPlayStreamingMode(deviceId, mode);
+  return c.json({ success: true, device: { id: dev.id, streamingMode: mode } });
 });
 
 // 删除 AirPlay 设备(通常删除离线的)。同时清理:设备队列、peer、DB 记录。

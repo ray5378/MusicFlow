@@ -32,6 +32,7 @@ import { bridgeSocketPath } from "./bridgeChannel.js";
 import type { BridgeProtocol } from "./rates.js";
 import { coverArtUrlOf, fetchArtwork, parseWantsMetadata, type BridgeMetadataPayload } from "./metadata.js";
 import { getAirPlayEncryptionMode } from "./encryptionPref.js";
+import { getAirPlayStreamingMode } from "./streamingPref.js";
 import {
   activeRemoteForDevice,
   getDacpId,
@@ -1305,13 +1306,26 @@ const AP2_BRIDGE_FLAG_KEY = "MUSICFLOW_AIRPLAY_AP2";
  */
 export function selectAirPlayBridgeProtocol(deviceId: string): BridgeProtocol {
   try {
+    // env 总闸仍最高优先级:全局关 AP2 时任何 per-device 强制都不生效。
     if (process.env[AP2_BRIDGE_FLAG_KEY] === "0") return "raop";
+    // P2 C02:按设备偏好。强制值只在前提满足时生效,否则 WARN 并回落 raop。
+    const mode = getAirPlayStreamingMode(deviceId);
+    if (mode === "raop") return "raop";
     const dev = getAirPlayDevice(deviceId);
-    if (!dev || dev.supportsAp2 !== true) return "raop";
+    if (!dev || dev.supportsAp2 !== true) {
+      if (mode === "ap2-realtime") log.warn(`[ap2] streaming_mode=ap2-realtime 但设备无 AP2 能力,回落 raop(device=${deviceId})`);
+      return "raop";
+    }
     // [P1-02] 纯 AP2 设备实际需要 buffered/PTP;本仓未实现 ⇒ 不选 realtime,
     // 由准入层(selectable / prepare 前置检查)给出明确不可用原因。
-    if (dev.ap2Only) return "raop";
-    if (getHapCredentials(deviceId) === null) return "raop";
+    if (dev.ap2Only) {
+      if (mode === "ap2-realtime") log.warn(`[ap2] streaming_mode=ap2-realtime 但设备为 AP2-only(buffered/PTP 未实现),回落 raop(device=${deviceId})`);
+      return "raop";
+    }
+    if (getHapCredentials(deviceId) === null) {
+      if (mode === "ap2-realtime") log.warn(`[ap2] streaming_mode=ap2-realtime 但设备未配对,回落 raop(device=${deviceId})`);
+      return "raop";
+    }
     return "ap2-realtime";
   } catch (e: any) {
     // 选择器不能成为新的故障面:DB/发现层任何异常 ⇒ 退回原来的 AP1 行为。
@@ -1541,6 +1555,8 @@ export function listAirPlayDevices(): {
   ap2LatencyMs: number;
   /** [P2 D03] RAOP 加密模式:auto = 按 TXT et;on/off = 用户强制。 */
   encryption: "auto" | "on" | "off";
+  /** [P2 C02] 桥协议偏好:auto = 既有判据;raop/ap2-realtime = 用户强制。 */
+  streamingMode: "auto" | "raop" | "ap2-realtime";
 }[] {
   return getAirPlayDevices().map((d) => {
     const ap2Capable = !!d.supportsAp2;
@@ -1568,6 +1584,7 @@ export function listAirPlayDevices(): {
         : undefined,
       ap2LatencyMs,
       encryption: getAirPlayEncryptionMode(d.id),
+      streamingMode: getAirPlayStreamingMode(d.id),
     };
   });
 }

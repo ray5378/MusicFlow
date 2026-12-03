@@ -48,6 +48,14 @@ vi.mock("../../src/services/airplay/ap2/hapCredentials.js", async (importOrigina
   };
 });
 
+// P2 C02:按设备协议偏好。替身让矩阵直接摆布模式(真实读 settings 会碰 DB)。
+const S = vi.hoisted(() => ({ modes: {} as Record<string, string> }));
+vi.mock("../../src/services/airplay/streamingPref.js", () => ({
+  STREAMING_MODE_SETTING_PREFIX: "airplay.streaming_mode.",
+  getAirPlayStreamingMode: (id: string) => S.modes[id] ?? "auto",
+  setAirPlayStreamingMode: () => {},
+}));
+
 import { selectAirPlayBridgeProtocol } from "../../src/services/airplay/control.js";
 import { PROTOCOL_CAPS, type BridgeProtocol } from "../../src/services/airplay/rates.js";
 
@@ -58,6 +66,7 @@ beforeEach(() => {
   H.creds.clear();
   H.state.deviceThrows = false;
   H.state.credsThrows = false;
+  for (const k of Object.keys(S.modes)) delete S.modes[k];
   delete process.env[FLAG];
 });
 
@@ -115,6 +124,41 @@ describe("selectAirPlayBridgeProtocol · 四条判据矩阵", () => {
     H.devices["ap2-paired"] = { id: "ap2-paired", supportsAp2: true, disabled: true };
     H.creds.add("ap2-paired");
     expect(selectAirPlayBridgeProtocol("ap2-paired")).toBe("ap2-realtime");
+  });
+});
+
+describe("selectAirPlayBridgeProtocol · P2 C02 per-device streaming_mode", () => {
+  it("强制 raop:AP2 已配对也走 AP1", () => {
+    H.devices["ap2-paired"] = { id: "ap2-paired", supportsAp2: true };
+    H.creds.add("ap2-paired");
+    S.modes["ap2-paired"] = "raop";
+    expect(selectAirPlayBridgeProtocol("ap2-paired")).toBe("raop");
+  });
+
+  it("强制 ap2-realtime:已配对设备生效", () => {
+    H.devices["ap2-paired"] = { id: "ap2-paired", supportsAp2: true };
+    H.creds.add("ap2-paired");
+    S.modes["ap2-paired"] = "ap2-realtime";
+    expect(selectAirPlayBridgeProtocol("ap2-paired")).toBe("ap2-realtime");
+  });
+
+  it("强制 ap2-realtime 但前提不满足(无能力/未配对/AP2-only)⇒ 回落 raop", () => {
+    H.devices.plain = { id: "plain", supportsAp2: false };
+    H.devices.unpaired = { id: "unpaired", supportsAp2: true };
+    H.devices.only = { id: "only", supportsAp2: true, ap2Only: true } as any;
+    H.creds.add("only");
+    for (const id of ["plain", "unpaired", "only"]) {
+      S.modes[id] = "ap2-realtime";
+      expect(selectAirPlayBridgeProtocol(id), id).toBe("raop");
+    }
+  });
+
+  it("env 总闸优先于 per-device 强制", () => {
+    H.devices["ap2-paired"] = { id: "ap2-paired", supportsAp2: true };
+    H.creds.add("ap2-paired");
+    S.modes["ap2-paired"] = "ap2-realtime";
+    process.env[FLAG] = "0";
+    expect(selectAirPlayBridgeProtocol("ap2-paired")).toBe("raop");
   });
 });
 
