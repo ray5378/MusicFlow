@@ -94,6 +94,7 @@ import {
   RaopPlayer,
   SAMPLE_RATE,
   CHUNK_LEN,
+  buildAuthSetupBody,
   type RaopSession,
 } from "../../src/services/airplay/raop.js";
 
@@ -254,6 +255,51 @@ describe("connect():RAOP 会话建立", () => {
     const announce = H.tcpSockets[0].written[0];
     expect(announce).toContain("a=rsaaeskey:");
     expect(announce).toContain("a=aesiv:");
+  });
+
+  // [C03] AP2 RAOP-compat:libraop 对 et∋4 的 MFi 设备在 ANNOUNCE 前做 auth-setup。
+  it("[C03] et 含 4：ANNOUNCE 前先 POST /auth-setup（0x01 + 32B X25519 公钥）", async () => {
+    H.tcpReplies.push([rtsp()]); // auth-setup 的 200
+    queueHandshake();
+    const p = new RaopPlayer({ host: HOST, et: "0,4" });
+    await p.connect();
+    const tcp = H.tcpSockets[0];
+    expect(tcp.written.length).toBe(4);
+    const req = tcp.written[0];
+    expect(req.split("\r\n")[0]).toMatch(/^POST rtsp:\/\/\S+ RTSP\/1\.0$/);
+    expect(req).toContain("Content-Type: application/octet-stream");
+    expect(req).toContain("Content-Length: 33");
+    const body = Buffer.from(req.slice(req.indexOf("\r\n\r\n") + 4), "latin1");
+    expect(body.length).toBe(33);
+    expect(body[0]).toBe(0x01);
+    expect(tcp.written[1]).toContain("ANNOUNCE ");
+  });
+
+  it("[C03] et 不含 4：不发送 auth-setup（保持 ANNOUNCE→SETUP→RECORD 三步）", async () => {
+    await connected({ et: "0,1" });
+    const tcp = H.tcpSockets[0];
+    expect(tcp.written.length).toBe(3);
+    expect(tcp.written[0]).toContain("ANNOUNCE ");
+  });
+
+  it("[C03] auth-setup 被拒(403)仍继续 ANNOUNCE（best-effort，不阻断起播）", async () => {
+    H.tcpReplies.push(["RTSP/1.0 403 Forbidden\r\n\r\n"]);
+    queueHandshake();
+    const p = new RaopPlayer({ host: HOST, et: "4" });
+    const s = await p.connect();
+    expect(s.session).toBe("SESS-1");
+    expect(H.tcpSockets[0].written.length).toBe(4);
+  });
+});
+
+describe("[C03] buildAuthSetupBody", () => {
+  it("0x01 + 32B X25519 公钥(每次随机)", () => {
+    const a = buildAuthSetupBody();
+    const b = buildAuthSetupBody();
+    expect(a.length).toBe(33);
+    expect(a[0]).toBe(0x01);
+    expect(a.subarray(1).length).toBe(32);
+    expect(a.subarray(1).equals(b.subarray(1))).toBe(false);
   });
 });
 

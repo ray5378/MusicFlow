@@ -170,9 +170,10 @@ app.put("/v1/airplay/devices/:deviceId/encryption", permMiddleware(PERM.RENDERER
   return c.json({ success: true, device: { id: dev.id, encryption: mode } });
 });
 
-// [P2 C02] 按设备桥协议偏好:auto / raop / ap2-realtime。
+// [P2 C02/C03] 按设备桥协议偏好:auto / raop / ap2-realtime / ap2-compat。
 //   auto = 既有判据(AP2 能力 + 已配对 ⇒ realtime,否则 raop);强制值用于排障与个例。
 //   ap2-realtime 需设备具备 AP2 能力、非 AP2-only 且已配对,否则写入无意义 ⇒ 400。
+//   ap2-compat = AP2 的 RAOP 兼容流(RAOP 传输 + et∋4 时 auth-setup),无额外前提。
 // 设置在**下一次建桥/重连**生效;当前会话不因切换而重建。
 // 管理播放器能力:renderer.manage。
 
@@ -180,8 +181,8 @@ app.put("/v1/airplay/devices/:deviceId/streaming-mode", permMiddleware(PERM.REND
   const deviceId = c.req.param("deviceId")!;
   const body = await c.req.json().catch(() => ({}));
   const mode = (body as any)?.mode;
-  if (mode !== "auto" && mode !== "raop" && mode !== "ap2-realtime") {
-    return c.json(apiError(BusinessErrorCode.INVALID_PARAM, "streaming mode 必须是 auto/raop/ap2-realtime"), 400);
+  if (mode !== "auto" && mode !== "raop" && mode !== "ap2-realtime" && mode !== "ap2-compat") {
+    return c.json(apiError(BusinessErrorCode.INVALID_PARAM, "streaming mode 必须是 auto/raop/ap2-realtime/ap2-compat"), 400);
   }
   const dev = listAirPlayDevices().find((d: any) => d.id === deviceId);
   if (!dev) return c.json(apiError(BusinessErrorCode.NOT_FOUND, "errors.renderer.deviceNotFound"), 404);

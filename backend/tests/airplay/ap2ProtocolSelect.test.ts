@@ -5,7 +5,7 @@
 //   ② 设备不存在 / supportsAp2 !== true ⇒ raop(protovers ≥ 1.1 是唯一有实测支撑的判据);
 //   ③ 未配对(无 hap_credentials)⇒ raop;
 //   ④ 否则 ⇒ ap2-realtime;
-//   A. 绝不返回 ap2-compat / ap2-buffered(前者与 raop 逐字段相同会诱发无意义分叉,
+//   A. 绝不返回 ap2-compat / ap2-buffered 作为**传输协议**(compat 是偏好,映射到 raop;
 //      后者仓内无实现 ⇒ 选中即无声);
 //   B. 纯查表、无副作用、**绝不抛异常**(DB/发现层任何异常一律回落 raop);
 //   C. disabled 不参与选择(准入由 isAirPlayMemberSelectable 负责,协议选择只管「怎么出声」)。
@@ -153,6 +153,19 @@ describe("selectAirPlayBridgeProtocol · P2 C02 per-device streaming_mode", () =
     }
   });
 
+  it("[C03] 强制 ap2-compat:无论能力/配对,都映射为 raop(RAOP 传输)", () => {
+    H.devices["ap2-paired"] = { id: "ap2-paired", supportsAp2: true };
+    H.creds.add("ap2-paired");
+    S.modes["ap2-paired"] = "ap2-compat";
+    expect(selectAirPlayBridgeProtocol("ap2-paired")).toBe("raop");
+    // 无 AP2 能力 / 设备不存在同样落到 raop(compat 不需要 native AP2 前提)。
+    H.devices.plain = { id: "plain", supportsAp2: false };
+    S.modes.plain = "ap2-compat";
+    expect(selectAirPlayBridgeProtocol("plain")).toBe("raop");
+    S.modes.ghost = "ap2-compat";
+    expect(selectAirPlayBridgeProtocol("ghost")).toBe("raop");
+  });
+
   it("env 总闸优先于 per-device 强制", () => {
     H.devices["ap2-paired"] = { id: "ap2-paired", supportsAp2: true };
     H.creds.add("ap2-paired");
@@ -196,9 +209,9 @@ describe("selectAirPlayBridgeProtocol · 契约(不抛 / 不选禁用协议)", (
     }
   });
 
-  it("A. ap2-compat 能力与 raop 逐字段相同(C03 评估依据:无独立实现价值)", () => {
-    // MA 的 ap2_compat = RAOP 传输 + AP2 会话/加密;本仓 RAOP 无 HAP 会话层,
-    // 若只把 compat 映射到 raop 传输,行为与 raop 完全一致 ⇒ 选择器保持禁选。
+  it("A. ap2-compat 能力与 raop 逐字段相同(C03:故 compat 映射为 raop,无独立传输)", () => {
+    // cliairplay compat = libraop RAOP + et∋4 的 auth-setup(raop.ts 已按 et 自动执行),
+    // 能力表与 raop 完全一致 ⇒ 选择器只把它当偏好并返回 raop。
     expect(PROTOCOL_CAPS["ap2-compat"]).toEqual(PROTOCOL_CAPS["raop"]);
   });
 

@@ -1333,9 +1333,10 @@ const AP2_BRIDGE_FLAG_KEY = "MUSICFLOW_AIRPLAY_AP2";
  *  按它们分流等于拿用户设备试错。`protovers ≥ 1.1` 已被发现层与配对链路消化过一圈
  *  (设备视图 ap2Capable / 未配对禁止入组),信噪比最高。
  *
- *  **为什么禁选 ap2-compat**:它(`PROTOCOL_CAPS`)与 `raop` 逐字段相同
- *  (rate 44100 / ntp / none / streamType 96)⇒ 只会诱出两条一模一样的代码路径,
- *  出问题时无法从日志区分走了哪条;要 AP1 就直说 `raop`。
+ *  **ap2-compat**:cliairplay 的 compat 流 = libraop RAOP 传输 + `et∋4` 时的
+ *  MFi auth-setup(见 libraop `rtspcl_auth_setup`),不是独立传输层。本仓 `raop`
+ *  路径已按 `et` 自动执行 auth-setup ⇒ compat 直接映射为 `raop`,保留它只为让
+ *  用户按 MA 习惯显式钉住「不要走 native AP2」。
  *  **为什么禁选 ap2-buffered**:仓内**没有**它的实现(streamType 103 + PTP 时钟),
  *  选中即无声。
  *
@@ -1350,6 +1351,9 @@ export function selectAirPlayBridgeProtocol(deviceId: string): BridgeProtocol {
     // P2 C02:按设备偏好。强制值只在前提满足时生效,否则 WARN 并回落 raop。
     const mode = getAirPlayStreamingMode(deviceId);
     if (mode === "raop") return "raop";
+    // [C03] compat = RAOP 传输( auth-setup 由 raop.ts 按 TXT et∋4 自动执行 );
+    // 放在 AP2 能力/凭据检查之前 —— compat 的目的正是绕开 native AP2。
+    if (mode === "ap2-compat") return "raop";
     const dev = getAirPlayDevice(deviceId);
     if (!dev || dev.supportsAp2 !== true) {
       if (mode === "ap2-realtime") log.warn(`[ap2] streaming_mode=ap2-realtime 但设备无 AP2 能力,回落 raop(device=${deviceId})`);
@@ -1594,8 +1598,8 @@ export function listAirPlayDevices(): {
   ap2LatencyMs: number;
   /** [P2 D03] RAOP 加密模式:auto = 按 TXT et;on/off = 用户强制。 */
   encryption: "auto" | "on" | "off";
-  /** [P2 C02] 桥协议偏好:auto = 既有判据;raop/ap2-realtime = 用户强制。 */
-  streamingMode: "auto" | "raop" | "ap2-realtime";
+  /** [P2 C02/C03] 桥协议偏好:auto = 既有判据;raop/ap2-realtime/ap2-compat = 用户强制。 */
+  streamingMode: "auto" | "raop" | "ap2-realtime" | "ap2-compat";
 }[] {
   return getAirPlayDevices().map((d) => {
     const ap2Capable = !!d.supportsAp2;

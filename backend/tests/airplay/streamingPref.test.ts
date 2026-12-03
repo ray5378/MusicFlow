@@ -16,11 +16,12 @@ beforeEach(() => {
 });
 
 describe("桥协议偏好(P2 C02)", () => {
-  it("parseStreamingMode:只接受 raop/ap2-realtime,其余 auto", () => {
+  it("parseStreamingMode:接受 raop/ap2-realtime/ap2-compat,其余 auto", () => {
     expect(parseStreamingMode("raop")).toBe("raop");
     expect(parseStreamingMode("ap2-realtime")).toBe("ap2-realtime");
+    expect(parseStreamingMode("ap2-compat")).toBe("ap2-compat");
     expect(parseStreamingMode("auto")).toBe("auto");
-    expect(parseStreamingMode("ap2-compat")).toBe("auto");
+    expect(parseStreamingMode("ap2-buffered")).toBe("auto");
     expect(parseStreamingMode(undefined)).toBe("auto");
   });
 
@@ -28,9 +29,11 @@ describe("桥协议偏好(P2 C02)", () => {
     expect(getAirPlayStreamingMode("dev-1")).toBe("auto");
     setAirPlayStreamingMode("dev-1", "raop");
     setAirPlayStreamingMode("dev-2", "ap2-realtime");
+    setAirPlayStreamingMode("dev-3", "ap2-compat");
     expect(getAirPlayStreamingMode("dev-1")).toBe("raop");
     expect(getAirPlayStreamingMode("dev-2")).toBe("ap2-realtime");
-    expect(getAirPlayStreamingMode("dev-3")).toBe("auto");
+    expect(getAirPlayStreamingMode("dev-3")).toBe("ap2-compat");
+    expect(getAirPlayStreamingMode("dev-4")).toBe("auto");
   });
 
   it("写回非法值收敛为 auto", () => {

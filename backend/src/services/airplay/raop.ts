@@ -18,7 +18,7 @@
 import * as net from "net";
 import * as dgram from "dgram";
 import { existsSync } from "node:fs";
-import { publicEncrypt, createPublicKey, randomBytes, constants, createCipheriv } from "crypto";
+import { publicEncrypt, createPublicKey, randomBytes, constants, createCipheriv, generateKeyPairSync } from "crypto";
 import { ntpFromHostUs, ntpToHostUs, nowUs } from "../../utils/hostClock.js";
 import { audibleAtUs, ntpToRtpMod, sendAtUs } from "./bridgeMath.js";
 import {
@@ -56,6 +56,18 @@ export const CHUNK_LEN = 352;              // frames per RTP packet (DEFAULT_FRA
 export const PCM_BYTES_PER_CHUNK = CHUNK_LEN * CHANNELS * (SAMPLE_SIZE / 8); // 1408
 export const RAOP_LATENCY_MIN = 11025;     // frames (libraop's LATENCY_MIN)
 export const NTP_EPOCH_DELTA = 2208988800; // seconds 1970→1900
+
+/** [C03] AP2 RAOP-compat：MFi 设备（TXT `et` 含 `4`）在 RTSP 通道上报 X25519 公钥。
+ *  与 libraop `rtspcl_auth_setup` 同语义：body = `0x01` + 32B X25519 公钥，
+ *  设备响应内容不使用；失败是 best-effort（不阻断后续 ANNOUNCE）。 */
+export function buildAuthSetupBody(): Buffer {
+  const { publicKey } = generateKeyPairSync("x25519");
+  const der = publicKey.export({ format: "der", type: "spki" });
+  const body = Buffer.alloc(33);
+  body[0] = 0x01;
+  der.copy(body, 1, der.length - 32);
+  return body;
+}
 
 /** 单条 RTSP 请求的默认超时(常规操作)。 */
 export const RTSP_TIMEOUT_MS = 10_000;
@@ -994,7 +1006,7 @@ export class RaopPlayer {
    * 「ATV/AirPlay 接收器连不上、一个字都放不出来」。用 230 上的 shairport 做 A/B 实测:
    * 无版本段 → 400;补上 `RTSP/1.0` → ANNOUNCE/SETUP/RECORD 全 200。
    */
-  private sendRtsp(method: string, body: string | null, contentType: string | null, extra: [string, string][] = []): Promise<{ status: number; headers: Record<string, string>; body: string }> {
+  private sendRtsp(method: string, body: string | Buffer | null, contentType: string | null, extra: [string, string][] = []): Promise<{ status: number; headers: Record<string, string>; body: string }> {
     if (!this.socket) return Promise.reject(new Error("RTSP socket closed"));
     this.rtspInFlight += 1;
     return new Promise((resolve, reject) => {
@@ -1008,15 +1020,16 @@ export class RaopPlayer {
       if (this.session) headers.push(["Session", this.session]);
       if (extra.length) headers.push(...extra);
       let head = ` ${this.url} RTSP/1.0\r\n`;
-      let payload = "";
-      let extraBody: Buffer | null = null;
+      // [C03] body 允许 Buffer(auth-setup 的 0x01+X25519 公钥是二进制);
+      // Content-Length 必须按实际字节数,文本仍走 latin1。
+      let payload: Buffer = Buffer.alloc(0);
       if (contentType && body !== null) {
-        payload = body;
-        head += `Content-Type: ${contentType}\r\nContent-Length: ${Buffer.byteLength(body)}\r\n`;
+        payload = Buffer.isBuffer(body) ? body : Buffer.from(body, "latin1");
+        head += `Content-Type: ${contentType}\r\nContent-Length: ${payload.length}\r\n`;
       }
       for (const [k, v] of headers) head += `${k}: ${v}\r\n`;
       head += "\r\n";
-      const req = Buffer.concat([Buffer.from(method + head, "latin1"), extraBody ?? Buffer.from(payload, "latin1")]);
+      const req = Buffer.concat([Buffer.from(method + head, "latin1"), payload]);
 
       let buf = "";
       let settled = false;
@@ -1196,6 +1209,17 @@ export class RaopPlayer {
     let controlPort = 0;
     let timingPort = 0;
     try {
+      // [C03] AP2 RAOP-compat：`et` 含 `4` 的 MFi 接收端要求先做 auth-setup
+      //（libraop: rtspcl_auth_setup 在 ANNOUNCE 之前）。best-effort：失败仅告警。
+      if (this.opts.et?.includes("4")) {
+        const tAuth = Date.now();
+        try {
+          await this.sendRtsp("POST", buildAuthSetupBody(), "application/octet-stream");
+          log.debug(`RTSP auth-setup ${Date.now() - tAuth}ms`);
+        } catch (e: any) {
+          log.warn(`[raop] auth-setup 失败(继续 RAOP): ${e?.message || e}`);
+        }
+      }
       const tAnnounce = Date.now();
       const announce = await this.sendRtsp("ANNOUNCE", this.sdp(), "application/sdp");
       this.session = announce.headers["session"] || null;
