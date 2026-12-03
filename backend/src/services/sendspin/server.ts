@@ -84,7 +84,7 @@ import type { PairingStore } from "./pairingStore.js";
 import type { PairingCoordinator } from "./pairServer.js";
 import type { BridgeBoundaryReason } from "../airplay/bridgeChannel.js";
 import type { BridgeSocketSpec } from "./bridgeAttach.js";
-import { BRIDGE_DEVICE_LEAD_CAP_US, BRIDGE_PCM_BYTES_PER_SEC, BRIDGE_QUEUE_HARD_CAP_MS, bridgePcmFrameBytes, bridgeSyncGroupTimelineEnabled } from "../airplay/rates.js";
+import { BRIDGE_DEVICE_LEAD_CAP_US, BRIDGE_QUEUE_HARD_CAP_MS, bridgePcmFrameBytes, bridgeSyncGroupTimelineEnabled } from "../airplay/rates.js";
 
 /** 桥投递句柄(sendspin 侧对一座桥的最小接口)。
  *  BridgeMember 满足该接口;单测用桩实现(纯内存)。 */
