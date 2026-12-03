@@ -1395,7 +1395,7 @@ export interface BridgeSessionOpts {
   /** v4.9.3(§音量语义):桥会话初始音量(0-100,player_groups 落库值,主进程下发)。
    *  undefined = 无组上下文,pushInitialVolume 回落 deviceVolume(旧行为)。 */
   initialVolume?: number;
-  /** [P1-01] DACP 遥控身份(主进程生成/登记;桥只透传进 RAOP 请求头)。 */
+  /** [P1-01] DACP 遥控身份(主进程生成/登记;桥透传进 RAOP/AP2 请求头)。 */
   activeRemote?: string;
   dacpId?: string;
   /** 2026-11-11:无组上下文时的设备落库音量/静音(主进程从 airplay_device_state 解析后下发)。
@@ -1714,6 +1714,9 @@ export class BridgeSession {
       host: this.opts.host ?? "",
       port: this.opts.port ?? 5000,
       controllerId: ap2.controllerId,
+      // [P1-01 收尾] AP2 遥控身份必须与主进程登记的 DACP-ID/Active-Remote 一致。
+      dacpId: this.opts.dacpId,
+      activeRemote: this.opts.activeRemote,
       creds: ap2.credsHex,
       // 组泵侧恒 48k;ap2-realtime 声明 48k ⇒ resampled=false ⇒ 不做群延迟补偿。
       sourceRate: SENDSPIN_RATE,

@@ -116,6 +116,11 @@ export interface Ap2StreamOptions {
   preferredRate?: number;
   spf?: number; // 默认 352
   hkp?: number; // 2=HomeKit 凭据会话、4=transient
+  /** [P1-01 收尾] DACP 遥控身份(必须与主进程 `_dacp._tcp` 的 DACP-ID 一致;
+   *  缺省回落 controllerId,保持旧行为)。 */
+  dacpId?: string;
+  /** [P1-01 收尾] 设备稳定 Active-Remote(主进程登记;缺省回落 controllerId 前 10 位)。 */
+  activeRemote?: string;
   /** 声明给接收端的最小延迟（样本数，默认 11025）。接收端据此算抖动缓冲大小
    *  （bed: buffer = latencyMin*7/spf + 1）。0 → 1 包缓冲（LAN 直连实测用）。 */
   latencyMin?: number;
@@ -194,6 +199,17 @@ export class Ap2StreamSession {
     this.encoder = new AlacEncoder({ spf: this.opts.spf });
     this.streamKey = options.shk ?? randomBytes(32);
     this.trace = AP2_TRACE_ON ? new Ap2OpenTrace(options.controllerId) : null;
+  }
+
+  /** [P1-01 收尾] 所有 AP2 RTSP 请求共用同一 DACP 身份。
+   *  旧实现用 controllerId 冒充 DACP-ID / Active-Remote,主进程 `_dacp._tcp`
+   *  登记的不是这个值 ⇒ AP2 设备的遥控按键路由不回来。 */
+  private commonHeaders(): { dacpId: string; activeRemote: string; hkp: number } {
+    return {
+      dacpId: this.opts.dacpId || this.opts.controllerId,
+      activeRemote: this.opts.activeRemote || this.opts.controllerId.slice(0, 10),
+      hkp: this.opts.hkp ?? 2,
+    };
   }
 
   get streamInfo(): Ap2StreamInfo | null {
@@ -281,7 +297,7 @@ export class Ap2StreamSession {
       client.on("close", this.onClientClose);
       client.on("error", this.onClientError);
 
-      const common = { dacpId: controllerId, activeRemote: controllerId.slice(0, 10), hkp: this.opts.hkp ?? 2 };
+      const common = this.commonHeaders();
       const url = `rtsp://${host}/${this.streamConnId}`;
 
       // 1) SETUP(session)
@@ -494,11 +510,7 @@ export class Ap2StreamSession {
         await this.client.request({
           method: "TEARDOWN",
           url: `rtsp://${this.opts.host}/${this.streamConnId}`,
-          common: {
-            dacpId: this.opts.controllerId,
-            activeRemote: this.opts.controllerId.slice(0, 10),
-            hkp: this.opts.hkp ?? 2,
-          },
+          common: this.commonHeaders(),
           timeoutMs: 2000,
         });
       } catch (e) {
@@ -518,11 +530,7 @@ export class Ap2StreamSession {
     void client.request({
       method: "SET_PARAMETER",
       url: `rtsp://${this.opts.host}/${this.streamConnId}`,
-      common: {
-        dacpId: this.opts.controllerId,
-        activeRemote: this.opts.controllerId.slice(0, 10),
-        hkp: this.opts.hkp ?? 2,
-      },
+      common: this.commonHeaders(),
       contentType: "text/parameters",
       body: `volume: ${value.toFixed(6)}\r\n`,
       timeoutMs: 5000,
