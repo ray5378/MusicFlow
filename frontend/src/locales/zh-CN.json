@@ -1223,7 +1223,7 @@
     "sendspinWriteFailed": "写入设备音量失败",
     "delayMemberTitle": "成员延迟补偿",
     "delayMemberLabel": "补偿",
-    "delayMemberHint": "正数 = 这台设备更晚出声，负数 = 更早。AirPlay 成员保存后自动重建桥会话生效（约 1–2 秒静音）；Sendspin 成员帧级实时生效。组内每台设备独立设置，互不影响",
+    "delayMemberHint": "正数 = 这台设备更晚出声，负数 = 更早。AirPlay 成员保存后原地生效（平移时间线映射，不重建会话、不中断声音；个别设备运行中不采纳时下次会话自动生效）；Sendspin 成员帧级实时生效。组内每台设备独立设置，互不影响",
     "delayReset": "重置为 0",
     "delayApply": "保存并生效",
     "delayTestStart": "测试延迟",

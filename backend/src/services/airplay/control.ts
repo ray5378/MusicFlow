@@ -548,6 +548,34 @@ export async function bridgeNudgeDelayDevice(deviceId: string, deltaUs: number):
   return ok;
 }
 
+/** [C-13] 主进程编排:自动重锚执行端 —— 把某成员的**系统校准位移**设为 correctionUs
+ *  (相对用户补偿的绝对量,不是增量)。
+ *
+ *  链路:memberSkew 检测到跨成员偏移 >30ms 且持续 4s → planMemberSkewCorrections
+ *  给出每个成员应施加的累计校准量 → 本函数读当前用户补偿(delayCalib)并相加 →
+ *  bridgeSetDelayDevice → 子进程 applyAnchorShift → RaopPlayer.retimeByUs 原地平移
+ *  RTP↔NTP 映射(**不重建 RTSP 会话、不产生静音**)。
+ *
+ *  用绝对值而非增量:桥会话 stats 会回传实际生效的校准量,重置/重建后自动归零,
+ *  不会在主进程里累积出脏值。AP2 出口 applyAnchorShift 是 no-op,调用方已按 AP2 过滤。
+ *  @returns true = 有桥会话且已接受。 */
+export async function bridgeSetMemberSkewCorrection(deviceId: string, correctionUs: number): Promise<boolean> {
+  const v = Number(correctionUs);
+  if (!Number.isFinite(v)) return false;
+  let baseUs = 0;
+  try {
+    // groupIdOfBridgeMember 在 protocolPlayer(它静态 import 本文件)⇒ 动态 import 防环
+    const gid = await import("../group/protocolPlayer.js").then((m) => m.groupIdOfBridgeMember(deviceId));
+    if (gid) baseUs = Math.round(getMemberDelayMs(gid, `airplay:${deviceId}`) * 1000);
+  } catch { /* 无组上下文 ⇒ 只下发校准量 */ }
+  const target = baseUs + Math.round(v);
+  const ok = await bridgeSetDelayDevice(deviceId, target);
+  if (!ok) {
+    log.warn(`[bridge-skew] device=${deviceId} 自动重锚下发失败 targetShiftUs=${target}`);
+  }
+  return ok;
+}
+
 /** 主进程编排:改某台 AirPlay 的成员补偿的**必生效**路径(D9,2026-11-01)。
  *  重建该设备侧 RTSP 会话(TEARDOWN → 新 ANNOUNCE/SETUP/RECORD),让设备重新吃一次
  *  RTP↔NTP 映射 —— SYNC 无回执,实测 GGMM 只在 RECORD 时采纳映射,运行中改值不保证生效。

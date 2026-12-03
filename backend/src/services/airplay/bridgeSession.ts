@@ -1506,6 +1506,10 @@ export class BridgeSession {
    *  基线的变化」而非绝对偏移 —— AP2 偏移是 Unix 域、RAOP 是 host 单调域,绝对值
    *  不可比;但两者「设备时钟跳变引起的出声时刻平移」同义。新锚点/新代次时重置。 */
   private clockOffsetBaselineUs: number | null = null;
+  /** [C-13] 会话建立时的用户补偿基线(µs):opts.anchorShiftUs 只在构造时代表用户值,
+   *  之后 applyAnchorShift 写入的是「用户值 + 系统校准」;差值即系统校准量,随
+   *  bridgeStats.skewCorrectionUs 上报主进程做跨成员自动重锚。 */
+  private readonly anchorBaseShiftUs: number;
   /** AP2 链路断开原因(`ev=link-loss` 的 reason;非空 ⇒ degraded,主进程看门狗摘桥)。 */
   private ap2LinkLoss: string | null = null;
   /** 因 sendAt 过久被丢弃的 AP2 块数(诊断口径,与 RAOP 的 latePackets 并列)。 */
@@ -1672,6 +1676,7 @@ export class BridgeSession {
     this.outPcmFormat = opts.protocol === "ap2-realtime" && this.pcmFormat === "s24le" ? "s24le" : "s16le";
     this.outFrameBytes = bridgePcmBytesPerSample(this.outPcmFormat) * 2;
     this.resampler = outRate === SENDSPIN_RATE ? null : new PolyphaseResampler(SENDSPIN_RATE, outRate, 2);
+    this.anchorBaseShiftUs = Math.round(opts.anchorShiftUs ?? 0);
   }
 
   get listeningOn(): string | null {
@@ -1904,6 +1909,15 @@ export class BridgeSession {
     if (this.clockOffsetBaselineUs === null) this.clockOffsetBaselineUs = off;
     const delta = off - this.clockOffsetBaselineUs;
     return delta === 0 ? 0 : -delta; // 归零:避免 -0 参与比较/序列化
+  }
+
+  /** [C-13] 本会话已施加的系统校准位移(µs,正 = 更晚出声):opts.anchorShiftUs 在
+   *  构造时是用户补偿基线,之后 applyAnchorShift 的增量即系统校准量。会话重建/用户
+   *  重设补偿后新 session 会重新以用户值为基线 ⇒ 校准量自然清零。 */
+  private skewCorrectionUs(): number {
+    const cur = Math.round(this.opts.anchorShiftUs ?? 0);
+    const v = cur - this.anchorBaseShiftUs;
+    return v === 0 ? 0 : v;
   }
 
   /** AP2 初始音量(dB,0-100 标尺 → -30..0dB,静音 → -144):与 RAOP 同源(主进程下发的
@@ -3641,6 +3655,7 @@ export class BridgeSession {
         // (frontier 已落后墙钟),归 0 让下游「余量」判据不会被负值反噬。
         deviceLeadMs: Math.max(0, Math.round(deltaUs / 1000)),
         memberSkewUs: skewUs,
+        skewCorrectionUs: this.skewCorrectionUs(),
         timingCapability: capReport.capability,
         timingCapabilityDirty: capReport.dirty,
         availability,
@@ -4336,6 +4351,9 @@ type BridgeStatsSink = (row: {
   /** [P1-04] 相对本流起播基线的设备时钟漂移(µs,正 = 更晚出声;null = 不可测)。
    *  主进程据此跨组内成员比较,>30ms 判定失步并告警。 */
   memberSkewUs: number | null;
+  /** [C-13] 本会话已施加的系统校准位移(µs,正 = 更晚出声;0 = 未校准)。
+   *  主进程用「memberSkewUs + 本值」算有效偏移并自动重锚。 */
+  skewCorrectionUs: number;
   /** 2026-12-01:该设备的 timing 能力判定(unknown=首次连接待判定)。 */
   timingCapability?: TimingHeartbeatCapability;
   /** true = 本 tick 刚发生 capable↔none 变化,主进程据此写 settings(只写一次)。 */

@@ -9,12 +9,15 @@
 import { beforeEach, describe, expect, it } from "vitest";
 
 import {
+  MEMBER_SKEW_CORRECT_TOLERANCE_US,
   MEMBER_SKEW_HOLDOFF_MAX_MS,
+  MEMBER_SKEW_MAX_STEP_US,
   MEMBER_SKEW_SAMPLE_FRESH_MS,
   MEMBER_SKEW_SETTLE_MS,
   MEMBER_SKEW_TOLERANCE_US,
   advanceMemberSkewState,
   evaluateMemberSkew,
+  planMemberSkewCorrections,
   resetMemberSkewForTest,
   type MemberSkewSample,
 } from "../../src/services/airplay/memberSkew.js";
@@ -84,6 +87,15 @@ describe("evaluateMemberSkew:阈值与样本口径", () => {
     expect(evaluateMemberSkew({ a: sample(0) }, ["a"], NOW)).toBeNull();
     expect(evaluateMemberSkew({ a: sample(0) }, ["a", "b"], NOW)).toBeNull();
   });
+
+  it("★ 已施加校准量计入有效偏移:校准后极差回到阈值内 ⇒ 不再判失步", () => {
+    const r = evaluateMemberSkew(
+      { a: { skewUs: 40_000, atMs: NOW, appliedUs: -40_000 }, b: sample(0) },
+      ["a", "b"],
+      NOW,
+    );
+    expect(r).toBeNull();
+  });
 });
 
 describe("advanceMemberSkewState:4s settle + 60s→900s 退避", () => {
@@ -129,6 +141,64 @@ describe("advanceMemberSkewState:4s settle + 60s→900s 退避", () => {
       t += MEMBER_SKEW_HOLDOFF_MAX_MS;
     }
     expect(MEMBER_SKEW_HOLDOFF_MAX_MS).toBe(900_000);
+  });
+});
+
+describe("planMemberSkewCorrections:C-13 自动重锚计划", () => {
+  it("★ 0/40ms ⇒ 以中位数 20ms 为目标,两侧各平移 20ms(相对齐)", () => {
+    const plan = planMemberSkewCorrections({ a: sample(0), b: sample(40_000) }, ["a", "b"], NOW);
+    expect(plan).toHaveLength(2);
+    const a = plan.find((c) => c.deviceId === "a")!;
+    const b = plan.find((c) => c.deviceId === "b")!;
+    expect(a.skip).toBeUndefined();
+    expect(a.deltaUs).toBe(20_000);
+    expect(b.deltaUs).toBe(-20_000);
+    expect(a.nextCorrectionUs).toBe(20_000);
+    expect(b.nextCorrectionUs).toBe(-20_000);
+  });
+
+  it("极差 20ms(样本阈值内)⇒ 残差小于半容差,不动作", () => {
+    const plan = planMemberSkewCorrections({ a: sample(0), b: sample(20_000) }, ["a", "b"], NOW);
+    expect(plan).toHaveLength(0);
+  });
+
+  it("★ 已施加校准量计入有效偏移:raw 40ms + applied -40ms ⇒ 已对齐,不重复拉", () => {
+    const plan = planMemberSkewCorrections(
+      { a: { skewUs: 40_000, atMs: NOW, appliedUs: -40_000 }, b: sample(0) },
+      ["a", "b"],
+      NOW,
+    );
+    expect(plan).toHaveLength(0);
+  });
+
+  it("AP2 成员只留痕 skip=ap2,不改校准量", () => {
+    const plan = planMemberSkewCorrections(
+      { a: sample(0), b: { skewUs: 100_000, atMs: NOW, isAp2: true } },
+      ["a", "b"],
+      NOW,
+    );
+    const b = plan.find((c) => c.deviceId === "b")!;
+    expect(b.skip).toBe("ap2");
+    expect(b.deltaUs).toBe(0);
+    expect(b.nextCorrectionUs).toBe(0);
+  });
+
+  it("★ 超出单次上限(2s)⇒ skip=too-large,交给会话看门狗", () => {
+    const plan = planMemberSkewCorrections({ a: sample(0), b: sample(5_000_000) }, ["a", "b"], NOW);
+    const b = plan.find((c) => c.deviceId === "b")!;
+    expect(b.skip).toBe("too-large");
+    expect(b.nextCorrectionUs).toBe(0);
+  });
+
+  it("半容差是 15ms;恰好 15ms 不动作(避免噪声抖动)", () => {
+    expect(MEMBER_SKEW_CORRECT_TOLERANCE_US).toBe(15_000);
+    const plan = planMemberSkewCorrections({ a: sample(0), b: sample(30_000) }, ["a", "b"], NOW);
+    // 中位数 15ms ⇒ 残差 ±15ms,不触发
+    expect(plan).toHaveLength(0);
+  });
+
+  it("单次 delta 上限与常量一致", () => {
+    expect(MEMBER_SKEW_MAX_STEP_US).toBe(2_000_000);
   });
 });
 

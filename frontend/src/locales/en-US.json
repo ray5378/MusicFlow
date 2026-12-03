@@ -1223,7 +1223,7 @@
     "sendspinWriteFailed": "Failed to write the device volume",
     "delayMemberTitle": "Member delay offset",
     "delayMemberLabel": "Offset",
-    "delayMemberHint": "Positive = this device sounds later, negative = earlier. AirPlay members rebuild the bridge session on save (~1-2 s of silence); Sendspin members apply live per frame. Each device in the group is set independently",
+    "delayMemberHint": "Positive = this device sounds later, negative = earlier. AirPlay members apply in place on save (the timeline mapping is shifted; no session rebuild, no audio interruption). If a device ignores it while playing, the value takes effect on the next session. Sendspin members apply live per frame. Each device in the group is set independently",
     "delayReset": "Reset to 0",
     "delayApply": "Save and apply",
     "delayTestStart": "Test delay",

@@ -71,6 +71,8 @@ export class AirplayChildController extends ChildRpcHost<AirplayChildToParent, A
           deviceLeadMs: row.deviceLeadMs,
           // [P1-04] 相对起播基线的设备时钟漂移(µs;主进程跨成员比较失步)。
           memberSkewUs: row.memberSkewUs,
+          // [C-13] 已施加的系统校准位移(µs;主进程算有效偏移并自动重锚)。
+          skewCorrectionUs: row.skewCorrectionUs,
           // 2026-12-01:timing 能力判定(unknown=首次连接待判定;dirty=刚变化,主进程落库)。
           timingCapability: row.timingCapability,
           timingCapabilityDirty: row.timingCapabilityDirty,
