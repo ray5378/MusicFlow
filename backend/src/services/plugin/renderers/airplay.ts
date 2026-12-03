@@ -159,8 +159,9 @@ export const airplayRendererPlugin: RendererPlugin = {
       type: "airplay",
       available: d.available,
       meta: {
-        manufacturer: d.am || "AirPlay",
-        model: d.am || "RAOP",
+        // [A10] TXT manufacturer/model 优先,其次 am;都没有才回落协议占位。
+        manufacturer: d.manufacturer || d.am || "AirPlay",
+        model: d.deviceModel || d.am || "RAOP",
         hasVolumeControl: true,
         supportsRsa: d.supportsRsa,
         supportsAp2: d.supportsAp2,

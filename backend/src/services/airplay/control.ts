@@ -1501,7 +1501,10 @@ async function isAirPlayGroupMember(deviceId: string): Promise<boolean> {
 
 export function listAirPlayDevices(): {
   id: string; name: string; alias: string; displayName: string;
-  available: boolean; disabled: boolean; supportsRsa: boolean; am?: string; host: string; port: number;
+  available: boolean; disabled: boolean; supportsRsa: boolean; am?: string;
+  /** [A10] TXT manufacturer/model(卡片优先展示,缺省回落 am)。 */
+  manufacturer?: string; deviceModel?: string;
+  host: string; port: number;
   /** AP2 能力标记(E2):仅当设备同时广播 `_airplay._tcp` 且 protovers ≥ 1.1。
    *  **不改变投屏路径** —— E3~E5 落地前仍一律走 AP1。 */
   supportsAp2: boolean;
@@ -1535,7 +1538,9 @@ export function listAirPlayDevices(): {
       id: d.id, name: d.name, alias: d.alias || "",
       displayName: (d.alias || d.name).trim(),
       available: d.available, disabled: !!d.disabled,
-      supportsRsa: d.supportsRsa, am: d.am, host: d.host, port: d.port,
+      supportsRsa: d.supportsRsa, am: d.am,
+      manufacturer: d.manufacturer, deviceModel: d.deviceModel,
+      host: d.host, port: d.port,
       supportsAp2: !!d.supportsAp2, // 与 ap2Capable 同值(守卫钉住这一行,勿改表达式形态)
       ap2Capable,
       ap2Paired,

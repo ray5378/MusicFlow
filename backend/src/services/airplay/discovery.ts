@@ -62,6 +62,10 @@ export interface AirPlayDevice {
   pk?: string;         // TXT pk — device RSA public key (base64)
   et?: string;         // TXT et — "0,1" typical (1 = RSA-encrypted RAOP)
   am?: string;         // TXT am — model name
+  /** [A10] TXT manufacturer — 厂商名(优先于 am 用于设备卡片)。 */
+  manufacturer?: string;
+  /** [A10] TXT model — 型号(优先于 am 用于设备卡片)。 */
+  deviceModel?: string;
   /** TXT md — 元数据能力:「0」文本 /「1」封面 /「2」PROGRESS(RAOP,P1-06)。
    *  缺省 = 设备未广播;发送侧按全开处理(见 metadata.parseWantsMetadata)。 */
   md?: string;
@@ -375,6 +379,8 @@ function upsertAp2(svc: Service): void {
     pk: txt.pk || undefined,
     et: txt.et || undefined,
     am: txt.am || txt.model || undefined,
+    manufacturer: txt.manufacturer || undefined,
+    deviceModel: txt.model || undefined,
     flags: txt.flags !== undefined ? txt.flags : undefined,
     supportsRsa: (txt.et || "").includes("1"),
     supportsAp2: false, // 由 applyAp2 依 protovers 填
@@ -458,6 +464,8 @@ function upsert(svc: Service, available = true): void {
     pk: txt.pk || undefined,
     et: et || undefined,
     am: txt.am || txt["am"] || undefined,
+    manufacturer: txt.manufacturer || undefined,
+    deviceModel: txt.model || undefined,
     md: txt.md || txt["md"] || undefined,
     psgid: txt.psgid || txt["psgid"] || undefined,
     psgtp: txt.psgtp || txt["psgtp"] || undefined,

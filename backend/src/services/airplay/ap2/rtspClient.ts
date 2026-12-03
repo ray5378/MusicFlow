@@ -52,8 +52,11 @@ export class RtspError extends Error {
 export interface RtspCommonHeaders {
   dacpId: string;
   activeRemote: string;
-  /** X-Apple-HKP（2=HomeKit pair-verify 会话、4=transient）。 */
+  /** X-Apple-HKP（3=PIN pair-setup 会话、2=HomeKit pair-verify、4=transient）。
+   *  [B05] OS 27 在 PIN 阶段要求 3,否则接收端不显示 PIN。 */
   hkp: number;
+  /** [B05] X-Apple-Client-Name（PIN 阶段显示在接收端;缺省不发）。 */
+  clientName?: string;
 }
 
 type BodySource = Buffer | string | null;
@@ -108,6 +111,7 @@ export function buildRequest(opts: {
     `Active-Remote: ${opts.common.activeRemote}`,
     `X-Apple-HKP: ${opts.common.hkp}`,
   ];
+  if (opts.common.clientName) lines.push(`X-Apple-Client-Name: ${opts.common.clientName}`);
   if (opts.contentType) lines.push(`Content-Type: ${opts.contentType}`);
   if (opts.extraHeaders) {
     for (const [k, v] of Object.entries(opts.extraHeaders)) lines.push(`${k}: ${v}`);

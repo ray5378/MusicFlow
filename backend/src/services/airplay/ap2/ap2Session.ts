@@ -37,7 +37,14 @@ export async function pairNewDevice(opts: {
   const client = new Ap2RtspClient();
   try {
     await client.connect(opts.host, opts.port);
-    const common: RtspCommonHeaders = { dacpId: opts.controllerId, activeRemote: "ap0000000000", hkp: 2 };
+    // [B05] PIN 阶段：OS 27 要求 X-Apple-HKP:3 + X-Apple-Client-Name 才显示 PIN；
+    // 流阶段（SETUP/RECORD）仍用 hkp:2（见 ap2Stream.commonHeaders）。
+    const common: RtspCommonHeaders = {
+      dacpId: opts.controllerId,
+      activeRemote: "ap0000000000",
+      hkp: 3,
+      clientName: "MusicFlow",
+    };
     // /pair-pin-start：bed 侧初始化 HAP 对象并展示 PIN（cliairplay 同款序列）。
     await client.request({
       method: "POST",

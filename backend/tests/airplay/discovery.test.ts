@@ -212,6 +212,17 @@ describe("设备解析与事件", () => {
     expect(getAirPlayDevices()[0].am).toBe("NewModel");
   });
 
+  it("[A10] TXT manufacturer/model 单独记录(卡片优先展示),am 仍保留", () => {
+    startAirPlayDiscovery();
+    M.browsers[0].emit("up", svc({
+      txt: { et: "0,1", manufacturer: "Apple Inc.", model: "AudioAccessory5,1", am: "HomePod" },
+    }));
+    const d = getAirPlayDevices()[0]!;
+    expect(d.manufacturer).toBe("Apple Inc.");
+    expect(d.deviceModel).toBe("AudioAccessory5,1");
+    expect(d.am).toBe("HomePod");
+  });
+
   it("订阅者抛错不影响其它订阅者(事件分发有兜底)", () => {
     onAirPlayEvent(() => { throw new Error("subscriber boom"); });
     startAirPlayDiscovery();

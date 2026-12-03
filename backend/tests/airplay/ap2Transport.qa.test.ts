@@ -293,6 +293,20 @@ describe("RTSP 请求构造与响应解析", () => {
     expect(wire).toEqual(Buffer.concat([Buffer.from(expected, "latin1"), body]));
   });
 
+  it("[B05] PIN 阶段携带 X-Apple-HKP:3 + X-Apple-Client-Name", () => {
+    const wire = buildRequest({
+      method: "POST",
+      url: "/pair-pin-start",
+      cseq: 1,
+      common: { ...COMMON, hkp: 3, clientName: "MusicFlow" },
+      contentType: "application/octet-stream",
+      body: Buffer.alloc(0),
+    });
+    const head = wire.toString("latin1").split("\r\n\r\n")[0]!;
+    expect(head).toContain("X-Apple-HKP: 3");
+    expect(head).toContain("X-Apple-Client-Name: MusicFlow");
+  });
+
   it("HttpFramer：头/体跨包、背靠背两报文", () => {
     const msg1 = Buffer.from("RTSP/1.0 200 OK\r\nCSeq: 1\r\nContent-Length: 4\r\n\r\nabcd", "latin1");
     const msg2 = Buffer.from("RTSP/1.0 401 Unauthorized\r\nCSeq: 2\r\nContent-Length: 0\r\n\r\n", "latin1");
