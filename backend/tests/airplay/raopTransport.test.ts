@@ -85,6 +85,9 @@ vi.mock("net", () => ({
     setImmediate(() => onConnect());
     return s;
   },
+  // P2 A11/D03:raop 用 net.isIP 决定 udp4/udp6 与 SDP 地址族 —— 真实 net API 的
+  // 一部分,假体必须补齐(否则 bindUdp 直接抛 TypeError)。
+  isIP: (s: string) => (/^\d+\.\d+\.\d+\.\d+$/.test(s) ? 4 : String(s).includes(":") ? 6 : 0),
 }));
 
 import {

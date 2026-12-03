@@ -43,6 +43,7 @@ import {
   getAirPlayVolumeState,
   saveAirPlayVolumeState,
 } from "../../services/airplay/deviceState.js";
+import { setAirPlayEncryptionMode } from "../../services/airplay/encryptionPref.js";
 
 /** 配对失败码 → HTTP 状态(用户可读懂的分类:入参/超时/落库/上游)。 */
 const AP2_PAIR_HTTP_STATUS: Record<AirPlayPairErrorCode, 400 | 500 | 502 | 504> = {
@@ -146,6 +147,26 @@ app.put("/v1/airplay/devices/:deviceId/ap2-latency", permMiddleware(PERM.RENDERE
       ap2LatencyMs: getAirPlayVolumeState(deviceId)?.ap2LatencyMs ?? 0,
     },
   });
+});
+
+// [P2 D03] 按设备 RAOP 加密模式。
+// Body: { mode: "auto" | "on" | "off" }
+//   auto = 沿 TXT `et` 判定(旧行为);on = 强制 RSA/AES;off = 强制明文(排障)。
+// 仅对 RAOP 出口生效(AP2 自带加密协商,不受影响)。设置在**下一次 RECORD**
+// (新播放/重连/重建)生效;暖复用不拆当前会话。
+// 管理播放器能力:renderer.manage。
+
+app.put("/v1/airplay/devices/:deviceId/encryption", permMiddleware(PERM.RENDERER_MANAGE), async (c) => {
+  const deviceId = c.req.param("deviceId")!;
+  const body = await c.req.json().catch(() => ({}));
+  const mode = (body as any)?.mode;
+  if (mode !== "auto" && mode !== "on" && mode !== "off") {
+    return c.json(apiError(BusinessErrorCode.INVALID_PARAM, "encryption 必须是 auto/on/off"), 400);
+  }
+  const dev = listAirPlayDevices().find((d: any) => d.id === deviceId);
+  if (!dev) return c.json(apiError(BusinessErrorCode.NOT_FOUND, "errors.renderer.deviceNotFound"), 404);
+  setAirPlayEncryptionMode(deviceId, mode);
+  return c.json({ success: true, device: { id: dev.id, encryption: mode } });
 });
 
 // 删除 AirPlay 设备(通常删除离线的)。同时清理:设备队列、peer、DB 记录。

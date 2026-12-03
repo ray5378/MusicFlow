@@ -37,6 +37,7 @@ import {
   RAOP_SAFETY_MS,
 } from "./rates.js";
 import { rtspUrlHost } from "./hostAddr.js";
+import type { AirPlayEncryptionMode } from "./encryptionMode.js";
 import { createLogger } from "../../utils/logger.js";
 
 const log = createLogger("RAOP");
@@ -407,6 +408,9 @@ export interface RaopConnectOptions {
   et?: string;
   /** Force RSA encryption path even if the device doesn't advertise it. */
   forceRsa?: boolean;
+  /** P2 D03:auto = 沿旧行为(et 含 1);on/off = 按用户设置强制。
+   *  设备 et 缺失但实际支持 RSA 时用 on;排障时用 off。 */
+  encryptionMode?: AirPlayEncryptionMode;
   sampleRate?: number;
   /** 设备标识,**仅用于日志定位**(2026-10-30 D 组)。
    *  240 上多台 AirPlay 成员的 NTP 回包会混进同一条 `timing reply` 序列,日志不带
@@ -843,7 +847,11 @@ export class RaopPlayer {
     };
     this.activeRemote = opts.activeRemote || String(randomBytes(4).readUInt32BE(0));
     this.dacpId = opts.dacpId || "";
-    this.rsa = !!opts.forceRsa || !!opts.et?.includes("1");
+    this.rsa = opts.encryptionMode === "on"
+      ? true
+      : opts.encryptionMode === "off"
+        ? false
+        : (!!opts.forceRsa || !!opts.et?.includes("1"));
     this.sid = String(Math.floor(Math.random() * 1e10)).padStart(10, "0");
     this.clientInstance = (Math.random() * 0xffffffffffffffff).toString(16).padStart(16, "0");
     const chal = randomBytes(16);

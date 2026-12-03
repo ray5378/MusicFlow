@@ -1420,6 +1420,8 @@ export interface BridgeSessionOpts {
   /** P2 F06:当前曲目 Now Playing(主进程从组队列/队列项解析后下发;子进程不碰 DB)。
    *  暖复用(--warm)时由 applyNowPlaying 刷新;每次新代次 streamBridge 定锚后下发。 */
   metadata?: BridgeMetadataPayload;
+  /** P2 D03:RAOP 加密偏好(auto|on|off);子进程只消费,来源是主进程 settings。 */
+  encryption?: "auto" | "on" | "off";
 }
 
 export interface BridgeSessionStats {
@@ -1672,6 +1674,7 @@ export class BridgeSession {
       port: this.opts.port ?? 5000,
       pk: this.opts.pk,
       et: this.opts.et,
+      encryptionMode: this.opts.encryption,
       deviceId: this.opts.deviceId,
       activeRemote: this.opts.activeRemote,
       dacpId: this.opts.dacpId,
@@ -2983,6 +2986,7 @@ export class BridgeSession {
         port: this.opts.port ?? 5000,
         pk: this.opts.pk,
         et: this.opts.et,
+        encryptionMode: this.opts.encryption,
         deviceId: this.opts.deviceId,
         activeRemote: this.opts.activeRemote,
         dacpId: this.opts.dacpId,
@@ -4378,6 +4382,8 @@ export class BridgeSessionManager {
       prev.applyAnchorShift(opts.anchorShiftUs ?? 0);
       // P2 F06:暖复用会话按新曲目刷新 Now Playing(会话对象跨曲复用,opts 是唯一入口)。
       prev.applyNowPlaying(opts.metadata);
+      // P2 D03:加密偏好在下次 RECORD(重连/重建)时生效 —— 暖复用不拆当前会话。
+      prev.opts.encryption = opts.encryption;
       // D8(2026-11-01):旧会话内容轴已被本地跳段污染(skippedFrames>0)⇒ 暖复用必须重锚。
       // 否则 `bridgeSkipFrames` 平移过的 startTs 会跟着会话带进新代次 —— 240 实测该偏移
       // 跨换歌粘住(2.95s 分裂),且 tick 一直报旧 anchorUs。

@@ -31,6 +31,7 @@ import { getAirPlayVolumeState, saveAirPlayVolumeState, deleteAirPlayVolumeState
 import { bridgeSocketPath } from "./bridgeChannel.js";
 import type { BridgeProtocol } from "./rates.js";
 import { coverArtUrlOf, fetchArtwork, parseWantsMetadata, type BridgeMetadataPayload } from "./metadata.js";
+import { getAirPlayEncryptionMode } from "./encryptionPref.js";
 import {
   activeRemoteForDevice,
   getDacpId,
@@ -463,6 +464,8 @@ export async function bridgePrepareDevice(
     // P2 F06:当前曲目元数据(文本/时长/封面绝对 URL);桥侧在每次新代次起流时
     // SET_PARAMETER 下发。undefined = 无队列信息,桥侧不发(保持旧行为)。
     metadata: opts?.metadata,
+    // P2 D03:按设备的 RAOP 加密偏好(auto|on|off);子进程据此覆盖 et 自动判定。
+    encryption: getAirPlayEncryptionMode(deviceId),
   });
   registerBridgeOwner(deviceId, token, groupId ?? null);
   registerDacpSession(activeRemote, deviceId);
@@ -846,6 +849,8 @@ async function startSession(opts: AirPlayCastOptions, seekSec?: number): Promise
     port: dev.port,
     pk: dev.pk,
     et: dev.et,
+    // P2 D03:按设备加密偏好(仅 RAOP 生效;auto 保持旧行为)。
+    encryptionMode: getAirPlayEncryptionMode(opts.deviceId),
     deviceId: opts.deviceId,
     activeRemote: activeRemoteForDevice(opts.deviceId),
     dacpId: getDacpId(),
@@ -1534,6 +1539,8 @@ export function listAirPlayDevices(): {
   ap2?: { features?: string; srcvers?: string; protovers?: string; gid?: string; flags?: string; model?: string };
   /** [C-14/O-03] 按设备的 AP2 抖动缓冲深度(ms):0 = 自动;仅 AP2 capable 有值。 */
   ap2LatencyMs: number;
+  /** [P2 D03] RAOP 加密模式:auto = 按 TXT et;on/off = 用户强制。 */
+  encryption: "auto" | "on" | "off";
 }[] {
   return getAirPlayDevices().map((d) => {
     const ap2Capable = !!d.supportsAp2;
@@ -1560,6 +1567,7 @@ export function listAirPlayDevices(): {
         ? { features: d.ap2.features, srcvers: d.ap2.srcvers, protovers: d.ap2.protovers, gid: d.ap2.gid, flags: d.ap2.flags, model: d.ap2.model }
         : undefined,
       ap2LatencyMs,
+      encryption: getAirPlayEncryptionMode(d.id),
     };
   });
 }

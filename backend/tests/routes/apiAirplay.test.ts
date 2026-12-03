@@ -49,6 +49,7 @@ vi.mock("../../src/services/airplay/deviceState.js", async (importOriginal) => {
 });
 
 import { registerAirplay } from "../../src/routes/api/airplay.js";
+import { getAirPlayEncryptionMode } from "../../src/services/airplay/encryptionPref.js";
 
 const app = new Hono();
 app.use("/rest/api/*", authMiddleware);
@@ -148,6 +149,27 @@ describe("airplay 域:AP2 缓冲深度（C-14/O-03）", () => {
     expect(deviceStateMock.saveAirPlayVolumeState).toHaveBeenCalledWith("ap1", { ap2LatencyMs: 0 });
     const denied = await call("bob", "PUT", "/v1/airplay/devices/ap1/ap2-latency", { latencyMs: 600 });
     expect(denied.status).toBe(403);
+  });
+});
+
+describe("airplay 域:RAOP 加密模式（P2 D03）", () => {
+  it("非法值 400 / 设备不存在 404 / 成功按设备写设置", async () => {
+    const bad = await call("alice", "PUT", "/v1/airplay/devices/ap1/encryption", { mode: "yes" });
+    expect(bad.status).toBe(400);
+    const missing = await call("alice", "PUT", "/v1/airplay/devices/nope/encryption", { mode: "on" });
+    expect(missing.status).toBe(404);
+    const ok = await call("alice", "PUT", "/v1/airplay/devices/ap1/encryption", { mode: "on" });
+    expect(ok.status).toBe(200);
+    expect(ok.body.device).toMatchObject({ id: "ap1", encryption: "on" });
+    expect(getAirPlayEncryptionMode("ap1")).toBe("on");
+  });
+
+  it("off/auto 可切换;普通用户无 renderer.manage ⇒ 403", async () => {
+    expect((await call("alice", "PUT", "/v1/airplay/devices/ap1/encryption", { mode: "off" })).status).toBe(200);
+    expect(getAirPlayEncryptionMode("ap1")).toBe("off");
+    expect((await call("alice", "PUT", "/v1/airplay/devices/ap1/encryption", { mode: "auto" })).status).toBe(200);
+    expect(getAirPlayEncryptionMode("ap1")).toBe("auto");
+    expect((await call("bob", "PUT", "/v1/airplay/devices/ap1/encryption", { mode: "on" })).status).toBe(403);
   });
 });
 

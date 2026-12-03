@@ -12,6 +12,7 @@ import type { HostToChild, ChildToHost, StateEnvelope } from "../rendererHost/ip
 import type { AirplaySessionMirrorRow } from "./sessionRuntime.js";
 import type { BridgeProtocol } from "./rates.js";
 import type { BridgeMetadataPayload } from "./metadata.js";
+import type { AirPlayEncryptionMode } from "./encryptionMode.js";
 
 // 业务侧常用的载荷类型从一处透出(type-only,运行时无 import)。
 export type { AirplayCastArgs, AirplaySessionMirrorRow, AirplayRuntimeHooks, AirplaySessionEndInfo } from "./sessionRuntime.js";
@@ -122,6 +123,9 @@ export interface BridgePrepareArgs {
    *  后下发 —— 子进程不碰 DB/队列。桥会话在 RAOP RECORD 后、每次新代次起流时下发;
    *  AP2 出口没有元数据通道,忽略。 */
   metadata?: BridgeMetadataPayload;
+  /** P2 D03:RAOP 加密模式(用户按设备设置;auto = 按 TXT `et` 判定)。
+   *  主进程从 settings 解析后下发,子进程只消费。 */
+  encryption?: AirPlayEncryptionMode;
 }
 
 /** bridgePrepare 返回。Phase 3:桥会话已对设备完成 RTSP 握手(或 dry 模式仅 listener);
