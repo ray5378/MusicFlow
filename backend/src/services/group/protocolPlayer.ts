@@ -13,6 +13,7 @@ import { getBridgeLeadMs } from "../airplay/bridgeSession.js";
 import { createAirPlayPlayerForDevice } from "../airplay/protocolPlayer.js";
 import { getAirPlayStatus, isAirPlayDeviceDisabled, isAirplayBridgeEnabled, isBridgeOwned, hasActiveSession, bridgePrepareDevice, bridgeStopDevice, bridgeManualDevice, selectAirPlayBridgeProtocol } from "../airplay/control.js";
 import { bridgeSocketPath } from "../airplay/bridgeChannel.js";
+import { shouldEvictDeadBridgeMember } from "../airplay/bridgeSource.js";
 import { raopProbeDevice, retryBridgePrepareWithProbe, isBridgeHandshakeDeviceError } from "../airplay/raopProbe.js";
 import { getAirPlayDevice, rescanAirPlayDevices } from "../airplay/discovery.js";
 import { airplayLinkAvailability } from "../airplay/bridgeHealth.js";
@@ -300,24 +301,77 @@ export function stopBridgeDegradeWatchdog(): void {
   }
 }
 
-/** 单轮降级检查:读 airplay 子进程的桥会话快照(`bridgeStatus`),把
- *  `degraded=true` 的会话逐个降级。全程 best-effort(子进程没跑 ⇒ 无动作)。 */
-export async function checkBridgeDegradedOnce(): Promise<number> {
+/** [P1-05 死成员淘汰] 泵侧桥句柄连续非 live 超时 / permanent-loss ⇒ 摘桥并标记本曲不可用。
+ *  与 `degradeBridgeMember` 的区别:那是 airplay 侧链路断(会话知道自己死了);
+ *  这里处理泵侧视角的「设备已死但没有任何一侧主动收尾」(socket 半开/设备断电无
+ *  byebye/句柄僵死),旧行为只会 5s/30s 无限重连、组里永远留一个静默成员。
+ *  标记走 `bridgeUnavailable`(与 D7 同语义):本曲不再重建,下一曲 prepare 成功即自动恢复。 */
+export async function evictDeadBridgeMember(deviceId: string, reason: string): Promise<boolean> {
+  const groupId = groupIdOfBridgeMember(deviceId);
+  if (groupId === null) return false;
+  const left = await bridgeLeaveMember(groupId, deviceId).catch((e) => {
+    log.warn(`[group][bridge] ${groupId}: 死成员摘桥异常 device=${deviceId}: ${(e as Error)?.message || e}`);
+    return false;
+  });
+  if (!left) return false;
+  bridgeUnavailable.set(deviceId, { at: Date.now(), reason: `bridge-dead: ${reason}` });
+  log.warn(`[group][bridge] ${groupId}: 死成员淘汰 device=${deviceId} reason=${reason}(本曲不播放,下曲重新建桥)`);
+  return true;
+}
+
+/** 单轮检查:泵侧桥事实源(`sendspinBridgeStatus`)里连续非 live / permanent-loss
+ *  的成员逐个淘汰。best-effort(fork 未运行 ⇒ 空数组 ⇒ 无动作)。 */
+export async function checkPumpDeadMembersOnce(): Promise<number> {
   if (activeBridgeRoutes.size === 0) return 0;
-  const { airplaySupervisor } = await import("../airplay/supervisor.js");
-  if (!airplaySupervisor.isRunning()) return 0;
-  type Row = { deviceId: string; token: string; degraded?: boolean; linkLoss?: string | null };
+  type Row = { group: string; deviceId: string; state: string | null; downMs?: number | null; permanentLoss?: boolean };
   let rows: Row[] = [];
   try {
-    rows = await airplaySupervisor.rpc<Row[]>("bridgeStatus");
+    const { sendspinBridgeStatus } = await import("../sendspin/index.js");
+    rows = await sendspinBridgeStatus();
   } catch {
-    return 0; // 子进程重启中:下一轮再看
+    return 0; // sendspin 子进程重启中:下一轮再看
   }
+  const byKey = new Map(rows.map((r) => [`${r.group}/${r.deviceId}`, r]));
   let n = 0;
-  for (const r of rows) {
-    if (!r?.degraded) continue;
-    if (await degradeBridgeMember(r.deviceId, r.token, r.linkLoss ?? "ap2-link-loss")) n++;
+  for (const [groupId, route] of [...activeBridgeRoutes]) {
+    const gname = sendspinGroupName(groupId);
+    for (const spec of [...route]) {
+      const row = byKey.get(`${gname}/${spec.deviceId}`);
+      if (!row) continue; // 泵侧已无句柄:交给 60s 路由对账
+      if (!shouldEvictDeadBridgeMember(row)) continue;
+      const reason = row.permanentLoss === true
+        ? "permanent-loss(socket 文件消失)"
+        : `down ${Math.round((row.downMs ?? 0) / 1000)}s (state=${row.state})`;
+      if (await evictDeadBridgeMember(spec.deviceId, reason)) n++;
+    }
   }
+  if (n > 0) log.warn(`[group][bridge] 死成员淘汰本轮 ${n} 台`);
+  return n;
+}
+
+/** 单轮降级检查:① airplay 侧 link-loss(`degraded=true`);② 泵侧死成员(P1-05)。
+ *  全程 best-effort(任一侧子进程没跑 ⇒ 该部分无动作)。 */
+export async function checkBridgeDegradedOnce(): Promise<number> {
+  let n = 0;
+  if (activeBridgeRoutes.size > 0) {
+    try {
+      const { airplaySupervisor } = await import("../airplay/supervisor.js");
+      if (airplaySupervisor.isRunning()) {
+        type Row = { deviceId: string; token: string; degraded?: boolean; linkLoss?: string | null };
+        let rows: Row[] = [];
+        try {
+          rows = await airplaySupervisor.rpc<Row[]>("bridgeStatus");
+        } catch {
+          rows = []; // 子进程重启中:下一轮再看
+        }
+        for (const r of rows) {
+          if (!r?.degraded) continue;
+          if (await degradeBridgeMember(r.deviceId, r.token, r.linkLoss ?? "ap2-link-loss")) n++;
+        }
+      }
+    } catch { /* 降级链失败不挡死成员淘汰 */ }
+  }
+  n += await checkPumpDeadMembersOnce();
   return n;
 }
 

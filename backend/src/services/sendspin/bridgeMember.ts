@@ -45,6 +45,10 @@ export interface BridgeMemberStats {
   /** 恒 0:禁止丢最旧帧(宁断不错位),用例钉住。 */
   droppedFrames: number;
   reconnects: number;
+  /** [P1-05] 连续非 live 时长(ms;0 = live/未启动)。 */
+  downMs: number;
+  /** [P1-05] 是否已上报 permanent-loss(socket 文件消失,重连注定失败)。 */
+  permanentLoss: boolean;
 }
 
 export interface BridgeMemberOpts {
@@ -83,6 +87,11 @@ export class BridgeMember {
   /** 组泵暂停指示(Phase 5 §5.4):经 HEARTBEAT flags bit1 下发,airplay 侧据此
    *  冻结推流(不写静音/不计 latePackets),区别于链路死亡 stalled。 */
   private pausedForBridge = false;
+  /** [P1-05 死成员淘汰] 首次离开 live 的时刻(0 = 当前 live/未启动);主进程
+   *  watchdog 据此判定「连续非 live 超时」。 */
+  private downSinceMs = 0;
+  /** [P1-05] 是否已上报 permanent-loss(ENOENT 连败,socket 文件消失,重连注定失败)。 */
+  private permanentLossFlag = false;
 
   constructor(opts: BridgeMemberOpts) {
     this.opts = opts;
@@ -95,7 +104,18 @@ export class BridgeMember {
         this.pausedForBridge || Date.now() - this.lastPushAtMs > this.pumpIdleMs,
       connect: () => this.connectTcp(),
       onConnected: (sock) => this.onConnected(sock),
-      onStateChange: opts.onStateChange,
+      // [P1-05] 在主进程可观测的健康度上包一层:记录「连续非 live 起点」与
+      // permanent-loss 标记,供 watchdog 淘汰死成员;不改变原有回调语义。
+      onStateChange: (state, info) => {
+        if (state === "live" || state === "idle") {
+          this.downSinceMs = 0;
+          this.permanentLossFlag = false;
+        } else {
+          if (this.downSinceMs === 0) this.downSinceMs = Date.now();
+          if (info?.reason?.startsWith("permanent-loss")) this.permanentLossFlag = true;
+        }
+        this.opts.onStateChange?.(state, info);
+      },
       onBackpressure: opts.onBackpressure,
       onHardCap: opts.onHardCapStall,
       backoffDelayMs: opts.backoffDelayMs,
@@ -175,6 +195,8 @@ export class BridgeMember {
       sentFrames: s.sentFrames,
       droppedFrames: 0, // 禁止丢最旧帧:实现里不存在丢弃路径,用例钉住
       reconnects: s.reconnects,
+      downMs: this.downSinceMs > 0 ? Date.now() - this.downSinceMs : 0,
+      permanentLoss: this.permanentLossFlag,
     };
   }
 

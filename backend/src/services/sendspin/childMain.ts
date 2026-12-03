@@ -282,6 +282,9 @@ export class SendspinChildController extends ChildRpcHost<SendspinChildToParent,
               sentFrames: st?.sentFrames ?? null,
               maxQueueMs: st?.maxQueueMs ?? null,
               droppedFrames: st?.droppedFrames ?? null,
+              // [P1-05] 死成员淘汰依据(主进程 watchdog 读)。
+              downMs: st?.downMs ?? null,
+              permanentLoss: st?.permanentLoss ?? false,
             });
           }
         }

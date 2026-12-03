@@ -947,17 +947,27 @@ export async function sendspinGroupSetPlaybackRate(
   return setPlaybackRateCore(getServer(), groupName, rate);
 }
 
+/** 泵侧组桥状态行(对账/观测/死成员淘汰共用)。 */
+export type SendspinBridgeStatusRow = {
+  group: string;
+  deviceId: string;
+  generation: number | null;
+  state: string | null;
+  /** [P1-05] 连续非 live 时长(ms;null/缺省 = 未知,不参与淘汰)。 */
+  downMs?: number | null;
+  /** [P1-05] 永久丢链(socket 文件消失,重连注定失败)。 */
+  permanentLoss?: boolean;
+};
+
 /** 泵侧组桥事实源(对账/观测用):全部组桥句柄扁平快照。
  *  fork → rpc bridgeStatus(子进程侧事实);in-proc → 直读本地 server。 */
-export async function sendspinBridgeStatus(): Promise<
-  Array<{ group: string; deviceId: string; generation: number | null; state: string | null }>
-> {
+export async function sendspinBridgeStatus(): Promise<SendspinBridgeStatusRow[]> {
   if (isForkMode()) {
     if (!sendspinSupervisor.isRunning()) return [];
-    return sendspinSupervisor.rpc<Array<{ group: string; deviceId: string; generation: number | null; state: string | null }>>("bridgeStatus");
+    return sendspinSupervisor.rpc<SendspinBridgeStatusRow[]>("bridgeStatus");
   }
   const srv = getServer();
-  const out: Array<{ group: string; deviceId: string; generation: number | null; state: string | null }> = [];
+  const out: SendspinBridgeStatusRow[] = [];
   if (!srv) return out;
   for (const g of srv.groups.values()) {
     for (const [deviceId, h] of g.bridges ?? []) {
@@ -967,6 +977,8 @@ export async function sendspinBridgeStatus(): Promise<
         deviceId,
         generation: typeof h.generation === "number" ? h.generation : null,
         state: st?.state ?? null,
+        downMs: st?.downMs ?? null,
+        permanentLoss: st?.permanentLoss === true,
       });
     }
   }

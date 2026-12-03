@@ -115,6 +115,12 @@ export interface SendspinBridgeHandle {
     /** 发送侧排队峰值毫秒数(字节口径,MIN-05)。仅诊断。 */
     maxQueueMs?: number;
     droppedFrames?: number;
+    /** [P1-05] 连续非 live 时长(ms;缺省 = 未知,不参与淘汰判定)。 */
+    downMs?: number;
+    /** [P1-05] socket 文件消失等永久丢链标记。 */
+    permanentLoss?: boolean;
+    /** [P1-05] 累计重连次数(诊断)。 */
+    reconnects?: number;
   };
 }
 

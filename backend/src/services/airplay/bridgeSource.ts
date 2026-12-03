@@ -22,6 +22,23 @@ import {
 
 export type BridgeLinkState = "idle" | "connecting" | "live" | "stalled";
 
+/** [P1-05 死成员淘汰] 连续非 live 的淘汰阈值(ms):覆盖 airplay 子进程重启后
+ *  `rebuildBridgeRoutes` 的退避重连窗口(5s→30s),30s 内不误杀。 */
+export const BRIDGE_MEMBER_DOWN_EVICT_MS = 30_000;
+
+/** [P1-05] 泵侧桥成员「死亡」判据(纯函数,主进程 watchdog 与单测共用):
+ *  - live / idle(已停止)⇒ 不淘汰;idle 的句柄清理归路由对账;
+ *  - permanent-loss(ENOENT 连败 ⇒ socket 文件消失,重连注定失败)⇒ 立即淘汰;
+ *  - 其余非 live 连续 ≥ downEvictMs ⇒ 淘汰(设备失联/句柄僵死)。 */
+export function shouldEvictDeadBridgeMember(
+  row: { state?: string | null; downMs?: number | null; permanentLoss?: boolean | null },
+  downEvictMs: number = BRIDGE_MEMBER_DOWN_EVICT_MS,
+): boolean {
+  if (row.state === "live" || row.state === "idle") return false;
+  if (row.permanentLoss === true) return true;
+  return typeof row.downMs === "number" && Number.isFinite(row.downMs) && row.downMs >= downEvictMs;
+}
+
 /** socket 最小接口(真 net.Socket 与测试 Stub 均满足)。 */
 export interface BridgeSocketLike {
   write(data: Uint8Array): boolean;
