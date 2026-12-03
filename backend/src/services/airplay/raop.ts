@@ -2033,7 +2033,7 @@ export class RaopPlayer {
   }
 
   /** 新会话起播时的内容起点(秒):只重锚 RTP 时间线与上报位置,**不发 FLUSH**。
-   *  用于「seek 走完整重建」路径 —— 新 RTSP 会话刚建立,没有旧时间线需要冲刷。
+   *  用于「seek 时无活会话、只能新起会话」路径 —— 新 RTSP 会话刚建立,没有旧时间线需要冲刷。
    *  (2026-10-21:HiVi 对 FLUSH 后的原地重锚处理不正确 → 拖动后无声,故 seek 改重建。) */
   setStartPosition(seekSec: number): void {
     this.startTs = seekStartTs(this.baseTs, seekSec, this.opts.sampleRate, CHUNK_LEN);

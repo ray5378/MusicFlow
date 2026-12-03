@@ -988,12 +988,7 @@ describe("暂停 / 恢复 / 停止", () => {
 
 // ===========================================================================
 describe("Seek", () => {
-  // 2026-10-21:默认 seek 已改为「完整重建会话」;本组保留的是
-  // AIRPLAY_SEEK_INPLACE=1 的实验路径(原地换解码器),故组内统一置位。
-  let prevInPlace: string | undefined;
-  beforeEach(() => { prevInPlace = process.env.AIRPLAY_SEEK_INPLACE; process.env.AIRPLAY_SEEK_INPLACE = "1"; });
-  afterEach(() => { if (prevInPlace === undefined) delete process.env.AIRPLAY_SEEK_INPLACE; else process.env.AIRPLAY_SEEK_INPLACE = prevInPlace; });
-
+  // 对齐 MA:默认即原地 FLUSH 重锚(换 decoder、保留 RTSP 会话),无旧开关分支。
   it("seekAirPlay:负数当 0 处理(catch-up/无效输入不能把进度搞坏)", async () => {
     const player = await seedSession();
     player.prepareSeek.mockImplementationOnce(async () => { player.endStream(); });
@@ -1644,24 +1639,18 @@ describe("播放链路时序(PLAYING 立即上报 / IDLE 真实落点 / 过期�
 });
 
 // ===========================================================================
-// 默认 seek 路径(未设 AIRPLAY_SEEK_INPLACE):完整重建会话 + 按目标秒重锚时间线
+// 默认 seek 路径:原地 FLUSH 重锚(对齐 MA;旧「完整重建 + AIRPLAY_SEEK_INPLACE」已删除)
 // ===========================================================================
-describe("Seek(默认):完整重建会话 + setStartPosition", () => {
-  it("未设 AIRPLAY_SEEK_INPLACE → 不调 prepareSeek,而是重建会话并按目标秒锚定", async () => {
-    delete process.env.AIRPLAY_SEEK_INPLACE;
+describe("Seek(默认):原地 FLUSH 重锚 + 换 decoder", () => {
+  it("默认就走 prepareSeek,不重建 RTSP 会话", async () => {
     const player = await seedSession();
-    player.prepareSeek.mockClear();
+    player.prepareSeek.mockImplementationOnce(async () => { player.endStream(); });
     const before = decoder.spawnDecoder.mock.calls.length;
     await C.seekAirPlay(devId(), 65);
-    // 原地路径不得被走(否则 HiVi 对 FLUSH 后重锚处理不正确 → 无声)
-    expect(player.prepareSeek).not.toHaveBeenCalled();
-    // 新会话:新解码器 + 新 RaopPlayer,并按目标秒重锚 RTP 时间线
+    expect(player.prepareSeek).toHaveBeenCalledWith(65);
+    // 只换解码器:同一 RTSP 会话保留,不 TEARDOWN 重建
     expect(decoder.spawnDecoder.mock.calls.length).toBe(before + 1);
-    const p2 = S.players[S.players.length - 1];
-    expect(p2).not.toBe(player);
-    expect(p2.setStartPosition).toHaveBeenCalledWith(65);
-    // 旧会话必须被收掉(RTSP TEARDOWN),否则设备同时维护两路会话
-    expect(player.stop).toHaveBeenCalled();
+    expect(player.stop).not.toHaveBeenCalled();
   });
 });
 
@@ -1672,10 +1661,6 @@ describe("Seek(默认):完整重建会话 + setStartPosition", () => {
 // 修复 = 设备级串行闸(可重入)。下面钉住「绝不交错」。
 // ===========================================================================
 describe("设备级串行闸:并发 cast/seek 不交错建会话", () => {
-  let prevInPlace2: string | undefined;
-  beforeEach(() => { prevInPlace2 = process.env.AIRPLAY_SEEK_INPLACE; process.env.AIRPLAY_SEEK_INPLACE = "1"; });
-  afterEach(() => { if (prevInPlace2 === undefined) delete process.env.AIRPLAY_SEEK_INPLACE; else process.env.AIRPLAY_SEEK_INPLACE = prevInPlace2; });
-
   it("两次并发 cast(流转触发 + 用户点播)→ connect/spawn 严格成对串行", async () => {
     S.setDevices([dev()]);
     await Promise.all([

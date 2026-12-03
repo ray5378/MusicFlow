@@ -442,7 +442,7 @@ console.log("===== R12 SYNC 包 NTP 锚点:必须锚「推流墙钟」,不得把
   );
 }
 
-console.log("===== R13 seek 语义:默认完整重建 + seq 连续(禁止随机重置) =====");
+console.log("===== R13 seek 语义:默认原地 FLUSH 重锚(对齐 MA) + seq 连续 =====");
 {
   const raop = stripComments(read("backend/src/services/airplay/raop.ts"));
   check(
@@ -456,9 +456,9 @@ console.log("===== R13 seek 语义:默认完整重建 + seq 连续(禁止随机�
     "缺 setStartPosition",
   );
   check(
-    "seek 默认走完整重建(AIRPLAY_SEEK_INPLACE=1 才保留原地实验路径)",
-    /AIRPLAY_SEEK_INPLACE\s*!==\s*"1"/.test(ap),
-    "control.ts 的 seek 默认分支不是重建",
+    "seek 默认原地 FLUSH 重锚(旧开关 AIRPLAY_SEEK_INPLACE 已删除)",
+    !/AIRPLAY_SEEK_INPLACE/.test(ap) && /await s\.player\.prepareSeek\(t\)/.test(ap),
+    "control.ts 仍保留旧开关或默认不走原地 seek",
   );
   check(
     "重建起播时按 seek 目标重锚 RTP 时间线",

@@ -156,7 +156,7 @@ export class AirplaySessionRuntime {
       player.stop().catch(() => {});
       throw e;
     }
-    // seek 走完整重建时,新会话的 RTP 时间线按目标秒重锚(否则上报位置从 0 起算)。
+    // seek 时无活会话、只能新起会话时,RTP 时间线按目标秒重锚(否则上报位置从 0 起算)。
     if (a.seekSec !== undefined && Number.isFinite(a.seekSec) && a.seekSec > 0) {
       player.setStartPosition(a.seekSec);
     }

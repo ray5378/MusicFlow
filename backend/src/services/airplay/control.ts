@@ -851,7 +851,7 @@ async function startSession(opts: AirPlayCastOptions, seekSec?: number): Promise
   }
 
   // 重播输入同样走回环管道(同上:raw 直通会假 EOF/从头重连);回环地址幂等直通。
-  // seek 走**完整重建**时,新会话的 RTP 时间线要按目标秒重锚(否则上报位置从 0 起算)。
+  // seek 时无活会话、只能新起会话时,RTP 时间线要按目标秒重锚(否则上报位置从 0 起算)。
   if (seekSec !== undefined && Number.isFinite(seekSec) && seekSec > 0) {
     player.setStartPosition(seekSec);
   }
@@ -1760,21 +1760,8 @@ export async function seekAirPlay(deviceId: string, seconds: number): Promise<vo
 
 async function seekUnlocked(deviceId: string, seconds: number): Promise<void> {
   const t = Math.max(0, seconds);
-  // ⚠️ 默认走**完整重建**(2026-10-21 HiVi 真机:原地 seek 的 FLUSH 重锚后设备持续
-  // 认为缺包、时间线不推进 ⇒ 拖动后彻底无声)。重建 = TEARDOWN → 新 ANNOUNCE/SETUP/
-  // RECORD → 新 seq/rtptime/SSRC,设备行为确定;代价是 ~1.5s 静音。
-  // 原地 seek 保留为实验开关(AIRPLAY_SEEK_INPLACE=1),默认不走。
-  if (process.env.AIRPLAY_SEEK_INPLACE !== "1") {
-    if (isAirPlayForkMode()) {
-      const last = lastCast.get(deviceId);
-      if (last) await castUnlocked({ ...last, deviceId, seekSec: t });
-      return;
-    }
-    const last = lastCast.get(deviceId);
-    if (!last) return;
-    await startSession({ ...last, deviceId, seekSec: t }, t);
-    return;
-  }
+  // 对齐 MA:有活会话即**原地 FLUSH 重锚**(0 RECORD,只换 decoder);无活会话才重新起播。
+  // 2026-12-03 起删除「默认完整重建 + AIRPLAY_SEEK_INPLACE 开关」旧路径。
   if (isAirPlayForkMode()) {
     // 子进程内原地 seek(RTSP 会话与 RTP socket 不动,只换 decoder);拿不到可原地
     // seek 的会话(无会话 / 已被拆)则回落到「带 seekSec 重投」。
