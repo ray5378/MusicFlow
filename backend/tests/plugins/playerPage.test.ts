@@ -6,6 +6,7 @@ import type { PlayerPageContext, PlayerPageModuleSchema } from "../../src/plugin
 import { clientPageManifest, clientPagePlugin } from "../../src/services/plugin/playerPage/client.js";
 import { groupPageManifest, groupPagePlugin } from "../../src/services/plugin/playerPage/group.js";
 import { sendspinRendererPlugin } from "../../src/services/plugin/renderers/sendspin.js";
+import { airplayRendererPlugin } from "../../src/services/plugin/renderers/airplay.js";
 import { validatePlayerPageModules, validatePlayerPageRows } from "../../src/services/playerPage/schema.js";
 
 const { groupMock, delayMock, delayTestMock, airplayMock } = vi.hoisted(() => ({
@@ -97,6 +98,63 @@ describe("群组页:AP2 缓冲批量动作（C-14/O-03）", () => {
     airplayMock.listAirPlayDevices.mockReturnValue([]);
     const [row] = await groupPagePlugin.rows!("group", ctx);
     expect(row.actions.some((a) => a.component === "airplay-latency")).toBe(false);
+  });
+});
+
+describe("AirPlay 播放器页:MA 对齐配置回显（C03/C04）", () => {
+  it("路由 / 加密 / 24bit 标签与 hires 开关按设备能力下发", () => {
+    airplayMock.listAirPlayDevices.mockReturnValue([
+      {
+        id: "ap2h", displayName: "书房", host: "10.0.0.8", port: 7000,
+        ap2Capable: true, ap2Paired: true, supportsRsa: true,
+        streamingMode: "auto", encryption: "auto", hires: true, hiresSupported: true,
+      },
+      {
+        id: "ap1", displayName: "客厅", host: "10.0.0.9", port: 5000,
+        ap2Capable: false, ap2Paired: false, supportsRsa: false,
+        streamingMode: "auto", encryption: "off", hires: false, hiresSupported: false,
+      },
+      {
+        id: "compat", displayName: "Sonos", host: "10.0.0.10", port: 5000,
+        ap2Capable: true, ap2Paired: true, supportsRsa: true,
+        streamingMode: "ap2-compat", encryption: "on", hires: false, hiresSupported: false,
+      },
+    ]);
+    const rows = validatePlayerPageRows("airplay", airplayRendererPlugin.playerPageRows!("airplay", ctx));
+    const byId = (id: string) => rows.find((r) => r.key === `airplay:${id}`)!;
+
+    const ap2h = byId("ap2h");
+    expect(ap2h.tags.some((t) => t.textKey === "groups.airplayRouteAp2")).toBe(true);
+    expect(ap2h.tags.some((t) => t.textKey === "groups.airplayEncAuto")).toBe(true);
+    expect(ap2h.tags.find((t) => t.textKey === "groups.airplayHiresOn")?.type).toBe("success");
+    const hiresAct = ap2h.actions.find((a) => a.key === "hires")!;
+    expect(hiresAct.request).toMatchObject({
+      method: "PUT",
+      url: "/v1/airplay/devices/ap2h/hires",
+      body: { enabled: false },
+    });
+    expect(hiresAct.successKey).toBe("groups.airplayHiresDisabled");
+
+    const ap1 = byId("ap1");
+    expect(ap1.tags.some((t) => t.textKey === "groups.airplayRouteRaop")).toBe(true);
+    expect(ap1.tags.some((t) => t.textKey === "groups.airplayEncOff")).toBe(true);
+    expect(ap1.actions.some((a) => a.key === "hires")).toBe(false);
+
+    const compat = byId("compat");
+    expect(compat.tags.some((t) => t.textKey === "groups.airplayRouteCompat")).toBe(true);
+    expect(compat.tags.some((t) => t.textKey === "groups.airplayEncOn")).toBe(true);
+  });
+
+  it("强制 AP2 但未配对 ⇒ 回显回落 RAOP", () => {
+    airplayMock.listAirPlayDevices.mockReturnValue([
+      {
+        id: "unpaired", displayName: "卧室", host: "10.0.0.11", port: 7000,
+        ap2Capable: true, ap2Paired: false, supportsRsa: true,
+        streamingMode: "ap2-realtime", encryption: "auto", hires: false, hiresSupported: false,
+      },
+    ]);
+    const [row] = airplayRendererPlugin.playerPageRows!("airplay", ctx);
+    expect(row.tags.some((t) => t.textKey === "groups.airplayRouteRaop")).toBe(true);
   });
 });
 

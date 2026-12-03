@@ -217,6 +217,21 @@ export const airplayRendererPlugin: RendererPlugin = {
             componentProps: { deviceId: d.id, name: d.displayName, latencyMs: d.ap2LatencyMs ?? 0 },
           });
         }
+        // [C04 后续] 24bit hires 开关(桥 PCM s16le→s24le)。仅前置满足
+        // (AP2 realtime + 已配对)的设备可切换;其余设备后端会 400,故不下发。
+        if (ctx.perms.manage && d.hiresSupported) {
+          actions.push({
+            key: "hires",
+            labelKey: d.hires ? "groups.airplayHiresDisable" : "groups.airplayHiresEnable",
+            icon: "SlidersHorizontal",
+            request: {
+              method: "PUT",
+              url: `/v1/airplay/devices/${encodeURIComponent(d.id)}/hires`,
+              body: { enabled: !d.hires },
+            },
+            successKey: d.hires ? "groups.airplayHiresDisabled" : "groups.airplayHiresEnabled",
+          });
+        }
         // 与旧页一致:改名是**每用户显示名**(renderer.use 即可),不写全局设备 alias。
         if (ctx.perms.use) {
           actions.push({
@@ -249,6 +264,16 @@ export const airplayRendererPlugin: RendererPlugin = {
             });
           }
         }
+        // [C03/C04 后续] MA 对齐的按设备配置回显:实际路由 / 加密口径 / 24bit 载体。
+        // 路由按「用户模式 + 能力」折算,与 selectAirPlayBridgeProtocol 的判据一致
+        // (auto/强制 AP2 但未配对 ⇒ 回落 RAOP;compat 保留独立展示)。
+        const mode = d.streamingMode ?? "auto";
+        const route = mode === "ap2-compat"
+          ? "ap2-compat"
+          : (mode === "auto" || mode === "ap2-realtime") && d.ap2Capable && d.ap2Paired
+            ? "ap2-realtime"
+            : "raop";
+        const encryption = d.encryption ?? "auto";
         return {
           key: peerId,
           peerId,
@@ -261,6 +286,25 @@ export const airplayRendererPlugin: RendererPlugin = {
           tags: [
             ...(d.ap2Capable ? [{ text: "AP2", type: "info" as const }] : []),
             ...(d.ap2Capable ? [{ textKey: d.ap2Paired ? "groups.airplayPaired" : "groups.airplayUnpaired", type: "info" as const }] : []),
+            {
+              textKey: route === "ap2-realtime"
+                ? "groups.airplayRouteAp2"
+                : route === "ap2-compat"
+                  ? "groups.airplayRouteCompat"
+                  : "groups.airplayRouteRaop",
+              type: "info" as const,
+            },
+            {
+              textKey: encryption === "on"
+                ? "groups.airplayEncOn"
+                : encryption === "off"
+                  ? "groups.airplayEncOff"
+                  : "groups.airplayEncAuto",
+              type: "info" as const,
+            },
+            ...(d.hiresSupported
+              ? [{ textKey: d.hires ? "groups.airplayHiresOn" : "groups.airplayHiresOff", type: d.hires ? ("success" as const) : ("info" as const) }]
+              : []),
             // 链路状态与旧页一致:在网(mDNS 可见)才亮「已连接」。
             ...(d.available ? [{ textKey: "groups.airplayLinkOn", type: "success" as const }] : []),
             ...(d.available ? [] : [{ textKey: "groups.offline", type: "warning" as const }]),
