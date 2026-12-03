@@ -28,6 +28,7 @@ import { createAirPlaySession } from "./session.js";
 import type { AirplaySessionEndInfo } from "./sessionRuntime.js";
 import { createLogger } from "../../utils/logger.js";
 import { getAirPlayVolumeState, saveAirPlayVolumeState, deleteAirPlayVolumeState, DEFAULT_AIRPLAY_VOLUME } from "./deviceState.js";
+import { defaultVolumeForDevice } from "./volumeDefault.js";
 import { bridgeSocketPath } from "./bridgeChannel.js";
 import type { BridgeProtocol } from "./rates.js";
 import { coverArtUrlOf, fetchArtwork, parseWantsMetadata, type BridgeMetadataPayload } from "./metadata.js";
@@ -145,7 +146,7 @@ export function noteLocalVolumeCommand(deviceId: string): void {
  *  绝不能在这里直接写死缺省 —— 容器重启后 volumeState 为空,直接回 80 会让
  *  客户端把「缺省值」当成权威回推,把设备自身在重启前设好的音量覆盖掉
  *  (2026-10-21 现场:重启后 HiVi 被推成缺省音量)。有持久行就先用持久行,
- *  没有行(从未设置过)才用 DEFAULT_AIRPLAY_VOLUME,与改动前完全一致。 */
+ *  没有行(从未设置过)才用按设备家族的缺省值(P2 C10:普通 20 / shairport 80)。 */
 /** AirPlay 服务是否在运行(插件启用 = startAirPlayService 已调用)。
  *  停用后保持「内存清空 = 缺省值」的旧语义,不拿库值回填 —— 停用中的设备没有
  *  任何状态出口,回读库只会在插件页制造「关了还显示旧音量」的错觉。
@@ -157,7 +158,7 @@ function volumeStateOf(deviceId: string, supportsRsa: boolean) {
   if (hit) return hit;
   const saved = airPlayServiceActive ? getAirPlayVolumeState(deviceId) : null;
   const st = {
-    volume: saved?.volume ?? DEFAULT_AIRPLAY_VOLUME,
+    volume: saved?.volume ?? defaultVolumeForDevice(getAirPlayDevice(deviceId)),
     muted: saved?.muted ?? false,
     supportsRsa,
   };
@@ -455,8 +456,8 @@ export async function bridgePrepareDevice(
     initialVolume: opts?.initialVolume,
     // 2026-11-11:无组上下文时的设备落库音量/静音 —— 子进程不 import deviceState
     // (那条链会拉 db/index,在 import 时就多开一条 SQLite 连接),一律由主进程解析下发。
-    // 语义与改动前桥侧自读一致(无行 → 缺省 80 / 未静音)。
-    deviceVolume: volState?.volume ?? DEFAULT_AIRPLAY_VOLUME,
+    // 语义与改动前桥侧自读一致(无行 → 按设备家族:普通 20 / shairport 80;未静音)。
+    deviceVolume: volState?.volume ?? defaultVolumeForDevice(dev),
     deviceMuted: volState?.muted ?? false,
     // exp4:同 host DLNA renderer(主进程判定;undefined = 无,Linkplay 豁免不生效)。
     sameHostDlnaPeer: dlnaPeer,

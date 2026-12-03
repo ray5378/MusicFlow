@@ -1,6 +1,6 @@
 import { describe, it, expect, afterEach } from "vitest";
 import { isRendererForkMode } from "../../src/services/rendererHost/mode.js";
-import { DEFAULT_AIRPLAY_VOLUME } from "../../src/services/airplay/volumeDefault.js";
+import { DEFAULT_AIRPLAY_VOLUME, defaultVolumeForDevice } from "../../src/services/airplay/volumeDefault.js";
 
 // 常驻渲染器 fork 模式判定（leaf 零依赖）。注意 vitest 下 process.env.VITEST 已置位 → 永不真 fork。
 describe("isRendererForkMode", () => {
@@ -48,7 +48,15 @@ describe("isRendererForkMode", () => {
 });
 
 describe("DEFAULT_AIRPLAY_VOLUME", () => {
-  it("缺省音量恒为 80（主/子进程共用同一常量）", () => {
-    expect(DEFAULT_AIRPLAY_VOLUME).toBe(80);
+  it("P2 C10:普通设备缺省 20(对齐 MA FALLBACK_VOLUME)", () => {
+    expect(DEFAULT_AIRPLAY_VOLUME).toBe(20);
+  });
+
+  it("shairport 类接收器保留 80(Fix-1:20% 在软衰减上近乎无声)", () => {
+    expect(defaultVolumeForDevice({ model: "ShairportSync" })).toBe(80);
+    expect(defaultVolumeForDevice({ am: "ShairportSync@Home" })).toBe(80);
+    expect(defaultVolumeForDevice({ name: "shairport-sync 客厅" })).toBe(80);
+    expect(defaultVolumeForDevice({ model: "AudioAccessory5,1" })).toBe(20);
+    expect(defaultVolumeForDevice(undefined)).toBe(20);
   });
 });

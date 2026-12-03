@@ -884,8 +884,8 @@ describe("持久化(airplay_devices)", () => {
     await C.setAirPlayVolume(d.id, 33);
     expect(C.deleteAirPlayDeviceRecord(d.id)).toBe(true);
     expect(sqlite.prepare("SELECT 1 FROM airplay_devices WHERE id = ?").get(d.id)).toBeUndefined();
-    // volumeState 被清 → 重新读取回落到默认 80,而不是残留的 33
-    expect(C.getAirPlayStatus(d.id).volume).toBe(80);
+    // volumeState 被清 → 重新读取回落到默认 20(P2 C10;普通设备)
+    expect(C.getAirPlayStatus(d.id).volume).toBe(20);
     // lastCast 被清 → 无媒体信息可回显
     expect(C.getAirPlayPeerStatus(d.id).media).toBeUndefined();
     await vi.waitFor(() => expect(S.discovery.removeAirPlayDevice).toHaveBeenCalledWith(d.id));
@@ -1332,7 +1332,7 @@ describe("状态读取(getAirPlayStatus / peerStatus / sessionView)", () => {
     const st = C.getAirPlayStatus("b31-unknown");
     expect(st.name).toBe("b31-unknown");
     expect(st.playbackState).toBe(PlaybackState.IDLE);
-    expect(st.volume).toBe(80); // volumeState 的默认初值
+    expect(st.volume).toBe(20); // volumeState 的默认初值(P2 C10)
   });
 
   it("播放中 → PLAYING 并带推流节拍指标", async () => {
@@ -1478,8 +1478,8 @@ describe("服务开关(startAirPlayService / isAirPlayEnabled / stopAirPlayServi
     expect(S.discovery.stopAirPlayDiscovery).toHaveBeenCalled();
     // 内存设备列表被清空 → 连查询都读不到了(不能留着僵尸设备)
     await vi.waitFor(() => expect(S.discovery.removeAirPlayDevice).toHaveBeenCalledWith(d.id));
-    // 内存态清空 → 音量回到默认 80
-    expect(C.getAirPlayStatus(d.id).volume).toBe(80);
+    // 内存态清空 → 音量回到默认 20(P2 C10)
+    expect(C.getAirPlayStatus(d.id).volume).toBe(20);
   });
 
   it("stopAirPlayService:幂等(连停两次不出错)", async () => {

@@ -3,8 +3,8 @@
 // 表 airplay_device_state(device_id 主键, volume, muted, updated_at):
 //
 // 为什么需要它(2026-10-21 现场):
-//   `volumeState` 是**进程内存** Map。容器重启后为空,所有读取点都会回落到写死的
-//   缺省 80;而客户端重连时会把「服务端给的缺省值」当成权威再回推一次
+//   `volumeState` 是**进程内存** Map。容器重启后为空,所有读取点都会回落到
+//   缺省值;而客户端重连时会把「服务端给的缺省值」当成权威再回推一次
 //   (`POST /v1/peers/:peerId/volume`)—— 设备自身在重启前设好的音量就这样被
 //   覆盖掉,用户观感是「重启容器后所有播放器被强制成某个音量」。
 //   把用户最后一次设置落库后:重启仍回吐上次值,客户端不会再用缺省值回推,
@@ -24,7 +24,8 @@ import { clampAp2LatencyMs } from "./rates.js";
 const log = createLogger("AIRPLAY");
 
 /** 从未设置过音量的 AirPlay 设备缺省值(0-100)。
- *  与改动前的内存缺省保持一致(80),确保「无持久行」的旧行为逐字不变。
+ *  P2 C10 起对齐 MA:普通设备 20;shairport 类由 defaultVolumeForDevice 回 80。
+ *  本常量只作「原始缺省」,需按设备家族细分时用 volumeDefault.defaultVolumeForDevice。
  *  值定义在 volumeDefault.ts(无依赖):子进程的 bridgeSession 也要用,不能经本文件
  *  (本文件 import db/index,会让子进程在 import 时多开一条 SQLite 连接)。 */
 export { DEFAULT_AIRPLAY_VOLUME };

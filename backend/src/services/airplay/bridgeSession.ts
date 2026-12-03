@@ -1859,7 +1859,7 @@ export class BridgeSession {
   }
 
   /** AP2 初始音量(dB,0-100 标尺 → -30..0dB,静音 → -144):与 RAOP 同源(主进程下发的
-   *  设备落库值,未下发回退 80 —— 子进程不读 DB)。 */
+   *  设备落库值/家族缺省值;未下发回退常量,普通 20 / shairport 80)。 */
   private ap2InitialVolumeDb(): number {
     try {
       const vol = this.opts.deviceVolume ?? DEFAULT_AIRPLAY_VOLUME;

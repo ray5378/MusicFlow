@@ -32,8 +32,8 @@ function did(prefix: string): string {
 describe("AirPlay 设备音量持久化", () => {
   it("未记录的设备 → null(缺省值由调用方决定)", () => {
     expect(getAirPlayVolumeState(did("never"))).toBeNull();
-    // 缺省值必须与改动前的内存缺省一致,否则「从未设置过」的设备也会被改音量。
-    expect(DEFAULT_AIRPLAY_VOLUME).toBe(80);
+    // P2 C10:普通设备缺省 20(对齐 MA);shairport 家族由 defaultVolumeForDevice 回 80。
+    expect(DEFAULT_AIRPLAY_VOLUME).toBe(20);
   });
 
   it("保存后可回读(音量 + 静音)", () => {
