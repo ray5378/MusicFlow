@@ -18,6 +18,7 @@ import { Bonjour, Service, Browser } from "bonjour-service";
 import net from "node:net";
 import { createLogger } from "../../utils/logger.js";
 import { bridgeHealth } from "./bridgeHealth.js";
+import { isIpLiteral, selectRoutableAddress } from "./hostAddr.js";
 import { getSetting, setSetting } from "../settings.js";
 import {
   deriveAirPlaySets,
@@ -432,18 +433,15 @@ function dropAp2(svc: Service): void {
  */
 const hostIps = new Map<string, string>();
 
-function ipv4Of(svc: Service): string {
-  return svc.addresses?.find((a: string) => /^\d+\.\d+\.\d+\.\d+$/.test(a)) || "";
-}
-
-/** 取可路由 IPv4:优先 SRV 的 addresses,其次同主机其它记录缓存,最后字面 IP。
- *  纯 `.local` 主机名不返回(容器内解析不了),交给 A 记录/后续 srv-update。 */
+/** 取可路由地址:优先 SRV 的 addresses(IPv4 优先,纯 IPv6 网络回落可用 IPv6),
+ *  其次同主机其它记录缓存,最后字面 IP。
+ *  纯 `.local` 主机名不返回(容器内解析不了),交给 A/AAAA 记录或后续 srv-update。 */
 function routableAddress(svc: Service): string {
-  const ip = ipv4Of(svc);
+  const ip = selectRoutableAddress(svc.addresses);
   const hostKey = String(svc.host || "").toLowerCase().replace(/\.$/, "");
   if (ip && hostKey) hostIps.set(hostKey, ip);
-  const isIp = /^\d+\.\d+\.\d+\.\d+$/.test(String(svc.host || ""));
-  return ip || hostIps.get(hostKey) || (isIp ? String(svc.host) : "");
+  const literal = String(svc.host || "");
+  return ip || hostIps.get(hostKey) || (isIpLiteral(literal) ? literal : "");
 }
 
 function upsert(svc: Service, available = true): void {

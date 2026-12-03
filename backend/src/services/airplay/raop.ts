@@ -36,6 +36,7 @@ import {
   BRIDGE_RESUME_REBASE_US,
   RAOP_SAFETY_MS,
 } from "./rates.js";
+import { rtspUrlHost } from "./hostAddr.js";
 import { createLogger } from "../../utils/logger.js";
 
 const log = createLogger("RAOP");
@@ -571,7 +572,7 @@ export async function raopOptionsProbe(
     return { reachable: false, status: null, detail: `TCP connect: ${(e as Error)?.message || e}` };
   }
   try {
-    const status = await probeRoundtrip(sock, probeRequest("OPTIONS", `rtsp://${host}:${port}/`, 1), timeoutMs);
+    const status = await probeRoundtrip(sock, probeRequest("OPTIONS", `rtsp://${rtspUrlHost(host)}:${port}/`, 1), timeoutMs);
     return status === null
       ? { reachable: false, status: null, detail: "OPTIONS 无响应(TCP 活但 RTSP 层哑)" }
       : { reachable: true, status, detail: "ok" };
@@ -599,7 +600,7 @@ export async function raopTeardownProbe(host: string, port: number, timeoutMs = 
   } catch (e) {
     return fail(`TCP connect: ${(e as Error)?.message || e}`);
   }
-  const url = `rtsp://${host}:${port}/`;
+  const url = `rtsp://${rtspUrlHost(host)}:${port}/`;
   try {
     const optionsStatus = await probeRoundtrip(sock, probeRequest("OPTIONS", url, 1), timeoutMs);
     if (optionsStatus === null) return fail("OPTIONS 无响应(TCP 活但 RTSP 层哑)");
@@ -949,9 +950,12 @@ export class RaopPlayer {
   }
 
   private async bindUdp(): Promise<void> {
+    // 纯 IPv6 目标必须用 udp6 socket(否则 localIp 是 IPv4、SDP 地址族也错);
+    // 现网 IPv4 目标行为逐字节不变。
+    const family: "udp4" | "udp6" = net.isIP(this.opts.host) === 6 ? "udp6" : "udp4";
     const mk = (reuse: boolean) =>
       new Promise<dgram.Socket>((res, rej) => {
-        const s = dgram.createSocket({ type: "udp4", reuseAddr: reuse });
+        const s = dgram.createSocket({ type: family, reuseAddr: reuse });
         s.on("error", rej);
         s.bind(0, () => res(s));
       });
@@ -1116,9 +1120,9 @@ export class RaopPlayer {
   private sdp(): string {
     const lines = [
       "v=0",
-      `o=iTunes ${this.sid} 0 IN IP4 ${this.localIp}`,
+      `o=iTunes ${this.sid} 0 IN ${net.isIP(this.localIp) === 6 ? "IP6" : "IP4"} ${this.localIp}`,
       "s=iTunes",
-      `c=IN IP4 ${this.opts.host}`,
+      `c=IN ${net.isIP(this.opts.host) === 6 ? "IP6" : "IP4"} ${this.opts.host}`,
       "t=0 0",
       "m=audio 0 RTP/AVP 96",
       "a=rtpmap:96 AppleLossless",
@@ -1172,7 +1176,7 @@ export class RaopPlayer {
       setTimeout(() => reject(new Error("RTSP connect timeout")), 5000).unref();
     });
     log.debug(`connect: RTSP TCP 已连上 ${Date.now() - tTcp}ms`);
-    this.url = `rtsp://${this.opts.host}:${this.opts.port}/${this.sid}`;
+    this.url = `rtsp://${rtspUrlHost(this.opts.host)}:${this.opts.port}/${this.sid}`;
 
     // 握手总预算(见 HANDSHAKE_BUDGET_MS):三步串行,单步 10s 会让 cast 撞上 30s 硬顶。
     const hsBudget = Number(process.env.AIRPLAY_HANDSHAKE_BUDGET_MS) > 0

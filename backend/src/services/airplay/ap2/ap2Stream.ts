@@ -36,6 +36,7 @@ import { AP2_RATES } from "../rates.js";
 import { PolyphaseResampler, pcmS16ToFloat, floatToPcmS16 } from "../resampler.js";
 import { createLogger } from "../../../utils/logger.js";
 import { isReceiverTakeoverError } from "../takeover.js";
+import { rtspUrlHost } from "../hostAddr.js";
 
 export const AP2_REALTIME_STREAM_TYPE = 96;
 export const AP2_ALAC_CODEC = 2;
@@ -298,7 +299,7 @@ export class Ap2StreamSession {
       client.on("error", this.onClientError);
 
       const common = this.commonHeaders();
-      const url = `rtsp://${host}/${this.streamConnId}`;
+      const url = `rtsp://${rtspUrlHost(host)}/${this.streamConnId}`;
 
       // 1) SETUP(session)
       const sessionResp = await client.request({
@@ -509,7 +510,7 @@ export class Ap2StreamSession {
       try {
         await this.client.request({
           method: "TEARDOWN",
-          url: `rtsp://${this.opts.host}/${this.streamConnId}`,
+          url: `rtsp://${rtspUrlHost(this.opts.host)}/${this.streamConnId}`,
           common: this.commonHeaders(),
           timeoutMs: 2000,
         });
@@ -529,7 +530,7 @@ export class Ap2StreamSession {
     const value = Number.isFinite(db) ? db : -144;
     void client.request({
       method: "SET_PARAMETER",
-      url: `rtsp://${this.opts.host}/${this.streamConnId}`,
+      url: `rtsp://${rtspUrlHost(this.opts.host)}/${this.streamConnId}`,
       common: this.commonHeaders(),
       contentType: "text/parameters",
       body: `volume: ${value.toFixed(6)}\r\n`,
@@ -565,7 +566,7 @@ export class Ap2StreamSession {
     sender.rearmMarker();
     void client.request({
       method: "FLUSH",
-      url: `rtsp://${this.opts.host}/${this.streamConnId}`,
+      url: `rtsp://${rtspUrlHost(this.opts.host)}/${this.streamConnId}`,
       common: {
         dacpId: this.opts.controllerId,
         activeRemote: this.opts.controllerId.slice(0, 10),

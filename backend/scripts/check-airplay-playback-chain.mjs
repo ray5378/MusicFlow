@@ -527,7 +527,8 @@ console.log("===== R16 mDNS 无 A 记录时不得把 `.local` 当可路由 host 
     "无可路由地址时不登记(不能把解不了的 .local 存成 host)",
     // P1-10 把 routableAddress 收敛成单一 return(不再有中间变量 `addr`),
     // 判据改为「兜底表达式不在 `.local` 上放行」+ 调用方仍做空地址早退。
-    /(?:const addr =|return)\s+ip\s*\|\|\s*hostIps\.get\(hostKey\)\s*\|\|\s*\(isIp\s*\?\s*String\(svc\.host\)\s*:\s*""\)/.test(disc)
+    // P2 A11:字面 IP 判定收敛到 hostAddr.isIpLiteral(IPv4/IPv6 同一口径)。
+    /(?:const addr =|return)\s+ip\s*\|\|\s*hostIps\.get\(hostKey\)\s*\|\|\s*\(isIpLiteral\(literal\)\s*\?\s*literal\s*:\s*""\)/.test(disc)
       && /if \(!addr \|\| !svc\.port\) return;/.test(disc),
     "仍可能把裸 `.local` 主机名写成 dev.host",
   );
@@ -535,6 +536,24 @@ console.log("===== R16 mDNS 无 A 记录时不得把 `.local` 当可路由 host 
     "**反向断言**:不得再直接 `\|\| svc.host \|\|` 兜底",
     !/svc\.addresses\?\.find\([^\n]*\)\s*\|\|\s*svc\.host\s*\|\|/.test(disc),
     "discovery 仍有 `addresses || svc.host ||` 的旧兜底",
+  );
+  check(
+    "A11:纯 IPv6(AAAA)记录可入表(hostAddr 统一选择)",
+    /selectRoutableAddress\(/.test(disc) && /isIpLiteral\(/.test(disc),
+    "discovery 未走 hostAddr 的 IPv4/IPv6 统一地址选择",
+  );
+}
+
+console.log("===== R16b RTSP URL 的 IPv6 字面量必须加方括号 =====");
+{
+  const raopSrc = stripComments(read("backend/src/services/airplay/raop.ts"));
+  const ap2Src = stripComments(read("backend/src/services/airplay/ap2/ap2Stream.ts"));
+  check("RAOP 请求行/探测 URL 走 rtspUrlHost", /rtspUrlHost\(/.test(raopSrc), "raop 仍有裸 `rtsp://${host}`");
+  check("AP2 请求行走 rtspUrlHost", /rtspUrlHost\(/.test(ap2Src), "ap2 仍有裸 `rtsp://${host}`");
+  check(
+    "RAOP UDP socket 按目标地址族创建(纯 IPv6 用 udp6)",
+    /net\.isIP\(this\.opts\.host\) === 6 \? "udp6" : "udp4"/.test(raopSrc),
+    "纯 IPv6 目标仍用 udp4(localIp/SDP 地址族会错)",
   );
 }
 

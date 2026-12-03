@@ -153,6 +153,18 @@ describe("设备解析与事件", () => {
     expect(getAirPlayDevices().length).toBe(0);
   });
 
+  it("A11:纯 IPv6(AAAA)记录可入表,host 为 IPv6 字面量", () => {
+    startAirPlayDiscovery();
+    M.browsers[0].emit("up", svc({ addresses: ["fd00::12"], host: "v6only.local" }));
+    expect(getAirPlayDevice("00226CFFA0C0")!.host).toBe("fd00::12");
+  });
+
+  it("A11:IPv4/IPv6 混合记录仍优先 IPv4", () => {
+    startAirPlayDiscovery();
+    M.browsers[0].emit("up", svc({ addresses: ["fd00::12", "192.168.10.31"], host: "dual.local" }));
+    expect(getAirPlayDevice("00226CFFA0C0")!.host).toBe("192.168.10.31");
+  });
+
   it("down 事件:标离线并发 byebye", () => {
     startAirPlayDiscovery();
     M.browsers[0].emit("up", svc());
