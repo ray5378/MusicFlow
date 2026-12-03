@@ -1565,6 +1565,8 @@ export class BridgeSession {
   /** RAOP 会话级重连退避(设备离线/推流异常断;与 sendspin 侧 BridgeSource 退避同参数)。 */
   private raopReconnectTimer: NodeJS.Timeout | null = null;
   private raopReconnectAttempt = 0;
+  /** 2026-12-03 数据面不可达告警限频（对齐 MA：只告警、不重建）。 */
+  private lastDataPlaneWarnAt = 0;
 
   constructor(
     opts: BridgeSessionOpts,
@@ -2730,10 +2732,9 @@ export class BridgeSession {
         this.raopReconnectAttempt = 0;
         this.consecutiveRebuildFailures = 0;
         log.info(`[airplay-bridge] raop reconnected: device=${this.deviceId}(新 RECORD,等待新代次首帧重锚)`);
-        pushInitialVolume(player, this.deviceId, this.opts.initialVolume, this.opts.sameHostDlnaPeer, {
-          volume: this.opts.deviceVolume,
-          muted: this.opts.deviceMuted,
-        });
+        // 2026-12-03（对齐 MA）：重连不再重推初始音量。libraop 只在流建立时设置一次
+        // 音量；GGMM 的 TXT 明确 `sv=false`（声明不支持音量控制），重连时反复
+        // SET_PARAMETER 是设备关闭音频口的可疑触发之一。音量变更仍走 applyVolumeDb。
         if (raopBridgeConnectPrimeEnabled()) {
           try { player.primeSilence(RAOP_CONNECT_PRIME_CHUNKS, session); } catch (e: any) { log.error(`prime silence failed(reconnect): ${e?.message || e}`); }
         }
@@ -2897,19 +2898,15 @@ export class BridgeSession {
       nowMs: Date.now(),
     });
     if (dpAction === "rebuild") {
-      const firedDp = noteLivenessFire(this.deviceId, Date.now(), false);
-      this.livenessReconnectInFlight = true;
-      this.streamStartedAtMs = 0;
-      log.warn(`[airplay-bridge] 数据面重建: device=${this.deviceId} gen=${this.generation} 30s 内 ${dpSendErrors} 次发送不可达(设备音频口已关,ICMP port unreachable)⇒ TEARDOWN 并完整重握手(10min 内第 ${firedDp.firesInWindow} 次)`);
-      void this.reconnectRaop()
-        .catch(() => { /* 退避由 scheduleRaopReconnect 接管 */ })
-        .finally(() => {
-          this.livenessReconnectInFlight = false;
-          if (this.player) {
-            this.player.lastDeviceSignalAt = Date.now();
-            this.player.lastTimingAt = Date.now();
-          }
-        });
+      // 2026-12-03（对齐 MA/libraop）：数据面 sendto 失败**不再升级为重建会话**。
+      // libraop 对 SENDTO 失败只记日志、继续发；GGMM 实证：重建后的组基准抬升
+      // (~20s) + 重推音量 SET_PARAMETER + 重锚 pad-insert 会让设备再次关闭音频口，
+      // 形成 ~14s 自持循环（250 次/小时）。这里只限频告警，让设备端口自行恢复。
+      const now = Date.now();
+      if (now - this.lastDataPlaneWarnAt >= 30_000) {
+        this.lastDataPlaneWarnAt = now;
+        log.warn(`[airplay-bridge] 数据面发送不可达: device=${this.deviceId} gen=${this.generation} 30s 内 ${dpSendErrors} 次(设备音频口关闭,ICMP port unreachable)⇒ 保持会话延续(对齐 MA：不重建,等端口恢复)`);
+      }
     }
 
     // 零心跳设备判定(2026-12-01 改):livenessWatchdogShouldFire 要求 hasTimingHeartbeat,
