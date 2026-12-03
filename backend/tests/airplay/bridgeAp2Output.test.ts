@@ -25,7 +25,7 @@ import {
   type Ap2SessionLike,
 } from "../../src/services/airplay/bridgeSession.js";
 import { computeBridgeAnchors } from "../../src/services/airplay/bridgeMath.js";
-import { AP2_CLOCK_READY_TIMEOUT_MS, AP2_COLD_CLOCK_READY_TIMEOUT_MS, AP2_EFFECTIVE_LATENCY_FRAMES } from "../../src/services/airplay/rates.js";
+import { AP2_CLOCK_READY_TIMEOUT_MS, AP2_COLD_CLOCK_READY_TIMEOUT_MS, AP2_DEFAULT_LATENCY_FRAMES } from "../../src/services/airplay/rates.js";
 import { AP2_SEND_ERROR_LIMIT } from "../../src/services/airplay/ap2/ap2Stream.js";
 import { nowUs } from "../../src/utils/hostClock.js";
 
@@ -33,7 +33,7 @@ const ANCHOR = 1_000_000n;
 const RATE = 48000;
 const SPF = 352;
 /** L_eff(帧) → µs:与实现同一份换算口径(round(frames/rate·1e6))。 */
-const L_EFF_US = Math.round((AP2_EFFECTIVE_LATENCY_FRAMES / RATE) * 1e6);
+const L_EFF_US = Math.round((AP2_DEFAULT_LATENCY_FRAMES / RATE) * 1e6);
 /** 首块 sendAt = A − L_eff。 */
 const SEND_AT_0 = ANCHOR - BigInt(L_EFF_US);
 /** 每块步进 ≈ 352/48000 s = 7333.33µs(允许 ±1µs 取整)。 */
@@ -78,7 +78,7 @@ function mkLoop(over: Partial<Ap2OutputDeps> = {}, chunkCount = 8): LoopHarness 
     anchorUs: ANCHOR,
     rate: RATE,
     spf: SPF,
-    lEffFrames: AP2_EFFECTIVE_LATENCY_FRAMES,
+    lEffFrames: AP2_DEFAULT_LATENCY_FRAMES,
     onLateSkip: (total, lagUs) => lateSkips.push({ total, lagUs }),
     onRebase: (lagUs) => rebases.push(lagUs),
     ...over,
@@ -116,6 +116,16 @@ describe("runAp2OutputLoop · 发送节拍(唯一锚点)", () => {
     const lead = Number(ANCHOR - h.sends[0]!.at);
     expect(lead).toBe(L_EFF_US);
     expect(lead).not.toBe(L_EFF_US + 50_000);
+  });
+
+  it("★ [E08] 自定义 L_eff(按设备缓冲深度)⇒ 首块提前量随之改变,发送节拍采纳配置值", async () => {
+    // 600ms 缓冲 @48k = 28800 帧;若误用固定缺省(11025≈229.7ms),提前量会短 ~370ms。
+    const custom = 28_800;
+    const h = mkLoop({ lEffFrames: custom });
+    await runAp2OutputLoop(h.deps);
+    const lead = Number(ANCHOR - h.sends[0]!.at);
+    expect(lead).toBe(Math.round((custom / RATE) * 1e6));
+    expect(lead).not.toBe(L_EFF_US);
   });
 
   it("每块恰好 352 帧(1408B,48k 直通口径)", async () => {
@@ -323,6 +333,20 @@ describe("BridgeSession · AP2 分支建链", () => {
     expect(opts.preferredRate).toBe(48000);
     expect(opts.spf).toBe(352);
     expect(opts.controllerId).toBe("AABBCCDDEEFF0011");
+  });
+
+  it("★ [E08] 按设备 latencyMin 贯通:SETUP 声明与锚点/发送节拍同源", async () => {
+    const fake = mkFakeAp2();
+    const factory = vi.fn(() => fake);
+    const s = mkSession({
+      ap2: { controllerId: "AABBCCDDEEFF0011", latencyMin: 28_800 },
+      ap2SessionFactory: factory,
+    });
+    await s.start();
+    const opts = (factory.mock.calls[0] as unknown as [Record<string, unknown>])[0];
+    expect(opts.latencyMin).toBe(28_800);
+    // 锚点 L 与发送节拍 lEffFrames 都取同一 getter(见 runAp2Output)。
+    expect((s as any).ap2DeclaredLatencyFrames).toBe(28_800);
   });
 
   it("对照:protocol=raop ⇒ outRate 44100 + 147/160 重采样器(两条出口互不污染)", async () => {

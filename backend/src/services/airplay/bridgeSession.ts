@@ -50,7 +50,6 @@ import {
   AP2_CLOCK_READY_TIMEOUT_MS,
   AP2_COLD_CLOCK_READY_TIMEOUT_MS,
   AP2_DEFAULT_LATENCY_FRAMES,
-  AP2_EFFECTIVE_LATENCY_FRAMES,
   AP2_LATE_SKIP_US,
   AP2_WAIT_SLICE_MS,
   BRIDGE_MAX_HELD_AUDIO_US,
@@ -1839,7 +1838,13 @@ export class BridgeSession {
     }
   }
 
-  /** AP2 声明给接收端的 latencyMin(样本数;进 planBridgeAnchor 的 L 与 SETUP 同源)。 */
+  /** AP2 声明给接收端的 latencyMin(样本数;进 planBridgeAnchor 的 L 与 SETUP 同源)。
+   *
+   *  [E08] 这就是 AP2 的**有效提前量 L_eff**:SETUP 声明值、锚点公式、发送节拍
+   *  (`runAp2Output` 的 `lEffFrames`)**必须同源**。接收端从收包到扬声器的固定
+   *  延迟无法在仓内测量,由按设备 `ap2_latency_ms`(或 env)在这里统一修正;
+   *  三者若各取一份(历史上发送节拍误用固定缺省)会让音频按差值晚/早出声,
+   *  同组多设备时直接错位。残差仍由按组 `airplay_delay_ms` 吸收。 */
   private get ap2DeclaredLatencyFrames(): number {
     return Math.max(1, this.opts.ap2?.latencyMin ?? AP2_DEFAULT_LATENCY_FRAMES);
   }
@@ -2864,7 +2869,8 @@ export class BridgeSession {
       anchorUs: plan.playAnchorUs,
       rate,
       spf: CHUNK_LEN,
-      lEffFrames: AP2_EFFECTIVE_LATENCY_FRAMES,
+      // [E08] 与 planBridgeAnchor/SETUP 同源:按设备配置的 latencyMin 才是有效提前量。
+      lEffFrames: this.ap2DeclaredLatencyFrames,
       onLateSkip: (total, lagUs) => {
         this.ap2LateSkips = total;
         log.warn(`[airplay-bridge] ${JSON.stringify({

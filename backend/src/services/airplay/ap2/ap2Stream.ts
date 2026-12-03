@@ -360,6 +360,8 @@ export class Ap2StreamSession {
         ev: "setup", dev: this.opts.controllerId, rate: decision.rate,
         src: this.opts.sourceRate, req: wanted.rate, from: decision.fromDevice ? "device" : "request",
         resampled: decision.resampled, spf: this.opts.spf,
+        // [E08] 实际声明给接收端的抖动缓冲深度(帧):与锚点 L / 发送节拍同源,日志可直接对账。
+        lat: this.opts.latencyMin ?? 11025,
       })}`);
 
       if (decision.resampled) {

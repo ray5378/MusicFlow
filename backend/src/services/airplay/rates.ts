@@ -232,14 +232,6 @@ export function ap2LatencyMsToFrames(ms: number): number {
   return Math.round((ms / 1000) * 48_000);
 }
 
-/** AP2 发送侧**有效**提前量(帧):`sendAt_i = A + i·spf/rate − L_eff`。
- *
- *  初值 = 声明值(先让「声明什么就以什么提前量发」成立,避免一上来就偏)。
- *  ⚠️ **真机需一次标定**:接收端从收包到扬声器的固定延迟(解码 + 抖动缓冲 + DAC)
- *  无法在仓内测量,标定后只改这一个常量;残差由**按组** airplay_delay_ms
- *  (anchorShiftUs,唯一补偿落点)吸收 —— 绝不在 sendAt 里再加别的偏移。 */
-export const AP2_EFFECTIVE_LATENCY_FRAMES = AP2_DEFAULT_LATENCY_FRAMES;
-
 /** AP2 迟到丢弃阈值(µs):sendAt 已过这么久的内容再发也会被接收端丢掉/挤坏
  *  抖动缓冲 ⇒ 按 RAOP 的 skip 语义**丢该块并计数**(`ev=ap2-late-skip`),
  *  不补静音、不前移时间线(内容位置照常推进,时间线仍只有那一条)。
