@@ -3,10 +3,11 @@
 // the same `bonjour-service` package the backend already ships.
 //
 // Notes:
-//   - **设备表仍只由 `_raop._tcp` 产生**(AP1 链路的行为基线,逐字不变)。
-//     `_airplay._tcp` 只用来给**已存在的** raop 设备打能力标记(`supportsAp2`),
-//     纯 AP2-only 设备不会因此进入设备表 —— 在 AP2 发送端(E3~E5)落地前进来也投不了,
-//     只会在 UI 里变成一个「点了报错」的死设备。
+//   - **设备表以 `_raop._tcp` 为主**(AP1 链路的行为基线,逐字不变)。
+//     `_airplay._tcp` 在满足 AP2 条件(deviceid + protovers ≥1.1 + 可路由地址)时
+//     可**单独建行**(纯 AP2 设备);若 `_raop` 后到,按归一 deviceid 合并。
+//     纯 AP2 设备只有在 AP2 发送端可用时才有意义,因此不满足 protovers 的
+//     `_airplay` 记录仍然只缓存能力、不建设备。
 //   - AP2 判定不靠记忆里的某一个 features 位:以「同时广播 `_airplay._tcp` 且
 //     `protovers ≥ 1.1`」为准,并把 `features/srcvers/protovers/gid/flags` 原样留存
 //     给 E3 的握手/加密使用。位定义由 230 接收器实测反证,不凭猜。
@@ -183,6 +184,8 @@ let browser: Browser | null = null;       // `_raop._tcp` — 设备表唯一来
 let ap2Browser: Browser | null = null;    // `_airplay._tcp` — 只提供能力标记
 let tick: ReturnType<typeof setInterval> | null = null;
 const devices = new Map<string, AirPlayDevice>();
+/** 当前仍有 `_raop` 记录的归一 deviceid:用于区分「RAOP+AP2 双广播」与纯 AP2。 */
+const raopIds = new Set<string>();
 /** deviceid(归一后)→ AP2 能力。与 devices 分表:能力可以**先于** raop 记录到达。 */
 const ap2Caps = new Map<string, AirPlayAp2Info>();
 
@@ -265,14 +268,17 @@ function findDeviceByNormalizedId(id: string): AirPlayDevice | undefined {
   return undefined;
 }
 
-/** 处理一条 `_airplay._tcp` 记录:只更新能力表(必要时刷新已存在设备的能力),
- *  **不建设备** —— 设备表唯一来源仍是 `_raop._tcp`(见文件头)。 */
+/** 处理一条 `_airplay._tcp` 记录:更新能力表,并在满足 AP2 条件时**单独建行**。
+ *  - 已有设备(RAOP+AP2 双广播):只补/清 `supportsAp2`,可用性仍由 `_raop` 决定;
+ *  - 纯 AP2 广播:deviceid + protovers ≥1.1 + 可路由地址齐备时建设备,后续 `_raop`
+ *    到达会按归一 deviceid 合并覆盖;
+ *  - 不满足 AP2 条件:只缓存能力,不建设备(避免 UI 出现点了报错的死设备)。 */
 function upsertAp2(svc: Service): void {
   const txt = txtOf(svc);
   const rawId = txt.deviceid || txt.deviceId || "";
   const id = normalizeAp2DeviceId(rawId);
   if (!id) return; // 没有 deviceid 无法与 raop 记录对齐,忽略(不猜)
-  ap2Caps.set(id, {
+  const info: AirPlayAp2Info = {
     features: txt.features,
     srcvers: txt.srcvers,
     protovers: txt.protovers,
@@ -280,16 +286,57 @@ function upsertAp2(svc: Service): void {
     gid: txt.gid,
     model: txt.model,
     lastSeen: Date.now(),
-  });
+  };
+  ap2Caps.set(id, info);
   const dev = devices.get(id) || findDeviceByNormalizedId(id);
-  if (!dev) return; // 纯 AP2 广播:等它的 `_raop` 记录到了再标
-  const before = dev.supportsAp2;
-  applyAp2(dev);
-  if (before !== dev.supportsAp2) emit({ type: "alive", device: dev });
+  if (dev) {
+    const before = dev.supportsAp2;
+    const wasAvailable = dev.available;
+    applyAp2(dev);
+    // 纯 AP2 设备的唯一在线证据就是 `_airplay` 记录本身;重新出现时恢复在线。
+    if (!dev.available) {
+      dev.available = true;
+      dev.lastSeen = Date.now();
+    }
+    if (before !== dev.supportsAp2 || (wasAvailable === false && dev.available)) {
+      emit({ type: "alive", device: dev });
+    }
+    return;
+  }
+  // 纯 AP2-only:只有具备 AP2 会话语义的记录才建行。
+  if (!protoversAtLeast(info.protovers, AP2_MIN_PROTOVERS)) return;
+  const addr = routableAddress(svc);
+  if (!addr || !svc.port) return;
+  const ap2Dev: AirPlayDevice = {
+    id,
+    name: friendlyNameOf(svc),
+    host: addr,
+    port: svc.port,
+    pk: txt.pk || undefined,
+    et: txt.et || undefined,
+    am: txt.am || txt.model || undefined,
+    flags: txt.flags !== undefined ? txt.flags : undefined,
+    supportsRsa: (txt.et || "").includes("1"),
+    supportsAp2: false, // 由 applyAp2 依 protovers 填
+    lastSeen: Date.now(),
+    available: true,
+  };
+  applyAp2(ap2Dev);
+  if (persist) {
+    const merged = persist(ap2Dev, true);
+    if (merged) {
+      ap2Dev.alias = merged.alias;
+      ap2Dev.disabled = merged.disabled;
+    }
+  }
+  devices.set(id, ap2Dev);
+  persistDeviceAddr(ap2Dev);
+  emit({ type: "alive", device: ap2Dev });
 }
 
-/** `_airplay._tcp` 记录下线:清掉能力并让已存在设备翻回 supportsAp2=false。
- *  设备本身是否可用仍由 `_raop` 的 up/down 决定,这里不动 available。 */
+/** `_airplay._tcp` 记录下线:清掉能力。
+ *  - 仍有 `_raop` 的合并设备:只翻回 supportsAp2=false,可用性不动;
+ *  - 纯 AP2 设备:没有别的在线证据 ⇒ 标记离线并发 byebye(重新出现时 upsertAp2 恢复)。 */
 function dropAp2(svc: Service): void {
   const txt = txtOf(svc);
   const id = normalizeAp2DeviceId(txt.deviceid || txt.deviceId || "");
@@ -299,7 +346,13 @@ function dropAp2(svc: Service): void {
   if (!dev) return;
   const before = dev.supportsAp2;
   applyAp2(dev);
-  if (before !== dev.supportsAp2) emit({ type: "alive", device: dev });
+  if (raopIds.has(id)) {
+    if (before !== dev.supportsAp2) emit({ type: "alive", device: dev });
+    return;
+  }
+  const wasAvailable = dev.available;
+  dev.available = false;
+  if (wasAvailable || before !== dev.supportsAp2) emit({ type: "byebye", id: dev.id });
 }
 
 /**
@@ -317,14 +370,20 @@ function ipv4Of(svc: Service): string {
   return svc.addresses?.find((a: string) => /^\d+\.\d+\.\d+\.\d+$/.test(a)) || "";
 }
 
-function upsert(svc: Service, available = true): void {
-  const txt: Record<string, string> = {};
-  for (const k of Object.keys(svc.txt || {})) txt[k] = String(svc.txt[k]);
+/** 取可路由 IPv4:优先 SRV 的 addresses,其次同主机其它记录缓存,最后字面 IP。
+ *  纯 `.local` 主机名不返回(容器内解析不了),交给 A 记录/后续 srv-update。 */
+function routableAddress(svc: Service): string {
   const ip = ipv4Of(svc);
   const hostKey = String(svc.host || "").toLowerCase().replace(/\.$/, "");
   if (ip && hostKey) hostIps.set(hostKey, ip);
   const isIp = /^\d+\.\d+\.\d+\.\d+$/.test(String(svc.host || ""));
-  const addr = ip || hostIps.get(hostKey) || (isIp ? String(svc.host) : "");
+  return ip || hostIps.get(hostKey) || (isIp ? String(svc.host) : "");
+}
+
+function upsert(svc: Service, available = true): void {
+  const txt: Record<string, string> = {};
+  for (const k of Object.keys(svc.txt || {})) txt[k] = String(svc.txt[k]);
+  const addr = routableAddress(svc);
   // 没有可路由地址(只有解不了的 `.local`)→ 不登记:宁可等 A 记录,
   // 也不要让一台「看起来在线、投播必 ENOTFOUND」的设备进列表。
   if (!addr || !svc.port) return;
@@ -356,6 +415,7 @@ function upsert(svc: Service, available = true): void {
   }
   const first = !existing;
   devices.set(id, dev);
+  raopIds.add(normalizeAp2DeviceId(id));
   // 记住可达地址:重启后即便 mDNS 不再通告,也能恢复 host/port 并主动探测。
   persistDeviceAddr(dev);
   if (first || !existing!.available || existing!.available !== available) {
@@ -378,6 +438,7 @@ export function startAirPlayDiscovery(): void {
   browser.on("up", (svc: Service) => upsert(svc, true));
   browser.on("down", (svc: Service) => {
     const id = deviceIdOf(svc);
+    raopIds.delete(normalizeAp2DeviceId(id));
     const dev = devices.get(id);
     if (dev) {
       // 播放中的设备:mDNS 的 down 可能是漏刷新/多播丢失,不得据此翻离线。
@@ -439,6 +500,7 @@ export function stopAirPlayDiscovery(): void {
   ap2Browser = null;
   bonjour = null;
   ap2Caps.clear(); // 能力是 mDNS 的派生物:停掉发现就没有意义了(避免下次启动残留旧能力)
+  raopIds.clear();
   log.info("mDNS discovery stopped (_raop._tcp + _airplay._tcp)");
 }
 
@@ -531,4 +593,5 @@ export function addPersistedAirPlayDevice(dev: AirPlayDevice): void {
 /** Remove a device (permanent user delete). */
 export function removeAirPlayDevice(id: string): void {
   devices.delete(id);
+  raopIds.delete(normalizeAp2DeviceId(id));
 }

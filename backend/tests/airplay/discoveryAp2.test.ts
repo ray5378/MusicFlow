@@ -1,10 +1,12 @@
 // ==================== E2:AirPlay 2 能力分级发现 ====================
 // 契约(见 discovery.ts 文件头):
-//   1. **设备表只由 `_raop._tcp` 产生** —— 纯 AP2-only 广播不得凭空造出设备;
-//   2. `_airplay._tcp` 只给已存在的 raop 设备打能力标记 `supportsAp2`;
+//   1. 设备表以 `_raop._tcp` 为主；`_airplay._tcp` 在满足 AP2 条件
+//      (deviceid + protovers ≥1.1 + 可路由地址)时可**单独建行**(纯 AP2 设备);
+//   2. `_airplay._tcp` 同时给已存在的 raop 设备打能力标记 `supportsAp2`;
 //   3. 判据 = 同时有 `_airplay` 记录 **且** `protovers ≥ 1.1`(不是某个靠猜的 features 位);
 //   4. deviceid 归一后对齐(`86:bc:3f:fb:a3:08` ≡ `86BC3FFBA308`);
-//   5. `_airplay` 记录下线 ⇒ 能力翻回 false,但设备可用性仍由 `_raop` 决定。
+//   5. 合并设备(`_raop` 仍在)`_airplay` down ⇒ 能力翻回 false,可用性由 `_raop` 决定;
+//      纯 AP2 设备 `_airplay` down ⇒ 标记离线,重新出现时恢复。
 // MUST be the first import: redirects DATA_DIR to an isolated temp dir.
 import "../plugins/_env.js";
 
@@ -119,19 +121,49 @@ describe("E2 分级发现", () => {
     expect(d.port).toBe(7000);
   });
 
-  it("_airplay 先到、_raop 后到 → 设备一入表就是 supportsAp2=true(先到先缓存)", () => {
+  it("_airplay 先到、_raop 后到 → 先建纯 AP2 行，raop 到达后合并", () => {
     startAirPlayDiscovery();
     ap2Browser().emit("up", airplaySvc());
-    expect(getAirPlayDevices()).toHaveLength(0); // 不许凭空造设备
+    expect(getAirPlayDevices()).toHaveLength(1); // 纯 AP2 现在允许单独建行
+    expect(getAirPlayDevice("86BC3FFBA308")!.supportsAp2).toBe(true);
 
     raopBrowser().emit("up", raopSvc());
-    expect(getAirPlayDevice("86BC3FFBA308")!.supportsAp2).toBe(true);
+    const d = getAirPlayDevice("86BC3FFBA308")!;
+    expect(d.supportsAp2).toBe(true);
+    expect(d.supportsRsa).toBe(true); // RAOP 字段已合并
+    expect(getAirPlayDevices()).toHaveLength(1); // 不产生重复行
   });
 
-  it("**只有 `_airplay` 广播(纯 AP2-only)→ 设备不入表**(AP1 设备表行为不变)", () => {
+  it("**只有 `_airplay` 广播(纯 AP2-only)→ 建行且 supportsAp2=true**", () => {
     startAirPlayDiscovery();
     ap2Browser().emit("up", airplaySvc({ txt: { deviceid: "AA:BB:CC:DD:EE:FF", protovers: "1.1" } }));
+    const d = getAirPlayDevice("AABBCCDDEEFF")!;
+    expect(d).toBeTruthy();
+    expect(d.supportsAp2).toBe(true);
+    expect(d.supportsRsa).toBe(false);
+    expect(d.port).toBe(7000);
+    expect(d.name).toBe("Living Room");
+  });
+
+  it("纯 AP2:protovers=1.0 / 缺 deviceid / 无可路由地址 → 不建行", () => {
+    startAirPlayDiscovery();
+    ap2Browser().emit("up", airplaySvc({ txt: { ...airplaySvc().txt, protovers: "1.0" } }));
+    ap2Browser().emit("up", airplaySvc({ txt: { features: "0x1", protovers: "1.1" } }));
+    ap2Browser().emit("up", airplaySvc({ host: "no-addr.local", addresses: [] }));
     expect(getAirPlayDevices()).toHaveLength(0);
+  });
+
+  it("纯 AP2:_airplay down 标离线,重新出现恢复在线", () => {
+    const s = airplaySvc({ txt: { deviceid: "AA:BB:CC:DD:EE:FF", protovers: "1.1" } });
+    startAirPlayDiscovery();
+    ap2Browser().emit("up", s);
+    expect(getAirPlayDevice("AABBCCDDEEFF")!.available).toBe(true);
+
+    ap2Browser().emit("down", s);
+    expect(getAirPlayDevice("AABBCCDDEEFF")!.available).toBe(false);
+
+    ap2Browser().emit("up", s);
+    expect(getAirPlayDevice("AABBCCDDEEFF")!.available).toBe(true);
   });
 
   it("有 `_airplay` 但 protovers=1.0 → supportsAp2=false", () => {

@@ -218,7 +218,8 @@ describe("持久化钩子与手动重扫", () => {
   it("rescanAirPlayDevices:命中即 upsert(刚上电的接收端立刻出现)", async () => {
     startAirPlayDiscovery();
     const p = rescanAirPlayDevices(20);
-    // 重扫会新开两个句柄(_raop 再 _airplay);设备仍只由 `_raop` 那条产生。
+    // 重扫会新开两个句柄(_raop 再 _airplay);普通 RAOP 设备由 `_raop` 那条产生，
+    // 纯 AP2 设备由 `_airplay` 那条产生。
     const refreshRaop = M.browsers[M.browsers.length - 2];
     refreshRaop.onHit(svc({ name: "B@NewSpeaker", fqdn: "B@NewSpeaker._raop._tcp.local" }));
     await p;
