@@ -1509,7 +1509,7 @@ export class BridgeSession {
   /** [C-13] 会话建立时的用户补偿基线(µs):opts.anchorShiftUs 只在构造时代表用户值,
    *  之后 applyAnchorShift 写入的是「用户值 + 系统校准」;差值即系统校准量,随
    *  bridgeStats.skewCorrectionUs 上报主进程做跨成员自动重锚。 */
-  private readonly anchorBaseShiftUs: number;
+  private anchorBaseShiftUs: number;
   /** AP2 链路断开原因(`ev=link-loss` 的 reason;非空 ⇒ degraded,主进程看门狗摘桥)。 */
   private ap2LinkLoss: string | null = null;
   /** 因 sendAt 过久被丢弃的 AP2 块数(诊断口径,与 RAOP 的 latePackets 并列)。 */
@@ -1918,6 +1918,12 @@ export class BridgeSession {
     const cur = Math.round(this.opts.anchorShiftUs ?? 0);
     const v = cur - this.anchorBaseShiftUs;
     return v === 0 ? 0 : v;
+  }
+
+  /** [C-13] 把当前补偿值认作**用户基线**(不是系统校准):暖复用/用户改延迟时,
+   *  传入的 shiftUs 是新的用户值,若不如重置基线,会被误报成自动校准量并反向拉回。 */
+  adoptAnchorShiftAsBase(shiftUs: number): void {
+    this.anchorBaseShiftUs = Math.round(Number.isFinite(shiftUs) ? shiftUs : 0);
   }
 
   /** AP2 初始音量(dB,0-100 标尺 → -30..0dB,静音 → -144):与 RAOP 同源(主进程下发的
@@ -4157,6 +4163,9 @@ export class BridgeSession {
         return true;
       }
     }
+    // [C-13] 用户改延迟(delay-change)传入的是新的用户基线,不是系统校准量;
+    // late-selfheal-retime 才是系统位移,不能重置基线。
+    if (reason === "delay-change") this.adoptAnchorShiftAsBase(effectiveShift);
     // AP2 无 RTP 时间线:opts 已更新,只能靠主进程重建桥路由(调用方兜底)。
     if (this.ap2Session !== null) {
       this.applyAnchorShift(effectiveShift);
@@ -4576,6 +4585,8 @@ export class BridgeSessionManager {
       // D6(2026-11-01):暖复用必须把**可变标定**刷进现有会话 —— 否则 `PUT /groups/:id/delays`
       // 的重建请求会在这里静默丢弃新值(240 实测:两次 PUT 后 anchor 仍是旧 shift)。
       prev.applyAnchorShift(opts.anchorShiftUs ?? 0);
+      // [C-13] prepare 传的是用户补偿新值 ⇒ 同步基线,别当系统校准量。
+      prev.adoptAnchorShiftAsBase(opts.anchorShiftUs ?? 0);
       // P2 F06:暖复用会话按新曲目刷新 Now Playing(会话对象跨曲复用,opts 是唯一入口)。
       prev.applyNowPlaying(opts.metadata);
       // P2 D03:加密偏好在下次 RECORD(重连/重建)时生效 —— 暖复用不拆当前会话。
