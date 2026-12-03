@@ -920,6 +920,19 @@ describe("持久化(airplay_devices)", () => {
     expect(list[1].displayName).toBe("起过名");
     expect(list[0].alias).toBe("");
   });
+
+  it("P1-02: 纯 AP2(无 RAOP)→ 不可选并给出 buffered/PTP 原因", () => {
+    S.setDevices([dev({ id: "ap2-only", supportsAp2: true, ap2Only: true, supportsBuffered: true, supportsPtp: true })]);
+    const v = C.listAirPlayDevices().find((d) => d.id === "ap2-only")!;
+    expect(v.ap2Only).toBe(true);
+    expect(v.supportsBuffered).toBe(true);
+    expect(v.supportsPtp).toBe(true);
+    expect(v.selectable).toBe(false);
+    expect(v.unsupportedReason).toContain("buffered/PTP");
+    expect(C.isAirPlayMemberSelectable("ap2-only")).toBe(false);
+    expect(C.getAirPlayUnsupportedReason("ap2-only")).toContain("buffered/PTP");
+    expect(C.selectAirPlayBridgeProtocol("ap2-only")).toBe("raop"); // 不产出未实现的 buffered
+  });
 });
 
 // ===========================================================================

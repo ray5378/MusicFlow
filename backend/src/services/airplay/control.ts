@@ -353,6 +353,8 @@ export async function bridgePrepareDevice(
 ): Promise<{ listening: true; socketPath: string }> {
   const dev = getAirPlayDevice(deviceId);
   if (!dev) throw new Error(`AirPlay 设备不存在: ${deviceId}`);
+  // [P1-02] 纯 AP2 设备没有 RAOP 兜底,而本仓未实现 buffered/PTP:建桥前明确失败。
+  if (dev.ap2Only) throw new Error(AIRPLAY_AP2_ONLY_REASON);
   // 2026-12-02:连接时记录 IP,供「设备不可用」通知发送前做 ping 存活判定。
   if (dev.host) {
     try { setSetting(DEVICE_LAST_IP_SETTING_PREFIX + deviceId, dev.host); } catch { /* 落库失败不阻塞建桥 */ }
@@ -1233,8 +1235,19 @@ export function _resetAirPlayControllerIdCacheForTest(): void {
  *
  *  消费方:`listAirPlayDevices`(设备视图的 `selectable` 字段)、`isAirPlayMemberSelectable`
  *  (群组准入 / cast 准入 / 前端选择器过滤的唯一后端判据)。 */
-function selectableOf(disabled: boolean, ap2Capable: boolean, ap2Paired: boolean): boolean {
+function selectableOf(disabled: boolean, ap2Capable: boolean, ap2Paired: boolean, ap2Only = false): boolean {
+  // [P1-02] 纯 AP2(无 RAOP)设备本仓无 buffered/PTP 路由 ⇒ 明确不可选,
+  // 而不是先让用户选中再静默失败(差距清单允许的降级路径)。
+  if (ap2Only) return false;
   return !disabled && (!ap2Capable || ap2Paired);
+}
+
+/** [P1-02] 设备不可选的**用户可读原因**(无则 undefined)。 */
+export const AIRPLAY_AP2_ONLY_REASON =
+  "该设备仅提供 AirPlay 2(无 RAOP),当前版本暂不支持 buffered/PTP 音频";
+
+export function getAirPlayUnsupportedReason(deviceId: string): string | undefined {
+  return getAirPlayDevice(deviceId)?.ap2Only ? AIRPLAY_AP2_ONLY_REASON : undefined;
 }
 
 /** 该 AirPlay 设备当前是否「可选」(能进组、能出现在「可选择播放器」里)。
@@ -1244,7 +1257,7 @@ export function isAirPlayMemberSelectable(deviceId: string): boolean {
   if (!d) return false;
   const ap2Capable = !!d.supportsAp2;
   // 只有 AP2 capable 才查凭据列:AP1-only 设备(绝大多数)不付出任何额外 DB 查询。
-  return selectableOf(!!d.disabled, ap2Capable, ap2Capable && getHapCredentials(deviceId) !== null);
+  return selectableOf(!!d.disabled, ap2Capable, ap2Capable && getHapCredentials(deviceId) !== null, !!d.ap2Only);
 }
 
 // ==================== 桥协议选择(唯一落点,Phase 6b · T01) ====================
@@ -1285,6 +1298,9 @@ export function selectAirPlayBridgeProtocol(deviceId: string): BridgeProtocol {
     if (process.env[AP2_BRIDGE_FLAG_KEY] === "0") return "raop";
     const dev = getAirPlayDevice(deviceId);
     if (!dev || dev.supportsAp2 !== true) return "raop";
+    // [P1-02] 纯 AP2 设备实际需要 buffered/PTP;本仓未实现 ⇒ 不选 realtime,
+    // 由准入层(selectable / prepare 前置检查)给出明确不可用原因。
+    if (dev.ap2Only) return "raop";
     if (getHapCredentials(deviceId) === null) return "raop";
     return "ap2-realtime";
   } catch (e: any) {
@@ -1486,6 +1502,13 @@ export function listAirPlayDevices(): {
   ap2Capable: boolean;
   /** AP2 凭据是否已入库(未配对 ⇒ false;AP1-only 设备恒 false,无意义)。 */
   ap2Paired: boolean;
+  /** [P1-02] 纯 AP2(无 RAOP):当前无 buffered/PTP 路由 ⇒ 不可选。 */
+  ap2Only: boolean;
+  /** [P1-02] AP2 features bit 40/41(仅观测)。 */
+  supportsBuffered: boolean;
+  supportsPtp: boolean;
+  /** [P1-02] 不可选的用户可读原因(ap2Only 时给出)。 */
+  unsupportedReason?: string;
   /** 能否被选进「可选择播放器」/ 群组成员候选 —— 判据唯一出处是 selectableOf。
    *  **选择器与群组候选必须过滤 `selectable === true`**;未配对的 AP2 设备
    *  仍然出现在列表里(带 ap2Paired=false),以便用户在播放器页发起配对。 */
@@ -1505,7 +1528,11 @@ export function listAirPlayDevices(): {
       supportsAp2: !!d.supportsAp2, // 与 ap2Capable 同值(守卫钉住这一行,勿改表达式形态)
       ap2Capable,
       ap2Paired,
-      selectable: selectableOf(!!d.disabled, ap2Capable, ap2Paired),
+      ap2Only: !!d.ap2Only,
+      supportsBuffered: !!d.supportsBuffered,
+      supportsPtp: !!d.supportsPtp,
+      unsupportedReason: d.ap2Only ? AIRPLAY_AP2_ONLY_REASON : undefined,
+      selectable: selectableOf(!!d.disabled, ap2Capable, ap2Paired, !!d.ap2Only),
       ap2: d.ap2
         ? { features: d.ap2.features, srcvers: d.ap2.srcvers, protovers: d.ap2.protovers, gid: d.ap2.gid, flags: d.ap2.flags, model: d.ap2.model }
         : undefined,
@@ -1528,6 +1555,9 @@ async function castUnlocked(opts: AirPlayCastOptions): Promise<{ mediaUri: strin
   if (isAirPlayDeviceDisabled(opts.deviceId)) {
     throw new Error("该 AirPlay 设备已被禁用");
   }
+  // [P1-02] 纯 AP2 设备(无 RAOP)当前无 buffered/PTP 路由:明确报错,不静默无声。
+  const unsupported = getAirPlayUnsupportedReason(opts.deviceId);
+  if (unsupported) throw new Error(unsupported);
   // AP2 未配对准入(用户规则 1/2):直接投屏到未配对的 AP2 设备一律**报错并要求先配对**,
   // 不静默回落 AP1(**否则用户以为在放 AP2**)。已经是某个群组成员时放行 —— 既有组内的
   // 成员凭据失效只让播放回落 AP1(不摘组、不阻断群组播放),由设备视图标「需重新配对」。

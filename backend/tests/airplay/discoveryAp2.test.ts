@@ -41,6 +41,7 @@ import {
   removeAirPlayDevice,
   normalizeAp2DeviceId,
   protoversAtLeast,
+  ap2FeatureBit,
 } from "../../src/services/airplay/discovery.js";
 
 function raopSvc(over: Partial<any> = {}): any {
@@ -102,6 +103,13 @@ describe("纯函数:deviceid 归一与 protovers 判据", () => {
     expect(protoversAtLeast(undefined, [1, 1])).toBe(false);
     expect(protoversAtLeast("beta", [1, 1])).toBe(false);
   });
+
+  it("features 位解析:bit40=buffered / bit41=PTP(高 32 位)", () => {
+    expect(ap2FeatureBit("0x405f4200,0x1c300", 40)).toBe(true);
+    expect(ap2FeatureBit("0x405f4200,0x1c300", 41)).toBe(true);
+    expect(ap2FeatureBit("0x405f4200,0x1c000", 40)).toBe(false);
+    expect(ap2FeatureBit(undefined, 40)).toBe(false);
+  });
 });
 
 describe("E2 分级发现", () => {
@@ -126,11 +134,16 @@ describe("E2 分级发现", () => {
     ap2Browser().emit("up", airplaySvc());
     expect(getAirPlayDevices()).toHaveLength(1); // 纯 AP2 现在允许单独建行
     expect(getAirPlayDevice("86BC3FFBA308")!.supportsAp2).toBe(true);
+    // [P1-02] 无 RAOP 兜底 + features bit40/41 ⇒ 标记纯 AP2/不可选
+    expect(getAirPlayDevice("86BC3FFBA308")!.ap2Only).toBe(true);
+    expect(getAirPlayDevice("86BC3FFBA308")!.supportsBuffered).toBe(true);
+    expect(getAirPlayDevice("86BC3FFBA308")!.supportsPtp).toBe(true);
 
     raopBrowser().emit("up", raopSvc());
     const d = getAirPlayDevice("86BC3FFBA308")!;
     expect(d.supportsAp2).toBe(true);
     expect(d.supportsRsa).toBe(true); // RAOP 字段已合并
+    expect(d.ap2Only).toBe(false); // RAOP 到达 ⇒ 不再是纯 AP2
     expect(getAirPlayDevices()).toHaveLength(1); // 不产生重复行
   });
 
@@ -141,6 +154,7 @@ describe("E2 分级发现", () => {
     expect(d).toBeTruthy();
     expect(d.supportsAp2).toBe(true);
     expect(d.supportsRsa).toBe(false);
+    expect(d.ap2Only).toBe(true);
     expect(d.port).toBe(7000);
     expect(d.name).toBe("Living Room");
   });

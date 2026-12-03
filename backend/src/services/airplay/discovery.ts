@@ -80,6 +80,13 @@ export interface AirPlayDevice {
   tsid?: string;
   /** 推导后的 set 归属(getAirPlayDevices 时刷新;不在 mDNS 层持久化)。 */
   set?: AirPlaySetMembership;
+  // ---- [P1-02] AP2 能力面(仅观测,不据此切协议)----
+  /** features bit 40(SupportsBufferedAudio)。 */
+  supportsBuffered?: boolean;
+  /** features bit 41(SupportsPTP)。 */
+  supportsPtp?: boolean;
+  /** 纯 AP2(没有任何 `_raop` 记录):本仓无 buffered/PTP 路由 ⇒ 明确不可选。 */
+  ap2Only?: boolean;
   flags?: string;
   supportsRsa: boolean;// et contains "1"
   /** 该设备是否具备 AirPlay 2 能力(= 同时广播 `_airplay._tcp` 且 protovers ≥ 1.1)。
@@ -292,11 +299,27 @@ function txtOf(svc: Service): Record<string, string> {
   return txt;
 }
 
+/** 解析 AP2 `features`(TXT 形如 `0x低32位,0x高32位`)的单个能力位。
+ *  bit 40 = SupportsBufferedAudio,bit 41 = SupportsPTP(pyatv/MA 同源位号)。 */
+export function ap2FeatureBit(features: string | undefined, bit: number): boolean {
+  if (!features) return false;
+  const [loRaw, hiRaw] = features.split(",");
+  const lo = Number.parseInt(loRaw || "", 16);
+  const hi = Number.parseInt(hiRaw || "", 16);
+  if (bit < 32) return Number.isFinite(lo) && ((lo >>> bit) & 1) === 1;
+  if (bit < 64) return Number.isFinite(hi) && ((hi >>> (bit - 32)) & 1) === 1;
+  return false;
+}
+
 /** 把 AP2 能力挂到设备上(唯一写 `supportsAp2` 的地方)。 */
 function applyAp2(dev: AirPlayDevice): void {
   const info = ap2Caps.get(normalizeAp2DeviceId(dev.id));
   dev.ap2 = info;
   dev.supportsAp2 = !!info && protoversAtLeast(info.protovers, AP2_MIN_PROTOVERS);
+  // [P1-02] 能力位只做观测/准入;纯 AP2(无 RAOP)在本仓没有 buffered/PTP 路由。
+  dev.supportsBuffered = ap2FeatureBit(info?.features, 40);
+  dev.supportsPtp = ap2FeatureBit(info?.features, 41);
+  dev.ap2Only = dev.supportsAp2 && !raopIds.has(normalizeAp2DeviceId(dev.id));
 }
 
 function findDeviceByNormalizedId(id: string): AirPlayDevice | undefined {
@@ -448,6 +471,8 @@ function upsert(svc: Service, available = true): void {
     lastSeen: Date.now(),
     available,
   };
+  // [P1-02] 先登记 RAOP 身份再算 AP2 归属:否则双广播设备会被短暂误判为纯 AP2。
+  raopIds.add(normalizeAp2DeviceId(id));
   applyAp2(dev);
   // Re-apply persisted alias/disabled (survive restart + re-discovery).
   if (persist) {
@@ -459,7 +484,6 @@ function upsert(svc: Service, available = true): void {
   }
   const first = !existing;
   devices.set(id, dev);
-  raopIds.add(normalizeAp2DeviceId(id));
   // 记住可达地址:重启后即便 mDNS 不再通告,也能恢复 host/port 并主动探测。
   persistDeviceAddr(dev);
   if (first || !existing!.available || existing!.available !== available) {
@@ -484,6 +508,9 @@ export function startAirPlayDiscovery(): void {
     const id = deviceIdOf(svc);
     raopIds.delete(normalizeAp2DeviceId(id));
     const dev = devices.get(id);
+    if (dev) {
+      applyAp2(dev); // RAOP 消失 ⇒ 若仍有 _airplay,重算为纯 AP2(不可选)
+    }
     if (dev) {
       // 播放中的设备:mDNS 的 down 可能是漏刷新/多播丢失,不得据此翻离线。
       if (isBridgeAlive(bridgeAliveDevices(), dev.id)) {
