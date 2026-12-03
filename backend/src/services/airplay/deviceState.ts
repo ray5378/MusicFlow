@@ -19,6 +19,7 @@
 import { sqlite } from "../../db/index.js";
 import { createLogger } from "../../utils/logger.js";
 import { DEFAULT_AIRPLAY_VOLUME } from "./volumeDefault.js";
+import { clampAp2LatencyMs } from "./rates.js";
 
 const log = createLogger("AIRPLAY");
 
@@ -31,6 +32,8 @@ export { DEFAULT_AIRPLAY_VOLUME };
 export interface AirPlayVolumeState {
   volume: number;
   muted: boolean;
+  /** [C-14/O-03] 按设备的 AP2 抖动缓冲深度(ms):0 = 自动(回落 env/缺省)。 */
+  ap2LatencyMs: number;
 }
 
 function clampVol(v: unknown): number {
@@ -43,10 +46,14 @@ export function getAirPlayVolumeState(deviceId: string): AirPlayVolumeState | nu
   try {
     if (!deviceId) return null;
     const row = sqlite
-      .prepare("SELECT volume, muted FROM airplay_device_state WHERE device_id = ?")
+      .prepare("SELECT volume, muted, ap2_latency_ms FROM airplay_device_state WHERE device_id = ?")
       .get(deviceId) as any;
     if (!row) return null;
-    return { volume: clampVol(row.volume), muted: row.muted === 1 };
+    return {
+      volume: clampVol(row.volume),
+      muted: row.muted === 1,
+      ap2LatencyMs: clampAp2LatencyMs(row.ap2_latency_ms),
+    };
   } catch (e: any) {
     log.warn(`[airplay-device-state] 读 ${deviceId} 失败: ${e?.message || e}`);
     return null;
@@ -56,7 +63,7 @@ export function getAirPlayVolumeState(deviceId: string): AirPlayVolumeState | nu
 /** 写音量/静音(字段级合并:未给的字段保持原值;无行时用缺省)。失败只记日志。 */
 export function saveAirPlayVolumeState(
   deviceId: string,
-  patch: { volume?: number; muted?: boolean },
+  patch: { volume?: number; muted?: boolean; ap2LatencyMs?: number },
 ): void {
   try {
     if (!deviceId) return;
@@ -65,13 +72,17 @@ export function saveAirPlayVolumeState(
       ? (cur?.volume ?? DEFAULT_AIRPLAY_VOLUME)
       : clampVol(patch.volume);
     const muted = patch.muted === undefined ? (cur?.muted ?? false) : !!patch.muted;
+    const ap2LatencyMs = patch.ap2LatencyMs === undefined
+      ? (cur?.ap2LatencyMs ?? 0)
+      : clampAp2LatencyMs(patch.ap2LatencyMs);
     sqlite
       .prepare(
-        `INSERT INTO airplay_device_state (device_id, volume, muted, updated_at)
-         VALUES (?, ?, ?, ?) ON CONFLICT(device_id) DO UPDATE SET
-         volume = excluded.volume, muted = excluded.muted, updated_at = excluded.updated_at`,
+        `INSERT INTO airplay_device_state (device_id, volume, muted, ap2_latency_ms, updated_at)
+         VALUES (?, ?, ?, ?, ?) ON CONFLICT(device_id) DO UPDATE SET
+         volume = excluded.volume, muted = excluded.muted,
+         ap2_latency_ms = excluded.ap2_latency_ms, updated_at = excluded.updated_at`,
       )
-      .run(deviceId, volume, muted ? 1 : 0, new Date().toISOString());
+      .run(deviceId, volume, muted ? 1 : 0, ap2LatencyMs, new Date().toISOString());
   } catch (e: any) {
     log.warn(`[airplay-device-state] 写 ${deviceId} 失败: ${e?.message || e}`);
   }

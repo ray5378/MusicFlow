@@ -11,6 +11,7 @@ import { JWT_SECRET, getDataDir } from "../utils/env.js";
 import { createLogger } from "../utils/logger.js";
 import { ensureSongCountColumn } from "./songCountColumn.js";
 import { ensureStudyColumns } from "./studyColumns.js";
+import { ensureAirPlayDeviceColumns } from "./airplayColumns.js";
 
 const dataDir = getDataDir();
 if (!fs.existsSync(dataDir)) {
@@ -531,6 +532,8 @@ export function initDatabase() {
       device_id TEXT PRIMARY KEY,
       volume INTEGER NOT NULL DEFAULT 80,
       muted INTEGER NOT NULL DEFAULT 0,
+      -- [C-14/O-03] 0=自动(env/缺省);250–3000=按设备 AP2 latencyMin(ms)
+      ap2_latency_ms INTEGER NOT NULL DEFAULT 0,
       updated_at TEXT DEFAULT ''
     );
 
@@ -853,6 +856,9 @@ export function initDatabase() {
   // study_progress)。新库由上面的 CREATE TABLE 建好,老库补列/补表逻辑在
   // db/studyColumns.ts —— 与 song_count 同模式,本文件不放 ad-hoc 迁移语句。
   ensureStudyColumns(sqlite);
+  // airplay_device_state.ap2_latency_ms：新库由上面的 CREATE TABLE 建好，
+  // 老库补列见 db/airplayColumns.ts。
+  ensureAirPlayDeviceColumns(sqlite);
   // 学习相关索引必须在 ensureStudyColumns 补完 kind/source_id/rel_dir 之后创建:
   // 老库升级时上面 CREATE TABLE 不会新增列,提前建索引会直接 SQLITE_ERROR 启动崩溃。
   sqlite.exec(`

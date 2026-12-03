@@ -38,6 +38,12 @@ import {
   pairAirPlayDevice,
   type AirPlayPairErrorCode,
 } from "../../services/airplay/control.js";
+// [C-14/O-03] 按设备 AP2 抖动缓冲深度：设备配置写 airplay_device_state(与音量同表)。
+import { getAirPlayDevice } from "../../services/airplay/discovery.js";
+import {
+  getAirPlayVolumeState,
+  saveAirPlayVolumeState,
+} from "../../services/airplay/deviceState.js";
 
 /** 配对失败码 → HTTP 状态(用户可读懂的分类:入参/超时/落库/上游)。 */
 const AP2_PAIR_HTTP_STATUS: Record<AirPlayPairErrorCode, 400 | 500 | 502 | 504> = {
@@ -113,6 +119,34 @@ app.put("/v1/airplay/devices/:deviceId", permMiddleware(PERM.RENDERER_MANAGE), a
   const dev = setAirPlayAlias(deviceId, alias);
   if (!dev) return c.json(apiError(BusinessErrorCode.NOT_FOUND, "errors.renderer.deviceNotFound"), 404);
   return c.json({ success: true, device: { id: dev.id, alias: dev.alias || "" } });
+});
+
+// [C-14/O-03] 设置某台 AP2 设备的抖动缓冲深度(buffer_depth)。
+// Body: { latencyMs } —— 0 = 自动(回落 env/AP2_DEFAULT_LATENCY_FRAMES)；
+// 250–3000 = 声明给接收端的 latencyMin(与 MA buffer_depth 同量级)。
+// 与 alias 分开成端点：避免「只改缓冲」时把 alias 误清零。
+// 管理播放器能力:renderer.manage。
+
+app.put("/v1/airplay/devices/:deviceId/ap2-latency", permMiddleware(PERM.RENDERER_MANAGE), async (c) => {
+  const deviceId = c.req.param("deviceId")!;
+  const body = await c.req.json().catch(() => ({}));
+  const raw = Number((body as any)?.latencyMs);
+  const valid = Number.isFinite(raw) && raw >= 0 &&
+    (Math.round(raw) === 0 || (raw >= 250 && raw <= 3000));
+  if (!valid) {
+    return c.json(apiError(BusinessErrorCode.INVALID_PARAM, "AP2 缓冲深度必须是 0（自动）或 250–3000ms"), 400);
+  }
+  const dev = getAirPlayDevice(deviceId);
+  if (!dev) return c.json(apiError(BusinessErrorCode.NOT_FOUND, "errors.renderer.deviceNotFound"), 404);
+  const latencyMs = Math.round(raw);
+  saveAirPlayVolumeState(deviceId, { ap2LatencyMs: latencyMs });
+  return c.json({
+    success: true,
+    device: {
+      id: dev.id,
+      ap2LatencyMs: getAirPlayVolumeState(deviceId)?.ap2LatencyMs ?? 0,
+    },
+  });
 });
 
 // 删除 AirPlay 设备(通常删除离线的)。同时清理:设备队列、peer、DB 记录。

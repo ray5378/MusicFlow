@@ -37,7 +37,7 @@ import {
   registerDacpSession,
   unregisterDacpSession,
 } from "./dacp.js";
-import { AP2_PAIR_TIMEOUT_MS, bridgeSyncGroupTimelineEnabled } from "./rates.js";
+import { AP2_PAIR_TIMEOUT_MS, ap2LatencyMsToFrames, bridgeSyncGroupTimelineEnabled } from "./rates.js";
 import { TIMING_CAPABILITY_SETTING_PREFIX } from "./ipcProtocol.js";
 import { getMemberDelayMs } from "../group/delayCalib.js";
 import { getSetting, setSetting } from "../settings.js";
@@ -1317,14 +1317,21 @@ export function isAp2BridgeProtocol(protocol: BridgeProtocol): boolean {
 
 /** AP2 realtime 桥载荷(建链所需,子进程无 DB 故在此组装):
  *  controllerId 取 settings 稳定值,credsHex 取已切分的库内凭据(未配对 ⇒ undefined)。
- *  `latencyMin` 不下发 ⇒ 子进程按 `AP2_DEFAULT_LATENCY_FRAMES` 声明。 */
+ *  [C-14/O-03] `latencyMin` 取设备落库的 buffer_depth(0 = 不下发 ⇒ 子进程按
+ *  env/`AP2_DEFAULT_LATENCY_FRAMES` 声明)。 */
 function buildAp2BridgePayload(deviceId: string): {
   controllerId: string;
   credsHex?: { accessoryLTPK: string; controllerLTSK: string };
+  latencyMin?: number;
 } | undefined {
   const creds = getHapCredentials(deviceId);
   if (!creds) return undefined;
-  return { controllerId: getAirPlayControllerId(), credsHex: creds };
+  const latencyMs = getAirPlayVolumeState(deviceId)?.ap2LatencyMs ?? 0;
+  return {
+    controllerId: getAirPlayControllerId(),
+    credsHex: creds,
+    ...(latencyMs > 0 ? { latencyMin: ap2LatencyMsToFrames(latencyMs) } : {}),
+  };
 }
 
 /** AP2 PIN 配对失败的分类码(路由层按它映射 HTTP 状态)。 */
@@ -1515,11 +1522,15 @@ export function listAirPlayDevices(): {
   selectable: boolean;
   /** AP2 TXT 原始能力(features/srcvers/protovers/gid/flags),供 E3 握手/加密读取。 */
   ap2?: { features?: string; srcvers?: string; protovers?: string; gid?: string; flags?: string; model?: string };
+  /** [C-14/O-03] 按设备的 AP2 抖动缓冲深度(ms):0 = 自动;仅 AP2 capable 有值。 */
+  ap2LatencyMs: number;
 }[] {
   return getAirPlayDevices().map((d) => {
     const ap2Capable = !!d.supportsAp2;
     // 只有 AP2 capable 才查凭据列:纯 AP1 部署(绝大多数)零额外查询。
     const ap2Paired = ap2Capable && getHapCredentials(d.id) !== null;
+    // [C-14/O-03] 同上:仅 AP2 capable 查 buffer_depth,AP1-only 设备恒 0。
+    const ap2LatencyMs = ap2Capable ? (getAirPlayVolumeState(d.id)?.ap2LatencyMs ?? 0) : 0;
     return {
       id: d.id, name: d.name, alias: d.alias || "",
       displayName: (d.alias || d.name).trim(),
@@ -1536,6 +1547,7 @@ export function listAirPlayDevices(): {
       ap2: d.ap2
         ? { features: d.ap2.features, srcvers: d.ap2.srcvers, protovers: d.ap2.protovers, gid: d.ap2.gid, flags: d.ap2.flags, model: d.ap2.model }
         : undefined,
+      ap2LatencyMs,
     };
   });
 }

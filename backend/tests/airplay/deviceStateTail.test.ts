@@ -51,7 +51,7 @@ describe("deviceState 失败路径", () => {
   it("删行后再读 → null(删除语义 = 从没配置过)", () => {
     const id = `del-${Date.now()}`;
     saveAirPlayVolumeState(id, { volume: 42 });
-    expect(getAirPlayVolumeState(id)).toEqual({ volume: 42, muted: false });
+    expect(getAirPlayVolumeState(id)).toEqual({ volume: 42, muted: false, ap2LatencyMs: 0 });
     deleteAirPlayVolumeState(id);
     expect(getAirPlayVolumeState(id)).toBeNull();
   });
