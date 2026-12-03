@@ -1201,6 +1201,8 @@ export interface Ap2SessionLike {
   open(): Promise<unknown>;
   /** 推一块 PCM(s16le 交织),返回实际发出的包数。 */
   pump(pcm: Buffer): number;
+  /** 下发接收端音量(dB,0..-144);失败由实现自行记录,不得拆会话。假件可省略。 */
+  setVolumeDb?(db: number): void;
   /** TEARDOWN + 资源回收(幂等)。 */
   close(): Promise<void>;
   /** 会话状态(缺省按 open 处理;测试假件可省略)。 */
@@ -1717,18 +1719,18 @@ export class BridgeSession {
     }
   }
 
-  /** AP2 音量下发。`Ap2StreamSession` 本轮**未**暴露 setVolumeDb(其文件不在本轮改动
-   *  范围内)⇒ 鸭子类型探测:命中即下发,未命中只 warn —— **音量失败 ≠ 无声**,
-   *  绝不因音量路径缺失而拆掉一座能出声的桥。 */
+  /** AP2 音量下发。`Ap2StreamSession` 通过 `Ap2SessionLike.setVolumeDb` 提供该能力；
+   *  假件/旧实现未命中只 warn —— **音量失败 ≠ 无声**，绝不因音量路径缺失而拆掉一座
+   *  能出声的桥。 */
   private pushAp2Volume(db: number): void {
-    const s = this.ap2Session as unknown as { setVolumeDb?: (v: number) => void } | null;
+    const s = this.ap2Session;
     if (!s || typeof s.setVolumeDb !== "function") {
       log.warn(`[airplay-bridge] ap2 volume path unavailable: device=${this.deviceId} db=${db.toFixed(2)} (接收端沿用默认音量)`);
       return;
     }
     try {
       s.setVolumeDb(db);
-      log.info(`ap2 push initial volume: ${db.toFixed(2)}dB device=${this.deviceId}`);
+      log.info(`ap2 push volume queued: ${db.toFixed(2)}dB device=${this.deviceId}`);
     } catch (e: any) {
       log.warn(`[airplay-bridge] ap2 setVolumeDb failed: device=${this.deviceId} db=${db.toFixed(2)} err=${e?.message || e}`);
     }
