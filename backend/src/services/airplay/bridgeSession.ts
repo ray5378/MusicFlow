@@ -1,5 +1,5 @@
 /** 桥会话(Phase 4 四锚点精确驱动,spec §3.3/§3.5/§4.5):
- *  bridgeServer 收到 48k s16le PCM(tsUs = 组时间线可听时刻,host 单调 µs)
+ *  bridgeServer 收到 48k PCM(默认 s16le;hires = s24le;tsUs = 组时间线可听时刻,host 单调 µs)
  *  → 147/160 重采样(AP1 协商 44.1k;48k 协商直通)
  *  → BridgeTimelineAligner 漂移对齐(补静音/裁头,阈值 441 帧 ≈10ms,>1ms 记 realigned)
  *  → RaopPlayer.streamBridge 四锚点驱动(RTP↔NTP 映射 + sendAt = A′+i·352/rate − L − SAFETY 节拍)。
@@ -61,7 +61,11 @@ import {
   PROTOCOL_CAPS,
   RAOP_SAFETY_MS,
   SENDSPIN_RATE,
+  bridgePcmBytesPerSample,
+  bridgePcmBytesPerSec,
+  bridgePcmFormat,
   bridgeSyncGroupTimelineEnabled,
+  type BridgePcmFormat,
   type BridgeProtocol,
 } from "./rates.js";
 // S8 校准闭环/锚点 rebase 显著性:复用 contentDemand 的 500ms(零依赖,无环)。
@@ -69,7 +73,13 @@ import {
 // 超 500ms 才算显著偏移)—— 广播游标跳转与 pacing rebase 共用同一「显著」阈值。
 import { CURSOR_JUMP_BEHIND_US } from "../sendspin/contentDemand.js";
 import { fetchArtwork, type BridgeMetadataPayload } from "./metadata.js";
-import { PolyphaseResampler, floatToPcmS16, pcmS16ToFloat } from "./resampler.js";
+import {
+  PolyphaseResampler,
+  floatToPcmS16,
+  floatToPcmS32,
+  pcmS16ToFloat,
+  pcmS32ToFloat,
+} from "./resampler.js";
 import { mixBridgeAnnouncement, pruneAnnouncements, type BridgeAnnouncement } from "./announceMix.js";
 import { audibleAtUs, computeBridgeAnchors, driftCorrection, groupDelayUs, type BridgeAnchors } from "./bridgeMath.js";
 import { nowUs } from "../../utils/hostClock.js";
@@ -1215,7 +1225,7 @@ export class BridgeGroupBoundaryRegistry {
 export interface Ap2SessionLike {
   /** 建控制面(pair-verify → SETUP(session) → RECORD → SETUP(stream) → 排水通道)。 */
   open(): Promise<unknown>;
-  /** 推一块 PCM(s16le 交织),返回实际发出的包数。 */
+  /** 推一块 PCM(载体随输出:16bit=s16le、24bit=s32le 左对齐),返回实际发出的包数。 */
   pump(pcm: Buffer): number;
   /** 下发接收端音量(dB,0..-144);失败由实现自行记录,不得拆会话。假件可省略。 */
   setVolumeDb?(db: number): void;
@@ -1247,7 +1257,7 @@ export type Ap2SessionFactory = (opts: Ap2StreamOptions) => Ap2SessionLike;
 
 /** AP2 输出循环的注入依赖(纯逻辑可测:不碰真实时钟/socket)。 */
 export interface Ap2OutputDeps {
-  /** 拉一块 352 帧 s16le(`BridgeSession.pullOutChunk` 适配);null = 会话终止。 */
+  /** 拉一块 352 帧输出载体(s16le 或 s24le;`BridgeSession.pullOutChunk` 适配);null = 会话终止。 */
   pull(): Promise<Buffer | null>;
   /** 发一块(等价 RAOP 的 sendChunk)。`errors` 是**累计**错误数(驱动自行取增量)。 */
   send(pcm: Buffer): { sent: number; errors: number; state: string };
@@ -1416,6 +1426,9 @@ export interface BridgeSessionOpts {
   /** v4.9.4-exp4:同 host DLNA renderer id(主进程判定后下发;子进程注册表恒空,
    *  不可自查)。初始 SET_PARAMETER volume 的 Linkplay 豁免依据。 */
   sameHostDlnaPeer?: string;
+  /** 桥 PCM 载体;缺省 = `bridgePcmFormat()`(hires 开关 ⇒ s24le)。输出载体由协议决定:
+   *  ap2-realtime + s24le 输入 ⇒ 输出 s24le(24bit ALAC);其余输出 s16le。 */
+  pcmFormat?: BridgePcmFormat;
   /** producer 等料超时(ms),超时补静音块。默认 1000。 */
   waitDataMs?: number;
   /** stats tick 周期(ms,§10.5 每设备一行 JSON)。默认 2000;≤0 关闭。 */
@@ -1463,6 +1476,18 @@ export class BridgeSession {
   readonly opts: BridgeSessionOpts;
   /** 输出采样率(raop/ap2-compat = 44100;48k 协商直通 = 48000)。 */
   readonly outRate: number;
+  /** 桥输入 PCM 载体(与 sendspin 侧 CONFIG 一致)。 */
+  readonly pcmFormat: BridgePcmFormat;
+  /** 输入载体字节/样本(2=s16le、4=s24le)。 */
+  private readonly pcmBytesPerSample: number;
+  /** 输入每帧字节(2ch)。 */
+  private readonly pcmFrameBytes: number;
+  /** 输入 PCM 码率(B/s)。 */
+  private readonly pcmBytesPerSec: number;
+  /** 输出 PCM 载体(AP2 hires ⇒ s24le;RAOP/16bit AP2 ⇒ s16le)。 */
+  readonly outPcmFormat: BridgePcmFormat;
+  /** 输出每帧字节(2ch)。 */
+  private readonly outFrameBytes: number;
 
   private player: RaopPlayer | null = null;
   private raopSession: RaopSession | null = null;
@@ -1486,7 +1511,7 @@ export class BridgeSession {
   /** 48k 协商直通时为 null。 */
   private readonly resampler: PolyphaseResampler | null;
 
-  /** 48k s16le 入队(桥帧 payload 原样 + tsUs)。 */
+  /** 48k PCM 入队(桥帧 payload 原样 + tsUs;载体见 `pcmFormat`)。 */
   private inQueue: Array<{ buf: Buffer; tsUs: bigint; generation: number }> = [];
   /** 群组同内容同步(D1–D5)开关快照:会话建立时读一次,热路径不查 env。 */
   private readonly groupTimelineSync = bridgeSyncGroupTimelineEnabled();
@@ -1634,6 +1659,13 @@ export class BridgeSession {
     this.waitDataMs = opts.waitDataMs ?? 1000;
     const outRate = PROTOCOL_CAPS[opts.protocol].rate;
     this.outRate = outRate;
+    this.pcmFormat = opts.pcmFormat ?? bridgePcmFormat();
+    this.pcmBytesPerSample = bridgePcmBytesPerSample(this.pcmFormat);
+    this.pcmFrameBytes = this.pcmBytesPerSample * 2;
+    this.pcmBytesPerSec = bridgePcmBytesPerSec(this.pcmFormat);
+    // AP2 realtime 才有 24bit 输出;RAOP/AP2-16 仍从输入载体降回 s16le。
+    this.outPcmFormat = opts.protocol === "ap2-realtime" && this.pcmFormat === "s24le" ? "s24le" : "s16le";
+    this.outFrameBytes = bridgePcmBytesPerSample(this.outPcmFormat) * 2;
     this.resampler = outRate === SENDSPIN_RATE ? null : new PolyphaseResampler(SENDSPIN_RATE, outRate, 2);
   }
 
@@ -1780,6 +1812,7 @@ export class BridgeSession {
       sourceRate: SENDSPIN_RATE,
       preferredRate: PROTOCOL_CAPS["ap2-realtime"].rate,
       spf: CHUNK_LEN,
+      bitDepth: this.outPcmFormat === "s24le" ? 24 : 16,
       latencyMin: ap2.latencyMin ?? AP2_DEFAULT_LATENCY_FRAMES,
     });
     try {
@@ -1792,7 +1825,7 @@ export class BridgeSession {
     }
     this.ap2Session = session;
     this.connected = true;
-    log.info(`[airplay-bridge] ap2 realtime 就绪: device=${this.deviceId} rate=${this.outRate} spf=${CHUNK_LEN}`);
+    log.info(`[airplay-bridge] ap2 realtime 就绪: device=${this.deviceId} rate=${this.outRate} spf=${CHUNK_LEN} bits=${this.outPcmFormat === "s24le" ? 24 : 16}`);
     this.pushAp2Volume(this.ap2InitialVolumeDb());
     // [P1-03] 起播先等设备时钟:AP2 的 RTP 节拍依赖设备时钟,timing 未就绪就锚定
     // 会得到“已开播但静音/漂移”的假在线。等首个 NTP 应答(冷 3s/热 1.5s),
@@ -1901,7 +1934,7 @@ export class BridgeSession {
     }
   }
 
-  /** 48k s16le 原样入队(无时间线信息;兼容旧测试/落盘路径,tsUs 按 0 处理)。 */
+  /** 48k PCM 原样入队(无时间线信息;兼容旧测试/落盘路径,tsUs 按 0 处理)。 */
   ingest(payload: Uint8Array): void {
     this.ingestAudio({ tsUs: 0n, generation: 0, sequence: 0, payload });
   }
@@ -1913,7 +1946,7 @@ export class BridgeSession {
     return this.pullChunk();
   }
 
-  /** 48k s16le 入队(bridgeServer AUDIO 回调)。返回输入积压 ms(§4.4 overflow 判定)。
+  /** 48k PCM 入队(bridgeServer AUDIO 回调;载体见 `pcmFormat`)。返回输入积压 ms(§4.4 overflow 判定)。
    *  Phase 5:旧 generation 的迟到帧(BOUNDARY 清队后的在途残余)直接丢弃并计数
    *  —— BLK-02 判据「旧 generation 帧丢弃计数 > 0」的落点(绝不入队、绝不立锚)。 */
   /** 隔离模式下的本进程缓冲（到达节拍制，不用墙钟判过期）。
@@ -1953,7 +1986,7 @@ export class BridgeSession {
       log.warn(`[ring-diag] dev=${this.deviceId} 换代清缓冲 gen ${this.generation}→${a.generation}`);
     }
     const ts = Number(a.tsUs);
-    const nFrames = a.payload.byteLength >> 2;
+    const nFrames = Math.floor(a.payload.byteLength / this.pcmFrameBytes);
     const durUs = (nFrames / 48_000) * 1e6;
     const last = this.ringBuf.length > 0 ? this.ringBuf[this.ringBuf.length - 1].tsUs : null;
     if (last !== null && ts <= last) {
@@ -2022,7 +2055,7 @@ export class BridgeSession {
       // 出现：ringBuf 2s + 设备 0 ⇒ 总缓冲 2s ≈ 目标 ⇒ 判定"够了"⇒ 只 1.05x 喂 ⇒
       // 设备永远拿不到那 2s ⇒ queueMs 205ms、late 涨（真机 08:58 cand=0/dueMs=0 实锤）。
       // MA sendspin_bridge.py 喂 CLI：只要设备缓冲 < MAX_DEVICE_BUFFER_SECONDS(8s) 就持续喂。
-      const inQueueNowMs = Math.round((this.inBytes / BRIDGE_PCM_BYTES_PER_SEC) * 1000);
+      const inQueueNowMs = Math.round((this.inBytes / this.pcmBytesPerSec) * 1000);
       const inQueueNowUs = BigInt(inQueueNowMs * 1000);
       const servoUs = inQueueNowUs >= BigInt(inQueueTargetUs) ? 0n : BigInt(inQueueTargetUs) - inQueueNowUs;
       // （backlogMs 现为总缓冲 = inBytes + ringBuf：ringBuf 有货时 inQueue 补齐不触发，
@@ -2081,7 +2114,7 @@ export class BridgeSession {
   private ingestAudioDirect(a: BridgeAudioEvent): number {
     if (this.closed) return this.backlogMs();
     if (a.tsUs !== 0n && a.generation !== 0 && a.generation < this.generation) {
-      this.stats.staleFramesDropped += a.payload.byteLength >> 2;
+      this.stats.staleFramesDropped += Math.floor(a.payload.byteLength / this.pcmFrameBytes);
       return this.backlogMs();
     }
     if (a.tsUs !== 0n && a.generation !== 0) this.generation = a.generation;
@@ -2093,7 +2126,7 @@ export class BridgeSession {
     }
     this.inQueue.push({ buf, tsUs: a.tsUs, generation: a.generation });
     this.inBytes += buf.length;
-    this.stats.framesIn += buf.length >> 2;
+    this.stats.framesIn += Math.floor(buf.length / this.pcmFrameBytes);
     return this.backlogMs();
   }
 
@@ -2101,7 +2134,7 @@ export class BridgeSession {
     // 总缓冲 = RAOP 发送队列(inBytes) + 到达环(ringBuf)。只报 inQueue 会让父侧
     // 伺服看不到 arrival ring 的锯齿（ringBuf 0↔4s 振荡、40s 周期）⇒ 补量失真。
     const ringMs = Math.round((this.ringBufUs / 1000));
-    return Math.round((this.inBytes / BRIDGE_PCM_BYTES_PER_SEC) * 1000) + ringMs;
+    return Math.round((this.inBytes / this.pcmBytesPerSec) * 1000) + ringMs;
   }
 
   // ---- Phase 5:生命周期(§5.2/§5.4) ------------------------------------
@@ -2458,7 +2491,7 @@ export class BridgeSession {
   // BRIDGE_OVERFLOW_KEEP_MS=2s 裁旧保新,hold 上限恒 ≤2s,结构性排除该故障面;
   // 两层丢帧策略会打架(谁先丢/丢谁不一致)。验收9=断言 hold 不超 2s 口径。
   private onReceiveOverflow(ms: number): void {
-    const keepBytes = Math.round((BRIDGE_OVERFLOW_KEEP_MS / 1000) * BRIDGE_PCM_BYTES_PER_SEC);
+    const keepBytes = Math.round((BRIDGE_OVERFLOW_KEEP_MS / 1000) * this.pcmBytesPerSec);
     let dropped = 0;
     while (this.inBytes > keepBytes && this.inQueue.length > 0) {
       const head = this.inQueue.shift()!;
@@ -2471,7 +2504,7 @@ export class BridgeSession {
       gen: this.generation,
       backlogMs: Math.round(ms),
       droppedBytes: dropped,
-      droppedMs: Math.round((dropped / BRIDGE_PCM_BYTES_PER_SEC) * 1000),
+      droppedMs: Math.round((dropped / this.pcmBytesPerSec) * 1000),
       keptMs: this.backlogMs(),
     })}`);
   }
@@ -2651,7 +2684,7 @@ export class BridgeSession {
       // + 已编码待发(outBuf)。旧口径只算 inBytes,漏掉 outBuf ⇒ 指令落点可能仍落在
       // 设备还没排完的音频之前 ⇒ splice 被忽略(240 iEAST 14:45:33 实证链)。
       // MA 同口径:sendspin_bridge 的 flushed_head/.audio_pending_ms。
-      queuedUs: BigInt(Math.round(((this.inBytes + this.outBuf.length) / BRIDGE_PCM_BYTES_PER_SEC) * 1e6)),
+      queuedUs: BigInt(Math.round(((this.inBytes + this.outBuf.length) / this.pcmBytesPerSec) * 1e6)),
       keepQueueTailUs: keepQueueTailUs > 0n ? keepQueueTailUs : undefined,
     });
     // [P0-C 诊断] splice 下限是否生效、生效多少,一眼可查:residualUsMs = 设备残留,
@@ -2660,7 +2693,7 @@ export class BridgeSession {
     // spliceFloorMs = residual+margin,finalLeadMs = 实际 lead。若 finalLeadMs 明显小于
     // spliceFloorMs,说明 lead 被 ceiling(首帧−200ms)压回 —— 那就是「宁吞新头」的取舍点。
     {
-      const residualUs = BigInt(Math.round(((this.inBytes + this.outBuf.length) / BRIDGE_PCM_BYTES_PER_SEC) * 1e6));
+      const residualUs = BigInt(Math.round(((this.inBytes + this.outBuf.length) / this.pcmBytesPerSec) * 1e6));
       const spliceFloorMs = Math.round(Number(residualUs + BigInt(BRIDGE_SPLICE_LEAD_MARGIN_US)) / 1000);
       log.info(`[airplay-bridge] ${JSON.stringify({
         ev: "anchor-splice",
@@ -3393,7 +3426,7 @@ export class BridgeSession {
     if (this.connected && this.player !== null && this.aligner === null && !this.pausedState) {
       if (this.noConsumerSince === 0) this.noConsumerSince = Date.now();
       const stalledMs = Date.now() - this.noConsumerSince;
-      if (stalledMs >= 8000 && this.inBytes >= BRIDGE_PCM_BYTES_PER_SEC * 1.5) {
+      if (stalledMs >= 8000 && this.inBytes >= this.pcmBytesPerSec * 1.5) {
         log.warn(`[airplay-bridge] ${JSON.stringify({
           ev: "no-consumer",
           dev: this.deviceId,
@@ -3665,12 +3698,12 @@ export class BridgeSession {
     })}`);
   }
 
-  /** RAOP producer:凑满一个 352 帧 chunk(输出速率 s16le/2ch = 1408B)。
-   *  欠料等待 waitDataMs,超时补静音(保持 RTP 时钟连续,宁出静音不断流;
-   *  补块计入内容时间线,对齐不破)。返回 null = 会话已停止(结束 stream 循环)。 */
+  /** RAOP/AP2 producer:凑满一个 352 帧 chunk(输出载体见 `outPcmFormat`;
+   *  s16le=1408B、s24le=2816B)。欠料等待 waitDataMs,超时补静音(保持 RTP 时钟连续,
+   *  宁出静音不断流;补块计入内容时间线,对齐不破)。返回 null = 会话已停止。 */
   private async pullChunk(ctx?: { audibleAtUs: bigint }): Promise<Buffer | null> {
     if (this.closed || this.streamAborted) return null;
-    const need = CHUNK_LEN * 4;
+    const need = CHUNK_LEN * this.outFrameBytes;
     // —— 新增:producer 预填充 / 低水位补货(decoder.ts PREFILL 的桥接对应层)——
     // 首块先囤到预填充水位再出块;运行中跌破低水位则先等补货到该水位,避免把上游抖动
     // 直接传导成发送节拍抖动。两段都带超时,超时降级到下面的原有欠料逻辑(不补静音、
@@ -3734,7 +3767,7 @@ export class BridgeSession {
       this.outBuf.copy(silence, 0);
       this.outBuf = Buffer.alloc(0);
       this.stats.silenceChunks++;
-      if (this.aligner) this.aligner.padded((need - had) >> 2);
+      if (this.aligner) this.aligner.padded(Math.floor((need - had) / this.outFrameBytes));
       return silence;
     }
     let chunk: Buffer = Buffer.from(this.outBuf.subarray(0, need));
@@ -3744,7 +3777,13 @@ export class BridgeSession {
     if (ctx?.audibleAtUs !== undefined && this.announcements.length > 0) {
       pruneAnnouncements(this.announcements, nowUs());
       if (this.announcements.length > 0) {
-        chunk = mixBridgeAnnouncement(chunk, ctx.audibleAtUs, this.outRate, this.announcements);
+        chunk = mixBridgeAnnouncement(
+          chunk,
+          ctx.audibleAtUs,
+          this.outRate,
+          this.announcements,
+          this.outFrameBytes / 2,
+        );
       }
     }
     // [S8 校准闭环]RAOP 首块发出 proxy:producer 产出即被节拍循环写入 socket
@@ -3758,12 +3797,12 @@ export class BridgeSession {
   /** 预填充目标字节数 = BRIDGE_PREFILL_MS 对应的 PCM 字节数。
    *  按**本实例**的实际输出速率换算(48k 直通或重采样后的 outRate),不硬编码采样率。 */
   private prefillTargetBytes(): number {
-    return Math.round((BRIDGE_PREFILL_MS / 1000) * this.outRate * 2 * 2);
+    return Math.round((BRIDGE_PREFILL_MS / 1000) * this.outRate * this.outFrameBytes);
   }
 
   /** 低水位目标字节数(同上,按本实例的实际输出速率换算)。 */
   private lowWaterTargetBytes(): number {
-    return Math.round((BRIDGE_LOW_WATER_MS / 1000) * this.outRate * 2 * 2);
+    return Math.round((BRIDGE_LOW_WATER_MS / 1000) * this.outRate * this.outFrameBytes);
   }
 
   /** 单帧处理:对齐(§4.5)→ 重采样 → 裁头出清 → 追加输出。 */
@@ -3779,7 +3818,7 @@ export class BridgeSession {
       // 仅新模型生效:旧模型的零点取首帧,裁头会改变逐字节行为(回退开关要求等价)。
       if (this.groupTimelineSync && entry.tsUs < aligner.contentAnchorUs) {
         const startUs = aligner.contentAnchorUs;
-        const frames = entry.buf.length >> 2;
+        const frames = Math.floor(entry.buf.length / this.pcmFrameBytes);
         const durUs = BigInt(Math.round((frames / SENDSPIN_RATE) * 1e6));
         const endUs = entry.tsUs + durUs;
         if (endUs <= startUs) {
@@ -3791,7 +3830,7 @@ export class BridgeSession {
         if (off > 0) {
           entry = {
             ...entry,
-            buf: entry.buf.subarray(off * 4),
+            buf: entry.buf.subarray(off * this.pcmFrameBytes),
             tsUs: entry.tsUs + BigInt(Math.round((off / SENDSPIN_RATE) * 1e6)),
           };
           this.stats.droppedFrames += off;
@@ -3829,7 +3868,7 @@ export class BridgeSession {
         // 引用、只分配子块余量 —— 防 MB 级一次性分配压 event loop。本仓同形:
         // 按 ≤1s 切片追加(避免 outBuf 直接别名共享块被上层改写)。
         {
-          let left = act.insertFrames * 4;
+          let left = act.insertFrames * this.outFrameBytes;
           while (left > 0) {
             const piece = left <= SILENCE_BLOCK.length
               ? SILENCE_BLOCK.subarray(0, left)
@@ -3865,17 +3904,26 @@ export class BridgeSession {
         else log.warn(msg);
       }
     }
-    // 48k s16le → Float32 →(147/160)→ 输出速率 Float32 → s16le 追加
-    const s16 = new Int16Array(entry.buf.buffer, entry.buf.byteOffset, entry.buf.length >> 1);
-    const f32 = pcmS16ToFloat(s16);
+    // 输入载体(s16le/s24le) → Float32 →(147/160)→ 输出载体追加
+    let f32: Float32Array;
+    if (this.pcmBytesPerSample === 4) {
+      f32 = pcmS32ToFloat(new Int32Array(entry.buf.buffer, entry.buf.byteOffset, entry.buf.length >> 2));
+    } else {
+      f32 = pcmS16ToFloat(new Int16Array(entry.buf.buffer, entry.buf.byteOffset, entry.buf.length >> 1));
+    }
     let out = this.resampler ? this.resampler.process(f32) : f32;
     if (aligner && aligner.pendingDrops > 0 && out.length > 0) {
       const dropFrames = aligner.takeDrop(out.length >> 1);
       if (dropFrames > 0) out = out.subarray(dropFrames * 2);
     }
     if (out.length > 0) {
-      const s16out = floatToPcmS16(out);
-      this.appendOut(Buffer.from(s16out.buffer, s16out.byteOffset, s16out.byteLength));
+      if (this.outPcmFormat === "s24le") {
+        const s32out = floatToPcmS32(out);
+        this.appendOut(Buffer.from(s32out.buffer, s32out.byteOffset, s32out.byteLength));
+      } else {
+        const s16out = floatToPcmS16(out);
+        this.appendOut(Buffer.from(s16out.buffer, s16out.byteOffset, s16out.byteLength));
+      }
       if (aligner) aligner.produced(out.length >> 1);
     }
   }

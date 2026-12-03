@@ -116,6 +116,8 @@ export interface BridgeSourceOpts {
   schedule?: (fn: () => void, ms: number) => () => void;
   highWaterMs?: number;
   hardCapMs?: number;
+  /** PCM 码率(B/s,用于 queuedMs 换算);缺省 192000(s16le)。hires = 384000。 */
+  bytesPerSec?: number;
   log?: (...args: unknown[]) => void;
 }
 
@@ -123,6 +125,7 @@ export class BridgeSource {
   private readonly opts: BridgeSourceOpts;
   private readonly highWaterMs: number;
   private readonly hardCapMs: number;
+  private readonly bytesPerSec: number;
   private readonly scheduleFn: (fn: () => void, ms: number) => () => void;
 
   private queue: Uint8Array[] = [];
@@ -146,6 +149,7 @@ export class BridgeSource {
     this.opts = opts;
     this.highWaterMs = opts.highWaterMs ?? BRIDGE_QUEUE_HIGH_WATER_MS;
     this.hardCapMs = opts.hardCapMs ?? BRIDGE_QUEUE_HARD_CAP_MS;
+    this.bytesPerSec = opts.bytesPerSec ?? BRIDGE_PCM_BYTES_PER_SEC;
     this.scheduleFn = opts.schedule ?? defaultSchedule;
   }
 
@@ -236,11 +240,11 @@ export class BridgeSource {
     };
   }
 
-  /** 当前排队毫秒数(48k/s16le/2ch = 192000B/s 口径,MIN-05)。 */
+  /** 当前排队毫秒数(48k × N B × 2ch 口径,MIN-05;默认 192000B/s、hires 384000B/s)。 */
   /** 待发队列深度（ms）——2026-11-19 起公开：低缓冲自愈需要它作为「系统无料」的判据。
    *  桥消费越快（追发/缓冲耗尽）该值越小。 */
   get queuedMs(): number {
-    return (this.queuedBytes / BRIDGE_PCM_BYTES_PER_SEC) * 1000;
+    return (this.queuedBytes / this.bytesPerSec) * 1000;
   }
 
   private setState(state: BridgeLinkState, info?: { reason?: string }): void {

@@ -21,7 +21,7 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 
-import { SENDSPIN_RATE } from "./rates.js";
+import { SENDSPIN_RATE, type BridgePcmFormat } from "./rates.js";
 
 // ---------------------------------------------------------------------------
 // 帧常量
@@ -142,7 +142,8 @@ export interface BridgeConfigPayload {
   protocol: string;
   rate: number;
   channels: number;
-  format: "s16le";
+  /** PCM 载体：s16le（默认）/ s24le（hires，s32le 左对齐 24bit）。 */
+  format: BridgePcmFormat;
   sessionToken: string;
 }
 
@@ -203,7 +204,9 @@ export function decodeConfigPayload(frame: BridgeFrame): BridgeConfigPayload {
   if (typeof raw.protocol !== "string" || raw.protocol.length === 0) throw new Error("config protocol missing");
   if (raw.rate !== SENDSPIN_RATE) throw new Error(`config rate ${String(raw.rate)} != ${SENDSPIN_RATE}`);
   if (raw.channels !== 2) throw new Error(`config channels ${String(raw.channels)} != 2`);
-  if (raw.format !== "s16le") throw new Error(`config format ${String(raw.format)} != s16le`);
+  if (raw.format !== "s16le" && raw.format !== "s24le") {
+    throw new Error(`config format ${String(raw.format)} != s16le|s24le`);
+  }
   return raw as BridgeConfigPayload;
 }
 

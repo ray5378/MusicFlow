@@ -25,7 +25,14 @@ import {
   type BridgeConfigPayload,
 } from "../airplay/bridgeChannel.js";
 import { BridgeSource, type BridgeLinkState, type BridgeSocketLike } from "../airplay/bridgeSource.js";
-import { BRIDGE_HEARTBEAT_INTERVAL_MS, SENDSPIN_RATE, type BridgeProtocol } from "../airplay/rates.js";
+import {
+  BRIDGE_HEARTBEAT_INTERVAL_MS,
+  SENDSPIN_RATE,
+  bridgePcmBytesPerSec,
+  bridgePcmFormat,
+  type BridgePcmFormat,
+  type BridgeProtocol,
+} from "../airplay/rates.js";
 import { BRIDGE_TRACK_KEEP_QUEUE_ENABLED } from "./constants.js";
 
 /** 泵空闲判定阈值:距上次 pushAudio 超过该时长视为「泵未在跑」(内容尾/过渡期)。
@@ -67,6 +74,8 @@ export interface BridgeMemberOpts {
   schedule?: (fn: () => void, ms: number) => () => void;
   highWaterMs?: number;
   hardCapMs?: number;
+  /** PCM 载体;缺省 = `bridgePcmFormat()`(hires 开关 ⇒ s24le)。 */
+  pcmFormat?: BridgePcmFormat;
   onStateChange?: (state: BridgeLinkState, info?: { reason?: string }) => void;
   onBackpressure?: (queuedMs: number) => void;
   onHardCapStall?: () => void;
@@ -84,6 +93,8 @@ export class BridgeMember {
   /** 最近一次 pushAudio 时刻(Date.now 口径);泵空闲判定用。 */
   private lastPushAtMs = 0;
   private readonly pumpIdleMs: number;
+  /** PCM 载体(与 CONFIG/接收端一致;影响 queuedMs 的 B/s 口径)。 */
+  readonly pcmFormat: BridgePcmFormat;
   /** 组泵暂停指示(Phase 5 §5.4):经 HEARTBEAT flags bit1 下发,airplay 侧据此
    *  冻结推流(不写静音/不计 latePackets),区别于链路死亡 stalled。 */
   private pausedForBridge = false;
@@ -97,6 +108,7 @@ export class BridgeMember {
     this.opts = opts;
     this.heartbeatMs = opts.heartbeatMs ?? BRIDGE_HEARTBEAT_INTERVAL_MS;
     this.pumpIdleMs = opts.pumpIdleMs ?? BRIDGE_PUMP_IDLE_MS;
+    this.pcmFormat = opts.pcmFormat ?? bridgePcmFormat();
     this.source = new BridgeSource({
       // 修法②a:泵未在跑(组泵暂停中 / 距上次 pushAudio 超阈值)的过渡期 closed
       // 是终态回收而非故障 → 本次重连 0ms,不进 5s/30s 退避。
@@ -122,6 +134,7 @@ export class BridgeMember {
       schedule: opts.schedule,
       highWaterMs: opts.highWaterMs,
       hardCapMs: opts.hardCapMs,
+      bytesPerSec: bridgePcmBytesPerSec(this.pcmFormat),
       log: opts.log,
     });
   }
@@ -152,7 +165,7 @@ export class BridgeMember {
     this.source.stop();
   }
 
-  /** 组泵/测试入口:入队一帧 48k s16le/2ch PCM(立即返回,不阻塞泵)。 */
+  /** 组泵/测试入口:入队一帧 48k PCM(载体见 `pcmFormat`;立即返回,不阻塞泵)。 */
   pushAudio(pcm: Uint8Array, tsUs: bigint): void {
     this.lastPushAtMs = Date.now();
     this.source.enqueue(encodeAudio(this.seq.generation, this.seq.take(), tsUs, pcm));
@@ -230,7 +243,7 @@ export class BridgeMember {
       protocol: this.opts.protocol,
       rate: SENDSPIN_RATE,
       channels: 2,
-      format: "s16le",
+      format: this.pcmFormat,
       sessionToken: this.opts.token,
     };
     try {

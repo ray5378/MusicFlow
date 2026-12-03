@@ -96,8 +96,35 @@ export const BRIDGE_BACKOFF_MAX_MS = 120_000;
 // 字节数只进日志 —— 上面两个 *_BYTES 常量仅供日志换算对照,判定一律走 *_MS)
 // ---------------------------------------------------------------------------
 
-/** 输入 PCM 码率:48k × s16le(2B) × 2ch = 192000 B/s(重采样**前**口径)。 */
-export const BRIDGE_PCM_BYTES_PER_SEC = 192_000;
+/** 桥 PCM 载体:默认 s16le;`MUSICFLOW_AP2_HIRES=1` 时升级为 s24le(48k/24bit/2ch)。
+ *  24bit ALAC 单包 2120B > 1500 MTU 会分片,故按 MA 惯例默认关闭,需显式开启。 */
+export type BridgePcmFormat = "s16le" | "s24le";
+
+export function ap2HiResBridgeEnabled(): boolean {
+  const v = (process.env.MUSICFLOW_AP2_HIRES ?? "").trim().toLowerCase();
+  return v === "1" || v === "true" || v === "on";
+}
+
+export function bridgePcmFormat(): BridgePcmFormat {
+  return ap2HiResBridgeEnabled() ? "s24le" : "s16le";
+}
+
+export function bridgePcmBytesPerSample(format: BridgePcmFormat = bridgePcmFormat()): number {
+  return format === "s24le" ? 4 : 2;
+}
+
+/** 桥 PCM 每帧字节(2ch)。 */
+export function bridgePcmFrameBytes(format: BridgePcmFormat = bridgePcmFormat()): number {
+  return bridgePcmBytesPerSample(format) * 2;
+}
+
+/** 桥输入 PCM 码率(48k × N B × 2ch)。 */
+export function bridgePcmBytesPerSec(format: BridgePcmFormat = bridgePcmFormat()): number {
+  return bridgePcmBytesPerSample(format) * 2 * 48_000;
+}
+
+/** 输入 PCM 码率:48k × s16le(2B) × 2ch = 192000 B/s(重采样**前**口径;hires 下 384000)。 */
+export const BRIDGE_PCM_BYTES_PER_SEC = bridgePcmBytesPerSec();
 
 /** 发送端高水位:告警线(2s × 192000B/s ≈ 384KB)。 */
 export const BRIDGE_QUEUE_HIGH_WATER_MS = 2_000;

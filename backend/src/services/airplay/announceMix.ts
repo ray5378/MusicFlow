@@ -36,16 +36,19 @@ function duckGainAt(a: BridgeAnnouncement, tUs: bigint): number {
 }
 
 /** 把若干公告窗口混进一块媒体 PCM。
- *  @param chunk       s16le 交错立体声(outRate),**不修改入参**;
+ *  @param chunk       交错立体声(outRate),载体由 `bytesPerSample` 决定,**不修改入参**;
  *  @param audibleAtUs 该块首帧的可听时刻(host µs);
+ *  @param bytesPerSample 2 = s16le(默认)、4 = s32le 左对齐 24bit(hires);
  *  @returns 原 buffer(无重叠)或新 buffer(有重叠)。 */
 export function mixBridgeAnnouncement(
   chunk: Buffer,
   audibleAtUs: bigint,
   sampleRate: number,
   list: readonly BridgeAnnouncement[],
+  bytesPerSample = 2,
 ): Buffer {
-  const frames = chunk.length >> 2;
+  const bps = bytesPerSample === 4 ? 4 : 2;
+  const frames = Math.floor(chunk.length / (bps * 2));
   if (frames <= 0 || list.length === 0 || sampleRate <= 0) return chunk;
   const frameUs = 1_000_000 / sampleRate;
   const chunkEndUs = audibleAtUs + BigInt(Math.round(frames * frameUs));
@@ -54,7 +57,8 @@ export function mixBridgeAnnouncement(
     // 半开区间 [startUs, endUs) 与块区间求交;无交集整块跳过。
     if (a.endUs <= audibleAtUs || a.startUs >= chunkEndUs) continue;
     if (out === null) out = Buffer.from(chunk); // 只在首次命中时复制
-    const data = new Int16Array(out.buffer, out.byteOffset, out.length >> 1);
+    const data16 = bps === 2 ? new Int16Array(out.buffer, out.byteOffset, out.length >> 1) : null;
+    const data32 = bps === 4 ? new Int32Array(out.buffer, out.byteOffset, out.length >> 2) : null;
     for (let i = 0; i < frames; i++) {
       const tUs = audibleAtUs + BigInt(Math.round(i * frameUs));
       if (tUs < a.startUs || tUs >= a.endUs) continue;
@@ -64,8 +68,14 @@ export function mixBridgeAnnouncement(
       for (let ch = 0; ch < 2; ch++) {
         const idx = i * 2 + ch;
         const ov = oi + ch < a.pcm.length ? a.pcm[oi + ch] : 0;
-        const v = Math.round(data[idx] * gain + ov);
-        data[idx] = v > 32767 ? 32767 : v < -32768 ? -32768 : v;
+        if (data32) {
+          // 公告 s16 → 左对齐 32bit(×65536),与 24bit 媒体同刻度叠加。
+          const v = Math.round(data32[idx] * gain + ov * 65536);
+          data32[idx] = v > 2147483647 ? 2147483647 : v < -2147483648 ? -2147483648 : v;
+        } else {
+          const v = Math.round(data16![idx] * gain + ov);
+          data16![idx] = v > 32767 ? 32767 : v < -32768 ? -32768 : v;
+        }
       }
     }
   }

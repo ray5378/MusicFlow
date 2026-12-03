@@ -84,7 +84,7 @@ import type { PairingStore } from "./pairingStore.js";
 import type { PairingCoordinator } from "./pairServer.js";
 import type { BridgeBoundaryReason } from "../airplay/bridgeChannel.js";
 import type { BridgeSocketSpec } from "./bridgeAttach.js";
-import { BRIDGE_DEVICE_LEAD_CAP_US, BRIDGE_PCM_BYTES_PER_SEC, BRIDGE_QUEUE_HARD_CAP_MS, bridgeSyncGroupTimelineEnabled } from "../airplay/rates.js";
+import { BRIDGE_DEVICE_LEAD_CAP_US, BRIDGE_PCM_BYTES_PER_SEC, BRIDGE_QUEUE_HARD_CAP_MS, bridgePcmFrameBytes, bridgeSyncGroupTimelineEnabled } from "../airplay/rates.js";
 
 /** 桥投递句柄(sendspin 侧对一座桥的最小接口)。
  *  BridgeMember 满足该接口;单测用桩实现(纯内存)。 */
@@ -92,7 +92,7 @@ export interface SendspinBridgeHandle {
   readonly deviceId: string;
   /** 待发队列深度(ms)。低缓冲自愈用:桥越追发该值越小(缺省 = 桩不提供)。 */
   readonly queuedMs?: number;
-  /** 入队一帧 48k s16le/2ch PCM(桥内部自带有界队列,立即返回)。 */
+  /** 入队一帧 48k PCM(载体 s16le/s24le;桥内部自带有界队列,立即返回)。 */
   pushAudio(pcm: Uint8Array, tsUs: bigint): void;
   /** 流代次变更:清旧代次队列并发 BOUNDARY(§4.4)。 */
   notifyGeneration(generation: number, reason: BridgeBoundaryReason): void;
@@ -125,7 +125,7 @@ export interface SendspinBridgeHandle {
 }
 
 /** 曲末排空续静音的切片上限(µs)= 25ms,与泵帧长(pushLoop FRAME_MS)同量级。
- *  桥按 s16le/48k/2ch 消费 MFAB AUDIO payload,故每片字节数 = 帧数 × 4。 */
+ *  桥按 48k PCM 消费 MFAB AUDIO payload,故每片字节数 = 帧数 × 载体每帧字节(4/8)。 */
 const BRIDGE_DRAIN_SILENCE_SLICE_US = 25_000;
 
 /** 自动换歌空窗续静音的最长保持时间(ms)。超时即收工并留一行日志:正常情况下一首
@@ -1402,7 +1402,7 @@ export class SendspinGroup {
       const d = Math.min(BRIDGE_DRAIN_SILENCE_SLICE_US, left);
       const frames = Math.round((d * SAMPLE_RATE) / 1_000_000);
       if (frames > 0) {
-        // s16le / 2ch 全零:每帧 = 2 声道 × 2 字节 = 4 字节(与 pcm 编码器输出同口径)。
+        // 全零 PCM:每帧字节随桥载体(s16le=4B / s24le=8B,与 pcm 编码器同口径)。
         ring.push({
           // 与 pushFrame 同域:cursor 域(**不含**垫片)。垫片是逐帧衰减的(见
           // pendingTrackLeadUs),正常曲长(> Δ)下曲末早已归零 ⇒ 这里再加 Δ 反而
@@ -1411,7 +1411,7 @@ export class SendspinGroup {
           //    该缺陷与「每首开头丢 Δ」同源,一并归 D1(窗口感知垫片)修。
           tsUs: ts,
           durUs: d,
-          data: Buffer.alloc(frames * 4),
+          data: Buffer.alloc(frames * bridgePcmFrameBytes()),
           ep: this.bridgeContentEpoch,
         });
         n++;
@@ -1768,7 +1768,7 @@ export class SendspinGroup {
               const d = remain > 250_000n ? 250_000n : remain;
               const frames = Math.round((Number(d) * SAMPLE_RATE) / 1_000_000);
               if (frames > 0) {
-                handle.pushAudio(Buffer.alloc(frames * 4), ts - ahead + shift);
+                handle.pushAudio(Buffer.alloc(frames * bridgePcmFrameBytes()), ts - ahead + shift);
                 pushed += 1;
               }
               ts += d;
@@ -2698,14 +2698,14 @@ export class SendspinGroup {
       const secs = this.pushedSamples / SAMPLE_RATE;
       if (secs > 0) {
         const measured = this.pushedBytes / secs;
-        if (this.bridges.size > 0) return Math.max(measured, SAMPLE_RATE * 2 * 2);
+        if (this.bridges.size > 0) return Math.max(measured, SAMPLE_RATE * bridgePcmFrameBytes());
         return measured;
       }
     }
     // 名义值(实测出来前只用一两帧,影响可忽略):
-    //   PCM 48k/16/2 = 192000 B/s;FLAC 取 0.7 × PCM(偏保守 → 钳制更紧,更安全)。
+    //   PCM 48k/16/2 = 192000 B/s(hires 384000);FLAC 取 0.7 × PCM(偏保守 → 钳制更紧,更安全)。
     const codec = [...this.members][0]?.codec ?? "pcm";
-    if (this.bridges.size > 0) return SAMPLE_RATE * 2 * 2;
+    if (this.bridges.size > 0) return SAMPLE_RATE * bridgePcmFrameBytes();
     return codec === "pcm" ? SAMPLE_RATE * 2 * 2 : SAMPLE_RATE * 2 * 2 * 0.7;
   }
 

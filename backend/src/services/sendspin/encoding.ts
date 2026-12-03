@@ -16,6 +16,7 @@ import { createRequire } from "node:module";
 import { spawn, ChildProcessWithoutNullStreams } from "node:child_process";
 import { recordSendspinDebug } from "./debugLog.js";
 import { resolveFfmpeg } from "../transcode.js";
+import { bridgePcmFormat, type BridgePcmFormat } from "../airplay/rates.js";
 import { createLogger } from "../../utils/logger.js";
 
 const log = createLogger("sendspin-flac");
@@ -820,6 +821,17 @@ export function f32ToS16(f32: Float32Array): Uint8Array {
   return out;
 }
 
+/** F32 立体声 interleaved → s32le 左对齐 24bit 载体(低 8 位恒 0)。 */
+export function f32ToS24(f32: Float32Array): Uint8Array {
+  const out = new Uint8Array(f32.length * 4);
+  const dv = new DataView(out.buffer);
+  for (let i = 0; i < f32.length; i++) {
+    const v = Math.max(-1, Math.min(1, f32[i]));
+    dv.setInt32(i * 4, Math.max(-2147483648, Math.min(2147483647, Math.round(v * 2147483648))), true);
+  }
+  return out;
+}
+
 function concatF32(a: Float32Array, b: Float32Array): Float32Array {
   if (a.length === 0) return b;
   if (b.length === 0) return a;
@@ -882,11 +894,18 @@ export class OpusEncoder implements ChunkEncoder {
   }
 }
 
-/** 纯 JS 内联 PCM(s16le)编码器:零延迟,直接返回样本字面字节。 */
+/** 纯 JS 内联 PCM 编码器:零延迟,直接返回样本字面字节。
+ *  format 默认跟随 `bridgePcmFormat()`(hires 开关 ⇒ s24le),显式入参供单测。 */
 export class PcmEncoder implements ChunkEncoder {
+  private readonly format: BridgePcmFormat;
+
+  constructor(format: BridgePcmFormat = bridgePcmFormat()) {
+    this.format = format;
+  }
+
   encode(pcmF32: Float32Array): Promise<EncodedChunk[]> {
     return Promise.resolve([{
-      data: f32ToS16(pcmF32),
+      data: this.format === "s24le" ? f32ToS24(pcmF32) : f32ToS16(pcmF32),
       offsetMs: 0,
       frameSamples: Math.floor(pcmF32.length / CHANNELS),
     }]);
