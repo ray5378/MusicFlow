@@ -179,7 +179,8 @@ export class PolyphaseResampler {
 }
 
 // ---------------------------------------------------------------------------
-// S16 互换(桥帧/RAOP 负载都是 S16LE;重采样核在 Float32 域做)
+// S16/S32 互换(桥帧/RAOP 负载是 S16LE;AP2 24bit hires 载体是 S32LE 左对齐;
+// 重采样核在 Float32 域做)
 // ---------------------------------------------------------------------------
 
 export function pcmS16ToFloat(input: Int16Array): Float32Array {
@@ -194,6 +195,23 @@ export function floatToPcmS16(input: Float32Array): Int16Array {
     const v = Math.max(-1, Math.min(1, input[i]));
     // 刻度统一 32768(往返误差 ≤0.5 LSB;混用 32767 会引入比例偏差)
     out[i] = Math.max(-32768, Math.min(32767, Math.round(v * 32768)));
+  }
+  return out;
+}
+
+/** S32LE 左对齐载体(低 8 位为 0) → Float32。 */
+export function pcmS32ToFloat(input: Int32Array): Float32Array {
+  const out = new Float32Array(input.length);
+  for (let i = 0; i < input.length; i++) out[i] = input[i] / 2147483648;
+  return out;
+}
+
+/** Float32 → S32LE 左对齐载体(低 8 位为 0,供 ALAC 24bit 取高 24 位)。 */
+export function floatToPcmS32(input: Float32Array): Int32Array {
+  const out = new Int32Array(input.length);
+  for (let i = 0; i < input.length; i++) {
+    const v = Math.max(-1, Math.min(1, input[i]));
+    out[i] = Math.max(-2147483648, Math.min(2147483647, Math.round(v * 2147483648)));
   }
   return out;
 }

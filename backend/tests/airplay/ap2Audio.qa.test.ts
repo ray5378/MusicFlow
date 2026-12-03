@@ -43,6 +43,18 @@ function lcgPcm(frames: number, seed: number): Buffer {
   return out;
 }
 
+/** 确定性 LCG PCM（s32le 左对齐交织，24bit hires 载体；低 8 位恒 0）。 */
+function lcgPcm32(frames: number, seed: number): Buffer {
+  let s = seed >>> 0;
+  const out = Buffer.alloc(frames * SPF * 2 * 4);
+  for (let i = 0; i < frames * SPF * 2; i++) {
+    s = (s * 1103515245 + 12345) >>> 0;
+    const v24 = ((s >>> 16) - 0x8000) * 256; // 24bit 有符号样本
+    out.writeInt32LE(v24 * 256, i * 4); // s32 左对齐载体
+  }
+  return out;
+}
+
 // ---------------------------------------------------------------------------
 // ALAC
 // ---------------------------------------------------------------------------
@@ -101,6 +113,55 @@ describe("AlacEncoder（escape 模式）", () => {
       expect(r.get(3)).toBe(7); // TYPE_END
     }
     expect(Buffer.compare(pcmIn, pcmOut)).toBe(0);
+  });
+});
+
+describe("AlacEncoder 24bit（24bit ALAC escape / s32le 载体）", () => {
+  it("帧长确定：352 帧 × 2ch × 24bit → 2120B", () => {
+    const enc = new AlacEncoder({ spf: SPF, sampleSize: 24 });
+    expect(enc.bytesPerSample).toBe(4);
+    expect(enc.frameBytes).toBe(SPF * 2 * 4);
+    // bits = 3+4+12+1+2+1+32+352*2*24+3 = 16954 → ceil/8 = 2120
+    expect(enc.encodeFrame(lcgPcm32(1, 5)).length).toBe(2120);
+  });
+
+  it("24bit mini 解码器按高 24 位逐样本还原", () => {
+    const enc = new AlacEncoder({ spf: SPF, sampleSize: 24 });
+    const pcmIn = lcgPcm32(1, 0x1234);
+    const frame = enc.encodeFrame(pcmIn);
+    const makeReader = (buf: Buffer) => {
+      let bitPos = 0;
+      return {
+        get(n: number): number {
+          let v = 0;
+          for (let i = 0; i < n; i++) {
+            v = (v << 1) | ((buf[bitPos >> 3]! >> (7 - (bitPos & 7))) & 1);
+            bitPos++;
+          }
+          return v;
+        },
+      };
+    };
+    const r = makeReader(frame);
+    expect(r.get(3)).toBe(1); // TYPE_CPE
+    expect(r.get(16)).toBe(0); // tag+保留
+    expect(r.get(1)).toBe(1); // has_size
+    expect(r.get(2)).toBe(0); // extra_bits
+    expect(r.get(1)).toBe(1); // 未压缩（is_compressed=!bit）
+    expect(r.get(32)).toBe(SPF);
+    for (let i = 0; i < SPF; i++) {
+      for (let ch = 0; ch < 2; ch++) {
+        const v24 = r.get(24);
+        // 与输入载体（s32le 左对齐）的高 24 位一致（含符号补码）
+        const expected = (pcmIn.readInt32LE((i * 2 + ch) * 4) >> 8) & 0xffffff;
+        expect(v24).toBe(expected);
+      }
+    }
+    expect(r.get(3)).toBe(7); // TYPE_END
+  });
+
+  it("构造期拒绝非 16/24 位深", () => {
+    expect(() => new AlacEncoder({ spf: SPF, sampleSize: 20 as never })).toThrow(AlacError);
   });
 });
 

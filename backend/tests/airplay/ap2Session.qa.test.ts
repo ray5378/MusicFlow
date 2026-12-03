@@ -23,9 +23,11 @@ import {
   AP2_SEND_ERROR_LIMIT,
   Ap2StreamError,
   Ap2StreamSession,
+  ap2AudioFormat,
   bridgePcmProvider,
   negotiateAp2Rate,
   type Ap2AudioSink,
+  type Ap2BitDepth,
 } from "../../src/services/airplay/ap2/ap2Stream.js";
 import { EventTimingChannels, AP2_CLOCK_STALL_MS, ntpTimestamp } from "../../src/services/airplay/ap2/timingClient.js";
 import { AP2_RATES } from "../../src/services/airplay/rates.js";
@@ -44,6 +46,8 @@ interface FakeAccessory {
   packets: Buffer[];
   /** SET_PARAMETER 请求体（音量断言用）。 */
   setParams: string[];
+  /** SETUP(stream) 请求体（audioFormat/位深断言用）。 */
+  streamSetups: PlistValue[];
 }
 
 /** 假 accessory：加密 RTSP 上应答 SETUP(session)/RECORD/SETUP(stream)/TEARDOWN。 */
@@ -56,6 +60,7 @@ async function startFakeAccessory(): Promise<FakeAccessory> {
 
   const requests: string[] = [];
   const setParams: string[] = [];
+  const streamSetups: PlistValue[] = [];
   const sockets: Socket[] = [];
   let streamStatus = 200;
   const srv = createServer((sock: Socket) => {
@@ -84,6 +89,7 @@ async function startFakeAccessory(): Promise<FakeAccessory> {
           const isStream = typeof req === "object" && !Array.isArray(req) && "streams" in (req as object);
           if (isStream) {
             status = streamStatus;
+            streamSetups.push(req);
             body = bplistEncode({ streams: [{ controlPort: 1, dataPort, streamID: 7, type: AP2_REALTIME_STREAM_TYPE }] });
           } else {
             body = bplistEncode({ eventPort: 0 });
@@ -118,6 +124,7 @@ async function startFakeAccessory(): Promise<FakeAccessory> {
     udp,
     packets,
     setParams,
+    streamSetups,
   };
 }
 
@@ -144,6 +151,28 @@ function pcm(frames: number, seed = 1): Buffer {
   }
   return out;
 }
+
+/** s32le 左对齐立体声（24bit hires 载体；低 8 位恒 0）。 */
+function pcm32(frames: number, seed = 1): Buffer {
+  let s = seed >>> 0;
+  const out = Buffer.alloc(frames * 8);
+  for (let i = 0; i < frames; i++) {
+    s = (s * 1103515245 + 12345) >>> 0;
+    const v = ((s >>> 16) - 0x8000) * 65536; // s16 域 → 24bit → s32 左对齐
+    out.writeInt32LE(v, i * 8);
+    out.writeInt32LE(v, i * 8 + 4);
+  }
+  return out;
+}
+
+describe("ap2AudioFormat（SETUP AirplayAudFmt 四档）", () => {
+  it("44.1k / 48k × 16 / 24bit 映射到 MA AIRPLAY_HIRES_FORMATS 同值", () => {
+    expect(ap2AudioFormat(44100, 16)).toBe(1 << 18);
+    expect(ap2AudioFormat(44100, 24)).toBe(1 << 19);
+    expect(ap2AudioFormat(48000, 16)).toBe(1 << 20);
+    expect(ap2AudioFormat(48000, 24)).toBe(1 << 21);
+  });
+});
 
 describe("negotiateAp2Rate（判据③ 速率协商）", () => {
   it("源 48k 无偏好 → AP2_RATES[0] 直通", () => {
@@ -183,7 +212,7 @@ describe("negotiateAp2Rate（判据③ 速率协商）", () => {
 describe("Ap2StreamSession（假 accessory 端到端）", () => {
   async function openSession(
     acc: FakeAccessory,
-    opts: { sourceRate?: number; preferredRate?: number; sink?: Ap2AudioSink } = {},
+    opts: { sourceRate?: number; preferredRate?: number; bitDepth?: Ap2BitDepth; sink?: Ap2AudioSink } = {},
   ) {
     const client = new Ap2RtspClient();
     await client.connect("127.0.0.1", acc.port);
@@ -194,6 +223,7 @@ describe("Ap2StreamSession（假 accessory 端到端）", () => {
       controllerId: "F00FBABE0003",
       sourceRate: opts.sourceRate ?? 48000,
       preferredRate: opts.preferredRate,
+      bitDepth: opts.bitDepth,
       client,
       sink: opts.sink,
     });
@@ -267,6 +297,33 @@ describe("Ap2StreamSession（假 accessory 端到端）", () => {
       // 44.1k 下 100ms ≈ 4410 输出帧 → 352/包 ≈ 12 包
       expect(sent).toBeGreaterThanOrEqual(11);
       expect(acc.packets[0]!.length).toBe(12 + 1416 + 16 + 8);
+    } finally {
+      await session.close();
+      acc.close();
+    }
+  });
+
+  it("24bit hires：SETUP audioFormat=1<<21，pump 以 s32le 载体发 24bit ALAC 帧", async () => {
+    const acc = await startFakeAccessory();
+    const session = await openSession(acc, { bitDepth: 24 });
+    try {
+      const info = await session.open();
+      expect(info.bitDepth).toBe(24);
+      expect(info.agreedRate).toBe(48000);
+      const setup = acc.streamSetups.at(-1) as {
+        streams: Array<{ audioFormat: number; sr: number }>;
+      };
+      expect(setup.streams[0]!.audioFormat).toBe(1 << 21);
+      expect(setup.streams[0]!.sr).toBe(48000);
+
+      // 352 帧 = 8B/帧（2ch × s32le）；24bit ALAC escape 帧 2120B
+      const sent = session.pump(pcm32(352 + 100));
+      expect(sent).toBe(1);
+      await until(() => acc.packets.length >= 1);
+      const pkt = acc.packets[0]!;
+      expect(pkt[0]).toBe(0x80);
+      expect(pkt.readUInt16BE(2)).toBe(0);
+      expect(pkt.length).toBe(12 + 2120 + 16 + 8);
     } finally {
       await session.close();
       acc.close();

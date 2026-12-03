@@ -18,24 +18,34 @@ const TYPE_END = 7;
 
 export class AlacError extends Error {}
 
-/** ALAC 帧编码器（16bit 立体声，spf=每帧样本数）。 */
+/** ALAC 帧编码器（16/24bit 立体声，spf=每帧样本数）。
+ *  16bit 输入 = s16le 交织；24bit 输入 = s32le 交织的**左对齐**载体
+ *  （低 8 位补零，与 ffmpeg `pcm_s24le` → `PCM_S32LE` 解码产物一致），
+ *  帧内按 ALAC `sample_size=24` 写高 24 位。 */
 export class AlacEncoder {
   readonly spf: number;
-  private readonly sampleSize: number;
+  readonly sampleSize: 16 | 24;
 
-  constructor(opts: { spf: number; sampleSize?: number }) {
+  constructor(opts: { spf: number; sampleSize?: 16 | 24 }) {
     if (opts.spf <= 0 || opts.spf > 65535) throw new AlacError(`spf 非法: ${opts.spf}`);
     this.spf = opts.spf;
     this.sampleSize = opts.sampleSize ?? 16;
-    if (this.sampleSize !== 16) throw new AlacError("当前仅支持 16bit（bed/真机 realtime 主路径）");
+    if (this.sampleSize !== 16 && this.sampleSize !== 24) {
+      throw new AlacError(`不支持的位深: ${this.sampleSize}（仅 16/24）`);
+    }
   }
 
-  /** 每帧输入字节数：spf × 2ch × 2B（s16le 交织）。 */
+  /** 输入载体每样本字节数：16bit→2B(s16le)、24bit→4B(s32le)。 */
+  get bytesPerSample(): number {
+    return this.sampleSize === 24 ? 4 : 2;
+  }
+
+  /** 每帧输入字节数：spf × 2ch × 载体字节。 */
   get frameBytes(): number {
-    return this.spf * 2 * 2;
+    return this.spf * 2 * this.bytesPerSample;
   }
 
-  /** PCM(s16le 交织) → ALAC escape 帧。输入不足整帧抛错（调用方补齐/丢弃尾帧）。 */
+  /** PCM(交织) → ALAC escape 帧。输入不足整帧抛错（调用方补齐/丢弃尾帧）。 */
   encodeFrame(pcm: Buffer): Buffer {
     if (pcm.length !== this.frameBytes) {
       throw new AlacError(`输入 ${pcm.length}B ≠ 整帧 ${this.frameBytes}B`);
@@ -52,12 +62,18 @@ export class AlacEncoder {
     put(0, 2); // extra_bits
     put(1, 1); // 未压缩（escape）—— ffmpeg: is_compressed = !bit ⇒ bit=1 才是未压缩
     put(this.spf, 32); // 样本数（has_size=1 时紧跟压缩标志位之后）
-    // 样本：s16le 小端字节对 → 有符号 16bit，按 (i, ch) 交织写入
+    // 样本：按 (i, ch) 交织写入 sample_size 位
     const dv = new DataView(pcm.buffer, pcm.byteOffset, pcm.byteLength);
+    const bps = this.bytesPerSample;
     for (let i = 0; i < this.spf; i++) {
       for (let ch = 0; ch < 2; ch++) {
-        const v = dv.getInt16((i * 2 + ch) * 2, true);
-        put(v & 0xffff, 16); // 补码位型直接写
+        const off = (i * 2 + ch) * bps;
+        if (this.sampleSize === 24) {
+          // s32le 左对齐 → 高 24 位（算术右移保留符号，& 0xffffff 取补码位型）
+          put((dv.getInt32(off, true) >> 8) & 0xffffff, 24);
+        } else {
+          put(dv.getInt16(off, true) & 0xffff, 16); // 补码位型直接写
+        }
       }
     }
     put(TYPE_END, 3);

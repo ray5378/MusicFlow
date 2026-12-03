@@ -33,7 +33,13 @@ import { RtpRealtimeSender, UdpAudioSink } from "./rtpAudio.js";
 import { EventTimingChannels } from "./timingClient.js";
 import { AP2_TRACE_LOOP_SAMPLES, AP2_TRACE_ON, Ap2OpenTrace, nowUs } from "./ap2Trace.js";
 import { AP2_RATES } from "../rates.js";
-import { PolyphaseResampler, pcmS16ToFloat, floatToPcmS16 } from "../resampler.js";
+import {
+  PolyphaseResampler,
+  pcmS16ToFloat,
+  floatToPcmS16,
+  pcmS32ToFloat,
+  floatToPcmS32,
+} from "../resampler.js";
 import { createLogger } from "../../../utils/logger.js";
 import { isReceiverTakeoverError } from "../takeover.js";
 import { rtspUrlHost } from "../hostAddr.js";
@@ -59,6 +65,16 @@ export class Ap2StreamError extends Error {
 }
 
 export type Ap2StreamState = "idle" | "opening" | "open" | "closed" | "error";
+
+/** 位深（16bit = s16le 载体；24bit = s32le 左对齐载体，ALAC sample_size=24）。 */
+export type Ap2BitDepth = 16 | 24;
+
+/** SETUP(stream) 的 AirplayAudFmt 位（MA `AIRPLAY_HIRES_FORMATS` 同值）：
+ *  44.1k: 16bit=1<<18 / 24bit=1<<19；48k: 16bit=1<<20 / 24bit=1<<21。 */
+export function ap2AudioFormat(rate: number, bitDepth: Ap2BitDepth): number {
+  if (rate === 48000) return bitDepth === 24 ? 1 << 21 : 1 << 20;
+  return bitDepth === 24 ? 1 << 19 : 1 << 18;
+}
 
 /** 速率协商结果（纯函数，便于单测与日志）。 */
 export interface Ap2RateDecision {
@@ -86,7 +102,8 @@ export function negotiateAp2Rate(opts: {
 
 /** PCM 供给接点（结构类型：桥只需有 pull()，与 AP2 零耦合）。 */
 export interface Ap2PcmProvider {
-  /** 返回一包 s16le 交织 PCM（sourceRate）；null = 会话终止（推流循环退出）。 */
+  /** 返回一包交织 PCM（sourceRate；16bit=s16le、24bit=s32le 左对齐）；
+   *  null = 会话终止（推流循环退出）。 */
   pull(): Promise<Buffer | null>;
 }
 
@@ -116,6 +133,8 @@ export interface Ap2StreamOptions {
   /** 期望的 AP2 流速率（须在 AP2_RATES 内；缺省取 AP2_RATES[0]）。 */
   preferredRate?: number;
   spf?: number; // 默认 352
+  /** 位深：16（缺省，s16le 载体）/ 24（s32le 左对齐载体 + ALAC sample_size=24）。 */
+  bitDepth?: Ap2BitDepth;
   hkp?: number; // 2=HomeKit 凭据会话、4=transient
   /** [P1-01 收尾] DACP 遥控身份(必须与主进程 `_dacp._tcp` 的 DACP-ID 一致;
    *  缺省回落 controllerId,保持旧行为)。 */
@@ -149,6 +168,8 @@ export interface Ap2StreamInfo {
   rateFromDevice: boolean;
   resampled: boolean;
   spf: number;
+  /** 流位深（SETUP audioFormat 与 ALAC 编码同源）。 */
+  bitDepth: Ap2BitDepth;
 }
 
 /** 一个 realtime 音频会话（pump 推送 PCM；close 幂等）。 */
@@ -158,9 +179,10 @@ export class Ap2StreamSession {
   private sender: RtpRealtimeSender | null = null;
   private sink: Ap2AudioSink | null = null;
   private timing: EventTimingChannels | null = null;
+  private readonly bitDepth: Ap2BitDepth;
   private encoder: AlacEncoder;
   private resampler: PolyphaseResampler | null = null;
-  /** 非整帧/重采样尾部残字节（s16le）。 */
+  /** 非整帧/重采样尾部残字节（16bit=s16le、24bit=s32le）。 */
   private carry: Buffer = Buffer.alloc(0);
   private info: Ap2StreamInfo | null = null;
   private readonly streamKey: Buffer; // shk（我方生成，发给设备）
@@ -197,7 +219,8 @@ export class Ap2StreamSession {
 
   constructor(options: Ap2StreamOptions) {
     this.opts = { sourceRate: 48000, spf: 352, ...options };
-    this.encoder = new AlacEncoder({ spf: this.opts.spf });
+    this.bitDepth = this.opts.bitDepth ?? 16;
+    this.encoder = new AlacEncoder({ spf: this.opts.spf, sampleSize: this.bitDepth });
     this.streamKey = options.shk ?? randomBytes(32);
     this.trace = AP2_TRACE_ON ? new Ap2OpenTrace(options.controllerId) : null;
   }
@@ -327,8 +350,8 @@ export class Ap2StreamSession {
             type: AP2_REALTIME_STREAM_TYPE,
             ct: AP2_ALAC_CODEC,
             sr: wanted.rate,
-            // AirplayAudFmt：ALAC_44100_16_2 = 1<<18、ALAC_48000_16_2 = 1<<20
-            audioFormat: wanted.rate === 48000 ? 1 << 20 : 1 << 18,
+            // AirplayAudFmt：见 ap2AudioFormat（16/24bit × 44.1/48k 四档）
+            audioFormat: ap2AudioFormat(wanted.rate, this.bitDepth),
             spf: this.opts.spf,
             shk: this.streamKey,
             controlPort: this.localControlPort,
@@ -359,7 +382,7 @@ export class Ap2StreamSession {
       log.info(`[airplay-ap2] setup ${JSON.stringify({
         ev: "setup", dev: this.opts.controllerId, rate: decision.rate,
         src: this.opts.sourceRate, req: wanted.rate, from: decision.fromDevice ? "device" : "request",
-        resampled: decision.resampled, spf: this.opts.spf,
+        resampled: decision.resampled, spf: this.opts.spf, bits: this.bitDepth,
         // [E08] 实际声明给接收端的抖动缓冲深度(帧):与锚点 L / 发送节拍同源,日志可直接对账。
         lat: this.opts.latencyMin ?? 11025,
       })}`);
@@ -401,6 +424,7 @@ export class Ap2StreamSession {
         rateFromDevice: decision.fromDevice,
         resampled: decision.resampled,
         spf: this.opts.spf,
+        bitDepth: this.bitDepth,
       };
       if (this.trace) this.trace.markOpenDone(nowUs());
       this.state = "open";
@@ -417,19 +441,27 @@ export class Ap2StreamSession {
     }
   }
 
-  /** 读一次 PCM（s16le 交织，任意长度），按需重采样 + 整帧编码发送。返回发送包数。 */
+  /** 读一次 PCM（16bit=s16le / 24bit=s32le 左对齐，任意长度），
+   *  按需重采样 + 整帧编码发送。返回发送包数。 */
   pump(pcm: Buffer): number {
     if (this.state !== "open") throw new Ap2StreamError(`pump 状态非法: ${this.state}`, "state");
     if (!this.sender || !this.sink) throw new Ap2StreamError("会话未开启", "state");
 
-    // 只处理完整立体声样本（4B/帧）——奇数残字节直接丢弃，杜绝错位。
-    const usable = pcm.length - (pcm.length % 4);
+    // 只处理完整立体声样本（16bit=4B/帧、24bit=8B/帧）——残字节直接丢弃，杜绝错位。
+    const frameBytesIn = this.bitDepth === 24 ? 8 : 4;
+    const usable = pcm.length - (pcm.length % frameBytesIn);
+    const slice = usable === pcm.length ? pcm : pcm.subarray(0, usable);
     let stream: Buffer;
     if (this.resampler) {
-      const f32 = pcmS16ToFloat(this.toInt16(usable === pcm.length ? pcm : pcm.subarray(0, usable)));
-      stream = this.fromInt16(floatToPcmS16(this.resampler.process(f32)));
+      const f32 = this.bitDepth === 24
+        ? pcmS32ToFloat(this.toInt32(slice))
+        : pcmS16ToFloat(this.toInt16(slice));
+      const out = this.resampler.process(f32);
+      stream = this.bitDepth === 24
+        ? this.fromInt32(floatToPcmS32(out))
+        : this.fromInt16(floatToPcmS16(out));
     } else {
-      stream = usable === pcm.length ? pcm : pcm.subarray(0, usable);
+      stream = slice;
     }
 
     const buf = this.carry.length ? Buffer.concat([this.carry, stream]) : stream;
@@ -699,6 +731,18 @@ export class Ap2StreamSession {
   private fromInt16(arr: Int16Array): Buffer {
     const out = Buffer.alloc(arr.length * 2);
     for (let i = 0; i < arr.length; i++) out.writeInt16LE(arr[i]!, i * 2);
+    return out;
+  }
+
+  private toInt32(buf: Buffer): Int32Array {
+    const out = new Int32Array(buf.length / 4);
+    for (let i = 0; i < out.length; i++) out[i] = buf.readInt32LE(i * 4);
+    return out;
+  }
+
+  private fromInt32(arr: Int32Array): Buffer {
+    const out = Buffer.alloc(arr.length * 4);
+    for (let i = 0; i < arr.length; i++) out.writeInt32LE(arr[i]!, i * 4);
     return out;
   }
 
