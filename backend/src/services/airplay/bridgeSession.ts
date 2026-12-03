@@ -71,6 +71,7 @@ import {
 import { CURSOR_JUMP_BEHIND_US } from "../sendspin/contentDemand.js";
 import { fetchArtwork, type BridgeMetadataPayload } from "./metadata.js";
 import { PolyphaseResampler, floatToPcmS16, pcmS16ToFloat } from "./resampler.js";
+import { mixBridgeAnnouncement, pruneAnnouncements, type BridgeAnnouncement } from "./announceMix.js";
 import { audibleAtUs, computeBridgeAnchors, driftCorrection, groupDelayUs, type BridgeAnchors } from "./bridgeMath.js";
 import { nowUs } from "../../utils/hostClock.js";
 import {
@@ -194,6 +195,15 @@ const BRIDGE_FRONT_REBASE_MAX_BACKLOG_MS = 3_000;
 // 的同一故障面;本仓取 2s 裁旧保新(更激进更早丢旧),hold 恒 ≤2s,
 // **结构性排除**该故障面 —— 不叠 MA 同款层(2026-11-25 裁决:双重丢帧策略会打架)。
 const BRIDGE_OVERFLOW_KEEP_MS = 2_000;
+
+// ---- P2 F04 公告 duck(不 flush / 不重锚)----
+/** 公告起始 lead(µs):producer 产出到可听 ≈ L+SAFETY(1.2~1.5s),
+ *  取 1.5s 保证窗口首帧一定在注册后才被混音;更早的包已写出 socket,无法改写。 */
+const BRIDGE_ANNOUNCE_LEAD_US = 1_500_000n;
+/** 窗口两端线性 fade(µs):防 duck 切入/切出爆音(对齐 MA lead/tail 包络)。 */
+const BRIDGE_ANNOUNCE_FADE_US = 150_000n;
+/** 默认媒体衰减(-20dB;MA `AIRPLAY_ANNOUNCE_DUCK_DB` 同量级)。 */
+const BRIDGE_ANNOUNCE_DUCK_DB = -20;
 
 // [N4/MA sendspin_bridge.py:118-124 SILENCE_BLOCK 同款] 1 秒 48k/s16le/2ch 静音共享块:
 // 对齐器补静音/欠料补静音的**只读母版**(immutable 全零),消费侧一律切片后 copy,
@@ -2144,6 +2154,43 @@ export class BridgeSession {
   private groupBaseGen = 0;
   private groupBaseUs = 0n;
   private groupBaseAtMs = 0;
+  /** P2 F04:活动公告窗口(可叠加;按可听时刻混音,结束自动过期)。 */
+  private announcements: BridgeAnnouncement[] = [];
+
+  /** P2 F04:在既有会话上叠加公告(duck + 混音),**不 flush、不重锚、不重建**。
+   *  @param pcm 48k s16le 交错立体声(主进程解码);按本会话输出速率重采样后入窗。
+   *  生效延迟 ≈ L+SAFETY(约 1.2~1.5s)—— 已写出 socket 的包无法改写,这是架构下限。 */
+  announce(pcm: Int16Array, duckDb: number = BRIDGE_ANNOUNCE_DUCK_DB): { startUs: bigint; endUs: bigint; durationMs: number } {
+    const db = Math.max(-60, Math.min(0, Number.isFinite(duckDb) ? duckDb : BRIDGE_ANNOUNCE_DUCK_DB));
+    let pcmOut = pcm;
+    if (this.outRate !== SENDSPIN_RATE) {
+      const rs = new PolyphaseResampler(SENDSPIN_RATE, this.outRate, 2);
+      pcmOut = floatToPcmS16(rs.process(pcmS16ToFloat(pcm)));
+    }
+    const startUs = nowUs() + BRIDGE_ANNOUNCE_LEAD_US;
+    const frames = Math.floor(pcmOut.length / 2);
+    const durationUs = Math.round((frames / this.outRate) * 1e6);
+    const endUs = startUs + BigInt(durationUs);
+    this.announcements.push({
+      pcm: pcmOut,
+      startUs,
+      endUs,
+      duckGain: Math.pow(10, db / 20),
+      fadeUs: BRIDGE_ANNOUNCE_FADE_US,
+    });
+    log.info(`[airplay-bridge] ${JSON.stringify({
+      ev: "announce", dev: this.deviceId, frames, ms: Math.round(durationUs / 1000),
+      duckDb: db, leadMs: Number(BRIDGE_ANNOUNCE_LEAD_US / 1000n),
+    })}`);
+    return { startUs, endUs, durationMs: Math.round(durationUs / 1000) };
+  }
+
+  /** 立即撤销所有公告窗口(主进程超时/失败兜底);已混过的包不受影响。 */
+  stopAnnouncement(): void {
+    if (this.announcements.length === 0) return;
+    this.announcements.length = 0;
+    log.info(`[airplay-bridge] ${JSON.stringify({ ev: "announce-stop", dev: this.deviceId })}`);
+  }
 
   private onGroupBase(generation: number, baseTsUs: bigint): void {
     if (baseTsUs <= 0n) return;
@@ -2722,7 +2769,7 @@ export class BridgeSession {
     // 每次换歌硬等超时；也不要引入任何 await，会让起播路径失去同步语义
     // （bridgePhase5.qa2 的同步驱动断言会直接红）。
     this.streamPromise = player
-      .streamBridge(() => this.pullChunk(), session, {
+      .streamBridge((ctx) => this.pullChunk(ctx), session, {
         baseTs: plan.anchors.baseTs,
         startTs: plan.anchors.startTs,
         headTs: plan.anchors.headTs,
@@ -3615,7 +3662,7 @@ export class BridgeSession {
   /** RAOP producer:凑满一个 352 帧 chunk(输出速率 s16le/2ch = 1408B)。
    *  欠料等待 waitDataMs,超时补静音(保持 RTP 时钟连续,宁出静音不断流;
    *  补块计入内容时间线,对齐不破)。返回 null = 会话已停止(结束 stream 循环)。 */
-  private async pullChunk(): Promise<Buffer | null> {
+  private async pullChunk(ctx?: { audibleAtUs: bigint }): Promise<Buffer | null> {
     if (this.closed || this.streamAborted) return null;
     const need = CHUNK_LEN * 4;
     // —— 新增:producer 预填充 / 低水位补货(decoder.ts PREFILL 的桥接对应层)——
@@ -3684,9 +3731,16 @@ export class BridgeSession {
       if (this.aligner) this.aligner.padded((need - had) >> 2);
       return silence;
     }
-    const chunk = Buffer.from(this.outBuf.subarray(0, need));
+    let chunk: Buffer = Buffer.from(this.outBuf.subarray(0, need));
     this.outBuf = Buffer.from(this.outBuf.subarray(need));
     this.stats.chunksOut++;
+    // P2 F04:公告混音 —— 按该块**可听时刻**叠加并 duck 媒体;无公告时逐字节不变。
+    if (ctx?.audibleAtUs !== undefined && this.announcements.length > 0) {
+      pruneAnnouncements(this.announcements, nowUs());
+      if (this.announcements.length > 0) {
+        chunk = mixBridgeAnnouncement(chunk, ctx.audibleAtUs, this.outRate, this.announcements);
+      }
+    }
     // [S8 校准闭环]RAOP 首块发出 proxy:producer 产出即被节拍循环写入 socket
     // (≤1 个 sendAt 粒度),比真实 socket 写早 ≤1 拍 —— 校准判据 500ms 阈值下
     // 该误差可忽略。AP2 路径走 runAp2OutputLoop 的 onFirstSend(精确)。
@@ -4324,6 +4378,27 @@ export class BridgeSessionManager {
     this.pruneClosed();
     for (const s of this.sessions.values()) {
       if (s.deviceId === deviceId) return s.applyAnchorShift(shiftUs);
+    }
+    return false;
+  }
+
+  /** P2 F04:按 deviceId 在既有桥会话上叠加公告(不 flush/不重锚)。
+   *  @returns scheduled=false = 该设备当前无桥会话(主进程回退旧播报路径)。 */
+  announce(deviceId: string, pcm: Int16Array, duckDb?: number): { scheduled: boolean; durationMs: number } {
+    this.pruneClosed();
+    for (const s of this.sessions.values()) {
+      if (s.deviceId !== deviceId) continue;
+      const r = s.announce(pcm, duckDb);
+      return { scheduled: true, durationMs: r.durationMs };
+    }
+    return { scheduled: false, durationMs: 0 };
+  }
+
+  /** P2 F04:撤销该设备的公告窗口(主进程超时兜底);无会话/无窗口均幂等。 */
+  stopAnnouncement(deviceId: string): boolean {
+    this.pruneClosed();
+    for (const s of this.sessions.values()) {
+      if (s.deviceId === deviceId) { s.stopAnnouncement(); return true; }
     }
     return false;
   }

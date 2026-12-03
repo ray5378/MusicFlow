@@ -45,6 +45,11 @@ vi.mock("../../src/services/airplay/control.js", () => ({
   getAirPlayStatus: f.getAirPlayStatus,
   setAirPlayVolume: f.setAirPlayVolume,
   castToAirPlayDevice: f.castToAirPlayDevice,
+  // P2 F04:测试走经典路径 —— 明确未占用桥/无混音 RPC。
+  isBridgeOwned: () => false,
+  selectAirPlayBridgeProtocol: () => "raop",
+  bridgeAnnounceDevice: async () => ({ scheduled: false, durationMs: 0 }),
+  bridgeAnnounceStopDevice: async () => {},
 }));
 vi.mock("../../src/services/sendspin/mode.js", () => ({ isForkMode: f.isForkMode }));
 vi.mock("../../src/services/sendspin/supervisor.js", () => ({

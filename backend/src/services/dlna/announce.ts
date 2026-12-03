@@ -27,6 +27,10 @@ import {
   getAirPlayStatus,
   setAirPlayVolume,
   castToAirPlayDevice,
+  bridgeAnnounceDevice,
+  bridgeAnnounceStopDevice,
+  isBridgeOwned,
+  selectAirPlayBridgeProtocol,
 } from "../airplay/control.js";
 import { PlaybackState } from "../player/types.js";
 import { createLogger } from "../../utils/logger.js";
@@ -75,7 +79,22 @@ export async function announceOnPeer(opts: AnnounceOptions): Promise<{ targets: 
     if (running.has(peerId)) throw new Error("该播放器正在播报中");
     running.add(peerId);
     try {
-      if (peerId.startsWith("airplay:")) return await announceAirPlay(opts);
+      if (peerId.startsWith("airplay:")) {
+        const deviceId = peerId.slice(8);
+        // 组内成员:队列 active 在 group:<id> 上,单看 airplay:<id> 会误判为 idle。
+        const qc0 = getQueueController();
+        const active = qc0.activeGroupOfDevice?.(deviceId) != null || qc0.snapshot(peerId).isActive;
+        // P2 F04:桥占用且 RAOP 时优先 duck 混音 —— 不 deactivate、不重建会话。
+        if (active && isBridgeOwned(deviceId) && selectAirPlayBridgeProtocol(deviceId) === "raop") {
+          try {
+            const r = await announceAirPlayBridge(opts);
+            if (r) return r;
+          } catch (e: any) {
+            log.warn(`[announce] 桥公告混音失败,回退独立播报:${e?.message || e}`);
+          }
+        }
+        return await announceAirPlay(opts);
+      }
       return await announceSendspin(opts);
     } finally {
       running.delete(peerId);
@@ -214,6 +233,39 @@ async function announceAirPlay(opts: AnnounceOptions): Promise<{ targets: number
   } finally {
     running.delete(peerId);
   }
+}
+
+// ==================== 桥公告混音(P2 F04)====================
+//
+// MA `ANNOUNCE_FILE + ANNOUNCE_AT_UNIX_MS + ANNOUNCE_DUCK_DB`:公告与媒体在接收端
+// 混音,不 flush、不重锚。本仓把混音放进 airplay 子进程的发送节拍里:
+//   主进程解码 TTS → 48k s16le → bridgeAnnounce RPC → 子进程按可听时刻 duck+叠加。
+// 音画延迟 ≈ 接收端保持深度 L+SAFETY(约 1.2~1.5s);已写出 socket 的包无法改写。
+const ANNOUNCE_DUCK_DB = -20;
+const ANNOUNCE_FIRST_AUDIBLE_MS = 1500;
+
+/** 拉取 TTS 并解码为 48k s16le 交错立体声(与桥 PCM 格式一致)。 */
+async function decodeAnnouncePcm(url: string): Promise<Int16Array> {
+  const resp = await fetch(url, { signal: AbortSignal.timeout(15_000) });
+  if (!resp.ok) throw new Error(`播报拉取失败: HTTP ${resp.status}`);
+  // 复用 sendspin 的 ffmpeg 解码(任意编码 → F32/48k/立体声),不另造一份。
+  const { decodeToF32, f32ToS16 } = await import("../sendspin/encoding.js");
+  const f32 = await decodeToF32(new Uint8Array(await resp.arrayBuffer()));
+  const s16 = f32ToS16(f32);
+  return new Int16Array(s16.buffer, s16.byteOffset, s16.length >> 1);
+}
+
+/** @returns null = 该设备当前没有桥会话(调用方回退旧路径)。 */
+async function announceAirPlayBridge(opts: AnnounceOptions): Promise<{ targets: number } | null> {
+  const deviceId = opts.peerId.slice(8);
+  const pcm = await decodeAnnouncePcm(opts.url);
+  const r = await bridgeAnnounceDevice(deviceId, pcm, ANNOUNCE_DUCK_DB);
+  if (!r.scheduled) return null;
+  const totalMs = ANNOUNCE_FIRST_AUDIBLE_MS + r.durationMs + 500;
+  const budget = Math.max(0, Math.min(totalMs, opts.timeoutMs ?? 300000));
+  await new Promise((res) => setTimeout(res, budget));
+  if (budget < totalMs) await bridgeAnnounceStopDevice(deviceId); // 超时截断
+  return { targets: 1 };
 }
 
 /** 轮询 AirPlay 会话状态直到 IDLE(会话终结)或超时。对照 waitUntilStopped。 */

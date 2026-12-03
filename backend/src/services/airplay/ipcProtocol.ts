@@ -128,6 +128,21 @@ export interface BridgePrepareArgs {
   encryption?: AirPlayEncryptionMode;
 }
 
+/** bridgeAnnounce 参数(P2 F04):在既有桥上叠加公告(duck + 混音),不 flush/不重锚。
+ *  PCM 走一次 base64 JSON RPC(公告是短音频,MB 级可接受);子进程按可听时刻混音。 */
+export interface BridgeAnnounceArgs {
+  deviceId: string;
+  /** 48k s16le 交错立体声 PCM 的 base64。 */
+  pcmBase64: string;
+  /** 媒体衰减 dB(默认 -20;≤-60 视为静音)。 */
+  duckDb?: number;
+}
+
+/** 撤销公告窗口(主进程超时/失败兜底);无窗口幂等。 */
+export interface BridgeAnnounceStopArgs {
+  deviceId: string;
+}
+
 /** bridgePrepare 返回。Phase 3:桥会话已对设备完成 RTSP 握手(或 dry 模式仅 listener);
  *  §4.1 的 announce/setup/record 明细字段与 latencyFrames 在 Phase 4 锚点接入时补全。 */
 export interface BridgePreparedResult {

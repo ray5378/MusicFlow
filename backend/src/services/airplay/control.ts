@@ -580,6 +580,36 @@ export async function bridgeReanchorDevice(deviceId: string): Promise<boolean> {
   }
 }
 
+/** P2 F04:在既有桥上叠加公告(duck + 混音),不 flush/不重锚。
+ *  PCM = 48k s16le 交错立体声;返回 scheduled=false 表示该设备当前无桥会话
+ *  (调用方回退旧的独立播报路径)。 */
+export async function bridgeAnnounceDevice(
+  deviceId: string,
+  pcm: Int16Array,
+  duckDb?: number,
+): Promise<{ scheduled: boolean; durationMs: number }> {
+  if (!deviceId || pcm.length === 0) return { scheduled: false, durationMs: 0 };
+  if (!airplaySupervisor.isRunning()) return { scheduled: false, durationMs: 0 };
+  try {
+    const pcmBase64 = Buffer.from(pcm.buffer, pcm.byteOffset, pcm.byteLength).toString("base64");
+    const r = await airplaySupervisor.rpc<{ scheduled: boolean; durationMs: number }>(
+      "bridgeAnnounce",
+      { deviceId, pcmBase64, duckDb },
+    );
+    if (r?.scheduled) log.info(`[bridge-announce] dev=${deviceId} scheduled ${r.durationMs}ms`);
+    return { scheduled: !!r?.scheduled, durationMs: Number(r?.durationMs) || 0 };
+  } catch (e) {
+    log.warn(`[bridge-announce] 下发失败 dev=${deviceId}: ${(e as Error)?.message || e}`);
+    return { scheduled: false, durationMs: 0 };
+  }
+}
+
+/** P2 F04:撤销公告窗口(超时/失败兜底);无会话幂等。 */
+export async function bridgeAnnounceStopDevice(deviceId: string): Promise<void> {
+  if (!deviceId || !airplaySupervisor.isRunning()) return;
+  await airplaySupervisor.rpc("bridgeAnnounceStop", { deviceId }).catch(() => {});
+}
+
 /** 主进程编排:按 token 拆桥会话(bridgeStop)并清 owner。deviceId 供清 owner,可省。 */
 export async function bridgeStopDevice(token: string, deviceId?: string): Promise<void> {
   if (deviceId) {

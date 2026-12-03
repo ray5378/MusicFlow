@@ -423,7 +423,7 @@ export interface RaopConnectOptions {
   dacpId?: string;
 }
 
-export type PcmProducer = () => Promise<Buffer | null>;
+export type PcmProducer = (ctx?: { audibleAtUs: bigint }) => Promise<Buffer | null>;
 
 /** 桥接锚点(§3.3/MAJ-09:四字段必须一起写;由 bridgeMath.computeBridgeAnchors 产出,
  *  BridgeSession 用首帧 tsUs 与 RECORD 协商 L 组装)。 */
@@ -1951,7 +1951,11 @@ export class RaopPlayer {
         continue;
       }
       // 先取料再等节拍:producer 阻塞(欠料)期间越过 sendAt ⇒ 记 latePackets,追发不改映射。
-      const pcm = await this.producer();
+      // P2 F04:audible 在取料前算好并回传 —— 桥侧公告混音要按该块**可听时刻**对齐
+      // (producer 产出即写 socket,提前量 ≈ L+SAFETY)。
+      const beatUs = anchor.beatAnchorUs ?? anchor.anchorUsShifted;
+      const audible = audibleAtUs(idx * CHUNK_LEN, beatUs, rate);
+      const pcm = await this.producer({ audibleAtUs: audible });
       if (pcm === null || this.destroying) {
         endedBy = pcm === null ? "producer" : "destroy";
         log.warn(`bridge stream break: pcm=${pcm !== null} destroying=${this.destroying} streaming=${this.streaming}`);
@@ -1964,8 +1968,6 @@ export class RaopPlayer {
       // pacingShiftUs:暂停恢复/长饥饿后的 pacing 重锚(§5.4)—— sendAt 落后墙钟超过
       // BRIDGE_RESUME_REBASE_US ⇒ 内容时间线未变而墙钟前跳,把 pacing 参考前移,
       // RTP 映射(startTs/startNtp)不动,恢复段不计 latePackets;恢复首包立即发出。
-      const beatUs = anchor.beatAnchorUs ?? anchor.anchorUsShifted;
-      const audible = audibleAtUs(idx * CHUNK_LEN, beatUs, rate);
       const sendAt = sendAtUs(audible, anchor.latencyFrames, rate) + this.bridgePacingShiftUs;
       if (nowUs() < sendAt) {
         burst = 0;

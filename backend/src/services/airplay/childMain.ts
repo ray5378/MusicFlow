@@ -217,6 +217,16 @@ export class AirplayChildController extends ChildRpcHost<AirplayChildToParent, A
         const hit2 = this.bridgeSessions.debugMarkRecovery(String(p?.deviceId ?? ""));
         return { hit: hit2 };
       }
+      case "bridgeAnnounce": {
+        // P2 F04:公告混音 —— 在既有桥上 duck + 叠加,不 flush/不重锚。
+        const buf = Buffer.from(String(p?.pcmBase64 ?? ""), "base64");
+        const pcm = new Int16Array(buf.buffer, buf.byteOffset, buf.length >> 1);
+        return this.bridgeSessions.announce(String(p?.deviceId ?? ""), pcm, Number(p?.duckDb));
+      }
+      case "bridgeAnnounceStop": {
+        this.bridgeSessions.stopAnnouncement(String(p?.deviceId ?? ""));
+        return null;
+      }
       case "bridgeSetDelay": {
         // D6(2026-11-01):运行中改成员补偿 —— 只平移该设备会话的 RTP↔NTP 映射。
         // 返回 false = 该设备当前没有桥会话(主进程按重建/加入兜底)。
