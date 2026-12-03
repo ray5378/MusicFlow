@@ -210,6 +210,27 @@ export async function bridgeLeaveMember(groupId: string, deviceId: string): Prom
   return true;
 }
 
+/** [P1-09] 原生 cast 抢占桥设备(对齐 MA「native 优先」):
+ *  ① 取消 P1-08 的 5s/30s 重入 —— 否则刚被用户手册 cast 的设备会被自动抢回桥;
+ *  ② 命中组路由 ⇒ `bridgeLeaveMember`(摘泵句柄 + bridgeStop + 清 owner);
+ *  ③ 未命中(单机桥/路由已摘)⇒ 返回 false,由调用方用 owner token 兜底 bridgeStop。
+ *  返回 true = 已走组路由路径(仍可能因泵侧未确认而推迟 bridgeStop,调用方需复查 owner)。 */
+export async function releaseBridgeForNativeCast(deviceId: string): Promise<boolean> {
+  cancelBridgeReentry(deviceId);
+  let groupId: string | null = null;
+  for (const [gid, route] of activeBridgeRoutes) {
+    if (route.some((r) => r.deviceId === deviceId)) { groupId = gid; break; }
+  }
+  if (groupId === null) return false;
+  const left = await bridgeLeaveMember(groupId, deviceId).catch((e) => {
+    log.warn(`[group][bridge] ${groupId}: native 抢占摘桥异常 device=${deviceId}: ${(e as Error)?.message || e}`);
+    return false;
+  });
+  bridgeUnavailable.set(deviceId, { at: Date.now(), reason: "native-takeover" });
+  log.info(`[group][bridge] ${groupId}: 原生 cast 抢占 → 摘桥 device=${deviceId} left=${left}`);
+  return left;
+}
+
 /** airplay 子进程重启后的桥路由重建(§5.2「airplay 子进程崩溃」行):
  *  逐设备用**原 token** 重发 bridgePrepare(同 socketPath ⇒ 泵侧 BridgeMember
  *  退避重连即接上,BOUNDARY{rehost} 新 generation 自动产生)。幂等、全 best-effort。 */

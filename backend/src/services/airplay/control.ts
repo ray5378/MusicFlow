@@ -1509,9 +1509,18 @@ async function castUnlocked(opts: AirPlayCastOptions): Promise<{ mediaUri: strin
   if (ap2Gate) {
     throw new Error(ap2Gate);
   }
-  // Phase 3 互斥(owner=bridge):桥会话占用期间拒绝 native cast(与 §5.5 owner token 一致)。
+  // [P1-09] native 优先(对齐 MA):显式原生 cast 到桥占用设备时,先停桥再接管,
+  // 不再直接拒绝(旧行为让用户无法从桥切回原生路径)。
   if (isBridgeOwned(opts.deviceId)) {
-    throw new Error("该设备由桥接会话占用(owner=bridge),native cast 与 bridge 互斥");
+    const owner = bridgeOwners.get(opts.deviceId)!;
+    const groupId = owner.groupId;
+    const { releaseBridgeForNativeCast } = await import("../group/protocolPlayer.js");
+    const released = await releaseBridgeForNativeCast(opts.deviceId).catch(() => false);
+    // 组路由未命中 / 泵侧未确认 ⇒ 必须用原 token 兜底拆会话(否则与原生会话争设备)。
+    if (!released || isBridgeOwned(opts.deviceId)) {
+      await bridgeStopDevice(owner.token, opts.deviceId);
+    }
+    log.info(`[airplay] native cast 抢占桥设备 device=${opts.deviceId} group=${groupId ?? "-"} released=${released}`);
   }
   if (isAirPlayForkMode()) {
     await castViaChild(opts);
