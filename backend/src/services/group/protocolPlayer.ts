@@ -846,7 +846,12 @@ export function createGroupProtocolPlayer(groupId: string): ProtocolPlayer {
     const prepared = await Promise.all(apOnline.map(async (d): Promise<PrepareOne> => {
       // 协议先选(B 方案:暖复用判据含协议一致 ⇒ token 沿用与否取决于协议)。
       const protocol = selectAirPlayBridgeProtocol(d);
-      const prevSpec = reuse?.find((r) => r.deviceId === d && r.protocol === protocol);
+      // C04 后续:载体也进暖复用判据 —— hires 切换必须换 token(冷建),
+      // 否则子进程沿用旧 s16 会话而父侧改投 s24 字节 ⇒ 字节宽错配。
+      const pcmFormat = bridgePcmFormatForDevice(d, protocol);
+      const prevSpec = reuse?.find(
+        (r) => r.deviceId === d && r.protocol === protocol && (r.pcmFormat ?? "s16le") === pcmFormat,
+      );
       // 负缓存命中(且无暖会话可复用):上一首歌已确认这台不可达,30s 内直接判失败,
       // 不再为它付握手/探测的网络超时代价 —— 这是「离线成员拖住整组起播」的根治点。
       const neg = bridgeProbeNegative.get(d);
@@ -870,7 +875,7 @@ export function createGroupProtocolPlayer(groupId: string): ProtocolPlayer {
       try {
         await capPromise(attempt(), capMs, `device=${d}`);
         bridgeProbeNegative.delete(d);
-        return { deviceId: d, spec: { deviceId: d, socketPath: bridgeSocketPath(d, token), token, protocol, pcmFormat: bridgePcmFormatForDevice(d, protocol) } };
+        return { deviceId: d, spec: { deviceId: d, socketPath: bridgeSocketPath(d, token), token, protocol, pcmFormat } };
       } catch (e) {
         const reason = (e as Error)?.message || String(e);
         const bridgeWaitMs = Date.now() - t0;
@@ -912,7 +917,7 @@ export function createGroupProtocolPlayer(groupId: string): ProtocolPlayer {
           });
           if (recovered) {
             bridgeProbeNegative.delete(d);
-            return { deviceId: d, spec: { deviceId: d, socketPath: bridgeSocketPath(d, token), token, protocol, pcmFormat: bridgePcmFormatForDevice(d, protocol) } };
+            return { deviceId: d, spec: { deviceId: d, socketPath: bridgeSocketPath(d, token), token, protocol, pcmFormat } };
           }
         }
         // D7：明确握手失败且重试无效 ⇒ 仅该台本次不播放并留可读原因；不再回落 solo cast。
