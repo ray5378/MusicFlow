@@ -269,14 +269,16 @@ describe("bridgeSource:stop 与默认退避", () => {
     h.src.stop();
   });
 
-  it("computeBridgeBackoffMs:指数 + ±20% 抖动 + 30s 封顶(含封顶后抖动仍不超上限)", () => {
+  it("computeBridgeBackoffMs:MA 阶梯 5/15/30/60/120s + ±20% 抖动 + 120s 封顶", () => {
     expect(computeBridgeBackoffMs(1, 0)).toBe(4000);      // 5s × 0.8
     expect(computeBridgeBackoffMs(1, 1)).toBe(6000);      // 5s × 1.2
-    expect(computeBridgeBackoffMs(2, 0.5)).toBe(10000);   // 10s × 1.0
-    expect(computeBridgeBackoffMs(3, 0.5)).toBe(20000);
-    expect(computeBridgeBackoffMs(5, 0.5)).toBe(30000);   // 封顶
-    expect(computeBridgeBackoffMs(9, 1)).toBe(30000);     // 封顶后抖动不越上限
+    expect(computeBridgeBackoffMs(2, 0.5)).toBe(15000);   // 15s × 1.0
+    expect(computeBridgeBackoffMs(3, 0.5)).toBe(30000);   // 30s × 1.0
+    expect(computeBridgeBackoffMs(5, 0.5)).toBe(120000);  // 阶梯封顶
+    expect(computeBridgeBackoffMs(9, 1)).toBe(120000);    // 封顶后抖动不越上限
     expect(computeBridgeBackoffMs(0, 0.5)).toBe(5000);    // attempt<1 归一为 1
+    // 自定义 base/max 仍走指数(单测/实验接缝)
+    expect(computeBridgeBackoffMs(2, 0.5, 1000, 8000)).toBe(2000);
   });
 });
 
