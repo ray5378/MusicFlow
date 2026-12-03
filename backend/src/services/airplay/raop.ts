@@ -22,6 +22,15 @@ import { publicEncrypt, createPublicKey, randomBytes, constants, createCipheriv 
 import { ntpFromHostUs, ntpToHostUs, nowUs } from "../../utils/hostClock.js";
 import { audibleAtUs, ntpToRtpMod, sendAtUs } from "./bridgeMath.js";
 import {
+  MD_DELAY_STARTUP_SAMPLES,
+  MD_DELAY_SWITCH_SAMPLES,
+  MD_PROGRESS_AUDIBLE_DELAY_MS,
+  MD_PROGRESS_KEEPALIVE_MS,
+  encodeMetadata,
+  formatProgressLine,
+  type AirPlayMetadata,
+} from "./metadata.js";
+import {
   BRIDGE_REBASE_LAG_US,
   BRIDGE_REBASE_PERSIST_MS,
   BRIDGE_RESUME_REBASE_US,
@@ -664,6 +673,13 @@ export class RaopPlayer {
   private streaming = false;
   private destroying = false;
   private stats: { chunks: number; maxGapMs: number; reanchors: number; lastSendMs: number; startMs: number } | null = null;
+  /** [P1-06] 当前曲目元数据(供 PROGRESS keep-alive 复用;seek/换曲由新 cast 重设)。 */
+  private metadata: AirPlayMetadata | null = null;
+  /** 已发送进度(秒;MA `_last_progress_sent`):与上次相差 <2s 不重发。 */
+  private lastProgressSentSec = Number.NEGATIVE_INFINITY;
+  /** 可听时刻后首条 PROGRESS / 25s keep-alive 定时器。 */
+  private mdFirstProgressTimer: NodeJS.Timeout | null = null;
+  private mdProgressTimer: NodeJS.Timeout | null = null;
   private lossRequests = 0;
   /** [OBS-LOSS] 设备请求补发的包总数 / 实际补发成功的包数 / 补不到的包数 */
   private lossRequestedPackets = 0;
@@ -1037,7 +1053,7 @@ export class RaopPlayer {
    *
    *  请求行同样必须带 `RTSP/1.0` 版本段 —— 与 sendRtsp 同一条契约;漏一处就等于
    *  那条控制指令(FLUSH / TEARDOWN / SET_PARAMETER)被合规接收端 400。 */
-  private sendRtspNoWait(method: string, body: string | null, contentType: string | null, extra: [string, string][] = []): void {
+  private sendRtspNoWait(method: string, body: string | Buffer | null, contentType: string | null, extra: [string, string][] = []): void {
     if (!this.socket || this.socket.destroyed) return;
     const headers: [string, string][] = [
       ["CSeq", String(++this.cseq)],
@@ -1048,14 +1064,16 @@ export class RaopPlayer {
     if (this.session) headers.push(["Session", this.session]);
     if (extra.length) headers.push(...extra);
     let head = ` ${this.url} RTSP/1.0\r\n`;
-    let payload = "";
+    // [P1-06] body 允许 Buffer(DMAP/封面是二进制);文本仍按 latin1 落字节,
+    // 保证 Content-Length 与实际写入字节数严格一致(避免 UTF-8 多字节被算成 2x)。
+    let payload: Buffer = Buffer.alloc(0);
     if (contentType && body !== null) {
-      payload = body;
-      head += `Content-Type: ${contentType}\r\nContent-Length: ${Buffer.byteLength(body)}\r\n`;
+      payload = Buffer.isBuffer(body) ? body : Buffer.from(body, "latin1");
+      head += `Content-Type: ${contentType}\r\nContent-Length: ${payload.length}\r\n`;
     }
     for (const [k, v] of headers) head += `${k}: ${v}\r\n`;
     head += "\r\n";
-    this.socket.write(Buffer.concat([Buffer.from(method + head, "latin1"), Buffer.from(payload, "latin1")]));
+    this.socket.write(Buffer.concat([Buffer.from(method + head, "latin1"), payload]));
   }
 
   private sdp(): string {
@@ -2030,6 +2048,9 @@ export class RaopPlayer {
         log.warn(`RAOP FLUSH rejected (${(e as Error)?.message}); relying on first-packet marker`);
       }
     }
+    // [P1-06] 原地 seek = 接收端 flush 后重启:MA 会重发 PROGRESS(WiiM 等设备没有
+    // 新 PROGRESS 会保持静音),这里强制补一条,不等 25s keep-alive。
+    if (this.metadata) this.sendProgress({ startup: false, force: true });
   }
 
   /** 新会话起播时的内容起点(秒):只重锚 RTP 时间线与上报位置,**不发 FLUSH**。
@@ -2046,6 +2067,75 @@ export class RaopPlayer {
   setVolumeDb(db: number): void {
     this.sendRtspNoWait("SET_PARAMETER", `volume: ${db.toFixed(2)}\r\n`, "text/parameters");
     log.info(`SET_PARAMETER volume=${db.toFixed(2)} (no-wait)`);
+  }
+
+  // ---- [P1-06] 元数据 / 封面 / PROGRESS(对齐 MA RAOP 契约)----
+
+  /** 推当前曲目文本元数据(DMAP `application/x-dmap-tagged`)。
+   *  同时按需启动 PROGRESS:可听时刻后首条 + 25s keep-alive(防部分 RAOP 设备
+   *  「无 PROGRESS 不出声」以及 ATV/HomePod 因长期无进度而断开)。 */
+  sendMetadata(
+    meta: AirPlayMetadata,
+    opts: { wantText?: boolean; wantProgress?: boolean } = {},
+  ): void {
+    this.metadata = meta;
+    if (opts.wantText !== false) {
+      const body = encodeMetadata(meta);
+      this.sendRtspNoWait("SET_PARAMETER", body, "application/x-dmap-tagged", [
+        ["RTP-Info", `rtptime=${this.baseTs >>> 0}`],
+      ]);
+      log.info(`SET_PARAMETER metadata title=${JSON.stringify(meta.title ?? "")} artist=${JSON.stringify(meta.artist ?? "")} album=${JSON.stringify(meta.album ?? "")} bytes=${body.length}`);
+    }
+    // 身份变更后重置进度去重(MA `_last_progress_sent=None`):即使位置 0 也要重发。
+    this.lastProgressSentSec = Number.NEGATIVE_INFINITY;
+    this.clearMetadataTimers();
+    if (opts.wantProgress !== false) {
+      this.mdFirstProgressTimer = setTimeout(() => {
+        this.mdFirstProgressTimer = null;
+        if (this.streaming) this.sendProgress({ startup: true, force: true });
+      }, MD_PROGRESS_AUDIBLE_DELAY_MS);
+      this.mdFirstProgressTimer.unref?.();
+      this.mdProgressTimer = setInterval(() => {
+        if (this.streaming) this.sendProgress({ startup: false });
+      }, MD_PROGRESS_KEEPALIVE_MS);
+      this.mdProgressTimer.unref?.();
+    }
+  }
+
+  /** 推封面(`SET_PARAMETER` + image/*;调用方负责取字节/判 mime)。 */
+  sendArtwork(data: Buffer, mime: string): void {
+    if (!data.length) return;
+    this.sendRtspNoWait("SET_PARAMETER", data, mime, [
+      ["RTP-Info", `rtptime=${this.baseTs >>> 0}`],
+    ]);
+    log.info(`SET_PARAMETER artwork mime=${mime} bytes=${data.length}`);
+  }
+
+  /** 推进度锚点:`progress: display/pos/end`,单位 = RTP 采样位置(与 OwnTone 同口径)。
+   *  `start = baseTs`(曲目零点),`pos = baseTs + 当前内容位置`,`end = start + 时长`;
+   *  `display = start − (startup ? 15360 : 30720)` 采样。相差 <2s 默认不重发。 */
+  sendProgress(
+    opts: { startup?: boolean; force?: boolean; positionSec?: number; durationSec?: number } = {},
+  ): boolean {
+    const rate = this.opts.sampleRate;
+    const posSec = Math.max(0, opts.positionSec ?? this.positionSec);
+    const durSec = opts.durationSec ?? this.metadata?.durationSec ?? 0;
+    if (!opts.force && Number.isFinite(this.lastProgressSentSec)
+      && Math.abs(posSec - this.lastProgressSentSec) < 2) return false;
+    const start = this.baseTs >>> 0;
+    const delay = opts.startup ? MD_DELAY_STARTUP_SAMPLES : MD_DELAY_SWITCH_SAMPLES;
+    const display = (start - delay) >>> 0;
+    const pos = Math.max(start + Math.round(posSec * rate), start) >>> 0;
+    const end = durSec > 0 ? (start + Math.round(durSec * rate)) >>> 0 : pos;
+    this.sendRtspNoWait("SET_PARAMETER", formatProgressLine(display, pos, end), "text/parameters");
+    this.lastProgressSentSec = posSec;
+    log.info(`SET_PARAMETER progress=${display}/${pos}/${end} (${posSec.toFixed(1)}s/${durSec.toFixed(1)}s)`);
+    return true;
+  }
+
+  private clearMetadataTimers(): void {
+    if (this.mdFirstProgressTimer) { clearTimeout(this.mdFirstProgressTimer); this.mdFirstProgressTimer = null; }
+    if (this.mdProgressTimer) { clearInterval(this.mdProgressTimer); this.mdProgressTimer = null; }
   }
 
   /** Reset the stream so a new source can start at a given second.
@@ -2073,6 +2163,7 @@ export class RaopPlayer {
     this.destroying = true;
     this.streaming = false;
     this.paused = false;
+    this.clearMetadataTimers();
     if (this.syncTimer) { clearInterval(this.syncTimer); this.syncTimer = null; }
     // TEARDOWN (best effort)
     if (this.socket && !this.socket.destroyed) {
@@ -2104,6 +2195,7 @@ export class RaopPlayer {
 
   forceClose(): void {
     this.stopRtspKeepalive();
+    this.clearMetadataTimers();
     this.destroying = true;
     this.streaming = false;
     this.paused = false;

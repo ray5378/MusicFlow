@@ -30,6 +30,7 @@ import { createLogger } from "../../utils/logger.js";
 import { getAirPlayVolumeState, saveAirPlayVolumeState, deleteAirPlayVolumeState, DEFAULT_AIRPLAY_VOLUME } from "./deviceState.js";
 import { bridgeSocketPath } from "./bridgeChannel.js";
 import type { BridgeProtocol } from "./rates.js";
+import { coverArtUrlOf, fetchArtwork, parseWantsMetadata } from "./metadata.js";
 import { AP2_PAIR_TIMEOUT_MS, bridgeSyncGroupTimelineEnabled } from "./rates.js";
 import { TIMING_CAPABILITY_SETTING_PREFIX } from "./ipcProtocol.js";
 import { getMemberDelayMs } from "../group/delayCalib.js";
@@ -810,6 +811,7 @@ async function startSession(opts: AirPlayCastOptions, seekSec?: number): Promise
   const baseUrl = opts.baseUrl || getEffectiveBaseUrl();
   if (!baseUrl) throw new Error("未确定播放流地址(DLNA_BASE_URL 或先进行一次投屏)");
   const streamUrl = opts.streamUrl || createAirPlaySession(opts.songId, opts.deviceId, baseUrl).streamUrl;
+  const coverArtUrl = coverArtUrlOf(baseUrl, opts.coverArt);
   // 解码器吃**回环管道**(整曲缓冲 + 上游死亡⇒显式错误),不吃 raw 直通:见 toLoopbackAirPlayStreamUrl。
   // ★ 起播偏移编进 URL(`?timeOffset=N`),由**服务端管道**做 -ss —— 绝不让解码器
   //   在 live FLAC 流上用 -ss(帧中间起读 ⇒ invalid sync code、无声;见 withPlaybackOffset)。
@@ -891,6 +893,19 @@ async function startSession(opts: AirPlayCastOptions, seekSec?: number): Promise
     durationSec: opts.durationSec,
     streamUrl,
   });
+
+  // [P1-06] 元数据/封面/进度(对齐 MA):RECORD 后、首帧推送前发身份;能力按设备
+  // TXT `md` 裁剪(0 文本 / 1 封面 / 2 PROGRESS)。封面异步取,失败不阻塞起播。
+  const wants = parseWantsMetadata(dev.md);
+  player.sendMetadata?.(
+    { title: opts.title, artist: opts.artist, album: opts.album, durationSec: opts.durationSec },
+    { wantText: wants.text, wantProgress: wants.progress },
+  );
+  if (wants.artwork && coverArtUrl && player.sendArtwork) {
+    void fetchArtwork(coverArtUrl).then((art) => {
+      if (art && sessions.get(opts.deviceId) === active) player.sendArtwork(art.data, art.mime);
+    });
+  }
 
   runStream(active, session);
 }
@@ -1667,11 +1682,14 @@ async function castViaChild(opts: AirPlayCastOptions): Promise<void> {
   const baseUrl = opts.baseUrl || getEffectiveBaseUrl();
   if (!baseUrl) throw new Error("未确定播放流地址(DLNA_BASE_URL 或先进行一次投屏)");
   const streamUrl = opts.streamUrl || createAirPlaySession(opts.songId, opts.deviceId, baseUrl).streamUrl;
+  const coverArtUrl = coverArtUrlOf(baseUrl, opts.coverArt);
 
   await ensureAirplayHost();
   // 子进程的解码器同样吃**回环管道**(见 toLoopbackAirPlayStreamUrl):子进程不碰 DB,
   // 所以 URL 必须在主进程先换成回环形态。
   const compliantUrl = toLoopbackAirPlayStreamUrl(streamUrl);
+  // [P1-06] 子进程不碰 DB/设备表:元数据能力与封面 URL 都必须由主进程解析后下发。
+  const wants = parseWantsMetadata(dev.md);
   await airplaySupervisor.rpc("cast", {
     deviceId: opts.deviceId,
     host: dev.host,
@@ -1685,6 +1703,8 @@ async function castViaChild(opts: AirPlayCastOptions): Promise<void> {
     artist: opts.artist,
     album: opts.album,
     durationSec: opts.durationSec,
+    coverArtUrl,
+    wantsMetadata: wants,
   });
   lastCast.set(opts.deviceId, {
     songId: opts.songId,

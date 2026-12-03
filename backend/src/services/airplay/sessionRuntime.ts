@@ -11,6 +11,7 @@
 import type { ChildProcessWithoutNullStreams } from "child_process";
 import { RaopPlayer, type RaopSession, type RaopRealtimeStats } from "./raop.js";
 import { spawnDecoder, makeProducer, killDecoder } from "./decoder.js";
+import { fetchArtwork, type WantsMetadata } from "./metadata.js";
 import { createLogger } from "../../utils/logger.js";
 
 const log = createLogger("AIRPLAY");
@@ -77,6 +78,10 @@ export interface AirplayCastArgs {
   title?: string;  artist?: string;
   album?: string;
   durationSec?: number;
+  /** [P1-06] 主进程解析好的封面 URL(子进程不碰 DB/封面组件)。 */
+  coverArtUrl?: string;
+  /** [P1-06] 设备 TXT `md` 能力(主进程解析;缺省 = 全开)。 */
+  wantsMetadata?: WantsMetadata;
 }
 
 interface ActiveSession {
@@ -178,6 +183,17 @@ export class AirplaySessionRuntime {
       ended: false,
     };
     this.sessions.set(a.deviceId, active);
+    // [P1-06] 与 in-proc 同口径:RECORD 后、首帧前推身份元数据;封面异步补发。
+    const wants = a.wantsMetadata ?? { text: true, artwork: true, progress: true };
+    player.sendMetadata?.(
+      { title: a.title, artist: a.artist, album: a.album, durationSec: a.durationSec },
+      { wantText: wants.text, wantProgress: wants.progress },
+    );
+    if (wants.artwork && a.coverArtUrl && player.sendArtwork) {
+      void fetchArtwork(a.coverArtUrl).then((art) => {
+        if (art && this.sessions.get(a.deviceId) === active) player.sendArtwork(art.data, art.mime);
+      });
+    }
     // ⚠️ 原实现这里先 `makeProducer(ff)` 一次却丢弃(变量未使用)—— 那个 producer 的
     // stdout data 监听器仍在,会把整首歌的 PCM 再缓存一份且无人消费(内存翻倍 + 与
     // 真 producer 争抢 pause/resume 背压)。此处只建一份,交给 runStream 驱动。

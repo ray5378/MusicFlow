@@ -43,6 +43,9 @@ export interface AirPlayDevice {
   pk?: string;         // TXT pk — device RSA public key (base64)
   et?: string;         // TXT et — "0,1" typical (1 = RSA-encrypted RAOP)
   am?: string;         // TXT am — model name
+  /** TXT md — 元数据能力:「0」文本 /「1」封面 /「2」PROGRESS(RAOP,P1-06)。
+   *  缺省 = 设备未广播;发送侧按全开处理(见 metadata.parseWantsMetadata)。 */
+  md?: string;
   flags?: string;
   supportsRsa: boolean;// et contains "1"
   /** 该设备是否具备 AirPlay 2 能力(= 同时广播 `_airplay._tcp` 且 protovers ≥ 1.1)。
@@ -398,6 +401,7 @@ function upsert(svc: Service, available = true): void {
     pk: txt.pk || undefined,
     et: et || undefined,
     am: txt.am || txt["am"] || undefined,
+    md: txt.md || txt["md"] || undefined,
     flags: txt.flags !== undefined ? txt.flags : undefined,
     supportsRsa: et.includes("1"),
     supportsAp2: false, // 由 applyAp2 填(取决于是否有 `_airplay._tcp` 能力)
