@@ -196,6 +196,12 @@ describe("selectAirPlayBridgeProtocol · 契约(不抛 / 不选禁用协议)", (
     }
   });
 
+  it("A. ap2-compat 能力与 raop 逐字段相同(C03 评估依据:无独立实现价值)", () => {
+    // MA 的 ap2_compat = RAOP 传输 + AP2 会话/加密;本仓 RAOP 无 HAP 会话层,
+    // 若只把 compat 映射到 raop 传输,行为与 raop 完全一致 ⇒ 选择器保持禁选。
+    expect(PROTOCOL_CAPS["ap2-compat"]).toEqual(PROTOCOL_CAPS["raop"]);
+  });
+
   it("A. 选中的协议在 PROTOCOL_CAPS 里有确定能力(48k / alac-chacha / streamType 96)", () => {
     const caps = PROTOCOL_CAPS["ap2-realtime"];
     expect(caps.rate).toBe(48000);
