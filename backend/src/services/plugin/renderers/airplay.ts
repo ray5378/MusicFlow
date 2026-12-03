@@ -232,6 +232,73 @@ export const airplayRendererPlugin: RendererPlugin = {
             successKey: d.hires ? "groups.airplayHiresDisabled" : "groups.airplayHiresEnabled",
           });
         }
+        // [P2 C02/C03/D03 前端] 按设备编辑桥协议偏好与 RAOP 加密口径。
+        // 只做「下发设置」:两处都按下一轮建桥/重连生效,不重建当前会话。
+        if (ctx.perms.manage) {
+          const curMode = d.streamingMode ?? "auto";
+          const modeOptions: { labelKey: string; value: string }[] = [
+            { labelKey: "groups.airplayModeAuto", value: "auto" },
+            { labelKey: "groups.airplayModeRaop", value: "raop" },
+          ];
+          // AP2 realtime 需要 AP2 能力 + 非 AP2-only + 已配对(与后端校验一致);
+          // compat 只在 AP2 设备上有意义(RAOP 传输 + et∋4 auth-setup)。
+          if (d.ap2Capable) {
+            modeOptions.push(
+              { labelKey: "groups.airplayModeAp2", value: "ap2-realtime" },
+              { labelKey: "groups.airplayModeCompat", value: "ap2-compat" },
+            );
+          }
+          actions.push({
+            key: "streaming-mode",
+            labelKey: "groups.airplayStreamingMode",
+            icon: "SlidersHorizontal",
+            dialog: {
+              titleKey: "groups.airplayStreamingModeTitle",
+              fields: [{
+                key: "mode",
+                labelKey: "groups.airplayStreamingMode",
+                type: "select",
+                required: true,
+                defaultValue: curMode,
+                options: modeOptions,
+                helpKey: "groups.airplayStreamingModeHelp",
+              }],
+            },
+            request: {
+              method: "PUT",
+              url: `/v1/airplay/devices/${encodeURIComponent(d.id)}/streaming-mode`,
+              body: { mode: "{{mode}}" },
+            },
+            successKey: "groups.airplayStreamingModeSaved",
+          });
+          actions.push({
+            key: "encryption",
+            labelKey: "groups.airplayEncryption",
+            icon: "SlidersHorizontal",
+            dialog: {
+              titleKey: "groups.airplayEncryptionTitle",
+              fields: [{
+                key: "mode",
+                labelKey: "groups.airplayEncryption",
+                type: "select",
+                required: true,
+                defaultValue: d.encryption ?? "auto",
+                options: [
+                  { labelKey: "groups.airplayEncModeAuto", value: "auto" },
+                  { labelKey: "groups.airplayEncModeOn", value: "on" },
+                  { labelKey: "groups.airplayEncModeOff", value: "off" },
+                ],
+                helpKey: "groups.airplayEncryptionHelp",
+              }],
+            },
+            request: {
+              method: "PUT",
+              url: `/v1/airplay/devices/${encodeURIComponent(d.id)}/encryption`,
+              body: { mode: "{{mode}}" },
+            },
+            successKey: "groups.airplayEncryptionSaved",
+          });
+        }
         // 与旧页一致:改名是**每用户显示名**(renderer.use 即可),不写全局设备 alias。
         if (ctx.perms.use) {
           actions.push({

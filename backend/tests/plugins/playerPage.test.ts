@@ -135,10 +135,34 @@ describe("AirPlay 播放器页:MA 对齐配置回显（C03/C04）", () => {
     });
     expect(hiresAct.successKey).toBe("groups.airplayHiresDisabled");
 
+    // [C02/C03/D03 前端] 桥协议与加密的编辑入口:带 select 弹窗,PUT 两个既有端点。
+    const modeAct = ap2h.actions.find((a) => a.key === "streaming-mode")!;
+    expect(modeAct.dialog?.fields[0]).toMatchObject({ key: "mode", type: "select", defaultValue: "auto" });
+    expect(modeAct.dialog?.fields[0].options?.map((o) => o.value)).toEqual(
+      ["auto", "raop", "ap2-realtime", "ap2-compat"],
+    );
+    expect(modeAct.request).toMatchObject({
+      method: "PUT",
+      url: "/v1/airplay/devices/ap2h/streaming-mode",
+      body: { mode: "{{mode}}" },
+    });
+    const encAct = ap2h.actions.find((a) => a.key === "encryption")!;
+    expect(encAct.dialog?.fields[0]).toMatchObject({ key: "mode", type: "select", defaultValue: "auto" });
+    expect(encAct.dialog?.fields[0].options?.map((o) => o.value)).toEqual(["auto", "on", "off"]);
+    expect(encAct.request).toMatchObject({
+      method: "PUT",
+      url: "/v1/airplay/devices/ap2h/encryption",
+      body: { mode: "{{mode}}" },
+    });
+
     const ap1 = byId("ap1");
     expect(ap1.tags.some((t) => t.textKey === "groups.airplayRouteRaop")).toBe(true);
     expect(ap1.tags.some((t) => t.textKey === "groups.airplayEncOff")).toBe(true);
     expect(ap1.actions.some((a) => a.key === "hires")).toBe(false);
+    // 纯 AP1 设备:桥协议只有 auto/raop,不出现 AP2 选项;加密入口仍可用。
+    const ap1Mode = ap1.actions.find((a) => a.key === "streaming-mode")!;
+    expect(ap1Mode.dialog?.fields[0].options?.map((o) => o.value)).toEqual(["auto", "raop"]);
+    expect(ap1.actions.some((a) => a.key === "encryption")).toBe(true);
 
     const compat = byId("compat");
     expect(compat.tags.some((t) => t.textKey === "groups.airplayRouteCompat")).toBe(true);
