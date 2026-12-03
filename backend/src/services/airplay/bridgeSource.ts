@@ -46,9 +46,12 @@ export interface BridgeSocketLike {
   on(event: "drain" | "close" | "error", cb: (...args: never[]) => void): unknown;
 }
 
-/** 重连退避:指数增长(5s 起,每次 ×2),封顶 30s,叠加 ±20% 抖动
+/** 重连退避:对齐 MA `RECONNECT_DELAYS = [5,15,30,60,120]s`,叠加 ±20% 抖动
  *  (N 台设备同时掉线时,固定退避会造成 N 条同步重连)。
+ *  自定义 base/max(测试用)仍走指数,保持既有注入语义。
  *  @param attempt 从 1 计的重连尝试序号;@param rnd [0,1) 随机数。 */
+export const BRIDGE_BACKOFF_STEPS_MS = [5_000, 15_000, 30_000, 60_000, 120_000] as const;
+
 export function computeBridgeBackoffMs(
   attempt: number,
   rnd: number,
@@ -56,9 +59,11 @@ export function computeBridgeBackoffMs(
   maxMs: number = BRIDGE_BACKOFF_MAX_MS,
 ): number {
   const n = Math.max(1, Math.floor(attempt));
-  const exp = Math.min(maxMs, baseMs * 2 ** (n - 1));
+  const step = baseMs === BRIDGE_BACKOFF_BASE_MS && maxMs === BRIDGE_BACKOFF_MAX_MS
+    ? BRIDGE_BACKOFF_STEPS_MS[Math.min(n - 1, BRIDGE_BACKOFF_STEPS_MS.length - 1)]
+    : Math.min(maxMs, baseMs * 2 ** (n - 1));
   const jitter = 0.8 + 0.4 * rnd; // ±20%
-  return Math.round(Math.min(maxMs, exp * jitter));
+  return Math.round(Math.min(maxMs, step * jitter));
 }
 
 /** ENOENT 连续 N 次上报 permanent-loss(退避 5s 起 ×2 封顶 30s:N=12 ≈ 累计 5 分钟)。 */

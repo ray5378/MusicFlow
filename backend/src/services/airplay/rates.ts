@@ -74,8 +74,8 @@ export const BRIDGE_QUEUE_HIGH_WATER_BYTES = 384 * 1024;
 export const BRIDGE_QUEUE_HARD_CAP_BYTES = 1536 * 1024;
 /** 断连重连退避:基数(带 ±20% 抖动)。 */
 export const BRIDGE_BACKOFF_BASE_MS = 5_000;
-/** 断连重连退避:上限。 */
-export const BRIDGE_BACKOFF_MAX_MS = 30_000;
+/** 断连重连退避:上限(对齐 MA `RECONNECT_DELAYS` 的 5/15/30/60/120s)。 */
+export const BRIDGE_BACKOFF_MAX_MS = 120_000;
 
 // ---------------------------------------------------------------------------
 // 桥队列水位与心跳(Phase 2;MIN-05:阈值按"秒"计量、按输入速率 48k 折算,
