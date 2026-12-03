@@ -933,6 +933,17 @@ describe("持久化(airplay_devices)", () => {
     expect(C.getAirPlayUnsupportedReason("ap2-only")).toContain("buffered/PTP");
     expect(C.selectAirPlayBridgeProtocol("ap2-only")).toBe("raop"); // 不产出未实现的 buffered
   });
+
+  it("B08: 设备要求访问密码 → 不可选并给出明确原因;建桥前置失败(不等握手超时)", async () => {
+    S.setDevices([dev({ id: "pw-dev", supportsAp2: false, passwordRequired: true })]);
+    const v = C.listAirPlayDevices().find((d) => d.id === "pw-dev")!;
+    expect(v.passwordRequired).toBe(true);
+    expect(v.selectable).toBe(false);
+    expect(v.unsupportedReason).toContain("密码");
+    expect(C.isAirPlayMemberSelectable("pw-dev")).toBe(false);
+    expect(C.getAirPlayUnsupportedReason("pw-dev")).toContain("密码");
+    await expect(C.bridgePrepareDevice("pw-dev", "tok", "raop")).rejects.toThrow(/密码/);
+  });
 });
 
 // ===========================================================================

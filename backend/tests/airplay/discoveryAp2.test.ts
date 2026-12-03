@@ -113,6 +113,23 @@ describe("纯函数:deviceid 归一与 protovers 判据", () => {
 });
 
 describe("E2 分级发现", () => {
+  it("B08: TXT pw=true/1 ⇒ passwordRequired(建桥/选择前置判据)", () => {
+    startAirPlayDiscovery();
+    raopBrowser().emit("up", raopSvc({
+      name: "AABBCCDDEE01@Locked",
+      fqdn: "AABBCCDDEE01@Locked._raop._tcp.local",
+      txt: { et: "0,1", pw: "true" },
+    }));
+    expect(getAirPlayDevice("AABBCCDDEE01")!.passwordRequired).toBe(true);
+
+    raopBrowser().emit("up", raopSvc({
+      name: "AABBCCDDEE02@Open",
+      fqdn: "AABBCCDDEE02@Open._raop._tcp.local",
+      txt: { et: "0,1" },
+    }));
+    expect(getAirPlayDevice("AABBCCDDEE02")!.passwordRequired).toBeUndefined();
+  });
+
   it("_raop 先到、_airplay 后到 → 补上 supportsAp2 并保留原始能力", () => {
     startAirPlayDiscovery();
     raopBrowser().emit("up", raopSvc());

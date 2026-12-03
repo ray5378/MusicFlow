@@ -369,6 +369,9 @@ export async function bridgePrepareDevice(
   if (!dev) throw new Error(`AirPlay 设备不存在: ${deviceId}`);
   // [P1-02] 纯 AP2 设备没有 RAOP 兜底,而本仓未实现 buffered/PTP:建桥前明确失败。
   if (dev.ap2Only) throw new Error(AIRPLAY_AP2_ONLY_REASON);
+  // [B08] 设备要求 AirPlay 访问密码:RAOP 握手未实现 Digest 认证 ⇒ 前置明确失败,
+  // 不再以「连接超时 / 无声」收场(用户可据此在设备侧关闭密码后重试)。
+  if (dev.passwordRequired) throw new Error(AIRPLAY_PASSWORD_REASON);
   // 2026-12-02:连接时记录 IP,供「设备不可用」通知发送前做 ping 存活判定。
   if (dev.host) {
     try { setSetting(DEVICE_LAST_IP_SETTING_PREFIX + deviceId, dev.host); } catch { /* 落库失败不阻塞建桥 */ }
@@ -1291,19 +1294,28 @@ export function _resetAirPlayControllerIdCacheForTest(): void {
  *
  *  消费方:`listAirPlayDevices`(设备视图的 `selectable` 字段)、`isAirPlayMemberSelectable`
  *  (群组准入 / cast 准入 / 前端选择器过滤的唯一后端判据)。 */
-function selectableOf(disabled: boolean, ap2Capable: boolean, ap2Paired: boolean, ap2Only = false): boolean {
+function selectableOf(disabled: boolean, ap2Capable: boolean, ap2Paired: boolean, ap2Only = false, passwordRequired = false): boolean {
   // [P1-02] 纯 AP2(无 RAOP)设备本仓无 buffered/PTP 路由 ⇒ 明确不可选,
   // 而不是先让用户选中再静默失败(差距清单允许的降级路径)。
   if (ap2Only) return false;
+  // [B08] 需要访问密码的设备:握手未实现 Digest 认证 ⇒ 同样前置不可选。
+  if (passwordRequired) return false;
   return !disabled && (!ap2Capable || ap2Paired);
 }
 
 /** [P1-02] 设备不可选的**用户可读原因**(无则 undefined)。 */
 export const AIRPLAY_AP2_ONLY_REASON =
   "该设备仅提供 AirPlay 2(无 RAOP),当前版本暂不支持 buffered/PTP 音频";
+/** [B08] 需要访问密码的设备:明确告知原因(不在握手超时里猜)。 */
+export const AIRPLAY_PASSWORD_REASON =
+  "该设备要求 AirPlay 访问密码,当前版本暂不支持;请在设备设置中关闭访问密码后重试";
 
 export function getAirPlayUnsupportedReason(deviceId: string): string | undefined {
-  return getAirPlayDevice(deviceId)?.ap2Only ? AIRPLAY_AP2_ONLY_REASON : undefined;
+  const d = getAirPlayDevice(deviceId);
+  if (!d) return undefined;
+  if (d.ap2Only) return AIRPLAY_AP2_ONLY_REASON;
+  if (d.passwordRequired) return AIRPLAY_PASSWORD_REASON;
+  return undefined;
 }
 
 /** 该 AirPlay 设备当前是否「可选」(能进组、能出现在「可选择播放器」里)。
@@ -1313,7 +1325,13 @@ export function isAirPlayMemberSelectable(deviceId: string): boolean {
   if (!d) return false;
   const ap2Capable = !!d.supportsAp2;
   // 只有 AP2 capable 才查凭据列:AP1-only 设备(绝大多数)不付出任何额外 DB 查询。
-  return selectableOf(!!d.disabled, ap2Capable, ap2Capable && getHapCredentials(deviceId) !== null, !!d.ap2Only);
+  return selectableOf(
+    !!d.disabled,
+    ap2Capable,
+    ap2Capable && getHapCredentials(deviceId) !== null,
+    !!d.ap2Only,
+    !!d.passwordRequired,
+  );
 }
 
 // ==================== 桥协议选择(唯一落点,Phase 6b · T01) ====================
@@ -1640,6 +1658,8 @@ export function listAirPlayDevices(): {
   ap2LatencyMs: number;
   /** [P2 D03] RAOP 加密模式:auto = 按 TXT et;on/off = 用户强制。 */
   encryption: "auto" | "on" | "off";
+  /** [B08] 设备是否要求 AirPlay 访问密码(TXT pw)。 */
+  passwordRequired: boolean;
   /** [P2 C02/C03] 桥协议偏好:auto = 既有判据;raop/ap2-realtime/ap2-compat = 用户强制。 */
   streamingMode: "auto" | "raop" | "ap2-realtime" | "ap2-compat";
   /** [C04 后续] 桥 PCM 24bit hires 用户开关(缺省 false;仅 AP2 realtime 生效)。 */
@@ -1666,13 +1686,14 @@ export function listAirPlayDevices(): {
       ap2Only: !!d.ap2Only,
       supportsBuffered: !!d.supportsBuffered,
       supportsPtp: !!d.supportsPtp,
-      unsupportedReason: d.ap2Only ? AIRPLAY_AP2_ONLY_REASON : undefined,
-      selectable: selectableOf(!!d.disabled, ap2Capable, ap2Paired, !!d.ap2Only),
+      unsupportedReason: d.ap2Only ? AIRPLAY_AP2_ONLY_REASON : d.passwordRequired ? AIRPLAY_PASSWORD_REASON : undefined,
+      selectable: selectableOf(!!d.disabled, ap2Capable, ap2Paired, !!d.ap2Only, !!d.passwordRequired),
       ap2: d.ap2
         ? { features: d.ap2.features, srcvers: d.ap2.srcvers, protovers: d.ap2.protovers, gid: d.ap2.gid, flags: d.ap2.flags, model: d.ap2.model }
         : undefined,
       ap2LatencyMs,
       encryption: getAirPlayEncryptionMode(d.id),
+      passwordRequired: !!d.passwordRequired,
       streamingMode: getAirPlayStreamingMode(d.id),
       hires: getAirPlayHires(d.id),
       hiresSupported: isAirPlayHiresEligible(d.id),

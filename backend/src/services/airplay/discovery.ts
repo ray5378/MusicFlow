@@ -70,6 +70,9 @@ export interface AirPlayDevice {
   /** TXT md — 元数据能力:「0」文本 /「1」封面 /「2」PROGRESS(RAOP,P1-06)。
    *  缺省 = 设备未广播;发送侧按全开处理(见 metadata.parseWantsMetadata)。 */
   md?: string;
+  /** [B08] TXT pw — 设备要求 AirPlay 访问密码(true/1)。当前 RAOP 握手不支持
+   *  Digest 密码认证 ⇒ 选择/建桥前置明确报错,不再以握手超时收场。 */
+  passwordRequired?: boolean;
   // ---- [P1-10] Home Theater / Stereo Pair 稳定键(MA parse_set_membership 同源)----
   /** TXT psgid — Apple TV set id(稳定,不随会话变化)。 */
   psgid?: string;
@@ -304,6 +307,12 @@ function txtOf(svc: Service): Record<string, string> {
   return txt;
 }
 
+/** [B08] TXT `pw`(true/1)= 设备要求访问密码。 */
+function requiresPassword(txt: Record<string, string>): boolean {
+  const pw = (txt.pw || "").trim().toLowerCase();
+  return pw === "true" || pw === "1";
+}
+
 /** 解析 AP2 `features`(TXT 形如 `0x低32位,0x高32位`)的单个能力位。
  *  bit 40 = SupportsBufferedAudio,bit 41 = SupportsPTP(pyatv/MA 同源位号)。 */
 export function ap2FeatureBit(features: string | undefined, bit: number): boolean {
@@ -383,6 +392,7 @@ function upsertAp2(svc: Service): void {
     manufacturer: txt.manufacturer || undefined,
     deviceModel: txt.model || undefined,
     flags: txt.flags !== undefined ? txt.flags : undefined,
+    passwordRequired: requiresPassword(txt) || undefined,
     supportsRsa: (txt.et || "").includes("1"),
     supportsAp2: false, // 由 applyAp2 依 protovers 填
     lastSeen: Date.now(),
@@ -465,6 +475,7 @@ function upsert(svc: Service, available = true): void {
     manufacturer: txt.manufacturer || undefined,
     deviceModel: txt.model || undefined,
     md: txt.md || txt["md"] || undefined,
+    passwordRequired: requiresPassword(txt) || undefined,
     psgid: txt.psgid || txt["psgid"] || undefined,
     psgtp: txt.psgtp || txt["psgtp"] || undefined,
     pgmid: txt.pgmid || txt["pgmid"] || undefined,
