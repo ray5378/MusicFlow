@@ -411,6 +411,11 @@ export interface RaopConnectOptions {
    *  240 上多台 AirPlay 成员的 NTP 回包会混进同一条 `timing reply` 序列,日志不带
    *  deviceId 就没法按设备量"心跳静默",线上因此算错过一次。 */
   deviceId?: string;
+  /** [P1-01] DACP 遥控身份:接收端回传 Active-Remote,主进程据此路由按键。
+   *  主进程按 deviceId 生成稳定值;桥会话随 bridgePrepare 下发(子进程不碰 DB)。 */
+  activeRemote?: string;
+  /** [P1-01] DACP-ID(16 位 hex),必须与 `_dacp._tcp` 的 DbId 一致。 */
+  dacpId?: string;
 }
 
 export type PcmProducer = () => Promise<Buffer | null>;
@@ -661,6 +666,9 @@ export class RaopPlayer {
   private clientInstance: string;
   private challenge: string;
   private session: string | null = null;
+  /** [P1-01] 本会话的 DACP 身份(RAOP 请求头;接收端遥控命令回传 Active-Remote)。 */
+  private activeRemote: string;
+  private dacpId: string;
 
   private socket: net.Socket | null = null;
   private ctrlSocket: dgram.Socket | null = null;
@@ -806,7 +814,11 @@ export class RaopPlayer {
       et: opts.et,
       forceRsa: opts.forceRsa,
       deviceId: opts.deviceId,
+      activeRemote: opts.activeRemote,
+      dacpId: opts.dacpId,
     };
+    this.activeRemote = opts.activeRemote || String(randomBytes(4).readUInt32BE(0));
+    this.dacpId = opts.dacpId || "";
     this.rsa = !!opts.forceRsa || !!opts.et?.includes("1");
     this.sid = String(Math.floor(Math.random() * 1e10)).padStart(10, "0");
     this.clientInstance = (Math.random() * 0xffffffffffffffff).toString(16).padStart(16, "0");
@@ -955,7 +967,8 @@ export class RaopPlayer {
         ["CSeq", String(++this.cseq)],
         ["User-Agent", "iTunes/7.6.2 (Windows; N;)"],
         ["Client-Instance", this.clientInstance],
-        ["Active-Remote", "ap5918800d"],
+        ["Active-Remote", this.activeRemote],
+        ...(this.dacpId ? [["DACP-ID", this.dacpId] as [string, string]] : []),
       ];
       if (this.session) headers.push(["Session", this.session]);
       if (extra.length) headers.push(...extra);
@@ -1059,7 +1072,8 @@ export class RaopPlayer {
       ["CSeq", String(++this.cseq)],
       ["User-Agent", "iTunes/7.6.2 (Windows; N;)"],
       ["Client-Instance", this.clientInstance],
-      ["Active-Remote", "ap5918800d"],
+      ["Active-Remote", this.activeRemote],
+      ...(this.dacpId ? [["DACP-ID", this.dacpId] as [string, string]] : []),
     ];
     if (this.session) headers.push(["Session", this.session]);
     if (extra.length) headers.push(...extra);

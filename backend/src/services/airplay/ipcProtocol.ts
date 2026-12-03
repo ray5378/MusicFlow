@@ -113,6 +113,10 @@ export interface BridgePrepareArgs {
    *  子进程不碰 DB)。缺省 = 首次连接,子进程在首个会话里被动判定(零 timing 满 45s
    *  即落 none,不重建),判定结果经 bridgeStats 回传主进程固化。 */
   timingCapability?: "capable" | "none";
+  /** [P1-01] DACP 遥控身份:写进 RAOP 请求头;主进程按 Active-Remote 路由遥控按键。
+   *  由主进程生成/登记,子进程只透传(不碰 settings/DB)。 */
+  activeRemote?: string;
+  dacpId?: string;
 }
 
 /** bridgePrepare 返回。Phase 3:桥会话已对设备完成 RTSP 握手(或 dry 模式仅 listener);

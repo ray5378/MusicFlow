@@ -1395,6 +1395,9 @@ export interface BridgeSessionOpts {
   /** v4.9.3(§音量语义):桥会话初始音量(0-100,player_groups 落库值,主进程下发)。
    *  undefined = 无组上下文,pushInitialVolume 回落 deviceVolume(旧行为)。 */
   initialVolume?: number;
+  /** [P1-01] DACP 遥控身份(主进程生成/登记;桥只透传进 RAOP 请求头)。 */
+  activeRemote?: string;
+  dacpId?: string;
   /** 2026-11-11:无组上下文时的设备落库音量/静音(主进程从 airplay_device_state 解析后下发)。
    *  子进程**不 import deviceState** —— 那条链会拉 db/index,在 import 时就多开一条
    *  SQLite 连接(airplay 子进程本该零 DB)。 */
@@ -1662,6 +1665,8 @@ export class BridgeSession {
       pk: this.opts.pk,
       et: this.opts.et,
       deviceId: this.opts.deviceId,
+      activeRemote: this.opts.activeRemote,
+      dacpId: this.opts.dacpId,
     });
     let session: RaopSession;
     try {
@@ -2893,6 +2898,8 @@ export class BridgeSession {
         pk: this.opts.pk,
         et: this.opts.et,
         deviceId: this.opts.deviceId,
+        activeRemote: this.opts.activeRemote,
+        dacpId: this.opts.dacpId,
       });
       try {
         const session = await player.connect();

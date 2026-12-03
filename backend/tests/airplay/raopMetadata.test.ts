@@ -9,7 +9,12 @@ interface Captured {
 /** 用假 socket 捕获 SET_PARAMETER 请求(不建真实 TCP)。 */
 function harness() {
   const writes: Captured[] = [];
-  const player = new RaopPlayer({ host: "127.0.0.1", port: 5000 });
+  const player = new RaopPlayer({
+    host: "127.0.0.1",
+    port: 5000,
+    activeRemote: "1234567890",
+    dacpId: "ABCDEF0123456789",
+  });
   const anyPlayer = player as any;
   anyPlayer.socket = {
     destroyed: false,
@@ -44,6 +49,9 @@ describe("RaopPlayer P1-06 元数据/封面/进度", () => {
     expect(req.head).toContain("SET_PARAMETER");
     expect(req.head).toContain("Content-Type: application/x-dmap-tagged");
     expect(req.head).toContain("RTP-Info: rtptime=44100");
+    // [P1-01] 每条 RAOP 请求都带 DACP 身份(接收端据此把遥控命令回传)。
+    expect(req.head).toContain("Active-Remote: 1234567890");
+    expect(req.head).toContain("DACP-ID: ABCDEF0123456789");
     expect(req.body.subarray(0, 4).toString("latin1")).toBe("mlit");
     expect(req.body.includes(Buffer.from("夜曲", "utf8"))).toBe(true);
     expect(req.body.includes(Buffer.from("周杰伦", "utf8"))).toBe(true);

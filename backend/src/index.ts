@@ -131,6 +131,10 @@ app.use("/api/*", authMiddleware);
 app.route("/api", navidromeRoutes);
 app.get("/ping", (c) => c.json({ status: "ok", version: APP_VERSION, commit: APP_COMMIT }));
 
+// [P1-01] DACP 遥控(免鉴权):接收端/遥控器按 Active-Remote 把按键回传到 sender。
+// 路径按 Apple Remote 约定挂 /ctrl-int/1/<command>,必须早于 SPA 兜底。
+app.route("/ctrl-int/1", dacpRoutes);
+
 // ==================== 音流 Webhook(免鉴权,凭「通用播放器控制」渠道 token 触发) ====================
 // 注册在 /rest、/api 鉴权中间件之外,外部工具(GET 或 POST)直接打开链接即可触发:
 //   Base/webhooks/flows/{flowId}?token={渠道token}
@@ -570,7 +574,8 @@ const port = parseInt(process.env.PORT || "46400", 10);
 // accepts an `override.fetch` hook — here we just bypass it and use the
 // adaptor's request handler directly.
 import { initWebSocketServer } from "./services/ws/index.js";
-import { startMdnsBroadcast, stopMdnsBroadcast } from "./services/discovery/mdns.js";
+import { startMdnsBroadcast, stopMdnsBroadcast, publishExtraService } from "./services/discovery/mdns.js";
+import { dacpRoutes, dacpTxt } from "./services/airplay/dacp.js";
 import { getPlayerController, getQueueController, wirePlayerQueueControllers } from "./services/player/index.js";
 import { getCachedDevices } from "./services/dlna/control.js";
 import { getEventManager } from "./services/dlna/eventing.js";
@@ -731,6 +736,8 @@ server.listen(port, "0.0.0.0", () => {
   setRuntimePort(port); // 回环取流(loopbackBase)按实际端口打
   // Broadcast via mDNS so the HA integration can auto-discover this instance.
   startMdnsBroadcast(port);
+  // [P1-01] DACP 服务发现(Apple Remote):与主 HTTP 同端口,TXT DbId = DACP-ID。
+  publishExtraService("dacp", { name: "MusicFlow DACP", type: "dacp", port, txt: dacpTxt() });
   // Resume active queues after a short delay so SSDP discovery has time to
   // populate the device cache — resumeActive() needs the device to be known.
   // Best-effort: if the device is offline, the resume silently no-ops.

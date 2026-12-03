@@ -82,6 +82,9 @@ export interface AirplayCastArgs {
   coverArtUrl?: string;
   /** [P1-06] 设备 TXT `md` 能力(主进程解析;缺省 = 全开)。 */
   wantsMetadata?: WantsMetadata;
+  /** [P1-01] DACP 遥控身份(主进程生成;子进程只写进 RAOP 头,不碰 DB)。 */
+  activeRemote?: string;
+  dacpId?: string;
 }
 
 interface ActiveSession {
@@ -153,7 +156,15 @@ export class AirplaySessionRuntime {
   /** 起一个会话:RTSP 握手 → ffmpeg 解码 → 按墙钟节拍推流。 */
   async cast(a: AirplayCastArgs): Promise<void> {
     await this.stop(a.deviceId); // 幂等:同设备旧会话先拆干净(与原 startSession 一致)
-    const player = new RaopPlayer({ host: a.host, port: a.port, pk: a.pk, et: a.et });
+    const player = new RaopPlayer({
+      host: a.host,
+      port: a.port,
+      pk: a.pk,
+      et: a.et,
+      deviceId: a.deviceId,
+      activeRemote: a.activeRemote,
+      dacpId: a.dacpId,
+    });
     let session: RaopSession;
     try {
       session = await player.connect();

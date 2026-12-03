@@ -31,6 +31,12 @@ import { getAirPlayVolumeState, saveAirPlayVolumeState, deleteAirPlayVolumeState
 import { bridgeSocketPath } from "./bridgeChannel.js";
 import type { BridgeProtocol } from "./rates.js";
 import { coverArtUrlOf, fetchArtwork, parseWantsMetadata } from "./metadata.js";
+import {
+  activeRemoteForDevice,
+  getDacpId,
+  registerDacpSession,
+  unregisterDacpSession,
+} from "./dacp.js";
 import { AP2_PAIR_TIMEOUT_MS, bridgeSyncGroupTimelineEnabled } from "./rates.js";
 import { TIMING_CAPABILITY_SETTING_PREFIX } from "./ipcProtocol.js";
 import { getMemberDelayMs } from "../group/delayCalib.js";
@@ -392,11 +398,17 @@ export async function bridgePrepareDevice(
   const persistedTimingCap = getSetting(TIMING_CAPABILITY_SETTING_PREFIX + deviceId);
   const timingCapability =
     persistedTimingCap === "capable" || persistedTimingCap === "none" ? persistedTimingCap : undefined;
+  // [P1-01] DACP 身份:同一设备稳定 Active-Remote + 全局 DACP-ID,随桥握手下发;
+  // 成功后登记,接收端遥控按键才能路由回本设备(组内设备最终落到组播放器)。
+  const activeRemote = activeRemoteForDevice(deviceId);
+  const dacpId = getDacpId();
   const r = await airplaySupervisor.rpc<{ listening: true; socketPath: string }>("bridgePrepare", {
     deviceId,
     socketPath,
     token,
     protocol,
+    activeRemote,
+    dacpId,
     host: dev.host,
     port: dev.port,
     pk: (dev as { pk?: string }).pk,
@@ -446,6 +458,7 @@ export async function bridgePrepareDevice(
     ap2: isAp2BridgeProtocol(protocol) ? buildAp2BridgePayload(deviceId) : undefined,
   });
   registerBridgeOwner(deviceId, token, groupId ?? null);
+  registerDacpSession(activeRemote, deviceId);
   return r;
 }
 
@@ -549,7 +562,10 @@ export async function bridgeReanchorDevice(deviceId: string): Promise<boolean> {
 
 /** 主进程编排:按 token 拆桥会话(bridgeStop)并清 owner。deviceId 供清 owner,可省。 */
 export async function bridgeStopDevice(token: string, deviceId?: string): Promise<void> {
-  if (deviceId) bridgeOwners.delete(deviceId);
+  if (deviceId) {
+    bridgeOwners.delete(deviceId);
+    unregisterDacpSession(deviceId);
+  }
   if (airplaySupervisor.isRunning()) {
     await airplaySupervisor.rpc("bridgeStop", { token }).catch(() => { /* 子进程没跑 → 无会话 */ });
   }
@@ -616,6 +632,7 @@ export async function bridgeManualDevice(token: string): Promise<void> {
 
 /** 停止一个会话:fork 走 RPC(子进程内 TEARDOWN + kill ffmpeg);in-proc 就地停。 */
 async function stopSession(deviceId: string): Promise<void> {
+  unregisterDacpSession(deviceId);
   if (isAirPlayForkMode()) {
     try {
       await airplaySupervisor.rpc("stopSession", { deviceId });
@@ -817,7 +834,15 @@ async function startSession(opts: AirPlayCastOptions, seekSec?: number): Promise
   //   在 live FLAC 流上用 -ss(帧中间起读 ⇒ invalid sync code、无声;见 withPlaybackOffset)。
   const feedUrl = toLoopbackAirPlayStreamUrl(withPlaybackOffset(streamUrl, seekSec));
 
-  const player = new RaopPlayer({ host: dev.host, port: dev.port, pk: dev.pk, et: dev.et });
+  const player = new RaopPlayer({
+    host: dev.host,
+    port: dev.port,
+    pk: dev.pk,
+    et: dev.et,
+    deviceId: opts.deviceId,
+    activeRemote: activeRemoteForDevice(opts.deviceId),
+    dacpId: getDacpId(),
+  });
   let session: RaopSession;
   const tConn = Date.now();
   try {
@@ -884,6 +909,7 @@ async function startSession(opts: AirPlayCastOptions, seekSec?: number): Promise
     ended: false,
   };
   sessions.set(opts.deviceId, active);
+  registerDacpSession(activeRemoteForDevice(opts.deviceId), opts.deviceId);
   lastCast.set(opts.deviceId, {
     songId: opts.songId,
     title: opts.title,
@@ -1714,7 +1740,10 @@ async function castViaChild(opts: AirPlayCastOptions): Promise<void> {
     durationSec: opts.durationSec,
     coverArtUrl,
     wantsMetadata: wants,
+    activeRemote: activeRemoteForDevice(opts.deviceId),
+    dacpId: getDacpId(),
   });
+  registerDacpSession(activeRemoteForDevice(opts.deviceId), opts.deviceId);
   lastCast.set(opts.deviceId, {
     songId: opts.songId,
     title: opts.title,

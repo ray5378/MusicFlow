@@ -173,7 +173,10 @@ describe("cast:起播与偏移口径", () => {
     expect(rt.has("d1")).toBe(true);
     expect(rt.activeIds()).toEqual(["d1"]);
     const p = h.players.at(-1)!;
-    expect(p.opts).toEqual({ host: "192.168.1.10", port: 5000, pk: undefined, et: undefined });
+    expect(p.opts).toEqual({
+      host: "192.168.1.10", port: 5000, pk: undefined, et: undefined,
+      deviceId: "d1", activeRemote: undefined, dacpId: undefined,
+    });
     expect(p.calls).toContain("connect");
     expect(p.calls).toContain("setStartPosition:12.5");
     expect(p.calls).toContain("stream");
