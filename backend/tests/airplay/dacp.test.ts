@@ -18,13 +18,13 @@ const H = vi.hoisted(() => {
     next: vi.fn(async () => undefined),
     prev: vi.fn(async () => undefined),
   };
-  return { qc, groupVolume: 50, statusVolume: 40, adopt: vi.fn(async () => "applied") };
+  return { qc, groupVolume: 50, statusVolume: 40, adopt: vi.fn(async () => "applied"), removeDevice: vi.fn() };
 });
 
 vi.mock("../../src/services/player/index.js", () => ({ getQueueController: () => H.qc }));
 vi.mock("../../src/services/dlna/control.js", () => ({ getEffectiveBaseUrl: () => "http://base" }));
 vi.mock("../../src/services/group/index.js", () => ({
-  getGroupManager: () => ({ getVolume: () => H.groupVolume }),
+  getGroupManager: () => ({ getVolume: () => H.groupVolume, removeDeviceFromAllGroups: H.removeDevice }),
 }));
 vi.mock("../../src/services/airplay/control.js", () => ({
   getAirPlayStatus: () => ({ volume: H.statusVolume }),
@@ -122,5 +122,29 @@ describe("DACP 命令路由", () => {
     expect((await post("dmcp.device-volume", "42")).status).toBe(400);
     expect((await post("dmcp.device-volume?volume=-20", "42")).status).toBe(200);
     expect(H.adopt).toHaveBeenLastCalledWith("dacp-dev", -20);
+  });
+
+  it("★ P2 G-09:prevent-playback=1 单机在播 ⇒ stop(不抢回)", async () => {
+    registerDacpSession("42", "dacp-dev");
+    expect((await post("device-prevent-playback=1", "42")).status).toBe(200);
+    expect(H.qc.transport).toHaveBeenCalledWith("dacp-dev", "stop");
+  });
+
+  it("★ P2 G-09:prevent-playback=1 组内 ⇒ 只摘该设备,不整组停", async () => {
+    H.qc.activeGroupOfDevice.mockReturnValue("group-1");
+    registerDacpSession("42", "dacp-dev");
+    expect((await post("dmcp.device-prevent-playback=1", "42")).status).toBe(200);
+    expect(H.removeDevice).toHaveBeenCalledWith("dacp-dev");
+    expect(H.qc.transport).not.toHaveBeenCalled();
+  });
+
+  it("★ P2 G-09:未建流忽略;=0 复位无动作", async () => {
+    H.qc.getPlayerState.mockResolvedValue({ playbackState: PlaybackState.IDLE });
+    registerDacpSession("42", "dacp-dev");
+    expect((await post("device-prevent-playback=1", "42")).status).toBe(200);
+    expect(H.qc.transport).not.toHaveBeenCalled();
+    expect(H.removeDevice).not.toHaveBeenCalled();
+    expect((await post("device-prevent-playback=0", "42")).status).toBe(200);
+    expect(H.qc.transport).not.toHaveBeenCalled();
   });
 });

@@ -140,6 +140,14 @@ async function dispatch(deviceId: string, command: string, delta: number): Promi
 /** Hono 子应用:挂到 `/ctrl-int/1`。DACP 遥控不能带鉴权头,路由必须免鉴权。 */
 export const dacpRoutes = new Hono();
 
+/** `device-prevent-playback=1|0`(兼容 `dmcp.` 前缀)。1 = 设备被其他发送者切源,
+ *  sender 应让出;0 = 复位(本仓无延迟 pause,直接忽略)。 */
+export function parsePreventPlayback(command: string): 0 | 1 | null {
+  const m = /^(?:dmcp\.)?device-prevent-playback=([01])$/.exec(String(command ?? ""));
+  if (!m) return null;
+  return m[1] === "1" ? 1 : 0;
+}
+
 dacpRoutes.all("/:command", async (c) => {
   const command = c.req.param("command") || "";
   const activeRemote = c.req.header("Active-Remote") || c.req.header("active-remote") || undefined;
@@ -176,6 +184,44 @@ dacpRoutes.all("/:command", async (c) => {
       return c.body(null, 500);
     }
   }
+  // [P2 G-09/C10] 设备切源:prevent-playback=1 ⇒ 让出接收端(不抢回)。
+  //   - 组内设备:从所有组摘除,组内其他成员继续;
+  //   - 单机在播:停播(MA「停所有 endpoint」);
+  //   - 未建流:忽略(MA 处理 Denon 建链瞬态的方式)。
+  const prevent = parsePreventPlayback(command);
+  if (prevent !== null) {
+    if (prevent === 0) {
+      log.debug(`DACP prevent-playback=0 device=${deviceId}`);
+      return c.body(null, 200);
+    }
+    try {
+      const { getQueueController } = await import("../player/index.js");
+      const qc = getQueueController();
+      const groupId = qc.activeGroupOfDevice(deviceId);
+      if (groupId) {
+        const { getGroupManager } = await import("../group/index.js");
+        getGroupManager().removeDeviceFromAllGroups(deviceId);
+        log.info(`DACP prevent-playback=1 → ungroup device=${deviceId} group=${groupId}`);
+      } else {
+        let streaming = false;
+        try {
+          const st = await qc.getPlayerState(deviceId);
+          streaming = st?.playbackState !== PlaybackState.IDLE;
+        } catch { /* 查询失败按未建流处理 */ }
+        if (streaming) {
+          await qc.transport(deviceId, "stop");
+          log.info(`DACP prevent-playback=1 → stop device=${deviceId}`);
+        } else {
+          log.info(`DACP prevent-playback=1 ignored (no active stream) device=${deviceId}`);
+        }
+      }
+      return c.body(null, 200);
+    } catch (e: any) {
+      log.warn(`DACP prevent-playback 失败 device=${deviceId}: ${e?.message || e}`);
+      return c.body(null, 500);
+    }
+  }
+
   try {
     const ok = await dispatch(deviceId, command, Number.isFinite(deltaRaw) ? deltaRaw : NaN);
     if (!ok) {
