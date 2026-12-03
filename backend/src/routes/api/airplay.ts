@@ -39,7 +39,6 @@ import {
   type AirPlayPairErrorCode,
 } from "../../services/airplay/control.js";
 // [C-14/O-03] 按设备 AP2 抖动缓冲深度：设备配置写 airplay_device_state(与音量同表)。
-import { getAirPlayDevice } from "../../services/airplay/discovery.js";
 import {
   getAirPlayVolumeState,
   saveAirPlayVolumeState,
@@ -136,7 +135,7 @@ app.put("/v1/airplay/devices/:deviceId/ap2-latency", permMiddleware(PERM.RENDERE
   if (!valid) {
     return c.json(apiError(BusinessErrorCode.INVALID_PARAM, "AP2 缓冲深度必须是 0（自动）或 250–3000ms"), 400);
   }
-  const dev = getAirPlayDevice(deviceId);
+  const dev = listAirPlayDevices().find((d: any) => d.id === deviceId);
   if (!dev) return c.json(apiError(BusinessErrorCode.NOT_FOUND, "errors.renderer.deviceNotFound"), 404);
   const latencyMs = Math.round(raw);
   saveAirPlayVolumeState(deviceId, { ap2LatencyMs: latencyMs });

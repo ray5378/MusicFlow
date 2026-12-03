@@ -205,6 +205,17 @@ export const airplayRendererPlugin: RendererPlugin = {
             componentProps: { deviceId: d.id, name: d.displayName },
           });
         }
+        // [C-14/O-03] AP2 抖动缓冲深度(按设备):0=自动(env/缺省),250–3000ms。
+        // 只对 AP2 capable 显示(纯 AP1 设备没有 SETUP latencyMin 语义)。
+        if (ctx.perms.manage && d.ap2Capable) {
+          actions.push({
+            key: "latency",
+            labelKey: "groups.airplayBuffer",
+            icon: "SlidersHorizontal",
+            component: "airplay-latency",
+            componentProps: { deviceId: d.id, name: d.displayName, latencyMs: d.ap2LatencyMs ?? 0 },
+          });
+        }
         // 与旧页一致:改名是**每用户显示名**(renderer.use 即可),不写全局设备 alias。
         if (ctx.perms.use) {
           actions.push({

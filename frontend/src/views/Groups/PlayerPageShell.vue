@@ -194,6 +194,13 @@
 
     <AudioOutputDialog v-model="outputState.visible" :peer-ids="outputState.peerIds" :title="outputState.title" />
     <PairingDialog v-model="pairingState.visible" :component-props="pairingState.props" @closed="refreshAllRows" />
+    <AirPlayLatencyDialog
+      v-model="latencyState.visible"
+      :device-id="latencyState.deviceId"
+      :name="latencyState.name"
+      :latency-ms="latencyState.latencyMs"
+      @saved="refreshAllRows"
+    />
     <DeviceVolumeDialog
       v-model="volumeState.visible"
       :client-id="volumeState.clientId"
@@ -290,6 +297,7 @@ import {
   PairingDialog,
   DeviceVolumeDialog,
   EsphomeKeyDialog,
+  AirPlayLatencyDialog,
 } from "@/components/playerPageDialogs";
 import {
   mergeLayout,
@@ -331,7 +339,7 @@ interface PlayerPageActionSchema {
   variant?: "default" | "primary" | "danger";
   confirmKey?: string;
   dialog?: { titleKey: string; fields: PlayerPageFieldSchema[] };
-  component?: "audio-output" | "pairing" | "device-volume" | "esphome-key";
+  component?: "audio-output" | "pairing" | "device-volume" | "esphome-key" | "airplay-latency";
   componentProps?: Record<string, unknown>;
   clientAction?: "switch-peer" | "rename-peer" | "copy-text";
   disabled?: boolean;
@@ -429,6 +437,12 @@ const outputState = reactive<{ visible: boolean; peerIds: string[]; title: strin
 const pairingState = reactive<{ visible: boolean; props: Record<string, unknown> }>({
   visible: false,
   props: {},
+});
+const latencyState = reactive<{ visible: boolean; deviceId: string; name: string; latencyMs: number }>({
+  visible: false,
+  deviceId: "",
+  name: "",
+  latencyMs: 0,
 });
 const volumeState = reactive<{ visible: boolean; clientId: string; name: string }>({
   visible: false,
@@ -867,6 +881,13 @@ function openComponentDialog(action: PlayerPageActionSchema, row: PlayerPageRow 
   if (action.component === "pairing") {
     pairingState.props = { ...cp };
     pairingState.visible = true;
+    return;
+  }
+  if (action.component === "airplay-latency") {
+    latencyState.deviceId = typeof cp.deviceId === "string" ? cp.deviceId : "";
+    latencyState.name = typeof cp.name === "string" ? cp.name : (row?.title ?? "");
+    latencyState.latencyMs = typeof cp.latencyMs === "number" ? cp.latencyMs : 0;
+    latencyState.visible = true;
     return;
   }
   if (action.component === "device-volume") {

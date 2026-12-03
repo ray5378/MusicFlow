@@ -9,8 +9,12 @@ import { db, initDatabase, encryptPassword } from "../../src/db/index.js";
 import { users } from "../../src/db/schema.js";
 import { authMiddleware } from "../../src/middleware/auth.js";
 
-const { airplayState, controlMock, discoveryMock } = vi.hoisted(() => ({
+const { airplayState, controlMock, discoveryMock, deviceStateMock } = vi.hoisted(() => ({
   airplayState: { enabled: true },
+  deviceStateMock: {
+    getAirPlayVolumeState: vi.fn(() => ({ volume: 80, muted: false, ap2LatencyMs: 0 })),
+    saveAirPlayVolumeState: vi.fn(),
+  },
   controlMock: {
     isAirPlayEnabled: vi.fn(() => airplayState.enabled),
     listAirPlayDevices: vi.fn(() => [
@@ -37,6 +41,11 @@ vi.mock("../../src/services/airplay/control.js", async (importOriginal) => {
 vi.mock("../../src/services/airplay/discovery.js", async (importOriginal) => {
   const actual = await importOriginal<any>();
   return { ...actual, ...discoveryMock };
+});
+// [C-14/O-03] 按设备 buffer_depth 走真实路由 + 假状态层(不碰 DB)。
+vi.mock("../../src/services/airplay/deviceState.js", async (importOriginal) => {
+  const actual = await importOriginal<any>();
+  return { ...actual, ...deviceStateMock };
 });
 
 import { registerAirplay } from "../../src/routes/api/airplay.js";
@@ -79,6 +88,7 @@ beforeEach(() => {
   airplayState.enabled = true;
   controlMock.setAirPlayAlias.mockClear();
   discoveryMock.rescanAirPlayDevices.mockClear();
+  deviceStateMock.saveAirPlayVolumeState.mockClear();
 });
 
 describe("airplay 域:总开关", () => {
@@ -116,6 +126,28 @@ describe("airplay 域:设备列表与重扫", () => {
     const r = await call("alice", "GET", "/v1/airplay/active");
     expect(r.status).toBe(200);
     expect(Array.isArray(r.body.active)).toBe(true);
+  });
+});
+
+describe("airplay 域:AP2 缓冲深度（C-14/O-03）", () => {
+  it("非法值 400 / 设备不存在 404 / 成功写库并回读", async () => {
+    const bad = await call("alice", "PUT", "/v1/airplay/devices/ap1/ap2-latency", { latencyMs: 100 });
+    expect(bad.status).toBe(400);
+    const missing = await call("alice", "PUT", "/v1/airplay/devices/nope/ap2-latency", { latencyMs: 600 });
+    expect(missing.status).toBe(404);
+    deviceStateMock.getAirPlayVolumeState.mockReturnValueOnce({ volume: 80, muted: false, ap2LatencyMs: 600 });
+    const ok = await call("alice", "PUT", "/v1/airplay/devices/ap1/ap2-latency", { latencyMs: 600 });
+    expect(ok.status).toBe(200);
+    expect(deviceStateMock.saveAirPlayVolumeState).toHaveBeenCalledWith("ap1", { ap2LatencyMs: 600 });
+    expect(ok.body.device).toMatchObject({ id: "ap1", ap2LatencyMs: 600 });
+  });
+
+  it("0 = 自动；普通用户无 renderer.manage ⇒ 403", async () => {
+    const zero = await call("alice", "PUT", "/v1/airplay/devices/ap1/ap2-latency", { latencyMs: 0 });
+    expect(zero.status).toBe(200);
+    expect(deviceStateMock.saveAirPlayVolumeState).toHaveBeenCalledWith("ap1", { ap2LatencyMs: 0 });
+    const denied = await call("bob", "PUT", "/v1/airplay/devices/ap1/ap2-latency", { latencyMs: 600 });
+    expect(denied.status).toBe(403);
   });
 });
 
