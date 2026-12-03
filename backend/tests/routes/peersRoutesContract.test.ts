@@ -974,11 +974,14 @@ describe("静音 mute", () => {
     expect(b).toEqual({ success: true, applied: 1, total: 2 });
   });
 
-  it("组静音:成员按 kind 分流(dlna 走 RenderingControl,sendspin 走双置位)", async () => {
-    gm.get.mockReturnValueOnce({ memberIds: ["dlna:d1", "sendspin:s1"] });
+  it("组静音:成员按 kind 分流(dlna/sendspin/airplay 各走自己通道)", async () => {
+    gm.get.mockReturnValueOnce({ memberIds: ["dlna:d1", "sendspin:s1", "airplay:ap1"] });
     await post("/v1/peers/group:g1/mute", { muted: true });
     expect(fns.setDeviceMute).toHaveBeenCalledWith("d1", true);
     expect(fns.setSendspinMemberMuted).toHaveBeenCalledWith("s1", true);
+    // [P2 B09] AirPlay/桥成员不能落进 DLNA RenderingControl
+    expect(fns.setAirPlayMuted).toHaveBeenCalledWith("ap1", true);
+    expect(fns.setDeviceMute).not.toHaveBeenCalledWith("ap1", true);
   });
 
   it("上游抛错 → 500", async () => {

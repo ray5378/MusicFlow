@@ -1362,6 +1362,9 @@ app.post("/v1/peers/:peerId/mute", async (c) => {
     const results = await Promise.allSettled(members.map(m => {
       const s = splitMemberId(m);
       if (s?.kind === "sendspin") return setSendspinMemberMuted(s.id, muted);
+      // [P2 B09] AirPlay 成员必须走 AirPlay 静音通道(fork 下会转成 setVolumeDb RPC,
+      // 桥会话也在这条链上)；旧实现落进 DLNA RenderingControl,桥设备永远不会静音。
+      if (s?.kind === "airplay") return setAirPlayMuted(s.id, muted);
       return setDeviceMute(s?.id ?? m, muted);
     }));
     const ok = results.filter(r => r.status === "fulfilled").length;
