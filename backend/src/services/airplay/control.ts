@@ -1124,6 +1124,9 @@ const AP2_CONTROLLER_ID_RE = /^[0-9A-F]{16}$/;
 
 /** PIN 位数:设备屏幕上显示的 4 位码。 */
 export const AP2_PAIR_PIN_LENGTH = 4;
+/** HAP PIN 配对固定走 AirPlay 服务端口 7000。
+ *  RAOP 设备的 `dev.port` 常是 5000，拿它做 pair-pin-start 会超时。 */
+const AP2_PAIR_PORT = 7000;
 
 /** 严格 4 位数字(PIN 只认这个形态,不做宽松解析)。 */
 const AP2_PIN_RE = new RegExp(`^\\d{${AP2_PAIR_PIN_LENGTH}}$`);
@@ -1338,7 +1341,8 @@ function pairMessageOf(code: AirPlayPairErrorCode): string {
  * 走 PIN 配对窗把一台 AP2 设备配上(`/pair-pin-start` → pair-setup M1-M6)。
  *
  * 流程与契约:
- *   1. 前置:设备存在、`supportsAp2=true`、host/port 已发现;PIN 必须是 4 位数字;
+ *   1. 前置:设备存在、`supportsAp2=true`、host 已发现;PIN 必须是 4 位数字;
+ *      配对连接固定走 `AP2_PAIR_PORT`(7000)，不跟随 RAOP 的 5000 端口;
  *   2. 调 `pairNewDevice`(6b 会话编排),seed 回调里登记「本次新生成了 controller seed」;
  *   3. 成功返回后立刻经 `recordPairSetupSuccess` 走**唯一写入口**落库
  *      (写库失败 ⇒ `ap2-persist`,**绝不**向调用方宣称成功);
@@ -1370,7 +1374,7 @@ export async function pairAirPlayDevice(deviceId: string, pin: string): Promise<
   try {
     creds = await pairNewDevice({
       host: dev.host,
-      port: dev.port,
+      port: AP2_PAIR_PORT,
       controllerId: getAirPlayControllerId(),
       pin: pinText,
       timeoutMs: AP2_PAIR_TIMEOUT_MS,

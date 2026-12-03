@@ -158,6 +158,13 @@ describe("pairAirPlayDevice:PIN 配对", () => {
     expect(Object.keys(S.saveHapCredentials.mock.calls[0][1])).not.toContain("pin");
   });
 
+  it("RAOP 端口 5000 的合并设备:PIN 配对仍走 7000", async () => {
+    S.setDevices({ "hp-1": ap2Device("hp-1", { port: 5000 }) });
+    const r = await pairAirPlayDevice("hp-1", "1234");
+    expect(r).toEqual({ ok: true });
+    expect(S.pairNewDevice.mock.calls[0][0]).toMatchObject({ host: "192.168.1.50", port: 7000, pin: "1234" });
+  });
+
   it("PIN 错误:code=ap2-pin,且失败不写任何凭据(契约:失败不写)", async () => {
     S.setDevices({ "hp-1": ap2Device() });
     const err: any = new Error("pair-setup M4: server proof 校验失败（PIN 错误或对端损坏）");
