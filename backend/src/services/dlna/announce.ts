@@ -101,6 +101,30 @@ export async function announceOnPeer(opts: AnnounceOptions): Promise<{ targets: 
     }
   }
 
+  // [P2 E09] 组级公告:组在播且成员**全部**是桥占用的 RAOP AirPlay 时,与 F04 单设备
+  // 同语义走桥 duck 混音 —— 不 deactivate 队列、不重建会话,组时间线不中断。
+  // 混合组(含 DLNA/sendspin/非桥成员)仍走下面的经典逐设备替换路径。
+  if (peerId.startsWith("group:")) {
+    const group = getGroupManager().get(peerId.slice(6));
+    const ids = group?.memberIds ?? [];
+    const airplayIds = ids.filter(m => m.startsWith("airplay:")).map(m => m.slice(8));
+    const allAirplayBridges = ids.length > 0
+      && airplayIds.length === ids.length
+      && airplayIds.every(d => isBridgeOwned(d) && selectAirPlayBridgeProtocol(d) === "raop");
+    const snap0 = allAirplayBridges ? getQueueController().snapshot(peerId) : null;
+    if (allAirplayBridges && snap0?.isActive && snap0.currentIndex >= 0) {
+      if (running.has(peerId)) throw new Error("该播放器正在播报中");
+      running.add(peerId);
+      try {
+        const r = await announceGroupBridge(airplayIds, opts);
+        if (!r) throw new Error("组播报失败:成员桥会话不可用");
+        return r;
+      } finally {
+        running.delete(peerId);
+      }
+    }
+  }
+
   const targets = resolveTargets(peerId);
   if (targets.length === 0) throw new Error("该播放器不支持播报");
   if (running.has(peerId)) throw new Error("该播放器正在播报中");
@@ -266,6 +290,37 @@ async function announceAirPlayBridge(opts: AnnounceOptions): Promise<{ targets: 
   await new Promise((res) => setTimeout(res, budget));
   if (budget < totalMs) await bridgeAnnounceStopDevice(deviceId); // 超时截断
   return { targets: 1 };
+}
+
+/** [P2 E09] 组级桥公告:成员共用一份解码 PCM,并发下发到各自桥会话。
+ *  与单设备 F04 同语义(不 flush/不重锚);首个可听时刻各自 now+1500ms,
+ *  同一 host 单调钟下各子进程起点相差仅 RPC 派发延迟,足够 TTS 同播。
+ *  @returns null = 全部成员都没有可混音的桥会话(调用方明确报错)。 */
+async function announceGroupBridge(
+  deviceIds: string[],
+  opts: AnnounceOptions,
+): Promise<{ targets: number } | null> {
+  const pcm = await decodeAnnouncePcm(opts.url);
+  const settled = await Promise.all(
+    deviceIds.map(async (deviceId) => {
+      try {
+        return { deviceId, r: await bridgeAnnounceDevice(deviceId, pcm, ANNOUNCE_DUCK_DB) };
+      } catch (e: any) {
+        log.warn(`[announce] ${deviceId} 桥公告混音失败:${e?.message || e}`);
+        return { deviceId, r: { scheduled: false, durationMs: 0 } };
+      }
+    }),
+  );
+  const scheduled = settled.filter(x => x.r.scheduled);
+  if (scheduled.length === 0) return null;
+  const durationMs = Math.max(...scheduled.map(x => x.r.durationMs));
+  const totalMs = ANNOUNCE_FIRST_AUDIBLE_MS + durationMs + 500;
+  const budget = Math.max(0, Math.min(totalMs, opts.timeoutMs ?? 300000));
+  await new Promise((res) => setTimeout(res, budget));
+  if (budget < totalMs) {
+    await Promise.allSettled(scheduled.map(x => bridgeAnnounceStopDevice(x.deviceId)));
+  }
+  return { targets: scheduled.length };
 }
 
 /** 轮询 AirPlay 会话状态直到 IDLE(会话终结)或超时。对照 waitUntilStopped。 */

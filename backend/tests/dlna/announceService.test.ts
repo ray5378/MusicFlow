@@ -29,6 +29,13 @@ const f = vi.hoisted(() => ({
   getAirPlayStatus: vi.fn(),
   setAirPlayVolume: vi.fn(),
   castToAirPlayDevice: vi.fn(),
+  isBridgeOwned: vi.fn(),
+  selectAirPlayBridgeProtocol: vi.fn(),
+  bridgeAnnounceDevice: vi.fn(),
+  bridgeAnnounceStopDevice: vi.fn(),
+  // sendspin/encoding(桥公告 PCM 解码)
+  decodeToF32: vi.fn(),
+  f32ToS16: vi.fn(),
   // sendspin
   isForkMode: vi.fn(),
   supervisorIsRunning: vi.fn(),
@@ -59,11 +66,15 @@ vi.mock("../../src/services/airplay/control.js", () => ({
   getAirPlayStatus: f.getAirPlayStatus,
   setAirPlayVolume: f.setAirPlayVolume,
   castToAirPlayDevice: f.castToAirPlayDevice,
-  // P2 F04:测试走经典路径 —— 明确未占用桥/无混音 RPC。
-  isBridgeOwned: () => false,
-  selectAirPlayBridgeProtocol: () => "raop",
-  bridgeAnnounceDevice: async () => ({ scheduled: false, durationMs: 0 }),
-  bridgeAnnounceStopDevice: async () => {},
+  isBridgeOwned: f.isBridgeOwned,
+  selectAirPlayBridgeProtocol: f.selectAirPlayBridgeProtocol,
+  bridgeAnnounceDevice: f.bridgeAnnounceDevice,
+  bridgeAnnounceStopDevice: f.bridgeAnnounceStopDevice,
+}));
+
+vi.mock("../../src/services/sendspin/encoding.js", () => ({
+  decodeToF32: f.decodeToF32,
+  f32ToS16: f.f32ToS16,
 }));
 
 vi.mock("../../src/services/sendspin/mode.js", () => ({
@@ -163,6 +174,15 @@ beforeEach(() => {
     callLog.push(`apVolume:${id}:${v}`);
   });
   f.castToAirPlayDevice.mockImplementation(async () => ({ mediaUri: "u" }));
+
+  // 默认走经典路径(未占用桥/无混音 RPC);组级桥公告用例内再覆盖。
+  f.isBridgeOwned.mockReturnValue(false);
+  f.selectAirPlayBridgeProtocol.mockReturnValue("raop");
+  f.bridgeAnnounceDevice.mockResolvedValue({ scheduled: false, durationMs: 0 });
+  f.bridgeAnnounceStopDevice.mockResolvedValue(undefined);
+  f.decodeToF32.mockResolvedValue(new Float32Array(4));
+  f.f32ToS16.mockReturnValue(new Int16Array(4));
+  vi.stubGlobal("fetch", vi.fn(async () => ({ ok: true, arrayBuffer: async () => new ArrayBuffer(4) })));
 
   f.isForkMode.mockReturnValue(false);
   f.getSendspinServer.mockReturnValue({ kind: "srv" });
@@ -501,5 +521,55 @@ describe("announceOnPeer — Sendspin 通道(双模式)", () => {
     await expect(announceOnPeer({ peerId: "sendspin:sp1", url: URL_TTS })).resolves.toEqual({
       targets: 1,
     });
+  });
+});
+
+// ==================== 组级桥公告(P2 E09) ====================
+
+describe("announceOnPeer — 组级桥公告", () => {
+  it("★ 组在播且成员全为桥占用 RAOP AirPlay ⇒ 桥 duck 混音(不 deactivate/不 cast)", async () => {
+    f.getGroupManager.mockReturnValue({
+      get: vi.fn(() => ({ memberIds: ["airplay:d1", "airplay:d2"] })),
+    });
+    f.isBridgeOwned.mockReturnValue(true);
+    f.bridgeAnnounceDevice.mockResolvedValue({ scheduled: true, durationMs: 1000 });
+
+    const r = await announceOnPeer({ peerId: "group:g1", url: URL_TTS, timeoutMs: 20 });
+
+    expect(r).toEqual({ targets: 2 });
+    expect(f.bridgeAnnounceDevice.mock.calls.map((c: Any[]) => c[0])).toEqual(["d1", "d2"]);
+    // 不打断组时间线:不冻结队列、不起独立 cast。
+    expect(qc.deactivate).not.toHaveBeenCalled();
+    expect(f.castToAirPlayDevice).not.toHaveBeenCalled();
+    expect(f.playUriOnDevice).not.toHaveBeenCalled();
+    // 预算被 timeoutMs 截断 ⇒ 撤销公告窗口。
+    expect(f.bridgeAnnounceStopDevice.mock.calls.map((c: Any[]) => c[0])).toEqual(["d1", "d2"]);
+    expect(isAnnouncing("group:g1")).toBe(false);
+  });
+
+  it("组内含非 AirPlay 成员 ⇒ 维持经典路径(只对 DLNA 成员下发)", async () => {
+    f.getGroupManager.mockReturnValue({
+      get: vi.fn(() => ({ memberIds: ["airplay:d1", "devB"] })),
+    });
+    f.isBridgeOwned.mockReturnValue(true);
+    f.getDevice.mockImplementation((id: string) =>
+      id.startsWith("airplay:") ? undefined : { id });
+
+    const r = await announceOnPeer({ peerId: "group:g1", url: URL_TTS });
+
+    expect(r).toEqual({ targets: 1 });
+    expect(f.bridgeAnnounceDevice).not.toHaveBeenCalled();
+    expect(f.playUriOnDevice.mock.calls.map((c: Any[]) => c[0])).toEqual(["devB"]);
+  });
+
+  it("组内桥会话全部不可用 ⇒ 明确报错(不静默空播报)", async () => {
+    f.getGroupManager.mockReturnValue({ get: vi.fn(() => ({ memberIds: ["airplay:d1"] })) });
+    f.isBridgeOwned.mockReturnValue(true);
+    f.bridgeAnnounceDevice.mockResolvedValue({ scheduled: false, durationMs: 0 });
+
+    await expect(announceOnPeer({ peerId: "group:g1", url: URL_TTS })).rejects.toThrow(
+      "成员桥会话不可用",
+    );
+    expect(isAnnouncing("group:g1")).toBe(false);
   });
 });
