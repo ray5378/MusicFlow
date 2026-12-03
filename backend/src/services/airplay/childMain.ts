@@ -14,6 +14,7 @@ import { AirplaySessionRuntime } from "./sessionRuntime.js";
 import { BridgeSessionManager, setBridgeStatsSink, setPaceBumpSink } from "./bridgeSession.js";
 import { raopOptionsProbe, raopTeardownProbe } from "./raop.js";
 import { cleanupStaleBridgeSockets } from "./bridgeChannel.js";
+import { isReceiverTakeoverError } from "./takeover.js";
 import type {
   AirplayChildToParent,
   AirplaySnapshot,
@@ -36,7 +37,9 @@ export function decorateBridgePrepareError(e: unknown): unknown {
   const stage = typeof (e as { stage?: unknown })?.stage === "string" ? (e as { stage: string }).stage : "";
   if (!stage) return e;
   const msg = (e as Error)?.message ?? String(e);
-  const out = new Error(`ap2-${stage}: ${msg}`);
+  // [P1-07] 被接管(403/470)标记必须跨 IPC 保留(IPC 只传 message)。
+  const takeover = isReceiverTakeoverError(e);
+  const out = new Error(`ap2-${stage}: ${msg}${takeover ? " [receiver-closed]" : ""}`);
   out.name = (e as Error)?.name ?? "BridgePrepareError";
   return out;
 }

@@ -84,6 +84,7 @@ import {
 import { DEFAULT_AIRPLAY_VOLUME } from "./volumeDefault.js";
 import { degreesToDb } from "./decoder.js";
 import { AP2_SEND_ERROR_LIMIT, Ap2StreamSession, type Ap2StreamOptions, type Ap2StreamState } from "./ap2/ap2Stream.js";
+import { isReceiverTakeoverError, markTakeoverError, takeoverReason } from "./takeover.js";
 import { createLogger } from "../../utils/logger.js";
 import { PlayerRing } from "../playerHost/playerRing.js";
 import { playerIsolationEnabled } from "../playerHost/isolationFlag.js";
@@ -573,6 +574,8 @@ export interface AvailabilityInput {
   controlDead?: boolean;
   /** AP2 时钟停滞(NTP 回包 >5s 无更新)⇒ 立即不可用。 */
   clockStalled?: boolean;
+  /** [P1-07] 被其他发送者接管 ⇒ 立即不可用(本流让位,不抢回)。 */
+  yielded?: boolean;
   prev: AvailabilityState;
 }
 export function computeAvailabilityState(
@@ -584,6 +587,7 @@ export function computeAvailabilityState(
     input.noneProbeDead ||
     input.controlDead === true ||
     input.clockStalled === true ||
+    input.yielded === true ||
     input.consecutiveRebuildFailures >= 2 ||
     (s.lastHealthyTickAtMs > 0 && input.nowMs - s.lastHealthyTickAtMs >= 60_000);
   if (unavailableNow) {
@@ -1218,6 +1222,8 @@ export interface Ap2SessionLike {
   /** 设备时钟偏移(ms,正 = 设备领先;null = 尚未测得/无 timing 通道)。
    *  [P1-04] 与 RAOP timing ref 推算的偏移同语义,供跨成员失步检测。 */
   readonly clockOffsetMs?: number | null;
+  /** [P1-07] 运行期收到 403/470 ⇒ 设备已被其他发送者接管。 */
+  readonly takeoverDetected?: boolean;
   /** 等首个时钟回包;假件可省略=立即就绪。 */
   waitClockReady?(timeoutMs: number): Promise<boolean>;
   /** 累计统计(linkLoss 非空 = 链路已断,`ev=link-loss` 已在 AP2 侧记录)。 */
@@ -1656,7 +1662,8 @@ export class BridgeSession {
       session = await player.connect();
     } catch (e) {
       await server.close();
-      throw e;
+      // [P1-07] 403/470 ⇒ 带标记抛出,主进程 prepare 失败时不再做「抢回」重试。
+      throw markTakeoverError(e);
     }
     this.raopSession = session;
     this.player = player;
@@ -1708,7 +1715,8 @@ export class BridgeSession {
     } catch (e) {
       await server.close();
       void session.close().catch(() => { /* 建链失败清理失败不掩盖原错误 */ });
-      throw e;
+      // [P1-07] 403/470 ⇒ 带标记抛出,主进程 prepare 失败时不再做「抢回」重试。
+      throw markTakeoverError(e);
     }
     this.ap2Session = session;
     this.connected = true;
@@ -2745,6 +2753,23 @@ export class BridgeSession {
    *  不触发:那些场景会话仍健康)。 */
   /** 连续重建失败次数(2026-12-02 通知判据:≥2 次 ⇒ 设备不可用)。 */
   private consecutiveRebuildFailures = 0;
+  /** [P1-07] 已被其他发送者接管(403/470/receiver_closed):停止一切重连尝试,
+   *  不再抢回设备;主进程看门狗据 snapshot.yielded 摘桥(MA _yield_to_other_sender)。 */
+  private yielded = false;
+  private yieldReason: string | null = null;
+  /** 接管 ⇒ 本流让位:停喂、停重连、告警(不伪造设备播放确认)。 */
+  private markYielded(err: unknown): void {
+    if (this.yielded) return;
+    this.yielded = true;
+    this.yieldReason = takeoverReason(err);
+    this.streamAborted = true; // 停止推流:绝不在被接管的会话上继续假装在播
+    log.warn(`[airplay-bridge] ${JSON.stringify({
+      ev: "yield",
+      dev: this.deviceId,
+      reason: this.yieldReason,
+      action: "stop-reconnect(MA receiver_closed)",
+    })}`);
+  }
   /** 可用性状态机(2026-12-02,供主进程 webhook 通知):
    *  不可用 = 连续 2 次重建失败 / 数据面持续 ≥60s 无健康发送 / none 设备 OPTIONS 探活判死;
    *  恢复 = 恢复健康后连续 60s 正常。仅在「在播路由内」的桥会话上运行。 */
@@ -2754,6 +2779,11 @@ export class BridgeSession {
   private recoveredAtMs = 0;
   private scheduleRaopReconnect(reason: string): void {
     if (this.closed || this.raopReconnectTimer) return;
+    // [P1-07] 被接管 ⇒ 不再重连抢回(设备已归属另一发送者)。
+    if (this.yielded) {
+      log.warn(`[airplay-bridge] yield: 跳过重连(${reason}) device=${this.deviceId} reason=${this.yieldReason ?? ""}`);
+      return;
+    }
     // 2026-12-02 用户确认:移除「重连用尽/30s 恢复窗 ⇒ 永久 give-up」。
     // 失败后慢速无限重试:30s 起步,退避封顶 60s —— 设备断电重启/网络恢复后必须能自愈。
     this.raopReconnectAttempt++;
@@ -2768,7 +2798,7 @@ export class BridgeSession {
   }
 
   private async reconnectRaop(): Promise<void> {
-    if (this.closed || !this.connected) return;
+    if (this.closed || !this.connected || this.yielded) return;
     // v4.9.7 互斥门:connect() 的 await 窗口内绝不允许 maybeBeginStream 在 oldPlayer
     // 上起流 —— 否则 connect 完成后 oldPlayer.forceClose() 会把刚起 0.3~0.6s 的新流
     // 当场掐死(240 实证 05:33:00.388 anchor → .705 reconnected → .708
@@ -2827,6 +2857,11 @@ export class BridgeSession {
         try { if (this.player === player) oldPlayer?.forceClose(); } catch { /* ignore */ }
       } catch (e) {
         try { player.forceClose(); } catch { /* ignore */ }
+        if (isReceiverTakeoverError(e)) {
+          // [P1-07] 403/470/receiver_closed:设备已被其他发送者接管 ⇒ 让位,不抢回。
+          this.markYielded(e);
+          return; // 不 scheduleRaopReconnect;主进程看门狗据 yielded 摘桥
+        }
         this.consecutiveRebuildFailures += 1;
         log.warn(`[airplay-bridge] raop reconnect failed: device=${this.deviceId} (连续 ${this.consecutiveRebuildFailures} 次) err=${(e as Error)?.message || e}`);
         this.scheduleRaopReconnect("reconnect failed");
@@ -3222,6 +3257,10 @@ export class BridgeSession {
       // AP2 会话没有 player/aligner,判据改为 open + 未暂停;控制面/时钟信号直接入判。
       const availNowMs = Date.now();
       const ap2 = this.ap2Session;
+      // [P1-07] AP2 运行期被接管(SET_PARAMETER/open 收到 403/470)⇒ 让位,不重连。
+      if (ap2?.takeoverDetected === true && !this.yielded) {
+        this.markYielded(new Error(`receiver-closed: AP2 ${ap2.stats?.lastError ?? "rtsp 403/470"}`));
+      }
       const availEligible =
         ap2 !== null
           ? ap2.currentState === "open" && !this.pausedState
@@ -3244,6 +3283,7 @@ export class BridgeSession {
         noneProbeDead,
         controlDead: ap2?.controlDead === true,
         clockStalled: ap2?.clockStalled === true,
+        yielded: this.yielded,
         prev: {
           lastHealthyTickAtMs: this.lastHealthyTickAtMs,
           unavailableSinceMs: this.unavailableSinceMs,
@@ -3867,6 +3907,9 @@ export class BridgeSession {
     consecutiveRebuildFailures: number;
     /** [P1-04] 相对起播基线的设备时钟漂移(µs,正 = 更晚出声;null = 不可测)。 */
     memberSkewUs: number | null;
+    /** [P1-07] 已被其他发送者接管(403/470/receiver_closed):本流让位、不再重连。 */
+    yielded: boolean;
+    yieldReason: string | null;
   } {
     return {
       deviceId: this.deviceId,
@@ -3895,6 +3938,8 @@ export class BridgeSession {
       healthyForMs: this.healthySinceMs > 0 ? Date.now() - this.healthySinceMs : 0,
       consecutiveRebuildFailures: this.consecutiveRebuildFailures,
       memberSkewUs: this.memberSkewUs(),
+      yielded: this.yielded,
+      yieldReason: this.yieldReason,
     };
   }
 }

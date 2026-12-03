@@ -35,6 +35,7 @@ import { AP2_TRACE_LOOP_SAMPLES, AP2_TRACE_ON, Ap2OpenTrace, nowUs } from "./ap2
 import { AP2_RATES } from "../rates.js";
 import { PolyphaseResampler, pcmS16ToFloat, floatToPcmS16 } from "../resampler.js";
 import { createLogger } from "../../../utils/logger.js";
+import { isReceiverTakeoverError } from "../takeover.js";
 
 export const AP2_REALTIME_STREAM_TYPE = 96;
 export const AP2_ALAC_CODEC = 2;
@@ -166,6 +167,11 @@ export class Ap2StreamSession {
   /** 连续发送失败计数（成功发送清零）；达 AP2_SEND_ERROR_LIMIT 判定出口不可达。 */
   private consecutiveSendErrors = 0;
   private lastError: string | null = null;
+  /** [P1-07] 运行期收到 403/470(接收端已归属其他控制端)⇒ 桥会话让位,不重连。 */
+  private takeoverSeen = false;
+  get takeoverDetected(): boolean {
+    return this.takeoverSeen;
+  }
   /** 链路失败原因（ev:"link-loss" 的 reason；空 = 未发生）。 */
   private linkLossReason: string | null = null;
   /** 首包延迟分解埋点（MUSICFLOW_AP2_TRACE=1 才有实例；否则恒为 null ⇒ 打点分支零开销）。 */
@@ -386,6 +392,7 @@ export class Ap2StreamSession {
     } catch (e) {
       this.state = "error";
       this.lastError = (e as Error).message;
+      if (isReceiverTakeoverError(e)) this.takeoverSeen = true;
       this.cleanup();
       throw e;
     }
@@ -521,6 +528,8 @@ export class Ap2StreamSession {
       timeoutMs: 5000,
     }).catch((e: Error) => {
       this.lastError = e.message;
+      // [P1-07] 运行期 403/470 ⇒ 设备已归属其他控制端,标记让位(不拆会话,由桥侧收尾)。
+      if (isReceiverTakeoverError(e)) this.takeoverSeen = true;
       log.warn(`[airplay-ap2] volume SET_PARAMETER failed: dev=${this.opts.controllerId} db=${value.toFixed(2)} err=${e.message}`);
     });
   }

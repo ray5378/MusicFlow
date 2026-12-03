@@ -150,6 +150,19 @@ export function rtspTimeoutFor(method: string, remainingHandshakeMs: number | nu
   return Math.max(RTSP_STEP_MIN_MS, Math.min(RTSP_TIMEOUT_MS, remainingHandshakeMs));
 }
 
+/** [P1-07] 带 RTSP 状态码的错误:消息文本与旧版逐字节一致(既有日志/断言不受影响),
+ *  新增 `status`/`method` 供「被接管(403/470)⇒ yield」识别。 */
+export class RaopRtspError extends Error {
+  constructor(
+    message: string,
+    public readonly status: number,
+    public readonly method: string,
+  ) {
+    super(message);
+    this.name = "RaopRtspError";
+  }
+}
+
 /** 推流节拍健康度(可观测指标,由 `RaopPlayer.realtimeStats` 暴露)。 */
 export interface RaopRealtimeStats {
   /** 已发出的 RTP 音频包数。 */
@@ -997,7 +1010,7 @@ export class RaopPlayer {
         finish();
         function finish() {
           if (status >= 200 && status < 300) ok({ status, headers: headersOut, body: headBody.slice(0, clen) });
-          else bad(new Error(`RTSP ${method} failed: ${firstLine}${headBody ? " — " + headBody.slice(0, 120) : ""}`));
+          else bad(new RaopRtspError(`RTSP ${method} failed: ${firstLine}${headBody ? " — " + headBody.slice(0, 120) : ""}`, status, method));
         }
       };
       sock.on("data", onData);

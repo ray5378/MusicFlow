@@ -14,6 +14,7 @@ import { createAirPlayPlayerForDevice } from "../airplay/protocolPlayer.js";
 import { getAirPlayStatus, isAirPlayDeviceDisabled, isAirplayBridgeEnabled, isBridgeOwned, hasActiveSession, bridgePrepareDevice, bridgeStopDevice, bridgeManualDevice, selectAirPlayBridgeProtocol } from "../airplay/control.js";
 import { bridgeSocketPath } from "../airplay/bridgeChannel.js";
 import { shouldEvictDeadBridgeMember } from "../airplay/bridgeSource.js";
+import { isReceiverTakeoverError } from "../airplay/takeover.js";
 import { raopProbeDevice, retryBridgePrepareWithProbe, isBridgeHandshakeDeviceError } from "../airplay/raopProbe.js";
 import { getAirPlayDevice, rescanAirPlayDevices } from "../airplay/discovery.js";
 import { airplayLinkAvailability } from "../airplay/bridgeHealth.js";
@@ -357,7 +358,7 @@ export async function checkBridgeDegradedOnce(): Promise<number> {
     try {
       const { airplaySupervisor } = await import("../airplay/supervisor.js");
       if (airplaySupervisor.isRunning()) {
-        type Row = { deviceId: string; token: string; degraded?: boolean; linkLoss?: string | null };
+        type Row = { deviceId: string; token: string; degraded?: boolean; linkLoss?: string | null; yielded?: boolean; yieldReason?: string | null };
         let rows: Row[] = [];
         try {
           rows = await airplaySupervisor.rpc<Row[]>("bridgeStatus");
@@ -365,6 +366,11 @@ export async function checkBridgeDegradedOnce(): Promise<number> {
           rows = []; // 子进程重启中:下一轮再看
         }
         for (const r of rows) {
+          // [P1-07] 子进程已判定「被接管」⇒ 让位:摘桥 + 标记本曲不可用,不等 degraded。
+          if (r?.yielded) {
+            if (await degradeBridgeMember(r.deviceId, r.token, `receiver-taken-over:${r.yieldReason ?? ""}`)) n++;
+            continue;
+          }
           if (!r?.degraded) continue;
           if (await degradeBridgeMember(r.deviceId, r.token, r.linkLoss ?? "ap2-link-loss")) n++;
         }
@@ -758,6 +764,15 @@ export function createGroupProtocolPlayer(groupId: string): ProtocolPlayer {
           // 同时登记一次源就绪后的重确认。丢掉 spec 会让本曲整段没有桥(240 事故)。
           return { deviceId: d, spec: prevSpec, deferred: { deviceId: d, protocol, token } };
         }
+        // [P1-07] 被其他发送者接管(403/470/receiver_closed)⇒ 立即让位:
+        // 不探测、不重试、不抢回(MA _yield_to_other_sender);本曲该设备不播放,下曲再试。
+        if (isReceiverTakeoverError(e)) {
+          const why = `receiver-taken-over: ${reason}`;
+          bridgeUnavailable.set(d, { at: Date.now(), reason: why });
+          bridgeProbeNegative.set(d, { until: Date.now() + BRIDGE_PREPARE_NEGATIVE_TTL_MS, reason: why });
+          log.warn(`[group][bridge] ${groupId}: 设备被其他发送者占用 device=${d} → 本曲不抢回: ${reason}`);
+          return { deviceId: d };
+        }
         // S1:仅握手阶段设备类失败值得重试(AP2 凭据缺失等语义错误重试必复现)。
         if (isBridgeHandshakeDeviceError(reason)) {
           const recovered = await retryBridgePrepareWithProbe({
@@ -833,7 +848,13 @@ export function createGroupProtocolPlayer(groupId: string): ProtocolPlayer {
       } catch (err) {
         const msg = (err as Error)?.message || String(err);
         const bridgeWaitMs = Date.now() - t0;
-        if (isBridgeHandshakeDeviceError(msg)) {
+        // [P1-07] 被接管:不重试、不抢回,直接标记本曲不可用。
+        if (isReceiverTakeoverError(err)) {
+          const why = `receiver-taken-over: ${msg}`;
+          bridgeUnavailable.set(e.deviceId, { at: Date.now(), reason: why });
+          bridgeProbeNegative.set(e.deviceId, { until: Date.now() + BRIDGE_PREPARE_NEGATIVE_TTL_MS, reason: why });
+          log.warn(`[group][bridge] ${groupId}: 设备被其他发送者占用 device=${e.deviceId} → 本曲不抢回: ${msg}`);
+        } else if (isBridgeHandshakeDeviceError(msg)) {
           bridgeUnavailable.set(e.deviceId, { at: Date.now(), reason: msg });
           bridgeProbeNegative.set(e.deviceId, { until: Date.now() + BRIDGE_PREPARE_NEGATIVE_TTL_MS, reason: msg });
           log.warn(`[group][bridge] ${groupId}: 源就绪后重 prepare 明确握手失败 device=${e.deviceId}`
