@@ -47,6 +47,20 @@ export const BRIDGE_COLD_START_LEAD_US = 4_500_000;
 /** 热启动 lead:已连接会话 flush-refill。 */
 export const BRIDGE_WARM_START_LEAD_US = 2_500_000;
 
+/** [2026-12-04 对齐 MA] 传输二次故障守卫窗(ms):成员在**恢复成功后**该窗内再次断流,
+ *  视为「不是自己会回来的故障」(设备重启 / 接收端反复断开),不再重建 ——
+ *  停喂、停重连并上报主进程摘桥,本曲不再重入;下曲 prepare 重新建桥再试。
+ *
+ *  对齐 MA `sendspin_bridge.py::BRIDGE_TRANSPORT_RECOVERY_GUARD_SECONDS = 30.0`
+ *  (同一窗口也守 re-join:`_last_rejoin` 30s 内二次放弃 ⇒ leave out)。
+ *  消费点:
+ *   ① `bridgeSession.scheduleRaopReconnect`(子进程内部重连);
+ *   ② `group/protocolPlayer.degradeBridgeMember`(主进程本曲重入)。
+ *
+ *  ⚠️ 与 2026-12-02「慢速无限重试」的关系:从未成功恢复过的连续失败仍按
+ *  30s→60s 无限重试;只有「刚恢复成功就又断」才放弃,避免同一故障反复重建空转。 */
+export const BRIDGE_SECONDARY_FAILURE_GUARD_MS = 30_000;
+
 /** [B19] 设备领先上限(µs)= 8s,**对齐 MA `MAX_DEVICE_BUFFER_SECONDS = 8.0`**。
  *
  *  MA 的语义是「写入限速」而非断连红线:设备已收未播(可听域领先)超过该值就 sleep,

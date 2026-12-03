@@ -11,6 +11,7 @@ import { describe, expect, it } from "vitest";
 import {
   BRIDGE_REENTRY_DELAYS_MS,
   cancelBridgeReentry,
+  isSecondaryFailureAfterRejoin,
   nextBridgeReentryDelayMs,
   shouldScheduleBridgeReentry,
 } from "../../src/services/group/protocolPlayer.js";
@@ -39,6 +40,27 @@ describe("shouldScheduleBridgeReentry:让位不重入", () => {
   it("★ 被接管(receiver-taken-over:*) ⇒ 不重入(绝不抢回)", () => {
     expect(shouldScheduleBridgeReentry("receiver-taken-over: rtsp-403: SETUP")).toBe(false);
     expect(shouldScheduleBridgeReentry("receiver-taken-over:")).toBe(false);
+  });
+
+  it("★ 恢复后 30s 内二次故障(bridge-gave-up:*) ⇒ 不重入,下曲重建", () => {
+    expect(shouldScheduleBridgeReentry("bridge-gave-up: stream error")).toBe(false);
+    expect(shouldScheduleBridgeReentry("bridge-gave-up:")).toBe(false);
+  });
+});
+
+describe("isSecondaryFailureAfterRejoin:重入后 30s 二次故障守卫", () => {
+  it("★ 30s 内再次降级 ⇒ 抑制重入", () => {
+    const now = 1_000_000;
+    expect(isSecondaryFailureAfterRejoin(now - 5_000, now)).toBe(true);
+    expect(isSecondaryFailureAfterRejoin(now - 29_999, now)).toBe(true);
+  });
+
+  it("★ 从未重入过 / 超过 30s ⇒ 不抑制", () => {
+    const now = 1_000_000;
+    expect(isSecondaryFailureAfterRejoin(undefined, now)).toBe(false);
+    expect(isSecondaryFailureAfterRejoin(0, now)).toBe(false);
+    expect(isSecondaryFailureAfterRejoin(now - 30_000, now)).toBe(false);
+    expect(isSecondaryFailureAfterRejoin(now - 120_000, now)).toBe(false);
   });
 });
 

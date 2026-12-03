@@ -10,6 +10,7 @@ import { getGroupManager, splitMemberId } from "./index.js";
 import { createDlnaProtocolPlayer, getDevice, getDeviceStatus, isDeviceAvailable, getEffectiveBaseUrl } from "../dlna/control.js";
 import { getPlaybackSpeed } from "../player/playbackSpeed.js";
 import { getBridgeLeadMs } from "../airplay/bridgeSession.js";
+import { BRIDGE_SECONDARY_FAILURE_GUARD_MS } from "../airplay/rates.js";
 import { createAirPlayPlayerForDevice } from "../airplay/protocolPlayer.js";
 import { getAirPlayStatus, isAirPlayDeviceDisabled, isAirplayBridgeEnabled, isBridgeOwned, hasActiveSession, bridgePrepareDevice, bridgeStopDevice, bridgeManualDevice, selectAirPlayBridgeProtocol, bridgePcmFormatForDevice } from "../airplay/control.js";
 import { bridgeSocketPath } from "../airplay/bridgeChannel.js";
@@ -332,8 +333,15 @@ export async function degradeBridgeMember(deviceId: string, token: string, reaso
   // [P1-08] 瞬断不再整曲静默:5s/30s 两拍重入(复用上线补桥路径);
   // 被接管(让位)不重入 —— 绝不抢回其他发送者的设备。
   cancelBridgeReentry(deviceId);
-  if (shouldScheduleBridgeReentry(reason)) scheduleBridgeReentry(deviceId, groupId, 0);
-  else log.info(`[group][bridge] ${groupId}: 让位模式不重入 device=${deviceId} reason=${reason}`);
+  if (isSecondaryFailureAfterRejoin(bridgeRejoinedAtMs.get(deviceId), Date.now())) {
+    // [2026-12-04 对齐 MA] 重入成功 30s 内又降级 ⇒ 不是瞬断,本曲不再重入
+    // (MA `_last_rejoin` 守卫:刚放回去又放弃,leave out 等下次播放)。
+    log.warn(`[group][bridge] ${groupId}: 重入后 30s 内二次故障 ⇒ 本曲不再重入 device=${deviceId} reason=${reason}(对齐 MA BRIDGE_TRANSPORT_RECOVERY_GUARD_SECONDS)`);
+  } else if (shouldScheduleBridgeReentry(reason)) {
+    scheduleBridgeReentry(deviceId, groupId, 0);
+  } else {
+    log.info(`[group][bridge] ${groupId}: 让位模式不重入 device=${deviceId} reason=${reason}`);
+  }
   return true;
 }
 
@@ -353,9 +361,13 @@ export function nextBridgeReentryDelayMs(attempt: number): number | null {
 }
 
 /** 纯函数:该降级原因是否允许本曲重入。
- *  被接管(P1-07)`receiver-taken-over:*` 必须让位,绝不重入抢回。 */
+ *  ① 被接管(P1-07)`receiver-taken-over:*` 必须让位,绝不重入抢回;
+ *  ② [2026-12-04 对齐 MA] `bridge-gave-up:*` = 恢复后 30s 内二次故障,本曲放弃,
+ *     下曲 prepare 重建(MA 对同一设备 leave out,不立即 re-join)。 */
 export function shouldScheduleBridgeReentry(reason: string): boolean {
-  return !reason.startsWith("receiver-taken-over");
+  if (reason.startsWith("receiver-taken-over")) return false;
+  if (reason.startsWith("bridge-gave-up")) return false;
+  return true;
 }
 
 /** 本曲重入定时器(每设备至多一个;新曲/离线/重入成功/让位都会取消)。 */
@@ -399,6 +411,8 @@ async function attemptBridgeReentry(deviceId: string, groupId: string, attempt: 
   }
   if (n > 0) {
     bridgeUnavailable.delete(deviceId);
+    // [2026-12-04 对齐 MA] 记住重入成功时刻:30s 内再降级就不再重入(本曲放弃)。
+    bridgeRejoinedAtMs.set(deviceId, Date.now());
     log.info(`[group][bridge] ${groupId}: link-loss 重入成功 device=${deviceId}(本曲剩余部分恢复出声)`);
     return;
   }
@@ -470,6 +484,20 @@ export async function checkPumpDeadMembersOnce(): Promise<number> {
   return n;
 }
 
+/** deviceId → 最近一次本曲重入成功时刻(ms)。[2026-12-04 对齐 MA] 重入成功后
+ *  30s 内再次降级 ⇒ 不再重入(MA `_last_rejoin` 守卫:刚放回去又放弃 = 非瞬断)。 */
+const bridgeRejoinedAtMs = new Map<string, number>();
+
+/** 纯函数:是否命中「重入成功后 30s 内二次故障」守卫。 */
+export function isSecondaryFailureAfterRejoin(
+  lastRejoinedAtMs: number | undefined,
+  nowMs: number,
+): boolean {
+  return typeof lastRejoinedAtMs === "number"
+    && lastRejoinedAtMs > 0
+    && nowMs - lastRejoinedAtMs < BRIDGE_SECONDARY_FAILURE_GUARD_MS;
+}
+
 /** 单轮降级检查:① airplay 侧 link-loss(`degraded=true`);② 泵侧死成员(P1-05)。
  *  全程 best-effort(任一侧子进程没跑 ⇒ 该部分无动作)。 */
 export async function checkBridgeDegradedOnce(): Promise<number> {
@@ -478,7 +506,7 @@ export async function checkBridgeDegradedOnce(): Promise<number> {
     try {
       const { airplaySupervisor } = await import("../airplay/supervisor.js");
       if (airplaySupervisor.isRunning()) {
-        type Row = { deviceId: string; token: string; degraded?: boolean; linkLoss?: string | null; yielded?: boolean; yieldReason?: string | null };
+        type Row = { deviceId: string; token: string; degraded?: boolean; linkLoss?: string | null; yielded?: boolean; yieldReason?: string | null; gaveUpTransport?: boolean; transportGiveUpReason?: string | null };
         let rows: Row[] = [];
         try {
           rows = await airplaySupervisor.rpc<Row[]>("bridgeStatus");
@@ -489,6 +517,11 @@ export async function checkBridgeDegradedOnce(): Promise<number> {
           // [P1-07] 子进程已判定「被接管」⇒ 让位:摘桥 + 标记本曲不可用,不等 degraded。
           if (r?.yielded) {
             if (await degradeBridgeMember(r.deviceId, r.token, `receiver-taken-over:${r.yieldReason ?? ""}`)) n++;
+            continue;
+          }
+          // [2026-12-04 对齐 MA] 恢复后 30s 内二次故障 ⇒ 摘桥且本曲不重入(下曲重建)。
+          if (r?.gaveUpTransport) {
+            if (await degradeBridgeMember(r.deviceId, r.token, `bridge-gave-up: ${r.transportGiveUpReason ?? "secondary-failure"}`)) n++;
             continue;
           }
           if (!r?.degraded) continue;
@@ -936,7 +969,10 @@ export function createGroupProtocolPlayer(groupId: string): ProtocolPlayer {
       if (r.deferred) deferred.push(r.deferred);
       else if (!r.spec) failed.push(r.deviceId);
     }
-    for (const s of sockets) bridgeUnavailable.delete(s.deviceId);
+    for (const s of sockets) {
+      bridgeUnavailable.delete(s.deviceId);
+      bridgeRejoinedAtMs.delete(s.deviceId);
+    }
     // 全部设备都是"超时待重试"时不能返回 null:null 会让纯 AP 桥组连泵都不起,
     // 源永远没法就绪,deferred 重试也永远没有时机。返回空 sockets 让泵先起流。
     if (sockets.length === 0 && deferred.length === 0) return null;
@@ -975,6 +1011,7 @@ export function createGroupProtocolPlayer(groupId: string): ProtocolPlayer {
         if (!route.some((x) => x.deviceId === e.deviceId)) route.push(spec);
         const sync = await sendspinGroupBridgeSync(sendspinGroupName(groupId), [...route]).catch(() => null);
         bridgeUnavailable.delete(e.deviceId);
+        bridgeRejoinedAtMs.delete(e.deviceId);
         bridgeProbeNegative.delete(e.deviceId);
         log.info(`[group][bridge] ${groupId}: 源就绪后重 prepare 成功 device=${e.deviceId}`
           + ` sourceWaitMs=${sourceWaitMs} bridgeWaitMs=${Date.now() - t0} sourceReady=true synced=${sync?.synced ?? "-"}`);

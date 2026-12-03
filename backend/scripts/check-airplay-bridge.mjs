@@ -833,36 +833,49 @@ console.log("===== ⑲ 进程退出(SIGTERM/SIGINT)必须先 TEARDOWN AirPlay �
 //   D9 只靠 SYNC 平移 ⇒ 接收端只在 RECORD 吃映射,出声时刻其实没变;但 2026-11-03 实测
 //      「为必生效去重建会话」会把整条桥队列清空(6.28~7.60s 静音)⇒ 方案1 改回原地 retime。
 // ---------------------------------------------------------------------------
-// ㉑ 验收10:传输恢复守卫 + 无限重试 + debug 注入口(2026-11-25;2026-12-02 取消 give-up)
+// ㉑ 验收10:传输二次故障守卫 + 慢速重试 + debug 注入口
+//    (2026-11-25;2026-12-02 取消无条件 give-up;2026-12-04 对齐 MA 30s 二次故障窗)
 // ---------------------------------------------------------------------------
-console.log("===== ㉑ 验收10:传输恢复守卫(慢速无限重试) + debug 注入口 =====");
+console.log("===== ㉑ 验收10:传输二次故障窗(30s) + 慢速重试 + debug 注入口 =====");
 {
   const bs = code(BRIDGE_SESSION);
   const ctl = code(CONTROL);
   const child = code(CHILD_MAIN);
+  const pp = code("backend/src/services/group/protocolPlayer.ts");
   const rates = code("backend/src/services/airplay/rates.ts");
   check(
-    "验收10: 慢速无限重试钉死(首次 30s、其后 60s 封顶;rejoin 上限已取消)",
+    "验收10: 未恢复过的连续失败仍慢速无限重试(首次 30s、其后 60s 封顶)",
     bs.includes("this.raopReconnectAttempt <= 1 ? 30_000 : 60_000")
       && !rates.includes("BRIDGE_REJOIN_ATTEMPT_MAX"),
     "未找到 30s→60s 退避或仍残留 BRIDGE_REJOIN_ATTEMPT_MAX",
   );
   check(
-    "验收10: transportGiveUp 永久闸已移除(不得回退为放弃态)",
-    !bs.includes("transportGiveUp") && !bs.includes("transportGivenUp"),
-    "检测到 transportGiveUp/transportGivenUp 残留",
+    "验收10: 恢复成功后 30s 内二次故障 ⇒ give-up(对齐 MA BRIDGE_TRANSPORT_RECOVERY_GUARD_SECONDS)",
+    bs.includes("BRIDGE_SECONDARY_FAILURE_GUARD_MS")
+      && bs.includes("lastTransportRecoveryAtMs")
+      && bs.includes("raop transport give-up")
+      && rates.includes("BRIDGE_SECONDARY_FAILURE_GUARD_MS = 30_000"),
+    "缺 30s 二次故障守卫常量/恢复时刻/放弃态日志",
+  );
+  check(
+    "验收10: give-up 仅在「恢复后窗口内」触发(干净 EOF 与从未恢复都不放弃)",
+    /opts\?\.clean !== true && this\.lastTransportRecoveryAtMs > 0/.test(bs)
+      && /recoveredAgoMs < BRIDGE_SECONDARY_FAILURE_GUARD_MS/.test(bs)
+      && /scheduleRaopReconnect\("stream ended", \{ clean: true \}\)/.test(bs),
+    "give-up 判据缺少窗口/clean 例外(会误伤曲终 EOF 或首次故障)",
+  );
+  check(
+    "验收10: 放弃态上报主进程(摘桥 + 本曲不重入,下曲重建)",
+    bs.includes("gaveUpTransport")
+      && pp.includes("gaveUpTransport")
+      && pp.includes("bridge-gave-up")
+      && pp.includes("isSecondaryFailureAfterRejoin"),
+    "子进程放弃态未贯通主进程,或主进程缺少重入后 30s 二次故障守卫",
   );
   check(
     "验收10: 重连成功路径 attempt 归零(失败后仍可继续救活)",
-    /this\.raopReconnectAttempt = 0;[\s\S]{0,200}?raop reconnected/.test(bs),
+    /this\.raopReconnectAttempt = 0;[\s\S]{0,240}?raop reconnected/.test(bs),
     "未找到 raopReconnectAttempt 归零 + reconnected 日志",
-  );
-  check(
-    "验收10: 放弃态文案不得回归(raop transport give-up / rejoin attempts exhausted)",
-    !bs.includes("raop transport give-up")
-      && !bs.includes("rejoin attempts exhausted")
-      && !bs.includes("died again within"),
-    "放弃态文案仍在(应改为无限重试)",
   );
   check(
     "debug 注入口: debug/ 命名空间(childMain case + 会话侧 reason 前缀),防误挪出 debug 面",

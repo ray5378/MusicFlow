@@ -56,6 +56,7 @@ import {
   BRIDGE_PCM_BYTES_PER_SEC,
   BRIDGE_REBASE_MIN_AHEAD_US,
   BRIDGE_RESUME_REBASE_US,
+  BRIDGE_SECONDARY_FAILURE_GUARD_MS,
   BRIDGE_SPLICE_LEAD_MARGIN_US,
   BRIDGE_WARM_START_LEAD_US,
   PROTOCOL_CAPS,
@@ -2149,10 +2150,13 @@ export class BridgeSession {
     this.scheduleRaopReconnect(`debug/${reason}`);
   }
 
-  /** [验收10/debug-only] 复采注入口:模拟一次**恢复成功** —— 喂 liveness 静默基线,
-   *  防看门狗立刻二次判定(2026-12-02 起不再有 30s give-up 守卫窗)。 */
+  /** [验收10/debug-only] 复采注入口:模拟一次**恢复成功** —— 喂 liveness 静默基线
+   *  (防看门狗立刻二次判定),并写入 30s 二次故障守卫的恢复时刻。 */
   debugMarkRecovery(): void {
     const now = Date.now();
+    this.lastTransportRecoveryAtMs = now;
+    this.transportGivenUp = false;
+    this.transportGiveUpReason = null;
     if (this.player !== null) {
       (this.player as unknown as { lastTimingAt: number }).lastTimingAt = now;
     }
@@ -2841,7 +2845,7 @@ export class BridgeSession {
         // 触发一次 reconnectRaop,而它在 await connect() 后 forceClose 掉刚起的新流 ⇒
         // 6 轮 / 36s 无声死循环(240 实证 05:33:00)。destroy/stopped 同样不重连。
         if (endedBy !== "send") return;
-        if (!this.closed && this.connected && !this.streamAborted) this.scheduleRaopReconnect("stream ended");
+        if (!this.closed && this.connected && !this.streamAborted) this.scheduleRaopReconnect("stream ended", { clean: true });
       })
       .catch((e) => {
         // [T-07/O-07] 异常出口也用同一事件名,便于按 `ev:"stream-end"` 一把捞全。
@@ -2992,6 +2996,12 @@ export class BridgeSession {
    *  不再抢回设备;主进程看门狗据 snapshot.yielded 摘桥(MA _yield_to_other_sender)。 */
   private yielded = false;
   private yieldReason: string | null = null;
+  /** [2026-12-04 对齐 MA] 最近一次 RAOP 传输**恢复成功**的墙钟(0 = 本会话还没恢复过)。 */
+  private lastTransportRecoveryAtMs = 0;
+  /** [2026-12-04 对齐 MA] 恢复成功后 30s 内再次断流 ⇒ 放弃本会话:
+   *  停喂/停重连,主进程看门狗据 snapshot.gaveUpTransport 摘桥且本曲不再重入。 */
+  private transportGivenUp = false;
+  private transportGiveUpReason: string | null = null;
   /** 接管 ⇒ 本流让位:停喂、停重连、告警(不伪造设备播放确认)。 */
   private markYielded(err: unknown): void {
     if (this.yielded) return;
@@ -3012,12 +3022,26 @@ export class BridgeSession {
   private unavailableSinceMs = 0;
   private healthySinceMs = 0;
   private recoveredAtMs = 0;
-  private scheduleRaopReconnect(reason: string): void {
+  private scheduleRaopReconnect(reason: string, opts?: { clean?: boolean }): void {
     if (this.closed || this.raopReconnectTimer) return;
     // [P1-07] 被接管 ⇒ 不再重连抢回(设备已归属另一发送者)。
     if (this.yielded) {
       log.warn(`[airplay-bridge] yield: 跳过重连(${reason}) device=${this.deviceId} reason=${this.yieldReason ?? ""}`);
       return;
+    }
+    if (this.transportGivenUp) {
+      log.warn(`[airplay-bridge] transport-give-up: 跳过重连(${reason}) device=${this.deviceId} reason=${this.transportGiveUpReason ?? ""}`);
+      return;
+    }
+    // [2026-12-04 对齐 MA `BRIDGE_TRANSPORT_RECOVERY_GUARD_SECONDS`]
+    // 恢复成功后 30s 内再次断流 ⇒ 不是自己会回来的故障,放弃本会话(主进程摘桥、本曲不重入)。
+    // 干净的曲终 EOF("stream ended")不算故障,不触发该守卫。
+    if (opts?.clean !== true && this.lastTransportRecoveryAtMs > 0) {
+      const recoveredAgoMs = Date.now() - this.lastTransportRecoveryAtMs;
+      if (recoveredAgoMs < BRIDGE_SECONDARY_FAILURE_GUARD_MS) {
+        this.giveUpTransport(reason, recoveredAgoMs);
+        return;
+      }
     }
     // 2026-12-02 用户确认:移除「重连用尽/30s 恢复窗 ⇒ 永久 give-up」。
     // 失败后慢速无限重试:30s 起步,退避封顶 60s —— 设备断电重启/网络恢复后必须能自愈。
@@ -3030,6 +3054,20 @@ export class BridgeSession {
       void this.reconnectRaop();
     }, delay);
     this.raopReconnectTimer.unref?.();
+  }
+
+  /** 恢复后守卫窗内二次故障:停喂、停重连、记放弃态(不伪造设备在播)。
+   *  对齐 MA `_recover_transport`:恢复后被再次丢失且窗口不足 ⇒ give-up。 */
+  private giveUpTransport(reason: string, recoveredAgoMs: number): void {
+    if (this.transportGivenUp) return;
+    this.transportGivenUp = true;
+    this.transportGiveUpReason = reason;
+    this.streamAborted = true;
+    if (this.raopReconnectTimer) {
+      clearTimeout(this.raopReconnectTimer);
+      this.raopReconnectTimer = null;
+    }
+    log.warn(`[airplay-bridge] raop transport give-up: device=${this.deviceId} reason=${reason} recoveredAgoMs=${recoveredAgoMs} windowMs=${BRIDGE_SECONDARY_FAILURE_GUARD_MS}(对齐 MA BRIDGE_TRANSPORT_RECOVERY_GUARD_SECONDS)`);
   }
 
   private async reconnectRaop(): Promise<void> {
@@ -3079,6 +3117,10 @@ export class BridgeSession {
         const session = await player.connect();
         this.raopSession = session;
         this.player = player;
+        // [2026-12-04 对齐 MA] 记录恢复成功时刻:此后 30s 内再断流 ⇒ give-up。
+        this.lastTransportRecoveryAtMs = Date.now();
+        this.transportGivenUp = false;
+        this.transportGiveUpReason = null;
         // 新 player 的 timingCount 从 0 起算,快照同步归零才能正确判"这一次救回来没有"。
         this.timingCountAtFire = 0;
         this.raopReconnectAttempt = 0;
@@ -4218,6 +4260,9 @@ export class BridgeSession {
     /** [P1-07] 已被其他发送者接管(403/470/receiver_closed):本流让位、不再重连。 */
     yielded: boolean;
     yieldReason: string | null;
+    /** [2026-12-04] 恢复成功后 30s 内二次故障 ⇒ 已放弃本会话(主进程摘桥、本曲不重入)。 */
+    gaveUpTransport: boolean;
+    transportGiveUpReason: string | null;
   } {
     return {
       deviceId: this.deviceId,
@@ -4248,6 +4293,8 @@ export class BridgeSession {
       memberSkewUs: this.memberSkewUs(),
       yielded: this.yielded,
       yieldReason: this.yieldReason,
+      gaveUpTransport: this.transportGivenUp,
+      transportGiveUpReason: this.transportGiveUpReason,
     };
   }
 }

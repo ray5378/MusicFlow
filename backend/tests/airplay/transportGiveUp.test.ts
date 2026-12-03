@@ -1,7 +1,7 @@
-// 2026-12-02 用户确认:移除「重连尝试用尽 / 30s 恢复窗 ⇒ 永久 give-up」。
-// 传输死亡后改为**慢速无限重试**:30s 起步、退避封顶 60s;设备恢复即归零。
-// 本文件钉死:① 首次/后续都能排程;② 不再有 give-up 状态;③ debug 注入口只喂
-// liveness 基线;④ manager 级 debug 口按 deviceId 命中。
+// 2026-12-04 对齐 MA:传输恢复后 30s 内二次故障 ⇒ give-up(摘桥,本曲不重入)。
+// 未恢复过的连续失败仍按 2026-12-02 口径慢速无限重试(首次 30s、其后 60s 封顶)。
+// 本文件钉死:① 首次死亡可排程;② 恢复后 30s 内再断 ⇒ give-up 且不再排程;
+// ③ 超过 30s / 干净曲终 EOF ⇒ 不触发;④ debug 注入口同步写恢复时刻。
 import "../plugins/_env.js";
 
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -37,42 +37,76 @@ afterEach(async () => {
 const giveUpLines = () =>
   logSpy.mock.calls.map((c) => c.map(String).join(" ")).filter((l) => l.includes("raop transport give-up"));
 
-describe("传输重连:慢速无限重试(不再 give-up)", () => {
-  it("① 首次死亡 ⇒ 排程 + attempt=1,无 give-up", () => {
+describe("传输重连:30s 二次故障窗(对齐 MA)", () => {
+  it("① 首次死亡(从未恢复过)⇒ 排程 + attempt=1,无 give-up", () => {
     const s = mk();
     const any = s as any;
     any.scheduleRaopReconnect("test-first-death");
-    expect(any.transportGivenUp).toBeUndefined();
+    expect(any.transportGivenUp).toBe(false);
     expect(any.raopReconnectTimer).not.toBeNull();
     expect(any.raopReconnectAttempt).toBe(1);
     expect(giveUpLines().length).toBe(0);
     clearTimeout(any.raopReconnectTimer);
   });
 
-  it("② 连续排程仍会继续(attempt 增长),不产生 give-up 日志", () => {
+  it("② 恢复成功 30s 内再次断流 ⇒ give-up,不排程", () => {
     const s = mk();
     const any = s as any;
-    for (let i = 0; i < 5; i++) {
-      any.raopReconnectTimer = null;
-      any.scheduleRaopReconnect(`test-retry-${i}`);
-      expect(any.raopReconnectTimer).not.toBeNull();
-      clearTimeout(any.raopReconnectTimer);
-    }
-    expect(any.raopReconnectAttempt).toBe(5);
-    expect(giveUpLines().length).toBe(0);
+    any.lastTransportRecoveryAtMs = Date.now() - 5_000;
+    any.scheduleRaopReconnect("test-second-failure");
+    expect(any.transportGivenUp).toBe(true);
+    expect(any.transportGiveUpReason).toBe("test-second-failure");
+    expect(any.raopReconnectTimer).toBeNull();
+    expect(any.raopReconnectAttempt).toBe(0);
+    expect(giveUpLines().length).toBe(1);
   });
 
-  it("③ debugMarkRecovery 只喂 liveness 基线,不再写恢复守卫窗", () => {
+  it("③ 恢复成功超过 30s 再断流 ⇒ 正常排程,不 give-up", () => {
+    const s = mk();
+    const any = s as any;
+    any.lastTransportRecoveryAtMs = Date.now() - 31_000;
+    any.scheduleRaopReconnect("test-late-failure");
+    expect(any.transportGivenUp).toBe(false);
+    expect(any.raopReconnectTimer).not.toBeNull();
+    expect(any.raopReconnectAttempt).toBe(1);
+    expect(giveUpLines().length).toBe(0);
+    clearTimeout(any.raopReconnectTimer);
+  });
+
+  it("④ 干净曲终 EOF(clean)在窗口内也不触发 give-up", () => {
+    const s = mk();
+    const any = s as any;
+    any.lastTransportRecoveryAtMs = Date.now() - 5_000;
+    any.scheduleRaopReconnect("stream ended", { clean: true });
+    expect(any.transportGivenUp).toBe(false);
+    expect(any.raopReconnectTimer).not.toBeNull();
+    expect(giveUpLines().length).toBe(0);
+    clearTimeout(any.raopReconnectTimer);
+  });
+
+  it("⑤ give-up 后再次断流:幂等,不重连、不重复放弃", () => {
+    const s = mk();
+    const any = s as any;
+    any.lastTransportRecoveryAtMs = Date.now() - 1_000;
+    any.scheduleRaopReconnect("test-first");
+    expect(any.transportGivenUp).toBe(true);
+    any.scheduleRaopReconnect("test-again");
+    expect(any.raopReconnectTimer).toBeNull();
+    expect(giveUpLines().length).toBe(1);
+  });
+
+  it("⑥ debugMarkRecovery 写入恢复时刻并清除放弃态", () => {
     const s = mk();
     const any = s as any;
     any.player = { lastTimingAt: 0 };
     const before = Date.now();
     any.debugMarkRecovery();
-    expect(any.lastRecoveryAtMs).toBeUndefined();
+    expect(any.lastTransportRecoveryAtMs).toBeGreaterThanOrEqual(before);
+    expect(any.transportGivenUp).toBe(false);
     expect((any.player as { lastTimingAt: number }).lastTimingAt).toBeGreaterThanOrEqual(before);
   });
 
-  it("④ manager 级 debug 口:按 deviceId 命中,未命中返回 false", () => {
+  it("⑦ manager 级 debug 口:按 deviceId 命中,未命中返回 false", () => {
     const s = mk();
     const any = s as any;
     const m = new BridgeSessionManager();
