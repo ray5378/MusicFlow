@@ -62,12 +62,20 @@ check(
   /bonjour\.find\(\{\s*type:\s*"airplay"\s*\},[\s\S]{0,120}?upsertAp2\(/.test(disc),
   "airplay browser 的命中回调不是 upsertAp2",
 );
-// upsertAp2 体内不得写 devices.set —— 那等于让 `_airplay` 也能造设备。
+// P1-02 起:纯 AP2-only 设备**允许**单独建行(否则 UI 没有可配置端点),但必须同时受
+// 「protovers ≥ AP2_MIN_PROTOVERS 门控」+「applyAp2 计算 ap2Only/supportsAp2」约束,
+// 不得把任意 `_airplay` 广播当成 AP1 设备。
 const upsertAp2Body = (disc.match(/function upsertAp2\([\s\S]*?\n\}/) || [])[0] || "";
+const ap2OnlyGate =
+  /protoversAtLeast\(info\.protovers,\s*AP2_MIN_PROTOVERS\)/.test(upsertAp2Body) &&
+  /applyAp2\(ap2Dev\)/.test(upsertAp2Body);
 check(
-  "**upsertAp2 不得写 devices 表**(纯 AP2-only 广播不能造出 AP1 设备)",
-  upsertAp2Body.length > 0 && count(upsertAp2Body, "devices.set(") === 0,
-  upsertAp2Body ? "upsertAp2 内出现了 devices.set(" : "未找到 upsertAp2",
+  "**upsertAp2 建行必须受 AP2 门控**(纯 AP2-only 可建行,但不得冒充 AP1 设备)",
+  upsertAp2Body.length > 0 &&
+    (count(upsertAp2Body, "devices.set(") === 0 || ap2OnlyGate),
+  upsertAp2Body
+    ? "upsertAp2 写 devices 表必须由 protovers 门控 + applyAp2 计算 ap2Only"
+    : "未找到 upsertAp2",
 );
 check(
   "upsertAp2 只往能力表写(ap2Caps.set 恰好 1 处)",
@@ -116,11 +124,12 @@ check(
   "airplay down 未接 dropAp2",
 );
 check(
-  "`_raop` 的 down 仍以离线收口(播放中桥存活时不误翻离线)",
+  "`_raop` 的 down:桥存活保护 + 真正离线收口(播放中不误翻离线)",
   // 3c3fa7a7 起:播放中(mDNS down 可能是漏刷新/多播丢失)先看桥是否存活,
-  // 存活只刷新 lastSeen;真正离线仍走 dev.available = false(AP1 行为未变)。
-  /browser\.on\("down"[\s\S]{0,200}isBridgeAlive\(/.test(disc) &&
-    /browser\.on\("down"[\s\S]{0,400}dev\.available = false/.test(disc),
+  // 存活只刷新 lastSeen;真正离线仍走 dev.available = false + byebye(AP1 行为未变)。
+  // 窗口放宽到整段 down 回调:中间先 applyAp2 重算能力,距离比旧 200/400 字符更远。
+  /browser\.on\("down"[\s\S]{0,800}isBridgeAlive\(/.test(disc) &&
+    /browser\.on\("down"[\s\S]{0,1200}dev\.available = false/.test(disc),
   "raop down 分支被改动(桥存活保护或离线收口丢失)",
 );
 check(

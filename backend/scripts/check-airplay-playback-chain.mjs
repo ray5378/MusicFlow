@@ -525,7 +525,9 @@ console.log("===== R16 mDNS 无 A 记录时不得把 `.local` 当可路由 host 
   );
   check(
     "无可路由地址时不登记(不能把解不了的 .local 存成 host)",
-    /const addr = ip \|\| hostIps\.get\(hostKey\) \|\| \(isIp \? String\(svc\.host\) : ""\)/.test(disc)
+    // P1-10 把 routableAddress 收敛成单一 return(不再有中间变量 `addr`),
+    // 判据改为「兜底表达式不在 `.local` 上放行」+ 调用方仍做空地址早退。
+    /(?:const addr =|return)\s+ip\s*\|\|\s*hostIps\.get\(hostKey\)\s*\|\|\s*\(isIp\s*\?\s*String\(svc\.host\)\s*:\s*""\)/.test(disc)
       && /if \(!addr \|\| !svc\.port\) return;/.test(disc),
     "仍可能把裸 `.local` 主机名写成 dev.host",
   );
