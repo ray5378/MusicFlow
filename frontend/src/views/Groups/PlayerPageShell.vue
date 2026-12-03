@@ -197,6 +197,7 @@
     <AirPlayLatencyDialog
       v-model="latencyState.visible"
       :device-id="latencyState.deviceId"
+      :device-ids="latencyState.deviceIds"
       :name="latencyState.name"
       :latency-ms="latencyState.latencyMs"
       @saved="refreshAllRows"
@@ -438,9 +439,12 @@ const pairingState = reactive<{ visible: boolean; props: Record<string, unknown>
   visible: false,
   props: {},
 });
-const latencyState = reactive<{ visible: boolean; deviceId: string; name: string; latencyMs: number }>({
+const latencyState = reactive<{
+  visible: boolean; deviceId: string; deviceIds: string[]; name: string; latencyMs: number;
+}>({
   visible: false,
   deviceId: "",
+  deviceIds: [],
   name: "",
   latencyMs: 0,
 });
@@ -885,6 +889,9 @@ function openComponentDialog(action: PlayerPageActionSchema, row: PlayerPageRow 
   }
   if (action.component === "airplay-latency") {
     latencyState.deviceId = typeof cp.deviceId === "string" ? cp.deviceId : "";
+    latencyState.deviceIds = Array.isArray(cp.deviceIds)
+      ? cp.deviceIds.filter((x: unknown): x is string => typeof x === "string" && x.length > 0)
+      : [];
     latencyState.name = typeof cp.name === "string" ? cp.name : (row?.title ?? "");
     latencyState.latencyMs = typeof cp.latencyMs === "number" ? cp.latencyMs : 0;
     latencyState.visible = true;

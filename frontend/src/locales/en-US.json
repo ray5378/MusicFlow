@@ -1041,6 +1041,7 @@
     "airplayBufferDesc": "Receiver jitter buffer depth. Larger values tolerate more network jitter but increase start latency. Auto follows the global setting.",
     "airplayBufferAuto": "Auto (global)",
     "airplayBufferSaved": "Buffer setting saved",
+    "airplayBufferGroupTargets": "{n} AP2 device(s) in this group",
     "refresh": "Refresh",
     "airplayNote": "AirPlay 1 (RAOP) is supported; devices that also support AirPlay 2 carry an \"AP2\" tag — pair them once via the Pair button and the 4-digit code shown on the device screen. Unpaired AP2 devices still play via AirPlay 1, but they do not appear in the selectable players or in groups.",
     "airplayMeta": "AirPlay device · {enc} · {host}:{port}",

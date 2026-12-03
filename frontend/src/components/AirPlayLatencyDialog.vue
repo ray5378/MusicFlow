@@ -9,6 +9,7 @@
   >
     <div class="al-body">
       <div v-if="name" class="al-device">{{ name }}</div>
+      <div v-if="targets.length > 1" class="al-count">{{ t("groups.airplayBufferGroupTargets", { n: targets.length }) }}</div>
       <p class="al-desc">{{ t('groups.airplayBufferDesc') }}</p>
       <el-select v-model="value" style="width: 100%" :disabled="saving">
         <el-option :label="t('groups.airplayBufferAuto')" :value="0" />
@@ -39,7 +40,10 @@ import { apiErrorText } from "@/utils/apiError";
 
 const props = defineProps<{
   modelValue: boolean;
-  deviceId: string;
+  /** 单设备入口(设备行 action)。 */
+  deviceId?: string;
+  /** 组入口:批量写组内全部 AP2 capable 成员。 */
+  deviceIds?: string[];
   name?: string;
   latencyMs?: number;
 }>();
@@ -53,6 +57,13 @@ const PRESET = [500, 1000, 2000, 3000];
 const value = ref(0);
 const saving = ref(false);
 
+/** 写目标:组入口优先 deviceIds,单设备入口回落 deviceId。 */
+const targets = computed(() => {
+  const list = (props.deviceIds ?? []).filter((x) => typeof x === "string" && x.length > 0);
+  if (list.length > 0) return list;
+  return props.deviceId ? [props.deviceId] : [];
+});
+
 /** 预设档 + 当前落库值(兼容经 API 写入的非预设值，避免下拉空白)。 */
 const options = computed(() => {
   const cur = props.latencyMs && props.latencyMs > 0 ? [props.latencyMs] : [];
@@ -64,12 +75,15 @@ function syncFromProps(): void {
 }
 
 async function save(): Promise<void> {
-  if (!props.deviceId) return;
+  if (targets.value.length === 0) return;
   saving.value = true;
   try {
-    await api.put(`/rest/api/v1/airplay/devices/${encodeURIComponent(props.deviceId)}/ap2-latency`, {
-      latencyMs: value.value,
-    });
+    // 组入口 = 逐台写同一值(每台落库,便于单设备后续单独覆盖)。
+    for (const id of targets.value) {
+      await api.put(`/rest/api/v1/airplay/devices/${encodeURIComponent(id)}/ap2-latency`, {
+        latencyMs: value.value,
+      });
+    }
     ElMessage.success(t("groups.airplayBufferSaved"));
     emit("saved");
     emit("update:modelValue", false);
@@ -84,5 +98,6 @@ async function save(): Promise<void> {
 <style scoped>
 .al-body { display: flex; flex-direction: column; gap: 10px; }
 .al-device { font-size: 13px; color: var(--fnos-text-secondary); }
+.al-count { font-size: 12px; color: var(--fnos-text-tertiary); }
 .al-desc { margin: 0; font-size: 12px; color: var(--fnos-text-tertiary); line-height: 1.6; }
 </style>
