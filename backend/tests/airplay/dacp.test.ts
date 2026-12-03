@@ -18,7 +18,7 @@ const H = vi.hoisted(() => {
     next: vi.fn(async () => undefined),
     prev: vi.fn(async () => undefined),
   };
-  return { qc, groupVolume: 50, statusVolume: 40 };
+  return { qc, groupVolume: 50, statusVolume: 40, adopt: vi.fn(async () => "applied") };
 });
 
 vi.mock("../../src/services/player/index.js", () => ({ getQueueController: () => H.qc }));
@@ -28,6 +28,7 @@ vi.mock("../../src/services/group/index.js", () => ({
 }));
 vi.mock("../../src/services/airplay/control.js", () => ({
   getAirPlayStatus: () => ({ volume: H.statusVolume }),
+  adoptAirPlayVolumeFromDevice: H.adopt,
 }));
 
 import {
@@ -104,5 +105,22 @@ describe("DACP 命令路由", () => {
     registerDacpSession("43", "dacp-dev-2");
     expect((await post("bogus", "42")).status).toBe(404);
     expect((await post("pause", "99")).status).toBe(404);
+  });
+
+  it("★ P2 D09:dmcp.device-volume / dmcp.volume 走采纳,不落到遥控命令", async () => {
+    registerDacpSession("42", "dacp-dev");
+    expect((await post("dmcp.device-volume=-15.0", "42")).status).toBe(200);
+    expect(H.adopt).toHaveBeenLastCalledWith("dacp-dev", -15);
+    expect((await post("dmcp.volume=-144", "42")).status).toBe(200);
+    expect(H.adopt).toHaveBeenLastCalledWith("dacp-dev", -144);
+    expect(H.qc.transport).not.toHaveBeenCalled();
+  });
+
+  it("★ P2 D09:值缺失/非法 400;值放 query 也接受", async () => {
+    registerDacpSession("42", "dacp-dev");
+    expect((await post("dmcp.device-volume=abc", "42")).status).toBe(400);
+    expect((await post("dmcp.device-volume", "42")).status).toBe(400);
+    expect((await post("dmcp.device-volume?volume=-20", "42")).status).toBe(200);
+    expect(H.adopt).toHaveBeenLastCalledWith("dacp-dev", -20);
   });
 });

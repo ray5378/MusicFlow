@@ -33,6 +33,7 @@ import type { BridgeProtocol } from "./rates.js";
 import { coverArtUrlOf, fetchArtwork, parseWantsMetadata, type BridgeMetadataPayload } from "./metadata.js";
 import { getAirPlayEncryptionMode } from "./encryptionPref.js";
 import { getAirPlayStreamingMode } from "./streamingPref.js";
+import { planDeviceVolumeReport } from "./deviceVolumeReport.js";
 import {
   activeRemoteForDevice,
   getDacpId,
@@ -131,6 +132,13 @@ const sessions = new Map<string, ActiveSession>();
  */
 const sessionSpeedMeta = new Map<string, { seekStart: number; speed: number }>();
 const volumeState = new Map<string, { volume: number; muted: boolean; supportsRsa: boolean }>();
+/** P2 D09:本机最近一次下发该设备音量的时刻(ms)。设备 DACP 回报在此后 2s 内
+ *  视为 echo 忽略 —— 否则我们自己 SET_PARAMETER 的回声会把状态来回覆盖。 */
+const lastLocalVolumeAt = new Map<string, number>();
+
+export function noteLocalVolumeCommand(deviceId: string): void {
+  lastLocalVolumeAt.set(deviceId, Date.now());
+}
 
 /** 取设备音量状态:**内存优先,缺失时用持久值播种**。
  *
@@ -1983,6 +1991,8 @@ function dlnaPeerOfAirPlay(deviceId: string): string | undefined {
 
 export async function setAirPlayVolume(deviceId: string, volume: number): Promise<void> {
   const vol = Math.max(0, Math.min(100, Math.round(volume)));
+  // P2 D09:先记账 —— 紧随其后的设备 DACP 回报视为 echo,不再回灌。
+  noteLocalVolumeCommand(deviceId);
   const st = volumeStateOf(deviceId, false);
   st.volume = vol;
   volumeState.set(deviceId, st);
@@ -2016,6 +2026,7 @@ export async function setAirPlayVolume(deviceId: string, volume: number): Promis
 }
 
 export async function setAirPlayMuted(deviceId: string, muted: boolean): Promise<void> {
+  noteLocalVolumeCommand(deviceId);
   const st = volumeStateOf(deviceId, false);
   st.muted = muted;
   volumeState.set(deviceId, st);
@@ -2033,6 +2044,49 @@ export async function setAirPlayMuted(deviceId: string, muted: boolean): Promise
   // [2026-12-02] 同 setAirPlayVolume：DLNA 静音对 AirPlay 输出未必生效（GGMM），
   // 必须同时下发 RAOP 侧音量（-144=静音 / 恢复当前音量）作为 AirPlay 流权威。
   applyVolumeDb(deviceId, muted || st.volume === 0 ? -144 : degreesToDb(st.volume));
+}
+
+/** Apple 设备(HomePod/Apple TV)的 DACP 音量回报有 ~5s 延迟,采纳会回灌旧值。 */
+function isAppleAirPlayDevice(dev: { manufacturer?: string; model?: string; am?: string } | undefined): boolean {
+  if (!dev) return false;
+  if ((dev.manufacturer ?? "").toLowerCase().includes("apple")) return true;
+  return /^(AudioAccessory|AppleTV)/i.test(dev.model ?? dev.am ?? "");
+}
+
+/** P2 D09:采纳设备侧音量回报(DACP `dmcp.device-volume=<dB>`)。
+ *  - echo 2s / Apple 设备 ⇒ 忽略(理由见 deviceVolumeReport.ts);
+ *  - 否则持久化 + 更新内存态;组内同步权威组音量(其余成员随组泵生效)。
+ *  不向本设备回发 SET_PARAMETER —— 设备本来就是权威源,回发只会制造循环。 */
+export async function adoptAirPlayVolumeFromDevice(deviceId: string, db: number): Promise<"applied" | "ignored"> {
+  const plan = planDeviceVolumeReport(db, {
+    now: Date.now(),
+    lastLocalCommandAt: lastLocalVolumeAt.get(deviceId),
+    isApple: isAppleAirPlayDevice(getAirPlayDevice(deviceId)),
+  });
+  if (!plan.apply) {
+    log.debug(`device volume report ignored (${plan.reason}) device=${deviceId} db=${db}`);
+    return "ignored";
+  }
+  const st = volumeStateOf(deviceId, false);
+  if (st.volume === plan.volume && st.muted === plan.muted) return "ignored";
+  st.volume = plan.volume;
+  st.muted = plan.muted;
+  volumeState.set(deviceId, st);
+  saveAirPlayVolumeState(deviceId, { volume: plan.volume, muted: plan.muted });
+  log.info(`adopt device volume device=${deviceId} db=${db} ⇒ vol=${plan.volume}% muted=${plan.muted}`);
+  try {
+    const { getQueueController } = await import("../player/index.js");
+    const groupId = getQueueController().activeGroupOfDevice(deviceId) ?? null;
+    if (groupId) {
+      const { getGroupManager } = await import("../group/index.js");
+      // 组音量以回报值为准;先记账,避免组广播回传本设备时又被当成「设备回报」处理。
+      lastLocalVolumeAt.set(deviceId, Date.now());
+      getGroupManager().setVolume(groupId, plan.volume);
+    }
+  } catch (e: any) {
+    log.warn(`device volume group sync failed device=${deviceId}: ${e?.message || e}`);
+  }
+  return "applied";
 }
 
 /** RAOP SET_PARAMETER 音量回落:fork 走 RPC(子进程内写自己的 RaopPlayer);

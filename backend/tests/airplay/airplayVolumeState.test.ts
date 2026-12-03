@@ -39,16 +39,17 @@ describe("AirPlay 设备音量持久化", () => {
   it("保存后可回读(音量 + 静音)", () => {
     const id = did("vol");
     saveAirPlayVolumeState(id, { volume: 42, muted: true });
-    expect(getAirPlayVolumeState(id)).toEqual({ volume: 42, muted: true });
+    // ap2LatencyMs 是 C14 之后随行返回的字段(0 = 自动),这里只钉音量/静音。
+    expect(getAirPlayVolumeState(id)).toMatchObject({ volume: 42, muted: true });
   });
 
   it("只写 muted:音量保持原值(取消静音恢复原音量)", () => {
     const id = did("mute");
     saveAirPlayVolumeState(id, { volume: 63 });
     saveAirPlayVolumeState(id, { muted: true });
-    expect(getAirPlayVolumeState(id)).toEqual({ volume: 63, muted: true });
+    expect(getAirPlayVolumeState(id)).toMatchObject({ volume: 63, muted: true });
     saveAirPlayVolumeState(id, { muted: false });
-    expect(getAirPlayVolumeState(id)).toEqual({ volume: 63, muted: false });
+    expect(getAirPlayVolumeState(id)).toMatchObject({ volume: 63, muted: false });
   });
 
   it("越界/小数被钳制为 0-100 的整数", () => {

@@ -15,6 +15,7 @@ import { randomBytes } from "node:crypto";
 import { getSetting, setSetting } from "../settings.js";
 import { PlaybackState } from "../player/types.js";
 import { createLogger } from "../../utils/logger.js";
+import { parseDacpVolumeReport } from "./deviceVolumeReport.js";
 
 const log = createLogger("DACP");
 const DACP_ID_KEY = "airplay.dacpId";
@@ -148,6 +149,33 @@ dacpRoutes.all("/:command", async (c) => {
     return c.body(null, 404);
   }
   const deltaRaw = Number(c.req.query("volume") ?? c.req.query("delta") ?? "");
+  // P2 D09:设备侧音量回报(`dmcp.device-volume=<dB>` / `dmcp.volume=<dB>`)
+  // 不是遥控命令 —— 解析后走「采纳」链路(持久化 + 组同步、echo/Apple 过滤)。
+  const volumeReport = parseDacpVolumeReport(command);
+  if (volumeReport !== null) {
+    let db = volumeReport;
+    if (!Number.isFinite(db)) {
+      // 只有「值缺失」才允许 query 兜底(`dmcp.device-volume?volume=-20`);
+      // `=abc` 这类显式非法值直接 400,避免 Number("")→0 被误采纳成静音。
+      const missing = /^dmcp\.(?:device-volume|volume)=?$/.test(command);
+      const qRaw = c.req.query("volume");
+      const queryVol = qRaw === undefined || qRaw.trim() === "" ? NaN : Number(qRaw);
+      if (!missing || !Number.isFinite(queryVol)) {
+        log.warn(`DACP ${command}: 音量回报值非法 device=${deviceId}`);
+        return c.body(null, 400);
+      }
+      db = queryVol;
+    }
+    try {
+      const { adoptAirPlayVolumeFromDevice } = await import("./control.js");
+      const result = await adoptAirPlayVolumeFromDevice(deviceId, db);
+      log.info(`DACP ${command} → ${result} device=${deviceId} db=${db}`);
+      return c.body(null, 200);
+    } catch (e: any) {
+      log.warn(`DACP ${command} 失败 device=${deviceId}: ${e?.message || e}`);
+      return c.body(null, 500);
+    }
+  }
   try {
     const ok = await dispatch(deviceId, command, Number.isFinite(deltaRaw) ? deltaRaw : NaN);
     if (!ok) {
