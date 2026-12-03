@@ -164,11 +164,11 @@ describe("bridgeServer:帧分发与背压事件(§4.2/§4.4)", () => {
     client.destroy();
   });
 
-  it("默认 overflowMs = BRIDGE_RECEIVE_OVERFLOW_MS(16s):8.5s 积压不报,16.5s 上报但连接保留", async () => {
-    // 240 真机 2h:稳态接收积压 p50=7.63s / max=7.98s,旧 8s 阈值 ⇒ 83 次 overflow,
-    // 每次丢 8s 音频、pad-insert 8s 静音、session 换代。16s 口径必须让 8.5s 存活。
-    expect(BRIDGE_RECEIVE_OVERFLOW_MS).toBe(16_000);
-    let backlog = 8_500;
+  it("默认 overflowMs = BRIDGE_RECEIVE_OVERFLOW_MS(8s):7.5s 积压不报,8.5s 上报但连接保留", async () => {
+    // [B19] 对齐 MA MAX_DEVICE_BUFFER_SECONDS=8s:设备持有超过 8s 才裁旧保新。
+    // 超限动作已不是断连(2026-11-03 起只 onOverflow,由实现方裁旧),故 8s 是契约而非红线。
+    expect(BRIDGE_RECEIVE_OVERFLOW_MS).toBe(8_000);
+    let backlog = 7_500;
     let overflowMs = 0;
     const server = new BridgeServer(
       { deviceId: "dev-1", token: "tok-1", protocol: "raop" },
@@ -182,14 +182,14 @@ describe("bridgeServer:帧分发与背压事件(§4.2/§4.4)", () => {
     await until(() => server.stats().sessionsAccepted === 1, "accepted");
 
     client.write(encodeAudio(1, 1, 0n, Buffer.alloc(64)));
-    // framesReceived 含 CONFIG 帧 ⇒ 等到 2 才确保「音频#1 已按 8.5s 完成一次 overflow 判定」
+    // framesReceived 含 CONFIG 帧 ⇒ 等到 2 才确保「音频#1 已按 7.5s 完成一次 overflow 判定」
     await until(() => server.stats().framesReceived >= 2, "frame#1");
     expect(server.stats().overflows).toBe(0);
     expect(client.destroyed).toBe(false);
 
-    backlog = 16_500;
+    backlog = 8_500;
     client.write(encodeAudio(2, 2, 352n, Buffer.alloc(64)));
-    await until(() => overflowMs === 16_500, "overflow report");
+    await until(() => overflowMs === 8_500, "overflow report");
     // 2026-11-03:上报后连接保留,由实现方裁旧保新
     expect(client.destroyed).toBe(false);
     expect(server.stats().overflows).toBe(1);

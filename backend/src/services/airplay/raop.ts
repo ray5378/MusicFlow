@@ -623,6 +623,25 @@ export async function raopTeardownProbe(host: string, port: number, timeoutMs = 
  *  - `stopped`:`streaming` 被外部置 false(flush / 换代)。 */
 export type BridgeStreamEndReason = "producer" | "send" | "destroy" | "stopped";
 
+/** [T-05] RAOP FLUSH 设备回执(MA `[STATUS] flushed head_unix_ms` 的等价观测)。
+ *  RAOP 没有独立的 `flushed` 动词:RTSP FLUSH 的 2xx 应答即「已冲刷」,
+ *  head 由本地 NTP 映射算出(设备若回报 `Audio-Latency` 一并记录)。 */
+export interface FlushAck {
+  /** 收到回执的墙钟(epoch ms)。 */
+  atMs: number;
+  /** RTSP 状态码。 */
+  status: number;
+  /** 回执对应的 RTP seq / 冻结 head(与请求 RTP-Info 同值)。 */
+  seq: number;
+  rtptime: number;
+  /** 冻结 head 的可听 host µs(null = 会话尚无 NTP 锚)。 */
+  headHostUs: number | null;
+  /** 设备回报的 audio-latency(帧);响应无该头 = null。 */
+  latencyFrames: number | null;
+  /** 发出 → 回执的往返耗时(ms)。 */
+  rttMs: number;
+}
+
 export class RaopPlayer {
   opts: RaopConnectOptions & { host: string; port: number; sampleRate: number };
   private rsa = false;
@@ -662,6 +681,10 @@ export class RaopPlayer {
   private keepaliveTimer: ReturnType<typeof setInterval> | null = null;
   /** 正在等响应的 RTSP 请求数:保活要避开,防止抢走别人等的响应包。 */
   private rtspInFlight = 0;
+  /** [T-05] FLUSH 回执等待在途(见 flush());在途时新 FLUSH 仍立即下发,不叠加等待者。 */
+  private flushInFlight = false;
+  /** [T-05] 最近一次 FLUSH 的设备回执(null = 尚未收到 / 超时 / 未发过)。 */
+  lastFlushAck: FlushAck | null = null;
   private sid: string;
   private clientInstance: string;
   private challenge: string;
@@ -2157,7 +2180,11 @@ export class RaopPlayer {
    *  2026-10-31(D6/P1)对齐 MA：**用户操作(seek/next/prev)恰 1 次 RTSP FLUSH、0 RECORD**。
    *  - 只冲刷接收端旧时间线,不重置 `seq`(RTP seq 跨曲/跨操作严格连续);
    *  - `rtptime` 取当前 `headTs`,供接收端按新映射重锚;新流首包 0xE0 marker 兜底;
-   *  - no-wait:flush 在推流路径上被同步调用,等回包会把音频节拍拖住(实测 HiVi 不答)。 */
+   *  - [T-05] 等设备回执(MA `[STATUS] flushed` 等价物):RTSP FLUSH 的 2xx 即确认,
+   *    回执里的 head(本地 NTP 映射)+ `Audio-Latency` 记入 `lastFlushAck`。
+   *    超时仍以 `RTSP_CLEANUP_TIMEOUT_MS`(2.5s)兜底且**绝不阻断** seek ——
+   *    HiVi 等接收端收下 FLUSH 但不回包,新流首包 0xE0 marker 仍会重锚。
+   *    回执等待在后台进行(调用方本就不 await),不拖慢音频节拍。 */
   async flush(): Promise<void> {
     this.started = false;
     this.streaming = false;
@@ -2166,11 +2193,53 @@ export class RaopPlayer {
     this.backlogSeq = 0;
     this.backlogHeadKey = -1;
     this.backlogTailKey = -1;
-    if (this.socket && !this.socket.destroyed) {
-      const rtptime = this.headTs >>> 0;
-      this.sendRtspNoWait("FLUSH", null, null, [["RTP-Info", `seq=${this.seq};rtptime=${rtptime}`]]);
-      log.info(`RAOP FLUSH (no-wait) seq=${this.seq} rtptime=${rtptime}`);
+    if (!this.socket || this.socket.destroyed) return;
+    const seq = this.seq;
+    const rtptime = this.headTs >>> 0;
+    const headHostUs = this.frozenHeadHostUs();
+    const extra: [string, string][] = [["RTP-Info", `seq=${seq};rtptime=${rtptime}`]];
+    // 上一轮回执未返回:本次仍立即下发(新 RTP-Info 不能被旧等待拖住),但不再叠加等待者。
+    if (this.flushInFlight) {
+      this.sendRtspNoWait("FLUSH", null, null, extra);
+      log.info(JSON.stringify({ ev: "flush-superseded", seq, rtptime, note: "previous-ack-in-flight" }));
+      return;
     }
+    this.flushInFlight = true;
+    const sentAtMs = Date.now();
+    try {
+      const res = await this.sendRtsp("FLUSH", null, null, extra);
+      const latency = parseInt(res.headers["audio-latency"] ?? "", 10);
+      const ack: FlushAck = {
+        atMs: Date.now(),
+        status: res.status,
+        seq,
+        rtptime,
+        headHostUs,
+        latencyFrames: Number.isFinite(latency) ? latency : null,
+        rttMs: Date.now() - sentAtMs,
+      };
+      this.lastFlushAck = ack;
+      log.info(JSON.stringify({ ev: "flush-ack", ...ack }));
+    } catch (e) {
+      // 设备收下 FLUSH 但不回包(实测 HiVi)或通道已断:不阻断 seek,留痕即可。
+      log.warn(JSON.stringify({
+        ev: "flush-ack-timeout",
+        seq,
+        rtptime,
+        rttMs: Date.now() - sentAtMs,
+        err: (e as Error)?.message ?? String(e),
+      }));
+    } finally {
+      this.flushInFlight = false;
+    }
+  }
+
+  /** [T-05] 冻结 head(即将下发的 `headTs`)的可听 host µs。
+   *  NTP 映射 = startNtp + (headTs − startTs)/rate;startNtp 尚未建立时返回 null。 */
+  private frozenHeadHostUs(): number | null {
+    if (this.startNtp <= 0n) return null;
+    const elapsed = (this.headTs - this.startTs) >>> 0;
+    return Number(ntpToHostUs(this.startNtp + ts2ntp(elapsed, this.opts.sampleRate)));
   }
 
   async stop(): Promise<void> {

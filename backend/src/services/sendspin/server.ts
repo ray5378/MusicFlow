@@ -84,7 +84,7 @@ import type { PairingStore } from "./pairingStore.js";
 import type { PairingCoordinator } from "./pairServer.js";
 import type { BridgeBoundaryReason } from "../airplay/bridgeChannel.js";
 import type { BridgeSocketSpec } from "./bridgeAttach.js";
-import { BRIDGE_PCM_BYTES_PER_SEC, BRIDGE_QUEUE_HARD_CAP_MS, bridgeSyncGroupTimelineEnabled } from "../airplay/rates.js";
+import { BRIDGE_DEVICE_LEAD_CAP_US, BRIDGE_PCM_BYTES_PER_SEC, BRIDGE_QUEUE_HARD_CAP_MS, bridgeSyncGroupTimelineEnabled } from "../airplay/rates.js";
 
 /** 桥投递句柄(sendspin 侧对一座桥的最小接口)。
  *  BridgeMember 满足该接口;单测用桩实现(纯内存)。 */
@@ -1616,13 +1616,14 @@ export class SendspinGroup {
     // 我们这两台设备的实测队列容量 maxQueueMs=4163ms（4.16s）。视界取 8s 时游标
     // 贴到 8.5s ⇒ 推给设备的内容超出其容量 ⇒ 设备直接丢弃 ⇒ inQMs=0、late 暴涨
     // （真机 iEAST cursorVsNow=8494 / horizonMs=8500 / inQMs=0 / late 17006）。
-    // [2026-11-25 13:06] 取 5s：视界必须 > (设备目标缓冲 3.5s + ring 存货 1.5s)，
-    // 否则游标一贴视界，投递速率就恒等于消费速率（1.0x），设备缓冲永远停在首灌
-    // 水平涨不上去（真机 13:03：inQMs 卡 1575 不涨、ring 空、budgetMs 想补但无货）。
-    // 设备持有 3.5s 仍 < 其容量 4.16s；切歌 lead 自适应到 3.9s。
-    const BRIDGE_FEED_CAP_US = 8_000_000;
+    // [2026-11-25 13:06] 视界必须 > (设备目标缓冲 3.5s + ring 存货 1.5s)，否则游标
+    // 一贴视界，投递速率就恒等于消费速率（1.0x），设备缓冲永远停在首灌水平涨不上去
+    // （真机 13:03：inQMs 卡 1575 不涨、ring 空、budgetMs 想补但无货）。
+    // [B19] 上沿收敛到 rates.ts 的 `BRIDGE_DEVICE_LEAD_CAP_US`（MA
+    // MAX_DEVICE_BUFFER_SECONDS=8s，全仓唯一源）：投递戳 ts' = ts − ahead ⇒
+    // `now + 8s + ahead` 换算到设备可听域恰好是「设备领先 8s」。
     for (const [deviceId, handle] of this.bridges) {
-      const horizonInit = now + BigInt(BRIDGE_FEED_CAP_US) + ahead;
+      const horizonInit = now + BigInt(BRIDGE_DEVICE_LEAD_CAP_US) + ahead;
       // [P0 2026-11-25 死锁根因] 游标缺失 ≠ 内容绝对 0。旧 `?? 0n` 在 start-seek
       // delete 游标后把游标当 0 与 uptime(≈296907s)相减 ⇒ 视界 now+5.5s 永远够不着
       // 环内 now+15s 的帧 ⇒ 每拍 cand=0、游标不推进 = 永久静音。缺失时给有效种子。
@@ -1634,7 +1635,7 @@ export class SendspinGroup {
       // silenceChunks 146、realigned 983 ⇒ 声音断续）。修法：阈值全部墙钟常量、互不回缩。
       const targetMs = Q_TARGET_MS;
       // 投递上沿：常量 8s，不随 backlog 伸缩（MA 桥喂 CLI 封顶）
-      let horizonFinal = now + BigInt(BRIDGE_FEED_CAP_US) + ahead;
+      let horizonFinal = now + BigInt(BRIDGE_DEVICE_LEAD_CAP_US) + ahead;
       // [2026-12-01 首波限流] 换代后按墙钟 1.5x 爬升上沿：首波 4s（设备可吞），
       // 约 9s 后追平 8.5s 常规视界。稳态(无 ramp 记录)完全不受影响。
       const rampBase = this.bridgeRampCapUs.get(deviceId);

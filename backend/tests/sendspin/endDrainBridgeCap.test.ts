@@ -51,13 +51,14 @@ describe("capEndDrainMs:曲末排空量的纯桥组投递上界(纯函数)", () 
     // 投递下沿全局上调 2.5s(2026-11-02)⇒ floor + ahead − ANCHOR_SAFE_LEAD
     // = 2500 + 800 − 800 = 2500,见 rates.ts 推导。
     expect(BRIDGE_END_DRAIN_MARGIN_MS).toBe(2_500);
-    // 队列硬上限 16s(2026-11-02:消灭稳态 8s 积压 ⇒ recv-overflow),见 rates.ts。
-    expect(BRIDGE_QUEUE_HARD_CAP_MS).toBe(16_000);
-    // 🔴 排空上限必须留在 8s 且**不跟随**队列硬上限:2500 已从「需求」里减过,这里再减
+    // [B19] 队列硬上限 8s(对齐 MA MAX_DEVICE_BUFFER_SECONDS),见 rates.ts。
+    expect(BRIDGE_QUEUE_HARD_CAP_MS).toBe(8_000);
+    // 🔴 排空上限必须留在 8s 且**独立于**队列硬上限:2500 已从「需求」里减过,这里再减
     //    一次就会每首歌砍掉约 2.5s 真实音频;而抬到 16s 则每首歌结尾白等 ≈8s
-    //    (设备侧真实可播音频只有 8s 量级,推导见 rates.ts)。
+    //    (设备侧真实可播音频只有 8s 量级,推导见 rates.ts)。两者当前同为 8s,
+    //    但语义不同(体验等待上限 vs 安全断连阈值),不得互相推导。
     expect(BRIDGE_END_DRAIN_SAFE_MAX_MS).toBe(8_000);
-    expect(BRIDGE_END_DRAIN_SAFE_MAX_MS).toBeLessThan(BRIDGE_QUEUE_HARD_CAP_MS);
+    expect(BRIDGE_END_DRAIN_SAFE_MAX_MS).toBeLessThanOrEqual(BRIDGE_QUEUE_HARD_CAP_MS);
   });
 
   it("纯桥组 + 真机实测排空需求 9784ms ⇒ min(9784−2500, 8000) = 7284ms", () => {

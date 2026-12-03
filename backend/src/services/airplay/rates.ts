@@ -46,8 +46,22 @@ export const RESAMPLE_GROUP_DELAY_MS = 0.3627;
 export const BRIDGE_COLD_START_LEAD_US = 4_500_000;
 /** 热启动 lead:已连接会话 flush-refill。 */
 export const BRIDGE_WARM_START_LEAD_US = 2_500_000;
-/** 桥成员持续缓冲下限(进 commonSendAheadUs 的唯一桥相关量)。 */
-export const BRIDGE_MIN_BUFFER_US = 1_000_000;
+
+/** [B19] 设备领先上限(µs)= 8s,**对齐 MA `MAX_DEVICE_BUFFER_SECONDS = 8.0`**。
+ *
+ *  MA 的语义是「写入限速」而非断连红线:设备已收未播(可听域领先)超过该值就 sleep,
+ *  绝不把内容一次性倾倒进接收端。本仓对应 `sendspin/server.ts::bridgeBroadcastTick`
+ *  的投递上沿 `horizon = now + 本值 + sendAhead`(投递戳 ts' = ts − sendAhead ⇒
+ *  设备侧可听领先恰为 8s);超过即不再推进游标,等设备消化。
+ *
+ *  🔴 与 `BRIDGE_QUEUE_HARD_CAP_MS` 语义不同:那里是「桥侧真卡死」的安全断连阈值,
+ *  这里是「正常供给」的水位上限。不要把两者合并成一个值。
+ *
+ *  D15:MA 另有一条 `min_buffer = 1000ms` 的**持续供给下限**(仅首块由 required_lead
+ *  另算)。本仓不单独消费该下限 —— 投递下沿 `BRIDGE_PUSH_FLOOR_US(2.5s)` + 桥侧
+ *  `inQueueTargetUs(3s)` 水位伺服结构性保证「设备手里始终 ≥1s」,故旧的
+ *  `BRIDGE_MIN_BUFFER_US` 死常量已删除。 */
+export const BRIDGE_DEVICE_LEAD_CAP_US = 8_000_000;
 
 /** 既有锚点安全提前量(纯 sendspin 组的钳制值;bridge 存在时必须绕过该截断 ——
  *  桥成员 lead 只走 bridgeStartLeadUs 进 anchorLead,绝不并入 commonSendAheadUs,
@@ -87,24 +101,27 @@ export const BRIDGE_PCM_BYTES_PER_SEC = 192_000;
 
 /** 发送端高水位:告警线(2s × 192000B/s ≈ 384KB)。 */
 export const BRIDGE_QUEUE_HIGH_WATER_MS = 2_000;
-/** 发送端硬上限:断连线(16s × 192000B/s ≈ 3MB;禁止丢最旧帧,直接断连重退避)。
+/** 发送端硬上限:桥侧真卡死时断连线(8s × 192000B/s ≈ 1.5MB;禁止丢最旧帧,
+ *  直接断连重退避)。**B19:16s → 8s,对齐 MA 的设备领先上限量级。**
  *
- *  🔴 为什么是 16s(2026-11-02 240 真机 2h 日志):两侧水位必须**同阶**,而且必须
- *  盖住「组泵设计领先量」——
- *   - 组泵按设备 `buffer_capacity × 0.6` 预填充(实测 3395648B ⇒ ≈10.6s),再叠
- *     投递窗口,实测 `bridge-window.tailVsHiUs` p50=7.57s、p99/max=**11.96/11.97s**;
- *   - 接收侧积压实测 p50=7.63s、p90=7.75s、max=7.98s —— **稳态就贴着 8s 红线**,
- *     任何抖动/换代批量都会越过 8000ms 触发 `recv-overflow`(2h 共 83 次,backlog
- *     全部 8001~8025ms)。
- *  ⇒ 8s 与设计领先量结构性矛盾;16s 给 p99(11.96s)留 4s 余量,又不至于让「对端
- *  真的不读」的故障被拖到几分钟才暴露(内存代价 3MB/会话)。 */
-export const BRIDGE_QUEUE_HARD_CAP_MS = 16_000;
-/** airplay 接收侧 PCM 积压上限(§4.4:同 48k 口径;超过断连报 overflow,让发送侧重连)。
+ *  为什么现在可以取 8s(2026-11-02 取 16s 的旧理由已失效):
+ *   - 旧 16s 是为了盖住旧「拉模式」的稳态积压(p99 11.96s);2026-11-25 起投递改为
+ *     广播路径(逐设备游标 + 泵反压 + 水位伺服),设备领先已由
+ *     `BRIDGE_DEVICE_LEAD_CAP_US(8s)` 显式钳住,稳态 inQueue 目标只有 3s;
+ *   - 本常量统计的是**桥侧 unix socket 发送队列**(子进程不读才涨),不是设备缓冲;
+ *     正常供给下恒接近 0,涨到 8s 就是真卡死 —— 越早断连越早换一代重锚;
+ *   - 字节口径常量 `BRIDGE_QUEUE_HARD_CAP_BYTES(1536KB)` 本来就是 8s,旧 MS 值
+ *     16s 与它不一致,本次恢复同源。 */
+export const BRIDGE_QUEUE_HARD_CAP_MS = 8_000;
+/** airplay 接收侧 PCM 积压上限(§4.4:同 48k 口径)。**B19:16s → 8s。**
  *
- *  与 `BRIDGE_QUEUE_HARD_CAP_MS` 同值:接收侧必须容得下发送侧允许排队的量,否则
- *  发送侧还在正常排队、接收侧先断连,必然形成「overflow → 换代 → 再 overflow」循环
- *  (2h 日志:83 次 overflow → 85 次 session 断开 → 207 个 generation)。 */
-export const BRIDGE_RECEIVE_OVERFLOW_MS = 16_000;
+ *  与设备领先上限(8s)同值:接收端缓冲不该长期超过 MA 的 MAX_DEVICE_BUFFER_SECONDS,
+ *  否则「设备已收未播」越过 8s 后继续堆积只会放大后续裁旧的可闻缺口。
+ *
+ *  ⚠️ 超限动作已不是断连:bridgeServer 只 `onOverflow`(bridgeSession 裁旧保新到
+ *  `BRIDGE_OVERFLOW_KEEP_MS=2s`,会话保留)。故旧注释「两侧必须同值否则单侧先断」
+ *  不再成立 —— 这里只是把「最多允许设备持有 8s」这条 MA 契约落成最后一道兜底。 */
+export const BRIDGE_RECEIVE_OVERFLOW_MS = 8_000;
 /** 心跳间隔(发送端;接收端 2s 无帧判 stalled,间隔须显著小于该值)。 */
 export const BRIDGE_HEARTBEAT_INTERVAL_MS = 1_000;
 /** 接收端「疑似断帧」判定:2s 未收到任何帧(§4.2)。
