@@ -30,6 +30,8 @@ export async function pairNewDevice(opts: {
   port: number;
   /** controller 配对标识（DACP-ID，同时是 6a 设备侧 id 的 wire 名）。 */
   controllerId: string;
+  /** [A18] 该设备稳定 Active-Remote（由 MAC 派生；缺省回落旧常量，仅兼容）。 */
+  activeRemote?: string;
   pin: string;
   onNewControllerSeed?: (seedHex: string) => void;
   timeoutMs?: number;
@@ -41,7 +43,7 @@ export async function pairNewDevice(opts: {
     // 流阶段（SETUP/RECORD）仍用 hkp:2（见 ap2Stream.commonHeaders）。
     const common: RtspCommonHeaders = {
       dacpId: opts.controllerId,
-      activeRemote: "ap0000000000",
+      activeRemote: opts.activeRemote || "ap0000000000",
       hkp: 3,
       clientName: "MusicFlow",
     };

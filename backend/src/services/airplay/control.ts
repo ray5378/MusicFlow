@@ -1440,6 +1440,8 @@ export async function pairAirPlayDevice(deviceId: string, pin: string): Promise<
       host: dev.host,
       port: AP2_PAIR_PORT,
       controllerId: getAirPlayControllerId(),
+      // [A18] 每台设备稳定 Active-Remote（与播放会话一致），不再全设备同一常量。
+      activeRemote: activeRemoteForDevice(deviceId),
       pin: pinText,
       timeoutMs: AP2_PAIR_TIMEOUT_MS,
       onNewControllerSeed: () => {
