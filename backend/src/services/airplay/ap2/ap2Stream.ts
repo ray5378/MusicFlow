@@ -43,6 +43,15 @@ import {
 import { createLogger } from "../../../utils/logger.js";
 import { isReceiverTakeoverError } from "../takeover.js";
 import { rtspUrlHost } from "../hostAddr.js";
+import {
+  encodeMetadata,
+  formatProgressLine,
+  MD_DELAY_STARTUP_SAMPLES,
+  MD_DELAY_SWITCH_SAMPLES,
+  MD_PROGRESS_AUDIBLE_DELAY_MS,
+  MD_PROGRESS_KEEPALIVE_MS,
+  type AirPlayMetadata,
+} from "../metadata.js";
 
 export const AP2_REALTIME_STREAM_TYPE = 96;
 export const AP2_ALAC_CODEC = 2;
@@ -206,6 +215,17 @@ export class Ap2StreamSession {
   private readonly trace: Ap2OpenTrace | null;
   /** /feedback 心跳定时器（单飞：上一拍未收敛不叠加下一拍）。 */
   private feedbackTimer: ReturnType<typeof setTimeout> | null = null;
+  // ---- [T-08] Now Playing 元数据 / 封面 / PROGRESS(与 RAOP 同一 SET_PARAMETER 契约)----
+  /** 当前曲目身份(进度重发需要时长)。 */
+  private metadata: AirPlayMetadata | null = null;
+  /** 本曲已发送的音频时长(秒;每发 1 包 += spf/rate,换曲时归零)。 */
+  private positionSec = 0;
+  /** 本曲起点 RTP 时间戳(进度三元组以它为曲目零点)。 */
+  private progressBaseTs = 0;
+  /** 上次进度位置(秒;相差 <2s 默认不重发,与 RAOP 同口径)。 */
+  private lastProgressSentSec = Number.NEGATIVE_INFINITY;
+  private mdFirstProgressTimer: ReturnType<typeof setTimeout> | null = null;
+  private mdProgressTimer: ReturnType<typeof setInterval> | null = null;
   /** 连续 /feedback 超时次数（成功清零；达上限判控制面死）。 */
   private feedbackMisses = 0;
   /** 控制面已判死（feedback 连续 3 次超时）—— 供桥侧可用性判定。 */
@@ -483,6 +503,11 @@ export class Ap2StreamSession {
       off += this.encoder.frameBytes;
     }
     this.carry = Buffer.from(buf.subarray(off));
+    // [T-08] 只按**实际发出的包数**推进内容位置(进度上报的唯一样本来源)。
+    if (sent > 0) {
+      const outRate = this.info?.agreedRate ?? this.opts.sourceRate;
+      this.positionSec += (sent * this.opts.spf) / outRate;
+    }
     return sent;
   }
 
@@ -575,6 +600,100 @@ export class Ap2StreamSession {
       if (isReceiverTakeoverError(e)) this.takeoverSeen = true;
       log.warn(`[airplay-ap2] volume SET_PARAMETER failed: dev=${this.opts.controllerId} db=${value.toFixed(2)} err=${e.message}`);
     });
+  }
+
+  // ---- [T-08] Now Playing 元数据 / 封面 / PROGRESS ----
+  // AP2 与 RAOP 共用同一可观测契约(MA/cliairplay 同源):
+  //   - 文本:SET_PARAMETER + application/x-dmap-tagged,body = DMAP mlit;
+  //   - 封面:SET_PARAMETER + image/jpeg|png;
+  //   - 进度:SET_PARAMETER + text/parameters,body = `progress: display/pos/end`;
+  // 全部是旁路能力:失败只记 lastError(与音量路径同纪律),绝不拆能出声的会话。
+
+  /** 推当前曲目文本元数据,并按需启停 PROGRESS(可听时刻后首条 + 25s keep-alive)。 */
+  sendMetadata(
+    meta: AirPlayMetadata,
+    opts: { wantText?: boolean; wantProgress?: boolean } = {},
+  ): void {
+    const client = this.client;
+    if (!client || this.state !== "open") return;
+    this.metadata = meta;
+    // 新身份 = 新曲目:进度零点取当前 RTP 时间戳(会话首曲为 0,暖复用换曲为已推进值)。
+    this.positionSec = 0;
+    this.progressBaseTs = this.sender?.timestamp ?? 0;
+    this.lastProgressSentSec = Number.NEGATIVE_INFINITY;
+    this.clearMetadataTimers();
+    if (opts.wantText !== false) {
+      const body = encodeMetadata(meta);
+      this.sendSetParameter(client, body, "application/x-dmap-tagged");
+      log.info(`[airplay-ap2] SET_PARAMETER metadata title=${JSON.stringify(meta.title ?? "")} artist=${JSON.stringify(meta.artist ?? "")} album=${JSON.stringify(meta.album ?? "")} bytes=${body.length}`);
+    }
+    if (opts.wantProgress !== false) {
+      this.mdFirstProgressTimer = setTimeout(() => {
+        this.mdFirstProgressTimer = null;
+        if (this.state === "open") this.sendProgress({ startup: true, force: true });
+      }, MD_PROGRESS_AUDIBLE_DELAY_MS);
+      this.mdFirstProgressTimer.unref?.();
+      this.mdProgressTimer = setInterval(() => {
+        if (this.state === "open") this.sendProgress({ startup: false });
+      }, MD_PROGRESS_KEEPALIVE_MS);
+      this.mdProgressTimer.unref?.();
+    }
+  }
+
+  /** 推封面(调用方负责取字节/判 mime)。 */
+  sendArtwork(data: Buffer, mime: string): void {
+    const client = this.client;
+    if (!client || this.state !== "open" || !data.length) return;
+    this.sendSetParameter(client, data, mime);
+    log.info(`[airplay-ap2] SET_PARAMETER artwork mime=${mime} bytes=${data.length}`);
+  }
+
+  /** 推进度:`progress: display/pos/end`(RTP 采样位置;display = 曲目零点 − 提前量)。 */
+  sendProgress(
+    opts: { startup?: boolean; force?: boolean; positionSec?: number; durationSec?: number } = {},
+  ): boolean {
+    const client = this.client;
+    if (!client || this.state !== "open") return false;
+    const rate = this.info?.agreedRate ?? this.opts.sourceRate;
+    const posSec = Math.max(0, opts.positionSec ?? this.positionSec);
+    const durSec = opts.durationSec ?? this.metadata?.durationSec ?? 0;
+    if (!opts.force && Number.isFinite(this.lastProgressSentSec)
+      && Math.abs(posSec - this.lastProgressSentSec) < 2) return false;
+    const start = this.progressBaseTs >>> 0;
+    const delay = opts.startup ? MD_DELAY_STARTUP_SAMPLES : MD_DELAY_SWITCH_SAMPLES;
+    const display = (start - delay) >>> 0;
+    const pos = Math.max(start + Math.round(posSec * rate), start) >>> 0;
+    const end = durSec > 0 ? (start + Math.round(durSec * rate)) >>> 0 : pos;
+    this.sendSetParameter(client, formatProgressLine(display, pos, end), "text/parameters");
+    this.lastProgressSentSec = posSec;
+    log.info(`[airplay-ap2] SET_PARAMETER progress=${display}/${pos}/${end} (${posSec.toFixed(1)}s/${durSec.toFixed(1)}s)`);
+    return true;
+  }
+
+  /** SET_PARAMETER 公共出口(RTP-Info 指向本曲起点,与 RAOP 的 baseTs 同口径)。 */
+  private sendSetParameter(
+    client: Ap2RtspClient,
+    body: Buffer | string,
+    contentType: string,
+  ): void {
+    void client.request({
+      method: "SET_PARAMETER",
+      url: `rtsp://${rtspUrlHost(this.opts.host)}/${this.streamConnId}`,
+      common: this.commonHeaders(),
+      contentType,
+      body,
+      extraHeaders: { "RTP-Info": `rtptime=${this.progressBaseTs >>> 0}` },
+      timeoutMs: 5000,
+    }).catch((e: Error) => {
+      this.lastError = e.message;
+      if (isReceiverTakeoverError(e)) this.takeoverSeen = true;
+      log.warn(`[airplay-ap2] SET_PARAMETER ${contentType} failed: dev=${this.opts.controllerId} err=${e.message}`);
+    });
+  }
+
+  private clearMetadataTimers(): void {
+    if (this.mdFirstProgressTimer) { clearTimeout(this.mdFirstProgressTimer); this.mdFirstProgressTimer = null; }
+    if (this.mdProgressTimer) { clearInterval(this.mdProgressTimer); this.mdProgressTimer = null; }
   }
 
   /** [P1-12] 原地 FLUSH:通知接收端丢弃已排队音频,**不拆会话/不重 RECORD**。
@@ -706,6 +825,7 @@ export class Ap2StreamSession {
   /** 资源回收（幂等）：摘监听 → 停定时器 → 关 socket。 */
   private cleanup(): void {
     this.stopFeedback();
+    this.clearMetadataTimers();
     const client = this.client;
     if (client) {
       client.removeListener("close", this.onClientClose);

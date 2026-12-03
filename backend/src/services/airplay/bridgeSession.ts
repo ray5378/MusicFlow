@@ -72,7 +72,7 @@ import {
 // 对标 MA playback.py:90 ANCHOR_REBASE_SIGNIFICANT_US(值 500_000,语义=锚点移动
 // 超 500ms 才算显著偏移)—— 广播游标跳转与 pacing rebase 共用同一「显著」阈值。
 import { CURSOR_JUMP_BEHIND_US } from "../sendspin/contentDemand.js";
-import { fetchArtwork, type BridgeMetadataPayload } from "./metadata.js";
+import { fetchArtwork, type AirPlayMetadata, type BridgeMetadataPayload } from "./metadata.js";
 import {
   PolyphaseResampler,
   floatToPcmS16,
@@ -1229,6 +1229,10 @@ export interface Ap2SessionLike {
   pump(pcm: Buffer): number;
   /** 下发接收端音量(dB,0..-144);失败由实现自行记录,不得拆会话。假件可省略。 */
   setVolumeDb?(db: number): void;
+  /** [T-08] Now Playing 文本元数据(AP2 与 RAOP 同一 SET_PARAMETER 契约)。假件可省略。 */
+  sendMetadata?(meta: AirPlayMetadata, opts?: { wantText?: boolean; wantProgress?: boolean }): void;
+  /** [T-08] 封面(SET_PARAMETER + image/*)。假件可省略。 */
+  sendArtwork?(data: Buffer, mime: string): void;
   /** TEARDOWN + 资源回收(幂等)。 */
   close(): Promise<void>;
   /** [P1-12] 原地 FLUSH(不拆会话;seek/手动换曲恰 1 次)。假件可省略。 */
@@ -1503,8 +1507,6 @@ export class BridgeSession {
   private ap2LinkLoss: string | null = null;
   /** 因 sendAt 过久被丢弃的 AP2 块数(诊断口径,与 RAOP 的 latePackets 并列)。 */
   private ap2LateSkips = 0;
-  /** AP2 出口没有元数据通道:只记一次 debug,避免每曲刷日志。 */
-  private ap2MetadataSkippedLogged = false;
   private server: BridgeServer | null = null;
   private closed = false;
   private readonly waitDataMs: number;
@@ -1758,23 +1760,17 @@ export class BridgeSession {
   }
 
   /** 下发当前曲目 Now Playing(文本 + 时长 + 异步封面)。
-   *  ⚠️ 必须在 streamBridge 之后调用:那里才把 baseTs/startTs 写定,sendMetadata 的
-   *  RTP-Info 才有正确的曲目起点;RECORD 后立刻发会带 rtptime=0。
-   *  AP2 出口(ap2-*)没有元数据通道:跳过并只记一次 debug。 */
+   *  ⚠️ RAOP 必须在 streamBridge 之后调用:那里才把 baseTs/startTs 写定,
+   *  RTP-Info 才有正确的曲目起点;AP2 在 runAp2Output 起跑前调用(会话已 open)。
+   *  AP2 与 RAOP 共用同一 SET_PARAMETER 契约(见 ap2/ap2Stream.sendMetadata)。 */
   private pushNowPlaying(): void {
-    if (this.isAp2) {
-      if (!this.ap2MetadataSkippedLogged) {
-        this.ap2MetadataSkippedLogged = true;
-        log.debug(`[airplay-bridge] AP2 会话无 Now Playing 元数据通道 device=${this.deviceId}(跳过)`);
-      }
-      return;
-    }
     const meta = this.opts.metadata;
-    const player = this.player;
-    if (!meta || !player) return;
+    const target = this.isAp2 ? this.ap2Session : this.player;
+    if (!meta || !target) return;
     if (!meta.title && !meta.artist && !meta.album && !meta.durationSec) return;
+    const active = (): boolean => (this.isAp2 ? this.ap2Session : this.player) === target;
     try {
-      player.sendMetadata(
+      target.sendMetadata?.(
         { title: meta.title, artist: meta.artist, album: meta.album, durationSec: meta.durationSec },
         { wantProgress: true },
       );
@@ -1782,10 +1778,10 @@ export class BridgeSession {
       log.warn(`push now playing failed device=${this.deviceId}: ${(e as Error)?.message || e}`);
       return;
     }
-    if (!meta.coverArtUrl) return;
-    // 封面异步取(失败静默);会话换代/关闭后不再往旧 player 发。
+    if (!meta.coverArtUrl || !target.sendArtwork) return;
+    // 封面异步取(失败静默);会话换代/关闭后不再往旧 target 发。
     void fetchArtwork(meta.coverArtUrl).then((art) => {
-      if (art && this.player === player && !this.closed) player.sendArtwork(art.data, art.mime);
+      if (art && active() && !this.closed) target.sendArtwork!(art.data, art.mime);
     });
   }
   /** AP2 建链:pair-verify(库内凭据)→ SETUP/RECORD → UDP 出口。
@@ -2785,6 +2781,8 @@ export class BridgeSession {
     // AP2 ⇒ runAp2Output(节拍 = A + i·spf/rate − L_eff,不加 RAOP_SAFETY_MS);
     // 否则落到下面的 RAOP streamBridge(语句一行不动)。
     if (this.ap2Session !== null) {
+      // [T-08] 会话已 open 且本代次已定锚:此刻下发 Now Playing(文本/封面/进度)。
+      this.pushNowPlaying();
       this.streamPromise = this.runAp2Output(plan);
       this.startStatsTick();
       return;

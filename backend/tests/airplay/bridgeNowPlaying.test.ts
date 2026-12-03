@@ -8,7 +8,7 @@
 //   ② 桥会话**已锚定**时 applyNowPlaying 立即下发文本(带 wantProgress)+ 异步封面;
 //   ③ 未锚定时不抢发 —— 必须等 streamBridge 写定 baseTs/startTs 后由 pushNowPlaying 发
 //      (否则 RTP-Info 的 rtptime 是 0);
-//   ④ AP2 出口没有元数据通道 ⇒ 跳过且不报错。
+//   ④ AP2 出口与 RAOP 共用同一 SET_PARAMETER 元数据契约(不再跳过)。
 import "../plugins/_env.js";
 
 import { describe, expect, it, vi } from "vitest";
@@ -102,12 +102,24 @@ describe("BridgeSession Now Playing", () => {
     expect(player.sendArtwork).not.toHaveBeenCalled();
   });
 
-  it("AP2 出口:无元数据通道 ⇒ 跳过", () => {
+  it("AP2 出口:与 RAOP 同一契约,向 AP2 会话下发文本 + 封面", async () => {
     const s = makeSession({ protocol: "ap2-realtime" });
-    const player = fakePlayer();
-    attach(s, player, true);
+    const ap2 = fakePlayer();
+    attach(s, null, true);
+    (s as unknown as { ap2Session: unknown }).ap2Session = ap2;
+    s.applyNowPlaying({ title: "T", artist: "A", durationSec: 90, coverArtUrl: "http://x/a.jpg" });
+    expect(ap2.sendMetadata).toHaveBeenCalledWith(
+      { title: "T", artist: "A", album: undefined, durationSec: 90 },
+      { wantProgress: true },
+    );
+    await flush();
+    expect(ap2.sendArtwork).toHaveBeenCalledWith(ART.data, "image/jpeg");
+  });
+
+  it("AP2 出口:会话尚未建立 ⇒ 静默跳过,不报错", () => {
+    const s = makeSession({ protocol: "ap2-realtime" });
+    attach(s, fakePlayer(), true);
     s.applyNowPlaying({ title: "T" });
-    expect(player.sendMetadata).not.toHaveBeenCalled();
   });
 
   it("空元数据:不下发(避免清空设备 Now Playing)", () => {
