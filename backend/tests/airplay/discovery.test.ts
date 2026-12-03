@@ -42,6 +42,8 @@ import {
   rescanAirPlayDevices,
   getAirPlayDevices,
   getAirPlayDevice,
+  getAirPlaySetForDevice,
+  resolveAirPlayEndpoints,
   addPersistedAirPlayDevice,
   removeAirPlayDevice,
   onAirPlayEvent,
@@ -168,6 +170,40 @@ describe("设备解析与事件", () => {
     M.browsers[0].emit("up", svc());
     expect(events.length).toBe(3); // alive + byebye + alive
     expect(events[2].type).toBe("alive");
+  });
+
+  it("P1-10:解析 psgid/psgtp/pgmid/psgsz/gpn/tsid 并派生 set 归属", () => {
+    startAirPlayDiscovery();
+    M.browsers[0].emit("up", svc({
+      name: "ATVDEV@Apple TV",
+      fqdn: "ATVDEV@Apple TV._raop._tcp.local",
+      addresses: ["192.168.10.40"],
+      txt: { et: "0,1", psgid: "SET1", psgtp: "1", pgmid: "0", psgsz: "2", gpn: "客厅" },
+    }));
+    M.browsers[0].emit("up", svc({
+      name: "HPDEV@HomePod",
+      fqdn: "HPDEV@HomePod._raop._tcp.local",
+      addresses: ["192.168.10.41"],
+      txt: { et: "0,1", psgid: "SET1", psgtp: "1", pgmid: "1", psgsz: "2" },
+    }));
+
+    const atv = getAirPlayDevice("ATVDEV")!;
+    const hp = getAirPlayDevice("HPDEV")!;
+    expect(atv.psgid).toBe("SET1");
+    expect(atv.pgmid).toBe("0");
+    expect(atv.set).toMatchObject({
+      id: "SET1",
+      kind: "home-theater",
+      role: "carrier",
+      carrierId: "ATVDEV",
+      endpoints: ["HPDEV"],
+      silentMemberId: "ATVDEV",
+      rendersAudio: false,
+      roomName: "客厅",
+    });
+    expect(hp.set?.rendersAudio).toBe(true);
+    expect(getAirPlaySetForDevice("ATVDEV")?.endpoints).toEqual(["HPDEV"]);
+    expect(resolveAirPlayEndpoints("ATVDEV")).toEqual(["HPDEV"]);
   });
 
   it("txt-update / srv-update 走同一条 upsert", () => {

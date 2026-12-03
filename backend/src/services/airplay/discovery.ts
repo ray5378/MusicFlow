@@ -19,6 +19,13 @@ import net from "node:net";
 import { createLogger } from "../../utils/logger.js";
 import { bridgeHealth } from "./bridgeHealth.js";
 import { getSetting, setSetting } from "../settings.js";
+import {
+  deriveAirPlaySets,
+  setForDevice,
+  type AirPlaySetInfo,
+  type AirPlaySetKind,
+  type AirPlaySetRole,
+} from "./sets.js";
 
 const log = createLogger("AIRPLAY");
 
@@ -31,6 +38,18 @@ export interface AirPlayAp2Info {
   gid?: string;        // TXT gid — 分组 id(AirPlay 2 多房间用,本课题不用)
   model?: string;
   lastSeen: number;    // ms epoch
+}
+
+/** [P1-10] 设备在 set/pair 中的可观测归属(供 UI/桥查端点,不改变设备表主键)。 */
+export interface AirPlaySetMembership {
+  id: string;
+  kind: AirPlaySetKind;
+  role: AirPlaySetRole;
+  carrierId: string;
+  endpoints: string[];
+  silentMemberId?: string;
+  rendersAudio: boolean;
+  roomName?: string;
 }
 
 export interface AirPlayDevice {
@@ -46,6 +65,21 @@ export interface AirPlayDevice {
   /** TXT md — 元数据能力:「0」文本 /「1」封面 /「2」PROGRESS(RAOP,P1-06)。
    *  缺省 = 设备未广播;发送侧按全开处理(见 metadata.parseWantsMetadata)。 */
   md?: string;
+  // ---- [P1-10] Home Theater / Stereo Pair 稳定键(MA parse_set_membership 同源)----
+  /** TXT psgid — Apple TV set id(稳定,不随会话变化)。 */
+  psgid?: string;
+  /** TXT psgtp — set 类型;"1" = Home Theater。 */
+  psgtp?: string;
+  /** TXT pgmid — set 内位置:0=carrier(Apple TV),>0=speaker。 */
+  pgmid?: string;
+  /** TXT psgsz — set 成员数量。 */
+  psgsz?: string;
+  /** TXT gpn — 房间名(播放器显示名优先)。 */
+  gpn?: string;
+  /** TXT tsid — Stereo Pair id。 */
+  tsid?: string;
+  /** 推导后的 set 归属(getAirPlayDevices 时刷新;不在 mDNS 层持久化)。 */
+  set?: AirPlaySetMembership;
   flags?: string;
   supportsRsa: boolean;// et contains "1"
   /** 该设备是否具备 AirPlay 2 能力(= 同时广播 `_airplay._tcp` 且 protovers ≥ 1.1)。
@@ -402,6 +436,12 @@ function upsert(svc: Service, available = true): void {
     et: et || undefined,
     am: txt.am || txt["am"] || undefined,
     md: txt.md || txt["md"] || undefined,
+    psgid: txt.psgid || txt["psgid"] || undefined,
+    psgtp: txt.psgtp || txt["psgtp"] || undefined,
+    pgmid: txt.pgmid || txt["pgmid"] || undefined,
+    psgsz: txt.psgsz || txt["psgsz"] || undefined,
+    gpn: txt.gpn || txt["gpn"] || undefined,
+    tsid: txt.tsid || txt["tsid"] || undefined,
     flags: txt.flags !== undefined ? txt.flags : undefined,
     supportsRsa: et.includes("1"),
     supportsAp2: false, // 由 applyAp2 填(取决于是否有 `_airplay._tcp` 能力)
@@ -552,6 +592,28 @@ export function rescanAirPlayDevices(windowMs = 2500): Promise<void> {
   });
 }
 
+/** [P1-10] 把 set/pair 归属写到设备快照上(纯派生;每次读刷新,避免陈旧)。 */
+function annotateSets(list: AirPlayDevice[]): AirPlayDevice[] {
+  for (const d of list) d.set = undefined;
+  for (const s of deriveAirPlaySets(list)) {
+    for (const id of s.members) {
+      const d = list.find((x) => x.id === id);
+      if (!d) continue;
+      d.set = {
+        id: s.id,
+        kind: s.kind,
+        role: s.roles[id] ?? "speaker",
+        carrierId: s.carrierId,
+        endpoints: s.endpoints,
+        silentMemberId: s.silentMemberId,
+        rendersAudio: s.rendersAudio[id] !== false,
+        roomName: s.roomName,
+      };
+    }
+  }
+  return list;
+}
+
 /** Current device list (with staleness applied at read time). */
 export function getAirPlayDevices(): AirPlayDevice[] {
   const now = Date.now();
@@ -565,7 +627,7 @@ export function getAirPlayDevices(): AirPlayDevice[] {
     }
     if (now - d.lastSeen > STALENESS_MS) d.available = false;
   }
-  return Array.from(devices.values());
+  return annotateSets(Array.from(devices.values()));
 }
 
 export function getAirPlayDevice(id: string): AirPlayDevice | undefined {
@@ -577,7 +639,23 @@ export function getAirPlayDevice(id: string): AirPlayDevice | undefined {
   } else if (Date.now() - d.lastSeen > STALENESS_MS) {
     d.available = false;
   }
-  return d;
+  return annotateSets(Array.from(devices.values())).find((x) => x.id === id);
+}
+
+/** [P1-10] 查设备所属 set/pair(Home Theater 优先;无归属返回 undefined)。 */
+export function getAirPlaySetForDevice(id: string): AirPlaySetInfo | undefined {
+  return setForDevice(Array.from(devices.values()), id);
+}
+
+/** [P1-10] 播放应落到哪些物理端点:
+ *  - Home Theater carrier → speakers(Apple TV 不出声,silent_member 保留);
+ *  - Stereo Pair → 两台;
+ *  - 普通设备 → 自身。
+ *  桥/组在具备真机 set 语义后可据此按 endpoint 建 transport。 */
+export function resolveAirPlayEndpoints(id: string): string[] {
+  const set = getAirPlaySetForDevice(id);
+  if (set) return set.endpoints;
+  return devices.has(id) ? [id] : [];
 }
 
 /** Insert a device restored from DB (offline until mDNS rediscovers it). */
