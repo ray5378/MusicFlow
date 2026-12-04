@@ -101,6 +101,8 @@ import { createLogger } from "../../utils/logger.js";
 import { PlayerRing } from "../playerHost/playerRing.js";
 import { playerIsolationEnabled } from "../playerHost/isolationFlag.js";
 import { dataPlaneLivenessAction } from "./dataPlaneLiveness.js";
+import { bridgeRecoveryConfigFromEnv, shouldDeferHandshakeUntilFirstAudio, shouldEarlyRehandshakeOnSendErrors, shouldRehandshakeBeforeFirstPacket } from "./bridgeRecovery.js";
+import { capAnchorLeadForZeroTiming, shouldFlushOnBoundary, zeroTimingStartDelayUs } from "./bridgeStartGuards.js";
 
 /**
  * exp4 实验开关(全部缺省关闭 = 现行为):
@@ -893,6 +895,8 @@ export function planBridgeAnchor(opts: {
   /** E2 实验:forceNow = now 锚(anchorUs = now),首包即发;
    *  泵 lead 段相对组时间线提前播,对齐器以该锚点为零点(见 maybeBeginStream)。 */
   forceNow?: boolean;
+  /** [2026-12-04] 设备从不发 timing(timingCount===0)⇒ 自锚 lead 需钳制。 */
+  zeroTiming?: boolean;
   /** D7(2026-11-01):同组已发布的共享锚点(见 BridgeGroupAnchorRegistry)。
    *  仅 forceNow 分支消费;缺省 = 本会话自行取 now 锚(旧行为)。 */
   groupAnchorUs?: bigint;
@@ -1068,6 +1072,17 @@ export function planBridgeAnchor(opts: {
       anchorUs = floorUs;
       reAnchored = true;
     }
+  }
+  // [2026-12-04] 零 timing 设备(从不发 NTP 心跳,如 GGMM)自锚时钳制首锚提前量:
+  // 深积压会把 lead 顶到 3.9s(240 实证),设备按「到包即播」提前 3.7s 开播。
+  // 仅在**无共享组锚**时钳制 —— 有组锚必须跟组,否则明显脱组。
+  if (opts.zeroTiming === true && opts.groupAnchorUs === undefined) {
+    anchorUs = capAnchorLeadForZeroTiming({
+      anchorUs,
+      nowUs: opts.nowUs,
+      timingCount: 0,
+      minSafeUs: opts.nowUs + lUs + safetyUs,
+    });
   }
   // [2026-11-25 12:02] 恢复：映射锚点吃成员补偿（见下）。原 10:49 的移出改动
   // 导致补偿彻底失效（真机 12:00 实证），已回退。
@@ -1451,6 +1466,12 @@ export interface BridgeSessionOpts {
   encryption?: "auto" | "on" | "off";
   /** [B08] AirPlay 访问密码(401 Digest 认证);子进程只消费,来源是主进程 settings。 */
   raopPassword?: string;
+  /** [2026-12-04] 恢复期(设备上线补桥/数据面重建/resume 补建)不重推初始音量。
+   *  GGMM 实证:恢复时 RECORD 后立刻 SET_PARAMETER volume 会话被设备当场关掉。 */
+  suppressInitialVolume?: boolean;
+  /** [2026-12-04] ①(推迟变体)恢复期等首帧 AUDIO 再握手:把 RECORD 贴到首包,
+   *  避免泵预填 8~12s 期间设备"10s 没收声关音频口"。AP2 会话忽略本项。 */
+  deferHandshakeUntilFirstAudio?: boolean;
 }
 
 export interface BridgeSessionStats {
@@ -1543,6 +1564,10 @@ export class BridgeSession {
   /** 首帧有效 AUDIO 的 tsUs(A 候选;§7.2:锚点只在此刻确定)。 */
   /** [2026-11-25 11:58] 本会话是否已锚定过（首次锚定才 cold 预热，切歌不预热）。 */
   private anchoredOnce = false;
+  /** [2026-12-04] 零 timing 设备开喂推迟窗口内:阻止重入 maybeBeginStream。 */
+  private startDeferInFlight = false;
+  /** [2026-12-04] 是否从未锚定过(空壳/刚建会话):warm-reuse 与边界 FLUSH 的安全判据。 */
+  isNeverAnchored(): boolean { return !this.anchoredOnce; }
   private firstFrameTsUs: bigint | null = null;
   /** 锚点已落定(aligner 非 null ⇒ 已进入四锚点驱动)。 */
   private aligner: BridgeTimelineAligner | null = null;
@@ -1652,6 +1677,16 @@ export class BridgeSession {
   private raopReconnectAttempt = 0;
   /** 2026-12-03 数据面不可达告警限频（对齐 MA：只告警、不重建）。 */
   private lastDataPlaneWarnAt = 0;
+  /** [2026-12-04] RECORD 完成时刻(ms):「RECORD→首包」空窗判定的基准。 */
+  private recordDoneAtMs = 0;
+  /** [2026-12-04] ①(推迟变体)已 listen 但尚未 RAOP 握手:等首帧 AUDIO 再 RECORD。 */
+  private handshakePending = false;
+  /** [2026-12-04] ① 本代次(每次 RECORD)已因空窗做过几次干净重握手。 */
+  private firstPacketGapRehandshakes = 0;
+  /** [2026-12-04] ② 本会话因早期 ECONNREFUSED 已做过几次重握手(跨代次累计)。 */
+  private earlySendErrRehandshakes = 0;
+  /** [2026-12-04] 恢复期判据配置:会话建立时读一次,热路径不查 env。 */
+  private readonly recoveryCfg = bridgeRecoveryConfigFromEnv();
 
   constructor(
     opts: BridgeSessionOpts,
@@ -1720,6 +1755,35 @@ export class BridgeSession {
       await this.startAp2(server);
       return;
     }
+    // ①(推迟变体)[2026-12-04] 恢复期等**首帧 AUDIO** 到齐后再 ANNOUNCE/SETUP/RECORD:
+    // 重启/补桥时泵要先预填 8~12s 才出首帧,提前 RECORD 会让设备"10s 收不到音频就关
+    // 音频口"(GGMM 实证)。RECORD 推迟到首帧 ⇒ RECORD→首包≈0,设备不再超时关端口。
+    if (shouldDeferHandshakeUntilFirstAudio(this.opts.deferHandshakeUntilFirstAudio, this.opts.protocol)) {
+      this.handshakePending = true;
+      log.info(`[airplay-bridge] 延迟握手:等首帧 AUDIO 再 ANNOUNCE/SETUP/RECORD device=${this.deviceId}(目标 RECORD→首包≈0)`);
+      return;
+    }
+    await this.startRaopHandshake(server);
+  }
+
+  /** ①(推迟变体)[2026-12-04] 首帧 AUDIO 到达 ⇒ 此刻才握手(RECORD 紧贴首包)。 */
+  private kickDeferredHandshake(): void {
+    if (!this.handshakePending) return;
+    this.handshakePending = false;
+    const server = this.server;
+    if (!server) {
+      log.warn(`[airplay-bridge] 延迟握手失败: BridgeServer 未就绪 device=${this.deviceId}`);
+      return;
+    }
+    log.info(`[airplay-bridge] 首帧 AUDIO 到达 ⇒ 立即 RAOP 握手(ANNOUNCE/SETUP/RECORD) device=${this.deviceId}`);
+    void this.startRaopHandshake(server).catch((e) => {
+      log.warn(`[airplay-bridge] 延迟握手失败 device=${this.deviceId}: ${(e as Error)?.message || e}`);
+    });
+  }
+
+  /** RAOP 握手(connect=ANNOUNCE/SETUP/RECORD)+ 初始音量 + 起流补判。
+   *  正常路径在 start() 内联调用;①推迟变体由首帧 AUDIO 触发(见 kickDeferredHandshake)。 */
+  private async startRaopHandshake(server: BridgeServer): Promise<void> {
     const player = new RaopPlayer({
       host: this.opts.host ?? "",
       port: this.opts.port ?? 5000,
@@ -1742,10 +1806,18 @@ export class BridgeSession {
     this.raopSession = session;
     this.player = player;
     this.connected = true;
-    pushInitialVolume(player, this.opts.deviceId, this.opts.initialVolume, this.opts.sameHostDlnaPeer, {
-      volume: this.opts.deviceVolume,
-      muted: this.opts.deviceMuted,
-    });
+    // [2026-12-04] ① 记录 RECORD 完成时刻:泵若迟迟不接上(>firstPacketGapMs),
+    // 起流前先做一次干净重握手,避免往已被设备关掉的音频口灌包。
+    this.recordDoneAtMs = Date.now();
+    this.firstPacketGapRehandshakes = 0;
+    if (this.opts.suppressInitialVolume) {
+      log.info(`push initial volume skipped (recovery) device=${this.deviceId}`);
+    } else {
+      pushInitialVolume(player, this.opts.deviceId, this.opts.initialVolume, this.opts.sameHostDlnaPeer, {
+        volume: this.opts.deviceVolume,
+        muted: this.opts.deviceMuted,
+      });
+    }
     // exp4:RECORD 后立即灌静音(缺省关闭)—— 把「设备见到 RTP 流」压到 solo 量级。
     // 必须传 session:端口在这里才被 apply,否则 sendto 目标端口=0(见 primeSilence 注释)。
     if (raopBridgeConnectPrimeEnabled()) {
@@ -1998,6 +2070,8 @@ export class BridgeSession {
    */
   private ingestAudio(a: BridgeAudioEvent): number {
     if (this.closed) return this.backlogMs();
+    // ①(推迟变体):恢复期首帧到达才开始握手 —— 首帧先入队,握手完成后立即推。
+    if (this.handshakePending) this.kickDeferredHandshake();
     if (!playerIsolationEnabled() || a.tsUs === 0n) return this.ingestAudioDirect(a);
 
     // 换代（切歌/seek）：内容时间线重锚 ⇒ 旧缓冲作废
@@ -2413,9 +2487,20 @@ export class BridgeSession {
       this.firstPacketLeadUs = null;
       this.streamAborted = true;
       this.markAp2ReboundAbort();
-      this.player?.flush();
-      // [P1-12] AP2 同会话重锚:换曲恰 1 次原地 FLUSH(不拆会话、不重 RECORD)。
-      this.ap2Flush("track-reanchor");
+      if (shouldFlushOnBoundary(this.anchoredOnce)) {
+        this.player?.flush();
+        // [P1-12] AP2 同会话重锚:换曲恰 1 次原地 FLUSH(不拆会话、不重 RECORD)。
+        this.ap2Flush("track-reanchor");
+      } else {
+        // [2026-12-04] 从未锚定(新会话还没播过首帧)⇒ 没有可清的内容。
+        // 对 GGMM 这类固件,首帧前的 FLUSH 会让它把音频口关掉(02:54 实证)。
+        log.info(`[airplay-bridge] ${JSON.stringify({
+          ev: "track-flush-skip",
+          dev: this.deviceId,
+          gen: generation >>> 0,
+          reason: "never-anchored",
+        })}`);
+      }
       return;
     }
     // 以下为「换代重启」:seek / rehost / 用户手动 next-prev(track+manual)。
@@ -2607,9 +2692,33 @@ export class BridgeSession {
     if (this.ap2ClockGatePending) return;
     if (this.opts.dry || this.closed || !this.connected || this.firstFrameTsUs === null) return;
     if (this.aligner !== null) return;
+    if (this.startDeferInFlight) return;
     // v4.9.7:RAOP 会话重建窗口内不起流 —— 否则会起在即将被回收的旧 player 上。
     // 复位后由下一帧 AUDIO 自然触发,最多推迟一个帧间隔。
     if (this.raopReconnectInFlight) return;
+    // ① [2026-12-04] 泵此刻才有首帧(源就绪),但 RECORD 已过去太久 ⇒ 设备很可能
+    // 已经因「10s 收不到音频」关了音频口。正式起流前先做一次干净重握手(TEARDOWN+
+    // 新 RECORD),把「RECORD→首包」压回阈值内,再喂包。
+    if (this.ap2Session === null) {
+      const gapMs = this.recordDoneAtMs > 0 ? Date.now() - this.recordDoneAtMs : 0;
+      if (shouldRehandshakeBeforeFirstPacket({
+        recordAgeMs: gapMs,
+        thresholdMs: this.recoveryCfg.firstPacketGapMs,
+        firstPacketSent: this.actualSendAtUs !== null,
+        paused: this.pausedState,
+        reconnecting: this.raopReconnectInFlight || this.raopReconnectTimer !== null,
+        closed: this.closed,
+        attempts: this.firstPacketGapRehandshakes,
+        maxAttempts: this.recoveryCfg.firstPacketMaxAttempts,
+      })) {
+        this.firstPacketGapRehandshakes++;
+        log.warn(`[airplay-bridge] RECORD 后 ${Math.round(gapMs / 1000)}s 仍无首包 ⇒ 先干净重握手再喂 device=${this.deviceId} gen=${this.generation} 第 ${this.firstPacketGapRehandshakes}/${this.recoveryCfg.firstPacketMaxAttempts} 次`);
+        void this.reconnectRaop().catch((e) => {
+          log.warn(`[airplay-bridge] 首包前重握手失败 device=${this.deviceId}: ${(e as Error)?.message || e}`);
+        });
+        return;
+      }
+    }
     // A:新流首包发出前必须收掉垫片续流(防两路同时 sendChunk 打乱 seq/时间线)。
     // 仅在 filler 真在跑时 await(否则保持本函数原有同步语义,测试桩不破)。
     if (this.gapFillerPromise !== null) await this.stopGapFiller();
@@ -2701,6 +2810,7 @@ export class BridgeSession {
       nowUs: nowHostUs,
       anchorShiftUs: this.opts.anchorShiftUs ?? 0,
       forceNow: this.ap2Session === null && raopNowAnchorEnabled(),
+      zeroTiming: player !== null && (player as unknown as { timingCount?: number }).timingCount === 0,
       groupAnchorUs: sharedAnchorUs ?? undefined,
       coldPreheat: !this.anchoredOnce,
       // [P0-C 2026-11-25 splice 残留口径] 「设备残留音频」= RAOP 发送队列(inBytes)
@@ -2786,6 +2896,29 @@ export class BridgeSession {
     // 内容整体错位(用户可见「进度不一样」),且错位只能靠对齐器 drop 追平 ⇒ outBuf 被
     // 裁空后 pullChunk 补静音 = 丢音变静音(240 实测 droppedFrames 7.5~12s)。
     // 旧模式保留首帧零点(forceNow 的注释:否则泵 lead 段 target−pos > 2s 走 skip)。
+    // [2026-12-04] 零 timing 设备(如 GGMM)深积压重启恢复:commandedLead 3.7s 时若「首包即发」,
+    // 设备收到超前 3.7s 的流,约 4s 后关闭音频口(240 实证 04:01:57)。
+    // 这里只推迟**开喂**,不改共享锚点 ⇒ 组同步不受影响;等到 lead ≤ 2.2s 再开。
+    if (player !== null && player.timingCount === 0) {
+      const delayUs = zeroTimingStartDelayUs(plan.commandedLeadUs, true);
+      if (delayUs > 0n) {
+        log.warn(`[airplay-bridge] ${JSON.stringify({
+          ev: "start-defer",
+          dev: this.deviceId,
+          gen: this.generation,
+          commandedLeadUs: Number(plan.commandedLeadUs),
+          delayMs: Number(delayUs / 1000n),
+          reason: "zero-timing-prefill",
+        })}`);
+        this.startDeferInFlight = true;
+        try {
+          await new Promise((r) => setTimeout(r, Number(delayUs / 1000n)));
+        } finally {
+          this.startDeferInFlight = false;
+        }
+        if (this.closed || this.aligner !== null) return;
+      }
+    }
     this.aligner = new BridgeTimelineAligner(
       bridgeSyncGroupTimelineEnabled()
         ? plan.anchorUs
@@ -3141,6 +3274,9 @@ export class BridgeSession {
         const session = await player.connect();
         this.raopSession = session;
         this.player = player;
+        // [2026-12-04] 新 RECORD ⇒ 空窗判定的计时/额度复位(见 ①)。
+        this.recordDoneAtMs = Date.now();
+        this.firstPacketGapRehandshakes = 0;
         // [2026-12-04 对齐 MA] 记录恢复成功时刻:此后 30s 内再断流 ⇒ give-up。
         this.lastTransportRecoveryAtMs = Date.now();
         this.transportGivenUp = false;
@@ -3346,12 +3482,34 @@ export class BridgeSession {
       nowMs: Date.now(),
     });
     if (dpAction === "rebuild") {
-      // 2026-12-03（对齐 MA/libraop）：数据面 sendto 失败**不再升级为重建会话**。
-      // libraop 对 SENDTO 失败只记日志、继续发；GGMM 实证：重建后的组基准抬升
-      // (~20s) + 重推音量 SET_PARAMETER + 重锚 pad-insert 会让设备再次关闭音频口，
-      // 形成 ~14s 自持循环（250 次/小时）。这里只限频告警，让设备端口自行恢复。
       const now = Date.now();
-      if (now - this.lastDataPlaneWarnAt >= 30_000) {
+      const earlyAgeMs = this.streamStartedAtMs > 0 ? now - this.streamStartedAtMs : 0;
+      // ② [2026-12-04] 首包/起流初期就 ECONNREFUSED ⇒ 设备音频口已关(或 RECORD 后
+      // 从未接上)。这时「保持会话延续」永远等不到端口恢复(GGMM 实证),改为**限次**
+      // TEARDOWN + 完整重握手一次;额度用尽或已过早期窗口才退回只告警。
+      if (this.ap2Session === null && shouldEarlyRehandshakeOnSendErrors({
+        streamAgeMs: earlyAgeMs,
+        windowMs: this.recoveryCfg.earlySendErrWindowMs,
+        firstPacketSent: this.actualSendAtUs !== null,
+        sendErrors30s: dpSendErrors,
+        threshold: this.recoveryCfg.earlySendErrThreshold,
+        attempts: this.earlySendErrRehandshakes,
+        maxAttempts: this.recoveryCfg.earlySendErrMaxAttempts,
+        paused: this.pausedState,
+        reconnecting: this.raopReconnectInFlight || this.raopReconnectTimer !== null,
+        closed: this.closed,
+      })) {
+        this.earlySendErrRehandshakes++;
+        this.streamStartedAtMs = 0;
+        log.warn(`[airplay-bridge] 首包/起流初期发送不可达: device=${this.deviceId} gen=${this.generation} 30s 内 ${dpSendErrors} 次 ECONNREFUSED(streamAge=${Math.round(earlyAgeMs / 1000)}s)⇒ 一次限次 TEARDOWN+重握手(禁止保持会话延续) 第 ${this.earlySendErrRehandshakes}/${this.recoveryCfg.earlySendErrMaxAttempts} 次`);
+        void this.reconnectRaop().catch((e) => {
+          log.warn(`[airplay-bridge] 早期发送不可达重握手失败 device=${this.deviceId}: ${(e as Error)?.message || e}`);
+        });
+      } else if (now - this.lastDataPlaneWarnAt >= 30_000) {
+        // 2026-12-03（对齐 MA/libraop）：非早期/额度已用的数据面失败**不再升级为重建会话**。
+        // libraop 对 SENDTO 失败只记日志、继续发；GGMM 实证：重建后的组基准抬升
+        // (~20s) + 重推音量 SET_PARAMETER + 重锚 pad-insert 会让设备再次关闭音频口，
+        // 形成 ~14s 自持循环（250 次/小时）。这里只限频告警，让设备端口自行恢复。
         this.lastDataPlaneWarnAt = now;
         log.warn(`[airplay-bridge] 数据面发送不可达: device=${this.deviceId} gen=${this.generation} 30s 内 ${dpSendErrors} 次(设备音频口关闭,ICMP port unreachable)⇒ 保持会话延续(对齐 MA：不重建,等端口恢复)`);
       }
@@ -3997,8 +4155,19 @@ export class BridgeSession {
     this.outBuf = this.outBuf.length === 0 ? piece : Buffer.concat([this.outBuf, piece]);
   }
 
-  /** 停止:断 listener + TEARDOWN RAOP。幂等。 */
-  async stop(): Promise<void> {
+  /** 停止:断 listener + TEARDOWN RAOP。幂等。
+   *  opts.skipTeardownIfStreaming:关停场景。会话**正在推流**时不向设备发 TEARDOWN,
+   *  只撤回 listener/队列,socket 随进程退出关闭 —— 240 实测:对播放中的 GGMM
+   *  发 TEARDOWN 会把它的 AirPlay 守护进程打死(重启后 RECORD 仍 200,但音频口
+   *  ECONNREFUSED、RTSP 5000 随后关闭);空闲/暂停会话仍正常 TEARDOWN。 */
+  async stop(opts?: { skipTeardownIfStreaming?: boolean }): Promise<void> {
+    // 必须在下面把 closed/streamAborted 等状态置脏之前判定。
+    const skipDeviceTeardown =
+      Boolean(opts?.skipTeardownIfStreaming)
+      && this.anchoredOnce
+      && !this.pausedState
+      && !this.streamAborted
+      && this.player !== null;
     this.closed = true;
     this.connected = false;
     this.pausedState = false;
@@ -4021,7 +4190,9 @@ export class BridgeSession {
     this.outBuf = Buffer.alloc(0);
     const player = this.player;
     this.player = null;
-    if (player) {
+    if (skipDeviceTeardown) {
+      log.info(`[airplay-bridge] shutdown: 活跃推流,跳过 TEARDOWN device=${this.deviceId}`);
+    } else if (player) {
       try { await player.stop(); } catch { /* ignore */ }
     }
     // AP2 会话回收(幂等;TEARDOWN best-effort)。循环已因 streamAborted 退出。
@@ -4073,7 +4244,8 @@ export class BridgeSession {
     this.stats.newgenSkipFrames = 0;
     // [P1-12] AP2 暖复用复位:同会话重锚,恰 1 次原地 FLUSH(不拆会话)。
     this.markAp2ReboundAbort();
-    this.ap2Flush(`timeline-reset:${reason}`);
+    // [2026-12-04] 从未锚定过(空壳/刚建会话)⇒ 不发 FLUSH(同 track-flush-skip 原因)。
+    if (this.anchoredOnce) this.ap2Flush(`timeline-reset:${reason}`);
     // ⛔ **绝不要在这里重置 `lastResampledGen`**（2026-11-19 二次否决，4.14.15 撤回）。
     //   重置它会让复位后首帧走 `newgen-skip`（跳掉 ~2.15s 内容而不补静音），单次听感
     //   确实更好；但**每次换代都把内容轴前移 2.15s**，跑一夜后 240 实测：
@@ -4082,7 +4254,7 @@ export class BridgeSession {
     //   ⇒ 任何抖动即欠载 ⇒ 可闻卡顿+静音，比「每轮偶发 2.14s 静音」严重得多。
     //   复位后补静音虽然断 2.14s，但**不累积漂移**，这才是有界的行为。
     //   P1（raop.waitUntilUs 中止判据）与跳段分账与本行无关，均已保留。
-    this.player?.flush();
+    if (this.anchoredOnce) this.player?.flush();
     log.info(`[airplay-bridge] ${JSON.stringify({ ev: "timeline-reset", dev: this.deviceId, gen: this.generation, reason })}`);
   }
 
@@ -4291,6 +4463,10 @@ export class BridgeSession {
     /** [2026-12-04] 恢复成功后 30s 内二次故障 ⇒ 已放弃本会话(主进程摘桥、本曲不重入)。 */
     gaveUpTransport: boolean;
     transportGiveUpReason: string | null;
+    /** [2026-12-04] 近 30s 数据面发送不可达次数(ICMP port unreachable/ECONNREFUSED)。 */
+    dataPlaneSendErrors30s: number;
+    /** [2026-12-04] 数据面发送不可达累计次数。 */
+    dataPlaneSendErrorTotal: number;
   } {
     return {
       deviceId: this.deviceId,
@@ -4323,6 +4499,8 @@ export class BridgeSession {
       yieldReason: this.yieldReason,
       gaveUpTransport: this.transportGivenUp,
       transportGiveUpReason: this.transportGiveUpReason,
+      dataPlaneSendErrors30s: this.player?.audioSendErrors30s ?? 0,
+      dataPlaneSendErrorTotal: this.player?.audioSendErrorTotal ?? 0,
     };
   }
 }
@@ -4576,6 +4754,12 @@ export class BridgeSessionManager {
     // token 变 = 上游判定冷启(成员/协议变化),走下方拆旧建新。
     const prev = this.sessions.get(opts.token);
     this.pruneClosed();
+    // [2026-12-04] 未锚定的新会话不做 warm-reuse 变更:重启恢复时同一 token 会在
+    // 首帧前被二次 prepare,apply shift/reset 会叠加出错(02:54 实证)。原样返回。
+    if (prev && !prev.isClosedSession() && prev.deviceId === opts.deviceId && prev.isNeverAnchored()) {
+      log.info(`[airplay-bridge] sessions: warm-reuse 跳过(未锚定,原样返回) deviceId=${opts.deviceId} token=${opts.token}`);
+      return { listening: true, socketPath: prev.listeningOn ?? opts.socketPath };
+    }
     if (
       prev && !prev.isClosedSession() && prev.deviceId === opts.deviceId
       && prev.opts.protocol === opts.protocol
@@ -4619,12 +4803,12 @@ export class BridgeSessionManager {
     return { listening: true, socketPath: session.listeningOn ?? opts.socketPath };
   }
 
-  async stop(token: string): Promise<void> {
+  async stop(token: string, opts?: { skipTeardownIfStreaming?: boolean }): Promise<void> {
     const s = this.sessions.get(token);
     if (!s) return;
     this.sessions.delete(token);
     log.info(`[airplay-bridge] sessions: stop token=${token} sessions=${this.sessions.size}`);
-    await s.stop().catch(() => {});
+    await s.stop(opts).catch(() => {});
   }
 
   async stopAll(): Promise<void> {

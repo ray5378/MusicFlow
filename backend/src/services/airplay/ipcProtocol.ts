@@ -132,6 +132,10 @@ export interface BridgePrepareArgs {
   /** C04 后续:桥 PCM 输入载体(s16le/s24le)。主进程按设备 hires 偏好解析后下发;
    *  子进程据此解释 AUDIO 帧字节宽(缺省 = `bridgePcmFormat()`/env)。 */
   pcmFormat?: BridgePcmFormat;
+  /** [2026-12-04] 恢复期不重推初始音量(设备上线补桥/数据面重建/resume 补建)。 */
+  suppressInitialVolume?: boolean;
+  /** [2026-12-04] 恢复期等首帧 AUDIO 再 RAOP 握手(RECORD 紧贴首包)。 */
+  deferHandshakeUntilFirstAudio?: boolean;
 }
 
 /** bridgeAnnounce 参数(P2 F04):在既有桥上叠加公告(duck + 混音),不 flush/不重锚。
@@ -159,6 +163,9 @@ export interface BridgePreparedResult {
 /** bridgeStop 参数:按 sessionToken 停对应 bridge listener(§6.2 token 语义)。 */
 export interface BridgeStopArgs {
   token: string;
+  /** 关停场景:会话正在推流时跳过 TEARDOWN,只断连接,避免把 GGMM 这类
+   *  脆固件在播放中拆会话而打死其 AirPlay 守护进程。默认 false(正常停止)。 */
+  skipTeardownIfStreaming?: boolean;
 }
 
 /** bridgeManual 参数(D6/P1,2026-10-31):用户手动 next/prev 的意图标记。

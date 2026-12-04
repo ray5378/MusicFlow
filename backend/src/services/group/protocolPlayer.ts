@@ -15,8 +15,12 @@ import { createAirPlayPlayerForDevice } from "../airplay/protocolPlayer.js";
 import { getAirPlayStatus, isAirPlayDeviceDisabled, isAirplayBridgeEnabled, isBridgeOwned, hasActiveSession, bridgePrepareDevice, bridgeStopDevice, bridgeManualDevice, selectAirPlayBridgeProtocol, bridgePcmFormatForDevice } from "../airplay/control.js";
 import { bridgeSocketPath } from "../airplay/bridgeChannel.js";
 import { shouldEvictDeadBridgeMember } from "../airplay/bridgeSource.js";
+import { dataPlaneRehandshakeConfigFromEnv, nextDataPlaneRehandshake, type DataPlaneRehandshakeState } from "../airplay/dataPlaneLiveness.js";
 import { isReceiverTakeoverError } from "../airplay/takeover.js";
 import { raopProbeDevice, retryBridgePrepareWithProbe, isBridgeHandshakeDeviceError } from "../airplay/raopProbe.js";
+import { getSetting } from "../settings.js";
+import { TIMING_CAPABILITY_SETTING_PREFIX } from "../airplay/ipcProtocol.js";
+import { fragileJoinDelayMsFromEnv, shouldStaggerFragileJoin } from "./fragileJoin.js";
 import { getAirPlayDevice, rescanAirPlayDevices } from "../airplay/discovery.js";
 import { airplayLinkAvailability } from "../airplay/bridgeHealth.js";
 import type { BridgeSocketSpec } from "../sendspin/bridgeAttach.js";
@@ -124,6 +128,21 @@ export function isBridgeRouteActive(groupId: string): boolean {
   return (activeBridgeRoutes.get(groupId)?.length ?? 0) > 0;
 }
 
+/** [2026-12-04] 关停用:列出当前桥路由上的会话(deviceId + token,按 token 去重)。
+ *  退出前由 gracefulShutdown 逐个 `bridgeStop` 等设备回 TEARDOWN,而不是只发不等。 */
+export function listActiveBridgeTeardownTargets(): Array<{ deviceId: string; token: string }> {
+  const out: Array<{ deviceId: string; token: string }> = [];
+  const seen = new Set<string>();
+  for (const route of activeBridgeRoutes.values()) {
+    for (const sp of route) {
+      if (!sp.token || seen.has(sp.token)) continue;
+      seen.add(sp.token);
+      out.push({ deviceId: sp.deviceId, token: sp.token });
+    }
+  }
+  return out;
+}
+
 /** 该 AirPlay 设备当前挂在哪个**群组**的桥路由上(没有 → null)。
  *
  *  用途:成员级 `/v1/peers/airplay:<dev>/status` 的状态派生。桥播放时音频来自
@@ -145,6 +164,9 @@ export async function bridgeJoinMember(
   /** 无既有路由时是否允许新建(设备上线补桥专用:调用方已确认组在播)。
    *  默认 false = 保持旧契约(只自愈「已有桥会话但登记缺失」,绝不给空闲组挂孤儿桥)。 */
   allowRouteInit = false,
+  /** [2026-12-04] 恢复期抑制初始音量(设备上线补桥/数据面重建):避免 RECORD 后
+   *  立刻 SET_PARAMETER volume 把刚恢复的会话再次打掉。 */
+  opts?: { suppressInitialVolume?: boolean },
 ): Promise<boolean> {
   let route = activeBridgeRoutes.get(groupId);
   let createdRoute = false;
@@ -177,6 +199,9 @@ export async function bridgeJoinMember(
       initialVolume: getGroupManager().getVolume(groupId),
       // P2 F06:播中加入的设备同样要拿到当前曲目 Now Playing。
       metadata: await groupBridgeNowPlaying(groupId),
+      suppressInitialVolume: opts?.suppressInitialVolume === true,
+      // [2026-12-04] 恢复期补桥:等组泵首帧再握手(RECORD 紧贴首包)。
+      deferHandshakeUntilFirstAudio: opts?.suppressInitialVolume === true,
     });
   } catch (e) {
     // 新建的空路由必须回收:否则 activeBridgeRoutes.has(gid) 恒真,resume 的
@@ -265,7 +290,8 @@ export async function rebuildBridgeRouteForDevice(deviceId: string): Promise<boo
   const groupId = groupIdOfBridgeMember(deviceId);
   if (!groupId) return false;
   await bridgeLeaveMember(groupId, deviceId).catch(() => false);
-  return bridgeJoinMember(groupId, deviceId);
+  // [2026-12-04] 数据面重建属于恢复期:不重推初始音量(见 bridgeRecovery.ts)。
+  return bridgeJoinMember(groupId, deviceId, false, { suppressInitialVolume: true });
 }
 
 export async function rebuildBridgeRoutes(onlyGroupId?: string): Promise<number> {
@@ -498,21 +524,93 @@ export function isSecondaryFailureAfterRejoin(
     && nowMs - lastRejoinedAtMs < BRIDGE_SECONDARY_FAILURE_GUARD_MS;
 }
 
+/** 数据面重握手判定所需的最小行(来自 airplaySupervisor 的 bridgeStatus 快照)。 */
+interface DataPlaneBridgeRow {
+  deviceId: string;
+  reconnecting?: boolean;
+  paused?: boolean;
+  degraded?: boolean;
+  yielded?: boolean;
+  gaveUpTransport?: boolean;
+  dataPlaneSendErrors30s?: number;
+}
+
+/** deviceId → 连续不可达状态(模块级:跨 5s 看门狗轮次累计)。 */
+const dataPlaneRehandshakeStates = new Map<string, DataPlaneRehandshakeState>();
+
+/** [2026-12-04] 数据面持续不可达 ⇒ 对该成员做一次**整条桥路由重建**
+ *  (bridgeLeave + bridgeJoin,等价人工把设备移出/加回组:全新 SETUP/RECORD +
+ *  泵回填;不碰组队列与其他成员)。判定走纯状态机 `nextDataPlaneRehandshake`:
+ *  持续 ≥sustainMs 才动手、冷却 120s、同一连续不可达最多 2 次、恢复即复位。
+ *  env `MF_AIRPLAY_DATAPLANE_REHANDSHAKE=0` 可整体关闭。best-effort。 */
+export async function checkDataPlaneRehandshakeOnce(rows: readonly DataPlaneBridgeRow[]): Promise<number> {
+  const cfg = dataPlaneRehandshakeConfigFromEnv();
+  const inRoute = new Set<string>();
+  for (const route of activeBridgeRoutes.values()) for (const sp of route) inRoute.add(sp.deviceId);
+  // 已离开桥路由的成员:清掉累计状态,避免陈旧上限挡住下一曲。
+  for (const id of [...dataPlaneRehandshakeStates.keys()]) {
+    if (!inRoute.has(id)) dataPlaneRehandshakeStates.delete(id);
+  }
+  if (!cfg.enabled) { dataPlaneRehandshakeStates.clear(); return 0; }
+
+  let n = 0;
+  const now = Date.now();
+  for (const r of rows) {
+    if (!r?.deviceId || !inRoute.has(r.deviceId)) continue;
+    if (r.reconnecting || r.paused || r.degraded || r.yielded || r.gaveUpTransport) continue;
+    const prev = dataPlaneRehandshakeStates.get(r.deviceId)
+      ?? { downSinceMs: 0, attempts: 0, lastAtMs: 0, gaveUp: false };
+    const { state, action } = nextDataPlaneRehandshake({
+      ...prev,
+      ...cfg,
+      sendErrors30s: r.dataPlaneSendErrors30s ?? 0,
+      nowMs: now,
+    });
+    dataPlaneRehandshakeStates.set(r.deviceId, state);
+    if (action === "rebuild") {
+      const downSec = Math.round((now - state.downSinceMs) / 1000);
+      log.warn(`[group][bridge] 数据面持续不可达 ${downSec}s device=${r.deviceId} sendErr30s=${r.dataPlaneSendErrors30s ?? 0} ⇒ 强制重握手(第 ${state.attempts}/${cfg.maxAttempts} 次)`);
+      const ok = await rebuildBridgeRouteForDevice(r.deviceId).catch((e) => {
+        log.warn(`[group][bridge] 数据面重握手失败 device=${r.deviceId}: ${(e as Error)?.message || e}`);
+        return false;
+      });
+      if (ok) n++;
+    } else if (action === "giveup") {
+      log.warn(`[group][bridge] 数据面重握手已达上限(${cfg.maxAttempts}) device=${r.deviceId} ⇒ 停止重试,等设备端口恢复/下一曲重建`);
+    }
+  }
+  return n;
+}
+
 /** 单轮降级检查:① airplay 侧 link-loss(`degraded=true`);② 泵侧死成员(P1-05)。
  *  全程 best-effort(任一侧子进程没跑 ⇒ 该部分无动作)。 */
 export async function checkBridgeDegradedOnce(): Promise<number> {
   let n = 0;
+  let dpRows: DataPlaneBridgeRow[] = [];
   if (activeBridgeRoutes.size > 0) {
     try {
       const { airplaySupervisor } = await import("../airplay/supervisor.js");
       if (airplaySupervisor.isRunning()) {
-        type Row = { deviceId: string; token: string; degraded?: boolean; linkLoss?: string | null; yielded?: boolean; yieldReason?: string | null; gaveUpTransport?: boolean; transportGiveUpReason?: string | null };
+        type Row = { deviceId: string; token: string; degraded?: boolean; linkLoss?: string | null; yielded?: boolean; yieldReason?: string | null; gaveUpTransport?: boolean; transportGiveUpReason?: string | null; reconnecting?: boolean; paused?: boolean; dataPlaneSendErrors30s?: number };
         let rows: Row[] = [];
         try {
           rows = await airplaySupervisor.rpc<Row[]>("bridgeStatus");
         } catch {
           rows = []; // 子进程重启中:下一轮再看
         }
+        // [2026-12-04] 隔离模式(默认唯一架构)下无参 bridgeStatus 会路由到 `_legacy`,
+        // 而分组桥会话都在**各设备 host**里 ⇒ 全局查询恒空,数据面重握手永远看不到错误。
+        // 这里按路由内 deviceId 逐个查(带 deviceId 才会路由到对应 host)。
+        const routeDevices = new Set<string>();
+        for (const route of activeBridgeRoutes.values()) for (const sp of route) routeDevices.add(sp.deviceId);
+        const perDevice: Row[] = [];
+        await Promise.all([...routeDevices].map(async (devId) => {
+          try {
+            const rs = await airplaySupervisor.rpc<Row[]>("bridgeStatus", { deviceId: devId });
+            for (const r of rs) if (r?.deviceId) perDevice.push(r);
+          } catch { /* 单设备 host 重启中:跳过本轮 */ }
+        }));
+        dpRows = perDevice;
         for (const r of rows) {
           // [P1-07] 子进程已判定「被接管」⇒ 让位:摘桥 + 标记本曲不可用,不等 degraded。
           if (r?.yielded) {
@@ -531,6 +629,8 @@ export async function checkBridgeDegradedOnce(): Promise<number> {
     } catch { /* 降级链失败不挡死成员淘汰 */ }
   }
   n += await checkPumpDeadMembersOnce();
+  // [2026-12-04] 数据面持续不可达 ⇒ 整路由重握手(见 dataPlaneLiveness.ts 顶部注释)。
+  n += await checkDataPlaneRehandshakeOnce(dpRows);
   return n;
 }
 
@@ -597,7 +697,7 @@ export async function notifyAirplayDeviceOnline(deviceId: string): Promise<numbe
       .catch(() => null);
     if (st?.paused) continue; // 暂停中:交给 resume 补建
     try {
-      if (await bridgeJoinMember(g.id, deviceId, true)) {
+      if (await bridgeJoinMember(g.id, deviceId, true, { suppressInitialVolume: true })) {
         n++;
         log.info(`[group][bridge] ${g.id}: 设备上线补桥 device=${deviceId}(本曲剩余部分恢复出声)`);
       }
@@ -736,6 +836,15 @@ export function getGroupLeader(groupId: string): { kind: "dlna" | "sendspin" | "
  *  ⚠️ 仅 DLNA 成员(裸 deviceId,历史兼容);sendspin 在线成员走 getOnlineSendspinIds,
  *  任一在线判定走 hasOnlineMember。 */
 const log = createLogger("group");
+// [2026-12-04] 脆弱成员错峰挂桥(见 group/fragileJoin.ts)。
+const GROUP_BOOT_AT_MS = Date.now();
+const FRAGILE_JOIN_DELAY_MS = fragileJoinDelayMsFromEnv();
+function isFragileJoinDevice(deviceId: string): boolean {
+  return shouldStaggerFragileJoin(
+    getSetting(TIMING_CAPABILITY_SETTING_PREFIX + deviceId, ""),
+    Date.now() - GROUP_BOOT_AT_MS,
+  );
+}
 export function getOnlineMemberIds(groupId: string): string[] {
   const g = getGroupManager().get(groupId);
   if (!g) return [];
@@ -839,7 +948,7 @@ export function createGroupProtocolPlayer(groupId: string): ProtocolPlayer {
 
   /** 延迟重试的桥(源就绪后一次):timeout 在源未就绪/主进程计时被拖后时过期,
    *  不能判 D7,也不该拆掉正在用的暖会话 —— 记在这里,等泵起流后重 prepare 一次。 */
-  type DeferredBridge = { deviceId: string; protocol: BridgeSocketSpec["protocol"]; token: string; metadata?: BridgeMetadataPayload };
+  type DeferredBridge = { deviceId: string; protocol: BridgeSocketSpec["protocol"]; token: string; metadata?: BridgeMetadataPayload; suppressInitialVolume?: boolean };
 
   /** 准备桥路由:逐设备生成 token → bridgePrepare(§4.1 顺序 ①)。
    *  单设备失败(MAJ-07)→ 记入 fallback,该设备本流回落 solo cast;
@@ -863,6 +972,8 @@ export function createGroupProtocolPlayer(groupId: string): ProtocolPlayer {
     sourceT0 = Date.now(),
     /** P2 F06:当前曲目 Now Playing(playMedia 传 item;其余调用点回落队列快照)。 */
     nowPlaying?: BridgeMetadataPayload,
+    /** [2026-12-04] 恢复期(resume 补建)不重推初始音量。 */
+    suppressInitialVolume = false,
   ): Promise<{ sockets: BridgeSocketSpec[]; failed: string[]; deferred: DeferredBridge[] } | null> {
     if (!isAirplayBridgeEnabled() || apOnline.length === 0) return null;
     // v4.9.3(§音量语义):桥会话初始音量 = player_groups 落库值(用户裁定:流转/起播
@@ -901,7 +1012,7 @@ export function createGroupProtocolPlayer(groupId: string): ProtocolPlayer {
         bridgeSocketPath(d, token);
         // v4.9.4:settle 只在冷建(新 token)时做;warm 复用(同 token 哑会话)不等待 ——
         // 快路径,DLNA 早已让位(本组上一首即在播)。
-        return bridgePrepareDevice(d, token, protocol, groupId, { initialVolume: groupInitialVolume, settleDlna: !prevSpec, metadata: nowPlaying });
+        return bridgePrepareDevice(d, token, protocol, groupId, { initialVolume: groupInitialVolume, settleDlna: !prevSpec, metadata: nowPlaying, suppressInitialVolume: suppressInitialVolume && !prevSpec, deferHandshakeUntilFirstAudio: suppressInitialVolume && !prevSpec });
       };
       const capMs = prevSpec ? BRIDGE_PREPARE_WARM_CAP_MS : BRIDGE_PREPARE_COLD_CAP_MS;
       const t0 = Date.now();
@@ -925,7 +1036,7 @@ export function createGroupProtocolPlayer(groupId: string): ProtocolPlayer {
             + ` sourceReady=${sourceReady} warm=${!!prevSpec} → 源就绪后重 prepare`);
           // 暖复用超时:旧会话仍在监听(没 stop 就不会断),**继续沿用旧规格**起播,
           // 同时登记一次源就绪后的重确认。丢掉 spec 会让本曲整段没有桥(240 事故)。
-          return { deviceId: d, spec: prevSpec, deferred: { deviceId: d, protocol, token, metadata: nowPlaying } };
+          return { deviceId: d, spec: prevSpec, deferred: { deviceId: d, protocol, token, metadata: nowPlaying, suppressInitialVolume } };
         }
         // [P1-07] 被其他发送者接管(403/470/receiver_closed)⇒ 立即让位:
         // 不探测、不重试、不抢回(MA _yield_to_other_sender);本曲该设备不播放,下曲再试。
@@ -995,6 +1106,10 @@ export function createGroupProtocolPlayer(groupId: string): ProtocolPlayer {
             settleDlna: false,
             // P2 F06:沿用在初次 prepare 时解析好的元数据;缺失再回查一次队列。
             metadata: e.metadata ?? await groupBridgeNowPlaying(groupId),
+            // [2026-12-04] 恢复期(源就绪后补建)不重推初始音量。
+            suppressInitialVolume: e.suppressInitialVolume === true,
+            // [2026-12-04] 源已出流:等泵首帧再握手,RECORD 紧贴首包(不再空窗 9~12s)。
+            deferHandshakeUntilFirstAudio: true,
           }),
           BRIDGE_PREPARE_COLD_CAP_MS,
           `retry-after-source device=${e.deviceId}`,
@@ -1048,9 +1163,34 @@ export function createGroupProtocolPlayer(groupId: string): ProtocolPlayer {
     if (activeBridgeRoutes.has(groupId)) return false; // 桥还在 = 正常 resume,不碰
     const apOnline = await getOnlineAirplayIdsTolerant(groupId);
     if (apOnline.length === 0) return false;
+    // [2026-12-04] 脆弱成员(capability=none)错峰:启动窗口内先不参与首轮冷建,
+    // 延后 FRAGILE_JOIN_DELAY_MS 再加入**运行中**的组流(手工摘/加已验证稳定的路径)。
+    const fragileDeferred = apOnline.filter(isFragileJoinDevice);
+    const immediate = fragileDeferred.length > 0 ? apOnline.filter((d) => !fragileDeferred.includes(d)) : apOnline;
+    const scheduleFragileJoins = (): void => {
+      if (fragileDeferred.length === 0) return;
+      const t = setTimeout(() => {
+        for (const d of fragileDeferred) {
+          void bridgeJoinMember(groupId, d, true, { suppressInitialVolume: true })
+            .then((ok) => {
+              if (ok) log.info(`[group][bridge] ${groupId}: 错峰挂桥完成 device=${d}(capability=none,加入运行中流)`);
+              else log.warn(`[group][bridge] ${groupId}: 错峰挂桥未命中 device=${d}(等下曲/巡检兜底)`);
+            })
+            .catch((e) => log.warn(`[group][bridge] ${groupId}: 错峰挂桥异常 device=${d}: ${(e as Error)?.message || e}`));
+        }
+      }, FRAGILE_JOIN_DELAY_MS);
+      t.unref?.();
+    };
+    if (fragileDeferred.length > 0) {
+      log.info(`[group][bridge] ${groupId}: resume 错峰挂桥 ${fragileDeferred.length} 台(capability=none)`
+        + ` 延后 ${FRAGILE_JOIN_DELAY_MS}ms 加入运行中流: ${fragileDeferred.join(",")}`);
+    }
     const t0 = Date.now();
-    const prepared = await prepareBridgeRoute(apOnline, undefined, t0, await groupBridgeNowPlaying(groupId));
+    const prepared = immediate.length > 0
+      ? await prepareBridgeRoute(immediate, undefined, t0, await groupBridgeNowPlaying(groupId), true)
+      : null;
     if (!prepared) {
+      if (fragileDeferred.length > 0) { scheduleFragileJoins(); return true; }
       log.warn(`[group][bridge] ${groupId}: resume 补建桥路由失败(全部设备 prepare 失败)→ AirPlay 成员本曲静默`);
       return false;
     }
@@ -1071,6 +1211,7 @@ export function createGroupProtocolPlayer(groupId: string): ProtocolPlayer {
       + (prepared.deferred.length > 0 ? ` ⏳ ${prepared.deferred.length} 台超时待重试:${prepared.deferred.map((d) => d.deviceId).join(",")}` : ""));
     // 超时(非设备原因)的设备:resume 后泵即出流,重 prepare 一次补挂。
     if (prepared.deferred.length > 0) void retryDeferredBridges(prepared.deferred, t0);
+    scheduleFragileJoins();
     return true;
   }
 

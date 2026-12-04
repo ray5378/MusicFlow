@@ -142,15 +142,25 @@ describe("onBoundary · AP2 恰 1 次 FLUSH", () => {
     const s: any = mkDry();
     const fake = mkFakeAp2();
     s.ap2Session = fake;
+    s.anchoredOnce = true; // 已在播(锚定过)⇒ 换曲照常 FLUSH
     s.onBoundary(2, "track");
     expect(fake.flushed).toBe(1);
     expect(fake.flushReasons).toEqual(["track-reanchor"]);
+  });
+
+  it("从未锚定(新会话首帧前)换代 track ⇒ 不发 FLUSH(2026-12-04 GGMM 实证)", () => {
+    const s: any = mkDry();
+    const fake = mkFakeAp2();
+    s.ap2Session = fake;
+    s.onBoundary(2, "track");
+    expect(fake.flushed).toBe(0);
   });
 
   it("同代 initial-seek(track→seek ≤10s):吸收,不再 FLUSH", () => {
     const s: any = mkDry();
     const fake = mkFakeAp2();
     s.ap2Session = fake;
+    s.anchoredOnce = true;
     s.onBoundary(5, "track");
     expect(fake.flushed).toBe(1);
     s.onBoundary(5, "seek");

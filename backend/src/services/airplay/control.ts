@@ -364,6 +364,10 @@ export async function bridgePrepareDevice(
     settleDlna?: boolean;
     /** P2 F06:当前曲目 Now Playing(主进程解析好后随 bridgePrepare 下发;子进程不碰队列)。 */
     metadata?: BridgeMetadataPayload;
+    /** [2026-12-04] 恢复期(设备上线补桥/数据面重建/resume 补建)不重推初始音量。 */
+    suppressInitialVolume?: boolean;
+    /** [2026-12-04] 恢复期等首帧 AUDIO 再 RAOP 握手(RECORD 紧贴首包)。 */
+    deferHandshakeUntilFirstAudio?: boolean;
   },
 ): Promise<{ listening: true; socketPath: string; pcmFormat: BridgePcmFormat }> {
   const dev = getAirPlayDevice(deviceId);
@@ -379,6 +383,26 @@ export async function bridgePrepareDevice(
   }
   // 懒启动(2026-11-11):开机预热已去掉,首次建桥在这里把子进程拉起来(与冷建 settle 并行)。
   if (isAirPlayForkMode()) await ensureAirplayHost();
+  // ③ [2026-12-04] 握手前真实就绪探测(TCP 5000 + RTSP OPTIONS):服务端重启/设备刚
+  // 上线时 RTSP 栈可能还没起好,直接 ANNOUNCE 会失败并把设备打进 D7。只在**冷建**
+  // (settleDlna !== false;warm 复用会新建 RTSP 连接,可能被设备当接管而杀掉在播会话)
+  // 且已知地址时探测。未就绪 → 抛出可归类为设备类失败的错误,交 S1 探测/重试与
+  // 「设备上线」重入兜底,绝不对死端口做完整握手。
+  if (opts?.settleDlna !== false && dev.host && dev.port > 0) {
+    try {
+      const { probeBridgeDeviceReadiness } = await import("./raopProbe.js");
+      const ready = await probeBridgeDeviceReadiness(deviceId, dev.host, dev.port);
+      if (!ready.ready) {
+        throw new Error(`bridge-prepare-not-ready: device=${deviceId} TCP ${dev.port}/RTSP OPTIONS 未就绪(${ready.detail}, waited ${ready.waitedMs}ms)`);
+      }
+      log.info(`[bridge-prepare] 就绪探测通过 device=${deviceId} host=${dev.host}:${dev.port} waited=${ready.waitedMs}ms`);
+    } catch (e) {
+      const msg = (e as Error)?.message || String(e);
+      if (msg.startsWith("bridge-prepare-not-ready")) throw e;
+      // 探测自身异常(模块加载/子进程抖动)按放行处理:不因辅助探测挡住正常握手。
+      log.warn(`[bridge-prepare] 就绪探测异常(按放行) device=${deviceId}: ${msg}`);
+    }
+  }
   const socketPath = bridgeSocketPath(deviceId, token);
   // v4.9.4:桥 prepare 冷建路径补「同 host DLNA settle」—— 直连路径 2026-10-22 已修
   // (yieldSiblingDlnaForAirPlay),桥路径漏了:DLNA Stop 后 ~500ms 内即建 RAOP 会话,
@@ -462,6 +486,11 @@ export async function bridgePrepareDevice(
         : 0,
     // v4.9.3(§音量语义):桥会话初始音量(0-100,player_groups 落库值);子进程不碰 DB。
     initialVolume: opts?.initialVolume,
+    // [2026-12-04] 恢复期抑制初始音量:RECORD 后立刻 SET_PARAMETER volume 是设备
+    // 关闭音频口/会话的可疑触发之一(见 bridgeRecovery.ts 顶部)。
+    suppressInitialVolume: opts?.suppressInitialVolume === true,
+    // [2026-12-04] 恢复期等首帧再握手:泵预填 8~12s 期间设备会因无音频关端口。
+    deferHandshakeUntilFirstAudio: opts?.deferHandshakeUntilFirstAudio === true,
     // 2026-11-11:无组上下文时的设备落库音量/静音 —— 子进程不 import deviceState
     // (那条链会拉 db/index,在 import 时就多开一条 SQLite 连接),一律由主进程解析下发。
     // 语义与改动前桥侧自读一致(无行 → 按设备家族:普通 20 / shairport 80;未静音)。

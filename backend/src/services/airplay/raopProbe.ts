@@ -18,7 +18,9 @@ import { airplaySupervisor } from "./supervisor.js";
 import { getAirPlayDevice, getAirPlayDevices, type AirPlayDevice } from "./discovery.js";
 import { ensureAirplayHost, hasActiveSession, isBridgeOwned } from "./control.js";
 import { isAirPlayForkMode } from "./mode.js";
+import { bridgeRecoveryConfigFromEnv, readinessVerdict, type TcpReadiness } from "./bridgeRecovery.js";
 import { createLogger } from "../../utils/logger.js";
+import net from "node:net";
 
 const log = createLogger("airplay-raopProbe");
 
@@ -40,7 +42,7 @@ export const BRIDGE_PREPARE_RETRY_BACKOFF_MS = [1_500, 5_000] as const;
 
 /** 握手阶段「设备类」失败判据:ECONNRESET(半开会话最典型)/拒连/超时/RTSP 步骤被掐。
  *  有意排除语义性错误(AP2 凭据缺失 `ap2-` 前缀、设备不存在)——那些重试必复现。 */
-const HANDSHAKE_DEVICE_ERROR_RE = /ECONNRESET|ECONNREFUSED|ETIMEDOUT|EHOSTUNREACH|EPIPE|socket hang up|RTSP connect timeout|connect 总超时|RTSP (ANNOUNCE|SETUP|RECORD) failed/i;
+const HANDSHAKE_DEVICE_ERROR_RE = /ECONNRESET|ECONNREFUSED|ETIMEDOUT|EHOSTUNREACH|EPIPE|socket hang up|RTSP connect timeout|connect 总超时|bridge-prepare-not-ready|RTSP (ANNOUNCE|SETUP|RECORD) failed/i;
 
 export function isBridgeHandshakeDeviceError(msg: string): boolean {
   return HANDSHAKE_DEVICE_ERROR_RE.test(msg);
@@ -93,6 +95,106 @@ export async function probeAirplayAlive(deviceId: string, timeoutMs = 1_200): Pr
     return !!r?.reachable;
   } catch {
     return false;
+  }
+}
+
+/** TCP 端口连通探测(只建 TCP,不发任何 RTSP 请求;用于握手前就绪判定)。
+ *  区分三种结果:open / refused(明确 RST,端口确定关闭)/ unreachable(超时/路由不可达)。 */
+export function tcpProbe(host: string, port: number, timeoutMs = 400): Promise<TcpReadiness> {
+  return new Promise((resolve) => {
+    let settled = false;
+    const done = (v: TcpReadiness): void => {
+      if (settled) return;
+      settled = true;
+      sock.destroy();
+      resolve(v);
+    };
+    const sock = net.connect({ host, port });
+    sock.setTimeout(timeoutMs, () => done("unreachable"));
+    sock.once("connect", () => done("open"));
+    sock.once("error", (e: NodeJS.ErrnoException) => {
+      done(e?.code === "ECONNREFUSED" ? "refused" : "unreachable");
+    });
+  });
+}
+
+/** 最小 RTSP OPTIONS 探测(TCP 直连,不经 airplay 子进程)。
+ *  只用于握手前的就绪诊断;不解析 Session,不发送 TEARDOWN —— 无副作用。
+ *  返回 true = 收到 `RTSP/1.0 <status>` 应答。 */
+export function rtspOptionsProbe(host: string, port: number, timeoutMs = 800): Promise<boolean> {
+  return new Promise((resolve) => {
+    let settled = false;
+    let buf = "";
+    const done = (ok: boolean): void => {
+      if (settled) return;
+      settled = true;
+      sock.destroy();
+      resolve(ok);
+    };
+    const sock = net.connect({ host, port });
+    sock.setTimeout(timeoutMs, () => done(false));
+    sock.once("error", () => done(false));
+    sock.once("connect", () => {
+      sock.write("OPTIONS * RTSP/1.0\r\nCSeq: 1\r\nUser-Agent: MusicFlow/1.0\r\n\r\n");
+    });
+    sock.on("data", (d) => {
+      buf += d.toString("latin1");
+      if (/\r\n\r\n/.test(buf)) done(/^RTSP\/1\.0\s+\d{3}/i.test(buf));
+    });
+  });
+}
+
+export interface BridgeReadinessResult {
+  ready: boolean;
+  tcp: boolean;
+  options: boolean;
+  waitedMs: number;
+  detail: string;
+}
+
+/** ③ [2026-12-04] 握手前真实就绪探测:TCP 5000 + RTSP OPTIONS 都通才放行。
+ *
+ *  boot-probe 在「正被会话占用」时**必须**跳过(新 RTSP 连接会被 GGMM 当接管,
+ *  ~100ms 后 FIN 掉在播会话);而握手前此刻还没有本设备的桥会话 ⇒ 新建 OPTIONS
+ *  连接安全,是唯一能覆盖「服务端重启→设备刚上线、Audioserver 还没起好」的探测点。
+ *  - 端口明确拒连 ⇒ 在 waitMs 内轮询(设备刚上电端口可能还在起),超时放弃;
+ *  - TCP 不可达/超时 ⇒ 无法证明设备栈已死,**放行**交完整握手判定(不误杀跨网段);
+ *  - TCP 通但 OPTIONS 无应答 ⇒ 同上轮询,超时放弃。
+ *  env:MF_BRIDGE_READINESS_GATE=0 关闭;等待/间隔见 bridgeRecoveryConfigFromEnv。 */
+export async function probeBridgeDeviceReadiness(
+  _deviceId: string,
+  host: string,
+  port: number,
+  opts?: { waitMs?: number; retryMs?: number },
+): Promise<BridgeReadinessResult> {
+  const cfg = bridgeRecoveryConfigFromEnv();
+  if (!cfg.readinessGate) {
+    return { ready: true, tcp: true, options: true, waitedMs: 0, detail: "readiness gate disabled" };
+  }
+  const waitMs = opts?.waitMs ?? cfg.readinessWaitMs;
+  const retryMs = opts?.retryMs ?? cfg.readinessRetryMs;
+  const t0 = Date.now();
+  let tcp: TcpReadiness = "unreachable";
+  let options = false;
+  let detail = "";
+  for (;;) {
+    tcp = await tcpProbe(host, port, 400);
+    if (tcp === "open") {
+      options = await rtspOptionsProbe(host, port, 800);
+      detail = options ? "tcp+options ok" : "tcp ok / options 无应答(照常握手:OPTIONS 由 RAOP 握手自身判定)";
+    } else if (tcp === "refused") {
+      options = false;
+      detail = `tcp ${port} 拒连(设备音频口关闭)`;
+    } else {
+      options = false;
+      detail = `tcp ${port} 不可达/超时(按放行,交握手判定)`;
+    }
+    const waitedMs = Date.now() - t0;
+    const verdict = readinessVerdict({ tcp, optionsReachable: options, waitedMs, waitMs });
+    if (verdict !== "wait") {
+      return { ready: verdict === "ready", tcp: tcp === "open", options, waitedMs, detail };
+    }
+    await new Promise((r) => setTimeout(r, retryMs));
   }
 }
 

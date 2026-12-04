@@ -507,7 +507,7 @@ getEventManager().on("device_list_changed", () => {
 // createCastSession for stream URLs).
 import { startAirPlayService, wireAirPlayPersistence, loadPersistedAirPlayDevices, isAirPlayDeviceDisabled, isAirPlayEnabled, listAirPlayDevices } from "./services/airplay/control.js";
 import { getAirPlayDevices, getAirPlayDevice, onAirPlayEvent } from "./services/airplay/discovery.js";
-import { splitGroupMembers, startBridgeRouteReconciler } from "./services/group/protocolPlayer.js";
+import { splitGroupMembers, startBridgeRouteReconciler, getGroupStatus } from "./services/group/protocolPlayer.js";
 import { startNotifyMonitor, resolveNotifyDeviceIp } from "./services/notifications.js";
 import { registerNotifySources } from "./services/notifySources.js";
 import {
@@ -738,19 +738,39 @@ server.listen(port, "0.0.0.0", () => {
   startMdnsBroadcast(port);
   // [P1-01] DACP 服务发现(Apple Remote):与主 HTTP 同端口,TXT DbId = DACP-ID。
   publishExtraService("dacp", { name: "MusicFlow DACP", type: "dacp", port, txt: dacpTxt() });
-  // Resume active queues after a short delay so SSDP discovery has time to
-  // populate the device cache — resumeActive() needs the device to be known.
+  // [2026-12-04] 重启恢复:设备发现完成就续播,不再固定等 10s。
+  // 空窗代价(240 实测):GGMM 类接收端在 RTP 静默 ~19-20s 后关闭音频口;空窗一旦
+  // 越界,后续 RECORD 虽 200 但音频口 ECONNREFUSED(本次 18.6s 空窗即死)。
+  // 第一次 1.2s:AirPlay mDNS 发现通常 <1s。若 sendspin WS 尚未 listening 导致组
+  // cast 失败,5s 再补投一次 —— 只补**仍未起播的组队列**,避免二次 cast。
   // Best-effort: if the device is offline, the resume silently no-ops.
-  setTimeout(() => {
+  const resumeBootQueues = async (onlyNotPlaying: boolean): Promise<void> => {
     const baseUrl = getEffectiveBaseUrl();
     // Register any devices already in the cache (discovery may have run
     // before this callback fires) so resumeActive can find their player.
     for (const d of getCachedDevices()) {
       getQueueController().registerDlnaDevice(d.id, d.name);
     }
-    const active = getQueueController().activeDevices();
+    let active = getQueueController().activeDevices();
     if (active.length === 0) return;
-    log.info(`[queue] resuming ${active.length} active device queue(s) after restart`);
+    if (onlyNotPlaying) {
+      const groupIds = new Set(getGroupManager().list().map((g) => g.id));
+      const pending: typeof active = [];
+      for (const a of active) {
+        if (!groupIds.has(a.deviceId)) continue; // 补投只针对组队列
+        let playing = false;
+        try {
+          const st = await getGroupStatus(a.deviceId);
+          playing = st.state === "PLAYING" || st.state === "PAUSED_PLAYBACK" || st.state === "BUFFERING";
+        } catch { /* 查询失败按未起播处理 */ }
+        if (!playing) pending.push(a);
+      }
+      active = pending;
+      if (active.length === 0) return;
+      log.info(`[queue] retry resuming ${active.length} active group queue(s) not yet playing`);
+    } else {
+      log.info(`[queue] resuming ${active.length} active device queue(s) after restart`);
+    }
     // per-host 恢复互斥:先统计各 host 的 active 队列总数(warn 行可见性不依赖
     // 迭代顺序),再按序认领 —— 同一物理 host 只放行第一把队列,其余挂起。
     // 这是重启后「僵尸队列互相抢占」病灶的入口闸:旧脏队列与当前合法队列同
@@ -775,7 +795,9 @@ server.listen(port, "0.0.0.0", () => {
         log.warn(`队列 ${deviceId} 恢复失败`, { err: e?.message || e });
       });
     }
-  }, 10000);
+  };
+  setTimeout(() => { void resumeBootQueues(false); }, 1200);
+  setTimeout(() => { void resumeBootQueues(true); }, 5000);
 });
 
 // Clean shutdown: stop mDNS so the service record disappears promptly.
@@ -812,6 +834,33 @@ async function gracefulShutdown(sig: string): Promise<void> {
         qc.stopPlayback(String(p.peerId));
       } catch { /* 单端失败不影响其它端 */ }
     }
+    // [2026-12-04] 优雅关停:逐个桥会话发 TEARDOWN 并**等设备回执**(并行;默认每台 3s、
+    // 总预算 6s)。确认接收端已正常挂断再走通用 stop/exit —— 避免 GGMM 这类脆固件
+    // 因 TCP 被硬断(RST)导致 AirPlay 守护进程挂掉、只留 mDNS 残留。
+    try {
+      const { listActiveBridgeTeardownTargets } = await import("./services/group/protocolPlayer.js");
+      const { teardownWithBudget, shutdownTeardownBudgetFromEnv } = await import("./services/airplay/shutdownTeardown.js");
+      const { airplaySupervisor } = await import("./services/airplay/supervisor.js");
+      const targets = listActiveBridgeTeardownTargets();
+      const budget = shutdownTeardownBudgetFromEnv();
+      if (targets.length > 0 && airplaySupervisor.isRunning()) {
+        const { outcomes, timedOut, elapsedMs } = await teardownWithBudget(
+          targets,
+          // [2026-12-04] 关停 ≠ 正常停止:活跃推流的会话只断开连接、不发 TEARDOWN。
+          // 240 实测:对播放中的 GGMM 发 TEARDOWN 后,设备音频口会拒连(ECONNREFUSED),
+          // RTSP 5000 随后关闭;跳过 TEARDOWN 在设备守护进程较新时可稳定续播,
+          // 但设备长时播放后退化状态仍可能失败(非充分条件)。空闲/暂停会话仍正常 TEARDOWN。
+          (t) => airplaySupervisor.rpc("bridgeStop", { token: t.token, skipTeardownIfStreaming: true }),
+          budget,
+        );
+        const okN = outcomes.filter((o) => o.ok).length;
+        const bad = outcomes.filter((o) => !o.ok);
+        log.info(`[shutdown] AirPlay TEARDOWN: ${targets.length} 台, 回执成功 ${okN}, 未确认 ${bad.length}, 用时 ${elapsedMs}ms${timedOut ? ", 总预算已到" : ""}`);
+        for (const o of bad) {
+          log.warn(`[shutdown] TEARDOWN 未确认 device=${o.deviceId} ${o.skipped ? "skipped(总预算)" : o.error ?? ""}`);
+        }
+      }
+    } catch { /* 关停收尾失败不阻塞退出 */ }
     await Promise.race([
       Promise.allSettled(cast.map((p) => qc.transport(String(p.peerId), "stop"))),
       new Promise((r) => setTimeout(r, 4000)),

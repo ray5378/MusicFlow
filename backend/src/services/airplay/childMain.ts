@@ -22,6 +22,7 @@ import type {
   AirplayCastArgs,
   BridgePrepareArgs,
   BridgePreparedResult,
+  BridgeStopArgs,
 } from "./ipcProtocol.js";
 
 /** 子进程对主进程的发送通道(child.ts 注入 process.send 的安全包装;测试注入数组)。 */
@@ -197,7 +198,10 @@ export class AirplayChildController extends ChildRpcHost<AirplayChildToParent, A
       }
       case "bridgeStop": {
         // 按 sessionToken 停对应桥会话;未知 token 幂等返回。
-        await this.bridgeSessions.stop(String(p?.token ?? ""));
+        // 关停场景传 skipTeardownIfStreaming:活跃推流只断连接、不发 TEARDOWN。
+        await this.bridgeSessions.stop(String(p?.token ?? ""), {
+          skipTeardownIfStreaming: Boolean((p as BridgeStopArgs)?.skipTeardownIfStreaming),
+        });
         return null;
       }
       case "bridgeManual": {
@@ -285,7 +289,7 @@ export class AirplayChildController extends ChildRpcHost<AirplayChildToParent, A
   // ------------------------- Phase 3:桥会话管理 -------------------------
 
   private async prepareBridge(args: BridgePrepareArgs): Promise<BridgePreparedResult> {
-    const { deviceId, socketPath, token, protocol, host, port, pk, et, anchorShiftUs, ap2, initialVolume, deviceVolume, deviceMuted, sameHostDlnaPeer, groupKey, timingCapability, activeRemote, dacpId, metadata, encryption, raopPassword, pcmFormat } = args;
+    const { deviceId, socketPath, token, protocol, host, port, pk, et, anchorShiftUs, ap2, initialVolume, deviceVolume, deviceMuted, sameHostDlnaPeer, groupKey, timingCapability, activeRemote, dacpId, metadata, encryption, raopPassword, pcmFormat, suppressInitialVolume, deferHandshakeUntilFirstAudio } = args;
     if (!deviceId || !socketPath || !token) {
       throw new Error("bridgePrepare: deviceId/socketPath/token 必填");
     }
@@ -307,6 +311,10 @@ export class AirplayChildController extends ChildRpcHost<AirplayChildToParent, A
         anchorShiftUs,
         // v4.9.3(§音量语义):桥会话初始音量透传(0-100;undefined 回落设备落库值)。
         initialVolume,
+        // [2026-12-04] 恢复期不重推初始音量(设备上线补桥/数据面重建/resume 补建)。
+        suppressInitialVolume,
+        // [2026-12-04] 恢复期等首帧 AUDIO 再握手(RECORD 紧贴首包)。
+        deferHandshakeUntilFirstAudio,
         // 2026-11-11:无组上下文时的设备落库音量/静音(主进程解析后下发,子进程不碰 DB)。
         deviceVolume,
         deviceMuted,
