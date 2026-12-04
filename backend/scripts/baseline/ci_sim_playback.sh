@@ -36,12 +36,22 @@ SWITCH_COUNT=${MF_SWITCH_COUNT:-5}
 # 稳态段 60s ≈ 30 条 tick（2s/条），满足 guard 的 samplesSteady>=15。
 STEADY_SEC=${MF_STEADY_SEC:-90}
 SWITCH_INTERVAL=${MF_SWITCH_INTERVAL:-60}   # 5 次 = 300s，8 分钟采样仍留余量
+# 快速切歌对齐模式：每首播放 SWITCH_INTERVAL_MIN~MAX 之间的随机秒数再切。
+# 两者相等（默认）时退化为原来的固定间隔，不影响既有短跑/长跑。
+SWITCH_INTERVAL_MIN=${MF_SWITCH_INTERVAL_MIN:-$SWITCH_INTERVAL}
+SWITCH_INTERVAL_MAX=${MF_SWITCH_INTERVAL_MAX:-$SWITCH_INTERVAL}
 # 手动 next 切歌永远走不到「自然曲末」，而曲末接续（零间隙）正是 2026-11-26 血案
 # 的现场。切歌阶段结束后，往媒体库里补几首**短曲**并从头发起播放，让它们自然播完、
 # 走真正的自然曲末路径（v4.18.15 起为「桥续静音排空 → 新曲 continuity=false 落锚」）。
 # ⚠️ 不能用「seek 到曲尾」代替：seek 会重建会话 + 打空桥缓冲，实测同一接续点会
 # 多出 1.3s 偏移（Δ≠0）——那是探针自己制造的假阳性，不是被测缺陷。
 SHORT_TRACKS=${MF_SHORT_TRACKS:-4}
+# 快速切歌对齐模式（30 首 / 10 分钟）：媒体库里准备 TRACK_COUNT 首、每首 TRACK_SEC 秒，
+# 切歌次数 +1 才不会在最后一次 next 时掉出队列；跳过自然曲末阶段压缩总时长。
+TRACK_COUNT=${MF_TRACK_COUNT:-10}
+TRACK_SEC=${MF_TRACK_SEC:-180}
+SKIP_SHORT_TRACKS=${MF_SKIP_SHORT_TRACKS:-0}
+SWITCH_ALIGN_GUARD=${MF_SWITCH_ALIGN_GUARD:-0}
 # 长跑（nightly）才有意义：短跑里容器 RSS/FD 还没稳定，采了也是噪声。
 RESOURCE_SAMPLE=0
 [ "$MINUTES" -ge 20 ] && RESOURCE_SAMPLE=1
@@ -56,6 +66,10 @@ REPO=${GITHUB_WORKSPACE:-$(pwd)}
 
 say() { printf '\n=== %s ===\n' "$*"; }
 die() { printf '::error::%s\n' "$*" >&2; exit 2; }
+[ "$SWITCH_INTERVAL_MAX" -ge "$SWITCH_INTERVAL_MIN" ] || \
+  die "MF_SWITCH_INTERVAL_MAX($SWITCH_INTERVAL_MAX) < MIN($SWITCH_INTERVAL_MIN)"
+[ "$TRACK_COUNT" -ge $((SWITCH_COUNT + 1)) ] || \
+  die "MF_TRACK_COUNT($TRACK_COUNT) 不足：切歌 $SWITCH_COUNT 次需要至少 $((SWITCH_COUNT + 1)) 首"
 
 case "$TOPO" in
   mixed)    AP_NAMES=(MF-CI-AP1 MF-CI-AP2); SS_NAMES=(MF-CI-SPIN1); TICK_EXPECT=2; TICK_TOPO=mixed ;;
@@ -313,12 +327,12 @@ print(walk(d) or "")
 done
 [ "${#PEERS[@]}" -gt 0 ] || die "拓扑 $TOPO 没有任何成员 peer"
 
-say "4/8 本地媒体源 + 10 首（切歌 5 次后仍有余量）"
+say "4/8 本地媒体源 + ${TRACK_COUNT} 首（切歌 ${SWITCH_COUNT} 次后仍有余量）"
 # 不同频率 + 不同时长：切歌后 songId / dur 双口径都能看出真的换了。
-for i in $(seq 1 10); do
-  # 时长必须 > 稳态预热(90s)+首段切歌间隔(60s)，否则稳态采样期发生
-  # 自然换曲，其暂态会混进本该纯净的稳态判据段（第五轮实测踩坑）。
-  freq=$((380 + i * 45)); dur=$((180 + i))
+for i in $(seq 1 "$TRACK_COUNT"); do
+  # 时长必须 > 稳态预热 + 首段切歌间隔，否则稳态采样期发生自然换曲，
+  # 其暂态会混进本该纯净的稳态判据段（第五轮实测踩坑）。
+  freq=$((380 + i * 45)); dur=$TRACK_SEC
   ffmpeg -hide_banner -loglevel error -f lavfi -i "sine=frequency=${freq}:duration=${dur}" \
     -ar 48000 -ac 2 -c:a flac -y "$WORK/music/ci_tone_${i}.flac" >/dev/null
 done
@@ -336,24 +350,25 @@ for s in rows:
 api POST /sources/"$SRC"/scan >/dev/null || die "触发扫描失败"
 SONGS=""
 for i in $(seq 1 60); do
-  if api GET '/songs?limit=20' > "$WORK/logs/songs.json" 2>/dev/null; then
+  if api GET '/songs?pageSize=200' > "$WORK/logs/songs.json" 2>/dev/null; then
     SONGS=$(python3 -c '
 import json,sys
 d=json.load(open(sys.argv[1],encoding="utf-8"))
 rows=d if isinstance(d,list) else (d.get("songs") or d.get("items") or [])
-print(" ".join(str(x["id"]) for x in rows[:10]))
-' "$WORK/logs/songs.json" 2>/dev/null || true)
+print(" ".join(str(x["id"]) for x in rows[:int(sys.argv[2])]))
+' "$WORK/logs/songs.json" "$TRACK_COUNT" 2>/dev/null || true)
   fi
   # 扫描是异步的：拿到第一首就 break 会让队列只剩 2 首，第 3 次切歌就空了。
   N=$(echo "$SONGS" | wc -w | tr -d ' ')
-  [ "${N:-0}" -ge 6 ] && break
+  [ "${N:-0}" -ge "$TRACK_COUNT" ] && break
   sleep 1
 done
 read -r -a SONG_ARR <<< "$SONGS"
-[ "${#SONG_ARR[@]}" -ge 6 ] || die "扫描 60s 后只有 ${#SONG_ARR[@]} 首（需要 >=6 撑起 5 次切歌）"
+[ "${#SONG_ARR[@]}" -ge "$TRACK_COUNT" ] || \
+  die "扫描 60s 后只有 ${#SONG_ARR[@]} 首（需要 >=${TRACK_COUNT}）"
 echo "source=$SRC songs=${#SONG_ARR[@]}"
 
-say "5/8 建组并起播（10 首全入队）"
+say "5/8 建组并起播（${TRACK_COUNT} 首全入队）"
 BODY=$(python3 -c 'import json,sys; print(json.dumps({"name":"mf-ci-"+sys.argv[1],"memberIds":sys.argv[2:]}))' \
        "$TOPO" "${PEERS[@]}")
 GROUP_JSON=$(api POST /groups "$BODY") || die "建组失败"
@@ -407,7 +422,7 @@ export MF_USER="$CI_USER" MF_PASS="$CI_PASS" MF_GROUP_ID="$GID" \
 # 采样预算 = 稳态 + 全部切歌间隔 + 余量。不要用 MINUTES*60 硬顶：
 # 长跑里 MINUTES 只是标签/回看窗口，采样该在最后一次切歌确认后收尾，
 # 否则 wait 会空转到 timeout 白等几分钟。
-SAMPLER_BUDGET=$(( STEADY_SEC + SWITCH_COUNT * SWITCH_INTERVAL + 120 ))
+SAMPLER_BUDGET=$(( STEADY_SEC + SWITCH_COUNT * SWITCH_INTERVAL_MAX + 120 ))
 timeout "$SAMPLER_BUDGET" python3 \
   "$REPO/docs/examples/baseline_sampler.example.py" > "$WORK/logs/sampler.log" 2>&1 &
 echo $! > "$WORK/sampler.pid"
@@ -453,18 +468,24 @@ for k in $(seq 1 "$SWITCH_COUNT"); do
     sleep 0.5
   done
   t1=$(date +%s%3N); fa=$(frame_count)
+  # 下一次切歌前的播放时长：MIN==MAX 时是固定间隔，否则每次随机（快速切歌模式）。
+  iv=0
+  if [ "$k" -lt "$SWITCH_COUNT" ]; then
+    iv=$(( SWITCH_INTERVAL_MIN + RANDOM % (SWITCH_INTERVAL_MAX - SWITCH_INTERVAL_MIN + 1) ))
+  fi
   python3 - "$WORK/switch_log.jsonl" "$t0" "$t1" "$k" "$before" "$after" \
-    "$changed" "$settle" "$fb" "$fa" <<'PY'
+    "$changed" "$settle" "$fb" "$fa" "$iv" <<'PY'
 import json,sys
 p,*a=sys.argv[1:]
 rec={"at":int(a[0]),"t0":int(a[0]),"t1":int(a[1]),"index":int(a[2]),
      "before":a[3],"after":a[4],"changed":a[5]=="true",
-     "settleMs":int(a[6]),"framesBefore":int(a[7] or 0),"framesAfter":int(a[8] or 0)}
+     "settleMs":int(a[6]),"framesBefore":int(a[7] or 0),"framesAfter":int(a[8] or 0),
+     "intervalSec":int(a[9] or 0)}
 with open(p,"a",encoding="utf-8") as f: f.write(json.dumps(rec)+"\n")
 PY
-  echo "切歌 $k: $before -> $after changed=$changed settle=${settle}ms"
+  echo "切歌 $k: $before -> $after changed=$changed settle=${settle}ms next=${iv}s"
   [ "$changed" = "true" ] || { echo "::error::第 $k 次切歌 25s 内 songId 未变化"; }
-  [ "$k" -lt "$SWITCH_COUNT" ] && sleep "$SWITCH_INTERVAL"
+  [ "$k" -lt "$SWITCH_COUNT" ] && sleep "$iv"
 done
 CHANGED=$(python3 -c '
 import json,sys
@@ -489,6 +510,9 @@ echo "采样 tick 行数=$TICKS  sendspin 帧行数=$(frame_count)"
 [ "$TICK_TOPO" != "sendspin" ] || [ "$(frame_count)" -ge 100 ] || die "sendspin 帧不足 100"
 
 # A 层采样已经收尾，这里再动播放位置不会污染 cap.json 的稳态/切歌窗口。
+# 快速切歌模式（30 首 / 10 分钟）跳过本阶段：自然曲末接续另有短跑覆盖，
+# 跳过后 playback_side 的 min-joins 会同步放宽（见下方判据调用）。
+if [ "$SKIP_SHORT_TRACKS" -eq 0 ]; then
 say "7b/8 自然曲末接续：补 ${SHORT_TRACKS} 首短曲从头放完（不 seek，不扰动缓冲状态）"
 # 短曲在切歌阶段之后才落盘并扫描，避免混进主队列污染稳态/切歌窗口指标。
 for i in $(seq 1 "$SHORT_TRACKS"); do
@@ -545,6 +569,9 @@ docker logs -t "$CONTAINER" --since "$SHORT_PHASE_START" 2>&1 \
   | grep -aE 'pump\]\[play|pushLoop 退出|流式窗口提前 EOF|曲末排空跳过|timeline anchored|continuity|playCurrent|display-hold|无可用音源|contentEnded' \
   > "$WORK/logs/short_phase_diag.log" || true
 say "短曲阶段诊断日志 $(wc -l < "$WORK/logs/short_phase_diag.log" 2>/dev/null || echo 0) 行"
+else
+  say "7b/8 跳过自然曲末阶段（MF_SKIP_SHORT_TRACKS=1，快速切歌模式）"
+fi
 
 say "8/8 汇总 + 分拓扑不变量判读"
 export MF_WATCH_DIR="$WORK" MF_SWITCH_LOG="$WORK/switch_log.jsonl" \
@@ -569,6 +596,16 @@ EXTRA=()
 python3 "$REPO/backend/scripts/baseline/invariant_guard.py" \
   --input "$WORK/cap.json" --topo "$TICK_TOPO" --require-switch --profile sim "${EXTRA[@]}"
 
+# 快速切歌对齐判据：按每一次手动 next 切窗口，逐成员判「切完后是否回到对齐态」。
+if [ "$SWITCH_ALIGN_GUARD" -eq 1 ]; then
+  say "逐曲对齐判据（每次手动切歌后：所有 AirPlay 成员 deltaUs + sendspin 帧）"
+  python3 "$REPO/backend/scripts/baseline/switch_alignment_guard.py" \
+    --base "$WORK/base.jsonl" --switch-log "$WORK/switch_log.jsonl" \
+    --sendspin-frames "$WORK/sendspin_frames.jsonl" \
+    --topo "$TOPO" --expect-airplay "${#AP_NAMES[@]}" \
+    --settle-ms 3000 --assess-ms 5000 || die "逐曲对齐判据 FAIL"
+fi
+
 # 播放侧硬判据（v4.15.11 补）：A 层水位/帧可以全绿而听感有曲末空洞
 # （泵提前收工 ⇒ 新会话首投 seek 丢帧）。判据回到服务端自己打的事件：
 # servo 间隔 / start-seek / flush / endUs==base 零间隙 / 灌静音 / fatal stall / 预取复活。
@@ -589,6 +626,8 @@ SP_MIN_JOINS=$(( SHORT_TRACKS - 2 ))
 [ "$SP_MIN_JOINS" -lt 0 ] && SP_MIN_JOINS=0
 SP_JOIN_MODE=cut
 if [ "$TICK_TOPO" = "sendspin" ]; then SP_MIN_JOINS=0; SP_JOIN_MODE=auto; fi
+# 快速切歌模式没跑自然曲末阶段 ⇒ 不应强求自然换曲证据（该判据由常规短跑覆盖）。
+if [ "$SKIP_SHORT_TRACKS" -eq 1 ]; then SP_MIN_JOINS=0; SP_JOIN_MODE=auto; fi
 python3 "$REPO/backend/scripts/baseline/playback_side_guard.py" \
   --input "$WORK/logs/playback_side.log" --mode "$SIDE_MODE" \
   --topo "$TICK_TOPO" --min-joins "$SP_MIN_JOINS" --join-mode "$SP_JOIN_MODE" \
