@@ -96,6 +96,8 @@ vi.mock("../../src/services/airplay/control.js", () => ({
   isBridgeOwned: (id: string) => H.bridgeOwned.has(id),
   // 真实选择器在 tests/airplay/ap2ProtocolSelect.test.ts 覆盖;这里用查表模拟其结果。
   selectAirPlayBridgeProtocol: (id: string) => H.protocolOf[id] ?? "raop",
+  // protocolPlayer 建 BridgeSocketSpec 时会取 PCM 载体;本用例不关心位深,统一 s16le。
+  bridgePcmFormatForDevice: () => "s16le" as const,
   bridgePrepareDevice: async (deviceId: string, token: string, protocol: string, groupId?: string) => {
     H.prepareCalls.push({ deviceId, token, protocol, groupId });
     if (H.state.failPrepare.has(deviceId)) throw new Error("prepare failed");

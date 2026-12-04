@@ -48,6 +48,8 @@ vi.mock("../../src/services/group/index.js", async (importOriginal) => {
 });
 
 vi.mock("../../src/services/airplay/control.js", () => ({
+  // protocolPlayer 建 BridgeSocketSpec 时会取 PCM 载体;本用例统一 s16le。
+  bridgePcmFormatForDevice: () => "s16le" as const,
   getAirPlayStatus: () => ({ available: true }),
   isAirPlayDeviceDisabled: () => false,
   isBridgeOwned: () => false,

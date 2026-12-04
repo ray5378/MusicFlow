@@ -121,6 +121,8 @@ vi.mock("../../src/services/dlna/control.js", () => ({
   isDeviceAvailable: (id: string) => !!h.devices[id]?.available,
   getDeviceStatus: async (id: string) =>
     h.devStatus[id] ?? { state: "STOPPED", position: 0, duration: 0, volume: 0 },
+  // bridgeJoinMember 推路由时会取 LAN 可达 baseUrl。
+  getEffectiveBaseUrl: () => "http://127.0.0.1:8686",
 }));
 
 vi.mock("../../src/services/airplay/protocolPlayer.js", () => ({
@@ -131,6 +133,8 @@ vi.mock("../../src/services/airplay/protocolPlayer.js", () => ({
 }));
 
 vi.mock("../../src/services/airplay/control.js", () => ({
+  // protocolPlayer 建 BridgeSocketSpec 时会取 PCM 载体;本用例不关心位深,统一 s16le。
+  bridgePcmFormatForDevice: () => "s16le" as const,
   getAirPlayStatus: (id: string) =>
     h.apStatus[id] ?? {
       available: false, name: id, playbackState: "IDLE", position: 0, duration: 0, volume: 0, muted: false,

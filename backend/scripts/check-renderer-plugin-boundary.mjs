@@ -57,6 +57,9 @@ const B1_WHITELIST = new Map([
   ["services/player/playerWebhook.ts", "播放 webhook:读 DLNA 队列/设备状态"],
   ["routes/api/shared.ts", "路由聚合:组/设备编排复用协议控制面"],
   ["routes/api/peers.ts", "peer API:AirPlay 桥控制面"],
+  // 2026-12-04:AirPlay 设备级设置路由(桥协议/加密/密码/位深)与 peers 同属协议控制面,
+  // 属 B08/C02/C03/C04 落地后的合法入口;此前遗漏导致阶段 4 守卫恒红。
+  ["routes/api/airplay.ts", "AirPlay 设备设置路由:桥协议/加密/密码/位深偏好"],
   ["routes/api/settings.ts", "设置页:AirPlay 延迟校准"],
   ["routes/rest/index.ts", "REST 流代理:复用 DLNA 基址/队列"],
 ]);

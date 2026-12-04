@@ -104,7 +104,8 @@ describe("pairNewDevice(PIN 配对窗)", () => {
     expect(H.calls.connect).toEqual([["192.168.10.30", 5000]]);
     const pinStart = H.calls.request[0];
     expect(pinStart).toMatchObject({ method: "POST", url: "/pair-pin-start", timeoutMs: 1234 });
-    expect(pinStart.common).toMatchObject({ dacpId: "ctl-1", activeRemote: "ap0000000000", hkp: 2 });
+    // P2 A10/B05:PIN 阶段对齐 HomeKit hkp=3(与 Apple 设备一致)。
+    expect(pinStart.common).toMatchObject({ dacpId: "ctl-1", activeRemote: "ap0000000000", hkp: 3 });
     expect(pinStart.body).toBeInstanceOf(Buffer);
 
     const setup = H.calls.request[1];

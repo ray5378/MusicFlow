@@ -122,6 +122,8 @@ vi.mock("../../src/services/airplay/control.js", () => ({
   isAirplayBridgeEnabled: () => true,
   isBridgeOwned: (id: string) => h.bridgeOwned.has(id),
   selectAirPlayBridgeProtocol: () => "raop" as const,
+  // protocolPlayer 建 BridgeSocketSpec 时会取 PCM 载体;本用例不关心位深,统一 s16le。
+  bridgePcmFormatForDevice: () => "s16le" as const,
   bridgePrepareDevice: async (deviceId: string, token: string, protocol: string, groupId?: string, opts?: any) => {
     h.prepareCalls.push({ deviceId, token, protocol, groupId, opts });
     return { listening: true as const, socketPath: `/tmp/b_${deviceId}_${token}.sock` };

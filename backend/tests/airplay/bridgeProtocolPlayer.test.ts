@@ -130,7 +130,8 @@ describe("createAirPlayBridgePlayer:冷启 / 暖复用", () => {
     expect(prep[1]).toMatch(/^[0-9a-f]{24}$/);
     expect(prep[2]).toBe("raop");
     expect(prep[3]).toBeNull();
-    expect(prep[4]).toEqual({ initialVolume: 55, settleDlna: true });
+    // metadata 随 prepare 下发(封面色/时长等),此处只校验音量与 DLNA 收尾开关。
+    expect(prep[4]).toMatchObject({ initialVolume: 55, settleDlna: true });
 
     const gp = P.gpFor(soloBridgeGroupId(id));
     const args = gp.playMedia.mock.calls.at(-1)!;
@@ -153,7 +154,7 @@ describe("createAirPlayBridgePlayer:冷启 / 暖复用", () => {
     const prep2 = P.ctrl.bridgePrepareDevice.mock.calls.at(-1)!;
     expect(P.ctrl.bridgePrepareDevice).toHaveBeenCalledTimes(2);
     expect(prep2[1]).toBe(token1);
-    expect(prep2[4]).toEqual({ initialVolume: 55, settleDlna: false });
+    expect(prep2[4]).toMatchObject({ initialVolume: 55, settleDlna: false });
   });
 
   it("协议切换 → 冷启新 token", async () => {

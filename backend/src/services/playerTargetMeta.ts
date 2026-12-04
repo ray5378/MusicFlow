@@ -9,7 +9,11 @@
 //   · capabilities 优先取渲染器插件声明(manifest.playerCapabilities),缺省用协议静态能力。
 import { getRendererCapabilities } from "./pluginAccess.js";
 import { getSetting } from "./settings.js";
-import { TIMING_CAPABILITY_SETTING_PREFIX } from "./airplay/ipcProtocol.js";
+
+/** 与 services/airplay/ipcProtocol.ts 的 TIMING_CAPABILITY_SETTING_PREFIX 同值。
+ *  核心层不得 import 渲染器协议实现(renderer-plugin-boundary B1),故在此保留键名契约;
+ *  键只在主进程读写,子进程不碰 DB。 */
+const TIMING_CAPABILITY_SETTING_PREFIX = "bridge.timing_capability.";
 
 export interface PlayerTargetMeta {
   /** 协议标识(local / group / dlna / airplay / sendspin / 第三方协议)。 */

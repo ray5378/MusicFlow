@@ -280,10 +280,10 @@ describe("BridgeSource 状态机迁移日志(§4.4)", () => {
     expect(lines.some((l) => l.includes("bridge backpressure recovered"))).toBe(true);
   });
 
-  it("退避参数:5s 起 ×2 封顶 30s,±20% 抖动(Phase 2 既有语义不回退)", () => {
+  it("退避参数:5s 起按 MA 阶梯 5/15/30/60/120s 封顶 120s,±20% 抖动(P2 C-10 对齐)", () => {
     expect(computeBridgeBackoffMs(1, 0.5)).toBeGreaterThanOrEqual(4000);
     expect(computeBridgeBackoffMs(1, 0.5)).toBeLessThanOrEqual(6000);
-    expect(computeBridgeBackoffMs(9, 0.5)).toBeLessThanOrEqual(30_000);
+    expect(computeBridgeBackoffMs(9, 0.5)).toBeLessThanOrEqual(120_000);
     for (let i = 0; i < 20; i++) {
       const d = computeBridgeBackoffMs(1, Math.random());
       expect(d).toBeGreaterThanOrEqual(5_000 * 0.8);

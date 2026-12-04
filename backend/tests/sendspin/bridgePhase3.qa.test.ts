@@ -320,6 +320,8 @@ const R = vi.hoisted(() => ({
 }));
 
 vi.mock("../../src/services/airplay/control.js", () => ({
+  // protocolPlayer 建 BridgeSocketSpec 时会取 PCM 载体;本用例统一 s16le。
+  bridgePcmFormatForDevice: () => "s16le" as const,
   isAirPlayDeviceDisabled: () => false,
   getAirPlayStatus: (id: string) => ({ available: true, name: `ap-${id}`, playbackState: "IDLE", position: 0, duration: 0, volume: 40, muted: false }),
   isAirplayBridgeEnabled: () => process.env.MUSICFLOW_AIRPLAY_BRIDGE !== "0",

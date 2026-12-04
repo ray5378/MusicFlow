@@ -106,7 +106,7 @@ describe("QA① RTP 回绕两侧:流中越过 2^32 连续性 + sendAt + position
     const { p, audio } = makeBridgePlayer();
     expect(LAST_ALIGNED_BEFORE_WRAP % CHUNK_LEN).toBe(0);
     expect(LAST_ALIGNED_BEFORE_WRAP).toBeGreaterThan(MAX_U32 - 4 * CHUNK_LEN); // 确实贴着回绕线
-    const arg = mkAnchorArg(bootUs + 1_200_000n, { rtpBase: LAST_ALIGNED_BEFORE_WRAP });
+    const arg = mkAnchorArg(bootUs + 5_000_000n, { rtpBase: LAST_ALIGNED_BEFORE_WRAP });
     expect(arg.baseTs).toBe(LAST_ALIGNED_BEFORE_WRAP);
 
     const N = 100; // 35200 帧 ≈ 0.8s → 必然越过 2^32
@@ -123,7 +123,8 @@ describe("QA① RTP 回绕两侧:流中越过 2^32 连续性 + sendAt + position
     expect(wrapped.length).toBeGreaterThan(0);
     // sendAt 判据在回绕场景下不劣化:首包不早于 A′−L−SAFETY 超 5ms
     const gdMs = (16 / RATE) * 1000;
-    const sendAtMs = t0 + 1200 + gdMs - (LATENCY_FRAMES / RATE) * 1000 - RAOP_SAFETY_MS;
+    // 起播提前量留 5s:满载 CI 下建桥/取料可能耗时数百 ms,1.2s 曾导致首包被判 late。
+    const sendAtMs = t0 + 5000 + gdMs - (LATENCY_FRAMES / RATE) * 1000 - RAOP_SAFETY_MS;
     expect(audio.sent[0]!.atMs).toBeGreaterThanOrEqual(sendAtMs - 5);
     // positionSec:100 包后内容位置 ≈ 35200/44100 ≈ 0.798s(ts2ms 毫秒精度)
     expect(p.positionSec).toBeGreaterThan(0.79);
