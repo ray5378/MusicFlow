@@ -348,6 +348,26 @@ describe("② BOUNDARY 语义(§4.4)", () => {
     expect(b1.gens).toEqual([[9, "seek"]]);
     expect(b2.gens).toEqual([[9, "seek"]]);
   });
+
+  // [2026-12-05 修曲首空洞] track 边界的锚点 lead 已覆盖桥就绪窗口,再叠切歌垫片会把
+  // 开头 Δ 的内容压成同一 ts ⇒ 投递侧 `ts<=cursor` 去重丢开头(冷 2.5s/暖 0.8s)。
+  // 本用例钉住:track 冷边界不再叠加垫片,前两帧 ts 必须严格递增且首帧 = 锚点。
+  it("track 边界不叠加切歌垫片(防吞歌开头):首帧 ts = 锚点,前两帧严格递增", async () => {
+    const g = groupWith({}, []);
+    (g as any).encoders.set("pcm:100", new PhaseEncoder([1000, 1000]));
+    const b = bridgeStub("ap-pad");
+    g.bridges.set("ap-pad", b as any);
+    g.notifyBridgeGeneration(1, "track"); // 冷边界(测试 env 冷垫片=1000ms)
+    const ahead = BigInt(g.commonSendAheadUs());
+    const ts0 = nowUs() + ahead + 3_000_000n;
+    await g.pushFrame(ts0, PCM(1200));
+    await g.pushFrame(ts0 + 20_833n, PCM(1200));
+    g.bridgePushTick();
+    expect(b.pushed.length).toBe(2);
+    // 垫片生效时会变成相等(首 Δ 内容同 ts);相等即代表开头被去重吞掉。
+    expect(b.pushed[1]!.ts).toBeGreaterThan(b.pushed[0]!.ts);
+    expect(b.pushed[0]!.ts).toBe(ts0 - ahead);
+  });
 });
 
 describe("③ encodedBytesPerSec:桥恒按 PCM 口径(≥192000B/s)", () => {

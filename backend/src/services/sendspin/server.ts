@@ -1279,14 +1279,28 @@ export class SendspinGroup {
     this.bridgeBulkPending.clear();
     for (const deviceId of this.bridges.keys()) this.bridgeBulkPending.add(deviceId);
     // 切歌垫片(A 方案,对齐 MA set_timing 动态 lead):内容代次切换时全组统一晚 Δ
-    // 起播,给桥的重锚定留窗口 —— 否则 esp32 先播、桥内对齐器裁掉新曲开头(切歌吞音)。
-    //  - reason=track 且本次路由冷启(句柄重建,RAOP 握手+设备缓冲)⇒ 冷 lead;
-    //  - reason=track 且路由暖复用(B 方案)/seek/rehost(会话原地续用,仅重锚)⇒ 暖 lead;
-    //  - 生效 = 冷/暖动态自动挡(v4.9.1 起组值手动口已删;垫片与混合组锚点 lead 是
-    //    两道独立防线,分工见 pendingTrackLeadUs 注释)。
-    const coldBoundary = reason === "track" && !this.bridgeWarmAttach;
-    const padUs = BigInt(coldBoundary ? BRIDGE_TRACK_LEAD_COLD_US : BRIDGE_TRACK_LEAD_WARM_US);
+    // 起播,给桥的重锚定留窗口。**2026-12-05 起 track 边界不再叠加**:
+    //   锚点 lead(冷 4.5s/暖 2.75s)已把整组时间线后移并覆盖桥就绪窗口;垫片再叠加
+    //   会让首 Δs 内容被打成同一 ts(垫片逐帧递减 ⇒ ts 恒定),投递侧 `ts<=cursor`
+    //   去重后只留 1 帧 = **每首开头丢 Δs**;冷档 4.5s + 冷垫片 2.5s = 7s 更会越过
+    //   首波投递上沿(4.5s)⇒ cand=0 ⇒ hole-fill 灌静音(240 实测 firstCand=6751ms
+    //   vs horizon=4500ms,曲首 1.5s 无声)。seek/rehost 保留暖垫片(拖动语义不同),
+    //   待 D1「窗口+锚点双认垫片」落地后再统一恢复。
+    const rawPadUs = BigInt(
+      reason === "track" && !this.bridgeWarmAttach
+        ? BRIDGE_TRACK_LEAD_COLD_US
+        : BRIDGE_TRACK_LEAD_WARM_US,
+    );
+    const padUs = reason === "track" ? 0n : rawPadUs;
     this.pendingTrackLeadUs = padUs;
+    if (padUs !== rawPadUs) {
+      this.server.log(
+        "info",
+        `bridge-track-pad-skip group=${this.name} gen=${generation} reason=${reason} ` +
+          `rawPadMs=${Math.round(Number(rawPadUs) / 1000)} cold=${!this.bridgeWarmAttach} ` +
+          `⇒ 锚点 lead 已覆盖就绪窗口,不叠垫片(防吞歌开头)`,
+      );
+    }
     // 换代投递损失统计起点（纯观测）。放在 keep/else 两分支之后统一记录，
     // 这样无论走保留旧尾还是 bulk 重建，都能量到"这一代开头亏了多少"。
     {
