@@ -333,8 +333,12 @@ for i in $(seq 1 "$TRACK_COUNT"); do
   # 时长必须 > 稳态预热 + 首段切歌间隔，否则稳态采样期发生自然换曲，
   # 其暂态会混进本该纯净的稳态判据段（第五轮实测踩坑）。
   freq=$((380 + i * 45)); dur=$TRACK_SEC
+  # 必须写真实专辑名：Unknown Album 会触发 applyAlbumConsensus 的联网多平台比对，
+  # 31 首会把扫描拖到 3 分钟以上（2026-12-04 首次跑该 action 实测 60s 只入库 11 首）。
   ffmpeg -hide_banner -loglevel error -f lavfi -i "sine=frequency=${freq}:duration=${dur}" \
-    -ar 48000 -ac 2 -c:a flac -y "$WORK/music/ci_tone_${i}.flac" >/dev/null
+    -ar 48000 -ac 2 -c:a flac \
+    -metadata title="ci_tone_${i}" -metadata artist="MF CI" -metadata album="MF CI Tones" \
+    -y "$WORK/music/ci_tone_${i}.flac" >/dev/null
 done
 api POST /sources "{\"name\":\"mf-ci-${TOPO}\",\"type\":\"local\",\"config\":{\"path\":\"/local/music\"}}" \
   > "$WORK/logs/source-create.json" || die "创建 media source 失败"
