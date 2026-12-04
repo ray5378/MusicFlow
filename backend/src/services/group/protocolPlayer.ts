@@ -17,7 +17,7 @@ import { bridgeSocketPath } from "../airplay/bridgeChannel.js";
 import { shouldEvictDeadBridgeMember } from "../airplay/bridgeSource.js";
 import { dataPlaneRehandshakeConfigFromEnv, nextDataPlaneRehandshake, type DataPlaneRehandshakeState } from "../airplay/dataPlaneLiveness.js";
 import { isReceiverTakeoverError } from "../airplay/takeover.js";
-import { raopProbeDevice, retryBridgePrepareWithProbe, isBridgeHandshakeDeviceError } from "../airplay/raopProbe.js";
+import { raopProbeDevice, probeAirplayAlive, retryBridgePrepareWithProbe, isBridgeHandshakeDeviceError } from "../airplay/raopProbe.js";
 import { getSetting } from "../settings.js";
 import { TIMING_CAPABILITY_SETTING_PREFIX } from "../airplay/ipcProtocol.js";
 import { fragileJoinDelayMsFromEnv, shouldStaggerFragileJoin } from "./fragileJoin.js";
@@ -103,8 +103,19 @@ const newBridgeToken = (): string => randomBytes(12).toString("hex");
  *  现在超时只算「非设备原因」:不判 D7、不进负缓存,源就绪后重 prepare 一次。 */
 const BRIDGE_PREPARE_COLD_CAP_MS = 10_000;
 const BRIDGE_PREPARE_WARM_CAP_MS = 8_000;
-/** 负缓存 TTL:一次失败后 30s 内不再对该设备发起握手探测(每首歌只付一次代价)。 */
-const BRIDGE_PREPARE_NEGATIVE_TTL_MS = 30_000;
+/** [2026-12-04] 30s → 10min：曲目间隔通常 3~5min，30s 负缓存每首都会过期，
+ *  离线成员于是每首都要重新吃一遍握手超时（240 实测单次 4.3~7.4s，切曲空洞 6s）。 */
+const BRIDGE_PREPARE_NEGATIVE_TTL_MS = 10 * 60_000;
+/** 距上次 mDNS/会话活动超过该值 = 可疑成员：起播前先做 500ms 轻探活，
+ *  不再让死设备吃满 10s 冷建预算。 */
+const BRIDGE_PREPARE_SUSPECT_STALE_MS = 60_000;
+const BRIDGE_PREPARE_FAST_PROBE_MS = 500;
+/** 无失败史的「久未活动」成员：用默认 1.2s，避免空闲网络设备 500ms 内来不及应答被误杀。 */
+const BRIDGE_PREPARE_STALE_PROBE_MS = 1_200;
+/** 有失败史的成员后续冷建上限：即使轻探活误判可达，也不再把起播拖过 4s。 */
+const BRIDGE_PREPARE_SUSPECT_COLD_CAP_MS = 4_000;
+/** 连续失败达到该次数 → 临时摘组/冷却，只保留每曲 500ms 轻探活等待恢复。 */
+const BRIDGE_PREPARE_QUARANTINE_FAILS = 3;
 /** 设备类失败后的 TEARDOWN 探测上限(原默认 6s,离线设备会白等到超时)。 */
 const BRIDGE_PREPARE_PROBE_CAP_MS = 1_500;
 /** cap 计时器"被拖后"的容差(ms):setTimeout 到点回调里 Date.now() 已晚于 cap 超过
@@ -944,7 +955,23 @@ export function createGroupProtocolPlayer(groupId: string): ProtocolPlayer {
   /** 桥准备失败的负缓存(key=deviceId):离线/不可达设备在 TTL 内不再重复握手探测。
    *  起因(2026-11-04 240 实测):组内一台离线 AP 设备,每首歌起播前都串行等它
    *  让位 DLNA + 握手重试,累计约 9s,把泵的取源整体拖后 → 桥缓冲耗尽断音 5.8s。 */
-  const bridgeProbeNegative = new Map<string, { until: number; reason: string }>();
+  const bridgeProbeNegative = new Map<string, { until: number; reason: string; fails?: number }>();
+
+  /** 记录一次桥建立失败：累计连续失败次数，达到阈值后进入临时摘组/冷却。
+   *  TTL 拉长到 10min 只是兜底；真正避免每首重复等待的是 prepare 前的 500ms 轻探活。 */
+  const noteBridgeFailure = (deviceId: string, reason: string): void => {
+    const prev = bridgeProbeNegative.get(deviceId);
+    const fails = (prev?.fails ?? 0) + 1;
+    bridgeProbeNegative.set(deviceId, {
+      until: Date.now() + BRIDGE_PREPARE_NEGATIVE_TTL_MS,
+      reason,
+      fails,
+    });
+    if (fails >= BRIDGE_PREPARE_QUARANTINE_FAILS) {
+      log.warn(`[bridge-prepare] device=${deviceId} 连续 ${fails} 次失败 → 临时摘组/冷却`
+        + ` ${Math.round(BRIDGE_PREPARE_NEGATIVE_TTL_MS / 60_000)}min(每曲 500ms 轻探活,恢复即自动回组)`);
+    }
+  };
 
   /** 延迟重试的桥(源就绪后一次):timeout 在源未就绪/主进程计时被拖后时过期,
    *  不能判 D7,也不该拆掉正在用的暖会话 —— 记在这里,等泵起流后重 prepare 一次。 */
@@ -960,7 +987,7 @@ export function createGroupProtocolPlayer(groupId: string): ProtocolPlayer {
    *
    *  2026-11-29 240 事故后的失败分类:
    *   · 超时(bridge-prepare-timeout)= **非设备原因**:源没就绪 / 主进程计时被拖后 /
-   *     桥本身正常但回复被事件循环堵住。不判 D7、不进 30s 负缓存、**不 stop 正在用的
+   *     桥本身正常但回复被事件循环堵住。不判 D7、不进负缓存、**不 stop 正在用的
    *     暖会话**(旧代码在 timeout 分支 bridgeStopDevice 复用 token,直接拆掉了在播的桥);
    *     记入 deferred,泵起流(源就绪)后重新 prepare 一次。
    *   · 明确握手失败(ECONNREFUSED/认证失败/设备拒绝会话)= 设备原因:S1 重试仍失败 → D7。 */
@@ -996,10 +1023,26 @@ export function createGroupProtocolPlayer(groupId: string): ProtocolPlayer {
       const prevSpec = reuse?.find(
         (r) => r.deviceId === d && r.protocol === protocol && (r.pcmFormat ?? "s16le") === pcmFormat,
       );
-      // 负缓存命中(且无暖会话可复用):上一首歌已确认这台不可达,30s 内直接判失败,
-      // 不再为它付握手/探测的网络超时代价 —— 这是「离线成员拖住整组起播」的根治点。
+      // [2026-12-04] 失败史/长期无活动 ⇒ 起播前 500ms 轻探活。30s 负缓存对
+      // 3~5min 的曲目间隔等于没有；死设备每首都要吃满握手超时，把切曲拖出 6s 空洞。
+      // 现在每曲都轻探一次：不可达立即跳过（<500ms），恢复可达则清缓存正常建桥。
       const neg = bridgeProbeNegative.get(d);
-      if (!prevSpec && neg && neg.until > Date.now()) {
+      const dev = getAirPlayDevice(d);
+      const canFastProbe = !!dev?.host && !!dev?.port;
+      const staleForProbe = !prevSpec && canFastProbe
+        && Date.now() - (dev!.lastSeen || 0) > BRIDGE_PREPARE_SUSPECT_STALE_MS;
+      if (canFastProbe && (neg || staleForProbe)) {
+        const alive = await probeAirplayAlive(d, neg ? BRIDGE_PREPARE_FAST_PROBE_MS : BRIDGE_PREPARE_STALE_PROBE_MS);
+        if (!alive) {
+          const reason = `bridge-skip(轻探活): 不可达(最后活动 ${Math.round((Date.now() - (dev!.lastSeen || 0)) / 1000)}s 前)`;
+          bridgeUnavailable.set(d, { at: Date.now(), reason });
+          noteBridgeFailure(d, reason);
+          log.warn(`[bridge-prepare] skip device=${d} ${reason} → 本曲不播放(不拖慢起播)`);
+          return { deviceId: d };
+        }
+        bridgeProbeNegative.delete(d);
+      } else if (!prevSpec && neg && neg.until > Date.now()) {
+        // 无 host（测试桩/档案缺失）时沿用旧负缓存快跳，零网络。
         const reason = `bridge-skip(负缓存): ${neg.reason}`;
         bridgeUnavailable.set(d, { at: Date.now(), reason });
         log.info(`[bridge-prepare] skip device=${d} 负缓存命中(剩余 ${Math.round((neg.until - Date.now()) / 1000)}s): ${neg.reason}`);
@@ -1014,7 +1057,10 @@ export function createGroupProtocolPlayer(groupId: string): ProtocolPlayer {
         // 快路径,DLNA 早已让位(本组上一首即在播)。
         return bridgePrepareDevice(d, token, protocol, groupId, { initialVolume: groupInitialVolume, settleDlna: !prevSpec, metadata: nowPlaying, suppressInitialVolume: suppressInitialVolume && !prevSpec, deferHandshakeUntilFirstAudio: suppressInitialVolume && !prevSpec });
       };
-      const capMs = prevSpec ? BRIDGE_PREPARE_WARM_CAP_MS : BRIDGE_PREPARE_COLD_CAP_MS;
+      const suspect = !prevSpec && bridgeProbeNegative.has(d);
+      const capMs = prevSpec
+        ? BRIDGE_PREPARE_WARM_CAP_MS
+        : (suspect ? Math.min(BRIDGE_PREPARE_COLD_CAP_MS, BRIDGE_PREPARE_SUSPECT_COLD_CAP_MS) : BRIDGE_PREPARE_COLD_CAP_MS);
       const t0 = Date.now();
       try {
         await capPromise(attempt(), capMs, `device=${d}`);
@@ -1043,7 +1089,7 @@ export function createGroupProtocolPlayer(groupId: string): ProtocolPlayer {
         if (isReceiverTakeoverError(e)) {
           const why = `receiver-taken-over: ${reason}`;
           bridgeUnavailable.set(d, { at: Date.now(), reason: why });
-          bridgeProbeNegative.set(d, { until: Date.now() + BRIDGE_PREPARE_NEGATIVE_TTL_MS, reason: why });
+          noteBridgeFailure(d, why);
           log.warn(`[group][bridge] ${groupId}: 设备被其他发送者占用 device=${d} → 本曲不抢回: ${reason}`);
           return { deviceId: d };
         }
@@ -1067,7 +1113,7 @@ export function createGroupProtocolPlayer(groupId: string): ProtocolPlayer {
         // D7：明确握手失败且重试无效 ⇒ 仅该台本次不播放并留可读原因；不再回落 solo cast。
         bridgeUnavailable.set(d, { at: Date.now(), reason });
         // 失败进负缓存:后续 30s 内的起播不再为这台付网络超时(成功/暖复用会清掉)。
-        bridgeProbeNegative.set(d, { until: Date.now() + BRIDGE_PREPARE_NEGATIVE_TTL_MS, reason });
+        noteBridgeFailure(d, reason);
         log.warn(`[group][bridge] ${groupId}: bridgePrepare 失败 device=${d} → 本曲该设备不播放(D7): ${reason}`
           + ` sourceWaitMs=${sourceWaitMs} bridgeWaitMs=${bridgeWaitMs} sourceReady=${sourceReady}`);
         return { deviceId: d };
@@ -1137,11 +1183,11 @@ export function createGroupProtocolPlayer(groupId: string): ProtocolPlayer {
         if (isReceiverTakeoverError(err)) {
           const why = `receiver-taken-over: ${msg}`;
           bridgeUnavailable.set(e.deviceId, { at: Date.now(), reason: why });
-          bridgeProbeNegative.set(e.deviceId, { until: Date.now() + BRIDGE_PREPARE_NEGATIVE_TTL_MS, reason: why });
+          noteBridgeFailure(e.deviceId, why);
           log.warn(`[group][bridge] ${groupId}: 设备被其他发送者占用 device=${e.deviceId} → 本曲不抢回: ${msg}`);
         } else if (isBridgeHandshakeDeviceError(msg)) {
           bridgeUnavailable.set(e.deviceId, { at: Date.now(), reason: msg });
-          bridgeProbeNegative.set(e.deviceId, { until: Date.now() + BRIDGE_PREPARE_NEGATIVE_TTL_MS, reason: msg });
+          noteBridgeFailure(e.deviceId, msg);
           log.warn(`[group][bridge] ${groupId}: 源就绪后重 prepare 明确握手失败 device=${e.deviceId}`
             + ` sourceWaitMs=${sourceWaitMs} bridgeWaitMs=${bridgeWaitMs} sourceReady=true → 本曲该设备不播放(D7): ${msg}`);
         } else {

@@ -30,6 +30,10 @@ const h = vi.hoisted(() => {
   const bridgeOwned = new Set<string>();
   const devices: Record<string, { available: boolean }> = {};
   const devStatus: Record<string, any> = {};
+  /** 桥成员档案(host/port/lastSeen)：轻探活路径用；默认空 = 不探测。 */
+  const apDevices: Record<string, any> = {};
+  /** 轻探活结果：默认可达；显式 false 模拟死设备。 */
+  const probeAlive: Record<string, boolean> = {};
 
   const prepareCalls: Array<{ deviceId: string; token: string; protocol: string; groupId?: string; opts?: any }> = [];
   const prepareFail = new Set<string>();
@@ -87,6 +91,8 @@ const h = vi.hoisted(() => {
     bridgeOwned.clear();
     for (const k of Object.keys(devices)) delete devices[k];
     for (const k of Object.keys(devStatus)) delete devStatus[k];
+    for (const k of Object.keys(apDevices)) delete apDevices[k];
+    for (const k of Object.keys(probeAlive)) delete probeAlive[k];
     prepareCalls.length = 0;
     prepareFail.clear();
     prepareFailWith.clear();
@@ -97,7 +103,7 @@ const h = vi.hoisted(() => {
     transportCalls.length = 0;
   }
 
-  return { calls, rec, groups, gm, gmVolumeWrite, apStatus, bridgeOwned, devices, devStatus,
+  return { calls, rec, groups, gm, gmVolumeWrite, apStatus, bridgeOwned, devices, devStatus, apDevices, probeAlive,
     prepareCalls, prepareFail, prepareFailWith, prepareHangOnce, bridgeStopCalls, bridgeSyncCalls,
     spinPlayCalls, transportCalls, state, protoPlayer, spinPlayer, reset };
 });
@@ -142,6 +148,18 @@ vi.mock("../../src/services/airplay/control.js", () => ({
     h.bridgeStopCalls.push({ token, deviceId });
   },
 }));
+
+// 轻探活：默认可达；测试可把 probeAlive[id] 设为 false 模拟离线成员。
+vi.mock("../../src/services/airplay/raopProbe.js", async (importOriginal) => {
+  const actual = await importOriginal<any>();
+  return { ...actual, probeAirplayAlive: async (id: string) => h.probeAlive[id] !== false };
+});
+
+// 设备档案：默认无记录（旧用例零探测）；轻探活用例显式给 host/port/lastSeen。
+vi.mock("../../src/services/airplay/discovery.js", async (importOriginal) => {
+  const actual = await importOriginal<any>();
+  return { ...actual, getAirPlayDevice: (id: string) => h.apDevices[id] };
+});
 
 vi.mock("../../src/services/airplay/bridgeChannel.js", () => ({
   bridgeSocketPath: (deviceId: string, token: string) => `/tmp/b_${deviceId}_${token}.sock`,
@@ -236,7 +254,7 @@ describe("v4.9.3 方向 A:纯 AirPlay 组强制走桥", () => {
     expect(getBridgeUnavailableReason("ap1")?.reason).toMatch(/prepare failed/);
   });
 
-  it("失败设备进 30s 负缓存:下一首歌不再为它发起 bridgePrepare(离线成员不拖住起播)", async () => {
+  it("失败设备进负缓存:下一首歌不再为它发起 bridgePrepare(离线成员不拖住起播)", async () => {
     setGroup(["airplay:ap1"]);
     apOn("ap1");
     h.prepareFail.add("ap1");
@@ -246,6 +264,28 @@ describe("v4.9.3 方向 A:纯 AirPlay 组强制走桥", () => {
     await expect(p.playMedia(makeItem("s2"), "http://b")).rejects.toThrow(/全部成员 cast 失败/);
     expect(h.prepareCalls).toHaveLength(0); // ★ 负缓存命中:零网络握手
     expect(getBridgeUnavailableReason("ap1")?.reason).toMatch(/负缓存/);
+  });
+
+  it("可疑成员(>60s 无活动):起播前 500ms 轻探活,不可达直接跳过,不发起 10s 握手", async () => {
+    setGroup(["airplay:ap1"]);
+    apOn("ap1");
+    h.apDevices.ap1 = { host: "10.0.0.9", port: 5000, lastSeen: Date.now() - 120_000 };
+    h.probeAlive.ap1 = false;
+    await expect(createGroupProtocolPlayer("g1").playMedia(makeItem(), "http://b")).rejects.toThrow(
+      /全部成员 cast 失败/,
+    );
+    expect(h.prepareCalls).toHaveLength(0); // ★ 死设备不进入握手预算
+    expect(getBridgeUnavailableReason("ap1")?.reason).toMatch(/轻探活/);
+  });
+
+  it("可疑成员轻探活可达 → 清掉失败史并正常建桥", async () => {
+    setGroup(["airplay:ap1"]);
+    apOn("ap1");
+    h.apDevices.ap1 = { host: "10.0.0.9", port: 5000, lastSeen: Date.now() - 120_000 };
+    h.probeAlive.ap1 = true;
+    await createGroupProtocolPlayer("g1").playMedia(makeItem(), "http://b");
+    expect(h.prepareCalls).toHaveLength(1);
+    expect(h.spinPlayCalls).toHaveLength(1);
   });
 
   it("暖复用:同集合同协议二连播沿用 token、不拆桥(routeReusable 判据改 ap 集合)", async () => {
@@ -348,7 +388,7 @@ describe("2026-11-29 240:源未就绪时桥 prepare 超时不得判死", () => {
     }
   });
 
-  it("源就绪后桥真失败(ECONNREFUSED)→ 仍正常 D7 + 30s 负缓存", async () => {
+  it("源就绪后桥真失败(ECONNREFUSED)→ 仍正常 D7 + 长负缓存", async () => {
     setGroup(["airplay:ap1"]);
     apOn("ap1");
     h.prepareFailWith.set("ap1", "connect ECONNREFUSED 192.168.1.9:5000");
