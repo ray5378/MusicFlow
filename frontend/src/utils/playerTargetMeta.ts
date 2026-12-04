@@ -16,6 +16,8 @@ export interface PlayerTargetMeta {
   canGroup: boolean;
   actions: { scan: boolean; pair: boolean; settings: boolean };
   capabilities: string[];
+  /** 目标级告警(i18n key 列表):如 groups.airplayNoTiming = 不发 timing 的 AP1 设备。 */
+  warnings: string[];
 }
 
 interface PeerMetaLike {
@@ -34,6 +36,7 @@ function genericTargetMeta(kind: string): PlayerTargetMeta {
     canGroup: false,
     actions: { scan: false, pair: false, settings: false },
     capabilities: [],
+    warnings: [],
   };
 }
 
@@ -54,6 +57,7 @@ export function peerTargetMeta(p: PeerMetaLike | null | undefined): PlayerTarget
         settings: m.actions?.settings === true,
       },
       capabilities: Array.isArray(m.capabilities) ? [...m.capabilities] : [],
+      warnings: Array.isArray(m.warnings) ? [...m.warnings] : [],
     };
   }
   return genericTargetMeta(p?.kind || "");

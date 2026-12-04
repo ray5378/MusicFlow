@@ -137,6 +137,12 @@ export const groupPagePlugin: PlayerPagePlugin = {
       ]);
     const gm = getGroupManager();
     const groups = ctx.isAdmin ? gm.listWithMembers() : gm.listWithMembersForOwner(ctx.userId);
+    // 已判定「不发 timing」的 AirPlay 设备(键 = 带前缀的成员 id):成员行标「不兼容」。
+    const noTimingAirplay = new Set(
+      listAirPlayDevices()
+        .filter((d: any) => d.timingCapability === "none")
+        .map((d: any) => `airplay:${d.id}`),
+    );
     return groups.map((g) => {
       const delays = getMemberDelays(g.id);
       const online = g.members.filter((m: any) => m.available).length;
@@ -248,7 +254,10 @@ export const groupPagePlugin: PlayerPagePlugin = {
           subtitle: `${delays[m.deviceId] ?? 0} ms`,
           icon: "Speaker",
           available: !!m.available,
-          tags: m.available ? [] : [{ textKey: "groups.offline", type: "warning" as const }],
+          tags: [
+            ...(m.available ? [] : [{ textKey: "groups.offline", type: "warning" as const }]),
+            ...(noTimingAirplay.has(m.deviceId) ? [{ textKey: "groups.airplayNoTiming", type: "warning" as const }] : []),
+          ],
           actions: ctx.perms.use ? [{
             key: "delay",
             labelKey: "groups.delayMemberTitle",

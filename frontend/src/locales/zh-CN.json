@@ -1081,6 +1081,8 @@
     "airplayMeta": "AirPlay 设备 · {enc} · {host}:{port}",
     "airplayLinkOn": "已连接",
     "airplayLinkOnTitle": "AirPlay 设备（{host}:{port}）已在 mDNS 中可见：此刻在网，可直接投屏。",
+    "airplayNoTiming": "不兼容",
+    "airplayNoTimingHint": "该设备（AirPlay 1）首次连接后被判定为不发送 timing 心跳，时间同步不可靠，可能出现卡顿、不同步或无声；建议改用其他播放器或升级固件。",
     "airplayPaired": "已配对",
     "airplayUnpaired": "未配对",
     "airplayPair": "配对",

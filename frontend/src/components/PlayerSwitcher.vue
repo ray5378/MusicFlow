@@ -14,6 +14,9 @@
           <div class="psw-name">
             {{ playerStore.peerDisplayName(p) }}
             <span class="peer-kind-tag" :class="{ 'peer-self-tag': playerStore.isSelfPeer(p) }">{{ kindLabel(p) }}</span>
+            <el-tooltip v-if="incompatible(p)" :content="t('groups.airplayNoTimingHint')" placement="top">
+              <span class="peer-warn-tag">{{ t('groups.airplayNoTiming') }}</span>
+            </el-tooltip>
             <span v-if="!p.available" class="psw-offline">{{ t('layout.offline') }}</span>
           </div>
           <div class="psw-meta">
@@ -93,6 +96,9 @@ function metaOf(p: any) {
 }
 function kindLabel(p: any): string {
   return peerKindLabel(p, t, playerStore.localPeerId);
+}
+function incompatible(p: any): boolean {
+  return metaOf(p).warnings.includes("groups.airplayNoTiming");
 }
 function playingTitle(p: any): string {
   if (!p.queue || !p.queue.isActive) return "";
@@ -210,6 +216,11 @@ async function runScan() {
     .psw-offline {
       font-size: 11px; color: #fff;
       background: var(--fnos-text-muted); border-radius: 8px;
+      padding: 0 6px;
+    }
+    .peer-warn-tag {
+      font-size: 10px; color: #fff; flex-shrink: 0;
+      background: var(--fnos-yellow, #e6a23c); border-radius: 8px;
       padding: 0 6px;
     }
     .peer-kind-tag {

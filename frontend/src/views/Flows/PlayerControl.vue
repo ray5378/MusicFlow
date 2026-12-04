@@ -41,7 +41,7 @@
           <span class="ctl-label">{{ t('flows.ctlDevice') }}</span>
           <el-select v-model="ctl.device" :placeholder="t('flows.ctlDevicePh')" filterable clearable style="width: 100%">
             <el-option :label="t('flows.ctlAllDevices')" value="all" />
-            <el-option v-for="p in ctlTargets" :key="p.peerId" :label="p.kind === 'group' ? `${p.name}${t('flows.ctlGroup')}` : p.name" :value="p.peerId" />
+            <el-option v-for="p in ctlTargets" :key="p.peerId" :label="targetLabel(p)" :value="p.peerId" />
           </el-select>
         </div>
 
@@ -107,6 +107,14 @@ const testing = ref(false);
 const showTokens = ref(false);
 const newTokenName = ref("");
 const busyToken = ref("");
+
+/** 设备下拉项:群组后缀 + 「不发 timing」设备的「不兼容」提示(与切换器同源 meta)。 */
+function targetLabel(p: any): string {
+  const base = p.kind === "group" ? `${p.name}${t("flows.ctlGroup")}` : p.name;
+  return peerTargetMeta(p).warnings.includes("groups.airplayNoTiming")
+    ? `${base} · ${t("groups.airplayNoTiming")}`
+    : base;
+}
 
 watch(ctl, () => { urlText.value = buildPlayerUrl(); }, { deep: true });
 

@@ -8,6 +8,8 @@
 //   · 未知协议一律返回**通用 meta**,绝不默认成 DLNA(旧实现的隐式兜底);
 //   · capabilities 优先取渲染器插件声明(manifest.playerCapabilities),缺省用协议静态能力。
 import { getRendererCapabilities } from "./pluginAccess.js";
+import { getSetting } from "./settings.js";
+import { TIMING_CAPABILITY_SETTING_PREFIX } from "./airplay/ipcProtocol.js";
 
 export interface PlayerTargetMeta {
   /** 协议标识(local / group / dlna / airplay / sendspin / 第三方协议)。 */
@@ -32,6 +34,8 @@ export interface PlayerTargetMeta {
   };
   /** 播放能力位(与 manifest / 设备能力同源)。 */
   capabilities: string[];
+  /** 目标级告警(i18n key 列表;前端据此显示「不兼容」等提示,不改播放判据)。 */
+  warnings: string[];
 }
 
 /** 协议静态能力(设备未上报 / 旧插件未声明时使用;仅用于展示,不改变播放判据)。 */
@@ -43,8 +47,8 @@ const STATIC_CAPABILITIES: Record<string, string[]> = {
   sendspin: ["play", "pause", "seek", "volume", "mute", "next_previous", "set_members", "accurate_time"],
 };
 
-/** 五类内置目标的静态声明(不含 capabilities)。 */
-const BUILTIN_META: Record<string, Omit<PlayerTargetMeta, "capabilities">> = {
+/** 五类内置目标的静态声明(不含 capabilities / warnings,两者按设备能力在出口补)。 */
+const BUILTIN_META: Record<string, Omit<PlayerTargetMeta, "capabilities" | "warnings">> = {
   local: {
     protocol: "local",
     labelKey: "playerTarget.local",
@@ -104,6 +108,7 @@ export function genericPlayerTargetMeta(kind: string): PlayerTargetMeta {
     canGroup: false,
     actions: { scan: false, pair: false, settings: false },
     capabilities: [],
+    warnings: [],
   };
 }
 
@@ -120,6 +125,7 @@ export function getPlayerTargetMeta(kind: string, capabilities?: string[] | null
     capabilities: capabilities && capabilities.length > 0
       ? [...capabilities]
       : [...(STATIC_CAPABILITIES[kind] || [])],
+    warnings: [],
   };
 }
 
@@ -131,7 +137,14 @@ export function resolvePeerTargetMeta(kind: string, deviceId: string): PlayerTar
   if (!BUILTIN_META[kind]) return genericPlayerTargetMeta(kind);
   if (kind === "local" || kind === "group") return getPlayerTargetMeta(kind);
   const declared = getRendererCapabilities(kind, deviceId);
-  return getPlayerTargetMeta(kind, declared);
+  const meta = getPlayerTargetMeta(kind, declared);
+  // AirPlay 1 设备若已被判定为「不发 timing 心跳」,在元数据上挂告警:
+  // 判定由桥首连后落 settings(bridge.timing_capability.<deviceId>),因此重启/换端
+  // 仍长期可见(用户要求「首次连接后长期显示」)。仅展示,不改变播放判据。
+  if (kind === "airplay" && getSetting(TIMING_CAPABILITY_SETTING_PREFIX + deviceId) === "none") {
+    meta.warnings.push("groups.airplayNoTiming");
+  }
+  return meta;
 }
 
 /** 供测试/诊断:全部内置协议。 */

@@ -1731,6 +1731,9 @@ export function listAirPlayDevices(): {
   hires: boolean;
   /** [C04 后续] 是否具备 hires 前置(AP2 能力 + 已配对 + 当前协议 = ap2-realtime)。 */
   hiresSupported: boolean;
+  /** 设备是否发 RAOP timing 心跳的持久化判定(settings;unknown = 尚未首次连接判定)。
+   *  前端据此对「不发 timing 的 AP1 设备」长期显示「不兼容」提示。 */
+  timingCapability: "unknown" | "capable" | "none";
 }[] {
   return getAirPlayDevices().map((d) => {
     const ap2Capable = !!d.supportsAp2;
@@ -1740,6 +1743,9 @@ export function listAirPlayDevices(): {
     const ap2LatencyMs = ap2Capable ? (getAirPlayVolumeState(d.id)?.ap2LatencyMs ?? 0) : 0;
     // [B08] 仅密码保护设备需要查设置(普通 AP1/AP2 部署零额外查询)。
     const passwordConfigured = !!d.passwordRequired && !!getAirPlayRaopPassword(d.id);
+    // 首连后由 supervisor 落库的 timing 能力判定(缺省 = 尚未判定)。
+    const storedTiming = getSetting(TIMING_CAPABILITY_SETTING_PREFIX + d.id);
+    const timingCapability = storedTiming === "capable" || storedTiming === "none" ? storedTiming : "unknown";
     return {
       id: d.id, name: d.name, alias: d.alias || "",
       displayName: (d.alias || d.name).trim(),
@@ -1767,6 +1773,7 @@ export function listAirPlayDevices(): {
       streamingMode: getAirPlayStreamingMode(d.id),
       hires: getAirPlayHires(d.id),
       hiresSupported: isAirPlayHiresEligible(d.id),
+      timingCapability,
     };
   });
 }

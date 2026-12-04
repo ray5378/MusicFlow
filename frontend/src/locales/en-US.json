@@ -1081,6 +1081,8 @@
     "airplayMeta": "AirPlay device · {enc} · {host}:{port}",
     "airplayLinkOn": "Connected",
     "airplayLinkOnTitle": "AirPlay device ({host}:{port}) is visible on mDNS: it is currently online and ready to be casted to.",
+    "airplayNoTiming": "Incompatible",
+    "airplayNoTimingHint": "This AirPlay 1 device was detected as not sending timing heartbeats after its first connection. Clock sync is unreliable, so playback may stutter, drift, or go silent. Consider using another player or updating the device firmware.",
     "airplayPaired": "Paired",
     "airplayUnpaired": "Not paired",
     "airplayPair": "Pair",
