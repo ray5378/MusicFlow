@@ -41,10 +41,10 @@ export const FLAC_BIT_DEPTH = 16;
  *
  *  ⚠️ 2026-09-17 更正:曾经这里写着「必须显式传 `-frame_size 4096`,否则无声」,
  *  该结论**已被推翻**。真相:
- *    - 我们**不指定**块大小,让编码器自选 —— flac 已改为**进程内 libFLAC**
- *      (`LibFlacEncoder`,`create_libflac_encoder` 的 block_size 传 0),
- *      实测自选 **4096**,故兜底值取 4096 与之对齐(对齐 aiosendspin(MA)口径:
- *      MA 明确不指定 block size,读编码器自选的 frame_size 并跟随);
+ *    - flac 走**进程内 libFLAC**(`LibFlacEncoder`),`create_libflac_encoder`
+ *      显式传 block_size = **1024**(2026-12-05 方向2:单帧压到 ≈2KB,规避
+ *      ESP-IDF httpd WS 大帧 `recv_frame` 失败);兜底值取 1024 与之对齐。
+ *      (旧版传 0 让编码器自选 4096,单帧 5.6–8.9KB 会触发设备侧断连。)
  *    - `stream/start` 的 STREAMINFO 一律从**真实流**(`flacCodecHeaderFromStream`)
  *      提取,兜底值只在「首段尚未产出」的极短窗口内用一次;
  *    - 设备侧解码缓冲由 STREAMINFO `max_block_size` 算出
@@ -53,13 +53,13 @@ export const FLAC_BIT_DEPTH = 16;
  *  真正决定「有没有声音」的是**「每个音频 chunk 恰好一个完整 FLAC 帧」**,与块大小取值无关。 */
 /** libFLAC 自选块大小(48kHz 实测值)。它同时是**换曲交接 Lost sync 链路**的根:
  *  编码器要攒满一块才吐帧,曲末不足一块的样本会留在编码器里;`fed % FLAC_BLOCK_SIZE`
- *  就是设备在换曲点会落后的样本数(240 实测 21–85ms)。交付端见
+ *  就是设备在换曲点会落后的样本数(块 1024 时 ≤21ms)。交付端见
  *  `SendspinGroup.flushTail`(server.ts)与 `pushLoop` 收尾块(streamEngine.ts),
  *  编码器端见 `LibFlacEncoder.flush`。
  *  ⚠️ 此值只作「首段尚未产出」时的 STREAMINFO 兜底;真实块大小以编码回调的 samples 为准。 */
-export const FLAC_BLOCK_SIZE = 4096;
+export const FLAC_BLOCK_SIZE = 1024;
 /** libFLAC 压缩级别(0..8)。**5 与 ffmpeg 默认一致**,同等压缩率下 CPU 开销最低。
- *  实时路径上比压缩率更重要的是「每帧 CPU 时间 ≪ 46.9ms」(4096 样本/48kHz 的帧长),
+ *  实时路径上比压缩率更重要的是「每帧 CPU 时间 ≪ 21.3ms」(1024 样本/48kHz 的帧长),
  *  级别 5 实测稳定达标;级别 8 无收益(码率仅低 ~1%)但 CPU 翻倍。 */
 export const FLAC_COMPRESSION_LEVEL = 5;
 /** 单帧时长(ms)、每帧交错样本数(20ms @48kHz/2ch = 1920)。 */
@@ -79,8 +79,8 @@ export const OPUS_FRAME_SAMPLES = (SAMPLE_RATE * CHANNELS * OPUS_FRAME_MS) / 100
  *  `audio_offset_us += 该块实际样本数换算的时长`。
  *
  *  ⚠️ 为什么不能用「入参 PCM 长度 / 调度粒度」近似:FLAC 编码块的边界由**编码器**
- *  决定(ffmpeg `-frame_size 4096`),与调用方的调度粒度(如 100ms = 4800 样本)
- *  **永不对齐**。实测:100ms 输入产出 1 或 2 个 4096 样本帧(占比 1.172 帧/批)。
+ *  决定(现为 **1024** 样本/帧),与调用方的调度粒度(如 100ms = 4800 样本)
+ *  多数情形不对齐。实测:100ms 输入产出 4~5 个 1024 样本帧。
  *  给整个批次打同一个「调度帧时刻」会让:
  *    a) 批内多帧共享同一时刻 → 批内时间轴塌陷(块重叠);
  *    b) 每批时间轴按 100ms 走、音频只有 85.33ms 帧 → 逐渐超前真实音频。
@@ -123,8 +123,8 @@ export function encodeCodecParams(codec: SendspinCodec): { format: string; codec
  *
  *  ⚠️⚠️ 字段值必须与**实际流内帧**逐项一致,否则严格解码器按 STREAMINFO 校验帧头
  *  时逐帧作废 → 设备建好解码环形区却不出声(2026-09-17 真机两轮踩坑):
- *    - block size:必须与 ffmpeg 的 `-frame_size` 一致(当前 **4096**,见 spawnSegment)。
- *      曾推测 4608(ffmpeg 48kHz 自选值)→ 实测不可控,已显式钉死 4096。
+ *    - block size:必须与实流一致(当前 **1024** = `FLAC_BLOCK_SIZE`,见 openStream)。
+ *      旧值 4096(≈85ms/帧)单帧 5.6–8.9KB,过大易触发设备 httpd WS recv 失败。
  *    - bits per sample:必须 **16**。ffmpeg 对 f32le 输入默认编 **24-bit**(s32)!
  *      必须给编码器加 `-sample_fmt s16`(见 encodeCodecParams/spawnSegment),
  *      否则声明 16 而流内 24 → 设备按 16 初始化后解不出 → 静音。
@@ -992,8 +992,8 @@ function defaultFlacModuleReloader(): LibFlacModule | null {
  * 用 `libflacjs`(官方 libFLAC 1.4.x 经 emscripten 编译的 **wasm** 变体,
  * MIT,零原生依赖、alpine 免编译)在**同一进程内**编码:
  *
- *   - `create_libflac_encoder(48000, 2, 16, level, 0, verify, 0)` 建实例
- *     (block_size 传 0 = **让编码器自选**,与 MA 口径一致);
+ *   - `create_libflac_encoder(48000, 2, 16, level, 0, verify, 1024)` 建实例
+ *     (block_size 显式 1024 = ≈21ms/帧,单帧压到 ≈2KB 以内);
  *   - `init_encoder_stream(id, cb)` 注册写回调 —— **libFLAC 每编好一帧回调一次**,
  *     回调参数直接给出 `(data, numberOfBytes, samples, currentFrame)`,
  *     `samples` 就是这一帧的样本数(时间线推进的唯一权威值);
@@ -1027,7 +1027,7 @@ export class LibFlacEncoder implements ChunkEncoder {
   private metaDone = false;
   private realHeaderB64: string | null = null;
   private frameCount = 0;
-  /** 首个音频帧的样本数(诊断用;libFLAC 自选块大小,通常 4096)。 */
+  /** 首个音频帧的样本数(诊断用;当前显式块大小 1024,末帧可能更短)。 */
   private firstFrameSamples = 0;
   /** F32→Int32 复用缓冲(2026-11-05):原来每帧 `new Int32Array(2400)`(25ms 一帧
    *  ⇒ 384KB/s)是子进程 GC 的主要来源(profile 实测 GC 占忙时 3.3%)。
@@ -1061,7 +1061,7 @@ export class LibFlacEncoder implements ChunkEncoder {
       FLAC_COMPRESSION_LEVEL,
       0, // total_samples 未知(流式)
       true, // verify:编码器内部自校验,出错的帧会被 libFLAC 拒绝
-      0, // block_size 0 = 编码器自选(对齐 MA:MA 明确不指定 block size)
+      FLAC_BLOCK_SIZE, // 1024 样本/帧(≈21ms、≤3KB):规避 ESP-IDF httpd WS 大帧 recv 失败
     );
     if (!id) throw new Error("libflacjs 编码器创建失败(create_libflac_encoder 返回 0)");
     this.encId = id;
@@ -1123,7 +1123,7 @@ export class LibFlacEncoder implements ChunkEncoder {
     return this.realHeaderB64;
   }
 
-  /** 本编码器的真实输出块大小(libFLAC 自选值,通常 4096)。 */
+  /** 本编码器的真实输出块大小(当前显式 1024;首帧尚未产出时 undefined)。 */
   get fixedFrameSamples(): number | undefined {
     return this.firstFrameSamples || undefined;
   }
@@ -1204,7 +1204,7 @@ export class LibFlacEncoder implements ChunkEncoder {
     const samples = Math.floor(pcmF32.length / CHANNELS);
     if (samples <= 0) return Promise.resolve([]);
     // F32 [-1,1] → Int32(16bit 有效位,libFLAC 接受未左移的原始样本)
-    // 复用 scratch(M4):块大小固定 4096,所以只有末块会换视图;不逐帧分配。
+    // 复用 scratch(M4):块大小固定 1024,只有末块会换视图;不逐帧分配。
     // ⚠️ 这里保留 `Math.round`:换成 `(x+0.5)|0` 之类的快路径在负半轴/恰好 .5
     // 处会差 1 LSB。转换实测只占 0.11 点,不值得用音频位精确性去换。
     const n = samples * CHANNELS;

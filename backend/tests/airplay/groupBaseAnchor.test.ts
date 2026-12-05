@@ -56,11 +56,11 @@ describe("planBridgeAnchor — 组零点优先（MA join）", () => {
     forceNow: true,
   } as const;
 
-  it("组锚晚于本设备首帧−200ms 时原样采用（不向下裁剪）", () => {
+  it("组锚晚于本设备首帧时下夹到首帧（不吞开头，组内同帧仍同源）", () => {
+    // 泵把新曲首帧投在组零点之前(预投段)：若硬用组锚，首帧到锚点之间会被 D5 裁掉。
     const groupAnchorUs = NOW + ms(8000);
     const plan = planBridgeAnchor({ ...base, groupAnchorUs });
-    expect(plan.anchorUs).toBe(groupAnchorUs);
-    expect(plan.commandedLeadUs).toBe(ms(8000));
+    expect(plan.anchorUs).toBe(base.firstFrameTsUs);
   });
 
   it("组锚早于本设备下限时被抬到下限（splice/minSafe 仍按设备夹紧）", () => {

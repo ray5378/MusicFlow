@@ -375,6 +375,8 @@ function bridgeGroup(over: any = {}): any {
     bridges: new Map([["b1", {}]]),
     bridgeTrimCursorUs: () => null,
     prefillWantedMsCache: 0,
+    // 与生产 GroupState 同源:组里是否还有桥(冷启动兜底分支据此判定)。
+    hasBridges() { return this.bridges.size > 0; },
     ...over,
   };
 }

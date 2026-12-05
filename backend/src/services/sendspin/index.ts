@@ -178,6 +178,35 @@ async function rejoinActiveGroups(clientId: string): Promise<void> {
     const { getGroupManager } = await import("../group/index.js");
     const { sendspinGroupName } = await import("./playerCore.js");
     const gm = getGroupManager();
+    // [2026-12-05 自愈] 重启/重装固件后 sendspin clientId 会变,hostname(节点名)稳定。
+    // 组里残留旧 id 时,groupsOfDevice(新 id) 为空 → 设备永远回不了组(AirPlay 正常、
+    // ESP32 静音)。按 hostname 认身份,把旧成员就地替换成新 id;仅替换当前不在线的旧 id。
+    // **不能用 psk**:多台设备可共用同一把密钥(实测 esp32-player-meet / esp32-player2),
+    // 按 psk 会把两台不同设备误并成一台。
+    const { getDeviceHostname, listClientIdsByHostname } = await import("./deviceState.js");
+    const hostname = getDeviceHostname(clientId);
+    if (hostname) {
+      for (const stale of listClientIdsByHostname(hostname)) {
+        if (!stale || stale === clientId) continue;
+        const staleKey = `sendspin:${stale}`;
+        if (pmSingleton?.get(staleKey)?.available === true) continue;
+        for (const gid of gm.groupsOfDevice(stale)) {
+          try {
+            const delta = gm.applyMemberDelta(gid, {
+              add: [`sendspin:${clientId}`],
+              remove: [staleKey],
+            });
+            if (delta && (delta.added.length > 0 || delta.removed.length > 0)) {
+              log.info(
+                `sendspin 设备身份迁移 ${gid}: ${staleKey} → sendspin:${clientId} (hostname=${hostname})`,
+              );
+            }
+          } catch (e: any) {
+            log.warn(`sendspin 设备身份迁移失败 ${gid}: ${e?.message || e}`);
+          }
+        }
+      }
+    }
     for (const groupId of gm.groupsOfDevice(clientId)) {
       // 只回**正在播**的组:组空闲时 joinGroupCore 仅登记成员、没有可接的流,
       // 反而是替「没在播的组」凭空建立成员关系。

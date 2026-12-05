@@ -133,13 +133,13 @@ describe("P3:调度粒度与首块提前量常量", () => {
     // 「第四次无声」根因锁:MA `push_stream.py:1313` 是
     //   `_channel_timing[ch] = now_us + self._min_send_ahead_us()`
     // —— 锚点用的就是**帧头里那个 send_ahead**。曾误用固定 250ms:
-    // 设备全报 0 → 缺省 send_ahead=800ms → delta = 250-800 = **-550ms 恒负**
+    // 设备全报 0 → 缺省 send_ahead=1000ms → delta = 250-1000 = **-750ms 恒负**
     // → 设备收首块即判过期 → 立即吐字节 → underrun → 无声。
     const anchorLead = (sendAheadUs: number) => Math.max(sendAheadUs, FIRST_FRAME_LEAD_US);
-    // ESPHome 真实形态:全报 0 → 缺省 800ms → 锚点必须也是 800ms
+    // ESPHome 真实形态:全报 0 → 缺省 1000ms(对齐 MA)→ 锚点必须也是 1000ms
     const esp = computeCommonSendAhead([{ minBufferMs: 0, requiredLeadTimeMs: 0, outputDelayMs: 0 }]);
-    expect(esp).toBe(800_000);
-    expect(anchorLead(esp)).toBe(800_000);
+    expect(esp).toBe(1_000_000);
+    expect(anchorLead(esp)).toBe(1_000_000);
     // 设备真报了 300ms 缓冲 → 锚点跟着变 300ms(若仍用 250ms 则 delta=-50ms)
     expect(anchorLead(computeCommonSendAhead([{ minBufferMs: 300 }]))).toBe(300_000);
     // 只有 send_ahead 小于 250ms 时,250ms 作下限兜底

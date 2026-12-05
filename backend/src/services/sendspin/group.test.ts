@@ -16,15 +16,15 @@ describe("computeCommonSendAhead 单位", () => {
     expect(v).toBeGreaterThanOrEqual(100_000);
   });
 
-  it("空成员 = 缺省 min_buffer 800ms → 800000 微秒", () => {
-    expect(computeCommonSendAhead([])).toBe(800_000);
-    expect(DEFAULT_MIN_BUFFER_MS).toBe(800);
+  it("空成员 = 缺省 min_buffer 1000ms → 1000000 微秒", () => {
+    expect(computeCommonSendAhead([])).toBe(1_000_000);
+    expect(DEFAULT_MIN_BUFFER_MS).toBe(1000);
   });
 });
 
 // P1(2026-09-17):send_ahead 改为由**设备上报的 client/state 参数**驱动,
 // 对齐 MA 公式:`max(min_buffer, required_lead) + output_delay`(均毫秒 → 微秒)。
-// 设备未上报时回落缺省 800ms —— 与改动前行为一致,保证旧固件不受影响。
+// 设备未上报时回落缺省 1000ms(对齐 MA min_buffer 默认值)。
 describe("computeCommonSendAhead 设备参数(MA 公式)", () => {
   it("设备上报 min_buffer=300 → 300000 微秒(不再恒 800ms)", () => {
     expect(computeCommonSendAhead([{ minBufferMs: 300 }])).toBe(300_000);
@@ -49,28 +49,28 @@ describe("computeCommonSendAhead 设备参数(MA 公式)", () => {
     expect(v).toBe(950_000);
   });
 
-  it("未上报参数(全 undefined)→ 缺省 800ms,保持向后兼容", () => {
-    expect(computeCommonSendAhead([{}, {}])).toBe(800_000);
+  it("未上报参数(全 undefined)→ 缺省 1000ms(对齐 MA)", () => {
+    expect(computeCommonSendAhead([{}, {}])).toBe(1_000_000);
   });
 
-  it("字段缺失时各自回落缺省(仅给 output_delay 仍以 800ms 为底)", () => {
-    expect(computeCommonSendAhead([{ outputDelayMs: 100 }])).toBe(900_000);
+  it("字段缺失时各自回落缺省(仅给 output_delay 仍以 1000ms 为底)", () => {
+    expect(computeCommonSendAhead([{ outputDelayMs: 100 }])).toBe(1_100_000);
   });
 
-  it("设备全报 0 → 回落缺省 800ms(ESPHome 真实上报形态)", () => {
+  it("设备全报 0 → 回落缺省 1000ms(ESPHome 真实上报形态)", () => {
     // 实测 2026-09-17:ESPHome `client/state` 恒报全 0("表达能力缺失",不是真实诉求)。
     // 曾用 `??` 判缺省 → 取 0 → send_ahead=0 → 设备立即输出 → underrun 无声。
     expect(
       computeCommonSendAhead([{ minBufferMs: 0, requiredLeadTimeMs: 0, outputDelayMs: 0 }]),
-    ).toBe(800_000);
+    ).toBe(1_000_000);
   });
 
   it("0 与缺失等价,负值/NaN 同样回落", () => {
     expect(computeCommonSendAhead([{}])).toBe(computeCommonSendAhead([{ minBufferMs: 0 }]));
-    expect(computeCommonSendAhead([{ minBufferMs: -5 }])).toBe(800_000);
-    expect(computeCommonSendAhead([{ minBufferMs: Number.NaN }])).toBe(800_000);
+    expect(computeCommonSendAhead([{ minBufferMs: -5 }])).toBe(1_000_000);
+    expect(computeCommonSendAhead([{ minBufferMs: Number.NaN }])).toBe(1_000_000);
     // 只有有效正值才参与计算
-    expect(computeCommonSendAhead([{ minBufferMs: 0, outputDelayMs: 150 }])).toBe(950_000);
+    expect(computeCommonSendAhead([{ minBufferMs: 0, outputDelayMs: 150 }])).toBe(1_150_000);
   });
 });
 

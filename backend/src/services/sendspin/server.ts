@@ -195,6 +195,22 @@ const DIRECT_FEED_CAP_BASE_US = 6_000_000;
 const DIRECT_FEED_CAP_TARGET_US = 30_000_000;
 const DIRECT_FEED_RAMP_US_PER_SEC = 2_000_000;
 
+/** [2026-12-05 冷启动节流] 直连出口发送速率上限(倍实时)。
+ *
+ *  为什么需要:ESP32 冷启动/切歌时服务端把 30s 预投**瞬间**写进 WS;设备 httpd 的
+ *  WS 读帧任务处理不过来,日志 `httpd_ws_recv_frame failed with -1` 后**主动关闭
+ *  连接** 34s(240 实测,用户听感=出声几秒后长时间无声音)。期间服务端 ws 仍可写,
+ *  完全不知情。
+ *
+ *  用令牌桶把突发摊平:额度按 1.5x 实时补充,单次 250ms tick 最多出 ~0.375s 音频。
+ *  2026-12-05 压测(块 1024 + prefill 1s):设备已连接时稳态 wsBuffered=0;
+ *  人为断网 15s 造成 264KB WS 积压,sendPaused 触发 1 次后自行排空,**未断连**。
+ *  去掉限速会把积压一次性灌入(1536 块实测断连),故保留 1.5x。
+ */
+const EGRESS_RATE_MULTIPLIER = 1.5;
+/** 令牌桶容量(µs):长期停发后最多允许一次 0.5s 的突发,不积攒额度猛灌。 */
+const EGRESS_BURST_US = 500_000;
+
 /** 换代投递损失统计窗口（2026-11-20）。
  *
  *  为什么需要：换代时投递会停顿（新代次首帧被窗口上界挡一拍 + 结构性缺口），
@@ -3815,6 +3831,9 @@ export class SendspinConnection {
   private issuedBytes = 0;
   /** 已发出内容的**内容轴**末尾（不含 sendspinDelayUs）—— P2 的「成员实收前沿 D」。 */
   issuedFrontUs = 0n;
+  /** 出口发送令牌(µs)与上次补充时刻:见 EGRESS_RATE_MULTIPLIER(1.5x 实时节流)。 */
+  private sendBudgetUs = EGRESS_BURST_US;
+  private sendBudgetAtMs = Date.now();
   /** 队列超上限时丢弃的最旧帧数（对齐 MA late-drop，必须可观测）。 */
   droppedByQueueCap = 0;
   /** [R4 2026-11-29] 入队前判定「可听时刻已过」而丢弃的帧数。对齐 MA
@@ -4902,6 +4921,18 @@ export class SendspinConnection {
     return Math.max(SEND_STALL_EXIT_BYTES, Math.floor(this.sendPauseEnterBytes() / 2));
   }
 
+  /** 按 1.5x 实时补充出口发送令牌(上限 EGRESS_BURST_US,不积攒)。 */
+  private refillSendBudget(): void {
+    const now = Date.now();
+    const dtMs = now - this.sendBudgetAtMs;
+    if (dtMs <= 0) return;
+    this.sendBudgetAtMs = now;
+    this.sendBudgetUs = Math.min(
+      EGRESS_BURST_US,
+      this.sendBudgetUs + dtMs * 1000 * EGRESS_RATE_MULTIPLIER,
+    );
+  }
+
   private canAccept(bytes: number, baseTsUs: bigint, durUs: number): boolean {
     const endUs = baseTsUs + BigInt(Math.round(durUs));
     // 每道闸命中时记下原因(只读诊断):优先级与下方 return 顺序完全一致。
@@ -4989,10 +5020,15 @@ export class SendspinConnection {
         this.diagMarkBlocked(this.lastGateBlockReason);
         break;
       }
+      // [2026-12-05] 1.5x 实时出口节流:令牌不足就停发,等下一个 tick(250ms)再补。
+      // 只影响有队列的路径(audioGateOn=true,即混合组);纯直连组走直发,行为不变。
+      this.refillSendBudget();
+      if (this.sendBudgetUs < head.durUs) break;
       // 任一帧成功出队 ⇒ 阻断窗口到此结束(见 diagMarkBlocked/diagFlush)。
       this.diagUnblock(Date.now());
       this.audioQueue.shift();
       this.audioQueueBytes -= head.data.length;
+      this.sendBudgetUs -= head.durUs;
       this._sendAudioNow(head.tsUs, head.data);
       const endUs = head.baseTsUs + BigInt(Math.round(head.durUs));
       this.issuedFrames.push({ endUs, bytes: head.data.length });
@@ -5030,6 +5066,9 @@ export class SendspinConnection {
     this.lastGateBlockReason = null;
     // 缓冲被清空 = 一次新的起播/切歌:首波限幅从 6s 重新爬升(见 canAccept)。
     this.feedRampStartMs = Date.now();
+    // 出口节流令牌一并复位:新时间线从 0.5s 突发额度起步。
+    this.sendBudgetUs = EGRESS_BURST_US;
+    this.sendBudgetAtMs = Date.now();
     this.diagUnblock(Date.now());
   }
 

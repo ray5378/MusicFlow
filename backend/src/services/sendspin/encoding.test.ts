@@ -7,9 +7,10 @@
 // 即**直接取编码器自产的 STREAMINFO**。此处用固定的真实段字节做对照基准。
 //
 // ⚠️ 2026-09-17 再次更正:「必须 `-frame_size 4096`」的结论**已被推翻**。
-// flac 已改为**进程内 libFLAC**(`LibFlacEncoder`),block_size 传 0 = 编码器自选,
-// 实测自选 **4096**;`FLAC_BLOCK_SIZE` 现在只是「首段尚未产出」时的兜底值,
-// 且刻意与 libFLAC 自选值对齐。真正决定有声无声的是**「每包恰好一帧」**(见下方用例)。
+// flac 走**进程内 libFLAC**(`LibFlacEncoder`),block_size 现显式传 **1024**
+// (方向2:把单帧压到 ≈2KB,规避设备 httpd WS 大帧 recv 失败);`FLAC_BLOCK_SIZE`
+// 只是「首段尚未产出」时的兜底值,且与显式块大小对齐。
+// 真正决定有声无声的是**「每包恰好一帧」**(见下方用例)。
 import { describe, it, expect } from "vitest";
 import { flacCodecHeaderB64, flacCodecHeaderFromStream, flacFrameStreamOffset, parseFlacFrameHeader, scanFlacFrameSamples, sumFlacSamples, splitFlacFrames, FLAC_BLOCK_SIZE, FLAC_BIT_DEPTH, SAMPLE_RATE, CHANNELS } from "./encoding.js";
 import { LibFlacEncoder } from "./encoding.js";
@@ -26,7 +27,7 @@ describe("flacCodecHeaderB64", () => {
     // 真实值一律走 flacCodecHeaderFromStream(见下方用例)。
     expect(info.readUInt16BE(0)).toBe(FLAC_BLOCK_SIZE);
     expect(info.readUInt16BE(2)).toBe(FLAC_BLOCK_SIZE);
-    expect(FLAC_BLOCK_SIZE).toBe(4096);
+    expect(FLAC_BLOCK_SIZE).toBe(1024);
     // 10..17B:rate(20b)|ch-1(3b)|bps-1(5b)|总数(36b)
     let pack = 0n;
     for (let i = 0; i < 8; i++) pack = (pack << 8n) | BigInt(info[10 + i]);
@@ -168,8 +169,7 @@ describe("parseFlacFrameHeader / scanFlacFrameSamples", () => {
       const b = new Uint8Array(Buffer.from(hex, "hex"));
       const r = parseFlacFrameHeader(b);
       expect(r).not.toBeNull();
-      // bsize code 12 → 4096(FLAC_BLOCK_SIZE)
-      expect(r!.samples).toBe(FLAC_BLOCK_SIZE);
+      // 历史 fixture 为 code 12(=4096);现网真实流改 1024,故此处不再耦合常量
       expect(r!.samples).toBe(4096);
     }
   });

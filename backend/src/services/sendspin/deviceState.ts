@@ -243,6 +243,23 @@ export function listEsphomeCreds(): { clientId: string; psk: string; port: numbe
   }
 }
 
+/** [2026-12-05 设备身份自愈] 按 ESPHome 节点名(hostname)列出历史 clientId。
+ *  重启/重装固件后 Sendspin clientId 会变(固件 2026.10 起随机串),hostname 稳定。
+ *  **不能用 psk 认身份**:多台设备可共用同一把密钥,按 psk 会把两台设备误并成一台。 */
+export function listClientIdsByHostname(hostname: string): string[] {
+  const key = normalizeHostname(hostname);
+  if (!key) return [];
+  try {
+    const rows = sqlite
+      .prepare("SELECT client_id FROM sendspin_device_state WHERE hostname = ?")
+      .all(key) as any[];
+    return rows.map((r) => String(r.client_id ?? "")).filter(Boolean);
+  } catch (e: any) {
+    log.warn(`[device-state] 按 hostname 列设备失败: ${e?.message || e}`);
+    return [];
+  }
+}
+
 /** 写某设备禁用态(按字段合并,不动 volume/muted)。
  *  与 `saveDeviceVolumeState` 同款 UPSERT:无行则补一行(volume/muted 取缺省)。 */
 /** 记下设备最后一次出现的 host。设备会换 DHCP、clientId 不会 —— 这个映射只作

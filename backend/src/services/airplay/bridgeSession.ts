@@ -97,6 +97,7 @@ import { DEFAULT_AIRPLAY_VOLUME } from "./volumeDefault.js";
 import { degreesToDb } from "./decoder.js";
 import { AP2_SEND_ERROR_LIMIT, Ap2StreamSession, type Ap2StreamOptions, type Ap2StreamState } from "./ap2/ap2Stream.js";
 import { isReceiverTakeoverError, markTakeoverError, takeoverReason } from "./takeover.js";
+import { appendFileSync, existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { createLogger } from "../../utils/logger.js";
 import { PlayerRing } from "../playerHost/playerRing.js";
 import { playerIsolationEnabled } from "../playerHost/isolationFlag.js";
@@ -1005,10 +1006,6 @@ export function planBridgeAnchor(opts: {
         : 0n;
       if (contentUs && contentUs > 0n) {
         let useLead = leadUs;
-        // [v6] 抬升前的值: 组锚共享路径的 floor 语义仍用它(它已吸收 splice 残留下限),
-        // 绝不能让「向首帧靠拢」污染组锚下限 —— 否则组锚会被顶到 now+4s 而失去同源
-        // (单测 groupAnchorShare ② 抓到的真 bug)。
-        const useLeadPreLift = useLead;
         const contentOffsetUs = contentUs - opts.nowUs;
         const ceiling = contentOffsetUs - 200_000n; // 留 200ms 余量，确保锚点在首帧之前
         // [治本 v6 2026-11-25] 锚点向首帧**靠拢**（此前只降不升）。
@@ -1040,14 +1037,22 @@ export function planBridgeAnchor(opts: {
         // 与 :886-1030(组时间线归属);差异=MA 把 adjust 折进命令时刻,我们在此夹紧。
         if (opts.groupAnchorUs !== undefined) {
           anchorUs = opts.groupAnchorUs;
-          // floorAllUs 必须包含 useLead(它已吸收 splice 残留下限):组锚不得击穿
-          // 本设备自身的任何下限(MA :934-945 splice 链是 per-device 的)。
-          const floorA = minSafeUs - opts.nowUs > keepFloorUs ? minSafeUs - opts.nowUs : keepFloorUs;
-          const floorAllUs = floorA > useLeadPreLift ? floorA : useLeadPreLift;
-          if (anchorUs < opts.nowUs + floorAllUs) anchorUs = opts.nowUs + floorAllUs;
-          // [2026-12-01 MA join] 组零点优先:即使晚于本设备首帧也**不向下裁剪**
-          // (同一组内容,晚到那台跳过一小段头部),否则又变回「每台按自己首帧定锚」。
-          // 仅当下限(minSafe/splice/keepQueueTail)更高时才由上面抬升。
+          // [2026-12-05 修“曲首被吞”] 组锚的硬下限只允许 minSafe/splice/keepQueueTail,
+          // 不能再把 warm 软下限(useLeadPreLift=2.5s)当硬下限:
+          //   泵把新曲首帧投在组基准前 500ms(pumpBase=base-500ms),组锚=base-200ms;
+          //   若再被 2.5s 软下限抬高,锚点会落到首帧之后 0.52~0.60s => D5 整块裁掉
+          //   开头(240 实测 firstMinusAnchorUs=-517163/-593872,每曲必现)。
+          const spliceLeadUs = (opts.queuedUs ?? 0n) + BigInt(BRIDGE_SPLICE_LEAD_MARGIN_US);
+          let floorA = minSafeUs - opts.nowUs;
+          if (keepFloorUs > floorA) floorA = keepFloorUs;
+          if (spliceLeadUs > floorA) floorA = spliceLeadUs;
+          if (anchorUs < opts.nowUs + floorA) anchorUs = opts.nowUs + floorA;
+          // 首帧早于组零点(泵的预投段)=> 锚点下夹到首帧,让播放从第 0 个样本开始。
+          // 仅当仍满足本设备硬下限时下夹;不满足则保留 floorA(只丢物理上无解的差额)。
+          // 真·晚加入者 firstFrame > 组锚,不会进入此分支,组零点优先语义不变。
+          if (contentUs > 0n && contentUs < anchorUs && contentUs >= opts.nowUs + floorA) {
+            anchorUs = contentUs;
+          }
         } else {
           anchorUs = opts.nowUs + useLead;
         }
@@ -4137,7 +4142,13 @@ export class BridgeSession {
     let out = this.resampler ? this.resampler.process(f32) : f32;
     if (aligner && aligner.pendingDrops > 0 && out.length > 0) {
       const dropFrames = aligner.takeDrop(out.length >> 1);
-      if (dropFrames > 0) out = out.subarray(dropFrames * 2);
+      if (dropFrames > 0) {
+        if (existsSync("/tmp/mf_tap_enable") || process.env.MF_EGRESS_TAP_DIR) {
+          const dropped = floatToPcmS16(out.subarray(0, dropFrames * 2));
+          this.tapWrite("drop", Buffer.from(dropped.buffer, dropped.byteOffset, dropped.byteLength));
+        }
+        out = out.subarray(dropFrames * 2);
+      }
     }
     if (out.length > 0) {
       if (this.outPcmFormat === "s24le") {
@@ -4151,7 +4162,56 @@ export class BridgeSession {
     }
   }
 
+  private tapGen = 0;
+  private tapOutBytes = 0;
+  private tapDropBytes = 0;
+  private tapMetaDone = false;
+
+  /** [临时诊断] 实际出口 PCM tap:每设备/每代次只落开头 20s。
+   *  开关:`MF_EGRESS_TAP_DIR`(env)或容器内存在 `/tmp/mf_tap_enable` 时写 `/tmp/mf_tap`。
+   *  只写文件,不改任何数据面行为;默认关闭。 */
+  private tapWrite(kind: "out" | "drop", data: Buffer): void {
+    if (data.length === 0) return;
+    const dir = process.env.MF_EGRESS_TAP_DIR?.trim()
+      || (existsSync("/tmp/mf_tap_enable") ? "/tmp/mf_tap" : "");
+    if (!dir) return;
+    if (this.generation !== this.tapGen) {
+      this.tapGen = this.generation;
+      this.tapOutBytes = 0;
+      this.tapDropBytes = 0;
+      this.tapMetaDone = false;
+    }
+    const rate = this.outRate;
+    const capBytes = rate * this.outFrameBytes * 20;
+    const used = kind === "out" ? this.tapOutBytes : this.tapDropBytes;
+    if (used >= capBytes) return;
+    let piece = data;
+    const room = capBytes - used;
+    if (piece.length > room) piece = piece.subarray(0, room);
+    try {
+      mkdirSync(dir, { recursive: true });
+      if (!this.tapMetaDone) {
+        this.tapMetaDone = true;
+        writeFileSync(`${dir}/meta-${this.deviceId}-${this.generation}.json`, JSON.stringify({
+          dev: this.deviceId,
+          gen: this.generation,
+          outRate: rate,
+          outFormat: this.outPcmFormat,
+          pcmFormat: this.pcmFormat,
+          firstFrameTsUs: String(this.firstFrameTsUs ?? 0n),
+          contentAnchorUs: String(this.aligner?.contentAnchorUs ?? 0n),
+          nowUs: String(nowUs()),
+        }));
+      }
+      const ext = this.outPcmFormat === "s24le" ? "s24" : "s16";
+      appendFileSync(`${dir}/${kind}-${this.deviceId}-${this.generation}.${ext}`, piece);
+    } catch { /* 诊断落盘失败不影响数据面 */ }
+    if (kind === "out") this.tapOutBytes += piece.length;
+    else this.tapDropBytes += piece.length;
+  }
+
   private appendOut(piece: Buffer): void {
+    this.tapWrite("out", piece);
     this.outBuf = this.outBuf.length === 0 ? piece : Buffer.concat([this.outBuf, piece]);
   }
 

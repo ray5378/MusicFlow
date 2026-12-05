@@ -42,9 +42,11 @@ function clamp(v: number, lo: number, hi: number): number {
  *   - min_buffer  : 800ms —— 老版本硬编码值,对 ESP32 类设备实测够用
  *   - required_lead: 0(未知启动开销时不额外加)
  *   - output_delay : 0(未知链路延迟时不额外加)
- * 即缺省 send_ahead = 800ms,与改动前行为**完全一致**(向后兼容旧固件)。
+ * 即缺省 send_ahead = 1000ms(对齐 MA `PlayerPersistentState.min_buffer_ms=1000`)。
  */
-export const DEFAULT_MIN_BUFFER_MS = 800;
+export const DEFAULT_MIN_BUFFER_MS = 1000;
+/** 设备未上报 `required_lead_time_ms` 时的缺省(对齐 MA `roles/player/v1.py:81`)。 */
+export const DEFAULT_REQUIRED_LEAD_MS = 250;
 
 export type SendAheadInput = {
   latencyFuncMs?: number;
@@ -83,7 +85,7 @@ export function computeCommonSendAhead(members: SendAheadInput[]): number {
     // 一截,否则实时线程的调度抖动会直接吃掉整块。
     const lead = Math.max(
       minBuffer,
-      positiveOr(m.requiredLeadTimeMs, 0),
+      positiveOr(m.requiredLeadTimeMs, DEFAULT_REQUIRED_LEAD_MS),
       MIN_LEAD_FLOOR_US / 1000,
     );
     const outDelay = positiveOr(m.outputDelayMs, 0);
