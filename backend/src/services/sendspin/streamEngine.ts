@@ -152,6 +152,24 @@ export function prefillTargetMs(): number {
   return prefillCache?.valueMs ?? PREFILL_BUFFER_DEFAULT_MS;
 }
 
+/** [2026-12-05 分段水位] 起播仍用配置水位，播放稳定后再逐级加深。
+ *  这样首声延迟不变；加深只影响已排队的前瞻量。
+ *  稳态上限 30s，实际水位仍由设备容量/真实字节闸自动钳制（3.4MB FLAC 约 20s）。 */
+export const PREFILL_RAMP_STEADY_MS = 30_000;
+export const PREFILL_RAMP_STEP_MS = 2_500;
+export const PREFILL_RAMP_START_AFTER_MS = 10_000;
+export const PREFILL_RAMP_STEP_INTERVAL_MS = 20_000;
+
+/** 计算爬坡后的目标水位（纯函数，便于单测）。
+ *  elapsed < 起播等待 ⇒ 配置水位；之后每 20s 增加 2.5s，封顶 steadyMs。 */
+export function computeRampTargetMs(baseMs: number, steadyMs: number, elapsedMs: number): number {
+  const cap = Math.max(baseMs, steadyMs);
+  if (elapsedMs < PREFILL_RAMP_START_AFTER_MS) return baseMs;
+  const steps =
+    Math.floor((elapsedMs - PREFILL_RAMP_START_AFTER_MS) / PREFILL_RAMP_STEP_INTERVAL_MS) + 1;
+  return Math.min(cap, baseMs + steps * PREFILL_RAMP_STEP_MS);
+}
+
 async function refreshPrefillTarget(now: number): Promise<void> {
   if (prefillRefreshing) return;
   prefillRefreshing = true;
@@ -2107,6 +2125,7 @@ export class GroupPump {
           }
         }
         // 首次越过上报下界 ⇒ 已可听,解除 buffering(严格大于:等于 floor 时仍被钳位,不可分辨)。
+        // [2026-12-05 分段水位] 从真正出声这一刻开始计时，10s 后才逐级加深。
         if (!this.group.audibleStarted && this.group.positionMs > floorMs) {
           this.group.audibleStarted = true;
           // [P0-C] 新曲已真正越界可听:接续状态使命结束。
@@ -2144,12 +2163,40 @@ export class GroupPump {
         //   钳制(见 SendspinGroup.capacityLimitedPrefillMs)。设备未宣告容量时
         //   上界就是 30s,行为与不引入本逻辑前完全一致。
         const capacityCapMs = this.group.capacityLimitedPrefillMs?.() ?? PREFILL_BUFFER_MAX_MS;
-        const wantedMs = prefillTargetMs();
+        // [2026-12-05 缓冲对齐] 预填充目标不得低于组公共 `send_ahead`：
+        // 设备在 `client/state` 上报更大的 `min_buffer_ms` / `required_lead_time_ms` 时，
+        // 水位要跟着加深（仍受下方设备容量/字节闸钳制），否则会出现「设备要 8s、只给 1s」。
+        // 设备未上报时 `send_ahead` = 1000ms，与原有 1s 档一致，行为不变。
+        // [2026-12-05 分段水位] 起播/seek 先回到配置水位；爬坡进度**跨曲保留**，
+        //   否则每首 3–5 分钟的曲目都会在 5–15s 时切歌，永远到不了 30s 上限。
+        const nowMs = Date.now();
+        if (this.group.audibleStarted && this.group.prefillRampAtMs === 0) {
+          this.group.prefillRampAtMs = nowMs;
+        }
+        const rampElapsedMs =
+          this.group.audibleStarted && this.group.prefillRampAtMs > 0
+            ? nowMs - this.group.prefillRampAtMs
+            : 0;
+        const sendAheadMs = Math.round((this.group.commonSendAheadUs?.() ?? 0) / 1000);
+        const baseMs = Math.max(prefillTargetMs(), sendAheadMs);
+        const steadyMs = Math.max(baseMs, PREFILL_RAMP_STEADY_MS);
+        const wantedMs = computeRampTargetMs(baseMs, steadyMs, rampElapsedMs);
+        if (wantedMs !== this.group.prefillRampTargetMs) {
+          this.group.prefillRampTargetMs = wantedMs;
+          if (wantedMs > baseMs) {
+            logSafe(
+              this.server,
+              "info",
+              `sendspin 水位分段: ${baseMs}ms → ${wantedMs}ms ` +
+                `(已连续播放 ${Math.round(rampElapsedMs / 1000)}s) song=${this.songId}`,
+            );
+          }
+        }
         const targetUs = Math.min(wantedMs, capacityCapMs) * 1000;
         // 单向写给组：server 侧逐成员投递闸（`canAccept` ③）用它作**统一上界**，
-        // 让直连成员的实收前沿贴住用户配置的水位 ⇒ 混合组改速延迟 = 该档位。
+        // 让直连成员的实收前沿贴住实际水位（已按设备容量钳制）⇒ 混合组改速延迟 = 该档位。
         // （server 不能 import 本文件：会形成循环依赖，故用字段传递。）
-        this.group.prefillWantedMsCache = wantedMs;
+        this.group.prefillWantedMsCache = Math.min(wantedMs, capacityCapMs);
         // ⚠️ 等到**已有实测码率**再打:首帧时 pushedSamples 还是 0,码率走名义回落
         //   (FLAC 名义 134400B/s),打出来的实际秒数偏保守,会让人误以为「设备只能装这么点」。
         //   真机实测 105052B/s → 1.6MB 装 15.2s;名义值算出来只有 11.9s。

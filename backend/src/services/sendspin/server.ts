@@ -211,6 +211,46 @@ const EGRESS_RATE_MULTIPLIER = 1.5;
 /** 令牌桶容量(µs):长期停发后最多允许一次 0.5s 的突发,不积攒额度猛灌。 */
 const EGRESS_BURST_US = 500_000;
 
+/** [2026-12-05 追赶倍速] 设备刚连上/缓冲被抽干时的出口倍速。
+ *
+ *  对齐 MA「重连后以线速重建 latency buffer」的做法:MA 没有出口限速,只受设备
+ *  `buffer_capacity` 约束。我们保留稳态 1.5x(ESP httpd 对持续高速率敏感),但允许
+ *  `issuedAhead` 明显低于目标水位时短时提到 3x,把设备缓冲尽快填回目标。
+ *  追平后立刻回 1.5x,避免长时间高速率。 */
+const EGRESS_CATCHUP_MULTIPLIER = 3;
+/** 已发前沿落后目标水位超过该值 ⇒ 进入追赶(3x)。 */
+const EGRESS_CATCHUP_ENTER_MS = 300;
+/** 追上到距目标该值以内 ⇒ 退出追赶(回 1.5x),回差避免在阈值附近抖动。 */
+const EGRESS_CATCHUP_EXIT_MS = 100;
+
+/** [2026-12-05 P0] 出口拥塞多久后主动断开重连（对齐 MA
+ *  `connection.py::_disconnect_due_to_queue_overflow`）。
+ *
+ *  为什么需要：设备 httpd 读线程卡死/零窗口时，服务端仍可写，队列会一直积压；
+ *  旧行为是「无限丢最旧帧 + 连接照旧」，设备侧时间线出现无法自愈的空洞，而服务端
+ *  一直认为连接 live。MA 的口径是「客户端太慢 ⇒ 断开重连，重走握手/stream-start」。
+ *  这里用「队列非空但连续 N 秒一帧都没发出去」作为判据：正常 1s 预填充/稳态播放时
+ *  每次腾出空间都会出队，不会误判；只有设备真正停读才持续无出队。
+ *
+ *  阈值取 30s：2026-12 现场验证过「断网 15s 自助愈、0 断连」，必须留足瞬时断网余量；
+ *  只有设备读线程真卡死（服务端仍能写、`sendPaused` 长期不恢复）才值得断连重来。
+ */
+const QUEUE_OVERFLOW_RECONNECT_MS = 30_000;
+/** [2026-12-05 分段水位] 深缓冲保护：设备仍有 ≥2s 可播音频时不因「无出队」断连。 */
+const QUEUE_OVERFLOW_SAFE_RUNWAY_MS = 2_000;/** 主动断开后的重拨梯度（秒，对齐 MA AirPlay provider
+ *  `AIRPLAY_REJOIN_ATTEMPT_DELAYS = (5, 15, 30, 60, 120)`）：
+ *  设备从网络黑洞恢复通常要几十秒，首拨 5s 能尽快接回，后续逐级拉长，
+ *  避免设备还没恢复时高频空拨。 */
+const QUEUE_OVERFLOW_REDIAL_DELAYS_MS = [5_000, 15_000, 30_000, 60_000, 120_000];
+/** 同一设备两次「拥塞重连」的最小间隔，避免链路反复抖动时形成断连风暴。 */
+const QUEUE_OVERFLOW_RECONNECT_COOLDOWN_MS = 60_000;
+/** [2026-12-05 P0] 设备未上报 `max_duration_us` 时的缺省缓冲时长上限
+ *  （对齐 MA `PlayerPersistentState.max_duration_us = 30s`）。 */
+const DEFAULT_MAX_BUFFER_DURATION_US = 30_000_000;
+
+/** 「拥塞重连」全局限流：key = clientId/host，value = 上次触发时刻。 */
+const queueOverflowReconnectAt = new Map<string, number>();
+
 /** 换代投递损失统计窗口（2026-11-20）。
  *
  *  为什么需要：换代时投递会停顿（新代次首帧被窗口上界挡一拍 + 结构性缺口），
@@ -1164,6 +1204,13 @@ export class SendspinGroup {
    *  会形成循环依赖），仅供 `SendspinConnection.canAccept` 的第三道闸读取。
    *  0 = 尚未写过（此时不启用该闸，退回容量闸 + 桥游标闸）。 */
   prefillWantedMsCache = 0;
+
+  /** [2026-12-05 分段水位] 连续播放的爬坡起点（ms）。跨曲保留：
+   *  切歌不再从 1s 重新爬坡，否则 3–5 分钟的曲目永远到不了稳态上限。
+   *  0 = 尚未起播；进程/组重建时自然归零。 */
+  prefillRampAtMs = 0;
+  /** 上次应用的爬坡目标（ms），仅用于日志去重。 */
+  prefillRampTargetMs = 0;
 
   /** 直连成员的**最落后**实收前沿（内容轴 µs）；null = 无可用成员。
    *
@@ -3694,8 +3741,9 @@ type DirectSendDiag = {
   maxGapAt: number;
   gapPlaying: boolean;
   blockedStartMs: number;
-  blockedReason: "capacity" | "bridge" | "prefill" | null;
+  blockedReason: "capacity" | "duration" | "bridge" | "prefill" | null;
   blockedMsCapacity: number;
+  blockedMsDuration: number;
   blockedMsPrefill: number;
   blockedMsBridge: number;
   /** 本窗口内 `ws.bufferedAmount` 的峰值（字节；诊断"发送节拍是否被客户端背压卡住"）。 */
@@ -3836,6 +3884,20 @@ export class SendspinConnection {
   private sendBudgetAtMs = Date.now();
   /** 队列超上限时丢弃的最旧帧数（对齐 MA late-drop，必须可观测）。 */
   droppedByQueueCap = 0;
+  /** [2026-12-05 P0] 单帧超过设备 `buffer_capacity` 而丢弃的帧数。
+   *  对齐 MA `connection.py::_send_role_entry`：编码帧不可拆分，超容帧永远装不下，
+   *  直接丢弃并告警；旧行为会被容量闸永久挡住 ⇒ 整条流 stall。 */
+  droppedOversize = 0;
+  /** [2026-12-05 P0] 设备上报的缓冲**时长**上限(µs，`client/state.player.max_duration_us`；
+   *  未上报时取 MA 缺省 30s）。字节闸之外再按「已发前沿 - now」限住时长，避免
+   *  FLAC 瞬时码率偏低的段落把设备缓冲按字节算得过深。 */
+  private maxBufferDurationUs = DEFAULT_MAX_BUFFER_DURATION_US;
+  /** [2026-12-05 P0] 最近一次从投递队列成功出队的时刻(ms)。见 checkQueueOverflowReconnect。 */
+  private lastQueueSendAtMs = 0;
+  /** [2026-12-05 追赶倍速] 当前是否处于 3x 快补状态(带 300/100ms 回差)。 */
+  private egressCatchUp = false;
+  /** [2026-12-05 P0] 本轮连接是否已因拥塞主动断开(防重入)。 */
+  private overflowReconnectArmed = false;
   /** [R4 2026-11-29] 入队前判定「可听时刻已过」而丢弃的帧数。对齐 MA
    *  `connection.py::_check_late_binary`：时间戳换算出的可听时刻已过去超过宽限
    *  (`LATE_FRAME_DROP_GRACE_US`)就丢，**不重传**（协议无序号/NACK）。 */
@@ -3855,7 +3917,7 @@ export class SendspinConnection {
    *  用单一对象承载,避免给每条连接加十几个散字段;10s 窗口。 */
   private diag: DirectSendDiag | null = null;
   /** `canAccept` 最近一次失败的具体闸门(**只读诊断**,成功时为 null)。 */
-  private lastGateBlockReason: "capacity" | "bridge" | "prefill" | null = null;
+  private lastGateBlockReason: "capacity" | "duration" | "bridge" | "prefill" | null = null;
 
   /** 设备在 `client/hello` 里宣告的**最高采样率**(Hz,见 `parseHelloSupportedFormats`)。
    *  0 = 未宣告(旧固件)→ 出流按缺省 48000。用于「设置面板回显」+「出流目标采样率
@@ -4256,6 +4318,12 @@ export class SendspinConnection {
     if (od !== null) this.outputDelayMs = od;
     if (rl !== null) this.requiredLeadTimeMs = rl;
     if (mb !== null) this.minBufferMs = mb;
+    // [2026-12-05 P0] 设备可选的缓冲时长上限（µs，对齐 MA `max_duration_us`）。
+    // 多数 ESPHome 固件不发，保持缺省 30s；钳到 1s..60s，避免异常值把闸关死/放开。
+    const md = num(root.max_duration_us ?? p.max_duration_us);
+    if (md !== null && md > 0) {
+      this.maxBufferDurationUs = Math.min(Math.max(Math.round(md), 1_000_000), 60_000_000);
+    }
     // 设备输出链路固有延迟:真机报在 player 层 `static_delay_ms`(缺省 0)。
     const sd = num(p.static_delay_ms);
     if (sd !== null && od === null) this.outputDelayMs = sd;
@@ -4314,6 +4382,7 @@ export class SendspinConnection {
       `client/state from ${this.clientId ?? "?"}${first ? " (first)" : ""}: ` +
       `output_delay=${this.outputDelayMs}ms required_lead=${this.requiredLeadTimeMs}ms ` +
       `min_buffer=${this.minBufferMs}ms buffer_capacity=${this.bufferCapacityBytes}B ` +
+      `max_duration=${this.maxBufferDurationUs}us ` +
       `available=${this.clientAvailable} state=${this.clientSyncState}`,
     );
     recordSendspinDebug("wire.client_state", "client/state 设备上报字段", {
@@ -4866,7 +4935,9 @@ export class SendspinConnection {
     const now = Date.now();
     if (now - this.directTickAt < 2000) return;
     this.directTickAt = now;
-    const issuedAheadMs = Math.max(0, Math.round((Number(this.issuedFrontUs) - now * 1000) / 1000));
+    // issuedFrontUs 是 host monotonic µs，必须与 nowUs() 相减；
+    // 用 Date.now()*1000（epoch µs）会恒为负 → 字段恒 0（2026-12-05 修正）。
+    const issuedAheadMs = this.diagIssuedAheadMs();
     this.server.log(
       "info",
       `sendspin-direct ${JSON.stringify({
@@ -4880,6 +4951,7 @@ export class SendspinConnection {
         queueFrames: this.audioQueue.length,
         queueBytes: this.audioQueueBytes,
         droppedFrames: this.droppedByQueueCap,
+        droppedOversize: this.droppedOversize,
         lateDropped: this.lateDropped,
         deviceState: this.clientSyncState,
         available: this.clientAvailable,
@@ -4887,6 +4959,7 @@ export class SendspinConnection {
         sendStallCount: this.sendStallCount,
         sendStallLastMs: this.sendStallLastMs,
         sendPaused: this.sendPaused,
+        egressCatchUp: this.egressCatchUp,
       })}`,
     );
   }
@@ -4921,15 +4994,30 @@ export class SendspinConnection {
     return Math.max(SEND_STALL_EXIT_BYTES, Math.floor(this.sendPauseEnterBytes() / 2));
   }
 
-  /** 按 1.5x 实时补充出口发送令牌(上限 EGRESS_BURST_US,不积攒)。 */
+  /** 按实时补充出口发送令牌(上限 EGRESS_BURST_US,不积攒)。
+   *
+   *  稳态 1.5x;`issuedAhead` 落后目标水位(设备刚连上/刚被抽干)时短时 3x,
+   *  追平后立即回 1.5x。目标水位取 `prefillWantedMsCache`(与泵的预填充同源)。 */
   private refillSendBudget(): void {
     const now = Date.now();
     const dtMs = now - this.sendBudgetAtMs;
     if (dtMs <= 0) return;
     this.sendBudgetAtMs = now;
+    const targetMs = this.group?.prefillWantedMsCache ?? 0;
+    if (targetMs > 0) {
+      const aheadMs = this.diagIssuedAheadMs();
+      if (!this.egressCatchUp && aheadMs + EGRESS_CATCHUP_ENTER_MS < targetMs) {
+        this.egressCatchUp = true;
+      } else if (this.egressCatchUp && aheadMs >= targetMs - EGRESS_CATCHUP_EXIT_MS) {
+        this.egressCatchUp = false;
+      }
+    } else {
+      this.egressCatchUp = false;
+    }
+    const mult = this.egressCatchUp ? EGRESS_CATCHUP_MULTIPLIER : EGRESS_RATE_MULTIPLIER;
     this.sendBudgetUs = Math.min(
       EGRESS_BURST_US,
-      this.sendBudgetUs + dtMs * 1000 * EGRESS_RATE_MULTIPLIER,
+      this.sendBudgetUs + dtMs * 1000 * mult,
     );
   }
 
@@ -4939,6 +5027,15 @@ export class SendspinConnection {
     if (this.bufferCapacityBytes > 0 && this.issuedBytes + bytes > this.bufferCapacityBytes) {
       this.lastGateBlockReason = "capacity";
       return false;
+    }
+    // [2026-12-05 P0] 时长闸（对齐 MA `BufferTracker.time_until_end_time_capacity`）：
+    // 字节闸挡不住「码率偏低但时间已经排得很深」的情况，这里再按实收前沿限 30s。
+    if (this.maxBufferDurationUs > 0) {
+      const horizonUs = endUs > this.issuedFrontUs ? endUs : this.issuedFrontUs;
+      if (horizonUs - nowUs() > BigInt(this.maxBufferDurationUs)) {
+        this.lastGateBlockReason = "duration";
+        return false;
+      }
     }
     // [2026-11-30 30s 档] 直连成员放宽到 now+30s，桥游标(视界 8s)不动。
     // 目的：ESP32 自报 buffer_capacity≈3.4MB，需覆盖 8~10s 停读。
@@ -5015,6 +5112,24 @@ export class SendspinConnection {
       }
       if (this.sendPaused) break;
       const head = this.audioQueue[0];
+      // [2026-12-05 P0] 单帧超容：编码帧不可拆分，永远装不下 ⇒ 丢弃并告警，
+      // 而不是被下方容量闸永久挡住（对齐 MA `connection.py::_send_role_entry`）。
+      if (this.bufferCapacityBytes > 0 && head.data.length > this.bufferCapacityBytes) {
+        this.audioQueue.shift();
+        this.audioQueueBytes -= head.data.length;
+        this.droppedOversize += 1;
+        const now = Date.now();
+        if (now - this.audioGateLogAt > 30_000) {
+          this.audioGateLogAt = now;
+          this.server.log(
+            "warn",
+            `sendspin 丢弃超容帧: 帧=${head.data.length}B > 设备容量=${this.bufferCapacityBytes}B ` +
+              `累计=${this.droppedOversize} client=${this.clientId ?? ""}`,
+          );
+        }
+        this.diagUnblock(now);
+        continue;
+      }
       if (!this.canAccept(head.data.length, head.baseTsUs, head.durUs)) {
         // 只读诊断:按 canAccept 本轮实际命中的那道闸累计「无法出队」时长。
         this.diagMarkBlocked(this.lastGateBlockReason);
@@ -5030,16 +5145,123 @@ export class SendspinConnection {
       this.audioQueueBytes -= head.data.length;
       this.sendBudgetUs -= head.durUs;
       this._sendAudioNow(head.tsUs, head.data);
+      this.lastQueueSendAtMs = Date.now();
       const endUs = head.baseTsUs + BigInt(Math.round(head.durUs));
       this.issuedFrames.push({ endUs, bytes: head.data.length });
       this.issuedBytes += head.data.length;
       if (endUs > this.issuedFrontUs) this.issuedFrontUs = endUs;
     }
     this.prunePlayed(nowUs());
+    this.checkQueueOverflowReconnect(Date.now());
     if (this.audioQueue.length === 0) {
       this.diagUnblock(Date.now());
       this.stopAudioTimer();
     }
+  }
+
+  /** [2026-12-05 P0] 队列持续拥塞 ⇒ 主动断开并（拨号连接）立即重拨。
+   *
+   *  判据：队列非空、且从建连/上次成功出队起连续 {@link QUEUE_OVERFLOW_RECONNECT_MS}
+   *  一帧都没发出去。正常播放/预填充时只要设备腾出空间就会出队，不会命中；只有设备
+   *  httpd 读线程卡死、零窗口或已半死（服务端仍能写）才会持续无出队。
+   *  对齐 MA：客户端太慢不无限兜底，断开重连让设备重新走 hello/stream-start，
+   *  清掉设备侧残留状态。60s 冷却用于防止链路抖动时反复断连。
+   */
+  private checkQueueOverflowReconnect(now: number): void {
+    if (this.overflowReconnectArmed) return;
+    if (this.audioQueue.length === 0) return;
+    // 建连/起播预填充宽限：此时设备可能在等第一波数据，不做断连判定。
+    if (now - this.connectedAt < SINK_WATCH_CONNECT_GRACE_MS) return;
+    // [2026-12-05 分段水位] 设备手里还有 ≥2s 可播内容时不强断：深水位下停读期间
+    //   设备仍能继续出声，先让它把缓冲播完；余量见底后下面的 30s 判据才会生效。
+    if (this.diagIssuedAheadMs() > QUEUE_OVERFLOW_SAFE_RUNWAY_MS) return;
+    const lastProgressAt = Math.max(this.lastQueueSendAtMs, this.connectedAt);
+    if (now - lastProgressAt < QUEUE_OVERFLOW_RECONNECT_MS) return;
+
+    const key = this.clientId ?? this.id ?? this.remoteHost;
+    const last = queueOverflowReconnectAt.get(key) ?? 0;
+    if (now - last < QUEUE_OVERFLOW_RECONNECT_COOLDOWN_MS) return;
+    queueOverflowReconnectAt.set(key, now);
+
+    this.overflowReconnectArmed = true;
+    const url =
+      this.dialed && this.dialHost && this.dialPort > 0
+        ? `ws://${this.dialHost}:${this.dialPort}/sendspin`
+        : "";
+    this.server.log(
+      "warn",
+      `sendspin 出口拥塞 ${Math.round(now - lastProgressAt)}ms 无帧出队 → 主动断开重连 ` +
+        `(首拨 5s,之后 15/30/60/120s) ` +
+        `client=${this.clientId ?? "?"} queue=${this.audioQueue.length}帧/${this.audioQueueBytes}B ` +
+        `buffered=${this.lastBufferedAmount}B sendPaused=${this.sendPaused} gate=${this.lastGateBlockReason ?? "-"} ` +
+        `dialed=${this.dialed}${url ? ` url=${url}` : " (客户端拨入,等设备自连)"}`,
+    );
+    try {
+      this.stopAudioTimer();
+    } catch {
+      /* ignore */
+    }
+    try {
+      this.ws.terminate();
+    } catch {
+      /* ignore */
+    }
+    if (url && typeof (this.server as any).dialPlayer === "function") {
+      this.scheduleOverflowRedial(url);
+    }
+  }
+
+  /** [2026-12-05 P0] 按 MA AirPlay 的 5/15/30/60/120s 梯度重拨。
+   *
+   *  - 每次尝试前先看同 clientId 是否已有**新**的活跃连接（设备可能已自行拨回），
+   *    有则立即收手，避免双连接互相顶替；
+   *  - `dialPlayer` 只有在握手+`client/state` 激活后才 resolve，失败/超时才进入下一级；
+   *  - 梯度用尽后放弃（MA 在组内会继续等设备 mDNS 自行宣告，我们这里由设备固件负责）；
+   *  - 定时器全部 unref，不阻止进程退出。
+   */
+  private scheduleOverflowRedial(url: string): void {
+    const clientId = this.clientId;
+    const tryAt = (index: number): void => {
+      if (index >= QUEUE_OVERFLOW_REDIAL_DELAYS_MS.length) {
+        this.server.log(
+          "warn",
+          `sendspin 拥塞重连放弃(${QUEUE_OVERFLOW_REDIAL_DELAYS_MS.length} 次): ${url}`,
+        );
+        return;
+      }
+      const delayMs = QUEUE_OVERFLOW_REDIAL_DELAYS_MS[index];
+      const timer = setTimeout(() => {
+        if (this.hasNewerActiveConnection(clientId)) {
+          this.server.log(
+            "info",
+            `sendspin 拥塞重连取消: 设备已自行恢复连接 client=${clientId ?? "?"}`,
+          );
+          return;
+        }
+        this.server
+          .dialPlayer(url, 15_000)
+          .then(() => {
+            this.server.log("info", `sendspin 拥塞重连成功(第 ${index + 1} 次): ${url}`);
+          })
+          .catch((e: any) => {
+            this.server.log(
+              "warn",
+              `sendspin 拥塞重连失败(第 ${index + 1}/${QUEUE_OVERFLOW_REDIAL_DELAYS_MS.length} 次): ` +
+                `${String(e?.message || e)}，下一级 ${QUEUE_OVERFLOW_REDIAL_DELAYS_MS[index + 1] ?? "放弃"}ms`,
+            );
+            tryAt(index + 1);
+          });
+      }, delayMs);
+      (timer as any).unref?.();
+    };
+    tryAt(0);
+  }
+
+  /** 同 clientId 是否已有别的、已激活的连接（设备自行拨回的场景）。 */
+  private hasNewerActiveConnection(clientId: string | null): boolean {
+    if (!clientId) return false;
+    const conn = (this.server as any).clients?.get?.(clientId);
+    return !!conn && conn !== this && conn.ready === true;
   }
 
   /** 把「已播完」的记账移出（对齐 aiosendspin `BufferTracker.prune_consumed`）。
@@ -5069,6 +5291,9 @@ export class SendspinConnection {
     // 出口节流令牌一并复位:新时间线从 0.5s 突发额度起步。
     this.sendBudgetUs = EGRESS_BURST_US;
     this.sendBudgetAtMs = Date.now();
+    this.egressCatchUp = false;
+    // [2026-12-05 P0] 新时间线从「刚有进度」起算,避免把上一代的空档算进拥塞判定。
+    this.lastQueueSendAtMs = Date.now();
     this.diagUnblock(Date.now());
   }
 
@@ -5150,6 +5375,7 @@ export class SendspinConnection {
         blockedStartMs: 0,
         blockedReason: null,
         blockedMsCapacity: 0,
+        blockedMsDuration: 0,
         blockedMsPrefill: 0,
         blockedMsBridge: 0,
         maxBufferedBytes: 0,
@@ -5167,7 +5393,10 @@ export class SendspinConnection {
   }
 
   /** 开始/切换阻断计时。reason 变化时先把上一段时长记到旧原因,避免串账。 */
-  private diagMarkBlocked(reason: "capacity" | "bridge" | "prefill" | null, now = Date.now()): void {
+  private diagMarkBlocked(
+    reason: "capacity" | "duration" | "bridge" | "prefill" | null,
+    now = Date.now(),
+  ): void {
     const d = this.diagState();
     if (!reason) return;
     if (d.blockedStartMs > 0 && d.blockedReason && d.blockedReason !== reason) {
@@ -5191,6 +5420,7 @@ export class SendspinConnection {
     if (d.blockedStartMs <= 0 || !d.blockedReason || now <= d.blockedStartMs) return;
     const ms = now - d.blockedStartMs;
     if (d.blockedReason === "capacity") d.blockedMsCapacity += ms;
+    else if (d.blockedReason === "duration") d.blockedMsDuration += ms;
     else if (d.blockedReason === "bridge") d.blockedMsBridge += ms;
     else d.blockedMsPrefill += ms;
   }
@@ -5231,6 +5461,7 @@ export class SendspinConnection {
         sentBytes: d.sentBytes,
         maxSendGapMs: Math.round(d.maxGapMs),
         blockedMsCapacity: Math.round(d.blockedMsCapacity),
+        blockedMsDuration: Math.round(d.blockedMsDuration),
         blockedMsPrefill: Math.round(d.blockedMsPrefill),
         blockedMsBridge: Math.round(d.blockedMsBridge),
         queueFrames: this.audioQueue?.length ?? 0,
@@ -5264,6 +5495,7 @@ export class SendspinConnection {
           issuedAheadMs: stat.issuedAheadMs,
           bridgeCursorLeadMs: stat.bridgeCursorLeadMs,
           blockedMsCapacity: stat.blockedMsCapacity,
+          blockedMsDuration: stat.blockedMsDuration,
           blockedMsPrefill: stat.blockedMsPrefill,
           blockedMsBridge: stat.blockedMsBridge,
           clientStateSeen: stat.clientStateSeen,
@@ -5280,6 +5512,7 @@ export class SendspinConnection {
     d.maxGapAt = 0;
     d.gapPlaying = false;
     d.blockedMsCapacity = 0;
+    d.blockedMsDuration = 0;
     d.blockedMsPrefill = 0;
     d.blockedMsBridge = 0;
     d.maxBufferedBytes = 0;

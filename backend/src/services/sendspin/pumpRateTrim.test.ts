@@ -7,7 +7,7 @@
 //
 // 判据：① 提交点确实落后于写前沿（ts 出现一次回退，且回退后继续等距）；
 //      ② 泵不换代（notifyBridgeGeneration 不增）；③ 无桥时一步都不做（旧行为）。
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { GroupPump, overridePumpSource, type GroupAudio } from "./streamEngine.js";
 import { PcmWindow } from "./streamSource.js";
 import { SendspinGroup, SendspinConnection } from "./server.js";
@@ -362,6 +362,20 @@ function fakeConn(group: any, cap = 1_000_000): any {
   conn.audioQueueBytes = 0;
   conn.audioQueueTimer = null;
   conn.droppedByQueueCap = 0;
+  // [2026-12-05 P0] 新增闸门/拥塞重连所需的直连字段（等价于生产构造后的初始值）。
+  conn.maxBufferDurationUs = 0;
+  conn.droppedOversize = 0;
+  conn.sendBudgetUs = 1_000_000;
+  conn.sendBudgetAtMs = Date.now();
+  conn.sendPaused = false;
+  conn.lastBufferedAmount = 0;
+  conn.lastQueueSendAtMs = Date.now();
+  conn.connectedAt = Date.now();
+  conn.overflowReconnectArmed = false;
+  conn.stateReported = false;
+  conn.clientAvailable = true;
+  conn.clientSyncState = "live";
+  conn.sinkHealth = "live";
   conn.audioGateLogAt = 0;
   conn.group = group;
   conn.server = { log: () => {} };
@@ -455,6 +469,102 @@ describe("SendspinConnection 逐成员投递闸(P1)", () => {
     expect(conn.issuedFrames.length).toBe(1);
   });
 
+  // [2026-12-05 P0] BufferTracker 时长闸：设备上报 max_duration_us 时按「已发前沿」封顶。
+  it("④ 时长闸:设备上报 10s ⇒ 前沿超过 now+10s 即拒收", () => {
+    const t0 = nowUs();
+    const conn = fakeConn(bridgeGroup({ bridgeTrimCursorUs: () => null }), 10_000_000);
+    conn.maxBufferDurationUs = 10_000_000;
+    conn.issuedFrontUs = t0 + 9_000_000n;
+    expect(conn.canAccept(1000, t0 + 9_500_000n, DUR)).toBe(true); // 前沿 9.525s ≤ 10s
+    expect(conn.canAccept(1000, t0 + 10_100_000n, DUR)).toBe(false); // 10.125s > 10s
+    expect(conn.lastGateBlockReason).toBe("duration");
+  });
+
+  it("④b 时长闸为 0/未上报 ⇒ 不启用(旧行为零变化)", () => {
+    const t0 = nowUs();
+    const conn = fakeConn(bridgeGroup({ bridgeTrimCursorUs: () => null }), 10_000_000);
+    conn.maxBufferDurationUs = 0;
+    conn.issuedFrontUs = t0 + 29_000_000n;
+    expect(conn.canAccept(1000, t0 + 29_500_000n, DUR)).toBe(true);
+  });
+
+  // [2026-12-05 P0] 单帧超容：编码帧不可拆分，必须丢弃而不是被容量闸永久挡住。
+  it("超容单帧 ⇒ 丢弃并继续消费后续帧(不 stall)", () => {
+    const t0 = nowUs();
+    const conn = fakeConn(bridgeGroup(), 500); // 设备容量只够 500B
+    conn.audioQueue.push(
+      { tsUs: t0, baseTsUs: t0, durUs: DUR, data: new Uint8Array(1000) },
+      { tsUs: t0 + 25_000n, baseTsUs: t0 + 25_000n, durUs: DUR, data: new Uint8Array(400) },
+    );
+    conn.audioQueueBytes = 1400;
+    conn.pumpMemberQueue();
+    expect(conn.droppedOversize).toBe(1);
+    expect(conn.audioQueue.length).toBe(0);
+    expect(conn.__sent.length).toBe(1); // 400B 的帧正常发出
+  });
+
+  // [2026-12-05 P0] 队列非空且连续 30s 一帧都没发出去 ⇒ 判定设备停读，主动断开重连。
+  it("拥塞 30s 无出队 ⇒ 主动断开(对齐 MA queue overflow disconnect)", () => {
+    const t0 = nowUs();
+    const conn = fakeConn(bridgeGroup(), 10_000_000);
+    conn.connectedAt = Date.now() - 60_000;
+    conn.lastQueueSendAtMs = Date.now() - 40_000;
+    conn.audioQueue.push({ tsUs: t0, baseTsUs: t0, durUs: DUR, data: new Uint8Array(400) });
+    conn.audioQueueBytes = 400;
+    conn.dialed = false;
+    let terminated = 0;
+    conn.ws.terminate = () => { terminated += 1; };
+    conn.checkQueueOverflowReconnect(Date.now());
+    expect(terminated).toBe(1);
+    expect((conn as any).overflowReconnectArmed).toBe(true);
+  });
+
+  it("正常出队推进时拥塞计时不触发断开", () => {
+    const t0 = nowUs();
+    const conn = fakeConn(bridgeGroup(), 10_000_000);
+    conn.connectedAt = Date.now() - 60_000;
+    conn.lastQueueSendAtMs = Date.now() - 1_000; // 1s 前还有进度
+    conn.audioQueue.push({ tsUs: t0, baseTsUs: t0, durUs: DUR, data: new Uint8Array(400) });
+    conn.audioQueueBytes = 400;
+    conn.dialed = false;
+    let terminated = 0;
+    conn.ws.terminate = () => { terminated += 1; };
+    conn.checkQueueOverflowReconnect(Date.now());
+    expect(terminated).toBe(0);
+  });
+
+  // [2026-12-05 P0] 断开后的重拨梯度对齐 MA AirPlay `AIRPLAY_REJOIN_ATTEMPT_DELAYS`。
+  it("重拨梯度 5/15/30/60/120s；设备自行恢复后取消后续重拨", async () => {
+    vi.useFakeTimers();
+    try {
+      const conn = fakeConn(bridgeGroup(), 10_000_000);
+      const clients = new Map<string, any>();
+      let dials = 0;
+      conn.server = {
+        log: () => {},
+        clients,
+        dialPlayer: async () => {
+          dials += 1;
+          throw new Error("dial timeout");
+        },
+      };
+      conn.scheduleOverflowRedial("ws://192.168.10.246:8928/sendspin");
+      expect(dials).toBe(0);
+      await vi.advanceTimersByTimeAsync(4_999);
+      expect(dials).toBe(0); // 首拨 5s
+      await vi.advanceTimersByTimeAsync(1);
+      expect(dials).toBe(1);
+      await vi.advanceTimersByTimeAsync(15_000); // 第二级
+      expect(dials).toBe(2);
+      // 设备自行拨回 ⇒ 第三级(30s)前应取消
+      clients.set("c1", { ready: true });
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(dials).toBe(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("队列:装不下的留在队列(不丢帧),腾出空间后自动续发且顺序不乱", () => {
     const t0 = nowUs();
     const conn = fakeConn(bridgeGroup(), 4_000); // 容量只够 4 帧
@@ -479,5 +589,43 @@ describe("SendspinConnection 逐成员投递闸(P1)", () => {
     const conn = fakeConn(bridgeGroup());
     conn.sendAudio(t0 + 500_000n, DATA, t0, DUR); // 下发带 500ms 补偿
     expect(conn.issuedFrontUs).toBe(t0 + 25_000n);
+  });
+
+  // [2026-12-05 追赶倍速] 设备刚连上/缓冲被抽干 ⇒ 3x 快补,追平后回 1.5x。
+  it("出口追赶:落后目标水位时 3x,追平后回 1.5x", () => {
+    const conn = fakeConn(bridgeGroup({ prefillWantedMsCache: 1_000 }));
+    // 落后:已发前沿为 0(设备手里没有余量)
+    conn.issuedFrontUs = nowUs() - 2_000_000n;
+    conn.sendBudgetUs = 0;
+    conn.sendBudgetAtMs = Date.now() - 100;
+    conn.refillSendBudget();
+    expect(conn.egressCatchUp).toBe(true);
+    expect(conn.sendBudgetUs).toBeGreaterThan(200_000); // 100ms × 3x ≈ 300ms
+
+    // 追平:已发前沿领先墙钟 1s
+    conn.issuedFrontUs = nowUs() + 1_000_000n;
+    conn.sendBudgetUs = 0;
+    conn.sendBudgetAtMs = Date.now() - 100;
+    conn.refillSendBudget();
+    expect(conn.egressCatchUp).toBe(false);
+    expect(conn.sendBudgetUs).toBeLessThan(250_000); // 100ms × 1.5x ≈ 150ms
+  });
+
+  // [2026-12-05 修指标] tick 的 issuedAheadMs 必须与 gate-stat 同源(monotonic)，
+  // 之前误用 Date.now()*1000（epoch µs）导致该字段恒为 0。
+  it("直连 tick 的 issuedAheadMs 用 monotonic 时间轴，不再恒为 0", () => {
+    const conn = fakeConn(bridgeGroup());
+    conn.issuedFrontUs = nowUs() + 500_000n;
+    conn.directTickAt = 0;
+    const logs: string[] = [];
+    conn.server = { log: (_lvl: string, msg: string) => logs.push(msg) };
+    conn.emitDirectTick();
+    const line = logs.find((l) => l.includes("sendspin-direct"));
+    expect(line).toBeTruthy();
+    const m = /"issuedAheadMs":(\d+)/.exec(line!);
+    expect(m).toBeTruthy();
+    const v = Number(m![1]);
+    expect(v).toBeGreaterThan(400);
+    expect(v).toBeLessThan(700);
   });
 });
