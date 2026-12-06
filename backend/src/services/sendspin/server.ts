@@ -11,6 +11,7 @@
 // 按组公共时间戳下发(group.pushFrame)。
 
 import { paceBumpBus } from "./paceBumpBus.js";
+import { LEGACY_V41514 } from "./legacyMode.js";
 import {
   SendStallMonitor,
   SEND_STALL_ENTER_BYTES,
@@ -893,7 +894,7 @@ export function parseHelloSupportedFormats(payload: any): { maxSampleRate: numbe
 // [2026-11-30 水位到底] 0.6 → 0.95：字节闸是**真实压缩字节**口径（不是时长估算），
 // 5% 余量足够吸收单帧长度与记账误差；设备 buffer_capacity 本身即硬上限
 // （canAccept ① 仍按 100% 兜底）。用户口径：水位只做上限余量，设备能收多少收多少。
-export const DEVICE_BUFFER_HEADROOM_RATIO = 0.95;
+export const DEVICE_BUFFER_HEADROOM_RATIO = LEGACY_V41514 ? 0.6 : 0.95;
 
 export class SendspinGroup {
   name: string;
@@ -1660,8 +1661,11 @@ export class SendspinGroup {
       for (const id of this.bridges.keys()) {
         this.bcCursor.set(id, now);
         // [2026-12-01 首波限流] 新代次首波只给 4s，之后每拍按 1.5x 爬升。
-        this.bridgeRampCapUs.set(id, now + BRIDGE_FIRST_WAVE_US);
-        this.bridgeRampAtUs.set(id, now);
+        // [v4.15.14 对齐] 旧版没有首波限幅：不登记 ramp，直接按 8s 视界投递。
+        if (!LEGACY_V41514) {
+          this.bridgeRampCapUs.set(id, now + BRIDGE_FIRST_WAVE_US);
+          this.bridgeRampAtUs.set(id, now);
+        }
       }
       // [P0-补]新代次:泵重新锚到 now+lead,重基准偏移必须清零(否则新时间线被叠加旧偏移)。
       this.bridgeTimelineOffsetUs = 0n;
@@ -1724,7 +1728,7 @@ export class SendspinGroup {
       let horizonFinal = now + BigInt(BRIDGE_DEVICE_LEAD_CAP_US) + ahead;
       // [2026-12-01 首波限流] 换代后按墙钟 1.5x 爬升上沿：首波 4s（设备可吞），
       // 约 9s 后追平 8.5s 常规视界。稳态(无 ramp 记录)完全不受影响。
-      const rampBase = this.bridgeRampCapUs.get(deviceId);
+      const rampBase = LEGACY_V41514 ? undefined : this.bridgeRampCapUs.get(deviceId);
       if (rampBase !== undefined) {
         const lastAt = this.bridgeRampAtUs.get(deviceId) ?? now;
         const elapsed = now > lastAt ? now - lastAt : 0n;
@@ -3503,6 +3507,8 @@ export class SendspinGroup {
   /** 登记延迟切点(手动换曲=clear;legacy 组=end)。幂等覆盖。 */
   deferTrackCutover(mode: "clear" | "end"): void {
     this.pendingTrackCutover = mode;
+    // [v4.15.14 对齐] 旧版切歌即时 clearPlayback：登记即兑现，不等首帧锚点。
+    if (LEGACY_V41514) this.applyDeferredTrackCutover();
   }
 
   /** 撤销未兑现的延迟切点(起播失败/真实停止/再次 close)。 */
@@ -3989,7 +3995,8 @@ export class SendspinConnection {
         },
       },
     );
-    this.sendStall.start();
+    // [v4.15.14 对齐] 旧版没有 sendStallMonitor。
+    if (!LEGACY_V41514) this.sendStall.start();
     this.id = "";
     ws.on("message", (data, isBinary) => void this.onFrame(Buffer.from(data as Buffer), isBinary));
     ws.on("error", () => ws.terminate());
@@ -5000,6 +5007,12 @@ export class SendspinConnection {
    *  追平后立即回 1.5x。目标水位取 `prefillWantedMsCache`(与泵的预填充同源)。 */
   private refillSendBudget(): void {
     const now = Date.now();
+    // [v4.15.14 对齐] 旧版没有出口限速/追赶：额度视为无限，写了就发。
+    if (LEGACY_V41514) {
+      this.sendBudgetUs = Number.MAX_SAFE_INTEGER;
+      this.sendBudgetAtMs = now;
+      return;
+    }
     const dtMs = now - this.sendBudgetAtMs;
     if (dtMs <= 0) return;
     this.sendBudgetAtMs = now;
@@ -5030,7 +5043,8 @@ export class SendspinConnection {
     }
     // [2026-12-05 P0] 时长闸（对齐 MA `BufferTracker.time_until_end_time_capacity`）：
     // 字节闸挡不住「码率偏低但时间已经排得很深」的情况，这里再按实收前沿限 30s。
-    if (this.maxBufferDurationUs > 0) {
+    // [v4.15.14 对齐] 旧版没有运行时时长闸（只有配置层 30s 上限）。
+    if (!LEGACY_V41514 && this.maxBufferDurationUs > 0) {
       const horizonUs = endUs > this.issuedFrontUs ? endUs : this.issuedFrontUs;
       if (horizonUs - nowUs() > BigInt(this.maxBufferDurationUs)) {
         this.lastGateBlockReason = "duration";
@@ -5049,13 +5063,16 @@ export class SendspinConnection {
       // 切歌/建连后从 6s 起步、2s/秒平缓爬升到 30s:只削掉切歌瞬间的突发，
       // 约 12s 回到 30s 档；仍比旧的 4s+1.5x 快一倍多，避免前段被一次抖动抽干。
       const startMs = this.feedRampStartMs;
-      const rampUs = Number.isFinite(startMs) && startMs > 0
-        ? Math.min(
-            DIRECT_FEED_CAP_TARGET_US,
-            DIRECT_FEED_CAP_BASE_US +
-              Math.floor((Math.max(0, Date.now() - startMs) * DIRECT_FEED_RAMP_US_PER_SEC) / 1000),
-          )
-        : DIRECT_FEED_CAP_TARGET_US;
+      // [v4.15.14 对齐] 旧版没有「切歌首波限幅」：直连档位恒为稳态 30s。
+      const rampUs = LEGACY_V41514
+        ? DIRECT_FEED_CAP_TARGET_US
+        : Number.isFinite(startMs) && startMs > 0
+          ? Math.min(
+              DIRECT_FEED_CAP_TARGET_US,
+              DIRECT_FEED_CAP_BASE_US +
+                Math.floor((Math.max(0, Date.now() - startMs) * DIRECT_FEED_RAMP_US_PER_SEC) / 1000),
+            )
+          : DIRECT_FEED_CAP_TARGET_US;
       const directCapUs = nowUs() + BigInt(rampUs);
       const limitUs = b > directCapUs ? b : directCapUs;
       if (endUs > limitUs) {
@@ -5168,6 +5185,8 @@ export class SendspinConnection {
    *  清掉设备侧残留状态。60s 冷却用于防止链路抖动时反复断连。
    */
   private checkQueueOverflowReconnect(now: number): void {
+    // [v4.15.14 对齐] 旧版没有「无出队 ⇒ 主动断开重连」。
+    if (LEGACY_V41514) return;
     if (this.overflowReconnectArmed) return;
     if (this.audioQueue.length === 0) return;
     // 建连/起播预填充宽限：此时设备可能在等第一波数据，不做断连判定。
@@ -5289,7 +5308,8 @@ export class SendspinConnection {
     // 缓冲被清空 = 一次新的起播/切歌:首波限幅从 6s 重新爬升(见 canAccept)。
     this.feedRampStartMs = Date.now();
     // 出口节流令牌一并复位:新时间线从 0.5s 突发额度起步。
-    this.sendBudgetUs = EGRESS_BURST_US;
+    // [v4.15.14 对齐] 旧版无限速 → 直接给满额度,避免复位瞬间卡 0.5s。
+    this.sendBudgetUs = LEGACY_V41514 ? Number.MAX_SAFE_INTEGER : EGRESS_BURST_US;
     this.sendBudgetAtMs = Date.now();
     this.egressCatchUp = false;
     // [2026-12-05 P0] 新时间线从「刚有进度」起算,避免把上一代的空档算进拥塞判定。

@@ -1,3 +1,5 @@
+import { LEGACY_V41514 } from "./legacyMode.js";
+
 export const PROTOCOL_VERSION = 1;
 export const WS_PATH = "/sendspin";
 export const WS_PORT = 38927;
@@ -153,10 +155,11 @@ export const BRIDGE_CONTINUITY_STALE_US =
 /** S2 自然换歌保留桥队列(与 airplay/bridgeSession.ts 同一 env、**同一缺省 OFF**)。
  *  2026-12-02 起缺省恒清:接续路径不发 BOUNDARY,收到的 track 边界必是真实切割,
  *  保留发送侧队列只会把旧代次帧继续送往已重锚的桥。显式 =1/true/on 才保留(回退口)。 */
-export const BRIDGE_TRACK_KEEP_QUEUE_ENABLED =
-  process.env.MF_BRIDGE_TRACK_KEEP_QUEUE === "1" ||
-  process.env.MF_BRIDGE_TRACK_KEEP_QUEUE === "true" ||
-  process.env.MF_BRIDGE_TRACK_KEEP_QUEUE === "on";
+export const BRIDGE_TRACK_KEEP_QUEUE_ENABLED = LEGACY_V41514
+  ? true
+  : process.env.MF_BRIDGE_TRACK_KEEP_QUEUE === "1" ||
+    process.env.MF_BRIDGE_TRACK_KEEP_QUEUE === "true" ||
+    process.env.MF_BRIDGE_TRACK_KEEP_QUEUE === "on";
 
 /** 播中回填单桥总量上限(µs)。常态窗口宽仅 1s,远达不到;纯防御异常大帧。 */
 export const BRIDGE_BACKFILL_MAX_US = 6_000_000;

@@ -2,6 +2,8 @@
  *
  *  换算(时间↔样本)只在 bridgeMath.ts;重采样只在 resampler.ts。 */
 
+import { LEGACY_V41514 } from "../sendspin/legacyMode.js";
+
 /** Sendspin 组泵侧采样率(帧头 tsUs 域)。 */
 export const SENDSPIN_RATE = 48000;
 
@@ -153,7 +155,7 @@ export const BRIDGE_QUEUE_HIGH_WATER_MS = 2_000;
  *     正常供给下恒接近 0,涨到 8s 就是真卡死 —— 越早断连越早换一代重锚;
  *   - 字节口径常量 `BRIDGE_QUEUE_HARD_CAP_BYTES(1536KB)` 本来就是 8s,旧 MS 值
  *     16s 与它不一致,本次恢复同源。 */
-export const BRIDGE_QUEUE_HARD_CAP_MS = 8_000;
+export const BRIDGE_QUEUE_HARD_CAP_MS = LEGACY_V41514 ? 16_000 : 8_000;
 /** airplay 接收侧 PCM 积压上限(§4.4:同 48k 口径)。**B19:16s → 8s。**
  *
  *  与设备领先上限(8s)同值:接收端缓冲不该长期超过 MA 的 MAX_DEVICE_BUFFER_SECONDS,
@@ -162,7 +164,7 @@ export const BRIDGE_QUEUE_HARD_CAP_MS = 8_000;
  *  ⚠️ 超限动作已不是断连:bridgeServer 只 `onOverflow`(bridgeSession 裁旧保新到
  *  `BRIDGE_OVERFLOW_KEEP_MS=2s`,会话保留)。故旧注释「两侧必须同值否则单侧先断」
  *  不再成立 —— 这里只是把「最多允许设备持有 8s」这条 MA 契约落成最后一道兜底。 */
-export const BRIDGE_RECEIVE_OVERFLOW_MS = 8_000;
+export const BRIDGE_RECEIVE_OVERFLOW_MS = LEGACY_V41514 ? 16_000 : 8_000;
 /** 心跳间隔(发送端;接收端 2s 无帧判 stalled,间隔须显著小于该值)。 */
 export const BRIDGE_HEARTBEAT_INTERVAL_MS = 1_000;
 /** 接收端「疑似断帧」判定:2s 未收到任何帧(§4.2)。

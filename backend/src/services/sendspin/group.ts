@@ -5,6 +5,8 @@
 
 export type PlayerGain = { volume: number; muted: boolean };
 
+import { LEGACY_V41514 } from "./legacyMode.js";
+
 /** clamp 补偿:成员音量分别钳制到 [0,100],mute → 0。组公共播放量为 max。 */
 export function distributeGroupVolume(members: PlayerGain[]): {
   members: (PlayerGain & { effective: number })[];
@@ -44,9 +46,9 @@ function clamp(v: number, lo: number, hi: number): number {
  *   - output_delay : 0(未知链路延迟时不额外加)
  * 即缺省 send_ahead = 1000ms(对齐 MA `PlayerPersistentState.min_buffer_ms=1000`)。
  */
-export const DEFAULT_MIN_BUFFER_MS = 1000;
+export const DEFAULT_MIN_BUFFER_MS = LEGACY_V41514 ? 800 : 1000;
 /** 设备未上报 `required_lead_time_ms` 时的缺省(对齐 MA `roles/player/v1.py:81`)。 */
-export const DEFAULT_REQUIRED_LEAD_MS = 250;
+export const DEFAULT_REQUIRED_LEAD_MS = LEGACY_V41514 ? 0 : 250;
 
 export type SendAheadInput = {
   latencyFuncMs?: number;
@@ -83,11 +85,13 @@ export function computeCommonSendAhead(members: SendAheadInput[]): number {
     // MA 公式:`max(min_buffer, required_lead, MIN_LEAD_FLOOR) + output_delay`。
     // 50ms 下限见 constants.ts(MIN_LEAD_FLOOR_US):设备报小于它的值时也要留足
     // 一截,否则实时线程的调度抖动会直接吃掉整块。
-    const lead = Math.max(
-      minBuffer,
-      positiveOr(m.requiredLeadTimeMs, DEFAULT_REQUIRED_LEAD_MS),
-      MIN_LEAD_FLOOR_US / 1000,
-    );
+    const lead = LEGACY_V41514
+      ? Math.max(minBuffer, positiveOr(m.requiredLeadTimeMs, 0))
+      : Math.max(
+          minBuffer,
+          positiveOr(m.requiredLeadTimeMs, DEFAULT_REQUIRED_LEAD_MS),
+          MIN_LEAD_FLOOR_US / 1000,
+        );
     const outDelay = positiveOr(m.outputDelayMs, 0);
     const us = (lead + outDelay) * 1000;
     if (us > maxUs) maxUs = us;

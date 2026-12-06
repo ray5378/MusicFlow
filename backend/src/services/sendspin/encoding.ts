@@ -15,6 +15,7 @@
 import { createRequire } from "node:module";
 import { spawn, ChildProcessWithoutNullStreams } from "node:child_process";
 import { recordSendspinDebug } from "./debugLog.js";
+import { LEGACY_V41514 } from "./legacyMode.js";
 import { resolveFfmpeg } from "../transcode.js";
 import { bridgePcmFormat, type BridgePcmFormat } from "../airplay/rates.js";
 import { createLogger } from "../../utils/logger.js";
@@ -57,7 +58,7 @@ export const FLAC_BIT_DEPTH = 16;
  *  `SendspinGroup.flushTail`(server.ts)与 `pushLoop` 收尾块(streamEngine.ts),
  *  编码器端见 `LibFlacEncoder.flush`。
  *  ⚠️ 此值只作「首段尚未产出」时的 STREAMINFO 兜底;真实块大小以编码回调的 samples 为准。 */
-export const FLAC_BLOCK_SIZE = 1024;
+export const FLAC_BLOCK_SIZE = LEGACY_V41514 ? 0 : 1024;
 /** libFLAC 压缩级别(0..8)。**5 与 ffmpeg 默认一致**,同等压缩率下 CPU 开销最低。
  *  实时路径上比压缩率更重要的是「每帧 CPU 时间 ≪ 21.3ms」(1024 样本/48kHz 的帧长),
  *  级别 5 实测稳定达标;级别 8 无收益(码率仅低 ~1%)但 CPU 翻倍。 */

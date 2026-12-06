@@ -32,6 +32,7 @@ import {
   ANCHOR_REBASE_CLEAR_US,
   ANCHOR_REBASE_SIGNIFICANT_US,
 } from "./constants.js";
+import { LEGACY_V41514 } from "./legacyMode.js";
 import { paceBumpBus } from "./paceBumpBus.js";
 import { streamToContentSec } from "../player/playbackSpeed.js";
 // S7 消费驱动产出：上限常量复用 contentDemand 的 30s（对齐 MA
@@ -141,6 +142,8 @@ const PREFILL_CACHE_MS = 5000;
 /** 取当前预填充目标(毫秒)。**同步** —— 推流热路径不能被 DB 查询卡住;
  *  缓存过期时后台异步刷新,本轮先用上次的值。 */
 export function prefillTargetMs(): number {
+  // [v4.15.14 对齐] 旧版预填充是静态 3000ms 常量,不读插件配置/环境变量。
+  if (LEGACY_V41514) return PREFILL_BUFFER_DEFAULT_MS;
   // 环境变量显式覆盖(排障/二分用),优先于插件配置:`SENDSPIN_PREFILL_MS=800`。
   const env = process.env.SENDSPIN_PREFILL_MS;
   if (env) {
@@ -163,6 +166,8 @@ export const PREFILL_RAMP_STEP_INTERVAL_MS = 20_000;
 /** 计算爬坡后的目标水位（纯函数，便于单测）。
  *  elapsed < 起播等待 ⇒ 配置水位；之后每 20s 增加 2.5s，封顶 steadyMs。 */
 export function computeRampTargetMs(baseMs: number, steadyMs: number, elapsedMs: number): number {
+  // [v4.15.14 对齐] 旧版没有分段水位:目标恒为配置水位(静态 3000ms)。
+  if (LEGACY_V41514) return baseMs;
   const cap = Math.max(baseMs, steadyMs);
   if (elapsedMs < PREFILL_RAMP_START_AFTER_MS) return baseMs;
   const steps =
@@ -2300,7 +2305,8 @@ export class GroupPump {
         //   → server.ts::SendspinGroup.flushTail/deliverChunks(与 pushFrame 同一 per-group 记账)
         //   → 本块(cursorUs → contentTailUs → 下一曲接续锚点)。
         // 不变量:返回增量只在这里加一次;有桥时返回 0 属正常(见 flushTail 注释)。
-        if (contentEnded && endReason !== "encoder-dead" && typeof this.group.flushTail === "function") {
+        // [v4.15.14 对齐] 旧版没有 flushTail:曲末不交付编码器残块(换曲点固定落后残块时长)。
+        if (!LEGACY_V41514 && contentEnded && endReason !== "encoder-dead" && typeof this.group.flushTail === "function") {
           try {
             const tailSamples = Number(await this.group.flushTail(cursorUs)) || 0;
             if (tailSamples > 0) {
