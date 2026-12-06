@@ -511,7 +511,7 @@ getEventManager().on("device_list_changed", () => {
 // createCastSession for stream URLs).
 import { startAirPlayService, wireAirPlayPersistence, loadPersistedAirPlayDevices, isAirPlayDeviceDisabled, isAirPlayEnabled, listAirPlayDevices } from "./services/airplay/control.js";
 import { isMaBackend, loadMaConfig } from "./services/ma/config.js";
-import { startMaDeviceSync } from "./services/ma/runtime.js";
+import { isMaDeviceSyncEnabled, startMaDeviceSync, stopMaDeviceSync } from "./services/ma/runtime.js";
 import { startMaGroupSync } from "./services/ma/groups.js";
 import { advertiseSendspinServer } from "./services/sendspin/advertise.js";
 import { getAirPlayDevices, getAirPlayDevice, onAirPlayEvent, syncAirPlayDevicesFromMa } from "./services/airplay/discovery.js";
@@ -653,9 +653,7 @@ if (isMaBackend()) {
       if (!enabled) return;
       // 组同步依赖 MA 客户端就绪（建组/成员/组音量都是 MA 命令）。
       startMaGroupSync();
-      // MA 模式下 Sendspin 服务端在 MA 侧：由 MusicFlow 代发 `_sendspin-server._tcp`
-      // 指向 MA 的端口，ESPHome/客户端仍按原服务类型发现（MA 自身广告已由 shim 关闭）。
-      advertiseSendspinServer(loadMaConfig().sendspinPort, "MusicFlow (MA)");
+
     })
     .catch((e) => {
       log.error("[ma] device sync failed to start", { err: (e as Error)?.message || e });
@@ -779,6 +777,11 @@ server.listen(port, "0.0.0.0", () => {
   setRuntimePort(port); // 回环取流(loopbackBase)按实际端口打
   // Broadcast via mDNS so the HA integration can auto-discover this instance.
   startMdnsBroadcast(port);
+  // MA 模式下 Sendspin 服务端在 MA 侧：必须在主广播启动后再代发，否则会先建 Bonjour
+  // 实例导致 `_musicflow._tcp` 被跳过。ESPHome/客户端仍按原服务类型发现。
+  if (isMaDeviceSyncEnabled()) {
+    advertiseSendspinServer(loadMaConfig().sendspinPort, "MusicFlow (MA)");
+  }
   // [P1-01] DACP 服务发现(Apple Remote):与主 HTTP 同端口,TXT DbId = DACP-ID。
   publishExtraService("dacp", { name: "MusicFlow DACP", type: "dacp", port, txt: dacpTxt() });
   // [2026-12-04] 重启恢复:设备发现完成就续播,不再固定等 10s。
@@ -788,6 +791,8 @@ server.listen(port, "0.0.0.0", () => {
   // cast 失败,5s 再补投一次 —— 只补**仍未起播的组队列**,避免二次 cast。
   // Best-effort: if the device is offline, the resume silently no-ops.
   const resumeBootQueues = async (onlyNotPlaying: boolean): Promise<void> => {
+    // MA 只读/关闭模式：不得自动起播（控制命令会被拒绝，重投只会刷错误日志）。
+    if (isMaBackend() && loadMaConfig().control !== "on") return;
     const baseUrl = getEffectiveBaseUrl();
     // Register any devices already in the cache (discovery may have run
     // before this callback fires) so resumeActive can find their player.
@@ -910,6 +915,8 @@ async function gracefulShutdown(sig: string): Promise<void> {
     ]);
     qc.retainActiveQueues(activeBefore); // 关停尾声:恢复活跃标记,保住下次启动的自动续播
   } catch { /* 停传输失败也要继续退出 */ }
+  // MA 客户端放在最后关：上面的 stop 命令还需要它下发。
+  try { await stopMaDeviceSync(); } catch { /* MA 断开失败不阻塞退出 */ }
   try { server.close(); } catch { /* ignore */ }
   setTimeout(() => process.exit(0), 800).unref?.();
 }
