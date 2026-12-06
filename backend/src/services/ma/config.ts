@@ -14,6 +14,8 @@ const DEFAULTS = {
   connectTimeoutMs: 10_000,
   commandTimeoutMs: 30_000,
   reconnectMs: 2_000,
+  // MA Sendspin provider 默认端口；`ma` 模式下由 MusicFlow 代发 `_sendspin-server._tcp`。
+  sendspinPort: 8927,
 };
 
 function readEnum<T extends string>(
@@ -51,6 +53,7 @@ export function loadMaConfig(env: NodeJS.ProcessEnv = process.env): MaConfig {
     connectTimeoutMs: readPositiveInt(env.MF_MA_CONNECT_TIMEOUT_MS, DEFAULTS.connectTimeoutMs),
     commandTimeoutMs: readPositiveInt(env.MF_MA_COMMAND_TIMEOUT_MS, DEFAULTS.commandTimeoutMs),
     reconnectMs: readPositiveInt(env.MF_MA_RECONNECT_MS, DEFAULTS.reconnectMs),
+    sendspinPort: readPositiveInt(env.MF_MA_SENDSPIN_PORT, DEFAULTS.sendspinPort),
   };
 }
 

@@ -31,6 +31,7 @@ import { PlaybackState, type PlayerState, type ProtocolPlayer, type QueueItem } 
 import { normalizePlayContext, type PlayContext, type PlayBridge, type PlayMediaOptions } from "../player/playContext.js";
 import { createLogger } from "../../utils/logger.js";
 import { isMaBackend } from "../ma/config.js";
+import { getMaDeviceSync } from "../ma/runtime.js";
 import { createMaProtocolPlayer, type MaPlaybackSource } from "../ma/player.js";
 import { createAirPlaySession } from "../airplay/session.js";
 import { randomBytes } from "node:crypto";
@@ -818,6 +819,18 @@ export async function getOnlineAirplayIdsTolerant(groupId: string): Promise<stri
 
 /** 组是否有任一在线成员(dlna / airplay / sendspin 任一)。QC 结束抑制/看门狗悬挂判定用。 */
 export function hasOnlineMember(groupId: string): boolean {
+  // MA 模式：在线判定以 MA 设备快照为准（本进程没有 sendspin 客户端连接；
+  // 否则纯 Sendspin 组会被看门狗误判「全部离线」而中断挂起）。
+  if (isMaBackend()) {
+    const group = getGroupManager().get(groupId);
+    if (!group) return false;
+    const devices = getMaDeviceSync()?.currentDevices ?? [];
+    return group.memberIds.some((member) => {
+      const ref = splitMemberId(member);
+      if (!ref || (ref.kind !== "airplay" && ref.kind !== "sendspin")) return false;
+      return devices.some((d) => d.kind === ref.kind && d.deviceId === ref.id && d.available);
+    });
+  }
   if (getOnlineMemberIds(groupId).length > 0) return true;
   if (getOnlineAirplayIds(groupId).length > 0) return true;
   return getOnlineSendspinIds(groupId).length > 0;

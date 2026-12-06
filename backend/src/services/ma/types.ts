@@ -17,4 +17,6 @@ export interface MaConfig {
   readonly connectTimeoutMs: number;
   readonly commandTimeoutMs: number;
   readonly reconnectMs: number;
+  /** MA 的 Sendspin 服务端端口：MusicFlow 代发 `_sendspin-server._tcp` 时使用。 */
+  readonly sendspinPort: number;
 }

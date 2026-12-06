@@ -37,6 +37,7 @@ MA 镜像统一使用 `ghcr.io/ray5378/mf-ma:latest`（官方 MA + `ma_host.py` 
 | `MF_MA_CONNECT_TIMEOUT_MS` | int | `10000` | 连接超时 |
 | `MF_MA_COMMAND_TIMEOUT_MS` | int | `30000` | 单命令超时 |
 | `MF_MA_RECONNECT_MS` | int | `2000` | 断线重连间隔 |
+| `MF_MA_SENDSPIN_PORT` | int | `8927` | `ma` 模式下 MusicFlow 代发 `_sendspin-server._tcp` 指向的 MA Sendspin 端口 |
 
 ---
 
@@ -84,7 +85,8 @@ MA 镜像统一使用 `ghcr.io/ray5378/mf-ma:latest`（官方 MA + `ma_host.py` 
 ### 2.5 广告
 
 - MA 的 `_mass._tcp` 与 `_sendspin._tcp` 由 shim 关闭。
-- MusicFlow 发布 `_musicflow._tcp` 与 `_sendspin-server._tcp`；后者端口指向 **MA 的 8927**，TXT `path=/sendspin`。
+- MusicFlow 发布 `_musicflow._tcp` 与 `_sendspin-server._tcp`；后者端口指向 **MA 的 `MF_MA_SENDSPIN_PORT`（默认 8927）**，TXT `path=/sendspin`。
+- `ma` 模式下本进程不再启动 Sendspin server/browser、AirPlay mDNS/桥、DLNA SSDP 扫描；组看门狗的在线判定改读 MA 设备快照，回归恢复不再跑 native 逐设备 seek / sendspin 入组。
 
 ---
 
@@ -96,8 +98,8 @@ MA 镜像统一使用 `ghcr.io/ray5378/mf-ma:latest`（官方 MA + `ma_host.py` 
 | **T1** | MA 客户端（配置、WS 鉴权、命令、事件、重连） | ✅ 完成 | `tsc` 0 错；单测覆盖鉴权/命令/业务错误/超时/事件 | `[ai]` 2026-12-07 · CI run `47704868404` 全绿（PR #3）；commit `f32ddd92` |
 | **T2** | 设备发现改读 MA（三张设备表 upsert/离线/事件） | ✅ 完成 | `observe` 模式下设备列表与旧栈一致；不启动旧扫描 | `[ai]` 2026-12-07 · CI run `47707449936`（31/31 success，含 `tsc` + 9760 tests）；commit `4d6568bd`；单测 `backend/tests/ma/devices.test.ts` |
 | **T3** | 单设备播放改 MA（三个 protocolPlayer 工厂） | ✅ 完成 | AirPlay/DLNA/Sendspin 单机可播、可控、状态正确 | `[ai]` 2026-12-07 · CI run `47709320008`（32/32 success，含 `tsc` + 全量测试 + 渲染器插件化覆盖率）；commit `c1c45478`；单测 `backend/tests/ma/player.test.ts` |
-| **T4** | 群组改 MA（建组/成员/组音量/leader/对账） | ⏳ 进行中 | 纯 AirPlay、纯 Sendspin、混合组均通过 | 待回填 |
-| **T5** | 停用旧渲染器与旧广告 | ⬜ 未开始 | 旧扫描/桥/泵/编码器不再启动；Sendspin 广告指向 8927 | 待回填 |
+| **T4** | 群组改 MA（建组/成员/组音量/leader/对账） | ✅ 完成 | 纯 AirPlay、纯 Sendspin、混合组均通过 | `[ai]` 2026-12-07 · CI run `47710816039`（全绿，含 `tsc` + 全量测试）；commit `910b630f` + `9fcbe119`；单测 `backend/tests/ma/groups.test.ts` |
+| **T5** | 停用旧渲染器与旧广告 | ⏳ 进行中 | 旧扫描/桥/泵/编码器不再启动；Sendspin 广告指向 8927 | 待回填 |
 | **T6** | 启动/降级、回滚开关、验证清单 | ⬜ 未开始 | `native` 可一键回退；`ma` 启动顺序正确 | 待回填 |
 
 状态四态：`⬜ 未开始` / `⏳ 进行中` / `✅ 完成` / `❗ 阻塞`。
@@ -118,6 +120,13 @@ MA 镜像统一使用 `ghcr.io/ray5378/mf-ma:latest`（官方 MA + `ma_host.py` 
 
 ## 5. 回填记录（倒序）
 
+- **T4** 2026-12-07：`[ai]` 群组改由 MA sync_group 执行。
+  - `backend/src/services/ma/groups.ts`：MusicFlow 组 → MA 组映射（settings key `ma.group.<id>`，不改表）；建组 `players/create_group_player(provider=sync_group, members=universal ids, dynamic)`；已存在则差异 `set_members`（增删都以 MusicFlow 为准）、`config/players/save` 改名、`players/cmd/group_volume` 同步组音量；删组 `players/remove_group_player`（旧版回退 `players/remove`）；启动全量 + `group_created/updated/deleted` 事件 + 30s 兜底。
+  - leader 口径：混合组在线 Sendspin 优先、其次 AirPlay；DLNA/未知成员跳过（MA 群组不支持）。
+  - `group/protocolPlayer.ts`：`ma` 模式下 `createGroupProtocolPlayer` 返回 MA 组播放器（playerId 仍为 `group:<id>`，音量走 `group_volume`）；出流按当下 leader 现选（AirPlay token / Sendspin 整曲 membuf）；`getGroupStatus` 在 `ma` 模式下直接读 MA 组队列，避免 native 泵/桥缺失导致恒报 STOPPED。
+  - 动态导入 `ma/groups` 与 `source/*`，避免 Sendspin 子进程初始化链被 settings/DB/online 拉入（T3 同类 TDZ）。
+  - 验证：`backend/tests/ma/groups.test.ts` 覆盖 leader 选择（Sendspin 优先/离线回落）、建组 + 组音量 + 映射持久化、成员差异命令、无可识别成员报错、删组清理映射；CI run `47710816039` 全绿；commit `910b630f` + `9fcbe119`，PR #3。
+  - 偏差/限制：组静音未单独接 `group_volume_mute`（沿用 QueueController 的 `setVolume(0)` 语义），留 T6 验证；MA 侧对组的手动修改不回写 MusicFlow（按文档「只采纳新增/音量、不采纳移除」的反向对账本期不做）；纯 AirPlay/Sendspin/混合组的真实同步精度留 T6 冒烟。
 - **T3** 2026-12-07：`[ai]` 单设备播放改由 MA 执行。
   - `backend/src/services/ma/player.ts`：`createMaProtocolPlayer(kind, deviceId, source)` 实现 `ProtocolPlayer`；`playMedia` 走 `player_queues/play_media` + `builtin://track/<url>`（旧版回退 `players/play_media`）；stop/pause/resume/seek/volume 映射 `players/cmd/*`；`pollState` 用 `players/get` + `player_queues/get`（队列 elapsed 才是真实进度），读不到时标 `unavailable` 不冒充 IDLE；`observe` 拒绝控制、允许只读轮询。
   - 插件工厂（`plugin/renderers/{airplay,dlna,sendspin}.ts`）在 `ma` 模式下返回 MA 播放器，出流 URL 由插件层注入（`createAirPlaySession` / `createCastSession` / Sendspin 整曲 membuf），核心 `services/ma/**` 不 import 协议目录（守卫 B1）。

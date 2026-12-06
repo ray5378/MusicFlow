@@ -513,6 +513,7 @@ import { startAirPlayService, wireAirPlayPersistence, loadPersistedAirPlayDevice
 import { isMaBackend, loadMaConfig } from "./services/ma/config.js";
 import { startMaDeviceSync } from "./services/ma/runtime.js";
 import { startMaGroupSync } from "./services/ma/groups.js";
+import { advertiseSendspinServer } from "./services/sendspin/advertise.js";
 import { getAirPlayDevices, getAirPlayDevice, onAirPlayEvent, syncAirPlayDevicesFromMa } from "./services/airplay/discovery.js";
 import { splitGroupMembers, startBridgeRouteReconciler, getGroupStatus } from "./services/group/protocolPlayer.js";
 import { startNotifyMonitor, resolveNotifyDeviceIp } from "./services/notifications.js";
@@ -649,8 +650,12 @@ if (isMaBackend()) {
     sendspin: (list) => getPeerManager().syncSendspinFromMa(list),
   })
     .then((enabled) => {
+      if (!enabled) return;
       // 组同步依赖 MA 客户端就绪（建组/成员/组音量都是 MA 命令）。
-      if (enabled) startMaGroupSync();
+      startMaGroupSync();
+      // MA 模式下 Sendspin 服务端在 MA 侧：由 MusicFlow 代发 `_sendspin-server._tcp`
+      // 指向 MA 的端口，ESPHome/客户端仍按原服务类型发现（MA 自身广告已由 shim 关闭）。
+      advertiseSendspinServer(loadMaConfig().sendspinPort, "MusicFlow (MA)");
     })
     .catch((e) => {
       log.error("[ma] device sync failed to start", { err: (e as Error)?.message || e });
