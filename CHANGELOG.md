@@ -2,21 +2,40 @@
 
 本文件记录各版本的主要变更。版本号遵循语义化版本，仅在打 `vX.Y.Z` tag 时由 CI 构建并发布（产物：Docker 镜像）。
 
-## [Unreleased]
+## [4.18.24] - 2026-12-07
 
-### Chore CI 全量升级 GitHub Actions 大版本（修复 Node 20 运行时过期）
+### Chore CI/CD 架构升级：Node 运行时、Action 大版本与 OSV v2 扫描模型
 
-- 基础动作：`actions/checkout` v4→v7、`actions/setup-node` v4→v7、`actions/setup-python` v5→v7、`actions/upload-artifact` v4→v7。
-- 镜像链：`docker/setup-buildx-action` v3→v4、`docker/login-action` v3→v4、`docker/build-push-action` v6→v7。
-- 安全链：`github/codeql-action` v3→v4、`gitleaks/gitleaks-action` v2→v3、`google/osv-scanner-action` v1.9.2→v2.7.1。
-- `version-guard` 的 Node 运行时 20→22：GitHub 托管 runner 已移除 Node 20，继续使用会导致守卫失效。
-- `aquasecurity/trivy-action@v0.36.0`、`zaproxy/action-baseline@v0.15.0`、`zaproxy/action-full-scan@v0.13.0` 已是最新，未改动。
-- OSV 扫描迁移到 v2 参数：移除已废弃的 `--fail-on-vuln` / `--skip-git`，改为 `--config=osv-scanner.toml`。
-- 前端新增 `overrides.minimatch ^11.0.10`，消除 `@vue/language-core` dev 链的 2 个 CVE。
-- 新增 `osv-scanner.toml`：对 `glob@7`（构建期依赖，上游未修）与 `vue-i18n`（仅 12 alpha 修复）做限期忽略，`effectiveUntil=2027-03-31`。
-- 修复 sendspin 过期测试口径：FLAC 块 4096→1024、late-join 首帧延迟按 `DEFAULT_MIN_BUFFER_MS=1000ms` 断言。
-- 修复 `check-airplay-bridge.mjs` 的 v6 守卫失同步：`useLeadPreLift` 已于 2026-12-05 只保留在注释中，改为钉住现实现「锚点向首帧靠拢（≥1.5s 空洞才抬、30s 封顶）」与「组锚 floor 不含 warm 软下限」。
+> 本版只改 CI/发布链路与测试守卫，运行时容器行为不变（前端仅补丁版本升级）。
+> 下面按四层架构说明「改了什么、为什么必须改、以后怎么维护」，而不是只列版本号。
 
+#### 1. 运行时基线：Node 20 → 22，Action 全量跨大版本
+
+- 13 个 workflow 的 `node-version` 统一为 **22**；所有 JavaScript Action 从仍声明 Node 20 的旧大版本，升级到平台仍支持的版本。GitHub 托管 runner 已移除 Node 20，旧版本不是「报错」而是**直接无法执行**（workflow 秒失败，脚本根本没跑起来）。
+- 新基线：`actions/checkout@v7`、`actions/setup-node@v7`、`actions/setup-python@v7`、`actions/upload-artifact@v7`；`docker/setup-buildx-action@v4`、`docker/login-action@v4`、`docker/build-push-action@v7`；`github/codeql-action@v4`、`gitleaks/gitleaks-action@v3`、`google/osv-scanner-action@v2.7.1`。
+- `aquasecurity/trivy-action@v0.36.0`、`zaproxy/action-baseline@v0.15.0`、`zaproxy/action-full-scan@v0.13.0` 已是最新，保持不变。
+
+#### 2. 安全扫描架构：从「参数开关」改为「配置即策略」
+
+- OSV-Scanner **v1.9.2 → v2.7.1**。v2 移除了 `--fail-on-vuln` / `--skip-git`：扫描到漏洞**默认非零退出（默认即阻断）**，是否放行改由配置文件决定，不能再靠命令行开关悄悄降级。
+- 新增 `osv-scanner.toml` 作为**唯一忽略策略入口**，workflow 必须显式 `--config=osv-scanner.toml` 才会加载（v2 不再自动读同名文件）。
+- 忽略项字段由已弃用的 `ignoreUntil` 改为 `effectiveUntil`：**到期自动重新阻断**，禁止「永久静音」。
+- 当前两条限期忽略（2027-03-31 到期，均写明理由）：`glob@7`（`@discordjs/node-pre-gyp → rimraf@3` 构建期链，上游未升级、运行时不可达）、`vue-i18n 11.x`（仅 12.0.0-alpha 修复，仅加载仓库内可信语言包，待 12 正式版升级）。
+
+#### 3. 依赖治理架构：补丁升级 + 统一 override，而不是关闭扫描
+
+- `vue-i18n` `^11.4.16 → ^11.4.22`（锁定 11.4.26），清零前端**生产依赖** high 告警。
+- 新增 `overrides.minimatch ^11.0.10`（锁定 11.0.10），消除 `@vue/language-core` dev 链的 2 个 CVE。
+- 审计口径保持分层：生产依赖 `--omit=dev --audit-level=high` 是**阻断门禁**；dev 链审计 `continue-on-error` 仅记录，上游发出修复版后再并回阻断口径。
+
+#### 4. 守卫与实现解耦：测试口径跟随实现，而不是让实现迁就测试
+
+- sendspin 默认水位 **800→1000ms**、FLAC 块 **4096→1024**（2026-12-05 实现口径）：`encoding` / `lateJoinBackfill` / `prefillCapacity` / `serverCore` 单测，与 `check-speed-switch` / `check-sendspin-tail-flush` 守卫同步。
+- `check-airplay-bridge.mjs` v6 守卫失同步修正：`useLeadPreLift` 已于 2026-12-05 只保留在注释中，改为钉住现实现「锚点向首帧靠拢（≥1.5s 空洞才抬、30s 封顶）」与「组锚 floor 不含 warm 软下限」。
+
+#### 发版流水线语义（未变）
+
+- push `main`：非阻塞构建 `:latest` / `:main`；打 `v*` tag：多架构镜像（GHCR + Docker Hub 可选同步）+ GitHub Release；全量测试并行门禁，测试失败自动回滚镜像 digest 并删除该 Release。
 ## [4.17.0] - 2026-11-30
 
 ### Feat 渲染器插件化收口：生命周期钩子、设备级配置与换曲末块回归守卫（迁移计划阶段 5 完成）
