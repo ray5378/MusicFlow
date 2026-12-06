@@ -15,6 +15,7 @@
 - 前端新增 `overrides.minimatch ^11.0.10`，消除 `@vue/language-core` dev 链的 2 个 CVE。
 - 新增 `osv-scanner.toml`：对 `glob@7`（构建期依赖，上游未修）与 `vue-i18n`（仅 12 alpha 修复）做限期忽略，`effectiveUntil=2027-03-31`。
 - 修复 sendspin 过期测试口径：FLAC 块 4096→1024、late-join 首帧延迟按 `DEFAULT_MIN_BUFFER_MS=1000ms` 断言。
+- 修复 `check-airplay-bridge.mjs` 的 v6 守卫失同步：`useLeadPreLift` 已于 2026-12-05 只保留在注释中，改为钉住现实现「锚点向首帧靠拢（≥1.5s 空洞才抬、30s 封顶）」与「组锚 floor 不含 warm 软下限」。
 
 ## [4.17.0] - 2026-11-30
 

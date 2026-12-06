@@ -1139,12 +1139,17 @@ console.log("===== ㉒ 组A:自愈三级分级 + lateTotal 上行 =====");
       && server.includes("headUs > now + rebaseLandingMarginUs"),
     "重锚落点余量缺失 ⇒ shift=整数时连环死锁复发(真机 offset 累到 -31M)",
   );
+  // [2026-12-05 改判] 组锚硬下限去掉了 warm 软下限(原 useLeadPreLift=2.5s,已只留在注释里)。
+  // v6 的两条本质不变量不变,钉到现实现:
+  //   · 锚点向首帧靠拢(空洞 ≥1.5s 才抬、BRIDGE_START_WAIT_MAX_US=30s 封顶);
+  //   · 组锚 floor 只用硬下限(minSafe/keepFloor/splice),首帧早于组零点时下夹到首帧。
   check(
-    "治本 v6: 锚点向首帧靠拢(>=1.5s 空洞才抬, 30s 上限) + 组锚 floor 用抬升前值",
+    "治本 v6: 锚点向首帧靠拢(>=1.5s 空洞才抬, 30s 上限) + 组锚 floor 不含 warm 软下限",
     bs.includes("BRIDGE_START_WAIT_MAX_US")
-      && bs.includes("useLeadPreLift")
-      && bs.includes("target - useLead >= 1_500_000n"),
-    "锚点未向首帧靠拢 ⇒ 切歌先静音后丢帧(真机 droppedFrames +145272≈3.3s);或组锚 floor 污染",
+      && bs.includes("target - useLead >= 1_500_000n")
+      && bs.includes("spliceLeadUs > floorA")
+      && bs.includes("if (contentUs > 0n && contentUs < anchorUs && contentUs >= opts.nowUs + floorA)"),
+    "锚点未向首帧靠拢 ⇒ 切歌先静音后丢帧(真机 droppedFrames +145272≈3.3s);或组锚 floor 又被 warm 软下限污染",
   );
   check(
     "治本 v5: 轻重启后强制换代(epoch++), 防原地平移丢大批内容",
