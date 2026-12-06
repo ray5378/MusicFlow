@@ -1,0 +1,7 @@
+# 保证会被 Linux 直接执行/解析的文件始终以 LF 落盘。
+# 背景（2026-12-07 240 部署实测）：Windows 工作区开了 core.autocrlf=true，
+# `git archive HEAD` 会把 entrypoint.sh 导出成 CRLF，导致容器内
+# `/app/backend/entrypoint.sh` 的 `#!/bin/sh\r` 解释器找不到，
+# 容器以 `exec ...: no such file or directory` 无限重启。
+*.sh text eol=lf
+Dockerfile text eol=lf
