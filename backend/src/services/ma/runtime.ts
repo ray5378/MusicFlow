@@ -1,14 +1,14 @@
 // ==================== MA 设备同步的运行时装配 ====================
 //
-// 把 MA 客户端 / 设备同步器与三张设备表（AirPlay 内存表、DLNA 缓存、Sendspin peer）
-// 接起来。只受 `MF_TRANSPORT_BACKEND=ma` 控制；`MF_MA_CONTROL=off` 时完全不构造。
+// 只负责 MA 客户端 + 同步器的生命周期；三张设备表的具体写入函数由调用方注入
+// （启动装配层 index.ts）—— 核心服务不得直接 import 协议实现目录
+// （守卫 B1，见 docs/renderer-plugin-migration-plan.md §4.2b）。
+//
+// 只受 `MF_TRANSPORT_BACKEND=ma` 控制；`MF_MA_CONTROL=off` 时完全不构造。
 import { createLogger } from "../../utils/logger.js";
 import { MaApiClient } from "./client.js";
 import { isMaBackend, loadMaConfig } from "./config.js";
-import { MaDeviceSync } from "./devices.js";
-import { syncAirPlayDevicesFromMa } from "../airplay/discovery.js";
-import { syncDlnaDevicesFromMa } from "../dlna/control.js";
-import { getPeerManager } from "../peer.js";
+import { MaDeviceSync, type MaDeviceSinks } from "./devices.js";
 
 const log = createLogger("MA");
 
@@ -21,18 +21,19 @@ export function isMaDeviceSyncEnabled(env: NodeJS.ProcessEnv = process.env): boo
 }
 
 /** 启动 MA 设备同步。`on` 模式下首次连接失败会抛出（MA 是硬依赖）；
- *  `observe` 模式只记日志，由客户端重连 + 60s 周期同步兜底。 */
-export async function startMaDeviceSync(env: NodeJS.ProcessEnv = process.env): Promise<boolean> {
+ *  `observe` 模式只记日志，由客户端重连 + 60s 周期同步兜底。
+ *
+ *  `sinks` 由启动装配层提供（AirPlay/DLNA/Sendspin 三张表的写入函数）。 */
+export async function startMaDeviceSync(
+  sinks: MaDeviceSinks,
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<boolean> {
   if (!isMaDeviceSyncEnabled(env)) return false;
   if (sync) return true;
 
   const cfg = loadMaConfig(env);
   const api = new MaApiClient(cfg);
-  const deviceSync = new MaDeviceSync(api, cfg, {
-    airplay: (list) => syncAirPlayDevicesFromMa(list),
-    dlna: (list) => syncDlnaDevicesFromMa(list),
-    sendspin: (list) => getPeerManager().syncSendspinFromMa(list),
-  });
+  const deviceSync = new MaDeviceSync(api, cfg, sinks);
 
   try {
     await deviceSync.start();

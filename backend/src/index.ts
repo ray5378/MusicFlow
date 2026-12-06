@@ -29,7 +29,7 @@ import { registerBuiltinPlugins } from "./plugins/builtins.js";
 import { discoverExternalPlugins, startPluginIdleSweeper } from "./plugins/discovery.js";
 import { startPluginHotReload } from "./plugins/hotReload.js";
 import { seedDefaultRegistry } from "./plugins/registryCatalog.js";
-import { refreshDevices, getEffectiveBaseUrl, wireSsdpRealtime, loadPersistedDevices, setRuntimePort } from "./services/dlna/control.js";
+import { refreshDevices, getEffectiveBaseUrl, wireSsdpRealtime, loadPersistedDevices, setRuntimePort, syncDlnaDevicesFromMa } from "./services/dlna/control.js";
 import { startRandomSongsAutoRefresh } from "./services/plugin/randomSongs.js";
 import { runBatchJob } from "./batch/runner.js";
 import {
@@ -512,7 +512,7 @@ getEventManager().on("device_list_changed", () => {
 import { startAirPlayService, wireAirPlayPersistence, loadPersistedAirPlayDevices, isAirPlayDeviceDisabled, isAirPlayEnabled, listAirPlayDevices } from "./services/airplay/control.js";
 import { isMaBackend, loadMaConfig } from "./services/ma/config.js";
 import { startMaDeviceSync } from "./services/ma/runtime.js";
-import { getAirPlayDevices, getAirPlayDevice, onAirPlayEvent } from "./services/airplay/discovery.js";
+import { getAirPlayDevices, getAirPlayDevice, onAirPlayEvent, syncAirPlayDevicesFromMa } from "./services/airplay/discovery.js";
 import { splitGroupMembers, startBridgeRouteReconciler, getGroupStatus } from "./services/group/protocolPlayer.js";
 import { startNotifyMonitor, resolveNotifyDeviceIp } from "./services/notifications.js";
 import { registerNotifySources } from "./services/notifySources.js";
@@ -642,7 +642,11 @@ getPeerManager().startCleanup();
 // 把 MA 的 AirPlay / DLNA / Sendspin 设备写进同一套设备表与 peer 列表。
 // `on` 模式下 MA 是渲染硬依赖:启动失败直接退出,不假装正常(风险 #2)。
 if (isMaBackend()) {
-  void startMaDeviceSync().catch((e) => {
+  void startMaDeviceSync({
+    airplay: (list) => syncAirPlayDevicesFromMa(list),
+    dlna: (list) => syncDlnaDevicesFromMa(list),
+    sendspin: (list) => getPeerManager().syncSendspinFromMa(list),
+  }).catch((e) => {
     log.error("[ma] device sync failed to start", { err: (e as Error)?.message || e });
     if (loadMaConfig().control === "on") process.exit(1);
   });
