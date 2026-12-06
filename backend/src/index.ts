@@ -391,14 +391,18 @@ async function refreshAndRegisterDevices(): Promise<void> {
 }
 // 先恢复持久化的设备记录(离线设备也在列表,用户可手动管理),再启动发现扫描。
 loadPersistedDevices();
-setTimeout(() => {
-  refreshAndRegisterDevices();
-  setInterval(() => { refreshAndRegisterDevices(); }, DLNA_SCAN_INTERVAL_MS);
-}, 8000);
+// MA 模式下设备发现由 MA sidecar 负责(见 services/ma/runtime.ts):不能同时跑
+// SSDP 扫描 —— 两套发现会互相把对方刚落位的设备判成离线。
+if (!isMaBackend()) {
+  setTimeout(() => {
+    refreshAndRegisterDevices();
+    setInterval(() => { refreshAndRegisterDevices(); }, DLNA_SCAN_INTERVAL_MS);
+  }, 8000);
 
-// 实时 SSDP:设备一上线/下线立即更新缓存并广播 device_list_changed
-// (-> peer reconcile -> WS peer_registered/available 推送),卡片/Web 即时看到。
-wireSsdpRealtime();
+  // 实时 SSDP:设备一上线/下线立即更新缓存并广播 device_list_changed
+  // (-> peer reconcile -> WS peer_registered/available 推送),卡片/Web 即时看到。
+  wireSsdpRealtime();
+}
 
 // 定时自动洗版（默认关闭；开启后按 upgradeAutoIntervalDays / upgradeAutoTimeOfDay 触发）。
 startUpgradeScheduler();
@@ -506,6 +510,8 @@ getEventManager().on("device_list_changed", () => {
 // controller; the DLNA chain is untouched (we only read DLNA's exported
 // createCastSession for stream URLs).
 import { startAirPlayService, wireAirPlayPersistence, loadPersistedAirPlayDevices, isAirPlayDeviceDisabled, isAirPlayEnabled, listAirPlayDevices } from "./services/airplay/control.js";
+import { isMaBackend, loadMaConfig } from "./services/ma/config.js";
+import { startMaDeviceSync } from "./services/ma/runtime.js";
 import { getAirPlayDevices, getAirPlayDevice, onAirPlayEvent } from "./services/airplay/discovery.js";
 import { splitGroupMembers, startBridgeRouteReconciler, getGroupStatus } from "./services/group/protocolPlayer.js";
 import { startNotifyMonitor, resolveNotifyDeviceIp } from "./services/notifications.js";
@@ -520,7 +526,17 @@ import {
 import { scheduleBootClearProbes } from "./services/airplay/raopProbe.js";
 // AirPlay 渲染器插件默认关闭(插件管理页开关):开启才启动 mDNS 服务与设备注册,
 // 关闭时零常驻资源(无网络监听/定时器/会话/peer/player)。
-if (isAirPlayEnabled()) {
+if (isMaBackend()) {
+  // MA 模式:AirPlay 设备由 MA 发现并写入同一份设备表 —— 不启动 mDNS。
+  // 持久化/恢复仍保留(别名/禁用跨重启,回滚 native 后继续有效)。
+  wireAirPlayPersistence();
+  loadPersistedAirPlayDevices();
+  onAirPlayEvent((e) => {
+    if (e.type === "alive" && !isAirPlayDeviceDisabled(e.device.id)) {
+      getQueueController().registerAirPlayDevice(e.device.id, (e.device.alias || e.device.name).trim());
+    }
+  });
+} else if (isAirPlayEnabled()) {
   startAirPlayService();
   wireAirPlayPersistence();
   loadPersistedAirPlayDevices();
@@ -551,7 +567,9 @@ import {
   sendspinWarmPreheat,
 } from "./services/sendspin/index.js";
 import { setDrainPreheatWarmHook } from "./services/player/drainPreheat.js";
-if (isSendspinEnabled()) {
+// MA 模式下 Sendspin 由 MA 的 sendspin provider 接管,本进程不再起 server
+// (否则会和 MA 争抢同一批设备)。
+if (!isMaBackend() && isSendspinEnabled()) {
   startSendspinService().catch((e) =>
     log.error("[sendspin] start failed", { err: (e as Error)?.message || e }),
   );
@@ -619,6 +637,16 @@ startGroupWatchdog();
 // Start the unified peer manager: registers DLNA peers from discovery, runs
 // the 10-min inactivity cleanup for stale local + offline dlna peers.
 getPeerManager().startCleanup();
+
+// ==================== MA sidecar 设备同步 ====================
+// 把 MA 的 AirPlay / DLNA / Sendspin 设备写进同一套设备表与 peer 列表。
+// `on` 模式下 MA 是渲染硬依赖:启动失败直接退出,不假装正常(风险 #2)。
+if (isMaBackend()) {
+  void startMaDeviceSync().catch((e) => {
+    log.error("[ma] device sync failed to start", { err: (e as Error)?.message || e });
+    if (loadMaConfig().control === "on") process.exit(1);
+  });
+}
 
 // 接线:PlayerController 决策 → QueueController 切歌。对照 MA 上层控制器链路。
 // GENA 事件(plying→stopped)上报给 PlayerController,经双层去抖 + 状态迁移判断后,
