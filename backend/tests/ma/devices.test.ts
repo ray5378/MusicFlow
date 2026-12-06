@@ -149,6 +149,9 @@ describe("MaDeviceSync", () => {
     await sync.start();
     expect(calls.airplay).toHaveLength(1);
     expect(calls.airplay[0]![0]).toMatchObject({ deviceId: "AABBCCDDEEFF", maPlayerId: "up1" });
+    // 全量对账：首轮没有 DLNA/Sendspin 也会下发空列表（设备表据此清理残留）。
+    expect(calls.dlna).toEqual([[]]);
+    expect(calls.sendspin).toEqual([[]]);
 
     // 同样的 players/all 结果 → 不重复下发（player_updated 很频繁）。
     await sync.syncNow();
@@ -167,8 +170,8 @@ describe("MaDeviceSync", () => {
     ];
     fake.emit({ event: "player_added", object_id: "up2" });
     await new Promise((resolve) => setTimeout(resolve, 400));
-    expect(calls.dlna).toHaveLength(1);
-    expect(calls.dlna[0]![0]).toMatchObject({ deviceId: "study", maPlayerId: "up2" });
+    expect(calls.dlna).toHaveLength(2);
+    expect(calls.dlna.at(-1)![0]).toMatchObject({ deviceId: "study", maPlayerId: "up2" });
 
     // 设备全部消失 → sink 收到空列表（由各设备表负责置离线）。
     players = [];

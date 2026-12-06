@@ -253,10 +253,11 @@ export class MaDeviceSync {
     const devices = listDiscoveredDevices(result, this.cfg.allowlist);
     const signature = JSON.stringify(devices);
     if (signature === this.lastSignature) return;
-    this.lastSignature = signature;
     this.sinks.airplay(devices.filter((d) => d.kind === "airplay"));
     this.sinks.dlna(devices.filter((d) => d.kind === "dlna"));
     this.sinks.sendspin(devices.filter((d) => d.kind === "sendspin"));
+    // sink 全部成功后才记住签名：任一写表失败时下一轮还会重试，而不是被跳过。
+    this.lastSignature = signature;
   }
 
   private async safeSync(label: string): Promise<void> {
