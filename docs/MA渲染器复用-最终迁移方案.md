@@ -95,8 +95,8 @@ MA 镜像统一使用 `ghcr.io/ray5378/mf-ma:latest`（官方 MA + `ma_host.py` 
 | **T0** | 建分支 + 本迁移文档 | ✅ 完成 | 文档入库，分支 `dev-ma-renderer` | commit `f32ddd92`（PR #3） |
 | **T1** | MA 客户端（配置、WS 鉴权、命令、事件、重连） | ✅ 完成 | `tsc` 0 错；单测覆盖鉴权/命令/业务错误/超时/事件 | `[ai]` 2026-12-07 · CI run `47704868404` 全绿（PR #3）；commit `f32ddd92` |
 | **T2** | 设备发现改读 MA（三张设备表 upsert/离线/事件） | ✅ 完成 | `observe` 模式下设备列表与旧栈一致；不启动旧扫描 | `[ai]` 2026-12-07 · CI run `47707449936`（31/31 success，含 `tsc` + 9760 tests）；commit `4d6568bd`；单测 `backend/tests/ma/devices.test.ts` |
-| **T3** | 单设备播放改 MA（三个 protocolPlayer 工厂） | ⏳ 进行中 | AirPlay/DLNA/Sendspin 单机可播、可控、状态正确 | 待回填 |
-| **T4** | 群组改 MA（建组/成员/组音量/leader/对账） | ⬜ 未开始 | 纯 AirPlay、纯 Sendspin、混合组均通过 | 待回填 |
+| **T3** | 单设备播放改 MA（三个 protocolPlayer 工厂） | ✅ 完成 | AirPlay/DLNA/Sendspin 单机可播、可控、状态正确 | `[ai]` 2026-12-07 · CI run `47709320008`（32/32 success，含 `tsc` + 全量测试 + 渲染器插件化覆盖率）；commit `c1c45478`；单测 `backend/tests/ma/player.test.ts` |
+| **T4** | 群组改 MA（建组/成员/组音量/leader/对账） | ⏳ 进行中 | 纯 AirPlay、纯 Sendspin、混合组均通过 | 待回填 |
 | **T5** | 停用旧渲染器与旧广告 | ⬜ 未开始 | 旧扫描/桥/泵/编码器不再启动；Sendspin 广告指向 8927 | 待回填 |
 | **T6** | 启动/降级、回滚开关、验证清单 | ⬜ 未开始 | `native` 可一键回退；`ma` 启动顺序正确 | 待回填 |
 
@@ -118,6 +118,13 @@ MA 镜像统一使用 `ghcr.io/ray5378/mf-ma:latest`（官方 MA + `ma_host.py` 
 
 ## 5. 回填记录（倒序）
 
+- **T3** 2026-12-07：`[ai]` 单设备播放改由 MA 执行。
+  - `backend/src/services/ma/player.ts`：`createMaProtocolPlayer(kind, deviceId, source)` 实现 `ProtocolPlayer`；`playMedia` 走 `player_queues/play_media` + `builtin://track/<url>`（旧版回退 `players/play_media`）；stop/pause/resume/seek/volume 映射 `players/cmd/*`；`pollState` 用 `players/get` + `player_queues/get`（队列 elapsed 才是真实进度），读不到时标 `unavailable` 不冒充 IDLE；`observe` 拒绝控制、允许只读轮询。
+  - 插件工厂（`plugin/renderers/{airplay,dlna,sendspin}.ts`）在 `ma` 模式下返回 MA 播放器，出流 URL 由插件层注入（`createAirPlaySession` / `createCastSession` / Sendspin 整曲 membuf），核心 `services/ma/**` 不 import 协议目录（守卫 B1）。
+  - 出流标记：URL query 统一带 `musicflow_passthrough=1`；DLNA 带 `musicflow_dlna_mime`；Sendspin 带位深/采样率/声道（16/48000/2）。
+  - Sendspin 插件在 `ma` 模式改用 MA 设备台账做归属校验、`discover()`/`getDeviceHealth()` 也读 MA 台账（本进程不再有 Sendspin 客户端连接）；`source/*` 必须动态导入，否则 builtins 初始化环 TDZ（`Cannot access 'registered' before initialization`）。
+  - 验证：`backend/tests/ma/player.test.ts` 覆盖命令映射/URL 包装/seek 落位/旧版回退/observe 门禁/状态映射/unavailable；CI run `47709320008` 全绿（32/32）；commit `f88bcb50`（实现）+ `c1c45478`（循环修复），PR #3。
+  - 偏差/限制：起播落位改为 play 后 `players/cmd/seek`（不把 timeOffset 编进 MA 队列 URL，避免绝对/相对位置叠加）；倍速（`opts.speed`）暂不下发 MA（MA 无对应命令，native 行为保留）；Sendspin 为整曲缓冲出流（沿用 native 内存上限），首播等待与真实设备验证留到 T6 清单。
 - **T2** 2026-12-07：`[ai]` 设备发现改由 MA 驱动。
   - `backend/src/services/ma/devices.ts`：`players/all` → 旧栈设备 id（AirPlay `ap<MAC>`→大写 MAC、DLNA 去 `uuid:`、Sendspin 保留 `spb_`），跳过组播放器；`MaDeviceSync` 以事件去抖 + 60s 周期全量对账，结果签名不变不重复下发。
   - `backend/src/services/ma/runtime.ts`：只负责客户端/同步器生命周期，三张设备表的写入函数由启动装配层注入（满足渲染器边界守卫 B1）。
