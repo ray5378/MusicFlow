@@ -917,7 +917,7 @@ function createMaGroupPlayer(groupId: string): ProtocolPlayer {
       if (!token) throw new Error("membuf 注册失败（内存条数/容量已满）");
       return `${baseUrl.replace(/\/+$/, "")}/rest/membuf/${token}`;
     },
-    query: async () => {
+    query: async (): Promise<Record<string, string>> => {
       const { selectMaGroupLeader } = await import("../ma/groups.js");
       return selectMaGroupLeader(groupId)?.kind === "sendspin"
         ? {
