@@ -24,13 +24,14 @@ import { SendspinGroup } from "../../src/services/sendspin/server.js";
 import { setNowUsOverride } from "../../src/services/sendspin/clock.js";
 import { SAMPLE_RATE } from "../../src/services/sendspin/encoding.js";
 import { PREFILL_BUFFER_MAX_MS } from "../../src/services/sendspin/constants.js";
+import { DEFAULT_MIN_BUFFER_MS } from "../../src/services/sendspin/group.js";
 
 const MS = 1000n;
 /** 帧长:4096 单声道样本 = 85.33ms(libFLAC 默认块大小,真机同款)。 */
 const FRAME_SAMPLES = 4096;
 const FRAME_US = BigInt(Math.round((FRAME_SAMPLES * 1_000_000) / SAMPLE_RATE));
-/** 设备默认 send_ahead(未协商时 ESPHome 侧默认 800ms,见 group.ts DEFAULT_MIN_BUFFER_MS)。 */
-const SEND_AHEAD_US = 800_000n;
+/** 设备默认 send_ahead:未协商时组公共值 = DEFAULT_MIN_BUFFER_MS(1000ms,见 group.ts)。 */
+const SEND_AHEAD_US = BigInt(DEFAULT_MIN_BUFFER_MS) * 1000n;
 
 let fakeNow = 1_000_000_000n;
 beforeEach(() => {

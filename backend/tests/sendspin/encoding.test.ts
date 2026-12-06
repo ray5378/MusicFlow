@@ -74,11 +74,12 @@ describe("codec 参数与常量", () => {
     expect(encodeCodecParams("pcm")).toEqual({ format: "s16le", codecName: "pcm_s16le" });
   });
 
-  it("常量口径:48k / 立体声 / 16bit / 4096 块", () => {
+  it("常量口径:48k / 立体声 / 16bit / 1024 块", () => {
     expect(SAMPLE_RATE).toBe(48000);
     expect(CHANNELS).toBe(2);
     expect(FLAC_BIT_DEPTH).toBe(16);
-    expect(FLAC_BLOCK_SIZE).toBe(4096);
+    // 2026-12-05 方向2:单帧压到 ≈2KB,规避 ESP-IDF httpd WS 大帧 recv_frame 失败。
+    expect(FLAC_BLOCK_SIZE).toBe(1024);
   });
 
   it("ffmpeg 定位与 isFlacEncoderReady 可安全调用", () => {
