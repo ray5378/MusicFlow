@@ -50,8 +50,8 @@ jobs:
     # 365s、8 worker 295s(build 单项快但 ci 变慢,整体墙钟无收益);20 分钟是慢 runner 裕量。
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: npm
@@ -75,7 +75,7 @@ jobs:
           npx vitest run 2>&1 | tee /tmp/vitest.log
       - name: 上传失败日志(便于排查顺序相关偶发;含挂起被取消场景,取消防台同样回传)
         if: failure() || cancelled()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: vitest-log
           path: /tmp/vitest.log
@@ -98,15 +98,15 @@ jobs:
       DH_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
       - name: Set up Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@v4
 
       - name: Login to GHCR
-        uses: docker/login-action@v3
+        uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -114,7 +114,7 @@ jobs:
 
       - name: Login to Docker Hub
         if: env.DH_TOKEN != ''
-        uses: docker/login-action@v3
+        uses: docker/login-action@v4
         with:
           username: ${{ env.DH_USER }}
           password: ${{ env.DH_TOKEN }}
@@ -154,7 +154,7 @@ jobs:
           echo "resolved: version=$VERSION tags=$TAGS"
 
       - name: Build and push (amd64 only, 非阻塞)
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: .
           file: ./Dockerfile
@@ -221,10 +221,10 @@ jobs:
       DH_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
     steps:
       - name: Set up Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@v4
 
       - name: Login to GHCR
-        uses: docker/login-action@v3
+        uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -232,7 +232,7 @@ jobs:
 
       - name: Login to Docker Hub
         if: env.DH_TOKEN != ''
-        uses: docker/login-action@v3
+        uses: docker/login-action@v4
         with:
           username: ${{ env.DH_USER }}
           password: ${{ env.DH_TOKEN }}
@@ -277,7 +277,7 @@ jobs:
       packages: read
     steps:
       - name: Login to GHCR
-        uses: docker/login-action@v3
+        uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -313,6 +313,6 @@ jobs:
 
       - name: 上传 SARIF 到 Security tab
         if: always()
-        uses: github/codeql-action/upload-sarif@v3
+        uses: github/codeql-action/upload-sarif@v4
         with:
           sarif_file: trivy-image.sarif

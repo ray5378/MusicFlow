@@ -176,8 +176,8 @@ jobs:
     name: 插件化规范校验(内置插件 + 框架核心)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: npm
@@ -221,8 +221,8 @@ jobs:
     name: 前端单元测试(排序合并/回滚逻辑)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: npm
@@ -236,7 +236,7 @@ jobs:
     name: 前端插件隔离守卫(弹窗不得耦合核心功能)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       # 零依赖 node 脚本,无需 npm install;与后端 check-core.mts 互为前后端对称守卫。
       - name: 校验插件管理页仅渲染插件声明内容
         run: node backend/scripts/check-frontend-plugins.mjs
@@ -279,7 +279,7 @@ jobs:
     name: 渲染器进程隔离守卫(节拍运行时必须在子进程)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: 校验渲染器均接入通用宿主且节拍循环不在主进程
         run: node backend/scripts/check-renderer-host.mjs
 
@@ -293,7 +293,7 @@ jobs:
     name: 拖动 seek 精度守卫(最小粒度 1 秒)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: 校验拖拽 seek 目标均按整秒对齐
         run: node backend/scripts/check-seek-granularity.mjs
 
@@ -305,7 +305,7 @@ jobs:
     name: 首页性能优化链路守卫(冷启动预热/聚合接口/封面懒加载/收藏去重/首屏外呼分层)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: 校验预热器接线/TTL 过滤/单飞共享、聚合接口复用与权限、懒加载与尺寸、在途去重、首屏外呼分层
         run: node backend/scripts/check-home-perf.mjs
 
@@ -318,7 +318,7 @@ jobs:
     name: 媒体源扫描链路守卫(实时进度/定时共用/并发让渡/聚合接口)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: 校验扫描状态收口/定时共用入口/并发让渡/聚合接口/配置消毒/前端常驻轮询
         run: node backend/scripts/check-source-scan.mjs
 
@@ -333,7 +333,7 @@ jobs:
     name: DLNA 实时发现守卫(上线即刻入列)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: 校验上线即刻入列的接线(去抖放开/补扫/节奏真源/反向语义)
         run: node backend/scripts/check-dlna-realtime.mjs
 
@@ -345,7 +345,7 @@ jobs:
     name: "`/rest/*` 鉴权豁免 + AirPlay 取流守卫(豁免合法性/自校验/出流族分类)"
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: 校验豁免清单单一真源、handler 自校验 token、出流族两处分类同步
         run: node backend/scripts/check-airplay-stream-auth.mjs
 
@@ -357,7 +357,7 @@ jobs:
     name: "AirPlay ↔ DLNA 双协议互斥守卫(冻队列先于停 SOAP / 两入口不分叉 / 反向仍在)"
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: 校验单一助手、冻结先于 SOAP Stop、in-proc/fork 两入口同步、反向互斥仍在
         run: node backend/scripts/check-airplay-dlna-mutex.mjs
 
@@ -368,7 +368,7 @@ jobs:
     name: "AirPlay 解码 af 守卫(解码侧不得再归一 / 输出段仍在 / 归一仍在源头做)"
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: 校验解码侧无 loudnorm、输出段 44.1k/16bit/stereo 仍在、出流侧归一与 DSP 仍在
         run: node backend/scripts/check-airplay-decode-af.mjs
 
@@ -380,7 +380,7 @@ jobs:
     name: "AirPlay 播放链路时序守卫(PLAYING 即时上报 / IDLE 真实落点 / 过期会话抑制)"
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: 校验 PLAYING 主动上报、IDLE 真实落点、stillCurrent 抑制、pollState 带 mediaUri
         run: node backend/scripts/check-airplay-playback-chain.mjs
       # 同属「播放链路」的通用回归(R1 倍速重投保留起点 / R2 组状态位置口径 / R3 DLNA RelTime
@@ -396,7 +396,7 @@ jobs:
     name: "AirPlay RTSP 请求行守卫(版本段不得省)"
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: 校验 sendRtsp / sendRtspNoWait 请求行均为 METHOD url RTSP/1.0
         run: node backend/scripts/check-airplay-rtsp-line.mjs
 
@@ -408,7 +408,7 @@ jobs:
     name: "AirPlay2 发现分级守卫(设备表唯一来源 / protovers 判据 / down 撤能力)"
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: 校验 _airplay 只打能力不建表、判据为 protovers ≥ 1.1、AP1 投屏入口未改
         run: node backend/scripts/check-airplay-ap2-discovery.mjs
 
@@ -422,7 +422,7 @@ jobs:
     name: "AirPlay↔Sendspin 桥接守卫(14 条:锚点/常量唯一源/虚拟组/世代号/socket 路径)"
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: 校验桥接 14 条不变量(锚点链/常量唯一源/虚拟组补偿/世代号/RECORD 四锚点)
         run: node backend/scripts/check-airplay-bridge.mjs
 
@@ -433,7 +433,7 @@ jobs:
     name: 路径引用元守卫(workflow/守卫脚本里的仓库路径必须存在)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       # 2026-11-22 事故:插新 step 时把 name 与 run 拆开,同一 step 出现两个 run 键。
       # 宽松 YAML 解析器（PyYAML）静默取后者,而 GitHub 判整个 workflow 无效 —— 所有 job
       # 一起不跑，比断言红更隐蔽。这一步先扫结构，再查路径。
@@ -453,7 +453,7 @@ jobs:
     name: "群组不变量守卫(G1–G19:成员前缀/DLNA 禁入/起播即落位/单泵/延迟补偿口径/取源预取完整性六闸)"
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: 校验群组 12 条不变量(成员命名空间/位置基准/出流单泵/延迟补偿/持久化口径)
         run: node backend/scripts/check-group-invariants.mjs
 
@@ -469,7 +469,7 @@ jobs:
     name: 音频输出格式链路守卫(采样率/位深的接线与位置)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: 校验 osf 接线与插入位置 / 源位深探测 / 表改名与老库搬迁 / flow 贯通 / 播放器页入口
         run: node backend/scripts/check-audio-output-format.mjs
 
@@ -483,7 +483,7 @@ jobs:
     name: 默认输出编码统一 FLAC 守卫(五类源后缀 + 未知 → FLAC)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: 校验 resolveChannelCodec 无按源族分支 / resolveDlnaOutput 收敛 / 默认接线未改 / 有损转码路径仍在
         run: node backend/scripts/check-audio-default-flac.mjs
 
@@ -497,7 +497,7 @@ jobs:
     name: 入库即入队守卫(网络歌曲必须过一轮下载流程)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: 校验导入层广播/启动挂载/下载总开关/分栏白名单/i18n 全部还在
         run: node backend/scripts/check-import-trigger.mjs
 
@@ -510,7 +510,7 @@ jobs:
     name: 死链清理守卫(永久失效歌曲移出曲库的可逆性与安全性)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: 校验白名单/转未匹配顺序/web 边界/快照回填/源故障保护/单轮上限/配置同步
         run: node backend/scripts/check-dead-song-purge.mjs
 
@@ -522,7 +522,7 @@ jobs:
     name: 下载取消/停止 + 标签写入修复守卫(静默失效契约)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: 校验下载任务双控制器/取消/完全停止/终态守卫/续批链/前端二次确认
         run: node backend/scripts/check-fetch-download.mjs
       - name: 校验碟号纪律/保留内嵌封面/简繁统一/终态不可得/待修口径/QQ 端点与限流/时长单位
@@ -532,7 +532,7 @@ jobs:
     name: 歌词归属 + 显示进度守卫(静默退化契约)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: 校验歌词归属四道口 / WebDAV sidecar 对齐 / 分支 A 身份闸门
         run: node backend/scripts/check-lyrics-ownership.mjs
       - name: 校验显示口径 / 物理上界 / lead 粘曲 / 出声事件 / 推送节奏 / hold 生命周期
@@ -547,8 +547,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: npm
@@ -565,7 +565,7 @@ jobs:
           npx vitest run --config vitest.coverage.config.ts 2>&1 | tee /tmp/fetch-coverage.log
       - name: 上传失败日志
         if: failure() || cancelled()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: fetch-coverage-log
           path: /tmp/fetch-coverage.log
@@ -583,8 +583,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: npm
@@ -601,7 +601,7 @@ jobs:
           npx vitest run --config vitest.coverage.renderer.config.ts 2>&1 | tee /tmp/renderer-coverage.log
       - name: 上传失败日志
         if: failure() || cancelled()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: renderer-coverage-log
           path: /tmp/renderer-coverage.log
@@ -612,7 +612,7 @@ jobs:
     name: "倍速回归守卫(S1–S38:投递闸/裁环/原子段/不换代/旋钮/幂等)"
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: 校验倍速全链路 38 条不变量(提交点/三道闸/非阻塞/跨进程布尔/档位下传)
         run: node backend/scripts/check-speed-switch.mjs
 
@@ -620,7 +620,7 @@ jobs:
     name: "日志格式 + 分级守卫(L1–L9:行首等级/裸 console 白名单/空 catch)"
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       # 零依赖 node 脚本,只读源码文本(先剥注释),不启动服务、不连设备,秒级完成。
       # 与 utils.test.ts(动态格式单测)互为表里的静态守卫。
       - name: 校验全后端日志格式与分级 9 条不变量
@@ -637,7 +637,7 @@ jobs:
     name: "Sendspin 换曲交接末块守卫(残块经组基线交付 / 不补零 / 不绕过)"
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: 校验 flushTail 复用 deliverChunks、编码器残块按真实样本交付、泵端按尾样本推进
         run: node backend/scripts/check-sendspin-tail-flush.mjs
 
@@ -648,7 +648,7 @@ jobs:
     name: "版本守卫(版本号必须是数字,拒绝 main/分支名版本)"
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: 校验版本声明与 workflow 里的版本用法
         run: node backend/scripts/check-release-version.mjs
 
@@ -659,8 +659,8 @@ jobs:
     # GitHub 实测 4 worker 339s、8 worker 357s(8 反而更慢);20 分钟是慢 runner 裕量。
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: npm
@@ -689,7 +689,7 @@ jobs:
           npx vitest run 2>&1 | tee /tmp/vitest.log
       - name: 上传失败日志(便于排查顺序相关偶发;含挂起被取消场景,取消防台同样回传)
         if: failure() || cancelled()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: vitest-log
           path: /tmp/vitest.log
@@ -705,7 +705,7 @@ jobs:
     name: "搜索相关度排序守卫(完全命中优先 / 歌曲·专辑·歌手·歌单)"
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: 校验完全命中 > 前缀 > 包含的排序接线与显式排序优先级
         run: node backend/scripts/check-search-ranking.mjs
       - name: 校验守卫能被反例触发(自测夹具)

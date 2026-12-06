@@ -56,10 +56,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       # aiosendspin 9.x 要求 Python >=3.12
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
 
@@ -136,7 +136,7 @@ jobs:
 
       - name: Upload alignment evidence
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: switch-alignment-${{ github.run_number }}
           path: |
@@ -152,7 +152,7 @@ jobs:
 
       - name: Upload failure logs
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: switch-alignment-logs-${{ github.run_number }}
           path: ${{ runner.temp }}/mf-ci-switch-align/logs/

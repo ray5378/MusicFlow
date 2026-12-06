@@ -86,10 +86,10 @@ jobs:
       matrix:
         topo: [mixed, ss-only]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       # aiosendspin 9.x 要求 Python >=3.12
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
 
@@ -180,7 +180,7 @@ jobs:
 
       - name: Upload longrun evidence
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: baseline-longrun-${{ matrix.topo }}-${{ github.run_number }}
           path: /tmp/baseline-longrun-${{ matrix.topo }}-${{ github.run_number }}.tar.gz
@@ -189,7 +189,7 @@ jobs:
 
       - name: Upload failure logs
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: baseline-longrun-logs-${{ matrix.topo }}-${{ github.run_number }}
           path: ${{ runner.temp }}/mf-ci-long-${{ matrix.topo }}/logs/

@@ -4,6 +4,14 @@
 
 ## [Unreleased]
 
+### Chore CI 全量升级 GitHub Actions 大版本（修复 Node 20 运行时过期）
+
+- 基础动作：`actions/checkout` v4→v7、`actions/setup-node` v4→v7、`actions/setup-python` v5→v7、`actions/upload-artifact` v4→v7。
+- 镜像链：`docker/setup-buildx-action` v3→v4、`docker/login-action` v3→v4、`docker/build-push-action` v6→v7。
+- 安全链：`github/codeql-action` v3→v4、`gitleaks/gitleaks-action` v2→v3、`google/osv-scanner-action` v1.9.2→v2.7.1。
+- `version-guard` 的 Node 运行时 20→22：GitHub 托管 runner 已移除 Node 20，继续使用会导致守卫失效。
+- `aquasecurity/trivy-action@v0.36.0`、`zaproxy/action-baseline@v0.15.0`、`zaproxy/action-full-scan@v0.13.0` 已是最新，未改动。
+
 ## [4.17.0] - 2026-11-30
 
 ### Feat 渲染器插件化收口：生命周期钩子、设备级配置与换曲末块回归守卫（迁移计划阶段 5 完成）

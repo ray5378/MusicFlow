@@ -79,10 +79,10 @@ jobs:
       matrix:
         topo: [mixed, ap-only, ap1-only, ap2-only, ss-only]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       # aiosendspin 9.x 要求 Python >=3.12（3.11 上 pip 直接 no matching distribution）。
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
 
@@ -133,7 +133,7 @@ jobs:
 
       - name: Upload simulated playback evidence
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: baseline-sim-${{ github.ref_name }}-${{ matrix.topo }}
           path: |
@@ -156,9 +156,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.11"
 
@@ -189,7 +189,7 @@ jobs:
 
       - name: Upload selftest log on failure
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: baseline-selftest-log
           path: /tmp/selftest.log
@@ -207,7 +207,7 @@ jobs:
       (github.event_name == 'workflow_dispatch' && inputs.live) ||
       (startsWith(github.ref, 'refs/tags/v') && vars.MF_LIVE_CHECK == 'true')
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Capture A-layer sample
         shell: bash
@@ -266,7 +266,7 @@ jobs:
 
       - name: Upload evidence
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: baseline-live-${{ github.ref_name }}
           path: |

@@ -21,10 +21,10 @@ jobs:
     name: 版本号必须是数字(拒绝 main/分支名版本)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
-          node-version: 20
+          node-version: 22
       # 零依赖脚本,无需 npm install。
       - name: 运行版本守卫
         run: node backend/scripts/check-release-version.mjs

@@ -31,8 +31,8 @@ jobs:
     name: 依赖漏洞扫描 (npm audit + OSV)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
           # 仅用 lockfile 即可审计,无需 npm ci(省去安装耗时)。
@@ -56,7 +56,7 @@ jobs:
         continue-on-error: true
         run: cd frontend && npm audit --audit-level=high
       - name: OSV 全量 lockfile 扫描
-        uses: google/osv-scanner-action/osv-scanner-action@v1.9.2
+        uses: google/osv-scanner-action/osv-scanner-action@v2.7.1
         with:
           scan-args: |-
             --recursive
@@ -74,8 +74,8 @@ jobs:
     # 注意:license-checker 会把 root 包也纳入,项目已在 package.json 声明
     # private+license,excludePrivatePackages 会正确跳过,避免 root 造成 UNKNOWN 误报。
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
       - name: backend License 门禁 (硬拦 AGPL/UNKNOWN)
@@ -109,10 +109,10 @@ jobs:
     name: 密钥泄露扫描 (gitleaks)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
-      - uses: gitleaks/gitleaks-action@v2
+      - uses: gitleaks/gitleaks-action@v3
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
@@ -128,13 +128,13 @@ jobs:
       matrix:
         language: ["javascript-typescript"]
     steps:
-      - uses: actions/checkout@v4
-      - uses: github/codeql-action/init@v3
+      - uses: actions/checkout@v7
+      - uses: github/codeql-action/init@v4
         with:
           languages: ${{ matrix.language }}
           # security-and-quality:默认规则 + 高质量实验规则,覆盖面更全。
           queries: security-and-quality
-      - uses: github/codeql-action/analyze@v3
+      - uses: github/codeql-action/analyze@v4
         with:
           category: "/language:${{ matrix.language }}"
 
@@ -144,7 +144,7 @@ jobs:
     permissions:
       security-events: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Trivy 文件系统扫描 (vuln + secret + config)
         uses: aquasecurity/trivy-action@v0.36.0
         with:
@@ -158,6 +158,6 @@ jobs:
           exit-code: "0"
       - name: 上传 SARIF 到 Security tab
         if: always()
-        uses: github/codeql-action/upload-sarif@v3
+        uses: github/codeql-action/upload-sarif@v4
         with:
           sarif_file: trivy-results.sarif
