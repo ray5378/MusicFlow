@@ -1,0 +1,12 @@
+# OSV-Scanner v2 配置（--config=osv-scanner.toml 显式加载）
+# 仅忽略"无稳定修复"或"构建期不可达"的已知告警，到期后必须复核。
+
+[[IgnoredVulns]]
+id = "GHSA-c6wh-w8c3-cv3g"
+effectiveUntil = 2027-03-31
+reason = "glob@7 仅由 @discordjs/node-pre-gyp -> rimraf@3 在构建期引入；上游尚未升级，运行时不可达"
+
+[[IgnoredVulns]]
+id = "GHSA-mp7h-j8pr-w35w"
+effectiveUntil = 2027-03-31
+reason = "vue-i18n 11.x 无稳定修复（仅 12.0.0-alpha）；仅加载仓库内可信语言包，不接收外部输入，待 12 正式版升级"

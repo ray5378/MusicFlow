@@ -60,8 +60,7 @@ jobs:
         with:
           scan-args: |-
             --recursive
-            --fail-on-vuln
-            --skip-git
+            --config=osv-scanner.toml
             .
 
   license-scan:

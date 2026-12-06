@@ -11,6 +11,10 @@
 - 安全链：`github/codeql-action` v3→v4、`gitleaks/gitleaks-action` v2→v3、`google/osv-scanner-action` v1.9.2→v2.7.1。
 - `version-guard` 的 Node 运行时 20→22：GitHub 托管 runner 已移除 Node 20，继续使用会导致守卫失效。
 - `aquasecurity/trivy-action@v0.36.0`、`zaproxy/action-baseline@v0.15.0`、`zaproxy/action-full-scan@v0.13.0` 已是最新，未改动。
+- OSV 扫描迁移到 v2 参数：移除已废弃的 `--fail-on-vuln` / `--skip-git`，改为 `--config=osv-scanner.toml`。
+- 前端新增 `overrides.minimatch ^11.0.10`，消除 `@vue/language-core` dev 链的 2 个 CVE。
+- 新增 `osv-scanner.toml`：对 `glob@7`（构建期依赖，上游未修）与 `vue-i18n`（仅 12 alpha 修复）做限期忽略，`effectiveUntil=2027-03-31`。
+- 修复 sendspin 过期测试口径：FLAC 块 4096→1024、late-join 首帧延迟按 `DEFAULT_MIN_BUFFER_MS=1000ms` 断言。
 
 ## [4.17.0] - 2026-11-30
 
