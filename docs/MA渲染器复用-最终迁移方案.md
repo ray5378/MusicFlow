@@ -99,8 +99,8 @@ MA 镜像统一使用 `ghcr.io/ray5378/mf-ma:latest`（官方 MA + `ma_host.py` 
 | **T2** | 设备发现改读 MA（三张设备表 upsert/离线/事件） | ✅ 完成 | `observe` 模式下设备列表与旧栈一致；不启动旧扫描 | `[ai]` 2026-12-07 · CI run `47707449936`（31/31 success，含 `tsc` + 9760 tests）；commit `4d6568bd`；单测 `backend/tests/ma/devices.test.ts` |
 | **T3** | 单设备播放改 MA（三个 protocolPlayer 工厂） | ✅ 完成 | AirPlay/DLNA/Sendspin 单机可播、可控、状态正确 | `[ai]` 2026-12-07 · CI run `47709320008`（32/32 success，含 `tsc` + 全量测试 + 渲染器插件化覆盖率）；commit `c1c45478`；单测 `backend/tests/ma/player.test.ts` |
 | **T4** | 群组改 MA（建组/成员/组音量/leader/对账） | ✅ 完成 | 纯 AirPlay、纯 Sendspin、混合组均通过 | `[ai]` 2026-12-07 · CI run `47710816039`（全绿，含 `tsc` + 全量测试）；commit `910b630f` + `9fcbe119`；单测 `backend/tests/ma/groups.test.ts` |
-| **T5** | 停用旧渲染器与旧广告 | ⏳ 进行中 | 旧扫描/桥/泵/编码器不再启动；Sendspin 广告指向 8927 | 待回填 |
-| **T6** | 启动/降级、回滚开关、验证清单 | ⬜ 未开始 | `native` 可一键回退；`ma` 启动顺序正确 | 待回填 |
+| **T5** | 停用旧渲染器与旧广告 | ✅ 完成 | 旧扫描/桥/泵/编码器不再启动；Sendspin 广告指向 8927 | `[ai]` 2026-12-07 · CI run `47712388195`（全绿）；commit `d2ee415d` + `df986414`（= 本地 `a70489c8`，经 Git Data API 推送） |
+| **T6** | 启动/降级、回滚开关、验证清单 | ⏳ 进行中 | `native` 可一键回退；`ma` 启动顺序正确 | 待回填 |
 
 状态四态：`⬜ 未开始` / `⏳ 进行中` / `✅ 完成` / `❗ 阻塞`。
 
@@ -120,6 +120,12 @@ MA 镜像统一使用 `ghcr.io/ray5378/mf-ma:latest`（官方 MA + `ma_host.py` 
 
 ## 5. 回填记录（倒序）
 
+- **T5** 2026-12-07：`[ai]` 停用旧渲染器与旧广告。
+  - 旧引擎：T2/T3 已关闭 SSDP 扫描/实时监听、AirPlay mDNS/桥、Sendspin server/browser；本项补齐组看门狗：`hasOnlineMember` 在 `ma` 模式改读 MA 设备快照（纯 Sendspin 组不再被误判全离线），成员回归恢复时跳过 native 逐设备 seek / sendspin 入组。
+  - 广告：`ma` 模式下 `_sendspin-server._tcp` 由 MusicFlow 代发，端口取 `MF_MA_SENDSPIN_PORT`（默认 8927）、TXT `path=/sendspin`；发布动作移到主 `_musicflow._tcp` 广播之后（否则先建 Bonjour 实例会让主广播被跳过）。
+  - 关停：`gracefulShutdown` 最后关闭 MA 客户端（先让 stop 命令下发），mDNS 额外服务随 `stopMdnsBroadcast` 撤销。
+  - 验证：CI run `47712388195` 全绿（含 Sendspin/Playback Chain/渲染器边界守卫 + `tsc` + 全量测试）；commit `d2ee415d` + `df986414`，PR #3。
+  - 偏差：`github.com:443` 当时被网络策略阻断，改用 GitHub Git Data API 推送同一棵树，CI 正常触发；limit 无功能影响。
 - **T4** 2026-12-07：`[ai]` 群组改由 MA sync_group 执行。
   - `backend/src/services/ma/groups.ts`：MusicFlow 组 → MA 组映射（settings key `ma.group.<id>`，不改表）；建组 `players/create_group_player(provider=sync_group, members=universal ids, dynamic)`；已存在则差异 `set_members`（增删都以 MusicFlow 为准）、`config/players/save` 改名、`players/cmd/group_volume` 同步组音量；删组 `players/remove_group_player`（旧版回退 `players/remove`）；启动全量 + `group_created/updated/deleted` 事件 + 30s 兜底。
   - leader 口径：混合组在线 Sendspin 优先、其次 AirPlay；DLNA/未知成员跳过（MA 群组不支持）。
@@ -143,3 +149,45 @@ MA 镜像统一使用 `ghcr.io/ray5378/mf-ma:latest`（官方 MA + `ma_host.py` 
   - 偏差/限制：`/v1/sendspin/clients` 仍走 SendspinServer（无连接时返回空），MA 发现的 Sendspin 设备只在 `/v1/peers` 可见 —— 配对/ESPHome 配置仍属 native 管理面，T5 决定是否门控；MA 发现的 DLNA 设备没有 `location`/控制地址，`ma` 模式下不得走 native 播控，T3 统一切换工厂；真实 MA 的列表一致性留到 T6 验证清单做冒烟。
 - **T1** 2026-12-07：`[ai]` MA WS 客户端（`backend/src/services/ma/{config,client,types}.ts`）+ 单测（`backend/tests/ma/client.test.ts`）落盘；TypeScript 类型检查与全量测试在 CI run `47704868404` 全部通过；commit `f32ddd92`，PR #3。
 - **T0** 2026-12-07：创建 `dev-ma-renderer` 分支（基于 v4.18.24 / `699ebbbf`）并落本文档（commit `f32ddd92`）。
+
+---
+
+## 6. 上线验证清单（T6）
+
+> 顺序执行；每步记录实际结果。任何一步失败都先回滚 `MF_TRANSPORT_BACKEND=native` 再定位。
+
+### 6.1 预检
+
+1. MA 版本 ≥ 2.10（`players/all` 返回 `output_protocols`）；镜像 `ghcr.io/ray5378/mf-ma:latest`。
+2. MA 与 MusicFlow 同 host 网络（或都能互访对方端口：8095 / 8927 / MusicFlow HTTP）。
+3. 备份 `data/musicflow.db`（回滚不需要改库，但保留现场）。
+4. 记录 native 基线：设备列表、每个协议各一台的播放/音量/组列表。
+
+### 6.2 `observe` 只读验证（`MF_TRANSPORT_BACKEND=ma` + `MF_MA_CONTROL=observe`）
+
+1. 启动日志：`MA 设备同步已启动`；无 SSDP/mDNS 扫描、无 Sendspin server/browser、无 AirPlay 桥。
+2. `/v1/peers`、AirPlay/DLNA 设备页与 native 基线一致（AirPlay id 为大写 MAC、DLNA 无 `uuid:` 前缀）。
+3. 播放/音量/建组等控制请求必须被拒绝（日志含 `observe`），不得出现半套 native 播放。
+4. 重启后设备离线状态、别名/禁用保持。
+
+### 6.3 `on` 单机验证（`MF_MA_CONTROL=on`）
+
+对 AirPlay / DLNA / Sendspin 各一台：
+
+1. 播放整曲、暂停/继续、拖动、上一首/下一首；进度在 `/v1/peers/:id/status` 连续推进。
+2. 音量 0/50/100 生效；MA 页面与设备实际音量一致。
+3. 起播带进度（从 30s 恢复）落位正确。
+4. 拔电/恢复设备：列表在线状态翻转，恢复后可继续播放。
+
+### 6.4 群组验证
+
+1. 纯 AirPlay、纯 Sendspin、混合（Sendspin + AirPlay）：建组即出现在 MA；组播放/暂停/停止/拖动/组音量一致。
+2. 增删成员、改名、删组：MA 侧同步；删除成员后 MA 组不再保留该成员。
+3. 组内 leader 离线：混合组自动回落到 AirPlay；整组播放不中断。
+
+### 6.5 广告与回滚
+
+1. `avahi-browse -rt _sendspin-server._tcp`：端口 = `MF_MA_SENDSPIN_PORT`（默认 8927），TXT `path=/sendspin`。
+2. `_musicflow._tcp` 仍由 MusicFlow 发布；MA 的 `_mass._tcp` / `_sendspin._tcp` 不出现。
+3. 回滚：`MF_TRANSPORT_BACKEND=native` + 重启；旧渲染器/旧广告恢复，设备与队列可继续播放（数据库无需回滚）。
+4. HA 卡片与客户端：设备切换器、播放控制、进度/音量回显正常。

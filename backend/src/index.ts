@@ -643,23 +643,24 @@ getPeerManager().startCleanup();
 // ==================== MA sidecar 设备同步 ====================
 // 把 MA 的 AirPlay / DLNA / Sendspin 设备写进同一套设备表与 peer 列表。
 // `on` 模式下 MA 是渲染硬依赖:启动失败直接退出,不假装正常(风险 #2)。
-if (isMaBackend()) {
-  void startMaDeviceSync({
-    airplay: (list) => syncAirPlayDevicesFromMa(list),
-    dlna: (list) => syncDlnaDevicesFromMa(list),
-    sendspin: (list) => getPeerManager().syncSendspinFromMa(list),
-  })
-    .then((enabled) => {
-      if (!enabled) return;
-      // 组同步依赖 MA 客户端就绪（建组/成员/组音量都是 MA 命令）。
-      startMaGroupSync();
-
+// 返回启动 promise：HTTP 监听等它完成后再开，保证 `ma` 模式下先连 MA
+// （`on` 连不上直接退出，不会带病对外提供播放控制）。
+const maStartup: Promise<unknown> = isMaBackend()
+  ? startMaDeviceSync({
+      airplay: (list) => syncAirPlayDevicesFromMa(list),
+      dlna: (list) => syncDlnaDevicesFromMa(list),
+      sendspin: (list) => getPeerManager().syncSendspinFromMa(list),
     })
-    .catch((e) => {
-      log.error("[ma] device sync failed to start", { err: (e as Error)?.message || e });
-      if (loadMaConfig().control === "on") process.exit(1);
-    });
-}
+      .then((enabled) => {
+        if (!enabled) return;
+        // 组同步依赖 MA 客户端就绪（建组/成员/组音量都是 MA 命令）。
+        startMaGroupSync();
+      })
+      .catch((e) => {
+        log.error("[ma] device sync failed to start", { err: (e as Error)?.message || e });
+        if (loadMaConfig().control === "on") process.exit(1);
+      })
+  : Promise.resolve();
 
 // 接线:PlayerController 决策 → QueueController 切歌。对照 MA 上层控制器链路。
 // GENA 事件(plying→stopped)上报给 PlayerController,经双层去抖 + 状态迁移判断后,
@@ -772,6 +773,7 @@ function receiverHostOf(deviceId: string): string | null {
   return null;
 }
 
+void maStartup.finally(() => {
 server.listen(port, "0.0.0.0", () => {
   log.info(`MusicFlow backend listening on http://0.0.0.0:${port}`);
   setRuntimePort(port); // 回环取流(loopbackBase)按实际端口打
@@ -846,6 +848,7 @@ server.listen(port, "0.0.0.0", () => {
   };
   setTimeout(() => { void resumeBootQueues(false); }, 1200);
   setTimeout(() => { void resumeBootQueues(true); }, 5000);
+});
 });
 
 // Clean shutdown: stop mDNS so the service record disappears promptly.
