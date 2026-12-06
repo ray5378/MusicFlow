@@ -92,8 +92,8 @@ MA 镜像统一使用 `ghcr.io/ray5378/mf-ma:latest`（官方 MA + `ma_host.py` 
 
 | 编号 | 任务 | 状态 | 验收标准 | 证据 |
 |---|---|---|---|---|
-| **T0** | 建分支 + 本迁移文档 | ✅ 完成 | 文档入库，分支 `dev-ma-renderer` | commit 见 §5 |
-| **T1** | MA 客户端（配置、WS 鉴权、命令、事件、重连） | ⏳ 进行中 | `tsc` 0 错；单测覆盖鉴权/命令/业务错误/超时/事件 | 待回填 |
+| **T0** | 建分支 + 本迁移文档 | ✅ 完成 | 文档入库，分支 `dev-ma-renderer` | commit `f32ddd92`（PR #3） |
+| **T1** | MA 客户端（配置、WS 鉴权、命令、事件、重连） | ✅ 完成 | `tsc` 0 错；单测覆盖鉴权/命令/业务错误/超时/事件 | `[ai]` 2026-12-07 · CI run `47704868404` 全绿（PR #3）；commit `f32ddd92` |
 | **T2** | 设备发现改读 MA（三张设备表 upsert/离线/事件） | ⬜ 未开始 | `observe` 模式下设备列表与旧栈一致；不启动旧扫描 | 待回填 |
 | **T3** | 单设备播放改 MA（三个 protocolPlayer 工厂） | ⬜ 未开始 | AirPlay/DLNA/Sendspin 单机可播、可控、状态正确 | 待回填 |
 | **T4** | 群组改 MA（建组/成员/组音量/leader/对账） | ⬜ 未开始 | 纯 AirPlay、纯 Sendspin、混合组均通过 | 待回填 |
@@ -118,5 +118,5 @@ MA 镜像统一使用 `ghcr.io/ray5378/mf-ma:latest`（官方 MA + `ma_host.py` 
 
 ## 5. 回填记录（倒序）
 
-- **T0** 2026-12-07：创建 `dev-ma-renderer` 分支（基于 v4.18.24 / `699ebbbf`）并落本文档。
-- **T1** 待回填。
+- **T1** 2026-12-07：`[ai]` MA WS 客户端（`backend/src/services/ma/{config,client,types}.ts`）+ 单测（`backend/tests/ma/client.test.ts`）落盘；TypeScript 类型检查与全量测试在 CI run `47704868404` 全部通过；commit `f32ddd92`，PR #3。
+- **T0** 2026-12-07：创建 `dev-ma-renderer` 分支（基于 v4.18.24 / `699ebbbf`）并落本文档（commit `f32ddd92`）。
