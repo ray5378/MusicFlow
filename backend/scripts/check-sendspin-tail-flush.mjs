@@ -143,8 +143,9 @@ const flacSrc = encoding + "\n" + constants;
 const flacBlockMatch = flacSrc.match(/export\s+const\s+FLAC_BLOCK_SIZE\s*=\s*([\d_]+)/);
 const flacBlockVal = flacBlockMatch ? Number(flacBlockMatch[1].replace(/_/g, "")) : NaN;
 check(
-  "FLAC_BLOCK_SIZE === 4096",
-  flacBlockVal === 4096,
+  "FLAC_BLOCK_SIZE === 1024",
+  // 2026-12-05 方向2:单帧压到 ≈2KB,规避 ESP-IDF httpd WS 大帧 recv_frame 失败。
+  flacBlockVal === 1024,
   "实际=" + (flacBlockMatch ? flacBlockMatch[1] : "未找到"),
 );
 

@@ -380,7 +380,9 @@ check(
 
 check(
   "S31 prefill 档位由 pacing 单向写给组(server 侧闸③的唯一来源)",
-  /this\.group\.prefillWantedMsCache\s*=\s*wantedMs/.test(eng),
+  // 2026-12-05 起按设备容量钳制后再下传(Math.min(wantedMs, capacityCapMs))，
+  // 仍是「pacing 单向写组」，server 侧不得反向计算或自读配置。
+  /this\.group\.prefillWantedMsCache\s*=\s*(?:wantedMs|Math\.min\(\s*wantedMs\s*,\s*capacityCapMs\s*\))/.test(eng),
   "下传断了 ⇒ 档位旋钮失效(改 5s 无效),或闸③永远读到 0 而形同虚设",
 );
 check(

@@ -173,8 +173,8 @@ describe("broadcastGroupState:逐成员下发 server/state", () => {
     expect(p.volume).toBe(100);
     expect(p.muted).toBe(false);
     expect(p.position_ms).toBe(4321);
-    // 未上报 client/state 时公共 send_ahead = 保守缺省 800ms(向后兼容旧固件)。
-    expect(p.send_ahead).toBe(800_000);
+    // 未上报 client/state 时公共 send_ahead = 保守缺省 1000ms(2026-12-05 参数对齐 MA)。
+    expect(p.send_ahead).toBe(1_000_000);
     // ⚠️ 当前口径:`timestamp` 是 nowUs() 的 **bigint**。若将来把本函数接进真实
     //    sendJson,JSON.stringify(bigint) 会抛 TypeError —— 已记入缺陷报告(本函数
     //    当前全仓无调用方)。这里只锁"该字段存在",不锁错误行为。

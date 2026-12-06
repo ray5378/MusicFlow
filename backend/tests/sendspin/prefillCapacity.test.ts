@@ -150,19 +150,19 @@ describe("pushMeter 生命周期", () => {
 // 真机根因(2026-11-03,240  miesz 组 iptables DROP Sendspin 控制端 60s):
 //   断连 44s 处两台桥**同时** `realigned -300ms (drop 13230 帧)`。
 //   链条:控制端被摘牌 → members 清空 → computeCommonSendAhead([]) 回退
-//   DEFAULT_MIN_BUFFER_MS(800ms),而曲内锚点原为 500ms ⇒ ahead 突增 300ms ⇒
+//   DEFAULT_MIN_BUFFER_MS(当时 800ms,现 1000ms),而曲内锚点原为 500ms ⇒ ahead 突增 ⇒
 //   投递戳 ts' = ts − ahead 全部提前 300ms ⇒ 对齐器一次裁 13230 帧
 //   (= 300.0ms @44.1k)。桥内压着 ~7.5s 队列,故 7.7s 后才到播放头。
 // 伴随:deviceCapacityBytes() 归零 ⇒ 容量钳制/字节闸同时失效 ⇒ 预填充目标
 //   10.6s → 30s,`contentFrontierVsNowUs` 一次性 +4.38s(诊断失真,无听感影响)。
 
 describe("4.11.5 曲内 send_ahead 冻结", () => {
-  /** 已上报 client/state 的成员桩(否则 sendAheadInputOf 走缺省 800ms)。 */
+  /** 已上报 client/state 的成员桩(否则 sendAheadInputOf 走缺省 1000ms)。 */
   function stated(clientId: string, minBufferMs: number): any {
     return { clientId, codec: "flac", bufferCapacityBytes: 1_600_000, stateReported: true, minBufferMs };
   }
 
-  it("控制端摘牌后不回落 800ms;resetPushMeter(换歌)才重锚", () => {
+  it("控制端摘牌后不回落缺省水位;resetPushMeter(换歌)才重锚", () => {
     const c = stated("c1", 500);
     const g = new SendspinGroup("g-freeze", { log() {} } as any);
     g.add(c);
@@ -170,11 +170,11 @@ describe("4.11.5 曲内 send_ahead 冻结", () => {
     // 摘牌 = 成员集合清空(真机 ESP32 控制端 60s 被 DROP 的等价形态)
     g.remove(c);
     expect(g.members.size).toBe(0);
-    // ★ 曲内冻结:不再回落 DEFAULT_MIN_BUFFER_MS(800ms) ⇒ 不会一次性裁 300ms
+    // ★ 曲内冻结:不再回落 DEFAULT_MIN_BUFFER_MS(1000ms) ⇒ 不会一次性裁环
     expect(g.commonSendAheadUs()).toBe(500_000);
-    // 换歌/重建流:按当前成员重锚(此时无成员 ⇒ 回到协议缺省 800ms)
+    // 换歌/重建流:按当前成员重锚(此时无成员 ⇒ 回到协议缺省 1000ms)
     g.resetPushMeter();
-    expect(g.commonSendAheadUs()).toBe(800_000);
+    expect(g.commonSendAheadUs()).toBe(1_000_000);
   });
 
   it("成员中途加入也不改曲内可听轴(只增不减语义由冻结保证)", () => {
