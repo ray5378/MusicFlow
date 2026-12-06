@@ -1,6 +1,6 @@
 # MusicFlow（Node 主程序）+ MA 渲染器 · 最终迁移方案
 
-> 状态：**执行中**。本文件是本次迁移的唯一任务台账；每完成一项，当场回填状态、证据与偏差，禁止事后批量补勾。
+> 状态：**代码迁移完成**（T0–T6 全绿；真机验收按 §6 清单执行）。本文件是本次迁移的唯一任务台账；每完成一项，当场回填状态、证据与偏差，禁止事后批量补勾。
 >
 > 目标：保留 Node 主程序（v4.18.24 的 API / 队列 / 数据库 / WebSocket / 客户端 / HA 卡片），
 > 只把「设备发现 + 渲染器执行」换成 Music Assistant（MA）sidecar；Python 版只复用已验证的 MA 调用契约，不迁移业务代码。
@@ -100,7 +100,7 @@ MA 镜像统一使用 `ghcr.io/ray5378/mf-ma:latest`（官方 MA + `ma_host.py` 
 | **T3** | 单设备播放改 MA（三个 protocolPlayer 工厂） | ✅ 完成 | AirPlay/DLNA/Sendspin 单机可播、可控、状态正确 | `[ai]` 2026-12-07 · CI run `47709320008`（32/32 success，含 `tsc` + 全量测试 + 渲染器插件化覆盖率）；commit `c1c45478`；单测 `backend/tests/ma/player.test.ts` |
 | **T4** | 群组改 MA（建组/成员/组音量/leader/对账） | ✅ 完成 | 纯 AirPlay、纯 Sendspin、混合组均通过 | `[ai]` 2026-12-07 · CI run `47710816039`（全绿，含 `tsc` + 全量测试）；commit `910b630f` + `9fcbe119`；单测 `backend/tests/ma/groups.test.ts` |
 | **T5** | 停用旧渲染器与旧广告 | ✅ 完成 | 旧扫描/桥/泵/编码器不再启动；Sendspin 广告指向 8927 | `[ai]` 2026-12-07 · CI run `47712388195`（全绿）；commit `d2ee415d` + `df986414`（= 本地 `a70489c8`，经 Git Data API 推送） |
-| **T6** | 启动/降级、回滚开关、验证清单 | ⏳ 进行中 | `native` 可一键回退；`ma` 启动顺序正确 | 待回填 |
+| **T6** | 启动/降级、回滚开关、验证清单 | ✅ 完成 | `native` 可一键回退；`ma` 启动顺序正确 | `[ai]` 2026-12-07 · CI run `47713254097`（全绿，含 `tsc` + 全量测试）；commit `9265a779`；验证清单见 §6 |
 
 状态四态：`⬜ 未开始` / `⏳ 进行中` / `✅ 完成` / `❗ 阻塞`。
 
@@ -120,6 +120,14 @@ MA 镜像统一使用 `ghcr.io/ray5378/mf-ma:latest`（官方 MA + `ma_host.py` 
 
 ## 5. 回填记录（倒序）
 
+- **T6** 2026-12-07：`[ai]` 启动/降级/回滚收口。
+  - 启动顺序：`ma` 模式下 HTTP 监听等待 MA 设备同步首轮完成后再开；`MF_MA_CONTROL=on` 连不上 MA 直接退出（不对外提供半套控制），`observe` 只读降级继续跑。
+  - 只读保护：`observe/off` 下启动自动续播直接跳过（控制命令会被拒绝，避免刷错误）。
+  - 关停：`gracefulShutdown` 最后关闭 MA 客户端；mDNS 额外服务随主广播撤销。
+  - 回滚：切回 `MF_TRANSPORT_BACKEND=native` + 重启即可恢复旧渲染器与旧广告，数据库无需回滚（全部是加法）。
+  - 验证清单：新增 §6（预检 / observe 对账 / 三协议单机 / 三种群组 / 广告 / 回滚 / HA 卡片冒烟）。
+  - 证据：CI run `47713254097` 全绿；commit `9265a779`，PR #3。
+  - 说明：本轮所有验收均为自动化 + 单元测试；真机（MA sidecar + 实际设备）按 §6 清单逐项打勾后即可合入 main。
 - **T5** 2026-12-07：`[ai]` 停用旧渲染器与旧广告。
   - 旧引擎：T2/T3 已关闭 SSDP 扫描/实时监听、AirPlay mDNS/桥、Sendspin server/browser；本项补齐组看门狗：`hasOnlineMember` 在 `ma` 模式改读 MA 设备快照（纯 Sendspin 组不再被误判全离线），成员回归恢复时跳过 native 逐设备 seek / sendspin 入组。
   - 广告：`ma` 模式下 `_sendspin-server._tcp` 由 MusicFlow 代发，端口取 `MF_MA_SENDSPIN_PORT`（默认 8927）、TXT `path=/sendspin`；发布动作移到主 `_musicflow._tcp` 广播之后（否则先建 Bonjour 实例会让主广播被跳过）。
