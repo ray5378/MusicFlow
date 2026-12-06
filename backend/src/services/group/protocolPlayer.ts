@@ -30,6 +30,9 @@ import { sendspinGroupName } from "../sendspin/playerCore.js";
 import { PlaybackState, type PlayerState, type ProtocolPlayer, type QueueItem } from "../player/types.js";
 import { normalizePlayContext, type PlayContext, type PlayBridge, type PlayMediaOptions } from "../player/playContext.js";
 import { createLogger } from "../../utils/logger.js";
+import { isMaBackend } from "../ma/config.js";
+import { createMaProtocolPlayer, type MaPlaybackSource } from "../ma/player.js";
+import { createAirPlaySession } from "../airplay/session.js";
 import { randomBytes } from "node:crypto";
 import { toDecisecond } from "../../utils/progressPrecision.js";
 
@@ -881,7 +884,60 @@ export function isGroupBridgeSessionAttached(groupId: string, deviceId: string):
   return g.memberIds.includes(`airplay:${deviceId}`);
 }
 
+/** MA 模式下的群组播放器：MusicFlow 管组定义，MA 的 sync_group 执行同步播放。
+ *
+ *  - 组/成员/音量的实际下发由 `ma/groups.ts` 做差异同步（这里每次操作现确保一次）；
+ *  - 出流按 leader kind 现选（混合组 Sendspin 优先，见文档 §2.3）；
+ *  - `selectMaGroupLeader` / source 模块用动态导入：避免 sendspin 子进程初始化链
+ *    被 settings/DB/online 模块拉进来（TDZ，见 2026-12-07 T3 事故）。
+ */
+function createMaGroupPlayer(groupId: string): ProtocolPlayer {
+  const ensureTarget = async (): Promise<string> => {
+    const { ensureMaGroupPlayer } = await import("../ma/groups.js");
+    return ensureMaGroupPlayer(groupId);
+  };
+
+  const source: MaPlaybackSource = {
+    mint: async (item, baseUrl) => {
+      const { selectMaGroupLeader } = await import("../ma/groups.js");
+      const leader = selectMaGroupLeader(groupId);
+      if (!leader) throw new Error(`组内没有在线的 MA 成员: ${groupId}`);
+      if (leader.kind === "airplay") {
+        return createAirPlaySession(item.songId, leader.deviceId, baseUrl).streamUrl;
+      }
+      const [{ resolvePlayableRow, fetchRowBytes }, { registerMemStream }] = await Promise.all([
+        import("../source/resolveAudio.js"),
+        import("../source/bufferedFetch.js"),
+      ]);
+      const resolved = await resolvePlayableRow(item.songId);
+      if (!resolved.row) throw new Error(`无可用音源: ${item.songId} (${resolved.reason})`);
+      const bytes = await fetchRowBytes(resolved.row);
+      if (!bytes || bytes.length === 0) throw new Error(`读取音源失败: ${item.songId}`);
+      const token = registerMemStream(bytes, item.mime || "audio/flac", { songId: item.songId });
+      if (!token) throw new Error("membuf 注册失败（内存条数/容量已满）");
+      return `${baseUrl.replace(/\/+$/, "")}/rest/membuf/${token}`;
+    },
+    query: async () => {
+      const { selectMaGroupLeader } = await import("../ma/groups.js");
+      return selectMaGroupLeader(groupId)?.kind === "sendspin"
+        ? {
+            musicflow_sendspin_bit_depth: "16",
+            musicflow_sendspin_sample_rate: "48000",
+            musicflow_sendspin_channels: "2",
+          }
+        : {};
+    },
+  };
+
+  return createMaProtocolPlayer("sendspin", "", source, {
+    playerId: `group:${groupId}`,
+    resolveTarget: ensureTarget,
+    groupVolume: true,
+  });
+}
+
 export function createGroupProtocolPlayer(groupId: string): ProtocolPlayer {
+  if (isMaBackend()) return createMaGroupPlayer(groupId);
   const playerId = `group:${groupId}`;
 
   async function fanOut(
@@ -1531,6 +1587,27 @@ export async function getGroupStatus(groupId: string): Promise<{
   // 消费端据此显示"正在缓冲",而不是"已停止"(进而停止校准或触发重播)。
   if (isGroupSourcePending(groupId)) {
     return { state: "BUFFERING", position: 0, duration: 0, volume: persistedVolume, muted: false, updatedAt: Date.now() };
+  }
+  // MA 模式：组状态直接读 MA 组队列（native 的 sendspin 泵/桥在 MA 模式下不存在）。
+  if (isMaBackend()) {
+    const st = await createMaGroupPlayer(groupId).pollState();
+    const state = st.unavailable
+      ? "STOPPED"
+      : st.playbackState === PlaybackState.PLAYING
+        ? "PLAYING"
+        : st.playbackState === PlaybackState.PAUSED
+          ? "PAUSED"
+          : st.playbackState === PlaybackState.BUFFERING
+            ? "BUFFERING"
+            : "STOPPED";
+    return {
+      state,
+      position: Math.max(0, st.position || 0),
+      duration: Math.floor(st.duration || 0),
+      volume: persistedVolume,
+      muted: false,
+      updatedAt: st.updatedAt,
+    };
   }
   const leader = getGroupLeader(groupId);
   if (!leader) {

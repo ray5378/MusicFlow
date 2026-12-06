@@ -30,8 +30,19 @@ const log = createLogger("MA-Player");
 export interface MaPlaybackSource {
   /** baseUrl 是 MusicFlow 对外地址；返回 MA 可直接拉取的 URL。 */
   mint(item: QueueItem, baseUrl: string): Promise<string> | string;
-  /** 透传给 MA shim 的额外 query（DLNA DIDL MIME / Sendspin 格式声明）。 */
-  query?(item: QueueItem): Record<string, string>;
+  /** 透传给 MA shim 的额外 query（DLNA DIDL MIME / Sendspin 格式声明）。
+   *  允许异步：群组要根据当下的 leader kind 才决定带哪组标记。 */
+  query?(item: QueueItem): Record<string, string> | Promise<Record<string, string>>;
+}
+
+/** 群组播放器复用单机实现时的覆盖项。 */
+export interface MaPlayerOptions {
+  /** 对外 playerId（默认 `${kind}:${deviceId}`；组用 `group:<id>`）。 */
+  playerId?: string;
+  /** 每次操作现解析 MA player/queue id（组用：确保 MA 组存在并返回组 id）。 */
+  resolveTarget?: () => Promise<string>;
+  /** 组音量必须走 `group_volume`（MA 2.10 组播放器 volume_set 是 no-op）。 */
+  groupVolume?: boolean;
 }
 
 type Rec = Record<string, unknown>;
@@ -112,8 +123,10 @@ export function createMaProtocolPlayer(
   kind: MaDeviceKind,
   deviceId: string,
   source: MaPlaybackSource,
+  options: MaPlayerOptions = {},
 ): ProtocolPlayer {
-  const playerId = `${kind}:${deviceId}`;
+  const playerId = options.playerId ?? `${kind}:${deviceId}`;
+  const targetOf = options.resolveTarget ?? (() => resolvePlayerId(kind, deviceId));
 
   return {
     playerId,
@@ -127,10 +140,11 @@ export function createMaProtocolPlayer(
     ) {
       const { baseUrl, startMs } = normalizePlayContext(baseUrlArg, startMsArg, bridgeArg, optsArg);
       const client = assertControl();
-      const target = await resolvePlayerId(kind, deviceId);
+      const target = await targetOf();
 
       const minted = await source.mint(item, baseUrl);
-      const uri = decorateUri(minted, source.query?.(item) ?? {});
+      const extra = (await source.query?.(item)) ?? {};
+      const uri = decorateUri(minted, extra);
 
       // MA 2.10 实测：队列播放走 `player_queues/play_media`，且裸 URL 会被当成
       // sound_effect（几毫秒就结束），必须包成 `builtin://track/<url>`。
@@ -151,7 +165,7 @@ export function createMaProtocolPlayer(
             artist: item.artist,
             album: item.album,
             duration: item.duration,
-            custom_data: { musicflow_passthrough: true, ...(source.query?.(item) ?? {}) },
+            custom_data: { musicflow_passthrough: true, ...extra },
           },
         });
       }
@@ -173,36 +187,40 @@ export function createMaProtocolPlayer(
 
     async stop() {
       const client = assertControl();
-      await client.command("players/cmd/stop", { player_id: await resolvePlayerId(kind, deviceId) });
+      await client.command("players/cmd/stop", { player_id: await targetOf() });
     },
 
     async pause() {
       const client = assertControl();
-      await client.command("players/cmd/pause", { player_id: await resolvePlayerId(kind, deviceId) });
+      await client.command("players/cmd/pause", { player_id: await targetOf() });
     },
 
     async resume() {
       const client = assertControl();
-      await client.command("players/cmd/play", { player_id: await resolvePlayerId(kind, deviceId) });
+      await client.command("players/cmd/play", { player_id: await targetOf() });
     },
 
     async seek(seconds: number) {
       const client = assertControl();
       await client.command("players/cmd/seek", {
-        player_id: await resolvePlayerId(kind, deviceId),
+        player_id: await targetOf(),
         position: Math.max(0, Math.round(Number(seconds) || 0)),
       });
     },
 
     async setVolume(vol: number) {
       const client = assertControl();
-      await client.command("players/cmd/volume_set", {
-        player_id: await resolvePlayerId(kind, deviceId),
-        volume_level: Math.max(0, Math.min(100, Math.round(Number(vol) || 0))),
-      });
+      await client.command(
+        options.groupVolume ? "players/cmd/group_volume" : "players/cmd/volume_set",
+        {
+          player_id: await targetOf(),
+          volume_level: Math.max(0, Math.min(100, Math.round(Number(vol) || 0))),
+        },
+      );
     },
 
     isAvailable() {
+      if (options.resolveTarget) return true; // 组的可用性由 GroupManager/成员派生
       const hit = getMaDeviceSync()?.currentDevices.find(
         (d) => d.kind === kind && d.deviceId === deviceId,
       );
@@ -221,7 +239,7 @@ export function createMaProtocolPlayer(
       try {
         const client = getMaClient();
         if (!client) return { ...base, unavailable: true };
-        const target = await resolvePlayerId(kind, deviceId);
+        const target = await targetOf();
         const player = await client.command<Rec>("players/get", { player_id: target });
         let rawState = stateText(player);
         let position = Number(player.elapsed_time ?? 0) || 0;

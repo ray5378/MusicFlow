@@ -512,6 +512,7 @@ getEventManager().on("device_list_changed", () => {
 import { startAirPlayService, wireAirPlayPersistence, loadPersistedAirPlayDevices, isAirPlayDeviceDisabled, isAirPlayEnabled, listAirPlayDevices } from "./services/airplay/control.js";
 import { isMaBackend, loadMaConfig } from "./services/ma/config.js";
 import { startMaDeviceSync } from "./services/ma/runtime.js";
+import { startMaGroupSync } from "./services/ma/groups.js";
 import { getAirPlayDevices, getAirPlayDevice, onAirPlayEvent, syncAirPlayDevicesFromMa } from "./services/airplay/discovery.js";
 import { splitGroupMembers, startBridgeRouteReconciler, getGroupStatus } from "./services/group/protocolPlayer.js";
 import { startNotifyMonitor, resolveNotifyDeviceIp } from "./services/notifications.js";
@@ -646,10 +647,15 @@ if (isMaBackend()) {
     airplay: (list) => syncAirPlayDevicesFromMa(list),
     dlna: (list) => syncDlnaDevicesFromMa(list),
     sendspin: (list) => getPeerManager().syncSendspinFromMa(list),
-  }).catch((e) => {
-    log.error("[ma] device sync failed to start", { err: (e as Error)?.message || e });
-    if (loadMaConfig().control === "on") process.exit(1);
-  });
+  })
+    .then((enabled) => {
+      // 组同步依赖 MA 客户端就绪（建组/成员/组音量都是 MA 命令）。
+      if (enabled) startMaGroupSync();
+    })
+    .catch((e) => {
+      log.error("[ma] device sync failed to start", { err: (e as Error)?.message || e });
+      if (loadMaConfig().control === "on") process.exit(1);
+    });
 }
 
 // 接线:PlayerController 决策 → QueueController 切歌。对照 MA 上层控制器链路。
