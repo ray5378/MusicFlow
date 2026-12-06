@@ -94,7 +94,7 @@ MA 镜像统一使用 `ghcr.io/ray5378/mf-ma:latest`（官方 MA + `ma_host.py` 
 |---|---|---|---|---|
 | **T0** | 建分支 + 本迁移文档 | ✅ 完成 | 文档入库，分支 `dev-ma-renderer` | commit `f32ddd92`（PR #3） |
 | **T1** | MA 客户端（配置、WS 鉴权、命令、事件、重连） | ✅ 完成 | `tsc` 0 错；单测覆盖鉴权/命令/业务错误/超时/事件 | `[ai]` 2026-12-07 · CI run `47704868404` 全绿（PR #3）；commit `f32ddd92` |
-| **T2** | 设备发现改读 MA（三张设备表 upsert/离线/事件） | ⬜ 未开始 | `observe` 模式下设备列表与旧栈一致；不启动旧扫描 | 待回填 |
+| **T2** | 设备发现改读 MA（三张设备表 upsert/离线/事件） | ✅ 完成 | `observe` 模式下设备列表与旧栈一致；不启动旧扫描 | `[ai]` 2026-12-07 · CI run `47707449936`（31/31 success，含 `tsc` + 9760 tests）；commit `4d6568bd`；单测 `backend/tests/ma/devices.test.ts` |
 | **T3** | 单设备播放改 MA（三个 protocolPlayer 工厂） | ⬜ 未开始 | AirPlay/DLNA/Sendspin 单机可播、可控、状态正确 | 待回填 |
 | **T4** | 群组改 MA（建组/成员/组音量/leader/对账） | ⬜ 未开始 | 纯 AirPlay、纯 Sendspin、混合组均通过 | 待回填 |
 | **T5** | 停用旧渲染器与旧广告 | ⬜ 未开始 | 旧扫描/桥/泵/编码器不再启动；Sendspin 广告指向 8927 | 待回填 |
@@ -118,5 +118,12 @@ MA 镜像统一使用 `ghcr.io/ray5378/mf-ma:latest`（官方 MA + `ma_host.py` 
 
 ## 5. 回填记录（倒序）
 
+- **T2** 2026-12-07：`[ai]` 设备发现改由 MA 驱动。
+  - `backend/src/services/ma/devices.ts`：`players/all` → 旧栈设备 id（AirPlay `ap<MAC>`→大写 MAC、DLNA 去 `uuid:`、Sendspin 保留 `spb_`），跳过组播放器；`MaDeviceSync` 以事件去抖 + 60s 周期全量对账，结果签名不变不重复下发。
+  - `backend/src/services/ma/runtime.ts`：只负责客户端/同步器生命周期，三张设备表的写入函数由启动装配层注入（满足渲染器边界守卫 B1）。
+  - 写入端：`airplay/discovery.ts::syncAirPlayDevicesFromMa`（在线变化发 alive/byebye、未出现置离线、复用 `airplay_devices` 的 alias/disabled）、`dlna/control.ts::syncDlnaDevicesFromMa`（缓存 + `dlna_devices`、未出现置离线并广播 `device_list_changed`）、`peer.ts::syncSendspinFromMa`（禁用设备移除 peer）。
+  - 旧扫描关闭：`index.ts` 在 `ma` 模式不启动 SSDP 扫描/SSDP 实时监听/mDNS/Sendspin server；`refreshDevices`、`startAirPlayDiscovery`、`rescanAirPlayDevices` 在 `ma` 模式下直接返回缓存/空操作。
+  - 验证：`backend/tests/ma/devices.test.ts` 覆盖 id 归一、组过滤、allowlist、旧版无 `output_protocols` 兜底、结果不变不重发、事件重新对账、observe 连接失败不抛出；CI run `47707449936` 全绿（31/31，类型检查 + 9760 tests）；commit `4d6568bd`，PR #3。
+  - 偏差/限制：`/v1/sendspin/clients` 仍走 SendspinServer（无连接时返回空），MA 发现的 Sendspin 设备只在 `/v1/peers` 可见 —— 配对/ESPHome 配置仍属 native 管理面，T5 决定是否门控；MA 发现的 DLNA 设备没有 `location`/控制地址，`ma` 模式下不得走 native 播控，T3 统一切换工厂；真实 MA 的列表一致性留到 T6 验证清单做冒烟。
 - **T1** 2026-12-07：`[ai]` MA WS 客户端（`backend/src/services/ma/{config,client,types}.ts`）+ 单测（`backend/tests/ma/client.test.ts`）落盘；TypeScript 类型检查与全量测试在 CI run `47704868404` 全部通过；commit `f32ddd92`，PR #3。
 - **T0** 2026-12-07：创建 `dev-ma-renderer` 分支（基于 v4.18.24 / `699ebbbf`）并落本文档（commit `f32ddd92`）。
