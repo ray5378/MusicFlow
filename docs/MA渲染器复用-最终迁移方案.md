@@ -1,0 +1,122 @@
+# MusicFlow（Node 主程序）+ MA 渲染器 · 最终迁移方案
+
+> 状态：**执行中**。本文件是本次迁移的唯一任务台账；每完成一项，当场回填状态、证据与偏差，禁止事后批量补勾。
+>
+> 目标：保留 Node 主程序（v4.18.24 的 API / 队列 / 数据库 / WebSocket / 客户端 / HA 卡片），
+> 只把「设备发现 + 渲染器执行」换成 Music Assistant（MA）sidecar；Python 版只复用已验证的 MA 调用契约，不迁移业务代码。
+>
+> 非目标：不重写前端、不改 HA 卡片、不改 REST/WS 契约、不改 SQLite 表结构、不把业务迁到 Python。
+
+---
+
+## 0. 职责边界（一句话版）
+
+| 能力 | 归属 |
+|---|---|
+| 媒体库、播放队列、自动下一首、播放历史、设置 | **MusicFlow（Node）** |
+| 设备台账（稳定 ID、别名、禁用、在线状态） | **MusicFlow（Node）** |
+| 对外 REST / WebSocket / HA 卡片 / 客户端 | **MusicFlow（Node）** |
+| 出流 token（`/rest/{airplay,dlna}/stream/:token`、`/rest/membuf/:token`） | **MusicFlow（Node）** |
+| 局域网设备发现（AirPlay / DLNA / Sendspin） | **MA** |
+| AirPlay / DLNA / Sendspin 的实际推流与设备控制 | **MA** |
+| 服务广告（`_musicflow._tcp`、`_sendspin-server._tcp`） | **MusicFlow**（MA 自身广告由 shim 关闭） |
+
+MA 镜像统一使用 `ghcr.io/ray5378/mf-ma:latest`（官方 MA + `ma_host.py` shim：流直通、DIDL MIME、关闭 MA 广告、Sendspin 强制 FLAC）。
+
+---
+
+## 1. 配置开关
+
+| 环境变量 | 取值 | 默认 | 说明 |
+|---|---|---|---|
+| `MF_TRANSPORT_BACKEND` | `native` / `ma` | `native` | `native` = 现有纯 Node 行为；`ma` = 走 MA |
+| `MF_MA_URL` | URL | `http://127.0.0.1:8095` | MA HTTP/WS 地址 |
+| `MF_MA_TOKEN` | string | 空 | MA 长期 token；连接后通过 `auth` 命令提交 |
+| `MF_MA_CONTROL` | `off` / `observe` / `on` | `on` | `observe` 只读对账；`on` 才允许控制设备 |
+| `MF_DEVICE_ALLOWLIST` | 逗号分隔 player id | 空=全部 | 限制可操作的 MA 播放器 |
+| `MF_MA_CONNECT_TIMEOUT_MS` | int | `10000` | 连接超时 |
+| `MF_MA_COMMAND_TIMEOUT_MS` | int | `30000` | 单命令超时 |
+| `MF_MA_RECONNECT_MS` | int | `2000` | 断线重连间隔 |
+
+---
+
+## 2. MA 调用契约（从 Python 版验证结果固化）
+
+### 2.1 传输
+
+- WebSocket：`ws://<host>:8095/ws?token=...`；连接后发送 `{"command":"auth","args":{"token":"..."}}`。
+- 命令：`{"command":"...","message_id":"<uuid>","args":{...}}`。
+- 成功：`{"message_id":"...","result":...}`；失败：`{"message_id":"...","error_code":...,"error_message":"..."}`。
+- 事件：`{"event":"player_added|player_updated|player_removed|player_config_updated","object_id":"...","data":{...}}`。
+- 事件必须在独立队列里串行处理，**不能**在读循环里 await 事件处理（否则 `players/all` 自锁）。
+
+### 2.2 播放与设备控制
+
+| 动作 | MA 命令 |
+|---|---|
+| 播放一首 | `player_queues/play_media`，`queue_id=<player>`，`media=builtin://track/<url>`；旧版回退 `players/play_media` |
+| 停止 / 暂停 / 继续 | `players/cmd/stop` / `pause` / `play` |
+| 上一首 / 下一首 | `player_queues/previous` / `next` |
+| 拖动 | `players/cmd/seek` |
+| 单机音量 / 静音 | `players/cmd/volume_set` / `volume_mute` |
+| 组音量 / 组静音 | `players/cmd/group_volume` / `group_volume_mute`（MA 2.10 对组用 `volume_set` 是 no-op） |
+| 读播放器 | `players/all`、`players/get`、`player_queues/get` |
+| 读状态 | `players/get`（状态字段映射回 `PLAYING / PAUSED_PLAYBACK / STOPPED`） |
+
+### 2.3 群组
+
+| 动作 | MA 命令 / 规则 |
+|---|---|
+| 建组 | `players/create_group_player`（`provider`、`name`、`members`、`dynamic`） |
+| 改成员 | `players/cmd/set_members`（`target_player`、`player_ids_to_add`、`player_ids_to_remove`） |
+| 删组 | `players/remove_group_player`，回退 `players/remove` |
+| 重命名 | `config/players/save`（`name` / `display_name`） |
+| 组 leader | 同协议组用同协议成员；**混合组按 Sendspin → AirPlay 顺序**挑 leader |
+| 成员延迟 | AirPlay `sync_adjust`（±500ms）；Sendspin `sendspin_static_delay`（0~5000ms） |
+| 对账 | 只采纳 MA 的新增成员与音量；**不采纳移除**（HiVi 不退组）；组类型按实际成员收敛 |
+
+### 2.4 出流与 passthrough
+
+- AirPlay：`/rest/airplay/stream/:token`；DLNA：`/rest/dlna/stream/:token`；Sendspin：`/rest/membuf/:token`。
+- `custom_data` 必带 `musicflow_passthrough=true`；DLNA 另带 `musicflow_dlna_mime`；Sendspin 带位深/采样率/声道。
+- shim 负责让 MA 的 `resolve_stream_url()` 原样返回该 URI，不改写成 `/flow/...`。
+
+### 2.5 广告
+
+- MA 的 `_mass._tcp` 与 `_sendspin._tcp` 由 shim 关闭。
+- MusicFlow 发布 `_musicflow._tcp` 与 `_sendspin-server._tcp`；后者端口指向 **MA 的 8927**，TXT `path=/sendspin`。
+
+---
+
+## 3. 任务台账（每项完成即回填）
+
+| 编号 | 任务 | 状态 | 验收标准 | 证据 |
+|---|---|---|---|---|
+| **T0** | 建分支 + 本迁移文档 | ✅ 完成 | 文档入库，分支 `dev-ma-renderer` | commit 见 §5 |
+| **T1** | MA 客户端（配置、WS 鉴权、命令、事件、重连） | ⏳ 进行中 | `tsc` 0 错；单测覆盖鉴权/命令/业务错误/超时/事件 | 待回填 |
+| **T2** | 设备发现改读 MA（三张设备表 upsert/离线/事件） | ⬜ 未开始 | `observe` 模式下设备列表与旧栈一致；不启动旧扫描 | 待回填 |
+| **T3** | 单设备播放改 MA（三个 protocolPlayer 工厂） | ⬜ 未开始 | AirPlay/DLNA/Sendspin 单机可播、可控、状态正确 | 待回填 |
+| **T4** | 群组改 MA（建组/成员/组音量/leader/对账） | ⬜ 未开始 | 纯 AirPlay、纯 Sendspin、混合组均通过 | 待回填 |
+| **T5** | 停用旧渲染器与旧广告 | ⬜ 未开始 | 旧扫描/桥/泵/编码器不再启动；Sendspin 广告指向 8927 | 待回填 |
+| **T6** | 启动/降级、回滚开关、验证清单 | ⬜ 未开始 | `native` 可一键回退；`ma` 启动顺序正确 | 待回填 |
+
+状态四态：`⬜ 未开始` / `⏳ 进行中` / `✅ 完成` / `❗ 阻塞`。
+
+---
+
+## 4. 风险与回滚
+
+1. **两套播放引擎不能同时跑**：`ma` 模式下必须停用 Node 群组泵、AirPlay bridge、Sendspin server/encoder、DLNA AVTransport/GENA；否则双份音频与时钟打架。
+2. **MA 是硬依赖**：`MF_TRANSPORT_BACKEND=ma` 且 `MF_MA_CONTROL=on` 时，MA 不可用应启动失败，不假装正常；`observe` 用于只读验证。
+3. **包一层 `builtin://track/`**：裸 URL 会被 MA 当成 sound_effect，必须包装。
+4. **群组音量**：MA 2.10 组播放器 `volume_level` 恒为 None，必须用 `group_volume`。
+5. **混合组 leader**：反选 AirPlay 会把 AirPlay 专用转码流喂给 Sendspin 成员，几秒后整组 IDLE。
+6. **回滚**：切回 `MF_TRANSPORT_BACKEND=native` 并重启容器，旧渲染器与旧广告恢复；数据库不需要回滚（新增字段/设置均为加法）。
+7. **已知限制**：MA `set_members` 在播放中移除成员可能不生效；Sendspin 音量回读可能缺失。先记录，不在本期硬修。
+
+---
+
+## 5. 回填记录（倒序）
+
+- **T0** 2026-12-07：创建 `dev-ma-renderer` 分支（基于 v4.18.24 / `699ebbbf`）并落本文档。
+- **T1** 待回填。
