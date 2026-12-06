@@ -26,8 +26,6 @@ import { isSendspinClientKnown } from "../../../services/sendspin/index.js";
 import { createSendspinProtocolPlayer } from "../../../services/sendspin/protocolPlayer.js";
 import { isMaBackend } from "../../../services/ma/config.js";
 import { createMaProtocolPlayer, isMaDeviceKnown, listMaDevices } from "../../../services/ma/player.js";
-import { fetchRowBytes, resolvePlayableRow } from "../../../services/source/resolveAudio.js";
-import { registerMemStream } from "../../../services/source/bufferedFetch.js";
 
 export const SENDSPIN_RENDERER_ID = "sendspin-renderer";
 
@@ -247,7 +245,14 @@ export const sendspinRendererPlugin: RendererPlugin = {
       if (!isMaDeviceKnown("sendspin", deviceId)) return null;
       return createMaProtocolPlayer("sendspin", deviceId, {
         // 整曲字节 → `/rest/membuf/:token`（MA shim 按原样拉流，不做改写）。
+        // ⚠️ source 模块必须**动态导入**：它们会经 online/index → plugins/builtins，
+        // 与插件层初始化形成循环（TDZ: Cannot access 'registered' before initialization，
+        // 子进程 ensureChildPluginLayer 会直接失败）。
         mint: async (item, baseUrl) => {
+          const [{ resolvePlayableRow, fetchRowBytes }, { registerMemStream }] = await Promise.all([
+            import("../../../services/source/resolveAudio.js"),
+            import("../../../services/source/bufferedFetch.js"),
+          ]);
           const resolved = await resolvePlayableRow(item.songId);
           if (!resolved.row) throw new Error(`无可用音源: ${item.songId} (${resolved.reason})`);
           const bytes = await fetchRowBytes(resolved.row);
