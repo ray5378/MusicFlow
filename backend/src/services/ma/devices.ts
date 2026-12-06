@@ -194,6 +194,8 @@ export class MaDeviceSync {
   private lastSignature = "";
   private stopped = false;
   private syncing: Promise<void> | null = null;
+  /** 最近一次成功对账的设备快照：播放器工厂用它把旧栈设备 id 反查成 MA player id。 */
+  private devices: MaDiscoveredDevice[] = [];
 
   constructor(
     private readonly client: MaApiClient,
@@ -225,6 +227,11 @@ export class MaDeviceSync {
     await this.safeSync("start");
   }
 
+  /** 最近一次成功对账的设备（只读快照）。 */
+  get currentDevices(): readonly MaDiscoveredDevice[] {
+    return this.devices;
+  }
+
   /** 立即拉一次 `players/all`；并发调用共享同一轮结果。 */
   async syncNow(): Promise<void> {
     if (this.stopped) return;
@@ -253,6 +260,7 @@ export class MaDeviceSync {
     const devices = listDiscoveredDevices(result, this.cfg.allowlist);
     const signature = JSON.stringify(devices);
     if (signature === this.lastSignature) return;
+    this.devices = devices;
     this.sinks.airplay(devices.filter((d) => d.kind === "airplay"));
     this.sinks.dlna(devices.filter((d) => d.kind === "dlna"));
     this.sinks.sendspin(devices.filter((d) => d.kind === "sendspin"));

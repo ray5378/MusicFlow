@@ -18,9 +18,12 @@ import {
   getCachedDevices,
   deviceDisplayName,
   createDlnaProtocolPlayer,
+  createCastSession,
   refreshDevices,
 } from "../../../services/dlna/control.js";
 import { markStaleDevices } from "../../../services/dlna/discovery.js";
+import { isMaBackend } from "../../../services/ma/config.js";
+import { createMaProtocolPlayer } from "../../../services/ma/player.js";
 import { canUseRenderer } from "../../../services/access.js";
 import type {
   RendererPlugin,
@@ -117,6 +120,14 @@ export const dlnaRendererPlugin: RendererPlugin = {
   createPlayer(protocol, deviceId: string) {
     if (protocol !== "dlna") return null;
     if (!getCachedDevices().some((d) => d.id === deviceId)) return null;
+    // MA 模式：DLNA 出流仍由本进程的 `/rest/dlna/stream/:token` 提供，
+    // 设备控制/DIDL 由 MA 完成；把 MIME 透传给 shim。
+    if (isMaBackend()) {
+      return createMaProtocolPlayer("dlna", deviceId, {
+        mint: (item, baseUrl) => createCastSession(item.songId, deviceId, baseUrl).streamUrl,
+        query: (item) => ({ musicflow_dlna_mime: item.mime || "audio/flac" }),
+      });
+    }
     return createDlnaProtocolPlayer(deviceId);
   },
   /** 阶段 5.4 / V19:设备健康(只读发现缓存,不触发网络探测)。 */

@@ -24,6 +24,10 @@ import {
 } from "../../../services/sendspin/control.js";
 import { isSendspinClientKnown } from "../../../services/sendspin/index.js";
 import { createSendspinProtocolPlayer } from "../../../services/sendspin/protocolPlayer.js";
+import { isMaBackend } from "../../../services/ma/config.js";
+import { createMaProtocolPlayer, isMaDeviceKnown, listMaDevices } from "../../../services/ma/player.js";
+import { fetchRowBytes, resolvePlayableRow } from "../../../services/source/resolveAudio.js";
+import { registerMemStream } from "../../../services/source/bufferedFetch.js";
 
 export const SENDSPIN_RENDERER_ID = "sendspin-renderer";
 
@@ -237,11 +241,42 @@ export const sendspinRendererPlugin: RendererPlugin = {
    */
   createPlayer(protocol, deviceId: string) {
     if (protocol !== "sendspin") return null;
+    if (isMaBackend()) {
+      // MA 模式：Sendspin 设备由 MA 的 provider 直连，本进程不再有客户端连接；
+      // 归属校验改用 MA 设备台账。
+      if (!isMaDeviceKnown("sendspin", deviceId)) return null;
+      return createMaProtocolPlayer("sendspin", deviceId, {
+        // 整曲字节 → `/rest/membuf/:token`（MA shim 按原样拉流，不做改写）。
+        mint: async (item, baseUrl) => {
+          const resolved = await resolvePlayableRow(item.songId);
+          if (!resolved.row) throw new Error(`无可用音源: ${item.songId} (${resolved.reason})`);
+          const bytes = await fetchRowBytes(resolved.row);
+          if (!bytes || bytes.length === 0) throw new Error(`读取音源失败: ${item.songId}`);
+          const token = registerMemStream(bytes, item.mime || "audio/flac", { songId: item.songId });
+          if (!token) throw new Error("membuf 注册失败（内存条数/容量已满）");
+          return `${baseUrl.replace(/\/+$/, "")}/rest/membuf/${token}`;
+        },
+        query: () => ({
+          musicflow_sendspin_bit_depth: "16",
+          musicflow_sendspin_sample_rate: "48000",
+          musicflow_sendspin_channels: "2",
+        }),
+      });
+    }
     if (!isSendspinClientKnown(deviceId)) return null;
     return createSendspinProtocolPlayer(deviceId);
   },
   /** 阶段 5.4 / V19:离线/禁用后不在客户端名单 → offline(只读视图,不探测)。 */
   getDeviceHealth(deviceId: string) {
+    if (isMaBackend()) {
+      const d = listMaDevices("sendspin").find((x) => x.deviceId === deviceId);
+      return {
+        available: !!d?.available,
+        needsSetup: false,
+        ...(d?.available ? {} : { setupReason: "offline" }),
+        lastError: null,
+      };
+    }
     const known = isSendspinClientKnown(deviceId);
     return {
       available: known,
@@ -251,6 +286,15 @@ export const sendspinRendererPlugin: RendererPlugin = {
     };
   },
   async discover() {
+    if (isMaBackend()) {
+      return listMaDevices("sendspin").map((d) => ({
+        id: d.deviceId,
+        name: d.name,
+        type: "sendspin",
+        available: d.available,
+        meta: {},
+      }));
+    }
     return listSendspinPlayers();
   },
 

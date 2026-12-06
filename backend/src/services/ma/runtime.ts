@@ -56,6 +56,11 @@ export function getMaClient(): MaApiClient | null {
   return client;
 }
 
+/** 供播放器工厂把旧栈设备 id 反查成 MA player id（未启用 MA 时为 null）。 */
+export function getMaDeviceSync(): MaDeviceSync | null {
+  return sync;
+}
+
 /** 停掉 MA 设备同步并关闭连接（测试/优雅退出用）。 */
 export async function stopMaDeviceSync(): Promise<void> {
   sync?.stop();

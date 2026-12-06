@@ -13,6 +13,9 @@
 import { listAirPlayDevices, hasAirPlayDevice } from "../../../services/airplay/control.js";
 import { rescanAirPlayDevices } from "../../../services/airplay/discovery.js";
 import { createAirPlayPlayerForDevice } from "../../../services/airplay/protocolPlayer.js";
+import { createAirPlaySession } from "../../../services/airplay/session.js";
+import { isMaBackend } from "../../../services/ma/config.js";
+import { createMaProtocolPlayer } from "../../../services/ma/player.js";
 import { canUseRenderer } from "../../../services/access.js";
 import type {
   RendererPlugin,
@@ -131,6 +134,12 @@ export const airplayRendererPlugin: RendererPlugin = {
   createPlayer(protocol, deviceId: string) {
     if (protocol !== "airplay") return null;
     if (!hasAirPlayDevice(deviceId)) return null;
+    // MA 模式：设备发现/推流/控制都由 MA 执行，本进程只提供出流 URL。
+    if (isMaBackend()) {
+      return createMaProtocolPlayer("airplay", deviceId, {
+        mint: (item, baseUrl) => createAirPlaySession(item.songId, deviceId, baseUrl).streamUrl,
+      });
+    }
     return createAirPlayPlayerForDevice(deviceId);
   },
   /**

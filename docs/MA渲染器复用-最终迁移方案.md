@@ -95,7 +95,7 @@ MA 镜像统一使用 `ghcr.io/ray5378/mf-ma:latest`（官方 MA + `ma_host.py` 
 | **T0** | 建分支 + 本迁移文档 | ✅ 完成 | 文档入库，分支 `dev-ma-renderer` | commit `f32ddd92`（PR #3） |
 | **T1** | MA 客户端（配置、WS 鉴权、命令、事件、重连） | ✅ 完成 | `tsc` 0 错；单测覆盖鉴权/命令/业务错误/超时/事件 | `[ai]` 2026-12-07 · CI run `47704868404` 全绿（PR #3）；commit `f32ddd92` |
 | **T2** | 设备发现改读 MA（三张设备表 upsert/离线/事件） | ✅ 完成 | `observe` 模式下设备列表与旧栈一致；不启动旧扫描 | `[ai]` 2026-12-07 · CI run `47707449936`（31/31 success，含 `tsc` + 9760 tests）；commit `4d6568bd`；单测 `backend/tests/ma/devices.test.ts` |
-| **T3** | 单设备播放改 MA（三个 protocolPlayer 工厂） | ⬜ 未开始 | AirPlay/DLNA/Sendspin 单机可播、可控、状态正确 | 待回填 |
+| **T3** | 单设备播放改 MA（三个 protocolPlayer 工厂） | ⏳ 进行中 | AirPlay/DLNA/Sendspin 单机可播、可控、状态正确 | 待回填 |
 | **T4** | 群组改 MA（建组/成员/组音量/leader/对账） | ⬜ 未开始 | 纯 AirPlay、纯 Sendspin、混合组均通过 | 待回填 |
 | **T5** | 停用旧渲染器与旧广告 | ⬜ 未开始 | 旧扫描/桥/泵/编码器不再启动；Sendspin 广告指向 8927 | 待回填 |
 | **T6** | 启动/降级、回滚开关、验证清单 | ⬜ 未开始 | `native` 可一键回退；`ma` 启动顺序正确 | 待回填 |

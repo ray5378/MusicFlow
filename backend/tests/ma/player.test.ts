@@ -1,0 +1,148 @@
+// ==================== MA 协议播放器:命令映射 / 状态映射 / observe 门禁 ====================
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+const runtime = vi.hoisted(() => ({
+  client: null as unknown as { command: ReturnType<typeof vi.fn> } | null,
+  sync: null as unknown as { currentDevices: unknown[] } | null,
+}));
+
+vi.mock("../../src/services/ma/runtime.js", () => ({
+  getMaClient: () => runtime.client,
+  getMaDeviceSync: () => runtime.sync,
+}));
+
+import { MaApiError } from "../../src/services/ma/client.js";
+import { createMaProtocolPlayer } from "../../src/services/ma/player.js";
+import { PlaybackState } from "../../src/services/player/types.js";
+
+const dlnaDevice = {
+  kind: "dlna",
+  deviceId: "study",
+  name: "书房",
+  available: true,
+  maPlayerId: "up-study",
+  protocolId: "uuid:study",
+};
+
+function fakeClient(handler: (name: string, args: Record<string, unknown>) => unknown) {
+  return { command: vi.fn(async (name: string, args: Record<string, unknown>) => handler(name, args)) };
+}
+
+beforeEach(() => {
+  vi.stubEnv("MF_TRANSPORT_BACKEND", "ma");
+  vi.stubEnv("MF_MA_CONTROL", "on");
+  runtime.sync = { currentDevices: [dlnaDevice] };
+});
+
+afterEach(() => {
+  vi.unstubAllEnvs();
+  runtime.client = null;
+  runtime.sync = null;
+});
+
+describe("createMaProtocolPlayer", () => {
+  it("playMedia 走 player_queues/play_media + builtin track 包装 + passthrough 标记", async () => {
+    runtime.client = fakeClient(() => undefined);
+    const player = createMaProtocolPlayer("dlna", "study", {
+      mint: () => "http://mf.local/rest/dlna/stream/tok",
+      query: () => ({ musicflow_dlna_mime: "audio/flac" }),
+    });
+
+    const result = await player.playMedia(
+      { songId: "s1", title: "歌", mime: "audio/flac" },
+      "http://mf.local",
+    );
+
+    expect(result.mediaUri).toBe(
+      "http://mf.local/rest/dlna/stream/tok?musicflow_passthrough=1&musicflow_dlna_mime=audio%2Fflac",
+    );
+    const [name, args] = runtime.client!.command.mock.calls[0]!;
+    expect(name).toBe("player_queues/play_media");
+    expect(args).toMatchObject({ queue_id: "up-study" });
+    expect(String(args.media)).toContain("builtin://track/http://mf.local/rest/dlna/stream/tok");
+  });
+
+  it("起播带进度时用 players/cmd/seek 落位（秒）", async () => {
+    runtime.client = fakeClient(() => undefined);
+    const player = createMaProtocolPlayer("airplay", "dev", {
+      mint: () => "http://mf.local/rest/airplay/stream/tok",
+    });
+    // 快照里没有 airplay 设备 → 走 players/all 回退；这里直接返回同一台（由 resolve 复用）。
+    runtime.sync = {
+      currentDevices: [{ ...dlnaDevice, kind: "airplay", deviceId: "dev", maPlayerId: "up-dev" }],
+    };
+
+    await player.playMedia({ songId: "s1", title: "歌", mime: "audio/flac" }, "http://mf.local", 30_000);
+
+    const seek = runtime.client!.command.mock.calls.find(([name]) => name === "players/cmd/seek");
+    expect(seek?.[1]).toMatchObject({ player_id: "up-dev", position: 30 });
+  });
+
+  it("新版命令不存在时回退 players/play_media", async () => {
+    runtime.client = fakeClient((name) => {
+      if (name === "player_queues/play_media") throw new MaApiError(404, "unknown command");
+      return undefined;
+    });
+    const player = createMaProtocolPlayer("dlna", "study", { mint: () => "http://mf.local/rest/dlna/stream/t" });
+
+    await player.playMedia({ songId: "s1", title: "歌", mime: "audio/flac" }, "http://mf.local");
+
+    const fallback = runtime.client!.command.mock.calls.find(([name]) => name === "players/play_media");
+    expect(fallback?.[1]).toMatchObject({ player_id: "up-study" });
+  });
+
+  it("observe 模式拒绝控制，但允许只读轮询", async () => {
+    vi.stubEnv("MF_MA_CONTROL", "observe");
+    runtime.client = fakeClient((name) => {
+      if (name === "players/get") return { state: "playing", elapsed_time: 5, available: true };
+      if (name === "player_queues/get") {
+        return { state: "playing", elapsed_time: 12, current_item: { duration: 180, streamdetails: { item_id: "u" } } };
+      }
+      return undefined;
+    });
+    const player = createMaProtocolPlayer("dlna", "study", { mint: () => "http://x/y" });
+
+    await expect(player.playMedia({ songId: "s1", title: "t", mime: "audio/flac" }, "http://x")).rejects.toThrow(
+      /observe/,
+    );
+    const state = await player.pollState();
+    expect(state).toMatchObject({
+      playbackState: PlaybackState.PLAYING,
+      position: 12,
+      duration: 180,
+      mediaUri: "u",
+    });
+  });
+
+  it("读取失败返回 unavailable，不冒充 IDLE", async () => {
+    runtime.client = fakeClient(() => {
+      throw new Error("MA down");
+    });
+    const player = createMaProtocolPlayer("dlna", "study", { mint: () => "http://x/y" });
+    const state = await player.pollState();
+    expect(state.playbackState).toBe(PlaybackState.IDLE);
+    expect(state.unavailable).toBe(true);
+  });
+
+  it("停/暂停/继续/音量映射到 players/cmd/*", async () => {
+    runtime.client = fakeClient(() => undefined);
+    const player = createMaProtocolPlayer("dlna", "study", { mint: () => "http://x/y" });
+
+    await player.stop();
+    await player.pause();
+    await player.resume();
+    await player.setVolume(42);
+    await player.seek(61.8);
+
+    const names = runtime.client!.command.mock.calls.map(([n]) => n);
+    expect(names).toEqual([
+      "players/cmd/stop",
+      "players/cmd/pause",
+      "players/cmd/play",
+      "players/cmd/volume_set",
+      "players/cmd/seek",
+    ]);
+    expect(runtime.client!.command.mock.calls[3]![1]).toMatchObject({ volume_level: 42 });
+    expect(runtime.client!.command.mock.calls[4]![1]).toMatchObject({ position: 62 });
+  });
+});
