@@ -120,6 +120,19 @@ MA 镜像统一使用 `ghcr.io/ray5378/mf-ma:latest`（官方 MA + `ma_host.py` 
 
 ## 5. 回填记录（倒序）
 
+- **T7** 2026-12-08：`[ai]` 真机验收修复——Sendspin 成员不出声 / 群组页成员恒离线（`ma-t24`，240 现场）。
+  - 症状：混合组与单台 Sendspin 均「MF/MA 状态 PLAYING、位置推进，但 esp32 的 `Speaker Media Player` 恒 `state=1(IDLE)`」；群组页 Sendspin 成员恒离线且只显示裸 clientId。
+  - 根因 A（`ma/groups.ts::ensureMaGroupPlayer`）：成员差集基准错误。旧代码 `add = desired - mapping.members`（本地快照），而 MA 的 `sync_group(dynamic=true)` 会在成员单机直放/断流时把它移出组；快照仍保留该成员 ⇒ 永远算不出 add ⇒ 组永久缺成员。实测 MA 组 `group_members` 只剩 `upb7bec4a9`(HiVi)，`upcaf1dd9e`(MUZO)/`up58f6d7f4`(esp32-player2) 已丢，组播放时 MA 只给 HiVi 开流。
+  - 修复 A：新增 `readMaGroupMembers()` 读 `players/get.group_members`（回退 `group_childs/members/member_ids`）作为差集基准（对齐 Python `_reconcile_group` 的 `desired - actual`）；离线成员不下发（对齐 `_resolve_ma_members(require_available=True)`，避免 MA 整条 `set_members` 被拒）。
+  - 根因 B（`group/index.ts::resolveSendspinMember`）：`ma` 模式下读本进程 Sendspin server/supervisor（恒空）⇒ 恒离线 + 裸 clientId。修复：读 MA 设备快照按 `spb_` 归一匹配 sendspin 设备，回显 MA display name / available（用户改名覆盖仍由前端 `getPeerName` 叠加）。
+  - 真机证据（240，`ma-t24`）：
+    - 修复前 `players/get syncgroup_kxcv4pbp` → `group_members=["upb7bec4a9"]`；组播放中 esp32 `state=1`（假播放）。
+    - 修复后 → `group_members=["upb7bec4a9","upcaf1dd9e","up58f6d7f4"]`；MA 日志三成员 `Setting active output protocol`，MUZO/HiVi `Streaming via RAOP`，esp32 `state=2`。
+    - 单机 Sendspin 5 分钟：设备 `state=2` 全程，仅换曲间隙 `2→1→2`（5.1s）；MF 位置 3.1→128.5s（跨曲）；MA 无中途 protocol clear/重连。
+    - 混合组 10 分钟（分钟级采样 + 设备状态全程订阅）：MA 组成员 10/10 分钟齐全；三成员 9/10 次采样 `playing`（第 4 分钟落在换曲瞬间，MF 短暂 STOPPED、MA proto clear→set 约 4s 后自动恢复）；esp32 设备全程仅 1 条 `state=2`（无 IDLE/重连）；MF 位置连续跨 3 首（62.8→183.1→换曲→67.7→127.9→…→126.9/203）。
+    - 群组页 `/api/v1/groups`：`sendspin:uS9Lg_...` → `name=esp32-player2, available=true`；`sendspin:Cu3V...` → `name=esp32-player-meet, available=false`（.245 实为断电/离线）。
+  - 剩余限制：MA 日志仍有 `aiosendspin Slow send_bytes`（0.6~2.4s，设备侧消费慢）；10 分钟内未再出现 ring-pinned/1006 死循环。esp32 侧 ESPHome sendspin media source 一旦 `pending_start_` 卡死只能重启设备（固件行为，本轮未改固件）。
+  - 说明：以上验证在 `dev-ma-renderer` 旧树构建的 `ma-t24` 上完成；本提交已移植到含渲染器插件化重构的最新分支，提交后需重新构建镜像才能让运行时与代码一致。
 - **T6** 2026-12-07：`[ai]` 启动/降级/回滚收口。
   - 启动顺序：`ma` 模式下 HTTP 监听等待 MA 设备同步首轮完成后再开；`MF_MA_CONTROL=on` 连不上 MA 直接退出（不对外提供半套控制），`observe` 只读降级继续跑。
   - 只读保护：`observe/off` 下启动自动续播直接跳过（控制命令会被拒绝，避免刷错误）。

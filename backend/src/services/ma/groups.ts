@@ -13,6 +13,7 @@ import { createLogger } from "../../utils/logger.js";
 import { getSetting, setSetting } from "../settings.js";
 import { getGroupManager, splitMemberId, type PlayerGroup } from "../group/index.js";
 import { isMaBackend } from "./config.js";
+import type { MaApiClient } from "./client.js";
 import { getMaClient, getMaDeviceSync } from "./runtime.js";
 import type { MaDiscoveredDevice } from "./devices.js";
 
@@ -112,6 +113,25 @@ export function selectMaGroupLeader(
   );
 }
 
+/** 读 MA 组播放器的**真实成员**（universal player id）；读不到返回 null（回退本地映射）。
+ *
+ *  MA 的 dynamic sync_group 会在成员单机直放/断流时把它暂时移出组，本地 mapping 只是
+ *  「上次同步的快照」。对账若拿快照做差集，被移出的成员就永远补不回组 ——
+ *  真机表现：混合组里 sendspin 成员收不到流、设备一直 IDLE（2026-12-08）。
+ */
+async function readMaGroupMembers(client: MaApiClient, playerId: string): Promise<string[] | null> {
+  try {
+    const player = await client.command<Rec>("players/get", { player_id: playerId });
+    for (const key of ["group_members", "group_childs", "members", "member_ids"]) {
+      const value = player?.[key];
+      if (Array.isArray(value)) return value.map((v) => String(v));
+    }
+  } catch (err) {
+    log.debug("读取 MA 组成员失败，回退本地映射", { playerId, err: String(err) });
+  }
+  return null;
+}
+
 /** 确保该 MusicFlow 组在 MA 里存在并和成员/名称/组音量一致；返回 MA 组 player id。
  *
  * 每次播放/音量操作都会调用：已存在时只做差异命令（无变化时零命令）。
@@ -135,7 +155,15 @@ export async function ensureMaGroupPlayer(groupId: string): Promise<string> {
         .command("config/players/save", { player_id: saved.playerId, values: { name: group.name } })
         .catch((err: unknown) => log.warn("MA 组改名失败", { groupId, err: String(err) }));
     }
-    const add = desired.filter((id) => !saved.members.includes(id));
+    // 差集基准必须是 MA 组当前真实成员（对齐 Python `_reconcile_group` 的 desired - actual）。
+    // 成员被 MA 移出组后，靠 mapping.members 永远算不出 add，组会一直缺成员。
+    const currentMembers = (await readMaGroupMembers(client, saved.playerId)) ?? saved.members;
+    // 离线成员不下发（对齐 Python `_resolve_ma_members(require_available=True)`）：
+    // set_members 带不可用成员会被 MA 整条拒绝，连可加的成员也一起失败。
+    const availableOf = new Map(members.map((m) => [m.maPlayerId, m.available]));
+    const add = desired.filter(
+      (id) => !currentMembers.includes(id) && availableOf.get(id) !== false,
+    );
     const remove = saved.members.filter((id) => !desired.includes(id));
     if (add.length > 0 || remove.length > 0) {
       await client.command("players/cmd/set_members", {

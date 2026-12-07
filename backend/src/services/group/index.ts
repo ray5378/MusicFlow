@@ -21,6 +21,8 @@ import * as airplayControlNs from "../airplay/control.js";
 import { getServer as getSendspinServer } from "../sendspin/runtime.js";
 import { sendspinSupervisor } from "../sendspin/supervisor.js";
 import { getSendspinDeviceVolume } from "../sendspin/peerVolume.js";
+import { isMaBackend } from "../ma/config.js";
+import { getMaDeviceSync } from "../ma/runtime.js";
 import { createLogger } from "../../utils/logger.js";
 import { getMemberDelays } from "./delayCalib.js";
 
@@ -352,6 +354,20 @@ export class GroupManager extends EventEmitter {
   private resolveSendspinMember(clientId: string): { name: string; available: boolean; volume: number; muted: boolean } {
     // 与 peer 列表 / /status 同源取值:在线取组实时值,离线取 sendspin_device_state。
     const vol = getSendspinDeviceVolume(clientId);
+    // MA 渲染器模式下,本进程没有 Sendspin server/supervisor(播放由 MA 执行),
+    // 真相在 MA 设备快照里:命中同一条 sendspin 设备才能回显 display name / 在线态,
+    // 否则会恒离线且只显示裸 clientId(2026-12-08 真机)。
+    if (isMaBackend()) {
+      // sendspin 的设备 id 在 MA 里可能带 `spb_` 前缀，按归一后的写法比对（与 ma/devices 同口径）。
+      const norm = (v: string): string => v.trim().toLowerCase().replace(/^spb[_-]/, "");
+      const want = norm(clientId);
+      const hit = getMaDeviceSync()?.currentDevices?.find(
+        (d) => d.kind === "sendspin" && (norm(d.deviceId) === want || norm(d.protocolId) === want),
+      );
+      if (hit) {
+        return { name: hit.name || clientId, available: hit.available !== false, volume: vol.volume, muted: vol.muted };
+      }
+    }
     try {
       const srv = getSendspinServer();
       if (srv) {
