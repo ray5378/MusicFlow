@@ -497,6 +497,14 @@ MA 镜像统一使用 `ghcr.io/ray5378/mf-ma:latest`（官方 MA + `ma_host.py` 
 
 CPU 由 134% 回落至 21%，`/rest/api/v1/songs` 与 `getCoverArt` 慢请求归零。
 
+**不改动的两处（用户 2026-12-08 拍板结案，勿再列为待办）**
+
+1. `ORDER BY play_count`（353ms）：只有用户主动点「播放次数」表头才触发，不在默认路径上；
+   建索引实测反而更慢（445ms → 1979ms，大量同值 0 导致同值内排序），保持无索引。
+2. `getArtists` / `getIndexes`（242ms）：Subsonic 协议要求一次返回完整索引树，消费者
+   （Flutter 客户端、HA 卡片）依赖全量分档；作用域有界，改协议不划算，保持全量。
+
+
 **三端批量接口索引审计（Web / Flutter 客户端 / HA 卡片共用）**
 
 `playlist_songs(playlist_id,position)`、`play_history(user_id)`/`(played_at)`、
@@ -584,3 +592,6 @@ R3 大表列表必须 limit；R4 必需索引不得缺失），接入 `.github/w
 - 240：`force-recreate` → 快照（配置 / noteKey / 各模块行数）→ 清空配置看空页与提示 → 重新保存看热重连与 Token 回显。
 - 230：打源码 tar（仅 `backend/src`、`frontend`、构建文件）→ `docker build` → `docker save | ssh docker load`。
 - 预期结果：未配置 `{dlna:0,airplay:0,sendspin:0}` + `groups.maNotConfigured`；保存后 10s 内出现 `MA 设备同步已启动` / `MA 运行时已启动`，行数恢复且无需重启容器。
+
+12. ~~**`play_count` 排序优化（353ms）**~~ ❌ **不做（用户 2026-12-08 决定）**：只在点「播放次数」表头时触发；建索引实测 445ms → 1979ms 反而更慢，保持无索引。
+13. ~~**`getArtists` / `getIndexes` 全量（242ms）**~~ ❌ **不做（用户 2026-12-08 决定）**：Subsonic 协议要求返回完整索引树，客户端与 HA 卡片依赖全量分档，作用域有界。
