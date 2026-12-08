@@ -38,7 +38,7 @@ export const maRendererManifest: PluginManifest = {
       type: "text",
       required: true,
       default: "",
-      help: "Music Assistant → 设置 → 开发者 / WebSocket Token。明文保存并直接回显，保存后自动重连。",
+      help: "Music Assistant → 设置 → 简介 → 创建和管理用于外部集成的API令牌。明文保存并直接回显，保存后自动重连。",
     },
     {
       key: "control",
