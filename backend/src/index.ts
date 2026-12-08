@@ -510,7 +510,12 @@ import { isMaBackend, loadMaConfig } from "./services/ma/config.js";
 import { refreshMaConfig } from "./services/ma/configStore.js";
 import { isMaDeviceSyncEnabled } from "./services/ma/runtime.js";
 import { resyncMaGroups } from "./services/ma/groups.js";
-import { setMaDeviceSinks, setMaRuntimeHooks, startMaRuntime, stopMaRuntime } from "./services/ma/lifecycle.js";
+import {
+  setMaDeviceSinks,
+  setMaRuntimeHooks,
+  startMaRuntimeWithRetry,
+  stopMaRuntime,
+} from "./services/ma/lifecycle.js";
 import { advertiseSendspinServer, unadvertiseSendspinServer } from "./services/sendspin/advertise.js";
 import { getAirPlayDevice, onAirPlayEvent, syncAirPlayDevicesFromMa } from "./services/airplay/discovery.js";
 import { splitGroupMembers, startBridgeRouteReconciler, getGroupStatus } from "./services/group/protocolPlayer.js";
@@ -661,7 +666,9 @@ setMaRuntimeHooks({
 });
 // 未配置 MA 时不启动、不报错；连接失败也不再退出进程（播放器页保持为空，
 // 用户到插件页修正配置后保存即自动重连）。
-const maStartup: Promise<unknown> = startMaRuntime().catch((e) => {
+// 走「就绪退避」入口：MA 冷启动（容器刚起、端口未 listen）时首次连接必失败，
+// 一次性放弃会让整个 MA 后端 500「未连接」直到人工干预（2026-12-08 240 实测）。
+const maStartup: Promise<unknown> = startMaRuntimeWithRetry().catch((e) => {
   log.error("[ma] device sync failed to start", { err: (e as Error)?.message || e });
   return false;
 });

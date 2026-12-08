@@ -63,6 +63,69 @@ export async function startMaRuntime(): Promise<boolean> {
   return true;
 }
 
+// ==================== 就绪退避（MA 冷启动） ====================
+//
+// 2026-12-08 240 真机：MF 与 MA 同机重启时 MF 往往先就绪，首次连接拿到
+// ECONNREFUSED（MA 还没 listen）⇒ `startMaDeviceSync` 抛错 ⇒ runtime 永久不启动，
+// 之后所有控制命令直接 500「MA 未连接」，直到用户重存配置或再重启一次。
+// MA 冷启动要几十秒到几分钟（provider 加载更慢），这里改成指数退避重试：
+// 1s → 2s → 4s … 封顶 30s，连上一次即归零；`stop` / 热重连会取消挂起的重试。
+let retryTimer: NodeJS.Timeout | null = null;
+let retryAttempt = 0;
+let retryStopped = false;
+let starting: Promise<boolean> | null = null;
+
+function clearRetryTimer(): void {
+  if (retryTimer) {
+    clearTimeout(retryTimer);
+    retryTimer = null;
+  }
+}
+
+/** boot 入口：MA 未就绪不抛错，后台按退避继续重试。 */
+export async function startMaRuntimeWithRetry(): Promise<boolean> {
+  retryStopped = false;
+  return attemptStart();
+}
+
+async function attemptStart(): Promise<boolean> {
+  // 单飞：退避定时器与热重连可能同时在跑，重复构造 client 会漏一条连接。
+  if (starting) return starting;
+  starting = runAttempt().finally(() => {
+    starting = null;
+  });
+  return starting;
+}
+
+async function runAttempt(): Promise<boolean> {
+  try {
+    const ok = await startMaRuntime();
+    retryAttempt = 0;
+    return ok;
+  } catch (err) {
+    if (retryStopped) return false;
+    const delayMs = Math.min(1000 * 2 ** retryAttempt, 30_000);
+    retryAttempt += 1;
+    log.warn("MA 未就绪，退避后重试", {
+      attempt: retryAttempt,
+      delayMs,
+      err: err instanceof Error ? err.message : String(err),
+    });
+    clearRetryTimer();
+    retryTimer = setTimeout(() => {
+      retryTimer = null;
+      void attemptStart();
+    }, delayMs);
+    retryTimer.unref?.();
+    return false;
+  }
+}
+
+/** 当前是否处于「等 MA 就绪」的重试中（诊断/测试用）。 */
+export function isMaStartupRetrying(): boolean {
+  return retryTimer !== null;
+}
+
 /** 停止 MA 运行时（组同步 → 设备同步 → 旁路）。 */
 async function stopInternal(): Promise<void> {
   stopMaGroupSync();
@@ -70,6 +133,9 @@ async function stopInternal(): Promise<void> {
 }
 
 export async function stopMaRuntime(): Promise<void> {
+  retryStopped = true;
+  clearRetryTimer();
+  retryAttempt = 0;
   await stopInternal();
   hooks.onStopped?.();
 }
@@ -79,7 +145,11 @@ export async function reloadMaRuntime(): Promise<boolean> {
   if (reloading) return reloading;
   reloading = (async () => {
     // 热重连不清旁路广告：onStarted 会用新配置重新发布，避免客户端看到 mDNS 闪断。
+    // 先取消挂起的就绪重试：用户保存了新配置，旧的重试循环必须以新配置为准。
+    retryStopped = true;
+    clearRetryTimer();
     await stopInternal();
+    retryStopped = false;
     return startMaRuntime();
   })().finally(() => {
     reloading = null;
