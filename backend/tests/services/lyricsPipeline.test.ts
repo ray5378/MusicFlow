@@ -335,6 +335,25 @@ describe("fetchLrcForSong ② sidecar .lrc", () => {
 });
 
 describe("fetchLrcForSong ③ 在线 provider", () => {
+  // [2026-12-08 15min 采样] 在线歌词搜索必须有超时护栏：
+  // 内置 tag-provider 的 host.http=proxyFetch 无超时，firstAvailable 串行遍历四平台，
+  // 240 采样实测 3 次 /getLyricsBySongId 卡 5821/8875/5998ms。超时必须按无歌词兜底。
+  it("在线 provider 挂起时 8s 超时兜底为无歌词(前端有硬上限,不无限等)", async () => {
+    H.providers.hasLyricProvider.mockReturnValue(true);
+    // 永不 resolve 的 promise 模拟网络挂起
+    H.providers.searchLyrics.mockImplementation(() => new Promise(() => {}));
+    defaultSettings(true, false);
+
+    const t0 = Date.now();
+    const r = await fetchLrcForSong({ id: "timeout-1", path: "l:src1/a.mp3", title: "T" } as any);
+    const elapsed = Date.now() - t0;
+
+    expect(r).toBeNull();
+    // 8s 护栏 + 少量调度余量（用户定调 8s；旧实现无护栏会无限挂起）
+    expect(elapsed).toBeGreaterThanOrEqual(7800);
+    expect(elapsed).toBeLessThan(10000);
+  });
+
   it("onDemand 关 → 完全不问 provider", async () => {
     H.settings.getSettingBool.mockImplementation((k: string, d: boolean) =>
       k === "lyrics.onDemand" ? false : d,
