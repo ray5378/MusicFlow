@@ -299,11 +299,13 @@ MA 镜像统一使用 `ghcr.io/ray5378/mf-ma:latest`（官方 MA + `ma_host.py` 
    - **关联**：与下面第 10 条同源——旧 `ma.group.<groupId>` 映射指向 MA 里已不存在的 `sync_group`（MA 容器重建/数据丢失后 dynamic group 消失、universal id 全部重生成），`ensureMaGroupPlayer` 无条件信任旧 id 直接 `set_members`，MA 每秒拒绝（`Player syncgroup_xxx is not available`）⇒ 组播永远起不来，表现为"冷启动播不了"。
    - **2026-12-08 已修（dev-ma-renderer `9bf60d2d`，已热补丁到 240 验证）**：① `ensureMaGroupPlayer` 先 `players/get` 校验 saved.playerId 真实存在，失效则丢映射重建；② `MaApiClient.onConnect` + lifecycle 注册，每次连接/重连自动刷设备台账并 `resyncMaGroups`。修复后 240 组 `syncgroup_ybwwk6ib/全屋` 重建成功、`available=true`、旧报错归零。
    - **仍需复核**：非群组（单机 AirPlay/DLNA/Sendspin）冷启动是否也正常；若单机仍异常，另查 `player_queues/play_media` 的 `builtin://track/` 包装与首帧 TTFB。
-10. **从客户端流转到 MA 播放器不能自动播放/续播（2026-12-08 真机，待排期）**：
-   - **现象**：从本机客户端「流转」到 MA 设备/群组，目标端不能自动开播；预期应 seek 到客户端当前进度并续播。
-   - **可能根因（与第 9 条同源，优先排查）**：目标端 `ensureMaGroupPlayer` 命中失效映射 → 组播失败；或 `playMedia` 的 `startMs>0` 落位 `players/cmd/seek` 在 `player_queues/play_media` 真正起播前就下发（MA 队列未就绪 → seek 被丢弃/夹回 0）。
-   - **排查要点**：① 确认流转目标若是 `sync_group`，组已真实存在（`players/get` 可取）；② **seek 命令选型**：MA 有两套——`players/cmd/seek`（播放器级）与 `player_queues/seek`（队列级，`player_queues/controller.py:864`）。队列播放（`player_queues/play_media` 起的流）应优先用**队列级** seek，当前 `player.ts` 的起播落位用的是 `players/cmd/seek`，可能对 universal player 的队列不生效；③ 校验 play_media → seek 的时序（是否需等 `player_queues/get` state 就绪后再 seek，或改用带 `seek_position` 的 play_media 参数）；④ flow 到单机 vs 群组分别验证；⑤ 对齐文档 §2.3 的「起播即落位」口径。
-   - **验收口径**：客户端在 t=60s 流转到 MA 设备，MA 侧 1s 内 `state=PLAYING` 且 `player_queues/get.elapsed_time ≈ 60s`（±1s），设备出声从 60s 续播，不从头开始。
+10. ✅ **从客户端流转到 MA 设备/群组不能续播（2026-12-08 真机，已由 9bf60d2d 修复，用户实测通过）**：
+   - **原现象**：从本机客户端「流转」到 MA 设备/群组，目标端不能自动开播，预期应 seek 到客户端当前进度续播。
+   - **根因（与第 9 条同源，已确认）**：目标为 `sync_group` 时，旧 `ma.group.<gid>` 映射指向 MA 里已不存在的 syncgroup ⇒ `ensureMaGroupPlayer` 组播失败 ⇒ 目标端根本没起播。**不是 seek 命令选型问题**。
+   - **更正（2026-12-08 源码核实）**：`players/cmd/seek` **并非**对队列无效——MA 的 `PlayerController.cmd_seek` 在 `get_active_queue(player)` 有值时会把命令 redirect 到 `mass.player_queues.seek(queue_id, position)`（`controllers/players/controller.py::cmd_seek`）。所以 `player.ts` 用 `players/cmd/seek` 做落位是有效的，无需改成 `player_queues/seek`。之前文档「应改用队列级 seek」的推断作废。
+   - **验证结果**：组注入修复（`9bf60d2d`）后，用户 240 实测「客户端→群组」「群组→客户端」两个方向均可用；日志见 `[transfer] 起点定格 ... kind=local` 正常对账、源端正常停止清队列。
+   - **残留低优先观察点（不必修，未复现）**：`player.ts::playMedia` 在 `player_queues/play_media` 返回后**立即**发 `players/cmd/seek`，理论上存在「队列尚未 ready → seek 被夹回 0」的时序窗口；真机未复现（MA 的 play_media 内部已 await 到队列项建立）。若将来出现单机流转「偶发从头播」，优先在此处加一次读回校验 + 补 seek（参考 peers.ts:635 的组目标补 seek 逻辑）。
+   - **验收口径（保留备查）**：客户端在 t=60s 流转到 MA 设备，MA 侧 1s 内 `state=PLAYING` 且 `player_queues/get.elapsed_time ≈ 60s`（±1s），设备从 60s 续播。
 11. **MF-MA 自有配置必须落 `/data` 持久化（规则，2026-12-08 用户定调）**：
    - **背景**：`mass` 容器的持久卷是 `/vol1/1000/SSD/docker/mass/data:/data/`，只有 `/data` 里的东西能在容器重建后存活；MA 官方配置（`/data/settings.json`）已在此。
    - **规则**：mf-ma shim 任何**非 MA 官方**的自有配置/状态（如 shim 参数、版本页可选覆盖项、MF 自建的组映射缓存落地等），一律写到 `/data/` 下（建议 `/data/mf-shim/`），**绝不**写镜像内路径（`/app`、`/ma_host.py` 同级）或纯 env——否则容器重建即丢。
