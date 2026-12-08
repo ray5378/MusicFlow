@@ -83,6 +83,29 @@
       </div>
 
       <div v-if="canSaveConfig && configFields.length > 0">
+        <!-- 运行时信息常驻块:manifest.runtimeInfo=true 的插件(如 MA 渲染后端)在
+             打开配置时调 GET /v1/plugins/:id/runtime,把返回的键值对只读展示
+             (MA 连接状态/设备数/MF-MA 版本/commit/MA 上游版本/shim 补丁状态)。
+             完全由 manifest 驱动,不写死插件 id。 -->
+        <div v-if="runtimeBlockVisible" class="pd-section qr-status-block">
+          <h4>
+            {{ t('admin.plugins.runtimeTitle') }}
+            <el-button
+              link
+              size="small"
+              :loading="runtimeLoading"
+              @click="loadRuntimeInfo"
+            >{{ t('common.refresh') }}</el-button>
+          </h4>
+          <div v-if="runtimeFailed" class="qr-status-row">{{ t('admin.plugins.runtimeFailed') }}</div>
+          <div v-else-if="runtimeRows.length === 0" class="qr-status-row">{{ t('admin.plugins.runtimeEmpty') }}</div>
+          <template v-else>
+            <div v-for="row in runtimeRows" :key="row.key" class="qr-status-row runtime-row">
+              <span class="runtime-key">{{ row.key }}</span>
+              <span class="runtime-val">{{ row.value }}</span>
+            </div>
+          </template>
+        </div>
         <!-- 绑定状态常驻块(qrLogin 能力插件):打开配置/刷新时调 status 方法直显
              每平台「已绑定:昵称(凭据有效/已失效,请重新绑定)/未绑定」,失败显示状态未知 -->
         <div v-if="qrStatusBlockVisible" class="pd-section qr-status-block">
@@ -1189,7 +1212,47 @@ async function loadQrStatus(): Promise<void> {
     qrStatusFailed.value = true; // status 失败静默显示「状态未知」
   }
 }
-watch(showConfigDialog, (v) => { if (v) void loadQrStatus(); });
+
+// ---- 运行时信息常驻块:manifest.runtimeInfo=true 的插件打开配置时拉只读状态 ----
+// 数据来自 GET /v1/plugins/:id/runtime(插件 runtimeInfo() 的返回值)。
+// 只看 manifest 字段,不写死插件 id(守卫 check-frontend-plugins 规则1)。
+const runtimeInfo = ref<Record<string, string | number | boolean> | null>(null);
+const runtimeFailed = ref(false);
+const runtimeLoading = ref(false);
+const runtimeBlockVisible = computed(() => {
+  if (!editing.value) return false;
+  const m = parseManifest(editing.value);
+  return !!m.runtimeInfo;
+});
+const runtimeRows = computed(() => {
+  const info = runtimeInfo.value;
+  if (!info || typeof info !== "object") return [] as Array<{ key: string; value: string }>;
+  const SKIP = new Set(["success"]);
+  return Object.entries(info)
+    .filter(([k]) => !SKIP.has(k))
+    .map(([key, value]) => ({ key, value: String(value) }));
+});
+async function loadRuntimeInfo(): Promise<void> {
+  if (!runtimeBlockVisible.value || !editing.value) return;
+  runtimeLoading.value = true;
+  runtimeFailed.value = false;
+  try {
+    const res = await api.get(`/rest/api/v1/plugins/${editing.value.id}/runtime`);
+    const data = res?.data ?? {};
+    const info = data?.info ?? data;
+    runtimeInfo.value = info && typeof info === "object" ? info : {};
+  } catch {
+    runtimeFailed.value = true;
+  } finally {
+    runtimeLoading.value = false;
+  }
+}
+watch(showConfigDialog, (v) => {
+  if (v) {
+    void loadQrStatus();
+    void loadRuntimeInfo();
+  }
+});
 
 async function testSource() {
   if (!editing.value) return;
@@ -1691,6 +1754,10 @@ onMounted(() => {
 .qr-status-row { display: flex; align-items: center; gap: 8px; font-size: 13px; line-height: 1.8; color: var(--el-text-color-primary); }
 .qr-status-avatar { width: 22px; height: 22px; border-radius: 50%; object-fit: cover; flex: none; }
 .qr-status-invalid-text { color: var(--el-color-danger); }
+/* 运行时信息块：左键右值，长值换行不撑破面板 */
+.runtime-row { align-items: flex-start; }
+.runtime-key { flex: none; min-width: 96px; color: var(--el-text-color-secondary); font-size: 12px; }
+.runtime-val { flex: 1; word-break: break-all; font-family: var(--el-font-family-mono, ui-monospace, Menlo, monospace); font-size: 12px; }
 .tag-input-wrap { width: 100%; }
 .tag-input-wrap .tag-list { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 8px; }
 .tag-input-wrap .tag-actions { margin-top: 10px; }

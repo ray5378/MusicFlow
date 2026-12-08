@@ -83,6 +83,7 @@ const CATALOG: Record<BackendLocale, Catalog> = {
     "errors.plugin.addFailed": "添加失败",
     "errors.plugin.installFailed": "安装失败",
     "errors.plugin.noQrLogin": "该插件未声明 qrLogin 能力(不支持扫码登录)",
+    "errors.plugin.noRuntimeInfo": "该插件未声明运行时信息面板",
     "errors.plugin.badActionMethod": "非法的 action method: {method}",
     "errors.plugin.noQrMethod": "插件未实现 {method}",
 
@@ -285,6 +286,7 @@ const CATALOG: Record<BackendLocale, Catalog> = {
     "errors.plugin.addFailed": "Add failed",
     "errors.plugin.installFailed": "Install failed",
     "errors.plugin.noQrLogin": "Plugin does not declare the qrLogin capability (QR login not supported)",
+    "errors.plugin.noRuntimeInfo": "Plugin does not declare a runtime info panel",
     "errors.plugin.badActionMethod": "Invalid action method: {method}",
     "errors.plugin.noQrMethod": "Plugin does not implement {method}",
 

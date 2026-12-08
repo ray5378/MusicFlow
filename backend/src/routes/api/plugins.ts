@@ -43,6 +43,7 @@ import {
   uuidv4,
 } from "./shared.js";
 import { isQrActionMethod, withImageDataUrl } from "../../plugins/qrAction.js";
+import { getPluginImpl } from "../../plugins/registry.js";
 import { BUILTIN_PLAYER_PAGE_IDS } from "../../plugins/builtins.js";
 import { MA_RENDERER_ID } from "../../services/plugin/renderers/ma.js";
 import { clearPluginNotices } from "../../plugins/notices.js";
@@ -289,6 +290,58 @@ app.get("/v1/plugins/:id/job", adminMiddleware, (c) => {
 
 // ==================== 插件 action(扫码登录等交互) ====================
 const actionLog = createLogger("PLUGIN-ACTION");
+
+// GET /v1/plugins/:id/runtime —— 插件运行时信息(配置页只读键值块)
+//
+// 由 manifest.runtimeInfo=true 的插件声明；内容来自插件的可选方法 runtimeInfo()。
+// 纯只读探测：不改任何配置、不下发设备命令(方法本身由插件保证无副作用)。
+// 前端只看 manifest 字段决定是否调用/渲染，不写死插件 id(守卫规则1)。
+//
+// 语义：
+//   - 插件未注册 / 未启用 → 404，前端不渲染面板(静默)；
+//   - manifest 未声明 runtimeInfo → 400，便于发现误配置；
+//   - 实现未提供 runtimeInfo() → 返回空 info(前端显示「暂无信息」)；
+//   - 方法抛错 → 500 + 错误信息，前端显示「获取失败」(不白屏)。
+app.get("/v1/plugins/:id/runtime", adminMiddleware, async (c) => {
+  const id = c.req.param("id");
+  if (!id) return c.json(apiError(BusinessErrorCode.INVALID_PARAM, "errors.plugin.idRequired"), 400);
+  const manifest = getPluginManifest(id);
+  if (!manifest) {
+    return c.json(apiError(BusinessErrorCode.NOT_FOUND, "errors.plugin.notFound"), 404);
+  }
+  if (!manifest.runtimeInfo) {
+    return c.json(
+      apiError(BusinessErrorCode.INVALID_PARAM, "errors.plugin.noRuntimeInfo"),
+      400,
+    );
+  }
+  const impl = getPluginImpl(id);
+  const fn = impl?.runtimeInfo;
+  if (typeof fn !== "function") {
+    return c.json({ success: true, info: {} });
+  }
+  try {
+    const info = await fn.call(impl);
+    // 归一化：只放标量，避免把任意对象塞给前端
+    const out: Record<string, string | number | boolean> = {};
+    if (info && typeof info === "object") {
+      for (const [k, v] of Object.entries(info)) {
+        if (typeof v === "string" || typeof v === "number" || typeof v === "boolean") {
+          out[String(k)] = v;
+        } else if (v !== null && v !== undefined) {
+          out[String(k)] = String(v);
+        }
+      }
+    }
+    return c.json({ success: true, info: out });
+  } catch (e: any) {
+    actionLog.error(`插件 ${id} runtimeInfo 失败: ${e?.message || e}`);
+    return c.json(
+      apiError(BusinessErrorCode.UPSTREAM_ERROR, e?.message || "errors.plugin.fetchFailed"),
+      apiErrorStatus(BusinessErrorCode.UPSTREAM_ERROR),
+    );
+  }
+});
 
 // POST /v1/plugins/:id/action  body: { method: "startBind"|"pollBind"|"cancelBind", params?: object }
 // 配置页 type:"action" 按钮的统一后端入口:调插件方法 → 归一化 QrPayload → 前端通用
