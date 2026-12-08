@@ -1035,6 +1035,7 @@
     "deleteDeviceConfirm": "Delete this device? It will also be removed from all groups",
     "deleteDeviceConfirmShort": "Delete this device?",
     "noDlnaDevices": "No DLNA devices found. Make sure a device has DLNA enabled and is on the same LAN, then click Scan to rediscover.",
+    "maNotConfigured": "Music Assistant is not configured: players are discovered and controlled by MA. Go to Settings → Plugins → Music Assistant backend, fill in the MA URL and token, then save to reconnect automatically.",
     "airplayDevices": "AirPlay Devices",
     "airplayBuffer": "Buffer",
     "airplayBufferTitle": "AP2 Buffer Depth",

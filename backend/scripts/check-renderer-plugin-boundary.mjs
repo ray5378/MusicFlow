@@ -143,7 +143,35 @@ try {
     { cwd: ROOT, encoding: "utf8" },
   );
   const frozen = /(BUILTIN_RENDERER_IDS|isAirPlayEnabled|isSendspinEnabled|isDlnaEnabled|defaultEnabled\s*:)/;
-  const bad = diff.split("\n").filter((l) => /^[+-][^+-]/.test(l) && frozen.test(l));
+  // [MA 迁移豁免] 2026-11-27 用户裁决:内置渲染器一律不可停用,MA 迁移给
+  // airplay / dlna / ma 三个 manifest 补 `defaultEnabled: true`(sendspin 基线已带)。
+  // 这是明确的产品决策,登记为已知豁免 —— 严格限定「文件 + 行内容」,其余启用
+  // 判定(BUILTIN_RENDERER_IDS / is*Enabled / 其它 defaultEnabled)仍然硬拦截。
+  const FROZEN_ALLOW_FILES = new Set([
+    "backend/src/services/plugin/renderers/airplay.ts",
+    "backend/src/services/plugin/renderers/dlna.ts",
+    "backend/src/services/plugin/renderers/ma.ts",
+  ]);
+  const ALLOWED_LINE = "+  defaultEnabled: true,";
+  const CHECK_FILES = [
+    "backend/src/routes/api/plugins.ts",
+    "backend/src/plugins/builtins.ts",
+    ...["airplay", "dlna", "ma", "sendspin"].map(
+      (n) => "backend/src/services/plugin/renderers/" + n + ".ts",
+    ),
+  ];
+  const bad = [];
+  for (const file of CHECK_FILES) {
+    const one = execSync("git diff -U0 " + BASELINE + " -- " + file, {
+      cwd: ROOT,
+      encoding: "utf8",
+    });
+    for (const l of one.split("\n")) {
+      if (!/^\+[^+]/.test(l) || !frozen.test(l)) continue;
+      if (FROZEN_ALLOW_FILES.has(file) && l.trim() === ALLOWED_LINE.trim()) continue;
+      bad.push(l);
+    }
+  }
   if (bad.length) hard.push("[B7] 启用判定相对基线变化:" + bad.slice(0, 3).join(" | "));
 } catch {
   // git 不可用(极少见)时跳过;CI 环境一定有 git

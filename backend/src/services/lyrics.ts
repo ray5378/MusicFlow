@@ -113,6 +113,23 @@ interface SongRow {
 const lrcCache = new Map<string, { content: string | null; at: number }>();
 const CACHE_TTL = 10 * 60 * 1000; // 10 min
 
+// [2026-12-08 15min 采样] UI 侧按需歌词搜索的超时护栏。
+// 证据：240 采样 15min 内 3 次 GET /getLyricsBySongId 慢请求 5821/8875/5998ms
+// (budget=1000)，根因是内置 tag-provider 的 host.http=proxyFetch 无超时，
+// firstAvailable 串行遍历四平台候选，任一平台挂起即累计到 6~9s。
+// 与 fetch/orchestrator.ts 同款 withTimeout 模式（其预算 10s）；8s 是 UI 交互硬上限（用户定调，
+// 正常搜索 ms 级，挂起的 provider 8s 后按无歌词兜底，不让前端无限等）。
+const ONDEMAND_LYRIC_TIMEOUT_MS = 8_000;
+function withTimeout<T>(p: Promise<T>, ms: number): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const guard = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`lyric on-demand timeout after ${ms}ms`)), ms);
+  });
+  return Promise.race([p, guard]).finally(() => {
+    if (timer) clearTimeout(timer);
+  });
+}
+
 // Periodically evict expired entries so the in-memory cache doesn't grow
 // unbounded (the TTL above is otherwise only enforced lazily on read).
 const lrcCacheSweep = setInterval(() => {
@@ -291,15 +308,25 @@ export async function fetchLrcForSong(song: SongRow): Promise<string | null> {
     // (go-music-dl 的搜索回退需要 source 判断"本平台优先",否则只能盲目多平台搜索)。
     let sourceData: any = null;
     try { sourceData = JSON.parse((song as any).sourceData || "{}"); } catch {}
-    const fromProviders = await searchLyrics({
-      url: song.url,
-      duration: song.duration,
-      title: song.title,
-      artist: song.artist,
-      album: song.album,
-      source: sourceData?.source || undefined,
-      extra: sourceData?.extra || null,
-    });
+    let fromProviders: string | null = null;
+    try {
+      fromProviders = await withTimeout(
+        searchLyrics({
+          url: song.url,
+          duration: song.duration,
+          title: song.title,
+          artist: song.artist,
+          album: song.album,
+          source: sourceData?.source || undefined,
+          extra: sourceData?.extra || null,
+        }),
+        ONDEMAND_LYRIC_TIMEOUT_MS,
+      );
+    } catch {
+      // 超时按「无歌词」兜底，避免前端卡 6~9s；原搜索 promise 在后台自然结束。
+      log.warn(`[lyrics] 在线歌词搜索超时(>${ONDEMAND_LYRIC_TIMEOUT_MS}ms),按无歌词处理 song=${song.id}`);
+      fromProviders = null;
+    }
     if (fromProviders && !lrcBelongsToSong(fromProviders, song as any)) {
       // provider 按 id 取回来的也可能是别的歌(服务端 id 串了)—— 不校验就会把错词写进库里。
       log.warn(

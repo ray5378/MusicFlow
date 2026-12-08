@@ -17,6 +17,7 @@
 import { Bonjour, Service, Browser } from "bonjour-service";
 import net from "node:net";
 import { createLogger } from "../../utils/logger.js";
+import { isMaBackend } from "../ma/config.js";
 import { bridgeHealth } from "./bridgeHealth.js";
 import { isIpLiteral, selectRoutableAddress } from "./hostAddr.js";
 import { getSetting, setSetting } from "../settings.js";
@@ -510,6 +511,8 @@ function upsert(svc: Service, available = true): void {
 
 /** Start continuous mDNS browsing for AirPlay receivers. Idempotent. */
 export function startAirPlayDiscovery(): void {
+  // MA 模式:设备由 MA 发现,本进程不再开 mDNS(见 services/ma/devices.ts)。
+  if (isMaBackend()) return;
   if (browser) return;
   try {
     bonjour = new Bonjour();
@@ -611,6 +614,8 @@ function spinQuery(lifeMs: number, onHit: (svc: Service) => void, type: "raop" |
  *  所以点完「扫描」马上能看到刚上电的接收端 —— 语义与 DLNA 的 `POST /v1/dlna/scan` 一致。
  *  discovery 未运行(插件关闭 / mDNS 不可用)时直接 resolve,由调用方回当前列表。 */
 export function rescanAirPlayDevices(windowMs = 2500): Promise<void> {
+  // MA 模式:扫描由 MA 负责;设备同步在后台每 60s 兜底刷新。
+  if (isMaBackend()) return Promise.resolve();
   const bj = bonjour;
   if (!bj) return Promise.resolve();
   return new Promise<void>((resolve) => {
@@ -720,4 +725,59 @@ export function addPersistedAirPlayDevice(dev: AirPlayDevice): void {
 export function removeAirPlayDevice(id: string): void {
   devices.delete(id);
   raopIds.delete(normalizeAp2DeviceId(id));
+}
+
+/** MA 模式下的设备来源：用 MA `players/all` 的结果驱动同一份内存设备表。
+ *
+ * 与 mDNS 路径共用设备行（host/port/能力、`airplay_devices` 里的别名/禁用状态）：
+ *  - 已存在设备只更新 name/available，不覆盖用户配置；
+ *  - 在线状态变化才发 alive/byebye（与 mDNS 同口径）；
+ *  - 本轮未出现的设备置离线并保留，用户仍可在播放器页管理。
+ * 禁用的设备保持在表里，由 peer reconcile 统一过滤（与 native 一致）。 */
+export interface AirPlayDiscoveredDevice {
+  deviceId: string;
+  name: string;
+  available: boolean;
+}
+
+export function syncAirPlayDevicesFromMa(list: readonly AirPlayDiscoveredDevice[]): void {
+  const now = Date.now();
+  const seen = new Set<string>();
+  for (const item of list) {
+    const id = normalizeAp2DeviceId(item.deviceId);
+    if (!id) continue;
+    seen.add(id);
+    const existing = devices.get(id);
+    const wasKnown = !!existing;
+    const wasAvailable = !!existing?.available;
+    const dev: AirPlayDevice = existing ?? {
+      id,
+      name: item.name || id,
+      host: "",
+      port: 0,
+      supportsRsa: false,
+      supportsAp2: false,
+      lastSeen: now,
+      available: false,
+    };
+    dev.name = item.name || dev.name;
+    dev.available = item.available;
+    if (item.available) dev.lastSeen = now;
+    if (persist) {
+      const merged = persist(dev, item.available);
+      if (merged) {
+        dev.alias = merged.alias;
+        dev.disabled = merged.disabled;
+      }
+    }
+    devices.set(id, dev);
+    if (dev.available && (!wasKnown || !wasAvailable)) emit({ type: "alive", device: dev });
+    else if (!dev.available && wasAvailable) emit({ type: "byebye", id });
+  }
+  for (const d of Array.from(devices.values())) {
+    if (seen.has(d.id) || !d.available) continue;
+    d.available = false;
+    if (persist) persist(d, false);
+    emit({ type: "byebye", id: d.id });
+  }
 }

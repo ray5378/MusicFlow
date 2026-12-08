@@ -30,6 +30,11 @@ import { sendspinGroupName } from "../sendspin/playerCore.js";
 import { PlaybackState, type PlayerState, type ProtocolPlayer, type QueueItem } from "../player/types.js";
 import { normalizePlayContext, type PlayContext, type PlayBridge, type PlayMediaOptions } from "../player/playContext.js";
 import { createLogger } from "../../utils/logger.js";
+import { isMaBackend } from "../ma/config.js";
+import { getMaDeviceSync } from "../ma/runtime.js";
+import { createMaProtocolPlayer, type MaPlaybackSource } from "../ma/player.js";
+import { createAirPlaySession } from "../airplay/session.js";
+import { mintStableMemStreamUrl } from "../source/stableStreamToken.js";
 import { randomBytes } from "node:crypto";
 import { toDecisecond } from "../../utils/progressPrecision.js";
 
@@ -815,6 +820,18 @@ export async function getOnlineAirplayIdsTolerant(groupId: string): Promise<stri
 
 /** 组是否有任一在线成员(dlna / airplay / sendspin 任一)。QC 结束抑制/看门狗悬挂判定用。 */
 export function hasOnlineMember(groupId: string): boolean {
+  // MA 模式：在线判定以 MA 设备快照为准（本进程没有 sendspin 客户端连接；
+  // 否则纯 Sendspin 组会被看门狗误判「全部离线」而中断挂起）。
+  if (isMaBackend()) {
+    const group = getGroupManager().get(groupId);
+    if (!group) return false;
+    const devices = getMaDeviceSync()?.currentDevices ?? [];
+    return group.memberIds.some((member) => {
+      const ref = splitMemberId(member);
+      if (!ref || (ref.kind !== "airplay" && ref.kind !== "sendspin")) return false;
+      return devices.some((d) => d.kind === ref.kind && d.deviceId === ref.id && d.available);
+    });
+  }
   if (getOnlineMemberIds(groupId).length > 0) return true;
   if (getOnlineAirplayIds(groupId).length > 0) return true;
   return getOnlineSendspinIds(groupId).length > 0;
@@ -881,7 +898,58 @@ export function isGroupBridgeSessionAttached(groupId: string, deviceId: string):
   return g.memberIds.includes(`airplay:${deviceId}`);
 }
 
+/** MA 模式下的群组播放器：MusicFlow 管组定义，MA 的 sync_group 执行同步播放。
+ *
+ *  - 组/成员/音量的实际下发由 `ma/groups.ts` 做差异同步（这里每次操作现确保一次）；
+ *  - 出流按 leader kind 现选（混合组 Sendspin 优先，见文档 §2.3）；
+ *  - `selectMaGroupLeader` / source 模块用动态导入：避免 sendspin 子进程初始化链
+ *    被 settings/DB/online 模块拉进来（TDZ，见 2026-12-07 T3 事故）。
+ */
+function createMaGroupPlayer(groupId: string): ProtocolPlayer {
+  const ensureTarget = async (): Promise<string> => {
+    const { ensureMaGroupPlayer } = await import("../ma/groups.js");
+    return ensureMaGroupPlayer(groupId);
+  };
+
+  const source: MaPlaybackSource = {
+    mint: async (item, baseUrl) => {
+      const { selectMaGroupLeader, resolveMaGroupMembers } = await import("../ma/groups.js");
+      // 快照里成员短暂 available=false（重连/心跳抖动）时仍要能起流：此时退回
+      // 「组内第一个可识别的成员」而不是抛错 —— 否则一次成员状态抖动就会让
+      // 组换曲失败、整组停下（用户要求：成员状态变化不得改变组）。
+      const leader = selectMaGroupLeader(groupId) ?? resolveMaGroupMembers(groupId)[0];
+      if (!leader) throw new Error(`组内没有在线的 MA 成员: ${groupId}`);
+      if (leader.kind === "airplay") {
+        return createAirPlaySession(item.songId, leader.deviceId, baseUrl).streamUrl;
+      }
+      // [2026-12-08 稳定地址] 与单设备 mint 同款：只铸无状态签名 URL，取字节下沉到
+      // /rest/membuf/:token 请求时(预取命中 → 内存直出;miss → 回源整曲,单飞去重)。
+      // 旧的「mint 时整曲下载 + 随机 token」在 MF 重启后全是死链 —— MA 每 10s 重试
+      // 恒 403，MA 侧表现为整组无法播放(240 事故)。URL 只由 songId 决定 ⇒ 恒定。
+      // ⚠️ 必须用传入的 baseUrl 拼对外地址，绝不用 loopbackBase()：MA 是独立容器。
+      return mintStableMemStreamUrl(baseUrl, item.songId);
+    },
+    query: async (): Promise<Record<string, string>> => {
+      const { selectMaGroupLeader } = await import("../ma/groups.js");
+      return selectMaGroupLeader(groupId)?.kind === "sendspin"
+        ? {
+            musicflow_sendspin_bit_depth: "16",
+            musicflow_sendspin_sample_rate: "48000",
+            musicflow_sendspin_channels: "2",
+          }
+        : {};
+    },
+  };
+
+  return createMaProtocolPlayer("sendspin", "", source, {
+    playerId: `group:${groupId}`,
+    resolveTarget: ensureTarget,
+    groupVolume: true,
+  });
+}
+
 export function createGroupProtocolPlayer(groupId: string): ProtocolPlayer {
+  if (isMaBackend()) return createMaGroupPlayer(groupId);
   const playerId = `group:${groupId}`;
 
   async function fanOut(
@@ -1531,6 +1599,27 @@ export async function getGroupStatus(groupId: string): Promise<{
   // 消费端据此显示"正在缓冲",而不是"已停止"(进而停止校准或触发重播)。
   if (isGroupSourcePending(groupId)) {
     return { state: "BUFFERING", position: 0, duration: 0, volume: persistedVolume, muted: false, updatedAt: Date.now() };
+  }
+  // MA 模式：组状态直接读 MA 组队列（native 的 sendspin 泵/桥在 MA 模式下不存在）。
+  if (isMaBackend()) {
+    const st = await createMaGroupPlayer(groupId).pollState();
+    const state = st.unavailable
+      ? "STOPPED"
+      : st.playbackState === PlaybackState.PLAYING
+        ? "PLAYING"
+        : st.playbackState === PlaybackState.PAUSED
+          ? "PAUSED"
+          : st.playbackState === PlaybackState.BUFFERING
+            ? "BUFFERING"
+            : "STOPPED";
+    return {
+      state,
+      position: Math.max(0, st.position || 0),
+      duration: Math.floor(st.duration || 0),
+      volume: persistedVolume,
+      muted: false,
+      updatedAt: st.updatedAt,
+    };
   }
   const leader = getGroupLeader(groupId);
   if (!leader) {

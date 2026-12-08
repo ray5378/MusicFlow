@@ -1,7 +1,7 @@
 import { Hono } from "hono";
 import { db } from "../../db/index.js";
 import { users, songs, albums, artists, playlists, playlistSongs, userFavoriteSongs, userFavoriteAlbums, userFavoriteArtists, playlistFavorites, playHistory, mediaSources, userRatings, userPlayQueues } from "../../db/schema.js";
-import { eq, like, sql, or, and, isNotNull, inArray, desc, gt, ne } from "drizzle-orm";
+import { eq, like, sql, or, and, isNotNull, inArray, asc, desc, gt, ne } from "drizzle-orm";
 import fs from "fs";
 import path from "node:path";
 import os from "node:os";
@@ -776,12 +776,17 @@ function getAlbumListData(c: any) {
   }
 
   // alphabetical* 与未知 type:保持原 JS 全量路径(排序规则需与原 localeCompare 语义一致)。
-  let allAlbums = db.select().from(albums).all();
-  switch (type) {
-    case "alphabeticalByName": allAlbums.sort((a, b) => (a.name || "").localeCompare(b.name || "")); break;
-    case "alphabeticalByArtist": allAlbums.sort((a, b) => (a.artist || "").localeCompare(b.artist || "")); break;
+  // 字母序两条分支改为走 idx_albums_name 索引排序 + limit/offset。
+  // 未识别的 type 也按名称有序返回(原实现是整表捞回 + JS localeCompare,
+  // 与上面 search 分支同一类问题)。
+  if (type === "alphabeticalByArtist") {
+    return { paged: db.select().from(albums)
+      .orderBy(asc(albums.artist), asc(albums.name), asc(albums.id))
+      .limit(size).offset(offset).all(), user };
   }
-  return { paged: paginate(allAlbums, offset, size), user };
+  return { paged: db.select().from(albums)
+    .orderBy(asc(albums.name), asc(albums.id))
+    .limit(size).offset(offset).all(), user };
 }
 
 restRoutes.get("/getAlbumList", permMiddleware(PERM.LIBRARY_BROWSE), (c) => {
@@ -815,6 +820,8 @@ const searchHandler = (c: any) => {
   let foundSongs: any[];
   let foundAlbums: any[];
   let foundArtists: any[];
+  // true 表示三个结果集已在 SQL 层完成排序 + limit/offset,返回时不能再切片。
+  let pagedInSql = false;
 
   if (query === "" || query === '""') {
     // Empty query: return everything (used by clients to page through the whole library).
@@ -825,8 +832,11 @@ const searchHandler = (c: any) => {
     // 只投影 songToChild 实际用到的列,避开 source_data/stream_headers/cache_path
     // 等大文本列 —— 整库翻页不会再把整张 songs 表的文本载荷都拉进内存(排序/分页
     // 语义不变:标题按 localeCompare 排)。
-    // 不下推 SQL LIMIT/OFFSET 的原因:localeCompare 是 locale 感知排序(与 /v1/artists
-    // 同理,SQLite ORDER BY 会破坏中文顺序),只对当页排序会改变全局排序语义。
+    // 排序与分页下推 SQL:走 idx_songs_kind_title(kind,title) 索引有序扫描,深 offset
+    // 也只按索引步进。此处刻意放弃 localeCompare 的拼音序 —— 本接口的消费者是程序
+    // (HA 卡片/集成按 songOffset 翻页),只要求顺序稳定不重不漏;且 Web 歌曲页
+    // (buildSongsPage)本来就是 SQL ORDER BY title,两处保持一致比各自拼音序更重要。
+    // 15 万行整表反序列化 + JS 排序实测会让单次搜索占满事件循环,是本轮卡死的同类根因。
     foundSongs = db.select({
       id: songs.id,
       albumId: songs.albumId,
@@ -850,23 +860,45 @@ const searchHandler = (c: any) => {
       albumArtist: songs.albumArtist,
       composer: songs.composer,
       createdAt: songs.createdAt,
-    }).from(songs).where(eq(songs.kind, "music")).all().sort((a, b) => (a.title || "").localeCompare(b.title || ""));
-    foundAlbums = db.select().from(albums).all();
-    foundArtists = db.select().from(artists).all();
+    }).from(songs).where(eq(songs.kind, "music"))
+      .orderBy(asc(songs.title), asc(songs.id))
+      .limit(songCount).offset(songOffset).all();
+    foundAlbums = db.select().from(albums)
+      .orderBy(asc(albums.name), asc(albums.id))
+      .limit(albumCount).offset(albumOffset).all();
+    foundArtists = db.select().from(artists)
+      .orderBy(asc(artists.name), asc(artists.id))
+      .limit(artistCount).offset(artistOffset).all();
+    pagedInSql = true;
   } else if (isId) {
     foundSongs = db.select().from(songs).where(and(eq(songs.id, query.trim()), eq(songs.kind, "music"))).all();
     foundAlbums = db.select().from(albums).where(eq(albums.id, query.trim())).all();
     foundArtists = db.select().from(artists).where(eq(artists.id, query.trim())).all();
   } else {
-    foundSongs = db.select().from(songs).where(and(eq(songs.kind, "music"), or(like(songs.title, q), like(songs.artist, q), like(songs.album, q)))).all();
-    foundAlbums = db.select().from(albums).where(or(like(albums.name, q), like(albums.artist, q))).all();
-    foundArtists = db.select().from(artists).where(like(artists.name, q)).all();
+    // LIKE 本身走不了前缀索引(两侧通配),但至少把 limit/offset 下推,
+    // 不再把整个命中集捞进内存再切一页。
+    foundSongs = db.select().from(songs)
+      .where(and(eq(songs.kind, "music"), or(like(songs.title, q), like(songs.artist, q), like(songs.album, q))))
+      .orderBy(asc(songs.title), asc(songs.id))
+      .limit(songCount).offset(songOffset).all();
+    foundAlbums = db.select().from(albums)
+      .where(or(like(albums.name, q), like(albums.artist, q)))
+      .orderBy(asc(albums.name), asc(albums.id))
+      .limit(albumCount).offset(albumOffset).all();
+    foundArtists = db.select().from(artists)
+      .where(like(artists.name, q))
+      .orderBy(asc(artists.name), asc(artists.id))
+      .limit(artistCount).offset(artistOffset).all();
+    pagedInSql = true;
   }
 
+  const songSlice = pagedInSql ? foundSongs : paginate(foundSongs, songOffset, songCount);
+  const albumSlice = pagedInSql ? foundAlbums : paginate(foundAlbums, albumOffset, albumCount);
+  const artistSlice = pagedInSql ? foundArtists : paginate(foundArtists, artistOffset, artistCount);
   return {
-    song: paginate(foundSongs, songOffset, songCount).map(s => songToChild(s, starredSet)),
-    album: paginate(foundAlbums, albumOffset, albumCount).map(a => albumToID3(a, getAlbumStarredSet(user?.id))),
-    artist: paginate(foundArtists, artistOffset, artistCount).map(a => artistToID3(a, getArtistStarredSet(user?.id))),
+    song: songSlice.map(s => songToChild(s, starredSet)),
+    album: albumSlice.map(a => albumToID3(a, getAlbumStarredSet(user?.id))),
+    artist: artistSlice.map(a => artistToID3(a, getArtistStarredSet(user?.id))),
   };
 };
 
@@ -878,8 +910,12 @@ restRoutes.get("/getSongsByGenre", permMiddleware(PERM.LIBRARY_BROWSE), (c) => {
   const count = parseInt(getParam(c, "count") || "10") || 10;
   const offset = parseInt(getParam(c, "offset") || "0") || 0;
   const user = c.get("user");
-  const allSongs = db.select().from(songs).where(and(eq(songs.genre, genre), eq(songs.kind, "music"))).all();
-  return c.json(ok({ songsByGenre: { song: paginate(allSongs, offset, count).map(s => songToChild(s, getStarredSet(user?.id))) } }));
+  // 按流派取歌:sort 下推 + 分页下推(原来整表捞回再 paginate)。
+  const pageSongs = db.select().from(songs)
+    .where(and(eq(songs.genre, genre), eq(songs.kind, "music")))
+    .orderBy(asc(songs.title), asc(songs.id))
+    .limit(Math.min(500, count)).offset(offset).all();
+  return c.json(ok({ songsByGenre: { song: pageSongs.map(s => songToChild(s, getStarredSet(user?.id))) } }));
 });
 
 restRoutes.get("/getRandomSongs", permMiddleware(PERM.LIBRARY_BROWSE), (c) => {
@@ -1331,13 +1367,28 @@ restRoutes.get("/getStarred2", permMiddleware(PERM.FAVORITES_MANAGE), (c) => {
   const slice = size > 0 ? ordered.slice(offset, offset + size) : ordered;
   // Only fetch the songs on the requested page (not the whole favorite list),
   // so a library with thousands of starred tracks doesn't pull them all at once.
-  const favSongs = slice.map(f => { const song = db.select().from(songs).where(and(eq(songs.id, f.songId), eq(songs.kind, "music"))).get(); return song ? songToChild(song, starredSet) : null; }).filter(Boolean);
+  // [2026-12-08 治本] 保留本页原始行以便收集 groupKey(已建索引列):下方组成员行查询
+  // 若按 group_id 过滤会走 SCAN songs 全表扫(240 实测 15 万行 595ms),改用
+  // group_key 索引筛选 + group_id 精确过滤后 5.8ms,且 240 全库验证分组等价。
+  const resolvedSongs = slice
+    .map(f => db.select().from(songs).where(and(eq(songs.id, f.songId), eq(songs.kind, "music"))).get())
+    .filter((s): s is NonNullable<typeof s> => Boolean(s));
+  const favSongs = resolvedSongs.map(s => songToChild(s, starredSet));
   // 组内多源:一次查询收藏页内所有 group_id 的成员行,按组合并附加
   // (前端收藏页据此合并展示同一首歌的本地/WebDAV/平台多源)
-  const favGroupIds = [...new Set(favSongs.filter((s: any) => s.groupId).map((s: any) => s.groupId as string))];
+  const favGroupIds = [...new Set(resolvedSongs.map(s => (s as any).groupId as string | null).filter(Boolean))] as string[];
+  const favGroupKeys = [...new Set(resolvedSongs.map(s => (s as any).groupKey as string | null).filter(Boolean))] as string[];
   if (favGroupIds.length) {
     try {
-      const memberRows = db.select().from(songs).where(inArray(songs.groupId, favGroupIds)).all();
+      // [2026-12-08 治本] group_id 无索引 → 15 万行全表扫(240 实测 595ms,三个并发
+      // 收藏页请求叠加 + 写库竞争放大到 4~6s,撞窗时把切歌 cast 起点一并拖住)。
+      // group_key 有 idx_songs_group_key 索引:先按 key 走索引缩小候选,再用 group_id
+      // 精确过滤保证语义不变 —— group_key 与 group_id 并非一一对应(240 全库 1541
+      // 个 key 跨多个 id),只按 key 查会多带 5 行污染组内多源,故两条件必须同时用。
+      // 实测 595ms → 5.8ms,成员行 284 条零漏零多。
+      const memberRows = favGroupKeys.length
+        ? db.select().from(songs).where(and(inArray(songs.groupKey, favGroupKeys), inArray(songs.groupId, favGroupIds))).all()
+        : db.select().from(songs).where(inArray(songs.groupId, favGroupIds)).all();
       attachGroupSources(favSongs as any, memberRows, resolveSongCover);
     } catch (e) {
       log.error("收藏页组内多源查询失败", { err: (e as Error)?.message || e });
@@ -2853,7 +2904,14 @@ restRoutes.get("/dlna/stream/:token", async (c) => {
       signal: c.req.raw.signal,
     });
   }
-  const castSession = resolveCastSession(token);
+  // 会话表是进程内存:MF 重启后表空,而 MA 队列项里存的 URL 不变 ⇒ 旧的随机 token
+  // 恒 403(240 事故正解)。退回无状态签名 token,同一 (歌, 设备) 永久可解。
+  let castSession = resolveCastSession(token);
+  if (!castSession) {
+    const { resolveStableStreamToken } = await import("../../services/source/stableStreamToken.js");
+    const stable = resolveStableStreamToken(token, "cast");
+    if (stable?.deviceId) castSession = { songId: stable.songId, deviceId: stable.deviceId };
+  }
   if (!castSession) return c.text("Invalid or expired cast token", 403);
   // 出流在走 = 这台设备活着 → 登记给发现侧，避免它因 SSDP 漏报被从三端列表剪掉。
   return noteActivityStream(
@@ -2905,13 +2963,23 @@ restRoutes.get("/download", permMiddleware(PERM.LIBRARY_STREAM), async (c) => {
 // ==================== 整曲内存缓冲回环出流(batch44) ====================
 // ffmpeg 的「内存缓冲输入端」:resolveTranscodeInput 把网络源整曲取进内存后在此注册,
 // (位置注意:本路由必须留在 P2-6 结构锁各文本切片覆盖范围之外 —— Accept-Ranges 是锁内的禁用字样。)
-// ffmpeg 经回环 token URL 取字节(支持 Range —— 输入侧定位零上游往返)。无鉴权:
-// token 16 字节随机,信任模型与 dlna 回环流 token 的 raw 分支一致(仅本机回环消费)。
+// ffmpeg 经回环 token URL 取字节(支持 Range —— 输入侧定位零上游往返)。无鉴权,
+// 两种 token 都在 handler 内自校验:①进程内随机 token(预取/缓冲出来的回环地址);
+// ②无状态签名 token(MA 队列项专用 —— 必须跨重启恒定,否则 MA 重启后恒 403,
+//   见 services/source/stableStreamToken.ts 与文档 §7.1-G)。
 restRoutes.get("/membuf/:token", async (c) => {
+  const token = c.req.param("token");
   const { resolveMemStream } = await import("../../services/source/bufferedFetch.js");
-  const entry = resolveMemStream(c.req.param("token"));
-  if (!entry) return c.text("Invalid or expired membuf token", 403);
-  return serveMemStreamResponse(c, entry);
+  const entry = resolveMemStream(token);
+  if (entry) return serveMemStreamResponse(c, entry);
+  // 无状态签名 token(2026-12-08):mint 时不再下载字节、也不再依赖进程内表项,
+  // 因此 MF 重启后 MA 队列里那条 URL 依旧有效 —— miss 分支就在这里现取。
+  const { resolveStableStreamToken } = await import("../../services/source/stableStreamToken.js");
+  const stable = resolveStableStreamToken(token, "mem");
+  if (!stable) return c.text("Invalid or expired membuf token", 403);
+  const fetched = await ensureSongMemStream(stable.songId);
+  if (!fetched) return c.text("Source unavailable", 502);
+  return serveMemStreamResponse(c, fetched);
 });
 
 /** 内存缓冲条目的 HTTP 出流(Range 支持)。**单一真源**,两条消费路径共用:
@@ -2951,6 +3019,51 @@ async function serveMemStreamResponse(
     });
   }
   return new Response(new Uint8Array(entry.buf), { status: 200, headers: { ...base, "Content-Length": String(total) } });
+}
+
+// ==================== 稳定地址取字节(2026-12-08) ====================
+// `/rest/membuf/<签名 token>` 的 miss 分支:URL 只带 songId,字节在这里现取。
+// 顺序与旧 mint 完全一致(预取命中 → 内存直出;miss → 整曲回源并登记内存),
+// 只是把时机从「mint 时」挪到「请求时」—— 这正是「跨重启有效」的来源。
+// ⚠️ 必须单飞:MA 拉不到流时每 10s 重试一次,并发多份整曲下载会把上游打满。
+const songMemInflight = new Map<string, Promise<{ buf: Buffer; mime?: string } | null>>();
+
+async function ensureSongMemStream(songId: string): Promise<{ buf: Buffer; mime?: string } | null> {
+  const [{ prefetchToken }, { resolveMemStream, registerMemStream }] = await Promise.all([
+    import("../../services/source/prefetchCache.js"),
+    import("../../services/source/bufferedFetch.js"),
+  ]);
+  const hitToken = prefetchToken(songId);
+  const hit = hitToken ? resolveMemStream(hitToken) : null;
+  if (hit) {
+    log.info(`[membuf] 稳定地址命中预取 song=${songId} bytes=${hit.buf.length}`);
+    return hit;
+  }
+  const pending = songMemInflight.get(songId);
+  if (pending) return pending;
+  const task = (async () => {
+    const { resolvePlayableRow, fetchRowBytes } = await import("../../services/source/resolveAudio.js");
+    const resolved = await resolvePlayableRow(songId);
+    if (!resolved.row) {
+      log.warn(`[membuf] 稳定地址回源失败 song=${songId} reason=${resolved.reason}`);
+      return null;
+    }
+    const row = resolved.row;
+    const bytes = await fetchRowBytes(row);
+    if (!bytes || bytes.length === 0) {
+      log.warn(`[membuf] 稳定地址回源 0 字节 song=${songId} row=${row.id}`);
+      return null;
+    }
+    const mime = MIME_MAP[row.suffix || ""] || "audio/flac";
+    // 登记一次,后续 Range 重连(seek / 输入定位)走内存,不再回源。
+    const token = registerMemStream(bytes, mime, { songId });
+    log.info(
+      `[membuf] 稳定地址回源 song=${songId} bytes=${bytes.length} mime=${mime} 登记=${token ? "ok" : "无空位(直出)"}`,
+    );
+    return (token ? resolveMemStream(token) : null) ?? { buf: bytes, mime };
+  })().finally(() => songMemInflight.delete(songId));
+  songMemInflight.set(songId, task);
+  return task;
 }
 
 // ==================== SMB 回环出流 ====================

@@ -27,6 +27,7 @@ import { getSetting, setSetting } from "../settings.js";
 import { getPlaybackSpeed, normalizePlaybackSpeed, contentToStreamSec, streamToContentSec } from "../player/playbackSpeed.js";
 import { getFlowProgress, flowRelativeContentSec } from "../player/flowProgress.js";
 import { createLogger } from "../../utils/logger.js";
+import { isMaBackend } from "../ma/config.js";
 import {
   type SeekGuard,
   SEEK_GUARD_MS,
@@ -327,6 +328,9 @@ function isSeekUnreliable(deviceId: string): boolean {
 let refreshInFlight: Promise<DlnaDevice[]> | null = null;
 
 export async function refreshDevices(timeoutMs = 4000): Promise<DlnaDevice[]> {
+  // MA 模式:设备由 MA 发现(services/ma/devices.ts),这里绝不能再发 SSDP 扫描 ——
+  // 两套发现会把对方刚写入的设备判离线。
+  if (isMaBackend()) return cachedDevices;
   if (refreshInFlight) return refreshInFlight;
   refreshInFlight = doRefreshDevices(timeoutMs).finally(() => { refreshInFlight = null; });
   return refreshInFlight;
@@ -546,6 +550,60 @@ export function deviceDisplayName(d: DlnaDevice): string {
 
 export function getCachedDevices(): DlnaDevice[] {
   return cachedDevices;
+}
+
+/** MA 模式下的设备来源：用 MA `players/all` 的结果驱动同一份 DLNA 设备缓存 + 表。
+ *
+ * id 已在 MA 适配层归一（去掉 `uuid:`），与 SSDP 解析一致，因此既有行（别名/禁用）
+ * 会被复用而不是分裂成两条。MA 模式没有 location / 控制地址 —— 播放由 MA 执行，
+ * 这里只需要「设备台账 + 在线状态」。本轮未出现的设备置离线并保留。 */
+export interface DlnaDiscoveredDevice {
+  deviceId: string;
+  name: string;
+  available: boolean;
+  manufacturer?: string;
+  model?: string;
+}
+
+export function syncDlnaDevicesFromMa(list: readonly DlnaDiscoveredDevice[]): void {
+  const now = Date.now();
+  const seen = new Set<string>();
+  for (const item of list) {
+    if (!item.deviceId) continue;
+    seen.add(item.deviceId);
+    const idx = cachedDevices.findIndex((d) => d.id === item.deviceId);
+    let dev: DlnaDevice;
+    if (idx >= 0) {
+      const prev = cachedDevices[idx];
+      dev = { ...prev, name: item.name || prev.name, lastSeen: now, available: item.available };
+      if (item.manufacturer) dev.manufacturer = item.manufacturer;
+      if (item.model) dev.model = item.model;
+      cachedDevices[idx] = dev;
+    } else {
+      dev = {
+        id: item.deviceId,
+        name: item.name || "未知设备",
+        location: "",
+        manufacturer: item.manufacturer,
+        model: item.model,
+        lastSeen: now,
+        available: item.available,
+      };
+      cachedDevices.push(dev);
+    }
+    // upsertDeviceRow 固定写 available=1 并保留 alias/disabled；离线设备随后回落。
+    upsertDeviceRow(dev);
+    if (!item.available) {
+      dev.available = false;
+      markDeviceOfflineInDb(dev.id);
+    }
+  }
+  for (const d of cachedDevices) {
+    if (seen.has(d.id) || !d.available) continue;
+    d.available = false;
+    markDeviceOfflineInDb(d.id);
+  }
+  getEventManager().emitDeviceListChanged(cachedDevices.length);
 }
 
 // ==================== Real-time SSDP wiring ====================

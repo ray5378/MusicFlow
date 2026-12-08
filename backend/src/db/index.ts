@@ -474,6 +474,10 @@ export function initDatabase() {
     -- 列表页滚动预取每块都要 ORDER BY 排序:title 无索引时整表排序是块延迟主因
     -- (Music 页 78k 行实测每块 ~95ms),补索引后走索引排序,深 offset 也接近 O(1)。
     CREATE INDEX IF NOT EXISTS idx_songs_title ON songs(title);
+    -- 分区隔离引入 kind='music' 之后,单列 idx_songs_title 不再被优化器选用
+    -- ("where kind=? order by title" 会退化成整表排序 + TEMP B-TREE)。
+    -- (kind,*) 复合索引统一放在下方 ensureStudyColumns 之后创建 —— songs.kind
+    -- 在老库由该步补列,提前建索引会 no such column 启动崩溃。
     -- 分区索引:音乐面列表/搜索恒带 kind='music';学习目录按 (源, 目录) 实时聚合。
     -- 注意:kind/source_id/rel_dir 由 ensureStudyColumns 在老库启动时补列,
     -- 索引必须在补列之后建(见下方 ensureStudyColumns 之后),否则老库启动即报 no such column。
@@ -866,7 +870,30 @@ export function initDatabase() {
     CREATE INDEX IF NOT EXISTS idx_songs_kind_source_dir ON songs(kind, source_id, rel_dir);
     CREATE INDEX IF NOT EXISTS idx_playlists_kind ON playlists(kind);
     CREATE INDEX IF NOT EXISTS idx_media_sources_kind ON media_sources(kind);
+
+    -- 列表页排序索引(首页默认序 / 表头点击排序)。缺这些索引时 ORDER BY 会退化
+    -- 成「kind 索引 + TEMP B-TREE 全排序」:15 万行生产库实测 title 4049ms、
+    -- artist 1758ms、album 424ms、duration 346ms;补齐后 1.2 / 1.1 / 5.0 / 0.9ms。
+    -- play_count 刻意不建:绝大多数行是 0、离散度极低,建索引后优化器反而要多做
+    -- 一次同值内排序,实测 445ms → 1979ms,保持无索引更优。
+    CREATE INDEX IF NOT EXISTS idx_songs_kind_title ON songs(kind, title);
+    CREATE INDEX IF NOT EXISTS idx_songs_kind_artist ON songs(kind, artist);
+    CREATE INDEX IF NOT EXISTS idx_songs_kind_album ON songs(kind, album);
+    CREATE INDEX IF NOT EXISTS idx_songs_kind_duration ON songs(kind, duration);
+    -- 专辑列表按艺术家排序:无索引时 SCAN albums + TEMP B-TREE(69k 行 535ms)
+    CREATE INDEX IF NOT EXISTS idx_albums_artist_name ON albums(artist, name);
   `);
+
+  // SQLite 统计信息会随数据增长而过期;过期后优化器会**挑错索引** —— 这是本轮
+  // 歌曲页卡死的诱因之一:ORDER BY created_at DESC 明明有 idx_songs_kind_created,
+  // 却因陈旧统计改走 idx_songs_kind_title + TEMP B-TREE(337ms vs 3.8ms)。
+  // PRAGMA optimize 只在检测到某表变化足够大时才重新采样,开销极小,适合每次启动;
+  // 批量入库/首次建库后可用 `ANALYZE` 全量重建(15 万行实测 1.4s)。
+  try {
+    sqlite.pragma("optimize");
+  } catch (e) {
+    log.warn(`PRAGMA optimize 失败(不影响启动): ${(e as Error)?.message}`);
+  }
 
   // Plugins (built-in and external drop-ins) are seeded from the unified catalog
   // at boot via registerBuiltinPlugins() — see plugins/registry.ts.

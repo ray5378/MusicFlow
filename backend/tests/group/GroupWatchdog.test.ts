@@ -41,6 +41,20 @@ const h = vi.hoisted(() => {
   return { devices, status, groupStore, groupOfDevice, memberCalls, qcRef, pcRef, fakeDlnaProtocol };
 });
 
+// [MA 迁移适配] rejoinMembers 现在经 resolveRendererDetailed → 插件工厂取播放器,
+// 不再直接 createDlnaProtocolPlayer。这里部分 mock:只把解析结果指回测试的 fake
+// DLNA player(保留 memberCalls 记录),其余导出(rendererResolveThrow 等)走真实实现。
+vi.mock("../../src/services/player/bindings.js", async (importOriginal) => {
+  const real = await importOriginal<typeof import("../../src/services/player/bindings.js")>();
+  return {
+    ...real,
+    resolveRendererDetailed: (deviceId: string) => ({
+      ok: true,
+      resolved: { player: h.fakeDlnaProtocol(deviceId) },
+    }),
+  };
+});
+
 vi.mock("../../src/services/dlna/control.js", () => ({
   createDlnaProtocolPlayer: (deviceId: string) => h.fakeDlnaProtocol(deviceId),
   getEffectiveBaseUrl: () => "http://base",

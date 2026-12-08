@@ -504,6 +504,31 @@ export class PeerManager extends EventEmitter {
     }
   }
 
+  /** MA 模式下的 Sendspin 设备来源。
+   *
+   * MA 的 sendspin provider 接管了设备连接，本进程没有 SendspinServer 的连接可派生，
+   * 因此 peer 列表直接由 MA `players/all` 的 sendspin 设备驱动。禁用设备与 native
+   * 同语义：不出现在任何流转播放入口（从 peer 列表移除）。 */
+  syncSendspinFromMa(list: readonly { deviceId: string; name: string; available: boolean }[]): void {
+    const seen = new Set<string>();
+    for (const item of list) {
+      if (!item.deviceId) continue;
+      seen.add(item.deviceId);
+      if (getDeviceDisabled(item.deviceId)) {
+        this.removeSendspinPeer(item.deviceId);
+        continue;
+      }
+      this.registerSendspin(item.deviceId, item.name || item.deviceId, item.available);
+    }
+    for (const p of this.peers.values()) {
+      if (p.kind !== "sendspin" || !p.deviceId) continue;
+      if (!seen.has(p.deviceId) && p.available) {
+        p.available = false;
+        this.emit("peer_unavailable", p);
+      }
+    }
+  }
+
   /** 广播某 sendspin 设备(或用户组)的音量/静音变化 —— 写成功后由路由调用。
    *  本方法只 emit,不做可见性过滤:WS 层按 peerVisibleTo 逐连接转发
    *  (与 peer_queue_changed / peer_registered 等同款),避免把变化泄漏给无权用户。 */

@@ -564,10 +564,17 @@ app.get("/v1/playlists/:id/tracks", permMiddleware(PERM.PLAYLIST_VIEW), (c) => {
     };
   });
   // 组内多源:一次查询页内成员行,按组合并附加(前端按此合并展示/展开)
-  const trackGroupIds = [...new Set(items.filter((i) => (i as any).groupId).map((i) => (i as any).groupId as string))];
+  // 从 songMap 原始行取 groupKey(serializeSongRow 不透出 groupKey)。
+  // group_id 无索引会走 SCAN(15 万行实测 2.4s+),改用 group_key 索引筛选 +
+  // group_id 精确过滤;理由同 routes/api/library.ts buildSongsPage。
+  const trackSongs = [...songMap.values()] as any[];
+  const trackGroupIds = [...new Set(trackSongs.filter((s) => s.groupId).map((s) => s.groupId as string))];
+  const trackGroupKeys = [...new Set(trackSongs.filter((s) => s.groupId && s.groupKey).map((s) => s.groupKey as string))];
   if (trackGroupIds.length) {
     try {
-      const memberRows = db.select().from(songs).where(inArray(songs.groupId, trackGroupIds)).all();
+      const memberRows = trackGroupKeys.length
+        ? db.select().from(songs).where(and(inArray(songs.groupKey, trackGroupKeys), inArray(songs.groupId, trackGroupIds))).all()
+        : db.select().from(songs).where(inArray(songs.groupId, trackGroupIds)).all();
       attachGroupSources(items as any, memberRows, resolveSongCover);
     } catch (e) {
       log.error("歌单曲目组内多源查询失败", { err: (e as Error)?.message || e });

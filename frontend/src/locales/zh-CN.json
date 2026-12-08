@@ -1035,6 +1035,7 @@
     "deleteDeviceConfirm": "确定删除该设备?将同时从所有群组中移除",
     "deleteDeviceConfirmShort": "确定删除该设备?",
     "noDlnaDevices": "未发现 DLNA 设备。请确认设备已开启 DLNA 并处于同一局域网,点击「扫描」重新发现。",
+    "maNotConfigured": "MA 未配置：播放器由 Music Assistant 统一发现与控制。请先到「设置 → 插件 → Music Assistant 渲染后端」填写 MA 地址和 Token，保存后自动重连。",
     "airplayDevices": "AirPlay 设备",
     "airplayBuffer": "缓冲设置",
     "airplayBufferTitle": "AP2 缓冲深度",

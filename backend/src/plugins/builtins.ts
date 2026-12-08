@@ -47,6 +47,8 @@ import { tagProviderManifest, tagProviderPlugin } from "../services/plugin/tagPr
 import { dlnaRendererManifest, dlnaRendererPlugin } from "../services/plugin/renderers/dlna.js";
 import { airplayRendererManifest, airplayRendererPlugin } from "../services/plugin/renderers/airplay.js";
 import { sendspinRendererManifest, sendspinRendererPlugin } from "../services/plugin/renderers/sendspin.js";
+// MA 渲染后端(配置页):承载 MA 地址/Token/控制模式,随发版内置;不提供设备。
+import { maRendererManifest, maRendererPlugin } from "../services/plugin/renderers/ma.js";
 // ---- artist (artist info scraping) ----
 import { artistInfoManifest, artistInfoPlugin } from "../services/plugin/artistInfo.js";
 // ---- core (服务端内置行为开关:多源组 / 播放优选,端侧零改动) ----
@@ -98,6 +100,8 @@ export const BUILTIN_METADATA_PLUGINS: BuiltinPlugin[] = [
 ];
 
 export const BUILTIN_RENDERER_PLUGINS: BuiltinPlugin[] = [
+  // MA 渲染后端:只承载 Web 插件页配置(地址/Token/控制模式),不提供设备。
+  { manifest: maRendererManifest, impl: maRendererPlugin },
   { manifest: dlnaRendererManifest, impl: dlnaRendererPlugin },
   { manifest: airplayRendererManifest, impl: airplayRendererPlugin },
   { manifest: sendspinRendererManifest, impl: sendspinRendererPlugin },

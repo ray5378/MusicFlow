@@ -12,6 +12,7 @@ import { sendspinGroupJoin } from "../sendspin/index.js";
 import { sendspinGroupName } from "../sendspin/playerCore.js";
 import { getQueueController } from "../player/index.js";
 import { getEffectiveBaseUrl, alignDeviceToPosition, getDeviceStatus } from "../dlna/control.js";
+import { isMaBackend } from "../ma/config.js";
 import { createLogger } from "../../utils/logger.js";
 
 const TICK_MS = 10_000;
@@ -57,6 +58,17 @@ export async function runGroupWatchdogTick(): Promise<void> {
       lastPosition.delete(g.id);
       continue;
     }
+    if (isMaBackend()) {
+      // MA 模式：组成员状态由 MA 的 sync_group 自己维护，成员的短暂离线/恢复
+      // **不得**触发 MF 的「整组悬挂 → resumeActive 重新 cast」——那会让组状态、
+      // 出流协议和播放位置整体变一次（用户要求：只要成员没被移出组流，组就不动）。
+      // 这里只记录进度，供状态查询兜底；不做探活、不做悬挂、不做续播。
+      try {
+        const st = await getGroupStatus(g.id);
+        if (typeof st.position === "number") lastPosition.set(g.id, st.position);
+      } catch {}
+      continue;
+    }
     // 探活:组 pollState 只探 leader,非 leader 成员离线的 runtime available 不会翻转。
     // 这里对每个 DLNA 成员做一次轻量状态查询(失败会把 runtime available 置 false,
     // 成功置 true),让 getOnlineMemberIds(基于 isDeviceAvailable)在本次巡检里就看到
@@ -92,7 +104,10 @@ export async function runGroupWatchdogTick(): Promise<void> {
       }
       log.info(`[group] ${g.id}(${g.name}) 成员回归,恢复播放@${resumePos}s`);
       await qc.resumeActive(g.id, getEffectiveBaseUrl());
-      if (resumePos > 0) {
+      // MA 模式：成员同步/落位由 MA 组播放器负责，不能再跑 native 的逐设备 seek
+      // 与 sendspin 入组（本进程没有这些连接，命令只会空转或干扰 MA）。
+      if (!isMaBackend()) {
+        if (resumePos > 0) {
         // resumeActive 里的 cast 会让成员从头播,cast 后立刻 seek 在部分渲染器上
         // 会静默失效,这里对每个在线 DLNA 成员做校准 seek(seek+轮询收敛到目标位置)。
         const online = getOnlineMemberIds(g.id);
@@ -107,6 +122,7 @@ export async function runGroupWatchdogTick(): Promise<void> {
           await sendspinGroupTransport(sendspinGroupName(g.id), "volume", getGroupManager().getVolume(g.id));
           await sendspinGroupJoin(sendspinGroupName(g.id), cid);
         } catch {}
+      }
       }
       continue;
     }

@@ -29,7 +29,7 @@ import { registerBuiltinPlugins } from "./plugins/builtins.js";
 import { discoverExternalPlugins, startPluginIdleSweeper } from "./plugins/discovery.js";
 import { startPluginHotReload } from "./plugins/hotReload.js";
 import { seedDefaultRegistry } from "./plugins/registryCatalog.js";
-import { refreshDevices, getEffectiveBaseUrl, wireSsdpRealtime, loadPersistedDevices, setRuntimePort } from "./services/dlna/control.js";
+import { refreshDevices, getEffectiveBaseUrl, loadPersistedDevices, setRuntimePort, syncDlnaDevicesFromMa } from "./services/dlna/control.js";
 import { startRandomSongsAutoRefresh } from "./services/plugin/randomSongs.js";
 import { runBatchJob } from "./batch/runner.js";
 import {
@@ -272,6 +272,9 @@ app.get("*", async (c, next) => {
 // order here is what makes built-ins show up in the admin Plugins page.
 registerBuiltinPlugins();
 initDatabase();
+// MA 配置只来自插件页（plugins 表 ma-renderer 行）：DB 就绪后立即预热内存缓存，
+// 之后 isMaBackend() 等热路径只读缓存；插件保存时由路由刷新并热重连。
+refreshMaConfig();
 // 日志等级:设置表里的 log.level 覆盖 env/默认(库就绪后立刻应用,后续保存即时生效)。
 // 排障时前端「设置 → 日志等级」切 debug,无需重启容器。
 applyLogLevelFromSettings();
@@ -353,7 +356,6 @@ async function runMaintenanceOnce() {
   }
 }
 
-import { DLNA_SCAN_INTERVAL_MS } from "./services/dlna/scanPolicy.js";
 import { startUpgradeScheduler } from "./services/fetch/upgradeScheduler.js";
 import { startLibraryScheduler } from "./services/fetch/libraryScheduler.js";
 import { registerFetchImportTrigger } from "./services/fetch/importTrigger.js";
@@ -389,16 +391,14 @@ async function refreshAndRegisterDevices(): Promise<void> {
     }
   } catch { /* discovery failures are non-fatal */ }
 }
-// 先恢复持久化的设备记录(离线设备也在列表,用户可手动管理),再启动发现扫描。
-loadPersistedDevices();
-setTimeout(() => {
-  refreshAndRegisterDevices();
-  setInterval(() => { refreshAndRegisterDevices(); }, DLNA_SCAN_INTERVAL_MS);
-}, 8000);
-
-// 实时 SSDP:设备一上线/下线立即更新缓存并广播 device_list_changed
-// (-> peer reconcile -> WS peer_registered/available 推送),卡片/Web 即时看到。
-wireSsdpRealtime();
+// 先恢复持久化的设备记录(离线设备也在列表,用户可手动管理)。
+// 只在已配置 MA 时恢复：未配置 MA 时播放器页必须保持为空（插件页提示去配置），
+// 不能把历史设备当成在线设备回显出来。
+if (isMaBackend()) loadPersistedDevices();
+// MA 模式下设备发现由 MA sidecar 负责（services/ma/runtime.ts），本进程不再跑
+// SSDP / mDNS 原生发现：两套发现会互相把对方刚落位的设备判成离线；未配置 MA 时
+// 也不启动原生发现（播放器页为空）。
+// 注：refreshAndRegisterDevices 保留实现待阶段二随原生分支一起删除。
 
 // 定时自动洗版（默认关闭；开启后按 upgradeAutoIntervalDays / upgradeAutoTimeOfDay 触发）。
 startUpgradeScheduler();
@@ -505,8 +505,20 @@ getEventManager().on("device_list_changed", () => {
 // like DLNA devices, so queue/transport/restore all flow through the unified
 // controller; the DLNA chain is untouched (we only read DLNA's exported
 // createCastSession for stream URLs).
-import { startAirPlayService, wireAirPlayPersistence, loadPersistedAirPlayDevices, isAirPlayDeviceDisabled, isAirPlayEnabled, listAirPlayDevices } from "./services/airplay/control.js";
-import { getAirPlayDevices, getAirPlayDevice, onAirPlayEvent } from "./services/airplay/discovery.js";
+import { wireAirPlayPersistence, loadPersistedAirPlayDevices, isAirPlayDeviceDisabled, isAirPlayEnabled, listAirPlayDevices } from "./services/airplay/control.js";
+import { isMaBackend, loadMaConfig } from "./services/ma/config.js";
+import { refreshMaConfig } from "./services/ma/configStore.js";
+import { isMaDeviceSyncEnabled } from "./services/ma/runtime.js";
+import { resyncMaGroups } from "./services/ma/groups.js";
+import { syncMaWakes } from "./services/ma/wake.js";
+import {
+  setMaDeviceSinks,
+  setMaRuntimeHooks,
+  startMaRuntimeWithRetry,
+  stopMaRuntime,
+} from "./services/ma/lifecycle.js";
+import { advertiseSendspinServer, unadvertiseSendspinServer } from "./services/sendspin/advertise.js";
+import { getAirPlayDevice, onAirPlayEvent, syncAirPlayDevicesFromMa } from "./services/airplay/discovery.js";
 import { splitGroupMembers, startBridgeRouteReconciler, getGroupStatus } from "./services/group/protocolPlayer.js";
 import { startNotifyMonitor, resolveNotifyDeviceIp } from "./services/notifications.js";
 import { registerNotifySources } from "./services/notifySources.js";
@@ -517,11 +529,9 @@ import {
   mergeAvailabilityRows,
   startAirplayLinkProbe,
 } from "./services/airplay/bridgeHealth.js";
-import { scheduleBootClearProbes } from "./services/airplay/raopProbe.js";
-// AirPlay 渲染器插件默认关闭(插件管理页开关):开启才启动 mDNS 服务与设备注册,
-// 关闭时零常驻资源(无网络监听/定时器/会话/peer/player)。
-if (isAirPlayEnabled()) {
-  startAirPlayService();
+// AirPlay 设备统一由 MA 发现并写入同一份设备表：本进程不再启动 mDNS 服务。
+// 持久化/恢复保留(别名/禁用跨重启)；原生分支保留实现待阶段二删除。
+if (isMaBackend()) {
   wireAirPlayPersistence();
   loadPersistedAirPlayDevices();
   onAirPlayEvent((e) => {
@@ -529,33 +539,20 @@ if (isAirPlayEnabled()) {
       getQueueController().registerAirPlayDevice(e.device.id, (e.device.alias || e.device.name).trim());
     }
   });
-  // 启动时把已发现的设备注册上(等侦测到 mDNS 结果后即可播)。
-  for (const d of getAirPlayDevices()) {
-    if (d.available) getQueueController().registerAirPlayDevice(d.id, (d.alias || d.name).trim());
-  }
-  // S3(2026-10-30 全屋 HiVi 无声事故):容器重启后 MUZO 固件保留对旧容器的半开
-  // RTSP 会话,新握手 ANNOUNCE 即 ECONNRESET,唯一救法曾是人工 stop→等 10s→play。
-  // boot 后 12s 对每台已知 AirPlay 设备各发一次 blind TEARDOWN 探测(持久化清单
-  // 启动即恢复,不等 mDNS;45s 兜底轮覆盖 mDNS 迟到的设备),把僵死态在用户起播前
-  // 清掉。探测幂等,454 无害。
-  scheduleBootClearProbes();
 }
 
 // ==================== Sendspin (server role) renderer ====================
 // Sendspin 渲染器插件默认关闭:开启才实例化 SendspinServer 并注册客户端播放器;
 // 关闭时零常驻资源。与 DLNA/AirPlay 同为服务器权威播放器(QueueController 统一队列)。
 import {
-  startSendspinService,
   stopSendspinService,
   isSendspinEnabled,
   sendspinWarmPreheat,
 } from "./services/sendspin/index.js";
 import { setDrainPreheatWarmHook } from "./services/player/drainPreheat.js";
-if (isSendspinEnabled()) {
-  startSendspinService().catch((e) =>
-    log.error("[sendspin] start failed", { err: (e as Error)?.message || e }),
-  );
-}
+// Sendspin 由 MA 的 sendspin provider 接管：本进程不再起 server
+// （否则会和 MA 争抢同一批设备）；未配置 MA 时同理不起，播放器页保持为空。
+// 原生分支保留实现待阶段二删除。
 // 曲末预热下推(2026-10-30):主进程算完「下一首可播」后通知 sendspin 子进程重算一次,
 // 让它自己的可播缓存也热起来 —— 泵起播的 3s 探测就被搬到曲末排空窗口之前了。
 // 门控在钩子实现里(fork + supervisor 在跑),没启用 sendspin 时只是一次空调用。
@@ -619,6 +616,69 @@ startGroupWatchdog();
 // Start the unified peer manager: registers DLNA peers from discovery, runs
 // the 10-min inactivity cleanup for stale local + offline dlna peers.
 getPeerManager().startCleanup();
+
+// ==================== MA sidecar 设备同步 ====================
+// 把 MA 的 AirPlay / DLNA / Sendspin 设备写进同一套设备表与 peer 列表。
+// `on` 模式下 MA 是渲染硬依赖:启动失败直接退出,不假装正常(风险 #2)。
+// 返回启动 promise：HTTP 监听等它完成后再开，保证 `ma` 模式下先连 MA
+// （`on` 连不上直接退出，不会带病对外提供播放控制）。
+// 设备 sink 由装配层注入（ma 包不反向 import 协议实现目录，守卫 B1）。
+// 插件页保存配置后由 routes/api/plugins.ts 调 reloadMaRuntime() 热重连，无需重启进程。
+setMaDeviceSinks({
+  airplay: (list) => {
+    syncAirPlayDevicesFromMa(list);
+    // 设备台账变化（如 HiVi 从 AUX 切回 AirPlay）→ 立即对组员，重新上线就回组跟播。
+    resyncMaGroups();
+  },
+  dlna: (list) => {
+    syncDlnaDevicesFromMa(list);
+    resyncMaGroups();
+  },
+  sendspin: (list) => {
+    getPeerManager().syncSendspinFromMa(list);
+    resyncMaGroups();
+    // MA 模式下设备直连 MA 的 sendspin provider，本进程不会再收到客户端连接
+    // （registerSendspinDevice 的常规触发点失效）⇒ 单机播放/停止会「未注册的播放器」。
+    // 这里按 MA 台账补注册（与 DLNA/AirPlay 的 sink 同构，幂等）。
+    const qc = getQueueController();
+    for (const d of list) {
+      if (!d.available) continue;
+      // `spb_...` 是 MA 给 AirPlay 设备挂的桥协议 id（不是独立设备），注册成
+      // 播放器会让同一台音箱在设备列表里出现两行；只注册真实 Sendspin 客户端。
+      if (d.deviceId.startsWith("spb_")) continue;
+      qc.registerSendspinDevice(d.deviceId, d.name);
+    }
+  },
+  // 快照未变化时的心跳刷新：只刷 AirPlay 内存表的 lastSeen/available，不触发组对账。
+  refresh: (list) => {
+    syncAirPlayDevicesFromMa(list.filter((d) => d.kind === "airplay"));
+  },
+  // 每轮对账后同步唤醒窗口（含快照未变化的那一轮）：目标重新出现在 players/all
+  // 且 available ⇒ 立刻发 `ttl_s=0` 关窗。shim 侧命中也会自停，这里是提前收尾，
+  // 省掉后续几轮重拨/SSDP（dlna 一轮约 4s、sendspin 一次重拨）。
+  synced: (list) => {
+    syncMaWakes(list);
+  },
+});
+// 主 mDNS 广播起来之前不能代发 `_sendspin-server._tcp`（否则 Bonjour 实例先建，
+// 主广播会被跳过）。server.listen 回调里置 ready 后，热重连才能重新发布。
+let mdnsReady = false;
+setMaRuntimeHooks({
+  onStarted: (cfg) => {
+    if (mdnsReady) advertiseSendspinServer(cfg.sendspinPort, "MusicFlow (MA)");
+  },
+  onStopped: () => {
+    if (mdnsReady) unadvertiseSendspinServer();
+  },
+});
+// 未配置 MA 时不启动、不报错；连接失败也不再退出进程（播放器页保持为空，
+// 用户到插件页修正配置后保存即自动重连）。
+// 走「就绪退避」入口：MA 冷启动（容器刚起、端口未 listen）时首次连接必失败，
+// 一次性放弃会让整个 MA 后端 500「未连接」直到人工干预（2026-12-08 240 实测）。
+const maStartup: Promise<unknown> = startMaRuntimeWithRetry().catch((e) => {
+  log.error("[ma] device sync failed to start", { err: (e as Error)?.message || e });
+  return false;
+});
 
 // 接线:PlayerController 决策 → QueueController 切歌。对照 MA 上层控制器链路。
 // GENA 事件(plying→stopped)上报给 PlayerController,经双层去抖 + 状态迁移判断后,
@@ -731,11 +791,18 @@ function receiverHostOf(deviceId: string): string | null {
   return null;
 }
 
+void maStartup.finally(() => {
 server.listen(port, "0.0.0.0", () => {
   log.info(`MusicFlow backend listening on http://0.0.0.0:${port}`);
   setRuntimePort(port); // 回环取流(loopbackBase)按实际端口打
   // Broadcast via mDNS so the HA integration can auto-discover this instance.
   startMdnsBroadcast(port);
+  mdnsReady = true;
+  // MA 模式下 Sendspin 服务端在 MA 侧：必须在主广播启动后再代发，否则会先建 Bonjour
+  // 实例导致 `_musicflow._tcp` 被跳过。ESPHome/客户端仍按原服务类型发现。
+  if (isMaDeviceSyncEnabled()) {
+    advertiseSendspinServer(loadMaConfig().sendspinPort, "MusicFlow (MA)");
+  }
   // [P1-01] DACP 服务发现(Apple Remote):与主 HTTP 同端口,TXT DbId = DACP-ID。
   publishExtraService("dacp", { name: "MusicFlow DACP", type: "dacp", port, txt: dacpTxt() });
   // [2026-12-04] 重启恢复:设备发现完成就续播,不再固定等 10s。
@@ -745,6 +812,8 @@ server.listen(port, "0.0.0.0", () => {
   // cast 失败,5s 再补投一次 —— 只补**仍未起播的组队列**,避免二次 cast。
   // Best-effort: if the device is offline, the resume silently no-ops.
   const resumeBootQueues = async (onlyNotPlaying: boolean): Promise<void> => {
+    // MA 只读/关闭模式：不得自动起播（控制命令会被拒绝，重投只会刷错误日志）。
+    if (isMaBackend() && loadMaConfig().control !== "on") return;
     const baseUrl = getEffectiveBaseUrl();
     // Register any devices already in the cache (discovery may have run
     // before this callback fires) so resumeActive can find their player.
@@ -798,6 +867,7 @@ server.listen(port, "0.0.0.0", () => {
   };
   setTimeout(() => { void resumeBootQueues(false); }, 1200);
   setTimeout(() => { void resumeBootQueues(true); }, 5000);
+});
 });
 
 // Clean shutdown: stop mDNS so the service record disappears promptly.
@@ -867,6 +937,8 @@ async function gracefulShutdown(sig: string): Promise<void> {
     ]);
     qc.retainActiveQueues(activeBefore); // 关停尾声:恢复活跃标记,保住下次启动的自动续播
   } catch { /* 停传输失败也要继续退出 */ }
+  // MA 客户端放在最后关：上面的 stop 命令还需要它下发。
+  try { await stopMaRuntime(); } catch { /* MA 断开失败不阻塞退出 */ }
   try { server.close(); } catch { /* ignore */ }
   setTimeout(() => process.exit(0), 800).unref?.();
 }

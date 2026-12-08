@@ -18,9 +18,11 @@ import {
   getCachedDevices,
   deviceDisplayName,
   createDlnaProtocolPlayer,
-  refreshDevices,
 } from "../../../services/dlna/control.js";
+import { mintStableCastStreamUrl } from "../../../services/source/stableStreamToken.js";
 import { markStaleDevices } from "../../../services/dlna/discovery.js";
+import { isMaBackend } from "../../../services/ma/config.js";
+import { createMaProtocolPlayer } from "../../../services/ma/player.js";
 import { canUseRenderer } from "../../../services/access.js";
 import type {
   RendererPlugin,
@@ -116,11 +118,29 @@ export const dlnaRendererPlugin: RendererPlugin = {
    */
   createPlayer(protocol, deviceId: string) {
     if (protocol !== "dlna") return null;
+    // 未配置 MA：投屏链路整体不启用（播放器页为空，提示去插件页配置）。
+    if (!isMaBackend()) return null;
     if (!getCachedDevices().some((d) => d.id === deviceId)) return null;
+    // MA 模式：DLNA 出流仍由本进程的 `/rest/dlna/stream/:token` 提供，
+    // 设备控制/DIDL 由 MA 完成；把 MIME 透传给 shim。
+    if (isMaBackend()) {
+      return createMaProtocolPlayer("dlna", deviceId, {
+        // [2026-12-08 稳定地址] MA 会把流地址存进队列项，而 createCastSession 的会话表
+        // 在进程内存里 —— MF 一重启就空，MA 每 10s 重试恒 403(240 事故：ffmpeg 报
+        // "Error opening input file ... 403 Forbidden"，token 一字不差)。
+        // 改无状态签名 URL：同一 (歌, 设备) 恒定；出流时按 songId 现解析音源。
+        // 见 services/source/stableStreamToken.ts + 文档 §7.1-G。
+        mint: (item, baseUrl) => mintStableCastStreamUrl(baseUrl, item.songId, deviceId),
+        query: (item) => ({ musicflow_dlna_mime: item.mime || "audio/flac" }),
+      });
+    }
     return createDlnaProtocolPlayer(deviceId);
   },
   /** 阶段 5.4 / V19:设备健康(只读发现缓存,不触发网络探测)。 */
   getDeviceHealth(deviceId: string) {
+    if (!isMaBackend()) {
+      return { available: false, needsSetup: false, setupReason: "ma-not-configured", lastError: null };
+    }
     const d = getCachedDevices().find((x) => x.id === deviceId);
     if (!d) return { available: false, needsSetup: false, setupReason: "not-found", lastError: null };
     if (d.disabled) return { available: false, needsSetup: false, setupReason: "disabled", lastError: null };
@@ -132,6 +152,8 @@ export const dlnaRendererPlugin: RendererPlugin = {
     };
   },
   async discover() {
+    // 未配置 MA：设备发现由 MA 负责，本进程不输出任何设备（播放器页为空）。
+    if (!isMaBackend()) return [];
     return markStaleDevices(getCachedDevices()).map((d) => ({
       id: d.id,
       name: deviceDisplayName(d),
@@ -145,9 +167,16 @@ export const dlnaRendererPlugin: RendererPlugin = {
       },
     }));
   },
-  /** 真实 SSDP 重扫(与 POST /v1/dlna/scan 同源),返回本轮设备数。 */
+  /**
+   * 「重新扫描」：MA 模式下让 MA **真的扫一轮**（shim 唤醒窗口 → 一轮 SSDP），
+   * 再重拉台账。旧实现只 `syncNow()`：重拉的是本地台账、不产生任何网络探测，
+   * 设备掉线后点它永远没反应（2026-12-08 实测：MUZO 上电后 3m52s 才靠 MA 的
+   * 300s SSDP 周期自己回来）。本进程仍然绝不启动 SSDP。
+   */
   async scan() {
-    return (await refreshDevices()).length;
+    if (!isMaBackend()) return 0;
+    const { rescanWithWake } = await import("../../../services/ma/wake.js");
+    return rescanWithWake("dlna", () => getCachedDevices().length);
   },
 
   // ---- 播放器页模块(B3):协议数据在本插件归一化,壳只认 DTO ----
@@ -155,6 +184,7 @@ export const dlnaRendererPlugin: RendererPlugin = {
     return [{
       id: "dlna",
       titleKey: "groups.dlnaDevices",
+      noteKey: isMaBackend() ? undefined : "groups.maNotConfigured",
       emptyKey: "groups.noDlnaDevices",
       icon: "Monitor",
       order: 20,
@@ -165,6 +195,8 @@ export const dlnaRendererPlugin: RendererPlugin = {
     }];
   },
   playerPageRows(_moduleId: string, ctx: PlayerPageContext): PlayerPageRow[] {
+    // 未配置 MA：不输出任何行（播放器页保持为空）。
+    if (!isMaBackend()) return [];
     return getCachedDevices()
       .filter((d) => ctx.isAdmin || (!d.disabled && canUseRenderer(ctx.userId, false, `dlna:${d.id}`)))
       .map((d) => {
@@ -229,6 +261,9 @@ export const dlnaRendererPlugin: RendererPlugin = {
       });
   },
   async playerPageScan() {
-    return (await refreshDevices()).length;
+    if (!isMaBackend()) return 0;
+    // 播放器页的「扫描」与 `scan()` 同一条链路：shim 唤醒窗口 → 一轮 SSDP → 重拉台账。
+    const { rescanWithWake } = await import("../../../services/ma/wake.js");
+    return rescanWithWake("dlna", () => getCachedDevices().length);
   },
 };

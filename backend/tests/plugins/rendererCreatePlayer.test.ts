@@ -14,6 +14,25 @@ const H = vi.hoisted(() => ({
   made: [] as string[],
 }));
 
+// [MA 迁移适配] 这些用例测的是 MA 模式下的渲染器行为;生产 240 已配置 MA,
+// 未 mock 时 isMaBackend()=false 会让 discover/createPlayer/playerPageRows 全部
+// 提前返回空,测试用例失去意义。显式声明 MA 已配置。
+vi.mock("../../src/services/ma/config.js", () => ({
+  isMaBackend: () => true,
+}));
+
+// [MA 迁移适配] MA 模式下三个 createPlayer 都改走 createMaProtocolPlayer:
+// dlna 用 getCachedDevices 归属校验, sendspin 用 isMaDeviceKnown;fake 记录 H.made
+// 让「命中 → 工厂」的断言仍然成立(playerId 形状与旧工厂一致)。
+vi.mock("../../src/services/ma/player.js", () => ({
+  createMaProtocolPlayer: (kind: string, deviceId: string) => {
+    H.made.push(`${kind}:${deviceId}`);
+    return { playerId: `${kind}:${deviceId}` };
+  },
+  isMaDeviceKnown: (_kind: string, id: string) => H.spin.has(id),
+  listMaDevices: () => [],
+}));
+
 vi.mock("../../src/services/dlna/control.js", () => ({
   getCachedDevices: () => H.dlna,
   createDlnaProtocolPlayer: (id: string) => {
