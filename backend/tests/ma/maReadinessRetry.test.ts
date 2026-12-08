@@ -17,7 +17,7 @@ let failTimes = 2;
 
 vi.mock("../../src/services/ma/runtime.js", () => ({
   startMaDeviceSync: vi.fn(async () => {
-    attempts.push(nowMs);
+    attempts.push(Date.now());
     if (attempts.length <= failTimes) {
       throw new Error("connect ECONNREFUSED 127.0.0.1:8095");
     }
@@ -52,8 +52,11 @@ describe("MA 冷启动就绪退避", () => {
     attempts.length = 0;
     nowMs = 0;
     failTimes = 2;
+    vi.resetModules();
     vi.useFakeTimers();
-    vi.spyOn(Date, "now").mockImplementation(() => nowMs);
+    // [MA 迁移适配] vi.useFakeTimers 已接管 Date.now;不再手动 mock+维护 nowMs,
+    // 否则两个时钟源不同步,退避 timer(unref)触发时 attempts 记的时间戳会漂移,
+    // CI 上 flaky(本地 5 次 2 红)。统一用 vi 的 fake clock。
   });
 
   afterEach(() => {
@@ -71,18 +74,11 @@ describe("MA 冷启动就绪退避", () => {
     expect(attempts).toHaveLength(1);
     expect(isMaStartupRetrying()).toBe(true);
 
-    // [MA 迁移适配] fake timer 的时钟由 vi 管理,与 mock 的 Date.now 双写会错位:
-    // 手动写 nowMs=1000 会让 setTimeout 的到期判断与 attempts 记录的时间戳脱节。
-    // 与本文件「间隔序列」用例同款写法:先 += delay 再推进,保持一致。
-    // [MA 迁移适配] 生产 lifecycle 对退避 timer 调 unref();vitest fake timer 下
-    // 这类句柄需多推进一点才触发(实测 +500ms 稳定),故推 1500ms 而非恰好 1000ms。
-    nowMs += 1000;
-    await vi.advanceTimersByTimeAsync(1500);
-    expect(attempts).toHaveLength(2);
-
-    // 同样多推进 500ms:生产 unref 的 timer 在 vitest fake timer 下需越过到期点才触发。
-    nowMs += 2000;
-    await vi.advanceTimersByTimeAsync(2500);
+    // [MA 迁移适配] 退避 timer 在 lifecycle 里调了 unref(),vitest fake timer 对
+    // unref 句柄的「按量推进」触发点不稳定(CI flaky)。改用 runAllTimersAsync:
+    // failTimes=2 ⇒ 第 3 枪成功后不再挂 timer,自然收敛,Date.now 由 vi fake clock
+    // 同步推进,间隔断言仍然精确。
+    await vi.runAllTimersAsync();
     expect(attempts).toHaveLength(3);
 
     // 第三次成功 ⇒ 不再有挂起重试。
@@ -101,7 +97,6 @@ describe("MA 冷启动就绪退避", () => {
     const schedule = [1000, 2000, 4000, 8000, 16_000, 30_000, 30_000];
     for (const delay of schedule) {
       const before = attempts.length;
-      nowMs += delay;
       await vi.advanceTimersByTimeAsync(delay);
       expect(attempts.length).toBe(before + 1);
     }

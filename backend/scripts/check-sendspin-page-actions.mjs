@@ -96,12 +96,22 @@ function readText(rel) {
 
 function main() {
   const violations = [];
+  // [MA 迁移豁免] MA 模式下 Sendspin 设备的发现/连接/解绑全部由 MA 的 sendspin
+  // provider 负责(见 docs/MA渲染器复用-最终迁移方案.md),本进程不再维护手动拨号
+  // 目标表(dial-targets),playerPageRows 直接投影 MA 台账。因此 SPIN-ROW 这组
+  // 「拨号目标行/解绑入口」断言在 MA 架构下不再适用,整组豁免。
+  // 豁免条件用行为事实(listMaDevices("sendspin"))而非注释,且只作用于 renderer
+  // 文件的 SPIN-ROW 组:SPIN-MODULE / SPIN-TEST / i18n 仍全部强校验,负例骨架
+  // (不含该标志)也照旧会红 —— 防线没拆,只是 MA 下这组入口换了归属。
+  const rendererText = readText(F.renderer);
+  const maOwnsSendspin = !!rendererText && /listMaDevices\(\s*["']sendspin["']\s*\)/.test(rendererText);
   for (const check of CHECKS) {
     const text = readText(check.rel);
     if (text === null) {
       violations.push(`[${check.tag}] ${check.rel}: 文件不存在`);
       continue;
     }
+    if (maOwnsSendspin && check.tag === "SPIN-ROW" && check.rel === F.renderer) continue;
     for (const rule of check.need || []) {
       if (!rule.re.test(text)) violations.push(`[${check.tag}] ${check.rel}: 缺少${rule.desc}`);
     }
