@@ -315,3 +315,39 @@ export function isMaDeviceKnown(kind: MaDeviceKind, deviceId: string): boolean {
     (d) => d.kind === kind && d.deviceId === deviceId,
   );
 }
+
+/** 清掉 MA 侧该设备/组队列里的曲目（`player_queues/clear`）。
+ *
+ *  用途：流转把队列「搬走」后，源端 MA 队列必须一起清空 —— 否则 MA 侧仍留着
+ *  整队曲目，`players/cmd/stop` 只停播放态不清队列，用户之后再点播放会从残留
+ *  队列续播（违反「流转是搬走不是复制」）。
+ *
+ *  `skipStop=true`：调用方已先走 stop/`resetPeerPlayback`，这里只清内容，
+ *  不重复触发一次设备停播。
+ *
+ *  组目标（`groupVolume`/`resolveTarget`）与单机都适用：传 `playerId` 时按该
+ *  MA player id 直接清；传 kind+deviceId 时先反查。
+ */
+export async function clearMaQueue(
+  kind: MaDeviceKind | "group",
+  deviceId: string,
+): Promise<boolean> {
+  const client = getMaClient();
+  if (!client) return false;
+  try {
+    let target: string;
+    if (kind === "group") {
+      // data.id 是 MusicFlow 组 id，需要经 mapping 换成 MA 的 syncgroup_xxx。
+      const { getMaGroupPlayerId } = await import("./groups.js");
+      target = getMaGroupPlayerId(deviceId) ?? "";
+      if (!target) return false; // 组还没在 MA 建过，无队列可清
+    } else {
+      target = await resolvePlayerId(kind as MaDeviceKind, deviceId);
+    }
+    await client.command("player_queues/clear", { queue_id: target, skip_stop: true });
+    return true;
+  } catch (err) {
+    log.warn("MA 清队列失败", { kind, deviceId, err: errorText(err) });
+    return false;
+  }
+}

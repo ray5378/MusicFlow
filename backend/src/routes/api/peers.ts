@@ -1144,6 +1144,18 @@ async function resetPeerPlayback(
       log.warn(`[reset] ${parsed.kind} ${parsed.id} 停传输失败(仍清队列): ${transportError}`);
     }
     getQueueController().clear(parsed.id, { skipDeviceStop: suppressDlnaDevice });
+    // MA 后端：MA 侧队列必须一起清空。「搬走不是复制」——只 stop 不清队列的话，
+    // MA 里还留着整队曲目，用户之后在 MA/设备上再点播放会从残留队列续播
+    // （2026-12-08 真机：流转到客户端后 MA 仍把歌播完/可续播）。
+    // 组用 group id；单机反查当时的 MA player id。失败不阻断（源端已停）。
+    try {
+      const { isMaBackend } = await import("../../services/ma/config.js");
+      if (isMaBackend()) {
+        const { clearMaQueue } = await import("../../services/ma/player.js");
+        const kind = parsed.kind as "airplay" | "dlna" | "sendspin" | "group";
+        await clearMaQueue(kind, parsed.id).catch(() => false);
+      }
+    } catch { /* MA 不可用时忽略 */ }
     return transportError;
   }
   // local

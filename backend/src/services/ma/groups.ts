@@ -86,6 +86,12 @@ function playerIdOf(result: unknown): string {
   return typeof id === "string" ? id : "";
 }
 
+/** 取该 MusicFlow 组在 MA 里对应的 player id（仅读 mapping，不存在返回 null，不建组）。
+ *  用于「清 MA 组队列」这类只读场景：不想因为一次清理动作顺手创建组。 */
+export function getMaGroupPlayerId(groupId: string): string | null {
+  return loadMapping(groupId)?.playerId ?? null;
+}
+
 /** 组内可映射到 MA 的成员（DLNA/未知成员直接跳过：MA 群组不支持）。 */
 export function resolveMaGroupMembers(
   groupId: string,
