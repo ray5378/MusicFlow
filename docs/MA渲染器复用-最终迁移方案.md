@@ -605,10 +605,17 @@ MusicFlow 当前有效使用 **16 个**（全部在 `backend/src/services/ma/`�
 **队列推进必须留在 MF。** 原因：MF 需要在切歌前**把下一首预取进内存**并做可播判定（`resolvePlayableRow` / `fetchRowBytes` / `membuf`），把推进交给 MA 就失去了这个提前量。
 因此：`players/cmd/next|previous`、`player_queues/next|previous|skip|play_index|autoplay` 一律**不得**接管推进；MA 的 crossfade（依赖其自身推进）也随之不可用。
 
-### 8.4 播报迁移实施清单（已决策，按序推进）
+### 8.4 播报迁移实施清单（✅ 已实施 `91ec10af`，待真机验收）
 
 > 目标：`POST /v1/peers/:peerId/announce` 行为对调用方（HA / 客户端）**不变**，内部改由 MA 执行；MF 删除自研播报实现。
 > 每一项都要能单独验证，不做"一次性大改"。
+
+> **实施状态（2026-12-08）**：Step 1–5 已完成并推送 `91ec10af`。落地形态与本节原计划一致 ——
+> 新增 `services/ma/player.ts::playMaAnnouncement()` 与 `services/announceState.ts`；
+> 路由改为「校验 → begin → MA 播报 → end」，local 直接 400（决策 B）；
+> `QueueController` 推进漏斗加 `isAnnouncingPeer` 守卫；**已删除** `services/dlna/announce.ts` 与 3 个专属测试。
+> 校验：tsc 0；`tests/ma+player+routes` 131 文件仅 1 个预存红文件；4 个守卫全过（i18n 181 键）。
+> **Step 6（240 真机验收）未做**，240 上仍是旧代码，播报行为未变化。
 
 **Step 1｜先建 MA 侧的调用通道（不改行为，只加能力）**
 - 在 `services/ma/player.ts`（或新增 `services/ma/announce.ts`）实现 `maPlayAnnouncement(playerId, { url, message?, volume?, preAnnounce?, ttsEngine?, language? })` → 发 `players/cmd/play_announcement`。
@@ -672,3 +679,173 @@ print(\"TOTAL\", len(cmds))
 # 提取 MF 当前用到的 MA 命令（改动后应与本文 8.1 表同步）
 grep -rhoE '"(players|player_queues|config|music)/[a-z_/]+"' backend/src/services/ma/ | tr -d '"' | sort -u
 ```
+
+---
+
+## 9. shim 插件化改造方案（2026-12-08 调研，未实施）
+
+> 目标：把现在"启动前注入、需要自建镜像"的 `mf-ma` shim，改成 **MA 原生 provider（插件）**，从而不再维护预构建镜像。
+> 本节所有结论均附代码/实测出处；未验证的一律标「待 PoC」。
+
+### 9.1 现状：shim 是「启动前注入」
+
+镜像构成（`mf-ma/Dockerfile`）：**官方 `ghcr.io/music-assistant/server` + 2 个文件**，`Dockerfile` 里**没有任何 pip install**：
+
+```dockerfile
+FROM ghcr.io/music-assistant/server:${MA_IMAGE_TAG}
+COPY mf-entrypoint.sh /usr/local/bin/mf-entrypoint.sh
+COPY ma_host.py /ma_host.py
+ENTRYPOINT ["/usr/local/bin/mf-entrypoint.sh"]
+```
+
+注入方式（`mf-entrypoint.sh` → `ma_host.py::main()`）：
+
+```python
+# 1) 先跑 8 个 patch
+results = { "passthrough": _patch_streams(), "didl": _patch_didl(),
+            "discovery": _patch_discovery(), "sendspin": _patch_sendspin(),
+            "sendspin_flac": _patch_sendspin_codec(),
+            "group_device_commands": _patch_group_device_commands(),
+            "airplay_cold_lead": _patch_airplay_cold_lead() }
+results["version_page"] = _patch_version_page(version, results)
+# 2) passthrough 失败即 fail-fast（不允许"看似启动成功但流被 MA 改写"）
+if not results["passthrough"]: raise SystemExit(2)
+# 3) 在同进程里拉起 MA
+runpy.run_module("music_assistant", run_name="__main__", alter_sys=True)
+```
+
+代价：每次 MA 升级都要**重建并重推镜像**（`ghcr.io/<owner>/mf-ma`）。
+
+### 9.2 MA 的可扩展面（代码证据）
+
+| 事实 | 出处 |
+|---|---|
+| provider（插件）= `PROVIDERS_PATH` 下的目录 + `manifest.json` | `mass.py:1497-1506` |
+| `PROVIDERS_PATH` **硬编码**为包内 `music_assistant/providers/`，**无 env 覆盖** | `mass.py:114-115` |
+| 只在**启动时扫描一次**，无热重载 | `mass.py:270` → `__load_provider_manifests()` |
+| 目录名**不能以 `_` 开头**（否则仅 `dev_mode` 才加载） | `mass.py:1502-1504` |
+| `"builtin": true` ⇒ 自动创建默认配置 + 启动自动加载（用户无需手动添加） | `mass.py:1214-1241` |
+| `requirements` 字段**可选**：镜像内 127 个 manifest 中 4 个没有该字段（gpodder / itunes_podcasts / lastfm_recommendations / podcastfeed） | 实测扫描 |
+| 依赖安装**仅当**写了 `pkg==版本` **且** 已装版本不一致 | `helpers/util.py:1452-1478` |
+| 不带 `==` 的 requirement 被**直接跳过**（`continue`），不装任何东西 | `helpers/util.py:1455-1457` |
+| 真正安装走 `uv pip install --no-cache`，失败抛 `RuntimeError` | `helpers/util.py:1368-1383` |
+| MA 镜像**已内置**：`aiosendspin 11.0.0`、`aiovban 1.1.0`、`soxr 1.1.0`、`zeroconf 0.149.16`、`music-assistant-models 1.1.205` | 实测 `importlib.metadata` |
+
+**结论**：不重建镜像的唯一落地方式 = **把插件目录 bind mount 进 `providers/`**。因为扫描路径写死、且只在启动时扫，所以**新增/更新插件需要重启 MA**，但没有热重载不是致命问题（现在改 shim 同样要重启容器）。
+
+### 9.3 8 个 patch 逐个判定
+
+| # | patch | 能否搬进插件 | 搬进去的做法 / 依据 |
+|---|---|---|---|
+| 1 | `_patch_streams`（`StreamsController.resolve_stream_url` 直通） | ✅ 能 | 仅在**播放时**被调用；插件加载后 patch 完全够。**唯一 fail-fast 项，建议保留同样语义** |
+| 2 | `_patch_didl`（DLNA MIME / DLNA.ORG_FLAGS） | ✅ 能 | 生成 DIDL 时才调用（`create_didl_metadata`），时机晚于插件加载 |
+| 3 | `_patch_sendspin`（关 Sendspin 服务广告） | ⭕ **改用官方配置** | 不必 patch 广告：直接在 MA 里禁用 sendspin provider（manifest 有 `allow_disable`，用 `config/providers/remove`）。少一个补丁 |
+| 4 | `_patch_sendspin_codec`（强制 FLAC） | ✅ 能 | 打的是 `aiosendspin` 的 `PlayerV1Role._ensure_preferred_format`，会话协商时才调用 |
+| 5 | `_patch_group_device_commands`（组成员 pause/stop 过滤） | ✅ 能 | 但**必须 `@wraps` 保留 `api_cmd` / `api_required_scope`** —— 裸函数替换会丢元数据，导致 `players/cmd/{stop,pause}` 变成"未注册"返回 `code=12`（2026-12-08 240 真机已踩过） |
+| 6 | `_patch_airplay_cold_lead`（冷启动提前量） | ✅ 能 | 改 `providers.airplay.constants` 与 `stream_session` 两个模块的同名常量（`stream_session` 是 `from .constants import ...`，两处都要改） |
+| 7 | `_patch_discovery`（关 `_mass._tcp` 广告） | ✅ 能（**此处修正早期判断**） | 见 9.3.1 |
+| 8 | `_patch_version_page`（`/mf/version` 页） | ➖ **可弃** | 仅供人看版本；MF 侧插件页已有通用 `runtimeInfo` 面板，不必在 MA 里再开一个 HTTP 路由 |
+
+#### 9.3.1 关于 `_mass._tcp` 的修正（重要）
+
+**早前判断「插件做不干净」不准确**，重新核对后结论是可以干净收尾。
+
+**`_mass._tcp` 是什么**（`controllers/discovery/controller.py:256-283`）：
+- 类型 `_mass._tcp.local.`，实例名 `{server_id}._mass._tcp.local.`，SRV 指向 webserver 的 publish port
+- TXT = `get_server_info().to_dict()`（`mass.py:431-446`）：`server_id` / `server_version` / `schema_version` / `min_supported_schema_version` / `name` / `base_url` / `internal_url` / `external_url` / `has_remote_access` / `homeassistant_addon` / `onboard_done` / `status`
+- **用途**：让局域网客户端「免填 IP」发现 MA —— HA 的 Music Assistant 集成、MA 手机/桌面客户端、远程访问向导。MA 自身 Python 代码**没有消费方**，纯对外广播；额外作用是实例重名检测（重名时报 `Music Assistant instance with identical name present in the local network!`）
+- **我们为什么要关**：`mf-ma/README.md:13` —— *「避免和 MusicFlow 抢发现入口；MusicFlow 是唯一广告方」*。用户应连 MF（MF 自己广告 `_musicflow._tcp`）；若 MA 也广告，HA/App 会提示"发现另一台 Music Assistant 服务器"，而 **MA 只负责推流、队列与推进在 MF**，直连 MA 会绕开 MF 的队列所有权（即 §8.3-⑥ 的硬约束）
+
+**为什么插件也能做**：
+- 首次注册确实早于插件加载（`_register_mass_service()` 在 `discovery.setup()` =`mass.py:323`；builtin provider 在 `mass.py:336`）
+- **但 MA 自己就有撤销路径**：`controllers/discovery/controller.py:126-136`（`close()`）用 `aiozc.async_unregister_service(self._mass_service_info)` 撤销，`_mass_service_info` 一直存着
+- 重注册只发生在 `_on_core_state_updated`（`controller.py:282-286`，响应 `CORE_STATE_UPDATED`），这是**事件回调**，插件加载后再 patch 完全来得及
+
+**插件里的做法（两步）**：
+1. 加载时 `await mass.discovery.aiozc.async_unregister_service(mass.discovery._mass_service_info)` 撤掉启动时已发的那条
+2. patch `DiscoveryController._on_core_state_updated` 为 no-op，防止后续事件重注册
+
+**残留**：从「discovery.setup」到「插件加载」之间有毫秒级广告窗口，都在同一次启动序列内（`mass.py:323 → 336`），此时系统尚未可用，实际无影响。
+（补充：MA **没有**"关闭 mDNS 广告"的官方开关 —— `CONF_ZEROCONF_INTERFACES` 只管网卡选择，`discovery/controller.py:212-224`）
+
+### 9.4 落地方式（推荐方案：挂载 + builtin，零依赖）
+
+**目录结构**（宿主侧，不放镜像里）：
+
+```
+/srv/mf-ma-plugin/
+└── mf_bridge/
+    ├── manifest.json
+    ├── __init__.py        # setup() 返回 provider 实例
+    └── patches.py         # 8 个 patch（实际 6 个 + 2 项改用官方/弃用）
+```
+
+**manifest.json 要点**：
+
+```json
+{
+  "type": "plugin",
+  "domain": "mf_bridge",
+  "stage": "beta",
+  "name": "MusicFlow Bridge",
+  "description": "MusicFlow compatibility layer for Music Assistant",
+  "builtin": true,
+  "multi_instance": false
+}
+```
+
+- `builtin: true` → 启动自动装配，用户不用手动"添加插件"
+- **不写 `requirements`** → 零 pip、零联网
+- `domain` 必须与目录名一致，且**不能以 `_` 开头**
+
+**compose 挂载**：
+
+```yaml
+services:
+  mass:
+    image: ghcr.io/music-assistant/server:2.10.15   # 直接用官方镜像，不再自建
+    volumes:
+      - /srv/mf-ma-plugin/mf_bridge:/app/venv/lib/python3.14/site-packages/music_assistant/providers/mf_bridge:ro
+      - ./data:/data
+```
+
+> 路径里的 `python3.14` 是当前镜像的 Python 版本（实测）。MA 升级若换 Python 版本，挂载路径要跟着改 —— 这是本方案**唯一需要在 MA 升级时检查的点**。可以用 `/app/venv/lib/python*/site-packages/...` 的空目录探测在部署脚本里校验。
+
+**三条硬性实现要求**（本次明确补上）：
+
+1. **零依赖**：manifest 不声明 `requirements`，直接复用镜像自带的 `aiosendspin 11.0.0` / `aiovban 1.1.0`。
+   理由：写死 `pkg==其它版本` 会让 MA 在启动时用 `uv pip install` **改动自己的 venv**（`helpers/util.py:1368-1383`），MA 升级后还会反复重装/降级，把镜像搞脏；离线环境更会直接 `RuntimeError` 导致插件加载失败。
+
+2. **版本断言**：模块 import 时用 `importlib.metadata.version()` 校验关键依赖（`aiosendspin`）与 MA 版本（`music_assistant.__version__` 或 `server_version`），不匹配时**打 WARN 并记录，不抛异常**。
+   理由：我们 patch 的是 `aiosendspin` 的**私有方法**（`PlayerV1Role._ensure_preferred_format`），MA 升级可能改签名/改名；断言让故障"可诊断"，而不是无声失效。
+
+3. **patch 隔离**：每个 patch 独立 `try/except`，失败只降级该项能力并打明确日志，**不让整体加载失败**；唯一例外是 **`_patch_streams`（流直通）保持 fail-fast**（与现在 `ma_host.py::main()` 语义一致 —— 直通失效意味着 MA 会改写我们的流，属于不可接受状态）。
+
+### 9.5 与现状对比
+
+| 维度 | 现在（启动注入 + 自建镜像） | 改造后（挂载插件） |
+|---|---|---|
+| 镜像 | 必须自建 `mf-ma:<tag>` 并推送 GHCR | **直接用官方镜像** |
+| 跟随 MA 升级 | 重建镜像 + 重新发布 + 改 compose tag | 只改 compose 的 image tag（挂载目录照旧） |
+| 补丁生效时机 | MA 启动**之前**（最靠前） | MA 启动**之后**（provider 加载时） |
+| 热更新 | `docker cp` + 重启容器 | 改宿主目录文件 + 重启容器 |
+| `_mass._tcp` | 完全静默（启动前已置空） | 有毫秒级启动窗口，之后静默 |
+| 代码形态 | 一个 590 行的 `ma_host.py`（全部在 MA 进程外/前） | 标准 MA provider（受 manifest 约束） |
+| Python 版本耦合 | 无（不碰包内路径） | **挂载路径含 `python3.14`**，MA 换 Python 版本要改挂载 |
+| 故障可见性 | 启动日志 `[MF_SHIM] targets={...}` | MA 的 provider 列表 / 加载日志；需自己加等价输出 |
+
+### 9.6 PoC 验证清单（未做，建议先做）
+
+1. 230 起一次性 MA 容器，挂载一个**最小 provider**（只有 `manifest.json` + 打印日志的 `__init__.py`）
+2. 看启动日志是否出现 `Loaded manifest for provider mf_bridge`（对应 `mass.py:1506` 的 `Loaded %s provider manifests`）
+3. 确认 `builtin: true` 是否**自动**出现在 `config/providers` 且已加载（不用手动 setup）
+4. 验证 patch 时机：在 provider 的 `__init__.py` 里 patch `StreamsController.resolve_stream_url`，确认**首次播放前**补丁已装好
+5. 验证 `_mass._tcp` 撤销：unregister 后 `avahi-browse -rt _mass._tcp` 应无结果
+6. 上述全绿后，再逐项搬 patch（一次一项，每项热重启验证）
+
+### 9.7 风险
+
+- **MA 内部 API 变动**：6 个 patch 里有 4 个打在私有方法/私有属性上（`_ensure_preferred_format`、`_register_mass_service`、`_on_core_state_updated`、`_mass_service_info`）。MA 升级需回归；版本断言 + patch 隔离只能"报得清楚"，不能免疫。
+- **加载顺序**：`_patch_sendspin_codec` 需要早于 sendspin 会话协商 —— 只要在用户开始播放前加载完即可，但不能假设"我们的 provider 一定比 sendspin provider 先加载"。
+- **挂载路径耦合 Python 版本**（见 9.4），MA 基础镜像换 Python 小版本就要改 compose。
+- **只读挂载（`:ro`）** 下 patch 仍可行（只改内存中的类属性），但如果将来想在插件里写文件，需要去掉 `:ro`。
