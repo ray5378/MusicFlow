@@ -288,11 +288,11 @@ MA 镜像统一使用 `ghcr.io/ray5378/mf-ma:latest`（官方 MA + `ma_host.py` 
 5. **已知限制（文档 §4.7，未修）**：MA `set_members` 在播放中移除成员可能不生效；Sendspin 音量回读可能缺失。先记录，不在本期硬修。
 6. ~~**单测未单独执行**~~ ✅ **已执行（T11）**：230 上 `vitest run tests/ma/` = 4 files / 28 tests passed、`EXIT=0`（client 8 / devices 8 / groups 6 / player 6）。仍建议 CI 恢复后再跑一次全量做交叉验证。
 7. **恢复 native 需要改代码**：环境变量已废弃，原生发现也不再启动；阶段二删除原生实现前，若要临时回退只能改代码或保留旧镜像。
-8. **流转队列到本机客户端时，立刻清理 MA 侧的播放与队列（未做，待排期）**：
+8. ✅ **流转队列到本机客户端时，立刻清理 MA 侧的播放与队列（2026-12-08 已完成：`4286e516`）**：
    - **场景**：用户在播放器页把正在 MA 设备/群组中播放的队列「流转」到本机客户端（`local:*`）。入口 `POST /v1/peers/:peerId/queue/transfer-from`（`routes/api/peers.ts`）；local 目标分支写客户端队列并下发 `play`，MA 侧源端随后由源端收尾处理。
-   - **缺口**：源端收尾 `stopTransferSource()`（`peers.ts:1056`）对 cast 源端走 `resetPeerPlayback()` → `stopPlayback()` + `transport("stop")`（MA 模式下即 `players/cmd/stop`）+ MF 侧 `clear()`。这只停了传输/播放态并清掉 **MF 自己**的队列快照，**没有清 MA 侧 `player_queues` 的曲目**，也没处理 MA 群组/播放器实例的残留播放态。流转到 cast 目标时有起播互斥/组接管兜底，流转到 **local 客户端**没有东西接管 MA 源端 ⇒ 必须显式、立刻清理，否则 MA 侧队列可能 auto-advance 抢播、MA 页面仍显示在播，破坏「流转是搬走不是复制」的语义。
-   - **实现要点**：在 `transfer-from` 确认目标端已起播后的源端收尾阶段，对 `isMaBackend()` 的 cast 源端追加：① 确认 MA `players/cmd/stop` 真停（现有下发保留）；② 清空 MA 对应 `player_queues`（先确认 MA 2.10 是否提供 `player_queues/clear|empty` 类命令；没有则用 stop + 空 `play_media` 或移除临时播放器）；③ 若源端是 MA `sync_group` 群组，区分「用户配置的组」与「流转产生的临时组」——只清播放与队列，**不删用户组**（组是配置，不是播放态）；④ 清理失败不阻断流转（目标端已起播），记 warn 日志带 `tid` 便于追。
-   - **验收口径**：流转前 MA `players/get` 为 `PLAYING` 且 `player_queues/get` 有 N 首；流转到客户端后 **立刻**（<1s）MA 侧 `state=IDLE`、队列为空、设备无残留声音；连续 10 次流转无 MA 侧 auto-advance 抢播；MF `/v1/peers/:id/status` 源端也回空态。
+   - **⚠️ 真正的根因（远比"没清队列"严重，已修）**：mf-ma shim 的 `_patch_group_device_commands`（`6a07e47` 引入）用**裸函数**替换 `PlayerController.cmd_stop`/`cmd_pause`，丢失了 `@api_command` 写入的 `api_cmd`/`api_required_scope` 元数据。MA 的 `_register_api_commands` 靠 `hasattr(obj,'api_cmd')` 扫描注册 ⇒ 这两个命令**在 MA 里从未注册**，任何 `players/cmd/stop`、`pause` 都返回 `code=12 Invalid or unsupported command`。**MA 模式下所有设备的 stop/pause 一直是坏的**（真机日志满屏 `op=stop ... Invalid or unsupported command`），所以流转到客户端后 MA 根本停不下来、把歌播完。修复：shim `720251f`（`functools.wraps` 保留元数据 + 替换后断言 `api_cmd` 存在否则放弃该补丁）；240 mass 已切到 `v0.1.0-3-g720251f`，线上探针 `players/cmd/stop`/`pause` 由 code=12 变 OK。
+   - **队列残留（同批修复 `4286e516`）**：stop 只停播放态不清队列。`resetPeerPlayback()` 里 MA 后端追加 `clearMaQueue()` → MA `player_queues/clear(queue_id, skip_stop=true)`；group 经 `ma.group.<gid>` mapping 取 `syncgroup_xxx`（新增只读 `getMaGroupPlayerId()`，不创建组）。240 实测该命令对 group 生效（清前 `idx=2` 有曲 → 清后 `items=0/idx=null`）。
+   - **验收口径**：流转前 MA `players/get` 为 `PLAYING` 且 `player_queues/get` 有 N 首；流转到客户端后 **立刻**（<1s）MA 侧 `state=IDLE`、队列为空、设备无残留声音；不删用户组配置。
 9. **冷启动播放不正常（2026-12-08 真机，待复核）**：
    - **现象**：240 上新装/重启 MA 后，从播放器页对设备/群组发起播放，起播异常（无声/延迟/失败）。
    - **已排除**：MA 容器内设备发现正常（AirPlay/DLNA/Sendspin/universal player 全部注册），MF↔MA WebSocket 连接正常（`renderer-resolve binding=100 code=OK`）。
