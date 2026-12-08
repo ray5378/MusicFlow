@@ -8,8 +8,8 @@
 import { createLogger } from "../../utils/logger.js";
 import { isMaBackend, loadMaConfig } from "./config.js";
 import { refreshMaConfig } from "./configStore.js";
-import { startMaGroupSync, stopMaGroupSync } from "./groups.js";
-import { startMaDeviceSync, stopMaDeviceSync } from "./runtime.js";
+import { resyncMaGroups, startMaGroupSync, stopMaGroupSync } from "./groups.js";
+import { getMaClient, getMaDeviceSync, startMaDeviceSync, stopMaDeviceSync } from "./runtime.js";
 import type { MaDeviceSinks } from "./devices.js";
 import type { MaConfig } from "./types.js";
 
@@ -46,6 +46,16 @@ export async function startMaRuntime(): Promise<boolean> {
   }
   const enabled = await startMaDeviceSync(sinks);
   if (!enabled) return false;
+  // 每次连接就绪（首连 + 断线自动重连）都刷新设备台账并重新注入全部 MF 组：
+  // MA 容器重建/数据丢失后 sync_group 会消失、universal id 全部重生成，
+  // 必须在新连接上跑一遍对账，否则 `ma.group.*` 里残留的旧 id 会让组播永久失败。
+  // （ensureMaGroupPlayer 内部另有一次存在性校验做兜底，见 groups.ts）
+  getMaClient()?.onConnect(() => {
+    void getMaDeviceSync()
+      ?.syncNow()
+      .catch(() => {})
+      .finally(() => resyncMaGroups(0));
+  });
   startMaGroupSync();
   const cfg = loadMaConfig();
   hooks.onStarted?.(cfg);

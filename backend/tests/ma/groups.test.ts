@@ -47,6 +47,7 @@ import {
   resolveMaGroupMembers,
   selectMaGroupLeader,
 } from "../../src/services/ma/groups.js";
+import { MaApiError } from "../../src/services/ma/client.js";
 
 const devices = [
   { kind: "sendspin", deviceId: "s1", name: "厨房", available: true, maPlayerId: "up-s", protocolId: "spb_s1" },
@@ -123,12 +124,16 @@ describe("ensureMaGroupPlayer", () => {
       "ma.group.g1",
       JSON.stringify({ playerId: "sync_9", name: "旧名", members: ["up-s"], volume: 10 }),
     );
-    runtime.client = fakeClient(() => undefined);
+    // 映射里的组必须在 MA 里真实存在（players/get 能取到），才会走「差异对账」分支。
+    runtime.client = fakeClient((name) =>
+      name === "players/get" ? { player_id: "sync_9" } : undefined,
+    );
 
     await ensureMaGroupPlayer("g1");
 
     const names = runtime.client!.command.mock.calls.map(([n]) => n);
     expect(names).toContain("config/players/save");
+    expect(names).not.toContain("players/create_group_player");
     const setMembers = runtime.client!.command.mock.calls.find(([n]) => n === "players/cmd/set_members");
     expect(setMembers?.[1]).toMatchObject({
       target_player: "sync_9",
@@ -137,6 +142,36 @@ describe("ensureMaGroupPlayer", () => {
     });
     const volume = runtime.client!.command.mock.calls.find(([n]) => n === "players/cmd/group_volume");
     expect(volume?.[1]).toMatchObject({ player_id: "sync_9", volume_level: 20 });
+  });
+
+  it("映射指向的 MA 组已不存在（MA 重建/配置丢失）：丢弃旧映射并重建", async () => {
+    // 240 真机事故：MA 容器重建后 sync_group 消失、universal id 全部重生成，
+    // 但 settings 里仍留着旧 playerId（syncgroup_kxcv4pbp）与旧成员 id。
+    store.set(
+      "ma.group.g1",
+      JSON.stringify({
+        playerId: "syncgroup_kxcv4pbp",
+        name: "全屋",
+        members: ["up-old1", "up-old2"],
+        volume: 20,
+      }),
+    );
+    runtime.client = fakeClient((name) => {
+      if (name === "players/get") throw new MaApiError(1, "Player syncgroup_kxcv4pbp is not available");
+      if (name === "players/create_group_player") return { player_id: "sync_new" };
+      return undefined;
+    });
+
+    const id = await ensureMaGroupPlayer("g1");
+    expect(id).toBe("sync_new");
+
+    const names = runtime.client!.command.mock.calls.map(([n]) => n);
+    // 关键：绝不拿失效的旧 id 发 set_members（否则 MA 会永久拒绝、组播起不来）。
+    expect(names).not.toContain("players/cmd/set_members");
+    const create = runtime.client!.command.mock.calls.find(([n]) => n === "players/create_group_player");
+    expect(create?.[1]).toMatchObject({ members: ["up-s", "up-a"] });
+    // 旧失效映射被覆盖成新组。
+    expect(JSON.parse(store.get("ma.group.g1")!).playerId).toBe("sync_new");
   });
 
   it("无 MA 可识别成员时抛错，不发建组命令", async () => {

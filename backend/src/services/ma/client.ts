@@ -105,6 +105,8 @@ export class MaApiClient {
   private reconnectTimer: NodeJS.Timeout | null = null;
   private eventChain: Promise<void> = Promise.resolve();
   private eventHandler: MaEventHandler | null = null;
+  /** 连接建立（含断线重连）后的回调：干净且已鉴权，可以安全下发命令。 */
+  private connectHandler: (() => void) | null = null;
   private info: Record<string, unknown> = {};
 
   constructor(private readonly cfg: MaConfig) {}
@@ -120,6 +122,13 @@ export class MaApiClient {
 
   onEvent(handler: MaEventHandler | null): void {
     this.eventHandler = handler;
+  }
+
+  /** 注册「连接已就绪（含重连）」回调。用于连接后立刻重建 MA 组映射——
+   *  MA 容器重建 / 配置丢失后，本地 mapping 会指向不存在的 sync_group，
+   *  必须在新连接上重新对账（2026-12-08 240 真机）。 */
+  onConnect(handler: (() => void) | null): void {
+    this.connectHandler = handler;
   }
 
   async connect(): Promise<void> {
@@ -236,6 +245,21 @@ export class MaApiClient {
         }
         throw err;
       }
+    }
+
+    // 连接就绪（首连或重连）：通知上层重建设备台账/组映射。回调异步执行，
+    // 绝不阻塞连接握手（回调里会再发 players/all 等命令，由读循环接收）。
+    if (this.connectHandler) {
+      const handler = this.connectHandler;
+      queueMicrotask(() => {
+        try {
+          handler();
+        } catch (err) {
+          log.warn("MA onConnect 回调失败", {
+            err: err instanceof Error ? err.message : String(err),
+          });
+        }
+      });
     }
   }
 

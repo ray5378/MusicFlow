@@ -13,7 +13,7 @@ import { createLogger } from "../../utils/logger.js";
 import { getSetting, setSetting } from "../settings.js";
 import { getGroupManager, splitMemberId, type PlayerGroup } from "../group/index.js";
 import { isMaBackend } from "./config.js";
-import type { MaApiClient } from "./client.js";
+import { MaApiError, type MaApiClient } from "./client.js";
 import { getMaClient, getMaDeviceSync } from "./runtime.js";
 import type { MaDiscoveredDevice } from "./devices.js";
 
@@ -123,6 +123,28 @@ export function selectMaGroupLeader(
   );
 }
 
+/** 该 MA 组播放器当前是否真实存在（`players/get` 能取到）。
+ *
+ *  背景（2026-12-08 240 真机）：MA 容器重建 / 数据丢失后，dynamic sync_group 全部消失、
+ *  universal player id 也全部重新生成；而 MusicFlow 的 `ma.group.<groupId>` 里仍留着
+ *  旧的 `playerId`（如 syncgroup_kxcv4pbp）。旧实现无条件信任 mapping、直接 set_members，
+ *  MA 每秒拒绝一次（`Player syncgroup_xxx is not available`），组播永远起不来。
+ *
+ *  语义区分：
+ *   - `MaApiError`（业务错误）：player 不存在 / 不可用 ⇒ 返回 false，调用方重建成新组；
+ *   - 连接错误：状态未知 ⇒ 向上抛，绝不在网络抖动时误删 mapping。
+ */
+async function maGroupExists(client: MaApiClient, playerId: string): Promise<boolean> {
+  try {
+    const player = await client.command<Rec>("players/get", { player_id: playerId });
+    const id = player && typeof player === "object" ? String((player as Rec).player_id ?? "") : "";
+    return id === playerId;
+  } catch (err) {
+    if (err instanceof MaApiError) return false;
+    throw err;
+  }
+}
+
 /** 读 MA 组播放器的**真实成员**（universal player id）；读不到返回 null（回退本地映射）。
  *
  *  MA 的 dynamic sync_group 会在成员单机直放/断流时把它暂时移出组，本地 mapping 只是
@@ -159,7 +181,7 @@ export async function ensureMaGroupPlayer(groupId: string): Promise<string> {
   const desired = members.map((m) => m.maPlayerId);
   const saved = loadMapping(groupId);
 
-  if (saved) {
+  if (saved && (await maGroupExists(client, saved.playerId))) {
     if (saved.name !== group.name) {
       await client
         .command("config/players/save", { player_id: saved.playerId, values: { name: group.name } })
@@ -201,6 +223,16 @@ export async function ensureMaGroupPlayer(groupId: string): Promise<string> {
       volume: group.volume,
     });
     return saved.playerId;
+  }
+
+  // 旧 mapping 指向的 MA 组已不存在（MA 重建/配置丢失）：丢掉失效映射，重建。
+  if (saved) {
+    log.warn("MA 组已失效，重建映射", {
+      groupId,
+      stalePlayerId: saved.playerId,
+      reason: "MA 中该 sync_group 不存在（容器重建/配置丢失）",
+    });
+    clearMapping(groupId);
   }
 
   const created = await client.command("players/create_group_player", {
