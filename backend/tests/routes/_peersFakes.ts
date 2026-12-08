@@ -116,6 +116,9 @@ const DEFAULTS = {
   setSendspinMemberMuted: async () => undefined,
   broadcastSendspinVolume: () => undefined,
 
+  // ---- 播报 ----
+  announceOnPeer: async () => ({ ok: true }) as Any,
+  isAnnouncing: () => false,
 
   // ---- 流转 / 进度对齐 ----
   tryArmSendspinBorrow: async () => ({ armed: false, songId: null, positionSeconds: null }) as Any,

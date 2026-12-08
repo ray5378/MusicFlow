@@ -129,7 +129,7 @@ describe("DLNA 渲染器插件 manifest(适配层契约,不是设备实现)", ()
     const en = (dlnaRendererManifest.i18n as any).en;
     expect(en.name).toBe("DLNA Renderer");
     expect(typeof en.description).toBe("string");
-    expect(en.documentation).toContain("### What this plugin does now");
+    expect(en.documentation).toContain("### Features");
   });
 });
 
@@ -182,21 +182,19 @@ describe("AirPlay 渲染器插件 manifest(默认开启:零配置;仍可手动�
     expect(airplayRendererPlugin.manifest).toBe(airplayRendererManifest);
   });
 
-  // 2026-12-08:强制 MA 模式后，本插件不再自建 RAOP/AP2 会话、不再跑桥。
-  // 文档改为钉「职责 = MA 适配层」，并反向钉住「不得再声称自己实现 AP2/推流」，
-  // 否则插件页会继续误导用户以为这些参数在这里配。
-  it("插件侧 i18n 只补 en,且文档说明职责是 MA 适配层(不再自称实现 AP2/推流)", () => {
+  // 2026-10-27:文档不再声称「不支持 AirPlay 2」——AP2 realtime 已实现,未配对设备
+  // 自动回落 AP1。这里改为钉「文档确实说明了 AP2 与配对前提」,并反向钉住那句
+  // 过时声明不得回归(否则插件页会继续误导用户「本系统不支持 AP2」)。
+  it("插件侧 i18n 只补 en,且文档说明 AP2 支持与配对前提(旧的「不支持 AP2」不得回归)", () => {
     expect(Object.keys(airplayRendererManifest.i18n || {})).toEqual(["en"]);
     const en = (airplayRendererManifest.i18n as any).en;
     expect(en.name).toBe("AirPlay Renderer");
-    // 英文文档(:en,给 x-mf-lang=en 的插件页用)说明「现在是 MA 的适配层」。
-    expect(en.documentation).toContain("### What this plugin does now");
-    // 中文文档同步说明职责 + 明确指出发现/配对/推流由 MA 负责。
-    expect(airplayRendererManifest.documentation).toContain("### 功能介绍");
-    expect(airplayRendererManifest.documentation).toContain("都由 MA 负责");
+    // 英文文档(:en,给 x-mf-lang=en 的插件页用)有独立的 AP2 章节。
+    expect(en.documentation).toContain("### AirPlay 2 support");
+    // 中文模板文档同章节 + 明确写出「未配对不可选 / 4 位 PIN」这两个用户可照做的前提。
+    expect(airplayRendererManifest.documentation).toContain("### AirPlay 2 支持情况");
+    expect(airplayRendererManifest.documentation).toContain("4 位 PIN");
     expect(airplayRendererManifest.documentation).not.toContain("不支持 AirPlay 2");
-    // 不得再宣称本插件自己实现 AP2 会话（那是 MA 的职责）。
-    expect(airplayRendererManifest.documentation).not.toContain("HAP 配对建立长期密钥");
   });
 });
 

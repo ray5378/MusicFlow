@@ -12,6 +12,7 @@ import {
   PlaybackState,
   alignSeekSeconds,
   and,
+  announceOnPeer,
   apiError,
   apiInternalError,
   autoDetachedFromGroup,
@@ -39,6 +40,7 @@ import {
   getSendspinDeviceVolume,
   getSendspinFront,
   gm,
+  isAnnouncing,
   isCastPeer,
   localShuffleInfo,
   log,
@@ -72,8 +74,6 @@ import { getRendererCapabilities } from "../../services/pluginAccess.js";
 import { attachRendererHealth } from "../../services/player/rendererHealth.js";
 import { resolveRendererDetailed } from "../../services/player/bindings.js";
 import { deviceConfigView, saveDeviceConfig } from "../../services/player/deviceConfig.js";
-import { playMaAnnouncement } from "../../services/ma/player.js";
-import { beginAnnounce, endAnnounce, isAnnouncingPeer } from "../../services/announceState.js";
 
 /** 启动期设备列表的队列瘦身:保留 isActive / total / 当前曲,丢弃整条队列与内部预探测
  *  字段(preProbe / shuffleOrder)。完整响应会把每台设备整个队列的歌曲对象都带上
@@ -1321,58 +1321,28 @@ app.post("/v1/peers/:peerId/volume", async (c) => {
   return c.json({ success: true });
 });
 
+// 播报(TTS)。Body: { url: string, volume?: number, blocking?: boolean }
+// 打断当前播放放一段外链音频,播完自动回到原曲原进度(详见 dlna/announce.ts)。
+// 默认非阻塞:立刻 202 返回,播报在后台跑完 —— HA 的 play_media 调用不该被一段
+// 30 秒的语音卡在那里。blocking=true 时才等播报全程结束再响应。
 
-// 播报(打断当前播放放一段外链音频/TTS,播完由 MA 自己恢复现场)。
-// Body: { url?: string, message?: string, volume?: number, blocking?: boolean }
-//
-// 实现已迁到 MA(2026-12-08 用户定调):播流播放器(DLNA/AirPlay/Sendspin)整体归 MA
-// 管,播报属于播放器行为,由 MA 的 `players/cmd/play_announcement` 执行(它负责
-// 打断→播放→恢复电源/音量/静音/播放)。MF 只保留两件事:
-//   1) 参数与权限校验;2) **播报期间的推进抑制**(`beginAnnounce/endAnnounce`),
-//      否则设备在播报中进 IDLE,会被 PlaybackTracker 判成「放完了」而自动切下一首。
-//
-// local 不再支持:MA 的播报只能打在 MA 台账里的设备上,而本机客户端不在台账里
-// (用户 2026-12-08 决策 B —— 明确拒绝,不做半可用)。
-// 默认非阻塞:立刻 202 返回,播报在后台跑完;blocking=true 才等播报结束再响应。
 app.post("/v1/peers/:peerId/announce", async (c) => {
   const peerId = decodePeerId(c);
   const parsed = parsePeerId(peerId);
   if (!parsed) return c.json(apiError(BusinessErrorCode.INVALID_PARAM, "errors.renderer.invalidPeerId"), 400);
-  // 本机客户端不在 MA 台账 -> MA 播报打不到它,明确拒绝(不降级、不装作成功)。
-  if (parsed.kind === "local") {
-    return c.json(apiError(BusinessErrorCode.INVALID_PARAM, "errors.renderer.announceLocalUnsupported"), 400);
-  }
-
   const body = await c.req.json().catch(() => ({} as any));
-  const url = typeof body.url === "string" ? body.url.trim() : "";
-  const message = typeof body.message === "string" ? body.message.trim() : "";
-  if (!url && !message) {
-    return c.json(apiError(BusinessErrorCode.INVALID_PARAM, "errors.common.urlRequired"), 400);
-  }
+  const url = typeof body.url === "string" ? body.url : "";
+  if (!url) return c.json(apiError(BusinessErrorCode.INVALID_PARAM, "errors.common.urlRequired"), 400);
   const volume = typeof body.volume === "number" ? body.volume : undefined;
-
-  const run = async () => {
-    beginAnnounce(peerId);
-    try {
-      await playMaAnnouncement(parsed.kind as "dlna" | "airplay" | "sendspin" | "group", parsed.id, {
-        ...(url ? { url } : {}),
-        ...(message ? { message } : {}),
-        ...(volume !== undefined ? { volume } : {}),
-      });
-    } finally {
-      endAnnounce(peerId);
-    }
-  };
 
   if (body.blocking === true) {
     try {
-      await run();
-      return c.json({ success: true });
+      const r = await announceOnPeer({ peerId, url, volume });
+      return c.json({ success: true, ...r });
     } catch (e: any) { return c.json(apiInternalError(e), 500); }
   }
-  // 同一 peer 只允许一条在播:重复请求直接 409,避免两段语音叠在一起。
-  if (isAnnouncingPeer(peerId)) return c.json(apiError(BusinessErrorCode.CONFLICT, "errors.renderer.announcing"), 409);
-  void run().catch((e: any) => {
+  if (isAnnouncing(peerId)) return c.json(apiError(BusinessErrorCode.CONFLICT, "errors.renderer.announcing"), 409);
+  announceOnPeer({ peerId, url, volume }).catch((e: any) => {
     log.warn(`[announce] ${peerId}: ${e?.message || e}`);
   });
   return c.json({ success: true, accepted: true }, 202);

@@ -22,9 +22,6 @@ export const maRendererManifest: PluginManifest = {
   protocols: [],
   playerCapabilities: [],
   defaultEnabled: true,
-  // 配置页顶部的运行时信息面板：显示 MA 连接状态、设备数，以及 MA 侧 /mf/version
-  // 的版本号/commit/MA 上游版本/shim 补丁命中情况（见 runtimeInfo()）。
-  runtimeInfo: true,
   // 配置表单完全由 configSchema 驱动（前端零改动）；Token 用 text 类型，保存后明文回显。
   configSchema: [
     {
@@ -77,78 +74,5 @@ export const maRendererPlugin: RendererPlugin = {
   async discover() {
     // 只承载配置：设备由 airplay / dlna / sendspin 三个渲染器插件按 MA 台账输出。
     return [];
-  },
-  /**
-   * 配置页「运行时信息」面板：把 MF-MA 版本页（`/mf/version?format=json`）的内容
-   * 拉过来直显，用户不必另开浏览器标签。
-   *
-   * 数据来源分两层：
-   *   ① MF 侧状态（连接是否就绪、设备/组数量）—— 进程内直接读，永远可用；
-   *   ② MA 侧版本（MF-MA 版本/commit、MA 上游版本、shim 补丁状态）—— HTTP 拉
-   *      `/mf/version?format=json`。**旧版 mf-ma（无版本页）会 404**，此时只显示
-   *      ①，并给一条提示，不视为错误。
-   *
-   * 绝不 throw：失败写成一条信息返回，让面板始终可读（契约见 RendererPlugin.runtimeInfo）。
-   */
-  async runtimeInfo() {
-    const info: Record<string, string | number | boolean> = {};
-    try {
-      const { getMaClient, getMaDeviceSync, isMaDeviceSyncEnabled } = await import(
-        "../../ma/runtime.js"
-      );
-      const { getMaConfig, isMaConfigured } = await import("../../ma/configStore.js");
-
-      const cfg = getMaConfig();
-      info["配置状态"] = isMaConfigured() ? "已配置" : "未配置（请填写地址与 Token）";
-      info["MA 地址"] = cfg.url || "—";
-      info["控制模式"] = cfg.control;
-
-      const client = getMaClient();
-      const sync = getMaDeviceSync();
-      if (!isMaDeviceSyncEnabled() || !client) {
-        info["连接状态"] = "未连接";
-        return info;
-      }
-      info["连接状态"] = client.connected ? "已连接" : "连接中";
-      const devices = sync?.currentDevices ?? [];
-      info["设备数量"] = devices.length;
-      info["设备明细"] = devices.length
-        ? devices
-            .slice(0, 12)
-            .map((d) => `${d.kind}:${d.name || d.deviceId}${d.available ? "" : "(离线)"}`)
-            .join("、") + (devices.length > 12 ? ` 等 ${devices.length} 台` : "")
-        : "—";
-
-      // ② MA 侧版本页（mf-ma shim 注入；官方 MA 镜像没有该路由 → 404 可容忍）
-      const base = (cfg.url || "").replace(/\/+$/, "");
-      if (!base) return info;
-      try {
-        const res = await fetch(`${base}/mf/version?format=json`, {
-          signal: AbortSignal.timeout(4000),
-        });
-        if (res.ok) {
-          const v = (await res.json()) as Record<string, unknown>;
-          if (v.mf_ma_version) info["MF-MA 版本"] = String(v.mf_ma_version);
-          if (v.mf_ma_commit_short) info["MF-MA Commit"] = String(v.mf_ma_commit_short);
-          if (v.mf_ma_build_date) info["MF-MA 构建时间"] = String(v.mf_ma_build_date);
-          if (v.ma_version) info["MA 版本"] = String(v.ma_version);
-          const targets = v.shim_targets as Record<string, unknown> | undefined;
-          if (targets && typeof targets === "object") {
-            const keys = Object.keys(targets);
-            const okCount = keys.filter((k) => targets[k] === true).length;
-            info["shim 补丁"] = `${okCount}/${keys.length} 已生效`;
-          }
-        } else if (res.status === 404) {
-          info["MF-MA 版本"] = "该 MA 未提供版本页（可能非 mf-ma 镜像或版本过旧）";
-        } else {
-          info["MF-MA 版本"] = `获取失败（HTTP ${res.status}）`;
-        }
-      } catch (e: any) {
-        info["MF-MA 版本"] = `获取失败：${e?.name === "TimeoutError" ? "超时" : e?.message || e}`;
-      }
-    } catch (e: any) {
-      info["错误"] = e?.message || String(e);
-    }
-    return info;
   },
 };

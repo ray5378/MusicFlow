@@ -328,60 +328,6 @@ export function isMaDeviceKnown(kind: MaDeviceKind, deviceId: string): boolean {
  *  组目标（`groupVolume`/`resolveTarget`）与单机都适用：传 `playerId` 时按该
  *  MA player id 直接清；传 kind+deviceId 时先反查。
  */
-/** 播报参数（对应 MA `players/cmd/play_announcement`）。`url` 与 `message` 二选一。 */
-export interface MaAnnounceOptions {
-  /** 直接给音频地址（与 HA play_media(announce:true) 传 url 的用法一致）。 */
-  url?: string;
-  /** 文字 → TTS。**需要 MA 侧已配 TTS 引擎**（实测 players/tts_engines 当前为空）。 */
-  message?: string;
-  /** 播报音量 0-100（MA 内部还会按 announce volume 的上下限再钳一次）。 */
-  volume?: number;
-  /** 播报前是否先放一段提示音（MA 的 pre_announce）。 */
-  preAnnounce?: boolean;
-  /** 指定 TTS 引擎 uid；缺省用 MA 默认引擎。 */
-  ttsEngine?: string;
-  /** TTS 语言，如 zh-CN。 */
-  language?: string;
-}
-
-/**
- * 用 MA 原生能力播报：打断当前播放 → 播报 → **由 MA 自己恢复**现场
- * （电源 / 音量 / 静音 / 播放）。
- *
- * 为什么交给 MA（用户 2026-12-08 定调）：播流播放器（DLNA / AirPlay / Sendspin）
- * 整体归 MA 管，MF 自研播报是 MA 接管前的遗留，两套并存会互相打架。
- *
- * 三条硬注意：
- * 1. MA 该命令是**阻塞**的（内部等播完再 finally 恢复），非阻塞语义由调用方决定；
- * 2. 播报期间设备会进 IDLE —— 调用方必须 `beginAnnounce()` 挡住自动推进，否则会被
- *    判成「放完了」而切下一首；
- * 3. MA 未配 TTS 引擎时 `message` 会失败，`url` 不受影响。
- */
-export async function playMaAnnouncement(
-  kind: MaDeviceKind | "group",
-  deviceId: string,
-  opts: MaAnnounceOptions,
-): Promise<void> {
-  if (!opts.url && !opts.message) throw new Error("播报需要 url 或 message");
-  const client = assertControl();
-  let target: string;
-  if (kind === "group") {
-    // data.id 是 MusicFlow 组 id，要换成 MA 的 syncgroup_xxx；组没建过就不能播报。
-    const { getMaGroupPlayerId } = await import("./groups.js");
-    target = getMaGroupPlayerId(deviceId) ?? "";
-    if (!target) throw new Error("该组尚未在 MA 建立，无法播报");
-  } else {
-    target = await resolvePlayerId(kind as MaDeviceKind, deviceId);
-  }
-  const args: Record<string, unknown> = { player_id: target };
-  if (opts.url) args.url = opts.url;
-  if (opts.message) args.message = opts.message;
-  if (typeof opts.volume === "number") args.volume_level = Math.round(opts.volume);
-  if (typeof opts.preAnnounce === "boolean") args.pre_announce = opts.preAnnounce;
-  if (opts.ttsEngine) args.tts_engine = opts.ttsEngine;
-  if (opts.language) args.language = opts.language;
-  await client.command("players/cmd/play_announcement", args);
-}
 export async function clearMaQueue(
   kind: MaDeviceKind | "group",
   deviceId: string,

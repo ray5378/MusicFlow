@@ -9,6 +9,18 @@ vi.mock("../../src/services/dlna/control.js", async (importOriginal) => {
   const actual: any = await importOriginal();
   return { ...actual, shouldRefreshDevices: () => false, refreshDevices: async () => [] };
 });
+// 播报会真去打断设备播放,这里只验证路由层的编排与状态码。
+const { announceMock } = vi.hoisted(() => ({
+  announceMock: {
+    isAnnouncing: vi.fn(() => false),
+    announceOnPeer: vi.fn(async () => ({ played: true })),
+  },
+}));
+vi.mock("../../src/services/dlna/announce.js", async (importOriginal) => {
+  const actual: any = await importOriginal();
+  return { ...actual, ...announceMock };
+});
+
 import { Hono } from "hono";
 import md5 from "md5";
 import { db, initDatabase, encryptPassword } from "../../src/db/index.js";
@@ -240,13 +252,17 @@ describe("本机传输控制", () => {
     expect(ok.status).toBe(200);
   });
 
-  it("announce:本机不再支持(400);缺参 400", async () => {
-    // 2026-12-08 决策 B:播报改由 MA 的 players/cmd/play_announcement 执行。
-    // 本机客户端(local:)不在 MA 台账里,MA 打不到它 ⇒ 明确 400,不做半可用。
+  it("announce:缺 url 400;非阻塞 202;阻塞等结果;播报中 409", async () => {
     const bad = await call("POST", PEER + "/announce", { body: {} });
     expect(bad.status).toBe(400);
-    const local = await call("POST", PEER + "/announce", { body: { url: "http://tts/1.mp3" } });
-    expect(local.status).toBe(400);
+    const async202 = await call("POST", PEER + "/announce", { body: { url: "http://tts/1.mp3" } });
+    expect(async202.status).toBe(202);
+    expect(async202.body).toMatchObject({ success: true, accepted: true });
+    const blocking = await call("POST", PEER + "/announce", { body: { url: "http://tts/2.mp3", blocking: true, volume: 50 } });
+    expect(blocking.body).toMatchObject({ success: true, played: true });
+    announceMock.isAnnouncing.mockReturnValueOnce(true);
+    const busy = await call("POST", PEER + "/announce", { body: { url: "http://tts/3.mp3" } });
+    expect(busy.status).toBe(409);
   });
 });
 

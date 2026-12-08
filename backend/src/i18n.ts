@@ -83,7 +83,6 @@ const CATALOG: Record<BackendLocale, Catalog> = {
     "errors.plugin.addFailed": "添加失败",
     "errors.plugin.installFailed": "安装失败",
     "errors.plugin.noQrLogin": "该插件未声明 qrLogin 能力(不支持扫码登录)",
-    "errors.plugin.noRuntimeInfo": "该插件未声明运行时信息面板",
     "errors.plugin.badActionMethod": "非法的 action method: {method}",
     "errors.plugin.noQrMethod": "插件未实现 {method}",
 
@@ -189,7 +188,6 @@ const CATALOG: Record<BackendLocale, Catalog> = {
     "errors.renderer.needIndex": "需要 index",
     "errors.renderer.localPeerOnly": "仅 local peer 支持",
     "errors.renderer.announcing": "该播放器正在播报中",
-    "errors.renderer.announceLocalUnsupported": "本机播放不支持播报：播报由 Music Assistant 执行，只能投给已接入的设备（DLNA / AirPlay / Sendspin）或群组",
     "errors.renderer.invalidTypeId": "无效的 {type} id",
     "errors.renderer.noPlayableSongs": "「{name}」没有可播放的歌曲",
     "errors.renderer.songNotInContent": "指定的歌曲不在该 {type} 中",
@@ -287,7 +285,6 @@ const CATALOG: Record<BackendLocale, Catalog> = {
     "errors.plugin.addFailed": "Add failed",
     "errors.plugin.installFailed": "Install failed",
     "errors.plugin.noQrLogin": "Plugin does not declare the qrLogin capability (QR login not supported)",
-    "errors.plugin.noRuntimeInfo": "Plugin does not declare a runtime info panel",
     "errors.plugin.badActionMethod": "Invalid action method: {method}",
     "errors.plugin.noQrMethod": "Plugin does not implement {method}",
 
@@ -393,7 +390,6 @@ const CATALOG: Record<BackendLocale, Catalog> = {
     "errors.renderer.needIndex": "Need index",
     "errors.renderer.localPeerOnly": "Only local peers are supported",
     "errors.renderer.announcing": "This player is currently announcing",
-    "errors.renderer.announceLocalUnsupported": "Announcements are not supported for local playback: they are executed by Music Assistant and can only target connected devices (DLNA / AirPlay / Sendspin) or groups",
     "errors.renderer.invalidTypeId": "Invalid {type} id",
     "errors.renderer.noPlayableSongs": "{name} has no playable songs",
     "errors.renderer.songNotInContent": "The specified song is not in this {type}",

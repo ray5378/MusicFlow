@@ -214,17 +214,6 @@ export interface PluginManifest {
   urlPatterns?: string[];
   /** Drives the admin config form (no more hardcoded baseUrl/sources fields). */
   configSchema: ConfigField[];
-  /**
-   * 声明「本插件有运行时信息面板」。为 true 时，配置页会在表单上方渲染一个
-   * 键值区块，内容来自插件实现的可选方法 `runtimeInfo()`（见 RendererPlugin）。
-   *
-   * 前端**只看该字段**决定是否渲染，不写死任何插件 id（守卫 check-frontend-plugins
-   * 规则1）。典型用途：展示所连接外部服务（如 MA）的版本/连接状态 —— 这类信息
-   *  只能运行时探测，不能靠 configSchema 静态声明。
-   *
-   *  未实现 `runtimeInfo()` 或方法返回空对象时，面板显示「暂无信息」而不报错。
-   */
-  runtimeInfo?: boolean;
   /** 插件侧 i18n 字典(zh/en):覆盖 name/description/platformLabels/groups 与
    *  configSchema 各字段的 label/help/options 文案。缺词回退默认(中文)文案。
    *  内置与 plugin.json 外置插件皆可声明;前端在渲染配置表单前按当前语言取用。 */
@@ -641,18 +630,6 @@ export interface RendererPlugin {
   playerPageRows?(moduleId: string, ctx: PlayerPageContext): PlayerPageRow[] | Promise<PlayerPageRow[]>;
   /** 触发该模块的设备发现,返回本轮可见设备数。 */
   playerPageScan?(moduleId: string, ctx: PlayerPageContext): Promise<number>;
-
-  /**
-   * 运行时信息（可选；对应 manifest.runtimeInfo）。配置页打开时由
-   * `GET /v1/plugins/:id/runtime` 调用，返回值按「键值对」渲染成只读区块。
-   *
-   * 约定：
-   *   - 返回扁平对象，value 只放 string / number / boolean（前端直显）；
-   *   - 失败不要 throw（会让整个面板变「获取失败」）—— 把错误作为一条信息返回，
-   *     例如 `{ 连接状态: "未连接", 错误: "ECONNREFUSED" }`；
-   *   - 绝不能有副作用（配置页每次打开都会调）。
-   */
-  runtimeInfo?(): Promise<Record<string, string | number | boolean>>;
 }
 
 /** Implemented by `scrobbler` plugins that declare "scrobbler". */

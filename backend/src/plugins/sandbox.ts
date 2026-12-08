@@ -226,18 +226,12 @@ const EXTRA_METHODS = new Set(["test"]);
 
 /** 供 discovery 的「懒加载登记」推导门面会暴露的方法名(与 makeImpl 同一份白名单)。
  *  必须在没有 QuickJS 实例的情况下也能回答,否则懒加载无从知道该挂哪些方法。 */
-export function pluginMethodNames(
-  manifest: Pick<PluginManifest, "capabilities" | "type" | "runtimeInfo">,
-): string[] {
+export function pluginMethodNames(manifest: Pick<PluginManifest, "capabilities" | "type">): string[] {
   const out = new Set<string>();
   for (const cap of manifest.capabilities || []) {
     for (const m of CAP_METHODS[cap] || []) out.add(m);
   }
   if (manifest.type === "source") for (const m of EXTRA_METHODS) out.add(m);
-  // runtimeInfo:跨能力的可选钩子(不是能力)。声明 manifest.runtimeInfo=true 的
-  // 插件才挂 —— 配置页读运行时信息用。必须在这里登记,否则懒加载门面不会暴露它,
-  // 「插件声明了也调不到」(与 stream 当年漏登记同一类坑)。
-  if (manifest.runtimeInfo) out.add("runtimeInfo");
   return [...out];
 }
 
@@ -1474,11 +1468,6 @@ export class SandboxedPlugin {
     // health() 是可选自检钩子(非能力):插件实现了就暴露,供 /v1/plugins/health 主动 ping。
     if (present.has("health")) {
       impl.health = (...args: any[]) => this.invoke("health", args);
-    }
-    // runtimeInfo() 同理是跨能力可选钩子(manifest.runtimeInfo=true 才挂):
-    // 配置页 GET /v1/plugins/:id/runtime 调它读只读运行时信息。
-    if (this.manifest.runtimeInfo && present.has("runtimeInfo")) {
-      impl.runtimeInfo = (...args: any[]) => this.invoke("runtimeInfo", args);
     }
     // longRunningInMain 里列出的方法:即便上面走了 worker 分支,这里再兜一次,
     // 确保它们永远在主线程(this.invoke 会读 timeoutForMethod 拿到 longRunning 预算)。
