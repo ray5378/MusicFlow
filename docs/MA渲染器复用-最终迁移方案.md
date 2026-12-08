@@ -519,6 +519,42 @@ R3 大表列表必须 limit；R4 必需索引不得缺失），接入 `.github/w
 `getAlbum` 全量曲目、`buildArtistList` 分档排序）登记在 baseline 并写明理由；
 **任何新增同类写法直接红**。后端一条守卫即覆盖三端共用接口。
 
+**出流地址跨重启失效（2026-12-08 事故，已修：稳态签名地址）**
+
+现场：20:15 musicflow 容器重建 → 20:21 MA 起播后 ffmpeg 每 10s 报
+`Error opening input file ... /rest/membuf/ff6fd6c9...?…403 Forbidden`，token 一字不差，
+90s 内 9 次；MA 侧表现为整组无法播放，且**不会自愈**。
+
+根因链（不是 MA 的 bug）：
+
+1. MA 模式下出流地址仍由 MF 侧铸：sendspin/组播 `/rest/membuf/<16B 随机>`，DLNA
+   `/rest/dlna/stream/<16B 随机>` —— 两者都是**进程内存表项**（memStreams Map / cast sessions Map）。
+2. MA 把地址存进队列项（`/data/.cache/cache.db` 可 grep 到），**不会重新向 MF 要地址**；
+   拉不到就每 10s 重试同一个 URL。
+3. 于是「MF 或 MA 任一重启」⇒ 内存表清空 ⇒ 恒 403。20:15 的容器重建只是触发条件。
+
+修法（方案 A，用户拍板）：URL 只带 `(kind, songId[, deviceId])`，用 DATA_DIR 下持久化密钥
+签 HMAC（`services/source/stableStreamToken.ts`，与 smbstream 同源同教训）：
+
+- `mint` **只签名**，不再下载字节（cast 起播顺带变快）；
+- 字节下沉到请求时：`/rest/membuf/:token` 先查预取/内存条目直出，miss 才整曲回源并登记，
+  **单飞**（MA 每 10s 重试，绝不允许并发多份整曲下载打满上游）；
+- `/rest/dlna/stream/:token` 会话表未命中时退回签名 token 解析（同一 (歌,设备) 恒定）；
+- **刻意不带 TTL**：MA 要求同一队列项的流 URL 恒定；带过期就得把时间编进 payload，
+  URL 随时间变化 → 被 PlaybackTracker 判成「PLAYING 且 uri 变 = 换歌」自动 advance
+  （DLNA 真机实锤，见 `createCastSession` 顶端注释）。泄露面收敛到单曲 + 需先拿到 URL。
+
+覆盖范围：`sendspin` 单设备、`group` 组、`dlna` 渲染器三条 mint；`airplay` 会话本就落
+SQLite（30min TTL）跨重启可用，未改（残留：停播超 30min 后 URL 过期，下次投流会重新 mint，
+不影响使用）。
+
+守卫：`tests/source/stableStreamToken.test.ts`（签名/kind/URL 恒定）、
+`tests/rest/stableStreamRoute.test.ts`（**清空内存表后同一 URL 仍 200**）、
+`tests/ma/mintStableUrl.test.ts`（mint 只签名，禁止回潮整曲下载）。
+
+上线注意：只对**部署后新铸的地址**生效。240 上 MA 队列里那条旧随机 token 需重投一次
+（换歌或重新 cast）才会被换掉，之后任何重启都自愈。
+
 ### 7.2 其他未完成项（交接清单）
 
 1. **阶段二清理（未做）**：删除 `airplay/dlna/sendspin` 三个渲染器插件内的原生实现分支，以及 `index.ts::refreshAndRegisterDevices` 等已不调用的死代码。当前原生实现保留但不再启动。

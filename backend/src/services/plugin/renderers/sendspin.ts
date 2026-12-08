@@ -12,9 +12,9 @@
 //      设备的操作（音频输出、改名、配对/重配、ESPHome 6053、批准/拒绝、启用/禁用、
 //      删除）；管理员另有「添加播放器（手工拨号）」入口；「重新扫描」只让 MA 重拉
 //      一次台账；
-//   3. 出流地址铸造：`createPlayer()` 返回 MA 协议播放器，`mint` 把整曲字节注册进
-//      membuf 并给出 `/rest/membuf/:token`（**音频字节仍由本进程提供**，MA 拉流并
-//      推给设备）。
+//   3. 出流地址铸造：`createPlayer()` 返回 MA 协议播放器，`mint` 只铸一枚**无状态
+//      签名地址** `/rest/membuf/<token>`（同一首歌恒定，跨进程/跨重启有效；
+//      **音频字节仍由本进程提供**，在请求时现取，MA 拉流并推给设备）。
 //
 // 未配置 MA（`isMaBackend()` 为假）时不输出任何设备、播放器页为空，
 // 页面提示用户去 MA 渲染后端插件填写地址与 Token。
@@ -28,6 +28,7 @@ import type {
 } from "../../../plugins/types.js";
 import { isMaBackend } from "../../../services/ma/config.js";
 import { createMaProtocolPlayer, isMaDeviceKnown, listMaDevices } from "../../../services/ma/player.js";
+import { mintStableMemStreamUrl } from "../../../services/source/stableStreamToken.js";
 
 export const SENDSPIN_RENDERER_ID = "sendspin-renderer";
 
@@ -59,7 +60,7 @@ MusicFlow runs on Music Assistant (MA). Sendspin clients (Xbox / Android speaker
 
 1. **Device list** — projects MA's Sendspin devices into \`discover()\` and the player page rows (name / online / disabled);
 2. **Player page module** — declares the Sendspin module and the per-device actions: audio output config, rename, pairing / re-pair, ESPHome 6053 bridge, approve / reject, enable/disable, delete; administrators additionally get "Add player" (manual dial). "Rescan" only asks MA to re-pull its device ledger;
-3. **Stream URL** — \`createPlayer()\` returns an MA protocol player whose \`mint\` registers the whole track in membuf and hands out \`/rest/membuf/:token\`. The **audio bytes are still served by this process**; MA pulls the stream and delivers it to the device.
+3. **Stream URL** — \`createPlayer()\` returns an MA protocol player whose \`mint\` only signs a **stateless URL** \`/rest/membuf/<token>\` (stable for a given track, valid across processes and restarts, so MA can always re-pull it). The **audio bytes are still served by this process**, fetched on demand (prefetch hit → memory, miss → pull from the source); MA pulls the stream and delivers it to the device.
 
 ### Notes
 - With MA not configured, no devices are listed and the player page stays empty — configure the MA renderer backend plugin first;
@@ -72,7 +73,7 @@ MusicFlow runs on Music Assistant (MA). Sendspin clients (Xbox / Android speaker
 ### 处理逻辑
 1. **设备清单**：把 MA 台账里的 Sendspin 设备投影成播放器页的行（名称 / 在线 / 禁用）；
 2. **播放器页模块**：本插件声明 Sendspin 模块，并为每台设备下发操作 —— 音频输出配置、改名、配对/重配、ESPHome 6053 桥接、批准/拒绝、启用/禁用、删除；管理员另有「添加播放器（手工拨号）」入口；「重新扫描」只让 MA 重拉一次台账；
-3. **出流地址**：\`createPlayer()\` 返回 MA 协议播放器，\`mint\` 把整曲字节注册进 membuf 并给出 \`/rest/membuf/:token\`。**音频字节仍由本进程提供**，MA 拉流后推给设备。
+3. **出流地址**：\`createPlayer()\` 返回 MA 协议播放器，\`mint\` 只铸一枚**无状态签名地址** \`/rest/membuf/<token>\`（同一首歌恒定，跨进程/跨重启有效，MA 随时可重新拉流）。**音频字节仍由本进程提供**，在请求时现取（预取命中 → 内存；miss → 回源）；MA 拉流后推给设备。
 
 ### 说明
 - 未配置 MA 时不输出任何设备、播放器页为空，请先到「Music Assistant 渲染后端」插件填写地址与 Token；
@@ -95,29 +96,18 @@ export const sendspinRendererPlugin: RendererPlugin = {
     // 归属校验用 MA 设备台账。
     if (!isMaDeviceKnown("sendspin", deviceId)) return null;
     return createMaProtocolPlayer("sendspin", deviceId, {
-      // 整曲字节 → `/rest/membuf/:token`（MA shim 按原样拉流，不做改写）。
+      // 无状态签名地址 → `/rest/membuf/<token>`（MA shim 按原样拉流，不做改写）。
       // ⚠️ source 模块必须**动态导入**：它们会经 online/index → plugins/builtins，
       // 与插件层初始化形成循环（TDZ: Cannot access 'registered' before initialization，
       // 子进程 ensureChildPluginLayer 会直接失败）。
-      mint: async (item, baseUrl) => {
-        // [2026-12-08 切歌空档根因] 与组播放同款修复：命中预取字节即返回，miss 才回源。
-        // 证据与取舍见 group/protocolPlayer.ts 同日注释 + 文档 §7.1-B。
-        // ⚠️ 用 prefetchToken + baseUrl 拼对外地址；prefetchHit 的 127.0.0.1 回环
-        // 只供本容器 ffmpeg，MA 跨容器访问不到（详见 group/protocolPlayer.ts 同款注释）。
-        const { prefetchToken } = await import("../../../services/source/prefetchCache.js");
-        const prefetchedToken = prefetchToken(item.songId);
-        if (prefetchedToken) return `${baseUrl.replace(/\/+$/, "")}/rest/membuf/${prefetchedToken}`;
-        const [{ resolvePlayableRow, fetchRowBytes }, { registerMemStream }] = await Promise.all([
-          import("../../../services/source/resolveAudio.js"),
-          import("../../../services/source/bufferedFetch.js"),
-        ]);
-        const resolved = await resolvePlayableRow(item.songId);
-        if (!resolved.row) throw new Error(`无可用音源: ${item.songId} (${resolved.reason})`);
-        const bytes = await fetchRowBytes(resolved.row);
-        if (!bytes || bytes.length === 0) throw new Error(`读取音源失败: ${item.songId}`);
-        const token = registerMemStream(bytes, item.mime || "audio/flac", { songId: item.songId });
-        if (!token) throw new Error("membuf 注册失败（内存条数/容量已满）");
-        return `${baseUrl.replace(/\/+$/, "")}/rest/membuf/${token}`;
+      mint: (item, baseUrl) => {
+        // [2026-12-08 稳定地址] 只铸**无状态签名 URL**，mint 阶段不下载任何字节。
+        // 旧实现在这里把整曲取进内存再给随机 token —— 那是进程内表项，MF 一重启就空，
+        // 而 MA 把 URL 存进队列项并每 10s 重试 ⇒ 每次重启后恒 403「无法播放」(240 事故)。
+        // 现在取字节下沉到 /rest/membuf/:token 请求时(预取命中 → 内存直出；miss → 回源
+        // 整曲，单飞去重)，URL 只由 songId 决定 ⇒ 跨重启、跨进程恒定。
+        // 详见 services/source/stableStreamToken.ts 顶端注释 + 文档 §7.1-G。
+        return mintStableMemStreamUrl(baseUrl, item.songId);
       },
       query: () => ({
         musicflow_sendspin_bit_depth: "16",

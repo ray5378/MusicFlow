@@ -2904,7 +2904,14 @@ restRoutes.get("/dlna/stream/:token", async (c) => {
       signal: c.req.raw.signal,
     });
   }
-  const castSession = resolveCastSession(token);
+  // 会话表是进程内存:MF 重启后表空,而 MA 队列项里存的 URL 不变 ⇒ 旧的随机 token
+  // 恒 403(240 事故正解)。退回无状态签名 token,同一 (歌, 设备) 永久可解。
+  let castSession = resolveCastSession(token);
+  if (!castSession) {
+    const { resolveStableStreamToken } = await import("../../services/source/stableStreamToken.js");
+    const stable = resolveStableStreamToken(token, "cast");
+    if (stable?.deviceId) castSession = { songId: stable.songId, deviceId: stable.deviceId };
+  }
   if (!castSession) return c.text("Invalid or expired cast token", 403);
   // 出流在走 = 这台设备活着 → 登记给发现侧，避免它因 SSDP 漏报被从三端列表剪掉。
   return noteActivityStream(
@@ -2956,13 +2963,23 @@ restRoutes.get("/download", permMiddleware(PERM.LIBRARY_STREAM), async (c) => {
 // ==================== 整曲内存缓冲回环出流(batch44) ====================
 // ffmpeg 的「内存缓冲输入端」:resolveTranscodeInput 把网络源整曲取进内存后在此注册,
 // (位置注意:本路由必须留在 P2-6 结构锁各文本切片覆盖范围之外 —— Accept-Ranges 是锁内的禁用字样。)
-// ffmpeg 经回环 token URL 取字节(支持 Range —— 输入侧定位零上游往返)。无鉴权:
-// token 16 字节随机,信任模型与 dlna 回环流 token 的 raw 分支一致(仅本机回环消费)。
+// ffmpeg 经回环 token URL 取字节(支持 Range —— 输入侧定位零上游往返)。无鉴权,
+// 两种 token 都在 handler 内自校验:①进程内随机 token(预取/缓冲出来的回环地址);
+// ②无状态签名 token(MA 队列项专用 —— 必须跨重启恒定,否则 MA 重启后恒 403,
+//   见 services/source/stableStreamToken.ts 与文档 §7.1-G)。
 restRoutes.get("/membuf/:token", async (c) => {
+  const token = c.req.param("token");
   const { resolveMemStream } = await import("../../services/source/bufferedFetch.js");
-  const entry = resolveMemStream(c.req.param("token"));
-  if (!entry) return c.text("Invalid or expired membuf token", 403);
-  return serveMemStreamResponse(c, entry);
+  const entry = resolveMemStream(token);
+  if (entry) return serveMemStreamResponse(c, entry);
+  // 无状态签名 token(2026-12-08):mint 时不再下载字节、也不再依赖进程内表项,
+  // 因此 MF 重启后 MA 队列里那条 URL 依旧有效 —— miss 分支就在这里现取。
+  const { resolveStableStreamToken } = await import("../../services/source/stableStreamToken.js");
+  const stable = resolveStableStreamToken(token, "mem");
+  if (!stable) return c.text("Invalid or expired membuf token", 403);
+  const fetched = await ensureSongMemStream(stable.songId);
+  if (!fetched) return c.text("Source unavailable", 502);
+  return serveMemStreamResponse(c, fetched);
 });
 
 /** 内存缓冲条目的 HTTP 出流(Range 支持)。**单一真源**,两条消费路径共用:
@@ -3002,6 +3019,51 @@ async function serveMemStreamResponse(
     });
   }
   return new Response(new Uint8Array(entry.buf), { status: 200, headers: { ...base, "Content-Length": String(total) } });
+}
+
+// ==================== 稳定地址取字节(2026-12-08) ====================
+// `/rest/membuf/<签名 token>` 的 miss 分支:URL 只带 songId,字节在这里现取。
+// 顺序与旧 mint 完全一致(预取命中 → 内存直出;miss → 整曲回源并登记内存),
+// 只是把时机从「mint 时」挪到「请求时」—— 这正是「跨重启有效」的来源。
+// ⚠️ 必须单飞:MA 拉不到流时每 10s 重试一次,并发多份整曲下载会把上游打满。
+const songMemInflight = new Map<string, Promise<{ buf: Buffer; mime?: string } | null>>();
+
+async function ensureSongMemStream(songId: string): Promise<{ buf: Buffer; mime?: string } | null> {
+  const [{ prefetchToken }, { resolveMemStream, registerMemStream }] = await Promise.all([
+    import("../../services/source/prefetchCache.js"),
+    import("../../services/source/bufferedFetch.js"),
+  ]);
+  const hitToken = prefetchToken(songId);
+  const hit = hitToken ? resolveMemStream(hitToken) : null;
+  if (hit) {
+    log.info(`[membuf] 稳定地址命中预取 song=${songId} bytes=${hit.buf.length}`);
+    return hit;
+  }
+  const pending = songMemInflight.get(songId);
+  if (pending) return pending;
+  const task = (async () => {
+    const { resolvePlayableRow, fetchRowBytes } = await import("../../services/source/resolveAudio.js");
+    const resolved = await resolvePlayableRow(songId);
+    if (!resolved.row) {
+      log.warn(`[membuf] 稳定地址回源失败 song=${songId} reason=${resolved.reason}`);
+      return null;
+    }
+    const row = resolved.row;
+    const bytes = await fetchRowBytes(row);
+    if (!bytes || bytes.length === 0) {
+      log.warn(`[membuf] 稳定地址回源 0 字节 song=${songId} row=${row.id}`);
+      return null;
+    }
+    const mime = MIME_MAP[row.suffix || ""] || "audio/flac";
+    // 登记一次,后续 Range 重连(seek / 输入定位)走内存,不再回源。
+    const token = registerMemStream(bytes, mime, { songId });
+    log.info(
+      `[membuf] 稳定地址回源 song=${songId} bytes=${bytes.length} mime=${mime} 登记=${token ? "ok" : "无空位(直出)"}`,
+    );
+    return (token ? resolveMemStream(token) : null) ?? { buf: bytes, mime };
+  })().finally(() => songMemInflight.delete(songId));
+  songMemInflight.set(songId, task);
+  return task;
 }
 
 // ==================== SMB 回环出流 ====================

@@ -34,6 +34,7 @@ import { isMaBackend } from "../ma/config.js";
 import { getMaDeviceSync } from "../ma/runtime.js";
 import { createMaProtocolPlayer, type MaPlaybackSource } from "../ma/player.js";
 import { createAirPlaySession } from "../airplay/session.js";
+import { mintStableMemStreamUrl } from "../source/stableStreamToken.js";
 import { randomBytes } from "node:crypto";
 import { toDecisecond } from "../../utils/progressPrecision.js";
 
@@ -921,29 +922,12 @@ function createMaGroupPlayer(groupId: string): ProtocolPlayer {
       if (leader.kind === "airplay") {
         return createAirPlaySession(item.songId, leader.deviceId, baseUrl).streamUrl;
       }
-      // [2026-12-08 切歌空档根因] 预取字节已在内存时直接复用，绝不再回源整曲重下。
-      // 证据：240 双容器采样，ef20b767 曲末预热 ms=5（prefetchHit 首次即命中），
-      // 但旧 mint 走 fetchRowBytes 对 WebDAV 行 fetch 整曲 → cast 起点到 MA 收到命令 2822ms。
-      // 出流侧（rest/index.ts::resolveTranscodeInput）早已查 prefetchHit，
-      // 唯独 MA 适配层 mint 漏网 —— 同一 songId 内存里两份字节，cast 用了新下的那份。
-      // miss 才回退原路径；回环 URL 无需 passthrough 参数（MA shim 标记由 playMedia/decorateUri 补）。
-      // ⚠️ 用 prefetchToken + 传入的 baseUrl 自行拼 URL，绝不用 prefetchHit()：
-      // prefetchHit 返回的是 loopbackBase()=http://127.0.0.1:<port>，那是给**本容器** ffmpeg
-      // 用的；MA 是独立容器，127.0.0.1 指向它自己 ⇒ 拉不到 membuf。baseUrl 是 MF 对外地址。
-      const { prefetchToken } = await import("../source/prefetchCache.js");
-      const prefetchedToken = prefetchToken(item.songId);
-      if (prefetchedToken) return `${baseUrl.replace(/\/+$/, "")}/rest/membuf/${prefetchedToken}`;
-      const [{ resolvePlayableRow, fetchRowBytes }, { registerMemStream }] = await Promise.all([
-        import("../source/resolveAudio.js"),
-        import("../source/bufferedFetch.js"),
-      ]);
-      const resolved = await resolvePlayableRow(item.songId);
-      if (!resolved.row) throw new Error(`无可用音源: ${item.songId} (${resolved.reason})`);
-      const bytes = await fetchRowBytes(resolved.row);
-      if (!bytes || bytes.length === 0) throw new Error(`读取音源失败: ${item.songId}`);
-      const token = registerMemStream(bytes, item.mime || "audio/flac", { songId: item.songId });
-      if (!token) throw new Error("membuf 注册失败（内存条数/容量已满）");
-      return `${baseUrl.replace(/\/+$/, "")}/rest/membuf/${token}`;
+      // [2026-12-08 稳定地址] 与单设备 mint 同款：只铸无状态签名 URL，取字节下沉到
+      // /rest/membuf/:token 请求时(预取命中 → 内存直出;miss → 回源整曲,单飞去重)。
+      // 旧的「mint 时整曲下载 + 随机 token」在 MF 重启后全是死链 —— MA 每 10s 重试
+      // 恒 403，MA 侧表现为整组无法播放(240 事故)。URL 只由 songId 决定 ⇒ 恒定。
+      // ⚠️ 必须用传入的 baseUrl 拼对外地址，绝不用 loopbackBase()：MA 是独立容器。
+      return mintStableMemStreamUrl(baseUrl, item.songId);
     },
     query: async (): Promise<Record<string, string>> => {
       const { selectMaGroupLeader } = await import("../ma/groups.js");

@@ -18,8 +18,8 @@ import {
   getCachedDevices,
   deviceDisplayName,
   createDlnaProtocolPlayer,
-  createCastSession,
 } from "../../../services/dlna/control.js";
+import { mintStableCastStreamUrl } from "../../../services/source/stableStreamToken.js";
 import { markStaleDevices } from "../../../services/dlna/discovery.js";
 import { isMaBackend } from "../../../services/ma/config.js";
 import { createMaProtocolPlayer } from "../../../services/ma/player.js";
@@ -125,7 +125,12 @@ export const dlnaRendererPlugin: RendererPlugin = {
     // 设备控制/DIDL 由 MA 完成；把 MIME 透传给 shim。
     if (isMaBackend()) {
       return createMaProtocolPlayer("dlna", deviceId, {
-        mint: (item, baseUrl) => createCastSession(item.songId, deviceId, baseUrl).streamUrl,
+        // [2026-12-08 稳定地址] MA 会把流地址存进队列项，而 createCastSession 的会话表
+        // 在进程内存里 —— MF 一重启就空，MA 每 10s 重试恒 403(240 事故：ffmpeg 报
+        // "Error opening input file ... 403 Forbidden"，token 一字不差)。
+        // 改无状态签名 URL：同一 (歌, 设备) 恒定；出流时按 songId 现解析音源。
+        // 见 services/source/stableStreamToken.ts + 文档 §7.1-G。
+        mint: (item, baseUrl) => mintStableCastStreamUrl(baseUrl, item.songId, deviceId),
         query: (item) => ({ musicflow_dlna_mime: item.mime || "audio/flac" }),
       });
     }
