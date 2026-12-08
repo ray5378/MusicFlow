@@ -122,7 +122,7 @@ MA 镜像统一使用 `ghcr.io/ray5378/mf-ma:latest`（官方 MA + `ma_host.py` 
 3. **包一层 `builtin://track/`**：裸 URL 会被 MA 当成 sound_effect，必须包装。
 4. **群组音量**：MA 2.10 组播放器 `volume_level` 恒为 None，必须用 `group_volume`。
 5. **混合组 leader**：反选 AirPlay 会把 AirPlay 专用转码流喂给 Sendspin 成员，几秒后整组 IDLE。
-6. **回滚**：插件页把控制模式改为「关闭」或清空 MA 地址/Token 即可停止 MA 运行时并让播放器页回到空态（保存即热重连，无需重启容器）；原生实现仍保留在代码中，阶段二删除。
+6. **回滚**：插件页把控制模式改为「关闭」或清空 MA 地址/Token 即可停止 MA 运行时并让播放器页回到空态（保存即热重连，无需重启容器）；插件层原生分支已于 `627b61b5` 删除，服务层原生栈仍保留（见 §7.2 第 1 条），因此**已无法回退到原生模式**。
 7. **已知限制**：MA `set_members` 在播放中移除成员可能不生效；Sendspin 音量回读可能缺失。先记录，不在本期硬修。
 
 ---
@@ -252,7 +252,7 @@ MA 镜像统一使用 `ghcr.io/ray5378/mf-ma:latest`（官方 MA + `ma_host.py` 
 
 1. `avahi-browse -rt _sendspin-server._tcp`：端口 = 插件页 `sendspinPort`（默认 8927），TXT `path=/sendspin`。
 2. `_musicflow._tcp` 仍由 MusicFlow 发布；MA 的 `_mass._tcp` / `_sendspin._tcp` 不出现。
-3. 回滚：插件页把 `control` 改为 `off`（或清空地址）并保存即可停止 MA 运行时；原生实现仍保留在代码中，阶段二删除。数据库无需回滚。
+3. 回滚：插件页把 `control` 改为 `off`（或清空地址）并保存即可停止 MA 运行时；插件层原生分支已于 `627b61b5` 删除（服务层原生栈仍在，见 §7.2 第 1 条）。数据库无需回滚。
 4. HA 卡片与客户端：设备切换器、播放控制、进度/音量回显正常。
 
 ---
@@ -281,13 +281,20 @@ MA 镜像统一使用 `ghcr.io/ray5378/mf-ma:latest`（官方 MA + `ma_host.py` 
 
 ### 7.2 其他未完成项（交接清单）
 
-1. **阶段二清理（未做）**：删除 `airplay/dlna/sendspin` 三个渲染器插件内的原生实现分支，以及 `index.ts::refreshAndRegisterDevices` 等已不调用的死代码。当前原生实现保留但不再启动。
+1. **阶段二清理（插件层 ✅ 已完成 `627b61b5`；服务层未做，见下方独立任务）**：删除 `airplay/dlna/sendspin` 三个渲染器插件内的原生实现分支，以及 `index.ts::refreshAndRegisterDevices` 等已不调用的死代码。
+   - ✅ **插件层已完成（2026-12-08）**：三个插件的原生分支（`createDlnaProtocolPlayer` / `createAirPlayPlayerForDevice` / `createSendspinProtocolPlayer` 及 `listSendspinPlayers`、`isSendspinClientKnown`）已全部删除；注释/描述/中英文档按「MA 适配层」真实职责重写；sendspin 的 7 个已失效配置项清空（`configSchema: []`）；sendspin.ts 净减 611 行。
+   - ⬜ **服务层未做（大工程，需单独排期）**：`services/airplay/*`（约 17,430 行）、`services/sendspin/*`（约 27,651 行）、`services/dlna/*`（约 3,923 行）三个原生栈仍在仓库里，合计约 **4.9 万行**。它们目前的"活口"只有两处（其余调用点都在 `isMaBackend()` 早返回之后，不可达）：
+     - `routes/api/peers.ts:1590` 与 `routes/api/shared.ts:524` 的 `getBridgePeerStatus()`（AirPlay 桥进度兜底读数）；
+     - `services/group/protocolPlayer.ts` 里 7 处 `createDlnaProtocolPlayer` / `createAirPlayPlayerForDevice`（MA 模式下 `createGroupProtocolPlayer` 早已 `return createMaGroupPlayer`，不可达）。
+   - **风险量级**：后端 723 个测试文件中，引用 `services/airplay` 的 174 个、`services/sendspin` 的 126 个、`services/dlna` 的 79 个（有重叠）。删除必须按"先摘引用点 → 再删子树 → 分批跑测试"推进，不能一次性删。
+   - **推进顺序建议**：① 先给 `getBridgePeerStatus` 做 MA 版空实现（或直接在 MA 模式下短路），摘掉最后两个活口；② 删 `group/protocolPlayer.ts` 的非 MA 分支（保留 `createMaGroupPlayer`）；③ 按 `sendspin → airplay → dlna` 顺序删子树（sendspin 依赖最多、牵连最广，但独立度最高，先动它最容易验证）；④ 每步跑 `tsc --noEmit` + 对应目录测试，确认测试数只减不增红。
+   - **回退口径**：删除前打 tag；任何一个子树出问题可单独 revert 该步，不影响已上线的 MA 链路。
 2. **三插件合并（未做）**：合并前需先扩展插件接口为「一插件多渠道（pipelineChannel）」；当前一个渲染器插件只能声明一个 `pipelineChannel`。
 3. **插件页「测试连接」按钮（未做）**：当前只在保存时连接校验、失败回滚。若要按钮化，需要扩展 `POST /v1/plugins/:id/action` 的白名单（目前只有 qrLogin 方法），并处理超时与并发保存。
 4. **MA 高级参数未暴露（未做）**：`connectTimeoutMs / commandTimeoutMs / reconnectMs / apiMin / apiMax` 目前写死代码默认值；需要时在 `configSchema` 加字段即可（`normalizeMaConfig` 已支持解析）。
 5. **已知限制（文档 §4.7，未修）**：MA `set_members` 在播放中移除成员可能不生效；Sendspin 音量回读可能缺失。先记录，不在本期硬修。
 6. ~~**单测未单独执行**~~ ✅ **已执行（T11）**：230 上 `vitest run tests/ma/` = 4 files / 28 tests passed、`EXIT=0`（client 8 / devices 8 / groups 6 / player 6）。仍建议 CI 恢复后再跑一次全量做交叉验证。
-7. **恢复 native 需要改代码**：环境变量已废弃，原生发现也不再启动；阶段二删除原生实现前，若要临时回退只能改代码或保留旧镜像。
+7. **恢复 native 已不可行**：环境变量已废弃、原生发现不再启动，插件层原生分支也已于 `627b61b5` 删除。服务层原生栈（`services/{airplay,sendspin,dlna}`）虽仍在仓库中，但没有插件入口能调起它们 —— 临时回退只能改代码或回退镜像。
 8. ✅ **流转队列到本机客户端时，立刻清理 MA 侧的播放与队列（2026-12-08 已完成：`4286e516`）**：
    - **场景**：用户在播放器页把正在 MA 设备/群组中播放的队列「流转」到本机客户端（`local:*`）。入口 `POST /v1/peers/:peerId/queue/transfer-from`（`routes/api/peers.ts`）；local 目标分支写客户端队列并下发 `play`，MA 侧源端随后由源端收尾处理。
    - **⚠️ 真正的根因（远比"没清队列"严重，已修）**：mf-ma shim 的 `_patch_group_device_commands`（`6a07e47` 引入）用**裸函数**替换 `PlayerController.cmd_stop`/`cmd_pause`，丢失了 `@api_command` 写入的 `api_cmd`/`api_required_scope` 元数据。MA 的 `_register_api_commands` 靠 `hasattr(obj,'api_cmd')` 扫描注册 ⇒ 这两个命令**在 MA 里从未注册**，任何 `players/cmd/stop`、`pause` 都返回 `code=12 Invalid or unsupported command`。**MA 模式下所有设备的 stop/pause 一直是坏的**（真机日志满屏 `op=stop ... Invalid or unsupported command`），所以流转到客户端后 MA 根本停不下来、把歌播完。修复：shim `720251f`（`functools.wraps` 保留元数据 + 替换后断言 `api_cmd` 存在否则放弃该补丁）；240 mass 已切到 `v0.1.0-3-g720251f`，线上探针 `players/cmd/stop`/`pause` 由 code=12 变 OK。
