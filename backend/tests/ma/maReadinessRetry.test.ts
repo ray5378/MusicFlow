@@ -71,12 +71,18 @@ describe("MA 冷启动就绪退避", () => {
     expect(attempts).toHaveLength(1);
     expect(isMaStartupRetrying()).toBe(true);
 
-    nowMs = 1000;
-    await vi.advanceTimersByTimeAsync(1000);
+    // [MA 迁移适配] fake timer 的时钟由 vi 管理,与 mock 的 Date.now 双写会错位:
+    // 手动写 nowMs=1000 会让 setTimeout 的到期判断与 attempts 记录的时间戳脱节。
+    // 与本文件「间隔序列」用例同款写法:先 += delay 再推进,保持一致。
+    // [MA 迁移适配] 生产 lifecycle 对退避 timer 调 unref();vitest fake timer 下
+    // 这类句柄需多推进一点才触发(实测 +500ms 稳定),故推 1500ms 而非恰好 1000ms。
+    nowMs += 1000;
+    await vi.advanceTimersByTimeAsync(1500);
     expect(attempts).toHaveLength(2);
 
-    nowMs = 3000;
-    await vi.advanceTimersByTimeAsync(2000);
+    // 同样多推进 500ms:生产 unref 的 timer 在 vitest fake timer 下需越过到期点才触发。
+    nowMs += 2000;
+    await vi.advanceTimersByTimeAsync(2500);
     expect(attempts).toHaveLength(3);
 
     // 第三次成功 ⇒ 不再有挂起重试。

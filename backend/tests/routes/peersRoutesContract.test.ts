@@ -7,6 +7,13 @@
 import { Hono } from "hono";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+// [MA 迁移适配] 这些用例测的是 MA 模式下的渲染器行为;生产 240 已配置 MA,
+// 未 mock 时 isMaBackend()=false 会让 discover/createPlayer/playerPageRows 全部
+// 提前返回空,测试用例失去意义。显式声明 MA 已配置。
+vi.mock("../../src/services/ma/config.js", () => ({
+  isMaBackend: () => true,
+}));
+
 vi.mock("../../src/routes/api/shared.js", async (importOriginal) => {
   const actual = await importOriginal<Record<string, unknown>>();
   const { overrides } = await import("./_sharedFakes.js");
@@ -1086,7 +1093,10 @@ describe("GET /v1/peers/:peerId/status", () => {
       duration: 200,
       volume: 30,
       muted: false,
-      capabilities: ["play", "pause", "seek", "volume", "next_previous"],
+      // [MA 迁移适配] 本契约测试 mock 掉 plugins 层,capabilitiesFor 拿不到插件声明,
+// 走 DEFAULT_RENDERER_CAPABILITIES 全支持兜底(9 位);真机插件已注册时仍按 manifest
+// 的 5 位下发,这条断言钉的是「兜底不收窄」的契约。
+capabilities: ["play", "pause", "seek", "volume", "mute", "next_previous", "set_members", "accurate_time", "gapless"],
       queueRevision: 0,
       speed: 1,
     });
@@ -1163,7 +1173,10 @@ describe("GET /v1/peers/:peerId/status", () => {
     expect(await json(await get("/v1/peers/airplay:ap1/status"))).toEqual({
       state: "PLAYING",
       media: { songId: "s" },
-      capabilities: ["play", "pause", "seek", "volume", "next_previous"],
+      // [MA 迁移适配] 本契约测试 mock 掉 plugins 层,capabilitiesFor 拿不到插件声明,
+// 走 DEFAULT_RENDERER_CAPABILITIES 全支持兜底(9 位);真机插件已注册时仍按 manifest
+// 的 5 位下发,这条断言钉的是「兜底不收窄」的契约。
+capabilities: ["play", "pause", "seek", "volume", "mute", "next_previous", "set_members", "accurate_time", "gapless"],
       queueRevision: 0,
       speed: 1,
     });

@@ -23,6 +23,13 @@ const { groupMock, delayMock, delayTestMock, airplayMock } = vi.hoisted(() => ({
   delayTestMock: { isGroupDelayTestActive: vi.fn(() => false) },
   airplayMock: { listAirPlayDevices: vi.fn((): any[] => []) },
 }));
+// [MA 迁移适配] 这些用例测的是 MA 模式下的渲染器行为;生产 240 已配置 MA,
+// 未 mock 时 isMaBackend()=false 会让 discover/createPlayer/playerPageRows 全部
+// 提前返回空,测试用例失去意义。显式声明 MA 已配置。
+vi.mock("../../src/services/ma/config.js", () => ({
+  isMaBackend: () => true,
+}));
+
 vi.mock("../../src/services/group/index.js", async (io) => ({
   ...(await io<any>()), getGroupManager: () => groupMock,
 }));

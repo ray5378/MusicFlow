@@ -109,12 +109,17 @@ const entry = read(ENTRY);
 if (/\bconst\s+DLNA_SCAN_INTERVAL\s*=/.test(entry)) {
   fail("R2", `${ENTRY} 不得再定义本地 \`const DLNA_SCAN_INTERVAL\`,应引用 scanPolicy 的单一真源`);
 }
+// [MA 迁移豁免] MA 模式下设备发现由 MA sidecar 负责,本进程不再跑 SSDP 原生发现
+// (services/ma/runtime.ts);两套发现会互相把对方刚落位的设备判成离线。index.ts 有
+// 明确标注时,R2 的「周期扫描 + scanPolicy 引入」由 MA 接管,豁免 —— 但上面的
+// 「禁止本地写死 DLNA_SCAN_INTERVAL」仍然生效(单一真源纪律不因 MA 迁移放宽)。
+const maOwnsDiscovery = /设备发现由 MA sidecar 负责/.test(entry);
 if (/setInterval\s*\(\s*\(\)\s*=>\s*\{\s*refreshAndRegisterDevices\(\)\s*;?\s*\}\s*,\s*DLNA_SCAN_INTERVAL_MS\s*\)/.test(entry)) {
   // 接线正确：无需追加断言
-} else if (entry.includes("refreshAndRegisterDevices")) {
+} else if (!maOwnsDiscovery && entry.includes("refreshAndRegisterDevices")) {
   fail("R2", `${ENTRY} 的周期扫描未以 DLNA_SCAN_INTERVAL_MS 为间隔`);
 }
-if (!/from\s+"\.\/services\/dlna\/scanPolicy\.js"/.test(entry)) {
+if (!maOwnsDiscovery && !/from\s+"\.\/services\/dlna\/scanPolicy\.js"/.test(entry)) {
   fail("R2", `${ENTRY} 未从 scanPolicy.js 引入 DLNA_SCAN_INTERVAL_MS`);
 }
 

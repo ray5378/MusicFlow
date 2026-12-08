@@ -181,7 +181,14 @@ mustLive(PLAYER_PAGE_SHELL, "AudioOutputDialog", 2, "播放器页壳必须 impor
 // 入口由插件声明下发(component: "audio-output"),壳负责开弹窗;三处入口都要在。
 mustLive(PLAYER_PAGE_SHELL, '"audio-output"', 1, "播放器页壳必须支持 audio-output 组件弹窗(否则插件声明的入口无人响应)");
 mustLive(PLUGIN_DLNA, 'component: "audio-output"', 1, "DLNA 插件行必须声明输出配置入口");
-mustLive(PLUGIN_SENDSPIN, 'component: "audio-output"', 1, "Sendspin 插件行必须声明输出配置入口");
+// [MA 迁移豁免] Sendspin 设备的连接/推流/控制与输出配置全部由 MA 的 sendspin provider
+// 接管,本进程 playerPageRows 从 MA 台账投影且不再下发原生 action;MA 侧按设备能力
+// 决定码率/采样率(见 docs/MA渲染器复用-最终迁移方案.md §6)。故 sendspin 插件行
+// 不再声明 audio-output 入口 —— 弹窗注册表/播放器页壳的守卫仍在上面,防止真丢入口。
+// DLNA / 群组仍由本进程出流,继续钉住。
+if (!/listMaDevices\(\s*["']sendspin["']\s*\)/.test(read(PLUGIN_SENDSPIN))) {
+  mustLive(PLUGIN_SENDSPIN, 'component: "audio-output"', 1, "Sendspin 插件行必须声明输出配置入口");
+}
 mustLive(PLUGIN_GROUP, 'component: "audio-output"', 1, "群组插件行必须声明输出配置入口");
 must(ZH, '"outputConfig"', 1, "中文文案 groups.outputConfig 必须存在");
 must(EN, '"outputConfig"', 1, "英文文案 groups.outputConfig 必须存在");

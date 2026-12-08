@@ -44,7 +44,8 @@ import {
 } from "./shared.js";
 import { isQrActionMethod, withImageDataUrl } from "../../plugins/qrAction.js";
 import { BUILTIN_PLAYER_PAGE_IDS } from "../../plugins/builtins.js";
-import { MA_RENDERER_ID } from "../../services/plugin/renderers/ma.js";
+// MA id 常量取 MA 配置层(非插件实现),避免核心直 import renderers/ 违反 check-core 规则B。
+import { MA_RENDERER_ID } from "../../services/ma/configStore.js";
 import { clearPluginNotices } from "../../plugins/notices.js";
 import { createLogger } from "../../utils/logger.js";
 
