@@ -167,12 +167,16 @@ export const dlnaRendererPlugin: RendererPlugin = {
       },
     }));
   },
-  /** 「重新扫描」：MA 模式下只让 MA 重拉一次台账，绝不启动本进程 SSDP。 */
+  /**
+   * 「重新扫描」：MA 模式下让 MA **真的扫一轮**（shim 唤醒窗口 → 一轮 SSDP），
+   * 再重拉台账。旧实现只 `syncNow()`：重拉的是本地台账、不产生任何网络探测，
+   * 设备掉线后点它永远没反应（2026-12-08 实测：MUZO 上电后 3m52s 才靠 MA 的
+   * 300s SSDP 周期自己回来）。本进程仍然绝不启动 SSDP。
+   */
   async scan() {
     if (!isMaBackend()) return 0;
-    const { getMaDeviceSync } = await import("../../../services/ma/runtime.js");
-    await getMaDeviceSync()?.syncNow();
-    return getCachedDevices().length;
+    const { rescanWithWake } = await import("../../../services/ma/wake.js");
+    return rescanWithWake("dlna", () => getCachedDevices().length);
   },
 
   // ---- 播放器页模块(B3):协议数据在本插件归一化,壳只认 DTO ----
@@ -258,8 +262,8 @@ export const dlnaRendererPlugin: RendererPlugin = {
   },
   async playerPageScan() {
     if (!isMaBackend()) return 0;
-    const { getMaDeviceSync } = await import("../../../services/ma/runtime.js");
-    await getMaDeviceSync()?.syncNow();
-    return getCachedDevices().length;
+    // 播放器页的「扫描」与 `scan()` 同一条链路：shim 唤醒窗口 → 一轮 SSDP → 重拉台账。
+    const { rescanWithWake } = await import("../../../services/ma/wake.js");
+    return rescanWithWake("dlna", () => getCachedDevices().length);
   },
 };

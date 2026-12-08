@@ -184,12 +184,16 @@ export const airplayRendererPlugin: RendererPlugin = {
       },
     }));
   },
-  /** 「重新扫描」：MA 模式下只让 MA 重拉一次台账，绝不启动本进程 mDNS。 */
+  /**
+   * 「重新扫描」：MA 模式下让 MA **真的查一轮**（shim 唤醒窗口 → 逐台定向 mDNS
+   * 查询 + TCP 探活），再重拉台账。旧实现只 `syncNow()`：重拉本地台账、不产生任何
+   * 网络探测，设备掉电再上电后点它永远没反应（MA 的 airplay available 恒 true，
+   * 也等不到任何周期性重查）。本进程仍然绝不启动 mDNS 浏览器。
+   */
   async scan() {
     if (!isMaBackend()) return 0;
-    const { getMaDeviceSync } = await import("../../../services/ma/runtime.js");
-    await getMaDeviceSync()?.syncNow();
-    return listAirPlayDevices().length;
+    const { rescanWithWake } = await import("../../../services/ma/wake.js");
+    return rescanWithWake("airplay", () => listAirPlayDevices().length);
   },
 
   // ---- 播放器页模块(B3) ----
@@ -433,8 +437,8 @@ export const airplayRendererPlugin: RendererPlugin = {
   },
   async playerPageScan() {
     if (!isMaBackend()) return 0;
-    const { getMaDeviceSync } = await import("../../../services/ma/runtime.js");
-    await getMaDeviceSync()?.syncNow();
-    return listAirPlayDevices().length;
+    // 播放器页的「扫描」与 `scan()` 同一条链路：shim 唤醒窗口 → 逐台定向查询 → 重拉台账。
+    const { rescanWithWake } = await import("../../../services/ma/wake.js");
+    return rescanWithWake("airplay", () => listAirPlayDevices().length);
   },
 };

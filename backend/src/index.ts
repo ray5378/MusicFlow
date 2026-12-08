@@ -510,6 +510,7 @@ import { isMaBackend, loadMaConfig } from "./services/ma/config.js";
 import { refreshMaConfig } from "./services/ma/configStore.js";
 import { isMaDeviceSyncEnabled } from "./services/ma/runtime.js";
 import { resyncMaGroups } from "./services/ma/groups.js";
+import { syncMaWakes } from "./services/ma/wake.js";
 import {
   setMaDeviceSinks,
   setMaRuntimeHooks,
@@ -651,6 +652,12 @@ setMaDeviceSinks({
   // 快照未变化时的心跳刷新：只刷 AirPlay 内存表的 lastSeen/available，不触发组对账。
   refresh: (list) => {
     syncAirPlayDevicesFromMa(list.filter((d) => d.kind === "airplay"));
+  },
+  // 每轮对账后同步唤醒窗口（含快照未变化的那一轮）：目标重新出现在 players/all
+  // 且 available ⇒ 立刻发 `ttl_s=0` 关窗。shim 侧命中也会自停，这里是提前收尾，
+  // 省掉后续几轮重拨/SSDP（dlna 一轮约 4s、sendspin 一次重拨）。
+  synced: (list) => {
+    syncMaWakes(list);
   },
 });
 // 主 mDNS 广播起来之前不能代发 `_sendspin-server._tcp`（否则 Bonjour 实例先建，

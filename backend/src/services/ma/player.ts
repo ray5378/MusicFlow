@@ -11,6 +11,7 @@ import { loadMaConfig } from "./config.js";
 import { MaApiError, type MaApiClient } from "./client.js";
 import { listDiscoveredDevices, type MaDeviceKind, type MaDiscoveredDevice } from "./devices.js";
 import { getMaClient, getMaDeviceSync } from "./runtime.js";
+import { wakeOnStreamStart } from "./wake.js";
 import {
   PlaybackState,
   type PlayerState,
@@ -142,6 +143,15 @@ export function createMaProtocolPlayer(
       const client = assertControl();
       const target = await targetOf();
 
+      // 音流被触发 → 给 MA 一个「现在就去把这台设备找回来」的信号（唤醒窗口）。
+      // 设备掉电后 MA 三协议都不会自愈（见 wake.ts 文件头），必须由起播这个外部
+      // 事件推它一把：sendspin 重拨 / dlna 提前跑一轮 SSDP / airplay 定向查 mDNS。
+      // 组播放器跳过：target 是 MA 的 sync_group id，不对应任何物理协议；组内成员的
+      // 唤醒归组同步层（group/protocolPlayer.ts）。失败一律吞在 wake.ts 内。
+      if (!options.resolveTarget) {
+        await wakeOnStreamStart(kind, target, { probe: kind === "airplay" });
+      }
+
       const minted = await source.mint(item, baseUrl);
       const extra = (await source.query?.(item)) ?? {};
       const uri = decorateUri(minted, extra);
@@ -197,7 +207,13 @@ export function createMaProtocolPlayer(
 
     async resume() {
       const client = assertControl();
-      await client.command("players/cmd/play", { player_id: await targetOf() });
+      const target = await targetOf();
+      // 用户按「播放」= 又一次音流触发（典型场景：设备刚上电、播放器页点了播放）。
+      // 与 playMedia 同一条窗口逻辑，避免"按了没反应、要等 MA 自己 5 分钟"。
+      if (!options.resolveTarget) {
+        await wakeOnStreamStart(kind, target, { probe: kind === "airplay" });
+      }
+      await client.command("players/cmd/play", { player_id: target });
     },
 
     async seek(seconds: number) {

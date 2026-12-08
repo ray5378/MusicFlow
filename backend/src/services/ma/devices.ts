@@ -37,6 +37,9 @@ export interface MaDeviceSinks {
   /** 快照未变化时的心跳刷新（可选）：AirPlay 内存表按 90s 无刷新判离线，
    *  若只在签名变化时写表，MA 清单稳定后设备会被永久标离线（2026-12-08 真机）。 */
   refresh?(devices: MaDiscoveredDevice[]): void;
+  /** 每轮对账成功后回调（可选，**含快照未变化的那一轮**）。
+   *  唤醒窗口靠它判「目标是否已重新出现在 players/all」，所以两条分支都要调。 */
+  synced?(devices: MaDiscoveredDevice[]): void;
 }
 
 type Rec = Record<string, unknown>;
@@ -261,6 +264,9 @@ export class MaDeviceSync {
   private async doSync(): Promise<void> {
     const result = await this.client.command("players/all");
     const devices = listDiscoveredDevices(result, this.cfg.allowlist);
+    // 唤醒窗口对账放在签名判定之前：设备重新上线会改签名走上面那条，但「窗口到期
+    // 清理」这类空转也要发生，否则登记表会一直挂着过期条目。
+    this.sinks.synced?.(devices);
     const signature = JSON.stringify(devices);
     if (signature === this.lastSignature) {
       // 快照没变也要刷一次 AirPlay 内存表的 lastSeen：该表 90s 不刷新就判离线，
