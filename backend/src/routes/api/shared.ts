@@ -71,7 +71,6 @@ import {
   enqueueNextTrack, getCurrentMedia, recordBaseUrl, getEffectiveBaseUrl, isPrivateLanHostname,
   setDeviceAlias, deleteDeviceRecord, setDeviceDisabled, isDeviceDisabled,
 } from "../../services/dlna/control.js";
-import { announceOnPeer, isAnnouncing } from "../../services/dlna/announce.js";
 import { markStaleDevices } from "../../services/dlna/discovery.js";
 import { getEventManager } from "../../services/dlna/eventing.js";
 import { getQueueManager } from "../../services/dlna/queue.js";
@@ -924,7 +923,6 @@ export {
   albums,
   alignSeekSeconds,
   and,
-  announceOnPeer,
   anyJobRunning,
   anyTaskRunning,
   apiError,
@@ -1037,7 +1035,6 @@ export {
   invalidateAuthCaches,
   isAirPlayDeviceDisabled,
   isAirPlayEnabled,
-  isAnnouncing,
   isBatchBusy,
   isBatchCapable,
   isDailyRecommendPlaylist,

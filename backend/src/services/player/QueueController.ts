@@ -29,6 +29,7 @@ import { markSeekIssued, withinSeekSettle, logSeekSettleSuppressed, clearSeekSet
 import { withinPauseStopSettle, clearPauseStop } from "./pauseStopSettle.js";
 import { getPlaybackSpeed, setPlaybackSpeed, normalizePlaybackSpeed } from "./playbackSpeed.js";
 import { noteStudyPlayback } from "../study/progress.js";
+import { isAnnouncingPeer } from "../announceState.js";
 
 const log = createLogger("QueueController");
 
@@ -1182,6 +1183,13 @@ export class QueueController extends EventEmitter {
         }
         log.warn(`[QueueController][advance] ${playerId}: 原位续播已试 3 次仍停 → 按原逻辑切歌`);
       }
+    }
+    // 播报期间禁止推进:MA 播报会把设备推进 IDLE,若不挡住,PlaybackTracker 会判
+    // 「这首放完了」而自动切下一首,播报结束后就回不到原曲了。播报由 MA 执行并自行
+    // 恢复播放,MF 这里只做「不响应推进决策」。
+    if (isAnnouncingPeer(playerId)) {
+      log.info(`[QueueController][announce] ${playerId}: 播报中 → 忽略 ${decision} 决策`);
+      return;
     }
     if (decision === "advance" || decision === "track_changed" || decision === "idle_early") {
       // 新曲目重新给「原位续播」预算。

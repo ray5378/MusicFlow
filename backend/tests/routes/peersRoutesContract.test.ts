@@ -23,6 +23,22 @@ vi.mock("../../src/services/group/index.js", async (importOriginal) => {
   return { ...actual, getGroupManager: () => groupService };
 });
 
+// 播报已迁到 MA(2026-12-08):路由只做校验 + 推进抑制,真正播报由 MA 执行。
+const annMock = vi.hoisted(() => ({
+  playMaAnnouncement: vi.fn(),
+  beginAnnounce: vi.fn(),
+  endAnnounce: vi.fn(),
+  isAnnouncingPeer: vi.fn(() => false),
+}));
+vi.mock("../../src/services/ma/player.js", async (importOriginal) => {
+  const actual = await importOriginal<Record<string, unknown>>();
+  return { ...actual, playMaAnnouncement: annMock.playMaAnnouncement };
+});
+vi.mock("../../src/services/announceState.js", () => ({
+  beginAnnounce: annMock.beginAnnounce,
+  endAnnounce: annMock.endAnnounce,
+  isAnnouncingPeer: annMock.isAnnouncingPeer,
+}));
 import { autoDetachedFromGroup, PlaybackState } from "../../src/routes/api/shared.js";
 import {
   clearBridgeSettleMarks,
@@ -891,44 +907,69 @@ describe("POST /v1/peers/:peerId/volume", () => {
 // ==================== POST /v1/peers/:peerId/announce ====================
 
 describe("播报 announce", () => {
-  it("缺 url → 400", async () => {
+  // 2026-12-08:播报实现迁到 MA（`players/cmd/play_announcement`）。路由层只剩：
+  // 参数校验、local 拒绝、推进抑制、阻塞/非阻塞语义。
+  beforeEach(() => {
+    annMock.playMaAnnouncement.mockReset();
+    annMock.isAnnouncingPeer.mockReset();
+    annMock.isAnnouncingPeer.mockReturnValue(false);
+  });
+
+  it("缺 url 与 message → 400", async () => {
     expect((await post("/v1/peers/dlna:dev1/announce", {})).status).toBe(400);
     expect((await post("/v1/peers/dlna:dev1/announce", { url: 123 })).status).toBe(400);
   });
 
-  it("默认非阻塞:立刻 202,不等播报跑完", async () => {
+  it("local → 400:本机客户端不在 MA 台账,MA 播报打不到它(决策 B)", async () => {
+    const r = await post("/v1/peers/local:u1:ls1/announce", { url: "http://tts/1.mp3" });
+    expect(r.status).toBe(400);
+    expect((await json(r)).code).toBe("INVALID_PARAM");
+  });
+
+  it("默认非阻塞:立刻 202,交给 MA 执行", async () => {
     const r = await post("/v1/peers/dlna:dev1/announce", { url: "http://tts/1.mp3", volume: 30 });
     expect(r.status).toBe(202);
     expect(await json(r)).toEqual({ success: true, accepted: true });
-    expect(fns.announceOnPeer).toHaveBeenCalledWith({ peerId: "dlna:dev1", url: "http://tts/1.mp3", volume: 30 });
+    expect(annMock.playMaAnnouncement).toHaveBeenCalledWith("dlna", "dev1", { url: "http://tts/1.mp3", volume: 30 });
   });
 
   it("已在播报 → 409(不叠加)", async () => {
-    fns.isAnnouncing.mockReturnValueOnce(true);
+    annMock.isAnnouncingPeer.mockReturnValueOnce(true);
     const r = await post("/v1/peers/dlna:dev1/announce", { url: "http://tts/1.mp3" });
     expect(r.status).toBe(409);
     expect((await json(r)).code).toBe("CONFLICT");
   });
 
-  it("blocking=true:等全程结束并回传结果", async () => {
-    fns.announceOnPeer.mockResolvedValueOnce({ announced: true });
+  it("blocking=true:等 MA 播报结束再 200", async () => {
+    annMock.playMaAnnouncement.mockResolvedValueOnce(undefined);
     const r = await post("/v1/peers/dlna:dev1/announce", { url: "http://tts/1.mp3", blocking: true });
     expect(r.status).toBe(200);
-    expect(await json(r)).toEqual({ success: true, announced: true });
+    expect(await json(r)).toEqual({ success: true });
   });
 
-  it("blocking=true 且播报失败 → 500;非阻塞失败只记日志(已 202,无法再改响应)", async () => {
-    fns.announceOnPeer.mockRejectedValueOnce(new Error("TTS 拉流失败"));
+  it("blocking=true 且失败 → 500;非阻塞失败只记日志(已 202)", async () => {
+    annMock.playMaAnnouncement.mockRejectedValueOnce(new Error("MA 播报失败"));
     expect((await post("/v1/peers/dlna:dev1/announce", { url: "u", blocking: true })).status).toBe(500);
 
     resetPeersFakes();
-    fns.announceOnPeer.mockRejectedValueOnce(new Error("TTS 拉流失败"));
+    annMock.playMaAnnouncement.mockRejectedValueOnce(new Error("MA 播报失败"));
     expect((await post("/v1/peers/dlna:dev1/announce", { url: "u" })).status).toBe(202);
   });
 
-  it("volume 非数值 → 视为未传", async () => {
+  it("volume 非数值 → 不下发", async () => {
     await post("/v1/peers/dlna:dev1/announce", { url: "u", volume: "30" });
-    expect(fns.announceOnPeer).toHaveBeenCalledWith({ peerId: "dlna:dev1", url: "u", volume: undefined });
+    expect(annMock.playMaAnnouncement).toHaveBeenCalledWith("dlna", "dev1", { url: "u" });
+  });
+
+  it("message(TTS)路径 → 透传给 MA", async () => {
+    await post("/v1/peers/airplay:ap1/announce", { message: "门铃响了" });
+    expect(annMock.playMaAnnouncement).toHaveBeenCalledWith("airplay", "ap1", { message: "门铃响了" });
+  });
+
+  it("播报前后成对 begin/end(推进抑制不能漏放)", async () => {
+    await post("/v1/peers/dlna:dev1/announce", { url: "u", blocking: true });
+    expect(annMock.beginAnnounce).toHaveBeenCalledWith("dlna:dev1");
+    expect(annMock.endAnnounce).toHaveBeenCalledWith("dlna:dev1");
   });
 });
 
