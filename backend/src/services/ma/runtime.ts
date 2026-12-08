@@ -35,18 +35,24 @@ export async function startMaDeviceSync(
   const api = new MaApiClient(cfg);
   const deviceSync = new MaDeviceSync(api, cfg, sinks);
 
+  // 先对外暴露实例再启动：`start()` 的首轮同步会立刻回调 sinks，而 sink 里
+  // 需要 `getMaDeviceSync()` 读设备台账做归属校验（如 Sendspin 播放器注册）。
+  // 若先 await 再赋值，首轮 sink 看到的是 null → 全部按「离线」跳过，
+  // 且签名已记住不会重试（2026-12-08 真机：单机 Sendspin 未注册）。
+  client = api;
+  sync = deviceSync;
   try {
     await deviceSync.start();
   } catch (err) {
     deviceSync.stop();
     await api.close().catch(() => {});
+    client = null;
+    sync = null;
     log.error("MA 设备同步启动失败", {
       err: err instanceof Error ? err.message : String(err),
     });
     throw err;
   }
-  client = api;
-  sync = deviceSync;
   log.info("MA 设备同步已启动", { url: cfg.url, control: cfg.control });
   return true;
 }

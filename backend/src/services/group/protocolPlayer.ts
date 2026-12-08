@@ -912,8 +912,11 @@ function createMaGroupPlayer(groupId: string): ProtocolPlayer {
 
   const source: MaPlaybackSource = {
     mint: async (item, baseUrl) => {
-      const { selectMaGroupLeader } = await import("../ma/groups.js");
-      const leader = selectMaGroupLeader(groupId);
+      const { selectMaGroupLeader, resolveMaGroupMembers } = await import("../ma/groups.js");
+      // 快照里成员短暂 available=false（重连/心跳抖动）时仍要能起流：此时退回
+      // 「组内第一个可识别的成员」而不是抛错 —— 否则一次成员状态抖动就会让
+      // 组换曲失败、整组停下（用户要求：成员状态变化不得改变组）。
+      const leader = selectMaGroupLeader(groupId) ?? resolveMaGroupMembers(groupId)[0];
       if (!leader) throw new Error(`组内没有在线的 MA 成员: ${groupId}`);
       if (leader.kind === "airplay") {
         return createAirPlaySession(item.songId, leader.deviceId, baseUrl).streamUrl;

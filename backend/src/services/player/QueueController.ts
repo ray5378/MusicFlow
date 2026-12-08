@@ -21,6 +21,7 @@ import { getPrefetchSettings } from "../source/prefetchConfig.js";
 import { createGroupProtocolPlayer, getGroupStatus, hasOnlineMember, noteGroupSourcePending } from "../group/protocolPlayer.js";
 import { checkPlayTarget } from "../playTarget.js";
 import { getGroupManager } from "../group/index.js";
+import { isMaBackend } from "../ma/config.js";
 import { suffixToMime } from "../dlna/queue.js";
 import type { TrackDecision } from "./PlaybackTracker.js";
 import { createLogger } from "../../utils/logger.js";
@@ -253,6 +254,8 @@ export class QueueController extends EventEmitter {
    *     而不是从头播(= 用户眼里的"归零");
    *  ② frozen 判定后重投的落点。 */
   private lastPos = new Map<string, number>();
+  /** MA 组「成员状态噪声导致组读成 IDLE」的原位续播次数（每首上限 3 次，防真停时死循环）。 */
+  private groupIdleRetry = new Map<string, number>();
   /** 最近一次**成功 cast** 实际使用的倍速（裸 id）。出流（DLNA flow/单曲、sendspin 泵、
    *  AirPlay 桥 PCM）都是 cast 时由 ffmpeg 一次性编码的，运行中改不了 —— 恢复播放前
    *  必须据此判断「设备上那条流是不是按当前偏好编码的」，不同就得重投。 */
@@ -1086,6 +1089,7 @@ export class QueueController extends EventEmitter {
         }
         if (st?.playbackState === PlaybackState.PLAYING) {
           this.ctrls.get(id)?.resetTracker(playerId);
+          this.groupIdleRetry.delete(id);
           log.warn(`[QueueController][idle_early] ${playerId}: IDLE 误报已撤销(pos=${Math.round(st.position)}/${Math.round(st.duration)}),继续播放`);
           return;
         }
@@ -1127,9 +1131,50 @@ export class QueueController extends EventEmitter {
         log.warn(`[QueueController][idle_early] ${playerId}: 暂停看门狗转停(非曲目结束) → 保留队列位置,不切歌`);
         return;
       }
+      // MA 组:成员侧的命令/断连会让 MA 清掉整组输出协议,组播放器随之读成 IDLE,
+      // 但队列仍在当前曲且远未播完 —— 这是**成员状态噪声**,不是曲目结束。
+      // 原位续播当前曲(同曲同位置),既不切歌,也不让在线成员掉队。
+      // 每首最多 3 次,真停时仍按原逻辑放行,避免重投死循环。
+      if (isMaBackend() && playerId.startsWith("group:")) {
+        const retried = (this.groupIdleRetry.get(id) ?? 0) + 1;
+        this.groupIdleRetry.set(id, retried);
+        const pos = this.lastPos.get(id) ?? 0;
+        if (retried <= 3) {
+          this.ctrls.get(id)?.resetTracker(playerId);
+          log.warn(
+            `[QueueController][idle_early] ${playerId}: MA 组成员状态噪声 → 原位续播当前曲@${Math.round(pos)}s(第${retried}次)`,
+          );
+          await this.recoverInPlace(id, pos);
+          return;
+        }
+        log.warn(`[QueueController][idle_early] ${playerId}: 原位续播已试 3 次仍停 → 按原逻辑处理`);
+      }
       log.warn(`[QueueController][idle_early] ${playerId}: 复查确认已停,放行切歌`);
     }
+    // MA 组「末段 IDLE」:成员状态变化(如 HiVi 切 AUX、断流)让 MA 清掉整组协议时,
+    // 若正落在曲末一小段内,tracker 会按「末段 IDLE = 播完」判 advance → 提前切歌。
+    // 只要还没真正到时长,先把当前曲原位续上;真播完(pos≈dur)再交给正常切歌。
+    if (isMaBackend() && playerId.startsWith("group:") && decision === "advance") {
+      const item = q.currentIndex >= 0 ? q.items[q.currentIndex] : undefined;
+      const dur = Number(item?.duration ?? 0);
+      const pos = this.lastPos.get(id) ?? 0;
+      if (dur > 0 && pos > 0 && pos < dur - 5) {
+        const retried = (this.groupIdleRetry.get(id) ?? 0) + 1;
+        if (retried <= 3) {
+          this.groupIdleRetry.set(id, retried);
+          this.ctrls.get(id)?.resetTracker(playerId);
+          log.warn(
+            `[QueueController][advance] ${playerId}: 末段 IDLE 但未到时长(pos=${Math.round(pos)}/${Math.round(dur)}) → 原位续播当前曲(第${retried}次)`,
+          );
+          await this.recoverInPlace(id, pos);
+          return;
+        }
+        log.warn(`[QueueController][advance] ${playerId}: 原位续播已试 3 次仍停 → 按原逻辑切歌`);
+      }
+    }
     if (decision === "advance" || decision === "track_changed" || decision === "idle_early") {
+      // 新曲目重新给「原位续播」预算。
+      this.groupIdleRetry.delete(id);
       if (this.advancing.has(id)) return;
       this.advancing.add(id);
       try {

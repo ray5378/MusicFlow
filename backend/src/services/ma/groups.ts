@@ -36,6 +36,9 @@ interface MaGroupMapping {
   playerId: string;
   name: string;
   members: string[];
+  /** 与 members 一一对应的 MusicFlow 成员 id：删除只认「用户改组」，
+   *  设备离线/MA 暂时不可见绝不自动删（旧映射没有该字段）。 */
+  pairs?: { memberId: string; maPlayerId: string }[];
   volume: number;
 }
 
@@ -49,10 +52,17 @@ function loadMapping(groupId: string): MaGroupMapping | null {
   try {
     const parsed = JSON.parse(raw) as Partial<MaGroupMapping>;
     if (!parsed || typeof parsed.playerId !== "string" || !parsed.playerId) return null;
+    const pairs = Array.isArray(parsed.pairs)
+      ? parsed.pairs
+          .filter((p): p is { memberId: string; maPlayerId: string } =>
+            !!p && typeof p.memberId === "string" && typeof p.maPlayerId === "string")
+          .map((p) => ({ memberId: p.memberId, maPlayerId: p.maPlayerId }))
+      : undefined;
     return {
       playerId: parsed.playerId,
       name: typeof parsed.name === "string" ? parsed.name : "",
       members: Array.isArray(parsed.members) ? parsed.members.filter((m): m is string => typeof m === "string") : [],
+      pairs,
       volume: Number(parsed.volume ?? 0) || 0,
     };
   } catch {
@@ -164,7 +174,13 @@ export async function ensureMaGroupPlayer(groupId: string): Promise<string> {
     const add = desired.filter(
       (id) => !currentMembers.includes(id) && availableOf.get(id) !== false,
     );
-    const remove = saved.members.filter((id) => !desired.includes(id));
+    // 删除只认「用户从 MusicFlow 组里移除了该成员」：设备离线 / MA 台账暂时看不到
+    // 都属于设备状态变化，**不能**动 MA 组的成员（否则组会在成员掉线/回归时反复变更）。
+    const wantedMemberIds = new Set(group.memberIds);
+    const remove = saved.pairs
+      ? saved.pairs.filter((p) => !wantedMemberIds.has(p.memberId)).map((p) => p.maPlayerId)
+      : // 旧映射没有 pairs：按老口径对一次账，本次保存后即写入 pairs（一次性迁移）。
+        saved.members.filter((id) => !desired.includes(id));
     if (add.length > 0 || remove.length > 0) {
       await client.command("players/cmd/set_members", {
         target_player: saved.playerId,
@@ -181,6 +197,7 @@ export async function ensureMaGroupPlayer(groupId: string): Promise<string> {
       playerId: saved.playerId,
       name: group.name,
       members: desired,
+      pairs: members.map((m) => ({ memberId: m.memberId, maPlayerId: m.maPlayerId })),
       volume: group.volume,
     });
     return saved.playerId;
@@ -201,6 +218,7 @@ export async function ensureMaGroupPlayer(groupId: string): Promise<string> {
     playerId: groupPlayerId,
     name: group.name,
     members: desired,
+    pairs: members.map((m) => ({ memberId: m.memberId, maPlayerId: m.maPlayerId })),
     volume: group.volume,
   });
   log.info("MA 群组已创建", { groupId, maPlayerId: groupPlayerId, members: desired.length });
@@ -222,6 +240,21 @@ export async function removeMaGroupPlayer(groupId: string): Promise<void> {
     }
   }
   clearMapping(groupId);
+}
+
+/** MA 设备台账变化（如 HiVi 从 AUX 切回 AirPlay、设备重新上线）→ 尽快对一次组员。
+ *  这样「仍在用户组里、且重新在线」的设备可以立刻回到 MA 组继续跟播，
+ *  不必等 30s 兜底；1.5s 去抖，设备快照签名变化才会触发，不会空转。 */
+let resyncTimer: NodeJS.Timeout | null = null;
+export function resyncMaGroups(debounceMs = 1500): void {
+  if (!isMaBackend() || resyncTimer) return;
+  resyncTimer = setTimeout(() => {
+    resyncTimer = null;
+    for (const group of getGroupManager().list()) {
+      void ensureMaGroupPlayer(group.id).catch(() => {});
+    }
+  }, debounceMs);
+  resyncTimer.unref?.();
 }
 
 /** 启动组同步：初始全量 + GroupManager 事件 + 30s 兜底（MA/设备晚就绪）。

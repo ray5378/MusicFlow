@@ -236,11 +236,23 @@ export function createMaProtocolPlayer(
         duration: 0,
         updatedAt: Date.now(),
       };
+      // 组播放器（playerId = `group:<gid>`）：组状态只能由 MA 组队列的真实状态决定。
+      // MA 会因为**某个成员**短暂离线/重连把组播放器标成 available=false，或读取瞬时
+      // 失败 —— 这些都属于成员状态噪声，绝不能把组翻成 STOPPED（会被 PlaybackTracker
+      // 当成「曲目结束」放行切歌/停组）。一律按 BUFFERING 瞬态报。
+      const isGroupPlayer = playerId.startsWith("group:");
       try {
         const client = getMaClient();
-        if (!client) return { ...base, unavailable: true };
+        if (!client) {
+          return isGroupPlayer
+            ? { ...base, playbackState: PlaybackState.BUFFERING }
+            : { ...base, unavailable: true };
+        }
         const target = await targetOf();
         const player = await client.command<Rec>("players/get", { player_id: target });
+        if (isGroupPlayer && player.available === false) {
+          return { ...base, playbackState: PlaybackState.BUFFERING };
+        }
         let rawState = stateText(player);
         let position = Number(player.elapsed_time ?? 0) || 0;
         let duration = 0;
@@ -278,11 +290,15 @@ export function createMaProtocolPlayer(
           duration,
           mediaUri,
           updatedAt: Date.now(),
-          ...(player.available === false ? { unavailable: true } : {}),
+          // 组播放器不透传 available=false（见上方 isGroupPlayer 注释）。
+          ...(player.available === false && !isGroupPlayer ? { unavailable: true } : {}),
         };
       } catch {
         // 读不到真实状态就不许冒充 IDLE（见 PlayerState.unavailable 注释）。
-        return { ...base, unavailable: true };
+        // 组播放器例外：读失败是瞬态，报 BUFFERING 而不是 unavailable（→STOPPED）。
+        return isGroupPlayer
+          ? { ...base, playbackState: PlaybackState.BUFFERING }
+          : { ...base, unavailable: true };
       }
     },
   };

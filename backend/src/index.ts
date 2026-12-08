@@ -512,7 +512,7 @@ getEventManager().on("device_list_changed", () => {
 import { startAirPlayService, wireAirPlayPersistence, loadPersistedAirPlayDevices, isAirPlayDeviceDisabled, isAirPlayEnabled, listAirPlayDevices } from "./services/airplay/control.js";
 import { isMaBackend, loadMaConfig } from "./services/ma/config.js";
 import { isMaDeviceSyncEnabled, startMaDeviceSync, stopMaDeviceSync } from "./services/ma/runtime.js";
-import { startMaGroupSync } from "./services/ma/groups.js";
+import { startMaGroupSync, resyncMaGroups } from "./services/ma/groups.js";
 import { advertiseSendspinServer } from "./services/sendspin/advertise.js";
 import { getAirPlayDevices, getAirPlayDevice, onAirPlayEvent, syncAirPlayDevicesFromMa } from "./services/airplay/discovery.js";
 import { splitGroupMembers, startBridgeRouteReconciler, getGroupStatus } from "./services/group/protocolPlayer.js";
@@ -647,9 +647,30 @@ getPeerManager().startCleanup();
 // （`on` 连不上直接退出，不会带病对外提供播放控制）。
 const maStartup: Promise<unknown> = isMaBackend()
   ? startMaDeviceSync({
-      airplay: (list) => syncAirPlayDevicesFromMa(list),
-      dlna: (list) => syncDlnaDevicesFromMa(list),
-      sendspin: (list) => getPeerManager().syncSendspinFromMa(list),
+      airplay: (list) => {
+        syncAirPlayDevicesFromMa(list);
+        // 设备台账变化（如 HiVi 从 AUX 切回 AirPlay）→ 立即对组员，重新上线就回组跟播。
+        resyncMaGroups();
+      },
+      dlna: (list) => {
+        syncDlnaDevicesFromMa(list);
+        resyncMaGroups();
+      },
+      sendspin: (list) => {
+        getPeerManager().syncSendspinFromMa(list);
+        resyncMaGroups();
+        // MA 模式下设备直连 MA 的 sendspin provider，本进程不会再收到客户端连接
+        // （registerSendspinDevice 的常规触发点失效）⇒ 单机播放/停止会「未注册的播放器」。
+        // 这里按 MA 台账补注册（与 DLNA/AirPlay 的 sink 同构，幂等）。
+        const qc = getQueueController();
+        for (const d of list) {
+          if (!d.available) continue;
+          // `spb_...` 是 MA 给 AirPlay 设备挂的桥协议 id（不是独立设备），注册成
+          // 播放器会让同一台音箱在设备列表里出现两行；只注册真实 Sendspin 客户端。
+          if (d.deviceId.startsWith("spb_")) continue;
+          qc.registerSendspinDevice(d.deviceId, d.name);
+        }
+      },
     })
       .then((enabled) => {
         if (!enabled) return;

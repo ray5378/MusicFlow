@@ -58,6 +58,17 @@ export async function runGroupWatchdogTick(): Promise<void> {
       lastPosition.delete(g.id);
       continue;
     }
+    if (isMaBackend()) {
+      // MA 模式：组成员状态由 MA 的 sync_group 自己维护，成员的短暂离线/恢复
+      // **不得**触发 MF 的「整组悬挂 → resumeActive 重新 cast」——那会让组状态、
+      // 出流协议和播放位置整体变一次（用户要求：只要成员没被移出组流，组就不动）。
+      // 这里只记录进度，供状态查询兜底；不做探活、不做悬挂、不做续播。
+      try {
+        const st = await getGroupStatus(g.id);
+        if (typeof st.position === "number") lastPosition.set(g.id, st.position);
+      } catch {}
+      continue;
+    }
     // 探活:组 pollState 只探 leader,非 leader 成员离线的 runtime available 不会翻转。
     // 这里对每个 DLNA 成员做一次轻量状态查询(失败会把 runtime available 置 false,
     // 成功置 true),让 getOnlineMemberIds(基于 isDeviceAvailable)在本次巡检里就看到

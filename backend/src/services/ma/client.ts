@@ -161,6 +161,11 @@ export class MaApiClient {
     args: Record<string, unknown> = {},
   ): Promise<T> {
     if (this.closed) throw new MaApiConnectionError("MA 客户端已关闭");
+    // 诊断：跟踪所有会改变播放状态的命令（定位「成员状态变化导致整组被清」的发送方）。
+    if (/players\/cmd\/(stop|play|pause|next|previous|seek)/.test(name)) {
+      const stack = new Error().stack?.split("\n").slice(2, 7).map((s) => s.trim()).join(" <- ");
+      log.debug("MA 播放命令", { command: name, args, stack });
+    }
     if (!this.connected) await this.connect();
     try {
       return await this.send<T>(name, args);
