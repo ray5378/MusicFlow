@@ -1,23 +1,26 @@
-// ==================== DLNA renderer plugin ====================
+// ==================== DLNA 渲染器插件 ====================
 //
-// Wraps the existing DLNA adapter (services/dlna/*) as a `renderer` plugin so
-// the core can treat device-casting as a capability rather than a hardcoded
-// subsystem. The heavy lifting (SSDP discovery, UPnP AV control, queue
-// persistence) stays in the dlna package; this plugin is a thin, capability-
-// shaped adapter. A Chromecast / AirPlay / Kodi renderer could be added later
-// as a separate plugin implementing the same RendererPlugin interface — no core
-// change required.
+// 【当前定位：MA 模式下的 DLNA 适配层】
+// MusicFlow 已强制走 Music Assistant（MA）后端：DLNA 设备的发现、SOAP 控制、
+// 队列与进度时间线全部由 MA 负责。本插件不再做任何原生 DLNA 推流/发现，
+// 只保留三件事：
 //
-// NOTE: the proven /v1/dlna/cast endpoint calls castToDevice() directly (it
-// needs the request-derived LAN base URL for the stream). The unified
-// `castToRenderer()` dispatcher was removed in v4.15.15 - playback must go
-// through QueueController + ProtocolPlayer, never through a "hand the URL to
-// the device" path (that bypasses progress / hold / delay handling).
+//   1. 设备台账投影：把 MA 同步回来的 DLNA 设备（devices.syncSink）输出为
+//      `discover()` 结果与播放器页的行（名称/厂商/在线/禁用/别名）；
+//   2. 播放器页模块：`playerPageModules()` 声明模块（标题/图标/扫描权限），
+//      `playerPageRows()` 输出每台设备的操作（音频输出、改名、启用/禁用、删除）；
+//      「重新扫描」只是让 MA 重拉一次台账（`getMaDeviceSync().syncNow()`），
+//      本进程绝不启动 SSDP。
+//   3. 出流地址铸造：`createPlayer()` 返回 MA 协议播放器，`mint` 委托给
+//      `/rest/dlna/stream/:token`（**音频字节仍由本进程提供**，MA 只做设备侧
+//      控制与时间线）。因此「大文件直通」这个开关仍在本插件里，且仍然有效。
+//
+// 未配置 MA（`isMaBackend()` 为假）时不输出任何设备、播放器页为空，
+// 页面提示用户去 MA 渲染后端插件填写地址与 Token。
 
 import {
   getCachedDevices,
   deviceDisplayName,
-  createDlnaProtocolPlayer,
   createCastSession,
 } from "../../../services/dlna/control.js";
 import { markStaleDevices } from "../../../services/dlna/discovery.js";
@@ -41,27 +44,32 @@ export const DLNA_RENDERER_ID = "dlna-renderer";
 export const dlnaRendererManifest: PluginManifest = {
   id: DLNA_RENDERER_ID,
   name: "DLNA 渲染器",
-  version: "1.0.0",
+  version: "1.1.0",
   type: "renderer",
-  description: "通过 DLNA/UPnP 将音乐投屏到局域网内的音箱、电视等播放设备",
+  // 描述按当前真实职责写：这是 MA 台账的 DLNA 投影 + 出流地址提供者，
+  // 不是一台自己-discovery/自己推流的 DLNA 栈。
+  description:
+    "把 Music Assistant 发现到的 DLNA 设备接入 MusicFlow 播放器页：设备清单、每台设备的操作，以及 DLNA 出流地址（发现与控制由 MA 负责）",
   capabilities: ["renderer"],
   // 阶段 5.1/5.2:自述归属协议 + 播放器能力位(开放集合)。核心据此筛选/查能力,不认插件名。
   protocols: ["dlna"],
   playerCapabilities: ["play", "pause", "seek", "volume", "next_previous"],
   defaultEnabled: true,
-  // 插件详情弹窗的配置表单完全由 configSchema 驱动(前端零改动)。
+  // 配置表单完全由 configSchema 驱动（前端零改动）。
+  // 当前只剩一项，且它确实仍在本进程生效：DLNA 出流的字节由
+  // `/rest/dlna/stream/:token` 提供，那条链路读到这个开关。
   // 2026-10-21:默认关闭「大文件直通」—— 网络源先整曲缓冲,完整性判官(试听/
   // 截断)才能拿到整首字节;需要更快的首字节时用户可在这里手动打开。
   configSchema: [
     {
       key: "largeFileDirect",
-      label: "大文件直通（仅 DLNA）",
+      label: "大文件直通（仅 DLNA 出流）",
       type: "switch",
       default: false,
       help:
         "默认关闭：网络源先整曲下载到内存，可判定试听/截断文件，且起播后不受上游抖动影响。" +
         "开启后，已知大小超过 20MB 的歌曲会跳过整曲缓冲直接播放（首字节更快，但会错过完整性判定）；" +
-        "仅影响 DLNA 投屏，不影响客户端 / AirPlay 出流。",
+        "只影响 DLNA 出流，不影响客户端 / AirPlay 出流。",
     },
   ],
   // 插件侧 i18n 字典:默认文案即中文,故 zh 省略、只补 en。前端按当前界面语言取用。
@@ -69,39 +77,37 @@ export const dlnaRendererManifest: PluginManifest = {
     en: {
       name: "DLNA Renderer",
       description:
-        "Cast music via DLNA/UPnP to speakers, TVs and other playback devices on the LAN",
-      documentation: `### Features
-Casts music via DLNA/UPnP to speakers, TVs and other playback devices on the LAN.
+        "Brings the DLNA devices discovered by Music Assistant into the MusicFlow player page: device list, per-device actions, and the DLNA stream URL (discovery and control are handled by MA)",
+      documentation: `### What this plugin does now
+MusicFlow runs on Music Assistant (MA). All DLNA work — device discovery, SOAP control, queue and progress timeline — is done by MA. This plugin is the adapter between MA's device ledger and the MusicFlow player page:
 
-### How it works
-1. Enables the DLNA media server / renderer endpoints (\`/dlna\` etc.) so DLNA devices can discover MusicFlow as a renderer;
-2. Cast requests (from the client / HA integration / queue) are forwarded to the selected DLNA device for playback;
-3. Playback state (playing / paused / position / volume) is synced back to the server.
+1. **Device list** — projects MA's DLNA devices into \`discover()\` and the player page rows (name / manufacturer / online / disabled / alias);
+2. **Player page module** — declares the DLNA module and the per-device actions: audio output config, rename (per-user display name), enable/disable, delete offline devices. "Rescan" only asks MA to re-pull its device ledger; this process never starts SSDP;
+3. **Stream URL** — \`createPlayer()\` returns an MA protocol player whose \`mint\` delegates to \`/rest/dlna/stream/:token\`. The **audio bytes are still served by this process**; MA handles device-side control and the shared timeline.
 
 ### Notes
-- The only option is "Large-file direct streaming (DLNA only)", **off by default**: network sources are fully buffered first so preview/truncated files can be detected;
-- Devices appear in the client's cast list once they respond on the LAN.`,
+- With MA not configured, no devices are listed and the player page stays empty — configure the MA renderer backend plugin first;
+- The only option, "Large-file direct streaming", **off by default**: network sources are fully buffered first so preview/truncated files can be detected. When on, songs known to exceed 20MB skip the whole-song buffer (faster first byte, no integrity check). It affects the DLNA stream only.`,
       fields: {
         largeFileDirect: {
-          label: "Large-file direct streaming (DLNA only)",
+          label: "Large-file direct streaming (DLNA stream only)",
           help:
-            "Off by default: network sources are fully buffered first, so preview/truncated files can be judged and playback is immune to upstream jitter. When on, songs known to exceed 20MB skip the whole-song buffer (faster first byte, but no integrity check). DLNA casts only — client/AirPlay streaming is unaffected.",
+            "Off by default: network sources are fully buffered first, so preview/truncated files can be judged and playback is immune to upstream jitter. When on, songs known to exceed 20MB skip the whole-song buffer (faster first byte, no integrity check). DLNA stream only — the client / AirPlay streams are unaffected.",
         },
       },
     },
   },
   documentation: `### 功能介绍
-通过 DLNA/UPnP 把音乐投屏到局域网内的音箱、电视、功放等播放设备（renderer 能力）。
+把 Music Assistant（MA）发现到的 DLNA 设备接入 MusicFlow 播放器页，并提供 DLNA 出流地址。**设备的发现、控制、队列与进度时间线都由 MA 负责**，本插件不做原生 DLNA 发现与推流。
 
 ### 处理逻辑
-1. \`discoverRenderers()\` 通过 SSDP 多播在局域网发现 DLNA 设备，随设备上下线自动增删（Web/HA 里离线设备不显示，重上线自动找回）；
-2. 投屏时把音频流地址 + 曲目元数据用 SOAP 控制指令发给设备，由设备自行拉流播放；
-3. 播放 / 暂停 / 音量 / 进度等控制指令经 DLNA SOAP 转发；
-4. 后端持有每台设备的持久化队列（\`device_queues\`），后端重启或浏览器断开后设备仍可继续播放，重启后可恢复续播。
+1. **设备清单**：把 MA 同步回来的 DLNA 设备投影成播放器页的行（名称 / 厂商 / 在线 / 禁用 / 改名状态）；
+2. **播放器页模块**：本插件声明 DLNA 模块，并为每台设备下发操作 —— 音频输出配置、改名（每用户显示名，不写全局设备别名）、启用/禁用、离线设备删除；「重新扫描」只是让 MA 重拉一次台账（\`getMaDeviceSync().syncNow()\`），本进程绝不启动 SSDP；
+3. **出流地址**：\`createPlayer()\` 返回 MA 协议播放器，\`mint\` 委托给 \`/rest/dlna/stream/:token\`。**音频字节仍由本进程提供**，MA 只负责设备侧控制与时间线。
 
 ### 说明
-- 需要 host 网络（SSDP 多播要求）；Docker Desktop（macOS/Windows）上多播不可用；
-- 多网卡场景设备拉流地址探测错误时，在系统设置填 \`DLNA_BASE_URL\` 覆盖。`,
+- 未配置 MA 时不输出任何设备、播放器页为空，请先到「Music Assistant 渲染后端」插件填写地址与 Token；
+- 唯一配置项「大文件直通」**默认关闭**：网络源先整曲缓冲，才能判定试听/截断文件；开启后已知超过 20MB 的歌曲跳过整曲缓冲（首字节更快，但失去完整性判定）。该开关只影响 DLNA 出流。`,
 };
 
 export const dlnaRendererPlugin: RendererPlugin = {
@@ -118,18 +124,15 @@ export const dlnaRendererPlugin: RendererPlugin = {
    */
   createPlayer(protocol, deviceId: string) {
     if (protocol !== "dlna") return null;
-    // 未配置 MA：投屏链路整体不启用（播放器页为空，提示去插件页配置）。
+    // 未配置 MA：没有任何设备来源，播放器页为空（提示去插件页配置）。
     if (!isMaBackend()) return null;
     if (!getCachedDevices().some((d) => d.id === deviceId)) return null;
-    // MA 模式：DLNA 出流仍由本进程的 `/rest/dlna/stream/:token` 提供，
-    // 设备控制/DIDL 由 MA 完成；把 MIME 透传给 shim。
-    if (isMaBackend()) {
-      return createMaProtocolPlayer("dlna", deviceId, {
-        mint: (item, baseUrl) => createCastSession(item.songId, deviceId, baseUrl).streamUrl,
-        query: (item) => ({ musicflow_dlna_mime: item.mime || "audio/flac" }),
-      });
-    }
-    return createDlnaProtocolPlayer(deviceId);
+    // 设备控制/DIDL 由 MA 完成，本进程只出流（mint 到
+    // `/rest/dlna/stream/:token`）并把 MIME 透传给 shim。
+    return createMaProtocolPlayer("dlna", deviceId, {
+      mint: (item, baseUrl) => createCastSession(item.songId, deviceId, baseUrl).streamUrl,
+      query: (item) => ({ musicflow_dlna_mime: item.mime || "audio/flac" }),
+    });
   },
   /** 阶段 5.4 / V19:设备健康(只读发现缓存,不触发网络探测)。 */
   getDeviceHealth(deviceId: string) {
