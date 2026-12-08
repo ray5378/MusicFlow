@@ -319,6 +319,14 @@ MA 镜像统一使用 `ghcr.io/ray5378/mf-ma:latest`（官方 MA + `ma_host.py` 
    - **当前状态**：shim 参数目前只读 env（`MF_AIRPLAY_COLD_LEAD_MS` / `MF_SHIM_LOG_LEVEL` / `MF_MA_API_MIN/MAX`），无自有持久化文件；新增配置时按此规则落 `/data`。
    - **验收口径**：容器 `docker rm` 后用同一卷 `run`，自建配置项仍在。
 
+12. 🔒 **shim 插件化改造（调研已完成，见 §9）—— ⛔ 禁止自行开工，必须用户再三确认**：
+    把 `mf-ma` 从「启动注入 + 自建镜像」改成 MA 原生 provider。调研与方案已齐（§9），
+    **但任何 AI/协作者不得自行开始改造** —— 不得改 `mf-ma` 仓库结构、不得删 `ma_host.py` 的 patch、
+    不得新建 provider 目录、不得改 compose/部署形态，即使只是"先搭个架子"也不行。
+    开工前必须由用户：① 明确说开工；② 选定方案（A compose 变量 / B sitecustomize，见 §9.4.1）；
+    ③ 划定迁移范围（哪些 patch 搬、`/mf/version` 是否弃、`_mass._tcp` 走哪条）；④ 确认回退方案。
+    缺任一项 = 只做调研与文档。
+
 ### 7.3 MA / MF 渲染器播放数据采样方法（本次实际使用）
 
 **部署与位置**
@@ -684,6 +692,16 @@ grep -rhoE '"(players|player_queues|config|music)/[a-z_/]+"' backend/src/service
 
 ## 9. shim 插件化改造方案（2026-12-08 调研，未实施）
 
+> ## ⛔ 开工前置条件（用户 2026-12-08 明令）
+>
+> **本节的插件化改造属于「必须用户再三确认后才能开工」的任务。**
+> 任何 AI / 协作者**不得**自行开始改造（不得改 `mf-ma` 仓库结构、不得删 `ma_host.py` 的 patch、
+> 不得新建 provider 目录、不得改 compose/部署形态），即使认为方案已明确、即使只是"先搭个架子"。
+>
+> 开工前必须：① 用户**明确书面**说「开始做插件化」；② 用户再次确认采用的方案（A 或 B，见 9.4）；
+> ③ 用户确认迁移范围（哪些 patch 搬、哪些弃、`_mass._tcp` 用哪条路）；④ 用户确认回退方案。
+> 缺任一项 = 不开工，只做调研与文档。
+
 > 目标：把现在"启动前注入、需要自建镜像"的 `mf-ma` shim，改成 **MA 原生 provider（插件）**，从而不再维护预构建镜像。
 > 本节所有结论均附代码/实测出处；未验证的一律标「待 PoC」。
 
@@ -800,16 +818,83 @@ runpy.run_module("music_assistant", run_name="__main__", alter_sys=True)
 
 **compose 挂载**：
 
+#### 9.4.1 Python 版本耦合：两种处理方式（方案 B 已实测通过）
+
+问题：MA 的 provider 目录在 `.../lib/<pythonX.Y>/site-packages/...` 下，`pythonX.Y` 会随 MA 基础镜像变化。
+240 实测该目录下**只有一个** `python3.14`（`ls /app/venv/lib/` → 仅 `python3.14`），`sysconfig` 解析出的 `purelib` 为
+`/app/venv/lib/python3.14/site-packages`。
+
+**方案 A：compose 变量（声明式，仍有人工步骤）**
+
 ```yaml
 services:
   mass:
     image: ghcr.io/music-assistant/server:2.10.15   # 直接用官方镜像，不再自建
     volumes:
-      - /srv/mf-ma-plugin/mf_bridge:/app/venv/lib/python3.14/site-packages/music_assistant/providers/mf_bridge:ro
+      - /srv/mf-ma-plugin/mf_bridge:/app/venv/lib/${MA_PY}/site-packages/music_assistant/providers/mf_bridge:ro
       - ./data:/data
 ```
 
-> 路径里的 `python3.14` 是当前镜像的 Python 版本（实测）。MA 升级若换 Python 版本，挂载路径要跟着改 —— 这是本方案**唯一需要在 MA 升级时检查的点**。可以用 `/app/venv/lib/python*/site-packages/...` 的空目录探测在部署脚本里校验。
+`.env` 里 `MA_PY=python3.14`。MA 换 Python 版本时改这一行即可（可用部署脚本 `docker run --rm --entrypoint sh <img> -c 'ls /app/venv/lib'` 自动生成）。
+**仍是人工/脚本干预，不是运行时自适应。**
+
+**方案 B：`PYTHONPATH` + `sitecustomize.py`（真自适应，240 已实测）**
+
+Python 启动时会自动 import `sitecustomize`（只要它在 `sys.path` 上）。用一个约 10 行的 `sitecustomize.py`，
+把插件目录**软链**进 `providers/`，路径由 `sysconfig` 自己算，**不写死版本**：
+
+```python
+# /srv/mf-ma-plugin/boot/sitecustomize.py
+import sysconfig, os
+prov = os.path.join(sysconfig.get_paths()["purelib"],
+                    "music_assistant", "providers", "mf_bridge")
+try:
+    if not os.path.exists(prov):
+        os.symlink("/srv/mf-ma-plugin/mf_bridge", prov)
+except Exception:
+    pass   # 幂等 + 绝不抛：容器内每个 python 进程（含 uv / healthcheck）都会执行本文件
+```
+
+```yaml
+services:
+  mass:
+    image: ghcr.io/music-assistant/server:2.10.15
+    environment:
+      - PYTHONPATH=/srv/mf-ma-plugin/boot
+    volumes:
+      - /srv/mf-ma-plugin:/srv/mf-ma-plugin:ro
+      - ./data:/data
+```
+
+**240 实测证据**（一次性容器 `--entrypoint sh` 绕过现有 shim，未动 `/data`）：
+
+```
+[BOOT] sitecustomize ok py=(3, 14) purelib=/app/venv/lib/python3.14/site-packages
+[BOOT] symlink created -> /app/venv/lib/python3.14/site-packages/music_assistant/providers/mf_bridge
+providers_dir= /app/venv/lib/python3.14/site-packages/music_assistant/providers
+names_has_mf_bridge= True      # MA 的 os.listdir(providers) 能看到
+isdir= True                    # isdir 跟随软链 ⇒ MA 会当作 provider 目录
+islink= True
+```
+
+**方案 B 的额外收益**：`sitecustomize` 在**解释器启动时**执行，早于 MA 主流程 ⇒ 与现在 `ma_host.py` 的注入时机等价，
+`_mass._tcp` 的"启动窗口"问题（见 9.3.1）也随之消失，不再需要事后 unregister。
+
+**方案 B 的代价**：它**仍然是一个启动钩子**（虽然只有 ~10 行、且是 Python 标准机制，不需要自建镜像）。
+若要求"零钩子、纯 provider"，只能用方案 A。
+
+**推荐形态（若将来开工）**：职责分离 —— `boot/sitecustomize.py` **只做**软链注册（~10 行），
+全部业务逻辑（manifest + 各 patch）放 `mf_bridge/` 这个标准 provider 目录里；MA 侧看到的就是一个正常 builtin 插件。
+
+**方案 A / B 对比**
+
+| 维度 | 方案 A（compose 变量） | 方案 B（sitecustomize） |
+|---|---|---|
+| MA 换 Python 版本 | 需改 `.env` 一行 | **完全无需改动** |
+| 是否启动钩子 | 否 | 是（~10 行，标准 Python 机制） |
+| `_mass._tcp` 窗口 | 仍有，需插件事后 unregister | **窗口消失**（早于 MA 启动） |
+| 部署复杂度 | 需维护 `MA_PY` 变量 | 一个 `PYTHONPATH` 环境变量 |
+| 失败风险 | 路径错 → 插件不被发现（静默） | 软链失败 → 同样静默，需自带日志/自检 |
 
 **三条硬性实现要求**（本次明确补上）：
 
@@ -831,7 +916,7 @@ services:
 | 热更新 | `docker cp` + 重启容器 | 改宿主目录文件 + 重启容器 |
 | `_mass._tcp` | 完全静默（启动前已置空） | 有毫秒级启动窗口，之后静默 |
 | 代码形态 | 一个 590 行的 `ma_host.py`（全部在 MA 进程外/前） | 标准 MA provider（受 manifest 约束） |
-| Python 版本耦合 | 无（不碰包内路径） | **挂载路径含 `python3.14`**，MA 换 Python 版本要改挂载 |
+| Python 版本耦合 | 无（不碰包内路径） | 方案 A：需改 `.env` 一行；**方案 B：无耦合（`sysconfig` 自动解析，已实测）** |
 | 故障可见性 | 启动日志 `[MF_SHIM] targets={...}` | MA 的 provider 列表 / 加载日志；需自己加等价输出 |
 
 ### 9.6 PoC 验证清单（未做，建议先做）
@@ -847,5 +932,5 @@ services:
 
 - **MA 内部 API 变动**：6 个 patch 里有 4 个打在私有方法/私有属性上（`_ensure_preferred_format`、`_register_mass_service`、`_on_core_state_updated`、`_mass_service_info`）。MA 升级需回归；版本断言 + patch 隔离只能"报得清楚"，不能免疫。
 - **加载顺序**：`_patch_sendspin_codec` 需要早于 sendspin 会话协商 —— 只要在用户开始播放前加载完即可，但不能假设"我们的 provider 一定比 sendspin provider 先加载"。
-- **挂载路径耦合 Python 版本**（见 9.4），MA 基础镜像换 Python 小版本就要改 compose。
+- **Python 版本耦合**：方案 A 需在 MA 换 Python 版本时改 `.env`；方案 B 无此问题（`sysconfig` 自动解析，240 已实测）。
 - **只读挂载（`:ro`）** 下 patch 仍可行（只改内存中的类属性），但如果将来想在插件里写文件，需要去掉 `:ro`。
