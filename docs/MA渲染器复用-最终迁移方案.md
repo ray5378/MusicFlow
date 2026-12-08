@@ -25,19 +25,23 @@ MA 镜像统一使用 `ghcr.io/ray5378/mf-ma:latest`（官方 MA + `ma_host.py` 
 
 ---
 
-## 1. 配置开关
+## 1. 配置入口（Web 插件页）
 
-| 环境变量 | 取值 | 默认 | 说明 |
+> 2026-12-08（T10）起配置只来自 Web 插件页；环境变量 `MF_TRANSPORT_BACKEND / MF_MA_URL / MF_MA_TOKEN / MF_MA_CONTROL / MF_DEVICE_ALLOWLIST / MF_MA_*` 已废弃，代码不再读取。
+>
+> 路径：设置 → 插件 → Music Assistant 渲染后端（内置插件 id `ma-renderer`）。
+
+| 配置项 | 类型 | 默认 | 说明 |
 |---|---|---|---|
-| `MF_TRANSPORT_BACKEND` | `native` / `ma` | `native` | `native` = 现有纯 Node 行为；`ma` = 走 MA |
-| `MF_MA_URL` | URL | `http://127.0.0.1:8095` | MA HTTP/WS 地址 |
-| `MF_MA_TOKEN` | string | 空 | MA 长期 token；连接后通过 `auth` 命令提交 |
-| `MF_MA_CONTROL` | `off` / `observe` / `on` | `on` | `observe` 只读对账；`on` 才允许控制设备 |
-| `MF_DEVICE_ALLOWLIST` | 逗号分隔 player id | 空=全部 | 限制可操作的 MA 播放器 |
-| `MF_MA_CONNECT_TIMEOUT_MS` | int | `10000` | 连接超时 |
-| `MF_MA_COMMAND_TIMEOUT_MS` | int | `30000` | 单命令超时 |
-| `MF_MA_RECONNECT_MS` | int | `2000` | 断线重连间隔 |
-| `MF_MA_SENDSPIN_PORT` | int | `8927` | `ma` 模式下 MusicFlow 代发 `_sendspin-server._tcp` 指向的 MA Sendspin 端口 |
+| `baseUrl` | url | 空 | MA 地址，例如 `http://192.168.10.240:8095`；与 MF 同机可用 `http://127.0.0.1:8095` |
+| `token` | text | 空 | MA WebSocket Token；明文保存、页面直接回显 |
+| `control` | select | `on` | `on` = 可控制设备；`observe` = 只读对账；`off` = 不连接 MA |
+| `allowlist` | text | 空=全部 | 逗号分隔的 MA player id |
+| `sendspinPort` | number | `8927` | `ma` 模式下 MusicFlow 代发 `_sendspin-server._tcp` 指向的 MA Sendspin 端口 |
+
+未配置（`baseUrl` 或 `token` 为空、或 `control=off`）：不启动 MA 运行时，也不启动本进程原生发现；播放器页为空，三模块下发 `groups.maNotConfigured` 提示去插件页配置。
+
+保存即热重连：写库后 `refreshMaConfig()` + `reloadMaRuntime()`（无需重启容器）；`control=on` 连接失败会回滚旧配置并在页面报错。其余参数使用代码内默认值：`connectTimeoutMs=10000`、`commandTimeoutMs=30000`、`reconnectMs=2000`、`apiMin/apiMax` 空。
 
 ---
 
@@ -113,12 +117,22 @@ MA 镜像统一使用 `ghcr.io/ray5378/mf-ma:latest`（官方 MA + `ma_host.py` 
 3. **包一层 `builtin://track/`**：裸 URL 会被 MA 当成 sound_effect，必须包装。
 4. **群组音量**：MA 2.10 组播放器 `volume_level` 恒为 None，必须用 `group_volume`。
 5. **混合组 leader**：反选 AirPlay 会把 AirPlay 专用转码流喂给 Sendspin 成员，几秒后整组 IDLE。
-6. **回滚**：切回 `MF_TRANSPORT_BACKEND=native` 并重启容器，旧渲染器与旧广告恢复；数据库不需要回滚（新增字段/设置均为加法）。
+6. **回滚**：插件页把控制模式改为「关闭」或清空 MA 地址/Token 即可停止 MA 运行时并让播放器页回到空态（保存即热重连，无需重启容器）；原生实现仍保留在代码中，阶段二删除。
 7. **已知限制**：MA `set_members` 在播放中移除成员可能不生效；Sendspin 音量回读可能缺失。先记录，不在本期硬修。
 
 ---
 
 ## 5. 回填记录（倒序）
+
+- **T10** 2026-12-08：`[ai]` MA 配置从环境变量迁移到 Web 插件页（内置 `ma-renderer`），保存即热重连。
+  - 新增内置插件 `services/plugin/renderers/ma.ts`：`configSchema` = MA 地址 / Token（`text`，明文保存并回显）/ 控制模式（on/observe/off）/ 设备白名单 / Sendspin 端口；随发版内置，`seedPluginRows()` 自动建 DB 行。
+  - 配置读取链路：`services/ma/configStore.ts` 读 `plugins` 表 `ma-renderer` 行 → `services/ma/config.ts` 内存缓存归一；`isMaBackend()/loadMaConfig()` 等同步热路径只读缓存，不查 env/DB。
+  - 保存热重连：`PUT /v1/plugins/:id` 命中 `ma-renderer` 时写库后 `refreshMaConfig()` + `reloadMaRuntime()`（停组同步 → 停设备同步 → 按新配置重连 → 重建组同步）；`control=on` 连接失败则回滚旧配置并返回 `UPSTREAM_ERROR`，成功后日志出现 `MA 运行时已启动`。
+  - 未配置语义（地址或 Token 为空 / `control=off`）：不启动 MA 运行时，也不启动本进程 SSDP/mDNS/Sendspin server；三个播放器页模块的 `discover()/playerPageRows()` 返回空，并下发 `groups.maNotConfigured` 提示引导去插件页；`/scan` 只触发 MA 重新拉台账，不再跑原生发现。
+  - 启动装配改为 `setMaDeviceSinks()` + `startMaRuntime()`；删除 `process.exit(1)`（MA 连不上只记日志、页面留空，修好配置保存即重连）。新增加载时序：`initDatabase()` 后立即 `refreshMaConfig()` 预热缓存，`server.listen` 后再允许代发 sendspin mDNS。
+  - 环境变量 `MF_TRANSPORT_BACKEND / MF_MA_URL / MF_MA_TOKEN / MF_MA_CONTROL / MF_DEVICE_ALLOWLIST / MF_MA_*` 全部废弃；240 `compose.yaml` 与 `.env` 已删除对应项。
+  - 真机证据（240，`ma-t36`）：① 未配置时插件行为默认空配置，三模块 `noteKey=groups.maNotConfigured`、行数 `{dlna:0,airplay:0,sendspin:0}`；② 页面保存（Token 明文回显 `token_len=380`）后 10s 内日志两次出现 `MA 设备同步已启动` + `MA 运行时已启动`，行数恢复 `{dlna:14,airplay:7,sendspin:4}`，全程未重启容器；③ `docker compose up --force-recreate` 后按 DB 页面配置自动连接，无需再保存。
+  - 附：sendspin 播放器页在 MA 模式下原读本进程 sendspin front（MA 模式为空）导致 0 行；本次改为读 `listMaDevices("sendspin")`，与 MA 台账一致（T10 验证含此修复）。
 
 - **T9** 2026-12-08：`[ai]` MA 模式下 AirPlay 设备在 MF 里全部显示掉线（实际在线）。
   - 症状：HiVi、MUZO 明明在线且组播正常（MA `players/all` 三项 protocol 均 `available=true`），MF 群组页/播放器页却显示离线；重启后短暂正常，90 秒后必然全掉。
@@ -198,7 +212,7 @@ MA 镜像统一使用 `ghcr.io/ray5378/mf-ma:latest`（官方 MA + `ma_host.py` 
 
 ## 6. 上线验证清单（T6）
 
-> 顺序执行；每步记录实际结果。任何一步失败都先回滚 `MF_TRANSPORT_BACKEND=native` 再定位。
+> 顺序执行；每步记录实际结果。任何一步失败都先在插件页把 MA 控制模式改为 `off`（或清空地址）再定位，不再通过环境变量回滚。
 
 ### 6.1 预检
 
@@ -207,14 +221,14 @@ MA 镜像统一使用 `ghcr.io/ray5378/mf-ma:latest`（官方 MA + `ma_host.py` 
 3. 备份 `data/musicflow.db`（回滚不需要改库，但保留现场）。
 4. 记录 native 基线：设备列表、每个协议各一台的播放/音量/组列表。
 
-### 6.2 `observe` 只读验证（`MF_TRANSPORT_BACKEND=ma` + `MF_MA_CONTROL=observe`）
+### 6.2 `observe` 只读验证（插件页 `control=observe`）
 
 1. 启动日志：`MA 设备同步已启动`；无 SSDP/mDNS 扫描、无 Sendspin server/browser、无 AirPlay 桥。
 2. `/v1/peers`、AirPlay/DLNA 设备页与 native 基线一致（AirPlay id 为大写 MAC、DLNA 无 `uuid:` 前缀）。
 3. 播放/音量/建组等控制请求必须被拒绝（日志含 `observe`），不得出现半套 native 播放。
 4. 重启后设备离线状态、别名/禁用保持。
 
-### 6.3 `on` 单机验证（`MF_MA_CONTROL=on`）
+### 6.3 `on` 单机验证（插件页 `control=on`）
 
 对 AirPlay / DLNA / Sendspin 各一台：
 
@@ -231,7 +245,82 @@ MA 镜像统一使用 `ghcr.io/ray5378/mf-ma:latest`（官方 MA + `ma_host.py` 
 
 ### 6.5 广告与回滚
 
-1. `avahi-browse -rt _sendspin-server._tcp`：端口 = `MF_MA_SENDSPIN_PORT`（默认 8927），TXT `path=/sendspin`。
+1. `avahi-browse -rt _sendspin-server._tcp`：端口 = 插件页 `sendspinPort`（默认 8927），TXT `path=/sendspin`。
 2. `_musicflow._tcp` 仍由 MusicFlow 发布；MA 的 `_mass._tcp` / `_sendspin._tcp` 不出现。
-3. 回滚：`MF_TRANSPORT_BACKEND=native` + 重启；旧渲染器/旧广告恢复，设备与队列可继续播放（数据库无需回滚）。
+3. 回滚：插件页把 `control` 改为 `off`（或清空地址）并保存即可停止 MA 运行时；原生实现仍保留在代码中，阶段二删除。数据库无需回滚。
 4. HA 卡片与客户端：设备切换器、播放控制、进度/音量回显正常。
+
+---
+
+## 7. 交接：后续开发与播放数据采样方法（2026-12-08）
+
+### 7.1 换曲空档优化（未实施，建议方向）
+
+**现状与实测拆解（240 真机）**
+
+- 时间线口径：`设备首帧/首包时刻 − MF 切歌时刻` = 用户可感空档。
+- 实测：MF 切歌时刻已对齐曲末（`QueueController` 在 `pos >= dur-5s` 直接放行切歌，不再曲末原位续播），但 MA 收到 play 后才建桥：
+  - MA 建桥/会话建立约 **1.2s**；
+  - AirPlay 冷启动组播「起点提前量」实测约 **3.9s**（当时配置 2500ms + 协议/排队抖动）；
+  - 合计约 **5.1s** 空档。
+- 已做（未发版前的小改动）：AirPlay 冷启动起点提前量 2500ms → 可配置、默认 **1000ms**（mf-fix2）。按拆解推算残余空档约 `1.2s + 1.0s ≈ 2.2s`，**需要重新实测确认**。
+
+**建议方向（按优先级）**
+
+1. **曲末前预下发下一首（推荐）**：在当前曲仍播放时（约曲末前 4s）把下一首以「预加载 / 下一首」语义提前交给 MA，曲末只做 timeline 对齐。关键待确认：MA 是否提供 prepare/preload 语义；若没有，可提前建立协议会话并预取首帧，切歌时只换流。
+2. **桥会话池（常驻会话）**：为常用设备保持空闲 AirPlay/Sendspin 会话，切歌只换流不重建会话。收益直接，但要处理设备空闲断连、资源占用与 MA 侧会话回收。
+3. **切歌决策点再提前**：把 `pos >= dur-5s` 放行改到 `dur-6~8s`，用提前量换建桥时间；需评估「最后一秒被截断」的听感风险。
+4. **协议差异化提前量**：AirPlay 冷启动与 Sendspin 建连耗时不同，应按协议/设备历史耗时自适应，而不是全局固定值。
+
+**验收度量**：固定同一首歌、同一设备，采三条时间线（MF 切歌日志 / MA `play` 接收与建桥 / 设备首帧），目标空档 < 1.5s，且连续 10 次切歌无累积漂移。
+
+### 7.2 其他未完成项（交接清单）
+
+1. **阶段二清理（未做）**：删除 `airplay/dlna/sendspin` 三个渲染器插件内的原生实现分支，以及 `index.ts::refreshAndRegisterDevices` 等已不调用的死代码。当前原生实现保留但不再启动。
+2. **三插件合并（未做）**：合并前需先扩展插件接口为「一插件多渠道（pipelineChannel）」；当前一个渲染器插件只能声明一个 `pipelineChannel`。
+3. **插件页「测试连接」按钮（未做）**：当前只在保存时连接校验、失败回滚。若要按钮化，需要扩展 `POST /v1/plugins/:id/action` 的白名单（目前只有 qrLogin 方法），并处理超时与并发保存。
+4. **MA 高级参数未暴露（未做）**：`connectTimeoutMs / commandTimeoutMs / reconnectMs / apiMin / apiMax` 目前写死代码默认值；需要时在 `configSchema` 加字段即可（`normalizeMaConfig` 已支持解析）。
+5. **已知限制（文档 §4.7，未修）**：MA `set_members` 在播放中移除成员可能不生效；Sendspin 音量回读可能缺失。先记录，不在本期硬修。
+6. **单测未单独执行**：单测已同步到新配置 API（`normalizeMaConfig` / config mock），本次只跑了 `tsc` 与镜像构建；CI 恢复后需跑 `backend/tests/ma/*`。
+7. **恢复 native 需要改代码**：环境变量已废弃，原生发现也不再启动；阶段二删除原生实现前，若要临时回退只能改代码或保留旧镜像。
+
+### 7.3 MA / MF 渲染器播放数据采样方法（本次实际使用）
+
+**部署与位置**
+
+- 容器都在 240：MF 容器 `musicflow`（compose 项目 `musicflow`），MA 容器 `mf-ma`（`docker run`、host 网络）。
+- 230 只负责构建与导出镜像：`docker build` → `docker save | gzip | ssh 240 docker load`。
+
+**MF 侧（HTTP API + 日志）**
+
+- API Key：只读查询 `data/musicflow.db` 的 `users.api_key`（不要外传）；管理端接口全部带 `X-API-Key`。
+- Base：`http://127.0.0.1:46400/rest/api/v1`。
+- 常用采样端点：
+  - `GET /plugins`：看 `ma-renderer` 行的 `config / enabled / builtin`，验证页面配置与 Token 回显；
+  - `GET /player-page/modules`：看 `dlna / airplay / sendspin` 的 `noteKey`（未配置时应为 `groups.maNotConfigured`）；
+  - `GET /player-page/modules/{dlna|airplay|sendspin}/rows`：看各协议设备行数、名称、在线态；
+  - `PUT /plugins/ma-renderer`：保存页面配置，观察热重连是否生效。
+- 日志：`docker logs --since 5m musicflow | grep -E 'MA 运行时|MA 设备同步|MA 连接|\[ma\]'`；同一请求的多层日志用 `tid=` 串联（`index.ts` 的 trace 中间件）。
+
+**MA 侧（WebSocket，node + ws）**
+
+- 探针脚本（容器内）：`require('/app/backend/node_modules/ws')`，连 `ws://127.0.0.1:8095/ws?token=<MA_TOKEN>`，依次发：
+  - `auth {token}`：鉴权；
+  - `players/all {}`：设备/组清单。
+- 输出一行一台：`player_id | type | available | name | output_protocols`。
+  - `type=group` 是 MA 群组播放器；`output_protocols` 里 `available=true` 表示该协议当前可用（AirPlay/DLNA/Sendspin）。
+- 运行方式：`docker cp ma_probe.js musicflow:/tmp/` 后 `docker exec -e MA_TOKEN=... musicflow node /tmp/ma_probe.js`。
+- 其他契约：`players/get`（读组真实成员 `group_members`）、`players/cmd/set_members`、`players/cmd/group_volume`、`config/players/save`，详见 §2。
+
+**换曲空档采样（三条时间线）**
+
+1. MF：切歌/推进日志（`QueueController` 曲末判定、下发的 MA play 命令、`tid`）。
+2. MA：收到 `players/cmd/play` 的时刻、`Clearing/Setting active output protocol`、桥接建立日志。
+3. 设备：AirPlay RTP 首包或 Sendspin 客户端首次进入 playing/收到音频的时刻。
+4. 计算：`设备首帧 − MF 切歌` = 空档；再拆成「MA 建桥耗时」与「协议起点提前量」，分别优化。
+
+**页面配置回归脚本（本次 T10）**
+
+- 240：`force-recreate` → 快照（配置 / noteKey / 各模块行数）→ 清空配置看空页与提示 → 重新保存看热重连与 Token 回显。
+- 230：打源码 tar（仅 `backend/src`、`frontend`、构建文件）→ `docker build` → `docker save | ssh docker load`。
+- 预期结果：未配置 `{dlna:0,airplay:0,sendspin:0}` + `groups.maNotConfigured`；保存后 10s 内出现 `MA 设备同步已启动` / `MA 运行时已启动`，行数恢复且无需重启容器。

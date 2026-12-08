@@ -44,6 +44,7 @@ import {
 } from "./shared.js";
 import { isQrActionMethod, withImageDataUrl } from "../../plugins/qrAction.js";
 import { BUILTIN_PLAYER_PAGE_IDS } from "../../plugins/builtins.js";
+import { MA_RENDERER_ID } from "../../services/plugin/renderers/ma.js";
 import { clearPluginNotices } from "../../plugins/notices.js";
 import { createLogger } from "../../utils/logger.js";
 
@@ -121,6 +122,31 @@ app.put("/v1/plugins/:id", adminMiddleware, async (c) => {
         }
       }
     } catch { /* 重启失败忽略,下次切开关时按配置启动 */ }
+  }
+  // MA 渲染后端热重连:保存地址/Token/控制模式后立即按新配置重连,无需重启容器。
+  // 校验即连接:control=on 时连不上则回滚到保存前的配置并把错误返回页面。
+  if (body.config !== undefined && (p.id === MA_RENDERER_ID || p.name === MA_RENDERER_ID)) {
+    const previous = p.config;
+    const { refreshMaConfig } = await import("../../services/ma/configStore.js");
+    const { reloadMaRuntime } = await import("../../services/ma/lifecycle.js");
+    try {
+      refreshMaConfig();
+      await reloadMaRuntime();
+    } catch (e: any) {
+      // 回滚配置并尽力恢复上一套可用的运行时。
+      db.update(plugins)
+        .set({ config: previous, updatedAt: new Date().toISOString() })
+        .where(eq(plugins.id, p.id))
+        .run();
+      refreshMaConfig();
+      try { await reloadMaRuntime(); } catch { /* 旧配置也连不上时保持停止,等下次保存 */ }
+      const msg = `MA 连接失败，已回滚到上次配置：${e?.message || String(e)}`;
+      log.warn(`[PLUGIN] ${msg}`);
+      return c.json(
+        apiError(BusinessErrorCode.UPSTREAM_ERROR, msg),
+        apiErrorStatus(BusinessErrorCode.UPSTREAM_ERROR),
+      );
+    }
   }
   return c.json({ success: true });
 });

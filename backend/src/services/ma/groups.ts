@@ -258,9 +258,13 @@ export function resyncMaGroups(debounceMs = 1500): void {
 }
 
 /** 启动组同步：初始全量 + GroupManager 事件 + 30s 兜底（MA/设备晚就绪）。
+ *  幂等：重复调用不会重复注册事件/定时器（插件页保存后热重连会再次调用）。
  *  返回停止函数（测试/优雅退出用）。 */
+let groupSyncStop: (() => void) | null = null;
+
 export function startMaGroupSync(): () => void {
   if (!isMaBackend()) return () => {};
+  if (groupSyncStop) return groupSyncStop;
   const gm = getGroupManager();
   const syncOne = (groupId: string): void => {
     void ensureMaGroupPlayer(groupId).catch((err: unknown) => {
@@ -285,10 +289,21 @@ export function startMaGroupSync(): () => void {
 
   for (const group of gm.list()) syncOne(group.id);
 
-  return () => {
+  groupSyncStop = () => {
     gm.off("group_created", onCreated);
     gm.off("group_updated", onUpdated);
     gm.off("group_deleted", onDeleted);
     clearInterval(timer);
   };
+  return groupSyncStop;
+}
+
+/** 停止组同步（热重连 / 优雅退出）：解绑事件、清 30s 定时器与待执行的去抖对账。 */
+export function stopMaGroupSync(): void {
+  groupSyncStop?.();
+  groupSyncStop = null;
+  if (resyncTimer) {
+    clearTimeout(resyncTimer);
+    resyncTimer = null;
+  }
 }

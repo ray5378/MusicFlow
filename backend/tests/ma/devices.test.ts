@@ -4,7 +4,7 @@
 // 事件去抖与「结果不变不重复下发」。
 import { afterEach, describe, expect, it } from "vitest";
 import type { MaApiClient, MaEvent } from "../../src/services/ma/client.js";
-import { loadMaConfig } from "../../src/services/ma/config.js";
+import { normalizeMaConfig } from "../../src/services/ma/config.js";
 import {
   canonicalDeviceId,
   listDiscoveredDevices,
@@ -142,7 +142,7 @@ describe("MaDeviceSync", () => {
     ];
     const fake = fakeClient(() => ({ players }));
     const { calls, sinks: sink } = sinks();
-    const cfg = loadMaConfig({ MF_TRANSPORT_BACKEND: "ma" } as NodeJS.ProcessEnv);
+    const cfg = normalizeMaConfig({ baseUrl: "http://127.0.0.1:8095", token: "t" });
     const sync = new MaDeviceSync(fake.client, cfg, sink);
     active.push(sync);
 
@@ -187,10 +187,11 @@ describe("MaDeviceSync", () => {
       throw new Error("MA down");
     };
     const { sinks: sink } = sinks();
-    const cfg = loadMaConfig({
-      MF_TRANSPORT_BACKEND: "ma",
-      MF_MA_CONTROL: "observe",
-    } as NodeJS.ProcessEnv);
+    const cfg = normalizeMaConfig({
+      baseUrl: "http://127.0.0.1:8095",
+      token: "t",
+      control: "observe",
+    });
     const sync = new MaDeviceSync(fake.client, cfg, sink);
     active.push(sync);
     await expect(sync.start()).resolves.toBeUndefined();

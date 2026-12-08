@@ -1,11 +1,14 @@
 // ==================== MA sidecar 配置 ====================
 //
-// 只负责把环境变量解析成稳定配置；不读数据库、不连网络。
-// `native` 是默认值，保证没有 MA 的部署行为与 v4.18.24 完全一致。
+// 配置只来自 Web 插件页（内置插件 id `ma-renderer`）：
+//   plugins 表 → configStore.refreshMaConfig() → applyMaConfig(raw) → 本文件内存缓存。
+//
+// 本文件**不读环境变量、不读数据库、不连网络**：`loadMaConfig()` / `isMaBackend()`
+// 是同步热路径（组、看门狗、播放器工厂等约 20 处调用），每次查库会把热路径拖垮，
+// 因此只返回内存缓存；缓存由启动装配层与插件保存路由显式刷新。
 import type { MaConfig, MaControlMode, TransportBackendMode } from "./types.js";
 
 const DEFAULTS = {
-  backend: "native" as TransportBackendMode,
   url: "http://127.0.0.1:8095",
   token: "",
   control: "on" as MaControlMode,
@@ -18,46 +21,75 @@ const DEFAULTS = {
   sendspinPort: 8927,
 };
 
+function readString(raw: unknown): string {
+  return typeof raw === "string" ? raw.trim() : "";
+}
+
 function readEnum<T extends string>(
-  raw: string | undefined,
+  raw: unknown,
   allowed: readonly T[],
   fallback: T,
 ): T {
-  const v = (raw ?? "").trim().toLowerCase();
+  const v = readString(raw).toLowerCase();
   return (allowed as readonly string[]).includes(v) ? (v as T) : fallback;
 }
 
-function readPositiveInt(raw: string | undefined, fallback: number): number {
+function readPositiveInt(raw: unknown, fallback: number): number {
   const n = Number(raw);
   return Number.isFinite(n) && n > 0 ? Math.floor(n) : fallback;
 }
 
-function readAllowlist(raw: string | undefined): readonly string[] {
-  if (!raw) return [];
+function readAllowlist(raw: unknown): readonly string[] {
+  if (Array.isArray(raw)) {
+    return raw.map((v) => String(v).trim()).filter(Boolean);
+  }
+  if (typeof raw !== "string" || !raw) return [];
   return raw
     .split(",")
     .map((s) => s.trim())
     .filter(Boolean);
 }
 
-/** 从环境变量解析 MA 配置；传参便于测试，不依赖全局 process.env。 */
-export function loadMaConfig(env: NodeJS.ProcessEnv = process.env): MaConfig {
+/** 把插件页保存的 config（任意 JSON）归一成稳定的 MaConfig。
+ *
+ *  判定口径：baseUrl 与 token 都非空、且控制模式不是 off，才算「已配置 MA」；
+ *  此时 backend = "ma"，否则回落 "native"（此时不会启动任何 MA 运行时，
+ *  播放器页保持为空，由插件页提示用户去配置）。 */
+export function normalizeMaConfig(raw: unknown): MaConfig {
+  const source = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
+  const baseUrl = readString(source.baseUrl);
+  const token = readString(source.token);
+  const control = readEnum(source.control, ["off", "observe", "on"], DEFAULTS.control);
+  const configured = baseUrl.length > 0 && token.length > 0 && control !== "off";
   return {
-    backend: readEnum(env.MF_TRANSPORT_BACKEND, ["native", "ma"], DEFAULTS.backend),
-    url: (env.MF_MA_URL || DEFAULTS.url).trim(),
-    token: env.MF_MA_TOKEN ?? DEFAULTS.token,
-    control: readEnum(env.MF_MA_CONTROL, ["off", "observe", "on"], DEFAULTS.control),
-    allowlist: readAllowlist(env.MF_DEVICE_ALLOWLIST),
-    apiMin: (env.MF_MA_API_MIN || DEFAULTS.apiMin).trim(),
-    apiMax: (env.MF_MA_API_MAX || DEFAULTS.apiMax).trim(),
-    connectTimeoutMs: readPositiveInt(env.MF_MA_CONNECT_TIMEOUT_MS, DEFAULTS.connectTimeoutMs),
-    commandTimeoutMs: readPositiveInt(env.MF_MA_COMMAND_TIMEOUT_MS, DEFAULTS.commandTimeoutMs),
-    reconnectMs: readPositiveInt(env.MF_MA_RECONNECT_MS, DEFAULTS.reconnectMs),
-    sendspinPort: readPositiveInt(env.MF_MA_SENDSPIN_PORT, DEFAULTS.sendspinPort),
+    backend: (configured ? "ma" : "native") as TransportBackendMode,
+    url: baseUrl || DEFAULTS.url,
+    token,
+    control,
+    allowlist: readAllowlist(source.allowlist),
+    apiMin: DEFAULTS.apiMin,
+    apiMax: DEFAULTS.apiMax,
+    connectTimeoutMs: readPositiveInt(source.connectTimeoutMs, DEFAULTS.connectTimeoutMs),
+    commandTimeoutMs: readPositiveInt(source.commandTimeoutMs, DEFAULTS.commandTimeoutMs),
+    reconnectMs: readPositiveInt(source.reconnectMs, DEFAULTS.reconnectMs),
+    sendspinPort: readPositiveInt(source.sendspinPort, DEFAULTS.sendspinPort),
   };
 }
 
-/** 是否启用 MA 后端（T2 之后用于启动装配；T1 只提供判定）。 */
-export function isMaBackend(env: NodeJS.ProcessEnv = process.env): boolean {
-  return loadMaConfig(env).backend === "ma";
+let current: MaConfig = normalizeMaConfig({});
+
+/** 覆盖内存缓存（启动装配层 / 插件保存路由调用）。 */
+export function applyMaConfig(raw: unknown): MaConfig {
+  current = normalizeMaConfig(raw);
+  return current;
+}
+
+/** 读当前生效配置（纯内存，可在任意同步热路径调用）。 */
+export function loadMaConfig(): MaConfig {
+  return current;
+}
+
+/** 是否启用 MA 后端（已配置且控制模式非 off）。 */
+export function isMaBackend(): boolean {
+  return current.backend === "ma";
 }

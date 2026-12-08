@@ -2,6 +2,18 @@
 
 本文件记录各版本的主要变更。版本号遵循语义化版本，仅在打 `vX.Y.Z` tag 时由 CI 构建并发布（产物：Docker 镜像）。
 
+## [4.19.0] - 2026-12-08
+
+### feat MA 配置迁移到 Web 插件页（内置 ma-renderer）
+
+- 新增内置插件 `ma-renderer`：MA 地址 / Token（明文保存并回显）/ 控制模式 / 设备白名单 / Sendspin 端口；随发版自动播种，无需手工建行。
+- 配置只来自插件页：新增 `services/ma/configStore.ts`（DB → 内存缓存），`isMaBackend()` 等同步热路径不再读环境变量或数据库；`MF_TRANSPORT_BACKEND / MF_MA_URL / MF_MA_TOKEN / MF_MA_CONTROL / MF_DEVICE_ALLOWLIST / MF_MA_*` 全部废弃。
+- 保存即热重连：`PUT /v1/plugins/ma-renderer` 写库后调用 `reloadMaRuntime()`（停组同步 → 停设备同步 → 按新配置重连 → 重建组同步）；连接失败自动回滚旧配置并返回错误，无需重启容器。
+- 未配置时播放器页为空并提示去插件页配置：三个渲染器插件的 `discover / playerPageRows / scan` 返回空，原生 SSDP/mDNS/Sendspin server 不再启动；`/scan` 只触发 MA 重新拉取设备台账。
+- MA 启动改由 `services/ma/lifecycle.ts` 统一装配；连接失败不再退出进程；`startMaGroupSync` 改为幂等并新增 `stopMaGroupSync`。
+- 修复 sendspin 播放器页在 MA 模式下读本进程 front 导致 0 行的问题，改读 MA 设备台账。
+- 文档：迁移方案新增 §7 交接（换曲优化方向、未完成项、MA/MF 播放数据采样方法），并同步配置入口与回滚说明。
+
 ## [4.18.24] - 2026-12-07
 
 ### Chore CI/CD 架构升级：Node 运行时、Action 大版本与 OSV v2 扫描模型

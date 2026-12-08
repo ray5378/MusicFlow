@@ -5,10 +5,28 @@ const runtime = vi.hoisted(() => ({
   client: null as unknown as { command: ReturnType<typeof vi.fn> } | null,
   sync: null as unknown as { currentDevices: unknown[] } | null,
 }));
+const cfgState = vi.hoisted(() => ({ control: "on" as "on" | "observe" | "off" }));
 
 vi.mock("../../src/services/ma/runtime.js", () => ({
   getMaClient: () => runtime.client,
   getMaDeviceSync: () => runtime.sync,
+}));
+// 配置现在来自插件页（DB），单测直接用可变状态替身：只关心 control 门禁。
+vi.mock("../../src/services/ma/config.js", () => ({
+  loadMaConfig: () => ({
+    backend: "ma",
+    url: "http://127.0.0.1:8095",
+    token: "t",
+    control: cfgState.control,
+    allowlist: [],
+    apiMin: "",
+    apiMax: "",
+    connectTimeoutMs: 1000,
+    commandTimeoutMs: 1000,
+    reconnectMs: 100,
+    sendspinPort: 8927,
+  }),
+  isMaBackend: () => true,
 }));
 
 import { MaApiError } from "../../src/services/ma/client.js";
@@ -29,13 +47,11 @@ function fakeClient(handler: (name: string, args: Record<string, unknown>) => un
 }
 
 beforeEach(() => {
-  vi.stubEnv("MF_TRANSPORT_BACKEND", "ma");
-  vi.stubEnv("MF_MA_CONTROL", "on");
+  cfgState.control = "on";
   runtime.sync = { currentDevices: [dlnaDevice] };
 });
 
 afterEach(() => {
-  vi.unstubAllEnvs();
   runtime.client = null;
   runtime.sync = null;
 });
@@ -92,7 +108,7 @@ describe("createMaProtocolPlayer", () => {
   });
 
   it("observe 模式拒绝控制，但允许只读轮询", async () => {
-    vi.stubEnv("MF_MA_CONTROL", "observe");
+    cfgState.control = "observe";
     runtime.client = fakeClient((name) => {
       if (name === "players/get") return { state: "playing", elapsed_time: 5, available: true };
       if (name === "player_queues/get") {

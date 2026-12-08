@@ -11,7 +11,7 @@ import {
   versionInRange,
   websocketUrl,
 } from "../../src/services/ma/client.js";
-import { loadMaConfig } from "../../src/services/ma/config.js";
+import { normalizeMaConfig } from "../../src/services/ma/config.js";
 
 let server: WebSocketServer;
 let port = 0;
@@ -75,31 +75,31 @@ afterEach(async () => {
   await new Promise<void>((resolve) => server.close(() => resolve()));
 });
 
-function mkClient(overrides: Record<string, string> = {}): MaApiClient {
+function mkClient(overrides: Record<string, unknown> = {}): MaApiClient {
   return new MaApiClient(
-    loadMaConfig({
-      MF_TRANSPORT_BACKEND: "ma",
-      MF_MA_URL: `http://127.0.0.1:${port}`,
-      MF_MA_TOKEN: "test-token",
-      MF_MA_CONNECT_TIMEOUT_MS: "2000",
-      MF_MA_COMMAND_TIMEOUT_MS: "500",
-      MF_MA_RECONNECT_MS: "50",
+    normalizeMaConfig({
+      baseUrl: `http://127.0.0.1:${port}`,
+      token: "test-token",
+      connectTimeoutMs: 2000,
+      commandTimeoutMs: 500,
+      reconnectMs: 50,
       ...overrides,
-    } as NodeJS.ProcessEnv),
+    }),
   );
 }
 
 describe("配置与地址", () => {
-  it("默认 native;ma 模式解析 token/allowlist/超时", () => {
-    expect(loadMaConfig({} as NodeJS.ProcessEnv).backend).toBe("native");
-    const c = loadMaConfig({
-      MF_TRANSPORT_BACKEND: "ma",
-      MF_MA_URL: "http://10.0.0.2:8095",
-      MF_MA_TOKEN: "abc",
-      MF_MA_CONTROL: "observe",
-      MF_DEVICE_ALLOWLIST: " p1, p2 ,, ",
-      MF_MA_COMMAND_TIMEOUT_MS: "1234",
-    } as NodeJS.ProcessEnv);
+  it("默认 native;已配置时归一 token/allowlist/超时", () => {
+    expect(normalizeMaConfig({}).backend).toBe("native");
+    // 只填地址、没填 token → 仍未配置（播放器页保持为空）。
+    expect(normalizeMaConfig({ baseUrl: "http://10.0.0.2:8095" }).backend).toBe("native");
+    const c = normalizeMaConfig({
+      baseUrl: "http://10.0.0.2:8095",
+      token: "abc",
+      control: "observe",
+      allowlist: " p1, p2 ,, ",
+      commandTimeoutMs: 1234,
+    });
     expect(c.backend).toBe("ma");
     expect(c.control).toBe("observe");
     expect(c.allowlist).toEqual(["p1", "p2"]);
@@ -142,7 +142,7 @@ describe("MaApiClient", () => {
   });
 
   it("命令超时 → MaApiConnectionError 且带命令名", async () => {
-    const client = mkClient({ MF_MA_COMMAND_TIMEOUT_MS: "80" });
+    const client = mkClient({ commandTimeoutMs: 80 });
     await client.connect();
     await expect(client.command("slow")).rejects.toThrow(/超时: slow/);
     await client.close();

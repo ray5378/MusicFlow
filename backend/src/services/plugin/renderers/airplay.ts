@@ -11,7 +11,6 @@
 // DLNA is untouched — this is a fully parallel subsystem.
 
 import { listAirPlayDevices, hasAirPlayDevice } from "../../../services/airplay/control.js";
-import { rescanAirPlayDevices } from "../../../services/airplay/discovery.js";
 import { createAirPlayPlayerForDevice } from "../../../services/airplay/protocolPlayer.js";
 import { createAirPlaySession } from "../../../services/airplay/session.js";
 import { isMaBackend } from "../../../services/ma/config.js";
@@ -133,6 +132,8 @@ export const airplayRendererPlugin: RendererPlugin = {
    */
   createPlayer(protocol, deviceId: string) {
     if (protocol !== "airplay") return null;
+    // 未配置 MA：投屏链路整体不启用（播放器页为空，提示去插件页配置）。
+    if (!isMaBackend()) return null;
     if (!hasAirPlayDevice(deviceId)) return null;
     // MA 模式：设备发现/推流/控制都由 MA 执行，本进程只提供出流 URL。
     if (isMaBackend()) {
@@ -148,6 +149,9 @@ export const airplayRendererPlugin: RendererPlugin = {
    * 只读设备视图,不发起网络探测(health 查询每 5s 一次)。
    */
   getDeviceHealth(deviceId: string) {
+    if (!isMaBackend()) {
+      return { available: false, needsSetup: false, setupReason: "ma-not-configured", lastError: null };
+    }
     const d = listAirPlayDevices().find((x) => x.id === deviceId);
     if (!d) return { available: false, needsSetup: false, setupReason: "not-found", lastError: null };
     if (d.disabled) return { available: false, needsSetup: false, setupReason: "disabled", lastError: null };
@@ -162,6 +166,8 @@ export const airplayRendererPlugin: RendererPlugin = {
     };
   },
   async discover() {
+    // 未配置 MA：设备发现由 MA 负责，本进程不输出任何设备（播放器页为空）。
+    if (!isMaBackend()) return [];
     return listAirPlayDevices().map((d) => ({
       id: d.id,
       name: d.name,
@@ -178,9 +184,11 @@ export const airplayRendererPlugin: RendererPlugin = {
       },
     }));
   },
-  /** 真实 mDNS 重扫(与 POST /v1/airplay/scan 同源),返回本轮设备数。 */
+  /** 「重新扫描」：MA 模式下只让 MA 重拉一次台账，绝不启动本进程 mDNS。 */
   async scan() {
-    await rescanAirPlayDevices();
+    if (!isMaBackend()) return 0;
+    const { getMaDeviceSync } = await import("../../../services/ma/runtime.js");
+    await getMaDeviceSync()?.syncNow();
     return listAirPlayDevices().length;
   },
 
@@ -189,7 +197,7 @@ export const airplayRendererPlugin: RendererPlugin = {
     return [{
       id: "airplay",
       titleKey: "groups.airplayDevices",
-      noteKey: "groups.airplayNote",
+      noteKey: isMaBackend() ? "groups.airplayNote" : "groups.maNotConfigured",
       emptyKey: "groups.noAirplayDevices",
       icon: "Airplay",
       order: 30,
@@ -199,6 +207,8 @@ export const airplayRendererPlugin: RendererPlugin = {
     }];
   },
   playerPageRows(_moduleId: string, ctx: PlayerPageContext): PlayerPageRow[] {
+    // 未配置 MA：不输出任何行（播放器页保持为空）。
+    if (!isMaBackend()) return [];
     return listAirPlayDevices()
       .filter((d) => ctx.isAdmin || (!d.disabled && canUseRenderer(ctx.userId, false, `airplay:${d.id}`)))
       .map((d) => {
@@ -422,7 +432,9 @@ export const airplayRendererPlugin: RendererPlugin = {
       });
   },
   async playerPageScan() {
-    await rescanAirPlayDevices();
+    if (!isMaBackend()) return 0;
+    const { getMaDeviceSync } = await import("../../../services/ma/runtime.js");
+    await getMaDeviceSync()?.syncNow();
     return listAirPlayDevices().length;
   },
 };

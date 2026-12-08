@@ -4,7 +4,7 @@
 // （启动装配层 index.ts）—— 核心服务不得直接 import 协议实现目录
 // （守卫 B1，见 docs/renderer-plugin-migration-plan.md §4.2b）。
 //
-// 只受 `MF_TRANSPORT_BACKEND=ma` 控制；`MF_MA_CONTROL=off` 时完全不构造。
+// 配置来自插件页（services/ma/configStore.ts）；未配置或 control=off 时完全不构造。
 import { createLogger } from "../../utils/logger.js";
 import { MaApiClient } from "./client.js";
 import { isMaBackend, loadMaConfig } from "./config.js";
@@ -15,23 +15,20 @@ const log = createLogger("MA");
 let client: MaApiClient | null = null;
 let sync: MaDeviceSync | null = null;
 
-/** MA 模式是否启用设备同步（backend=ma 且 control≠off）。 */
-export function isMaDeviceSyncEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
-  return isMaBackend(env) && loadMaConfig(env).control !== "off";
+/** MA 模式是否启用设备同步（已配置且 control≠off）。 */
+export function isMaDeviceSyncEnabled(): boolean {
+  return isMaBackend() && loadMaConfig().control !== "off";
 }
 
 /** 启动 MA 设备同步。`on` 模式下首次连接失败会抛出（MA 是硬依赖）；
  *  `observe` 模式只记日志，由客户端重连 + 60s 周期同步兜底。
  *
  *  `sinks` 由启动装配层提供（AirPlay/DLNA/Sendspin 三张表的写入函数）。 */
-export async function startMaDeviceSync(
-  sinks: MaDeviceSinks,
-  env: NodeJS.ProcessEnv = process.env,
-): Promise<boolean> {
-  if (!isMaDeviceSyncEnabled(env)) return false;
+export async function startMaDeviceSync(sinks: MaDeviceSinks): Promise<boolean> {
+  if (!isMaDeviceSyncEnabled()) return false;
   if (sync) return true;
 
-  const cfg = loadMaConfig(env);
+  const cfg = loadMaConfig();
   const api = new MaApiClient(cfg);
   const deviceSync = new MaDeviceSync(api, cfg, sinks);
 

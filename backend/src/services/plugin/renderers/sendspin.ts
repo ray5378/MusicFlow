@@ -239,6 +239,8 @@ export const sendspinRendererPlugin: RendererPlugin = {
    */
   createPlayer(protocol, deviceId: string) {
     if (protocol !== "sendspin") return null;
+    // 未配置 MA：投屏链路整体不启用（播放器页为空，提示去插件页配置）。
+    if (!isMaBackend()) return null;
     if (isMaBackend()) {
       // MA 模式：Sendspin 设备由 MA 的 provider 直连，本进程不再有客户端连接；
       // 归属校验改用 MA 设备台账。
@@ -273,6 +275,9 @@ export const sendspinRendererPlugin: RendererPlugin = {
   },
   /** 阶段 5.4 / V19:离线/禁用后不在客户端名单 → offline(只读视图,不探测)。 */
   getDeviceHealth(deviceId: string) {
+    if (!isMaBackend()) {
+      return { available: false, needsSetup: false, setupReason: "ma-not-configured", lastError: null };
+    }
     if (isMaBackend()) {
       const d = listMaDevices("sendspin").find((x) => x.deviceId === deviceId);
       return {
@@ -291,6 +296,8 @@ export const sendspinRendererPlugin: RendererPlugin = {
     };
   },
   async discover() {
+    // 未配置 MA：设备发现由 MA 负责，本进程不输出任何设备（播放器页为空）。
+    if (!isMaBackend()) return [];
     if (isMaBackend()) {
       return listMaDevices("sendspin").map((d) => ({
         id: d.deviceId,
@@ -308,7 +315,7 @@ export const sendspinRendererPlugin: RendererPlugin = {
     return [{
       id: "sendspin",
       titleKey: "groups.sendspinDevices",
-      noteKey: "groups.sendspinPageNote",
+      noteKey: isMaBackend() ? "groups.sendspinPageNote" : "groups.maNotConfigured",
       emptyKey: "groups.noSendspinDevices",
       icon: "Speaker",
       order: 40,
@@ -357,6 +364,21 @@ export const sendspinRendererPlugin: RendererPlugin = {
     }];
   },
   async playerPageRows(_moduleId: string, ctx: PlayerPageContext): Promise<PlayerPageRow[]> {
+    // 未配置 MA：不输出任何行（播放器页保持为空）。
+    if (!isMaBackend()) return [];
+    // MA 模式：本进程不再运行 sendspin server（front 为空），设备行改读 MA 台账。
+    if (isMaBackend()) {
+      return listMaDevices("sendspin").map((d) => ({
+        key: `sendspin:${d.deviceId}`,
+        title: d.name || d.deviceId,
+        icon: "Speaker",
+        available: d.available,
+        tags: d.available
+          ? [{ textKey: "groups.online", type: "success" as const }]
+          : [{ textKey: "groups.offline", type: "warning" as const }],
+        actions: [],
+      }));
+    }
     const { getSendspinFront } = await import("../../../services/sendspin/index.js");
     const srv = getSendspinFront();
     if (!srv) return [];
@@ -624,8 +646,7 @@ export const sendspinRendererPlugin: RendererPlugin = {
     return rows;
   },
   async playerPageScan() {
-    const { getSendspinFront } = await import("../../../services/sendspin/index.js");
-    const srv = getSendspinFront();
-    return srv ? (srv as any).clients.size : 0;
+    if (!isMaBackend()) return 0;
+    return listMaDevices("sendspin").length;
   },
 };

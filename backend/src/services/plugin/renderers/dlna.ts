@@ -19,7 +19,6 @@ import {
   deviceDisplayName,
   createDlnaProtocolPlayer,
   createCastSession,
-  refreshDevices,
 } from "../../../services/dlna/control.js";
 import { markStaleDevices } from "../../../services/dlna/discovery.js";
 import { isMaBackend } from "../../../services/ma/config.js";
@@ -119,6 +118,8 @@ export const dlnaRendererPlugin: RendererPlugin = {
    */
   createPlayer(protocol, deviceId: string) {
     if (protocol !== "dlna") return null;
+    // 未配置 MA：投屏链路整体不启用（播放器页为空，提示去插件页配置）。
+    if (!isMaBackend()) return null;
     if (!getCachedDevices().some((d) => d.id === deviceId)) return null;
     // MA 模式：DLNA 出流仍由本进程的 `/rest/dlna/stream/:token` 提供，
     // 设备控制/DIDL 由 MA 完成；把 MIME 透传给 shim。
@@ -132,6 +133,9 @@ export const dlnaRendererPlugin: RendererPlugin = {
   },
   /** 阶段 5.4 / V19:设备健康(只读发现缓存,不触发网络探测)。 */
   getDeviceHealth(deviceId: string) {
+    if (!isMaBackend()) {
+      return { available: false, needsSetup: false, setupReason: "ma-not-configured", lastError: null };
+    }
     const d = getCachedDevices().find((x) => x.id === deviceId);
     if (!d) return { available: false, needsSetup: false, setupReason: "not-found", lastError: null };
     if (d.disabled) return { available: false, needsSetup: false, setupReason: "disabled", lastError: null };
@@ -143,6 +147,8 @@ export const dlnaRendererPlugin: RendererPlugin = {
     };
   },
   async discover() {
+    // 未配置 MA：设备发现由 MA 负责，本进程不输出任何设备（播放器页为空）。
+    if (!isMaBackend()) return [];
     return markStaleDevices(getCachedDevices()).map((d) => ({
       id: d.id,
       name: deviceDisplayName(d),
@@ -156,9 +162,12 @@ export const dlnaRendererPlugin: RendererPlugin = {
       },
     }));
   },
-  /** 真实 SSDP 重扫(与 POST /v1/dlna/scan 同源),返回本轮设备数。 */
+  /** 「重新扫描」：MA 模式下只让 MA 重拉一次台账，绝不启动本进程 SSDP。 */
   async scan() {
-    return (await refreshDevices()).length;
+    if (!isMaBackend()) return 0;
+    const { getMaDeviceSync } = await import("../../../services/ma/runtime.js");
+    await getMaDeviceSync()?.syncNow();
+    return getCachedDevices().length;
   },
 
   // ---- 播放器页模块(B3):协议数据在本插件归一化,壳只认 DTO ----
@@ -166,6 +175,7 @@ export const dlnaRendererPlugin: RendererPlugin = {
     return [{
       id: "dlna",
       titleKey: "groups.dlnaDevices",
+      noteKey: isMaBackend() ? undefined : "groups.maNotConfigured",
       emptyKey: "groups.noDlnaDevices",
       icon: "Monitor",
       order: 20,
@@ -176,6 +186,8 @@ export const dlnaRendererPlugin: RendererPlugin = {
     }];
   },
   playerPageRows(_moduleId: string, ctx: PlayerPageContext): PlayerPageRow[] {
+    // 未配置 MA：不输出任何行（播放器页保持为空）。
+    if (!isMaBackend()) return [];
     return getCachedDevices()
       .filter((d) => ctx.isAdmin || (!d.disabled && canUseRenderer(ctx.userId, false, `dlna:${d.id}`)))
       .map((d) => {
@@ -240,6 +252,9 @@ export const dlnaRendererPlugin: RendererPlugin = {
       });
   },
   async playerPageScan() {
-    return (await refreshDevices()).length;
+    if (!isMaBackend()) return 0;
+    const { getMaDeviceSync } = await import("../../../services/ma/runtime.js");
+    await getMaDeviceSync()?.syncNow();
+    return getCachedDevices().length;
   },
 };

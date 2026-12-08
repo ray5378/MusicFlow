@@ -58,7 +58,7 @@ function errorText(err: unknown): string {
 function assertControl(): MaApiClient {
   const cfg = loadMaConfig();
   if (cfg.control !== "on") {
-    throw new Error("MF_MA_CONTROL=observe，拒绝控制 MA 设备");
+    throw new Error("MA 当前为只读模式（observe），拒绝控制设备；请在插件页把控制模式改为「启用」");
   }
   const client = getMaClient();
   if (!client) throw new Error("MA 未连接，无法控制设备");
@@ -68,7 +68,7 @@ function assertControl(): MaApiClient {
 /** 旧栈设备 id → MA universal player id（先查同步快照，再回退拉一次 players/all）。 */
 async function resolvePlayerId(kind: MaDeviceKind, deviceId: string): Promise<string> {
   const client = getMaClient();
-  if (!client) throw new Error("MA 未连接（MF_TRANSPORT_BACKEND=ma 且 MA 不可用）");
+  if (!client) throw new Error("MA 未连接（请在插件页配置 MA 地址与 Token）");
 
   const snapshot = getMaDeviceSync()?.currentDevices;
   const hit = snapshot?.find((d) => d.kind === kind && d.deviceId === deviceId);
