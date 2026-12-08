@@ -293,12 +293,28 @@ MA 镜像统一使用 `ghcr.io/ray5378/mf-ma:latest`（官方 MA + `ma_host.py` 
    - **缺口**：源端收尾 `stopTransferSource()`（`peers.ts:1056`）对 cast 源端走 `resetPeerPlayback()` → `stopPlayback()` + `transport("stop")`（MA 模式下即 `players/cmd/stop`）+ MF 侧 `clear()`。这只停了传输/播放态并清掉 **MF 自己**的队列快照，**没有清 MA 侧 `player_queues` 的曲目**，也没处理 MA 群组/播放器实例的残留播放态。流转到 cast 目标时有起播互斥/组接管兜底，流转到 **local 客户端**没有东西接管 MA 源端 ⇒ 必须显式、立刻清理，否则 MA 侧队列可能 auto-advance 抢播、MA 页面仍显示在播，破坏「流转是搬走不是复制」的语义。
    - **实现要点**：在 `transfer-from` 确认目标端已起播后的源端收尾阶段，对 `isMaBackend()` 的 cast 源端追加：① 确认 MA `players/cmd/stop` 真停（现有下发保留）；② 清空 MA 对应 `player_queues`（先确认 MA 2.10 是否提供 `player_queues/clear|empty` 类命令；没有则用 stop + 空 `play_media` 或移除临时播放器）；③ 若源端是 MA `sync_group` 群组，区分「用户配置的组」与「流转产生的临时组」——只清播放与队列，**不删用户组**（组是配置，不是播放态）；④ 清理失败不阻断流转（目标端已起播），记 warn 日志带 `tid` 便于追。
    - **验收口径**：流转前 MA `players/get` 为 `PLAYING` 且 `player_queues/get` 有 N 首；流转到客户端后 **立刻**（<1s）MA 侧 `state=IDLE`、队列为空、设备无残留声音；连续 10 次流转无 MA 侧 auto-advance 抢播；MF `/v1/peers/:id/status` 源端也回空态。
+9. **冷启动播放不正常（2026-12-08 真机，待复核）**：
+   - **现象**：240 上新装/重启 MA 后，从播放器页对设备/群组发起播放，起播异常（无声/延迟/失败）。
+   - **已排除**：MA 容器内设备发现正常（AirPlay/DLNA/Sendspin/universal player 全部注册），MF↔MA WebSocket 连接正常（`renderer-resolve binding=100 code=OK`）。
+   - **关联**：与下面第 10 条同源——旧 `ma.group.<groupId>` 映射指向 MA 里已不存在的 `sync_group`（MA 容器重建/数据丢失后 dynamic group 消失、universal id 全部重生成），`ensureMaGroupPlayer` 无条件信任旧 id 直接 `set_members`，MA 每秒拒绝（`Player syncgroup_xxx is not available`）⇒ 组播永远起不来，表现为"冷启动播不了"。
+   - **2026-12-08 已修（dev-ma-renderer `9bf60d2d`，已热补丁到 240 验证）**：① `ensureMaGroupPlayer` 先 `players/get` 校验 saved.playerId 真实存在，失效则丢映射重建；② `MaApiClient.onConnect` + lifecycle 注册，每次连接/重连自动刷设备台账并 `resyncMaGroups`。修复后 240 组 `syncgroup_ybwwk6ib/全屋` 重建成功、`available=true`、旧报错归零。
+   - **仍需复核**：非群组（单机 AirPlay/DLNA/Sendspin）冷启动是否也正常；若单机仍异常，另查 `player_queues/play_media` 的 `builtin://track/` 包装与首帧 TTFB。
+10. **从客户端流转到 MA 播放器不能自动播放/续播（2026-12-08 真机，待排期）**：
+   - **现象**：从本机客户端「流转」到 MA 设备/群组，目标端不能自动开播；预期应 seek 到客户端当前进度并续播。
+   - **可能根因（与第 9 条同源，优先排查）**：目标端 `ensureMaGroupPlayer` 命中失效映射 → 组播失败；或 `playMedia` 的 `startMs>0` 落位 `players/cmd/seek` 在 `player_queues/play_media` 真正起播前就下发（MA 队列未就绪 → seek 被丢弃/夹回 0）。
+   - **排查要点**：① 确认流转目标若是 `sync_group`，组已真实存在（`players/get` 可取）；② 校验 `playMedia` 里 play_media → seek 的时序（是否需等 `player_queues/get` state 就绪后再 seek，或改用带 `seek_position` 的 play_media 参数）；③ flow 到单机 vs 群组分别验证；④ 对齐文档 §2.3 的「起播即落位」口径。
+   - **验收口径**：客户端在 t=60s 流转到 MA 设备，MA 侧 1s 内 `state=PLAYING` 且 `player_queues/get.elapsed_time ≈ 60s`（±1s），设备出声从 60s 续播，不从头开始。
+11. **MF-MA 自有配置必须落 `/data` 持久化（规则，2026-12-08 用户定调）**：
+   - **背景**：`mass` 容器的持久卷是 `/vol1/1000/SSD/docker/mass/data:/data/`，只有 `/data` 里的东西能在容器重建后存活；MA 官方配置（`/data/settings.json`）已在此。
+   - **规则**：mf-ma shim 任何**非 MA 官方**的自有配置/状态（如 shim 参数、版本页可选覆盖项、MF 自建的组映射缓存落地等），一律写到 `/data/` 下（建议 `/data/mf-shim/`），**绝不**写镜像内路径（`/app`、`/ma_host.py` 同级）或纯 env——否则容器重建即丢。
+   - **当前状态**：shim 参数目前只读 env（`MF_AIRPLAY_COLD_LEAD_MS` / `MF_SHIM_LOG_LEVEL` / `MF_MA_API_MIN/MAX`），无自有持久化文件；新增配置时按此规则落 `/data`。
+   - **验收口径**：容器 `docker rm` 后用同一卷 `run`，自建配置项仍在。
 
 ### 7.3 MA / MF 渲染器播放数据采样方法（本次实际使用）
 
 **部署与位置**
 
-- 容器都在 240：MF 容器 `musicflow`（compose 项目 `musicflow`），MA 容器 `mf-ma`（`docker run`、host 网络）。
+- 容器都在 240：MF 容器 `musicflow`（compose 项目 `musicflow`），MA 容器 `mass`（compose、host 网络，镜像 `ghcr.io/ray5378/mf-ma:latest`，持久卷 `.../mass/data:/data/`）。
 - 230 只负责构建与导出镜像：`docker build` → `docker save | gzip | ssh 240 docker load`。
 
 **MF 侧（HTTP API + 日志）**
