@@ -921,6 +921,18 @@ function createMaGroupPlayer(groupId: string): ProtocolPlayer {
       if (leader.kind === "airplay") {
         return createAirPlaySession(item.songId, leader.deviceId, baseUrl).streamUrl;
       }
+      // [2026-12-08 切歌空档根因] 预取字节已在内存时直接复用，绝不再回源整曲重下。
+      // 证据：240 双容器采样，ef20b767 曲末预热 ms=5（prefetchHit 首次即命中），
+      // 但旧 mint 走 fetchRowBytes 对 WebDAV 行 fetch 整曲 → cast 起点到 MA 收到命令 2822ms。
+      // 出流侧（rest/index.ts::resolveTranscodeInput）早已查 prefetchHit，
+      // 唯独 MA 适配层 mint 漏网 —— 同一 songId 内存里两份字节，cast 用了新下的那份。
+      // miss 才回退原路径；回环 URL 无需 passthrough 参数（MA shim 标记由 playMedia/decorateUri 补）。
+      // ⚠️ 用 prefetchToken + 传入的 baseUrl 自行拼 URL，绝不用 prefetchHit()：
+      // prefetchHit 返回的是 loopbackBase()=http://127.0.0.1:<port>，那是给**本容器** ffmpeg
+      // 用的；MA 是独立容器，127.0.0.1 指向它自己 ⇒ 拉不到 membuf。baseUrl 是 MF 对外地址。
+      const { prefetchToken } = await import("../source/prefetchCache.js");
+      const prefetchedToken = prefetchToken(item.songId);
+      if (prefetchedToken) return `${baseUrl.replace(/\/+$/, "")}/rest/membuf/${prefetchedToken}`;
       const [{ resolvePlayableRow, fetchRowBytes }, { registerMemStream }] = await Promise.all([
         import("../source/resolveAudio.js"),
         import("../source/bufferedFetch.js"),

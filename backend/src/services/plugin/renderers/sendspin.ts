@@ -100,6 +100,13 @@ export const sendspinRendererPlugin: RendererPlugin = {
       // 与插件层初始化形成循环（TDZ: Cannot access 'registered' before initialization，
       // 子进程 ensureChildPluginLayer 会直接失败）。
       mint: async (item, baseUrl) => {
+        // [2026-12-08 切歌空档根因] 与组播放同款修复：命中预取字节即返回，miss 才回源。
+        // 证据与取舍见 group/protocolPlayer.ts 同日注释 + 文档 §7.1-B。
+        // ⚠️ 用 prefetchToken + baseUrl 拼对外地址；prefetchHit 的 127.0.0.1 回环
+        // 只供本容器 ffmpeg，MA 跨容器访问不到（详见 group/protocolPlayer.ts 同款注释）。
+        const { prefetchToken } = await import("../../../services/source/prefetchCache.js");
+        const prefetchedToken = prefetchToken(item.songId);
+        if (prefetchedToken) return `${baseUrl.replace(/\/+$/, "")}/rest/membuf/${prefetchedToken}`;
         const [{ resolvePlayableRow, fetchRowBytes }, { registerMemStream }] = await Promise.all([
           import("../../../services/source/resolveAudio.js"),
           import("../../../services/source/bufferedFetch.js"),
