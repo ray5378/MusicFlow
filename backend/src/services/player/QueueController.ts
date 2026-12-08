@@ -1136,18 +1136,29 @@ export class QueueController extends EventEmitter {
       // 原位续播当前曲(同曲同位置),既不切歌,也不让在线成员掉队。
       // 每首最多 3 次,真停时仍按原逻辑放行,避免重投死循环。
       if (isMaBackend() && playerId.startsWith("group:")) {
-        const retried = (this.groupIdleRetry.get(id) ?? 0) + 1;
-        this.groupIdleRetry.set(id, retried);
+        const item = q.currentIndex >= 0 ? q.items[q.currentIndex] : undefined;
+        const dur = Number(item?.duration ?? 0);
         const pos = this.lastPos.get(id) ?? 0;
-        if (retried <= 3) {
-          this.ctrls.get(id)?.resetTracker(playerId);
+        // 已到曲末（距结束 ≤5s）：这是正常播完，不是成员状态噪声。继续「原位续播」
+        // 会把同一首在末尾反复重投（实测 3 次、每次重开流），用户听到的换歌等待
+        // 从 ~2s 放大到 15s+。这里直接放行给下面的正常切歌逻辑。
+        if (dur > 0 && pos >= dur - 5) {
           log.warn(
-            `[QueueController][idle_early] ${playerId}: MA 组成员状态噪声 → 原位续播当前曲@${Math.round(pos)}s(第${retried}次)`,
+            `[QueueController][idle_early] ${playerId}: 曲末 IDLE(pos=${Math.round(pos)}/${Math.round(dur)}) → 按播完切歌`,
           );
-          await this.recoverInPlace(id, pos);
-          return;
+        } else {
+          const retried = (this.groupIdleRetry.get(id) ?? 0) + 1;
+          this.groupIdleRetry.set(id, retried);
+          if (retried <= 3) {
+            this.ctrls.get(id)?.resetTracker(playerId);
+            log.warn(
+              `[QueueController][idle_early] ${playerId}: MA 组成员状态噪声 → 原位续播当前曲@${Math.round(pos)}s(第${retried}次)`,
+            );
+            await this.recoverInPlace(id, pos);
+            return;
+          }
+          log.warn(`[QueueController][idle_early] ${playerId}: 原位续播已试 3 次仍停 → 按原逻辑处理`);
         }
-        log.warn(`[QueueController][idle_early] ${playerId}: 原位续播已试 3 次仍停 → 按原逻辑处理`);
       }
       log.warn(`[QueueController][idle_early] ${playerId}: 复查确认已停,放行切歌`);
     }
