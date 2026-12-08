@@ -2,6 +2,22 @@
 
 本文件记录各版本的主要变更。版本号遵循语义化版本，仅在打 `vX.Y.Z` tag 时由 CI 构建并发布（产物：Docker 镜像）。
 
+## [5.0.0] - 2026-12-09
+
+### Feature MA 成为唯一渲染后端（MF 退居出流层）
+
+- 渲染器全面迁移到 MA：DLNA / AirPlay / Sendspin / 群组播放器统一由 MA 侧发现、连接、推流与控制；本进程只保留无状态签名出流（`/rest/membuf/*`、`/rest/dlna/stream/*`），同一首歌的 URL 跨进程/跨重启恒定，修复 MF 重启后 MA 每 10s 重试恒 403 的历史事故。
+- 播报改由 MA 执行，MF 删除自研播报实现；阶段二服务层清理（渲染器原生分支下线）。
+- MA 配置迁入内置 `ma-renderer` 插件页：地址 / Token / 控制模式 / 设备白名单 / Sendspin 端口，保存即热重连；连接失败自动回滚旧配置。
+- MA 冷启动就绪退避 1s→2s→4s→8s→16s 封顶 30s，首连失败不再让 runtime 永久不启动。
+- 唤醒通道 `musicflow/wake`：音流触发时通知 MA 开窗找回掉电设备（sendspin 重拨 / DLNA SSDP / AirPlay mDNS），上线或超时后回归原链路；组长换主行为探针（只记日志，不改行为）。
+- 群组新增成员对齐、成员状态变化不停播、流转到本机的 MA 队列清理；组表重连后按 MF 配置重建注入 MA。
+
+### Fix MA 迁移上线前的 CI 守卫补齐
+
+- 守卫按 MA-only 架构适配：`check-core` 的 MA id 常量改从配置层取；`check-dlna-realtime` / `check-audio-output-format` 对 MA 已接管的原生发现与输出配置豁免（保留其他路径的强约束）；`check-renderer-plugin-boundary` 登记「内置渲染器一律默认启用」的用户裁决豁免（按文件 + 行内容精确限定，反向测试确认未拆防线）。
+- 6 个测试模块共 11 个用例适配 MA 架构（播放器工厂 / 设备投影 / 播放器页回显 / 群组对齐 / peers status 能力位 / 冷启动退避）；全量 vitest 777/777 通过，tsc 0。
+
 ## [4.19.0] - 2026-12-08
 
 ### feat MA 配置迁移到 Web 插件页（内置 ma-renderer）
