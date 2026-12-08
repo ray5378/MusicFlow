@@ -120,6 +120,23 @@ MA 镜像统一使用 `ghcr.io/ray5378/mf-ma:latest`（官方 MA + `ma_host.py` 
 
 ## 5. 回填记录（倒序）
 
+- **T8** 2026-12-08：`[ai]` 组成员状态变化不再打断组播放（设备切 AUX 触发整组被清）。
+  - 症状：HiVi/MUZO 切到 AUX 输入后立刻（<1s）整组停止并切下一首；三台设备的活动协议被 MA 清掉，约 8s 后 MF 重新起播。
+  - 取证路径：① MA 日志出现 `cmd_pause for player MUZO (unauthenticated)` → `Player MUZO is synced or grouped ... redirected the command to 全屋` → `Clearing active output protocol`（三台全部）；② MF 增加 MA 播放命令诊断日志后确认 MF **没有**向 MUZO 发过命令（只有发给组的 stop/seek，均带 `by user mfadmin`）；③ 抓包确认命令不是 MF 发出的（WS 客户端帧掩码不可读，但按时间顺序与 MA 日志一致）。
+  - 根因：设备切输入/断流时，设备侧 AirPlay 会向 MA 发一条**未认证的 pause/stop**；MA 认为「该播放器在组内」，把它重定向成「停整组」，于是清掉全部成员的 active output protocol。属设备状态噪声，不是用户意图。
+  - 修复 A（mf-ma shim，[ma_host.py](https://github.com/ray5378/mf-ma/blob/main/ma_host.py) `_patch_group_device_commands`）：拦截「未认证 + 目标在组内（含协议子播放器）」的 `cmd_pause` / `cmd_stop`，记录 `MF: ignore device-originated ...` 后丢弃；用户/前端/MF 的已认证命令不受影响。commit `6a07e47`（`ray5378/mf-ma@main`）。
+  - 修复 B（MusicFlow 侧韧性，commit `b0424e6d` → `dev-ma-renderer`）：
+    - `ma/groups.ts`：对账按 MA 真实成员（`players/get.group_members`）做差集；映射新增 `pairs`（MF 成员 id ↔ MA 播放器 id），**成员进出只认用户操作**，离线/隐身不自动删；设备快照变化 1.5s 去抖后触发一次组对账（回来自动重新入组）。
+    - `ma/player.ts`：组播放器不再因单个成员 `unavailable` 降级为 `STOPPED`，统一报瞬态 `BUFFERING`。
+    - `group/watchdog.ts`：`ma` 模式完全被动（不探活/不挂起/不恢复），成员上下线不触发整组动作。
+    - `group/protocolPlayer.ts`：换曲选 leader 时优先在线成员，无在线成员时回退组内第一个可识别成员。
+    - `player/QueueController.ts`：MA 组 `idle_early` 与「末段 advance（pos < duration-5）」都原位续播当前曲，不再提前切歌（兜底，正常情况不再触发）。
+    - `ma/client.ts`：播放类命令增加 debug 级诊断日志（命令/参数/调用栈）。
+  - 真机证据（240，MF `ma-t33` + mf-ma `mf-fix1`）：
+    - 切 AUX 瞬间（00:20:35 / 00:20:57）只有 `MF: ignore device-originated pause for grouped player MUZO (group keeps playing)`；**无** `redirected`、**无** `Clearing active output protocol`。
+    - MF 侧无 `idle_early`/原位续播/seek；组状态持续 `PLAYING`、位置连续推进，其它成员不受影响；后续换歌均为正常曲末 `auto-advance`。
+  - 说明：修复按「成员状态一律无视、只有用户操作能改组成员」定稿；若 MA 因其它原因仍把组停掉，MF 的原位续播只作为最后兜底，不作为常规路径。
+
 - **T7** 2026-12-08：`[ai]` 真机验收修复——Sendspin 成员不出声 / 群组页成员恒离线（`ma-t24`，240 现场）。
   - 症状：混合组与单台 Sendspin 均「MF/MA 状态 PLAYING、位置推进，但 esp32 的 `Speaker Media Player` 恒 `state=1(IDLE)`」；群组页 Sendspin 成员恒离线且只显示裸 clientId。
   - 根因 A（`ma/groups.ts::ensureMaGroupPlayer`）：成员差集基准错误。旧代码 `add = desired - mapping.members`（本地快照），而 MA 的 `sync_group(dynamic=true)` 会在成员单机直放/断流时把它移出组；快照仍保留该成员 ⇒ 永远算不出 add ⇒ 组永久缺成员。实测 MA 组 `group_members` 只剩 `upb7bec4a9`(HiVi)，`upcaf1dd9e`(MUZO)/`up58f6d7f4`(esp32-player2) 已丢，组播放时 MA 只给 HiVi 开流。
