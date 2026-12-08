@@ -359,3 +359,316 @@ MA 镜像统一使用 `ghcr.io/ray5378/mf-ma:latest`（官方 MA + `ma_host.py` 
 - 240：`force-recreate` → 快照（配置 / noteKey / 各模块行数）→ 清空配置看空页与提示 → 重新保存看热重连与 Token 回显。
 - 230：打源码 tar（仅 `backend/src`、`frontend`、构建文件）→ `docker build` → `docker save | ssh docker load`。
 - 预期结果：未配置 `{dlna:0,airplay:0,sendspin:0}` + `groups.maNotConfigured`；保存后 10s 内出现 `MA 设备同步已启动` / `MA 运行时已启动`，行数恢复且无需重启容器。
+
+---
+
+## 8. MA 原生 API 清单与「用原生能力重做」路线（2026-12-08）
+
+> 本节回答两个问题：**MA 到底对外提供了什么**、**我们目前用了多少、剩下该怎么用**。
+> 数据来源：240 上 MA 2.10.15 运行时反射 `Mass._register_api_commands` 的实际注册表（`api_cmd` 属性扫描），非文档抄录。
+
+### 8.1 现状：133 个命令，我们只用 16 个（另有 1 个死调用）
+
+MA 2.10.15 注册 **133 个 WebSocket API 命令**（WebSocket `/ws`，`{command, message_id, args}`，按 `required_scope` 鉴权）。
+MusicFlow 当前有效使用 **16 个**（全部在 `backend/src/services/ma/`；另有 1 个 `players/play_media` 回退在 2.10.15 已不存在，见 8.3-4）：
+
+| 命令 | 用途 | 位置 |
+|---|---|---|
+| `players/all` · `players/get` | 设备台账同步 | `devices.ts` |
+| `players/cmd/play` · `pause` · `stop` · `seek` · `volume_set` · `group_volume` | 播放控制 | `player.ts` |
+| `players/cmd/set_members` | 组成员调整 | `groups.ts` |
+| `players/create_group_player` · `remove_group_player` · `remove` | 组生命周期 | `groups.ts` |
+| `player_queues/play_media` | 起播（主路径） | `player.ts` |
+| `player_queues/get` · `clear` | 队列读取 / 清空 | `player.ts` · `peers.ts` |
+| `config/players/save` | 组改名 | `groups.ts` |
+
+**缺口 = 117 个命令**。下面按域列全，并标注哪些值得用。
+
+### 8.2 完整命令清单（133）
+
+标注：`✅` 已用 · `⭐` 建议复用（替代我们手写的实现） · `○` 暂不需要 · `✖` 明确不用（附原因）
+
+> 标注：`✅` 已用 · `⭐` 建议复用 · `○` 暂不需要 · `✖` 明确不用（附原因）。命令名与 scope 取自 MA 2.10.15 运行时注册表（去重后 133 条）。
+
+**players/*（41 个）**
+
+| 命令 | scope | 标注 |
+|---|---|---|
+| `players/add_currently_playing_to_favorites` | library.write | ○  |
+| `players/all` | players.read | ✅ 设备台账同步 |
+| `players/cmd/group` | players.control | ○  |
+| `players/cmd/group_many` | players.control | ○  |
+| `players/cmd/group_volume` | players.control | ✅ 组音量 |
+| `players/cmd/group_volume_down` | players.control | ○  |
+| `players/cmd/group_volume_mute` | players.control | ○  |
+| `players/cmd/group_volume_up` | players.control | ○  |
+| `players/cmd/next` | players.control | ○  |
+| `players/cmd/pause` | players.control | ✅ 播放控制 |
+| `players/cmd/play` | players.control | ✅ 播放控制 |
+| **`players/cmd/play_announcement`** | players.control | ⭐ P1 TTS 播报/通知音：打断→播报→自动交还，含 pre-announce、音量、引擎、语言 |
+| `players/cmd/play_pause` | players.control | ○  |
+| `players/cmd/power` | players.control | ○  |
+| `players/cmd/previous` | players.control | ○  |
+| `players/cmd/repeat` | players.control | ○  |
+| `players/cmd/resume` | players.control | ○  |
+| `players/cmd/seek` | players.control | ✅ 播放控制 |
+| `players/cmd/select_sound_mode` | players.control | ○  |
+| `players/cmd/select_source` | players.control | ○ 切换 MA 队列 vs 外接 AudioSource；不走 VBAN 就用不到 |
+| `players/cmd/set_members` | players.control | ✅ 组成员调整 |
+| `players/cmd/set_option` | players.control | ○  |
+| `players/cmd/shuffle` | players.control | ○  |
+| `players/cmd/stop` | players.control | ✅ 播放控制 |
+| `players/cmd/ungroup` | players.control | ○  |
+| `players/cmd/ungroup_many` | players.control | ○  |
+| `players/cmd/volume_down` | players.control | ○  |
+| `players/cmd/volume_mute` | players.control | ○  |
+| `players/cmd/volume_set` | players.control | ✅ 播放控制 |
+| `players/cmd/volume_up` | players.control | ○  |
+| `players/create_group_player` | config.players.write | ✅ 组生命周期 |
+| `players/get` | players.read | ✅ 设备台账同步 |
+| `players/get_by_name` | players.read | ○  |
+| `players/player_control` | players.read | ○  |
+| `players/player_controls` | players.read | ○  |
+| `players/remove` | config.players.write | ✅ 组生命周期 |
+| `players/remove_group_player` | config.players.write | ✅ 组生命周期 |
+| `players/sleep_timer/clear` | players.control | ○  |
+| `players/sleep_timer/get` | players.read | ○  |
+| `players/sleep_timer/set` | players.control | ○  |
+| `players/tts_engines` | players.control | ○  |
+
+**player_queues/*（28 个）**
+
+| 命令 | scope | 标注 |
+|---|---|---|
+| `player_queues/all` | queues.read | ○  |
+| `player_queues/autoplay` | queues.control | ○ 自动续播（MA 侧） |
+| `player_queues/clear` | queues.control | ✅ 队列清空 |
+| **`player_queues/crossfade`** | queues.control | ⭐ P3 交叉淡入淡出，需实测与时间线关系 |
+| `player_queues/delete_item` | queues.control | ○  |
+| `player_queues/dont_stop_the_music` | queues.control | ○ autoplay 的旧别名 |
+| `player_queues/get` | queues.read | ✅ 队列读取 |
+| `player_queues/get_active_queue` | queues.read | ○  |
+| `player_queues/items` | queues.read | ○  |
+| `player_queues/move_item` | queues.control | ○  |
+| `player_queues/move_item_end` | queues.control | ○  |
+| `player_queues/next` | queues.control | ○  |
+| **`player_queues/overlay`** | queues.control | ⭐ P2 音效叠加混音（雨声/白噪），需 sound_effects 条目 |
+| `player_queues/pause` | queues.control | ○  |
+| `player_queues/play` | queues.control | ○  |
+| `player_queues/play_index` | queues.control | ○  |
+| `player_queues/play_media` | queues.control | ✅ 起播主路径 |
+| `player_queues/play_pause` | queues.control | ○  |
+| `player_queues/previous` | queues.control | ○  |
+| `player_queues/repeat` | queues.control | ○  |
+| `player_queues/resume` | queues.control | ○  |
+| `player_queues/save_as_playlist` | library.write | ○  |
+| `player_queues/seek` | queues.control | ○  |
+| `player_queues/set_playback_speed` | queues.control | ✖ 仅 audiobook/podcast 生效，音乐倍速用不了 |
+| `player_queues/shuffle` | queues.control | ○  |
+| `player_queues/skip` | queues.control | ○  |
+| `player_queues/stop` | queues.control | ○  |
+| **`player_queues/transfer`** | queues.control | ⭐⭐ P0 官方队列转移，可替代手写 transfer-from（但只接受 MA 内 queue_id，覆盖不到 local） |
+
+**music/*（23 个）**
+
+| 命令 | scope | 标注 |
+|---|---|---|
+| `music/add_provider_mapping` | library.manage | ○  |
+| `music/browse` | library.read | ○  |
+| `music/favorites/add_item` | library.write | ○  |
+| `music/favorites/remove_item` | library.write | ○  |
+| `music/get_library_item` | library.read | ○  |
+| `music/in_progress_items` | library.read | ○  |
+| `music/item` | library.read | ○  |
+| `music/item_by_name` | library.read | ○  |
+| `music/item_by_uri` | library.read | ○  |
+| `music/library/add_item` | library.write | ○  |
+| `music/library/remove_item` | library.write | ○  |
+| `music/mark_played` | library.write | ○  |
+| `music/mark_unplayed` | library.write | ○  |
+| `music/match_providers` | library.manage | ○  |
+| `music/recently_added_tracks` | library.read | ○  |
+| `music/recently_played_items` | library.read | ○  |
+| `music/refresh_item` | library.manage | ○  |
+| `music/remove_provider_mapping` | library.manage | ○  |
+| `music/search` | library.read | ○  |
+| `music/sound_effects` | library.read | ○ overlay 的素材来源，若做 overlay 才需要 |
+| `music/sync` | library.manage | ○  |
+| `music/track_by_name` | library.read | ○  |
+| `music/verify_item_uri` | library.read | ○  |
+
+**config/*（41 个）**
+
+| 命令 | scope | 标注 |
+|---|---|---|
+| `config/core` | config.core.read | ○  |
+| `config/core/get` | config.core.read | ○  |
+| `config/core/get_entries` | config.core.read | ○  |
+| `config/core/get_value` | config.core.read | ○  |
+| `config/core/invoke_action` | config.core.write | ○  |
+| `config/core/save` | config.core.write | ○  |
+| `config/dsp_irs/list` | config.players.read | ○  |
+| `config/dsp_irs/remove` | config.players.write | ○  |
+| `config/dsp_irs/upload` | config.players.write | ○  |
+| `config/dsp_presets/get` | config.players.read | ○  |
+| `config/dsp_presets/remove` | config.players.write | ○  |
+| `config/dsp_presets/save` | config.players.write | ○  |
+| `config/flows/abort` | - | ○  |
+| `config/flows/get` | - | ○  |
+| `config/flows/submit` | - | ○  |
+| `config/player_queues` | config.players.read | ○  |
+| `config/player_queues/get` | config.players.read | ○  |
+| `config/player_queues/get_entries` | config.players.read | ○  |
+| `config/player_queues/get_value` | config.players.read | ○  |
+| `config/player_queues/save` | config.players.write | ○  |
+| `config/players` | config.players.read | ○  |
+| `config/players/dsp/apply_preset` | config.players.write | ○  |
+| `config/players/dsp/get` | config.players.read | ○  |
+| `config/players/dsp/save` | config.players.write | ○  |
+| `config/players/get` | config.players.read | ○  |
+| `config/players/get_entries` | config.players.read | ○  |
+| `config/players/get_value` | config.players.read | ○  |
+| `config/players/invoke_action` | config.players.write | ○  |
+| `config/players/remove` | config.players.write | ○  |
+| `config/players/save` | config.players.write | ✅ 组改名 |
+| `config/players/setup` | config.players.write | ○  |
+| `config/providers` | config.providers.read | ○  |
+| `config/providers/get` | config.providers.read | ○  |
+| `config/providers/get_entries` | config.providers.read | ○  |
+| `config/providers/get_value` | config.providers.read | ○  |
+| `config/providers/invoke_action` | config.providers.write | ○  |
+| `config/providers/reconfigure` | config.providers.write | ○  |
+| `config/providers/reload` | config.providers.write | ○  |
+| `config/providers/remove` | config.providers.write | ○  |
+| `config/providers/save` | config.providers.write | ○  |
+| `config/providers/setup` | config.providers.write | ○  |
+
+### 8.3 结论：五项候选逐个定性（全部有代码/实测证据）
+
+> 判定口径：**只有当 MA 原生能力能「完整代替」MF 现有功能时才算可迁移**；只要有一处不如现状，就保持 MF 自研。
+> 本节所有结论都附证据来源（源码行 / 运行时探测 / MF 代码位置），没有证据的一律标「待验证」，不写成结论。
+
+#### ① 倍速（`player_queues/set_playback_speed`）—— ✖ 不迁移
+
+| 项 | 证据 |
+|---|---|
+| MA 能力边界 | `controllers/player_queues/controller.py:445-474`：命令存在，但正文 `if queue_item.media_type not in (MediaType.AUDIOBOOK, MediaType.PODCAST_EPISODE): raise InvalidCommand("Variable playback speed is only supported for audiobooks and podcast episodes")`。**音乐永远走不到**。 |
+| 实测 | 对正在播放的音乐队列发 `set_playback_speed(speed=1.5)` → `code=12`（= 该 `InvalidCommand`）。 |
+| MF 现状 | 倍速由 MF 自己在**出流端**实现：`routes/rest/index.ts::serveCastStream` 取 `getCastPlaybackSpeed(deviceId)` → `withAtempo(...)`（ffmpeg `atempo`）→ 输出带倍速的音频流；`timeOffset` 另按内容秒/流秒换算（`contentToStreamSec`）。 |
+| **关键事实** | MA 拉的正是 `serveCastStream` 这条流（DLNA/AirPlay 的 `/rest/{dlna,airplay}/stream/:token`），所以 **MF 的倍速在 MA 模式下本来就生效**。 |
+| 结论 | MA 原生**做不到音乐倍速**，MF 已实现且在 MA 模式有效 ⇒ **不迁移，迁了就降级**。 |
+
+#### ② 淡入淡出（`player_queues/crossfade`）—— ✖ 不迁移
+
+| 项 | 证据 |
+|---|---|
+| MF 现状 | 自研 Smart Fades：`services/audio/fades.ts`（纯数学：权重曲线/帧对齐/F32 逐片混合）+ `services/audio/flow.ts`（两路解码并行、一条编码，把**队列连续曲目拼成一条不间断流**）。`flowSource.ts::resolveFlowSettings` 明确：只在 `playMode === "order"` 且队列顺序可推时启用，**默认 `disabled`**（`CROSSFADE_MODE_KEY` 缺省 `disabled`，只有 `standard` 才开）。同样挂在 `serveCastStream` 上 ⇒ MA 模式下生效。 |
+| MA 能力 | `player_queues/crossfade` 是队列级开关，交叉淡化发生在**队列相邻两曲自然过渡**时（`streams/smart_fades`）。 |
+| **冲突点** | 它的触发前提是「MA 队列自己从曲 A 推进到曲 B」。而**队列推进由 MF 强制掌握**（见 8.3-⑤）：MF 是显式 `player_queues/play_media` 推每一首，MA 侧不存在"自然过渡"这个事件 ⇒ **MA 的 crossfade 在我们这里永远不会触发**。 |
+| 结论 | 要迁就得把推进交给 MA —— 直接违反硬约束。**不迁移。** |
+
+#### ③ 音效 / 环境音（`player_queues/overlay`）—— ○ 非迁移项，属**新增能力**
+
+| 项 | 证据 |
+|---|---|
+| MF 现状 | **没有**音频音效混音功能（`overlay` 只出现在前端 = 界面浮层 `stores/player.ts:216`；`services/audio/loudness.ts` 里的 sound_effect 是响度/元数据语义，与混音无关）。 |
+| MA 能力 | `player_queues/overlay(queue_id, enabled, source, volume)`：把循环音效（雨声/白噪）混入该队列音频流。实测 `music/sound_effects` 返回真实素材：`ambient_sounds://sound_effect/white_noise`（flac 44.1k/16bit，provider=`ambient_sounds`）。 |
+| 限制 | 源码 docstring：改动**立即生效，但会把正在播放的队列从当前位置重启**。 |
+| 结论 | 现在没有对应功能可"代替"，所以不算迁移；**若要做**，直接用该命令即可（素材已就绪）。属产品新增，需单独决策。 |
+
+#### ④ TTS / 播报（`players/cmd/play_announcement`）—— ✅ 决定迁移（用户 2026-12-08 定调）
+
+> **决策：播报改用 MA 的实现，MF 去掉自研播报。** 理由：现在推流播放器（AirPlay / DLNA / Sendspin）都是 MA 在管，播报属于播放器行为，应由 MA 承担；MF 自己那套是 MA 接管前的遗留，两套并存会互相打架。
+
+| 项 | 证据 |
+|---|---|
+| MF 现状（将删除） | `services/dlna/announce.ts`（`announceOnPeer` / `isAnnouncing`），供 `POST /v1/peers/:peerId/announce`（`routes/api/peers.ts:1329`）与 HA `media_player.play_media(announce:true)` 使用。做法：按设备保存 `{volume, position, wasPlaying}` → deactivate 队列 → 并发下发成员 → 恢复音量 + 按保存进度续播（`resumeAt > 2` 才 seek）。另有 AirPlay 侧的 `airplay/announceMix.ts` 配套。 |
+| MA 能力 | `controllers/players/announcements.py:175` `@api_command("players/cmd/play_announcement")`；`_play_announcement()`（589+）：停当前播放 → 上电 → 抬音量 → 播（`url` 或 TTS `message`）→ 等播完 → `_restore_after_announcement()` 恢复电源/音量/静音/**恢复播放**；组播报按成员并发（`_announce_on_group_members`）；支持 `pre_announce` 提示音、`volume_level`、`tts_engine`、`language`。 |
+| 实测（可派发） | 不传参数调用返回 `code=11`（player command failed = 参数缺失执行失败），**不是** `code=12` 未注册 ⇒ 命令确实挂上了。 |
+| 实测（TTS 引擎） | `players/tts_engines` 返回 **空数组** ⇒ 当前没有配置 TTS provider。**`url` 路径可用；`message`（文字转语音）暂不可用**，要支持得先在 MA 配 TTS 引擎。 |
+| 实测（播报中标记） | MA 把 `announcement_in_progress` 写在 `player.extra_data`（`constants.py:963`），其自身队列控制器据此抑制推进（`player_queues/controller.py:757/913/1152`、`queue_loader.py:741`）。该字段随 player 序列化对外暴露：实测 `players/all` 返回的对象含 `extra_attributes`/`extra_data`（无播报时为 `{}`）⇒ **MF 可被动读到"正在播报"**，不需要自己维护状态。 |
+| 必须保留的 MF 逻辑 | 播报期间设备会进 IDLE，MF 的 `QueueController/PlaybackTracker` 若照常判「这首放完了」就会自动切下一首。**迁移后 MF 仍必须保留「播报期间禁止自动推进」的守卫**，只是判据从"自己发起"改成"读 MA 的 `announcement_in_progress`"。 |
+| 待真机验证（迁移前必做） | ① 播报结束后**进度恢复**是否与 MF 记录一致（MA 走自己的 queue resume，MF 另有一份 position，需确认真机不打架）；② 组播报与 `displayHold` 显示层的相互影响；③ AirPlay / Sendspin 两类输出的实际表现（MA 播报走 MA 的 streams/announcement_renderer）。 |
+| 结论 | **迁移成立**（MA 覆盖播报主体 + 状态恢复 + 组播报），但需保留 MF 的推进抑制守卫，并先做真机验证。实施清单见 8.4。 |
+
+#### ⑤ 官方队列转移（`player_queues/transfer`）—— ✖ 只能覆盖一部分，不能完整代替
+
+| 项 | 证据 |
+|---|---|
+| MF 现状 | `routes/api/peers.ts:404` `POST /v1/peers/:peerId/queue/transfer-from`：支持 **local→cast / cast→local / cast→cast**；还专门处理 sendspin 队列键映射（裸 clientId vs `group:<gid>`，两处 240 实锤注释）。 |
+| MA 能力 | `transfer_queue(source_queue_id, target_queue_id, auto_play)`：内部 `self.get(source_queue_id)` / `self.get(target_queue_id)`，**两端都必须存在 MA 队列**，否则 `PlayerUnavailableError`；目标还必须是可播放的 MA player。 |
+| **决定性事实** | 240 实测 `players/all` 只返回 `sync_group` + 3 台 `universal_player`（MUZO / esp32-player2 / HiVi H5MKII）；`player_queues/all` 也只有这 4 条。**MF 的「本机客户端」不在 MA 台账里**（它是 MF 自己的 `local:<userId>[:<clientId>]` peer，音频在浏览器/客户端本地跑）。 |
+| 结论 | MA 的 transfer **只能覆盖 cast→cast（MA↔MA）**，覆盖不到 local↔cast。我们的流转是六种组合，迁过去会丢掉一半 ⇒ **不满足"完整代替"，不做整体替换**。（若只想简化 MA↔MA 那一段，可另议，但那不是"统一到官方"。） |
+
+#### ⑥ 硬约束（用户 2026-12-08 定调，禁止改动）
+
+**队列推进必须留在 MF。** 原因：MF 需要在切歌前**把下一首预取进内存**并做可播判定（`resolvePlayableRow` / `fetchRowBytes` / `membuf`），把推进交给 MA 就失去了这个提前量。
+因此：`players/cmd/next|previous`、`player_queues/next|previous|skip|play_index|autoplay` 一律**不得**接管推进；MA 的 crossfade（依赖其自身推进）也随之不可用。
+
+### 8.4 播报迁移实施清单（已决策，按序推进）
+
+> 目标：`POST /v1/peers/:peerId/announce` 行为对调用方（HA / 客户端）**不变**，内部改由 MA 执行；MF 删除自研播报实现。
+> 每一项都要能单独验证，不做"一次性大改"。
+
+**Step 1｜先建 MA 侧的调用通道（不改行为，只加能力）**
+- 在 `services/ma/player.ts`（或新增 `services/ma/announce.ts`）实现 `maPlayAnnouncement(playerId, { url, message?, volume?, preAnnounce?, ttsEngine?, language? })` → 发 `players/cmd/play_announcement`。
+- peerId → MA player_id 映射：复用现有 cast peer 的映射（dlna/airplay/sendspin → MA device id）。local peer **不在 MA 台账**（实测 `players/all` 只有 `sync_group` + 3 台 `universal_player`），因此 **local 播报无 MA 目标** ⇒ 需明确产品行为：local 播报要么保留 MF 实现，要么直接不支持。
+
+**Step 2｜切换路由（双轨期）**
+- `POST /v1/peers/:peerId/announce`：`parsed.kind` 为 dlna/airplay/sendspin → 走 MA；local → 走旧实现（或按 Step 1 的结论直接返回不支持）。
+- `blocking` 语义对齐：MA 的 `play_announcement` 本身会等到播完（内部 `_wait_for_playback_state` + `finally` 恢复）。要保留"默认非阻塞、`blocking:true` 才等"的对外语义，MF 侧照旧 fire-and-forget / await 即可。
+- 并发保护沿用 `isAnnouncing(peerId)`（MF 侧自建标记），避免重复播报叠在一起。
+
+**Step 3｜推进抑制守卫改造（关键，不做会切歌）**
+- 现判据：MF 自己的 `isAnnouncing(peerId)`。
+- 新判据：`isAnnouncing(peerId) || maAnnouncementInProgress(maPlayerId)`，后者读 `players/all` 快照里的 `extra_attributes.announcement_in_progress`（MA 设备同步已有轮询，顺带缓存即可）。
+- 影响点：`QueueController` 曲末判定 / `PlaybackTracker` 的 ended→advance 路径。
+
+**Step 4｜删除自研实现**
+- 删 `services/dlna/announce.ts`、`airplay/announceMix.ts` 及其调用；清理 `errors.renderer.announcing` 相关 i18n（若不再用）。
+- 注意：删除前全仓 grep 翻钉子（测试、check-*.mjs、i18n key）。
+
+**Step 5｜TTS（`message` 路径）单独收尾**
+- 当前 `players/tts_engines` 为空 ⇒ 若要支持"文字转语音"，需先在 MA 配置 TTS provider（MA 侧插件页），这不是 MF 代码能解决的。
+- 若不配，则只支持 `url`（与现状一致：MF 现有播报也是接 `url`）。
+
+**Step 6｜真机验收（240）**
+- 单设备播报：打断 → 播报 → 恢复原曲与原进度（对比播报前 MF 上报的 position，误差需在可接受范围）。
+- 组播报：全屋组成员并发播出、结束后全部恢复。
+- 播报期间：进度条不跳、不自动切下一首、`displayHold` 行为不劣化。
+- 回归：HA `media_player.play_media(announce:true)` 端到端可用。
+
+**已知风险**
+- MA 播报走自己的 `streams/announcement_renderer`，与 MF 的 `displayHold`（显示层）是两套东西，播报结束后可能有一瞬进度不一致 —— 必须真机确认，必要时在 MF 侧把播报期间与结束后的 1~2 秒纳入 hold。
+- `players/cmd/play_announcement` 的恢复是"MA 认为该恢复成什么"，若期间用户改过音量/切过歌，可能与 MF 记录分叉。
+
+### 8.5 推进方式（每项独立，不打包）
+
+1. **先在 240 上做能力验证，再改代码**：用 `docker exec musicflow node` 直接发命令（现有探针脚本套路：读 `plugins` 表取 `baseUrl`/`token` → WS 连接 → `auth` → 发命令），确认行为符合预期再动 MF 源码。
+2. **一次只替换一处**，改完跑 `tsc --noEmit` + `tests/ma` + 相关路由测试，热补丁 240 真机确认，再合入。
+3. **当前唯一在推进的迁移项是「播报」（8.4）**。倍速 / 淡入淡出 / 官方转移已判定不迁移（8.3 ① ② ⑤），音效属新增能力（8.3 ③）暂不做 —— 不要把这几项再拉回讨论。
+4. **禁止**在没有真机验证的情况下替换播放主链路（起播/推进/流转），这条链路上每次“看起来等价”的重写都踩过坑（见 §5 回填记录）。
+
+### 8.6 复核方法（随时可重跑）
+
+```bash
+# 列出 MA 当前注册的全部 API 命令 + scope
+ssh fnos 'docker exec mass python3 -c "
+from music_assistant.controllers import players, player_queues, music, config
+cmds={}
+for mod in (players.controller, player_queues.controller, music, config):
+    for n in dir(mod):
+        o=getattr(mod,n,None)
+        if isinstance(o,type):
+            for a in dir(o):
+                c=getattr(getattr(o,a,None),\"api_cmd\",None)
+                if c: cmds[c]=getattr(getattr(o,a),\"api_required_scope\",None)
+for c in sorted(cmds): print(c, cmds[c])
+print(\"TOTAL\", len(cmds))
+"'
+```
+
+```bash
+# 提取 MF 当前用到的 MA 命令（改动后应与本文 8.1 表同步）
+grep -rhoE '"(players|player_queues|config|music)/[a-z_/]+"' backend/src/services/ma/ | tr -d '"' | sort -u
+```
