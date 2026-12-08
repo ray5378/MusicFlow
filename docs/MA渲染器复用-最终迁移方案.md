@@ -302,7 +302,7 @@ MA 镜像统一使用 `ghcr.io/ray5378/mf-ma:latest`（官方 MA + `ma_host.py` 
 10. **从客户端流转到 MA 播放器不能自动播放/续播（2026-12-08 真机，待排期）**：
    - **现象**：从本机客户端「流转」到 MA 设备/群组，目标端不能自动开播；预期应 seek 到客户端当前进度并续播。
    - **可能根因（与第 9 条同源，优先排查）**：目标端 `ensureMaGroupPlayer` 命中失效映射 → 组播失败；或 `playMedia` 的 `startMs>0` 落位 `players/cmd/seek` 在 `player_queues/play_media` 真正起播前就下发（MA 队列未就绪 → seek 被丢弃/夹回 0）。
-   - **排查要点**：① 确认流转目标若是 `sync_group`，组已真实存在（`players/get` 可取）；② 校验 `playMedia` 里 play_media → seek 的时序（是否需等 `player_queues/get` state 就绪后再 seek，或改用带 `seek_position` 的 play_media 参数）；③ flow 到单机 vs 群组分别验证；④ 对齐文档 §2.3 的「起播即落位」口径。
+   - **排查要点**：① 确认流转目标若是 `sync_group`，组已真实存在（`players/get` 可取）；② **seek 命令选型**：MA 有两套——`players/cmd/seek`（播放器级）与 `player_queues/seek`（队列级，`player_queues/controller.py:864`）。队列播放（`player_queues/play_media` 起的流）应优先用**队列级** seek，当前 `player.ts` 的起播落位用的是 `players/cmd/seek`，可能对 universal player 的队列不生效；③ 校验 play_media → seek 的时序（是否需等 `player_queues/get` state 就绪后再 seek，或改用带 `seek_position` 的 play_media 参数）；④ flow 到单机 vs 群组分别验证；⑤ 对齐文档 §2.3 的「起播即落位」口径。
    - **验收口径**：客户端在 t=60s 流转到 MA 设备，MA 侧 1s 内 `state=PLAYING` 且 `player_queues/get.elapsed_time ≈ 60s`（±1s），设备出声从 60s 续播，不从头开始。
 11. **MF-MA 自有配置必须落 `/data` 持久化（规则，2026-12-08 用户定调）**：
    - **背景**：`mass` 容器的持久卷是 `/vol1/1000/SSD/docker/mass/data:/data/`，只有 `/data` 里的东西能在容器重建后存活；MA 官方配置（`/data/settings.json`）已在此。
