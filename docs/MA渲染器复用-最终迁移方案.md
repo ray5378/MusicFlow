@@ -1,6 +1,6 @@
 # MusicFlow（Node 主程序）+ MA 渲染器 · 最终迁移方案
 
-> 状态：**代码迁移完成**（T0–T6 全绿；真机验收按 §6 清单执行）。本文件是本次迁移的唯一任务台账；每完成一项，当场回填状态、证据与偏差，禁止事后批量补勾。
+> 状态：**代码迁移完成**（T0–T6 全绿；真机验收 T7–T10 已回填，见 §5）。本文件是本次迁移的唯一任务台账；每完成一项，当场回填状态、证据与偏差，禁止事后批量补勾。
 >
 > 目标：保留 Node 主程序（v4.18.24 的 API / 队列 / 数据库 / WebSocket / 客户端 / HA 卡片），
 > 只把「设备发现 + 渲染器执行」换成 Music Assistant（MA）sidecar；Python 版只复用已验证的 MA 调用契约，不迁移业务代码。
@@ -89,7 +89,7 @@ MA 镜像统一使用 `ghcr.io/ray5378/mf-ma:latest`（官方 MA + `ma_host.py` 
 ### 2.5 广告
 
 - MA 的 `_mass._tcp` 与 `_sendspin._tcp` 由 shim 关闭。
-- MusicFlow 发布 `_musicflow._tcp` 与 `_sendspin-server._tcp`；后者端口指向 **MA 的 `MF_MA_SENDSPIN_PORT`（默认 8927）**，TXT `path=/sendspin`。
+- MusicFlow 发布 `_musicflow._tcp` 与 `_sendspin-server._tcp`；后者端口指向 **插件页 `ma-renderer.sendspinPort`（默认 8927）**，TXT `path=/sendspin`（原 `MF_MA_SENDSPIN_PORT` 环境变量已废弃）。
 - `ma` 模式下本进程不再启动 Sendspin server/browser、AirPlay mDNS/桥、DLNA SSDP 扫描；组看门狗的在线判定改读 MA 设备快照，回归恢复不再跑 native 逐设备 seek / sendspin 入组。
 
 ---
@@ -105,6 +105,11 @@ MA 镜像统一使用 `ghcr.io/ray5378/mf-ma:latest`（官方 MA + `ma_host.py` 
 | **T4** | 群组改 MA（建组/成员/组音量/leader/对账） | ✅ 完成 | 纯 AirPlay、纯 Sendspin、混合组均通过 | `[ai]` 2026-12-07 · CI run `47710816039`（全绿，含 `tsc` + 全量测试）；commit `910b630f` + `9fcbe119`；单测 `backend/tests/ma/groups.test.ts` |
 | **T5** | 停用旧渲染器与旧广告 | ✅ 完成 | 旧扫描/桥/泵/编码器不再启动；Sendspin 广告指向 8927 | `[ai]` 2026-12-07 · CI run `47712388195`（全绿）；commit `d2ee415d` + `df986414`（= 本地 `a70489c8`，经 Git Data API 推送） |
 | **T6** | 启动/降级、回滚开关、验证清单 | ✅ 完成 | `native` 可一键回退；`ma` 启动顺序正确 | `[ai]` 2026-12-07 · CI run `47713254097`（全绿，含 `tsc` + 全量测试）；commit `9265a779`；验证清单见 §6 |
+| **T7** | 真机验收：Sendspin 成员不出声 / 组页恒离线 | ✅ 完成 | 混合组成员齐全、单机 5min/混合组 10min 播放不中断 | `[ai]` 2026-12-08 · 240 `ma-t24` 真机证据见 §5 T7；commit `910b630f` 系列后移植 |
+| **T8** | 设备切 AUX 触发整组被清 | ✅ 完成 | 设备状态噪声不再停组，只有用户操作能改组成员 | `[ai]` 2026-12-08 · shim `6a07e47` + MF `b0424e6d`；真机证据见 §5 T8 |
+| **T9** | AirPlay 设备 90s 后批量掉线 | ✅ 完成 | 快照稳定时仍刷新 `lastSeen`，在线态不超时 | `[ai]` 2026-12-08 · 240 `ma-t34` T+130s 证据见 §5 T9 |
+| **T10** | MA 配置改 Web 插件页 + 保存即热重连 | ✅ 完成 | 页面配置生效、Token 回显、无需重启；未配置留空提示 | `[ai]` 2026-12-08 · 240 `ma-t36` 真机证据见 §5 T10；commit `866eab12`（tag `v4.19.0`） |
+| **T11** | MA 单测补齐并实际执行 | ✅ 完成 | `tests/ma/*` 全部通过 | `[ai]` 2026-12-08 · 230 `vitest run tests/ma/`：4 files / 28 tests passed，`EXIT=0` |
 
 状态四态：`⬜ 未开始` / `⏳ 进行中` / `✅ 完成` / `❗ 阻塞`。
 
@@ -113,7 +118,7 @@ MA 镜像统一使用 `ghcr.io/ray5378/mf-ma:latest`（官方 MA + `ma_host.py` 
 ## 4. 风险与回滚
 
 1. **两套播放引擎不能同时跑**：`ma` 模式下必须停用 Node 群组泵、AirPlay bridge、Sendspin server/encoder、DLNA AVTransport/GENA；否则双份音频与时钟打架。
-2. **MA 是硬依赖**：`MF_TRANSPORT_BACKEND=ma` 且 `MF_MA_CONTROL=on` 时，MA 不可用应启动失败，不假装正常；`observe` 用于只读验证。
+2. **MA 连接失败不再进程退出**（T10 修正）：`control=on` 连不上 MA 只记日志、播放器页留空，修好配置保存即热重连；不再启动失败退出（旧策略见 §5 T6 历史记录，已废弃）。
 3. **包一层 `builtin://track/`**：裸 URL 会被 MA 当成 sound_effect，必须包装。
 4. **群组音量**：MA 2.10 组播放器 `volume_level` 恒为 None，必须用 `group_volume`。
 5. **混合组 leader**：反选 AirPlay 会把 AirPlay 专用转码流喂给 Sendspin 成员，几秒后整组 IDLE。
@@ -174,13 +179,13 @@ MA 镜像统一使用 `ghcr.io/ray5378/mf-ma:latest`（官方 MA + `ma_host.py` 
   - 启动顺序：`ma` 模式下 HTTP 监听等待 MA 设备同步首轮完成后再开；`MF_MA_CONTROL=on` 连不上 MA 直接退出（不对外提供半套控制），`observe` 只读降级继续跑。
   - 只读保护：`observe/off` 下启动自动续播直接跳过（控制命令会被拒绝，避免刷错误）。
   - 关停：`gracefulShutdown` 最后关闭 MA 客户端；mDNS 额外服务随主广播撤销。
-  - 回滚：切回 `MF_TRANSPORT_BACKEND=native` + 重启即可恢复旧渲染器与旧广告，数据库无需回滚（全部是加法）。
+  - 回滚：切回 `MF_TRANSPORT_BACKEND=native` + 重启即可恢复旧渲染器与旧广告，数据库无需回滚（全部是加法）。〔历史策略；T10 起环境变量已废弃，回滚改为插件页把 `control` 置 `off` 或清空地址，见 §4.6〕
   - 验证清单：新增 §6（预检 / observe 对账 / 三协议单机 / 三种群组 / 广告 / 回滚 / HA 卡片冒烟）。
   - 证据：CI run `47713254097` 全绿；commit `9265a779`，PR #3。
   - 说明：本轮所有验收均为自动化 + 单元测试；真机（MA sidecar + 实际设备）按 §6 清单逐项打勾后即可合入 main。
 - **T5** 2026-12-07：`[ai]` 停用旧渲染器与旧广告。
   - 旧引擎：T2/T3 已关闭 SSDP 扫描/实时监听、AirPlay mDNS/桥、Sendspin server/browser；本项补齐组看门狗：`hasOnlineMember` 在 `ma` 模式改读 MA 设备快照（纯 Sendspin 组不再被误判全离线），成员回归恢复时跳过 native 逐设备 seek / sendspin 入组。
-  - 广告：`ma` 模式下 `_sendspin-server._tcp` 由 MusicFlow 代发，端口取 `MF_MA_SENDSPIN_PORT`（默认 8927）、TXT `path=/sendspin`；发布动作移到主 `_musicflow._tcp` 广播之后（否则先建 Bonjour 实例会让主广播被跳过）。
+  - 广告：`ma` 模式下 `_sendspin-server._tcp` 由 MusicFlow 代发，端口原取 `MF_MA_SENDSPIN_PORT`（默认 8927）、TXT `path=/sendspin`；发布动作移到主 `_musicflow._tcp` 广播之后（否则先建 Bonjour 实例会让主广播被跳过）。〔T10 起端口改读插件页 `sendspinPort`，见 §2.5〕
   - 关停：`gracefulShutdown` 最后关闭 MA 客户端（先让 stop 命令下发），mDNS 额外服务随 `stopMdnsBroadcast` 撤销。
   - 验证：CI run `47712388195` 全绿（含 Sendspin/Playback Chain/渲染器边界守卫 + `tsc` + 全量测试）；commit `d2ee415d` + `df986414`，PR #3。
   - 偏差：`github.com:443` 当时被网络策略阻断，改用 GitHub Git Data API 推送同一棵树，CI 正常触发；limit 无功能影响。
@@ -281,8 +286,13 @@ MA 镜像统一使用 `ghcr.io/ray5378/mf-ma:latest`（官方 MA + `ma_host.py` 
 3. **插件页「测试连接」按钮（未做）**：当前只在保存时连接校验、失败回滚。若要按钮化，需要扩展 `POST /v1/plugins/:id/action` 的白名单（目前只有 qrLogin 方法），并处理超时与并发保存。
 4. **MA 高级参数未暴露（未做）**：`connectTimeoutMs / commandTimeoutMs / reconnectMs / apiMin / apiMax` 目前写死代码默认值；需要时在 `configSchema` 加字段即可（`normalizeMaConfig` 已支持解析）。
 5. **已知限制（文档 §4.7，未修）**：MA `set_members` 在播放中移除成员可能不生效；Sendspin 音量回读可能缺失。先记录，不在本期硬修。
-6. **单测未单独执行**：单测已同步到新配置 API（`normalizeMaConfig` / config mock），本次只跑了 `tsc` 与镜像构建；CI 恢复后需跑 `backend/tests/ma/*`。
+6. ~~**单测未单独执行**~~ ✅ **已执行（T11）**：230 上 `vitest run tests/ma/` = 4 files / 28 tests passed、`EXIT=0`（client 8 / devices 8 / groups 6 / player 6）。仍建议 CI 恢复后再跑一次全量做交叉验证。
 7. **恢复 native 需要改代码**：环境变量已废弃，原生发现也不再启动；阶段二删除原生实现前，若要临时回退只能改代码或保留旧镜像。
+8. **流转队列到本机客户端时，立刻清理 MA 侧的播放与队列（未做，待排期）**：
+   - **场景**：用户在播放器页把正在 MA 设备/群组中播放的队列「流转」到本机客户端（`local:*`）。入口 `POST /v1/peers/:peerId/queue/transfer-from`（`routes/api/peers.ts`）；local 目标分支写客户端队列并下发 `play`，MA 侧源端随后由源端收尾处理。
+   - **缺口**：源端收尾 `stopTransferSource()`（`peers.ts:1056`）对 cast 源端走 `resetPeerPlayback()` → `stopPlayback()` + `transport("stop")`（MA 模式下即 `players/cmd/stop`）+ MF 侧 `clear()`。这只停了传输/播放态并清掉 **MF 自己**的队列快照，**没有清 MA 侧 `player_queues` 的曲目**，也没处理 MA 群组/播放器实例的残留播放态。流转到 cast 目标时有起播互斥/组接管兜底，流转到 **local 客户端**没有东西接管 MA 源端 ⇒ 必须显式、立刻清理，否则 MA 侧队列可能 auto-advance 抢播、MA 页面仍显示在播，破坏「流转是搬走不是复制」的语义。
+   - **实现要点**：在 `transfer-from` 确认目标端已起播后的源端收尾阶段，对 `isMaBackend()` 的 cast 源端追加：① 确认 MA `players/cmd/stop` 真停（现有下发保留）；② 清空 MA 对应 `player_queues`（先确认 MA 2.10 是否提供 `player_queues/clear|empty` 类命令；没有则用 stop + 空 `play_media` 或移除临时播放器）；③ 若源端是 MA `sync_group` 群组，区分「用户配置的组」与「流转产生的临时组」——只清播放与队列，**不删用户组**（组是配置，不是播放态）；④ 清理失败不阻断流转（目标端已起播），记 warn 日志带 `tid` 便于追。
+   - **验收口径**：流转前 MA `players/get` 为 `PLAYING` 且 `player_queues/get` 有 N 首；流转到客户端后 **立刻**（<1s）MA 侧 `state=IDLE`、队列为空、设备无残留声音；连续 10 次流转无 MA 侧 auto-advance 抢播；MF `/v1/peers/:id/status` 源端也回空态。
 
 ### 7.3 MA / MF 渲染器播放数据采样方法（本次实际使用）
 
