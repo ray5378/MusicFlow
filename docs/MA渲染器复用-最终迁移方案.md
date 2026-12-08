@@ -355,6 +355,48 @@ MA 镜像统一使用 `ghcr.io/ray5378/mf-ma:latest`（官方 MA + `ma_host.py` 
 **结论**：MF 侧重复下载已消除（2822ms→7ms），WebDAV 切歌空档从数秒级降到 ~1.2s。剩余 ~1.2s 在 MA 队列层命令处理 + 协议锚点 lead，属下一阶段优化点，不在本次改动范围。
 **未提交 git**（dev-ma-renderer 工作树仍有既存 staged 改动，未混入）。
 
+#### 7.1-D 15 分钟双容器全程采样 + 歌词慢请求修复（2026-12-08 17:36~18:00）
+
+**采样方法**：240 上 `docker logs -t -f` 双容器同步抓 900s（musicflow 2046 行 / mass 49 行），日志留 `/tmp/s15_{mf,ma}.log`，心跳状态 `/tmp/s15.status`。`docker logs -t` 是 UTC，+8h= CST。
+
+**播放链路结论（5 次切歌全程）**：cast 完成 1252/1280/919/903/881 ms（稳定 <1.3s，mint 预取复用补丁效果持续）；预取命中 6 次；MF→MA 命令 9~480ms；MA warm path 命中（Bridge protocol resumed）。**播放链路健康，无需修复。**
+
+**发现的 3 类现象与定性**：
+1. `Slow send_bytes + stall`（MA aiosendspin.server，6 次，最长 6716ms 一次致 pos 冻结 ~5s）：是 server→sendspin 设备侧推流告警。MF 出流侧全程无 backpressure / broken pipe / ECONNRESET，MA shim 无错误 ⇒ **设备侧网络/解码抖动，与 MF 代码无关，不改**。
+2. `cd1f8122（以父之名）无可用音源跳过`：go-music-dl 上游 id 失效（偶发 1 次），MF 正确判无源跳过 ⇒ **数据问题，不改代码**。
+3. `GET /getLyricsBySongId` 慢请求 5821/8875/5998ms（budget=1000，跨 Windows 浏览器 + app 两客户端，15min 内 3 次）：**唯一可修代码问题**。根因：内置 `tag-provider` 的 `host.http = proxyFetch`（`plugins/host.ts`）无超时，`firstAvailable`（`services/plugin/tagProvider.ts:1350`）串行遍历四平台候选，任一挂起即累计 6~9s；`lyrics.ts:294` 的 `searchLyrics` 调用无护栏（对比 `fetch/orchestrator.ts:1022` 已有 10s `withTimeout` 包裹同函数）。
+
+**修复（2026-12-08 17:57 已部署 240）**：`services/lyrics.ts` 加 `ONDEMAND_LYRIC_TIMEOUT_MS = 8_000` + `withTimeout`（与 orchestrator 同款 Promise.race 模式），包住 ③ 在线歌词搜索，超时按「无歌词」兜底并记 warn。**用户定调 8s（原提 4s 被否）**；8s 只保证不无限挂起——对 5.8/6.0s 样本无改善、8.9s 样本省 ~0.9s，体改善有限，属预期取舍。
+- 守卫：`tests/services/lyricsPipeline.test.ts` 加「provider 挂起 8s 兜底」用例（永不 resolve 的 mock，断言 ≥7800ms 返回 null）。
+- 校验：tsc 0；lyrics 测试 59/59（加守卫后 50/50 单文件）；歌词归属守卫 21 断言全过；全部 check-*.mjs 4 个失败均 stash 对照确认为预存红（audio-output-format / dlna-realtime / renderer-plugin-boundary / sendspin-page-actions）。
+- 部署：纯程序变化不备份，tar dist → docker cp → restart；运行时确认 `ONDEMAND_LYRIC_TIMEOUT_MS`/8000 在 dist。重启瞬态 `MA 客户端已关闭` DEBUG 单条，随后 tracker/cast 正常。部署后 115s 采样：唯一一次切歌 8633ms 系重启冷启动（34MB WebDAV 大文件 + 预取缓存清空，cast 起点时预取未完成），非补丁回归。
+- **代码未提交 git**（2026-12-08 17:58 状态：lyrics.ts + 测试 2 文件 modified）。
+
+
+#### 7.1-E getStarred2 全表扫拖慢切歌：group_key 索引治本（2026-12-08 18:07~19:00）
+
+**现象（第二轮 15min 采样 18:07:27–18:22:57，MF=1693/MA=67 行）**：4 次自动切歌 cast 完成 4697/3030/1786/1232ms，其中两次 `sourceWaitMs`（8333/7907ms）远大于 cast 本身（1786/1232ms）。逐条对齐发现 cast 起点恰好落在 `/rest/getStarred2` 慢请求（6360/6314ms）结束后 3ms——等待发生在 cast 起点之前，不是预取/建桥。
+
+**根因（证据链）**：
+- `metrics.ts:204` 慢请求 `ms=Date.now()-start`（耗时），日志记录时刻=请求完成=事件循环解除阻塞时刻。
+- `backend/src/routes/rest/index.ts:1312` 的 getStarred2 组内多源查询用 `inArray(songs.groupId, favGroupIds)`；240 库 songs 表 **152081 行、group_id 无索引**，`EXPLAIN QUERY PLAN` 为 `SCAN songs`，单次实测 **595ms**。
+- 浏览器收藏页歌曲/专辑/艺人三个列表各发一次 getStarred2（`chunk=200, concurrency=3`），三个同步请求叠加 + 写库竞争放大到 4~6s，事件循环被占住 ⇒ 切歌的 playCurrent/cast 起点被推迟。
+- 与 8s 歌词补丁无关（本轮歌词请求 0 次、超时告警 0 次）；与 mint 预取补丁无关（预取命中 322 次、回源 0 次）。
+
+**治本修复（非 async 化——better-sqlite3 是纯同步驱动无异步 API）**：改用已建索引的 `group_key` 先筛候选，再 `group_id` 精确过滤：
+- 240 全库验证分组关系：同 group_id 内 group_key **恒一致**（0 个不一致组）；但同 group_key 可跨多个 group_id（1541 组），故只按 key 查会多带 5 行组成员 ⇒ **两条件必须同时用**。
+- 组合查询 `WHERE group_key IN(...) AND group_id IN(...)` 走 `idx_songs_group_key`，`EXPLAIN` = `SEARCH songs USING INDEX`，**595ms → 5.8ms**；成员行 284 条与原查询零漏零多。
+- 响应结构、Subsonic 兼容完全不变；不动 DB schema、不加迁移（无迁移铁律）。
+
+**守卫**：`tests/rest/starred2GroupKeyGuard.test.ts` 三条不变式——① 共享 group_key 不同 group_id 的行不混入 sources；② EXPLAIN 走 idx_songs_group_key 不 SCAN；③ 无 groupKey 的历史行不丢。定向 tsc 0 + 3 文件 39/39 绿。
+
+**部署与验证（2026-12-08 19:01 热补丁 240）**：纯程序变化不备份，230 `npm run build` → tar dist（2.9MB，容器内 grep `favGroupKeys` 3 处确认）→ docker cp → restart；`/ping` ok，`offline watchdog started` + `backend listening` 正常。
+
+- 全量测试 768 passed / 773 文件；5 文件 10 例失败经 `git stash`（仅 tracked）对照为**预存红**（rendererCreatePlayer / peersRoutesContract / playerPage / renderersPlugin / GroupWatchdog，带/不带改动同为 5 failed/10 failed 166 passed），与本次补丁无关。
+- **生产容器 node 实测（最有说服力）**：编译后 DB 驱动下新组合查询 **6/7/30ms**（3 次），旧 group_id 查询 **2276/3172ms**（2 次），行数完全一致（284）——运行期放大远超静态 python 测的 595ms，印证并发叠加是 4~6s 的来源。
+- 修复后采样 `/tmp/s15.mf3.log`：待真实浏览器流量复核 getStarred2 慢请求归零（采集中）。
+
+
 ### 7.1 换曲空档优化（未实施，建议方向）
 
 **现状与实测拆解（240 真机）**
@@ -387,6 +429,87 @@ MA 镜像统一使用 `ghcr.io/ray5378/mf-ma:latest`（官方 MA + `ma_host.py` 
 4. **协议差异化提前量**：AirPlay 冷启动与 Sendspin 建连耗时不同，应按协议/设备历史耗时自适应，而不是全局固定值。
 
 **验收度量**：固定同一首歌、同一设备，采三条时间线（MF 切歌日志 / MA `play` 接收与建桥 / 设备首帧），目标空档 < 1.5s，且连续 10 次切歌无累积漂移。
+
+#### 7.1-F 歌曲页卡死：kind 分区让 title 索引失宠 + 四类排序无索引（2026-12-08 19:00~19:30）
+
+**现象**：收藏页修好后，用户打开歌曲页「非常卡」直至卡死；同时段 `/rest/getCoverArt`
+被拖到 5.2~10.6s、`/rest/api/v1/songs` 稳定 4.8~9.5s，容器 CPU 单核打满 134%。
+
+**关键判据（生产实测，非推测）**
+
+| 项 | 数据 |
+|---|---|
+| `SELECT * FROM songs WHERE kind=? ORDER BY title LIMIT 50` | **4049ms**（`SCAN` + `USE TEMP B-TREE FOR ORDER BY`） |
+| `inArray(songs.groupId, ...)`（38 组） | 2407~3531ms（`SCAN songs`，group_id 无索引） |
+| `/rest/api/v1/songs` 慢请求 | 15 条/5 分钟，4799~9862ms |
+| `/rest/getCoverArt` 慢请求 | 8 条，5215~10620ms |
+| 容器 CPU | 134%（单核满） |
+
+**根因链（四层，全部实测）**
+
+1. **索引失宠（最严重，约 1000 倍退化）**
+   - 2026-08-20 `e0171a8d` 为无限滚动补 `idx_songs_title ON songs(title)`，当时
+     `WHERE ... ORDER BY title` 走索引，78k 库每块 95ms → 4ms。
+   - 2026-11-13 `df4475d1` 引入「分区隔离」，给同一 WHERE 加 `eq(songs.kind,"music")`。
+     SQLite 随即改选 `idx_songs_kind_source_dir(kind=?)` + `USE TEMP B-TREE FOR ORDER BY`
+     —— 等于把 15 万行整个捞出再排序，**单列 title 索引彻底失效**。
+   - 结果：单块 4ms → 4049ms。歌曲页滚动多块并发同步占满 Node 主线程，事件循环被堵死，
+     **连 getCoverArt 都被排队拖到 5~10s**（它本身没变慢，是被阻塞）。
+2. **`group_id` 无索引**：组内多源合并 `inArray(songs.groupId, ...)` 走 `SCAN songs`，
+   一页 38 组 2.4~3.5s（与 §7.1-E 同款问题，但发生在 `/api/v1/songs` 而非 `getStarred2`）。
+3. **SQLite 统计过期**：`ORDER BY created_at DESC` 明明有 `idx_songs_kind_created`，
+   却因陈旧统计改走 `kind_title` + TEMP B-TREE（**337ms vs 3.8ms**）。
+4. **排序字段缺复合索引**：`ORDER BY artist` 1758ms、`album` 424ms、`duration` 346ms；
+   专辑列表 `ORDER BY artist` 535ms（`SCAN albums`）。
+
+**修复（生产库 + 代码双落）**
+
+- 补 5 个复合索引（建索引耗时均 <0.5s）：
+  `idx_songs_kind_title`、`idx_songs_kind_artist`、`idx_songs_kind_album`、
+  `idx_songs_kind_duration`、`idx_albums_artist_name`。
+  **`play_count` 刻意不建**：绝大多数行是 0、离散度极低，建索引后优化器多做一次同值内
+  排序，实测 **445ms → 1979ms**（更慢）。
+- 启动时 `PRAGMA optimize`（增量重采样，开销极小）；批量入库后可手动 `ANALYZE`
+  （15 万行实测 1.4s）。
+- **修正一个自伤隐患**：`idx_songs_kind_*` 必须建在 `ensureStudyColumns` **之后** ——
+  `songs.kind` 在老库由该步补列，提前建索引会让老库启动即 `no such column` 崩溃
+  （项目内原有注释已警告，本轮初版曾误放到主 DDL 块，已纠正）。
+- 组内多源改 `group_key` 索引筛选 + `group_id` 精确过滤（`library.ts` / `playlists.ts`）。
+- Subsonic 接口全量排序改为索引排序 + SQL 分页：`search2/search3`（空查询与关键词分支）、
+  `getSongsByGenre`、`getAlbumList` 字母序。**放弃 localeCompare 拼音序**的理由：该分支
+  消费者是程序（HA 卡片 `getSongs()` 按 `songOffset` 翻页），只要求顺序稳定不重不漏；
+  且 Web 歌曲页本就是 SQL `ORDER BY title`，两处一致比各自拼音序更重要。契约测试
+  （精确顺序断言）全部通过。
+
+**修复前后（生产库）**
+
+| 查询 | 前 | 后 |
+|---|---|---|
+| 默认按标题 | 4049ms | **1.2ms** |
+| 按艺术家 | 1758ms | **1.1ms** |
+| 按专辑 | 424ms | **5.0ms** |
+| 按时长 | 346ms | **0.9ms** |
+| 最近添加 | 337ms | **1.4ms** |
+| 深 offset(第 20 页) | 50ms | **7.3ms** |
+| 专辑按艺术家 | 535ms | **0.5ms** |
+| 组内多源 | 2407ms | **15ms** |
+| 按播放次数 | 445ms | 353ms（无索引，刻意保留） |
+
+CPU 由 134% 回落至 21%，`/rest/api/v1/songs` 与 `getCoverArt` 慢请求归零。
+
+**三端批量接口索引审计（Web / Flutter 客户端 / HA 卡片共用）**
+
+`playlist_songs(playlist_id,position)`、`play_history(user_id)`/`(played_at)`、
+`albums(name)`/`(created_at)`/`(artist,name)`、`songs` 各 `(kind,列)` 均已走索引；
+`getGenres` 走 `GROUP BY` 聚合（205 组，有界）；`getArtists`/`getIndexes` 与
+`getAlbum`（不带 size）按 Subsonic 协议保持全量，作用域有界。
+
+**CI 门禁**：新增 `backend/scripts/check-list-lazy.mjs` + `.negtest.mjs` +
+`.baseline.json`，四条规则（R1 组内多源必须走 group_key；R2 禁止 `.all()` 后 JS 排序；
+R3 大表列表必须 limit；R4 必需索引不得缺失），接入 `.github/workflows/ci.yml`
+的 `list-lazy-guard`。存量中受协议/排序语义约束的 5 处（`getIndexes` 索引树、
+`getAlbum` 全量曲目、`buildArtistList` 分档排序）登记在 baseline 并写明理由；
+**任何新增同类写法直接红**。后端一条守卫即覆盖三端共用接口。
 
 ### 7.2 其他未完成项（交接清单）
 

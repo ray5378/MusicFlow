@@ -5,6 +5,7 @@ import {
   albums,
   and,
   db,
+  count,
   desc,
   eq,
   inArray,
@@ -22,9 +23,15 @@ app.get("/v1/history", permMiddleware(PERM.HISTORY_MANAGE), (c) => {
   if (!user) return c.json({ total: 0, page, pageSize, items: [] });
   // Push the playedAt DESC sort to SQL (covered by idx_play_history_played_at),
   // then batch song + album lookups instead of N+1 per history row.
-  const all = db.select().from(playHistory).where(eq(playHistory.userId, user.id)).orderBy(desc(playHistory.playedAt)).all();
-  const total = all.length;
-  const pageRows = all.slice((page - 1) * pageSize, page * pageSize);
+  // 排序早就下推了,分页却还是「全部捞回再 slice」—— 听力历史是长表(每天几十行),
+  // 翻到第 200 页也要先把整张表读进内存(守卫 R3)。count + limit/offset 下推。
+  const total = db.select({ n: count() }).from(playHistory).where(eq(playHistory.userId, user.id)).get()?.n ?? 0;
+  const pageRows = db.select().from(playHistory)
+    .where(eq(playHistory.userId, user.id))
+    .orderBy(desc(playHistory.playedAt))
+    .limit(pageSize)
+    .offset((page - 1) * pageSize)
+    .all();
   const songIds = pageRows.map((h) => h.songId).filter((x): x is string => !!x);
   const songMap = songIds.length
     ? new Map(db.select().from(songs).where(and(inArray(songs.id, songIds), eq(songs.kind, "music"))).all().map((s) => [s.id, s]))

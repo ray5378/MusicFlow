@@ -4,6 +4,7 @@ import {
   PERM,
   count,
   db,
+  desc,
   permMiddleware,
   uuidv4,
   wishes,
@@ -31,8 +32,9 @@ app.post("/v1/wish", permMiddleware(PERM.WISH_VIEW), async (c) => { const user =
 // Export ALL wishes as "artist songTitle" lines (for copying to import into download tools)
 
 app.get("/v1/wish/export", permMiddleware(PERM.WISH_VIEW), (c) => {
-  const all = db.select().from(wishes).all()
-    .sort((a, b) => (b.createdAt || "").localeCompare(a.createdAt || ""));
+  // createdAt 是 ISO 字符串,SQL 倒序与 localeCompare 倒序结果一致,无需捞回排
+  // (守卫 R2)。导出本身必须全量,这是功能语义(整份心愿单),不是列表接口缺陷。
+  const all = db.select().from(wishes).orderBy(desc(wishes.createdAt)).all();
   const text = all.map(w => [w.artist, w.songTitle].filter(Boolean).join(" ")).filter(Boolean).join("\n");
   return c.json({ text, count: all.length });
 });

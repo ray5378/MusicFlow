@@ -1,0 +1,32 @@
+{
+  "_doc": [
+    "check-list-lazy.mjs 的存量基线。这里只允许登记「受协议契约或排序语义约束,必须全量」的代码,",
+    "并且必须写清楚为什么不能用 SQL 下推。任何新增的整表提取/JS 排序都不在基线里,CI 会直接红。",
+    "配额用完时守卫会提示收缩(说明存量已被修掉),请同步下调 count。",
+    "2026-12-08 首次建立:歌曲页卡死事故后清账,rest/index.ts 由 14 处 + R2 1 处收敛到 3 处,",
+    "search3/search2/getSongsByGenre/getAlbumList 字母序全部改为索引排序 + SQL 分页。"
+  ],
+  "allow": [
+    {
+      "file": "backend/src/routes/rest/index.ts",
+      "rule": "R3",
+      "table": "songs",
+      "count": 1,
+      "reason": "getMusicDirectory/getAlbum 详情:Subsonic 规定不带 size 时返回该专辑全部曲目。作用域是单张专辑(几十首),不是全库,故保持全量;带上 size 时已走 limit/offset。"
+    },
+    {
+      "file": "backend/src/routes/rest/index.ts",
+      "rule": "R3",
+      "table": "artists",
+      "count": 2,
+      "reason": "getArtists/getIndexes:Subsonic 协议要求一次返回全量艺术家索引树(客户端据此做 A-Z 跳转与字母索引),无法分页。"
+    },
+    {
+      "file": "backend/src/routes/api/shared.ts",
+      "rule": "R3",
+      "table": "artists",
+      "count": 2,
+      "reason": "buildArtistList:搜索结果按「完全匹配 → 前缀 → 其余」分档后再 localeCompare,排序依赖 JS 文本规则;该函数已有进程内缓存(cacheKey 维度复用),摊销后不构成热点。"
+    }
+  ]
+}

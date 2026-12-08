@@ -309,6 +309,28 @@ jobs:
       - name: 校验预热器接线/TTL 过滤/单飞共享、聚合接口复用与权限、懒加载与尺寸、在途去重、首屏外呼分层
         run: node backend/scripts/check-home-perf.mjs
 
+  # 列表接口懒加载与索引纪律守卫(2026-12-08)。
+  # 事故背景:2026-11-13 df4475d1 给 buildSongsPage 的 WHERE 加了 kind='music'
+  # 分区过滤,使 2026-08-20 e0171a8d 为无限滚动补的 idx_songs_title 失宠 ——
+  # SQLite 改走 kind 索引 + USE TEMP B-TREE FOR ORDER BY,15 万行整表排序,
+  # 单块 4ms → 4049ms(约 1000 倍)。歌曲页滚动多块并发占满 Node 单线程,事件循环
+  # 被同步查询堵死,连 getCoverArt 都被拖到 5~10s,整页卡死。同期
+  # inArray(songs.groupId) 因 group_id 无索引走 SCAN(38 组 2.4~3.5s)。
+  # 这类退化**功能全对、测试全绿**,只有性能塌方,人眼 review 抓不住,必须 CI 硬拦。
+  # 三条纪律:①组内多源必须 group_key 索引 + group_id 精确过滤;②大表列表必须
+  # SQL 层分页(limit/offset);③排序必须下推 SQL 并为排序列建 (kind,列) 索引,
+  # 禁止"整表捞回 JS 排序"。后端一条守卫覆盖 Web / Flutter 客户端 / HA 卡片
+  # 三端共用的全部接口 —— 前端不得另做"先拉全量再切片"的兜底。
+  list-lazy-guard:
+    name: 列表接口懒加载与索引纪律守卫(全量提取/整表JS排序/group_id无索引/必需索引)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: 校验列表接口 SQL 层分页、排序下推索引、组内多源走 group_key、必需索引齐备
+        run: node backend/scripts/check-list-lazy.mjs
+      - name: 反向验证(四条规则改坏必红、改对必绿)
+        run: node backend/scripts/check-list-lazy.negtest.mjs
+
   # 媒体源扫描链路守卫(2026-10-19)。契约的共同点是**静默退化**:断开不报错、不会让任何既有
   # 动态用例变红,只是让前端「只有完成后才有最终态」或让每源定时增量扫描悄悄不触发 ——
   # 进度未落 queryable 状态、定时退回直调 runBatchJob 丢进度、并发让渡误落标记顶掉当日定时、
