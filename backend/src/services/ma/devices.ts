@@ -34,6 +34,9 @@ export interface MaDeviceSinks {
   airplay(devices: MaDiscoveredDevice[]): void;
   dlna(devices: MaDiscoveredDevice[]): void;
   sendspin(devices: MaDiscoveredDevice[]): void;
+  /** 快照未变化时的心跳刷新（可选）：AirPlay 内存表按 90s 无刷新判离线，
+   *  若只在签名变化时写表，MA 清单稳定后设备会被永久标离线（2026-12-08 真机）。 */
+  refresh?(devices: MaDiscoveredDevice[]): void;
 }
 
 type Rec = Record<string, unknown>;
@@ -259,7 +262,12 @@ export class MaDeviceSync {
     const result = await this.client.command("players/all");
     const devices = listDiscoveredDevices(result, this.cfg.allowlist);
     const signature = JSON.stringify(devices);
-    if (signature === this.lastSignature) return;
+    if (signature === this.lastSignature) {
+      // 快照没变也要刷一次 AirPlay 内存表的 lastSeen：该表 90s 不刷新就判离线，
+      // 而签名不变时不会再走 sink ⇒ 设备会永久显示掉线。
+      this.sinks.refresh?.(devices);
+      return;
+    }
     this.devices = devices;
     this.sinks.airplay(devices.filter((d) => d.kind === "airplay"));
     this.sinks.dlna(devices.filter((d) => d.kind === "dlna"));

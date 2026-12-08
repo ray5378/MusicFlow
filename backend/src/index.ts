@@ -671,6 +671,10 @@ const maStartup: Promise<unknown> = isMaBackend()
           qc.registerSendspinDevice(d.deviceId, d.name);
         }
       },
+      // 快照未变化时的心跳刷新：只刷 AirPlay 内存表的 lastSeen/available，不触发组对账。
+      refresh: (list) => {
+        syncAirPlayDevicesFromMa(list.filter((d) => d.kind === "airplay"));
+      },
     })
       .then((enabled) => {
         if (!enabled) return;

@@ -120,6 +120,12 @@ MA 镜像统一使用 `ghcr.io/ray5378/mf-ma:latest`（官方 MA + `ma_host.py` 
 
 ## 5. 回填记录（倒序）
 
+- **T9** 2026-12-08：`[ai]` MA 模式下 AirPlay 设备在 MF 里全部显示掉线（实际在线）。
+  - 症状：HiVi、MUZO 明明在线且组播正常（MA `players/all` 三项 protocol 均 `available=true`），MF 群组页/播放器页却显示离线；重启后短暂正常，90 秒后必然全掉。
+  - 根因：AirPlay 的可用性读的是本进程内存设备表（`airplay/discovery.ts::getAirPlayDevice`），该表按 `lastSeen > 90s` 判离线；MA 模式下这张表由 `syncAirPlayDevicesFromMa` 写，而 `MaDeviceSync.doSync` 只在 **MA 快照签名变化**时才调用 sink。快照一旦稳定（不再变化），sink 不再执行 ⇒ `lastSeen` 不刷新 ⇒ 90 秒后所有 AirPlay 设备被判离线，且签名永远不变 ⇒ 永久掉线。
+  - 修复：`ma/devices.ts` 增加可选 `refresh` sink，在每次成功对账（含签名未变化）时调用；`index.ts` 用它只刷新 AirPlay 内存表（`syncAirPlayDevicesFromMa`），不触发组对账。
+  - 真机证据（240，`ma-t34`）：部署后 T+30s 与 T+130s（超过 90s 阈值）两次查询，`airplay:00226C073ECC MUZO=True`、`airplay:00226CFFA0C0 HiVi H5MKII=True`、`sendspin:uS9Lg_... esp32-player2=True` 保持不变；`esp32-player-meet=False`（真实断电）。组状态持续 `PLAYING`。
+
 - **T8** 2026-12-08：`[ai]` 组成员状态变化不再打断组播放（设备切 AUX 触发整组被清）。
   - 症状：HiVi/MUZO 切到 AUX 输入后立刻（<1s）整组停止并切下一首；三台设备的活动协议被 MA 清掉，约 8s 后 MF 重新起播。
   - 取证路径：① MA 日志出现 `cmd_pause for player MUZO (unauthenticated)` → `Player MUZO is synced or grouped ... redirected the command to 全屋` → `Clearing active output protocol`（三台全部）；② MF 增加 MA 播放命令诊断日志后确认 MF **没有**向 MUZO 发过命令（只有发给组的 stop/seek，均带 `by user mfadmin`）；③ 抓包确认命令不是 MF 发出的（WS 客户端帧掩码不可读，但按时间顺序与 MA 日志一致）。
