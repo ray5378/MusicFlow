@@ -22,6 +22,22 @@ import {
 } from "../../services/player/rendererLifecycle.js";
 
 export function registerSendspin(app: Hono): void {
+// ==================== ⛔ DEPRECATED · MA-only 服务层清理 P3 ====================
+// 本文件 18 条 /v1/sendspin/* 路由属于「原生 Sendspin Server」的管理面
+// (配对 / 拨号 / 6053 密钥 / 禁用 / 删除)。MA-only 模式下(2026-12 v5.0.0 起):
+//  · 原生 sendspin server 不再启动 —— isSendspinEnabled() 读 plugins.sendspin-renderer.enabled,
+//    该内置渲染器已被 MA 渲染后端取代;getSendspinFront() 恒为 null。
+//  · 因此本文件所有端点天然恒空(clients → { clients:[], enabled:false })
+//    或返回 404 / no-bridge,不再是有效控制通道。
+//  · 前端入口已清理:播放器页(services/plugin/playerPage/*)在 MA 模式下只下发
+//    audio-output / airplay-latency,不再下发 pairing / esphome-key / device-volume action。
+//  · Sendspin 设备的发现、配对与推流现由 MA sendspin provider 承担
+//    (services/ma/devices.ts + ma/player.ts),对外 REST/WS 契约经 services/ma/** 与
+//    cachedDevices 继续提供。
+// 保留本文件仅为兼容旧契约与历史测试;P4「删空壳子树」时整体删除。
+// ⛔ 禁止在此新增业务逻辑 —— 所有 sendspin 能力改动一律落在 services/ma/**。
+// ===========================================================================
+
 app.get("/v1/sendspin/clients", async (c) => {
   const srv = sendspinServerOr404(c);
   if (!srv) return c.json({ clients: [], enabled: false });
