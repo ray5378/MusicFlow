@@ -18,19 +18,15 @@ import { sqlite } from "../db/index.js";
 import { createLogger } from "../utils/logger.js";
 import { getSetting, setSetting } from "./settings.js";
 // B1 边界：通知核心不直接 import services/airplay/*，数据源由 index.ts 注入。
-import { DEVICE_LAST_IP_SETTING_PREFIX, notifyAvailability, notifyDeviceList } from "./notifySources.js";
+import { DEVICE_LAST_IP_SETTING_PREFIX, notifyDeviceList } from "./notifySources.js";
 
 const log = createLogger("NOTIFY");
 
-/** 10 分钟提醒间隔(固定;用户只可配次数上限)。 */
-const REPEAT_INTERVAL_MS = 10 * 60 * 1000;
 /** 发送失败重试:固定 30s,最多共 5 次(首次 + 4 次重试)。 */
 const RETRY_INTERVAL_MS = 30 * 1000;
 const MAX_ATTEMPTS = 5;
 /** 单次 HTTP 超时。 */
 const SEND_TIMEOUT_MS = 10 * 1000;
-/** 恢复判定:健康需持续 60s(与子进程侧一致,主进程再做一次兜底)。 */
-const RECOVERY_STABLE_MS = 60 * 1000;
 
 export type NotifyEvent = "unavailable" | "recovered";
 
@@ -474,19 +470,6 @@ export function dispatchNotifyEvent(hook: NotifyHook, device: NotifyDevice, even
   void run();
 }
 
-interface DeviceNotifyState {
-  down: boolean;
-  downSince: number;
-  lastSentAt: number;
-  /** 已发送的 10 分钟提醒次数(首次立即通知不计入)。 */
-  sentCount: number;
-  lastRecoveredAtMs: number;
-  /** true = 首次判定不可用时 ping 不通(用户主动关机/断电),已抑制通知;
-   *  之后每 60s 复查 ping,能 ping 通但音频仍不可用 ⇒ 才是真故障,恢复通知链。 */
-  suppressed: boolean;
-  lastPingAt: number;
-}
-
 /** 设备 IP 解析:优先取 mDNS 发现到的最新地址(DHCP 换 IP 后会随设备重新广播更新),
  *  发现列表里没有该设备时回落到连接时记录的最近可达 IP。
  *  两者不一致时顺手刷新持久化值,保证重启/离线期间也有可用地址。 */
@@ -512,139 +495,4 @@ export function pingHost(ip: string): Promise<boolean> {
       resolve(!err);
     });
   });
-}
-
-let timer: NodeJS.Timeout | null = null;
-let ticking = false;
-const states = new Map<string, DeviceNotifyState>();
-
-/** 单轮扫描(导出便于单测)。
- *
- *  2026-12-02 追加用户要求:**发送「设备不可用」前必须 ping 得通**。
- *  设备被用户主动关机/拔电时,桥会话同样会判不可用 —— 若直接发 webhook,
- *  接收端(HA)会误以为故障并自动开机。因此:
- *    - 首次判定不可用但 ping 不通 ⇒ 判定为「主动关机」,不发送并标记 suppressed;
- *    - suppressed 期间每 60s 复查 ping,能 ping 通且仍不可用 ⇒ 才是真故障,开始通知;
- *    - 10 分钟提醒前也复查 ping,中途被关机则停止提醒。
- *  IP 来源 = bridgePrepare 连接时写入 settings 的最近可达 IP。 */
-export async function notifyMonitorTickOnce(): Promise<void> {
-  const now = Date.now();
-  const hooks = listNotifyHooks().filter((h) => h.enabled && h.url);
-  const avail = notifyAvailability();
-  if (!hooks.length) return;
-  const devices = new Map(listNotifyDevices().map((d) => [d.id, d]));
-  // 同一轮内多 hook 共用同一设备的 ping 结果,避免重复探活。
-  const pingCache = new Map<string, Promise<boolean>>();
-  const alive = (deviceId: string): Promise<boolean> => {
-    let p = pingCache.get(deviceId);
-    if (!p) {
-      p = pingHost(resolveNotifyDeviceIp(deviceId));
-      pingCache.set(deviceId, p);
-    }
-    return p;
-  };
-  const evaluate = async (hook: NotifyHook, deviceId: string) => {
-    const row = avail[deviceId];
-    if (!row) return;
-    const key = `${hook.id}:${deviceId}`;
-    const st = states.get(key);
-    if (row.availability === "unavailable") {
-      if (!st) {
-        const reachable = await alive(deviceId);
-        if (!reachable) {
-          states.set(key, {
-            down: true, downSince: now, lastSentAt: 0, sentCount: 0,
-            lastRecoveredAtMs: 0, suppressed: true, lastPingAt: now,
-          });
-          log.info(`[notify] 设备不可用但 ping 不通: hook=${hook.name} device=${deviceId} ip=${resolveNotifyDeviceIp(deviceId) || "-"} ⇒ 判为用户主动关机,不发送通知`);
-          return;
-        }
-        states.set(key, {
-          down: true, downSince: now, lastSentAt: now, sentCount: 0,
-          lastRecoveredAtMs: 0, suppressed: false, lastPingAt: now,
-        });
-        const dev = devices.get(deviceId);
-        if (dev) dispatchNotifyEvent(hook, dev, "unavailable");
-        log.warn(`[notify] 设备不可用(ping 通): hook=${hook.name} device=${deviceId}(首次通知已发送,之后每 10 分钟提醒)`);
-        return;
-      }
-      if (st.down && st.suppressed) {
-        if (now - st.lastPingAt < 60_000) return;
-        st.lastPingAt = now;
-        const reachable = await alive(deviceId);
-        if (!reachable) return;
-        // 设备恢复网络但仍不可用 ⇒ 真实卡死,开始通知。
-        st.suppressed = false;
-        st.lastSentAt = now;
-        const dev = devices.get(deviceId);
-        if (dev) dispatchNotifyEvent(hook, dev, "unavailable");
-        log.warn(`[notify] 设备恢复网络但仍不可用: hook=${hook.name} device=${deviceId} ⇒ 判定真实故障,开始通知`);
-        return;
-      }
-      if (now - st.lastSentAt >= REPEAT_INTERVAL_MS && (hook.repeatMax === 0 || st.sentCount < hook.repeatMax)) {
-        const reachable = await alive(deviceId);
-        if (!reachable) {
-          st.suppressed = true;
-          st.lastPingAt = now;
-          log.info(`[notify] 持续不可用但 ping 不通: hook=${hook.name} device=${deviceId} ⇒ 疑似用户关机,停止提醒`);
-          return;
-        }
-        st.lastSentAt = now;
-        st.sentCount += 1;
-        const dev = devices.get(deviceId);
-        if (dev) dispatchNotifyEvent(hook, dev, "unavailable");
-        log.warn(`[notify] 持续不可用提醒: hook=${hook.name} device=${deviceId} 第 ${st.sentCount}/${hook.repeatMax || "∞"} 次`);
-      }
-      return;
-    }
-    // availability = ok
-    if (!st?.down) return;
-    // 从未发过不可用通知(判定为用户主动关机)⇒ 恢复时也不发恢复通知,避免打扰。
-    if (st.suppressed) { states.delete(key); return; }
-    if (st.lastRecoveredAtMs === (row.recoveredAtMs || 0)) return;
-    if (row.recoveredAtMs > 0 && row.healthyForMs >= RECOVERY_STABLE_MS) {
-      st.lastRecoveredAtMs = row.recoveredAtMs;
-      const dev = devices.get(deviceId);
-      if (dev) dispatchNotifyEvent(hook, dev, "recovered");
-      states.delete(key);
-      log.info(`[notify] 设备恢复: hook=${hook.name} device=${deviceId}(恢复通知已发送)`);
-    }
-  };
-  for (const hook of hooks) {
-    if (hook.deviceIds.length === 0) {
-      await Promise.all(Object.keys(avail).map((deviceId) => evaluate(hook, deviceId)));
-    } else {
-      await Promise.all(hook.deviceIds.map((deviceId) => evaluate(hook, deviceId)));
-    }
-  }
-}
-
-/** 幂等启动(10s 一轮;bridgeStats 2s 一路,延迟足够小)。 */
-export function startNotifyMonitor(intervalMs = 10_000): void {
-  if (timer !== null) return;
-  timer = setInterval(() => {
-    // ping 是异步的,上一轮未结束就跳过本轮,避免并发重复发送。
-    if (ticking) return;
-    ticking = true;
-    void notifyMonitorTickOnce()
-      .catch((e: any) => {
-        log.warn(`[notify] 扫描失败(下轮重试): ${e?.message || e}`);
-      })
-      .finally(() => { ticking = false; });
-  }, intervalMs);
-  timer.unref?.();
-  log.info("[notify] 设备通知监控已启动");
-}
-
-export function stopNotifyMonitor(): void {
-  if (timer !== null) {
-    clearInterval(timer);
-    timer = null;
-  }
-}
-
-/** 测试复位。 */
-export function resetNotifyMonitorForTest(): void {
-  stopNotifyMonitor();
-  states.clear();
 }

@@ -1,10 +1,15 @@
 // ==================== 通知数据源中立注册表（B1 边界）====================
 //
 // 渲染器插件化边界 B1 要求：核心（services/notifications.ts 等）不得静态引用
-// services/airplay/* 的非类型导出。通知模块只需要两样东西：
-//   - AirPlay 设备列表（测试连接/设备下拉/报文）；
-//   - 桥设备可用性快照（通知状态机判据）。
+// services/airplay/* 的非类型导出。通知模块只需要一样东西：
+//   - AirPlay 设备列表（测试连接/设备下拉/报文）。
 // 这里只定义中立契约与注册点；真正实现由启动装配 index.ts（B1 永久豁免）注入。
+//
+// 2026-12-09（MA-Only 收口）：播放器掉线自动判定已整条摘除 —— 周期扫描、
+// 可用性快照（桥侧 A/B/C + 链路探活 D）与对应通知事件都不再存在，
+// 因此这里的契约只剩「设备列表」一项。webhook 框架（hook 增删改、测试发送、
+// 投递记录）保留不变。
+//
 // 常量与 control.ts 同源：`DEVICE_LAST_IP_SETTING_PREFIX` 唯一定义在这里，
 // 由 control.ts 反向引用，避免两侧漂移。
 
@@ -21,17 +26,8 @@ export interface NotifyDeviceSource {
   available?: boolean;
 }
 
-/** 可用性快照行（与 bridgeHealth.BridgeAvailabilityRow 的结构兼容）。 */
-export interface NotifyAvailabilityRow {
-  availability: "ok" | "unavailable";
-  unavailableSinceMs?: number;
-  recoveredAtMs: number;
-  healthyForMs: number;
-}
-
 export interface NotifySources {
   listDevices(): NotifyDeviceSource[];
-  availability(): Record<string, NotifyAvailabilityRow>;
 }
 
 let sources: NotifySources | null = null;
@@ -44,9 +40,4 @@ export function registerNotifySources(next: NotifySources): void {
 /** 当前设备列表（未注入时返回空数组，服务仍可启动）。 */
 export function notifyDeviceList(): NotifyDeviceSource[] {
   return sources ? sources.listDevices() : [];
-}
-
-/** 当前可用性快照（未注入时返回空对象）。 */
-export function notifyAvailability(): Record<string, NotifyAvailabilityRow> {
-  return sources ? sources.availability() : {};
 }

@@ -1,7 +1,7 @@
 // 2026-12-02 音流页「通知」全链路回归:
 //   ① 地址规范化/HA 识别;② 报文契约;③ CRUD;④ 真实 HTTP 发送(成功/5xx/拒绝/超时);
-//   ⑤ 测试连接;⑥ 设备 IP 解析;⑦ 监控状态机(首次/提醒上限/恢复/ping 抑制与中途关机);
-//   ⑧ 发送失败 30s×5 重试与投递记录。
+//   ⑤ 测试连接;⑥ 设备 IP 解析;⑦ 发送失败 30s×5 重试与投递记录。
+// 2026-12-09（MA-Only）:⑦ 监控状态机（周期扫描/掉线判定）已整条摘除,对应断言随之删除。
 import "../plugins/_env.js";
 
 import http from "node:http";
@@ -36,16 +36,13 @@ import {
   listNotifyDeliveries,
   listNotifyHooks,
   normalizeNotifyUrl,
-  notifyMonitorTickOnce,
   pingHost,
   postNotifyJson,
-  resetNotifyMonitorForTest,
   resolveNotifyDeviceIp,
   testNotifyHook,
   updateNotifyHook,
   type NotifyDevice,
 } from "../../src/services/notifications.js";
-import { bridgeAvailability } from "../../src/services/airplay/bridgeHealth.js";
 import {
   addPersistedAirPlayDevice,
   getAirPlayDevices,
@@ -55,11 +52,8 @@ import { setSetting } from "../../src/services/settings.js";
 import { DEVICE_LAST_IP_SETTING_PREFIX, listAirPlayDevices } from "../../src/services/airplay/control.js";
 import { registerNotifySources } from "../../src/services/notifySources.js";
 
-// B1:生产由 index.ts 注入数据源;测试等价接线(设备列表 + 可用性快照)。
-registerNotifySources({
-  listDevices: listAirPlayDevices,
-  availability: () => bridgeAvailability.all(),
-});
+// B1:生产由 index.ts 注入数据源;测试等价接线(仅设备列表 —— 可用性快照已随掉线判定摘除)。
+registerNotifySources({ listDevices: listAirPlayDevices });
 
 interface TestServer {
   url: string;
@@ -122,24 +116,7 @@ function addDev(id = "dev-1", host = "127.0.0.1"): void {
   });
 }
 
-function markAvail(
-  id: string,
-  availability: "ok" | "unavailable",
-  extra: Partial<{ unavailableSinceMs: number; recoveredAtMs: number; healthyForMs: number }> = {},
-): void {
-  bridgeAvailability.record(id, {
-    availability,
-    unavailableSinceMs: 0,
-    recoveredAtMs: 0,
-    healthyForMs: 0,
-    consecutiveRebuildFailures: 0,
-    ...extra,
-  });
-}
-
 beforeEach(() => {
-  resetNotifyMonitorForTest();
-  bridgeAvailability.reset();
   for (const h of listNotifyHooks()) deleteNotifyHook(h.id);
   for (const d of getAirPlayDevices()) removeAirPlayDevice(d.id);
   pingState.fail = false;
@@ -148,7 +125,6 @@ beforeEach(() => {
 });
 
 afterEach(async () => {
-  resetNotifyMonitorForTest();
   vi.useRealTimers();
   vi.restoreAllMocks();
   while (servers.length) await servers.pop()!.close();
@@ -332,105 +308,6 @@ describe("pingHost", () => {
     expect(await pingHost("127.0.0.1")).toBe(true);
     pingState.fail = true;
     expect(await pingHost("127.0.0.1")).toBe(false);
-  });
-});
-
-describe("监控状态机", () => {
-  it("★ ping 不通 ⇒ 抑制不发送;恢复网络后补发,并走 10 分钟提醒 + 恢复通知", async () => {
-    const srv = await startServer({ status: 200 });
-    const hook = createNotifyHook("u1", { name: "客厅断电重启", url: srv.url, deviceIds: ["dev-1"], repeatMax: 6 });
-    addDev("dev-1");
-    const base = Date.now();
-    let t = base;
-    const spy = vi.spyOn(Date, "now").mockImplementation(() => t);
-
-    pingState.fail = true;
-    markAvail("dev-1", "unavailable", { unavailableSinceMs: t });
-    await notifyMonitorTickOnce();
-    expect(srv.count).toBe(0);
-
-    t = base + 61_000;
-    await notifyMonitorTickOnce();
-    expect(srv.count).toBe(0);
-
-    pingState.fail = false;
-    t = base + 122_000;
-    await notifyMonitorTickOnce();
-    await waitUntil(() => srv.count === 1, "首次补发");
-
-    t = base + 122_000 + 10 * 60 * 1000;
-    markAvail("dev-1", "unavailable", { unavailableSinceMs: base });
-    await notifyMonitorTickOnce();
-    await waitUntil(() => srv.count === 2, "10 分钟提醒");
-
-    t += 1_000;
-    markAvail("dev-1", "ok", { recoveredAtMs: t, healthyForMs: 60_000 });
-    await notifyMonitorTickOnce();
-    await waitUntil(() => listNotifyDeliveries(hook.id).length === 3, "恢复通知落库");
-
-    const events = listNotifyDeliveries(hook.id).map((d) => d.event);
-    expect(events).toEqual(["recovered", "unavailable", "unavailable"]);
-    spy.mockRestore();
-  });
-
-  it("提醒次数上限:repeatMax=1 ⇒ 首次 + 1 次提醒后不再发", async () => {
-    const srv = await startServer({ status: 200 });
-    const hook = createNotifyHook("u1", { name: "限次", url: srv.url, deviceIds: ["dev-1"], repeatMax: 1 });
-    addDev("dev-1");
-    const base = Date.now();
-    let t = base;
-    vi.spyOn(Date, "now").mockImplementation(() => t);
-
-    markAvail("dev-1", "unavailable", { unavailableSinceMs: t });
-    await notifyMonitorTickOnce();
-    await waitUntil(() => srv.count === 1, "首次");
-
-    t = base + 10 * 60 * 1000;
-    await notifyMonitorTickOnce();
-    await waitUntil(() => listNotifyDeliveries(hook.id).length === 2, "第 1 次提醒");
-
-    t = base + 20 * 60 * 1000;
-    await notifyMonitorTickOnce();
-    await new Promise<void>((r) => setImmediate(r));
-    expect(srv.count).toBe(2);
-    expect(listNotifyDeliveries(hook.id).length).toBe(2);
-  });
-
-  it("提醒前被关机(ping 不通)⇒ 停发并抑制;重新 ping 通后恢复通知链", async () => {
-    const srv = await startServer({ status: 200 });
-    createNotifyHook("u1", { name: "中途关机", url: srv.url, deviceIds: ["dev-1"], repeatMax: 6 });
-    addDev("dev-1");
-    const base = Date.now();
-    let t = base;
-    vi.spyOn(Date, "now").mockImplementation(() => t);
-
-    markAvail("dev-1", "unavailable", { unavailableSinceMs: t });
-    await notifyMonitorTickOnce();
-    await waitUntil(() => srv.count === 1, "首次");
-
-    pingState.fail = true;
-    t = base + 10 * 60 * 1000;
-    await notifyMonitorTickOnce();
-    await new Promise<void>((r) => setImmediate(r));
-    expect(srv.count).toBe(1);
-
-    t = base + 10 * 60 * 1000 + 61_000;
-    await notifyMonitorTickOnce();
-    expect(srv.count).toBe(1);
-
-    pingState.fail = false;
-    t += 61_000;
-    await notifyMonitorTickOnce();
-    await waitUntil(() => srv.count === 2, "恢复网络后补发");
-  });
-
-  it("不监控未在播设备:没有 availability 行 ⇒ 不发送", async () => {
-    const srv = await startServer({ status: 200 });
-    createNotifyHook("u1", { name: "空闲", url: srv.url, deviceIds: ["dev-1"] });
-    addDev("dev-1");
-    await notifyMonitorTickOnce();
-    await new Promise<void>((r) => setImmediate(r));
-    expect(srv.count).toBe(0);
   });
 });
 
