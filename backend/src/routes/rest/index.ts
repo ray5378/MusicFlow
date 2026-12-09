@@ -3027,6 +3027,14 @@ async function serveMemStreamResponse(
 // 只是把时机从「mint 时」挪到「请求时」—— 这正是「跨重启有效」的来源。
 // ⚠️ 必须单飞:MA 拉不到流时每 10s 重试一次,并发多份整曲下载会把上游打满。
 const songMemInflight = new Map<string, Promise<{ buf: Buffer; mime?: string } | null>>();
+// 回源登记的随机 token 按 songId 记住(2026-12-10)。
+// 只靠 `songMemInflight` 挡不住这一种:MA 的 Queue Flow 会对同一条 URL 连着发多次
+// Range(240 实测 500ms 内 3 次),而前一次的 inflight 在几百毫秒内就完成了 —— 后到的
+// 请求既 inflight miss、`prefetchToken(songId)` 也 miss(这条路径不在预取缓存里),
+// 于是整曲 15MB 被反复回源。这里把登记出来的 token 记下来,后续请求直接命中内存表。
+// 条目被 TTL 回收时 resolveMemStream 返回 null,这里顺手清掉那条映射(见下)。
+const songMemTokens = new Map<string, string>();
+const SONG_MEM_TOKEN_MAX = 64;
 
 async function ensureSongMemStream(songId: string): Promise<{ buf: Buffer; mime?: string } | null> {
   const [{ prefetchToken }, { resolveMemStream, registerMemStream }] = await Promise.all([
@@ -3038,6 +3046,12 @@ async function ensureSongMemStream(songId: string): Promise<{ buf: Buffer; mime?
   if (hit) {
     log.info(`[membuf] 稳定地址命中预取 song=${songId} bytes=${hit.buf.length}`);
     return hit;
+  }
+  const knownToken = songMemTokens.get(songId);
+  if (knownToken) {
+    const known = resolveMemStream(knownToken);
+    if (known) return known;
+    songMemTokens.delete(songId);
   }
   const pending = songMemInflight.get(songId);
   if (pending) return pending;
@@ -3057,6 +3071,15 @@ async function ensureSongMemStream(songId: string): Promise<{ buf: Buffer; mime?
     const mime = MIME_MAP[row.suffix || ""] || "audio/flac";
     // 登记一次,后续 Range 重连(seek / 输入定位)走内存,不再回源。
     const token = registerMemStream(bytes, mime, { songId });
+    if (token) {
+      // 记住 songId → token:MA 的 Queue Flow 会分段重连同一条 URL,记下来才能命中内存。
+      songMemTokens.delete(songId);
+      songMemTokens.set(songId, token);
+      if (songMemTokens.size > SONG_MEM_TOKEN_MAX) {
+        const oldest = songMemTokens.keys().next().value;
+        if (oldest) songMemTokens.delete(oldest);
+      }
+    }
     log.info(
       `[membuf] 稳定地址回源 song=${songId} bytes=${bytes.length} mime=${mime} 登记=${token ? "ok" : "无空位(直出)"}`,
     );

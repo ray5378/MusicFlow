@@ -54,7 +54,15 @@ export async function startMaRuntime(): Promise<boolean> {
     void getMaDeviceSync()
       ?.syncNow()
       .catch(() => {})
-      .finally(() => resyncMaGroups(0));
+      .finally(() => {
+        void resyncMaGroups(0);
+        // [B 方案 2026-12-10] 台账就绪后把存量音色推一遍 MA。
+        // 每次连接（首连 / 断线重连 / MA 容器重建后 universal id 全部重生成）都要
+        // 重新对齐 —— DSP 配置留在 MF，执行方是 MA，两边不共享存储。
+        void import("./dsp.js")
+          .then((m) => m.syncAllDspToMa())
+          .catch(() => {});
+      });
   });
   startMaGroupSync();
   const cfg = loadMaConfig();

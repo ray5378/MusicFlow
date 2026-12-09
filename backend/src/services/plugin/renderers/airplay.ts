@@ -11,7 +11,7 @@
 // DLNA is untouched — this is a fully parallel subsystem.
 
 import { listAirPlayDevices, hasAirPlayDevice } from "../../../services/airplay/control.js";
-import { createAirPlaySession } from "../../../services/airplay/session.js";
+import { mintStableMemStreamUrl } from "../../../services/source/stableStreamToken.js";
 import { isMaBackend } from "../../../services/ma/config.js";
 import { createMaProtocolPlayer } from "../../../services/ma/player.js";
 import { canUseRenderer } from "../../../services/access.js";
@@ -139,7 +139,12 @@ export const airplayRendererPlugin: RendererPlugin = {
     if (!hasAirPlayDevice(deviceId)) return null;
     // MA 模式：设备发现/推流/控制都由 MA 执行，本进程只提供出流 URL。
     return createMaProtocolPlayer("airplay", deviceId, {
-      mint: (item, baseUrl) => createAirPlaySession(item.songId, deviceId, baseUrl).streamUrl,
+      // [B 方案 2026-12-10] 交给 MA 的是**原始字节**（`/rest/membuf/<签名>`）。
+      // 旧实现走 MF 自己的 `/rest/airplay/stream/:token`：那条会把 MF 的解码 + 转码 +
+      // `-af`（含 DSP、变速）整链跑一遍，MA 再处理一次 ⇒ 双重处理，而且 MA 的
+      // output plan 反而被跳过（DSP 只在 MF 这边生效，MA 侧那份是死的）。
+      // 归位后：MF 只交付源字节，解码/音色/编码全部由 MA 的 output plan 负责。
+      mint: (item, baseUrl) => mintStableMemStreamUrl(baseUrl, item.songId),
     });
   },
   /**

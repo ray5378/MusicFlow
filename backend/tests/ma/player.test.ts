@@ -57,7 +57,7 @@ afterEach(() => {
 });
 
 describe("createMaProtocolPlayer", () => {
-  it("playMedia 走 player_queues/play_media + builtin track 包装 + passthrough 标记", async () => {
+  it("playMedia 走 player_queues/play_media + builtin track 包装 + 协议格式标记（不再盖 passthrough）", async () => {
     runtime.client = fakeClient(() => undefined);
     const player = createMaProtocolPlayer("dlna", "study", {
       mint: () => "http://mf.local/rest/dlna/stream/tok",
@@ -70,8 +70,12 @@ describe("createMaProtocolPlayer", () => {
     );
 
     expect(result.mediaUri).toBe(
-      "http://mf.local/rest/dlna/stream/tok?musicflow_passthrough=1&musicflow_dlna_mime=audio%2Fflac",
+      "http://mf.local/rest/dlna/stream/tok?musicflow_dlna_mime=audio%2Fflac",
     );
+    // [B 方案 2026-12-10] 不再盖 `musicflow_passthrough=1`：那个标记让 shim 的
+    // `resolve_stream_url()` 原样返回 URI、跳过 MA 的 `/flow/` 通路；而 `/flow/`
+    // 正是 output plan（解码 → DSP → 编码）生效的地方，跳过它 = 音色在 MA 侧永远是死的。
+    expect(result.mediaUri).not.toContain("musicflow_passthrough");
     const [name, args] = runtime.client!.command.mock.calls[0]!;
     expect(name).toBe("player_queues/play_media");
     expect(args).toMatchObject({ queue_id: "up-study" });

@@ -44,11 +44,22 @@ describe("MA 适配层 mint 交出稳定签名地址(2026-12-08 重启后 403 �
     });
   }
 
-  it("DLNA 渲染器(MA 分支)同口径:签名 cast 地址", () => {
+  it("DLNA 渲染器(MA 分支):签名 mem 地址(B 方案后三协议统一原始字节)", () => {
     const code = src("src/services/plugin/renderers/dlna.ts");
-    expect(code).toMatch(/mintStableCastStreamUrl\(baseUrl,\s*item\.songId,\s*deviceId\)/);
+    // [B 方案 2026-12-10] 不再交 cast 地址:`/rest/dlna/stream` 会把 MF 的解码 +
+    // 转码 + `-af` 整链跑一遍,MA 再处理一次就是双重处理,而且 MA 的 output plan
+    // 反而被跳过(音色只在 MF 侧生效、在 MA 侧是死的)。现在只交原始字节。
+    expect(code).toMatch(/mintStableMemStreamUrl\(baseUrl,\s*item\.songId\)/);
+    expect(code).not.toMatch(/mintStableCastStreamUrl\(/);
     // 旧的进程内会话表 mint 不得回潮(重启后整表清空)
     expect(code).not.toMatch(/mint:\s*\(item, baseUrl\) => createCastSession\(/);
+  });
+
+  it("AirPlay 渲染器(MA 分支):签名 mem 地址(不再走 MF 自己的 airplay/stream)", () => {
+    const code = src("src/services/plugin/renderers/airplay.ts");
+    expect(code).toMatch(/mintStableMemStreamUrl\(baseUrl,\s*item\.songId\)/);
+    // 不得回潮到 `/rest/airplay/stream`(MF 自己解码 + 转码 + `-af` 的旧链)
+    expect(code).not.toMatch(/createAirPlaySession\(item\.songId/);
   });
 
   it("路由侧:两条出流端都认签名 token,并单飞回源", () => {

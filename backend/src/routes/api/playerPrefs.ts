@@ -29,6 +29,8 @@ import {
   setPlayerPageLayout,
   setPlayerRate,
 } from "./shared.js";
+// [B 方案 2026-12-10] 音色配置保存后推给 MA 执行（配置权威在 MF、执行在 MA）。
+import { pushDspToMa } from "../../services/ma/dsp.js";
 
 export function registerPlayerPrefs(app: Hono): void {
 app.get("/v1/player-prefs/hidden", (c) => {
@@ -140,6 +142,11 @@ app.put("/v1/player-prefs/dsp/:peerId", permMiddleware(PERM.RENDERER_USE), async
   const body = await c.req.json().catch(() => null);
   try {
     const config = setPlayerDspConfig(raw, body);
+    // [B 方案 2026-12-10] 配置权威在 MF、执行在 MA：三条协议的音频处理都在 MA 的
+    // output plan 里（SPEC.md §1.9），保存后**异步**推过去。刻意不 await、也不因它
+    // 失败改返回码 —— 音色是偏好，MA 暂时不在线不该让「保存设置」报 500；
+    // 连接恢复后 `syncAllDspToMa()` 会补一次全量对账。
+    void pushDspToMa(raw, config).catch(() => {});
     return c.json({ ok: true, peerId: raw, config });
   } catch {
     return c.json(apiError(BusinessErrorCode.INTERNAL, "errors.dsp.saveFailed"), 500);

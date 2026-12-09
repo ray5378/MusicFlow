@@ -280,6 +280,12 @@ export class MaDeviceSync {
     this.sinks.sendspin(devices.filter((d) => d.kind === "sendspin"));
     // sink 全部成功后才记住签名：任一写表失败时下一轮还会重试，而不是被跳过。
     this.lastSignature = signature;
+    // [B 方案 2026-12-10] 台账变了（设备上线/离线、或 MA 容器重建导致 universal id
+    // 全部重生成）⇒ 把存量音色重推一遍。签名不变时不触发，所以不是热路径开销。
+    // 动态 import 规避 ma/devices → ma/dsp → ma/player → ma/runtime 的初始化环。
+    void import("./dsp.js")
+      .then((m) => m.syncAllDspToMa())
+      .catch(() => {});
   }
 
   private async safeSync(label: string): Promise<void> {

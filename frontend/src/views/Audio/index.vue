@@ -496,10 +496,11 @@ function isPassBand(type: string): boolean {
 
 /** 可选设备列表（来自播放器 store：REST /v1/peers + WS 心跳共同维护）。
  *
- *  2026-12-09（MA-Only 收口）：只列「经本机出流」的单设备。
+ *  2026-12-10（B 方案）：只列「能单独生效」的单设备。
  *  判据收在 `utils/playerTargetMeta.ts:isServerPipelinePeer`（B10 白名单文件），
- *  这里不写协议字面量：组与 Sendspin 设备的音色/采样率不经过本机滤镜链，
- *  列出来就是让用户白配，故一律剔除。 */
+ *  这里不写协议字面量。AirPlay / DLNA / Sendspin 三条协议的音频处理都已归
+ *  MA 的 output plan，音色对它们都生效；只有「组」仍不列 —— 组的音色要挂到
+ *  MA syncgroup 的 leader 上，本端口径未覆盖，列出来就是让用户白配。 */
 const dspDevices = computed(() =>
   (playerStore.peers as any[])
     .filter((p) => typeof p?.peerId === "string" && p.peerId)

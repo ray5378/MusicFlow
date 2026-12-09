@@ -96,7 +96,11 @@ export function isCastTarget(p: PeerMetaLike | null | undefined): boolean {
 export function isServerPipelinePeer(p: PeerMetaLike | null | undefined): boolean {
   if (!p || p.kind === "local") return false;
   const proto = peerTargetMeta(p).protocol;
-  return proto !== "group" && proto !== "sendspin";
+  // [B 方案 2026-12-10] Sendspin 也归 MA 的 output plan
+  // （MA `providers/sendspin/playback.py` 同样调 `get_player_output_plan()`），
+  // 音色在它身上一样生效 —— 不再剔除。仍剔除 group：组要挂到 MA syncgroup 的
+  // leader 上，本端口径未覆盖，先不放进选择器（免得用户配了不生效）。
+  return proto !== "group";
 }
 
 /** 目标是否声明了某个能力位。 */

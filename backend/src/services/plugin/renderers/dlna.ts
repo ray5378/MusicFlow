@@ -19,7 +19,7 @@ import {
   deviceDisplayName,
   createDlnaProtocolPlayer,
 } from "../../../services/dlna/control.js";
-import { mintStableCastStreamUrl } from "../../../services/source/stableStreamToken.js";
+import { mintStableMemStreamUrl } from "../../../services/source/stableStreamToken.js";
 import { markStaleDevices } from "../../../services/dlna/discovery.js";
 import { isMaBackend } from "../../../services/ma/config.js";
 import { createMaProtocolPlayer } from "../../../services/ma/player.js";
@@ -130,7 +130,10 @@ export const dlnaRendererPlugin: RendererPlugin = {
         // "Error opening input file ... 403 Forbidden"，token 一字不差)。
         // 改无状态签名 URL：同一 (歌, 设备) 恒定；出流时按 songId 现解析音源。
         // 见 services/source/stableStreamToken.ts + 文档 §7.1-G。
-        mint: (item, baseUrl) => mintStableCastStreamUrl(baseUrl, item.songId, deviceId),
+        // [B 方案 2026-12-10] 与 AirPlay 同口径：给 MA 原始字节（`/rest/membuf/<签名>`），
+        // 转码 / DSP / 编码全归 MA 的 output plan。DIDL 需要的 MIME 仍经 query 的
+        // `musicflow_dlna_mime` 传给 shim（shim 只改 DIDL 元数据，不碰流）。
+        mint: (item, baseUrl) => mintStableMemStreamUrl(baseUrl, item.songId),
         query: (item) => ({ musicflow_dlna_mime: item.mime || "audio/flac" }),
       });
     }

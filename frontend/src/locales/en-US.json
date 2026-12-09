@@ -168,8 +168,8 @@
     },
     "dsp": {
       "title": "Tone (per device)",
-      "desc": "EQ and gain saved per device, applied from the next playback. Leave everything at 0 for no processing at all (zero overhead). While devices are grouped, a member's own tone settings are disabled.",
-      "scope": "Applies only to AirPlay / DLNA devices that are not part of any group. Once a device joins a group its own tone settings are disabled (grouped playback is handled as a whole, matching Music Assistant). Sendspin devices are fed raw bytes by MA and never enter this filter chain. Only devices where the setting actually applies are listed below.",
+      "desc": "EQ and gain saved per device, applied from the next playback. Leave everything at 0 for no processing at all (zero overhead). The tone is applied by Music Assistant (decoding and tone shaping both happen on the MA side). While devices are grouped, a member's own tone settings are disabled.",
+      "scope": "Applies to individual AirPlay / DLNA / Sendspin devices that are not part of any group; the tone is applied by Music Assistant. Once a device joins a group its own tone settings are disabled (grouped playback is handled as a whole, matching Music Assistant). Local players (browser / app) are still processed by MusicFlow and are not listed here. Only devices where the setting actually applies are listed below.",
       "device": "Target device",
       "devicePlaceholder": "Select a device",
       "noDevice": "No devices available",

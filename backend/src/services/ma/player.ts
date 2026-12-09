@@ -86,10 +86,15 @@ export async function resolvePlayerId(kind: MaDeviceKind, deviceId: string): Pro
   throw new Error(`MA 中找不到设备 ${kind}:${deviceId}`);
 }
 
-/** 给设备侧 URL 盖 passthrough / 协议格式标记（MA shim 从 query 读）。 */
+/** 给设备侧 URL 盖协议格式标记（MA shim 从 query 读）。
+ *
+ *  [B 方案 2026-12-10] 不再盖 `musicflow_passthrough=1`：那个标记的作用是让 shim
+ *  的 `resolve_stream_url()` 原样返回 URI、**跳过 MA 的 `/flow/` 通路** —— 而
+ *  `/flow/` 正是 MA 应用 output plan（解码 → DSP → 编码）的地方。撤掉它之后，
+ *  MA 走自己的标准播放通路，音色等处理才真正生效。
+ *  详见 mf-ma/SPEC.md 的补丁准入清单与 MusicFlow/SPEC.md §1.9。 */
 function decorateUri(uri: string, query: Record<string, string>): string {
   const parsed = new URL(uri);
-  parsed.searchParams.set("musicflow_passthrough", "1");
   for (const [key, value] of Object.entries(query)) {
     if (value) parsed.searchParams.set(key, value);
   }
