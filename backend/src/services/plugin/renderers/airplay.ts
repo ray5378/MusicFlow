@@ -11,7 +11,6 @@
 // DLNA is untouched — this is a fully parallel subsystem.
 
 import { listAirPlayDevices, hasAirPlayDevice } from "../../../services/airplay/control.js";
-import { createAirPlayPlayerForDevice } from "../../../services/airplay/protocolPlayer.js";
 import { createAirPlaySession } from "../../../services/airplay/session.js";
 import { isMaBackend } from "../../../services/ma/config.js";
 import { createMaProtocolPlayer } from "../../../services/ma/player.js";
@@ -132,16 +131,16 @@ export const airplayRendererPlugin: RendererPlugin = {
    */
   createPlayer(protocol, deviceId: string) {
     if (protocol !== "airplay") return null;
-    // 未配置 MA：投屏链路整体不启用（播放器页为空，提示去插件页配置）。
+    // [MA-Only 2026-12-09] 未配置 MA 时投屏链路整体不启用（播放器页为空，提示去插件页配置）。
+    // 这一条 `return null` 使原先末尾的 `createAirPlayPlayerForDevice(deviceId)` 分支
+    // **永不可达**（native AirPlay 播放器在 MA-Only 下属待删死代码，不是回退路径），
+    // 已随本批摘除；同时把第二层冗余的 `if (isMaBackend())` 拍平。
     if (!isMaBackend()) return null;
     if (!hasAirPlayDevice(deviceId)) return null;
     // MA 模式：设备发现/推流/控制都由 MA 执行，本进程只提供出流 URL。
-    if (isMaBackend()) {
-      return createMaProtocolPlayer("airplay", deviceId, {
-        mint: (item, baseUrl) => createAirPlaySession(item.songId, deviceId, baseUrl).streamUrl,
-      });
-    }
-    return createAirPlayPlayerForDevice(deviceId);
+    return createMaProtocolPlayer("airplay", deviceId, {
+      mint: (item, baseUrl) => createAirPlaySession(item.songId, deviceId, baseUrl).streamUrl,
+    });
   },
   /**
    * 阶段 5.4 / V19:设备健康。三种「不出声」在这里可区分:
