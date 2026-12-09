@@ -16,7 +16,7 @@ export interface PlayerTargetMeta {
   canGroup: boolean;
   actions: { scan: boolean; pair: boolean; settings: boolean };
   capabilities: string[];
-  /** 目标级告警(i18n key 列表):如 groups.airplayNoTiming = 不发 timing 的 AP1 设备。 */
+  /** 目标级告警(i18n key 列表)。当前无内置生产者，保留协议位供渲染器插件扩展。 */
   warnings: string[];
 }
 
@@ -77,6 +77,26 @@ export function canJoinGroup(p: PeerMetaLike | null | undefined): boolean {
 export function isCastTarget(p: PeerMetaLike | null | undefined): boolean {
   if (!p || p.kind === "local") return false;
   return peerTargetMeta(p).remote;
+}
+
+/**
+ * 是否为「状态与出流都由服务端本进程负责」的单设备目标 —— 即音效页里的
+ * 「音色 / 输出采样率」能真正生效的对象。
+ *
+ * 2026-12-09(MA-Only 收口):出流分两条路 ——
+ *   · AirPlay / DLNA 单设备:MA 拉 `/rest/airplay/stream` 或 `/rest/dlna/stream`,
+ *     字节由本机 ffmpeg 管道生成,响度 / 音色 / 采样率都在链上,设置有效;
+ *   · Sendspin 设备、以及组:MA 直接拉 `/rest/membuf` 取原始字节(组的音色改由
+ *     组内 leader 设备的配置承担,`group:<gid>` 的键已无消费者),本机不做任何
+ *     滤镜,配了也不生效,故不把它列为可配置对象。
+ *   · local(本机实例)永远不在其中:它自己解码播放,不经过服务端出流管道。
+ *
+ * 协议字面量只允许出现在本文件(B10 守卫的唯一白名单),页面一律调这个判据。
+ */
+export function isServerPipelinePeer(p: PeerMetaLike | null | undefined): boolean {
+  if (!p || p.kind === "local") return false;
+  const proto = peerTargetMeta(p).protocol;
+  return proto !== "group" && proto !== "sendspin";
 }
 
 /** 目标是否声明了某个能力位。 */

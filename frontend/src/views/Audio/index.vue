@@ -10,6 +10,7 @@
     <el-card v-if="authStore.isAdmin">
       <h3>{{ t('settings.normalization.title') }}</h3>
       <div class="card-desc">{{ t('settings.normalization.desc') }}</div>
+      <div class="card-desc">{{ t('settings.normalization.scope') }}</div>
 
       <div class="setting-item">
         <div class="setting-label">
@@ -71,6 +72,7 @@
         <div class="setting-label">
           <div class="title">{{ t('settings.pipeline.flow') }}</div>
           <div class="desc">{{ t('settings.pipeline.flowDesc') }}</div>
+          <div class="desc">{{ t('settings.pipeline.flowScope') }}</div>
         </div>
         <div class="setting-value"><el-switch v-model="flowForm.enabled" :disabled="!pipelineSwitches.enabled" @change="saveAudio" /></div>
       </div>
@@ -125,6 +127,7 @@
     <el-card class="mt-card">
       <h3>{{ t('settings.dsp.title') }}</h3>
       <div class="card-desc">{{ t('settings.dsp.desc') }}</div>
+      <div class="card-desc">{{ t('settings.dsp.scope') }}</div>
       <div class="setting-item">
         <div class="setting-label">
           <div class="title">{{ t('settings.dsp.device') }}</div>
@@ -258,6 +261,7 @@ import api from "@/api";
 import { useAuthStore } from "@/stores/auth";
 import { usePlayerStore } from "@/stores/player";
 import { apiErrorText } from "@/utils/apiError";
+import { isServerPipelinePeer } from "@/utils/playerTargetMeta";
 
 const { t } = useI18n();
 const authStore = useAuthStore();
@@ -490,10 +494,16 @@ function isPassBand(type: string): boolean {
   return type === "high_pass" || type === "low_pass";
 }
 
-/** 可选设备列表（来自播放器 store：REST /v1/peers + WS 心跳共同维护）。 */
+/** 可选设备列表（来自播放器 store：REST /v1/peers + WS 心跳共同维护）。
+ *
+ *  2026-12-09（MA-Only 收口）：只列「经本机出流」的单设备。
+ *  判据收在 `utils/playerTargetMeta.ts:isServerPipelinePeer`（B10 白名单文件），
+ *  这里不写协议字面量：组与 Sendspin 设备的音色/采样率不经过本机滤镜链，
+ *  列出来就是让用户白配，故一律剔除。 */
 const dspDevices = computed(() =>
   (playerStore.peers as any[])
     .filter((p) => typeof p?.peerId === "string" && p.peerId)
+    .filter((p) => isServerPipelinePeer(p))
     .map((p) => ({ peerId: p.peerId as string, label: playerStore.getPeerName(p.peerId) || p.name || p.peerId })),
 );
 const dspDeviceLabel = computed(() => dspDevices.value.find((d) => d.peerId === dspPeerId.value)?.label || "");

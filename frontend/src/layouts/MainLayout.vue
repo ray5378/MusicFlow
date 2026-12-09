@@ -249,9 +249,6 @@
               <el-button class="peer-switch-btn" size="small" :data-tip="t('layout.transferPlaybackBtn')">
                 <MfIcon name="Speaker" class="peer-switch-icon"  />
                 <span class="peer-switch-label">{{ playerStore.currentPeerName }}</span>
-                <el-tooltip v-if="currentPeerIncompatible" :content="t('groups.airplayNoTimingHint')" placement="top">
-                  <span class="peer-incompat-tag">{{ t('groups.airplayNoTiming') }}</span>
-                </el-tooltip>
               </el-button>
             </template>
           <PlayerSwitcher @close="peerSwitcherVisible = false" />
@@ -468,7 +465,6 @@ import api from "@/api";
 import { usePagedPlaylists } from "@/composables/usePagedPlaylists";
 import { PERM } from "@/utils/perms";
 import { coverUrl as coverArtUrl } from "@/utils/cover";
-import { peerTargetMeta } from "@/utils/playerTargetMeta";
 
 const { t } = useI18n();
 const route = useRoute();
@@ -476,12 +472,6 @@ const router = useRouter();
 const authStore = useAuthStore();
 const playerStore = usePlayerStore();
 const favoritesStore = useFavoritesStore();
-
-/** 当前输出端是否为「不发 timing 的 AP1 设备」(后端 meta.warnings 判定,长期有效)。 */
-const currentPeerIncompatible = computed(() => {
-  const p = playerStore.currentPeer;
-  return !!p && peerTargetMeta(p).warnings.includes("groups.airplayNoTiming");
-});
 
 // 流转播放初始化(恢复投屏目标 + 注册本机 peer + 连 WS + 建 20s 轮询)会打两次全量
 // /v1/peers:实测单次 809ms / 329KB,与首页首屏的 3 个关键 XHR 同时发出会争用
@@ -1201,7 +1191,7 @@ watch(controlsDrawerOpen, (open) => {
   @media (max-width: 1000px) {
     .peer-switch-btn {
       max-width: 38px; padding: 0; justify-content: center;
-      .peer-switch-label, .peer-switch-arrow, .peer-incompat-tag { display: none; }
+      .peer-switch-label, .peer-switch-arrow { display: none; }
     }
   }
 
@@ -1228,11 +1218,6 @@ watch(controlsDrawerOpen, (open) => {
   }
   .peer-switch-icon { font-size: 14px; }
   .peer-switch-label { font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100px; }
-  .peer-incompat-tag {
-    flex-shrink: 0; font-size: 10px; line-height: 16px;
-    padding: 0 6px; border-radius: 8px;
-    color: #1f1f1f; background: var(--fnos-yellow, #e6a23c);
-  }
   .peer-switch-arrow { font-size: 10px; color: var(--fnos-text-tertiary); }
 }
 

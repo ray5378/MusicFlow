@@ -108,12 +108,9 @@ const showTokens = ref(false);
 const newTokenName = ref("");
 const busyToken = ref("");
 
-/** 设备下拉项:群组后缀 + 「不发 timing」设备的「不兼容」提示(与切换器同源 meta)。 */
+/** 设备下拉项:群组后缀(与切换器同源 meta)。 */
 function targetLabel(p: any): string {
-  const base = p.kind === "group" ? `${p.name}${t("flows.ctlGroup")}` : p.name;
-  return peerTargetMeta(p).warnings.includes("groups.airplayNoTiming")
-    ? `${base} · ${t("groups.airplayNoTiming")}`
-    : base;
+  return p.kind === "group" ? `${p.name}${t("flows.ctlGroup")}` : p.name;
 }
 
 watch(ctl, () => { urlText.value = buildPlayerUrl(); }, { deep: true });

@@ -78,7 +78,8 @@
       </el-empty>
     </div>
 
-    <!-- 通知:设备不可用/恢复时对外发送 webhook(如 Home Assistant 自动断电重启) -->
+    <!-- 通知:对外 webhook 目标配置(如 Home Assistant)。
+         2026-12-09 MA-Only:播放器掉线自动判定已整条摘除,本区块只保留目标配置/测试/投递记录。 -->
     <div class="notify-section">
       <div class="section-head">
         <h3>{{ t('notify.title') }}</h3>
@@ -97,11 +98,7 @@
           </div>
           <div class="notify-url" :title="n.url">{{ n.url }}</div>
           <div class="notify-meta">
-            <span>{{ t('notify.conditionUnavailable') }}</span>
-            <span class="dot">·</span>
             <span>{{ notifyScopeText(n) }}</span>
-            <span class="dot">·</span>
-            <span>{{ t('notify.repeatText', { max: n.repeatMax || t('notify.unlimited') }) }}</span>
           </div>
           <div class="notify-last" v-if="n.lastDelivery">
             {{ t('notify.lastDelivery', { time: formatTime(n.lastDelivery.at), result: n.lastDelivery.ok ? t('notify.ok') : t('notify.fail') }) }}
@@ -153,10 +150,6 @@
             <el-option v-for="d in notifyDevices" :key="d.id" :value="d.id" :label="`${d.name} (${d.host || d.id})`" />
           </el-select>
           <div class="form-hint">{{ t('notify.devicesHint') }}</div>
-        </el-form-item>
-        <el-form-item :label="t('notify.repeatMax')">
-          <el-input-number v-model="notifyForm.repeatMax" :min="0" :max="999" />
-          <span class="form-hint inline">{{ t('notify.repeatMaxHint') }}</span>
         </el-form-item>
         <el-form-item :label="t('notify.enabled')">
           <el-switch v-model="notifyForm.enabled" />
@@ -307,13 +300,13 @@ async function removeFlow(f: any) {
   } catch { ElMessage.error(t('flows.deleteFailed')); }
 }
 
-// ==================== 通知(设备不可用/恢复 → 外部 webhook) ====================
+// ==================== 通知(对外 webhook 目标;掉线自动判定已随 MA-Only 摘除) ====================
 const notifications = ref<any[]>([]);
 const notifyDevices = ref<any[]>([]);
 const notifyLoading = ref(false);
 const notifyDialog = ref(false);
 const notifySaving = ref(false);
-const notifyForm = ref<any>({ id: "", name: "", url: "", headersText: "", ignoreTls: false, deviceIds: [], repeatMax: 6, enabled: true });
+const notifyForm = ref<any>({ id: "", name: "", url: "", headersText: "", ignoreTls: false, deviceIds: [], enabled: true });
 const testing = ref(false);
 const testResult = ref("");
 const testForm = ref<{ deviceId: string; event: "unavailable" | "recovered" }>({ deviceId: "", event: "unavailable" });
@@ -383,7 +376,7 @@ async function loadNotify() {
 }
 
 function openNotifyCreate() {
-  notifyForm.value = { id: "", name: "", url: "", headersText: "", ignoreTls: false, deviceIds: [], repeatMax: 6, enabled: true };
+  notifyForm.value = { id: "", name: "", url: "", headersText: "", ignoreTls: false, deviceIds: [], enabled: true };
   testResult.value = "";
   testForm.value = { deviceId: notifyDevices.value[0]?.id || "", event: "unavailable" };
   notifyDialog.value = true;
@@ -397,7 +390,6 @@ function openNotifyEdit(n: any) {
     headersText: headersToText(n.headers),
     ignoreTls: !!n.ignoreTls,
     deviceIds: [...(n.deviceIds || [])],
-    repeatMax: n.repeatMax ?? 6,
     enabled: !!n.enabled,
   };
   testResult.value = "";
@@ -414,7 +406,6 @@ async function saveNotify() {
     headers: textToHeaders(notifyForm.value.headersText),
     ignoreTls: !!notifyForm.value.ignoreTls,
     deviceIds: notifyForm.value.deviceIds || [],
-    repeatMax: notifyForm.value.repeatMax,
     enabled: !!notifyForm.value.enabled,
   };
   notifySaving.value = true;
