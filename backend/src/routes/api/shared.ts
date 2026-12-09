@@ -80,7 +80,9 @@ import { listAirPlayDevices, castToAirPlayDevice, getAirPlayPeerStatus, setAirPl
 import { rescanAirPlayDevices } from "../../services/airplay/discovery.js";
 import { startSendspinService, stopSendspinService, getSendspinFront, sendspinGroupJoin, sendspinGroupLeave } from "../../services/sendspin/index.js";
 import { sendspinGroupName } from "../../services/sendspin/playerCore.js";
-import { getSendspinDeviceVolume } from "../../services/sendspin/peerVolume.js";
+import { getSendspinDeviceVolume, getSendspinDeviceVolumeLive } from "../../services/sendspin/peerVolume.js";
+import { isMaBackend } from "../../services/ma/config.js";
+import { peekMaPlayerVolume } from "../../services/ma/playerVolume.js";
 import { resolveContentSongs, songsToQueueItems } from "../../services/content.js";import { listFlows, createFlow, updateFlow, deleteFlow, getFlow, executeFlow, isFlowRunning } from "../../services/flows/index.js";
 import { runPlaylistAutoMatch } from "../../services/playlist/autoMatch.js";
 import {
@@ -629,13 +631,28 @@ export function dispatchPeerCommand(peerId: string, action: string, payload?: Re
 export function broadcastSendspinVolume(peerId: string, patch: { volume?: number; muted?: boolean }): void {
   const parsed = parsePeerId(peerId);
   if (!parsed || parsed.kind !== "sendspin") return;
-  const cur = getSendspinDeviceVolume(parsed.id);
+  const curRaw = getSendspinDeviceVolume(parsed.id);
+  // MA 渲染器模式（P4-c ④类，2026-12-09）：镜像命中时用 MA 实时值 —— 静音广播
+  // 只带 muted，volume 要从 cur 取，持久库陈旧值会广播给所有端。未命中回落旧口径。
+  const mv = isMaBackend() ? peekMaPlayerVolume("sendspin", parsed.id) : null;
+  const cur = mv ? { volume: mv.volume, muted: mv.muted } : curRaw;
   const volume = Math.min(100, Math.max(0, Math.round(patch.volume ?? cur.volume)));
   const muted = patch.muted ?? cur.muted;
   try { pm.notifyPeerVolume(peerId, volume, !!muted); } catch { /* 广播失败不影响写入 */ }
 }
 
 export async function setSendspinMemberMuted(clientId: string, muted: boolean): Promise<void> {
+  // MA 渲染器模式（P4-c ④类切换，2026-12-09）：本进程无 Sendspin server（原路径
+  // 会抛「服务未运行」），静音改发 MA players/cmd/volume_mute {player_id, muted}
+  // （MA music_assistant/controllers/players/volume.py:198 同款语义）。
+  if (isMaBackend()) {
+    const { setMaPlayerMute } = await import("../../services/ma/playerVolume.js");
+    if (!(await setMaPlayerMute("sendspin", clientId, muted))) {
+      throw new Error("MA 未连接，无法设置静音");
+    }
+    broadcastSendspinVolume(`sendspin:${clientId}`, { muted });
+    return;
+  }
   const srv = getSendspinFront();
   if (!srv) throw new Error("sendspin 服务未运行");
   // 镜像视图的 muted setter = 本地即时更新 + RPC 下发子进程(fork 模式)。
@@ -1022,6 +1039,7 @@ export {
   getRequestMetrics,
   getScrobblerPlugins,
   getSendspinDeviceVolume,
+  getSendspinDeviceVolumeLive,
   getSendspinFront,
   getSetting,
   getSettingBool,

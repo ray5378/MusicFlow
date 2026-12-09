@@ -38,7 +38,7 @@ import {
   getPeerManager,
   getQueueController,
   getQueueManager,
-  getSendspinDeviceVolume,
+  getSendspinDeviceVolumeLive,
   getSendspinFront,
   gm,
   isAnnouncing,
@@ -1646,7 +1646,7 @@ app.get("/v1/peers/:peerId/status", async (c) => {
       // 音量权威 = 组音量(setVolume 只写组;conn.volume 是每连接 trim,恒 100)。
       // 离线(组缺席 / 服务未跑)回退持久库值 —— 已离线端也看得到上次音量,
       // 无行则 100/false(与「首次上线缺省 100」一致)。取值口径与 peer 列表回显同源。
-      const vol = getSendspinDeviceVolume(parsed.id);
+      const vol = await getSendspinDeviceVolumeLive(parsed.id);
       // 可听显示延迟:上一首还可听时,媒体/进度保持旧曲(4.11.12)。
       const hold = getQueueController()?.displayHoldState?.(parsed.id);
       // [2026-11-27] hold 生效时 state 必须与进度同源:泵已换到新曲,曲末交接窗口

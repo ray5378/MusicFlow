@@ -23,6 +23,7 @@ import { sendspinSupervisor } from "../sendspin/supervisor.js";
 import { getSendspinDeviceVolume } from "../sendspin/peerVolume.js";
 import { isMaBackend } from "../ma/config.js";
 import { getMaDeviceSync } from "../ma/runtime.js";
+import { peekMaPlayerVolume } from "../ma/playerVolume.js";
 import { createLogger } from "../../utils/logger.js";
 import { getMemberDelays } from "./delayCalib.js";
 
@@ -365,7 +366,11 @@ export class GroupManager extends EventEmitter {
         (d) => d.kind === "sendspin" && (norm(d.deviceId) === want || norm(d.protocolId) === want),
       );
       if (hit) {
-        return { name: hit.name || clientId, available: hit.available !== false, volume: vol.volume, muted: vol.muted };
+        // 音量/静音叠加 MA 实时镜像（P4-c ④类，2026-12-09）：getSendspinDeviceVolume
+        // 在 MA 下只剩持久库旧值；/status 轮询与静音写会持续刷新镜像（30s TTL，
+        // 见 services/ma/playerVolume.ts），超时回落库值 —— 与在线态判定独立。
+        const mv = peekMaPlayerVolume("sendspin", clientId);
+        return { name: hit.name || clientId, available: hit.available !== false, volume: mv?.volume ?? vol.volume, muted: mv?.muted ?? vol.muted };
       }
     }
     try {

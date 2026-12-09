@@ -35,6 +35,7 @@ import {
 import type { BridgeSocketSpec } from "../sendspin/bridgeAttach.js";
 import { bridgeNowPlayingFromItem } from "./metadata.js";
 import { toDecisecond } from "../../utils/progressPrecision.js";
+import { isMaBackend } from "../ma/config.js";
 
 export function createAirPlayProtocolPlayer(deviceId: string): ProtocolPlayer {
   const playerId = `airplay:${deviceId}`;
@@ -243,6 +244,44 @@ export async function getBridgePeerStatus(deviceId: string): Promise<{
   duration: number;
   media?: { songId: string; title?: string; artist?: string; album?: string; coverArt?: string };
 } | null> {
+  // MA 渲染器模式（P4-c ④类切换，2026-12-09）：桥不存在 —— 播放由 MA 协议播放器
+  // 直发 MA，下方旧泵路径（sendspinGroupPoll/getSendspinFront）必然 null，导致
+  // MA 下 AirPlay peer 的 /status 与 readPeerPositionSeconds 恒报 STOPPED/0。
+  // 与 dlna getDeviceStatus 的 P2 切换同款：从 MA 读真实状态，失败回落原路径
+  // 返回 null，不冒充可用。media 的 songId 按 MF 队列 currentIndex 补
+  // （MA 不带 songId；口径同 peers.ts mediaFromQueueCurrent，含 duration 守卫）。
+  if (isMaBackend()) {
+    try {
+      const { resolvePlayerId } = await import("../ma/player.js");
+      const { readMaPlayerStatus } = await import("../ma/playerStatus.js");
+      const target = await resolvePlayerId("airplay", deviceId);
+      const ps = await readMaPlayerStatus({ playerId: `airplay:${deviceId}`, resolveTarget: () => target });
+      if (!ps.unavailable) {
+        const { getQueueController } = await import("../player/index.js");
+        const snap: any = getQueueController().snapshot(`airplay:${deviceId}`);
+        const items = Array.isArray(snap?.items) ? snap.items : [];
+        const idx = typeof snap?.currentIndex === "number" ? snap.currentIndex : -1;
+        const cur = idx >= 0 && idx < items.length ? items[idx] : undefined;
+        // 换代窗口守卫：队列已 advance 而泵还在放上一首时宁可留空，不错配封面/歌词。
+        const staleGuard = typeof ps.duration === "number" && ps.duration > 0 &&
+          typeof cur?.duration === "number" && cur.duration > 0 &&
+          Math.abs(cur.duration - ps.duration) > 1;
+        const media = cur?.songId && !staleGuard
+          ? { songId: cur.songId, title: cur.title, artist: cur.artist, album: cur.album, coverArt: cur.coverArt }
+          : undefined;
+        // 泵侧 BUFFERING 归一到 PLAYING（与原路径 pollState 同口径，见下方注释）。
+        const state = ps.playbackState === PlaybackState.BUFFERING ? PlaybackState.PLAYING : ps.playbackState;
+        return {
+          state,
+          position: toDecisecond((ps.position ?? 0) * 1000),
+          duration: Math.floor(ps.duration || 0),
+          ...(media ? { media } : {}),
+        };
+      }
+    } catch {
+      /* MA 读不到 → 回落原路径（返回 null），不冒充可用 */
+    }
+  }
   const { sendspinGroupName } = await import("../sendspin/playerCore.js");
   // 泵名 + 队列归属:单机桥用伪组泵、队列挂在成员自己;群组桥用组泵、队列在组上。
   let gname: string;

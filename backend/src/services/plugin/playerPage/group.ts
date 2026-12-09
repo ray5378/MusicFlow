@@ -62,18 +62,37 @@ async function memberCandidates(key: string, ctx: PlayerPageContext): Promise<Me
     });
   }
   const onlineIds = new Set<string>();
-  const srv: any = getSendspinFront();
-  if (srv) {
-    for (const conn of srv.clients.values()) {
-      if (!conn.clientId) continue;
-      onlineIds.add(conn.clientId);
-      const value = `sendspin:${conn.clientId}`;
+  // MA 渲染器模式（P4-c ④类切换，2026-12-09）：本进程无 Sendspin front，在线名单
+  // 改读 MA 设备同步快照（kind=sendspin）。`spb_` 前缀是 MA 给 AirPlay 设备挂的
+  // 桥协议 id（index.ts sendspin sink 同款过滤），不是独立设备，不进候选。
+  const { isMaBackend } = await import("../../ma/config.js");
+  if (isMaBackend()) {
+    const { getMaDeviceSync } = await import("../../ma/runtime.js");
+    for (const d of getMaDeviceSync()?.currentDevices ?? []) {
+      if (d.kind !== "sendspin" || d.deviceId.startsWith("spb_")) continue;
+      onlineIds.add(d.deviceId);
+      const value = `sendspin:${d.deviceId}`;
       out.push({
-        label: conn.name || conn.clientId,
+        label: d.name || d.deviceId,
         value,
-        offline: false,
+        offline: d.available === false,
         groups: groupsOf(value),
       });
+    }
+  } else {
+    const srv: any = getSendspinFront();
+    if (srv) {
+      for (const conn of srv.clients.values()) {
+        if (!conn.clientId) continue;
+        onlineIds.add(conn.clientId);
+        const value = `sendspin:${conn.clientId}`;
+        out.push({
+          label: conn.name || conn.clientId,
+          value,
+          offline: false,
+          groups: groupsOf(value),
+        });
+      }
     }
   }
   // 已知但离线的 Sendspin(后端允许离线成员):旧页候选里可见并标「离线」。

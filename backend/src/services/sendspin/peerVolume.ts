@@ -21,6 +21,7 @@ import { getServer } from "./runtime.js";
 import { sendspinSupervisor } from "./supervisor.js";
 import { getDeviceVolumeState } from "./deviceState.js";
 import { DEFAULT_SENDSPIN_VOLUME } from "./deviceState.js";
+import { isMaBackend } from "../ma/config.js";
 import { createLogger } from "../../utils/logger.js";
 
 const log = createLogger("Sendspin");
@@ -65,6 +66,21 @@ export function getSendspinDeviceVolume(clientId: string): SendspinVolumeSnapsho
   }
   const st = getDeviceVolumeState(clientId);
   return { volume: st?.volume ?? DEFAULT_SENDSPIN_VOLUME, muted: st?.muted ?? false, online: false };
+}
+
+/** MA 渲染器模式下的实时音量读取（P4-c ④类切换，2026-12-09）：
+ *  MA 下真相在 MA player 的 volume_level/volume_muted（见 services/ma/playerVolume.ts
+ *  头注），读到则 online:true；读不到（MA 未连 / 设备不在清单）回落旧口径 ——
+ *  与 native「离线回退持久库」语义一致，绝不改变调用方契约。 */
+export async function getSendspinDeviceVolumeLive(clientId: string): Promise<SendspinVolumeSnapshot> {
+  if (isMaBackend()) {
+    try {
+      const { readMaPlayerVolume } = await import("../ma/playerVolume.js");
+      const snap = await readMaPlayerVolume("sendspin", clientId);
+      if (snap) return { volume: snap.volume, muted: snap.muted, online: true };
+    } catch { /* 读不到回落旧口径 */ }
+  }
+  return getSendspinDeviceVolume(clientId);
 }
 
 /** 给 peer 列表里的 sendspin 行补 volume/muted；其它 kind 原样返回（前端按存在性渲染）。

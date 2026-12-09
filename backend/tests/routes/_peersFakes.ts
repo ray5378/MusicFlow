@@ -113,6 +113,9 @@ const DEFAULTS = {
   // ---- sendspin ----
   getSendspinFront: () => ({ currentMedia: () => null as Any }) as Any,
   getSendspinDeviceVolume: () => ({ volume: 100, muted: false }) as Any,
+  // MA-only（2026-12-09）：路由改走 Live 读取；契约测试委托给 getSendspinDeviceVolume
+  // 假体，用例照旧用 fns.getSendspinDeviceVolume.mockReturnValue 控值。
+  getSendspinDeviceVolumeLive: async (...args: Any[]) => (fns.getSendspinDeviceVolume as Any)(...args),
   setSendspinMemberMuted: async () => undefined,
   broadcastSendspinVolume: () => undefined,
 
