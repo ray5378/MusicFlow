@@ -22,7 +22,7 @@
 | 后端框架    | Node.js + Hono + @hono/node-server                                                                                          | 部署基线 Node 22（Docker node:22-alpine，musl）                                                                                                          |
 | 数据库     | SQLite（better-sqlite3 单连接）+ drizzle-orm                                                                                     | 迁移工具 drizzle-kit；**每进程一个** **`new Database`（db/index.ts）**：批量任务跑在一次性子进程（`child_process.fork`），子进程自带独立 SQLite 连接，WAL + busy\_timeout=5000 支撑多进程并发写。**渲染器常驻子进程**（Sendspin / AirPlay）同样各自持有连接（AirPlay 子进程刻意只用协议栈、不碰 DB） |
 | 前端      | Vue 3 + Vite + Element Plus + Pinia + Vue Router + Howler（音频）                                                               | 构建产物 `frontend/dist`，**gitignore，不入库**；后端仅当静态资源吐给浏览器。**大列表虚拟滚动已在** **`components/SongTable.vue`** **内置**（桌面端 >200 首自动窗口化，行高 68px，无需新依赖）           |
-| 插件运行时   | quickjs-emscripten（WASM 沙箱，主线程常驻）+ worker\_threads（插件沙箱按需起）+ **批量任务子进程（`child_process.fork`，一次性，跑完** **`process.exit(0)`）** | 每启用插件一份常驻沙箱（`pluginSandboxes`）；批量任务（每日推荐/扫描/导入/同步/匹配/清理/刮削）一律在隔离子进程执行，峰值内存随进程销毁归还。**渲染器常驻子进程**（Sendspin / AirPlay，由 `services/rendererHost/` 托管）另计一路：fork 后长驻，承载硬实时推流运行时与原生 addon/WASM                                                                 |
+| 插件运行时   | quickjs-emscripten（WASM 沙箱，主线程常驻）+ worker\_threads（插件沙箱按需起）+ **批量任务子进程（`child_process.fork`，一次性，跑完** **`process.exit(0)`）** | 每启用插件一份常驻沙箱（`pluginSandboxes`）；批量任务（每日推荐/扫描/导入/同步/匹配/清理/刮削）一律在隔离子进程执行，峰值内存随进程销毁归还。**渲染器常驻子进程**（Sendspin / AirPlay，由 `services/rendererHost/` 托管）另计一路：fork 后长驻，承载设备发现 / 会话编排 / 原生 addon；**MA-Only：音频推流由 MA 执行（§1.9），本进程不再承载推流运行时**                                                                 |
 | 网络      | ws（WebSocket）、undici（HTTP/代理）、bonjour-service（mDNS/DLNA）、sharp（图像）、music-metadata（音频标签）                                     | <br />                                                                                                                                            |
 | 认证      | jsonwebtoken + md5                                                                                                          | 密码 md5+盐 / pass\_enc 加密；API key 存 hash                                                                                                            |
 | 测试      | vitest                                                                                                                      | `pool: "forks"`、每文件独立 DATA\_DIR、`sequence.shuffle`                                                                                                |
@@ -303,24 +303,29 @@
   - `fetchRowBytes(row) -> Buffer|null`：与 `/rest/stream` **同口径**取行字节（web 行走 `url`+`cachePath`、webdav 按 `path` 解析并带源鉴权、local 读文件）。
 - **强制接入点（现有链路）**：
   - 切歌前裁决：`QueueController.judgePlayable` → `resolvePlayableRow`；
-  - sendspin pump 出流：`sendspin/streamEngine.ts` → `resolvePlayableRow` + `fetchRowBytes`；
-  - DLNA 设备拉流 `/rest/stream`、`/rest/stream-remote`、`/rest/dlna/stream/:token`：换源/取签与 `/rest/stream` **同口径**（共用决策层 `preferredSource.resolvePreferredSong`）。
+  - sendspin 源交付：`sendspin/streamEngine.ts` → `resolvePlayableRow` + `fetchRowBytes`（产出 `/rest/membuf` 原始源交给 MA，编码与推流由 MA 负责，见 §1.9）；
+  - DLNA 取源 `/rest/stream`、`/rest/stream-remote`、`/rest/dlna/stream/:token`：换源/取签与 `/rest/stream` **同口径**（共用决策层 `preferredSource.resolvePreferredSong`）。**MA-Only：设备不再直拉这些端点，改由 MA 取原始源后自行编码推流（§1.9）；端点保留给 local 与 MF 内部 ffmpeg 喂料。**
 - **⚠️ 硬性约束（防回归）**：**以后开发不同的播放器或新增出流/取流链路，一律复用 `resolvePlayableRow`/`fetchRowBytes`（或其上层统一决策），不得把换源/取字节逻辑内联重写。** 否则同一首歌在 judge / pump / stream 之间的判死口径会再度漂移——历史「周深小美满案」：歌单引用无 `url` 本地行、WebDAV 明明可达，sendspin 却判死跳歌，根因正是各链路各自实现、口径不一致。任何新链路都要回归「同一首歌在各链路 verdict 一致」这一验收点。
 
 ***
 
 ### 1.8 ffmpeg 子进程取流契约（2026-09-19 事故沉淀，硬性不变量）
 
-所有 ffmpeg 子进程（Sendspin 推流 `PcmWindow`、服务端转码 `serveTranscodedSong`、AirPlay 解码）的输入**只允许两类**：
+> ⚠️ **适用范围收窄（2026-12-10，见 §1.9）**：本节描述的「输出侧统一走服务端实时管道」现在**只适用于 `local` 通路**（浏览器 / Flutter 客户端 / Subsonic `/rest/stream`）。AirPlay / DLNA / Sendspin 的解码、DSP、编码与传输已整体移交 MA，MF 对这三者只提供原始源。
+
+所有 ffmpeg 子进程（`local` 通路的服务端转码 `serveTranscodedSong`、MF 内部探测/预取等；Sendspin 的 `PcmWindow` 与 AirPlay 解码已随 §1.9 移交 MA，其 ffmpeg 在 MA 容器内运行、不受本节约束）的输入**只允许两类**：
 
 1. 本地文件路径（local 行 / 已下载缓存）；
 2. 本进程回环 token URL：`http://127.0.0.1:${PORT}/rest/dlna/stream/<token>?raw=1`
    （songs 表内歌曲走 `createCastSession`；插件直链等虚拟行走 `mintRawStreamToken`
    注册表，见 `services/dlna/control.ts`）。
 
-> 🔴 该回环端点是 **ffmpeg 的专用喂料口**，**不是给播放器/设备的出流路径**。
+> 🔴 该回环端点是 **ffmpeg 的专用喂料口**，**不是给播放器/设备的直连出流路径**。
 > 自音频流水线改造（D9）起，**任何对端（客户端 / Web / DLNA / 音箱）都不再直连这个端点拿原始字节**，
 > 一律走服务端实时管道出流；DLNA 的 `?raw=1` 直透出流分支删除。
+>
+> **例外（2026-12-10，见 §1.9）**：`/rest/membuf/<stableToken>` 是「MF 交给 MA 的原始源端点」。
+> MA 取源属于**服务端内部取源**，不算对端直连；这不是把出流搬回 MF，而是把「解码 → DSP → 编码 → 推流」整体交给 MA。
 
 **为什么（三个结构性坑；AirPlay 早已用 token URL 绕开前两个，其余链路 2026-09-19 起对齐）**：
 
@@ -347,11 +352,55 @@
 
 > ⚠️ **本条约束的是「取源」环节**（Node 从远端取字节时不自行解码/转码），**不等于
 > 「服务端永不转码」**。输出侧自音频流水线改造起统一走服务端实时管道：
-> **① 解码 → PCM buffer → ② 出流 ffmpeg（响度标准化 → DSP → 交叉淡入 → 限制器）→ ⑥ 按通道编码**，
-> 客户端 / Web / DLNA 三条 HTTP 链路同样经过该管道（**不再是原样直出，也不再有直传分支**）。
+> **① 解码 → PCM buffer → ② 出流 ffmpeg（响度标准化 → DSP → 交叉淡入 → 限制器）→ ⑥ 按通道编码**。
 > 关闭开关只等于「滤镜链为空」，**不回到绕过管道**。
+>
+> 🔄 **适用范围变更（2026-12-10，见 §1.9）**：该「输出侧实时管道」现在**只服务 `local` 通路**
+> （浏览器 / Flutter 客户端 / Subsonic `/rest/stream`）。AirPlay / DLNA / Sendspin 的解码、DSP、
+> 响度归一化、交叉淡入与编码**已整体移交 MA**：MF 对这三者只提供原始源（`/rest/membuf`），
+> **不得**再在这三条链路上挂 ffmpeg 滤镜链。原先「客户端 / Web / DLNA 三条链路都经过该管道」
+> 的表述自本条起作废。
 > 权威定义见 `docs/audio-pipeline-plan.md`（§0、§3.1、§4、D9/D10）；两者冲突时以后者为准。
 > 分阶段任务与实时进度见 `docs/audio-pipeline-progress.md`（唯一任务真相源，每完成一小项即回填状态）。
+
+### 1.9 MF / MA 职责边界（架构铁律，2026-12-10 定稿）
+
+**一句话：MF 管源，MA 管播。**
+
+MA（Music Assistant，经 `mf-ma` shim 部署）是**唯一**的播放器推流后端。MF 不做「把音频推给设备」这件事。
+
+| 层 | 归属 | 具体内容 |
+| --- | --- | --- |
+| 媒体库 | **MF** | 扫描 / 入库 / 元数据 / 封面 / 歌词 / 多源（本地、SMB、WebDAV、在线源） |
+| 队列权威 | **MF** | 队列内容、播放模式、当前曲目、进度上报、组定义与成员编排、延迟标定 |
+| 源交付 | **MF** | 只提供**原始媒体字节**：`/rest/membuf/<stableToken>`（支持 Range、跨重启稳定的签名地址） |
+| 解码 | **MA** | 按设备与协议能力解码原始字节 |
+| DSP / 音效 | **MA** | `config/players/dsp/*`：ParametricEQ、ToneControl、Gain、Balance、Convolution、HighLowPass、StereoWidth、Crossfeed、Transpose、SafetyLimiter、Compressor |
+| 编码 | **MA** | AirPlay→ALAC/PCM，DLNA→设备声明格式，Sendspin→FLAC |
+| 传输 | **MA** | RAOP / AirPlay 2、UPnP AVTransport、Sendspin WebSocket |
+| 设备发现 / 唤醒 / 重连 | **MA** | mDNS / SSDP / 协议级重试 |
+| 组内同步 | **MA** | `sync_group`，leader 由 MA 判定 |
+
+**硬性推论（违反即架构倒挂；需求与本条冲突时先问）**
+
+1. MF **不得**对 AirPlay / DLNA / Sendspin 做解码、DSP、响度归一化、编码或交叉淡入 —— 这些一律在 MA 侧。
+2. MF 交给上述三协议的 URL **只能**是原始源直出端点（`/rest/membuf`），不得是已处理过的流。`/rest/airplay/stream` 与 `/rest/dlna/stream` 属旧栈出流端，B 迁移完成后不再被 MA 拉取，最终删除。
+3. 播放器音效配置（音色 / 采样率 / 响度）的前端与真相源可留在 MF，但**执行必须在 MA**：保存时经 `config/players/dsp/save` 下发。MF 侧不得再用 ffmpeg 滤波器实现同一功能，避免双层 EQ 与曲线漂移。
+4. **唯一例外是 `local` 通路** —— 浏览器 / Flutter 客户端 / Subsonic `/rest/stream` 不经过 MA，仍由 MF 实时管道出流。**§1.8 自本条起只适用于 local 通路**。
+5. MF **不得**自建「连续流拼接」喂给三协议设备（队列无缝 / 交叉淡入应由 MA 的队列与 `CrossfadeMode` 承担）；MF 只逐首提供原始源。
+6. 组内成员按协议产生的到达延迟差异（AP1 / AP2 / Sendspin）由 MA 同步层处理；MF 的延迟补偿只对 local 与 MF 内部计时有效。
+
+**判定口径（动代码前先回答这一句）**
+
+> 这个播放端是不是 MA 管的协议（AirPlay / DLNA / Sendspin）？
+> - **是** → 音频处理归 MA，MF 只出原始源。
+> - **否**（local）→ 归 MF，走 §1.8 实时管道。
+
+**迁移状态（2026-12-10）**
+
+- 现状：AirPlay / DLNA 的 mint 仍指向 MF 出流端，Sendspin 已指向 `/rest/membuf`；`mf-ma` 的 passthrough 补丁仍在生效，使 MA 不改写 MF 的 URL。
+- 目标：三协议 mint 统一指向 `/rest/membuf`，撤除 passthrough，`/rest/airplay/stream` 与 `/rest/dlna/stream` 退出播放链路。
+- 跨仓定义见 mf-ma 仓库 `SPEC.md`；迁移细节见 `docs/MA渲染器复用-最终迁移方案.md`。
 
 ## 二、数据模型契约（SQLite）
 
@@ -562,6 +611,7 @@ Then  getAsyncTask 返回 null（FIFO 修剪生效）；最近 50 条仍可查
 10. **禁止**私自提交 / push / 打 tag / 发版（提交与发布流程由 ray 控制；发布走既有规范：仅推 ray5378 自有仓库、release notes 注明升级步骤、README 不维护版本映射）。
 11. **禁止**把插件仓库（MusicFlow-plugins）的改动混入本仓库；核心与插件边界不可互相侵入。
 12. **禁止**在代码注释中编造不存在的 API / 配置项 / 环境变量 / 端点——写前先 grep 确认。
+13. **禁止**在 MF 侧对 AirPlay / DLNA / Sendspin 实现解码、DSP、响度归一化、编码或交叉淡入（架构倒挂，见 §1.9）；这些处理只允许出现在 `local` 通路。
 
 ***
 
@@ -585,8 +635,8 @@ Then  getAsyncTask 返回 null（FIFO 修剪生效）；最近 50 条仍可查
 | `services/`         | peer、settings、proxy、lyrics、covers、coverCache、coverImage、playlistCover、content、backfill、scraper、ws                                                             |
 | `plugins/`          | 内建插件注册（builtins.ts **18 个**）、沙箱宿主（sandbox.ts/sandboxWorker.ts）、registry、health、comm、scrobblers                                                                     |
 | `services/rendererHost/` | **常驻渲染器子进程通用宿主**：supervisor（fork/握手/心跳看门狗/退避重启/RPC）、childHost（子进程侧 req→res 回填 + 快照节流 + 心跳）、ipcProtocol（通用信封 + 常量）、mode（三态 isRendererForkMode）、front、childBootstrap、paths。**新接渲染器照 index.ts 顶部六步清单走** |
-| `services/sendspin/` | Sendspin 渲染器运行时（WS 38927 / mDNS / 拨号重拨 / ESPHome 6053 桥 / FLAC·opus 编码推流）+ 子进程接线（child/childMain/supervisor） |
-| `services/airplay/` | AirPlay 渲染器运行时（raop 节拍循环 / sessionRuntime 纯推流会话 / decoder / 子进程接线）；fork 模式默认关闭，见 1.5 |
+| `services/sendspin/` | Sendspin 渲染器运行时（WS 38927 / mDNS / 拨号重拨 / ESPHome 6053 桥）+ 子进程接线（child/childMain/supervisor）。**MA-Only：FLAC 编码与推流由 MA 执行，本目录保留 MF 侧编排与源交付（§1.9）** |
+| `services/airplay/` | AirPlay 渲染器运行时（设备发现 / 探活 / 会话登记 / 子进程接线）；fork 模式默认关闭，见 1.5。**MA-Only：RAOP 推流与解码由 MA 执行（§1.9）** |
 | `utils/`            | auth（JWT/md5/hashApiKey）、env、errors（BusinessErrorCode/apiError/apiOk）、logger（createLogger 结构化日志）                                                              |
 | `middleware/`       | auth（鉴权链 + 缓存）、metrics（慢请求 + 端点计数，挂 app.use("\*")）                                                                                                            |
 | `db/`               | schema.ts + 连接（唯一 `new Database`）                                                                                                                             |
