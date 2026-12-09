@@ -12,6 +12,8 @@ import { MaApiError, type MaApiClient } from "./client.js";
 import { listDiscoveredDevices, type MaDeviceKind, type MaDiscoveredDevice } from "./devices.js";
 import { getMaClient, getMaDeviceSync } from "./runtime.js";
 import { wakeOnStreamStart } from "./wake.js";
+// P2 纯抽取：MA 状态解析已移到 playerStatus.ts（与 dlna.getDeviceStatus MA 分支共用）。
+import { readMaPlayerStatus } from "./playerStatus.js";
 import {
   PlaybackState,
   type PlayerState,
@@ -46,7 +48,6 @@ export interface MaPlayerOptions {
   groupVolume?: boolean;
 }
 
-type Rec = Record<string, unknown>;
 
 const FALLBACK_CACHE_MS = 5_000;
 let fallbackAt = 0;
@@ -67,7 +68,7 @@ function assertControl(): MaApiClient {
 }
 
 /** 旧栈设备 id → MA universal player id（先查同步快照，再回退拉一次 players/all）。 */
-async function resolvePlayerId(kind: MaDeviceKind, deviceId: string): Promise<string> {
+export async function resolvePlayerId(kind: MaDeviceKind, deviceId: string): Promise<string> {
   const client = getMaClient();
   if (!client) throw new Error("MA 未连接（请在插件页配置 MA 地址与 Token）");
 
@@ -93,25 +94,6 @@ function decorateUri(uri: string, query: Record<string, string>): string {
     if (value) parsed.searchParams.set(key, value);
   }
   return parsed.toString();
-}
-
-function stateText(data: Rec): string {
-  const raw = data.state ?? data.playback_state ?? data.status;
-  if (raw && typeof raw === "object") return String((raw as Rec).value ?? "");
-  return String(raw ?? "");
-}
-
-function mapState(raw: string): PlaybackState {
-  switch (raw.toLowerCase()) {
-    case "playing":
-      return PlaybackState.PLAYING;
-    case "paused":
-      return PlaybackState.PAUSED;
-    case "buffering":
-      return PlaybackState.BUFFERING;
-    default:
-      return PlaybackState.IDLE;
-  }
 }
 
 /**
@@ -245,77 +227,8 @@ export function createMaProtocolPlayer(
     },
 
     async pollState(): Promise<PlayerState> {
-      const base: PlayerState = {
-        playerId,
-        playbackState: PlaybackState.IDLE,
-        position: 0,
-        duration: 0,
-        updatedAt: Date.now(),
-      };
-      // 组播放器（playerId = `group:<gid>`）：组状态只能由 MA 组队列的真实状态决定。
-      // MA 会因为**某个成员**短暂离线/重连把组播放器标成 available=false，或读取瞬时
-      // 失败 —— 这些都属于成员状态噪声，绝不能把组翻成 STOPPED（会被 PlaybackTracker
-      // 当成「曲目结束」放行切歌/停组）。一律按 BUFFERING 瞬态报。
-      const isGroupPlayer = playerId.startsWith("group:");
-      try {
-        const client = getMaClient();
-        if (!client) {
-          return isGroupPlayer
-            ? { ...base, playbackState: PlaybackState.BUFFERING }
-            : { ...base, unavailable: true };
-        }
-        const target = await targetOf();
-        const player = await client.command<Rec>("players/get", { player_id: target });
-        if (isGroupPlayer && player.available === false) {
-          return { ...base, playbackState: PlaybackState.BUFFERING };
-        }
-        let rawState = stateText(player);
-        let position = Number(player.elapsed_time ?? 0) || 0;
-        let duration = 0;
-        let mediaUri = "";
-
-        // universal player 的 elapsed_time 不随播放推进，队列里才是真实进度。
-        try {
-          const queue = await client.command<Rec>("player_queues/get", { queue_id: target });
-          const queueState = stateText(queue);
-          if (queueState) rawState = queueState;
-          if (queue.elapsed_time !== undefined && queue.elapsed_time !== null) {
-            position = Number(queue.elapsed_time) || 0;
-          }
-          const item = queue.current_item as Rec | undefined;
-          if (item && typeof item === "object") {
-            duration = Number(item.duration ?? 0) || 0;
-            const stream = item.streamdetails as Rec | undefined;
-            if (stream) mediaUri = String(stream.item_id ?? stream.path ?? "") || "";
-          }
-        } catch {
-          /* 队列读数失败不致命，用 players/get 的字段兜底 */
-        }
-        if (!duration) {
-          const current = player.current_media as Rec | undefined;
-          if (current && typeof current === "object") {
-            duration = Number(current.duration ?? 0) || 0;
-            if (!mediaUri) mediaUri = String(current.uri ?? "") || "";
-          }
-        }
-
-        return {
-          playerId,
-          playbackState: mapState(rawState),
-          position,
-          duration,
-          mediaUri,
-          updatedAt: Date.now(),
-          // 组播放器不透传 available=false（见上方 isGroupPlayer 注释）。
-          ...(player.available === false && !isGroupPlayer ? { unavailable: true } : {}),
-        };
-      } catch {
-        // 读不到真实状态就不许冒充 IDLE（见 PlayerState.unavailable 注释）。
-        // 组播放器例外：读失败是瞬态，报 BUFFERING 而不是 unavailable（→STOPPED）。
-        return isGroupPlayer
-          ? { ...base, playbackState: PlaybackState.BUFFERING }
-          : { ...base, unavailable: true };
-      }
+      // P2 纯抽取：状态解析已移到 playerStatus.ts，此处仅保留协议 player 的 target 解析。
+      return readMaPlayerStatus({ playerId, resolveTarget: targetOf });
     },
   };
 }

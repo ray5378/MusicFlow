@@ -28,6 +28,9 @@ import { getPlaybackSpeed, normalizePlaybackSpeed, contentToStreamSec, streamToC
 import { getFlowProgress, flowRelativeContentSec } from "../player/flowProgress.js";
 import { createLogger } from "../../utils/logger.js";
 import { isMaBackend } from "../ma/config.js";
+// P2: MA-only 下 DLNA 设备无 SOAP 控制地址，状态改走 MA provider（非 MA 保留原 SOAP 路径）。
+import { resolvePlayerId } from "../ma/player.js";
+import { readMaPlayerStatus } from "../ma/playerStatus.js";
 // P0 纯搬迁：base URL 解析已移到 services/baseUrl.ts，此处 re-export 保持旧 import/mock 路径可用。
 import { CURRENT_PORT, isPrivateLanHostname, recordBaseUrl, getEffectiveBaseUrl } from "../baseUrl.js";
 export { isPrivateLanHostname, recordBaseUrl, getEffectiveBaseUrl };
@@ -1657,6 +1660,32 @@ function cappedStatusSoap<T>(p: Promise<T>, label: string): Promise<T> {
 // instead of throwing — the frontend polls this every few seconds and a 500
 // would spam the logs and break the cast UI.
 export async function getDeviceStatus(deviceId: string): Promise<DeviceStatus> {
+  // P2: MA 模式（avTransportUrl 恒空，原 SOAP 路径只会早返回 STOPPED/0）改从 MA 读真实状态。
+  // 读不到一律回落原 SOAP 路径（同样 STOPPED/0），不改变调用方契约。
+  if (isMaBackend()) {
+    try {
+      const target = await resolvePlayerId("dlna", deviceId);
+      const ps = await readMaPlayerStatus({ playerId: `dlna:${deviceId}`, resolveTarget: () => target });
+      if (!ps.unavailable) {
+        return {
+          state: ps.playbackState === PlaybackState.PLAYING ? "PLAYING"
+            : ps.playbackState === PlaybackState.PAUSED ? "PAUSED_PLAYBACK"
+            : ps.playbackState === PlaybackState.BUFFERING ? "TRANSITIONING" : "STOPPED",
+          position: ps.position,
+          duration: ps.duration,
+          // MA-only 下无 RenderingControl SOAP，volume/muted 维持 0/false（与切前一致）。
+          volume: 0,
+          muted: false,
+          // media 仍是 MF 自己 cast 时写入的台账（MA 不提供 songId/title）。
+          media: getCurrentMedia(deviceId),
+          ...(ps.mediaUri ? { trackUri: ps.mediaUri } : {}),
+          updatedAt: ps.updatedAt,
+        };
+      }
+    } catch {
+      /* MA 读不到状态 → 回落原 SOAP 路径（STOPPED/0），不冒充 IDLE。 */
+    }
+  }
   const device = getDevice(deviceId);
   const sampledAt = Date.now();
   // 闭包(并发任务)里 TS 不再保留 device 的可选链收窄,先取本地常量。
