@@ -1,6 +1,7 @@
 // 自动生成 —— 由 index.ts 物理拆分而来（peers 域，35 条路由）。零逻辑改动。
 import type { Hono } from "hono";
 import { createLogger } from "../../utils/logger.js";
+import { isMaBackend } from "../../services/ma/config.js";
 import { getBridgePeerStatus } from "../../services/airplay/protocolPlayer.js";
 import { isRecentlyBridgeSettledDlnaPeer, raopSuppressDlnaResetAfterBridge } from "../../services/airplay/bridgeSettleMarks.js";
 import { releasePrefetchBucket } from "../../services/source/prefetchCache.js";
@@ -849,6 +850,18 @@ app.post("/v1/peers/:peerId/speed", async (c) => {
   }
   if (parsed.kind === "local") {
     return c.json(apiError(BusinessErrorCode.INVALID_PARAM, "errors.renderer.localSpeedUnsupported"), 400);
+  }
+  // MA-only（2026-12-09）：MA 的 set_playback_speed（player_queues/controller.py:504）只能
+  // 「结算旧速度 → resume() → play_index() 重开整条流」——它是设备来拉的 HTTP 架构，改速度
+  // 必须换 URL；本项目原生的无缝热换依赖 Sendspin 推块 + 每块绝对可听时刻戳，MA 侧无等价
+  // 能力（streamEngine.ts:832-846 注释已载明「这是超越 MA，不是对齐 MA」）。
+  // 240 实测：改倍速会回落整泵重投，接口阻塞 22~30s 且 MA 侧 playback_speed 恒不变。
+  // 故直接拒绝，绝不返回假成功（否则用户以为改了、实际没变还卡住播放）。
+  if (isMaBackend()) {
+    return c.json(
+      apiError(BusinessErrorCode.UNAVAILABLE, "errors.renderer.speedUnavailableOnMa"),
+      apiErrorStatus(BusinessErrorCode.UNAVAILABLE),
+    );
   }
   const speed = await getQueueController().setPlaybackSpeed(parsed.id, raw);
   return c.json({ success: true, speed });

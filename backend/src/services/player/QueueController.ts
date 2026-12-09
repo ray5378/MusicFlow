@@ -670,7 +670,9 @@ export class QueueController extends EventEmitter {
         const qPlay = this.queues.get(playerId);
         const wantSpeed = getPlaybackSpeed(playerId);
         const appliedSpeed = this.appliedSpeed.get(playerId) ?? 1;
-        const speedChanged = Math.abs(wantSpeed - appliedSpeed) > 1e-9;
+        // MA-only：MA 侧不存在「设备上的速率」，speedChanged 恒不成立 —— 否则恢复播放时
+        // 会因持久化偏好(如 1.5)与 appliedSpeed(1) 不等而触发整泵重投（22~30s 卡顿）。
+        const speedChanged = !isMaBackend() && Math.abs(wantSpeed - appliedSpeed) > 1e-9;
         if (speedChanged && qPlay && qPlay.isActive && qPlay.currentIndex >= 0 && !this.advancing.has(playerId)) {
           const resumeSec = Math.max(0, this.lastPos.get(playerId) ?? this.lastPlaying.get(playerId)?.pos ?? 0);
           log.info(
@@ -740,6 +742,13 @@ export class QueueController extends EventEmitter {
    * 而重复进入 playCurrent 会互相打断（历史上造成过窗口互掐）。
    */
   async setPlaybackSpeed(playerId: string, speed: number): Promise<number> {
+    // MA-only 兜底（路由层已拦，这里防其它内部调用触发整泵重投）：MA 没有无缝倍速能力，
+    // 改速只能断流重开整条流（player_queues/controller.py:504），240 实测会阻塞 22~30s
+    // 且实际速度不变。直接保持 1x，不写偏好、不重投。
+    if (isMaBackend()) {
+      log.info(`[QueueController][speed] ${playerId}: MA 后端不支持倍速，保持 1x（不重投）`);
+      return 1;
+    }
     // 重投姿势按协议分派：DLNA 设备（Linkplay/MUZO 实测）对「同一 URI 仅 timeOffset
     // 变化」的重投会停在旧位置不动（PLAYING 但 RelTime 恒等），而「从 0 cast + 原生
     // Seek」可靠 —— 与 recoverInPlace 同款姿势。组/桥走原路径（泵能按 offset 重起）。
