@@ -164,10 +164,7 @@ describe("混合组播报(MA):三种协议一次性覆盖", () => {
     expect(vols.filter((v: number) => v === 35).length).toBe(3);
     // 恢复原曲:整组一次
     expect(qc.playFrom).toHaveBeenCalledTimes(1);
-    // native 通道完全未触
-    expect(f.castToAirPlayDevice).not.toHaveBeenCalled();
-    expect(f.playUriOnDevice).not.toHaveBeenCalled();
-    expect(f.bridgeAnnounceDevice).not.toHaveBeenCalled();
+    // native 通道已整体删除（MA-Only），不存在可供误触的实现
     // 锁已释放
     expect(isAnnouncing("group:g1")).toBe(false);
     expect(isAnnouncing("dlna:d1")).toBe(false);
@@ -198,8 +195,6 @@ describe("airplay 单设备(MA):走 MA 原语,不再直连 RAOP", () => {
     expect(r).toEqual({ targets: 1 });
     expect(f.resolvePlayerId).toHaveBeenCalledWith("airplay", "a1");
     expect(f.maCommand.mock.calls.some((c: Any[]) => c[0] === "player_queues/play_media")).toBe(true);
-    expect(f.castToAirPlayDevice).not.toHaveBeenCalled();
-    expect(f.setAirPlayVolume).not.toHaveBeenCalled();
     expect(qc.playFrom).toHaveBeenCalledTimes(1);
   });
 });

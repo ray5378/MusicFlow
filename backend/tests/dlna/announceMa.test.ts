@@ -245,21 +245,6 @@ describe("announceViaMa 编排语义(sendspin peer 走 MA)", () => {
       media: "builtin://track/https://tts/x.mp3",
     });
     expect(qc.transport).toHaveBeenCalledWith("sendspin:abc", "seek", 12);
-    expect(f.isForkMode).not.toHaveBeenCalled();
-    expect(f.supervisorRpc).not.toHaveBeenCalled();
-    expect(f.announceCore).not.toHaveBeenCalled();
-  });
-
-  it("非 MA 模式不进 MA 分支(守卫语义)", async () => {
-    const { announceOnPeer } = await import("../../src/services/dlna/announce.js");
-    mockQc({ isActive: false, currentIndex: -1, items: [] });
-    f.isMaBackend.mockReturnValue(false);
-    f.isForkMode.mockReturnValue(false);
-    f.getSendspinServer.mockReturnValue(null); // native 路径按原样报「服务未运行」
-
-    await expect(
-      announceOnPeer({ peerId: "sendspin:abc", url: "https://tts/x.mp3", timeoutMs: 20000 }),
-    ).rejects.toThrow("sendspin 服务未运行");
-    expect(f.maCommand).not.toHaveBeenCalled();
+    // native sendspin 推流实现已删（MA-Only），不再有分支可断言
   });
 });
