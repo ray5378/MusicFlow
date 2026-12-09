@@ -31,6 +31,9 @@ import { isMaBackend } from "../ma/config.js";
 // P0 纯搬迁：base URL 解析已移到 services/baseUrl.ts，此处 re-export 保持旧 import/mock 路径可用。
 import { CURRENT_PORT, isPrivateLanHostname, recordBaseUrl, getEffectiveBaseUrl } from "../baseUrl.js";
 export { isPrivateLanHostname, recordBaseUrl, getEffectiveBaseUrl };
+// P1 纯搬迁：设备台账已移到 services/deviceRegistry，此处别名持有同一数组引用。
+import { cachedDevices, getCachedDevices } from "../deviceRegistry/index.js";
+export { getCachedDevices };
 import {
   type SeekGuard,
   SEEK_GUARD_MS,
@@ -158,7 +161,7 @@ export interface CastSession {
 const sessions = new Map<string, CastSession>();
 const SESSION_TTL_MS = 6 * 60 * 60 * 1000; // 6 hours
 
-let cachedDevices: DlnaDevice[] = [];
+// P1: cachedDevices 已移到 deviceRegistry（上方 import 的别名即同一数组引用）。
 let lastDiscovery = 0;
 
 // Per-device runtime state: whether it supports gapless enqueue, whether the
@@ -493,9 +496,6 @@ export function deviceDisplayName(d: DlnaDevice): string {
   return (d.alias || d.name || d.id).trim();
 }
 
-export function getCachedDevices(): DlnaDevice[] {
-  return cachedDevices;
-}
 
 /** MA 模式下的设备来源：用 MA `players/all` 的结果驱动同一份 DLNA 设备缓存 + 表。
  *
