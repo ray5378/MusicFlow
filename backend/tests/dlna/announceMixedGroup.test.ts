@@ -116,6 +116,7 @@ function mockQc(snap: Any) {
     setOwnerUserId: vi.fn(),
     getOwnerUserId: vi.fn(() => "u1"),
     transport: vi.fn(async () => {}),
+    activeGroupOfDevice: vi.fn(() => undefined as string | undefined),
   };
   f.getQueueController.mockReturnValue(qc);
   return qc;
@@ -222,5 +223,38 @@ describe("peerId 形态:只认命名空间前缀", () => {
     await expect(announceOnPeer({ peerId: "local:u1", url: URL_TTS })).rejects.toThrow("不支持播报");
     await expect(announceOnPeer({ peerId: "weird:x", url: URL_TTS })).rejects.toThrow("不支持播报");
     expect(f.maCommand).not.toHaveBeenCalled();
+  });
+});
+
+describe("队列宿主:组成员被播报时按组冻结/恢复", () => {
+  it("★ airplay 成员属于在播组 ⇒ 现场/冻结/恢复全落在 group:<gid>", async () => {
+    const qc = mockQc({ isActive: true, currentIndex: 0, items: [{ songId: "s1" }] });
+    qc.activeGroupOfDevice.mockReturnValue("g1");
+    f.readMaPlayerStatus.mockResolvedValue(st("PLAYING", 20));
+    let polls = 0;
+    f.readMaPlayerStatus.mockImplementation(async () => (++polls <= 1 ? st("PLAYING", 20) : st("IDLE", 0)));
+
+    const r = await announceOnPeer({ peerId: "airplay:a1", url: URL_TTS, volume: 40 });
+
+    expect(r).toEqual({ targets: 1 });
+    // 队列挂在组上：读现场/冻结/恢复都必须用 group:g1
+    expect(qc.snapshot).toHaveBeenCalledWith("group:g1");
+    expect(qc.deactivate).toHaveBeenCalledWith("group:g1");
+    expect(qc.playFrom).toHaveBeenCalledWith("group:g1", expect.anything(), 0, expect.anything());
+    expect(qc.transport).toHaveBeenCalledWith("group:g1", "seek", 20);
+    // 发声仍只针对成员自己
+    expect(f.resolvePlayerId).toHaveBeenCalledWith("airplay", "a1");
+  });
+
+  it("成员不在任何在播组 ⇒ 仍按自身 peerId 处理（不误挂组）", async () => {
+    const qc = mockQc({ isActive: true, currentIndex: 0, items: [{ songId: "s1" }] });
+    qc.activeGroupOfDevice.mockReturnValue(undefined);
+    let polls = 0;
+    f.readMaPlayerStatus.mockImplementation(async () => (++polls <= 1 ? st("PLAYING", 5) : st("IDLE", 0)));
+
+    await announceOnPeer({ peerId: "airplay:a1", url: URL_TTS });
+
+    expect(qc.snapshot).toHaveBeenCalledWith("airplay:a1");
+    expect(qc.deactivate).toHaveBeenCalledWith("airplay:a1");
   });
 });

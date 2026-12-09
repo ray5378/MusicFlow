@@ -73,10 +73,22 @@ function resolveAnnounceTargets(peerId: string): AnnounceTarget[] {
   return [];
 }
 
-/** 并发键：peerId 本身 + 每个成员的命名空间 id。
+/** 并发键：peerId + 队列宿主 + 每个成员的命名空间 id。
  *  组播报期间组内成员被单独调用会被拒 —— 否则两次播报互相覆盖对方保存的现场。 */
-function announceLockKeys(peerId: string, targets: AnnounceTarget[]): string[] {
-  return [...new Set([peerId, ...targets.map((t) => `${t.kind}:${t.deviceId}`)])];
+function announceLockKeys(peerId: string, targets: AnnounceTarget[], queuePeerId: string): string[] {
+  return [...new Set([peerId, queuePeerId, ...targets.map((t) => `${t.kind}:${t.deviceId}`)])];
+}
+
+/** 解析「队列宿主 peerId」。
+ *
+ *  组成员被单独播报时，MF 队列是挂在 `group:<gid>` 上的，单看 `airplay:<id>` 会读到
+ *  inactive ⇒ 不冻结也不恢复，只能靠 QueueController 的 idle_early 兜底续播（位置会漂移）。
+ *  这里把宿主提到组，让保存/冻结/恢复都作用在真正持有队列的 peer 上。
+ *  2026-12-09 240 实测：不修则播报 airplay 成员会把「全屋」组打成 idle_early。 */
+function resolveQueuePeerId(peerId: string, targets: AnnounceTarget[]): string {
+  if (peerId.startsWith("group:") || targets.length !== 1) return peerId;
+  const gid = getQueueController().activeGroupOfDevice?.(targets[0].deviceId);
+  return gid ? `group:${gid}` : peerId;
 }
 
 export interface AnnounceOptions {
@@ -95,13 +107,16 @@ export async function announceOnPeer(opts: AnnounceOptions): Promise<{ targets: 
   const targets = resolveAnnounceTargets(peerId);
   if (targets.length === 0) throw new Error("该播放器不支持播报");
 
+  // 队列宿主可能不是 peerId 本身（组成员 ⇒ 组 queue），锁与编排都以它为准。
+  const queuePeerId = resolveQueuePeerId(peerId, targets);
+
   // 并发保护提到最外层：四类目标（dlna/sendspin/airplay / group 混合）共用一套锁。
-  const locks = announceLockKeys(peerId, targets);
+  const locks = announceLockKeys(peerId, targets, queuePeerId);
   if (locks.some((k) => running.has(k))) throw new Error("该播放器正在播报中");
   for (const k of locks) running.add(k);
   try {
     // MA-Only：MF 只做编排，发声交给 MA。四类目标走同一条路，没有 native 回退分支。
-    return await announceViaMa(peerId, targets, opts);
+    return await announceViaMa(peerId, targets, opts, queuePeerId);
   } finally {
     for (const k of locks) running.delete(k);
   }
@@ -127,6 +142,7 @@ async function announceViaMa(
   peerId: string,
   targets: MaAnnounceTarget[],
   opts: AnnounceOptions,
+  queuePeerId: string = peerId,
 ): Promise<{ targets: number }> {
   const { readMaPlayerStatus } = await import("../ma/playerStatus.js");
   const { readMaPlayerVolume, setMaPlayerVolume } = await import("../ma/playerVolume.js");
@@ -134,7 +150,7 @@ async function announceViaMa(
   const { getMaClient } = await import("../ma/runtime.js");
 
   const qc = getQueueController();
-  const snap = qc.snapshot(peerId);
+  const snap = qc.snapshot(queuePeerId);
   const wasActive = snap.isActive && snap.currentIndex >= 0;
 
   // 1) 保存现场。状态/音量都取 MA 真值（P2/P4-c 同源 provider）；解析失败按静默 idle 处理。
@@ -171,7 +187,7 @@ async function announceViaMa(
 
   try {
     // 2) 冻结队列自动推进（MA 播报会替换 MA 队列内容,MF 侧照旧冻结防误判切歌）。
-    if (wasActive) qc.deactivate(peerId);
+    if (wasActive) qc.deactivate(queuePeerId);
 
     // 3) 调播报音量。setMaPlayerVolume 内部带回读镜像；失败记日志继续（对齐 native 口径）。
     if (typeof opts.volume === "number") {
@@ -230,12 +246,12 @@ async function announceViaMa(
     if (wasActive && anyWasPlaying) {
       const resumeAt = Math.max(...saved.map(s => s.position), 0);
       const baseUrl = getEffectiveBaseUrl();
-      const studyOwner = qc.getOwnerUserId(peerId);
-      await qc.playFrom(peerId, snap.items, snap.currentIndex, baseUrl);
-      qc.setOwnerUserId(peerId, studyOwner);
+      const studyOwner = qc.getOwnerUserId(queuePeerId);
+      await qc.playFrom(queuePeerId, snap.items, snap.currentIndex, baseUrl);
+      qc.setOwnerUserId(queuePeerId, studyOwner);
       if (resumeAt > 2) {
         await new Promise(r => setTimeout(r, 1200));
-        await qc.transport(peerId, "seek", resumeAt).catch(() => {});
+        await qc.transport(queuePeerId, "seek", resumeAt).catch(() => {});
       }
     }
     return { targets: resolved.length };
