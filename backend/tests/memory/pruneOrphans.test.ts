@@ -1,7 +1,7 @@
 // 定期孤儿清理测试:验证各模块 pruneOrphans 按合法 key 集合删除残留孤儿,
 // 且空集合时不动(防误删)。
 import { describe, it, expect, beforeAll } from "vitest";
-import { getEventManager } from "../../src/services/dlna/eventing.js";
+import { getEventManager } from "../../src/services/dlnaEventing.js";
 import { QueueController } from "../../src/services/player/QueueController.js";
 import { PlayerController } from "../../src/services/player/PlayerController.js";
 import { PlaybackState } from "../../src/services/player/types.js";

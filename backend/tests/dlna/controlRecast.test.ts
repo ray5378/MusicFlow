@@ -50,7 +50,9 @@ const EV = vi.hoisted(() => ({
     this.transport = [];
   },
 }));
-vi.mock("../../src/services/dlna/eventing.js", () => ({
+vi.mock("../../src/services/dlnaEventing.js", () => ({
+  setTrackChangedHandler: () => {},
+
   getEventManager: () => ({
     setTransportState: (_id: string, s: string) => EV.transport.push(s),
     setPosition: (_id: string, p: number) => EV.position.push(p),

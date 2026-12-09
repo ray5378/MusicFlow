@@ -567,7 +567,7 @@ import { startMdnsBroadcast, stopMdnsBroadcast, publishExtraService } from "./se
 import { dacpRoutes, dacpTxt } from "./services/airplay/dacp.js";
 import { getPlayerController, getQueueController, wirePlayerQueueControllers } from "./services/player/index.js";
 import { getCachedDevices } from "./services/dlna/control.js";
-import { getEventManager } from "./services/dlna/eventing.js";
+import { getEventManager } from "./services/dlnaEventing.js";
 import { getPeerManager } from "./services/peer.js";
 import { getGroupManager } from "./services/group/index.js";
 import { startGroupWatchdog } from "./services/group/watchdog.js";

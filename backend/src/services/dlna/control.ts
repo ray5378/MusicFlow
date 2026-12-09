@@ -19,7 +19,8 @@ import { randomBytes } from "crypto";
 import os from "os";
 import { discoverDlnaDevices, fetchDeviceAtLocation, lastScanWasErrored, onSsdpEvent, clearAliveEmit, DlnaDevice } from "./discovery.js";
 import { DISCOVERY_CACHE_TTL_MS } from "./scanPolicy.js";
-import { getEventManager } from "./eventing.js";
+import { getEventManager } from "../dlnaEventing.js";
+import { setTrackChangedHandler } from "../dlnaEventing.js";
 import { PlaybackState, type ProtocolPlayer, type PlayerState, type QueueItem } from "../player/types.js";
 import { normalizePlayContext, type PlayContext, type PlayBridge, type PlayMediaOptions } from "../player/playContext.js";
 import { sqlite } from "../../db/index.js";
@@ -1013,6 +1014,9 @@ export function notifyTrackChanged(deviceId: string) {
   const rt = runtimeOf(deviceId);
   rt.nextEnqueued = false;
 }
+// P3/A3：EventManager 已迁出 native 子树（services/dlnaEventing.ts），
+// 「曲目变化」回调通过注入接线，避免中立模块反向依赖本目录。
+setTrackChangedHandler(notifyTrackChanged);
 
 export function isDeviceAvailable(deviceId: string): boolean {
   const rt = runtimes.get(deviceId);

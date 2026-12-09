@@ -56,7 +56,7 @@ import {
   sendToLocalPeer,
   countLiveConnections,
 } from "../../src/services/ws/index.js";
-import { getEventManager } from "../../src/services/dlna/eventing.js";
+import { getEventManager } from "../../src/services/dlnaEventing.js";
 import { deviceEvents } from "../../src/services/deviceEvents.js";
 import { getQueueManager } from "../../src/services/queueCompat.js";
 import { getPeerManager } from "../../src/services/peer.js";

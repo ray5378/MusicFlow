@@ -34,7 +34,9 @@ vi.mock("../../src/services/dlna/discovery.js", async (orig) => {
   };
 });
 
-vi.mock("../../src/services/dlna/eventing.js", () => ({
+vi.mock("../../src/services/dlnaEventing.js", () => ({
+  setTrackChangedHandler: () => {},
+
   getEventManager: () => ({
     emitDeviceListChanged: (...a: any[]) => h.emitDeviceListChanged(...a),
     on: () => {},

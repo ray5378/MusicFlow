@@ -61,7 +61,9 @@ const EV = vi.hoisted(() => ({
   volume: [] as any[],
   muted: [] as any[],
 }));
-vi.mock("../../src/services/dlna/eventing.js", () => ({
+vi.mock("../../src/services/dlnaEventing.js", () => ({
+  setTrackChangedHandler: () => {},
+
   getEventManager: () => ({
     setVolume: (_id: string, v: number) => EV.volume.push(v),
     setMuted: (_id: string, m: boolean) => EV.muted.push(m),

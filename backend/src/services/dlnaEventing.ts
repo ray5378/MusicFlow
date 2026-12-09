@@ -19,12 +19,18 @@
 // the resilience MA has (force_poll=True on UpnpError).
 import http from "http";
 import { EventEmitter } from "events";
-import { DlnaDevice } from "./discovery.js";
-import { notifyTrackChanged } from "./control.js";
-import { PlaybackState, type PlayerState } from "../player/types.js";
-import { createLogger } from "../../utils/logger.js";
+import type { DlnaDevice } from "./deviceRegistry/types.js";
+import { PlaybackState, type PlayerState } from "./player/types.js";
+import { createLogger } from "../utils/logger.js";
 // P2：device_list_changed 广播通道已抽到 services/deviceEvents.ts，此处仅转发。
-import { emitDeviceListChanged as emitDeviceListChangedShared } from "../deviceEvents.js";
+import { emitDeviceListChanged as emitDeviceListChangedShared } from "./deviceEvents.js";
+
+// P3/A3：原 `import { notifyTrackChanged } from "./control.js"` 是 native 反向依赖。
+// 改为注入：native DLNA 控制层（若在场）在自己的模块初始化时注册；本模块不依赖任何协议实现。
+let trackChangedHandler: ((deviceId: string) => void) | null = null;
+export function setTrackChangedHandler(fn: ((deviceId: string) => void) | null): void {
+  trackChangedHandler = fn;
+}
 
 const log = createLogger("GENA");
 
@@ -159,7 +165,7 @@ class EventManager extends EventEmitter {
         // can preload the next track again.
         if (currentTrack && currentTrack !== this.lastTrackUri.get(deviceId)) {
           this.lastTrackUri.set(deviceId, currentTrack);
-          notifyTrackChanged(deviceId);
+          trackChangedHandler?.(deviceId);
         }
       } else {
         // RenderingControl —— 音量。
@@ -201,7 +207,7 @@ class EventManager extends EventEmitter {
 
   private reportToPlayerController(deviceId: string, st: DeviceEventState): void {
     // 懒加载 PlayerController,避免循环依赖(eventing ↔ player 互引)
-    import("../player/index.js").then(({ getPlayerController }) => {
+    import("./player/index.js").then(({ getPlayerController }) => {
       const ctrl = getPlayerController();
       const playerState: PlayerState = {
         playerId: `dlna:${deviceId}`,

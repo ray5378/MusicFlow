@@ -47,7 +47,9 @@ vi.mock("../../src/services/dlna/control.js", () => ({
   getCachedDevices: () => H.cachedDevices,
 }));
 
-vi.mock("../../src/services/dlna/eventing.js", () => ({
+vi.mock("../../src/services/dlnaEventing.js", () => ({
+  setTrackChangedHandler: () => {},
+
   getEventManager: () => ({
     on: (ev: string, cb: (e: Any) => void) => { H.eventHandlers.set(ev, cb); },
   }),

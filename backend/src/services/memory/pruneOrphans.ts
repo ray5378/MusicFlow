@@ -8,7 +8,7 @@
 // 与 peer.ts 的 reconcile(设备→peer 列表)同模式,但覆盖到 eventing/QueueController/
 // PlayerController 内部表。
 import { getCachedDevices } from "../dlna/control.js";
-import { getEventManager } from "../dlna/eventing.js";
+import { getEventManager } from "../dlnaEventing.js";
 import { getGroupManager } from "../group/index.js";
 import { getAirPlayDevices } from "../airplay/discovery.js";
 import { getPlayerController, getQueueController } from "../player/index.js";

@@ -46,7 +46,7 @@ import {
 import { eq } from "drizzle-orm";
 import { getQueueManager, type QueueItem, type PlayMode, type QueueSnapshot } from "./queueCompat.js";
 import { getCachedDevices } from "./dlna/control.js";
-import { getEventManager } from "./dlna/eventing.js";
+import { getEventManager } from "./dlnaEventing.js";
 import { deviceEvents } from "./deviceEvents.js";
 import { getGroupManager } from "./group/index.js";
 import { createLogger } from "../utils/logger.js";

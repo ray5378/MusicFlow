@@ -2696,7 +2696,7 @@ export class QueueController extends EventEmitter {
    *  这里在每次轮询后补发一次,让状态推送这条链对 sendspin 组也成立。 */
   broadcastState(deviceId: string, state: any): void {
     if (!state) return;
-    void import("../dlna/eventing.js")
+    void import("../dlnaEventing.js")
       .then(({ getEventManager }) => {
         getEventManager().emit("state_changed", deviceId, {
           ...state,
@@ -2748,7 +2748,7 @@ export class QueueController extends EventEmitter {
     this.emit("queue_changed", id, this.snapshot(id));
     // 状态类出口(WS state / peers status)由客户端重拉;DLNA 设备用 player_refresh
     // 触发一次主动刷新。动态 import 防 QueueController ↔ eventing 的加载环。
-    void import("../dlna/eventing.js")
+    void import("../dlnaEventing.js")
       .then(({ getEventManager }) => getEventManager().emit("player_refresh", id, { reason: "display_hold_released" }))
       .catch(() => { /* 刷新通道不可用:客户端轮询兜底 */ });
   }

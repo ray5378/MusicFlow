@@ -33,7 +33,7 @@
 // Mounting: index.ts attaches the upgrade handler to the underlying
 // http.Server from @hono/node-server (see initWebSocketServer).
 import { WebSocketServer, WebSocket } from "ws";
-import { getEventManager } from "../dlna/eventing.js";
+import { getEventManager } from "../dlnaEventing.js";
 import { deviceEvents } from "../deviceEvents.js";
 import { getQueueManager } from "../queueCompat.js";
 import {

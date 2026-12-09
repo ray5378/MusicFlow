@@ -19,7 +19,9 @@ const EV = vi.hoisted(() => ({
   subscribed: true,
   reset() { this.subscribed = true; },
 }));
-vi.mock("../../src/services/dlna/eventing.js", () => ({
+vi.mock("../../src/services/dlnaEventing.js", () => ({
+  setTrackChangedHandler: () => {},
+
   getEventManager: () => ({
     setTransportState: () => {},
     setPosition: () => {},

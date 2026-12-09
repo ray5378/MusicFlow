@@ -41,7 +41,9 @@ vi.mock("../../src/services/queueCompat.js", () => ({
 
 vi.mock("../../src/services/dlna/control.js", () => ({ getCachedDevices: () => [] }));
 
-vi.mock("../../src/services/dlna/eventing.js", () => ({
+vi.mock("../../src/services/dlnaEventing.js", () => ({
+  setTrackChangedHandler: () => {},
+
   getEventManager: () => ({ on: () => {}, emit: () => {} }),
 }));
 

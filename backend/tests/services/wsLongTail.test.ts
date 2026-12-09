@@ -53,7 +53,7 @@ vi.mock("../../src/services/plugin/randomSongs.js", async (imp) => {
 });
 
 import { initWebSocketServer } from "../../src/services/ws/index.js";
-import { getEventManager } from "../../src/services/dlna/eventing.js";
+import { getEventManager } from "../../src/services/dlnaEventing.js";
 import { getPeerManager } from "../../src/services/peer.js";
 import { RANDOM_SONGS_CHANGED_EVENT } from "../../src/services/plugin/randomSongs.js";
 import { buildLocalPeerId } from "../../src/utils/peerId.js";

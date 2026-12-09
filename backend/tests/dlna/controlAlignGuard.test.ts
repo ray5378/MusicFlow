@@ -34,7 +34,9 @@ vi.mock("../../src/services/dlna/discovery.js", () => ({
 
 // 事件缓存 + 广播:只记下写入值,不牵连真实 EventManager。
 const EV = vi.hoisted(() => ({ positions: [] as number[], emits: [] as any[] }));
-vi.mock("../../src/services/dlna/eventing.js", () => ({
+vi.mock("../../src/services/dlnaEventing.js", () => ({
+  setTrackChangedHandler: () => {},
+
   getEventManager: () => ({
     setTransportState: () => {},
     setVolume: () => {},

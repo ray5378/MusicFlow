@@ -75,7 +75,7 @@ import {
 import { getCachedDevices } from "../../services/deviceRegistry/index.js";
 import { recordBaseUrl, getEffectiveBaseUrl, isPrivateLanHostname } from "../../services/baseUrl.js";
 import { announceOnPeer, isAnnouncing } from "../../services/dlna/announce.js";
-import { getEventManager } from "../../services/dlna/eventing.js";
+import { getEventManager } from "../../services/dlnaEventing.js";
 import { getQueueManager } from "../../services/queueCompat.js";
 import { getPeerManager, parsePeerId, type LocalPlaybackReport } from "../../services/peer.js";
 import { listAirPlayDevices, castToAirPlayDevice, getAirPlayPeerStatus, setAirPlayMuted, setAirPlayAlias, setAirPlayDisabled, deleteAirPlayDeviceRecord, isAirPlayDeviceDisabled, stopAirPlaySession, isAirPlayEnabled, startAirPlayService, stopAirPlayService } from "../../services/airplay/control.js";

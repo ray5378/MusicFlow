@@ -16,9 +16,8 @@ const M = vi.hoisted(() => ({
   fetchCalls: [] as Array<{ url: string; method: string; headers: Record<string, string> }>,
 }));
 
-vi.mock("../../src/services/dlna/control.js", () => ({
-  notifyTrackChanged: (deviceId: string) => M.trackChanged.push(deviceId),
-}));
+// P3/A3：EventManager 不再直接依赖 native control —— 「曲目变化」通过注入回调接线。
+// 这里注册与生产同款处理器，断言「事件 → 回调」这条语义不变。
 
 vi.mock("../../src/services/player/index.js", () => ({
   getPlayerController: () => ({
@@ -26,7 +25,8 @@ vi.mock("../../src/services/player/index.js", () => ({
   }),
 }));
 
-import { getEventManager, type DeviceEventState } from "../../src/services/dlna/eventing.js";
+import { getEventManager, setTrackChangedHandler, type DeviceEventState } from "../../src/services/dlnaEventing.js";
+setTrackChangedHandler((deviceId: string) => M.trackChanged.push(deviceId));
 import { deviceEvents } from "../../src/services/deviceEvents.js";
 
 const realFetch = globalThis.fetch;
@@ -144,7 +144,7 @@ describe("GENA 订阅建链", () => {
     // callbackBase 一旦建立就会复用,该分支只在"全新实例 + 首次订阅"时可达,
     // 故这里重置模块拿到独立的 EventManager。
     vi.resetModules();
-    const mod = await import("../../src/services/dlna/eventing.js");
+    const mod = await import("../../src/services/dlnaEventing.js");
     const fresh = mod.getEventManager();
     M.fetchCalls = [];
     await fresh.subscribe({ ...DEVICE, id: "bad-loc", location: "not-a-url" } as any);

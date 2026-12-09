@@ -11,7 +11,9 @@ import { initDatabase, sqlite } from "../../src/db/index.js";
 
 // eventing 真单例会带订阅续期定时器;这里只用到 `emitDeviceListChanged`,换掉即可,
 // 免得测试结束后留下没清干净的定时器。
-vi.mock("../../src/services/dlna/eventing.js", () => ({
+vi.mock("../../src/services/dlnaEventing.js", () => ({
+  setTrackChangedHandler: () => {},
+
   getEventManager: () => ({
     emit: () => {},
     emitDeviceListChanged: () => {},
