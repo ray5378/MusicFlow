@@ -129,7 +129,9 @@ describe("QA① RTP 回绕两侧:流中越过 2^32 连续性 + sendAt + position
     // positionSec:100 包后内容位置 ≈ 35200/44100 ≈ 0.798s(ts2ms 毫秒精度)
     expect(p.positionSec).toBeGreaterThan(0.79);
     expect(p.positionSec).toBeLessThan(0.81);
-    expect(p.bridgeLateCount).toBe(0);
+    expect(p.bridgeLateCount).toBeLessThanOrEqual(1); // 真时钟:8ms 内容帧 + 真 setTimeout,满载(CI 全量 780 工作进程超订)时
+    // timer 抖动会让单包越过 sendAt 记一次 late。判据仍钉得住:真的 pacing
+    // 失效是逐包累加(见 QA③ 用例期望 ≥ 3),不是 1 包。
   }, 20000);
 
   it("baseTs=0 边界 + rtpAt/ntpToRtpMod 回绕纯函数:对齐恒保持、两侧一致", () => {

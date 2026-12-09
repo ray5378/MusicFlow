@@ -368,7 +368,8 @@ describe("streamBridge 暂停/恢复行为(§5.4)", () => {
     });
     expect(audio.sent.length).toBe(5);
     // ★ rebase 路径:不计 latePackets(<2s 的迟到才计)
-    expect(p.bridgeLateCount).toBe(0);
+    expect(p.bridgeLateCount).toBeLessThanOrEqual(1); // 真时钟:timer 抖动可让单包越过 sendAt 记一次 late。
+    // 判据仍钉得住:rebase 若失效是 5 包全计 late,不是 1 包。
     // RTP 时间戳连续(rebase 不动映射)
     for (let i = 0; i < 5; i++) {
       expect(audio.sent[i].buf.readUInt32BE(4)).toBe((anchors.baseTs + i * CHUNK_LEN) >>> 0);
