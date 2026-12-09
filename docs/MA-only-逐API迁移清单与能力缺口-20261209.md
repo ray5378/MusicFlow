@@ -100,6 +100,15 @@
 **Phase 3 — sendspin API 决策（P3，13 处）**
 先确证 MA-only 下 MF sendspin server 是否仍启动（240 日志当前无启动行，倾向未启动）。若未启动：`/v1/sendspin/clients` 等端点改为读 MA `listMaDevices("sendspin")` 或标记 deprecated；`getSendspinFront` 调用点改走 MA 状态 provider。若仍启动：仅搬迁到中立层。
 
+✅ **已实施（2026-12-09 11:41，决策=标记弃用，零行为变化）**：
+- **取证结论（只读）**：240 全日志 `sendspin server started` 计数=0、38927 无监听（仅 MA 占用 8927），确证 MA-only 下原生 sendspin server 未启动、`getSendspinFront()` 恒 null。`/v1/sendspin/*` 18 条路由因 `sendspinServerOr404` 返回 null 而恒空（clients → `{clients:[],enabled:false}`）或 404/no-bridge。13 个 `getSendspinFront` 调用点多数已安全降级（`srv?.currentMedia(...)` + 队列兜底、`if (srv)` 守卫、`if (!front) return []`），唯一会抛错的 `setSendspinMemberMuted` 属写操作且 MA-only 下前端不触发。
+- **用户拍板方向（2026-12-09）= 标记弃用 + 隐藏入口**。前端经核实**早已清理**：后端全仓唯一 `pairing` action 下发点为 `airplay.ts`（AirPlay 配对，走 `ProtocolPairDialog`），`services/plugin/playerPage/{client,group}.ts` 在 MA 模式下只下发 `audio-output`/`airplay-latency`，不下发 pairing/esphome-key/device-volume；前端无 sendspin 设置页直达路由，`SendspinPairing.vue` 仅经 `PairingDialog.vue` 且 MA-only 下无 pairing action 触发 ⇒ 入口不可达，**前端无需改动**。
+- **未选「改读 MA 设备表」的原因**：sendspin 配对态（`paired`/`approved`/`pairedAt`）、ESPHome 6053 密钥/音量 MA 侧无等价（文档 §3 缺口矩阵），改读只能填默认值造出「看似有数据实则无效」的行，反而误导；且前端已无可展示入口，改读无收益。
+- **实施**：`backend/src/routes/api/sendspin.ts` 在 `registerSendspin()` 顶部加 16 行 DEPRECATED 标记块，注明 MA-only 下原生 server 不启动、端点恒空预期、前端入口已清理、能力归 `services/ma/**`、P4 整体删除、禁止新增逻辑。**不碰任何运行时逻辑与响应结构**——契约测试 `sendspinRoutesContract.test.ts` 用 mock server 钉正常路径 + 一条 front=null 响应，改结构会破契约。
+- **验证**：`tsc --noEmit` EXIT=0；定向 6 文件/290 用例全绿（含 sendspin 路由契约、ESPHome、playerPage、apiScan、i18n）；`npm run build` EXIT=0；热补丁 240 + restart + `/ping`=5.0.0；编译产物注释进 dist、两端 md5 一致（`bdd1e760…`）；全屋群组播放位置连续推进（17.8→22.8→27.8s），无 ERROR/exception。commit `ef1003d0`（分支 `cleanup/deadcode-services`）。
+- **⚠️ 部署插曲（已修复）**：首次热补丁用 `docker cp /dev/stdin` 经 ssh 管道，把 `sendspin.js` 写成了符号链接 `-> /proc/self/fd/0`（空文件效果），容器进入崩溃重启循环（`Named export 'registerSendspin' not found`）。修复路径：`docker update --restart=no` 停循环 → 删坏符号链接 → `cat 正确文件 > overlay UpperDir 路径` → `docker start` → 恢复 `--restart=always`。**教训：240 上禁止用 `docker cp /dev/stdin`，必须先 scp 到 240 本地再 docker cp；崩溃循环容器 docker stop 会卡住，先关 restart policy。**
+
+
 **Phase 4 — 删空壳子树 + 测试清理**
 上述调用点全部改完后，三子树才真正成为死代码；按 `sendspin → airplay → dlna` 顺序整体删（连同内联测试与守卫适配），每步 `tsc --noEmit` + 定向测试 + 全量兜底。
 
