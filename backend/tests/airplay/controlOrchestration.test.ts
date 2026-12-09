@@ -1623,31 +1623,6 @@ describe("播放链路时序(PLAYING 立即上报 / IDLE 真实落点 / 过期�
     });
   });
 
-  it("pollState:PLAYING 期间带 mediaUri(= lastCast 的 token 化地址),与 DLNA 契约对齐", async () => {
-    const { createAirPlayProtocolPlayer } =
-      await import("../../src/services/airplay/protocolPlayer.js");
-    const d = dev();
-    S.setDevices([d]);
-    await C.castToAirPlayDevice(castOpts(d.id, { streamUrl: "http://h/air/poll" }));
-    const st = await createAirPlayProtocolPlayer(d.id).pollState();
-    expect(st.playbackState).toBe(PlaybackState.PLAYING);
-    expect(st.mediaUri).toBe("http://h/air/poll");
-    // 与 peerStatus.trackUri 同源(两处都取 lastCast,不会各说各话)
-    expect(st.mediaUri).toBe(C.getAirPlayPeerStatus(d.id).trackUri);
-  });
-
-  it("pollState:无会话(IDLE)也把当前曲地址带出(供 tracker 判别真换歌)", async () => {
-    const { createAirPlayProtocolPlayer } =
-      await import("../../src/services/airplay/protocolPlayer.js");
-    const d = dev();
-    S.setDevices([d]);
-    await C.castToAirPlayDevice(castOpts(d.id, { streamUrl: "http://h/air/after" }));
-    await C.stopAirPlaySession(d.id);
-    const st = await createAirPlayProtocolPlayer(d.id).pollState();
-    expect(st.playbackState).toBe(PlaybackState.IDLE);
-    expect(st.mediaUri).toBe("http://h/air/after");
-  });
-
   it("子进程 sessionEnded 事件带回落点与 current(fork 收尾口径)", async () => {
     S.fork = true;
     const d = dev();

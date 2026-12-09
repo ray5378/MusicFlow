@@ -424,8 +424,6 @@ export const airplayRendererPlugin: RendererPlugin = {
             // 链路状态与旧页一致:在网(mDNS 可见)才亮「已连接」。
             ...(d.available ? [{ textKey: "groups.airplayLinkOn", type: "success" as const }] : []),
             ...(d.available ? [] : [{ textKey: "groups.offline", type: "warning" as const }]),
-            // 首连判定「从不发 timing 心跳」的设备:长期标「不兼容」,提示时间同步不可靠。
-            ...(d.timingCapability === "none" ? [{ textKey: "groups.airplayNoTiming", type: "warning" as const }] : []),
             ...(d.supportsRsa ? [{ textKey: "groups.rsaEnc", type: "info" as const }] : [{ textKey: "groups.noEnc", type: "info" as const }]),
             ...(d.disabled ? [{ textKey: "common.disabled", type: "danger" as const }] : []),
             ...(d.alias ? [{ textKey: "groups.renamed", type: "warning" as const }] : []),

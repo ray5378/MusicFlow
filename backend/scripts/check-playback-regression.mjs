@@ -84,20 +84,10 @@ const qc = read(QUEUE_CONTROLLER);
 const qcLines = lines(qc);
 
 // ---------------------------------------------------------------------------
-console.log("R1 组倍速重投保留起点(group/protocolPlayer.ts)");
+// R1（组倍速重投保留起点）已于 2026-12-09 L3-a 移除：native GroupProtocolPlayer
+// （逐成员扇出 / sendspin 组泵透传）整块删除，组播放改由 MA 的 sync_group 承担，
+// 起点语义在 MA 侧（play_media 的 seek 参数）。下方 R2 起仍是主进程活路径的不变量。
 // ---------------------------------------------------------------------------
-check("R1a 组泵起推带 startMs(sendspin 组泵透传)",
-  lineAfter(gpLines, "return createSendspinGroupPlayer(groupId).playMedia(")?.startsWith("item, baseUrl, startMs,") === true,
-  "组泵 playMedia 的起点实参必须是 startMs 变量");
-check("R1b DLNA 成员扇出带 startMs + 组倍速",
-  gpLines.some((l) => l.includes("createDlnaProtocolPlayer(d).playMedia(item, baseUrl, startMs, undefined, { speed: groupSpeed })")),
-  "DLNA 成员起点不得回到硬编码 0");
-check("R1c solo AirPlay 扇出带 startMs",
-  gpLines.some((l) => l.includes("createAirPlayPlayerForDevice(d).playMedia(item, baseUrl, startMs)")),
-  "legacy 回滚路径起点不得回到硬编码 0");
-check("R1d 组内不存在硬编码 0 起点的 playMedia 调用",
-  !gpLines.some((l) => l.includes("playMedia(item, baseUrl, 0,")),
-  "发现 item, baseUrl, 0 的组播放调用 —— 重投会从头播");
 
 // ---------------------------------------------------------------------------
 console.log("R2 组状态扣除桥成员 lead(group/protocolPlayer.ts)");
@@ -105,15 +95,9 @@ console.log("R2 组状态扣除桥成员 lead(group/protocolPlayer.ts)");
 check("R2a bridgeLeadContentSec 不得回流(二次扣 lead ⇒ 进度恒落后 2.05s)",
   !gpLines.some((l) => l.includes("bridgeLeadContentSec")),
   "回流即复发「歌没播完 UI 到不了终点 / seek 少 2s」——扣减已收口在 audiblePositionMs 一处");
-check("R2b 共享组泵分支 position 取显示位置并钳 0",
-  gpLines.some((l) => l.includes("position: Math.max(0, toDecisecond((st as any).displayPositionMs ?? st.positionMs))")),
-  "st 分支必须 displayPositionMs ?? positionMs(且 Math.max(0, …)),不再减 lead");
-check("R2c 组轮询分支 position 取显示位置并钳 0",
-  gpLines.some((l) => l.includes("position: Math.max(0, toDecisecond((gst as any).displayPositionMs ?? gst.positionMs))")),
-  "gst 分支必须 displayPositionMs ?? positionMs(且 Math.max(0, …)),不再减 lead");
-check("R2d 两条 sendspin 分支口径一致(不得只剩一条带 displayPositionMs)",
-  gpLines.filter((l) => l.includes("displayPositionMs ?? ")).length >= 2,
-  "只改一条 ⇒ 另一条又退回真实位置,两台设备进度不一致");
+// R2b~R2d（组状态两处 sendspin 分支的显示位置口径）已于 2026-12-09 L3-a 移除：
+// getGroupStatus 的 native 分支随 native 播放器删除，MA-Only 下组状态一律读
+// createMaGroupPlayer().pollState()（其 display/position 口径在 ma/player.ts 内）。
 
 // ---------------------------------------------------------------------------
 console.log("R3 DLNA RelTime 判死(dlna/control.ts)");

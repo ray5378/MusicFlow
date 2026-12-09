@@ -505,7 +505,7 @@ getEventManager().on("device_list_changed", () => {
 // like DLNA devices, so queue/transport/restore all flow through the unified
 // controller; the DLNA chain is untouched (we only read DLNA's exported
 // createCastSession for stream URLs).
-import { wireAirPlayPersistence, loadPersistedAirPlayDevices, isAirPlayDeviceDisabled, isAirPlayEnabled, listAirPlayDevices } from "./services/airplay/control.js";
+import { wireAirPlayPersistence, loadPersistedAirPlayDevices, isAirPlayDeviceDisabled, listAirPlayDevices } from "./services/airplay/control.js";
 import { isMaBackend, loadMaConfig } from "./services/ma/config.js";
 import { refreshMaConfig } from "./services/ma/configStore.js";
 import { isMaDeviceSyncEnabled } from "./services/ma/runtime.js";
@@ -520,15 +520,7 @@ import {
 import { advertiseSendspinServer, unadvertiseSendspinServer } from "./services/sendspin/advertise.js";
 import { getAirPlayDevice, onAirPlayEvent, syncAirPlayDevicesFromMa } from "./services/airplay/discovery.js";
 import { splitGroupMembers, startBridgeRouteReconciler, getGroupStatus } from "./services/group/protocolPlayer.js";
-import { startNotifyMonitor, resolveNotifyDeviceIp } from "./services/notifications.js";
 import { registerNotifySources } from "./services/notifySources.js";
-import {
-  bridgeAvailability,
-  bridgeHealth,
-  airplayLinkAvailability,
-  mergeAvailabilityRows,
-  startAirplayLinkProbe,
-} from "./services/airplay/bridgeHealth.js";
 // AirPlay 设备统一由 MA 发现并写入同一份设备表：本进程不再启动 mDNS 服务。
 // 持久化/恢复保留(别名/禁用跨重启)；原生分支保留实现待阶段二删除。
 if (isMaBackend()) {
@@ -711,45 +703,9 @@ startFfmpegReconciler();
 // token 与主进程路由登记不符)。幂等启动;第一版不做 rebuild 自动重建(触发条件单独评审)。
 startBridgeRouteReconciler();
 
-// 设备通知(音流页「通知」):10s 扫描桥设备可用性,不可用/恢复时对外发 webhook。
-// B1 边界:通知核心不直接 import services/airplay/*,由装配层注入设备列表与可用性快照。
-registerNotifySources({
-  listDevices: listAirPlayDevices,
-  // 两份并列来源合并：桥侧状态机(A/B/C) + 链路探活(D，设备在线但服务端口不可达)。
-  availability: () => mergeAvailabilityRows(bridgeAvailability.all(), airplayLinkAvailability.all()),
-});
-startNotifyMonitor();
-
-// 独立通知条件 D(2026-12-02):主进程直接探活「在播组内 AirPlay 成员」的 RTSP 端口。
-// 不依赖子进程 bridgeStats —— 设备可能根本没有桥会话（服务端口关闭，桥永远建不起来）。
-if (isAirPlayEnabled()) {
-  startAirplayLinkProbe({
-    devices: () => {
-      const out: { deviceId: string; host: string; port: number }[] = [];
-      const seen = new Set<string>();
-      for (const g of getGroupManager().list()) {
-        let snap: ReturnType<ReturnType<typeof getQueueController>["snapshot"]> | undefined;
-        try {
-          snap = getQueueController().snapshot(g.id);
-        } catch {
-          continue;
-        }
-        if (!snap?.isActive || snap.currentIndex < 0) continue;
-        for (const id of splitGroupMembers(g.id).airplay) {
-          if (seen.has(id)) continue;
-          const d = listAirPlayDevices().find((x) => x.id === id);
-          const host = d?.host || resolveNotifyDeviceIp(id);
-          if (!host) continue;
-          seen.add(id);
-          out.push({ deviceId: id, host, port: d?.port || 5000 });
-        }
-      }
-      return out;
-    },
-    // 有活桥（10s 内有 tick 且设备仍有余量）⇒ 链路必然可达，不再开 socket。
-    isHealthy: (deviceId) => bridgeHealth.aliveIds(10_000)[deviceId] === true,
-  });
-}
+// 设备通知(音流页「通知」):设备列表由装配层注入(B1 边界)。
+// 掉线自动判定已随 MA-Only 摘除(2026-12-09):不再有周期扫描/链路探活/可用性快照。
+registerNotifySources({ listDevices: listAirPlayDevices });
 
 /** 解析队列 key(裸设备 id 或裸组 id)所落物理接收端的 host(IP/主机名)。
  *  仅供重启恢复的 per-host 互斥使用。

@@ -113,7 +113,7 @@ const STALENESS_MS = 90 * 1000; // no mDNS refresh in 90s → mark unavailable
  *  见 bridgeAliveDevices 注释:播放中的设备不能因为 mDNS 漏刷新被判离线。 */
 const BRIDGE_ALIVE_FRESH_MS = 10_000;
 
-/** 播放中设备「在线」兜底:桥会话存活且 availability=ok ⇒ 视为在线。
+/** 播放中设备「在线」兜底:桥会话存活且仍有投流余量 ⇒ 视为在线。
  *
  *  根因(240 2026-12-02):AirPlay 可用性此前只靠 `_raop._tcp` 的 90s 新鲜度 +
  *  30s 一次的单播重查;播放本身不会刷新 mDNS 记录,容器/接收端偶尔漏收一次应答
@@ -125,8 +125,9 @@ const BRIDGE_ALIVE_FRESH_MS = 10_000;
 function bridgeAliveDevices(): Record<string, boolean> {
   try {
     // 判据 = 桥 tick 新鲜 + 设备侧仍有余量(inQueue/lead>0),见 bridgeHealth.aliveIds。
-    // 不用 bridgeAvailability:它对 timing=capable 判定失败的设备会误报 unavailable
+    // 不用桥侧 availability 状态机:它对 timing=capable 判定失败的设备会误报 unavailable
     // (240 GGMM 实测:RAOP 正在出声、tick 每 2s 一条,availability 却是 unavailable)。
+    // 该状态机已随通知链于 2026-12-09 摘除,结论留在此处防止重新引入。
     return bridgeHealth.aliveIds(BRIDGE_ALIVE_FRESH_MS);
   } catch {
     return {}; // 读失败不阻断列表

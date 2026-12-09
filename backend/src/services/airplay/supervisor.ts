@@ -21,7 +21,7 @@ import type {
   AirplaySessionMirrorRow,
   AirplaySessionEndInfo,
 } from "./ipcProtocol.js";
-import { bridgeAvailability, bridgeHealth } from "./bridgeHealth.js";
+import { bridgeHealth } from "./bridgeHealth.js";
 import { noteMemberSkew } from "./memberSkew.js";
 import { TIMING_CAPABILITY_SETTING_PREFIX } from "./ipcProtocol.js";
 import { setSetting } from "../settings.js";
@@ -112,16 +112,6 @@ class AirplaySupervisor extends RendererHostSupervisor<
             isAp2: ev.isAp2,
             appliedUs: ev.skewCorrectionUs ?? 0,
           });
-          // 2026-12-02:设备可用性(webhook 通知状态机)随水位一并落地主进程。
-          if (ev.availability === "ok" || ev.availability === "unavailable") {
-            bridgeAvailability.record(ev.deviceId, {
-              availability: ev.availability,
-              unavailableSinceMs: Number(ev.unavailableSinceMs) || 0,
-              recoveredAtMs: Number(ev.recoveredAtMs) || 0,
-              healthyForMs: Number(ev.healthyForMs) || 0,
-              consecutiveRebuildFailures: Number(ev.consecutiveRebuildFailures) || 0,
-            });
-          }
           // 2026-12-01:timing 能力判定固化到 settings(仅变化时写一次)。
           // 首次连接:子进程被动判定(零 timing 满 45s ⇒ none,不重建),这里落库;
           // 此后 bridgePrepare 会读回并下发,避免每次重启/重连重复判定。

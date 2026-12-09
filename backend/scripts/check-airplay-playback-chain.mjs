@@ -48,6 +48,7 @@ function check(name, ok, detail) {
 
 const ap = stripComments(read(CONTROL));
 const proto = stripComments(read(PROTO));
+const maPlayer = stripComments(read("backend/src/services/ma/player.ts"));
 const runtime = stripComments(read(RUNTIME));
 const ipc = stripComments(read(IPC));
 const childMain = stripComments(read(CHILD_MAIN));
@@ -239,25 +240,9 @@ check(
   "AirplayHostHooks.onSessionEnded 签名未改",
 );
 
-console.log("===== R7 pollState 契约与 DLNA 对齐:PLAYING 必须带 mediaUri(且不得删掉其余字段) =====");
-const pollStart = proto.indexOf("async pollState()");
-const pollEnd = proto.indexOf("},\n  };", pollStart) >= 0 ? proto.indexOf("},\n  };", pollStart) : pollStart + 900;
-const pollBody = pollStart >= 0 ? proto.slice(pollStart, pollEnd) : "";
-check("能定位到 protocolPlayer.pollState", pollBody.length > 0, "未找到 async pollState()");
-check(
-  "pollState 带 mediaUri: getAirPlayMediaUri(deviceId)",
-  /mediaUri:\s*getAirPlayMediaUri\(deviceId\)/.test(pollBody),
-  "pollState 未见 mediaUri: getAirPlayMediaUri(deviceId)",
-);
-// 反向断言:防止"只加 mediaUri,把 playbackState/position/duration 一起删了"这种
-// 看着像完成、实则把状态查询做空的等价变异。
-check(
-  "**反向断言**:pollState 仍返回 playbackState / position / duration(不得为加 mediaUri 而删)",
-  /playbackState:\s*s\.playbackState/.test(pollBody)
-    && /position:\s*s\.position/.test(pollBody)
-    && /duration:\s*s\.duration/.test(pollBody),
-  "pollState 的 playbackState/position/duration 有缺失",
-);
+console.log("===== R7 pollState 契约（native 播放器已于 L3-a 删除，仅校验 control 侧同源出口）=====");
+// 2026-12-09 L3-a：airplay/protocolPlayer.ts 的 native pollState 随工厂一起删除，
+// mediaUri/position/duration 契约改由 MA 读取路径承担（getBridgePeerStatus）。
 check(
   "control.ts 导出 getAirPlayMediaUri(pollState 与 playMedia 同源)",
   /export\s+function\s+getAirPlayMediaUri\s*\(/.test(ap)
@@ -606,11 +591,15 @@ console.log("===== R18 流转接续:起播即落位 + 建会话硬预算(HiVi �
       && /this\.protocol\.playMedia\(item, baseUrl, startMs(?:,|\))/.test(uni),
     "UniversalPlayer 把落点参数吞掉了",
   );
+  // MA-Only(2026-12-09 L3-a):native AirPlay 协议播放器已删除,起播落位不再由
+  // protocolPlayer 拼 seekSec 交给 cast,而是 MA 侧「先 play_media、再 players/cmd/seek」。
+  // 出流 URL 依旧**不编** timeOffset(MA 的 seek 是绝对内容位置),故断言两条:
+  //   1) 落点 > 0 才 seek(不从 0 秒白 seek 一次);
+  //   2) seek 位置 = startMs/1000 取整,与 MA elapsed_time 的秒单位一致。
   check(
-    "AirPlay 起播即落位:seekSec 由 startMs 派生",
-    /const seekSec = startMs > 0 \? startMs \/ 1000 : undefined;/.test(proto)
-      && /\.\.\.\(seekSec !== undefined \? \{ seekSec \} : \{\}\)/.test(proto),
-    "protocolPlayer 未把落点交给 cast",
+    "AirPlay 起播即落位:MA play_media 后按 startMs 下发 players/cmd/seek",
+    /if \(startMs > 0\)[\s\S]{0,260}?players\/cmd\/seek[\s\S]{0,180}?position: Math\.round\(startMs \/ 1000\)/.test(maPlayer),
+    "MA 侧未把队列落点交给 MA:流转/续播只能从 0 秒起播",
   );
   check(
     "transfer 到 AirPlay:把源进度交给本次 cast",

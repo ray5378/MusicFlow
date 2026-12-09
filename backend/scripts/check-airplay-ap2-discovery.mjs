@@ -156,10 +156,13 @@ check(
     !/\bcast\s*\(\s*deviceId/.test(rend),
   "renderer 仍自建投屏会话(应由 control 层/桥负责)",
 );
+// 2026-12-09 L3-a：native 桥播放器已删，castToAirPlayDevice 的唯一调用方不再是
+// protocolPlayer.ts；但该函数仍是 MA airplay leader 出流链路（createAirPlaySession →
+// /rest/airplay/stream）的底层实现，只校验它仍在 control 层导出。
 check(
-  "castToAirPlayDevice 仍在 control 层且由桥调用(AP1 直连能力未丢)",
-  /export async function castToAirPlayDevice\(/.test(ctrl) && count(bridge, "castToAirPlayDevice(") >= 1,
-  "control.ts 未导出 castToAirPlayDevice,或桥(protocolPlayer.ts)不再调用",
+  "castToAirPlayDevice 仍在 control 层导出(MA 出流链路仍复用)",
+  /export async function castToAirPlayDevice\(/.test(ctrl),
+  "control.ts 未导出 castToAirPlayDevice",
 );
 
 if (failures.length) {

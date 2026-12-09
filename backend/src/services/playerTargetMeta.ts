@@ -8,12 +8,6 @@
 //   · 未知协议一律返回**通用 meta**,绝不默认成 DLNA(旧实现的隐式兜底);
 //   · capabilities 优先取渲染器插件声明(manifest.playerCapabilities),缺省用协议静态能力。
 import { getRendererCapabilities } from "./pluginAccess.js";
-import { getSetting } from "./settings.js";
-
-/** 与 services/airplay/ipcProtocol.ts 的 TIMING_CAPABILITY_SETTING_PREFIX 同值。
- *  核心层不得 import 渲染器协议实现(renderer-plugin-boundary B1),故在此保留键名契约;
- *  键只在主进程读写,子进程不碰 DB。 */
-const TIMING_CAPABILITY_SETTING_PREFIX = "bridge.timing_capability.";
 
 export interface PlayerTargetMeta {
   /** 协议标识(local / group / dlna / airplay / sendspin / 第三方协议)。 */
@@ -142,12 +136,6 @@ export function resolvePeerTargetMeta(kind: string, deviceId: string): PlayerTar
   if (kind === "local" || kind === "group") return getPlayerTargetMeta(kind);
   const declared = getRendererCapabilities(kind, deviceId);
   const meta = getPlayerTargetMeta(kind, declared);
-  // AirPlay 1 设备若已被判定为「不发 timing 心跳」,在元数据上挂告警:
-  // 判定由桥首连后落 settings(bridge.timing_capability.<deviceId>),因此重启/换端
-  // 仍长期可见(用户要求「首次连接后长期显示」)。仅展示,不改变播放判据。
-  if (kind === "airplay" && getSetting(TIMING_CAPABILITY_SETTING_PREFIX + deviceId) === "none") {
-    meta.warnings.push("groups.airplayNoTiming");
-  }
   return meta;
 }
 

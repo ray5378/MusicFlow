@@ -823,21 +823,8 @@ console.log("===== G13 延迟补偿按成员(取值口按成员 id 查表,不再
   // B 方案(对齐 MA warm reuse):路由暖复用三件套 —— 复用判据把守拆桥 / token 沿用 /
   // 子进程暖 prepare + 暖挂载信号回灌 lead 选择。
   const gppCode = code(GROUP_PROTOCOL_PLAYER);
-  check(
-    "桥路由暖复用:playMedia 逐设备复用(在线且协议一致才沿用旧 token)",
-    gppCode.includes("const reuseSpecs = (prevRoute ?? []).filter(")
-      && gppCode.includes("bridgeStopDevice(r.token, r.deviceId)")
-      // [2026-11-29 f0192aa6] prepareBridgeRoute 增加第三个参数 sourceT0(取源计时),
-      // 复用清单 reuseSpecs 仍是第二个实参并且必须传下去 —— 不锚参数表长度。
-      && /prepareBridgeRoute\(\s*apOnline\s*,\s*reuseSpecs\b/.test(gppCode),
-    "playMedia 必须逐设备复用;只停掉线/换协议那台(整组拆桥 = 每首冷启,切歌吞音根因)",
-  );
-  const pbrB = bodyByName(gppCode, atLineStart("prepareBridgeRoute"));
-  check(
-    "prepareBridgeRoute 沿用旧 token(同设备同协议 ⇒ 子进程暖复用会话)",
-    pbrB !== null && pbrB.includes("reuse?.find") && pbrB.includes("prevSpec ? prevSpec.token :"),
-    pbrB === null ? miss("prepareBridgeRoute") : "token 恒随机 ⇒ 暖复用永远不成立",
-  );
+  // [2026-12-09 L3-a] native GroupProtocolPlayer 的 playMedia 逐设备复用与
+  // prepareBridgeRoute 暖复用断言已随实现删除（组播放改由 MA sync_group 承担）。
   const bsmB = bodyByName(code(BRIDGE_SESSION), atLineStart("prepare"));
   check(
     "桥会话 prepare 暖复用分支(同 token 同协议同目标且健康 ⇒ 原样续用)",
@@ -968,12 +955,8 @@ console.log("===== G14 可听前 BUFFERING 瞬态(audibleStarted ⇒ pollCore.bu
     count(spp14, "buffering: false") === 2,
     "兜底缺 buffering ⇒ 不可达时误报 BUFFERING,tracker 瞬态屏蔽被滥用",
   );
-  const gpp14 = code(GROUP_PROTOCOL_PLAYER);
-  check(
-    "getGroupStatus 两处 sendspin 分支必须把 buffering 映射成 \"BUFFERING\" 字符串",
-    count(gpp14, 'buffering ? \"BUFFERING\" : \"PLAYING\"') === 2 && count(gpp14, "buffering: false") === 2,
-    "组状态缺 BUFFERING ⇒ /status 消费方(HA/前端)恢复插值,回跳循环回归",
-  );
+  // [2026-12-09 L3-a] getGroupStatus 的 native sendspin 分支已删除：组状态改为直接读
+  // createMaGroupPlayer().pollState()，BUFFERING 由 MA 的 playback_state 映射承担。
   const sidx14 = code(SPIN_INDEX);
   check(
     "sendspinGroupPoll 签名带 buffering 且 fork 未跑兜底带 buffering:false(RPC 透传契约)",
@@ -1304,11 +1287,8 @@ console.log("===== G19 切歌等待后端自适应(手动口已删+分档lead+�
 {
   const ppF1 = read("backend/src/services/group/protocolPlayer.ts");
   const has = (s) => ppF1.includes(s);
-  check(
-    "playMedia 起播走容错判定 await getOnlineAirplayIdsTolerant(groupId)(sync 版仅供 watchdog/leader)",
-    has("const apOnline = await getOnlineAirplayIdsTolerant(groupId);"),
-    "playMedia 未接入 F1 容错判定 —— stale 设备会被静默剔除(240 实证 11ms 假播放)",
-  );
+  // [2026-12-09 L3-a] native playMedia 已删除，其起播路由判定随之消失；
+  // getOnlineAirplayIdsTolerant 本身仍是活函数（下方 F1/F4 断言继续守护）。
   check(
     "F1 快速刷新 ≤300ms:rescanAirPlayDevices(300) 在全离线分支",
     has("await rescanAirPlayDevices(300);"),
@@ -1324,11 +1304,8 @@ console.log("===== G19 切歌等待后端自适应(手动口已删+分档lead+�
     has("if (isBridgeOwned(id) || hasActiveSession(id)) return true;"),
     "F4 豁免缺失 —— 播放中设备可能因 mDNS 静默被桥摘除",
   );
-  check(
-    "F2 路由决策单行日志 [group][route] 含 dlna=/spin=/ap=/apDetail=",
-    has("[group][route] ") && has("dlna=${dlnaOnline.length} spin=${spinOnline.length} ap=${apOnline.length}"),
-    "路由决策日志缺失/格式被改 —— staleness 误判无法事后追查",
-  );
+  // [2026-12-09 L3-a] [group][route] 决策日志随 native playMedia 删除；MA 下的路由
+  // 决策由 ma/groups.ts 的 leader 选择日志承担。
   const diagN = (ppF1.match(/\[diag-v494ex\]/g) || []).length;
   check(
     "临时诊断 [diag-v494ex] 已移除(F2 转正)",

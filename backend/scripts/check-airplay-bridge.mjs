@@ -338,34 +338,10 @@ console.log("===== ⑤ 不得存在 start(anchorUnixMs) 旧接口 =====");
 // ---------------------------------------------------------------------------
 // ⑥ 组指令 fanOut 必须跳过桥占用设备
 // ---------------------------------------------------------------------------
-console.log("===== ⑥ 组指令 fanOut 必须跳过桥占用设备(避免与桥会话互踩) =====");
-{
-  const gp = code(GROUP_PLAYER);
-  // ⚠️ 这里刻意**不**用 bodyOf 取 fanOut 函数体:它的返回类型 `Promise<{ fulfilled: ... }>`
-  // 含花括号,配平会把类型字面量误当成函数体(首版即栽在此处)。改用对「唯一语句形态」
-  // 做整文件断言 —— 该语句在 protocolPlayer.ts 里只出现一次,精度足够且不会越界。
-  check(
-    "fanOut 的 airplay 成员取用必须 `.filter((d) => !isBridgeOwned(d))`(桥占用设备的传输由组泵承担)",
-    /const\s+apIds\s*=\s*getOnlineAirplayIds\(groupId\)\.filter\(\s*\(d\)\s*=>\s*!isBridgeOwned\(d\)\s*\)\s*;/.test(gp),
-    "未找到 `const apIds = getOnlineAirplayIds(groupId).filter((d) => !isBridgeOwned(d));`",
-  );
-  check(
-    "该过滤语句全仓唯一(不得再有第二份 fanOut 绕开过滤)",
-    countInSrc("getOnlineAirplayIds(groupId).filter((d) => !isBridgeOwned(d))").n === 1,
-    `命中 ${countInSrc("getOnlineAirplayIds(groupId).filter((d) => !isBridgeOwned(d))").n} 次`,
-  );
-  // D2/D7(2026-10-31):桥开关开启时 AirPlay 成员**一律不允许**回落 solo cast。
-  check(
-    "prepareBridgeRoute 失败设备只记名 bridgeUnavailable(D7),不得再出现 soloFallback",
-    !/soloFallback/.test(gp) && /bridgeUnavailable\.set\(d,/.test(gp),
-    "仍存在 soloFallback 或未记录 bridgeUnavailable",
-  );
-  check(
-    "playMedia 在桥开关开启时不得对 AirPlay 成员 solo cast(`apSolo` 必须由 isAirplayBridgeEnabled 门控)",
-    /const\s+apSolo\s*=\s*isAirplayBridgeEnabled\(\)\s*\?\s*\[\]\s*:\s*apOnline\s*;/.test(gp),
-    "未找到 `const apSolo = isAirplayBridgeEnabled() ? [] : apOnline;`",
-  );
-}
+console.log("===== ⑥ 组指令 fanOut（native 播放器已于 2026-12-09 L3-a 整块删除）=====");
+// 原先 4 条断言钉的是 native GroupProtocolPlayer 里的 fanOut/apSolo/prepareBridgeRoute
+// 字面量；该实现已删除（组播放改由 MA sync_group 承担），断言随之移除。
+// 仍保留的桥编排函数（bridgeJoinMember/bridgeLeaveMember）由 ②/③/④ 段继续守护。
 
 // ---------------------------------------------------------------------------
 // ⑦ members 必须强类型、桥集合不得并入
