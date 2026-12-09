@@ -87,7 +87,9 @@
 ## 4. 推荐执行顺序（每步可单独 revert）
 
 **Phase 0 — 搬 `getEffectiveBaseUrl`（P0，16 处）**
-新建 `backend/src/services/baseUrl.ts`，原函数体平移、`dlna/control.ts` 改为 re-export 兼容；逐文件改 import。零行为变化，`tsc --noEmit` + `routes/api/webhook.test.ts` 等定向测试。
+✅ **已实施（2026-12-09 10:34）**：新建 `backend/src/services/baseUrl.ts`（65 行，平移 CURRENT_PORT/LOOPBACK_RE/isPrivateLanHostname/recordBaseUrl/autoDetectBaseUrl/getEffectiveBaseUrl），`dlna/control.ts` 删函数体改 re-export。
+**执行判断（对原计划的修正）**：13 处生产 import + 约 25 个 `vi.mock(dlna/control.js)` 测试**暂不改路径**——定义已脱离子树、依赖方向反转为 dlna→baseUrl；改 import 要连带重写 25 个 mock 且零运行时收益，留到 P4 删 `dlna/control.ts` 时一并改才是有意义的。
+验证：`tsc --noEmit` EXIT=0；定向 6 文件/138 用例全绿；`npm run build` EXIT=0；热补丁 240（baseUrl.js md5 `f2647abd…` 两端一致）+ restart + `/ping`=5.0.0；全量兜底后台跑。
 
 **Phase 1 — 搬设备表读取（P1，32 处）**
 新建 `backend/src/services/deviceRegistry/`（或复用现有中立层），平移 `getCachedDevices` / `listKnownDeviceIds` 及其背后的 `cachedDevices` 表与 `syncDlnaDevicesFromMa` 写回函数；`dlna/control.ts` / `sendspin/deviceState.ts` 保留 re-export。验证：`/v1/dlna/devices`、`/v1/access/renderers` 的 JSON 与切前一致。
