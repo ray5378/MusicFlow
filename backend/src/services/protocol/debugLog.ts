@@ -53,7 +53,16 @@ export function setSendspinDebugEnabled(v: boolean): void {
   enabled = v;
 }
 
-/** 从插件配置刷新开关(动态 import 防 index↔debugLog 静态循环)。
+/** 插件配置探针(依赖倒置,P4-c④ 收尾):原实现动态 import("../sendspin/index.js")
+ *  取 readSendspinPluginConfig().debugLog,使中立层反向依赖 sendspin 子树、阻塞 P4-d 整删。
+ *  现由 sendspin/index.ts 注册探针;子树删除后无注册方,refresh 保持现状态(等价原 catch 路径)。 */
+let debugConfigProbe: (() => boolean) | null = null;
+
+export function setSendspinDebugConfigProbe(probe: (() => boolean) | null): void {
+  debugConfigProbe = probe;
+}
+
+/** 从插件配置刷新开关(经注入探针读,防 index↔debugLog 静态循环)。
  *  推流循环每 5s 顺带调一次;play() 起播时强制 await 一次,保证
  *  「刚打开开关就播」也能录到本曲全部事件。 */
 export function refreshSendspinDebugEnabled(): Promise<void> {
@@ -63,8 +72,8 @@ export function refreshSendspinDebugEnabled(): Promise<void> {
   cfgProbeAt = now;
   cfgProbeInflight = (async () => {
     try {
-      const { readSendspinPluginConfig } = await import("../sendspin/index.js");
-      const want = readSendspinPluginConfig().debugLog === true;
+      if (!debugConfigProbe) return;
+      const want = debugConfigProbe() === true;
       if (want !== enabled) {
         enabled = want;
         recordSendspinDebug("debug_log.state", want ? "解码调试日志已开启(事件保留 1 天)" : "解码调试日志已关闭", {});

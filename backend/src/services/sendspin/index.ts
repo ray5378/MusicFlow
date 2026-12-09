@@ -31,6 +31,7 @@ import {
   PREFILL_BUFFER_DEFAULT_MS,
 } from "./streamEngine.js";
 import { advertiseSendspinServer, unadvertiseSendspinServer } from "./advertise.js";
+import { setSendspinDebugConfigProbe } from "../protocol/debugLog.js";
 import { startPlayerDiscovery, stopPlayerDiscovery, refreshPlayerDiscoveryNow } from "./discover.js";
 import {
   esphomeBridge,
@@ -304,6 +305,12 @@ export function readSendspinPluginConfig(): {
     return fallback;
   }
 }
+
+// 依赖倒置注册(P4-c④ 收尾):debugLog(中立层)不再反向 import 本文件读插件配置,
+// 改由本模块把 debug_log 开关注册为探针。模块加载即注册(function 声明提升,安全);
+// 未来 P4-d 删子树后探针消失,debugLog refresh 保持现状态、REST 快照仅剩历史缓冲——
+// 符合 MA-only 下 native 解码链路已不存在的事实。
+setSendspinDebugConfigProbe(() => readSendspinPluginConfig().debugLog);
 
 /** in-proc 装配(当前实现原样;child 子进程与单测共用这条路径)。
  *  hooks:child 模式传入(激活/断开事件走 IPC);缺省 = 主进程直注册 QC/PM。 */
