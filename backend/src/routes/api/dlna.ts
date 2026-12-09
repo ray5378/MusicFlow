@@ -8,12 +8,10 @@ import {
   apiError,
   apiInternalError,
   canUseRenderer,
-  castToDevice,
   createCastSession,
   db,
   deleteDeviceRecord,
   deviceQueues,
-  enqueueNextTrack,
   ensurePlayableStream,
   eq,
   fs,
@@ -221,57 +219,10 @@ app.post("/v1/dlna/stream-url", async (c) => {
   return c.json({ token, streamUrl: `/rest/dlna/stream/${token}`, expiresAt });
 });
 
-app.post("/v1/dlna/cast", async (c) => {
-  const body = await c.req.json().catch(() => ({}));
-  const { songId, deviceId } = body;
-  if (!songId || !deviceId) return c.json(apiError(BusinessErrorCode.INVALID_PARAM, "errors.renderer.needsSongIdAndDeviceId"), 400);
-  const song = db.select().from(songs).where(eq(songs.id, songId)).get();
-  if (!song) return c.json(apiError(BusinessErrorCode.NOT_FOUND, "errors.song.notFound"), 404);
-  const { resolveDlnaOutput } = await import("../../services/audio/pipeline.js");
-  const mime = resolveDlnaOutput(song.suffix).mime;
-  try {
-    await castToDevice({
-      songId, deviceId,
-      title: song.title || "未知",
-      artist: song.artist || undefined,
-      album: song.album || undefined,
-      mime,
-      baseUrl: getDlnaBaseUrl(c),
-      coverArt: song.coverArt || undefined,
-    });
-    return c.json({ success: true, message: `已投屏到设备` });
-  } catch (e: any) {
-    return c.json(apiError(BusinessErrorCode.UPSTREAM_ERROR, e.message || "errors.cast.screenFailed"), apiErrorStatus(BusinessErrorCode.UPSTREAM_ERROR));
-  }
-});
-
-// Preload the next track on the device for gapless playback (SetNextAVTransportURI).
-// The frontend calls this after a successful cast, and again whenever the
-// device finishes a track, so the next song is ready before the current one ends.
-
-app.post("/v1/dlna/enqueue", async (c) => {
-  const body = await c.req.json().catch(() => ({}));
-  const { songId, deviceId } = body;
-  if (!songId || !deviceId) return c.json(apiError(BusinessErrorCode.INVALID_PARAM, "errors.renderer.needsSongIdAndDeviceId"), 400);
-  const song = db.select().from(songs).where(eq(songs.id, songId)).get();
-  if (!song) return c.json(apiError(BusinessErrorCode.NOT_FOUND, "errors.song.notFound"), 404);
-  const { resolveDlnaOutput } = await import("../../services/audio/pipeline.js");
-  const mime = resolveDlnaOutput(song.suffix).mime;
-  try {
-    const supported = await enqueueNextTrack({
-      songId, deviceId,
-      title: song.title || "未知",
-      artist: song.artist || undefined,
-      album: song.album || undefined,
-      mime,
-      baseUrl: getDlnaBaseUrl(c),
-      coverArt: song.coverArt || undefined,
-    });
-    return c.json({ success: true, enqueueSupported: supported });
-  } catch (e: any) {
-    return c.json(apiError(BusinessErrorCode.UPSTREAM_ERROR, e.message || "errors.cast.preloadFailed"), apiErrorStatus(BusinessErrorCode.UPSTREAM_ERROR));
-  }
-});
+// [MA-Only 2026-12-09] `POST /v1/dlna/cast` 与 `POST /v1/dlna/enqueue`（单曲直接投屏 +
+// SetNextAVTransportURI 无缝隙预载）已下线。MA 下设备表的 avTransportUrl/renderingControlUrl
+// 恒空，它们直连的 castToDevice / enqueueNextTrack 必然抛错；四仓均无调用方。
+// 需要投屏请走 /v1/peers/:peerId 的队列路径（switchPeer + playFrom，由 QueueController 扇出）。
 
 // Transport controls.
 

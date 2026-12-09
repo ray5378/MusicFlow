@@ -8,9 +8,9 @@
 // as a separate plugin implementing the same RendererPlugin interface — no core
 // change required.
 //
-// NOTE: the proven /v1/dlna/cast endpoint calls castToDevice() directly (it
-// needs the request-derived LAN base URL for the stream). The unified
-// `castToRenderer()` dispatcher was removed in v4.15.15 - playback must go
+// NOTE: the legacy single-track endpoints `/v1/dlna/cast` + `/v1/dlna/enqueue`
+// were removed on 2026-12-09 (MA-only). The unified `castToRenderer()`
+// dispatcher was removed back in v4.15.15 for the same reason: playback must go
 // through QueueController + ProtocolPlayer, never through a "hand the URL to
 // the device" path (that bypasses progress / hold / delay handling).
 

@@ -101,8 +101,6 @@ describe("airplay 域:总开关", () => {
       const r = await call("alice", m, p);
       expect(r.status, p).toBe(409);
     }
-    const cast = await call("alice", "POST", "/v1/airplay/cast", { songId: "s1", deviceId: "ap1" });
-    expect(cast.status).toBe(409);
   });
 });
 
@@ -249,25 +247,6 @@ describe("airplay 域:设备管理", () => {
   });
 });
 
-describe("airplay 域:投放", () => {
-  it("POST /v1/airplay/cast 缺参数 400", async () => {
-    expect((await call("alice", "POST", "/v1/airplay/cast", {})).status).toBe(400);
-    expect((await call("alice", "POST", "/v1/airplay/cast", { songId: "s1" })).status).toBe(400);
-  });
-
-  it("POST /v1/airplay/cast 普通用户无设备授权 403", async () => {
-    const r = await call("bob", "POST", "/v1/airplay/cast", { songId: "s1", deviceId: "ap1" });
-    expect(r.status).toBe(403);
-  });
-
-  it("[D10] POST /v1/airplay/cast 管理员成功;上游失败 -> 502(原写 500,与 UPSTREAM_ERROR 映射打架)", async () => {
-    const ok = await call("alice", "POST", "/v1/airplay/cast", { songId: "s1", deviceId: "ap1" });
-    expect(ok.body).toMatchObject({ success: true });
-    expect(controlMock.castToAirPlayDevice).toHaveBeenCalled();
-    controlMock.castToAirPlayDevice.mockRejectedValueOnce(new Error("raop refused"));
-    const bad = await call("alice", "POST", "/v1/airplay/cast", { songId: "s2", deviceId: "ap1" });
-    expect(bad.status).toBe(502);
-    expect(bad.body).toMatchObject({ success: false, code: "UPSTREAM_ERROR" });
-    expect(bad.body.error).toContain("raop refused");
-  });
-});
+// [MA-Only 2026-12-09] 「airplay 域:投放」整组已删 —— 被测的 POST /v1/airplay/cast
+// 路由已下线(MA 无「投单曲」原语,设备表控制地址恒空)。契约改由 /v1/peers/:peerId
+// 的队列路径承接,不再有独立的单曲投放入口。

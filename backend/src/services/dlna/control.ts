@@ -31,6 +31,7 @@ import { isMaBackend } from "../ma/config.js";
 // P2: MA-only 下 DLNA 设备无 SOAP 控制地址，状态改走 MA provider（非 MA 保留原 SOAP 路径）。
 import { resolvePlayerId } from "../ma/player.js";
 import { readMaPlayerStatus } from "../ma/playerStatus.js";
+import { readMaPlayerVolume, setMaPlayerMute, setMaPlayerVolume } from "../ma/playerVolume.js";
 // P0 纯搬迁：base URL 解析已移到 services/baseUrl.ts，此处 re-export 保持旧 import/mock 路径可用。
 import { CURRENT_PORT, isPrivateLanHostname, recordBaseUrl, getEffectiveBaseUrl } from "../baseUrl.js";
 export { isPrivateLanHostname, recordBaseUrl, getEffectiveBaseUrl };
@@ -1497,9 +1498,19 @@ export async function alignDeviceToPosition(
 // 音量**只发送、不对账**:SOAP SetVolume 发出即返回(实时生效),不做 GetVolume
 // 回读校验 / 延迟对账 / 重发 / 代际锁。事件缓存同步更新,HA / WS 侧即时可见。
 export async function setDeviceVolume(deviceId: string, volume: number): Promise<void> {
+  const vol = Math.max(0, Math.min(100, Math.round(volume)));
+  // [MA-Only 2026-12-09] MA 渲染器模式下设备表的 renderingControlUrl 恒空(设备由 MA 发现,
+  // 本进程不再做 SSDP),原 SOAP 路径只会抛「设备不支持音量控制」。音量真相在 MA player 上:
+  // 写 players/cmd/volume_set(MA music_assistant/controllers/players/volume.py:55-57,
+  // 与 ma/playerVolume.ts 同源),成功后照原生分支同一收尾写事件缓存 + 推 WS —— 这样
+  // /status 的 evt 合并、HA 与 WS 侧都不必区分后端。失败抛错,绝不返回假成功。
+  if (isMaBackend()) {
+    if (!(await setMaPlayerVolume("dlna", deviceId, vol))) throw new Error("MA 未连接，无法设置音量");
+    getEventManager().setVolume(deviceId, vol);
+    return;
+  }
   const device = getDevice(deviceId);
   if (!device?.renderingControlUrl) throw new Error("设备不支持音量控制");
-  const vol = Math.max(0, Math.min(100, Math.round(volume)));
   try {
     await soapCall(device.renderingControlUrl, RENDERING_CONTROL, "SetVolume", {
       InstanceID: "0",
@@ -1531,6 +1542,13 @@ export async function getDeviceVolume(deviceId: string): Promise<number> {
 /** 静音开关(RenderingControl SetMute)。与音量相互独立:静音不改变 Volume 值,
  *  取消静音后设备恢复原音量,所以不能用 "音量设 0" 来冒充静音。 */
 export async function setDeviceMute(deviceId: string, muted: boolean): Promise<void> {
+  // [MA-Only 2026-12-09] 同 setDeviceVolume:静音改发 players/cmd/volume_mute
+  // (MA music_assistant/controllers/players/volume.py:198),再写事件缓存推 WS。
+  if (isMaBackend()) {
+    if (!(await setMaPlayerMute("dlna", deviceId, muted))) throw new Error("MA 未连接，无法设置静音");
+    getEventManager().setMuted(deviceId, muted);
+    return;
+  }
   const device = getDevice(deviceId);
   if (!device?.renderingControlUrl) throw new Error("设备不支持静音控制");
   try {
@@ -1667,15 +1685,18 @@ export async function getDeviceStatus(deviceId: string): Promise<DeviceStatus> {
       const target = await resolvePlayerId("dlna", deviceId);
       const ps = await readMaPlayerStatus({ playerId: `dlna:${deviceId}`, resolveTarget: () => target });
       if (!ps.unavailable) {
+        // 音量/静音同样取 MA player 真相(players/get 的 volume_level / volume_muted),
+        // 顺带刷新同步镜像供 peek 调用方用。读不到退 0/false —— 音量读失败不该把整条
+        // 状态判成不可用(位置与播放态仍然有效)。
+        const mv = await readMaPlayerVolume("dlna", deviceId);
         return {
           state: ps.playbackState === PlaybackState.PLAYING ? "PLAYING"
             : ps.playbackState === PlaybackState.PAUSED ? "PAUSED_PLAYBACK"
             : ps.playbackState === PlaybackState.BUFFERING ? "TRANSITIONING" : "STOPPED",
           position: ps.position,
           duration: ps.duration,
-          // MA-only 下无 RenderingControl SOAP，volume/muted 维持 0/false（与切前一致）。
-          volume: 0,
-          muted: false,
+          volume: mv?.volume ?? 0,
+          muted: mv?.muted ?? false,
           // media 仍是 MF 自己 cast 时写入的台账（MA 不提供 songId/title）。
           media: getCurrentMedia(deviceId),
           ...(ps.mediaUri ? { trackUri: ps.mediaUri } : {}),

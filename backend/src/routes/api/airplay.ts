@@ -2,18 +2,15 @@
 import type { Hono } from "hono";
 import {
   BusinessErrorCode,
-  apiErrorStatus,
   PERM,
   adminMiddleware,
   apiError,
   canUseRenderer,
-  castToAirPlayDevice,
   db,
   deleteAirPlayDeviceRecord,
   deviceQueues,
   eq,
   getAirPlayPeerStatus,
-  getDlnaBaseUrl,
   getEventManager,
   getPeerManager,
   getQueueController,
@@ -337,24 +334,11 @@ app.get("/v1/airplay/active", (c) => {
   return c.json({ active });
 });
 
-app.post("/v1/airplay/cast", async (c) => {
-  const user = c.get("user");
-  const body = await c.req.json().catch(() => ({}));
-  const { songId, deviceId } = body as any;
-  if (!songId || !deviceId) return c.json(apiError(BusinessErrorCode.INVALID_PARAM, "errors.renderer.needsSongIdAndDeviceId"), 400);
-  if (!canUseRenderer(user?.id ?? "", !!user?.isAdmin, `airplay:${deviceId}`)) {
-    return c.json(apiError(BusinessErrorCode.FORBIDDEN, "errors.renderer.controlForbidden"), 403);
-  }
-  try {
-    await castToAirPlayDevice({
-      songId, deviceId,
-      baseUrl: getDlnaBaseUrl(c),
-    });
-    return c.json({ success: true, message: "已投放到 AirPlay 设备" });
-  } catch (e: any) {
-    return c.json(apiError(BusinessErrorCode.UPSTREAM_ERROR, e.message || "errors.cast.airplayFailed"), apiErrorStatus(BusinessErrorCode.UPSTREAM_ERROR));
-  }
-});
+// [MA-Only 2026-12-09] `POST /v1/airplay/cast`（把单曲直接投到一台 AirPlay 设备）已下线。
+// MA 没有「投单曲」原语，它的发声入口只有 player_queues/play_media + 队列；MA 模式下
+// 设备表的 avTransportUrl 恒空，这条路由直连的 castToAirPlayDevice 早已必然失败。
+// 三仓（backend / MusicFlow-client / hass-musicflow*）均无调用方。
+// 需要「切到某设备并放这首」请走 /v1/peers/:peerId 的队列路径（switchPeer + playFrom）。
 
 // ==================== Sendspin 客户端与配对管理 ====================
 //
