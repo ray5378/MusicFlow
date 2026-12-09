@@ -66,8 +66,9 @@ describe("BridgeMember:downMs / permanentLoss 真实累积", () => {
       token: "t",
       protocol: "raop",
       heartbeatMs: 0,
-      // 0ms 退避:加速 12 次 ENOENT;生产是 5s→30s。
-      backoffDelayMs: () => 0,
+      // 20ms 有界退避:仍远快于生产(5s→30s),12 次约 240ms;不能写 0ms——
+      // 0ms 下 12 次 ENOENT 十几毫秒就跑完,会与上面 waitFor 轮询赛跑,CI 满载时必翻。
+      backoffDelayMs: () => 20,
     });
     members.push(m);
     m.start();
@@ -76,7 +77,7 @@ describe("BridgeMember:downMs / permanentLoss 真实累积", () => {
     expect(await waitFor(() => m.stats().downMs > 0)).toBe(true);
     expect(m.stats().permanentLoss).toBe(false);
 
-    // ENOENT 连续 12 次后会置 permanent-loss(0ms 退避下很快)。
+    // ENOENT 连续 12 次后置 permanent-loss(20ms 退避下约 240ms,远在 5s 窗口内)。
     expect(await waitFor(() => m.stats().permanentLoss, 5_000)).toBe(true);
     expect(m.stats().state).not.toBe("live");
   });
