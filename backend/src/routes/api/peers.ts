@@ -1347,15 +1347,18 @@ app.post("/v1/peers/:peerId/announce", async (c) => {
   const url = typeof body.url === "string" ? body.url : "";
   if (!url) return c.json(apiError(BusinessErrorCode.INVALID_PARAM, "errors.common.urlRequired"), 400);
   const volume = typeof body.volume === "number" ? body.volume : undefined;
+  // 播报预算：不传则沿用 announceViaMa 的 300s 默认。调用方（HA 自动化）常需要
+  // 「只播 5 秒就收」，否则设备会被一段长 TTS 占住。
+  const timeoutMs = typeof body.timeoutMs === "number" && body.timeoutMs > 0 ? body.timeoutMs : undefined;
 
   if (body.blocking === true) {
     try {
-      const r = await announceOnPeer({ peerId, url, volume });
+      const r = await announceOnPeer({ peerId, url, volume, timeoutMs });
       return c.json({ success: true, ...r });
     } catch (e: any) { return c.json(apiInternalError(e), 500); }
   }
   if (isAnnouncing(peerId)) return c.json(apiError(BusinessErrorCode.CONFLICT, "errors.renderer.announcing"), 409);
-  announceOnPeer({ peerId, url, volume }).catch((e: any) => {
+  announceOnPeer({ peerId, url, volume, timeoutMs }).catch((e: any) => {
     log.warn(`[announce] ${peerId}: ${e?.message || e}`);
   });
   return c.json({ success: true, accepted: true }, 202);
