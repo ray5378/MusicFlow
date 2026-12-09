@@ -1,0 +1,115 @@
+# MA-only 架构：逐 API 迁移清单与 MA 侧能力缺口（开工前调研）
+
+> 调研日期：2026-12-09　基线：`origin/main` = `v5.0.0`（`907272c4`）
+> 关联任务：`mfma-work/doc_api.md` §7.2 第 1 项（服务层原生栈清理）
+> 关联文档：`docs/MA-only-服务层原生栈死代码清理-执行计划-20261209.md`（含证伪章节）
+> 本文性质：**只读调研，不动任何运行时代码**。替代已被证伪的"整块删 4.9 万行"路线。
+
+## 0. 结论摘要
+
+原任务把 `services/{airplay,sendspin,dlna}` 整体当作死代码，实仓核对证明这是错的：三子树的 5 个共享函数仍被 **74 个无 MA 守卫的调用点**使用，其中 12 个是对外 HTTP API，其余是 ws 推送、播放控制链、设备台账与启动逻辑——都是 MA-only 模式下仍在服务的路径。
+
+但进一步核对发现，**迁移工作量远小于"删 4.9 万行"的预估**，因为：
+
+1. **设备表已被 MA 回写**：`index.ts:627 setMaDeviceSinks({ dlna: syncDlnaDevicesFromMa, ... })` 直接写 `getCachedDevices()` 读的 `cachedDevices`，所以设备列表类 API 的数据源**早已是 MA**，只是函数定义还留在 dlna 子树里。
+2. **MA 已有实时状态能力**：`services/ma/player.ts:266-295` 已用 `players/get` + `player_queues/get` 读出 `state / position / duration / mediaUri`，只差抽成公共 provider。
+3. **5 个符号里 3 个是纯搬迁**（无行为变化）、1 个是数据源切换、1 个是待决策。真正需要设计的是 `getDeviceStatus` 和 sendspin 配对态 API。
+
+**新路线**：纯搬迁（P0/P1）→ 状态源切换（P2）→ sendspin API 决策（P3）→ 最后才删空壳子树（P4）。每步可单独 revert。
+
+## 1. 盘点口径
+
+- 脚本：`audit_reachability.py` / `audit_api_context.py` / `audit_routes.py`（本机 `.workbuddy/tmp/`）
+- 统计对象：`backend/src` 中 5 个共享符号的调用点，排除定义所在子树自身
+- 结果：**84 个调用点，其中 74 个 `ma_check_above=False`**（即前 25 行无 `isMaBackend()` 守卫）
+- 涉及 19 个文件、5 个符号；`routes/api` 共 349 个路由注册，其中 **12 个直接依赖**原生子树函数
+- ⚠️ 口径局限：脚本只看调用点前 25 行，少数调用可能在同一函数更上方有 MA 守卫，需在每层实施时逐个确认
+
+### 1.1 五个符号的本质分类
+
+| 符号 | 无守卫调用数 | 本质 | 迁移策略 |
+|---|---:|---|---|
+| `getCachedDevices` | 28 | 设备表读取；MA sink 已回写 `cachedDevices` | **纯搬迁**到中立层 |
+| `getEffectiveBaseUrl` | 16 | MF 自身服务基址，与渲染协议无关 | **纯搬迁**到中立层 |
+| `getSendspinFront` | 13 | MF 进程内 sendspin server front | **待决策**（MA-only 下是否仍运行） |
+| `getDeviceStatus` | 13 | DLNA SOAP 实时状态查询 | **数据源切换** → MA 状态 provider |
+| `listKnownDeviceIds` | 4 | sendspin 已知设备 ID 表 | **纯搬迁**或改读 MA 设备表 |
+
+## 2. 逐 API 迁移清单（12 个直接依赖路由）
+
+| # | API | 依赖符号 | 返回字段需求 | 迁移类型 | MA 能力 | 优先级 |
+|---|---|---|---|---|---|---|
+| 1 | `GET /v1/dlna/devices` | `getCachedDevices` | id/name/alias/displayName/manufacturer/model/hasVolumeControl/available/disabled | 纯搬迁 | ✅ sink 已回写；`hasVolumeControl` 缺 | P1 |
+| 2 | `DELETE /v1/dlna/devices/:id` | `getCachedDevices` | 删除后设备数（事件广播用） | 纯搬迁 | ✅ | P1 |
+| 3 | `PUT /v1/dlna/devices/:id/disabled` | `getCachedDevices` | 同上 | 纯搬迁 | ✅ | P1 |
+| 4 | `GET /v1/dlna/devices/:id/status` | `getDeviceStatus` | state/position/duration/volume/muted/media/updatedAt + hold 覆盖 | **数据源切换** | ✅ `players/get`+`player_queues/get`；media 映射需补 | P2 |
+| 5 | `GET /v1/peers/:peerId/queue` | `getSendspinFront` | currentMedia（sendspin 分支） | 待决策 | ⚠️ 依赖 front 是否运行 | P3 |
+| 6 | `GET /v1/peers/:peerId/status` | `getDeviceStatus` + `getSendspinFront` | dlna 分支同 #4；sendspin 分支用 QueueController 泵状态；queueRevision/speed/capabilities 为 MF 自有 | **数据源切换**（仅 dlna 分支）+ 待决策 | ✅/⚠️ | P2+P3 |
+| 7 | `PUT /v1/plugins/:id` | `getSendspinFront` | sendspin 服务启停配置 | 待决策 | ⚠️ | P3 |
+| 8 | `GET /v1/sendspin/clients` | `listKnownDeviceIds` | clientId/name/roles/legacy/paired/pairedAt/lastUsedAt/approved/disabled/连接态 | **缺口**：配对凭据 MA 不提供 | ❌ | P3 |
+| 9 | `PUT /v1/sendspin/devices/:clientId/disabled` | `getCachedDevices` | 禁用态 | 纯搬迁（表）+ 决策 | ⚠️ | P3 |
+| 10 | `DELETE /v1/sendspin/devices/:clientId` | `getCachedDevices` | 删除态 | 纯搬迁（表）+ 决策 | ⚠️ MA 有 `players/remove` | P3 |
+| 11 | `GET /v1/access/renderers` | `getCachedDevices` | kind/deviceKey/name/available/disabled/meta | 纯搬迁 | ✅ | P1 |
+| 12 | `GET /v1/player-webhook/tokens` | `getEffectiveBaseUrl` | templateUrl | 纯搬迁 | ✅ MF 自有 | P0 |
+
+### 2.1 间接依赖链路（非 HTTP API，但同样在 MA-only 下可达）
+
+| 链路 | 调用数 | 符号 | 处理 |
+|---|---:|---|---|
+| `services/ws/index.ts` `sendSnapshot` | 4 | `getCachedDevices` + `getDeviceStatus` | 随 P1/P2 |
+| `services/player/QueueController.ts` | 7 | `getEffectiveBaseUrl`×6 + `getDeviceStatus`×1 | 随 P0/P2 |
+| `services/player/playerWebhook.ts` | 4 | `getCachedDevices` + `getDeviceStatus` | 随 P1/P2 |
+| `services/group/{protocolPlayer,index,watchdog}.ts` | 7 | 全 5 符号 | 随 P0~P3；`protocolPlayer` 的工厂调用在 MA 早返回后不可达，可随 P4 删 |
+| `index.ts` 启动/恢复 | 5 | `getCachedDevices` + `getEffectiveBaseUrl` | 随 P0/P1 |
+| `routes/api/shared.ts` helpers | 14 | 全 5 符号 | 随 P0~P3（被多个路由复用，是迁移枢纽） |
+| `routes/api/peers.ts` `getBridgePeerStatus` | 5 | `getDeviceStatus` + `getSendspinFront` | ⚠️ 无 MA 守卫且桥播放时进度靠它兜底，**不能短路** |
+| `services/memory/pruneOrphans.ts` | 2 | `getCachedDevices` + `listKnownDeviceIds` | 随 P1 |
+| `services/plugin/{playerPage,renderers}/…` | 5 | `getSendspinFront` + `listKnownDeviceIds` + `getCachedDevices` | 随 P1/P3 |
+| `services/peer.ts` | 2 | `listKnownDeviceIds` + `getCachedDevices` | 随 P1 |
+| `services/source/online/streamFallback.ts` | 1 | `getEffectiveBaseUrl` | 随 P0 |
+
+## 3. MA 侧能力缺口矩阵
+
+| 能力 | MA 现状（实仓证据） | 缺口 / 待办 | 影响 |
+|---|---|---|---|
+| 设备发现与 id 归一 | `services/ma/devices.ts` `listDiscoveredDevices`（`players/all`） | 无 | 全部设备类 API |
+| 设备表回写 | `index.ts:627` sinks → `syncDlnaDevicesFromMa` / `syncAirPlayDevicesFromMa` / `getPeerManager().syncSendspinFromMa` | 无 | `getCachedDevices` 等已是 MA 数据源 |
+| 播放状态 / 进度 / 时长 | `services/ma/player.ts:266-295`：`players/get` + `player_queues/get` → state/elapsed_time/duration/current_item | **未抽公共 provider**（现内嵌在 `createMaProtocolPlayer.getStatus`） | #4/#6、ws 快照、流转定格 |
+| 当前曲 media 映射 | `current_item.streamdetails` / `current_media` → uri/duration | MF `media` 结构（songId/title/artist/album/art）的映射规则待定义 | #4/#5/#6 的 currentMedia |
+| 音量写 / 组音量 | `players/cmd/volume_set` / `group_volume` | 读侧 `players/get.volume_level` 与静音字段映射待确认 | 状态回显、静音 |
+| `hasVolumeControl` | MA 设备对象无等价字段 | **需补**：按 provider/capability 派生或保留缓存字段 | #1 |
+| sendspin 配对态 / 禁用态 | MA sendspin provider 自管配对；MF `deviceState` 是旧栈表 | **真缺口**：`paired`/`approved`/`pairedAt`/`disabled` 无 MA 等价 | #8/#9/#10（决策：代理 MA 或废弃这些端点） |
+| GENA 事件新鲜度 | MF `EventManager` + `updatedAt` 闸 | MA WS `PLAYER_EVENTS` 可替代，时间戳口径需设计 | #4/#6 的状态新鲜度 |
+| “可听显示延迟” hold | MF `QueueController.displayHoldState` | **不需迁移**（MF 自有显示机制） | 全部 status/queue 端点 |
+| `queueRevision` / `speed` / `capabilitiesFor` | MF `QueueController` / 权限层 | **不需迁移** | #6、peer 列表 |
+| 服务基址 / webhook URL | MF `getEffectiveBaseUrl` | **不需迁移**（MF 自有），仅从 dlna 文件搬到中立层 | #12、streamFallback |
+
+## 4. 推荐执行顺序（每步可单独 revert）
+
+**Phase 0 — 搬 `getEffectiveBaseUrl`（P0，16 处）**
+新建 `backend/src/services/baseUrl.ts`，原函数体平移、`dlna/control.ts` 改为 re-export 兼容；逐文件改 import。零行为变化，`tsc --noEmit` + `routes/api/webhook.test.ts` 等定向测试。
+
+**Phase 1 — 搬设备表读取（P1，32 处）**
+新建 `backend/src/services/deviceRegistry/`（或复用现有中立层），平移 `getCachedDevices` / `listKnownDeviceIds` 及其背后的 `cachedDevices` 表与 `syncDlnaDevicesFromMa` 写回函数；`dlna/control.ts` / `sendspin/deviceState.ts` 保留 re-export。验证：`/v1/dlna/devices`、`/v1/access/renderers` 的 JSON 与切前一致。
+
+**Phase 2 — 状态源切换（P2，13 处）**
+把 `player.ts` 里的 `players/get`+`player_queues/get` 解析抽成 `services/ma/playerStatus.ts`；`getDeviceStatus` 在 MA 模式下改为调它（非 MA 保留原 SOAP 分支直至 P4）。验证：`/v1/peers/<dlna>/status` 切前/切后 JSON 对比（忽略 `updatedAt`），真机看进度递增与 hold 行为。
+
+**Phase 3 — sendspin API 决策（P3，13 处）**
+先确证 MA-only 下 MF sendspin server 是否仍启动（240 日志当前无启动行，倾向未启动）。若未启动：`/v1/sendspin/clients` 等端点改为读 MA `listMaDevices("sendspin")` 或标记 deprecated；`getSendspinFront` 调用点改走 MA 状态 provider。若仍启动：仅搬迁到中立层。
+
+**Phase 4 — 删空壳子树 + 测试清理**
+上述调用点全部改完后，三子树才真正成为死代码；按 `sendspin → airplay → dlna` 顺序整体删（连同内联测试与守卫适配），每步 `tsc --noEmit` + 定向测试 + 全量兜底。
+
+## 5. 验证口径与风险
+
+- 每步遵循「①定向测试 → ②构建+热补丁到 240 → ③后台全量兜底」，全量与源码编辑互斥
+- API 对比必须在**同一设备、同一曲目、同一播放状态**下做，忽略 `updatedAt` 等动态字段；跨口径对比一律作废
+- 回退：开工前 tag `pre-deadcode-cleanup-20261209` 已在 230 本地打（未 push）；每步单独 commit，可逐 step revert
+- 风险 1：74 个"无守卫"是脚本按前 25 行判定的粗口径，实施时逐点复核
+- 风险 2：MA 静音字段与 `hasVolumeControl` 尚无等价，需在 #1/#4 实测前补齐映射
+- 风险 3：sendspin 配对态无 MA 等价，P3 需要产品决策（保留旧表 vs 废弃端点），不是纯技术迁移
+
+## 6. 与旧任务文档的关系
+
+`docs/MA-only-服务层原生栈死代码清理-执行计划-20261209.md` 的"4 步整块删"路线已被证伪（见其证伪章节），保留作历史。本文是其替代路线：**先逐 API 切数据源，再删空壳子树**。
