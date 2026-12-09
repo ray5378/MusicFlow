@@ -107,6 +107,7 @@
 - **实施**：`backend/src/routes/api/sendspin.ts` 在 `registerSendspin()` 顶部加 16 行 DEPRECATED 标记块，注明 MA-only 下原生 server 不启动、端点恒空预期、前端入口已清理、能力归 `services/ma/**`、P4 整体删除、禁止新增逻辑。**不碰任何运行时逻辑与响应结构**——契约测试 `sendspinRoutesContract.test.ts` 用 mock server 钉正常路径 + 一条 front=null 响应，改结构会破契约。
 - **验证**：`tsc --noEmit` EXIT=0；定向 6 文件/290 用例全绿（含 sendspin 路由契约、ESPHome、playerPage、apiScan、i18n）；`npm run build` EXIT=0；热补丁 240 + restart + `/ping`=5.0.0；编译产物注释进 dist、两端 md5 一致（`bdd1e760…`）；全屋群组播放位置连续推进（17.8→22.8→27.8s），无 ERROR/exception。commit `ef1003d0`（分支 `cleanup/deadcode-services`）。
 - **⚠️ 部署插曲（已修复）**：首次热补丁用 `docker cp /dev/stdin` 经 ssh 管道，把 `sendspin.js` 写成了符号链接 `-> /proc/self/fd/0`（空文件效果），容器进入崩溃重启循环（`Named export 'registerSendspin' not found`）。修复路径：`docker update --restart=no` 停循环 → 删坏符号链接 → `cat 正确文件 > overlay UpperDir 路径` → `docker start` → 恢复 `--restart=always`。**教训：240 上禁止用 `docker cp /dev/stdin`，必须先 scp 到 240 本地再 docker cp；崩溃循环容器 docker stop 会卡住，先关 restart policy。**
+- **全量兜底（11:57）**：`cd backend && vitest run` → **778/778 文件通过、9825 passed / 16 skipped**（与 P2 基线完全一致，符合 P3 只加注释零行为变化）。1 条 `EnvironmentTeardownError: Closing rpc while onUserConsoleLog was pending`（来自 `trackChangeKeepStream.test.ts` 的 worker teardown 竞态）属 flaky 基础设施噪声，所有测试文件与用例均绿。⚠️ 全量必须在 `backend/` 目录内跑（cwd=backend）；用 `vitest run --root backend` 从 worktree 根跑会让源码守卫测试读 `process.cwd()/src` 失败，造成 2 文件假红（已验证）。
 
 
 **Phase 4 — 删空壳子树 + 测试清理**
