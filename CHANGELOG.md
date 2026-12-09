@@ -2,6 +2,17 @@
 
 本文件记录各版本的主要变更。版本号遵循语义化版本，仅在打 `vX.Y.Z` tag 时由 CI 构建并发布（产物：Docker 镜像）。
 
+## [5.0.2] - 2026-12-10
+
+### Fix 本机输出格式真正生效 + 组出流归位
+
+- 音效页「输出采样率」从「按设备」收窄为「本机播放」（`local:<userId>`）：出流归 MA 后 AirPlay / DLNA / Sendspin 的输出格式由 MA 的 output plan 决定，本进程不再参与，而面板仍挂在只列这三类协议的选择器下 —— 等于永远配不到会生效的对象。
+- 本机出流 URL 自报 `peerId`：`/rest/stream` 与 `/rest/stream-remote` 此前不带该参数，服务端 `resolveRequestAf` 拿不到身份，采样率只能落缺省值，面板配置从未生效过。
+- `resolveRequestAf` 的采样率不再依赖 `loudnorm`：有测量值的曲子走静态增益（`volume` + 限制器），链里没有 `loudnorm`，旧逻辑整段跳过重采样，设 96k 仍出 44.1k（240 实测）。改为「链非空即锚定目标采样率」；位深仍在 `loudnorm` 之后插，守卫契约不变（`tests/services/playerOutputBits.test.ts`）。
+- 组路径补齐 B 方案：MA `sync_group` 的 AirPlay leader 不再铸 `/rest/airplay/stream`（那是 MF 自己的 ffmpeg 链），与单设备统一 `/rest/membuf`，组的音色与编码回到 MA output plan（240 实测：组 `mediaUri` 由 `/rest/airplay/stream/…` 变为 `/rest/membuf/…`，PLAYING 进度正常递增）。
+- 响度归一化与输出采样率的作用域文案改为「仅本机播放」，并说明三协议已由 MA 承担。
+- SPEC §1.9 补「组 leader 与单设备同口径」推论，并记录**彻底放弃 native 回退**的决策（推论 7 + 负面清单第 14 条）。
+
 ## [5.0.1] - 2026-12-09
 
 ### Feature MA-only 服务层活跃调用点切 MA provider（P4-c ④类）

@@ -384,11 +384,12 @@ MA（Music Assistant，经 `mf-ma` shim 部署）是**唯一**的播放器推流
 **硬性推论（违反即架构倒挂；需求与本条冲突时先问）**
 
 1. MF **不得**对 AirPlay / DLNA / Sendspin 做解码、DSP、响度归一化、编码或交叉淡入 —— 这些一律在 MA 侧。
-2. MF 交给上述三协议的 URL **只能**是原始源直出端点（`/rest/membuf`），不得是已处理过的流。`/rest/airplay/stream` 与 `/rest/dlna/stream` 属旧栈出流端，B 迁移完成后不再被 MA 拉取，最终删除。
+2. MF 交给上述三协议的 URL **只能**是原始源直出端点（`/rest/membuf`），不得是已处理过的流 —— **含 `sync_group` 的 leader**：组的 mint 与单设备同口径，不得因 leader 是 AirPlay 就走旧栈。`/rest/airplay/stream` 与 `/rest/dlna/stream` 属旧栈出流端，2026-12-10 起已无任何 MA 拉取路径，随 native 整树删除一并移除。
 3. 播放器音效配置（音色 / 采样率 / 响度）的前端与真相源可留在 MF，但**执行必须在 MA**：保存时经 `config/players/dsp/save` 下发。MF 侧不得再用 ffmpeg 滤波器实现同一功能，避免双层 EQ 与曲线漂移。
 4. **唯一例外是 `local` 通路** —— 浏览器 / Flutter 客户端 / Subsonic `/rest/stream` 不经过 MA，仍由 MF 实时管道出流。**§1.8 自本条起只适用于 local 通路**。
 5. MF **不得**自建「连续流拼接」喂给三协议设备（队列无缝 / 交叉淡入应由 MA 的队列与 `CrossfadeMode` 承担）；MF 只逐首提供原始源。
 6. 组内成员按协议产生的到达延迟差异（AP1 / AP2 / Sendspin）由 MA 同步层处理；MF 的延迟补偿只对 local 与 MF 内部计时有效。
+7. **native 回退永久移除（2026-12-10 决策）**：不得以"回退路径""降级方案""离线兜底"等任何名义恢复 MF 自带的 AirPlay / DLNA / Sendspin 渲染实现。MA 不可用时的正确表现是"没有渲染后端"，不是"退回 native"。相应地，`services/airplay`、`services/dlna`、`services/sendspin` 只允许保留 MA 编排所需的窄接口，原生传输/发现/推流实现按阶段二删除，删除后不得重建。
 
 **判定口径（动代码前先回答这一句）**
 
@@ -396,11 +397,12 @@ MA（Music Assistant，经 `mf-ma` shim 部署）是**唯一**的播放器推流
 > - **是** → 音频处理归 MA，MF 只出原始源。
 > - **否**（local）→ 归 MF，走 §1.8 实时管道。
 
-**迁移状态（2026-12-10）**
+**迁移状态（2026-12-10，B 方案已落地）**
 
-- 现状：AirPlay / DLNA 的 mint 仍指向 MF 出流端，Sendspin 已指向 `/rest/membuf`；`mf-ma` 的 passthrough 补丁仍在生效，使 MA 不改写 MF 的 URL。
-- 目标：三协议 mint 统一指向 `/rest/membuf`，撤除 passthrough，`/rest/airplay/stream` 与 `/rest/dlna/stream` 退出播放链路。
-- 跨仓定义见 mf-ma 仓库 `SPEC.md`；迁移细节见 `docs/MA渲染器复用-最终迁移方案.md`。
+- 已完成：AirPlay / DLNA / Sendspin 的 mint **全部**指向 `/rest/membuf/<stableToken>`，含 MA `sync_group` 的 AirPlay leader（此前该分支仍铸 `/rest/airplay/stream`，组的音色会绕过 MA）；`mf-ma` 的 passthrough 补丁已撤除；音色经 `services/ma/dsp.ts` 下发 MA `config/players/dsp/save`。
+- 已完成：`/rest/airplay/stream` 与 `/rest/dlna/stream` 已不在 MA 拉取路径上，仅剩 native 回退与 MF 内部回环使用 —— 随「放弃 native 回退」一并删除。
+- **2026-12-10 决策：彻底放弃 native 回退。** 插件页把 MA `control` 改 `off` 不再意味着"回退到 MF 自带渲染栈"，而是"没有渲染后端"；原生实现不做保留，按阶段二整树删除。
+- 跨仓定义见 mf-ma 仓库 `SPEC.md`；迁移细节见 `docs/MA渲染器复用-最终迁移方案.md`（该文档 §6 的"原生实现仍保留/阶段二删除"表述以本条为准）。
 
 ## 二、数据模型契约（SQLite）
 
@@ -612,6 +614,7 @@ Then  getAsyncTask 返回 null（FIFO 修剪生效）；最近 50 条仍可查
 11. **禁止**把插件仓库（MusicFlow-plugins）的改动混入本仓库；核心与插件边界不可互相侵入。
 12. **禁止**在代码注释中编造不存在的 API / 配置项 / 环境变量 / 端点——写前先 grep 确认。
 13. **禁止**在 MF 侧对 AirPlay / DLNA / Sendspin 实现解码、DSP、响度归一化、编码或交叉淡入（架构倒挂，见 §1.9）；这些处理只允许出现在 `local` 通路。
+14. **禁止**恢复或保留 native 渲染回退（§1.9 推论 7）：不得新增 native 渲染分支、不得以 feature flag 形式"先留着"、不得为 native 实现加新测试或新守卫。删除 native 实现是单向操作。
 
 ***
 
