@@ -92,7 +92,7 @@
 验证：`tsc --noEmit` EXIT=0；定向 6 文件/138 用例全绿；`npm run build` EXIT=0；热补丁 240（baseUrl.js md5 `f2647abd…` 两端一致）+ restart + `/ping`=5.0.0；全量兜底后台跑。
 
 **Phase 1 — 搬设备表读取（P1，32 处）**
-新建 `backend/src/services/deviceRegistry/`（或复用现有中立层），平移 `getCachedDevices` / `listKnownDeviceIds` 及其背后的 `cachedDevices` 表与 `syncDlnaDevicesFromMa` 写回函数；`dlna/control.ts` / `sendspin/deviceState.ts` 保留 re-export。验证：`/v1/dlna/devices`、`/v1/access/renderers` 的 JSON 与切前一致。
+✅ **已实施（2026-12-09 10:50）**：新建 `backend/src/services/deviceRegistry/`（`index.ts` 29 行 + `types.ts` 15 行）。`index.ts` 持有 `cachedDevices` 表 + `getCachedDevices()` + 从 `sendspin/deviceState.ts` 平移的 `listKnownDeviceIds()`；`types.ts` 复制 `DlnaDevice` interface（`discovery.ts` 不动以避开 verbatimModuleSyntax，P4 删子树后自然收敛唯一真源）。`dlna/control.ts` 删表声明改为 import 别名（同一数组引用，**48 处 push/splice/索引赋值零改动**）+ re-export `getCachedDevices`；`sendspin/deviceState.ts` 改 re-export `listKnownDeviceIds`。**关键判断**：`cachedDevices` 从未整体重新赋值、只有元素级修改，且 `getCachedDevices()` 返回同一引用——搬表即可，无需动读写点；旧 import/mock 路径全保留。**对原计划的修正**：`syncDlnaDevicesFromMa` 继续留在 `dlna/control.ts`（它依赖 `upsertDeviceRow`/`markDeviceOfflineInDb` 等 dlna 私有函数），搬它等于搬半个 dlna 子树；它写的是同一数组引用，行为已正确，留到 P4 随子树一并处理。验证：`tsc --noEmit` EXIT=0；定向 26 文件/517 用例全绿；`npm run build` EXIT=0；热补丁 240（3 文件 md5 两端一致）+ restart + `/ping`=5.0.0；三 API 切前切后 JSON 对比——`sendspin/clients` md5 完全一致，`dlna/devices` 与 `access/renderers` 仅 `available` false→true（容器重启后 MA 设备重新同步上线，静态字段全一致，二次抓取稳定）；renderer-resolve 全 `code=OK`、无 ERROR；全量兜底后台跑。
 
 **Phase 2 — 状态源切换（P2，13 处）**
 把 `player.ts` 里的 `players/get`+`player_queues/get` 解析抽成 `services/ma/playerStatus.ts`；`getDeviceStatus` 在 MA 模式下改为调它（非 MA 保留原 SOAP 分支直至 P4）。验证：`/v1/peers/<dlna>/status` 切前/切后 JSON 对比（忽略 `updatedAt`），真机看进度递增与 hold 行为。
