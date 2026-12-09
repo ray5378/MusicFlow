@@ -115,4 +115,30 @@ describe("/v1/dlna/stream-url 投前预检（播放链路守卫）", () => {
     const res = await postStreamUrl(songId);
     expect(res.status).toBe(200);
   });
+
+  // 以下三条自 routes/dlnaRoutesContract.test.ts 并入（该文件其余用例测的是已退役的
+  // 25 条 dlna 路由，随之删除）。
+  it("缺 songId → 400（不签发 token）", async () => {
+    const res = await app.request("/rest/api/v1/dlna/stream-url", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({}),
+    });
+    expect(res.status).toBe(400);
+  });
+
+  it("歌不存在 → 404", async () => {
+    const res = await postStreamUrl(uuidv4());
+    expect(res.status).toBe(404);
+  });
+
+  it("type 为空（历史行未写 type）→ 按 local 处理，走磁盘探测", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mf-guard-"));
+    const file = path.join(dir, "legacy.mp3");
+    fs.writeFileSync(file, "x");
+    const songId = seedSong({ type: "", path: `l:t:${file}` });
+    const res = await postStreamUrl(songId);
+    expect(res.status).toBe(200);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
 });

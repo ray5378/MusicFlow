@@ -170,18 +170,13 @@ function buildDidlLite(opts: {
 }
 
 // ==================== Cast session ====================
-
-export interface CastSession {
-  token: string;          // used in /rest/dlna/stream/:token
-  songId: string;
-  deviceId: string;
-  createdAt: number;
-  expiresAt: number;      // session validity (ms epoch)
-}
-
-// In-memory cast sessions + cached device list.
-const sessions = new Map<string, CastSession>();
-const SESSION_TTL_MS = 6 * 60 * 60 * 1000; // 6 hours
+// 2026-12-10 搬到 services/castSession.ts：这是与协议无关的纯 token 表（songId+deviceId
+// → 短期 token），出流端点 `/rest/dlna/stream/:token` 与 DLNA/sendspin/客户端投屏三条链
+// 共用。它长在 native DLNA 子树里是历史包袱，随阶段二一起迁出。
+// 下面转出以保持既有 import 面不变；`dlna/` 整树删除时一并去掉。
+import { createCastSession, resolveCastToken, resolveCastSession } from "../castSession.js";
+export { createCastSession, resolveCastToken, resolveCastSession };
+export type { CastSession } from "../castSession.js";
 
 // P1: cachedDevices 已移到 deviceRegistry（上方 import 的别名即同一数组引用）。
 let lastDiscovery = 0;
@@ -560,53 +555,6 @@ export function isDeviceKnown(deviceId: string, devices: DlnaDevice[] = cachedDe
   return !!devices.find(d => d.id === deviceId)?.avTransportUrl;
 }
 
-// Create a token-auth-free stream URL for DLNA renderer to pull.
-// The URL points at this server; the caller passes the server's LAN base URL.
-// Returns expiresAt so callers (e.g. the /v1/dlna/stream-url API) can surface a TTL.
-// ⚠️ 同 (songId, deviceId) 的未过期会话**复用 token、仅续期** —— 对齐 MA 的
-// 「同一队列项流 URL 恒定」:MA 的 resolve_stream_url 对同一 queue item 永远给
-// 同一个 URL,seek 重建流只改 timeOffset 查询参数,不换标识。若每次投流都 mint
-// 新 token,同歌 seek 重投(Stop→SetAVTransportURI)后设备 TrackURI 必变,
-// PlaybackTracker 的「PLAYING 且 uri 变 = native gapless 换歌」判据会把同歌重投
-// 误判成换歌 → 自动 advance 切下一首(240 真机实锤:4 次拖拽 2 次中招,HA 卡片与
-// 客户端同病)。sendspin 的 mediaUri 复用本函数(见 protocolPlayer.ts),此处修复
-// 同时覆盖 DLNA 与 sendspin 两条链。
-export function createCastSession(songId: string, deviceId: string, baseUrl: string): { token: string; streamUrl: string; expiresAt: number } {
-  const now = Date.now();
-  for (const s of sessions.values()) {
-    if (s.songId === songId && s.deviceId === deviceId && s.expiresAt > now) {
-      s.expiresAt = now + SESSION_TTL_MS;
-      return { token: s.token, streamUrl: `${baseUrl}/rest/dlna/stream/${s.token}`, expiresAt: s.expiresAt };
-    }
-  }
-  const token = randomBytes(16).toString("hex");
-  const expiresAt = now + SESSION_TTL_MS;
-  sessions.set(token, { token, songId, deviceId, createdAt: now, expiresAt });
-  // Clean expired sessions opportunistically.
-  if (sessions.size > 50) {
-    for (const [k, v] of sessions) if (v.expiresAt < now) sessions.delete(k);
-  }
-  return { token, streamUrl: `${baseUrl}/rest/dlna/stream/${token}`, expiresAt };
-}
-
-export function resolveCastToken(token: string): string | null {
-  return resolveCastSession(token)?.songId ?? null;
-}
-
-/**
- * cast token 的完整会话（P3-5）：出流路由需要 `deviceId` 才能拿到该设备的**权威队列**
- * —— 队列连续拼接（flow mode）就是"从当前首往后接着拼"，没有 deviceId 就无从取后续曲目。
- * 与 `resolveCastToken` 同一份会话表，只是多带一个字段（token 里的 deviceId 一直在，
- * 之前只是没往外暴露）。
- */
-export function resolveCastSession(token: string): { songId: string; deviceId: string } | null {
-  const s = sessions.get(token);
-  if (!s || s.expiresAt < Date.now()) {
-    if (s) sessions.delete(token);
-    return null;
-  }
-  return { songId: s.songId, deviceId: s.deviceId };
-}
 
 // ==================== 内部 ffmpeg 回环取流(2026-09-19 事故沉淀) ====================
 // ffmpeg 子进程吃外部 URL 有两个结构性坑:

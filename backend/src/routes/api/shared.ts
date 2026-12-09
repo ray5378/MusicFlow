@@ -66,13 +66,15 @@ import { sendToLocalPeer, countLiveConnections } from "../../services/ws/index.j
 import { isDailyRecommendPlaylist, findRecommendPlaylist } from "../../services/source/online/recommendImport.js";
 import { scrapeArtist, artistsMissingCovers, artistsMissingInfo } from "../../services/scraper/artist.js";
 import {
-  refreshDevices, getCachedDevices, shouldRefreshDevices, castToDevice, createCastSession,
+  refreshDevices, shouldRefreshDevices, castToDevice,
   playDevice, pauseDevice, stopDevice, seekDevice, setDeviceVolume, setDeviceMute, getDeviceStatus,
-  enqueueNextTrack, getCurrentMedia, recordBaseUrl, getEffectiveBaseUrl, isPrivateLanHostname,
-  setDeviceAlias, deleteDeviceRecord, setDeviceDisabled, isDeviceDisabled,
+  enqueueNextTrack, getCurrentMedia,
 } from "../../services/dlna/control.js";
+// 下面两组在 2026-12-10（阶段二 A1/A2）已搬出 native DLNA 子树，只是当年由
+// dlna/control.ts 转发；这里改指真实归属，native 子树整树删除时无需再动本文件。
+import { getCachedDevices } from "../../services/deviceRegistry/index.js";
+import { recordBaseUrl, getEffectiveBaseUrl, isPrivateLanHostname } from "../../services/baseUrl.js";
 import { announceOnPeer, isAnnouncing } from "../../services/dlna/announce.js";
-import { markStaleDevices } from "../../services/dlna/discovery.js";
 import { getEventManager } from "../../services/dlna/eventing.js";
 import { getQueueManager } from "../../services/dlna/queue.js";
 import { getPeerManager, parsePeerId, type LocalPlaybackReport } from "../../services/peer.js";
@@ -983,7 +985,6 @@ export {
   comboPlaylistApi,
   count,
   countLiveConnections,
-  createCastSession,
   createFlow,
   createLogger,
   createPlayerWebhookToken,
@@ -996,7 +997,6 @@ export {
   deleteAirPlayDeviceRecord,
   deleteAnalysis,
   deleteAnalysisMany,
-  deleteDeviceRecord,
   deleteFlow,
   deletePlayerWebhookToken,
   desc,
@@ -1075,7 +1075,6 @@ export {
   isBatchBusy,
   isBatchCapable,
   isDailyRecommendPlaylist,
-  isDeviceDisabled,
   isDeviceFallback,
   isFixedRecommendPlaylist,
   isFlowRunning,
@@ -1098,7 +1097,6 @@ export {
   localRecommendApi,
   logLevelSnapshot,
   markSeekIssued,
-  markStaleDevices,
   marketplaceCacheState,
   maskLocalPeerId,
   maybeRefreshRandomSongs,
@@ -1164,8 +1162,6 @@ export {
   setAirPlayDisabled,
   setAirPlayMuted,
   setArtistList,
-  setDeviceAlias,
-  setDeviceDisabled,
   setDeviceFallback,
   setDeviceMute,
   setDeviceVolume,
