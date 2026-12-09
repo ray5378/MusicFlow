@@ -22,7 +22,7 @@ import {
   getEffectiveBaseUrl,
 } from "./control.js";
 import { getQueueController } from "../player/index.js";
-import { getGroupManager } from "../group/index.js";
+import { getGroupManager, splitMemberId } from "../group/index.js";
 import {
   getAirPlayStatus,
   setAirPlayVolume,
@@ -51,14 +51,48 @@ export function isAnnouncing(peerId: string): boolean {
   return running.has(peerId);
 }
 
-/** 解析 peerId → 实际要发声的 DLNA 设备列表。 */
-function resolveTargets(peerId: string): string[] {
-  if (peerId.startsWith("dlna:")) return [peerId.slice(5)];
+/** 播报目标：命名空间 id 拆解后的 (kind, deviceId)。 */
+interface AnnounceTarget {
+  kind: "dlna" | "sendspin" | "airplay";
+  deviceId: string;
+}
+
+/** peerId → 目标清单。group 展开**全部**成员（三种协议都保留，不再只挑 DLNA）。
+ *
+ * 历史 bug（2026-12-09 修）：旧 resolveTargets 用 getDevice(memberId) 过滤，而
+ * player_groups.memberIds 存的是命名空间 id（`dlna:<id>` / `airplay:<id>` /
+ * `sendspin:<id>`，见 group/index.ts:91），带前缀查裸 id 的设备表必然落空 ⇒ 组播报
+ * 直接报「该播放器不支持播报」，且 airplay/sendspin 成员永远收不到播报。 */
+function resolveAnnounceTargets(peerId: string): AnnounceTarget[] {
+  const asTarget = (kind: string, deviceId: string): AnnounceTarget =>
+    ({ kind: kind as AnnounceTarget["kind"], deviceId });
   if (peerId.startsWith("group:")) {
     const g = getGroupManager().get(peerId.slice(6));
-    return (g?.memberIds || []).filter(d => !!getDevice(d));
+    return (g?.memberIds ?? [])
+      .map((m) => splitMemberId(m))
+      .filter((m): m is NonNullable<ReturnType<typeof splitMemberId>> => !!m)
+      .map((m) => asTarget(m.kind, m.id));
+  }
+  // 单设备 peerId 必须是命名空间形态；裸 id / local: 不是可播报的 peerId（组内例外，
+  // 见上面的 group 分支 —— 那里裸 id 是历史数据，按 DLNA 照播）。
+  const prefixed: Array<[string, AnnounceTarget["kind"]]> = [
+    ["dlna:", "dlna"],
+    ["sendspin:", "sendspin"],
+    ["airplay:", "airplay"],
+  ];
+  for (const [prefix, kind] of prefixed) {
+    if (peerId.startsWith(prefix)) {
+      const id = peerId.slice(prefix.length);
+      return id ? [{ kind, deviceId: id }] : [];
+    }
   }
   return [];
+}
+
+/** 并发键：peerId 本身 + 每个成员的命名空间 id。
+ *  组播报期间组内成员被单独调用会被拒 —— 否则两次播报互相覆盖对方保存的现场。 */
+function announceLockKeys(peerId: string, targets: AnnounceTarget[]): string[] {
+  return [...new Set([peerId, ...targets.map((t) => `${t.kind}:${t.deviceId}`)])];
 }
 
 export interface AnnounceOptions {
@@ -74,43 +108,62 @@ export async function announceOnPeer(opts: AnnounceOptions): Promise<{ targets: 
   const { peerId, url } = opts;
   if (!/^https?:\/\//i.test(url)) throw new Error("播报 URL 必须是 http(s) 绝对地址");
 
-  // 按 kind 分流:dlna/group 走经典路径,airplay/sendspin 各走自己的发声通道。
-  // 并发保护与 URL 校验在各路径入口之前统一做一次。
-  if (peerId.startsWith("airplay:") || peerId.startsWith("sendspin:")) {
-    if (running.has(peerId)) throw new Error("该播放器正在播报中");
-    running.add(peerId);
-    try {
-      if (peerId.startsWith("airplay:")) {
-        const deviceId = peerId.slice(8);
-        // 组内成员:队列 active 在 group:<id> 上,单看 airplay:<id> 会误判为 idle。
-        const qc0 = getQueueController();
-        const active = qc0.activeGroupOfDevice?.(deviceId) != null || qc0.snapshot(peerId).isActive;
-        // P2 F04:桥占用且 RAOP 时优先 duck 混音 —— 不 deactivate、不重建会话。
-        if (active && isBridgeOwned(deviceId) && selectAirPlayBridgeProtocol(deviceId) === "raop") {
-          try {
-            const r = await announceAirPlayBridge(opts);
-            if (r) return r;
-          } catch (e: any) {
-            log.warn(`[announce] 桥公告混音失败,回退独立播报:${e?.message || e}`);
-          }
-        }
-        return await announceAirPlay(opts);
+  const targets = resolveAnnounceTargets(peerId);
+  if (targets.length === 0) throw new Error("该播放器不支持播报");
+
+  // 并发保护提到最外层：四类目标（dlna/sendspin/airplay / group 混合）共用一套锁。
+  const locks = announceLockKeys(peerId, targets);
+  if (locks.some((k) => running.has(k))) throw new Error("该播放器正在播报中");
+  for (const k of locks) running.add(k);
+  try {
+    // MA-only（2026-12-09 四类目标统一）：MA 下桥不建（group/protocolPlayer.ts:952 直接
+    // createMaGroupPlayer）、native 控制面早返回，因此 {dlna,sendspin,airplay}×{单设备,群组}
+    // 全部收敛到同一套 MA 原语编排 —— 不再按 peerId 前缀分叉出可达性不同的通道。
+    if (isMaBackend()) return await announceViaMa(peerId, targets, opts);
+    return await announceNative(peerId, targets, opts);
+  } finally {
+    for (const k of locks) running.delete(k);
+  }
+}
+
+/** 非 MA：原生通道（AirPlay 桥 duck / sendspin 原生推流 / DLNA 逐设备替换）。
+ *  MA-only 架构下仅作回退；它与 MA 分支互斥，改动互不影响。 */
+async function announceNative(
+  peerId: string,
+  list: AnnounceTarget[],
+  opts: AnnounceOptions,
+): Promise<{ targets: number }> {
+  const { url } = opts;
+
+  // 单 AirPlay（仅限单设备 peerId）：桥占用且在播 → duck 混音（不断流）；否则 native RAOP 会话替换。
+  // 注意 list.length === 1 **不等于**单设备 —— 组只有一个成员时也是 1，必须排除 group:，
+  // 否则单成员组会绕过组级通道，直接对成员起独立 cast（组时间线被打断）。
+  const isSinglePeer = !peerId.startsWith("group:");
+  if (isSinglePeer && list.length === 1 && list[0].kind === "airplay") {
+    const deviceId = list[0].deviceId;
+    // 组内成员:队列 active 在 group:<id> 上,单看 airplay:<id> 会误判为 idle。
+    const qc0 = getQueueController();
+    const active = qc0.activeGroupOfDevice?.(deviceId) != null || qc0.snapshot(peerId).isActive;
+    // P2 F04:桥占用且 RAOP 时优先 duck 混音 —— 不 deactivate、不重建会话。
+    if (active && isBridgeOwned(deviceId) && selectAirPlayBridgeProtocol(deviceId) === "raop") {
+      try {
+        const r = await announceAirPlayBridge(opts);
+        if (r) return r;
+      } catch (e: any) {
+        log.warn(`[announce] 桥公告混音失败,回退独立播报:${e?.message || e}`);
       }
-      // MA-only（2026-12-09 播报迁 MA）：原生 sendspin server 未启动，announceSendspin
-      // 必抛「sendspin 服务未运行」；sendspin 设备在 MA 侧是普通 player，走同一套
-      // MA 编排（resolvePlayerId("sendspin", …)）。native 回退分支保留给非 MA 模式。
-      if (isMaBackend()) {
-        return await announceViaMa(peerId, [{ kind: "sendspin", deviceId: peerId.slice(9) }], opts);
-      }
-      return await announceSendspin(opts);
-    } finally {
-      running.delete(peerId);
     }
+    return await announceAirPlay(opts);
+  }
+
+  // 单 sendspin：原生推流管线（MA 下不会走到这里 —— 见 announceOnPeer 的 MA 分支）。
+  // 同上：排除单成员组，否则组队列语义（qc.snapshot(group:g1)）会被当成单机处理。
+  if (isSinglePeer && list.length === 1 && list[0].kind === "sendspin") {
+    return await announceSendspin(opts);
   }
 
   // [P2 E09] 组级公告:组在播且成员**全部**是桥占用的 RAOP AirPlay 时,与 F04 单设备
   // 同语义走桥 duck 混音 —— 不 deactivate 队列、不重建会话,组时间线不中断。
-  // 混合组(含 DLNA/sendspin/非桥成员)仍走下面的经典逐设备替换路径。
   if (peerId.startsWith("group:")) {
     const group = getGroupManager().get(peerId.slice(6));
     const ids = group?.memberIds ?? [];
@@ -120,34 +173,25 @@ export async function announceOnPeer(opts: AnnounceOptions): Promise<{ targets: 
       && airplayIds.every(d => isBridgeOwned(d) && selectAirPlayBridgeProtocol(d) === "raop");
     const snap0 = allAirplayBridges ? getQueueController().snapshot(peerId) : null;
     if (allAirplayBridges && snap0?.isActive && snap0.currentIndex >= 0) {
-      if (running.has(peerId)) throw new Error("该播放器正在播报中");
-      running.add(peerId);
-      try {
-        const r = await announceGroupBridge(airplayIds, opts);
-        if (!r) throw new Error("组播报失败:成员桥会话不可用");
-        return r;
-      } finally {
-        running.delete(peerId);
-      }
+      const r = await announceGroupBridge(airplayIds, opts);
+      if (!r) throw new Error("组播报失败:成员桥会话不可用");
+      return r;
     }
   }
 
-  const targets = resolveTargets(peerId);
+  // 其余：DLNA 逐设备 native 替换（历史路径）。非 MA 混合组里的 airplay/sendspin 成员
+  // 没有 native 播报回退 —— 明确只覆盖 DLNA 并留日志，不静默漏播。
+  const targets = list.filter(t => t.kind === "dlna" && !!getDevice(t.deviceId)).map(t => t.deviceId);
   if (targets.length === 0) throw new Error("该播放器不支持播报");
-  if (running.has(peerId)) throw new Error("该播放器正在播报中");
-  running.add(peerId);
+  if (targets.length !== list.length) {
+    log.warn(`[announce] 非 MA 模式:仅对 ${targets.length}/${list.length} 个可发声 DLNA 成员播报(混合组里的 airplay/sendspin 与离线成员跳过)`);
+  }
 
   const qc = getQueueController();
   const snap = qc.snapshot(peerId);
   const wasActive = snap.isActive && snap.currentIndex >= 0;
 
   try {
-    // MA-only（2026-12-09 播报迁 MA）：SOAP 控制面早返回（MA-only 下 avTransportUrl 空，
-    // playUriOnDevice 必无响应），改用 MA 原语做同一套编排；native 回退分支保留给非 MA。
-    if (isMaBackend()) {
-      return await announceViaMa(peerId, targets.map(d => ({ kind: "dlna" as const, deviceId: d })), opts);
-    }
-
     // 1) 保存现场。逐台设备独立保存 —— 组里各成员音量可以不一样。
     const saved: SavedState[] = [];
     await Promise.all(targets.map(async (deviceId) => {
@@ -214,7 +258,7 @@ export async function announceOnPeer(opts: AnnounceOptions): Promise<{ targets: 
     }
     return { targets: targets.length };
   } finally {
-    running.delete(peerId);
+    // 并发锁由 announceOnPeer 统一释放（四类目标共用一套锁键）。
   }
 }
 
@@ -268,7 +312,7 @@ async function announceAirPlay(opts: AnnounceOptions): Promise<{ targets: number
     }
     return { targets: 1 };
   } finally {
-    running.delete(peerId);
+    // 并发锁由 announceOnPeer 统一释放（四类目标共用一套锁键）。
   }
 }
 
@@ -409,7 +453,7 @@ async function announceSendspin(opts: AnnounceOptions): Promise<{ targets: numbe
     }
     return { targets: result.targets };
   } finally {
-    running.delete(peerId);
+    // 并发锁由 announceOnPeer 统一释放（四类目标共用一套锁键）。
   }
 }
 
@@ -427,10 +471,8 @@ async function announceSendspin(opts: AnnounceOptions): Promise<{ targets: numbe
 //     waitUntilStopped 的 1.5s 起播宽限，避免把「还没起播」误判成「已播完」）
 // 刻意不用 MA 的 players/cmd/play_announcement：其 builtin 兜底会自行恢复 MA 队列，
 // 与本函数末尾 qc.playFrom 的恢复互相踩踏（双恢复竞态）。
-interface MaAnnounceTarget {
-  kind: "dlna" | "sendspin";
-  deviceId: string;
-}
+/** MA 编排目标：kind 覆盖 MA 侧全部三种协议（airplay 在 MA 下同样是普通 player）。 */
+type MaAnnounceTarget = AnnounceTarget;
 
 async function announceViaMa(
   peerId: string,
@@ -549,6 +591,6 @@ async function announceViaMa(
     }
     return { targets: resolved.length };
   } finally {
-    running.delete(peerId);
+    // 并发锁由 announceOnPeer 统一释放（四类目标共用一套锁键）。
   }
 }

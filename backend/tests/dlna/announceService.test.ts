@@ -62,6 +62,17 @@ vi.mock("../../src/services/player/index.js", () => ({
 
 vi.mock("../../src/services/group/index.js", () => ({
   getGroupManager: f.getGroupManager,
+  // splitMemberId 是纯函数（命名空间 id 拆解）。这里给真实语义副本，而不是
+  // importOriginal —— 真实 group/index 会拉起 db 依赖，native 播报测试刻意不碰它。
+  splitMemberId: (m: string) => {
+    if (typeof m !== "string" || !m) return null;
+    if (m.startsWith("group:") || m.startsWith("local:")) return null;
+    if (m.startsWith("sendspin:")) { const id = m.slice(9); return id ? { kind: "sendspin", id } : null; }
+    if (m.startsWith("airplay:")) { const id = m.slice(8); return id ? { kind: "airplay", id } : null; }
+    if (m.startsWith("dlna:")) { const id = m.slice(5); return id ? { kind: "dlna", id } : null; }
+    if (m.includes(":")) return null;
+    return { kind: "dlna", id: m };
+  },
 }));
 
 vi.mock("../../src/services/airplay/control.js", () => ({
