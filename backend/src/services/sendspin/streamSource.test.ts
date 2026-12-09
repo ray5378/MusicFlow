@@ -302,12 +302,16 @@ describe("stderr 尾部保留(P1-2 修复):长曲边播边测不再静默失效"
     process.env.FFMPEG_PATH = fake; // 必须在 PcmWindow 构造(spawn)之前生效
     const w = new PcmWindow({ input: path.join(tmpDir, "ignored.wav"), loudness: { enabled: false } });
     try {
-      // 轮询等假进程把 stderr 写完(窗口本身 EOF/失败都无所谓,只取 stderrText)
+      // 轮询等假进程把 stderr 写完(窗口本身 EOF/失败都无所谓,只取 stderrText)。
+      // 断点必须落在「报告已完整可解析」上,不能只等 "input_i" 出现 ——
+      // stderr 是流式 chunk,读取方看到的边界不保证与行边界对齐:多文本内核池化后
+      // 可能正好截在 `"input_i"` 之后、值之前,parseLoudnorm 拿到 undefined,
+      // toBeCloseTo(undefined) 就变成 NaN(CI 满载下实测过)。故直接用解析结果作断点。
       const deadline = Date.now() + 10_000;
       let text = "";
       while (Date.now() < deadline) {
         text = w.stderrText();
-        if (text.includes("input_i")) break;
+        if (parseLoudnorm(text)?.inputI != null) break;
         await new Promise((r) => setTimeout(r, 50));
       }
       // 上限仍在(不是把 stderr 全量囤着)—— streamSource.ts 的 STDERR_KEEP_BYTES = 128KB
