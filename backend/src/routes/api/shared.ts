@@ -804,7 +804,15 @@ export async function alignGroupMembers(groupId: string, added: string[], remove
       });
     }
   }
+  // [MA-Only 2026-12-09] MA 承担组渲染与推流:组成员摘除由 ma/groups.ts 的
+  // `players/cmd/set_members` 对账接管 —— MF 只改自己的 DB,MA 收到成员移除后
+  // 自行停该路输出。下面的 native 扇出在 MA 下必须跳过:
+  //   · native stopAirPlay() 会 ensureAirplayHost() → fork airplay 子进程;
+  //     240 实测摘两个 airplay 成员后 pid 325/332 常驻(sessions=0 空壳)。
+  //   · RAOP TEARDOWN 打不到 MA 的 cliairplay 会话,等于白发一遍还留进程。
+  const maOnly = isMaBackend();
   for (const deviceId of apRemoved) {
+    if (maOnly) continue;
     try {
       // Phase 5 §5.2:桥路由活跃 → bridgeLeaveMember(bridgeStop + 摘泵句柄,设备
       // 回到可 cast 状态);legacy 路由 → 旧行为(stopAirPlay)。
@@ -819,7 +827,15 @@ export async function alignGroupMembers(groupId: string, added: string[], remove
       log.warn(`[group] ${groupId}: airplay 成员 ${deviceId} 摘除断开失败: ${e?.message || e}`);
     }
   }
+  // 摘完 airplay/dlna 成员后立刻让 MA 对账一次(debounce=0),把成员变更推给 MA
+  // 的 syncgroup,比等 startMaGroupSync 的定时轮询快。
+  if (maOnly && apRemoved.length + dlnaRemoved.length > 0) {
+    const { resyncMaGroups } = await import("../../services/ma/groups.js");
+    resyncMaGroups(0);
+  }
   for (const deviceId of dlnaRemoved) {
+    // [MA-Only] 同 apRemoved:MA 下的 DLNA 输出也由 MA 管,SOAP stop 必抛且无效。
+    if (maOnly) continue;
     // DLNA 成员摘组:设备端是"各自拉流"(legacy 扇出)或"桥泵路由",两种都不会因为
     // 从 memberIds 删掉而自动停 —— 不补这一刀,被摘成员会继续把组流播完(240 实证:
     // 组摘成员后该设备仍 PLAYING)。与 apRemoved 同口径:摘除即断开。
