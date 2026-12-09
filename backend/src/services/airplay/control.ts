@@ -23,6 +23,7 @@ import { getAirPlayDevice, getAirPlayDevices, onAirPlayEvent, startAirPlayDiscov
 import { getBridgeAvShiftUs } from "./bridgeCalib.js";
 import { getEffectiveBaseUrl, getCachedDevices, setDeviceVolume, setDeviceMute, stopDevicePlayback, loopbackBase } from "../dlna/control.js";
 import { markBridgeSettledDlnaPeer } from "./bridgeSettleMarks.js";
+import { isMaBackend } from "../ma/config.js";
 import { sqlite } from "../../db/index.js";
 import { createAirPlaySession } from "./session.js";
 import type { AirplaySessionEndInfo } from "./sessionRuntime.js";
@@ -309,6 +310,18 @@ export function hasActiveSession(deviceId: string): boolean {
 /** 桥接路径总开关(§Phase 3):`MUSICFLOW_AIRPLAY_BRIDGE=0` 时整条桥接路径
  *  完全不激活(路由不 prepare、组不挂桥,纯 sendspin 组逐字节同行为)。 */
 export function isAirplayBridgeEnabled(): boolean {
+  // [MA-Only 2026-12-09] MA 渲染器模式下 MF 不再自建桥：桥会话由 MA 的 airplay provider
+  // 承担（MA providers/airplay/stream.py 侧 cliairplay + sendspin_bridge，240 运行态实证：
+  // MF 容器内无 airplay 子进程、无 mfab socket，MA 的 cliairplay 直接拉本进程
+  // /rest/airplay/stream/<token>?musicflow_passthrough=1）。
+  //
+  // 不补这条判定会踩一个现场 bug：QueueController.rejoinMembersAirplay 以 bridgeOn 决定
+  // 是否走 bridgeJoinMember，而 bridgeJoinMember 默认 allowRouteInit=false（只自愈「已有
+  // 桥会话」）⇒ 运行时新加成员必然返回 false；D7 又规定「桥路由未激活不回落直连」⇒
+  // 成员永久加不进来。2026-12-09 19:21 真机日志：00226C0E9411 / 240A64FED051 两台均
+  // 「加入对齐失败」。返回 false 后改走 resolveRendererDetailed 的 MA 播放器直连，
+  // 带 leader 进度起播，成员可正常出声。
+  if (isMaBackend()) return false;
   return process.env.MUSICFLOW_AIRPLAY_BRIDGE !== "0";
 }
 
