@@ -51,7 +51,7 @@ vi.mock("../../src/services/dlna/control.js", () => ({
     st.log.push(`sdv:${_id}:${v}`);
   },
 }));
-vi.mock("../../src/services/dlna/queue.js", () => ({
+vi.mock("../../src/services/queueCompat.js", () => ({
   getQueueManager: () => ({
     playFrom: async (id: string) => {
       st.log.push(`play:${id}`);

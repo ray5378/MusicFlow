@@ -8,7 +8,7 @@ import { eq, and } from "drizzle-orm";
 import { db } from "../../db/index.js";
 import { flows } from "../../db/schema.js";
 import { getPeerManager, parsePeerId } from "../peer.js";
-import { getQueueManager } from "../dlna/queue.js";
+import { getQueueManager } from "../queueCompat.js";
 import { getQueueController } from "../player/index.js";
 import { setDeviceVolume, refreshDevices } from "../dlna/control.js";
 import { resolveContentSongs, songsToQueueItems } from "../content.js";

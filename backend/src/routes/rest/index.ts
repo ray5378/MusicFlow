@@ -1996,7 +1996,7 @@ async function serveFlowQueue(
     speed?: number;
   },
 ): Promise<Response | null> {
-  const { getQueueManager } = await import("../../services/dlna/queue.js");
+  const { getQueueManager } = await import("../../services/queueCompat.js");
   const { selectFlowCandidates, icyMetadataBlock } = await import("../../services/audio/flowSource.js");
   const qm = getQueueManager();
   const speed = opts.speed && opts.speed > 0 ? opts.speed : 1;

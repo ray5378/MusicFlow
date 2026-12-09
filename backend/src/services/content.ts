@@ -1,7 +1,7 @@
 import { eq, or, inArray } from "drizzle-orm";
 import { db } from "../db/index.js";
 import { songs, albums, artists, playlists, playlistSongs, genres } from "../db/schema.js";
-import { suffixToMime } from "./dlna/queue.js";
+import { suffixToMime } from "./queueCompat.js";
 import { groupMemberSort } from "../utils/songSource.js";
 import { probeLocalSourceOk } from "../utils/localSourceProbe.js";
 import { playPreferenceActive, preferLocalEnabled, fallbackToWebEnabled } from "./plugin/core/playPreference.js";

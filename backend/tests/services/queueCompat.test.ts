@@ -1,4 +1,4 @@
-// dlna/queue.ts —— 兼容层的两件真事。
+// services/queueCompat.ts —— 兼容层的两件真事。
 //
 // 这个文件看着只有十几行,却是两条链路上都躲不开的一环:
 //   · suffixToMime 决定跑给 DLNA 设备的 Content-Type(设备靠它决定接不接这条流);
@@ -15,7 +15,7 @@ vi.mock("../../src/services/player/index.js", () => ({
   getQueueController: () => QC.controller,
 }));
 
-import { suffixToMime, getQueueManager } from "../../src/services/dlna/queue.js";
+import { suffixToMime, getQueueManager } from "../../src/services/queueCompat.js";
 
 describe("suffixToMime:给 DLNA 设备的 Content-Type", () => {
   it("已知后缀各自映射正确", () => {

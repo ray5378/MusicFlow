@@ -15,7 +15,7 @@ const h = vi.hoisted(() => ({
 }));
 
 // 三个 mock 一律用 importOriginal 展开真实导出:content.ts 的依赖链
-// (dlna/queue → player → plugins/builtins)会读同模块的其它导出(如
+// (queueCompat → player → plugins/builtins)会读同模块的其它导出(如
 // playPreferenceManifest / parseSongPath / getLogLevel),整体替换会导致
 // 「No … export is defined on the mock」收集失败。
 vi.mock("../../src/utils/localSourceProbe.js", async (importOriginal) => {

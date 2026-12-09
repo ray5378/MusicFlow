@@ -57,7 +57,8 @@ import {
   countLiveConnections,
 } from "../../src/services/ws/index.js";
 import { getEventManager } from "../../src/services/dlna/eventing.js";
-import { getQueueManager } from "../../src/services/dlna/queue.js";
+import { deviceEvents } from "../../src/services/deviceEvents.js";
+import { getQueueManager } from "../../src/services/queueCompat.js";
 import { getPeerManager } from "../../src/services/peer.js";
 import { getGroupManager } from "../../src/services/group/index.js";
 import { buildLocalPeerId } from "../../src/utils/peerId.js";
@@ -217,7 +218,7 @@ describe("WS 事件转发与权限过滤", () => {
 
   it("设备列表变化推给 admin;peer 事件的 peerId 必须打码", async () => {
     const beforeDev = adminMsgs.filter((m) => m.type === "device_list_changed").length;
-    getEventManager().emit("device_list_changed", 3);
+    deviceEvents.emit("device_list_changed", 3);
     await waitFor(
       () => adminMsgs.filter((m) => m.type === "device_list_changed").length > beforeDev,
       3000,

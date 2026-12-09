@@ -35,7 +35,7 @@
 import { WebSocketServer, WebSocket } from "ws";
 import { getEventManager } from "../dlna/eventing.js";
 import { deviceEvents } from "../deviceEvents.js";
-import { getQueueManager } from "../dlna/queue.js";
+import { getQueueManager } from "../queueCompat.js";
 import {
   getCachedDevices,
   getDeviceStatus,

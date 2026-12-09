@@ -8,7 +8,7 @@ import { db } from "../../db/index.js";
 import { users, userFavoriteSongs, playerWebhookTokens } from "../../db/schema.js";
 import { eq, and } from "drizzle-orm";
 import { parsePeerId, getPeerManager } from "../peer.js";
-import { getQueueManager } from "../dlna/queue.js";
+import { getQueueManager } from "../queueCompat.js";
 import { getQueueController } from "../player/index.js";
 import type { PlayMode } from "../player/types.js";
 import { getGroupManager } from "../group/index.js";

@@ -36,7 +36,7 @@ vi.mock("../../src/services/peer.js", async (importOriginal) => {
   };
 });
 
-vi.mock("../../src/services/dlna/queue.js", async (importOriginal) => {
+vi.mock("../../src/services/queueCompat.js", async (importOriginal) => {
   const orig = await importOriginal<any>();
   h.qm.setPlayMode = vi.fn();
   h.qm.playFrom = vi.fn(async (id: string) => { h.callLog.push("play:" + id); });

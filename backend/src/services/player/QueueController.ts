@@ -2,7 +2,7 @@
 //   - on_player_update → _handle_playback_progress_report → play_index
 //   - mark_ended(保留 items)
 //
-// 接管原 dlna/queue.ts 的决策职责。原 dlna/queue.ts 降级为纯数据层。
+// 接管原 QueueManager 的决策职责；兼容层见 services/queueCompat.ts（纯数据层）。
 import { EventEmitter } from "events";
 import { eq } from "drizzle-orm";
 import { db } from "../../db/index.js";
@@ -22,7 +22,7 @@ import { createGroupProtocolPlayer, getGroupStatus, hasOnlineMember, noteGroupSo
 import { checkPlayTarget } from "../playTarget.js";
 import { getGroupManager } from "../group/index.js";
 import { isMaBackend } from "../ma/config.js";
-import { suffixToMime } from "../dlna/queue.js";
+import { suffixToMime } from "../queueCompat.js";
 import type { TrackDecision } from "./PlaybackTracker.js";
 import { createLogger } from "../../utils/logger.js";
 import { markSeekIssued, withinSeekSettle, logSeekSettleSuppressed, clearSeekSettle } from "./seekSettle.js";

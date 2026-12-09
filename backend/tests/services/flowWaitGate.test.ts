@@ -45,7 +45,7 @@ vi.mock("../../src/services/dlna/control.js", () => ({
   refreshDevices: async () => {},
   setDeviceVolume: async () => {},
 }));
-vi.mock("../../src/services/dlna/queue.js", () => ({
+vi.mock("../../src/services/queueCompat.js", () => ({
   getQueueManager: () => ({
     playFrom: async (_id: string, items: any[], start: number) => {
       st.played.push({ id: _id, start, n: items.length });

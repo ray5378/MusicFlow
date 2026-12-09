@@ -29,7 +29,7 @@ const H = vi.hoisted(() => ({
 }));
 
 // 投屏/群组队列由 QueueController 持有;这里只记录"被问了哪个裸 id"。
-vi.mock("../../src/services/dlna/queue.js", () => ({
+vi.mock("../../src/services/queueCompat.js", () => ({
   getQueueManager: () => ({
     snapshot: (id: string) => {
       H.asked.push(id);

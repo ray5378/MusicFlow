@@ -12,7 +12,7 @@
 //                       The isolation is a server-side ledger only: every
 //                       client still sees just its own local peer.
 //   - dlna:<deviceId> → a DLNA renderer. Audio runs on the device; the backend
-//                       owns the queue + auto-advance (see dlna/queue.ts).
+//                       owns the queue + auto-advance (see services/queueCompat.ts).
 //   - group:<groupId> → a player group (SyncGroup) that aggregates DLNA devices.
 //                       It holds its own queue and fans playback out to members.
 //
@@ -44,7 +44,7 @@ import {
   buildLocalPeerId, clientIdOfLocalPeer, userIdOfLocalPeer, instanceKeyOfLocalPeer,
 } from "../utils/peerId.js";
 import { eq } from "drizzle-orm";
-import { getQueueManager, type QueueItem, type PlayMode, type QueueSnapshot } from "./dlna/queue.js";
+import { getQueueManager, type QueueItem, type PlayMode, type QueueSnapshot } from "./queueCompat.js";
 import { getCachedDevices } from "./dlna/control.js";
 import { getEventManager } from "./dlna/eventing.js";
 import { deviceEvents } from "./deviceEvents.js";

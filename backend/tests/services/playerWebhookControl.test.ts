@@ -47,7 +47,7 @@ vi.mock("../../src/services/peer.js", () => ({
   }),
 }));
 
-vi.mock("../../src/services/dlna/queue.js", () => ({
+vi.mock("../../src/services/queueCompat.js", () => ({
   getQueueManager: () => ({
     setPlayMode: (id: string, mode: string) => M.qmCalls.push(["setPlayMode", id, mode]),
     next: async (id: string, baseUrl: string) => {

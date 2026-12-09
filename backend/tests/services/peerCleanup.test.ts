@@ -74,7 +74,7 @@ vi.mock("../../src/services/player/preProbeScheduler.js", () => ({
   }),
 }));
 
-vi.mock("../../src/services/dlna/queue.js", () => ({
+vi.mock("../../src/services/queueCompat.js", () => ({
   getQueueManager: () => ({
     clear: (id: string) => { H.queueClears.push(id); },
     snapshot: () => undefined,
