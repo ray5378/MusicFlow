@@ -33,6 +33,7 @@ import {
   selectAirPlayBridgeProtocol,
 } from "../airplay/control.js";
 import { PlaybackState } from "../player/types.js";
+import { isMaBackend } from "../ma/config.js";
 import { createLogger } from "../../utils/logger.js";
 
 const log = createLogger("ANNOUNCE");
@@ -95,6 +96,12 @@ export async function announceOnPeer(opts: AnnounceOptions): Promise<{ targets: 
         }
         return await announceAirPlay(opts);
       }
+      // MA-only（2026-12-09 播报迁 MA）：原生 sendspin server 未启动，announceSendspin
+      // 必抛「sendspin 服务未运行」；sendspin 设备在 MA 侧是普通 player，走同一套
+      // MA 编排（resolvePlayerId("sendspin", …)）。native 回退分支保留给非 MA 模式。
+      if (isMaBackend()) {
+        return await announceViaMa(peerId, [{ kind: "sendspin", deviceId: peerId.slice(9) }], opts);
+      }
       return await announceSendspin(opts);
     } finally {
       running.delete(peerId);
@@ -135,6 +142,12 @@ export async function announceOnPeer(opts: AnnounceOptions): Promise<{ targets: 
   const wasActive = snap.isActive && snap.currentIndex >= 0;
 
   try {
+    // MA-only（2026-12-09 播报迁 MA）：SOAP 控制面早返回（MA-only 下 avTransportUrl 空，
+    // playUriOnDevice 必无响应），改用 MA 原语做同一套编排；native 回退分支保留给非 MA。
+    if (isMaBackend()) {
+      return await announceViaMa(peerId, targets.map(d => ({ kind: "dlna" as const, deviceId: d })), opts);
+    }
+
     // 1) 保存现场。逐台设备独立保存 —— 组里各成员音量可以不一样。
     const saved: SavedState[] = [];
     await Promise.all(targets.map(async (deviceId) => {
@@ -395,6 +408,146 @@ async function announceSendspin(opts: AnnounceOptions): Promise<{ targets: numbe
       }
     }
     return { targets: result.targets };
+  } finally {
+    running.delete(peerId);
+  }
+}
+
+
+// ==================== MA 播报（2026-12-09 播报迁 MA）====================
+//
+// MA-only 下原生控制面不可用（DLNA SOAP 早返回 / native sendspin server 未启动），
+// 改用 MA 原语做与 native 完全同构的编排：保存现场 → 冻结队列 → duck 音量 → 播 →
+// 等播完 → 还原音量 → qc.playFrom + seek 恢复原曲。MF 保持队列权威：
+//   - 现场：readMaPlayerStatus（P2 playerStatus provider）+ readMaPlayerVolume（P4-c ④）
+//   - duck/还原：players/cmd/volume_set（playerVolume.setMaPlayerVolume）
+//   - 发声：player_queues/play_media + `builtin://track/<url>`（ma/player.ts 起播同款
+//     包装 —— 裸 URL 会被 MA 当 sound_effect 几毫秒结束，见 ma/player.ts:141-144）
+//   - 等完：轮询 readMaPlayerStatus，先见到 PLAYING 再等非 PLAYING（对齐
+//     waitUntilStopped 的 1.5s 起播宽限，避免把「还没起播」误判成「已播完」）
+// 刻意不用 MA 的 players/cmd/play_announcement：其 builtin 兜底会自行恢复 MA 队列，
+// 与本函数末尾 qc.playFrom 的恢复互相踩踏（双恢复竞态）。
+interface MaAnnounceTarget {
+  kind: "dlna" | "sendspin";
+  deviceId: string;
+}
+
+async function announceViaMa(
+  peerId: string,
+  targets: MaAnnounceTarget[],
+  opts: AnnounceOptions,
+): Promise<{ targets: number }> {
+  const { readMaPlayerStatus } = await import("../ma/playerStatus.js");
+  const { readMaPlayerVolume, setMaPlayerVolume } = await import("../ma/playerVolume.js");
+  const { resolvePlayerId } = await import("../ma/player.js");
+  const { getMaClient } = await import("../ma/runtime.js");
+
+  const qc = getQueueController();
+  const snap = qc.snapshot(peerId);
+  const wasActive = snap.isActive && snap.currentIndex >= 0;
+
+  // 1) 保存现场。状态/音量都取 MA 真值（P2/P4-c 同源 provider）；解析失败按静默 idle 处理。
+  const saved: (MaAnnounceTarget & { volume: number; wasPlaying: boolean; position: number })[] = [];
+  await Promise.all(targets.map(async (t) => {
+    try {
+      const st = await readMaPlayerStatus({
+        playerId: `${t.kind}:${t.deviceId}`,
+        resolveTarget: () => resolvePlayerId(t.kind, t.deviceId),
+      });
+      const vol = await readMaPlayerVolume(t.kind, t.deviceId);
+      saved.push({
+        ...t,
+        volume: vol?.volume ?? 0,
+        wasPlaying: st.playbackState === PlaybackState.PLAYING,
+        position: st.position,
+      });
+    } catch (e: any) {
+      log.warn(`[announce] ${t.kind}:${t.deviceId} 读现场失败,按静默 idle 处理:${e?.message || e}`);
+      saved.push({ ...t, volume: 0, wasPlaying: false, position: 0 });
+    }
+  }));
+
+  // 1.5) 预解析 MA player id：一台都解析不出来 = 无可发声目标，直接报错（对齐 native 语义）。
+  const resolved: { target: MaAnnounceTarget; playerId: string }[] = [];
+  for (const s of saved) {
+    try {
+      resolved.push({ target: s, playerId: await resolvePlayerId(s.kind, s.deviceId) });
+    } catch (e: any) {
+      log.warn(`[announce] ${s.kind}:${s.deviceId} MA 中找不到设备,跳过:${e?.message || e}`);
+    }
+  }
+  if (resolved.length === 0) throw new Error("播报下发失败:目标设备均无响应");
+
+  try {
+    // 2) 冻结队列自动推进（MA 播报会替换 MA 队列内容,MF 侧照旧冻结防误判切歌）。
+    if (wasActive) qc.deactivate(peerId);
+
+    // 3) 调播报音量。setMaPlayerVolume 内部带回读镜像；失败记日志继续（对齐 native 口径）。
+    if (typeof opts.volume === "number") {
+      const v = Math.max(0, Math.min(100, Math.round(opts.volume)));
+      for (const s of saved) {
+        const ok = await setMaPlayerVolume(s.kind, s.deviceId, v);
+        if (!ok) log.warn(`[announce] ${s.kind}:${s.deviceId} 播报音量 ${v} 未确认`);
+      }
+    }
+
+    // 4) 发声：play_media + builtin://track/<url>（替换 MA 队列，播完队列空转 IDLE，
+    //    不会有 MA 自动推进捣乱 —— 与 native playUriOnDevice 替换设备 AVT 同构）。
+    const played = await Promise.allSettled(resolved.map(async (r) => {
+      const client = getMaClient();
+      if (!client) throw new Error("MA 未连接");
+      await client.command("player_queues/play_media", {
+        queue_id: r.playerId,
+        media: `builtin://track/${opts.url}`,
+      });
+    }));
+    if (played.every(r => r.status === "rejected")) {
+      throw new Error("播报下发失败:目标设备均无响应");
+    }
+
+    // 5) 等播完。先给 1.5s 起播宽限；轮询「先见到 PLAYING、再见非 PLAYING」；
+    //    15s 内从未 PLAYING 且全部 IDLE 视为起播失败,直接进入还原(别吊满预算)。
+    const deadline = Date.now() + (opts.timeoutMs ?? 300000);
+    await new Promise(r => setTimeout(r, 1500));
+    let sawPlaying = false;
+    while (Date.now() < deadline) {
+      const states = await Promise.allSettled(resolved.map(r =>
+        readMaPlayerStatus({
+          playerId: `${r.target.kind}:${r.target.deviceId}`,
+          resolveTarget: () => resolvePlayerId(r.target.kind, r.target.deviceId),
+        }),
+      ));
+      const vals = states.map(x => x.status === "fulfilled" ? x.value.playbackState : null);
+      const playing = vals.some(s => s === PlaybackState.PLAYING);
+      if (playing) sawPlaying = true;
+      if (sawPlaying && !playing) break;
+      if (!sawPlaying && vals.every(s => s === PlaybackState.IDLE)) break;
+      await new Promise(r => setTimeout(r, 500));
+    }
+
+    // 6) 还原音量。放在恢复播放之前,免得原曲先以播报音量炸出来一下（对齐 native 顺序）。
+    if (typeof opts.volume === "number") {
+      for (const s of saved) {
+        const ok = await setMaPlayerVolume(s.kind, s.deviceId, s.volume);
+        if (!ok) log.warn(`[announce] ${s.kind}:${s.deviceId} 还原音量失败`);
+      }
+    }
+
+    // 7) 恢复原曲（与 native 路径同款：playFrom 重建 + seek 回原进度）。
+    //    播报前本来就没在播的,保持安静即可 —— 播报不该顺手开始放歌。
+    const anyWasPlaying = saved.some(s => s.wasPlaying);
+    if (wasActive && anyWasPlaying) {
+      const resumeAt = Math.max(...saved.map(s => s.position), 0);
+      const baseUrl = getEffectiveBaseUrl();
+      const studyOwner = qc.getOwnerUserId(peerId);
+      await qc.playFrom(peerId, snap.items, snap.currentIndex, baseUrl);
+      qc.setOwnerUserId(peerId, studyOwner);
+      if (resumeAt > 2) {
+        await new Promise(r => setTimeout(r, 1200));
+        await qc.transport(peerId, "seek", resumeAt).catch(() => {});
+      }
+    }
+    return { targets: resolved.length };
   } finally {
     running.delete(peerId);
   }

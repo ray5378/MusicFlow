@@ -43,8 +43,10 @@ const f = vi.hoisted(() => ({
   getSendspinServer: vi.fn(),
   announceProbeCore: vi.fn(),
   announceCore: vi.fn(),
+  isMaBackend: vi.fn(() => false),
 }));
 
+vi.mock("../../src/services/ma/config.js", () => ({ isMaBackend: f.isMaBackend }));
 vi.mock("../../src/services/dlna/control.js", () => ({
   getDevice: f.getDevice,
   getDeviceStatus: f.getDeviceStatus,

@@ -73,6 +73,29 @@ export function peekMaPlayerVolume(
   return hit.snap;
 }
 
+/** MA 音量写（players/cmd/volume_set，0..100 int；MA controllers/players/volume.py:55-57）。
+ *  成功后回读一次刷镜像；失败返回 false，调用方决定如何降级（播报 duck 失败仅记日志继续）。 */
+export async function setMaPlayerVolume(
+  kind: "airplay" | "dlna" | "sendspin",
+  deviceId: string,
+  volume: number,
+): Promise<boolean> {
+  try {
+    const client = getMaClient();
+    if (!client) return false;
+    const { resolvePlayerId } = await import("./player.js");
+    const target = await resolvePlayerId(kind, deviceId);
+    await client.command("players/cmd/volume_set", {
+      player_id: target,
+      volume_level: Math.max(0, Math.min(100, Math.round(volume))),
+    });
+    await readMaPlayerVolume(kind, deviceId);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /** MA 静音写（players/cmd/volume_mute）。成功后回读一次刷镜像（顺带取最新 volume，
  *  广播回显要用）；失败返回 false，调用方决定如何报错。 */
 export async function setMaPlayerMute(
