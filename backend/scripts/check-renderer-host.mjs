@@ -128,8 +128,19 @@ for (const biz of RENDERER_BIZ) {
   if (!existsSync(supervisor) || !readFileSync(supervisor, "utf8").includes("RendererHostSupervisor")) {
     violations.push(`backend/src/services/${biz}/supervisor.ts — 未使用通用宿主 RendererHostSupervisor`);
   }
-  if (!existsSync(mode) || !readFileSync(mode, "utf8").includes("isRendererForkMode")) {
-    violations.push(`backend/src/services/${biz}/mode.ts — 未使用通用模式判定 isRendererForkMode`);
+  // P4-a（2026-12-09）：模式判定可能已平移到中立层（services/protocol/mode.ts），
+  // 原 services/<biz>/mode.ts 只剩 `export { isForkMode } from "../protocol/mode.js"`。
+  // 因此不能只查本文件字面量，要沿 import 闭包找 —— 但仍要求最终落到
+  // rendererHost 的 isRendererForkMode（语义未放宽：判定规则必须复用通用实现）。
+  const modeUsesForkMode = (() => {
+    if (!existsSync(mode)) return false;
+    for (const f of importClosure(mode)) {
+      if (readFileSync(f, "utf8").includes("isRendererForkMode")) return true;
+    }
+    return false;
+  })();
+  if (!modeUsesForkMode) {
+    violations.push(`backend/src/services/${biz}/mode.ts — 未使用通用模式判定 isRendererForkMode（含 import 闭包）`);
   }
 }
 
