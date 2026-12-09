@@ -26,8 +26,6 @@ const f = vi.hoisted(() => ({
   castToAirPlayDevice: vi.fn(),
   isBridgeOwned: vi.fn(() => false),
   selectAirPlayBridgeProtocol: vi.fn(() => "raop"),
-  bridgeAnnounceDevice: vi.fn(),
-  bridgeAnnounceStopDevice: vi.fn(),
   decodeToF32: vi.fn(),
   f32ToS16: vi.fn(),
   isForkMode: vi.fn(() => false),
@@ -72,8 +70,6 @@ vi.mock("../../src/services/airplay/control.js", () => ({
   castToAirPlayDevice: f.castToAirPlayDevice,
   isBridgeOwned: f.isBridgeOwned,
   selectAirPlayBridgeProtocol: f.selectAirPlayBridgeProtocol,
-  bridgeAnnounceDevice: f.bridgeAnnounceDevice,
-  bridgeAnnounceStopDevice: f.bridgeAnnounceStopDevice,
 }));
 vi.mock("../../src/services/sendspin/encoding.js", () => ({
   decodeToF32: f.decodeToF32,

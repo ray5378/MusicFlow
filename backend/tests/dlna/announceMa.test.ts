@@ -31,8 +31,6 @@ const f = vi.hoisted(() => ({
   castToAirPlayDevice: vi.fn(),
   isBridgeOwned: vi.fn(),
   selectAirPlayBridgeProtocol: vi.fn(),
-  bridgeAnnounceDevice: vi.fn(),
-  bridgeAnnounceStopDevice: vi.fn(),
   // sendspin(native 回退依赖,MA 分支不该触到)
   decodeToF32: vi.fn(),
   f32ToS16: vi.fn(),
@@ -81,8 +79,6 @@ vi.mock("../../src/services/airplay/control.js", () => ({
   castToAirPlayDevice: f.castToAirPlayDevice,
   isBridgeOwned: f.isBridgeOwned,
   selectAirPlayBridgeProtocol: f.selectAirPlayBridgeProtocol,
-  bridgeAnnounceDevice: f.bridgeAnnounceDevice,
-  bridgeAnnounceStopDevice: f.bridgeAnnounceStopDevice,
 }));
 vi.mock("../../src/services/sendspin/encoding.js", () => ({
   decodeToF32: f.decodeToF32,
