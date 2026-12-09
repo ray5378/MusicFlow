@@ -82,6 +82,7 @@ vi.mock("../../src/services/dlna/queue.js", () => ({
 }));
 
 import { PeerManager } from "../../src/services/peer.js";
+import { deviceEvents } from "../../src/services/deviceEvents.js";
 import { sqlite } from "../../src/db/index.js";
 
 const HOUR = 60 * 60 * 1000;
@@ -235,10 +236,14 @@ describe("startCleanup:周期扫描与发现桥", () => {
     const pm = new PeerManager();
     const dlna = vi.spyOn(pm, "reconcileDlnaPeers");
     pm.startCleanup();
-    const cb = H.eventHandlers.get("device_list_changed");
+    // P2：广播通道已从 dlna/eventing.ts 的 EventManager 抽到中立模块
+    // services/deviceEvents.ts，PeerManager 在该 emitter 上订阅（EventManager 方法只转发）。
+    const handlers = deviceEvents.listeners("device_list_changed");
+    const cb = handlers[handlers.length - 1] as () => void;
     expect(cb).toBeTruthy();
-    cb!({});
+    cb();
     expect(dlna).toHaveBeenCalledTimes(1);
+    deviceEvents.off("device_list_changed", cb);
   });
 
   it("AirPlay alive → 重算;byebye → 立即把该 peer 标离线", () => {

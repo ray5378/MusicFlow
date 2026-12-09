@@ -23,6 +23,8 @@ import { DlnaDevice } from "./discovery.js";
 import { notifyTrackChanged } from "./control.js";
 import { PlaybackState, type PlayerState } from "../player/types.js";
 import { createLogger } from "../../utils/logger.js";
+// P2：device_list_changed 广播通道已抽到 services/deviceEvents.ts，此处仅转发。
+import { emitDeviceListChanged as emitDeviceListChangedShared } from "../deviceEvents.js";
 
 const log = createLogger("GENA");
 
@@ -80,9 +82,11 @@ class EventManager extends EventEmitter {
     this.setMaxListeners(50);
   }
 
-  /** Emit a device_list_changed event (called by control.ts refreshDevices). */
+  /** Emit a device_list_changed event (called by control.ts refreshDevices).
+   *  P2：实际广播走 services/deviceEvents.ts（peer.ts / ws 在那里订阅），
+   *  本方法保留为转发入口，routes/api/* 的旧调用点零改动。 */
   emitDeviceListChanged(deviceCount: number): void {
-    this.emit("device_list_changed", deviceCount);
+    emitDeviceListChangedShared(deviceCount);
   }
 
   // Lazily start the HTTP server that receives NOTIFY messages. Bound to the

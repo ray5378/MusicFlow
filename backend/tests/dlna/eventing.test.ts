@@ -27,6 +27,7 @@ vi.mock("../../src/services/player/index.js", () => ({
 }));
 
 import { getEventManager, type DeviceEventState } from "../../src/services/dlna/eventing.js";
+import { deviceEvents } from "../../src/services/deviceEvents.js";
 
 const realFetch = globalThis.fetch;
 
@@ -327,7 +328,9 @@ describe("后端主动下发的即时推送", () => {
 
   it("device_list_changed 事件带设备数", () => {
     let n = -1;
-    em.once("device_list_changed", (c: number) => { n = c; });
+    // P2：订阅点已移到 services/deviceEvents.ts；em.emitDeviceListChanged 保留为转发入口，
+    // 所以「方法被调用 → 中立 emitter 收到设备数」这条链路仍被钉住。
+    deviceEvents.once("device_list_changed", (c: number) => { n = c; });
     em.emitDeviceListChanged(4);
     expect(n).toBe(4);
   });

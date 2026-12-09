@@ -38,6 +38,25 @@ export { isPrivateLanHostname, recordBaseUrl, getEffectiveBaseUrl };
 // P1 纯搬迁：设备台账已移到 services/deviceRegistry，此处别名持有同一数组引用。
 import { cachedDevices, getCachedDevices } from "../deviceRegistry/index.js";
 export { getCachedDevices };
+// P2 纯搬迁：件记录读写已移到 deviceRegistry/dlnaRecords.ts，此处 import + re-export
+// 保持旧 import 路径（routes/api/*、index.ts、plugin/renderers/dlna.ts）与 vi.mock 目标可用。
+import {
+  setDeviceAlias,
+  setDeviceDisabled,
+  isDeviceDisabled,
+  deleteDeviceRecord,
+  loadPersistedDevices,
+  deviceDisplayName,
+  setDeviceRuntimeCleanup,
+} from "../deviceRegistry/dlnaRecords.js";
+export {
+  setDeviceAlias,
+  setDeviceDisabled,
+  isDeviceDisabled,
+  deleteDeviceRecord,
+  loadPersistedDevices,
+  deviceDisplayName,
+};
 import {
   type SeekGuard,
   SEEK_GUARD_MS,
@@ -72,7 +91,6 @@ export function isRoutableHostname(hostname: string): boolean {
   if (!h.includes(".")) return false;
   return true;
 }
-
 
 const AV_TRANSPORT = "urn:schemas-upnp-org:service:AVTransport:1";
 const RENDERING_CONTROL = "urn:schemas-upnp-org:service:RenderingControl:1";
@@ -206,6 +224,9 @@ interface DeviceRuntime {
   castContentOffsetSec?: number;
 }
 const runtimes = new Map<string, DeviceRuntime>();
+// P2：deleteDeviceRecord 已搬到 deviceRegistry/dlnaRecords.ts，runtime 归本文件所有，
+// 用注入回调保持「删记录 → 清 runtime」的原行为（A3 删除本文件时随之消失）。
+setDeviceRuntimeCleanup((deviceId) => { runtimes.delete(deviceId); });
 
 /**
  * 出流侧应采用的倍速（2026-11-14）。
@@ -393,113 +414,6 @@ function upsertDeviceRow(d: DlnaDevice): void {
 function markDeviceOfflineInDb(deviceId: string): void {
   sqlite.prepare("UPDATE dlna_devices SET available = 0, updated_at = ? WHERE id = ?").run(isoNow(), deviceId);
 }
-
-// 设置用户自定义显示名(alias)。空串 = 恢复使用原始名。同步 DB + 内存缓存,
-// 并通过 device_list_changed 广播触发 peer reconcile(播放控件/HA 卡片显示名更新)。
-// 返回更新后的设备(找不到返回 undefined)。
-// 从 DB 读回一条设备并构造成 DlnaDevice(供仅存于 DB、尚未进缓存的写操作返回最新状态)。
-// 与 loadPersistedDevices 同构图,保证缓存缺失场景下"写后读回"的对象与发现流程加载的一致。
-function readDlnaDeviceRow(id: string): DlnaDevice | undefined {
-  const row = sqlite.prepare(
-    "SELECT id, name, alias, manufacturer, model, last_seen, disabled FROM dlna_devices WHERE id = ?"
-  ).get(id) as any;
-  if (!row) return undefined;
-  return {
-    id: row.id,
-    name: row.name || "未知设备",
-    alias: row.alias || undefined,
-    location: "",
-    manufacturer: row.manufacturer || undefined,
-    model: row.model || undefined,
-    lastSeen: row.last_seen ? Date.parse(row.last_seen) || 0 : 0,
-    available: false,
-    disabled: !!row.disabled,
-  };
-}
-
-export function setDeviceAlias(deviceId: string, alias: string): DlnaDevice | undefined {
-  if (!cachedDevices.some(d => d.id === deviceId) &&
-      !sqlite.prepare("SELECT 1 FROM dlna_devices WHERE id = ?").get(deviceId)) return undefined;
-  sqlite.prepare("UPDATE dlna_devices SET alias = ?, updated_at = ? WHERE id = ?")
-    .run(alias, isoNow(), deviceId);
-  const dev = cachedDevices.find(d => d.id === deviceId);
-  if (dev) dev.alias = alias || undefined;  // 缓存命中:就地更新显示名
-  getEventManager().emitDeviceListChanged(cachedDevices.length);
-  // 缓存命中直接返回;仅存于 DB(尚未被 loadPersistedDevices 加载进缓存)的设备写库已成功,
-  // 但缓存里没有 → 从 DB 读回最新状态返回,否则调用方拿到 undefined 会按"找不到设备"返回 404
-  // (改个名却 404 是反直觉的;DB-only 常见于离线/禁用后仅留记录的设备)。
-  return dev ?? readDlnaDeviceRow(deviceId);
-}
-
-// 禁用/启用 DLNA 设备:写 DB + 内存缓存,并通过 device_list_changed 广播触发
-// peer reconcile(禁用 → 移除 peer,启用 → 重新注册)。返回更新后的设备(找不到返回 undefined)。
-// 注意:禁用只负责状态与广播;停止播放/清队列/移除群组成员由路由层(setDisabled 端点)处理。
-export function setDeviceDisabled(deviceId: string, disabled: boolean): DlnaDevice | undefined {
-  if (!cachedDevices.some(d => d.id === deviceId) &&
-      !sqlite.prepare("SELECT 1 FROM dlna_devices WHERE id = ?").get(deviceId)) return undefined;
-  const now = isoNow();
-  // UPSERT:DB 已有行只改 disabled/updated_at(不动 name/alias 等);无行则补一行
-  // (边界:设备仅在内存缓存、尚未被发现流程持久化时,禁用动作也必须落库)。
-  sqlite.prepare(`
-    INSERT INTO dlna_devices (id, name, alias, manufacturer, model, first_seen, last_seen, available, disabled, updated_at)
-    VALUES (?, '', '', '', '', ?, ?, 0, ?, ?)
-    ON CONFLICT(id) DO UPDATE SET disabled = excluded.disabled, updated_at = excluded.updated_at
-  `).run(deviceId, now, now, disabled ? 1 : 0, now);
-  const dev = cachedDevices.find(d => d.id === deviceId);
-  if (dev) dev.disabled = disabled;
-  getEventManager().emitDeviceListChanged(cachedDevices.length);
-  // 同 setDeviceAlias:DB-only 设备写库成功后从 DB 读回返回,避免返回 undefined 被调用方误判 404。
-  return dev ?? readDlnaDeviceRow(deviceId);
-}
-
-// 设备是否被禁用(内存缓存优先,DB 兜底——用于 cast/控制链路的防绕过校验)。
-export function isDeviceDisabled(deviceId: string): boolean {
-  const dev = cachedDevices.find(d => d.id === deviceId);
-  if (dev) return !!dev.disabled;
-  const row = sqlite.prepare("SELECT disabled FROM dlna_devices WHERE id = ?").get(deviceId) as any;
-  return !!row?.disabled;
-}
-
-// 彻底删除设备:DB 行 + 内存缓存 + runtimes。队列/peer/群组成员由路由层处理。
-// 返回设备之前是否存在。
-export function deleteDeviceRecord(deviceId: string): boolean {
-  const existed = cachedDevices.some(d => d.id === deviceId) ||
-    !!sqlite.prepare("SELECT 1 FROM dlna_devices WHERE id = ?").get(deviceId);
-  const idx = cachedDevices.findIndex(d => d.id === deviceId);
-  if (idx >= 0) cachedDevices.splice(idx, 1);
-  runtimes.delete(deviceId);
-  sqlite.prepare("DELETE FROM dlna_devices WHERE id = ?").run(deviceId);
-  return existed;
-}
-
-// 启动时从 DB 恢复持久化设备(离线设备也在列表中,用户可手动管理)。
-// 注意:恢复的设备没有 description 缓存(无 location/control URL),无法立即播放,
-// 因此一律按离线处理;等首次 M-SEARCH 扫描或 SSDP alive 到达后再置为在线。
-export function loadPersistedDevices(): void {
-  const rows = sqlite.prepare(
-    "SELECT id, name, alias, manufacturer, model, last_seen, disabled FROM dlna_devices"
-  ).all() as any[];
-  for (const r of rows) {
-    if (cachedDevices.some(d => d.id === r.id)) continue;
-    cachedDevices.push({
-      id: r.id,
-      name: r.name || "未知设备",
-      alias: r.alias || undefined,
-      location: "",
-      manufacturer: r.manufacturer || undefined,
-      model: r.model || undefined,
-      lastSeen: r.last_seen ? Date.parse(r.last_seen) || 0 : 0,
-      available: false,
-      disabled: !!r.disabled,
-    });
-  }
-}
-
-// 设备显示名:alias || name(播放控件 / HA 卡片 / 群组页统一用它)。
-export function deviceDisplayName(d: DlnaDevice): string {
-  return (d.alias || d.name || d.id).trim();
-}
-
 
 /** MA 模式下的设备来源：用 MA `players/all` 的结果驱动同一份 DLNA 设备缓存 + 表。
  *

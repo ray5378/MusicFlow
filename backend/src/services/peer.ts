@@ -47,6 +47,7 @@ import { eq } from "drizzle-orm";
 import { getQueueManager, type QueueItem, type PlayMode, type QueueSnapshot } from "./dlna/queue.js";
 import { getCachedDevices } from "./dlna/control.js";
 import { getEventManager } from "./dlna/eventing.js";
+import { deviceEvents } from "./deviceEvents.js";
 import { getGroupManager } from "./group/index.js";
 import { createLogger } from "../utils/logger.js";
 import { getAirPlayDevices, onAirPlayEvent } from "./airplay/discovery.js";
@@ -216,7 +217,8 @@ export class PeerManager extends EventEmitter {
     // changes (refreshDevices / SSDP sweep), re-sync the dlna peer set so the
     // switcher popup and cleanup timer see fresh availability without waiting
     // for the next 60s tick.
-    getEventManager().on("device_list_changed", () => this.reconcileDlnaPeers());
+    // P2：device_list_changed 改订中立 emitter（services/deviceEvents.ts）。
+    deviceEvents.on("device_list_changed", () => this.reconcileDlnaPeers());
     // Bridge AirPlay discovery → peer availability in real time (mDNS
     // alive/byebye events map directly to peer registered/available/unavailable).
     onAirPlayEvent((e) => {

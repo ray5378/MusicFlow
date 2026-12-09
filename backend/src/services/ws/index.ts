@@ -34,6 +34,7 @@
 // http.Server from @hono/node-server (see initWebSocketServer).
 import { WebSocketServer, WebSocket } from "ws";
 import { getEventManager } from "../dlna/eventing.js";
+import { deviceEvents } from "../deviceEvents.js";
 import { getQueueManager } from "../dlna/queue.js";
 import {
   getCachedDevices,
@@ -305,7 +306,7 @@ function subscribeAndForward(ws: WebSocket): () => void {
   em.on("state_changed", onState);
   em.on("media_changed", onMedia);
   em.on("player_refresh", onPlayerRefresh);
-  em.on("device_list_changed", onDeviceList);
+  deviceEvents.on("device_list_changed", onDeviceList);
   qm.on("queue_changed", onQueue);
   qm.on("media_changed", onMedia);
   pm.on("peer_registered", onPeerRegistered);
@@ -321,7 +322,7 @@ function subscribeAndForward(ws: WebSocket): () => void {
   unsubs.push(() => em.off("state_changed", onState));
   unsubs.push(() => em.off("media_changed", onMedia));
   unsubs.push(() => em.off("player_refresh", onPlayerRefresh));
-  unsubs.push(() => em.off("device_list_changed", onDeviceList));
+  unsubs.push(() => deviceEvents.off("device_list_changed", onDeviceList));
   unsubs.push(() => qm.off("queue_changed", onQueue));
   unsubs.push(() => qm.off("media_changed", onMedia));
   unsubs.push(() => pm.off("peer_registered", onPeerRegistered));
