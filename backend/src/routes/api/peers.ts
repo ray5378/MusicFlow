@@ -71,6 +71,9 @@ import {
   tryArmSendspinBorrow,
   userIdOfLocalPeer,
 } from "./shared.js";
+import { PERM, permMiddleware } from "./shared.js";
+import { setDeviceDisabled, deleteDeviceRecord } from "../../services/deviceRegistry/dlnaRecords.js";
+import { setAirPlayDisabled, deleteAirPlayDeviceRecord } from "../../services/airplay/control.js";
 import { getRendererCapabilities } from "../../services/pluginAccess.js";
 import { attachRendererHealth } from "../../services/player/rendererHealth.js";
 import { resolveRendererDetailed } from "../../services/player/bindings.js";
@@ -1436,6 +1439,34 @@ function devicePeer(c: any): { protocol: string; deviceId: string } | null {
   if (!parsed || parsed.kind === "local" || parsed.kind === "group") return null;
   return { protocol: parsed.kind, deviceId: parsed.id };
 }
+
+// ==================== 设备台账（协议无关，A4 2026-12-10）====================
+// 原 `/v1/{dlna,airplay,sendspin}/devices/:id/disabled|delete` 随 native 端点退役。
+// 「禁用/启用」「删除设备记录」属于**设备台账**职责，与张协议实现无关，统一收敛到这里。
+// 权限与旧端点一致：RENDERER_MANAGE（管理设备）。sendspin 设备台账随 native 销毁，
+// 归 MA 管，故这里只支持 dlna / airplay —— 其余协议返回 400（前端也不再提供该动作）。
+
+app.put("/v1/peers/:peerId/disabled", permMiddleware(PERM.RENDERER_MANAGE), async (c) => {
+  const target = devicePeer(c);
+  if (!target) return c.json(apiError(BusinessErrorCode.INVALID_PARAM, "errors.renderer.invalidPeerId"), 400);
+  const body = (await c.req.json().catch(() => ({}))) as { disabled?: unknown };
+  const disabled = body?.disabled === true;
+  if (target.protocol === "dlna") setDeviceDisabled(target.deviceId, disabled);
+  else if (target.protocol === "airplay") setAirPlayDisabled(target.deviceId, disabled);
+  else return c.json(apiError(BusinessErrorCode.INVALID_PARAM, "errors.renderer.invalidPeerId"), 400);
+  log.info(`[peers][disabled] ${target.protocol}:${target.deviceId} -> ${disabled}`);
+  return c.json({ success: true, disabled });
+});
+
+app.delete("/v1/peers/:peerId", permMiddleware(PERM.RENDERER_MANAGE), (c) => {
+  const target = devicePeer(c);
+  if (!target) return c.json(apiError(BusinessErrorCode.INVALID_PARAM, "errors.renderer.invalidPeerId"), 400);
+  if (target.protocol === "dlna") deleteDeviceRecord(target.deviceId);
+  else if (target.protocol === "airplay") deleteAirPlayDeviceRecord(target.deviceId);
+  else return c.json(apiError(BusinessErrorCode.INVALID_PARAM, "errors.renderer.invalidPeerId"), 400);
+  log.info(`[peers][delete] ${target.protocol}:${target.deviceId}`);
+  return c.json({ success: true });
+});
 
 // ==================== 阶段 5.7:设备级配置(插件自治) ====================
 // 未声明 getDeviceConfigSchema 的插件 → supported:false + 空 schema + 空配置

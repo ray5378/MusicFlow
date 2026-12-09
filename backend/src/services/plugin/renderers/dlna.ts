@@ -200,6 +200,8 @@ export const dlnaRendererPlugin: RendererPlugin = {
   playerPageRows(_moduleId: string, ctx: PlayerPageContext): PlayerPageRow[] {
     // 未配置 MA：不输出任何行（播放器页保持为空）。
     if (!isMaBackend()) return [];
+    // [A4 2026-12-10] 禁用/删除改走统一台账端点 `/v1/peers/:peerId[/disabled]`
+    // （原 `/v1/dlna/devices/:id/disabled|delete` 已随 native 路由退役）。
     return getCachedDevices()
       .filter((d) => ctx.isAdmin || (!d.disabled && canUseRenderer(ctx.userId, false, `dlna:${d.id}`)))
       .map((d) => {
@@ -230,7 +232,7 @@ export const dlnaRendererPlugin: RendererPlugin = {
             icon: "CircleSlash",
             variant: d.disabled ? "default" : "danger",
             confirmKey: d.disabled ? "groups.enableConfirm" : "groups.disableConfirm",
-            request: { method: "PUT", url: `/v1/dlna/devices/${encodeURIComponent(d.id)}/disabled`, body: { disabled: !d.disabled } },
+            request: { method: "PUT", url: `/v1/peers/${peerId}/disabled`, body: { disabled: !d.disabled } },
             successKey: d.disabled ? "groups.enabledNamed" : "groups.disabledNamed",
           });
           if (!d.available) {
@@ -240,7 +242,7 @@ export const dlnaRendererPlugin: RendererPlugin = {
               icon: "Trash2",
               variant: "danger",
               confirmKey: "groups.deleteDeviceConfirm",
-              request: { method: "DELETE", url: `/v1/dlna/devices/${encodeURIComponent(d.id)}` },
+              request: { method: "DELETE", url: `/v1/peers/${peerId}` },
               successKey: "groups.deviceDeleted",
             });
           }

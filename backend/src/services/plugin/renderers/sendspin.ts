@@ -157,41 +157,9 @@ export const sendspinRendererPlugin: RendererPlugin = {
       // 旧页的「添加播放器」属于管理入口(POST /v1/sendspin/dial = adminMiddleware)。
       // 新页默认生效后这个入口随旧页一起下线,等于管理员再也无法手动添加监听中的
       // 播放器 —— 这里按权限下发给管理员,普通账号连按钮都不出现。
-      moduleActions: ctx.isAdmin ? [{
-        key: "add-dial-target",
-        labelKey: "groups.sendspinAdd",
-        icon: "Plus",
-        dialog: {
-          titleKey: "groups.sendspinAdd",
-          fields: [
-            {
-              key: "host",
-              labelKey: "groups.sendspinDialHost",
-              type: "text",
-              required: true,
-              maxlength: 253,
-              placeholderKey: "groups.sendspinDialPh",
-              helpKey: "groups.sendspinDialTip",
-            },
-            {
-              key: "port",
-              labelKey: "groups.sendspinDialPort",
-              type: "number",
-              required: true,
-              min: 1,
-              max: 65535,
-              step: 1,
-              defaultValue: 8928,
-            },
-          ],
-        },
-        request: {
-          method: "POST",
-          url: "/v1/sendspin/dial",
-          body: { host: "{{host}}", port: "{{port}}" },
-        },
-        successKey: "groups.sendspinDialStarted",
-      }] : [],
+      // [A4 2026-12-10] 「添加播放器(手动 DIAL)」入口随 native sendspin server 退役：
+      // POST /v1/sendspin/dial 已删，设备发现与配对归 MA provider。
+      moduleActions: [],
     }];
   },
   async playerPageRows(_moduleId: string, ctx: PlayerPageContext): Promise<PlayerPageRow[]> {

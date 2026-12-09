@@ -167,9 +167,6 @@ const KNOWN: Array<[string, string, number, string]> = [
   ["POST", "/v1/sources", 500, "缺 name 未校验 -> NOT NULL 约束冒泡成 500"],
   ["POST", "/v1/plugins", 500, "缺 name 未校验 -> NOT NULL 约束冒泡成 500"],
   ["POST", "/v1/wish", 500, "缺 song_title 未校验 -> NOT NULL 约束冒泡成 500"],
-  ["POST", "/v1/dlna/devices/no-such/play", 500, "设备未找到应为 404，现被 catch 泛化为 500"],
-  ["POST", "/v1/dlna/devices/no-such/pause", 500, "设备未找到应为 404，现被 catch 泛化为 500"],
-  ["POST", "/v1/dlna/devices/no-such/stop", 500, "设备未找到应为 404，现被 catch 泛化为 500"],
 ];
 
 describe("API 已确知缺陷 - characterization(固化现状,修复后需同步更新期望值)", () => {

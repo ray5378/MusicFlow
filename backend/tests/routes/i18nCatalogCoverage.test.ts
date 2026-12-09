@@ -129,11 +129,4 @@ describe("D9 i18n catalog 完整性", () => {
     }
   });
 
-  it("sendspin 未启用时的报错是已翻译文案,而不是 errors.sendspin.notEnabled", async () => {
-    const r = await call("POST", "/v1/sendspin/pairing/start", { body: { clientId: "c1" } });
-    expect(r.status).toBe(404);
-    expect(r.body).toMatchObject({ success: false, code: "NOT_FOUND" });
-    expect(r.body.error).toBe("Sendspin 未启用或配对功能不可用");
-    expect(r.body.error).not.toContain("errors.");
-  });
 });

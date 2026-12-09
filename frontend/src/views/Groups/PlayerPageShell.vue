@@ -193,29 +193,6 @@
     </div>
 
     <AudioOutputDialog v-model="outputState.visible" :peer-ids="outputState.peerIds" :title="outputState.title" />
-    <PairingDialog v-model="pairingState.visible" :component-props="pairingState.props" @closed="refreshAllRows" />
-    <AirPlayLatencyDialog
-      v-model="latencyState.visible"
-      :device-id="latencyState.deviceId"
-      :device-ids="latencyState.deviceIds"
-      :name="latencyState.name"
-      :latency-ms="latencyState.latencyMs"
-      @saved="refreshAllRows"
-    />
-    <DeviceVolumeDialog
-      v-model="volumeState.visible"
-      :client-id="volumeState.clientId"
-      :name="volumeState.name"
-      @open-esphome="onOpenEsphomeFromVolume"
-      @closed="refreshAllRows"
-    />
-    <EsphomeKeyDialog
-      v-model="esphomeState.visible"
-      :client-id="esphomeState.clientId"
-      :name="esphomeState.name"
-      @changed="refreshAllRows"
-      @closed="refreshAllRows"
-    />
 
     <el-dialog
       v-model="fieldDialog.visible"
@@ -293,13 +270,7 @@ import { ElMessage, ElMessageBox } from "element-plus";
 import api from "@/api";
 import { apiErrorText } from "@/utils/apiError";
 import { usePlayerStore } from "@/stores/player";
-import {
-  AudioOutputDialog,
-  PairingDialog,
-  DeviceVolumeDialog,
-  EsphomeKeyDialog,
-  AirPlayLatencyDialog,
-} from "@/components/playerPageDialogs";
+import { AudioOutputDialog } from "@/components/playerPageDialogs";
 import {
   mergeLayout,
   moveItem,
@@ -340,7 +311,7 @@ interface PlayerPageActionSchema {
   variant?: "default" | "primary" | "danger";
   confirmKey?: string;
   dialog?: { titleKey: string; fields: PlayerPageFieldSchema[] };
-  component?: "audio-output" | "pairing" | "device-volume" | "esphome-key" | "airplay-latency";
+  component?: "audio-output";
   componentProps?: Record<string, unknown>;
   clientAction?: "switch-peer" | "rename-peer" | "copy-text";
   disabled?: boolean;
@@ -435,30 +406,6 @@ const outputState = reactive<{ visible: boolean; peerIds: string[]; title: strin
   peerIds: [],
   title: "",
 });
-const pairingState = reactive<{ visible: boolean; props: Record<string, unknown> }>({
-  visible: false,
-  props: {},
-});
-const latencyState = reactive<{
-  visible: boolean; deviceId: string; deviceIds: string[]; name: string; latencyMs: number;
-}>({
-  visible: false,
-  deviceId: "",
-  deviceIds: [],
-  name: "",
-  latencyMs: 0,
-});
-const volumeState = reactive<{ visible: boolean; clientId: string; name: string }>({
-  visible: false,
-  clientId: "",
-  name: "",
-});
-const esphomeState = reactive<{ visible: boolean; clientId: string; name: string }>({
-  visible: false,
-  clientId: "",
-  name: "",
-});
-
 const fieldDialog = reactive({
   visible: false,
   title: "",
@@ -882,42 +829,6 @@ function openComponentDialog(action: PlayerPageActionSchema, row: PlayerPageRow 
     outputState.visible = true;
     return;
   }
-  if (action.component === "pairing") {
-    pairingState.props = { ...cp };
-    pairingState.visible = true;
-    return;
-  }
-  if (action.component === "airplay-latency") {
-    latencyState.deviceId = typeof cp.deviceId === "string" ? cp.deviceId : "";
-    latencyState.deviceIds = Array.isArray(cp.deviceIds)
-      ? cp.deviceIds.filter((x: unknown): x is string => typeof x === "string" && x.length > 0)
-      : [];
-    latencyState.name = typeof cp.name === "string" ? cp.name : (row?.title ?? "");
-    latencyState.latencyMs = typeof cp.latencyMs === "number" ? cp.latencyMs : 0;
-    latencyState.visible = true;
-    return;
-  }
-  if (action.component === "device-volume") {
-    volumeState.clientId = typeof cp.clientId === "string" ? cp.clientId : "";
-    volumeState.name = typeof cp.name === "string" ? cp.name : (row?.title ?? "");
-    volumeState.visible = true;
-    return;
-  }
-  if (action.component === "esphome-key") {
-    esphomeState.clientId = typeof cp.clientId === "string" ? cp.clientId : "";
-    esphomeState.name = typeof cp.name === "string" ? cp.name : (row?.title ?? "");
-    esphomeState.visible = true;
-  }
-}
-
-function onOpenEsphomeFromVolume(): void {
-  const clientId = volumeState.clientId;
-  const name = volumeState.name;
-  volumeState.visible = false;
-  if (!clientId) return;
-  esphomeState.clientId = clientId;
-  esphomeState.name = name;
-  esphomeState.visible = true;
 }
 
 async function runAction(

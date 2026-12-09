@@ -108,103 +108,52 @@ describe("群组页:AP2 缓冲批量动作（C-14/O-03）", () => {
   });
 });
 
-describe("AirPlay 播放器页:MA 对齐配置回显（C03/C04）", () => {
-  it("路由 / 加密 / 24bit 标签与 hires 开关按设备能力下发", () => {
+describe("AirPlay 播放器页：native 偏好退役后的收窄动作（A4）", () => {
+  it("只留输出配置 / 改名 / 禁用 / 删除，台账动作走统一端点", () => {
     airplayMock.listAirPlayDevices.mockReturnValue([
+      { id: "on", displayName: "书房", host: "10.0.0.8", port: 7000, available: true, alias: "主卧" },
+      { id: "off", displayName: "客厅", host: "10.0.0.9", port: 5000, available: false },
       {
-        id: "ap2h", displayName: "书房", host: "10.0.0.8", port: 7000,
-        ap2Capable: true, ap2Paired: true, supportsRsa: true,
-        streamingMode: "auto", encryption: "auto", hires: true, hiresSupported: true,
-      },
-      {
-        id: "ap1", displayName: "客厅", host: "10.0.0.9", port: 5000,
-        ap2Capable: false, ap2Paired: false, supportsRsa: false,
-        streamingMode: "auto", encryption: "off", hires: false, hiresSupported: false,
-      },
-      {
-        id: "compat", displayName: "Sonos", host: "10.0.0.10", port: 5000,
-        ap2Capable: true, ap2Paired: true, supportsRsa: true,
-        streamingMode: "ap2-compat", encryption: "on", hires: false, hiresSupported: false,
-      },
-      {
-        id: "locked", displayName: "书房 AirPlay", host: "10.0.0.12", port: 5000,
-        ap2Capable: false, ap2Paired: false, supportsRsa: false,
-        streamingMode: "auto", encryption: "auto", hires: false, hiresSupported: false,
-        passwordRequired: true, passwordConfigured: false,
-      },
-    ]);
-    const rows = validatePlayerPageRows("airplay", airplayRendererPlugin.playerPageRows!("airplay", ctx));
-    const byId = (id: string) => rows.find((r) => r.key === `airplay:${id}`)!;
-
-    const ap2h = byId("ap2h");
-    expect(ap2h.tags.some((t) => t.textKey === "groups.airplayRouteAp2")).toBe(true);
-    expect(ap2h.tags.some((t) => t.textKey === "groups.airplayEncAuto")).toBe(true);
-    expect(ap2h.tags.find((t) => t.textKey === "groups.airplayHiresOn")?.type).toBe("success");
-    const hiresAct = ap2h.actions.find((a) => a.key === "hires")!;
-    expect(hiresAct.request).toMatchObject({
-      method: "PUT",
-      url: "/v1/airplay/devices/ap2h/hires",
-      body: { enabled: false },
-    });
-    expect(hiresAct.successKey).toBe("groups.airplayHiresDisabled");
-
-    // [C02/C03/D03 前端] 桥协议与加密的编辑入口:带 select 弹窗,PUT 两个既有端点。
-    const modeAct = ap2h.actions.find((a) => a.key === "streaming-mode")!;
-    expect(modeAct.dialog?.fields[0]).toMatchObject({ key: "mode", type: "select", defaultValue: "auto" });
-    expect(modeAct.dialog?.fields[0].options?.map((o) => o.value)).toEqual(
-      ["auto", "raop", "ap2-realtime", "ap2-compat"],
-    );
-    expect(modeAct.request).toMatchObject({
-      method: "PUT",
-      url: "/v1/airplay/devices/ap2h/streaming-mode",
-      body: { mode: "{{mode}}" },
-    });
-    const encAct = ap2h.actions.find((a) => a.key === "encryption")!;
-    expect(encAct.dialog?.fields[0]).toMatchObject({ key: "mode", type: "select", defaultValue: "auto" });
-    expect(encAct.dialog?.fields[0].options?.map((o) => o.value)).toEqual(["auto", "on", "off"]);
-    expect(encAct.request).toMatchObject({
-      method: "PUT",
-      url: "/v1/airplay/devices/ap2h/encryption",
-      body: { mode: "{{mode}}" },
-    });
-
-    const ap1 = byId("ap1");
-    expect(ap1.tags.some((t) => t.textKey === "groups.airplayRouteRaop")).toBe(true);
-    expect(ap1.tags.some((t) => t.textKey === "groups.airplayEncOff")).toBe(true);
-    expect(ap1.actions.some((a) => a.key === "hires")).toBe(false);
-    // 纯 AP1 设备:桥协议只有 auto/raop,不出现 AP2 选项;加密入口仍可用。
-    const ap1Mode = ap1.actions.find((a) => a.key === "streaming-mode")!;
-    expect(ap1Mode.dialog?.fields[0].options?.map((o) => o.value)).toEqual(["auto", "raop"]);
-    expect(ap1.actions.some((a) => a.key === "encryption")).toBe(true);
-
-    const compat = byId("compat");
-    expect(compat.tags.some((t) => t.textKey === "groups.airplayRouteCompat")).toBe(true);
-    expect(compat.tags.some((t) => t.textKey === "groups.airplayEncOn")).toBe(true);
-
-    // [B08] 密码保护设备:下发「设置访问密码」动作(password 字段,PUT 专用端点)。
-    const locked = byId("locked");
-    const pwAct = locked.actions.find((a) => a.key === "raop-password")!;
-    expect(pwAct.labelKey).toBe("groups.airplayPasswordSet");
-    expect(pwAct.dialog?.fields[0]).toMatchObject({ key: "password", type: "password", required: true });
-    expect(pwAct.request).toMatchObject({
-      method: "PUT",
-      url: "/v1/airplay/devices/locked/raop-password",
-      body: { password: "{{password}}" },
-    });
-    // 非密码设备不下发该动作。
-    expect(ap1.actions.some((a) => a.key === "raop-password")).toBe(false);
-  });
-
-  it("强制 AP2 但未配对 ⇒ 回显回落 RAOP", () => {
-    airplayMock.listAirPlayDevices.mockReturnValue([
-      {
-        id: "unpaired", displayName: "卧室", host: "10.0.0.11", port: 7000,
+        id: "unpaired", displayName: "卧室", host: "10.0.0.11", port: 7000, available: true,
         ap2Capable: true, ap2Paired: false, supportsRsa: true,
         streamingMode: "ap2-realtime", encryption: "auto", hires: false, hiresSupported: false,
       },
     ]);
-    const [row] = airplayRendererPlugin.playerPageRows!("airplay", ctx);
-    expect(row.tags.some((t) => t.textKey === "groups.airplayRouteRaop")).toBe(true);
+    const rows = validatePlayerPageRows("airplay", airplayRendererPlugin.playerPageRows!("airplay", ctx));
+    const byId = (id: string) => rows.find((r) => r.key === `airplay:${id}`)!;
+    const on = byId("on");
+    const off = byId("off");
+
+    // 随 native 传输退役的旋钮/入口一律不再下发
+    for (const gone of ["pair", "latency", "hires", "streaming-mode", "encryption", "raop-password"]) {
+      expect(on.actions.some((a) => a.key === gone)).toBe(false);
+    }
+    // 保留项
+    expect(on.actions.find((a) => a.key === "output")?.component).toBe("audio-output");
+    expect(on.actions.find((a) => a.key === "rename")?.clientAction).toBe("rename-peer");
+    // 禁用：统一台账端点（原 /v1/airplay/devices/:id/disabled 已删）
+    expect(on.actions.find((a) => a.key === "disabled")?.request).toMatchObject({
+      method: "PUT",
+      url: "/v1/peers/airplay:on/disabled",
+      body: { disabled: true },
+    });
+    // 在线设备不出现删除；离线设备出现，且 DELETE 统一台账端点
+    expect(on.actions.some((a) => a.key === "delete")).toBe(false);
+    expect(off.actions.find((a) => a.key === "delete")?.request).toMatchObject({
+      method: "DELETE",
+      url: "/v1/peers/airplay:off",
+    });
+
+    // AP2 未配对不再是「需要准备」：配对归 MA，MF 只镜像台账
+    const unpaired = byId("unpaired");
+    expect(unpaired.available).toBe(true);
+    // 旧的能力/路由标签全部退场
+    for (const tag of ["groups.airplayRouteAp2", "groups.airplayRouteRaop", "groups.airplayRouteCompat",
+                       "groups.airplayEncAuto", "groups.airplayEncOn", "groups.airplayEncOff",
+                       "groups.airplayHiresOn", "groups.airplayHiresOff"]) {
+      expect(unpaired.tags.some((t) => t.textKey === tag)).toBe(false);
+    }
+    expect(unpaired.tags.some((t) => t.textKey === "groups.airplayLinkOn")).toBe(true);
   });
 });
 
@@ -214,17 +163,10 @@ describe("Sendspin 播放器页模块(旧页管理入口对齐)", () => {
     return validatePlayerPageModules(sendspinRendererPlugin.playerPageModules!(c));
   };
 
-  it("管理员可见「添加播放器」,且字段 schema 合法", () => {
+  it("native sendspin server 退役后不再下发「添加播放器」入口（A4）", () => {
     const [mod] = modulesOf(ctx);
     expect(mod.id).toBe("sendspin");
-    const add = mod.moduleActions.find((a) => a.key === "add-dial-target");
-    expect(add).toMatchObject({
-      labelKey: "groups.sendspinAdd",
-      request: { method: "POST", url: "/v1/sendspin/dial" },
-    });
-    expect(add?.dialog?.fields.map((f) => f.key)).toEqual(["host", "port"]);
-    // host/port 经 {{key}} 填进请求体,而不是拼进 URL。
-    expect(add?.request?.body).toEqual({ host: "{{host}}", port: "{{port}}" });
+    expect(mod.moduleActions).toEqual([]);
   });
 
   it("普通账号不下发管理动作", () => {

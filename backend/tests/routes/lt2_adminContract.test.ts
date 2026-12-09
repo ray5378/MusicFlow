@@ -26,6 +26,13 @@ vi.mock("../../src/services/dlna/control.js", async (io) => ({
   getCachedDevices: leaf.getCachedDevices,
 }));
 
+// P2 起 `getCachedDevices` 的归属是 deviceRegistry（shared 只是转发），因此
+// mock 必须打在归属模块上，否则 /v1/access/renderers 读到的是空缓存。
+vi.mock("../../src/services/deviceRegistry/index.js", async (io) => ({
+  ...(await io<Record<string, unknown>>()),
+  getCachedDevices: leaf.getCachedDevices,
+}));
+
 vi.mock("../../src/services/airplay/control.js", async (io) => ({
   ...(await io<Record<string, unknown>>()),
   listAirPlayDevices: leaf.listAirPlayDevices,

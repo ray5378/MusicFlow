@@ -17,10 +17,12 @@ const root = resolve(here, "../..");
  * 这条守卫钉住「凡用 hold.position 覆盖进度的地方,同一处必须把 state 也改成
  * PLAYING」,防止将来新增状态出口时又漏掉。
  */
+// [2026-12-10] `src/routes/api/dlna.ts` 已收窄为单条 `stream-url`（A2-1），
+// hold 覆盖逻辑只存在于 ws 出口与 peers 的 dlna/group/airplay/sendspin 状态出口；
+// 该文件不再有 hold 覆盖点，从扫描清单移除（否则「至少一处」断言会假红）。
 const FILES = [
   "src/services/ws/index.ts",
   "src/routes/api/peers.ts",
-  "src/routes/api/dlna.ts",
 ];
 
 describe("hold 覆盖进度时必须同步 state=PLAYING", () => {

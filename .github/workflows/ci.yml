@@ -149,11 +149,6 @@ name: ci
 #      删用户不清理 ⇒ 孤儿记录;壳退回内联实现 ⇒ 用户排序失效;缺文案 ⇒ 页面显示原始 key。
 #      行为由 playerPage.test.ts(接口)+ playerPageLayout.test.ts(合并/回滚)+ contract_smoke 兜底,
 #      本守卫只钉「接线还在不在」,并带反例夹具自测。
-#  32. Sendspin 播放器页管理入口守卫(scripts/check-sendspin-page-actions.mjs)——播放器页 V2
-#      默认生效、旧页仅 VITE_PLAYER_PAGE_V2=0 可达,旧页的三类设备管理入口(添加播放器 /
-#      已记住但离线的拨号目标 / 在线明文直连解绑)若没搬到新页,界面看起来完全正常,只是
-#      管理员再也找不到这些按钮 —— 静默功能回退。守卫钉:管理员门禁下的模块动作、行内并入
-#      dial-targets 与「连接/解绑」请求、在线 legacy 解绑、插件单测覆盖、中英文案,并带反例自测。
 # 镜像发布仍由 build.yml(v* tag)负责,与本 CI 互不影响。
 
 on:
@@ -208,12 +203,6 @@ jobs:
         run: node backend/scripts/check-player-page-order.mjs
       - name: 校验排序守卫能被反例触发(自测夹具)
         run: node backend/scripts/check-player-page-order.negtest.mjs
-      # Sendspin 管理入口守卫:旧页下线后「添加播放器 / 拨号目标连接解绑 / 在线 legacy 解绑」
-      # 必须仍在新页下发,否则是静默功能回退。
-      - name: 校验 Sendspin 播放器页管理入口齐全
-        run: node backend/scripts/check-sendspin-page-actions.mjs
-      - name: 校验 Sendspin 管理入口守卫能被反例触发(自测夹具)
-        run: node backend/scripts/check-sendspin-page-actions.negtest.mjs
 
   # 前端纯逻辑单测:排序的合并/回滚规则(离线槽位保留、加载失败不覆盖、按保存顺序重排)。
   # 这些规则退化后界面只表现为「排序偶尔丢几条」,人工手测很难发现,必须在合并前拦。
