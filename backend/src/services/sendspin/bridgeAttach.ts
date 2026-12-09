@@ -18,15 +18,8 @@ import { createLogger } from "../../utils/logger.js";
 
 const log = createLogger("Sendspin");
 
-/** 一座桥的接入规格(主进程 bridgePrepare 的产物,原样下发)。 */
-export interface BridgeSocketSpec {
-  deviceId: string;
-  socketPath: string;
-  token: string;
-  protocol: BridgeProtocol;
-  /** C04 后续:该桥消费的 PCM 载体(缺省 s16le)。变化必须重建句柄,否则字节宽错配。 */
-  pcmFormat?: BridgePcmFormat;
-}
+import type { BridgeSocketSpec } from "../protocol/bridgeTypes.js";
+export type { BridgeSocketSpec };
 
 /** 创建 BridgeMember 的工厂(测试注入点;生产 = 真 socket 会合)。 */
 export type BridgeMemberFactory = (spec: BridgeSocketSpec) => SendspinBridgeHandle;
