@@ -35,7 +35,7 @@
 //   不经过 PcmWindow 帧栅格;0.1s 粒度是**刻意设计**(整秒 floor 会系统性丢掉 <1s 零头
 //   →「定位恒偏小」),由 backend/tests/services/transcodedSeek.test.ts 锁定。
 //
-// 零依赖 node 脚本(与 check-renderer-host.mjs 同款),挂 ci.yml 的守卫 job。
+// 零依赖 node 脚本(与 check-dlna-realtime.mjs 同款),挂 ci.yml 的守卫 job。
 import { readFileSync, readdirSync, statSync, existsSync } from "node:fs";
 import { join, extname, resolve, dirname, relative } from "node:path";
 import { fileURLToPath } from "node:url";

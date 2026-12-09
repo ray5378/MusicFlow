@@ -62,7 +62,7 @@ npx vue-tsc --noEmit      # 前端类型检查，必须 0 错
 - **CI 静态守卫（8 项，必须全绿）**：`check-builtins.mts`（内置插件 manifest 规范 / 能力白名单）、
   `check-core.mts`（核心不越界，新增越界零容忍）、`check-frontend-plugins.mjs`、`check-frontend-overlays.mjs`、
   `check-element-overrides.mjs`、`check-fixed-playlist-ids.mjs`、`check-i18n.mjs`（zh/en 键对齐 + 源码无硬编码中文）、
-  `check-renderer-host.mjs`（渲染器必须接通用宿主；节拍循环必须落在本业务 child 闭包内）。
+  `check-dlna-realtime.mjs`（DLNA 实时发现：实际已在线且在播的设备必须尽快出现在 `/v1/peers`）。
 - **DB 变更**：改 `db/schema.ts`（drizzle）时，同步改 `db/index.ts` 的 `CREATE TABLE IF NOT EXISTS`，两者必须一致。
   **本项目自用，不写向后兼容的迁移代码** —— 新增字段直接改建表语句，老库自行重建；
   `ALTER TABLE ... ADD COLUMN` 补列、「旧字段继承」这类逻辑已全部移除，不要再加回来。

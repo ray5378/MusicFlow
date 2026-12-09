@@ -22,7 +22,7 @@
 //   R6 byebye 反向语义:必须标离线 + 落库 + 广播(不能变成无脑保活)。
 //   R7 扫描并发去重:refreshDevices 必须用 refreshInFlight 共享同一轮扫描。
 //
-// 零依赖 node 脚本(与 check-seek-granularity.mjs / check-renderer-host.mjs 同款),
+// 零依赖 node 脚本(与 check-seek-granularity.mjs 同款),
 // 挂 ci.yml 的守卫 job。
 import { readFileSync, existsSync, readdirSync, statSync } from "node:fs";
 import { join, resolve, dirname } from "node:path";

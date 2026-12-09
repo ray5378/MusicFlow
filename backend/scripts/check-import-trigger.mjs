@@ -34,7 +34,7 @@
 //      ⑤启动时把上次没 flush 的集合捡回来继续计时。任何一环被拆掉都会静默退回「碎任务」
 //      或「静默不下载」，且都不会报错，故静态钉死。
 //
-// 零依赖 node 脚本（与 check-renderer-host.mjs 同款），挂 ci.yml 的守卫 job。
+// 零依赖 node 脚本（与 check-dlna-realtime.mjs 同款），挂 ci.yml 的守卫 job。
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
