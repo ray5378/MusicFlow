@@ -2,6 +2,20 @@
 
 本文件记录各版本的主要变更。版本号遵循语义化版本，仅在打 `vX.Y.Z` tag 时由 CI 构建并发布（产物：Docker 镜像）。
 
+## [5.0.1] - 2026-12-09
+
+### Feature MA-only 服务层活跃调用点切 MA provider（P4-c ④类）
+
+- 新增 `services/ma/playerVolume.ts`：音量/静音走 MA `players/get`（`volume_level`/`volume_muted`）与 `players/cmd/volume_mute`，30s TTL 同步镜像供同步链路回显；sendspin 音量 `/status` 改 live 读取、组页成员音量镜像叠加、静音写在 MA 下不再报「服务未运行」。
+- AirPlay 桥状态 `getBridgePeerStatus` 加 MA 早返回（与 DLNA 的 P2 切换同口径）：MA 模式下 AirPlay `/status` 不再恒报 STOPPED/0，media 按 MF 队列 currentIndex 补齐（含换代守卫，失败回落原路径不冒充）。
+- 组页 sendspin 候选改读 MA 设备快照（过滤 `spb_` 桥协议 id），MA 下不再只剩离线已知设备。
+- 原生服务层死代码清理 P0-P4：`baseUrl`/`deviceRegistry`/`ma/playerStatus` 抽中立层、sendspin 路由打弃用标记、`CURSOR_JUMP_BEHIND_US`/`isForkMode`/`f32ToS16`/`BridgeSocketSpec` 等平移 `services/protocol`；native 回退分支不动。
+
+### Fix MA 模式禁用倍速接口 + 进度条总时长兜底
+
+- 倍速：`POST /v1/peers/:peerId/speed` 在 MA 模式返回 503（`errors.renderer.speedUnavailableOnMa`），`setPlaybackSpeed` MA 下恒 1。MA 侧 `set_playback_speed` 只能整条流重开（实测断流 22-30s），推送块架构无等价能力；此前 UI 假成功且打断播放。
+- 进度条总时长：MF→MA 裸 HTTP 流直发，MA 按 radio 流处理拿不到曲目时长（`current_item.duration=0`、`streamdetails.duration=null`）；`readMaPlayerStatus` 在 MA duration 缺失时用 MF 权威队列当前曲目时长兜底（单位秒，队列读失败保持 0 不冒充），修复群组/设备进度条无总时长。
+
 ## [5.0.0] - 2026-12-09
 
 ### Feature MA 成为唯一渲染后端（MF 退居出流层）
