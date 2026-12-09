@@ -141,29 +141,6 @@
       </div>
 
       <template v-if="dspPeerId">
-        <!-- batch48 第一步：输出采样率（与音色同层，同为「按设备」属性）。
-             三来源优先级 手动 > 设备 hello 自动宣告 > 缺省 48000；成组取组内最低值。
-             「自动」在 UI 里用哨兵 'auto'（el-select 把 null 当「没选」，会显示 placeholder）。 -->
-        <div class="setting-item">
-          <div class="setting-label">
-            <div class="title">{{ t('settings.rate.title') }}</div>
-            <div class="desc">{{ t('settings.rate.desc') }}</div>
-          </div>
-          <div class="setting-value">
-            <el-select v-model="rateManual" style="width: 260px" :disabled="rateSaving" @change="saveRate">
-              <el-option :label="t('settings.rate.auto', { rate: rateProbed ?? rateDefault })" value="auto" />
-              <el-option v-for="r in rateOptions" :key="r" :label="`${r} Hz`" :value="r" />
-            </el-select>
-          </div>
-        </div>
-        <div class="setting-item">
-          <div class="setting-label">
-            <div class="title">{{ t('settings.rate.state') }}</div>
-            <div class="desc">{{ rateProbeText }}</div>
-          </div>
-          <div class="setting-value"><span class="dsp-mini">{{ rateEffective }} Hz</span></div>
-        </div>
-
         <div class="setting-item">
           <div class="setting-label">
             <div class="title">{{ t('settings.dsp.preamp') }}</div>
@@ -241,6 +218,35 @@
           <el-button type="primary" :loading="dspSaving" @click="saveDsp">{{ t('settings.dsp.save') }}</el-button>
         </div>
       </template>
+    </el-card>
+
+    <!-- ===== 本机输出采样率 =====
+         2026-12-10（B 方案收窄）：只影响**本机播放**（浏览器 / 手机 / 桌面客户端经
+         服务端出流）。AirPlay / DLNA / Sendspin 的出流、解码与编码已归 MA 的
+         output plan，本进程不再参与，故不再按「设备」配置 —— 目标固定 local:<userId>，
+         与 stores/player.ts 出流 URL 里自报的 peerId 是同一个 id。 -->
+    <el-card class="mt-card">
+      <h3>{{ t('settings.rate.title') }}</h3>
+      <div class="card-desc">{{ t('settings.rate.desc') }}</div>
+      <div class="setting-item">
+        <div class="setting-label">
+          <div class="title">{{ t('settings.rate.rate') }}</div>
+          <div class="desc">{{ t('settings.rate.rateDesc') }}</div>
+        </div>
+        <div class="setting-value">
+          <el-select v-model="rateManual" style="width: 200px" :disabled="rateSaving" @change="saveRate">
+            <el-option :label="t('settings.rate.auto', { rate: rateDefault })" value="auto" />
+            <el-option v-for="r in rateOptions" :key="r" :label="`${r} Hz`" :value="r" />
+          </el-select>
+        </div>
+      </div>
+      <div class="setting-item">
+        <div class="setting-label">
+          <div class="title">{{ t('settings.rate.state') }}</div>
+          <div class="desc">{{ t('settings.rate.stateDesc') }}</div>
+        </div>
+        <div class="setting-value"><span class="dsp-mini">{{ rateEffective }} Hz</span></div>
+      </div>
     </el-card>
   </div>
 </template>
@@ -533,12 +539,7 @@ function applyDspConfig(cfg: any): void {
 /** 切换设备：先把表单清回"无处理"，再拉该设备的配置（避免把上一台的残留带过去）。 */
 async function loadDsp(): Promise<void> {
   applyDspConfig(null);
-  if (!dspPeerId.value) {
-    void loadRate();
-    return;
-  }
-  // 采样率面板与音色面板同一个设备选择器：切设备时一起刷新（各自一个 GET，互不阻塞）。
-  void loadRate();
+  if (!dspPeerId.value) return;
   try {
     const res = await api.get(dspUrl());
     applyDspConfig(res.data?.config);
@@ -547,45 +548,37 @@ async function loadDsp(): Promise<void> {
   }
 }
 
-// ---------- 输出采样率：per-player 目标采样率（batch48 第一步）----------
-// 与音色同层：服务端按 peerId 存（采样率是设备硬件能力，不跟账号走），出流侧起流时算定。
-// 三来源优先级 手动 > 设备 hello 自动宣告 > 缺省 48000；成组取**组内最低值**，
-// 所以「当前生效」一律用服务端回的 effectiveRate 回显，前端不自己算组。
+// ---------- 本机输出采样率（batch48 的第一步，B 方案后收窄）----------
+// [2026-12-10 收窄] 出流归 MA 之后，采样率/位深只对**本机播放**有意义 ——
+// AirPlay / DLNA / Sendspin 一律由 MA 的 output plan 决定输出格式，本进程不再参与。
+// 所以目标不再是「某台设备」，而是本机播放器 `local:<userId>`（与 stores/player.ts
+// 出流 URL 里自报的 peerId 同一个 id；不自报则服务端只能落缺省值，面板配了也白配）。
+// 服务端按 peerId 存（`services/playerRate.ts`），起流时算定；
+// 「当前生效」一律用服务端回的 effectiveRate 回显，前端不自己算。
 // 「自动」在 v-model 里用哨兵 'auto'：el-select 把 null 视作「未选择」，
 // 值用 null 会退化成显示 placeholder，看不到「自动（48000 Hz）」。
 const rateManual = ref<string | number>("auto");
 const rateOptions = ref<number[]>([48000, 88200, 96000, 176400, 192000]);
 const rateDefault = ref(48000);
-const rateProbed = ref<number | null>(null);
 const rateEffective = ref(48000);
 const rateSaving = ref(false);
-
-const rateProbeText = computed(() =>
-  rateProbed.value
-    ? t("settings.rate.probed", { rate: rateProbed.value })
-    : t("settings.rate.notProbed"),
-);
+/** 本机播放器 id —— 与出流 URL 里的 peerId 必须同一个值，否则配了不生效。 */
+const ratePeerId = computed(() => playerStore.localPeerId || "");
 
 function rateUrl(): string {
-  return `/rest/api/v1/player-prefs/rate/${encodeURIComponent(dspPeerId.value)}`;
+  return `/rest/api/v1/player-prefs/rate/${encodeURIComponent(ratePeerId.value)}`;
 }
 
-/** 用服务端返回值回写面板（归一化 + effectiveRate 的真相都在服务端）。 */
+/** 用服务端返回值回写面板（effectiveRate 的真相在服务端）。 */
 function applyRateConfig(data: any): void {
   rateManual.value = data?.config?.manualRate ?? "auto";
-  rateProbed.value = data?.config?.probedRate ?? null;
   rateEffective.value = Number(data?.effectiveRate) || rateDefault.value;
   if (Array.isArray(data?.options) && data.options.length > 0) rateOptions.value = data.options;
   if (Number(data?.defaultRate) > 0) rateDefault.value = Number(data.defaultRate);
 }
 
 async function loadRate(): Promise<void> {
-  if (!dspPeerId.value) {
-    rateManual.value = "auto";
-    rateProbed.value = null;
-    rateEffective.value = rateDefault.value;
-    return;
-  }
+  if (!ratePeerId.value) return;
   try {
     applyRateConfig((await api.get(rateUrl())).data);
   } catch {
@@ -595,7 +588,7 @@ async function loadRate(): Promise<void> {
 }
 
 async function saveRate(): Promise<void> {
-  if (!dspPeerId.value) return;
+  if (!ratePeerId.value) return;
   rateSaving.value = true;
   try {
     const res = await api.put(rateUrl(), {
@@ -665,6 +658,8 @@ async function clearDsp(): Promise<void> {
 }
 
 onMounted(() => {
+  // 本机输出采样率跟账号走（local:<userId>），与是否管理员无关，先拉一次。
+  void loadRate();
   // 三个 admin 区块（归一化 / 管道 / S1 预解码）各自 GET；非管理员只看到「设备音色」。
   if (authStore.isAdmin) { loadAudio(); loadMeasure(); }
 });

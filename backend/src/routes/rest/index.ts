@@ -1644,27 +1644,43 @@ export async function resolveRequestAf(
   // ⚠️ 目标率恒为设备的**原生率**(而不是 min(源率, 设备率)):DLNA/flow 是长连接流,
   // 同一个流里逐曲变速会让设备重新锁相(听感是曲间爆音/顿挫),统一锚到设备原生率
   // 才是一次协商、全程稳定。源率低于目标率时的那点升采样代价远小于变速的风险。
-  const lnIdx = af.findIndex((f) => f.includes("loudnorm"));
-  if (lnIdx >= 0) {
+  // 目标采样率/位深(batch48/49)不能只在「链里有 loudnorm」时插:
+  // 有测量值的曲子走 fixed_gain(链是 `volume=xdB` + 限制器),链里没有 loudnorm,
+  // 旧逻辑直接跳过重采样 ⇒ 面板设了 96k 仍出 44.1k(2026-12-10 240 实测确证)。
+  // 语义收敛为:**只要本次带滤镜链(af 非空)就锚到目标格式**;空链(= 效果关)不干预,
+  // 保持 D9「关掉 = 全直出不偷偷改格式」。
+  if (af.length > 0) {
     const { resolveTargetSampleRate, resolveTargetBits } = await import("../../services/playerRate.js");
     const targetRate = resolveTargetSampleRate(peerId);
-    // 位深(batch49):目标档 null = 自动 = **跟随源位深**。为什么必须显式给 osf:
-    // loudnorm 走浮点 ⇒ 不给 osf 时编码器恒吃 f32、FLAC 恒落 24bit(230 实测,
-    // 16bit 源也出 s32(24 bit))。给了 osf 才能「16 源出 16、24 源出 24」,
-    // 230 同链实测 osf=s16:dither_method=triangular_hp → 出参 s16 且体积减半。
-    // 降位深必须带 dither(triangular_hp)—— f32→s16 直接截断会引入相关失真。
-    // 探不到源位深(远端源 / 解析失败 / 有损格式)一律不干预 ⇒ 回落缺省行为。
-    const manualBits = resolveTargetBits(peerId);
-    let autoBits: number | null = null;
-    if (manualBits === null) {
-      const { probeSourceBits } = await import("../../services/source/audioInfo.js");
-      autoBits = await probeSourceBits(song);
-    }
-    const bits = manualBits ?? autoBits;
+    const lnIdx = af.findIndex((f) => f.includes("loudnorm"));
     let opts = `resampler=swr:osr=${targetRate}`;
-    if (bits === 16) opts += ":osf=s16:dither_method=triangular_hp";
-    else if (bits === 24) opts += ":osf=s32";
-    af.splice(lnIdx + 1, 0, `aresample=${opts}`);
+    // 位深(batch49)只在 loudnorm 之后才有意义:是它把格式冲成 f32
+    // (不给 osf 时 FLAC 恒落 24bit,230 实测 16bit 源也出 s32)。链里没有 loudnorm
+    // 时格式本就是源位深,**不凭空插 osf** —— 契约见 tests/services/playerOutputBits.test.ts。
+    // 目标档 null = 自动 = 跟随源位深;探不到源位深一律不干预。
+    if (lnIdx >= 0) {
+      const manualBits = resolveTargetBits(peerId);
+      let autoBits: number | null = null;
+      if (manualBits === null) {
+        const { probeSourceBits } = await import("../../services/source/audioInfo.js");
+        autoBits = await probeSourceBits(song);
+      }
+      const bits = manualBits ?? autoBits;
+      // 降位深必须带 dither(triangular_hp)—— f32→s16 直接截断会引入相关失真。
+      if (bits === 16) opts += ":osf=s16:dither_method=triangular_hp";
+      else if (bits === 24) opts += ":osf=s32";
+    }
+    const resample = `aresample=${opts}`;
+    if (lnIdx >= 0) {
+      // loudnorm 内部恒上采样 192kHz(ffmpeg 实现),重采样紧跟其后,别白跑一遍。
+      af.splice(lnIdx + 1, 0, resample);
+    } else {
+      // 无 loudnorm(静态增益 / ②段关):采样率照样要锚 —— 旧逻辑只认 loudnorm,
+      // 造成「面板设 96k 仍出 44.1k」(2026-12-10 240 实测)。
+      // 位置:限制器**之前** —— 契约锁 `af[last]` 恒为限制器。
+      const tail = af[af.length - 1] || "";
+      af.splice(tail.includes("alimiter") ? af.length - 1 : af.length, 0, resample);
+    }
   }
   return af;
 }

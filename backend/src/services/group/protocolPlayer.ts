@@ -26,7 +26,6 @@ import { createLogger } from "../../utils/logger.js";
 import { isMaBackend } from "../ma/config.js";
 import { getMaDeviceSync } from "../ma/runtime.js";
 import { createMaProtocolPlayer, type MaPlaybackSource } from "../ma/player.js";
-import { createAirPlaySession } from "../airplay/session.js";
 import { mintStableMemStreamUrl } from "../source/stableStreamToken.js";
 import { randomBytes } from "node:crypto";
 
@@ -856,9 +855,11 @@ function createMaGroupPlayer(groupId: string): ProtocolPlayer {
       // 组换曲失败、整组停下（用户要求：成员状态变化不得改变组）。
       const leader = selectMaGroupLeader(groupId) ?? resolveMaGroupMembers(groupId)[0];
       if (!leader) throw new Error(`组内没有在线的 MA 成员: ${groupId}`);
-      if (leader.kind === "airplay") {
-        return createAirPlaySession(item.songId, leader.deviceId, baseUrl).streamUrl;
-      }
+      // [2026-12-10 B 方案补齐] airplay leader 不再铸 /rest/airplay/stream：
+      // 那条是 MF 自己的 ffmpeg 滤镜链，MA 拿到的只会是被 MF 处理过的字节，
+      // 组的音色/编码就绕过了 MA 的 output plan（240 实测：组 mediaUri 仍是
+      // /rest/airplay/stream/…，单设备却已是 /rest/membuf/…）。
+      // 统一铸原始字节地址，让 MA 对 syncgroup leader 自己跑 DSP 与编码。
       // [2026-12-08 稳定地址] 与单设备 mint 同款：只铸无状态签名 URL，取字节下沉到
       // /rest/membuf/:token 请求时(预取命中 → 内存直出;miss → 回源整曲,单飞去重)。
       // 旧的「mint 时整曲下载 + 随机 token」在 MF 重启后全是死链 —— MA 每 10s 重试

@@ -212,7 +212,7 @@
     },
     "normalization": {
       "title": "Volume normalization",
-      "scope": "Applies to AirPlay / DLNA paths rendered by this server (including groups whose leader is AirPlay). Sendspin devices — and groups led by Sendspin — are fed raw bytes by MA and never enter this pipeline, so normalization does not apply to them.",
+      "scope": "Applies only to local playback (browser / mobile / desktop client). AirPlay, DLNA and Sendspin are streamed, decoded and encoded entirely by Music Assistant and never enter this server audio pipeline, so normalization does not apply to them.",
       "desc": "Brings every track to the same target loudness, so a quiet track is not followed by a much louder one. Turned off, nothing is normalized — tone and limiter still apply.",
       "enable": "Enable normalization",
       "enableDesc": "On by default. When off, the loudness stage is empty (no loudnorm / static gain); tone and limiter are unaffected.",
@@ -255,12 +255,13 @@
     },
     "playbackRate": "Playback speed",
     "rate": {
-      "title": "Output sample rate",
-      "desc": "Target sample rate for server-side streaming (takes effect on the next track). Leave on Auto: use the rate the device reported, falling back to 48000 Hz. Sendspin devices report their own sample rate to the server (filled in automatically); the DLNA/UPnP protocol does not expose it, so pick it manually. For grouped playback the lowest value among members is used.",
-      "auto": "Auto ({rate} Hz)",
-      "probed": "Reported by device: {rate} Hz (from client/hello)",
-      "notProbed": "Device reported no sample rate (DLNA does not expose it — pick manually)",
+      "title": "Local output sample rate",
+      "desc": "Applies only to local playback (browser / mobile / desktop client streaming through this server). AirPlay / DLNA / Sendspin streaming and encoding are handled by Music Assistant; this setting does not affect them.",
+      "rate": "Target sample rate",
+      "rateDesc": "Takes effect from the next track. Auto = 48000 Hz.",
       "state": "Effective now",
+      "stateDesc": "The server uses this value as the resampling target for local streams.",
+      "auto": "Auto ({rate} Hz)",
       "saved": "Sample rate saved",
       "saveFailed": "Failed to save sample rate"
     },

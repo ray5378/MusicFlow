@@ -559,9 +559,13 @@ export const usePlayerStore = defineStore("player", () => {
   function getStreamUrl(song: Song, timeOffsetSec = 0): string {
     const authStore = useAuthStore();
     const token = authStore.token || "";
+    // 2026-12-10（B 方案收窄）：本机流必须**自报身份**。服务端 `resolveRequestAf`
+    // 拿 peerId 才能查到「本机输出采样率」与 per-player 配置；URL 里不带就等于让
+    // 面板配置永远落缺省值（收窄到 local 之后，这里是那条配置唯一的生效入口）。
+    const peer = encodeURIComponent(localPeerId.value);
     const base = song.streamUrl
-      ? `${song.streamUrl}${song.streamUrl.includes("?") ? "&" : "?"}token=${encodeURIComponent(token)}`
-      : `/rest/stream?id=${song.id}&token=${encodeURIComponent(token)}`;
+      ? `${song.streamUrl}${song.streamUrl.includes("?") ? "&" : "?"}token=${encodeURIComponent(token)}&peerId=${peer}`
+      : `/rest/stream?id=${song.id}&token=${encodeURIComponent(token)}&peerId=${peer}`;
     return withTimeOffset(base, timeOffsetSec);
   }
   function getCoverUrl(id: string | undefined) { return coverUrl(id, 300); }

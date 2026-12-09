@@ -212,7 +212,7 @@
     },
     "normalization": {
       "title": "音量归一化",
-      "scope": "作用范围：经本机出流的 AirPlay / DLNA 链路（含 leader 为 AirPlay 的组）。Sendspin 设备、以及 leader 为 Sendspin 的组由 MA 直接取原始字节，不经过本机管道，归一化对其不生效。",
+      "scope": "作用范围：仅本机播放（浏览器 / 手机 / 桌面客户端）。AirPlay / DLNA / Sendspin 三种协议的出流、解码与编码已全部由 Music Assistant 承担，不经过服务端音频管道，归一化对它们不生效。",
       "desc": "把每首歌拉到同一个目标响度，解决「这首很小声、下一首很大声」。关闭后不再做归一化，音色与限制器照旧生效。",
       "enable": "启用归一化",
       "enableDesc": "缺省开启。关掉后响度段的滤镜为空（不再加 loudnorm / 静态增益），音色与限制器不受影响。",
@@ -255,12 +255,13 @@
     },
     "playbackRate": "播放倍速",
     "rate": {
-      "title": "输出采样率",
-      "desc": "服务端出流的目标采样率（下一首生效）。留空 = 自动：优先用设备上报值，设备没上报则用默认 48000 Hz。Sendspin 设备会把自己的采样率上报给服务端（自动填入）；DLNA/UPnP 协议不提供采样率信息，只能手动选。设备成组播放时取组内最低值。",
-      "auto": "自动（{rate} Hz）",
-      "probed": "设备自动上报：{rate} Hz（来自 client/hello）",
-      "notProbed": "设备未上报采样率（DLNA 协议不提供，请手动选择）",
+      "title": "本机输出采样率",
+      "desc": "作用范围：仅本机播放（浏览器 / 手机 / 桌面客户端经服务端出流）。AirPlay / DLNA / Sendspin 的出流与编码已由 Music Assistant 负责，本项不影响它们。",
+      "rate": "目标采样率",
+      "rateDesc": "下一首起生效。自动 = 48000 Hz。",
       "state": "当前生效",
+      "stateDesc": "服务端按此值决定本机出流的重采样目标。",
+      "auto": "自动（{rate} Hz）",
       "saved": "采样率已保存",
       "saveFailed": "保存采样率失败"
     },
