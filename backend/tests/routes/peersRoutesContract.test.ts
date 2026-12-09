@@ -11,7 +11,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 // 未 mock 时 isMaBackend()=false 会让 discover/createPlayer/playerPageRows 全部
 // 提前返回空,测试用例失去意义。显式声明 MA 已配置。
 vi.mock("../../src/services/ma/config.js", () => ({
-  isMaBackend: () => true,
+  // 默认 true（本文件整体测 MA 模式）；倍速用例需要覆盖非 MA 分支时
+  // 用 vi.mocked(isMaBackend).mockReturnValueOnce(false) 临时切回。
+  isMaBackend: vi.fn(() => true),
 }));
 
 vi.mock("../../src/routes/api/shared.js", async (importOriginal) => {
@@ -36,6 +38,7 @@ import {
   markBridgeSettledDlnaPeer,
 } from "../../src/services/airplay/bridgeSettleMarks.js";
 import { registerPeers } from "../../src/routes/api/peers.js";
+import { isMaBackend } from "../../src/services/ma/config.js";
 import {
   eventManager, fns, gm, groupService, pm, queueController, queueManager, resetPeersFakes,
 } from "./_peersFakes.js";
@@ -1054,7 +1057,17 @@ describe("GET /v1/peers/:peerId", () => {
 // ==================== GET /v1/peers/:peerId/status ====================
 
 describe("POST /v1/peers/:peerId/speed", () => {
-  it("投屏端:透传给 QueueController 并回显归一后的倍速", async () => {
+  it("MA 后端:明确拒绝 503 UNAVAILABLE，绝不触发整泵重投", async () => {
+    // MA 的 set_playback_speed 只能断流重开整条流（player_queues/controller.py:504），
+    // 240 实测整泵重投会阻塞 22~30s 且速度不变 ⇒ 路由层直接拒绝，不再假成功。
+    const r = await post("/v1/peers/dlna:dev1/speed", { speed: 1.25 });
+    expect(r.status).toBe(503);
+    expect((await json(r)).code).toBe("UNAVAILABLE");
+    expect(queueController.setPlaybackSpeed).not.toHaveBeenCalled();
+  });
+
+  it("非 MA 后端:透传给 QueueController 并回显归一后的倍速", async () => {
+    vi.mocked(isMaBackend).mockReturnValueOnce(false);
     queueController.setPlaybackSpeed.mockResolvedValueOnce(1.25);
     const b = await json(await post("/v1/peers/dlna:dev1/speed", { speed: 1.25 }));
     expect(b).toEqual({ success: true, speed: 1.25 });
