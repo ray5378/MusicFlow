@@ -85,6 +85,22 @@ export async function readMaPlayerStatus(opts: ReadMaStatusOptions): Promise<Pla
           if (!mediaUri) mediaUri = String(current.uri ?? "") || "";
         }
       }
+      if (!duration) {
+        // MF → MA 是裸 HTTP 流地址直发（play_media 裸 URL，MA streamdetails.duration=null、
+        // current_media.duration=0，MA 按 radio 流处理拿不到曲目时长，2026-12-09 真机
+        // 实证：group /status duration 恒 0 → 前端进度条无总时长）。按 MF 主进程权威
+        // 队列的当前曲目时长兜底 —— 单位秒，与 PlayerState.duration 同口径
+        // （player/types.ts QueueItem.duration 注释「秒」）。运行时动态 import 避免
+        // 加载环；队列读失败不致命，保持 0（与 MA 真值一致，不冒充）。
+        try {
+          const { getQueueController } = await import("../player/index.js");
+          const snap: any = getQueueController().snapshot(playerId);
+          const items = Array.isArray(snap?.items) ? snap.items : [];
+          const idx = typeof snap?.currentIndex === "number" ? snap.currentIndex : -1;
+          const cur = idx >= 0 && idx < items.length ? (items[idx] as any) : undefined;
+          if (typeof cur?.duration === "number" && cur.duration > 0) duration = cur.duration;
+        } catch { /* 队列兜底失败不致命 */ }
+      }
 
       return {
         playerId,
