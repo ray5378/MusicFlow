@@ -2,6 +2,35 @@
 
 本文件记录各版本的主要变更。版本号遵循语义化版本，仅在打 `vX.Y.Z` tag 时由 CI 构建并发布（产物：Docker 镜像）。
 
+## [5.0.4] - 2026-12-10
+
+### Fix 切歌静默 11.8s → 0.3s（MA 队列预灌 + 曲末归零兜底）
+
+- 根因：`services/ma/playerStatus.ts` 直接采信 MA 的 `queue.elapsed_time`，而 MA 在曲末把它归零（实测 `pos 264.4 → 0`，`duration` 仍是 265）。这一个 0 同时打穿三条判据 —— `QueueController` 无条件写 `lastPlaying.pos=0` 必判 `idle_early` 慢路径、`pollNearEnd` 的 `position > 0` 守卫短路让轮询从 1s 退回 5s（被浪费的正是这 5 秒）、`PlaybackTracker` 外推从 0 起算要 265s 才到曲末。MA 随即报 `End of queue` → AirPlay 桥整条重建（RAOP 新端口），实测静默 11.2~11.9s。
+- `playerStatus.ts` 新增曲末归零识别：`prevRead.position >= duration-5`、`itemKey` 未变、不在 seek 结算窗口、`position < 1` 四道守卫同时成立才认定，此时用 `duration` 回填而非 0；并从 membuf URI 反解 `mediaSongId` 供对齐。
+- `QueueController.ts` 新增 `preloadItemsFor()`：取 MF 权威队列当前曲之后 N 首（`MF_MA_PRELOAD_N`，缺省 3，`0` 关）灌进 MA 队列尾部。order 模式顺序取；shuffle 模式沿 `shuffleOrder` 从 `shufflePos+1` 取且不推进游标，序列未就绪时就地惰性 `ensureShuffleReady`（`group_queues` 只持久化 `items_json`/`current_index`/`play_mode`，`shuffleOrder`/`shufflePos` 重启后为空），取不齐宁可本轮不灌。
+- `services/ma/player.ts`：`play_media` 显式 `option: "play"`，随后用 `REPLACE_NEXT` 换掉尾部（`REPLACE` 会 `play_index(0)` 打断当前曲，实测 `REPLACE_NEXT` 零打断）；新增 `preload()` 滚动补灌 —— 预灌是消耗品，MA 每自切一次吃掉一首，由 `alignMaNativeTrack` 触发补 3 首。
+- 实测（240）：RTP 源端口全程 45770 不变、MA 零 `End of queue`、零 `Bridge protocol started`，桥 `resumed` 路径静默 291 / 347ms；MF 日志 `MA 已自切到 idx=…，只同步不重投`。
+
+### Fix 预灌项元数据被 MA 探错导致 30 秒切歌
+
+- MF 投给 MA 的是裸 URI，MA 走 builtin provider 自己 ffprobe。探测那一刻 memBuf 里没有整曲就回源边下边给，残缺 ID3 ⇒ 歌名退化成 URI 摘要、时长记成短值（实测一首 194s 被记成 30s，播 30 秒即被切）。给 MA 传完整 Track 元数据无效 —— PoC 实测 MA 忽略传入的 `name`/`duration`，始终以 `uri` 重新解析。
+- 新增 `ensurePrefetchedForMa()`：投递预灌项前先把这几首预取进内存，**并行**轮询 `prefetchHit` 到 deadline（`MF_MA_PRELOAD_WARM_MS`，缺省 15s，`0` 关）再发 `REPLACE_NEXT`。调用点在 `play_media` 之后 —— 等的是下一首的数据，不拖慢起播。
+- 判据只能用 `prefetchHit`：`prefetchInFlight` 只反映「正在下载」，排队中返回 `null`，据此放行等于没等（第一版实测 `waited=0~13ms`）。
+- 实测三首 `hit=Y waited=2916/4018/4617ms`，MA 侧由 `稳定地址回源` 变为 `稳定地址命中预取`，随后自切到预灌首曲、歌名与时长正确。
+
+### Fix 起播钉住 MA 侧 shuffle、队列超阈值收口、僵尸组清理
+
+- `pinMaShuffleOff()`：`play_media` 之前下发 `player_queues/shuffle {shuffle_enabled:false}`。预灌顺序来自 MF 的洗牌序列，MA 一旦自己开洗牌就会重排队列、顺序作废；该命令幂等（同值直接 return），动态队列被 MA 拒绝时异常吞掉不影响起播（`MF_MA_SHUFFLE_OFF=0` 关）。
+- `pruneMaQueueIfNeeded()`：MF 主动起播前 `items > MF_MA_QUEUE_MAX`（缺省 500，`0` 关）则先 `clear(skip_stop)` 再重建。增长来源是 `REPLACE_NEXT` 用 `committed_index+1` 插入、gapless 预缓冲那首被 `keep_played` 保护 ⇒ 每次自切净 +1 项；播放中删除已播项 MA 直接 return（`controllers/player_queues/controller.py:997`），故只能在起播前清，自切路径绝不清理。
+- `sweepZombieMaGroups()`（启动 15s + 每 10 分钟）：MA 容器重建丢 settings 时 MF 会新铸 sync group，旧 settings 从 `settings.json.backup` 恢复后旧组复活；两组含同一设备时互相抢流、MF 读到串台进度。三重判据宁漏勿错 —— 只碰 `provider === "sync_group"`、`player_id` 不在任何现行 mapping、`display_name` 与某个 MF 组同名。
+
+### Refactor 摘除 native 桥编排死代码（MA-only 收尾）
+
+- `services/airplay/control.ts` 2326 → 668 行：摘除 native 会话编排与桥包装，删除 `bridgeRecovery`/`dataPlaneLiveness`/`memberSkew`/`raopProbe`/`selfhealExec`/`supervisor`。
+- `services/group/protocolPlayer.ts` 1076 → 321 行：摘除桥路由编排，删除 `shutdownTeardown` 及其装配套件。
+- DLNA Stop 恢复同设备 AirPlay 互斥保护，判据改为 MA player 归属（`services/ma/airplayPeerStatus.ts`）。
+
 ## [5.0.3] - 2026-12-10
 
 ### Fix 组静音逐成员下发 + 组 muted 按成员回显
