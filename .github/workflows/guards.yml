@@ -1,0 +1,95 @@
+# ==================== 全量回归守卫（每次提交都跑） ====================
+#
+# 背景（2026-12-10）：仓库有 39 个 backend/scripts/check-*.mjs 守卫，但 ci.yml 是**手写
+# 枚举** —— 每条守卫都要人工往 yml 加一行 step。实际漏掉了两条最关键的：
+#   · check-playback-regression.mjs（播放进度/预灌/接管回归，v5.0.4 的核心守卫）
+#   · check-lyrics-ownership.mjs
+# 它们从来没进过任何 workflow，只在本机手工跑。同时新增守卫默认也不会进 CI。
+#
+# 本 workflow 用目录枚举兜底：backend/scripts/run-all-guards.mjs 自动扫 check-*.mjs，
+# 新增文件零改动即纳入。全部 39 个串行跑完约 4 秒（零依赖，无需 npm install），
+# 因此可以挂在**每一次 push（任意分支）与 PR** 上，不必做路径过滤。
+#
+# 与 ci.yml 的关系：ci.yml 的显式 step 保留（承载语义注释与 job 分组），本 workflow 是全集兜底。
+# 任一条 step 被误删、或新脚本忘了登记，都由这里接住。
+name: 全量守卫
+
+on:
+  push:
+    branches: ["**"]
+    paths-ignore:
+      - "**/*.md"
+      - "docs/**"
+  pull_request:
+    paths-ignore:
+      - "**/*.md"
+      - "docs/**"
+  workflow_dispatch:
+
+# 同一分支连续提交只保留最新一轮（守卫是确定性的静态扫描，旧轮次被取消不丢信息）。
+concurrency:
+  group: guards-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  all-guards:
+    name: 全量回归守卫(自动枚举 check-*.mjs)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      # 零依赖：脚本只用 node 内置模块 + 读仓库文件，不需要 npm ci（省 60~90s 与一次网络抖动风险）。
+      - name: 运行全部守卫脚本
+        env:
+          GUARDS_LOG: ${{ runner.temp }}/guards.log
+        run: node backend/scripts/run-all-guards.mjs
+      - name: 失败时回传日志
+        if: failure() || cancelled()
+        uses: actions/upload-artifact@v7
+        with:
+          name: guards-log
+          path: ${{ runner.temp }}/guards.log
+          if-no-files-found: ignore
+          retention-days: 3
+
+  # PR 侧补全量测试门禁：build.yml 的 test job 只在 push main / tag 上跑，PR 以前只有前端单测和
+  # 守卫，后端 673 个测试文件在合并前从不执行。这里补上，且**只在 PR 触发** —— feature 分支
+  # 每 push 都跑 6 分钟全量收益太低，合并前的闸门才是它该在的位置（main 侧仍由 build.yml 负责，
+  # 不重复跑）。
+  backend-tests:
+    name: 后端全量测试(PR 门禁)
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: backend/package-lock.json
+      - name: Install dependencies
+        run: bash .github/scripts/npm-ci-backend.sh
+      - name: TypeScript 类型检查
+        run: cd backend && npx tsc --noEmit
+      - name: 全量测试
+        shell: bash
+        # 关闭 vitest console 截获：sendspin 测试 teardown 的迟到 console 会被判 unhandled error，
+        # 导致「用例全过却 exit 1」（与 build.yml 同源处理，见其注释）。
+        env:
+          MUSICFLOW_GUARD_NO_CONSOLE_INTERCEPT: "1"
+        run: |
+          set -o pipefail
+          cd backend
+          npx vitest run 2>&1 | tee /tmp/vitest.log
+      - name: 失败时回传日志
+        if: failure() || cancelled()
+        uses: actions/upload-artifact@v7
+        with:
+          name: pr-vitest-log
+          path: /tmp/vitest.log
+          if-no-files-found: ignore
+          retention-days: 3
