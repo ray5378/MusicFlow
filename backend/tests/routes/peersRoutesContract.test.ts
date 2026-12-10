@@ -18,6 +18,14 @@ vi.mock("../../src/services/ma/config.js", () => ({
 
 // A①：airplay /status 在 MA 模式下读 MA player（本文件默认 isMaBackend()=true）。
 // 默认桩返回「IDLE 空态」，形状与旧的 getAirPlayPeerStatus 一致，避免逐个用例重写。
+// A②：MA 模式下 airplay 静音写 MA player（players/cmd/volume_mute）。
+// 默认成功；失败用例用 mockResolvedValueOnce(false) 驱动 500 分支。
+vi.mock("../../src/services/ma/playerVolume.js", () => ({
+  setMaPlayerMute: vi.fn(async () => true),
+  readMaPlayerVolume: vi.fn(async () => null),
+  peekMaPlayerVolume: vi.fn(() => null),
+}));
+
 vi.mock("../../src/services/ma/airplayPeerStatus.js", () => ({
   readMaAirPlayPeerStatus: vi.fn(async () => ({
     state: "IDLE",
@@ -56,6 +64,7 @@ import {
 import { registerPeers } from "../../src/routes/api/peers.js";
 import { isMaBackend } from "../../src/services/ma/config.js";
 import { readMaAirPlayPeerStatus } from "../../src/services/ma/airplayPeerStatus.js";
+import { setMaPlayerMute } from "../../src/services/ma/playerVolume.js";
 import {
   eventManager, fns, gm, groupService, pm, queueController, queueManager, resetPeersFakes,
 } from "./_peersFakes.js";
@@ -971,11 +980,20 @@ describe("静音 mute", () => {
     await post("/v1/peers/dlna:dev1/mute", { muted: true });
     expect(fns.setDeviceMute).toHaveBeenCalledWith("dev1", true);
     resetPeersFakes();
+    // A②：MA 模式（本文件默认）下 airplay 静音写 MA player，不再走 native 音量态。
+    vi.mocked(setMaPlayerMute).mockClear();
     await post("/v1/peers/airplay:ap1/mute", { muted: true });
-    expect(fns.setAirPlayMuted).toHaveBeenCalledWith("ap1", true);
+    expect(vi.mocked(setMaPlayerMute)).toHaveBeenCalledWith("airplay", "ap1", true);
+    expect(fns.setAirPlayMuted).not.toHaveBeenCalled();
     resetPeersFakes();
     await post("/v1/peers/sendspin:sc1/mute", { muted: true });
     expect(fns.setSendspinMemberMuted).toHaveBeenCalledWith("sc1", true);
+  });
+
+  it("airplay 静音：native 模式（isMaBackend=false）仍走 setAirPlayMuted", async () => {
+    vi.mocked(isMaBackend).mockReturnValueOnce(false);
+    await post("/v1/peers/airplay:ap1/mute", { muted: true });
+    expect(fns.setAirPlayMuted).toHaveBeenCalledWith("ap1", true);
   });
 
   it("组静音:无成员 → 400", async () => {
@@ -1003,18 +1021,30 @@ describe("静音 mute", () => {
 
   it("组静音:成员按 kind 分流(dlna/sendspin/airplay 各走自己通道)", async () => {
     gm.get.mockReturnValueOnce({ memberIds: ["dlna:d1", "sendspin:s1", "airplay:ap1"] });
+    vi.mocked(setMaPlayerMute).mockClear();
     await post("/v1/peers/group:g1/mute", { muted: true });
     expect(fns.setDeviceMute).toHaveBeenCalledWith("d1", true);
     expect(fns.setSendspinMemberMuted).toHaveBeenCalledWith("s1", true);
-    // [P2 B09] AirPlay/桥成员不能落进 DLNA RenderingControl
-    expect(fns.setAirPlayMuted).toHaveBeenCalledWith("ap1", true);
+    // [P2 B09] AirPlay 成员不能落进 DLNA RenderingControl；A② 起在 MA 模式写 MA player。
+    expect(vi.mocked(setMaPlayerMute)).toHaveBeenCalledWith("airplay", "ap1", true);
+    expect(fns.setAirPlayMuted).not.toHaveBeenCalled();
     expect(fns.setDeviceMute).not.toHaveBeenCalledWith("ap1", true);
+  });
+
+  it("组静音:airplay 成员在 native 模式走 setAirPlayMuted", async () => {
+    gm.get.mockReturnValueOnce({ memberIds: ["dlna:d1", "airplay:ap1"] });
+    vi.mocked(isMaBackend).mockReturnValueOnce(false);
+    vi.mocked(setMaPlayerMute).mockClear();
+    await post("/v1/peers/group:g1/mute", { muted: true });
+    expect(fns.setAirPlayMuted).toHaveBeenCalledWith("ap1", true);
+    expect(vi.mocked(setMaPlayerMute)).not.toHaveBeenCalled();
   });
 
   it("上游抛错 → 500", async () => {
     fns.setDeviceMute.mockRejectedValueOnce(new Error("静音失败"));
     expect((await post("/v1/peers/dlna:dev1/mute", { muted: true })).status).toBe(500);
-    fns.setAirPlayMuted.mockRejectedValueOnce(new Error("静音失败"));
+    // A②：MA 模式下「写不下去」的形态是 setMaPlayerMute 返回 false。
+    vi.mocked(setMaPlayerMute).mockResolvedValueOnce(false);
     expect((await post("/v1/peers/airplay:ap1/mute", { muted: true })).status).toBe(500);
     fns.setSendspinMemberMuted.mockRejectedValueOnce(new Error("静音失败"));
     expect((await post("/v1/peers/sendspin:sc1/mute", { muted: true })).status).toBe(500);

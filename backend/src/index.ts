@@ -761,7 +761,13 @@ server.listen(port, "0.0.0.0", () => {
     advertiseSendspinServer(loadMaConfig().sendspinPort, "MusicFlow (MA)");
   }
   // [P1-01] DACP 服务发现(Apple Remote):与主 HTTP 同端口,TXT DbId = DACP-ID。
-  publishExtraService("dacp", { name: "MusicFlow DACP", type: "dacp", port, txt: dacpTxt() });
+  // A②（2026-12-10）：DACP 是「发送端」才需要的协议 —— MA 模式下 AirPlay 会话的
+  // 发送端是 MA，本进程既不持 RAOP 会话、也没有 Active-Remote 可注册，DACP 命令
+  // 永远到不了这里。此时广播 `_dacp._tcp` 只会让 Apple 端/遥控器误以为这台 MF 是
+  // sender。故 MA 模式整条不发布（/ctrl-int/1 路由仍挂着，天然是死路）。
+  if (!isMaBackend()) {
+    publishExtraService("dacp", { name: "MusicFlow DACP", type: "dacp", port, txt: dacpTxt() });
+  }
   // [2026-12-04] 重启恢复:设备发现完成就续播,不再固定等 10s。
   // 空窗代价(240 实测):GGMM 类接收端在 RTP 静默 ~19-20s 后关闭音频口;空窗一旦
   // 越界,后续 RECORD 虽 200 但音频口 ECONNREFUSED(本次 18.6s 空窗即死)。

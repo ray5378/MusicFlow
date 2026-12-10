@@ -3,6 +3,7 @@ import type { Hono } from "hono";
 import { createLogger } from "../../utils/logger.js";
 import { isMaBackend } from "../../services/ma/config.js";
 import { readMaAirPlayPeerStatus } from "../../services/ma/airplayPeerStatus.js";
+import { setMaPlayerMute } from "../../services/ma/playerVolume.js";
 import { getBridgePeerStatus } from "../../services/airplay/protocolPlayer.js";
 import { isRecentlyBridgeSettledDlnaPeer, raopSuppressDlnaResetAfterBridge } from "../../services/airplay/bridgeSettleMarks.js";
 import { releasePrefetchBucket } from "../../services/source/prefetchCache.js";
@@ -1396,7 +1397,18 @@ app.post("/v1/peers/:peerId/mute", async (c) => {
       if (s?.kind === "sendspin") return setSendspinMemberMuted(s.id, muted);
       // [P2 B09] AirPlay 成员必须走 AirPlay 静音通道(fork 下会转成 setVolumeDb RPC,
       // 桥会话也在这条链上)；旧实现落进 DLNA RenderingControl,桥设备永远不会静音。
-      if (s?.kind === "airplay") return setAirPlayMuted(s.id, muted);
+      if (s?.kind === "airplay") {
+        // A②：与单设备同口径 —— MA 模式下组成员静音也必须写 MA player，
+        // 否则「组静音」对有 AirPlay 成员的组是假成功。
+        if (isMaBackend()) {
+          return (async () => {
+            if (!(await setMaPlayerMute("airplay", s.id, muted))) {
+              throw new Error(`MA 静音下发失败: airplay:${s.id}`);
+            }
+          })();
+        }
+        return setAirPlayMuted(s.id, muted);
+      }
       return setDeviceMute(s?.id ?? m, muted);
     }));
     const ok = results.filter(r => r.status === "fulfilled").length;
@@ -1407,7 +1419,20 @@ app.post("/v1/peers/:peerId/mute", async (c) => {
     return c.json({ success: true, applied: ok, total: members.length });
   }
   if (parsed.kind === "airplay") {
-    try { await setAirPlayMuted(parsed.id, muted); return c.json({ success: true }); }
+    try {
+      // A②（2026-12-10）：MA 模式下本进程没有 RAOP 会话，native 的 setAirPlayMuted
+      // 只改本地音量态 —— 接口回 success 但设备根本不静音（240 实测）。真相在 MA
+      // player 上：`players/cmd/volume_mute {player_id, muted}`
+      // （MA controllers/players/volume.py:198；见 ma/playerVolume.ts 文件头）。
+      if (isMaBackend()) {
+        if (!(await setMaPlayerMute("airplay", parsed.id, muted))) {
+          throw new Error(`MA 静音下发失败: airplay:${parsed.id}`);
+        }
+        return c.json({ success: true });
+      }
+      await setAirPlayMuted(parsed.id, muted);
+      return c.json({ success: true });
+    }
     catch (e: any) { return c.json(apiInternalError(e), 500); }
   }
   if (parsed.kind === "sendspin") {
