@@ -16,6 +16,9 @@ const pf = vi.hoisted(() => ({
   autoLand: true,
 }));
 
+// 负缓存判据替身：默认 unknown（既有用例不受影响），新用例切到 unplayable。
+const sf = vi.hoisted(() => ({ playability: "unknown" as string }));
+
 const maState = vi.hoisted(() => ({
   cmds: [] as Array<{ name: string; args: Record<string, unknown>; hitAt: string[] }>,
 }));
@@ -37,6 +40,9 @@ vi.mock("../../src/services/ma/runtime.js", () => ({
 vi.mock("../../src/services/ma/devices.js", () => ({ listDiscoveredDevices: () => [] }));
 vi.mock("../../src/services/ma/wake.js", () => ({ wakeOnStreamStart: async () => {} }));
 vi.mock("../../src/services/ma/playerStatus.js", () => ({ readMaPlayerStatus: async () => ({}) }));
+vi.mock("../../src/services/source/online/streamFallback.js", () => ({
+  getCachedPlayability: () => sf.playability,
+}));
 vi.mock("../../src/services/ma/client.js", () => ({
   MaApiError: class MaApiError extends Error {},
 }));
@@ -98,6 +104,7 @@ describe("MA 预灌前预热（ensurePrefetchedForMa）", () => {
     pf.asked.length = 0;
     pf.inflight.clear();
     pf.autoLand = true;
+    sf.playability = "unknown";
     process.env.MF_MA_PRELOAD_WARM_MS = "3000";
   });
   afterEach(() => {
@@ -145,6 +152,22 @@ describe("MA 预灌前预热（ensurePrefetchedForMa）", () => {
     expect(elapsed).toBeLessThan(2000);
     // 一条都没落地，但预灌照发 —— 退回「MA 自己探测」的旧行为
     expect(pf.hit.size).toBe(0);
+  });
+
+  // 240 实测（2026-12-10）：已判死的歌 prefetch 会被闸门直接 skip，prefetchHit 永远
+  // 不落地 —— 若仍把它留在 pending 里，while 会空转到 deadline（15s），把 play/next
+  // 的 HTTP 响应拖到 20s。契约：判死的歌不进等待队列，连 prefetchSong 都不调。
+  it("已判死(unplayable) → 不进等待队列，不吃预算", async () => {
+    sf.playability = "unplayable";
+    const p = makePlayer();
+    const t0 = Date.now();
+    await p.playMedia(item("cur"), "http://base", 0, undefined, {
+      preloadItems: [item("dead")],
+    });
+    expect(Date.now() - t0).toBeLessThan(300);
+    expect(pf.asked).toEqual([]);
+    // 预灌照发 —— 退回「MA 自己探测」的旧行为，只是不再干等
+    expect(preloadCmds()).toHaveLength(1);
   });
 
   it("MF_MA_PRELOAD_WARM_MS=0 → 完全不碰预取（回滚开关）", async () => {

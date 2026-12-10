@@ -158,9 +158,11 @@ function maPreloadWarmMs(): number {
  *  与 peers.ts 起播前预热同源，差别只在**必须等落地**：那里是 fire-and-forget，
  *  靠桥的回环拉流 `prefetchInFlight` 搭车消费；MA 的探测是同步的，搭不上车。
  *
- *  为什么不会拖慢起播：调用点在 `player_queues/play_media` **之后**（MA 已经在放
- *  当前曲），这里等的是「下一首的数据」，曲长余量通常 2~4 分钟。超时即放行，
- *  退回改前的行为（最多一首元数据不全），绝不阻塞。
+ *  对起播耗时的影响（2026-12-10 实测纠偏）：调用点在 `player_queues/play_media`
+ *  **之后**（MA 已在放当前曲），等的是「下一首的数据」，曲长余量通常 2~4 分钟，
+ *  但它**确实会阻塞这条 cast 的 HTTP 返回** —— 调用方 await 整条链，客户端看到的就是
+ *  「按播放要等 N 秒」。未排除已判死歌时，50% 的调用吃满 15s 预算（play 20.5s /
+ *  next 16.0s）；排除后回到 ~5s（剩下的固定开销是「阶段2 等 PLAYING」5s 计时）。
  */
 async function ensurePrefetchedForMa(
   items: readonly QueueItem[],
@@ -169,7 +171,17 @@ async function ensurePrefetchedForMa(
   const budget = maPreloadWarmMs();
   if (budget <= 0) return;
   const { prefetchHit, prefetchSong } = await import("../source/prefetchCache.js");
-  const pending = items.filter((it): it is QueueItem => !!it?.songId && !prefetchHit(it.songId));
+  // 已判死（负缓存 definitive，TTL 2h）的歌不能进等待队列：prefetchSong 会被闸门 0
+  // 直接 skip（不下一个字节），prefetchHit 也就永远变不成 true —— 留在 pending 里
+  // 只能让下面的 while 空转到 deadline。240 实测（2026-12-10，8 小时窗口）：
+  // preload-warm 178 次里 90 次吃满 15s 预算，把「暂停后恢复 / 切歌」的 HTTP 响应
+  // 拖到 20.5s / 16.0s（客户端观感就是卡顿）。判据与 prefetchCache::doPrefetch 的
+  // 闸门 0 同源（getCachedPlayability），不引入第二套「能不能播」的判定。
+  const { getCachedPlayability } = await import("../source/online/streamFallback.js");
+  const pending = items.filter((it): it is QueueItem => {
+    if (!it?.songId || prefetchHit(it.songId)) return false;
+    return getCachedPlayability(it.songId) !== "unplayable";
+  });
   if (pending.length === 0) return;
   // 先全部**同步登记**（requestPrefetch 同步写桶队列与在途表），再并行等落地 ——
   // 串行等会让第一首吃满预算、后两首没机会；而 `prefetchInFlight` 只反映「正在
