@@ -4,22 +4,29 @@
 //   ① 「组静音开关时需要对群组各个在线播放器独自处理」；
 //   ② 「HA 卡片 / 客户端的静音开关不回显」。
 //
-// MA 侧的真相（ma-ref 实证）：
+// MA 侧的实测结论（240 真机，syncgroup_amzkmtzh / GGMM + esp32-player2）：
 //   · **组 player 自己没有静音态**：syncgroup 的 `players/get` 里
-//     `volume_level: null` / `volume_muted: null`（240 实测 syncgroup_amzkmtzh）；
-//     静音存在**成员**的 `volume_muted` 上 ⇒ 组回显必须从成员派生，
-//     这正是旧 `getGroupStatus()` 恒返回 `muted: false` 的原因。
-//   · **MA 提供了专门的组静音命令**：`players/cmd/group_volume_mute
-//     { player_id, muted }`（music_assistant/controllers/players/volume.py:173），
-//     内部 `_mute_group_members()`（同文件:595）逐个 mute 成员，并对组内成员打
-//     MUTE_LOCK（防「组音量变化自动解除静音」）。这是 MA 官方语义，本仓直接接上，
-//     不再自己按成员重跑一遍 —— 那样会漏掉 mute lock，且 MA 模式下 sendspin 成员
-//     没有 native 会话（旧路径假成功）。
+//     `volume_level: null` / `volume_muted: null`；静音只存在**成员**上
+//     ⇒ 组回显必须从成员派生。这正是旧 `getGroupStatus()` 恒返回 `muted: false`
+//     的根因（HA 卡片与客户端因此永远显示「未静音」）。
+//   · **MA 的组命令对本仓的 sync group 无效**：`players/cmd/group_volume_mute`
+//     （music_assistant/controllers/players/volume.py:173）内部走
+//     `_mute_group_members`（同文件:595），它先按
+//     `child_player.mute_control == PLAYER_CONTROL_NONE` 过滤成员。本仓的 sync
+//     group 由 MF 注册、成员是 universal_player 的同步子角色，实测该判据把两个
+//     成员全跳过：命令返回 OK，但两人 `volume_muted` 仍是 false，设备一点没静音。
+//   · **逐成员 `players/cmd/volume_mute {player_id: <MA 成员 id>, muted}` 有效**：
+//     240 实测 GGMM(up9d600654) 与 esp32-player2(upeb103a93) 都 false→true→false
+//     往返成功；且该命令在成员「处于组内」时会自动打 MUTE_LOCK
+//     （volume.py:230 `if muted and self._is_in_group(...)`），正好保留 MA 官方
+//     「组音量变化不得自动解除静音」的语义。
+// ⇒ 所以按用户要求的「逐个在线播放器独自处理」实现：**逐成员单发 + 回读确认**。
 //
 // 本文件的边界：
-//   · 写：优先对 MA syncgroup 下发一次 group_volume_mute；**未被该 MA 组覆盖的**
-//     在线成员（MF 组刚加人 / MA 尚未重建组的窗口）再补单机 `volume_mute`。
-//   · 读：`readMaGroupMuted` = 所有**在线成员**都 muted ⇒ true；无在线成员回 null
+//   · 写：`setMaGroupMuted` 只对**在线成员**逐个 `players/cmd/volume_mute`，
+//     然后回读确认（MA 的 provider→controller 状态传播有几十毫秒延迟，命令返回
+//     OK 不等于 `volume_muted` 已翻转 —— 首次实测即栽在这里）。
+//   · 读：`readMaGroupMuted` = 所有在线成员都 muted ⇒ true；无在线成员回 null
 //     （调用方回 false，与「空组没有可静音对象」一致）。
 //
 // 依赖纪律（同 ma/playerVolume.ts）：顶层只 import runtime 这条轻链；
@@ -34,13 +41,15 @@ export interface MaGroupMuteResult {
   total: number;
 }
 
+type Commandable = { command: <T>(cmd: string, args?: Rec) => Promise<T> };
+
 async function onlineMembers(groupId: string) {
   const { resolveMaGroupMembers } = await import("./groups.js");
   return resolveMaGroupMembers(groupId).filter((m) => m.available);
 }
 
 /** 读单个 MA player 是否静音；读不到返回 null（不冒充）。 */
-async function mutedOf(client: { command: <T>(cmd: string, args?: Rec) => Promise<T> }, playerId: string): Promise<boolean | null> {
+async function mutedOf(client: Commandable, playerId: string): Promise<boolean | null> {
   try {
     const p = await client.command<Rec>("players/get", { player_id: playerId });
     if (p.available === false) return null;
@@ -57,50 +66,46 @@ export async function readMaGroupMuted(groupId: string): Promise<boolean | null>
   if (members.length === 0) return null;
   const client = getMaClient();
   if (!client) return null;
-  const states = await Promise.all(members.map((m) => mutedOf(client as any, m.maPlayerId)));
+  const states = await Promise.all(members.map((m) => mutedOf(client as Commandable, m.maPlayerId)));
   const valid = states.filter((v): v is boolean => typeof v === "boolean");
   if (valid.length === 0) return null;
   return valid.every(Boolean);
 }
 
+const CONFIRM_RETRY = 3;
+const CONFIRM_GAP_MS = 200;
+
+/** 回读确认：命令返回 OK ≠ `volume_muted` 已翻转（MA 是 provider 异步 update_state）。
+ *  最多 3 次、间隔 200ms；全部达到目标态即提前返回。 */
+async function countAtTarget(client: Commandable, ids: string[], muted: boolean): Promise<number> {
+  let ok = 0;
+  for (let i = 0; i < CONFIRM_RETRY; i++) {
+    const states = await Promise.all(ids.map((id) => mutedOf(client, id)));
+    ok = states.filter((v) => v === muted).length;
+    if (ok === ids.length) return ok;
+    if (i < CONFIRM_RETRY - 1) await new Promise((r) => setTimeout(r, CONFIRM_GAP_MS));
+  }
+  return ok;
+}
+
 /** 组静音写。返回 null = MA 未连接（调用方按失败处理）。
  *
- *  ① 有 MA 组映射 → 先发一次 `players/cmd/group_volume_mute`（MA 逐成员 mute + 锁）；
- *  ② 组内没有的在线成员 → 补单机 `players/cmd/volume_mute`；
- *  ③ 回读所有在线成员，`ok` 只统计真正达到目标态的成员（不把「命令返回 200」
- *     当成「设备已静音」——MA 对不支持 mute 的成员是静默跳过的）。 */
+ *  **逐在线成员单发**（用户要求「各个在线播放器独自处理」），并对每个成员回读确认；
+ *  不走 `players/cmd/group_volume_mute` —— 240 实测它对 MF 注册的 sync group 是
+ *  空操作（成员 `mute_control=NONE` 被跳过，见文件头）。 */
 export async function setMaGroupMuted(groupId: string, muted: boolean): Promise<MaGroupMuteResult | null> {
   const client = getMaClient();
   if (!client) return null;
   const members = await onlineMembers(groupId);
   if (members.length === 0) return { ok: 0, total: 0 };
-  const { getMaGroupPlayerId } = await import("./groups.js");
-  const groupPlayerId = getMaGroupPlayerId(groupId);
 
-  const covered = new Set<string>();
-  if (groupPlayerId) {
+  // 逐个并发下发：单成员失败不连累其余（路由层按 applied/total 汇报）。
+  await Promise.all(members.map(async (m) => {
     try {
-      const group = await client.command<Rec>("players/get", { player_id: groupPlayerId });
-      // 组命令上线前先取成员清单：group_volume_mute 只覆盖此刻在 MA 组里的成员。
-      const kids = Array.isArray(group.group_members) ? group.group_members.map(String) : [];
-      await client.command("players/cmd/group_volume_mute", { player_id: groupPlayerId, muted });
-      for (const k of kids) covered.add(k);
-    } catch {
-      // 组命令失败（组刚被 MA 删/尚未建）→ 全员走单机兜底，不整体报错。
-    }
-  }
+      await client.command("players/cmd/volume_mute", { player_id: m.maPlayerId, muted });
+    } catch { /* 失败由回读统计体现，不在此中断其它成员 */ }
+  }));
 
-  const rest = members.filter((m) => !covered.has(m.maPlayerId));
-  if (rest.length > 0) {
-    await Promise.all(rest.map(async (m) => {
-      try {
-        await client.command("players/cmd/volume_mute", { player_id: m.maPlayerId, muted });
-      } catch { /* 单成员失败由下方回读统计体现 */ }
-    }));
-  }
-
-  // 回读确认：命令成功 ≠ 设备已静音（不支持 mute 的成员 MA 会跳过）。
-  const after = await Promise.all(members.map((m) => mutedOf(client as any, m.maPlayerId)));
-  const ok = after.filter((v) => v === muted).length;
+  const ok = await countAtTarget(client as Commandable, members.map((m) => m.maPlayerId), muted);
   return { ok, total: members.length };
 }
