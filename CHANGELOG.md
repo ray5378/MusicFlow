@@ -2,6 +2,30 @@
 
 本文件记录各版本的主要变更。版本号遵循语义化版本，仅在打 `vX.Y.Z` tag 时由 CI 构建并发布（产物：Docker 镜像）。
 
+## [5.1.0] - 2026-12-10
+
+### Feature 渲染与组同步全权交给 Music Assistant（native 链路整体删除）
+
+- 架构定位落定：**MA 是唯一渲染后端**。MF 只负责「原始媒体字节 + 队列权威 + 组定义/编排」，解码、DSP、编码、推流、设备发现、组内同步全部由 MA 执行。MF 对 MA 只出一件事：`/rest/membuf/<稳定 token>` 原始字节流。
+- 删除 `src/services/{airplay,dlna,sendspin}` 三棵 native 实现子树（发现、SOAP/RAOP/Sendspin 协议栈、桥、泵、时间线对齐、seekGuard、scanPolicy 等），共 6.9 万行（含对应测试）。协议目录不再允许出现渲染实现，由 `check-native-tree-removed.mjs` 反向断言守住。
+- 协议无关但仍在真用的件搬到中立位置：回环取流凭证与原始流缓存 → `services/source/{loopbackStream,rawStreamCache}.ts`；announce / GENA 事件 → `services/{dlnaAnnounce,dlnaEventing}.ts`；设备视图 → `services/ma/{airplayDeviceView,dlnaDeviceView}.ts`；件记录与音量台账 → `services/deviceRegistry/*`。
+- 对外端点同步下线：`/api/airplay/*`、`/api/sendspin/*`（含 pair、AP2 latency、RAOP 口令、streaming-mode）、`/v1/groups/:id/delays`(GET/PUT)、`/v1/groups/:id/delay-test(/stop)`。调用方（Web 前端、HA 集成）改为直接操作 MA 或使用 MA 自身的 per-player 设置。
+
+### Fix 成员延迟补偿空转：旋钮能转、声音不变
+
+- 审计发现 `member_delays_json` 在 MA-Only 下没有任何 apply 方 —— 它唯一的落点是 native 桥的投递锚点位移与 sendspin 的 `pushFrame` 戳偏移，两条链路已删；MA 侧从未收到这张表。旧注释「补偿落点 = MA syncgroup 锚点」与代码不符。
+- 按裁决净删：`group/delayCalib.ts`、`group/delayTest.ts`、4 个端点、`PlayerGroupWithMembers.memberDelays`、插件页成员「补偿」弹窗与组「测试延迟」按钮、`player_groups.member_delays_json` 以及同表死列 `mixed_anchor_lead_ms`（唯一消费点 `streamEngine` 重锚已删）。
+- 设备级同步偏移改由用户在 MA 各自 player 上配置（sendspin provider `CONF_SENDSPIN_STATIC_DELAY` / `CONF_SPEAKER_OUTPUT_DELAY`）。本仓无迁移代码，已存在的库物理上保留两列但不影响读写，新建库不再创建。
+
+### Fix 群组链路 native 死代码清理
+
+- 组「怎么响」全在 MA（syncgroup）：`ma/groups.ts` 负责组镜像（成员增删走 `players/cmd/set_members`，以 MF 为准）、组播放、在线判定（MA 设备快照）、组状态（MA 组队列）。MF 只剩组定义、队列权威、编排。
+- 删除零消费者导出：`getOnlineSendspinIds`、`getOnlineAirplayIds(+Tolerant)`、`AIRPLAY_STALE_TOLERANT_MS`、`getGroupLeader`、`isGroupBridgeSessionAttached`；`hasOnlineMember` 收敛为 MA-Only；`group/watchdog.ts` 整文件删除（MA 分支只写无人读的 `lastPosition`，native 的「悬挂 → resumeActive」在 MA 下等于违约）。
+
+### 闸门
+
+- `tsc --noEmit` 0 error；`run-all-guards.mjs` 34 个全 PASS；全量 vitest 483 文件 / 6396 用例 / 0 失败；前端 `npm run build` 通过。
+
 ## [5.0.4] - 2026-12-10
 
 ### Fix 切歌静默 11.8s → 0.3s（MA 队列预灌 + 曲末归零兜底）
