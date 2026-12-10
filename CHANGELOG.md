@@ -2,6 +2,20 @@
 
 本文件记录各版本的主要变更。版本号遵循语义化版本，仅在打 `vX.Y.Z` tag 时由 CI 构建并发布（产物：Docker 镜像）。
 
+## [5.1.1] - 2026-12-11
+
+### Fix native 退役收尾：已死未清的配置、脚本与文档口径
+
+- **删除 `vitest.coverage.airplay.config.ts` 与 `package.json` 的 `test:coverage:airplay`**：它的 `include` 指向 v5.1.0 已删的 `tests/airplay`、`coverage.include` 指向 `src/services/airplay/**`，跑必 `No test files found`。CI 早已不引用它，属孤立死配置。
+- **删除 `backend/scripts/sendspin-client-sim.mjs`**：仍 `import` 已删的 `services/sendspin/{handshake,constants,util,framing}.js`，直接运行必 `ERR_MODULE_NOT_FOUND`。它不在 `tsc` 检查范围（`.mjs`），所以此前没有任何门禁能暴露它。
+- **清掉 `vitest.config.ts` 与 `vitest.coverage.renderer.config.ts` 里的死路径**：`src/services/sendspin/**/*.test.ts`、`tests/{airplay,dlna,sendspin}`、`src/services/{airplay,dlna,sendspin}/{protocolPlayer,control}.ts`。文件不存在时 v8 会按 0% 计入分母，是日后突然假红的隐患。
+- **`TransportBackendMode` 用 `"none"` 取代 `"native"`**：`"native" | "ma"` → `"ma" | "none"`，`normalizeMaConfig` 未配置时返回 `backend="none"`。行为不变（全仓无任何 native 运行时启动点），但旧字面量让「MA 未配置」读起来像「仍在用 native」，与 SPEC §1.9 负面清单第 14 条冲突；`none` 明确表示「没有渲染后端」，不是降级态。
+- **四份仍自称「权威现状 / 唯一事实来源」的文档加退役横幅**：`airplay-权威方案文档.md`、`sendspin-权威方案文档.md`、`group-权威方案文档.md`、`播放链路与队列流转权威文档-20261114.md`。正文描述的是已整树删除的 RAOP 子进程、Sendspin 组泵、桥接环与 DLNA SOAP 传输，角色声明一并改为「历史协议参考」；`sendspin-权威方案文档.md` 里推荐 `sendspin-client-sim.mjs` 的段落同步标注为已失效。
+
+### 闸门
+
+- `tsc --noEmit` 与 `tsc -p tsconfig.scripts.json` 均 0 error；`run-all-guards.mjs` 34 个全 PASS；定向 `tests/ma` + `tests/player/maPauseResume.test.ts` 21 文件 / 168 用例全过；渲染器覆盖率门禁 46 文件 / 448 用例、functions 73.49%（阈值 72）；全量 vitest 485 文件 / 6406 用例 / 0 失败。
+
 ## [5.1.0] - 2026-12-10
 
 ### Feature 渲染与组同步全权交给 Music Assistant（native 链路整体删除）
