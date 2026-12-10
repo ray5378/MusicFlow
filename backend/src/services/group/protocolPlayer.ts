@@ -59,7 +59,7 @@ export function splitGroupMembers(groupId: string): { dlna: string[]; airplay: s
  *  playTarget「目标可播」判据与 QC 起播前复查用。
  *
  *  [A5 2026-12-10] 原实现有两条腿：MA 走设备快照、非 MA 走「DLNA 实时可达 +
- *  sendspin front ready」。native 运行时删除后 `backend==="native"` 只剩「MA 尚未
+ *  sendspin front ready」。native 运行时删除后 `backend==="none"` 只表示「MA 尚未
  *  配置」这一种状态（此时没有任何渲染器，投递必然失败），那条腿恒不成立 ⇒ 删除。
  *  ⚠️ DLNA 成员不参与本判定：组只收 airplay / sendspin 成员（DLNA 不可入组），
  *  历史裸 id 成员归 getOnlineMemberIds 管（/status 的 GENA 事件叠加层用）。 */

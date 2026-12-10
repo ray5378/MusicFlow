@@ -53,8 +53,9 @@ function readAllowlist(raw: unknown): readonly string[] {
 /** 把插件页保存的 config（任意 JSON）归一成稳定的 MaConfig。
  *
  *  判定口径：baseUrl 与 token 都非空、且控制模式不是 off，才算「已配置 MA」；
- *  此时 backend = "ma"，否则回落 "native"（此时不会启动任何 MA 运行时，
- *  播放器页保持为空，由插件页提示用户去配置）。 */
+ *  此时 backend = "ma"，否则为 "none"（没有渲染后端：不启动任何 MA 运行时，
+ *  播放器页保持为空，由插件页提示用户去配置）。v5.1.1 起 native 已整树删除，
+ *  "none" 是终点态而不是降级态 —— 不得在此分支恢复 MF 自建出流。 */
 export function normalizeMaConfig(raw: unknown): MaConfig {
   const source = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
   const baseUrl = readString(source.baseUrl);
@@ -62,7 +63,7 @@ export function normalizeMaConfig(raw: unknown): MaConfig {
   const control = readEnum(source.control, ["off", "observe", "on"], DEFAULTS.control);
   const configured = baseUrl.length > 0 && token.length > 0 && control !== "off";
   return {
-    backend: (configured ? "ma" : "native") as TransportBackendMode,
+    backend: (configured ? "ma" : "none") as TransportBackendMode,
     url: baseUrl || DEFAULTS.url,
     token,
     control,

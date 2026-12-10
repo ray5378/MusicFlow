@@ -89,10 +89,10 @@ function mkClient(overrides: Record<string, unknown> = {}): MaApiClient {
 }
 
 describe("配置与地址", () => {
-  it("默认 native;已配置时归一 token/allowlist/超时", () => {
-    expect(normalizeMaConfig({}).backend).toBe("native");
+  it("默认无渲染后端;已配置时归一 token/allowlist/超时", () => {
+    expect(normalizeMaConfig({}).backend).toBe("none");
     // 只填地址、没填 token → 仍未配置（播放器页保持为空）。
-    expect(normalizeMaConfig({ baseUrl: "http://10.0.0.2:8095" }).backend).toBe("native");
+    expect(normalizeMaConfig({ baseUrl: "http://10.0.0.2:8095" }).backend).toBe("none");
     const c = normalizeMaConfig({
       baseUrl: "http://10.0.0.2:8095",
       token: "abc",

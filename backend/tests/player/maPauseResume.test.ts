@@ -21,7 +21,7 @@ const flags = vi.hoisted(() => ({ ma: true }));
 vi.mock("../../src/services/ma/config.js", () => ({
   isMaBackend: () => flags.ma,
   loadMaConfig: () => ({
-    backend: flags.ma ? "ma" : "native",
+    backend: flags.ma ? "ma" : "none",
     url: "http://127.0.0.1:8095",
     token: "t",
     control: "on",
