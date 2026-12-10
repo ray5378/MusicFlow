@@ -2,6 +2,7 @@
 import type { Hono } from "hono";
 import { createLogger } from "../../utils/logger.js";
 import { isMaBackend } from "../../services/ma/config.js";
+import { readMaAirPlayPeerStatus } from "../../services/ma/airplayPeerStatus.js";
 import { getBridgePeerStatus } from "../../services/airplay/protocolPlayer.js";
 import { isRecentlyBridgeSettledDlnaPeer, raopSuppressDlnaResetAfterBridge } from "../../services/airplay/bridgeSettleMarks.js";
 import { releasePrefetchBucket } from "../../services/source/prefetchCache.js";
@@ -1629,6 +1630,40 @@ app.get("/v1/peers/:peerId/status", async (c) => {
     // 统一状态词表(与 dlna/sendspin/local 对齐):客户端 peer.dart 只认
     // PLAYING / PAUSED_PLAYBACK / TRANSITIONING;AirPlay 内部的 PAUSED / IDLE
     // 会让「已暂停」在 UI 上退化成「未在播」。翻译只在本 API 出口做(内部语义不变)。
+    // MA 渲染器模式下本进程没有 RAOP 会话，会话表恒空 ⇒ 改读 MA player（A① 2026-12-10）：
+    // 状态/进度来自 players/get + player_queues/get，音量静音来自 players/get 的
+    // volume_level / volume_muted（出处见 ma/airplayPeerStatus.ts 文件头）。
+    // 也正因为 MA 不走本进程的 sendspin 桥，下面那段「桥派生覆盖」必须整段跳过 ——
+    // 否则 10s 窗口内的陈旧桥状态会把 MA 的真实进度覆盖掉。
+    if (isMaBackend()) {
+      const ma = await readMaAirPlayPeerStatus(parsed.id);
+      const st: any = {
+        state: ma.state,
+        position: ma.position,
+        duration: ma.duration,
+        volume: ma.volume,
+        muted: ma.muted,
+        updatedAt: ma.updatedAt,
+        trackUri: ma.trackUri,
+        media: ma.media,
+      };
+      if (st.state === "PAUSED") st.state = "PAUSED_PLAYBACK";
+      else if (st.state === "IDLE") st.state = "STOPPED";
+      // 可听显示延迟(MA 路径同样适用:曲末交接窗口由 MF 的泵持有旧曲 tail)。
+      const maHold = getQueueController()?.displayHoldState?.(parsed.id);
+      if (maHold) {
+        st.media = maHold.media;
+        st.position = maHold.position;
+        st.duration = maHold.duration;
+        st.state = "PLAYING";
+      }
+      return c.json({
+        ...st,
+        ...capabilitiesFor(parsed.kind, parsed.id),
+        queueRevision: getQueueController().queueRevision(parsed.id),
+        speed: getQueueController().getPlaybackSpeed(parsed.id),
+      });
+    }
     const st: any = { ...getAirPlayPeerStatus(parsed.id) };
     // ★ 桥播放时 AirPlay 会话表恒空 ⇒ 改从 sendspin 泵派生(2026-11-10 240):
     //   单机桥取单机伪组泵,群组桥成员取群组泵;否则流转/起播成功后对外恒报

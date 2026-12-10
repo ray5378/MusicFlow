@@ -16,6 +16,22 @@ vi.mock("../../src/services/ma/config.js", () => ({
   isMaBackend: vi.fn(() => true),
 }));
 
+// A①：airplay /status 在 MA 模式下读 MA player（本文件默认 isMaBackend()=true）。
+// 默认桩返回「IDLE 空态」，形状与旧的 getAirPlayPeerStatus 一致，避免逐个用例重写。
+vi.mock("../../src/services/ma/airplayPeerStatus.js", () => ({
+  readMaAirPlayPeerStatus: vi.fn(async () => ({
+    state: "IDLE",
+    position: 0,
+    duration: 0,
+    volume: 0,
+    muted: false,
+    updatedAt: 1,
+    trackUri: "",
+    available: true,
+    media: undefined,
+  })),
+}));
+
 vi.mock("../../src/routes/api/shared.js", async (importOriginal) => {
   const actual = await importOriginal<Record<string, unknown>>();
   const { overrides } = await import("./_sharedFakes.js");
@@ -39,6 +55,7 @@ import {
 } from "../../src/services/airplay/bridgeSettleMarks.js";
 import { registerPeers } from "../../src/routes/api/peers.js";
 import { isMaBackend } from "../../src/services/ma/config.js";
+import { readMaAirPlayPeerStatus } from "../../src/services/ma/airplayPeerStatus.js";
 import {
   eventManager, fns, gm, groupService, pm, queueController, queueManager, resetPeersFakes,
 } from "./_peersFakes.js";
@@ -1181,7 +1198,25 @@ capabilities: ["play", "pause", "seek", "volume", "mute", "next_previous", "set_
     expect((await get("/v1/peers/group:g1/status")).status).toBe(500);
   });
 
-  it("airplay:直接回传 peer 状态", async () => {
+  it("airplay:MA 模式读 MA player 状态（A①，不再拿空会话表冒充 IDLE）", async () => {
+    fns.getAirPlayPeerStatus.mockClear();
+    vi.mocked(readMaAirPlayPeerStatus).mockResolvedValueOnce({
+      state: "PLAYING", position: 12, duration: 200, volume: 42, muted: false,
+      updatedAt: 1_700_000_000_000, trackUri: "http://x/s.ap", available: true,
+      media: { songId: "s" },
+    } as Any);
+    const body = await json(await get("/v1/peers/airplay:ap1/status"));
+    expect(body.state).toBe("PLAYING");
+    expect(body.position).toBe(12);
+    expect(body.duration).toBe(200);
+    expect(body.volume).toBe(42);
+    expect(body.media).toEqual({ songId: "s" });
+    // MA 下本进程没有 RAOP 会话：旧出口一次都不该被读到。
+    expect(fns.getAirPlayPeerStatus).not.toHaveBeenCalled();
+  });
+
+  it("airplay:native 模式（isMaBackend=false）仍直接回传 peer 状态", async () => {
+    vi.mocked(isMaBackend).mockReturnValueOnce(false);
     fns.getAirPlayPeerStatus.mockReturnValueOnce({ state: "PLAYING", media: { songId: "s" } });
     expect(await json(await get("/v1/peers/airplay:ap1/status"))).toEqual({
       state: "PLAYING",
@@ -1196,11 +1231,17 @@ capabilities: ["play", "pause", "seek", "volume", "mute", "next_previous", "set_
   });
 
   it("airplay:PAUSED / IDLE 在 API 出口归一成统一词表(客户端只认 UPnP 三态)", async () => {
+    // MA 通路：MA 的 PAUSED / IDLE 同样要在出口归一。
+    vi.mocked(readMaAirPlayPeerStatus).mockResolvedValueOnce({ state: "PAUSED" } as Any);
+    expect((await json(await get("/v1/peers/airplay:ap1/status"))).state).toBe("PAUSED_PLAYBACK");
+    vi.mocked(readMaAirPlayPeerStatus).mockResolvedValueOnce({ state: "IDLE" } as Any);
+    expect((await json(await get("/v1/peers/airplay:ap1/status"))).state).toBe("STOPPED");
+    // native 通路：同一套归一。
+    vi.mocked(isMaBackend).mockReturnValueOnce(false);
     fns.getAirPlayPeerStatus.mockReturnValueOnce({ state: "PAUSED", media: null });
     expect((await json(await get("/v1/peers/airplay:ap1/status"))).state).toBe("PAUSED_PLAYBACK");
-    fns.getAirPlayPeerStatus.mockReturnValueOnce({ state: "IDLE", media: null });
-    expect((await json(await get("/v1/peers/airplay:ap1/status"))).state).toBe("STOPPED");
     // 归一必须是拷贝:不得改写共享的内部状态对象。
+    vi.mocked(isMaBackend).mockReturnValueOnce(false);
     const shared: Any = { state: "IDLE", media: null };
     fns.getAirPlayPeerStatus.mockReturnValueOnce(shared);
     await get("/v1/peers/airplay:ap1/status");

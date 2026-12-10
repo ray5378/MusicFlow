@@ -85,6 +85,7 @@ import { startSendspinService, stopSendspinService, getSendspinFront, sendspinGr
 import { sendspinGroupName } from "../../services/sendspin/playerCore.js";
 import { getSendspinDeviceVolume, getSendspinDeviceVolumeLive } from "../../services/sendspin/peerVolume.js";
 import { isMaBackend } from "../../services/ma/config.js";
+import { readMaAirPlayPeerStatus } from "../../services/ma/airplayPeerStatus.js";
 import { peekMaPlayerVolume } from "../../services/ma/playerVolume.js";
 import { resolveContentSongs, songsToQueueItems } from "../../services/content.js";import { listFlows, createFlow, updateFlow, deleteFlow, getFlow, executeFlow, isFlowRunning } from "../../services/flows/index.js";
 import { runPlaylistAutoMatch } from "../../services/playlist/autoMatch.js";
@@ -545,6 +546,13 @@ export async function readPeerPositionSeconds(peerId: string): Promise<number | 
       return typeof st?.position === "number" && Number.isFinite(st.position) ? st.position : null;
     }
     if (parsed.kind === "airplay") {
+      // A①：MA 模式下 RAOP 会话表恒空、桥也不在本进程 ⇒ 位置一律读 MA player。
+      // 否则流转目标会拿到 0 从零起播（原注释「只读 RAOP 会把 8s 读成 0s」在 MA 下
+      // 是 100% 命中，不是边界情况）。
+      if (isMaBackend()) {
+        const ma = await readMaAirPlayPeerStatus(parsed.id);
+        return Number.isFinite(ma.position) ? ma.position : null;
+      }
       const st = getAirPlayPeerStatus(parsed.id);
       const pos = typeof st?.position === "number" && Number.isFinite(st.position) ? st.position : null;
       // 桥播放时 RAOP 恒 0（v4.15.15/v4.15.16 真机 A/B 确认）：只读 RAOP 会把 8s 的源
@@ -580,11 +588,17 @@ export async function readPeerCurrentSongId(peerId: string): Promise<string | nu
     if (parsed.kind === "dlna") st = await getDeviceStatus(parsed.id);
     else if (parsed.kind === "group") st = await getGroupStatus(parsed.id);
     else if (parsed.kind === "airplay") {
-      st = getAirPlayPeerStatus(parsed.id);
-      // 桥播放时 RAOP 没有 media（会话表为空）⇒ 用桥派生的当前曲校正队列下标。
-      if (!(st?.songId ?? st?.media?.songId)) {
-        const bridge = await readAirPlayBridgeStatus(parsed.id);
-        if (bridge?.media?.songId) st = { ...st, media: bridge.media };
+      // A①：MA 模式下当前曲从 MA 状态里的 media（由 MF 权威队列组装）取 ——
+      // lastCast 与桥派生在 MA 下都是空的。
+      if (isMaBackend()) {
+        st = await readMaAirPlayPeerStatus(parsed.id);
+      } else {
+        st = getAirPlayPeerStatus(parsed.id);
+        // 桥播放时 RAOP 没有 media（会话表为空）⇒ 用桥派生的当前曲校正队列下标。
+        if (!(st?.songId ?? st?.media?.songId)) {
+          const bridge = await readAirPlayBridgeStatus(parsed.id);
+          if (bridge?.media?.songId) st = { ...st, media: bridge.media };
+        }
       }
     }
     else if (parsed.kind === "sendspin") st = await getQueueController().getPlayerState(parsed.id);
