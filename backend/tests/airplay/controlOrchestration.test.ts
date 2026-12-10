@@ -542,19 +542,6 @@ describe("起播编排(startSession / castToAirPlayDevice)", () => {
     expect(S.stopDevicePlayback).not.toHaveBeenCalled();
   });
 
-  it("P1-09: 桥占用设备显式 native cast → 先拆桥接管,不再抛占用错误", async () => {
-    const d = dev({ id: "native-takeover-device" });
-    S.setDevices([d]);
-    C.registerBridgeOwner(d.id, "tok-bridge", "g-native");
-    try {
-      await expect(C.castToAirPlayDevice(castOpts(d.id))).resolves.toBeTruthy();
-      expect(C.isBridgeOwned(d.id)).toBe(false);
-      expect(C.getAirPlayStatus(d.id).playbackState).toBe(PlaybackState.PLAYING);
-    } finally {
-      C.clearBridgeOwner(d.id);
-    }
-  });
-
   it("baseUrl 缺失(无流地址也不传 streamUrl)→ 抛「未确定播放流地址」", async () => {
     S.setDevices([dev()]);
     S.getEffectiveBaseUrl.mockReturnValueOnce("");

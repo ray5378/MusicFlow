@@ -3175,17 +3175,11 @@ export class QueueController extends EventEmitter {
       log.warn("组状态查询失败,回退 position=0", { groupId, err: e?.message || e });
     }
     const startMs = position > 0 ? Math.round(position * 1000) : 0;
-    // D2/D7：桥开关开 → 新成员只允许加入组泵桥（从 pump ring 回填，与组同一时间线）；
-    // 桥路由不存在或建立失败一律显式失败，绝不回落 solo cast。
-    const bridgeOn = (await import("../airplay/control.js")).isAirplayBridgeEnabled();
+    // [L3-b-2 2026-12-10] MA-Only：桥路由编排已删除，新成员一律按 MA 播放器直连
+    // （起点编进 playMedia；D7「桥路由未激活不回落直连」随桥一起作废）。
     for (const deviceId of online) {
       try {
-        if (bridgeOn) {
-          const { bridgeJoinMember } = await import("../group/protocolPlayer.js");
-          if (!(await bridgeJoinMember(groupId, deviceId))) {
-            throw new Error("桥路由未激活或 bridgePrepare 失败（D7：不回落直连）");
-          }
-        } else {
+        {
           const outcome = resolveRendererDetailed(deviceId, PROTOCOL_AIRPLAY);
           if (!outcome.ok) throw rendererResolveThrow(outcome.error);
           const p = outcome.resolved.player;

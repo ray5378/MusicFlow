@@ -797,29 +797,11 @@ export async function alignGroupMembers(groupId: string, added: string[], remove
     });
   }
   if (apAdded.length > 0) {
-    // airplay 成员加入(Phase 5 §5.2):桥路由活跃 → bridgePrepare + 泵 ring 回填
-    // (不 rejoinMembersAirplay);legacy 路由 → 旧行为(cast 当前曲,起点编进 cast)。
-    // MAJ-07:bridgeJoin 失败 → 该设备回落 solo cast(与起播路径同口径)。
-    const { isBridgeRouteActive, bridgeJoinMember } = await import("../../services/group/protocolPlayer.js");
-    if (isBridgeRouteActive(groupId)) {
-      for (const d of apAdded) {
-        try {
-          const joined = await bridgeJoinMember(groupId, d);
-          if (!joined) throw new Error("桥路由未激活");
-        } catch (e: any) {
-          log.warn(`[group] ${groupId}: airplay 成员 ${d} 桥加入失败 → 回落 solo cast: ${e?.message || e}`);
-          getQueueController().rejoinMembersAirplay(groupId, [d]).catch((e2: any) => {
-            log.warn(`[group] ${groupId}: airplay 成员 ${d} solo 回落加入失败: ${e2?.message || e2}`);
-          });
-        }
-      }
-    } else {
-      // airplay 成员加入:同样 cast 当前曲,但起点编进**本次 cast**(起播即落位,
-      // AirPlay seek 是完整重建会话,绝不能先起播再 seek)。
-      getQueueController().rejoinMembersAirplay(groupId, apAdded).catch((e: any) => {
-        log.warn(`[group] ${groupId}: airplay 成员加入对齐失败: ${e?.message || e}`);
-      });
-    }
+    // [L3-b-2 2026-12-10] 桥路由编排已删除 ⇒ 一律走「cast 当前曲 + 起点编进本次 cast」
+    // （起播即落位；AirPlay seek 是完整重建会话，绝不能先起播再 seek）。
+    getQueueController().rejoinMembersAirplay(groupId, apAdded).catch((e: any) => {
+      log.warn(`[group] ${groupId}: airplay 成员加入对齐失败: ${e?.message || e}`);
+    });
   }
   // [MA-Only 2026-12-09] MA 承担组渲染与推流:组成员摘除由 ma/groups.ts 的
   // `players/cmd/set_members` 对账接管 —— MF 只改自己的 DB,MA 收到成员移除后
@@ -828,22 +810,9 @@ export async function alignGroupMembers(groupId: string, added: string[], remove
   //     240 实测摘两个 airplay 成员后 pid 325/332 常驻(sessions=0 空壳)。
   //   · RAOP TEARDOWN 打不到 MA 的 cliairplay 会话,等于白发一遍还留进程。
   const maOnly = isMaBackend();
-  for (const deviceId of apRemoved) {
-    if (maOnly) continue;
-    try {
-      // Phase 5 §5.2:桥路由活跃 → bridgeLeaveMember(bridgeStop + 摘泵句柄,设备
-      // 回到可 cast 状态);legacy 路由 → 旧行为(stopAirPlay)。
-      const { isBridgeRouteActive, bridgeLeaveMember } = await import("../../services/group/protocolPlayer.js");
-      if (isBridgeRouteActive(groupId)) {
-        await bridgeLeaveMember(groupId, deviceId);
-      } else {
-        const { stopAirPlay } = await import("../../services/airplay/control.js");
-        await stopAirPlay(deviceId);
-      }
-    } catch (e: any) {
-      log.warn(`[group] ${groupId}: airplay 成员 ${deviceId} 摘除断开失败: ${e?.message || e}`);
-    }
-  }
+  // [L3-b-2 2026-12-10] 桥路由编排已删除。MA 下成员摘除由 ma/groups.ts 的
+  // `players/cmd/set_members` 对账接管（见上方注释），本进程不再逐端断开 ——
+  // native 的 stopAirPlay 还会 ensureAirplayHost() fork 孤儿子进程，一并作废。
   // 摘完 airplay/dlna 成员后立刻让 MA 对账一次(debounce=0),把成员变更推给 MA
   // 的 syncgroup,比等 startMaGroupSync 的定时轮询快。
   if (maOnly && apRemoved.length + dlnaRemoved.length > 0) {

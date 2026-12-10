@@ -20,11 +20,6 @@ import {
   setMemberDelay,
 } from "../../services/group/delayCalib.js";
 import {
-  bridgeJoinMember,
-  isBridgeRouteActive,
-  rebuildBridgeRoutes,
-} from "../../services/group/protocolPlayer.js";
-import {
   isGroupDelayTestActive,
   startGroupDelayTest,
   stopGroupDelayTest,
@@ -167,27 +162,14 @@ app.put("/v1/groups/:id/delays", permMiddleware(PERM.RENDERER_USE), async (c) =>
       // 不重建会话、无静音）。10:49 曾把它禁用并把补偿改到投递 ts，导致补偿失效
       // 与起播错位，已回退。
       // 守卫 D9 要求的三段顺序：①成员原地 retime → ②重建组桥 → ③逐成员 join。
+      // [L3-b-2 2026-12-10] 原地 retime 是走 airplay 子进程 RPC 的；MA-Only 下
+      // supervisor 不运行 ⇒ 恒 false。补偿的权威落点已改为 MA syncgroup 锚点
+      // （member_delays_json 落库，见 docs/group-权威方案文档.md §延迟补偿）。
+      // native 的两条兜底（重建组桥 / 逐成员幂等 join）随桥路由编排一并删除。
       const live = await import("../../services/airplay/control.js")
         .then((m) => m.bridgeRebuildDelayDevice(devId, after * 1000))
         .catch(() => false);
-      if (live) {
-        rebuilt = 1;
-      } else if (isBridgeRouteActive(id)) {
-        try {
-          rebuilt = await rebuildBridgeRoutes(id);
-        } catch { /* 重建失败不影响保存结果:下次会话按新值建立 */ }
-      } else {
-        // 兜底自愈(2026-10-27):登记缺失(容器重启后 resume-active 恢复的桥/历史泄漏)
-        // 但组内桥在播 ⇒ 逐成员幂等 join。join 对「登记缺失」现场初始化路由、prepare
-        // 新会话(子进程自拆同设备旧会话)、泵 sync 停旧句柄起新句柄并回填 ——
-        // 补偿新值随新会话锚定立即生效,不再依赖登记是否幸运地存在。
-        for (const m of members) {
-          if (!m.startsWith("airplay:")) continue;
-          try {
-            if (await bridgeJoinMember(id, m.slice("airplay:".length))) rebuilt += 1;
-          } catch { /* 单成员失败不连累其余;其会话保持旧值直至下次重建 */ }
-        }
-      }
+      if (live) rebuilt = 1;
     }
   }
   return c.json({

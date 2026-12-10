@@ -520,7 +520,7 @@ import {
 } from "./services/ma/lifecycle.js";
 import { advertiseSendspinServer, unadvertiseSendspinServer } from "./services/sendspin/advertise.js";
 import { getAirPlayDevice, onAirPlayEvent, syncAirPlayDevicesFromMa } from "./services/airplay/discovery.js";
-import { splitGroupMembers, startBridgeRouteReconciler, getGroupStatus } from "./services/group/protocolPlayer.js";
+import { splitGroupMembers, getGroupStatus } from "./services/group/protocolPlayer.js";
 import { registerNotifySources } from "./services/notifySources.js";
 // AirPlay 设备统一由 MA 发现并写入同一份设备表：本进程不再启动 mDNS 服务。
 // 持久化/恢复保留(别名/禁用跨重启)；原生分支保留实现待阶段二删除。
@@ -700,10 +700,6 @@ startOrphanPruner();
 
 startFfmpegReconciler();
 
-// 桥路由对账(改法4):60s 周期「检测+摘除+warn」,收敛单侧孤儿(泵侧句柄/会话侧
-// token 与主进程路由登记不符)。幂等启动;第一版不做 rebuild 自动重建(触发条件单独评审)。
-startBridgeRouteReconciler();
-
 // 设备通知(音流页「通知」):设备列表由装配层注入(B1 边界)。
 // 掉线自动判定已随 MA-Only 摘除(2026-12-09):不再有周期扫描/链路探活/可用性快照。
 registerNotifySources({ listDevices: listAirPlayDevices });
@@ -867,33 +863,9 @@ async function gracefulShutdown(sig: string): Promise<void> {
         qc.stopPlayback(String(p.peerId));
       } catch { /* 单端失败不影响其它端 */ }
     }
-    // [2026-12-04] 优雅关停:逐个桥会话发 TEARDOWN 并**等设备回执**(并行;默认每台 3s、
-    // 总预算 6s)。确认接收端已正常挂断再走通用 stop/exit —— 避免 GGMM 这类脆固件
-    // 因 TCP 被硬断(RST)导致 AirPlay 守护进程挂掉、只留 mDNS 残留。
-    try {
-      const { listActiveBridgeTeardownTargets } = await import("./services/group/protocolPlayer.js");
-      const { teardownWithBudget, shutdownTeardownBudgetFromEnv } = await import("./services/airplay/shutdownTeardown.js");
-      const { airplaySupervisor } = await import("./services/airplay/supervisor.js");
-      const targets = listActiveBridgeTeardownTargets();
-      const budget = shutdownTeardownBudgetFromEnv();
-      if (targets.length > 0 && airplaySupervisor.isRunning()) {
-        const { outcomes, timedOut, elapsedMs } = await teardownWithBudget(
-          targets,
-          // [2026-12-04] 关停 ≠ 正常停止:活跃推流的会话只断开连接、不发 TEARDOWN。
-          // 240 实测:对播放中的 GGMM 发 TEARDOWN 后,设备音频口会拒连(ECONNREFUSED),
-          // RTSP 5000 随后关闭;跳过 TEARDOWN 在设备守护进程较新时可稳定续播,
-          // 但设备长时播放后退化状态仍可能失败(非充分条件)。空闲/暂停会话仍正常 TEARDOWN。
-          (t) => airplaySupervisor.rpc("bridgeStop", { token: t.token, skipTeardownIfStreaming: true }),
-          budget,
-        );
-        const okN = outcomes.filter((o) => o.ok).length;
-        const bad = outcomes.filter((o) => !o.ok);
-        log.info(`[shutdown] AirPlay TEARDOWN: ${targets.length} 台, 回执成功 ${okN}, 未确认 ${bad.length}, 用时 ${elapsedMs}ms${timedOut ? ", 总预算已到" : ""}`);
-        for (const o of bad) {
-          log.warn(`[shutdown] TEARDOWN 未确认 device=${o.deviceId} ${o.skipped ? "skipped(总预算)" : o.error ?? ""}`);
-        }
-      }
-    } catch { /* 关停收尾失败不阻塞退出 */ }
+    // [L3-b-2 2026-12-10] 桥会话 TEARDOWN 收尾随桥路由编排一并删除：MA-Only 下本进程
+    // 不持有任何桥会话（listActiveBridgeTeardownTargets 恒空、airplay 子进程不运行），
+    // 接收端挂断由 MA 的 cliairplay 自己收尾。此处只保留队列层面的 stop。
     await Promise.race([
       Promise.allSettled(cast.map((p) => qc.transport(String(p.peerId), "stop"))),
       new Promise((r) => setTimeout(r, 4000)),

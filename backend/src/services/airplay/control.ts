@@ -571,12 +571,9 @@ export async function bridgeNudgeDelayDevice(deviceId: string, deltaUs: number):
   const prevCum = bridgeCalibCumulativeUs.get(deviceId) ?? 0;
   const cum = prevCum + Math.round(deltaUs);
   bridgeCalibCumulativeUs.set(deviceId, cum);
-  let baseUs = 0;
-  try {
-    // groupIdOfBridgeMember 在 protocolPlayer(它静态 import 本文件)⇒ 动态 import 防环
-    const gid = await import("../group/protocolPlayer.js").then((m) => m.groupIdOfBridgeMember(deviceId));
-    if (gid) baseUs = Math.round(getMemberDelayMs(gid, `airplay:${deviceId}`) * 1000);
-  } catch { /* 基准读不到 ⇒ 只下发校准累计量 */ }
+  // [L3-b-2 2026-12-10] 桥路由编排删除后本进程不再有「设备 → 组」反查表；
+  // 用户补偿（member_delays_json）的唯一消费点已改为 MA syncgroup 锚点，这里从 0 起算。
+  const baseUs = 0;
   const target = baseUs + cum;
   const ok = await bridgeSetDelayDevice(deviceId, target);
   if (!ok) {
@@ -604,12 +601,8 @@ export async function bridgeNudgeDelayDevice(deviceId: string, deltaUs: number):
 export async function bridgeSetMemberSkewCorrection(deviceId: string, correctionUs: number): Promise<boolean> {
   const v = Number(correctionUs);
   if (!Number.isFinite(v)) return false;
-  let baseUs = 0;
-  try {
-    // groupIdOfBridgeMember 在 protocolPlayer(它静态 import 本文件)⇒ 动态 import 防环
-    const gid = await import("../group/protocolPlayer.js").then((m) => m.groupIdOfBridgeMember(deviceId));
-    if (gid) baseUs = Math.round(getMemberDelayMs(gid, `airplay:${deviceId}`) * 1000);
-  } catch { /* 无组上下文 ⇒ 只下发校准量 */ }
+  // [L3-b-2 2026-12-10] 同 bridgeNudgeDelayDevice：组上下文反查表随桥编排删除，从 0 起算。
+  const baseUs = 0;
   const target = baseUs + Math.round(v);
   const ok = await bridgeSetDelayDevice(deviceId, target);
   if (!ok) {
@@ -1680,19 +1673,8 @@ async function castUnlocked(opts: AirPlayCastOptions): Promise<{ mediaUri: strin
   if (ap2Gate) {
     throw new Error(ap2Gate);
   }
-  // [P1-09] native 优先(对齐 MA):显式原生 cast 到桥占用设备时,先停桥再接管,
-  // 不再直接拒绝(旧行为让用户无法从桥切回原生路径)。
-  if (isBridgeOwned(opts.deviceId)) {
-    const owner = bridgeOwners.get(opts.deviceId)!;
-    const groupId = owner.groupId;
-    const { releaseBridgeForNativeCast } = await import("../group/protocolPlayer.js");
-    const released = await releaseBridgeForNativeCast(opts.deviceId).catch(() => false);
-    // 组路由未命中 / 泵侧未确认 ⇒ 必须用原 token 兜底拆会话(否则与原生会话争设备)。
-    if (!released || isBridgeOwned(opts.deviceId)) {
-      await bridgeStopDevice(owner.token, opts.deviceId);
-    }
-    log.info(`[airplay] native cast 抢占桥设备 device=${opts.deviceId} group=${groupId ?? "-"} released=${released}`);
-  }
+  // [L3-b-2 2026-12-10] MA-Only 下本进程不持有桥会话（bridgeOwners 恒空），
+  // 「native cast 抢占桥设备」的整段编排随桥路由一并删除。
   if (isAirPlayForkMode()) {
     await castViaChild(opts);
     return { mediaUri: opts.streamUrl || "" };
@@ -1818,24 +1800,7 @@ export async function ensureAirplayHost(): Promise<void> {
       // 时由 handleAirplaySessionEnded 抑制过期 IDLE(见其注释)。
       onSessionEnded: (deviceId, info) =>
         void handleAirplaySessionEnded(deviceId, info?.loudnessStderr ?? "", undefined, info),
-      // Phase 5(§5.2):子进程崩溃重启成功后重建桥路由(原 token 重发 bridgePrepare,
-      // 泵侧 BridgeMember 退避重连同 socketPath 即接上,BOUNDARY{rehost} 新 generation)。
-      // 隔离模式：只重建崩掉那一台（其他设备不受影响）；
-      // 单宿主模型：没有 deviceId，保持整组重建。
-      onBridgeChildRestarted: (deviceId?: string) =>
-        void import("../group/protocolPlayer.js")
-          .then(async (m) => {
-            if (deviceId) {
-              await m.rebuildBridgeRouteForDevice(deviceId);
-              // 让泵侧只重置这一台的投递状态（清水位 + bulk 预灌），不动其他设备
-              await import("../sendspin/supervisor.js")
-                .then((sp) => sp.sendspinSupervisor.rpc("bridgeResetDelivery", { deviceId }))
-                .catch(() => undefined);
-            } else {
-              await m.rebuildBridgeRoutes();
-            }
-          })
-          .catch((err) => log.warn("桥路由重建失败(忽略)", { err: (err as Error)?.message || err })),
+      // [L3-b-2 2026-12-10] onBridgeChildRestarted（子进程重启重建桥路由）随桥编排删除。
       // 停播空闲回收(2026-11-11):子进程连续 ~3 分钟无 native/桥会话 → 直接停掉,
       // 下次投屏/建桥按 ensureAirplayHost 懒启动。停之前再核一次主进程侧事实
       // (镜像 native 会话 + 桥 owner 登记),避免与刚落地的投屏抢跑。
@@ -2294,23 +2259,11 @@ export function startAirPlayService(): void {
   startAirPlayDiscovery();
   onAirPlayEvent((e) => {
     if (e.type === "alive") {
-      // 设备上线(§5.2「重新上线按加入处理」):把桥补挂到正在播放的组 —— 与 byebye 对称。
-      // 2026-11-12 240 实测:容器重启后设备晚于起播被发现,旧实现没有上线补桥路径,
-      // AirPlay 成员整首静默、到下一首 playMedia 才出声。幂等,非组内成员/未播时零开销。
-      void import("../group/protocolPlayer.js")
-        .then((m) => m.notifyAirplayDeviceOnline(e.device.id))
-        .catch((err) => log.warn("桥设备上线补挂失败(忽略)", { deviceId: e.device.id, err: (err as Error)?.message || err }));
+      // [L3-b-2 2026-12-10] 设备上线补桥随桥编排删除（MA 下组内成员由 syncgroup 直接驱动）。
       return;
     }
     if (e.type === "byebye") {
-      // Phase 5(§5.2 桥设备离线):桥占用设备**不等重连** —— 立刻从全部活跃桥
-      // 路由摘除(bridgeStop + 清 owner,标 offline);设备重新上线按「加入」处理。
-      if (isBridgeOwned(e.id)) {
-        void import("../group/protocolPlayer.js")
-          .then((m) => m.notifyAirplayDeviceOffline(e.id))
-          .catch((err) => log.warn("桥设备离线摘除失败(忽略)", { deviceId: e.id, err: (err as Error)?.message || err }));
-        return;
-      }
+      // [L3-b-2 2026-12-10] 桥设备离线摘除随桥编排删除（本进程已无桥路由可摘）。
       // Device vanished → force-stop any active session.
       if (hasActiveSession(e.id)) void stopAirPlaySession(e.id);
     }

@@ -214,26 +214,13 @@ vi.mock("../../src/services/airplay/supervisor.js", () => ({
 }));
 
 import {
-  bridgeJoinMember,
-  bridgeLeaveMember,
-  createGroupProtocolPlayer,
-  getBridgeUnavailableReason,
   getGroupLeader,
   getGroupLeaderDeviceId,
-  getGroupStatus,
   getOnlineAirplayIds,
   getOnlineMemberIds,
   getOnlineSendspinIds,
   hasOnlineMember,
-  isBridgeRouteActive,
-  notifyAirplayDeviceOffline,
-  rebuildBridgeRoutes,
-  reconcileBridgeRoutesOnce,
-  resetBridgeRouteReconcilerForTest,
-  setBridgeRoutesForTest,
   splitGroupMembers,
-  startBridgeRouteReconciler,
-  stopBridgeRouteReconciler,
 } from "../../src/services/group/protocolPlayer.js";
 // S1:真实现 setter(mock 工厂 spread actual,同一模块实例 ⇒ 钩子对重试梯生效)。
 import { setBridgePrepareRetrySleepForTest } from "../../src/services/airplay/raopProbe.js";
@@ -282,12 +269,10 @@ beforeEach(() => {
   h.state.airStatus = [];
   h.state.groupPoll = { playing: true, paused: false, positionMs: 33_500, durationMs: 120_000 };
   h.state.front = null;
-  resetBridgeRouteReconcilerForTest();
   vi.clearAllMocks();
 });
 
 afterEach(() => {
-  resetBridgeRouteReconcilerForTest();
   setBridgePrepareRetrySleepForTest(null);
   vi.useRealTimers();
 });
@@ -381,174 +366,3 @@ describe("成员分桶与在线判定(按 kind 分派,不许拿单一缓存查�
     expect(hasOnlineMember("g1")).toBe(true);
   });
 });
-
-// ---------------------------------------------------------------------------
-describe("桥路由生命周期(§5.1 路由快照 / §5.2 流内成员变化 / §5.5 owner token)", () => {
-  const route = (deviceId: string, token = "tk0") => ({ deviceId, socketPath: `/tmp/b_${deviceId}_${token}.sock`, token, protocol: "raop" as const });
-
-  it("isBridgeRouteActive:无登记 false;登记后 true;复位后 false", () => {
-    expect(isBridgeRouteActive("g1")).toBe(false);
-    setBridgeRoutesForTest(new Map([["g1", [route("ap1")]]]));
-    expect(isBridgeRouteActive("g1")).toBe(true);
-    expect(isBridgeRouteActive("g2")).toBe(false);
-    resetBridgeRouteReconcilerForTest();
-    expect(isBridgeRouteActive("g1")).toBe(false);
-  });
-
-  it("bridgeJoinMember:该组无桥路由 → false(调用方回落 legacy join)", async () => {
-    await expect(bridgeJoinMember("g1", "ap1")).resolves.toBe(false);
-    expect(h.prepareCalls).toHaveLength(0);
-  });
-
-  it("bridgeJoinMember:桥总开关关闭 → false(纯 sendspin 组逐字节同旧行为)", async () => {
-    setBridgeRoutesForTest(new Map([["g1", [route("ap1")]]]));
-    h.state.bridgeEnabled = false;
-    await expect(bridgeJoinMember("g1", "ap2")).resolves.toBe(false);
-    expect(h.prepareCalls).toHaveLength(0);
-  });
-
-  it("bridgeJoinMember:设备已在路由内 → 幂等 true,不重复 prepare", async () => {
-    setBridgeRoutesForTest(new Map([["g1", [route("ap1")]]]));
-    await expect(bridgeJoinMember("g1", "ap1")).resolves.toBe(true);
-    expect(h.prepareCalls).toHaveLength(0);
-    expect(h.syncCalls).toHaveLength(0);
-  });
-
-  it("bridgeJoinMember:新设备 → bridgePrepare(带 groupId) + 推路由 + 泵侧 sync", async () => {
-    setBridgeRoutesForTest(new Map([["g1", [route("ap1", "tkA")]]]));
-    await expect(bridgeJoinMember("g1", "ap2")).resolves.toBe(true);
-    expect(h.prepareCalls).toHaveLength(1);
-    expect(h.prepareCalls[0]).toMatchObject({ deviceId: "ap2", protocol: "raop", groupId: "g1" });
-    expect(h.prepareCalls[0].token).toMatch(/^[0-9a-f]{24}$/); // 12B hex owner token
-    expect(h.syncCalls.at(-1)).toEqual({ gname: "ug:g1", devices: ["ap1", "ap2"] });
-    expect(isBridgeRouteActive("g1")).toBe(true);
-  });
-
-  it("bridgeJoinMember:prepare 失败 → 抛错(调用方按 MAJ-07 降级 solo cast)", async () => {
-    setBridgeRoutesForTest(new Map([["g1", [route("ap1", "tkA")]]]));
-    h.prepareFail.add("ap2");
-    await expect(bridgeJoinMember("g1", "ap2")).rejects.toThrow("prepare failed");
-  });
-
-  it("bridgeLeaveMember:无路由 / 设备不在路由内 → false(幂等)", async () => {
-    await expect(bridgeLeaveMember("g1", "ap1")).resolves.toBe(false);
-    setBridgeRoutesForTest(new Map([["g1", [route("ap1")]]]));
-    await expect(bridgeLeaveMember("g1", "apX")).resolves.toBe(false);
-    expect(h.bridgeStopCalls).toHaveLength(0);
-  });
-
-  it("bridgeLeaveMember:泵侧确认摘句柄后才 bridgeStop(设备回到可 cast 状态)", async () => {
-    setBridgeRoutesForTest(new Map([["g1", [route("ap1", "tkA"), route("ap2", "tkB")]]]));
-    h.state.syncConfirmed = true;
-    await expect(bridgeLeaveMember("g1", "ap1")).resolves.toBe(true);
-    expect(h.syncCalls.at(-1)).toEqual({ gname: "ug:g1", devices: ["ap2"] });
-    expect(h.bridgeStopCalls).toEqual([{ token: "tkA", deviceId: "ap1" }]);
-  });
-
-  it("bridgeLeaveMember:泵侧未确认(confirmed=false)→ 推迟 bridgeStop 交对账兜底", async () => {
-    setBridgeRoutesForTest(new Map([["g1", [route("ap1", "tkA")]]]));
-    h.state.syncConfirmed = false;
-    await expect(bridgeLeaveMember("g1", "ap1")).resolves.toBe(true);
-    expect(h.bridgeStopCalls).toHaveLength(0); // 不 unlink 活路径 ⇒ 不产生单侧孤儿
-  });
-
-  it("bridgeLeaveMember:sync 抛错同样推迟(吞错但不摘会话)", async () => {
-    setBridgeRoutesForTest(new Map([["g1", [route("ap1", "tkA")]]]));
-    h.state.syncThrows = true;
-    await expect(bridgeLeaveMember("g1", "ap1")).resolves.toBe(true);
-    expect(h.bridgeStopCalls).toHaveLength(0);
-  });
-
-  it("rebuildBridgeRoutes:原 token 重发 prepare;onlyGroupId 只重建该组;失败不计入", async () => {
-    setBridgeRoutesForTest(new Map([
-      ["g1", [route("ap1", "tkA"), route("ap2", "tkB")]],
-      ["g2", [route("ap3", "tkC")]],
-    ]));
-    await expect(rebuildBridgeRoutes()).resolves.toBe(3);
-    expect(h.prepareCalls.map((c) => c.deviceId)).toEqual(["ap1", "ap2", "ap3"]);
-    expect(h.prepareCalls[0]).toMatchObject({ token: "tkA", protocol: "raop", groupId: "g1" });
-
-    h.prepareCalls.length = 0;
-    h.prepareFail.add("ap2");
-    await expect(rebuildBridgeRoutes("g1")).resolves.toBe(1);
-    expect(h.prepareCalls.map((c) => c.deviceId)).toEqual(["ap1", "ap2"]);
-  });
-
-  it("notifyAirplayDeviceOffline:命中组的设备被摘除并计数,未命中不动作", async () => {
-    setBridgeRoutesForTest(new Map([
-      ["g1", [route("ap1", "tkA"), route("ap2", "tkB")]],
-      ["g2", [route("ap3", "tkC")]],
-    ]));
-    await expect(notifyAirplayDeviceOffline("ap9")).resolves.toBe(0);
-    await expect(notifyAirplayDeviceOffline("ap1")).resolves.toBe(1);
-    expect(h.bridgeStopCalls).toEqual([{ token: "tkA", deviceId: "ap1" }]);
-  });
-});
-
-// ---------------------------------------------------------------------------
-describe("桥路由对账(60s 周期,宽限两轮)", () => {
-  it("start/stop 幂等:重复 start 只挂一个定时器", () => {
-    startBridgeRouteReconciler(1000);
-    startBridgeRouteReconciler(1000);
-    stopBridgeRouteReconciler();
-    stopBridgeRouteReconciler(); // 再停不抛
-  });
-
-  it("孤儿句柄:首轮只登记,过宽限后才摘除(避免打断正在重锚的桥)", async () => {
-    vi.useFakeTimers();
-    vi.setSystemTime(new Date("2026-01-01T00:00:00Z"));
-    setBridgeRoutesForTest(new Map());
-    h.state.bridgeStatus = [{ group: "ug:g1", deviceId: "ap9" }];
-
-    await reconcileBridgeRoutesOnce();
-    expect(h.detachCalls).toEqual([]); // 首见只登记
-
-    vi.setSystemTime(new Date("2026-01-01T00:00:30Z")); // 未过宽限
-    await reconcileBridgeRoutesOnce();
-    expect(h.detachCalls).toEqual([]);
-
-    vi.setSystemTime(new Date("2026-01-01T00:01:30Z")); // 过宽限
-    await reconcileBridgeRoutesOnce();
-    expect(h.detachCalls).toEqual([["ug:g1", "ap9"]]);
-  });
-
-  it("登记内设备不摘;supervisor 未运行则跳过 airplay 侧", async () => {
-    setBridgeRoutesForTest(new Map([["g1", [{ deviceId: "ap1", socketPath: "/tmp/b", token: "tkA", protocol: "raop" }]]]));
-    h.state.bridgeStatus = [{ group: "ug:g1", deviceId: "ap1" }];
-    h.state.airStatus = [{ deviceId: "ap1", token: "tkA" }];
-    h.state.supervisorRunning = false;
-    await reconcileBridgeRoutesOnce();
-    await reconcileBridgeRoutesOnce();
-    expect(h.detachCalls).toEqual([]);
-    expect(h.bridgeStopCalls).toEqual([]);
-  });
-
-  it("airplay 侧孤儿会话(同设备换 token):过宽限后 bridgeStop 摘除", async () => {
-    vi.useFakeTimers();
-    vi.setSystemTime(new Date("2026-01-01T00:00:00Z"));
-    setBridgeRoutesForTest(new Map([["g1", [{ deviceId: "ap1", socketPath: "/tmp/b", token: "tkNew", protocol: "raop" }]]]));
-    h.state.supervisorRunning = true;
-    h.state.airStatus = [{ deviceId: "ap1", token: "tkOld" }];
-    h.state.bridgeStatus = [];
-
-    await reconcileBridgeRoutesOnce();
-    vi.setSystemTime(new Date("2026-01-01T00:01:30Z"));
-    await reconcileBridgeRoutesOnce();
-    expect(h.bridgeStopCalls).toEqual([{ token: "tkOld", deviceId: "ap1" }]);
-  });
-});
-
-// ---------------------------------------------------------------------------
-
-// ---------------------------------------------------------------------------
-
-// ---------------------------------------------------------------------------
-// S1(2026-10-30 全屋 HiVi 无声事故):容器重建后 MUZO 固件保留对旧容器的半开
-// RTSP 会话,新握手 ANNOUNCE/SETUP 即 `read ECONNRESET`;旧行为直接回落 solo cast
-// (同一条握手必挂)= 设备静默,唯一救法曾是人工 stop→等 10s→play。
-// 落地:握手失败 → TEARDOWN 探测(子进程新连接,454 无害)→ 5s/15s 退避重试。
-
-// ---------------------------------------------------------------------------
-// R1(2026-10-30 容器重启后续播无声):activeBridgeRoutes 是进程内 Map,重启后为空;
-// resume() 旧实现假设桥还活着 ⇒ 只 fanOut DLNA + 组泵,AirPlay 桥无人重建 ⇒ 泵只推
-// WS,桥成员全程静默,必须切歌(cast)才恢复。方案 A:resume 前补建路由 + bridgeSync 补挂。
