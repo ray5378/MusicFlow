@@ -749,13 +749,10 @@ export async function castToDevice(opts: CastOptions): Promise<{ mediaUri: strin
   // Linkplay/HiVi 类设备同时暴露 DLNA + AirPlay,音频输入互斥:若 AirPlay RAOP 会话
   // 残留(未 TEARDOWN 或 ffmpeg 卡死),DLNA SetAVTransportURI+Play 后设备"显示在播"
   // 但音频被 AirPlay 通道占用 → 无声且进度走。动态 import 避免 dlna↔airplay 循环依赖。
-  try {
-    const apHost = new URL(device.location).hostname;
-    const { stopAirPlaySessionsForHost } = await import("../airplay/control.js");
-    await stopAirPlaySessionsForHost(apHost);
-  } catch (e: any) {
-    log.warn("[cast] 双协议互斥:停止同 host AirPlay 会话失败(忽略)", { deviceId: opts.deviceId, err: e?.message || e });
-  }
+  // [L3-b-2 2026-12-10] 同 host AirPlay 会话的停止动作随 native 会话删除：MA-Only 下
+  // AirPlay 会话在 MA 的 airplay provider 里，本进程既看不到也停不了。设备切换输入
+  // 由 MA 侧的互斥（其 airplay provider 与 DLNA 输出竞争同一设备）负责。
+
   const { token, streamUrl: castUrl } = createCastSession(opts.songId, opts.deviceId, opts.baseUrl);
   // 倍速(2026-11-14):出流由 ffmpeg 的 atempo 生成,1.5x 时 60s 内容只占 40s 输出流。
   // 因此 **URL 里的 timeOffset 必须换成输出流秒**(内容秒 / 倍速),否则 1.5x 下
@@ -1078,14 +1075,9 @@ export async function stopDevice(deviceId: string): Promise<void> {
   //   reset → stopDevice → 设备收到 DLNA Stop ⇒ AirPlay 刚出声就静音,
   //   而服务端进度继续走(用户观感「有进度无声,拖一下进度又有声」)。
   //   此时只做本地收尾(标记 STOPPED),设备传输交给 AirPlay 会话。
-  let siblingAirPlay = false;
-  try {
-    // host 取 `avTransportUrl`(必存在,前面已校验):`location` 在部分缓存/持久化
-    // 记录里可能缺失,用它算 host 会得到空串 → 守卫静默失效。
-    const host = new URL(device.avTransportUrl).hostname;
-    const { hasActiveAirPlaySessionForHost } = await import("../airplay/control.js");
-    siblingAirPlay = hasActiveAirPlaySessionForHost(host);
-  } catch { /* 判定失败按旧口径停 */ }
+  // [L3-b-2 2026-12-10] 同 host AirPlay 会话判定随 native 会话删除：MA-Only 下
+  // 本进程的 airplay 会话表恒空 ⇒ 恒 false（原实现的等价结果，但不再需要动态 import）。
+  const siblingAirPlay = false;
   if (siblingAirPlay) {
     log.info(`[DLNA][Stop] ${deviceId} 同 host AirPlay 会话在播 → 跳过设备 Stop(防误杀 AirPlay 输出)`);
     getEventManager().setTransportState(deviceId, "STOPPED");

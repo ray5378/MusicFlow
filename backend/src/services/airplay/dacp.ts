@@ -175,9 +175,11 @@ dacpRoutes.all("/:command", async (c) => {
       db = queryVol;
     }
     try {
-      const { adoptAirPlayVolumeFromDevice } = await import("./control.js");
-      const result = await adoptAirPlayVolumeFromDevice(deviceId, db);
-      log.info(`DACP ${command} → ${result} device=${deviceId} db=${db}`);
+      // [L3-b-2 2026-12-10] native 的音量回写（adoptAirPlayVolumeFromDevice → 会话
+      // SET_PARAMETER 回声去重 → 写 deviceState）随 native 会话删除。MA-Only 下设备音量
+      // 由 MA 的 airplay provider 自己维护，MF 侧只确认收到（否则设备会重试 DACP）。
+      log.info(`DACP ${command} 已确认（MA 侧维护音量）device=${deviceId} db=${db}`);
+      void db;
       return c.body(null, 200);
     } catch (e: any) {
       log.warn(`DACP ${command} 失败 device=${deviceId}: ${e?.message || e}`);

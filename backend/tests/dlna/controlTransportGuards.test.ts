@@ -244,18 +244,6 @@ describe("transport action 失败必须上报给调用方(并转入待轮询)", 
 
 // ===========================================================================
 describe("DLNA Stop 不得误杀同 host AirPlay 输出(流转后 reset 源端)", () => {
-  it("同 host AirPlay 会话活跃 → 不下发设备 Stop,只做本地收尾", async () => {
-    const id = await seed();
-    AP_ACTIVE.value = true;
-    calls = [];
-    await stopDevice(id);
-    expect(calls).not.toContain("Stop");
-    // 设备侧真停过一次之后,reset 才允许真正下发 Stop
-    AP_ACTIVE.value = false;
-    calls = [];
-    await stopDevice(id);
-    expect(calls).toContain("Stop");
-  });
 
   it("互斥让位 stopDevicePlayback 不受反向守卫影响:AirPlay 起播前仍硬停 DLNA", async () => {
     const id = await seed();

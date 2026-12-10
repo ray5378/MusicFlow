@@ -2507,3 +2507,24 @@ if (contentEnded && !continuityDrainSkip) { …covered 排空(水位精算)… }
 
 原判据 `!this.prefetch && !this.prefetchInFlight`(预取帧占 ts 时不介入)已删,
 现在只要 `endedNaturally && nextSongId !== ""` 就介入 —— 不再有「预取帧同 ts 重叠」这个例外。
+
+
+## 2026-12-10 L3-b-2 增补:自愈转接链路断开（`bridgeSelfhealAction` 变空操作）
+
+**结论**:sendspin 泵进程发出的 `bridgeSelfhealAction` 事件，主进程侧原先经
+`airplay/selfhealExec.ts` 落到 `control.ts` 的桥 RPC（`bridgeRebuildDelay` /
+`bridgeReanchorDevice` / `bridgeLightRestart` 等）。标定对象（native 桥会话）已随
+L3-b-2 删除，故 `services/sendspin/supervisor.ts` 的 `case "bridgeSelfhealAction"`
+改为**直接 return**（不再 `import("../airplay/selfhealExec.js")`），`selfhealExec.ts`
+文件本身已删除。
+
+**影响面**:仅「桥会话自愈」这一条。泵侧的传输自愈（重传/DLNA 式判活/裁环）不经过这条
+链路，未受影响。
+
+⚠️ `src/services/sendspin/ipcProtocol.ts:117` 与 `src/services/sendspin/selfhealBus.ts:6`
+的注释仍提到 `airplay/selfhealExec` 作为历史路由说明（保留原注释以便对照 MA 的对齐口径），
+**该文件已不存在**，不要按注释去找实现。
+
+**后续（L3-c 前置条件，尚未开工）**:`services/sendspin` 整棵树（约 1.8 万行）的删除需要
+MA 侧先给出等价的 status / dsp 读面。在那之前泵进程继续存在，本增补只切断它的
+「求主进程桥自愈」出口。

@@ -3027,3 +3027,80 @@ v4.15.10 加的 1500ms 边界容差只挡住了「接不住还硬跳」那 13%,*
 | 两个曲末边界(23:10:41、23:12:34) | covered 零灌静音 / continuity 接续,**均 0 FLUSH、0 seek** |
 | `servo` 最大间隔 | 2251ms(周期 2.0s + 相位 0.25s) |
 | 仅有的 2 次 FLUSH | 23:06:50~53 冷启动首播(`warm=false`,建会话必需) |
+
+
+## 2026-12-10 L3-b-2 增补:native AirPlay 传输与桥包装整块删除（control.ts 2326→663 行）
+
+**结论**:本进程不再承担任何 AirPlay 播放传输。RAOP/RTSP 握手、加密 RTP 推流、ffmpeg 解码编排、DACP 音量回写、桥接 prepare/stop、owner 登记、会话表与 fork 子进程，**全部删除**。实际播放由 MA 的 airplay provider（`cliairplay`）承担：它直接拉本进程的 `/rest/airplay/stream` 与 `/rest/membuf`，MF 只「管源」。
+
+### 1. 删除的源文件（6 个，1103 行）
+
+| 文件 | 行数 | 原职责 |
+|---|---:|---|
+| `services/airplay/supervisor.ts` | 303 | fork 子进程句柄 + `airplaySupervisor.rpc` 主进程镜像 |
+| `services/airplay/memberSkew.ts` | 354 | 跨成员出声偏移测量与自动重锚（P1-04） |
+| `services/airplay/raopProbe.ts` | 313 | OPTIONS/TEARDOWN 探活 + prepare 重试梯的退避 |
+| `services/airplay/bridgeRecovery.ts` | 151 | 桥自愈动作派发 |
+| `services/airplay/dataPlaneLiveness.ts` | 146 | 数据面存活/重握手判定 |
+| `services/airplay/selfhealExec.ts` | 36 | sendspin 自愈 → control RPC 的转接 |
+
+（L3-b-2 第一步另删 `services/airplay/shutdownTeardown.ts`，111 行。）
+
+### 2. `control.ts` 删除的导出（函数级）
+
+`AirPlayCastOptions`、`ActiveSession`、`sessions`、`sessionSpeedMeta`、`lastCast`、
+`noteLocalVolumeCommand`、`toLoopbackAirPlayStreamUrl`、`withPlaybackOffset`、
+`hasActiveSession`、`isAirplayBridgeEnabled`、`registerBridgeOwner`、`bridgeOwnerGroupOf`、
+`clearBridgeOwner`、`isBridgeOwned`、`bridgeOwners`、`bridgePrepareDevice`、
+`bridgeSetDelayDevice`、`bridgeCalibCumulativeUs`、`bridgeNudgeDelayDevice`、
+`bridgeSetMemberSkewCorrection`、`bridgeRebuildDelayDevice`、`bridgeReanchorDevice`、
+`bridgeStopDevice`、`bridgeDebugReconnect`、`bridgeDebugMarkRecovery`、`bridgeLightRestart`、
+`bridgeManualDevice`、`stopSession`、`hasActiveAirPlaySessionForHost`、
+`stopAirPlaySessionsForHost`、`stopAirPlaySession`、`yieldSiblingDlnaForAirPlay`、
+`startSession`、`runStream`、`buildAp2BridgePayload`、`castViaChild`、`castUnlocked`、
+`castToAirPlayDevice`、`getAirPlayMediaUri`、`handleAirplaySessionEnded`、
+`ensureAirplayHost`、`pauseAirPlay`、`resumeAirPlay`、`stopAirPlay`、`seekAirPlay`、
+`seekUnlocked`、`dlnaPeerOfAirPlay`、`setAirPlayVolume`、`setAirPlayMuted`、
+`isAppleAirPlayDevice`、`adoptAirPlayVolumeFromDevice`、`applyVolumeDb`、
+`SessionView`、`sessionView`、`sessionViewRaw`、`raopEtForDevice`。
+
+### 3. 保留的读面与准入（本文件现在的全部职责）
+
+- 设备列表与能力：`listAirPlayDevices` / `hasAirPlayDevice` / `isAirPlayEnabled`
+  —— 选择器与群组候选的唯一数据源；
+- 状态回显：`getAirPlayStatus` / `getAirPlayPeerStatus` —— **纯读面**：
+  `playbackState` 恒 `IDLE`、`position`/`duration` 恒 0，音量与静音取持久库值
+  （`volumeStateOf`）；播放态由 MA 读面（`services/ma/airplayPeerStatus.ts`）优先提供。
+  `trackUri` 恒 `""`。
+- AP2 配对：`pairAirPlayDevice` / `getAirPlayControllerId` / `selectAirPlayBridgeProtocol` /
+  `isAirPlayHiresEligible` / `isAirPlayMemberSelectable` / `getAirPlayCastGateError`；
+- 服务启停：`startAirPlayService`（= 置位 + `startAirPlayDiscovery()`，不再订阅 alive/byebye）
+  / `stopAirPlayService`（清内存态 → 移除 peer → 注销 player → 停发现 → 逐个移除设备）；
+- `makeProducer` / `killDecoder` 仍从本模块转出（本地播放链路 `services/audio/flow.ts` 在用）。
+
+### 4. 两处语义变更（真机实测驱动，不得回退）
+
+- **DACP 音量回写** → 改为「只确认收到」：native 的
+  `adoptAirPlayVolumeFromDevice → 会话 SET_PARAMETER 回声去重 → 写 deviceState` 链路随
+  会话删除。MA-Only 下设备音量由 MA 的 airplay provider 自己维护，MF 侧仍必须
+  回 200（否则设备会持续重试 DACP）。`dacp.ts` 现只 `log.info(...已确认（MA 侧维护音量）)`。
+- **`setAirPlayMuted` 删除** → 它只改本进程的音量态，设备根本不静音（2026-12-10 240
+  实测）。`routes/api/peers.ts` 的单机与组内 airplay 静音分支均改为：
+  `isMaBackend()` 为 false 时**明确失败**（rejected promise → allSettled 汇总成 502 /
+  部分成功），不再假装成功。MA 是唯一真源（`players/cmd/volume_mute`、
+  `players/cmd/group_volume_mute`）。
+
+### 5. 设备台账接线（重要回归点）
+
+整文件重建时曾漏掉 `setAirPlayDeviceAccess(...)` / `setAirPlayRuntimeCleanup(...)`
+注入块 —— 后果是 `deviceRegistry/airplayRecords.ts` 的 `requireAccess()` 直接抛
+「AirPlay 设备台账未接线」，`deleteAirPlayDeviceRecord` / `setAirPlayAlias` /
+`setAirPlayDisabled` 全部不可用（由 `tests/airplay/ap2HapCredentials.qa.test.ts` 抓住）。
+现已在 `volumeStateOf` 之后恢复该块，且一律用 thunk 包裹（partial mock 不在 import 期炸）。
+
+⚠️ **本文档正文所有指向 `control.ts:296/319/326/356/373/404/826/922/936/1021/1033/1058/1072/1177/1205/1278/1321/1351` 的行号，
+以及 §11.1 索引表、D9/B-1/A-3/F-1~F-3/E-3 等缺陷行里的 `bridgePrepareDevice` /
+`castToAirPlayDevice` / `setAirPlayMuted` / `airplaySupervisor.rpc` 描述，均已失效**，
+仅作历史根因记录保留。桥接 A/V 标定（按成员）在 MF 侧已无实现：`bridgeAnchorShiftUs`
+的消费点（`sendspin/server.ts` 投递窗口/时戳位移）仍在，但桥会话本身由 MA 建立，
+MF 不再有 `bridgePrepareDevice→anchorShiftUs` 这条注入路径。

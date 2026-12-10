@@ -1,23 +1,27 @@
 #!/usr/bin/env node
-// ==================== AirPlay ↔ DLNA 双协议互斥守卫 ====================
+// ==================== AirPlay ↔ DLNA 双协议互斥守卫（MA-Only 版）====================
 //
-// 契约:AirPlay 起播前必须让**同一物理设备**(同 host 的 DLNA renderer)彻底让出音频输入,
-// 且必须做**两件事**缺一不可:
-//   ① 冻结该 DLNA 队列的自动推进(QueueController.stopPlayback);
-//   ② 对同 host 的 DLNA renderer 下发 SOAP Stop + 清内存媒体态(stopDevicePlayback)。
+// 历史（保留根因，别删）:AirPlay 起播前必须让同一物理设备(同 host 的 DLNA renderer)
+// 彻底让出音频输入,且必须做两件事缺一不可:① 冻结该 DLNA 队列的自动推进
+// (QueueController.stopPlayback);② 对同 host 的 DLNA renderer 下发 SOAP Stop + 清内存
+// 媒体态(stopDevicePlayback)。只做 ② 会造成二阶反杀:设备 Stop 后经 GENA 上报 IDLE,
+// 而 DLNA 队列仍 active → PlaybackTracker 判「自然放完」→ advance → 重新 castToDevice
+// → 互斥再 TEARDOWN 掉刚建立的 AirPlay 会话。用户可见 =「AirPlay 刚出声约 1 秒就被
+// 切走」。破坏完全静默,不报错不崩溃。
 //
-// 为什么必须在 CI 钉死(2026-10-20 实测二阶反杀):
-//   AP1 修复后 AirPlay 已能出声,但首轮仅 129 chunks / 1.0s 就被打断,日志为
-//   `双协议互斥:DLNA 播放前停止同 host AirPlay 会话`。根因不是设备,而是只做了 ②:
-//   设备 Stop 后经 GENA 上报 IDLE,而 DLNA 队列仍 active,PlaybackTracker 把它判成
-//   「这首自然放完」→ advance → 重新 castToDevice → castToDevice 的互斥再 TEARDOWN
-//   掉刚建立的 AirPlay 会话。用户可见症状 =「AirPlay 刚出声约 1 秒就被切走/断开」。
+// 2026-12-10 L3-b-2：这套互斥的**实现主体已整块删除**。MA-Only 下 MF 不持有任何
+// AirPlay 会话(RAOP/RTSP 握手、RTP 推流、ffmpeg 解码全在 MA 的 airplay provider),
+// 因此:
+//   · `yieldSiblingDlnaForAirPlay`（正向互斥助手）、`stopAirPlaySessionsForHost` /
+//     `hasActiveAirPlaySessionForHost` / `stopAirPlaySession`（反向互斥取值面）已删；
+//   · `dlna/control.ts::castToDevice` 不再可能「停掉同 host AirPlay 会话」——
+//     它连会话表都读不到。互斥责任整体移交 MA（MA 自己的 airplay provider 知道
+//     它在哪些 host 上出流）。
 //
-// 破坏完全是静默的:不报错、不崩溃,只是「刚出声就没声了」,手测极易误判为设备/网络问题。
-//
-// 两个方向都要保住:
-//   · AirPlay 起播 → 停并冻结同 host DLNA(本文件 R1–R3);
-//   · DLNA 起播  → 停同 host AirPlay 会话(dlna/control.ts,R4/R5)。
+// 本守卫的职责因此**反转**：从「钉死互斥必须实现」变成「钉死已删实现不得复活」。
+// 为什么仍要在 CI 钉：任何人凭旧文档/旧注释把 `castToAirPlayDevice` 或
+// `stopAirPlaySessionsForHost` 加回 MF，都会造出「MA 在出流、MF 也在出流」的双写
+// 撕裂态 —— 症状同样是无声/被切走，且比原来更难定位（两套会话互相拆台）。
 //
 // 零依赖 node 脚本,挂 ci.yml 的守卫 job(与 check-* 系列同款)。
 import { readFileSync } from "node:fs";
@@ -40,71 +44,50 @@ function check(name, ok, detail) {
     console.log("  ✗ " + name + (detail ? " —— " + detail : ""));
   }
 }
+const count = (hay, needle) => hay.split(needle).length - 1;
 
 const apCode = stripComments(read(AIRPLAY));
 const dlnaCode = stripComments(read(DLNA));
-const count = (hay, needle) => hay.split(needle).length - 1;
 
-console.log("===== R1 单一助手:同 host DLNA 互斥只能有一处实现 =====");
-const helperStart = apCode.indexOf("async function yieldSiblingDlnaForAirPlay");
-const helperEnd = apCode.indexOf("async function startSession");
-const helper = helperStart >= 0 && helperEnd > helperStart ? apCode.slice(helperStart, helperEnd) : "";
-check("存在统一助手 yieldSiblingDlnaForAirPlay", helper.length > 0, "未找到该函数声明");
-check(
-  "助手内冻结同 host DLNA 队列(getQueueController().stopPlayback)",
-  /getQueueController\(\)\s*\.\s*stopPlayback\(/.test(helper),
-  "助手内未调用 getQueueController().stopPlayback(...)",
-);
-check(
-  "助手内下发 SOAP Stop(stopDevicePlayback)",
-  /stopDevicePlayback\(/.test(helper),
-  "助手内未调用 stopDevicePlayback(...)",
-);
-const iFreeze = helper.indexOf("stopPlayback(");
-const iStop = helper.indexOf("stopDevicePlayback(");
-check(
-  "助手内顺序:先冻结队列,再 SOAP Stop(GENA 事件异步回投,冻结必须抢在前面)",
-  iFreeze >= 0 && iStop > iFreeze,
-  `freeze@${iFreeze} stop@${iStop}(冻结必须在前)`,
-);
-check(
-  "助手经动态 import 取 QueueController(避免 airplay↔player↔dlna 静态循环依赖)",
-  /await\s+import\("\.\.\/player\/index\.js"\)/.test(helper),
-  "助手内未见 `await import(\"../player/index.js\")`",
-);
+console.log("===== R1 native 互斥/会话入口不得在 airplay/control.ts 复活 =====");
+const FORBIDDEN_AP = [
+  "yieldSiblingDlnaForAirPlay",
+  "stopAirPlaySessionsForHost",
+  "hasActiveAirPlaySessionForHost",
+  "stopAirPlaySession",
+  "castToAirPlayDevice",
+  "castViaChild",
+  "startSession",
+  "handleAirplaySessionEnded",
+];
+for (const sym of FORBIDDEN_AP) {
+  check(
+    `control.ts 未导出 ${sym}(MA-Only:本进程无 AirPlay 会话)`,
+    !new RegExp(`export\\s+(async\\s+)?function\\s+${sym}\\s*\\(`).test(apCode),
+    `又导出了 ${sym}`,
+  );
+}
 
-console.log("===== R2 两个起播入口都必须经过该助手 =====");
+console.log("===== R2 dlna/control.ts 不得再「停同 host AirPlay 会话」=====");
+// 反向互斥的取值面已删：再出现动态 import airplay/control.js 去停会话 = 复活死路，
+// 且会在 MA 正在出流时把 MF 自己造出来的空会话当权威。
 check(
-  "startSession(in-proc)与 castViaChild(fork)各调用一次(共 2 处)",
-  count(apCode, "await yieldSiblingDlnaForAirPlay(opts.deviceId)") === 2,
-  `实际 = ${count(apCode, "await yieldSiblingDlnaForAirPlay(opts.deviceId)")} 处(应为 2)`,
+  "castToDevice 不再动态 import airplay/control.js 停会话",
+  !/await\s+import\("\.\.\/airplay\/control\.js"\)/.test(dlnaCode),
+  "castToDevice 内仍有 `await import(\"../airplay/control.js\")`",
+);
+check(
+  "dlna/control.ts 整体不再引用 stopAirPlaySessionsForHost",
+  count(dlnaCode, "stopAirPlaySessionsForHost") === 0,
+  `残留 ${count(dlnaCode, "stopAirPlaySessionsForHost")} 处`,
 );
 
-console.log("===== R3 常量断言:起播路径不得再出现「只停 SOAP、不冻队列」的裸实现 =====");
-// 把助手整段挖掉后,其余代码不该再有 stopDevicePlayback(...) —— 有了就是绕过助手的手写互斥。
-const apWithoutHelper = helper ? apCode.replace(helper, "//<helper>") : apCode;
+console.log("===== R3 互斥责任已移交 MA(不得在 MF 侧另起一套)=====");
+// 说明性断言：把「归 MA 管」的结论钉在代码注释里，防止后人把注释也删了只剩净代码。
 check(
-  "**常量断言**:助手之外无裸 stopDevicePlayback 调用(互斥只能走单一助手)",
-  count(apWithoutHelper, "stopDevicePlayback(") === 0,
-  `助手外残留 ${count(apWithoutHelper, "stopDevicePlayback(")} 处`,
-);
-
-console.log("===== R4 反向互斥(DLNA 起播 → 停同 host AirPlay 会话)仍在 =====");
-const castStart = dlnaCode.indexOf("export async function castToDevice");
-const castBody = castStart >= 0 ? dlnaCode.slice(castStart, castStart + 2000) : "";
-check("能定位到 dlna/control.ts 的 castToDevice", castBody.length > 0, "未找到 castToDevice");
-check(
-  "castToDevice 仍调用 stopAirPlaySessionsForHost(动态 import 避免循环依赖)",
-  /await\s+import\("\.\.\/airplay\/control\.js"\)/.test(castBody)
-    && /stopAirPlaySessionsForHost\(/.test(castBody),
-  "castToDevice 内未见动态 import + stopAirPlaySessionsForHost(...)",
-);
-
-console.log("===== R5 反向互斥的实现仍在 airplay/control.ts =====");
-check(
-  "仍导出 stopAirPlaySessionsForHost(返回被停会话 id 列表)",
-  /export\s+async\s+function\s+stopAirPlaySessionsForHost\s*\(/.test(apCode),
-  "airplay/control.ts 未导出 stopAirPlaySessionsForHost",
+  "dlna/control.ts 明确记录「互斥归 MA」的取舍",
+  /互斥|MA 侧|MA 的 airplay provider/.test(read(DLNA)),
+  "缺少互斥归属说明",
 );
 
 console.log("");
@@ -113,4 +96,4 @@ if (failures.length) {
   for (const f of failures) console.log("   - " + f);
   process.exit(1);
 }
-console.log("✓ AirPlay↔DLNA 双协议互斥守卫全部通过");
+console.log("✓ AirPlay↔DLNA 双协议互斥守卫(MA-Only)全部通过");

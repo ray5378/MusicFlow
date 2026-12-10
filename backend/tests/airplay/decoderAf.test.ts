@@ -49,39 +49,3 @@ describe("spawnDecoder 输入合规 + stderr", () => {
   }, 20_000);
 });
 
-describe("handleAirplaySessionEnded(P0-4 AirPlay 落点)", () => {
-  const GOOD = [
-    "ffmpeg version 7.1",
-    "[Parsed_loudnorm_0 @ 0x7f0e4c0] {\n\t\"input_i\" : \"-9.54\",\n\t\"input_tp\" : \"-1.02\"\n}",
-    "",
-  ].join("\n");
-
-  it("本地行入库、网络行丢弃、空 stderr 不炸", async () => {
-    const { handleAirplaySessionEnded } = await import("../../src/services/airplay/control.js");
-    const { db } = await import("../../src/db/index.js");
-    const { songs } = await import("../../src/db/schema.js");
-    const { eq } = await import("drizzle-orm");
-    const { loadAnalysis, deleteAnalysis } = await import("../../src/services/audio/analysisStore.js");
-    db.insert(songs).values({
-      id: "ap-local", title: "a", artist: "a", duration: 10,
-      path: "/music/ap.mp3", contentType: "audio/mpeg", type: "local",
-    } as any).run();
-    db.insert(songs).values({
-      id: "ap-web", title: "b", artist: "b", duration: 10,
-      path: "web:prov:qq", contentType: "audio/mpeg", type: "web",
-      url: "http://orig/b.mp3", pluginEntry: "prov",
-    } as any).run();
-    try {
-      await handleAirplaySessionEnded("dev-local", GOOD, "ap-local");
-      expect(loadAnalysis("ap-local")?.loudnessIntegrated).toBeCloseTo(-9.54, 2);
-      await handleAirplaySessionEnded("dev-web", GOOD, "ap-web");
-      expect(loadAnalysis("ap-web")).toBeNull();
-      await handleAirplaySessionEnded("dev-empty", "", "ap-local"); // 不抛
-      await handleAirplaySessionEnded("dev-noid"); // 无曲无 stderr 不抛
-    } finally {
-      deleteAnalysis("ap-local");
-      db.delete(songs).where(eq(songs.id, "ap-local")).run();
-      db.delete(songs).where(eq(songs.id, "ap-web")).run();
-    }
-  }, 30_000);
-});

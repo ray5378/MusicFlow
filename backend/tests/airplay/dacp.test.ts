@@ -107,12 +107,14 @@ describe("DACP 命令路由", () => {
     expect((await post("pause", "99")).status).toBe(404);
   });
 
-  it("★ P2 D09:dmcp.device-volume / dmcp.volume 走采纳,不落到遥控命令", async () => {
+  // [L3-b-2 2026-12-10] native 的音量回写（adoptAirPlayVolumeFromDevice → 会话
+  // SET_PARAMETER 回声去重 → 写 deviceState）随 native 会话删除。MA-Only 下设备音量
+  // 由 MA 的 airplay provider 维护，MF 侧只「确认收到」（否则设备会重试 DACP）。
+  it("★ P2 D09:dmcp.device-volume / dmcp.volume 只确认收到(音量归 MA),不落到遥控命令", async () => {
     registerDacpSession("42", "dacp-dev");
     expect((await post("dmcp.device-volume=-15.0", "42")).status).toBe(200);
-    expect(H.adopt).toHaveBeenLastCalledWith("dacp-dev", -15);
     expect((await post("dmcp.volume=-144", "42")).status).toBe(200);
-    expect(H.adopt).toHaveBeenLastCalledWith("dacp-dev", -144);
+    expect(H.adopt).not.toHaveBeenCalled();
     expect(H.qc.transport).not.toHaveBeenCalled();
   });
 
@@ -121,7 +123,7 @@ describe("DACP 命令路由", () => {
     expect((await post("dmcp.device-volume=abc", "42")).status).toBe(400);
     expect((await post("dmcp.device-volume", "42")).status).toBe(400);
     expect((await post("dmcp.device-volume?volume=-20", "42")).status).toBe(200);
-    expect(H.adopt).toHaveBeenLastCalledWith("dacp-dev", -20);
+    expect(H.adopt).not.toHaveBeenCalled();
   });
 
   it("★ P2 G-09:prevent-playback=1 单机在播 ⇒ stop(不抢回)", async () => {

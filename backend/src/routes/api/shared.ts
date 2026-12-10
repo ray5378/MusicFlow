@@ -78,7 +78,7 @@ import { announceOnPeer, isAnnouncing } from "../../services/dlna/announce.js";
 import { getEventManager } from "../../services/dlnaEventing.js";
 import { getQueueManager } from "../../services/queueCompat.js";
 import { getPeerManager, parsePeerId, type LocalPlaybackReport } from "../../services/peer.js";
-import { listAirPlayDevices, castToAirPlayDevice, getAirPlayPeerStatus, setAirPlayMuted, stopAirPlaySession, isAirPlayEnabled, startAirPlayService, stopAirPlayService } from "../../services/airplay/control.js";
+import { listAirPlayDevices, getAirPlayPeerStatus, isAirPlayEnabled, startAirPlayService, stopAirPlayService } from "../../services/airplay/control.js";
 import { setAirPlayAlias, setAirPlayDisabled, deleteAirPlayDeviceRecord, isAirPlayDeviceDisabled } from "../../services/deviceRegistry/airplayRecords.js";
 import { rescanAirPlayDevices } from "../../services/airplay/discovery.js";
 import { startSendspinService, stopSendspinService, getSendspinFront, sendspinGroupJoin, sendspinGroupLeave } from "../../services/sendspin/index.js";
@@ -958,7 +958,6 @@ export {
   buildLocalPeerId,
   canControlPeer,
   canUseRenderer,
-  castToAirPlayDevice,
   castToDevice,
   cleanupOrphans,
   clearLibraryIndex,
@@ -1144,7 +1143,6 @@ export {
   serializeSongRow,
   setAirPlayAlias,
   setAirPlayDisabled,
-  setAirPlayMuted,
   setArtistList,
   setDeviceFallback,
   setDeviceMute,
@@ -1170,7 +1168,6 @@ export {
   startOfflineMeasure,
   startSendspinService,
   stopAirPlayService,
-  stopAirPlaySession,
   stopDevice,
   stopSendspinService,
   testProxyConnection,

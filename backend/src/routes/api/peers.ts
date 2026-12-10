@@ -64,7 +64,6 @@ import {
   seekDevice,
   seekLog,
   seekPeerToSeconds,
-  setAirPlayMuted,
   setDeviceMute,
   setDeviceVolume,
   setSendspinMemberMuted,
@@ -1418,16 +1417,15 @@ app.post("/v1/peers/:peerId/mute", async (c) => {
       // [P2 B09] AirPlay 成员必须走 AirPlay 静音通道(fork 下会转成 setVolumeDb RPC,
       // 桥会话也在这条链上)；旧实现落进 DLNA RenderingControl,桥设备永远不会静音。
       if (s?.kind === "airplay") {
-        // A②：与单设备同口径 —— MA 模式下组成员静音也必须写 MA player，
-        // 否则「组静音」对有 AirPlay 成员的组是假成功。
-        if (isMaBackend()) {
-          return (async () => {
-            if (!(await setMaPlayerMute("airplay", s.id, muted))) {
-              throw new Error(`MA 静音下发失败: airplay:${s.id}`);
-            }
-          })();
-        }
-        return setAirPlayMuted(s.id, muted);
+        // [L3-b-2 2026-12-10] native 的 setAirPlayMuted 已删除（它只改本地音量态，
+        // 设备根本不静音 —— 2026-12-10 240 实测）。MA 是唯一真源；未配置 MA 时
+        // 明确失败（rejected promise，由上方 allSettled 汇总），不假装成功。
+        if (!isMaBackend()) return Promise.reject(new Error(`airplay 静音需要 MA 后端: airplay:${s.id}`));
+        return (async () => {
+          if (!(await setMaPlayerMute("airplay", s.id, muted))) {
+            throw new Error(`MA 静音下发失败: airplay:${s.id}`);
+          }
+        })();
       }
       return setDeviceMute(s?.id ?? m, muted);
     }));
@@ -1444,13 +1442,10 @@ app.post("/v1/peers/:peerId/mute", async (c) => {
       // 只改本地音量态 —— 接口回 success 但设备根本不静音（240 实测）。真相在 MA
       // player 上：`players/cmd/volume_mute {player_id, muted}`
       // （MA controllers/players/volume.py:198；见 ma/playerVolume.ts 文件头）。
-      if (isMaBackend()) {
-        if (!(await setMaPlayerMute("airplay", parsed.id, muted))) {
-          throw new Error(`MA 静音下发失败: airplay:${parsed.id}`);
-        }
-        return c.json({ success: true });
+      if (!isMaBackend()) throw new Error(`airplay 静音需要 MA 后端: airplay:${parsed.id}`);
+      if (!(await setMaPlayerMute("airplay", parsed.id, muted))) {
+        throw new Error(`MA 静音下发失败: airplay:${parsed.id}`);
       }
-      await setAirPlayMuted(parsed.id, muted);
       return c.json({ success: true });
     }
     catch (e: any) { return c.json(apiInternalError(e), 500); }

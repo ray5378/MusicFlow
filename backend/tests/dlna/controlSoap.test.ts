@@ -308,12 +308,6 @@ describe("castToDevice:四步链路", () => {
   it("未知设备 → 抛错而不是静默", async () => {
     await expect(castToDevice({ songId: "s-1", title: "t", deviceId: "b30-nope", baseUrl: "http://h" })).rejects.toThrow("设备未找到或不可用");
   });
-
-  it("投屏前会停掉同 host 的 AirPlay 会话(双协议输入互斥,否则 DLNA 起播无声音)", async () => {
-    const id = await seed();
-    await castToDevice({ songId: "s-1", title: "t", deviceId: id, baseUrl: "http://h" });
-    expect(AP.stopHosts).toContain("192.168.10.30");
-  });
 });
 
 // ===========================================================================

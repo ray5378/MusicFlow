@@ -162,14 +162,13 @@ app.put("/v1/groups/:id/delays", permMiddleware(PERM.RENDERER_USE), async (c) =>
       // 不重建会话、无静音）。10:49 曾把它禁用并把补偿改到投递 ts，导致补偿失效
       // 与起播错位，已回退。
       // 守卫 D9 要求的三段顺序：①成员原地 retime → ②重建组桥 → ③逐成员 join。
-      // [L3-b-2 2026-12-10] 原地 retime 是走 airplay 子进程 RPC 的；MA-Only 下
-      // supervisor 不运行 ⇒ 恒 false。补偿的权威落点已改为 MA syncgroup 锚点
-      // （member_delays_json 落库，见 docs/group-权威方案文档.md §延迟补偿）。
-      // native 的两条兜底（重建组桥 / 逐成员幂等 join）随桥路由编排一并删除。
-      const live = await import("../../services/airplay/control.js")
-        .then((m) => m.bridgeRebuildDelayDevice(devId, after * 1000))
-        .catch(() => false);
-      if (live) rebuilt = 1;
+      // [L3-b-2 2026-12-10] native 的三段兜底（原地 retime / 重建组桥 / 逐成员
+      // 幂等 join）全部随桥路由与 airplay 子进程删除。补偿的权威落点只有一处：
+      // MA 的 syncgroup 锚点（member_delays_json 落库，见 group-权威方案文档 §延迟补偿）。
+      // 这里只保留「存值」语义，rebuilt 恒 0 —— 旧前端据此显示「已重建 N 座桥」，
+      // 在 MA 下没有桥可重建。
+      void devId;
+      void after;
     }
   }
   return c.json({

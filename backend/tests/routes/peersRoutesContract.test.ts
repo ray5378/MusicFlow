@@ -1000,10 +1000,14 @@ describe("静音 mute", () => {
     expect(fns.setSendspinMemberMuted).toHaveBeenCalledWith("sc1", true);
   });
 
-  it("airplay 静音：native 模式（isMaBackend=false）仍走 setAirPlayMuted", async () => {
+  // [L3-b-2 2026-12-10] native 的 setAirPlayMuted 已删除：它只改本进程的音量态，
+  // 设备根本不静音（240 实测）。没配 MA ⇒ 明确 500，不假装成功。
+  it("airplay 静音：native 模式（isMaBackend=false）→ 明确失败，不假装成功", async () => {
     vi.mocked(isMaBackend).mockReturnValueOnce(false);
-    await post("/v1/peers/airplay:ap1/mute", { muted: true });
-    expect(fns.setAirPlayMuted).toHaveBeenCalledWith("ap1", true);
+    const r = await post("/v1/peers/airplay:ap1/mute", { muted: true });
+    expect(r.status).toBe(500);
+    expect(fns.setAirPlayMuted).not.toHaveBeenCalled();
+    expect(vi.mocked(setMaPlayerMute)).not.toHaveBeenCalled();
   });
 
   // ── 组静音（2026-12-10）：MA 模式整组交给 MA 的 group_volume_mute ──
@@ -1068,15 +1072,17 @@ describe("静音 mute", () => {
     expect(b).toEqual({ success: true, applied: 1, total: 2 });
   });
 
-  it("组静音(native):成员按 kind 分流(dlna/sendspin/airplay 各走自己通道)", async () => {
+  it("组静音(native):成员按 kind 分流,airplay 成员明确失败(dlna/sendspin 照旧)", async () => {
     vi.mocked(isMaBackend).mockReturnValue(false);
     gm.get.mockReturnValueOnce({ memberIds: ["dlna:d1", "sendspin:s1", "airplay:ap1"] });
     vi.mocked(setMaPlayerMute).mockClear();
-    await post("/v1/peers/group:g1/mute", { muted: true });
+    const b = await json(await post("/v1/peers/group:g1/mute", { muted: true }));
     expect(fns.setDeviceMute).toHaveBeenCalledWith("d1", true);
     expect(fns.setSendspinMemberMuted).toHaveBeenCalledWith("s1", true);
-    expect(fns.setAirPlayMuted).toHaveBeenCalledWith("ap1", true);
-    expect(fns.setDeviceMute).not.toHaveBeenCalledWith("ap1", true);
+    // [L3-b-2 2026-12-10] native 的 setAirPlayMuted 已删除：airplay 成员走 rejected
+    // promise，被 allSettled 汇总成「部分成功」，绝不静默假装已静音。
+    expect(fns.setAirPlayMuted).not.toHaveBeenCalled();
+    expect(b).toEqual({ success: true, applied: 2, total: 3 });
   });
 
   it("上游抛错 → 500", async () => {

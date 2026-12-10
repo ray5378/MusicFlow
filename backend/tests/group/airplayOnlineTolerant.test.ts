@@ -148,24 +148,6 @@ describe("getOnlineAirplayIdsTolerant(F1/F4)", () => {
     expect(r).toEqual([]);
   });
 
-  it("⑤ F4:桥 owner 设备豁免 staleness(旧 lastSeen 也入选)", async () => {
-    seedGroup(["airplay:apA"]);
-    h.avail.set("apA", false);
-    h.devices.set("apA", { id: "apA", lastSeen: Date.now() - 30 * MIN, available: false });
-    h.bridgeOwned.add("apA");
-    const r = await getOnlineAirplayIdsTolerant(GID);
-    expect(r).toEqual(["apA"]);
-  });
-
-  it("⑥ F4:活跃投屏会话设备豁免 staleness", async () => {
-    seedGroup(["airplay:apA"]);
-    h.avail.set("apA", false);
-    h.devices.set("apA", { id: "apA", lastSeen: Date.now() - 30 * MIN, available: false });
-    h.activeSession.add("apA");
-    const r = await getOnlineAirplayIdsTolerant(GID);
-    expect(r).toEqual(["apA"]);
-  });
-
   it("⑦ disabled 设备一律剔除;无 airplay 成员 → 空数组且不刷新", async () => {
     // 混合组:apB fresh 在线保证不触发刷新;apA disabled 且 fresh 仍被剔除
     seedGroup(["airplay:apA", "airplay:apB"]);

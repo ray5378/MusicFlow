@@ -37,7 +37,7 @@ vi.mock("../../src/services/ma/config.js", () => ({
 
 import { QueueController } from "../../src/services/player/QueueController.js";
 import { PlaybackState } from "../../src/services/player/types.js";
-import { withinPauseStopSettle } from "../../src/services/player/pauseStopSettle.js";
+import { clearPauseStop, withinPauseStopSettle } from "../../src/services/player/pauseStopSettle.js";
 
 const DEV = "hivi";
 const PEER = "airplay:hivi";
@@ -93,6 +93,9 @@ describe("MA 后端暂停语义", () => {
   });
   afterEach(() => {
     flags.ma = true;
+    // 本文件所有用例共用 DEV=hivi：不清标记会让「打完标」的用例把
+    // 「native 不打标」用例污染成 true（假失败）。
+    clearPauseStop(DEV);
     vi.useRealTimers();
   });
 

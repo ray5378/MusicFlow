@@ -79,15 +79,9 @@ export function dispatchSendspinChildEvent(ev: SendspinChildEvent, hooks: Superv
       try { hooks.onAudibleStarted?.(ev.clientId, ev.songId, ev.positionMs, ev.durationMs); } catch { /* ignore */ }
       return;
     case "bridgeSelfhealAction":
-      // [组A] 自愈分级动作 → airplay 桥子进程。动态 import 与 markSongUnplayableInMain
-      // 同款(静态引入 control.ts 会把 API/registry 链拉进来成环);fire-and-forget,
-      // 执行失败守卫侧按「未奏效」自行升级,不回传。
-      void (async () => {
-        try {
-          const { bridgeSelfhealDispatch } = await import("../airplay/selfhealExec.js");
-          bridgeSelfhealDispatch(ev.deviceId, ev.level, ev.shiftUs);
-        } catch { /* 分发失败不影响推流 */ }
-      })();
+      // [L3-b-2 2026-12-10] 桥自愈动作（→ airplay 子进程的 bridgeRebuildDelay /
+      // bridgeLightRestart）随 airplay 子进程整块删除。MA-Only 下没有桥会话可自愈；
+      // 子进程仍会上报该事件，这里显式忽略（保持事件协议不变，避免 IPC 侧报未知 op）。
       return;
     default:
       return;

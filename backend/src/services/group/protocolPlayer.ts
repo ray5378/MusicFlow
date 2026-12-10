@@ -12,7 +12,7 @@
 // 恒 false 早已全部短路，属死路。现在本文件只剩 ① 与 ②。
 import { getGroupManager, splitMemberId } from "./index.js";
 import { isDeviceAvailable } from "../dlna/control.js";
-import { getAirPlayStatus, isBridgeOwned, hasActiveSession } from "../airplay/control.js";
+import { getAirPlayStatus } from "../airplay/control.js";
 import { isAirPlayDeviceDisabled } from "../deviceRegistry/airplayRecords.js";
 import { getAirPlayDevice, rescanAirPlayDevices } from "../airplay/discovery.js";
 import { getSendspinFront } from "../sendspin/index.js";
@@ -83,13 +83,17 @@ export const AIRPLAY_STALE_TOLERANT_MS = 10 * 60 * 1000;
 
 /** F1(2026-10-28):组 airplay 成员在线判定(stale 容错版,playMedia 起播专用)。
  *  背景(240 实证):MUZO/HiVi 类接收端空闲期停止应答 mDNS,90s staleness
- *  (discovery 读时判定)会把刚离手几分钟的设备错标 offline → getOnlineAirplayIds
- *  剔除 → prepareBridgeRoute 静默返回 null(群组 play 11ms 完成、零桥日志)。
- *  - 组含 airplay 成员但 strict 判定全部离线 ⇒ 先快速刷新一次(rescanAirPlayDevices(300))再判;
- *  - 仍不可用但 lastSeen < AIRPLAY_STALE_TOLERANT_MS ⇒ 容错按在线进桥
- *    (桥 prepare 的握手预算兜底,失败按 MAJ-07 逐设备回落 solo);
- *  - F4:桥 owner(isBridgeOwned)或有活跃投屏会话的设备豁免 staleness(会话在播 = 在线事实);
- *  - lastSeen ≥ 10min(真离线,如长期下线成员)⇒ 照旧剔除,不拖慢起播。 */
+ *  (discovery 读时判定)会把刚离手几分钟的设备错标 offline → 起播时整组静默。
+ *  - strict 判定全部离线 ⇒ 先快速刷新一次(rescanAirPlayDevices(300))再判;
+ *  - 仍不可用但 lastSeen < AIRPLAY_STALE_TOLERANT_MS ⇒ 容错按在线;
+ *  - lastSeen ≥ 10min(真离线,如长期下线成员)⇒ 照旧剔除,不拖慢起播。
+ *
+ *  [L3-b-2 2026-12-10] 删除两处：
+ *   ① F4「桥 owner / 活跃投屏会话豁免 staleness」——本进程已无桥 owner 与 native
+ *      会话（isBridgeOwned / hasActiveSession 随会话层删除，两者恒 false，豁免从未生效）；
+ *   ② 超窗成员的只读 OPTIONS 探活。MA 模式下设备在线由 MA 的 airplay/sendspin
+ *      provider 维护并同步进 discovery 表，available 即权威，无需本进程探活。
+ */
 export async function getOnlineAirplayIdsTolerant(groupId: string): Promise<string[]> {
   const ids = splitGroupMembers(groupId).airplay;
   if (ids.length === 0) return [];
@@ -102,30 +106,9 @@ export async function getOnlineAirplayIdsTolerant(groupId: string): Promise<stri
     online = strictOnline();
   }
   const now = Date.now();
-  // 2026-11-28 240 实测:HiVi 空闲 2h20m 后停止应答 mDNS(lastSeen 超窗)被剔除,
-  // 整场 5 首静默。对「有缓存 host」的超窗成员并行做一次只读 OPTIONS(1.2s),
-  // 应答即纳入;探测失败仍按原逻辑剔除,不拖慢起播。
-  const probeTargets = ids.filter((id) => {
-    if (online.includes(id)) return false;
-    if (isAirPlayDeviceDisabled(id)) return false;
-    if (isBridgeOwned(id) || hasActiveSession(id)) return false;
-    const dev = getAirPlayDevice(id);
-    return !!dev && !!dev.host && !!dev.port && now - dev.lastSeen >= AIRPLAY_STALE_TOLERANT_MS;
-  });
-  const probedAlive = new Set<string>();
-  if (probeTargets.length > 0) {
-    const { probeAirplayAlive } = await import("../airplay/raopProbe.js");
-    const results = await Promise.all(probeTargets.map(async (id) => [id, await probeAirplayAlive(id)] as const));
-    for (const [id, ok] of results) {
-      if (ok) probedAlive.add(id);
-    }
-    log.info(`[group][route] stale 探活 ${probeTargets.length} 台: ${results.map(([id, ok]) => `${id}=${ok ? "alive" : "dead"}`).join(" ")}`);
-  }
   return ids.filter((id) => {
     if (online.includes(id)) return true;
     if (isAirPlayDeviceDisabled(id)) return false;
-    if (isBridgeOwned(id) || hasActiveSession(id)) return true; // F4 豁免
-    if (probedAlive.has(id)) return true;
     const dev = getAirPlayDevice(id);
     if (!dev) return false;
     return now - dev.lastSeen < AIRPLAY_STALE_TOLERANT_MS;

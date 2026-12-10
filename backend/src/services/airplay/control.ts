@@ -1,161 +1,62 @@
-// AirPlay (RAOP) cast/control service.
+// AirPlay 设备视图（MA-Only）。
 //
-// Orchestrates the two halves of AirPlay playback:
-//   - transport: services/airplay/raop.ts — RTSP handshake + encrypted RTP push
-//   - audio:     ffmpeg decodes the track URL → PCM → RAW-ALAC on the fly
-//
-// The DLNA chain stays completely untouched: we only *read* DLNA's exported
-// `createCastSession()` (services/dlna/control.ts) to obtain a token-auth-free
-// stream URL (`/rest/dlna/stream/:token`) — the same endpoint DLNA renderers
-// already pull from — and feed it to ffmpeg. Nothing in services/dlna/* is
-// modified.
-import { type ChildProcessWithoutNullStreams } from "child_process";
+// 2026-12-10 L3-b-2：本文件原先承担「native 会话编排」—— RAOP/RTSP 握手 + 加密 RTP
+// 推流 + ffmpeg 解码 + DACP 音量回写 + 桥接路由 prepare/reentry/降级 + 关停 TEARDOWN。
+// 这些都随 MA-Only 改造整块删除：实际播放由 MA 的 airplay provider 承担（cliairplay
+// 直接拉本进程的 /rest/airplay/stream 与 /rest/membuf），MF 侧只保留「管源」需要的
+// 读面与准入判定：
+//   · 设备列表与能力（listAirPlayDevices）—— 选择器/群组候选的唯一数据源；
+//   · 状态回显（getAirPlayStatus / getAirPlayPeerStatus）—— 音量/静音取持久库值，
+//     播放态由 MA 读面（services/ma/airplayPeerStatus.ts）优先提供；
+//   · AP2 配对（pairAirPlayDevice 及 controller id）；
+//   · 准入（getAirPlayCastGateError / isAirPlayMemberSelectable）；
+//   · 服务启停（startAirPlayService / stopAirPlayService）—— 只管发现与 peer 注册。
 import { randomBytes } from "node:crypto";
-import { AsyncLocalStorage } from "node:async_hooks";
 import { PlaybackState } from "../player/types.js";
-import { getPlaybackSpeed } from "../player/playbackSpeed.js";
-import { RaopPlayer, type RaopSession, type RaopRealtimeStats } from "./raop.js";
-import { makeProducer, spawnDecoder, degreesToDb, killDecoder } from "./decoder.js";
-import { isAirPlayForkMode } from "./mode.js";
-import { airplaySupervisor } from "./supervisor.js";
-import { rpcFireAndForget } from "../rendererHost/front.js";
-import { getAirPlayDevice, getAirPlayDevices, onAirPlayEvent, startAirPlayDiscovery, stopAirPlayDiscovery, setAirPlayPersist, removeAirPlayDevice, addPersistedAirPlayDevice, type AirPlayDevice } from "./discovery.js";
-import { getBridgeAvShiftUs } from "./bridgeCalib.js";
-import { getEffectiveBaseUrl, getCachedDevices, setDeviceVolume, setDeviceMute, stopDevicePlayback, loopbackBase } from "../dlna/control.js";
-import { markBridgeSettledDlnaPeer } from "./bridgeSettleMarks.js";
-import { isMaBackend } from "../ma/config.js";
-import { sqlite } from "../../db/index.js";
-import { createAirPlaySession } from "./session.js";
-import type { AirplaySessionEndInfo } from "./sessionRuntime.js";
-import { createLogger } from "../../utils/logger.js";
-import { getAirPlayVolumeState, saveAirPlayVolumeState, deleteAirPlayVolumeState, DEFAULT_AIRPLAY_VOLUME } from "./deviceState.js";
+import {
+  addPersistedAirPlayDevice,
+  getAirPlayDevice,
+  getAirPlayDevices,
+  removeAirPlayDevice,
+  setAirPlayPersist,
+  startAirPlayDiscovery,
+  stopAirPlayDiscovery,
+  type AirPlayDevice,
+} from "./discovery.js";
+import { deleteAirPlayVolumeState, getAirPlayVolumeState } from "./deviceState.js";
+import { setAirPlayDeviceAccess, setAirPlayRuntimeCleanup } from "../deviceRegistry/airplayRecords.js";
 import { defaultVolumeForDevice } from "./volumeDefault.js";
-import { bridgeSocketPath } from "./bridgeChannel.js";
-import type { BridgePcmFormat, BridgeProtocol } from "./rates.js";
 import { getAirPlayHires } from "./hiresPref.js";
-import { coverArtUrlOf, fetchArtwork, parseWantsMetadata, type BridgeMetadataPayload } from "./metadata.js";
 import { getAirPlayEncryptionMode } from "./encryptionPref.js";
 import { getAirPlayRaopPassword } from "./raopPasswordPref.js";
 import { getAirPlayStreamingMode } from "./streamingPref.js";
-import { planDeviceVolumeReport } from "./deviceVolumeReport.js";
-import {
-  activeRemoteForDevice,
-  getDacpId,
-  registerDacpSession,
-  unregisterDacpSession,
-} from "./dacp.js";
-import { AP2_PAIR_TIMEOUT_MS, ap2LatencyMsToFrames, bridgeSyncGroupTimelineEnabled } from "./rates.js";
 import { TIMING_CAPABILITY_SETTING_PREFIX } from "./ipcProtocol.js";
-import { getMemberDelayMs } from "../group/delayCalib.js";
+import { AP2_PAIR_TIMEOUT_MS, ap2LatencyMsToFrames, type BridgeProtocol } from "./rates.js";
+import { activeRemoteForDevice } from "./dacp.js";
 import { getSetting, setSetting } from "../settings.js";
 import { getHapCredentials } from "./ap2/hapCredentials.js";
 import { recordPairSetupSuccess } from "./ap2/pairingContract.js";
 import { pairNewDevice, type HapCredsHex } from "./ap2/ap2Session.js";
+import { sqlite } from "../../db/index.js";
+import { createLogger } from "../../utils/logger.js";
 
-// 解码/缓冲层(ffmpeg spawn + 有界 PCM 队列 + 音量 dB 换算)已抽到 ./decoder.ts ——
-// airplay 子进程要复用同一份实现,但不能经由本模块(会拖进 DB/DLNA/peer 等主进程态)。
-// re-export 保持既有引用可见(tests/services/airplayProducer.test.ts 从本模块导入)。
-export { makeProducer } from "./decoder.js";
-// killDecoder 同样从本模块透出(便于编排层测试与外部收尾路径共用同一份强杀逻辑)。
-export { killDecoder };
+// 解码/缓冲层仍被本地播放链路（services/audio/flow.ts 的 killDecoder）使用，
+// 因此继续从本模块透出 —— 但 control.ts 自身不再引用 decoder 的编排路径。
+export { makeProducer, killDecoder } from "./decoder.js";
 
 const log = createLogger("AIRPLAY");
 
-export interface AirPlayCastOptions {
-  deviceId: string;
-  songId: string;
-  title?: string;
-  artist?: string;
-  album?: string;
-  coverArt?: string;
-  durationSec?: number;
-  streamUrl?: string; // explicit stream URL (defaults to a fresh token URL)
-  baseUrl?: string;   // LAN-visible origin for the stream URL
-  seekSec?: number;   // start at this offset
-}
+// 设备最近可达 IP 的 settings 前缀：唯一定义在 notifySources.ts（避免与通知链漂移），
+// 本文件只做 re-export 保住历史 import 路径（tests/services/notifications.test.ts 等）。
+import { DEVICE_LAST_IP_SETTING_PREFIX } from "../notifySources.js";
+export { DEVICE_LAST_IP_SETTING_PREFIX };
 
-export interface AirPlayDeviceStatus {
-  available: boolean;
-  name: string;
-  playbackState: PlaybackState;
-  position: number;   // seconds
-  duration: number;   // seconds
-  title?: string;
-  artist?: string;
-  album?: string;
-  volume: number;     // 0-100
-  muted: boolean;
-  supportsRsa: boolean;
-  updatedAt: number;
-  /** 推流节拍健康度(可观测指标):`reanchors` 越大 / `maxGapMs` 越接近或超过 ~8ms,
-   *  说明推流节拍正被事件循环拖累。无活跃推流时缺省不返回。 */
-  stream?: RaopRealtimeStats;
-}
-
-interface ActiveSession {
-  deviceId: string;
-  player: RaopPlayer;
-  ffmpeg: ChildProcessWithoutNullStreams;
-  session: RaopSession;
-  streamPromise?: Promise<unknown>;
-  /** Set while an in-place seek swaps the decoder: the old stream's finalizer
-   *  must keep the RTSP session + sockets alive instead of tearing down. */
-  seekReplace?: boolean;
-  title?: string;
-  artist?: string;
-  album?: string;
-  duration: number;
-  /** 对外展示/上报用的原始流地址(LAN origin,保持前端可见的 URI 不变)。 */
-  streamUrl: string;
-  /** 解码器**实际**拉取的地址:本机回环的完整出流管道(见 toLoopbackAirPlayStreamUrl)。 */
-  feedUrl: string;
-  startedAt: number;
-  ended: boolean;
-}
-
-// ==================== 进程模型(fork / in-proc) ====================
-//
-// fork 模式(MUSICFLOW_AIRPLAY_FORK=1)下,推流会话跑在 airplay 子进程里:
-//   - 主进程仍持有编排态(volumeState / lastCast / 设备与 peer 注册 / DLNA 互斥);
-//   - 真正的推流对象(RaopPlayer / ffmpeg / RTSP 会话)在子进程,主进程读**镜像**;
-//   - 命令写一律走 RPC,读状态读镜像(同步,不阻塞调用方)。
-// in-proc(默认)下一切照旧 —— 两条路径共用 decoder.ts 与 raop.ts 的同一份实现。
-//
-// 判活不靠 IPC:镜像里有 sessions 的键集合,`hasActiveSession()` 同步可答。
-
-const sessions = new Map<string, ActiveSession>();
-/**
- * 直连会话的倍速元数据（2026-11-14）。
- *
- * 为什么不能从 RAOP 的 `positionSec` 直接读内容位置：RAOP 的 positionSec 是「已发送
- * 的 PCM 秒数」—— 音频在服务端出流时就已被 atempo 压短（1.5x 时 60s 内容 = 40s PCM），
- * 它每秒只走 1s。换算只能在这里做：`内容 = seekStart + (流位置 - seekStart) × speed`。
- *
- * 只服务**直连**（`MUSICFLOW_AIRPLAY_BRIDGE=0` 回滚专线）；默认桥路径的 PCM 来自
- * sendspin 组泵，位置已由 pollCore 换算（见 sendspin/playerCore.pollCore）。
- */
-const sessionSpeedMeta = new Map<string, { seekStart: number; speed: number }>();
-const volumeState = new Map<string, { volume: number; muted: boolean; supportsRsa: boolean }>();
-/** P2 D09:本机最近一次下发该设备音量的时刻(ms)。设备 DACP 回报在此后 2s 内
- *  视为 echo 忽略 —— 否则我们自己 SET_PARAMETER 的回声会把状态来回覆盖。 */
-const lastLocalVolumeAt = new Map<string, number>();
-
-export function noteLocalVolumeCommand(deviceId: string): void {
-  lastLocalVolumeAt.set(deviceId, Date.now());
-}
-
-/** 取设备音量状态:**内存优先,缺失时用持久值播种**。
- *
- *  绝不能在这里直接写死缺省 —— 容器重启后 volumeState 为空,直接回 80 会让
- *  客户端把「缺省值」当成权威回推,把设备自身在重启前设好的音量覆盖掉
- *  (2026-10-21 现场:重启后 HiVi 被推成缺省音量)。有持久行就先用持久行,
- *  没有行(从未设置过)才用按设备家族的缺省值(P2 C10:普通 20 / shairport 80)。 */
-/** AirPlay 服务是否在运行(插件启用 = startAirPlayService 已调用)。
- *  停用后保持「内存清空 = 缺省值」的旧语义,不拿库值回填 —— 停用中的设备没有
- *  任何状态出口,回读库只会在插件页制造「关了还显示旧音量」的错觉。
- *  重新启用/容器重启时由 startAirPlayService 置回 true,库值才参与播种。 */
+/** AirPlay 服务是否在运行(插件启用 = startAirPlayService 已调用)。 */
 let airPlayServiceActive = false;
 
+const volumeState = new Map<string, { volume: number; muted: boolean; supportsRsa: boolean }>();
+
+/** 音量权威:内存优先,缺省回落到持久库值(停用服务期间不读库,回缺省)。 */
 function volumeStateOf(deviceId: string, supportsRsa: boolean) {
   const hit = volumeState.get(deviceId);
   if (hit) return hit;
@@ -168,957 +69,10 @@ function volumeStateOf(deviceId: string, supportsRsa: boolean) {
   volumeState.set(deviceId, st);
   return st;
 }
-const lastCast = new Map<string, { songId: string; title?: string; artist?: string; album?: string; coverArt?: string; durationSec?: number; streamUrl: string }>();
 
-/**
- * 把 AirPlay 出流地址换成**本机回环**的同一条 URL(只换 origin,路径/token 不动)。
- *
- * 为什么必须回环:解码器输入必须过 SPEC §1.8 合规门(只允许本地路径或回环 URL),
- * 而**不能**走 `resolvePipelineInput` 的 raw 包装 —— 那会把出流退化成 raw 直通,
- * 丢掉整曲内存缓冲与「上游死亡 ⇒ 下游显式错误」契约。2026-10-20 240 现网实测的
- * 两个用户可见症状都由此而来(证据已闭合):
- *   ① 上游 WebDAV 返回 200(不支持 Range)、以干净 EOF 收尾时,ffmpeg exit 0 ⇒
- *      会话在 54s/265s 处报 IDLE ⇒ `idle_early` 放行切歌;
- *   ② 上游以错误收尾时,`-reconnect_streamed 1` 对「无 Content-Length 的 chunked 流」
- *      没有可续接的位置,重连请求恒为 `Range: bytes=0-` ⇒ **从 0 重读** ——
- *      听感就是「播到一半又从头开始」;重连风暴期间 SIGTERM 不生效 ⇒ 每首歌遗留一个
- *      18MB 僵尸解码器(实测容器内累积 12 个)。
- * 走完整管道后:整曲先落 membuf(网络源),或直读本地文件;上游再怎么抖都不影响本首。
- *
- * token 与 host 无关(服务端从 SQLite 解析),故换 origin 是安全的;非
- * `/rest/airplay/stream/` 形态的地址(测试/外部显式传入)原样返回。
- */
-export function toLoopbackAirPlayStreamUrl(streamUrl: string): string {
-  try {
-    const u = new URL(streamUrl);
-    if (!u.pathname.startsWith("/rest/airplay/stream/")) return streamUrl;
-    return `${loopbackBase()}${u.pathname}${u.search}`;
-  } catch {
-    return streamUrl;
-  }
-}
-
-/**
- * 把起播偏移编进**服务端回环流** URL(2026-10-22)。
- *
- * ⚠️ 绝不能让 AirPlay 解码器在 live FLAC 管线上用 `-ss` 做输入定位:
- * 该响应是 chunked、不可寻址的编码流,`-ss` 会落在**帧中间** ——
- * 240 实测同一 token:`-ss 60` 只出 72B 且 `[flac] invalid sync code`,
- * `-ss 200` 为 0B;设备端表现就是「队列/进度都对、但一点声音都没有」,
- * 用户再拖一次进度(重建会话)有时又能响(取决于落点是否恰好对齐帧)。
- *
- * 正确做法:偏移交给 `/rest/airplay/stream/:token?timeOffset=N` 的**服务端管道**,
- * `-ss` 落在可定位的源(本地文件 / WebDAV Range / membuf)上;解码器从 0 开始吃
- * 一条**从一开始就正确**的流。AirPlay 的 seek 重建与起播落位共用这一条。
- */
-export function withPlaybackOffset(streamUrl: string, seekSec?: number): string {
-  if (seekSec === undefined || !Number.isFinite(seekSec) || seekSec <= 0) return streamUrl;
-  try {
-    const u = new URL(streamUrl);
-    if (!u.pathname.startsWith("/rest/airplay/stream/")) return streamUrl;
-    // 保留毫秒精度(流转落点常见 7.702s);服务端 decodeArgs 的 -ss 接受小数。
-    u.searchParams.set("timeOffset", String(Math.round(seekSec * 1000) / 1000));
-    return u.toString();
-  } catch {
-    return streamUrl;
-  }
-}
-
-/**
- * 设备级串行闸(2026-10-21 240 现网「流转 + 拖动进度」卡死根因)。
- *
- * 客户端流转播放与拖动进度的时序是**并发**的:transfer 先 `playFrom`(占住
- * QueueController.advancing),紧接着 seek 走 `transport`(不占 advancing)。
- * 两条链各自对**同一台设备**执行"停旧会话 → 建 RTSP 会话",于是设备端会同时
- * 收到多份 ANNOUNCE/SETUP/RECORD。真机(HiVi H5MKII)的会话表会因此错乱:
- * 后续握手永远等不到 200 → `castToAirPlayDevice` 一直等在 connect 上,
- * QueueController 的 `advancing` 随之被永久占用 ⇒ 用户看到「一直卡在同一首,
- * 点别的歌也没反应」。
- *
- * 正交的 `advancing` 只能串行化"起播"这一条链,管不到 seek/stop/pause;
- * 所以在**会话生命周期**这一层再加一道 per-device 串行闸:同一设备的
- * cast / seek / stop / pause / resume 严格按到达顺序执行,绝不交错。
- *
- * 实现是 promise 链尾追加(`prev.then(fn, fn)`:前一个失败也继续),Map 里始终
- * 只保留"已 settle 的尾",不随操作次数增长。fork 模式同样适用(主进程侧排队,
- * 子进程本就是单线程事件循环)。
- */
-const deviceGates = new Map<string, Promise<void>>();
-/** 记录「当前异步调用链已持有哪把闸」:同一链内重入必须放行,否则自锁死。
- *  典型重入:seek 持闸执行 prepareSeek → 收尾/测试替身再调 stopAirPlaySession
- *  (同一设备) → 若再排一次队,两者互相等,永久卡住。 */
-const gateHeld = new AsyncLocalStorage<ReadonlySet<string>>();
-
-function withDeviceGate<T>(deviceId: string, fn: () => Promise<T>): Promise<T> {
-  if (gateHeld.getStore()?.has(deviceId)) return fn(); // 可重入:同一调用链不再排队
-  const prev = deviceGates.get(deviceId) ?? Promise.resolve();
-  const queuedAt = Date.now();
-  const exec = () => {
-    const waited = Date.now() - queuedAt;
-    if (waited > 50) log.debug(`[AirPlay][gate] ${deviceId} 排队 ${waited}ms 后开始`);
-    const next = new Set(gateHeld.getStore() ?? []);
-    next.add(deviceId);
-    return gateHeld.run(next, fn);
-  };
-  const run = prev.then(exec, exec);
-  deviceGates.set(deviceId, run.then(() => undefined, () => undefined));
-  return run;
-}
-
-/** 建会话关键路径上的**清理步骤**硬上限:互斥 DLNA 让位 / 旧会话收尾都是尽力而为,
- *  挂住就必须跳过继续,绝不能把整个 cast 拖到 QueueController 的 30s 硬顶
- *  (2026-10-21 HiVi 现场:每次流转都卡 30s,表现为「流转接续失败」)。 */
-const DLNA_YIELD_DEADLINE_MS = 6_000;
-/** DLNA 停播后等待设备报 STOPPED 的上限(2026-10-22 同设备切输入)。 */
-const DLNA_SETTLE_MAX_MS = 2_500;
-/** 报 STOPPED 后再给固件切输入的宽限。 */
-const DLNA_SETTLE_GRACE_MS = 300;
-/** GetTransportInfo 轮询间隔。 */
-const DLNA_SETTLE_POLL_MS = 200;
-const STOP_SESSION_DEADLINE_MS = 4_000;
-
-async function withDeadline<T>(
-  p: Promise<T>,
-  ms: number,
-  label: string,
-  deviceId: string,
-): Promise<T | null> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const timeout = new Promise<null>((resolve) => {
-    timer = setTimeout(() => {
-      log.warn(`[AirPlay][cast] ${deviceId} ${label} 超过 ${ms}ms 未完成,跳过继续(避免拖死 cast)`);
-      resolve(null);
-    }, ms);
-    timer.unref?.();
-  });
-  try {
-    return await Promise.race([p, timeout]);
-  } finally {
-    if (timer) clearTimeout(timer);
-  }
-}
-
-/** 该设备是否有活跃推流会话(fork 看子进程镜像的会话表;in-proc 看本地 sessions)。 */
-/** F4(2026-10-28):是否有活跃投屏会话(导出供群组在线判定豁免 staleness —— 会话在播 = 在线事实)。 */
-export function hasActiveSession(deviceId: string): boolean {
-  if (isAirPlayForkMode()) return airplaySupervisor.mirror.sessions.has(deviceId);
-  return sessions.has(deviceId);
-}
-
-// ==================== Phase 3:桥接路由 flag + session owner(MAJ-06) ====================
-
-/** 桥接路径总开关(§Phase 3):`MUSICFLOW_AIRPLAY_BRIDGE=0` 时整条桥接路径
- *  完全不激活(路由不 prepare、组不挂桥,纯 sendspin 组逐字节同行为)。 */
-export function isAirplayBridgeEnabled(): boolean {
-  // [MA-Only 2026-12-09] MA 渲染器模式下 MF 不再自建桥：桥会话由 MA 的 airplay provider
-  // 承担（MA providers/airplay/stream.py 侧 cliairplay + sendspin_bridge，240 运行态实证：
-  // MF 容器内无 airplay 子进程、无 mfab socket，MA 的 cliairplay 直接拉本进程
-  // /rest/airplay/stream/<token>?musicflow_passthrough=1）。
-  //
-  // 不补这条判定会踩一个现场 bug：QueueController.rejoinMembersAirplay 以 bridgeOn 决定
-  // 是否走 bridgeJoinMember，而 bridgeJoinMember 默认 allowRouteInit=false（只自愈「已有
-  // 桥会话」）⇒ 运行时新加成员必然返回 false；D7 又规定「桥路由未激活不回落直连」⇒
-  // 成员永久加不进来。2026-12-09 19:21 真机日志：00226C0E9411 / 240A64FED051 两台均
-  // 「加入对齐失败」。返回 false 后改走 resolveRendererDetailed 的 MA 播放器直连，
-  // 带 leader 进度起播，成员可正常出声。
-  if (isMaBackend()) return false;
-  return process.env.MUSICFLOW_AIRPLAY_BRIDGE !== "0";
-}
-
-/** 桥会话 owner 登记(deviceId → sessionToken,主进程侧事实)。
- *  语义:owner={kind:"bridge", token} 与 native cast 互斥 —— stop 路径必须跳过
- *  桥占用的设备(MAJ-06,否则 DLNA 互斥等 stop 链路会误杀桥会话),native cast
- *  到桥占用设备直接拒绝。登记点 = bridgePrepareDevice 成功后;清除点 = bridgeStopDevice。 */
-const bridgeOwners = new Map<string, { token: string; groupId: string | null }>();
-
-/** 登记桥会话 owner;v4.9.3 起携带归属组 id(null = 无组上下文),供同 host DLNA
- *  互斥区分「活跃组桥会话(豁免,接管语义)」与「孤儿桥会话(可回收)」。 */
-export function registerBridgeOwner(deviceId: string, token: string, groupId?: string | null): void {
-  bridgeOwners.set(deviceId, { token, groupId: groupId ?? null });
-}
-
-/** 桥会话归属组 id(未登记/无组上下文 = null)。 */
-export function bridgeOwnerGroupOf(deviceId: string): string | null {
-  return bridgeOwners.get(deviceId)?.groupId ?? null;
-}
-
-export function clearBridgeOwner(deviceId: string): void {
-  bridgeOwners.delete(deviceId);
-}
-
-/** 该设备是否被桥会话占用(owner.kind === "bridge")。 */
-export function isBridgeOwned(deviceId: string): boolean {
-  return bridgeOwners.has(deviceId);
-}
-
-/** 主进程编排:对一台 AirPlay 设备做 bridgePrepare(§4.1 顺序 ①)。
- *  生成 socket 路径(sha1 前 11 位 base36,<100B 断言)→ RPC 到 airplay 子进程
- *  (RTSP 握手 + MFAB listener)→ 成功后登记 owner。 */
-/** 通知判定用:连接时记录设备最近一次可达 IP(settings 持久化,重启不丢)。
- *  用途:设备不可用时先 ping 该 IP —— ping 不通说明是用户主动关机/断电,
- *  不能发 webhook(否则会被接收端误判为故障并自动开机)。
- *  常量唯一定义在 services/notifySources.ts(B1:通知核心不得 import airplay)。 */
-import { DEVICE_LAST_IP_SETTING_PREFIX } from "../notifySources.js";
-export { DEVICE_LAST_IP_SETTING_PREFIX };
-
-export async function bridgePrepareDevice(
-  deviceId: string,
-  token: string,
-  protocol: BridgeProtocol,
-  /** 所属用户组 id:用于取**按组**的 A/V 延迟补偿(正数=AirPlay更晚出声)。
-   *  缺省(null/undefined)= 无组上下文,回落到旧的全局 bridge.avShiftMs。 */
-  groupId?: string | null,
-  /** v4.9.3(§音量语义):桥会话初始音量(0-100,player_groups 落库值,调用方算好)。
-   *  undefined = 无组上下文,桥侧回落设备落库值(旧行为)。 */
-  opts?: {
-    initialVolume?: number;
-    /** v4.9.4:是否在冷建 RAOP 会话前对同 host DLNA 做 settle(冻结队列 → SOAP Stop
-     *  →等 STOPPED+宽限)。缺省 = settle(冷建语义);warm 复用由编排侧显式传 false。 */
-    settleDlna?: boolean;
-    /** P2 F06:当前曲目 Now Playing(主进程解析好后随 bridgePrepare 下发;子进程不碰队列)。 */
-    metadata?: BridgeMetadataPayload;
-    /** [2026-12-04] 恢复期(设备上线补桥/数据面重建/resume 补建)不重推初始音量。 */
-    suppressInitialVolume?: boolean;
-    /** [2026-12-04] 恢复期等首帧 AUDIO 再 RAOP 握手(RECORD 紧贴首包)。 */
-    deferHandshakeUntilFirstAudio?: boolean;
-  },
-): Promise<{ listening: true; socketPath: string; pcmFormat: BridgePcmFormat }> {
-  const dev = getAirPlayDevice(deviceId);
-  if (!dev) throw new Error(`AirPlay 设备不存在: ${deviceId}`);
-  // [P1-02] 纯 AP2 设备没有 RAOP 兜底,而本仓未实现 buffered/PTP:建桥前明确失败。
-  if (dev.ap2Only) throw new Error(AIRPLAY_AP2_ONLY_REASON);
-  // [B08] 设备要求 AirPlay 访问密码:已实现 Digest 认证,但必须先在播放器页填写密码;
-  // 未配置时前置明确失败,不再以「连接超时 / 无声」收场。
-  if (dev.passwordRequired && !getAirPlayRaopPassword(deviceId)) throw new Error(AIRPLAY_PASSWORD_REASON);
-  // 2026-12-02:连接时记录 IP,供「设备不可用」通知发送前做 ping 存活判定。
-  if (dev.host) {
-    try { setSetting(DEVICE_LAST_IP_SETTING_PREFIX + deviceId, dev.host); } catch { /* 落库失败不阻塞建桥 */ }
-  }
-  // 懒启动(2026-11-11):开机预热已去掉,首次建桥在这里把子进程拉起来(与冷建 settle 并行)。
-  if (isAirPlayForkMode()) await ensureAirplayHost();
-  // ③ [2026-12-04] 握手前真实就绪探测(TCP 5000 + RTSP OPTIONS):服务端重启/设备刚
-  // 上线时 RTSP 栈可能还没起好,直接 ANNOUNCE 会失败并把设备打进 D7。只在**冷建**
-  // (settleDlna !== false;warm 复用会新建 RTSP 连接,可能被设备当接管而杀掉在播会话)
-  // 且已知地址时探测。未就绪 → 抛出可归类为设备类失败的错误,交 S1 探测/重试与
-  // 「设备上线」重入兜底,绝不对死端口做完整握手。
-  if (opts?.settleDlna !== false && dev.host && dev.port > 0) {
-    try {
-      const { probeBridgeDeviceReadiness } = await import("./raopProbe.js");
-      const ready = await probeBridgeDeviceReadiness(deviceId, dev.host, dev.port);
-      if (!ready.ready) {
-        throw new Error(`bridge-prepare-not-ready: device=${deviceId} TCP ${dev.port}/RTSP OPTIONS 未就绪(${ready.detail}, waited ${ready.waitedMs}ms)`);
-      }
-      log.info(`[bridge-prepare] 就绪探测通过 device=${deviceId} host=${dev.host}:${dev.port} waited=${ready.waitedMs}ms`);
-    } catch (e) {
-      const msg = (e as Error)?.message || String(e);
-      if (msg.startsWith("bridge-prepare-not-ready")) throw e;
-      // 探测自身异常(模块加载/子进程抖动)按放行处理:不因辅助探测挡住正常握手。
-      log.warn(`[bridge-prepare] 就绪探测异常(按放行) device=${deviceId}: ${msg}`);
-    }
-  }
-  const socketPath = bridgeSocketPath(deviceId, token);
-  // v4.9.4:桥 prepare 冷建路径补「同 host DLNA settle」—— 直连路径 2026-10-22 已修
-  // (yieldSiblingDlnaForAirPlay),桥路径漏了:DLNA Stop 后 ~500ms 内即建 RAOP 会话,
-  // MUZO/HiVi 固件还在切输入 ⇒ RTP 全送达但设备不渲染(240 日志实证:28093 chunks
-  // loss=0 全程无声,且 warm-reuse 复用同一哑会话无法自愈)。这里复用同一助手
-  // (互斥单一实现,check-airplay-dlna-mutex.mjs R1/R3 钉定,不得复制第二份):
-  // ①冻结 DLNA 队列(字面形态被守卫钉死)→ ②SOAP Stop(withDeadline 硬上限)
-  // → ③wasActive 时轮询 GetTransportInfo 到 STOPPED + 300ms 宽限再放行建会话。
-  // warm 复用(settleDlna=false,编排侧按「同 token 沿用」判定传入)不等待;
-  // 同组的历史遗留 DLNA 成员不 settle —— 组自己正要让它出流,settle 等于自杀。
-  // exp4:同 host DLNA renderer 判定**必须在主进程做**(子进程注册表恒空)——
-  // 结果随 bridgePrepare 载荷下发,桥侧 pushInitialVolume 据此走 Linkplay 豁免。
-  const dlnaPeer = dlnaPeerOfAirPlay(deviceId);
-  if (opts?.settleDlna !== false) {
-    const peer = dlnaPeer;
-    let peerIsFellowMember = false;
-    if (peer && groupId) {
-      try {
-        const { getGroupManager } = await import("../group/index.js");
-        peerIsFellowMember = getGroupManager().get(groupId)?.memberIds.includes(`dlna:${peer}`) === true;
-      } catch { /* 判不了按非同组处理 */ }
-    }
-    if (peer && !peerIsFellowMember) {
-      const t = Date.now();
-      await yieldSiblingDlnaForAirPlay(deviceId);
-      // exp4(E3):settle **成功之后**才写标记 —— 这张表直接决定 reset/stop 是否跳过
-      // 设备命令;提前写会把 settle 自己(靠 Stop 让位)也跳掉。TTL 20s 覆盖桥建立→
-      // 卡片 resetPeer 的交互窗口。
-      markBridgeSettledDlnaPeer(peer, deviceId);
-      log.info(`[bridge-prepare] 同 host DLNA settle 完成,开始建桥会话`, { deviceId, dlnaPeer: peer, ms: Date.now() - t });
-    }
-  }
-  // 2026-11-11:设备落库音量/静音读一次,随 bridgePrepare 下发(子进程不碰 DB)。
-  const volState = getAirPlayVolumeState(deviceId);
-  // 2026-12-01:timing 心跳能力判定持久化在 settings。空 = 首次连接 —— 子进程在首个
-  // 会话里被动判定(零 timing 满 45s ⇒ none,不重建),结果经 bridgeStats 回传后落库。
-  const persistedTimingCap = getSetting(TIMING_CAPABILITY_SETTING_PREFIX + deviceId);
-  const timingCapability =
-    persistedTimingCap === "capable" || persistedTimingCap === "none" ? persistedTimingCap : undefined;
-  // [P1-01] DACP 身份:同一设备稳定 Active-Remote + 全局 DACP-ID,随桥握手下发;
-  // 成功后登记,接收端遥控按键才能路由回本设备(组内设备最终落到组播放器)。
-  const activeRemote = activeRemoteForDevice(deviceId);
-  const dacpId = getDacpId();
-  // C04 后续:桥 PCM 载体按设备(eligible + 用户开关 ⇒ s24le,否则 s16le)。
-  // 同值随 RPC 下发子进程(编码/输入解释一致),并回传泵侧写入 BridgeSocketSpec。
-  const pcmFormat = bridgePcmFormatForDevice(deviceId, protocol);
-  const r = await airplaySupervisor.rpc<{ listening: true; socketPath: string }>("bridgePrepare", {
-    deviceId,
-    socketPath,
-    token,
-    protocol,
-    activeRemote,
-    dacpId,
-    host: dev.host,
-    port: dev.port,
-    pk: (dev as { pk?: string }).pk,
-    et: raopEtForDevice(deviceId, (dev as { et?: string }).et),
-    // A/V 标定位移:HiVi 不回报 Audio-Latency ⇒ L_true 不可知,靠该值补齐常量差。
-    // **正数 = 内容落点整体后移 = AirPlay 更晚出声;负数 = 更早**。
-    // 有组上下文一律取按组值(用户可在播放器里逐组调);无组上下文回落全局旧值。
-    // **补偿的唯一落点 = 桥会话锚点**(2026-11-01,MA `_anchor_stream` 语义:「命令带
-    // 设备的 sync_adjust,组时间线不带」):桥投递戳/窗口已全组一致(同一时刻同内容),
-    // 该值只把本设备的 START 可听锚点平移 shift ⇒ 只有它自己晚/早出声。
-    // 改完需重建该成员桥才生效(锚点在建会话时算死)—— groups.ts 的 PUT 已自动重建。
-    // **补偿的唯一落点 = 桥会话锚点**(2026-11-01,MA `_anchor_stream` 语义:「命令带
-    // 设备的 sync_adjust,组时间线不带」):桥投递戳/窗口已全组一致(同一时刻同内容),
-    // 该值只把本设备的 START 可听锚点平移 shift ⇒ 只有它自己晚/早出声。
-    // [2026-11-25 10:26 回滚 10:12 的错误改动] 曾把补偿移到投递 ts，真机证明不行：
-    // 设备**起播以锚点为基准**，START 时把当前 ts 对齐到锚点 ⇒ 投递 ts 上的偏移被
-    // 锚点重置**吸收掉**（实测两台 anchor 只差 7ms 而 shift 差 500ms ⇒ 起播错位）。
-    // 运行中改值走 bridgeRebuildDelayDevice 的原地 retime（平移 RTP↔NTP 映射，
-    // 2026-11-25 09:39 实测 delta 变化 719ms 有效），不重建会话。
-    // [2026-11-25 12:02 恢复] 补偿的唯一落点 = 桥会话锚点（MA _anchor_stream 语义：
-    // 命令带 sync_adjust、组时间线不带）。10:36 曾把它置 0 并改由投递 ts 承载，
-    // 但设备起播以锚点为基准、START 时把当前 ts 对齐锚点 ⇒ 投递 ts 的偏移被吸收，
-    // 结果补偿完全失效（真机 12:00：iEAST 慢 500ms、HiVi 显快）。
-    // 起播偏快的问题由 cold 预热（bridgeSession coldPreheat 4.5s）解决，不靠关闭补偿。
-    anchorShiftUs:
-      bridgeSyncGroupTimelineEnabled() && groupId
-        ? getMemberDelayMs(groupId, `airplay:${deviceId}`) * 1000
-        : 0,
-    // v4.9.3(§音量语义):桥会话初始音量(0-100,player_groups 落库值);子进程不碰 DB。
-    initialVolume: opts?.initialVolume,
-    // [2026-12-04] 恢复期抑制初始音量:RECORD 后立刻 SET_PARAMETER volume 是设备
-    // 关闭音频口/会话的可疑触发之一(见 bridgeRecovery.ts 顶部)。
-    suppressInitialVolume: opts?.suppressInitialVolume === true,
-    // [2026-12-04] 恢复期等首帧再握手:泵预填 8~12s 期间设备会因无音频关端口。
-    deferHandshakeUntilFirstAudio: opts?.deferHandshakeUntilFirstAudio === true,
-    // 2026-11-11:无组上下文时的设备落库音量/静音 —— 子进程不 import deviceState
-    // (那条链会拉 db/index,在 import 时就多开一条 SQLite 连接),一律由主进程解析下发。
-    // 语义与改动前桥侧自读一致(无行 → 按设备家族:普通 20 / shairport 80;未静音)。
-    deviceVolume: volState?.volume ?? defaultVolumeForDevice(dev),
-    deviceMuted: volState?.muted ?? false,
-    // exp4:同 host DLNA renderer(主进程判定;undefined = 无,Linkplay 豁免不生效)。
-    sameHostDlnaPeer: dlnaPeer,
-    // D7(2026-11-01):组 id 仅作「同组同 gen 共享锚点」的键 —— 子进程据此让同组各成员
-    // 用**同一个** anchorUs(内容零点 + 送包节拍同源),消除 RECORD 握手时差导致的
-    // 几十毫秒「同刻内容错位」(抓包 best_lag=6 包)。无组上下文不下发(不共享)。
-    groupKey: groupId ?? undefined,
-    // 2026-12-01:持久化的 timing 能力判定(undefined = 首次连接,桥侧被动判定后回传固化)。
-    timingCapability,
-    // AP2 realtime:建链载荷(controllerId + 已切分凭据)。**只在协议确为 AP2 时下发** ——
-    // RAOP 载荷逐字节不变(未配对导致 undefined 时桥侧按「AP2 载荷缺失」快速失败,
-    // 主进程按 MAJ-07 回落该设备本流 solo cast,不会静默无声)。
-    ap2: isAp2BridgeProtocol(protocol) ? buildAp2BridgePayload(deviceId) : undefined,
-    // P2 F06:当前曲目元数据(文本/时长/封面绝对 URL);桥侧在每次新代次起流时
-    // SET_PARAMETER 下发。undefined = 无队列信息,桥侧不发(保持旧行为)。
-    metadata: opts?.metadata,
-    // P2 D03:按设备的 RAOP 加密偏好(auto|on|off);子进程据此覆盖 et 自动判定。
-    encryption: getAirPlayEncryptionMode(deviceId),
-    // [B08] AirPlay 访问密码:主进程从 settings 读好后下发(子进程不碰 DB)。
-    raopPassword: getAirPlayRaopPassword(deviceId) || undefined,
-    // C04 后续:桥 PCM 输入载体(s16le/s24le),与回传值/泵侧 ring 同源。
-    pcmFormat,
-  });
-  registerBridgeOwner(deviceId, token, groupId ?? null);
-  registerDacpSession(activeRemote, deviceId);
-  return { ...r, pcmFormat };
-}
-
-/** 主进程编排:运行中改某台 AirPlay 的成员补偿(D6,2026-11-01)。
- *  子进程只平移该会话的 RTP↔NTP 映射(`startNtp += Δ` + 立即一段 SYNC),**不拆会话、
- *  不重发音频、不动组时间线** —— 因此改值立刻生效且没有静音,其它成员进度/内容不变。
- *  @returns true = 设备有桥会话且已接受;false = 无会话/子进程未跑(调用方按重建兜底)。 */
-export async function bridgeSetDelayDevice(deviceId: string, shiftUs: number): Promise<boolean> {
-  if (!airplaySupervisor.isRunning()) return false;
-  const v = Number(shiftUs);
-  if (!Number.isFinite(v)) return false;
-  try {
-    return await airplaySupervisor.rpc<boolean>("bridgeSetDelay", { deviceId, shiftUs: Math.round(v) });
-  } catch (e) {
-    log.warn("桥成员补偿运行中下发失败(回落重建)", { deviceId, shiftUs: v, err: (e as Error)?.message || e });
-    return false;
-  }
-}
-
-// [S8 校准闭环]各设备累计校准微调量(µs)。基准 = delayCalib 用户补偿,校准在其上
-// 叠加、绝不覆盖用户值;同进程内存态(设备摘组/子进程重启自然归零 —— 会话重建后
-// 首包测量从头开始,累计量残留最多造成一次多余微调,迟滞 10s 内自动收敛)。
-const bridgeCalibCumulativeUs = new Map<string, number>();
-
-/** 主进程编排:S8 校准闭环的**执行端** —— 对某设备的成员补偿做增量微调。
- *
- *  数据链:bridgeSession 每 2s 上报 actualSendAtUs(首包实际发出) → supervisor
- *  调 anchorCalib 判定(>500ms 显著 + 同设备 10s 迟滞,对标 MA
- *  playback.py:90 ANCHOR_REBASE_SIGNIFICANT_US)→ 本函数下发。
- *
- *  绝对值 = delayCalib 用户补偿(秒→µs) + 累计校准 + 本次增量:
- *  校准是「叠加在用户补偿之上的系统自校」,绝不能覆盖用户设置。
- *  @param deltaUs 本次增量(正 = 出声晚 ⇒ 负向平移,见 anchorAdjustDecision)。 */
-export async function bridgeNudgeDelayDevice(deviceId: string, deltaUs: number): Promise<boolean> {
-  if (!Number.isFinite(deltaUs) || deltaUs === 0) return false;
-  const prevCum = bridgeCalibCumulativeUs.get(deviceId) ?? 0;
-  const cum = prevCum + Math.round(deltaUs);
-  bridgeCalibCumulativeUs.set(deviceId, cum);
-  // [L3-b-2 2026-12-10] 桥路由编排删除后本进程不再有「设备 → 组」反查表；
-  // 用户补偿（member_delays_json）的唯一消费点已改为 MA syncgroup 锚点，这里从 0 起算。
-  const baseUs = 0;
-  const target = baseUs + cum;
-  const ok = await bridgeSetDelayDevice(deviceId, target);
-  if (!ok) {
-    // [S8 复核②]下发失败 ⇒ 回滚累计量(否则下次判定叠加在脏值上)且不重试 ——
-    // supervisor 侧测量实例绑定已保证同值不再判;这里留 warn 痕。
-    bridgeCalibCumulativeUs.set(deviceId, prevCum);
-    log.warn(`[bridge-calib] device=${deviceId} 微调下发失败,回滚累计量 prevCumUs=${prevCum} driftNudgeUs=${Math.round(deltaUs)}`);
-  } else {
-    log.info(`[bridge-calib] device=${deviceId} driftNudgeUs=${Math.round(deltaUs)} cumulativeUs=${cum} targetShiftUs=${target}`);
-  }
-  return ok;
-}
-
-/** [C-13] 主进程编排:自动重锚执行端 —— 把某成员的**系统校准位移**设为 correctionUs
- *  (相对用户补偿的绝对量,不是增量)。
- *
- *  链路:memberSkew 检测到跨成员偏移 >30ms 且持续 4s → planMemberSkewCorrections
- *  给出每个成员应施加的累计校准量 → 本函数读当前用户补偿(delayCalib)并相加 →
- *  bridgeSetDelayDevice → 子进程 applyAnchorShift → RaopPlayer.retimeByUs 原地平移
- *  RTP↔NTP 映射(**不重建 RTSP 会话、不产生静音**)。
- *
- *  用绝对值而非增量:桥会话 stats 会回传实际生效的校准量,重置/重建后自动归零,
- *  不会在主进程里累积出脏值。AP2 出口 applyAnchorShift 是 no-op,调用方已按 AP2 过滤。
- *  @returns true = 有桥会话且已接受。 */
-export async function bridgeSetMemberSkewCorrection(deviceId: string, correctionUs: number): Promise<boolean> {
-  const v = Number(correctionUs);
-  if (!Number.isFinite(v)) return false;
-  // [L3-b-2 2026-12-10] 同 bridgeNudgeDelayDevice：组上下文反查表随桥编排删除，从 0 起算。
-  const baseUs = 0;
-  const target = baseUs + Math.round(v);
-  const ok = await bridgeSetDelayDevice(deviceId, target);
-  if (!ok) {
-    log.warn(`[bridge-skew] device=${deviceId} 自动重锚下发失败 targetShiftUs=${target}`);
-  }
-  return ok;
-}
-
-/** 主进程编排:改某台 AirPlay 的成员补偿的**必生效**路径(D9,2026-11-01)。
- *  重建该设备侧 RTSP 会话(TEARDOWN → 新 ANNOUNCE/SETUP/RECORD),让设备重新吃一次
- *  RTP↔NTP 映射 —— SYNC 无回执,实测 GGMM 只在 RECORD 时采纳映射,运行中改值不保证生效。
- *  代价 = 重建窗口 ~1~2s 静音(内容轴不变,仍按 D7/D8 的组锚点规则)。
- *  @returns true = 已重建;false = 无桥会话/子进程未跑(调用方按路由重建/成员 join 兜底)。 */
-export async function bridgeRebuildDelayDevice(deviceId: string, shiftUs: number, reason = "delay-change"): Promise<boolean> {
-  const running = airplaySupervisor.isRunning();
-  log.info(`[bridge-rebuild-delay] enter dev=${deviceId} shiftUs=${shiftUs} reason=${reason} running=${running}`);
-  // [S8 复核③]用户重新标定 ⇒ 校准累计量清零:shift 已重置为用户新值,
-  // 旧 cum 若残留,下次 nudge 会双重补偿。
-  bridgeCalibCumulativeUs.delete(deviceId);
-  if (!running) return false;
-  const v = Number(shiftUs);
-  if (!Number.isFinite(v)) return false;
-  try {
-    const r = await airplaySupervisor.rpc<boolean>("bridgeRebuildDelay", { deviceId, shiftUs: Math.round(v), reason });
-    log.info(`[bridge-rebuild-delay] result dev=${deviceId} r=${String(r)}`);
-    return r;
-  } catch (e) {
-    log.warn("桥成员补偿重建失败(回落路由重建)", { deviceId, shiftUs: v, err: (e as Error)?.message || e });
-    return false;
-  }
-}
-
-/** B(2026-11-20):设备上线时让子进程检查该设备的桥会话是否为空壳
- *  (connected 但从未锚定 —— 设备离线期间建出来的),是则重建 RTSP。
- *  幂等:非空壳时子进程直接返回 false,零副作用。
- *  @returns true = 确实重建了。 */
-export async function bridgeReanchorDevice(deviceId: string): Promise<boolean> {
-  if (!deviceId) return false;
-  if (!airplaySupervisor.isRunning()) {
-    log.warn(`[bridge-reanchor] airplay 子进程未运行,跳过 dev=${deviceId}`);
-    return false;
-  }
-  try {
-    const r = await airplaySupervisor.rpc<boolean>("bridgeReanchor", { deviceId });
-    if (r) log.info(`[bridge-reanchor] dev=${deviceId} 空壳会话已重建`);
-    return !!r;
-  } catch (e) {
-    log.warn("桥空壳重建失败(忽略)", { deviceId, err: (e as Error)?.message || e });
-    return false;
-  }
-}
-
-// [MA-Only 2026-12-09] 播报已改为 MA 原语编排(services/dlna/announce.ts 单路径,MA 没有“向桥延时插入公告”的等价能力),
-// 故删除 bridgeAnnounceDevice / bridgeAnnounceStopDevice 两个子进程 RPC 包装。
-// 子进程侧 bridgeAnnounce/bridgeAnnounceStop 处理器随 L2(airplay 子进程栈)一并清理。
-
-
-/** 主进程编排:按 token 拆桥会话(bridgeStop)并清 owner。deviceId 供清 owner,可省。 */
-export async function bridgeStopDevice(token: string, deviceId?: string): Promise<void> {
-  if (deviceId) {
-    bridgeOwners.delete(deviceId);
-    unregisterDacpSession(deviceId);
-  }
-  if (airplaySupervisor.isRunning()) {
-    await airplaySupervisor.rpc("bridgeStop", { token }).catch(() => { /* 子进程没跑 → 无会话 */ });
-  }
-}
-
-/** D6/P1(2026-10-31):用户手动 next/prev 的意图标记(按 sessionToken)。
- *
- *  只置**sticky 标记**,不在此刻 FLUSH —— boundary 到达时由 BridgeSession 统一
- *  执行「恰 1 次 RTSP FLUSH + ts 回拨」。失败只记 debug:桥不在(冷建/已拆)时
- *  没有旧轨道可换,标记本身无意义。 */
-/** [验收10/debug-only] 复采注入口:按 deviceId 注入一次传输死亡(走真实自愈链路)。
- *  debug-only:仅复采/测试用,触发动作均为自愈已有动作(已批准不加 env 开关)。
- *  @returns false = 该设备当前没有桥会话。 */
-export async function bridgeDebugReconnect(deviceId: string, reason: string): Promise<boolean> {
-  if (!deviceId) return false;
-  if (!airplaySupervisor.isRunning()) return false;
-  try {
-    const r = await airplaySupervisor.rpc("debug/bridgeReconnect", { deviceId, reason });
-    return Boolean((r as { hit?: boolean } | null)?.hit);
-  } catch (e: any) {
-    log.debug(`[bridge-debug] ${deviceId} reconnect 注入失败(忽略): ${e?.message || e}`);
-    return false;
-  }
-}
-
-/** [验收10/debug-only] 复采注入口:按 deviceId 注入一次恢复成功(喂两个恢复基准)。 */
-export async function bridgeDebugMarkRecovery(deviceId: string): Promise<boolean> {
-  if (!deviceId) return false;
-  if (!airplaySupervisor.isRunning()) return false;
-  try {
-    const r = await airplaySupervisor.rpc("debug/bridgeMarkRecovery", { deviceId });
-    return Boolean((r as { hit?: boolean } | null)?.hit);
-  } catch (e: any) {
-    log.debug(`[bridge-debug] ${deviceId} mark-recovery 注入失败(忽略): ${e?.message || e}`);
-    return false;
-  }
-}
-
-/** [组A/N3,MA sendspin_bridge.py:640-693 _restart_transport 同形态] 按deviceId 轻量
- *  重启该设备桥的内容管线(清锚点/对齐器 + flush,socket 仍 warm 复用,**绝不
- *  reconnectRaop**)—— 自愈分级第二级(retime 无效后的最小代价动作)。 */
-export async function bridgeLightRestart(deviceId: string, reason: string): Promise<boolean> {
-  if (!deviceId) return false;
-  if (!airplaySupervisor.isRunning()) return false;
-  try {
-    const r = await airplaySupervisor.rpc<boolean>("bridgeLightRestart", { deviceId, reason });
-    return r !== false;
-  } catch (e: any) {
-    log.warn(`[bridge-selfheal] ${deviceId} lightRestart 下发失败: ${e?.message || e}`);
-    return false;
-  }
-}
-
-export async function bridgeManualDevice(token: string): Promise<void> {
-  if (!token) return;
-  if (!airplaySupervisor.isRunning()) return;
-  try {
-    await airplaySupervisor.rpc("bridgeManual", { token });
-    log.debug(`[bridge-manual] token=${token} marked`);
-  } catch (e: any) {
-    log.debug(`[bridge-manual] token=${token} 标记失败(忽略): ${e?.message || e}`);
-  }
-}
-
-/** 停止一个会话:fork 走 RPC(子进程内 TEARDOWN + kill ffmpeg);in-proc 就地停。 */
-async function stopSession(deviceId: string): Promise<void> {
-  unregisterDacpSession(deviceId);
-  if (isAirPlayForkMode()) {
-    try {
-      await airplaySupervisor.rpc("stopSession", { deviceId });
-    } catch { /* 子进程没跑 → 本来就没有会话 */ }
-    sessionSpeedMeta.delete(deviceId);
-    return;
-  }
-  const s = sessions.get(deviceId);
-  if (!s) return;
-  log.debug(`[AirPlay][cast] stopSession: 收尾旧会话 ${deviceId}`);
-  sessions.delete(deviceId);
-  sessionSpeedMeta.delete(deviceId);
-  s.ended = true;
-  try { killDecoder(s.ffmpeg); } catch { /* ignore */ }
-  await s.player.stop().catch(() => {});
-}
-
-/** 双协议互斥(反向守卫):指定 host 上是否仍有活跃的 AirPlay 推流会话。
- *
- *  用于 DLNA 侧「停止/重置」前的判定 —— 同一台 Linkplay/HiVi 设备的 DLNA Stop
- *  会**连带停掉 AirPlay 输出**(2026-10-22 真机:流转到 HiVi 后客户端 reset 源端
- *  DLNA,设备立刻静音,而服务端 AirPlay 进度继续走)。此时只能清本地队列,
- *  绝不能再向设备下发 DLNA Stop。 */
-export function hasActiveAirPlaySessionForHost(host: string): boolean {
-  if (!host) return false;
-  const h = host.toLowerCase();
-  for (const d of getAirPlayDevices()) {
-    if (d.host && d.host.toLowerCase() === h && hasActiveSession(d.id)) return true;
-  }
-  return false;
-}
-
-/** 双协议互斥:停止与指定 host 同址的 AirPlay 会话(RAOP TEARDOWN)。
- *  DLNA cast 前调用——Linkplay/HiVi 类设备音频输入互斥,残留 AirPlay 会话
- *  会占用音频通道导致 DLNA 无声。返回被停止的会话 deviceId 列表。
- *
- *  ⚠️ 必须**先冻结 AirPlay 队列,再停会话**(与 yieldSiblingDlnaForAirPlay 对称)。
- *  只停会话时:设备回 IDLE ⇒ 该端 tracker 判成「这首自然放完」⇒ advance ⇒ 重新
- *  castToAirPlayDevice,把刚建立的 DLNA 会话又反杀 —— 用户可见 =「流转到主卧后
- *  一直 0 秒不出声,HiVi 反而又播起来了」(2026-10-21 真机复现)。 */
-export async function stopAirPlaySessionsForHost(host: string): Promise<string[]> {
-  const stopped: string[] = [];
-  if (!host) return stopped;
-  const h = host.toLowerCase();
-  for (const d of getAirPlayDevices()) {
-    if (d.host && d.host.toLowerCase() === h && hasActiveSession(d.id)) {
-      // MAJ-06:桥会话(owner=bridge)不归 DLNA 互斥管 —— 误杀会让整组桥静默。
-      // v4.9.3(§互斥豁免):owner 带组归属后细化 —— 组仍存在且设备仍是成员(含
-      // bridgePrepare 进行中窗口,activeBridgeRoutes 尚未登记)⇒ 豁免(接管语义:
-      // 组内出声由方向 A 的组桥路由承担);组已解散/设备已移出 ⇒ 孤儿桥会话,走桥
-      // 回收原语拆掉,不再永久挡同 host DLNA cast。无组上下文守旧豁免(防御)。
-      if (isBridgeOwned(d.id)) {
-        const gid = bridgeOwnerGroupOf(d.id);
-        if (gid) {
-          const { isGroupBridgeSessionAttached } = await import("../group/protocolPlayer.js");
-          if (isGroupBridgeSessionAttached(gid, d.id)) {
-            log.debug(`双协议互斥:豁免活跃组桥会话(group=${gid}) ${d.id}`);
-            continue;
-          }
-          log.info(`双协议互斥:回收孤儿桥会话(group=${gid} 已不存在/设备已移出) ${d.id}`);
-          await bridgeStopDevice(bridgeOwners.get(d.id)!.token, d.id);
-          stopped.push(d.id);
-          continue;
-        }
-        log.debug(`双协议互斥:跳过桥占用设备(owner=bridge) ${d.id}`);
-        continue;
-      }
-      // ① 先冻结队列:挡住 IDLE → advance → 重新 cast 的二阶反杀。
-      try {
-        const { getQueueController } = await import("../player/index.js");
-        getQueueController().stopPlayback(`airplay:${d.id}`);
-      } catch (e: any) {
-        log.warn("双协议互斥:冻结同 host AirPlay 队列失败(忽略)", { deviceId: d.id, err: e?.message || e });
-      }
-      // ② 再停会话(TEARDOWN + kill ffmpeg)。
-      await stopAirPlaySession(d.id);
-      stopped.push(d.id);
-    }
-  }
-  if (stopped.length) {
-    log.info("双协议互斥:DLNA 播放前停止同 host AirPlay 会话", { host: h, stopped });
-  }
-  return stopped;
-}
-
-/** Stop an active AirPlay session (used by device management: delete/disable).
- *  MAJ-06:桥占用设备(owner=bridge)不走此路径 —— 桥会话由编排侧 bridgeStop 显式回收。 */
-export async function stopAirPlaySession(deviceId: string): Promise<void> {
-  if (isBridgeOwned(deviceId)) {
-    log.debug(`stopAirPlaySession: 跳过桥占用设备(owner=bridge) ${deviceId}`);
-    return;
-  }
-  await withDeviceGate(deviceId, () => stopSession(deviceId));
-}
-
-/** 双协议互斥:让同一物理设备(同 host)的 DLNA 通道彻底让出音频输入。
- *
- *  必须做**两件事**,只做第一件会触发「二阶反杀」:
- *    ① 对同 host 的 DLNA renderer 下发 SOAP Stop + 清内存媒体态(设备停止出流);
- *    ② **冻结该 DLNA 队列的自动推进**(QueueController.stopPlayback)。
- *
- *  为什么 ② 不能省(2026-10-20 实测):只做 ① 时,设备 Stop 后经 GENA 上报 IDLE,
- *  而 DLNA 队列仍是 active,PlaybackTracker 会把它判成「这首自然放完」→ advance →
- *  重新 castToDevice;castToDevice 的双协议互斥再 TEARDOWN 掉刚建立的 AirPlay 会话。
- *  用户可见症状 =「AirPlay 刚出声约 1 秒就被切走/断开」(实测 HiVi H5MKII:
- *  首轮 AirPlay 仅 129 chunks / 1.0s 后即触发 `双协议互斥:DLNA 播放前停止同 host AirPlay 会话`)。
- *
- *  ② 必须**先于** ①:SOAP Stop 的 GENA 事件是异步回投的,先把队列冻结(并清 tracker
- *  的 prev 状态,见 QueueController.stopPlayback),事件到达时才不会被误判成自然结束。
- *  冻结而非 clear:队列内容保留,用户之后投回 DLNA 仍可原地续播,不丢歌单。
- *
- *  复用已有 dlnaPeerOfAirPlay(同 host 优先带 RenderingControl 的 DLNA renderer);
- *  动态 import QueueController,避开 airplay↔player↔dlna 的静态循环依赖
- *  (与同文件 reportAirPlayIdle / stopAirPlayService 同款姿势)。
- */
-async function yieldSiblingDlnaForAirPlay(deviceId: string): Promise<void> {
-  const dlnaPeer = dlnaPeerOfAirPlay(deviceId);
-  log.debug(`[AirPlay][cast] 互斥:开始 device=${deviceId} dlnaPeer=${dlnaPeer ?? "-"}`);
-  if (!dlnaPeer) return;
-  // 停之前先记住 DLNA 队列是否在播:只有真的在播才需要等设备切输入,
-  // 普通「客户端→HiVi」起播(DLNA 没在播)不能被这段等待拖慢。
-  let wasActive = false;
-  try {
-    const { getQueueController } = await import("../player/index.js");
-    const qc = getQueueController();
-    // 读快照只用于「是否需要等停稳」,读不到不能阻断下面的冻结 ——
-    // snapshot 缺失/异常时按「未激活」处理,freeze 必须照发。
-    try { wasActive = qc.snapshot?.(`dlna:${dlnaPeer}`)?.isActive === true; } catch { wasActive = false; }
-    // ⚠️ 必须以 `getQueueController().stopPlayback(...)` 的**字面形态**出现:
-    //   双协议互斥守卫 check-airplay-dlna-mutex.mjs 用该字符串钉死「助手内确实冻结
-    //   队列」。改用局部变量 qc.stopPlayback(...) 会让静态守卫失明(4.6.68 CI 红)。
-    getQueueController().stopPlayback(`dlna:${dlnaPeer}`);
-  } catch (e) {
-    log.warn("双协议互斥:冻结同 host DLNA 队列失败(忽略)", { deviceId, dlnaPeer, err: (e as Error)?.message || e });
-  }
-  try {
-    const t = Date.now();
-    // 互斥是**尽力而为**,必须有硬上限:它在 cast 的关键路径上,SOAP/事件侧一旦挂住
-    // 就会把整个 cast 拖死(2026-10-21 现场:HiVi 每次流转都卡到 30s 硬顶)。
-    await withDeadline(stopDevicePlayback(dlnaPeer), DLNA_YIELD_DEADLINE_MS, "互斥 DLNA 让位", deviceId);
-    log.info("双协议互斥:AirPlay 起播前停止同 host DLNA 播放并冻结其队列", { deviceId, dlnaPeer, ms: Date.now() - t });
-  } catch (e) {
-    log.warn("双协议互斥:停止同 host DLNA 播放失败(忽略)", { deviceId, dlnaPeer, err: (e as Error)?.message || e });
-  }
-
-  // ★ 2026-10-22:DLNA 侧 SOAP Stop 返回 ≠ 设备已经切走输入。
-  //   Linkplay/HiVi 同一台设备同时暴露 DLNA + AirPlay:刚 Stop 的瞬间设备仍在
-  //   DLNA 通道/正在切输入,此时建立的 AirPlay RAOP 会话**RTP 在发、设备不响**;
-  //   用户几秒后手动拖一下进度(重建会话)反而有声 —— 现场日志与此完全吻合。
-  //   这里在 DLNA **确实在播**时,等它报 STOPPED(轮询 GetTransportInfo,2.5s 上限)
-  //   再给 300ms 让固件切完输入,然后才建 AirPlay 会话。
-  if (wasActive) {
-    const t0 = Date.now();
-    let state: string | null = null;
-    try {
-      const { getTransportState } = await import("../dlna/control.js");
-      while (Date.now() - t0 < DLNA_SETTLE_MAX_MS) {
-        state = await getTransportState(dlnaPeer);
-        if (state === null || state === "STOPPED") break;
-        await new Promise((r) => setTimeout(r, DLNA_SETTLE_POLL_MS));
-      }
-    } catch { /* 读不到状态就不等,下面仍有 grace */ }
-    await new Promise((r) => setTimeout(r, DLNA_SETTLE_GRACE_MS));
-    log.info("双协议互斥:DLNA 已停稳,开始建 AirPlay 会话", {
-      deviceId,
-      dlnaPeer,
-      state: state ?? "-",
-      ms: Date.now() - t0,
-    });
-  }
-}
-
-async function startSession(opts: AirPlayCastOptions, seekSec?: number): Promise<void> {
-  const dev = getAirPlayDevice(opts.deviceId);
-  if (!dev) throw new Error("AirPlay 设备不在线或未发现");
-  log.info(`[AirPlay][cast] 开始建会话 device=${opts.deviceId} host=${dev.host}:${dev.port} seek=${seekSec ?? 0}s`);
-
-  // ===== 双协议互斥(同 host 的 DLNA 播放先行停止并冻结其队列) =====
-  // Linkplay/HiVi 类设备同时暴露 DLNA + AirPlay,音频输入互斥:若 DLNA 正在播放,
-  // AirPlay RAOP 起播会被设备输入抢占逻辑干扰(或设备停在 DLNA 通道 → 无声);
-  // 且仅 SOAP Stop 不够——DLNA 队列会自动续播反杀,详见 yieldSiblingDlnaForAirPlay。
-  // ⚠️ 互斥是**尽力而为**,必须有硬上限:它在 cast 的关键路径上,一旦 SOAP/事件
-  // 侧挂住就会把整个 cast 拖死(2026-10-21 现场:HiVi 每次流转都卡到 30s 硬顶)。
-  const tDlna = Date.now();
-  await yieldSiblingDlnaForAirPlay(opts.deviceId);
-  const dlnaMs = Date.now() - tDlna;
-
-  // 旧会话收尾同样封顶:TEARDOWN 已在 raop 侧限 2.5s,这里再兜一层总预算。
-  const tStop = Date.now();
-  await withDeadline(stopSession(opts.deviceId), STOP_SESSION_DEADLINE_MS, "旧 AirPlay 会话收尾", opts.deviceId);
-  const stopMs = Date.now() - tStop;
-
-  const baseUrl = opts.baseUrl || getEffectiveBaseUrl();
-  if (!baseUrl) throw new Error("未确定播放流地址(DLNA_BASE_URL 或先进行一次投屏)");
-  const streamUrl = opts.streamUrl || createAirPlaySession(opts.songId, opts.deviceId, baseUrl).streamUrl;
-  const coverArtUrl = coverArtUrlOf(baseUrl, opts.coverArt);
-  // 解码器吃**回环管道**(整曲缓冲 + 上游死亡⇒显式错误),不吃 raw 直通:见 toLoopbackAirPlayStreamUrl。
-  // ★ 起播偏移编进 URL(`?timeOffset=N`),由**服务端管道**做 -ss —— 绝不让解码器
-  //   在 live FLAC 流上用 -ss(帧中间起读 ⇒ invalid sync code、无声;见 withPlaybackOffset)。
-  const feedUrl = toLoopbackAirPlayStreamUrl(withPlaybackOffset(streamUrl, seekSec));
-
-  const player = new RaopPlayer({
-    host: dev.host,
-    port: dev.port,
-    pk: dev.pk,
-    et: raopEtForDevice(opts.deviceId, dev.et),
-    // P2 D03:按设备加密偏好(仅 RAOP 生效;auto 保持旧行为)。
-    encryptionMode: getAirPlayEncryptionMode(opts.deviceId),
-    deviceId: opts.deviceId,
-    activeRemote: activeRemoteForDevice(opts.deviceId),
-    dacpId: getDacpId(),
-    // [B08] 密码保护设备:401 后按 Digest 认证重发。
-    password: getAirPlayRaopPassword(opts.deviceId) || undefined,
-  });
-  let session: RaopSession;
-  const tConn = Date.now();
-  try {
-    session = await player.connect();
-  } catch (e) {
-    player.stop().catch(() => {});
-    throw e;
-  }
-  const connMs = Date.now() - tConn;
-  // 分段耗时是「流转接续失败」的第一手证据:互斥(DLNA Stop)/旧会话 TEARDOWN/握手
-  // 三步各自都可能挂住,合起来超过 QueueController 的 30s cast 硬顶。
-  log.info(
-    `AirPlay 起播分段耗时: 互斥DLNA=${dlnaMs}ms 旧会话TEARDOWN=${stopMs}ms RAOP握手=${connMs}ms (host=${dev.host})`,
-    { deviceId: opts.deviceId },
-  );
-
-  // Fix-1: 会话建立(RECORD 完成)后主动推一次初始音量 —— 此前只在音量**变更**
-  // 事件时才发 SET_PARAMETER(applyVolumeDb),起播会话从不推,接收端只能落在
-  // 自己的默认初始音量上(shairport-sync 为 -18dB,软件衰减后 loopback 实测
-  // -50.8dB 峰值,近乎无声)。音量取 volumeState 现值(0-100 标尺 → -30..0dB)。
-  // 与 M54 守卫同口径:Linkplay 等 DLNA 同 host 设备的音量走 RenderingControl
-  // 通道,SET_PARAMETER 被接收端忽略 —— 有 DLNA 同伴时绝不顺手再写一条
-  // (controlOrchestration 两条守卫用例钉的就是这个不变量)。
-  const st0 = volumeStateOf(opts.deviceId, false);
-  const initialDb = st0.muted || st0.volume === 0 ? -144 : degreesToDb(st0.volume);
-  if (dlnaPeerOfAirPlay(opts.deviceId)) {
-    log.info(`initial volume via DLNA peer, skip SET_PARAMETER push (vol=${st0.volume}%)`,
-      { deviceId: opts.deviceId });
-  } else {
-    player.setVolumeDb(initialDb);
-    log.info(`push initial volume: ${initialDb.toFixed(2)}dB (vol=${st0.volume}%)`,
-      { deviceId: opts.deviceId });
-  }
-
-  // 重播输入同样走回环管道(同上:raw 直通会假 EOF/从头重连);回环地址幂等直通。
-  // seek 时无活会话、只能新起会话时,RTP 时间线要按目标秒重锚(否则上报位置从 0 起算)。
-  if (seekSec !== undefined && Number.isFinite(seekSec) && seekSec > 0) {
-    player.setStartPosition(seekSec);
-  }
-  const ff = spawnDecoder(feedUrl, undefined, {
-    rowId: opts.songId,
-  });
-  // ⚠️ 这里**不要**再 makeProducer(ff):runStream 内部会建唯一一份 producer。
-  // 旧实现先建一份又丢弃(变量未使用),但那个 producer 的 stdout data 监听器仍在,
-  // 会把整首歌的 PCM 再缓存一份且无人消费(内存翻倍),还会与真 producer 争抢
-  // pause/resume 背压 → 间歇性卡顿。
-  // 倍速元数据:本次会话的 PCM 是服务端按该倍速压缩过的(见 sessionSpeedMeta)。
-  sessionSpeedMeta.set(opts.deviceId, {
-    seekStart: Math.max(0, Number(seekSec) || 0),
-    speed: getPlaybackSpeed(opts.deviceId),
-  });
-  const active: ActiveSession = {
-    deviceId: opts.deviceId,
-    player,
-    ffmpeg: ff,
-    session,
-    title: opts.title,
-    artist: opts.artist,
-    album: opts.album,
-    duration: opts.durationSec || 0,
-    streamUrl,
-    feedUrl,
-    startedAt: Date.now(),
-    ended: false,
-  };
-  sessions.set(opts.deviceId, active);
-  registerDacpSession(activeRemoteForDevice(opts.deviceId), opts.deviceId);
-  lastCast.set(opts.deviceId, {
-    songId: opts.songId,
-    title: opts.title,
-    artist: opts.artist,
-    album: opts.album,
-    coverArt: opts.coverArt,
-    durationSec: opts.durationSec,
-    streamUrl,
-  });
-
-  // [P1-06] 元数据/封面/进度(对齐 MA):RECORD 后、首帧推送前发身份;能力按设备
-  // TXT `md` 裁剪(0 文本 / 1 封面 / 2 PROGRESS)。封面异步取,失败不阻塞起播。
-  const wants = parseWantsMetadata(dev.md);
-  player.sendMetadata?.(
-    { title: opts.title, artist: opts.artist, album: opts.album, durationSec: opts.durationSec },
-    { wantText: wants.text, wantProgress: wants.progress },
-  );
-  if (wants.artwork && coverArtUrl && player.sendArtwork) {
-    void fetchArtwork(coverArtUrl).then((art) => {
-      if (art && sessions.get(opts.deviceId) === active) player.sendArtwork(art.data, art.mime);
-    });
-  }
-
-  runStream(active, session);
-}
-
-/** Drive the session's current decoder into the RAOP sender and attach its
- *  lifecycle finalizer. Reused by the in-place seek path to attach a brand-new
- *  ffmpeg/producer to the SAME RTSP session.
- *
- *  Finalizer semantics:
- *   - Normal end (whole track played / stream failed / stopped): remove the
- *     session, kill the decoder, TEARDOWN the RTSP session and close the RTP
- *     sockets — otherwise the socket leaks and the device keeps serving
- *     concurrent sessions (multiple timing loops) that interfere and stutter.
- *     Then report IDLE **only if this session is still the device's current
- *     session** (stillCurrent): a superseded session's IDLE belongs to the
- *     *previous* track and would make the tracker treat the freshly cast track
- *     as "already ended" (切歌刚下去就被切走 / 曲目乱跳). The IDLE carries the
- *     real end position/duration so QueueController auto-advances without
- *     waiting for the 5s fallback poll.
- *   - seekReplace: an in-place seek owns the session; keep it + sockets alive,
- *     kill only the (old) decoder. */
-function runStream(active: ActiveSession, session: RaopSession): void {
-  const ff = active.ffmpeg;
-  const producer = makeProducer(ff);
-  const p = active.player.stream(producer, session)
-    .catch((e) => {
-      log.error("airplay stream failed", { deviceId: active.deviceId, err: (e as Error)?.message || e });
-    })
-    .finally(() => {
-      if (active.seekReplace) {
-        active.seekReplace = false;
-        killDecoder(ff);
-        return;
-      }
-      // ⚠️ 必须在 delete **之前**判定,且这是整个收尾的关键一步(2026-10-20 现网定位):
-      // 被「新起播」(startSession → stopSession → 新会话入表)或「显式 stop」取代后,
-      // 旧会话的 finalizer 仍会跑到这里。若照旧无条件上报 IDLE,这条 IDLE 属于**上一首**,
-      // 与刚建立的新会话共用同一个 playerId `airplay:<deviceId>` → tracker 会把新曲
-      // 判成「已结束」→ 误切歌/刚切过去就被切走(用户观感「切歌无效 / 曲目乱跳」)。
-      // stillCurrent=false 时只做资源收尾,上报交给新会话。
-      const stillCurrent = sessions.get(active.deviceId) === active;
-      if (stillCurrent) {
-        sessions.delete(active.deviceId);
-        sessionSpeedMeta.delete(active.deviceId);
-      }
-      try { killDecoder(ff); } catch { /* ignore */ }
-      // 会话自然结束(整首播完 / 失败)也必须拆掉 RTP socket 并发 TEARDOWN,
-      // 否则 socket 泄漏,设备同时维护多个并发会话(多个 timing 循环),互相干扰导致卡顿。
-      active.player.stop().catch(() => {});
-      // 会话结束(整首播完 / 中途失败 / 被 stop)统一走 handleAirplaySessionEnded:
-      // 由它上报 IDLE(等效 DLNA 的 GENA —— 让 QueueController 无需等下一次 5s fallback
-      // poll 就能自动切下一首)+ 落 P0-4 响度。这里**不再**另发一条 IDLE:
-      // 旧实现既在 finalizer 内联上报、又在 handleAirplaySessionEnded 里再上报一次;
-      // 更糟的是内联那条把 position 写死 0 —— tracker 的结束判据要靠真实落点
-      // (位置 ≥ 时长−容差)才判 advance,写死 0 时末次 5s 轮询一旦错过就退化成 idle_early。
-      // seek 原地换解码器不走这里(上面 seekReplace 分支已提前 return)。
-      const endPos = Math.max(0, Number(active.player.positionSec) || 0);
-      const endDur = active.duration || Math.max(0, Number(active.player.durationSec) || 0);
-      void handleAirplaySessionEnded(
-        active.deviceId,
-        (active.ffmpeg as any)?.stderrText?.() ?? "",
-        undefined,
-        { current: stillCurrent, positionSec: endPos, durationSec: endDur },
-      );
-    });
-  active.streamPromise = p;
-  // 会话一建立(RTSP RECORD 已完成、解码器已起、节拍开始)就**主动**上报 PLAYING,
-  // 不等下一次 5s 兜底轮询 —— 见 reportAirPlayPlaying 的完整论证。
-  reportAirPlayPlaying(active.deviceId, active.streamUrl, active.player.positionSec,
-    active.duration || active.player.durationSec);
-}
-
-// ==================== 设备持久化(airplay_devices) ====================
-// L3-b-1：六个台账函数（wireAirPlayPersistence / loadPersistedAirPlayDevices /
-// setAirPlayAlias / setAirPlayDisabled / deleteAirPlayDeviceRecord /
-// isAirPlayDeviceDisabled）已搬到 services/deviceRegistry/airplayRecords.ts，
-// 函数体一行未改（与 DLNA 的 P2 同款纯搬迁）。此处只保留两件事：
-//   1) 注入「删除设备时清 cast runtime」的回调（内存音量态 / 最近一次投屏 / 持久音量）；
-//   2) re-export 旧符号，使既有 import 路径与 vi.mock 目标继续可用，行为零变化。
-import { setAirPlayRuntimeCleanup, setAirPlayDeviceAccess, isAirPlayDeviceDisabled } from "../deviceRegistry/airplayRecords.js";
-
-// 设备发现的内存 map 与持久化 hook 在此注入：台账模块位于 deviceRegistry（中立层），
-// 不允许反查 airplay 协议子树（B1 边界守卫 §4.2b），依赖方向只能是 native → 台账。
+// ==================== 设备台账接线（deviceRegistry/airplayRecords）====================
+// 台账模块位于 deviceRegistry（中立层），按 B1 边界守卫 §4.2b 不允许反查 airplay
+// 协议子树，所以「发现流程的内存 map + 持久化 hook」只能由本文件单向注入。
 // 一律用 thunk 包裹：属性在**调用时**才被读取，partial mock（只替换 discovery 的
 // 部分导出）不会在 import 期就炸；真被调用时缺口依旧会抛错，不遮蔽问题。
 setAirPlayDeviceAccess({
@@ -1128,13 +82,28 @@ setAirPlayDeviceAccess({
   setPersist: (fn) => setAirPlayPersist(fn),
 });
 
+// 永久删除 = 这台设备从没配置过：内存音量态与持久音量一并清掉，避免设备重新被
+// 发现时带着旧设置"复活"（与 sendspin 解绑清整行同语义）。
 setAirPlayRuntimeCleanup((deviceId) => {
   volumeState.delete(deviceId);
-  // 永久删除 = 这台设备从没配置过：持久音量/静音一并清掉，避免设备重新被发现时
-  // 带着旧设置"复活"（与 sendspin 解绑清整行同语义）。
   deleteAirPlayVolumeState(deviceId);
-  lastCast.delete(deviceId);
 });
+
+
+export interface AirPlayDeviceStatus {
+  available: boolean;
+  name: string;
+  playbackState: PlaybackState;
+  position: number;
+  duration: number;
+  title?: string;
+  artist?: string;
+  album?: string;
+  volume: number;
+  muted: boolean;
+  supportsRsa: boolean;
+  updatedAt: number;
+}
 
 // ==================== AP2 配对链路(controller id / PIN 配对 / 可选判据)====================
 //
@@ -1158,6 +127,7 @@ const AP2_CONTROLLER_ID_RE = /^[0-9A-F]{16}$/;
 
 /** PIN 位数:设备屏幕上显示的 4 位码。 */
 export const AP2_PAIR_PIN_LENGTH = 4;
+
 /** HAP PIN 配对固定走 AirPlay 服务端口 7000。
  *  RAOP 设备的 `dev.port` 常是 5000，拿它做 pair-pin-start 会超时。 */
 const AP2_PAIR_PORT = 7000;
@@ -1238,6 +208,7 @@ function selectableOf(disabled: boolean, ap2Capable: boolean, ap2Paired: boolean
 /** [P1-02] 设备不可选的**用户可读原因**(无则 undefined)。 */
 export const AIRPLAY_AP2_ONLY_REASON =
   "该设备仅提供 AirPlay 2(无 RAOP),当前版本暂不支持 buffered/PTP 音频";
+
 /** [B08] 需要访问密码但尚未配置:明确告知原因(不在握手超时里猜)。 */
 export const AIRPLAY_PASSWORD_REASON =
   "该设备要求 AirPlay 访问密码;请在播放器页为它设置访问密码后重试";
@@ -1297,9 +268,9 @@ const AP2_BRIDGE_FLAG_KEY = "MUSICFLOW_AIRPLAY_AP2";
  *  **为什么禁选 ap2-buffered**:仓内**没有**它的实现(streamType 103 + PTP 时钟),
  *  选中即无声。
  *
- *  契约:**纯查表、无副作用、绝不抛异常**(任何异常一律回落 `raop`);
- *  调用点只有桥路由(`group/protocolPlayer.ts` 的 prepareBridgeRoute / bridgeJoinMember)
- *  与 `bridgePrepareDevice` 的载荷组装 —— 设备逐成员选协议,不是组级。
+ *  契约:**纯查表、无副作用、绝不抛异常**(任何异常一律回落 `raop`)。
+ *  [L3-b-2 2026-12-10] 桥路由已删除；本函数现在只回答「该设备该走哪个协议」，
+ *  调用点是 isAirPlayHiresEligible、streamingPref 与 MA 播放器的输出协议选择。
  */
 export function selectAirPlayBridgeProtocol(deviceId: string): BridgeProtocol {
   try {
@@ -1334,23 +305,6 @@ export function selectAirPlayBridgeProtocol(deviceId: string): BridgeProtocol {
   }
 }
 
-/** 桥协议是否为 AP2 realtime(载荷/出口分支的唯一判据,避免各处 startsWith 散落)。 */
-export function isAp2BridgeProtocol(protocol: BridgeProtocol): boolean {
-  return protocol.startsWith("ap2-");
-}
-
-/** [C03] RAOP 建链的 `et` 口径 —— 与 airplay-cli compat 分支逐字对齐。
- *
- *  airplay-cli 在 `--protocol airplay2-compat` 时传
- *  `p->et ? p->et : "0,4"`(ap2_client.c::ap2_raop_compat_connect),即设备 TXT
- *  未给 `et` 也按默认 `"0,4"` ⇒ libraop 对 `et∋4` 执行 auth-setup。
- *  本仓仅在**显式** `streaming_mode=ap2-compat` 时补该默认;其它模式原样返回
- *  TXT `et`(undefined 保持 undefined,RAOP/AP2 行为零变化)。 */
-export function raopEtForDevice(deviceId: string, et?: string): string | undefined {
-  if (et && et.length > 0) return et;
-  return getAirPlayStreamingMode(deviceId) === "ap2-compat" ? "0,4" : et;
-}
-
 /** [C04 后续] 该设备是否具备 24bit hires 的**全部前置**:
  *  - AP2 能力(supportsAp2)且非 AP2-only;
  *  - 已配对(有 HAP 凭据);
@@ -1365,33 +319,6 @@ export function isAirPlayHiresEligible(deviceId: string): boolean {
   } catch {
     return false;
   }
-}
-
-/** [C04 后续] 本次建桥的 PCM 输入载体:**唯一落点**。
- *  eligible + 用户开关 ⇒ s24le;否则 s16le(默认,逐字节旧行为)。 */
-export function bridgePcmFormatForDevice(deviceId: string, protocol: BridgeProtocol): BridgePcmFormat {
-  return isAp2BridgeProtocol(protocol) && isAirPlayHiresEligible(deviceId) && getAirPlayHires(deviceId)
-    ? "s24le"
-    : "s16le";
-}
-
-/** AP2 realtime 桥载荷(建链所需,子进程无 DB 故在此组装):
- *  controllerId 取 settings 稳定值,credsHex 取已切分的库内凭据(未配对 ⇒ undefined)。
- *  [C-14/O-03] `latencyMin` 取设备落库的 buffer_depth(0 = 不下发 ⇒ 子进程按
- *  env/`AP2_DEFAULT_LATENCY_FRAMES` 声明)。 */
-function buildAp2BridgePayload(deviceId: string): {
-  controllerId: string;
-  credsHex?: { accessoryLTPK: string; controllerLTSK: string };
-  latencyMin?: number;
-} | undefined {
-  const creds = getHapCredentials(deviceId);
-  if (!creds) return undefined;
-  const latencyMs = getAirPlayVolumeState(deviceId)?.ap2LatencyMs ?? 0;
-  return {
-    controllerId: getAirPlayControllerId(),
-    credsHex: creds,
-    ...(latencyMs > 0 ? { latencyMin: ap2LatencyMsToFrames(latencyMs) } : {}),
-  };
 }
 
 /** AP2 PIN 配对失败的分类码(路由层按它映射 HTTP 状态)。 */
@@ -1652,631 +579,6 @@ export function hasAirPlayDevice(deviceId: string): boolean {
   return !!getAirPlayDevice(deviceId);
 }
 
-/** Cast a track to an AirPlay device and start playing it. */
-export async function castToAirPlayDevice(opts: AirPlayCastOptions): Promise<{ mediaUri: string }> {
-  // 设备级串行:与 seek/stop 按到达顺序执行(见 withDeviceGate 的事故说明)。
-  return withDeviceGate(opts.deviceId, () => castUnlocked(opts));
-}
-
-/** cast 的实际实现(**不再加闸**,供 seekAirPlay 等已在闸内的调用方直调,避免自锁死)。 */
-async function castUnlocked(opts: AirPlayCastOptions): Promise<{ mediaUri: string }> {
-  if (isAirPlayDeviceDisabled(opts.deviceId)) {
-    throw new Error("该 AirPlay 设备已被禁用");
-  }
-  // [P1-02] 纯 AP2 设备(无 RAOP)当前无 buffered/PTP 路由:明确报错,不静默无声。
-  const unsupported = getAirPlayUnsupportedReason(opts.deviceId);
-  if (unsupported) throw new Error(unsupported);
-  // AP2 未配对准入(用户规则 1/2):直接投屏到未配对的 AP2 设备一律**报错并要求先配对**,
-  // 不静默回落 AP1(**否则用户以为在放 AP2**)。已经是某个群组成员时放行 —— 既有组内的
-  // 成员凭据失效只让播放回落 AP1(不摘组、不阻断群组播放),由设备视图标「需重新配对」。
-  const ap2Gate = await getAirPlayCastGateError(opts.deviceId);
-  if (ap2Gate) {
-    throw new Error(ap2Gate);
-  }
-  // [L3-b-2 2026-12-10] MA-Only 下本进程不持有桥会话（bridgeOwners 恒空），
-  // 「native cast 抢占桥设备」的整段编排随桥路由一并删除。
-  if (isAirPlayForkMode()) {
-    await castViaChild(opts);
-    return { mediaUri: opts.streamUrl || "" };
-  }
-  await startSession(opts, opts.seekSec);
-  return { mediaUri: opts.streamUrl || "" };
-}
-
-// ==================== fork 模式:主进程侧前戏 + 子进程推流 ====================
-//
-// 「建会话前必须发生在主进程」的四件事(与 in-proc 路径同语义,顺序也一致):
-//   1) 设备解析(getAirPlayDevice → host/port/pk/et 来自 mDNS 发现);
-//   2) 双协议互斥(同 host 的 DLNA 播放先停,否则 Linkplay/HiVi 类设备音频输入互斥);
-//   3) token 化 streamUrl(createCastSession 会写 token 会话 → 属主进程 DB 职责);
-//   4) lastCast 登记(供 peerStatus.media 与「无会话时重播上一首」)。
-// 之后 host/streamUrl 一并交给子进程,由它做 RTSP 握手与 7.98ms 节拍推流。
-
-let hostStarting: Promise<void> | null = null;
-
-/** 会话结束后向 PlayerController 上报 IDLE(等价 DLNA 的 GENA 事件):
- *  让 QueueController 不必等下一次 5s fallback poll 就能感知"这首已结束"并自动续播。
- *  fork 模式下由子进程的 sessionEnded 事件触发。
- *
- *  positionSec/durationSec 必须是**真实落点** —— 写死 0 会让 tracker 的结束判据
- *  (位置 ≥ 时长−容差 → advance)只能靠"末次轮询恰好落在结尾附近"才能成立。 */
-function reportAirPlayIdle(deviceId: string, positionSec = 0, durationSec = 0): void {  // ===== 注意用动态 import 避免静态循环依赖 =====
-  import("../player/index.js").then(({ getPlayerController }) => {
-    getPlayerController().reportState({
-      playerId: `airplay:${deviceId}`,
-      playbackState: PlaybackState.IDLE,
-      position: Math.max(0, positionSec),
-      duration: Math.max(0, durationSec),
-      updatedAt: Date.now(),
-    });
-  }).catch((e) => {
-    log.error("reportState IDLE 上报失败", { deviceId, err: (e as Error)?.message || e });
-  });
-}
-
-/** 会话**建立**(RTSP RECORD 完成、解码器已起、节拍开始)后立即主动上报 PLAYING。
- *
- *  ── 为什么必须主动上报,而不是等 5s 兜底轮询(2026-10-20 现网定位,一次修掉三条现象) ──
- *  AirPlay 的 PLAYING 只有两个可能来源:① 本函数(会话建立时);② QueueController 的
- *  5s 兜底轮询(dlna/control.ts/createAirPlayProtocolPlayer.pollState)。而轮询在
- *  `advancing` 期间被 `pollAllDevices` 整台跳过,cast 返回后
- *  `resetTracker/armOptimisticTimeout` 与下一次轮询之间又可能跨过整整一个 5s 周期。
- *  于是乐观窗口(PlayerController.armOptimisticTimeout:只由一条 PLAYING 关闭)
- *  常常先超时,连锁出三条用户可见缺陷:
- *    ① 窗口 5s 未关 → 直接判 `stalled` → QueueController 重投**当前曲**(从头再来)
- *       ⇒「同一首没播完就从头循环 / 重复播放同一首」;
- *    ② 自然结束的 IDLE 上报被**仍开着**的乐观窗口吞掉
- *       (PlayerController.reportState 的 `窗口内忽略 IDLE(等待 PLAYING 确认)`)
- *       ⇒「当前曲放完不自动下一首」;
- *    ③ 反复的 5s stalled 重投会长期占用 QueueController 的 `advancing` 闸,期间
- *       外部切歌(next / play-from)被 `if (advancing.has(id)) return` 静默吞掉
- *       ⇒「不接受外部切歌指令(客户端/网页切歌无效)」。
- *  mediaUri 一并上报(与 DLNA pollState 的 TrackURI 对齐):tracker 的
- *  「PLAYING 且 uri 变 = 换歌」判据对 AirPlay 才**可达**,不再是恒不可达的死判据。
- *
- *  时序:本函数在 runStream 挂载推流后**同步**调用;playCurrent 随后还会
- *  resetTracker —— 传进来的这条 PLAYING 与上一首 token 不同,可能被判 track_changed,
- *  但紧接着的 resetTracker 会 clearPending 把它清掉,不会误切歌(见 playCurrent 注释)。 */
-function reportAirPlayPlaying(deviceId: string, streamUrl: string, positionSec: number, durationSec: number): void {
-  // ===== 动态 import 避免静态循环依赖(与 reportAirPlayIdle 同款姿势) =====
-  import("../player/index.js").then(({ getPlayerController }) => {
-    getPlayerController().reportState({
-      playerId: `airplay:${deviceId}`,
-      playbackState: PlaybackState.PLAYING,
-      position: Math.max(0, positionSec),
-      duration: Math.max(0, durationSec),
-      mediaUri: streamUrl,
-      updatedAt: Date.now(),
-    });
-  }).catch((e) => {
-    log.error("reportState PLAYING 上报失败", { deviceId, err: (e as Error)?.message || e });
-  });
-}
-
-/** 当前曲的取流地址(供 protocolPlayer.pollState 的 mediaUri 用)。
- *  与 DLNA `pollState().mediaUri = GetPositionInfo.TrackURI` 对齐;取自 lastCast
- *  (同一 (songId, deviceId) 的 token 复用,见 session.ts —— 同曲 seek 重投地址不变,
- *  不会误判 track_changed;真换歌 token 必变)。 */
-export function getAirPlayMediaUri(deviceId: string): string | undefined {
-  return lastCast.get(deviceId)?.streamUrl;
-}
-
-/**
- * AirPlay 会话结束统一出口(P0-4 落点,导出供单测):
- * 1) 上报 IDLE(带真实落点,让队列自动续播)—— 仅当该会话**仍是当前会话**;
- * 2) 按 lastCast 取 songId,用解码器 stderr 交 reportPlaybackLoudness
- *    (本地/WebDAV 行入库,网络行丢弃;无 JSON/无曲均为 false)。
- * in-proc 由 runStream finally 调;fork 由子进程 sessionEnded 事件调。
- *
- *  endInfo.current === false(会话已被新起播/显式 stop 取代)→ **抑制**这条过期 IDLE:
- *  它属于上一首,却与新会话共用同一个 playerId,会把刚建立的新曲判成"已结束"。
- */
-export async function handleAirplaySessionEnded(
-  deviceId: string,
-  loudnessStderr = "",
-  songIdHint?: string,
-  endInfo?: AirplaySessionEndInfo,
-): Promise<void> {
-  if (endInfo && endInfo.current === false) {
-    log.info("airplay 会话已被新会话/显式 stop 取代,抑制过期 IDLE(不上报状态)", { deviceId });
-  } else {
-    reportAirPlayIdle(deviceId, endInfo?.positionSec ?? 0, endInfo?.durationSec ?? 0);
-  }
-  try {
-    const songId = songIdHint ?? lastCast.get(deviceId)?.songId;
-    if (!songId || !loudnessStderr) return;
-    const { reportPlaybackLoudness } = await import("../audio/analysisStore.js");
-    reportPlaybackLoudness(songId, loudnessStderr);
-  } catch { /* 入库失败不影响续播 */ }
-}
-
-/** 确保 airplay 子进程在跑(fork 模式)。懒启动兜底:服务启动时的 start 是 fire-and-forget;
- *  in-flight 去重,避免并发投屏各 fork 一个。 */
-export async function ensureAirplayHost(): Promise<void> {
-  if (airplaySupervisor.isRunning()) return;
-  hostStarting ??= (async () => {
-    airplaySupervisor.setHooks({
-      // 子进程把 sessionEnded 的落点与「是否仍是当前会话」一并带回来:current=false
-      // 时由 handleAirplaySessionEnded 抑制过期 IDLE(见其注释)。
-      onSessionEnded: (deviceId, info) =>
-        void handleAirplaySessionEnded(deviceId, info?.loudnessStderr ?? "", undefined, info),
-      // [L3-b-2 2026-12-10] onBridgeChildRestarted（子进程重启重建桥路由）随桥编排删除。
-      // 停播空闲回收(2026-11-11):子进程连续 ~3 分钟无 native/桥会话 → 直接停掉,
-      // 下次投屏/建桥按 ensureAirplayHost 懒启动。停之前再核一次主进程侧事实
-      // (镜像 native 会话 + 桥 owner 登记),避免与刚落地的投屏抢跑。
-      onIdleReclaim: (idleMs) => {
-        if (airplaySupervisor.mirror.sessions.size > 0 || bridgeOwners.size > 0) return;
-        log.info(`airplay 子进程空闲 ${Math.round(idleMs / 1000)}s,停掉(下次投屏懒启动)`);
-        void airplaySupervisor
-          .stop()
-          .catch((err) => log.warn("airplay 子进程空闲停止失败(忽略)", { err: (err as Error)?.message || err }));
-      },
-    });
-    await airplaySupervisor.start();
-  })().finally(() => { hostStarting = null; });
-  await hostStarting;
-}
-
-async function castViaChild(opts: AirPlayCastOptions): Promise<void> {
-  const dev = getAirPlayDevice(opts.deviceId);
-  if (!dev) throw new Error("AirPlay 设备不在线或未发现");
-
-  // 与 in-proc 起播同一互斥口径(停 SOAP + 冻结 DLNA 队列),见 yieldSiblingDlnaForAirPlay。
-  await yieldSiblingDlnaForAirPlay(opts.deviceId);
-
-  const baseUrl = opts.baseUrl || getEffectiveBaseUrl();
-  if (!baseUrl) throw new Error("未确定播放流地址(DLNA_BASE_URL 或先进行一次投屏)");
-  const streamUrl = opts.streamUrl || createAirPlaySession(opts.songId, opts.deviceId, baseUrl).streamUrl;
-  const coverArtUrl = coverArtUrlOf(baseUrl, opts.coverArt);
-
-  await ensureAirplayHost();
-  // 子进程的解码器同样吃**回环管道**(见 toLoopbackAirPlayStreamUrl):子进程不碰 DB,
-  // 所以 URL 必须在主进程先换成回环形态。
-  const compliantUrl = toLoopbackAirPlayStreamUrl(streamUrl);
-  // [P1-06] 子进程不碰 DB/设备表:元数据能力与封面 URL 都必须由主进程解析后下发。
-  const wants = parseWantsMetadata(dev.md);
-  await airplaySupervisor.rpc("cast", {
-    deviceId: opts.deviceId,
-    host: dev.host,
-    port: dev.port,
-    pk: dev.pk,
-    et: raopEtForDevice(opts.deviceId, dev.et),
-    streamUrl: compliantUrl,
-    songId: opts.songId,
-    seekSec: opts.seekSec,
-    title: opts.title,
-    artist: opts.artist,
-    album: opts.album,
-    durationSec: opts.durationSec,
-    coverArtUrl,
-    wantsMetadata: wants,
-    activeRemote: activeRemoteForDevice(opts.deviceId),
-    dacpId: getDacpId(),
-    // [B08] 子进程不碰 DB:访问密码由主进程解析后随 cast 下发。
-    password: getAirPlayRaopPassword(opts.deviceId) || undefined,
-  });
-  registerDacpSession(activeRemoteForDevice(opts.deviceId), opts.deviceId);
-  lastCast.set(opts.deviceId, {
-    songId: opts.songId,
-    title: opts.title,
-    artist: opts.artist,
-    album: opts.album,
-    coverArt: opts.coverArt,
-    durationSec: opts.durationSec,
-    streamUrl,
-  });
-  // fork 路径同样要**主动**上报 PLAYING:子进程里会话已建立(cast RPC 返回 = RTSP
-  // RECORD 完成),但主进程侧会话表是空的 —— 5s 兜底轮询此刻只会读到 IDLE。
-  // 与 in-proc 的 runStream 上报同语义,见 reportAirPlayPlaying 的论证。
-  reportAirPlayPlaying(opts.deviceId, streamUrl, opts.seekSec ?? 0, opts.durationSec ?? 0);
-}
-
-export async function pauseAirPlay(deviceId: string): Promise<void> {
-  return withDeviceGate(deviceId, async () => {
-    if (isAirPlayForkMode()) {
-      try { await airplaySupervisor.rpc("pause", { deviceId }); } catch { /* 子进程没跑 → 无会话 */ }
-      return;
-    }
-    const s = sessions.get(deviceId);
-    if (!s) return;
-    s.player.pause();
-  });
-}
-
-export async function resumeAirPlay(deviceId: string): Promise<void> {
-  return withDeviceGate(deviceId, async () => {
-    if (isAirPlayForkMode()) {
-      // 子进程里会话还在(暂停态)→ 直接恢复推进;否则回落到「重播上一首」。
-      const resumed = airplaySupervisor.isRunning()
-        ? await airplaySupervisor.rpc<boolean>("resume", { deviceId }).catch(() => false)
-        : false;
-      if (resumed) return;
-      const last = lastCast.get(deviceId);
-      if (last) await castUnlocked({ ...last, deviceId });
-      return;
-    }
-    const s = sessions.get(deviceId);
-    if (s) {
-      // Session alive (paused): simply resume pushing chunks.
-      s.player.resume();
-      return;
-    }
-    // No session (stopped): replay the last track from the start — mirrors how a
-    // DLNA device that was stopped still has a loaded URI and Play restarts it.
-    const last = lastCast.get(deviceId);
-    if (last) await startSession({ ...last, deviceId }, 0);
-  });
-}
-
-export async function stopAirPlay(deviceId: string): Promise<void> {
-  await withDeviceGate(deviceId, () => stopSession(deviceId));
-}
-
-/** Seek the current track to `seconds`.
- *
- *  While a session is live this is an IN-PLACE seek: the RTSP session and RTP
- *  sockets stay up, the receiver's buffer is flushed (RAOP FLUSH), the RTP
- *  clock is re-anchored on the session base (so the reported position starts
- *  at the seek target and keeps climbing — no snap-back-to-0), and only the
- *  ffmpeg decoder is swapped for one that resumes at `-ss seconds`. The hard
- *  gap is just ffmpeg's seek+decode startup instead of a full TEARDOWN →
- *  ANNOUNCE/SETUP/RECORD round trip. No live session → fall back to the old
- *  restart path (e.g. a raw api.seek right after stop). */
-export async function seekAirPlay(deviceId: string, seconds: number): Promise<void> {
-  // 与 cast/stop 串行:流转刚起播时立刻拖动,seek 必须排在 cast 之后,
-  // 而不是与它并发再建一条 RTSP 会话(见 withDeviceGate)。
-  return withDeviceGate(deviceId, () => seekUnlocked(deviceId, seconds));
-}
-
-async function seekUnlocked(deviceId: string, seconds: number): Promise<void> {
-  const t = Math.max(0, seconds);
-  // 对齐 MA:有活会话即**原地 FLUSH 重锚**(0 RECORD,只换 decoder);无活会话才重新起播。
-  // 2026-12-03 起删除「默认完整重建 + AIRPLAY_SEEK_INPLACE 开关」旧路径。
-  if (isAirPlayForkMode()) {
-    // 子进程内原地 seek(RTSP 会话与 RTP socket 不动,只换 decoder);拿不到可原地
-    // seek 的会话(无会话 / 已被拆)则回落到「带 seekSec 重投」。
-    const inPlace = airplaySupervisor.isRunning()
-      ? await airplaySupervisor.rpc<boolean>("seek", { deviceId, seconds: t }).catch(() => false)
-      : false;
-    if (inPlace) return;
-    const last = lastCast.get(deviceId);
-    if (last) await castUnlocked({ ...last, deviceId, seekSec: t });
-    return;
-  }
-  const s = sessions.get(deviceId);
-  if (!s || s.ended || !s.player.isStreaming) {
-    const last = lastCast.get(deviceId);
-    if (!last) return;
-    await startSession({ ...last, deviceId, seekSec: t }, t);
-    return;
-  }
-
-  const wasPaused = s.player.isPaused;
-  const oldStream = s.streamPromise;
-
-  // Suppress the old stream's finalizer so the RTSP session survives the swap.
-  s.seekReplace = true;
-  // Stop the old decoder NOW: makes the old producer's waitData unblock so the
-  // old stream loop exits promptly instead of waiting out its 30s timeout.
-  try {
-    killDecoder(s.ffmpeg);
-    s.ffmpeg.stdout?.destroy();
-    s.ffmpeg.stderr?.destroy();
-  } catch { /* ignore */ }
-
-  await s.player.prepareSeek(t).catch(() => {});
-  // Wait for the old loop + finalizer (which now runs the seekReplace branch).
-  await (oldStream || Promise.resolve()).catch(() => {});
-
-  // The finalizer raced and tore the session down anyway → full restart.
-  if (sessions.get(deviceId) !== s) {
-    const last = lastCast.get(deviceId);
-    if (last) await startSession({ ...last, deviceId, seekSec: t }, t);
-    return;
-  }
-
-  // 重播输入同样走回环管道(同上:raw 直通会假 EOF/从头重连);回环地址幂等直通。
-  // 原地 seek 也要把偏移编进 feed URL(服务端 -ss),绝不在 live FLAC 流上做 -ss。
-  s.feedUrl = toLoopbackAirPlayStreamUrl(withPlaybackOffset(s.streamUrl, t));
-  s.ffmpeg = spawnDecoder(s.feedUrl, undefined, {
-    rowId: lastCast.get(deviceId)?.songId,
-  });
-  runStream(s, s.session);
-  if (wasPaused) s.player.pause();
-}
-
-/** Best-effort: find the DLNA device that lives on the same host as an AirPlay
- *  device (HiVi H5MKII is a Linkplay device — it exposes BOTH AirPlay and
- *  DLNA, but its AirPlay RAOP implementation ignores SET_PARAMETER volume while
- *  its DLNA RenderingControl SetVolume works). Returns the DLNA device id when
- *  found on the same IP, preferring one that actually supports volume control
- *  (same IP may host several UPnP devices, e.g. media servers without a
- *  RenderingControl service). */
-function dlnaPeerOfAirPlay(deviceId: string): string | undefined {
-  const ap = getAirPlayDevice(deviceId);
-  if (!ap?.host) return undefined;
-  const apHost = ap.host.toLowerCase();
-  const sameHost = (d: { location: string }): boolean => {
-    try {
-      const dHost = new URL(d.location).hostname.toLowerCase();
-      return dHost === apHost;
-    } catch {
-      return false;
-    }
-  };
-  let fallback: string | undefined;
-  for (const d of getCachedDevices()) {
-    if (!sameHost(d)) continue;
-    // Prefer a renderer with an actual volume-control endpoint.
-    if (d.renderingControlUrl) return d.id;
-    if (!fallback) fallback = d.id;
-  }
-  return fallback;
-}
-
-export async function setAirPlayVolume(deviceId: string, volume: number): Promise<void> {
-  const vol = Math.max(0, Math.min(100, Math.round(volume)));
-  // P2 D09:先记账 —— 紧随其后的设备 DACP 回报视为 echo,不再回灌。
-  noteLocalVolumeCommand(deviceId);
-  const st = volumeStateOf(deviceId, false);
-  st.volume = vol;
-  volumeState.set(deviceId, st);
-  // 先落库再下发:即使设备侧转发失败(离线/超时),用户这次设置也不会丢,
-  // 重启后仍按这个值回吐,不会被缺省值顶掉。
-  saveAirPlayVolumeState(deviceId, { volume: vol });
-
-  // Linkplay receivers ignore AirPlay SET_PARAMETER volume; forward through the
-  // sibling DLNA RenderingControl channel (same physical device) which applies
-  // real volume.
-  const dlnaPeer = dlnaPeerOfAirPlay(deviceId);
-  if (dlnaPeer) {
-    try {
-      await setDeviceVolume(dlnaPeer, vol);
-      log.info(`volume ${vol} forwarded to DLNA device ${dlnaPeer} (same host)`);
-    } catch (e) {
-      log.warn(`DLNA volume forward failed (${(e as Error)?.message}), falling back to SET_PARAMETER`);
-    }
-  }
-
-  // [2026-12-02] **无论 DLNA 是否转发成功，都必须再走一遍 RAOP SET_PARAMETER。**
-  // GGMM MUSIC(240A64FED051)实测：以 AirPlay 入组时，同机 DLNA(WIFIMusic)
-  // 的 SetVolume 调用成功返回，但 AirPlay 输出音量完全不变；真正生效的只有
-  // RAOP 混音器音量。旧逻辑在 DLNA 转发后直接 return ⇒ 桥建流时推的
-  // `SET_PARAMETER volume=-24.30dB(groupVol=19%)` 之后再无更新 ⇒ 用户听感
-  // 「音量非常小、拖滑块完全不变」。Linkplay(HiVi) 的 RAOP 忽略 SET_PARAMETER，
-  // 多发一条无副作用；honored 两者的设备也以 RAOP 为该 AirPlay 流的权威音量。
-  const dev = getAirPlayDevice(deviceId);
-  if (dev) st.supportsRsa = dev.supportsRsa;
-  applyVolumeDb(deviceId, st.muted || st.volume === 0 ? -144 : degreesToDb(st.volume));
-}
-
-export async function setAirPlayMuted(deviceId: string, muted: boolean): Promise<void> {
-  noteLocalVolumeCommand(deviceId);
-  const st = volumeStateOf(deviceId, false);
-  st.muted = muted;
-  volumeState.set(deviceId, st);
-  // 只写 muted:volume 字段保持原值 —— 取消静音必须恢复静音前的音量,而不是 0。
-  saveAirPlayVolumeState(deviceId, { muted });
-  const dlnaPeer = dlnaPeerOfAirPlay(deviceId);
-  if (dlnaPeer) {
-    try {
-      await setDeviceMute(dlnaPeer, muted);
-      log.info(`mute=${muted} forwarded to DLNA device ${dlnaPeer}`);
-    } catch (e) {
-      log.warn(`DLNA mute forward failed (${(e as Error)?.message}), falling back to SET_PARAMETER`);
-    }
-  }
-  // [2026-12-02] 同 setAirPlayVolume：DLNA 静音对 AirPlay 输出未必生效（GGMM），
-  // 必须同时下发 RAOP 侧音量（-144=静音 / 恢复当前音量）作为 AirPlay 流权威。
-  applyVolumeDb(deviceId, muted || st.volume === 0 ? -144 : degreesToDb(st.volume));
-}
-
-/** Apple 设备(HomePod/Apple TV)的 DACP 音量回报有 ~5s 延迟,采纳会回灌旧值。 */
-function isAppleAirPlayDevice(dev: { manufacturer?: string; model?: string; am?: string } | undefined): boolean {
-  if (!dev) return false;
-  if ((dev.manufacturer ?? "").toLowerCase().includes("apple")) return true;
-  return /^(AudioAccessory|AppleTV)/i.test(dev.model ?? dev.am ?? "");
-}
-
-/** P2 D09:采纳设备侧音量回报(DACP `dmcp.device-volume=<dB>`)。
- *  - echo 2s / Apple 设备 ⇒ 忽略(理由见 deviceVolumeReport.ts);
- *  - 否则持久化 + 更新内存态;组内同步权威组音量(其余成员随组泵生效)。
- *  不向本设备回发 SET_PARAMETER —— 设备本来就是权威源,回发只会制造循环。 */
-export async function adoptAirPlayVolumeFromDevice(deviceId: string, db: number): Promise<"applied" | "ignored"> {
-  const plan = planDeviceVolumeReport(db, {
-    now: Date.now(),
-    lastLocalCommandAt: lastLocalVolumeAt.get(deviceId),
-    isApple: isAppleAirPlayDevice(getAirPlayDevice(deviceId)),
-  });
-  if (!plan.apply) {
-    log.debug(`device volume report ignored (${plan.reason}) device=${deviceId} db=${db}`);
-    return "ignored";
-  }
-  const st = volumeStateOf(deviceId, false);
-  if (st.volume === plan.volume && st.muted === plan.muted) return "ignored";
-  st.volume = plan.volume;
-  st.muted = plan.muted;
-  volumeState.set(deviceId, st);
-  saveAirPlayVolumeState(deviceId, { volume: plan.volume, muted: plan.muted });
-  log.info(`adopt device volume device=${deviceId} db=${db} ⇒ vol=${plan.volume}% muted=${plan.muted}`);
-  try {
-    const { getQueueController } = await import("../player/index.js");
-    const groupId = getQueueController().activeGroupOfDevice(deviceId) ?? null;
-    if (groupId) {
-      const { getGroupManager } = await import("../group/index.js");
-      // 组音量以回报值为准;先记账,避免组广播回传本设备时又被当成「设备回报」处理。
-      lastLocalVolumeAt.set(deviceId, Date.now());
-      getGroupManager().setVolume(groupId, plan.volume);
-    }
-  } catch (e: any) {
-    log.warn(`device volume group sync failed device=${deviceId}: ${e?.message || e}`);
-  }
-  return "applied";
-}
-
-/** RAOP SET_PARAMETER 音量回落:fork 走 RPC(子进程内写自己的 RaopPlayer);
- *  in-proc 直接写本地会话。DLNA 同 host 转发成功时不会走到这里。 */
-function applyVolumeDb(deviceId: string, db: number): void {
-  if (isAirPlayForkMode()) {
-    if (airplaySupervisor.isRunning()) rpcFireAndForget(airplaySupervisor, "setVolumeDb", { deviceId, db });
-    return;
-  }
-  const s = sessions.get(deviceId);
-  if (s) s.player.setVolumeDb(db);
-}
-
-/** 会话态的统一读取视图:in-proc 读本地会话对象;fork 读子进程镜像。
- *  **同步**可读 —— getAirPlayStatus 会被 QC 每 5s、DLNA announce 每 500ms 调用,
- *  绝不能每次都打一次 IPC。 */
-interface SessionView {
-  ended: boolean;
-  paused: boolean;
-  positionSec: number;
-  durationSec: number;
-  title?: string;
-  artist?: string;
-  album?: string;
-  stream?: RaopRealtimeStats;
-}
-
-function sessionView(deviceId: string): SessionView | null {
-  const view = sessionViewRaw(deviceId);
-  if (!view) return null;
-  // 倍速换算(2026-11-14):RAOP 的 positionSec 是**已发送 PCM 秒**,已按倍速压缩。
-  // 对外一律内容秒:`内容 = seekStart + (流位置 - seekStart) × speed`。
-  const meta = sessionSpeedMeta.get(deviceId);
-  if (meta && meta.speed !== 1) {
-    const content = meta.seekStart + (view.positionSec - meta.seekStart) * meta.speed;
-    view.positionSec = Math.max(0, Math.min(content, view.durationSec > 0 ? view.durationSec : content));
-  }
-  return view;
-}
-
-function sessionViewRaw(deviceId: string): SessionView | null {
-  if (isAirPlayForkMode()) {
-    const r = airplaySupervisor.mirror.sessions.get(deviceId);
-    if (!r) return null;
-    return {
-      ended: r.ended,
-      paused: r.playbackState === "paused",
-      positionSec: r.positionSec,
-      durationSec: r.durationSec,
-      title: r.title,
-      artist: r.artist,
-      album: r.album,
-      stream: r.stream,
-    };
-  }
-  const s = sessions.get(deviceId);
-  if (!s) return null;
-  return {
-    ended: s.ended,
-    paused: s.player.isPaused,
-    positionSec: Math.max(0, s.player.positionSec),
-    durationSec: s.duration || s.player.durationSec,
-    title: s.title,
-    artist: s.artist,
-    album: s.album,
-    stream: s.player.realtimeStats ?? undefined,
-  };
-}
-
-export function getAirPlayStatus(deviceId: string): AirPlayDeviceStatus {
-  const dev = getAirPlayDevice(deviceId);
-  const s = sessionView(deviceId);
-  // 重启后 volumeState 为空:这里必须回持久值(而不是写死 80),否则 /status
-  // 会把缺省音量当成权威告诉所有客户端,重连回推就变成「强制音量」。
-  const vol = volumeStateOf(deviceId, !!dev?.supportsRsa);
-  if (!s || s.ended) {
-    return {
-      available: !!dev?.available,
-      name: dev?.name || deviceId,
-      playbackState: PlaybackState.IDLE,
-      position: 0,
-      duration: 0,
-      title: lastCast.get(deviceId)?.title,
-      artist: lastCast.get(deviceId)?.artist,
-      album: lastCast.get(deviceId)?.album,
-      volume: vol.volume,
-      muted: vol.muted,
-      supportsRsa: !!dev?.supportsRsa,
-      updatedAt: Date.now(),
-    };
-  }
-  const state = s.paused ? PlaybackState.PAUSED : PlaybackState.PLAYING;
-  return {
-    available: !!dev?.available,
-    name: dev?.name || deviceId,
-    playbackState: state,
-    position: s.positionSec,
-    duration: s.durationSec,
-    title: s.title,
-    artist: s.artist,
-    album: s.album,
-    volume: vol.volume,
-    muted: vol.muted,
-    supportsRsa: !!dev?.supportsRsa,
-    updatedAt: Date.now(),
-    // 可观测指标:播放中随时可读,不必等 stream() 收尾那一行日志。
-    stream: s.stream,
-  };
-}
-
-/** Status in the unified peer-status shape (used by GET /v1/peers/:peerId/status).
- *  Every field the Web client / HA reads for dlna peers is mirrored here. */
-export function getAirPlayPeerStatus(deviceId: string): {
-  state: string; position: number; duration: number; volume: number; muted: boolean;
-  updatedAt: number; trackUri: string;
-  media?: { songId: string; title?: string; artist?: string; album?: string; coverArt?: string };
-  /** 推流节拍健康度(可观测指标);无活跃推流时不返回。 */
-  stream?: RaopRealtimeStats;
-} {
-  const s = getAirPlayStatus(deviceId);
-  const last = lastCast.get(deviceId);
-  return {
-    state: s.playbackState,
-    position: s.position,
-    duration: s.duration,
-    volume: s.volume,
-    muted: s.muted,
-    updatedAt: Date.now(),
-    trackUri: last?.streamUrl || "",
-    stream: s.stream,
-    media: last ? {
-      songId: last.songId,
-      title: last.title,
-      artist: last.artist,
-      album: last.album,
-      coverArt: last.coverArt,
-    } : undefined,
-  };
-}
-
-/** Start discovery + device event wiring. Call once at boot (or when the
- *  AirPlay renderer plugin is toggled on). Idempotent. */
-export function startAirPlayService(): void {
-  airPlayServiceActive = true;
-  startAirPlayDiscovery();
-  onAirPlayEvent((e) => {
-    if (e.type === "alive") {
-      // [L3-b-2 2026-12-10] 设备上线补桥随桥编排删除（MA 下组内成员由 syncgroup 直接驱动）。
-      return;
-    }
-    if (e.type === "byebye") {
-      // [L3-b-2 2026-12-10] 桥设备离线摘除随桥编排删除（本进程已无桥路由可摘）。
-      // Device vanished → force-stop any active session.
-      if (hasActiveSession(e.id)) void stopAirPlaySession(e.id);
-    }
-  });
-  // 主进程重启残留清理(§5.2):清扫无 listener 的陈旧 mfab socket(fire-and-forget)。
-  void import("./bridgeChannel.js")
-    .then((m) => m.cleanupStaleBridgeSockets())
-    .then((n) => { if (n > 0) log.info(`mfab 残留 socket 清理: ${n} 个`); })
-    .catch(() => { /* 清理失败不拖垮启动 */ });
-  // fork 模式**不预热**子进程(2026-11-11):空载常驻毫无收益,首次投屏/建桥时
-  // 由 ensureAirplayHost 懒启动(多 ~0.3s 握手);停播空闲 3 分钟由子进程上报回收。
-}
-
 /** AirPlay renderer 插件是否启用(plugins 表 airplay-renderer 行)。 */
 export function isAirPlayEnabled(): boolean {
   try {
@@ -2287,37 +589,77 @@ export function isAirPlayEnabled(): boolean {
   }
 }
 
-/** 关闭 AirPlay:停 mDNS + 停全部会话 + 清内存态 + 移除 peer + 注销 player。
- *  目标是零常驻资源(无网络监听/无定时器/无会话/无 peer/无 player 注册)。幂等。
- *  由插件管理页关闭 airplay-renderer 或启动时未启用时调用。 */
+/** 设备状态回显。
+ *
+ *  MA-Only 下本进程不再持有播放会话（native 推流已删除），所以 playbackState 恒
+ *  IDLE、position/duration 恒 0；**真正在播的状态由 MA 读面提供**（peers.ts 的
+ *  airplay 分支先读 readMaAirPlayPeerStatus / getBridgePeerStatus）。这里保证的
+ *  是「音量/静音/在线/能力」四项权威 —— 缺了它，播放器页与群组候选会读到 undefined。
+ *
+ *  音量必须回持久库值（而不是写死缺省）：重启后 volumeState 为空，若把缺省当权威
+ *  回给客户端，重连回推就变成「强制音量」。
+ */
+export function getAirPlayStatus(deviceId: string): AirPlayDeviceStatus {
+  const dev = getAirPlayDevice(deviceId);
+  const vol = volumeStateOf(deviceId, !!dev?.supportsRsa);
+  return {
+    available: !!dev?.available,
+    name: dev?.name || deviceId,
+    playbackState: PlaybackState.IDLE,
+    position: 0,
+    duration: 0,
+    volume: vol.volume,
+    muted: vol.muted,
+    supportsRsa: !!dev?.supportsRsa,
+    updatedAt: Date.now(),
+  };
+}
+
+/** 统一 peer-status 形状（GET /v1/peers/:peerId/status 的 airplay 兜底）。 */
+export function getAirPlayPeerStatus(deviceId: string): {
+  state: string;
+  position: number;
+  duration: number;
+  volume: number;
+  muted: boolean;
+  updatedAt: number;
+  trackUri: string;
+  media?: { songId: string; title?: string; artist?: string; album?: string; coverArt?: string };
+} {
+  const s = getAirPlayStatus(deviceId);
+  return {
+    state: s.playbackState,
+    position: s.position,
+    duration: s.duration,
+    volume: s.volume,
+    muted: s.muted,
+    updatedAt: Date.now(),
+    trackUri: "",
+  };
+}
+
+/** 启动设备发现与事件接线。幂等（插件启用 / 启动装配调用）。
+ *
+ *  MA-Only 下不再订阅 alive/byebye 做「补桥/摘桥」：播放会话在 MA 侧，本进程
+ *  既没有桥路由也没有 native 会话可摘，事件处理只会留一个空转回调。
+ */
+export function startAirPlayService(): void {
+  airPlayServiceActive = true;
+  startAirPlayDiscovery();
+}
+
+/** 关闭 AirPlay：停发现 + 清内存态 + 移除 peer + 注销 player。目标是零常驻资源。 */
 export async function stopAirPlayService(): Promise<void> {
-  // 0. fork 模式:先停推流子进程(其 stop 语义 = 停全部会话 + TEARDOWN + kill ffmpeg;
-  //    子进程 onStop 亦会停全部桥会话)。owner 登记一并清空(服务级终态)。
-  if (isAirPlayForkMode()) {
-    try { await airplaySupervisor.stop(); } catch { /* ignore */ }
-  }
-  bridgeOwners.clear();
-  // 1. 停掉全部活跃会话(RAOP TEARDOWN + ffmpeg kill),释放音频资源。
-  const activeIds = Array.from(sessions.keys());
-  for (const id of activeIds) {
-    try { await stopAirPlaySession(id); } catch { /* ignore */ }
-  }
-  // 2. 清内存态(音量/最近投屏/设备列表)。库值**保留**:重新启用后仍恢复到
-  //    用户上次设置;停用期间 volumeStateOf 不读库,读取回落到缺省值。
   airPlayServiceActive = false;
   volumeState.clear();
-  lastCast.clear();
-  // 3. 移除 peer(动态 import 避免循环依赖: peer → airplay/control)。
   try {
     const { getPeerManager } = await import("../peer.js");
     getPeerManager().removeAirPlayPeers();
   } catch { /* ignore */ }
-  // 4. 注销 QueueController 的 airplay player 与队列。
   try {
     const { getQueueController } = await import("../player/index.js");
     getQueueController().unregisterAirPlayDevices();
   } catch { /* ignore */ }
-  // 5. 停 mDNS(释放 socket + 定时器)并清空设备内存列表。
   stopAirPlayDiscovery();
   for (const d of Array.from(getAirPlayDevices())) {
     try { removeAirPlayDevice(d.id); } catch { /* ignore */ }

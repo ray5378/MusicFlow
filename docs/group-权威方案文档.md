@@ -1687,3 +1687,39 @@ bridgeBulkPending = 全部桥   // bulk 回填,把接收侧 inQueue 拉到 ~6s
 |---|---|
 | 单机桥(HiVi)两个曲末边界 | **已验**:covered 零灌静音 / continuity 接续,均 0 FLUSH、0 seek |
 | 群组 `bridges=2` 曲末 | **未验**(需切全屋组,声音会进别的房间)—— 待用户确认后补 |
+
+
+## 2026-12-10 L3-b-2 增补:native 桥路由编排整块删除
+
+**结论**:`services/group/protocolPlayer.ts` 已不含任何桥路由编排。删除清单（函数级）:
+
+| 类别 | 已删符号 |
+|---|---|
+| 路由登记 | `activeBridgeRoutes`、`newBridgeToken`、`isBridgeRouteActive`、`groupIdOfBridgeMember` |
+| 路由生命周期 | `bridgeJoinMember`、`bridgeLeaveMember`、`releaseBridgeForNativeCast`、`rebuildBridgeRouteForDevice`、`rebuildBridgeRoutes` |
+| 降级/重入 | `degradeBridgeMember`、`BRIDGE_DEGRADE_POLL_MS`、`BRIDGE_REENTRY_DELAYS_MS`、`nextBridgeReentryDelayMs`、`shouldScheduleBridgeReentry`、`bridgeReentryTimers`、`cancelBridgeReentry`、`scheduleBridgeReentry`、`attemptBridgeReentry`、`startBridgeDegradeWatchdog`、`stopBridgeDegradeWatchdog` |
+| 判死/接管 | `evictDeadBridgeMember`、`shouldEvictDeadBridgeMember`、`checkPumpDeadMembersOnce`、`bridgeRejoinedAtMs`、`isSecondaryFailureAfterRejoin` |
+| 数据面重握手 | `dataPlaneRehandshakeStates`、`checkDataPlaneRehandshakeOnce` |
+| 设备上下线联动 | `notifyAirplayDeviceOffline`、`notifyAirplayDeviceOnline`、`groupBridgeNowPlaying` |
+| 对账 | `bridgeReconcilerTimer`、`bridgeOrphanFirstSeen`、`BRIDGE_RECONCILE_GRACE_MS`、`startBridgeRouteReconciler`、`stopBridgeRouteReconciler`、`resetBridgeRouteReconcilerForTest`、`setBridgeRoutesForTest`、`reconcileBridgeRoutesOnce`、`reapOrphan` |
+
+**为什么可以整块删**:这些编排只在「MF 自建 airplay 子进程 + sendspin 组泵」这套 native 传输里才有意义。MA-Only 改造后 `control.ts` 的 `isAirplayBridgeEnabled()` 首行即 `if (isMaBackend()) return false`，桥路由的所有分支在 MA 下早已全部短路 —— 属死路，而非「暂时不用」。删完整文件由 1076 行降到 305 行。
+
+**当前只剩两类东西**（本文件的事实源不变，只是成员少了）:
+1. `createGroupProtocolPlayer` → MA 播放器（`createMaGroupPlayer`，唯一实现）；
+2. 组状态派生 `getGroupStatus` + 成员在线/leader 工具（`splitGroupMembers` / `getOnline*Ids` / `hasOnlineMember` / `getGroupLeader*`）—— 路由层与 GroupManager 共用。
+
+⚠️ **本文档正文（尤其 §11.2 索引表、§10 故障处置表、附录 C/D 的缺陷行）里所有指向
+`protocolPlayer.ts:25/38/74/278/289/346/437/481/517/544/566/584/596` 的行号引用与
+`bridgeJoinMember` / `bridgeLeaveMember` / `prepareBridgeRoute` / `teardownBridgeRoute` /
+`reconcileBridgeRoutesOnce` 等符号，**均已随本次删除失效**，仅作历史根因记录保留，不要
+按行号去代码里找。延迟补偿的权威落点未变，仍是 MA syncgroup 锚点
+（`member_delays_json` 落库，见 §延迟补偿）；MF 侧不再有「重建成员会话 → 重建组桥 →
+逐成员幂等 join」三段兜底（`routes/api/groups.ts` 已删），补偿只由 MA 承担。
+
+**连带改动**:
+- `routes/api/groups.ts`：三段兜底删除，只留注释说明补偿落点唯一。
+- `routes/api/shared.ts`：`apAdded` 只走 `rejoinMembersAirplay`；`apRemoved` 整段删除（MA 下由 `ma/groups.ts` 的 `players/cmd/set_members` 接管）。
+- `player/QueueController.ts::rejoinMembersAirplay`：去掉 `bridgeOn` 分支，只剩 MA 直连。
+- `index.ts`：`startBridgeRouteReconciler()` 启动调用与「桥会话 TEARDOWN 收尾」块删除（MA-Only 下本进程不持有任何桥会话）。
+- 守卫与用例：`tests/group/GroupProtocolPlayerRoutes.test.ts` 554→186 行（只保「成员分桶/在线判定」）；`bridgeReentry` / `nativeTakeover` / `airplayOnlineAttach` / `sendspin/bridgeLifecycle` 四个用例文件删除。

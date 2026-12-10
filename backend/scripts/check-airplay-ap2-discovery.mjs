@@ -8,9 +8,11 @@
 //   2. AP2 判据 = 同时有 `_airplay` 记录 **且** `protovers ≥ 1.1`。不认「某个 features 位」:
 //      位定义只能由 230 接收器实测反证,凭记忆写死会在真机上分错级。
 //   3. `_airplay` 记录下线 ⇒ 能力翻回 false,但设备**可用性**仍由 `_raop` 的 up/down 决定。
-//   4. AP1 链路零回归:音乐投放**统一走桥** —— 渲染器插件不提供 `cast()`(阶段 A1 已从
-//      `RendererPlugin` 契约删除),更不得自建 RAOP 会话;`castToAirPlayDevice` 仍留在
-//      control 层并由桥调用。
+//   4. AP1 链路零回归:音乐投放**统一走 MA** —— 渲染器插件不提供 `cast()`(阶段 A1 已从
+//      `RendererPlugin` 契约删除),MF 侧更不得自建 RAOP 会话。
+//      2026-12-10 L3-b-2:native 会话编排整块删除(MA-Only),`castToAirPlayDevice` /
+//      `startSession` / `castViaChild` 等入口一律不得再出现在 control 层 —— 复活
+//      它们等于让 MA 与 MF 两套会话竞争同一设备,症状(无声/刚出声被切)比原来更难定位。
 //
 // 为什么要在 CI 钉死:这类破坏全静默 ——
 //   · 把 `_airplay` 记录当设备写进表 → 多出一批投不了的设备,但没有任何报错;
@@ -156,14 +158,23 @@ check(
     !/\bcast\s*\(\s*deviceId/.test(rend),
   "renderer 仍自建投屏会话(应由 control 层/桥负责)",
 );
-// 2026-12-09 L3-a：native 桥播放器已删，castToAirPlayDevice 的唯一调用方不再是
-// protocolPlayer.ts；但该函数仍是 MA airplay leader 出流链路（createAirPlaySession →
-// /rest/airplay/stream）的底层实现，只校验它仍在 control 层导出。
-check(
-  "castToAirPlayDevice 仍在 control 层导出(MA 出流链路仍复用)",
-  /export async function castToAirPlayDevice\(/.test(ctrl),
-  "control.ts 未导出 castToAirPlayDevice",
-);
+// 2026-12-10 L3-b-2：native 会话编排（RAOP/RTSP 握手 + RTP 推流 + ffmpeg 解码 +
+// DACP 音量回写）已整块删除，实际出流由 MA 的 airplay provider（cliairplay 直拉
+// /rest/airplay/stream 与 /rest/membuf）承担。这里钉死「不得复活」，见文件头 §4。
+for (const sym of [
+  "castToAirPlayDevice",
+  "startSession",
+  "castViaChild",
+  "runStream",
+  "handleAirplaySessionEnded",
+  "stopAirPlaySession",
+]) {
+  check(
+    `control 层未导出 native 投屏入口 ${sym}(MA-Only)`,
+    !new RegExp(`export (async )?function ${sym}\\(`).test(ctrl),
+    `control.ts 又导出了 ${sym}`,
+  );
+}
 
 if (failures.length) {
   console.error(`\n[AirPlay2 发现分级守卫] FAIL:${failures.length} 项`);
