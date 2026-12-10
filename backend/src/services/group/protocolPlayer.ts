@@ -27,6 +27,7 @@ import { createLogger } from "../../utils/logger.js";
 import { isMaBackend } from "../ma/config.js";
 import { getMaDeviceSync } from "../ma/runtime.js";
 import { createMaProtocolPlayer, type MaPlaybackSource } from "../ma/player.js";
+import { readMaGroupMuted } from "../ma/groupMute.js";
 import { mintStableMemStreamUrl } from "../source/stableStreamToken.js";
 import { randomBytes } from "node:crypto";
 
@@ -921,7 +922,14 @@ export async function getGroupStatus(groupId: string): Promise<{
   }
   // MA 模式：组状态直接读 MA 组队列（native 的 sendspin 泵/桥在 MA 模式下不存在）。
   if (isMaBackend()) {
-    const st = await createMaGroupPlayer(groupId).pollState();
+    // 组自身的 muted 在 MA 里恒为 null（syncgroup 不持有静音态，240 实测
+    // syncgroup_amzkmtzh: volume_level/volume_muted 都是 null），必须从**在线成员**
+    // 派生 —— 这正是旧实现恒回 false、HA 卡片与客户端「静音不回显」的根因
+    // （见 ma/groupMute.ts 文件头）。
+    const [st, muted] = await Promise.all([
+      createMaGroupPlayer(groupId).pollState(),
+      readMaGroupMuted(groupId),
+    ]);
     const state = st.unavailable
       ? "STOPPED"
       : st.playbackState === PlaybackState.PLAYING
@@ -936,7 +944,7 @@ export async function getGroupStatus(groupId: string): Promise<{
       position: Math.max(0, st.position || 0),
       duration: Math.floor(st.duration || 0),
       volume: persistedVolume,
-      muted: false,
+      muted: muted ?? false,
       updatedAt: st.updatedAt,
     };
   }

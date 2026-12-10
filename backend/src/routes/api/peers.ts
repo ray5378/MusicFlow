@@ -4,6 +4,7 @@ import { createLogger } from "../../utils/logger.js";
 import { isMaBackend } from "../../services/ma/config.js";
 import { readMaAirPlayPeerStatus } from "../../services/ma/airplayPeerStatus.js";
 import { setMaPlayerMute } from "../../services/ma/playerVolume.js";
+import { setMaGroupMuted } from "../../services/ma/groupMute.js";
 import { getBridgePeerStatus } from "../../services/airplay/protocolPlayer.js";
 import { isRecentlyBridgeSettledDlnaPeer, raopSuppressDlnaResetAfterBridge } from "../../services/airplay/bridgeSettleMarks.js";
 import { releasePrefetchBucket } from "../../services/source/prefetchCache.js";
@@ -1387,6 +1388,25 @@ app.post("/v1/peers/:peerId/mute", async (c) => {
     catch (e: any) { return c.json(apiInternalError(e), 500); }
   }
   if (parsed.kind === "group") {
+    // MA 后端（2026-12-10）：接 MA 自己的组静音命令 `players/cmd/group_volume_mute`
+    // （ma-ref controllers/players/volume.py:173 → `_mute_group_members`:595）——
+    // MA 在内部逐个 mute 组成员并打 MUTE_LOCK（防「组音量变化自动解除静音」）。
+    // 在 MF 侧手工逐成员重跑会漏掉 mute lock，且 MA 模式下 sendspin 成员没有
+    // native 会话（旧路径假成功）。未被 MA 组覆盖的在线成员由 setMaGroupMuted
+    // 补单机下发（见 ma/groupMute.ts）。
+    if (isMaBackend()) {
+      const res = await setMaGroupMuted(parsed.id, muted);
+      if (!res) {
+        return c.json(apiError(BusinessErrorCode.UPSTREAM_ERROR, "errors.group.muteUnsupported"), apiErrorStatus(BusinessErrorCode.UPSTREAM_ERROR));
+      }
+      if (res.total === 0) return c.json(apiError(BusinessErrorCode.INVALID_PARAM, "errors.group.empty"), 400);
+      // applied = 回读确认达到目标态的成员数（MA 对不支持 mute 的成员是静默跳过，
+      // 命令返回 200 不等于设备已静音）。全员未生效才算失败。
+      if (res.ok === 0) {
+        return c.json(apiError(BusinessErrorCode.UPSTREAM_ERROR, "errors.group.muteUnsupported"), apiErrorStatus(BusinessErrorCode.UPSTREAM_ERROR));
+      }
+      return c.json({ success: true, applied: res.ok, total: res.total });
+    }
     // 组没有自己的渲染器,静音要逐台成员下发。个别成员不支持静音时不应连累
     // 其余设备,所以全部并发执行后再汇总——只有全员失败才算失败。
     // 成员按 kind 分流:dlna 走 RenderingControl,sendspin 走组/连接双置位。
@@ -1629,7 +1649,8 @@ app.get("/v1/peers/:peerId/status", async (c) => {
         // 不会持续上报 RelTime,evt.position 会停在上次 seek/切歌的旧值;用它覆盖 SOAP 的真实
         // 递增 position 会把前端进度每轮询周期打回旧值,表现为进度不前进。故此处不覆盖 position/duration。
         if (typeof evt.volume === "number") status.volume = evt.volume;
-        if (typeof evt.muted === "boolean") status.muted = evt.muted;
+        // MA 模式没有 native GENA（evt 恒空）；即便有值也不许盖掉 MA 的成员派生值。
+        if (!isMaBackend() && typeof evt.muted === "boolean") status.muted = evt.muted;
         if (typeof evt.updatedAt === "number" && evt.updatedAt > 0) status.updatedAt = evt.updatedAt;
       }
       // 与 airplay/sendspin 同一套对外词表:组长设备可能回 PAUSED / IDLE,

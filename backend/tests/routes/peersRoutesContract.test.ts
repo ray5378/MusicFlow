@@ -26,6 +26,13 @@ vi.mock("../../src/services/ma/playerVolume.js", () => ({
   peekMaPlayerVolume: vi.fn(() => null),
 }));
 
+// 组静音（2026-12-10）：MA 后端走 MA 自己的 `players/cmd/group_volume_mute`
+// （内部逐成员 mute + MUTE_LOCK），不再在 MF 侧逐成员重跑。默认成功，用例可改返回值。
+vi.mock("../../src/services/ma/groupMute.js", () => ({
+  setMaGroupMuted: vi.fn(async () => ({ ok: 1, total: 1 })),
+  readMaGroupMuted: vi.fn(async () => null),
+}));
+
 vi.mock("../../src/services/ma/airplayPeerStatus.js", () => ({
   readMaAirPlayPeerStatus: vi.fn(async () => ({
     state: "IDLE",
@@ -65,6 +72,7 @@ import { registerPeers } from "../../src/routes/api/peers.js";
 import { isMaBackend } from "../../src/services/ma/config.js";
 import { readMaAirPlayPeerStatus } from "../../src/services/ma/airplayPeerStatus.js";
 import { setMaPlayerMute } from "../../src/services/ma/playerVolume.js";
+import { setMaGroupMuted } from "../../src/services/ma/groupMute.js";
 import {
   eventManager, fns, gm, groupService, pm, queueController, queueManager, resetPeersFakes,
 } from "./_peersFakes.js";
@@ -92,6 +100,8 @@ const del = (p: string, body?: Any) => send("DELETE", p, body);
 const json = async (r: Response) => (await r.json()) as Any;
 
 beforeEach(() => {
+  // 用例内可能整体切到 native（mockReturnValue(false)），这里复位，避免串味。
+  vi.mocked(isMaBackend).mockReturnValue(true);
   resetPeersFakes();
   currentUser = { id: "u1", username: "ray", isAdmin: false };
 });
@@ -996,14 +1006,52 @@ describe("静音 mute", () => {
     expect(fns.setAirPlayMuted).toHaveBeenCalledWith("ap1", true);
   });
 
-  it("组静音:无成员 → 400", async () => {
+  // ── 组静音（2026-12-10）：MA 模式整组交给 MA 的 group_volume_mute ──
+  // ma-ref controllers/players/volume.py:173 → `_mute_group_members`：MA 内部
+  // 逐个 mute 组成员并打 MUTE_LOCK。MF 侧不再逐成员重跑（会漏 lock，
+  // 且 MA 模式下 sendspin 成员没有 native 会话 ⇒ 旧路径假成功）。
+  it("组静音(MA):整组交给 setMaGroupMuted,不再逐成员下发", async () => {
+    vi.mocked(setMaGroupMuted).mockResolvedValueOnce({ ok: 2, total: 3 });
+    gm.get.mockReturnValueOnce({ memberIds: ["dlna:d1", "sendspin:s1", "airplay:ap1"] });
+    const b = await json(await post("/v1/peers/group:g1/mute", { muted: true }));
+    expect(b).toEqual({ success: true, applied: 2, total: 3 });
+    expect(vi.mocked(setMaGroupMuted)).toHaveBeenCalledWith("g1", true);
+    expect(fns.setDeviceMute).not.toHaveBeenCalled();
+    expect(fns.setSendspinMemberMuted).not.toHaveBeenCalled();
+    expect(vi.mocked(setMaPlayerMute)).not.toHaveBeenCalled();
+  });
+
+  it("组静音(MA):无在线成员 → 400", async () => {
+    vi.mocked(setMaGroupMuted).mockResolvedValueOnce({ ok: 0, total: 0 });
+    const r = await post("/v1/peers/group:g1/mute", { muted: true });
+    expect(r.status).toBe(400);
+    expect((await json(r)).code).toBe("INVALID_PARAM");
+  });
+
+  it("组静音(MA):全员未生效 → 502(命令成功不等于已静音)", async () => {
+    vi.mocked(setMaGroupMuted).mockResolvedValueOnce({ ok: 0, total: 2 });
+    const r = await post("/v1/peers/group:g1/mute", { muted: true });
+    expect(r.status).toBe(502);
+    expect((await json(r)).code).toBe("UPSTREAM_ERROR");
+  });
+
+  it("组静音(MA):MA 未连接 → 502(不冒充成功)", async () => {
+    vi.mocked(setMaGroupMuted).mockResolvedValueOnce(null);
+    const r = await post("/v1/peers/group:g1/mute", { muted: true });
+    expect(r.status).toBe(502);
+  });
+
+  // ── native 模式：组没有渲染器，按 kind 逐成员下发（原行为，原样保留） ──
+  it("组静音(native):无成员 → 400", async () => {
+    vi.mocked(isMaBackend).mockReturnValue(false);
     gm.get.mockReturnValueOnce({ memberIds: [] });
     const r = await post("/v1/peers/group:g1/mute", { muted: true });
     expect(r.status).toBe(400);
     expect((await json(r)).code).toBe("INVALID_PARAM");
   });
 
-  it("组静音:全员失败 → 502(带上游原因)", async () => {
+  it("组静音(native):全员失败 → 502(带上游原因)", async () => {
+    vi.mocked(isMaBackend).mockReturnValue(false);
     gm.get.mockReturnValueOnce({ memberIds: ["dlna:d1", "sendspin:s1"] });
     fns.setDeviceMute.mockRejectedValueOnce(new Error("设备不支持静音"));
     fns.setSendspinMemberMuted.mockRejectedValueOnce(new Error("sendspin 静音失败"));
@@ -1012,32 +1060,23 @@ describe("静音 mute", () => {
     expect((await json(r)).error).toContain("设备不支持静音");
   });
 
-  it("组静音:部分成功 → 个别成员失败不连累其余(applied/total)", async () => {
+  it("组静音(native):部分成功 → 个别成员失败不连累其余(applied/total)", async () => {
+    vi.mocked(isMaBackend).mockReturnValue(false);
     gm.get.mockReturnValueOnce({ memberIds: ["dlna:d1", "sendspin:s1"] });
     fns.setSendspinMemberMuted.mockRejectedValueOnce(new Error("该成员离线"));
     const b = await json(await post("/v1/peers/group:g1/mute", { muted: false }));
     expect(b).toEqual({ success: true, applied: 1, total: 2 });
   });
 
-  it("组静音:成员按 kind 分流(dlna/sendspin/airplay 各走自己通道)", async () => {
+  it("组静音(native):成员按 kind 分流(dlna/sendspin/airplay 各走自己通道)", async () => {
+    vi.mocked(isMaBackend).mockReturnValue(false);
     gm.get.mockReturnValueOnce({ memberIds: ["dlna:d1", "sendspin:s1", "airplay:ap1"] });
     vi.mocked(setMaPlayerMute).mockClear();
     await post("/v1/peers/group:g1/mute", { muted: true });
     expect(fns.setDeviceMute).toHaveBeenCalledWith("d1", true);
     expect(fns.setSendspinMemberMuted).toHaveBeenCalledWith("s1", true);
-    // [P2 B09] AirPlay 成员不能落进 DLNA RenderingControl；A② 起在 MA 模式写 MA player。
-    expect(vi.mocked(setMaPlayerMute)).toHaveBeenCalledWith("airplay", "ap1", true);
-    expect(fns.setAirPlayMuted).not.toHaveBeenCalled();
-    expect(fns.setDeviceMute).not.toHaveBeenCalledWith("ap1", true);
-  });
-
-  it("组静音:airplay 成员在 native 模式走 setAirPlayMuted", async () => {
-    gm.get.mockReturnValueOnce({ memberIds: ["dlna:d1", "airplay:ap1"] });
-    vi.mocked(isMaBackend).mockReturnValueOnce(false);
-    vi.mocked(setMaPlayerMute).mockClear();
-    await post("/v1/peers/group:g1/mute", { muted: true });
     expect(fns.setAirPlayMuted).toHaveBeenCalledWith("ap1", true);
-    expect(vi.mocked(setMaPlayerMute)).not.toHaveBeenCalled();
+    expect(fns.setDeviceMute).not.toHaveBeenCalledWith("ap1", true);
   });
 
   it("上游抛错 → 500", async () => {
