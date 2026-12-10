@@ -136,47 +136,53 @@ async function pinMaShuffleOff(
   }
 }
 
-/** 预灌项投给 MA 之前的预热上限（ms）。0 = 关闭预热（回滚用）。 */
+/** 预灌项投给 MA 之前的**同步等待**预算（ms）。
+ *
+ *  [2026-12-10 方案②] 元数据已随 MediaItem 直传 MA（见 `maTrackPayload`），
+ *  MA 入队时**不再**走 ffprobe 探测定 name/duration ⇒「必须等整曲落地」的前提消失。
+ *  现行语义：
+ *    - 未设置 / `0`  → 只登记后台预取，**不等待**（默认；play/next 的关键路径解封）
+ *    - `> 0`         → 登记并同步等到该预算（旧行为，A/B 与回滚用）
+ *    - `< 0`         → 完全不碰预取（kill switch）
+ */
 function maPreloadWarmMs(): number {
   const raw = process.env.MF_MA_PRELOAD_WARM_MS;
-  const n = raw === undefined ? 15_000 : Number(raw);
-  return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
+  if (raw === undefined || raw === "") return 0;
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return 0;
+  return Math.floor(n);
 }
 
-/** 预灌前预热：让 MA 对这几首的元数据探测命中内存整曲。
+/** 预灌前的后台预热登记（**默认不等待**）。
  *
- *  背景（240 实测 2026-12-10）：MF 投给 MA 的是**裸 URI**，MA 走 builtin provider
- *  自己做 ffprobe 探测（`_get_media_info`）来定 name/duration。探测那一刻若 memBuf
- *  还没有整曲，`/rest/membuf` 会回源边下边给 —— ffprobe 拿到残缺的 ID3，于是
- *  name 退化成 URL 摘要、duration 记成一个短值。
- *  实测同一队列 34 项的对照：命中 `prefetchHit` 的项名字/时长全对；未命中的几项
- *  名字全是 `[unknown] - eyJrIjoi…`。最干净的时序证据是 7c47767f —— 它**最终**
- *  命中了预取（播放时才预热），但探测发生在预热之前，名字依旧是坏的。
- *  最严重的一例：c88c58b2 被记成 30s（MF 真值 194s）⇒ 那首**只播了 30 秒**就被
- *  MA 切走（`pos=26/dur=30 → 下一首`，日志 12 条记录）。
+ *  历史（240 实测 2026-12-10，方案②之前）：MF 投给 MA 的是**裸 URI**，MA 走 builtin
+ *  provider 的 `parse_item` → `_get_media_info` → ffprobe 来定 name/duration。探测那
+ *  一刻若 memBuf 还没有整曲，`/rest/membuf` 回源边下边给，ffprobe 只拿到残缺的头 ⇒
+ *  name 退化成 URL 摘要、duration 记成一个短值。实测同一队列 34 项对照：命中
+ *  `prefetchHit` 的项名字/时长全对，未命中的全是 `[unknown] - eyJrIjoi…`；最严重的
+ *  c88c58b2 被记成 30s（真值 194s）⇒ 那首只播 30 秒就被 MA 切走。
+ *  当时为了「让探测命中整曲」，只能在投预灌前**同步等**整曲落地（15s 预算）。
  *
- *  与 peers.ts 起播前预热同源，差别只在**必须等落地**：那里是 fire-and-forget，
- *  靠桥的回环拉流 `prefetchInFlight` 搭车消费；MA 的探测是同步的，搭不上车。
+ *  现在（方案②，见 `maTrackPayload`）：MF 直接投完整 MA MediaItem，queue_loader
+ *  对 Track 直通入队、不再探测，name/duration 就是 MF 真值。于是「等落地」不再是
+ *  正确性前提，默认改为**只登记、不等**——这正是 next/play 从 16s 回到 1~2s 的原因。
  *
- *  对起播耗时的影响（2026-12-10 实测纠偏）：调用点在 `player_queues/play_media`
- *  **之后**（MA 已在放当前曲），等的是「下一首的数据」，曲长余量通常 2~4 分钟，
- *  但它**确实会阻塞这条 cast 的 HTTP 返回** —— 调用方 await 整条链，客户端看到的就是
- *  「按播放要等 N 秒」。未排除已判死歌时，50% 的调用吃满 15s 预算（play 20.5s /
- *  next 16.0s）；排除后回到 ~5s（剩下的固定开销是「阶段2 等 PLAYING」5s 计时）。
+ *  为什么还保留登记：MA 出流时仍要经 `get_stream_details`（→ ffprobe）拿
+ *  format/sample_rate 去排 output plan。memBuf 有整曲时这一步更快、更不容易拿到
+ *  残缺头。所以后台预取还有价值，只是不必占用 cast 的 HTTP 响应。
+ *
+ *  已判死（负缓存 definitive，TTL 2h）的歌不进登记队列：`prefetchSong` 会被闸门 0
+ *  直接 skip，永远不会变成 `prefetchHit`，登记了也只是白占桶位。判据与
+ *  prefetchCache::doPrefetch 的闸门 0 同源（getCachedPlayability），不引入第二套
+ *  「能不能播」的判定。
  */
 async function ensurePrefetchedForMa(
   items: readonly QueueItem[],
   bucket: string,
 ): Promise<void> {
   const budget = maPreloadWarmMs();
-  if (budget <= 0) return;
+  if (budget < 0) return; // kill switch：完全不碰预取
   const { prefetchHit, prefetchSong } = await import("../source/prefetchCache.js");
-  // 已判死（负缓存 definitive，TTL 2h）的歌不能进等待队列：prefetchSong 会被闸门 0
-  // 直接 skip（不下一个字节），prefetchHit 也就永远变不成 true —— 留在 pending 里
-  // 只能让下面的 while 空转到 deadline。240 实测（2026-12-10，8 小时窗口）：
-  // preload-warm 178 次里 90 次吃满 15s 预算，把「暂停后恢复 / 切歌」的 HTTP 响应
-  // 拖到 20.5s / 16.0s（客户端观感就是卡顿）。判据与 prefetchCache::doPrefetch 的
-  // 闸门 0 同源（getCachedPlayability），不引入第二套「能不能播」的判定。
   const { getCachedPlayability } = await import("../source/online/streamFallback.js");
   const pending = items.filter((it): it is QueueItem => {
     if (!it?.songId || prefetchHit(it.songId)) return false;
@@ -188,8 +194,12 @@ async function ensurePrefetchedForMa(
   // 下载」，排队中的那首返回 null，靠它判断会立刻放行（240 实测 waited=0~13ms）。
   for (const it of pending) {
     void prefetchSong(it.songId, bucket).catch(() => {
-      /* 预热失败不挡预灌：只是退回「MA 自己探测」的旧行为 */
+      /* 预热失败不挡预灌：MA 只会在出流时多探一次，不影响播放 */
     });
+  }
+  if (budget === 0) {
+    log.info(`[preload-warm] 登记 ${pending.length} 首（wait=0：元数据已直传，不等落地）`);
+    return;
   }
   const deadline = Date.now() + budget;
   await Promise.all(
@@ -249,6 +259,87 @@ function decorateUri(uri: string, query: Record<string, string>): string {
   return parsed.toString();
 }
 
+/** MA core builtin provider 的 instance id。
+ *
+ *  240 实测（2026-12-10）：`/data/settings.json` 里 core provider 的 `instance_id` 恒为
+ *  `"builtin"`（不是域名、不是随机后缀）。投 MediaItem 对象时必须给
+ *  `provider_mappings` 一个**真实存在**的 instance，否则
+ *  `check_item_playable_for_user` 把条目判成「该用户没有可用音源」直接跳过。
+ */
+const MA_BUILTIN_INSTANCE = "builtin";
+
+/** 把一首歌打包成 MA 的 Track MediaItem（JSON），替代 `builtin://track/<url>` 裸串。
+ *
+ *  为什么（方案②，2026-12-10）：裸串会让 MA 在**入队时**调 builtin provider 的
+ *  `parse_item` → `_get_media_info` → ffprobe 探测 name/duration（240 实测 2.10.15，
+ *  `providers/builtin/__init__.py:842`）。探测赶在 memBuf 出整曲之前就会把名字记成
+ *  URL 摘要、把 duration 记成短值（c88c58b2 记成 30s / 真值 194s ⇒ 只播 30 秒被切）。
+ *  为了「让探测命中整曲」，MF 之前只能同步等整曲落地（15s 预算），把 play/next 的
+ *  HTTP 响应拖到 16~20s。
+ *
+ *  改为直接投完整 MediaItem 后（240 实测 2.10.15，`player_queues/media_resolver.py`
+ *  的 `_resolve_media_items` 末段 `# all other: single track or radio item` 对 Track
+ *  直通返回 `[media_item]`），**入队阶段不再探测**，name/duration 就是 MF 真值。
+ *  MA 内部还原出的 `uri` 与旧裸串完全一致（`builtin://track/<url>`，已用
+ *  `Track.from_dict(...)` 在 240 容器内实证），所以出流/队列/seek 链路零差异。
+ *
+ *  `artist` / `album` 必须是**完整对象**（带 `media_type` + `provider_mappings`），
+ *  不能用 ItemMapping 形态 —— 240 探针实测（2026-12-10，逐项对照）：
+ *    play{无元数据}                → OK
+ *    play{artists:[ItemMapping]}   → OK
+ *    play{album:ItemMapping}       → **拒收** `No media controller available for
+ *                                     media type: unknown`
+ *    play{album:完整 Album}        → OK
+ *  ItemMapping 的 `media_type` 恒为 UNKNOWN，而 `option="play"` 分支会拿
+ *  `track.album.media_type` 去 `mass.music.get_controller(...)`（MA 2.10.15）。
+ *  artist 的 ItemMapping 虽能过 play，但为避免其他路径踩同一个坑，两者统一用完整形态。
+ *
+ *  探针还确认了收益本身：队列回读是 `name=歌手 - 曲名`、`duration=我们给的值`、
+ *  `album=我们给的专辑`，没有任何 `[unknown] - eyJ…` —— MA 确实没再做探测。
+ */
+function maTrackPayload(item: QueueItem, uri: string): Record<string, unknown> {
+  const payload: Record<string, unknown> = {
+    media_type: "track",
+    item_id: uri,
+    provider: MA_BUILTIN_INSTANCE,
+    name: item.title || uri,
+    provider_mappings: [
+      {
+        item_id: uri,
+        provider_domain: MA_BUILTIN_INSTANCE,
+        provider_instance: MA_BUILTIN_INSTANCE,
+      },
+    ],
+  };
+  const dur = Number(item.duration);
+  if (Number.isFinite(dur) && dur > 0) payload.duration = Math.round(dur);
+  if (item.artist) payload.artists = [maNamedItem("artist", item.artist)];
+  if (item.album) payload.album = maNamedItem("album", item.album);
+  return payload;
+}
+
+/** 造一个 MA 的 Artist / Album 完整对象（只有 item_id / provider / name + mapping）。
+ *
+ *  用 MF 的歌名/歌手名/专辑名派生 item_id：MA 只拿它做去重与展示，不解析、不拉取。
+ *  `media_type` 必须给真值 —— 见 maTrackPayload 注释里那条 play 被拒的实测。
+ */
+function maNamedItem(kind: "artist" | "album", name: string): Record<string, unknown> {
+  const id = `mf-${kind}:${name}`;
+  return {
+    media_type: kind,
+    item_id: id,
+    provider: MA_BUILTIN_INSTANCE,
+    name,
+    provider_mappings: [
+      {
+        item_id: id,
+        provider_domain: MA_BUILTIN_INSTANCE,
+        provider_instance: MA_BUILTIN_INSTANCE,
+      },
+    ],
+  };
+}
+
 /**
  * 创建一个 MA 后端的 ProtocolPlayer。
  *
@@ -292,7 +383,13 @@ export function createMaProtocolPlayer(
       const uri = decorateUri(minted, extra);
 
       // MA 2.10 实测：队列播放走 `player_queues/play_media`，且裸 URL 会被当成
-      // sound_effect（几毫秒就结束），必须包成 `builtin://track/<url>`。
+      // sound_effect（几毫秒就结束），必须包成 track 类条目。
+      //
+      // [方案② 2026-12-10] 包的形态从 "builtin://track/<url>" 字符串换成**完整
+      // MediaItem**（见 maTrackPayload）：字符串形态会让 MA 入队时 ffprobe 探测
+      // name/duration，探测赶在 memBuf 出整曲之前就会记错值。对象形态下
+      // queue_loader 对 Track 直通入队，元数据就是 MF 真值，MA 内部还原出的 uri
+      // 仍是 `builtin://track/<url>`（240 容器内 `Track.from_dict` 实证）。
       //
       // option 显式给 "play"（2026-12-10）：缺省时 MA 读自己的 default_enqueue_option，
       // 且 `reset_enqueued=False` ⇒ 只追加不清，队列随播放累积残留（PoC 实测 items 2→5）。
@@ -310,7 +407,7 @@ export function createMaProtocolPlayer(
       try {
         await client.command("player_queues/play_media", {
           queue_id: target,
-          media: `builtin://track/${uri}`,
+          media: maTrackPayload(item, uri),
           option: "play",
         });
       } catch (err) {
@@ -339,19 +436,19 @@ export function createMaProtocolPlayer(
       const preload = Array.isArray(opts?.preloadItems) ? opts!.preloadItems : [];
       if (preload.length > 0) {
         try {
-          // 先把这几首预取到内存：MA 收到裸 URI 后会自己做 ffprobe 探测，
-          // 探测时没有整曲就会把 name/duration 记错（见 ensurePrefetchedForMa）。
+          // 后台登记预取（默认不等落地）：元数据已随 MediaItem 直传，MA 入队不再探测；
+          // 预取只为出流那一步的 ffprobe 能拿到整曲（见 ensurePrefetchedForMa）。
           await ensurePrefetchedForMa(preload, playerId);
-          const preloadUris: string[] = [];
+          const preloadTracks: Array<Record<string, unknown>> = [];
           for (const it of preload) {
             const mintedNext = await source.mint(it, baseUrl);
             const extraNext = (await source.query?.(it)) ?? {};
-            preloadUris.push(`builtin://track/${decorateUri(mintedNext, extraNext)}`);
+            preloadTracks.push(maTrackPayload(it, decorateUri(mintedNext, extraNext)));
           }
-          if (preloadUris.length > 0) {
+          if (preloadTracks.length > 0) {
             await client.command("player_queues/play_media", {
               queue_id: target,
-              media: preloadUris,
+              media: preloadTracks,
               option: "replace_next",
             });
           }
@@ -390,19 +487,18 @@ export function createMaProtocolPlayer(
       if (!Array.isArray(items) || items.length === 0) return;
       const client = assertControl();
       const target = await targetOf();
-      // 同 playMedia 的预灌段：先预热到内存，再让 MA 去探测（调用方是
-      // `void ….catch()`，这里等待不会挡住任何关键路径）。
+      // 同 playMedia 的预灌段：后台登记预取（默认不等），再按 MediaItem 形态投递。
       await ensurePrefetchedForMa(items, playerId);
-      const uris: string[] = [];
+      const tracks: Array<Record<string, unknown>> = [];
       for (const it of items) {
         const mintedNext = await source.mint(it, baseUrlArg);
         const extraNext = (await source.query?.(it)) ?? {};
-        uris.push(`builtin://track/${decorateUri(mintedNext, extraNext)}`);
+        tracks.push(maTrackPayload(it, decorateUri(mintedNext, extraNext)));
       }
-      if (uris.length === 0) return;
+      if (tracks.length === 0) return;
       await client.command("player_queues/play_media", {
         queue_id: target,
-        media: uris,
+        media: tracks,
         option: "replace_next",
       });
     },

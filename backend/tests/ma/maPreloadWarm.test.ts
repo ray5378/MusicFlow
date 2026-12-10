@@ -1,12 +1,17 @@
-// 预灌前预热：MA 对裸 URI 自己做元数据探测，探测那一刻 memBuf 有没有整曲
-// 决定它记下的 name/duration 对不对。
+// 预灌前预热（`ensurePrefetchedForMa`）的契约。
 //
-// 240 实测（2026-12-10）：命中 `prefetchHit` 的队列项名字/时长全对；未命中的
-// 名字全是 `[unknown] - eyJrIjoi…`，其中 c88c58b2 的时长被记成 30s（真值 194s），
-// 那首**只播了 30 秒**就被 MA 切走。本组用例钉住三件事：
-//   ① 未命中 → 先调 prefetchSong，并等到 `prefetchHit` 落地才发 REPLACE_NEXT
-//   ② 永远落不了地 → 到点放行（退回改前行为），绝不阻塞预灌
-//   ③ `MF_MA_PRELOAD_WARM_MS=0` → 完全不碰预取
+// 历史（240 实测 2026-12-10，方案②之前）：MF 投给 MA 的是裸 URI，MA 入队时自己
+// ffprobe 探测 name/duration；探测那一刻 memBuf 有没有整曲决定它记下的值对不对
+// （未命中的名字全是 `[unknown] - eyJrIjoi…`，c88c58b2 被记成 30s / 真值 194s ⇒
+// 那首只播 30 秒就被切走）。为了「让探测命中整曲」，投预灌前必须**同步等**落地，
+// 代价是 play/next 的 HTTP 响应被拖到 16~20s（8h 内 50% 调用吃满 15s 预算）。
+//
+// [方案② 2026-12-10] 元数据已随完整 MediaItem 直传 MA（`maTrackPayload`），入队
+// 阶段不再探测 ⇒「等落地」不再是正确性前提。本组用例钉住四件事：
+//   ① **默认（env 未设）→ 只登记 prefetchSong，不等待**，REPLACE_NEXT 立即发出
+//   ② 已命中 → 不重复预取
+//   ③ `MF_MA_PRELOAD_WARM_MS>0` → 回到旧行为（等落地 / 到点放行），供 A/B 与回滚
+//   ④ `MF_MA_PRELOAD_WARM_MS=-1` → kill switch，完全不碰预取
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const pf = vi.hoisted(() => ({
@@ -105,26 +110,35 @@ describe("MA 预灌前预热（ensurePrefetchedForMa）", () => {
     pf.inflight.clear();
     pf.autoLand = true;
     sf.playability = "unknown";
-    process.env.MF_MA_PRELOAD_WARM_MS = "3000";
+    // 用例默认走新契约：env 未设 = 只登记、不等待
+    delete process.env.MF_MA_PRELOAD_WARM_MS;
   });
   afterEach(() => {
     delete process.env.MF_MA_PRELOAD_WARM_MS;
   });
 
-  it("未命中 → 先预热，落地后才发 REPLACE_NEXT", async () => {
+  // 新契约的核心：等待整曲落地不再参与「元数据正确性」，所以它的预算必须从
+  // cast 的 HTTP 路径上彻底拿掉。用 autoLand=false（预取永不落地，模拟预取失败/
+  // 排不上）压测：playMedia 仍必须秒回，且预灌照发。
+  it("默认 → 只登记预取、不等待，REPLACE_NEXT 立即发出", async () => {
+    pf.autoLand = false;
     const p = makePlayer();
+    const t0 = Date.now();
     await p.playMedia(item("cur"), "http://base", 0, undefined, {
       preloadItems: [item("a"), item("b")],
     });
+    const elapsed = Date.now() - t0;
+    // 预算已从关键路径摘掉：不再有 15s（甚至 3s）的空转
+    expect(elapsed).toBeLessThan(500);
+    expect(pf.asked.sort()).toEqual(["a", "b"]);
     const cmds = preloadCmds();
     expect(cmds).toHaveLength(1);
-    // 发命令那一刻，两首都已落地
-    expect(cmds[0]!.hitAt.sort()).toEqual(["a", "b"]);
-    expect(pf.asked.sort()).toEqual(["a", "b"]);
-    // 预灌的 URL 顺序没变（预热不参与序列）
-    expect(cmds[0]!.args.media).toEqual([
-      "builtin://track/http://mf.local:46400/rest/membuf/tok-a",
-      "builtin://track/http://mf.local:46400/rest/membuf/tok-b",
+    // 发命令那一刻还没落地 —— 没关系，元数据已直传
+    expect(cmds[0]!.hitAt).toEqual([]);
+    // 载荷顺序仍按队列顺序（登记预热不参与序列）
+    expect((cmds[0]!.args.media as unknown[]).map((x) => String((x as Record<string, unknown>).item_id))).toEqual([
+      "http://mf.local:46400/rest/membuf/tok-a",
+      "http://mf.local:46400/rest/membuf/tok-b",
     ]);
   });
 
@@ -138,7 +152,20 @@ describe("MA 预灌前预热（ensurePrefetchedForMa）", () => {
     expect(preloadCmds()).toHaveLength(1);
   });
 
-  it("永远落不了地 → 到点放行，仍然投递预灌", async () => {
+  // 旧行为留作 A/B 与回滚：显式给预算时才等落地。
+  it("MF_MA_PRELOAD_WARM_MS=3000（旧行为）→ 落地后才发 REPLACE_NEXT", async () => {
+    process.env.MF_MA_PRELOAD_WARM_MS = "3000";
+    const p = makePlayer();
+    await p.playMedia(item("cur"), "http://base", 0, undefined, {
+      preloadItems: [item("a"), item("b")],
+    });
+    const cmds = preloadCmds();
+    expect(cmds).toHaveLength(1);
+    expect(cmds[0]!.hitAt.sort()).toEqual(["a", "b"]);
+    expect(pf.asked.sort()).toEqual(["a", "b"]);
+  });
+
+  it("旧行为下永远落不了地 → 到点放行，仍然投递预灌", async () => {
     pf.autoLand = false;
     process.env.MF_MA_PRELOAD_WARM_MS = "150";
     const p = makePlayer();
@@ -148,16 +175,13 @@ describe("MA 预灌前预热（ensurePrefetchedForMa）", () => {
     });
     const elapsed = Date.now() - t0;
     expect(preloadCmds()).toHaveLength(1);
-    // 每首最多等到 deadline（150ms），两首合计不该超过 soft 上限
     expect(elapsed).toBeLessThan(2000);
-    // 一条都没落地，但预灌照发 —— 退回「MA 自己探测」的旧行为
     expect(pf.hit.size).toBe(0);
   });
 
   // 240 实测（2026-12-10）：已判死的歌 prefetch 会被闸门直接 skip，prefetchHit 永远
-  // 不落地 —— 若仍把它留在 pending 里，while 会空转到 deadline（15s），把 play/next
-  // 的 HTTP 响应拖到 20s。契约：判死的歌不进等待队列，连 prefetchSong 都不调。
-  it("已判死(unplayable) → 不进等待队列，不吃预算", async () => {
+  // 不落地。即使预算为 0，也不该把它登记进桶（白占桶位）；预算 > 0 时更不能让它空转。
+  it("已判死(unplayable) → 不登记、不等待", async () => {
     sf.playability = "unplayable";
     const p = makePlayer();
     const t0 = Date.now();
@@ -166,12 +190,12 @@ describe("MA 预灌前预热（ensurePrefetchedForMa）", () => {
     });
     expect(Date.now() - t0).toBeLessThan(300);
     expect(pf.asked).toEqual([]);
-    // 预灌照发 —— 退回「MA 自己探测」的旧行为，只是不再干等
+    // 预灌照发（MA 只在出流时多探一次），只是不预热
     expect(preloadCmds()).toHaveLength(1);
   });
 
-  it("MF_MA_PRELOAD_WARM_MS=0 → 完全不碰预取（回滚开关）", async () => {
-    process.env.MF_MA_PRELOAD_WARM_MS = "0";
+  it("MF_MA_PRELOAD_WARM_MS=-1 → kill switch，完全不碰预取", async () => {
+    process.env.MF_MA_PRELOAD_WARM_MS = "-1";
     const p = makePlayer();
     await p.playMedia(item("cur"), "http://base", 0, undefined, {
       preloadItems: [item("a")],
@@ -180,11 +204,15 @@ describe("MA 预灌前预热（ensurePrefetchedForMa）", () => {
     expect(preloadCmds()).toHaveLength(1);
   });
 
-  it("滚动补灌（preload()）同样在投递前预热", async () => {
+  it("滚动补灌（preload()）同样只登记不等待", async () => {
+    pf.autoLand = false;
     const p = makePlayer();
+    const t0 = Date.now();
     await p.preload([item("c"), item("d")], "http://base");
+    expect(Date.now() - t0).toBeLessThan(500);
+    expect(pf.asked.sort()).toEqual(["c", "d"]);
     const cmds = preloadCmds();
     expect(cmds).toHaveLength(1);
-    expect(cmds[0]!.hitAt.sort()).toEqual(["c", "d"]);
+    expect(cmds[0]!.hitAt).toEqual([]);
   });
 });

@@ -66,6 +66,12 @@ function playCmd() {
   return maState.cmds.filter((c) => c.name === "player_queues/play_media");
 }
 
+/** [方案② 2026-12-10] media 载荷已从 "builtin://track/<url>" 字符串换成完整 MediaItem
+ *  （MA 入队不再 ffprobe 探测 name/duration）。顺序断言仍按 item_id（=出流 URL）取。 */
+function urlOf(entry: unknown): string {
+  return String((entry as Record<string, unknown>).item_id);
+}
+
 beforeEach(() => {
   maState.cmds.length = 0;
 });
@@ -80,17 +86,14 @@ describe("MA 预灌投递", () => {
     expect(cmds).toHaveLength(2);
 
     // 第一条：当前曲 + PLAY（插到 cur+1 并起播）
-    expect(cmds[0].args).toMatchObject({
-      queue_id: "syncgroup_x",
-      media: "builtin://track/http://mf.local:46400/rest/membuf/tok-X",
-      option: "play",
-    });
+    expect(cmds[0].args).toMatchObject({ queue_id: "syncgroup_x", option: "play" });
+    expect(urlOf(cmds[0].args.media)).toBe("http://mf.local:46400/rest/membuf/tok-X");
 
     // 第二条：后续 N 首 + REPLACE_NEXT（只换尾部，不打断当前曲）
     expect(cmds[1].args.option).toBe("replace_next");
-    expect(cmds[1].args.media).toEqual([
-      "builtin://track/http://mf.local:46400/rest/membuf/tok-Y",
-      "builtin://track/http://mf.local:46400/rest/membuf/tok-Z",
+    expect((cmds[1].args.media as unknown[]).map(urlOf)).toEqual([
+      "http://mf.local:46400/rest/membuf/tok-Y",
+      "http://mf.local:46400/rest/membuf/tok-Z",
     ]);
   });
 

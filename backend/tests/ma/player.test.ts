@@ -91,7 +91,66 @@ describe("createMaProtocolPlayer", () => {
     const [name, args] = playCall;
     expect(name).toBe("player_queues/play_media");
     expect(args).toMatchObject({ queue_id: "up-study" });
-    expect(String(args.media)).toContain("builtin://track/http://mf.local/rest/dlna/stream/tok");
+    // [方案② 2026-12-10] media 从 "builtin://track/<url>" 字符串换成**完整 MediaItem**：
+    // 字符串形态会让 MA 入队时 ffprobe 探测 name/duration（探测赶在 memBuf 出整曲之前
+    // 就会记错），对象形态下 queue_loader 对 Track 直通入队（见 maTrackPayload 注释）。
+    const media = args.media as Record<string, unknown>;
+    expect(media).toMatchObject({ media_type: "track", provider: "builtin", name: "歌" });
+    expect(media.item_id).toBe("http://mf.local/rest/dlna/stream/tok?musicflow_dlna_mime=audio%2Fflac");
+    expect(media.provider_mappings).toEqual([
+      {
+        item_id: media.item_id,
+        provider_domain: "builtin",
+        provider_instance: "builtin",
+      },
+    ]);
+  });
+
+  it("MediaItem 带齐 name/duration/artist/album（MA 不再探测）", async () => {
+    runtime.client = fakeClient(() => undefined);
+    const player = createMaProtocolPlayer("airplay", "dev", { mint: () => "http://mf.local/s" });
+    runtime.sync = {
+      currentDevices: [{ ...dlnaDevice, kind: "airplay", deviceId: "dev", maPlayerId: "up-dev" }],
+    };
+
+    await player.playMedia(
+      { songId: "s1", title: "曲名", artist: "歌手", album: "专辑", duration: 194.4, mime: "audio/flac" },
+      "http://mf.local",
+    );
+
+    const playCall = runtime.client!.command.mock.calls.find(
+      (c) => c[0] === "player_queues/play_media",
+    )!;
+    const media = playCall[1].media as Record<string, unknown>;
+    // duration 是 MA 的 int 秒（AudioFormat 无关），四舍五入到 194
+    expect(media.duration).toBe(194);
+    // artists / album 必须是**完整对象**（media_type + provider_mappings）。用 ItemMapping
+    // 形态时 media_type 恒为 UNKNOWN，`option="play"` 分支会 get_controller(unknown) 直接拒收
+    // —— 240 探针实测（2026-12-10，album 复现、完整 Album 通过）。
+    expect(media.artists).toEqual([
+      {
+        media_type: "artist",
+        item_id: "mf-artist:歌手",
+        provider: "builtin",
+        name: "歌手",
+        provider_mappings: [
+          {
+            item_id: "mf-artist:歌手",
+            provider_domain: "builtin",
+            provider_instance: "builtin",
+          },
+        ],
+      },
+    ]);
+    expect(media.album).toEqual({
+      media_type: "album",
+      item_id: "mf-album:专辑",
+      provider: "builtin",
+      name: "专辑",
+      provider_mappings: [
+        { item_id: "mf-album:专辑", provider_domain: "builtin", provider_instance: "builtin" },
+      ],
+    });
   });
 
   it("起播带进度时用 players/cmd/seek 落位（秒）", async () => {
