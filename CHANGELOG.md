@@ -2,6 +2,15 @@
 
 本文件记录各版本的主要变更。版本号遵循语义化版本，仅在打 `vX.Y.Z` tag 时由 CI 构建并发布（产物：Docker 镜像）。
 
+## [5.0.3] - 2026-12-10
+
+### Fix 组静音逐成员下发 + 组 muted 按成员回显
+
+- MA 的 `sync_group` 自身恒无 `volume_level`/`volume_muted`（240 实测为 null），静音只存在成员上；而 `getGroupStatus()` 的 MA 分支把 `muted` 硬编码成 false —— 组页静音开关既不生效也不回显。新增 `services/ma/groupMute.ts`：读侧 `readMaGroupMuted` 从**在线成员**派生（全部 `volume_muted === true` 才为 true，读不到给 null），写侧 `setMaGroupMuted` 负责下发与确认。
+- `players/cmd/group_volume_mute` 对本仓 sync group 是空操作：MA 的 `_mute_group_members` 按 `child_player.mute_control == PLAYER_CONTROL_NONE` 过滤成员（`controllers/players/volume.py`），命令返回 OK 但成员 `volume_muted` 不变（240 实测 applied 1/2、回显仍 false）。改为**逐在线成员**并发下发 `players/cmd/volume_mute`。
+- 失败判定改用**下发结果**而非回读：`delivered === 0` 才 502，esp32 成员的 ACK 慢不再误报；同时把回读确认窗口放宽到 5×250ms，成功返回 `{applied, total}`，部分成员未确认时日志与前端可见。离线/不支持静音的成员跳过，不计入 total。
+- `/v1/peers/:peerId/mute` 的 group 分支前置 MA 分支（空组 400、全部线下 502）；组 `/status` 的 GENA 覆盖加 `!isMaBackend()` 守卫，避免原生事件把 MA 派生值顶回。
+
 ## [5.0.2] - 2026-12-10
 
 ### Fix 本机输出格式真正生效 + 组出流归位
