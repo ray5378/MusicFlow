@@ -182,6 +182,42 @@ describe("createMaProtocolPlayer", () => {
     expect(fallback?.[1]).toMatchObject({ player_id: "up-study" });
   });
 
+  // 240 实测（2026-12-11）：向组内单台设备直投时，MA 的 ungroup 会在组长的
+  // `set_members` 上抛 NotImplementedError。旧实现对**任何** MaApiError 都回退到
+  // `players/play_media`（MA 2.10 没这个命令），于是真实原因被
+  // 「Invalid or unsupported command」盖掉。契约：非「命令不存在」的错误必须原样抛。
+  it("非「命令不存在」的错误不回退，原样抛出", async () => {
+    runtime.client = fakeClient((name) => {
+      if (name === "player_queues/play_media") {
+        throw new MaApiError(999, "set_members needs to be implemented when PlayerFeature.SET_MEMBERS is set");
+      }
+      return undefined;
+    });
+    const player = createMaProtocolPlayer("dlna", "study", {
+      mint: () => "http://mf.local/rest/dlna/stream/t",
+    });
+
+    await expect(
+      player.playMedia({ songId: "s1", title: "歌", mime: "audio/flac" }, "http://mf.local"),
+    ).rejects.toThrow(/set_members needs to be implemented/);
+    // 不再降级发一条不存在的命令
+    const fallback = runtime.client!.command.mock.calls.find(([name]) => name === "players/play_media");
+    expect(fallback).toBeUndefined();
+  });
+
+  it("code=12（Invalid command）同样走回退", async () => {
+    runtime.client = fakeClient((name) => {
+      if (name === "player_queues/play_media") throw new MaApiError(12, "Invalid command: player_queues/play_media");
+      return undefined;
+    });
+    const player = createMaProtocolPlayer("dlna", "study", { mint: () => "http://mf.local/rest/dlna/stream/t" });
+
+    await player.playMedia({ songId: "s1", title: "歌", mime: "audio/flac" }, "http://mf.local");
+
+    const fallback = runtime.client!.command.mock.calls.find(([name]) => name === "players/play_media");
+    expect(fallback?.[1]).toMatchObject({ player_id: "up-study" });
+  });
+
   it("observe 模式拒绝控制，但允许只读轮询", async () => {
     cfgState.control = "observe";
     runtime.client = fakeClient((name) => {

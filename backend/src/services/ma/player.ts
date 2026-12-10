@@ -341,6 +341,20 @@ function maNamedItem(kind: "artist" | "album", name: string): Record<string, unk
 }
 
 /**
+ * 判断一条 MA 报错是否属于「该命令在对方版本里不存在」——只有这种才值得降级回退。
+ *
+ *  MA 的无效命令返回 code=12（`Invalid command: xxx`）；older/newer API 差异也可能
+ *  表现为 404 / `unknown command` / `unsupported command` / `command not found`。
+ *  其余错误（业务失败、设备不可达、MA 内部异常）一律原样抛出 —— 见 playMedia 里
+ *  「回退盖住根因」的实测记录。
+ */
+function isUnknownCommandError(err: MaApiError): boolean {
+  if (err.code === 12 || err.code === 404) return true;
+  const msg = String(err.message ?? "").toLowerCase();
+  return /invalid command|unknown command|unsupported command|command not found/.test(msg);
+}
+
+/**
  * 创建一个 MA 后端的 ProtocolPlayer。
  *
  * `kind` + `deviceId` 是旧栈口径；每次操作现查 MA player id（设备重新配对后
@@ -411,7 +425,16 @@ export function createMaProtocolPlayer(
           option: "play",
         });
       } catch (err) {
-        if (!(err instanceof MaApiError)) throw err;
+        // 只在「这条命令本身在老版本 MA 上不存在」时才回退到 players/play_media。
+        //
+        // 2026-12-11 240 实测纠偏：此前是**任何** MaApiError 都回退，于是真正的失败
+        // 原因被后一条命令的报错盖掉。典型现场：向组内单台设备直投时，MA 走
+        // `_release_player_for_play_media` → cmd_ungroup → 组长（UniversalPlayer）的
+        // set_members 抛 NotImplementedError，主命令失败；回退再发
+        // `players/play_media`（MA 2.10 没有这个命令）⇒ 客户端只看到
+        // 「Invalid or unsupported command」，根因被埋掉，还白打一次 MA。
+        // 现在只有「命令不存在」这一类错误才回退，其余原样抛出。
+        if (!(err instanceof MaApiError) || !isUnknownCommandError(err)) throw err;
         // 兼容旧版 MA：players/play_media 直接吃 PlayerMedia。
         await client.command("players/play_media", {
           player_id: target,
