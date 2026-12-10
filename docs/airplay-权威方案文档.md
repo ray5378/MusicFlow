@@ -999,6 +999,12 @@ Client                Server(QueueController)             AirPlay 子进程     
 | 音量 / 静音 | AirPlay 音量转发同 host DLNA RenderingControl（LinkPlay 忽略 SET_PARAMETER） | 流转不改变用户音量 |
 | 停止 | 目标 peer `/stop`；源端 `/reset` | 两者都不得误伤另一协议的活跃会话 |
 
+**MA 后端的暂停/恢复（2026-12-10）**：上表 `pause`/`play` 那一行描述的是 native 语义（冻结 RTP 时钟）。
+MA 后端不同：MA 的 pause 只停传输并保留队列（`player_queues/controller.py:1119`），`pollState`
+随即读回 `IDLE`；恢复必须由 MF 从暂停位置重投（`playCurrent(startMs, "resume-pause")`），
+否则 MA 会重新拉 `/rest/membuf` 这条流、从 0s 重放。暂停期靠 `pauseStopSettle` 的持久标记
+压住 `idle_early` / `frozen` / `stalled` 三条切歌通道。详见 group 文档 §2.4 同名条目。
+
 ## 8.6 预算与硬上限
 
 | 步骤 | 上限 | 常量 / 位置 | 超时处置 |

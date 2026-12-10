@@ -26,7 +26,7 @@ import { suffixToMime } from "../queueCompat.js";
 import type { TrackDecision } from "./PlaybackTracker.js";
 import { createLogger } from "../../utils/logger.js";
 import { markSeekIssued, withinSeekSettle, logSeekSettleSuppressed, clearSeekSettle } from "./seekSettle.js";
-import { withinPauseStopSettle, clearPauseStop } from "./pauseStopSettle.js";
+import { withinPauseStopSettle, clearPauseStop, markPauseStopIssued } from "./pauseStopSettle.js";
 import { getPlaybackSpeed, setPlaybackSpeed, normalizePlaybackSpeed } from "./playbackSpeed.js";
 import { noteStudyPlayback } from "../study/progress.js";
 
@@ -256,6 +256,16 @@ export class QueueController extends EventEmitter {
   private lastPos = new Map<string, number>();
   /** MA 组「成员状态噪声导致组读成 IDLE」的原位续播次数（每首上限 3 次，防真停时死循环）。 */
   private groupIdleRetry = new Map<string, number>();
+  /** MA 后端「用户暂停」时的内容位置(秒,key=裸 id)。**只在 transport(op=pause) 落笔**,
+   *  transport(op=play) 消费后立即删除,stop / 新播放会话同样清。
+   *
+   *  为什么必须单独记:MA 的 pause 是「停传输、保留队列」
+   *  (ma-ref player_queues/controller.py:1119 `pause()` → `queue.resume_pos = corrected_elapsed_time`),
+   *  之后 pollState 立刻读回 IDLE(player idle / queue idle),tracker 判 idle_early、
+   *  15s 后再判 stalled —— 两条通道都会「放行切歌 / 重投」,用户观感就是
+   *  「一按暂停就从头重播」。拦下切歌后,恢复播放必须由 MF 侧**从暂停位置重投**
+   *  (MA 的 resume 只对 MA 自己拉的流有效;MF 是推流端,流的起点只能由 MF 决定)。 */
+  private pauseResumePos = new Map<string, number>();
   /** 最近一次**成功 cast** 实际使用的倍速（裸 id）。出流（DLNA flow/单曲、sendspin 泵、
    *  AirPlay 桥 PCM）都是 cast 时由 ffmpeg 一次性编码的，运行中改不了 —— 恢复播放前
    *  必须据此判断「设备上那条流是不是按当前偏好编码的」，不同就得重投。 */
@@ -543,6 +553,7 @@ export class QueueController extends EventEmitter {
       this.linkLost.delete(k);
       this.lastPos.delete(k);
       this.lastPlaying.delete(k);
+      this.pauseResumePos.delete(k);
       this.displayHold.delete(k);
       this.clearSleepTimer(k);
     }
@@ -688,6 +699,33 @@ export class QueueController extends EventEmitter {
           log.debug(`[QueueController][transport] ${playerId} op=play(重投) 完成 ${Date.now() - t0}ms`);
           return;
         }
+        // MA 后端（2026-12-10 240 真机）：暂停后再播放必须**从暂停位置重投**，
+        // 只发 players/cmd/play 不够。
+        //   · MA 的 pause 停的是传输、保留队列（ma-ref player_queues/controller.py:1119
+        //     `queue.resume_pos = corrected_elapsed_time`），MF 侧 5s poll 随后读回 IDLE；
+        //   · MA 恢复时只能重新拉 MF 的 /rest/membuf 流，而**流的起点由 MF 决定**
+        //     （裸 URL 不编 timeOffset），照原样 resume 就是「从 0s 重放同一首」。
+        // 因此按暂停快照走 playCurrent(startMs)：与倍速重投同一姿势，MA 侧
+        // playMedia 之后的「起播落位 seek」（ma/player.ts）会把进度对齐到快照。
+        const pausedSec = isMaBackend() ? this.pauseResumePos.get(playerId) : undefined;
+        if (pausedSec !== undefined) {
+          this.pauseResumePos.delete(playerId);
+          const qResume = this.queues.get(playerId);
+          if (qResume && qResume.isActive && qResume.currentIndex >= 0 && !this.advancing.has(playerId)) {
+            log.info(
+              `[QueueController][pause] ${playerId}: MA 恢复播放 → 从 ${pausedSec.toFixed(2)}s 重投当前曲`,
+            );
+            this.advancing.add(playerId);
+            try {
+              await this.playCurrent(playerId, getEffectiveBaseUrl(), Math.round(pausedSec * 1000), "resume-pause");
+            } finally {
+              this.advancing.delete(playerId);
+            }
+            log.debug(`[QueueController][transport] ${playerId} op=play(暂停恢复) 完成 ${Date.now() - t0}ms`);
+            return;
+          }
+          log.info(`[QueueController][pause] ${playerId}: 无活跃队列,暂停快照丢弃,退回 MA 原生播放`);
+        }
         await player.resume();
         // F1:复播也注入本曲已知时长(否则 tracker.expectedDuration 恒 0 → 曲末预热 C 与
         // overrun 本地节拍结束兜底算不出窗口 → 换歌只能等 5s 轮询)。与 playCurrent 同口径:
@@ -704,8 +742,41 @@ export class QueueController extends EventEmitter {
           });
         }
       }
-      else if (op === "pause") { await player.pause(); this.queueClock.delete(playerId); this.flushStudyProgress(playerId); }
-      else if (op === "stop") { await player.stop(); this.queueClock.delete(playerId); this.flushStudyProgress(playerId); }
+      else if (op === "pause") {
+        // MA 后端（2026-12-10 240 真机）：MA 只有「停传输 + 保留队列」这一种暂停语义
+        // （ma-ref player_queues/controller.py:1119），pollState 随即读回 IDLE
+        // （player idle / queue idle，进度仍留在 queue.elapsed_time）。不登记的话：
+        //   · idle_early 复查 → 「复查确认已停,放行切歌」；
+        //   · 15s 后 tick 的 IDLE 墙钟累积 → stalled 通道再放行一次。
+        // 两条通道都指向「重投/切歌」，用户观感 = 「一按暂停就从头重播、自己换下一首」。
+        // 这里做两件事：
+        //   ① 记暂停位置（先读实时状态，读不到退 5s 轮询的末次读数），供恢复重投；
+        //   ② 打「非曲目结束」持久标记 —— idle_early / stalled 两处已有
+        //      withinPauseStopSettle 守卫，无需新增判据。
+        if (isMaBackend()) {
+          let resumeSec = Math.max(0, this.lastPos.get(playerId) ?? this.lastPlaying.get(playerId)?.pos ?? 0);
+          try {
+            const live = await player.pollState();
+            if (live && !(live as any).unavailable && Number.isFinite(live.position)) {
+              resumeSec = Math.max(resumeSec, live.position);
+            }
+          } catch { /* 读不到实时位置：退回 5s 轮询的末次读数 */ }
+          this.pauseResumePos.set(playerId, resumeSec);
+        }
+        await player.pause();
+        // 打标放在 pause 成功之后：暂停本身失败就不该留标记，否则会误压后续合法的
+        // idle_early（标记持久到下一次 play/stop/playCurrent）。
+        if (isMaBackend()) markPauseStopIssued(playerId);
+        this.queueClock.delete(playerId);
+        this.flushStudyProgress(playerId);
+      }
+      else if (op === "stop") {
+        // 显式停止 = 丢弃播放上下文，暂停快照随之作废（下次播放从队列当前位置起播）。
+        this.pauseResumePos.delete(playerId);
+        await player.stop();
+        this.queueClock.delete(playerId);
+        this.flushStudyProgress(playerId);
+      }
       else if (op === "seek") await player.seek(arg!);
       else if (op === "volume") await player.setVolume(arg!);
     } catch (e: any) {
@@ -1137,7 +1208,7 @@ export class QueueController extends EventEmitter {
       // 「暂停 → 缓冲播完停几秒 → 自己切下一首」。
       if (withinPauseStopSettle(id)) {
         this.ctrls.get(id)?.resetTracker(playerId);
-        log.warn(`[QueueController][idle_early] ${playerId}: 暂停看门狗转停(非曲目结束) → 保留队列位置,不切歌`);
+        log.warn(`[QueueController][idle_early] ${playerId}: 暂停会话(看门狗转停/用户暂停,非曲目结束) → 保留队列位置,不切歌`);
         return;
       }
       // MA 组:成员侧的命令/断连会让 MA 清掉整组输出协议,组播放器随之读成 IDLE,
@@ -1293,7 +1364,7 @@ export class QueueController extends EventEmitter {
       // tracker 必然报 frozen —— 预期状态,不复查不重投更不切歌。
       if (withinPauseStopSettle(id)) {
         this.ctrls.get(id)?.resetTracker(playerId);
-        log.warn(`[QueueController][frozen] ${playerId}: 暂停看门狗转停(非冻结死机) → 不重投不切歌`);
+        log.warn(`[QueueController][frozen] ${playerId}: 暂停会话(看门狗转停/用户暂停,非冻结死机) → 不重投不切歌`);
         return;
       }
       // seek 冷静期:刚下发过 seek 时位置本就不该动(ffmpeg 正按新的 -ss 重起),
@@ -1380,7 +1451,7 @@ export class QueueController extends EventEmitter {
       // 已拦住,但「连续卡死 2 次放行切歌」正是从这条通道绕过去的)。
       if (withinPauseStopSettle(id)) {
         this.ctrls.get(id)?.resetTracker(playerId);
-        log.warn(`[QueueController][stalled] ${playerId}: 暂停看门狗转停(非卡死) → 不重投不切歌`);
+        log.warn(`[QueueController][stalled] ${playerId}: 暂停会话(看门狗转停/用户暂停,非卡死) → 不重投不切歌`);
         return;
       }
       // 冷启动宽限(2026-11-28 240):新会话 timing 未就绪的合法静音不得计入卡死。
@@ -1962,6 +2033,9 @@ export class QueueController extends EventEmitter {
     if (!player || !ctrl) return;
     const playerId = player.playerId;
     const isGroup = playerId.startsWith("group:");
+    // 起播漏斗 = 新的播放会话：暂停快照到此作废（与 clearPauseStop 同生命周期），
+    // 否则「暂停后点下一首/跳转」会把旧快照带进新会话。
+    this.pauseResumePos.delete(deviceId);
     this.sourceFetchStartedAt.set(deviceId, Date.now());
     ctrl.noteSourcePending?.(playerId, true);
     if (isGroup) noteGroupSourcePending(deviceId, true);

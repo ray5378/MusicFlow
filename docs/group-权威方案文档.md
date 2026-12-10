@@ -236,6 +236,17 @@ DLNA 设备区块仍然渲染在群组页左侧（`index.vue:51-123`，`data-laz
 - **seek**：两条独立路径同时下发 —— DLNA 逐台 `fanOut`，sendspin 组泵 `spinOp`。代码里专门打日志「一条成功一条失败时组内成员会停在两个不同时间轴」（`protocolPlayer.ts:378-390`）。
 - **切歌**：`QueueController` 收到 advance/track_changed/idle_early 决策后调 `playCurrent`，**切歌后必须重置 tracker**，否则上一首的 PLAYING→IDLE 迁移会再次触发 advance（`QueueController.ts:103`、`:535`、`:1099`、`:1510-1515`）。
 
+- **MA 后端的暂停/恢复（2026-12-10，240 真机）**：MA 只有「停传输、保留队列」一种暂停语义
+  （ma-ref `player_queues/controller.py:1119` → `queue.resume_pos = corrected_elapsed_time`），
+  暂停后 `pollState` 读回 `IDLE`（player idle / queue idle，进度仍留在 `queue.elapsed_time`）⇒
+  `idle_early` 复查判「设备确实停了」、15s 后 `stalled` 再判一次，两条通道都会放行切歌/重投
+  （用户观感「一按暂停就从头重播」）。修法两件套，都在 `QueueController.transport`：
+  ① `pause` 成功后 `markPauseStopIssued`（`pauseStopSettle.ts`）—— `idle_early` / `frozen` /
+  `stalled` 三条通道的 `withinPauseStopSettle` 守卫直接生效，暂停期不切歌、不重投；
+  ② 记暂停位置（实时 `pollState` 优先，退 5s 轮询末次读数），`play` 用
+  `playCurrent(startMs = 暂停位置, source="resume-pause")` 重投 —— MA 是拉流端，流的起点只能由
+  推流侧（MF）决定，只发 `players/cmd/play` 会从 0s 重放。`stop` 与任意 `playCurrent` 入口作废快照。
+
 ### 2.5 摘组与删组
 
 - **摘成员**：`bridgeLeaveMember(groupId, deviceId)` —— 若同步未确认，**延后** `bridgeStop`，避免在时间线未收敛时拆会话（`protocolPlayer.ts:74-94`）。

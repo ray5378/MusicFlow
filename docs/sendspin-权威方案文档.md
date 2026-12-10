@@ -1802,6 +1802,20 @@ prev、音量/静音、自然结束自动下一首、停止）+ 组播 6 项（`
 - 复用脚本（230）：`/root/ss_full_test2.py`（50 例矩阵，按显示名解析 clientId）、`/root/ss_seek_probe.py`
   （seek 后逐秒采样）、`/root/ss_trace.py` / `ss_next_probe.py`（日志追踪）、`/root/restart_players.sh`（起三台模拟播放器）。
 
+
+## 12.4 MA 后端的暂停语义（2026-12-10）
+
+- MA 后端下 sendspin 成员/组都由 MA 出流，MF 是推流端：MA 的 pause 只停传输、保留队列
+  （ma-ref `player_queues/controller.py:1119`），`pollState` 随即读回 `IDLE` ⇒
+  `idle_early` / `stalled` 会误判「曲目结束」并重投/切歌。
+- 修法：`QueueController.transport("pause")` 在 MA 后端成功后 `markPauseStopIssued`
+  （`pauseStopSettle.ts`），恢复时按暂停快照 `playCurrent(startMs, "resume-pause")` 重投。
+  本条与 §12.2 的「暂停中 seek」是两条独立的不变式：那条保证 **seek 不改变暂停态**，
+  这条保证 **暂停不改变曲目与队列位置**。
+- 240 真机（HiVi 单机，2026-12-10）：pause 后 position 冻结（20.30s 稳定 12s、38.95s 稳定 26s，
+  含 >15s 的 `stalled` 窗口）、全程无 `playCurrent`；`play` 从暂停位置重投（19.88s / 37.95s）。
+
+
 # 附录
 
 ## A. 设备配置

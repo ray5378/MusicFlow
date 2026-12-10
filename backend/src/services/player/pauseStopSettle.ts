@@ -1,4 +1,4 @@
-// ==================== 暂停看门狗冷静期(「自动转 stop」与「真结束」的隔离) ====================
+// ==================== 暂停冷静期(「暂停/自动转 stop」与「真结束」的隔离) ====================
 //
 // 解决的问题(2026-09-30 真机实测,两轮复现):
 //   HA 卡片点暂停 → pauseCore 置 paused + 广播 paused;设备把 ~30s 缓冲播完后静音。
@@ -20,11 +20,24 @@
 //     · QueueController.transport:op=play(恢复播放)/ op=stop(丢弃上下文);
 //     · QueueController.playCurrent:起播漏斗(手动上下曲/跳转/自动推进/恢复重投都汇于此)。
 //   打标 Map 在进程内存中,后端重启自然清空;条目数以播放器数为上界,无泄漏。
+//
+// v3 扩展(2026-12-10 240 真机,MA 后端):
+//   MA 模式下**用户主动 pause** 与上面的「看门狗转 stop」是同一类事件,直接用同一张表:
+//   MA 的 pause 只停传输、队列保留(ma-ref player_queues/controller.py:1119 →
+//   `queue.resume_pos = corrected_elapsed_time`),MF 侧 pollState 随即读回 IDLE
+//   (player idle / queue idle),于是:
+//     · idle_early 复查 → 「复查确认已停,放行切歌」;
+//     · 15s 后 tick 的 IDLE 墙钟累积 → stalled 通道再放行一次。
+//   两条通道都指向「重投/切歌」⇒ 用户观感「一按暂停就从头重播」。
+//   MA 没有 native 的 pause 看门狗(不需要),但「暂停期不得推进队列」这条不变式完全
+//   相同,所以 transport(op=pause) 在 MA 后端成功后直接打标(见 QueueController)。
+//   恢复播放则由 transport(op=play) 按暂停快照重投(MA 是拉流端,流的起点只能由
+//   MF 决定),打标在那一刻被 clearPauseStop 清掉。
 import { createLogger } from "../../utils/logger.js";
 
 const log = createLogger("pause-stop-settle");
 
-/** peer(裸 id) → 最近一次「暂停看门狗转 stop」时刻。**不过期**,
+/** peer(裸 id) → 最近一次「暂停/暂停看门狗转 stop」时刻。**不过期**,
  *  直到 transport(play/stop)或 playCurrent 开启新播放会话才清除(见顶部注释)。 */
 const lastPauseStopAt = new Map<string, number>();
 
@@ -39,17 +52,20 @@ export function pauseStopSettleKey(playerId: string): string {
   return playerId;
 }
 
-/** 记一次「暂停看门狗转 stop」。**在 stopCore 拆流之前**调用。
+/** 记一次「暂停会话开始」。两种来源共用:
+ *   · native:暂停看门狗转 stop(**在 stopCore 拆流之前**调用);
+ *   · MA 后端:用户主动 pause 成功后立刻调用(MA 的 pause 本身就是「停传输」)。
+ *
  *  ⚠️ 必须落在**主进程**(idle_early 复查在主进程 QueueController):fork 模式下
  *  子进程经 IPC(sendspin/child.ts → supervisor.ts)上报,由主进程侧调用本函数;
  *  子进程原地调用打不进主进程的 Map(2026-09-30 真机两次复现的根因)。 */
 export function markPauseStopIssued(playerId: string, at: number = Date.now()): void {
   const k = pauseStopSettleKey(playerId);
   lastPauseStopAt.set(k, at);
-  log.info(`[pauseStopSettle] mark ${k} (看门狗转 stop,持久标记:新播放会话前 idle_early 不放行)`);
+  log.info(`[pauseStopSettle] mark ${k} (暂停会话开始:idle_early/stalled 一律不放行,直到新播放会话)`);
 }
 
-/** 此刻的 IDLE 是否应解释为「暂停看门狗转 stop」(= 保留队列位置,不切歌)。
+/** 此刻的 IDLE 是否应解释为「暂停会话」(= 保留队列位置,不切歌)。
  *  **无时间窗**:复查到达的时刻取决于设备缓冲排空(实测 ~26s,上限未知),
  *  限时窗口赌不赢排空时长 —— 打标持续到新播放会话清除为止。 */
 export function withinPauseStopSettle(playerId: string): boolean {
