@@ -12,6 +12,12 @@ import { MaApiError, type MaApiClient } from "./client.js";
 import { listDiscoveredDevices, type MaDeviceKind, type MaDiscoveredDevice } from "./devices.js";
 import { getMaClient, getMaDeviceSync } from "./runtime.js";
 import { wakeOnStreamStart } from "./wake.js";
+// 预灌前预热（见 ensurePrefetchedForMa）用到 source/prefetchCache，但**不能**顶层 import：
+// plugins/builtins → services/plugin/renderers/{airplay,dlna,sendspin} → ma/player 是既有静态链，
+// 而 prefetchCache → preProbeScheduler → … → source/online/index → plugins/builtins 正好把它闭上环，
+// 环上 builtins.ts 的 `registered` 尚未初始化就被 registerBuiltinPlugins() 读到 ⇒
+// `ReferenceError: Cannot access 'registered' before initialization`（2026-12-10 全量测试 41 个 suite 连带失败）。
+// 改成函数内动态 import：静态图无环，运行时按需加载（模块缓存只付一次代价）。
 // P2 纯抽取：MA 状态解析已移到 playerStatus.ts（与 dlna.getDeviceStatus MA 分支共用）。
 import { readMaPlayerStatus } from "./playerStatus.js";
 import {
@@ -55,6 +61,136 @@ let fallbackDevices: MaDiscoveredDevice[] = [];
 
 function errorText(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
+}
+
+/** MA 队列项数上限（`MF_MA_QUEUE_MAX`，缺省 500；0 = 关闭收口）。 */
+function maQueueMaxItems(): number {
+  const raw = process.env.MF_MA_QUEUE_MAX;
+  const n = raw === undefined ? 500 : Number(raw);
+  return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
+}
+
+/** MA 队列超阈值时清空重建 —— **只允许在 MF 主动 cast 之前调用**。
+ *
+ *  为什么只能在 cast 时清：MA 播放中删不掉已播/已缓冲项。
+ *  `player_queues/delete_item` 一旦 `item_index <= committed_index` 就直接 return、
+ *  只打一条 warning（MA 2.10.15 controller.py:997，committed_index 见 :2579）；
+ *  API 也不暴露 `keep_played=False`（queue_loader 只在 REPLACE 分支传 false，而
+ *  REPLACE 会打断当前曲）。所以「清历史」唯一不额外付代价的时机就是 MF 主动起播：
+ *  那里本来就要重建流，`clear(skip_stop)` 紧接着 `play_media`（空队列 ⇒ PLAY 语义
+ *  从 0 起播），用户无感知。
+ *
+ *  增长来源：REPLACE_NEXT 的 insert_at_index = committed_index + 1，MA 已缓冲的
+ *  下一首被保护下来，每次自切补灌净 +1 项（240 实测 21 项 / current_index 18）。
+ *
+ *  失败一律吞掉：队列长一点只是多占内存、拖慢 `player_queues/get`，不影响播放。
+ */
+async function pruneMaQueueIfNeeded(
+  client: MaApiClient,
+  target: string,
+  playerId: string,
+): Promise<void> {
+  const maxItems = maQueueMaxItems();
+  if (maxItems <= 0) return;
+  try {
+    const q = await client.command<{ items?: number }>("player_queues/get", { queue_id: target });
+    const items = Number(q?.items) || 0;
+    if (items <= maxItems) return;
+    await client.command("player_queues/clear", { queue_id: target, skip_stop: true });
+    log.info("MA 队列超阈值，起播前清空重建", { playerId, items, maxItems });
+  } catch (err) {
+    log.warn("MA 队列收口失败（不影响起播）", { playerId, err: errorText(err) });
+  }
+}
+
+/** 起播前把 MA 队列的 shuffle 钉成 off（`MF_MA_SHUFFLE_OFF=0` 可关）。
+ *
+ *  为什么必须钉：预灌的那 N 首是 **MF 自己的洗牌序列**算出来的「真正的下一首」
+ *  （`QueueController.preloadItemsFor` 沿 `shuffleOrder` 从 `shufflePos+1` 取）。
+ *  一旦 MA 的 `shuffle_enabled` 为真，`REPLACE_NEXT` 会走
+ *  `load(..., shuffle=True)`（MA 2.10.15 queue_loader.py:198/264）把这批项**重新随机排**
+ *  ⇒ MF 的序列当场作废，`alignMaNativeTrack` 的 `peekNext` 预判也对不上，
+ *  结果是「切过去的不是预告的那首」，并连带污染下一次预灌。
+ *
+ *  为什么放在 play_media 之前：PLAY 单曲不受影响（`len(queue_items) > 1` 才洗），
+ *  但紧随其后的 REPLACE_NEXT 发的是多首，必须先把开关关掉。
+ *
+ *  MA 侧该命令幂等（`set_shuffle` 同值直接 return，controller.py:494），所以每次
+ *  起播都发一条也不会产生额外状态变化。动态队列（`is_dynamic`）下 MA 会拒绝改
+ *  shuffle —— MF 投的是 builtin track 直发队列，实测 `is_dynamic: false`；真遇到
+ *  就吞掉，不影响起播。
+ */
+async function pinMaShuffleOff(
+  client: MaApiClient,
+  target: string,
+  playerId: string,
+): Promise<void> {
+  if (process.env.MF_MA_SHUFFLE_OFF === "0") return;
+  try {
+    await client.command("player_queues/shuffle", {
+      queue_id: target,
+      shuffle_enabled: false,
+    });
+  } catch (err) {
+    log.warn("MA 关闭 shuffle 失败（不影响起播）", { playerId, err: errorText(err) });
+  }
+}
+
+/** 预灌项投给 MA 之前的预热上限（ms）。0 = 关闭预热（回滚用）。 */
+function maPreloadWarmMs(): number {
+  const raw = process.env.MF_MA_PRELOAD_WARM_MS;
+  const n = raw === undefined ? 15_000 : Number(raw);
+  return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
+}
+
+/** 预灌前预热：让 MA 对这几首的元数据探测命中内存整曲。
+ *
+ *  背景（240 实测 2026-12-10）：MF 投给 MA 的是**裸 URI**，MA 走 builtin provider
+ *  自己做 ffprobe 探测（`_get_media_info`）来定 name/duration。探测那一刻若 memBuf
+ *  还没有整曲，`/rest/membuf` 会回源边下边给 —— ffprobe 拿到残缺的 ID3，于是
+ *  name 退化成 URL 摘要、duration 记成一个短值。
+ *  实测同一队列 34 项的对照：命中 `prefetchHit` 的项名字/时长全对；未命中的几项
+ *  名字全是 `[unknown] - eyJrIjoi…`。最干净的时序证据是 7c47767f —— 它**最终**
+ *  命中了预取（播放时才预热），但探测发生在预热之前，名字依旧是坏的。
+ *  最严重的一例：c88c58b2 被记成 30s（MF 真值 194s）⇒ 那首**只播了 30 秒**就被
+ *  MA 切走（`pos=26/dur=30 → 下一首`，日志 12 条记录）。
+ *
+ *  与 peers.ts 起播前预热同源，差别只在**必须等落地**：那里是 fire-and-forget，
+ *  靠桥的回环拉流 `prefetchInFlight` 搭车消费；MA 的探测是同步的，搭不上车。
+ *
+ *  为什么不会拖慢起播：调用点在 `player_queues/play_media` **之后**（MA 已经在放
+ *  当前曲），这里等的是「下一首的数据」，曲长余量通常 2~4 分钟。超时即放行，
+ *  退回改前的行为（最多一首元数据不全），绝不阻塞。
+ */
+async function ensurePrefetchedForMa(
+  items: readonly QueueItem[],
+  bucket: string,
+): Promise<void> {
+  const budget = maPreloadWarmMs();
+  if (budget <= 0) return;
+  const { prefetchHit, prefetchSong } = await import("../source/prefetchCache.js");
+  const pending = items.filter((it): it is QueueItem => !!it?.songId && !prefetchHit(it.songId));
+  if (pending.length === 0) return;
+  // 先全部**同步登记**（requestPrefetch 同步写桶队列与在途表），再并行等落地 ——
+  // 串行等会让第一首吃满预算、后两首没机会；而 `prefetchInFlight` 只反映「正在
+  // 下载」，排队中的那首返回 null，靠它判断会立刻放行（240 实测 waited=0~13ms）。
+  for (const it of pending) {
+    void prefetchSong(it.songId, bucket).catch(() => {
+      /* 预热失败不挡预灌：只是退回「MA 自己探测」的旧行为 */
+    });
+  }
+  const deadline = Date.now() + budget;
+  await Promise.all(
+    pending.map(async (it) => {
+      const t0 = Date.now();
+      while (!prefetchHit(it.songId) && Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      }
+      log.info(
+        `[preload-warm] song=${it.songId} hit=${prefetchHit(it.songId) ? "Y" : "N"} waited=${Date.now() - t0}ms`,
+      );
+    }),
+  );
 }
 
 function assertControl(): MaApiClient {
@@ -126,7 +262,7 @@ export function createMaProtocolPlayer(
       bridgeArg?: PlayBridge,
       optsArg?: PlayMediaOptions,
     ) {
-      const { baseUrl, startMs } = normalizePlayContext(baseUrlArg, startMsArg, bridgeArg, optsArg);
+      const { baseUrl, startMs, opts } = normalizePlayContext(baseUrlArg, startMsArg, bridgeArg, optsArg);
       const client = assertControl();
       const target = await targetOf();
 
@@ -145,10 +281,25 @@ export function createMaProtocolPlayer(
 
       // MA 2.10 实测：队列播放走 `player_queues/play_media`，且裸 URL 会被当成
       // sound_effect（几毫秒就结束），必须包成 `builtin://track/<url>`。
+      //
+      // option 显式给 "play"（2026-12-10）：缺省时 MA 读自己的 default_enqueue_option，
+      // 且 `reset_enqueued=False` ⇒ 只追加不清，队列随播放累积残留（PoC 实测 items 2→5）。
+      // PLAY 的语义（MA 2.10.15 queue_loader.py:279）：插到 insert_at_index 并**从新项开始播**，
+      // 正是「MF 主动切歌」要的；随后用 REPLACE_NEXT 把尾部换成预灌项。
+      //
+      // 起播前先做一次队列收口（见 pruneMaQueueIfNeeded）：REPLACE_NEXT 的
+      // insert_at_index = committed_index + 1，已缓冲的下一首被保护 ⇒ 每次自切补灌
+      // 净 +1 项，长期连播会缓慢增长（240 实测 21 项 / current_index 18）。cast 是
+      // 唯一能安全清历史的时机，所以阈值检查放在这条命令之前。
+      await pruneMaQueueIfNeeded(client, target, playerId);
+      // 再把 MA 的 shuffle 钉成 off：必须在 play_media 之前，否则紧随的
+      // REPLACE_NEXT 会把预灌项重新随机排（见 pinMaShuffleOff 注释）。
+      await pinMaShuffleOff(client, target, playerId);
       try {
         await client.command("player_queues/play_media", {
           queue_id: target,
           media: `builtin://track/${uri}`,
+          option: "play",
         });
       } catch (err) {
         if (!(err instanceof MaApiError)) throw err;
@@ -167,6 +318,41 @@ export function createMaProtocolPlayer(
         });
       }
 
+      // ── 预灌：把队列里当前曲之后的 N 首垫进 MA ──────────────────────────
+      // 目的见 PlayMediaOptions.preloadItems 注释：MA 队列永不空 ⇒ flow 不断 ⇒
+      // AirPlay 桥不销毁 ⇒ 下次切歌只断 ~291ms 而不是 11.8s。
+      // 用 REPLACE_NEXT（不是 REPLACE）：前者只替换 cur_index+1 之后的尾部、
+      // 不调 play_index，当前曲与桥零影响（240 真机验证 16:15：elapsed 22s 连续、
+      // current_index 恒定、MA 日志零 bridge 事件）。
+      const preload = Array.isArray(opts?.preloadItems) ? opts!.preloadItems : [];
+      if (preload.length > 0) {
+        try {
+          // 先把这几首预取到内存：MA 收到裸 URI 后会自己做 ffprobe 探测，
+          // 探测时没有整曲就会把 name/duration 记错（见 ensurePrefetchedForMa）。
+          await ensurePrefetchedForMa(preload, playerId);
+          const preloadUris: string[] = [];
+          for (const it of preload) {
+            const mintedNext = await source.mint(it, baseUrl);
+            const extraNext = (await source.query?.(it)) ?? {};
+            preloadUris.push(`builtin://track/${decorateUri(mintedNext, extraNext)}`);
+          }
+          if (preloadUris.length > 0) {
+            await client.command("player_queues/play_media", {
+              queue_id: target,
+              media: preloadUris,
+              option: "replace_next",
+            });
+          }
+        } catch (err) {
+          // 预灌失败不影响本曲播放：只是退回「队列空 → 桥销毁」的冷路径。
+          log.warn("MA 预灌失败（不影响本曲播放）", {
+            playerId,
+            count: preload.length,
+            err: errorText(err),
+          });
+        }
+      }
+
       // 起播落位：出流 URL 不编 timeOffset（MA 的 seek 是绝对内容位置），
       // 起播后把队列进度对齐到用户点的位置。
       if (startMs > 0) {
@@ -180,6 +366,33 @@ export function createMaProtocolPlayer(
         }
       }
       return { mediaUri: uri };
+    },
+
+    /** 滚动预灌：MA 自己切到下一首后，把队列尾部补满。
+     *
+     *  为什么必须补：预灌是「垫底」，MA 每自切一次就吃掉一首。`alignMaNativeTrack`
+     *  只同步 currentIndex、不重新 cast，所以不补的话 3 首吃完就退回冷路径
+     *  （队列空 → End of queue → 桥销毁 → 11.8s）。失败不影响播放。
+     */
+    async preload(items: QueueItem[], baseUrlArg: string) {
+      if (!Array.isArray(items) || items.length === 0) return;
+      const client = assertControl();
+      const target = await targetOf();
+      // 同 playMedia 的预灌段：先预热到内存，再让 MA 去探测（调用方是
+      // `void ….catch()`，这里等待不会挡住任何关键路径）。
+      await ensurePrefetchedForMa(items, playerId);
+      const uris: string[] = [];
+      for (const it of items) {
+        const mintedNext = await source.mint(it, baseUrlArg);
+        const extraNext = (await source.query?.(it)) ?? {};
+        uris.push(`builtin://track/${decorateUri(mintedNext, extraNext)}`);
+      }
+      if (uris.length === 0) return;
+      await client.command("player_queues/play_media", {
+        queue_id: target,
+        media: uris,
+        option: "replace_next",
+      });
     },
 
     async stop() {

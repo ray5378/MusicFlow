@@ -273,6 +273,9 @@ export class QueueController extends EventEmitter {
   /** 最后一次**PLAYING**采样(位置/时长/时刻),供 advance 时外推旧曲还能听多久。
    *  与 lastPos 分开:lastPos 只记位置(链路恢复/冻结用),这里还要时长与时间戳。 */
   private lastPlaying = new Map<string, { pos: number; dur: number; at: number; disp?: number }>();
+  /** 最近一拍从设备读到的「当前播的歌 id」（MA 从出流 token 反解）。
+   *  预灌后 MA 会自己切歌，track_changed 分支靠它在 MF 队列里定位、只同步不重投。 */
+  private lastMediaSongId = new Map<string, string>();
   /** 可听显示延迟持有(key=裸 id)。见 DisplayHold 注释。 */
   private displayHold = new Map<string, DisplayHold>();
   /** judgePlayable 刚裁决出的可播源行(key=裸 id):起播时透传给 player,
@@ -1020,15 +1023,26 @@ export class QueueController extends EventEmitter {
         // 可听显示延迟:设备已进入新曲(position 重新从小值走)或到硬顶 → 放开显示。
         this.maybeReleaseDisplayHold(deviceId, state);
         if (state.playbackState === PlaybackState.PLAYING) {
-          this.lastPlaying.set(deviceId, {
-            pos: typeof state.position === "number" ? state.position : 0,
-            // 显示口径(桥组 = 可听位置 + 设备 lead)。hold 是**显示**机制,外推必须与
-            //   显示同口径,否则接管那一刻会按"真实位置"重算 ⇒ 进度当场往回掉
-            //   (实测 257 -> 256.28;lead 在场时可掉 2.05s)。
-            disp: typeof state.displayPosition === "number" ? state.displayPosition : undefined,
-            dur: typeof state.duration === "number" ? state.duration : 0,
-            at: Date.now(),
-          });
+          // 曲末归零：位置从曲末突降为 0（MA 曲末把 elapsed_time 归零，2026-12-10 实测
+          // 15:22:26 pos 264.4→0 而 state 仍报 playing）。这是「本曲已播完」的信号，
+          // 不是「回到开头」；写进 lastPlaying 会让随后的 IDLE 复查拿到 pos=0
+          // ⇒ max(0,0) 远小于 dur ⇒ 必判 idle_early 慢路径（多等一轮 5s 轮询）。
+          // 这里保护的是**所有后端**：任何设备在曲末报 0 都不该污染 lastPlaying。
+          const lpPrev = this.lastPlaying.get(deviceId);
+          const lpPos = typeof state.position === "number" ? state.position : 0;
+          const lpDur = typeof state.duration === "number" ? state.duration : 0;
+          const lpZeroAtTail = lpPos === 0 && lpDur > 0 && (lpPrev?.pos ?? 0) >= lpDur - 5;
+          if (!lpZeroAtTail) {
+            this.lastPlaying.set(deviceId, {
+              pos: typeof state.position === "number" ? state.position : 0,
+              // 显示口径(桥组 = 可听位置 + 设备 lead)。hold 是**显示**机制,外推必须与
+              //   显示同口径,否则接管那一刻会按"真实位置"重算 ⇒ 进度当场往回掉
+              //   (实测 257 -> 256.28;lead 在场时可掉 2.05s)。
+              disp: typeof state.displayPosition === "number" ? state.displayPosition : undefined,
+              dur: typeof state.duration === "number" ? state.duration : 0,
+              at: Date.now(),
+            });
+          }
         }
         // F2:标记「曲末前 20s」→ 下一轮轮询切 1s 缩短换歌等待。dur<=0(未知时长)
         // 或 position<=0(还没开始走)则不判曲末,保持 5s。
@@ -1043,7 +1057,14 @@ export class QueueController extends EventEmitter {
         const nearItem = q.items[q.currentIndex];
         const nearDur = nearItem ? this.knownDuration(nearItem) : 0;
         const nearEndMargin = Math.max(45, nearDur * 0.15);
-        if (nearDur > 0 && state.position > 0 && nearDur - state.position <= nearEndMargin) this.pollNearEnd = true;
+        // 位置归零时用上一拍已知位置判曲末：否则 MA 曲末归零会让 1s 提速直接失效
+        // （`state.position > 0` 守卫短路），轮询退回 5s —— 这 5 秒是本次问题的全部浪费。
+        // lastPos 在上方有 `p > 0` 守卫，归零不会写进去，是干净的历史值。
+        const posForNear = state.position > 0 ? state.position : (this.lastPos.get(deviceId) ?? 0);
+        if (nearDur > 0 && posForNear > 0 && nearDur - posForNear <= nearEndMargin) this.pollNearEnd = true;
+        // 记下「设备当前播的是哪首歌」：MA 预灌后设备会自己切歌，track_changed 分支
+        // 要靠它判断「MA 已经走到 MF 队列的下一首」⇒ 只同步 currentIndex，不重新 cast。
+        if (state.mediaSongId) this.lastMediaSongId.set(deviceId, state.mediaSongId);
         // state.playerId 已是 "dlna:<deviceId>",直接上报 PlayerController。
         this.ctrls.get(deviceId)?.reportState(state);
         // 轮询快照:debug 级(5s × N 设备,info 下太吵)。排障"进度条回退/不动"时
@@ -1264,6 +1285,9 @@ export class QueueController extends EventEmitter {
       }
     }
     if (decision === "advance" || decision === "track_changed" || decision === "idle_early") {
+      // 预灌对齐优先（2026-12-10）：MA 队列里垫着下一首时，MA 会自己切过去。
+      // 此时只同步 currentIndex，绝不能重投（会打断已在播的歌并多跳一首）。
+      if (decision === "track_changed" && this.alignMaNativeTrack(id, q)) return;
       // 新曲目重新给「原位续播」预算。
       this.groupIdleRetry.delete(id);
       if (this.advancing.has(id)) return;
@@ -1665,6 +1689,108 @@ export class QueueController extends EventEmitter {
    *    也不预取错歌);
    *  - 单曲循环 ⇒ -1(下一首就是当前曲,没有预取意义)。
    *  @returns 下一首下标;-1 = 无可预取对象 */
+  /** MA 预灌项：当前曲之后 N 首（order / all / shuffle 都支持，单曲循环不预灌）。
+   *
+   *  为什么洗牌也要做：用户默认就是 shuffle（240 现场 `group_queues.play_mode=shuffle`），
+   *  只做 order 等于预灌从不生效。洗牌下标必须沿**已就绪的** `shuffleOrder` 取 ——
+   *  序列未就绪（长度不一致 / shufflePos<0）时直接返回空，**绝不在预灌时惰性重建**：
+   *  那会让「下一首」预告在用户没切歌时自己变（rebuildShuffle 是随机的）。
+   *
+   *  `all`（列表循环）绕回队首时按 songId 去重，避免把当前曲当垫底歌重复投一遍。
+   *
+   *  开关：`MF_MA_PRELOAD_N`，缺省 3；设 0 关闭（回滚用，与改动 2/3 同开同关）。
+   */
+  private preloadItemsFor(q: QueueData): QueueItem[] {
+    if (!isMaBackend()) return [];
+    const raw = process.env.MF_MA_PRELOAD_N;
+    const n = raw === undefined ? 3 : Number(raw);
+    if (!Number.isFinite(n) || n <= 0) return [];
+    const want = Math.floor(n);
+    const total = q.items.length;
+    if (total === 0 || q.currentIndex < 0 || q.currentIndex >= total) return [];
+    if (q.playMode === "one") return []; // 单曲循环没有「下一首」可预灌
+
+    const out: QueueItem[] = [];
+    const seen = new Set<string>([q.items[q.currentIndex]?.songId ?? ""]);
+    const push = (it: QueueItem | undefined): void => {
+      if (!it || out.length >= want) return;
+      if (it.songId && seen.has(it.songId)) return;
+      if (it.songId) seen.add(it.songId);
+      out.push(it);
+    };
+
+    if (q.playMode === "shuffle") {
+      // 洗牌序列**不持久化**（group_queues 只有 items_json/current_index/play_mode），
+      // 进程重启后 shuffleOrder 为空。这里就地惰性就绪 —— 与 shuffleNextIndex 的
+      // `ensureShuffleReady` 同一条路径、同一语义（rebuildShuffle 把当前曲钉在序列头），
+      // 只是把重建提前到起播这一刻；否则重启后到第一次真切歌之前预灌恒为空。
+      this.ensureShuffleReady(q);
+      const order = q.shuffleOrder || [];
+      const pos = q.shufflePos ?? -1;
+      if (q.shuffleLen !== total || order.length !== total || pos < 0) return [];
+      for (let k = pos + 1; k < order.length && out.length < want; k++) {
+        push(q.items[order[k]]);
+      }
+      return out;
+    }
+
+    // order / all：线性往后取；all 到队尾绕回队首（已按 songId 去重）
+    for (let k = 1; k <= total && out.length < want; k++) {
+      const idx = q.currentIndex + k;
+      if (idx >= total) {
+        if (q.playMode !== "all") break;
+        push(q.items[idx % total]);
+      } else {
+        push(q.items[idx]);
+      }
+    }
+    return out;
+  }
+
+  /** MA 预灌场景下「设备已自己切歌」的对齐：把 currentIndex 挪到 MA 正在播的那首。
+   *
+   *  返回 true = 已对齐，调用方**不得再 cast**。为什么不能走原 track_changed 路径：
+   *  那条路会 `pickNext` 再 `playCurrent`，在预灌场景下等于把 MA 已经在播的歌重新
+   *  投一遍 —— 打断当前曲，而且 pickNext 会多跳一首（240 实测 16:02 的错位）。
+   */
+  private alignMaNativeTrack(id: string, q: QueueData): boolean {
+    const songId = this.lastMediaSongId.get(id) ?? "";
+    if (!songId) return false;
+    const idx = q.items.findIndex((it) => it.songId === songId);
+    if (idx < 0) return false;                    // MF 队列里没有这首 → 走原逻辑
+    if (idx === q.currentIndex) return false;     // 没变化
+    const expect = this.peekNext(q);              // 只读预判，不推进洗牌序列
+    if (idx !== expect) return false;             // 不是正常前进 → 走原逻辑
+    log.info(
+      `[QueueController][track_changed] ${id}: MA 已自切到 idx=${idx}(${songId})，只同步不重投`,
+    );
+    this.clearDisplayHold(id, true);
+    this.flushStudyProgress(id);
+    // 洗牌模式下 shufflePos 是「序列游标」，不跟着挪就会与 currentIndex 脱节：
+    // 下一次 peekNext 会返回刚播过的那首（预判/预灌全错），所以按序列位置对齐。
+    if (q.playMode === "shuffle") {
+      const order = q.shuffleOrder || [];
+      const at = order.indexOf(idx);
+      if (at >= 0) q.shufflePos = at;
+    }
+    q.currentIndex = idx;
+    q.ended = false;
+    this.persist(id);
+    this.emit("queue_changed", id, this.snapshot(id));
+    this.schedulePreProbe(id);
+    this.schedulePrefetch(id);
+    // 滚动补灌：MA 自切吃掉一首垫底，这里按新的 currentIndex 补满尾部。
+    // 不 cast、不碰当前曲（协议侧只发 REPLACE_NEXT）；失败一律吞掉。
+    const refill = this.preloadItemsFor(q);
+    if (refill.length > 0) {
+      void Promise.resolve(this.players.get(id)?.preload?.(refill, getEffectiveBaseUrl())).catch(
+        () => {},
+      );
+      log.debug(`[QueueController][preload] ${id}: 自切后补灌 ${refill.length} 首`);
+    }
+    return true;
+  }
+
   private peekNext(q: QueueData): number {
     const n = q.items.length;
     if (n === 0 || q.currentIndex < 0) return -1;
@@ -2230,11 +2356,20 @@ export class QueueController extends EventEmitter {
       const resolvedRowId = hint && hint.songId === fullItem.songId && Date.now() - hint.at <= RESOLVED_ROW_HINT_TTL_MS
         ? hint.rowId
         : undefined;
-      const castOpts = (manual || nextSongId || resolvedRowId)
+      // MA 预灌：把当前曲之后 N 首一并交给 player（其它协议忽略该字段）。
+      // 目的：MA 队列永不空 ⇒ flow 不断 ⇒ AirPlay 桥不销毁（11.8s → 291ms）。
+      const preloadItems = this.preloadItemsFor(q);
+      log.debug(
+        `[QueueController][preload] ${playerId} mode=${q.playMode} idx=${q.currentIndex}/${q.items.length}`
+        + ` shuffle=${q.shufflePos ?? -1}/${q.shuffleLen ?? -1}/${(q.shuffleOrder || []).length}`
+        + ` -> ${preloadItems.length} 首`,
+      );
+      const castOpts = (manual || nextSongId || resolvedRowId || preloadItems.length > 0)
         ? {
             ...(manual ? { manual: true } : {}),
             ...(nextSongId ? { nextSongId } : {}),
             ...(resolvedRowId ? { resolvedRowId } : {}),
+            ...(preloadItems.length > 0 ? { preloadItems } : {}),
           }
         : undefined;
       const { mediaUri } = (await withTimeout(

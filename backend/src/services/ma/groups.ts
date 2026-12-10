@@ -170,6 +170,66 @@ async function readMaGroupMembers(client: MaApiClient, playerId: string): Promis
   return null;
 }
 
+// ── 僵尸组清理（「以 MusicFlow 为准」的收尾动作，2026-12-10）──────────────────
+//
+// 现场：MA 容器重建 → settings 丢失 → MF 判定旧组不存在并新建 amzkmtzh；
+// 但旧 settings 随后从 /data/settings.json.backup 恢复，旧组 ybwwk6ib 复活。
+// MF 只丢映射、从不删组 ⇒ MA 里两个同名「全屋」并存，两者都含同一台设备时互相抢流，
+// MF 读到的是串台进度（2026-12-10 诊断被带偏，见 docs/切歌静默-修复方案.md §4.7）。
+//
+// 判据三重限定，宁漏勿错：
+//   1. provider === "sync_group"：只碰组播放器，绝不碰单机 player；
+//   2. player_id 不在任何 MF 组的现行 mapping 里：在用的绝不删；
+//   3. display_name 与某个 MF 组同名：不同名视为用户在 MA 里自建，不动。
+const ZOMBIE_SWEEP_INTERVAL_MS = 10 * 60_000;
+
+interface MaPlayerSummary {
+  player_id?: string;
+  provider?: string;
+  display_name?: string;
+  name?: string;
+}
+
+/** 扫描并删除「与 MusicFlow 组同名、但没有任何组映射到它」的 MA sync_group；返回删除数量。 */
+export async function sweepZombieMaGroups(client: MaApiClient): Promise<number> {
+  const groups = getGroupManager().list();
+  if (groups.length === 0) return 0;
+  let players: unknown;
+  try {
+    players = await client.command("players/all", {});
+  } catch (err) {
+    log.debug("扫描 MA 播放器失败，跳过僵尸组清理", { err: String(err) });
+    return 0;
+  }
+  if (!Array.isArray(players)) return 0;
+
+  // 「有人认领」的集合：包含已失效 mapping 的值也无妨 —— 失效组本身不存在，
+  // 而刚建的新组在 saveMapping 之前有极短窗口，这里宁可漏删也不误删。
+  const owned = new Set<string>();
+  for (const g of groups) {
+    const m = loadMapping(g.id);
+    if (m?.playerId) owned.add(m.playerId);
+  }
+  const knownNames = new Set(groups.map((g) => g.name));
+
+  let removed = 0;
+  for (const raw of players as MaPlayerSummary[]) {
+    if (!raw || raw.provider !== "sync_group") continue;
+    const pid = typeof raw.player_id === "string" ? raw.player_id : "";
+    if (!pid || owned.has(pid)) continue;
+    const name = String(raw.display_name ?? raw.name ?? "");
+    if (!knownNames.has(name)) continue;
+    log.warn("清理 MA 僵尸组（与 MusicFlow 组同名但无映射）", { playerId: pid, name });
+    try {
+      await client.command("players/remove_group_player", { player_id: pid });
+      removed += 1;
+    } catch (err) {
+      log.warn("清理 MA 僵尸组失败", { playerId: pid, err: String(err) });
+    }
+  }
+  return removed;
+}
+
 /** 确保该 MusicFlow 组在 MA 里存在并和成员/名称/组音量一致；返回 MA 组 player id。
  *
  * 每次播放/音量操作都会调用：已存在时只做差异命令（无变化时零命令）。
@@ -327,11 +387,26 @@ export function startMaGroupSync(): () => void {
 
   for (const group of gm.list()) syncOne(group.id);
 
+  // 僵尸组清理：启动 15s 后一次（等 MA 台账稳定），之后每 10 分钟一次。
+  // 覆盖「MA 从 settings.json.backup 恢复导致旧组复活」这条路径 —— 那条路径下
+  // MF 不会重建组，只有靠定期扫描才能发现多出来的同名组。
+  const sweepZombies = (): void => {
+    const client = getMaClient();
+    if (!client) return;
+    void sweepZombieMaGroups(client).catch(() => {});
+  };
+  const firstSweep = setTimeout(sweepZombies, 15_000);
+  firstSweep.unref?.();
+  const sweepTimer = setInterval(sweepZombies, ZOMBIE_SWEEP_INTERVAL_MS);
+  sweepTimer.unref?.();
+
   groupSyncStop = () => {
     gm.off("group_created", onCreated);
     gm.off("group_updated", onUpdated);
     gm.off("group_deleted", onDeleted);
     clearInterval(timer);
+    clearTimeout(firstSweep);
+    clearInterval(sweepTimer);
   };
   return groupSyncStop;
 }

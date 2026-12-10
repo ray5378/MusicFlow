@@ -11,6 +11,8 @@
 //   - 本文件的 normalizePlayContext 即 v1 适配器,两者都归一成同一份四元组,
 //     协议实现体无需感知调用方用的是哪一版。
 
+import type { QueueItem } from "./types.js";
+
 export const PLAYER_CONTRACT_VERSION = 2;
 
 /** 桥接 socket 规格(结构同 services/sendspin/bridgeAttach.ts 的 BridgeSocketSpec,
@@ -36,6 +38,20 @@ export interface PlayMediaOptions {
   resolvedRowId?: string;
   /** 倍速(0.75~2)。缺省 = 各协议读自己的注册表。 */
   speed?: number;
+  /**
+   * MA 预灌：紧随当前曲之后、要垫在 MA 队列里的后续曲目（**仅 MA 协议消费**，
+   * 其它协议忽略）。
+   *
+   * 目的：让 MA 的队列永不空 —— MA 的 queue 空了就会 `End of queue reached` 并
+   * 销毁 AirPlay 桥，新歌投进去只能走冷启动 `Bridge protocol started`；队列里只要
+   * 还有未播的歌，flow 就活着、桥就活着，MF 再投歌时是 `Bridge protocol resumed`。
+   * 240 实测（2026-12-10，同组内）：队列有垫底 → 切歌 RTP 静默 **291ms**；
+   * 队列空 → **11.2~11.9s**（40 倍）。见 docs/切歌静默-修复方案.md §4.6。
+   *
+   * 只传**当前曲之后**的项（不含当前曲）：MA 侧用 `REPLACE_NEXT` 把它们插到
+   * `cur_index + 1` 之后并清掉旧尾部，当前曲与正在播的桥都不受影响。
+   */
+  preloadItems?: QueueItem[];
 }
 
 /** 播放上下文 v2。除 `baseUrl` 外全部可选;`hints` 仅供**协议插件自己**读取,

@@ -30,6 +30,13 @@ vi.mock("../../src/services/ma/config.js", () => ({
 }));
 
 import { MaApiError } from "../../src/services/ma/client.js";
+// 预灌前预热用的预取缓存替身：默认「已命中」⇒ 零等待，行为与改前一致。
+vi.mock("../../src/services/source/prefetchCache.js", () => ({
+  prefetchHit: () => "http://127.0.0.1:46400/rest/membuf/pf",
+  prefetchInFlight: () => null,
+  prefetchSong: async () => {},
+}));
+
 import { createMaProtocolPlayer } from "../../src/services/ma/player.js";
 import { PlaybackState } from "../../src/services/player/types.js";
 
@@ -76,7 +83,12 @@ describe("createMaProtocolPlayer", () => {
     // `resolve_stream_url()` 原样返回 URI、跳过 MA 的 `/flow/` 通路；而 `/flow/`
     // 正是 output plan（解码 → DSP → 编码）生效的地方，跳过它 = 音色在 MA 侧永远是死的。
     expect(result.mediaUri).not.toContain("musicflow_passthrough");
-    const [name, args] = runtime.client!.command.mock.calls[0]!;
+    // 起播前会先查一次队列长度做超长收口（pruneMaQueueIfNeeded），
+    // 所以按命令名定位而不是直接取 calls[0]。
+    const playCall = runtime.client!.command.mock.calls.find(
+      (c) => c[0] === "player_queues/play_media",
+    )!;
+    const [name, args] = playCall;
     expect(name).toBe("player_queues/play_media");
     expect(args).toMatchObject({ queue_id: "up-study" });
     expect(String(args.media)).toContain("builtin://track/http://mf.local/rest/dlna/stream/tok");

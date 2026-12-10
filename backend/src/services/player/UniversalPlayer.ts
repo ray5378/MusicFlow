@@ -37,6 +37,11 @@ export class UniversalPlayer {
     return this.protocol.playMedia(item, baseUrl, startMs, bridge, opts);
   }
 
+  /** 协议可选的滚动预灌（MA 用）：转发给协议 player，未实现则什么都不做。 */
+  preload(items: QueueItem[], baseUrl: string): Promise<void> | void {
+    return this.protocol?.preload?.(items, baseUrl);
+  }
+
   async stop(): Promise<void> { await this.protocol?.stop(); }
   async pause(): Promise<void> { await this.protocol?.pause(); }
   async resume(): Promise<void> { await this.protocol?.resume(); }

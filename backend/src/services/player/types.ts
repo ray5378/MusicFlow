@@ -22,6 +22,14 @@ export interface PlayerState {
   displayPosition?: number;
   duration: number;          // 秒
   mediaUri?: string;         // 当前流 URL,用于检测曲目切换
+  /**
+   * 当前正在播的**歌 id**（从 MA 的出流 URL 里反解签名 token 得来，2026-12-10）。
+   *
+   * 为什么需要：MA 模式给设备的流地址是 `/rest/membuf/<token>`，token 里就编着 songId。
+   * 预灌后 MA 会自己切到队列里的下一首，MF 必须能判断「MA 现在播的到底是哪首」才能
+   * 只同步 currentIndex、不重新 cast（否则会打断已在播的歌并多跳一首）。
+   */
+  mediaSongId?: string;
   updatedAt: number;         // ms epoch,状态最后一次刷新
   /**
    * 该读数**不是**设备真实状态,而是「链路/子进程不可用」时的占位(2026-09-21)。
@@ -129,6 +137,15 @@ export interface ProtocolPlayer {
    *  子进程的 `playableCache` 是**进程内 Map**,主进程的裁决结果在那边看不见,不传
    *  就等于每首换歌被两个进程各探测一次(240 实测多付 3.5s,桥边界空窗 2.8~3.1s)。
    *  只在 `songId` 一致时有效;其它协议实现忽略该字段。 */
+  /**
+   * 协议可选的**滚动预灌**：把队列尾部的后续曲目补进设备侧（MA 用）。
+   *
+   * 与 playMedia 里的预灌同一套语义，区别是**不重新起播** —— 当前曲已经在播，
+   * 只把 `cur_index+1` 之后的待播尾部换成这批（MA 的 `REPLACE_NEXT`）。
+   * 未实现的协议直接忽略（可选方法）。
+   */
+  preload?(items: QueueItem[], baseUrl: string): Promise<void> | void;
+
   playMedia(
     item: QueueItem,
     /** v1:字符串 baseUrl(位置参数形态,现网调用方);v2:PlayContext(见 playContext.ts)。

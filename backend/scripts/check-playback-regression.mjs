@@ -32,6 +32,9 @@
 //   R8 曲末自适应轮询阈值(v4.15.11):近曲末提速判据必须是 max(45s, 15% 时长),
 //      不得退回固定 20s —— 泵受背压生产超前消费约 30s + 元数据时长虚高几秒,
 //      固定 20s 这一档永远进不去 ⇒ EOF 后干等满 5s 才 advance,空窗复发。
+//      [2026-12-10] 位置归零时必须回退 lastPos 兜底:MA 曲末把 elapsed_time 归零,
+//      `state.position > 0` 守卫会短路 ⇒ 1s 提速失效、退回 5s(240 实测多等 5.0s,
+//      且必然落在 MA `End of queue` 之后 ⇒ 桥重建 ⇒ RTP 断 11.8s)。
 //
 // 零依赖 node 脚本(与 check-audio-default-flac.mjs 同款),挂 ci.yml 守卫 job。
 import { readFileSync } from "node:fs";
@@ -166,8 +169,12 @@ check("R8a 近曲末阈值 = max(45, nearDur * 0.15)",
   qcLines.some((l) => l.includes("const nearEndMargin = Math.max(45, nearDur * 0.15);")),
   "退回固定 20s ⇒ 1s 轮询档进不去,EOF 后干等满 5s 周期 advance,空窗复发");
 check("R8b 曲末提速判据用 nearEndMargin(非固定字面量)",
-  qcLines.some((l) => l.includes("nearDur - state.position <= nearEndMargin")),
+  qcLines.some((l) => /nearDur - (?:state\.position|posForNear) <= nearEndMargin/.test(l)),
   "判据没引用 nearEndMargin ⇒ 阈值改了也不生效");
+check("R8c 曲末提速位置归零时用 lastPos 兜底(MA 曲末 elapsed 归零)",
+  qcLines.some((l) =>
+    l.includes("state.position > 0 ? state.position : (this.lastPos.get(deviceId) ?? 0)")),
+  "位置归零直接短路 ⇒ MA 曲末归零让 1s 提速失效,退回 5s 轮询(240 实测 11.8s 静默的 5s 来源)");
 
 // ---------------------------------------------------------------------------
 if (failures.length > 0) {
