@@ -221,8 +221,12 @@ describe("Phase 6a-4 失效清理：verify 连续失败 N 次（默认 3，可�
 
 describe("Phase 6a-4 失效清理：设备被删除 → 凭据随行消失", () => {
   it("deleteAirPlayDeviceRecord 删设备行后 getHapCredentials 为 null", async () => {
+    // L3-b-2a：台账实现搬到了 deviceRegistry/airplayRecords.ts，但「内存设备 map 的
+    // 增删能力」仍由 airplay/control.ts 在 import 期注入（依赖方向 native → 台账）。
+    // 所以必须先加载 control.ts，再取台账函数，否则 requireAccess 会抛「未接线」。
+    await import("../../src/services/airplay/control.js");
     const { deleteAirPlayDeviceRecord } = await import(
-      "../../src/services/airplay/control.js"
+      "../../src/services/deviceRegistry/airplayRecords.js"
     );
     const id = did("del-cred");
     saveHapCredentials(id, mkCreds("del-cred"));

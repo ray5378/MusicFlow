@@ -11,7 +11,8 @@
 import { getGroupManager, splitMemberId } from "./index.js";
 import { isDeviceAvailable, getEffectiveBaseUrl } from "../dlna/control.js";
 import { BRIDGE_SECONDARY_FAILURE_GUARD_MS } from "../airplay/rates.js";
-import { getAirPlayStatus, isAirPlayDeviceDisabled, isAirplayBridgeEnabled, isBridgeOwned, hasActiveSession, bridgePrepareDevice, bridgeStopDevice, selectAirPlayBridgeProtocol, bridgePcmFormatForDevice } from "../airplay/control.js";
+import { getAirPlayStatus, isAirplayBridgeEnabled, isBridgeOwned, hasActiveSession, bridgePrepareDevice, bridgeStopDevice, selectAirPlayBridgeProtocol, bridgePcmFormatForDevice } from "../airplay/control.js";
+import { isAirPlayDeviceDisabled } from "../deviceRegistry/airplayRecords.js";
 import { bridgeSocketPath } from "../airplay/bridgeChannel.js";
 import { shouldEvictDeadBridgeMember } from "../airplay/bridgeSource.js";
 import { dataPlaneRehandshakeConfigFromEnv, nextDataPlaneRehandshake, type DataPlaneRehandshakeState } from "../airplay/dataPlaneLiveness.js";

@@ -1143,15 +1143,6 @@ setAirPlayRuntimeCleanup((deviceId) => {
   lastCast.delete(deviceId);
 });
 
-export {
-  wireAirPlayPersistence,
-  loadPersistedAirPlayDevices,
-  setAirPlayAlias,
-  setAirPlayDisabled,
-  deleteAirPlayDeviceRecord,
-  isAirPlayDeviceDisabled,
-} from "../deviceRegistry/airplayRecords.js";
-
 // ==================== AP2 配对链路(controller id / PIN 配对 / 可选判据)====================
 //
 // 用户规则(2026-10-27 拍板,不得更改):

@@ -132,6 +132,11 @@ vi.mock("../../src/services/airplay/protocolPlayer.js", () => ({
   createAirPlayProtocolPlayer: (id: string) => h.protoPlayer("airplay", id),
 }));
 
+// L3-b-2a：禁用判定住在 deviceRegistry（中立台账层），不再属 airplay 协议子树。
+vi.mock("../../src/services/deviceRegistry/airplayRecords.js", () => ({
+  isAirPlayDeviceDisabled: (id: string) => h.apDisabled.has(id),
+}));
+
 vi.mock("../../src/services/airplay/control.js", () => ({
   // protocolPlayer 建 BridgeSocketSpec 时会取 PCM 载体;本用例不关心位深,统一 s16le。
   bridgePcmFormatForDevice: () => "s16le" as const,
@@ -139,7 +144,6 @@ vi.mock("../../src/services/airplay/control.js", () => ({
     h.apStatus[id] ?? {
       available: false, name: id, playbackState: "IDLE", position: 0, duration: 0, volume: 0, muted: false,
     },
-  isAirPlayDeviceDisabled: (id: string) => h.apDisabled.has(id),
   isAirplayBridgeEnabled: () => h.state.bridgeEnabled,
   isBridgeOwned: (id: string) => h.bridgeOwned.has(id),
   hasActiveSession: () => false,

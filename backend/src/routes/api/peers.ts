@@ -73,7 +73,7 @@ import {
 } from "./shared.js";
 import { PERM, permMiddleware } from "./shared.js";
 import { setDeviceDisabled, deleteDeviceRecord } from "../../services/deviceRegistry/dlnaRecords.js";
-import { setAirPlayDisabled, deleteAirPlayDeviceRecord } from "../../services/airplay/control.js";
+import { setAirPlayDisabled, deleteAirPlayDeviceRecord } from "../../services/deviceRegistry/airplayRecords.js";
 import { getRendererCapabilities } from "../../services/pluginAccess.js";
 import { attachRendererHealth } from "../../services/player/rendererHealth.js";
 import { resolveRendererDetailed } from "../../services/player/bindings.js";

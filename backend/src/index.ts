@@ -505,7 +505,8 @@ getEventManager().on("device_list_changed", () => {
 // like DLNA devices, so queue/transport/restore all flow through the unified
 // controller; the DLNA chain is untouched (we only read DLNA's exported
 // createCastSession for stream URLs).
-import { wireAirPlayPersistence, loadPersistedAirPlayDevices, isAirPlayDeviceDisabled, listAirPlayDevices } from "./services/airplay/control.js";
+import { listAirPlayDevices } from "./services/airplay/control.js";
+import { wireAirPlayPersistence, loadPersistedAirPlayDevices, isAirPlayDeviceDisabled } from "./services/deviceRegistry/airplayRecords.js";
 import { isMaBackend, loadMaConfig } from "./services/ma/config.js";
 import { refreshMaConfig } from "./services/ma/configStore.js";
 import { isMaDeviceSyncEnabled } from "./services/ma/runtime.js";

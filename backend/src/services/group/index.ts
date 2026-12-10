@@ -14,7 +14,8 @@ import { eq } from "drizzle-orm";
 import { db } from "../../db/index.js";
 import { playerGroups } from "../../db/schema.js";
 import { getCachedDevices } from "../dlna/control.js";
-import { getAirPlayStatus, hasAirPlayDevice, isAirPlayDeviceDisabled } from "../airplay/control.js";
+import { getAirPlayStatus, hasAirPlayDevice } from "../airplay/control.js";
+import { isAirPlayDeviceDisabled } from "../deviceRegistry/airplayRecords.js";
 // 命名空间导入专供 AP2 准入判据的「替身兼容」读取(见 airplaySelectable 注释):
 // 命名绑定在 vi.mock 工厂缺该导出时会**抛错**,命名空间属性读取才是 undefined。
 import * as airplayControlNs from "../airplay/control.js";

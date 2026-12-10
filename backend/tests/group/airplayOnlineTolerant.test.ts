@@ -39,9 +39,13 @@ vi.mock("../../src/services/group/index.js", async (importOriginal) => {
   };
 });
 
+// L3-b-2a：禁用判定住在 deviceRegistry（中立台账层）。
+vi.mock("../../src/services/deviceRegistry/airplayRecords.js", () => ({
+  isAirPlayDeviceDisabled: (id: string) => h.disabled.has(id),
+}));
+
 vi.mock("../../src/services/airplay/control.js", () => ({
   getAirPlayStatus: (id: string) => ({ available: h.avail.get(id) ?? false }),
-  isAirPlayDeviceDisabled: (id: string) => h.disabled.has(id),
   isBridgeOwned: (id: string) => h.bridgeOwned.has(id),
   hasActiveSession: (id: string) => h.activeSession.has(id),
   isAirplayBridgeEnabled: () => true,

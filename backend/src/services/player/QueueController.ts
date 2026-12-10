@@ -3085,7 +3085,8 @@ export class QueueController extends EventEmitter {
     const baseUrl = getEffectiveBaseUrl();
     // 动态导入:QC ← airplay/control ← dlna/control 的静态边在某些加载序下成环(TDZ),
     // 沿用 alignGroupMembers 同构。
-    const { getAirPlayStatus, isAirPlayDeviceDisabled } = await import("../airplay/control.js");
+    const { getAirPlayStatus } = await import("../airplay/control.js");
+    const { isAirPlayDeviceDisabled } = await import("../deviceRegistry/airplayRecords.js");
     const online = newMemberIds
       .filter(d => !isAirPlayDeviceDisabled(d) && getAirPlayStatus(d).available);
     if (online.length === 0) return;

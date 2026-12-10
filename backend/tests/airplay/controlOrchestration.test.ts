@@ -204,7 +204,13 @@ vi.mock("../../src/services/audio/analysisStore.js", () => ({
   reportPlaybackLoudness: (...a: any[]) => S.reportPlaybackLoudness(...a),
 }));
 
-const C = await import("../../src/services/airplay/control.js");
+// L3-b-2a：六个台账函数已搬到 services/deviceRegistry/airplayRecords.ts，control.ts 只保留
+// 「注入设备访问能力」的副作用。这里把两个模块合到一个句柄：control 先展开（拿到 native
+// 传输符号），records 后展开（补齐台账符号）。既有用例的 C.xxx 写法不用改。
+const C = {
+  ...(await import("../../src/services/airplay/control.js")),
+  ...(await import("../../src/services/deviceRegistry/airplayRecords.js")),
+};
 const decoder = await import("../../src/services/airplay/decoder.js");
 const sup = S.supervisor;
 

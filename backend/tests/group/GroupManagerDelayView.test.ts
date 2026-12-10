@@ -25,9 +25,13 @@ vi.mock("../../src/services/dlna/control.js", () => ({
   getCachedDevices: () => h.devices,
 }));
 
+// L3-b-2a：禁用判定住在 deviceRegistry（中立台账层）。
+vi.mock("../../src/services/deviceRegistry/airplayRecords.js", () => ({
+  isAirPlayDeviceDisabled: (id: string) => h.disabled.has(id),
+}));
+
 vi.mock("../../src/services/airplay/control.js", () => ({
   hasAirPlayDevice: (id: string) => id in h.airplay,
-  isAirPlayDeviceDisabled: (id: string) => h.disabled.has(id),
   getAirPlayStatus: (id: string) =>
     h.airplay[id] ?? {
       available: false, name: id, playbackState: "IDLE", position: 0, duration: 0, volume: 0, muted: false,
