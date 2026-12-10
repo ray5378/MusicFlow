@@ -22,9 +22,16 @@
 - 组「怎么响」全在 MA（syncgroup）：`ma/groups.ts` 负责组镜像（成员增删走 `players/cmd/set_members`，以 MF 为准）、组播放、在线判定（MA 设备快照）、组状态（MA 组队列）。MF 只剩组定义、队列权威、编排。
 - 删除零消费者导出：`getOnlineSendspinIds`、`getOnlineAirplayIds(+Tolerant)`、`AIRPLAY_STALE_TOLERANT_MS`、`getGroupLeader`、`isGroupBridgeSessionAttached`；`hasOnlineMember` 收敛为 MA-Only；`group/watchdog.ts` 整文件删除（MA 分支只写无人读的 `lastPosition`，native 的「悬挂 → resumeActive」在 MA 下等于违约）。
 
+### Fix 投给 MA 的曲目元数据改由 MF 直传（MA 不再探测）
+
+- 根因：MF 投给 MA 的队列项此前只是裸 URL 包成 `builtin://track/<url>` 字符串，MA 入队后自行 ffprobe 探测 `name` / `duration`。探测赶在 memBuf 出整曲之前就会记错：240 实测同一队列 34 项里，未命中内存的项名字全是 `[unknown] - eyJ…`，其中一首时长被记成 30s（真值 194s）⇒ 只播 30 秒就被 MA 切走。
+- 改为**完整 MediaItem 对象**直传（`maTrackPayload`）：`name` / `duration` / `artists` / `album` 全部取 MF 库内真值，`provider_mappings` 指向 MA 的 builtin。覆盖 `playMedia` 单曲、`preloadItems` 预灌、`preload()` 滚动补灌三条投递路径。MA 内部还原出的 uri 仍是 `builtin://track/<url>`（容器内 `Track.from_dict` 实证），出流 / seek / 队列链路零差异。
+- 两个必须记住的形态约束：① `artist` / `album` **不能用 ItemMapping 精简形态** —— ItemMapping 的 `media_type` 恒为 UNKNOWN，而 `option="play"` 分支会拿 `track.album.media_type` 去 `get_controller()`，结果整条命令被拒（`No media controller available for media type: unknown`），必须给完整 Artist / Album 对象；② 载荷必须带 `provider_mappings`，否则 MA 视作不可达 provider。
+- 既然不再依赖「整曲落地让探测变对」，`ensurePrefetchedForMa` 默认值改为 **0（只登记后台预取、不等待）**；`>0` 恢复旧等待行为，`-1` 是 kill switch。`play` 20.5s → **1.45s**，`next` 16.2s → **1.6s**（240 真机）。
+
 ### 闸门
 
-- `tsc --noEmit` 0 error；`run-all-guards.mjs` 34 个全 PASS；全量 vitest 483 文件 / 6396 用例 / 0 失败；前端 `npm run build` 通过。
+- `tsc --noEmit` 0 error；`run-all-guards.mjs` 34 个全 PASS；全量 vitest 483 文件 / 6399 用例 / 0 失败；前端 `npm run build` 通过。
 
 ## [5.0.4] - 2026-12-10
 
