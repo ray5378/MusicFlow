@@ -2,7 +2,7 @@ import { defineConfig } from "vitest/config";
 
 export default defineConfig({
   test: {
-    include: ["tests/**/*.test.ts", "src/services/sendspin/**/*.test.ts"],
+    include: ["tests/**/*.test.ts"],
     environment: "node",
     globals: false,
     // 【2026-10-18 CI 稳定】全量门禁跑在 CI 上会与同 run 的镜像构建争抢算力,
@@ -32,9 +32,6 @@ export default defineConfig({
       "src/plugins/sandbox.ts",
       "src/routes/rest/index.ts",
       "src/batch/child.ts",
-      "src/services/airplay/childMain.ts",
-      "src/services/airplay/child.ts",
-      "src/services/sendspin/child.ts",
       "src/plugins/sandboxWorker.ts",
       "src/plugins/hotReload.ts",
       "src/services/rendererHost/childBootstrap.ts",
