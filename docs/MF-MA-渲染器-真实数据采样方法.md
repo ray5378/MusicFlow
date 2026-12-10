@@ -63,7 +63,7 @@ ip -4 addr show | grep 'inet '                  # 音频出口网卡
 ```sh
 avahi-browse -rt _sendspin._tcp | grep -E '^=|address'   # sendspin 设备
 avahi-browse -rt _raop._tcp    | grep -E '^=|address'   # airplay 设备
-ip neigh | grep -E '10\.246|10\.30'                     # 确认 REACHABLE
+ip neigh | grep -E '<sendspin-ip>|<airplay-ip>'                     # 确认 REACHABLE
 ```
 
 ESP32 的 IP 会变，每轮都要重探。
@@ -123,9 +123,14 @@ done
 ### 4.3 状态快照
 
 ```sh
-curl -s -X POST $B/auth/login -d '{"username":U,"password":P}'
-curl -s -H "Authorization: Bearer $T" $B/groups       # 组成员、available、volume
-curl -s -H "Authorization: Bearer $T" $B/peers        # 各端 state/pos/dur
+# 凭据只走环境变量，不落文件
+B=http://$MF_HOST:$MF_PORT/rest/api/v1
+T=$(curl -s -X POST $B/auth/login -H 'Content-Type: application/json' \
+     -d "{\"username\":\"$MF_USER\",\"password\":\"$MF_PASSWORD\"}" \
+     | python3 -c 'import sys,json;print(json.load(sys.stdin)["token"])')
+
+curl -s -H "Authorization: Bearer $T" $B/groups   # 组成员、available、volume
+curl -s -H "Authorization: Bearer $T" $B/peers    # 各端 state/pos/dur
 docker logs mass --since 10m | grep -aE 'PLAYING|paused|stalled|Slow send'
 ```
 
@@ -196,7 +201,7 @@ ggmm   0:127pk/106KB 1:126pk/115KB ...
 
 ## 7. 本轮实测结论（2026-12-10，三设备「全屋」组）
 
-设备：hivi=192.168.10.30(AirPlay)、ggmm=192.168.10.101(AirPlay)、esp32=192.168.10.246(Sendspin/TCP)。
+设备：hivi=<airplay-ip>(AirPlay)、ggmm=<airplay-ip2>(AirPlay)、esp32=<sendspin-ip>(Sendspin/TCP)。
 
 | 验证点 | 数据 | 结论 |
 |---|---|---|
@@ -250,9 +255,10 @@ for h in <ip1> <ip2> <ip3>; do
 done
 
 # 3) 驱动动作（记 http_code + time_total + epoch 戳）
-B=http://127.0.0.1:46400/rest/api/v1
+B=http://$MF_HOST:$MF_PORT/rest/api/v1
 T=$(curl -s -X POST $B/auth/login -H 'Content-Type: application/json' \
-     -d '{"username":U,"password":P}' | python3 -c 'import sys,json;print(json.load(sys.stdin)["token"])')
+     -d "{\"username\":\"$MF_USER\",\"password\":\"$MF_PASSWORD\"}" \
+     | python3 -c 'import sys,json;print(json.load(sys.stdin)["token"])')
 curl -s -o /dev/null -w '%{http_code} %{time_total}\n' -X POST -H "Authorization: Bearer $T" $B/peers/group:<gid>/next
 date +%s >> /tmp/cap/marks.txt
 
@@ -270,3 +276,38 @@ docker logs mass      --since 15m | grep -aE 'Slow send|Late binary|stall'
 2. 采样窗口与动作时间点必须写出来（epoch 或 CST+UTC 双标）；
 3. 工具自身的缺陷要说明（例：`-q` 漏 TCP），否则会把工具问题当成设备问题；
 4. 区分「服务端认为」和「设备实际」：前者来自 API，后者来自 pcap，打架时以 pcap 为准。
+
+---
+
+## 9. 文件位置与凭据规范
+
+| 内容 | 仓库内位置 |
+|---|---|
+| 方法文档（本文） | `docs/MF-MA-渲染器-真实数据采样方法.md` |
+| 抓流脚本 | `docs/sampling/capture.sh` |
+| 逐秒统计 | `docs/sampling/analyze.py` |
+
+约定：
+
+1. **采样脚本不内置任何内网地址**：设备 IP 必须由调用方传入
+   （`./capture.sh 40 <ip1> <ip2>`），服务端 IP 传给 `analyze.py` 第二个位置参数。
+2. **凭据只走环境变量**，脚本不读也不写密钥文件，更不允许出现在提交/日志/文档里：
+
+   ```sh
+   export MF_HOST=<mf-host>   MF_PORT=46400   MF_USER=...   MF_PASSWORD=...
+   ```
+
+3. 本文命令模板里的 `<mf-host>` / `<airplay-ip>` / `<airplay-ip2>` / `<sendspin-ip>`
+   都是**占位符**。实测时用本轮 `avahi-browse` + `ip neigh` 的结果替换：
+   ESP32 的 IP 会变，每轮都要重探，不要复用上一轮的地址。
+4. 产出的 pcap 与统计结果属于**临时数据**，放 `/tmp/cap/`，验证完即清；
+   文档只沉淀「口径与判据」，不放原始抓包。
+
+### 交付清单
+
+一次完整的真机验证，最终应留下：
+
+- [ ] 三条时间轴对齐记录（pcap epoch / 日志 / 负载采样）
+- [ ] 每设备的逐秒包数-字节表（本文 §7 的形态）
+- [ ] 每个受控动作的 `http_code` 与 `time_total`
+- [ ] 结论表：每行一个「判据 + 数字 + 结论」
