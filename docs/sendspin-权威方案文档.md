@@ -1,16 +1,18 @@
 # Sendspin 权威方案文档
 
+> ⚠️ **native 已退役（2026-12-10 v5.1.0，v5.1.1 清尾）**：本文描述的 MusicFlow 侧 native 播放实现（`backend/src/services/{airplay,dlna,sendspin}` 三棵子树：RAOP 子进程 / Sendspin 组泵与 pacing / DLNA SOAP 传输 / AirPlay↔Sendspin 桥接环）已于 v5.1.0 整树删除，渲染与组同步现全部由 Music Assistant 承担。**本文仅保留协议语义与历史设计价值，不得据本文排查现行故障**；现行链路口径见 `docs/renderer-plugin-migration-plan.md`、`docs/native删除-阶段二A-引用边与替代方案-20261210.md` 与 `backend/src/services/ma/**`。
+
 ## 文档关系（先读这一块）
 
-> **本文件的角色**：**权威现状**。Sendspin 协议与组泵（`SendspinGroup`）的**唯一事实来源** —— 连接/编码协商、预填充水位、pacing、音量通道、`pcm:100` 编码分组与晚加入回填全在这里。
+> **本文件的角色**：**历史协议参考（native 已退役，见顶部横幅）**。Sendspin 协议与组泵（`SendspinGroup`）的**设计依据** —— 连接/编码协商、预填充水位、pacing、音量通道、`pcm:100` 编码分组与晚加入回填全在这里。
 
 **5 份相关文档（都在 `docs/`，链接可直接点开）**
 
 | 文档 | 角色 | 一句话用途 |
 |---|---|---|
-| [airplay-权威方案文档.md](./airplay-权威方案文档.md) | 权威现状 | AirPlay/RAOP 协议正确做法、airplay 子进程、桥接环（帧格式/锚点/stats）与 AirPlay 侧守卫 |
-| [sendspin-权威方案文档.md](./sendspin-权威方案文档.md) | 权威现状 | Sendspin 协议链路、FLAC 链路、ESPHome 设备端配置、多房间组与组泵 |
-| [group-权威方案文档.md](./group-权威方案文档.md) | 权威现状 | 群组数据模型与生命周期、选歌硬约束、出流双路、组成员、延迟补偿 |
+| [airplay-权威方案文档.md](./airplay-权威方案文档.md) | 历史参考 | AirPlay/RAOP 协议正确做法、airplay 子进程、桥接环（帧格式/锚点/stats）与 AirPlay 侧守卫 |
+| [sendspin-权威方案文档.md](./sendspin-权威方案文档.md) | 历史参考 | Sendspin 协议链路、FLAC 链路、ESPHome 设备端配置、多房间组与组泵 |
+| [group-权威方案文档.md](./group-权威方案文档.md) | 历史参考 | 群组数据模型与生命周期、选歌硬约束、出流双路、组成员、延迟补偿 |
 | [AirPlay1-2与Sendspin桥接-最终实施方案.md](./AirPlay1-2与Sendspin桥接-最终实施方案.md) | **历史方案（Phase 计划）** | 桥接的开发执行版：Phase 0~8 分阶段实施、接口、守卫矩阵、逐轮审计修正索引 |
 | [AirPlay1-2与Sendspin桥接落地方案.md](./AirPlay1-2与Sendspin桥接落地方案.md) | **历史方案** | 桥接的调研与落地方案：MA 精要、MusicFlow 现状盘点、Phase 拆解、230 模拟验收 |
 
@@ -1442,7 +1444,7 @@ python3 -m venv /tmp/sendspin-venv
 
 **FAQ**：连上但 `chunks=0` → 看 `fmt=` 的 codec 是否在客户端声明的 `supported_formats` 里；`pairing_required` 被拒 → 未配对会话要开客户端 `unpaired_access`，或走正式配对流程；连不上 38927 → 确认插件 `sendspin-renderer` 已启用、端口（默认 38927）与防火墙，`curl` 拿到 `101` 即 WS 通路正常。
 
-> **忠实协议客户端**：`backend/scripts/sendspin-client-sim.mjs <server_id> <psk_hex>`（Noise KKpsk2 responder，直连 `:38927/sendspin`），用于「真实 WebSocket 全连路」验证而非仅进程内单测。
+> **已失效**：该模拟器随 native Sendspin 服务端在 v5.1.1 删除（`backend/scripts/sendspin-client-sim.mjs` 已不存在）。现行 Sendspin 由 MA 提供，联调请直接对 MA 的 Sendspin provider 与真实设备验证。
 
 ### 7.7.1 真实播放器三实现（230 测试床，2026-10-21 实测）
 
