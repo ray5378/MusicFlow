@@ -31,11 +31,15 @@ vi.mock("../../src/services/ws/auth.js", () => ({
   authenticateWsToken: (token: string) => (token === "good" ? h.user : null),
 }));
 
-vi.mock("../../src/services/dlna/control.js", () => ({
+  // [A3 2026-12-10] 原 services/dlna/control.js 的 mock 已按新归属拆分；以下导出随 native DLNA 子树删除，mock 一并移除：getCurrentMedia
+vi.mock("../../src/services/deviceRegistry/index.js", () => ({
   getCachedDevices: () => h.devices,
-  getDeviceStatus: async () => { if (h.statusThrows) throw new Error("device unreachable"); return h.status; },
-  getCurrentMedia: () => h.media,
+}));
+vi.mock("../../src/services/baseUrl.js", () => ({
   getEffectiveBaseUrl: () => "http://127.0.0.1:1",
+}));
+vi.mock("../../src/services/ma/dlnaDeviceView.js", () => ({
+  getDlnaDeviceStatus: async () => { if (h.statusThrows) throw new Error("device unreachable"); return h.status; },
 }));
 
 vi.mock("../../src/services/access.js", () => ({

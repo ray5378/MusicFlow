@@ -24,7 +24,10 @@ import { readCoverFile } from "../../services/coverCache.js";
 import { loadAndRenderCover, getCoverPressure, buildCoverPressureHeaders } from "../../services/coverImage.js";
 import { dailyRecommendTag } from "../../services/pluginAccess.js";
 import { refreshPlaylistCounts } from "../../services/plugin/shared.js";
-import { resolveCastToken, resolveCastSession, resolveRawStreamToken, loopbackBase, loopbackRawStreamUrl, getLastReportedPlaybackSec } from "../../services/dlna/control.js";
+// A3：cast 会话表在 services/castSession.ts，回环取流在 services/source/loopbackStream.ts
+// （两者都是协议无关的基础设施，随 native DLNA 子系统搬出）。
+import { resolveCastToken, resolveCastSession } from "../../services/castSession.js";
+import { resolveRawStreamToken, loopbackBase, loopbackRawStreamUrl } from "../../services/source/loopbackStream.js";
 import { isBlockedCoverProxyUrl } from "../../utils/ssrf.js";
 import { findFallbackStream, resolveRemoteStreamUrl, markUnplayable } from "../../services/source/online/streamFallback.js";
 import { resolvePreferredSong } from "../../services/source/preferredSource.js";
@@ -49,7 +52,7 @@ import type { FlowItem, FlowItemResolved } from "../../services/audio/flow.js";
 import type { PipelineChannel } from "../../services/audio/pipelineSwitches.js";
 import { createLogger } from "../../utils/logger.js";
 import { sendToUser } from "../../services/ws/index.js";
-import { notePeerActivity, getCastPlaybackSpeed } from "../../services/dlna/control.js";
+import { getPlaybackSpeed } from "../../services/player/playbackSpeed.js";
 
 const log = createLogger("REST-STREAM");
 
@@ -57,37 +60,12 @@ const log = createLogger("REST-STREAM");
 // 保证预取登记的 URL 与这里出流用的**同源**(端口/协议不会两套)。
 bindLoopbackBase(loopbackBase);
 
-/**
- * 出流「活着」登记：设备正在拉我们的 DLNA 流 ⇒ 它明确活着。
- *
- * DLNA 的可用性此前只看 SSDP —— 某轮没回 M-SEARCH（固件播放中变忙）或 description
- * 拉取超时，设备就被判离线，三端 `.filter(p => p.available)` 随即把它从列表里剪掉，
- * 于是「歌还在放，播放器却不见了」。出流是**比 SSDP 更硬**的存活证据（字节真的在走），
- * 这里把它登记给发现侧做豁免。节流 5s：块大小几十 KB，不节流就是高频 Map 写。
- */
-let lastActivityNoteAt = 0;
-function noteStreamActivity(peerId?: string): void {
-  if (!peerId) return;
-  const now = Date.now();
-  if (now - lastActivityNoteAt < 5000) return;
-  lastActivityNoteAt = now;
-  notePeerActivity(peerId, now);
-}
-
-/** 把响应体包一层：每写一块登记一次出流活动（透传 status/headers 与背压）。
- *  只对成功响应计数（2xx/3xx）—— 4xx/5xx 的短正文不是「在放歌」。 */
-function noteActivityStream(resp: any, peerId?: string): any {
-  if (!peerId || !resp || !resp.body || resp.status >= 400) return resp;
-  const body = resp.body.pipeThrough(
-    new TransformStream({
-      transform(chunk: any, controller: any) {
-        noteStreamActivity(peerId);
-        controller.enqueue(chunk);
-      },
-    }),
-  );
-  return new Response(body, { status: resp.status, statusText: resp.statusText, headers: resp.headers });
-}
+// [A3 2026-12-10] 出流「活着」登记（notePeerActivity / peerActiveWithin）随 native
+// DLNA 发现一起删除：设备在线态由 MA 的 player 表给出（ma/dlnaDeviceView.ts 的台账
+// + `players/all` 同步），不再需要「出流字节豁免 SSDP 离线判定」这层补丁 ——
+// 本进程已经不做 SSDP，也没有「漏报即被剪掉」的判定链。
+// 因此原先的 noteActivityStream 包装一并删除（唯一调用点在 /rest/dlna/stream 的
+// cast 分支，直接返回 serveCastStream 的结果）。
 
 // ==================== ffmpeg 出流看门狗(B 项:兜底回收僵死进程) ====================
 //
@@ -465,14 +443,6 @@ function paginate<T>(list: T[], offset: number, size: number): T[] {
 // ==================== System ====================
 
 restRoutes.get("/ping", (c) => c.json(ok()));
-
-// Sendspin 解码链路 debug 日志(batch46):排障「播放不稳」的取证出口。
-// 开关在插件页「解码调试日志」;事件保留 1 天(文件 + 内存环形缓冲)。
-restRoutes.get("/sendspin-debug-log", permMiddleware(PERM.SETTINGS_MANAGE), async (c) => {
-  const { getSendspinDebugSnapshot } = await import("../../services/sendspin/debugLog.js");
-  const limit = Number(c.req.query("limit")) || 1000;
-  return c.json(ok(getSendspinDebugSnapshot(Math.min(Math.max(limit, 1), 2000))));
-});
 restRoutes.get("/ping.view", (c) => c.json(ok()));
 restRoutes.get("/getLicense", (c) => c.json(ok({ license: { valid: true } })));
 restRoutes.get("/getOpenSubsonicExtensions", (c) => c.json(ok({
@@ -2110,8 +2080,8 @@ async function serveFlowQueue(
   let flowDbgTick = 0;
   const advanceByAudibleClock = () => {
     try {
-      const reported = getLastReportedPlaybackSec(opts.deviceId);
-      if (reported) audibleClock.sample(reported.sec, reported.at);
+      // [A3] 设备侧报位（getLastReportedPlaybackSec）随 native 轮询删除：MA-Only 下
+      // 没有本进程的设备轮询写入者 ⇒ 恒空。可听时钟只用编码器已出流位置与 flow 起点。
       // 设备不报进度/尚未采到 ⇒ 回退「编码器已出流位置」（与旧行为一致）。
       const sec = audibleClock.sec() ?? session.streamSec();
       const starts = session.itemStartSec();
@@ -2122,7 +2092,7 @@ async function serveFlowQueue(
       qm.flowAdvance(opts.deviceId, startIndex + Math.min(idx, items.length - 1));
       if (flowDbgTick++ % 25 === 0) {
         // 1s 一条:实测时可直接看到「设备流秒 / 各曲边界 / 队列下标」三者关系。
-        log.debug(`[flow][advance] dev=${opts.deviceId} sec=${sec.toFixed(2)} starts=${JSON.stringify(starts.map((v) => (typeof v === "number" ? +v.toFixed(2) : v)))} -> idx=${idx} reported=${reported ? reported.sec.toFixed(2) : "none"}`);
+        log.debug(`[flow][advance] dev=${opts.deviceId} sec=${sec.toFixed(2)} starts=${JSON.stringify(starts.map((v) => (typeof v === "number" ? +v.toFixed(2) : v)))} -> idx=${idx} reported=none`);
       }
     } catch { /* 队列已被改 / 会话已收敛，忽略 */ }
   };
@@ -2763,7 +2733,7 @@ async function serveCastStream(
   // 从内容 90s 起播（表现为「拖过头/直接结束」）。
   // 倍速(2026-11-14):取本次 cast 实际下发的倍速(组内成员由组倍速覆盖),
   // 与 castToDevice 的记账同源,避免「进度按 A 倍速换算、音频按 B 倍速生成」。
-  const playbackSpeed = getCastPlaybackSpeed(ctx.deviceId);
+  const playbackSpeed = getPlaybackSpeed(ctx.deviceId);
   const timeOffsetContent = parseTimeOffset(c);
   const timeOffset = contentToStreamSec(timeOffsetContent, playbackSpeed);
   const requestedFormat = getParam(c, "format");
@@ -2912,7 +2882,7 @@ restRoutes.get("/dlna/stream/:token", async (c) => {
     // PERF-B(2026-09-23):回环 raw 流不再纯透传 —— 改走「有界回源 + 256KB 稀疏块缓存」
     // 代理,让 ffmpeg 对无 SEEKTABLE 的网盘 FLAC 做输入定位(-ss)时的多次回溯 Range
     // 命中本地缓存。`docs/PLAYBACK_SEEK_OPTIMIZATION.md` §6;开关 RAW_STREAM_CACHE=0 回旧行为。
-    const { proxyRawRange } = await import("../../services/dlna/rawStreamCache.js");
+    const { proxyRawRange } = await import("../../services/source/rawStreamCache.js");
     return proxyRawRange({
       url: rawEntry.url,
       headers: rawEntry.headers || {},
@@ -2930,21 +2900,7 @@ restRoutes.get("/dlna/stream/:token", async (c) => {
   }
   if (!castSession) return c.text("Invalid or expired cast token", 403);
   // 出流在走 = 这台设备活着 → 登记给发现侧，避免它因 SSDP 漏报被从三端列表剪掉。
-  return noteActivityStream(
-    await serveCastStream(c, { kind: "dlna", songId: castSession.songId, deviceId: castSession.deviceId }),
-    `dlna:${castSession.deviceId}`,
-  );
-});
-
-// ==================== AirPlay stream(独立 token 命名空间) ====================
-// AirPlay 的 ffmpeg 在本机拉这条流(经 resolvePipelineInput 回环包装),不再复用
-// `/rest/dlna/stream/:token`。token 由 services/airplay/session.ts 发放(SQLite 登记,
-// 跨 fork 子进程可见)。支持 timeOffset:seek 时用它重拉一条从新起点开始的流。
-restRoutes.get("/airplay/stream/:token", async (c) => {
-  const { resolveAirPlaySession } = await import("../../services/airplay/session.js");
-  const s = resolveAirPlaySession(c.req.param("token"));
-  if (!s) return c.text("Invalid or expired airplay token", 403);
-  return serveCastStream(c, { kind: "airplay", songId: s.songId, deviceId: s.deviceId });
+  return serveCastStream(c, { kind: "dlna", songId: castSession.songId, deviceId: castSession.deviceId });
 });
 
 restRoutes.get("/download", permMiddleware(PERM.LIBRARY_STREAM), async (c) => {
@@ -3011,7 +2967,7 @@ async function serveMemStreamResponse(
   c: any,
   entry: { buf: Buffer; mime?: string },
 ): Promise<Response> {
-  const { parseRangeHeader } = await import("../../services/dlna/rawStreamCache.js");
+  const { parseRangeHeader } = await import("../../services/source/rawStreamCache.js");
   const total = entry.buf.length;
   const base: Record<string, string> = {
     "Accept-Ranges": "bytes",
@@ -3112,7 +3068,7 @@ async function ensureSongMemStream(songId: string): Promise<{ buf: Buffer; mime?
 restRoutes.get("/smbstream/:token", async (c) => {
   const { resolveSmbStream } = await import("../../services/source/smbStream.js");
   const { smbStat, smbOpenStream } = await import("../../services/source/smbClient.js");
-  const { parseRangeHeader } = await import("../../services/dlna/rawStreamCache.js");
+  const { parseRangeHeader } = await import("../../services/source/rawStreamCache.js");
   const entry = resolveSmbStream(c.req.param("token"));
   if (!entry) return c.text("Invalid or expired SMB token", 403);
 

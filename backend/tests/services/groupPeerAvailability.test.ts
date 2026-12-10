@@ -16,48 +16,67 @@ import { describe, it, expect, beforeAll, beforeEach, vi } from "vitest";
 import { sqlite } from "../../src/db/index.js";
 
 // DLNA 设备源:只认裸 deviceId(与真实实现一致 —— sendspin 成员不会出现在这里)。
-vi.mock("../../src/services/dlna/control.js", () => ({
+vi.mock("../../src/services/deviceRegistry/index.js", () => ({
   getCachedDevices: () => [],
 }));
 
 // airplay 设备源(2026-10-24 起 DLNA 禁止入组,a1 在线 / a2 离线)。
-const AP = {
+const AP = vi.hoisted(() => ({
   a1: { name: "HiVi 客厅", available: true },
   a2: { name: "HiVi 卧室", available: false },
-};
-vi.mock("../../src/services/airplay/control.js", () => ({
-  hasAirPlayDevice: (id: string) => id in AP,
-  isAirPlayDeviceDisabled: () => false,
+} as Record<string, { name: string; available: boolean }>));
+
+// sendspin 设备源(2026-12-10 A3：在线态改由 MA 设备快照给出,ready 语义映射到 available)。
+const sendspinClients = vi.hoisted(() => new Map<string, any>([
+  ["sp1", { name: "esp32-player2", ready: true }],
+  ["sp2", { name: "esp32-meet", ready: false }],
+]));
+
+vi.mock("../../src/services/deviceRegistry/airplayDevices.js", async (io) => ({
+  ...(await io<any>()),
+  getAirPlayDevice: (id: string) =>
+    AP[id] ? { id, name: AP[id].name, available: AP[id].available, disabled: false } : undefined,
+}));
+
+vi.mock("../../src/services/ma/airplayDeviceView.js", async (io) => ({
+  ...(await io<any>()),
   getAirPlayStatus: (id: string) => ({
     available: AP[id]?.available ?? false,
     name: AP[id]?.name ?? id,
-    playbackState: "idle",
-    position: 0,
-    duration: 0,
     volume: 50,
     muted: false,
   }),
+  hasAirPlayDevice: (id: string) => id in AP,
 }));
 
-// sendspin 客户端源:模拟「服务在跑、clientId=sp1 在线、sp2 离线」。
-const sendspinClients = new Map<string, any>([
-  ["sp1", { name: "esp32-player2", ready: true }],
-  ["sp2", { name: "esp32-meet", ready: false }],
-]);
-vi.mock("../../src/services/sendspin/runtime.js", () => ({
-  getServer: () => ({ clients: sendspinClients }),
-  getClientCount: () => sendspinClients.size,
+vi.mock("../../src/services/ma/config.js", async (io) => ({
+  ...(await io<any>()),
+  // 2026-12-10 A3：MA 是唯一渲染后端 —— sendspin 成员的在线态/名称只走 MA 设备快照分支。
+  isMaBackend: () => true,
 }));
+
+vi.mock("../../src/services/ma/runtime.js", async (io) => ({
+  ...(await io<any>()),
+  getMaDeviceSync: () => ({
+    currentDevices: [...sendspinClients.entries()].map(([id, c]) => ({
+      kind: "sendspin",
+      deviceId: id,
+      protocolId: id,
+      name: c.name,
+      available: c.ready !== false,
+    })),
+  }),
+}));
+vi.mock("../../src/services/deviceRegistry/sendspinVolume.js", () => ({
+  getSendspinDeviceVolume: () => ({ volume: 42, muted: true, online: false }),
+  getSendspinDeviceVolumeLive: async () => ({ volume: 42, muted: true, online: false }),
+  attachSendspinPeerVolumes: (peers: any[]) => peers,
+}));
+
 
 // sendspin 音量回显(与在线判定无关,给个稳定值避免真去读库)。
-vi.mock("../../src/services/sendspin/peerVolume.js", () => ({
-  getSendspinDeviceVolume: () => ({ volume: 50, muted: false }),
-}));
 
 // supervisor 视为未运行(fork 模式不参与本用例)。
-vi.mock("../../src/services/sendspin/supervisor.js", () => ({
-  sendspinSupervisor: { isRunning: () => false, mirror: { clients: new Map() } },
-}));
 
 import { GroupManager, getGroupManager } from "../../src/services/group/index.js";
 import { getPeerManager } from "../../src/services/peer.js";

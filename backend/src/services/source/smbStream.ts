@@ -15,7 +15,7 @@
 // 任何进程都能验签并自行从 DB 取 SMB 配置。
 import { createHmac, timingSafeEqual } from "node:crypto";
 import { getJwtSecret } from "../../utils/env.js";
-import { loopbackBase } from "../dlna/control.js";
+import { loopbackBase } from "./loopbackStream.js";
 import { loadSmbConfig, normalizeSmbPath, type SmbConfig } from "./smbClient.js";
 
 export interface SmbStreamEntry {

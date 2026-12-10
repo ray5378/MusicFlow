@@ -100,19 +100,19 @@ export interface FfmpegInput {
  * http(s) 直链一律包成本进程回环 token URL —— 静态 ffmpeg 在 Alpine 解析不了
  * 域名(含 302 跳转目标),且跟 302 会把 Authorization 头带给 CDN;
  * 本地文件路径原样放行。空输入直接抛错(早失败,别等 ffmpeg 报).
- * 注意动态导入 dlna/control:audio 层不允许静态依赖上层路由模块(禁环)。
+ * 注意动态导入 services/source/loopbackStream:audio 层不允许静态依赖上层路由模块(禁环)。
  */
 export async function resolvePipelineInput(
   direct: FfmpegInput,
   /** 曲目 id(可选):透传成回环 URL 的 `sid`,让主进程 raw 分支能命中预取 membuf。
-   *  不传 ⇒ URL 与旧实现逐字节一致(见 dlna/control.ts::loopbackRawStreamUrl)。 */
+   *  不传 ⇒ URL 与旧实现逐字节一致(见 services/source/loopbackStream.ts::loopbackRawStreamUrl)。 */
   songId?: string,
 ): Promise<FfmpegInput> {
   if (!direct.input) {
     throw new Error("ffmpeg 输入为空(本地文件路径或回环 token URL 二选一)");
   }
   if (/^https?:\/\//i.test(direct.input) && !isLoopbackUrl(direct.input)) {
-    const { loopbackRawStreamUrl } = await import("../dlna/control.js");
+    const { loopbackRawStreamUrl } = await import("../source/loopbackStream.js");
     return { input: loopbackRawStreamUrl(direct.input, direct.headers ?? {}, songId) };
   }
   return direct;

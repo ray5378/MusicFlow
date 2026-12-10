@@ -16,7 +16,7 @@ import { users, songs, mediaSources } from "../../src/db/schema.js";
 import { authMiddleware } from "../../src/middleware/auth.js";
 import { restRoutes } from "../../src/routes/rest/index.js";
 import { resolveFfmpeg } from "../../src/services/transcode.js";
-import { setRuntimePort } from "../../src/services/dlna/control.js";
+import { setRuntimePort } from "../../src/services/source/loopbackStream.js";
 import {
   fetchWholeSongBuffered,
   fetchSongWithRetryWindow,
@@ -383,7 +383,7 @@ describe("rawStreamCache 停摆看门狗(直通路径的显式终止)", () => {
   it("上游发一段后停发 → 响应体以错误收场(而非挂死/干净 EOF)", async () => {
     setEnv("RAW_STALL_TIMEOUT_MS", "500");
     behavior("/raw-hangmid", "hang-mid");
-    const { proxyRawRange } = await import("../../src/services/dlna/rawStreamCache.js");
+    const { proxyRawRange } = await import("../../src/services/source/rawStreamCache.js");
     const resp = await proxyRawRange({ url: `http://127.0.0.1:${upPort}/raw-hangmid`, headers: {}, rangeHeader: "bytes=0-" });
     expect(resp.status).toBe(200);
     const reader = (resp.body as any).getReader();

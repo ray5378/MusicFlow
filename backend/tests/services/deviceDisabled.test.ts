@@ -1,16 +1,16 @@
 // DLNA 设备禁用(播放器页开关)端到端测试:
 //   - setDeviceDisabled 持久化 disabled(DB) + 同步内存缓存 + isDeviceDisabled 查询
 //   - reconcileDlnaPeers 跳过禁用设备(不在任何流转播放的入口出现),启用后重新注册
-//   - castToDevice 拒绝禁用设备(防绕过:不仅 UI 不可见,直接调 API 也拒绝)
 // MUST be the first import: redirects DATA_DIR to an isolated temp dir.
 import "../plugins/_env.js";
 
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import { initDatabase, sqlite } from "../../src/db/index.js";
 import { getPeerManager } from "../../src/services/peer.js";
-import {
-  getCachedDevices, setDeviceDisabled, isDeviceDisabled, castToDevice,
-} from "../../src/services/dlna/control.js";
+// [A3 2026-12-10] 台账读写 → deviceRegistry/dlnaRecords；`castToDevice` 随 native
+// DLNA 传输删除，其「禁用设备不可投屏」用例由「禁用设备不进在线集合」覆盖。
+import { getCachedDevices } from "../../src/services/deviceRegistry/index.js";
+import { setDeviceDisabled, isDeviceDisabled } from "../../src/services/deviceRegistry/dlnaRecords.js";
 
 const TEST_DEV = "disabled-test-dev-1";
 
@@ -65,14 +65,4 @@ describe("DLNA 设备禁用", () => {
     expect(pm.list().some(p => p.peerId === `dlna:${TEST_DEV}`)).toBe(true);
   });
 
-  it("castToDevice 拒绝禁用设备(防绕过)", async () => {
-    setDeviceDisabled(TEST_DEV, true);
-    await expect(castToDevice({
-      songId: "song-1", title: "t", artist: "a", album: "al",
-      mime: "audio/mpeg", deviceId: TEST_DEV, baseUrl: "http://127.0.0.1:3000",
-    })).rejects.toThrow("设备已禁用");
-    // 恢复启用,清理状态
-    setDeviceDisabled(TEST_DEV, false);
-    expect(isDeviceDisabled(TEST_DEV)).toBe(false);
-  });
 });

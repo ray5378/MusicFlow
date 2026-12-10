@@ -22,7 +22,6 @@ import {
   getPluginManifest,
   getRendererPlugins,
   getScrobblerPlugins,
-  getSendspinFront,
   homePositionConflictForSave,
   installPlugin,
   isBatchCapable,
@@ -99,30 +98,6 @@ app.put("/v1/plugins/:id", adminMiddleware, async (c) => {
     const newOn = body.config?.batchParallel === true;
     if (!oldOn && newOn) registerBatchWorker(p.id);
     else if (oldOn && !newOn) unregisterBatchWorker(p.id);
-  }
-  // sendspin legacy 开关热更新:运行时直接改 server 标志,已连会话不受影响,
-  // 新连按新值执行(无需重启插件)。
-  if (body.config !== undefined && (p.id === "sendspin-renderer" || p.name === "sendspin-renderer")) {
-    // 配置热更新(codec/legacy/6053 桥接)统一入口:sendspin 运行时已 fork 到子进程,
-    // 这里经 RPC 把整份配置下发给子进程自应用(in-proc 模式直接改 server 字段)。
-    try {
-      const { applySendspinConfigHotUpdate } = await import("../../services/sendspin/index.js");
-      await applySendspinConfigHotUpdate();
-    } catch { /* 服务未运行时忽略,下次启动读配置 */ }
-    // 端口变更需重启监听才生效:杀子进程重建(已连客户端断开后按记住目标重拨)。
-    try {
-      const cfg = (body.config as any) || {};
-      const { getSendspinFront, stopSendspinService, startSendspinService } =
-        await import("../../services/sendspin/index.js");
-      const srv = getSendspinFront();
-      if (srv && cfg.port !== undefined) {
-        const want = Number(cfg.port);
-        if (Number.isInteger(want) && want >= 1 && want <= 65535 && want !== srv.port) {
-          await stopSendspinService();
-          await startSendspinService(want);
-        }
-      }
-    } catch { /* 重启失败忽略,下次切开关时按配置启动 */ }
   }
   // MA 渲染后端热重连:保存地址/Token/控制模式后立即按新配置重连,无需重启容器。
   // 校验即连接:control=on 时连不上则回滚到保存前的配置并把错误返回页面。

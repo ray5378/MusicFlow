@@ -45,17 +45,17 @@ import {
 } from "../utils/peerId.js";
 import { eq } from "drizzle-orm";
 import { getQueueManager, type QueueItem, type PlayMode, type QueueSnapshot } from "./queueCompat.js";
-import { getCachedDevices } from "./dlna/control.js";
+import { getCachedDevices } from "./deviceRegistry/index.js";
 import { getEventManager } from "./dlnaEventing.js";
 import { deviceEvents } from "./deviceEvents.js";
 import { getGroupManager } from "./group/index.js";
 import { createLogger } from "../utils/logger.js";
-import { getAirPlayDevices, onAirPlayEvent } from "./airplay/discovery.js";
+import { getAirPlayDevices, onAirPlayEvent } from "./deviceRegistry/airplayDevices.js";
 import { getPreProbeScheduler, type QueuePeekSource } from "./player/preProbeScheduler.js";
 import { prefetchUpcoming, releasePrefetchBucket } from "./source/prefetchCache.js";
 import { getSetting } from "./settings.js";
 // Sendspin 持久设备档案:断连补占位 peer / 判定「这台设备存在过」(见 markSendspinUnavailable)。
-import { getDeviceDisabled, listKnownDeviceIds } from "./sendspin/deviceState.js";
+import { getDeviceDisabled, listKnownDeviceIds } from "./deviceRegistry/deviceState.js";
 
 const log = createLogger("peer");
 export type PeerKind = "local" | "dlna" | "group" | "airplay" | "sendspin";

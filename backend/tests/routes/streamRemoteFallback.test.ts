@@ -28,7 +28,7 @@ import { registerPlugin, unregisterPlugin } from "../../src/plugins/registry.js"
 import { restRoutes } from "../../src/routes/rest/index.js";
 import { authMiddleware } from "../../src/middleware/auth.js";
 import { generateToken } from "../../src/utils/auth.js";
-import { setRuntimePort } from "../../src/services/dlna/control.js";
+import { setRuntimePort } from "../../src/services/source/loopbackStream.js";
 import { clearStreamFallbackCache } from "../../src/services/source/online/streamFallback.js";
 import { resolveFfmpeg } from "../../src/services/transcode.js";
 

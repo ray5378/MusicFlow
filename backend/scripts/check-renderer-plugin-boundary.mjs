@@ -20,7 +20,10 @@ const ROOT = process.env.MF_GUARD_ROOT
 const SRC = join(ROOT, "backend/src");
 const BASELINE = process.env.MFB_BASELINE || "f8227576";
 
-const PROTOCOL_DIRS = ["services/airplay", "services/sendspin", "services/dlna"];
+// [A3 2026-12-10] 三棵 native 子树已全部删除；本条规则保留为「协议实现目录」的反向断言。
+// ⚠️ 前缀必须带尾斜杠：services/dlnaEventing.ts / dlnaAnnounce.ts 是**保留下来的**中立
+// 基础设施（事件缓存 / 播报编排），不带斜杠会被 startsWith 误判成协议实现内部互引。
+const PROTOCOL_DIRS = ["services/airplay/", "services/sendspin/", "services/dlna/"];
 const RENDERER_IMPLS = [
   "services/plugin/renderers/airplay.ts",
   "services/plugin/renderers/dlna.ts",
@@ -38,7 +41,6 @@ const B1_WHITELIST = new Map([
   // ---- 群组泵(永久豁免:组时间线/协议扇出/看护) ----
   ["services/group/index.ts", "群组泵(永久豁免:组时间线/成员路由)"],
   ["services/group/protocolPlayer.ts", "群组泵(永久豁免:组内协议扇出/桥会话)"],
-  ["services/group/watchdog.ts", "群组泵(永久豁免:离线看护/恢复)"],
   // ---- 设备基础设施(永久豁免) ----
   ["services/memory/pruneOrphans.ts", "设备基础设施(永久豁免:孤儿设备/队列清理)"],
   ["services/ws/index.ts", "设备基础设施(永久豁免:GENA 事件与队列快照转发)"],

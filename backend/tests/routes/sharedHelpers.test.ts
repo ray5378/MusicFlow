@@ -12,7 +12,6 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const leaf = vi.hoisted(() => ({
   getDeviceStatus: vi.fn(),
-  seekDevice: vi.fn(),
   getGroupStatus: vi.fn(),
   getAirPlayPeerStatus: vi.fn(),
   getPlayerState: vi.fn(),
@@ -24,10 +23,11 @@ const leaf = vi.hoisted(() => ({
   saveDeviceVolumeState: vi.fn(),
 }));
 
-vi.mock("../../src/services/dlna/control.js", async (io) => ({
+// [A3 2026-12-10] 设备状态读面搬到 ma/dlnaDeviceView（导出名带 Dlna 前缀）；
+// native seekDevice 已删除 —— seek 一律经 QueueController.transport（见 leaf.transport）。
+vi.mock("../../src/services/ma/dlnaDeviceView.js", async (io) => ({
   ...(await io<Record<string, unknown>>()),
-  getDeviceStatus: leaf.getDeviceStatus,
-  seekDevice: leaf.seekDevice,
+  getDlnaDeviceStatus: leaf.getDeviceStatus,
 }));
 
 vi.mock("../../src/services/group/protocolPlayer.js", async (io) => ({
@@ -35,10 +35,6 @@ vi.mock("../../src/services/group/protocolPlayer.js", async (io) => ({
   getGroupStatus: leaf.getGroupStatus,
 }));
 
-vi.mock("../../src/services/airplay/control.js", async (io) => ({
-  ...(await io<Record<string, unknown>>()),
-  getAirPlayPeerStatus: leaf.getAirPlayPeerStatus,
-}));
 
 vi.mock("../../src/services/player/index.js", async (io) => ({
   ...(await io<Record<string, unknown>>()),
@@ -55,20 +51,32 @@ vi.mock("../../src/services/ws/index.js", async (io) => ({
   sendToLocalPeer: leaf.sendToLocalPeer,
 }));
 
-vi.mock("../../src/services/sendspin/peerVolume.js", async (io) => ({
+// 2026-12-10 A3：sendspin 音量/静音取值已从 services/sendspin/peerVolume 下沉到
+// deviceRegistry（持久库）＋ ma/playerVolume（MA 实时镜像）；airplay 状态改由
+// ma/airplayDeviceView 提供（原 services/airplay/* 整树删除）。
+vi.mock("../../src/services/deviceRegistry/sendspinVolume.js", async (io) => ({
   ...(await io<Record<string, unknown>>()),
   getSendspinDeviceVolume: leaf.getSendspinDeviceVolume,
 }));
 
-vi.mock("../../src/services/sendspin/index.js", async (io) => ({
-  ...(await io<Record<string, unknown>>()),
-  getSendspinFront: leaf.getSendspinFront,
-}));
-
-vi.mock("../../src/services/sendspin/deviceState.js", async (io) => ({
+vi.mock("../../src/services/deviceRegistry/deviceState.js", async (io) => ({
   ...(await io<Record<string, unknown>>()),
   saveDeviceVolumeState: leaf.saveDeviceVolumeState,
 }));
+
+vi.mock("../../src/services/ma/playerVolume.js", () => ({
+  peekMaPlayerVolume: () => null,
+  readMaPlayerVolume: async () => null,
+  setMaPlayerMute: async () => true,
+}));
+
+vi.mock("../../src/services/ma/airplayDeviceView.js", async (io) => ({
+  ...(await io<Record<string, unknown>>()),
+  getAirPlayPeerStatus: leaf.getAirPlayPeerStatus,
+}));
+
+
+
 
 import {
   broadcastSendspinVolume,
@@ -192,14 +200,12 @@ describe("seekPeerToSeconds", () => {
     expect(await seekPeerToSeconds("dlna:dev1", Number.POSITIVE_INFINITY)).toBe(false);
     expect(await seekPeerToSeconds("dlna:dev1", 0)).toBe(false);
     expect(await seekPeerToSeconds("dlna:dev1", -3)).toBe(false);
-    expect(leaf.seekDevice).not.toHaveBeenCalled();
     expect(leaf.transport).not.toHaveBeenCalled();
   });
 
-  it("dlna 直连 seek(不经 transport)", async () => {
+  it("dlna 也走 transport('seek')(native SOAP Seek 随子树删除)", async () => {
     expect(await seekPeerToSeconds("dlna:dev1", 30)).toBe(true);
-    expect(leaf.seekDevice).toHaveBeenCalledWith("dev1", 30);
-    expect(leaf.transport).not.toHaveBeenCalled();
+    expect(leaf.transport).toHaveBeenCalledWith("dev1", "seek", 30);
   });
 
   it("local 走定向下发;其余 kind 走 transport('seek')", async () => {
@@ -212,13 +218,13 @@ describe("seekPeerToSeconds", () => {
     }
   });
 
-  it("一律先打 seek 冷静期标(覆盖 DLNA 不经 transport 的直连路径)", async () => {
+  it("一律先打 seek 冷静期标(dlna/airplay/group 同一条通路)", async () => {
     await seekPeerToSeconds("dlna:dev1", 30);
     expect(leaf.markSeekIssued).toHaveBeenCalledWith("dev1");
   });
 
   it("下发失败 → false(调用方据此不谎报落位)", async () => {
-    leaf.seekDevice.mockRejectedValueOnce(new Error("设备拒绝"));
+    leaf.transport.mockRejectedValueOnce(new Error("设备拒绝"));
     expect(await seekPeerToSeconds("dlna:dev1", 30)).toBe(false);
     leaf.transport.mockRejectedValueOnce(new Error("组 seek 失败"));
     expect(await seekPeerToSeconds("group:g1", 30)).toBe(false);
@@ -285,37 +291,24 @@ describe("broadcastSendspinVolume", () => {
 // ==================== setSendspinMemberMuted ====================
 
 describe("setSendspinMemberMuted", () => {
-  it("sendspin 服务未运行 → 抛错(静音没做成不能假装成功)", async () => {
-    leaf.getSendspinFront.mockReturnValue(null);
-    await expect(setSendspinMemberMuted("sc1", true)).rejects.toThrow("sendspin 服务未运行");
-  });
-
-  it("组/连接双置位,并持久化 + 广播回显", async () => {
-    const group = {} as Any;
-    const conn = {} as Any;
-    leaf.getSendspinFront.mockReturnValue({
-      group: () => group,
-      clients: new Map([["sc1", conn]]),
-    });
+  // [MA-Only 2026-12-10] 本进程已无 sendspin 会话（native 运行时随阶段二 A3 删除）：
+  // 静音只剩「落持久值（离线回显/重连生效）+ 广播回显」两件事，不再有「服务未运行」抛错。
+  it("落持久值 + 广播回显(离线也记住,重连生效)", async () => {
     const spy = vi.spyOn(pm, "notifyPeerVolume").mockImplementation(() => undefined);
 
     await setSendspinMemberMuted("sc1", true);
-    expect(group.muted).toBe(true);
-    expect(conn.muted).toBe(true);
     expect(leaf.saveDeviceVolumeState).toHaveBeenCalledWith("sc1", { muted: true });
     expect(spy).toHaveBeenCalledWith("sendspin:sc1", expect.any(Number), true);
   });
 
-  it("该 clientId 当前无连接 → 只置组标记(离线重连后仍生效),不报错", async () => {
-    const group = {} as Any;
-    leaf.getSendspinFront.mockReturnValue({ group: () => group, clients: new Map() });
-    vi.spyOn(pm, "notifyPeerVolume").mockImplementation(() => undefined);
+  it("取消静音同样落库并回显", async () => {
+    const spy = vi.spyOn(pm, "notifyPeerVolume").mockImplementation(() => undefined);
     await setSendspinMemberMuted("sc9", false);
-    expect(group.muted).toBe(false);
+    expect(leaf.saveDeviceVolumeState).toHaveBeenCalledWith("sc9", { muted: false });
+    expect(spy).toHaveBeenCalledWith("sendspin:sc9", expect.any(Number), false);
   });
 
   it("持久化失败不影响本次静音(静默吞掉)", async () => {
-    leaf.getSendspinFront.mockReturnValue({ group: () => ({}), clients: new Map() });
     vi.spyOn(pm, "notifyPeerVolume").mockImplementation(() => undefined);
     leaf.saveDeviceVolumeState.mockImplementation(() => { throw new Error("DB 忙"); });
     await expect(setSendspinMemberMuted("sc1", true)).resolves.toBeUndefined();

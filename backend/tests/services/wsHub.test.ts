@@ -28,11 +28,15 @@ vi.mock("../../src/services/ws/auth.js", () => ({
   authenticateWsToken: (token: string) => (token === "good" ? h.user : null),
 }));
 
-vi.mock("../../src/services/dlna/control.js", () => ({
+  // [A3 2026-12-10] 原 services/dlna/control.js 的 mock 已按新归属拆分；以下导出随 native DLNA 子树删除，mock 一并移除：getCurrentMedia
+vi.mock("../../src/services/deviceRegistry/index.js", () => ({
   getCachedDevices: () => h.devices,
-  getDeviceStatus: async (id: string) => h.statuses.get(id) ?? { state: "stopped", position: 0 },
-  getCurrentMedia: (id: string) => h.media.get(id) ?? null,
+}));
+vi.mock("../../src/services/baseUrl.js", () => ({
   getEffectiveBaseUrl: () => "http://127.0.0.1:1",
+}));
+vi.mock("../../src/services/ma/dlnaDeviceView.js", () => ({
+  getDlnaDeviceStatus: async (id: string) => h.statuses.get(id) ?? { state: "stopped", position: 0 },
 }));
 
 vi.mock("../../src/services/access.js", () => ({
@@ -59,6 +63,7 @@ import {
 import { getEventManager } from "../../src/services/dlnaEventing.js";
 import { deviceEvents } from "../../src/services/deviceEvents.js";
 import { getQueueManager } from "../../src/services/queueCompat.js";
+import { getQueueController } from "../../src/services/player/index.js";
 import { getPeerManager } from "../../src/services/peer.js";
 import { getGroupManager } from "../../src/services/group/index.js";
 import { buildLocalPeerId } from "../../src/utils/peerId.js";
@@ -189,7 +194,7 @@ describe("WS upgrade 鉴权与首帧快照", () => {
 });
 
 describe("WS 事件转发与权限过滤", () => {
-  it("设备状态变化 → player_state_changed(带当前媒体)", async () => {
+  it("设备状态变化 → player_state_changed(状态/进度原样转发)", async () => {
     const before = adminMsgs.filter((m) => m.type === "player_state_changed").length;
     getEventManager().emit("state_changed", "d-on", { state: "playing", position: 30, duration: 200 });
     await waitFor(
@@ -199,7 +204,34 @@ describe("WS 事件转发与权限过滤", () => {
     );
     const msg = adminMsgs.filter((m) => m.type === "player_state_changed").pop();
     expect(msg.device_id).toBe("d-on");
-    expect(msg.state.media).toMatchObject({ title: "测试曲" });
+    expect(msg.state).toMatchObject({ state: "playing", position: 30, duration: 200 });
+    // [A3 2026-12-10] 本进程的媒体台账(getCurrentMedia)随 native 子树删除：
+    // 无显示持有时不再附带 media，客户端靠 media_changed / snapshot 取曲目。
+    expect(msg.state.media).toBeUndefined();
+  });
+
+  it("显示持有(hold)期间 → 推旧曲媒体 + PLAYING(状态与进度同源)", async () => {
+    // 这条锁的是 v4.15.10 的教训：hold 只换进度不换 state ⇒ 客户端显示「暂停 + 旧曲进度」，
+    // 放开后一次跳好几秒(240 真机《淘汰》4:16 冻住 → 4:22)。
+    const qc = getQueueController() as any;
+    const orig = qc.displayHoldState;
+    const hold = { media: { songId: "s-old", title: "旧曲" }, position: 12, duration: 200 };
+    qc.displayHoldState = (id: string) => (id === "d-hold" ? hold : undefined);
+    try {
+      getEventManager().emit("state_changed", "d-hold", { state: "STOPPED", position: 200, duration: 200 });
+      await waitFor(
+        () => adminMsgs.some((m) => m.type === "player_state_changed" && m.device_id === "d-hold"),
+        3000,
+        "player_state_changed(hold)",
+      );
+      const msg = adminMsgs
+        .filter((m) => m.type === "player_state_changed" && m.device_id === "d-hold")
+        .pop();
+      expect(msg.state).toMatchObject({ state: "PLAYING", position: 12, duration: 200 });
+      expect(msg.state.media).toMatchObject({ title: "旧曲" });
+    } finally {
+      qc.displayHoldState = orig;
+    }
   });
 
   it("队列变化 → queue_changed;超过 200 条只推元数据(total 保留,items 清空)", async () => {

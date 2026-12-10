@@ -13,11 +13,13 @@ import { getQueueController } from "../player/index.js";
 import type { PlayMode } from "../player/types.js";
 import { getGroupManager } from "../group/index.js";
 import { getGroupStatus } from "../group/protocolPlayer.js";
+// [A3 2026-12-10] native DLNA 子树删除：音量/状态改读写信 MA，起停走 QueueController.transport。
 import {
-  playDevice, pauseDevice, stopDevice, setDeviceVolume,
-  getCachedDevices, getDeviceStatus,
-} from "../dlna/control.js";
-import { listAirPlayDevices } from "../airplay/control.js";
+  setDlnaVolume as setDeviceVolume,
+  getDlnaDeviceStatus as getDeviceStatus,
+} from "../ma/dlnaDeviceView.js";
+import { getCachedDevices } from "../deviceRegistry/index.js";
+import { listAirPlayDevices } from "../ma/airplayDeviceView.js";
 
 export const PLAY_MODES = ["order", "one", "all", "shuffle"] as const;
 
@@ -220,9 +222,11 @@ export async function handlePlayerWebhook(
       else if (op === "next") { await qm.next(id, baseUrl); }
       else if (op === "prev") { await qm.prev(id, baseUrl); }
       else if (parsed.kind === "dlna") {
-        if (op === "play") { qc.resumePlayback(id); await playDevice(id); }
-        else if (op === "pause") await pauseDevice(id);
-        else if (op === "stop") { qc.stopPlayback(id); await stopDevice(id); }
+        // [A3 2026-12-10] DLNA 设备控制改走 MA player 命令（QueueController.transport
+        // → createMaProtocolPlayer → players/cmd/{play,pause,stop}）。
+        if (op === "play") { qc.resumePlayback(id); await qc.transport(id, "play"); }
+        else if (op === "pause") await qc.transport(id, "pause");
+        else if (op === "stop") { qc.stopPlayback(id); await qc.transport(id, "stop"); }
       } else {
         if (op === "play") qc.resumePlayback(id);
         else if (op === "stop") qc.stopPlayback(id);

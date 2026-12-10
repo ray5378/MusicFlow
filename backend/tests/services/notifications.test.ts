@@ -47,10 +47,10 @@ import {
   addPersistedAirPlayDevice,
   getAirPlayDevices,
   removeAirPlayDevice,
-} from "../../src/services/airplay/discovery.js";
+} from "../../src/services/deviceRegistry/airplayDevices.js";
 import { setSetting } from "../../src/services/settings.js";
-import { DEVICE_LAST_IP_SETTING_PREFIX, listAirPlayDevices } from "../../src/services/airplay/control.js";
-import { registerNotifySources } from "../../src/services/notifySources.js";
+import { DEVICE_LAST_IP_SETTING_PREFIX, registerNotifySources } from "../../src/services/notifySources.js";
+import { listAirPlayDevices } from "../../src/services/ma/airplayDeviceView.js";
 
 // B1:生产由 index.ts 注入数据源;测试等价接线(仅设备列表 —— 可用性快照已随掉线判定摘除)。
 registerNotifySources({ listDevices: listAirPlayDevices });

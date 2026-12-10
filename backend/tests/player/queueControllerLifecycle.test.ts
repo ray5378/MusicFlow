@@ -47,12 +47,12 @@ function mkProto(pid: string): Any {
   };
 }
 
-vi.mock("../../src/services/dlna/control.js", () => ({
-  createDlnaProtocolPlayer: (deviceId: string) => mkProto(`dlna:${deviceId}`),
+  // [A3 2026-12-10] 原 services/dlna/control.js 的 mock 已按新归属拆分；以下导出随 native DLNA 子树删除，mock 一并移除：alignDeviceToPosition, clearCurrentMedia, createDlnaProtocolPlayer
+vi.mock("../../src/services/baseUrl.js", () => ({
   getEffectiveBaseUrl: () => "http://eff",
-  clearCurrentMedia: (id: string) => { H.log.push(`clearMedia:${id}`); },
-  getDevice: () => undefined,
-  alignDeviceToPosition: async () => 0,
+}));
+vi.mock("../../src/services/ma/dlnaDeviceView.js", () => ({
+  getDlnaDevice: () => undefined,
 }));
 
 vi.mock("../../src/services/group/index.js", () => ({
@@ -65,11 +65,6 @@ vi.mock("../../src/services/group/protocolPlayer.js", () => ({
   hasOnlineMember: () => true,
 }));
 
-vi.mock("../../src/services/airplay/protocolPlayer.js", () => ({
-  // QueueController 现在只经统一入口建 AirPlay 协议 player(桥开关开 ⇒ 单机伪组桥播放器)。
-  createAirPlayPlayerForDevice: (deviceId: string) => mkProto(`airplay:${deviceId}`),
-  createAirPlayProtocolPlayer: (deviceId: string) => mkProto(`airplay:${deviceId}`),
-}));
 
 // 阶段 2:QueueController 经 createRendererPlayer("airplay", id) 取播放器。
 // 把门面接回本文件 airplay 假工厂,保持原有断言(注册 / 注销保留)。
@@ -82,9 +77,6 @@ vi.mock("../../src/services/pluginAccess.js", () => ({
   },
 }));
 
-vi.mock("../../src/services/sendspin/protocolPlayer.js", () => ({
-  createSendspinProtocolPlayer: (clientId: string) => mkProto(`sendspin:${clientId}`),
-}));
 
 vi.mock("../../src/services/playTarget.js", () => ({
   checkPlayTarget: () => (H.playable ? { playable: true } : { playable: false, reason: "不可播" }),

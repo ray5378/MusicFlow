@@ -27,7 +27,7 @@ import type { PluginManifest } from "../../../plugins/types.js";
 import { passesImportGate, getImportGateConfig, type ImportGateConfig } from "./importGate.js";
 import { STREAM_FALLBACK_PLUGIN_ID } from "../../plugin/core/streamFallbackPlugin.js";
 import { resolvePreferredSong } from "../preferredSource.js";
-import { getEffectiveBaseUrl } from "../../dlna/control.js";
+import { getEffectiveBaseUrl } from "../../baseUrl.js";
 import { getStreamSourcePriority } from "./streamSourcePriority.js";
 import { createLogger } from "../../../utils/logger.js";
 

@@ -24,7 +24,6 @@ initDatabase(); // 幂等:与全局 setup 的调用重复执行安全(纯 CREATE
 const PROD_COLS: Record<string, string[]> = {
   player_groups: [
     "id", "name", "member_ids", "created_at", "updated_at", "owner_user_id", "volume",
-    "member_delays_json", "mixed_anchor_lead_ms",
   ],
   airplay_devices: [
     "id", "name", "alias", "first_seen", "last_seen", "available", "disabled",

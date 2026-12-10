@@ -39,7 +39,9 @@ vi.mock("../../src/services/queueCompat.js", () => ({
   }),
 }));
 
-vi.mock("../../src/services/dlna/control.js", () => ({ getCachedDevices: () => [] }));
+vi.mock("../../src/services/deviceRegistry/index.js", () => ({
+  getCachedDevices: () => [],
+}));
 
 vi.mock("../../src/services/dlnaEventing.js", () => ({
   setTrackChangedHandler: () => {},
@@ -51,10 +53,6 @@ vi.mock("../../src/services/group/index.js", () => ({
   getGroupManager: () => ({ list: () => [], resolveMemberStates: () => [], get: () => undefined, groupsOfDevice: () => [] }),
 }));
 
-vi.mock("../../src/services/airplay/discovery.js", () => ({
-  getAirPlayDevices: () => [],
-  onAirPlayEvent: () => () => {},
-}));
 
 vi.mock("../../src/services/player/preProbeScheduler.js", () => ({
   getPreProbeScheduler: () => ({

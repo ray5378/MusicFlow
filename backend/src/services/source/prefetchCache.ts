@@ -393,7 +393,7 @@ export function bindLoopbackBase(fn: () => string): void {
 async function ensureLoopbackBase(): Promise<void> {
   if (loopbackBaseRef) return;
   try {
-    const m = await import("../dlna/control.js");
+    const m = await import("./loopbackStream.js");
     loopbackBaseRef = m.loopbackBase;
   } catch {
     /* 取不到就退回「只认 token」，由调用方自行拼 URL */

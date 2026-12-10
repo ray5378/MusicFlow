@@ -10,7 +10,7 @@
 //
 // DLNA is untouched — this is a fully parallel subsystem.
 
-import { listAirPlayDevices, hasAirPlayDevice } from "../../../services/airplay/control.js";
+import { listAirPlayDevices, hasAirPlayDevice } from "../../../services/ma/airplayDeviceView.js";
 import { mintStableMemStreamUrl } from "../../../services/source/stableStreamToken.js";
 import { isMaBackend } from "../../../services/ma/config.js";
 import { createMaProtocolPlayer } from "../../../services/ma/player.js";

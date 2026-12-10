@@ -129,3 +129,32 @@ export function loadPersistedDevices(): void {
 export function deviceDisplayName(d: DlnaDevice): string {
   return (d.alias || d.name || d.id).trim();
 }
+// ==================== 台账落库辅助（A3 从 dlna/control.ts 平移，函数体一行未改）====================
+// native DLNA 子树删除后，设备行的 upsert / 离线标记仍被 MA→台账同步使用
+// （ma/dlnaDeviceView.ts::syncDlnaDevicesFromMa）。放在台账模块里，避免 ma 层反向
+// 依赖协议子树；发现流程永不覆盖 disabled（用户手动禁用的设备重发现后依然禁用）。
+
+export function upsertDeviceRow(d: DlnaDevice): void {
+  const now = isoNow();
+  const existing = sqlite.prepare("SELECT alias, first_seen, disabled FROM dlna_devices WHERE id = ?").get(d.id) as any;
+  const alias = existing?.alias || d.alias || "";
+  const firstSeen = existing?.first_seen || now;
+  sqlite.prepare(`
+    INSERT INTO dlna_devices (id, name, alias, manufacturer, model, first_seen, last_seen, available, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)
+    ON CONFLICT(id) DO UPDATE SET
+      name = excluded.name,
+      manufacturer = excluded.manufacturer,
+      model = excluded.model,
+      last_seen = excluded.last_seen,
+      available = 1,
+      updated_at = excluded.updated_at
+  `).run(d.id, d.name, alias, d.manufacturer || "", d.model || "", firstSeen, now, now);
+  // Re-attach the preserved alias + disabled flag to the in-memory device.
+  d.alias = alias || undefined;
+  d.disabled = !!existing?.disabled;
+}
+
+export function markDeviceOfflineInDb(deviceId: string): void {
+  sqlite.prepare("UPDATE dlna_devices SET available = 0, updated_at = ? WHERE id = ?").run(isoNow(), deviceId);
+}

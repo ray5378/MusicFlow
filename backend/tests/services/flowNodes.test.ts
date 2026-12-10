@@ -49,11 +49,12 @@ vi.mock("../../src/services/player/index.js", async (importOriginal) => {
   return { ...orig, getQueueController: () => h.qc };
 });
 
-vi.mock("../../src/services/dlna/control.js", async (importOriginal) => {
-  const orig = await importOriginal<any>();
+// [A3 2026-12-10] 音量写面搬到 ma/dlnaDeviceView（setDlnaVolume / getDlnaVolume），
+// 重扫入口改为 refreshDlnaDevices；native SOAP 音量与周期发现已删除。
+vi.mock("../../src/services/ma/dlnaDeviceView.js", () => {
   h.sdv = vi.fn(async (_id: string, v: number) => { h.callLog.push("vol:" + v); });
-  h.gdv = vi.fn(async () => 20); // 默认对账命中(音量 20)
-  return { ...orig, refreshDevices: vi.fn(async () => []), setDeviceVolume: h.sdv, getDeviceVolume: h.gdv };
+  h.gdv = vi.fn(async () => ({ volume: 20, muted: false }));
+  return { refreshDlnaDevices: vi.fn(async () => 0), setDlnaVolume: h.sdv, getDlnaVolume: h.gdv };
 });
 
 vi.mock("../../src/services/content.js", async (importOriginal) => {

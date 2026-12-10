@@ -30,14 +30,6 @@ const leaf = vi.hoisted(() => ({
   rejoinMembers: vi.fn(),
 }));
 
-vi.mock("../../src/services/sendspin/index.js", async (io) => ({
-  ...(await io<Record<string, unknown>>()),
-  sendspinArmBorrow: leaf.sendspinArmBorrow,
-  sendspinGroupNameForPeer: leaf.sendspinGroupNameForPeer,
-  sendspinGroupJoin: leaf.sendspinGroupJoin,
-  sendspinGroupLeave: leaf.sendspinGroupLeave,
-  sendspinGroupTransport: leaf.sendspinGroupTransport,
-}));
 
 vi.mock("../../src/services/group/index.js", async (io) => ({
   ...(await io<Record<string, unknown>>()),
@@ -80,30 +72,14 @@ describe("tryArmSendspinBorrow", () => {
     await expect(tryArmSendspinBorrow("dlna:d1", "sendspin:c1", 5)).resolves.toEqual(MISS);
   });
 
-  it("武装被拒且有 reason → 返回未武装(退回常规对齐),不抛", async () => {
+  // [MA-Only 2026-12-10] 借流是 native sendspin 专属捷径（把源端已解码的整条流接到
+  // 目标端）。MA 成为唯一渲染后端后本进程没有「泵」，无流可移交 ⇒ 恒 miss，
+  // 调用方一律走常规对齐（seek + 落位确认）。
+  it("两端都是 sendspin 也恒未武装(本进程已无泵可移交)", async () => {
     leaf.sendspinGroupNameForPeer.mockReturnValue("grp");
-    leaf.sendspinArmBorrow.mockResolvedValueOnce({ armed: false, reason: "encoder busy" });
-    // reason 一并回传:调用方据 window-too-shallow 判断「源端现场还能不能晚读」。
-    await expect(tryArmSendspinBorrow("sendspin:a", "sendspin:b", 5)).resolves.toEqual({
-      ...MISS,
-      reason: "encoder busy",
-    });
-  });
-
-  it("武装成功 → 落点 ms 换算成秒、songId 透传", async () => {
-    leaf.sendspinGroupNameForPeer.mockImplementation((p: string) => p.slice("sendspin:".length));
-    leaf.sendspinArmBorrow.mockResolvedValueOnce({ armed: true, positionMs: 12500, songId: "sg1" });
-    await expect(tryArmSendspinBorrow("sendspin:a", "sendspin:b", 5)).resolves.toEqual({
-      armed: true, positionSeconds: 12.5, songId: "sg1",
-    });
-    // 传入的问询位置(秒)要按 ms 交给服务层,单位错位会让落点漂 1000 倍
-    expect(leaf.sendspinArmBorrow).toHaveBeenCalledWith("b", "a", 5000);
-  });
-
-  it("武装过程抛异常 → 吞掉并返回未武装(借流失败不该让流转失败)", async () => {
-    leaf.sendspinGroupNameForPeer.mockReturnValue("grp");
-    leaf.sendspinArmBorrow.mockRejectedValueOnce(new Error("RPC timeout"));
-    await expect(tryArmSendspinBorrow("sendspin:a", "sendspin:b", null)).resolves.toEqual(MISS);
+    leaf.sendspinArmBorrow.mockResolvedValue({ armed: true, positionMs: 12500, songId: "sg1" });
+    await expect(tryArmSendspinBorrow("sendspin:a", "sendspin:b", 5)).resolves.toEqual(MISS);
+    expect(leaf.sendspinArmBorrow).not.toHaveBeenCalled();
   });
 });
 
@@ -121,13 +97,13 @@ describe("detachFromActiveGroups", () => {
     expect(leaf.gmApplyMemberDelta).not.toHaveBeenCalled();
   });
 
-  it("命中成员 → 从组里摘除并做对齐(按原样写法删)", async () => {
+  it("命中成员 → 从组里摘除(按原样写法删),断流对齐交给 MA", async () => {
     leaf.activeGroupOfDevice.mockReturnValue("g-1");
     leaf.gmGet.mockReturnValue({ memberIds: ["sendspin:c1", "sendspin:c2"] });
     await expect(detachFromActiveGroups({ kind: "sendspin", id: "c1" })).resolves.toBeUndefined();
     expect(leaf.gmApplyMemberDelta).toHaveBeenCalledWith("g-1", { remove: ["sendspin:c1"] });
-    // 摘除后对 sendspin 成员断流对齐
-    expect(leaf.sendspinGroupLeave).toHaveBeenCalledWith("ug:g-1", "c1");
+    // [MA-Only 2026-12-10] native 的 sendspin 组会话已删除：set_members 对账由 MA 接管。
+    expect(leaf.sendspinGroupLeave).not.toHaveBeenCalled();
   });
 
   it("脱离过程中抛错 → 记日志吞掉(不能把用户的播放指令打回)", async () => {
@@ -145,18 +121,13 @@ describe("alignGroupMembers", () => {
     expect(leaf.rejoinMembers).toHaveBeenCalledWith("g-1", ["dev1"]);
   });
 
-  it("sendspin 成员加入:先灌音量再加入;加入失败被吞掉", async () => {
-    leaf.sendspinGroupJoin.mockRejectedValueOnce(new Error("未连上"));
-    await expect(alignGroupMembers("g-1", ["sendspin:c1"], [])).resolves.toBeUndefined();
-    // 入组前把 GroupManager 持久音量灌给 sendspin 组(与起播 playMedia 同源)
-    expect(leaf.sendspinGroupTransport).toHaveBeenCalledWith("ug:g-1", "volume", 100);
-    expect(leaf.sendspinGroupJoin).toHaveBeenCalledWith("ug:g-1", "c1");
-  });
-
-  it("sendspin 成员摘除失败 → 吞掉,其余成员不受影响", async () => {
-    leaf.sendspinGroupLeave.mockRejectedValueOnce(new Error("断流超时"));
-    await expect(alignGroupMembers("g-1", [], ["sendspin:c2"])).resolves.toBeUndefined();
-    expect(leaf.sendspinGroupLeave).toHaveBeenCalledWith("ug:g-1", "c2");
+  // [MA-Only 2026-12-10] sendspin 成员的入组/摘组由 ma/groups.ts 的 set_members 对账
+  // 接管，本进程不再维护 sendspin 组会话（native 运行时已随 A3 删除）。
+  it("sendspin 成员增删不触碰 native 组会话(全部交给 MA 对账)", async () => {
+    await expect(alignGroupMembers("g-1", ["sendspin:c1"], ["sendspin:c2"])).resolves.toBeUndefined();
+    expect(leaf.sendspinGroupTransport).not.toHaveBeenCalled();
+    expect(leaf.sendspinGroupJoin).not.toHaveBeenCalled();
+    expect(leaf.sendspinGroupLeave).not.toHaveBeenCalled();
   });
 
   it("空增删是 no-op(不触碰任何服务层)", async () => {

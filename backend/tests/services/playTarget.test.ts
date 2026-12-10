@@ -13,30 +13,56 @@ import { describe, it, expect, beforeAll, beforeEach, vi } from "vitest";
 import { sqlite } from "../../src/db/index.js";
 
 // DLNA 侧:本文件不涉及 DLNA 判据,给足 protocolPlayer 会 import 的名字即可。
-vi.mock("../../src/services/dlna/control.js", () => ({
+  // [A3 2026-12-10] 原 services/dlna/control.js 的 mock 已按新归属拆分；以下导出随 native DLNA 子树删除，mock 一并移除：createDlnaProtocolPlayer
+vi.mock("../../src/services/deviceRegistry/index.js", () => ({
   getCachedDevices: () => [],
-  isDeviceAvailable: () => true,
-  getDevice: () => undefined,
-  getDeviceStatus: async () => ({}),
-  createDlnaProtocolPlayer: () => ({ playerId: "dlna:x", playMedia: async () => ({ mediaUri: "" }) }),
+}));
+vi.mock("../../src/services/ma/dlnaDeviceView.js", () => ({
+  isDlnaDeviceAvailable: () => true,
+  getDlnaDevice: () => undefined,
+  getDlnaDeviceStatus: async () => ({}),
 }));
 
-// sendspin 侧:模拟「服务在跑,clients 里有什么就算什么在线」。
-const sendspinClients = new Map<string, any>();
-vi.mock("../../src/services/sendspin/index.js", () => ({
-  getSendspinFront: () => ({ clients: sendspinClients }),
-}));
-vi.mock("../../src/services/sendspin/playerCore.js", () => ({
-  sendspinGroupName: (id: string) => `ug:${id}`,
+// sendspin / AirPlay 的在线真源(2026-12-10 A3：native 树删除后统一走 MA 快照与台账)。
+// sendspin：MA 设备同步快照里有什么就算什么在线(旧口径是 native front.clients)。
+// AirPlay：ap-on 在线、ap-off 离线(离线也仍在列表里 —— 这正是要区分的点)。
+const H = vi.hoisted(() => ({
+  spin: new Map<string, any>(),
+  ap: new Map<string, any>([
+    ["ap-on", { id: "ap-on", name: "AirPlay 客厅", alias: "", available: true }],
+    ["ap-off", { id: "ap-off", name: "AirPlay 卧室", alias: "", available: false }],
+  ]),
 }));
 
-// AirPlay 侧:ap-on 在线、ap-off 离线(离线也仍在列表里 —— 这正是要区分的点)。
-const airplayDevices = new Map<string, any>([
-  ["ap-on", { id: "ap-on", name: "AirPlay 客厅", alias: "", available: true }],
-  ["ap-off", { id: "ap-off", name: "AirPlay 卧室", alias: "", available: false }],
-]);
-vi.mock("../../src/services/airplay/discovery.js", () => ({
+const sendspinClients = H.spin;
+const airplayDevices = H.ap;
+
+vi.mock("../../src/services/deviceRegistry/airplayDevices.js", () => ({
   getAirPlayDevice: (id: string) => airplayDevices.get(id),
+  getAirPlayDevices: () => Array.from(airplayDevices.values()),
+}));
+
+vi.mock("../../src/services/deviceRegistry/airplayRecords.js", () => ({
+  isAirPlayDeviceDisabled: () => false,
+  setAirPlayDeviceAccess: () => undefined,
+}));
+
+vi.mock("../../src/services/ma/airplayDeviceView.js", () => ({
+  getAirPlayStatus: (id: string) => ({ available: !!airplayDevices.get(id)?.available, name: id }),
+  hasAirPlayDevice: (id: string) => airplayDevices.has(id),
+  listAirPlayDevices: () => Array.from(airplayDevices.values()),
+  rescanAirPlayDevices: async () => ({ scanned: 0 }),
+  getAirPlayPeerStatus: () => null,
+}));
+
+vi.mock("../../src/services/ma/runtime.js", () => ({
+  getMaDeviceSync: () => ({
+    currentDevices: Array.from(sendspinClients, ([id, c]) => ({
+      kind: "sendspin",
+      deviceId: id,
+      available: c?.ready !== false,
+    })),
+  }),
 }));
 
 import { getGroupManager } from "../../src/services/group/index.js";

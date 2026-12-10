@@ -31,7 +31,7 @@ import { resolvePeerTargetMeta } from "./playerTargetMeta.js";
 // sendspin 音量回显取值(实时优先/离线回退持久值)。此处只做「补齐字段」,
 // 不引入 sendspin 运行时依赖(peerVolume 内部才碰 sendspin/index);
 // 依赖方向 access → group → sendspin 本就存在,不新增环。
-import { attachSendspinPeerVolumes } from "./sendspin/peerVolume.js";
+import { attachSendspinPeerVolumes } from "./deviceRegistry/sendspinVolume.js";
 
 export interface PermDefinition {
   key: string;

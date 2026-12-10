@@ -18,7 +18,8 @@ vi.mock("../../src/services/ma/playerStatus.js", () => ({
   readMaPlayerStatus: (opts: unknown) => maState.readStatus!(opts),
 }));
 
-import { getDeviceStatus } from "../../src/services/dlna/control.js";
+// [A3 2026-12-10] MA 状态读面搬到 ma/dlnaDeviceView（native 控制面删除）。
+import { getDlnaDeviceStatus as getDeviceStatus } from "../../src/services/ma/dlnaDeviceView.js";
 
 beforeEach(() => {
   maState.isMa = true;

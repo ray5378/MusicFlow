@@ -1,8 +1,10 @@
 // group/protocolPlayer.ts 定向单测：成员分桶与在线判定。
 //
-// 为什么留这份：`splitGroupMembers` / `getOnline*Ids` / `getGroupLeader` 是全仓
-// 「组播放成员可见性」的唯一事实源，路由层与 GroupManager 都直接消费。未覆盖的
-// 正是事故高发区：拿 sendspin 成员去 DLNA 缓存查 ⇒ 恒判离线、整行被剪掉。
+// 为什么留这份：`splitGroupMembers` / `hasOnlineMember` / `getOnlineMemberIds` 是全仓
+// 「组播放成员可见性」的唯一事实源，路由层、playTarget 与 GroupManager 都直接消费。
+// 未覆盖的正是事故高发区：拿 sendspin 成员去 DLNA 缓存查 ⇒ 恒判离线、整行被剪掉。
+// [A5 2026-12-10] getOnlineSendspinIds / getOnlineAirplayIds / getGroupLeader 已随
+// native 链路删除,其用例直接删。
 //
 // 2026-12-10 L3-b-2：桥路由生命周期 / 对账 / 扇出 / 状态派生四节用例随 native 桥
 // 编排（bridgeJoinMember / bridgeLeaveMember / degrade / reentry / reconcile）删除。
@@ -26,8 +28,10 @@ const h = vi.hoisted(() => {
     groupsOfDevice: () => [],
   };
 
+  // [MA-Only 2026-12-10] 在线判定的真源已从 native sendspin front（clients.ready）
+  // 换成 MA 设备同步快照（getMaDeviceSync().currentDevices）。
   const state = {
-    front: null as any,
+    ma: null as any,
   };
 
   return { devices, apDevices, apStatus, apDisabled, groups, gm, state };
@@ -39,38 +43,40 @@ vi.mock("../../src/services/group/index.js", async (importOriginal) => {
   return { getGroupManager: () => h.gm, splitMemberId: actual.splitMemberId };
 });
 
-vi.mock("../../src/services/dlna/control.js", () => ({
-  isDeviceAvailable: (id: string) => !!h.devices[id]?.available,
+vi.mock("../../src/services/ma/dlnaDeviceView.js", () => ({
+  isDlnaDeviceAvailable: (id: string) => !!h.devices[id]?.available,
 }));
 
-vi.mock("../../src/services/airplay/control.js", () => ({
-  getAirPlayStatus: (id: string) =>
-    h.apStatus[id] ?? {
-      available: false, name: id, playbackState: "IDLE", position: 0, duration: 0, volume: 0, muted: false,
-    },
-}));
 
 // L3-b-2a：禁用判定住在 deviceRegistry（中立台账层），不再属 airplay 协议子树。
 vi.mock("../../src/services/deviceRegistry/airplayRecords.js", () => ({
+  setAirPlayDeviceAccess: () => undefined,
   isAirPlayDeviceDisabled: (id: string) => h.apDisabled.has(id),
 }));
 
-// getOnlineAirplayIdsTolerant 的「陈旧容忍」分支要查 lastSeen；rescan 是网络动作，桩掉。
-vi.mock("../../src/services/airplay/discovery.js", () => ({
+// 2026-12-10 A3：airplay 侧改由 ma/airplayDeviceView + deviceRegistry/airplayDevices
+// 提供（原 services/airplay/{control,discovery,protocolPlayer} 已整树删除）。真实模块会
+// 拉起 MA 运行时链，测试里必须桩掉，否则 mock 工厂加载真实模块时自身抛错。
+
+vi.mock("../../src/services/deviceRegistry/airplayDevices.js", () => ({
   getAirPlayDevice: (id: string) => h.apDevices[id],
-  rescanAirPlayDevices: async () => {},
+  getAirPlayDevices: () => Object.values(h.apDevices),
 }));
 
-vi.mock("../../src/services/sendspin/index.js", () => ({
-  getSendspinFront: () => h.state.front,
+vi.mock("../../src/services/ma/airplayDeviceView.js", () => ({
+  getAirPlayStatus: (id: string) => h.apStatus[id] ?? { available: false, name: id },
+  hasAirPlayDevice: (id: string) => !!(h.apStatus[id] ?? h.apDevices[id]),
+  listAirPlayDevices: () => [],
+  rescanAirPlayDevices: async () => ({ scanned: 0 }),
+  getBridgePeerStatus: async () => null,
 }));
+
+vi.mock("../../src/services/ma/runtime.js", () => ({ getMaDeviceSync: () => h.state.ma }));
+
 
 import {
-  getGroupLeader,
   getGroupLeaderDeviceId,
-  getOnlineAirplayIds,
   getOnlineMemberIds,
-  getOnlineSendspinIds,
   hasOnlineMember,
   splitGroupMembers,
 } from "../../src/services/group/protocolPlayer.js";
@@ -91,7 +97,7 @@ beforeEach(() => {
   for (const k of Object.keys(h.apStatus)) delete h.apStatus[k];
   h.apDisabled.clear();
   h.groups.clear();
-  h.state.front = null;
+  h.state.ma = null;
   vi.clearAllMocks();
 });
 
@@ -106,39 +112,6 @@ describe("成员分桶与在线判定(按 kind 分派,不许拿单一缓存查�
     expect(splitGroupMembers("g1")).toEqual({ dlna: ["d1"], airplay: ["a1"], spin: ["sp1"] });
   });
 
-  it("getOnlineSendspinIds:组内无 sendspin 成员 → 空(不做无谓判定)", () => {
-    setGroup(["d1"]);
-    expect(getOnlineSendspinIds("g1")).toEqual([]);
-  });
-
-  it("getOnlineSendspinIds:sendspin front 未启动 → 空(服务没跑就是没在线)", () => {
-    setGroup(["sendspin:sp1"]);
-    h.state.front = null;
-    expect(getOnlineSendspinIds("g1")).toEqual([]);
-  });
-
-  it("getOnlineSendspinIds:只保留 ready !== false 的 client(缺 ready 视为在线)", () => {
-    setGroup(["sendspin:sp1", "sendspin:sp2", "sendspin:sp3"]);
-    h.state.front = {
-      clients: new Map<string, any>([
-        ["sp1", { ready: true }],
-        ["sp2", { ready: false }],
-        ["sp3", {}],
-      ]),
-      groups: new Map(),
-    };
-    expect(getOnlineSendspinIds("g1")).toEqual(["sp1", "sp3"]);
-  });
-
-  it("getOnlineAirplayIds:已禁用或不可达的 airplay 成员被过滤", () => {
-    setGroup(["airplay:a1", "airplay:a2", "airplay:a3"]);
-    apOn("a1");
-    apOn("a2", { available: false });
-    apOn("a3");
-    h.apDisabled.add("a3");
-    expect(getOnlineAirplayIds("g1")).toEqual(["a1"]);
-  });
-
   it("getOnlineMemberIds / getGroupLeaderDeviceId:只看 DLNA 成员且按成员顺序", () => {
     setGroup(["d2", "d1", "airplay:a1", "sendspin:sp1"]);
     h.devices.d2 = { available: true };
@@ -150,37 +123,16 @@ describe("成员分桶与在线判定(按 kind 分派,不许拿单一缓存查�
     expect(getGroupLeaderDeviceId("nope")).toBeUndefined();
   });
 
-  it("getGroupLeader:固定顺序首个在线成员,能跨 kind;未知组/全离线 → undefined", () => {
-    expect(getGroupLeader("nope")).toBeUndefined();
-    setGroup(["sendspin:sp1", "airplay:a1", "d1"]);
-    h.devices.d1 = { available: true };
-    apOn("a1");
-    h.state.front = { clients: new Map([["sp1", { ready: true }]]), groups: new Map() };
-    expect(getGroupLeader("g1")).toEqual({ kind: "sendspin", id: "sp1" });
-
-    // sendspin 离线 → leader 递补到 airplay
-    h.state.front.clients.get("sp1").ready = false;
-    expect(getGroupLeader("g1")).toEqual({ kind: "airplay", id: "a1" });
-
-    // airplay 离线 → 递补到 dlna
-    h.apStatus.a1.available = false;
-    expect(getGroupLeader("g1")).toEqual({ kind: "dlna", id: "d1" });
-
-    // 全离线 → undefined(调用方据此报 BUFFERING 而不是 IDLE)
-    h.devices.d1.available = false;
-    expect(getGroupLeader("g1")).toBeUndefined();
-  });
-
-  it("hasOnlineMember:任一 kind 在线即为 true,全离线才 false", () => {
+  it("hasOnlineMember:只看 airplay / sendspin(MA 快照),DLNA 成员不参与", () => {
     setGroup(["d1", "airplay:a1", "sendspin:sp1"]);
     expect(hasOnlineMember("g1")).toBe(false);
+    // DLNA 可达也不再算在线（组只收 airplay / sendspin）
     h.devices.d1 = { available: true };
+    expect(hasOnlineMember("g1")).toBe(false);
+    h.state.ma = { currentDevices: [{ kind: "sendspin", deviceId: "sp1", available: true }] };
     expect(hasOnlineMember("g1")).toBe(true);
-    h.devices.d1.available = false;
-    apOn("a1");
-    expect(hasOnlineMember("g1")).toBe(true);
-    delete h.apStatus.a1;
-    h.state.front = { clients: new Map([["sp1", { ready: true }]]), groups: new Map() };
+    h.state.ma.currentDevices[0].available = false;
+    h.state.ma.currentDevices.push({ kind: "airplay", deviceId: "a1", available: true });
     expect(hasOnlineMember("g1")).toBe(true);
   });
 });

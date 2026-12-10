@@ -10,13 +10,13 @@ import { flows } from "../../db/schema.js";
 import { getPeerManager, parsePeerId } from "../peer.js";
 import { getQueueManager } from "../queueCompat.js";
 import { getQueueController } from "../player/index.js";
-import { setDeviceVolume, refreshDevices } from "../dlna/control.js";
+// [A3 2026-12-10] 原 dlna/control.ts 的两个入口，改为 MA 设备视图同名语义。
+import { setDlnaVolume as setDeviceVolume, refreshDlnaDevices as refreshDevices } from "../ma/dlnaDeviceView.js";
 import { resolveContentSongs, songsToQueueItems } from "../content.js";
 import { isFixedRecommendPlaylist, ensureHomePlaylist } from "../plugin/fixedRecommend.js";
 import { getGroupManager, splitMemberId } from "../group/index.js";
 import { checkPlayTarget } from "../playTarget.js";
-import { wakeSendspinDiscovery, isSendspinEnabled, readSendspinPluginConfig } from "../sendspin/index.js";
-import { rescanAirPlayDevices } from "../airplay/discovery.js";
+import { rescanAirPlayDevices } from "../ma/airplayDeviceView.js";
 import { createLogger } from "../../utils/logger.js";
 
 const log = createLogger("INDEX");
@@ -205,62 +205,32 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 // 入口内部按 isForkMode() 分派到 RPC / 直跑,并统一做「插件启用 + autoDiscover」守卫。
 const WAKE_MIN_GAP_MS = 5_000; // 与 discover.refreshPlayerDiscoveryNow 的默认节流对齐
 let lastWakeAt = 0;            // 进程级节流(多条音流共享,避免叠加轰炸 mDNS)
-let dialSweepBusy = false;     // sendspin 唤醒的 in-flight 门(等 RPC 回来)
 let airplayRescanBusy = false; // airplay 重扫的 in-flight 门(其内部要等 2.5s 收应答)
 let wakeLogged = false;        // 每次执行首轮打 info,之后降 debug(免得每 3s 刷屏)
 
 /** 目标需要哪条唤醒通道。group 只看**组内是否真有 sendspin 成员** ——
  *  组自己的 `available` 恒 true(不因成员掉线而不可用,故也不在等待里挂成员),
  *  但成员设备得先连上才可能出声,所以要按独立设备同一条通道去催。 */
-function wakeChannels(targets: Set<string>): { sendspin: boolean; airplay: boolean } {
-  let sendspin = false;
+function wakeChannels(targets: Set<string>): { airplay: boolean } {
+  // [MA-Only 2026-12-10] sendspin 的发现/重拨随 native 运行时删除：MA 的 sendspin
+  // provider 自己维护设备在线态，本进程再催一遍只是空转（且会误报「插件未启用」）。
   let airplay = false;
-  const gm = getGroupManager();
   for (const pid of targets) {
     const p = parsePeerId(pid);
     if (!p) continue;
-    if (p.kind === "sendspin") sendspin = true;
-    else if (p.kind === "airplay") airplay = true;
-    else if (p.kind === "group") {
-      const g = gm.get(p.id);
-      if ((g?.memberIds || []).some((m) => splitMemberId(m)?.kind === "sendspin")) sendspin = true;
-    }
+    if (p.kind === "airplay") airplay = true;
   }
-  return { sendspin, airplay };
+  return { airplay };
 }
 
 /** 主动唤醒目标设备(节流 + 非阻塞)。失败静默:下一轮还会来。 */
 async function wakeTargets(targets: Set<string>, flowName: string): Promise<void> {
   const need = wakeChannels(targets);
-  if (!need.sendspin && !need.airplay) return;
+  if (!need.airplay) return;
   const now = Date.now();
   if (now - lastWakeAt < WAKE_MIN_GAP_MS) return;
   lastWakeAt = now;
   const did: string[] = [];
-  if (need.sendspin) {
-    // 守卫(2026-09-25):尊重插件启用与 `autoDiscover` 开关 —— **配置即意志**。
-    // 插件没启用 / 用户关掉了「自动发现」时,音流也不主动拨号(否则就成了绕过配置的
-    // 后门);此时设备只能靠自己连入或手工 dial,等不到就按 waitTimeoutSec 走 timeout。
-    // (wakeSendspinDiscovery() 内部也做同样的守卫,这里是头一道,顺带给出可读的日志。)
-    let why = "";
-    try {
-      if (!isSendspinEnabled()) why = "sendspin 插件未启用";
-      else if (!readSendspinPluginConfig().autoDiscover) why = "autoDiscover 已关闭";
-    } catch { why = "读取 sendspin 插件配置失败"; }
-    if (why) {
-      log.debug(`[flow ${flowName}] 跳过 sendspin 唤醒:${why}`);
-    } else if (!dialSweepBusy) {
-      dialSweepBusy = true;
-      try {
-        // 一次调用完成两件事(①重建 browser 重发 PTR 查询 ②对名单里未在线的目标补
-        // 开重试窗口)。**必须串行 await**:wakeLogged 只让首轮打 info,而 RPC 是异步的
-        // —— 早先 fire-and-forget 时 did 还是空的,连「重扫」这条记录都攒不出来。
-        const r = await wakeSendspinDiscovery();
-        if (r.rescanned) did.push("sendspin 重扫");
-        if (r.rearmed.length) did.push(`sendspin 名单补枪 ×${r.rearmed.length}`);
-      } catch { /* 下一轮重来 */ } finally { dialSweepBusy = false; }
-    }
-  }
   if (need.airplay && !airplayRescanBusy) {
     airplayRescanBusy = true;
     void rescanAirPlayDevices()

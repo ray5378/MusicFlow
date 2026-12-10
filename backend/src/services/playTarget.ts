@@ -9,7 +9,7 @@
 //     tests/services/groupPeerAvailability.test.ts 的 7 例守卫)。
 //     所以 `available` 根本不能用来判断能不能播;真判据是**组内有没有在线成员**
 //     (`hasOnlineMember`,跨 kind:dlna 实时可达 or sendspin front ready 任一 ——
-//     与 group/protocolPlayer.playMedia 的裁决、group/watchdog 的悬挂判定同源同口径)。
+//     与 QueueController 起播前的复查同源同口径;A5 起 watchdog 已删,不再有第三个消费方)。
 //   - **AirPlay**:设备档案是**持久化**的,设备离线也仍留在列表里(可重命名/禁用),
 //     所以「档案存在」≠「能出声」。真判据是 discovery 的 `available`
 //     (90s 无 mDNS 刷新即置 false,读取时惰性过期 —— 见 discovery.ts 的 STALENESS_MS)。
@@ -31,7 +31,7 @@
 //    `无在线成员,无法播放`,idx 从 293 一路被推到 49(视感 = 疯狂切歌)。
 import { getGroupManager } from "./group/index.js";
 import { hasOnlineMember } from "./group/protocolPlayer.js";
-import { getAirPlayDevice } from "./airplay/discovery.js";
+import { getAirPlayDevice } from "./deviceRegistry/airplayDevices.js";
 
 export interface PlayTargetCheck {
   playable: boolean;

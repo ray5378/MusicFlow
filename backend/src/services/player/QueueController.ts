@@ -10,7 +10,9 @@ import { albums, deviceQueues, groupQueues, songs } from "../../db/schema.js";
 import { PlayMode, PlayerState, PlaybackState, QueueItem, QueueSnapshot } from "./types.js";
 import { UniversalPlayer } from "./UniversalPlayer.js";
 import { getPlayerController } from "./index.js";
-import { getEffectiveBaseUrl, clearCurrentMedia, getDevice, alignDeviceToPosition } from "../dlna/control.js";
+// [A3 2026-12-10] native DLNA 子树删除：base 取 baseUrl，设备在线态/对齐改走 MA 视图
+// 与 MA 的「起播即落位」（见 rejoinMembers）。
+import { getEffectiveBaseUrl } from "../baseUrl.js";
 import { resolveRendererDetailed, rendererResolveThrow } from "./bindings.js";
 import { PROTOCOL_AIRPLAY, PROTOCOL_DLNA, PROTOCOL_SENDSPIN } from "./protocols.js";
 import { getCachedPlayability } from "../source/online/streamFallback.js";
@@ -913,19 +915,11 @@ export class QueueController extends EventEmitter {
     rawPlayerId: string,
     rate: number,
   ): Promise<boolean> {
-    try {
-      const { sendspinGroupNameForPeer } = await import("../sendspin/playerCore.js");
-      const protoPeerId = this.players.get(playerId)?.playerId ?? rawPlayerId;
-      const groupName = sendspinGroupNameForPeer(protoPeerId);
-      if (!groupName) return false;
-      const { sendspinGroupSetPlaybackRate } = await import("../sendspin/index.js");
-      return await sendspinGroupSetPlaybackRate(groupName, rate);
-    } catch (e: any) {
-      log.warn(
-        `[QueueController][speed] ${playerId}: 热换通道异常，回落整泵重投: ${e?.message || e}`,
-      );
-      return false;
-    }
+    // [MA-Only 2026-12-10] 热换 sendspin 组泵倍速是 native 专属捷径（免整泵重投）。
+    // MA 是唯一渲染后端后本进程没有泵可改：倍速由 ma 播放器自身执行，这里恒
+    // 返回 false ⇒ 调用方走既有「整泵重投」兜底（与 native 走不通时同一条路径）。
+    void playerId; void rawPlayerId; void rate;
+    return false;
   }
 
   /** 归一化倍速（路由层入参校验用，避免把 0.9 这类值直接下发）。 */
@@ -1089,7 +1083,7 @@ export class QueueController extends EventEmitter {
    *  为什么需要它:上面那条"链路不可用期间不接受任何决策"的护栏把误切歌挡住了,
    *  代价是这段时间里没人推进队列 —— 必须有人负责把播放接回去,否则用户看到的是
    *  "卡住后彻底不动了"(比误切歌好,但仍然不对)。
-   *  姿势复用组离线看门狗(group/watchdog.ts):先在播则不重复 cast,cast 后把位置
+   *  姿势沿用已删的组离线看门狗:先在播则不重复 cast,cast 后把位置
    *  拉回离开时的秒数。 */
   private async resumeAfterLinkRecovery(deviceId: string): Promise<void> {
     const lost = this.linkLost.get(deviceId);
@@ -1194,24 +1188,10 @@ export class QueueController extends EventEmitter {
           log.warn(`[QueueController][idle_early] ${playerId}: IDLE 误报已撤销(pos=${Math.round(st.position)}/${Math.round(st.duration)}),继续播放`);
           return;
         }
-        // Fix-2A:复查**第二状态源** —— 共享组泵在推流 ⇒ 结构性不可能真停,设备
-        // IDLE 必为假象(pollCore 视图失配/链路抖动),撤销切歌。这不是替代
-        // pollState,而是给「复查也探到非 PLAYING」加一条反证通道:泵明明在推,
-        // 就不许把这一拍解释成曲目结束。安全网:泵若真卡死,本分支不触发
-        // (pumpActive=false),由既有 frozen 重投(:578)/stalled 复查(:693)路径
-        // 兜底推进 —— 不会「既不振荡也不推进」死锁。0527697 同源思路:共享组泵
-        // 即真状态源。动态 import 防环(QC ← sendspin/index)。
-        if (st) {
-          try {
-            const { sendspinGroupPumpActive } = await import("../sendspin/index.js");
-            const { sendspinGroupName } = await import("../sendspin/playerCore.js");
-            if (await sendspinGroupPumpActive(sendspinGroupName(id))) {
-              this.ctrls.get(id)?.resetTracker(playerId);
-              log.info(`IDLE 误报已撤销: group=${id} pumpActive=true (复查第二状态源:共享组泵在推流)`);
-              return;
-            }
-          } catch { /* 泵判活不可用 → 落回下方原复查结论,不放大故障 */ }
-        }
+        // [MA-Only 2026-12-10] 原 Fix-2A「第二状态源」读的是 native 共享组泵的
+        // pumpActive，随 sendspin 运行时删除。MA 下 group 的真实状态由
+        // readMaPlayerStatus（组从 leader 派生）给出，正是上面 pollState 的来源，
+        // 故不再有独立反证通道；设备真停依既有 frozen 重投 / stalled 复查兜底推进。
       } catch (e: any) {
         // Fix-2B:不对称保护补齐 —— 与上方 unavailable 分支同口径。pollState
         // 抛错(链路瞬断/子进程重启窗口)≠设备真停,异常不能被解释成曲目结束
@@ -2084,7 +2064,7 @@ export class QueueController extends EventEmitter {
    *  共同点:**不该切歌,只该把当前这首重新推起来**。切歌正是用户抱怨的"进度条归零 /
    *  曲目乱跳",所以恢复一律围绕当前曲做。
    *
-   *  位置校准复用组离线看门狗(group/watchdog.ts)的同款姿势:cast 会让设备从头播,
+   *  位置校准沿用已删的组离线看门狗的同款姿势:cast 会让设备从头播,
    *  所以 cast 之后再 seek 到目标位置。seek 失败不阻断 —— 至少已经重新出声了,
    *  比永远卡住强。seek 前必须 markSeekIssued:否则随后的重定位真空会被
    *  `idle_early` 判成"真结束"→ 又切歌(见 seekSettle.ts)。 */
@@ -2203,7 +2183,7 @@ export class QueueController extends EventEmitter {
     //     2026-09-25 真机:组零成员 + 大歌单,6 分钟空转 787 次 `无在线成员,无法播放`,
     //     idx 从 293 一路被推到 49(视感 = 疯狂切歌);
     //   • **不计失败**:队列保持 isActive「悬挂」,成员/设备回归后由 group watchdog 的
-    //     resumeActive 重新投递(见 group/watchdog.ts 的悬挂→恢复)。
+    //     resumeActive 重新投递(A5 起 watchdog 已删,恢复由 MA sync_group 承担)。
     // deviceId 是裸 id(QueueController 全程用裸 id 作 key,见 stripPlayerPrefix 注释)。
     {
       const chk = checkPlayTarget(deviceId);
@@ -2780,14 +2760,8 @@ export class QueueController extends EventEmitter {
     // 清队列同时清掉设备端的媒体缓存,避免 status 返回上一首残留(组场景清各成员)。
     // skipMediaClear:流转源端已被目标接管时只清队列数据,不能把目标端正在显示的
     // 媒体(同一成员)一并抹掉。
-    if (!opts?.skipMediaClear) {
-      const group = getGroupManager().get(playerId);
-      if (group) {
-        for (const d of group.memberIds) clearCurrentMedia(d);
-      } else {
-        clearCurrentMedia(playerId);
-      }
-    }
+    // [A3 2026-12-10] `clearCurrentMedia`（native DLNA 的设备媒体台账）随子树删除：
+    // MA-Only 下当前曲一律由 MA player 状态 + MF 权威队列派生，没有本进程台账可清。
     // 队列清空 → 预探测状态一并清掉。必须赶在发快照**之前**,
     // 否则下发的快照还带着已失效的 exhausted 提示。
     getPreProbeScheduler().clear(playerId);
@@ -3234,7 +3208,10 @@ export class QueueController extends EventEmitter {
     if (!item) return;
     const fullItem = await this.resolveItem(item);
     const baseUrl = getEffectiveBaseUrl();
-    const online = newMemberIds.filter(d => !!getDevice(d)?.available);
+    // [A3 2026-12-10] 在线判定改读 MA 台账视图（原 dlna/control.ts::getDevice().available）。
+    // 动态导入与 rejoinMembersAirplay 同构：避免 QC ← ma ← player 的静态边在某些加载序下成环。
+    const { isDlnaDeviceAvailable } = await import("../ma/dlnaDeviceView.js");
+    const online = newMemberIds.filter(d => isDlnaDeviceAvailable(d));
     if (online.length === 0) return;
     // leader 当前进度与播放态(组状态派生自 leader)。
     let position = 0;
@@ -3251,18 +3228,12 @@ export class QueueController extends EventEmitter {
         const outcome = resolveRendererDetailed(deviceId, PROTOCOL_DLNA);
         if (!outcome.ok) throw rendererResolveThrow(outcome.error);
         const p = outcome.resolved.player;
-        await p.playMedia(fullItem, baseUrl);
-        // cast 后立刻 seek 在部分渲染器(实测 HiVi)会静默失效,用校准 seek:
-        // 先等设备稳定 PLAYING,再以 leader 的"实时"位置为目标收敛。
-        let landed = position;
-        if (position > 0) {
-          landed = await alignDeviceToPosition(deviceId, position, {
-            getTargetSec: async () => {
-              const st = await getGroupStatus(groupId);
-              return typeof st.position === "number" && st.position > 0 ? st.position : position;
-            },
-          });
-        }
+        // [A3 2026-12-10] MA-Only：起点一次性编进 playMedia（MA `play_index(seek_position=N)`），
+        // 与 rejoinMembersAirplay 同款 —— native 的「起播后 SOAP Seek + 落位收敛」
+        // （alignDeviceToPosition）随 DLNA 子树删除；MA 的 cast 本身就「起播即落位」。
+        const startMs = position > 0 ? Math.round(position * 1000) : 0;
+        await p.playMedia(fullItem, baseUrl, startMs);
+        const landed = startMs / 1000;
         if (playState === "PAUSED_PLAYBACK") await p.pause();
         const pq = this.queues.get(deviceId);
         if (pq?.isActive) {
@@ -3294,7 +3265,7 @@ export class QueueController extends EventEmitter {
     const baseUrl = getEffectiveBaseUrl();
     // 动态导入:QC ← airplay/control ← dlna/control 的静态边在某些加载序下成环(TDZ),
     // 沿用 alignGroupMembers 同构。
-    const { getAirPlayStatus } = await import("../airplay/control.js");
+    const { getAirPlayStatus } = await import("../ma/airplayDeviceView.js");
     const { isAirPlayDeviceDisabled } = await import("../deviceRegistry/airplayRecords.js");
     const online = newMemberIds
       .filter(d => !isAirPlayDeviceDisabled(d) && getAirPlayStatus(d).available);

@@ -35,39 +35,21 @@ vi.mock("../../src/services/player/index.js", () => ({
 }));
 vi.mock("../../src/services/player/playbackSpeed.js", () => ({ getPlaybackSpeed: () => 1 }));
 vi.mock("../../src/services/player/playContext.js", () => ({ normalizePlayContext: vi.fn() }));
-vi.mock("../../src/services/sendspin/deviceState.js", () => ({
+// airplay/protocolPlayer 的静态依赖（MA 分支用不到，给空实现防真实模块副作用）。
+// getBridgePeerStatus 原路径的动态依赖：groupIdOfBridgeMember → null（无桥归属）。
+vi.mock("../../src/services/group/protocolPlayer.js", () => ({ groupIdOfBridgeMember: () => null }));
+
+vi.mock("../../src/services/deviceRegistry/deviceState.js", () => ({
   getDeviceVolumeState: (id: string) => st.deviceVolume!(id),
   saveDeviceVolumeState: () => undefined,
   DEFAULT_SENDSPIN_VOLUME: 100,
   listKnownDeviceIds: () => [] as string[],
   listDisabledDeviceIds: () => [] as string[],
 }));
-// airplay/protocolPlayer 的静态依赖（MA 分支用不到，给空实现防真实模块副作用）。
-vi.mock("../../src/services/airplay/control.js", () => ({
-  castToAirPlayDevice: vi.fn(),
-  getAirPlayMediaUri: vi.fn(),
-  getAirPlayStatus: vi.fn(),
-  isAirplayBridgeEnabled: () => false,
-  bridgePrepareDevice: vi.fn(),
-  bridgeStopDevice: vi.fn(),
-  bridgeManualDevice: vi.fn(),
-  selectAirPlayBridgeProtocol: vi.fn(),
-  pauseAirPlay: vi.fn(),
-  resumeAirPlay: vi.fn(),
-  seekAirPlay: vi.fn(),
-  setAirPlayVolume: vi.fn(),
-  stopAirPlay: vi.fn(),
-}));
-vi.mock("../../src/services/airplay/session.js", () => ({ createAirPlaySession: vi.fn() }));
-vi.mock("../../src/services/airplay/bridgeChannel.js", () => ({ bridgeSocketPath: () => "" }));
-vi.mock("../../src/services/airplay/metadata.js", () => ({ bridgeNowPlayingFromItem: vi.fn() }));
-// getBridgePeerStatus 原路径的动态依赖：groupIdOfBridgeMember → null（无桥归属）。
-vi.mock("../../src/services/sendspin/playerCore.js", () => ({ sendspinGroupName: (gid: string) => `ug:${gid}` }));
-vi.mock("../../src/services/group/protocolPlayer.js", () => ({ groupIdOfBridgeMember: () => null }));
 
 import { readMaPlayerVolume, peekMaPlayerVolume, setMaPlayerMute } from "../../src/services/ma/playerVolume.js";
-import { getSendspinDeviceVolumeLive } from "../../src/services/sendspin/peerVolume.js";
-import { getBridgePeerStatus } from "../../src/services/airplay/protocolPlayer.js";
+import { getSendspinDeviceVolumeLive } from "../../src/services/deviceRegistry/sendspinVolume.js";
+import { getBridgePeerStatus } from "../../src/services/ma/airplayDeviceView.js";
 
 beforeEach(() => {
   st.isMa = true;

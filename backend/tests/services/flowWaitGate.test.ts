@@ -41,9 +41,9 @@ vi.mock("../../src/services/peer.js", () => ({
     get: (p: string) => ({ name: p, available: true }),
   }),
 }));
-vi.mock("../../src/services/dlna/control.js", () => ({
-  refreshDevices: async () => {},
-  setDeviceVolume: async () => {},
+vi.mock("../../src/services/ma/dlnaDeviceView.js", () => ({
+  refreshDlnaDevices: async () => {},
+  setDlnaVolume: async () => {},
 }));
 vi.mock("../../src/services/queueCompat.js", () => ({
   getQueueManager: () => ({
@@ -64,12 +64,6 @@ vi.mock("../../src/services/plugin/fixedRecommend.js", () => ({
   isFixedRecommendPlaylist: () => false,
   ensureHomePlaylist: async () => ({ ok: true }),
 }));
-vi.mock("../../src/services/sendspin/index.js", () => ({
-  wakeSendspinDiscovery: async () => ({ rescanned: false, rearmed: [] }),
-  isSendspinEnabled: () => false,
-  readSendspinPluginConfig: () => ({ autoDiscover: false }),
-}));
-vi.mock("../../src/services/airplay/discovery.js", () => ({ rescanAirPlayDevices: async () => {} }));
 vi.mock("../../src/services/group/index.js", () => ({
   getGroupManager: () => ({ get: () => undefined }),
   splitMemberId: () => null,

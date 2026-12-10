@@ -25,10 +25,9 @@
 //      接线必须在(客户端/HA 卡片都以此端点为真源,路由被摘 = 三端集体回落)。
 //   R6 组装纯计算的门槛/快照校验字面量:随机位门槛 30、快照条数必须等于
 //      want(修「fixed 变少 ⇒ 补不满张数」的彻底修法)。
-//   R7 曲末收尾催轮询(v4.15.11):泵读 EOF 把 group.current 置空后,必须主动
-//      nudgePoll() 催一轮设备轮询(幂等、复用 poll→reportState→tracker 现成路径),
-//      否则队列 advance 只能干等 5s 轮询周期,/status 现场读泵拿到 STOPPED +
-//      冻结进度 + 空 media,用户看到「切歌瞬间暂停 2.8s」(240 实测)。
+//   R7 曲末收尾催轮询(v4.15.11):nudgePoll() 必须是公开入口且带幂等守卫
+//      (native 泵侧「EOF 后催一轮」那半条随 2026-12-10 A3 删除 —— 泵已不在本进程;
+//      入口本身仍被收尾路径复用,故只保留入口/幂等断言)。
 //   R8 曲末自适应轮询阈值(v4.15.11):近曲末提速判据必须是 max(45s, 15% 时长),
 //      不得退回固定 20s —— 泵受背压生产超前消费约 30s + 元数据时长虚高几秒,
 //      固定 20s 这一档永远进不去 ⇒ EOF 后干等满 5s 才 advance,空窗复发。
@@ -46,11 +45,9 @@ const root = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 const read = (rel) => stripComments(readFileSync(join(root, rel), "utf8"));
 
 const GROUP_PLAYER = "backend/src/services/group/protocolPlayer.ts";
-const DLNA_CONTROL = "backend/src/services/dlna/control.ts";
 const DB_INDEX = "backend/src/db/index.ts";
 const HOME_PRELOAD = "backend/src/routes/api/homePreload.ts";
 const HOME_SECTION = "backend/src/routes/api/homeRecommendSection.ts";
-const STREAM_ENGINE = "backend/src/services/sendspin/streamEngine.ts";
 const QUEUE_CONTROLLER = "backend/src/services/player/QueueController.ts";
 
 const failures = [];
@@ -76,13 +73,9 @@ function lineAfter(ls, needle, skip = 0) {
 
 const gp = read(GROUP_PLAYER);
 const gpLines = lines(gp);
-const dlna = read(DLNA_CONTROL);
-const dlnaLines = lines(dlna);
 const dbi = read(DB_INDEX);
 const hp = read(HOME_PRELOAD);
 const hs = read(HOME_SECTION);
-const se = read(STREAM_ENGINE);
-const seLines = lines(se);
 const qc = read(QUEUE_CONTROLLER);
 const qcLines = lines(qc);
 
@@ -103,18 +96,9 @@ check("R2a bridgeLeadContentSec 不得回流(二次扣 lead ⇒ 进度恒落后 
 // createMaGroupPlayer().pollState()（其 display/position 口径在 ma/player.ts 内）。
 
 // ---------------------------------------------------------------------------
-console.log("R3 DLNA RelTime 判死(dlna/control.ts)");
-// ---------------------------------------------------------------------------
-check("R3a devicePosReported 标志位在(仅真报正 RelTime 才置真)",
-  dlnaLines.some((l) => l.includes("if (rawStreamPos > 0) devicePosReported = true;")),
-  "MUZO/Linkplay 恒回 0 的转码流必须被判不可信");
-check("R3b 可信基线采样必须先过 devicePosReported 门",
-  dlnaLines.some((l) => l.includes("if (devicePosReported && state.position > 0) {")),
-  "丢了标志位门 ⇒ castContentOffsetSec 被当读数,进度冻住");
-check("R3c 无基线就地播种以偏移为锚(重投后不冻在偏移值)",
-  dlnaLines.some((l) => l.includes("positionEstimates.set(deviceId, { pos: Math.max(0, state.position), at: sampledAt")),
-  "播种回到 pos: 0 ⇒ 重投/seek 后进度从 0 重新外推");
-
+// R3（DLNA RelTime 判死 / devicePosReported / 可信基线采样）已于 2026-12-10 A3 移除：
+// native DLNA 传输整树删除，位置真相改由 MA player 的 position/duration 提供，
+// 本仓不再有「设备报位是否可信」的判定链可回归。
 // ---------------------------------------------------------------------------
 console.log("R4 playlist_songs 复合索引(db/index.ts)");
 // ---------------------------------------------------------------------------
@@ -146,16 +130,11 @@ check("R6c 快照采纳必须条数恰等 want(修「fixed 变少 ⇒ 补不满�
   "条数校验丢了 ⇒ 配置变更后该补的张数补不满");
 
 // ---------------------------------------------------------------------------
-console.log("R7 曲末收尾催轮询(streamEngine.ts / QueueController.ts)");
+console.log("R7 曲末收尾催轮询入口(QueueController.ts)");
 // ---------------------------------------------------------------------------
-// 泵读 EOF 置空 current 后 pollState 立刻报 IDLE;队列 advance 靠设备轮询推进。
-// 必须在同一收尾窗口主动催一轮,否则 /status 空窗 2.8s 显示 STOPPED + 冻结进度。
-const currentNullIdx = seLines.findIndex((l) => l.includes("this.group.current = null;"));
-const windowAfter = currentNullIdx >= 0 ? seLines.slice(currentNullIdx, currentNullIdx + 16) : [];
-check("R7a 泵置空 current 后同窗口催一轮 nudgePoll",
-  windowAfter.some((l) => l.includes("getQueueController().nudgePoll()")),
-  "current=null 后不催 ⇒ 队列 advance 干等 5s,切歌瞬间显示暂停(240 实测 2.8s 空窗)");
-check("R7b nudgePoll 走公开入口且幂等守卫在(QueueController.ts)",
+// [2026-12-10 A3] native 泵侧的「EOF 后催一轮」随 sendspin 运行时删除;
+// 入口与幂等守卫仍被收尾路径复用,继续钉住。
+check("R7a nudgePoll 走公开入口且幂等守卫在(QueueController.ts)",
   qcLines.some((l) => l.includes("nudgePoll(): void {")) &&
     qcLines.some((l) => l.includes("if (!tick || this.pollBusy) return;")),
   "nudgePoll 被删/去掉幂等守卫 ⇒ 催轮询失效或轮询重入");

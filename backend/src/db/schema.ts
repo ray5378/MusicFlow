@@ -426,20 +426,6 @@ export const playerGroups = sqliteTable("player_groups", {
   memberIds: text("member_ids").notNull().default("[]"), // dlna deviceId[] serialized
   // 组级音量:独立于成员设备音量,空组/全离线也持久。新建未改过=20(用户定稿)。
   volume: integer("volume").notNull().default(20),
-  // 群组 A/V 延迟补偿(v4.8.0 起**按成员**存):member id(airplay:<deviceId> /
-  // sendspin:<clientId>,与 memberIds 完全同源)→ ms 的 JSON map。语义:**正数 = 该设备
-  // 更晚出声,负数 = 该设备更早出声**。组里每个播放器独立一格,不再按协议(AP1/AP2/
-  // Sendspin)一刀切 —— 同协议的两台音箱抵达延迟也可以不同。
-  //   airplay 成员   → 桥投递时戳位移(随桥会话建立锚定 ⇒ 改完要重建桥才生效)
-  //   sendspin 成员 → pushFrame 下发戳偏移(帧级,真·实时)
-  // 取值口/写路径见 services/group/delayCalib.ts(按成员 id 查表)。
-  memberDelaysJson: text("member_delays_json").notNull().default("{}"),
-  // 混合组切歌等待的组级覆盖(ms,v4.8.6):混合组(桥 + 直连成员并存)锚点 lead 的
-  // **用户覆盖值**。NULL/0 = 自动(全局默认 BRIDGE_MIXED_GROUP_ANCHOR_LEAD_MS,env 可调,
-  // 见 sendspin/constants.ts);>0 = 用户值。只被混合组锚点分支消费(streamEngine 重锚),
-  // 纯桥组深锚分支与非桥分支不读它。子进程读它**绕过 cache 直查**(见 delayCalib.
-  // mixedAnchorLeadUsOf 的注释:delayCalib cache 无失效广播,子进程会陈旧)。
-  mixedAnchorLeadMs: integer("mixed_anchor_lead_ms"),
   createdAt: text("created_at").default(""),
   updatedAt: text("updated_at").default(""),
 });

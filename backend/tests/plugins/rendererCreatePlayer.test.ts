@@ -33,46 +33,23 @@ vi.mock("../../src/services/ma/player.js", () => ({
   listMaDevices: () => [],
 }));
 
-vi.mock("../../src/services/dlna/control.js", () => ({
+  // [A3 2026-12-10] 原 services/dlna/control.js 的 mock 已按新归属拆分；以下导出随 native DLNA 子树删除，mock 一并移除：createDlnaProtocolPlayer
+vi.mock("../../src/services/deviceRegistry/index.js", () => ({
   getCachedDevices: () => H.dlna,
-  createDlnaProtocolPlayer: (id: string) => {
-    H.made.push(`dlna:${id}`);
-    return { playerId: `dlna:${id}` };
-  },
 }));
 
-vi.mock("../../src/services/dlna/discovery.js", () => ({
-  markStaleDevices: (x: any) => x,
-}));
+// [A3 2026-12-10] 已删除模块 services/dlna/discovery.js 的 mock 一并移除。
 
-vi.mock("../../src/services/airplay/control.js", () => ({
+// 2026-12-10 A3：airplay 归属校验改读 MA 台账视图（native 设备表已删）。
+vi.mock("../../src/services/ma/airplayDeviceView.js", () => ({
   listAirPlayDevices: () => H.ap,
-  hasAirPlayDevice: (id: string) => H.ap.some((d) => d.id === id),
+  hasAirPlayDevice: (id: string) => H.ap.some((d: any) => d.id === id),
 }));
 
-vi.mock("../../src/services/airplay/protocolPlayer.js", () => ({
-  createAirPlayPlayerForDevice: (id: string) => {
-    H.made.push(`airplay:${id}`);
-    return { playerId: `airplay:${id}` };
-  },
-}));
 
-vi.mock("../../src/services/sendspin/control.js", () => ({
-  listSendspinPlayers: async () => [],
-  castSendspin: async () => ({ mediaUri: "" }),
-  controlSendspin: async () => undefined,
-}));
 
-vi.mock("../../src/services/sendspin/index.js", () => ({
-  isSendspinClientKnown: (id: string) => H.spin.has(id),
-}));
 
-vi.mock("../../src/services/sendspin/protocolPlayer.js", () => ({
-  createSendspinProtocolPlayer: (id: string) => {
-    H.made.push(`sendspin:${id}`);
-    return { playerId: `sendspin:${id}` };
-  },
-}));
+
 
 import { dlnaRendererPlugin } from "../../src/services/plugin/renderers/dlna.js";
 import { airplayRendererPlugin } from "../../src/services/plugin/renderers/airplay.js";

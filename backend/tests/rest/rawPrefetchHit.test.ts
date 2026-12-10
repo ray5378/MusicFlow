@@ -24,7 +24,7 @@ const readSrc = (rel: string) => fs.readFileSync(path.join(SRC_DIR, rel), "utf8"
 describe("raw 回环取源:预取命中提示(sid)契约", () => {
   it("带 songId ⇒ 追加 &sid= 且百分号编码;token 仍可回解原 url", async () => {
     const { loopbackRawStreamUrl, resolveRawStreamToken } = await import(
-      "../../src/services/dlna/control.js"
+      "../../src/services/source/loopbackStream.js"
     );
     const url = loopbackRawStreamUrl("https://cdn.example.com/a.flac", { A: "b" }, "song/id 1");
     expect(url).toContain("?raw=1&sid=song%2Fid%201");
@@ -35,14 +35,14 @@ describe("raw 回环取源:预取命中提示(sid)契约", () => {
   });
 
   it("不带 songId ⇒ URL 与旧实现逐字节一致(不出现 sid)", async () => {
-    const { loopbackRawStreamUrl } = await import("../../src/services/dlna/control.js");
+    const { loopbackRawStreamUrl } = await import("../../src/services/source/loopbackStream.js");
     const url = loopbackRawStreamUrl("https://cdn.example.com/a.flac");
     expect(url).not.toContain("sid=");
     expect(url).toMatch(/\/rest\/dlna\/stream\/[0-9a-f]{32}\?raw=1$/);
   });
 
   it("空字符串 songId 视为未提供(不产生悬空 sid=)", async () => {
-    const { loopbackRawStreamUrl } = await import("../../src/services/dlna/control.js");
+    const { loopbackRawStreamUrl } = await import("../../src/services/source/loopbackStream.js");
     const url = loopbackRawStreamUrl("https://cdn.example.com/a.flac", {}, "");
     expect(url).not.toContain("sid=");
   });

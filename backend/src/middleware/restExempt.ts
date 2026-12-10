@@ -24,7 +24,6 @@
 // scripts/check-airplay-stream-auth.mjs 钉住清单形态与三条 handler 的自校验接线。
 export const REST_AUTH_EXEMPT_MARKERS = [
   "/dlna/stream/",
-  "/airplay/stream/",
   "/membuf/",
   "/smbstream/",
 ] as const;

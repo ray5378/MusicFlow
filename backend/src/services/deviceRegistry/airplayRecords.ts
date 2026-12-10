@@ -13,7 +13,7 @@
 //   注入（与 dlnaRecords 的 setDeviceRuntimeCleanup 同款依赖反转）；类型仍用
 //   `import type`（守卫放行类型导入）。
 import { sqlite } from "../../db/index.js";
-import type { AirPlayDevice } from "../airplay/discovery.js";
+import type { AirPlayDevice } from "./airplayDevices.js";
 import { createLogger } from "../../utils/logger.js";
 
 const log = createLogger("airplay-records");

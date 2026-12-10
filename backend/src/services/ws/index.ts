@@ -36,11 +36,10 @@ import { WebSocketServer, WebSocket } from "ws";
 import { getEventManager } from "../dlnaEventing.js";
 import { deviceEvents } from "../deviceEvents.js";
 import { getQueueManager } from "../queueCompat.js";
-import {
-  getCachedDevices,
-  getDeviceStatus,
-  getCurrentMedia,
-} from "../dlna/control.js";
+// [A3 2026-12-10] 台账读 deviceRegistry、设备状态读 MA 视图；`getCurrentMedia`（native
+// DLNA 设备媒体台账）随子树删除 —— 当前曲一律由 MA 状态 + MF 权威队列派生。
+import { getCachedDevices } from "../deviceRegistry/index.js";
+import { getDlnaDeviceStatus as getDeviceStatus } from "../ma/dlnaDeviceView.js";
 import { getPeerManager } from "../peer.js";
 import { getQueueController } from "../player/index.js";
 import { getGroupManager } from "../group/index.js";
@@ -238,7 +237,7 @@ function subscribeAndForward(ws: WebSocket): () => void {
     // 可听显示延迟(4.11.12):上一首还可听时,WS 推送的媒体/进度也必须是旧曲,
     // 否则 Web/HA 会在上一首没播完时先显示下一首封面歌名。
     const hold = getQueueController()?.displayHoldState?.(deviceId);
-    const media = hold ? hold.media : getCurrentMedia(deviceId);
+    const media = hold?.media;
     // 显示口径:桥组带 displayPosition(真实 + 设备 lead),判定/库内仍用 position。
       // [2026-11-27] hold 期间 state 必须一并变成 PLAYING:hold 的前提就是「旧曲还在响」
       //   (QueueController.setDisplayHold 只在旧曲还有内容没响完时设,任何传输操作都会清),

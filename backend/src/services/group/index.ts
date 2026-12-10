@@ -13,20 +13,14 @@ import { v4 as uuidv4 } from "uuid";
 import { eq } from "drizzle-orm";
 import { db } from "../../db/index.js";
 import { playerGroups } from "../../db/schema.js";
-import { getCachedDevices } from "../dlna/control.js";
-import { getAirPlayStatus, hasAirPlayDevice } from "../airplay/control.js";
+import { getCachedDevices } from "../deviceRegistry/index.js";
+import { getAirPlayStatus, hasAirPlayDevice } from "../ma/airplayDeviceView.js";
 import { isAirPlayDeviceDisabled } from "../deviceRegistry/airplayRecords.js";
-// 命名空间导入专供 AP2 准入判据的「替身兼容」读取(见 airplaySelectable 注释):
-// 命名绑定在 vi.mock 工厂缺该导出时会**抛错**,命名空间属性读取才是 undefined。
-import * as airplayControlNs from "../airplay/control.js";
-import { getServer as getSendspinServer } from "../sendspin/runtime.js";
-import { sendspinSupervisor } from "../sendspin/supervisor.js";
-import { getSendspinDeviceVolume } from "../sendspin/peerVolume.js";
+import { getSendspinDeviceVolume } from "../deviceRegistry/sendspinVolume.js";
 import { isMaBackend } from "../ma/config.js";
 import { getMaDeviceSync } from "../ma/runtime.js";
 import { peekMaPlayerVolume } from "../ma/playerVolume.js";
 import { createLogger } from "../../utils/logger.js";
-import { getMemberDelays } from "./delayCalib.js";
 
 /** 成员 kind:airplay / sendspin / dlna(仅历史数据可解析,**新提交一律拒收**,
  *  2026-10-24 起 DLNA 禁止入组 —— 设备自拉流无共享时间线)。 */
@@ -58,29 +52,15 @@ export function splitMemberId(m: string): { kind: GroupMemberKind; id: string } 
 
 const log = createLogger("group");
 
-/** 「可选」判据的兼容封装。
+/** 「可选」判据（MA-Only）。
  *
- *  **判据本身只有一处**:`airplay/control.ts::selectableOf`(经
- *  `isAirPlayMemberSelectable` 导出)。群组准入必须调它,不得另写一套
- *  (否则「前端过滤了、API 直调仍能塞进去」,或者两处判据漂移)。
- *
- *  这里只兜「该导出在替身里不存在」这一种情况:仓库里多条既有用例对
- *  `airplay/control.js` 用 `vi.mock` 工厂只返回少数几个导出,而 Vite 的模块替身
- *  对**未定义的导出做属性读取会直接抛错**(不是 undefined) —— 若不管,这些用例会
- *  在 import 阶段集体炸掉。生产路径永远是真实实现,永远走上面的真函数。 */
-function resolveAirPlaySelectableGate(): (deviceId: string) => boolean {
-  try {
-    const fn = (airplayControlNs as { isAirPlayMemberSelectable?: unknown }).isAirPlayMemberSelectable;
-    return typeof fn === "function" ? (fn as (deviceId: string) => boolean) : () => true;
-  } catch {
-    return () => true;
-  }
-}
+ *  native 传输删除后，AP2 配对/加密/传输模式都归 MA provider，MF 侧唯一的准入条件
+ *  是「台账里没被用户禁用」—— 与 `deviceRegistry/airplayRecords.ts::isAirPlayDeviceDisabled`
+ *  同源，不再存在第二套判据。 */
+const airplaySelectable = (deviceId: string): boolean => !isAirPlayDeviceDisabled(deviceId);
 
-const airplaySelectable: (deviceId: string) => boolean = resolveAirPlaySelectableGate();
-
-/** 未配对 AP2 的准入文案(与 control.ts::getAirPlayCastGateError 同源语义)。 */
-const AP2_PAIR_HINT = "需要先在播放器页完成 AirPlay 2 配对";
+/** 设备不可选的准入文案。 */
+const AP2_PAIR_HINT = "已被禁用";
 
 /** 新建组默认音量(用户定稿 2026-09-23):未手动改过前保持 20。 */
 export const DEFAULT_GROUP_VOLUME = 20;
@@ -109,19 +89,6 @@ export interface GroupMemberInfo {
 
 export interface PlayerGroupWithMembers extends PlayerGroup {
   members: GroupMemberInfo[];
-  /** 延迟补偿回显(ms,**按成员**):member id → ms。**正数 = 该设备更晚出声,负数 = 更早**。
-   *  只在「读视图」里带出(不写进 PlayerGroup/persist),避免与落库路径耦合 ——
-   *  见 G11:实体带上延迟字段会被 persist 的整行 upsert 冲回默认值。 */
-  memberDelays: Record<string, number>;
-}
-
-/** 读视图附加的延迟补偿字段(供前端回显;按成员,没设过的成员不在 map 里)。 */
-function delayView(id: string): {
-  memberDelays: Record<string, number>;
-} {
-  return {
-    memberDelays: getMemberDelays(id),
-  };
 }
 
 const GROUP_NAME_MAX = 50;
@@ -180,11 +147,11 @@ export class GroupManager extends EventEmitter {
 
   getWithMembers(id: string): PlayerGroupWithMembers | undefined {
     const g = this.groups.get(id);
-    return g ? { ...g, members: this.resolveMembers(g.memberIds), ...delayView(g.id) } : undefined;
+    return g ? { ...g, members: this.resolveMembers(g.memberIds) } : undefined;
   }
 
   listWithMembers(): PlayerGroupWithMembers[] {
-    return this.list().map(g => ({ ...g, members: this.resolveMembers(g.memberIds), ...delayView(g.id) }));
+    return this.list().map(g => ({ ...g, members: this.resolveMembers(g.memberIds) }));
   }
 
   /** 某用户自己的组(含成员详情)。管理员传入空串返回全量。 */
@@ -192,7 +159,6 @@ export class GroupManager extends EventEmitter {
     return this.listForOwner(ownerUserId).map(g => ({
       ...g,
       members: this.resolveMembers(g.memberIds),
-      ...delayView(g.id),
     }));
   }
 
@@ -361,7 +327,7 @@ export class GroupManager extends EventEmitter {
     // 否则会恒离线且只显示裸 clientId(2026-12-08 真机)。
     if (isMaBackend()) {
       // sendspin 的设备 id 在 MA 里可能带 `spb_` 前缀，按归一后的写法比对（与 ma/devices 同口径）。
-      const norm = (v: string): string => v.trim().toLowerCase().replace(/^spb[_-]/, "");
+      const norm = (v: unknown): string => String(v ?? "").trim().toLowerCase().replace(/^spb[_-]/, "");
       const want = norm(clientId);
       const hit = getMaDeviceSync()?.currentDevices?.find(
         (d) => d.kind === "sendspin" && (norm(d.deviceId) === want || norm(d.protocolId) === want),
@@ -374,17 +340,6 @@ export class GroupManager extends EventEmitter {
         return { name: hit.name || clientId, available: hit.available !== false, volume: mv?.volume ?? vol.volume, muted: mv?.muted ?? vol.muted };
       }
     }
-    try {
-      const srv = getSendspinServer();
-      if (srv) {
-        const c = srv.clients.get(clientId);
-        if (c) return { name: (c as any).name || clientId, available: (c as any).ready !== false, volume: vol.volume, muted: vol.muted };
-      }
-      if (sendspinSupervisor.isRunning()) {
-        const mc = sendspinSupervisor.mirror.clients.get(clientId);
-        if (mc) return { name: (mc as any).name || clientId, available: (mc as any).ready !== false, volume: vol.volume, muted: vol.muted };
-      }
-    } catch { /* 解析失败即离线占位 */ }
     return { name: clientId, available: false, volume: vol.volume, muted: vol.muted };
   }
 
@@ -435,7 +390,7 @@ export class GroupManager extends EventEmitter {
         // 按用户规则 2 处理:不摘组,播放回落 AP1,设备视图标「需重新配对」。
         // AP1-only 设备(supportsAp2=false)恒可用,不受此门影响(规则 3)。
         if (!airplaySelectable(split.id)) {
-          throw new Error(`设备 ${m} ${AP2_PAIR_HINT}后才能加入群组`);
+          throw new Error(`设备 ${m} ${AP2_PAIR_HINT}，无法加入群组`);
         }
         continue;
       }

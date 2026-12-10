@@ -19,29 +19,45 @@ beforeAll(() => {
   `);
 });
 
-vi.mock("../../src/services/dlna/control.js", () => ({
+vi.mock("../../src/services/deviceRegistry/index.js", () => ({
   getCachedDevices: () => [],
 }));
 
-const AIRPLAY_FIXTURES: Record<string, { name: string; available: boolean }> = {
+const AIRPLAY_FIXTURES = vi.hoisted(() => ({
   a1: { name: "客厅音响", available: true },
   a2: { name: "卧室音响", available: false },
   a3: { name: "书房音响", available: true },
-};
+} as Record<string, { name: string; available: boolean }>));
 
-vi.mock("../../src/services/airplay/control.js", () => ({
-  hasAirPlayDevice: (id: string) => id in AIRPLAY_FIXTURES,
-  isAirPlayDeviceDisabled: () => false,
+// 2026-12-10 阶段二 A3：airplay 整树删除后，设备档案改由 deviceRegistry 持有、
+// 状态视图改由 ma/airplayDeviceView 投影（原 mock 目标 services/airplay/control 已不存在）。
+vi.mock("../../src/services/deviceRegistry/airplayDevices.js", async (io) => ({
+  ...(await io<any>()),
+  getAirPlayDevice: (id: string) =>
+    AIRPLAY_FIXTURES[id]
+      ? { id, name: AIRPLAY_FIXTURES[id].name, available: AIRPLAY_FIXTURES[id].available, disabled: false }
+      : undefined,
+  getAirPlayDevices: () =>
+    Object.entries(AIRPLAY_FIXTURES).map(([id, f]) => ({ id, name: f.name, available: f.available, disabled: false })),
+}));
+
+vi.mock("../../src/services/ma/airplayDeviceView.js", async (io) => ({
+  ...(await io<any>()),
   getAirPlayStatus: (id: string) => ({
     available: AIRPLAY_FIXTURES[id]?.available ?? false,
     name: AIRPLAY_FIXTURES[id]?.name ?? id,
-    playbackState: "idle",
-    position: 0,
-    duration: 0,
     volume: 50,
     muted: false,
   }),
+  hasAirPlayDevice: (id: string) => id in AIRPLAY_FIXTURES,
 }));
+vi.mock("../../src/services/deviceRegistry/sendspinVolume.js", () => ({
+  getSendspinDeviceVolume: () => ({ volume: 42, muted: true, online: false }),
+  getSendspinDeviceVolumeLive: async () => ({ volume: 42, muted: true, online: false }),
+  attachSendspinPeerVolumes: (peers: any[]) => peers,
+}));
+
+
 
 describe("GroupManager", () => {
   let gm: GroupManager;

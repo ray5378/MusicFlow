@@ -36,10 +36,9 @@ interface MemberCandidate {
 }
 
 async function memberCandidates(key: string, ctx: PlayerPageContext): Promise<MemberCandidate[]> {
-  const [{ listAirPlayDevices }, { getSendspinFront }, deviceState, { getGroupManager }] = await Promise.all([
-    import("../../airplay/control.js"),
-    import("../../sendspin/index.js"),
-    import("../../sendspin/deviceState.js"),
+  const [{ listAirPlayDevices }, deviceState, { getGroupManager }] = await Promise.all([
+    import("../../ma/airplayDeviceView.js"),
+    import("../../deviceRegistry/deviceState.js"),
     import("../../group/index.js"),
   ]);
   // key = group-members 或 group-members:<当前编辑组 id>:编辑时不算「已在当前组」。
@@ -78,21 +77,6 @@ async function memberCandidates(key: string, ctx: PlayerPageContext): Promise<Me
         offline: d.available === false,
         groups: groupsOf(value),
       });
-    }
-  } else {
-    const srv: any = getSendspinFront();
-    if (srv) {
-      for (const conn of srv.clients.values()) {
-        if (!conn.clientId) continue;
-        onlineIds.add(conn.clientId);
-        const value = `sendspin:${conn.clientId}`;
-        out.push({
-          label: conn.name || conn.clientId,
-          value,
-          offline: false,
-          groups: groupsOf(value),
-        });
-      }
     }
   }
   // 已知但离线的 Sendspin(后端允许离线成员):旧页候选里可见并标「离线」。
@@ -147,20 +131,14 @@ export const groupPagePlugin: PlayerPagePlugin = {
   },
 
   async rows(_moduleId: string, ctx: PlayerPageContext): Promise<PlayerPageRow[]> {
-    const [{ getGroupManager }, { getMemberDelays, GROUP_DELAY_MAX_MS, GROUP_DELAY_MIN_MS, GROUP_DELAY_STEP_MS }, { isGroupDelayTestActive }, { listAirPlayDevices }] =
-      await Promise.all([
-        import("../../group/index.js"),
-        import("../../group/delayCalib.js"),
-        import("../../group/delayTest.js"),
-        import("../../airplay/control.js"),
-      ]);
+    const [{ getGroupManager }, { listAirPlayDevices }] = await Promise.all([
+      import("../../group/index.js"),
+      import("../../ma/airplayDeviceView.js"),
+    ]);
     const gm = getGroupManager();
     const groups = ctx.isAdmin ? gm.listWithMembers() : gm.listWithMembersForOwner(ctx.userId);
     return groups.map((g) => {
-      const delays = getMemberDelays(g.id);
       const online = g.members.filter((m: any) => m.available).length;
-      // 「测试延迟」是开/关两态:运行中必须能停,且回显真实运行态(刷新页面也不丢)。
-      const delayTestRunning = isGroupDelayTestActive(g.id);
       const actions: PlayerPageRow["actions"] = [];
       if (ctx.perms.use) {
         if (g.memberIds.length > 0) {
@@ -196,18 +174,6 @@ export const groupPagePlugin: PlayerPagePlugin = {
             });
           }
         }
-        actions.push({
-          key: "delay-test",
-          labelKey: delayTestRunning ? "groups.delayTestStop" : "groups.delayTestStart",
-          icon: "AudioLines",
-          ...(delayTestRunning ? {} : { confirmKey: "groups.delayTestStart" }),
-          disabled: online === 0 && !delayTestRunning,
-          request: {
-            method: "POST",
-            url: `/v1/groups/${encodeURIComponent(g.id)}/delay-test${delayTestRunning ? "/stop" : ""}`,
-          },
-          successKey: delayTestRunning ? "groups.delayTestStopped" : "groups.delayTestStarted",
-        });
         actions.push({
           key: "switch",
           labelKey: "groups.switchTo",
@@ -264,32 +230,13 @@ export const groupPagePlugin: PlayerPagePlugin = {
         children: g.members.map((m) => ({
           key: `${g.id}:${m.deviceId}`,
           title: m.name,
-          subtitle: `${delays[m.deviceId] ?? 0} ms`,
+          subtitle: m.deviceId,
           icon: "Speaker",
           available: !!m.available,
           tags: [
             ...(m.available ? [] : [{ textKey: "groups.offline", type: "warning" as const }]),
           ],
-          actions: ctx.perms.use ? [{
-            key: "delay",
-            labelKey: "groups.delayMemberTitle",
-            icon: "Clock",
-            dialog: {
-              titleKey: "groups.delayMemberTitle",
-              fields: [{
-                key: "ms", labelKey: "groups.delayMemberLabel", type: "number",
-                min: GROUP_DELAY_MIN_MS, max: GROUP_DELAY_MAX_MS, step: GROUP_DELAY_STEP_MS,
-                defaultValue: delays[m.deviceId] ?? 0, helpKey: "groups.delayMemberHint",
-                resetKey: "groups.delayReset",
-              }],
-            },
-            request: {
-              method: "PUT",
-              url: `/v1/groups/${encodeURIComponent(g.id)}/delays`,
-              body: { memberId: m.deviceId, ms: "{{ms}}" },
-            },
-            successKey: "groups.delaySaved",
-          }] : [],
+          actions: [],
         })),
       };
     });

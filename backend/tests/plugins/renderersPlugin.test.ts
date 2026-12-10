@@ -15,8 +15,6 @@ const h = vi.hoisted(() => ({
   effectiveBaseUrl: "http://192.168.1.5:46400" as string | null,
   castToDevice: vi.fn(),
   deviceDisplayName: vi.fn((d: any) => `disp:${d.id}`),
-  // dlna/discovery
-  markStaleDevices: vi.fn((list: any[]) => list),
   // airplay/control
   airplayDevices: [] as any[],
   castToAirPlayDevice: vi.fn(),
@@ -43,32 +41,33 @@ vi.mock("../../src/services/ma/config.js", () => ({
   isMaBackend: () => true,
 }));
 
-vi.mock("../../src/services/dlna/control.js", () => ({
+  // [A3 2026-12-10] 原 services/dlna/control.js 的 mock 已按新归属拆分；以下导出随 native DLNA 子树删除，mock 一并移除：castToDevice, pauseDevice, playDevice, seekDevice, stopDevice
+vi.mock("../../src/services/deviceRegistry/index.js", () => ({
   getCachedDevices: () => h.cachedDevices,
-  getEffectiveBaseUrl: () => h.effectiveBaseUrl,
-  castToDevice: h.castToDevice,
+}));
+vi.mock("../../src/services/deviceRegistry/dlnaRecords.js", () => ({
   deviceDisplayName: h.deviceDisplayName,
-  playDevice: h.playDevice,
-  pauseDevice: h.pauseDevice,
-  stopDevice: h.stopDevice,
-  seekDevice: h.seekDevice,
-  setDeviceVolume: h.setDeviceVolume,
+}));
+vi.mock("../../src/services/baseUrl.js", () => ({
+  getEffectiveBaseUrl: () => h.effectiveBaseUrl,
+}));
+vi.mock("../../src/services/ma/dlnaDeviceView.js", () => ({
+  // [A3 2026-12-10] 设备视图统一由 ma/dlnaDeviceView 提供（内置陈旧标记），
+  // 渲染器的 discover/getDevices 都读它；底层仍是 deviceRegistry 台账。
+  listDlnaDevices: () => h.cachedDevices,
+  setDlnaVolume: h.setDeviceVolume,
 }));
 
-vi.mock("../../src/services/dlna/discovery.js", () => ({
-  markStaleDevices: h.markStaleDevices,
-}));
+// [A3 2026-12-10] 已删除模块 services/dlna/discovery.js 的 mock 一并移除。
 
-vi.mock("../../src/services/airplay/control.js", () => ({
+// 2026-12-10 A3：airplay 设备视图已从 services/airplay/* 移到 ma/airplayDeviceView
+// （native 发现/会话层整树删除，台账由 MA 同步写回）。
+vi.mock("../../src/services/ma/airplayDeviceView.js", () => ({
   listAirPlayDevices: () => h.airplayDevices,
-  castToAirPlayDevice: h.castToAirPlayDevice,
-  pauseAirPlay: h.pauseAirPlay,
-  resumeAirPlay: h.resumeAirPlay,
-  stopAirPlay: h.stopAirPlay,
-  seekAirPlay: h.seekAirPlay,
-  setAirPlayVolume: h.setAirPlayVolume,
-  setAirPlayMuted: h.setAirPlayMuted,
+  hasAirPlayDevice: (id: string) => h.airplayDevices.some((d: any) => d.id === id),
+  getAirPlayStatus: (id: string) => ({ available: false, name: id }),
 }));
+
 
 vi.mock("../../src/services/audio/pipeline.js", () => ({
   resolveDlnaOutput: h.resolveDlnaOutput,
@@ -109,7 +108,6 @@ beforeEach(() => {
   h.cachedDevices = [];
   h.airplayDevices = [];
   h.effectiveBaseUrl = "http://192.168.1.5:46400";
-  h.markStaleDevices.mockImplementation((list: any[]) => list);
   h.deviceDisplayName.mockImplementation((d: any) => `disp:${d.id}`);
   h.resolveDlnaOutput.mockImplementation((suffix: string | null) => ({ mime: `mime:${suffix}` }));
   sqlite.prepare("DELETE FROM songs").run();
@@ -141,14 +139,12 @@ describe("DLNA 渲染器插件 manifest(适配层契约,不是设备实现)", ()
 });
 
 describe("DLNA 渲染器 discover:设备投影", () => {
-  it("先 markStaleDevices(getCachedDevices()) 再投影,字段一一对齐", async () => {
+  it("listDlnaDevices() 结果逐台投影,字段一一对齐", async () => {
     h.cachedDevices = [
       { id: "d1", available: true, manufacturer: "HiVi", model: "H5", renderingControlUrl: "http://x/rc", alias: "主卧" },
       { id: "d2", available: false, manufacturer: "", model: "", renderingControlUrl: "", alias: "" },
     ];
     const list = await dlnaRendererPlugin.discover();
-    expect(h.markStaleDevices).toHaveBeenCalledTimes(1);
-    expect(h.markStaleDevices).toHaveBeenCalledWith(h.cachedDevices);
     expect(list).toEqual([
       {
         id: "d1",

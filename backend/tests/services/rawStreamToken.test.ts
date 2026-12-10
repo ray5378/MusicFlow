@@ -1,4 +1,4 @@
-// raw-stream 回环取流凭证(见 src/services/dlna/control.ts)。
+// raw-stream 回环取流凭证(见 src/services/source/loopbackStream.ts)。
 // 回归锚点(2026-09-19 事故):注册表曾用进程内存 Map —— Sendspin 生产 fork 模式下
 // 子进程 mint、主进程 resolve,Map 跨进程不可见,ffmpeg 恒收 403。
 // 改为 SQLite 落表后,任意进程写、任意进程读(本测试以独立 sqlite 连接视角验证落盘)。
@@ -8,7 +8,7 @@ import path from "node:path";
 import {
   mintRawStreamToken,
   resolveRawStreamToken,
-} from "../../src/services/dlna/control.js";
+} from "../../src/services/source/loopbackStream.js";
 
 beforeAll(() => {
   if (!process.env.APP_VERSION) process.env.APP_VERSION = "1.0.0";

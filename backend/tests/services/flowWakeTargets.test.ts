@@ -61,9 +61,9 @@ vi.mock("../../src/services/peer.js", () => ({
     get: (p: string) => ({ name: p, available: true }),
   }),
 }));
-vi.mock("../../src/services/dlna/control.js", () => ({
-  refreshDevices: async () => {},
-  setDeviceVolume: async () => {},
+vi.mock("../../src/services/ma/dlnaDeviceView.js", () => ({
+  refreshDlnaDevices: async () => {},
+  setDlnaVolume: async () => {},
 }));
 vi.mock("../../src/services/queueCompat.js", () => ({
   getQueueManager: () => ({
@@ -78,28 +78,21 @@ vi.mock("../../src/services/content.js", () => ({
   resolveContentSongs: async () => ({ name: "测试歌单", rows: [{ id: "s1", title: "t1", duration: 100 }] }),
   songsToQueueItems: (rows: any[]) => rows.map((r) => ({ songId: r.id, title: r.title, mime: "audio/mpeg", duration: r.duration })),
 }));
+// 2026-12-10 A3：airplay 重扫入口已从 services/airplay/discovery 迁到
+// ma/airplayDeviceView（native 发现层整树删除）；sendspin 唤醒通道随运行时删除，不再存在。
+vi.mock("../../src/services/ma/airplayDeviceView.js", () => ({
+  rescanAirPlayDevices: async () => {
+    H.airplayCalls += 1;
+    if (H.airplayThrows) throw new Error("mDNS 炸了");
+  },
+  listAirPlayDevices: () => [],
+  hasAirPlayDevice: () => false,
+  getAirPlayStatus: (id: string) => ({ available: false, name: id }),
+}));
+
 vi.mock("../../src/services/plugin/fixedRecommend.js", () => ({
   isFixedRecommendPlaylist: () => false,
   ensureHomePlaylist: async () => ({ ok: true }),
-}));
-vi.mock("../../src/services/sendspin/index.js", () => ({
-  wakeSendspinDiscovery: async () => {
-    H.spinCalls++;
-    if (H.spinPending) return new Promise(() => {}); // 永不 resolve
-    if (H.spinThrows) throw new Error("sendspin 唤醒失败");
-    return H.spinResult;
-  },
-  isSendspinEnabled: () => H.spinEnabled,
-  readSendspinPluginConfig: () => {
-    if (H.readCfgThrows) throw new Error("配置坏了");
-    return { autoDiscover: H.autoDiscover };
-  },
-}));
-vi.mock("../../src/services/airplay/discovery.js", () => ({
-  rescanAirPlayDevices: async () => {
-    H.airplayCalls++;
-    if (H.airplayThrows) throw new Error("airplay 重扫失败");
-  },
 }));
 vi.mock("../../src/services/group/index.js", () => ({
   getGroupManager: () => ({ get: () => ({ memberIds: H.groupMembers }) }),
@@ -207,57 +200,12 @@ describe("音流等待阶段:sendspin / airplay 目标主动唤醒", () => {
     expect(H.airplayCalls).toBe(0);
   });
 
-  it("sendspin 插件未启用 ⇒ 静默跳过(配置即意志,不做绕过配置的后门)", async () => {
-    seed("f-spin-off", ["sendspin:s1"]);
-    H.spinEnabled = false;
-    await executeFlow("f-spin-off", "http://x");
-    const f = await awaitStatus("f-spin-off");
-    expect(`${f.lastRunStatus}|${f.lastRunError}`).toBe("success|");
-    expect(H.spinCalls).toBe(0); // 没去拨号
-  });
-
-  it("插件已启用但 autoDiscover 关闭 ⇒ 同样跳过", async () => {
-    seed("f-auto-off", ["sendspin:s1"]);
-    H.autoDiscover = false;
-    await executeFlow("f-auto-off", "http://x");
-    await awaitStatus("f-auto-off");
-    expect(H.spinCalls).toBe(0);
-  });
-
-  it("读插件配置抛错 ⇒ 当作「不唤醒」,但等待阶段继续(不把整条音流带崩)", async () => {
-    seed("f-cfg-throw", ["sendspin:s1"]);
-    H.readCfgThrows = true;
-    await executeFlow("f-cfg-throw", "http://x");
-    const f = await awaitStatus("f-cfg-throw");
-    expect(`${f.lastRunStatus}|${f.lastRunError}`).toBe("success|"); // 没把异常冒泡成 error
-    expect(f.lastRunError).toBe("");
-    expect(H.spinCalls).toBe(0);
-  });
-
-  it("wakeSendspinDiscovery 抛错 ⇒ 静默吞掉,下一轮还会再来", async () => {
-    seed("f-spin-throw", ["sendspin:s1"]);
-    H.spinThrows = true;
-    await executeFlow("f-spin-throw", "http://x");
-    const f = await awaitStatus("f-spin-throw");
-    expect(`${f.lastRunStatus}|${f.lastRunError}`).toBe("success|");
-    expect(H.spinCalls).toBe(1); // 试过了,没有再往上抛
-  });
-
-  it("rescanned / rearmed 都被如实带回(唤醒实际发生了)", async () => {
-    seed("f-spin-ok", ["sendspin:s1"]);
-    H.spinResult = { rescanned: true, rearmed: ["s1", "s2"] };
-    await executeFlow("f-spin-ok", "http://x");
-    await awaitStatus("f-spin-ok");
-    expect(H.spinCalls).toBe(1);
-  });
-
   it("airplay 目标 ⇒ 触发一次重扫", async () => {
     seed("f-air-ok", ["airplay:a1"]);
     await executeFlow("f-air-ok", "http://x");
     const f = await awaitStatus("f-air-ok");
     expect(`${f.lastRunStatus}|${f.lastRunError}`).toBe("success|");
     expect(H.airplayCalls).toBe(1);
-    expect(H.spinCalls).toBe(0);
   });
 
   it("airplay 重扫抛错 ⇒ 静默,不打断等待阶段", async () => {
@@ -269,37 +217,26 @@ describe("音流等待阶段:sendspin / airplay 目标主动唤醒", () => {
     expect(f.lastRunError).toBe("");
   });
 
-  it("群组目标内含 sendspin 成员 ⇒ 组也要催(成员得先连上才可能出声)", async () => {
-    seed("f-group-spin", ["group:g1"]);
-    H.groupMembers = ["sendspin:s9"];
-    H.spinResult = { rescanned: true, rearmed: [] };
-    await executeFlow("f-group-spin", "http://x");
-    await awaitStatus("f-group-spin");
-    expect(H.spinCalls).toBe(1);
-  });
-
-  it("群组目标没有 sendspin 成员 ⇒ 不催 sendspin(组行 available 恒 true,不代表要拨号)", async () => {
+  it("群组目标内的 dlna 成员不需要唤醒(组行 available 恒 true,不代表要拨号)", async () => {
     seed("f-group-plain", ["group:g1"]);
     H.groupMembers = ["dlna:d1"];
     await executeFlow("f-group-plain", "http://x");
     await awaitStatus("f-group-plain");
-    expect(H.spinCalls).toBe(0);
     expect(H.airplayCalls).toBe(0);
   });
 
   it("目标已可播 ⇒ 首轮就放行,不白等一个扫描间隔", async () => {
-    seed("f-first", ["sendspin:s1", "airplay:a1"]);
-    H.spinResult = { rescanned: true, rearmed: [] };
+    seed("f-first", ["airplay:a1"]);
     await executeFlow("f-first", "http://x");
     const f = await awaitStatus("f-first");
     expect(`${f.lastRunStatus}|${f.lastRunError}`).toBe("success|");
-    // ⚠️ playFrom 收的是 parsePeerId 解析后的 id(不带 `sendspin:` 前缀),
+    // ⚠️ playFrom 收的是 parsePeerId 解析后的 id(不带 `airplay:` 前缀),
     // 不是节点里写的原始目标串。
-    expect(H.played).toContain("s1");
+    expect(H.played).toContain("a1");
   });
 
   it("等待阶段抛错 ⇒ executeFlow 兜底写成 error(不让 Promise 静默沉底)", async () => {
-    seed("f-boom", ["sendspin:s1"]);
+    seed("f-boom", ["airplay:a1"]);
     // 让目标判定在等待阶段抛错 —— 冒泡出 runInternal 时由 executeFlow 的 catch 接住。
     H.checkThrows = true;
     await expect(executeFlow("f-boom", "http://x")).resolves.toBe("started");
@@ -313,14 +250,14 @@ describe("唤醒节流与日志降级(慢用例:真实时钟 + 受控 Date)", ()
   it("5s 内不重复催发现;跨过窗口后不再被节流,且日志降为 debug", async () => {
     // 首轮:目标还没上线 ⇒ 进入扫描循环;两条通道都被催,did 非空 ⇒ 首轮打 info。
     H.ready = false; // 必须在 executeFlow 之前生效(beforeEach 会把它重置成 true)
-    seed("f-slow", ["sendspin:s1", "airplay:a1"], 4, 2);
+    seed("f-slow", ["airplay:a1"], 4, 2);
     executeFlow("f-slow", "http://x");
     // 第二轮距首轮不足 5s ⇒ **被节流跳过**(刻意设计:防止多条音流叠加轰炸 mDNS)。
     await sleep(2_400);
     expect(getFlow("f-slow")?.lastRunStatus).toBe("waiting");
     // 🔍 这两条断言是「节流真的生效了」的唯一证据:没有它们,上面的 waiting 断言
     //    在节流被整体摘掉的情况下照样通过(催不催发现都不影响 waiting)。
-    expect(H.spinCalls).toBe(1); // 只催了一次,第二轮被节流窗口挡住
+    expect(H.airplayCalls).toBe(1); // 只催了一次,第二轮被节流窗口挡住
     // 让目标上线,并把系统时间跨过节流窗口(只 fake Date,真实时钟没走那么久)。
     H.ready = true;
     vi.setSystemTime(Date.now() + 6_000);
@@ -335,7 +272,7 @@ describe("唤醒节流与日志降级(慢用例:真实时钟 + 受控 Date)", ()
       .run("f-slow2", "tok-f-slow2", "", "", "唤醒测试2",
         JSON.stringify({
           nodes: [
-            { type: "target", targets: ["sendspin:s1", "airplay:a1"] },
+            { type: "target", targets: ["airplay:a1"] },
             { type: "content", contentType: "playlist", id: "pl-x", name: "测试歌单" },
           ],
           waitTimeoutSec: 0,
@@ -345,8 +282,8 @@ describe("唤醒节流与日志降级(慢用例:真实时钟 + 受控 Date)", ()
     await executeFlow("f-slow2", "http://x");
     const f2 = await awaitStatus("f-slow2", 6_000);
     expect(`${f2.lastRunStatus}|${f2.lastRunError}`).toBe("success|");
-    expect(H.played).toContain("s1");
-    expect(H.spinCalls).toBe(2); // 跨过 5s 窗口后又催了一次(节流是窗口制,不是一次性)
+    expect(H.played).toContain("a1");
+    expect(H.airplayCalls).toBe(2); // 跨过 5s 窗口后又催了一次(节流是窗口制,不是一次性)
     // 首条音流靠自己走到成功(它没有被第二条打断,也没被节流拖成 timeout)。
     const f1 = await awaitStatus("f-slow", 6_000);
     expect(`${f1.lastRunStatus}|${f1.lastRunError}`).toBe("success|");

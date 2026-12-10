@@ -13,7 +13,7 @@ import { users, artists, albums, songs, mediaSources, plugins } from "../../src/
 import { eq } from "drizzle-orm";
 import { registerBuiltinPlugins } from "../../src/plugins/builtins.js";
 import { restRoutes } from "../../src/routes/rest/index.js";
-import { createCastSession } from "../../src/services/dlna/control.js";
+import { createCastSession } from "../../src/services/castSession.js";
 import { resolveFfmpeg } from "../../src/services/transcode.js";
 
 // DLNA 拉流优选契约:cast token 绑定用户点的 web 行,但 /rest/dlna/stream/:token

@@ -18,10 +18,6 @@ const leaf: Any = {
   getPlayerState: vi.fn(),
 };
 
-vi.mock("../../src/services/sendspin/index.js", async (io) => ({
-  ...(await io<Record<string, unknown>>()),
-  getSendspinFront: leaf.getSendspinFront,
-}));
 
 vi.mock("../../src/services/player/index.js", async (io) => ({
   ...(await io<Record<string, unknown>>()),
@@ -75,22 +71,6 @@ describe("scanJobsSweep:扫描任务回收", () => {
   it("回收用的 interval 句柄做了 unref(不该拖住进程退出)", () => {
     expect(sweeps.length).toBeGreaterThan(0);
     expect(unrefbed).toEqual(sweeps);
-  });
-});
-
-describe("sendspinServerOr404:fork 模式的镜像代理", () => {
-  // 注:这条用例对"摘掉 if (!srv) return null"是不敏感的 —— 摘掉后走的是紧随其后的
-  // `return srv`,在 srv 为 null 时结果一样。它守的是**契约**(拿不到就必须给 null,
-  // 路由据此 404),不是那行防御性写法本身。
-  it("拿不到 sendspin 前端实例 ⇒ null(路由据此 404)", () => {
-    leaf.getSendspinFront.mockReturnValue(null);
-    expect(shared.sendspinServerOr404({})).toBeNull();
-  });
-
-  it("有实例 ⇒ 原样带回去(路由自己决定读快照还是走 RPC)", () => {
-    const srv = { port: 38927, id: "srv-1" };
-    leaf.getSendspinFront.mockReturnValue(srv);
-    expect(shared.sendspinServerOr404({})).toBe(srv);
   });
 });
 

@@ -18,7 +18,8 @@ import { users, artists, albums, songs } from "../../src/db/schema.js";
 import { authMiddleware } from "../../src/middleware/auth.js";
 import { registerBuiltinPlugins } from "../../src/plugins/builtins.js";
 import { restRoutes, resolveRequestAf } from "../../src/routes/rest/index.js";
-import { createCastSession, setRuntimePort } from "../../src/services/dlna/control.js";
+import { createCastSession } from "../../src/services/castSession.js";
+import { setRuntimePort } from "../../src/services/source/loopbackStream.js";
 import { resolveFfmpeg } from "../../src/services/transcode.js";
 import { setSetting } from "../../src/services/settings.js";
 
@@ -104,23 +105,6 @@ describe("P2-6 结构锁:两个路由都不再有原样直出路径（D9 回归�
     expect(core).toMatch(/timeOffset === 0/);
   });
 
-  // 「播放通道不能复用」的可执行版本：AirPlay 曾与 DLNA 共用 /rest/dlna/stream
-  // 一条路由（DLNA 音箱兼容头被强加给 AirPlay 解码器、滤镜通道键恒为 dlna）。
-  // 现在它必须有自己的 token 命名空间与路由，且两者都走同一个管道出口。
-  it("AirPlay 取流通道独立于 DLNA（不再复用 /rest/dlna/stream）", () => {
-    const seg = sliceBetween(restSrc, 'restRoutes.get("/airplay/stream/:token"', 'restRoutes.get("/download"');
-    expect(seg).toContain("resolveAirPlaySession(");
-    expect(seg).toContain('serveCastStream(c, { kind: "airplay"');
-    expect(seg).not.toContain("/rest/dlna/stream");
-    expect(seg).not.toContain("contentFeatures.dlna.org");
-    // 通道键必须随 kind 走：AirPlay 用 pipeline.airplay，不再恒为 dlna
-    const core = sliceBetween(restSrc, "async function serveCastStream(", 'restRoutes.get("/dlna/stream/:token"');
-    expect(core).toMatch(/ctx\.kind === "dlna"/);
-    expect(core).toContain('isChannelEnabled("airplay")');
-    // AirPlay 侧不得出现 DLNA 音箱兼容头（假 12h Content-Length 会误导本机 ffmpeg）
-    expect(core).toMatch(/if \(ctx\.kind === "dlna"\)/);
-  });
-
   it("X-MusicFlow-Transcoded 头只在两个管道出口定义（单曲管道 / flow 连续流，没有第三条）", () => {
     const single = sliceBetween(restSrc, "async function serveFfmpegPipe(", "function icyFrameStream(");
     const flowExit = sliceBetween(restSrc, "async function serveFlowQueue(", "async function resolveTranscodeInput(");
@@ -135,8 +119,9 @@ describe("P2-6 结构锁:两个路由都不再有原样直出路径（D9 回归�
 
   it("被删掉的直出实现不许复活", () => {
     expect(restSrc).not.toContain("serveDlnaWebStream");
-    const controlSrc = readSrc("services/dlna/control.ts");
-    expect(controlSrc).not.toContain("serveDlnaWebStream");
+    // [A3 2026-12-10] 原 services/dlna/control.ts 已整文件删除 —— 「直出实现复活」
+    // 已由反向断言守卫 check-native-tree-removed.mjs 兜住（目录复现即 CI 红），
+    // 这里不再读该文件（读一个不存在的文件只会让本用例变成路径断言）。
     // P2-7：搜索即播的原样代理实现整段删除，连函数名都不许再出现（注释里的
     // 历史引用不算，所以锁调用/定义形态而不是裸名字）。
     expect(restSrc).not.toContain("serveWebSongStream(");

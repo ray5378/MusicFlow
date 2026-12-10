@@ -9,18 +9,11 @@ import { sendspinRendererPlugin } from "../../src/services/plugin/renderers/send
 import { airplayRendererPlugin } from "../../src/services/plugin/renderers/airplay.js";
 import { validatePlayerPageModules, validatePlayerPageRows } from "../../src/services/playerPage/schema.js";
 
-const { groupMock, delayMock, delayTestMock, airplayMock } = vi.hoisted(() => ({
+const { groupMock, airplayMock } = vi.hoisted(() => ({
   groupMock: {
     listWithMembers: vi.fn((): any[] => []),
     listWithMembersForOwner: vi.fn((): any[] => []),
   },
-  delayMock: {
-    getMemberDelays: vi.fn(() => ({})),
-    GROUP_DELAY_MAX_MS: 500,
-    GROUP_DELAY_MIN_MS: -500,
-    GROUP_DELAY_STEP_MS: 10,
-  },
-  delayTestMock: { isGroupDelayTestActive: vi.fn(() => false) },
   airplayMock: { listAirPlayDevices: vi.fn((): any[] => []) },
 }));
 // [MA 迁移适配] 这些用例测的是 MA 模式下的渲染器行为;生产 240 已配置 MA,
@@ -33,9 +26,12 @@ vi.mock("../../src/services/ma/config.js", () => ({
 vi.mock("../../src/services/group/index.js", async (io) => ({
   ...(await io<any>()), getGroupManager: () => groupMock,
 }));
-vi.mock("../../src/services/group/delayCalib.js", async (io) => ({ ...(await io<any>()), ...delayMock }));
-vi.mock("../../src/services/group/delayTest.js", async (io) => ({ ...(await io<any>()), ...delayTestMock }));
-vi.mock("../../src/services/airplay/control.js", async (io) => ({ ...(await io<any>()), ...airplayMock }));
+
+// 2026-12-10 A3：airplay 设备清单改由 ma/airplayDeviceView 提供（native 树已删）。
+vi.mock("../../src/services/ma/airplayDeviceView.js", () => ({
+  listAirPlayDevices: airplayMock.listAirPlayDevices,
+  hasAirPlayDevice: (id: string) => airplayMock.listAirPlayDevices().some((d: any) => d.id === id),
+}));
 
 const ctx: PlayerPageContext = {
   userId: "u1",

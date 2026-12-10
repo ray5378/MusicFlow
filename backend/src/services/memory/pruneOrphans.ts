@@ -7,13 +7,13 @@
 // 与 memory/reclaim(空闲清缓存)互补:这里不依赖空闲,固定 10 分钟一轮兜底;
 // 与 peer.ts 的 reconcile(设备→peer 列表)同模式,但覆盖到 eventing/QueueController/
 // PlayerController 内部表。
-import { getCachedDevices } from "../dlna/control.js";
+import { getCachedDevices } from "../deviceRegistry/index.js";
 import { getEventManager } from "../dlnaEventing.js";
 import { getGroupManager } from "../group/index.js";
-import { getAirPlayDevices } from "../airplay/discovery.js";
+import { getAirPlayDevices } from "../deviceRegistry/airplayDevices.js";
 import { getPlayerController, getQueueController } from "../player/index.js";
 import { getPeerManager } from "../peer.js";
-import { listKnownDeviceIds } from "../sendspin/deviceState.js";
+import { listKnownDeviceIds } from "../deviceRegistry/deviceState.js";
 import { sweepScrobbleDedupe } from "../../plugins/scrobblers.js";
 import { db } from "../../db/index.js";
 import { users } from "../../db/schema.js";

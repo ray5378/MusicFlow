@@ -29,7 +29,10 @@ import { registerBuiltinPlugins } from "./plugins/builtins.js";
 import { discoverExternalPlugins, startPluginIdleSweeper } from "./plugins/discovery.js";
 import { startPluginHotReload } from "./plugins/hotReload.js";
 import { seedDefaultRegistry } from "./plugins/registryCatalog.js";
-import { refreshDevices, getEffectiveBaseUrl, loadPersistedDevices, setRuntimePort, syncDlnaDevicesFromMa } from "./services/dlna/control.js";
+import { getEffectiveBaseUrl } from "./services/baseUrl.js";
+import { loadPersistedDevices } from "./services/deviceRegistry/dlnaRecords.js";
+import { setRuntimePort } from "./services/source/loopbackStream.js";
+import { refreshDlnaDevices, syncDlnaDevicesFromMa } from "./services/ma/dlnaDeviceView.js";
 import { startRandomSongsAutoRefresh } from "./services/plugin/randomSongs.js";
 import { runBatchJob } from "./batch/runner.js";
 import {
@@ -130,10 +133,6 @@ app.route("/rest/api", apiRoutes);
 app.use("/api/*", authMiddleware);
 app.route("/api", navidromeRoutes);
 app.get("/ping", (c) => c.json({ status: "ok", version: APP_VERSION, commit: APP_COMMIT }));
-
-// [P1-01] DACP 遥控(免鉴权):接收端/遥控器按 Active-Remote 把按键回传到 sender。
-// 路径按 Apple Remote 约定挂 /ctrl-int/1/<command>,必须早于 SPA 兜底。
-app.route("/ctrl-int/1", dacpRoutes);
 
 // ==================== 音流 Webhook(免鉴权,凭「通用播放器控制」渠道 token 触发) ====================
 // 注册在 /rest、/api 鉴权中间件之外,外部工具(GET 或 POST)直接打开链接即可触发:
@@ -384,7 +383,7 @@ import { cleanCacheRootContents, ensureWritableDir } from "./services/fetch/writ
 // 家宽 LAN 上一轮 M-SEARCH + 每设备一次 description 抓取的代价可以忽略。
 async function refreshAndRegisterDevices(): Promise<void> {
   try {
-    await refreshDevices();
+    await refreshDlnaDevices();
     for (const d of getCachedDevices()) {
       // 只给在线设备注册播放器;离线设备仅展示(不绑定 UniversalPlayer)。
       if (d.available) getQueueController().registerDlnaDevice(d.id, d.name);
@@ -505,21 +504,18 @@ getEventManager().on("device_list_changed", () => {
 // like DLNA devices, so queue/transport/restore all flow through the unified
 // controller; the DLNA chain is untouched (we only read DLNA's exported
 // createCastSession for stream URLs).
-import { listAirPlayDevices } from "./services/airplay/control.js";
+import { listAirPlayDevices } from "./services/ma/airplayDeviceView.js";
 import { wireAirPlayPersistence, loadPersistedAirPlayDevices, isAirPlayDeviceDisabled } from "./services/deviceRegistry/airplayRecords.js";
 import { isMaBackend, loadMaConfig } from "./services/ma/config.js";
 import { refreshMaConfig } from "./services/ma/configStore.js";
-import { isMaDeviceSyncEnabled } from "./services/ma/runtime.js";
 import { resyncMaGroups } from "./services/ma/groups.js";
 import { syncMaWakes } from "./services/ma/wake.js";
 import {
   setMaDeviceSinks,
-  setMaRuntimeHooks,
   startMaRuntimeWithRetry,
   stopMaRuntime,
 } from "./services/ma/lifecycle.js";
-import { advertiseSendspinServer, unadvertiseSendspinServer } from "./services/sendspin/advertise.js";
-import { getAirPlayDevice, onAirPlayEvent, syncAirPlayDevicesFromMa } from "./services/airplay/discovery.js";
+import { getAirPlayDevice, onAirPlayEvent, syncAirPlayDevicesFromMa } from "./services/deviceRegistry/airplayDevices.js";
 import { splitGroupMembers, getGroupStatus } from "./services/group/protocolPlayer.js";
 import { registerNotifySources } from "./services/notifySources.js";
 // AirPlay 设备统一由 MA 发现并写入同一份设备表：本进程不再启动 mDNS 服务。
@@ -534,27 +530,6 @@ if (isMaBackend()) {
   });
 }
 
-// ==================== Sendspin (server role) renderer ====================
-// Sendspin 渲染器插件默认关闭:开启才实例化 SendspinServer 并注册客户端播放器;
-// 关闭时零常驻资源。与 DLNA/AirPlay 同为服务器权威播放器(QueueController 统一队列)。
-import {
-  stopSendspinService,
-  isSendspinEnabled,
-  sendspinWarmPreheat,
-} from "./services/sendspin/index.js";
-import { setDrainPreheatWarmHook } from "./services/player/drainPreheat.js";
-// Sendspin 由 MA 的 sendspin provider 接管：本进程不再起 server
-// （否则会和 MA 争抢同一批设备）；未配置 MA 时同理不起，播放器页保持为空。
-// 原生分支保留实现待阶段二删除。
-// 曲末预热下推(2026-10-30):主进程算完「下一首可播」后通知 sendspin 子进程重算一次,
-// 让它自己的可播缓存也热起来 —— 泵起播的 3s 探测就被搬到曲末排空窗口之前了。
-// 门控在钩子实现里(fork + supervisor 在跑),没启用 sendspin 时只是一次空调用。
-setDrainPreheatWarmHook(sendspinWarmPreheat);
-// 进程退出时收敛(测试/前端宿主进程优雅关闭),避免残留连接与组。
-process.once("beforeExit", () => {
-  if (isSendspinEnabled()) void stopSendspinService();
-});
-
 const port = parseInt(process.env.PORT || "46400", 10);
 
 // ==================== HA integration: WebSocket + mDNS + queue auto-next ====================
@@ -565,13 +540,11 @@ const port = parseInt(process.env.PORT || "46400", 10);
 // adaptor's request handler directly.
 import { initWebSocketServer } from "./services/ws/index.js";
 import { startMdnsBroadcast, stopMdnsBroadcast, publishExtraService } from "./services/discovery/mdns.js";
-import { dacpRoutes, dacpTxt } from "./services/airplay/dacp.js";
 import { getPlayerController, getQueueController, wirePlayerQueueControllers } from "./services/player/index.js";
-import { getCachedDevices } from "./services/dlna/control.js";
+import { getCachedDevices } from "./services/deviceRegistry/index.js";
 import { getEventManager } from "./services/dlnaEventing.js";
 import { getPeerManager } from "./services/peer.js";
 import { getGroupManager } from "./services/group/index.js";
-import { startGroupWatchdog } from "./services/group/watchdog.js";
 import { startIdleReclaimer } from "./services/memory/reclaim.js";
 import { startOrphanPruner } from "./services/memory/pruneOrphans.js";
 
@@ -603,8 +576,10 @@ getGroupManager().on("group_deleted", (id) => {
   getPeerManager().removeGroup(id);
 });
 
-// 组离线 watchdog:全部成员离线时保留队列,成员回归后自动恢复播放(10s 巡检)。
-startGroupWatchdog();
+// [A5 2026-12-10] 组离线 watchdog 已删除。native 时代它靠「逐成员探活 → 全组悬挂 →
+// 成员回归 resumeActive 重新 cast」续播；MA-Only 下成员在线态、sync 与恢复全归 MA 的
+// sync_group（leader 丢失超 IDLE_GRACE_SECONDS 自行解散组），且 MA 模式下「成员状态
+// 变化不得改变组」是硬约束 —— 巡检只剩一个无人读的 Map 写入，故连定时器一并删除。
 
 // Start the unified peer manager: registers DLNA peers from discovery, runs
 // the 10-min inactivity cleanup for stale local + offline dlna peers.
@@ -651,17 +626,6 @@ setMaDeviceSinks({
   // 省掉后续几轮重拨/SSDP（dlna 一轮约 4s、sendspin 一次重拨）。
   synced: (list) => {
     syncMaWakes(list);
-  },
-});
-// 主 mDNS 广播起来之前不能代发 `_sendspin-server._tcp`（否则 Bonjour 实例先建，
-// 主广播会被跳过）。server.listen 回调里置 ready 后，热重连才能重新发布。
-let mdnsReady = false;
-setMaRuntimeHooks({
-  onStarted: (cfg) => {
-    if (mdnsReady) advertiseSendspinServer(cfg.sendspinPort, "MusicFlow (MA)");
-  },
-  onStopped: () => {
-    if (mdnsReady) unadvertiseSendspinServer();
   },
 });
 // 未配置 MA 时不启动、不报错；连接失败也不再退出进程（播放器页保持为空，
@@ -750,20 +714,6 @@ server.listen(port, "0.0.0.0", () => {
   setRuntimePort(port); // 回环取流(loopbackBase)按实际端口打
   // Broadcast via mDNS so the HA integration can auto-discover this instance.
   startMdnsBroadcast(port);
-  mdnsReady = true;
-  // MA 模式下 Sendspin 服务端在 MA 侧：必须在主广播启动后再代发，否则会先建 Bonjour
-  // 实例导致 `_musicflow._tcp` 被跳过。ESPHome/客户端仍按原服务类型发现。
-  if (isMaDeviceSyncEnabled()) {
-    advertiseSendspinServer(loadMaConfig().sendspinPort, "MusicFlow (MA)");
-  }
-  // [P1-01] DACP 服务发现(Apple Remote):与主 HTTP 同端口,TXT DbId = DACP-ID。
-  // A②（2026-12-10）：DACP 是「发送端」才需要的协议 —— MA 模式下 AirPlay 会话的
-  // 发送端是 MA，本进程既不持 RAOP 会话、也没有 Active-Remote 可注册，DACP 命令
-  // 永远到不了这里。此时广播 `_dacp._tcp` 只会让 Apple 端/遥控器误以为这台 MF 是
-  // sender。故 MA 模式整条不发布（/ctrl-int/1 路由仍挂着，天然是死路）。
-  if (!isMaBackend()) {
-    publishExtraService("dacp", { name: "MusicFlow DACP", type: "dacp", port, txt: dacpTxt() });
-  }
   // [2026-12-04] 重启恢复:设备发现完成就续播,不再固定等 10s。
   // 空窗代价(240 实测):GGMM 类接收端在 RTP 静默 ~19-20s 后关闭音频口;空窗一旦
   // 越界,后续 RECORD 虽 200 但音频口 ECONNREFUSED(本次 18.6s 空窗即死)。

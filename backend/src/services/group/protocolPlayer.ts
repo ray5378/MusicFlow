@@ -11,15 +11,11 @@
 // native 桥（MF 自建 airplay 子进程 + sendspin 组泵），MA 下 `isAirplayBridgeEnabled()`
 // 恒 false 早已全部短路，属死路。现在本文件只剩 ① 与 ②。
 import { getGroupManager, splitMemberId } from "./index.js";
-import { isDeviceAvailable } from "../dlna/control.js";
-import { getAirPlayStatus } from "../airplay/control.js";
-import { isAirPlayDeviceDisabled } from "../deviceRegistry/airplayRecords.js";
-import { getAirPlayDevice, rescanAirPlayDevices } from "../airplay/discovery.js";
-import { getSendspinFront } from "../sendspin/index.js";
-import { PlaybackState, type ProtocolPlayer } from "../player/types.js";
-import { createLogger } from "../../utils/logger.js";
-import { isMaBackend } from "../ma/config.js";
+// A3：设备在线态改读 MA 台账视图（原 dlna/control.ts::isDeviceAvailable，同语义：未知设备乐观 true）。
+import { isDlnaDeviceAvailable as isDeviceAvailable } from "../ma/dlnaDeviceView.js";
 import { getMaDeviceSync } from "../ma/runtime.js";
+import { PlaybackState, type ProtocolPlayer } from "../player/types.js";
+import { isMaBackend } from "../ma/config.js";
 import { createMaProtocolPlayer, type MaPlaybackSource } from "../ma/player.js";
 import { readMaGroupMuted } from "../ma/groupMute.js";
 import { mintStableMemStreamUrl } from "../source/stableStreamToken.js";
@@ -59,108 +55,31 @@ export function splitGroupMembers(groupId: string): { dlna: string[]; airplay: s
   return { dlna, airplay, spin };
 }
 
-/** 组内在线 sendspin 成员(裸 clientId):front clients ready 判定,不在线即跳过。 */
-export function getOnlineSendspinIds(groupId: string): string[] {
-  const { spin } = splitGroupMembers(groupId);
-  if (spin.length === 0) return [];
-  const front = getSendspinFront();
-  if (!front) return [];
-  return spin.filter(id => {
-    const c = front.clients.get(id) as any;
-    return !!c && c.ready !== false;
-  });
-}
-
-/** 组内在线 airplay 成员(裸 deviceId):设备未禁用且 status.available 判定。
- *  available 来自设备档案 + 发现态(与 /v1/airplay 同源),会话不存在时回档案值。 */
-export function getOnlineAirplayIds(groupId: string): string[] {
-  return splitGroupMembers(groupId).airplay
-    .filter(id => !isAirPlayDeviceDisabled(id) && getAirPlayStatus(id).available);
-}
-
-/** F1 容错窗上限:stale 超过此时长 = 真离线(起播剔除,不拖慢)。 */
-export const AIRPLAY_STALE_TOLERANT_MS = 10 * 60 * 1000;
-
-/** F1(2026-10-28):组 airplay 成员在线判定(stale 容错版,playMedia 起播专用)。
- *  背景(240 实证):MUZO/HiVi 类接收端空闲期停止应答 mDNS,90s staleness
- *  (discovery 读时判定)会把刚离手几分钟的设备错标 offline → 起播时整组静默。
- *  - strict 判定全部离线 ⇒ 先快速刷新一次(rescanAirPlayDevices(300))再判;
- *  - 仍不可用但 lastSeen < AIRPLAY_STALE_TOLERANT_MS ⇒ 容错按在线;
- *  - lastSeen ≥ 10min(真离线,如长期下线成员)⇒ 照旧剔除,不拖慢起播。
+/** 组是否有任一在线成员（airplay / sendspin 任一，MA 设备快照为唯一真源）。
+ *  playTarget「目标可播」判据与 QC 起播前复查用。
  *
- *  [L3-b-2 2026-12-10] 删除两处：
- *   ① F4「桥 owner / 活跃投屏会话豁免 staleness」——本进程已无桥 owner 与 native
- *      会话（isBridgeOwned / hasActiveSession 随会话层删除，两者恒 false，豁免从未生效）；
- *   ② 超窗成员的只读 OPTIONS 探活。MA 模式下设备在线由 MA 的 airplay/sendspin
- *      provider 维护并同步进 discovery 表，available 即权威，无需本进程探活。
- */
-export async function getOnlineAirplayIdsTolerant(groupId: string): Promise<string[]> {
-  const ids = splitGroupMembers(groupId).airplay;
-  if (ids.length === 0) return [];
-  const strictOnline = (): string[] =>
-    ids.filter((id) => !isAirPlayDeviceDisabled(id) && getAirPlayStatus(id).available);
-  let online = strictOnline();
-  if (online.length === 0) {
-    // 全部 strict 离线:快速刷新一次(≤300ms 窗),给「空闲静默但仍在网」的设备一次应答机会。
-    await rescanAirPlayDevices(300);
-    online = strictOnline();
-  }
-  const now = Date.now();
-  return ids.filter((id) => {
-    if (online.includes(id)) return true;
-    if (isAirPlayDeviceDisabled(id)) return false;
-    const dev = getAirPlayDevice(id);
-    if (!dev) return false;
-    return now - dev.lastSeen < AIRPLAY_STALE_TOLERANT_MS;
-  });
-}
-
-/** 组是否有任一在线成员(dlna / airplay / sendspin 任一)。QC 结束抑制/看门狗悬挂判定用。 */
+ *  [A5 2026-12-10] 原实现有两条腿：MA 走设备快照、非 MA 走「DLNA 实时可达 +
+ *  sendspin front ready」。native 运行时删除后 `backend==="native"` 只剩「MA 尚未
+ *  配置」这一种状态（此时没有任何渲染器，投递必然失败），那条腿恒不成立 ⇒ 删除。
+ *  ⚠️ DLNA 成员不参与本判定：组只收 airplay / sendspin 成员（DLNA 不可入组），
+ *  历史裸 id 成员归 getOnlineMemberIds 管（/status 的 GENA 事件叠加层用）。 */
 export function hasOnlineMember(groupId: string): boolean {
-  // MA 模式：在线判定以 MA 设备快照为准（本进程没有 sendspin 客户端连接；
-  // 否则纯 Sendspin 组会被看门狗误判「全部离线」而中断挂起）。
-  if (isMaBackend()) {
-    const group = getGroupManager().get(groupId);
-    if (!group) return false;
-    const devices = getMaDeviceSync()?.currentDevices ?? [];
-    return group.memberIds.some((member) => {
-      const ref = splitMemberId(member);
-      if (!ref || (ref.kind !== "airplay" && ref.kind !== "sendspin")) return false;
-      return devices.some((d) => d.kind === ref.kind && d.deviceId === ref.id && d.available);
-    });
-  }
-  if (getOnlineMemberIds(groupId).length > 0) return true;
-  if (getOnlineAirplayIds(groupId).length > 0) return true;
-  return getOnlineSendspinIds(groupId).length > 0;
-}
-
-/** 组 leader(固定顺序首个在线成员,跨 kind;对照 MA _select_sync_leader)。
- *  返回 kind＋裸 id;组无在线成员返回 undefined。 */
-export function getGroupLeader(groupId: string): { kind: "dlna" | "sendspin" | "airplay"; id: string } | undefined {
-  const g = getGroupManager().get(groupId);
-  if (!g) return undefined;
-  const spinOnline = new Set(getOnlineSendspinIds(groupId));
-  const apOnline = new Set(getOnlineAirplayIds(groupId));
-  for (const m of g.memberIds) {
-    const s = splitMemberId(m);
-    if (!s) continue;
-    if (s.kind === "sendspin") {
-      if (spinOnline.has(s.id)) return { kind: "sendspin", id: s.id };
-    } else if (s.kind === "airplay") {
-      if (apOnline.has(s.id)) return { kind: "airplay", id: s.id };
-    } else if (isDeviceAvailable(s.id)) {
-      return { kind: "dlna", id: s.id };
-    }
-  }
-  return undefined;
+  const group = getGroupManager().get(groupId);
+  if (!group) return false;
+  const devices = getMaDeviceSync()?.currentDevices ?? [];
+  return group.memberIds.some((member) => {
+    const ref = splitMemberId(member);
+    if (!ref || (ref.kind !== "airplay" && ref.kind !== "sendspin")) return false;
+    return devices.some((d) => d.kind === ref.kind && d.deviceId === ref.id && d.available);
+  });
 }
 
 /** 组当前在线的成员 deviceId 列表(按成员顺序)。
  *  用"实时可达性"(isDeviceAvailable,由最近一次 SOAP 成败决定)而非发现缓存里的
  *  available(10 分钟无 SSDP 才翻转)——否则断电/断网一分钟内看门狗完全无法感知成员离线。
- *  ⚠️ 仅 DLNA 成员(裸 deviceId,历史兼容);sendspin 在线成员走 getOnlineSendspinIds,
+ *  ⚠️ 仅 DLNA 成员(裸 deviceId,历史兼容);airplay / sendspin 的在线判定走
+ *  hasOnlineMember(同一份 MA 设备快照,按 kind 分派)。
  *  任一在线判定走 hasOnlineMember。 */
-const log = createLogger("group");
 export function getOnlineMemberIds(groupId: string): string[] {
   const g = getGroupManager().get(groupId);
   if (!g) return [];
@@ -175,15 +94,6 @@ export function getOnlineMemberIds(groupId: string): string[] {
  *  保留 DLNA 专用口径(裸 deviceId,事件叠加层用);跨 kind 判定走 getGroupLeader。 */
 export function getGroupLeaderDeviceId(groupId: string): string | undefined {
   return getOnlineMemberIds(groupId)[0];
-}
-
-/** v4.9.3(§互斥豁免):该桥会话是否仍归属一个「活」的用户组(组存在且设备仍是成员)。
- *  活(含 bridgePrepare 进行中窗口,此时 activeBridgeRoutes 尚未登记)⇒ 同 host
- *  DLNA 互斥豁免(接管语义);组已解散/设备已移出 ⇒ 孤儿桥会话,允许互斥回收。 */
-export function isGroupBridgeSessionAttached(groupId: string, deviceId: string): boolean {
-  const g = getGroupManager().get(groupId);
-  if (!g) return false;
-  return g.memberIds.includes(`airplay:${deviceId}`);
 }
 
 /** MA 模式下的群组播放器：MusicFlow 管组定义，MA 的 sync_group 执行同步播放。

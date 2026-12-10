@@ -59,13 +59,6 @@ vi.mock("../../src/routes/api/shared.js", async (io) => ({
   unregisterPlugin: leaf.unregisterPlugin,
 }));
 
-vi.mock("../../src/services/sendspin/index.js", async (io) => ({
-  ...(await io<Record<string, unknown>>()),
-  applySendspinConfigHotUpdate: leaf.applySendspinConfigHotUpdate,
-  getSendspinFront: leaf.getSendspinFront,
-  stopSendspinService: leaf.stopSendspinService,
-  startSendspinService: leaf.startSendspinService,
-}));
 
 import { db, initDatabase, encryptPassword } from "../../src/db/index.js";
 import { users, plugins } from "../../src/db/schema.js";
@@ -134,32 +127,6 @@ beforeEach(() => {
   leaf.getSendspinFront.mockReturnValue(null);
   leaf.applySendspinConfigHotUpdate.mockResolvedValue(undefined);
   pluginSandboxes.clear();
-});
-
-describe("PUT /v1/plugins/:id (sendspin 端口热更新)", () => {
-  it("端口变更且合法 → 停旧服务再按新端口起服务", async () => {
-    putPlugin("sendspin-renderer", "sendspin-renderer", 1, "{}");
-    leaf.getSendspinFront.mockReturnValue({ port: 8000 });
-
-    const r = await call("PUT", "/v1/plugins/sendspin-renderer", { config: { port: 9000 } });
-    expect(r.status).toBe(200);
-    expect(r.body.success).toBe(true);
-
-    // 热更新配置总是先下发一次(与端口是否变无关)
-    expect(leaf.applySendspinConfigHotUpdate).toHaveBeenCalledTimes(1);
-    expect(leaf.stopSendspinService).toHaveBeenCalledTimes(1);
-    expect(leaf.startSendspinService).toHaveBeenCalledWith(9000);
-  });
-
-  it("端口非法(越界/非整数)或与现值相同 → 不重启服务", async () => {
-    putPlugin("sendspin-renderer", "sendspin-renderer", 1, "{}");
-    leaf.getSendspinFront.mockReturnValue({ port: 8000 });
-
-    await call("PUT", "/v1/plugins/sendspin-renderer", { config: { port: 70000 } });
-    await call("PUT", "/v1/plugins/sendspin-renderer", { config: { port: 8000 } });
-    expect(leaf.stopSendspinService).not.toHaveBeenCalled();
-    expect(leaf.startSendspinService).not.toHaveBeenCalled();
-  });
 });
 
 describe("PUT /v1/plugins/:id/toggle (内置渲染器不可停用)", () => {

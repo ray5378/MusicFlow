@@ -82,18 +82,20 @@ vi.mock("../../src/services/group/protocolPlayer.js", () => ({
   getGroupStatus: async () => ({ volume: M.state.volumeReadable ? M.state.groupVolume : undefined }),
 }));
 
-vi.mock("../../src/services/dlna/control.js", () => ({
-  getCachedDevices: () => M.state.devices,
-  getDeviceStatus: async () => ({ volume: M.state.volumeReadable ? M.state.deviceVolume : undefined }),
-  playDevice: async (id: string) => M.dlnaCalls.push(["playDevice", id]),
-  pauseDevice: async (id: string) => M.dlnaCalls.push(["pauseDevice", id]),
-  stopDevice: async (id: string) => M.dlnaCalls.push(["stopDevice", id]),
-  setDeviceVolume: async (id: string, v: number) => M.dlnaCalls.push(["setDeviceVolume", id, v]),
-}));
-
-vi.mock("../../src/services/airplay/control.js", () => ({
+// 2026-12-10 A3：airplay 设备清单改由 ma/airplayDeviceView 提供（native 树已删）。
+vi.mock("../../src/services/ma/airplayDeviceView.js", () => ({
   listAirPlayDevices: () => M.state.airplay,
 }));
+
+  // [A3 2026-12-10] 原 services/dlna/control.js 的 mock 已按新归属拆分；以下导出随 native DLNA 子树删除，mock 一并移除：pauseDevice, playDevice, stopDevice
+vi.mock("../../src/services/deviceRegistry/index.js", () => ({
+  getCachedDevices: () => M.state.devices,
+}));
+vi.mock("../../src/services/ma/dlnaDeviceView.js", () => ({
+  getDlnaDeviceStatus: async () => ({ volume: M.state.volumeReadable ? M.state.deviceVolume : undefined }),
+  setDlnaVolume: async (id: string, v: number) => M.dlnaCalls.push(["setDeviceVolume", id, v]),
+}));
+
 
 import {
   listPlayerWebhookTokens,
@@ -258,16 +260,17 @@ describe("handlePlayerWebhook / 入口校验", () => {
 });
 
 describe("handlePlayerWebhook / 传输控制", () => {
-  it("DLNA:play = 恢复播放 + 设备 play;pause/stop 各自落到 DLNA 控制", async () => {
+  it("DLNA:起停先切控制器状态再统一走 transport(与群组同款)", async () => {
     const r = await handlePlayerWebhook("dlna:d1", { play: "1", pause: "true", stop: "yes" }, "http://h/base");
 
     expect(M.qcCalls).toContainEqual(["resumePlayback", "d1"]);
     expect(M.qcCalls).toContainEqual(["stopPlayback", "d1"]);
-    expect(M.dlnaCalls).toEqual([
-      ["playDevice", "d1"],
-      ["pauseDevice", "d1"],
-      ["stopDevice", "d1"],
-    ]);
+    // [A3 2026-12-10] native SOAP(playDevice/pauseDevice/stopDevice)随子树删除，
+    // 设备控制改走 MA player 命令 —— QueueController.transport 是唯一出口。
+    expect(M.qcCalls).toContainEqual(["transport", "d1", "play", undefined]);
+    expect(M.qcCalls).toContainEqual(["transport", "d1", "pause", undefined]);
+    expect(M.qcCalls).toContainEqual(["transport", "d1", "stop", undefined]);
+    expect(M.dlnaCalls).toEqual([]);   // 本轮没有音量项
     // 固定顺序 play -> pause -> stop
     expect(r.results.map((x) => x.op)).toEqual(["play", "pause", "stop"]);
     expect(r.results.every((x) => x.ok)).toBe(true);

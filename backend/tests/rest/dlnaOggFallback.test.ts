@@ -15,7 +15,8 @@ import { db, initDatabase, encryptPassword } from "../../src/db/index.js";
 import { users, artists, albums, songs } from "../../src/db/schema.js";
 import { registerBuiltinPlugins } from "../../src/plugins/builtins.js";
 import { restRoutes } from "../../src/routes/rest/index.js";
-import { createCastSession, setRuntimePort } from "../../src/services/dlna/control.js";
+import { createCastSession } from "../../src/services/castSession.js";
+import { setRuntimePort } from "../../src/services/source/loopbackStream.js";
 import { resolveFfmpeg } from "../../src/services/transcode.js";
 
 // P2-2 / D1 契约:/rest/dlna/stream/:token 全通道走服务端实时管道,不再有直传旁路。

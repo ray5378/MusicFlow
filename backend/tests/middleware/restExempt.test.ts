@@ -17,9 +17,10 @@ const PATH_SLUG = "sample-path-segment";
 
 describe("isRestAuthExemptPath —— `/rest/*` 鉴权豁免清单", () => {
   it("清单恰好是三条取流端(内容与顺序都钉死;增删必须同步改守卫与本用例)", () => {
+    // [2026-12-10 A3] `/airplay/stream/` 已随 native AirPlay 出流端删除 —— MA 只拉
+    // `/rest/membuf/<签名>` 原始字节，本进程不再有 AirPlay 专用取流通道。
     expect([...REST_AUTH_EXEMPT_MARKERS]).toEqual([
       "/dlna/stream/",
-      "/airplay/stream/",
       "/membuf/",
       "/smbstream/",
     ]);
@@ -27,17 +28,15 @@ describe("isRestAuthExemptPath —— `/rest/*` 鉴权豁免清单", () => {
 
   it("三条取流端在真实路径形态下全部放行(含 /rest 前缀)", () => {
     expect(isRestAuthExemptPath(`/rest/dlna/stream/${PATH_SLUG}`)).toBe(true);
-    expect(isRestAuthExemptPath(`/rest/airplay/stream/${PATH_SLUG}`)).toBe(true);
     expect(isRestAuthExemptPath(`/rest/membuf/${PATH_SLUG}`)).toBe(true);
     expect(isRestAuthExemptPath(`/rest/smbstream/${PATH_SLUG}`)).toBe(true);
   });
 
-  it("回归锚点:AirPlay 取流端必须放行 —— 漏了它 = 401 = 设备收不到 RTP(HiVi H5MKII 实测)", () => {
-    expect(isRestAuthExemptPath(`/rest/airplay/stream/${PATH_SLUG}`)).toBe(true);
+  it("已删的 AirPlay 取流端不再放行(豁免面不做历史兜底)", () => {
+    expect(isRestAuthExemptPath(`/rest/airplay/stream/${PATH_SLUG}`)).toBe(false);
   });
 
-  it("真实取流形态(带查询串)同样放行:AirPlay 的 timeOffset 与 DLNA raw 流", () => {
-    expect(isRestAuthExemptPath(`/rest/airplay/stream/${PATH_SLUG}?timeOffset=30`)).toBe(true);
+  it("真实取流形态(带查询串)同样放行:DLNA raw 流", () => {
     expect(isRestAuthExemptPath(`/rest/dlna/stream/${PATH_SLUG}?raw=1`)).toBe(true);
   });
 

@@ -570,11 +570,7 @@ export function initDatabase() {
       member_ids TEXT NOT NULL DEFAULT '[]',
       volume INTEGER NOT NULL DEFAULT 20,
       created_at TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
-      updated_at TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
-      -- 按成员 A/V 延迟补偿(v4.8.0):命名空间成员 id → ms 的 JSON map,正 = 更晚 / 负 = 更早。
-      member_delays_json TEXT NOT NULL DEFAULT '{}',
-      -- 混合组切歌等待组级值(v4.9.0):可空 = 自动(全局默认 5000ms),>0 = 用户值 ms。
-      mixed_anchor_lead_ms INTEGER
+      updated_at TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
     );
 
     CREATE TABLE IF NOT EXISTS group_queues (
@@ -739,7 +735,7 @@ export function initDatabase() {
       hostname TEXT NOT NULL DEFAULT '',
       updated_at TEXT DEFAULT ''
     );
-    -- 内部 ffmpeg 回环取流凭证(见 services/dlna/control.ts)。
+    -- 内部 ffmpeg 回环取流凭证(见 services/source/loopbackStream.ts)。
     -- 必须落库而非进程内存:Sendspin 生产 fork 模式下子进程 mint、主进程路由 resolve,
     -- 内存 Map 跨进程不可见(2026-09-19 事故)。短 TTL 凭证,非用户数据。
     CREATE TABLE IF NOT EXISTS raw_stream_tokens (

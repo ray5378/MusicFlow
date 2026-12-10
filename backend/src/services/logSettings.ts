@@ -67,18 +67,5 @@ export function saveLogLevel(level: LogLevel): LogLevelSnapshot {
   //   ① 写 process.env.LOG_LEVEL —— 让**之后 fork** 的子进程继承新等级;
   //   ② RPC 推给**已在运行**的 sendspin 子进程(它常驻,不会重新 fork)。
   process.env.LOG_LEVEL = level;
-  void pushLogLevelToRunningChildren(level);
   return logLevelSnapshot();
-}
-
-/** 把等级推给已在运行的常驻子进程(sendspin)。子进程未启用/未运行/推送失败一律忽略 ——
- *  日志等级是排障辅助,绝不能因为它没送到而影响主流程。 */
-async function pushLogLevelToRunningChildren(level: LogLevel): Promise<void> {
-  try {
-    // 动态导入:避免 logSettings ←→ sendspin 的模块环(两侧都会被 index.ts 早期加载)。
-    const { sendspinSupervisor } = await import("./sendspin/supervisor.js");
-    if (sendspinSupervisor.isRunning()) {
-      await sendspinSupervisor.rpc("setLogLevel", { level });
-    }
-  } catch { /* ignore */ }
 }

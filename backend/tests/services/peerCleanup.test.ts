@@ -43,8 +43,16 @@ vi.mock("../../src/utils/logger.js", async (importOriginal) => ({
   }),
 }));
 
-vi.mock("../../src/services/dlna/control.js", () => ({
+vi.mock("../../src/services/deviceRegistry/index.js", () => ({
   getCachedDevices: () => H.cachedDevices,
+}));
+
+// 2026-12-10 A3：airplay 设备台账与 alive/byebye 事件已下沉到 deviceRegistry/airplayDevices
+// （native 的 discovery 整树删除，事件由 MA 设备同步写回台账后广播）。
+vi.mock("../../src/services/deviceRegistry/airplayDevices.js", () => ({
+  getAirPlayDevices: () => H.apDevices,
+  getAirPlayDevice: (id: string) => H.apDevices.find((d: Any) => d.id === id),
+  onAirPlayEvent: (cb: (e: Any) => void) => { H.apEventCb = cb; },
 }));
 
 vi.mock("../../src/services/dlnaEventing.js", () => ({
@@ -55,10 +63,6 @@ vi.mock("../../src/services/dlnaEventing.js", () => ({
   }),
 }));
 
-vi.mock("../../src/services/airplay/discovery.js", () => ({
-  getAirPlayDevices: () => H.apDevices,
-  onAirPlayEvent: (cb: (e: Any) => void) => { H.apEventCb = cb; },
-}));
 
 vi.mock("../../src/services/group/index.js", () => ({
   getGroupManager: () => ({

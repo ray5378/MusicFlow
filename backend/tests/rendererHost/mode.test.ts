@@ -1,6 +1,6 @@
 import { describe, it, expect, afterEach } from "vitest";
 import { isRendererForkMode } from "../../src/services/rendererHost/mode.js";
-import { DEFAULT_AIRPLAY_VOLUME, defaultVolumeForDevice } from "../../src/services/airplay/volumeDefault.js";
+import { DEFAULT_AIRPLAY_VOLUME, defaultVolumeForDevice } from "../../src/services/deviceRegistry/airplayVolumeState.js";
 
 // 常驻渲染器 fork 模式判定（leaf 零依赖）。注意 vitest 下 process.env.VITEST 已置位 → 永不真 fork。
 describe("isRendererForkMode", () => {

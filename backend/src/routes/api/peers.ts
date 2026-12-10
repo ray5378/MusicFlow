@@ -5,8 +5,7 @@ import { isMaBackend } from "../../services/ma/config.js";
 import { readMaAirPlayPeerStatus } from "../../services/ma/airplayPeerStatus.js";
 import { setMaPlayerMute } from "../../services/ma/playerVolume.js";
 import { setMaGroupMuted } from "../../services/ma/groupMute.js";
-import { getBridgePeerStatus } from "../../services/airplay/protocolPlayer.js";
-import { isRecentlyBridgeSettledDlnaPeer, raopSuppressDlnaResetAfterBridge } from "../../services/airplay/bridgeSettleMarks.js";
+import { getBridgePeerStatus } from "../../services/ma/airplayDeviceView.js";
 import { releasePrefetchBucket } from "../../services/source/prefetchCache.js";
 import {
   BusinessErrorCode,
@@ -32,7 +31,6 @@ import {
   dispatchPeerCommand,
   finiteNumOrUndefined,
   getAirPlayPeerStatus,
-  getCurrentMedia,
   getDeviceStatus,
   getDlnaBaseUrl,
   getEventManager,
@@ -42,7 +40,6 @@ import {
   getQueueController,
   getQueueManager,
   getSendspinDeviceVolumeLive,
-  getSendspinFront,
   gm,
   isAnnouncing,
   isCastPeer,
@@ -51,8 +48,6 @@ import {
   markSeekIssued,
   maskLocalPeerId,
   parsePeerId,
-  pauseDevice,
-  playDevice,
   pm,
   readPeerCurrentSongId,
   readPeerPositionSeconds,
@@ -61,7 +56,6 @@ import {
   resolveLocalPeerId,
   sanitizeClientId,
   sanitizeLabel,
-  seekDevice,
   seekLog,
   seekPeerToSeconds,
   setDeviceMute,
@@ -69,7 +63,6 @@ import {
   setSendspinMemberMuted,
   shouldRefreshDevices,
   splitMemberId,
-  stopDevice,
   tryArmSendspinBorrow,
   userIdOfLocalPeer,
 } from "./shared.js";
@@ -280,14 +273,14 @@ app.get("/v1/peers/:peerId/queue", (c) => {
   const items = Array.isArray(snap.items) ? snap.items : [];
   // dlna peer:补 currentMedia(原 QueueSnapshot 字段,新 snapshot 改用 ended)。
   const parsed = parsePeerId(peerId);
+  // [A3 2026-12-10] dlna 的设备媒体台账随 native 子树删除：MA-Only 下 DLNA 的当前曲
+  // 与 airplay/group 同源（MA player 状态 + MF 权威队列镜像），故改走同一兜底。
   let currentMedia = parsed
     ? parsed.kind === "dlna"
-      ? getCurrentMedia(parsed.id)
+      ? mediaFromQueueCurrent(snap)
       : parsed.kind === "airplay"
         ? getAirPlayPeerStatus(parsed.id).media
-        : parsed.kind === "sendspin"
-          ? getSendspinFront()?.currentMedia(parsed.id)
-          : undefined
+        : undefined
     : undefined;
   // ★ AirPlay 桥播放时 lastCast 恒空(音频走 sendspin 单机伪组泵,从未写会话表)⇒
   //   队列视图没有「当前曲」。用队列 current 兜底,否则客户端只看到一条空队列
@@ -395,8 +388,8 @@ async function isSamePhysicalDevice(fromPeerId: string, toPeerId: string): Promi
   const dlnaId = a.kind === "dlna" ? a.id : b.kind === "dlna" ? b.id : null;
   if (!airPlayId || !dlnaId) return false;
   try {
-    const { listAirPlayDevices } = await import("../../services/airplay/control.js");
-    const { getDevice } = await import("../../services/dlna/control.js");
+    const { listAirPlayDevices } = await import("../../services/ma/airplayDeviceView.js");
+    const { getDlnaDevice: getDevice } = await import("../../services/ma/dlnaDeviceView.js");
     const ap = listAirPlayDevices().find((d) => d.id === airPlayId);
     const dl = getDevice(dlnaId);
     if (!ap?.host || !dl?.location) return false;
@@ -990,11 +983,9 @@ app.post("/v1/peers/:peerId/play", async (c) => {
       // 继续拉旧流（听到旧速率、进度却按新速率走）。改走 transport("play") ——
       // QueueController 会以当前内容位置用新倍速重投一条流。
       const qc = getQueueController();
-      if (Math.abs(qc.getPlaybackSpeed(parsed.id) - qc.getAppliedSpeed(parsed.id)) > 1e-9) {
-        await qc.transport(parsed.id, "play");
-      } else {
-        await playDevice(parsed.id);
-      }
+      // [A3 2026-12-10] 设备侧起播一律走 MA（players/cmd/play）：native SOAP 已删除，
+      // 「倍速改了才重建」的分支因此失去意义 —— MA 自己按当前 output plan 出流。
+      await qc.transport(parsed.id, "play");
       return c.json({ success: true });
     }
     catch (e: any) { return c.json(apiInternalError(e), 500); }
@@ -1033,7 +1024,7 @@ app.post("/v1/peers/:peerId/pause", async (c) => {
   const parsed = parsePeerId(peerId);
   if (!parsed) return c.json(apiError(BusinessErrorCode.INVALID_PARAM, "errors.renderer.invalidPeerId"), 400);
   if (parsed.kind === "dlna") {
-    try { await pauseDevice(parsed.id); return c.json({ success: true }); }
+    try { await getQueueController().transport(parsed.id, "pause"); return c.json({ success: true }); }
     catch (e: any) { return c.json(apiInternalError(e), 500); }
   }
   if (parsed.kind === "group") {
@@ -1111,12 +1102,7 @@ app.post("/v1/peers/:peerId/stop", async (c) => {
     getQueueController().stopPlayback(parsed.id);
     let transportError: string | null = null;
     try {
-      if (parsed.kind === "dlna" && raopSuppressDlnaResetAfterBridge() && isRecentlyBridgeSettledDlnaPeer(parsed.id)) {
-        // exp4(E3):该 DLNA peer 刚被桥 cold-settle(桥接管同 host AirPlay)。设备端
-        // Stop 会让固件输入仲裁把通路顶回 DLNA —— RTSP 活着、timing 照答,但音频不
-        // 渲染(240 实证:泵 125/s、loss=0、全程无声)。开关打开时只做服务端复位。
-        log.info("[transfer] 源端 DLNA 重置跳过设备命令(桥占用, MF_BRIDGE_RAOP_SUPPRESS_DLNA_RESET_AFTER_BRIDGE)");
-      } else if (parsed.kind === "dlna") await stopDevice(parsed.id);
+      if (parsed.kind === "dlna") await getQueueController().transport(parsed.id, "stop");
       else await getQueueController().transport(parsed.id, "stop");
     } catch (e: any) {
       transportError = e?.message || String(e);
@@ -1142,8 +1128,9 @@ async function resetPeerPlayback(
   opts: { dispatchLocalStop?: boolean } = {},
 ): Promise<string | null> {
   if (isCastPeer(parsed)) {
-    const suppressDlnaDevice =
-      parsed.kind === "dlna" && raopSuppressDlnaResetAfterBridge() && isRecentlyBridgeSettledDlnaPeer(parsed.id);
+    // native 桥整树删除后不再存在「桥刚接管同 host AirPlay」的窗口：该抑制条件恒 false，
+    // 保留变量只为不打断下面两处同 host 互斥的分支结构（后续随 DLNA 子树一并清理）。
+    const suppressDlnaDevice = false;
     getQueueController().stopPlayback(parsed.id);
     // AirPlay:清掉 /status 的「最近桥状态 ≤10s」缓存。停播后桥状态为 null,若继续
     // 回吐缓存,客户端/流转矩阵会把源端误判成 PLAYING(实际 TEARDOWN 已完成)。
@@ -1155,7 +1142,7 @@ async function resetPeerPlayback(
         // Stop 会让固件输入仲裁把通路顶回 DLNA —— RTSP 活着、timing 照答,但音频不
         // 渲染(240 实证:泵 125/s、loss=0、全程无声)。开关打开时只做服务端复位。
         log.info("[transfer] 源端 DLNA 重置跳过设备命令(桥占用, MF_BRIDGE_RAOP_SUPPRESS_DLNA_RESET_AFTER_BRIDGE)");
-      } else if (parsed.kind === "dlna") await stopDevice(parsed.id);
+      } else if (parsed.kind === "dlna") await getQueueController().transport(parsed.id, "stop");
       else await getQueueController().transport(parsed.id, "stop");
     } catch (e: any) {
       transportError = e?.message || String(e);
@@ -1262,16 +1249,15 @@ app.post("/v1/peers/:peerId/seek", async (c) => {
     `[seek] 收到 peerId=${peerId} kind=${parsed.kind} target=${rawSeconds.toFixed(2)}s→${seconds}s`
       + (rawSeconds === seconds ? "" : "(已按最小粒度 1s 对齐)"),
   );
-  // seek 冷静期打标:本路由是所有客户端(网页/卡片/客户端/HA 集成)seek 的唯一入口,
-  // 在这里打标才能覆盖 DLNA 那条**不经 transport()**的直连路径。
+  // seek 冷静期打标:本路由是所有客户端(网页/卡片/客户端/HA 集成)seek 的唯一入口。
   // 用途:seek 重定位期间设备必然短暂非 PLAYING,此窗口内的 IDLE 不得被判成"真结束"
   // 而放行切歌 —— 否则表现就是「拖动后进度条归零」(见 services/player/seekSettle.ts)。
+  // [A3 2026-12-10] dlna 不再有「不经 transport 的直连路径」：native SOAP Seek 已删除，
+  // 它与 group/airplay/sendspin 走同一条 QueueController.transport（MA players/cmd/seek），
+  // 因此下面的分支不再区别 kind。
   markSeekIssued(parsed.id);
   const t0 = Date.now();
-  if (parsed.kind === "dlna") {
-    try { await seekDevice(parsed.id, seconds); }
-    catch (e: any) { seekLog.warn(`[seek] dlna ${parsed.id} → ${seconds.toFixed(2)}s 失败 ${Date.now() - t0}ms: ${e?.message || e}`); return c.json(apiInternalError(e), 500); }
-  } else if (parsed.kind === "group" || parsed.kind === "airplay" || parsed.kind === "sendspin") {
+  if (parsed.kind === "dlna" || parsed.kind === "group" || parsed.kind === "airplay" || parsed.kind === "sendspin") {
     try { await getQueueController().transport(parsed.id, "seek", seconds); }
     catch (e: any) { seekLog.warn(`[seek] ${parsed.kind} ${parsed.id} → ${seconds.toFixed(2)}s 失败 ${Date.now() - t0}ms: ${e?.message || e}`); return c.json(apiInternalError(e), 500); }
   } else if (parsed.kind === "local") {
@@ -1752,9 +1738,9 @@ app.get("/v1/peers/:peerId/status", async (c) => {
     try {
       const st = await getQueueController().getPlayerState(parsed.id);
       if (!st) return c.json(apiError(BusinessErrorCode.NOT_FOUND, "errors.renderer.invalidPeerId"), apiErrorStatus(BusinessErrorCode.NOT_FOUND));
-      const srv = getSendspinFront();
-      // 音量权威 = 组音量(setVolume 只写组;conn.volume 是每连接 trim,恒 100)。
-      // 离线(组缺席 / 服务未跑)回退持久库值 —— 已离线端也看得到上次音量,
+      // 音量权威 = MA player 的 volume_level（[MA-Only 2026-12-10] 本进程已无
+      // sendspin 会话，原 conn.volume 每连接 trim 口径随运行时删除）。
+      // 离线(MA 未连 / 设备不在清单)回退持久库值 —— 已离线端也看得到上次音量,
       // 无行则 100/false(与「首次上线缺省 100」一致)。取值口径与 peer 列表回显同源。
       const vol = await getSendspinDeviceVolumeLive(parsed.id);
       // 可听显示延迟:上一首还可听时,媒体/进度保持旧曲(4.11.12)。
@@ -1784,7 +1770,7 @@ app.get("/v1/peers/:peerId/status", async (c) => {
         // 2026-11-26 兜底:群组播放时泵组名是 ug:<gid>,裸 clientId 查 currentMedia 恒空
         // ⇒ ESP32 的 songId/封面全丢;空时按宿主组队列 currentIndex 补(duration 校验)。
         media: hold ? hold.media
-          : (srv?.currentMedia(parsed.id) ?? mediaFromQueueCurrent(sendspinMemberQueueSnap(peerId), st.duration)),
+          : mediaFromQueueCurrent(sendspinMemberQueueSnap(peerId), st.duration),
       });
     } catch (e: any) { return c.json(apiInternalError(e), 500); }
   }

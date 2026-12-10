@@ -14,13 +14,12 @@
 // through QueueController + ProtocolPlayer, never through a "hand the URL to
 // the device" path (that bypasses progress / hold / delay handling).
 
-import {
-  getCachedDevices,
-  deviceDisplayName,
-  createDlnaProtocolPlayer,
-} from "../../../services/dlna/control.js";
+// [A3 2026-12-10] native DLNA 子树删除：设备台账读 deviceRegistry，在线态/陈旧判定
+// 走 ma/dlnaDeviceView 的 MA 视图（`listDlnaDevices` 内置陈旧标记）；
+// `createDlnaProtocolPlayer`（native SOAP 播放器）随子树删除。
+import { deviceDisplayName } from "../../../services/deviceRegistry/dlnaRecords.js";
+import { listDlnaDevices } from "../../../services/ma/dlnaDeviceView.js";
 import { mintStableMemStreamUrl } from "../../../services/source/stableStreamToken.js";
-import { markStaleDevices } from "../../../services/dlna/discovery.js";
 import { isMaBackend } from "../../../services/ma/config.js";
 import { createMaProtocolPlayer } from "../../../services/ma/player.js";
 import { canUseRenderer } from "../../../services/access.js";
@@ -109,7 +108,7 @@ export const dlnaRendererPlugin: RendererPlugin = {
   pipelineChannel: { key: "dlna", labelKey: "settings.pipeline.channelDlna", order: 20 },
   /** 音频管道「单设备回退」候选:当前发现的 DLNA 设备(协议参数由核心拼)。 */
   pipelineFallbackDevices() {
-    return getCachedDevices().map((d) => ({ deviceId: d.id, name: d.name || d.id }));
+    return listDlnaDevices().map((d) => ({ deviceId: d.id, name: d.name || d.id }));
   },
   /**
    * 播放器工厂(阶段 1 起,见 renderer-plugin-migration-plan §2.7a):
@@ -120,7 +119,7 @@ export const dlnaRendererPlugin: RendererPlugin = {
     if (protocol !== "dlna") return null;
     // 未配置 MA：投屏链路整体不启用（播放器页为空，提示去插件页配置）。
     if (!isMaBackend()) return null;
-    if (!getCachedDevices().some((d) => d.id === deviceId)) return null;
+    if (!listDlnaDevices().some((d) => d.id === deviceId)) return null;
     // MA 模式：DLNA 出流仍由本进程的 `/rest/dlna/stream/:token` 提供，
     // 设备控制/DIDL 由 MA 完成；把 MIME 透传给 shim。
     if (isMaBackend()) {
@@ -137,14 +136,15 @@ export const dlnaRendererPlugin: RendererPlugin = {
         query: (item) => ({ musicflow_dlna_mime: item.mime || "audio/flac" }),
       });
     }
-    return createDlnaProtocolPlayer(deviceId);
+    // [A3 2026-12-10] 不可达：上面 `!isMaBackend()` 已 early-return。native 播放器已删除。
+    return null;
   },
   /** 阶段 5.4 / V19:设备健康(只读发现缓存,不触发网络探测)。 */
   getDeviceHealth(deviceId: string) {
     if (!isMaBackend()) {
       return { available: false, needsSetup: false, setupReason: "ma-not-configured", lastError: null };
     }
-    const d = getCachedDevices().find((x) => x.id === deviceId);
+    const d = listDlnaDevices().find((x) => x.id === deviceId);
     if (!d) return { available: false, needsSetup: false, setupReason: "not-found", lastError: null };
     if (d.disabled) return { available: false, needsSetup: false, setupReason: "disabled", lastError: null };
     return {
@@ -157,7 +157,7 @@ export const dlnaRendererPlugin: RendererPlugin = {
   async discover() {
     // 未配置 MA：设备发现由 MA 负责，本进程不输出任何设备（播放器页为空）。
     if (!isMaBackend()) return [];
-    return markStaleDevices(getCachedDevices()).map((d) => ({
+    return listDlnaDevices().map((d) => ({
       id: d.id,
       name: deviceDisplayName(d),
       type: "dlna",
@@ -179,7 +179,7 @@ export const dlnaRendererPlugin: RendererPlugin = {
   async scan() {
     if (!isMaBackend()) return 0;
     const { rescanWithWake } = await import("../../../services/ma/wake.js");
-    return rescanWithWake("dlna", () => getCachedDevices().length);
+    return rescanWithWake("dlna", () => listDlnaDevices().length);
   },
 
   // ---- 播放器页模块(B3):协议数据在本插件归一化,壳只认 DTO ----
@@ -202,7 +202,7 @@ export const dlnaRendererPlugin: RendererPlugin = {
     if (!isMaBackend()) return [];
     // [A4 2026-12-10] 禁用/删除改走统一台账端点 `/v1/peers/:peerId[/disabled]`
     // （原 `/v1/dlna/devices/:id/disabled|delete` 已随 native 路由退役）。
-    return getCachedDevices()
+    return listDlnaDevices()
       .filter((d) => ctx.isAdmin || (!d.disabled && canUseRenderer(ctx.userId, false, `dlna:${d.id}`)))
       .map((d) => {
         const name = deviceDisplayName(d);
@@ -269,6 +269,6 @@ export const dlnaRendererPlugin: RendererPlugin = {
     if (!isMaBackend()) return 0;
     // 播放器页的「扫描」与 `scan()` 同一条链路：shim 唤醒窗口 → 一轮 SSDP → 重拉台账。
     const { rescanWithWake } = await import("../../../services/ma/wake.js");
-    return rescanWithWake("dlna", () => getCachedDevices().length);
+    return rescanWithWake("dlna", () => listDlnaDevices().length);
   },
 };

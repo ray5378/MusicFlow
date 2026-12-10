@@ -1,4 +1,4 @@
-// 自动生成 —— 由 index.ts 物理拆分而来（groups 域，5 条路由）。零逻辑改动。
+// 自动生成 —— 由 index.ts 物理拆分而来（groups 域）。零逻辑改动。
 import type { Hono } from "hono";
 import {
   BusinessErrorCode,
@@ -6,25 +6,10 @@ import {
   PERM,
   alignGroupMembers,
   apiError,
-  getDlnaBaseUrl,
   gm,
   permMiddleware,
   resolveContentSongs,
 } from "./shared.js";
-import {
-  GROUP_DELAY_MAX_MS,
-  GROUP_DELAY_MIN_MS,
-  GROUP_DELAY_STEP_MS,
-  getMemberDelays,
-  invalidateGroupDelays,
-  setMemberDelay,
-} from "../../services/group/delayCalib.js";
-import {
-  isGroupDelayTestActive,
-  startGroupDelayTest,
-  stopGroupDelayTest,
-} from "../../services/group/delayTest.js";
-
 export function registerGroups(app: Hono): void {
 app.get("/v1/groups", (c) => {
   const user = c.get("user");
@@ -105,111 +90,6 @@ app.post("/v1/groups/:id/members", permMiddleware(PERM.RENDERER_USE), async (c) 
   }
 });
 
-// 群组 A/V 延迟补偿(ms,**按成员**)。**语义:正数 = 该设备更晚出声,负数 = 该设备更早出声**。
-// 范围 ±30s(用户定稿),步进 10ms。前端点击组内播放器名称弹出的弹窗逐成员读写;
-// memberDelays 的键 = 命名空间成员 id(airplay:<deviceId> / sendspin:<clientId>)。
-
-app.get("/v1/groups/:id/delays", permMiddleware(PERM.RENDERER_USE), (c) => {
-  const user = c.get("user")!;
-  const id = c.req.param("id")!;
-  // 管理员 isOwnedBy 恒真 ⇒ 必须先确认组真的存在,否则不存在的 id 会拿到 200/空表。
-  if (!gm.get(id) || !gm.isOwnedBy(id, user?.id ?? "", !!user?.isAdmin)) {
-    return c.json(apiError(BusinessErrorCode.NOT_FOUND, "errors.group.notFoundOrNoPerm"), 404);
-  }
-  return c.json({
-    memberDelays: getMemberDelays(id),
-    minMs: GROUP_DELAY_MIN_MS,
-    maxMs: GROUP_DELAY_MAX_MS,
-    stepMs: GROUP_DELAY_STEP_MS,
-    // 该组是否正在跑「测试延迟」咔哒音(前端按钮回显;页面刷新后仍能继续点停止)。
-    delayTest: isGroupDelayTestActive(id),
-  });
-});
-
-app.put("/v1/groups/:id/delays", permMiddleware(PERM.RENDERER_USE), async (c) => {
-  const user = c.get("user")!;
-  const id = c.req.param("id")!;
-  if (!gm.isOwnedBy(id, user?.id ?? "", !!user?.isAdmin)) {
-    return c.json(apiError(BusinessErrorCode.NOT_FOUND, "errors.group.notFoundOrNoPerm"), 404);
-  }
-  const body = await c.req.json().catch(() => ({} as any));
-  if (!gm.get(id)) {
-    return c.json(apiError(BusinessErrorCode.NOT_FOUND, "errors.group.notFound"), 404);
-  }
-  // 单成员写入口:memberId 必须是本组成员(命名空间 id),越组写入一律拒绝。
-  let rebuilt = 0;
-  const memberId = typeof body.memberId === "string" ? body.memberId : "";
-  if (memberId) {
-    const members = gm.get(id)?.memberIds ?? [];
-    if (!members.includes(memberId)) {
-      return c.json(apiError(BusinessErrorCode.INVALID_PARAM, "errors.group.memberNotInGroup"), apiErrorStatus(BusinessErrorCode.INVALID_PARAM));
-    }
-    const before = getMemberDelays(id)[memberId] ?? 0;
-    // 内存值先更新(落库在后):Sendspin 侧下一次 pushFrame 立刻按新值打戳 = 真·实时。
-    const after = setMemberDelay(id, memberId, body.ms);
-    // AirPlay 侧的补偿 = 该设备相对组时间线的出声偏移。方案1(2026-11-03):
-    // 运行中只平移该设备会话的 RTP↔NTP 映射(立即一段 SYNC),**绝不重建 RTSP 会话** ——
-    // TEARDOWN → 新 RECORD 会清空桥队列并按新会话语义重锚,实测单次制造 6.28~7.60s 静音
-    // (HiVi/MUZO 曾因此永久停止消费)。SYNC 单向无回执 ⇒ 设备若运行中不采纳,新值留待
-    // **下一次自然会话**建立时生效(宁可变声晚一点,也不再拿整条队列陪跑)。
-    // 兜底顺序:该成员会话(原地 retime)→ 该组桥在跑但设备无会话 ⇒ 重建该组桥 →
-    // 登记缺失(容器重启后 resume-active 恢复的桥/历史泄漏)⇒ 逐成员幂等 join。
-    if (memberId.startsWith("airplay:") && after !== before) {
-      const devId = memberId.slice("airplay:".length);
-      // [2026-11-24 16:45 恢复三段兜底] 补偿的落点是桥会话锚点（control.ts
-      // bridgePrepare.anchorShiftUs），运行中改值必须靠**原地 retime** 平移该设备
-      // 的 RTP↔NTP 映射才立即生效（真机 09:39 实测：0→800ms 后偏移变化 719ms、
-      // 不重建会话、无静音）。10:49 曾把它禁用并把补偿改到投递 ts，导致补偿失效
-      // 与起播错位，已回退。
-      // 守卫 D9 要求的三段顺序：①成员原地 retime → ②重建组桥 → ③逐成员 join。
-      // [L3-b-2 2026-12-10] native 的三段兜底（原地 retime / 重建组桥 / 逐成员
-      // 幂等 join）全部随桥路由与 airplay 子进程删除。补偿的权威落点只有一处：
-      // MA 的 syncgroup 锚点（member_delays_json 落库，见 group-权威方案文档 §延迟补偿）。
-      // 这里只保留「存值」语义，rebuilt 恒 0 —— 旧前端据此显示「已重建 N 座桥」，
-      // 在 MA 下没有桥可重建。
-      void devId;
-      void after;
-    }
-  }
-  return c.json({
-    memberDelays: getMemberDelays(id),
-    minMs: GROUP_DELAY_MIN_MS,
-    maxMs: GROUP_DELAY_MAX_MS,
-    stepMs: GROUP_DELAY_STEP_MS,
-    rebuilt,
-  });
-});
-
-// 群组「测试延迟」:只有该组内的播放器出声,每 5 秒一次极短咔哒(单曲循环),
-// 用于人耳对齐组内各成员延迟。前端每组一个按钮:开始 / 停止(停止时恢复起测前队列)。
-// Body 无;owner/管理员可操作。
-
-app.post("/v1/groups/:id/delay-test", permMiddleware(PERM.RENDERER_USE), async (c) => {
-  const user = c.get("user")!;
-  const id = c.req.param("id")!;
-  if (!gm.get(id) || !gm.isOwnedBy(id, user?.id ?? "", !!user?.isAdmin)) {
-    return c.json(apiError(BusinessErrorCode.NOT_FOUND, "errors.group.notFoundOrNoPerm"), 404);
-  }
-  try {
-    return c.json(await startGroupDelayTest(id, getDlnaBaseUrl(c)));
-  } catch (e: any) {
-    return c.json(apiError(BusinessErrorCode.INVALID_PARAM, e?.message || "errors.group.delayTestStartFailed"), apiErrorStatus(BusinessErrorCode.INVALID_PARAM));
-  }
-});
-
-app.post("/v1/groups/:id/delay-test/stop", permMiddleware(PERM.RENDERER_USE), async (c) => {
-  const user = c.get("user")!;
-  const id = c.req.param("id")!;
-  if (!gm.get(id) || !gm.isOwnedBy(id, user?.id ?? "", !!user?.isAdmin)) {
-    return c.json(apiError(BusinessErrorCode.NOT_FOUND, "errors.group.notFoundOrNoPerm"), 404);
-  }
-  try {
-    return c.json(await stopGroupDelayTest(id, getDlnaBaseUrl(c)));
-  } catch (e: any) {
-    return c.json(apiError(BusinessErrorCode.INVALID_PARAM, e?.message || "errors.group.delayTestStopFailed"), apiErrorStatus(BusinessErrorCode.INVALID_PARAM));
-  }
-});
-
 // 删除组(组队列随之删除,成员设备恢复单独控制)。仅组 owner(或管理员)。需要 renderer.use。
 
 app.delete("/v1/groups/:id", permMiddleware(PERM.RENDERER_USE), (c) => {
@@ -220,7 +100,6 @@ app.delete("/v1/groups/:id", permMiddleware(PERM.RENDERER_USE), (c) => {
   }
   const ok = gm.deleteGroup(id);
   if (!ok) return c.json(apiError(BusinessErrorCode.NOT_FOUND, "errors.group.notFound"), 404);
-  invalidateGroupDelays(id); // 组没了:清掉延迟缓存,避免 id 复用时读到陈旧值
   return c.json({ success: true });
 });
 

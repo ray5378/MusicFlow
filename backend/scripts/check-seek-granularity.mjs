@@ -27,8 +27,8 @@
 //      alignSeekSeconds(...)」或「传入由 alignSeekSeconds 产出的局部变量(同文件可查初始化)」。
 //   R5 无未识别下发形态:frontend/src 里出现的每一处 `"/seek"` 字面量都必须落在 R4
 //      识别出的调用形态内 —— 手写 fetch / 换 API 封装后遗漏对齐会在这里转红。
-//   R6 引擎侧帧栅格兜底仍在:streamEngine.ts 的 alignFrameMs 定义 + 四处应用
-//      (play 源起点、play 游标、seek 发布位置与记忆、armSeek 装填)一处都不能少。
+//   R6 引擎侧帧栅格兜底 —— 已随 native sendspin 运行时删除(2026-12-10 阶段二 A3):
+//      播放由 MA 承担,本进程不再有任何 PCM 窗口/帧栅格代码,该条规则作废。
 //
 // 有意豁免(不要往这里加):前端本地播放的 `timeOffset` 重拉路径
 //   (frontend/src/utils/transcodedSeek.ts)—— 它不是 seek 命令而是流重拉,走 ffmpeg -ss,
@@ -49,7 +49,6 @@ const FRONTEND_UTIL = "frontend/src/utils/seekGranularity.ts";
 // 拆分后 index.ts 只剩装配层,路由在 routes/api/*.ts -> 指向**目录**,read() 会拼接全目录。
 const BACKEND_ROUTES_DIR = "backend/src/routes/api";
 const FRONTEND_STORE = "frontend/src/stores/player.ts";
-const STREAM_ENGINE = "backend/src/services/sendspin/streamEngine.ts";
 
 const ALIGN_CALL_RE = /alignSeekSeconds\s*\(/;
 // 只锚到 body 对象的左花括号,并**把右花括号一起收进捕获组**:POST 后面常跟
@@ -168,20 +167,6 @@ for (const [rule, p] of [["R1", BACKEND_UTIL], ["R2", FRONTEND_UTIL]]) {
   }
 }
 
-// —— R6:引擎侧帧栅格兜底（25ms）一处都不能少 ——
-{
-  const code = stripComments(read(STREAM_ENGINE));
-  if (!/export\s+function\s+alignFrameMs\s*\(/.test(code)) {
-    fail("R6", `${STREAM_ENGINE} 的 alignFrameMs 帧栅格对齐被删（它是亚帧错位的最后一道兜底）`);
-  } else if ((code.match(/alignFrameMs\s*\(/g) || []).length < 5) {
-    // 1 处定义 + 4 处应用（play 源起点 / play 游标 / seek 发布+记忆 / armSeek 装填）
-    fail("R6", `${STREAM_ENGINE} 的 alignFrameMs 应用点少于 4 处（有路径绕过了帧栅格对齐）`);
-  }
-  if (!/WindowEvictedError/.test(code)) {
-    fail("R6", `${STREAM_ENGINE} 的 WindowEvictedError 淘汰护栏被删（缺了它自旋会复发）`);
-  }
-}
-
 if (violations.length) {
   console.error("❌ 拖动 seek 精度守卫失败（最小粒度 1 秒）:");
   for (const v of violations) console.error(`   - ${v}`);
@@ -194,6 +179,5 @@ if (violations.length) {
   process.exit(1);
 }
 console.log(
-  "✓ 拖动 seek 精度守卫:后端唯一入口兜底 + 前端下发站点全部整秒对齐,"
-    + "引擎侧 alignFrameMs 帧栅格与淘汰护栏俱在",
+  "✓ 拖动 seek 精度守卫:后端唯一入口兜底 + 前端下发站点全部整秒对齐",
 );

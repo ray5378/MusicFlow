@@ -4,11 +4,8 @@ import "../plugins/_env.js";
 
 import { describe, it, expect, beforeAll, vi } from "vitest";
 
-// 拉列表会顺带触发一次 DLNA 后台补扫 —— 测试环境必须关掉,否则打真实 SSDP。
-vi.mock("../../src/services/dlna/control.js", async (importOriginal) => {
-  const actual: any = await importOriginal();
-  return { ...actual, shouldRefreshDevices: () => false, refreshDevices: async () => [] };
-});
+// [A3 2026-12-10] native DLNA 子树删除后，「拉列表顺带后台补扫」这条链路不复存在
+// （shouldRefreshDlnaDevices 恒 false，设备表由 MA 常驻同步），原 mock 一并移除。
 
 import { Hono } from "hono";
 import md5 from "md5";

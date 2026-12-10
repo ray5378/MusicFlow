@@ -25,7 +25,7 @@ import { users, playerGroups } from "../../src/db/schema.js";
 import { authMiddleware } from "../../src/middleware/auth.js";
 import { apiRoutes } from "../../src/routes/api/index.js";
 import { getGroupManager } from "../../src/services/group/index.js";
-import { addPersistedAirPlayDevice } from "../../src/services/airplay/discovery.js";
+import { addPersistedAirPlayDevice } from "../../src/services/deviceRegistry/airplayDevices.js";
 
 // 设备侧对齐不参与本文件的断言(见文件头说明)。
 vi.mock("../../src/routes/api/shared.js", async (importOriginal) => {
@@ -178,9 +178,6 @@ describe("组成员 kind allowlist(路由层现状钉定)", () => {
     expect(p.status).toBe(404);
     const d = await post("/v1/groups/no-such-group/members", { add: ["sendspin:ROOM-A"] });
     expect(d.status).toBe(404);
-    // 延迟口同理(它显式做了 gm.get 判断,是本仓库的参考实现)。
-    const delays = await put("/v1/groups/no-such-group/delays", { airplayMs: 10 });
-    expect(delays.status).toBe(404);
   });
 
   it("delta 入口不是后门:POST members {add:[dlna:x]} → 400,库里不受影响", async () => {

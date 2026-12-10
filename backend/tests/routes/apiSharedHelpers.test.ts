@@ -106,9 +106,6 @@ describe("shared: DLNA 基础地址", () => {
     expect(out[1]).toMatchObject({ id: "d2", displayName: "N2", hasVolumeControl: false });
   });
 
-  it("sendspinServerOr404 服务未起时返回 null", () => {
-    expect(sendspinServerOr404({})).toBeNull();
-  });
 });
 
 describe("shared: 队列/进度工具", () => {
@@ -175,9 +172,6 @@ describe("shared: 队列/进度工具", () => {
     expect(() => broadcastSendspinVolume("nonsense", { volume: 12 })).not.toThrow();
   });
 
-  it("setSendspinMemberMuted:服务未起 → 抛错", async () => {
-    await expect(setSendspinMemberMuted("c1", true)).rejects.toThrow();
-  });
 });
 
 describe("shared: 曲库工具", () => {

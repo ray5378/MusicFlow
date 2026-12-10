@@ -4,11 +4,8 @@ import "../plugins/_env.js";
 
 import { describe, it, expect, beforeAll, vi } from "vitest";
 
-// 列表/详情会顺带触发 DLNA 后台补扫与真实 SSDP —— 测试环境必须关掉。
-vi.mock("../../src/services/dlna/control.js", async (importOriginal) => {
-  const actual: any = await importOriginal();
-  return { ...actual, shouldRefreshDevices: () => false, refreshDevices: async () => [] };
-});
+// [A3 2026-12-10] 后台补扫链路已随 native DLNA 子树删除（设备表由 MA 同步），
+// 不再需要关掉 SSDP。
 // 播报会真去打断设备播放,这里只验证路由层的编排与状态码。
 const { announceMock } = vi.hoisted(() => ({
   announceMock: {
@@ -16,7 +13,7 @@ const { announceMock } = vi.hoisted(() => ({
     announceOnPeer: vi.fn(async () => ({ played: true })),
   },
 }));
-vi.mock("../../src/services/dlna/announce.js", async (importOriginal) => {
+vi.mock("../../src/services/dlnaAnnounce.js", async (importOriginal) => {
   const actual: any = await importOriginal();
   return { ...actual, ...announceMock };
 });

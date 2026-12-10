@@ -64,10 +64,6 @@ vi.mock("../../src/services/group/index.js", async (importOriginal) => {
 });
 
 import { autoDetachedFromGroup, PlaybackState } from "../../src/routes/api/shared.js";
-import {
-  clearBridgeSettleMarks,
-  markBridgeSettledDlnaPeer,
-} from "../../src/services/airplay/bridgeSettleMarks.js";
 import { registerPeers } from "../../src/routes/api/peers.js";
 import { isMaBackend } from "../../src/services/ma/config.js";
 import { readMaAirPlayPeerStatus } from "../../src/services/ma/airplayPeerStatus.js";
@@ -311,15 +307,20 @@ describe("GET /v1/peers/:peerId/queue", () => {
   it("四种 kind 各取各的 currentMedia:dlna / airplay / sendspin / local(无)", async () => {
     pm.getQueueSnapshot.mockReturnValue({ items: [], currentIndex: 0 });
 
-    fns.getCurrentMedia.mockReturnValueOnce({ songId: "s-dlna" });
+    // [A3 2026-12-10] dlna 的 currentMedia 改由 MF 权威队列的当前项派生（原「设备媒体
+    // 台账」随 native DLNA 子树删除），与 group/sendspin 同一条兜底。
+    pm.getQueueSnapshot.mockReturnValue({ items: [{ songId: "s-dlna" }], currentIndex: 0 });
     expect((await json(await get("/v1/peers/dlna:dev1/queue"))).currentMedia).toEqual({ songId: "s-dlna" });
-    expect(fns.getCurrentMedia).toHaveBeenCalledWith("dev1");
+    pm.getQueueSnapshot.mockReturnValue({ items: [], currentIndex: 0 });
 
     fns.getAirPlayPeerStatus.mockReturnValueOnce({ media: { songId: "s-ap" } });
     expect((await json(await get("/v1/peers/airplay:ap1/queue"))).currentMedia).toEqual({ songId: "s-ap" });
 
-    fns.getSendspinFront.mockReturnValueOnce({ currentMedia: () => ({ songId: "s-ss" }) });
+    // [MA-Only 2026-12-10] 本进程已无 sendspin 会话：media 由「宿主队列当前项」兜底
+    // （sendspinMemberQueueSnap → mediaFromQueueCurrent），不再有 front.currentMedia。
+    pm.getQueueSnapshot.mockReturnValue({ items: [{ songId: "s-ss" }], currentIndex: 0 });
     expect((await json(await get("/v1/peers/sendspin:sc1/queue"))).currentMedia).toEqual({ songId: "s-ss" });
+    pm.getQueueSnapshot.mockReturnValue({ items: [], currentIndex: 0 });
 
     expect((await json(await get("/v1/peers/local:u1/queue"))).currentMedia).toBeUndefined();
     expect((await json(await get("/v1/peers/group:g1/queue"))).currentMedia).toBeUndefined();
@@ -709,52 +710,12 @@ describe("定时暂停", () => {
 
 // ==================== 传输控制 play / pause / stop ====================
 
-describe("exp4(E3):桥 settle 后源端 DLNA 重置跳过设备命令", () => {
-  afterEach(() => {
-    delete process.env.MF_BRIDGE_RAOP_SUPPRESS_DLNA_RESET_AFTER_BRIDGE;
-    clearBridgeSettleMarks();
-  });
-
-  it("/stop dlna 命中标记 + 开关 ⇒ 不下发设备 stop,队列照停", async () => {
-    process.env.MF_BRIDGE_RAOP_SUPPRESS_DLNA_RESET_AFTER_BRIDGE = "1";
-    markBridgeSettledDlnaPeer("dev1", "ap-1");
-    const b = await json(await post("/v1/peers/dlna:dev1/stop"));
-    expect(b).toEqual({ success: true });
-    expect(fns.stopDevice).not.toHaveBeenCalled();
-    expect(queueController.stopPlayback).toHaveBeenCalledWith("dev1");
-  });
-
-  it("/reset dlna 命中标记 + 开关 ⇒ 不下发设备 stop,队列清空照做", async () => {
-    process.env.MF_BRIDGE_RAOP_SUPPRESS_DLNA_RESET_AFTER_BRIDGE = "1";
-    markBridgeSettledDlnaPeer("dev1", "ap-1");
-    const b = await json(await post("/v1/peers/dlna:dev1/reset"));
-    expect(b).toEqual({ success: true });
-    expect(fns.stopDevice).not.toHaveBeenCalled();
-    expect(queueController.stopPlayback).toHaveBeenCalledWith("dev1");
-    // E3 固化(2026-10-28 缺省开启):clear 必须带 opts 才不向设备下发 Stop。
-    expect(queueController.clear).toHaveBeenCalledWith("dev1", { skipDeviceStop: true });
-  });
-
-  it("kill-switch 关闭(env=0)时即使命中标记也照发设备 stop", async () => {
-    process.env.MF_BRIDGE_RAOP_SUPPRESS_DLNA_RESET_AFTER_BRIDGE = "0";
-    markBridgeSettledDlnaPeer("dev1", "ap-1");
-    await json(await post("/v1/peers/dlna:dev1/stop"));
-    expect(fns.stopDevice).toHaveBeenCalledWith("dev1");
-  });
-
-  it("开关打开但无标记(非桥 settle 的普通 dlna)⇒ 照发设备 stop", async () => {
-    process.env.MF_BRIDGE_RAOP_SUPPRESS_DLNA_RESET_AFTER_BRIDGE = "1";
-    await json(await post("/v1/peers/dlna:dev1/stop"));
-    expect(fns.stopDevice).toHaveBeenCalledWith("dev1");
-  });
-});
-
 describe("传输控制 play / pause / stop", () => {
   it("四种 kind 各自的链路被调到", async () => {
-    // dlna:resumePlayback + playDevice
+    // dlna:resumePlayback + transport("play")（MA 命令，native 直发已删除）
     await post("/v1/peers/dlna:dev1/play");
     expect(queueController.resumePlayback).toHaveBeenCalledWith("dev1");
-    expect(fns.playDevice).toHaveBeenCalledWith("dev1");
+    expect(queueController.transport).toHaveBeenCalledWith("dev1", "play");
     resetPeersFakes();
     // group / airplay / sendspin:transport("play")
     for (const p of ["group:g1", "airplay:ap1", "sendspin:sc1"]) {
@@ -775,13 +736,13 @@ describe("传输控制 play / pause / stop", () => {
   });
 
   it("设备/传输抛错 → 500(不把上游异常当成功)", async () => {
-    fns.playDevice.mockRejectedValueOnce(new Error("DLNA 无响应"));
+    queueController.transport.mockRejectedValueOnce(new Error("DLNA 无响应"));
     expect((await post("/v1/peers/dlna:dev1/play")).status).toBe(500);
     resetPeersFakes();
     queueController.transport.mockRejectedValueOnce(new Error("组扇出失败"));
     expect((await post("/v1/peers/group:g1/play")).status).toBe(500);
     resetPeersFakes();
-    fns.pauseDevice.mockRejectedValueOnce(new Error("暂停失败"));
+    queueController.transport.mockRejectedValueOnce(new Error("暂停失败"));
     expect((await post("/v1/peers/dlna:dev1/pause")).status).toBe(500);
     // stop 的口径(2026-10-21 230 实测修订):**本地停止状态先落,设备停传输是
     // best-effort**。离线设备(播放器未注册)必须仍能 stop 成功,否则其 isActive
@@ -793,9 +754,10 @@ describe("传输控制 play / pause / stop", () => {
     expect(String(apStop.transportError || "")).toContain("停止失败");
     expect(queueController.stopPlayback).toHaveBeenCalledWith("ap1");
     resetPeersFakes();
-    fns.stopDevice.mockRejectedValueOnce(new Error("停止失败"));
+    queueController.transport.mockRejectedValueOnce(new Error("停止失败"));
     const dnStop = await json(await post("/v1/peers/dlna:dev1/stop"));
     expect(dnStop.success).toBe(true);
+    expect(String(dnStop.transportError || "")).toContain("停止失败");
     expect(queueController.stopPlayback).toHaveBeenCalledWith("dev1");
   });
 
@@ -807,10 +769,10 @@ describe("传输控制 play / pause / stop", () => {
     expect(fns.dispatchPeerCommand).toHaveBeenCalledWith("local:u1", "stop");
   });
 
-  it("stop 会先停队列控制器,再停设备(dlna)", async () => {
+  it("stop 会先停队列控制器,再停设备(dlna 也走 transport)", async () => {
     await post("/v1/peers/dlna:dev1/stop");
     expect(queueController.stopPlayback).toHaveBeenCalledWith("dev1");
-    expect(fns.stopDevice).toHaveBeenCalledWith("dev1");
+    expect(queueController.transport).toHaveBeenCalledWith("dev1", "stop");
   });
 });
 
@@ -854,15 +816,15 @@ describe("POST /v1/peers/:peerId/seek", () => {
 
   it("seconds 优先于 position", async () => {
     await post("/v1/peers/dlna:dev1/seek", { seconds: 30, position: 99 });
-    expect(fns.seekDevice).toHaveBeenCalledWith("dev1", 30);
+    expect(queueController.transport).toHaveBeenCalledWith("dev1", "seek", 30);
   });
 
   it("非整秒被按最小粒度对齐(精度守卫),并对所有来源生效", async () => {
     await post("/v1/peers/dlna:dev1/seek", { seconds: 12.7 });
-    expect(fns.seekDevice.mock.calls[0][1] % 1).toBe(0);
+    expect(queueController.transport.mock.calls[0][2] % 1).toBe(0);
   });
 
-  it("走统一冷静期打标(覆盖 DLNA 不经 transport 的直连路径)", async () => {
+  it("走统一冷静期打标(所有 cast 端共用同一入口)", async () => {
     await post("/v1/peers/dlna:dev1/seek", { seconds: 5 });
     expect(fns.markSeekIssued).toHaveBeenCalledWith("dev1");
   });
@@ -883,7 +845,7 @@ describe("POST /v1/peers/:peerId/seek", () => {
   });
 
   it("seek 失败 → 500;peerId 非法 → 400", async () => {
-    fns.seekDevice.mockRejectedValueOnce(new Error("SOAP seek 被拒"));
+    queueController.transport.mockRejectedValueOnce(new Error("MA seek 被拒"));
     expect((await post("/v1/peers/dlna:dev1/seek", { seconds: 3 })).status).toBe(500);
     queueController.transport.mockRejectedValueOnce(new Error("seek 失败"));
     expect((await post("/v1/peers/group:g1/seek", { seconds: 3 })).status).toBe(500);
@@ -1099,10 +1061,10 @@ describe("静音 mute", () => {
 // ==================== POST /v1/peers/:peerId/reset ====================
 
 describe("POST /v1/peers/:peerId/reset", () => {
-  it("cast 端:停止 + 清队列(dlna 走 stopDevice,其余走 transport)", async () => {
+  it("cast 端:停止 + 清队列(各 kind 一律走 transport 停传输)", async () => {
     await post("/v1/peers/dlna:dev1/reset");
     expect(queueController.stopPlayback).toHaveBeenCalledWith("dev1");
-    expect(fns.stopDevice).toHaveBeenCalledWith("dev1");
+    expect(queueController.transport).toHaveBeenCalledWith("dev1", "stop");
     expect(queueController.clear).toHaveBeenCalledWith("dev1", { skipDeviceStop: false });
     resetPeersFakes();
     await post("/v1/peers/sendspin:sc1/reset");
@@ -1120,7 +1082,7 @@ describe("POST /v1/peers/:peerId/reset", () => {
     // 旧口径「抛错就 500、不 clear」在离线设备上会把 isActive 队列永久留在内存里
     // (230 实测:每秒 idle_early + 干扰同 host 在线设备)。reset 的语义是「这个端
     // 现在什么都没在播」,设备停传输失败不代表状态不能清。
-    fns.stopDevice.mockRejectedValueOnce(new Error("停止失败"));
+    queueController.transport.mockRejectedValueOnce(new Error("停止失败"));
     const b = await json(await post("/v1/peers/dlna:dev1/reset"));
     expect(b.success).toBe(true);
     expect(String(b.transportError || "")).toContain("停止失败");
@@ -1325,7 +1287,8 @@ capabilities: ["play", "pause", "seek", "volume", "mute", "next_previous", "set_
 
   it("sendspin:PlayerState → 对外 state 四态映射", async () => {
     fns.getSendspinDeviceVolume.mockReturnValue({ volume: 66, muted: true });
-    fns.getSendspinFront.mockReturnValue({ currentMedia: () => ({ songId: "ss" }) });
+    // [MA-Only 2026-12-10] media 同样改由宿主队列当前项兜底（原 front.currentMedia 已删）。
+    pm.getQueueSnapshot.mockReturnValue({ items: [{ songId: "ss" }], currentIndex: 0 });
     const cases: Array<[Any, string]> = [
       [PlaybackState.PLAYING, "PLAYING"],
       [PlaybackState.PAUSED, "PAUSED_PLAYBACK"],

@@ -65,25 +65,27 @@ import { startBackfill, backfillStatus } from "../../services/backfill.js";
 import { sendToLocalPeer, countLiveConnections } from "../../services/ws/index.js";
 import { isDailyRecommendPlaylist, findRecommendPlaylist } from "../../services/source/online/recommendImport.js";
 import { scrapeArtist, artistsMissingCovers, artistsMissingInfo } from "../../services/scraper/artist.js";
+// [A3 2026-12-10] native DLNA 子树删除：这一组控制面只剩「读 MA / 写 MA」的那部分，
+// 起停与 seek 改由 QueueController.transport 走 MA player 命令（见各调用点）。
+// 保留原名（别名）是为了不惊动 routes 层的 30+ 处调用与既有单测 mock 目标。
 import {
-  refreshDevices, shouldRefreshDevices, castToDevice,
-  playDevice, pauseDevice, stopDevice, seekDevice, setDeviceVolume, setDeviceMute, getDeviceStatus,
-  enqueueNextTrack, getCurrentMedia,
-} from "../../services/dlna/control.js";
+  getDlnaDeviceStatus as getDeviceStatus,
+  refreshDlnaDevices as refreshDevices,
+  shouldRefreshDlnaDevices as shouldRefreshDevices,
+  setDlnaVolume as setDeviceVolume,
+  setDlnaMute as setDeviceMute,
+} from "../../services/ma/dlnaDeviceView.js";
 // 下面两组在 2026-12-10（阶段二 A1/A2）已搬出 native DLNA 子树，只是当年由
 // dlna/control.ts 转发；这里改指真实归属，native 子树整树删除时无需再动本文件。
 import { getCachedDevices } from "../../services/deviceRegistry/index.js";
 import { recordBaseUrl, getEffectiveBaseUrl, isPrivateLanHostname } from "../../services/baseUrl.js";
-import { announceOnPeer, isAnnouncing } from "../../services/dlna/announce.js";
+import { announceOnPeer, isAnnouncing } from "../../services/dlnaAnnounce.js";
 import { getEventManager } from "../../services/dlnaEventing.js";
 import { getQueueManager } from "../../services/queueCompat.js";
 import { getPeerManager, parsePeerId, type LocalPlaybackReport } from "../../services/peer.js";
-import { listAirPlayDevices, getAirPlayPeerStatus, isAirPlayEnabled, startAirPlayService, stopAirPlayService } from "../../services/airplay/control.js";
+import { listAirPlayDevices, getAirPlayPeerStatus, isAirPlayEnabled, startAirPlayService, stopAirPlayService, rescanAirPlayDevices } from "../../services/ma/airplayDeviceView.js";
 import { setAirPlayAlias, setAirPlayDisabled, deleteAirPlayDeviceRecord, isAirPlayDeviceDisabled } from "../../services/deviceRegistry/airplayRecords.js";
-import { rescanAirPlayDevices } from "../../services/airplay/discovery.js";
-import { startSendspinService, stopSendspinService, getSendspinFront, sendspinGroupJoin, sendspinGroupLeave } from "../../services/sendspin/index.js";
-import { sendspinGroupName } from "../../services/sendspin/playerCore.js";
-import { getSendspinDeviceVolume, getSendspinDeviceVolumeLive } from "../../services/sendspin/peerVolume.js";
+import { getSendspinDeviceVolume, getSendspinDeviceVolumeLive } from "../../services/deviceRegistry/sendspinVolume.js";
 import { isMaBackend } from "../../services/ma/config.js";
 import { readMaAirPlayPeerStatus } from "../../services/ma/airplayPeerStatus.js";
 import { peekMaPlayerVolume } from "../../services/ma/playerVolume.js";
@@ -426,13 +428,6 @@ export const serializeDlnaDevices = (devices: ReturnType<typeof getCachedDevices
   disabled: !!d.disabled,
 }));
 
-export function sendspinServerOr404(c: any) {
-  // fork 模式下这是「镜像代理」:同步读走子进程推送的状态快照,写走 RPC。
-  const srv = getSendspinFront();
-  if (!srv) return null;
-  return srv;
-}
-
 export const pm = getPeerManager();
 
 /** 取出调用方上报的临时端 ID(请求头优先,其次 query)。它只在服务端内部使用,
@@ -526,7 +521,7 @@ export function localShuffleInfo(snap: any) {
  *  之间有加载环（同 peers.ts 的用法）。 */
 async function readAirPlayBridgeStatus(deviceId: string) {
   try {
-    const { getBridgePeerStatus } = await import("../../services/airplay/protocolPlayer.js");
+    const { getBridgePeerStatus } = await import("../../services/ma/airplayDeviceView.js");
     return await getBridgePeerStatus(deviceId);
   } catch {
     return null;
@@ -623,8 +618,9 @@ export async function seekPeerToSeconds(peerId: string, seconds: number): Promis
     // seek 冷静期:与 HTTP seek 入口同款 —— 重定位窗口内设备必然短暂非 PLAYING,
     // 此窗口的 IDLE 不得被判成「真结束」而放行切歌(见 services/player/seekSettle.ts)。
     markSeekIssued(parsed.id);
-    if (parsed.kind === "dlna") await seekDevice(parsed.id, seconds);
-    else if (parsed.kind === "local") dispatchPeerCommand(peerId, "seek", { seconds });
+    // [A3 2026-12-10] dlna 也走 QueueController.transport（MA `players/cmd/seek`），
+    // 与 airplay/group/sendspin 同一条通路；native SOAP Seek 已随子树删除。
+    if (parsed.kind === "local") dispatchPeerCommand(peerId, "seek", { seconds });
     else await getQueueController().transport(parsed.id, "seek", seconds);
     seekLog.info(`[transfer] 进度对齐 ${peerId} → ${seconds.toFixed(2)}s ${Date.now() - t0}ms`);
     return true;
@@ -670,16 +666,11 @@ export async function setSendspinMemberMuted(clientId: string, muted: boolean): 
     broadcastSendspinVolume(`sendspin:${clientId}`, { muted });
     return;
   }
-  const srv = getSendspinFront();
-  if (!srv) throw new Error("sendspin 服务未运行");
-  // 镜像视图的 muted setter = 本地即时更新 + RPC 下发子进程(fork 模式)。
-  srv.group(clientId).muted = muted;
-  const conn = srv.clients.get(clientId);
-  if (conn) conn.muted = muted;
-  try {
-    const { saveDeviceVolumeState } = await import("../../services/sendspin/deviceState.js");
-    saveDeviceVolumeState(clientId, { muted });
-  } catch { /* 持久化失败不影响本次静音 */ }
+  // [MA-Only 2026-12-10] 本进程已无 sendspin 会话（native 运行时随阶段二 A3 删除），
+  // 只落地持久值供离线回显：MA 未连接时静音仍能被记住，重连后由 MA 生效。
+  const { saveDeviceVolumeState } = await import("../../services/deviceRegistry/deviceState.js");
+  // 持久化失败不影响本次静音（旧契约）：静音已按内存/MA 生效，落库只是供离线回显。
+  try { saveDeviceVolumeState(clientId, { muted }); } catch { /* ignore */ }
   // 置位成功后广播回显(组静音与单设备静音共用本函数,故一并覆盖)。
   const peerId = `sendspin:${clientId}`;
   broadcastSendspinVolume(peerId, { muted });
@@ -714,27 +705,11 @@ export async function tryArmSendspinBorrow(
   askPosition: number | null,
 
 ): Promise<{ armed: boolean; positionSeconds: number | null; songId: string | null; reason?: string }> {
-  const miss = { armed: false, positionSeconds: null, songId: null };
-  try {
-    const { sendspinArmBorrow, sendspinGroupNameForPeer } = await import("../../services/sendspin/index.js");
-    const fromGroup = sendspinGroupNameForPeer(fromPeerId);
-    const toGroup = sendspinGroupNameForPeer(toPeerId);
-    if (!fromGroup || !toGroup) return miss; // 有一端不是 sendspin:没有可移交的流对象
-    const r = await sendspinArmBorrow(toGroup, fromGroup, askPosition != null ? askPosition * 1000 : null);
-    if (!r?.armed) {
-      if (r?.reason) seekLog.info(`[transfer] 借流未武装(${r.reason}),走常规对齐`);
-      // reason 一并回传:调用方据此判断"源端现场还能不能晚读"(见 window-too-shallow)。
-      return { ...miss, ...(r?.reason ? { reason: r.reason } : {}) };
-    }
-    return {
-      armed: true,
-      positionSeconds: typeof r.positionMs === "number" ? r.positionMs / 1000 : null,
-      songId: r.songId ?? null,
-    };
-  } catch (e: any) {
-    seekLog.info(`[transfer] 借流武装异常: ${e?.message || e}`);
-    return miss;
-  }
+  // [MA-Only 2026-12-10] 借流是 native sendspin 专属捷径（源端已解码的流整体接到
+  // 目标端）。MA 是唯一渲染后端后本进程没有「泵」，无流可移交 ⇒ 恒 miss，调用方
+  // 走既有常规对齐（seek + 落位确认），与 native 下未武装时同一条路径。
+  void fromPeerId; void toPeerId; void askPosition;
+  return { armed: false, positionSeconds: null, songId: null };
 }
 
 /** 泵移交是否真的落位:读目标端实时进度与移交落点比对。
@@ -819,38 +794,14 @@ export async function alignGroupMembers(groupId: string, added: string[], remove
     const { resyncMaGroups } = await import("../../services/ma/groups.js");
     resyncMaGroups(0);
   }
-  for (const deviceId of dlnaRemoved) {
-    // [MA-Only] 同 apRemoved:MA 下的 DLNA 输出也由 MA 管,SOAP stop 必抛且无效。
-    if (maOnly) continue;
-    // DLNA 成员摘组:设备端是"各自拉流"(legacy 扇出)或"桥泵路由",两种都不会因为
-    // 从 memberIds 删掉而自动停 —— 不补这一刀,被摘成员会继续把组流播完(240 实证:
-    // 组摘成员后该设备仍 PLAYING)。与 apRemoved 同口径:摘除即断开。
-    try {
-      const { stopDevice: stopDlnaDevice } = await import("../../services/dlna/control.js");
-      await stopDlnaDevice(deviceId);
-      log.info(`[group] ${groupId}: 成员 ${deviceId} 已摘除,停其残留播放`);
-    } catch (e: any) {
-      log.warn(`[group] ${groupId}: 成员 ${deviceId} 摘除停播失败: ${e?.message || e}`);
-    }
-  }
-  const sg = sendspinGroupName(groupId);
-  for (const cid of spinAdded) {
-    try {
-      // ug 懒创建缺省 100:入组前灌 GroupManager 持久值(与起播 playMedia 同源)。
-      const { sendspinGroupTransport } = await import("../../services/sendspin/index.js");
-      await sendspinGroupTransport(sg, "volume", gm.getVolume(groupId));
-      await sendspinGroupJoin(sg, cid);
-    } catch (e: any) {
-      log.warn(`[group] ${groupId}: sendspin 成员 ${cid} 加入失败: ${e?.message || e}`);
-    }
-  }
-  for (const cid of spinRemoved) {
-    try {
-      await sendspinGroupLeave(sg, cid);
-    } catch (e: any) {
-      log.warn(`[group] ${groupId}: sendspin 成员 ${cid} 摘除失败: ${e?.message || e}`);
-    }
-  }
+  // [A3 2026-12-10] DLNA 成员摘组的 native `stopDevice`（SOAP Stop）随子树删除：
+  // MA 模式下摘组由 `players/cmd/set_members` 对账（见上方 resyncMaGroups），设备侧
+  // 输出由 MA 自行结束 —— 本进程不再逐台补刀（原实现只在非 MA 分支执行，已无意义）。
+  void dlnaRemoved;
+  // [MA-Only 2026-12-10] sendspin 成员的入组/摘组由 ma/groups.ts 的
+  // `players/cmd/set_members` 对账接管（与 dlna/airplay 同一条 MA 通路），
+  // 本进程不再维护 sendspin 组会话（native 运行时已删除）。
+  void spinAdded; void spinRemoved;
 }
 
 // 列出全部组(含成员设备信息:名称/可用性)。
@@ -958,7 +909,6 @@ export {
   buildLocalPeerId,
   canControlPeer,
   canUseRenderer,
-  castToDevice,
   cleanupOrphans,
   clearLibraryIndex,
   clearPlaylistCoverCache,
@@ -987,7 +937,6 @@ export {
   discoverRenderers,
   effectiveAccessView,
   encryptPassword,
-  enqueueNextTrack,
   ensureHomePlaylist,
   ensurePlayableStream,
   entitySearchRoutes,
@@ -1004,7 +953,6 @@ export {
   getCachedDevices,
   getCachedPlayability,
   getCoverCacheBytes,
-  getCurrentMedia,
   getDataDir,
   getDeviceStatus,
   getEffectiveBaseUrl,
@@ -1039,7 +987,6 @@ export {
   getScrobblerPlugins,
   getSendspinDeviceVolume,
   getSendspinDeviceVolumeLive,
-  getSendspinFront,
   getSetting,
   getSettingBool,
   getUserPermissions,
@@ -1092,11 +1039,9 @@ export {
   parsePeerId,
   parsePlaylistFile,
   path,
-  pauseDevice,
   peerToDeviceKey,
   permMiddleware,
   pingAllHealth,
-  playDevice,
   playHistory,
   playlistFavorites,
   playlistSearchRoutes,
@@ -1135,11 +1080,7 @@ export {
   sanitizeClientId,
   saveLogLevel,
   scrapeArtist,
-  seekDevice,
   sendToLocalPeer,
-  sendspinGroupJoin,
-  sendspinGroupLeave,
-  sendspinGroupName,
   serializeSongRow,
   setAirPlayAlias,
   setAirPlayDisabled,
@@ -1166,10 +1107,7 @@ export {
   startAsyncTask,
   startBackfill,
   startOfflineMeasure,
-  startSendspinService,
   stopAirPlayService,
-  stopDevice,
-  stopSendspinService,
   testProxyConnection,
   testWebDAVConnection,
   touch,

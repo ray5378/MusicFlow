@@ -15,15 +15,18 @@ const h = vi.hoisted(() => ({
   groups: [] as Array<{ id: string; name: string }>,
 }));
 
-vi.mock("../../src/services/dlna/control.js", () => ({
+vi.mock("../../src/services/deviceRegistry/index.js", () => ({
   getCachedDevices: () => h.devices,
-  getDeviceStatus: async () => ({ volume: 42 }),
 }));
-vi.mock("../../src/services/airplay/control.js", () => ({
-  listAirPlayDevices: () => h.airplay,
+vi.mock("../../src/services/ma/dlnaDeviceView.js", () => ({
+  getDlnaDeviceStatus: async () => ({ volume: 42 }),
 }));
 vi.mock("../../src/services/group/index.js", () => ({
   getGroupManager: () => ({ list: () => h.groups }),
+}));
+// 2026-12-10 A3：airplay 设备清单改由 ma/airplayDeviceView 提供（native 树已删）。
+vi.mock("../../src/services/ma/airplayDeviceView.js", () => ({
+  listAirPlayDevices: () => h.airplay,
 }));
 
 import {

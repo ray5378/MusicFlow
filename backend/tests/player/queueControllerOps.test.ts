@@ -62,24 +62,14 @@ const H = vi.hoisted(() => ({
 }));
 
 // dlna/control:协议 player 的创建、设备可达性、媒体缓存清除、位置对齐全部换成假体。
-vi.mock("../../src/services/dlna/control.js", () => ({
-  createDlnaProtocolPlayer: (deviceId: string) => {
-    if (H.badDevices.has(deviceId)) throw new Error(`设备 ${deviceId} 拒连`);
-    const o = mkProto(`dlna:${deviceId}`);
-    o.playMedia = async (item: Any) => { H.log.push(`playMedia:dlna:${deviceId}:${item.songId}`); return { mediaUri: `uri:${deviceId}` }; };
-    return o;
-  },
+  // [A3 2026-12-10] 原 services/dlna/control.js 的 mock 已按新归属拆分；以下导出随 native DLNA 子树删除，mock 一并移除：alignDeviceToPosition, clearCurrentMedia, createDlnaProtocolPlayer
+vi.mock("../../src/services/baseUrl.js", () => ({
   getEffectiveBaseUrl: () => "http://eff",
-  clearCurrentMedia: (id: string) => { H.clearedMedia.push(id); },
-  getDevice: (id: string) => H.devices.get(id),
-  alignDeviceToPosition: async (deviceId: string, position: number, opts?: Any) => {
-    H.alignTargets.push({ deviceId, position });
-    H.log.push(`align:${deviceId}:${position}`);
-    // 真实现会先等设备稳定 PLAYING,再以 leader 的「实时」位置收敛 ——
-    // 这里把回调走一遍,保证 QueueController 里那段 getTargetSec 也被执行。
-    if (opts?.getTargetSec) await opts.getTargetSec();
-    return H.alignResult;
-  },
+}));
+vi.mock("../../src/services/ma/dlnaDeviceView.js", () => ({
+  getDlnaDevice: (id: string) => H.devices.get(id),
+  // [A3 2026-12-10] rejoinMembers 的在线判定改读 MA 台账视图（原 control.ts::getDevice）。
+  isDlnaDeviceAvailable: (id: string) => !!H.devices.get(id)?.available,
 }));
 
 // 阶段 1:QueueController 经 createRendererPlayer("dlna", id) 取播放器。
@@ -96,7 +86,15 @@ vi.mock("../../src/services/pluginAccess.js", () => ({
     if (protocol !== "dlna") return null;
     if (H.badDevices.has(deviceId)) throw new Error(`设备 ${deviceId} 拒连`);
     const o = mkProto(`dlna:${deviceId}`);
-    o.playMedia = async (item: Any) => { H.log.push(`playMedia:dlna:${deviceId}:${item.songId}`); return { mediaUri: `uri:${deviceId}` }; };
+    // [A3 2026-12-10] 起点一次性编进 playMedia(startMs)，native 的事后对齐 seek
+    // （alignDeviceToPosition）随 DLNA 子树删除；断言口径同步改成「本次 cast 的起点」。
+    o.playMedia = async (item: Any, _base?: string, startMs?: number) => {
+      H.log.push(`playMedia:dlna:${deviceId}:${item.songId}`);
+      if (typeof startMs === "number" && startMs > 0) {
+        H.alignTargets.push({ deviceId, position: startMs / 1000 });
+      }
+      return { mediaUri: `uri:${deviceId}` };
+    };
     return o;
   },
 }));
@@ -120,20 +118,7 @@ vi.mock("../../src/services/group/protocolPlayer.js", () => ({
   hasOnlineMember: (groupId: string) => !!H.groupOnline.get(groupId),
 }));
 
-vi.mock("../../src/services/airplay/protocolPlayer.js", () => ({
-  // D2/R1:QueueController 只经**统一入口**建 AirPlay 协议 player —— 桥开关开时它是
-  // 「单机伪组桥播放器」(audio 唯一来源 = sendspin 组泵),`MUSICFLOW_AIRPLAY_BRIDGE=0`
-  // 才落回旧直连实现。下面的记录表让用例能钉住「走的是哪个入口」。
-  createAirPlayPlayerForDevice: (deviceId: string) => {
-    H.airplayUnifiedEntry.push(deviceId);
-    return mkProto(`airplay:${deviceId}`);
-  },
-  createAirPlayProtocolPlayer: (deviceId: string) => mkProto(`airplay:${deviceId}`),
-}));
 
-vi.mock("../../src/services/sendspin/protocolPlayer.js", () => ({
-  createSendspinProtocolPlayer: (clientId: string) => mkProto(`sendspin:${clientId}`),
-}));
 
 // 播放目标判据由用例驱动(判据本身语义见 playTarget.test.ts)。
 vi.mock("../../src/services/playTarget.js", () => ({
@@ -831,14 +816,13 @@ describe("组:追踪重置 / 结束抑制 / 组归属 / 成员重入", () => {
     const { qc, any } = mkQC("g1");
     H.devices.set("devA", { id: "devA", available: true });
     H.groupStatus = { position: 42, state: "PAUSED_PLAYBACK" };
-    H.alignResult = 41;
     any.queues.set("devA", { items: [{ songId: "x", title: "x", mime: "audio/mpeg" }], currentIndex: 0, playMode: "order", isActive: true, ended: false });
     const changed: Any[] = [];
     qc.on("queue_changed", (id: string) => changed.push(id));
 
     await qc.rejoinMembers("group:g1", ["devA"]);
 
-    // 对齐时用的是 leader 的实时位置(经 getTargetSec 回调取到)
+    // 起点用的是 leader 的实时位置，编进本次 cast 的 startMs
     expect(H.alignTargets).toEqual([{ deviceId: "devA", position: 42 }]);
     expect(H.log).toContain("playMedia:dlna:devA:s1");
     expect(H.log).toContain("pause:dlna:devA");
@@ -866,7 +850,8 @@ describe("组:追踪重置 / 结束抑制 / 组归属 / 成员重入", () => {
     await expect(qc.rejoinMembers("group:g1", ["bad", "good"])).resolves.toBeUndefined();
 
     expect(H.log).toContain("playMedia:dlna:good:s1");
-    expect(H.log).toContain("align:good:30");
+    // 失败成员不影响其它成员：好的那个仍然带上起点 30s 起播
+    expect(H.alignTargets).toEqual([{ deviceId: "good", position: 30 }]);
     expect(H.log.some((l) => l.includes("dlna:bad"))).toBe(false);
   });
 });
