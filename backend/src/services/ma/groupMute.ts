@@ -72,8 +72,8 @@ export async function readMaGroupMuted(groupId: string): Promise<boolean | null>
   return valid.every(Boolean);
 }
 
-const CONFIRM_RETRY = 3;
-const CONFIRM_GAP_MS = 200;
+const CONFIRM_RETRY = 5;
+const CONFIRM_GAP_MS = 250;
 
 /** 回读确认：命令返回 OK ≠ `volume_muted` 已翻转（MA 是 provider 异步 update_state）。
  *  最多 3 次、间隔 200ms；全部达到目标态即提前返回。 */
@@ -100,12 +100,17 @@ export async function setMaGroupMuted(groupId: string, muted: boolean): Promise<
   if (members.length === 0) return { ok: 0, total: 0 };
 
   // 逐个并发下发：单成员失败不连累其余（路由层按 applied/total 汇报）。
+  let delivered = 0;
   await Promise.all(members.map(async (m) => {
     try {
       await client.command("players/cmd/volume_mute", { player_id: m.maPlayerId, muted });
+      delivered += 1;
     } catch { /* 失败由回读统计体现，不在此中断其它成员 */ }
   }));
+  // 全员下发都抛错才算失败（→ 路由 502）。命令已接受、只是状态还没传播回来的，
+  // 不能按失败报 —— 那是误报（240 实测 esp32 的 set_player_mute 要等设备 ACK）。
+  if (delivered === 0) return { ok: 0, total: members.length };
 
-  const ok = await countAtTarget(client as Commandable, members.map((m) => m.maPlayerId), muted);
-  return { ok, total: members.length };
+  const confirmed = await countAtTarget(client as Commandable, members.map((m) => m.maPlayerId), muted);
+  return { ok: confirmed, total: members.length };
 }

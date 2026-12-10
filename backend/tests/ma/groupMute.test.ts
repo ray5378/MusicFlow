@@ -130,6 +130,14 @@ describe("setMaGroupMuted", () => {
     expect(await setMaGroupMuted("g1", true)).toEqual({ ok: 1, total: 1 });
   });
 
+  it("全员命令抛错 → ok 0(路由按 502),不冒充成功", async () => {
+    const client = makeClient({});
+    client.command = async () => { throw new Error("ma down"); };
+    state.client = client;
+    state.members = [member("airplay", "a", "up1"), member("airplay", "b", "up2")];
+    expect(await setMaGroupMuted("g1", true)).toEqual({ ok: 0, total: 2 });
+  });
+
   it("MA 未连接 → null(调用方按失败处理,不冒充成功)", async () => {
     state.client = null;
     state.members = [member("airplay", "a", "up1")];
