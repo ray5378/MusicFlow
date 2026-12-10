@@ -33,6 +33,8 @@ import { isMaBackend } from "../ma/config.js";
 import { resolvePlayerId } from "../ma/player.js";
 import { readMaPlayerStatus } from "../ma/playerStatus.js";
 import { readMaPlayerVolume, setMaPlayerMute, setMaPlayerVolume } from "../ma/playerVolume.js";
+// 同设备互斥保护：DLNA Stop 会连带掐断同一台设备上的 AirPlay（判据是 MA 的 player 归属）。
+import { hasActiveMaAirPlayOnSameDevice } from "../ma/airplayPeerStatus.js";
 // P0 纯搬迁：base URL 解析已移到 services/baseUrl.ts，此处 re-export 保持旧 import/mock 路径可用。
 import { CURRENT_PORT, isPrivateLanHostname, recordBaseUrl, getEffectiveBaseUrl } from "../baseUrl.js";
 export { isPrivateLanHostname, recordBaseUrl, getEffectiveBaseUrl };
@@ -1075,11 +1077,21 @@ export async function stopDevice(deviceId: string): Promise<void> {
   //   reset → stopDevice → 设备收到 DLNA Stop ⇒ AirPlay 刚出声就静音,
   //   而服务端进度继续走(用户观感「有进度无声,拖一下进度又有声」)。
   //   此时只做本地收尾(标记 STOPPED),设备传输交给 AirPlay 会话。
-  // [L3-b-2 2026-12-10] 同 host AirPlay 会话判定随 native 会话删除：MA-Only 下
-  // 本进程的 airplay 会话表恒空 ⇒ 恒 false（原实现的等价结果，但不再需要动态 import）。
-  const siblingAirPlay = false;
+  // [2026-12-10] 原判据是「同 host 的 native AirPlay 会话在播」（hasActiveAirPlaySessionForHost），
+  // native 会话表随 L3-b-2 删除后真相改由 MA 提供：同一 MA player 下的 airplay 协议正在
+  // 输出（含 PAUSED——它仍占着音频通路）⇒ 这台设备的 AirPlay 还在响，此时下发 DLNA Stop
+  // 会把它连带掐断（2026-10-22 真机根因见上方注释）。
+  // 判定读不到 / 探测抛错一律 false：按旧口径停设备，绝不因探测失败而永久跳过 Stop。
+  let siblingAirPlay = false;
+  if (isMaBackend()) {
+    try {
+      siblingAirPlay = await hasActiveMaAirPlayOnSameDevice(deviceId);
+    } catch {
+      /* 探测失败按旧口径停设备（原 native 实现的同等容错） */
+    }
+  }
   if (siblingAirPlay) {
-    log.info(`[DLNA][Stop] ${deviceId} 同 host AirPlay 会话在播 → 跳过设备 Stop(防误杀 AirPlay 输出)`);
+    log.info(`[DLNA][Stop] ${deviceId} 同设备 AirPlay 在播 → 跳过设备 Stop(防误杀 AirPlay 输出)`);
     getEventManager().setTransportState(deviceId, "STOPPED");
     return;
   }

@@ -21,7 +21,7 @@
 // 依赖纪律：不 import 协议子树（airplay/discovery 等）——设备身份/名字从 MA 同步快照
 // 取（ma/devices.ts 的 currentDevices），避免 native → MA 的反向依赖，也让本文件在
 // 后续 L3-b-③ 删掉 native 子树时能原地存活。
-import { getMaDeviceSync } from "./runtime.js";
+import { getMaClient, getMaDeviceSync } from "./runtime.js";
 import { readMaPlayerStatus } from "./playerStatus.js";
 import { readMaPlayerVolume } from "./playerVolume.js";
 
@@ -143,4 +143,50 @@ export async function readMaAirPlayPeerStatus(deviceId: string): Promise<MaAirPl
     available,
     ...(media ? { media } : {}),
   };
+}
+
+/**
+ * 同一台物理设备上的 AirPlay 是否正有输出（按 MA 的 player 归属判定）。
+ *
+ * 用途：`dlna/control.ts::stopDevice` 的互斥保护 —— Linkplay/HiVi 类设备的 DLNA Stop
+ * 会**连带停掉同一台设备正在输出的 AirPlay**（2026-10-22 真机：流转到 HiVi 后客户端
+ * 立刻 reset 源端「主卧」→ reset → stopDevice → 设备收到 DLNA Stop ⇒ AirPlay 刚出声
+ * 就静音，而服务端进度继续走，用户观感「有进度无声，拖一下进度又有声」）。
+ *
+ * 判据为什么是 MA player 归属而不是 IP：MA 把同一台设备的 airplay / dlna / sendspin
+ * 挂在**同一个 player 对象**上（2026-12-10 240 实测 `players/all`：HiVi 的 `upf61d7e4a`
+ * 同时带 `airplay:ap00226cffa0c0` 与 `dlna:uuid:FF310013-…`）。`maPlayerId` 就是这份
+ * 归属关系，比拿 IP 字符串比对更稳（多网卡 / DHCP 换址 / IPv6 都会让 IP 比对静默失效）。
+ *
+ * 语义边界：PAUSED 也算「在输出」—— 会话仍占着设备音频通路，DLNA Stop 同样会误杀。
+ * 读不到（MA 未连接 / 设备不在清单 / 单次 RPC 失败）一律返回 false：按旧口径停设备，
+ * 绝不因为探测失败而永久跳过 Stop（那会让用户「点了停止却停不下来」）。
+ */
+export async function hasActiveMaAirPlayOnSameDevice(dlnaDeviceId: string): Promise<boolean> {
+  const snap = getMaDeviceSync()?.currentDevices ?? [];
+  const self = snap.find((d) => d.kind === "dlna" && d.deviceId === dlnaDeviceId);
+  if (!self?.maPlayerId) return false;
+  const siblings = snap.filter((d) => d.kind === "airplay" && d.maPlayerId === self.maPlayerId);
+  if (siblings.length === 0) return false;
+  const client = getMaClient();
+  if (!client) return false;
+  for (const ap of siblings) {
+    try {
+      const player = await client.command<Record<string, unknown>>("players/get", {
+        player_id: ap.maPlayerId,
+      });
+      // 与 playerStatus.ts::stateText 同口径：state / playback_state / status 三选一，
+      // 对象形态取 .value（MA 部分 provider 的 state 是枚举对象）。
+      const raw = player.state ?? player.playback_state ?? player.status;
+      const text =
+        raw && typeof raw === "object"
+          ? String((raw as Record<string, unknown>).value ?? "")
+          : String(raw ?? "");
+      const state = text.toLowerCase();
+      if (state === "playing" || state === "paused") return true;
+    } catch {
+      /* 单台读失败不致命：按「不活跃」处理，绝不因探测失败而跳过 Stop */
+    }
+  }
+  return false;
 }
