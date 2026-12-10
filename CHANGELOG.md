@@ -21,6 +21,7 @@
 
 - 组「怎么响」全在 MA（syncgroup）：`ma/groups.ts` 负责组镜像（成员增删走 `players/cmd/set_members`，以 MF 为准）、组播放、在线判定（MA 设备快照）、组状态（MA 组队列）。MF 只剩组定义、队列权威、编排。
 - 删除零消费者导出：`getOnlineSendspinIds`、`getOnlineAirplayIds(+Tolerant)`、`AIRPLAY_STALE_TOLERANT_MS`、`getGroupLeader`、`isGroupBridgeSessionAttached`；`hasOnlineMember` 收敛为 MA-Only；`group/watchdog.ts` 整文件删除（MA 分支只写无人读的 `lastPosition`，native 的「悬挂 → resumeActive」在 MA 下等于违约）。
+- MA 侧配套（mf-ma shim）：官方 `ProtocolBackedPlayer` 只转发 play/pause/seek/shuffle/repeat，`set_members` 落到 `Player.set_members` 基类的 `NotImplementedError`，对「已在组内」的单台设备直投时整条 `play_media` 连带失败。shim 按官方同一转发模式补齐 —— 把 universal 层成员 id 映射到同协议域子播放器，再交给其官方 `set_members` 执行，不引入任何自定义组语义。
 
 ### Fix 投给 MA 的曲目元数据改由 MF 直传（MA 不再探测）
 
@@ -28,6 +29,7 @@
 - 改为**完整 MediaItem 对象**直传（`maTrackPayload`）：`name` / `duration` / `artists` / `album` 全部取 MF 库内真值，`provider_mappings` 指向 MA 的 builtin。覆盖 `playMedia` 单曲、`preloadItems` 预灌、`preload()` 滚动补灌三条投递路径。MA 内部还原出的 uri 仍是 `builtin://track/<url>`（容器内 `Track.from_dict` 实证），出流 / seek / 队列链路零差异。
 - 两个必须记住的形态约束：① `artist` / `album` **不能用 ItemMapping 精简形态** —— ItemMapping 的 `media_type` 恒为 UNKNOWN，而 `option="play"` 分支会拿 `track.album.media_type` 去 `get_controller()`，结果整条命令被拒（`No media controller available for media type: unknown`），必须给完整 Artist / Album 对象；② 载荷必须带 `provider_mappings`，否则 MA 视作不可达 provider。
 - 既然不再依赖「整曲落地让探测变对」，`ensurePrefetchedForMa` 默认值改为 **0（只登记后台预取、不等待）**；`>0` 恢复旧等待行为，`-1` 是 kill switch。`play` 20.5s → **1.45s**，`next` 16.2s → **1.6s**（240 真机）。
+- 配套收紧 `players/play_media` 兼容回退：旧逻辑在命令失败时无条件改投 `players/play_media`，而 MA 2.10 已无该命令，真实错误被盖成 `Invalid or unsupported command`。改为只在 `code=12/404` 或报错文本明确「命令不存在」时回退，其余原样抛出。
 
 ### 闸门
 
