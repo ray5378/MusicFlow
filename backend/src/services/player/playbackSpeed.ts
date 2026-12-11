@@ -15,7 +15,6 @@
 import { getSetting, setSetting } from "../settings.js";
 
 export const PLAYBACK_SPEEDS = [0.75, 1, 1.25, 1.5, 1.75, 2] as const;
-export type PlaybackSpeed = (typeof PLAYBACK_SPEEDS)[number];
 export const DEFAULT_PLAYBACK_SPEED = 1;
 
 /** 归一到白名单档位（非法/越界按最近档位；NaN → 1）。 */

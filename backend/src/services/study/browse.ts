@@ -311,11 +311,6 @@ export interface StudyDirEntryState {
   progress?: number;
 }
 
-/** 相对路径 → 库内 path(l:/s:/w:),与扫描器/点播入库同源,保证能按目录反查歌曲行。 */
-export function studySongPathOf(source: StudySourceRow, relPath: string): string {
-  return songPathOf(source, relPath);
-}
-
 /**
  * 库内 path(l:/s:/w:) → 相对源根的路径(导出学习歌单时写入文件,换库导入可据此重新入库)。
  * 源配置变更/路径不在源根下/非音频后缀时返回空串,不抛错(导出不应因单条异常中断)。

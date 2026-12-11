@@ -535,7 +535,7 @@ const port = parseInt(process.env.PORT || "46400", 10);
 // accepts an `override.fetch` hook — here we just bypass it and use the
 // adaptor's request handler directly.
 import { initWebSocketServer } from "./services/ws/index.js";
-import { startMdnsBroadcast, stopMdnsBroadcast, publishExtraService } from "./services/discovery/mdns.js";
+import { startMdnsBroadcast, stopMdnsBroadcast } from "./services/discovery/mdns.js";
 import { getPlayerController, getQueueController, wirePlayerQueueControllers } from "./services/player/index.js";
 import { getCachedDevices } from "./services/deviceRegistry/index.js";
 import { getEventManager } from "./services/dlnaEventing.js";

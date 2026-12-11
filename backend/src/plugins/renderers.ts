@@ -43,27 +43,3 @@ export async function discoverRenderers(): Promise<(RendererDevice & { pluginId:
   return out;
 }
 
-/**
- * 触发所有声明了 `scan` 的渲染器插件做一次真实设备发现(「重新扫描播放器」)。
- * 返回协议标识(manifest.protocols[0],缺省用插件 id)与逐插件结果;
- * 未实现 `scan` 的插件直接跳过 —— 前端只展示真正可扫描的来源。
- */
-export async function scanRenderers(): Promise<
-  { protocol: string; pluginId: string; ok: boolean; count?: number }[]
-> {
-  const out: { protocol: string; pluginId: string; ok: boolean; count?: number }[] = [];
-  for (const { manifest, impl } of getEnabledByCapability("renderer")) {
-    if (typeof impl?.scan !== "function") continue;
-    const protocol = manifest.protocols?.[0] || manifest.id;
-    try {
-      const count = await impl.scan();
-      recordSuccess(manifest.id);
-      out.push({ protocol, pluginId: manifest.id, ok: true, count });
-    } catch (e: any) {
-      recordFailure(manifest.id, e?.message || String(e));
-      log.error(`${manifest.id} scan failed`, { err: e?.message || e });
-      out.push({ protocol, pluginId: manifest.id, ok: false });
-    }
-  }
-  return out;
-}

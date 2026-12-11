@@ -405,19 +405,6 @@ export function initDatabase() {
       created_at TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
     );
 
-    CREATE TABLE IF NOT EXISTS cleaning_rules (
-      id TEXT PRIMARY KEY,
-      name TEXT NOT NULL,
-      type TEXT NOT NULL,
-      obj TEXT NOT NULL,
-      enabled INTEGER DEFAULT 1,
-      content TEXT DEFAULT '{}',
-      sort_order INTEGER DEFAULT 0,
-      is_builtin INTEGER DEFAULT 0,
-      created_at TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
-      updated_at TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
-    );
-
     CREATE TABLE IF NOT EXISTS wishes (
       id TEXT PRIMARY KEY,
       user_id TEXT NOT NULL,
@@ -712,7 +699,6 @@ export function initDatabase() {
 
     -- Sendspin 播放器按设备全局音量/静音(client_id 裸 id 主键):重连/重启自动恢复,
     -- 只在解绑/忘记设备时清行。子进程与主进程直写(WAL 多进程安全)。
-    -- disabled 与 DLNA 同语义:用户手动禁用(持久化),不出现在任何流转播放入口。
     CREATE TABLE IF NOT EXISTS sendspin_device_state (
       client_id TEXT PRIMARY KEY,
       volume INTEGER NOT NULL DEFAULT 100,

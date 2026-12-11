@@ -1,6 +1,8 @@
 # MusicFlow（Node 主程序）+ MA 渲染器 · 最终迁移方案
 
 > 状态：**代码迁移完成**（T0–T6 全绿；真机验收 T7–T10 已回填，见 §5）。本文件是本次迁移的唯一任务台账；每完成一项，当场回填状态、证据与偏差，禁止事后批量补勾。
+
+> **现状更新（2026-12-11）**：Sendspin 当前为「MA 外连客户端」模式——MA 在 8927 监听、`discover_clients=True` 主动连 ESP32（走设备 `_sendspin._tcp` 广告，如 `esp32-player2:8928`），客户端不需要连服务端；shim 的 `advertise_addresses=[]` 关掉了服务端广告。故 §0/§2.5 原设计的「MF 代发 `_sendspin-server._tcp`」及配置项 `sendspinPort` 已移除（原设计场景不存在），下方 T5/T10 历史条目中的代发描述仅作史实保留。
 >
 > 目标：保留 Node 主程序（v4.18.24 的 API / 队列 / 数据库 / WebSocket / 客户端 / HA 卡片），
 > 只把「设备发现 + 渲染器执行」换成 Music Assistant（MA）sidecar；Python 版只复用已验证的 MA 调用契约，不迁移业务代码。
@@ -19,7 +21,7 @@
 | 出流 token（`/rest/{airplay,dlna}/stream/:token`、`/rest/membuf/:token`） | **MusicFlow（Node）** |
 | 局域网设备发现（AirPlay / DLNA / Sendspin） | **MA** |
 | AirPlay / DLNA / Sendspin 的实际推流与设备控制 | **MA** |
-| 服务广告（`_musicflow._tcp`、`_sendspin-server._tcp`） | **MusicFlow**（MA 自身广告由 shim 关闭） |
+| 服务广告（`_musicflow._tcp`） | **MusicFlow**（MA 自身广告由 shim 关闭；Sendspin 为 MA 外连模式，不再需要 MF 代发 `_sendspin-server._tcp`） |
 
 MA 镜像统一使用 `ghcr.io/ray5378/mf-ma:latest`（官方 MA + `ma_host.py` shim：流直通、DIDL MIME、关闭 MA 广告、Sendspin 强制 FLAC）。
 
@@ -37,7 +39,6 @@ MA 镜像统一使用 `ghcr.io/ray5378/mf-ma:latest`（官方 MA + `ma_host.py` 
 | `token` | text | 空 | MA WebSocket Token；明文保存、页面直接回显 |
 | `control` | select | `on` | `on` = 可控制设备；`observe` = 只读对账；`off` = 不连接 MA |
 | `allowlist` | text | 空=全部 | 逗号分隔的 MA player id |
-| `sendspinPort` | number | `8927` | `ma` 模式下 MusicFlow 代发 `_sendspin-server._tcp` 指向的 MA Sendspin 端口 |
 
 未配置（`baseUrl` 或 `token` 为空、或 `control=off`）：不启动 MA 运行时，也不启动本进程原生发现；播放器页为空，三模块下发 `groups.maNotConfigured` 提示去插件页配置。
 
@@ -88,8 +89,8 @@ MA 镜像统一使用 `ghcr.io/ray5378/mf-ma:latest`（官方 MA + `ma_host.py` 
 
 ### 2.5 广告
 
-- MA 的 `_mass._tcp` 与 `_sendspin._tcp` 由 shim 关闭。
-- MusicFlow 发布 `_musicflow._tcp` 与 `_sendspin-server._tcp`；后者端口指向 **插件页 `ma-renderer.sendspinPort`（默认 8927）**，TXT `path=/sendspin`（原 `MF_MA_SENDSPIN_PORT` 环境变量已废弃）。
+- MA 的 `_mass._tcp` 由 shim 关闭；Sendspin 服务端广告由 shim 的 `advertise_addresses=[]` 关闭，但 `discover_clients=True` 保留客户端发现。
+- MusicFlow 只发布 `_musicflow._tcp`。Sendspin 采用 **MA 外连客户端**模式：MA（8927）主动连设备广告的 `_sendspin._tcp`（如 ESP32 `:8928`），客户端不需要连服务端，故不再代发 `_sendspin-server._tcp`（T5/T10 历史设计已废弃）。
 - `ma` 模式下本进程不再启动 Sendspin server/browser、AirPlay mDNS/桥、DLNA SSDP 扫描；组看门狗的在线判定改读 MA 设备快照，回归恢复不再跑 native 逐设备 seek / sendspin 入组。
 
 ---
@@ -134,7 +135,7 @@ MA 镜像统一使用 `ghcr.io/ray5378/mf-ma:latest`（官方 MA + `ma_host.py` 
   - 配置读取链路：`services/ma/configStore.ts` 读 `plugins` 表 `ma-renderer` 行 → `services/ma/config.ts` 内存缓存归一；`isMaBackend()/loadMaConfig()` 等同步热路径只读缓存，不查 env/DB。
   - 保存热重连：`PUT /v1/plugins/:id` 命中 `ma-renderer` 时写库后 `refreshMaConfig()` + `reloadMaRuntime()`（停组同步 → 停设备同步 → 按新配置重连 → 重建组同步）；`control=on` 连接失败则回滚旧配置并返回 `UPSTREAM_ERROR`，成功后日志出现 `MA 运行时已启动`。
   - 未配置语义（地址或 Token 为空 / `control=off`）：不启动 MA 运行时，也不启动本进程 SSDP/mDNS/Sendspin server；三个播放器页模块的 `discover()/playerPageRows()` 返回空，并下发 `groups.maNotConfigured` 提示引导去插件页；`/scan` 只触发 MA 重新拉台账，不再跑原生发现。
-  - 启动装配改为 `setMaDeviceSinks()` + `startMaRuntime()`；删除 `process.exit(1)`（MA 连不上只记日志、页面留空，修好配置保存即重连）。新增加载时序：`initDatabase()` 后立即 `refreshMaConfig()` 预热缓存，`server.listen` 后再允许代发 sendspin mDNS。
+  - 启动装配改为 `setMaDeviceSinks()` + `startMaRuntime()`；删除 `process.exit(1)`（MA 连不上只记日志、页面留空，修好配置保存即重连）。新增加载时序：`initDatabase()` 后立即 `refreshMaConfig()` 预热缓存，`server.listen` 后再允许代发 sendspin mDNS。〔史实：该代发动作随 Sendspin 外连模式已于 2026-12-11 移除〕
   - 环境变量 `MF_TRANSPORT_BACKEND / MF_MA_URL / MF_MA_TOKEN / MF_MA_CONTROL / MF_DEVICE_ALLOWLIST / MF_MA_*` 全部废弃；240 `compose.yaml` 与 `.env` 已删除对应项。
   - 真机证据（240，`ma-t36`）：① 未配置时插件行为默认空配置，三模块 `noteKey=groups.maNotConfigured`、行数 `{dlna:0,airplay:0,sendspin:0}`；② 页面保存（Token 明文回显 `token_len=380`）后 10s 内日志两次出现 `MA 设备同步已启动` + `MA 运行时已启动`，行数恢复 `{dlna:14,airplay:7,sendspin:4}`，全程未重启容器；③ `docker compose up --force-recreate` 后按 DB 页面配置自动连接，无需再保存。
   - 附：sendspin 播放器页在 MA 模式下原读本进程 sendspin front（MA 模式为空）导致 0 行；本次改为读 `listMaDevices("sendspin")`，与 MA 台账一致（T10 验证含此修复）。
@@ -185,7 +186,7 @@ MA 镜像统一使用 `ghcr.io/ray5378/mf-ma:latest`（官方 MA + `ma_host.py` 
   - 说明：本轮所有验收均为自动化 + 单元测试；真机（MA sidecar + 实际设备）按 §6 清单逐项打勾后即可合入 main。
 - **T5** 2026-12-07：`[ai]` 停用旧渲染器与旧广告。
   - 旧引擎：T2/T3 已关闭 SSDP 扫描/实时监听、AirPlay mDNS/桥、Sendspin server/browser；本项补齐组看门狗：`hasOnlineMember` 在 `ma` 模式改读 MA 设备快照（纯 Sendspin 组不再被误判全离线），成员回归恢复时跳过 native 逐设备 seek / sendspin 入组。
-  - 广告：`ma` 模式下 `_sendspin-server._tcp` 由 MusicFlow 代发，端口原取 `MF_MA_SENDSPIN_PORT`（默认 8927）、TXT `path=/sendspin`；发布动作移到主 `_musicflow._tcp` 广播之后（否则先建 Bonjour 实例会让主广播被跳过）。〔T10 起端口改读插件页 `sendspinPort`，见 §2.5〕
+  - 广告：`ma` 模式下 `_sendspin-server._tcp` 由 MusicFlow 代发，端口原取 `MF_MA_SENDSPIN_PORT`（默认 8927）、TXT `path=/sendspin`；发布动作移到主 `_musicflow._tcp` 广播之后（否则先建 Bonjour 实例会让主广播被跳过）。〔史实；T10 起端口改读插件页 `sendspinPort`。2026-12-11 起外连模式下不再代发，`sendspinPort` 配置项已移除〕
   - 关停：`gracefulShutdown` 最后关闭 MA 客户端（先让 stop 命令下发），mDNS 额外服务随 `stopMdnsBroadcast` 撤销。
   - 验证：CI run `47712388195` 全绿（含 Sendspin/Playback Chain/渲染器边界守卫 + `tsc` + 全量测试）；commit `d2ee415d` + `df986414`，PR #3。
   - 偏差：`github.com:443` 当时被网络策略阻断，改用 GitHub Git Data API 推送同一棵树，CI 正常触发；limit 无功能影响。
@@ -250,8 +251,8 @@ MA 镜像统一使用 `ghcr.io/ray5378/mf-ma:latest`（官方 MA + `ma_host.py` 
 
 ### 6.5 广告与回滚
 
-1. `avahi-browse -rt _sendspin-server._tcp`：端口 = 插件页 `sendspinPort`（默认 8927），TXT `path=/sendspin`。
-2. `_musicflow._tcp` 仍由 MusicFlow 发布；MA 的 `_mass._tcp` / `_sendspin._tcp` 不出现。
+1. Sendspin 外连验证：`ss -tn | grep <设备 IP>` 应见 MA（240:随机端口）→ 设备 `_sendspin._tcp` 端口（如 ESP32 `:8928`）的 ESTAB；MA 日志有 `aiosendspin.server.connection ... role=player` 推流记录。**不再检查** `_sendspin-server._tcp`（外连模式下无服务端广告，`avahi-browse -rt _sendspin-server._tcp` 为空属正常）。
+2. `_musicflow._tcp` 仍由 MusicFlow 发布；MA 的 `_mass._tcp` 不出现；设备侧 `_sendspin._tcp` 由客户端发布（这是 MA 外连用的发现源，属正常）。
 3. 回滚：插件页把 `control` 改为 `off`（或清空地址）并保存即可停止 MA 运行时；原生实现仍保留在代码中，阶段二删除。数据库无需回滚。
 4. HA 卡片与客户端：设备切换器、播放控制、进度/音量回显正常。
 

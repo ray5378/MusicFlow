@@ -36,11 +36,6 @@ export function hasCoverProvider(): boolean {
   return getEnabledByCapability("coverProvider").length > 0;
 }
 
-/** Whether any enabled metadata provider exists (标签补全链路的启用判定)。 */
-export function hasMetadataProvider(): boolean {
-  return getEnabledByCapability("metadataProvider").length > 0;
-}
-
 /**
  * 规范化优先级列表:仅保留非空字符串、trim、按值去重(保序)。非数组 → []。
  */
@@ -213,13 +208,6 @@ export async function searchMetadata(song: LyricSongInput, opts?: ProviderMatchO
     }
   }
   return null;
-}
-
-/** Whether any enabled metadata provider implements the album-consensus probe. */
-export function hasAlbumConsensusProvider(): boolean {
-  return getEnabledByCapability("metadataProvider").some(
-    (p) => typeof p.impl?.searchAlbumConsensus === "function",
-  );
 }
 
 /**

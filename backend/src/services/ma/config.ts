@@ -17,8 +17,6 @@ const DEFAULTS = {
   connectTimeoutMs: 10_000,
   commandTimeoutMs: 30_000,
   reconnectMs: 2_000,
-  // MA Sendspin provider 默认端口；`ma` 模式下由 MusicFlow 代发 `_sendspin-server._tcp`。
-  sendspinPort: 8927,
 };
 
 function readString(raw: unknown): string {
@@ -73,7 +71,6 @@ export function normalizeMaConfig(raw: unknown): MaConfig {
     connectTimeoutMs: readPositiveInt(source.connectTimeoutMs, DEFAULTS.connectTimeoutMs),
     commandTimeoutMs: readPositiveInt(source.commandTimeoutMs, DEFAULTS.commandTimeoutMs),
     reconnectMs: readPositiveInt(source.reconnectMs, DEFAULTS.reconnectMs),
-    sendspinPort: readPositiveInt(source.sendspinPort, DEFAULTS.sendspinPort),
   };
 }
 

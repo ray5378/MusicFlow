@@ -291,11 +291,11 @@ DLNA 设备区块仍然渲染在群组页左侧（`index.vue:51-123`，`data-laz
 |---|---|---|---|
 | 1 | 同曲去重（已缓存 / 在途） | — | `prefetchCache.ts:45` |
 | 2 | 全局并发 1（串行排队） | — | `prefetchCache.ts:46` |
-| 3 | 预算：在途 + 预估 > 全局预算 × 0.5 → 放弃 | `PREFETCH_BUDGET_RATIO = 0.5` | `prefetchCache.ts:89`、`:481-486` |
+| 3 | 预算：在途 + 预估 > 全局预算 × 0.5 → 放弃 | `prefetch.settings.budgetRatio`（默认 0.5） | `prefetchConfig.ts` |
 | 4 | 单曲 > `STREAM_BUFFER_MAX_FILE_MB`(100MB) → 跳过 | `prefetchMaxFileBytes()` | `prefetchCache.ts:48`、`:478-480` |
 | 5 | 只预取网络源（`w:` 行）；本地磁盘 `l:` 行不走 membuf | — | `prefetchCache.ts:49` |
 
-预估用 `PREFETCH_ASSUMED_BYTES = 30MB`（无 size 信息时的兜底，取自 240 曲库 `w:` 行实测均值，`prefetchCache.ts:90-91`）。索引条目 TTL 10 分钟（`PREFETCH_ENTRY_TTL_MS`，`:97-98`），与 membuf 未消费条目对齐。
+预估用 `PREFETCH_ASSUMED_BYTES = 30MB`（无 size 信息时的兜底，取自 240 曲库 `w:` 行实测均值，`prefetchCache.ts:90-91`）。索引条目 TTL（`prefetch.settings.entryTtlSec`，默认 600s），与 membuf 未消费条目对齐。
 
 ### 3.3 完整性判官：四条判死线
 
@@ -1113,11 +1113,11 @@ PUT 语义：`memberId` 必须是本组成员（命名空间 id **原样整条**
 | `PREFETCH_MIN_AUDIO_BYTES` | 64KB（**中段兜底的解析下限**，与可调的 `minAudioKB` 无关——够解析才谈得上判时长） | `prefetchCache.ts:223` |
 | `prefetchMinAudioBytes()` | = `prefetch.settings.minAudioKB` × 1024（**可调**，默认 64KB；240 实例 = 2048KB） | `prefetchCache.ts` |
 | `PREFETCH_MAX_ALT_SOURCES` | 3 | `prefetchCache.ts:96` |
-| `PREFETCH_ENTRY_TTL_MS` | 10min | `prefetchCache.ts:98` |
+| `prefetch.settings.entryTtlSec` | 600s（可调 60~3600） | `prefetchConfig.ts` |
 | `PREFETCH_INTEGRITY_DELTA_SEC` | 15 | `prefetchCache.ts:109` |
 | `PREFETCH_INTEGRITY_DELTA_SEC_BITRATE` | 80 | `prefetchCache.ts:119` |
 | `PREFETCH_MIN_AUDIO_BYTES` | 64 KiB | `prefetchCache.ts:111` |
-| `PREFETCH_BUDGET_RATIO` | 0.5 | `prefetchCache.ts:89` |
+| `prefetch.settings.budgetRatio` | 0.5（可调 0.1~1） | `prefetchConfig.ts` |
 | `PREFETCH_ASSUMED_BYTES` | 30 MB | `prefetchCache.ts:91` |
 | cast 超时 | 30s | `QueueController.ts:1079-1095` |
 | 判可播超时 | 10s | `QueueController.ts:1015-1020` |

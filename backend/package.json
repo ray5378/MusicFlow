@@ -19,9 +19,6 @@
   },
   "dependencies": {
     "@hono/node-server": "^2.1.11",
-    "@noble/ciphers": "^2.4.0",
-    "@noble/curves": "^1.4.0",
-    "@noble/hashes": "^1.4.0",
     "better-sqlite3": "^11.0.0",
     "bonjour-service": "^1.2.1",
     "cors": "^2.8.5",

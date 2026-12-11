@@ -126,16 +126,16 @@ Vue 页面 → src/api/(fetch 封装) → /v1/* 或 /rest/api/v1/*(同源) → P
 WS /ws?token= → 播放状态实时更新(播放中/进度/队列/设备)
 ```
 
-## 4. 数据库（SQLite，37 张表）
+## 4. 数据库（SQLite，36 张表）
 
-> 构成：`db/schema.ts`（drizzle，权威）34 张 + 仅写在 `db/index.ts` 的 2 张
+> 构成：`db/schema.ts`（drizzle，权威）33 张 + 仅写在 `db/index.ts` 的 2 张
 > （`airplay_devices` / `playlist_cover_claims`）+ 由 `plugins/storage.ts` 自建的
 > `plugin_storage` 1 张。
 
 | 组 | 表 |
 |---|---|
 | 用户 | `users`（含 api_key）、`user_favorite_songs`、`user_favorite_albums`、`user_favorite_artists`、`user_ratings`、`user_permissions`、`user_play_queues`、`play_history` |
-| 曲库 | `artists`、`albums`、`album_artists`、`songs`、`genres`、`media_sources`、`cleaning_rules`、`wishes` |
+| 曲库 | `artists`、`albums`、`album_artists`、`songs`、`genres`、`media_sources`、`wishes` |
 | 歌单 | `playlists`、`playlist_songs`、`playlist_favorites`、`recommend_pool`、`playlist_cover_claims`（固定推荐歌单的封面去重锁） |
 | 播放 | `dlna_devices`、`device_queues`、`local_queues`、`player_groups`、`group_queues`、`player_webhook_tokens`、`player_name_overrides`、`player_prefs` |
 | 渲染器 | `sendspin_device_state`、`airplay_devices`、`user_renderer_grants` |
@@ -183,10 +183,8 @@ frontend/src/
 | 加数据库表 | `db/schema.ts` + `db/index.ts` 双写 |
 | 加插件能力 | 写插件即可（核心零改动）；如需新能力枚举改 `plugins/types.ts` + `discovery.ts` 白名单 |
 | 改播放行为 | `services/player/PlayerController.ts` / `QueueController.ts` |
-| 改 DLNA 投屏 | `services/dlna/*` |
-| 改 AirPlay 推流 | `services/airplay/{raop,sessionRuntime,decoder}.ts`；子进程接线见 `supervisor.ts` / `childMain.ts` / `child.ts` |
-| 改 Sendspin 推流 | `services/sendspin/*`（运行时）+ `services/rendererHost/*`（宿主，通常不用动） |
-| 新接一个渲染器 | 照 `services/rendererHost/index.ts` 顶部六步清单；CI `check-renderer-host.mjs` 会校验 |
+| 改 DLNA / AirPlay / Sendspin 投流 | **归 MA**：发现 / 推流 / 同步在 MA provider 侧改；MF 侧只维护台账映射 `services/ma/{devices,airplayDeviceView,dlnaDeviceView}.ts` 与渲染器插件 `services/plugin/renderers/{airplay,dlna,sendspin}.ts`。native 三棵子树已整树删除，反向守卫 `check-native-tree-removed.mjs` 会拦截复活 |
+| 新接一个渲染器 | 在 `services/plugin/renderers/` 增插件 + manifest；边界由 CI `check-renderer-plugin-boundary.mjs` 校验 |
 | 改批量任务 | `src/batch/{runner,jobs,child}.ts`（一次性子进程，勿改回主进程内联） |
 | 改前端播放体验 | `stores/` + `components/` + `views/Groups|Playlists` |
 | 开 debug 日志排障 | 前端「设置 → 日志等级」切 `debug`（即时生效，无需重启）；接口 `GET/PUT /rest/api/v1/admin/log-settings` |

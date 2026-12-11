@@ -16,7 +16,7 @@
 | 进度跳转 / 位置回跳 / 换源 | `PLAYBACK_SEEK_MA_REWORK.md` | `PLAYBACK_SEEK_OPTIMIZATION.md`、`SOURCE_SWAP.md`、`PRE_PROBE.md` |
 | 曲中失声 / 静音 / 曲末空洞（判定与取证） | `曲中静音与曲末空洞-判定全流程-20261126.md` | `播放链路排障与采样手册.md`、`曲中失声-抓包取证方法论与复盘-2026-10-31.md` |
 | 现场排障、采样、看判据 | `播放链路排障与采样手册.md` | `播放基线-基准值与判读-20261126.md`、`播放监控-多维度监控台使用手册.md` |
-| 容器 CPU / 内存 / 卡顿 | `容器排查采样方法手册.md` | `STALL_MONITORING.md`、`memory-optimization-plan.md` |
+| 容器 CPU / 内存 / 卡顿 | `容器排查采样方法手册.md` | `memory-optimization-plan.md` |
 | 写插件 / 沙箱能力 / 能力白名单 | `PLUGIN_DEV.md` | `PLUGIN_ARCHITECTURE.md`、`sandbox-limits-and-plan.md` |
 | 发版（全系列仓库） | `RELEASE_POLICY.md` | 根 `CHANGELOG.md`、各仓 CHANGELOG |
 | 已知工程缺陷台账 | `KNOWN_ISSUES.md` | 根 `AUDIT.md`（UI/UX 类） |
@@ -43,7 +43,6 @@
 | `播放基线-基准值与判读-20261126.md` | A 层播放侧基线：三条命令、基准指标集、阈值推导、三版本对照、判读流程（部署后必跑 baseline_guard）。 |
 | `播放监控-多维度监控台使用手册.md` | 九维度互不重叠采集 + 判定码表 + 四个典型剧本，纠正「单一信号当判据」的误判。 |
 | `容器排查采样方法手册.md` | 240 容器实战：CPU 尖峰定位、长周期两粒度采样、在线 profile、产物归档与排查纪律。 |
-| `STALL_MONITORING.md` | 卡顿多线程容器监控：多进程分开盯、三支脚本、事件判读、标准排查顺序、盲区（全绿≠没卡）。 |
 | `曲中失声-抓包取证方法论与复盘-2026-10-31.md` | pcap 取证方法论：误判时间线（五个假说的生灭）、工具箱、伪证陷阱、关键数字、验收判据。 |
 | `曲中静音与曲末空洞-判定全流程-20261126.md` | ★★ 同一听感五个独立缺陷（D1/D2/D3/D5）分开判分开修、观测口径、可复现采集、十条硬判据、误判清单。 |
 | `MA-AirPlay-完整数据标准-2026-10-31.md` | 对 HiVi 实测的 MA→AirPlay 数据标准：拓扑抓包、RTP 数据面、时序面、自动换歌/手动操作、可量化验收判据。 |
@@ -134,7 +133,7 @@
 | `archive/sendspin/2026-09-12-sendspin-renderer-design.md` | 渲染器插件设计完整版：架构组件、握手/音频/时钟/组/配对全角色设计。 |
 | `archive/sendspin/2026-09-12-sendspin-renderer.md` | 渲染器实施计划：framing/身份/时钟协议等 Task 1~7 拆解。 |
 | `archive/sendspin/sendspin-renderer-handoff-2026-09-13.md` | 渲染器任务交接：进度更新、已完成与待办、里程碑验证、关键文件速查。 |
-| `archive/sendspin/sendspin-sim-player.md` | 模拟播放器使用说明：拨入/监听两模式、联调对照表、常见问题。 |
+| `archive/sendspin/sendspin-sim-player.md` | 模拟播放器使用说明（**脚本已于 2026-12-11 删除，仅存档**）：拨入/监听两模式、联调对照表、常见问题。 |
 | `superpowers/plans/2026-08-05-dlna-ma-style-player-controller.md` | 旧 DLNA PlayerController 重构计划（8 任务拆解），已由后续方案取代。 |
 
 ## 十、目录速查

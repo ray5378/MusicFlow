@@ -19,13 +19,12 @@ describe("MA 渲染后端插件", () => {
     expect(maRendererManifest.defaultEnabled).toBe(true);
   });
 
-  it("manifest:配置项固定五项(前端表单完全由 configSchema 驱动)", () => {
+  it("manifest:配置项固定四项(前端表单完全由 configSchema 驱动)", () => {
     expect((maRendererManifest.configSchema ?? []).map((f) => f.key)).toEqual([
       "baseUrl",
       "token",
       "control",
       "allowlist",
-      "sendspinPort",
     ]);
   });
 

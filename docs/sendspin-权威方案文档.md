@@ -1411,7 +1411,9 @@ setTimeout(() => process.exit(0), 10000);
 
 ## 7.7 模拟器联调
 
-仓库自带两个基于官方 `aiosendspin 9.x` 的协议模拟器（含 Noise 加密握手，与服务端互操作已验证）。脚本在 `backend/scripts/` 下。
+> ⚠️ **本节脚本已于 2026-12-11 删除（native 退役清尾）**：`backend/scripts/` 下的 `sendspin-sim-player.py` / `sendspin-sim-listener.py` / `sendspin-real-player.py` 均不复存在。它们的拨号目标是 MF 自建 Sendspin 服务端 `:38927/sendspin`，MA-Only 下该服务端不存在。**以下内容仅作协议联调的历史记录，不可照做**；现行联调直接对 MA 的 Sendspin provider 与真实设备。
+
+历史上仓库曾自带两个基于官方 `aiosendspin 9.x` 的协议模拟器（含 Noise 加密握手，与服务端互操作已验证），脚本现已删除（见上方横幅）。
 
 ```bash
 python3 -m venv /tmp/sendspin-venv
@@ -1444,9 +1446,11 @@ python3 -m venv /tmp/sendspin-venv
 
 **FAQ**：连上但 `chunks=0` → 看 `fmt=` 的 codec 是否在客户端声明的 `supported_formats` 里；`pairing_required` 被拒 → 未配对会话要开客户端 `unpaired_access`，或走正式配对流程；连不上 38927 → 确认插件 `sendspin-renderer` 已启用、端口（默认 38927）与防火墙，`curl` 拿到 `101` 即 WS 通路正常。
 
-> **已失效**：该模拟器随 native Sendspin 服务端在 v5.1.1 删除（`backend/scripts/sendspin-client-sim.mjs` 已不存在）。现行 Sendspin 由 MA 提供，联调请直接对 MA 的 Sendspin provider 与真实设备验证。
+> **已失效**：模拟器脚本已删除（见本节顶部横幅）。现行 Sendspin 由 MA 提供，联调请直接对 MA 的 Sendspin provider 与真实设备验证。
 
 ### 7.7.1 真实播放器三实现（230 测试床，2026-10-21 实测）
+
+> ⚠️ **`sendspin-real-player.py` 已于 2026-12-11 删除**：下表 SDK 两行的启动命令不可再用；C++ 宿主（`sendspin-cpp`）与实测数据仅作历史记录。
 
 > 与 7.7 的「模拟器」互补：模拟器只统计字节，**不验证是否真出声**。下面三种实现均把音频真正落到输出端，可量测。
 

@@ -11,29 +11,15 @@ import { refreshMaConfig } from "./configStore.js";
 import { resyncMaGroups, startMaGroupSync, stopMaGroupSync } from "./groups.js";
 import { getMaClient, getMaDeviceSync, startMaDeviceSync, stopMaDeviceSync } from "./runtime.js";
 import type { MaDeviceSinks } from "./devices.js";
-import type { MaConfig } from "./types.js";
 
 const log = createLogger("MA-Lifecycle");
 
-export interface MaRuntimeHooks {
-  /** 运行时启动成功（boot 或热重连）。用于重新发布 dependence mDNS 等。 */
-  onStarted?(cfg: MaConfig): void;
-  /** 运行时停止（配置改 off / 清空 / 热重连前）。 */
-  onStopped?(): void;
-}
-
 let sinks: MaDeviceSinks | null = null;
-let hooks: MaRuntimeHooks = {};
 let reloading: Promise<boolean> | null = null;
 
 /** 启动装配层注册设备 sink（只需注册一次，热重连复用）。 */
 export function setMaDeviceSinks(next: MaDeviceSinks): void {
   sinks = next;
-}
-
-/** 启动装配层注册启动/停止旁路（如 sendspin mDNS 广告）。 */
-export function setMaRuntimeHooks(next: MaRuntimeHooks): void {
-  hooks = next;
 }
 
 /** 按当前（已刷新的）配置启动 MA 运行时。未配置返回 false，不报错。 */
@@ -66,7 +52,6 @@ export async function startMaRuntime(): Promise<boolean> {
   });
   startMaGroupSync();
   const cfg = loadMaConfig();
-  hooks.onStarted?.(cfg);
   log.info("MA 运行时已启动", { url: cfg.url, control: cfg.control });
   return true;
 }
@@ -145,7 +130,6 @@ export async function stopMaRuntime(): Promise<void> {
   clearRetryTimer();
   retryAttempt = 0;
   await stopInternal();
-  hooks.onStopped?.();
 }
 
 /** 按最新配置热重连；并发保存共享同一次重连。 */

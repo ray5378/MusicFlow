@@ -322,19 +322,6 @@ export const pluginRegistries = sqliteTable("plugin_registries", {
   createdAt: text("created_at").default(""),
 });
 
-export const cleaningRules = sqliteTable("cleaning_rules", {
-  id: text("id").primaryKey(),
-  name: text("name").notNull(),
-  type: text("type").notNull(),
-  obj: text("obj").notNull(),
-  enabled: integer("enabled").default(1),
-  content: text("content").default("{}"),
-  sortOrder: integer("sort_order").default(0),
-  isBuiltin: integer("is_builtin").default(0),
-  createdAt: text("created_at").default(""),
-  updatedAt: text("updated_at").default(""),
-});
-
 export const wishes = sqliteTable("wishes", {
   id: text("id").primaryKey(),
   userId: text("user_id").notNull(),
@@ -423,7 +410,7 @@ export const playerGroups = sqliteTable("player_groups", {
   id: text("id").primaryKey(),
   ownerUserId: text("owner_user_id").notNull().default(""), // 创建者;空=历史数据(按迁移归属首个管理员)
   name: text("name").notNull(),
-  memberIds: text("member_ids").notNull().default("[]"), // dlna deviceId[] serialized
+  memberIds: text("member_ids").notNull().default("[]"), // 命名空间 id[]（airplay:<deviceId> / sendspin:<clientId>；裸 id 仅历史数据）
   // 组级音量:独立于成员设备音量,空组/全离线也持久。新建未改过=20(用户定稿)。
   volume: integer("volume").notNull().default(20),
   createdAt: text("created_at").default(""),

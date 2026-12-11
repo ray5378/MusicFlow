@@ -7,7 +7,7 @@
 // 读库只在显式刷新时发生，热路径（isMaBackend）不碰 DB。
 import { db } from "../../db/index.js";
 import { plugins } from "../../db/schema.js";
-import { applyMaConfig, loadMaConfig } from "./config.js";
+import { applyMaConfig } from "./config.js";
 import type { MaConfig } from "./types.js";
 
 export const MA_RENDERER_ID = "ma-renderer";
@@ -34,15 +34,4 @@ function readConfigRow(): unknown {
 export function refreshMaConfig(): MaConfig {
   loaded = true;
   return applyMaConfig(readConfigRow());
-}
-
-/** 读当前生效配置；首次调用时自动从 DB 预热。 */
-export function getMaConfig(): MaConfig {
-  if (!loaded) refreshMaConfig();
-  return loadMaConfig();
-}
-
-/** 是否已配置 MA（页面填了 baseUrl + token 且控制模式非 off）。 */
-export function isMaConfigured(): boolean {
-  return getMaConfig().backend === "ma";
 }

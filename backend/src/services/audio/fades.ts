@@ -296,7 +296,3 @@ export function mixCrossfade(
   return out;
 }
 
-/** 过渡窗口的末尾权重采样（判断"增益是否连续"用：起点 w_out 必为 1、终点 w_in 必为 1）。 */
-export function fadeEndpoints(curve: FadeCurve = "equal_power"): { start: { out: number; in: number }; end: { out: number; in: number } } {
-  return { start: fadeWeights(0, curve), end: fadeWeights(1, curve) };
-}

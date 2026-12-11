@@ -1,5 +1,7 @@
 # Sendspin 模拟播放器使用说明
 
+> ⚠️ **本文所述脚本已于 2026-12-11 随 native 退役删除**（`backend/scripts/sendspin-sim-player.py` / `sendspin-sim-listener.py` / `sendspin-real-player.py`）。本文仅存档协议联调方法，命令不可照做。
+
 联调 MusicFlow Sendspin 服务端用的两个官方协议模拟器,均基于官方
 `aiosendspin 9.x`(含 Noise 加密握手,与服务端互操作已验证)。
 脚本在 `backend/scripts/` 下:`sendspin-sim-player.py`(拨入模式)、

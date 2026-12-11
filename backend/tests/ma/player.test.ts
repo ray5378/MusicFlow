@@ -24,7 +24,6 @@ vi.mock("../../src/services/ma/config.js", () => ({
     connectTimeoutMs: 1000,
     commandTimeoutMs: 1000,
     reconnectMs: 100,
-    sendspinPort: 8927,
   }),
   isMaBackend: () => true,
 }));

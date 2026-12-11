@@ -1024,7 +1024,7 @@
     "groupDeleted": "Deleted \"{name}\"",
     "switchedTo": "Switched to \"{name}\"",
     "sendspinDevices": "Sendspin devices",
-    "sendspinPageNote": "Online clients join automatically; you can also add a listening player below (host:port). Pair encrypted devices on the Settings page.",
+    "sendspinPageNote": "Sendspin clients are discovered and managed by Music Assistant. MusicFlow only handles the queue and playback orchestration; online clients appear here automatically.",
     "noSendspinDevices": "No online Sendspin clients",
     "clientPlayers": "Clients",
     "clientPlayersNote": "Local players on Android / Windows clients. Each client of the same account gets its own row; offline rows stay listed with an Offline marker. The model name is preferred as the label.",

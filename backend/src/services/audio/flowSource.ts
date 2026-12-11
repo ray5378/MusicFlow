@@ -117,5 +117,3 @@ export function icyMetadataBlock(title: string | undefined, artist?: string | nu
   return out;
 }
 
-/** 缺省过渡时长（供调用方/测试引用，避免各处硬编码 8）。 */
-export const FLOW_DEFAULT_FADE_SEC = FADE_DEFAULT_SEC;

@@ -227,19 +227,6 @@ export async function syncArtistAliases(opts: { max?: number } = {}): Promise<{
   return { processed: names.length, done, notFound, error, skipped: false };
 }
 
-/** 统计（给接口/自省用）。 */
-export function getArtistAliasStats(): { aliasRows: number; syncedArtists: number; pending: number } {
-  try {
-    const aliasRows = (sqlite.prepare("SELECT COUNT(*) c FROM artist_alias").get() as { c: number }).c;
-    const syncedArtists = (sqlite.prepare("SELECT COUNT(*) c FROM artist_alias_sync").get() as { c: number })
-      .c;
-    const pending = nextArtists(500).length;
-    return { aliasRows, syncedArtists, pending };
-  } catch {
-    return { aliasRows: 0, syncedArtists: 0, pending: 0 };
-  }
-}
-
 /** 启动后与定时自动更新（每 6 小时一轮，每轮限量）。 */
 export function startArtistAliasScheduler(): void {
   const run = (tag: string) => {

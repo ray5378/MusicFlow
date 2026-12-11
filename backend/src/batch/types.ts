@@ -61,12 +61,6 @@ export const jobKinds: readonly BatchJobKind[] = [
   "fetch",
 ];
 
-/** 一次批量任务的完整请求(父进程可 JSON 序列化后传给子进程)。 */
-export interface BatchJobRequest {
-  kind: BatchJobKind;
-  args: Record<string, any>;
-}
-
 /** 父 → 子 消息。 */
 export type ParentToChildMessage =
   | { type: "run"; jobId: string; kind: BatchJobKind; args: Record<string, any> }

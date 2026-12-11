@@ -59,13 +59,6 @@ export const maRendererManifest: PluginManifest = {
       default: "",
       help: "限制可操作的 MA player id，逗号分隔；留空 = 全部设备。",
     },
-    {
-      key: "sendspinPort",
-      label: "MA Sendspin 端口",
-      type: "number",
-      default: 8927,
-      help: "MA 的 Sendspin 服务端口；MusicFlow 代发 _sendspin-server._tcp 时使用。",
-    },
   ],
 };
 

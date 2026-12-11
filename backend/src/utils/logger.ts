@@ -70,11 +70,6 @@ export function runWithTrace<T>(tid: string, fn: () => T): T {
   return traceStore.run(tid, fn);
 }
 
-/** 当前上下文 tid(无则 undefined)。 */
-export function currentTrace(): string | undefined {
-  return traceStore.getStore();
-}
-
 function fmtFields(fields?: Record<string, unknown>): string {
   if (!fields) return "";
   const parts: string[] = [];

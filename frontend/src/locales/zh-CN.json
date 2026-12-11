@@ -1024,7 +1024,7 @@
     "groupDeleted": "已删除「{name}」",
     "switchedTo": "已切换到「{name}」",
     "sendspinDevices": "Sendspin 设备",
-    "sendspinPageNote": "在线客户端会自动接入；也可在模块下方手动添加播放器（host:端口）。加密设备配对在设置页完成。",
+    "sendspinPageNote": "Sendspin 客户端由 Music Assistant 发现与管理；MusicFlow 仅负责队列与播放编排，在线客户端会自动出现在这里。",
     "noSendspinDevices": "暂无在线 Sendspin 客户端",
     "clientPlayers": "客户端",
     "clientPlayersNote": "Android / Windows 等客户端上的本机播放器。同账号的每个客户端各占一行,离线后该行保留并打「离线」标记;名字优先取机型名。",

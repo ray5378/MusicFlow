@@ -33,11 +33,8 @@ vi.mock("bonjour-service", () => ({
 }));
 
 import {
-  getSharedBonjour,
   startMdnsBroadcast,
   stopMdnsBroadcast,
-  publishExtraService,
-  unpublishExtraService,
 } from "../../../src/services/discovery/mdns.js";
 
 beforeEach(() => {
@@ -88,52 +85,4 @@ describe("mDNS 广播", () => {
     expect(M.published.length).toBe(2);
   });
 
-  it("getSharedBonjour 复用同一实例(避免多实例抢 5353)", () => {
-    const a = getSharedBonjour();
-    const b = getSharedBonjour();
-    expect(a).toBe(b);
-    expect(M.instances).toBe(1);
-  });
-});
-
-describe("额外 mDNS 服务(插件用)", () => {
-  it("publishExtraService 用共享实例发布,参数原样下传", () => {
-    publishExtraService("sendspin", { name: "SP-1", type: "sendspin", port: 8927, txt: { id: "x" } });
-    expect(M.published.length).toBe(1);
-    expect(M.published[0]).toMatchObject({ name: "SP-1", type: "sendspin", port: 8927, txt: { id: "x" } });
-  });
-
-  it("同一 key 重复 publish → 先撤旧的(不泄漏)", () => {
-    publishExtraService("k", { name: "A", type: "t", port: 1 });
-    publishExtraService("k", { name: "B", type: "t", port: 2 });
-    expect(M.published.length).toBe(2);
-    expect(M.stopped.length).toBe(1);
-    expect(M.stopped[0].name).toBe("A");
-  });
-
-  it("unpublishExtraService 撤销并允许再次发布", () => {
-    publishExtraService("k2", { name: "A", type: "t", port: 1 });
-    unpublishExtraService("k2");
-    expect(M.stopped.length).toBe(1);
-    publishExtraService("k2", { name: "A2", type: "t", port: 1 });
-    expect(M.published.length).toBe(2);
-  });
-
-  it("unpublish 不存在的 key 是安全的", () => {
-    expect(() => unpublishExtraService("no-such")).not.toThrow();
-  });
-
-  it("publishExtraService 在无主广播时也能工作(自建共享实例)", () => {
-    publishExtraService("solo", { name: "S", type: "t", port: 9 });
-    expect(M.instances).toBe(1);
-    expect(M.published.length).toBe(1);
-  });
-
-  it("stopMdnsBroadcast 会连带撤销所有额外服务", () => {
-    publishExtraService("a1", { name: "A1", type: "t", port: 1 });
-    publishExtraService("a2", { name: "A2", type: "t", port: 2 });
-    stopMdnsBroadcast();
-    expect(M.stopped.length).toBe(2);
-    expect(M.destroyed).toBe(1);
-  });
 });

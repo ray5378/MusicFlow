@@ -86,8 +86,6 @@ export const PREFETCH_LOOKAHEAD = 2;
 export const PREFETCH_DEADLINE_MS = 120_000;
 /** 单次预取的停摆判据（ms）。天翼是「慢但不停」，10s 太激进 —— 它不是停摆，只是慢。 */
 export const PREFETCH_STALL_MS = 30_000;
-/** 预取并发上限。2 = 下一首与再下一首并行（2026-12-01 用户拍板写死）。 */
-export const PREFETCH_CONCURRENCY = 2;
 /**
  * 单候选取流的**总时长硬顶**（ms）。候选链逐个试，单个候选不能吃掉全部预算 ——
  * 首选源 15s 都拿不下来就立即换下一个候选（2026-12-01 用户拍板「单候选 15s 快速失败」）。
@@ -99,8 +97,6 @@ export const PREFETCH_CANDIDATE_DEADLINE_MS = 15_000;
  * 只服务于「慢但持续」的源；连不上就不要再占串行通道。
  */
 export const PREFETCH_CANDIDATE_STALL_MS = 2_500;
-/** 预算闸门系数：在途 + 预估超过 `全局预算 × 本系数` 就放弃本次预取。 */
-export const PREFETCH_BUDGET_RATIO = 0.5;
 /** 无 size 信息（web 行常为 0）时的预估字节数 —— 取 240 曲库 `w:` 行实测均值 29.3MB。 */
 export const PREFETCH_ASSUMED_BYTES = 30 * MB;
 /**
@@ -108,8 +104,6 @@ export const PREFETCH_ASSUMED_BYTES = 30 * MB;
  * 用户 2026-10-12 拍板「先换源、全不可用才跳下一首」；0 = 关闭换源（旧行为）。
  */
 export const PREFETCH_MAX_ALT_SOURCES = 3;
-/** 索引条目有效期（与 membuf 未消费条目的 TTL 10min 对齐）。 */
-export const PREFETCH_ENTRY_TTL_MS = 10 * 60_000;
 /** AbortController 兜底计时器在 deadline 之外的宽限（ms）。 */
 const PREFETCH_GUARD_GRACE_MS = 5_000;
 
