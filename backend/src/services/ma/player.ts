@@ -38,8 +38,8 @@ const log = createLogger("MA-Player");
 export interface MaPlaybackSource {
   /** baseUrl 是 MusicFlow 对外地址；返回 MA 可直接拉取的 URL。 */
   mint(item: QueueItem, baseUrl: string): Promise<string> | string;
-  /** 透传给 MA shim 的额外 query（DLNA DIDL MIME / Sendspin 格式声明）。
-   *  允许异步：群组要根据当下的 leader kind 才决定带哪组标记。 */
+  /** 铸流 URL 时追加的额外 query。**当前无生产者**（2026-12-11 起 shim 不再从
+   *  query 读 DIDL MIME / Sendspin 格式，两端已同步撤除）；保留为可选扩展点。 */
   query?(item: QueueItem): Record<string, string> | Promise<Record<string, string>>;
 }
 
@@ -243,7 +243,7 @@ export async function resolvePlayerId(kind: MaDeviceKind, deviceId: string): Pro
   throw new Error(`MA 中找不到设备 ${kind}:${deviceId}`);
 }
 
-/** 给设备侧 URL 盖协议格式标记（MA shim 从 query 读）。
+/** 给设备侧 URL 追加 query 参数（当前无生产者，保留为可选扩展点）。
  *
  *  [B 方案 2026-12-10] 不再盖 `musicflow_passthrough=1`：那个标记的作用是让 shim
  *  的 `resolve_stream_url()` 原样返回 URI、**跳过 MA 的 `/flow/` 通路** —— 而

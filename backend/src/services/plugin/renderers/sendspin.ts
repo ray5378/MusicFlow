@@ -108,11 +108,9 @@ export const sendspinRendererPlugin: RendererPlugin = {
         // 详见 services/source/stableStreamToken.ts 顶端注释 + 文档 §7.1-G。
         return mintStableMemStreamUrl(baseUrl, item.songId);
       },
-      query: () => ({
-        musicflow_sendspin_bit_depth: "16",
-        musicflow_sendspin_sample_rate: "48000",
-        musicflow_sendspin_channels: "2",
-      }),
+      // [2026-12-11] 不再透传 `musicflow_sendspin_*` 三参数：shim 侧零消费者（早期用它
+      // 做格式声明，后改为直接覆盖 `_preferred_format`）。格式协商完全回到官方
+      // `_ensure_preferred_format`。
     });
   },
   /** 阶段 5.4 / V19:离线/禁用后不在客户端名单 → offline(只读视图,不探测)。 */

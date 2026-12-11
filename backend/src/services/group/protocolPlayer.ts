@@ -129,16 +129,7 @@ function createMaGroupPlayer(groupId: string): ProtocolPlayer {
       // ⚠️ 必须用传入的 baseUrl 拼对外地址，绝不用 loopbackBase()：MA 是独立容器。
       return mintStableMemStreamUrl(baseUrl, item.songId);
     },
-    query: async (): Promise<Record<string, string>> => {
-      const { selectMaGroupLeader } = await import("../ma/groups.js");
-      return selectMaGroupLeader(groupId)?.kind === "sendspin"
-        ? {
-            musicflow_sendspin_bit_depth: "16",
-            musicflow_sendspin_sample_rate: "48000",
-            musicflow_sendspin_channels: "2",
-          }
-        : {};
-    },
+    // [2026-12-11] 组也不再按 leader kind 透传 `musicflow_sendspin_*`：shim 侧零消费者。
   };
 
   return createMaProtocolPlayer("sendspin", "", source, {

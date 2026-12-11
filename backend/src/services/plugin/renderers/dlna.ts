@@ -131,10 +131,11 @@ export const dlnaRendererPlugin: RendererPlugin = {
         // 改无状态签名 URL：同一 (歌, 设备) 恒定；出流时按 songId 现解析音源。
         // 见 services/source/stableStreamToken.ts + 文档 §7.1-G。
         // [B 方案 2026-12-10] 与 AirPlay 同口径：给 MA 原始字节（`/rest/membuf/<签名>`），
-        // 转码 / DSP / 编码全归 MA 的 output plan。DIDL 需要的 MIME 仍经 query 的
-        // `musicflow_dlna_mime` 传给 shim（shim 只改 DIDL 元数据，不碰流）。
+        // 转码 / DSP / 编码全归 MA 的 output plan。
+        // [2026-12-11] 不再透传 `musicflow_dlna_mime`：shim 的 DIDL 覆盖已撤除，
+        // MA 直接用 `resolve_stream_url` 生成的 `/flow/.../<player>.<codec>` 扩展名
+        // 推导 protocolInfo 的 MIME —— 与官方行为一致。
         mint: (item, baseUrl) => mintStableMemStreamUrl(baseUrl, item.songId),
-        query: (item) => ({ musicflow_dlna_mime: item.mime || "audio/flac" }),
       });
     }
     // [A3 2026-12-10] 不可达：上面 `!isMaBackend()` 已 early-return。native 播放器已删除。
