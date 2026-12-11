@@ -2261,6 +2261,9 @@ export class QueueController extends EventEmitter {
     startPositionMs?: number,
     source = "direct",
     manual = false,
+    /** prev 专用：落点现场被判死时，跳过循环的方向（forward=推进方向，backward=往回）。
+     *  仅手动「上一首」传 backward —— 其余起播来源必须保持 forward（auto-advance 语义）。 */
+    skipDir: "forward" | "backward" = "forward",
   ): Promise<void> {
     const player = this.players.get(deviceId);
     const ctrl = this.ctrls.get(deviceId);
@@ -2274,7 +2277,7 @@ export class QueueController extends EventEmitter {
     ctrl.noteSourcePending?.(playerId, true);
     if (isGroup) noteGroupSourcePending(deviceId, true);
     try {
-      await this.playCurrentInner(deviceId, baseUrl, startPositionMs, source, manual);
+      await this.playCurrentInner(deviceId, baseUrl, startPositionMs, source, manual, skipDir);
     } finally {
       ctrl.noteSourcePending?.(playerId, false);
       if (isGroup) noteGroupSourcePending(deviceId, false);
@@ -2289,6 +2292,7 @@ export class QueueController extends EventEmitter {
     /** D6/P1(2026-10-31):仅用户手动 next/prev 为 true —— AirPlay 桥据此把下一次
      *  track 边界标成「用户操作」(1 次 FLUSH + ts 回拨),其余起播来源一律 false。 */
     manual = false,
+    skipDir: "forward" | "backward" = "forward",
   ): Promise<void> {
     const q = this.queues.get(deviceId);
     const player = this.players.get(deviceId);
@@ -2360,6 +2364,21 @@ export class QueueController extends EventEmitter {
         log.warn(`[QueueController][playCurrent] ${deviceId}: 整队无源(已跳过 ${skips} 首),停止推进`);
         this.reportAllUnplayable(deviceId);
         return;
+      }
+      // [prev-backward 2026-12-12] 手动「上一首」的落点若在起播时才被判死，必须继续
+      // **往回**找；沿用 pickNext（前进方向）会绕回当前曲 ⇒ 听感「从头再播一遍」。
+      // 反向找不到可播曲 ⇒ 保持原地不动（不起播、不改游标），而不是报整队无源。
+      if (skipDir === "backward") {
+        const back = this.prevPlayableTarget(q);
+        if (!back) {
+          log.warn(`[QueueController][playCurrent] ${deviceId}: 反向无可播曲，保持当前曲 idx=${q.currentIndex}`);
+          return;
+        }
+        q.currentIndex = back.index;
+        if (back.shufflePos !== undefined) q.shufflePos = back.shufflePos;
+        skips++;
+        item = q.items[q.currentIndex];
+        continue;
       }
       let nextIdx = this.pickNext(q, false);
       // 单曲循环 + 判跳 = 死循环（2026-10-27）：`pickNext("one")` 恒等于 currentIndex，
@@ -2912,22 +2931,88 @@ export class QueueController extends EventEmitter {
     try {
       this.flushStudyProgress(playerId);
       q.isActive = true; q.ended = false;
-      if (q.playMode === "one") { await this.playCurrent(playerId, baseUrl, undefined, "direct", true); }
-      else if (q.playMode === "shuffle") {
-        this.ensureShuffleReady(q);
-        if ((q.shufflePos ?? 0) > 0) {
-          q.shufflePos!--;
-          q.currentIndex = q.shuffleOrder![q.shufflePos!];
-        }
-        // 已在序列头部:不绕回,保持当前曲
+      if (q.playMode === "one") {
         await this.playCurrent(playerId, baseUrl, undefined, "direct", true);
+      } else {
+        // 刻意**不**调 ensureShuffleReady：它只在「序列长度 ≠ 队列长度」时 rebuildShuffle
+        // (keepCurrent ⇒ 当前曲顶到序列头)，而重建恰好让「上一首」无路可退。
+        // 序列未就绪的情形由 prevPlayableTarget 自己退化成顺序回溯。
+        const target = this.prevPlayableTarget(q);
+        if (!target) {
+          // 反向方向已没有可播曲（order 到头部 / shuffle 到序列头）：保持当前播放不动。
+          // 旧实现这里仍会 playCurrent —— 等于把当前曲从头再播一遍，正是
+          // 2026-12-12 用户报的「点上一首却从头播当前曲」。
+          log.info(`[QueueController][prev] ${playerId}: 反向无可播曲，保持当前曲 idx=${q.currentIndex}`);
+        } else {
+          q.currentIndex = target.index;
+          if (target.shufflePos !== undefined) q.shufflePos = target.shufflePos;
+          // skipDir="backward"：落点若在起播时才被现场判死，跳过循环必须继续往回找，
+          // 不能沿用前进方向的 pickNext（那会绕回当前曲）。
+          await this.playCurrent(playerId, baseUrl, undefined, "direct", true, "backward");
+        }
       }
-      else if (q.currentIndex > 0) { q.currentIndex--; await this.playCurrent(playerId, baseUrl, undefined, "direct", true); }
-      else if (q.playMode === "all") { q.currentIndex = q.items.length - 1; await this.playCurrent(playerId, baseUrl, undefined, "direct", true); }
       this.persist(playerId); this.emit("queue_changed", playerId, this.snapshot(playerId));
       this.schedulePreProbe(playerId); this.schedulePrefetch(playerId);
     } finally { this.advancing.delete(playerId); }
   }
+
+  /** prev 的落点：沿**反向**方向找最近一首未判死的曲目（跳过死歌）。
+   *
+   *  2026-12-12 用户实测：点「上一首」听到的是当前曲从头再播一遍。根因是旧实现
+   *  只做 `currentIndex--` / `shufflePos--`，若那一格是已判死曲，`playCurrentInner`
+   *  的跳过循环只能朝**前进方向**（`pickNext(q,false)`）找可播位置，于是又落回
+   *  当前曲。用户定稿语义：**上一首 = 上一首真实可播的曲，不含死歌**。
+   *
+   *  边界（与既有语义保持一致）：
+   *    • 只认本机已有判死结论；`unknown`/`transient` 仍当可播（不擅自放逐，交起播时现场判）；
+   *    • order 到头部**不绕回**（返回 null，调用方保持当前播放不动）；
+   *    • all 到头部绕到队尾继续反向找（跳过当前曲本身）；
+   *    • shuffle 按 `shuffleOrder` 反向走，并回传新的 shufflePos —— 否则下次 prev
+   *      会重复停在同一个死歌格上；
+   *    • shuffle 的序列未就绪 / pos 错位时退化为顺序回溯，**不重洗**（见分支内注释）。
+   */
+  private prevPlayableTarget(q: QueueData): { index: number; shufflePos?: number } | null {
+    const n = q.items.length;
+    if (n === 0) return null;
+    const playable = (i: number): boolean => {
+      const it = q.items[i];
+      return !!it && !this.isSongUnplayable(it.songId);
+    };
+    if (q.playMode === "shuffle") {
+      const order = q.shuffleOrder || [];
+      // ① 序列与队列未对齐（从未洗牌 / 增删曲后过期）⇒ 退回顺序语义反向前一首。
+      //    此处**绝不** rebuildShuffle：重建后当前曲被顶到序列头 pos=0，反向无位置，
+      //    用户点「上一首」会毫无反应。保留旧序列，等下一次真正 next 时再重洗。
+      if (q.shuffleLen !== n || order.length !== n) {
+        for (let i = q.currentIndex - 1; i >= 0; i--) if (playable(i)) return { index: i };
+        return null;
+      }
+      // ② shufflePos 与 currentIndex 可能错位：跳播(jumpTo 虽会重建)、MA 自切对账、
+      //    以及旧版「只同步 currentIndex 不挪 pos」的历史状态都会留下旧 pos。
+      //    与 applyNativeAlign 同口径 —— 先信 pos，位置对不上就以序列中实际位置为准。
+      const pos0 = q.shufflePos ?? -1;
+      const at = order[pos0] === q.currentIndex ? pos0 : order.indexOf(q.currentIndex);
+      if (at < 0) {
+        for (let i = q.currentIndex - 1; i >= 0; i--) if (playable(i)) return { index: i };
+        return null;
+      }
+      // ③ 沿序列反向找最近可播；到头不绕回（与「已在序列头部:不绕回」既有语义一致）。
+      for (let p = at - 1; p >= 0; p--) {
+        const idx = order[p];
+        if (idx !== undefined && playable(idx)) return { index: idx, shufflePos: p };
+      }
+      return null;
+    }
+    for (let i = q.currentIndex - 1; i >= 0; i--) if (playable(i)) return { index: i };
+    if (q.playMode === "all") {
+      for (let i = n - 1; i >= 0; i--) {
+        if (i === q.currentIndex) continue;
+        if (playable(i)) return { index: i };
+      }
+    }
+    return null;
+  }
+
 
   /** opts.skipDeviceStop(E3):只清服务端队列,不下发设备端 Stop。
    *  用于「桥刚接管同 host AirPlay」后卡片对源端 DLNA 的 reset —— 设备端 Stop 会
