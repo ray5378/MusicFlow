@@ -19,7 +19,6 @@ import {
   apiError,
   apiInternalError,
   autoDetachedFromGroup,
-  borrowLandingConfirmed,
   broadcastSendspinVolume,
   canControlPeer,
   clientIdOf,
@@ -63,7 +62,6 @@ import {
   setSendspinMemberMuted,
   shouldRefreshDevices,
   splitMemberId,
-  tryArmSendspinBorrow,
   userIdOfLocalPeer,
 } from "./shared.js";
 import { PERM, permMiddleware } from "./shared.js";
@@ -539,30 +537,24 @@ app.post("/v1/peers/:peerId/queue/transfer-from", async (c) => {
     }
     // 流转目标是被托管成员 → 先脱离活跃组(MA ensure_player_ungrouped)。
     await detachFromActiveGroups(parsedTo);
-    // ★ sendspin → sendspin:源端那条流在服务端是**现成解码好**的(泵 + PCM 窗口),
-    //   把泵整体交给目标端即可立刻出声 —— 不重启 ffmpeg、不 seek、不预缓冲。
-    //   武装必须在起播**之前**:起播那一步的 playCore 会消费它。
-    const borrow = await tryArmSendspinBorrow(fromPeerId, toPeerId, askPosition);
     let startedIdx: number | null = null;
     // ★ AirPlay / 同设备 DLNA 目标:起点必须在**这一次** cast 里落位(playMedia 的 startMs),
     //   不能再走「先起播、再 seek」—— 对 AirPlay 是同一设备上的第二次完整建会话,
     //   HiVi/Linkplay 这类单会话设备会在第二次 RECORD 上永久等待(2026-10-21 真机);
     //   对同设备 DLNA 则是源端已被互斥停掉、晚读数恒为 0。sendspin 借流自带落点。
-    const inCastPos = !borrow.armed
-      ? (parsedTo.kind === "airplay"
-          ? (askPosition ?? await readPeerPositionSeconds(fromPeerId))
-          // ⚠️ 红线:跨设备 DLNA 目标必须保持「先起播再 seek」例外,早读值不得
-          //    漏进 startMs(记忆铁律:DLNA 刻意例外不得统一);同设备 DLNA
-          //    早读=唯一救命值(源端已被互斥停掉,晚读恒 0)。
-          : (sameDevice ? srcPosEarly : null))
-      : null;
+    const inCastPos = parsedTo.kind === "airplay"
+      ? (askPosition ?? await readPeerPositionSeconds(fromPeerId))
+      // ⚠️ 红线:跨设备 DLNA 目标必须保持「先起播再 seek」例外,早读值不得
+      //    漏进 startMs(记忆铁律:DLNA 刻意例外不得统一);同设备 DLNA
+      //    早读=唯一救命值(源端已被互斥停掉,晚读恒 0)。
+      : (sameDevice ? srcPosEarly : null);
     // ★ 组目标:起播就带 startMs,不要「先 0 秒起播、再 seek」。
     //   组起播后的 seek 会触发桥的 newgen-skip/re-anchor,240 抓包实测在起播瞬间
     //   丢 0.45s 音频(HiVi/iEAST 同时出现 tsJump=1、gap>200ms=1),用户听到「断一下」。
     //   带 startMs 起播由泵/桥直接按内容位置锚定,无二次换代。
     //   兜底:落后 >3s 才补一次 seek(仍受 V25 校验)。
     const groupStartPos =
-      !borrow.armed && parsedTo.kind === "group" && srcPosEarly !== null && srcPosEarly > 3
+      parsedTo.kind === "group" && srcPosEarly !== null && srcPosEarly > 3
         ? srcPosEarly
         : null;
     // ★ AirPlay 目标 + 带起点:整曲预取**与建会话并行**(2026-11-10)。
@@ -576,7 +568,7 @@ app.post("/v1/peers/:peerId/queue/transfer-from", async (c) => {
     //     ③ `prefetchSong` 是**同步登记**在途的 —— 只要在 cast 之前调用,桥拉流时
     //        必然能搭上这条车;桥自身的锚点 lead(≈2.5s)也足够预取在这段窗口内落地。
     //   所以改为 fire-and-forget:cast 立刻发,预取在后台跑,两者重叠省掉整段串行等待。
-    if (parsedTo.kind === "airplay" && !borrow.armed && inCastPos !== null && inCastPos > 0) {
+    if (parsedTo.kind === "airplay" && inCastPos !== null && inCastPos > 0) {
       const warmSongId = items[start]?.songId;
       if (typeof warmSongId === "string" && warmSongId) {
         try {
@@ -597,32 +589,17 @@ app.post("/v1/peers/:peerId/queue/transfer-from", async (c) => {
         c.get("user")?.id,
       );
     } catch (e: any) { return c.json(apiInternalError(e), 500); }
-    // 移交只在「目标端真的起播了源端那一首」且**确实落位**时才成立。任一不成立都走
-    // 常规对齐 —— 且必须走:移交没发生就意味着目标端还在 0 秒。
-    const playedSongId = items[startedIdx ?? start]?.songId;
-    const handedOver =
-      borrow.armed &&
-      !!borrow.songId &&
-      playedSongId === borrow.songId &&
-      await borrowLandingConfirmed(toPeerId, borrow.positionSeconds);
-    if (handedOver) {
-      landedPosition = borrow.positionSeconds ?? null;
-    } else if (inCastPos !== null && inCastPos > 0) {
+    if (inCastPos !== null && inCastPos > 0) {
       // 起播即落位(AirPlay / 同设备 DLNA):**不再补 seek**,避免第二次建会话。
       landedPosition = inCastPos;
     } else {
       // 晚读数优先(跨设备时更贴近目标端真正出声的时刻);源端已被互斥停掉/被群组
       // settle 停掉(同 host 或群内成员同 host)时晚读恒 0 → 起播前的定格值兜底
       // (exp3:srcPosEarly 恒有值,自动救回)。
-      // ★ 借流武装过(含因窗口太浅被拒)时**不得**晚读(2026-11-10 240 实证):
-      //   交接把泵搬走/组泵接管源端后,晚读数已是"交接后的现场" —— rehost 被窗口底
-      //   抬高,读到 11.7s(用户其实只听到 3.08s),用它 seek 等于把超前落点钉死。
-      //   此时只有起播前定格值可信。
-      const borrowTouched = borrow.armed || borrow.reason === "window-too-shallow";
       // 目标组接管源端时,源端在 playFrom 里已被停/改由组驱动 —— 晚读数是「接管后的
       // 现场」,会把落点跳到别的时间轴(240 实测 +7.4s)。此时只信起播前的定格值。
       const late = askPosition
-        ?? ((borrowTouched || targetOwnsSource) ? null : await readPeerPositionSeconds(fromPeerId));
+        ?? (targetOwnsSource ? null : await readPeerPositionSeconds(fromPeerId));
       const pos = late !== null && late > 0 ? late : srcPosEarly;
       if (pos !== null && pos > 0) {
         if (groupStartPos !== null) {

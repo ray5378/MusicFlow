@@ -124,8 +124,6 @@ const DEFAULTS = {
   isAnnouncing: () => false,
 
   // ---- 流转 / 进度对齐 ----
-  tryArmSendspinBorrow: async () => ({ armed: false, songId: null, positionSeconds: null }) as Any,
-  borrowLandingConfirmed: async () => false,
   readPeerPositionSeconds: async () => null as Any,
   seekPeerToSeconds: async () => true,
   detachFromActiveGroups: async () => undefined,

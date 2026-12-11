@@ -1,15 +1,14 @@
 // MUST be the first import:隔离 DATA_DIR 后再加载后端模块。
 import "../plugins/_env.js";
 
-// `routes/api/shared.ts` 里「流转/组对齐」三处运行时的残余未覆盖分支补测:
-//   tryArmSendspinBorrow  557-561(reason 回执 + armed 回执)/ 566-568(武装异常吞掉)
+// `routes/api/shared.ts` 里「流转/组对齐」两处运行时的残余未覆盖分支补测:
 //   detachFromActiveGroups 593-599(显式操控→自动脱离组:成功 + 失败)
 //   alignGroupMembers     611-614(DLNA 成员加入对齐失败)/
 //                         623-624(sendspin 加入失败)/ 630-631(sendspin 摘除失败)
 //
-// 为什么用叶子 mock 而不是打 HTTP:这三段的调用方是"设备/服务层",真实触发需要两台
-// sendspin 设备 + DLNA 设备同时在线。这里锁的是**失败语义**:借流没成必须退回常规对齐、
-// 单个成员对齐失败必须被吞掉且不影响其余成员 —— 这些正是零覆盖的 catch 分支。
+// 为什么用叶子 mock 而不是打 HTTP:这两段的调用方是"设备/服务层",真实触发需要两台
+// sendspin 设备 + DLNA 设备同时在线。这里锁的是**失败语义**:单个成员对齐失败必须
+// 被吞掉且不影响其余成员 —— 这些正是零覆盖的 catch 分支。
 //
 // 手法参照 sharedHelpers.test.ts:**以真实模块为底,只换叶子**;gm / 队列控制器单例
 // 换成受控假体,断言打在"对外可见的副作用"上(调用参数),而不是内部实现。
@@ -49,12 +48,9 @@ vi.mock("../../src/services/player/index.js", async (io) => ({
 }));
 
 import {
-  tryArmSendspinBorrow,
   detachFromActiveGroups,
   alignGroupMembers,
 } from "../../src/routes/api/shared.js";
-
-const MISS = { armed: false, positionSeconds: null, songId: null };
 
 beforeEach(() => {
   for (const f of Object.values(leaf)) (f as Any).mockReset();
@@ -64,23 +60,6 @@ beforeEach(() => {
   leaf.rejoinMembers.mockResolvedValue(undefined);
   leaf.gmApplyMemberDelta.mockReturnValue(undefined);
   leaf.gmGetVolume.mockReturnValue(100);
-});
-
-describe("tryArmSendspinBorrow", () => {
-  it("有一端不是 sendspin → 未武装(没有可移交的流对象)", async () => {
-    leaf.sendspinGroupNameForPeer.mockReturnValueOnce(null).mockReturnValueOnce("to");
-    await expect(tryArmSendspinBorrow("dlna:d1", "sendspin:c1", 5)).resolves.toEqual(MISS);
-  });
-
-  // [MA-Only 2026-12-10] 借流是 native sendspin 专属捷径（把源端已解码的整条流接到
-  // 目标端）。MA 成为唯一渲染后端后本进程没有「泵」，无流可移交 ⇒ 恒 miss，
-  // 调用方一律走常规对齐（seek + 落位确认）。
-  it("两端都是 sendspin 也恒未武装(本进程已无泵可移交)", async () => {
-    leaf.sendspinGroupNameForPeer.mockReturnValue("grp");
-    leaf.sendspinArmBorrow.mockResolvedValue({ armed: true, positionMs: 12500, songId: "sg1" });
-    await expect(tryArmSendspinBorrow("sendspin:a", "sendspin:b", 5)).resolves.toEqual(MISS);
-    expect(leaf.sendspinArmBorrow).not.toHaveBeenCalled();
-  });
 });
 
 describe("detachFromActiveGroups", () => {

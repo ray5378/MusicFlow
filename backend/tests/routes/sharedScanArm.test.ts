@@ -3,7 +3,6 @@
 // 补三处此前零覆盖的分支,都是"排障时最想知道答案、却从没跑过"的那几行:
 //   1) scanJobsSweep        —— 扫描任务 Map 的无界增长防线(running 任务必须豁免);
 //   2) sendspinServerOr404  —— fork 模式下 sendspin 的「镜像代理」,拿不到就得 404;
-//   3) borrowLandingConfirmed —— 泵移交到底落没落位(落位与否,后续处置**完全相反**)。
 //
 // 装配沿用 `sharedHelpers.test.ts` 的既有姿势:只替换 leaf 里那几个导出,其余原样透出
 // (shared.ts 的静态依赖面很宽,整块 mock 会漏导出并在 import 期就炸)。
@@ -71,27 +70,5 @@ describe("scanJobsSweep:扫描任务回收", () => {
   it("回收用的 interval 句柄做了 unref(不该拖住进程退出)", () => {
     expect(sweeps.length).toBeGreaterThan(0);
     expect(unrefbed).toEqual(sweeps);
-  });
-});
-
-describe("borrowLandingConfirmed:泵移交是否真的落位", () => {
-  it("读回进度与落点差 <= 1.5s ⇒ 确认落位", async () => {
-    leaf.getPlayerState.mockResolvedValue({ position: 10.4 });
-    expect(await shared.borrowLandingConfirmed("sendspin:sc1", 10)).toBe(true);
-  });
-
-  it("差 > 1.5s ⇒ 不确认(调用方必须补 seek,不能谎报落位)", async () => {
-    leaf.getPlayerState.mockResolvedValue({ position: 12.4 });
-    expect(await shared.borrowLandingConfirmed("sendspin:sc1", 10)).toBe(false);
-  });
-
-  it("读不到进度 ⇒ 不确认;expectSeconds 非正时直接短路,不去碰设备", async () => {
-    leaf.getPlayerState.mockResolvedValue(null);
-    expect(await shared.borrowLandingConfirmed("sendspin:sc1", 10)).toBe(false);
-    expect(leaf.getPlayerState).toHaveBeenCalledTimes(1);
-
-    expect(await shared.borrowLandingConfirmed("sendspin:sc1", 0)).toBe(false);
-    expect(await shared.borrowLandingConfirmed("sendspin:sc1", null)).toBe(false);
-    expect(leaf.getPlayerState).toHaveBeenCalledTimes(1);
   });
 });

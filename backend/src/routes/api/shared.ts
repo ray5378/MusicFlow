@@ -693,39 +693,6 @@ export const gm = getGroupManager();
 // 成员在组播期间不独立受理播放指令;用户把播放/切歌/流转明确指向成员本身时,
 // 先把它从所属活跃组摘出(写库 + 断流对齐),再走各 kind 的独立播放分支。
 // 仅设备型成员(dlna / sendspin)适用;group/local 目标本就不从属于任何组。
-/** sendspin → sendspin 的「借流」武装（native 泵移交，v5.1.0 随 sendspin 树删除）。
- *
- *  两端都是 sendspin 系 peer 时才尝试。armed=true 表示紧随其后的那次起播会把源端
- *  **已经解码好**的那条流整体接过去(目标端零解码、零 seek、零预缓冲即出声),落点
- *  由移交方给出 —— 调用方必须跳过事后的 seek(seek 会走完整重建,把泵打死)。 */
-
-export async function tryArmSendspinBorrow(
-  fromPeerId: string,
-  toPeerId: string,
-  askPosition: number | null,
-
-): Promise<{ armed: boolean; positionSeconds: number | null; songId: string | null; reason?: string }> {
-  // [MA-Only 2026-12-10] 借流是 native sendspin 专属捷径（源端已解码的流整体接到
-  // 目标端）。MA 是唯一渲染后端后本进程没有「泵」，无流可移交 ⇒ 恒 miss，调用方
-  // 走既有常规对齐（seek + 落位确认），与 native 下未武装时同一条路径。
-  void fromPeerId; void toPeerId; void askPosition;
-  return { armed: false, positionSeconds: null, songId: null };
-}
-
-/** 泵移交是否真的落位:读目标端实时进度与移交落点比对。
- *
- *  为什么必须读回来:移交成没成,在返回值上区分不了(playCore 是 fire-and-forget,
- *  武装之后源端可能在毫秒级窗口里被停/被换歌),而两种情形的后续处置**完全相反**
- *  —— 成了就必须跳过 seek,没成又必须 seek。一次读回把这个不确定性消掉。
- *  容差 1.5s:移交后 pushLoop 的「可听位置」会短暂落后落点(最多一个 ≤800ms 的锚点
- *  提前量);而"从 0 播"在落点 >1.5s 时必然落在容差外。 */
-
-export async function borrowLandingConfirmed(toPeerId: string, expectSeconds: number | null): Promise<boolean> {
-  if (expectSeconds === null || expectSeconds <= 0) return false;
-  const back = await readPeerPositionSeconds(toPeerId);
-  return back !== null && Math.abs(back - expectSeconds) <= 1.5;
-}
-
 /** exp3(2026-10-28):显式操控导致的**自动**摘组记录(裸设备 id → 组/成员原样写法/时刻)。
  *  transfer-to-group 回流判据:用户手动在群编辑删除的成员没有记录 → 不会被回流
  *  (尊重用户配置意图);重复 add 幂等;超上限淘汰最旧,防无界增长。 */

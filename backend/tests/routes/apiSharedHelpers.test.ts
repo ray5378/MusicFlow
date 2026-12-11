@@ -16,8 +16,6 @@ import {
   dispatchPeerCommand,
   broadcastSendspinVolume,
   setSendspinMemberMuted,
-  tryArmSendspinBorrow,
-  borrowLandingConfirmed,
   detachFromActiveGroups,
   alignGroupMembers,
   isBuiltinRow,
@@ -140,17 +138,6 @@ describe("shared: 队列/进度工具", () => {
 
   it("dispatchPeerCommand:未知 peer 下发 0 条连通连接", () => {
     expect(dispatchPeerCommand("nonsense", "seek", { seconds: 1 })).toEqual({ success: true, delivered: false });
-  });
-
-  it("borrowLandingConfirmed:落点为空/非正 → false", async () => {
-    await expect(borrowLandingConfirmed("local:u1:wp1", null)).resolves.toBe(false);
-    await expect(borrowLandingConfirmed("local:u1:wp1", 0)).resolves.toBe(false);
-  });
-
-  it("tryArmSendspinBorrow:非 sendspin 两端 → 未武装", async () => {
-    await expect(tryArmSendspinBorrow("dlna:d1", "local:u1:web", 5)).resolves.toEqual({
-      armed: false, positionSeconds: null, songId: null,
-    });
   });
 
   it("detachFromActiveGroups:非设备型 kind → 直接返回", async () => {

@@ -442,21 +442,8 @@ describe("POST /v1/peers/:peerId/queue/transfer-from", () => {
     expect(b).toEqual({ success: true, transferred: 0 });
   });
 
-  it("cast 目标:sendspin 移交成立时按泵位置落位(不 seek)", async () => {
-    pm.getQueueSnapshot.mockReturnValueOnce({ items: [{ songId: "sg" }], currentIndex: 0, playMode: "order" });
-    fns.tryArmSendspinBorrow.mockResolvedValueOnce({ armed: true, songId: "sg", positionSeconds: 42 });
-    fns.borrowLandingConfirmed.mockResolvedValueOnce(true);
-    queueManager.playFrom.mockResolvedValueOnce(0);
-    const b = await json(await post("/v1/peers/sendspin:sc1/queue/transfer-from", { from: "sendspin:sc2" }));
-    expect(fns.tryArmSendspinBorrow).toHaveBeenCalledWith("sendspin:sc2", "sendspin:sc1", null);
-    expect(fns.seekPeerToSeconds).not.toHaveBeenCalled();
-    expect(b).toEqual({ success: true, transferred: 1, startIndex: 0, position: 42 });
-    expect(queueManager.setPlayMode).toHaveBeenCalledWith("sc1", "order");
-  });
-
   it("cast 目标:移交不成立 → 走常规对齐(读源端实时进度再 seek)", async () => {
     pm.getQueueSnapshot.mockReturnValueOnce({ items: [{ songId: "a" }, { songId: "b" }], currentIndex: 1 });
-    fns.tryArmSendspinBorrow.mockResolvedValueOnce({ armed: true, songId: "a", positionSeconds: 5 });
     fns.readPeerPositionSeconds.mockResolvedValue(33.5);
     fns.seekPeerToSeconds.mockResolvedValueOnce(true);
     const b = await json(await post("/v1/peers/dlna:dev1/queue/transfer-from", { from: "dlna:src" }));
