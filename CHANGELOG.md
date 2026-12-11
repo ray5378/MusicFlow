@@ -2,6 +2,23 @@
 
 本文件记录各版本的主要变更。版本号遵循语义化版本，仅在打 `vX.Y.Z` tag 时由 CI 构建并发布（产物：Docker 镜像）。
 
+## [5.1.2] - 2026-12-11
+
+### Fix native 宿主编排层收尾：两棵孤儿宿主树与四个残留依赖
+
+- **删除 `services/playerHost/**`（7 文件）与 `services/rendererHost/**`（8 文件）**：这是 v3.0.34 起为「墙钟节拍驱动」的推流运行时抽出的常驻子进程宿主（fork + IPC + 心跳看门狗 + 退避重启）。MA-Only 之后没有任何渲染器跑在这里 —— 全仓除彼此与自身测试外零 import，`index.ts` 从未接线，`rendererHost/supervisor.ts` 只被 `playerHost/host.ts` 反向引用，两树互为孤岛。属单向删除，不保留回退骨架。
+- **删除 14 个专属测试与夹具**（`tests/playerHost/*`、`tests/rendererHost/*`、`tests/services/rendererHost{ChildHost,Front}.test.ts`）：用例全在验证这两棵树的 fork/IPC/看门狗，树删即失效。
+- **卸载 4 个只为 native 渲染器存在的依赖**：`@discordjs/opus`、`libflacjs`（仅被 `rendererHost/supervisor.ts` 引用）、`noise-handshake`、`esphome-client`（全后端 0 引用）。`package-lock.json` 同步收敛（-820 行）。
+- **`check-native-tree-removed.mjs` 新增 `REMOVED_HOST_DIRS`**：守卫范围从「三棵协议树」扩到「协议树 + 宿主树」，同时断言目录不存在与无 import 说明符，防止日后以「隔离骨架」名义回潮。
+- **清掉 `vitest.config.ts` 的 rendererHost 死条目**：`src/services/rendererHost/childBootstrap.ts` 已不存在，留着会让后续维护者误以为该入口仍在。
+- **过期路径注释与 CI 文案对齐现状**：`renderers/{airplay,dlna}.ts` 头注释改为「经 MA 的适配层」；`routes/api/shared.ts` 借流注释、`playerRate.ts` / `playContext.ts` / `index.ts` / `restExempt.ts` / `notifySources.ts` / `notifications.ts` / `stableStreamToken.ts` / `db/index.ts` 里指向已删文件的说明，以及 `ci.yml` 中描述 rendererHost 守卫的残留段落。取流凭证唯一出处统一指向 `services/castSession.ts`。
+- **两份宿主文档加退役横幅**：`docs/player-isolation-refactor.md`、`docs/PROCESS_MODEL_AND_ISOLATION_PLAN.md`；`docs/PLUGIN_DEV.md` 的「峰值内存归还 OS」段落同步更正。
+
+### 闸门
+
+- `tsc --noEmit` 与 `tsc -p tsconfig.scripts.json` 均 0 error；`run-all-guards.mjs` 34 个全 PASS（含扩展后的 native 树守卫、10 个 workflow / 212 条路径引用元守卫）。
+- 全量 vitest 474 文件 / 6322 用例 / 0 失败（217.6s）；渲染器覆盖率门禁 46 文件 / 448 用例、functions 73.49%（阈值 72）。
+
 ## [5.1.1] - 2026-12-11
 
 ### Fix native 退役收尾：已死未清的配置、脚本与文档口径
