@@ -5,7 +5,7 @@
 //
 // 当前只接 DLNA 协议 player。未来加 Cast/AirPlay 时,在此层做协议选择。
 import { ProtocolPlayer, QueueItem, PlayerState, PlaybackState } from "./types.js";
-import type { PlayContext, PlayBridge, PlayMediaOptions } from "./playContext.js";
+import type { PlayContext, PlayMediaOptions } from "./playContext.js";
 
 export class UniversalPlayer {
   constructor(
@@ -28,13 +28,11 @@ export class UniversalPlayer {
     item: QueueItem,
     baseUrl: string | PlayContext,
     startMs?: number,
-    bridge?: PlayBridge,
     opts?: PlayMediaOptions,
   ): Promise<{ mediaUri: string }> {
     if (!this.protocol) throw new Error(`UniversalPlayer ${this.playerId} 无协议 player`);
-    // 起播落位(AirPlay 用):其余协议忽略该参数 = 与改动前完全一致。
-    // opts.manual 仅用户手动 next/prev(airplay 桥用),其余协议忽略。
-    return this.protocol.playMedia(item, baseUrl, startMs, bridge, opts);
+    // startMs = 本次 cast 的落位(ms),由调用方算好;opts 是协议私有提示,核心不解读。
+    return this.protocol.playMedia(item, baseUrl, startMs, opts);
   }
 
   /** 协议可选的滚动预灌（MA 用）：转发给协议 player，未实现则什么都不做。 */

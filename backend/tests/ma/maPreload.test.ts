@@ -78,7 +78,7 @@ beforeEach(() => {
 
 describe("MA 预灌投递", () => {
   it("带 preloadItems ⇒ PLAY 起播 + REPLACE_NEXT 补尾部（两条命令）", async () => {
-    await newPlayer().playMedia(item("X"), "http://mf.local:46400", 0, undefined, {
+    await newPlayer().playMedia(item("X"), "http://mf.local:46400", 0, {
       preloadItems: [item("Y"), item("Z")],
     });
 
@@ -105,7 +105,7 @@ describe("MA 预灌投递", () => {
   });
 
   it("preloadItems 为空数组 ⇒ 只发 PLAY 一条", async () => {
-    await newPlayer().playMedia(item("X"), "http://mf.local:46400", 0, undefined, {
+    await newPlayer().playMedia(item("X"), "http://mf.local:46400", 0, {
       preloadItems: [],
     });
     expect(playCmd()).toHaveLength(1);

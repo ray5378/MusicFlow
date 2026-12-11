@@ -60,8 +60,8 @@ export function saveAirPlayVolumeState(
     const muted = patch.muted === undefined ? (cur?.muted ?? false) : !!patch.muted;
     sqlite
       .prepare(
-        `INSERT INTO airplay_device_state (device_id, volume, muted, ap2_latency_ms, updated_at)
-         VALUES (?, ?, ?, 0, ?) ON CONFLICT(device_id) DO UPDATE SET
+        `INSERT INTO airplay_device_state (device_id, volume, muted, updated_at)
+         VALUES (?, ?, ?, ?) ON CONFLICT(device_id) DO UPDATE SET
          volume = excluded.volume, muted = excluded.muted, updated_at = excluded.updated_at`,
       )
       .run(deviceId, volume, muted ? 1 : 0, new Date().toISOString());

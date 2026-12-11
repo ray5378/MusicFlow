@@ -569,8 +569,8 @@ export class QueueController extends EventEmitter {
   registerAirPlayDevice(deviceId: string, name: string): void {
     if (this.players.has(deviceId)) return;
     const up = new UniversalPlayer(`airplay:${deviceId}`, name);
-    // D2：桥开关开 → 单机也走「单成员伪组」桥（PCM 唯一来源 = sendspin 组泵）；
-    // `MUSICFLOW_AIRPLAY_BRIDGE=0` 时退回原直连实现（整体回滚开关）。
+    // MA-Only:单机与组都走 MA 的 protocol player(见 ma/player.ts);本进程既无
+    // 「单成员伪组桥」,也没有桥/直连两条实现 —— 这里只按 peerId 解析渲染器工厂。
     const resolved = resolveRendererDetailed(deviceId, PROTOCOL_AIRPLAY);
     if (!resolved.ok) {
       log.debug("[QueueController] AirPlay 设备无播放器工厂，跳过注册", {
@@ -2353,7 +2353,7 @@ export class QueueController extends EventEmitter {
           }
         : undefined;
       const { mediaUri } = (await withTimeout(
-        player.playMedia(fullItem, baseUrl, castStartMs, undefined, castOpts),
+        player.playMedia(fullItem, baseUrl, castStartMs, castOpts),
         castTimeoutMs,
         `${playerId} playMedia(${fullItem.songId})`,
         () => null as { mediaUri: string } | null,

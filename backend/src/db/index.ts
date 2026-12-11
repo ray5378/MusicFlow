@@ -11,7 +11,6 @@ import { JWT_SECRET, getDataDir } from "../utils/env.js";
 import { createLogger } from "../utils/logger.js";
 import { ensureSongCountColumn } from "./songCountColumn.js";
 import { ensureStudyColumns } from "./studyColumns.js";
-import { ensureAirPlayDeviceColumns } from "./airplayColumns.js";
 
 const dataDir = getDataDir();
 if (!fs.existsSync(dataDir)) {
@@ -524,8 +523,6 @@ export function initDatabase() {
       last_seen TEXT NOT NULL DEFAULT '',
       available INTEGER NOT NULL DEFAULT 0,
       disabled INTEGER NOT NULL DEFAULT 0,
-      -- HAP 配对凭据(192 hex,cliairplay --pair-setup 产出)。空 = 走 transient 配对。
-      hap_credentials TEXT NOT NULL DEFAULT '',
       updated_at TEXT NOT NULL DEFAULT ''
     );
 
@@ -536,8 +533,6 @@ export function initDatabase() {
       device_id TEXT PRIMARY KEY,
       volume INTEGER NOT NULL DEFAULT 80,
       muted INTEGER NOT NULL DEFAULT 0,
-      -- [C-14/O-03] 0=自动(env/缺省);250–3000=按设备 AP2 latencyMin(ms)
-      ap2_latency_ms INTEGER NOT NULL DEFAULT 0,
       updated_at TEXT DEFAULT ''
     );
 
@@ -723,14 +718,6 @@ export function initDatabase() {
       volume INTEGER NOT NULL DEFAULT 100,
       muted INTEGER NOT NULL DEFAULT 0,
       disabled INTEGER NOT NULL DEFAULT 0,
-      -- 设备最后一次出现时的 host(IP)。拨号守卫靠它拦「被禁用的设备被自动发现
-      -- 又拨回来」——发现那条路只有 host:port、拿不到 clientId,只能靠这层映射;
-      -- 换过 DHCP 的设备查不到即放行(连上后 disabled 判定仍会挡住 peer 注册)。
-      last_host TEXT NOT NULL DEFAULT '',
-      -- 设备 hostname(6053 deviceInfo 上报的 ESPHome 节点名 = mDNS 主机名)。
-      -- clientId 会因固件重装断裂(2026.10.0 起改随机串),hostname 是跨固件
-      -- 稳定的身份锚点;设备身份以 hostname + psk 认(psk 每台设备各自一把)。
-      hostname TEXT NOT NULL DEFAULT '',
       updated_at TEXT DEFAULT ''
     );
     -- 内部 ffmpeg 回环取流凭证(见 services/source/loopbackStream.ts)。
@@ -845,9 +832,6 @@ export function initDatabase() {
   // study_progress)。新库由上面的 CREATE TABLE 建好,老库补列/补表逻辑在
   // db/studyColumns.ts —— 与 song_count 同模式,本文件不放 ad-hoc 迁移语句。
   ensureStudyColumns(sqlite);
-  // airplay_device_state.ap2_latency_ms：新库由上面的 CREATE TABLE 建好，
-  // 老库补列见 db/airplayColumns.ts。
-  ensureAirPlayDeviceColumns(sqlite);
   // 学习相关索引必须在 ensureStudyColumns 补完 kind/source_id/rel_dir 之后创建:
   // 老库升级时上面 CREATE TABLE 不会新增列,提前建索引会直接 SQLITE_ERROR 启动崩溃。
   sqlite.exec(`

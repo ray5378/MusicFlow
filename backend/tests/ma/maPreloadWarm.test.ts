@@ -124,7 +124,7 @@ describe("MA 预灌前预热（ensurePrefetchedForMa）", () => {
     pf.autoLand = false;
     const p = makePlayer();
     const t0 = Date.now();
-    await p.playMedia(item("cur"), "http://base", 0, undefined, {
+    await p.playMedia(item("cur"), "http://base", 0, {
       preloadItems: [item("a"), item("b")],
     });
     const elapsed = Date.now() - t0;
@@ -145,7 +145,7 @@ describe("MA 预灌前预热（ensurePrefetchedForMa）", () => {
   it("已命中 → 不再重复预取", async () => {
     pf.hit.add("a");
     const p = makePlayer();
-    await p.playMedia(item("cur"), "http://base", 0, undefined, {
+    await p.playMedia(item("cur"), "http://base", 0, {
       preloadItems: [item("a")],
     });
     expect(pf.asked).toEqual([]);
@@ -156,7 +156,7 @@ describe("MA 预灌前预热（ensurePrefetchedForMa）", () => {
   it("MF_MA_PRELOAD_WARM_MS=3000（旧行为）→ 落地后才发 REPLACE_NEXT", async () => {
     process.env.MF_MA_PRELOAD_WARM_MS = "3000";
     const p = makePlayer();
-    await p.playMedia(item("cur"), "http://base", 0, undefined, {
+    await p.playMedia(item("cur"), "http://base", 0, {
       preloadItems: [item("a"), item("b")],
     });
     const cmds = preloadCmds();
@@ -170,7 +170,7 @@ describe("MA 预灌前预热（ensurePrefetchedForMa）", () => {
     process.env.MF_MA_PRELOAD_WARM_MS = "150";
     const p = makePlayer();
     const t0 = Date.now();
-    await p.playMedia(item("cur"), "http://base", 0, undefined, {
+    await p.playMedia(item("cur"), "http://base", 0, {
       preloadItems: [item("a"), item("b")],
     });
     const elapsed = Date.now() - t0;
@@ -185,7 +185,7 @@ describe("MA 预灌前预热（ensurePrefetchedForMa）", () => {
     sf.playability = "unplayable";
     const p = makePlayer();
     const t0 = Date.now();
-    await p.playMedia(item("cur"), "http://base", 0, undefined, {
+    await p.playMedia(item("cur"), "http://base", 0, {
       preloadItems: [item("dead")],
     });
     expect(Date.now() - t0).toBeLessThan(300);
@@ -197,7 +197,7 @@ describe("MA 预灌前预热（ensurePrefetchedForMa）", () => {
   it("MF_MA_PRELOAD_WARM_MS=-1 → kill switch，完全不碰预取", async () => {
     process.env.MF_MA_PRELOAD_WARM_MS = "-1";
     const p = makePlayer();
-    await p.playMedia(item("cur"), "http://base", 0, undefined, {
+    await p.playMedia(item("cur"), "http://base", 0, {
       preloadItems: [item("a")],
     });
     expect(pf.asked).toEqual([]);

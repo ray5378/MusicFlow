@@ -3,7 +3,7 @@
 // 注意 `PreProbeStatus` 是 **type-only import**（编译后擦除）—— 与
 // preProbeScheduler ↔ types 之间不构成运行时循环。
 import type { PreProbeStatus } from "./preProbeScheduler.js";
-import type { PlayContext, PlayBridge, PlayMediaOptions } from "./playContext.js";
+import type { PlayContext, PlayMediaOptions } from "./playContext.js";
 
 /** 播放状态机。对照 MA PlaybackState。 */
 export enum PlaybackState {
@@ -152,7 +152,6 @@ export interface ProtocolPlayer {
      *  两者都由各实现的 normalizePlayContext 归一,调用方用哪一版与实现无关。 */
     baseUrl: string | PlayContext,
     startMs?: number,
-    bridge?: PlayBridge,
     /** opts 形状不变;`speed` 语义见 PlayMediaOptions —— 缺省 = 各协议读自己的注册表:
      *  DLNA/AirPlay 按设备 id、sendspin 单机按 clientId、用户组按 groupId。
      *  组内 DLNA 成员由组 player 显式传入组倍速 —— 组内所有成员必须同速,

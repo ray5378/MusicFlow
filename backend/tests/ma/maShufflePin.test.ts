@@ -74,7 +74,7 @@ afterEach(() => {
 
 describe("起播钉住 MA shuffle = off", () => {
   it("起播下发 shuffle_enabled=false，且在所有 play_media 之前", async () => {
-    await newPlayer().playMedia(item("X"), "http://mf.local:46400", 0, undefined, {
+    await newPlayer().playMedia(item("X"), "http://mf.local:46400", 0, {
       preloadItems: [item("Y"), item("Z")],
     });
 

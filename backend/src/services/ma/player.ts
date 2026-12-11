@@ -28,7 +28,6 @@ import {
 } from "../player/types.js";
 import {
   normalizePlayContext,
-  type PlayBridge,
   type PlayContext,
   type PlayMediaOptions,
 } from "../player/playContext.js";
@@ -376,10 +375,9 @@ export function createMaProtocolPlayer(
       item: QueueItem,
       baseUrlArg: string | PlayContext,
       startMsArg = 0,
-      bridgeArg?: PlayBridge,
       optsArg?: PlayMediaOptions,
     ) {
-      const { baseUrl, startMs, opts } = normalizePlayContext(baseUrlArg, startMsArg, bridgeArg, optsArg);
+      const { baseUrl, startMs, opts } = normalizePlayContext(baseUrlArg, startMsArg, optsArg);
       const client = assertControl();
       const target = await targetOf();
 

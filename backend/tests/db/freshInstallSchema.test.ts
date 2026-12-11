@@ -27,10 +27,10 @@ const PROD_COLS: Record<string, string[]> = {
   ],
   airplay_devices: [
     "id", "name", "alias", "first_seen", "last_seen", "available", "disabled",
-    "updated_at", "hap_credentials",
+    "updated_at",
   ],
   sendspin_device_state: [
-    "client_id", "volume", "muted", "updated_at", "disabled", "last_host", "hostname",
+    "client_id", "volume", "muted", "updated_at", "disabled",
   ],
   tag_repair_done: [
     "fs_path", "size", "mtime_ms", "src", "at", "platform", "outcome",

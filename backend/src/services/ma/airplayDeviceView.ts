@@ -52,31 +52,17 @@ function volumeOf(dev: AirPlayDevice | undefined, deviceId: string): AirPlayVolu
 
 /** 设备视图（选择器/群组候选/播放器页的唯一数据源）。
  *
- *  native 传输删掉后，这里只剩「台账 + 能力标记」；AP2 配对、加密、hires、传输模式、
- * RAOP 密码这些旋钮在 MA 模式下由 MA provider 承担，本进程不再持有，字段保留中性值
- * 只为不打断前端既有读取（前端实测零引用，见提交说明）。 */
+ *  native 传输删掉后，这里只剩「台账 + 能力标记 + 可选中判定」；AP2 配对、加密、
+ * hires、传输模式、RAOP 密码、抖动缓冲这些旋钮在 MA 模式下全部归 MA provider，
+ * 本进程既不持有也不镜像（前后端实测零读取，v5.1.5 已把占位字段整块删除）。 */
 export function listAirPlayDevices(): {
   id: string; name: string; alias: string; displayName: string;
   available: boolean; disabled: boolean; supportsRsa: boolean; am?: string;
   manufacturer?: string; deviceModel?: string;
   host: string; port: number;
   supportsAp2: boolean;
-  ap2Capable: boolean;
-  ap2Paired: boolean;
-  ap2Only: boolean;
-  supportsBuffered: boolean;
-  supportsPtp: boolean;
-  unsupportedReason?: string;
   selectable: boolean;
   ap2?: { features?: string; srcvers?: string; protovers?: string; gid?: string; flags?: string; model?: string };
-  ap2LatencyMs: number;
-  encryption: "auto" | "on" | "off";
-  passwordRequired: boolean;
-  passwordConfigured: boolean;
-  streamingMode: "auto" | "raop" | "ap2-realtime" | "ap2-compat";
-  hires: boolean;
-  hiresSupported: boolean;
-  timingCapability: "unknown" | "capable" | "none";
 }[] {
   return getAirPlayDevices().map((d) => ({
     id: d.id,
@@ -92,25 +78,10 @@ export function listAirPlayDevices(): {
     host: d.host,
     port: d.port,
     supportsAp2: !!d.supportsAp2,
-    ap2Capable: !!d.supportsAp2,
-    // AP2 配对归 MA provider：MF 不再以「是否配对」做准入，恒 false + 不参与 selectable。
-    ap2Paired: false,
-    ap2Only: false,
-    supportsBuffered: false,
-    supportsPtp: false,
-    unsupportedReason: undefined,
     selectable: !d.disabled,
     ap2: d.ap2
       ? { features: d.ap2.features, srcvers: d.ap2.srcvers, protovers: d.ap2.protovers, gid: d.ap2.gid, flags: d.ap2.flags, model: d.ap2.model }
       : undefined,
-    ap2LatencyMs: 0,
-    encryption: "auto",
-    passwordRequired: false,
-    passwordConfigured: false,
-    streamingMode: "auto",
-    hires: false,
-    hiresSupported: false,
-    timingCapability: "unknown",
   }));
 }
 
