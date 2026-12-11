@@ -55,7 +55,7 @@ import { getPreProbeScheduler, type QueuePeekSource } from "./player/preProbeSch
 import { prefetchUpcoming, releasePrefetchBucket } from "./source/prefetchCache.js";
 import { getSetting } from "./settings.js";
 // Sendspin 持久设备档案:断连补占位 peer / 判定「这台设备存在过」(见 markSendspinUnavailable)。
-import { getDeviceDisabled, listKnownDeviceIds } from "./deviceRegistry/deviceState.js";
+import { listKnownDeviceIds } from "./deviceRegistry/deviceState.js";
 
 const log = createLogger("peer");
 export type PeerKind = "local" | "dlna" | "group" | "airplay" | "sendspin";
@@ -481,13 +481,14 @@ export class PeerManager extends EventEmitter {
       }
       return;
     }
-    if (getDeviceDisabled(clientId)) return;
     if (!listKnownDeviceIds().includes(clientId)) return;
     this.registerSendspin(clientId, name || clientId, false);
   }
 
-  /** Remove a Sendspin peer entirely —— **只在显式意图路径调用**(用户禁用 / 删除、
-   *  插件停用)。设备断连走 markSendspinUnavailable:只置 available=false,行保留可见。 */
+  /** Remove a Sendspin peer entirely —— **只在显式意图路径调用**(插件停用、设备档案被
+   *  外部清空)。设备断连走 markSendspinUnavailable:只置 available=false,行保留可见。
+   *  v5.1.6：原先的「用户禁用」入口已随 sendspin_device_state.disabled 整列删除 ——
+   *  MA-Only 下 sendspin 设备台账归 MA，MF 不再提供按设备禁用。 */
   removeSendspinPeer(clientId: string): void {
     const peerId = `sendspin:${clientId}`;
     const p = this.peers.get(peerId);
@@ -516,10 +517,6 @@ export class PeerManager extends EventEmitter {
     for (const item of list) {
       if (!item.deviceId) continue;
       seen.add(item.deviceId);
-      if (getDeviceDisabled(item.deviceId)) {
-        this.removeSendspinPeer(item.deviceId);
-        continue;
-      }
       this.registerSendspin(item.deviceId, item.name || item.deviceId, item.available);
     }
     for (const p of this.peers.values()) {

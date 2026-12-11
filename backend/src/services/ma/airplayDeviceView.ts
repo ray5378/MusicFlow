@@ -8,7 +8,6 @@
 //
 // 依赖方向：ma/* 只能读中立层台账（deviceRegistry），不反向 import 协议子树。
 import { PlaybackState } from "../player/types.js";
-import { toDecisecond } from "../../utils/progressPrecision.js";
 import { isMaBackend } from "./config.js";
 import { peekMaPlayerVolume } from "./playerVolume.js";
 import { rescanWithWake } from "./wake.js";
@@ -102,8 +101,8 @@ export function isAirPlayEnabled(): boolean {
 /** 设备状态回显。
  *
  *  MA-Only 下本进程不再持有播放会话，`playbackState` 恒 IDLE、position/duration 恒 0；
- *  真正在播的状态由 `getBridgePeerStatus`（MA 读面）提供。这里保证的是
- *  「音量/静音/在线/名称」四项权威 —— 少了它，群组成员行会读到 undefined。 */
+ *  真正在播的状态由 `ma/airplayPeerStatus`（MA 读面，`/status` 与流转起点都走它）提供。
+ *  这里保证的是「音量/静音/在线/名称」四项权威 —— 少了它，群组成员行会读到 undefined。 */
 export function getAirPlayStatus(deviceId: string): AirPlayDeviceStatus {
   const dev = getAirPlayDevice(deviceId);
   const vol = volumeOf(dev, deviceId);
@@ -148,46 +147,6 @@ export function getAirPlayPeerStatus(deviceId: string): {
  *  返回 `null` = 非 MA 后端 / MA 未连接 / 未注册该设备 —— 调用方回落到设备会话视图
  *  （IDLE/STOPPED）。任何查询失败也返回 null：**状态查询绝不能反过来打断正在播放的会话**。
  *  （原 `services/airplay/protocolPlayer.ts` 同函数，随子树删除搬入 ma 层。） */
-export async function getBridgePeerStatus(deviceId: string): Promise<{
-  state: string;
-  position: number;
-  duration: number;
-  media?: { songId: string; title?: string; artist?: string; album?: string; coverArt?: string };
-} | null> {
-  if (!isMaBackend()) return null;
-  try {
-    const { resolvePlayerId } = await import("./player.js");
-    const { readMaPlayerStatus } = await import("./playerStatus.js");
-    const target = await resolvePlayerId("airplay", deviceId);
-    const ps = await readMaPlayerStatus({ playerId: `airplay:${deviceId}`, resolveTarget: () => target });
-    if (ps.unavailable) return null;
-    const { getQueueController } = await import("../player/index.js");
-    const snap: any = getQueueController().snapshot(`airplay:${deviceId}`);
-    const items = Array.isArray(snap?.items) ? snap.items : [];
-    const idx = typeof snap?.currentIndex === "number" ? snap.currentIndex : -1;
-    const cur = idx >= 0 && idx < items.length ? items[idx] : undefined;
-    // 换代窗口守卫：队列已 advance 而泵还在放上一首时宁可留空，不错配封面/歌词。
-    const staleGuard = typeof ps.duration === "number" && ps.duration > 0 &&
-      typeof cur?.duration === "number" && cur.duration > 0 &&
-      Math.abs(cur.duration - ps.duration) > 1;
-    const media = cur?.songId && !staleGuard
-      ? { songId: cur.songId, title: cur.title, artist: cur.artist, album: cur.album, coverArt: cur.coverArt }
-      : undefined;
-    // 泵侧 BUFFERING 归一到 PLAYING：锚点 lead 期内设备其实已经在收包，报 BUFFERING
-    // 会让客户端把「正常起播」画成卡顿（与 MA 推流语义对齐）。
-    const state = ps.playbackState === PlaybackState.BUFFERING ? PlaybackState.PLAYING : ps.playbackState;
-    return {
-      state,
-      position: toDecisecond((ps.position ?? 0) * 1000),
-      duration: Math.floor(ps.duration || 0),
-      ...(media ? { media } : {}),
-    };
-  } catch {
-    /* MA 读不到 → 返回 null，不冒充可用 */
-    return null;
-  }
-}
-
 /** 启动设备视图。MA-Only 下不启动任何 mDNS 浏览器（设备表由 MA 同步填充），
  *  幂等；保留该入口只为插件装配与停机路径对称。 */
 export function startAirPlayService(): void {

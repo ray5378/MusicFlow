@@ -717,7 +717,6 @@ export function initDatabase() {
       client_id TEXT PRIMARY KEY,
       volume INTEGER NOT NULL DEFAULT 100,
       muted INTEGER NOT NULL DEFAULT 0,
-      disabled INTEGER NOT NULL DEFAULT 0,
       updated_at TEXT DEFAULT ''
     );
     -- 内部 ffmpeg 回环取流凭证(见 services/source/loopbackStream.ts)。

@@ -1885,7 +1885,7 @@ export const usePlayerStore = defineStore("player", () => {
   //
   // The unified /v1/peers list is the single source of truth here: it already
   // carries the kind-correct peerId + queue snapshot (with isActive) for ALL
-  // remote kinds. A separate /v1/dlna/active pass would mislabel AirPlay
+  // remote kinds. A per-protocol active-device pass would mislabel AirPlay
   // devices and player groups as "dlna:" peers (QueueController's shared queue
   // map holds all three kinds), so its /status poll dies and progress/lyrics
   // never show — hence the unified restore below.

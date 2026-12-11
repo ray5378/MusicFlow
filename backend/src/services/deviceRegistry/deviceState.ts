@@ -1,9 +1,7 @@
-// ==================== Sendspin 按设备音量持久化 + 禁用态 ====================
+// ==================== Sendspin 按设备音量持久化 ====================
 //
-// 表 sendspin_device_state(client_id PK, volume, muted, disabled, updated_at):
+// 表 sendspin_device_state(client_id PK, volume, muted, updated_at):
 //   - 设备级全局(不跟用户):任何用户调完落同一行,重连/重启后自动恢复;
-//   - disabled 与 DLNA `dlna_devices.disabled` 同语义:用户手动禁用,持久化,
-//     禁用设备不注册为 peer、不出现在任何流转播放入口;
 //   - 主进程直写(WAL 多进程安全);
 //   - 读失败一律回退(无行/null),绝不阻断播控热路径。
 //
@@ -15,7 +13,11 @@
 //     全仓零调用方;设备身份现在由 MA 的 clientId 唯一确定;
 //   · 「拨号守卫」(saveDeviceHost / getDeviceLastHost / isHostOfDisabledDevice):
 //     自建 sendspin server 的自动拨号随 native 退役,MF 不再主动拨号。
-// 因此本文件只剩「音量 / 静音 / 禁用态」这一层持久化。
+// 2026-12-11(v5.1.6):`disabled` 列与它的读写也一并删除 —— 该列只剩「读」没有
+//   「写」(saveDeviceDisabled 随 native 删除,`PUT /v1/peers/:id/disabled` 对 sendspin
+//   明确返回 400,sendspin 插件也不再下发禁用动作)。留着它是纯陷阱:一旦历史行
+//   disabled=1,那台设备会被 peer reconcile 永久过滤且没有任何 UI 能恢复它。
+// 因此本文件只剩「音量 / 静音」这一层持久化。
 import { sqlite } from "../../db/index.js";
 import { createLogger } from "../../utils/logger.js";
 // P1 纯搬迁：已知设备 ID 读取已移到 services/deviceRegistry，此处 re-export 兼容。
@@ -79,35 +81,5 @@ export function saveDeviceVolumeState(
       .run(clientId, volume, muted ? 1 : 0, new Date().toISOString());
   } catch (e: any) {
     log.warn(`[device-state] 写 ${clientId} 失败: ${e?.message || e}`);
-  }
-}
-
-/** 列出所有被禁用设备的 clientId。
- *  用途:已禁用但当前离线的设备仍要出现在成员候选/设备台账里,否则用户没有入口
- *  再启用它(与 DLNA 的 loadPersistedDevices 把禁用设备恢复进缓存同效)。 */
-export function listDisabledDeviceIds(): string[] {
-  try {
-    const rows = sqlite
-      .prepare("SELECT client_id FROM sendspin_device_state WHERE disabled = 1")
-      .all() as any[];
-    return rows.map((r) => String(r.client_id)).filter(Boolean);
-  } catch (e: any) {
-    log.warn(`[device-state] 列禁用设备失败: ${e?.message || e}`);
-    return [];
-  }
-}
-
-/** 读某设备是否被禁用:无行/读失败返回 false(缺省启用)。
- *  与 DLNA `isDeviceDisabled` 同语义 —— 禁用设备不出现在任何流转播放入口。 */
-export function getDeviceDisabled(clientId: string): boolean {
-  try {
-    if (!clientId) return false;
-    const row = sqlite
-      .prepare("SELECT disabled FROM sendspin_device_state WHERE client_id = ?")
-      .get(clientId) as any;
-    return row?.disabled === 1;
-  } catch (e: any) {
-    log.warn(`[device-state] 读禁用态 ${clientId} 失败: ${e?.message || e}`);
-    return false;
   }
 }

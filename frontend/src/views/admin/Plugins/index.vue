@@ -675,9 +675,9 @@ function stopPluginJobPoll() {
 }
 onUnmounted(stopPluginJobPoll);
 
-// ESPHome 6053 的密钥/测试连接**已从插件页移走** —— 它现在挂在播放器页每个
-// Sendspin 设备行上(每台设备各有一把自己的 api.encryption.key,全局一把串台)。
-// 见 views/Groups/index.vue 的设备音量/密钥弹窗。
+// ESPHome 6053 的密钥/测试连接**已彻底退场** —— native 直连时代每台 Sendspin 设备
+// 各有一把 api.encryption.key，随 ESPHome 6053 桥整块删除（v5.1.5）；现在设备身份
+// 与加密全部由 MA 的 sendspin provider 负责，本页与播放器页都没有相关入口。
 
 async function refreshPlugin() {
   if (!editing.value || refreshingPlugin.value) return;

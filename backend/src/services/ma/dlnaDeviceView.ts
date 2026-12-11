@@ -19,7 +19,7 @@ import {
 } from "./playerVolume.js";
 import { rescanWithWake } from "./wake.js";
 import { getCachedDevices } from "../deviceRegistry/index.js";
-import { deviceDisplayName, markDeviceOfflineInDb, upsertDeviceRow } from "../deviceRegistry/dlnaRecords.js";
+import { markDeviceOfflineInDb, upsertDeviceRow } from "../deviceRegistry/dlnaRecords.js";
 import type { DlnaDevice } from "../deviceRegistry/types.js";
 import { getEventManager } from "../dlnaEventing.js";
 import { createLogger } from "../../utils/logger.js";
@@ -40,8 +40,8 @@ export interface DlnaDeviceStatus {
   volume: number;     // 0-100
   muted: boolean;
   /** 当前曲（封面/歌词/队列视图用）。MA 只回 mediaUri，**不带歌曲元数据**，所以这条
-   *  永远取 MF 自己的权威队列镜像（currentIndex 指向的那一项）—— 与 airplay 的
-   *  `getBridgePeerStatus` 同口径。取不到就留空，不猜。 */
+   *  永远取 MF 自己的权威队列镜像（currentIndex 指向的那一项）—— 与 AirPlay 的
+   *  `ma/airplayPeerStatus` 同口径。取不到就留空，不猜。 */
   media?: { songId: string; title?: string; artist?: string; album?: string; coverArt?: string };
   trackUri?: string;
   updatedAt: number;
@@ -76,21 +76,12 @@ export function getDlnaDevice(deviceId: string): DlnaDevice | undefined {
   return getCachedDevices().find((d) => d.id === deviceId);
 }
 
-export function hasDlnaDevice(deviceId: string): boolean {
-  return !!getDlnaDevice(deviceId);
-}
-
 /** 台账口径的在线判定（`available` 由 MA 同步写入）。
  *  未知设备 **乐观返回 true**：它服务的是「要不要重投/续播」，与 native 时代
  *  `isDeviceAvailable` 同语义（原实现读 runtime 的 available 位，未知设备同样为 true）。 */
 export function isDlnaDeviceAvailable(deviceId: string): boolean {
   const d = getDlnaDevice(deviceId);
   return d ? !!d.available : true;
-}
-
-export function getDlnaDisplayName(deviceId: string): string {
-  const d = getDlnaDevice(deviceId);
-  return d ? deviceDisplayName(d) : deviceId;
 }
 
 /** 「拉列表时要不要后台补扫」。MA 常驻同步设备表（30s 一轮 + WS 事件），

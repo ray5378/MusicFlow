@@ -63,11 +63,6 @@ export function peerTargetMeta(p: PeerMetaLike | null | undefined): PlayerTarget
   return genericTargetMeta(p?.kind || "");
 }
 
-/** 目标是否能进组队候选(由后端 canGroup 决定,不写死协议)。 */
-export function canJoinGroup(p: PeerMetaLike | null | undefined): boolean {
-  return peerTargetMeta(p).canGroup;
-}
-
 /**
  * 是否为「服务端 cast 目标」:非本机实例 + 可被遥控。
  * Flows 目标选择、歌单「播放到设备」、播放器控制等下游统一用它,

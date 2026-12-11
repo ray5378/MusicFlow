@@ -157,9 +157,9 @@ export function deleteAirPlayDeviceRecord(deviceId: string): boolean {
   // 永久删除 = 这台设备从没配置过:持久音量/静音一并清掉,避免设备重新被发现时
   // 带着旧设置"复活"(与 sendspin 解绑清整行同语义)。
   try { runtimeCleanup?.(deviceId); } catch { /* runtime 清理失败不影响删除 */ }
-  // Phase 6a 凭据契约:hap_credentials 是 airplay_devices 的列,随本行 DELETE
-  // 一并消失 —— 设备被删除即自动「清凭据回到配对窗」,无需额外清理;6a 的
-  // pairingContract 只负责另一条失效路径(verify 连续失败 N 次)。
+  // 凭据随行消失:v5.1.5 已把 native 时代的 hap_credentials 列整列删除(配对归
+  // MA provider),所以「删设备 = 清凭据」现在是 DELETE 本身的自然结果,不再需要
+  // 任何额外清理;下面只剩内存缓存的一致性问题。
   try {
     a.remove(deviceId);
   } catch (e) {

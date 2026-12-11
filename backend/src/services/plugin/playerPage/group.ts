@@ -80,7 +80,7 @@ async function memberCandidates(key: string, ctx: PlayerPageContext): Promise<Me
     }
   }
   // 已知但离线的 Sendspin(后端允许离线成员):旧页候选里可见并标「离线」。
-  const known = new Set<string>([...deviceState.listKnownDeviceIds(), ...deviceState.listDisabledDeviceIds()]);
+  const known = new Set<string>(deviceState.listKnownDeviceIds());
   for (const clientId of known) {
     if (onlineIds.has(clientId)) continue;
     const value = `sendspin:${clientId}`;

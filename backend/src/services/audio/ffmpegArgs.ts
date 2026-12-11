@@ -23,26 +23,11 @@ export interface DecodeRequest {
   /** 出流 ffmpeg 的 `-af` 链(响度→DSP→限制器,调用方按 loudnessFilter 等拼好)。 */
   af?: string[];
   /**
-   * 输出封装(默认 f32le 交给下游编码层;AirPlay RAOP 要 s16le 直出)。
-   * 注意:dither 仍走 af 里的 osf(见 outputFilters),这里只定容器格式。
-   */
-  outputFormat?: "f32le" | "s16le";
-  /**
    * 过渡期强制输出采样率/声道(以 `-ar/-ac` 输出选项追加,行为与旧硬编码一致)。
-   * sendspin 在 P1-4 确认编码层/pump 数学支持变采样率前,传 48000/2 保持
-   * 下游所有 48k 立体声不变式;确认后去掉,真正跟随源。
+   * 由 `audio/flow.ts` 按请求的 sampleRate/channels 传入,保持下游 48k 立体声不变式。
    */
   forceRate?: number;
   forceChannels?: number;
-  /**
-   * 是否为 http(s) 输入追加 HTTP 重连参数(缺省 true,与 MA 行为一致)。
-   * **仅 AirPlay 传 false**:它的输入是**本机回环**出流地址(`/rest/airplay/stream/:token`),
-   * 不存在需要兜底的网络抖动;而 ffmpeg 对「无 Content-Length 的 chunked 流」在断开时
-   * 没有可续接的位置信息,`-reconnect_streamed` 会**从 0 重读同一地址** ——
-   * 听感就是「一首歌播到一半又从头开始」(2026-10-20 240 现网实测)。
-   * 回环输入断流必须**当场失败**,由会话层走既有的失败/重试路径。
-   */
-  reconnect?: boolean;
 }
 
 /**
@@ -98,8 +83,10 @@ export function decodeArgs(req: DecodeRequest): string[] {
   }
   args.push(...INPUT_READ_ARGS);
   // MA:仅 http(s) 输入且未显式 -f 时补重连(本地路径 / lavfi 测试不带)。
-  // `reconnect === false` 时显式不加 —— 见 DecodeRequest.reconnect 的说明(AirPlay 回环输入)。
-  if (req.reconnect !== false && !req.inputFormat && /^https?:\/\//i.test(req.input)) {
+  // v5.1.6：原先的 `reconnect?: boolean` 逃生口（给 native AirPlay 的本机回环
+  // /rest/airplay/stream 输入关掉重连）已删 —— 该路由 v5.1.0 随 native 树下线，
+  // 全仓没有任何调用方再把 reconnect 设成 false，守卫恒真。
+  if (!req.inputFormat && /^https?:\/\//i.test(req.input)) {
     args.push(...HTTP_RECONNECT_ARGS);
   }
   if (req.inputFormat) args.push("-f", req.inputFormat);
@@ -113,7 +100,7 @@ export function decodeArgs(req: DecodeRequest): string[] {
   if (req.forceChannels !== undefined && Number.isFinite(req.forceChannels) && req.forceChannels > 0) {
     args.push("-ac", String(Math.round(req.forceChannels)));
   }
-  args.push("-f", req.outputFormat ?? "f32le", "pipe:1");
+  args.push("-f", "f32le", "pipe:1");
   return args;
 }
 
@@ -139,10 +126,10 @@ export interface OutputRequest {
   hasLoudnorm: boolean;
   /**  libsoxr 可用时走 soxr 高精度(MA 默认);不可用/未知 → swr。 */
   soxrAvailable?: boolean;
-  /** 协议硬性采样率(如 RAOP 恒 44100):设置即无视 sourceRate 恒发 aresample。
-   *  与"跟随源"冲突时以它为准,调用方必须在注释写明协议依据。 */
+  /** 强制采样率:设置即无视 sourceRate 恒发 aresample。
+   *  与"跟随源"冲突时以它为准,调用方必须在注释写明依据。 */
   forceRate?: number;
-  /** 协议硬性声道布局(如 RAOP/ESP32 恒 stereo):设置即追加 aformat。 */
+  /** 强制声道布局:设置即追加 aformat。 */
   forceChannels?: "stereo" | "mono";
 }
 

@@ -60,7 +60,6 @@ export interface AirPlayDevice {
   tsid?: string;
   set?: AirPlaySetMembership;
   supportsBuffered?: boolean;
-  supportsPtp?: boolean;
   ap2Only?: boolean;
   flags?: string;
   supportsRsa: boolean;
@@ -175,11 +174,6 @@ export function addPersistedAirPlayDevice(dev: AirPlayDevice): void {
 /** 永久删除（用户显式移除设备）。 */
 export function removeAirPlayDevice(id: string): void {
   devices.delete(id);
-}
-
-/** 清空整表（停用 AirPlay 服务时用；不触碰 DB 台账）。 */
-export function clearAirPlayDevices(): void {
-  devices.clear();
 }
 
 // ---------------------------------------------------------------------------

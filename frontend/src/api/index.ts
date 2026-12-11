@@ -5,7 +5,7 @@ import { gt, i18n } from "@/locales";
 import { getClientId } from "@/utils/clientId";
 
 // ---- 超时 + GET 自动重试(2026-11-05 首屏「卡 15 秒」的两个病根) ----
-// ① 超时 15000ms 与真实耗时严重不匹配:实测 /v1/groups 3.3ms、/v1/airplay/devices 2.4ms
+// ① 超时 15000ms 与真实耗时严重不匹配:实测 /v1/groups 3.3ms、/v1/peers 2.4ms
 //    (生产环境)。15s 的超时只在「反代掐掉空闲的 keep-alive 连接、复用旧连接的首个
 //    请求被静默丢弃」时才起作用:那个请求永远等不到响应,于是整整白等 15 秒。
 // ② 只调超时不够 —— 那种请求注定失败,用户还是得手动刷新。所以对 **GET** 增设
