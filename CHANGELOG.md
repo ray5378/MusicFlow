@@ -2,6 +2,53 @@
 
 本文件记录各版本的主要变更。版本号遵循语义化版本，仅在打 `vX.Y.Z` tag 时由 CI 构建并发布（产物：Docker 镜像）。
 
+## [5.1.6] - 2026-12-11
+
+### Feature 音量回显：四协议写后广播 + MA 外部变更回灌 + 统一读口径
+
+- **① 写后统一广播**：`broadcastSendspinVolume` 上移为协议无关的
+  `services/ma/peerVolumeView::broadcastPeerVolume`，airplay / dlna / group / sendspin 的
+  `/volume` 与 `/mute` 写成功后都立刻发 WS `peer_volume_changed`。此前只有 sendspin 发，
+  WEB 与 HA 卡片的音量条要等下一轮 2s 轮询才动；广播载荷带本次写入的权威值，
+  **刻意不读 30s TTL 的 `peekMaPlayerVolume` 镜像**（写后镜像可能还是旧值）。
+- **② MA 外部变更回灌**：`ma/devices.ts` 在 `player_updated` 事件里按 `maPlayerId` 反查
+  所有映射的 MF peerId（universal player 可同时映射 AirPlay + DLNA），按 peerId 做
+  150ms 合并、同值去重后广播。设备旋钮 / MA UI / 别的客户端改音量现在秒级同步到 WEB 与卡片。
+- **③ 读侧口径收敛**：新增 `readPeerVolume(peerId)`（MA live 优先，读不到才按协议回落
+  MF 本地持久值 / GENA 事件缓存）。`peekMaPlayerVolume` 的镜像明确只留给列表快照
+  （`decoratePeersForClient` / 群组成员行），不再当广播或 `/status` 的音量源。
+- **HA 侧单一出口**：`hass-musicflow` 集成 coordinator 消费 `peer_volume_changed`，
+  更新 `PeerState.status` 后由 HA 自动把 `volume_level` / `is_volume_muted` 推给卡片；
+  卡片本身零改动（不直连 MF WS 处理音量）。纯音量事件不改进度时间轴，同值不重复推。
+
+### Fix 二次残留扫描（「三类不报错载体」+ 更多维度）
+
+- **P0 用户可见错文案**：`groups.airplayNote` 是活键（`airplay.ts` 的 `noteKey`），文案却整篇讲
+  AP2 配对与 4 位验证码。改写为 MA-Only 事实。「键在用 ≠ 文案对」是新教训。
+- **P1 断链语义**：`airplay_device_state` 有删无写（唯一 INSERT 的 `saveAirPlayVolumeState`
+  零调用）⇒ 上报的是 native 时代冻结值；补回 `/volume` 与 `/mute` 的写入点。
+  `sendspin_device_state.disabled` 只读不写（写函数已删、API 已下线）但仍在 peer 注册时过滤，
+  一旦有行=1 设备将永久隐藏且无 UI 恢复 ⇒ 删掉整条只读链与 DB 列。
+- **P2 死符号**：`getDlnaDisplayName` / `hasDlnaDevice` / `clearAirPlayDevices` / `canJoinGroup` /
+  `supportsPtp` / 两个仅剩定义的导出一并删除。第三轮复扫又挖出一条**互斥死链**：
+  `getBridgePeerStatus` 入口先判 `!isMaBackend() return null`，而唯一调用方
+  `readAirPlayBridgeStatus` 只在 `!isMaBackend()` 分支里调它 —— 两路互斥、恒返回 null，
+  配套 `lastBridgePeerStatus` 缓存永远写不进。整链（含 `/status` 的 10s 缓存兜底）删除。
+- **P3 仓库与生产库**：删除误入库的 `p1-6.mjs` / `p1-6b.mjs`（sendspin 真机队列复测编排器）；
+  生产库补删 `player_groups.member_delays_json` 与 `mixed_anchor_lead_ms`（v5.1.4 / v5.1.5 两轮都漏掉）。
+- **P4 误导注释**：清掉指向不存在环境变量 `MF_BRIDGE_RAOP_SUPPRESS_DLNA_RESET_AFTER_BRIDGE`
+  的日志、已下线 `/rest/airplay/stream`、ESPHome 6053 弹窗、`hap_credentials` 列等注释。
+- **P5 测试假绿**：`groups-devices.spec.ts` 仍 mock 三条已退役 `/v1/dlna/devices/*`，
+  改为真实 `/v1/peers/:peerId[/disabled]` 与 `clientAction:"rename-peer"`。
+- **P6 i18n 孤儿键**：再删 52×2 个死键（键集合仍一致，1904 键）；守卫 R5 钉住的
+  `admin.fetch.jobs.kind.*` 与 ORDER-STORE 钉住的 `purgePlayerPageLayout` 保留。
+
+### 闸门与运维
+
+- `tsc --noEmit` / `tsc -p tsconfig.scripts.json` 均 0 error；34 守卫全 PASS；
+  定向 6 文件 185 用例全绿；渲染器覆盖率与前端构建见 CI。
+- 240 侧需 `VACUUM INTO` 备份后 DROP 三列（见运维记录）；compose 仍钉 `:latest`。
+
 ## [5.1.5] - 2026-12-11
 
 ### Fix 两处用户可见失真
