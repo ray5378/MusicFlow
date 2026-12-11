@@ -1684,6 +1684,9 @@ export class QueueController extends EventEmitter {
    *
    *  `all`（列表循环）绕回队首时按 songId 去重，避免把当前曲当垫底歌重复投一遍。
    *
+   *  ⚠️ 必须过滤已判死(unplayable)的曲目：MA 会对每条预灌 URL 自己 ffprobe，
+   *  判死曲恒 502，而 502 会打死 MA 的 sendspin playback task —— 见 push 内事故记录。
+   *
    *  开关：`MF_MA_PRELOAD_N`，缺省 3；设 0 关闭（回滚用，与改动 2/3 同开同关）。
    */
   private preloadItemsFor(q: QueueData): QueueItem[] {
@@ -1701,6 +1704,14 @@ export class QueueController extends EventEmitter {
     const push = (it: QueueItem | undefined): void => {
       if (!it || out.length >= want) return;
       if (it.songId && seen.has(it.songId)) return;
+      // 已判死(unplayable)的曲目**不得**进预灌列表(2026-12-12)。
+      // 判死的正确时机是入队前：一旦预灌给 MA，MA 的 StreamFeeder 会拿这条 membuf
+      // URL 自己 ffprobe，而 MF 的判死分支恒回 502 ⇒ MA 抛 InvalidDataError，把
+      // sendspin 的 playback task 整个打死 ⇒ 正在播的曲末静音到 duration 结束。
+      // 240 实测两次同型：Whiplash(aespa) 184s，下一首 3e827238 已判死，
+      // 00:13:48 `Background task failed: playback`，pos155/184 起无声；
+      // 23:55:02 同理(下一首 72043518)。跳过后面补位由循环条件继续取，不影响数量。
+      if (it.songId && this.isSongUnplayable(it.songId)) return;
       if (it.songId) seen.add(it.songId);
       out.push(it);
     };
