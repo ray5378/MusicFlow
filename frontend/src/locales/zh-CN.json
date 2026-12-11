@@ -991,7 +991,7 @@
     "maNotConfigured": "MA 未配置：播放器由 Music Assistant 统一发现与控制。请先到「设置 → 插件 → Music Assistant 渲染后端」填写 MA 地址和 Token，保存后自动重连。",
     "airplayDevices": "AirPlay 设备",
     "refresh": "刷新",
-    "airplayNote": "支持 AirPlay 1 (RAOP);支持 AirPlay 2 的设备会额外打「AP2」标签,首次需点右侧「配对」并输入设备屏幕上的 4 位验证码。未配对的 AP2 设备仍可按 AirPlay 1 播放,但不会出现在可选播放器与群组里。",
+    "airplayNote": "AirPlay 设备由 Music Assistant 发现与管理，配对也在 MA 侧完成；MusicFlow 仅负责队列与播放编排，设备会自动出现在这里。",
     "airplayLinkOn": "已连接",
     "retry": "重试",
     "noAirplayDevices": "未发现 AirPlay 设备。请确认设备已开启 AirPlay 并处于同一局域网;点右上角「扫描」可立即重查一次 mDNS。",

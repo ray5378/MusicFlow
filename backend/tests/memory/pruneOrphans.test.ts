@@ -7,6 +7,7 @@ import { PlayerController } from "../../src/services/player/PlayerController.js"
 import { PlaybackState } from "../../src/services/player/types.js";
 import { pruneOrphansOnce } from "../../src/services/memory/pruneOrphans.js";
 import { sqlite } from "../../src/db/index.js";
+import { listKnownDeviceIds } from "../../src/services/deviceRegistry/index.js";
 import { registerBuiltinPlugins } from "../../src/plugins/builtins.js";
 
 beforeAll(() => {
@@ -104,5 +105,22 @@ describe("pruneOrphansOnce 回归:sendspin 客户端不得被当孤儿", () => {
     pc.pruneOrphans(new Set(["__cleanup__"]));
     expect((qc as any).players.has(cid)).toBe(false);
     expect(pc.getLatest(peerId)).toBeUndefined();
+  });
+});
+
+describe("listKnownDeviceIds 回归:持久档案不得被已删列过滤掉", () => {
+  // 生产事故(v5.1.7):disabled 列在 v5.1.6 已 DROP,但 SQL 仍写 `WHERE disabled = 0`,
+  // 异常被 catch 吞成 [] → 孤儿清理误把离线 sendspin 的队列/播放器条目删掉。
+  it("sendspin_device_state 里的 client_id 能被读出且不含已删列", () => {
+    const cid = "e2e-known-dev-" + Date.now();
+    sqlite.prepare(
+      "INSERT INTO sendspin_device_state (client_id, volume, muted, updated_at) VALUES (?, 100, 0, '')",
+    ).run(cid);
+    try {
+      // SQL 若回潮到 `WHERE disabled = 0`,此处会捕获异常并返回 [],断言即失败。
+      expect(listKnownDeviceIds()).toContain(cid);
+    } finally {
+      sqlite.prepare("DELETE FROM sendspin_device_state WHERE client_id = ?").run(cid);
+    }
   });
 });

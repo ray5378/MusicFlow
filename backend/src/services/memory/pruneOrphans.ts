@@ -41,7 +41,7 @@ export function pruneOrphansOnce(): void {
   // Sendspin 客户端同理:裸 clientId 作 QueueController key 且有独立队列,
   // 不并入合法集合会被当孤儿删掉(播放中直接掐断,表现为"播完一首就停")。
   // 合法集合 = peer 注册表(deviceId 即裸 clientId,见 peer.registerSendspin)
-  //          ∪ 持久设备档案(sendspin_device_state,排除 disabled)。
+  //          ∪ 持久设备档案(sendspin_device_state,全部行——disabled 列已退役 DROP)。
   // 只认 peer 注册表是不够的:设备断连后 peer 行虽不再被删(只置 available=false),
   // 但重启后到设备重连前这段时间里 registry 里没有它 —— 那时它的队列/播放器条目仍会
   // 被当孤儿清掉。持久档案是「这台设备存在过」的底表(只在解绑时删除),必须并入。

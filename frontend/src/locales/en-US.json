@@ -991,7 +991,7 @@
     "maNotConfigured": "Music Assistant is not configured: players are discovered and controlled by MA. Go to Settings → Plugins → Music Assistant backend, fill in the MA URL and token, then save to reconnect automatically.",
     "airplayDevices": "AirPlay Devices",
     "refresh": "Refresh",
-    "airplayNote": "AirPlay 1 (RAOP) is supported; devices that also support AirPlay 2 carry an \"AP2\" tag — pair them once via the Pair button and the 4-digit code shown on the device screen. Unpaired AP2 devices still play via AirPlay 1, but they do not appear in the selectable players or in groups.",
+    "airplayNote": "AirPlay devices are discovered and managed by Music Assistant, including pairing. MusicFlow only handles the queue and playback orchestration; devices appear here automatically.",
     "airplayLinkOn": "Connected",
     "retry": "Retry",
     "noAirplayDevices": "No AirPlay devices found. Make sure a device has AirPlay enabled and is on the same LAN; use Scan in the top right to re-query mDNS right away.",
