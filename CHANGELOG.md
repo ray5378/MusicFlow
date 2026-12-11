@@ -2,6 +2,27 @@
 
 本文件记录各版本的主要变更。版本号遵循语义化版本，仅在打 `vX.Y.Z` tag 时由 CI 构建并发布（产物：Docker 镜像）。
 
+## [5.1.4] - 2026-12-11
+
+### Fix native 收尾：protocol 死树与 esphome/schema 残留
+
+- **删除 `services/protocol/`（3 文件）**：`constants.ts` / `groupName.ts` / `pcm.ts` 是「P4 平移」时从已删协议树抽出的纯工具模块，文件头写着「MA-only 下 airplay 锚点校准仍需要它」「QueueController/group 均用」「dlna announce 的 PCM 解码仍需要它」——实测三个导出符号（`ANCHOR_REBASE_SIGNIFICANT_US`、`sendspinGroupName`、`f32ToS16`）全仓只有定义、零调用，当初的使用方已随 native 退役一并删除。`check-native-tree-removed.mjs` 新增 `REMOVED_LEGACY_DIRS` 纳入反向断言。
+- **删除 `airplay_stream_tokens` 表**：native 时代 `services/airplay/session.ts` 的独立取流凭证（主进程 mint、子进程经回环 URL 消费）。代码零引用而建表语句仍在，注释还写着「表本身保留」，与事实矛盾。建表语句与表一并删除。
+- **删除 `sendspin_device_state` 的 `esphome_psk` / `esphome_port` 两列与 4 个读写函数**：ESPHome Native API（6053）直连凭据，MA-Only 后不再由 MF 拨号。`getDeviceEsphome` / `saveDeviceEsphome` / `listEsphomeCreds` / `getDeviceEsphomeByHostname` 与 `DeviceEsphomeCreds` 全仓零调用方，随列一并删除；`freshInstallSchema.test.ts` 列清单同步。
+- **剥掉 `MUSICFLOW_SENDSPIN_CHILD` 死分支**：`streamFallback.ts` 的 `who()` 只用于日志标签，而该 env 全仓无任何设置点（sendspin fork 子进程已不存在）⇒ 恒返回 `main`。函数与 3 处 `who=` 标签一并删除；`isNegativeFresh` 的单行 `return` 形态保持不变。
+- **修掉指向已删守卫的注释**：`streamFallback.ts` 原写「被 `scripts/check-group-invariants.mjs` 的 G16 静态钉死」，该脚本在 native 群组守卫退役时已删除。
+
+### Fix 生产库旧链路数据清理（240 一次性运维）
+
+- **库内**：删 `settings` 9 条死键（`airplay.dacpId`、`bridge.avShiftMs`、`bridge.timing_capability.*` ×4、`group.airplayAlignSeeded`、`dlna.seek.unreliable.*` ×2，均代码零引用）；删 `plugin_storage` 孤儿行 1 条（`listenbrainz`，插件早已不在 `plugins` 表）；删空/孤儿队列 39 行（`device_queues` 20、`local_queues` 8、`group_queues` 11，全部 `items_json='[]'` 且 `is_active=0`）；`DROP TABLE airplay_stream_tokens`；`DROP COLUMN` 上节两列。**「全屋」组的活队列（1.1 MB、index 2557、`is_active=1`）原样保留**。
+- **磁盘**：删除 6 个 705 MB 旧库备份（`backup_pre_idx*`、`musicflow.db.bak-*`、`musicflow.db.pre-{ma-node,py}*`、`preE2E`），释放约 4 GB。清理前已 `VACUUM INTO` 生成 `musicflow.db.pre-clean-20261211`（602 MB，`quick_check=ok`，152737 首）。
+- **保留不动**：`airplay_devices` / `airplay_device_state`（设备别名与音量，仍活跃读写）、`settings` 的 `airplay_addr:*`（`airplayDevices.ts` 用）与 `pipeline.*`（管道开关）、`plugins` 表三个 renderer 插件记录（插件仍注册）。
+
+### 闸门
+
+- `tsc --noEmit` 与 `tsc -p tsconfig.scripts.json` 均 0 error；`run-all-guards.mjs` 34 个全 PASS。
+- 全量 474 文件 / 0 失败（207.7s）；定向 `tests/db` + `tests/services/deviceRegistry` 10 用例全过。
+
 ## [5.1.3] - 2026-12-11
 
 ### Fix 流转路径拆掉 native 借流空壳
