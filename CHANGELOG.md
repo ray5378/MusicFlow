@@ -2,6 +2,39 @@
 
 本文件记录各版本的主要变更。版本号遵循语义化版本，仅在打 `vX.Y.Z` tag 时由 CI 构建并发布（产物：Docker 镜像）。
 
+## [5.1.9] - 2026-12-12
+
+### Fix 曲末静音根因链：死曲进 MA 队列 → MA playback 任务崩溃
+
+- **现象**：偶发曲末约 20 秒完全无声直到结束、下一首恢复正常（李荣浩《年少有为》、Whiplash 多首复现），共同点是「下一首是死曲」。
+- **根因**：MA 预灌列表里带上了已判死曲目 ⇒ MA 对每条预灌 URL 自己 ffprobe 取标签，而 MF 判死分支恒回 502 ⇒ MA 2.10.16 的 `load_next_queue_item` 只 catch `(MediaNotFoundError, AudioError)`，`InvalidDataError` 冒到 `_produce_pending_chunks`（只有 try/finally）打死整个 playback 任务 ⇒ **正在播的这首**尾部不再推流（不是「下一首不响」）。240 实测 `Background task failed: playback` 与 `pos=155/184` 的静音窗口一一对应。
+- **判死必须发生在入队前**（`dd6cd094`）：`preloadItemsFor` 过滤 `isSongUnplayable` 曲目，不再进入 MA 预灌列表；被过滤的曲目由 push 循环继续补位，预灌数量（`MF_MA_PRELOAD_N`）不受影响。
+- **MA 侧兜底**（配套 mf-ma `v0.4.0`）：shim 把 `/rest/membuf/` 源上冒出的 `InvalidDataError` 归一为 `MediaNotFoundError`，MA 按官方语义标 `available=False` 并跳到下一首；MF 侧仍以「不入队」为主防线。
+
+### Fix「开头播两遍」：MA 跨死曲自切被当成异常前进重投
+
+- 240 实测 00:58:53（SWIM 开头重复播放）：上一首曲末 MA 连跳 6 首已判死曲、自切到 `idx=3119` 并已起流（pos=0.62）；MF 的 expect 是 3113，`alignMaNativeTrack` 以 `idx !== expect` 判「非正常前进」⇒ 走原 auto-advance 逻辑又独立跳了同样 6 首 ⇒ cast ⇒ MA 二次 `requested playback`（间隔 1.7s）⇒ 听感「开头播两遍」，设备 WS 还被 rebuild 打成 `close_code=1006`。
+- **A（改判据，`33064eec`）**：`isNativeSkipAdvance` 把「正常前进」从「恰好等于下一首」放宽为「被跨过的区间全是本机已判死曲目」，三重约束 —— 只接受往前跳、区间内每首必须 unplayable、洗牌按 `shuffleOrder` 的序列位置取区间（不按队列下标）。用户手跳到后面的好歌时区间里存在可播曲 ⇒ 仍交原逻辑，用户意图不被吞。
+- **B（兜底护栏）**：`nativeAdoptIndex` —— auto-advance 在 cast 前查「MA 正在播的就是这首（或更靠后）且 pos ≤ 5s」⇒ 只对齐不重投；MA 落在更靠后时额外要求「MF 认为该投的那首在本机也判死」，避免把好歌静默跳过；pos 取 deviceId/playerId 两种键的较大值，防止把「真在播中段」误判成刚起播。落账逻辑抽成 `applyNativeAlign` 供 A/B 共用（清 displayHold、对齐 `shufflePos`、重注入本曲时长、释放上一首内存流、补灌尾部），全程不 cast。
+
+### Fix 点「上一首」变成当前曲从头再播
+
+- **根因**：`prev` 只做 `currentIndex--` / `shufflePos--` 退一格；那一格是死歌时，`playCurrentInner` 的跳过循环只能朝**前进方向**（`pickNext`）找可播位置 ⇒ 又落回当前曲。现场（240、idx=3129）：3128 与 3127 都在判死负缓存里。
+- `prevPlayableTarget` 改为沿**反向**找最近一首未判死曲：order 到头部不绕回（返回 null 保持原地）、all 绕到队尾继续反向找（跳过当前曲本身）、shuffle 沿 `shuffleOrder` 反向并回传新的 `shufflePos`（否则下次 prev 会重复停在同一个死歌格）。`playCurrent`/`playCurrentInner` 新增 `skipDir`（prev 传 `backward`）：落点若到起播时才被现场判死，跳过循环继续往回找；反向全无可播则停止推进，**不起播、不改游标**（旧实现在这里仍会 `playCurrent`，正是「从头再播一遍」的来源）。one 模式语义不变。
+- **随机模式三处加固**：①序列未与队列对齐（`shuffleLen` / `order.length` 不符）⇒ 退化为顺序回溯，**绝不 rebuildShuffle**（`keepCurrent` 重建会把当前曲顶到序列头，反而让「上一首」无路可退）；②`shufflePos` 与 `currentIndex` 错位（跳播、MA 自切对账遗留旧 pos）⇒ 与 `applyNativeAlign` 同口径，按 `order.indexOf(currentIndex)` 校准；③当前曲不在序列里（序列被外部改坏）⇒ 同样退化、不抛错。
+- **真机实测（240）**：顺序模式 3129 点上一首落到 3128 并起播；jump 到 3131 后 prev 越过已判死的 3130 落到 3129。随机模式 next×3 / prev×3 严格沿序列往返（pos 0→3→0），序列头 prev 静默 no-op 而不重播当前曲；缩队构造「死歌在序列第 2 格」后 prev 直接落到 `order[0]`，全程 **0 次**死歌起播尝试（`playable()` 在算路阶段预过滤）。
+
+### Feature 投流内存流收敛为「一次读源、渐进填充」
+
+- **方案 A（`0f83d590`）**：membuf miss 原为两条并行链路（源侧整段直出 `serveSongRawResponse` + 后台整曲回源），同一首歌被读两遍，且直出把「等整曲」当默认（240 实测整曲 68MB → 3.5s 全空白，是曲中静音的放大器）。收敛成单一链路：miss → `startSongMemFill` 渐进填充，首字节 = 源首字节，边到边发（`readMemFill`），填充完成自动登记，后续 Range/seek 命中同一份内存字节；删除 `serveSongRawResponse` / `raceMemStreamDeadline` / `RAW_BYTE_RANGE` / `RAW_BASE_HEADERS`，`ensureSongMemStream` 降为纯完成态查询、不再触发任何下载。单飞口径按**填充条目实例**（`drivenFills`）而非 songId —— 按 songId 记账时条目被清扫摘除后同曲新建条目会因旧 promise 未 settle 而漏驱动，请求干等首字节窗口耗尽 ⇒ 假 502（`tests/rest/stableStreamRoute.test.ts` 稳定复现）。
+- **三态生命周期（`f1c3124c`）**：`PINNED` / `STANDBY` / `DEAD` 取代「已读免死」，预打开候选按态驻留与驱逐、切歌即时释放；**源已判死不再空转**（`ebf39540`）：miss 分支前置 unplayable 检查直接 502。
+- **曲中静音收尾（`ca5831dd`）**：自切重新注入时长、在播 membuf 驻留、miss 流式直出。
+- **测试**：新增 `tests/rest/membufProgressive.test.ts`（渐进填充 7 条 + 结构锁：直出符号必须消失、`ensureSongMemStream` 体内不得出现 fetch / resolvePlayableRow）、`tests/player/preloadDeadFilter.test.ts`、`tests/player/nativeSkipAdvance.test.ts`（A/B 双判据 12 条）、`tests/player/prevSkipDead.test.ts`（12 条，含随机模式三坑）；删除 `membufRawFallback.test.ts`。门禁：双 tsc、34 守卫、i18n 全过，全量 479 文件 / 6274 用例全绿。
+
+### Fix 撤除 shim 已删的格式声明写侧
+
+- `35ea2089`：DLNA `protocolInfo` MIME 与 sendspin 三参数声明的写侧随 mf-ma 撤除对应补丁一并删除 —— 那些声明在 MA-Only 下已无人读取（MIME 由 MA 从 `/flow/.../<codec>` 扩展名推导），继续维护只会误导。
+
 ## [5.1.8] - 2026-12-11
 
 ### Fix MA-Only 链路残留收尾：投流死链、死导出、死表与文档失效指引
