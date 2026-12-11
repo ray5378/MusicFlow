@@ -2,6 +2,19 @@
 
 本文件记录各版本的主要变更。版本号遵循语义化版本，仅在打 `vX.Y.Z` tag 时由 CI 构建并发布（产物：Docker 镜像）。
 
+## [5.1.3] - 2026-12-11
+
+### Fix 流转路径拆掉 native 借流空壳
+
+- **删除 `tryArmSendspinBorrow` 与 `borrowLandingConfirmed`**：前者是 v5.1.0 删 native sendspin 时留下的兼容桩（恒返回 `armed:false`），后者只服务于「泵移交是否真的落位」的读回确认。MA-Only 下本进程没有泵可移交，桩恒 miss，围绕它的 `handedOver`、`borrowTouched` 与 `!borrow.armed` 短路全是永不执行的分支。
+- **`/v1/peers/:id/queue/transfer-from` 的起点计算收敛为唯一路径**：AirPlay 仍把起点编进本次 cast（`inCastPos`，避免单会话设备第二次建连），组目标仍在起播时带 `startMs` 并读回落位校验（只有明显没落位才补 seek），跨设备 DLNA 仍保持「先起播再 seek」的刻意例外。原注释里的真机依据逐条保留：HiVi 单会话设备第二次 RECORD 永久等待、同设备 DLNA 源端已被互斥停掉故晚读恒 0、组起播后二次 seek 丢 0.45s。
+- **随删测试 8 例**：`tryArmSendspinBorrow` 3 例（含「移交成立按泵位置落位」这条只可能发生在 native 的分支）、`borrowLandingConfirmed` 3 例，以及 `_peersFakes.ts` 的两条 mock；相关文件头注释同步改写。
+
+### 闸门
+
+- `tsc --noEmit` 与 `tsc -p tsconfig.scripts.json` 均 0 error；`run-all-guards.mjs` 34 个全 PASS。
+- 定向 `tests/routes` 80 文件 / 1154 用例全过；全量 474 文件 / 6314 用例 / 0 失败（227.5s）；渲染器覆盖率门禁 functions 73.49%（阈值 72）。
+
 ## [5.1.2] - 2026-12-11
 
 ### Fix native 宿主编排层收尾：两棵孤儿宿主树与四个残留依赖
