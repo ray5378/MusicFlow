@@ -693,7 +693,7 @@ export const gm = getGroupManager();
 // 成员在组播期间不独立受理播放指令;用户把播放/切歌/流转明确指向成员本身时,
 // 先把它从所属活跃组摘出(写库 + 断流对齐),再走各 kind 的独立播放分支。
 // 仅设备型成员(dlna / sendspin)适用;group/local 目标本就不从属于任何组。
-/** sendspin → sendspin 的「借流」武装(泵移交,见 services/sendspin/playerCore.ts)。
+/** sendspin → sendspin 的「借流」武装（native 泵移交，v5.1.0 随 sendspin 树删除）。
  *
  *  两端都是 sendspin 系 peer 时才尝试。armed=true 表示紧随其后的那次起播会把源端
  *  **已经解码好**的那条流整体接过去(目标端零解码、零 seek、零预缓冲即出声),落点

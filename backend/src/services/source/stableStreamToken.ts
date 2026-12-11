@@ -15,7 +15,7 @@
 //
 // 【为什么不带过期时间】MA 对「同一队列项」要求流 URL **恒定**:换了标识会被
 // PlaybackTracker 判成「PLAYING 且 uri 变 = 换歌」→ 自动 advance(240 真机实锤,
-// 见 services/dlna/control.ts::createCastSession 顶端注释)。带 TTL 就必须把
+// 见 services/castSession.ts::createCastSession 顶端注释)。带 TTL 就必须把
 // 时间编进 payload,URL 随时间变化 ⇒ 又把那个 bug 装回来。故 token 只由
 // (kind, songId[, deviceId]) 决定,永久稳定;泄露面收敛到「单曲 + 需先拿到 URL」,
 // 与既有无鉴权回环端同一信任模型(token 即凭证)。

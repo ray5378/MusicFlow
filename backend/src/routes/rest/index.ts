@@ -1535,7 +1535,7 @@ async function serveTranscodedSong(
   input: { source: string; headers?: Record<string, string> },
   opts: { format: "mp3" | "aac"; bitrateKbps: number; timeOffset?: number; af?: string[]; songId?: string; prefetch?: boolean },
 ) {
-  // ffmpeg 输入硬契约:回环 token URL 或本地路径(见 services/dlna/control.ts 注释 / SPEC §1.8)。
+  // ffmpeg 输入硬契约:回环 token URL 或本地路径(见 services/castSession.ts 注释 / SPEC §1.8)。
   if (/^https?:\/\//i.test(input.source) && !input.source.startsWith(loopbackBase())) {
     log.warn("ffmpeg 输入应为回环 token URL,外部直链会踩 DNS / 302+Auth 坑", { source: input.source.slice(0, 120) });
   }

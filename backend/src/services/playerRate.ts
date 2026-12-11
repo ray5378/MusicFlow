@@ -38,7 +38,7 @@
 // 独立播放按自己算；显式传 `group:<gid>` 也按该组成员算。
 // 位深取「最低」时**跳过 null（=跟随源）**：跟随源本身会自适应，不该把组钉死。
 //
-// AirPlay 不参与：RAOP 协议锁 44100/16bit（见 `services/airplay/raop.ts`），
+// AirPlay 不参与：RAOP 协议锁 44100/16bit（native 实现随 v5.1.0 删除，MA 侧同约束），
 // 前端对 `airplay:` peer 不显示本项。
 //
 // 落点说明：与 `playerDsp.ts` / `sendspin_device_state` 同理，**按设备全局**

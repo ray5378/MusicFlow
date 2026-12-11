@@ -1,14 +1,12 @@
 // ==================== AirPlay (RAOP) renderer plugin ====================
 //
-// Wraps the built-in RAOP renderer (services/airplay/*) as a `renderer` plugin,
-// exactly like the DLNA renderer plugin wraps services/dlna/*. The heavy lifting
-// (mDNS discovery, RTSP+RSA-encrypted transport, ffmpeg>RAW-ALAC streaming, queue
-// persistence, auto-advance) lives in the airplay package + the unified
-// QueueController; this plugin is a thin, capability-shaped adapter limited to
-// discovery / transport control. Music playback goes through the AirPlay bridge
-// (airplay/protocolPlayer.ts), so the plugin has no cast() entry any more.
+// MA-Only（v5.1.0 起）：本仓不再内置 RAOP 协议栈（原 services/airplay/* 已整树删除，
+// v5.1.1 清尾）。AirPlay 设备的发现与推流全部由 Music Assistant 的 airplay provider
+// 执行。本插件只是「能力形状」的适配层：设备列表取自 services/ma/airplayDeviceView.ts，
+// 播放走 services/ma/player.ts 的 MA protocol player；本文件内没有任何 cast() /
+// RTSP / RTP / ALAC 实现。
 //
-// DLNA is untouched — this is a fully parallel subsystem.
+// DLNA 是并列的另一套适配层，同样经 MA，互不依赖。
 
 import { listAirPlayDevices, hasAirPlayDevice } from "../../../services/ma/airplayDeviceView.js";
 import { mintStableMemStreamUrl } from "../../../services/source/stableStreamToken.js";

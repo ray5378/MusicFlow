@@ -113,12 +113,8 @@ app.use("/rest/*", async (c, next) => {
   //  - dlna/stream/:token: pulled by DLNA renderers (TVs, speakers) which
   //    have no way to authenticate; access is gated by a short-lived cast
   //    token that maps to a songId inside the route handler itself.
-  //  - airplay/stream/:token(2026-10-20 修复):由**本机 ffmpeg 解码器**回环
-  //    拉取(services/airplay/control.ts 经 resolvePipelineInput 包装),同样带不上
-  //    鉴权头;信任模型与 dlna/stream/:token 完全一致 —— 短时效会话 token 由
-  //    /rest/airplay/stream/:token 的 handler 自校验(失败 403)。此前清单漏了这一项,
-  //    内部取流被自家鉴权拦成 401 → ffmpeg 拿 0 字节 → 设备全程收不到 RTP,
-  //    用户可见症状就是「AirPlay1 连不上设备」(实测 HiVi H5MKII)。
+  //  - airplay/stream/:token 已于 v5.1.0(MA-Only)随 native airplay 树下线,
+  //    不再出现在豁免清单里;当前 AirPlay/DLNA 拉流都经 MA 与 /rest/membuf/。
   //  - membuf/:token(batch44):整曲内存缓冲的回环取流端,16 字节随机 token,
   //    信任模型与 dlna/stream/:token 相同(仅本机回环消费,token 即凭证)。
   // getCoverArt 曾在此放行(封面 <img> 带不上请求头),但 OpenSubsonic 规范要求

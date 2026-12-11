@@ -1,4 +1,9 @@
 # MusicFlow 进程模型与隔离规划
+> **⏳ 已退役（v5.1.2 标注）**：MA 是唯一渲染后端，native 渲染链路（airplay / sendspin / dlna）
+> 已于 v5.1.0 整树删除；本文描述的进程隔离宿主 `services/{playerHost,rendererHost}/`
+> 也已于 v5.1.2 删除。本文仅作历史决策记录，不再代表当前实现。
+
+
 
 > 2026-09-19 起草。基于对 `backend/src` 的全量实测（`spawn`/`fork`/`execFile` 调用点、
 > 各服务的事件循环占用、原生 addon 使用点），不是凭印象推演。

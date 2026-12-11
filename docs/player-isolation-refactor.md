@@ -1,4 +1,9 @@
 # 播放器隔离改造方案（对齐 Music Assistant）
+> **⏳ 已退役（v5.1.2 标注）**：MA 是唯一渲染后端，native 渲染链路（airplay / sendspin / dlna）
+> 已于 v5.1.0 整树删除；本文描述的进程隔离宿主 `services/{playerHost,rendererHost}/`
+> 也已于 v5.1.2 删除。本文仅作历史决策记录，不再代表当前实现。
+
+
 
 > 目标：**每台播放器一个隔离子进程**，一台卡死不拖累其他；覆盖所有可入组协议、所有组形态
 > （纯 AirPlay 组 / 纯 Sendspin 组 / AirPlay+Sendspin 混合组）。

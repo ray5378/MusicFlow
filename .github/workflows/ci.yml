@@ -190,11 +190,6 @@ jobs:
       - name: 校验 MfIcon 图标名全部可解析(未在册 = 静默空白)
         run: node backend/scripts/check-mficon-registry.mjs
 
-  # 渲染器进程隔离守卫:凡是「墙钟节拍驱动」的推流运行时(sendspin 25ms / airplay 7.98ms),
-  # 必须托管在 backend/src/services/rendererHost 的常驻子进程里 —— 留在主进程会被 Web 请求、
-  # 封面渲染、后台批量任务阻塞成掉帧断音。在此之前这条约定只有注释和 CHANGELOG 背书,
-  # 没有任何 CI 拦它(2026-09-19 实测 7 个 check 脚本 + 8 个 workflow 关键词扫描 0 命中)。
-  # 零依赖 node 脚本,秒级完成;同时禁止各业务自建 fork(必须复用通用宿主)。
   seek-granularity-guard:
     name: 拖动 seek 精度守卫(最小粒度 1 秒)
     runs-on: ubuntu-latest

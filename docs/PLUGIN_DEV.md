@@ -493,7 +493,7 @@ host.comm.broadcast({ type: "tick" });
 1. **QuickJS 沙箱（两层线程模型）**：外置插件代码跑在独立 QuickJS/WASM VM 里，拿不到 Node 能力。
    - **主线程常驻 VM**：跑交互型调用（`search*` / `streamUrl` / `lyricUrl` / `canHandle` 等），15s 看门狗；内存上限 256MB（`setMemoryLimit` 硬上限，触顶 OOM 自动重建沙箱，重建预算 30s）、栈上限 1MB、中断处理器可切断死循环。
    - **worker 线程（仅 `manifest.longRunning` 非空、且未被 `longRunningInMain` 全覆盖时创建，每插件一条）**：把批量/慢方法的计算挪出主线程 event loop（根治同步刷新时前端假死）。**worker 下 `host.jsenv` 子环境不可用**——需要在沙箱里嵌套执行第三方脚本（jsenv）的插件，必须把相关方法列进 `longRunningInMain` 强制留在主线程（见上表）。注意这是**线程隔离，不是进程隔离** —— 只隔离 V8 堆与事件循环，**worker 的峰值内存不归还 OS**；`SANDBOX_WORKER_DISABLE=1` 可整体关闭，init 失败会自动回退主线程执行。
-   - 真正的「峰值内存归还 OS」发生在**批量任务子进程**（`batch/runner.ts`，一次性 fork）与**渲染器常驻子进程**（`services/rendererHost/`），那是宿主侧机制、与插件沙箱无关。
+   - 真正的「峰值内存归还 OS」发生在**批量任务子进程**（`batch/runner.ts`，一次性 fork）；native 时代的「渲染器常驻子进程」（`services/rendererHost/`）已随 v5.1.0 的 MA-Only 迁移与 v5.1.2 的宿主清理删除，与插件沙箱无关。
 2. **路径白名单**：只能加载 `<data>/plugins/<id>/index.js`，路径穿越拒绝。
 3. **Manifest 校验**：id / type / capabilities / configSchema 必须合规；`index.js` 与 `plugin.json` 不一致拒绝加载。
 4. **权限执行点**：`host.http` 无 `net` 权限直接拒绝，不发起请求。

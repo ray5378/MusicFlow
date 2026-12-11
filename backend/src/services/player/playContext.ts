@@ -15,7 +15,8 @@ import type { QueueItem } from "./types.js";
 
 export const PLAYER_CONTRACT_VERSION = 2;
 
-/** 桥接 socket 规格(结构同 services/sendspin/bridgeAttach.ts 的 BridgeSocketSpec,
+/** 桥接 socket 规格(结构同 native 时代的 BridgeSocketSpec(v5.1.0 前位于
+ *  services/sendspin/bridgeAttach.ts),
  *  这里用 string 协议以保持播放器契约与协议实现解耦)。 */
 export interface PlayBridgeSocket {
   deviceId: string;

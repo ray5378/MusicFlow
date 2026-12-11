@@ -744,9 +744,10 @@ export function initDatabase() {
       headers_json TEXT NOT NULL DEFAULT '',
       exp INTEGER NOT NULL
     );
-    -- AirPlay 独立取流凭证(见 services/airplay/session.ts)。与 raw_stream_tokens
-    -- 同理由必须落库:AirPlay fork 模式下主进程 mint、子进程经回环 URL 消费,
-    -- 内存 Map 跨进程不可见。短 TTL 凭证,非用户数据。
+    -- AirPlay 独立取流凭证(native 时代的 services/airplay/session.ts,v5.1.0 已删除;
+    -- 表本身保留,旧库仍按此结构读取)。与 raw_stream_tokens 同理由必须落库:
+    -- native fork 模式下主进程 mint、子进程经回环 URL 消费,内存 Map 跨进程不可见。
+    -- 短 TTL 凭证,非用户数据。
     CREATE TABLE IF NOT EXISTS airplay_stream_tokens (
       token TEXT PRIMARY KEY,
       song_id TEXT NOT NULL,

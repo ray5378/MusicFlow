@@ -17,7 +17,7 @@ import { execFile } from "node:child_process";
 import { sqlite } from "../db/index.js";
 import { createLogger } from "../utils/logger.js";
 import { getSetting, setSetting } from "./settings.js";
-// B1 边界：通知核心不直接 import services/airplay/*，数据源由 index.ts 注入。
+// B1 边界：通知核心不直接引用协议实现（native 的 services/airplay/* 已随 v5.1.0 删除），数据源由 index.ts 注入。
 import { DEVICE_LAST_IP_SETTING_PREFIX, notifyDeviceList } from "./notifySources.js";
 
 const log = createLogger("NOTIFY");

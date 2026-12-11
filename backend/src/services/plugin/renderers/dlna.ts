@@ -1,12 +1,9 @@
 // ==================== DLNA renderer plugin ====================
 //
-// Wraps the existing DLNA adapter (services/dlna/*) as a `renderer` plugin so
-// the core can treat device-casting as a capability rather than a hardcoded
-// subsystem. The heavy lifting (SSDP discovery, UPnP AV control, queue
-// persistence) stays in the dlna package; this plugin is a thin, capability-
-// shaped adapter. A Chromecast / AirPlay / Kodi renderer could be added later
-// as a separate plugin implementing the same RendererPlugin interface — no core
-// change required.
+// MA-Only（v5.1.0 起）：本仓不再内置 UPnP AV / SOAP 传输（原 services/dlna/* 已整树
+// 删除）。DLNA 设备的发现与推流由 Music Assistant 执行，本插件只是「能力形状」的
+// 适配层：设备列表取自 services/ma/dlnaDeviceView.ts，播放走 services/ma/player.ts。
+// 其它协议渲染器仍按同一 RendererPlugin 契约实现，无需改核心。
 //
 // NOTE: the legacy single-track endpoints `/v1/dlna/cast` + `/v1/dlna/enqueue`
 // were removed on 2026-12-09 (MA-only). The unified `castToRenderer()`
