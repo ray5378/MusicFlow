@@ -8,8 +8,11 @@ import { test, expect, type Page } from "@playwright/test";
 //       GET /rest/api/v1/player-page/modules  → 模块清单(带 rowsUrl)
 //       GET <rowsUrl>                          → 模块行(每个设备一行)
 //     因此这里 mock 聚合接口下发行,不再 mock 旧的 GET /v1/dlna/devices 列表。
-//     行上的「禁用/恢复」按钮仍调用真实动作接口
-//     PUT /rest/api/v1/dlna/devices/:id/disabled,这条 mock 保留。
+//     行上的「禁用/恢复」「删除」按钮调用统一台账端点
+//     PUT /rest/api/v1/peers/:peerId/disabled 与 DELETE /rest/api/v1/peers/:peerId
+//     (v5.1.0 A4 起 native 的 /v1/dlna/devices/* 已退役,这里 mock 必须跟真实一致,
+//      否则断言全绿但链路早已断 —— 与 v5.1.5 删掉的 sendspin e2e 同类假绿)。
+//     「重命名」是前端本地动作(clientAction: rename-peer → playerPrefs),不发请求。
 
 const ADMIN = { username: "admin", password: "admin" };
 
@@ -57,12 +60,8 @@ function dlnaRows() {
         key: "rename",
         labelKey: "groups.rename",
         icon: "Pencil",
-        dialog: {
-          titleKey: "groups.renameDevice",
-          fields: [{ key: "alias", labelKey: "groups.rename", type: "text", defaultValue: d.alias || "", maxlength: 50 }],
-        },
-        request: { method: "PUT", url: `/v1/dlna/devices/${encodeURIComponent(d.id)}`, body: { alias: "{{alias}}" } },
-        successKey: "groups.renamed",
+        clientAction: "rename-peer",
+        componentProps: { peerId },
       },
       {
         key: "disabled",
@@ -72,7 +71,7 @@ function dlnaRows() {
         confirmKey: d.disabled ? "groups.enableConfirm" : "groups.disableConfirm",
         request: {
           method: "PUT",
-          url: `/v1/dlna/devices/${encodeURIComponent(d.id)}/disabled`,
+          url: `/v1/peers/${peerId}/disabled`,
           body: { disabled: !d.disabled },
         },
         successKey: d.disabled ? "groups.enabledNamed" : "groups.disabledNamed",
@@ -85,7 +84,7 @@ function dlnaRows() {
         icon: "Trash2",
         variant: "danger",
         confirmKey: "groups.deleteDeviceConfirm",
-        request: { method: "DELETE", url: `/v1/dlna/devices/${encodeURIComponent(d.id)}` },
+        request: { method: "DELETE", url: `/v1/peers/${peerId}` },
         successKey: "groups.deviceDeleted",
       });
     }
@@ -201,16 +200,26 @@ test("播放器页设备禁用交互链路:手机端(390px)不溢出且不遮挡
   await page.route("**/rest/api/v1/player-page/modules/dlna/rows", (route) =>
     route.fulfill({ json: { rows: dlnaRows() } })
   );
-  // PUT /disabled 翻转对应设备并回包;随后壳会重新拉 rows。
-  await page.route("**/rest/api/v1/dlna/devices/*/disabled", async (route) => {
+  // PUT /v1/peers/:peerId/disabled 翻转对应设备并回包;随后壳会重新拉 rows。
+  // peerId 形如 `dlna:dlna-dev-online`,URL 里带冒号但不含斜杠。
+  await page.route("**/rest/api/v1/peers/*/disabled", async (route) => {
     const url = route.request().url();
-    const id = decodeURIComponent(url.match(/dlna\/devices\/([^/]+)\/disabled/)?.[1] || "");
+    const peerId = decodeURIComponent(url.match(/peers\/([^/]+)\/disabled/)?.[1] || "");
+    const id = peerId.replace(/^dlna:/, "");
     const body = route.request().postDataJSON() || {};
     state = {
       devices: state.devices.map((d) =>
         d.id === id ? { ...d, disabled: !!body.disabled } : d
       ),
     };
+    await route.fulfill({ json: { success: true } });
+  });
+  // DELETE /v1/peers/:peerId —— 离线设备行上的「删除」按钮(当前用例不点,占位以防漏 mock)。
+  await page.route("**/rest/api/v1/peers/*", async (route) => {
+    if (route.request().method() !== "DELETE") return route.fallback();
+    const url = route.request().url();
+    const id = decodeURIComponent(url.match(/peers\/([^/]+)$/)?.[1] || "").replace(/^dlna:/, "");
+    state = { devices: state.devices.filter((d) => d.id !== id) };
     await route.fulfill({ json: { success: true } });
   });
 

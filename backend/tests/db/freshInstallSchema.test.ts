@@ -30,7 +30,7 @@ const PROD_COLS: Record<string, string[]> = {
     "updated_at",
   ],
   sendspin_device_state: [
-    "client_id", "volume", "muted", "updated_at", "disabled",
+    "client_id", "volume", "muted", "updated_at",
   ],
   tag_repair_done: [
     "fs_path", "size", "mtime_ms", "src", "at", "platform", "outcome",

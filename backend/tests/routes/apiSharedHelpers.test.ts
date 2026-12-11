@@ -14,7 +14,7 @@ import {
   readPeerPositionSeconds,
   seekPeerToSeconds,
   dispatchPeerCommand,
-  broadcastSendspinVolume,
+  broadcastPeerVolume,
   setSendspinMemberMuted,
   detachFromActiveGroups,
   alignGroupMembers,
@@ -154,9 +154,10 @@ describe("shared: 队列/进度工具", () => {
     await expect(alignGroupMembers("no-such-group", ["sendspin:c1"], ["sendspin:c2"])).resolves.toBeUndefined();
   });
 
-  it("broadcastSendspinVolume:非 sendspin peerId → 静默 no-op", () => {
-    expect(() => broadcastSendspinVolume("dlna:d1", { volume: 12 })).not.toThrow();
-    expect(() => broadcastSendspinVolume("nonsense", { volume: 12 })).not.toThrow();
+  it("broadcastPeerVolume:不可解析 peerId → 静默 no-op", () => {
+    // v5.1.6：广播改为四协议共用，旧名 sendspin 专用断言已失效；
+    // dlna/airplay/group 现在都走同一出口，只有解析失败才静默跳过。
+    expect(() => broadcastPeerVolume("nonsense", { volume: 12 })).not.toThrow();
   });
 
 });

@@ -3,8 +3,6 @@
 //      30s 同步镜像、players/cmd/volume_mute 静音写（MA controllers/players/volume.py:198）；
 //   2) sendspin/peerVolume.getSendspinDeviceVolumeLive：MA 命中 → online:true，
 //      读不到回落旧口径（native 契约不变）；
-//   3) airplay/protocolPlayer.getBridgePeerStatus：MA 模式读真实状态 + 队列补 media
-//      （含 duration 换代守卫），unavailable/异常回落原路径返回 null。
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const st = vi.hoisted(() => ({
@@ -35,10 +33,6 @@ vi.mock("../../src/services/player/index.js", () => ({
 }));
 vi.mock("../../src/services/player/playbackSpeed.js", () => ({ getPlaybackSpeed: () => 1 }));
 vi.mock("../../src/services/player/playContext.js", () => ({ normalizePlayContext: vi.fn() }));
-// airplay/protocolPlayer 的静态依赖（MA 分支用不到，给空实现防真实模块副作用）。
-// getBridgePeerStatus 原路径的动态依赖：groupIdOfBridgeMember → null（无桥归属）。
-vi.mock("../../src/services/group/protocolPlayer.js", () => ({ groupIdOfBridgeMember: () => null }));
-
 vi.mock("../../src/services/deviceRegistry/deviceState.js", () => ({
   getDeviceVolumeState: (id: string) => st.deviceVolume!(id),
   saveDeviceVolumeState: () => undefined,
@@ -49,7 +43,6 @@ vi.mock("../../src/services/deviceRegistry/deviceState.js", () => ({
 
 import { readMaPlayerVolume, peekMaPlayerVolume, setMaPlayerMute } from "../../src/services/ma/playerVolume.js";
 import { getSendspinDeviceVolumeLive } from "../../src/services/deviceRegistry/sendspinVolume.js";
-import { getBridgePeerStatus } from "../../src/services/ma/airplayDeviceView.js";
 
 beforeEach(() => {
   st.isMa = true;
@@ -142,38 +135,5 @@ describe("getSendspinDeviceVolumeLive", () => {
     st.clientCommand = async () => { called++; return { available: true, volume_level: 1 }; };
     expect(await getSendspinDeviceVolumeLive("dev1")).toEqual({ volume: 33, muted: true, online: false });
     expect(called).toBe(0);
-  });
-});
-
-describe("getBridgePeerStatus MA 分支", () => {
-  it("MA 模式返回真实状态，media 按队列 currentIndex 补 songId", async () => {
-    const out = await getBridgePeerStatus("dev1");
-    expect(out).not.toBeNull();
-    expect(out!.state).toBe("PLAYING");
-    expect(out!.position).toBeCloseTo(42.5, 1);
-    expect(out!.duration).toBe(180);
-    expect(out!.media).toEqual({ songId: "s1", title: "T", artist: "A", album: "AL", coverArt: "C" });
-  });
-
-  it("BUFFERING 归一到 PLAYING（与原路径 pollState 同口径）", async () => {
-    st.readStatus = async () => ({ playerId: "airplay:dev1", playbackState: "BUFFERING", position: 1, duration: 10, updatedAt: 1 });
-    expect((await getBridgePeerStatus("dev1"))!.state).toBe("PLAYING");
-  });
-
-  it("队列 current 与 MA duration 相差 >1s（换代窗口）→ media 留空", async () => {
-    st.queueSnap = { currentIndex: 0, items: [{ songId: "s1", duration: 999 }] };
-    const out = await getBridgePeerStatus("dev1");
-    expect(out!.media).toBeUndefined();
-    expect(out!.state).toBe("PLAYING");
-  });
-
-  it("provider 报 unavailable → 回落原路径（无桥归属 → null）", async () => {
-    st.readStatus = async () => ({ unavailable: true, playbackState: "IDLE", position: 0, duration: 0, updatedAt: 1 });
-    expect(await getBridgePeerStatus("dev1")).toBeNull();
-  });
-
-  it("resolvePlayerId 抛错 → 回落原路径，不抛给调用方", async () => {
-    st.resolve = async () => { throw new Error("MA 中找不到设备"); };
-    expect(await getBridgePeerStatus("dev1")).toBeNull();
   });
 });

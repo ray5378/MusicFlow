@@ -79,7 +79,7 @@ vi.mock("../../src/services/ma/airplayDeviceView.js", async (io) => ({
 
 
 import {
-  broadcastSendspinVolume,
+  broadcastPeerVolume,
   dispatchPeerCommand,
   finiteNumOrUndefined,
   localShuffleInfo,
@@ -256,35 +256,41 @@ describe("dispatchPeerCommand", () => {
   });
 });
 
-// ==================== broadcastSendspinVolume ====================
+// ==================== broadcastPeerVolume（v5.1.6 三/四协议共用） ====================
 
-describe("broadcastSendspinVolume", () => {
-  it("非 sendspin / 不可解析 → 静默跳过(不广播)", () => {
-    broadcastSendspinVolume("dlna:dev1", { volume: 10 });
-    broadcastSendspinVolume("bare", { volume: 10 });
-    expect(vi.spyOn(pm, "notifyPeerVolume")).toBeTruthy();
+describe("broadcastPeerVolume", () => {
+  it("不可解析 / local → 静默跳过；dlna 等其它协议也广播", () => {
+    const spy = vi.spyOn(pm, "notifyPeerVolume").mockImplementation(() => undefined);
+    broadcastPeerVolume("bare", { volume: 10 });
+    broadcastPeerVolume("local:u1", { volume: 10 });
+    expect(spy).not.toHaveBeenCalled();
+    // v5.1.5 之前只广播 sendspin；现在四协议共用同一出口。
+    broadcastPeerVolume("dlna:dev1", { volume: 10, muted: false });
+    expect(spy).toHaveBeenLastCalledWith("dlna:dev1", 10, false);
+    broadcastPeerVolume("group:g1", { volume: 33, muted: false });
+    expect(spy).toHaveBeenLastCalledWith("group:g1", 33, false);
   });
 
   it("音量夹到 [0,100] 并取整;缺省沿用当前值", () => {
     const spy = vi.spyOn(pm, "notifyPeerVolume").mockImplementation(() => undefined);
     leaf.getSendspinDeviceVolume.mockReturnValue({ volume: 42, muted: true });
 
-    broadcastSendspinVolume("sendspin:sc1", { volume: 130.6 });
+    broadcastPeerVolume("sendspin:sc1", { volume: 130.6 });
     expect(spy).toHaveBeenLastCalledWith("sendspin:sc1", 100, true);
 
-    broadcastSendspinVolume("sendspin:sc1", { volume: -8 });
+    broadcastPeerVolume("sendspin:sc1", { volume: -8 });
     expect(spy).toHaveBeenLastCalledWith("sendspin:sc1", 0, true);
 
-    broadcastSendspinVolume("sendspin:sc1", {});
+    broadcastPeerVolume("sendspin:sc1", {});
     expect(spy).toHaveBeenLastCalledWith("sendspin:sc1", 42, true);
 
-    broadcastSendspinVolume("sendspin:sc1", { muted: false });
+    broadcastPeerVolume("sendspin:sc1", { muted: false });
     expect(spy).toHaveBeenLastCalledWith("sendspin:sc1", 42, false);
   });
 
   it("广播失败不影响写入(静默吞掉)", () => {
     vi.spyOn(pm, "notifyPeerVolume").mockImplementation(() => { throw new Error("WS 已关"); });
-    expect(() => broadcastSendspinVolume("sendspin:sc1", { volume: 10 })).not.toThrow();
+    expect(() => broadcastPeerVolume("sendspin:sc1", { volume: 10 })).not.toThrow();
   });
 });
 

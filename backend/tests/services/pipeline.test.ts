@@ -33,9 +33,10 @@ describe("decodeArgs ①解码(跟随源)", () => {
     expect(decodeArgs({ input: "/m/a.flac", timeOffsetSec: -3 })).not.toContain("-ss");
   });
 
-  it("outputFormat 切 s16le(AirPlay RAOP),forceRate/Channels 以输出选项追加", () => {
-    const a = decodeArgs({ input: "/m/a.flac", outputFormat: "s16le", forceRate: 44100, forceChannels: 2 });
-    expect(a.slice(-7)).toEqual(["-ar", "44100", "-ac", "2", "-f", "s16le", "pipe:1"]);
+  // v5.1.6：outputFormat:"s16le"(RAOP 直出)随 native 退役删除，输出封装恒 f32le。
+  it("forceRate/Channels 以输出选项追加；封装恒 f32le", () => {
+    const a = decodeArgs({ input: "/m/a.flac", forceRate: 44100, forceChannels: 2 });
+    expect(a.slice(-7)).toEqual(["-ar", "44100", "-ac", "2", "-f", "f32le", "pipe:1"]);
     expect(decodeArgs({ input: "/m/a.flac" }).slice(-3)).toEqual(["-f", "f32le", "pipe:1"]);
   });
 
@@ -63,19 +64,14 @@ describe("decodeArgs ①解码(跟随源)", () => {
     expect(http.indexOf("-probesize")).toBeLessThan(http.indexOf("-reconnect"));
   });
 
-  // 2026-10-20 240 实测:AirPlay 解码器吃的是「本机回环的完整出流管道」
-  // (`/rest/airplay/stream/:token`,无 Content-Length 的 chunked)。断开时 ffmpeg 拿不到
-  // 可续接的位置,`-reconnect_streamed 1` 的重连请求恒为 `Range: bytes=0-` ⇒ 从 0 重读
-  // (20 秒内 19730 次),听感「播到一半又从头开始」;重连风暴期间 SIGTERM 也杀不掉。
-  // ⇒ AirPlay 必须显式关掉重连;其它 http 链路缺省行为不变。
-  it("reconnect:false → http 输入也不带重连参数(AirPlay 回环管道专用);缺省仍带", () => {
-    const ap = decodeArgs({ input: "http://127.0.0.1:46400/rest/airplay/stream/tok", reconnect: false });
-    expect(ap.indexOf("-reconnect")).toBe(-1);
-    expect(ap.indexOf("-reconnect_streamed")).toBe(-1);
+  // v5.1.6：`reconnect:false` 是 native AirPlay 回环出流（`/rest/airplay/stream/:token`）
+  // 专用的关断开关；该路由随 native 退役下线、全仓零生产者，字段随之删除。
+  // 如今 http 输入统一带重连参数（MA 拉 `/rest/membuf/<token>` 走的就是这条）。
+  it("http 输入一律带重连参数（无 reconnect:false 分支）", () => {
+    const ap = decodeArgs({ input: "http://127.0.0.1:46400/rest/membuf/tok" });
+    expect(ap.indexOf("-reconnect")).toBeGreaterThan(-1);
+    expect(ap.indexOf("-reconnect_streamed")).toBeGreaterThan(-1);
     expect(ap.indexOf("-i")).toBeGreaterThan(-1);
-    // 对照组:同一个 http 输入不传 reconnect ⇒ 仍带(其它链路零变化)
-    const other = decodeArgs({ input: "http://127.0.0.1:46400/rest/airplay/stream/tok" });
-    expect(other.indexOf("-reconnect")).toBeGreaterThan(-1);
   });
 
   it("headers/inputFormat 透传;af 在 -i 之后;forceRate/Channels 以输出选项追加", () => {

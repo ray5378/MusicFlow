@@ -868,7 +868,7 @@ describe("POST /v1/peers/:peerId/volume", () => {
     expect((await post("/v1/peers/sendspin:sc1/volume", { volume: 42 })).status).toBe(500);
     resetPeersFakes();
     await post("/v1/peers/sendspin:sc1/volume", { volume: 42 });
-    expect(fns.broadcastSendspinVolume).toHaveBeenCalledWith("sendspin:sc1", { volume: 42 });
+    expect(fns.broadcastPeerVolume).toHaveBeenCalledWith("sendspin:sc1", { volume: 42 });
   });
 
   it("local 定向下发;peerId 非法 → 400", async () => {
@@ -1052,11 +1052,11 @@ describe("POST /v1/peers/:peerId/reset", () => {
     await post("/v1/peers/dlna:dev1/reset");
     expect(queueController.stopPlayback).toHaveBeenCalledWith("dev1");
     expect(queueController.transport).toHaveBeenCalledWith("dev1", "stop");
-    expect(queueController.clear).toHaveBeenCalledWith("dev1", { skipDeviceStop: false });
+    expect(queueController.clear).toHaveBeenCalledWith("dev1");
     resetPeersFakes();
     await post("/v1/peers/sendspin:sc1/reset");
     expect(queueController.transport).toHaveBeenCalledWith("sc1", "stop");
-    expect(queueController.clear).toHaveBeenCalledWith("sc1", { skipDeviceStop: false });
+    expect(queueController.clear).toHaveBeenCalledWith("sc1");
   });
 
   it("local 端:清队列元数据 + 丢弃状态上报(否则 /status 仍叠加旧 state)", async () => {
@@ -1073,7 +1073,7 @@ describe("POST /v1/peers/:peerId/reset", () => {
     const b = await json(await post("/v1/peers/dlna:dev1/reset"));
     expect(b.success).toBe(true);
     expect(String(b.transportError || "")).toContain("停止失败");
-    expect(queueController.clear).toHaveBeenCalledWith("dev1", { skipDeviceStop: false });
+    expect(queueController.clear).toHaveBeenCalledWith("dev1");
   });
 
   it("peerId 非法 → 400", async () => {

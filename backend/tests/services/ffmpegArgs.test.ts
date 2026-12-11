@@ -41,11 +41,11 @@ describe("decodeArgs（解码段参数）", () => {
     expect(decodeArgs({ input: "/a", timeOffsetSec: NaN })).not.toContain("-ss");
   });
 
-  it("http(s) 输入补重连参数，但 reconnect:false / 显式 inputFormat / 本地路径不补", () => {
+  // v5.1.6：reconnect:false 是 native AirPlay 回环时代的可选项，全仓零生产者
+  // （`/rest/airplay/stream` 随 native 退役），随字段一并删除；http 链路恒带重连。
+  it("http(s) 输入补重连参数，但显式 inputFormat / 本地路径不补", () => {
     const http = decodeArgs({ input: "https://x/a.mp3" });
     for (const x of HTTP_RECONNECT_ARGS) expect(http).toContain(x);
-    const noReconnect = decodeArgs({ input: "https://x/a.mp3", reconnect: false });
-    expect(noReconnect).not.toContain("-reconnect");
     const withFmt = decodeArgs({ input: "https://x/a", inputFormat: "mp3" });
     expect(withFmt).not.toContain("-reconnect");
     expect(decodeArgs({ input: "/local/a.mp3" })).not.toContain("-reconnect");
@@ -59,13 +59,15 @@ describe("decodeArgs（解码段参数）", () => {
     expect(h).toBeLessThan(a.indexOf("-i"));
   });
 
-  it("forceRate / forceChannels / outputFormat 作为输出选项追加", () => {
-    const a = decodeArgs({ input: "/a", forceRate: 44100.4, forceChannels: 2, outputFormat: "s16le" });
+  // v5.1.6：outputFormat:"s16le" 是 RAOP 直出时代的可选项（零生产者），随字段删除；
+  // 输出封装恒为 f32le 交给下游编码层。forceRate/Channels 仍是解码段的有效选项。
+  it("forceRate / forceChannels 作为输出选项追加；封装恒 f32le", () => {
+    const a = decodeArgs({ input: "/a", forceRate: 44100.4, forceChannels: 2 });
     expect(a).toContain("-ar");
     expect(a[a.indexOf("-ar") + 1]).toBe("44100");
     expect(a).toContain("-ac");
     expect(a[a.indexOf("-ac") + 1]).toBe("2");
-    expect(a.slice(-3)).toEqual(["-f", "s16le", "pipe:1"]);
+    expect(a.slice(-3)).toEqual(["-f", "f32le", "pipe:1"]);
     // 非法值忽略
     const b = decodeArgs({ input: "/a", forceRate: -1, forceChannels: 0 });
     expect(b).not.toContain("-ar");

@@ -117,7 +117,8 @@ const DEFAULTS = {
   // 假体，用例照旧用 fns.getSendspinDeviceVolume.mockReturnValue 控值。
   getSendspinDeviceVolumeLive: async (...args: Any[]) => (fns.getSendspinDeviceVolume as Any)(...args),
   setSendspinMemberMuted: async () => undefined,
-  broadcastSendspinVolume: () => undefined,
+  // v5.1.6：四协议共用出口（原 sendspin 专用名已随别名一并删除）。
+  broadcastPeerVolume: () => undefined,
 
   // ---- 播报 ----
   announceOnPeer: async () => ({ ok: true }) as Any,
