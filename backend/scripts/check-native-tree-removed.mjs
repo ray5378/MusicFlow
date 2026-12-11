@@ -23,7 +23,11 @@ const REMOVED_DIRS = ["services/airplay", "services/dlna", "services/sendspin"];
 /** 为 native 渲染器服务的进程隔离宿主，随 native 退役一并删除（v5.1.2）。 */
 const REMOVED_HOST_DIRS = ["services/playerHost", "services/rendererHost"];
 
-const ALL_REMOVED = [...REMOVED_DIRS, ...REMOVED_HOST_DIRS];
+/** native 时代从已删协议树平移出来的纯工具模块，随调用方一并消失（v5.1.4）。
+ *  曾以「MA-only 仍需要」为由保留，实测三个导出全仓零调用，故整树删除。 */
+const REMOVED_LEGACY_DIRS = ["services/protocol"];
+
+const ALL_REMOVED = [...REMOVED_DIRS, ...REMOVED_HOST_DIRS, ...REMOVED_LEGACY_DIRS];
 
 /** 每棵子树一条说明符正则：`…/airplay/…` / `…/sendspin/…`（静态 / 动态 / 副作用 import）。 */
 const SPECS = ALL_REMOVED.map((rel) => {

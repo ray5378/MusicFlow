@@ -63,7 +63,7 @@ export const DEFAULT_TARGET_RATE = 48000;
 export const MIN_PROBED_RATE = 8000;
 export const MAX_PROBED_RATE = 192000;
 
-/** 库里 0 = 「未设置」（与 `sendspin_device_state.esphome_port` 同一约定）。 */
+/** 库里 0 = 「未设置」。 */
 const UNSET = 0;
 
 export interface PlayerRateConfig {

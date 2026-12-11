@@ -30,8 +30,7 @@ const PROD_COLS: Record<string, string[]> = {
     "updated_at", "hap_credentials",
   ],
   sendspin_device_state: [
-    "client_id", "volume", "muted", "updated_at", "disabled", "esphome_psk",
-    "esphome_port", "last_host", "hostname",
+    "client_id", "volume", "muted", "updated_at", "disabled", "last_host", "hostname",
   ],
   tag_repair_done: [
     "fs_path", "size", "mtime_ms", "src", "at", "platform", "outcome",

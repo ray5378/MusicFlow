@@ -149,84 +149,6 @@ export function getDeviceDisabled(clientId: string): boolean {
   }
 }
 
-export interface DeviceEsphomeCreds {
-  /** 设备固件 `api: encryption: key`(base64)。空串 = 不连 6053。 */
-  psk: string;
-  /** 6053 端口;0 或非法值 = 用缺省 6053。 */
-  port: number;
-}
-
-/** 读某设备的 ESPHome 6053 凭据:无行/读失败返回空凭据(即不连)。
- *
- *  ⚠️ 为什么按 clientId 而不是按 host 存:ESPHome 每台设备的密钥是各自生成的,
- *  而设备 IP 会被 DHCP 换掉 —— 按 host 存的话换一次地址就失联一次,用户得重填。
- *  clientId 是设备自报的稳定标识,host 每次连上由服务端自动代入。 */
-export function getDeviceEsphome(clientId: string): DeviceEsphomeCreds {
-  try {
-    if (!clientId) return { psk: "", port: 0 };
-    const row = sqlite
-      .prepare("SELECT esphome_psk, esphome_port FROM sendspin_device_state WHERE client_id = ?")
-      .get(clientId) as any;
-    if (!row) return { psk: "", port: 0 };
-    const psk = typeof row.esphome_psk === "string" ? row.esphome_psk.trim() : "";
-    const n = Number(row.esphome_port);
-    return { psk, port: Number.isInteger(n) && n >= 1 && n <= 65535 ? n : 0 };
-  } catch (e: any) {
-    log.warn(`[device-state] 读 ESPHome 凭据 ${clientId} 失败: ${e?.message || e}`);
-    return { psk: "", port: 0 };
-  }
-}
-
-/** 写某设备的 ESPHome 6053 凭据(按字段合并,不动 volume/muted/disabled)。
- *  psk 传空串 = 撤销(不再连这台)。与其余 save* 同款 UPSERT。 */
-export function saveDeviceEsphome(clientId: string, psk: string, port = 0): void {
-  try {
-    if (!clientId) return;
-    const cur = getDeviceVolumeState(clientId);
-    const curDisabled = getDeviceDisabled(clientId);
-    const n = Number(port);
-    sqlite
-      .prepare(
-        `INSERT INTO sendspin_device_state (client_id, volume, muted, disabled, esphome_psk, esphome_port, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(client_id) DO UPDATE SET
-         esphome_psk = excluded.esphome_psk, esphome_port = excluded.esphome_port,
-         updated_at = excluded.updated_at`,
-      )
-      .run(
-        clientId,
-        cur?.volume ?? DEFAULT_SENDSPIN_VOLUME,
-        (cur?.muted ?? false) ? 1 : 0,
-        curDisabled ? 1 : 0,
-        String(psk ?? "").trim(),
-        Number.isInteger(n) && n >= 1 && n <= 65535 ? n : 0,
-        new Date().toISOString(),
-      );
-  } catch (e: any) {
-    log.warn(`[device-state] 写 ESPHome 凭据 ${clientId} 失败: ${e?.message || e}`);
-  }
-}
-
-/** 列出所有已填 ESPHome 密钥的设备(供启动时批量 attach)。 */
-export function listEsphomeCreds(): { clientId: string; psk: string; port: number }[] {
-  try {
-    const rows = sqlite
-      .prepare(
-        "SELECT client_id, esphome_psk, esphome_port FROM sendspin_device_state WHERE esphome_psk <> ''",
-      )
-      .all() as any[];
-    return rows
-      .map((r) => ({
-        clientId: String(r.client_id ?? ""),
-        psk: String(r.esphome_psk ?? "").trim(),
-        port: Number(r.esphome_port) || 0,
-      }))
-      .filter((r) => r.clientId && r.psk);
-  } catch (e: any) {
-    log.warn(`[device-state] 列 ESPHome 凭据失败: ${e?.message || e}`);
-    return [];
-  }
-}
-
 /** [2026-12-05 设备身份自愈] 按 ESPHome 节点名(hostname)列出历史 clientId。
  *  重启/重装固件后 Sendspin clientId 会变(固件 2026.10 起随机串),hostname 稳定。
  *  **不能用 psk 认身份**:多台设备可共用同一把密钥,按 psk 会把两台设备误并成一台。 */
@@ -336,12 +258,12 @@ export function getDeviceHostname(clientId: string): string {
   }
 }
 
-// ==================== 设备身份 = hostname(PSK 绑 hostname,不绑 clientId) ====================
+// ==================== 设备身份 = hostname(不绑 clientId) ====================
 //
-// 为什么:clientId 会因固件重装断裂(ESPHome 2026.10.0 起改随机串),而 6053 密钥
-// (psk)是**设备级**凭据 —— 理应跟着设备(hostname)走,不能跟着一次性的 clientId 走。
-// 2026-10-24 真机教训:主卧/客厅两台设备用的是**同一把 psk**,所以任何「按 psk 反查
-// 设备」的匹配都会串台 ⇒ 这里只做单向:hostname → psk,永不 psk → 设备。
+// 为什么:clientId 会因固件重装断裂(ESPHome 2026.10.0 起改随机串),而 hostname 是
+// 跨固件稳定的节点名 —— 设备身份理应跟着 hostname 走,不能跟着一次性的 clientId 走。
+// 2026-10-24 真机教训:主卧/客厅两台设备曾经同 psk,任何「按凭据反查设备」的匹配
+// 都会串台 ⇒ 这里只做单向:hostname → clientId,永不反查。
 
 /** IP → hostname 短时映射(mDNS 发现时记,设备 WS 上线时用)。
  *  只在内存:发现与上线前后脚发生,重启丢一次不影响 —— 下一轮 mDNS 广播会补。
@@ -379,29 +301,6 @@ export function getHostnameByIp(ip: string): string {
     return "";
   }
   return e.hostname;
-}
-
-/** 按 **hostname** 取 6053 凭据(设备身份以 hostname 为键)。
- *  用途:固件重装后 clientId 变了、新行还没有 psk ⇒ 按 hostname 继承旧凭据,
- *  用户不必重填,6053 桥也不会因「查不到 psk」断开。
- *  ⚠️ hostname 为空一律返回空 —— 绝不按 psk 反查设备(同 psk 多台会串台)。 */
-export function getDeviceEsphomeByHostname(hostname: string): { psk: string; port: number } {
-  try {
-    const norm = normalizeHostname(hostname);
-    if (!norm) return { psk: "", port: 0 };
-    const row = sqlite
-      .prepare(
-        "SELECT esphome_psk, esphome_port FROM sendspin_device_state WHERE hostname = ? AND esphome_psk <> '' ORDER BY updated_at DESC LIMIT 1",
-      )
-      .get(norm) as any;
-    if (!row) return { psk: "", port: 0 };
-    const psk = typeof row.esphome_psk === "string" ? row.esphome_psk.trim() : "";
-    const n = Number(row.esphome_port);
-    return { psk, port: Number.isInteger(n) && n >= 1 && n <= 65535 ? n : 0 };
-  } catch (e: any) {
-    log.warn(`[device-state] 按 hostname 读凭据 ${hostname} 失败: ${e?.message || e}`);
-    return { psk: "", port: 0 };
-  }
 }
 
 /** 该 host 是否属于**被用户禁用**的设备 —— 自动发现/拨号的守卫。
