@@ -1776,44 +1776,51 @@ export class QueueController extends EventEmitter {
     //
     // 放宽判据只在「被跨过的区间全是本机已判死曲目」时成立 ⇒ 用户手动跳到后面的
     // 好歌（区间里存在可播曲）仍然走原逻辑，用户意图不会被这条吞掉。
-    if (idx !== expect && !this.isNativeSkipAdvance(q, expect, idx)) return false;
-    this.applyNativeAlign(
-      id,
-      q,
-      idx,
-      songId,
-      idx === expect ? "" : `（跨过 ${idx - expect} 首已判死曲）`,
-    );
+    let why = "";
+    if (idx !== expect) {
+      const span = this.nativeSkipSpan(q, expect, idx);
+      if (!span) return false;
+      // 只报「播放序列里实跳了几首」。洗牌模式下 `idx - expect` 是队列下标差，与播放
+      // 顺序无关：240 实测曾打成「跨过 1183 首 / 1596 首」，实际只跳了 2 / 3 首
+      // （判据本身按 shuffleOrder 取区间是对的，错的只是这个数），排查时极易被带偏成
+      // 「跨了半个队列」的假 bug。两个数一起给，反查时能立刻看出是哪种错位。
+      why = `（跳过 ${span.length} 首已判死曲，队列下标 ${expect}→${idx}）`;
+    }
+    this.applyNativeAlign(id, q, idx, songId, why);
     return true;
   }
 
-  /** [A 2026-12-12] MA 自切跨过若干曲目时，是否仍算「正常前进」。
+  /** [A 2026-12-12] MA 自切跨过若干曲目时，返回**被跨过的曲目下标**；不该认则 null。
    *
    *  三重判据，全部成立才认：
    *   1. 必须往前（idx > expect）—— 往回/乱跳交回原逻辑；
-   *   2. (expect, idx) 区间内每一首都必须**在本机被判死** —— 只要有一首可播，
+   *   2. 区间内每一首都必须**在本机被判死** —— 只要有一首可播，
    *      就说明这不是「跳过错过的死源」，而是用户跳转或两边数据错位；
    *   3. 洗牌模式按 `shuffleOrder` 的**序列位置**取区间（队列下标顺序 ≠ 播放顺序）。
+   *
+   *  之所以返回数组而不是布尔：调用方的日志要报「实跳几首」，而这个数**只能**由
+   *  区间长度给（洗牌下 `idx - expect` 与播放顺序无关，实测差 3 个数量级）。
    */
-  private isNativeSkipAdvance(q: QueueData, expect: number, idx: number): boolean {
-    if (expect < 0 || idx <= expect) return false;
+  private nativeSkipSpan(q: QueueData, expect: number, idx: number): number[] | null {
+    if (expect < 0 || idx <= expect) return null;
     const between: number[] = [];
     if (q.playMode === "shuffle") {
       const order = q.shuffleOrder || [];
       // 序列与队列不同步 ⇒ 播放顺序不可信，一律不认（与 peekNext 的重建判据同口径）。
-      if (q.shuffleLen !== q.items.length || order.length !== q.items.length) return false;
+      if (q.shuffleLen !== q.items.length || order.length !== q.items.length) return null;
       const from = order.indexOf(expect);
       const to = order.indexOf(idx);
-      if (from < 0 || to <= from) return false;
+      if (from < 0 || to <= from) return null;
       for (let k = from; k < to; k++) between.push(order[k] ?? -1);
     } else {
       for (let k = expect; k < idx; k++) between.push(k);
     }
-    if (between.length === 0) return false;
-    return between.every((i) => {
+    if (between.length === 0) return null;
+    const allDead = between.every((i) => {
       const sid = q.items[i]?.songId;
       return !!sid && this.isSongUnplayable(sid);
     });
+    return allDead ? between : null;
   }
 
   /** [B 2026-12-12] 该不该采纳「MA 已在播」的位置：返回要采纳的 idx，-1 = 不采纳。

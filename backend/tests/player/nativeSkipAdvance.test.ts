@@ -11,7 +11,7 @@
 //   MF 的 expect 是 3113 ⇒ `idx !== expect` ⇒ 判「非正常前进」⇒ 走原逻辑,
 //   MF 又独立跳了同样 6 首 ⇒ cast 3119 ⇒ MA 二次 `requested playback`(间隔 1.7s)
 //   ⇒ 用户听到开头播两遍, 设备 WS 还被 rebuild 打成 close_code=1006。
-import { describe, it, expect, afterEach, beforeEach } from "vitest";
+import { describe, it, expect, afterEach, beforeEach, vi } from "vitest";
 
 import { QueueController } from "../../src/services/player/QueueController.js";
 import {
@@ -140,6 +140,32 @@ describe("A: MA 自切跨过已判死曲目 ⇒ 只同步不重投", () => {
     expect(align(qc, q)).toBe(true);
     expect(q.currentIndex).toBe(4);
     expect((q as FakeQ).shufflePos).toBe(3);
+  });
+
+  it("洗牌下「实跳曲数」与「队列下标差」不是一回事 ⇒ 日志必须打前者", () => {
+    // 播放序列: 0 -> 3 -> 1 -> 2 -> 5 -> 6 -> 7 -> 4。队列下标 3→4 只差 1，但序列上
+    // 要跨过 6 首。240 实测出现过「跨过 1183 首」而实际只跳 2 首的日志，那条数当时
+    // 把人骗去查「跨了半个队列」的假 bug，这里把语义钉死。
+    for (const s of ["s-3", "s-1", "s-2", "s-5", "s-6", "s-7"]) markUnplayable(s);
+    const qc = makeQc();
+    const q = makeQueue(
+      ["s-0", "s-1", "s-2", "s-3", "s-4", "s-5", "s-6", "s-7"],
+      0,
+      "shuffle",
+      { shuffleOrder: [0, 3, 1, 2, 5, 6, 7, 4], shuffleLen: 8, shufflePos: 0 },
+    );
+    setMaSong(qc, "s-4");
+
+    const spy = vi.spyOn(console, "log").mockImplementation(() => {});
+    const ok = align(qc, q);
+    const lines = spy.mock.calls.map((c) => c.map((x) => String(x)).join(" "));
+    spy.mockRestore();
+
+    expect(ok).toBe(true);
+    expect(q.currentIndex).toBe(4);
+    const hit = lines.find((l) => l.includes("已判死曲")) ?? "";
+    expect(hit).toContain("跳过 6 首已判死曲");
+    expect(hit).toContain("队列下标 3→4");
   });
 
   it("恰好等于下一首(原路径)照旧认，且不受判死判据影响", () => {
