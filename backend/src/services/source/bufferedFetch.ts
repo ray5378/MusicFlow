@@ -386,9 +386,78 @@ interface MemStreamEntry {
   songId?: string;
   /** 由后台预取产生(services/source/prefetchCache.ts):未被消费前可被优先驱逐。 */
   prefetched?: boolean;
+  /** 绝对到期时刻(A5 切歌即时释放用):到点即删,**不等空闲阈值**。
+   *  之所以不是「立即删」:MA 自切瞬间上一首的 ffmpeg 可能还在读尾巴,硬删会让它
+   *  下一次 Range 拿 403 ⇒ 正在播的流当场断掉。宽限期见 MEM_STREAM_RELEASE_GRACE_MS。
+   *  若该曲重新进入在播(回退/重播),清扫会撤销本字段。 */
+  evictAt?: number;
 }
 
 const memStreams = new Map<string, MemStreamEntry>();
+
+// ==================== 三态生命周期(A1′ 2026-12-11) ====================
+// 判据从「有没有被读过」换成「还在不在下一步播放路径上」。旧判据的两个方向都错:
+//   · 被读过 ≠ 在用 —— MA 的 StreamFeeder 会在曲末前约 95s 预打开下一首,读一次后静置;
+//   · 没被读过 ≠ 没用 —— 刚预取落地、还没起播的条目。
+// 三态:
+//   PINNED  = 在播曲              → 不回收(仅受 MEM_STREAM_PIN_MAX_MS 绝对上限)
+//   STANDBY = 队列后续窗口(2 首)  → 空闲 MEM_STREAM_STANDBY_IDLE_MS 回收
+//   DEAD    = 其余                → 空闲 MEM_STREAM_IDLE_RECYCLE_MS 回收,且可被驱逐
+// 两个集合都由播放层反向注册 —— 本模块**不得** import services/player/*(分层纪律)。
+let nowPlayingSongIds: (() => Set<string>) | null = null;
+let standbySongIds: (() => Set<string>) | null = null;
+
+/** 装配「在播 songId」来源。services/player/index.ts 启动接线时调一次。 */
+export function setNowPlayingSongIds(fn: (() => Set<string>) | null): void {
+  nowPlayingSongIds = fn;
+}
+
+/** 装配「队列后续窗口 songId」来源(预打开候选)。同一条接线路径注入。 */
+export function setStandbySongIds(fn: (() => Set<string>) | null): void {
+  standbySongIds = fn;
+}
+
+/** 在播条目的**绝对**驻留上限:长时间暂停/单曲循环也不会无限占内存。 */
+export const MEM_STREAM_PIN_MAX_MS = 30 * 60 * 1000;
+/** STANDBY 条目的空闲回收阈值:覆盖 MA 预打开下一首的提前量(实测 95s)并留 2.5 倍余量。
+ *  刻意**不**用 TTL(10min) —— 那会把「已读免死」的条目长时间钉在预算里,
+ *  16 条塞满后 `registerMemStream` 腾不出位(反噬,见 2026-12-11 记录)。 */
+export const MEM_STREAM_STANDBY_IDLE_MS = 240_000;
+/** 切歌即时释放的宽限期(见 MemStreamEntry.evictAt)。 */
+export const MEM_STREAM_RELEASE_GRACE_MS = 15_000;
+
+/** 取集合(provider 抛错绝不打打断清扫 —— 回收是兜底,不是关键路径)。 */
+function callProvider(fn: (() => Set<string>) | null): Set<string> | null {
+  if (!fn) return null;
+  try {
+    return fn();
+  } catch {
+    return null;
+  }
+}
+
+function currentNowPlaying(): Set<string> | null {
+  return callProvider(nowPlayingSongIds);
+}
+
+function currentStandby(): Set<string> | null {
+  return callProvider(standbySongIds);
+}
+
+/** 条目此刻的生命态。pinned 超绝对上限时降级(先看是否仍在候选窗口)。 */
+function lifeOf(
+  e: MemStreamEntry,
+  pinned: Set<string> | null,
+  standby: Set<string> | null,
+  now: number,
+  idleAt: number,
+): "pinned" | "standby" | "dead" {
+  if (pinned && e.songId && pinned.has(e.songId) && now - idleAt <= MEM_STREAM_PIN_MAX_MS) {
+    return "pinned";
+  }
+  if (standby && e.songId && standby.has(e.songId)) return "standby";
+  return "dead";
+}
 
 /** 内存流被回收的通知（预取索引联动用，2026-12-01）。
  *  背景：`prefetchCache` 的 `bySong/alias` 只在 `prefetchToken` 被查到时才自愈；
@@ -429,14 +498,17 @@ function memTotalBytes(): number {
  * 登记一条内存流,返回不可猜 token。**腾不出空位时返回空串 `""`** —— 调用方必须按失败处理
  * (出流侧：回退直通;预取侧：静默放弃)。
  *
- * 驱逐顺序(2026-10-12 修订,背景:后台预取进注册表):
- *   ① 预取产生且**从未被消费**的条目(`prefetched && lastReadAt === undefined`)—— 最廉价;
- *   ② 其余从未被消费的条目,按插入序最旧;
- *   ③ **已消费**(`lastReadAt` 有值)的条目一律**不参与驱逐** —— 它正被 ffmpeg 读,
- *      踢掉会让它的下一次 Range 请求拿到 403 ⇒ **正在播的流当场断掉**。
- *      修订前 `memStreams.keys().next()` 是「插入序最旧」,而正在播的那条往往正是最旧的,
- *      预取一多就把它顶掉 —— 这是本修订要根治的事故形态。
- * 三步都腾不出位置 ⇒ 放弃本次登记(返回 ""),绝不踢在用条目。
+ * 驱逐顺序(2026-12-11 修订,原为 2026-10-12 的「已读免疫」版):
+ *   ① **DEAD**(既不在播也不在候选窗口) —— 无论读过没读过都可驱逐,同态取最久未读(LRU);
+ *   ② **STANDBY**(候选窗口内) —— 次之,同态取最久未读;
+ *   ③ **PINNED**(在播) —— **绝不驱逐**。
+ * 2026-10-12 的版本是「已消费(`lastReadAt` 有值)一律不参与驱逐」,用它修掉了
+ * 「预取把正在播的条目顶掉 → ffmpeg 下一次 Range 拿 403 → 正在播的流当场断掉」。
+ * 但那个判据是错的:**「读过一次」≠「正在用」** —— MA 的 StreamFeeder 会在曲末前
+ * 约 95s 预打开下一首,读一次后静置待播;这类条目会被「已读免疫」永久钉在预算里,
+ * 16 条塞满后 `full()` 恒真却无 victim ⇒ 本函数只能返回 "" ⇒ 预取静默放弃、
+ * 出流回退源侧(正是要消除的直出)。真实护栏是 PINNED,判据改成「态」后预算永远腾得出位。
+ * 未接线(`setNowPlayingSongIds` 未调)时无法判定在播 ⇒ 保守沿用旧规则:已读不驱逐。
  */
 export function registerMemStream(
   buf: Buffer,
@@ -452,19 +524,31 @@ export function registerMemStream(
     }
   }
   const full = () => memStreams.size >= c.maxEntries || memTotalBytes() + buf.length > c.maxTotalBytes;
+  const pinned = currentNowPlaying();
+  const standby = currentStandby();
+  const wired = nowPlayingSongIds !== null;
   while (memStreams.size > 0 && full()) {
     let victim: string | undefined;
-    // ① 预取且从未消费
+    let vRank = 3;
+    let vIdle = Infinity;
     for (const [k, v] of memStreams) {
-      if (v.lastReadAt === undefined && v.prefetched) { victim = k; break; }
-    }
-    // ② 其余从未消费(插入序最旧)
-    if (victim === undefined) {
-      for (const [k, v] of memStreams) {
-        if (v.lastReadAt === undefined) { victim = k; break; }
+      const idleAt = Math.max(v.at, v.lastReadAt ?? 0);
+      let rank: number;
+      if (!wired) {
+        if (v.lastReadAt !== undefined) continue; // 保守:无在播信息时,已读的可能正在用
+        rank = v.prefetched ? 0 : 1;
+      } else {
+        const life = lifeOf(v, pinned, standby, now, idleAt);
+        if (life === "pinned") continue; // 在播:绝不驱逐(403 断流护栏)
+        rank = life === "dead" ? 0 : 1;
+      }
+      if (rank < vRank || (rank === vRank && idleAt < vIdle)) {
+        victim = k;
+        vRank = rank;
+        vIdle = idleAt;
       }
     }
-    if (victim === undefined) break; // 只剩正在消费的在用条目 → 不再驱逐
+    if (victim === undefined) break; // 只剩 PINNED → 不再驱逐
     const victimEntry = memStreams.get(victim);
     memStreams.delete(victim);
     if (victimEntry) notifyEvicted(victim, victimEntry);
@@ -531,40 +615,35 @@ export function releaseMemStream(token: string): number {
 // ==================== 主动回收(周期清扫) ====================
 // 旧机制只有注册时惰性驱逐(条数/总量/TTL),低流量时段消费完的整曲会驻留到
 // TTL(10min)甚至更久 —— 而 membuf 条目按设计**不复用**(每次新 stream 请求都
-// 重新整曲缓冲),滞留即死重。这里补两层:
-//   1. 消费过的条目(lastReadAt 存在)空闲超过 MEM_STREAM_IDLE_RECYCLE_MS 即回收;
-//   2. 从未消费的条目仍按 TTL 回收(给 ffmpeg 留足起播窗口)。
-// sweepMemStreams 是纯函数(测试直调);模块级定时器每 60s 扫一轮,unref 不阻退出。
+// 重新整曲缓冲),滞留即死重。这里按三态(判据见文件上方)主动回收:
+//   · PINNED  → 不回收,仅受 MEM_STREAM_PIN_MAX_MS 绝对上限;
+//   · STANDBY → 空闲 MEM_STREAM_STANDBY_IDLE_MS 回收(覆盖 MA 预打开提前量);
+//   · DEAD    → 空闲 MEM_STREAM_IDLE_RECYCLE_MS 回收;
+//   · evictAt → 到点即删(A5 切歌即时释放),仅在非 PINNED 时执行;
+//   · 从未被读 → 一律按 TTL 回收(给 ffmpeg 留足起播窗口)。
+// sweepMemStreams 是纯函数(测试直调);模块级定时器按 MEM_STREAM_SWEEP_INTERVAL_MS 扫。
 /** 消费后空闲回收阈值。ffmpeg 同 token 的 Range 重连间隔为秒级,120s 绰绰有余。 */
 export const MEM_STREAM_IDLE_RECYCLE_MS = 120_000;
-/** 清扫周期。 */
-export const MEM_STREAM_SWEEP_INTERVAL_MS = 60_000;
+/** 清扫周期。2026-12-11 由 60s 收到 15s:60s 周期下 120s 空闲阈值最坏要等到 180s
+ *  才生效,与「回收及时」相悖;条目上限只有 16 条,单轮遍历成本可忽略。 */
+export const MEM_STREAM_SWEEP_INTERVAL_MS = 15_000;
 
-// ==================== 在播曲驻留(2026-12-11) ====================
-// 背景(240 实测的「曲中静音几秒」)：MA 的 ffmpeg 常**一次读完整曲**进自己的缓冲，
-// 此后 ≥120s 不再请求 membuf —— 空闲回收把条目删掉。而 MA 之后 seek / 输出方案变化
-// 重新拉同一条 URL 时就会 miss，落进「整曲回源」阻塞(实测 3.5s 静音)。
-// 这里让**在播曲**的条目不参与空闲回收；切歌(不再在播)后自动恢复原策略，
-// 仍受 TTL 与注册表内存压力驱逐，不改变上限口径。
-// 在播集合由播放层反向注册 —— 本模块**不得** import services/player/*(分层纪律)。
-let nowPlayingSongIds: (() => Set<string>) | null = null;
-
-/** 装配「在播 songId」来源。services/player/index.ts 启动接线时调一次。 */
-export function setNowPlayingSongIds(fn: (() => Set<string>) | null): void {
-  nowPlayingSongIds = fn;
-}
-
-/** 在播条目的**绝对**驻留上限：长时间暂停/单曲循环也不会无限占内存。 */
-export const MEM_STREAM_PIN_MAX_MS = 30 * 60 * 1000;
-
-/** 取在播集合(provider 抛错绝不打打断清扫 —— 回收是兜底,不是关键路径)。 */
-function currentNowPlaying(): Set<string> | null {
-  if (!nowPlayingSongIds) return null;
-  try {
-    return nowPlayingSongIds();
-  } catch {
-    return null;
+/** 切歌即时释放(A5):把该曲所有条目标上到期时刻,**不立即删**(理由见 evictAt 注释)。
+ *  调用方是 QueueController 的切歌点;宽限后由清扫删除,不需要额外定时器。
+ *  返回被标记的条目数。 */
+export function releaseSongMemStreams(
+  songId: string,
+  now: number = Date.now(),
+  graceMs: number = MEM_STREAM_RELEASE_GRACE_MS,
+): number {
+  if (!songId) return 0;
+  let n = 0;
+  for (const e of memStreams.values()) {
+    if (e.songId !== songId) continue;
+    e.evictAt = now + graceMs;
+    n++;
   }
+  return n;
 }
 
 export function sweepMemStreams(now: number = Date.now()): {
@@ -574,15 +653,28 @@ export function sweepMemStreams(now: number = Date.now()): {
 } {
   const c = memCfg();
   const pinnedSongs = currentNowPlaying();
+  const standbySongs = currentStandby();
   let removed = 0;
   for (const [k, e] of memStreams) {
     const idleAt = Math.max(e.at, e.lastReadAt ?? 0);
-    const limit = e.lastReadAt !== undefined ? Math.min(c.ttlMs, MEM_STREAM_IDLE_RECYCLE_MS) : c.ttlMs;
-    // 在播曲：保留(见上方「在播曲驻留」)，但不超过 MEM_STREAM_PIN_MAX_MS。
-    if (pinnedSongs && e.songId && pinnedSongs.has(e.songId) && now - idleAt <= MEM_STREAM_PIN_MAX_MS) {
+    const life = lifeOf(e, pinnedSongs, standbySongs, now, idleAt);
+    if (life === "pinned") {
+      // 回到在播(回退/重播)⇒ 撤销切歌留下的到期标记,绝不删正在播的条目。
+      if (e.evictAt !== undefined) delete e.evictAt;
       continue;
     }
-    if (now - idleAt > limit) {
+    // A5:到点即删,不等空闲阈值。
+    if (e.evictAt !== undefined && now >= e.evictAt) {
+      memStreams.delete(k);
+      notifyEvicted(k, e);
+      removed++;
+      continue;
+    }
+    const idleLimit =
+      e.lastReadAt === undefined
+        ? c.ttlMs
+        : Math.min(c.ttlMs, life === "standby" ? MEM_STREAM_STANDBY_IDLE_MS : MEM_STREAM_IDLE_RECYCLE_MS);
+    if (now - idleAt > idleLimit) {
       memStreams.delete(k);
       notifyEvicted(k, e);
       removed++;

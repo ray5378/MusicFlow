@@ -18,6 +18,7 @@ import { PROTOCOL_AIRPLAY, PROTOCOL_DLNA, PROTOCOL_SENDSPIN } from "./protocols.
 import { getCachedPlayability } from "../source/online/streamFallback.js";
 import { getPreProbeScheduler } from "./preProbeScheduler.js";
 import { prefetchSong, prefetchUpcoming, releasePrefetchBucket } from "../source/prefetchCache.js";
+import { releaseSongMemStreams } from "../source/bufferedFetch.js";
 import { preheatNextOnDrain, resetDrainPreheat } from "./drainPreheat.js";
 import { getPrefetchSettings } from "../source/prefetchConfig.js";
 import { createGroupProtocolPlayer, getGroupStatus, hasOnlineMember, noteGroupSourcePending } from "../group/protocolPlayer.js";
@@ -1335,6 +1336,11 @@ export class QueueController extends EventEmitter {
         this.flushStudyProgress(id);
         q.currentIndex = nextIdx;
         q.ended = false;
+        // [A5 2026-12-11] 上一首离播 ⇒ 标记其 membuf 条目到期(15s 宽限后由清扫删除)，
+        // 不必等 120s 空闲回收。单曲循环重播「同一首」时不释放 —— 下一首就是它自己。
+        if (endedSongId && endedSongId !== q.items[nextIdx]?.songId) {
+          releaseSongMemStreams(endedSongId);
+        }
         await this.playCurrent(id, baseUrl, undefined, "auto-advance");
         this.persist(id);
         this.emit("queue_changed", id, this.snapshot(id));
@@ -1753,8 +1759,12 @@ export class QueueController extends EventEmitter {
       const at = order.indexOf(idx);
       if (at >= 0) q.shufflePos = at;
     }
+    const prevSongId = q.currentIndex >= 0 ? q.items[q.currentIndex]?.songId : undefined;
     q.currentIndex = idx;
     q.ended = false;
+    // [A5 2026-12-11] 上一首已确定离播 ⇒ 立即标记其 membuf 条目到期(15s 宽限后由清扫
+    // 删除)，不必等 120s 空闲回收。宽限是为了避开上一首 ffmpeg 读尾巴时的 403 断流。
+    if (prevSongId && prevSongId !== songId) releaseSongMemStreams(prevSongId);
     // [P0 2026-12-11] 自切后必须**重注入本曲时长**：tracker.expectedDuration 此刻还留着
     // **上一首**的值，曲末外推拿它做判定 ⇒ 新曲播到旧曲时长就被判 advance。240 实测：
     // 「位置外推 284s ≥ 时长 276s」→ 提前 8s 判结束 → 重投回源 → 用户听到曲中静音几秒。
@@ -2467,6 +2477,26 @@ export class QueueController extends EventEmitter {
       if (!q.isActive || q.ended || q.currentIndex < 0) continue;
       const songId = q.items[q.currentIndex]?.songId;
       if (songId) out.add(songId);
+    }
+    return out;
+  }
+
+  /** 「队列后续窗口」的 songId —— membuf 的 STANDBY 态(A1′ 2026-12-11)。
+   *  背景：MA 的 StreamFeeder 会在曲末前**约 95 秒**预打开下一首，命中内存条目后静置
+   *  待播；此时它既不在播(旧 pin 管不到)又已被读过一次(旧策略 120s 空闲即杀)，
+   *  真正切过去时 miss ⇒ 整曲回源。240 一小时实测 3 次，间隔恒为 95s。
+   *  窗口取 2 首：MA 是乱序/推荐序自切，真实预打开目标不可预测，`currentIndex+1`
+   *  单点反而容易猜漏；多留的一首最坏只多占 240s(受 STANDBY 空闲阈值回收)。
+   *  不做 wrap：未播到的队尾不算候选，避免"预取好的歌被换队列后还占着内存"。 */
+  standbySongIds(): Set<string> {
+    const out = new Set<string>();
+    for (const q of this.queues.values()) {
+      if (!q.isActive || q.ended || q.currentIndex < 0) continue;
+      for (let k = 1; k <= 2; k++) {
+        const it = q.items[q.currentIndex + k];
+        if (!it) break;
+        if (it.songId) out.add(it.songId);
+      }
     }
     return out;
   }

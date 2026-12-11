@@ -4,6 +4,15 @@ import { PlaybackState } from "../../src/services/player/types.js";
 import type { UniversalPlayer } from "../../src/services/player/UniversalPlayer.js";
 import { sqlite } from "../../src/db/index.js";
 
+// [A5 2026-12-11] 切歌即时释放要能在队列层被判据到。partial mock:保留 bufferedFetch
+// 的全部真实导出(registerMemStream/resolveMemStream/onMemStreamEvicted 等仍被
+// prefetchCache 在模块顶层使用),只把 releaseSongMemStreams 换成可断言的 spy。
+vi.mock(import("../../src/services/source/bufferedFetch.js"), async (importOriginal) => {
+  const actual = await importOriginal();
+  return { ...actual, releaseSongMemStreams: vi.fn(actual.releaseSongMemStreams) };
+});
+import { releaseSongMemStreams } from "../../src/services/source/bufferedFetch.js";
+
 // 预探测在纯队列测试里一律关闭:vitest 共 worker 时插件内存注册表可能带着
 // 其它文件注册的 core 插件(preProbeActive() 变 true),异步扫描会污染
 // snapshot 断言。partial mock:只把 preProbeActive/readPreProbeConfig 换成
@@ -134,6 +143,53 @@ describe("QueueController", () => {
     // 关键断言:注入的是**本曲** 300s,而不是上一首的 276s
     expect(mockCtrl.setExpectedDuration).toHaveBeenCalledWith("dlna:d1", 300);
     expect(mockPlayer.calls).not.toContain("playMedia");
+  });
+
+  // [A1′ 2026-12-11] STANDBY 窗口 = 当前曲之后的 2 首 —— membuf 据此让「预打开候选」
+  // 的条目跨越 120s 空闲阈值。MA 的 StreamFeeder 在曲末前约 95s 预打开下一首，读一次
+  // 后静置待播；不含候选窗口就会在真正切过去时回源(240 一小时实测 3 次，间隔恒 95s)。
+  it("standbySongIds: 后续 2 首入窗口，不含当前曲", () => {
+    qc.setQueue("d1", [
+      { songId: "s1", title: "t1", mime: "audio/mpeg" },
+      { songId: "s2", title: "t2", mime: "audio/mpeg" },
+      { songId: "s3", title: "t3", mime: "audio/mpeg" },
+      { songId: "s4", title: "t4", mime: "audio/mpeg" },
+    ], 0, "http://base");
+    expect([...qc.standbySongIds()].sort()).toEqual(["s2", "s3"]);
+    expect(qc.standbySongIds().has("s1")).toBe(false);
+  });
+
+  it("standbySongIds: 队列尾部不足 2 首不绕回(未播到的队首不算候选)", () => {
+    qc.setQueue("d1", [
+      { songId: "s1", title: "t1", mime: "audio/mpeg" },
+      { songId: "s2", title: "t2", mime: "audio/mpeg" },
+      { songId: "s3", title: "t3", mime: "audio/mpeg" },
+    ], 2, "http://base");
+    expect([...qc.standbySongIds()]).toEqual([]);
+  });
+
+  it("standbySongIds: 清空后为空(不误留候选)", () => {
+    qc.clear("d1");
+    expect([...qc.standbySongIds()]).toEqual([]);
+  });
+
+  // [A5 2026-12-11] 切歌那一刻上一首已确定离播 ⇒ 立即标记其 membuf 条目到期，
+  // 不必等 120s 空闲回收(240 实测切歌后条目还会白占 25MB 近两分钟)。
+  it("track_changed 自切后释放上一首的 membuf 条目", async () => {
+    qc.setQueue("d1", [
+      { songId: "s1", title: "t1", mime: "audio/mpeg", duration: 200 },
+      { songId: "s2", title: "t2", mime: "audio/mpeg", duration: 200 },
+    ], 0, "http://base");
+    (releaseSongMemStreams as any).mockClear();
+    (qc as any).lastMediaSongId.set("d1", "s2");
+    await qc.handleDecision("track_changed", "dlna:d1");
+    expect(releaseSongMemStreams).toHaveBeenCalledWith("s1");
+  });
+
+  it("advance 切到下一首后释放上一首的 membuf 条目", async () => {
+    (releaseSongMemStreams as any).mockClear();
+    await qc.handleDecision("advance", "dlna:d1");
+    expect(releaseSongMemStreams).toHaveBeenCalledWith("s1");
   });
 
   it("clear: 清空队列同时 best-effort stop 设备播放", () => {
