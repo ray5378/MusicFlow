@@ -66,8 +66,11 @@ describe("MA 适配层 mint 交出稳定签名地址(2026-12-08 重启后 403 �
     const code = src("src/routes/rest/index.ts");
     expect(code).toMatch(/resolveStableStreamToken\(token,\s*"mem"\)/);
     expect(code).toMatch(/resolveStableStreamToken\(token,\s*"cast"\)/);
-    expect(code).toMatch(/songMemInflight\.get\(songId\)/);
-    expect(code).toMatch(/songMemInflight\.set\(songId,\s*task\)/);
+    // 单飞口径(方案A 2026-12-11)：按**条目实例**驱动，不按 songId 记账 ——
+    // 后者在条目被清扫重建后会漏驱动新条目，首字节窗口耗尽即假 502
+    // (tests/rest/stableStreamRoute.test.ts 可稳定复现)。
+    expect(code).toMatch(/drivenFills\.has\(fill\)/);
+    expect(code).toMatch(/drivenFills\.add\(fill\)/);
     // 预取命中优先(不因改成稳定地址就丢掉内存直出)
     expect(code).toMatch(/prefetchToken\(songId\)/);
   });
