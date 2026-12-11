@@ -98,14 +98,6 @@ const GETS: string[] = [
   "/v1/playlists",
   "/v1/playlist",
   "/v1/history",
-  "/v1/dlna/devices",
-  "/v1/dlna/active",
-  "/v1/airplay/devices",
-  "/v1/airplay/active",
-  "/v1/sendspin/clients",
-  "/v1/sendspin/esphome",
-  "/v1/sendspin/pairing/attempts",
-  "/v1/sendspin/dial-targets",
   "/v1/peers",
   "/v1/player-prefs/hidden",
   "/v1/player-prefs/names",
@@ -125,8 +117,6 @@ const GETS_ID: string[] = [
   "/v1/playlist/no-such-playlist/tracks",
   "/v1/recommend-pool/playlist/no-such-playlist/status",
   "/v1/recommend-pool/favorites/status",
-  "/v1/dlna/devices/no-such-device/status",
-  "/v1/dlna/devices/no-such-device/queue",
   "/v1/sendspin/devices/no-such-client/esphome",
   "/v1/player-prefs/dsp/no-such-peer",
   "/v1/peers/no-such-peer",
@@ -155,7 +145,6 @@ const GETS_ID: string[] = [
  * 其余只读端点都在毫秒级,沿用默认 5s,坏了照样快速失败。
  */
 const budgetMsFor = (path: string): number | undefined =>
-  path === "/v1/dlna/devices" ? 20000 : undefined;
 
 describe("API 契约扫描 - 只读端点不得抛未捕获异常(5xx)", () => {
   for (const p of GETS) {

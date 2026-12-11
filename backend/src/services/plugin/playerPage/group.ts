@@ -131,10 +131,7 @@ export const groupPagePlugin: PlayerPagePlugin = {
   },
 
   async rows(_moduleId: string, ctx: PlayerPageContext): Promise<PlayerPageRow[]> {
-    const [{ getGroupManager }, { listAirPlayDevices }] = await Promise.all([
-      import("../../group/index.js"),
-      import("../../ma/airplayDeviceView.js"),
-    ]);
+    const { getGroupManager } = await import("../../group/index.js");
     const gm = getGroupManager();
     const groups = ctx.isAdmin ? gm.listWithMembers() : gm.listWithMembersForOwner(ctx.userId);
     return groups.map((g) => {
@@ -149,30 +146,6 @@ export const groupPagePlugin: PlayerPagePlugin = {
             component: "audio-output",
             componentProps: { peerIds: g.memberIds, title: g.name },
           });
-          // [C-14/O-03] 组级缓冲深度 = 一键批量写组内全部 AP2 capable 成员。
-          // MA 的 buffer_depth 本身是 per-player;这里对齐旧页 OutputConfig 的
-          // 「组 = 整组一键设置」语义,不引入新的组级持久化。
-          const airplayIds = g.memberIds
-            .filter((m: string) => m.startsWith("airplay:"))
-            .map((m: string) => m.slice("airplay:".length));
-          const ap2Members = airplayIds.length > 0
-            ? listAirPlayDevices().filter((d: any) => airplayIds.includes(d.id) && d.ap2Capable)
-            : [];
-          if (ap2Members.length > 0) {
-            const latencies = new Set(ap2Members.map((d: any) => d.ap2LatencyMs ?? 0));
-            actions.push({
-              key: "airplay-latency",
-              labelKey: "groups.airplayBuffer",
-              icon: "SlidersHorizontal",
-              component: "airplay-latency",
-              componentProps: {
-                deviceIds: ap2Members.map((d: any) => d.id),
-                name: g.name,
-                // 成员值一致才回显;混合时显示「自动」,保存后统一。
-                latencyMs: latencies.size === 1 ? Array.from(latencies)[0] : 0,
-              },
-            });
-          }
         }
         actions.push({
           key: "switch",

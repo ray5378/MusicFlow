@@ -134,7 +134,13 @@ describe("DLNA 渲染器插件 manifest(适配层契约,不是设备实现)", ()
     const en = (dlnaRendererManifest.i18n as any).en;
     expect(en.name).toBe("DLNA Renderer");
     expect(typeof en.description).toBe("string");
-    expect(en.documentation).toContain("### Features");
+    expect(en.documentation).toContain("### What this plugin does now");
+    // MA-Only 收尾(v5.1.5):文档只说「MA 干活、本插件适配」,不得再声称本进程
+    // 自己做 SSDP/SOAP/device_queues(原 services/dlna/* 已整树删除)。
+    for (const gone of ["SOAP 控制指令发给设备", "device_queues", "SSDP 多播在局域网发现"]) {
+      expect(en.documentation).not.toContain(gone);
+      expect(dlnaRendererManifest.documentation).not.toContain(gone);
+    }
   });
 });
 
@@ -185,19 +191,27 @@ describe("AirPlay 渲染器插件 manifest(默认开启:零配置;仍可手动�
     expect(airplayRendererPlugin.manifest).toBe(airplayRendererManifest);
   });
 
-  // 2026-10-27:文档不再声称「不支持 AirPlay 2」——AP2 realtime 已实现,未配对设备
-  // 自动回落 AP1。这里改为钉「文档确实说明了 AP2 与配对前提」,并反向钉住那句
-  // 过时声明不得回归(否则插件页会继续误导用户「本系统不支持 AP2」)。
-  it("插件侧 i18n 只补 en,且文档说明 AP2 支持与配对前提(旧的「不支持 AP2」不得回归)", () => {
+  // 2026-12-11(MA-Only 收尾):文档此前整篇描述本进程的 RAOP/AP2 实现(RTSP 信令、
+  // RSA 交换、ALAC 编码、AirPlay 桥、配对 PIN、成员延迟补偿),这些都随
+  // services/airplay/* 在 v5.1.0 删除。现在钉的是「文档必须说明走 MA」+「已删能力的
+  // 描述不得回归」——否则插件页会继续误导用户本进程在讲 RAOP。
+  it("插件侧 i18n 只补 en,且文档说明走 MA(不得再声称本进程实现 RAOP/AP2)", () => {
     expect(Object.keys(airplayRendererManifest.i18n || {})).toEqual(["en"]);
     const en = (airplayRendererManifest.i18n as any).en;
     expect(en.name).toBe("AirPlay Renderer");
-    // 英文文档(:en,给 x-mf-lang=en 的插件页用)有独立的 AP2 章节。
-    expect(en.documentation).toContain("### AirPlay 2 support");
-    // 中文模板文档同章节 + 明确写出「未配对不可选 / 4 位 PIN」这两个用户可照做的前提。
-    expect(airplayRendererManifest.documentation).toContain("### AirPlay 2 支持情况");
-    expect(airplayRendererManifest.documentation).toContain("4 位 PIN");
-    expect(airplayRendererManifest.documentation).not.toContain("不支持 AirPlay 2");
+    expect(en.documentation).toContain("Music Assistant");
+    expect(airplayRendererManifest.documentation).toContain("Music Assistant");
+    for (const gone of [
+      "### AirPlay 2 support",
+      "### AirPlay 2 支持情况",
+      "RSA-OAEP",
+      "AirPlay 桥",
+      "4 位 PIN",
+      "延迟补偿",
+    ]) {
+      expect(en.documentation).not.toContain(gone);
+      expect(airplayRendererManifest.documentation).not.toContain(gone);
+    }
   });
 });
 

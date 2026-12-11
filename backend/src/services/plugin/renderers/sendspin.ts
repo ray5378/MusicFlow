@@ -8,10 +8,9 @@
 //
 //   1. 设备台账投影：把 MA 台账里的 Sendspin 设备输出为 `discover()` 结果与
 //      播放器页的行（名称/在线/禁用）；
-//   2. 播放器页模块：`playerPageModules()` 声明模块，`playerPageRows()` 输出每台
-//      设备的操作（音频输出、改名、配对/重配、ESPHome 6053、批准/拒绝、启用/禁用、
-//      删除）；管理员另有「添加播放器（手工拨号）」入口；「重新扫描」只让 MA 重拉
-//      一次台账；
+//   2. 播放器页模块：`playerPageModules()` 声明模块，`playerPageRows()` 每台设备一行
+//      （名称 / 在线），**不下发设备动作**（配对、批准、ESPHome 桥接、手工拨号都随
+//      native sendspin server 在 v5.1.0 退役）；「重新扫描」只让 MA 重拉一次台账；
 //   3. 出流地址铸造：`createPlayer()` 返回 MA 协议播放器，`mint` 只铸一枚**无状态
 //      签名地址** `/rest/membuf/<token>`（同一首歌恒定，跨进程/跨重启有效；
 //      **音频字节仍由本进程提供**，在请求时现取，MA 拉流并推给设备）。
@@ -59,7 +58,7 @@ export const sendspinRendererManifest: PluginManifest = {
 MusicFlow runs on Music Assistant (MA). Sendspin clients (Xbox / Android speakers / ESP32 ...) are connected and streamed to by **MA's sendspin provider**; this process no longer starts a Sendspin WebSocket server (38927), no longer does mDNS broadcast, and no longer performs the Noise handshake or per-client encoding. This plugin is the adapter between MA's device ledger and the MusicFlow player page:
 
 1. **Device list** — projects MA's Sendspin devices into \`discover()\` and the player page rows (name / online / disabled);
-2. **Player page module** — declares the Sendspin module and the per-device actions: audio output config, rename, pairing / re-pair, ESPHome 6053 bridge, approve / reject, enable/disable, delete; administrators additionally get "Add player" (manual dial). "Rescan" only asks MA to re-pull its device ledger;
+2. **Player page module** — declares the Sendspin module and projects one row per device (name / online). The page carries **no per-device actions** any more: pairing, approval, ESPHome bridging and manual dialling all went away with the native sendspin server (v5.1.0) and are now MA's job. "Rescan" only asks MA to re-pull its device ledger;
 3. **Stream URL** — \`createPlayer()\` returns an MA protocol player whose \`mint\` only signs a **stateless URL** \`/rest/membuf/<token>\` (stable for a given track, valid across processes and restarts, so MA can always re-pull it). The **audio bytes are still served by this process**, fetched on demand (prefetch hit → memory, miss → pull from the source); MA pulls the stream and delivers it to the device.
 
 ### Notes
@@ -72,7 +71,7 @@ MusicFlow runs on Music Assistant (MA). Sendspin clients (Xbox / Android speaker
 
 ### 处理逻辑
 1. **设备清单**：把 MA 台账里的 Sendspin 设备投影成播放器页的行（名称 / 在线 / 禁用）；
-2. **播放器页模块**：本插件声明 Sendspin 模块，并为每台设备下发操作 —— 音频输出配置、改名、配对/重配、ESPHome 6053 桥接、批准/拒绝、启用/禁用、删除；管理员另有「添加播放器（手工拨号）」入口；「重新扫描」只让 MA 重拉一次台账；
+2. **播放器页模块**：本插件声明 Sendspin 模块，每台设备一行（名称 / 在线）；**不再下发任何设备动作** —— 配对、批准、ESPHome 桥接与手工拨号都随 native sendspin server 在 v5.1.0 退役，改由 MA 负责；「重新扫描」只让 MA 重拉一次台账；
 3. **出流地址**：\`createPlayer()\` 返回 MA 协议播放器，\`mint\` 只铸一枚**无状态签名地址** \`/rest/membuf/<token>\`（同一首歌恒定，跨进程/跨重启有效，MA 随时可重新拉流）。**音频字节仍由本进程提供**，在请求时现取（预取命中 → 内存；miss → 回源）；MA 拉流后推给设备。
 
 ### 说明
@@ -151,7 +150,7 @@ export const sendspinRendererPlugin: RendererPlugin = {
       icon: "Speaker",
       order: 40,
       supportsScan: !!ctx?.perms?.use,
-      // 6053(ESPHome)连接态由服务端后台维护,页面可见时静默刷新(旧页 20s)。
+      // 台账由 MA 维护;页面可见时静默重拉一次(旧页 20s 轮询的最小化等价)。
       pollMs: 20_000,
       layout: "list",
       // 旧页的「添加播放器」属于管理入口(POST /v1/sendspin/dial = adminMiddleware)。

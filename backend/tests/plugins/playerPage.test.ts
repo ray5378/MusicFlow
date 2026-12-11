@@ -71,49 +71,12 @@ describe("内置 playerPage 插件(客户端 / 群组)", () => {
   });
 });
 
-describe("群组页:AP2 缓冲批量动作（C-14/O-03）", () => {
-  it("只下发组内 AP2 capable 成员;值一致回显,混合显示自动", async () => {
-    groupMock.listWithMembers.mockReturnValue([
-      { id: "g1", name: "客厅", memberIds: ["airplay:a1", "airplay:a2", "airplay:b1", "sendspin:c1"], members: [] },
-    ]);
-    airplayMock.listAirPlayDevices.mockReturnValue([
-      { id: "a1", ap2Capable: true, ap2LatencyMs: 600 },
-      { id: "a2", ap2Capable: true, ap2LatencyMs: 600 },
-      { id: "b1", ap2Capable: false, ap2LatencyMs: 0 },
-    ]);
-    const [row] = await groupPagePlugin.rows!("group", ctx);
-    const act = row.actions.find((a) => a.component === "airplay-latency")!;
-    expect(act.componentProps).toMatchObject({ deviceIds: ["a1", "a2"], latencyMs: 600, name: "客厅" });
-
-    airplayMock.listAirPlayDevices.mockReturnValue([
-      { id: "a1", ap2Capable: true, ap2LatencyMs: 600 },
-      { id: "a2", ap2Capable: true, ap2LatencyMs: 0 },
-    ]);
-    const [row2] = await groupPagePlugin.rows!("group", ctx);
-    const act2 = row2.actions.find((a) => a.component === "airplay-latency")!;
-    expect(act2.componentProps).toMatchObject({ deviceIds: ["a1", "a2"], latencyMs: 0 });
-  });
-
-  it("组内没有 AP2 成员时不下发该动作", async () => {
-    groupMock.listWithMembers.mockReturnValue([
-      { id: "g2", name: "书房", memberIds: ["sendspin:c1"], members: [] },
-    ]);
-    airplayMock.listAirPlayDevices.mockReturnValue([]);
-    const [row] = await groupPagePlugin.rows!("group", ctx);
-    expect(row.actions.some((a) => a.component === "airplay-latency")).toBe(false);
-  });
-});
-
 describe("AirPlay 播放器页：native 偏好退役后的收窄动作（A4）", () => {
   it("只留输出配置 / 改名 / 禁用 / 删除，台账动作走统一端点", () => {
     airplayMock.listAirPlayDevices.mockReturnValue([
       { id: "on", displayName: "书房", host: "10.0.0.8", port: 7000, available: true, alias: "主卧" },
       { id: "off", displayName: "客厅", host: "10.0.0.9", port: 5000, available: false },
-      {
-        id: "unpaired", displayName: "卧室", host: "10.0.0.11", port: 7000, available: true,
-        ap2Capable: true, ap2Paired: false, supportsRsa: true,
-        streamingMode: "ap2-realtime", encryption: "auto", hires: false, hiresSupported: false,
-      },
+      { id: "unpaired", displayName: "卧室", host: "10.0.0.11", port: 7000, available: true, supportsRsa: true },
     ]);
     const rows = validatePlayerPageRows("airplay", airplayRendererPlugin.playerPageRows!("airplay", ctx));
     const byId = (id: string) => rows.find((r) => r.key === `airplay:${id}`)!;

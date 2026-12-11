@@ -697,7 +697,7 @@ export interface PlayerPageActionSchema {
   /** 弹窗字段(与 request 二选一或并用:字段值经 `{{key}}` 替换进 url/body)。 */
   dialog?: { titleKey: string; fields: PlayerPageFieldSchema[] };
   /** 服务端已归一化的通用弹窗组件(壳内零协议字面量)。 */
-  component?: "audio-output" | "pairing" | "device-volume" | "esphome-key" | "airplay-latency";
+  component?: "audio-output";
   /** 组件入参(如 { peerIds, title } / { clientId })。 */
   componentProps?: Record<string, unknown>;
   /** 行级客户端动作:壳调用既有 store 方法,不发请求。 */

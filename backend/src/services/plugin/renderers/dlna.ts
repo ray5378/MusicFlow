@@ -66,17 +66,20 @@ export const dlnaRendererManifest: PluginManifest = {
       name: "DLNA Renderer",
       description:
         "Cast music via DLNA/UPnP to speakers, TVs and other playback devices on the LAN",
-      documentation: `### Features
-Casts music via DLNA/UPnP to speakers, TVs and other playback devices on the LAN.
+      documentation: `### What this plugin does now
+MusicFlow runs on Music Assistant (MA). DLNA discovery (SSDP), SOAP transport control and streaming are executed by **MA's dlna provider**; this process no longer acts as a DLNA media server and no longer sends SOAP commands (the old \`services/dlna/*\` tree was removed in v5.1.0).
 
-### How it works
-1. Enables the DLNA media server / renderer endpoints (\`/dlna\` etc.) so DLNA devices can discover MusicFlow as a renderer;
-2. Cast requests (from the client / HA integration / queue) are forwarded to the selected DLNA device for playback;
-3. Playback state (playing / paused / position / volume) is synced back to the server.
+This plugin is the adapter between MA's device ledger and the MusicFlow player page:
+
+1. **Device list** — projects MA's DLNA devices into \`discover()\` and the player page rows (name / online / disabled);
+2. **Stream URL** — \`createPlayer()\` returns an MA protocol player whose \`mint\` only signs a **stateless URL** \`/rest/membuf/<token>\`. The audio bytes are served by this process on demand; MA pulls the stream and delivers it to the device;
+3. **Rescan** — asks MA to run a real SSDP round (wake window), then re-pulls the ledger.
 
 ### Notes
-- The only option is "Large-file direct streaming (DLNA only)", **off by default**: network sources are fully buffered first so preview/truncated files can be detected;
-- Devices appear in the client's cast list once they respond on the LAN.`,
+- With MA not configured, no devices are listed and the player page stays empty — configure the MA renderer backend plugin first;
+- Device management (enable/disable, delete, rename) goes through the protocol-neutral \`/v1/peers/:peerId\` endpoints;
+- One DLNA-specific endpoint is kept: \`POST /v1/dlna/stream-url\` mints a token for an unauthenticated \`/rest/dlna/stream/<token>\` URL, used by the **Flutter client** after its own SSDP discovery, for receivers that cannot carry Subsonic auth parameters while pulling the stream;
+- The only option is "Large-file direct streaming (DLNA only)", **off by default**: network sources are fully buffered first so preview/truncated files can be detected.`,
       fields: {
         largeFileDirect: {
           label: "Large-file direct streaming (DLNA only)",
@@ -87,17 +90,18 @@ Casts music via DLNA/UPnP to speakers, TVs and other playback devices on the LAN
     },
   },
   documentation: `### 功能介绍
-通过 DLNA/UPnP 把音乐投屏到局域网内的音箱、电视、功放等播放设备（renderer 能力）。
+把 Music Assistant（MA）接入的 DLNA/UPnP 设备（音箱、电视、功放等）投影到 MusicFlow 播放器页。**SSDP 发现、SOAP 控制与推流全部由 MA 的 dlna provider 执行**；本进程不再是 DLNA 媒体服务器、也不再发送 SOAP 指令（原 \`services/dlna/*\` 已于 v5.1.0 整树删除）。
 
 ### 处理逻辑
-1. \`discoverRenderers()\` 通过 SSDP 多播在局域网发现 DLNA 设备，随设备上下线自动增删（Web/HA 里离线设备不显示，重上线自动找回）；
-2. 投屏时把音频流地址 + 曲目元数据用 SOAP 控制指令发给设备，由设备自行拉流播放；
-3. 播放 / 暂停 / 音量 / 进度等控制指令经 DLNA SOAP 转发；
-4. 后端持有每台设备的持久化队列（\`device_queues\`），后端重启或浏览器断开后设备仍可继续播放，重启后可恢复续播。
+1. **设备清单**：把 MA 台账里的 DLNA 设备投影成播放器页的行（名称 / 在线 / 禁用）；
+2. **出流地址**：\`createPlayer()\` 返回 MA 协议播放器，\`mint\` 只铸一枚**无状态签名地址** \`/rest/membuf/<token>\`；**音频字节仍由本进程现取现发**，MA 拉流后推给设备；
+3. **重新扫描**：让 MA 跑一轮真实的 SSDP（唤醒窗口），再重拉台账。
 
 ### 说明
-- 需要 host 网络（SSDP 多播要求）；Docker Desktop（macOS/Windows）上多播不可用；
-- 多网卡场景设备拉流地址探测错误时，在系统设置填 \`DLNA_BASE_URL\` 覆盖。`,
+- 未配置 MA 时不输出任何设备、播放器页为空，请先到「Music Assistant 渲染后端」插件填写地址与 Token；
+- 设备的启用/禁用、删除、改名走协议中立的 \`/v1/peers/:peerId\` 端点；
+- 保留了一条 DLNA 专属端点 \`POST /v1/dlna/stream-url\`：为 \`/rest/dlna/stream/<token>\` 签发免鉴权流地址，供 **Flutter 客户端**自己做 SSDP 发现后投屏（部分接收端拉流时带不了 Subsonic 的 u/t/s 参数）；
+- 唯一选项是「大文件直连（仅 DLNA）」，**默认关闭**：网络源先完整缓冲，才能识别预览/截断文件。`,
 };
 
 export const dlnaRendererPlugin: RendererPlugin = {

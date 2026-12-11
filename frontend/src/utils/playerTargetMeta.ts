@@ -83,12 +83,12 @@ export function isCastTarget(p: PeerMetaLike | null | undefined): boolean {
  * 是否为「状态与出流都由服务端本进程负责」的单设备目标 —— 即音效页里的
  * 「音色 / 输出采样率」能真正生效的对象。
  *
- * 2026-12-09(MA-Only 收口):出流分两条路 ——
- *   · AirPlay / DLNA 单设备:MA 拉 `/rest/airplay/stream` 或 `/rest/dlna/stream`,
- *     字节由本机 ffmpeg 管道生成,响度 / 音色 / 采样率都在链上,设置有效;
- *   · Sendspin 设备、以及组:MA 直接拉 `/rest/membuf` 取原始字节(组的音色改由
- *     组内 leader 设备的配置承担,`group:<gid>` 的键已无消费者),本机不做任何
- *     滤镜,配了也不生效,故不把它列为可配置对象。
+ * 2026-12-09(MA-Only 收口):出流只有一条路 —— MA 拉 `/rest/membuf/<token>` 取
+ * 原始字节,解码 / 滤镜 / 编码全在 MA 的 output plan 里做(`providers/airplay` 与
+ * `providers/sendspin/playback.py` 都调 `get_player_output_plan()`),因此音色对
+ * AirPlay / DLNA / Sendspin 单设备一样生效。
+ *   · 组:组挂到 MA syncgroup 的 leader 上,本端口径未覆盖,先不放进选择器
+ *     (免得用户配了不生效);
  *   · local(本机实例)永远不在其中:它自己解码播放,不经过服务端出流管道。
  *
  * 协议字面量只允许出现在本文件(B10 守卫的唯一白名单),页面一律调这个判据。

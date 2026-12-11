@@ -43,80 +43,35 @@ export const airplayRendererManifest: PluginManifest = {
       name: "AirPlay Renderer",
       description:
         "Cast music via AirPlay (RAOP / AirPlay 2) to AirPlay speakers, TVs and other devices on the LAN",
-      documentation: `### Features
-Casts music to AirPlay speakers, TVs and other devices on the LAN as a renderer.
-- **AirPlay 1 (RAOP)**: plaintext RTSP signalling, RSA-OAEP key exchange, AES-CBC chunked audio; the server decodes any source with ffmpeg and re-encodes to raw ALAC at 44.1kHz.
-- **AirPlay 2 (AP2)**: HAP pairing establishes a long-term key; encrypted RTSP signalling plus ALAC/ChaCha20 audio sent over RTP/UDP, 48kHz passthrough (no resampling).
+      documentation: `### What this plugin does now
+MusicFlow runs on Music Assistant (MA). AirPlay discovery, pairing, encryption, streaming and multi-room sync are executed by **MA's airplay provider**; this process no longer speaks RTSP/RAOP, does no RSA key exchange or ALAC encoding, and holds no HAP pairing credentials (the old \`services/airplay/*\` tree was removed in v5.1.0).
 
-### How it works
-- \`discoverRenderers()\` discovers devices over mDNS: \`_raop._tcp\` provides the RAOP (AP1) instance; a device is only treated as AP2-capable when it also advertises \`_airplay._tcp\` and that record reports \`protovers >= 1.1\` (both services must be present plus the version gate — either check alone is fooled by older devices);
-- On playback, the AirPlay bridge consumes the group pump's PCM and delivers it to each member with that member's own protocol: paired AP2-capable devices use AP2 realtime, everything else falls back to AP1. Music casting always goes through the bridge; the plugin no longer opens its own RAOP session;
-- Transport control (play / pause / stop / volume / seek) is handled by the AirPlay control module and the unified queue controller;
-- Queue handling is shared with DLNA through the unified \`QueueController\` (persistent queue, auto-advance, resume after restart).
+This plugin is the adapter between MA's device ledger and the MusicFlow player page:
 
-### Group playback
-- Mixed groups (AirPlay + Sendspin) share a single content timeline: same song, same position, advanced by the group pump;
-- Sample rate follows each member's protocol: AP1 members run at 44.1kHz (resampled), AP2 members get 48kHz passthrough;
-- The protocol is chosen per member, not per group — one group may contain both AP1 and AP2 members;
-- The AirPlay bridge is a passive consumer of the group pump's PCM: it only encrypts and delivers what the pump produces. It never picks tracks and never advances the queue.
-
-### Latency compensation
-- Each group has two independent offsets: \`airplay_delay_ms\` and \`sendspin_delay_ms\`;
-- Same semantics on both sides: a positive value means that side plays later, a negative value means it plays earlier;
-- Range +-30000ms in 10ms steps;
-- Changing the AirPlay side rebuilds the group bridge (the anchor is fixed when the session is created), which means about 1-2 seconds of silence for that group's AirPlay members; the Sendspin side is a per-frame timestamp offset that takes effect in about 0.5-1 second without interrupting playback.
-
-### AirPlay 2 support
-- Paired AP2-capable devices use AP2 realtime at 48kHz;
-- Unpaired devices automatically fall back to AirPlay 1 at 44.1kHz and still play fine;
-- Unpaired devices do not appear in the selectable player list and cannot join a group — a half-usable device would only fail at cast time, so the choice is made up front;
-- Pairing is a one-time step: open the device row on the groups / players page, press Pair and type the 4-digit PIN shown on the device screen. The credential is stored in the server-side device profile, so no PIN is needed afterwards;
-- AP2 buffered mode (type 103 / PTP timing) is not implemented; such devices are used over AP1.
+1. **Device list** — projects MA's AirPlay devices into \`discover()\` and the player page rows (name / online / disabled);
+2. **Stream URL** — \`createPlayer()\` returns an MA protocol player whose \`mint\` only signs a **stateless URL** \`/rest/membuf/<token>\` (stable for a given track, valid across processes and restarts). The audio bytes are still served by this process, fetched on demand; MA pulls the stream and delivers it to the device;
+3. **Rescan** — asks MA to really probe the devices once (wake window → per-device mDNS query + TCP liveness), then re-pulls the ledger. This process never starts an mDNS browser.
 
 ### Notes
-- **Always enabled**: built-in renderers cannot be disabled (2026-11-27). Discovery / child process / device registration stay resident with the server;
-- Devices must support AirPlay 1 (RAOP, RTSP + RSA); most active speakers and soundbars do, but individual implementations differ — if something misbehaves, disable or delete the device on the groups page to isolate it;
-- Tested devices are listed in the CHANGELOG; for AP2 it is worth running the latency calibration once, since decoder buffers differ between devices;
-- Audio is decoded by the server's ffmpeg and re-encoded, so the device never needs to support the source format.`,
+- With MA not configured, no devices are listed and the player page stays empty — configure the MA renderer backend plugin first;
+- Device management (enable/disable, delete, rename) goes through the protocol-neutral \`/v1/peers/:peerId\` endpoints;
+- AP2 pairing, jitter-buffer depth, encryption mode, RAOP password and hires switching are **MA provider settings**, edited in MA rather than here;
+- Sample rate and codec are decided by MA's output plan; this plugin exposes no such options.`,
     },
   },
   documentation: `### 功能介绍
-通过 AirPlay 把音乐投放到局域网内的 AirPlay 音箱、电视、回音壁等设备（renderer 能力）。
-- **AirPlay 1 (RAOP)**:RTSP 明文信令 + RSA-OAEP 密钥交换 + AES-CBC 分块推送音频;由系统 ffmpeg 解码任意音源 → 实时 RAW-ALAC 编码,44.1kHz。
-- **AirPlay 2 (AP2)**:HAP 配对建立长期密钥,**加密 RTSP** 信令 + ALAC/ChaCha20 加密音频经 **RTP/UDP** 直送,48kHz 直通(不重采样)。
+把 Music Assistant（MA）接入的 AirPlay 设备（AirPlay 音箱、电视、回音壁等）投影到 MusicFlow 播放器页。**发现、配对、加密、推流与多房同步全部由 MA 的 airplay provider 执行**；本进程不再讲 RTSP/RAOP、不做 RSA 密钥交换与 ALAC 编码、也不持有 HAP 配对凭据（原 \`services/airplay/*\` 已于 v5.1.0 整树删除）。
 
 ### 处理逻辑
-- \`discoverRenderers()\` 通过 mDNS 发现设备:\`_raop._tcp\` 给出 RAOP(AP1)实例;只有**同时**广播 \`_airplay._tcp\` 且该记录 \`protovers ≥ 1.1\` 才判定为 AP2 能力设备(两个服务同时在册 + 版本门槛,单看任一条都会被老设备骗过);
-- 起播时由 **AirPlay 桥**消费组泵 PCM 并按**每个成员各自的协议**投递:已配对且支持 AP2 → AP2 realtime;其余一律回落 AP1。音乐投放一律走桥,插件不再自建 RAOP 会话;
-- AP1:建立 RTSP 会话(RSA 密钥交换),把加密后的音频分块推给设备;AP2:用配对派生的密钥加密 RTSP 信令与音频包,经 RTP/UDP 发送;
-- 播放 / 暂停 / 停止 / 音量 / 进度 等控制指令由 AirPlay 控制模块与统一队列控制器处理;
-- 与 DLNA 共用统一队列控制器(\`QueueController\`),支持持久化队列、自动切歌、重启恢复。
-
-### 群组播放
-- 混合组(AirPlay + Sendspin)共用**同一条内容时间线**:同一首歌、同一个播放位置,由组泵统一推进;
-- 采样率按成员协议各自适配:**AP1 成员 44.1kHz**(经重采样),**AP2 成员 48kHz 直通**;
-- 协议是**逐成员**选择的,不是组级设置 —— 同一个组里可以既有走 AP1 的成员,也有走 AP2 的成员;
-- AirPlay 桥是组泵 PCM 的**旁路接收者**:只负责把组泵产出的 PCM 加密发给设备,**不参与选歌、不推进队列**;选什么歌、放到哪儿一律以组泵为准。
-
-### 延迟补偿
-- 每个组可分别设置三格:\`airplay_delay_ms\`(AirPlay 1)、\`airplay2_delay_ms\`(AirPlay 2)、\`sendspin_delay_ms\`;
-- 三侧语义一致:**正数 = 该侧更晚出声,负数 = 该侧更早出声**;
-- 取值范围 ±30000ms,步进 10ms;
-- **AP1 与 AP2 为什么要分开**:AP1 走 44.1kHz 重采样,AirPlay 2 走 48kHz 直通,两条链路的抵达延迟不是同一个数,共用一格的话调一格会同时动两台设备,谁也调不准。取值是**逐成员**的 —— 每台 AirPlay 成员按自己实际用的协议读对应那一格,不是组级开关;
-- 改 AP1 或 AP2 任一格都会**重建该组的桥**(锚点在会话建立时算死),表现为该组 AirPlay 成员约 **1~2 秒静音**;Sendspin 侧是帧级下发戳偏移,约 0.5~1 秒后生效,不中断播放。
-
-### AirPlay 2 支持情况
-- 已配对且支持 AP2 的设备走 **AP2 realtime(48kHz)**;
-- 未配对的设备**自动回落 AirPlay 1**(44.1kHz),照常能放;
-- 但**未配对的设备不会出现在可选播放器列表里,也不能加入群组** —— 半可用的设备只会在投屏那一刻才报错,不如在选择阶段就说清楚;
-- 首次使用需在「群组 / 播放器」页对该设备点「配对」,输入**设备屏幕上显示的 4 位 PIN**;配对凭证保存在服务端设备档案里,之后免 PIN;
-- **不支持 AP2 buffered 模式**(type 103 / PTP 时基):只实现 realtime,这类设备按 AirPlay 1 使用。
+1. **设备清单**：把 MA 台账里的 AirPlay 设备投影成播放器页的行（名称 / 在线 / 禁用）；
+2. **出流地址**：\`createPlayer()\` 返回 MA 协议播放器，\`mint\` 只铸一枚**无状态签名地址** \`/rest/membuf/<token>\`（同一首歌恒定，跨进程/跨重启有效）。**音频字节仍由本进程提供**，在请求时现取；MA 拉流后推给设备；
+3. **重新扫描**：让 MA **真的查一轮**（唤醒窗口 → 逐台定向查询 + TCP 探活），再重拉台账。本进程绝不启动 mDNS 浏览器。
 
 ### 说明
-- **始终启用**:内置渲染器一律不可停用(2026-11-27 裁决);发现 / 子进程 / 设备注册随进程常驻;
-- 设备需支持 AirPlay 1 (RAOP,RTSP + RSA);常见的有源音箱 / 回音壁基本都支持,个别实现存在差异,遇异常可在群组页先禁用 / 删除设备排查;
-- 已测设备见 CHANGELOG;AP2 首次使用建议在群组页做一次延迟标定(各设备解码缓冲不一致);
-- 音频由服务器端 ffmpeg 解码后转码(无需设备支持音源格式)。`,
+- 未配置 MA 时不输出任何设备、播放器页为空，请先到「Music Assistant 渲染后端」插件填写地址与 Token；
+- 设备的启用/禁用、删除、改名走协议中立的 \`/v1/peers/:peerId\` 端点；
+- AP2 配对、抖动缓冲深度、加密模式、RAOP 密码、hires 等旋钮都是 **MA provider 的配置项**，请在 MA 侧调整；
+- 采样率与编码由 MA 的 output plan 决定，本插件不提供这些选项。`,
 };
 
 export const airplayRendererPlugin: RendererPlugin = {
@@ -147,7 +102,8 @@ export const airplayRendererPlugin: RendererPlugin = {
   },
   /**
    * 阶段 5.4 / V19:设备健康。三种「不出声」在这里可区分:
-   * - 禁用 → disabled;AP2 未配对 → needsSetup + ap2-unpaired;mDNS 不在线 → offline。
+   * - 禁用 → disabled;台账不在线 → offline。配对/加密归 MA provider，这里不再有
+   *   「AP2 未配对」这个准备项。
    * 只读设备视图,不发起网络探测(health 查询每 5s 一次)。
    */
   getDeviceHealth(deviceId: string) {

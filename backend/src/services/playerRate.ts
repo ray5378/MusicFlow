@@ -109,8 +109,8 @@ export function classifySourceBits(raw: unknown): number | null {
 }
 
 /**
- * 归一化**探测**值：设备宣告什么就信什么（ESPHome `sample_rate` 允许 16000~96000
- * 的任意整数，不限于我们的五档），只挡明显非法的值。取不到 → null。
+ * 归一化**探测**值：设备宣告什么就信什么（允许 16000~96000 的任意整数，不限于我们
+ * 的五档），只挡明显非法的值。取不到 → null。
  */
 export function normalizeProbedRate(raw: unknown): number | null {
   if (raw === null || raw === undefined || raw === "") return null;
