@@ -7,7 +7,8 @@
 //   ① 目录不存在；
 //   ② backend/src 里不再出现指向该子树的 import 说明符（静态 / 动态 / 副作用式）。
 //
-// 删除按 airplay → dlna → sendspin 推进，每完成一条就把目录加进 REMOVED_DIRS。
+// 删除按 airplay → dlna → sendspin 推进；MA-Only 落地后，为 native 渲染器服务的
+// 进程隔离宿主（playerHost / rendererHost）也一并删除，加入 REMOVED_HOST_DIRS。
 // 用法：cd backend && node scripts/check-native-tree-removed.mjs
 import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
@@ -19,8 +20,13 @@ const SRC = join(ROOT, "backend/src");
 /** 已整树删除的协议子树（相对 backend/src）。 */
 const REMOVED_DIRS = ["services/airplay", "services/dlna", "services/sendspin"];
 
+/** 为 native 渲染器服务的进程隔离宿主，随 native 退役一并删除（v5.1.2）。 */
+const REMOVED_HOST_DIRS = ["services/playerHost", "services/rendererHost"];
+
+const ALL_REMOVED = [...REMOVED_DIRS, ...REMOVED_HOST_DIRS];
+
 /** 每棵子树一条说明符正则：`…/airplay/…` / `…/sendspin/…`（静态 / 动态 / 副作用 import）。 */
-const SPECS = REMOVED_DIRS.map((rel) => {
+const SPECS = ALL_REMOVED.map((rel) => {
   const name = rel.split("/").pop();
   return new RegExp(
     `(?:from\\s+|import\\s*\\(\\s*|import\\s+)["'][^"']*(?:^|/)${name}/`,
@@ -29,7 +35,7 @@ const SPECS = REMOVED_DIRS.map((rel) => {
 
 const problems = [];
 
-for (const rel of REMOVED_DIRS) {
+for (const rel of ALL_REMOVED) {
   if (existsSync(join(SRC, rel))) problems.push(`目录仍存在: backend/src/${rel}`);
 }
 
@@ -61,5 +67,5 @@ if (problems.length) {
   process.exit(1);
 }
 console.log(
-  `✓ 已删除的 native 子树未复活（${REMOVED_DIRS.join(", ")}；扫描 ${files.length} 文件）`,
+  `✓ 已删除的 native 子树未复活（${ALL_REMOVED.join(", ")}；扫描 ${files.length} 文件）`,
 );

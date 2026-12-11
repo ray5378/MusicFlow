@@ -34,7 +34,6 @@ export default defineConfig({
       "src/batch/child.ts",
       "src/plugins/sandboxWorker.ts",
       "src/plugins/hotReload.ts",
-      "src/services/rendererHost/childBootstrap.ts",
     ],
       reporter: ["text", "lcov"],
       reportsDirectory: "coverage",
