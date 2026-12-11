@@ -29,7 +29,7 @@ import { refreshPlaylistCounts } from "../../services/plugin/shared.js";
 import { resolveCastToken, resolveCastSession } from "../../services/castSession.js";
 import { resolveRawStreamToken, loopbackBase, loopbackRawStreamUrl } from "../../services/source/loopbackStream.js";
 import { isBlockedCoverProxyUrl } from "../../utils/ssrf.js";
-import { findFallbackStream, resolveRemoteStreamUrl, markUnplayable } from "../../services/source/online/streamFallback.js";
+import { findFallbackStream, resolveRemoteStreamUrl, markUnplayable, getCachedPlayability } from "../../services/source/online/streamFallback.js";
 import { resolvePreferredSong } from "../../services/source/preferredSource.js";
 // 出流与后台预取**共用同一份**源解析推导(见 services/source/networkInput.ts 文件头)。
 import { resolveLocalFilePath, resolveNetworkInput, getWebDAVUrl } from "../../services/source/networkInput.js";
@@ -2949,6 +2949,20 @@ const MEMBUF_MISS_HEAD_WAIT_MS = (() => {
   return v > 0 ? Math.min(v, 3000) : 800;
 })();
 
+/** 源是否已**终态不可得**（unplayable 负缓存，TTL 2h，只在「所有平台都没有可播候选」时写）。
+ *  B1 2026-12-11：240 实测一首已判死的歌被 membuf 请求了 4 次，每次都是
+ *  `miss → 800ms 等待 → 源侧直出 → resolve all-failed`，共空转 5.8s，而且每次都打
+ *  「⇒ 源侧流式直出」的 WARN —— 那条 WARN 的意思是「有源但慢」，对死源是假信号，
+ *  排障时会被带偏。判死是明确终态，直接 502 让 MA 尽早跳过，不占 resolve 并发。
+ *  导出仅供测试直调（路由内联调用）。 */
+export function memStreamSourceDead(songId: string): boolean {
+  try {
+    return getCachedPlayability(songId) === "unplayable";
+  } catch {
+    return false; // 负缓存读失败一律按「可播」处理，不能因此把歌判死
+  }
+}
+
 restRoutes.get("/membuf/:token", async (c) => {
   const token = c.req.param("token");
   const { resolveMemStream } = await import("../../services/source/bufferedFetch.js");
@@ -2959,6 +2973,12 @@ restRoutes.get("/membuf/:token", async (c) => {
   const { resolveStableStreamToken } = await import("../../services/source/stableStreamToken.js");
   const stable = resolveStableStreamToken(token, "mem");
   if (!stable) return c.text("Invalid or expired membuf token", 403);
+  // [B1 2026-12-11] 源已终态不可得 ⇒ 立即 502，**不要**先挂 800ms 再直出再 all-failed。
+  // 位置必须在 ensureSongMemStream 之前（结构锁 tests/rest/membufDeadSource.test.ts）。
+  if (memStreamSourceDead(stable.songId)) {
+    log.info(`[membuf] 稳定地址 miss 但源已判死(unplayable) song=${stable.songId} ⇒ 502 不复源`);
+    return c.text("Source unavailable", 502);
+  }
   // [P2 2026-12-11] 有界等待 + 源侧流式直出：整曲缓冲此刻还没落地时，**不再**把响应
   // 阻塞到整曲下载完成。240 实测：68MB 整曲回源 3.5s，而这 3.5s 里 MA 的 ffmpeg
   // 拿不到首字节 ⇒ 用户听到的「曲中静音几秒」放大器就是这一步。
