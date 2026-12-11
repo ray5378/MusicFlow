@@ -34,6 +34,12 @@ import { resolvePreferredSong } from "../../services/source/preferredSource.js";
 // 出流与后台预取**共用同一份**源解析推导(见 services/source/networkInput.ts 文件头)。
 import { resolveLocalFilePath, resolveNetworkInput, getWebDAVUrl } from "../../services/source/networkInput.js";
 import { parseSongPath } from "../../utils/localSourceProbe.js";
+// 方案A(2026-12-11)：渐进填充容器。这里**静态**导入两个同步入口 —— 路由必须在
+// 发出响应的同一 tick 决定「复用已有填充 / 新开一条 / 并发已满(502)」，动态 import
+// 会把这段判定推到微任务之后，且失败态判定必须是同步的。
+// bufferedFetch 不 import 本层(分层单向)，静态导入无环。
+import { getMemFill, startMemFill } from "../../services/source/bufferedFetch.js";
+import type { MemFill } from "../../services/source/bufferedFetch.js";
 import {
   bindLoopbackBase,
   judgePrefetchedBuffer,
@@ -2940,13 +2946,13 @@ restRoutes.get("/download", permMiddleware(PERM.LIBRARY_STREAM), async (c) => {
 // ②无状态签名 token(MA 队列项专用 —— 必须跨重启恒定,否则 MA 重启后恒 403,
 //   见 services/source/stableStreamToken.ts 与文档 §7.1-G)。
 
-/** miss 分支的首字节等待窗口：给「整曲已在途且快落地」留机会，不让常态回源拖住 ffmpeg。
- *  取值口径与 `/rest/stream` 的 `STREAM_BUFFER_HEAD_WAIT_MS`(6s) 不同 —— 这里是
- *  **已经在播的曲目**重连(seek/输出方案变化)，音频正在等，窗口必须更短。
- *  env `MEMBUF_MISS_HEAD_WAIT_MS` 可覆盖，钳 ≤ 3000ms。 */
-const MEMBUF_MISS_HEAD_WAIT_MS = (() => {
-  const v = Number(process.env.MEMBUF_MISS_HEAD_WAIT_MS);
-  return v > 0 ? Math.min(v, 3000) : 800;
+/** 填充流的第一块字节等待窗口(方案A 2026-12-11)。
+ *  填充是**边下边发**：响应头必须在第一块字节到达后才发(否则等于先发 200 再挂空响应，
+ *  客户端只能看到「连着但没数据」)。窗口内拿不到首字节 ⇒ 直接 502，让 MA 尽早重试/跳过。
+ *  取值口径：源 resolve(本地/网盘 probe) 实测 1.2~1.4s，留 5 倍余量；env 可覆盖，钳 ≤ 15000ms。 */
+const MEM_FILL_HEAD_WAIT_MS = (() => {
+  const v = Number(process.env.MEMBUF_FILL_HEAD_WAIT_MS);
+  return v > 0 ? Math.min(v, 15_000) : 8_000;
 })();
 
 /** 源是否已**终态不可得**（unplayable 负缓存，TTL 2h，只在「所有平台都没有可播候选」时写）。
@@ -2973,136 +2979,64 @@ restRoutes.get("/membuf/:token", async (c) => {
   const { resolveStableStreamToken } = await import("../../services/source/stableStreamToken.js");
   const stable = resolveStableStreamToken(token, "mem");
   if (!stable) return c.text("Invalid or expired membuf token", 403);
-  // [B1 2026-12-11] 源已终态不可得 ⇒ 立即 502，**不要**先挂 800ms 再直出再 all-failed。
+  // [B1 2026-12-11] 源已终态不可得 ⇒ 立即 502，**不要**先挂等待窗口再去试源。
   // 位置必须在 ensureSongMemStream 之前（结构锁 tests/rest/membufDeadSource.test.ts）。
   if (memStreamSourceDead(stable.songId)) {
     log.info(`[membuf] 稳定地址 miss 但源已判死(unplayable) song=${stable.songId} ⇒ 502 不复源`);
     return c.text("Source unavailable", 502);
   }
-  // [P2 2026-12-11] 有界等待 + 源侧流式直出：整曲缓冲此刻还没落地时，**不再**把响应
-  // 阻塞到整曲下载完成。240 实测：68MB 整曲回源 3.5s，而这 3.5s 里 MA 的 ffmpeg
-  // 拿不到首字节 ⇒ 用户听到的「曲中静音几秒」放大器就是这一步。
-  //   - 短窗口内落地 → 走内存直出（最优：后续 Range/seek 全在内存里）；
-  //   - 超时 → 立刻按源直出字节流（边下边发，首字节 <100ms）；后台的整曲缓冲
-  //     **继续跑完并登记**，供 MA 后续重连/seek 时命中内存。
-  const pending = ensureSongMemStream(stable.songId);
-  const early = await raceMemStreamDeadline(pending, MEMBUF_MISS_HEAD_WAIT_MS);
-  if (early) return serveMemStreamResponse(c, early);
-  // 超时：不 await（那正是要消除的阻塞），只吞掉可能的异常回到原始流。
-  void pending.catch(() => {});
-  log.warn(`[membuf] 稳定地址 miss 未在 ${MEMBUF_MISS_HEAD_WAIT_MS}ms 内落地 song=${stable.songId} ⇒ 源侧流式直出`);
-  return serveSongRawResponse(c, stable.songId);
+  // [方案A 2026-12-11] **单一出流链路**：完整条目 → 内存字节；否则开始(或加入)渐进填充，
+  // 由同一个 `serveMemStreamResponse` 按「已到达字节」出流。
+  //   · 首字节 = 源首字节，**不**等整曲(那是静音放大器)；
+  //   · 源只读一次(过去直出 + 后台整曲回源是两遍)；
+  //   · 填充完成自动登记，后续 Range/seek 命中同一份内存字节。
+  const ready = await ensureSongMemStream(stable.songId);
+  if (ready) return serveMemStreamResponse(c, ready);
+  const fill = startSongMemFill(stable.songId);
+  if (!fill) {
+    log.warn(`[membuf] 并发填充已满 song=${stable.songId} ⇒ 502(让 MA 重试)`);
+    return c.text("Source busy", 502);
+  }
+  return serveMemStreamResponse(c, { fill });
 });
 
-/** 与截止时间赛跑：窗口内落地返回条目，超时返回 null（**不**取消原 promise）。 */
-async function raceMemStreamDeadline<T>(
-  p: Promise<T | null>,
+/** 等填充流的第一块字节(响应头必须在拿到字节之后才发，见 MEM_FILL_HEAD_WAIT_MS)。 */
+async function waitFillHead(
+  fill: MemFill,
   ms: number,
-): Promise<T | null> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const timeout = new Promise<null>((resolve) => {
-    timer = setTimeout(() => resolve(null), ms);
-    (timer as any).unref?.();
+): Promise<"data" | "error" | "timeout"> {
+  if (fill.error) return "error";
+  if (fill.received > 0 || fill.ended) return "data";
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (r: "data" | "error" | "timeout") => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      fill.waiters.delete(wake);
+      resolve(r);
+    };
+    const wake = () => finish(fill.error ? "error" : "data");
+    const timer = setTimeout(
+      () => finish(fill.received > 0 ? "data" : fill.error ? "error" : "timeout"),
+      ms,
+    );
+    (timer as { unref?: () => void }).unref?.();
+    fill.waiters.add(wake);
   });
-  try {
-    return await Promise.race([p, timeout]);
-  } finally {
-    if (timer) clearTimeout(timer);
-  }
 }
 
-/** 原始字节出流的公共响应头。Range 口径与 `serveMemStreamResponse` 同源。
- *  （结构锁要求 Range 响应头在 membuf 段内只声明一次，故此处用常量而非重复字面量，
- *  见 tests/rest/rawPrefetchHit.test.ts「membuf 出流单一真源」。） */
-const RAW_BYTE_RANGE = "bytes";
-const RAW_BASE_HEADERS: Record<string, string> = {
-  "Accept-Ranges": RAW_BYTE_RANGE,
-  "Cache-Control": "no-cache",
-  "X-MusicFlow-Raw": "1",
-};
-
-/** 不经内存缓冲的**原始字节流式直出**（`/rest/membuf` miss 的兜底通道）。
- *
- *  与 `serveMemStreamResponse` 的区别只有数据来源：那边是内存里已完整的整曲，
- *  这边是**源侧可读流**（本地文件 / SMB 回环 / WebDAV / web 直链），边下边发。
- *  保留 Range 语义（ffmpeg 输入定位要靠它），MIME 与 membuf 同口径。
- *
- *  ⚠️ 这是「已缓冲优先」策略的回退支路，不是第二条投流出口：
- *  MA 拿到的永远只有 `/rest/membuf/<签名>` 一个 URL（见 renderers 的 mint）。
- *  ⚠️ 定义位置必须留在 membuf 路由之后（P2-6 结构锁只扫 /stream 与 /dlna/stream 段）。
- *  ⚠️ 导出仅供测试直调（缺 HTTP 上下文时验证 200/206/416 与字节一致性）；生产只有
- *     `/rest/membuf` 的 miss 分支一个调用方。
- */
-export async function serveSongRawResponse(c: any, songId: string): Promise<Response> {
-  const { resolvePlayableRow, resolveRowInput } = await import(
-    "../../services/source/resolveAudio.js"
-  );
-  const { parseRangeHeader } = await import("../../services/source/rawStreamCache.js");
-  const resolved = await resolvePlayableRow(songId);
-  const row = resolved.row;
-  if (!row) return c.text("Source unavailable", 502);
-  const inp = resolveRowInput(row);
-  if (!inp) return c.text("Source unavailable", 502);
-  const mime = MIME_MAP[row.suffix || ""] || "audio/flac";
-  const rangeHeader = c.req.header("range");
-  const range = parseRangeHeader(rangeHeader);
-
-  // ---- 网络源（SMB 回环 / WebDAV / web 直链）：把 Range 原样透传给上游 ----
-  if (/^https?:\/\//i.test(inp.input)) {
-    const headers: Record<string, string> = { ...(inp.headers || {}) };
-    if (rangeHeader) headers["Range"] = rangeHeader;
-    let res: any;
-    try {
-      res = await fetch(inp.input, { headers });
-    } catch {
-      return c.text("Source unavailable", 502);
-    }
-    if (!res.ok && res.status !== 206) return c.text("Source unavailable", 502);
-    const out: Record<string, string> = {
-      ...RAW_BASE_HEADERS,
-      "Content-Type": res.headers.get("content-type") || mime,
-      // 上游自报的 Range 能力优先(例如 SMB 回环/ WebDAV 明确拒绝分段时如实转达)。
-      "Accept-Ranges": res.headers.get("accept-ranges") || RAW_BYTE_RANGE,
-    };
-    const len = res.headers.get("content-length");
-    if (len) out["Content-Length"] = len;
-    const cr = res.headers.get("content-range");
-    if (cr) out["Content-Range"] = cr;
-    return new Response(res.body as any, { status: res.status, headers: out });
-  }
-
-  // ---- 本地文件：fs 读流 + 自算 Range（与 smbstream 同口径的 206/416） ----
-  const fs = await import("node:fs");
+/** 填充条目的 Web 流 body：把 `readMemFill` 接到响应上(边到边发)。
+ *  数据未到时生成器等待新字节；源失败/等待超时 ⇒ 流以 error 收尾(客户端判截断，
+ *  而不是「连着一动不动」)。这条流**不再**回源 —— 源只被填充器读一次。 */
+async function fillBody(
+  fill: MemFill,
+  start: number,
+  endExclusive: number,
+): Promise<ReadableStream> {
+  const { readMemFill } = await import("../../services/source/bufferedFetch.js");
   const { Readable } = await import("node:stream");
-  let total = 0;
-  try {
-    const st = await fs.promises.stat(inp.input);
-    if (!st.isFile()) return c.text("Source unavailable", 502);
-    total = st.size;
-  } catch {
-    return c.text("Source unavailable", 502);
-  }
-  const base: Record<string, string> = { ...RAW_BASE_HEADERS, "Content-Type": mime };
-  if (range && range.start >= 0) {
-    const end = range.end === null || range.end === undefined ? total - 1 : Math.min(range.end, total - 1);
-    if (range.start >= total || range.start > end) {
-      return new Response(null, { status: 416, headers: { "Content-Range": `bytes */${total}` } });
-    }
-    const rs = fs.createReadStream(inp.input, { start: range.start, end });
-    return new Response(Readable.toWeb(rs) as any, {
-      status: 206,
-      headers: {
-        ...base,
-        "Content-Length": String(end - range.start + 1),
-        "Content-Range": `bytes ${range.start}-${end}/${total}`,
-      },
-    });
-  }
-  const rs = fs.createReadStream(inp.input);
-  return new Response(Readable.toWeb(rs) as any, {
-    status: 200,
-    headers: { ...base, "Content-Length": String(total) },
-  });
+  return Readable.toWeb(Readable.from(readMemFill(fill, start, endExclusive))) as unknown as ReadableStream;
 }
 
 /** 内存缓冲条目的 HTTP 出流(Range 支持)。**单一真源**,两条消费路径共用:
@@ -3112,27 +3046,53 @@ export async function serveSongRawResponse(c: any, songId: string): Promise<Resp
  *  ⚠️ 定义必须留在 membuf 路由**之后**:P2-6 结构锁扫 /stream 与 /dlna/stream 段,
  *  `Accept-Ranges` 属锁内禁用字样(见 tests/rest/pipelineContract.test.ts)。
  *  @param c Hono context(只读 range 头)
- *  @param entry membuf 条目(整曲原始字节 + mime)
+ *  @param source 完整条目(整曲字节 + mime) 或 填充中条目(边到边发的同一份字节)
  */
 async function serveMemStreamResponse(
   c: any,
-  entry: { buf: Buffer; mime?: string },
+  source: { buf: Buffer; mime?: string } | { fill: MemFill },
 ): Promise<Response> {
   const { parseRangeHeader } = await import("../../services/source/rawStreamCache.js");
-  const total = entry.buf.length;
+  const isFill = "fill" in source;
+  const fill = isFill ? source.fill : undefined;
+  // 填充流：先等第一块字节再发头(见 MEM_FILL_HEAD_WAIT_MS 的口径)。
+  if (fill) {
+    const head = await waitFillHead(fill, MEM_FILL_HEAD_WAIT_MS);
+    if (head === "error") {
+      log.warn(`[membuf] 填充在首字节前失败 song=${fill.songId} reason=${fill.error} ⇒ 502`);
+      return new Response("Source unavailable", { status: 502 });
+    }
+    if (head === "timeout") {
+      const { abortMemFill } = await import("../../services/source/bufferedFetch.js");
+      abortMemFill(fill, "head-timeout");
+      log.warn(`[membuf] 填充 ${MEM_FILL_HEAD_WAIT_MS}ms 内无首字节 song=${fill.songId} ⇒ 502`);
+      return new Response("Source unavailable", { status: 502 });
+    }
+    log.info(
+      `[membuf] 渐进填充出流 song=${fill.songId} 首字节就绪 bytes=${fill.received}` +
+        `${fill.total !== undefined ? `/${fill.total}` : "(总长未知)"}`,
+    );
+  }
+  const mime = isFill ? fill!.mime : source.mime;
+  // 填充中总长可能未知(上游 chunked)：此时 total 记 undefined，不发 Content-Length /
+  // Content-Range（HTTP 走分块），也不做 206 —— 非法头比「整段 200」更糟。
+  const total = isFill ? (fill!.ended ? fill!.received : fill!.total) : source.buf.length;
   const base: Record<string, string> = {
     "Accept-Ranges": "bytes",
     "Cache-Control": "no-cache",
     "X-MusicFlow-MemBuf": "1",
-    ...(entry.mime ? { "Content-Type": entry.mime } : {}),
+    ...(mime ? { "Content-Type": mime } : {}),
   };
   const range = parseRangeHeader(c.req.header("range"));
-  if (range && range.start >= 0) {
+  if (range && range.start >= 0 && total !== undefined) {
     const end = range.end === null || range.end === undefined ? total - 1 : Math.min(range.end, total - 1);
     if (range.start >= total || range.start > end) {
       return new Response(null, { status: 416, headers: { "Content-Range": `bytes */${total}` } });
     }
-    return new Response(new Uint8Array(entry.buf.subarray(range.start, end + 1)), {
+    const body = isFill
+      ? await fillBody(fill!, range.start, end + 1)
+      : new Uint8Array(source.buf.subarray(range.start, end + 1));
+    return new Response(body as any, {
       status: 206,
       headers: {
         ...base,
@@ -3141,26 +3101,37 @@ async function serveMemStreamResponse(
       },
     });
   }
-  return new Response(new Uint8Array(entry.buf), { status: 200, headers: { ...base, "Content-Length": String(total) } });
+  const body = isFill
+    ? await fillBody(fill!, 0, total === undefined ? Number.MAX_SAFE_INTEGER : total)
+    : new Uint8Array(source.buf);
+  const headers: Record<string, string> = { ...base };
+  if (total !== undefined) headers["Content-Length"] = String(total);
+  return new Response(body as any, { status: 200, headers });
 }
 
 // ==================== 稳定地址取字节(2026-12-08) ====================
 // `/rest/membuf/<签名 token>` 的 miss 分支:URL 只带 songId,字节在这里现取。
-// 顺序与旧 mint 完全一致(预取命中 → 内存直出;miss → 整曲回源并登记内存),
-// 只是把时机从「mint 时」挪到「请求时」—— 这正是「跨重启有效」的来源。
-// ⚠️ 必须单飞:MA 拉不到流时每 10s 重试一次,并发多份整曲下载会把上游打满。
-const songMemInflight = new Map<string, Promise<{ buf: Buffer; mime?: string } | null>>();
+// 方案A(2026-12-11)后只有**一条**出流链路:
+//   ① 完成态命中(预取 / 之前填充登记) → 内存整曲直出;
+//   ② 未命中 → 开/加入渐进填充(按条目实例单飞),边到边发,填充完自动登记。
+// 过去②走的是「源侧流式直出」+ 后台整曲回源 = 同一首歌读两遍;现在源只读一次。
+// ⚠️ 必须单飞:MA 拉不到流时每 10s 重试一次,并发多份填充会把上游打满。
+// 每个填充条目**实例**最多一个驱动器。按 songId 记账会漏一种(单测与 240 同款):
+// 条目被清扫摘除后同一首歌的请求会新建条目，而旧 promise 尚未 settle ⇒ 新条目
+// 永远没人驱动，首字节窗口耗尽后变成假 502。
+const drivenFills = new WeakSet<MemFill>();
 // 回源登记的随机 token 按 songId 记住(2026-12-10)。
-// 只靠 `songMemInflight` 挡不住这一种:MA 的 Queue Flow 会对同一条 URL 连着发多次
-// Range(240 实测 500ms 内 3 次),而前一次的 inflight 在几百毫秒内就完成了 —— 后到的
+// 只靠「按曲目单飞」挡不住这一种:MA 的 Queue Flow 会对同一条 URL 连着发多次
+// Range(240 实测 500ms 内 3 次),前一次的填充可能已经完成并从填充表摘除 —— 后到的
 // 请求既 inflight miss、`prefetchToken(songId)` 也 miss(这条路径不在预取缓存里),
 // 于是整曲 15MB 被反复回源。这里把登记出来的 token 记下来,后续请求直接命中内存表。
-// 条目被 TTL 回收时 resolveMemStream 返回 null,这里顺手清掉那条映射(见下)。
+// 条目被回收时 resolveMemStream 返回 null,这里顺手清掉那条映射(见下)。
 const songMemTokens = new Map<string, string>();
 const SONG_MEM_TOKEN_MAX = 64;
 
+/** 完成态查询(**不触发任何下载**):预取命中 / 之前填充登记出来的条目。 */
 async function ensureSongMemStream(songId: string): Promise<{ buf: Buffer; mime?: string } | null> {
-  const [{ prefetchToken }, { resolveMemStream, registerMemStream }] = await Promise.all([
+  const [{ prefetchToken }, { resolveMemStream }] = await Promise.all([
     import("../../services/source/prefetchCache.js"),
     import("../../services/source/bufferedFetch.js"),
   ]);
@@ -3176,40 +3147,98 @@ async function ensureSongMemStream(songId: string): Promise<{ buf: Buffer; mime?
     if (known) return known;
     songMemTokens.delete(songId);
   }
-  const pending = songMemInflight.get(songId);
-  if (pending) return pending;
-  const task = (async () => {
-    const { resolvePlayableRow, fetchRowBytes } = await import("../../services/source/resolveAudio.js");
-    const resolved = await resolvePlayableRow(songId);
+  return null;
+}
+
+/** 开/加入该曲的渐进填充。返回 null = 并发到上限(调用方 502，让 MA 重试)。
+ *  失败态条目也原样返回：由 serveMemStreamResponse 依 `fill.error` 直接 502，
+ *  **不**再对同一个死源重试(与 B1 的 unplayable 负缓存互补，覆盖「非终态但暂时取不到」)。
+ *  导出仅供测试直调(生产只有 membuf 路由一个调用方)。 */
+export function startSongMemFill(songId: string): MemFill | null {
+  const exist = getMemFill(songId);
+  if (exist) {
+    // 已有条目(在填/已填/失败)都不再开第二份源流；但必须确认它**有驱动器**：
+    // 条目被清扫摘除后重建、或登记完成而 sweep 尚未摘除时，直接 return 会让这条
+    // 请求干等到首字节窗口耗尽 ⇒ 假 502（stableStreamRoute 单测可稳定复现）。
+    driveFillOnce(exist);
+    return exist;
+  }
+  const fill = startMemFill(songId);
+  if (!fill) return null;
+  driveFillOnce(fill);
+  return fill;
+}
+
+/** 每个填充条目**实例**最多一个驱动器(按对象身份，不按 songId)。 */
+function driveFillOnce(fill: MemFill): void {
+  if (drivenFills.has(fill)) return;
+  drivenFills.add(fill);
+  void driveSongMemFill(fill).catch(() => { /* 失败已写进 fill.error，不向调用栈抛 */ });
+}
+
+/** 填充器：源**只读一次**，每块追加进 fill(读者立刻可取)。 */
+async function driveSongMemFill(fill: MemFill): Promise<void> {
+  const [{ resolvePlayableRow, resolveRowInput }, bf] = await Promise.all([
+    import("../../services/source/resolveAudio.js"),
+    import("../../services/source/bufferedFetch.js"),
+  ]);
+  try {
+    const resolved = await resolvePlayableRow(fill.songId);
     if (!resolved.row) {
-      log.warn(`[membuf] 稳定地址回源失败 song=${songId} reason=${resolved.reason}`);
-      return null;
+      log.warn(`[membuf] 填充回源失败 song=${fill.songId} reason=${resolved.reason}`);
+      bf.abortMemFill(fill, `resolve:${resolved.reason || "null"}`);
+      return;
     }
     const row = resolved.row;
-    const bytes = await fetchRowBytes(row);
-    if (!bytes || bytes.length === 0) {
-      log.warn(`[membuf] 稳定地址回源 0 字节 song=${songId} row=${row.id}`);
-      return null;
+    const inp = resolveRowInput(row);
+    if (!inp) {
+      bf.abortMemFill(fill, "no-input");
+      return;
     }
-    const mime = MIME_MAP[row.suffix || ""] || "audio/flac";
-    // 登记一次,后续 Range 重连(seek / 输入定位)走内存,不再回源。
-    const token = registerMemStream(bytes, mime, { songId });
-    if (token) {
-      // 记住 songId → token:MA 的 Queue Flow 会分段重连同一条 URL,记下来才能命中内存。
-      songMemTokens.delete(songId);
-      songMemTokens.set(songId, token);
+    fill.mime = MIME_MAP[row.suffix || ""] || "audio/flac";
+    if (/^https?:\/\//i.test(inp.input)) {
+      const res = await fetch(inp.input, { headers: inp.headers || {} });
+      if (!res.ok && res.status !== 206) {
+        bf.abortMemFill(fill, `http:${res.status}`);
+        return;
+      }
+      const len = Number(res.headers.get("content-length") || 0);
+      if (len > 0) fill.total = len;
+      if (res.body) {
+        for await (const chunk of res.body as unknown as AsyncIterable<Uint8Array>) {
+          bf.appendMemFill(fill, Buffer.from(chunk));
+        }
+      }
+    } else {
+      const fs = await import("node:fs");
+      const st = await fs.promises.stat(inp.input);
+      fill.total = st.size;
+      // 256KB 块：与 memStreams 的读取粒度同量级，252MB/s 级局域网下首块延迟可忽略。
+      const rs = fs.createReadStream(inp.input, { highWaterMark: 256 * 1024 });
+      for await (const chunk of rs) bf.appendMemFill(fill, chunk as Buffer);
+    }
+    if (fill.received === 0) {
+      bf.abortMemFill(fill, "empty");
+      return;
+    }
+    bf.finishMemFill(fill);
+    // 记住 songId → 登记 token：填充完成后的 Range 重连直接命中内存表。
+    if (fill.readyToken) {
+      songMemTokens.delete(fill.songId);
+      songMemTokens.set(fill.songId, fill.readyToken);
       if (songMemTokens.size > SONG_MEM_TOKEN_MAX) {
         const oldest = songMemTokens.keys().next().value;
         if (oldest) songMemTokens.delete(oldest);
       }
     }
     log.info(
-      `[membuf] 稳定地址回源 song=${songId} bytes=${bytes.length} mime=${mime} 登记=${token ? "ok" : "无空位(直出)"}`,
+      `[membuf] 渐进填充完成 song=${fill.songId} bytes=${fill.received} mime=${fill.mime} 登记=${fill.readyToken ? "ok" : "无空位(留在填充表供读)"}`,
     );
-    return (token ? resolveMemStream(token) : null) ?? { buf: bytes, mime };
-  })().finally(() => songMemInflight.delete(songId));
-  songMemInflight.set(songId, task);
-  return task;
+  } catch (e) {
+    const reason = (e as Error)?.message || String(e);
+    bf.abortMemFill(fill, `read:${reason}`);
+    log.warn(`[membuf] 渐进填充读取失败 song=${fill.songId} reason=${reason}`);
+  }
 }
 
 // ==================== SMB 回环出流 ====================

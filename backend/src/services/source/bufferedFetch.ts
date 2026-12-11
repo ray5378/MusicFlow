@@ -567,6 +567,188 @@ export function registerMemStream(
   return token;
 }
 
+// ==================== 渐进式内存流(方案A 2026-12-11) ====================
+// 背景：`/rest/membuf` 在条目还没落地时，过去走「源侧流式直出」这条**独立出流实现**
+// (serveSongRawResponse)。它的代价是同一首歌被源读两遍：直出自己拉一遍，后台的
+// ensureSongMemStream 又拉一遍整曲(240 实测日志 21:56:28 直出 → 21:56:30 回源登记)，
+// 而且「直出」这条 WARN 会让排障把「有源但慢」与「源已判死」混在一起。
+// 现在把「字节从哪来」收敛成**一份内存字节**：条目支持「填充中」状态，源侧单次流式读,
+// 每到一块就追加进条目并唤醒正在等该区间的读者。
+//   · 首字节 = 源首字节(不含 resolve/probe 的固定成本)，**不是**整曲时间 ——
+//     后者正是「曲中静音几秒」的放大器(240 实测整曲 68MB 3.5s 全空白);
+//   · 后续 Range 命中同一份字节，源只读一次；
+//   · 填充完成即登记进 memStreams，之后按常规内存条目出流(单一出流真源)。
+/** 同时在填的条目上限：多设备并发时防止把上游与内存预算打满(超出 ⇒ 502，让 MA 重试)。 */
+export const MEM_FILL_MAX_ACTIVE = 4;
+/** 单条填充的最长存活：源挂死时由清扫标死，读者拿到 error 而不是永久挂住。 */
+export const MEM_FILL_MAX_MS = 120_000;
+/** 失败态驻留：避免每个请求都把同一个死源重试一遍(与 B1 的 unplayable 负缓存互补)。 */
+export const MEM_FILL_FAIL_TTL_MS = 30_000;
+/** 读者等待新字节的上限：超时抛错让这条连接收尾(客户端重连会命中已到达的部分)。 */
+export const MEM_FILL_STALL_MS = 30_000;
+
+export interface MemFill {
+  songId: string;
+  mime?: string;
+  /** 已知总字节(本地 stat / 上游 content-length)。undefined = 不可知 ⇒ 不发 Content-Length。 */
+  total?: number;
+  chunks: Buffer[];
+  /** 与 chunks 平行的起始偏移，读侧据此定位起始块。 */
+  chunkStarts: number[];
+  received: number;
+  /** 源已读完(字节完整)。 */
+  ended: boolean;
+  /** 失败原因(源 resolve 失败 / HTTP 非 2xx / 读流抛错)。 */
+  error?: string;
+  startedAt: number;
+  /** 被读者取用过的时间(仅未登记的完成条目需要按空闲回收)。 */
+  lastReadAt?: number;
+  /** 有新字节或状态变化时唤醒的等待者。 */
+  waiters: Set<() => void>;
+  /** 完成登记后的内存条目 token；腾不出空位时为 undefined(仍可继续从本对象读)。 */
+  readyToken?: string;
+}
+
+const memFills = new Map<string, MemFill>();
+
+/** 取填充条目(命中即记一次取用)。已失败/已超时的条目也返回，由调用方决定 502。 */
+export function getMemFill(songId: string): MemFill | undefined {
+  const f = memFills.get(songId);
+  if (!f) return undefined;
+  f.lastReadAt = Date.now();
+  return f;
+}
+
+/** 正在填(未被标死)的条目数，用于并发上限。 */
+export function activeFillCount(): number {
+  let n = 0;
+  for (const f of memFills.values()) if (!f.ended && !f.error) n++;
+  return n;
+}
+
+/** 开一条填充条目。已有(含失败态)直接复用；并发到上限返回 null。 */
+export function startMemFill(songId: string): MemFill | null {
+  const exist = memFills.get(songId);
+  if (exist) return exist;
+  if (activeFillCount() >= MEM_FILL_MAX_ACTIVE) return null;
+  const f: MemFill = {
+    songId,
+    chunks: [],
+    chunkStarts: [],
+    received: 0,
+    ended: false,
+    startedAt: Date.now(),
+    lastReadAt: Date.now(),
+    waiters: new Set(),
+  };
+  memFills.set(songId, f);
+  return f;
+}
+
+function wakeFill(f: MemFill): void {
+  if (f.waiters.size === 0) return;
+  for (const fn of f.waiters) {
+    try { fn(); } catch { /* 等待者异常不影响填充 */ }
+  }
+  f.waiters.clear();
+}
+
+/** 追加一块(填充器唯一写入口)。 */
+export function appendMemFill(f: MemFill, chunk: Buffer): void {
+  if (f.ended || f.error || chunk.length === 0) return;
+  f.chunkStarts.push(f.received);
+  f.chunks.push(chunk);
+  f.received += chunk.length;
+  wakeFill(f);
+}
+
+/** 源读完：合并成整块并登记进 memStreams(后续 Range 走常规内存条目)。
+ *  登记失败(预算腾不出位)时保留本对象可读，不丢字节、也不阻塞正在读的连接。 */
+export function finishMemFill(f: MemFill): void {
+  if (f.ended) return;
+  f.ended = true;
+  const buf = f.chunks.length === 1 ? f.chunks[0]! : Buffer.concat(f.chunks, f.received);
+  const token = registerMemStream(buf, f.mime, { songId: f.songId });
+  if (token) {
+    f.readyToken = token;
+    f.chunks = [buf];
+    f.chunkStarts = [0];
+  }
+  wakeFill(f);
+}
+
+/** 标死(源失败/超时)。保留在表里 MEM_FILL_FAIL_TTL_MS 供后续请求直接 502，不重试死源。 */
+export function abortMemFill(f: MemFill, reason: string): void {
+  if (f.ended || f.error) return;
+  f.error = reason;
+  wakeFill(f);
+}
+
+/** 填充条目的字节数(未登记的完成条目参与日志口径)。 */
+export function memFillByteLength(f: MemFill): number {
+  return f.received;
+}
+
+/** 等新字节到达(或状态变化)。超时/失败抛错。 */
+function waitFillProgress(f: MemFill, off: number): Promise<void> {
+  if (f.received > off || f.ended || f.error) return Promise.resolve();
+  return new Promise<void>((resolve, reject) => {
+    let settled = false;
+    const wake = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      f.waiters.delete(wake);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      f.waiters.delete(wake);
+      reject(new Error(f.error ? `memfill:${f.error}` : "memfill:stall"));
+    }, MEM_FILL_STALL_MS);
+    (timer as any).unref?.();
+    f.waiters.add(wake);
+  });
+}
+
+/** 从 start 连续吐字节到 endExclusive(不含)。数据不足时等待；源结束且仍不足 ⇒ 正常收尾
+ *  (调用方按 Content-Length 裁剪，客户端据此判截断)；源失败/等待超时 ⇒ 抛错。 */
+export async function* readMemFill(
+  f: MemFill,
+  start: number,
+  endExclusive: number,
+): AsyncGenerator<Buffer> {
+  let off = Math.max(0, start);
+  let ci = 0;
+  while (ci < f.chunks.length && f.chunkStarts[ci]! + f.chunks[ci]!.length <= off) ci++;
+  let local = ci < f.chunks.length ? off - f.chunkStarts[ci]! : 0;
+  while (off < endExclusive) {
+    if (f.error) throw new Error(`memfill:${f.error}`);
+    if (ci >= f.chunks.length) {
+      if (f.ended) return;
+      await waitFillProgress(f, off);
+      continue;
+    }
+    const chunk = f.chunks[ci]!;
+    const take = Math.min(chunk.length - local, endExclusive - off);
+    if (take > 0) {
+      yield chunk.subarray(local, local + take);
+      off += take;
+      local += take;
+    }
+    if (local >= chunk.length) {
+      ci++;
+      local = 0;
+    }
+  }
+}
+
+/** 测试用:清空填充表。 */
+export function resetMemFillsForTest(): void {
+  memFills.clear();
+}
+
 /** 条目是否仍存活(**不续期、不写 lastReadAt**)—— 预取索引探测用。
  *  与 `resolveMemStream` 的区别:后者会把条目标记为「已消费」,进而按 120s 空闲回收;
  *  预取索引只想确认 token 还在,不能替用户把它提前判死。 */
@@ -595,9 +777,10 @@ export function resolveMemStream(
   return { buf: e.buf, mime: e.mime };
 }
 
-/** 测试用:清空注册表。 */
+/** 测试用:清空注册表(含填充表)。 */
 export function resetMemStreamsForTest(): void {
   memStreams.clear();
+  memFills.clear();
 }
 
 /** 立即回收单条内存流（**播放结束/预取桶释放**专用，2026-12-01）。
@@ -682,8 +865,36 @@ export function sweepMemStreams(now: number = Date.now()): {
   }
   let totalBytes = 0;
   for (const e of memStreams.values()) totalBytes += e.buf.length;
+  // 填充表同样要收：①填到一半源挂死 ⇒ 标死(读者随之收尾)，失败态留 FAIL_TTL 供后续 502；
+  // ②已完成且登记成功的 ⇒ 摘除(后续走 memStreams)；③登记失败但仍可读的 ⇒ 按空闲回收，
+  //   否则「预算腾不出位的整曲」会永远挂在一个不被统计的 Map 里。
+  let reapedFills = 0;
+  for (const [sid, f] of memFills) {
+    if (f.ended) {
+      const idleAt = f.lastReadAt ?? f.startedAt;
+      if (f.readyToken || now - idleAt > MEM_STREAM_IDLE_RECYCLE_MS) {
+        memFills.delete(sid);
+        reapedFills++;
+      }
+      continue;
+    }
+    if (f.error) {
+      if (now - f.startedAt > MEM_FILL_FAIL_TTL_MS) {
+        memFills.delete(sid);
+        reapedFills++;
+      }
+      continue;
+    }
+    if (now - f.startedAt > MEM_FILL_MAX_MS) {
+      abortMemFill(f, "fill-timeout");
+      reapedFills++;
+    }
+  }
   if (removed > 0) {
     log.info(`[membuf] 清扫回收 ${removed} 条,余 ${memStreams.size} 条/${Math.round(totalBytes / MB)}MB`);
+  }
+  if (reapedFills > 0) {
+    log.info(`[membuf] 填充表清理 ${reapedFills} 条,余 ${memFills.size} 条/填 ${activeFillCount()} 中`);
   }
   return { removed, remaining: memStreams.size, totalBytes };
 }
