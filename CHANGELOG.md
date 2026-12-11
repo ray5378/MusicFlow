@@ -2,6 +2,79 @@
 
 本文件记录各版本的主要变更。版本号遵循语义化版本，仅在打 `vX.Y.Z` tag 时由 CI 构建并发布（产物：Docker 镜像）。
 
+## [5.1.5] - 2026-12-11
+
+### Fix 两处用户可见失真
+
+- **组播放器页「缓冲设置」按钮点了没反应**：`playerPage/group.ts` 仍为含 AP2 成员的组下发
+  `component:"airplay-latency"` 的动作，而前端壳只实现 `audio-output`，`openComponentDialog()`
+  对未知组件静默 `return` ⇒ 用户点击无任何反应；配套的 `ap2LatencyMs` 在设备视图里硬编码 `0`，
+  既无写入方也无读取方。动作、「AP2 缓冲批量动作」两个用例、`ap2LatencyMs`/`ap2Capable` 一并删除。
+- **AirPlay / DLNA 渲染器插件文档整篇还在讲 native**：两份 `documentation`（中英各一份）向用户描述
+  RTSP 明文信令 + RSA-OAEP + ALAC 编码、`discoverRenderers()` 走 mDNS `_raop._tcp`、
+  「AirPlay 桥消费组泵 PCM」、SSDP + SOAP 控制、`device_queues` 持久队列，以及**已在 5.1.0 删除**
+  的成员延迟补偿 `airplay_delay_ms`/`sendspin_delay_ms` 与 4 位 PIN 配对。改为 MA-Only 事实：
+  发现/配对/加密/推流/同步由 MA provider 执行，本插件只做台账投影、`/rest/membuf/<token>` 出流与
+  「重新扫描」（唤醒窗口 → MA 真查一轮）；DLNA 那侧补上唯一保留的 `POST /v1/dlna/stream-url`
+  （Flutter 客户端 SSDP 投屏用）。
+- **sendspin 插件文档与文件头**列的设备动作（音频输出、配对/重配、ESPHome 6053 桥接、批准/拒绝、
+  「添加播放器」）现在一个都不存在（`moduleActions` 与行 `actions` 均为空），改为「每台设备一行、
+  不下发动作」。
+
+### Fix 删除 native 桥接 socket 类型链 `PlayBridge`
+
+`PlayBridge` / `PlayBridgeSocket`（原 `services/sendspin/bridgeAttach.ts` 的 `BridgeSocketSpec`）
+全仓**零生产者**：唯一调用点显式传 `undefined`，`normalizePlayContext` 归一后也没有任何协议实现读取。
+整链删除：`playContext.ts` 的接口 / 上下文 `bridge` 字段 / 归一返回值、`player/types.ts` 与
+`UniversalPlayer.playMedia` 的形参、`ma/player.ts` 的 `bridgeArg`、`QueueController` cast 调用里的
+`undefined` 占位（`playMedia(item, baseUrl, startMs, opts)`）。
+
+### Fix 设备台账去 esphome / hostname 机制与占位列
+
+- **删 `airplay_devices.hap_credentials` 与 `airplay_device_state.ap2_latency_ms`**：前者只出现在建表
+  与一句注释里（HAP 配对凭据随 native 配对端点退役）；后者只写不读（设备视图恒回 `0`）。
+  `db/airplayColumns.ts` 整文件删除 —— 它存在的唯一目的就是补这一列。
+- **删 `sendspin_device_state` 的 `last_host` / `hostname` 两列**：前者服务自建 sendspin server 的
+  「拨号守卫」（`saveDeviceHost` / `getDeviceLastHost` / `isHostOfDisabledDevice`），后者服务
+  「按 ESPHome 节点名认设备身份」（`saveDeviceHostname` / `getDeviceHostname` / `normalizeHostname` /
+  `listClientIdsByHostname` / `rememberHostnameByIp` / `getHostnameByIp`）。**9 个函数全仓零调用方**
+  （唯一写入方是随 native 删除的 6053 deviceInfo 桥），`purgeDeviceArtifacts` /
+  `deleteDeviceVolumeState`（解绑清库，解绑已归 MA）同批删除。`deviceState.ts` 346 → 113 行。
+- **删 `utils/hostClock.ts` 整文件**（45 行）：host-monotonic µs ↔ 32.32 定点 NTP 换算，native RTP
+  计时用，全仓零 importer。
+- **`airplayDeviceView` 去 12 个中性占位字段**（`ap2Paired`/`ap2Only`/`supportsBuffered`/`supportsPtp`/
+  `timingCapability`/`unsupportedReason`/`passwordRequired`/`passwordConfigured`/`streamingMode`/
+  `hires`/`hiresSupported`/`encryption`）：原注释自称「保留中性值只为不打断前端既有读取」，实测前后端
+  零读取。
+- **播放器页组件白名单收窄**：`PlayerPageActionSchema.component` 由 5 个值收敛为 `audio-output`
+  （其余 `pairing` / `device-volume` / `esphome-key` / `airplay-latency` 既无生产者也无前端实现，
+  下发即静默失效）。
+
+### Fix i18n 与测试清单收口
+
+- **删 148 个孤儿 i18n 键**（中英各一份，键集合仍一致 1956）：`settings.sendspin.*` 整个命名空间
+  （25 键，对应已删的 Sendspin 配对页，实测全命名空间零引用）、`groups.sendspin*` 的配对/批准/拨号/
+  ESPHome/设备音量 65 键、`groups.airplay*` 的配对/加密/密码/传输模式/hires 与 AP2 缓冲 57 键。
+- **`tests/routes/apiScan{Read,Write}` 删 32 条已下线路由**（`/v1/dlna/devices/*`、`/v1/airplay/*`、
+  `/v1/sendspin/{clients,esphome,pairing,dial,approve,unpair}`）：这些条目此前只是断言「不存在的路径
+  返回 404」，与真实契约无关。
+- **注释对齐**：`notifications.ts` 头部（`bridgeStats` 与 60s 健康判定链早已不存在）、
+  `QueueController.registerAirPlayDevice` 的 `MUSICFLOW_AIRPLAY_BRIDGE` 回滚开关、`playerRate` 的
+  ESPHome `sample_rate`、前端 `playerTargetMeta` 的 `/rest/airplay/stream`（该路由 v5.1.0 已下线）、
+  `airplay.getDeviceHealth` 的「AP2 未配对 → needsSetup」。
+
+### 闸门
+
+- `tsc --noEmit` 与 `tsc -p tsconfig.scripts.json` 均 0 error；`run-all-guards.mjs` **34 个全 PASS**。
+- 全量 **474 文件 / 6228 用例 / 0 失败**（201.4s）；渲染器覆盖率 functions **73.49%**（阈值 72）。
+- 前端 `vue-tsc + vite build` 通过，82 文件压缩。
+
+### 运维（240 一次性）
+
+- `VACUUM INTO` 备份后：`DROP TABLE airplay_stream_tokens`（代码已无 CREATE，库里仍存 0 行）；
+  `DROP COLUMN` `airplay_devices.hap_credentials`、`airplay_device_state.ap2_latency_ms`、
+  `sendspin_device_state.{last_host,hostname}`。
+
 ## [5.1.4] - 2026-12-11
 
 ### Fix native 收尾：protocol 死树与 esphome/schema 残留
