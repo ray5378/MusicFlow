@@ -1755,6 +1755,13 @@ export class QueueController extends EventEmitter {
     }
     q.currentIndex = idx;
     q.ended = false;
+    // [P0 2026-12-11] 自切后必须**重注入本曲时长**：tracker.expectedDuration 此刻还留着
+    // **上一首**的值，曲末外推拿它做判定 ⇒ 新曲播到旧曲时长就被判 advance。240 实测：
+    // 「位置外推 284s ≥ 时长 276s」→ 提前 8s 判结束 → 重投回源 → 用户听到曲中静音几秒。
+    // 与 playCurrent / transport("play") 走同一条注入路径（flowOwned、currentIndex<0
+    // 两种例外都在 primeExpectedDuration 内部处理）。
+    const alignPlayerId = this.players.get(id)?.playerId;
+    if (alignPlayerId) this.primeExpectedDuration(alignPlayerId, id, q.items[idx]);
     this.persist(id);
     this.emit("queue_changed", id, this.snapshot(id));
     this.schedulePreProbe(id);
@@ -2446,6 +2453,22 @@ export class QueueController extends EventEmitter {
     const q = this.queues.get(deviceId);
     if (!q || q.currentIndex < 0) return;
     this.ctrls.get(deviceId)?.setExpectedDuration?.(playerId, this.flowOwned.has(deviceId) ? 0 : this.knownDuration(item));
+  }
+
+  /** 当前所有活跃队列的「在播 songId」集合。
+   *
+   *  [P1 2026-12-11] 供 `services/source/bufferedFetch` 的在播驻留使用：MA 的 ffmpeg
+   *  常一次读完整曲进自己的缓冲，此后 ≥120s 不再请求 membuf —— 空闲回收会把条目删掉，
+   *  MA 之后 seek/重连同一条 URL 时 miss，落进「整曲回源」阻塞(240 实测 3.5s 静音)。
+   *  由 `services/player/index.ts` 反向注册进 source 层，避免 source→player 的非法依赖。 */
+  nowPlayingSongIds(): Set<string> {
+    const out = new Set<string>();
+    for (const q of this.queues.values()) {
+      if (!q.isActive || q.ended || q.currentIndex < 0) continue;
+      const songId = q.items[q.currentIndex]?.songId;
+      if (songId) out.add(songId);
+    }
+    return out;
   }
 
   /** 只带 songId 的 item(HA/脚本/持久化恢复)在 cast 前补全元数据。

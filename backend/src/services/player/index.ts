@@ -1,6 +1,7 @@
 // Player 模块单例 + 接线。对照 MA:PlayerController 决策 → QueueController 切歌。
 import { PlayerController } from "./PlayerController.js";
 import { QueueController } from "./QueueController.js";
+import { setNowPlayingSongIds } from "../source/bufferedFetch.js";
 import { createLogger } from "../../utils/logger.js";
 
 const log = createLogger("player");
@@ -27,4 +28,8 @@ export function wirePlayerQueueControllers(): void {
       log.warn(`播放决策 ${decision} 处理失败`, { playerId, err: e });
     });
   };
+  // [P1 2026-12-11] 把「在播 songId」反向注入 source 层：membuf 据此让在播曲的条目
+  // 不参与 120s 空闲回收(MA 一次读完整曲后长时间不再请求 → 之后重连就 miss 回源)。
+  // 方向:player → source，单向；source 侧只持有回调，不反向 import 播放层。
+  setNowPlayingSongIds(() => qc.nowPlayingSongIds());
 }

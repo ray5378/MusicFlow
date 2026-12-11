@@ -540,16 +540,48 @@ export const MEM_STREAM_IDLE_RECYCLE_MS = 120_000;
 /** 清扫周期。 */
 export const MEM_STREAM_SWEEP_INTERVAL_MS = 60_000;
 
+// ==================== 在播曲驻留(2026-12-11) ====================
+// 背景(240 实测的「曲中静音几秒」)：MA 的 ffmpeg 常**一次读完整曲**进自己的缓冲，
+// 此后 ≥120s 不再请求 membuf —— 空闲回收把条目删掉。而 MA 之后 seek / 输出方案变化
+// 重新拉同一条 URL 时就会 miss，落进「整曲回源」阻塞(实测 3.5s 静音)。
+// 这里让**在播曲**的条目不参与空闲回收；切歌(不再在播)后自动恢复原策略，
+// 仍受 TTL 与注册表内存压力驱逐，不改变上限口径。
+// 在播集合由播放层反向注册 —— 本模块**不得** import services/player/*(分层纪律)。
+let nowPlayingSongIds: (() => Set<string>) | null = null;
+
+/** 装配「在播 songId」来源。services/player/index.ts 启动接线时调一次。 */
+export function setNowPlayingSongIds(fn: (() => Set<string>) | null): void {
+  nowPlayingSongIds = fn;
+}
+
+/** 在播条目的**绝对**驻留上限：长时间暂停/单曲循环也不会无限占内存。 */
+export const MEM_STREAM_PIN_MAX_MS = 30 * 60 * 1000;
+
+/** 取在播集合(provider 抛错绝不打打断清扫 —— 回收是兜底,不是关键路径)。 */
+function currentNowPlaying(): Set<string> | null {
+  if (!nowPlayingSongIds) return null;
+  try {
+    return nowPlayingSongIds();
+  } catch {
+    return null;
+  }
+}
+
 export function sweepMemStreams(now: number = Date.now()): {
   removed: number;
   remaining: number;
   totalBytes: number;
 } {
   const c = memCfg();
+  const pinnedSongs = currentNowPlaying();
   let removed = 0;
   for (const [k, e] of memStreams) {
     const idleAt = Math.max(e.at, e.lastReadAt ?? 0);
     const limit = e.lastReadAt !== undefined ? Math.min(c.ttlMs, MEM_STREAM_IDLE_RECYCLE_MS) : c.ttlMs;
+    // 在播曲：保留(见上方「在播曲驻留」)，但不超过 MEM_STREAM_PIN_MAX_MS。
+    if (pinnedSongs && e.songId && pinnedSongs.has(e.songId) && now - idleAt <= MEM_STREAM_PIN_MAX_MS) {
+      continue;
+    }
     if (now - idleAt > limit) {
       memStreams.delete(k);
       notifyEvicted(k, e);

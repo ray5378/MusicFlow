@@ -2939,6 +2939,16 @@ restRoutes.get("/download", permMiddleware(PERM.LIBRARY_STREAM), async (c) => {
 // 两种 token 都在 handler 内自校验:①进程内随机 token(预取/缓冲出来的回环地址);
 // ②无状态签名 token(MA 队列项专用 —— 必须跨重启恒定,否则 MA 重启后恒 403,
 //   见 services/source/stableStreamToken.ts 与文档 §7.1-G)。
+
+/** miss 分支的首字节等待窗口：给「整曲已在途且快落地」留机会，不让常态回源拖住 ffmpeg。
+ *  取值口径与 `/rest/stream` 的 `STREAM_BUFFER_HEAD_WAIT_MS`(6s) 不同 —— 这里是
+ *  **已经在播的曲目**重连(seek/输出方案变化)，音频正在等，窗口必须更短。
+ *  env `MEMBUF_MISS_HEAD_WAIT_MS` 可覆盖，钳 ≤ 3000ms。 */
+const MEMBUF_MISS_HEAD_WAIT_MS = (() => {
+  const v = Number(process.env.MEMBUF_MISS_HEAD_WAIT_MS);
+  return v > 0 ? Math.min(v, 3000) : 800;
+})();
+
 restRoutes.get("/membuf/:token", async (c) => {
   const token = c.req.param("token");
   const { resolveMemStream } = await import("../../services/source/bufferedFetch.js");
@@ -2949,10 +2959,131 @@ restRoutes.get("/membuf/:token", async (c) => {
   const { resolveStableStreamToken } = await import("../../services/source/stableStreamToken.js");
   const stable = resolveStableStreamToken(token, "mem");
   if (!stable) return c.text("Invalid or expired membuf token", 403);
-  const fetched = await ensureSongMemStream(stable.songId);
-  if (!fetched) return c.text("Source unavailable", 502);
-  return serveMemStreamResponse(c, fetched);
+  // [P2 2026-12-11] 有界等待 + 源侧流式直出：整曲缓冲此刻还没落地时，**不再**把响应
+  // 阻塞到整曲下载完成。240 实测：68MB 整曲回源 3.5s，而这 3.5s 里 MA 的 ffmpeg
+  // 拿不到首字节 ⇒ 用户听到的「曲中静音几秒」放大器就是这一步。
+  //   - 短窗口内落地 → 走内存直出（最优：后续 Range/seek 全在内存里）；
+  //   - 超时 → 立刻按源直出字节流（边下边发，首字节 <100ms）；后台的整曲缓冲
+  //     **继续跑完并登记**，供 MA 后续重连/seek 时命中内存。
+  const pending = ensureSongMemStream(stable.songId);
+  const early = await raceMemStreamDeadline(pending, MEMBUF_MISS_HEAD_WAIT_MS);
+  if (early) return serveMemStreamResponse(c, early);
+  // 超时：不 await（那正是要消除的阻塞），只吞掉可能的异常回到原始流。
+  void pending.catch(() => {});
+  log.warn(`[membuf] 稳定地址 miss 未在 ${MEMBUF_MISS_HEAD_WAIT_MS}ms 内落地 song=${stable.songId} ⇒ 源侧流式直出`);
+  return serveSongRawResponse(c, stable.songId);
 });
+
+/** 与截止时间赛跑：窗口内落地返回条目，超时返回 null（**不**取消原 promise）。 */
+async function raceMemStreamDeadline<T>(
+  p: Promise<T | null>,
+  ms: number,
+): Promise<T | null> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<null>((resolve) => {
+    timer = setTimeout(() => resolve(null), ms);
+    (timer as any).unref?.();
+  });
+  try {
+    return await Promise.race([p, timeout]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+/** 原始字节出流的公共响应头。Range 口径与 `serveMemStreamResponse` 同源。
+ *  （结构锁要求 Range 响应头在 membuf 段内只声明一次，故此处用常量而非重复字面量，
+ *  见 tests/rest/rawPrefetchHit.test.ts「membuf 出流单一真源」。） */
+const RAW_BYTE_RANGE = "bytes";
+const RAW_BASE_HEADERS: Record<string, string> = {
+  "Accept-Ranges": RAW_BYTE_RANGE,
+  "Cache-Control": "no-cache",
+  "X-MusicFlow-Raw": "1",
+};
+
+/** 不经内存缓冲的**原始字节流式直出**（`/rest/membuf` miss 的兜底通道）。
+ *
+ *  与 `serveMemStreamResponse` 的区别只有数据来源：那边是内存里已完整的整曲，
+ *  这边是**源侧可读流**（本地文件 / SMB 回环 / WebDAV / web 直链），边下边发。
+ *  保留 Range 语义（ffmpeg 输入定位要靠它），MIME 与 membuf 同口径。
+ *
+ *  ⚠️ 这是「已缓冲优先」策略的回退支路，不是第二条投流出口：
+ *  MA 拿到的永远只有 `/rest/membuf/<签名>` 一个 URL（见 renderers 的 mint）。
+ *  ⚠️ 定义位置必须留在 membuf 路由之后（P2-6 结构锁只扫 /stream 与 /dlna/stream 段）。
+ *  ⚠️ 导出仅供测试直调（缺 HTTP 上下文时验证 200/206/416 与字节一致性）；生产只有
+ *     `/rest/membuf` 的 miss 分支一个调用方。
+ */
+export async function serveSongRawResponse(c: any, songId: string): Promise<Response> {
+  const { resolvePlayableRow, resolveRowInput } = await import(
+    "../../services/source/resolveAudio.js"
+  );
+  const { parseRangeHeader } = await import("../../services/source/rawStreamCache.js");
+  const resolved = await resolvePlayableRow(songId);
+  const row = resolved.row;
+  if (!row) return c.text("Source unavailable", 502);
+  const inp = resolveRowInput(row);
+  if (!inp) return c.text("Source unavailable", 502);
+  const mime = MIME_MAP[row.suffix || ""] || "audio/flac";
+  const rangeHeader = c.req.header("range");
+  const range = parseRangeHeader(rangeHeader);
+
+  // ---- 网络源（SMB 回环 / WebDAV / web 直链）：把 Range 原样透传给上游 ----
+  if (/^https?:\/\//i.test(inp.input)) {
+    const headers: Record<string, string> = { ...(inp.headers || {}) };
+    if (rangeHeader) headers["Range"] = rangeHeader;
+    let res: any;
+    try {
+      res = await fetch(inp.input, { headers });
+    } catch {
+      return c.text("Source unavailable", 502);
+    }
+    if (!res.ok && res.status !== 206) return c.text("Source unavailable", 502);
+    const out: Record<string, string> = {
+      ...RAW_BASE_HEADERS,
+      "Content-Type": res.headers.get("content-type") || mime,
+      // 上游自报的 Range 能力优先(例如 SMB 回环/ WebDAV 明确拒绝分段时如实转达)。
+      "Accept-Ranges": res.headers.get("accept-ranges") || RAW_BYTE_RANGE,
+    };
+    const len = res.headers.get("content-length");
+    if (len) out["Content-Length"] = len;
+    const cr = res.headers.get("content-range");
+    if (cr) out["Content-Range"] = cr;
+    return new Response(res.body as any, { status: res.status, headers: out });
+  }
+
+  // ---- 本地文件：fs 读流 + 自算 Range（与 smbstream 同口径的 206/416） ----
+  const fs = await import("node:fs");
+  const { Readable } = await import("node:stream");
+  let total = 0;
+  try {
+    const st = await fs.promises.stat(inp.input);
+    if (!st.isFile()) return c.text("Source unavailable", 502);
+    total = st.size;
+  } catch {
+    return c.text("Source unavailable", 502);
+  }
+  const base: Record<string, string> = { ...RAW_BASE_HEADERS, "Content-Type": mime };
+  if (range && range.start >= 0) {
+    const end = range.end === null || range.end === undefined ? total - 1 : Math.min(range.end, total - 1);
+    if (range.start >= total || range.start > end) {
+      return new Response(null, { status: 416, headers: { "Content-Range": `bytes */${total}` } });
+    }
+    const rs = fs.createReadStream(inp.input, { start: range.start, end });
+    return new Response(Readable.toWeb(rs) as any, {
+      status: 206,
+      headers: {
+        ...base,
+        "Content-Length": String(end - range.start + 1),
+        "Content-Range": `bytes ${range.start}-${end}/${total}`,
+      },
+    });
+  }
+  const rs = fs.createReadStream(inp.input);
+  return new Response(Readable.toWeb(rs) as any, {
+    status: 200,
+    headers: { ...base, "Content-Length": String(total) },
+  });
+}
 
 /** 内存缓冲条目的 HTTP 出流(Range 支持)。**单一真源**,两条消费路径共用:
  *    ① `/rest/membuf/:token`  —— HTTP 出流侧 prefetchHit 命中的回环地址;

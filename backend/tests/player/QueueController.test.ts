@@ -117,6 +117,25 @@ describe("QueueController", () => {
     expect(mockPlayer.calls).toContain("playMedia");
   });
 
+  // [P0 2026-12-11] MA 预灌自切后必须重注入本曲时长。
+  // 缺陷现场:tracker.expectedDuration 仍留着**上一首**的值 → 新曲播到旧曲时长就被
+  // 位置外推判 advance(240 实测「位置外推 284s ≥ 时长 276s」)→ 提前切歌 + 重投回源
+  // = 用户听到的「曲中静音几秒」。同时自切一律不得重新 cast(会打断已在播的歌)。
+  it("track_changed 自切对齐后重注入本曲时长(不沿用上一首 duration)", async () => {
+    qc.setQueue("d1", [
+      { songId: "s1", title: "t1", mime: "audio/mpeg", duration: 276 },
+      { songId: "s2", title: "t2", mime: "audio/mpeg", duration: 300 },
+    ], 0, "http://base");
+    // 「设备当前播的是哪首」由 poll 侧的 state.mediaSongId 记录;这里直接注入该状态。
+    (qc as any).lastMediaSongId.set("d1", "s2");
+    mockCtrl.setExpectedDuration.mockClear();
+    await qc.handleDecision("track_changed", "dlna:d1");
+    expect(qc.snapshot("d1").currentIndex).toBe(1);
+    // 关键断言:注入的是**本曲** 300s,而不是上一首的 276s
+    expect(mockCtrl.setExpectedDuration).toHaveBeenCalledWith("dlna:d1", 300);
+    expect(mockPlayer.calls).not.toContain("playMedia");
+  });
+
   it("clear: 清空队列同时 best-effort stop 设备播放", () => {
     qc.clear("d1");
     expect(mockPlayer.calls).toContain("stop");
