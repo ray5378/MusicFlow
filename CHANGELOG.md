@@ -2,6 +2,20 @@
 
 本文件记录各版本的主要变更。版本号遵循语义化版本，仅在打 `vX.Y.Z` tag 时由 CI 构建并发布（产物：Docker 镜像）。
 
+## [5.1.8] - 2026-12-11
+
+### Fix MA-Only 链路残留收尾：投流死链、死导出、死表与文档失效指引
+
+- **桥接 soak 死链**：`backend/scripts/bridge-soak.mjs` 硬引用 `bridge-soak-child.ts`，而该子脚本在 native 桥接退役（`a362783f`）时已删除，脚本必然以 `server exited early` 失败；仓库内无任何 CI / package script / 文档入口引用它 ⇒ 删除。
+- **native Sendspin 测试床三支**：`sendspin-sim-player.py` / `sendspin-sim-listener.py` / `sendspin-real-player.py` 的拨号目标是 MF 已删除的 `:38927/sendspin`（依赖 `aiosendspin`），MA-Only 下该服务端根本不存在，`docs/sendspin-权威方案文档.md` §7.7 自身早已标注「已失效」⇒ 删除；文档改为历史存档并加「脚本已删除、命令不可照做」横幅。`ap2-e2e-analyze.py` 保留（纯 PCM 分析器，不引用任何已删模块，仍可作通用工具）。
+- **native 监控链**：删除 `scripts/sendspin-monitor-240.sh`、`scripts/sendspin-hires-240.sh`、`docs/STALL_MONITORING.md`；`scripts/pull-240-monitor.sh` 精简为 `pull_probe` + `pull_deadlink` 两个入口，删掉已无采集对象的 `pull_csv` / `pull_events` / `pull_summary` 与死指纹。同步更新 `docs/README.md`、`docs/容器排查采样方法手册.md`。
+- **渲染器生命周期残留**：删除 `services/player/rendererLifecycle.ts` 及其测试——MA-Only 下渲染器由 MA provider 宿主管理，MF 不再维护本地渲染器进程生命周期；同步清理 mDNS 额外服务机制（`getSharedBonjour` / `publishExtraService` / `unpublishExtraService` / `extraServices` 与停止广播撤销循环），只保留主广播 `_musicflow._tcp`；删除 `sendspinPort` 配置项（manifest / types / config / 测试 fixture）。
+- **死表 `cleaning_rules`**：schema 声明与 `CREATE TABLE` 一并删除（全仓零代码引用），`SPEC.md` / `docs/DEVELOPER.md` 核心表清单同步移除该表并把计数 39→38、37→36（两文基线本就不一致，各按自身相对减 1）。
+- **死导出清理**：`ap2TruncateMissingSec`、`currentTrace`、`fadeEndpoints`、`FLOW_DEFAULT_FADE_SEC`、`getArtistAliasStats`、`hasAlbumConsensusProvider`、`hasMetadataProvider`、`isMaConfigured`、`scanRenderers`、`setMaRuntimeHooks`（连带 `MaRuntimeHooks` 接口、`hooks` 变量与两处恒空回调）、`studySongPathOf`、`PREFETCH_BUDGET_RATIO` / `PREFETCH_CONCURRENCY` / `PREFETCH_ENTRY_TTL_MS`、`BatchJobRequest`、`PlaybackSpeed`、`AP2_TRUNCATE_MISSING_SEC`；`configStore::getMaConfig` 由上一轮删掉同文件 `isMaConfigured` 后变为零调用，连带其未使用的 import 一并清理。以上均先验证零生产调用方、零守卫钉子、零 barrel 再导出。
+- **依赖清理**：删除 `backend/debug-handshake.mts`（native 时代 AP2 握手调试脚本）及随之无用的 `@noble/ciphers` / `@noble/curves` / `@noble/hashes`，`package-lock.json` 同步（`--package-lock-only --offline`）。
+- **用户可见错文案**：`groups.sendspinPageNote`（中英）仍按 native 时代描述 Sendspin 端口与直连，改为 MA-Only 事实口径。
+- **文档失效指引**：`docs/DEVELOPER.md` §7「改哪里」表有 4 行指向已删除的 `services/{airplay,dlna,sendspin}/*`、`services/rendererHost/*` 与 `check-renderer-host.mjs`，合并为 MA-Only 指引；`SPEC.md` 的 `player_groups` 约束原写「成员只能是 DLNA 设备」，与实现完全相反（DLNA 不能入组，成员是 airplay / sendspin），改为命名空间 id 口径；`docs/group-权威方案文档.md` 四处仍把已删的 `PREFETCH_BUDGET_RATIO` / `PREFETCH_ENTRY_TTL_MS` 当现行配置，改为 `prefetch.settings.budgetRatio` / `entryTtlSec`；`scripts/e2e.sh` 删除探测已下线 `/v1/airplay/devices` 且期望 409 的段。
+
 ## [5.1.7] - 2026-12-11
 
 ### Fix 投流链路残留第四轮复扫：修复已删列查询与陈旧 AP2 文案
