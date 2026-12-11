@@ -39,6 +39,11 @@ const log = createLogger("QueueController");
  *  取 30s 与事故里的「30s 截断」正好同量级，故清零时**必须**叠加「当前没被判死」这个条件。 */
 const REPEAT_ONE_HEALTHY_PLAY_MS = 30_000;
 
+/** [B 2026-12-12] 「MA 已在这首上起播」的采纳窗口：MA 说出来已在播、且位置还很小，
+ *  才认为是「同一次起播的另一半」而不是「用户已经在听第 3 分钟」。
+ *  超这个值一律不采纳 ⇒ 交回原逻辑（重投），避免把正在进行的播放误判成刚起播。 */
+const NATIVE_ADOPT_MAX_POS_MS = 5_000;
+
 /** PlayerController 用 "dlna:<deviceId>" / "group:<groupId>" 作 playerId;
  *  QueueController 内部用裸 id。此函数在 handleDecision 入口剥前缀,
  *  保持 QueueController 全程用裸 id 作 key(设备队列存 device_queues,组队列存 group_queues)。 */
@@ -1757,9 +1762,105 @@ export class QueueController extends EventEmitter {
     if (idx < 0) return false;                    // MF 队列里没有这首 → 走原逻辑
     if (idx === q.currentIndex) return false;     // 没变化
     const expect = this.peekNext(q);              // 只读预判，不推进洗牌序列
-    if (idx !== expect) return false;             // 不是正常前进 → 走原逻辑
+    // [A 2026-12-12] 「正常前进」不能只认「恰好等于下一首」。
+    //
+    // MA 会自己跳过**它判死的曲目**一路往前，落点必然比 MF 的 expect 更远；而 MF 的
+    // 判死缓存与 MA 是两套（MA 靠 502 标 available=False，MF 靠源码探测/负缓存），
+    // 两边进度天然可能错开。只认精确相等就把「MA 跳过死曲」误判成「非正常前进」，
+    // 于是 MF 又独立跳一遍同样的死曲，最后**重投** MA 已经在播的那首。
+    //
+    // 240 实测 00:58:53（SWIM 开头播两遍）：上一首曲末，MA 连跳 6 首死曲自切到
+    // idx=3119 并已起流（pos=0.62）；MF 的 expect 是 3113 ⇒ 对账失败 ⇒ MF 又跳那
+    // 6 首 ⇒ cast 3119 ⇒ MA 二次 requested playback（间隔 1.7s）⇒ 开头重复，
+    // 并把设备 WS 打成 1006。
+    //
+    // 放宽判据只在「被跨过的区间全是本机已判死曲目」时成立 ⇒ 用户手动跳到后面的
+    // 好歌（区间里存在可播曲）仍然走原逻辑，用户意图不会被这条吞掉。
+    if (idx !== expect && !this.isNativeSkipAdvance(q, expect, idx)) return false;
+    this.applyNativeAlign(
+      id,
+      q,
+      idx,
+      songId,
+      idx === expect ? "" : `（跨过 ${idx - expect} 首已判死曲）`,
+    );
+    return true;
+  }
+
+  /** [A 2026-12-12] MA 自切跨过若干曲目时，是否仍算「正常前进」。
+   *
+   *  三重判据，全部成立才认：
+   *   1. 必须往前（idx > expect）—— 往回/乱跳交回原逻辑；
+   *   2. (expect, idx) 区间内每一首都必须**在本机被判死** —— 只要有一首可播，
+   *      就说明这不是「跳过错过的死源」，而是用户跳转或两边数据错位；
+   *   3. 洗牌模式按 `shuffleOrder` 的**序列位置**取区间（队列下标顺序 ≠ 播放顺序）。
+   */
+  private isNativeSkipAdvance(q: QueueData, expect: number, idx: number): boolean {
+    if (expect < 0 || idx <= expect) return false;
+    const between: number[] = [];
+    if (q.playMode === "shuffle") {
+      const order = q.shuffleOrder || [];
+      // 序列与队列不同步 ⇒ 播放顺序不可信，一律不认（与 peekNext 的重建判据同口径）。
+      if (q.shuffleLen !== q.items.length || order.length !== q.items.length) return false;
+      const from = order.indexOf(expect);
+      const to = order.indexOf(idx);
+      if (from < 0 || to <= from) return false;
+      for (let k = from; k < to; k++) between.push(order[k] ?? -1);
+    } else {
+      for (let k = expect; k < idx; k++) between.push(k);
+    }
+    if (between.length === 0) return false;
+    return between.every((i) => {
+      const sid = q.items[i]?.songId;
+      return !!sid && this.isSongUnplayable(sid);
+    });
+  }
+
+  /** [B 2026-12-12] 该不该采纳「MA 已在播」的位置：返回要采纳的 idx，-1 = 不采纳。
+   *
+   *  为什么与 A 并存：A 在 track_changed 阶段按「区间内全判死」对账，依赖 MF 的判死
+   *  缓存与 MA 同步；缓存滞后或 lastMediaSongId 尚未刷新时 A 会 false，但 MA 其实
+   *  已经在新曲上起播了。此时再 cast 就是开头播两遍。
+   *
+   *  三重护栏：
+   *   1. 只对 source=auto-advance 的调用方生效（由调用方判，方法本身不含 source）；
+   *   2. pos ≤ NATIVE_ADOPT_MAX_POS_MS（刚起播）；取 deviceId/playerId 两种键的
+   *      较大值 —— 取小值会把「真在播中段」误判成刚起播；
+   *   3. MA 落在更靠后 ⇒ 还要求「MF 认为该投的那首在本机也判死」，否则可能是把
+   *      好歌静默跳过，宁可重投也不替用户做决定。
+   */
+  private nativeAdoptIndex(deviceId: string, q: QueueData): number {
+    const maSongId = this.lastMediaSongId.get(deviceId) ?? "";
+    const curIdx = q.currentIndex;
+    if (!maSongId || curIdx < 0) return -1;
+    const maIdx = q.items.findIndex((it, i) => i >= curIdx && it.songId === maSongId);
+    if (maIdx < 0) return -1;
+    const playerId = this.players.get(deviceId)?.playerId;
+    const maPos = Math.max(
+      this.lastPos.get(deviceId) ?? 0,
+      playerId ? (this.lastPos.get(playerId) ?? 0) : 0,
+    );
+    if (maPos > NATIVE_ADOPT_MAX_POS_MS) return -1;
+    if (maIdx === curIdx) return maIdx;
+    return this.isSongUnplayable(q.items[curIdx]?.songId ?? "") ? maIdx : -1;
+  }
+
+  /** MA 已自切到 idx（含「已在播、不重投」）时统一落账：同步游标/洗牌游标/时长注入，
+   *  释放上一首的内存流，补灌尾部，**不 cast**。
+   *
+   *  被两个入口共用：
+   *   - `alignMaNativeTrack`（track_changed 对账通过）
+   *   - `playCurrentInner` 的 B 兜底（A 判据漏判、但 MA 确实已在播）
+   */
+  private applyNativeAlign(
+    id: string,
+    q: QueueData,
+    idx: number,
+    songId: string,
+    why: string,
+  ): void {
     log.info(
-      `[QueueController][track_changed] ${id}: MA 已自切到 idx=${idx}(${songId})，只同步不重投`,
+      `[QueueController][track_changed] ${id}: MA 已自切到 idx=${idx}(${songId})，只同步不重投${why}`,
     );
     this.clearDisplayHold(id, true);
     this.flushStudyProgress(id);
@@ -1796,7 +1897,6 @@ export class QueueController extends EventEmitter {
       );
       log.debug(`[QueueController][preload] ${id}: 自切后补灌 ${refill.length} 首`);
     }
-    return true;
   }
 
   private peekNext(q: QueueData): number {
@@ -2305,6 +2405,33 @@ export class QueueController extends EventEmitter {
       // fire-and-forget,不阻塞起播;失败由预取模块记负缓存。
       void prefetchSong(item.songId, deviceId).catch(() => { /* 预取失败不挡起播 */ });
       this.schedulePrefetch(deviceId);
+    }
+
+    // [B 2026-12-12] 兜底：MA 已经在这首（或更靠后的曲目）上起播了，别再投一次。
+    //
+    // A 从对账侧堵住了主路径；这里再挡两种漏网：
+    //   ① MF 判死缓存与 MA 不同步 → A 的区间判据不成立，但两边最终仍落在同一首；
+    //   ② track_changed 时 `lastMediaSongId` 还是旧值 → A 直接 return false。
+    // 判据只认「MA 在播的就是这首（或更靠后）且刚起播（pos ≤ 5s）」，且只对
+    // source=auto-advance 生效 —— 用户手动跳转/重播永远不受影响。
+    //
+    // 为什么必须有它：240 实测 00:58:53，重投让 MA 二次 requested playback（间隔
+    // 1.7s），用户听到开头播两遍，设备 WS 还被 rebuild 打成 1006。
+    if (source === "auto-advance") {
+      const adopt = this.nativeAdoptIndex(deviceId, q);
+      if (adopt >= 0) {
+        const maSongId = this.lastMediaSongId.get(deviceId) ?? "";
+        this.applyNativeAlign(
+          deviceId,
+          q,
+          adopt,
+          maSongId,
+          adopt === q.currentIndex
+            ? "（已在播，不重投）"
+            : "（MA 已跳死曲到更靠后，采纳其位置）",
+        );
+        return;
+      }
     }
 
     // 只带 songId 的 item(HA/脚本下发)补全元数据,否则 castToDevice 的
