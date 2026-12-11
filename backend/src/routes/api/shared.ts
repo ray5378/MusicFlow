@@ -516,18 +516,6 @@ export function localShuffleInfo(snap: any) {
   };
 }
 
-/** 桥状态兜底：桥播放（单机桥 / 群组桥成员）时 RAOP 会话表为空或 relTime 恒 0，
- *  真实进度/当前曲在泵派生的桥状态里。动态 import：protocolPlayer 与 group/sendspin
- *  之间有加载环（同 peers.ts 的用法）。 */
-async function readAirPlayBridgeStatus(deviceId: string) {
-  try {
-    const { getBridgePeerStatus } = await import("../../services/ma/airplayDeviceView.js");
-    return await getBridgePeerStatus(deviceId);
-  } catch {
-    return null;
-  }
-}
-
 export async function readPeerPositionSeconds(peerId: string): Promise<number | null> {
   const parsed = parsePeerId(peerId);
   if (!parsed) return null;
@@ -541,20 +529,15 @@ export async function readPeerPositionSeconds(peerId: string): Promise<number | 
       return typeof st?.position === "number" && Number.isFinite(st.position) ? st.position : null;
     }
     if (parsed.kind === "airplay") {
-      // A①：MA 模式下 RAOP 会话表恒空、桥也不在本进程 ⇒ 位置一律读 MA player。
-      // 否则流转目标会拿到 0 从零起播（原注释「只读 RAOP 会把 8s 读成 0s」在 MA 下
-      // 是 100% 命中，不是边界情况）。
+      // MA 是唯一渲染后端：流转起点读 MA player 的实时位置。
+      // v5.1.6 删掉原「桥派生位置兜底」—— 那个派生入口先判
+      // `!isMaBackend() return null`，而它只被本函数非 MA 分支调用，两路互斥恒返回 null。
       if (isMaBackend()) {
         const ma = await readMaAirPlayPeerStatus(parsed.id);
         return Number.isFinite(ma.position) ? ma.position : null;
       }
       const st = getAirPlayPeerStatus(parsed.id);
-      const pos = typeof st?.position === "number" && Number.isFinite(st.position) ? st.position : null;
-      // 桥播放时 RAOP 恒 0（v4.15.15/v4.15.16 真机 A/B 确认）：只读 RAOP 会把 8s 的源
-      // 读成 0s ⇒ 流转目标从 0 起播。与 /status 同源，兜底到泵派生位置。
-      if (pos !== null && pos > 0) return pos;
-      const bridge = await readAirPlayBridgeStatus(parsed.id);
-      return typeof bridge?.position === "number" && Number.isFinite(bridge.position) ? bridge.position : pos;
+      return typeof st?.position === "number" && Number.isFinite(st.position) ? st.position : null;
     }
     if (parsed.kind === "sendspin") {
       const st = await getQueueController().getPlayerState(parsed.id);
@@ -583,18 +566,11 @@ export async function readPeerCurrentSongId(peerId: string): Promise<string | nu
     if (parsed.kind === "dlna") st = await getDeviceStatus(parsed.id);
     else if (parsed.kind === "group") st = await getGroupStatus(parsed.id);
     else if (parsed.kind === "airplay") {
-      // A①：MA 模式下当前曲从 MA 状态里的 media（由 MF 权威队列组装）取 ——
-      // lastCast 与桥派生在 MA 下都是空的。
-      if (isMaBackend()) {
-        st = await readMaAirPlayPeerStatus(parsed.id);
-      } else {
-        st = getAirPlayPeerStatus(parsed.id);
-        // 桥播放时 RAOP 没有 media（会话表为空）⇒ 用桥派生的当前曲校正队列下标。
-        if (!(st?.songId ?? st?.media?.songId)) {
-          const bridge = await readAirPlayBridgeStatus(parsed.id);
-          if (bridge?.media?.songId) st = { ...st, media: bridge.media };
-        }
-      }
+      // 当前曲从 MA 状态的 media（由 MF 权威队列组装）取；桥派生兜底已随
+      // 那个派生入口一起删除（与 isMaBackend 分支互斥，恒为 null）。
+      st = isMaBackend()
+        ? await readMaAirPlayPeerStatus(parsed.id)
+        : getAirPlayPeerStatus(parsed.id);
     }
     else if (parsed.kind === "sendspin") st = await getQueueController().getPlayerState(parsed.id);
     else st = pm.getLocalStatusReport(peerId);
@@ -641,18 +617,11 @@ export function dispatchPeerCommand(peerId: string, action: string, payload?: Re
   return { success: true, delivered };
 }
 
-export function broadcastSendspinVolume(peerId: string, patch: { volume?: number; muted?: boolean }): void {
-  const parsed = parsePeerId(peerId);
-  if (!parsed || parsed.kind !== "sendspin") return;
-  const curRaw = getSendspinDeviceVolume(parsed.id);
-  // MA 渲染器模式（P4-c ④类，2026-12-09）：镜像命中时用 MA 实时值 —— 静音广播
-  // 只带 muted，volume 要从 cur 取，持久库陈旧值会广播给所有端。未命中回落旧口径。
-  const mv = isMaBackend() ? peekMaPlayerVolume("sendspin", parsed.id) : null;
-  const cur = mv ? { volume: mv.volume, muted: mv.muted } : curRaw;
-  const volume = Math.min(100, Math.max(0, Math.round(patch.volume ?? cur.volume)));
-  const muted = patch.muted ?? cur.muted;
-  try { pm.notifyPeerVolume(peerId, volume, !!muted); } catch { /* 广播失败不影响写入 */ }
-}
+// v5.1.6：广播逻辑上移到 services/ma/peerVolumeView.ts，改为四协议共用。
+// 关键行为变化：不再用 30s TTL 的 peek 镜像当广播音量源（那会在写后广播出旧值），
+// patch 带本次权威值，缺省字段按协议本地持久值兜底。
+import { broadcastPeerVolume } from "../../services/ma/peerVolumeView.js";
+export { broadcastPeerVolume };
 
 export async function setSendspinMemberMuted(clientId: string, muted: boolean): Promise<void> {
   // MA 渲染器模式（P4-c ④类切换，2026-12-09）：本进程无 Sendspin server（原路径
@@ -663,7 +632,7 @@ export async function setSendspinMemberMuted(clientId: string, muted: boolean): 
     if (!(await setMaPlayerMute("sendspin", clientId, muted))) {
       throw new Error("MA 未连接，无法设置静音");
     }
-    broadcastSendspinVolume(`sendspin:${clientId}`, { muted });
+    broadcastPeerVolume(`sendspin:${clientId}`, { muted });
     return;
   }
   // [MA-Only 2026-12-10] 本进程已无 sendspin 会话（native 运行时随阶段二 A3 删除），
@@ -673,7 +642,7 @@ export async function setSendspinMemberMuted(clientId: string, muted: boolean): 
   try { saveDeviceVolumeState(clientId, { muted }); } catch { /* ignore */ }
   // 置位成功后广播回显(组静音与单设备静音共用本函数,故一并覆盖)。
   const peerId = `sendspin:${clientId}`;
-  broadcastSendspinVolume(peerId, { muted });
+  broadcastPeerVolume(peerId, { muted });
 }
 
 // Peer status: for dlna returns the device transport state; for groups the

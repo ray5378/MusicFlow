@@ -9,9 +9,10 @@
 //     （MA music_assistant/controllers/players/volume.py:198；volume_set 本仓
 //     ma/player.ts 已在用）。
 //
-// 同步镜像：group/index.resolveSendspinMember 与 shared.broadcastSendspinVolume
-// 是同步链路，不能 await —— /status 路由（客户端 2s 轮询）每次 readMaPlayerVolume
-// 成功都顺手刷新镜像，30s TTL 内可 peek；超时视为不可用，调用方回落旧口径。
+// 同步镜像：v5.1.6 起**只服务列表快照**（group/index.resolveSendspinMember 的
+// 群组成员音量行、decoratePeersForClient 的 peer 列表）。广播与 /status 的音量
+// 一律走 readMaPlayerVolume / readPeerVolume 实时读 —— 30s TTL 的镜像在写后
+// 广播里会吐出写前旧值，正是「刚调完音量另一端还显示旧值」的根因。
 //
 // 依赖纪律：顶层只 import runtime/client 这条轻链；resolvePlayerId（ma/player.js，
 // 会带出 ma/groups → group/index 的重链）一律动态 import，避免给 sendspin/peerVolume、
@@ -62,8 +63,8 @@ export async function readMaPlayerVolume(
   }
 }
 
-/** 同步读镜像（30s TTL）：只给不能 await 的调用方（resolveSendspinMember /
- *  broadcastSendspinVolume）；miss/超时返回 null，调用方回落旧口径。 */
+/** 同步读镜像（30s TTL）：**只给列表快照**（resolveSendspinMember / 设备视图
+ *  volumeOf）；miss/超时返回 null，调用方回落持久库。广播与实时状态禁止用它。 */
 export function peekMaPlayerVolume(
   kind: "airplay" | "dlna" | "sendspin",
   deviceId: string,

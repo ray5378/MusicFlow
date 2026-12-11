@@ -180,6 +180,9 @@ export function listDiscoveredDevices(
 
 const SYNC_DEBOUNCE_MS = 300;
 const PERIODIC_SYNC_MS = 60_000;
+/** MA 设备旋钮 / MA UI 连转时会连发 player_updated，按 peerId 合并后再广播，
+ *  避免把 WS 与 HA 事件通道刷爆（150ms 是「人手一次调节」的经验窗）。 */
+const VOLUME_SYNC_DEBOUNCE_MS = 150;
 const PLAYER_EVENTS = new Set([
   "player_added",
   "player_updated",
@@ -202,6 +205,11 @@ export class MaDeviceSync {
   private syncing: Promise<void> | null = null;
   /** 最近一次成功对账的设备快照：播放器工厂用它把旧栈设备 id 反查成 MA player id。 */
   private devices: MaDiscoveredDevice[] = [];
+  /** ② MA 外部音量变更回灌：待广播队列（peerId → 事件带来的权威 patch）+ 合并定时器。 */
+  private volumeTimer: NodeJS.Timeout | null = null;
+  private pendingVolume = new Map<string, { volume?: number; muted?: boolean }>();
+  /** 上次已广播的音量面：同一值不重复推，避免写后广播与事件回灌双发。 */
+  private lastVolume = new Map<string, { volume: number; muted: boolean }>();
 
   constructor(
     private readonly client: MaApiClient,
@@ -258,6 +266,11 @@ export class MaDeviceSync {
       clearTimeout(this.debounce);
       this.debounce = null;
     }
+    if (this.volumeTimer) {
+      clearTimeout(this.volumeTimer);
+      this.volumeTimer = null;
+    }
+    this.pendingVolume.clear();
     this.client.onEvent(null);
   }
 
@@ -299,12 +312,69 @@ export class MaDeviceSync {
   }
 
   private onEvent(event: MaEvent): void {
-    if (this.stopped || !PLAYER_EVENTS.has(event.event)) return;
+    if (this.stopped) return;
+    // ② 音量变化是「必须实时回显」的事件：先单独走回灌，不等 300ms 的设备表同步。
+    if (event.event === "player_updated") this.onPlayerUpdated(event);
+    if (!PLAYER_EVENTS.has(event.event)) return;
     if (this.debounce) clearTimeout(this.debounce);
     this.debounce = setTimeout(() => {
       this.debounce = null;
       void this.safeSync(event.event);
     }, SYNC_DEBOUNCE_MS);
     this.debounce.unref?.();
+  }
+
+  /** ② MA 侧改了音量（设备旋钮 / MA UI / 别的客户端）→ 反查 MF peerId → WS 广播。
+   *  一个 MA universal player 可能同时映射多个协议设备（如 AirPlay + DLNA），
+   *  全部回灌。事件 data 带 volume_level/volume_muted 时直接用；缺失字段在
+   *  flush 时按统一读入口 `readPeerVolume` 补（MA live → 本地兜底）。 */
+  private onPlayerUpdated(event: MaEvent): void {
+    const data = asRecord(event.data);
+    const maPlayerId = (data ? playerIdOf(data) : "") || event.object_id || "";
+    if (!maPlayerId) return;
+    const hits = this.devices.filter((d) => d.maPlayerId === maPlayerId);
+    if (hits.length === 0) return;
+    const patch: { volume?: number; muted?: boolean } = {};
+    if (data && typeof data.volume_level === "number") patch.volume = data.volume_level;
+    if (data && typeof data.volume_muted === "boolean") patch.muted = data.volume_muted;
+    for (const d of hits) this.pendingVolume.set(`${d.kind}:${d.deviceId}`, { ...patch });
+    if (this.volumeTimer) clearTimeout(this.volumeTimer);
+    this.volumeTimer = setTimeout(() => {
+      this.volumeTimer = null;
+      void this.flushVolume();
+    }, VOLUME_SYNC_DEBOUNCE_MS);
+    this.volumeTimer.unref?.();
+  }
+
+  /** 合并窗口到点后一次性回灌；值与上次已广播的比对，相同则跳过（写后广播与
+   *  事件回灌天然会各来一次，去重避免 WS/HA 事件通道无谓刷新）。 */
+  private async flushVolume(): Promise<void> {
+    const pending = new Map(this.pendingVolume);
+    this.pendingVolume.clear();
+    if (pending.size === 0) return;
+    try {
+      // 动态 import 规避 ma/devices → ma/peerVolumeView → peer → group → ma/player
+      // → ma/runtime → ma/devices 的加载环（peerVolumeView 本身不静态指回本文件）。
+      const { broadcastPeerVolume, readPeerVolume } = await import("./peerVolumeView.js");
+      for (const [peerId, patch] of pending) {
+        let volume = patch.volume;
+        let muted = patch.muted;
+        if (volume === undefined || muted === undefined) {
+          const snap = await readPeerVolume(peerId);
+          volume ??= snap.volume;
+          muted ??= snap.muted;
+        }
+        const v = Math.max(0, Math.min(100, Math.round(volume)));
+        const m = !!muted;
+        const prev = this.lastVolume.get(peerId);
+        if (prev && prev.volume === v && prev.muted === m) continue;
+        this.lastVolume.set(peerId, { volume: v, muted: m });
+        broadcastPeerVolume(peerId, { volume: v, muted: m });
+      }
+    } catch (err) {
+      log.warn("MA 音量事件回灌失败", {
+        err: err instanceof Error ? err.message : String(err),
+      });
+    }
   }
 }

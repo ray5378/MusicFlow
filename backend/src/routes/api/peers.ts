@@ -5,7 +5,6 @@ import { isMaBackend } from "../../services/ma/config.js";
 import { readMaAirPlayPeerStatus } from "../../services/ma/airplayPeerStatus.js";
 import { setMaPlayerMute } from "../../services/ma/playerVolume.js";
 import { setMaGroupMuted } from "../../services/ma/groupMute.js";
-import { getBridgePeerStatus } from "../../services/ma/airplayDeviceView.js";
 import { releasePrefetchBucket } from "../../services/source/prefetchCache.js";
 import {
   BusinessErrorCode,
@@ -19,7 +18,7 @@ import {
   apiError,
   apiInternalError,
   autoDetachedFromGroup,
-  broadcastSendspinVolume,
+  broadcastPeerVolume,
   canControlPeer,
   clientIdOf,
   clientIdOfLocalPeer,
@@ -67,6 +66,8 @@ import {
 import { PERM, permMiddleware } from "./shared.js";
 import { setDeviceDisabled, deleteDeviceRecord } from "../../services/deviceRegistry/dlnaRecords.js";
 import { setAirPlayDisabled, deleteAirPlayDeviceRecord } from "../../services/deviceRegistry/airplayRecords.js";
+import { saveAirPlayVolumeState } from "../../services/deviceRegistry/airplayVolumeState.js";
+import { purgePeerPrefsAllOwners } from "../../services/playerPrefs.js";
 import { getRendererCapabilities } from "../../services/pluginAccess.js";
 import { attachRendererHealth } from "../../services/player/rendererHealth.js";
 import { resolveRendererDetailed } from "../../services/player/bindings.js";
@@ -96,15 +97,6 @@ function capabilitiesFor(protocol: string, deviceId: string): { capabilities?: s
   const caps = getRendererCapabilities(protocol, deviceId);
   return caps ? { capabilities: caps } : {};
 }
-
-/**
- * [D4 2026-11-26] 桥 peer 的最近一次成功派生状态(`/status` 兜底用)。
- * 只认 10s 内:曲末换代 / 泵重建的空窗在秒级,超窗即认"桥真的不在了"。
- */
-const lastBridgePeerStatus = new Map<
-  string,
-  { state: string; position: number; duration: number; media?: unknown; at: number }
->();
 
 export function registerPeers(app: Hono): void {
 app.get("/v1/peers", (c) => {
@@ -1105,27 +1097,19 @@ async function resetPeerPlayback(
   opts: { dispatchLocalStop?: boolean } = {},
 ): Promise<string | null> {
   if (isCastPeer(parsed)) {
-    // native 桥整树删除后不再存在「桥刚接管同 host AirPlay」的窗口：该抑制条件恒 false，
-    // 保留变量只为不打断下面两处同 host 互斥的分支结构（后续随 DLNA 子树一并清理）。
-    const suppressDlnaDevice = false;
+    // v5.1.6：native 桥整树删除后，「桥刚接管同 host AirPlay」的抑制窗口不存在了，
+    // 原先恒 false 的 suppressDlnaDevice 分支（连同它引用的
+    // MF_BRIDGE_RAOP_SUPPRESS_DLNA_RESET_AFTER_BRIDGE 开关 —— 全仓本就没有 process.env
+    // 读取）一并删除：现在只剩一条「服务端复位 + 停设备传输」的常规路径。
     getQueueController().stopPlayback(parsed.id);
-    // AirPlay:清掉 /status 的「最近桥状态 ≤10s」缓存。停播后桥状态为 null,若继续
-    // 回吐缓存,客户端/流转矩阵会把源端误判成 PLAYING(实际 TEARDOWN 已完成)。
-    if (parsed.kind === "airplay") lastBridgePeerStatus.delete(parsed.id);
     let transportError: string | null = null;
     try {
-      if (suppressDlnaDevice) {
-        // exp4(E3):该 DLNA peer 刚被桥 cold-settle(桥接管同 host AirPlay)。设备端
-        // Stop 会让固件输入仲裁把通路顶回 DLNA —— RTSP 活着、timing 照答,但音频不
-        // 渲染(240 实证:泵 125/s、loss=0、全程无声)。开关打开时只做服务端复位。
-        log.info("[transfer] 源端 DLNA 重置跳过设备命令(桥占用, MF_BRIDGE_RAOP_SUPPRESS_DLNA_RESET_AFTER_BRIDGE)");
-      } else if (parsed.kind === "dlna") await getQueueController().transport(parsed.id, "stop");
-      else await getQueueController().transport(parsed.id, "stop");
+      await getQueueController().transport(parsed.id, "stop");
     } catch (e: any) {
       transportError = e?.message || String(e);
       log.warn(`[reset] ${parsed.kind} ${parsed.id} 停传输失败(仍清队列): ${transportError}`);
     }
-    getQueueController().clear(parsed.id, { skipDeviceStop: suppressDlnaDevice });
+    getQueueController().clear(parsed.id);
     // MA 后端：MA 侧队列必须一起清空。「搬走不是复制」——只 stop 不清队列的话，
     // MA 里还留着整队曲目，用户之后在 MA/设备上再点播放会从残留队列续播
     // （2026-12-08 真机：流转到客户端后 MA 仍把歌播完/可续播）。
@@ -1248,9 +1232,10 @@ app.post("/v1/peers/:peerId/seek", async (c) => {
   return c.json({ success: true });
 });
 
-/** sendspin 音量/静音写成功后广播 WS peer_volume_changed(其它端音量条即时同步)。
- *  载荷 = 当前快照 + 本次 patch:fork 模式下主进程镜像可能尚未随 RPC 刷新,
- *  以本次写入值为准可避免广播出旧值。非 sendspin / 解析失败静默跳过。 */
+/** 音量/静音写成功后广播 WS peer_volume_changed(其它端音量条即时同步)。
+ *  四协议共用 services/ma/peerVolumeView::broadcastPeerVolume；载荷 = 本次写入值
+ *  + 协议本地持久值兜底，刻意不读 30s TTL 的 peek 镜像(会广播写前旧值)。
+ *  local 实例 / 解析失败静默跳过。 */
 
 // 音量/静音写入口的观测日志(排查"谁在什么时候把音量改成了多少"的唯一入口)。
 // 不在这里做任何"按来源/时间窗丢弃请求"的过滤:那是不可接受的语义 —— 用户在
@@ -1270,7 +1255,13 @@ app.post("/v1/peers/:peerId/volume", async (c) => {
   const ua = c.req.header("user-agent") || "";
   log.info(`[peer-volume] ${peerId} <- ${volume} ua=${ua || "-"}`);
   if (parsed.kind === "dlna") {
-    try { await setDeviceVolume(parsed.id, volume); return c.json({ success: true }); }
+    try {
+      await setDeviceVolume(parsed.id, volume);
+      // v5.1.6：四协议统一回显。此前只有 sendspin 发 WS，DLNA 端音量条要等
+      // 下一轮 2s 轮询才动，HA 卡片同理；写成功后立刻用本次目标值广播。
+      broadcastPeerVolume(peerId, { volume });
+      return c.json({ success: true });
+    }
     catch (e: any) { return c.json(apiInternalError(e), 500); }
   }
   if (parsed.kind === "group") {
@@ -1279,19 +1270,29 @@ app.post("/v1/peers/:peerId/volume", async (c) => {
       // 扇出失败不回滚库值 —— 成员全离线时仍要保住用户的调节结果。
       gm.setVolume(parsed.id, volume);
       await getQueueController().transport(parsed.id, "volume", volume);
+      broadcastPeerVolume(peerId, { volume });
       return c.json({ success: true });
     }
     catch (e: any) { return c.json(apiInternalError(e), 500); }
   }
   if (parsed.kind === "airplay") {
-    try { await getQueueController().transport(parsed.id, "volume", volume); return c.json({ success: true }); }
+    try {
+      await getQueueController().transport(parsed.id, "volume", volume);
+      // v5.1.6：补回落库。airplay_device_state 的读（airplayDeviceView::volumeOf 的
+      // 「MA 镜像 → 持久库值 → 设备家族缺省」第二层）与删（airplayRecords 删设备记录）
+      // 都活着，唯独写在 native 退役时丢了 —— 结果持久行冻在 native 时代的值上，
+      // 客户端在 MA 镜像未预热（30s TTL）时会读到旧值。这里补回唯一写入口。
+      saveAirPlayVolumeState(parsed.id, { volume });
+      broadcastPeerVolume(peerId, { volume });
+      return c.json({ success: true });
+    }
     catch (e: any) { return c.json(apiInternalError(e), 500); }
   }
   if (parsed.kind === "sendspin") {
     try {
       await getQueueController().transport(parsed.id, "volume", volume);
       // 落库在 setVolumeCore(播控唯一咽喉)内完成;这里只管写成功后的回显广播。
-      broadcastSendspinVolume(peerId, { volume });
+      broadcastPeerVolume(peerId, { volume });
       return c.json({ success: true });
     }
     catch (e: any) { return c.json(apiInternalError(e), 500); }
@@ -1346,7 +1347,11 @@ app.post("/v1/peers/:peerId/mute", async (c) => {
   const ua = c.req.header("user-agent") || "";
   log.info(`[peer-mute] ${peerId} <- ${muted} ua=${ua || "-"}`);
   if (parsed.kind === "dlna") {
-    try { await setDeviceMute(parsed.id, muted); return c.json({ success: true }); }
+    try {
+      await setDeviceMute(parsed.id, muted);
+      broadcastPeerVolume(peerId, { muted });
+      return c.json({ success: true });
+    }
     catch (e: any) { return c.json(apiInternalError(e), 500); }
   }
   if (parsed.kind === "group") {
@@ -1367,6 +1372,7 @@ app.post("/v1/peers/:peerId/mute", async (c) => {
       if (res.ok === 0) {
         return c.json(apiError(BusinessErrorCode.UPSTREAM_ERROR, "errors.group.muteUnsupported"), apiErrorStatus(BusinessErrorCode.UPSTREAM_ERROR));
       }
+      broadcastPeerVolume(peerId, { muted });
       return c.json({ success: true, applied: res.ok, total: res.total });
     }
     // 组没有自己的渲染器,静音要逐台成员下发。个别成员不支持静音时不应连累
@@ -1397,6 +1403,7 @@ app.post("/v1/peers/:peerId/mute", async (c) => {
       const reason = results[0].status === "rejected" ? (results[0] as PromiseRejectedResult).reason : null;
       return c.json(apiError(BusinessErrorCode.UPSTREAM_ERROR, reason?.message || "errors.group.muteUnsupported"), apiErrorStatus(BusinessErrorCode.UPSTREAM_ERROR));
     }
+    broadcastPeerVolume(peerId, { muted });
     return c.json({ success: true, applied: ok, total: members.length });
   }
   if (parsed.kind === "airplay") {
@@ -1409,6 +1416,9 @@ app.post("/v1/peers/:peerId/mute", async (c) => {
       if (!(await setMaPlayerMute("airplay", parsed.id, muted))) {
         throw new Error(`MA 静音下发失败: airplay:${parsed.id}`);
       }
+      // v5.1.6：静音与音量共用 airplay_device_state 同一行，补回落库（理由同 /volume）。
+      saveAirPlayVolumeState(parsed.id, { muted });
+      broadcastPeerVolume(peerId, { muted });
       return c.json({ success: true });
     }
     catch (e: any) { return c.json(apiInternalError(e), 500); }
@@ -1468,6 +1478,10 @@ app.delete("/v1/peers/:peerId", permMiddleware(PERM.RENDERER_MANAGE), (c) => {
   if (target.protocol === "dlna") deleteDeviceRecord(target.deviceId);
   else if (target.protocol === "airplay") deleteAirPlayDeviceRecord(target.deviceId);
   else return c.json(apiError(BusinessErrorCode.INVALID_PARAM, "errors.renderer.invalidPeerId"), 400);
+  // v5.1.6：补回偏好清理。purgePeerPrefsAllOwners 的文档写的就是「用于解绑/删除设备」，
+  // 但调用点随 native 端点退役一起丢了 —— 结果删掉的设备下次连上来会带着旧改名/隐藏
+  // 「复活」，用户以为自己已经清干净。刻意清所有 owner：删除是设备级动作。
+  purgePeerPrefsAllOwners(`${target.protocol}:${target.deviceId}`);
   log.info(`[peers][delete] ${target.protocol}:${target.deviceId}`);
   return c.json({ success: true });
 });
@@ -1669,32 +1683,9 @@ app.get("/v1/peers/:peerId/status", async (c) => {
       });
     }
     const st: any = { ...getAirPlayPeerStatus(parsed.id) };
-    // ★ 桥播放时 AirPlay 会话表恒空 ⇒ 改从 sendspin 泵派生(2026-11-10 240):
-    //   单机桥取单机伪组泵,群组桥成员取群组泵;否则流转/起播成功后对外恒报
-    //   STOPPED 且 media 为空,客户端显示「未播放」。
-    //   非桥路径返回 null ⇒ 与改动前完全一致。
-    const bridgeSt = await getBridgePeerStatus(parsed.id);
-    // [D4 2026-11-26] 桥路由瞬时返回 null(曲末换代 / 泵重建 / 收尾空窗)时**不能**
-    //   静默回落到设备会话视图:getAirPlayPeerStatus 走 RAOP 的 relTime,是与泵
-    //   完全不同的另一条时间轴(240 实测 232s vs 真实 223s),回落当场跳 2~3s,
-    //   且 state 会退化成 IDLE/STOPPED(HA 卡片据此清空正在播放的 UI)。
-    //   改为复用最近一次成功派生的桥状态(≤10s);超窗才认回落 —— 宁可少刷新一次,
-    //   也不要让两条时间轴互相打架。
-    if (bridgeSt) {
-      st.state = bridgeSt.state;
-      st.position = bridgeSt.position;
-      st.duration = bridgeSt.duration;
-      if (bridgeSt.media) st.media = bridgeSt.media;
-      lastBridgePeerStatus.set(parsed.id, { ...bridgeSt, at: Date.now() });
-    } else {
-      const cached = lastBridgePeerStatus.get(parsed.id);
-      if (cached && Date.now() - cached.at <= 10_000) {
-        st.state = cached.state;
-        st.position = cached.position;
-        st.duration = cached.duration;
-        if (cached.media) st.media = cached.media;
-      }
-    }
+    // v5.1.6：原「桥派生状态 + 10s 缓存兜底」整块删除 —— 那个派生入口先判
+    // !isMaBackend() return null，却只在本非 MA 分支被调用，两路互斥恒为 null，
+    // 缓存永远写不进。MA 分支走上面的实时读。
     if (st.state === "PAUSED") st.state = "PAUSED_PLAYBACK";
     else if (st.state === "IDLE") st.state = "STOPPED";
     // 可听显示延迟(桥路径:新旧曲交叉窗口)—— 显示按住旧曲(4.11.12)。
