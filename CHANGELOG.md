@@ -2,6 +2,22 @@
 
 本文件记录各版本的主要变更。版本号遵循语义化版本，仅在打 `vX.Y.Z` tag 时由 CI 构建并发布（产物：Docker 镜像）。
 
+## [5.1.11] - 2026-12-12
+
+### Fix MA 播放的自动切歌重投、曲末重开与开头静音
+
+- **主根因：裸 songId 认不出**（`playerStatus.ts`）：MA 把 MF 的 provider URI 落成 builtin stream 后，`current_item.streamdetails.item_id` 落的是**裸 songId**，`parseProviderTrackUri` / `streamTokenOf` 都不认 ⇒ `mediaSongId` 恒空 ⇒ 一切「MA 已自切」的对账必然 false ⇒ 每次自动切歌 MF 再 cast 一次，MA 刚起的流被重启（实测 5 秒只走到 1.53s）。修：补第三来源（裸 id 且在本机队列里才认），与时长兜底复用同一份惰性队列快照。
+- **观察窗不再被前置短路**（`QueueController.ts`）：`adoptMaSelfAdvance` 改为先无条件读一次 MA 实时位置 —— MA 已在别的曲就直接对账，还在当前曲才进窗等待；并覆盖 `track_changed`（旧版只管 `advance`）。
+- **`alignMaNativeTrack` 接受实时 songId**：不再只认 1s 轮询留下的 `lastMediaSongId`。
+- **起播与预灌合成一条 `play_media`**（`ma/player.ts`）：第二条在起流 +9ms 进来会 `cancel_timer` + `_set_transitioning` ⇒ 开头静音 1~2s。
+- **预灌幂等 + 2.5s 安全窗**：播放中段补灌走 `REPLACE_NEXT` 时 MA 是 `keep_remaining=False`，会丢掉已缓冲的下一首并打断当前流（实测 11s 重开）。
+- **seek 先走 `player_queues/seek`**：组玩家没有 `players/cmd/seek`（240 实测 `Invalid or unsupported command.`），旧逻辑回退重投 ⇒「续播先从头播一段」。
+- **曲末归零容差 ≤2s**：`elapsed_time` 整秒截断常读成 1，237→1 被误判 `track_changed`。
+- **`format=raw` 回环源改用内存直出/有界代理**：纯 fetch 透传时上游一抖即 EOF，MA 当成「本曲播完」重开流。
+- **诊断**：MA 命令 >1s 打 `MA 命令耗时 Nms`（实测 `play_media` 有 7.6s / 19.5s 样本）。
+
+**验证**：240 连续 3 次自然切歌均「MA 已自切 → 只同步不重投」（2~6ms），零 cast、零 `Start Queue Flow`（流不重建 ⇒ 曲间无静音），MA 侧每次仅一条 `requested playback`。测试：`tests/{ma,player,rest}` 79 文件 779 条全绿；tsc ×2 = 0；34 个守卫 PASS。
+
 ## [5.1.10] - 2026-12-12
 
 ### Feature 与 MA 的对接改走标准 OpenSubsonic：REST 兼容层 + provider URI
