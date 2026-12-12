@@ -41,7 +41,7 @@ async function read(playerId: string) {
 }
 
 beforeEach(() => {
-  for (const p of ["group:g1", "group:g2", "group:g3", "group:g4", "group:g5", "group:g6"]) {
+  for (const p of ["group:g1", "group:g2", "group:g3", "group:g4", "group:g5", "group:g6", "group:g7", "group:g8"]) {
     clearSeekSettle(p);
   }
 });
@@ -103,4 +103,29 @@ describe("MA 曲末归零识别", () => {
     expect(st.playbackState).toBe(PlaybackState.PLAYING);
     expect(st.position).toBe(0);
   });
+  // 2026-12-12 240 实测（全屋组《高帅富》237s，15:17:55）：
+  //   pos=237 dur=237 -> 下一拍 pos=1 dur=237（时长没变、还是同一首）。
+  //   MA 的 elapsed 是整秒，归零那一拍读成 1 而不是 0；旧判据 position < 1
+  //   漏判 => tracker 判 track_changed => MF 重投下一首 => 听感「曲末回到开头播一下」。
+  it("上一拍在曲末 + 本拍读成 1（整秒截断）=> 仍判归零", async () => {
+    setRead(237, 237, "http://mf/rest/membuf/CCC");
+    const first = await read("group:g7");
+    expect(first.playbackState).toBe(PlaybackState.PLAYING);
+
+    setRead(1, 237, "http://mf/rest/membuf/CCC");
+    const second = await read("group:g7");
+    expect(second.playbackState).toBe(PlaybackState.IDLE);
+    expect(second.position).toBe(237);
+    expect(second.duration).toBe(237);
+  });
+
+  it("同曲但上一拍在曲中（如拖到 5s）=> 本拍 1s 不算归零", async () => {
+    setRead(5, 237, "http://mf/rest/membuf/DDD");
+    await read("group:g8");
+    setRead(1, 237, "http://mf/rest/membuf/DDD");
+    const st = await read("group:g8");
+    expect(st.playbackState).toBe(PlaybackState.PLAYING);
+    expect(st.position).toBe(1);
+  });
+
 });

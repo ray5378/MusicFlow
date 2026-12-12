@@ -1105,4 +1105,112 @@ describe("预探测回调守卫", () => {
     cb("local:u1:tab-abc");                          // 本机链路 → 绝不从这里发(clientId 不出服务端)
     expect(seen).toEqual(["d1"]);
   });
+  // [2026-12-12 240 实测 15:17:55] 全屋组《高帅富》237s 曲末：
+  //   pos=237 dur=237 -> 下一拍 pos=1 dur=237（**时长没变，还是同一首**）
+  //   -> tracker 判 track_changed -> MF 立刻重投下一首，而 MA 那一侧已经播完这一项。
+  //   听感 =「曲末回到开头播一下才切歌」。playerStatus 的曲末归零判据放宽到
+  //   ≤2s 是第一道；这里验证第二道：即使 tracker 仍判了 track_changed，
+  //   观察窗内看到 MA 真的前进就只同步、不重投。
+  it("[2026-12-12 根因] track_changed 但 MA 读数滞后(同曲) -> 观察窗内看到它前进 -> 不重投", async () => {
+    const { qc, any, player } = mkQC("d1", { currentIndex: 0 });
+    H.maBackend = true;
+    try {
+      const q = any.queues.get("d1");
+      any.lastMediaSongId.set("d1", q.items[0].songId); // 这一拍 MA 报的还是旧曲
+      let calls = 0;
+      player.pollState.mockImplementation(async () => {
+        calls++;
+        const sid = calls <= 1 ? q.items[0].songId : q.items[1].songId;
+        return {
+          playerId: "dlna:d1",
+          playbackState: PlaybackState.PLAYING,
+          position: calls <= 1 ? 1 : 0,
+          duration: 200,
+          mediaSongId: sid,
+          updatedAt: Date.now(),
+        };
+      });
+      await qc.handleDecision("track_changed", "dlna:d1");
+      expect(q.currentIndex).toBe(1);
+      // 一条 playMedia 都不该发：MA 已经在播 s2 了
+      expect(H.log.filter((l) => l.startsWith("playMedia"))).toEqual([]);
+    } finally {
+      H.maBackend = false;
+    }
+  });
+
+  // [2026-12-12 240 实测 15:46:16.832] 组队列自然切歌：
+  //   report PLAYING pos=0.97 dur=276（已切到新曲 8a92bc34）
+  //   -> 6ms 后 MF 仍然 cast 了新曲 => 流被重启（5s 后 pos 只到 1.53s）。
+  //   现场两条前置短路都命中：`lastMediaSongId` 这一拍还是旧曲（1s 轮询滞后），
+  //   而观察窗的 `before !== curSongId` 判定用的是同一个滞后值以外的分支。
+  //   修法：观察窗**第一次就读实时位置**，读到新曲直接对账，不再依赖滞后值。
+  it("[2026-12-12 根因 v2] 首读即是新曲（MA 已自切）-> 一次 playMedia 都不发", async () => {
+    const { qc, any, player } = mkQC("d1", { currentIndex: 0 });
+    H.maBackend = true;
+    try {
+      const q = any.queues.get("d1");
+      // 1s 轮询留下的滞后值：还是旧曲
+      any.lastMediaSongId.set("d1", q.items[0].songId);
+      // 但实时读一次就是新曲（MA 已经自己起流）
+      player.pollState.mockImplementation(async () => ({
+        playerId: "dlna:d1",
+        playbackState: PlaybackState.PLAYING,
+        position: 0.97,
+        duration: 276,
+        mediaSongId: q.items[1].songId,
+        updatedAt: Date.now(),
+      }));
+      await qc.handleDecision("track_changed", "dlna:d1");
+      expect(q.currentIndex).toBe(1);
+      expect(H.log.filter((l) => l.startsWith("playMedia"))).toEqual([]);
+    } finally {
+      H.maBackend = false;
+    }
+  });
+
+  it("[2026-12-12 根因 v2] MA 已跳到可播曲之外（用户跳转）-> 仍照常 cast", async () => {
+    // 对齐的护栏不能因为「读到新曲就直接认」而放宽：读到的曲不在 MF 队列里，
+    // 或跨过了**可播**的曲目，都必须交回原逻辑，不能替用户吞掉切歌。
+    const { qc, any, player } = mkQC("d1", { currentIndex: 0 });
+    H.maBackend = true;
+    try {
+      any.lastMediaSongId.set("d1", any.queues.get("d1").items[0].songId);
+      player.pollState.mockImplementation(async () => ({
+        playerId: "dlna:d1",
+        playbackState: PlaybackState.PLAYING,
+        position: 0.5,
+        duration: 200,
+        mediaSongId: "song-not-in-mf-queue",
+        updatedAt: Date.now(),
+      }));
+      await qc.handleDecision("track_changed", "dlna:d1");
+      expect(H.log).toContain("playMedia:dlna:d1:s2");
+    } finally {
+      H.maBackend = false;
+    }
+  });
+
+  it("[2026-12-12 根因] track_changed 且 MA 一直在同一首(真换曲) -> 观察窗超时后照常切歌", async () => {
+    const { qc, any, player } = mkQC("d1", { currentIndex: 0 });
+    H.maBackend = true;
+    try {
+      const q = any.queues.get("d1");
+      any.lastMediaSongId.set("d1", q.items[0].songId);
+      // MA 始终报旧曲（用户手动下一首/真卡住）=> 不能吞掉切歌
+      player.pollState.mockImplementation(async () => ({
+        playerId: "dlna:d1",
+        playbackState: PlaybackState.PLAYING,
+        position: 1,
+        duration: 200,
+        mediaSongId: q.items[0].songId,
+        updatedAt: Date.now(),
+      }));
+      await qc.handleDecision("track_changed", "dlna:d1");
+      expect(H.log).toContain("playMedia:dlna:d1:s2");
+    } finally {
+      H.maBackend = false;
+    }
+  });
+
 });

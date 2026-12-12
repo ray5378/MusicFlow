@@ -13,6 +13,17 @@ type Rec = Record<string, unknown>;
 /** 曲末归零识别开关（回滚用）：MF_MA_TAILZERO_FIX=0 恢复旧行为。 */
 const TAILZERO_FIX = process.env.MF_MA_TAILZERO_FIX !== "0";
 
+/** 曲末归零的容差（秒）。MA 的 `elapsed_time` 是整秒，归零那一拍经常读成 **1**（不是 0）。
+ *
+ *  240 实测（2026-12-12 15:17:55，全屋组《高帅富》237s）：
+ *    pos=237 dur=237 → 下一拍 `pos=1 dur=237`（**时长没变，同一首**）→ tracker 判
+ *    `track_changed` ⇒ MF 立刻重投下一首；而 MA 那一侧其实已经播完这一项。
+ *  旧判据是 `position < 1`（严格 0），这一拍漏判 ⇒ 用户听到「曲末回到开头播一下才切歌」。
+ *  容差取 2s：既盖住整秒截断的 1，也不会把「用户拖到 0 附近」误判（那段由
+ *  `withinSeekSettle` 单独挡，见下方注释）。
+ */
+const TAILZERO_EPS_SEC = 2;
+
 /** 上一拍读数：用于识别 MA 曲末 elapsed_time 归零。key = playerId（MF 侧 id）。
  *  条目数 = 设备数（Map 覆盖写），无需清理。 */
 const lastRead = new Map<string, { itemKey: string; position: number; duration: number }>();
@@ -106,21 +117,33 @@ export async function readMaPlayerStatus(opts: ReadMaStatusOptions): Promise<Pla
           if (!mediaUri) mediaUri = String(current.uri ?? "") || "";
         }
       }
+      // MF 权威队列快照：惰性读一次，两处共用（时长兜底 + 裸 songId 对账）。
+      // 运行时动态 import 避免加载环；读失败返回 null，调用方各自退让。
+      let snapCache: { items: any[]; currentIndex: number } | null | undefined;
+      const readSnap = async (): Promise<{ items: any[]; currentIndex: number } | null> => {
+        if (snapCache !== undefined) return snapCache;
+        try {
+          const { getQueueController } = await import("../player/index.js");
+          const snap: any = getQueueController().snapshot(playerId);
+          snapCache = {
+            items: Array.isArray(snap?.items) ? snap.items : [],
+            currentIndex: typeof snap?.currentIndex === "number" ? snap.currentIndex : -1,
+          };
+        } catch { snapCache = null; }
+        return snapCache;
+      };
+
       if (!duration) {
         // MF → MA 是裸 HTTP 流地址直发（play_media 裸 URL，MA streamdetails.duration=null、
         // current_media.duration=0，MA 按 radio 流处理拿不到曲目时长，2026-12-09 真机
         // 实证：group /status duration 恒 0 → 前端进度条无总时长）。按 MF 主进程权威
         // 队列的当前曲目时长兜底 —— 单位秒，与 PlayerState.duration 同口径
-        // （player/types.ts QueueItem.duration 注释「秒」）。运行时动态 import 避免
-        // 加载环；队列读失败不致命，保持 0（与 MA 真值一致，不冒充）。
-        try {
-          const { getQueueController } = await import("../player/index.js");
-          const snap: any = getQueueController().snapshot(playerId);
-          const items = Array.isArray(snap?.items) ? snap.items : [];
-          const idx = typeof snap?.currentIndex === "number" ? snap.currentIndex : -1;
-          const cur = idx >= 0 && idx < items.length ? (items[idx] as any) : undefined;
-          if (typeof cur?.duration === "number" && cur.duration > 0) duration = cur.duration;
-        } catch { /* 队列兜底失败不致命 */ }
+        // （player/types.ts QueueItem.duration 注释「秒」）。
+        const snap = await readSnap();
+        const items = snap?.items ?? [];
+        const idx = snap?.currentIndex ?? -1;
+        const cur = idx >= 0 && idx < items.length ? (items[idx] as any) : undefined;
+        if (typeof cur?.duration === "number" && cur.duration > 0) duration = cur.duration;
       }
 
       // 反解 songId：预灌后 MA 会自己切到队列下一首，MF 靠它对齐 currentIndex。
@@ -131,7 +154,23 @@ export async function readMaPlayerStatus(opts: ReadMaStatusOptions): Promise<Pla
       // 反解失败不算错（旧 token / 非本仓地址）——只是退化为按 mediaUri 判换歌。
       const providerRef = parseProviderTrackUri(mediaUri);
       const token = providerRef ? "" : streamTokenOf(mediaUri);
-      const mediaSongId = providerRef?.songId || (token && resolveStableStreamToken(token)?.songId) || "";
+      let mediaSongId = providerRef?.songId || (token && resolveStableStreamToken(token)?.songId) || "";
+      // [2026-12-12 根因] 第三条来源：**裸 songId**。
+      //
+      // MA 把 MF 的 provider URI（`opensubsonic--musicflow://track/<songId>`）解析成
+      // builtin stream 之后，`queue.current_item.streamdetails.item_id` 落的就是那个
+      // **裸 songId**（240 实测 15:55:46 `[report] uri=8a92bc34-3652-4fbc-932c-…`，
+      // 无协议前缀）。`parseProviderTrackUri` 不认、`streamTokenOf` 也不认 ⇒媒体
+      // songId 恒空 ⇒ QueueController 的「MA 已自切」三条判据全部失效：
+      //   `[QueueController][align] …: 无实时 songId（poll 还没刷到）→ 不对齐`
+      // 于是每次自动切歌都当成「设备换了曲」重投一次，MA 那边刚起的流被重启
+      // （pos 5 秒只走到 1.5s）—— 就是用户听到的「自动切下一首时重投」。
+      //
+      // 认它的前提是**该 id 确实在本机队列里**（对账），避免把任意字符串当 songId。
+      if (!mediaSongId && mediaUri) {
+        const snap = await readSnap();
+        if (snap?.items.some((it: any) => it?.songId === mediaUri)) mediaSongId = mediaUri;
+      }
 
       // ── 曲末归零识别（2026-12-10 240 实测）────────────────────────────────
       // MA 播完一首、准备下一首时会把 queue.elapsed_time 归零，但 state 仍报 playing。
@@ -147,7 +186,7 @@ export async function readMaPlayerStatus(opts: ReadMaStatusOptions): Promise<Pla
       const prevRead = lastRead.get(playerId);
       const zeroAtTail =
         TAILZERO_FIX
-        && position < 1                              // 本拍读数为 0（严格）
+        && position <= TAILZERO_EPS_SEC              // 本拍读数≈0（整秒截断常为 1）
         && duration > 0                              // 时长已知
         && prevRead !== undefined
         && prevRead.itemKey === itemKey              // 同一首（排除 MA 自己切歌）

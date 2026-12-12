@@ -38,6 +38,7 @@ vi.mock("../../src/services/source/prefetchCache.js", () => ({
 
 import { createMaProtocolPlayer } from "../../src/services/ma/player.js";
 import { resetMaProviderCacheForTest } from "../../src/services/ma/subsonicProvider.js";
+import { resetMaPreloadKeyForTest } from "../../src/services/ma/player.js";
 import { PlaybackState } from "../../src/services/player/types.js";
 
 const dlnaDevice = {
@@ -58,6 +59,8 @@ beforeEach(() => {
   runtime.sync = { currentDevices: [dlnaDevice] };
   // provider 列表是模块级缓存（60s），跨用例共享会串味 ⇒ 每例清一次。
   resetMaProviderCacheForTest();
+  // 预灌幂等键同样是模块级（playerId → 上次推的 songId 串），不清会串味。
+  resetMaPreloadKeyForTest();
 });
 
 afterEach(() => {
@@ -282,7 +285,12 @@ describe("createMaProtocolPlayer", () => {
     });
   });
 
-  it("起播带进度时用 players/cmd/seek 落位（秒）", async () => {
+  // [2026-12-12 根因] MA 的组玩家（syncgroup / UniversalPlayer）**没有**实现
+  //   players/cmd/seek —— 240 实测 15:25 全屋组报 `Invalid or unsupported command.`，
+  //   续播回退成重投（provider URI 带不了 timeOffset）⇒「先从头播一段」。
+  //   player_queues/seek（controller.py:864-892）走 `_play_index(idx, position)`，
+  //   对组队列也生效且自带 resume，所以起播落位与续播落位都先走它。
+  it("[2026-12-12 根因] 起播落位走 player_queues/seek（组玩家没有 players/cmd/seek）", async () => {
     runtime.client = fakeClient(() => undefined);
     const player = createMaProtocolPlayer("airplay", "dev", {
       mint: () => "http://mf.local/rest/airplay/stream/tok",
@@ -294,8 +302,34 @@ describe("createMaProtocolPlayer", () => {
 
     await player.playMedia({ songId: "s1", title: "歌", mime: "audio/flac" }, "http://mf.local", 30_000);
 
-    const seek = runtime.client!.command.mock.calls.find(([name]) => name === "players/cmd/seek");
-    expect(seek?.[1]).toMatchObject({ player_id: "up-dev", position: 30 });
+    const seek = runtime.client!.command.mock.calls.find(([name]) => name === "player_queues/seek");
+    expect(seek?.[1]).toMatchObject({ queue_id: "up-dev", position: 30 });
+    expect(runtime.client!.command.mock.calls.some(([n]) => n === "players/cmd/seek")).toBe(false);
+  });
+
+  it("老版本 MA 无 player_queues/seek ⇒ 回退 players/cmd/seek", async () => {
+    runtime.client = fakeClient((name) => {
+      if (name === "player_queues/seek") throw new MaApiError(12, "Invalid command: player_queues/seek");
+      return undefined;
+    });
+    const player = createMaProtocolPlayer("dlna", "study", { mint: () => "http://x/y" });
+
+    await player.seek(61.8);
+
+    const names = runtime.client!.command.mock.calls.map(([n]) => n);
+    expect(names).toEqual(["player_queues/seek", "players/cmd/seek"]);
+    expect(runtime.client!.command.mock.calls[1]![1]).toMatchObject({ player_id: "up-study", position: 62 });
+  });
+
+  it("player_queues/seek 报业务错误（非命令不存在）⇒ 原样抛出、不回退", async () => {
+    runtime.client = fakeClient((name) => {
+      if (name === "player_queues/seek") throw new MaApiError(999, "queue is empty");
+      return undefined;
+    });
+    const player = createMaProtocolPlayer("dlna", "study", { mint: () => "http://x/y" });
+
+    await expect(player.seek(10)).rejects.toThrow("queue is empty");
+    expect(runtime.client!.command.mock.calls.some(([n]) => n === "players/cmd/seek")).toBe(false);
   });
 
   it("新版命令不存在时回退 players/play_media", async () => {
@@ -396,9 +430,55 @@ describe("createMaProtocolPlayer", () => {
       "players/cmd/pause",
       "players/cmd/play",
       "players/cmd/volume_set",
-      "players/cmd/seek",
+      // seek 走队列级（组玩家没有 players/cmd/seek），见 seekViaQueueFirst。
+      "player_queues/seek",
     ]);
     expect(runtime.client!.command.mock.calls[3]![1]).toMatchObject({ volume_level: 42 });
-    expect(runtime.client!.command.mock.calls[4]![1]).toMatchObject({ position: 62 });
+    expect(runtime.client!.command.mock.calls[4]![1]).toMatchObject({ queue_id: "up-study", position: 62 });
   });
+  // [2026-12-12 根因] MA 源码：`_play_media_no_lock` 对 REPLACE_NEXT 走
+  //   `keep_remaining=False`（queue_loader.py:216-230）——丢掉 committed+1 之后的
+  //   全部剩余项（含播放器已缓冲/已为 crossfade 准备好的下一首），入口还会
+  //   `cancel_timer("queue_play_index_*")`（:733-734）。所以**播放中段不能补灌**：
+  //   240 实测 14:54:06 组队列起流后 11s 重开，就是这条踩的。
+  it("[2026-12-12 根因] preload 在 MA 已播 11s 时直接跳过（不发 REPLACE_NEXT）", async () => {
+    runtime.client = fakeClient((name) => {
+      if (name === "providers") {
+        return [{ domain: "opensubsonic", instance_id: "opensubsonic--musicflow", name: "MusicFlow", available: true }];
+      }
+      if (name === "player_queues/get") return { items: 5, elapsed_time: 11.2 };
+      return undefined;
+    });
+    const player = createMaProtocolPlayer("dlna", "study", {
+      mint: () => "http://mf.local/rest/dlna/stream/t",
+    });
+
+    await player.preload([{ songId: "s2", title: "二", mime: "audio/flac" }], "http://mf.local");
+
+    const play = runtime.client!.command.mock.calls.find(([n]) => n === "player_queues/play_media");
+    expect(play).toBeUndefined();
+  });
+
+  it("[2026-12-12 根因] 起播已合并预灌 → 随后的 preload 同批不再发第二条 play_media", async () => {
+    runtime.client = fakeClient((name) => {
+      if (name === "providers") {
+        return [{ domain: "opensubsonic", instance_id: "opensubsonic--musicflow", name: "MusicFlow", available: true }];
+      }
+      if (name === "player_queues/get") return { items: 3, elapsed_time: 0.3 };
+      return undefined;
+    });
+    const player = createMaProtocolPlayer("dlna", "study", {
+      mint: () => "http://mf.local/rest/dlna/stream/t",
+    });
+
+    await player.playMedia({ songId: "s1", title: "歌", mime: "audio/flac" }, "http://mf.local", 0, {
+      preloadItems: [{ songId: "s2", title: "二", mime: "audio/flac" }],
+    });
+    await player.preload([{ songId: "s2", title: "二", mime: "audio/flac" }], "http://mf.local");
+
+    const calls = runtime.client!.command.mock.calls.filter(([n]) => n === "player_queues/play_media");
+    expect(calls).toHaveLength(1);
+    expect(Array.isArray(calls[0]![1].media)).toBe(true);
+  });
+
 });

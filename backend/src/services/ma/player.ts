@@ -136,6 +136,22 @@ async function pinMaShuffleOff(
   }
 }
 
+/** 预灌幂等键（playerId → 上次成功推给 MA 的 songId 串）。
+ *
+ *  MA 的 `REPLACE_NEXT` **不去重**：`insert_at_index = committed_index + 1`，同一批再推
+ *  一次就再插一遍（`pruneMaQueueIfNeeded` 注释里「每次自切补灌净 +1 项」正是这个），
+ *  而且每次都要走一遍 `_play_media_no_lock`（`cancel_timer` + `_set_transitioning`）。
+ *  用「这一批推过了」这一个键把重复推挡在发命令之前：既止住队列膨胀，也止住白搅一次流。
+ *  键在 `playMedia` 合并起播成功时被写成「当前曲 + 预灌曲」，所以随后紧跟的
+ *  `preload()` 同一批会被识别为重复。
+ */
+const lastPreloadKey = new Map<string, string>();
+
+/** 测试用：清掉幂等键（模块级 Map 会跨用例共享）。 */
+export function resetMaPreloadKeyForTest(): void {
+  lastPreloadKey.clear();
+}
+
 /** 预灌项投给 MA 之前的**同步等待**预算（ms）。
  *
  *  [2026-12-10 方案②] 元数据已随 MediaItem 直传 MA（见 `maTrackPayload`），
@@ -355,6 +371,36 @@ function isUnknownCommandError(err: MaApiError): boolean {
 }
 
 /**
+ * 把播放位置落到 `position` 秒：**先队列级，再 player 级**。
+ *
+ * `player_queues/seek`（MA `controllers/player_queues/controller.py:864-892`）走
+ * `_play_index(idx, position)`，对所有队列（含 syncgroup 组队列）都生效，且自带
+ * resume —— 一条命令就够，不需要先 cast。而 `players/cmd/seek` 落到 player 自己
+ * 的 seek 方法上，MA 的组玩家（syncgroup / UniversalPlayer）**没有**实现它：
+ *   240 实测 2026-12-12 15:25（全屋组）
+ *     `[recover] 就地 seek 失败(Invalid or unsupported command.) → 回退重投`
+ * 回退重投正是「续播先从头播一段」的来源（provider URI 带不了 timeOffset）。
+ * 老版本 MA 没有队列级命令时才回退到 player 级。
+ */
+async function seekViaQueueFirst(
+  client: MaApiClient,
+  playerId: string,
+  position: number,
+): Promise<void> {
+  try {
+    await client.command("player_queues/seek", { queue_id: playerId, position });
+    return;
+  } catch (err) {
+    if (err instanceof MaApiError && isUnknownCommandError(err)) {
+      log.debug("MA 无 player_queues/seek，回退 players/cmd/seek", { playerId, position });
+    } else {
+      throw err;
+    }
+  }
+  await client.command("players/cmd/seek", { player_id: playerId, position });
+}
+
+/**
  * 创建一个 MA 后端的 ProtocolPlayer。
  *
  * `kind` + `deviceId` 是旧栈口径；每次操作现查 MA player id（设备重新配对后
@@ -479,6 +525,13 @@ export function createMaProtocolPlayer(
           });
           pushedOnProvider = true;
           preloadMerged = canMergePreload;
+          if (canMergePreload) {
+            // 起播这条已经把「当前曲 + 预灌曲」一起入队了，紧接着的 preload() 是同一批，
+            // 靠这个键把它挡掉（否则就是多发一条 REPLACE_NEXT）。
+            // 键只记「预灌批」的 songId 串（不含当前曲），这样紧随其后的
+            // preload() 传同一批时能对上 —— 它拿到的是同一组预灌曲。
+            lastPreloadKey.set(playerId, upcomingItems.map((it) => it.songId).join(","));
+          }
         } catch (err) {
           // provider 侧解析失败（240 实测 error_code 2 "media item could not be found"，
           // 典型是已判死/已下架、或 provider 拉不到该 id 的曲目）不能让整次切歌失败
@@ -583,10 +636,7 @@ export function createMaProtocolPlayer(
       // 起播后把队列进度对齐到用户点的位置。
       if (startMs > 0) {
         try {
-          await client.command("players/cmd/seek", {
-            player_id: target,
-            position: Math.round(startMs / 1000),
-          });
+          await seekViaQueueFirst(client, target, Math.round(startMs / 1000));
         } catch (err) {
           log.warn("MA 起播落位 seek 失败", { playerId, startMs, err: errorText(err) });
         }
@@ -604,6 +654,33 @@ export function createMaProtocolPlayer(
       if (!Array.isArray(items) || items.length === 0) return;
       const client = assertControl();
       const target = await targetOf();
+      // ── [2026-12-12 根因] 补灌的两条硬约束 ─────────────────────────────
+      // ① 幂等：同一批 songId 只推一次（MA 的 REPLACE_NEXT 不去重，见 lastPreloadKey）。
+      // ② 安全窗：只在 MA **刚起播**（elapsed ≤ 2.5s）时推。原因在 MA 源码：
+      //      `_play_media_no_lock` 对 REPLACE_NEXT 走 `keep_remaining=False`
+      //      （queue_loader.py:216-230）——丢掉 committed+1 之后的**全部剩余项**，
+      //      包括播放器已缓冲、已为 crossfade 准备好的下一首；入口还会
+      //      `cancel_timer("queue_play_index_*")` + `_set_transitioning(False)`
+      //      （queue_loader.py:733-734）。
+      //      在播放中段推下去，下游听感就是「播到一半断掉、重开一条流从头」。
+      //      起播瞬间尾部确实还没有已缓冲项（MA 注释：insert_at_index is the first
+      //      un-buffered slot），这个窗口是安全的；错过窗口就等下一次自切/起播补。
+      const key = items.map((it) => it.songId).join(",");
+      if (key && lastPreloadKey.get(playerId) === key) return;
+      try {
+        const q0 = await client.command<Record<string, unknown>>("player_queues/get", { queue_id: target });
+        const elapsed = Number(q0?.elapsed_time ?? 0) || 0;
+        if (elapsed > 2.5) {
+          log.debug(
+            `[preload] 跳过补灌：MA 已播 ${elapsed.toFixed(1)}s（>2.5s 时 REPLACE_NEXT 会丢已缓冲项）`,
+            { playerId, n: items.length },
+          );
+          return;
+        }
+      } catch {
+        /* 读不到进度不冒进判定，按原行为继续（fail-open） */
+      }
+      lastPreloadKey.set(playerId, key);
       // 与 playMedia 的预灌段同一套选择：有指向 MF 的 provider 就只推 URI。
       const providerInstance = await resolveMaProviderInstance(client).catch(() => "");
       if (providerInstance && items.every((it) => !!it.songId)) {
@@ -656,10 +733,10 @@ export function createMaProtocolPlayer(
 
     async seek(seconds: number) {
       const client = assertControl();
-      await client.command("players/cmd/seek", {
-        player_id: await targetOf(),
-        position: Math.max(0, Math.round(Number(seconds) || 0)),
-      });
+      const target = await targetOf();
+      const position = Math.max(0, Math.round(Number(seconds) || 0));
+      // [2026-12-12 根因] 见 seekViaQueueFirst：组玩家没有 players/cmd/seek。
+      await seekViaQueueFirst(client, target, position);
     },
 
     async setVolume(vol: number) {

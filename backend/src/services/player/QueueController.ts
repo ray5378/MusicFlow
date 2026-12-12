@@ -44,6 +44,24 @@ const REPEAT_ONE_HEALTHY_PLAY_MS = 30_000;
  *  超这个值一律不采纳 ⇒ 交回原逻辑（重投），避免把正在进行的播放误判成刚起播。 */
 const NATIVE_ADOPT_MAX_POS_MS = 5_000;
 
+/** `advance` 决策时等 MA「自己前进」的观察窗（ms）。
+ *
+ *  MA 队列里垫着预灌项时，曲末它自己 `_play_index(next)`；同一时刻 MF 的 tracker
+ *  也因为「上一首到时长 + IDLE」判 `advance`。两条通道都成立 ⇒ MA 记一次、MF 再 cast
+ *  一次 = 同一首播两遍（240 实测 MA 播放记录两条、开头再从头）。窗口用来让第一条通道
+ *  先把 `mediaSongId` 换到新曲，再决定要不要重投。
+ *  `MF_MA_ADVANCE_WAIT=0` 关掉（回旧行为）；负数视为关闭。
+ */
+const MA_SELF_ADVANCE_WAIT_MS = (() => {
+  const raw = process.env.MF_MA_ADVANCE_WAIT;
+  if (raw === undefined || raw === "") return 1_200;
+  const n = Number(raw);
+  return Number.isFinite(n) && n >= 0 ? Math.floor(n) : 1_200;
+})();
+
+/** 观察窗内的查询间隔（ms）。120 ≈ MA 起流到回报新 `mediaSongId` 的常见量级。 */
+const MA_SELF_ADVANCE_POLL_MS = 120;
+
 /** PlayerController 用 "dlna:<deviceId>" / "group:<groupId>" 作 playerId;
  *  QueueController 内部用裸 id。此函数在 handleDecision 入口剥前缀,
  *  保持 QueueController 全程用裸 id 作 key(设备队列存 device_queues,组队列存 group_queues)。 */
@@ -1288,6 +1306,28 @@ export class QueueController extends EventEmitter {
         (decision === "track_changed" || decision === "advance")
         && this.alignMaNativeTrack(id, q)
       ) return;
+      // 对齐失败时先把「为什么不认」记下来 —— 这条日志是排查「又重投了一次」的
+      // 第一手证据（align 内部各短路分支已各自打点）。
+      // [2026-12-12 根因] advance 时 `alignMaNativeTrack` 必然 false —— 它读的
+      // `lastMediaSongId` 由 1s 一次的 poll 刷新，而 advance 决策发生在两次 poll 之间，
+      // 此刻它**还是上一首**，于是 `idx === q.currentIndex` ⇒ 直接返回 false。
+      // 于是「MA 自己前进」与「MF 判 advance 重投」两条通道都执行：MA 记一次播放，
+      // MF 再 cast 一次 = 同一首播两遍（用户 2026-12-12「MA 记录两条」「11 秒后从头」）。
+      // 这里主动问 MA「你现在站在哪一首」，在窗口内等到它动了就采纳，不再重投。
+      // 覆盖 `advance` 与「同曲 track_changed」两种：240 实测（2026-12-12 15:13:53）
+      // 组队列曲末上报 `PLAYING→PLAYING pos=0 dur=268`（**同一首**，《樱花树下》268s），
+      // tracker 判 track_changed ⇒ MF 立刻重投下一首；而 MA 那一侧其实已经自己前进、
+      // 只是这一拍 `elapsed_time/current_item` 还是旧值。重投把刚起的流又搅一次，
+      // 听感就是「曲末回到开头播一下才切歌」。同曲判据在 `adoptMaSelfAdvance` 里。
+      if ((decision === "advance" || decision === "track_changed") && isMaBackend()) {
+        if (this.advancing.has(id)) return;
+        this.advancing.add(id);
+        try {
+          if (await this.adoptMaSelfAdvance(id, q)) return;
+        } finally {
+          this.advancing.delete(id);
+        }
+      }
       // 新曲目重新给「原位续播」预算。
       this.groupIdleRetry.delete(id);
       if (this.advancing.has(id)) return;
@@ -1769,12 +1809,29 @@ export class QueueController extends EventEmitter {
    *  那条路会 `pickNext` 再 `playCurrent`，在预灌场景下等于把 MA 已经在播的歌重新
    *  投一遍 —— 打断当前曲，而且 pickNext 会多跳一首（240 实测 16:02 的错位）。
    */
-  private alignMaNativeTrack(id: string, q: QueueData): boolean {
-    const songId = this.lastMediaSongId.get(id) ?? "";
-    if (!songId) return false;
+  private alignMaNativeTrack(id: string, q: QueueData, liveSongId?: string): boolean {
+    // [2026-12-12 根因] `songId` 优先用调用方**刚读到**的那一个。
+    //
+    // `lastMediaSongId` 由 1s 一次的 poll 刷新，决策却落在两次 poll 之间 ⇒ 这一拍它
+    // 常常还是**上一首**，`idx === q.currentIndex` ⇒ 直接 false ⇒ MF 又 cast 一次
+    // （240 实测 15:46:16.838 组队列自切到 8a92bc34 后 6ms 仍 cast，pos 5 秒只走到
+    //  1.53s = 流被重启）。观察窗里已经有实时读数，就必须用它。
+    const songId = liveSongId || this.lastMediaSongId.get(id) || "";
+    if (!songId) {
+      log.debug(`[QueueController][align] ${id}: 无实时 songId（poll 还没刷到）→ 不对齐`);
+      return false;
+    }
     const idx = q.items.findIndex((it) => it.songId === songId);
-    if (idx < 0) return false;                    // MF 队列里没有这首 → 走原逻辑
-    if (idx === q.currentIndex) return false;     // 没变化
+    if (idx < 0) {
+      // MF 队列里没有这首 → 走原逻辑
+      log.debug(`[QueueController][align] ${id}: MA 播的 ${songId} 不在 MF 队列 → 不对齐`);
+      return false;
+    }
+    if (idx === q.currentIndex) {
+      // 没变化
+      log.debug(`[QueueController][align] ${id}: MA 仍在当前曲 ${songId}(idx=${idx}) → 不对齐`);
+      return false;
+    }
     const expect = this.peekNext(q);              // 只读预判，不推进洗牌序列
     // [A 2026-12-12] 「正常前进」不能只认「恰好等于下一首」。
     //
@@ -1802,6 +1859,80 @@ export class QueueController extends EventEmitter {
     }
     this.applyNativeAlign(id, q, idx, songId, why);
     return true;
+  }
+
+  /** `advance` 的 MA 自切观察窗：MA 已经自己前进就采纳，不让 MF 再 cast 一次。
+   *
+   *  三重判据，全部成立才采纳：
+   *    1. MF 确实还有下一首（`peekNext ≥ 0`）—— 否则 MA 不可能自切，别白等；
+   *    2. 窗口内 MA 报的 `mediaSongId` 变了（= 它真的动了，而不是卡在旧曲）；
+   *    3. 变了之后 `alignMaNativeTrack` 认这个位置（含「跨过已判死曲」的放宽判据）。
+   *  失败（超时 / 没动 / 位置不认）一律返回 false，调用方照旧走原逻辑重投 ——
+   *  这条路径只做「少投一次」，绝不做「该投不投」。
+   *
+   *  `advance` 与「同曲 `track_changed`」都走这条（调用方已按条件派进来）：
+   *  240 实测 2026-12-12 15:13:53 组队列曲末上报 `PLAYING→PLAYING pos=0 dur=268`
+   *  （**同一首**《樱花树下》）也落进 `track_changed`，而 MA 那一侧此刻常常已经自己
+   *  前进、只是这一拍 `elapsed_time/current_item` 还是旧值 —— 与 `advance` 完全同源。
+   *  判据 2 的「同曲」护栏（`before === curSongId`）把这种读数滞后与本场景绑定，
+   *  设备真的换到别的曲目时 `before !== curSongId` ⇒ 立刻 return false 走原逻辑。
+   */
+  private async adoptMaSelfAdvance(id: string, q: QueueData): Promise<boolean> {
+    if (MA_SELF_ADVANCE_WAIT_MS <= 0) return false;
+    const curSongId = q.currentIndex >= 0 ? q.items[q.currentIndex]?.songId ?? "" : "";
+    if (!curSongId) return false;
+    // [2026-12-12 根因 v2] 旧实现有两个前置短路，任一命中就**根本没去读 MA**：
+    //   ① `before !== curSongId` —— 用 1s 前的 `lastMediaSongId` 当「MA 现在在哪」；
+    //   ② `expect < 0` —— 洗牌序列这一拍拿不到下一首就放弃。
+    // 240 实测 15:46:16.832（组队列自然切歌）两条都命中过：evaluate 判 track_changed
+    // 后 **6ms** 就 cast 了新曲 8a92bc34，而 MA 那一侧其实已经自己起流（pos=0.97）——
+    // 重投把刚起的流打回 0（5 秒后 pos 只到 1.53s）。听感就是「自动切下一首时重投」。
+    //
+    // 现在改成：**先无条件读一次 MA 的实时位置**（MA 后端的 pollState 是 fresh read），
+    //   · MA 已经在别的曲上 → 直接尝试对齐（不再问 `lastMediaSongId`）；
+    //   · MA 还在当前曲    → 才进观察窗等它动（此时才需要 `expect ≥ 0`）。
+    // 仍然「只少投一次，绝不少投该投的」：对齐本身还要过 `alignMaNativeTrack` 的
+    // 「前进且合法」判据（含跨过已判死曲的放宽区间），不认就照旧 cast。
+    const expect = this.peekNext(q);
+    const start = Date.now();
+    const deadline = start + MA_SELF_ADVANCE_WAIT_MS;
+    let waited = false;
+    do {
+      let st: PlayerState | undefined;
+      try {
+        st = await this.players.get(id)?.pollState?.();
+      } catch {
+        st = undefined;
+      }
+      const now = st?.mediaSongId || this.lastMediaSongId.get(id) || "";
+      if (!now) {
+        log.debug(`[QueueController][advance] ${id}: 读不到 MA 当前曲 → 不等待，照常走原逻辑`);
+        return false;
+      }
+      this.lastMediaSongId.set(id, now);
+      if (now !== curSongId) {
+        if (this.alignMaNativeTrack(id, q, now)) {
+          log.info(
+            `[QueueController][advance] ${id}: MA 已自切(${Date.now() - start}ms 内)→ 只同步不重投`,
+          );
+          return true;
+        }
+        // 读到新曲但对账不认（用户跳到别处 / 跨过了可播曲）→ 立即交回原逻辑。
+        return false;
+      }
+      if (expect < 0) {
+        log.debug(`[QueueController][advance] ${id}: MA 仍在当前曲且无下一首预判 → 不等待`);
+        return false;
+      }
+      waited = true;
+      await new Promise((r) => setTimeout(r, MA_SELF_ADVANCE_POLL_MS));
+    } while (Date.now() < deadline);
+    if (waited) {
+      log.debug(
+        `[QueueController][advance] ${id}: 观察窗 ${MA_SELF_ADVANCE_WAIT_MS}ms 内 MA 未动 → 照常走原逻辑`,
+      );
+    }
+    return false;
   }
 
   /** [A 2026-12-12] MA 自切跨过若干曲目时，返回**被跨过的曲目下标**；不该认则 null。

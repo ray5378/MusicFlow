@@ -1972,30 +1972,65 @@ async function serveRawSong(
     return new Response(Readable.toWeb(stream) as any, { status, headers });
   }
 
-  // 回环(membuf / smbstream / loopback raw)或在线直链:透传 Range,头按上游回传。
-  const reqHeaders: Record<string, string> = { ...(input.headers || {}) };
-  const rng = c.req.header("range");
-  if (rng) reqHeaders["Range"] = rng;
-  let upstream: Response;
+  // 回环(membuf / smbstream / loopback raw)或在线直链。
+  //
+  // [2026-12-12 根因] 这里原来是**纯 fetch 透传**:上游一抖,MA 的 Queue Flow 立刻
+  // 收到 EOF,它把「流结束」当成「本曲播完」,直接重开一条新流 ⇒ 听感
+  // 「播了十来秒又从 0 开始」。240 实测 14:54:06 全屋队列《开不了口》起流后 11s
+  // 重来,期间 MF 零 cast、MA 零 `requested playback`,断点只可能在字节层。
+  //
+  // 改成与下方 `/dlna/stream` 的 raw 分支**同一套**:
+  //   ① 预取内存命中 ⇒ 整曲字节已在内存,零上游直出(Range 也在内存里切);
+  //   ② 否则走 `proxyRawRange`:响应头仍在上游响应头到达时**立刻**发出(TTFB 不退化,
+  //      见 rawStreamCache.ts 顶部「首响应不允许等数据」红线),但后续喂字节带
+  //      stall guard / 块镜像 —— 上游中途断,不会把半截 body 当 EOF 交给下游;
+  //      MA 重开时的 `Range: bytes=0-` 还能直接命中已缓存的前缀块。
+  // 两条分支都不改 `X-MusicFlow-Raw` 语义(下面统一补头)。
+  const rawSid = song?.id ? String(song.id) : "";
+  if (rawSid) {
+    try {
+      const { prefetchToken } = await import("../../services/source/prefetchCache.js");
+      const { resolveMemStream } = await import("../../services/source/bufferedFetch.js");
+      const mbToken = prefetchToken(rawSid);
+      const memEntry = mbToken ? resolveMemStream(mbToken) : null;
+      if (memEntry && "buf" in memEntry && (memEntry as any).buf?.length) {
+        log.debug(`[raw] 预取命中 song=${rawSid} bytes=${(memEntry as any).buf.length} → 内存直出`);
+        return withRawHeaders(await serveMemStreamResponse(c, memEntry as any));
+      }
+    } catch {
+      /* 命中查询失败不致命:落回有界回源代理 */
+    }
+  }
+  const { proxyRawRange } = await import("../../services/source/rawStreamCache.js");
+  return withRawHeaders(await proxyRawRange({
+    url: input.source,
+    headers: input.headers || {},
+    rangeHeader: c.req.header("range"),
+    signal: c.req.raw.signal,
+  }));
+}
+
+/** 给 raw 直出的响应补统一的头。
+ *
+ *  `proxyRawRange` / `serveMemStreamResponse` 各自只设自己关心的头,`X-MusicFlow-Raw`
+ *  与 `Cache-Control` 是 raw 语义的一部分(客户端与排查都靠它区分「直出」和「转码」),
+ *  所以在出口统一补,而不是散落在两个分支里。
+ *  Headers 在不可变响应(如 304/重定向构造)上会抛,此时重建一个。
+ */
+function withRawHeaders(res: Response): Response {
+  const extra: Record<string, string> = {
+    "Accept-Ranges": "bytes",
+    "Cache-Control": "no-cache",
+    "X-MusicFlow-Raw": "1",
+  };
   try {
-    upstream = await fetch(input.source, { headers: reqHeaders, signal: c.req.raw.signal });
-  } catch (e: any) {
-    return c.json(fail(0, e?.message || "Stream failed"));
+    for (const [k, v] of Object.entries(extra)) res.headers.set(k, v);
+    return res;
+  } catch {
+    const merged: Record<string, string> = { ...extra };
+    res.headers.forEach((v, k) => { merged[k] = v; });
+    return new Response(res.body, { status: res.status, statusText: res.statusText, headers: merged });
   }
-  if (!upstream.ok) return c.json(fail(0, `Upstream ${upstream.status}`));
-  const headers: Record<string, string> = { ...base };
-  // 回环 URL 一般不声明 Content-Type;在线直链会带声明的容器类型,优先上游(比后缀准)。
-  const upType = upstream.headers.get("content-type");
-  if (upType && upType.toLowerCase().startsWith("audio/")) headers["Content-Type"] = upType;
-  const upLen = upstream.headers.get("content-length");
-  if (upLen) headers["Content-Length"] = upLen;
-  const upRange = upstream.headers.get("content-range");
-  if (upRange) headers["Content-Range"] = upRange;
-  if (c.req.method === "HEAD") {
-    try { await upstream.body?.cancel(); } catch { /* 无 body */ }
-    return new Response(null, { status: upstream.status, headers });
-  }
-  return new Response(upstream.body as any, { status: upstream.status, headers });
 }
 
 /**

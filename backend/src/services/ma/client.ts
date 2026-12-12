@@ -176,8 +176,25 @@ export class MaApiClient {
       log.debug("MA 播放命令", { command: name, args, stack });
     }
     if (!this.connected) await this.connect();
+    // [2026-12-12] 慢命令打点：`[cast] 完成 Nms` 有 6~19s 的样本（240 实测），
+    // 但那条只说明「playMedia 整体慢」，看不出卡在 MA 的哪条命令上 ——
+    // `player_queues/play_media` 会同步等到 player 起来（组里含 sendspin 时，
+    // 那个通道 `Slow send_bytes` 能到 8.7s），这段等待就是用户听到的「开头静音几秒」。
+    // 只报命令名 + 关键 id（media 列表可能上百项，不整包打）。
+    const t0 = Date.now();
     try {
-      return await this.send<T>(name, args);
+      const result = await this.send<T>(name, args);
+      const dtMs = Date.now() - t0;
+      if (dtMs > 1000) {
+        const a = args as Record<string, any>;
+        log.warn(`MA 命令耗时 ${dtMs}ms`, {
+          command: name,
+          queue_id: a?.queue_id,
+          player_id: a?.player_id,
+          ...(Array.isArray(a?.media) ? { mediaCount: a.media.length } : {}),
+        });
+      }
+      return result;
     } catch (err) {
       if (err instanceof MaApiSendError) {
         // 只有「根本没写出去」才重试；超时/断线可能已被服务端处理，不能重放。
