@@ -2,7 +2,7 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 >
-> **⏳ 历史快照（2026-09-19 标注）**：本文是当时的一次性计划 / 设计稿，对应任务**已完成**，**不是现行规范**。落地后的真实形态以代码为准：架构总览见 `docs/DEVELOPER.md`，进程 / 隔离模型见 `docs/PROCESS_MODEL_AND_ISOLATION_PLAN.md`。请勿按本文直接施工。
+> **⏳ 历史快照（2026-09-19 标注）**：本文是当时的一次性计划 / 设计稿，对应任务**已完成**，**不是现行规范**。落地后的真实形态以代码为准：架构总览见 `docs/DEVELOPER.md`，进程 / 隔离模型见 `PROCESS_MODEL_AND_ISOLATION_PLAN.md`（旧文档已清理）。请勿按本文直接施工。
 >
 > **⚠️ 事实订正（2026-09-21 对照 MA `76c2fcb` 复核「调研依据」8 条）**：
 > - ⑥「**60s 卡死兜底**：`elapsed_time_last_updated > 60s` 视为异常」——**现版 MA 已无此机制**。全仓 `grep stall` 只剩 `constants.py:944 STREAM_STALL_TIMEOUT = 20`，那是**流**级别「多久没新 chunk 就当源卡住」，与播放卡死无关。本仓的 60s 兜底（`PlaybackTracker.ts` `STALL_TIMEOUT_MS = 60_000`）是**我方设计**，只是当年借了这个数字。

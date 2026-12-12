@@ -38,7 +38,7 @@
 不要另写一套 —— CI 的 `check-renderer-host.mjs` 会拦。
 
 > 判定「该不该独立进程」的收益/成本信号（G1-G4 / K1-K4）见
-> `docs/PROCESS_MODEL_AND_ISOLATION_PLAN.md` §2。
+> `PROCESS_MODEL_AND_ISOLATION_PLAN.md`（旧文档已清理） §2。
 
 ## 2. 后端目录结构
 

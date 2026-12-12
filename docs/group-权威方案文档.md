@@ -1,6 +1,6 @@
 # MusicFlow 群组（Player Group）权威方案文档
 
-> ⚠️ **native 已退役（2026-12-10 v5.1.0，v5.1.1 清尾）**：本文描述的 MusicFlow 侧 native 播放实现（`backend/src/services/{airplay,dlna,sendspin}` 三棵子树：RAOP 子进程 / Sendspin 组泵与 pacing / DLNA SOAP 传输 / AirPlay↔Sendspin 桥接环）已于 v5.1.0 整树删除，渲染与组同步现全部由 Music Assistant 承担。**本文仅保留协议语义与历史设计价值，不得据本文排查现行故障**；现行链路口径见 `docs/renderer-plugin-migration-plan.md`、`docs/native删除-阶段二A-引用边与替代方案-20261210.md` 与 `backend/src/services/ma/**`。
+> ⚠️ **native 已退役（2026-12-10 v5.1.0，v5.1.1 清尾）**：本文描述的 MusicFlow 侧 native 播放实现（`backend/src/services/{airplay,dlna,sendspin}` 三棵子树：RAOP 子进程 / Sendspin 组泵与 pacing / DLNA SOAP 传输 / AirPlay↔Sendspin 桥接环）已于 v5.1.0 整树删除，渲染与组同步现全部由 Music Assistant 承担。**本文仅保留协议语义与历史设计价值，不得据本文排查现行故障**；现行链路口径见 `renderer-plugin-migration-plan.md`（旧文档已清理）、`docs/native删除-阶段二A-引用边与替代方案-20261210.md` 与 `backend/src/services/ma/**`。
 
 ## 文档关系（先读这一块）
 
@@ -13,8 +13,8 @@
 | [airplay-权威方案文档.md](./airplay-权威方案文档.md) | 历史参考 | AirPlay/RAOP 协议正确做法、airplay 子进程、桥接环（帧格式/锚点/stats）与 AirPlay 侧守卫 |
 | [sendspin-权威方案文档.md](./sendspin-权威方案文档.md) | 历史参考 | Sendspin 协议链路、FLAC 链路、ESPHome 设备端配置、多房间组与组泵 |
 | [group-权威方案文档.md](./group-权威方案文档.md) | 历史参考 | 群组数据模型与生命周期、选歌硬约束、出流双路、组成员、延迟补偿 |
-| [AirPlay1-2与Sendspin桥接-最终实施方案.md](./AirPlay1-2与Sendspin桥接-最终实施方案.md) | **历史方案（Phase 计划）** | 桥接的开发执行版：Phase 0~8 分阶段实施、接口、守卫矩阵、逐轮审计修正索引 |
-| [AirPlay1-2与Sendspin桥接落地方案.md](./AirPlay1-2与Sendspin桥接落地方案.md) | **历史方案** | 桥接的调研与落地方案：MA 精要、MusicFlow 现状盘点、Phase 拆解、230 模拟验收 |
+| `AirPlay1-2与Sendspin桥接-最终实施方案.md`（旧文档已清理） | **历史方案（Phase 计划）** | 桥接的开发执行版：Phase 0~8 分阶段实施、接口、守卫矩阵、逐轮审计修正索引 |
+| `AirPlay1-2与Sendspin桥接落地方案.md`（旧文档已清理） | **历史方案** | 桥接的调研与落地方案：MA 精要、MusicFlow 现状盘点、Phase 拆解、230 模拟验收 |
 
 > **全链路总入口**：[播放链路与队列流转权威文档-20261114.md](./播放链路与队列流转权威文档-20261114.md) —— 三条时间轴、队列权威与数据模型、各链路起播/切歌/seek、流转矩阵、失败自愈、接口与观测、已知约束。本文的协议细节仍以本文件为准，统辖口径以该文为总索引。
 > **MA 组长 / 换主**：[MA-组长断电与换主判定-2026-12-09.md](./MA-组长断电与换主判定-2026-12-09.md) —— MA `sync_group` 换主的两条路径（进程退出→1ms 无缝换主 / 起流失败→无入口死循环）、日志签名与 `[PROBE]` 探针用法。

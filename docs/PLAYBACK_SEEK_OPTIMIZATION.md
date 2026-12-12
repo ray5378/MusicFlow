@@ -635,7 +635,7 @@ const webdavOkCache  = new Map<string, number>(); // songId -> 成功时间戳�
 
 - `docs/PLAYBACK_SEEK_MA_REWORK.md` —— seek 的语义 / 正确性改造（patch1~10、§6.6 世代竞态）
 - `SPEC.md` §1.7 / §1.8 —— `preferRowId` 契约、ffmpeg 输入硬契约
-- `docs/audio-pipeline-plan.md` §1.3 / §3.6 —— 转码管道与通道能力表
+- `audio-pipeline-plan.md`（旧文档已清理） §1.3 / §3.6 —— 转码管道与通道能力表
 - `docs/SENDSPIN_ESPHOME_DEBUG.md` §4.1 —— 设备侧「出声三件套」验收判据
 
 ## 11. 附录

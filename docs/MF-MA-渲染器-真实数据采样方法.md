@@ -284,8 +284,8 @@ docker logs mass      --since 15m | grep -aE 'Slow send|Late binary|stall'
 | 内容 | 仓库内位置 |
 |---|---|
 | 方法文档（本文） | `docs/MF-MA-渲染器-真实数据采样方法.md` |
-| 抓流脚本 | `docs/sampling/capture.sh` |
-| 逐秒统计 | `docs/sampling/analyze.py` |
+| 抓流脚本 | `capture.sh`（采样脚本已清理） |
+| 逐秒统计 | `analyze.py`（采样脚本已清理） |
 
 约定：
 

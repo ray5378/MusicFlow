@@ -1,7 +1,7 @@
 # 沙箱限制全景审计 + 插件能力增强完整方案
 
 > 状态：**P0 + P1 已实施**（P0 随 v1.7.39、P1 随后一并落地）；**P2 / P3 均未做**，按需排期。当前主项目主线 **v3.0.x**（批量任务已统一进一次性子进程，见 SPEC §1.3）。
-> **2026-09-19 复核（对照现网代码）**：P1-1 `MAX_DEFERS` 现值 **256**；P1-2 `host.songs.list` limit 上限 **2000**；P1-3 `host.http` 响应上限 **20MB**（`discovery.ts` 的 `MAX_BODY`）；P1-5 `playlistSync` 单例陷阱已修。**P3 的「沙箱进程化」只落地了一半**：`manifest.longRunning` 声明的方法已挪进独立 **worker 线程**（`plugins/sandboxWorker.ts`）—— 那是**线程隔离而非进程隔离**（只隔离 V8 堆与事件循环，峰值内存不归还 OS）；「可长驻的 worker **进程**」仍是未做项，详见 `docs/PROCESS_MODEL_AND_ISOLATION_PLAN.md`。
+> **2026-09-19 复核（对照现网代码）**：P1-1 `MAX_DEFERS` 现值 **256**；P1-2 `host.songs.list` limit 上限 **2000**；P1-3 `host.http` 响应上限 **20MB**（`discovery.ts` 的 `MAX_BODY`）；P1-5 `playlistSync` 单例陷阱已修。**P3 的「沙箱进程化」只落地了一半**：`manifest.longRunning` 声明的方法已挪进独立 **worker 线程**（`plugins/sandboxWorker.ts`）—— 那是**线程隔离而非进程隔离**（只隔离 V8 堆与事件循环，峰值内存不归还 OS）；「可长驻的 worker **进程**」仍是未做项，详见 `PROCESS_MODEL_AND_ISOLATION_PLAN.md`（旧文档已清理）。
 > 配套插件开发文档见 [`PLUGIN_DEV.md`](./PLUGIN_DEV.md)（含能力→方法白名单与 `stream` 必声明说明）。
 > 触发背景：go-music-dl 私人歌单同步 / ListenBrainz 推荐生成在生产环境反复「15s 超时」失败（`timeout of 15000ms exceeded`），定位为沙箱单次调用配额与前端 axios 超时双重限制叠加，且部分平台走非国内网络（joox/bilibili/apple/ListenBrainz/MusicBrainz）单请求极慢。
 

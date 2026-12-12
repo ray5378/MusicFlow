@@ -166,7 +166,7 @@
 - **core 行为插件仍可停用**：`manifest.type === "core"`（同曲多源组 / 播放优选 / 导入命中门禁）
   的状态开关不受本契约约束；总开关之外的功能子开关仍在插件「配置」弹窗。
 - **插件身份保留**：三者继续住在插件契约侧（manifest / 配置 / `/v1/plugins/renderers` 发现接口），
-  仅不可停用；播放器工厂由插件提供（见 `docs/renderer-plugin-migration-plan.md`）。
+  仅不可停用；播放器工厂由插件提供（见 `renderer-plugin-migration-plan.md`（旧文档已清理））。
 - **停机逻辑保留但不可达**：`stopAirPlayService()` / `stopSendspinService()` 本体保留
   （TEARDOWN / 清 peer / 注销 player / 停 mDNS），仅由进程停机路径使用；`/v1/airplay/*`
   的 409 守卫保留为防御（`enabled` 恒 1 时不可达）。
@@ -360,8 +360,8 @@
 > 响度归一化、交叉淡入与编码**已整体移交 MA**：MF 对这三者只提供原始源（`/rest/membuf`），
 > **不得**再在这三条链路上挂 ffmpeg 滤镜链。原先「客户端 / Web / DLNA 三条链路都经过该管道」
 > 的表述自本条起作废。
-> 权威定义见 `docs/audio-pipeline-plan.md`（§0、§3.1、§4、D9/D10）；两者冲突时以后者为准。
-> 分阶段任务与实时进度见 `docs/audio-pipeline-progress.md`（唯一任务真相源，每完成一小项即回填状态）。
+> 权威定义见 `audio-pipeline-plan.md`（旧文档已清理）（§0、§3.1、§4、D9/D10）；两者冲突时以后者为准。
+> 分阶段任务与实时进度见 `audio-pipeline-progress.md`（旧文档已清理）（唯一任务真相源，每完成一小项即回填状态）。
 
 ### 1.9 MF / MA 职责边界（架构铁律，2026-12-10 定稿）
 
