@@ -19,13 +19,17 @@ describe("MA 渲染后端插件", () => {
     expect(maRendererManifest.defaultEnabled).toBe(true);
   });
 
-  it("manifest:配置项固定四项(前端表单完全由 configSchema 驱动)", () => {
+  it("manifest:配置项固定五项(前端表单完全由 configSchema 驱动)", () => {
     expect((maRendererManifest.configSchema ?? []).map((f) => f.key)).toEqual([
       "baseUrl",
       "token",
+      "mfSourceUrl",
       "control",
       "allowlist",
     ]);
+    expect(
+      (maRendererManifest.configSchema ?? []).find((f) => f.key === "mfSourceUrl"),
+    ).toMatchObject({ required: false, default: "" });
   });
 
   it("discover 恒为空:设备由三个协议渲染器按 MA 台账输出", async () => {

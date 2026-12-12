@@ -29,4 +29,11 @@ export interface MaConfig {
    *  填了但 MA 里不存在 ⇒ 退回旧路径（builtin + membuf URL），不报错。
    *  见 `services/ma/subsonicProvider.ts`。 */
   readonly opensubsonicProvider: string;
+  /** MF 音乐源地址（MA 侧 opensubsonic provider 的 baseURL）。
+   *
+   *  来自 MF 的 MA 插件页输入框，原样保存/回显。空串 = `http://127.0.0.1`
+   *  + 端口 46400（MA 与 MF 同机 host 网络）。可填域名/IP，可带端口；
+   *  带端口时端口从 URL 拆出，避免 MA 把 `:port` 拼两次。
+   *  见 `services/ma/ensureProvider.ts`。 */
+  readonly mfSourceUrl: string;
 }

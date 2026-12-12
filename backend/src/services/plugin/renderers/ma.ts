@@ -41,6 +41,14 @@ export const maRendererManifest: PluginManifest = {
       help: "Music Assistant → 设置 → 简介 → 创建和管理用于外部集成的API令牌。明文保存并直接回显，保存后自动重连。",
     },
     {
+      key: "mfSourceUrl",
+      label: "MF 音乐源地址（给 MA 用）",
+      type: "text",
+      required: false,
+      default: "",
+      help: "MA 通过哪个地址访问 MF 的音乐源。留空 = http://127.0.0.1（端口固定 46400）；可填 http://192.168.10.240 或 https://music.example.com，也可带端口。每次重启会自动检查 MA 中该音乐源是否存在，缺失则自动补建；修改本项保存后会重建音乐源。",
+    },
+    {
       key: "control",
       label: "控制模式",
       type: "select",

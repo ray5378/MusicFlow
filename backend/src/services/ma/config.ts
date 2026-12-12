@@ -73,6 +73,8 @@ export function normalizeMaConfig(raw: unknown): MaConfig {
     reconnectMs: readPositiveInt(source.reconnectMs, DEFAULTS.reconnectMs),
     // A 方案：显式指定承载 MF 歌曲的 MA 侧 opensubsonic 实例（空 = 自动匹配）。
     opensubsonicProvider: readString(source.opensubsonicProvider),
+    // 自动建源时写入 MA 的 MF 地址（空 = http://127.0.0.1:46400）。
+    mfSourceUrl: readString(source.mfSourceUrl),
   };
 }
 

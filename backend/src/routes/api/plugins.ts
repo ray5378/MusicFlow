@@ -72,6 +72,9 @@ app.put("/v1/plugins/:id", adminMiddleware, async (c) => {
   const p = db.select().from(plugins).where(eq(plugins.id, c.req.param("id")!)).get();
   if (!p) return c.json(apiError(BusinessErrorCode.NOT_FOUND, "errors.plugin.notFound"), 404);
   const body = await c.req.json().catch(() => ({}));
+  // MA 音乐源地址变更检测：保存后通知建源模块删旧源重建（其余插件无副作用）。
+  let previousMaCfg: Record<string, unknown> = {};
+  try { previousMaCfg = p.config ? JSON.parse(p.config) : {}; } catch { /* ignore */ }
   const builtin = isBuiltinRow(p);
   // 首页位次冲突预检:推荐插件保存 showOnHome/homePosition 时,与其它「显示在首页」
   // 的插件位次重复则拒绝保存(自己占自己位次不算冲突)。
@@ -105,10 +108,17 @@ app.put("/v1/plugins/:id", adminMiddleware, async (c) => {
     const previous = p.config;
     const { refreshMaConfig } = await import("../../services/ma/configStore.js");
     const { reloadMaRuntime } = await import("../../services/ma/lifecycle.js");
+    let cancelMaRebuild: (() => void) | null = null;
+    if (String(previousMaCfg.mfSourceUrl ?? "") !== String(body.config?.mfSourceUrl ?? "")) {
+      const ensureMod = await import("../../services/ma/ensureProvider.js");
+      ensureMod.requestMaProviderRebuild();
+      cancelMaRebuild = ensureMod.cancelMaProviderRebuild;
+    }
     try {
       refreshMaConfig();
       await reloadMaRuntime();
     } catch (e: any) {
+      cancelMaRebuild?.();
       // 回滚配置并尽力恢复上一套可用的运行时。
       db.update(plugins)
         .set({ config: previous, updatedAt: new Date().toISOString() })

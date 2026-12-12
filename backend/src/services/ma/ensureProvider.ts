@@ -19,12 +19,18 @@
 //      `subsonicProvider.isMusicFlowInstance` 认出（它只认 id 前缀 / name==musicflow）。
 //   6. `request_raw_file` 是 provider option，建完用 `config/providers/save` 写成 true。
 //
+// 地址来源（2026-12-12 追加）：MF 插件页「MF 音乐源地址（给 MA 用）」输入框 →
+//   `MaConfig.mfSourceUrl` → 本模块 resolveSourceEndpoint()。
+//   空 = http://127.0.0.1 + port 46400。用户填域名/IP（可带端口/路径）时按填写值拆成
+//   baseURL（不带端口）+ port（显式或 46400）+ path，避免 MA 二次拼端口。
+//
 // 幂等：已有可用实例（含用户手动建的 `opensubsonic--musicflow`）⇒ 完全不动。
 // 降级：凭据缺失 / MA 拒绝 / 任何异常 ⇒ 只记日志，不抛；播放退回 builtin + membuf 直发。
 import { createLogger } from "../../utils/logger.js";
 import { db, decryptPassword } from "../../db/index.js";
 import { users } from "../../db/schema.js";
 import type { MaApiClient } from "./client.js";
+import { loadMaConfig } from "./config.js";
 import { resolveMaProviderInstance, invalidateMaProviderCache } from "./subsonicProvider.js";
 
 const log = createLogger("MA-ProviderSetup");
@@ -32,10 +38,20 @@ const log = createLogger("MA-ProviderSetup");
 const DOMAIN = "opensubsonic";
 const TARGET_NAME = "MusicFlow";
 const MF_SUBSONIC_PORT = 46400;
+const DEFAULT_SOURCE_BASE = "http://127.0.0.1";
+
+/** 插件页改了「MF 音乐源地址」后由保存路由置位：下一次建源检查会删旧源并按新地址重建。 */
+let rebuildRequested = false;
+export function requestMaProviderRebuild(): void {
+  rebuildRequested = true;
+}
+export function cancelMaProviderRebuild(): void {
+  rebuildRequested = false;
+}
 
 export interface EnsureProviderResult {
-  /** "exists" 已有可用实例（未改动）/ "created" 新建成功 / "skipped" 凭据或条件不足 / "failed" 建源失败 */
-  action: "exists" | "created" | "skipped" | "failed";
+  /** "exists" 已有可用实例（未改动）/ "created" 新建成功 / "skipped" 凭据或条件不足 / "failed" 建源失败 / "recreated" 地址变更后重建 */
+  action: "exists" | "created" | "recreated" | "skipped" | "failed";
   instanceId?: string;
   reason?: string;
 }
@@ -45,6 +61,37 @@ interface SetupStep {
   type?: string;
   errors?: Record<string, unknown> | null;
   result?: { instance_id?: string } | null;
+}
+
+interface SourceEndpoint {
+  baseURL: string;
+  port: number;
+  path: string;
+}
+
+/** 解析插件页填写的地址：空 → 127.0.0.1:46400；非 URL 文本按 host[:port] 处理；
+ *  带 scheme/端口/路径时拆开（baseURL 绝不带端口，规避 MA 二次拼接）。 */
+export function resolveSourceEndpoint(): SourceEndpoint {
+  const fallback: SourceEndpoint = {
+    baseURL: DEFAULT_SOURCE_BASE,
+    port: MF_SUBSONIC_PORT,
+    path: "",
+  };
+  const raw = String(loadMaConfig().mfSourceUrl || "").trim();
+  if (!raw) return fallback;
+  try {
+    const withScheme = /^[a-z][a-z0-9+.-]*:\/\//i.test(raw) ? raw : `http://${raw}`;
+    const url = new URL(withScheme);
+    if (!url.hostname) return fallback;
+    const baseURL = `${url.protocol}//${url.hostname}`;
+    const port = url.port ? Number(url.port) : MF_SUBSONIC_PORT;
+    const path = url.pathname && url.pathname !== "/" ? url.pathname.replace(/\/+$/, "") : "";
+    if (!Number.isFinite(port) || port <= 0) return fallback;
+    return { baseURL, port, path };
+  } catch {
+    log.warn("插件配置的 MF 音乐源地址无法解析，回退默认地址", { raw });
+    return fallback;
+  }
 }
 
 /** 从 MF 本机 users 表取一个 admin 账号的明文密码（pass_enc 解密）。
@@ -68,16 +115,44 @@ function readAdminCredentials(): { username: string; password: string } | null {
 }
 
 /** 确保 MA 中有指向 MF 的 opensubsonic provider；幂等、全失败降级。
- *  在 MA 连接就绪（含断线重连 / 容器重建）后调用。 */
+ *  在 MA 连接就绪（首连 / 每次重启 / 断线重连）后调用。 */
 export async function ensureMaProvider(client: MaApiClient | null): Promise<EnsureProviderResult> {
   if (!client) return { action: "skipped", reason: "MA 客户端未就绪" };
 
-  // 1) 幂等：已有可用实例（自动识别 或 配置显式指定）⇒ 不动。
+  const endpoint = resolveSourceEndpoint();
+  const shouldRebuild = rebuildRequested;
+  rebuildRequested = false;
+
+  // 1) 幂等：已有可用实例（自动识别 或 配置显式指定）⇒ 默认不动；
+  //    仅当插件页刚改过音乐源地址时才删旧源、按新地址重建。
+  let existing = "";
   try {
-    const existing = await resolveMaProviderInstance(client);
-    if (existing) return { action: "exists", instanceId: existing };
+    existing = await resolveMaProviderInstance(client);
   } catch (err) {
     log.debug("查询现有 provider 失败，继续尝试建源", { err: (err as Error)?.message });
+  }
+  if (existing) {
+    if (!shouldRebuild) {
+      log.info("MA 音乐源已存在，跳过建源（每次启动都会检查）", {
+        instance_id: existing,
+        baseURL: endpoint.baseURL,
+        port: endpoint.port,
+      });
+      return { action: "exists", instanceId: existing };
+    }
+    try {
+      await client.command("config/providers/remove", { instance_id: existing });
+      log.info("MF 音乐源地址已变更：删除旧源后重建", {
+        old_instance_id: existing,
+        ...endpoint,
+      });
+    } catch (err) {
+      log.warn("旧音乐源删除失败，保留原源", {
+        instance_id: existing,
+        err: err instanceof Error ? err.message : String(err),
+      });
+      return { action: "failed", reason: "remove_failed" };
+    }
   }
 
   // 2) 凭据：MF 本机 admin 明文密码。
@@ -96,13 +171,13 @@ export async function ensureMaProvider(client: MaApiClient | null): Promise<Ensu
     flowId = String(setup?.flow_id || "");
     if (!flowId) return { action: "failed", reason: "setup_no_flow_id" };
 
-    // 4) 提交单步表单（baseURL 不带端口；port 单列）。
+    // 4) 提交单步表单（baseURL 不带端口；port 单列，来自插件配置或默认 46400）。
     const submitted = await client.command<SetupStep>("config/flows/submit", {
       flow_id: flowId,
       values: {
-        baseURL: "http://127.0.0.1",
-        port: MF_SUBSONIC_PORT,
-        path: "",
+        baseURL: endpoint.baseURL,
+        port: endpoint.port,
+        path: endpoint.path,
         username: cred.username,
         password: cred.password,
         enable_legacy_auth: true,
@@ -112,7 +187,7 @@ export async function ensureMaProvider(client: MaApiClient | null): Promise<Ensu
     if (submitted?.type === "form" || !iid) {
       // 表单还在（校验失败）⇒ 中止 flow，别留悬挂会话。
       await client.command("config/flows/abort", { flow_id: flowId }).catch(() => {});
-      log.warn("MA 拒绝了建源表单", { errors: submitted?.errors });
+      log.warn("MA 拒绝了建源表单", { errors: submitted?.errors, endpoint });
       return { action: "failed", reason: "submit_rejected" };
     }
 
@@ -127,8 +202,9 @@ export async function ensureMaProvider(client: MaApiClient | null): Promise<Ensu
       instance_id: iid,
       name: TARGET_NAME,
       request_raw_file: true,
+      ...endpoint,
     });
-    return { action: "created", instanceId: iid };
+    return { action: shouldRebuild ? "recreated" : "created", instanceId: iid };
   } catch (err) {
     if (flowId) await client.command("config/flows/abort", { flow_id: flowId }).catch(() => {});
     // 降级：建源失败不该影响播放（退回 builtin + membuf）。
