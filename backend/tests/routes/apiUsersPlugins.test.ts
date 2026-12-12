@@ -192,6 +192,12 @@ describe("plugins 域", () => {
     expect(Array.isArray(ok.body)).toBe(true);
   });
 
+  it("GET /v1/plugins: MA 渲染后端排在内置插件第一位", async () => {
+    const ok = await call("alice", "GET", "/v1/plugins");
+    const names: string[] = ok.body.map((p: any) => p.name);
+    expect(names[0]).toBe("ma-renderer");
+  });
+
   it("POST /v1/plugins 新建行,PUT 更新配置/描述", async () => {
     const created = await call("alice", "POST", "/v1/plugins", {
       name: "zzz-ext-plugin", version: "0.1.0", description: "d", manifest: { id: "zzz-ext-plugin" }, enabled: true, config: { a: 1 },

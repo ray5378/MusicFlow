@@ -51,6 +51,14 @@ import { createLogger } from "../../utils/logger.js";
 export function registerPlugins(app: Hono): void {
 app.get("/v1/plugins", adminMiddleware, (c) => {
   const rows = db.select().from(plugins).all() as any[];
+  // MA 渲染后端是最重要的内置插件,管理页「内置插件」分组按返回顺序展示,
+  // 故置顶(其余保持 DB 原顺序)。DB 无排序字段,在此统一保证新装/升级/老库一致。
+  // 用稳定排序:仅比较是否 MA,相同返回 0,引擎保序其余行。
+  rows.sort((a, b) => {
+    if (a.name === MA_RENDERER_ID) return -1;
+    if (b.name === MA_RENDERER_ID) return 1;
+    return 0;
+  });
   return c.json(rows.map((r) => {
     const builtin = isBuiltinRow(r);
     // manifest/version 以注册表内存为准:DB 可能是升级前的旧快照(缺新增配置项
