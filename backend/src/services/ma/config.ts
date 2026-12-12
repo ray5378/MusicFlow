@@ -71,6 +71,8 @@ export function normalizeMaConfig(raw: unknown): MaConfig {
     connectTimeoutMs: readPositiveInt(source.connectTimeoutMs, DEFAULTS.connectTimeoutMs),
     commandTimeoutMs: readPositiveInt(source.commandTimeoutMs, DEFAULTS.commandTimeoutMs),
     reconnectMs: readPositiveInt(source.reconnectMs, DEFAULTS.reconnectMs),
+    // A 方案：显式指定承载 MF 歌曲的 MA 侧 opensubsonic 实例（空 = 自动匹配）。
+    opensubsonicProvider: readString(source.opensubsonicProvider),
   };
 }
 

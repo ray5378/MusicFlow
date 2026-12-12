@@ -60,7 +60,7 @@ MA 镜像统一使用 `ghcr.io/ray5378/mf-ma:latest`（官方 MA + `ma_host.py` 
 
 | 动作 | MA 命令 |
 |---|---|
-| 播放一首 | `player_queues/play_media`，`queue_id=<player>`，`media=builtin://track/<url>`；旧版回退 `players/play_media` |
+| 播放一首 | `player_queues/play_media`，`queue_id=<player>`，`media=opensubsonic--musicflow://track/<songId>`（A 方案，见 §8）；无 provider 时回退 `media=<完整 MediaItem>`（`item_id=builtin://track/<url>`）；旧版回退 `players/play_media` |
 | 停止 / 暂停 / 继续 | `players/cmd/stop` / `pause` / `play` |
 | 上一首 / 下一首 | `player_queues/previous` / `next` |
 | 拖动 | `players/cmd/seek` |
@@ -198,7 +198,7 @@ MA 镜像统一使用 `ghcr.io/ray5378/mf-ma:latest`（官方 MA + `ma_host.py` 
   - 验证：`backend/tests/ma/groups.test.ts` 覆盖 leader 选择（Sendspin 优先/离线回落）、建组 + 组音量 + 映射持久化、成员差异命令、无可识别成员报错、删组清理映射；CI run `47710816039` 全绿；commit `910b630f` + `9fcbe119`，PR #3。
   - 偏差/限制：组静音未单独接 `group_volume_mute`（沿用 QueueController 的 `setVolume(0)` 语义），留 T6 验证；MA 侧对组的手动修改不回写 MusicFlow（按文档「只采纳新增/音量、不采纳移除」的反向对账本期不做）；纯 AirPlay/Sendspin/混合组的真实同步精度留 T6 冒烟。
 - **T3** 2026-12-07：`[ai]` 单设备播放改由 MA 执行。
-  - `backend/src/services/ma/player.ts`：`createMaProtocolPlayer(kind, deviceId, source)` 实现 `ProtocolPlayer`；`playMedia` 走 `player_queues/play_media` + `builtin://track/<url>`（旧版回退 `players/play_media`）；stop/pause/resume/seek/volume 映射 `players/cmd/*`；`pollState` 用 `players/get` + `player_queues/get`（队列 elapsed 才是真实进度），读不到时标 `unavailable` 不冒充 IDLE；`observe` 拒绝控制、允许只读轮询。
+  - `backend/src/services/ma/player.ts`：`createMaProtocolPlayer(kind, deviceId, source)` 实现 `ProtocolPlayer`；`playMedia` 走 `player_queues/play_media`（**2026-12-12 起首选 `opensubsonic--musicflow://track/<songId>`，见 §8**；无 provider 时回退完整 MediaItem + `builtin://track/<url>`；旧版回退 `players/play_media`）；stop/pause/resume/seek/volume 映射 `players/cmd/*`；`pollState` 用 `players/get` + `player_queues/get`（队列 elapsed 才是真实进度），读不到时标 `unavailable` 不冒充 IDLE；`observe` 拒绝控制、允许只读轮询。
   - 插件工厂（`plugin/renderers/{airplay,dlna,sendspin}.ts`）在 `ma` 模式下返回 MA 播放器，出流 URL 由插件层注入（`createAirPlaySession` / `createCastSession` / Sendspin 整曲 membuf），核心 `services/ma/**` 不 import 协议目录（守卫 B1）。
   - 出流标记：URL query 统一带 `musicflow_passthrough=1`；DLNA 带 `musicflow_dlna_mime`；Sendspin 带位深/采样率/声道（16/48000/2）。
   - Sendspin 插件在 `ma` 模式改用 MA 设备台账做归属校验、`discover()`/`getDeviceHealth()` 也读 MA 台账（本进程不再有 Sendspin 客户端连接）；`source/*` 必须动态导入，否则 builtins 初始化环 TDZ（`Cannot access 'registered' before initialization`）。
@@ -632,3 +632,89 @@ SQLite（30min TTL）跨重启可用，未改（残留：停播超 30min 后 URL
 
 12. ~~**`play_count` 排序优化（353ms）**~~ ❌ **不做（用户 2026-12-08 决定）**：只在点「播放次数」表头时触发；建索引实测 445ms → 1979ms 反而更慢，保持无索引。
 13. ~~**`getArtists` / `getIndexes` 全量（242ms）**~~ ❌ **不做（用户 2026-12-08 决定）**：Subsonic 协议要求返回完整索引树，客户端与 HA 卡片依赖全量分档，作用域有界。
+
+## 8. A 方案：MF → MA 的条目改走标准 OpenSubsonic（2026-12-12）
+
+### 8.1 为什么换
+
+旧路径把「曲目信息」当**载荷字段**喂给 MA：MF 自己铸 `/rest/membuf/<token>`、再包一层完整
+`MediaItem`（`name`/`artists`/`album`/`duration`，`provider=builtin`）。问题是 MA 的显示口径
+（封面 `image`、artist 归属、后续任何 provider 侧能力）都只认**它自己解析出来的 Track**，
+载荷里没给的字段就是空的 —— 现场表现为无封面、歌手 `[unknown]`，且 MA 侧一旦重新解析 URL
+就把名字退化成 mem id 的 base64。
+
+A 方案把这条链改成「通用协议传信息」：MF 只推一个标准 URI
+
+```
+opensubsonic--musicflow://track/<MF songId>
+```
+
+MA 用它自己的 `opensubsonic` provider 向 MF 要 `getSong` / `getAlbum` / `getCoverArt` /
+`getArtistInfo2` / `stream?format=raw`，曲名、歌手、专辑、封面、时长全是 MF 库真值。
+MF 侧不再模拟任何 MA 数据结构（`maTrackPayload` 仅保留为无 provider 时的回退）。
+
+### 8.2 代码
+
+- 新 `backend/src/services/ma/subsonicProvider.ts`：认实例（MA `providers` 命令）→ 拼/反解 URI。
+  实例判定：`domain=opensubsonic` 且 `available` 且实例 id 形如 `opensubsonic--musicflow*`
+  或实例名就叫 `MusicFlow`（MA 的 `providers` 不回 baseURL，只能按命名约定，避免误认别人的
+  Navidrome）。列表按 60s 缓存，探不到不缓存（下次重试），全程不抛错。
+- `player.ts`：`playMedia` 与两处预灌都优先推 provider URI；provider 解析失败
+  （240 实测 `error_code 2 media item could not be found`，典型是已判死/下架曲目）**就地回退**
+  `builtin + membuf` 重推一次，保证「单曲坏了不拖垮整次切歌」。
+- `playerStatus.ts`：回读队列时先按 provider URI 反解 `songId`（比反解签名 token 更可靠），
+  旧 token 路径保留。
+- 配置项 `opensubsonicProvider`（插件 config，空 = 自动匹配）；填了但实例不存在则退回旧路径。
+
+### 8.3 部署前提（缺了会退化成旧路径，不会播不出来）
+
+MA 里必须有一个指向 MF 的 `opensubsonic` provider 实例：baseURL `http://<MF 内网地址>`、
+port 46400、`path` 空串、一个 MF 账号，`request_raw_file=true`（默认），
+`library_sync_*` 全关（不复制库，只在播放时按需取）。
+
+240 现状：`/vol1/1000/SSD/docker/mass/data/settings.json` 的
+`providers.opensubsonic--musicflow`（手工写入，改完需重启 mass）。**MF 不自动创建这个实例**。
+
+### 8.4 实测（240 真机，2026-12-12）
+
+- MA 队列项 `media_item.provider=opensubsonic--musicflow`、`name=「歌手 - 曲名」`、
+  `image={provider, proxy_id}`（`/imageproxy/<proxy_id>` → `200 image/jpeg`）；
+- 播放期 `tcpdump -i any 'tcp port 46400'` 只看到 `GET /rest/stream` + `GET /rest/getSong`
+  （无 `/rest/membuf/`）；单曲干净实验 12.5s 内 MF `ffmpeg` 进程数恒 **0**；
+- MF 侧 `library_sync` 全关时 MA `library.db` 的 `tracks/albums/artists` 仍为 0（关库成立）；
+- 门禁：`tests/ma/subsonicProvider.test.ts`（10 条）+ `tests/ma/player.test.ts` 新增 3 条
+  （provider 推送 / 失败回退 / 预灌只推 URI），`tests/ma` 22 文件 174 条全绿。
+
+### 8.5 残留
+
+- 升级瞬间 MA 队列里还留着旧路径的 `builtin` 历史项；它们只在被播放/预热时才会触发
+  `/rest/membuf/` + ffmpeg。第一次由 MF 推歌后 `REPLACE_NEXT` 会把尾部整体换掉，历史项随
+  `pruneMaQueueIfNeeded` 自然收敛。
+- `opensubsonicProvider` 目前只有配置键、没有插件页输入框（自动匹配已覆盖现状）。
+
+### 8.6 预取仍是必须项（A 方案没有砍掉内存预热）
+
+A 方案把「MF 铸 URL」换掉了，**但字节仍然要 MF 给**，所以内存预取不能跟着一起丢：
+
+```
+MA opensubsonic provider  →  GET /rest/stream?id=<songId>&format=raw
+rest/index.ts serveRawSong →  resolveTranscodeInput ①
+                           →  prefetchHit(songId)   ← 命中即内存直出，不读盘、不起 ffmpeg
+```
+
+`format=raw` 直出这一层（见 §8.2 与 `rest/index.ts` 的 `serveRawSong`）第一步就查
+`prefetchHit`，所以**预取缓存是 A 路径的首选数据源**，不是可选优化。丢掉登记的后果是
+每一次 MA 切歌都退回「冷读盘/回源」，曲末 TTFB 与切歌延迟都会重新变差。
+
+登记点（`player.ts`，统一走 `ensurePrefetchedForMa`）：
+
+| 位置 | 登记内容 | 说明 |
+| --- | --- | --- |
+| `playMedia`（provider 分支） | 当前曲 + `preloadItems` | 起播即登记；预算默认 0，只登记不等，cast 不被拖慢 |
+| `playMedia`（预灌 provider 分支） | 仅当 `providerUri` 为空时补登记 | 边角：本曲无 songId 但预灌项能上 provider |
+| `preload()`（滚动补灌） | 本批全部 | MA 自切后补的尾部是新曲，先落内存再推 URI |
+
+预算语义不变：`MF_MA_PRELOAD_WARM_MS` 未设/0 = 只登记；`>0` = 等落地（AB/回滚）；
+`-1` = kill switch，A 方案下同样完全不碰预取。守卫用例见
+`backend/tests/ma/maPreloadWarm.test.ts`（新增 3 条：起播登记 + 只推 URI、滚动补灌登记、
+kill switch）。

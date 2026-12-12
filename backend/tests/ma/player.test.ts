@@ -37,6 +37,7 @@ vi.mock("../../src/services/source/prefetchCache.js", () => ({
 }));
 
 import { createMaProtocolPlayer } from "../../src/services/ma/player.js";
+import { resetMaProviderCacheForTest } from "../../src/services/ma/subsonicProvider.js";
 import { PlaybackState } from "../../src/services/player/types.js";
 
 const dlnaDevice = {
@@ -55,6 +56,8 @@ function fakeClient(handler: (name: string, args: Record<string, unknown>) => un
 beforeEach(() => {
   cfgState.control = "on";
   runtime.sync = { currentDevices: [dlnaDevice] };
+  // provider 列表是模块级缓存（60s），跨用例共享会串味 ⇒ 每例清一次。
+  resetMaProviderCacheForTest();
 });
 
 afterEach(() => {
@@ -103,6 +106,99 @@ describe("createMaProtocolPlayer", () => {
         provider_instance: "builtin",
       },
     ]);
+  });
+
+  it("A 方案：MA 有指向 MF 的 provider 时，media 直接是 provider URI（不 mint、不带字段模拟）", async () => {
+    runtime.client = fakeClient((name) => {
+      if (name === "providers") {
+        return [
+          { domain: "opensubsonic", instance_id: "opensubsonic--musicflow", name: "MusicFlow", available: true },
+        ];
+      }
+      return undefined;
+    });
+    const mint = vi.fn(() => "http://mf.local/rest/dlna/stream/tok");
+    const player = createMaProtocolPlayer("dlna", "study", { mint });
+
+    const result = await player.playMedia(
+      { songId: "s1", title: "歌", mime: "audio/flac" },
+      "http://mf.local",
+    );
+
+    // 给 MA 的是标准协议 URI：曲名/歌手/封面/字节都由 MA 自己的 provider 向 MF 取，
+    // MF 侧不再拼 MediaItem，也不需要 membuf 出流地址。
+    expect(result.mediaUri).toBe("opensubsonic--musicflow://track/s1");
+    expect(mint).not.toHaveBeenCalled();
+    const playCall = runtime.client!.command.mock.calls.find(
+      (c) => c[0] === "player_queues/play_media",
+    )!;
+    expect(playCall[1]).toMatchObject({
+      queue_id: "up-study",
+      media: "opensubsonic--musicflow://track/s1",
+      option: "play",
+    });
+  });
+
+  it("A 方案：provider 解析不了该曲（error_code 2）⇒ 就地回退 builtin 直发", async () => {
+    let providerAttempted = false;
+    runtime.client = fakeClient((name, args) => {
+      if (name === "providers") {
+        return [
+          { domain: "opensubsonic", instance_id: "opensubsonic--musicflow", name: "MusicFlow", available: true },
+        ];
+      }
+      if (name === "player_queues/play_media" && typeof args.media === "string") {
+        providerAttempted = true;
+        throw new MaApiError(2, "The requested media item could not be found.");
+      }
+      return undefined;
+    });
+    const player = createMaProtocolPlayer("dlna", "study", {
+      mint: () => "http://mf.local/rest/dlna/stream/tok",
+    });
+
+    const result = await player.playMedia(
+      { songId: "dead-1", title: "判死曲", mime: "audio/flac" },
+      "http://mf.local",
+    );
+
+    expect(providerAttempted).toBe(true);
+    // 回退成功 ⇒ 整次切歌不失败，mediaUri 回到 membuf/直发地址。
+    expect(result.mediaUri).toContain("/rest/dlna/stream/tok");
+    const legacyCall = runtime.client!.command.mock.calls.find(
+      (c) => c[0] === "player_queues/play_media" && typeof c[1].media === "object",
+    )!;
+    expect((legacyCall[1].media as Record<string, unknown>).provider).toBe("builtin");
+  });
+
+  it("A 方案：预灌只推 provider URI 数组，不再走预取/MediaItem", async () => {
+    runtime.client = fakeClient((name) => {
+      if (name === "providers") {
+        return [
+          { domain: "opensubsonic", instance_id: "opensubsonic--musicflow", name: "MusicFlow", available: true },
+        ];
+      }
+      return undefined;
+    });
+    const mint = vi.fn((it: { songId: string }) => `http://mf.local/rest/dlna/stream/${it.songId}`);
+    const player = createMaProtocolPlayer("dlna", "study", { mint });
+
+    await player.playMedia({ songId: "s1", title: "歌", mime: "audio/flac" }, "http://mf.local", 0, {
+      preloadItems: [
+        { songId: "s2", title: "二", mime: "audio/flac" },
+        { songId: "s3", title: "三", mime: "audio/flac" },
+      ],
+    });
+
+    const replaceNext = runtime.client!.command.mock.calls.find(
+      (c) => c[0] === "player_queues/play_media" && c[1].option === "replace_next",
+    )!;
+    expect(replaceNext[1].media).toEqual([
+      "opensubsonic--musicflow://track/s2",
+      "opensubsonic--musicflow://track/s3",
+    ]);
+    // 起播与预灌都不该再铸 membuf 地址。
+    expect(mint).not.toHaveBeenCalled();
   });
 
   it("MediaItem 带齐 name/duration/artist/album（MA 不再探测）", async () => {

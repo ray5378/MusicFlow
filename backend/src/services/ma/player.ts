@@ -20,6 +20,7 @@ import { wakeOnStreamStart } from "./wake.js";
 // 改成函数内动态 import：静态图无环，运行时按需加载（模块缓存只付一次代价）。
 // P2 纯抽取：MA 状态解析已移到 playerStatus.ts（与 dlna.getDeviceStatus MA 分支共用）。
 import { readMaPlayerStatus } from "./playerStatus.js";
+import { buildProviderTrackUri, resolveMaProviderInstance } from "./subsonicProvider.js";
 import {
   PlaybackState,
   type PlayerState,
@@ -390,14 +391,25 @@ export function createMaProtocolPlayer(
         await wakeOnStreamStart(kind, target, { probe: kind === "airplay" });
       }
 
-      const minted = await source.mint(item, baseUrl);
-      const extra = (await source.query?.(item)) ?? {};
-      const uri = decorateUri(minted, extra);
+      // ── 起播用哪条路（A 方案 2026-12-12）─────────────────────────────────
+      // 首选：把 `<songId>` 以标准协议 URI `opensubsonic--musicflow://track/<id>`
+      // 推给 MA，由 MA 自己的 opensubsonic provider 去 MF 取 Track 详情、封面与字节。
+      // 这样曲名/歌手/专辑/封面都是 MF 库真值，MF 侧也不用再模拟 MA 的 MediaItem 字段。
+      //
+      // 只有当 MA 里存在指向 MF 的 provider 实例时才走这条路（见 subsonicProvider.ts）；
+      // 缺配置时它返回空串，下面的旧路径（builtin + membuf URL）原样接管 ——
+      // 缺配置只会「没有封面」，不会播不出来。
+      const providerInstance = await resolveMaProviderInstance(client).catch(() => "");
+      const providerUri = providerInstance && item.songId
+        ? buildProviderTrackUri(providerInstance, item.songId)
+        : "";
+      let uri = providerUri;
+      let pushedOnProvider = false;
 
       // MA 2.10 实测：队列播放走 `player_queues/play_media`，且裸 URL 会被当成
       // sound_effect（几毫秒就结束），必须包成 track 类条目。
       //
-      // [方案② 2026-12-10] 包的形态从 "builtin://track/<url>" 字符串换成**完整
+      // [方案② 2026-12-10] 旧路径包的形态从 "builtin://track/<url>" 字符串换成**完整
       // MediaItem**（见 maTrackPayload）：字符串形态会让 MA 入队时 ffprobe 探测
       // name/duration，探测赶在 memBuf 出整曲之前就会记错值。对象形态下
       // queue_loader 对 Track 直通入队，元数据就是 MF 真值，MA 内部还原出的 uri
@@ -416,36 +428,73 @@ export function createMaProtocolPlayer(
       // 再把 MA 的 shuffle 钉成 off：必须在 play_media 之前，否则紧随的
       // REPLACE_NEXT 会把预灌项重新随机排（见 pinMaShuffleOff 注释）。
       await pinMaShuffleOff(client, target, playerId);
-      try {
-        await client.command("player_queues/play_media", {
-          queue_id: target,
-          media: maTrackPayload(item, uri),
-          option: "play",
-        });
-      } catch (err) {
-        // 只在「这条命令本身在老版本 MA 上不存在」时才回退到 players/play_media。
-        //
-        // 2026-12-11 240 实测纠偏：此前是**任何** MaApiError 都回退，于是真正的失败
-        // 原因被后一条命令的报错盖掉。典型现场：向组内单台设备直投时，MA 走
-        // `_release_player_for_play_media` → cmd_ungroup → 组长（UniversalPlayer）的
-        // set_members 抛 NotImplementedError，主命令失败；回退再发
-        // `players/play_media`（MA 2.10 没有这个命令）⇒ 客户端只看到
-        // 「Invalid or unsupported command」，根因被埋掉，还白打一次 MA。
-        // 现在只有「命令不存在」这一类错误才回退，其余原样抛出。
-        if (!(err instanceof MaApiError) || !isUnknownCommandError(err)) throw err;
-        // 兼容旧版 MA：players/play_media 直接吃 PlayerMedia。
-        await client.command("players/play_media", {
-          player_id: target,
-          media: {
-            uri,
-            media_type: "track",
-            title: item.title,
-            artist: item.artist,
-            album: item.album,
-            duration: item.duration,
-            custom_data: { musicflow_passthrough: true, ...extra },
-          },
-        });
+
+      if (providerUri) {
+        // **A 方案不等于不要预取**（用户 2026-12-12 定为必须项）：
+        // MA 用自己的 opensubsonic provider 取字节时，落到的仍是 MF 的
+        // `GET /rest/stream?...&format=raw`，而 raw 直出的第一步就是
+        // `resolveTranscodeInput` 里的 `prefetchHit(songId)` ——
+        // 预取内存依旧是 A 路径的首选数据源，不是可选优化。
+        // 起播曲与预灌曲一起登记（缺一首，MA 切过去那一刻就退回冷读盘）。
+        // 预算默认 0：只登记、不等落地（曲名/时长由 provider 的 getSong 拿，
+        // 不依赖 ffprobe），cast 的 HTTP 响应不被拖慢；`MF_MA_PRELOAD_WARM_MS>0`
+        // 才等落地（AB/回滚用），`-1` 为 kill switch。
+        const upcomingItems = Array.isArray(opts?.preloadItems) ? opts!.preloadItems : [];
+        await ensurePrefetchedForMa([item, ...upcomingItems], playerId);
+        try {
+          await client.command("player_queues/play_media", {
+            queue_id: target,
+            media: providerUri,
+            option: "play",
+          });
+          pushedOnProvider = true;
+        } catch (err) {
+          // provider 侧解析失败（240 实测 error_code 2 "media item could not be found"，
+          // 典型是已判死/已下架、或 provider 拉不到该 id 的曲目）不能让整次切歌失败
+          // ⇒ 就地回退旧路径，用 membuf URL 重推一次。
+          log.warn("provider URI 起播失败，回退 builtin 直发", {
+            playerId,
+            providerUri,
+            err: errorText(err),
+          });
+        }
+      }
+
+      if (!pushedOnProvider) {
+        const minted = await source.mint(item, baseUrl);
+        const extra = (await source.query?.(item)) ?? {};
+        uri = decorateUri(minted, extra);
+        try {
+          await client.command("player_queues/play_media", {
+            queue_id: target,
+            media: maTrackPayload(item, uri),
+            option: "play",
+          });
+        } catch (err) {
+          // 只在「这条命令本身在老版本 MA 上不存在」时才回退到 players/play_media。
+          //
+          // 2026-12-11 240 实测纠偏：此前是**任何** MaApiError 都回退，于是真正的失败
+          // 原因被后一条命令的报错盖掉。典型现场：向组内单台设备直投时，MA 走
+          // `_release_player_for_play_media` → cmd_ungroup → 组长（UniversalPlayer）的
+          // set_members 抛 NotImplementedError，主命令失败；回退再发
+          // `players/play_media`（MA 2.10 没有这个命令）⇒ 客户端只看到
+          // 「Invalid or unsupported command」，根因被埋掉，还白打一次 MA。
+          // 现在只有「命令不存在」这一类错误才回退，其余原样抛出。
+          if (!(err instanceof MaApiError) || !isUnknownCommandError(err)) throw err;
+          // 兼容旧版 MA：players/play_media 直接吃 PlayerMedia。
+          await client.command("players/play_media", {
+            player_id: target,
+            media: {
+              uri,
+              media_type: "track",
+              title: item.title,
+              artist: item.artist,
+              album: item.album,
+              duration: item.duration,
+              custom_data: { musicflow_passthrough: true, ...extra },
+            },
+          });
+        }
       }
 
       // ── 预灌：把队列里当前曲之后的 N 首垫进 MA ──────────────────────────
@@ -456,22 +505,36 @@ export function createMaProtocolPlayer(
       // current_index 恒定、MA 日志零 bridge 事件）。
       const preload = Array.isArray(opts?.preloadItems) ? opts!.preloadItems : [];
       if (preload.length > 0) {
+        // A 方案下预灌同样只推 provider URI：MA 自己按需向 MF 取详情与字节，
+        // 既不需要 MF 的 membuf 预取，也不需要每首一条 MediaItem。
+        const preloadOnProvider = providerInstance && preload.every((it) => !!it.songId);
         try {
-          // 后台登记预取（默认不等落地）：元数据已随 MediaItem 直传，MA 入队不再探测；
-          // 预取只为出流那一步的 ffprobe 能拿到整曲（见 ensurePrefetchedForMa）。
-          await ensurePrefetchedForMa(preload, playerId);
-          const preloadTracks: Array<Record<string, unknown>> = [];
-          for (const it of preload) {
-            const mintedNext = await source.mint(it, baseUrl);
-            const extraNext = (await source.query?.(it)) ?? {};
-            preloadTracks.push(maTrackPayload(it, decorateUri(mintedNext, extraNext)));
-          }
-          if (preloadTracks.length > 0) {
+          if (preloadOnProvider) {
+            // 上方 `if (providerUri)` 已连同预灌项一起登记过；只有「本曲没有 songId
+            // ⇒ providerUri 空、但预灌项能上 provider」这条边角才需要在这里补登记。
+            if (!providerUri) await ensurePrefetchedForMa(preload, playerId);
             await client.command("player_queues/play_media", {
               queue_id: target,
-              media: preloadTracks,
+              media: preload.map((it) => buildProviderTrackUri(providerInstance, it.songId)),
               option: "replace_next",
             });
+          } else {
+            // 后台登记预取（默认不等落地）：元数据已随 MediaItem 直传，MA 入队不再探测；
+            // 预取只为出流那一步的 ffprobe 能拿到整曲（见 ensurePrefetchedForMa）。
+            await ensurePrefetchedForMa(preload, playerId);
+            const preloadTracks: Array<Record<string, unknown>> = [];
+            for (const it of preload) {
+              const mintedNext = await source.mint(it, baseUrl);
+              const extraNext = (await source.query?.(it)) ?? {};
+              preloadTracks.push(maTrackPayload(it, decorateUri(mintedNext, extraNext)));
+            }
+            if (preloadTracks.length > 0) {
+              await client.command("player_queues/play_media", {
+                queue_id: target,
+                media: preloadTracks,
+                option: "replace_next",
+              });
+            }
           }
         } catch (err) {
           // 预灌失败不影响本曲播放：只是退回「队列空 → 桥销毁」的冷路径。
@@ -508,6 +571,19 @@ export function createMaProtocolPlayer(
       if (!Array.isArray(items) || items.length === 0) return;
       const client = assertControl();
       const target = await targetOf();
+      // 与 playMedia 的预灌段同一套选择：有指向 MF 的 provider 就只推 URI。
+      const providerInstance = await resolveMaProviderInstance(client).catch(() => "");
+      if (providerInstance && items.every((it) => !!it.songId)) {
+        // 滚动补灌发生在 MA 自己切歌之后，这一批是**新**曲目，同样要先落进
+        // MF 内存预取：多给一首歌一段预取窗口，MA 下一刀切过去就是内存直出。
+        await ensurePrefetchedForMa(items, playerId);
+        await client.command("player_queues/play_media", {
+          queue_id: target,
+          media: items.map((it) => buildProviderTrackUri(providerInstance, it.songId)),
+          option: "replace_next",
+        });
+        return;
+      }
       // 同 playMedia 的预灌段：后台登记预取（默认不等），再按 MediaItem 形态投递。
       await ensurePrefetchedForMa(items, playerId);
       const tracks: Array<Record<string, unknown>> = [];

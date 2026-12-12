@@ -6,6 +6,7 @@ import { PlaybackState, type PlayerState } from "../player/types.js";
 // seekSettle 是纯函数模块（只依赖 logger），不会与 player/ 形成加载环。
 import { withinSeekSettle } from "../player/seekSettle.js";
 import { resolveStableStreamToken } from "../source/stableStreamToken.js";
+import { parseProviderTrackUri } from "./subsonicProvider.js";
 
 type Rec = Record<string, unknown>;
 
@@ -123,9 +124,14 @@ export async function readMaPlayerStatus(opts: ReadMaStatusOptions): Promise<Pla
       }
 
       // 反解 songId：预灌后 MA 会自己切到队列下一首，MF 靠它对齐 currentIndex。
+      // 两条来源：
+      //   · A 方案（2026-12-12）：item 的 uri 就是 `opensubsonic*://track/<songId>`，
+      //     直接取尾段（比反解 token 更可靠，也不依赖 MF 自己签的 URL）；
+      //   · 旧路径：`/rest/membuf/<t>` 或 `/rest/dlna/stream/<t>` 里的签名 token。
       // 反解失败不算错（旧 token / 非本仓地址）——只是退化为按 mediaUri 判换歌。
-      const token = streamTokenOf(mediaUri);
-      const mediaSongId = (token && resolveStableStreamToken(token)?.songId) || "";
+      const providerRef = parseProviderTrackUri(mediaUri);
+      const token = providerRef ? "" : streamTokenOf(mediaUri);
+      const mediaSongId = providerRef?.songId || (token && resolveStableStreamToken(token)?.songId) || "";
 
       // ── 曲末归零识别（2026-12-10 240 实测）────────────────────────────────
       // MA 播完一首、准备下一首时会把 queue.elapsed_time 归零，但 state 仍报 playing。

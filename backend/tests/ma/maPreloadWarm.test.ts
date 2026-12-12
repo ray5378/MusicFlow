@@ -26,10 +26,17 @@ const sf = vi.hoisted(() => ({ playability: "unknown" as string }));
 
 const maState = vi.hoisted(() => ({
   cmds: [] as Array<{ name: string; args: Record<string, unknown>; hitAt: string[] }>,
+  // A 方案（provider URI）用例开关：默认关 ⇒ 既有用例全部仍走 builtin 直发。
+  provider: false,
 }));
 
 vi.mock("../../src/services/ma/config.js", () => ({
-  loadMaConfig: () => ({ backend: "ma", control: "on", allowlist: [] }),
+  loadMaConfig: () => ({
+    backend: "ma",
+    control: "on",
+    allowlist: [],
+    opensubsonicProvider: "",
+  }),
   isMaBackend: () => true,
 }));
 vi.mock("../../src/services/ma/runtime.js", () => ({
@@ -37,6 +44,20 @@ vi.mock("../../src/services/ma/runtime.js", () => ({
     command: async (name: string, args: Record<string, unknown>) => {
       maState.cmds.push({ name, args, hitAt: [...pf.hit] });
       if (name === "player_queues/get") return { items: 0 };
+      // player.ts 起播前会问一次 `providers`（见 subsonicProvider.ts）。
+      // 默认回空数组 = MA 里没有指向 MF 的 opensubsonic 实例 ⇒ 旧路径。
+      if (name === "providers") {
+        return maState.provider
+          ? [
+              {
+                domain: "opensubsonic",
+                instance_id: "opensubsonic--musicflow",
+                name: "MusicFlow",
+                available: true,
+              },
+            ]
+          : [];
+      }
       return {};
     },
   }),
@@ -79,10 +100,11 @@ vi.mock("../../src/services/source/prefetchCache.js", () => ({
 }));
 
 import { createMaProtocolPlayer } from "../../src/services/ma/player.js";
+import { resetMaProviderCacheForTest } from "../../src/services/ma/subsonicProvider.js";
 import type { QueueItem } from "../../src/services/player/types.js";
 
 const source = {
-  mint: (it: QueueItem) => `http://mf.local:46400/rest/membuf/tok-${it.songId}`,
+  mint: vi.fn((it: QueueItem) => `http://mf.local:46400/rest/membuf/tok-${it.songId}`),
 };
 
 function item(songId: string): QueueItem {
@@ -110,6 +132,10 @@ describe("MA 预灌前预热（ensurePrefetchedForMa）", () => {
     pf.inflight.clear();
     pf.autoLand = true;
     sf.playability = "unknown";
+    // provider 列表在 player.ts 里带 60s 缓存 ⇒ 每条用例前清掉，否则开关不生效。
+    maState.provider = false;
+    resetMaProviderCacheForTest();
+    source.mint.mockClear();
     // 用例默认走新契约：env 未设 = 只登记、不等待
     delete process.env.MF_MA_PRELOAD_WARM_MS;
   });
@@ -214,5 +240,63 @@ describe("MA 预灌前预热（ensurePrefetchedForMa）", () => {
     const cmds = preloadCmds();
     expect(cmds).toHaveLength(1);
     expect(cmds[0]!.hitAt).toEqual([]);
+  });
+
+  // ── A 方案（provider URI）下的预取契约 ────────────────────────────────
+  // 用户 2026-12-12 定的必须项：条目改走 `opensubsonic--musicflow://track/<id>`
+  // 之后，字节仍由 MA 回来找 MF 要（`GET /rest/stream?...&format=raw`），而
+  // raw 直出的第一步就是 `resolveTranscodeInput` 里的 `prefetchHit(songId)`
+  // ⇒ 预取内存是 A 路径的首选数据源。丢掉登记就等于这条路径全程冷读盘。
+  it("A 方案起播 → 仍登记「当前曲 + 预灌曲」，且只推 provider URI", async () => {
+    maState.provider = true;
+    pf.autoLand = false;
+    const p = makePlayer();
+    const t0 = Date.now();
+    await p.playMedia(item("cur"), "http://base", 0, { preloadItems: [item("a")] });
+    // 预算仍为 0：不等落地，起播不被拖慢
+    expect(Date.now() - t0).toBeLessThan(500);
+    expect(pf.asked.sort()).toEqual(["a", "cur"]);
+
+    // 起播项是单条 provider URI（不是 builtin/membuf）
+    const play = maState.cmds.filter(
+      (c) => c.name === "player_queues/play_media" && c.args.option === "play",
+    );
+    expect(play).toHaveLength(1);
+    expect(play[0]!.args.media).toBe("opensubsonic--musicflow://track/cur");
+    // 预灌项是 URI 数组，同样不带 MediaItem
+    const next = preloadCmds();
+    expect(next).toHaveLength(1);
+    expect(next[0]!.args.media).toEqual(["opensubsonic--musicflow://track/a"]);
+    // 全程没走 mint（不走 membuf）
+    expect(source.mint).not.toHaveBeenCalled();
+  });
+
+  it("A 方案滚动补灌 → 新一批曲目也先进内存预取再推 URI", async () => {
+    maState.provider = true;
+    // 与上一条同口径：autoLand=false = 「预取排不上/慢」，证明预灌不等落地。
+    // 若这里放任替身 10ms 后落地，后面的用例会读到跨用例泄漏的 hit（曾把
+    // 「永远落不了地」用例顶成 hits=2）。
+    pf.autoLand = false;
+    const p = makePlayer();
+    await p.preload([item("x"), item("y")], "http://base");
+    expect(pf.asked.sort()).toEqual(["x", "y"]);
+    const cmds = preloadCmds();
+    expect(cmds).toHaveLength(1);
+    expect(cmds[0]!.args.media).toEqual([
+      "opensubsonic--musicflow://track/x",
+      "opensubsonic--musicflow://track/y",
+    ]);
+  });
+
+  it("A 方案 kill switch（-1）→ 连 provider 路径也不碰预取", async () => {
+    maState.provider = true;
+    process.env.MF_MA_PRELOAD_WARM_MS = "-1";
+    const p = makePlayer();
+    await p.playMedia(item("cur"), "http://base", 0, { preloadItems: [item("a")] });
+    expect(pf.asked).toEqual([]);
+    const play = maState.cmds.filter(
+      (c) => c.name === "player_queues/play_media" && c.args.option === "play",
+    );
+    expect(play[0]!.args.media).toBe("opensubsonic--musicflow://track/cur");
   });
 });

@@ -22,4 +22,11 @@ export interface MaConfig {
   readonly connectTimeoutMs: number;
   readonly commandTimeoutMs: number;
   readonly reconnectMs: number;
+  /** 指定用哪个 MA 侧 `opensubsonic` 实例承载 MF 的歌曲（A 方案）。
+   *
+   *  空串 = 自动匹配（实例 id 以 `opensubsonic--musicflow` 开头、或实例名就是
+   *  `MusicFlow`，且 available）。手工给实例起过别的名字时填这一项即可；
+   *  填了但 MA 里不存在 ⇒ 退回旧路径（builtin + membuf URL），不报错。
+   *  见 `services/ma/subsonicProvider.ts`。 */
+  readonly opensubsonicProvider: string;
 }
