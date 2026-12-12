@@ -48,6 +48,64 @@ export const maRendererManifest: PluginManifest = {
       default: "",
       help: "MA 通过哪个地址访问 MF 的音乐源。留空 = http://127.0.0.1（端口固定 46400）；可填 http://192.168.10.240 或 https://music.example.com，也可带端口。每次重启会自动检查 MA 中该音乐源是否存在，缺失则自动补建；修改本项保存后会重建音乐源。",
     },
+    // ---- 同步/导入选项（对应 MA opensubsonic 的 7 个 library_sync_* 开关） ----
+    // MA 默认全部 true；这里逐个显式暴露，默认 false。勾选后建源/更新时写入 MA。
+    {
+      key: "library_sync_artists",
+      label: "同步库艺术家到 MA",
+      type: "switch",
+      default: false,
+      group: "ma-library-sync",
+      help: "勾选后，该音源中已收藏/在库的艺术家同步到 MA 库。",
+    },
+    {
+      key: "library_sync_albums",
+      label: "同步库专辑到 MA",
+      type: "switch",
+      default: false,
+      group: "ma-library-sync",
+      help: "勾选后，该音源中已收藏/在库的专辑同步到 MA 库（专辑艺术家会一并导入）。",
+    },
+    {
+      key: "library_sync_tracks",
+      label: "同步库曲目到 MA",
+      type: "switch",
+      default: false,
+      group: "ma-library-sync",
+      help: "勾选后，该音源中已收藏/在库的曲目同步到 MA 库（曲目艺术家与专辑会一并导入）。",
+    },
+    {
+      key: "library_sync_playlists",
+      label: "同步库歌单到 MA",
+      type: "switch",
+      default: false,
+      group: "ma-library-sync",
+      help: "勾选后，该音源中已收藏/在库的歌单同步到 MA 库。",
+    },
+    {
+      key: "library_sync_podcasts",
+      label: "同步库播客到 MA",
+      type: "switch",
+      default: false,
+      group: "ma-library-sync",
+      help: "勾选后，该音源中已收藏/在库的播客同步到 MA 库。",
+    },
+    {
+      key: "library_sync_radios",
+      label: "同步库电台到 MA",
+      type: "switch",
+      default: false,
+      group: "ma-library-sync",
+      help: "勾选后，该音源中已收藏/在库的电台同步到 MA 库。",
+    },
+    {
+      key: "library_sync_back",
+      label: "双向同步库增删（回写音源）",
+      type: "switch",
+      default: false,
+      group: "ma-library-sync",
+      help: "勾选后，在 MA 库内新增/删除的内容会回写到该音源（2-way sync）。",
+    },
     {
       key: "control",
       label: "控制模式",
@@ -68,6 +126,10 @@ export const maRendererManifest: PluginManifest = {
       help: "限制可操作的 MA player id，逗号分隔；留空 = 全部设备。",
     },
   ],
+  i18n: {
+    zh: { groups: { "ma-library-sync": "同步到 MA 的库" } },
+    en: { groups: { "ma-library-sync": "Sync to MA library" } },
+  },
 };
 
 export const maRendererPlugin: RendererPlugin = {

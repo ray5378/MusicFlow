@@ -9,6 +9,18 @@ const s = vi.hoisted(() => ({
   submitResult: { type: "finish", result: { instance_id: "opensubsonic--NEW123" } } as Record<string, unknown>,
   throwOn: "" as string,
   mfSourceUrl: "" as string,
+  resolveCalls: 0,
+  removeGoneAfterThrow: false,
+  librarySync: {
+    artists: false,
+    albums: false,
+    tracks: false,
+    playlists: false,
+    podcasts: false,
+    radios: false,
+    back: false,
+  },
+  getValue: false as boolean,
 }));
 
 vi.mock("../../src/db/index.js", () => ({
@@ -19,10 +31,15 @@ vi.mock("../../src/db/index.js", () => ({
 }));
 vi.mock("../../src/db/schema.js", () => ({ users: { username: "username", passEnc: "pass_enc" } }));
 vi.mock("../../src/services/ma/config.js", () => ({
-  loadMaConfig: () => ({ mfSourceUrl: s.mfSourceUrl }),
+  loadMaConfig: () => ({ mfSourceUrl: s.mfSourceUrl, librarySync: s.librarySync }),
 }));
 vi.mock("../../src/services/ma/subsonicProvider.js", () => ({
-  resolveMaProviderInstance: async () => s.existing,
+  resolveMaProviderInstance: async () => {
+    s.resolveCalls += 1;
+    // 模拟 MA remove 命令超时但服务端已删：第一次仍见旧源，之后查不到。
+    if (s.removeGoneAfterThrow && s.resolveCalls > 1) return "";
+    return s.existing;
+  },
   invalidateMaProviderCache: vi.fn(),
 }));
 
@@ -40,6 +57,7 @@ function fakeClient() {
       if (s.throwOn === name) throw new Error(`${name} boom`);
       if (name === "config/providers/setup") return { flow_id: "flow-1" };
       if (name === "config/flows/submit") return s.submitResult;
+      if (name === "config/providers/get_value") return s.getValue;
       return {};
     }),
   } as never;
@@ -52,6 +70,18 @@ beforeEach(() => {
   s.commands = [];
   s.throwOn = "";
   s.mfSourceUrl = "";
+  s.resolveCalls = 0;
+  s.removeGoneAfterThrow = false;
+  s.librarySync = {
+    artists: false,
+    albums: false,
+    tracks: false,
+    playlists: false,
+    podcasts: false,
+    radios: false,
+    back: false,
+  };
+  s.getValue = false;
   s.submitResult = { type: "finish", result: { instance_id: "opensubsonic--NEW123" } };
   s.submitResult.result!.instance_id = "opensubsonic--NEW123";
   cancelMaProviderRebuild();
@@ -95,7 +125,25 @@ describe("ensureMaProvider", () => {
     s.existing = "opensubsonic--musicflow";
     const r = await ensureMaProvider(fakeClient());
     expect(r.action).toBe("exists");
-    expect(s.commands).toEqual([]);
+    // 只读现值做对齐判断，不产生任何写命令（不重建、不改配置）。
+    expect(s.commands.every((c) => c.name === "config/providers/get_value")).toBe(true);
+    expect(s.commands.some((c) => c.name === "config/providers/save")).toBe(false);
+  });
+
+  it("已有源 + 勾选同步项 ⇒ 只 save 勾选值，不重建", async () => {
+    s.existing = "opensubsonic--musicflow";
+    s.librarySync.tracks = true;
+    s.getValue = false;
+    const r = await ensureMaProvider(fakeClient());
+    expect(r.action).toBe("exists");
+    expect(s.commands.map((c) => c.name)).not.toContain("config/providers/setup");
+    expect(s.commands.map((c) => c.name)).not.toContain("config/providers/remove");
+    const save = s.commands.find((c) => c.name === "config/providers/save");
+    expect(save?.args.values).toMatchObject({
+      library_sync_tracks: true,
+      library_sync_artists: false,
+      library_sync_back: false,
+    });
   });
 
   it("读不到 admin 明文密码 ⇒ skipped，不建源", async () => {
@@ -129,7 +177,34 @@ describe("ensureMaProvider", () => {
     expect(submitArgs.enable_legacy_auth).toBe(true);
     expect(s.commands[2].args).toMatchObject({
       instance_id: "opensubsonic--NEW123",
-      values: { name: "MusicFlow", request_raw_file: true },
+      values: {
+        name: "MusicFlow",
+        request_raw_file: true,
+        library_sync_artists: false,
+        library_sync_albums: false,
+        library_sync_tracks: false,
+        library_sync_playlists: false,
+        library_sync_podcasts: false,
+        library_sync_radios: false,
+        library_sync_back: false,
+      },
+    });
+  });
+
+  it("勾选的同步项在建源时写成 true，未勾选为 false", async () => {
+    s.librarySync.albums = true;
+    s.librarySync.playlists = true;
+    await ensureMaProvider(fakeClient());
+    const save = s.commands.find((c) => c.name === "config/providers/save");
+    expect(save?.args.values).toMatchObject({
+      library_sync_albums: true,
+      library_sync_playlists: true,
+      library_sync_artists: false,
+      library_sync_tracks: false,
+      library_sync_podcasts: false,
+      library_sync_radios: false,
+      library_sync_back: false,
+      request_raw_file: true,
     });
   });
 
@@ -155,6 +230,17 @@ describe("ensureMaProvider", () => {
     });
     const submitArgs = s.commands[2].args.values as Record<string, unknown>;
     expect(submitArgs.baseURL).toBe("https://mf.example.com");
+  });
+
+  it("remove 命令超时但服务端已删 ⇒ 复核后继续建源，不留缺源", async () => {
+    s.existing = "opensubsonic--OLD";
+    s.throwOn = "config/providers/remove";
+    s.removeGoneAfterThrow = true;
+    requestMaProviderRebuild();
+    const r = await ensureMaProvider(fakeClient());
+    expect(r.action).toBe("recreated");
+    expect(s.commands.map((c) => c.name)).toContain("config/flows/submit");
+    expect(s.commands.map((c) => c.name)).toContain("config/providers/save");
   });
 
   it("submit 被拒（仍是 form）⇒ failed 且中止 flow，不 save", async () => {

@@ -19,17 +19,29 @@ describe("MA 渲染后端插件", () => {
     expect(maRendererManifest.defaultEnabled).toBe(true);
   });
 
-  it("manifest:配置项固定五项(前端表单完全由 configSchema 驱动)", () => {
+  it("manifest:配置项固定十二项(前端表单完全由 configSchema 驱动)", () => {
     expect((maRendererManifest.configSchema ?? []).map((f) => f.key)).toEqual([
       "baseUrl",
       "token",
       "mfSourceUrl",
+      "library_sync_artists",
+      "library_sync_albums",
+      "library_sync_tracks",
+      "library_sync_playlists",
+      "library_sync_podcasts",
+      "library_sync_radios",
+      "library_sync_back",
       "control",
       "allowlist",
     ]);
     expect(
       (maRendererManifest.configSchema ?? []).find((f) => f.key === "mfSourceUrl"),
     ).toMatchObject({ required: false, default: "" });
+    const syncFields = (maRendererManifest.configSchema ?? []).filter(
+      (f) => f.group === "ma-library-sync",
+    );
+    expect(syncFields).toHaveLength(7);
+    expect(syncFields.every((f) => f.type === "switch" && f.default === false)).toBe(true);
   });
 
   it("discover 恒为空:设备由三个协议渲染器按 MA 台账输出", async () => {

@@ -114,6 +114,63 @@ function readAdminCredentials(): { username: string; password: string } | null {
   }
 }
 
+/** 插件页 7 个同步开关 → MA provider 的 library_sync_* 值（默认全 false）。 */
+function desiredLibrarySyncValues(): Record<string, boolean> {
+  const l = loadMaConfig().librarySync;
+  return {
+    library_sync_artists: l.artists,
+    library_sync_albums: l.albums,
+    library_sync_tracks: l.tracks,
+    library_sync_playlists: l.playlists,
+    library_sync_podcasts: l.podcasts,
+    library_sync_radios: l.radios,
+    library_sync_back: l.back,
+  };
+}
+
+/** MA 返回的布尔值兼容真布尔与 { value } 包装。 */
+function asBool(v: unknown): boolean {
+  if (typeof v === "boolean") return v;
+  if (v && typeof v === "object" && "value" in (v as Record<string, unknown>)) {
+    return Boolean((v as Record<string, unknown>).value);
+  }
+  return Boolean(v);
+}
+
+/** 源已存在时按插件勾选值增量更新 Sync/import options；
+ *  与现值一致则不写，避免每次启动都触发 provider 重载。 */
+async function applyLibrarySyncOptions(
+  client: MaApiClient,
+  instanceId: string,
+): Promise<boolean> {
+  const values = desiredLibrarySyncValues();
+  let changed = false;
+  for (const [key, want] of Object.entries(values)) {
+    try {
+      const cur = await client.command<unknown>("config/providers/get_value", {
+        instance_id: instanceId,
+        key,
+      });
+      if (asBool(cur) !== want) {
+        changed = true;
+        break;
+      }
+    } catch {
+      // 读不到现值就按「需要更新」处理，直接写一次。
+      changed = true;
+      break;
+    }
+  }
+  if (!changed) return false;
+  await client.command("config/providers/save", {
+    provider_domain: DOMAIN,
+    instance_id: instanceId,
+    values,
+  });
+  log.info("已按插件勾选更新 MA 同步选项", { instance_id: instanceId, ...values });
+  return true;
+}
+
 /** 确保 MA 中有指向 MF 的 opensubsonic provider；幂等、全失败降级。
  *  在 MA 连接就绪（首连 / 每次重启 / 断线重连）后调用。 */
 export async function ensureMaProvider(client: MaApiClient | null): Promise<EnsureProviderResult> {
@@ -133,6 +190,15 @@ export async function ensureMaProvider(client: MaApiClient | null): Promise<Ensu
   }
   if (existing) {
     if (!shouldRebuild) {
+      // 源已在：不重建，但要把插件页的 7 个同步开关按勾选值对齐（增量为空则不写）。
+      try {
+        await applyLibrarySyncOptions(client, existing);
+      } catch (err) {
+        log.warn("更新 MA 同步选项失败（不影响播放）", {
+          instance_id: existing,
+          err: err instanceof Error ? err.message : String(err),
+        });
+      }
       log.info("MA 音乐源已存在，跳过建源（每次启动都会检查）", {
         instance_id: existing,
         baseURL: endpoint.baseURL,
@@ -147,11 +213,26 @@ export async function ensureMaProvider(client: MaApiClient | null): Promise<Ensu
         ...endpoint,
       });
     } catch (err) {
-      log.warn("旧音乐源删除失败，保留原源", {
-        instance_id: existing,
+      // 240 实测：MA 删除 provider 会阻塞到命令超时，但服务端其实已经删掉了。
+      // 不能再查一次就判失败返回，否则源已被删、却又没建新源 ⇒ 播放链路缺源。
+      invalidateMaProviderCache();
+      let stillThere = "";
+      try {
+        stillThere = await resolveMaProviderInstance(client);
+      } catch {
+        /* 查询失败按「仍在」处理，宁可保留旧源也不重复建 */
+      }
+      if (stillThere) {
+        log.warn("旧音乐源删除失败，保留原源", {
+          instance_id: existing,
+          err: err instanceof Error ? err.message : String(err),
+        });
+        return { action: "failed", reason: "remove_failed" };
+      }
+      log.warn("旧音乐源删除命令超时但已生效，继续按新地址建源", {
+        old_instance_id: existing,
         err: err instanceof Error ? err.message : String(err),
       });
-      return { action: "failed", reason: "remove_failed" };
     }
   }
 
@@ -191,11 +272,17 @@ export async function ensureMaProvider(client: MaApiClient | null): Promise<Ensu
       return { action: "failed", reason: "submit_rejected" };
     }
 
-    // 5) 改名让 MF 认出 + 打开 raw 直出。
+    // 5) 改名让 MF 认出 + 打开 raw 直出；并显式关掉 MA 的 Sync/import options。
+    //    MA 2.10.16 的 7 个 library_sync_* 开关默认全 true，不显式写 false
+    //    就会在 UI 里全部勾选，把 MF 曲库同步进 MA（用户要求全部不勾选）。
     await client.command("config/providers/save", {
       provider_domain: DOMAIN,
       instance_id: iid,
-      values: { name: TARGET_NAME, request_raw_file: true },
+      values: {
+        name: TARGET_NAME,
+        request_raw_file: true,
+        ...desiredLibrarySyncValues(),
+      },
     });
     invalidateMaProviderCache();
     log.info("已自动创建指向 MF 的 OpenSubsonic provider", {

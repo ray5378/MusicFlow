@@ -37,6 +37,16 @@ function readPositiveInt(raw: unknown, fallback: number): number {
   return Number.isFinite(n) && n > 0 ? Math.floor(n) : fallback;
 }
 
+/** 插件页 switch 值归一：真布尔 / 字符串 / 数字都兼容；缺省 false。 */
+function readBool(raw: unknown, fallback = false): boolean {
+  if (typeof raw === "boolean") return raw;
+  if (typeof raw === "number") return raw !== 0;
+  if (typeof raw === "string") {
+    return ["1", "true", "on", "yes"].includes(raw.trim().toLowerCase());
+  }
+  return fallback;
+}
+
 function readAllowlist(raw: unknown): readonly string[] {
   if (Array.isArray(raw)) {
     return raw.map((v) => String(v).trim()).filter(Boolean);
@@ -75,6 +85,16 @@ export function normalizeMaConfig(raw: unknown): MaConfig {
     opensubsonicProvider: readString(source.opensubsonicProvider),
     // 自动建源时写入 MA 的 MF 地址（空 = http://127.0.0.1:46400）。
     mfSourceUrl: readString(source.mfSourceUrl),
+    // 同步/导入开关：MA 默认全 true，这里默认全 false（不勾选）。
+    librarySync: {
+      artists: readBool(source.library_sync_artists),
+      albums: readBool(source.library_sync_albums),
+      tracks: readBool(source.library_sync_tracks),
+      playlists: readBool(source.library_sync_playlists),
+      podcasts: readBool(source.library_sync_podcasts),
+      radios: readBool(source.library_sync_radios),
+      back: readBool(source.library_sync_back),
+    },
   };
 }
 

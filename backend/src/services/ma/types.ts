@@ -11,6 +11,21 @@ export type TransportBackendMode = "ma" | "none";
 /** MA 控制模式：off 不构造；observe 只读对账；on 允许控制设备。 */
 export type MaControlMode = "off" | "observe" | "on";
 
+/** MA opensubsonic provider 的 Sync/import options（7 个 library_sync_* 开关）。
+ *
+ *  MA 2.10.16 默认全部 true；MF 建源时按插件页勾选值显式写入，
+ *  未勾选 = false（不同步该类型内容到 MA 库）。见 `services/ma/ensureProvider.ts`。 */
+export interface MaLibrarySyncConfig {
+  readonly artists: boolean;
+  readonly albums: boolean;
+  readonly tracks: boolean;
+  readonly playlists: boolean;
+  readonly podcasts: boolean;
+  readonly radios: boolean;
+  /** 双向同步：MA 库内增删是否回写源（2-way sync）。 */
+  readonly back: boolean;
+}
+
 export interface MaConfig {
   readonly backend: TransportBackendMode;
   readonly url: string;
@@ -36,4 +51,6 @@ export interface MaConfig {
    *  带端口时端口从 URL 拆出，避免 MA 把 `:port` 拼两次。
    *  见 `services/ma/ensureProvider.ts`。 */
   readonly mfSourceUrl: string;
+  /** 建源/更新时写入 MA 的 Sync/import options；默认全 false。 */
+  readonly librarySync: MaLibrarySyncConfig;
 }
