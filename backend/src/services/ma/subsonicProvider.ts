@@ -75,10 +75,15 @@ function isMusicFlowInstance(row: ProviderRow): boolean {
 let cache: { rows: ProviderRow[] | null; at: number } = { rows: null, at: 0 };
 let inflight: Promise<ProviderRow[] | null> | null = null;
 
-/** 只给测试用：清掉 provider 列表缓存与在途请求。 */
-export function resetMaProviderCacheForTest(): void {
+/** 清掉 provider 列表缓存与在途请求（生产：自动建源后让 A 方案立即生效）。 */
+export function invalidateMaProviderCache(): void {
   cache = { rows: null, at: 0 };
   inflight = null;
+}
+
+/** 只给测试用：清掉 provider 列表缓存与在途请求。 */
+export function resetMaProviderCacheForTest(): void {
+  invalidateMaProviderCache();
 }
 
 async function listProviderRows(client: MaApiClient | null): Promise<ProviderRow[] | null> {

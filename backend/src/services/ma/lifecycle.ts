@@ -36,20 +36,32 @@ export async function startMaRuntime(): Promise<boolean> {
   // MA 容器重建/数据丢失后 sync_group 会消失、universal id 全部重生成，
   // 必须在新连接上跑一遍对账，否则 `ma.group.*` 里残留的旧 id 会让组播永久失败。
   // （ensureMaGroupPlayer 内部另有一次存在性校验做兜底，见 groups.ts）
+  // 连接就绪后的旁路：组对账 + 建源 + DSP 对齐（均幂等，可重复调用）。
+  // 注意 onConnect 只在 WS 打开瞬间触发，而这个注册发生在首连之后 —— 首连必须
+  // 主动跑一次 runConnectedSideEffects()，否则建源/DSP 要等下次断线重连才做。
+  const runConnectedSideEffects = () => {
+    void resyncMaGroups(0);
+    // [A 方案自动建源 2026-12-12] 确保 MA 有指向 MF 的 opensubsonic provider
+    //（幂等；已有则不动，失败只记日志不影响播放）。
+    void import("./ensureProvider.js")
+      .then((m) => m.ensureMaProvider(getMaClient()))
+      .catch(() => {});
+    // [B 方案 2026-12-10] 台账就绪后把存量音色推一遍 MA。
+    // DSP 配置留在 MF，执行方是 MA，两边不共享存储，每次连接都要重新对齐。
+    void import("./dsp.js")
+      .then((m) => m.syncAllDspToMa())
+      .catch(() => {});
+  };
+
   getMaClient()?.onConnect(() => {
+    // 重连：先重建设备台账，再做旁路。
     void getMaDeviceSync()
       ?.syncNow()
       .catch(() => {})
-      .finally(() => {
-        void resyncMaGroups(0);
-        // [B 方案 2026-12-10] 台账就绪后把存量音色推一遍 MA。
-        // 每次连接（首连 / 断线重连 / MA 容器重建后 universal id 全部重生成）都要
-        // 重新对齐 —— DSP 配置留在 MF，执行方是 MA，两边不共享存储。
-        void import("./dsp.js")
-          .then((m) => m.syncAllDspToMa())
-          .catch(() => {});
-      });
+      .finally(runConnectedSideEffects);
   });
+  // 首连：startMaDeviceSync 已完成首轮台账同步，这里直接跑一次旁路。
+  runConnectedSideEffects();
   startMaGroupSync();
   const cfg = loadMaConfig();
   log.info("MA 运行时已启动", { url: cfg.url, control: cfg.control });
