@@ -620,14 +620,14 @@ restRoutes.get("/getArtistInfo", (c) => {
   const id = getParam(c, "id");
   const artist = db.select().from(artists).where(eq(artists.id, id || "")).get();
   if (!artist) return c.json(fail(70, "Artist not found"));
-  return c.json(ok({ artistInfo: { biography: artist.bio || "", musicBrainzId: "", lastFmUrl: "", smallImageUrl: artist.coverArt ? `/rest/getCoverArt?id=ar-${artist.id}&size=200` : "", mediumImageUrl: artist.coverArt ? `/rest/getCoverArt?id=ar-${artist.id}&size=500` : "", largeImageUrl: artist.coverArt ? `/rest/getCoverArt?id=ar-${artist.id}&size=1200` : "", similarArtist: { artist: [] } } }));
+  return c.json(ok({ artistInfo: { biography: artist.bio || "", musicBrainzId: "", lastFmUrl: "", smallImageUrl: artist.coverArt ? `/rest/getCoverArt?id=ar-${artist.id}&size=200` : "", mediumImageUrl: artist.coverArt ? `/rest/getCoverArt?id=ar-${artist.id}&size=500` : "", largeImageUrl: artist.coverArt ? `/rest/getCoverArt?id=ar-${artist.id}&size=1200` : "", similarArtist: [] } }));
 });
 
 restRoutes.get("/getArtistInfo2", (c) => {
   const id = getParam(c, "id");
   const artist = db.select().from(artists).where(eq(artists.id, id || "")).get();
   if (!artist) return c.json(fail(70, "Artist not found"));
-  return c.json(ok({ artistInfo2: { biography: artist.bio || "", musicBrainzId: "", lastFmUrl: "", smallImageUrl: artist.coverArt ? `/rest/getCoverArt?id=ar-${artist.id}&size=200` : "", mediumImageUrl: artist.coverArt ? `/rest/getCoverArt?id=ar-${artist.id}&size=500` : "", largeImageUrl: artist.coverArt ? `/rest/getCoverArt?id=ar-${artist.id}&size=1200` : "", similarArtist: { artist: [] } } }));
+  return c.json(ok({ artistInfo2: { biography: artist.bio || "", musicBrainzId: "", lastFmUrl: "", smallImageUrl: artist.coverArt ? `/rest/getCoverArt?id=ar-${artist.id}&size=200` : "", mediumImageUrl: artist.coverArt ? `/rest/getCoverArt?id=ar-${artist.id}&size=500` : "", largeImageUrl: artist.coverArt ? `/rest/getCoverArt?id=ar-${artist.id}&size=1200` : "", similarArtist: [] } }));
 });
 
 restRoutes.get("/getAlbum", permMiddleware(PERM.LIBRARY_BROWSE), (c) => {
@@ -1907,6 +1907,98 @@ async function servePipelinedSong(
 }
 
 /**
+ * OpenSubsonic `format=raw` 的原样直出:把源字节**不经 ffmpeg**交给调用方。
+ *
+ * 为什么要单独一条路:MA 开 `request_raw_file` 后取流必带 `format=raw`,语义就是
+ * 「原文件、不转码」。而 `decideTranscode` 把 raw 归为「白名单外 ⇒ 默认管道」,
+ * 落进 `servePipelinedSong` 会解码→af→重编码 FLAC:既违背 raw 本义,又每首白占一个
+ * 转码槽(曲库规模下等于每次播放都起一个 ffmpeg)。raw 的定义就是不处理,因此这里
+ * 不做响度/DSP/重编码,只搬字节。
+ *
+ * 三种源:
+ *   · 本地文件  → fs 直读,支持 Range/206(MA 自己的 ffmpeg seek 靠它,不必整曲回读);
+ *   · 回环/在线 → membuf、smbstream、loopback raw 都是 URL,透传 Range 与鉴权头,
+ *                 状态码与 Content-Length/Content-Range 按上游回传;
+ *   · timeOffset 对 raw 无意义(raw 没有按秒切片的能力),调用方忽略并留 debug 日志。
+ *
+ * 不注册 ffmpeg 管道 ⇒ 不进转码池、不进看门狗(信任模型与 `/smbstream` 一致)。
+ */
+async function serveRawSong(
+  c: any,
+  song: any,
+  input: { source: string; headers?: Record<string, string> },
+): Promise<Response> {
+  const mime = MIME_MAP[String(song?.suffix || "").toLowerCase()] || "application/octet-stream";
+  const base: Record<string, string> = {
+    "Accept-Ranges": "bytes",
+    "Cache-Control": "no-cache",
+    "Content-Type": mime,
+    "X-MusicFlow-Raw": "1",
+  };
+  const isHttp = /^https?:\/\//i.test(input.source);
+
+  if (!isHttp) {
+    const fs = await import("node:fs");
+    const fsp = await import("node:fs/promises");
+    let total = 0;
+    try {
+      total = (await fsp.stat(input.source)).size;
+    } catch {
+      return c.json(fail(70, "File not found"));
+    }
+    if (c.req.method === "HEAD") {
+      return new Response(null, { status: 200, headers: { ...base, "Content-Length": String(total) } });
+    }
+    const { parseRangeHeader } = await import("../../services/source/rawStreamCache.js");
+    const range = parseRangeHeader(c.req.header("range"));
+    let start = 0;
+    let end = total - 1;
+    let status = 200;
+    if (range) {
+      // suffix 形态 bytes=-N:取末尾 N 字节(与 /smbstream 同口径)。
+      start = range.start < 0 ? Math.max(0, total + range.start) : range.start;
+      end = range.end === null || range.end === undefined ? total - 1 : Math.min(range.end, total - 1);
+      if (start >= total || start > end) {
+        return new Response(null, { status: 416, headers: { "Content-Range": `bytes */${total}` } });
+      }
+      status = 206;
+    }
+    const headers: Record<string, string> = { ...base, "Content-Length": String(end - start + 1) };
+    if (status === 206) headers["Content-Range"] = `bytes ${start}-${end}/${total}`;
+    const stream = fs.createReadStream(input.source, { start, end });
+    // 客户端中途断开时 fs 流会 emit error(EPIPE / ERR_STREAM_PREMATURE_CLOSE),
+    // 不挂监听会冒成进程级 unhandled error;body 已交给 Web 流,吞掉即可。
+    stream.on("error", () => { /* 见上 */ });
+    return new Response(Readable.toWeb(stream) as any, { status, headers });
+  }
+
+  // 回环(membuf / smbstream / loopback raw)或在线直链:透传 Range,头按上游回传。
+  const reqHeaders: Record<string, string> = { ...(input.headers || {}) };
+  const rng = c.req.header("range");
+  if (rng) reqHeaders["Range"] = rng;
+  let upstream: Response;
+  try {
+    upstream = await fetch(input.source, { headers: reqHeaders, signal: c.req.raw.signal });
+  } catch (e: any) {
+    return c.json(fail(0, e?.message || "Stream failed"));
+  }
+  if (!upstream.ok) return c.json(fail(0, `Upstream ${upstream.status}`));
+  const headers: Record<string, string> = { ...base };
+  // 回环 URL 一般不声明 Content-Type;在线直链会带声明的容器类型,优先上游(比后缀准)。
+  const upType = upstream.headers.get("content-type");
+  if (upType && upType.toLowerCase().startsWith("audio/")) headers["Content-Type"] = upType;
+  const upLen = upstream.headers.get("content-length");
+  if (upLen) headers["Content-Length"] = upLen;
+  const upRange = upstream.headers.get("content-range");
+  if (upRange) headers["Content-Range"] = upRange;
+  if (c.req.method === "HEAD") {
+    try { await upstream.body?.cancel(); } catch { /* 无 body */ }
+    return new Response(null, { status: upstream.status, headers });
+  }
+  return new Response(upstream.body as any, { status: upstream.status, headers });
+}
+
+/**
  * flow 会话里**每曲**的 -af 链：与 `resolveRequestAf` 同源，但**不含量限器**。
  * 原因：两路信号在混合后才可能超 0 dBFS，限幅必须落在混合之后（⑤ 在 ④ 之后，plan §3.1）；
  * 每曲各加一次等于对同一信号限幅两次（白烧 CPU，第二次还是空转）。
@@ -2548,6 +2640,27 @@ restRoutes.get("/stream", permMiddleware(PERM.LIBRARY_STREAM), async (c) => {
   // 传到服务端」「传的是多少秒」,只有这一行能看到。timeOffset=0 是常规起播,不打。
   if (timeOffset > 0) {
     log.debug(`[stream] ${song.id} timeOffset=${timeOffset}s(拖动重拉)peerId=${dspPeerId || "-"} format=${requestedFormat || "-"} maxBitRate=${maxBitRate ?? "-"}`);
+  }
+
+  // OpenSubsonic `format=raw` → 原样直出,**必须排在 decideTranscode 之前**。
+  // 原因:decideTranscode 把 raw 归为「白名单外 ⇒ 默认管道(FLAC)」,那是转码而不是
+  // raw;MA(`request_raw_file=true`)每播一首都带这个参数,放后面就等于每首白起一个
+  // ffmpeg 进程(还占转码槽)。raw 的语义是「原文件」,所以直接搬字节。
+  const wantsRaw = String(requestedFormat || "").toLowerCase() === "raw";
+  if (wantsRaw) {
+    // raw 没有按秒切片的能力:MA 的 seek 由它自己 ffmpeg 发 Range 请求完成,不会带
+    // timeOffset。真带了也只记日志,不能按管道那套 timeOffset 语义处理。
+    if (timeOffset > 0) {
+      log.debug(`[stream] raw 直出忽略 timeOffset=${timeOffset}s song=${song.id}`);
+    }
+    try {
+      // buffering 保持默认开:在线源先落 membuf 再出(抗上游抖动),本地源走直读分支。
+      const input = await resolveTranscodeInput(c, song, { buffering: true });
+      if (!input) return c.json(fail(0, "No playable stream"));
+      return await serveRawSong(c, song, input);
+    } catch (e: any) {
+      return c.json(fail(0, e.message || "Stream failed"));
+    }
   }
 
   // OpenSubsonic 转码语义：客户端要求 format=mp3/aac，或 maxBitRate 低于源码率 → 服务端实时转码。
@@ -3471,7 +3584,14 @@ restRoutes.get("/api/v1/home/sections", permMiddleware(PERM.LIBRARY_BROWSE), (c)
 // Register .view aliases for all routes so they respond identically.
 // libopensonic/MA uses use_views=True, appending .view to endpoints, and POSTs form data.
 // Register .view aliases AND POST variants for every GET route so MA/libopensonic can connect.
-(function registerCompatRoutes() {
+//
+// **必须在 app.route("/rest", restRoutes) 之前跑**(见 src/index.ts 的调用点):
+// Hono 的 route() 是把子路由**快照复制**进父路由表,复制之后子应用新增的路由父应用
+// 看不到。这个函数原先只在模块末尾自我调用一次,装配顺序一变(或循环 import 让父模块
+// 先跑到 route())时,别名就没进父表 —— 线上表现是 `/rest/getAlbumList2.view` 404,
+// 而隔离装配(测试)里同样的路由是通的。改成导出的幂等函数,由装配方在挂载前显式调用,
+// 顺序就不再依赖模块求值时点。重复注册同一 method+path 在 Hono 里是覆盖,无副作用。
+export function registerRestViewAliases(): void {
   const seen = new Set<string>();
   for (const route of (restRoutes as any).routes) {
     if (!route.path || route.path === "/*" || route.path.includes(":")) continue;
@@ -3493,4 +3613,7 @@ restRoutes.get("/api/v1/home/sections", permMiddleware(PERM.LIBRARY_BROWSE), (c)
       }
     }
   }
-})();
+}
+
+// 兼容只 import restRoutes 的装配(测试/独立挂载):无人显式调用时仍自动生效。
+registerRestViewAliases();

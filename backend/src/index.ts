@@ -13,7 +13,7 @@ import fs from "fs";
 import path from "path";
 import { serveStatic } from "@hono/node-server/serve-static";
 import { authRoutes } from "./routes/auth/index.js";
-import { restRoutes, startFfmpegReconciler } from "./routes/rest/index.js";
+import { restRoutes, startFfmpegReconciler, registerRestViewAliases } from "./routes/rest/index.js";
 import { apiRoutes, getDlnaBaseUrl } from "./routes/api/index.js";
 import { navidromeRoutes } from "./routes/navidrome/index.js";
 import { getFlow, executeFlow, isFlowRunning } from "./services/flows/index.js";
@@ -24,6 +24,7 @@ import {
 import { initDatabase, cleanupPlayHistory, sqlite, backfillGenres } from "./db/index.js";
 import { applyLogLevelFromSettings } from "./services/logSettings.js";
 import { authMiddleware } from "./middleware/auth.js";
+import { subsonicCompat } from "./middleware/subsonicCompat.js";
 import { isRestAuthExemptPath } from "./middleware/restExempt.js";
 import { registerBuiltinPlugins } from "./plugins/builtins.js";
 import { discoverExternalPlugins, startPluginIdleSweeper } from "./plugins/discovery.js";
@@ -108,6 +109,13 @@ const APP_COMMIT = process.env.APP_COMMIT || "";
 
 app.get("/rest/ping", (c) => c.json({ "subsonic-response": { status: "ok", version: "1.16.1", serverVersion: APP_VERSION, openSubsonic: true, type: "MusicFlow" } }));
 
+// Subsonic / OpenSubsonic 兼容层(剥 `.view` + 表单 POST 重放),见
+// middleware/subsonicCompat.ts 的文件头。一句话来历:libopensonic(MA 的
+// `opensubsonic` provider 用的客户端)默认 use_views=True 且用 **POST 表单**
+// 取信息类端点,而本仓 `/rest/*` 只注册了 GET —— 线上表现为 MA 拿 404,
+// 队列里只剩 MF 下发的 `mem` id,UI 上曲名是 base64、歌手 `[unknown]`、无封面。
+// 放在鉴权中间件**之前**:重放后请求会从栈顶重新进入,鉴权在那一次统一做。
+app.use("/rest/*", subsonicCompat(app));
 app.use("/rest/*", async (c, next) => {
   // Public endpoints under /rest/* that cannot send auth headers:
   //  - dlna/stream/:token: pulled by DLNA renderers (TVs, speakers) which
@@ -123,6 +131,11 @@ app.use("/rest/*", async (c, next) => {
   if (isRestAuthExemptPath(c.req.path)) return next();
   return authMiddleware(c, next);
 });
+// `.view` 别名必须在 route() **之前**补齐:Hono 的 route() 复制的是子应用当时的
+// 路由快照,挂载后再往子应用加路由,父应用看不到(线上 `/rest/getAlbumList2.view`
+// 404 就是这么来的;测试里因为装配顺序不同反而是通的)。libopensonic/MA 默认
+// use_views=True,每条请求都带 .view,所以这一步不能靠模块求值时点。
+registerRestViewAliases();
 app.route("/rest", restRoutes);
 app.use("/rest/api/*", authMiddleware);
 app.route("/rest/api", apiRoutes);
