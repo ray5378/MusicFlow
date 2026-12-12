@@ -59,6 +59,13 @@ const H = vi.hoisted(() => ({
   log: [] as string[],
   /** createAirPlayPlayerForDevice(统一入口)被调用的 deviceId 序列。 */
   airplayUnifiedEntry: [] as string[],
+  /** MA 后端开关（默认 false，个别用例临时置 true 验证 MA 专属分支）。 */
+  maBackend: false,
+}));
+
+// MA 后端开关：recoverInPlace 在 MA 下走「只 seek」而不是「重投 + seek」。
+vi.mock("../../src/services/ma/config.js", () => ({
+  isMaBackend: () => H.maBackend,
 }));
 
 // dlna/control:协议 player 的创建、设备可达性、媒体缓存清除、位置对齐全部换成假体。
@@ -585,6 +592,50 @@ describe("idle_early / frozen 的复查分支", () => {
     await any.recoverInPlace("d1", 0);
     expect(H.log).toContain("playMedia:dlna:d1:s1");
     expect(player.seek).not.toHaveBeenCalled();
+  });
+
+  // [A 2026-12-12 240 实测] MA provider URI 下「先 cast 再 seek」会有两处硬伤：
+  //   ① cast 只能从 0 起流（provider URI 带不了 timeOffset）⇒ 每次续播先从头播
+  //      0.2~2.5s 再跳走，用户听感 =「同一首歌反复从头开始」；
+  //   ② 重投期间 MA 回报 pos=0，tracker 读成 track_changed ⇒ MF pickNext 切下一首
+  //      （现场：5d998443 播到 129s → recover → pos=0 → cast f6ec544d）。
+  // MA 的 players/cmd/seek 本身落到 player_queues.seek() → _play_index(idx, pos)
+  // （controller.py:866-892），自带 resume ⇒ 一条 seek 就够。
+  it("[A 2026-12-12] MA 后端 recoverInPlace:位置 129s → 只 seek,不重投(不从头播)", async () => {
+    const { any, player } = mkQC("d1");
+    H.maBackend = true;
+    try {
+      await any.recoverInPlace("d1", 129);
+      expect(player.seek).toHaveBeenCalledWith(129);
+      // 关键断言：全程没有 playMedia（没有从头重投）
+      expect(H.log.filter((l) => l.startsWith("playMedia"))).toEqual([]);
+    } finally {
+      H.maBackend = false;
+    }
+  });
+
+  it("[A 2026-12-12] MA 后端 recoverInPlace:seek 被拒(空组) → 回退重投兜底出声", async () => {
+    const { any, player } = mkQC("d1");
+    H.maBackend = true;
+    player.seek.mockRejectedValue(new Error("An empty group cannot play media"));
+    try {
+      await any.recoverInPlace("d1", 129);
+      expect(H.log).toContain("playMedia:dlna:d1:s1");
+    } finally {
+      H.maBackend = false;
+    }
+  });
+
+  it("[A 2026-12-12] MA 后端 recoverInPlace:位置在开头(≤1s) → 仍走重投,不发无效 seek", async () => {
+    const { any, player } = mkQC("d1");
+    H.maBackend = true;
+    try {
+      await any.recoverInPlace("d1", 0);
+      expect(player.seek).not.toHaveBeenCalled();
+      expect(H.log).toContain("playMedia:dlna:d1:s1");
+    } finally {
+      H.maBackend = false;
+    }
   });
 });
 

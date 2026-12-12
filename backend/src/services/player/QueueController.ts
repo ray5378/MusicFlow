@@ -2191,24 +2191,65 @@ export class QueueController extends EventEmitter {
     }
   }
 
-  /** 就地恢复当前首:重投(cast)+ 把播放位置拉回 `pos` 秒。
+  /** 就地恢复当前首:把播放位置拉回 `pos` 秒（**不切歌**）。
    *
-   *  两条自愈路径共用:
+   *  多条自愈路径共用:
    *    ① tracker 判 `frozen` —— 设备报 PLAYING 但位置冻结(链路活着、音频不前进);
-   *    ② 链路/子进程丢失后回归(linkLost 已登记)。
+   *    ② `idle_early` 复查确认已停(含 MA 组成员状态噪声、暂停看门狗转停);
+   *    ③ 链路/子进程丢失后回归(linkLost 已登记)。
    *  共同点:**不该切歌,只该把当前这首重新推起来**。切歌正是用户抱怨的"进度条归零 /
    *  曲目乱跳",所以恢复一律围绕当前曲做。
    *
-   *  位置校准沿用已删的组离线看门狗的同款姿势:cast 会让设备从头播,
-   *  所以 cast 之后再 seek 到目标位置。seek 失败不阻断 —— 至少已经重新出声了,
-   *  比永远卡住强。seek 前必须 markSeekIssued:否则随后的重定位真空会被
-   *  `idle_early` 判成"真结束"→ 又切歌(见 seekSettle.ts)。 */
+   *  [2026-12-12 A 方案实测修正] **MA 后端只 seek,不重投**:
+   *
+   *  MA 的 `players/cmd/seek` 落到 `player_queues.seek()`
+   *  → `_play_index(index, position, fade_in=False)`(player_queues/controller.py:866-892),
+   *  自带 resume、直接按位置起流 —— 一条命令就完成「回到断点继续播」。
+   *  对照 MA 官方出处: `music_assistant/controllers/player_queues/controller.py:892`。
+   *
+   *  旧实现(先 `play_media` 再 seek)在 A 方案的 provider URI 下有两处硬伤:
+   *    1. cast 只能从 0 起流 —— provider URI(`opensubsonic--musicflow://track/<id>`)
+   *       无法像旧 membuf URL 那样带 `timeOffset`,于是每次续播都要「先从头播
+   *       0.2~2.5s、再跳到目标位置」,用户听到的就是「同一首歌反复从头开始」;
+   *    2. 重投期间 MA 回报 pos=0,tracker 把它读成 `track_changed`,MF 随即
+   *       `pickNext` 切下一首 → 「从头 → 切走 → 又回来」的循环。
+   *  240 实测 2026-12-12 14:26(`5d998443` 播到 129s):
+   *    `[recover] 已重投并拉回位置@129s` → `[tracker] pos=0 → track_changed`
+   *    → `[cast] idx=1016 song=f6ec544d`。
+   *
+   *  因此 MA 后端先走「只 seek」;只有 seek 自己失败(空组 / 队列不 active /
+   *  item 无 duration)才回退到旧路径 —— 那时至少保证能出声。
+   *  `pos <= 1`(本来就在开头)仍走重投:从头播就是目标位置,无需校准。
+   *
+   *  seek 前必须 markSeekIssued:否则随后的重定位真空会被 `idle_early` 判成
+   *  "真结束"→ 又切歌(见 seekSettle.ts)。 */
   private async recoverInPlace(deviceId: string, pos: number): Promise<void> {
     const player = this.players.get(deviceId);
     const ctrl = this.ctrls.get(deviceId);
     if (!player || !ctrl) return;
     if (this.advancing.has(deviceId)) return;
     const playerId = player.playerId;
+
+    // MA:一条 seek 就够(MA 内部按位置重建流 + resume),不要先 cast。
+    if (isMaBackend() && pos > 1) {
+      this.advancing.add(deviceId);
+      try {
+        markSeekIssued(deviceId);
+        await player.seek(pos);
+        // 不写 lastPos:那是「设备告诉我们」的位置,不是我们的意图(理由见旧注释)。
+        log.info(
+          `[QueueController][recover] ${playerId}: 就地 seek 拉回位置@${Math.round(pos)}s(不重投)`,
+        );
+        return;
+      } catch (e: any) {
+        log.warn(
+          `[QueueController][recover] ${playerId}: 就地 seek 失败(${e?.message || e}) → 回退重投`,
+        );
+      } finally {
+        this.advancing.delete(deviceId);
+      }
+    }
+
     this.advancing.add(deviceId);
     try {
       await this.playCurrent(deviceId, getEffectiveBaseUrl(), undefined, "recover-in-place");
