@@ -171,7 +171,7 @@ describe("createMaProtocolPlayer", () => {
     expect((legacyCall[1].media as Record<string, unknown>).provider).toBe("builtin");
   });
 
-  it("A 方案：预灌只推 provider URI 数组，不再走预取/MediaItem", async () => {
+  it("[2026-12-12] A 方案：起播与预灌合成一条 play_media(play)，不再发 replace_next", async () => {
     runtime.client = fakeClient((name) => {
       if (name === "providers") {
         return [
@@ -190,15 +190,49 @@ describe("createMaProtocolPlayer", () => {
       ],
     });
 
-    const replaceNext = runtime.client!.command.mock.calls.find(
-      (c) => c[0] === "player_queues/play_media" && c[1].option === "replace_next",
-    )!;
-    expect(replaceNext[1].media).toEqual([
+    const playCalls = runtime.client!.command.mock.calls.filter(
+      (c) => c[0] === "player_queues/play_media",
+    );
+    // 关键：一次切歌只允许**一条** play_media —— 第二条(REPLACE_NEXT)会
+    // cancel 起播 timer 并打断刚建立的 StreamFeeder ⇒ 开头静音几秒
+    // （240 实测 14:37:58：play → Start Queue Flow → 9ms 后 replace_next → 1.2s stall）。
+    expect(playCalls).toHaveLength(1);
+    expect(playCalls[0]![1].option).toBe("play");
+    expect(playCalls[0]![1].media).toEqual([
+      "opensubsonic--musicflow://track/s1",
       "opensubsonic--musicflow://track/s2",
       "opensubsonic--musicflow://track/s3",
     ]);
     // 起播与预灌都不该再铸 membuf 地址。
     expect(mint).not.toHaveBeenCalled();
+  });
+
+  it("[2026-12-12] 预灌项缺 songId → 退回 play + replace_next 两段（不投半成品列表）", async () => {
+    runtime.client = fakeClient((name) => {
+      if (name === "providers") {
+        return [
+          { domain: "opensubsonic", instance_id: "opensubsonic--musicflow", name: "MusicFlow", available: true },
+        ];
+      }
+      return undefined;
+    });
+    const player = createMaProtocolPlayer("dlna", "study", {
+      mint: (it: { songId: string }) => `http://mf.local/rest/dlna/stream/${it.songId}`,
+    });
+
+    await player.playMedia({ songId: "s1", title: "歌", mime: "audio/flac" }, "http://mf.local", 0, {
+      preloadItems: [{ songId: "", title: "无 id", mime: "audio/flac" }],
+    });
+
+    const playCalls = runtime.client!.command.mock.calls.filter(
+      (c) => c[0] === "player_queues/play_media",
+    );
+    // 起播单条 + 预灌段一条（MediaItem 形态）
+    expect(playCalls.length).toBeGreaterThanOrEqual(2);
+    const play = playCalls.find((c) => c[1].option === "play")!;
+    expect(play[1].media).toBe("opensubsonic--musicflow://track/s1");
+    const rn = playCalls.find((c) => c[1].option === "replace_next")!;
+    expect(Array.isArray(rn[1].media)).toBe(true);
   });
 
   it("MediaItem 带齐 name/duration/artist/album（MA 不再探测）", async () => {

@@ -601,7 +601,39 @@ describe("idle_early / frozen 的复查分支", () => {
   //      （现场：5d998443 播到 129s → recover → pos=0 → cast f6ec544d）。
   // MA 的 players/cmd/seek 本身落到 player_queues.seek() → _play_index(idx, pos)
   // （controller.py:866-892），自带 resume ⇒ 一条 seek 就够。
-  it("[A 2026-12-12] MA 后端 recoverInPlace:位置 129s → 只 seek,不重投(不从头播)", async () => {
+  it("[A 2026-12-12 根因] advance 时 MA 已自切到下一首 → 只同步索引，不重投(同一首不播两遍)", async () => {
+    const { qc, any } = mkQC("d1", { currentIndex: 0 });
+    H.maBackend = true;
+    try {
+      const q = any.queues.get("d1");
+      // MA 曲末自然前进：队列里垫着预灌项，它已经自己站到 idx=1 上起流
+      any.lastMediaSongId.set("d1", q.items[1].songId);
+      any.lastPos.set("d1", 0.4);
+      await qc.handleDecision("advance", "dlna:d1");
+      // 只同步游标；不得出现任何 playMedia（否则 MA 侧同一首被播两遍、二次建流）
+      expect(q.currentIndex).toBe(1);
+      expect(H.log.filter((l) => l.startsWith("playMedia"))).toEqual([]);
+    } finally {
+      H.maBackend = false;
+    }
+  });
+
+  it("[A 2026-12-12 根因] advance 时 MA 仍停在当前曲 → 照常切歌(对齐不能吞掉真 advance)", async () => {
+    const { qc, any } = mkQC("d1", { currentIndex: 0 });
+    H.maBackend = true;
+    try {
+      const q = any.queues.get("d1");
+      any.lastMediaSongId.set("d1", q.items[0].songId); // MA 还在当前曲
+      any.lastPos.set("d1", 199);
+      await qc.handleDecision("advance", "dlna:d1");
+      expect(q.currentIndex).toBe(1);
+      expect(H.log).toContain("playMedia:dlna:d1:s2");
+    } finally {
+      H.maBackend = false;
+    }
+  });
+
+  it("[A 2026-12-12 根因] recoverInPlace:位置 129s → 只 seek,不重投(不从头播)", async () => {
     const { any, player } = mkQC("d1");
     H.maBackend = true;
     try {

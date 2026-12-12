@@ -1273,7 +1273,21 @@ export class QueueController extends EventEmitter {
     if (decision === "advance" || decision === "track_changed" || decision === "idle_early") {
       // 预灌对齐优先（2026-12-10）：MA 队列里垫着下一首时，MA 会自己切过去。
       // 此时只同步 currentIndex，绝不能重投（会打断已在播的歌并多跳一首）。
-      if (decision === "track_changed" && this.alignMaNativeTrack(id, q)) return;
+      //
+      // [2026-12-12 根因修复] `advance` 也必须走这条。
+      //
+      // MA 的曲末自然前进（队列里垫着预灌项 ⇒ 它自己 `_play_index(next)`）与 MF 的
+      // tracker 判 `advance` 是**两条独立通道**，两者都会发生：MA 那边已经起流、
+      // 记了一次播放，MF 再 cast 一次就是同一首播两遍（MA 播放记录两条、
+      // 第二次重建流还要静音几秒 —— 用户 2026-12-12「开头静音可能是两次播放造成的」）。
+      //
+      // 不会吞掉真正的 advance：`alignMaNativeTrack` 在「MA 还在当前曲」时
+      // `idx === q.currentIndex` ⇒ 直接返回 false（`currentIndex` 此时尚未被
+      // `pickNext` 改动），仍然走正常切歌。只有「MA 已经站在后面某一首上」才对齐。
+      if (
+        (decision === "track_changed" || decision === "advance")
+        && this.alignMaNativeTrack(id, q)
+      ) return;
       // 新曲目重新给「原位续播」预算。
       this.groupIdleRetry.delete(id);
       if (this.advancing.has(id)) return;

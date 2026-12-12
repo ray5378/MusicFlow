@@ -405,6 +405,8 @@ export function createMaProtocolPlayer(
         : "";
       let uri = providerUri;
       let pushedOnProvider = false;
+      // provider 起播把预灌项**并入同一条** play_media 时置真（随后跳过 REPLACE_NEXT 段）。
+      let preloadMerged = false;
 
       // MA 2.10 实测：队列播放走 `player_queues/play_media`，且裸 URL 会被当成
       // sound_effect（几毫秒就结束），必须包成 track 类条目。
@@ -441,13 +443,42 @@ export function createMaProtocolPlayer(
         // 才等落地（AB/回滚用），`-1` 为 kill switch。
         const upcomingItems = Array.isArray(opts?.preloadItems) ? opts!.preloadItems : [];
         await ensurePrefetchedForMa([item, ...upcomingItems], playerId);
+        // [2026-12-12 240 实测] 起播 + 预灌必须合成**一条** play_media。
+        //
+        // 分成两条（先 play、再 REPLACE_NEXT）时，第二条正好落在「流刚起来」的瞬间：
+        //   14:37:58.729 requested playback(play)
+        //   14:37:58.777 Start Queue Flow stream
+        //   14:37:58.786 requested playback(replace_next)      ← 紧跟 9ms
+        //   14:38:00.992 Slow send_bytes 1189.3ms; 3 stall(s)  ← 起流被搅动
+        // MA 的 `_play_media_no_lock` 一进来就
+        // `cancel_timer("queue_play_index_<queue>")` + `_set_transitioning(False)`
+        // （queue_loader.py:733-734），把刚开始建立的 StreamFeeder 打断 ⇒ 开头静音几秒。
+        //
+        // 合并后语义完全不变：PLAY 分支本来就是「整个列表插到 cur+1，再
+        // play_index(第一项)」（queue_loader.py:188-205），预灌项天然排在当前曲之后，
+        // 连一次额外的 load 都不需要。
+        //
+        // 只有「预灌项全部能上 provider」时才合并；有项缺 songId 就退回原来的
+        // 「play + replace_next」两段，避免把半成品列表投给 MA（缺 songId 的项仍走
+        // MediaItem 形态，见下面的预灌段）。
+        const canMergePreload =
+          !!providerInstance
+          && upcomingItems.length > 0
+          && upcomingItems.every((it) => !!it.songId);
+        const media: string | string[] = canMergePreload
+          ? [
+              providerUri,
+              ...upcomingItems.map((it) => buildProviderTrackUri(providerInstance!, it.songId)),
+            ]
+          : providerUri;
         try {
           await client.command("player_queues/play_media", {
             queue_id: target,
-            media: providerUri,
+            media,
             option: "play",
           });
           pushedOnProvider = true;
+          preloadMerged = canMergePreload;
         } catch (err) {
           // provider 侧解析失败（240 实测 error_code 2 "media item could not be found"，
           // 典型是已判死/已下架、或 provider 拉不到该 id 的曲目）不能让整次切歌失败
@@ -504,7 +535,9 @@ export function createMaProtocolPlayer(
       // 不调 play_index，当前曲与桥零影响（240 真机验证 16:15：elapsed 22s 连续、
       // current_index 恒定、MA 日志零 bridge 事件）。
       const preload = Array.isArray(opts?.preloadItems) ? opts!.preloadItems : [];
-      if (preload.length > 0) {
+      // [2026-12-12] 已随起播那条 play_media 一起入队 ⇒ 不能再发 REPLACE_NEXT：
+      // 第二条命令会 cancel 起播 timer 并打断刚建立的流（见上方实测注释）。
+      if (preload.length > 0 && !preloadMerged) {
         // A 方案下预灌同样只推 provider URI：MA 自己按需向 MF 取详情与字节，
         // 既不需要 MF 的 membuf 预取，也不需要每首一条 MediaItem。
         const preloadOnProvider = providerInstance && preload.every((it) => !!it.songId);

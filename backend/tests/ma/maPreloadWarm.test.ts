@@ -247,7 +247,7 @@ describe("MA 预灌前预热（ensurePrefetchedForMa）", () => {
   // 之后，字节仍由 MA 回来找 MF 要（`GET /rest/stream?...&format=raw`），而
   // raw 直出的第一步就是 `resolveTranscodeInput` 里的 `prefetchHit(songId)`
   // ⇒ 预取内存是 A 路径的首选数据源。丢掉登记就等于这条路径全程冷读盘。
-  it("A 方案起播 → 仍登记「当前曲 + 预灌曲」，且只推 provider URI", async () => {
+  it("A 方案起播 → 仍登记「当前曲 + 预灌曲」，且合成一条 play_media(play)", async () => {
     maState.provider = true;
     pf.autoLand = false;
     const p = makePlayer();
@@ -257,16 +257,17 @@ describe("MA 预灌前预热（ensurePrefetchedForMa）", () => {
     expect(Date.now() - t0).toBeLessThan(500);
     expect(pf.asked.sort()).toEqual(["a", "cur"]);
 
-    // 起播项是单条 provider URI（不是 builtin/membuf）
+    // 起播 + 预灌是**同一条** play_media：数组形态、全部 provider URI，
+    // 不再补一条 REPLACE_NEXT（那条会打断刚建立的流 ⇒ 开头静音几秒）。
     const play = maState.cmds.filter(
       (c) => c.name === "player_queues/play_media" && c.args.option === "play",
     );
     expect(play).toHaveLength(1);
-    expect(play[0]!.args.media).toBe("opensubsonic--musicflow://track/cur");
-    // 预灌项是 URI 数组，同样不带 MediaItem
-    const next = preloadCmds();
-    expect(next).toHaveLength(1);
-    expect(next[0]!.args.media).toEqual(["opensubsonic--musicflow://track/a"]);
+    expect(play[0]!.args.media).toEqual([
+      "opensubsonic--musicflow://track/cur",
+      "opensubsonic--musicflow://track/a",
+    ]);
+    expect(preloadCmds()).toHaveLength(0);
     // 全程没走 mint（不走 membuf）
     expect(source.mint).not.toHaveBeenCalled();
   });
@@ -297,6 +298,9 @@ describe("MA 预灌前预热（ensurePrefetchedForMa）", () => {
     const play = maState.cmds.filter(
       (c) => c.name === "player_queues/play_media" && c.args.option === "play",
     );
-    expect(play[0]!.args.media).toBe("opensubsonic--musicflow://track/cur");
+    expect(play[0]!.args.media).toEqual([
+      "opensubsonic--musicflow://track/cur",
+      "opensubsonic--musicflow://track/a",
+    ]);
   });
 });
