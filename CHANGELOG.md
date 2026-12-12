@@ -72,14 +72,14 @@
 ### Fix MA-Only 链路残留收尾：投流死链、死导出、死表与文档失效指引
 
 - **桥接 soak 死链**：`backend/scripts/bridge-soak.mjs` 硬引用 `bridge-soak-child.ts`，而该子脚本在 native 桥接退役（`a362783f`）时已删除，脚本必然以 `server exited early` 失败；仓库内无任何 CI / package script / 文档入口引用它 ⇒ 删除。
-- **native Sendspin 测试床三支**：`sendspin-sim-player.py` / `sendspin-sim-listener.py` / `sendspin-real-player.py` 的拨号目标是 MF 已删除的 `:38927/sendspin`（依赖 `aiosendspin`），MA-Only 下该服务端根本不存在，`docs/sendspin-权威方案文档.md` §7.7 自身早已标注「已失效」⇒ 删除；文档改为历史存档并加「脚本已删除、命令不可照做」横幅。`ap2-e2e-analyze.py` 保留（纯 PCM 分析器，不引用任何已删模块，仍可作通用工具）。
+- **native Sendspin 测试床三支**：`sendspin-sim-player.py` / `sendspin-sim-listener.py` / `sendspin-real-player.py` 的拨号目标是 MF 已删除的 `:38927/sendspin`（依赖 `aiosendspin`），MA-Only 下该服务端根本不存在，`sendspin-权威方案文档.md`（旧文档已清理） §7.7 自身早已标注「已失效」⇒ 删除；文档改为历史存档并加「脚本已删除、命令不可照做」横幅。`ap2-e2e-analyze.py` 保留（纯 PCM 分析器，不引用任何已删模块，仍可作通用工具）。
 - **native 监控链**：删除 `scripts/sendspin-monitor-240.sh`、`scripts/sendspin-hires-240.sh`、`docs/STALL_MONITORING.md`；`scripts/pull-240-monitor.sh` 精简为 `pull_probe` + `pull_deadlink` 两个入口，删掉已无采集对象的 `pull_csv` / `pull_events` / `pull_summary` 与死指纹。同步更新 `docs/README.md`、`docs/容器排查采样方法手册.md`。
 - **渲染器生命周期残留**：删除 `services/player/rendererLifecycle.ts` 及其测试——MA-Only 下渲染器由 MA provider 宿主管理，MF 不再维护本地渲染器进程生命周期；同步清理 mDNS 额外服务机制（`getSharedBonjour` / `publishExtraService` / `unpublishExtraService` / `extraServices` 与停止广播撤销循环），只保留主广播 `_musicflow._tcp`；删除 `sendspinPort` 配置项（manifest / types / config / 测试 fixture）。
 - **死表 `cleaning_rules`**：schema 声明与 `CREATE TABLE` 一并删除（全仓零代码引用），`SPEC.md` / `docs/DEVELOPER.md` 核心表清单同步移除该表并把计数 39→38、37→36（两文基线本就不一致，各按自身相对减 1）。
 - **死导出清理**：`ap2TruncateMissingSec`、`currentTrace`、`fadeEndpoints`、`FLOW_DEFAULT_FADE_SEC`、`getArtistAliasStats`、`hasAlbumConsensusProvider`、`hasMetadataProvider`、`isMaConfigured`、`scanRenderers`、`setMaRuntimeHooks`（连带 `MaRuntimeHooks` 接口、`hooks` 变量与两处恒空回调）、`studySongPathOf`、`PREFETCH_BUDGET_RATIO` / `PREFETCH_CONCURRENCY` / `PREFETCH_ENTRY_TTL_MS`、`BatchJobRequest`、`PlaybackSpeed`、`AP2_TRUNCATE_MISSING_SEC`；`configStore::getMaConfig` 由上一轮删掉同文件 `isMaConfigured` 后变为零调用，连带其未使用的 import 一并清理。以上均先验证零生产调用方、零守卫钉子、零 barrel 再导出。
 - **依赖清理**：删除 `backend/debug-handshake.mts`（native 时代 AP2 握手调试脚本）及随之无用的 `@noble/ciphers` / `@noble/curves` / `@noble/hashes`，`package-lock.json` 同步（`--package-lock-only --offline`）。
 - **用户可见错文案**：`groups.sendspinPageNote`（中英）仍按 native 时代描述 Sendspin 端口与直连，改为 MA-Only 事实口径。
-- **文档失效指引**：`docs/DEVELOPER.md` §7「改哪里」表有 4 行指向已删除的 `services/{airplay,dlna,sendspin}/*`、`services/rendererHost/*` 与 `check-renderer-host.mjs`，合并为 MA-Only 指引；`SPEC.md` 的 `player_groups` 约束原写「成员只能是 DLNA 设备」，与实现完全相反（DLNA 不能入组，成员是 airplay / sendspin），改为命名空间 id 口径；`docs/group-权威方案文档.md` 四处仍把已删的 `PREFETCH_BUDGET_RATIO` / `PREFETCH_ENTRY_TTL_MS` 当现行配置，改为 `prefetch.settings.budgetRatio` / `entryTtlSec`；`scripts/e2e.sh` 删除探测已下线 `/v1/airplay/devices` 且期望 409 的段。
+- **文档失效指引**：`docs/DEVELOPER.md` §7「改哪里」表有 4 行指向已删除的 `services/{airplay,dlna,sendspin}/*`、`services/rendererHost/*` 与 `check-renderer-host.mjs`，合并为 MA-Only 指引；`SPEC.md` 的 `player_groups` 约束原写「成员只能是 DLNA 设备」，与实现完全相反（DLNA 不能入组，成员是 airplay / sendspin），改为命名空间 id 口径；`group-权威方案文档.md`（旧文档已清理） 四处仍把已删的 `PREFETCH_BUDGET_RATIO` / `PREFETCH_ENTRY_TTL_MS` 当现行配置，改为 `prefetch.settings.budgetRatio` / `entryTtlSec`；`scripts/e2e.sh` 删除探测已下线 `/v1/airplay/devices` 且期望 409 的段。
 
 ## [5.1.7] - 2026-12-11
 
@@ -267,7 +267,7 @@
 - **删除 `backend/scripts/sendspin-client-sim.mjs`**：仍 `import` 已删的 `services/sendspin/{handshake,constants,util,framing}.js`，直接运行必 `ERR_MODULE_NOT_FOUND`。它不在 `tsc` 检查范围（`.mjs`），所以此前没有任何门禁能暴露它。
 - **清掉 `vitest.config.ts` 与 `vitest.coverage.renderer.config.ts` 里的死路径**：`src/services/sendspin/**/*.test.ts`、`tests/{airplay,dlna,sendspin}`、`src/services/{airplay,dlna,sendspin}/{protocolPlayer,control}.ts`。文件不存在时 v8 会按 0% 计入分母，是日后突然假红的隐患。
 - **`TransportBackendMode` 用 `"none"` 取代 `"native"`**：`"native" | "ma"` → `"ma" | "none"`，`normalizeMaConfig` 未配置时返回 `backend="none"`。行为不变（全仓无任何 native 运行时启动点），但旧字面量让「MA 未配置」读起来像「仍在用 native」，与 SPEC §1.9 负面清单第 14 条冲突；`none` 明确表示「没有渲染后端」，不是降级态。
-- **四份仍自称「权威现状 / 唯一事实来源」的文档加退役横幅**：`airplay-权威方案文档.md`、`sendspin-权威方案文档.md`、`group-权威方案文档.md`、`播放链路与队列流转权威文档-20261114.md`。正文描述的是已整树删除的 RAOP 子进程、Sendspin 组泵、桥接环与 DLNA SOAP 传输，角色声明一并改为「历史协议参考」；`sendspin-权威方案文档.md` 里推荐 `sendspin-client-sim.mjs` 的段落同步标注为已失效。
+- **四份仍自称「权威现状 / 唯一事实来源」的文档加退役横幅**：`airplay-权威方案文档.md`（旧文档已清理）、`sendspin-权威方案文档.md`（旧文档已清理）、`group-权威方案文档.md`（旧文档已清理）、`播放链路与队列流转权威文档-20261114.md`。正文描述的是已整树删除的 RAOP 子进程、Sendspin 组泵、桥接环与 DLNA SOAP 传输，角色声明一并改为「历史协议参考」；`sendspin-权威方案文档.md`（旧文档已清理） 里推荐 `sendspin-client-sim.mjs` 的段落同步标注为已失效。
 
 ### 闸门
 
@@ -1608,7 +1608,7 @@ MAX_DEVICE_BUFFER_SECONDS: float = 8.0
 ### Fix / 换代跳段与曲中跳段分账，根治「每次换歌都重规划时间线」引起的曲中偶发静音
 
 - **现象**：4.14.13 上线后 HiVi 仍有偶发静音。240 实测 50 分钟 7 次、合计 2.25s（100~500ms/次），而 4.14.10 时代约每 25 分钟一次 —— 频率升了约 3 倍。
-- **根因**：4.14.13 的 B（`resetTimeline` 清 `lastResampledGen`，让复位首帧走 `newgen-skip` 而不是补静音）会让每次换代都留下 `skippedFrames > 0`；而 `isContentAxisPoisoned()` 的判据正是 `skippedFrames > 0` ⇒ **下一次换歌必然判 `warm-reuse-poisoned` 再 `resetTimeline`**（240 日志 17:12~17:33 连续 7 次切歌全部命中）⇒ 每次都重建 anchors/aligner ⇒ 曲头 10s 内更容易出现内容空档 ⇒ 曲中 `insert` 变密。`docs/airplay-权威方案文档.md`「已知边界」早就写明 poisoned 后**每代次只有第一次**换歌出现 newgen-skip、其后零复现 —— 4.14.13 让它变成每次，说明判据把「换代正常跳段」误当成了「曲中污染跳段」。
+- **根因**：4.14.13 的 B（`resetTimeline` 清 `lastResampledGen`，让复位首帧走 `newgen-skip` 而不是补静音）会让每次换代都留下 `skippedFrames > 0`；而 `isContentAxisPoisoned()` 的判据正是 `skippedFrames > 0` ⇒ **下一次换歌必然判 `warm-reuse-poisoned` 再 `resetTimeline`**（240 日志 17:12~17:33 连续 7 次切歌全部命中）⇒ 每次都重建 anchors/aligner ⇒ 曲头 10s 内更容易出现内容空档 ⇒ 曲中 `insert` 变密。`airplay-权威方案文档.md`（旧文档已清理）「已知边界」早就写明 poisoned 后**每代次只有第一次**换歌出现 newgen-skip、其后零复现 —— 4.14.13 让它变成每次，说明判据把「换代正常跳段」误当成了「曲中污染跳段」。
 - **修法（分账）**：`BridgeAlignAction` 增加 `newgenSkip` 标记；`stats` 拆成 `newgenSkipFrames`（换代跳段，诊断用）与 `skippedFrames`（曲中 seek / 长断料）。`isContentAxisPoisoned()` 实现**一字未动**（守卫 `check-airplay-bridge.mjs` 按字面量钉住 `return this.stats.skippedFrames > 0`），语义因此自动退回「只认曲中跳段」。tick 新增 `newgenSkipFrames` 字段便于真机区分两类跳段。
 - 真机验证（240，17:53~18:00）：切歌 `timeline-reset` 由「每次」降为 **0 次**；tick `skippedFrames=0` / `newgenSkipFrames=94715` 分账清晰；曲头补静音由每次降为 3 次切歌里 1 次（473ms）。**残留**：曲头换代接续空档本身仍在（数百 ms），与 `lastSentTs` 强制前跳同源，属权威文档记录的既有边界，本版未处理。
 - 新增回归锁：`tests/airplay/bridgeSkipAccounting.test.ts`（6 条：标记、分账、双计数器、reset 双清、**污染判据仍只看 skippedFrames**、tick 上报）。
@@ -3608,7 +3608,7 @@ P0(4.11.18)已把 provider 冷调从 `/v1/local-recommend` 请求路径挪走(�
 
 ### Docs / 群组·AirPlay·Sendspin 三份权威文档对齐 v4.8.x 现状 + G14 回归守卫 + 覆盖率补齐
 
-- **文档（按现状重写）**：`docs/group-权威方案文档.md` §0.4/§6 延迟补偿从「按协议三格 + 300ms 播种」整体重写为「按成员一格」（`member_delays_json` / 成员级取值口 / PUT `{memberId, ms}` / join 兜底自愈），新增 §4.5 可听前 BUFFERING 瞬态；§1.1 数据模型表、§10.1 守卫清单（G1~G14 / 57 条）、代码地图与附录 B/C 坐标全部同步。`docs/airplay-权威方案文档.md` §11 全节重写（AirPlay 侧链路 = 投递窗口/时戳位移、桥内锚点恒 0 G13-b、重建/join 自愈、验收判据改成员口径），代码地图标定行、索引表同步，附录 C 补 4.7.x / 4.8.0 版本行。`docs/sendspin-权威方案文档.md` §2.8 补可听前 BUFFERING，新增 §5.5 成员级延迟补偿。历史遗留状态修正：group 文档附录 C-8（每首歌无条件拆桥）与 airplay 文档 D-2 标记为已修复（v4.7.x `routeReusable` 暖复用，守卫 G13 已钉）。
+- **文档（按现状重写）**：`group-权威方案文档.md`（旧文档已清理） §0.4/§6 延迟补偿从「按协议三格 + 300ms 播种」整体重写为「按成员一格」（`member_delays_json` / 成员级取值口 / PUT `{memberId, ms}` / join 兜底自愈），新增 §4.5 可听前 BUFFERING 瞬态；§1.1 数据模型表、§10.1 守卫清单（G1~G14 / 57 条）、代码地图与附录 B/C 坐标全部同步。`airplay-权威方案文档.md`（旧文档已清理） §11 全节重写（AirPlay 侧链路 = 投递窗口/时戳位移、桥内锚点恒 0 G13-b、重建/join 自愈、验收判据改成员口径），代码地图标定行、索引表同步，附录 C 补 4.7.x / 4.8.0 版本行。`sendspin-权威方案文档.md`（旧文档已清理） §2.8 补可听前 BUFFERING，新增 §5.5 成员级延迟补偿。历史遗留状态修正：group 文档附录 C-8（每首歌无条件拆桥）与 airplay 文档 D-2 标记为已修复（v4.7.x `routeReusable` 暖复用，守卫 G13 已钉）。
 - **回归守卫**：`check-group-invariants.mjs` 新增 **G14 可听前 BUFFERING 瞬态**（9 条断言：`SendspinGroup.audibleStarted` 声明唯一 / streamEngine 三处复位 / 推流+排空两处置位 / `pollCore` 返回字段 / playerCore 两处 cast 复位 / sendspin protocolPlayer 三处映射 + 两处兜底 / getGroupStatus 双分支映射 / `sendspinGroupPoll` 签名与 fork 兜底），总断言 48 → **57**；`dev/mutate-guards.mjs` 新增 G14-a/b/c 变异用例，负向验证 **3/3 能被真实违规打红**（基线三守卫全绿）。
 - **覆盖率补齐**（v4.8.1 新代码路径）：`delayCalib` 非法 JSON / 非对象 JSON 兜底 2 条（此前 `parseMemberDelays` catch 分支 0 覆盖）；可听前 BUFFERING 映射 6 条 —— sendspin protocolPlayer 组 player / in-proc solo / fork proxy 三处 + `getGroupStatus` sendspin leader 与桥占用 airplay leader 双分支，含「旧子进程缺字段退化 PLAYING」兼容断言。
 
@@ -3675,7 +3675,7 @@ P0(4.11.18)已把 provider 冷调从 `/v1/local-recommend` 请求路径挪走(�
 
 - 用户定标(2026-10-27 真机 HiVi H5MKII):AirPlay 链路固有偏差(DAC/缓冲/链路)实测 ≈300ms —— 与 Sendspin 对齐的补偿值。固化为**内置默认对齐点** `DEFAULT_AIRPLAY_ALIGN_MS = 300`,**AP1 与 AP2 两格通用**。
 - 生效面:① 新组创建时两格播种 300(`createGroup` 经 `setGroupDelays` 落库,不经 persist —— G11);② 一次性迁移把「从未调过补偿」(三格全 0)的既有组播种到 300,用户调过的组一律不动(settings 键 `group.airplayAlignSeeded` 防重复);③ UI 弹窗补「AirPlay 侧补偿随下一次会话建立生效:保存后建议重启容器(或重新起播该组)」提示。
-- 权威文档同步:`docs/group-权威方案文档.md` §0.4 重写为三格权威口径(分格理由/投递时戳唯一落点/双加教训/重建触发与自愈/默认对齐点),数据模型表补 `airplay2_delay_ms`。
+- 权威文档同步:`group-权威方案文档.md`（旧文档已清理） §0.4 重写为三格权威口径(分格理由/投递时戳唯一落点/双加教训/重建触发与自愈/默认对齐点),数据模型表补 `airplay2_delay_ms`。
 - 守卫:G10 新增 `DEFAULT_AIRPLAY_ALIGN_MS=300` 单一声明 pin + createGroup 播种断言(43 条);G13 第 5 条「anchorShiftUs 必须恒 0」防双加回归(v4.7.1 引入)。
 - 验证:tests/sendspin|group|routes|airplay|player|source 247 文件 3626+ 用例全绿;tsc=0;群组守卫 43 条、桥守卫 17 条、变异反证 4/4 可打红。
 
@@ -3798,7 +3798,7 @@ P0(4.11.18)已把 provider 冷调从 `/v1/local-recommend` 请求路径挪走(�
 
 **验证**:真机 esp32-player2(2026.10.0 固件)FLAC 播放正常;配对 paired=True;
 音量下发首帧 state 即服务端补发值(修复前恒开机默认 20);tsc 干净;
-framing+pairServer 测试 5/5 绿。`docs/sendspin-权威方案文档.md` 已增补 rc1 对照表
+framing+pairServer 测试 5/5 绿。`sendspin-权威方案文档.md`（旧文档已清理） 已增补 rc1 对照表
 并反转坑 A1 结论(见 5bae341)。
 
 ## [4.6.72] - 2026-10-24
@@ -5554,7 +5554,7 @@ v4.6.39 的「新流宣告前补发 `stream/clear`」是**保守兜底**（见�
 - **退役「流式解码开关」**:旧配置项 `stream_source`(及其 `SENDSPIN_STREAM_SOURCE` 环境变量)连同死代码与全部分支一并删除——流式解码现为**恒开**,与「解码窗口上限」方案重叠,旧开关的「关闭即整曲解码进内存」语义已无必要。
 - **清理整曲解码旧路径**:删除 `streamEngine` 的整包解码分支与 `decodeToF32` 引用;整包 `GroupAudio.pcm` 仅保留给 announce(TTS 播报)与测试注入源(`GroupPump` 整包 `pushLoop` 机制不变)。
 - **可观测**:起播时新增 `[window] 上限=Xs 整曲保留=bool 歌长=Xs` 日志,便于确认配置已生效。
-- **文档/注释订正**:清除 `docs/sendspin-权威方案文档.md` §5.1、`docs/DEVELOPER.md`、插件配置项 help 文案中残留的「`SENDSPIN_STREAM_SOURCE` / 流式解码开关」过期表述。
+- **文档/注释订正**:清除 `sendspin-权威方案文档.md`（旧文档已清理） §5.1、`docs/DEVELOPER.md`、插件配置项 help 文案中残留的「`SENDSPIN_STREAM_SOURCE` / 流式解码开关」过期表述。
 - **测试**:新增 `tests/sendspin/streamWindow.test.ts`(5 例:整曲保留不淘汰、超窗滑动与背压、超窗 seek 重定位等);`pumpFallback.test.ts` 改为起真 HTTP 源(不再依赖 `SENDSPIN_STREAM_SOURCE=0`);sendspin 全量 100 文件 / 1013 例全绿,`tsc --noEmit` 0。
 - **缺省值与文案**:解码窗口上限缺省 **30 秒**(最省内存档,≈11MB/组);「解码窗口上限/设备缓冲深度/默认音频编码」下拉文案去掉「推荐/最抗卡顿」类修饰,统一以「默认」标注缺省档。
 
@@ -7481,7 +7481,7 @@ updatedAt 写入时用例不红 —— `replacePlaylistSongs` 末尾的 `refresh
     就是该客户端专属组，换组时它正是被 `ungroup` 的旧组。
 - **验证**：`tsc --noEmit` 通过；新增 2 例回归（独立播放转组不双成员、他组再入新组从旧组
   摘除且旧组其余成员不受影响）→ `playerGroup` 5/5 + `childMain` 13/13 全绿。
-- **文档**：`docs/sendspin-权威方案文档.md` §8.2 row 13 `⚠️待修 → ✅已实现`；§11.3 挂账项清零。
+- **文档**：`sendspin-权威方案文档.md`（旧文档已清理） §8.2 row 13 `⚠️待修 → ✅已实现`；§11.3 挂账项清零。
 
 ### 附：发版前 CI 一处 flaky（非本版本问题）
 
