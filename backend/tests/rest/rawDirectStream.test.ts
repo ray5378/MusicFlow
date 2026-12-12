@@ -2,12 +2,14 @@
 // the backend opens its SQLite DB at module-load time.
 import "../plugins/_env.js";
 
-import { describe, it, expect, beforeAll, afterAll } from "vitest";
+import { describe, it, expect, beforeAll, afterAll, vi } from "vitest";
 import { Hono } from "hono";
 import md5 from "md5";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { spawnSync } from "node:child_process";
 import { db, initDatabase, encryptPassword } from "../../src/db/index.js";
 import { users, artists, albums, songs, mediaSources } from "../../src/db/schema.js";
@@ -21,6 +23,18 @@ import { resolveFfmpeg, acquireTranscodeSlot, slotLimit } from "../../src/servic
 //   · 必须带 Content-Length 与 Accept-Ranges,并支持 Range/206(MA 的 ffmpeg seek 依赖它);
 //   · **不能**占转码槽(raw 的定义就是不转码,占槽等于白烧一格并发额度);
 //   · timeOffset 对 raw 无意义,必须仍出全量字节而不是被切成半首。
+// 预取缓存的**命中开关**：A 方案下 MA 用 provider URI 回来要字节，走的正是
+// `format=raw`，而 resolveTranscodeInput 的 ① 就是 `prefetchHit(songId)`。
+// 这一条用例把「预取内存优先于磁盘」钉死（离线可跑，不依赖真机）。
+const pfState = vi.hoisted(() => ({ url: "" as string }));
+vi.mock("../../src/services/source/prefetchCache.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../../src/services/source/prefetchCache.js")>();
+  return {
+    ...actual,
+    prefetchHit: (id: string) => pfState.url || actual.prefetchHit(id),
+  };
+});
+
 const app = new Hono();
 app.use("/rest/*", authMiddleware);
 app.route("/rest", restRoutes);
@@ -140,5 +154,36 @@ describe("OpenSubsonic /rest/stream format=raw 原样直出", () => {
     expect(res.status).toBe(200);
     expect(buf.length).toBe(wavSize);
     expect(buf.equals(wavBytes)).toBe(true);
+  }, 30000);
+
+  // A 方案的关键一环（用户 2026-12-12 定为必须项）：MA 走 provider URI 取字节时
+  // 打到的是 `format=raw`，raw 的第一步是 prefetchHit —— 预取缓存必须**优先于磁盘**。
+  // 用一个本地 HTTP 服务冒充 `/rest/membuf/<token>`，返回一段与磁盘完全不同的字节：
+  // 拿到 MEM 就证明确实走了内存回环；拿到磁盘字节则说明预取被绕过。
+  it("format=raw 命中预取 → 字节来自 membuf 回环（内存优先于磁盘）", async () => {
+    const MEM = Buffer.from("MF-MEMBUF-PREFETCH-".repeat(512), "utf8");
+    const srv = createServer((_req, res) => {
+      res.writeHead(200, {
+        "content-type": "audio/wav",
+        "content-length": String(MEM.length),
+      });
+      res.end(MEM);
+    });
+    await new Promise<void>((resolve) => srv.listen(0, "127.0.0.1", () => resolve()));
+    const port = (srv.address() as AddressInfo).port;
+    pfState.url = `http://127.0.0.1:${port}/rest/membuf/fake-token`;
+    try {
+      const { res, buf } = await rawStream();
+      expect(res.status).toBe(200);
+      expect(res.headers.get("x-musicflow-raw")).toBe("1");
+      // 转码标记必须缺席：预取命中是纯字节搬运，不过 ffmpeg
+      expect(res.headers.get("x-musicflow-transcoded")).toBeNull();
+      // 最硬的一条：字节来自预取，不是磁盘上那份 wav
+      expect(buf.equals(MEM)).toBe(true);
+      expect(buf.equals(wavBytes)).toBe(false);
+    } finally {
+      pfState.url = "";
+      await new Promise<void>((resolve) => srv.close(() => resolve()));
+    }
   }, 30000);
 });
