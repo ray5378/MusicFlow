@@ -2,6 +2,22 @@
 
 本文件记录各版本的主要变更。版本号遵循语义化版本，仅在打 `vX.Y.Z` tag 时由 CI 构建并发布（产物：Docker 镜像）。
 
+## [5.1.10] - 2026-12-12
+
+### Feature 与 MA 的对接改走标准 OpenSubsonic：REST 兼容层 + provider URI
+
+- **背景**：MF 与 MA 的信息传递长期靠「MF 伪造 MA 的 MediaItem + 自铸 `/rest/membuf/<token>`」——曲名/歌手/封面只是载荷字段，MA 一旦重新解析 URL 就退化成 `[unknown]` 与 mem id 的 base64。改为「用标准协议传信息」：MA 用它自己的 `opensubsonic` provider 向 MF 要 `getSong` / `getAlbum` / `getCoverArt` / `stream`，显示口径与字节来源都回到 MA 官方路径。
+- **REST 兼容层**（`backend/src/middleware/subsonicCompat.ts`，`5aa54cc9`）：MA 的 `opensubsonic` provider 用 libopensonic，默认 `use_views=True`（每条请求带 `.view`）、信息类端点走 **POST 表单**，而 `/rest/*` 历史上只注册了 GET ⇒ `POST /rest/getSong(.view)` 404（`ping` 反而 200，因为走 `.all` 型注册），MA 从此拿不到 Track 详情。新增最外层中间件：GET/HEAD 剥 `.view` 后重放；POST/PUT 且 body 为 urlencoded/multipart（或空体）时把字段并入 query、以 GET 内部重放；`/rest/api/*` 与 JSON body 原样放行。**handler 一行未改**（它们本就按合并后的参数取值），鉴权仍只做一次。
+- **`format=raw` 原样直出**（`serveRawSong`）：MA 取字节用 `stream?format=raw`。原实现把 raw 当白名单外的 FLAC 管道处理 ⇒ 每首白起一次 ffmpeg、白占一格转码槽。改为直接出源文件/内存回环字节，带 `Accept-Ranges` / `Content-Length` / `X-MusicFlow-Raw: 1`，支持 Range/206（MA 的 seek 依赖它），`timeOffset` 对 raw 不再把整曲切成半首。
+- **A 方案：MF 推给 MA 的条目改走 provider URI**（`25f3033f`）：新增 `backend/src/services/ma/subsonicProvider.ts`，按 MA 的 `providers` 命令认出指向 MF 的 `opensubsonic` 实例（`domain=opensubsonic` + `available` + 实例 id 形如 `opensubsonic--musicflow*` 或名字就是 `MusicFlow`；`is_streaming_provider` 与不可用实例一律排除，避免误认别人的 Navidrome），负责拼/反解 `<instance>://track/<MF songId>`。`playMedia` 与两处预灌优先推 URI；provider 侧解析失败（`error_code 2`，典型是已判死/下架曲目）**就地回退** `builtin + membuf` 重推一次，单曲坏了不拖垮整次切歌。新增配置项 `opensubsonicProvider`（空 = 自动匹配；填了但实例不存在同样退回旧路径）。MA 队列回读改按 provider URI 反解 songId（比反解签名 token 更可靠），旧 token 路径保留。
+- **A 路径不丢内存预取**（用户定调为必须项）：MA 回来取字节打的仍是 `GET /rest/stream?format=raw`，而 `resolveTranscodeInput` 的第①步就是 `prefetchHit(songId)` ⇒ 预取缓存是这条路径的首选数据源，不是可选优化。三处登记：`playMedia` 的 provider 分支登记「当前曲 + 预灌项」、`preload()` 的 provider 分支登记整批、本曲无 songId 时补登记；预算语义不变（`MF_MA_PRELOAD_WARM_MS` 未设/0 = 只登记不等落地，`>0` 等落地，`-1` kill switch）。
+- **测试**：新增 `tests/rest/subsonicCompat.test.ts`（5 条：GET/`.view`、表单 POST、凭据只在 body、multipart、`/rest/api` 不误改写）、`tests/rest/rawDirectStream.test.ts`（8 条：字节逐字节等同源文件、Range/206/416、不占转码槽、`timeOffset` 无效、**命中预取时字节来自 membuf 回环而不是磁盘**）、`tests/ma/subsonicProvider.test.ts`（10 条）、`tests/ma/player.test.ts` +3 条（provider 推送 / 失败回退 / 预灌只推 URI）、`tests/ma/maPreloadWarm.test.ts` +3 条（起播登记 + 滚动补灌登记 + kill switch）。门禁：双 tsc、34 个守卫、全量 482 文件 / 6303 用例全绿。
+- **240 真机实测**：MA 队列项 `media_item.provider=opensubsonic--musicflow`、曲名为「歌手 - 曲名」真值、`/imageproxy/<proxy_id>` 回 200 `image/jpeg`；播放期 `tcpdump 'tcp port 46400'` 只见 `GET /rest/stream` + `GET /rest/getSong`（无 `/rest/membuf/`），MF `ffmpeg` 进程恒 0；`library_sync_*` 全关时 MA `library.db` 的 `tracks/albums/artists` 仍为 0（关库成立）。A 路径日志：`[preload-warm] 登记 3 首` → `[PREFETCH] 落点 pos=0 … 排程=queued`，cast `mediaUri=opensubsonic--musicflow://track/…` 696ms 起播、`PLAYING` 进度递增。
+
+### Fix MA 侧 `error_code 999`
+
+- `getArtistInfo` / `getArtistInfo2` 的 `similarArtist` 原为 `{ artist: [] }`（对象），MA 按数组解析直接报 999；改为 `similarArtist: []`。
+
 ## [5.1.9] - 2026-12-12
 
 ### Fix 曲末静音根因链：死曲进 MA 队列 → MA playback 任务崩溃
