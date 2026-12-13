@@ -178,20 +178,15 @@ mustLive(DIALOG, "player-prefs/rate", 1, "输出配置弹窗必须走 /rest/api/
 mustLive(DIALOG, "bits", 1, "弹窗必须有位深控件(与采样率同一个弹窗,用户 2026-10-08 拍板)");
 mustLive(PLAYER_PAGE_DIALOGS, "OutputConfigDialog", 1, "通用弹窗注册表必须把 audio-output 指向 OutputConfigDialog(用户报的正是「播放器页看不到入口」)");
 mustLive(PLAYER_PAGE_SHELL, "AudioOutputDialog", 2, "播放器页壳必须 import 并使用 AudioOutputDialog");
-// 入口由插件声明下发(component: "audio-output"),壳负责开弹窗;三处入口都要在。
-mustLive(PLAYER_PAGE_SHELL, '"audio-output"', 1, "播放器页壳必须支持 audio-output 组件弹窗(否则插件声明的入口无人响应)");
-mustLive(PLUGIN_DLNA, 'component: "audio-output"', 1, "DLNA 插件行必须声明输出配置入口");
-// [MA 迁移豁免] Sendspin 设备的连接/推流/控制与输出配置全部由 MA 的 sendspin provider
-// 接管,本进程 playerPageRows 从 MA 台账投影且不再下发原生 action;MA 侧按设备能力
-// 决定码率/采样率(见 docs/MA渲染器复用-最终迁移方案.md §6)。故 sendspin 插件行
-// 不再声明 audio-output 入口 —— 弹窗注册表/播放器页壳的守卫仍在上面,防止真丢入口。
-// DLNA / 群组仍由本进程出流,继续钉住。
-if (!/listMaDevices\(\s*["']sendspin["']\s*\)/.test(read(PLUGIN_SENDSPIN))) {
-  mustLive(PLUGIN_SENDSPIN, 'component: "audio-output"', 1, "Sendspin 插件行必须声明输出配置入口");
-}
-mustLive(PLUGIN_GROUP, 'component: "audio-output"', 1, "群组插件行必须声明输出配置入口");
-must(ZH, '"outputConfig"', 1, "中文文案 groups.outputConfig 必须存在");
-must(EN, '"outputConfig"', 1, "英文文案 groups.outputConfig 必须存在");
+// [2026-12-13 音频输出入口全站下线] 采样率/位深配置改由 MA 统一处理,MF 播放器页
+// 不再下发 audio-output 入口。壳/弹窗注册表本身保留(兼容历史/其它调用),但三个插件
+// (DLNA / Sendspin / 群组)一律不得再声明该组件入口 —— 反向钉住,防止旧入口回退。
+// 出流链(osf/位深/表迁移)契约与上面无关,继续保留。
+mustNotLive(PLUGIN_DLNA, 'component: "audio-output"', "DLNA 插件行不得再声明输出配置入口(音频输出归 MA)");
+mustNotLive(PLUGIN_SENDSPIN, 'component: "audio-output"', "Sendspin 插件行不得再声明输出配置入口(音频输出归 MA)");
+mustNotLive(PLUGIN_GROUP, 'component: "audio-output"', "群组插件行不得再声明输出配置入口(音频输出归 MA)");
+must(ZH, '"outputConfig"', 1, "中文文案 groups.outputConfig 必须存在(兼容保留)");
+must(EN, '"outputConfig"', 1, "英文文案 groups.outputConfig 必须存在(兼容保留)");
 
 // ---------------- 自检:守卫必须真的扫到了东西 ----------------
 // 目录改名 / 文件搬家会让上面全部读空字符串并「通过」——这是守卫自身失效的典型形态。
