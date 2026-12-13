@@ -7,6 +7,9 @@ import { clientPageManifest, clientPagePlugin } from "../../src/services/plugin/
 import { groupPageManifest, groupPagePlugin } from "../../src/services/plugin/playerPage/group.js";
 import { sendspinRendererPlugin } from "../../src/services/plugin/renderers/sendspin.js";
 import { airplayRendererPlugin } from "../../src/services/plugin/renderers/airplay.js";
+import { airplayRendererManifest } from "../../src/services/plugin/renderers/airplay.js";
+import { dlnaRendererManifest } from "../../src/services/plugin/renderers/dlna.js";
+import { sendspinRendererManifest } from "../../src/services/plugin/renderers/sendspin.js";
 import { validatePlayerPageModules, validatePlayerPageRows } from "../../src/services/playerPage/schema.js";
 
 const { groupMock, airplayMock } = vi.hoisted(() => ({
@@ -47,6 +50,25 @@ describe("内置 playerPage 插件(客户端 / 群组)", () => {
       expect(m.playerPageOnly).toBe(true);
       expect(m.capabilities).toEqual(["playerPage"]);
       expect(m.capabilities).not.toContain("renderer");
+    }
+  });
+
+  // 2026-12-13:播放器页面由 client/group/airplay/dlna/sendspin 插件提供,
+  // 描述曾是 native 时代口径(成员延迟补偿 / 本进程 RAOP / 每设备操作 / DLNA-only)。
+  // MA-Only 后这些能力都已移交给 MA,描述不得再声称本进程具备。
+  it("插件描述与 MA-Only 现状一致(不得回退到延迟补偿 / 本进程协议实现)", () => {
+    const zh = [clientPageManifest, groupPageManifest, airplayRendererManifest,
+                dlnaRendererManifest, sendspinRendererManifest].map((m) => m.description);
+    const en = [airplayRendererManifest, dlnaRendererManifest, sendspinRendererManifest]
+                .map((m) => (m.i18n as any)?.en?.description).filter(Boolean);
+    for (const desc of [...zh, ...en]) {
+      expect(desc).not.toContain("延迟补偿");
+      expect(desc).not.toContain("Delay");
+    }
+    // 群组同步归 MA;三个渲染器的发现/推流/控制也归 MA。
+    expect(groupPageManifest.description).toContain("Music Assistant");
+    for (const m of [airplayRendererManifest, dlnaRendererManifest, sendspinRendererManifest]) {
+      expect(m.description).toContain("Music Assistant");
     }
   });
 

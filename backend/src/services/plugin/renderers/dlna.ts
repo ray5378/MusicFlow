@@ -39,7 +39,7 @@ export const dlnaRendererManifest: PluginManifest = {
   name: "DLNA 渲染器",
   version: "1.0.0",
   type: "renderer",
-  description: "通过 DLNA/UPnP 将音乐投屏到局域网内的音箱、电视等播放设备",
+  description: "把 Music Assistant 接入的 DLNA/UPnP 设备投影到播放器页；SSDP 发现、SOAP 控制与推流均由 MA 负责，本插件只做设备清单与出流地址适配。",
   capabilities: ["renderer"],
   // 阶段 5.1/5.2:自述归属协议 + 播放器能力位(开放集合)。核心据此筛选/查能力,不认插件名。
   protocols: ["dlna"],
@@ -65,7 +65,7 @@ export const dlnaRendererManifest: PluginManifest = {
     en: {
       name: "DLNA Renderer",
       description:
-        "Cast music via DLNA/UPnP to speakers, TVs and other playback devices on the LAN",
+        "Projects DLNA/UPnP devices connected to Music Assistant into the MusicFlow player page; SSDP discovery, SOAP control and streaming are all handled by MA. This plugin only adapts the device list and stream URLs.",
       documentation: `### What this plugin does now
 MusicFlow runs on Music Assistant (MA). DLNA discovery (SSDP), SOAP transport control and streaming are executed by **MA's dlna provider**; this process no longer acts as a DLNA media server and no longer sends SOAP commands (the old \`services/dlna/*\` tree was removed in v5.1.0).
 

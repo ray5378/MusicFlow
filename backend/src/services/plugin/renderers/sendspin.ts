@@ -37,7 +37,7 @@ export const sendspinRendererManifest: PluginManifest = {
   version: "1.0.0",
   type: "renderer",
   description:
-    "把 Music Assistant 接入的 Sendspin 设备（Xbox / Android 音箱 / ESP32 等）接入 MusicFlow 播放器页：设备清单与每台设备的操作（连接、推流与多房同步由 MA 负责）",
+    "把 Music Assistant 接入的 Sendspin 设备（Xbox / Android 音箱 / ESP32 等）投影到播放器页，展示设备清单；连接、推流与多房同步由 MA 负责。",
   capabilities: ["renderer"],
   // 阶段 5.1/5.2:自述归属协议 + 播放器能力位(开放集合)。核心据此筛选/查能力,不认插件名。
   protocols: ["sendspin"],
@@ -53,7 +53,7 @@ export const sendspinRendererManifest: PluginManifest = {
     en: {
       name: "Sendspin Player",
       description:
-        "Brings the Sendspin devices connected to Music Assistant (Xbox / Android speakers / ESP32 ...) into the MusicFlow player page: device list and per-device actions (connection, streaming and multi-room sync are handled by MA)",
+        "Projects Sendspin devices connected to Music Assistant (Xbox / Android speakers / ESP32 ...) into the MusicFlow player page as a device list; connection, streaming and multi-room sync are handled by MA.",
       documentation: `### What this plugin does now
 MusicFlow runs on Music Assistant (MA). Sendspin clients (Xbox / Android speakers / ESP32 ...) are connected and streamed to by **MA's sendspin provider**; this process no longer starts a Sendspin WebSocket server (38927), no longer does mDNS broadcast, and no longer performs the Noise handshake or per-client encoding. This plugin is the adapter between MA's device ledger and the MusicFlow player page:
 

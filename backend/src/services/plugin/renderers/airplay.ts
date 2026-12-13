@@ -28,7 +28,7 @@ export const airplayRendererManifest: PluginManifest = {
   name: "AirPlay 渲染器",
   version: "1.1.0",
   type: "renderer",
-  description: "通过 AirPlay (RAOP / AirPlay 2) 协议将音乐投放到局域网内的 AirPlay 音箱、电视等设备",
+  description: "把 Music Assistant 接入的 AirPlay 设备投影到播放器页；发现、配对、加密、推流与多房同步均由 MA 负责，本插件只做设备清单与出流地址适配。",
   capabilities: ["renderer"],
   // 阶段 5.1/5.2:自述归属协议 + 播放器能力位(开放集合)。核心据此筛选/查能力,不认插件名。
   protocols: ["airplay"],
@@ -42,7 +42,7 @@ export const airplayRendererManifest: PluginManifest = {
     en: {
       name: "AirPlay Renderer",
       description:
-        "Cast music via AirPlay (RAOP / AirPlay 2) to AirPlay speakers, TVs and other devices on the LAN",
+        "Projects AirPlay devices connected to Music Assistant into the MusicFlow player page; discovery, pairing, encryption, streaming and multi-room sync are all handled by MA. This plugin only adapts the device list and stream URLs.",
       documentation: `### What this plugin does now
 MusicFlow runs on Music Assistant (MA). AirPlay discovery, pairing, encryption, streaming and multi-room sync are executed by **MA's airplay provider**; this process no longer speaks RTSP/RAOP, does no RSA key exchange or ALAC encoding, and holds no HAP pairing credentials (the old \`services/airplay/*\` tree was removed in v5.1.0).
 

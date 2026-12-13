@@ -20,7 +20,7 @@ export const groupPageManifest: PluginManifest = {
   name: "群组",
   version: "1.0.0",
   type: "playerPage",
-  description: "播放器页「群组」模块:创建/编辑播放器群组、成员延迟补偿与音频输出。",
+  description: "播放器页「群组」模块：创建/编辑 AirPlay / Sendspin 播放器群组、配置整组音频输出；组内同步由 Music Assistant 负责。",
   capabilities: ["playerPage"],
   configSchema: [],
   defaultEnabled: true,
