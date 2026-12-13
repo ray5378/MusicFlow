@@ -996,7 +996,7 @@
     "retry": "Retry",
     "noAirplayDevices": "No AirPlay devices found. Make sure a device has AirPlay enabled and is on the same LAN; use Scan in the top right to ask Music Assistant to rediscover now.",
     "groupsTitle": "Player Groups",
-    "groupsNote": "Put multiple AirPlay / Sendspin players in one group to play together; Music Assistant handles multi-room sync. You can edit members, configure audio output for the whole group, and switch to it in one click.",
+    "groupsNote": "Put multiple AirPlay / Sendspin players in one group to play together; Music Assistant handles multi-room sync and audio output. You can edit members and switch to it in one click.",
     "outputConfig": "Audio output",
     "outputSave": "Save",
     "deviceCount": "{count} device(s)",

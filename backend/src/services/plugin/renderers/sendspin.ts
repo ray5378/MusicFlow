@@ -9,8 +9,10 @@
 //   1. 设备台账投影：把 MA 台账里的 Sendspin 设备输出为 `discover()` 结果与
 //      播放器页的行（名称/在线/禁用）；
 //   2. 播放器页模块：`playerPageModules()` 声明模块，`playerPageRows()` 每台设备一行
-//      （名称 / 在线），**不下发设备动作**（配对、批准、ESPHome 桥接、手工拨号都随
-//      native sendspin server 在 v5.1.0 退役）；「重新扫描」只让 MA 重拉一次台账；
+//      （名称 / 在线），仅下发「重命名 / 显示-隐藏」（走每用户偏好，协议无关）；配对、
+//      批准、ESPHome 桥接、手工拨号随 native sendspin server 在 v5.1.0 退役，禁用/删除
+//      归 MA（后端对 sendspin 返回 400），音频输出全站下线由 MA 处理；「重新扫描」只让
+//      MA 重拉一次台账；
 //   3. 出流地址铸造：`createPlayer()` 返回 MA 协议播放器，`mint` 只铸一枚**无状态
 //      签名地址** `/rest/membuf/<token>`（同一首歌恒定，跨进程/跨重启有效；
 //      **音频字节仍由本进程提供**，在请求时现取，MA 拉流并推给设备）。
@@ -58,7 +60,7 @@ export const sendspinRendererManifest: PluginManifest = {
 MusicFlow runs on Music Assistant (MA). Sendspin clients (Xbox / Android speakers / ESP32 ...) are connected and streamed to by **MA's sendspin provider**; this process no longer starts a Sendspin WebSocket server (38927), no longer does mDNS broadcast, and no longer performs the Noise handshake or per-client encoding. This plugin is the adapter between MA's device ledger and the MusicFlow player page:
 
 1. **Device list** — projects MA's Sendspin devices into \`discover()\` and the player page rows (name / online / disabled);
-2. **Player page module** — declares the Sendspin module and projects one row per device (name / online). The page carries **no per-device actions** any more: pairing, approval, ESPHome bridging and manual dialling all went away with the native sendspin server (v5.1.0) and are now MA's job. "Rescan" only asks MA to re-pull its device ledger;
+2. **Player page module** — declares the Sendspin module and projects one row per device (name / online). Each row offers only **rename** and **show/hide** (both per-user prefs, protocol-neutral): pairing, approval, ESPHome bridging and manual dialling went away with the native sendspin server (v5.1.0); disable/delete belong to MA (MF backend returns 400 for sendspin), and audio output is retired site-wide in favour of MA. "Rescan" only asks MA to re-pull its device ledger;
 3. **Stream URL** — \`createPlayer()\` returns an MA protocol player whose \`mint\` only signs a **stateless URL** \`/rest/membuf/<token>\` (stable for a given track, valid across processes and restarts, so MA can always re-pull it). The **audio bytes are still served by this process**, fetched on demand (prefetch hit → memory, miss → pull from the source); MA pulls the stream and delivers it to the device.
 
 ### Notes
@@ -71,7 +73,7 @@ MusicFlow runs on Music Assistant (MA). Sendspin clients (Xbox / Android speaker
 
 ### 处理逻辑
 1. **设备清单**：把 MA 台账里的 Sendspin 设备投影成播放器页的行（名称 / 在线 / 禁用）；
-2. **播放器页模块**：本插件声明 Sendspin 模块，每台设备一行（名称 / 在线）；**不再下发任何设备动作** —— 配对、批准、ESPHome 桥接与手工拨号都随 native sendspin server 在 v5.1.0 退役，改由 MA 负责；「重新扫描」只让 MA 重拉一次台账；
+2. **播放器页模块**：本插件声明 Sendspin 模块，每台设备一行（名称 / 在线）；仅提供「重命名」与「显示/隐藏」（均走每用户偏好，协议无关）—— 配对、批准、ESPHome 桥接、手工拨号随 native sendspin server 在 v5.1.0 退役，禁用/删除归 MA（MF 后端对 sendspin 返回 400），音频输出全站下线由 MA 统一处理；「重新扫描」只让 MA 重拉一次台账；
 3. **出流地址**：\`createPlayer()\` 返回 MA 协议播放器，\`mint\` 只铸一枚**无状态签名地址** \`/rest/membuf/<token>\`（同一首歌恒定，跨进程/跨重启有效，MA 随时可重新拉流）。**音频字节仍由本进程提供**，在请求时现取（预取命中 → 内存；miss → 回源）；MA 拉流后推给设备。
 
 ### 说明
@@ -163,16 +165,33 @@ export const sendspinRendererPlugin: RendererPlugin = {
     // 未配置 MA：不输出任何行（播放器页保持为空）。
     if (!isMaBackend()) return [];
     // 设备行读 MA 台账（本进程不再运行 sendspin server，front 恒为空）。
-    return listMaDevices("sendspin").map((d) => ({
-      key: `sendspin:${d.deviceId}`,
-      title: d.name || d.deviceId,
-      icon: "Speaker",
-      available: d.available,
-      tags: d.available
-        ? [{ textKey: "groups.online", type: "success" as const }]
-        : [{ textKey: "groups.offline", type: "warning" as const }],
-      actions: [],
-    }));
+    // 与 AirPlay/DLNA 行对齐：下发 peerId（壳据此渲染「显示/隐藏」开关）与「重命名」。
+    // 改名走 playerStore（每用户偏好，协议无关）。禁用/删除属设备台账，sendspin 归 MA 管，
+    // 后端对 sendspin 返回 400，故不下发；音频输出全站下线，由 MA 统一处理。
+    return listMaDevices("sendspin").map((d) => {
+      const peerId = `sendspin:${d.deviceId}`;
+      const actions: PlayerPageRow["actions"] = [];
+      if (ctx.perms.use) {
+        actions.push({
+          key: "rename",
+          labelKey: "groups.rename",
+          icon: "Pencil",
+          clientAction: "rename-peer",
+          componentProps: { peerId },
+        });
+      }
+      return {
+        key: peerId,
+        peerId,
+        title: d.name || d.deviceId,
+        icon: "Speaker",
+        available: d.available,
+        tags: d.available
+          ? [{ textKey: "groups.online", type: "success" as const }]
+          : [{ textKey: "groups.offline", type: "warning" as const }],
+        actions,
+      };
+    });
   },
   async playerPageScan() {
     if (!isMaBackend()) return 0;

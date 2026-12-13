@@ -20,7 +20,7 @@ export const groupPageManifest: PluginManifest = {
   name: "群组",
   version: "1.0.0",
   type: "playerPage",
-  description: "播放器页「群组」模块：创建/编辑 AirPlay / Sendspin 播放器群组、配置整组音频输出；组内同步由 Music Assistant 负责。",
+  description: "播放器页「群组」模块：创建/编辑 AirPlay / Sendspin 播放器群组、一键切换；组内同步与音频输出由 Music Assistant 负责。",
   capabilities: ["playerPage"],
   configSchema: [],
   defaultEnabled: true,
@@ -138,15 +138,6 @@ export const groupPagePlugin: PlayerPagePlugin = {
       const online = g.members.filter((m: any) => m.available).length;
       const actions: PlayerPageRow["actions"] = [];
       if (ctx.perms.use) {
-        if (g.memberIds.length > 0) {
-          actions.push({
-            key: "output",
-            labelKey: "groups.outputConfig",
-            icon: "SlidersHorizontal",
-            component: "audio-output",
-            componentProps: { peerIds: g.memberIds, title: g.name },
-          });
-        }
         actions.push({
           key: "switch",
           labelKey: "groups.switchTo",

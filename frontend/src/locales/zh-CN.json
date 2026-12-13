@@ -996,7 +996,7 @@
     "retry": "重试",
     "noAirplayDevices": "未发现 AirPlay 设备。请确认设备已开启 AirPlay 并处于同一局域网；点右上角「扫描」可让 Music Assistant 立即重新发现一次。",
     "groupsTitle": "播放器群组",
-    "groupsNote": "把多台 AirPlay / Sendspin 播放器放进同一群组一起播放，由 Music Assistant 负责多房同步；可编辑成员、配置整组音频输出、一键切换到该群组。",
+    "groupsNote": "把多台 AirPlay / Sendspin 播放器放进同一群组一起播放，由 Music Assistant 负责多房同步与音频输出；可编辑成员、一键切换到该群组。",
     "outputConfig": "音频输出",
     "outputSave": "保存",
     "deviceCount": "{count} 台设备",

@@ -12,12 +12,18 @@ import { dlnaRendererManifest } from "../../src/services/plugin/renderers/dlna.j
 import { sendspinRendererManifest } from "../../src/services/plugin/renderers/sendspin.js";
 import { validatePlayerPageModules, validatePlayerPageRows } from "../../src/services/playerPage/schema.js";
 
-const { groupMock, airplayMock } = vi.hoisted(() => ({
+const { groupMock, airplayMock, sendspinMock } = vi.hoisted(() => ({
   groupMock: {
     listWithMembers: vi.fn((): any[] => []),
     listWithMembersForOwner: vi.fn((): any[] => []),
   },
   airplayMock: { listAirPlayDevices: vi.fn((): any[] => []) },
+  sendspinMock: {
+    listMaDevices: vi.fn((kind: string): any[] =>
+      kind === "sendspin"
+        ? [{ kind: "sendspin", deviceId: "spb_living", name: "客厅音箱", available: true, maPlayerId: "mp1", protocolId: "spb_living" }]
+        : []),
+  },
 }));
 // [MA 迁移适配] 这些用例测的是 MA 模式下的渲染器行为;生产 240 已配置 MA,
 // 未 mock 时 isMaBackend()=false 会让 discover/createPlayer/playerPageRows 全部
@@ -34,6 +40,11 @@ vi.mock("../../src/services/group/index.js", async (io) => ({
 vi.mock("../../src/services/ma/airplayDeviceView.js", () => ({
   listAirPlayDevices: airplayMock.listAirPlayDevices,
   hasAirPlayDevice: (id: string) => airplayMock.listAirPlayDevices().some((d: any) => d.id === id),
+}));
+// Sendspin 行测试：listMaDevices 走台账 mock；保留 ma/player.js 其它导出。
+vi.mock("../../src/services/ma/player.js", async (io) => ({
+  ...(await io<any>()),
+  listMaDevices: sendspinMock.listMaDevices,
 }));
 
 const ctx: PlayerPageContext = {
@@ -94,7 +105,7 @@ describe("内置 playerPage 插件(客户端 / 群组)", () => {
 });
 
 describe("AirPlay 播放器页：native 偏好退役后的收窄动作（A4）", () => {
-  it("只留输出配置 / 改名 / 禁用 / 删除，台账动作走统一端点", () => {
+  it("只留改名 / 禁用 / 删除（音频输出已下线），台账动作走统一端点", () => {
     airplayMock.listAirPlayDevices.mockReturnValue([
       { id: "on", displayName: "书房", host: "10.0.0.8", port: 7000, available: true, alias: "主卧" },
       { id: "off", displayName: "客厅", host: "10.0.0.9", port: 5000, available: false },
@@ -109,8 +120,8 @@ describe("AirPlay 播放器页：native 偏好退役后的收窄动作（A4）",
     for (const gone of ["pair", "latency", "hires", "streaming-mode", "encryption", "raop-password"]) {
       expect(on.actions.some((a) => a.key === gone)).toBe(false);
     }
-    // 保留项
-    expect(on.actions.find((a) => a.key === "output")?.component).toBe("audio-output");
+    // 保留项：音频输出已全站下线（由 MA 统一处理），仅保留改名。
+    expect(on.actions.some((a) => a.key === "output")).toBe(false);
     expect(on.actions.find((a) => a.key === "rename")?.clientAction).toBe("rename-peer");
     // 禁用：统一台账端点（原 /v1/airplay/devices/:id/disabled 已删）
     expect(on.actions.find((a) => a.key === "disabled")?.request).toMatchObject({
@@ -153,6 +164,24 @@ describe("Sendspin 播放器页模块(旧页管理入口对齐)", () => {
   it("普通账号不下发管理动作", () => {
     const [mod] = modulesOf({ ...ctx, isAdmin: false, perms: { use: true, manage: false } });
     expect(mod.moduleActions).toEqual([]);
+  });
+
+  it("设备行带 peerId 与「重命名」，且不下发禁用/删除/音频输出", async () => {
+    expect(sendspinRendererPlugin.playerPageRows).toBeTypeOf("function");
+    const rows = validatePlayerPageRows("sendspin",
+      await sendspinRendererPlugin.playerPageRows!("sendspin", ctx));
+    expect(rows.length).toBe(1);
+    const row = rows[0];
+    expect(row.key).toBe("sendspin:spb_living");
+    // peerId 让壳自动渲染「显示/隐藏」开关
+    expect(row.peerId).toBe("sendspin:spb_living");
+    const keys = row.actions.map((a) => a.key);
+    expect(keys).toContain("rename");
+    expect(row.actions.find((a) => a.key === "rename")?.clientAction).toBe("rename-peer");
+    expect(keys).not.toContain("disabled");
+    expect(keys).not.toContain("delete");
+    expect(keys).not.toContain("output");
+    expect(row.actions.some((a) => a.component === "audio-output")).toBe(false);
   });
 });
 

@@ -172,21 +172,14 @@ export const airplayRendererPlugin: RendererPlugin = {
     if (!isMaBackend()) return [];
     // [A4 2026-12-10] AirPlay 的五个偏好旋钮（AP2 缓冲 / 加密口径 / RAOP 密码 / 传输模式 /
     // hires）与配对 PIN 随 native 传输退役：MA 管播，这些能力归 MA provider。本页只保留
-    // 协议无关的「输出配置 / 改名 / 禁用 / 删除」，禁用与删除走统一台账端点
-    // `/v1/peers/:peerId[/disabled]`。
+    // 协议无关的「改名 / 禁用 / 删除」，禁用与删除走统一台账端点
+    // `/v1/peers/:peerId[/disabled]`。音频输出全站下线，由 MA 统一处理。
     return listAirPlayDevices()
       .filter((d) => ctx.isAdmin || (!d.disabled && canUseRenderer(ctx.userId, false, `airplay:${d.id}`)))
       .map((d) => {
         const peerId = `airplay:${d.id}`;
         const actions: PlayerPageRow["actions"] = [];
         if (ctx.perms.use) {
-          actions.push({
-            key: "output",
-            labelKey: "groups.outputConfig",
-            icon: "SlidersHorizontal",
-            component: "audio-output",
-            componentProps: { peerIds: [peerId], title: d.displayName },
-          });
           actions.push({
             key: "rename",
             labelKey: "groups.rename",

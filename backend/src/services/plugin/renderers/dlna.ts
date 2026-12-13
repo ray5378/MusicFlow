@@ -211,13 +211,6 @@ export const dlnaRendererPlugin: RendererPlugin = {
         const peerId = `dlna:${d.id}`;
         const actions: PlayerPageRow["actions"] = [];
         if (ctx.perms.use) {
-          actions.push({
-            key: "output",
-            labelKey: "groups.outputConfig",
-            icon: "SlidersHorizontal",
-            component: "audio-output",
-            componentProps: { peerIds: [peerId], title: name },
-          });
           // 与旧页一致:改名是**每用户显示名**(playerPrefs),不写全局设备 alias。
           actions.push({
             key: "rename",
