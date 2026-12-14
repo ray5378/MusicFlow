@@ -2,6 +2,15 @@
 
 本文件记录各版本的主要变更。版本号遵循语义化版本，仅在打 `vX.Y.Z` tag 时由 CI 构建并发布（产物：Docker 镜像）。
 
+## [5.1.19] - 2026-12-15
+
+### Fix 洗版成功后 source_data 回写为实际取链来源
+
+- **洗版「来源」显示与真实出流不符**：`migrateUpgradedSong` 迁移库行时只拷 `COPY_COLUMNS` 里的元数据列，`source_data` 原样延续旧行登记。240 实测一个 500 首洗版任务：登记全是 `go-music-dl / netease`，实际成功 103 首 **全部由 `lx-source / wy` 取链**，库里却仍显示 go-music-dl；更糟的是下一轮 `buildUpgradeTargets` 仍按旧 source/provider 语义组 target。
+- 现在洗版成功（`chosen` 存在且处于洗版模式）时，在 `migrateUpgradedSong` 内把 `source_data` 的 `provider / source / remoteId` 改写为实际取链的插件与平台（`chosen.pluginId / platform / candidateId` 里的平台原生 ID；平台短码 `wy/kg/kw/mg/tx` 映射回库内长名 `netease/kugou/kuwo/migu/qq`，与 `sourcePlatforms.ts` 的 `PLATFORM_ALIAS` 互逆），并同步 `extra.streamSource`（沿用 `streamFallback` 既有约定，`songSourceInfo` 优先读它）。原值归档到 `upgrade.previous`（provider/source/remoteId/extra）留审计，`cover` 等其余顶层键保留。
+- 原地替换（`newRow.id === oldSongId` 同行分支）同样回写；`origin` 不给（全库下载 `migrateRowOnly` 与老调用方）时 `source_data` 不动，行为与之前完全一致。脏 JSON / 非对象降级为空对象改写并记 warning，绝不抛。
+- 单测：新增 `rewriteSourceDataForOrigin` 5 条（字段替换+previous 归档、含冒号 remoteId、坏 JSON 降级、缺 pluginId 返回 null、provider 未变 changed=false）与 `migrateUpgradedSong` 带/不带 `origin` 各 1 条。
+
 ## [5.1.18] - 2026-12-15
 
 ### Fix 来源优先级真正生效 + 最优档失败不再丢掉低档候选

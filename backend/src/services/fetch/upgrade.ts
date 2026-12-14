@@ -428,6 +428,125 @@ function mergeUpgradeSourceData(it: UpgradePlanItem): Record<string, unknown> {
   return merged;
 }
 
+// ==================== 洗版成功后的来源回写（source_data 反映实际取链）====================
+
+/** 候选平台短码 → 库内 source 长名（与 `sourcePlatforms.ts` 的 PLATFORM_ALIAS 互逆）。 */
+const SOURCE_LONG_NAME: Record<string, string> = {
+  wy: "netease",
+  qq: "qq",
+  kg: "kugou",
+  kw: "kuwo",
+  mg: "migu",
+  bili: "bilibili",
+  xmly: "ximalaya",
+};
+
+/** 实际取链的插件/平台（orchestrator 的 chosen 摘要）。 */
+export interface StreamOriginInfo {
+  pluginId: string;
+  platform: string;
+  /** `<pluginId>:<platform>:<平台原生 ID>` —— remoteId 从这里取。 */
+  candidateId?: string;
+}
+
+export interface SourceDataRewrite {
+  /** 改写后的 source_data JSON 串。 */
+  value: string;
+  /** provider / source / remoteId 是否真的变了。 */
+  changed: boolean;
+  warnings: string[];
+}
+
+/** 从 candidateId（`plugin:platform:songId`，songId 可能自带冒号）取平台原生 ID。 */
+function originRemoteIdOf(candidateId: string | undefined): string {
+  if (!candidateId) return "";
+  const parts = String(candidateId).split(":");
+  return parts.length >= 3 ? parts.slice(2).join(":").trim() : "";
+}
+
+/**
+ * 洗版成功后改写 `songs.source_data`：把 `provider / source / remoteId` 换成**实际出流**的
+ * 插件与平台，原值留进 `upgrade.previous` 审计；`extra.streamSource` 同步实际插件
+ * （沿用 streamFallback 既有约定，`songSourceInfo` 优先读它）。
+ *
+ * 为什么必须回写（2026-12-15 240 实测）：洗版迁移只拷元数据列，`source_data` 原样延续
+ * 旧来源 —— 500 首全部原登记 `go-music-dl/netease`，实际 103 首成功全由 `lx-source/wy`
+ * 取链，库里却显示成 go-music-dl；更糟的是下一轮 `buildUpgradeTargets` 仍拿旧平台/旧
+ * plugin 语义去取链，越洗越偏。脏 JSON / 缺字段一律降级：能写多少写多少，绝不抛。
+ */
+export function rewriteSourceDataForOrigin(
+  rawOld: string | null | undefined,
+  origin: StreamOriginInfo,
+): SourceDataRewrite | null {
+  const warnings: string[] = [];
+  const pluginId = String(origin?.pluginId ?? "").trim();
+  if (!pluginId) return null;
+  const rawPlatform = String(origin?.platform ?? "").trim().toLowerCase();
+  const platform = rawPlatform ? (SOURCE_LONG_NAME[rawPlatform] ?? rawPlatform) : "";
+  const remoteId = originRemoteIdOf(origin.candidateId);
+
+  let old: Record<string, unknown> = {};
+  let oldUsable = false;
+  const raw = typeof rawOld === "string" ? rawOld.trim() : "";
+  if (raw) {
+    try {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        old = parsed as Record<string, unknown>;
+        oldUsable = true;
+      } else {
+        warnings.push("原 source_data 非对象，已按空对象改写");
+      }
+    } catch {
+      warnings.push("原 source_data 不是合法 JSON，已按空对象改写");
+    }
+  }
+
+  const merged: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(old)) {
+    if (k === "upgrade") continue;
+    merged[k] = v;
+  }
+
+  const prevProvider = typeof old.provider === "string" ? old.provider : "";
+  const prevSource = typeof old.source === "string" ? old.source : "";
+  const prevRemoteId =
+    old.remoteId === undefined || old.remoteId === null ? "" : String(old.remoteId);
+  const prevExtra =
+    old.extra && typeof old.extra === "object" && !Array.isArray(old.extra)
+      ? (old.extra as Record<string, unknown>)
+      : null;
+
+  const nextProvider = pluginId;
+  const nextSource = platform || prevSource || prevProvider;
+  const nextRemoteId = remoteId || prevRemoteId;
+  merged.provider = nextProvider;
+  merged.source = nextSource;
+  merged.remoteId = nextRemoteId;
+  merged.extra = { ...(prevExtra ?? {}), streamSource: pluginId };
+
+  // 原值归档到 upgrade.previous（保留旧 upgrade 里除 previous 外的键）。
+  const oldUpgrade =
+    old.upgrade && typeof old.upgrade === "object" && !Array.isArray(old.upgrade)
+      ? { ...(old.upgrade as Record<string, unknown>) }
+      : {};
+  const previous: Record<string, unknown> = {};
+  if (oldUsable) {
+    if (prevProvider) previous.provider = prevProvider;
+    if (prevSource) previous.source = prevSource;
+    if (prevRemoteId) previous.remoteId = prevRemoteId;
+    if (prevExtra) previous.extra = prevExtra;
+  }
+  merged.upgrade = {
+    ...oldUpgrade,
+    ...(Object.keys(previous).length ? { previous } : {}),
+  };
+
+  const changed =
+    nextProvider !== prevProvider || nextSource !== prevSource || nextRemoteId !== prevRemoteId;
+  return { value: JSON.stringify(merged), changed, warnings };
+}
+
 // ==================== 库行迁移（保住旧行 id，别让歌单变死引用）====================
 
 /** 迁移结果。 */
@@ -488,11 +607,20 @@ export async function migrateUpgradedSong(args: {
   oldSongId: string;
   newPath: string;
   newSourceId: string;
+  /**
+   * 洗版：实际取链的插件/平台（orchestrator 的 chosen）。给了就回写 source_data
+   * （见 rewriteSourceDataForOrigin）；不给 = 老行为（source_data 不动）。
+   */
+  origin?: StreamOriginInfo;
 }): Promise<MigrateResult> {
   const warnings: string[] = [];
   try {
     const oldRow = db.select().from(songs).where(eq(songs.id, args.oldSongId)).get();
     if (!oldRow) return { migrated: false, warnings: ["旧曲目行不存在"] };
+
+    const originRewrite = args.origin
+      ? rewriteSourceDataForOrigin(oldRow.sourceData, args.origin)
+      : null;
 
     const newFullPath = `l:${args.newSourceId}:${args.newPath}`;
     let newRow = db.select().from(songs).where(eq(songs.path, newFullPath)).get();
@@ -512,10 +640,22 @@ export async function migrateUpgradedSong(args: {
     }
     if (!newRow) return { migrated: false, warnings: [...warnings, "新文件未入库，无法迁移"] };
 
-    // 新行就是旧行（同一 path）→ 无需迁移。
-    if (newRow.id === args.oldSongId) return { migrated: true, warnings };
-
     const now = new Date().toISOString();
+    // 新行就是旧行（同一 path，原地替换）→ 无需迁移；但实际来源仍要回写，
+    // 否则 source_data 还挂着旧 provider（见 rewriteSourceDataForOrigin）。
+    if (newRow.id === args.oldSongId) {
+      if (originRewrite) {
+        warnings.push(...originRewrite.warnings);
+        if (originRewrite.changed) {
+          db.update(songs)
+            .set({ sourceData: originRewrite.value, updatedAt: now } as any)
+            .where(eq(songs.id, args.oldSongId))
+            .run();
+        }
+      }
+      return { migrated: true, warnings };
+    }
+
     const patch: Record<string, unknown> = { path: newFullPath, updatedAt: now };
     // 迁移即「今天入库」（产品定调 2026-10-10）：created_at 一并刷新为迁移时刻。
     // 否则 webdav 老行迁移后「最近添加」（按 created_at 倒序）仍按老时间排序，
@@ -525,6 +665,12 @@ export async function migrateUpgradedSong(args: {
     // type 一并跟随新行：web 行被「全库下载」替换成实体文件后必须是 local，否则
     // `type='local' AND path LIKE 'l:%'` 这类查询会永远漏掉它（洗版场景新行本就是 local，无变化）。
     patch.type = (newRow as any).type ?? "local";
+    // 洗版实际取链来源回写（provider/source/remoteId + extra.streamSource；原值进 upgrade.previous）。
+    // 注意不能跟着 COPY_COLUMNS 走：新行是本地扫描行，source_data 为 NULL，拷过来会把旧登记抹掉。
+    if (originRewrite) {
+      warnings.push(...originRewrite.warnings);
+      patch.sourceData = originRewrite.value;
+    }
 
     db.update(songs)
       .set(patch as any)

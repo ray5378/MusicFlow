@@ -742,11 +742,23 @@ export async function runFetchPipeline(opts: RunFetchPipelineOptions): Promise<F
     if (opts.originalDisposal || opts.migrateRowOnly) {
       for (const p of batch) {
       if (!p.originalPath || !p.oldSongId) continue;
+      // 洗版：把成功项的实际取链来源（chosen）带进迁移，回写 source_data
+      // （provider/source/remoteId 换成真正出流的插件与平台；原值留 upgrade.previous）。
+      // 全库下载（migrateRowOnly）不回写：那是 web 行换本地文件，登记来源的语义不同。
+      const chosenOrigin =
+        opts.originalDisposal && p.item.chosen && p.item.chosen.pluginId
+          ? {
+              pluginId: p.item.chosen.pluginId,
+              platform: p.item.chosen.platform,
+              candidateId: p.item.chosen.candidateId,
+            }
+          : undefined;
       const mig = await migrateUpgradedSong({
         oldSongId: p.oldSongId,
         newPath: p.finalPath,
         // 全库下载迁移：新文件可能落在 losslessRoot（无损分流），媒体源要跟着走。
         newSourceId: p.inPlace?.sourceId || sourceIdForRoot(p.item.destRoot),
+        ...(chosenOrigin ? { origin: chosenOrigin } : {}),
       });
       if (mig.warnings.length > 0) warnings.push(...mig.warnings);
       if (!mig.migrated) continue; // 迁移失败 → 保留原件，换不了就不删

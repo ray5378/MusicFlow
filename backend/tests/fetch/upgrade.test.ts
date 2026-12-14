@@ -42,6 +42,7 @@ import {
   resolveUpgradeSourceIds,
   disposeOriginalFile,
   migrateUpgradedSong,
+  rewriteSourceDataForOrigin,
   upgradeBaselineKbps,
   pruneEmptyDirs,
 } from "../../src/services/fetch/upgrade.js";
@@ -161,6 +162,7 @@ function seedSong(o: {
   duration?: number;
   albumId?: string | null;
   type?: string;
+  sourceData?: string | null;
 }) {
   db.insert(songs)
     .values({
@@ -176,6 +178,7 @@ function seedSong(o: {
       duration: o.duration ?? 200,
       type: o.type ?? "local",
       contentType: "audio/mpeg",
+      sourceData: o.sourceData ?? null,
     })
     .run();
 }
@@ -536,6 +539,127 @@ describe("migrateUpgradedSong — 迁移保住旧行 id", () => {
     const res = await migrateUpgradedSong({ oldSongId: "old-1", newPath: "/no/such/high.flac", newSourceId: "s-new" });
     expect(res.migrated).toBe(false);
     expect(res.warnings.join()).toContain("未入库");
+  });
+
+  it("带 origin：source_data 回写为实际取链来源，原值进 upgrade.previous", async () => {
+    seedSong({
+      id: "old-origin",
+      path: "l:s-old2:/dl/low.mp3",
+      suffix: "mp3",
+      bitRate: 320,
+      sourceData: JSON.stringify({
+        provider: "go-music-dl",
+        source: "netease",
+        remoteId: "28823240",
+        extra: { song_id: "28823240" },
+        cover: "https://p2.music.126.net/a.jpg",
+      }),
+    });
+    seedSong({ id: "new-origin", path: "l:s-new2:/lossless/high.flac", suffix: "flac", bitRate: 1000, size: 50000 });
+
+    const res = await migrateUpgradedSong({
+      oldSongId: "old-origin",
+      newPath: "/lossless/high.flac",
+      newSourceId: "s-new2",
+      origin: { pluginId: "lx-source", platform: "wy", candidateId: "lx-source:wy:28823240" },
+    });
+    expect(res.migrated).toBe(true);
+    const row = db.select().from(songs).where(eq(songs.id, "old-origin")).get()!;
+    const sd = JSON.parse(row.sourceData || "{}");
+    expect(sd.provider).toBe("lx-source");
+    expect(sd.source).toBe("netease");
+    expect(sd.remoteId).toBe("28823240");
+    expect(sd.extra.streamSource).toBe("lx-source");
+    expect(sd.extra.song_id).toBe("28823240");
+    expect(sd.cover).toBe("https://p2.music.126.net/a.jpg");
+    expect(sd.upgrade.previous).toEqual({
+      provider: "go-music-dl",
+      source: "netease",
+      remoteId: "28823240",
+      extra: { song_id: "28823240" },
+    });
+  });
+
+  it("不带 origin：source_data 原样不动（老行为）", async () => {
+    const raw = JSON.stringify({ provider: "go-music-dl", source: "netease", remoteId: "1" });
+    seedSong({ id: "old-keep", path: "l:s-old3:/dl/low.mp3", suffix: "mp3", bitRate: 320, sourceData: raw });
+    seedSong({ id: "new-keep", path: "l:s-new3:/lossless/high.flac", suffix: "flac", bitRate: 1000, size: 50000 });
+    const res = await migrateUpgradedSong({ oldSongId: "old-keep", newPath: "/lossless/high.flac", newSourceId: "s-new3" });
+    expect(res.migrated).toBe(true);
+    const row = db.select().from(songs).where(eq(songs.id, "old-keep")).get()!;
+    expect(row.sourceData).toBe(raw);
+  });
+});
+
+// ==================== 6.1) rewriteSourceDataForOrigin —— 实际取链来源回写 ====================
+
+describe("rewriteSourceDataForOrigin — 洗版成功后 source_data 反映实际取链", () => {
+  it("provider/source/remoteId 换成 chosen，platform 短码映射库内长名，extra.streamSource 同步", () => {
+    const old = JSON.stringify({
+      provider: "go-music-dl",
+      source: "netease",
+      remoteId: "28823240",
+      extra: { song_id: "28823240" },
+      cover: "https://p2.music.126.net/a.jpg",
+    });
+    const r = rewriteSourceDataForOrigin(old, {
+      pluginId: "lx-source",
+      platform: "wy",
+      candidateId: "lx-source:wy:28823240",
+    })!;
+    expect(r.changed).toBe(true);
+    expect(r.warnings).toEqual([]);
+    const sd = JSON.parse(r.value);
+    expect(sd.provider).toBe("lx-source");
+    expect(sd.source).toBe("netease");
+    expect(sd.remoteId).toBe("28823240");
+    expect(sd.extra.streamSource).toBe("lx-source");
+    expect(sd.extra.song_id).toBe("28823240");
+    expect(sd.cover).toBe("https://p2.music.126.net/a.jpg");
+    expect(sd.upgrade.previous).toEqual({
+      provider: "go-music-dl",
+      source: "netease",
+      remoteId: "28823240",
+      extra: { song_id: "28823240" },
+    });
+  });
+
+  it("remoteId 取自 candidateId（含冒号不截断）；kg → kugou", () => {
+    const r = rewriteSourceDataForOrigin("{}", {
+      pluginId: "lx-source",
+      platform: "kg",
+      candidateId: "lx-source:kg:abc:def",
+    })!;
+    const sd = JSON.parse(r.value);
+    expect(sd.source).toBe("kugou");
+    expect(sd.remoteId).toBe("abc:def");
+  });
+
+  it("原 source_data 坏 JSON → 仍写出新值，只丢掉 previous（不抛）", () => {
+    const r = rewriteSourceDataForOrigin("{not json", {
+      pluginId: "lx-source",
+      platform: "wy",
+      candidateId: "lx-source:wy:1",
+    })!;
+    expect(r.changed).toBe(true);
+    expect(r.warnings.length).toBeGreaterThan(0);
+    const sd = JSON.parse(r.value);
+    expect(sd.provider).toBe("lx-source");
+    expect(sd.upgrade.previous).toBeUndefined();
+  });
+
+  it("缺 pluginId → null（不动 source_data）", () => {
+    expect(rewriteSourceDataForOrigin("{}", { pluginId: "", platform: "wy" })).toBeNull();
+  });
+
+  it("provider 未变（本来就是该插件）→ changed=false", () => {
+    const old = JSON.stringify({ provider: "go-music-dl", source: "netease", remoteId: "1" });
+    const r = rewriteSourceDataForOrigin(old, {
+      pluginId: "go-music-dl",
+      platform: "wy",
+      candidateId: "go-music-dl:wy:1",
+    })!;
+    expect(r.changed).toBe(false);
   });
 });
 
