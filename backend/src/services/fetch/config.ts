@@ -93,6 +93,12 @@ export interface FetchConfig {
   transcodeLoudnessTwoPass: boolean;
   sourcePriority: string[];
   maxCandidatesPerSong: number;
+  /**
+   * 单源取链预算(毫秒)。5.1.17 起缺省 **30000**(原 15000)：
+   * 洛雪音源要现下脚本 + 在沙箱里跑 musicUrl,冷启动/慢源在 15s 内常常跑不完,
+   * 240 实测 `candidate source timeout after 15000ms` 直接让整轮换判空。
+   * 只放宽**单源**预算,跨源仍是并发的,所以最坏墙钟代价可控。
+   */
   candidateTimeoutMs: number;
   /** 取链后是否对候选做 inspect 预探（拿真实体积/码率来选最高音质）。默认 true。
    *  插件未实现 `inspectSong` 或服务不可达时静默降级（只记 debug 日志）。 */
@@ -186,7 +192,7 @@ export const DEFAULT_FETCH_CONFIG: FetchConfig = {
   transcodeLoudnessTwoPass: true,
   sourcePriority: [],
   maxCandidatesPerSong: 6,
-  candidateTimeoutMs: 15000,
+  candidateTimeoutMs: 30000,
   inspectCandidates: true,
   inspectTimeoutMs: 8000,
   inspectTopN: 6,

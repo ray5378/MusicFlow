@@ -69,6 +69,12 @@ export interface UpgradeSongRow {
   bitRate: number;
   durationSec: number;
   size: number;
+  /**
+   * 原歌 `source_data`（原始 JSON 字符串，可能为空）。
+   * 洗版 target 要把平台 ID 带给纯 stream 源（如 lx-source 的 resolveStream），
+   * 只留 `{upgrade:{…}}` 会让候选源判定「无平台 ID」而跳过（见 buildUpgradeTargets）。
+   */
+  sourceData: string;
 }
 
 /** 一条洗版计划项（只读快照，供 UI 展示 / 建 target）。 */
@@ -82,6 +88,8 @@ export interface UpgradePlanItem {
   durationSec: number;
   path: string;
   reason: string;
+  /** 原歌 source_data（原样透传，建 target 时与 `upgrade` 块合并）。 */
+  sourceData?: string;
 }
 
 // ==================== 纯函数：档位与门槛 ====================
@@ -187,6 +195,7 @@ export function collectUpgradeSongs(sourceIds: string[]): UpgradeSongRow[] {
           bitRate: songs.bitRate,
           duration: songs.duration,
           size: songs.size,
+          sourceData: songs.sourceData,
         })
         .from(songs)
         .where(and(eq(songs.type, "local"), like(songs.path, `l:${sid}:%`)))
@@ -205,6 +214,7 @@ export function collectUpgradeSongs(sourceIds: string[]): UpgradeSongRow[] {
         bitRate: Number(r.bitRate ?? 0),
         durationSec: Number(r.duration ?? 0),
         size: Number(r.size ?? 0),
+        sourceData: String(r.sourceData ?? ""),
       });
     }
   }
@@ -358,6 +368,7 @@ export function buildUpgradePlan(
     durationSec: r.durationSec,
     path: r.path,
     reason: isBelowUpgradeBar(r, upQ).reason,
+    sourceData: r.sourceData,
   }));
 
   return { sourceIds, total, attempted, belowBar, cooled, truncated, items };
@@ -369,7 +380,16 @@ export function buildUpgradePlan(
  * `sourceData` 里把洗版信息**包一层 `upgrade`**（而不是平铺 songId/path/...）：
  * `candidates.ts` 的 `readSourceData` 会从顶层抓 `remoteId ?? songId ?? id` 与
  * `source ?? platform ?? ...`，平铺会被误当成「分支 B 的平台歌曲 ID」而触发一次无意义取链。
- * 包一层后顶层无这些键 → 分支 B 自然不参与，安全。
+ *
+ * **5.1.17 起额外合并原歌 sourceData 的顶层键**（`source` / `remoteId` / `extra` …）：
+ * 洗版的是**已入库的本地文件**，其来源平台 ID 只存在原歌 source_data 里。旧实现只给
+ * `{upgrade:{…}}`，纯 stream 源（lx-source）两条路由都不成立 ——
+ * 240 实测 `源不参与本轮换（能力/元数据不匹配）pluginId=lx-source`，洗版只能靠「桥接搜索」
+ * 按标题撞运气。合并后走分支 B：直接用原歌的平台 ID 调 `resolveStream`，无需搜索。
+ * - 原 source_data 缺失 / 非对象 / 坏 JSON → 仍只留 `upgrade` 块（老行为，不抛）；
+ * - 原数据里的 `upgrade` 键一律丢弃，本轮洗版信息优先，防旧批次残留覆盖。
+ * - 本地/WebDAV 来的歌 source_data 里没有平台键，顶层不出现 `source`/`remoteId`，
+ *   分支 B 自然不触发 —— 与改动前完全一致。
  */
 export function buildUpgradeTargets(items: UpgradePlanItem[]): FetchTarget[] {
   return items.map((it) => ({
@@ -378,15 +398,34 @@ export function buildUpgradeTargets(items: UpgradePlanItem[]): FetchTarget[] {
     artist: it.artist,
     album: it.album,
     durationSec: it.durationSec > 0 ? it.durationSec : undefined,
-    sourceData: JSON.stringify({
-      upgrade: {
-        songId: it.songId,
-        path: it.path,
-        suffix: it.suffix,
-        bitRate: it.bitrateKbps,
-      },
-    }),
+    sourceData: JSON.stringify(mergeUpgradeSourceData(it)),
   }));
+}
+
+/** 原歌 sourceData（对象形式）与 `upgrade` 块的合并；脏数据一律降级到「只有 upgrade」。 */
+function mergeUpgradeSourceData(it: UpgradePlanItem): Record<string, unknown> {
+  const merged: Record<string, unknown> = {};
+  const raw = typeof it.sourceData === "string" ? it.sourceData.trim() : "";
+  if (raw) {
+    try {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+          if (k === "upgrade") continue;
+          merged[k] = v;
+        }
+      }
+    } catch {
+      /* 原 source_data 不是合法 JSON：按无平台信息处理 */
+    }
+  }
+  merged.upgrade = {
+    songId: it.songId,
+    path: it.path,
+    suffix: it.suffix,
+    bitRate: it.bitrateKbps,
+  };
+  return merged;
 }
 
 // ==================== 库行迁移（保住旧行 id，别让歌单变死引用）====================

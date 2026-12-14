@@ -345,7 +345,7 @@ describe("buildUpgradePlan — 目标目录全量入选（不按码率门槛筛�
     expect(buildUpgradePlan(["s-up", "s-up"], cfg(), { statsOnly: true }).total).toBe(4);
   });
 
-  it("buildUpgradeTargets：id 带 upgrade: 前缀，sourceData 把信息包在 upgrade 键下（不触发分支 B 取链）", () => {
+  it("buildUpgradeTargets：id 带 upgrade: 前缀，洗版信息包在 upgrade 键下，无原歌 sourceData 时顶层干净", () => {
     const targets = buildUpgradeTargets([
       { songId: "s-lo1", title: "歌", artist: "歌手", album: "专辑", suffix: "flac", bitrateKbps: 600, durationSec: 200, path: "l:s-up:/dl/lo1.flac", reason: "x" },
     ]);
@@ -354,9 +354,46 @@ describe("buildUpgradePlan — 目标目录全量入选（不按码率门槛筛�
     const sd = JSON.parse(targets[0].sourceData as string);
     expect(sd.upgrade.songId).toBe("s-lo1");
     expect(sd.upgrade.path).toBe("l:s-up:/dl/lo1.flac");
-    // 顶层不得出现 songId / platform —— 否则 candidates.ts 会误当平台歌曲取链。
+    // 无原歌 source_data → 顶层不得出现 songId / platform（candidates.ts 会误当平台歌曲取链）。
     expect(sd.songId).toBeUndefined();
     expect(sd.platform).toBeUndefined();
+    expect(sd.source).toBeUndefined();
+  });
+
+  // 5.1.17：洗版 target 必须带上**原歌**的平台身份，否则纯 stream 源（纯 resolveStream，
+  // 如 lx-source）无平台 ID 可查 → 「源不参与本轮换（能力/元数据不匹配）」整条跳过。
+  it("buildUpgradeTargets：合并原歌 source_data 的 source/remoteId，且 upgrade 块不被旧值覆盖", () => {
+    const [t] = buildUpgradeTargets([
+      {
+        songId: "s-lo1", title: "歌", artist: "歌手", album: "专辑", suffix: "flac",
+        bitrateKbps: 600, durationSec: 200, path: "l:s-up:/dl/lo1.flac", reason: "x",
+        sourceData: JSON.stringify({
+          provider: "go-music-dl", source: "netease", remoteId: "2014218",
+          extra: { song_id: "2014218" },
+          upgrade: { songId: "旧批次残留", path: "/stale.flac" },
+        }),
+      },
+    ]);
+    const sd = JSON.parse(t!.sourceData as string);
+    expect(sd.source).toBe("netease");
+    expect(sd.remoteId).toBe("2014218");
+    expect(sd.provider).toBe("go-music-dl");
+    expect(sd.extra.song_id).toBe("2014218");
+    // 原数据里的 upgrade 一律丢弃：本轮 path/songId 才是权威
+    expect(sd.upgrade.songId).toBe("s-lo1");
+    expect(sd.upgrade.path).toBe("l:s-up:/dl/lo1.flac");
+  });
+
+  it("buildUpgradeTargets：原歌 source_data 是坏 JSON / 非对象时退回「只有 upgrade」且不抛", () => {
+    const cases = ["{oops", "null", "[1,2,3]", "42", '"str"'];
+    for (const sourceData of cases) {
+      const [t] = buildUpgradeTargets([
+        { songId: "s-lo2", title: "歌", artist: "", album: "", suffix: "flac", bitrateKbps: 600, durationSec: 200, path: "p.flac", reason: "x", sourceData },
+      ]);
+      const sd = JSON.parse(t!.sourceData as string);
+      expect(Object.keys(sd).sort()).toEqual(["upgrade"]);
+      expect(sd.upgrade.songId).toBe("s-lo2");
+    }
   });
 });
 

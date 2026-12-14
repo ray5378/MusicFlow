@@ -56,8 +56,12 @@ const log = createLogger("FETCH-CAND");
 /** 分支 C：桥接取链最多对几个搜索命中做 resolveStream（防请求放大/风控）。 */
 export const DEFAULT_BRIDGE_TOP_N = 3;
 
-/** 单个音源的取链预算：超时即视为该源本轮换空，不阻塞其它源。 */
-export const DEFAULT_CANDIDATE_TIMEOUT_MS = 15 * 1000;
+/**
+ * 单个音源的取链预算：超时即视为该源本轮换空，不阻塞其它源。
+ * 5.1.17 起缺省 30s（原 15s）—— 给「现下脚本 + 沙箱内执行」的慢源留余量，
+ * 与 `config.ts` 的 `DEFAULT_FETCH_CONFIG.candidateTimeoutMs` 保持同口径。
+ */
+export const DEFAULT_CANDIDATE_TIMEOUT_MS = 30 * 1000;
 
 /** 单首歌曲最终保留的候选上限（超出按 sourceRank 截断）。 */
 export const DEFAULT_MAX_CANDIDATES_PER_SONG = 6;

@@ -205,8 +205,8 @@ describe("collectCandidates 多源聚合", () => {
     expect(all).toHaveLength(DEFAULT_MAX_CANDIDATES_PER_SONG);
   });
 
-  it("默认预算常量对齐需求（15s / 6 条）", () => {
-    expect(DEFAULT_CANDIDATE_TIMEOUT_MS).toBe(15000);
+  it("默认预算常量对齐需求（30s / 6 条）", () => {
+    expect(DEFAULT_CANDIDATE_TIMEOUT_MS).toBe(30000);
     expect(DEFAULT_MAX_CANDIDATES_PER_SONG).toBe(6);
   });
 
