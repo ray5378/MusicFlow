@@ -377,7 +377,17 @@ app.get("/v1/plugins/:id/subscription", adminMiddleware, async (c) => {
   }
   try {
     const result = await reg.impl.subscription({});
-    return c.json({ success: true, result });
+    // v5.1.16: 前端按可用性分组回显 —— 可用源排前面(名称升序),不可用排后面,
+    // 并附 total/usableCount 便于直接显示「共 N 个,可用 M 个」,不再依赖插件文案。
+    const rows = Array.isArray((result as any)?.rows) ? [...(result as any).rows] : [];
+    rows.sort((a: any, b: any) => {
+      const ua = a?.usable === true ? 1 : 0;
+      const ub = b?.usable === true ? 1 : 0;
+      if (ua !== ub) return ub - ua;
+      return String(a?.name || "").localeCompare(String(b?.name || ""));
+    });
+    const usableCount = rows.filter((r: any) => r?.usable === true).length;
+    return c.json({ success: true, result: { ...(result as any), rows, total: rows.length, usableCount } });
   } catch (e: any) {
     return c.json(apiError(BusinessErrorCode.UPSTREAM_ERROR, e?.message || String(e)), apiErrorStatus(BusinessErrorCode.UPSTREAM_ERROR));
   }

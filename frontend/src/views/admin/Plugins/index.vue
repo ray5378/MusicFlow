@@ -268,10 +268,14 @@
         <h4>{{ t('admin.plugins.subscriptionEchoTitle') }}</h4>
         <div class="subscription-echo-toolbar">
           <el-button size="small" plain :loading="subscriptionEchoLoading" @click="loadSubscriptionEcho">{{ t('admin.plugins.subscriptionEchoRefresh') }}</el-button>
-          <span v-if="subscriptionEchoMessage" class="field-hint">{{ subscriptionEchoMessage }}</span>
+          <span class="field-hint">{{ t('admin.plugins.subscriptionEchoOnlyUsable') }}</span>
+          <el-switch v-model="subscriptionOnlyUsable" size="small" />
+          <span v-if="subscriptionEcho.length" class="field-hint">{{ subscriptionEchoSummary }}</span>
+          <span v-else-if="subscriptionEchoMessage" class="field-hint">{{ subscriptionEchoMessage }}</span>
         </div>
         <div v-if="subscriptionEchoFailed" class="qr-status-row">{{ t('admin.plugins.subscriptionEchoFailed') }}</div>
-        <el-table v-else :data="subscriptionEcho" size="small" border style="width: 100%">
+        <el-table v-else :data="subscriptionEchoRows" size="small" border style="width: 100%">
+          <el-table-column type="index" :label="t('admin.plugins.subscriptionColIndex')" width="60" />
           <el-table-column prop="name" :label="t('admin.plugins.subscriptionColSource')" min-width="110" />
           <el-table-column prop="url" :label="t('admin.plugins.subscriptionColUrl')" min-width="240" show-overflow-tooltip />
           <el-table-column :label="t('admin.plugins.subscriptionColUsable')" width="100">
@@ -1219,6 +1223,22 @@ const subscriptionEchoLoading = ref(false);
 const subscriptionEchoFailed = ref(false);
 const subscriptionEchoMessage = ref("");
 const subscriptionEchoVisible = computed(() => configFields.value.some((f: any) => f.key === "subscriptionUrl"));
+// v5.1.16: 默认展示订阅解析到的全部音源(可用在前),「仅看可用」只做筛选,不改变总数
+const subscriptionOnlyUsable = ref(false);
+const subscriptionEchoRows = computed(() => {
+  const rows = subscriptionOnlyUsable.value
+    ? subscriptionEcho.value.filter((r: any) => r.usable)
+    : subscriptionEcho.value;
+  return [...rows].sort((a: any, b: any) => {
+    if (a.usable !== b.usable) return a.usable ? -1 : 1;
+    return String(a.name || "").localeCompare(String(b.name || ""));
+  });
+});
+const subscriptionEchoSummary = computed(() => {
+  const total = subscriptionEcho.value.length;
+  const usable = subscriptionEcho.value.filter((r: any) => r.usable).length;
+  return t('admin.plugins.subscriptionEchoSummary', { total, usable });
+});
 async function loadSubscriptionEcho() {
   if (!subscriptionEchoVisible.value || !editing.value) return;
   subscriptionEchoLoading.value = true;
