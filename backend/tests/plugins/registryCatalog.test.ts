@@ -173,6 +173,18 @@ describe("extraction helpers", () => {
     fs.rmSync(root, { recursive: true, force: true });
   });
 
+  it("returns null when one top dir coexists with top-level files (plugin body + files/)", () => {
+    // Why: lx-source tarball = plugin.json/index.js/package.json + files/.
+    // Mis-unwrapping to files/ dropped the plugin body on reinstall.
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "mf-top3-"));
+    fs.mkdirSync(path.join(root, "files"), { recursive: true });
+    fs.writeFileSync(path.join(root, "files", "latest.js"), "x");
+    fs.writeFileSync(path.join(root, "plugin.json"), "{}");
+    fs.writeFileSync(path.join(root, "index.js"), "x");
+    expect(findTopDir(root)).toBeNull();
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
   it("returns null when there are multiple top-level entries", () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "mf-top2-"));
     fs.mkdirSync(path.join(root, "a"));

@@ -549,11 +549,19 @@ function findFile(root: string, name: string): string | null {
   return null;
 }
 
-/** If the extracted tree has exactly one top-level directory, use it. */
+/** If the extracted tree has exactly one top-level directory AND no other
+ *  top-level files, treat it as a wrapper dir and unwrap one level.
+ *
+ *  Bugfix: a plugin tarball whose root has real files (plugin.json/index.js)
+ *  plus a single data dir (e.g. `files/` for lx-source sources) used to be
+ *  mis-detected as "one top dir" — the installer then copied only `files/`
+ *  into dest and dropped the plugin body, leaving a broken install with
+ *  "缺少 index.js". Only unwrap when there are NO sibling top-level files. */
 function findTopDir(root: string): string | null {
   const entries = fs.readdirSync(root, { withFileTypes: true });
   const dirs = entries.filter((e) => e.isDirectory());
-  return dirs.length === 1 ? path.join(root, dirs[0].name) : null;
+  const files = entries.filter((e) => !e.isDirectory());
+  return dirs.length === 1 && files.length === 0 ? path.join(root, dirs[0].name) : null;
 }
 
 /** Exported for unit testing the extraction traversal (no network / tar). */
