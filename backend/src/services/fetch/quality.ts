@@ -344,7 +344,16 @@ export function scoreCandidate(c: Candidate, cfg: QualityConfig): number {
 }
 
 /**
- * 候选排序：去重（按 id，保留首次出现）→ 过滤不达标 → 可选「只要无损」→ 按分数降序。
+ * 候选排序：去重（按 id，保留首次出现）→ 过滤不达标 → 可选「只要无损」
+ * → **档位降序 → 来源优先级 → 分数降序**。
+ *
+ * 🔴 v5.1.18：来源优先级（前端「来源优先级」列表 → `Candidate.sourceRank`）**原来是死的**。
+ * 旧实现只把 `sourceRank` 折成 `score` 里每级 50 分的惩罚（`scoreCandidate`），而同一档位内
+ * 比特率差值动辄几百（698 vs 900 = 202、128 vs 320 = 192），50 分永远被淹没 —— 表现就是
+ * 用户把 `lx-source` 排到一号位，实际仍按比特率抢跑，日志里先试的常是 go-music-dl。
+ * 现在改成三级显式排序键，优先级**只在本档内**说了算：跨档仍由音质决定（否则设了优先级
+ * 就会把 320kbps 换成 128kbps，用户不可能要这个）。同档内 kbps 差值很小（128 档 128~191、
+ * 256 档 256~319），所以「同档听用户的」不会牺牲音质。
  *
  * preferLossless：只要池中**存在**无损档（lossless/hires）候选，就剔除全部有损候选，
  * 避免「有损排在无损前面」被先下载。
@@ -380,10 +389,11 @@ export function rankCandidates(
     if (lossless.length > 0) pool = lossless;
   }
 
-  // Array.prototype.sort 在 ES2019+ 稳定，同分保持入池顺序（即 sourceRank 语义）。
+  // 三级显式排序：档位降序（音质不可能被优先级跨档翻盘）→ 来源优先级（用户配置说了算）
+  // → 分数降序（档内比特率/采样率/版本微调）。sort 稳定，最后一档同分保持入池顺序。
   return pool
-    .map((c) => ({ c, s: scoreCandidate(c, cfg) }))
-    .sort((a, b) => b.s - a.s)
+    .map((c) => ({ c, s: scoreCandidate(c, cfg), t: TIER_RANK[tierOf(c)], r: c.sourceRank ?? 0 }))
+    .sort((a, b) => b.t - a.t || a.r - b.r || b.s - a.s)
     .map((x) => x.c);
 }
 

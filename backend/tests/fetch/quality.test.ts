@@ -306,6 +306,32 @@ describe("rankCandidates", () => {
     expect(scoreCandidate(flac, cfgOf())).toBeGreaterThan(scoreCandidate(mp3, cfgOf()));
   });
 
+  it("同一档位内**来源优先级**说话（v5.1.18：不再被比特率淹没）", () => {
+    // 两条都是 256 档：gmd 318kbps 排在配置的第 2 位，lx 256kbps 第 1 位。
+    const gmd = mk({
+      id: "gmd:kg:1",
+      sourceRank: 1,
+      declared: { container: "mp3", bitrateKbps: 318, durationSec: 240, sampleRateHz: 44100 },
+    });
+    const lx = mk({
+      id: "lx:kg:1",
+      sourceRank: 0,
+      declared: { container: "mp3", bitrateKbps: 256, durationSec: 240, sampleRateHz: 44100 },
+    });
+    const out = rankCandidates([gmd, lx], cfgOf({ preferLossless: false }));
+    expect(out.map((c) => c.id)).toEqual(["lx:kg:1", "gmd:kg:1"]);
+  });
+
+  it("跨档位仍以音质优先（优先级不能把 320 拉到无损前面）", () => {
+    const flacRankLast = mk({
+      id: "z:qq:1",
+      sourceRank: 3,
+      declared: { container: "flac", bitrateKbps: 900, durationSec: 240, sampleRateHz: 44100, bitDepth: 16 },
+    });
+    const out = rankCandidates([mp3, flacRankLast], cfgOf({ preferLossless: false }));
+    expect(out[0]?.id).toBe("z:qq:1");
+  });
+
   it("scoreCandidate:命中排除关键词重罚", () => {
     const dirty = {
       ...mp3,

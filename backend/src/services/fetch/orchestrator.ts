@@ -8,8 +8,9 @@
 // 三条用户硬性需求在本文件的落点：
 //   1. 同一首只下载一次：候选循环**首个成功即 break**；跨任务靠 `existing.ts` 的库内判定 +
 //      `finalize` 的 keepBetter 双重保证。
-//   2. 只下载最高音质：`strictBestTier` 为真时 `eligible` 只在「同档或更高档」里选，
-//      最优档失败绝不降级重试；再加「完整歌曲守卫」（时长缺失/超差一律换候选）。
+//   2. 只下载最高音质：候选按「档位降序 → 来源优先级」排，先试最优档，全失败后
+//      **降档兜底**（门槛之内，v5.1.18 起不再丢弃低档候选）；再加「完整歌曲守卫」
+//      （时长缺失/超差一律换候选）。
 //   3. 本地/WebDAV 已有则不下载：第 2 步命中直接 skipped，**零取链零下载**。
 //
 // 韧性：每个 target 整体 try/catch（一首歌的异常不得终止整批）；`signal.aborted` 贯穿到底；
@@ -1254,12 +1255,19 @@ export async function runFetchPipeline(opts: RunFetchPipelineOptions): Promise<F
         }
         eligible = rescue;
       } else {
-        // 5) 只下最高音质：strictBestTier 为真时只在「同档或更高档」里选。
+        // 5) 最高档优先，失败**降档兜底**（v5.1.18 修正）。
+        //    旧实现 `eligible = ranked.filter(档位 >= 最优档)` 把低档候选**直接丢弃**：最优档
+        //    （通常是 go-music-dl 报的高档）一旦 404/超时，整曲立刻判死 —— 洛雪那条候选明明
+        //    已经在手里（240 实测 `lx-source:wy:1311134099` 预探 698kbps），一次都没被下载。
+        //    现在低档候选保留为后手，按 ranked 既有顺序（档位降序 → 来源优先级 → 分数）继续试；
+        //    真正的质量下限由质量门槛（qualityFloor / minBitrateKbps）把住，降档不会低于门槛。
+        //    strictBestTier 语义收敛为「是否允许降档兜底」：true(默认) 允许；false 退回旧行为
+        //    （只在最优档内换源）。前端文案已同步（「最高档优先，失败降档兜底」）。
         const bestTier = tierOf(ranked[0]);
         item.targetTier = bestTier;
         eligible = cfg.strictBestTier
-          ? ranked.filter((c) => TIER_RANK[tierOf(c)] >= TIER_RANK[bestTier])
-          : ranked;
+          ? ranked
+          : ranked.filter((c) => TIER_RANK[tierOf(c)] >= TIER_RANK[bestTier]);
       }
 
       // 6) 逐候选尝试（eligible 串行）。

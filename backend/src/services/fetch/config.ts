@@ -6,8 +6,8 @@
 // 三条硬性需求在本文件里各有对应开关（由上层 orchestrator 消费）：
 //   1. 同一首网络源的歌只下载一次（幂等，跨任务也不重复下）→ 上层配合 `source.ts` +
 //      `existing.ts` 判定「是否已有」，本配置提供 `skipIfInLibrary`；
-//   2. 只下载最高音质（且必须是完整歌曲）→ `strictBestTier`（最优档失败后只重试同档/
-//      更高档，绝不降级）+ `quality.minDurationSec`（过滤试听片段）；
+//   2. 只下载最高音质（且必须是完整歌曲）→ `strictBestTier`（true=最高档优先、失败后
+//      **降档兜底**；false=只在最优档内换源）+ `quality.minDurationSec`（过滤试听片段）；
 //   3. 本地 / WebDAV 已有则不重复下 → `skipIfInLibrary`（默认开）。
 //
 // 注意：本文件刻意**零 IO、零副作用**（除 path.resolve 外），便于单测与在任意层引用。
@@ -65,7 +65,12 @@ export interface FetchConfig {
   quality: QualityConfig;
   /** 本地(l:)/WebDAV(w:)已有同曲 → 跳过不下载。默认 true */
   skipIfInLibrary: boolean;
-  /** 只下最高音质档：最优候选失败后只重试「同档或更高档」，绝不降到更低音质。默认 true */
+  /**
+   * 最高档优先 + 失败降档兜底（v5.1.18 起语义收敛）。
+   * true(默认)：先在最优档内按来源优先级换源，全失败后继续按档位降序降档重试（仍受
+   *   qualityFloor / minBitrateKbps 把关，绝不落到门槛以下）。
+   * false：只在最优档内换源，最优档全失败即整曲失败（旧行为，宁可失败也不降质）。
+   */
   strictBestTier: boolean;
   /** 完整性校验档位，默认 "probe" */
   integrityLevel: IntegrityLevel;

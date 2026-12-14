@@ -190,7 +190,7 @@ describe("runFetchPipeline", () => {
     expect(dl).not.toHaveBeenCalled();
   });
 
-  it("2. 只下最高音质：flac 失败后 320k 一次都没被尝试（strictBestTier）", async () => {
+  it("2. 最优档失败 → 降档兜底：flac 404 后继续试 320k（v5.1.18，不再整曲判死）", async () => {
     const dl = vi.fn(defaultDownload);
     const deps = makeDeps({
       collectCandidates: async () => [
@@ -207,10 +207,32 @@ describe("runFetchPipeline", () => {
       config: { quality: { preferLossless: false } },
       deps,
     });
+    expect(r.items[0].status).toBe("done");
+    expect(dl).toHaveBeenCalledTimes(2);
+    // 先试最优档（flac），失败后降到 320k —— 而不是把整曲判死。
+    expect(dl.mock.calls[0][0].url).toContain("flac");
+    expect(String(dl.mock.calls[1][0].url)).toContain("320");
+  });
+
+  it("2b. strictBestTier=false → 只在最优档内换源，最优档全失败即失败（旧行为保留）", async () => {
+    const dl = vi.fn(defaultDownload);
+    const deps = makeDeps({
+      collectCandidates: async () => [
+        cand({ id: "c320", url: "http://h/320.mp3", container: "mp3", bitrateKbps: 320 }),
+        cand({ id: "cflac", url: "http://h/fail.flac", container: "flac", bitrateKbps: 900, bitDepth: 16 }),
+      ],
+      downloadToFile: dl,
+      rankCandidates: realRankCandidates as any,
+    });
+    const r = await run({
+      targets: [tgt({ id: "t1", title: "Song", durationSec: 200 })],
+      sourceId: "src-1",
+      config: { quality: { preferLossless: false }, strictBestTier: false },
+      deps,
+    });
     expect(r.items[0].status).toBe("failed");
     expect(dl).toHaveBeenCalledTimes(1);
     expect(dl.mock.calls[0][0].url).toContain("flac");
-    expect(dl.mock.calls.some((c: any[]) => String(c[0].url).includes("320"))).toBe(false);
   });
 
   it("3. 同档内可换源：第一个 flac 失败 → 第二个 flac 成功（attempts=2）", async () => {
@@ -228,24 +250,26 @@ describe("runFetchPipeline", () => {
     expect(dl).toHaveBeenCalledTimes(2);
   });
 
-  it("4. strictBestTier=false 时允许降档：flac 失败后 320k 被尝试", async () => {
+  it("4. 降档兜底只在质量门槛之内：低于门槛的 128k 一次都不试", async () => {
     const dl = vi.fn(defaultDownload);
     const deps = makeDeps({
       collectCandidates: async () => [
         cand({ id: "f1", url: "http://h/fail.flac", container: "flac", bitrateKbps: 900, bitDepth: 16 }),
         cand({ id: "m320", url: "http://h/320.mp3", container: "mp3", bitrateKbps: 320 }),
+        cand({ id: "m128", url: "http://h/128.mp3", container: "mp3", bitrateKbps: 128 }),
       ],
       downloadToFile: dl,
+      rankCandidates: realRankCandidates as any,
     });
     const r = await run({
       targets: [tgt({ id: "t1", title: "Song", durationSec: 200 })],
       sourceId: "src-1",
-      config: { strictBestTier: false },
+      config: { quality: { qualityFloor: "320", minBitrateKbps: 320, preferLossless: false } },
       deps,
     });
     expect(r.items[0].status).toBe("done");
-    expect(dl).toHaveBeenCalledTimes(2);
-    expect(String(dl.mock.calls[1][0].url)).toContain("320");
+    expect(String(dl.mock.calls[dl.mock.calls.length - 1][0].url)).toContain("320");
+    expect(dl.mock.calls.some((c: any[]) => String(c[0].url).includes("128"))).toBe(false);
   });
 
   it("5. 完整性失败 → 换候选；全失败 → failed + 最后错误码，rejected 长度=尝试次数", async () => {
