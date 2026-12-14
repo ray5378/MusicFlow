@@ -265,22 +265,22 @@
 
       <!-- 订阅解析结果回显(v5.1.15):独立展示订阅地址解析到的音源与可用性 -->
       <div v-if="subscriptionEchoVisible" class="pd-section subscription-echo">
-        <h4>订阅解析结果</h4>
+        <h4>{{ t('admin.plugins.subscriptionEchoTitle') }}</h4>
         <div class="subscription-echo-toolbar">
-          <el-button size="small" plain :loading="subscriptionEchoLoading" @click="loadSubscriptionEcho">刷新解析</el-button>
+          <el-button size="small" plain :loading="subscriptionEchoLoading" @click="loadSubscriptionEcho">{{ t('admin.plugins.subscriptionEchoRefresh') }}</el-button>
           <span v-if="subscriptionEchoMessage" class="field-hint">{{ subscriptionEchoMessage }}</span>
         </div>
-        <div v-if="subscriptionEchoFailed" class="qr-status-row">订阅解析失败，请检查订阅地址或稍后重试</div>
+        <div v-if="subscriptionEchoFailed" class="qr-status-row">{{ t('admin.plugins.subscriptionEchoFailed') }}</div>
         <el-table v-else :data="subscriptionEcho" size="small" border style="width: 100%">
-          <el-table-column prop="name" label="音源" min-width="110" />
-          <el-table-column prop="url" label="订阅地址" min-width="240" show-overflow-tooltip />
-          <el-table-column label="能否使用" width="100">
+          <el-table-column prop="name" :label="t('admin.plugins.subscriptionColSource')" min-width="110" />
+          <el-table-column prop="url" :label="t('admin.plugins.subscriptionColUrl')" min-width="240" show-overflow-tooltip />
+          <el-table-column :label="t('admin.plugins.subscriptionColUsable')" width="100">
             <template #default="{ row }">
-              <el-tag :type="row.usable ? 'success' : 'danger'" size="small">{{ row.usable ? '可用' : '不可用' }}</el-tag>
+              <el-tag :type="row.usable ? 'success' : 'danger'" size="small">{{ row.usable ? t('admin.plugins.subscriptionUsable') : t('admin.plugins.subscriptionUnusable') }}</el-tag>
             </template>
           </el-table-column>
-          <el-table-column prop="version" label="版本" width="90" />
-          <el-table-column prop="error" label="错误摘要" min-width="180" show-overflow-tooltip />
+          <el-table-column prop="version" :label="t('admin.plugins.subscriptionColVersion')" width="90" />
+          <el-table-column prop="error" :label="t('admin.plugins.subscriptionColError')" min-width="180" show-overflow-tooltip />
         </el-table>
       </div>
 
@@ -1228,7 +1228,7 @@ async function loadSubscriptionEcho() {
   try {
     const res = await api.get(`/rest/api/v1/plugins/${editing.value.id}/subscription`);
     const data: any = res?.data ?? {};
-    if (!data.success) throw new Error(data.error || data.message || "订阅解析失败");
+    if (!data.success) throw new Error(data.error || data.message || t('admin.plugins.subscriptionParseFailed'));
     subscriptionEcho.value = (data.result?.rows || []).map((r: any) => ({
       name: r.name || "-",
       url: r.url || "",
