@@ -2,6 +2,14 @@
 
 本文件记录各版本的主要变更。版本号遵循语义化版本，仅在打 `vX.Y.Z` tag 时由 CI 构建并发布（产物：Docker 镜像）。
 
+## [5.1.13] - 2026-12-14
+
+### Feature 插件配置通用「恢复默认」+ 修复升级后内置默认值不生效
+
+- **通用恢复默认按钮**（前端配置弹窗 / 后端 `PUT /v1/plugins/:id/reset-config`）：任何声明了 `configSchema` 的插件，配置弹窗底部新增「恢复默认」按钮（带二次确认）；后端从该插件 DB manifest 的 `configSchema.default` 重建 config 写回，不改动启用状态与版本号。解决外置插件升级只同步 manifest/version、不覆盖用户 config 导致新版内置默认值（如洛雪音源默认列表）永远不生效的老问题。
+- **洛雪音源 v1.2.7**：默认内置源增至 5 个（栖弦 + Dialen + HYWmusic + 墨澜 + qdy 兜底），五大平台全覆盖。
+- **验证**：新增 `tests/routes/resetConfigRoute.test.ts`（4 项：正常重置 / 404 / 无 configSchema 返回 400 / 不改 enabled 与 version），相关路由测试 37 项通过；前端 `vue-tsc` 类型检查 0 错误。
+
 ## [5.1.12] - 2026-12-12
 
 ### Feature MA 音乐源自动建源 + 地址/同步开关可配
