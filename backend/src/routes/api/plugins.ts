@@ -373,13 +373,13 @@ app.get("/v1/plugins/:id/subscription", adminMiddleware, async (c) => {
   if (!id) return c.json(apiError(BusinessErrorCode.INVALID_PARAM, "errors.plugin.idRequired"), 400);
   const reg = getEnabledByCapability("stream").find((p: any) => p.manifest?.id === id);
   if (!reg || typeof reg.impl?.subscription !== "function") {
-    return c.json({ success: false, error: "插件不支持订阅回显" }, 404);
+    return c.json(apiError(BusinessErrorCode.NOT_FOUND, "插件不支持订阅回显"), 404);
   }
   try {
     const result = await reg.impl.subscription({});
     return c.json({ success: true, result });
   } catch (e: any) {
-    return c.json({ success: false, error: e?.message || String(e) }, 500);
+    return c.json(apiError(BusinessErrorCode.UPSTREAM_ERROR, e?.message || String(e)), apiErrorStatus(BusinessErrorCode.UPSTREAM_ERROR));
   }
 });
 
