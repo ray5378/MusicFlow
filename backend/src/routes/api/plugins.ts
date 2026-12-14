@@ -48,6 +48,27 @@ import { MA_RENDERER_ID } from "../../services/ma/configStore.js";
 import { clearPluginNotices } from "../../plugins/notices.js";
 import { createLogger } from "../../utils/logger.js";
 
+/** Derive a fresh default config from a plugin manifest's configSchema.
+ *  Generic "restore defaults" for any plugin: only fields that declare a
+ *  `default` are emitted; `baseUrl` is always present for source plugins'
+ *  compat (mirrors builtins.defaultConfigFor). Used by reset-config. */
+function configDefaultsFromManifest(manifest: any): Record<string, any> {
+  const cfg: Record<string, any> = {};
+  const schema = manifest && Array.isArray(manifest.configSchema) ? manifest.configSchema : [];
+  for (const f of schema) {
+    if (!f || typeof f.key !== "string") continue;
+    if (f.default !== undefined) {
+      cfg[f.key] = Array.isArray(f.default)
+        ? f.default.slice()
+        : (f.default && typeof f.default === "object")
+          ? JSON.parse(JSON.stringify(f.default))
+          : f.default;
+    }
+  }
+  if (!("baseUrl" in cfg)) cfg.baseUrl = "";
+  return cfg;
+}
+
 export function registerPlugins(app: Hono): void {
 app.get("/v1/plugins", adminMiddleware, (c) => {
   const rows = db.select().from(plugins).all() as any[];
@@ -143,6 +164,28 @@ app.put("/v1/plugins/:id", adminMiddleware, async (c) => {
     }
   }
   return c.json({ success: true });
+});
+
+// PUT /v1/plugins/:id/reset-config — 通用「恢复默认配置」。
+// 从该插件 DB manifest 的 configSchema.default 重建 config 写回,让升级后新版
+// 内置默认值(如 lx-source 的内置音源列表)即时生效——升级只同步 manifest/version,
+// 不覆盖用户 config(见 syncPluginRowAfterInstall),旧实例因此一直停在旧默认。
+// 权限:adminMiddleware;无 configSchema 的插件返回 400;不改动 enabled/version。
+app.put("/v1/plugins/:id/reset-config", adminMiddleware, (c) => {
+  const p = db.select().from(plugins).where(eq(plugins.id, c.req.param("id")!)).get();
+  if (!p) return c.json(apiError(BusinessErrorCode.NOT_FOUND, "errors.plugin.notFound"), 404);
+  let manifest: any = {};
+  try { manifest = p.manifest ? JSON.parse(p.manifest) : {}; } catch { /* keep {} */ }
+  const schema = Array.isArray(manifest.configSchema) ? manifest.configSchema : [];
+  if (schema.length === 0) {
+    return c.json(apiError(BusinessErrorCode.INVALID_PARAM, "No resettable config for this plugin"), 400);
+  }
+  const fresh = configDefaultsFromManifest(manifest);
+  db.update(plugins)
+    .set({ config: JSON.stringify(fresh), updatedAt: new Date().toISOString() })
+    .where(eq(plugins.id, p.id))
+    .run();
+  return c.json({ success: true, config: fresh });
 });
 
 app.put("/v1/plugins/:id/toggle", adminMiddleware, (c) => {

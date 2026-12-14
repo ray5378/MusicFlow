@@ -274,6 +274,7 @@
 
       <template #footer>
         <el-button @click="showConfigDialog = false">{{ t('common.close') }}</el-button>
+        <el-button v-if="canSaveConfig && configFields.length > 0" :loading="resetting" @click="() => resetConfig()">{{ t('admin.plugins.resetConfig') }}</el-button>
         <el-button v-if="canSaveConfig && configFields.length > 0" type="primary" :loading="saving" @click="() => saveConfig()">{{ t('admin.plugins.saveConfig') }}</el-button>
       </template>
     </el-dialog>
@@ -379,6 +380,7 @@ const editing = ref<any>(null);
 const editConfig = reactive<any>({});
 const testing = ref(false);
 const saving = ref(false);
+const resetting = ref(false);
 const purging = ref(false);
 const testResult = ref<any>(null);
 
@@ -1203,6 +1205,30 @@ async function testSource() {
     testResult.value = { success: false, message: e?.response?.data?.error || e.message || t('admin.plugins.connectionFailed') };
   } finally {
     testing.value = false;
+  }
+}
+
+/** 恢复默认配置:从插件 manifest.configSchema.default 重建,让新版内置默认值生效
+ *  (外置插件升级只同步 manifest/version,不覆盖用户 config)。破坏性操作先确认。 */
+async function resetConfig() {
+  if (!editing.value) return;
+  try {
+    await ElMessageBox.confirm(
+      t('admin.plugins.resetConfigConfirm'),
+      t('admin.plugins.resetConfig'),
+      { type: 'warning', confirmButtonText: t('common.confirm'), cancelButtonText: t('common.cancel') },
+    );
+  } catch { return; }
+  resetting.value = true;
+  try {
+    await api.put(`/rest/api/v1/plugins/${editing.value.id}/reset-config`);
+    ElMessage.success(t('admin.plugins.resetConfigDone'));
+    showConfigDialog.value = false;
+    loadPlugins();
+  } catch (e: any) {
+    ElMessage.error(e?.response?.data?.error || t('admin.plugins.resetConfigFailed'));
+  } finally {
+    resetting.value = false;
   }
 }
 
