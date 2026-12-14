@@ -365,6 +365,24 @@ app.post("/v1/plugins/:id/action", adminMiddleware, async (c) => {
   }
 });
 
+// 订阅解析回显(v5.1.15):插件配置弹窗单独展示订阅地址解析到的音源与可用性。
+// 与扫码 action 不同,这里不限制 capability 白名单:任何实现 subscription() 的外置插件都能用,
+// 但只暴露给管理员,且只回读不写配置。
+app.get("/v1/plugins/:id/subscription", adminMiddleware, async (c) => {
+  const id = c.req.param("id");
+  if (!id) return c.json(apiError(BusinessErrorCode.INVALID_PARAM, "errors.plugin.idRequired"), 400);
+  const reg = getEnabledByCapability("stream").find((p: any) => p.manifest?.id === id);
+  if (!reg || typeof reg.impl?.subscription !== "function") {
+    return c.json({ success: false, error: "插件不支持订阅回显" }, 404);
+  }
+  try {
+    const result = await reg.impl.subscription({});
+    return c.json({ success: true, result });
+  } catch (e: any) {
+    return c.json({ success: false, error: e?.message || String(e) }, 500);
+  }
+});
+
 // 外部音源预探测(播放前):批量检查歌曲是否有可用音源,供播放器在切歌前
 // 提前确认下一首可播(含随机播放)。本地歌曲直接 ok(不探测);web 歌曲经
 // ensurePlayableStream 探测原源(Range bytes=0-20000,失败自动换源并写回 DB),

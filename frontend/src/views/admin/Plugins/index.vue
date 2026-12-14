@@ -263,6 +263,27 @@
         </el-form>
       </div>
 
+      <!-- 订阅解析结果回显(v5.1.15):独立展示订阅地址解析到的音源与可用性 -->
+      <div v-if="subscriptionEchoVisible" class="pd-section subscription-echo">
+        <h4>订阅解析结果</h4>
+        <div class="subscription-echo-toolbar">
+          <el-button size="small" plain :loading="subscriptionEchoLoading" @click="loadSubscriptionEcho">刷新解析</el-button>
+          <span v-if="subscriptionEchoMessage" class="field-hint">{{ subscriptionEchoMessage }}</span>
+        </div>
+        <div v-if="subscriptionEchoFailed" class="qr-status-row">订阅解析失败，请检查订阅地址或稍后重试</div>
+        <el-table v-else :data="subscriptionEcho" size="small" border style="width: 100%">
+          <el-table-column prop="name" label="音源" min-width="110" />
+          <el-table-column prop="url" label="订阅地址" min-width="240" show-overflow-tooltip />
+          <el-table-column label="能否使用" width="100">
+            <template #default="{ row }">
+              <el-tag :type="row.usable ? 'success' : 'danger'" size="small">{{ row.usable ? '可用' : '不可用' }}</el-tag>
+            </template>
+          </el-table-column>
+          <el-table-column prop="version" label="版本" width="90" />
+          <el-table-column prop="error" label="错误摘要" min-width="180" show-overflow-tooltip />
+        </el-table>
+      </div>
+
       <el-alert
         v-if="canSaveConfig && configFields.length > 0"
         type="info"
@@ -1192,6 +1213,38 @@ async function loadQrStatus(): Promise<void> {
   }
 }
 watch(showConfigDialog, (v) => { if (v) void loadQrStatus(); });
+// 订阅解析回显(v5.1.15):打开配置自动拉取 subscription() 结果,逐行显示可用性与错误
+const subscriptionEcho = ref<any[]>([]);
+const subscriptionEchoLoading = ref(false);
+const subscriptionEchoFailed = ref(false);
+const subscriptionEchoMessage = ref("");
+const subscriptionEchoVisible = computed(() => configFields.value.some((f: any) => f.key === "subscriptionUrl"));
+async function loadSubscriptionEcho() {
+  if (!subscriptionEchoVisible.value || !editing.value) return;
+  subscriptionEchoLoading.value = true;
+  subscriptionEchoFailed.value = false;
+  subscriptionEcho.value = [];
+  subscriptionEchoMessage.value = "";
+  try {
+    const res = await api.get(`/rest/api/v1/plugins/${editing.value.id}/subscription`);
+    const data: any = res?.data ?? {};
+    if (!data.success) throw new Error(data.error || data.message || "订阅解析失败");
+    subscriptionEcho.value = (data.result?.rows || []).map((r: any) => ({
+      name: r.name || "-",
+      url: r.url || "",
+      usable: r.usable === true,
+      version: r.version || "",
+      error: r.error || "",
+    }));
+    subscriptionEchoMessage.value = data.result?.message || "";
+  } catch {
+    subscriptionEchoFailed.value = true;
+  } finally {
+    subscriptionEchoLoading.value = false;
+  }
+}
+watch(showConfigDialog, (v) => { if (v) void loadSubscriptionEcho(); });
+
 
 async function testSource() {
   if (!editing.value) return;
