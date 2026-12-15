@@ -2,6 +2,16 @@
 
 本文件记录各版本的主要变更。版本号遵循语义化版本，仅在打 `vX.Y.Z` tag 时由 CI 构建并发布（产物：Docker 镜像）。
 
+## [5.1.20] - 2026-12-16
+
+### Perf 整体性能优化第一批（搜索 / 风格 / 艺人 / 歌词 / 启动 / 前端分包）
+
+- **搜索与风格**：新增 `songs_fts`（FTS5 trigram 外部内容表）及 INSERT/UPDATE/DELETE 触发器同步，旧库首次启动自动重建（240 实测 153,326 行 / 2.18s）；查询 ≥3 字且不含 LIKE 通配符时走 FTS 预筛并保留原 LIKE 校验，短词/通配符自动回退 LIKE。新增 `idx_songs_kind_genre` 覆盖索引。240 实测 `/v1/songs?query=周杰伦` 768ms 量级 → 12~21ms，`/v1/genres` 1,611ms → 23ms。
+- **艺人/收藏/大包**：`buildArtistsPage` 先按页切片再查收藏（`inArray` 从 31,955 个 id 降到页内 ≤100），`artistListCache` 加 LRU 64 + 10 分钟 TTL；`getStarred`/`getStarred2` 改批量 `inArray` + Map 回填；`/rest/getArtists` 增加 ETag/304（对每次变化的 starred 时间戳做哈希归一化，收藏变化仍会改变 ETag）。240 实测 `artists?page=1` 533ms → 3.7ms、`getStarred` 58ms → 12~16ms、`getArtists` 重复请求 8.42MB → 304/0B。
+- **歌词长尾**：在线按需超时 8s → 1.5s；同曲并发请求 Singleflight 去重；provider 连续失败 3 次熔断 2 分钟（成功即恢复）。
+- **启动回填**：`backfillSongTypes`、`studyColumns` 防御性回填改为 settings 标记只执行一次；`backfillGenres` 改单事务 + `ON CONFLICT` upsert（计数不变不写盘）。隔离冷启动 import 3,386ms → 1,306ms（旧库首次升级多约 3.4s 建 FTS/索引，之后稳定）。
+- **前端分包**：拆出 `vue` 框架独立 chunk（223KB，可长期缓存）并把首页路由改为懒加载；入口 JS 从 776KB 降为 545KB + 223KB（gzip 总量基本持平，主包解析与缓存粒度更优）。
+
 ## [5.1.19] - 2026-12-15
 
 ### Fix 洗版成功后 source_data 回写为实际取链来源
