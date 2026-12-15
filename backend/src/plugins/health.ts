@@ -105,6 +105,19 @@ export function getHealth(id: string): HealthRecord {
   return load(id);
 }
 
+/** 连续失败熔断:同一 provider 连续失败 ≥3 次后,2 分钟内不再参与搜索,
+ *  避免每个请求都为已挂掉的源反复等超时(240 歌词长尾的直接诱因)。 */
+const CIRCUIT_FAILURE_THRESHOLD = 3;
+const CIRCUIT_COOLDOWN_MS = 2 * 60 * 1000;
+
+export function isCircuitOpen(id: string, now = Date.now()): boolean {
+  const rec = load(id);
+  if (rec.consecutiveFailures < CIRCUIT_FAILURE_THRESHOLD) return false;
+  const t = Date.parse(rec.lastCheck || "");
+  if (!Number.isFinite(t)) return false;
+  return now - t < CIRCUIT_COOLDOWN_MS;
+}
+
 /** Get health for every tracked plugin. */
 export function allHealth(): { pluginId: string; status: HealthStatus; successes: number; failures: number; lastError: string | null }[] {
   ensureTable();

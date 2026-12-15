@@ -7,21 +7,51 @@
 // 任何艺术家写入(scanner 扫描 / 在线匹配落地 / 刮削更新)后调 invalidateArtistList()
 // 使缓存失效,下一块请求重建。
 //
+// 2026-12-15:原实现只有 Map 无上限、无 TTL —— 每个不同搜索词都会永久占一份完整
+// 艺术家数组(17k 对象),长期运行/恶意构造 query 会累积内存。改为 LRU(上限
+// 64 条,命中/重建时刷新插入序)+ 10 分钟 TTL。
+//
 // 无任何 import → 路由与各写库服务均可安全引用,不引入模块环。
 
-const artistListCache = new Map<string, unknown[]>();
+const CACHE_TTL_MS = 10 * 60 * 1000;
+const MAX_ENTRIES = 64;
 
-/** 读缓存:命中返回排好序的完整数组,未命中返回 null。 */
+interface ArtistListEntry {
+  rows: unknown[];
+  at: number;
+}
+
+const artistListCache = new Map<string, ArtistListEntry>();
+
+/** 读缓存:命中返回排好序的完整数组,未命中/过期返回 null。 */
 export function getArtistList(query: string): unknown[] | null {
-  return artistListCache.get(query) ?? null;
+  const e = artistListCache.get(query);
+  if (!e) return null;
+  if (Date.now() - e.at >= CACHE_TTL_MS) {
+    artistListCache.delete(query);
+    return null;
+  }
+  // 刷新 LRU 顺序(删了重插,Map 插入序即最近使用序)
+  artistListCache.delete(query);
+  artistListCache.set(query, e);
+  return e.rows;
 }
 
 /** 写缓存:query 为空串(全量列表)时同时覆盖所有搜索查询的“基础”缓存。 */
 export function setArtistList<T>(query: string, sorted: T[]): void {
-  artistListCache.set(query, sorted as unknown[]);
+  artistListCache.delete(query);
+  artistListCache.set(query, { rows: sorted as unknown[], at: Date.now() });
   if (!query) {
     // 全量列表重建后,搜索子集无法直接复用(名字相同但数量不同),只清空,下次按需重建。
-    for (const k of artistListCache.keys()) if (k) artistListCache.delete(k);
+    for (const k of [...artistListCache.keys()]) {
+      if (k) artistListCache.delete(k);
+    }
+  }
+  // 超出上限时淘汰最久未使用(插入序最前)的条目。
+  while (artistListCache.size > MAX_ENTRIES) {
+    const oldest = artistListCache.keys().next().value as string | undefined;
+    if (oldest === undefined) break;
+    artistListCache.delete(oldest);
   }
 }
 

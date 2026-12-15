@@ -42,17 +42,37 @@ export function ensureStudyColumns(sqlite: DatabaseType): void {
 
   // 防御性回填：历史行若被外部工具写成 NULL/空串，统一归入音乐面，
   // 保证「音乐面 = kind='music'」这一过滤假设永远成立。
-  const songsFixed = sqlite
-    .prepare("UPDATE songs SET kind = 'music' WHERE kind IS NULL OR kind = ''")
-    .run().changes;
-  const sourcesFixed = sqlite
-    .prepare("UPDATE media_sources SET kind = 'music' WHERE kind IS NULL OR kind = ''")
-    .run().changes;
-  const playlistsFixed = sqlite
-    .prepare("UPDATE playlists SET kind = 'music' WHERE kind IS NULL OR kind = ''")
-    .run().changes;
-  const fixed = songsFixed + sourcesFixed + playlistsFixed;
-  if (fixed > 0) log.info(`[DB] kind 回填为 music:${fixed} 行`);
+  // 2026-12-15:三条 UPDATE 每次启动都全表扫 songs/media_sources/playlists
+  // (15.3 万行生产库实测 ~0.4s,fast-anything profile 第三热点)。这是幂等的
+  // 一次性修复,用 settings 标记只跑一次;老库升级(补列/补表)后首次启动照常执行。
+  let backfillMark: { value?: string } | undefined;
+  let hasSettings = true;
+  try {
+    backfillMark = sqlite
+      .prepare("SELECT value FROM settings WHERE key = ?")
+      .get("db.study_kind_backfill_v1") as { value?: string } | undefined;
+  } catch {
+    // 极简库(如单测 :memory: 模拟老库)没有 settings 表:照常回填,不写标记。
+    hasSettings = false;
+  }
+  if (backfillMark?.value !== "1") {
+    const songsFixed = sqlite
+      .prepare("UPDATE songs SET kind = 'music' WHERE kind IS NULL OR kind = ''")
+      .run().changes;
+    const sourcesFixed = sqlite
+      .prepare("UPDATE media_sources SET kind = 'music' WHERE kind IS NULL OR kind = ''")
+      .run().changes;
+    const playlistsFixed = sqlite
+      .prepare("UPDATE playlists SET kind = 'music' WHERE kind IS NULL OR kind = ''")
+      .run().changes;
+    const fixed = songsFixed + sourcesFixed + playlistsFixed;
+    if (fixed > 0) log.info(`[DB] kind 回填为 music:${fixed} 行`);
+    if (hasSettings) {
+      sqlite
+        .prepare("INSERT INTO settings (key, value, updated_at) VALUES (?, '1', ?) ON CONFLICT(key) DO UPDATE SET value = '1', updated_at = excluded.updated_at")
+        .run("db.study_kind_backfill_v1", new Date().toISOString());
+    }
+  }
 }
 
 function ensureColumn(sqlite: DatabaseType, table: string, column: string, ddlType: string): void {

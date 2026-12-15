@@ -1,5 +1,4 @@
 import MainLayout from "@/layouts/MainLayout.vue";
-import HomeView from "@/views/Home/index.vue";
 import { createRouter, createWebHistory } from "vue-router";
 import { useAuthStore } from "@/stores/auth";
 import { PERM } from "@/utils/perms";
@@ -16,7 +15,8 @@ const routes = [
     component: MainLayout,
     meta: { requiresAuth: true },
     children: [
-      { path: "", name: "Home", component: HomeView },
+      // 首页懒加载:登录后首屏先出布局壳,再加载 Home(其余页面本来就是懒加载)。
+      { path: "", name: "Home", component: () => import("@/views/Home/index.vue") },
       { path: "songs", name: "Songs", component: () => import("@/views/Music/index.vue"), meta: { perm: PERM.LIBRARY_BROWSE } },
       { path: "genres", name: "Genres", component: () => import("@/views/Genres/index.vue"), meta: { perm: PERM.LIBRARY_BROWSE } },
       { path: "albums", name: "Albums", component: () => import("@/views/Albums/index.vue"), meta: { perm: PERM.LIBRARY_BROWSE } },

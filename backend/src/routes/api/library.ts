@@ -42,6 +42,7 @@ import {
   users,
 } from "./shared.js";
 import { translate } from "../../i18n.js";
+import { songsFtsMatchCondition } from "../../utils/searchFts.js";
 
 // ==================== 列表查询的可复用实现 ====================
 // 把「歌曲/专辑/艺术家」列表处理器的查询实现从路由中抽出为「入参即原始 query
@@ -108,6 +109,10 @@ export function buildSongsPage(qp: {
   if (query) {
     const q = `%${query}%`;
     conds.push(or(like(songs.title, q), like(songs.artist, q), like(songs.album, q)));
+    // FTS5 trigram 预筛(3 字及以上且不含 LIKE 通配符时):把候选行从全表降到命中集;
+    // 上面的 LIKE 条件仍保留做最终语义校验,所以结果与纯 LIKE 完全一致。
+    const ftsCond = songsFtsMatchCondition(query);
+    if (ftsCond) conds.push(ftsCond);
   }
   const where = conds.length > 0 ? (conds.length === 1 ? conds[0] : and(...conds)) : undefined;
   // 最近添加模式最多只取 500 首（超出部分不算在总数内）
@@ -229,14 +234,17 @@ export function buildArtistsPage(qp: {
   const rows = (getArtistList(cacheKey) as typeof artists.$inferSelect[]) || buildArtistList(cacheKey, query);
   const total = rows.length;
   const start = (page - 1) * pageSize;
+  const pageRows = rows.slice(start, start + pageSize);
   // 收藏标记:按当前页艺人 ID 批量查收藏表(避免每行一次查询)。
+  // 2026-12-15:此前把「全部」艺人 id(生产 3 万+)塞进 inArray,再只展示其中一页 ——
+  // 240 实测 /v1/artists?page=1 533ms。改为先切片,只查本页 id(≤200)。
   const artistStarredSet = new Set<string>();
-  if (userId && rows.length) {
+  if (userId && pageRows.length) {
     const favs = db.select({ artistId: userFavoriteArtists.artistId }).from(userFavoriteArtists)
-      .where(and(eq(userFavoriteArtists.userId, userId), inArray(userFavoriteArtists.artistId, rows.map(r => r.id)))).all();
+      .where(and(eq(userFavoriteArtists.userId, userId), inArray(userFavoriteArtists.artistId, pageRows.map(r => r.id)))).all();
     for (const f of favs) artistStarredSet.add(f.artistId);
   }
-  const items = rows.slice(start, start + pageSize).map(a => ({
+  const items = pageRows.map(a => ({
     id: a.id, name: a.name, albumCount: a.albumCount, coverArt: a.coverArt ? `ar-${a.id}` : undefined,
     scrapeMissing: a.scrapeMissing === 1,
     starred: artistStarredSet.has(a.id) ? true : undefined,

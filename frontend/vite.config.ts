@@ -29,6 +29,24 @@ export default defineConfig({
       "@": resolve(__dirname, "src"),
     },
   },
+  build: {
+    // 把框架(vue/router/pinia/i18n)单独拆成一个长期缓存块:它们升级频率远低于业务代码。
+    // 注意不要按库名把 element-plus 等 UI 库强行合成一个大块 —— 实测会把只被懒加载页面
+    // 用到的组件也拉进入口 modulepreload(初始 JS 反而从 776KB 涨到 1.4MB);其余依赖交给
+    // Rollup 按实际引用图自动分块(懒加载路由各自带走自己的依赖)。
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          if (!id.includes("node_modules")) return undefined;
+          if (
+            id.includes("/vue/") || id.includes("\\vue\\") || id.includes("@vue/") ||
+            id.includes("vue-router") || id.includes("pinia") || id.includes("vue-i18n")
+          ) return "vue";
+          return undefined;
+        },
+      },
+    },
+  },
   server: {
     host: "0.0.0.0",
     port: 46399,

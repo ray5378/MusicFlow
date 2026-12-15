@@ -9,6 +9,7 @@ import {
   allHealth,
   pingPlugin,
   pingAllHealth,
+  isCircuitOpen,
 } from "../../src/plugins/health.js";
 import { registerPlugin, unregisterPlugin } from "../../src/plugins/registry.js";
 
@@ -60,6 +61,18 @@ describe("health transitions", () => {
     recordSuccess(id("listed"));
     const rows = allHealth();
     expect(rows.find((r) => r.pluginId === id("listed"))?.status).toBe("green");
+  });
+
+  it("连续失败 3 次后熔断,成功一次立即恢复", () => {
+    const pid = id("circuit");
+    expect(isCircuitOpen(pid)).toBe(false);
+    recordFailure(pid, "e1");
+    recordFailure(pid, "e2");
+    expect(isCircuitOpen(pid)).toBe(false);
+    recordFailure(pid, "e3");
+    expect(isCircuitOpen(pid)).toBe(true);
+    recordSuccess(pid);
+    expect(isCircuitOpen(pid)).toBe(false);
   });
 });
 

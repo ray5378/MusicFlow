@@ -1,4 +1,5 @@
 import { Hono } from "hono";
+import { createHash } from "node:crypto";
 import { db } from "../../db/index.js";
 import { users, songs, albums, artists, playlists, playlistSongs, userFavoriteSongs, userFavoriteAlbums, userFavoriteArtists, playlistFavorites, playHistory, mediaSources, userRatings, userPlayQueues } from "../../db/schema.js";
 import { eq, like, sql, or, and, isNotNull, inArray, asc, desc, gt, ne } from "drizzle-orm";
@@ -57,6 +58,7 @@ import type { FadeConfig } from "../../services/audio/fades.js";
 import type { FlowItem, FlowItemResolved } from "../../services/audio/flow.js";
 import type { PipelineChannel } from "../../services/audio/pipelineSwitches.js";
 import { createLogger } from "../../utils/logger.js";
+import { songsFtsMatchCondition } from "../../utils/searchFts.js";
 import { sendToUser } from "../../services/ws/index.js";
 import { getPlaybackSpeed } from "../../services/player/playbackSpeed.js";
 
@@ -437,6 +439,40 @@ function getAlbumStarredSet(userId?: string): Set<string> {
   return new Set(db.select({ albumId: userFavoriteAlbums.albumId }).from(userFavoriteAlbums).where(eq(userFavoriteAlbums.userId, userId)).all().map(r => r.albumId));
 }
 
+function selectSongsByIds(ids: string[]): Map<string, any> {
+  const map = new Map<string, any>();
+  for (let i = 0; i < ids.length; i += 500) {
+    const chunk = ids.slice(i, i + 500);
+    if (!chunk.length) continue;
+    const rows = db.select().from(songs)
+      .where(and(inArray(songs.id, chunk), eq(songs.kind, "music"))).all();
+    for (const r of rows) map.set(r.id, r);
+  }
+  return map;
+}
+
+function selectAlbumsByIds(ids: string[]): Map<string, any> {
+  const map = new Map<string, any>();
+  for (let i = 0; i < ids.length; i += 500) {
+    const chunk = ids.slice(i, i + 500);
+    if (!chunk.length) continue;
+    const rows = db.select().from(albums).where(inArray(albums.id, chunk)).all();
+    for (const r of rows) map.set(r.id, r);
+  }
+  return map;
+}
+
+function selectArtistsByIds(ids: string[]): Map<string, any> {
+  const map = new Map<string, any>();
+  for (let i = 0; i < ids.length; i += 500) {
+    const chunk = ids.slice(i, i + 500);
+    if (!chunk.length) continue;
+    const rows = db.select().from(artists).where(inArray(artists.id, chunk)).all();
+    for (const r of rows) map.set(r.id, r);
+  }
+  return map;
+}
+
 function getArtistStarredSet(userId?: string): Set<string> {
   if (!userId) return new Set();
   return new Set(db.select({ artistId: userFavoriteArtists.artistId }).from(userFavoriteArtists).where(eq(userFavoriteArtists.userId, userId)).all().map(r => r.artistId));
@@ -603,7 +639,12 @@ restRoutes.get("/getArtists", permMiddleware(PERM.LIBRARY_BROWSE), (c) => {
     if (!indexMap.has(key)) indexMap.set(key, []);
     indexMap.get(key)!.push(artistToID3(a, starredSet));
   }
-  return c.json(ok({ artists: { ignoredArticles: "The An A Die Das Ein Eine Les Le La", index: Array.from(indexMap.entries()).map(([name, artist]) => ({ name, artist })) } }));
+  // 8.4MB 大包(15.3 万曲库 240 实测 271ms):支持条件 GET —— 命中 If-None-Match
+  // 返回 304,重复拉取不再传输整包。响应内容与 c.json 完全一致。
+  const payload = JSON.stringify(ok({ artists: { ignoredArticles: "The An A Die Das Ein Eine Les Le La", index: Array.from(indexMap.entries()).map(([name, artist]) => ({ name, artist })) } }));
+  const etag = `W/"${createHash("sha1").update(payload).digest("base64url")}"`;
+  if (c.req.header("if-none-match") === etag) return c.body(null, 304, { ETag: etag });
+  return c.body(payload, 200, { "content-type": "application/json; charset=utf-8", ETag: etag });
 });
 
 restRoutes.get("/getArtist", permMiddleware(PERM.LIBRARY_BROWSE), (c) => {
@@ -853,8 +894,16 @@ const searchHandler = (c: any) => {
   } else {
     // LIKE 本身走不了前缀索引(两侧通配),但至少把 limit/offset 下推,
     // 不再把整个命中集捞进内存再切一页。
+    // 2026-12-15:3 字及以上非通配查询先过 FTS5 trigram 预筛(命中集从 15 万行降到
+    // 几百/几千行);LIKE 条件继续保留做最终校验,结果与旧实现一致。
+    const songConds: any[] = [
+      eq(songs.kind, "music"),
+      or(like(songs.title, q), like(songs.artist, q), like(songs.album, q)),
+    ];
+    const ftsCond = songsFtsMatchCondition(query);
+    if (ftsCond) songConds.push(ftsCond);
     foundSongs = db.select().from(songs)
-      .where(and(eq(songs.kind, "music"), or(like(songs.title, q), like(songs.artist, q), like(songs.album, q))))
+      .where(and(...songConds))
       .orderBy(asc(songs.title), asc(songs.id))
       .limit(songCount).offset(songOffset).all();
     foundAlbums = db.select().from(albums)
@@ -1294,14 +1343,28 @@ restRoutes.get("/getStarred", permMiddleware(PERM.FAVORITES_MANAGE), (c) => {
   if (!user) return c.json(ok({ starred: { song: [], album: [], artist: [] } }));
   const favs = db.select().from(userFavoriteSongs).where(eq(userFavoriteSongs.userId, user.id)).all();
   const starredSet = new Set(favs.map(f => f.songId));
-  const favSongs = favs.map(f => { const song = db.select().from(songs).where(and(eq(songs.id, f.songId), eq(songs.kind, "music"))).get(); return song ? songToChild(song, starredSet) : null; }).filter(Boolean);
+  // 2026-12-15:原实现逐条收藏各发一次 SELECT(N+1);改为按收藏 id 分批 inArray
+  // 一次取回再按收藏顺序回填(500 个一批,避开 SQLite 变量数上限)。
+  const songMap = selectSongsByIds(favs.map(f => f.songId));
+  const favSongs = favs
+    .map(f => songMap.get(f.songId))
+    .filter((s): s is NonNullable<typeof s> => Boolean(s))
+    .map(s => songToChild(s, starredSet));
   // 专辑/艺人收藏各自独立读表(不再从歌曲收藏推导)。
   const albumSet = getAlbumStarredSet(user.id);
-  const favAlbums = db.select().from(userFavoriteAlbums).where(eq(userFavoriteAlbums.userId, user.id)).all()
-    .map(f => { const a = db.select().from(albums).where(eq(albums.id, f.albumId)).get(); return a ? albumToID3(a, albumSet) : null; }).filter(Boolean);
+  const albumFavs = db.select().from(userFavoriteAlbums).where(eq(userFavoriteAlbums.userId, user.id)).all();
+  const albumMap = selectAlbumsByIds(albumFavs.map(f => f.albumId));
+  const favAlbums = albumFavs
+    .map(f => albumMap.get(f.albumId))
+    .filter((a): a is NonNullable<typeof a> => Boolean(a))
+    .map(a => albumToID3(a, albumSet));
   const artistSet = getArtistStarredSet(user.id);
-  const favArtists = db.select().from(userFavoriteArtists).where(eq(userFavoriteArtists.userId, user.id)).all()
-    .map(f => { const a = db.select().from(artists).where(eq(artists.id, f.artistId)).get(); return a ? artistToID3(a, artistSet) : null; }).filter(Boolean);
+  const artistFavs = db.select().from(userFavoriteArtists).where(eq(userFavoriteArtists.userId, user.id)).all();
+  const artistMap = selectArtistsByIds(artistFavs.map(f => f.artistId));
+  const favArtists = artistFavs
+    .map(f => artistMap.get(f.artistId))
+    .filter((a): a is NonNullable<typeof a> => Boolean(a))
+    .map(a => artistToID3(a, artistSet));
   return c.json(ok({ starred: { song: favSongs, album: favAlbums, artist: favArtists } }));
 });
 
@@ -1346,8 +1409,9 @@ restRoutes.get("/getStarred2", permMiddleware(PERM.FAVORITES_MANAGE), (c) => {
   // [2026-12-08 治本] 保留本页原始行以便收集 groupKey(已建索引列):下方组成员行查询
   // 若按 group_id 过滤会走 SCAN songs 全表扫(240 实测 15 万行 595ms),改用
   // group_key 索引筛选 + group_id 精确过滤后 5.8ms,且 240 全库验证分组等价。
+  const sliceSongMap = selectSongsByIds(slice.map(f => f.songId));
   const resolvedSongs = slice
-    .map(f => db.select().from(songs).where(and(eq(songs.id, f.songId), eq(songs.kind, "music"))).get())
+    .map(f => sliceSongMap.get(f.songId))
     .filter((s): s is NonNullable<typeof s> => Boolean(s));
   const favSongs = resolvedSongs.map(s => songToChild(s, starredSet));
   // 组内多源:一次查询收藏页内所有 group_id 的成员行,按组合并附加

@@ -14,7 +14,7 @@ import { getEnabledByCapability, getPluginConfig } from "./registry.js";
 import type { RegisteredPlugin } from "./registry.js";
 import { createPluginHost } from "./host.js";
 import { lrcBelongsToSong } from "../services/lyricsMatch.js";
-import { recordSuccess, recordFailure } from "./health.js";
+import { recordSuccess, recordFailure, isCircuitOpen } from "./health.js";
 import { getSetting } from "../services/settings.js";
 import type { LyricSongInput, SongMetadata } from "./types.js";
 import { createLogger } from "../utils/logger.js";
@@ -131,6 +131,10 @@ export async function searchLyrics(song: LyricSongInput, opts?: ProviderMatchOpt
   const providers = filterProvidersByPreference(getEnabledByCapability("lyricProvider"), "lyrics");
   for (const { manifest, impl } of providers) {
     if (typeof impl?.searchLyrics !== "function") continue;
+    if (isCircuitOpen(manifest.id)) {
+      log.debug(`provider ${manifest.id} 连续失败熔断中,本次跳过`);
+      continue;
+    }
     const cfg = getPluginConfig(manifest.id) || {};
     const host = createPluginHost(manifest, cfg, APP_VERSION);
     try {
@@ -165,6 +169,10 @@ export async function searchCover(song: LyricSongInput, opts?: ProviderMatchOpti
   const providers = filterProvidersByPreference(getEnabledByCapability("coverProvider"), "cover");
   for (const { manifest, impl } of providers) {
     if (typeof impl?.searchCover !== "function") continue;
+    if (isCircuitOpen(manifest.id)) {
+      log.debug(`provider ${manifest.id} 连续失败熔断中,本次跳过`);
+      continue;
+    }
     const cfg = getPluginConfig(manifest.id) || {};
     const host = createPluginHost(manifest, cfg, APP_VERSION);
     try {
@@ -192,6 +200,10 @@ export async function searchMetadata(song: LyricSongInput, opts?: ProviderMatchO
   const providers = filterProvidersByPreference(getEnabledByCapability("metadataProvider"), "metadata");
   for (const { manifest, impl } of providers) {
     if (typeof impl?.searchMetadata !== "function") continue;
+    if (isCircuitOpen(manifest.id)) {
+      log.debug(`provider ${manifest.id} 连续失败熔断中,本次跳过`);
+      continue;
+    }
     const cfg = getPluginConfig(manifest.id) || {};
     const host = createPluginHost(manifest, cfg, APP_VERSION);
     try {
@@ -224,6 +236,10 @@ export async function searchAlbumConsensus(
   const providers = filterProvidersByPreference(getEnabledByCapability("metadataProvider"), "metadata");
   for (const { manifest, impl } of providers) {
     if (typeof impl?.searchAlbumConsensus !== "function") continue;
+    if (isCircuitOpen(manifest.id)) {
+      log.debug(`provider ${manifest.id} 连续失败熔断中,本次跳过`);
+      continue;
+    }
     const cfg = getPluginConfig(manifest.id) || {};
     const host = createPluginHost(manifest, cfg, APP_VERSION);
     try {

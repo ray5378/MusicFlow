@@ -119,7 +119,13 @@ const CACHE_TTL = 10 * 60 * 1000; // 10 min
 // firstAvailable 串行遍历四平台候选，任一平台挂起即累计到 6~9s。
 // 与 fetch/orchestrator.ts 同款 withTimeout 模式（其预算 10s）；8s 是 UI 交互硬上限（用户定调，
 // 正常搜索 ms 级，挂起的 provider 8s 后按无歌词兜底，不让前端无限等）。
-const ONDEMAND_LYRIC_TIMEOUT_MS = 8_000;
+// [2026-12-15 性能体检] 超时从 8s 收紧到 1.5s:
+// 240 生产 9 小时采样里 /getLyricsBySongId 出现 8 条 3.3~6.6s 长尾(UA 为 Python
+// aiohttp 的客户端),fast-anything profile 显示歌词路径几乎不占 CPU —— 时间全花在
+// 等待挂起的 provider(内置 tag-provider 串行遍历多平台,单个代理请求可挂数秒)。
+// 正常有歌词的响应是 ms 级;让整条请求为坏源等 8s 会占住连接并拖慢前端歌词展示。
+// 同时 providers.ts 增加连续失败熔断(3 次失败冷却 2 分钟),坏源不会被反复等待。
+const ONDEMAND_LYRIC_TIMEOUT_MS = 1_500;
 function withTimeout<T>(p: Promise<T>, ms: number): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const guard = new Promise<never>((_, reject) => {
@@ -254,7 +260,24 @@ async function readSidecarLrc(song: SongRow): Promise<string | null> {
 //   ② sidecar .lrc(本地 / WebDAV)
 //   ③ 在线按需(A 开关,默认开):lyricProvider 插件,命中且 B(persist) 开则落库为文件
 //   ④ web 歌曲 legacy 源插件 lyricUrl
+// 同一首歌的并发歌词请求去重(单飞):播放页切歌/多端同时拉同一首时,只发起一次
+// 在线搜索,其余请求复用同一个 promise,避免 N 个挂起的 provider 请求互相叠加。
+const inflightLrc = new Map<string, Promise<string | null>>();
+
 export async function fetchLrcForSong(song: SongRow): Promise<string | null> {
+  const key = song?.id ? String(song.id) : "";
+  if (!key) return fetchLrcForSongCore(song);
+  const existing = inflightLrc.get(key);
+  if (existing) return existing;
+  let p: Promise<string | null>;
+  p = fetchLrcForSongCore(song).finally(() => {
+    if (inflightLrc.get(key) === p) inflightLrc.delete(key);
+  });
+  inflightLrc.set(key, p);
+  return p;
+}
+
+async function fetchLrcForSongCore(song: SongRow): Promise<string | null> {
   // 中文字形（产品定调 2026-10-16）：**所有 provider 提供的文本**按用户所选字形输出，
   // 歌词是其中量最大的一类。转换点在**出口**（下面两处 return）—— 这样连「本功能上线前
   // 就已落库 / 内嵌的繁体歌词」也会按当前设置显示；同方向重复转换是幂等的，故生产侧

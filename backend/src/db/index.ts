@@ -11,6 +11,7 @@ import { JWT_SECRET, getDataDir } from "../utils/env.js";
 import { createLogger } from "../utils/logger.js";
 import { ensureSongCountColumn } from "./songCountColumn.js";
 import { ensureStudyColumns } from "./studyColumns.js";
+import { ensureSongsFts } from "./songsFts.js";
 
 const dataDir = getDataDir();
 if (!fs.existsSync(dataDir)) {
@@ -834,6 +835,8 @@ export function initDatabase() {
     CREATE INDEX IF NOT EXISTS idx_songs_kind_artist ON songs(kind, artist);
     CREATE INDEX IF NOT EXISTS idx_songs_kind_album ON songs(kind, album);
     CREATE INDEX IF NOT EXISTS idx_songs_kind_duration ON songs(kind, duration);
+    -- 风格聚合(/v1/genres 与启动回填):覆盖索引让 GROUP BY genre 只扫索引,避免全表。
+    CREATE INDEX IF NOT EXISTS idx_songs_kind_genre ON songs(kind, genre);
     -- 专辑列表按艺术家排序:无索引时 SCAN albums + TEMP B-TREE(69k 行 535ms)
     CREATE INDEX IF NOT EXISTS idx_albums_artist_name ON albums(artist, name);
   `);
@@ -882,9 +885,18 @@ export function initDatabase() {
   sqlite.prepare("INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)").run("daily_recommend_local_enabled", "true");
 
   // 修正历史歌曲行类型(幂等):WebDAV 扫描入库的行走 path `w:<sourceId>:`
-  // 前缀,但旧扫描器不写 type,全部落在建表默认 'local'。首次启动改正 5 万行,
-  // 之后每次匹配 0 行(path LIKE 走 idx_songs_path)。
-  backfillSongTypes();
+  // 前缀,但旧扫描器不写 type,全部落在建表默认 'local'。首次启动改正 5 万行;
+  // 之后用 settings 标记跳过 —— 每次启动都跑两条带 LIKE 的 UPDATE 实测 ~0.7s
+  // (fast-anything profile:backfillSongTypes self 0.718s),而新写入路径都已带 type。
+  const typeBackfillMarker = sqlite.prepare("SELECT value FROM settings WHERE key = ?").get("db.song_types_backfill_v1") as { value?: string } | undefined;
+  if (typeBackfillMarker?.value !== "1") {
+    backfillSongTypes();
+    sqlite.prepare("INSERT INTO settings (key, value, updated_at) VALUES (?, '1', ?) ON CONFLICT(key) DO UPDATE SET value = '1', updated_at = excluded.updated_at")
+      .run("db.song_types_backfill_v1", new Date().toISOString());
+  }
+
+  // 歌曲搜索 FTS5 索引(trigram):建表/建触发器,旧库首次升级时一次性 rebuild。
+  ensureSongsFts(sqlite);
 
   // Seed DB rows for every registered plugin (manifest-driven, idempotent).
   // Deferred require-style import: the registry imports `db` from this module,
@@ -913,15 +925,25 @@ export function backfillSongTypes(): number {
 
 // 风格表回填:从 songs.genre 全量同步(幂等,启动时调用)。
 // 每个风格名只分配一次 uuid,之后保持不变;同步最新计数。
+// 2026-12-15:原实现每条风格 2 条 SQL + 每条都生成 uuidv4,且不在事务里 —— 15.3 万行
+// 生产库实测 0.85s(fast-anything profile 第一热点)。改为单事务 + ON CONFLICT 单语句,
+// 且计数未变化时不写盘(WHERE 排除无变化行),减少 WAL 写入与 updated_at 抖动。
 export function backfillGenres(): void {
-  const rows = sqlite.prepare("SELECT genre AS name, COUNT(*) AS n FROM songs WHERE genre != '' AND kind = 'music' GROUP BY genre").all() as any[];
+  const rows = sqlite.prepare("SELECT genre AS name, COUNT(*) AS n FROM songs WHERE genre != '' AND kind = 'music' GROUP BY genre").all() as Array<{ name: string; n: number }>;
+  if (rows.length === 0) return;
   const now = new Date().toISOString();
-  const insert = sqlite.prepare("INSERT OR IGNORE INTO genres (id, name, song_count, created_at, updated_at) VALUES (?, ?, ?, ?, ?)");
-  const update = sqlite.prepare("UPDATE genres SET song_count = ?, updated_at = ? WHERE name = ?");
-  for (const r of rows) {
-    insert.run(uuidv4(), r.name, r.n, now, now);
-    update.run(r.n, now, r.name);
-  }
+  const upsert = sqlite.prepare(`
+    INSERT INTO genres (id, name, song_count, created_at, updated_at)
+    VALUES (?, ?, ?, ?, ?)
+    ON CONFLICT(name) DO UPDATE SET
+      song_count = excluded.song_count,
+      updated_at = excluded.updated_at
+    WHERE genres.song_count IS NOT excluded.song_count
+  `);
+  const runAll = sqlite.transaction((list: Array<{ name: string; n: number }>) => {
+    for (const r of list) upsert.run(uuidv4(), r.name, r.n, now, now);
+  });
+  runAll(rows);
 }
 
 // Delete play history rows older than the retention window (ISO comparison is
