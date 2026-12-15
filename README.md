@@ -24,7 +24,9 @@ services:
     image: ghcr.io/ray5378/musicflow:latest
     container_name: musicflow
     restart: always
-    # 注意:mDNS/SSDP 服务发现依赖多播,必须使用 host 网络模式。
+    # 注意:必须用 host 网络。① MF 广播 _musicflow._tcp 供 HA 集成自动发现(依赖多播);
+    # ② MF-MA 回连 MF 音乐源默认走 127.0.0.1:46400,须与 MF 同处 host 网络才通。
+    # (设备推流的 SSDP/SOAP 已全部交给 MF-MA,MF 自身不再做。)
     # host 网络仅 Linux 支持;Docker Desktop(macOS/Windows)上多播不可用。
     network_mode: host
     environment:
