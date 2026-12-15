@@ -1,6 +1,6 @@
 # MusicFlow
 
-自托管音乐库播放器，**插件化架构**。后端 Hono + SQLite，前端 Vue 3 + Element Plus。在线音乐源、歌单导入、每日推荐、歌词封面、DLNA 投屏等均以插件形式接入，核心按能力遍历，不耦合具体实现。
+自托管音乐库播放器，**插件化架构**。后端 Hono + SQLite，前端 Vue 3 + Element Plus。在线音乐源、歌单导入、每日推荐、歌词封面等均以插件形式接入，核心按能力遍历，不耦合具体实现。
 
 > **定位**：Home Assistant 主链路（集成 + 卡片）的音乐服务内核，也支持独立部署运行。
 
@@ -8,13 +8,13 @@
 
 ```bash
 mkdir musicflow && cd musicflow
-curl -o docker-compose.yaml https://raw.githubusercontent.com/ray5378/MusicFlow/main/docker-compose.yml
+curl -o docker-compose.yml https://raw.githubusercontent.com/ray5378/MusicFlow/main/docker-compose.yml
 docker compose up -d
 ```
 
 访问 `http://<机器IP>:46400`，首次启动自动创建管理员 `admin / admin`（登录后强制改密）。
 
-> DLNA 投屏依赖 SSDP 多播，需使用 `network_mode: host`（仅 Linux 支持）。
+> 服务发现依赖 SSDP/mDNS 多播，需使用 `network_mode: host`（仅 Linux 支持）；投屏交付由 mf-ma 接管。
 
 完整的 `docker-compose.yml`（可变量根据实际路径替换）：
 
@@ -24,19 +24,17 @@ services:
     image: ray5378/musicflow:latest
     container_name: musicflow
     restart: always
-    # 注意:DLNA 发现依赖 SSDP 多播,必须使用 host 网络模式。
-    # host 网络仅 Linux 支持;Docker Desktop(macOS/Windows)上多播不可用,DLNA 需原生运行。
+    # 注意:mDNS/SSDP 服务发现依赖多播,必须使用 host 网络模式。
+    # host 网络仅 Linux 支持;Docker Desktop(macOS/Windows)上多播不可用。
     network_mode: host
     environment:
       # 可选:JWT 签名密钥。留空则首次启动自动生成并保存到数据目录 .jwt-secret(重启稳定)。
       - JWT_SECRET=${JWT_SECRET:-}
-      - CORS_ORIGINS=${CORS_ORIGINS:-*}
-      - PLAY_HISTORY_RETENTION_DAYS=${PLAY_HISTORY_RETENTION_DAYS:-3}
       - TZ=Asia/Shanghai
       - UV_USE_IO_URING=0
       # 可选:V8 堆上限(MB)。默认不设;内存紧张的机器可设 256 及时压堆。
       # - NODE_OPTIONS=--max-old-space-size=256
-      # 可选:覆盖 DLNA 渲染器回拉流地址的基地址。默认从请求 Host 头自动探测;
+      # 可选:覆盖渲染器回拉流地址的基地址。默认从请求 Host 头自动探测;
       # 反代/多网卡导致探测错误时设置此项。
       # - DLNA_BASE_URL=http://192.168.1.100:46400
     volumes:
@@ -80,9 +78,7 @@ services:
 networks: {}
 ```
 
-### 运行身份（默认 root）
-
-容器内应用默认以**当前容器身份**运行：镜像不指定 `user:` 时即为 **root**（`uid=0` / `gid=0`）。音乐库常是多身份共享写入的目录树，写标签依赖目录写权限，以 root 运行可避免因条目属主不一致导致的写入失败。如需以其他身份运行，在 compose 里加 `user: "1000:1000"`（应用会自动跟随该身份），也可用环境变量 `PUID` / `PGID` 显式覆盖。
+> CORS 来源白名单与播放历史保留天数已改为在 Web 前端设置页配置，不再通过 compose 环境变量设置（对应配置项 `app.corsOrigins` / `app.playHistoryRetentionDays`）。
 
 ## 功能概览
 
@@ -90,45 +86,35 @@ networks: {}
 |------|------|
 | 音乐库管理 | 本地音乐扫描、在线音乐源（QQ / 网易云等）、多音质切换、流回退、来源徽标、同曲多源归组与本地曲库优先 |
 | 歌单 | 创建管理、每日推荐、本地推荐、歌单导入/同步、歌单同步至在线平台 |
-| 播放 | DLNA 投屏、群组播放、AirPlay、Sendspin（ESPHome 等设备直连推流）、歌词与封面展示、播放历史 |
-| 兼容性 | **OpenSubsonic 兼容**，支持 箭头音乐(强烈推荐) / Symfonik / DSub / 音流等第三方客户端连接 |
-| 插件 | 九类插件能力；外置插件跑 QuickJS 沙箱（主线程 VM / longRunning 走 worker 线程 / 批量任务走一次性子进程） |
+| 播放 | 群组播放、歌词与封面展示、播放历史；设备投屏统一由 mf-ma（Music Assistant）接管，支持 AirPlay / DLNA / Sendspin |
+| 兼容性 | **OpenSubsonic 兼容**（Subsonic v1.16.1 + OpenSubsonic 扩展），任何支持该协议的客户端均可连接，详见 [API 参考](docs/API.md) |
+| 插件 | 12 类插件类型；外置插件跑 QuickJS 沙箱（主线程 VM / longRunning 走 worker 线程 / 批量任务走一次性子进程） |
 | 首页展示 | 插件驱动首页卡片，每日推荐、本地推荐、今日漫游等 |
 
 ## 客户端
 
-[MusicFlow-client](https://github.com/ray5378/MusicFlow-client) 提供 Android 和 Windows 桌面客户端，通过 OpenSubsonic 协议连接服务端：
+[MusicFlow-client](https://github.com/ray5378/MusicFlow-client) 是本项目官方客户端，提供 Android 和 Windows 桌面版本，通过 OpenSubsonic 协议连接服务端：
 
 | 平台 | 说明 |
 |------|------|
-| Android | 原生移动客户端，本项目功能全面对接,支持后台播放、通知栏控制 |
-| Windows | 桌面客户端，本项目功能全面对接,支持托盘运行、全局快捷键 |
+| Android | 原生移动客户端，与本项目功能全面对接，支持后台播放、通知栏控制 |
+| Windows | 桌面客户端，与本项目功能全面对接，支持托盘运行、全局快捷键 |
 
-## Home Assistant 接入
+## 关联项目
 
 | 仓库 | 类型 | 作用 |
 |------|------|------|
+| [mf-ma](https://github.com/ray5378/mf-ma) | Music Assistant sidecar 镜像 | 官方 MA 镜像原样不动，启动前注入一层薄兼容 shim，承担 MF 的设备推流（AirPlay / DLNA / Sendspin） |
 | [hass-musicflow](https://github.com/ray5378/hass-musicflow) | HACS 集成 | 将 DLNA 设备与播放组变为 `media_player` 实体 |
-| [hass-musicflow-card](https://github.com/ray5378/hass-musicflow-card) | HACS 前端卡片 | 原生 HA 卡片 媒体功能全面接入,需搭配上面的HACS集成使用  卡片样式 |
+| [hass-musicflow-card](https://github.com/ray5378/hass-musicflow-card) | HACS 前端卡片 | HA 原生风格媒体卡片，全面接入本项目媒体功能，需搭配上面的 HACS 集成使用 |
+
+**mf-ma** 是基于官方 [Music Assistant](https://github.com/music-assistant/server) 镜像构建的 sidecar：MA 升级时只需替换基础镜像 tag 重新构建，MusicFlow 主镜像无需改动。shim 让 MA 通过 MF 的 `/rest/membuf/` 接口取流，同时保留 MA 自身的「解码 → DSP → 编码」输出链路。按 `SPEC.md` 的口径，MA 是 MF 唯一的播放器推流后端，MF 自身不直接向设备推流。
 
 服务端通过 mDNS 广播 `_musicflow._tcp.local.`，HA 侧可自动发现。
 
-## 同曲多源组
-
-同一首歌可能同时存在于本地 / WebDAV 曲库与插件平台（QQ 音乐 / 网易云等），服务端按「规范化标题 + 歌手 + 专辑一致 + 时长差 ≤ 1 秒」归为同曲多源组（`songs.group_id` / `group_key`），组内优先级 local > webdav > web。
-
-各端对该组的一致行为：
-
-- **Web 前端 / 客户端 / HA 卡片**：列表合并展示（主行 = 组内核心曲库源，带「本地 +N」来源徽标），组内成员行折叠隐藏；
-- **播放优选**：所有播放入口自动落到组内 local / WebDAV 源——
-  - `/v1/play`（HA 集成媒体播放）按组内优先级选主源；
-  - `/rest/stream`（客户端 / 媒体面板流播）在设置 `playback.preferLocal`（默认开）下自动切换本地源；
-  - 客户端 / 卡片在入队前还按 `sources[0]` 再选一次，双保险；
-- **封面回退链**：歌曲自带封面（`so-<id>`）→ 专辑封面（`al-<albumId>`），专辑无封面时 `getCoverArt` 取同专辑首个带封面曲目，成员行与主行同规则。
-
-分组规则调整后需对存量数据重算一次分组（一次性本地脚本，用完即删，故不随仓库分发），见对应发布记录。
-
 ## 文档导航
+
+完整的文档路由与清单见 [docs/README.md](docs/README.md)，常用入口如下：
 
 | 文档 | 适合谁 |
 |------|--------|
@@ -137,9 +123,9 @@ networks: {}
 | [API 参考](docs/API.md) | 对接集成的开发者 |
 | [服务端预探测](docs/PRE_PROBE.md) | 想了解「三条链路共用一套判活/跳源」的人 |
 | [播放换源](docs/SOURCE_SWAP.md) | 想了解多源自动替换匹配规则的人 |
-| `进程模型与隔离规划`（旧文档已清理） | 想了解主/子进程边界与「该不该进程化」判定标准的人 |
 | [插件沙箱限制](docs/sandbox-limits-and-plan.md) | 想了解沙箱能力边界与已知限制的人 |
 | [开发指南](docs/DEVELOPER.md) | 扩展/修改本项目的开发者 |
+| [工程规范](SPEC.md) | 想了解编码、日志与测试铁律的人 |
 | [贡献指南](CONTRIBUTING.md) | 想提交代码的开发者 |
 | [插件市场仓库](https://github.com/ray5378/MusicFlow-plugins) | 想发布插件的人 |
 
