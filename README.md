@@ -30,9 +30,6 @@ services:
     #     - 46400:46400
     # host 网络仅 Linux 支持;Docker Desktop(macOS/Windows)上多播不可用。
     network_mode: host
-    environment:
-      # 时区(与下方 volumes 的 /usr/share/zoneinfo 挂载配合生效)
-      - TZ=Asia/Shanghai
     volumes:
       # 数据与缓存目录(宿主 ./data 挂到容器 /app/backend/data,与镜像 entrypoint 一致):
       #   musicflow.db      —— SQLite 主库(歌曲/歌单/设置)
@@ -56,9 +53,8 @@ services:
       - ./MUSIC/DOWNLOAD:/MUSIC/DOWNLOAD
       - ./MUSIC/DOWNLOADCACHE:/MUSIC/DOWNLOADCACHE
       - ./MUSIC/LOSSLESS:/MUSIC/LOSSLESS
-      # 时区库:镜像无 tzdata。TZ=Asia/Shanghai(见 environment)指定时区名,
-      # 这里挂宿主机时区库让系统层/C 库/子进程能解析它;显式设了 TZ 后无需再挂 /etc/localtime。
-      - /usr/share/zoneinfo:/usr/share/zoneinfo:ro
+      # 时区:镜像无 tzdata,挂载宿主机 /etc/localtime(跟随宿主机时区)
+      - /etc/localtime:/etc/localtime:ro
 
 networks: {}
 ```
