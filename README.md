@@ -31,6 +31,7 @@ services:
     # host 网络仅 Linux 支持;Docker Desktop(macOS/Windows)上多播不可用。
     network_mode: host
     environment:
+      # 时区(与下方 volumes 的 /usr/share/zoneinfo 挂载配合生效)
       - TZ=Asia/Shanghai
     volumes:
       # 数据与缓存目录(宿主 ./data 挂到容器 /app/backend/data,与镜像 entrypoint 一致):
@@ -55,12 +56,8 @@ services:
       - ./MUSIC/DOWNLOAD:/MUSIC/DOWNLOAD
       - ./MUSIC/DOWNLOADCACHE:/MUSIC/DOWNLOADCACHE
       - ./MUSIC/LOSSLESS:/MUSIC/LOSSLESS
-      # 容器时区:镜像无 tzdata,需挂载宿主机时区文件。
-      #   /etc/localtime         —— 系统默认时区(date 等命令/C 库)
-      #   /usr/share/zoneinfo    —— 完整时区库,让 TZ=Asia/Shanghai 在系统层可被解析;
-      #                             应用层的 toLocaleString 等也依赖它
-      # 只挂 TZ 环境变量不挂这两项,原生层时区会回退到 UTC。
-      - /etc/localtime:/etc/localtime:ro
+      # 时区库:镜像无 tzdata。TZ=Asia/Shanghai(见 environment)指定时区名,
+      # 这里挂宿主机时区库让系统层/C 库/子进程能解析它;显式设了 TZ 后无需再挂 /etc/localtime。
       - /usr/share/zoneinfo:/usr/share/zoneinfo:ro
 
 networks: {}
