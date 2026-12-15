@@ -12,6 +12,7 @@ import { createLogger } from "../utils/logger.js";
 import { ensureSongCountColumn } from "./songCountColumn.js";
 import { ensureStudyColumns } from "./studyColumns.js";
 import { ensureSongsFts } from "./songsFts.js";
+import { ensureSongSearchText } from "./songSearchText.js";
 
 const dataDir = getDataDir();
 if (!fs.existsSync(dataDir)) {
@@ -897,6 +898,8 @@ export function initDatabase() {
 
   // 歌曲搜索 FTS5 索引(trigram):建表/建触发器,旧库首次升级时一次性 rebuild。
   ensureSongsFts(sqlite);
+  // 短查询(1~2 字)窄表索引:trigram 不支持 2 字,用 song_search_text 预筛避免宽表全扫。
+  ensureSongSearchText(sqlite);
 
   // Seed DB rows for every registered plugin (manifest-driven, idempotent).
   // Deferred require-style import: the registry imports `db` from this module,

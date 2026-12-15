@@ -42,7 +42,7 @@ import {
   users,
 } from "./shared.js";
 import { translate } from "../../i18n.js";
-import { songsFtsMatchCondition } from "../../utils/searchFts.js";
+import { songsSearchPrefilterCondition } from "../../utils/searchFts.js";
 
 // ==================== 列表查询的可复用实现 ====================
 // 把「歌曲/专辑/艺术家」列表处理器的查询实现从路由中抽出为「入参即原始 query
@@ -109,10 +109,10 @@ export function buildSongsPage(qp: {
   if (query) {
     const q = `%${query}%`;
     conds.push(or(like(songs.title, q), like(songs.artist, q), like(songs.album, q)));
-    // FTS5 trigram 预筛(3 字及以上且不含 LIKE 通配符时):把候选行从全表降到命中集;
-    // 上面的 LIKE 条件仍保留做最终语义校验,所以结果与纯 LIKE 完全一致。
-    const ftsCond = songsFtsMatchCondition(query);
-    if (ftsCond) conds.push(ftsCond);
+    // FTS5 trigram（3 字及以上）+ 窄表（1~2 字）预筛：把候选行从全表降到命中集；
+    // 上面的 LIKE 条件仍保留做最终语义校验，所以结果与纯 LIKE 完全一致。
+    const prefilterCond = songsSearchPrefilterCondition(query);
+    if (prefilterCond) conds.push(prefilterCond);
   }
   const where = conds.length > 0 ? (conds.length === 1 ? conds[0] : and(...conds)) : undefined;
   // 最近添加模式最多只取 500 首（超出部分不算在总数内）

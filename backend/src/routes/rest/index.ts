@@ -58,7 +58,7 @@ import type { FadeConfig } from "../../services/audio/fades.js";
 import type { FlowItem, FlowItemResolved } from "../../services/audio/flow.js";
 import type { PipelineChannel } from "../../services/audio/pipelineSwitches.js";
 import { createLogger } from "../../utils/logger.js";
-import { songsFtsMatchCondition } from "../../utils/searchFts.js";
+import { songsSearchPrefilterCondition } from "../../utils/searchFts.js";
 import { sendToUser } from "../../services/ws/index.js";
 import { getPlaybackSpeed } from "../../services/player/playbackSpeed.js";
 
@@ -905,8 +905,8 @@ const searchHandler = (c: any) => {
       eq(songs.kind, "music"),
       or(like(songs.title, q), like(songs.artist, q), like(songs.album, q)),
     ];
-    const ftsCond = songsFtsMatchCondition(query);
-    if (ftsCond) songConds.push(ftsCond);
+    const prefilterCond = songsSearchPrefilterCondition(query);
+    if (prefilterCond) songConds.push(prefilterCond);
     foundSongs = db.select().from(songs)
       .where(and(...songConds))
       .orderBy(asc(songs.title), asc(songs.id))

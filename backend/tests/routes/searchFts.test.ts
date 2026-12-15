@@ -1,6 +1,7 @@
-// ==================== 搜索 FTS5 trigram 预筛(2026-12-15) ====================
-// 3 字及以上查询走 songs_fts 预筛 + 原 LIKE 条件二次校验;结果必须与纯 LIKE 一致。
-// 同时锁定:写入(INSERT/UPDATE/DELETE)由触发器同步索引;短查询与含通配符查询回退 LIKE。
+// ==================== 搜索 FTS5 trigram + 短查询窄表预筛(2026-12-15/16) ====================
+// 3 字及以上查询走 songs_fts 预筛，1~2 字走 song_search_text 窄表预筛；两者都保留原
+// LIKE 条件二次校验，结果必须与纯 LIKE 一致。同时锁定写入(INSERT/UPDATE/DELETE)由触发器
+// 同步索引；含 LIKE 通配符查询回退 LIKE。
 import "../plugins/_env.js";
 
 import { describe, it, expect, beforeAll } from "vitest";
@@ -11,6 +12,7 @@ import { users } from "../../src/db/schema.js";
 import { eq } from "drizzle-orm";
 import { authMiddleware } from "../../src/middleware/auth.js";
 import { apiRoutes } from "../../src/routes/api/index.js";
+import { songsShortQueryCondition } from "../../src/utils/searchFts.js";
 
 const app = new Hono();
 app.use("/rest/api/*", authMiddleware);
@@ -40,6 +42,10 @@ beforeAll(() => {
   }
   const ready = sqlite.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type='table' AND name='songs_fts'").get();
   expect(ready).toBeTruthy();
+  const shortReady = sqlite.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type='table' AND name='song_search_text'").get();
+  expect(shortReady).toBeTruthy();
+  const marker = sqlite.prepare("SELECT value FROM settings WHERE key='db.song_search_text_v1'").get() as { value?: string } | undefined;
+  expect(marker?.value).toBe("1");
   const ins = sqlite.prepare(
     "INSERT INTO songs (id, title, artist, album, path, kind, created_at) VALUES (?, ?, ?, ?, ?, 'music', ?)",
   );
@@ -68,24 +74,45 @@ describe("搜索 FTS5 预筛", () => {
     expect(ids).not.toContain(`${TAG}-2`);
   });
 
-  it("UPDATE/DELETE 由触发器同步 FTS 索引", async () => {
+  it("UPDATE/DELETE 由触发器同步 FTS 与短查询索引", async () => {
     sqlite.prepare("UPDATE songs SET title = ? WHERE id = ?").run("更新之后的新标题", `${TAG}-3`);
     const oldBody = await call(`/v1/songs?query=${encodeURIComponent("可修改的")}&pageSize=50`);
     expect(oldBody.items.map((x: any) => x.id)).not.toContain(`${TAG}-3`);
     const newBody = await call(`/v1/songs?query=${encodeURIComponent("更新之后的")}&pageSize=50`);
     expect(newBody.items.map((x: any) => x.id)).toContain(`${TAG}-3`);
+    const shortBody = await call(`/v1/songs?query=${encodeURIComponent("更新")}&pageSize=50`);
+    expect(shortBody.items.map((x: any) => x.id)).toContain(`${TAG}-3`);
 
     sqlite.prepare("DELETE FROM songs WHERE id = ?").run(`${TAG}-3`);
     const afterDel = await call(`/v1/songs?query=${encodeURIComponent("更新之后的")}&pageSize=50`);
     expect(afterDel.items.map((x: any) => x.id)).not.toContain(`${TAG}-3`);
+    const shortAfterDel = await call(`/v1/songs?query=${encodeURIComponent("更新")}&pageSize=50`);
+    expect(shortAfterDel.items.map((x: any) => x.id)).not.toContain(`${TAG}-3`);
   });
 
-  it("2 字查询回退 LIKE(trigram 不生效但结果正确)", async () => {
+  it("2 字查询走窄表预筛,结果与纯 LIKE 一致", async () => {
+    expect(songsShortQueryCondition("量子")).not.toBeNull();
     const body = await call(`/v1/songs?query=${encodeURIComponent("量子")}&pageSize=50`);
-    expect(body.items.map((x: any) => x.id)).toContain(`${TAG}-2`);
+    const ids = body.items.map((x: any) => x.id);
+    expect(ids).toContain(`${TAG}-1`);
+    expect(ids).toContain(`${TAG}-2`);
+    const both = sqlite.prepare(
+      "SELECT COUNT(*) AS n FROM songs WHERE kind='music' AND (title LIKE ? OR artist LIKE ? OR album LIKE ?)",
+    ).get("%量子%", "%量子%", "%量子%") as { n: number };
+    expect(body.total).toBe(both.n);
+  });
+
+  it("1 字查询走窄表预筛,结果与纯 LIKE 一致", async () => {
+    const body = await call(`/v1/songs?query=${encodeURIComponent("量")}&pageSize=50`);
+    expect(body.items.map((x: any) => x.id)).toContain(`${TAG}-1`);
+    const both = sqlite.prepare(
+      "SELECT COUNT(*) AS n FROM songs WHERE kind='music' AND (title LIKE ? OR artist LIKE ? OR album LIKE ?)",
+    ).get("%量%", "%量%", "%量%") as { n: number };
+    expect(body.total).toBe(both.n);
   });
 
   it("含 LIKE 通配符的查询回退 LIKE,不被 FTS 误筛", async () => {
+    expect(songsShortQueryCondition("量%")).toBeNull();
     const body = await call(`/v1/songs?query=${encodeURIComponent("别的%歌名")}&pageSize=50`);
     expect(body.items.map((x: any) => x.id)).toContain(`${TAG}-2`);
   });
