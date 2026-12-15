@@ -1861,3 +1861,80 @@ describe("tag-provider — QQ 详情时长回退与 HTTP 边界（覆盖率补�
     expect((await tagProviderPlugin.searchMetadata(host, SONG))?.platform).toBe("kugou");
   });
 });
+
+
+// ==================== 2026-12-16：F3 失败负缓存 / 同曲能力共享 ====================
+describe("tag-provider — 失败负缓存(F3)", () => {
+  it("干净空结果进入 90s 负缓存：同曲三能力在同一窗口内不重复打上游", async () => {
+    const host = makeHost({ qqEmpty: true, nsEmpty: true });
+    expect(await tagProviderPlugin.searchMetadata(host, SONG)).toBeNull();
+    const n1 = host.calls.length;
+    expect(n1).toBeGreaterThan(0);
+    // 第二次 metadata 直接命中能力级负缓存
+    expect(await tagProviderPlugin.searchMetadata(host, SONG)).toBeNull();
+    expect(host.calls.length).toBe(n1);
+    // 同曲封面/歌词共享 resolveBest 的负缓存,也不再发起任何请求
+    expect(await tagProviderPlugin.searchCover(host, SONG)).toBeNull();
+    expect(await tagProviderPlugin.searchLyrics(host, SONG)).toBeNull();
+    expect(host.calls.length).toBe(n1);
+  });
+
+  it("瞬时故障(超时/空响应)只做 5s 极短退避：5s 后允许重试", async () => {
+    vi.useFakeTimers();
+    try {
+      const host = routeHost({ nullFor: [F_QQ_SEARCH, F_NS_SEARCH, F_KG_SEARCH, F_KW_SEARCH] });
+      expect(await tagProviderPlugin.searchMetadata(host, SONG)).toBeNull();
+      const n1 = host.calls.length;
+      expect(n1).toBeGreaterThan(0);
+      expect(await tagProviderPlugin.searchMetadata(host, SONG)).toBeNull();
+      expect(host.calls.length).toBe(n1); // 5s 退避窗口内不打上游
+      await vi.advanceTimersByTimeAsync(6000);
+      expect(await tagProviderPlugin.searchMetadata(host, SONG)).toBeNull();
+      expect(host.calls.length).toBeGreaterThan(n1); // 瞬时故障不被固化成长期无结果
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("成功结果不受负缓存影响；reset 后负缓存清空可重新请求", async () => {
+    const host = makeHost();
+    expect((await tagProviderPlugin.searchMetadata(host, SONG))?.platform).toBe("qq");
+    __resetTagProviderMemo();
+    const clean = makeHost({ qqEmpty: true, nsEmpty: true });
+    expect(await tagProviderPlugin.searchMetadata(clean, SONG)).toBeNull();
+    const n = clean.calls.length;
+    __resetTagProviderMemo();
+    expect(await tagProviderPlugin.searchMetadata(clean, SONG)).toBeNull();
+    expect(clean.calls.length).toBeGreaterThan(n);
+  });
+});
+
+
+// ==================== 2026-12-16：F5 专辑共识复用全平台候选 ====================
+describe("tag-provider — 专辑共识复用全平台候选(F5)", () => {
+  it("先 searchMetadata(已走全平台搜索) 再 searchAlbumConsensus:不再重复打 4 平台搜索", async () => {
+    const host = routeHost({
+      map: {
+        [F_QQ_SEARCH]: SEARCH_EMPTY,
+        [F_NS_SEARCH]: NS_SEARCH,
+        [F_KG_SEARCH]: {
+          data: {
+            lists: [{ FileHash: "H1", SongName: "告白气球", SingerName: "周杰伦", AlbumName: "周杰伦的床边故事", Duration: 215 }],
+          },
+        },
+        [F_KW_SEARCH]: { abslist: [] },
+      },
+    });
+    const meta = await tagProviderPlugin.searchMetadata(host, SONG);
+    expect(meta).toBeTruthy();
+    const searchCalls = () =>
+      host.calls.filter((u: string) =>
+        /search_for_qq_cp|cloudsearch\/pc|complexsearch\.kugou\.com|search\.kuwo\.cn\/r\.s/.test(u),
+      ).length;
+    const before = searchCalls();
+    expect(before).toBeGreaterThan(0);
+    const cons = await tagProviderPlugin.searchAlbumConsensus!(host, SONG);
+    expect(cons?.album).toBe("周杰伦的床边故事");
+    expect(searchCalls()).toBe(before); // 复用 all: 缓存,无新增搜索请求
+  });
+});

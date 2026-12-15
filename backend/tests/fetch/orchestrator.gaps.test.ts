@@ -878,23 +878,30 @@ describe("orchestrator — 缺口补齐", () => {
     expect(r.warnings.some((w) => w.includes("点名入库失败"))).toBe(true);
   });
 
-  it("G29. 源故障保护：缺 attemptKey 的失败项跳过回滚；回滚抛错只告警；死链清理抛错只告警", async () => {
+  it("G29. 源故障保护：回滚抛错只告警；死链清理抛错只告警；上游失效不触发清理", async () => {
     const rollback = vi.fn(() => {
       throw new Error("回滚 boom");
     });
     const purge = vi.fn(() => ({ purged: 0 }));
     const deps = makeDeps({
-      // 前 101 首均为合法 target 但取链为空 → A 类永久失败；attemptKey = target.id。
-      collectCandidates: async () => [],
+      // C1 后永久失效只认 INTEGRITY_FAILED：101 首全部完整性失败 → 触发 0/100 保护。
+      collectCandidates: async () => [
+        cand({ id: "c", url: "http://h/a.mp3", container: "mp3", bitrateKbps: 320 }),
+      ],
+      // 下载阶段直接抛 INTEGRITY_FAILED（免去 100 次真实文件下载，语义与校验失败一致）。
+      downloadToFile: (async () => {
+        const e = new Error("坏文件") as Error & { code: string };
+        e.code = "INTEGRITY_FAILED";
+        throw e;
+      }) as never,
       rollbackPermanentFailure: rollback,
       purgeDeadSongs: purge,
     });
-    const targets: Array<FetchTarget | null> = [
-      ...Array.from({ length: 100 }, () => null), // 无 target → attemptKey undefined
-      tgt({ id: "t101", title: "T101" }), // 有 attemptKey → 回滚（虽抛错但被吞）
-    ];
+    const targets: Array<FetchTarget | null> = Array.from({ length: 101 }, (_, i) =>
+      tgt({ id: `t${i}`, title: `T${i}` }),
+    );
     const r = await run({ targets: targets as never, sourceId: "src-1", deps });
-    expect(rollback).toHaveBeenCalledTimes(1); // 仅带 attemptKey 的那一首
+    expect(rollback).toHaveBeenCalledTimes(101); // 每首误加计数都退回（抛错被吞并告警）
     expect(r.warnings.some((w) => w.includes("源故障保护回滚失败"))).toBe(true);
     expect(r.purge).toBeUndefined(); // 触发源故障保护 → 跳过清理
 

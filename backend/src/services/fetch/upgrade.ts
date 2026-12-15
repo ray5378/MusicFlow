@@ -20,7 +20,7 @@
 // （迁移库行 / 处置文件）各自 try/catch，失败只返回 warning，**绝不抛**。
 import { copyFileSync, existsSync, mkdirSync, readdirSync, renameSync, rmdirSync, statSync, unlinkSync } from "node:fs";
 import * as path from "node:path";
-import { eq, and, like } from "drizzle-orm";
+import { eq, and, gte, lt } from "drizzle-orm";
 import { db, sqlite } from "../../db/index.js";
 import { songs, albums } from "../../db/schema.js";
 import { applyAlbumConsensus, extractMetadataLocal, upsertSong } from "../source/scanner.js";
@@ -199,7 +199,7 @@ export function collectUpgradeSongs(sourceIds: string[]): UpgradeSongRow[] {
           sourceData: songs.sourceData,
         })
         .from(songs)
-        .where(and(eq(songs.type, "local"), like(songs.path, `l:${sid}:%`)))
+        .where(and(eq(songs.type, "local"), gte(songs.path, `l:${sid}:`), lt(songs.path, `l:${sid};`)))
         .all();
     } catch {
       continue; // 单个源查询失败不影响其它源
@@ -236,6 +236,32 @@ export function collectUpgradeSongs(sourceIds: string[]): UpgradeSongRow[] {
  * 与全库下载的 `pending = total - cooled` 保持一致。total 仍然单调递减（成功洗版会迁出），
  * 想表达「总量」时看 total，想表达「这轮还能洗多少」时看 belowBar。
  */
+// 2026-12-16(性能):统计快路径此前用 `path LIKE 'l:<sid>:%'`(无法走 idx_songs_path,
+// 240 采样 countUpgradePlanStats 2.9s/30%;每次设置页/建批都重算),且合计再跑一遍
+// attempts JOIN。现改为:
+//   ① 路径前缀改区间谓词 `path >= 'l:<sid>:' AND path < 'l:<sid>;'`(命中 idx_songs_path);
+//   ② 结果加 5s 缓存,用连接级 total_changes() 写探针判定失效(任何 songs/attempts 写入
+//      或测试直写 SQL 都会使探针变化 → 立即重算,保持写后可见);超过 5s 也重算(冷却窗口随时间漂移)。
+const UPGRADE_STATS_TTL_MS = 5_000;
+let upChangesStmt: { get(): unknown } | null = null;
+
+function dbChanges(): number {
+  try {
+    if (!upChangesStmt) upChangesStmt = sqlite.prepare("SELECT total_changes() AS n") as unknown as { get(): unknown };
+    return Number((upChangesStmt.get() as { n?: number } | undefined)?.n) || 0;
+  } catch {
+    upChangesStmt = null;
+    return -1;
+  }
+}
+
+let upgradeStatsCache: {
+  key: string;
+  changes: number;
+  at: number;
+  value: { total: number; attempted: number; cooled: number; belowBar: number };
+} | null = null;
+
 export function countUpgradePlanStats(
   sourceIds: string[],
   cfg: FetchConfig,
@@ -246,23 +272,36 @@ export function countUpgradePlanStats(
   ensureUpgradeAttemptsTable();
   if (ids.length === 0) return { total: 0, attempted: 0, cooled: 0, belowBar: 0 };
 
+  const cooldownDays = Math.min(
+    365,
+    Math.max(1, Math.floor(cfg.upgradeCooldownDays > 0 ? cfg.upgradeCooldownDays : 30)),
+  );
+  const cacheKey = `${ids.join("\u0001")}|${cooldownDays}`;
+  const changes = dbChanges();
+  const now = Date.now();
+  if (
+    upgradeStatsCache &&
+    upgradeStatsCache.key === cacheKey &&
+    upgradeStatsCache.changes === changes &&
+    now - upgradeStatsCache.at < UPGRADE_STATS_TTL_MS
+  ) {
+    return { ...upgradeStatsCache.value };
+  }
+
   let total = 0;
-  const cnt = sqlite.prepare("SELECT COUNT(*) AS n FROM songs WHERE type = 'local' AND path LIKE ?");
+  const cnt = sqlite.prepare("SELECT COUNT(*) AS n FROM songs WHERE type = 'local' AND path >= ? AND path < ?");
   for (const sid of ids) {
     try {
-      total += Number((cnt.get(`l:${sid}:%`) as any)?.n ?? 0);
+      total += Number((cnt.get(`l:${sid}:`, `l:${sid};`) as any)?.n ?? 0);
     } catch {
       continue; // 单源查询失败不影响其它源（对齐 collectUpgradeSongs 的容错层级）
     }
   }
 
-  const cooldownDays = Math.min(
-    365,
-    Math.max(1, Math.floor(cfg.upgradeCooldownDays > 0 ? cfg.upgradeCooldownDays : 30)),
-  );
   // attempted_at 统一是 new Date().toISOString()（定宽 UTC），字符串比较等价于时间比较。
-  const cutoff = new Date(Date.now() - cooldownDays * 86_400_000).toISOString();
-  const where = ids.map(() => "(s.type = 'local' AND s.path LIKE ?)").join(" OR ");
+  const cutoff = new Date(now - cooldownDays * 86_400_000).toISOString();
+  const where = ids.map(() => "(s.type = 'local' AND s.path >= ? AND s.path < ?)").join(" OR ");
+  const rangeArgs = ids.flatMap((sid) => [`l:${sid}:`, `l:${sid};`]);
   const row = sqlite
     .prepare(
       `SELECT COUNT(*) AS attempted,
@@ -271,11 +310,13 @@ export function countUpgradePlanStats(
          JOIN songs s ON s.id = a.song_id
         WHERE ${where}`,
     )
-    .get(cutoff, ...ids.map((sid) => `l:${sid}:%`)) as any;
+    .get(cutoff, ...rangeArgs) as any;
   const attempted = Number(row?.attempted ?? 0);
   const cooled = Number(row?.cooled ?? 0);
   // belowBar = 本轮可洗 = total - cooled（与全库下载 pending 同口径）；建批预记冷却 → 立刻下降。
-  return { total, attempted, cooled, belowBar: Math.max(0, total - cooled) };
+  const value = { total, attempted, cooled, belowBar: Math.max(0, total - cooled) };
+  upgradeStatsCache = { key: cacheKey, changes, at: now, value };
+  return { ...value };
 }
 
 /**
@@ -319,36 +360,11 @@ export function buildUpgradePlan(
     };
   }
 
-  const rows = collectUpgradeSongs(sourceIds);
-  const total = rows.length;
   const upQ = buildUpgradeQuality(cfg.quality);
 
   // 冷却过滤：N 天内尝试过（无论成败）的歌自动跳过；显式 songIds 视为用户点名重试，绕过冷却。
   const cooldownDays = Math.min(365, Math.max(1, Math.floor(cfg.upgradeCooldownDays > 0 ? cfg.upgradeCooldownDays : 30)));
-  const attemptedAt = collectUpgradeAttemptedAt();
   const nowMs = Date.now();
-  let cooled = 0;
-  // 候选 = 目标目录全部（不再按「有效码率 < 洗版目标门槛」筛选，见函数头注释）；
-  // 唯一的排除项是冷却期：N 天内尝试过（无论成败）的歌本轮跳过。
-  const belowAll = rows.filter((r) => {
-    const at = attemptedAt.get(r.id);
-    if (at) {
-      const t = Date.parse(at);
-      if (Number.isFinite(t) && nowMs - t < cooldownDays * 86_400_000) {
-        cooled += 1;
-        return false;
-      }
-    }
-    return true;
-  });
-  // 本轮可洗数（= 目标目录里不在冷却期内的歌）；显式 songIds 点名时仍按全量统计口径给出。
-  // 与冷却窗口联动：建批预记冷却后立刻下降，冷却过期后自然回升。
-  const belowBar = Math.max(0, total - cooled);
-  // 已尝试（任何时间在册，不受冷却窗口限制）——供设置页「已尝试 N 首」统计。
-  const attempted = rows.reduce((n, r) => n + (attemptedAt.has(r.id) ? 1 : 0), 0);
-
-  const pool = wanted ? rows.filter((r) => wanted.has(r.id)) : belowAll;
-
   const offRaw = opts?.offset;
   const offset = typeof offRaw === "number" && Number.isFinite(offRaw) && offRaw > 0 ? Math.floor(offRaw) : 0;
   const limRaw = opts?.limit;
@@ -356,22 +372,108 @@ export function buildUpgradePlan(
     ? Math.floor(limRaw)
     : (cfg.upgradeBatchLimit > 0 ? cfg.upgradeBatchLimit : 20);
 
-  const sliced = pool.slice(offset, offset + limit);
-  const truncated = offset + sliced.length < pool.length;
+  // 统计四项统一走 SQL 快路径（已带 5s 写探针缓存），与旧「全量 materialize 再 JS 过滤」口径等价
+  // （statsOnly 路径与本路径共用同一函数，测试锁死二者一致）。
+  const stats = countUpgradePlanStats(sourceIds, cfg);
+  const { total, attempted, cooled, belowBar } = stats;
 
-  const items: UpgradePlanItem[] = sliced.map((r) => ({
-    songId: r.id,
-    title: r.title,
-    artist: r.artist,
-    album: r.album,
-    suffix: r.suffix,
-    bitrateKbps: Math.round(upgradeBaselineKbps(r)),
-    durationSec: r.durationSec,
-    path: r.path,
-    reason: isBelowUpgradeBar(r, upQ).reason,
-    sourceData: r.sourceData,
-  }));
+  const items: UpgradePlanItem[] = [];
+  let truncated = false;
 
+  if (wanted) {
+    // 点名重试（songIds）：少见路径，保留原全量过滤逻辑（顺序/语义零改动）。
+    const rows = collectUpgradeSongs(sourceIds);
+    const pool = rows.filter((r) => wanted.has(r.id));
+    const sliced = pool.slice(offset, offset + limit);
+    truncated = offset + sliced.length < pool.length;
+    for (const r of sliced) {
+      items.push({
+        songId: r.id,
+        title: r.title,
+        artist: r.artist,
+        album: r.album,
+        suffix: r.suffix,
+        bitrateKbps: Math.round(upgradeBaselineKbps(r)),
+        durationSec: r.durationSec,
+        path: r.path,
+        reason: isBelowUpgradeBar(r, upQ).reason,
+        sourceData: r.sourceData,
+      });
+    }
+    return { sourceIds, total, attempted, belowBar, cooled, truncated, items };
+  }
+
+  // 2026-12-16(性能):常规明细路径不再把目标目录全部行(生产 2.1 万首)materialize 成 JS 对象、
+  // 再把 attempts 全表(2.4 万行)读成 Map 做冷却过滤(240 采样 buildUpgradePlan limit20 322ms)。
+  // 现按源用 SQL 直接分页:冷却过滤下推到 `NOT EXISTS(... attempted_at > cutoff)`,
+  // 仅取当前页 `LIMIT ? OFFSET ?`(ORDER BY rowid 与旧全表扫描顺序一致)。
+  ensureUpgradeAttemptsTable();
+  const dedupIds = [...new Set(sourceIds.filter((s) => typeof s === "string" && s))];
+  const cutoff = new Date(nowMs - cooldownDays * 86_400_000).toISOString();
+  const belowWhere =
+    "s.type = 'local' AND s.path >= ? AND s.path < ? " +
+    "AND NOT EXISTS (SELECT 1 FROM fetch_upgrade_attempts a WHERE a.song_id = s.id AND a.attempted_at > ?)";
+  const countStmt = sqlite.prepare(`SELECT COUNT(*) AS n FROM songs s WHERE ${belowWhere}`);
+  const pageStmt = sqlite.prepare(
+    "SELECT s.id AS id, s.path AS path, s.title AS title, s.artist AS artist, s.album AS album, " +
+      "s.suffix AS suffix, s.bit_rate AS bitRate, s.duration AS duration, s.size AS size, " +
+      "s.source_data AS sourceData " +
+      `FROM songs s WHERE ${belowWhere} ORDER BY s.rowid LIMIT ? OFFSET ?`,
+  );
+  let remaining = limit;
+  let skip = offset;
+  for (const sid of dedupIds) {
+    if (remaining <= 0) break;
+    const lo = `l:${sid}:`;
+    const hi = `l:${sid};`;
+    if (skip > 0) {
+      let n = 0;
+      try {
+        n = Number((countStmt.get(lo, hi, cutoff) as { n?: number } | undefined)?.n) || 0;
+      } catch {
+        n = 0;
+      }
+      if (skip >= n) {
+        skip -= n;
+        continue;
+      }
+    }
+    let raw: any[] = [];
+    try {
+      raw = pageStmt.all(lo, hi, cutoff, remaining, skip) as any[];
+    } catch {
+      raw = [];
+    }
+    skip = 0;
+    for (const r of raw) {
+      const row: UpgradeSongRow = {
+        id: String(r.id ?? ""),
+        path: String(r.path ?? ""),
+        title: String(r.title ?? ""),
+        artist: String(r.artist ?? ""),
+        album: String(r.album ?? ""),
+        suffix: String(r.suffix ?? ""),
+        bitRate: Number(r.bitRate ?? 0),
+        durationSec: Number(r.duration ?? 0),
+        size: Number(r.size ?? 0),
+        sourceData: String(r.sourceData ?? ""),
+      };
+      items.push({
+        songId: row.id,
+        title: row.title,
+        artist: row.artist,
+        album: row.album,
+        suffix: row.suffix,
+        bitrateKbps: Math.round(upgradeBaselineKbps(row)),
+        durationSec: row.durationSec,
+        path: row.path,
+        reason: isBelowUpgradeBar(row, upQ).reason,
+        sourceData: row.sourceData,
+      });
+    }
+    remaining -= raw.length;
+  }
+  truncated = offset + items.length < belowBar;
   return { sourceIds, total, attempted, belowBar, cooled, truncated, items };
 }
 
@@ -544,6 +646,22 @@ export interface MigrateResult {
   migrated: boolean;
   removedRowId?: string;
   warnings: string[];
+  /** 本次迁移涉及的专辑/源（供批量调用方在批末统一重算计数，见 recomputeUpgradeCounters）。 */
+  albumIds?: Array<string | null | undefined>;
+  sourceIds?: string[];
+}
+
+/** 批末一次性重算迁移影响的专辑计数与源曲目数（去重后各算一次）。
+ *  批量迁移（orchestrator flush）逐首调用 migrateUpgradedSong({deferCounters:true}),
+ *  最后调用本函数 —— 100 首只需 2 次源计数而非 200+ 次（240 实测 21ms/首 → 批均摊亚毫秒）。 */
+export function recomputeUpgradeCounters(
+  albumIds: Array<string | null | undefined>,
+  sourceIds: string[],
+): void {
+  recomputeAlbumCounts(albumIds);
+  for (const sid of [...new Set(sourceIds.filter((s): s is string => typeof s === "string" && !!s))]) {
+    recomputeSourceSongCount(sid);
+  }
 }
 
 /** 需要从新行拷到旧行的元数据列（不含 id/group/createdAt/playCount —— 那些保留旧行原值）。 */
@@ -602,6 +720,8 @@ export async function migrateUpgradedSong(args: {
    * （见 rewriteSourceDataForOrigin）；不给 = 老行为（source_data 不动）。
    */
   origin?: StreamOriginInfo;
+  /** true = 跳过逐首的专辑/源计数重算，由调用方批末调 recomputeUpgradeCounters（批量迁移提速）。 */
+  deferCounters?: boolean;
 }): Promise<MigrateResult> {
   const warnings: string[] = [];
   try {
@@ -662,19 +782,35 @@ export async function migrateUpgradedSong(args: {
       patch.sourceData = originRewrite.value;
     }
 
-    db.update(songs)
-      .set(patch as any)
-      .where(eq(songs.id, args.oldSongId))
-      .run();
-    db.delete(songs).where(eq(songs.id, newRow.id)).run();
-    // 删行会让扫描阶段算出的专辑计数多 1：修正旧行/新行涉及的专辑。
-    recomputeAlbumCounts([oldRow.albumId, newRow.albumId]);
-    // 迁移 = 一行从旧源挪到新源，曲目数不经过扫描就变了：两个源都重算一次。
     const oldSourceId = sourceIdOfSongPath(oldRow.path);
-    if (oldSourceId) recomputeSourceSongCount(oldSourceId);
-    recomputeSourceSongCount(args.newSourceId);
+    const defer = args.deferCounters === true;
+    // 单首迁移的多条写(UPDATE 旧行 + DELETE 新行 + 计数回写)包进一个事务：
+    // 既避免中途失败留下「两行并存/删了没改」的中间态，也省掉多次隐式提交开销。
+    sqlite.transaction(() => {
+      db.update(songs)
+        .set(patch as any)
+        .where(eq(songs.id, args.oldSongId))
+        .run();
+      db.delete(songs).where(eq(songs.id, newRow.id)).run();
+      if (!defer) {
+        // 删行会让扫描阶段算出的专辑计数多 1：修正旧行/新行涉及的专辑。
+        recomputeAlbumCounts([oldRow.albumId, newRow.albumId]);
+        // 迁移 = 一行从旧源挪到新源，曲目数不经过扫描就变了：两个源都重算一次。
+        if (oldSourceId) recomputeSourceSongCount(oldSourceId);
+        recomputeSourceSongCount(args.newSourceId);
+      }
+    })();
 
-    return { migrated: true, removedRowId: newRow.id, warnings };
+    const affectedSources: string[] = [];
+    if (oldSourceId) affectedSources.push(oldSourceId);
+    affectedSources.push(args.newSourceId);
+    return {
+      migrated: true,
+      removedRowId: newRow.id,
+      warnings,
+      albumIds: [oldRow.albumId, newRow.albumId],
+      sourceIds: affectedSources,
+    };
   } catch (e) {
     return { migrated: false, warnings: [`库行迁移失败: ${msgOf(e)}`] };
   }

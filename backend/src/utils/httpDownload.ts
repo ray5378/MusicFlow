@@ -284,10 +284,10 @@ async function assertUrlAllowed(
   try {
     addresses = await dnsLookupAll(hostname);
   } catch (e) {
-    throw new DownloadError("SSRF_BLOCKED", `主机 ${hostname} 解析失败: ${(e as Error).message}`);
+    throw new DownloadError("UPSTREAM_UNREACHABLE", `主机 ${hostname} 解析失败: ${(e as Error).message}`);
   }
   if (addresses.length === 0) {
-    throw new DownloadError("SSRF_BLOCKED", `主机 ${hostname} 解析结果为空`);
+    throw new DownloadError("UPSTREAM_UNREACHABLE", `主机 ${hostname} 解析结果为空`);
   }
   // 可信 CIDR 的二次判定：主机名（如 `nas.local`）解析到可信网段内 → 一并放行。
   // （字面 IP 的情形在前面 matchHostAllowlist 已经放行了。）

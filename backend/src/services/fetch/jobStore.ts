@@ -13,6 +13,7 @@ import { v4 as uuidv4 } from "uuid";
 import { db } from "../../db/index.js";
 import { fetchJobs } from "../../db/schema.js";
 import type { ItemStatus, TaskStatus, FetchErrorCode, CandidateQuality } from "./types.js";
+import { classifyFailureParty } from "./failureAttribution.js";
 
 /** items_json 元素：一首歌从取链到落盘的完整生命周期，重试只增 attempts 不增元素。 */
 export interface FetchJobItem {
@@ -60,6 +61,11 @@ export interface FetchJobCounts {
   added: number;
   updated: number;
   bytes: number;
+  /** 失败归因（C1）：upstreamFailed 上游源失效 / noEligibleResource 无达标资源 /
+   *  localFailed 我方本机故障。failed = 三者之和；旧任务在读取时按 items 补算。 */
+  upstreamFailed: number;
+  noEligibleResource: number;
+  localFailed: number;
 }
 
 /** 反序列化后的任务记录（对外形态）。 */
@@ -92,6 +98,9 @@ const ZERO_COUNTS: FetchJobCounts = {
   added: 0,
   updated: 0,
   bytes: 0,
+  upstreamFailed: 0,
+  noEligibleResource: 0,
+  localFailed: 0,
 };
 
 /** 保洁保留条数（仅对已终态任务计），与 M2 §B.5 / SPEC §六.7 一致。 */
@@ -132,17 +141,33 @@ function readCounts(raw: string | null | undefined): FetchJobCounts {
 
 type FetchJobRow = typeof fetchJobs.$inferSelect;
 
+/** 旧任务 counts_json 没有归因三键（C1 之前落库）→ 读取时按 items 的 errorCode 补算。 */
+function withFailureAttribution(counts: FetchJobCounts, items: FetchJobItem[]): FetchJobCounts {
+  if (counts.failed <= 0) return counts;
+  if (counts.upstreamFailed + counts.noEligibleResource + counts.localFailed > 0) return counts;
+  const next: FetchJobCounts = { ...counts };
+  for (const it of items) {
+    if (it.status !== "failed") continue;
+    const party = classifyFailureParty(it.errorCode);
+    if (party === "upstream") next.upstreamFailed++;
+    else if (party === "noEligible") next.noEligibleResource++;
+    else next.localFailed++;
+  }
+  return next;
+}
+
 function rowToRecord(row: FetchJobRow): FetchJobRecord {
+  const items = readArray<FetchJobItem>(row.itemsJson);
   return {
     id: row.id,
     kind: row.kind,
     status: row.status as TaskStatus,
     sourceId: row.sourceId ?? null,
     targets: parseJson<any>(row.targetsJson, {}),
-    items: readArray<FetchJobItem>(row.itemsJson),
+    items,
     imports: readArray<FetchJobImport>(row.importsJson),
     config: parseJson<Record<string, any>>(row.configJson, {}),
-    counts: readCounts(row.countsJson),
+    counts: withFailureAttribution(readCounts(row.countsJson), items),
     error: row.error ?? null,
     createdAt: row.createdAt ?? "",
     startedAt: row.startedAt ?? null,

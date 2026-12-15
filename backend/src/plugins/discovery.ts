@@ -38,6 +38,7 @@ import {
 } from "./sandbox.js";
 import { makeScopedStorage } from "./storage.js";
 import { matchSongsToLibrary } from "../services/plugin/libraryMatch.js";
+import { deletePlaylistCascade } from "../services/playlistDelete.js";
 import { createComm } from "./comm.js";
 import { upsertPluginNotice, clearPluginNotice } from "./notices.js";
 import { proxyFetch } from "../services/proxy.js";
@@ -1025,12 +1026,84 @@ export async function discoverExternalPlugins(
         && !pluginMethodNames(expectedManifest).some(isSyncPluginMethod);
       const comm = createComm(id, initialPerms);
       // 宿主 HTTP 实现(具名提升:env.http 与 jsenv 网络桥共用,避免 env 自引用)
+      // F4(2026-12-16 性能):429 限流指数退避 + 告警(plugin_notices)+ 单次超时按接口细分。
+      //   - 上游返回 429:按插件维度指数退避(10s→20s→40s…上限 10min,尊重 Retry-After),
+      //     冷却期内直接快速失败、不再打上游;并写一条 plugin_notices 提醒用户(同一 key 覆盖)。
+      //     后续收到非 429/非 5xx 响应即清零退避并清除该提醒(问题已恢复)。
+      //   - 超时:插件显式传 init.timeout 时按接口封顶(搜索/歌词/详情类短接口 12s,
+      //     其余 60s);未传时搜索/歌词类默认 10s、其余 20s。
+      //     目的:go-music-dl 等外置插件对搜索类请求自报 15~30s,失败时白等 20s+ 才回退。
+      let http429Until = 0;
+      let http429Strikes = 0;
+      let http429NoticeShown = false;
+      const HTTP_TIMEOUT_DEFAULT_MS = 20000;
+      const HTTP_TIMEOUT_SHORT_MS = 10000;
+      const HTTP_TIMEOUT_SHORT_CAP_MS = 12000;
+      const HTTP_TIMEOUT_MAX_MS = 60000;
+      const HTTP_SHORT_ENDPOINT_RE =
+        /(?:\/music\/search|\/music\/inspect|[?&]type=song|\/lyric|\/search\?|\/suggest\?|\/song\/detail|\/songinfo)/i;
+      const HTTP_429_BASE_MS = (() => {
+        const v = Number(process.env.MF_PLUGIN_HTTP_429_BASE_MS);
+        return Number.isFinite(v) && v > 0 ? v : 10_000;
+      })();
+      const HTTP_429_MAX_MS = 10 * 60_000;
       const pluginHttp = async (input: string, init?: any) => {
+          const urlStr = String(input);
+          if (http429Until > Date.now()) {
+            // 冷却期:直接快速失败,不打上游(避免每个调用点都去撞 429 再退避)。
+            const waitSec = Math.max(1, Math.ceil((http429Until - Date.now()) / 1000));
+            return { ok: false, status: 429, headers: {}, body: "", error: `上游接口 429 限流冷却中,约 ${waitSec}s 后可重试` };
+          }
           try {
-            const timeout = Number(init?.timeout) > 0 ? Number(init.timeout) : 20000;
+            const explicit = Number(init?.timeout);
+            const shortEp = HTTP_SHORT_ENDPOINT_RE.test(urlStr);
+            let timeout = HTTP_TIMEOUT_DEFAULT_MS;
+            if (explicit > 0) {
+              timeout = Math.min(explicit, shortEp ? HTTP_TIMEOUT_SHORT_CAP_MS : HTTP_TIMEOUT_MAX_MS);
+            } else if (shortEp) {
+              timeout = HTTP_TIMEOUT_SHORT_MS;
+            }
             const { timeout: _t, ...rest } = init || {};
             // 走系统「网络代理」(启用时),与内置插件 host.http 一致;未配置则直连。
-            const res = await proxyFetch(String(input), { ...rest, signal: AbortSignal.timeout(timeout) });
+            const res = await proxyFetch(urlStr, { ...rest, signal: AbortSignal.timeout(timeout) });
+            if (res.status === 429) {
+              // 429:指数退避 + 告警;响应仍按原样回给插件(ok:false,status:429)。
+              http429Strikes += 1;
+              let retryAfterMs = 0;
+              const raRaw = String(res.headers?.get?.("retry-after") ?? "").trim();
+              if (raRaw) {
+                const sec = Number(raRaw);
+                if (Number.isFinite(sec) && sec > 0) retryAfterMs = sec * 1000;
+                else {
+                  const t = Date.parse(raRaw);
+                  if (Number.isFinite(t)) retryAfterMs = Math.max(0, t - Date.now());
+                }
+              }
+              const backoff = Math.min(
+                HTTP_429_MAX_MS,
+                Math.max(HTTP_429_BASE_MS * Math.pow(2, Math.min(http429Strikes - 1, 6)), retryAfterMs),
+              );
+              http429Until = Date.now() + backoff;
+              try {
+                let host = "";
+                try { host = new URL(urlStr).host; } catch { /* 非法 URL 不阻断 */ }
+                upsertPluginNotice(id, {
+                  key: "http_rate_limited",
+                  level: "warning",
+                  title: "上游接口限流 (HTTP 429)",
+                  message: `插件请求 ${host || "上游接口"} 被限流(HTTP 429),已自动退避 ${Math.ceil(backoff / 1000)} 秒;退避期间相关功能(搜索/歌词/封面/歌单等)可能暂时不可用,结束后会自动重试。`,
+                });
+                http429NoticeShown = true;
+              } catch { /* 告警写失败不影响请求返回 */ }
+              log.warn(`[PLUGIN] ${id} host.http 429 限流,退避 ${Math.ceil(backoff / 1000)}s(连续第 ${http429Strikes} 次)`);
+            } else if (res.status !== 429 && res.status < 500) {
+              // 收到正常/明确响应:清零 429 退避并清除提醒(问题已恢复)。
+              if (http429Strikes > 0) { http429Strikes = 0; http429Until = 0; }
+              if (http429NoticeShown) {
+                http429NoticeShown = false;
+                try { clearPluginNotice(id, "http_rate_limited"); } catch { /* ignore */ }
+              }
+            }
             // 响应体积护栏:超大响应(异常/恶意页面)全量入沙箱内存会打爆 256MB VM。
             const MAX_BODY = 20 * 1024 * 1024;
             const cl = Number(res.headers.get("content-length") || 0);
@@ -1156,11 +1229,11 @@ export async function discoverExternalPlugins(
             return p || null;
           },
           delete: async (playlistId: string) => {
-            const existing = sqlite.prepare("SELECT * FROM playlists WHERE id = ?").get(String(playlistId)) as any;
-            if (!existing) return false;
-            sqlite.prepare("DELETE FROM playlist_songs WHERE playlist_id = ?").run(String(playlistId));
-            sqlite.prepare("DELETE FROM playlists WHERE id = ?").run(String(playlistId));
-            return true;
+            // A4（2026-12-16）：playlist_favorites / study_playlist_progress 有指向
+            // playlists(id) 的 FK 且无 CASCADE —— 只删 playlist_songs 会抛
+            // `FOREIGN KEY constraint failed`（240 playlist-cleaner 日志实测）。
+            // 统一走 deletePlaylistCascade：事务内清空全部引用行再删主行。
+            return deletePlaylistCascade(String(playlistId));
           },
         },
         sources: {

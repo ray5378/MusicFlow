@@ -14,11 +14,14 @@
 //
 // Adding a built-in plugin = one line in the arrays below. No core change.
 
-import { db, onDatabaseReady } from "../db/index.js";
+import { db, sqlite, onDatabaseReady } from "../db/index.js";
 import { plugins } from "../db/schema.js";
 import { eq } from "drizzle-orm";
 import type { PluginManifest } from "./types.js";
 import { registerPlugin, listRegistered } from "./registry.js";
+import { createLogger } from "../utils/logger.js";
+
+const log = createLogger("PLUGIN");
 
 // ---- source ----
 // NOTE: go-music-dl 三合一(源/歌词/封面)改回**外置**插件(MusicFlow-plugins
@@ -193,6 +196,49 @@ function defaultConfigFor(manifest: PluginManifest): Record<string, any> {
  *  configSchema 为空、新增了配置项），刷新 manifest + version 列，让升级部署
  *  对新增配置项立即可见；用户 enabled / config / description 一律保留。
  *  外置插件的行不在此刷新（其 manifest 以安装包为准）。 */
+/**
+ * A4 一次性迁移：**破坏性清理类插件**（capability=playlistCleanup）manifest 默认
+ * defaultEnabled=false 时，历史版本可能已把它们以 enabled=1 写进库（240 实测
+ * playlist-cleaner enabled=1，每日任务反复报 FOREIGN KEY constraint failed）。
+ * 首次启动时把它们关掉一次；之后管理员再手动启用不再覆盖（用 settings 标记只跑一次）。
+ */
+const DEFAULT_OFF_CLEANUP_MIGRATION_KEY = "plugin.default_off_cleanup_v1";
+function migrateDefaultOffCleanupPlugins(now: string): void {
+  try {
+    const done = sqlite
+      .prepare(`SELECT value FROM settings WHERE key = ?`)
+      .get(DEFAULT_OFF_CLEANUP_MIGRATION_KEY) as { value?: string } | undefined;
+    if (done?.value === "1") return;
+    for (const { manifest } of listRegistered()) {
+      const caps = Array.isArray(manifest.capabilities) ? manifest.capabilities : [];
+      if (manifest.defaultEnabled !== false || !caps.includes("playlistCleanup")) continue;
+      const r = db
+        .update(plugins)
+        .set({ enabled: 0, updatedAt: now })
+        .where(eq(plugins.name, manifest.id))
+        .run();
+      if (Number((r as any)?.changes ?? 0) > 0) {
+        log.warn(`[PLUGIN] 清理插件 ${manifest.id} 声明 defaultEnabled=false，已按默认关闭（一次性迁移）`);
+      }
+    }
+    sqlite
+      .prepare(
+        `INSERT INTO settings (key, value, updated_at) VALUES (?, '1', ?)
+         ON CONFLICT(key) DO UPDATE SET value = '1', updated_at = excluded.updated_at`,
+      )
+      .run(DEFAULT_OFF_CLEANUP_MIGRATION_KEY, now);
+  } catch (e) {
+    log.warn(`默认关闭清理插件迁移失败(忽略): ${String((e as any)?.message || e)}`);
+  }
+}
+
+/** 一次性迁移入口：必须在**外置插件登记入库之后**调用（见 index.ts 启动流程）。
+ *  内置行播种发生在 initDatabase 的 db-ready 钩子里，早于外置插件发现；若在那里跑，
+ *  会漏掉 playlist-cleaner 等外置清理插件并把标记写成已完成（240 热补丁实测踩中）。 */
+export function runDefaultOffCleanupPluginMigration(now?: string): void {
+  migrateDefaultOffCleanupPlugins(now ?? new Date().toISOString());
+}
+
 export function seedPluginRows(): number {
   const now = new Date().toISOString();
   let inserted = 0;

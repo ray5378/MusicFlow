@@ -92,28 +92,21 @@ export function downloadAttemptKeyOf(t: FetchTarget): string {
 }
 
 /**
- * 「资源不存在类」白名单——只有这些错误码才累计永久失效计数。
+ * 「永久失效」白名单——只有这些错误码才累计永久失效计数并参与死链清理。
  *
- * 判定依据：资源在源站确实不存在，或源站持续返回残缺内容，重试/换链都无法解决。
- *   - NO_CANDIDATE    所有源都搜不到候选（连续多次才是证据，见 orchestrator 的源故障保护）
- *   - HTTP_404/410/451 不存在 / 已下架 / 法律原因不可用
- *   - INTEGRITY_FAILED 字节残缺 / 文件头对但中间坏 / 根本解析不了（真·文件坏）
+ * 【2026-12-16 C1 口径修订】按用户定调「下载失败要区分是不是源失效，是源失效我们
+ * 不该管、等上游修复」与报告 §2.3 归因纪律：
+ *   - **上游源失效不再计入永久失效**：NO_CANDIDATE / HTTP_404 / HTTP_410 / HTTP_451
+ *     等源站 404/下架/无候选/源返错误页均为上游状态，只记录/告警、走普通冷却等待
+ *     上游恢复；**不据此删用户的网络歌**（此前 404/NO_CANDIDATE 会把歌从曲库移出，
+ *     方向相反：上游临时失效不该删歌）。归类见 failureAttribution.ts。
+ *   - 上游无达标资源（BELOW_BAR / FAKE_LOSSLESS / DURATION_MISMATCH）同样不计。
+ *   - 仅保留 `INTEGRITY_FAILED`（下载完成后字节残缺 / 文件头对但中间坏 / 根本解析
+ *     不了，属本机侧可确认的文件损坏；源侧非音频内容早已单独归为 SOURCE_INVALID）。
  *
- * ⚠️ 注意与 INTEGRITY_FAILED 的区别（2026-10-12 修正）：**源侧**返回非音频内容报
- * `SOURCE_INVALID`、容器读不出时长报 `DURATION_UNKNOWN` —— 这两类都是可恢复的，
- * 不在白名单里。加白名单前先问一句：「这首歌在源站真的不存在吗？」
- *
- * **绝不加入**：BELOW_BAR / FAKE_LOSSLESS（歌存在，只是不满足下载质量门槛，删了就
- * 连在线播放都没了）、SOURCE_INVALID / DURATION_UNKNOWN（源侧返错误页、或容器没写时长
- * —— 都是**可恢复/非文件损坏**，换链重试就可能成功）、TIMEOUT / STALL / HTTP_5XX /
- * FETCH_FAILED / TOO_LARGE / SSRF_BLOCKED / DISK_FULL / MOVE_FAILED / TAG_FAILED /
- * TRANSCODE_FAILED / SCAN_FAILED / UNKNOWN（全部可恢复，且多为环境/配置问题）。
+ * 因此死链清理只删除「文件确实损坏且连续多轮失败」的网络歌，不再受上游波动影响。
  */
 export const PERMANENT_FAILURE_CODES: readonly FetchErrorCode[] = [
-  "NO_CANDIDATE",
-  "HTTP_404",
-  "HTTP_410",
-  "HTTP_451",
   "INTEGRITY_FAILED",
 ];
 
@@ -188,16 +181,15 @@ export function isRecentlyAttempted(songKey: string, cooldownDays: number): bool
 /**
  * 冷却判定（2026-10-11 定调 B）：**永久失效类不进冷却**。
  *
- * `isRecentlyAttempted` 是无差别的「最近试过就跳过」。但 `PERMANENT_FAILURE_CODES`
- * （NO_CANDIDATE / HTTP_404 / HTTP_410 / HTTP_451 / INTEGRITY_FAILED）表征「资源在源站
- * 确实不存在」，冷却期满也不会自愈 —— 等下去只会让 `fail_count` 永远停在 1，
- * `deadSongPurge` 的 `fail_count >= 阈值（默认 2）` 永远达不到，**死链清理形同关闭**。
+ * `isRecentlyAttempted` 是无差别的「最近试过就跳过」。而 `PERMANENT_FAILURE_CODES`
+ * （2026-12-16 C1 后仅 INTEGRITY_FAILED）表征「文件确实损坏」，冷却期满也不会自愈 ——
+ * 等下去只会让 `fail_count` 永远停在 1，`deadSongPurge` 的 `fail_count >= 阈值`
+ * 永远达不到，死链清理形同关闭。
  *
- * 生产实证（240，2026-10-11）：`downloadCooldownDays=30` > 全库自动任务间隔 15 天，
- * 同一首歌永远只失败一次 → 台账 `fail_count>0 = 126 条` 而 `fail_count>=2 = 0 条`。
+ * 注意：上游源失效（HTTP_404 / NO_CANDIDATE 等）已**不再**是永久失效类，因此会照常
+ * 进入冷却窗口 —— 上游状态不反复重试打爆源，等冷却期满/上游修复后再试。
  *
- * 所以本函数是「窗口内试过 **且** 最近一次终态不是永久失效类」才返回 true（跳过）。
- * 可恢复失败（TIMEOUT / STALL / HTTP_5XX / TOO_LARGE / BELOW_BAR …）仍照常冷却。
+ * 本函数是「窗口内试过 **且** 最近一次终态不是永久失效类」才返回 true（跳过）。
  */
 export function shouldSkipByCooldown(songKey: string, cooldownDays: number): boolean {
   if (!songKey || !(cooldownDays > 0)) return false;
@@ -264,12 +256,17 @@ export function listPermanentFailureKeys(
   const t = Math.floor(Number(threshold));
   if (!Number.isFinite(t) || t < 1) return [];
   ensureDownloadAttemptsTable();
+  // 旧台账里可能残留 C1 之前按 HTTP_404 / NO_CANDIDATE 累计的 fail_count：
+  // 只认当前白名单错误码，避免升级后首批仍按旧计数误删上游失效的网络歌。
+  const codes = PERMANENT_FAILURE_CODES as readonly string[];
+  const placeholders = codes.map(() => "?").join(",");
   const rows = sqlite
     .prepare(
       `SELECT song_key, error_code, fail_count FROM fetch_download_attempts
-        WHERE fail_count >= ? ORDER BY fail_count DESC, attempted_at ASC`,
+        WHERE fail_count >= ? AND error_code IN (${placeholders})
+        ORDER BY fail_count DESC, attempted_at ASC`,
     )
-    .all(t) as { song_key?: unknown; error_code?: unknown; fail_count?: unknown }[];
+    .all(t, ...codes) as { song_key?: unknown; error_code?: unknown; fail_count?: unknown }[];
   return rows.map((r) => ({
     songKey: String(r.song_key ?? ""),
     errorCode: r.error_code == null ? null : String(r.error_code),

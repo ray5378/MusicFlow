@@ -109,15 +109,21 @@ describe("fetch 下载尝试台账（PATCH17）", () => {
     expect(downloadFailCount("s-perm")).toBe(0);
   });
 
-  it("7. PATCH21 白名单：只有「资源不存在类」判永久；质量/网络/环境类一律不算", () => {
-    for (const c of ["NO_CANDIDATE", "HTTP_404", "HTTP_410", "HTTP_451", "INTEGRITY_FAILED"]) {
-      expect(isPermanentFailureCode(c)).toBe(true);
-    }
+  it("7. C1 白名单：仅 INTEGRITY_FAILED（本机确认文件坏）判永久；上游源失效/无达标资源/环境类一律不算", () => {
+    expect(isPermanentFailureCode("INTEGRITY_FAILED")).toBe(true);
+    // 2026-12-16 C1：上游源失效（404/410/451/NO_CANDIDATE 等）不治理、等上游修复，
+    // 不再计入永久失效、不据此删用户网络歌。
     // 尤其 BELOW_BAR / FAKE_LOSSLESS：歌是存在的，只是不满足下载质量门槛 ——
     // 误判成永久会把「还能在线播放」的歌删掉。
     // SOURCE_INVALID / DURATION_UNKNOWN（2026-10-12 新增）：源侧返错误页、容器读不出
     // 时长 —— 都是可恢复/非文件损坏，同样绝不能进永久失效白名单。
     for (const c of [
+      "NO_CANDIDATE",
+      "HTTP_404",
+      "HTTP_410",
+      "HTTP_451",
+      "HTTP_403",
+      "UPSTREAM_UNREACHABLE",
       "BELOW_BAR",
       "FAKE_LOSSLESS",
       "SOURCE_INVALID",
@@ -149,12 +155,12 @@ describe("fetch 下载尝试台账（PATCH17）", () => {
 
   it("8. PATCH21 阈值查询 / 回滚 / 清理", () => {
     ensureDownloadAttemptsTable();
-    recordDownloadAttempt("s-th", "b1", "failed", 0, { errorCode: "HTTP_410", permanent: true });
-    recordDownloadAttempt("s-th", "b2", "failed", 0, { errorCode: "HTTP_410", permanent: true });
+    recordDownloadAttempt("s-th", "b1", "failed", 0, { errorCode: "INTEGRITY_FAILED", permanent: true });
+    recordDownloadAttempt("s-th", "b2", "failed", 0, { errorCode: "INTEGRITY_FAILED", permanent: true });
 
     expect(listPermanentFailureKeys(3).some((k) => k.songKey === "s-th")).toBe(false);
     const hit = listPermanentFailureKeys(2).find((k) => k.songKey === "s-th");
-    expect(hit?.errorCode).toBe("HTTP_410");
+    expect(hit?.errorCode).toBe("INTEGRITY_FAILED");
     expect(hit?.failCount).toBe(2);
 
     rollbackPermanentFailure("s-th"); // 源整体故障保护：退一次
@@ -181,15 +187,20 @@ describe("fetch 下载尝试台账（PATCH17）", () => {
 // 背景（240 生产实测）：downloadCooldownDays=30 > 全库自动任务间隔 15 天 → 同一首歌
 // 永远只失败一次 → 台账 fail_count>0 = 126 条而 fail_count>=2 = 0 条 → 死链清理永不生效。
 describe("fetch 下载冷却（2026-10-11 定调 B：永久失效类不冷却）", () => {
-  it("10. 永久失效类（HTTP_404）刚试过也放行重试 —— 否则 fail_count 永远停在 1", () => {
+  it("10. 永久失效类（INTEGRITY_FAILED）刚试过也放行重试；上游 404 按 C1 照常冷却不累计", () => {
     ensureDownloadAttemptsTable();
-    recordDownloadAttempt("b-404", "b1", "failed", 0, { errorCode: "HTTP_404", permanent: true });
-    expect(isRecentlyAttempted("b-404", 30)).toBe(true); // 无差别判定：窗口内 → 命中
-    expect(shouldSkipByCooldown("b-404", 30)).toBe(false); // B：永久失效 → 放行重试
-    // 第二轮重试仍 404 → fail_count 累到 2 → 达到 deadSongPurge 默认阈值（2）
-    recordDownloadAttempt("b-404", "b2", "failed", 0, { errorCode: "HTTP_404", permanent: true });
-    expect(downloadFailCount("b-404")).toBe(2);
-    expect(shouldSkipByCooldown("b-404", 30)).toBe(false);
+    recordDownloadAttempt("b-int", "b1", "failed", 0, { errorCode: "INTEGRITY_FAILED", permanent: true });
+    expect(isRecentlyAttempted("b-int", 30)).toBe(true); // 无差别判定：窗口内 → 命中
+    expect(shouldSkipByCooldown("b-int", 30)).toBe(false); // B：永久失效 → 放行重试
+    // 第二轮重试仍坏 → fail_count 累到 2 → 达到 deadSongPurge 默认阈值（2）
+    recordDownloadAttempt("b-int", "b2", "failed", 0, { errorCode: "INTEGRITY_FAILED", permanent: true });
+    expect(downloadFailCount("b-int")).toBe(2);
+    expect(shouldSkipByCooldown("b-int", 30)).toBe(false);
+
+    // C1（2026-12-16）：HTTP_404 属上游源失效，不再永久失效/不累计，窗口内照常冷却等上游恢复。
+    recordDownloadAttempt("b-404", "b1", "failed", 0, { errorCode: "HTTP_404", permanent: false });
+    expect(downloadFailCount("b-404")).toBe(0);
+    expect(shouldSkipByCooldown("b-404", 30)).toBe(true);
   });
 
   it("11. 可恢复失败（TIMEOUT）仍照常冷却（防网络抖动被反复重试打爆源）", () => {

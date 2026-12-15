@@ -43,6 +43,59 @@ function ensureTable(): void {
 
 const cache = new Map<string, HealthRecord>();
 
+// 2026-12-16(性能):每次 recordSuccess/recordFailure 都同步 UPSERT(240 采样 persist
+// 91.5ms/3.2%)。改为内存记录即时更新 + 脏集去抖批量落库:成功/普通失败攒 800ms
+// 合并写一次;连续失败达到熔断阈值(第 3 次)时立刻落盘(熔断状态跨重启要保留)。
+// 读路径(getHealth/isCircuitOpen/allHealth)全部以内存为准,不受落库延迟影响。
+const dirty = new Set<string>();
+let flushTimer: ReturnType<typeof setTimeout> | null = null;
+
+function flushDirty(): void {
+  if (flushTimer) {
+    clearTimeout(flushTimer);
+    flushTimer = null;
+  }
+  if (dirty.size === 0) return;
+  const ids = [...dirty];
+  dirty.clear();
+  try {
+    ensureTable();
+    for (const id of ids) {
+      const rec = cache.get(id);
+      if (rec) persist(id, rec);
+    }
+  } catch {
+    // 落库失败时把脏标记放回去,等下次调度重试(内存视图仍然正确)
+    for (const id of ids) dirty.add(id);
+  }
+}
+
+/** 立即把去抖队列里的健康记录落库(进程退出/测试需要强一致读库时调用)。 */
+export function flushHealthNow(): void {
+  flushDirty();
+}
+
+function markDirty(id: string, flushNow = false): void {
+  dirty.add(id);
+  if (flushNow) {
+    flushDirty();
+    return;
+  }
+  if (!flushTimer) {
+    flushTimer = setTimeout(flushDirty, 800);
+    // 不让去抖定时器阻止进程退出
+    (flushTimer as { unref?: () => void }).unref?.();
+  }
+}
+
+process.once("exit", () => {
+  try {
+    flushDirty();
+  } catch {
+    /* 进程退出阶段忽略落库异常 */
+  }
+});
+
 function load(id: string): HealthRecord {
   ensureTable();
   let rec = cache.get(id);
@@ -86,7 +139,7 @@ export function recordSuccess(id: string): void {
   rec.consecutiveFailures = 0;
   rec.status = "green";
   rec.lastCheck = new Date().toISOString();
-  persist(id, rec);
+  markDirty(id);
 }
 
 /** Record a failed invocation. */
@@ -97,7 +150,9 @@ export function recordFailure(id: string, error: string): void {
   rec.status = statusFor(rec.consecutiveFailures);
   rec.lastError = error.slice(0, 500);
   rec.lastCheck = new Date().toISOString();
-  persist(id, rec);
+  // 失败立刻落盘：失败次数远少于成功（240 实测 338 vs 51592），且熔断/告警状态
+  // 需要跨重启保留、外部查询也直接读 DB（保持与旧版一致的即时可见语义）。
+  markDirty(id, true);
 }
 
 /** Get the current health record for a plugin (never throws). */
@@ -121,14 +176,29 @@ export function isCircuitOpen(id: string, now = Date.now()): boolean {
 /** Get health for every tracked plugin. */
 export function allHealth(): { pluginId: string; status: HealthStatus; successes: number; failures: number; lastError: string | null }[] {
   ensureTable();
+  const map = new Map<string, { pluginId: string; status: HealthStatus; successes: number; failures: number; lastError: string | null }>();
   const rows = sqlite.prepare("SELECT plugin_id, status, successes, failures, last_error FROM plugin_health").all() as any[];
-  return rows.map((r) => ({
-    pluginId: r.plugin_id,
-    status: r.status,
-    successes: r.successes,
-    failures: r.failures,
-    lastError: r.last_error,
-  }));
+  for (const r of rows) {
+    map.set(r.plugin_id, {
+      pluginId: r.plugin_id,
+      status: r.status,
+      successes: r.successes,
+      failures: r.failures,
+      lastError: r.last_error,
+    });
+  }
+  // 去抖落库前,内存里的最新记录优先(保持「记录后立即可见」)
+  for (const [id, rec] of cache) {
+    if (!dirty.has(id) && !map.has(id)) continue;
+    map.set(id, {
+      pluginId: id,
+      status: rec.status,
+      successes: rec.successes,
+      failures: rec.failures,
+      lastError: rec.lastError,
+    });
+  }
+  return [...map.values()];
 }
 
 /** Optional self-check hook: a plugin may implement `health()` returning

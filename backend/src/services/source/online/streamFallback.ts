@@ -69,6 +69,41 @@ const TRANSIENT_BACKOFF_DEFAULT_MS = 5 * 1000;
 /** 单曲探测超时默认值(毫秒)。预探测路径可传更短的值(不阻塞播放)。 */
 export const PROBE_TIMEOUT_DEFAULT_MS = 12 * 1000;
 
+/** 单次换源链路的总预算(毫秒):覆盖 search + 全部候选 probe + 纯 stream 插件 resolveStream。
+ *  2026-12-16(性能):此前每个候选/插件各享独立 timeout(12s),lx-source 全源回退实测阻塞
+ *  8.2s、叠加本尊搜索/探测可到十几秒。预算耗尽视为「不可判定」(写 transient 短期退避),
+ *  绝不写 definitive 负缓存。 */
+const FALLBACK_TOTAL_BUDGET_DEFAULT_MS = 6 * 1000;
+const BUDGET_EXHAUSTED = Symbol("budget-exhausted");
+
+/** 剩余预算与单步超时的较小值(<=0 表示预算已耗尽)。 */
+function leftMs(deadline: number, capMs: number): number {
+  const left = deadline - Date.now();
+  return Math.max(0, Math.min(capMs, left));
+}
+
+/** 给外部调用套上总预算上限:超预算返回 BUDGET_EXHAUSTED(被丢下的 Promise 静默吞错)。 */
+function raceWithBudget<T>(p: Promise<T>, ms: number): Promise<T | typeof BUDGET_EXHAUSTED> {
+  if (ms <= 0) {
+    p.catch(() => {});
+    return Promise.resolve(BUDGET_EXHAUSTED);
+  }
+  return new Promise<T | typeof BUDGET_EXHAUSTED>((resolve, reject) => {
+    const timer = setTimeout(() => resolve(BUDGET_EXHAUSTED), ms);
+    (timer as { unref?: () => void }).unref?.();
+    p.then(
+      (v) => {
+        clearTimeout(timer);
+        resolve(v);
+      },
+      (e) => {
+        clearTimeout(timer);
+        reject(e);
+      },
+    );
+  });
+}
+
 let playableTtlMs = PLAYABLE_TTL_DEFAULT_MS;
 let negativeTtlMs = NEGATIVE_TTL_DEFAULT_MS;
 let transientBackoffMs = TRANSIENT_BACKOFF_DEFAULT_MS;
@@ -192,6 +227,8 @@ interface PriorityContext {
   providerId: string;
   failingSource: string;
   timeoutMs: number;
+  /** 本次换源链路的总预算截止时刻(ms epoch)；预算耗尽按 transient 处理，不判死。 */
+  deadline: number;
   query: string;
   gateCfg: ImportGateConfig | undefined;
 }
@@ -235,8 +272,18 @@ async function tryPrioritySearchProvider(
 
   const params = { query: ctx.query };
   let results: OnlineSongResult[];
+  const searchLeft = leftMs(ctx.deadline, ctx.timeoutMs);
+  if (searchLeft <= 0) {
+    flags.searchFailed = true;
+    return null;
+  }
   try {
-    const r = await provider.search(config, params);
+    const r = await raceWithBudget(Promise.resolve(provider.search(config, params)), searchLeft);
+    if (r === BUDGET_EXHAUSTED) {
+      // 总预算耗尽:不可判定(非「没有源」),按 transient 退避。
+      flags.searchFailed = true;
+      return null;
+    }
     results = r?.songs || [];
   } catch {
     // 搜索请求失败(网络异常/上游 5xx)→ 不判定「没有源」,只打标记供末尾退避。
@@ -267,7 +314,12 @@ async function tryPrioritySearchProvider(
   for (const cand of ranked) {
     const url = provider.streamUrl(config, cand);
     if (!url) continue;
-    const outcome = await probe(url, ctx.timeoutMs);
+    const left = leftMs(ctx.deadline, ctx.timeoutMs);
+    if (left <= 0) {
+      flags.sawTransient = true;
+      break;
+    }
+    const outcome = await probe(url, left);
     if (outcome === "ok") return { url, source: cand.source };
     if (outcome === "transient") flags.sawTransient = true;
   }
@@ -283,14 +335,29 @@ async function tryPriorityResolveStream(
 ): Promise<{ url: string; source: string } | null> {
   const { provider, config } = configured;
   if (typeof provider?.resolveStream !== "function") return null;
+  const rsLeft = leftMs(ctx.deadline, ctx.timeoutMs);
+  if (rsLeft <= 0) {
+    flags.sawTransient = true;
+    return null;
+  }
   let url = "";
   try {
-    url = String((await provider.resolveStream(config, loadSongLike(ctx))) || "");
+    const r = await raceWithBudget(Promise.resolve(provider.resolveStream(config, loadSongLike(ctx))), rsLeft);
+    if (r === BUDGET_EXHAUSTED) {
+      flags.sawTransient = true;
+      return null;
+    }
+    url = String(r || "");
   } catch {
     url = ""; // 插件内部错误 = 该跳失败,与返回 "" 同语义,不阻塞后续候选
   }
   if (!url) return null;
-  const outcome = await probe(url, ctx.timeoutMs);
+  const left = leftMs(ctx.deadline, ctx.timeoutMs);
+  if (left <= 0) {
+    flags.sawTransient = true;
+    return null;
+  }
+  const outcome = await probe(url, left);
   if (outcome === "ok") return { url, source: manifest.id };
   if (outcome === "transient") flags.sawTransient = true;
   return null;
@@ -307,6 +374,10 @@ async function tryPrioritySources(
   flags: PriorityFlags,
 ): Promise<{ url: string; source: string } | null> {
   for (const pluginId of priority) {
+    if (ctx.deadline - Date.now() <= 0) {
+      flags.sawTransient = true;
+      break;
+    }
     const configured = getConfiguredProvider(pluginId);
     if (!configured?.provider) continue;
     if (typeof configured.provider.search === "function") {
@@ -332,19 +403,27 @@ export async function findFallbackStream(
   providerId: string,
   failingSource: string,
   timeoutMs: number = PROBE_TIMEOUT_DEFAULT_MS,
+  opts?: { originalTransient?: boolean; budgetMs?: number },
 ): Promise<{ url: string; source: string } | null> {
+  // 原链探测结果若为 transient(429/5xx/超时),换源全部失败时只能写 transient 短期退避,
+  // 不得把网络抖动写成 2h 的 definitive 负缓存(2026-12-16 B2 修复:此前此处丢失语义)。
+  const originalTransient = opts?.originalTransient === true;
   const cachedEntry = getFallback(songId);
   if (cachedEntry) {
     if (cachedEntry.url) return { url: cachedEntry.url, source: "" };
     return null;
   }
-  // 结构性无解(缺标题 / provider 解析不出):确定性结论,写负缓存。
-  if (!title) { setFallback(songId, null); return null; }
+  // 结构性无解(缺标题 / provider 解析不出):确定性结论,写负缓存(原链 transient 时降级为退避)。
+  if (!title) { setFallback(songId, null, { transient: originalTransient }); return null; }
 
   // 总开关(core-stream-fallback):关闭时不再搜索替代源。不写负缓存——开关
   // 随时可改,负缓存会让重新开启后首次播放仍误判无兜底。
   const fbCfg = getFallbackConfig();
   if (!fbCfg.enabled) return null;
+
+  const budgetMs =
+    typeof opts?.budgetMs === "number" && opts.budgetMs > 0 ? opts.budgetMs : FALLBACK_TOTAL_BUDGET_DEFAULT_MS;
+  const deadline = Date.now() + budgetMs;
 
   const query = [title, artist].filter(Boolean).join(" ");
   const gateCfg: ImportGateConfig | undefined = fbCfg.durationTolerance > 0
@@ -355,7 +434,7 @@ export async function findFallbackStream(
   const priority = getStreamSourcePriority();
   if (priority.length > 0) {
     const flags: PriorityFlags = { sawTransient: false, searchFailed: false };
-    const ctx: PriorityContext = { songId, title, artist, album, duration, providerId, failingSource, timeoutMs, query, gateCfg };
+    const ctx: PriorityContext = { songId, title, artist, album, duration, providerId, failingSource, timeoutMs, deadline, query, gateCfg };
     const hit = await tryPrioritySources(priority, ctx, flags);
     if (hit) {
       setFallback(songId, hit.url);
@@ -363,20 +442,30 @@ export async function findFallbackStream(
     }
     // 列表内全部候选都不可播:与默认路径同一把尺子 —— 只要出现过网络异常/search 抛错
     // 就只短期退避(网络抖动 ≠ 没有源),否则写负结果(45s 后重探,源恢复即复活)。
-    setFallback(songId, null, { transient: flags.sawTransient || flags.searchFailed });
+    setFallback(songId, null, { transient: flags.sawTransient || flags.searchFailed || originalTransient });
     return null;
   }
 
   // provider 解析:pluginEntry 缺 stream/search 能力时自动回退首个齐备源插件
   // (resolveStreamProvider),避免对纯核实源(huawei-chart 等)误判无兜底。
   const configured = resolveStreamProvider(providerId);
-  if (!configured) { setFallback(songId, null); return null; }
+  if (!configured) { setFallback(songId, null, { transient: originalTransient }); return null; }
 
   let results: OnlineSongResult[];
   let searchFailed = false;
-  try {
-    const r = await configured.provider.search(configured.config, { query });
-    results = r.songs || [];
+  let budgetHit = false;
+  const searchLeft = leftMs(deadline, timeoutMs);
+  if (searchLeft <= 0) {
+    searchFailed = true;
+    budgetHit = true;
+    results = [];
+  } else try {
+    const r = await raceWithBudget(Promise.resolve(configured.provider.search(configured.config, { query })), searchLeft);
+    if (r === BUDGET_EXHAUSTED) {
+      searchFailed = true;
+      budgetHit = true;
+      results = [];
+    } else results = r.songs || [];
   } catch {
     // 搜索请求本身失败(网络异常/上游 5xx)→**不判定"没有源"**,只短期退避
     // (2026-10-04 240 真机实锤):旧实现在此直接 return,把下游「纯 stream 插件
@@ -414,8 +503,14 @@ export async function findFallbackStream(
 
   let sawTransient = false;
   for (const cand of ranked) {
+    const left = leftMs(deadline, timeoutMs);
+    if (left <= 0) {
+      budgetHit = true;
+      sawTransient = true;
+      break;
+    }
     const url = configured.provider.streamUrl(configured.config, cand);
-    const outcome = await probe(url, timeoutMs);
+    const outcome = await probe(url, left);
     if (outcome === "ok") {
       setFallback(songId, url);
       return { url, source: cand.source };
@@ -434,19 +529,38 @@ export async function findFallbackStream(
     sdRaw = db.select({ sourceData: songs.sourceData }).from(songs).where(eq(songs.id, songId)).get()?.sourceData ?? null;
   } catch { sdRaw = null; }
   const songLike = { id: songId, title, artist, album, duration, pluginEntry: providerId, sourceData: sdRaw };
-  for (const { manifest } of getEnabledSourcePlugins()) {
+  if (!budgetHit) for (const { manifest } of getEnabledSourcePlugins()) {
     if (!manifest.capabilities.includes("stream") || manifest.capabilities.includes("search")) continue;
     if (manifest.id === providerId) continue; // 本尊已在上面走过,不重复
     const alt = getConfiguredProvider(manifest.id);
     if (!alt?.provider || typeof alt.provider.resolveStream !== "function") continue;
+    const rsLeft = leftMs(deadline, timeoutMs);
+    if (rsLeft <= 0) {
+      budgetHit = true;
+      sawTransient = true;
+      break;
+    }
     let url = "";
     try {
-      url = String((await alt.provider.resolveStream(alt.config, songLike)) || "");
+      const r = await raceWithBudget(Promise.resolve(alt.provider.resolveStream(alt.config, songLike)), rsLeft);
+      if (r === BUDGET_EXHAUSTED) {
+        // 总预算耗尽(lx-source 全源回退可阻塞 8s+):放弃本插件,按 transient 退避。
+        budgetHit = true;
+        sawTransient = true;
+        break;
+      }
+      url = String(r || "");
     } catch {
       url = ""; // 插件内部错误=该跳失败,与返回 "" 同语义,不阻塞后续候选
     }
     if (!url) continue;
-    const outcome = await probe(url, timeoutMs);
+    const pLeft = leftMs(deadline, timeoutMs);
+    if (pLeft <= 0) {
+      budgetHit = true;
+      sawTransient = true;
+      break;
+    }
+    const outcome = await probe(url, pLeft);
     if (outcome === "ok") {
       setFallback(songId, url);
       return { url, source: manifest.id };
@@ -456,7 +570,7 @@ export async function findFallbackStream(
 
   // 全候选都不可播:只要其中有「网络异常/超时」就不判定不可播(网络抖动 ≠ 没有源),
   // 只按短期退避记;只有全是明确的 403/404/410 才写负结果。
-  setFallback(songId, null, { transient: sawTransient || searchFailed });
+  setFallback(songId, null, { transient: sawTransient || searchFailed || originalTransient || budgetHit });
   return null;
 }
 
@@ -558,7 +672,7 @@ export function markUnplayable(songId: string, opts?: { ttlMs?: number }): void 
   playableCache.delete(songId);
   // 与 setFallback 的通用负缓存日志分开:这条是**内容判官**的结论(整曲字节判出
   // 试听片段/假成功),性质与「换源穷尽」不同,排障要能一眼分辨。
-  log.info(`判死(内容判官) song=${songId} ttlMs=${ttlMs}`);
+  log.debug(`判死(内容判官) song=${songId} ttlMs=${ttlMs}`);
   setFallback(songId, null, { transient: false, ttlMs });
 }
 
@@ -591,7 +705,7 @@ function addPlayable(songId: string) {
   // 取证:正缓存被负缓存拒绝(源解析成功但翻不回 playable)的唯一痕迹。
   // 注意:下面这行 `if (isNegativeFresh(songId)) return;` 必须保持单行形态,
   // 不许改写成花括号块 —— 负缓存未过期即禁写正缓存,是这条路径的唯一判据。
-  if (isNegativeFresh(songId)) log.info(`正缓存被负缓存拒绝 song=${songId} (负结果仍新鲜)`);
+  if (isNegativeFresh(songId)) log.debug(`正缓存被负缓存拒绝 song=${songId} (负结果仍新鲜)`);
   if (isNegativeFresh(songId)) return;
   playableCache.set(songId, Date.now());
   if (playableCache.size > PLAYABLE_CACHE_MAX) {
@@ -736,18 +850,21 @@ export async function ensurePlayableStream(
   // Original missing → 空直链兜底(命中回写),不再直接判死。
   if (!song.url) return resolveEmptyUrlStream(song, timeoutMs);
 
-  if ((await probe(song.url, timeoutMs)) === "ok") {
+  const origOutcome = await probe(song.url, timeoutMs);
+  if (origOutcome === "ok") {
     addPlayable(song.id);
     return song.url;
   }
 
   // Original fails → try the multi-source fallback.
+  // 原链为 transient(429/5xx/超时)时向下透传:换源全败只能写短期退避,不写 definitive 负缓存。
   let sd: any = null;
   try { sd = JSON.parse(song.sourceData || "{}"); } catch {}
   const fb = await findFallbackStream(
     song.id, song.title || sd?.title || "", song.artist || sd?.artist || "",
     song.album || sd?.album || "", Number(song.duration || sd?.duration || 0),
     defaultStreamProviderId(song.pluginEntry), sd?.source || "", timeoutMs,
+    { originalTransient: origOutcome === "transient" },
   );
   if (fb) {
     addPlayable(song.id);

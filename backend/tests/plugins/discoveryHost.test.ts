@@ -1273,3 +1273,76 @@ describe("CAP_METHODS: stream 能力必须暴露 resolveStream", () => {
     expect(typeof p.impl.streamUrl).toBe("function");
   });
 });
+
+
+// ==================== J. F4: host.http 429 退避/告警 + 超时按接口细分 ====================
+describe("host.http 429 退避/告警与超时细分(F4)", () => {
+  it("429 → 指数退避冷却期内快速失败 + 写 plugin_notices,恢复后清零并清提醒", async () => {
+    const prevBase = process.env.MF_PLUGIN_HTTP_429_BASE_MS;
+    process.env.MF_PLUGIN_HTTP_429_BASE_MS = "150";
+    let root = "";
+    const id = "rate-limit-kit";
+    try {
+      root = freshRoot("rl429");
+      const json = { ...MANIFEST, id, name: "Rate Limit Kit" };
+      writePlugin(path.join(root, id), KIT_JS.replace(PLUG_ID, id), json);
+      expect(await discoverExternalPlugins(APP, root)).toBe(1);
+    } finally {
+      if (prevBase === undefined) delete process.env.MF_PLUGIN_HTTP_429_BASE_MS;
+      else process.env.MF_PLUGIN_HTTP_429_BASE_MS = prevBase;
+    }
+    const http: any = (pluginSandboxes.get(id) as any)?.env?.http;
+
+    let proxyCalls = 0;
+    H.proxy = async () => {
+      proxyCalls += 1;
+      return fakeResponse({ status: 429, ok: false, body: "too many" });
+    };
+    const first: any = await http("https://api.example.com/v1/track", { method: "GET" });
+    expect(first).toMatchObject({ ok: false, status: 429 });
+    expect(proxyCalls).toBe(1);
+    // 告警落库(plugin_notices 同 key 覆盖)
+    const row: any = sqlite.prepare("SELECT level, title, message FROM plugin_notices WHERE plugin_id = ? AND key = ?").get(id, "http_rate_limited");
+    expect(row).toBeTruthy();
+    expect(row.level).toBe("warning");
+    expect(String(row.message)).toContain("429");
+
+    // 冷却期内再次请求:不再打上游,直接快速失败(429)
+    const second: any = await http("https://api.example.com/other", { method: "GET" });
+    expect(second).toMatchObject({ ok: false, status: 429 });
+    expect(String(second.error)).toMatch(/冷却/);
+    expect(proxyCalls).toBe(1);
+
+    // 退避结束 + 上游恢复 → 成功响应清零退避并清掉提醒
+    await new Promise((r) => setTimeout(r, 350));
+    H.proxy = async () => { proxyCalls += 1; return fakeResponse({ status: 200, body: "ok" }); };
+    const third: any = await http("https://api.example.com/v1/track", { method: "GET" });
+    expect(third).toMatchObject({ ok: true, status: 200, body: "ok" });
+    expect(proxyCalls).toBe(2);
+    const gone: any = sqlite.prepare("SELECT 1 AS x FROM plugin_notices WHERE plugin_id = ? AND key = ?").get(id, "http_rate_limited");
+    expect(gone).toBeUndefined();
+  });
+
+  it("超时按接口细分:搜索/歌词类显式超时封顶 12s,未传默认 10s;其它接口保持 20s/显式值", async () => {
+    const root = freshRoot("httptimeout");
+    const id = "timeout-kit";
+    const json = { ...MANIFEST, id, name: "Timeout Kit" };
+    writePlugin(path.join(root, id), KIT_JS.replace(PLUG_ID, id), json);
+    expect(await discoverExternalPlugins(APP, root)).toBe(1);
+    const http: any = (pluginSandboxes.get(id) as any)?.env?.http;
+    H.proxy = async () => fakeResponse({ status: 200, body: "{}" });
+    const spy = vi.spyOn(AbortSignal, "timeout");
+    try {
+      await http("https://api.example.com/music/search?k=1", { timeout: 30000 });
+      expect(spy).toHaveBeenLastCalledWith(12000);
+      await http("https://api.example.com/music/search?k=1");
+      expect(spy).toHaveBeenLastCalledWith(10000);
+      await http("https://api.example.com/playlist/all");
+      expect(spy).toHaveBeenLastCalledWith(20000);
+      await http("https://api.example.com/playlist/all", { timeout: 5000 });
+      expect(spy).toHaveBeenLastCalledWith(5000);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+});

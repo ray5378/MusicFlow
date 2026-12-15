@@ -102,15 +102,68 @@ export function getCapabilities(id: string): PluginCapability[] {
 // getEnabledPlugins/getEnabledByCapability 是导入/匹配/选源的高频入口。原实现用
 // drizzle `db.select().from(plugins)` 拉整表(含 manifest/config 大 JSON 列)。这里
 // 只投影 name 列并在 DB 侧过滤 enabled=1,避免反复读出大字段却只用到一行 name。
-// 不做 enabled 状态的内存缓存:启用/停用通过原 SQL 写入,TTL 缓存会读到陈旧快照
-// (破坏"写后立即可见"契约),而精简投影已足够廉价。
+//
+// 2026-12-16(性能):刮削/导入/播放链路每首会调 getEnabledPlugins / getPluginConfig
+// 数十次(240 采样 getEnabledPlugins 142ms/5%、getPluginConfig 56.6ms/2%)。现加
+// 「连接级写版本探针」缓存:每次读取先用 `SELECT total_changes()`(SQLite 内置计数,
+// 单次连接内任何 INSERT/UPDATE/DELETE — 含测试里的直写 SQL — 都会使其递增)判断
+// 是否有写发生;未变化且未超 5s TTL 时直接复用内存快照。这样既省掉重复的
+// prepare+扫描,又保持「直接写库后下一次读取立即可见」的写后可见契约;跨连接写库
+// 由 5s TTL 兜底,显式写点也可调用 invalidatePluginCatalog() 立即失效。
 const ENABLED_SQL = "SELECT name FROM plugins WHERE enabled = 1";
+const CATALOG_TTL_MS = 5_000;
+let catalogVersion = 0;
+let changesStmt: { get(): unknown } | null = null;
+
+function dbChangeCount(): number {
+  try {
+    if (!changesStmt) changesStmt = sqlite.prepare("SELECT total_changes() AS n") as unknown as { get(): unknown };
+    return Number((changesStmt.get() as { n?: number } | undefined)?.n) || 0;
+  } catch {
+    changesStmt = null;
+    return -1;
+  }
+}
+
+/** 插件目录版本令牌（内存版本 + 当前连接写版本）：供上层结果缓存判断是否可复用。 */
+export function pluginCatalogToken(): string {
+  return `${catalogVersion}:${dbChangeCount()}`;
+}
+
+/** 立即失效插件清单/配置缓存(插件启停、改配置等写点可显式调用;写版本探针已自动覆盖同连接写)。 */
+export function invalidatePluginCatalog(): void {
+  catalogVersion++;
+  enabledSnap = null;
+  configCache.clear();
+}
+
+interface EnabledSnapshot {
+  version: number;
+  changes: number;
+  at: number;
+  names: Set<string>;
+}
+let enabledSnap: EnabledSnapshot | null = null;
+
+function enabledNames(): Set<string> {
+  const now = Date.now();
+  const changes = dbChangeCount();
+  if (
+    enabledSnap &&
+    enabledSnap.version === catalogVersion &&
+    enabledSnap.changes === changes &&
+    now - enabledSnap.at < CATALOG_TTL_MS
+  ) {
+    return enabledSnap.names;
+  }
+  const names = new Set((sqlite.prepare(ENABLED_SQL).all() as { name: string }[]).map((r) => r.name));
+  enabledSnap = { version: catalogVersion, changes, at: now, names };
+  return names;
+}
 
 /** Plugins that are both registered in code AND enabled in the DB. */
 export function getEnabledPlugins(type?: PluginType): RegisteredPlugin[] {
-  const enabledIds = new Set(
-    (sqlite.prepare(ENABLED_SQL).all() as { name: string }[]).map((r) => r.name),
-  );
+  const enabledIds = enabledNames();
   return listRegistered().filter(
     (p) => (type ? p.manifest.type === type : true) && enabledIds.has(p.manifest.id),
   );
@@ -141,15 +194,45 @@ export function isCapabilityEnabled(cap: PluginCapability): boolean {
 }
 
 /** Read the stored config JSON for a plugin id (from the DB `plugins` row).
- *  只投影 name/enabled/config,避开 manifest 大 JSON 列。不做内存缓存(同上,
- *  配置/启用经原 SQL 写入需立即可见)。 */
+ *  只投影 name/enabled/config,避开 manifest 大 JSON 列;缓存策略同 enabledNames
+ *  (total_changes 写版本探针 + 5s TTL)。getPluginConfig 每次返回新解析的对象,
+ *  调用方修改返回值不会污染缓存。 */
 const CONFIG_SQL = "SELECT name, enabled, config FROM plugins WHERE name = ?";
 
-export function getPluginConfig(id: string): Record<string, any> | null {
+interface ConfigSnapshot {
+  version: number;
+  changes: number;
+  at: number;
+  enabled: boolean;
+  raw: string;
+}
+const configCache = new Map<string, ConfigSnapshot>();
+
+/** 缓存后的原始 config JSON 串;插件未启用/不存在返回 null。 */
+export function getPluginConfigRaw(id: string): string | null {
+  const now = Date.now();
+  const changes = dbChangeCount();
+  const c = configCache.get(id);
+  if (
+    c &&
+    c.version === catalogVersion &&
+    c.changes === changes &&
+    now - c.at < CATALOG_TTL_MS
+  ) {
+    return c.enabled ? c.raw : null;
+  }
   const p = sqlite.prepare(CONFIG_SQL).get(id) as { enabled: number; config: string | null } | undefined;
-  if (!p || !p.enabled) return null;
+  const enabled = Boolean(p?.enabled);
+  const raw = p?.config || "{}";
+  configCache.set(id, { version: catalogVersion, changes, at: now, enabled, raw });
+  return enabled ? raw : null;
+}
+
+export function getPluginConfig(id: string): Record<string, any> | null {
+  const raw = getPluginConfigRaw(id);
+  if (raw === null) return null;
   try {
-    return JSON.parse(p.config || "{}");
+    return JSON.parse(raw);
   } catch {
     return null;
   }

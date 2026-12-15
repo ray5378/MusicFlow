@@ -13,8 +13,11 @@
 // 这些在运行期都不报错，只会在用户发现「歌没了、还找不回来」时才暴露，所以逐条钉死。
 //
 // 十一条规则：
-//   R1 白名单：PERMANENT_FAILURE_CODES 恰为 5 个「资源不存在类」码，且**不得**含
-//      任何可恢复/非失败码（质量不达标、网络抖动、环境/配置问题）。
+//   R1 白名单（2026-12-16 C1 口径修订）：PERMANENT_FAILURE_CODES 恰为 1 个
+//      「文件确实损坏」码 INTEGRITY_FAILED；上游源失效（NO_CANDIDATE / HTTP_404 /
+//      HTTP_410 / HTTP_451 / SOURCE_INVALID / DNS 等）**绝不得**进入白名单 ——
+//      源站临时失效不是用户的错，不该删掉用户网络歌，只记录归因等上游修复；
+//      同样不得含任何可恢复/非失败码（质量不达标、网络抖动、环境/配置问题）。
 //   R2 顺序铁律：转未匹配必须先于删 songs 行（快照回填依赖 songs 行还在）。
 //   R3 安全边界：只处理 type='web' 的行（本地/WebDAV 有实体文件，绝不删）。
 //   R4 快照回填：external_title/artist/album/duration 四列都用 COALESCE 回填。
@@ -90,28 +93,57 @@ mustMatch(
   /export const PERMANENT_FAILURE_CODES: readonly FetchErrorCode\[\] = \[/,
   "必须导出 PERMANENT_FAILURE_CODES 白名单",
 );
-for (const code of ["NO_CANDIDATE", "HTTP_404", "HTTP_410", "HTTP_451", "INTEGRITY_FAILED"]) {
-  mustMatch(ATTEMPTS, new RegExp(`"${code}"`), `白名单必须含 ${code}（资源不存在类）`);
+// 2026-12-16 C1：只允许 INTEGRITY_FAILED（文件确实损坏，重试也不会好）。
+// 白名单必须是「恰为 [INTEGRITY_FAILED]」：多塞一个可恢复/上游态码都会造成静默删歌。
+{
+  // 逐字符解析数组字面量（多行写法：liveLines 单行正则匹配不到跨行），确保白名单里
+  // **只有** INTEGRITY_FAILED 一个码。
+  const stripped = stripComments(textOf(ATTEMPTS));
+  const m = stripped.match(
+    /export const PERMANENT_FAILURE_CODES: readonly FetchErrorCode\[\]\s*=\s*\[([\s\S]*?)\]/,
+  );
+  if (!m) {
+    errors.push(`${ATTEMPTS}: 必须导出 PERMANENT_FAILURE_CODES 白名单`);
+  } else {
+    const codes = [...m[1].matchAll(/"([A-Z0-9_]+)"/g)].map((x) => x[1]);
+    if (codes.length !== 1 || codes[0] !== "INTEGRITY_FAILED") {
+      errors.push(
+        `${ATTEMPTS}: PERMANENT_FAILURE_CODES 必须恰为 ["INTEGRITY_FAILED"]（当前: ${JSON.stringify(codes)}；` +
+          `2026-12-16 C1：仅文件确实损坏才算永久失效，上游源失效不删用户网络歌）`,
+      );
+    }
+  }
 }
-// 这些码**绝不能**进白名单：要么歌还在（只是不满足下载质量门槛），要么纯属网络/环境
-// 问题，重试就能成。误判会删掉「还能在线播放」的歌，且用户很难发现是被删了。
+// 这些码**绝不能**进白名单：上游源失效（源站 404/无候选/源返错误页/DNS 不可达）应由上游
+// 修复，不该删用户网络歌；质量不达标/网络抖动/环境问题重试就能成；误判会删掉「还能在线播放」
+// 的歌，且用户很难发现是被删了。
 for (const code of [
-  "BELOW_BAR",
-  "FAKE_LOSSLESS",
-  "TIMEOUT",
-  "STALL",
-  "HTTP_5XX",
+  // 上游源失效（2026-12-16 C1 起不纳入我方治理）
+  "NO_CANDIDATE",
+  "HTTP_404",
+  "HTTP_410",
+  "HTTP_451",
   "HTTP_403",
   "HTTP_4XX",
+  "HTTP_5XX",
   "FETCH_FAILED",
-  "TOO_LARGE",
+  "UPSTREAM_UNREACHABLE",
   "SSRF_BLOCKED",
+  "SOURCE_INVALID",
+  "DURATION_UNKNOWN",
+  "TIMEOUT",
+  "STALL",
+  // 无达标资源 / 质量门槛
+  "BELOW_BAR",
+  "FAKE_LOSSLESS",
+  "TOO_LARGE",
+  "DURATION_MISMATCH",
+  // 环境 / 我方工具链
   "DISK_FULL",
   "MOVE_FAILED",
   "TAG_FAILED",
   "TRANSCODE_FAILED",
   "SCAN_FAILED",
-  "DURATION_MISMATCH",
 ]) {
   mustNotMatch(
     ATTEMPTS,

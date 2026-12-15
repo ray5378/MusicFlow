@@ -41,21 +41,78 @@ interface LibCandidate {
 let idxCache: Map<string, LibCandidate[]> | null = null;
 let idxProbe = "";
 let idxLastUsedAt = 0;
+let idxCount = 0;
+let idxMaxRowid = 0;
 const IDX_IDLE_EVICT_MS = 60_000;
 
-function songsTableProbe(): string {
+function songsTableProbe(): { c: number; m: number; raw: string } {
   const r = sqlite.prepare("SELECT COUNT(*) AS c, COALESCE(MAX(rowid), 0) AS m FROM songs").get() as any;
-  return `${r?.c ?? 0}:${r?.m ?? 0}`;
+  const c = Number(r?.c) || 0;
+  const m = Number(r?.m) || 0;
+  return { c, m, raw: `${c}:${m}` };
+}
+
+interface IndexRow {
+  rid: number | string;
+  id: string;
+  type: string | null;
+  artist: string | null;
+  album: string | null;
+  duration: number | null;
+  group_key: string;
+}
+
+function addRowToIndex(idx: Map<string, LibCandidate[]>, r: IndexRow): void {
+  const sep = r.group_key.indexOf("\u0001");
+  const nt = sep >= 0 ? r.group_key.slice(0, sep) : r.group_key;
+  const key = tight(nt);
+  if (!key) return;
+  let arr = idx.get(key);
+  if (!arr) { arr = []; idx.set(key, arr); }
+  arr.push({ id: r.id, type: r.type, artist: r.artist, album: r.album, duration: r.duration });
 }
 
 function getTitleIndex(): Map<string, LibCandidate[]> {
-  let probe = "";
-  try { probe = songsTableProbe(); } catch { /* 引擎异常时走重建兜底 */ }
-  if (idxCache && probe && probe !== idxProbe) idxCache = null;
+  let p: { c: number; m: number; raw: string } | null = null;
+  try { p = songsTableProbe(); } catch { /* 引擎异常时走重建兜底 */ }
+  if (idxCache && p && p.raw !== idxProbe) {
+    // 2026-12-16(性能):A1 增量更新。此前任何一首入库(COUNT/MAX(rowid) 变化)都会
+    // 全量重建 15 万行标题索引(1.4–3.4s,占导入歌单链路 47.9%:导入 400 首后下一次
+    // 匹配必重建)。现改为:仅「新增行」(count 不减且 max rowid 前进)时只拉
+    // rowid > 旧 max 的新行增量 upsert 进 Map(毫秒级);有删除/替换/未知态才全量重建。
+    // 原地 UPDATE(改标题等)仍与旧行为一致:由 60s 空闲驱逐兜底。
+    const delta = p.c - idxCount;
+    const canIncremental = idxProbe !== "" && delta >= 0 && p.m >= idxMaxRowid;
+    if (canIncremental) {
+      try {
+        const rows = sqlite
+          .prepare(
+            "SELECT rowid AS rid, id, type, artist, album, duration, group_key FROM songs " +
+              "WHERE rowid > ? AND kind = 'music' AND group_key IS NOT NULL AND group_key != ''",
+          )
+          .all(idxMaxRowid) as IndexRow[];
+        // 新增行里可能夹杂不参与匹配的行(kind!=music / 无 group_key):过滤后数量只会 <= delta。
+        if (rows.length <= delta) {
+          for (const r of rows) addRowToIndex(idxCache, r);
+          idxProbe = p.raw;
+          idxCount = p.c;
+          idxMaxRowid = p.m;
+        } else {
+          idxCache = null;
+        }
+      } catch {
+        idxCache = null;
+      }
+    } else {
+      idxCache = null;
+    }
+  }
   if (idxCache && Date.now() - idxLastUsedAt > IDX_IDLE_EVICT_MS) idxCache = null;
   if (!idxCache) {
     idxCache = buildTitleIndex();
-    idxProbe = probe;
+    idxProbe = p ? p.raw : "";
+    idxCount = p ? p.c : 0;
+    idxMaxRowid = p ? p.m : 0;
   }
   idxLastUsedAt = Date.now();
   return idxCache;
@@ -72,19 +129,12 @@ function tight(s: string): string {
 }
 
 /** 归一化标题 → 候选行索引(从 group_key 前缀拆出标题)。 */
-function buildTitleIndex(): Map<string, LibCandidate[]> {  const rows = sqlite
+function buildTitleIndex(): Map<string, LibCandidate[]> {
+  const rows = sqlite
     .prepare("SELECT id, type, artist, album, duration, group_key FROM songs WHERE kind = 'music' AND group_key IS NOT NULL AND group_key != ''")
-    .all() as { id: string; type: string | null; artist: string | null; album: string | null; duration: number | null; group_key: string }[];
+    .all() as IndexRow[];
   const idx = new Map<string, LibCandidate[]>();
-  for (const r of rows) {
-    const sep = r.group_key.indexOf("\u0001");
-    const nt = sep >= 0 ? r.group_key.slice(0, sep) : r.group_key;
-    const key = tight(nt);
-    if (!key) continue;
-    let arr = idx.get(key);
-    if (!arr) { arr = []; idx.set(key, arr); }
-    arr.push({ id: r.id, type: r.type, artist: r.artist, album: r.album, duration: r.duration });
-  }
+  for (const r of rows) addRowToIndex(idx, r);
   return idx;
 }
 

@@ -17382,16 +17382,53 @@ function convert(text: string, dict: Dict): string {
   return out;
 }
 
+// ==================== 转换结果 LRU 缓存（F2 性能优化 2026-12-16）====================
+// 现场：tag-provider 对每首歌的每个候选/查询都做繁简归一（四平台 × 多候选），
+// `convert` 热点 73.3ms/2.6%、`toSimplified` 12.6ms；歌名/歌手/专辑大量重复。
+// 按原文缓存转换结果（两个方向分开，Map 插入序做 LRU），容量 8000；超长文本（歌词）
+// 不缓存，避免把内存撑大且歌词几乎不重复。
+const CONV_CACHE_MAX = 8000;
+const CONV_CACHE_MAX_KEY_CHARS = 512;
+const t2sCache = new Map<string, string>();
+const s2tCache = new Map<string, string>();
+
+function cachedConvert(text: string, kind: "t2s" | "s2t"): string {
+  if (text.length > CONV_CACHE_MAX_KEY_CHARS) {
+    return convert(text, dictFor(kind === "s2t" ? "traditional" : "simplified"));
+  }
+  const cache = kind === "s2t" ? s2tCache : t2sCache;
+  const hit = cache.get(text);
+  if (hit !== undefined) {
+    // LRU：命中后移到队尾（Map 保持插入顺序）。
+    cache.delete(text);
+    cache.set(text, hit);
+    return hit;
+  }
+  const out = convert(text, dictFor(kind === "s2t" ? "traditional" : "simplified"));
+  cache.set(text, out);
+  if (cache.size > CONV_CACHE_MAX) {
+    const oldest = cache.keys().next().value;
+    if (oldest !== undefined) cache.delete(oldest);
+  }
+  return out;
+}
+
 /** 繁体 → 简体(默认方向)。 */
 export function toSimplified(text: string): string {
   if (!text) return text;
-  return convert(text, dictFor("simplified"));
+  return cachedConvert(text, "t2s");
 }
 
 /** 简体 → 繁体。 */
 export function toTraditional(text: string): string {
   if (!text) return text;
-  return convert(text, dictFor("traditional"));
+  return cachedConvert(text, "s2t");
+}
+
+/** 清空转换缓存（测试用）。 */
+export function _clearChineseConvCacheForTest(): void {
+  t2sCache.clear();
+  s2tCache.clear();
 }
 
 /** 按所选字形输出(未知值按简体处理)。 */

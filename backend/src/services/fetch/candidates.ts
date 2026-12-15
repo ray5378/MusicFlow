@@ -40,7 +40,7 @@
 // 依赖：零新增依赖（不引入任何 npm 包）。
 import crypto from "node:crypto";
 import { createLogger } from "../../utils/logger.js";
-import { getEnabledSourcePlugins } from "../../plugins/registry.js";
+import { getEnabledSourcePlugins, pluginCatalogToken } from "../../plugins/registry.js";
 import { getConfiguredProvider } from "../source/online/index.js";
 import type { OnlineSongResult } from "../source/online/types.js";
 import { TIER_RANK, classifyTier } from "./quality.js";
@@ -291,7 +291,28 @@ function pickGenre(extra: Record<string, string> | null | undefined): string | u
 }
 
 /** 枚举可用取链源：已启用 + 声明 stream 能力 + 能拿到 provider 实例（判空是硬要求）。 */
+// C2（2026-12-16）：现场基线 `listCandidateSources` 100 次 45–49ms（每次 getEnabledPlugins
+// + getConfiguredProvider 查库/解析配置），pipeline 每首歌都重查。这里按「插件目录版本令牌
+// （registry 内存版本 + SQLite 写版本）+ 5s TTL」缓存结果：插件启停/改配置/直写 DB 后
+// 令牌变化立即重建；同进程不同连接写库由 TTL 兜底。
+const CANDIDATE_SOURCES_TTL_MS = 5_000;
+let candidateSourcesCache: { token: string; at: number; list: CandidateSource[] } | null = null;
+
+/** 显式失效候选源缓存（测试/插件热重载用）。 */
+export function invalidateCandidateSourcesCache(): void {
+  candidateSourcesCache = null;
+}
+
 export function listCandidateSources(): CandidateSource[] {
+  const now = Date.now();
+  const token = pluginCatalogToken();
+  if (
+    candidateSourcesCache &&
+    candidateSourcesCache.token === token &&
+    now - candidateSourcesCache.at < CANDIDATE_SOURCES_TTL_MS
+  ) {
+    return candidateSourcesCache.list;
+  }
   const out: CandidateSource[] = [];
   for (const { manifest } of getEnabledSourcePlugins()) {
     if (!manifest.capabilities.includes("stream")) continue;
@@ -304,6 +325,7 @@ export function listCandidateSources(): CandidateSource[] {
       config: configured.config,
     });
   }
+  candidateSourcesCache = { token, at: now, list: out };
   return out;
 }
 

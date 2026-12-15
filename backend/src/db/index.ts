@@ -13,6 +13,7 @@ import { ensureSongCountColumn } from "./songCountColumn.js";
 import { ensureStudyColumns } from "./studyColumns.js";
 import { ensureSongsFts } from "./songsFts.js";
 import { ensureSongSearchText } from "./songSearchText.js";
+import { TAG_MISSING_PREDICATE_SQL } from "./tagMissingSql.js";
 
 const dataDir = getDataDir();
 if (!fs.existsSync(dataDir)) {
@@ -459,6 +460,19 @@ export function initDatabase() {
     CREATE INDEX IF NOT EXISTS idx_songs_created_at ON songs(created_at);
     CREATE INDEX IF NOT EXISTS idx_songs_path ON songs(path);
     CREATE INDEX IF NOT EXISTS idx_songs_fingerprint ON songs(fingerprint);
+    -- 2026-12-16(性能):resolvePreferredSong 按 (group_id, type) 查同曲多源候选
+    -- (同曲组内 local/smb/webdav 优选 + 反向回退)。group_id 此前无索引 → 每次
+    -- 全表扫 15 万行(隔离实测 194ms/次,240 历史 1.85–2.53s)。复合索引让等值查找
+    -- 直接命中,冷播放/切歌判源从百毫秒级降到 <1ms。
+    CREATE INDEX IF NOT EXISTS idx_songs_group_id_type ON songs(group_id, type);
+    -- 2026-12-16(性能):标签修复候选预筛的**部分索引**。selectMediaMissingRows 原先
+    -- 对 42k 行本地歌逐行回表求值 TRIM/LOWER + LEFT JOIN albums(240 实测 250–400ms/次,
+    -- 占标签修复链路 50%)。把「缺歌词/专辑/歌名/歌手/封面(无专辑)」的行收进部分索引
+    -- (生产仅 ~870 行),查询直接走索引定位。谓词与 tagRepair.selectMediaMissingRows
+    -- 共用 db/tagMissingSql.ts 常量,字面必须一致。
+    CREATE INDEX IF NOT EXISTS idx_songs_tag_missing ON songs(path) WHERE ${TAG_MISSING_PREDICATE_SQL};
+    -- 同上:专辑侧「封面为空」的部分索引,供封面缺失分支从空封面专辑驱动回查 songs(album_id)。
+    CREATE INDEX IF NOT EXISTS idx_albums_cover_missing ON albums(id) WHERE TRIM(COALESCE(cover_art, '')) = '';
     -- 列表页滚动预取每块都要 ORDER BY 排序:title 无索引时整表排序是块延迟主因
     -- (Music 页 78k 行实测每块 ~95ms),补索引后走索引排序,深 offset 也接近 O(1)。
     CREATE INDEX IF NOT EXISTS idx_songs_title ON songs(title);
@@ -490,6 +504,12 @@ export function initDatabase() {
     -- /v1/local-recommend 拖到 0.9~5.2s)。补 (playlist_id, position) 后走索引有序扫描,
     -- LIMIT 只读前 N 行,实测 <1ms。
     CREATE INDEX IF NOT EXISTS idx_playlist_songs_playlist_pos ON playlist_songs(playlist_id, position);
+    -- 2026-12-16(性能):songs 被 FOREIGN KEY 引用(song_id),删除/探活歌时 SQLite 需对每个子表
+    -- 做级联查找。playlist_songs(song_id) 此前无索引 → 每次 DELETE FROM songs 都要全表扫 13 万行
+    -- (隔离实测 migrateUpgradedSong 16.8ms/首 几乎全耗在此)。补索引后删除走索引查找,
+    -- 兼得按歌曲反查歌单。play_history(song_id) 同理(播放历史清理/删除歌曲)。
+    CREATE INDEX IF NOT EXISTS idx_playlist_songs_song ON playlist_songs(song_id);
+    CREATE INDEX IF NOT EXISTS idx_play_history_song ON play_history(song_id);
 
     CREATE TABLE IF NOT EXISTS dlna_devices (
       id TEXT PRIMARY KEY,

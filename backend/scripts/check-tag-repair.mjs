@@ -434,16 +434,18 @@ mustMatch(
   /stopRequested = false;/,
   "runTagRepairOnce 的 finally 必须复位 stopRequested，否则一轮结束后 UI 的「停止中…」永久挂着",
 );
-// 停止检查必须覆盖 scan/repair 两个循环头（至少两处 `if (stopRequested) break;`）。
-// mustMatch 只能断言「至少一处」，此处显式计数：漏掉任一循环 → 点停止后仍要把整段扫/修跑完。
+// 停止检查必须覆盖 scan/repair 两个阶段（至少两处停止判断）。
+// E2 后 repair 阶段改为并发池：scan 循环头仍是 `if (stopRequested) break;`，
+// repair 池在取下一项前为 `if (stopRequested) return;`（协作式停止，不打断在途写入）。
+// 两处缺一不可：漏掉 scan → 停止后仍扫完整段；漏掉 repair 池 → 停止后仍继续修后面的歌。
 {
   checks += 1;
   const text = textOf(TAGREPAIR);
   if (text) {
-    const hits = liveLines(text).filter((l) => /if \(stopRequested\) break;/.test(l)).length;
+    const hits = liveLines(text).filter((l) => /if \(stopRequested\) (?:break|return);/.test(l)).length;
     if (hits < 2) {
       errors.push(
-        `${TAGREPAIR}: sweep 的 scan/repair 两个循环头都要有停止检查 \`if (stopRequested) break;\`（至少 2 处），实测 ${hits} 处`,
+        `${TAGREPAIR}: sweep 的 scan/repair 两个阶段都要有停止检查 \`if (stopRequested) break;\` / \`return;\`（至少 2 处），实测 ${hits} 处`,
       );
     }
   }
@@ -500,8 +502,8 @@ mustMatch(
 );
 mustMatch(
   TAGREPAIR,
-  /cleanupTagTmp\(activeSnapshot\?\.currentFsPath/,
-  "stopTagRepair 必须清理在写的半成品 tagtmp（cleanupTagTmp），否则留下坏文件",
+  /cleanupSnapshotTmpPaths\(activeSnapshot\)|cleanupTagTmp\(activeSnapshot\?\.currentFsPath/,
+  "stopTagRepair 必须清理在写的半成品 tagtmp（cleanupTagTmp / cleanupSnapshotTmpPaths），否则留下坏文件",
 );
 mustMatch(
   TAGREPAIR,

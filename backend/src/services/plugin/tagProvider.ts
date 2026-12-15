@@ -107,15 +107,24 @@ async function requestJson(host: PluginHost, url: string, init: any = {}): Promi
       headers: { "User-Agent": UA, ...(init.headers || {}) },
       signal: controller.signal,
     });
-    if (!res || !res.ok) return null;
+    if (!res) { markNetFailure(); return null; }
+    if (!res.ok) {
+      // F3:404/410 = 明确的「资源不存在」→ 属干净空结果,可安全负缓存;
+      // 其余 4xx/5xx(403/429/5xx 等)与超时/非 JSON 按瞬时故障,只做极短退避。
+      const st = Number((res as any).status) || 0;
+      if (st !== 404 && st !== 410) markNetFailure();
+      return null;
+    }
     const text = await res.text();
     try {
       return JSON.parse(text);
     } catch {
-      return null; // 非 JSON(如被风控返回 HTML)—— 视为无结果
+      markNetFailure(); // 非 JSON(如被风控返回 HTML)—— 视为瞬时无结果,不长期负缓存
+      return null;
     }
   } catch {
-    return null; // 网络错误 / 超时 / 中止 —— 一律软失败
+    markNetFailure(); // 网络错误 / 超时 / 中止 —— 一律软失败(瞬时)
+    return null;
   } finally {
     clearTimeout(timer);
   }
@@ -131,9 +140,15 @@ async function requestText(host: PluginHost, url: string, init: any = {}): Promi
       headers: { "User-Agent": UA, ...(init.headers || {}) },
       signal: controller.signal,
     });
-    if (!res || !res.ok) return null;
+    if (!res) { markNetFailure(); return null; }
+    if (!res.ok) {
+      const st = Number((res as any).status) || 0;
+      if (st !== 404 && st !== 410) markNetFailure();
+      return null;
+    }
     return await res.text();
   } catch {
+    markNetFailure();
     return null;
   } finally {
     clearTimeout(timer);
@@ -194,9 +209,45 @@ function memoSet(key: string, val: unknown): void {
   memo.set(key, { at: Date.now(), val });
 }
 
-/** 仅供测试:清空 memo,避免用例之间串味。 */
+// ---------- F3(2026-12-16 性能):失败负缓存 ----------
+//
+// 背景(240 采样):失败 6 首×3 能力产生 126 次上游调用(~21 次/首)—— 失败响应不进 memo,
+// 且 metadata/cover/lyrics 各自独立走完整 resolveBest/searchAllRanked,同一首失败歌在
+// 同批/同页会被反复打爆上游。策略:
+//   - **干净空结果**(上游正常响应但无命中/空列表/404/410):负缓存 NEG_TTL_CLEAN_MS;
+//   - **瞬时故障**(超时/网络错误/5xx/429/被风控非 JSON):不长期固化,只做
+//     NEG_TTL_TRANSIENT_MS 极短退避(避免同批风暴,上游恢复后很快可重试);
+//   - 用 netFailureSeq 计数判断本次计算期间是否发生过瞬时故障,不需要改所有调用点签名。
+const NEG_TTL_CLEAN_MS = 90_000;
+const NEG_TTL_TRANSIENT_MS = 5_000;
+const negMemo = new Map<string, number>(); // key -> expiresAt(ms)
+let netFailureSeq = 0;
+
+/** requestJson/requestText 在瞬时故障(超时/网络/5xx/非 JSON 等)时调用。函数声明会提升。 */
+function markNetFailure(): void {
+  netFailureSeq += 1;
+}
+
+function negGet(key: string): boolean {
+  const exp = negMemo.get(key);
+  if (exp === undefined) return false;
+  if (Date.now() >= exp) {
+    negMemo.delete(key);
+    return false;
+  }
+  return true;
+}
+
+function negSet(key: string, transient: boolean): void {
+  if (negMemo.size >= MEMO_MAX) negMemo.clear();
+  negMemo.set(key, Date.now() + (transient ? NEG_TTL_TRANSIENT_MS : NEG_TTL_CLEAN_MS));
+}
+
+/** 仅供测试:清空 memo(含负缓存),避免用例之间串味。 */
 export function __resetTagProviderMemo(): void {
   memo.clear();
+  negMemo.clear();
+  netFailureSeq = 0;
 }
 
 /** 仅供测试:把全局 QQ 节流队列复位(排队链置空 + 下次可发起时刻清零)。
@@ -269,8 +320,23 @@ function cleanPlatformText(v: unknown): string {
  * 标题/歌手/专辑归一化:去大小写、**简繁字形归一到简体**、去括号装饰段((Live)/【】/《》)
  * 与 feat.、去标点空白。简繁归一仅用于匹配比较,不改写任何写入内容。
  */
+// F2：normalizeText 被每首歌×每个候选/多平台反复调用，相同歌名/歌手/专辑高度重复；
+// 按原文做 LRU 缓存（容量 8000，超长文本不缓存）。去重后的结果只用于匹配比较，无副作用。
+const NORM_CACHE_MAX = 8000;
+const NORM_CACHE_MAX_KEY_CHARS = 512;
+const normCache = new Map<string, string>();
+
 function normalizeText(s: any): string {
   if (s === undefined || s === null) return "";
+  const key = typeof s === "string" ? s : String(s);
+  if (key.length <= NORM_CACHE_MAX_KEY_CHARS) {
+    const hit = normCache.get(key);
+    if (hit !== undefined) {
+      normCache.delete(key);
+      normCache.set(key, hit);
+      return hit;
+    }
+  }
   let t = cleanPlatformText(s).toLowerCase();
   t = applyVariant(t, "simplified");
   for (let i = 0; i < 3; i++) {
@@ -280,6 +346,13 @@ function normalizeText(s: any): string {
   // 字符组里刻意用 \u 转义表示引号/反引号:守卫脚本的剥注释器按字符扫描、不解析正则字面量,
   // 直接写裸字符会让它提前进入字符串态、把后续注释整段吞掉(check-tag-repair R7 假红)。
   t = t.replace(/[\s.\-_\u0027\u0022\u0060~!@#$%^&*()\[\]{}<>?/\\|,;:，。；：、！？…—“”‘’《》〈〉【】「」『』·（）〔〕｛｝]/g, "");
+  if (key.length <= NORM_CACHE_MAX_KEY_CHARS) {
+    normCache.set(key, t);
+    if (normCache.size > NORM_CACHE_MAX) {
+      const oldest = normCache.keys().next().value;
+      if (oldest !== undefined) normCache.delete(oldest);
+    }
+  }
   return t;
 }
 
@@ -1019,8 +1092,10 @@ async function resolveBest(host: PluginHost, song: LyricSongInput): Promise<Matc
   const artist = isArtistPlaceholder(song?.artist) ? "" : cleanPlatformText(song?.artist);
 
   const key = `best:${resolveKey(song)}`;
+  if (negGet(key)) return null; // F3:短 TTL 负缓存命中(避免三能力/重复调用反复搜上游)
   const cached = memoGet<MatchResult>(key);
   if (cached) return cached;
+  const failSeq0 = netFailureSeq;
 
   const qq = await qqSearch(host, title, artist);
   const qqRanked = rankByScore(qq, song);
@@ -1035,6 +1110,8 @@ async function resolveBest(host: PluginHost, song: LyricSongInput): Promise<Matc
   if (ranked.length > 0) {
     const out: MatchResult = { ranked: ranked.slice(0, MAX_MATCH_TRIES), earlyExit: false };
     memoSet(key, out);
+    // F3:同一次全平台搜索结果供 resolveAll 复用,避免封面/歌词/详情各自再搜一轮。
+    memoSet(`all:${resolveKey(song)}`, ranked);
     return out;
   }
   // 放宽层:严格层被时长闸门全否时,只救「标题精确 + 歌手精确」的候选(容差 ±15s)。
@@ -1047,7 +1124,9 @@ async function resolveBest(host: PluginHost, song: LyricSongInput): Promise<Matc
     memoSet(key, out);
     return out;
   }
-  return null; // 失败不缓存:下次仍可重试
+  // F3:失败负缓存 —— 瞬时故障仅 5s 退避,干净空结果 90s(上游恢复后可重试)。
+  negSet(key, netFailureSeq !== failSeq0);
+  return null;
 }
 
 /** 强命中时其它平台尚未搜索:封面/歌词/详情兜底需要「全平台候选」。 */
@@ -1055,10 +1134,21 @@ async function resolveAll(host: PluginHost, song: LyricSongInput): Promise<Array
   const title = cleanPlatformText(song?.title);
   const artist = isArtistPlaceholder(song?.artist) ? "" : cleanPlatformText(song?.artist);
   const key = `all:${resolveKey(song)}`;
+  if (negGet(key)) return []; // F3:负缓存命中(同曲刚失败过)
   const cached = memoGet<Array<PlatformCandidate & { score: CandidateScore }>>(key);
   if (cached) return cached;
+  const failSeq0 = netFailureSeq;
   const ranked = await searchAllRanked(host, song, title, artist);
-  if (ranked.length > 0) memoSet(key, ranked);
+  if (ranked.length > 0) {
+    memoSet(key, ranked);
+    // F3:全平台候选已就绪 → 同步回填 resolveBest,后续 firstAvailable 不再重复搜索。
+    const bestKey = `best:${resolveKey(song)}`;
+    if (!memoGet<MatchResult>(bestKey)) {
+      memoSet(bestKey, { ranked: ranked.slice(0, MAX_MATCH_TRIES), earlyExit: false } as MatchResult);
+    }
+  } else {
+    negSet(key, netFailureSeq !== failSeq0);
+  }
   return ranked;
 }
 
@@ -1166,22 +1256,39 @@ async function resolveAlbumConsensus(
   const artist = isArtistPlaceholder(song?.artist) ? "" : cleanPlatformText(song?.artist);
 
   const key = `cons:${resolveKey(song)}`;
+  if (negGet(key)) return null; // F3:负缓存命中
   const cached = memoGet<{ album: string; platforms: string[] }>(key);
   if (cached) return cached;
+  const failSeq0 = netFailureSeq;
 
   const platforms: TagPlatform[] = ["qq", "netease", "kugou", "kuwo"];
-  const settled = await Promise.allSettled([
-    qqSearch(host, title, artist),
-    nsSearch(host, title, artist),
-    kugouSearch(host, title, artist),
-    kuwoSearch(host, title, artist),
-  ]);
+  // F5:若同曲已跑过全平台搜索(resolveBest 非强命中 / resolveAll 已缓存 `all:`),
+  // 直接按平台分组复用,不再重复并发打 4 个平台;没有任何缓存时才发起搜索。
+  const cachedAll = memoGet<Array<PlatformCandidate & { score: CandidateScore }>>(`all:${resolveKey(song)}`);
+  let perPlatform: PlatformCandidate[][] | null = null;
+  if (cachedAll && cachedAll.length > 0) {
+    const byPlatform: Record<TagPlatform, PlatformCandidate[]> = { qq: [], netease: [], kugou: [], kuwo: [] };
+    for (const c of cachedAll) {
+      const bucket = byPlatform[c.platform];
+      if (bucket) bucket.push(c);
+    }
+    perPlatform = platforms.map((p) => byPlatform[p]);
+  }
+  if (!perPlatform) {
+    const settled = await Promise.allSettled([
+      qqSearch(host, title, artist),
+      nsSearch(host, title, artist),
+      kugouSearch(host, title, artist),
+      kuwoSearch(host, title, artist),
+    ]);
+    perPlatform = platforms.map((_p, i) => {
+      const r = settled[i];
+      return r && r.status === "fulfilled" ? r.value : [];
+    });
+  }
   // 各平台并行取最优候选的专辑(酷我/QQ 的补全请求也并行)。
   const albums = await Promise.all(
-    platforms.map((p, i) => {
-      const r = settled[i];
-      return r && r.status === "fulfilled" ? platformBestAlbum(host, r.value, song) : Promise.resolve("");
-    }),
+    platforms.map((_p, i) => platformBestAlbum(host, perPlatform![i]!, song)),
   );
 
   const groups = new Map<string, { value: string; platforms: Set<string> }>();
@@ -1202,6 +1309,7 @@ async function resolveAlbumConsensus(
     }
   }
   if (best) memoSet(key, best);
+  else negSet(key, netFailureSeq !== failSeq0);
   return best;
 }
 
@@ -1445,11 +1553,15 @@ export const tagProviderPlugin: MetadataProviderPlugin & CoverProviderPlugin & L
   async searchMetadata(host: PluginHost, song: LyricSongInput): Promise<SongMetadata | null> {
     try {
       if (!cleanPlatformText(song?.title)) return null;
+      const nk = `cap:meta:${resolveKey(song)}`;
+      if (negGet(nk)) return null; // F3:同曲刚失败过,负缓存窗口内不再打上游
+      const failSeq0 = netFailureSeq;
       const meta = await firstAvailable(host, song, metadataFor);
       if (meta && !meta.genre) {
         const genre = await qqGenreFor(host, song);
         if (genre) meta.genre = genre;
       }
+      if (!meta) negSet(nk, netFailureSeq !== failSeq0);
       return meta;
     } catch {
       return null;
@@ -1459,8 +1571,15 @@ export const tagProviderPlugin: MetadataProviderPlugin & CoverProviderPlugin & L
   async searchCover(host: PluginHost, song: LyricSongInput): Promise<{ url?: string } | null> {
     try {
       if (!cleanPlatformText(song?.title)) return null;
+      const nk = `cap:cover:${resolveKey(song)}`;
+      if (negGet(nk)) return null;
+      const failSeq0 = netFailureSeq;
       const url = await firstAvailable(host, song, coverFor);
-      return url ? { url } : null;
+      if (!url) {
+        negSet(nk, netFailureSeq !== failSeq0);
+        return null;
+      }
+      return { url };
     } catch {
       return null;
     }
@@ -1469,8 +1588,12 @@ export const tagProviderPlugin: MetadataProviderPlugin & CoverProviderPlugin & L
   async searchLyrics(host: PluginHost, song: LyricSongInput): Promise<{ lrc?: string; text?: string } | null> {
     try {
       if (!cleanPlatformText(song?.title)) return null;
+      const nk = `cap:lyric:${resolveKey(song)}`;
+      if (negGet(nk)) return null;
+      const failSeq0 = netFailureSeq;
       const raw = await firstAvailable(host, song, lyricFor);
       const lrc = normalizeLrc(raw);
+      if (!lrc) negSet(nk, netFailureSeq !== failSeq0);
       return lrc ? { lrc } : null;
     } catch {
       return null;

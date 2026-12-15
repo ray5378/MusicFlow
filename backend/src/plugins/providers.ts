@@ -10,9 +10,9 @@
 // returns structured data. Failures are recorded in the health tracker but
 // never abort the loop — the next provider gets a chance.
 
-import { getEnabledByCapability, getPluginConfig } from "./registry.js";
+import { getEnabledByCapability, getPluginConfigRaw } from "./registry.js";
 import type { RegisteredPlugin } from "./registry.js";
-import { createPluginHost } from "./host.js";
+import { createPluginHost, type PluginHost } from "./host.js";
 import { lrcBelongsToSong } from "../services/lyricsMatch.js";
 import { recordSuccess, recordFailure, isCircuitOpen } from "./health.js";
 import { getSetting } from "../services/settings.js";
@@ -27,6 +27,26 @@ export type ProviderPrefPrefix = "lyrics" | "cover" | "metadata";
 /** Whether any enabled lyric provider exists (lets the core decide whether to
  *  take the plugin path at all — mirrors songloft's HasLyricProvider()). */
 const log = createLogger("cover");
+
+// 2026-12-16(性能):每次能力调用都 createPluginHost(建 storage/comm/logger 闭包)。
+// 按插件 id 复用 host,config 原始串变化(改配置/启停会改变 getPluginConfigRaw 结果)
+// 时重建,保证 host.config 始终反映最新配置。
+const hostCache = new Map<string, { raw: string; impl: any; host: PluginHost }>();
+
+function hostFor(manifest: { id: string; permissions?: string[] }, impl: any): PluginHost {
+  const raw = getPluginConfigRaw(manifest.id) ?? "{}";
+  const cached = hostCache.get(manifest.id);
+  if (cached && cached.raw === raw && cached.impl === impl) return cached.host;
+  let cfg: Record<string, any> = {};
+  try {
+    cfg = JSON.parse(raw) || {};
+  } catch {
+    cfg = {};
+  }
+  const host = createPluginHost(manifest as any, cfg, APP_VERSION);
+  hostCache.set(manifest.id, { raw, impl, host });
+  return host;
+}
 export function hasLyricProvider(): boolean {
   return getEnabledByCapability("lyricProvider").length > 0;
 }
@@ -135,8 +155,7 @@ export async function searchLyrics(song: LyricSongInput, opts?: ProviderMatchOpt
       log.debug(`provider ${manifest.id} 连续失败熔断中,本次跳过`);
       continue;
     }
-    const cfg = getPluginConfig(manifest.id) || {};
-    const host = createPluginHost(manifest, cfg, APP_VERSION);
+    const host = hostFor(manifest, impl);
     try {
       const r = await impl.searchLyrics(host, song);
       const text = r ? r.lrc || r.text || "" : "";
@@ -173,8 +192,7 @@ export async function searchCover(song: LyricSongInput, opts?: ProviderMatchOpti
       log.debug(`provider ${manifest.id} 连续失败熔断中,本次跳过`);
       continue;
     }
-    const cfg = getPluginConfig(manifest.id) || {};
-    const host = createPluginHost(manifest, cfg, APP_VERSION);
+    const host = hostFor(manifest, impl);
     try {
       const r = await impl.searchCover(host, song);
       if (r && r.url) {
@@ -204,8 +222,7 @@ export async function searchMetadata(song: LyricSongInput, opts?: ProviderMatchO
       log.debug(`provider ${manifest.id} 连续失败熔断中,本次跳过`);
       continue;
     }
-    const cfg = getPluginConfig(manifest.id) || {};
-    const host = createPluginHost(manifest, cfg, APP_VERSION);
+    const host = hostFor(manifest, impl);
     try {
       const r = await impl.searchMetadata(host, song);
       if (r && typeof r === "object" && Object.keys(r).length > 0) {
@@ -240,8 +257,7 @@ export async function searchAlbumConsensus(
       log.debug(`provider ${manifest.id} 连续失败熔断中,本次跳过`);
       continue;
     }
-    const cfg = getPluginConfig(manifest.id) || {};
-    const host = createPluginHost(manifest, cfg, APP_VERSION);
+    const host = hostFor(manifest, impl);
     try {
       const r = await impl.searchAlbumConsensus(host, song);
       if (r && r.album) {

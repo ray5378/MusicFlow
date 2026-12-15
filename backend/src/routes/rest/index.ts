@@ -13,6 +13,7 @@ import type { ChildProcess } from "node:child_process";
 import { getLyricsForSongId, getLyricsForSong, lrcToStructured } from "../../services/lyrics.js";
 import { notifyScrobble, dedupeScrobbleDispatch, dedupePlayDispatch } from "../../plugins/scrobblers.js";
 import { getPlaylistCover, cacheRemoteCover, clearPlaylistCoverCache, resolveCoverFile } from "../../services/playlistCover.js";
+import { deletePlaylistCascade } from "../../services/playlistDelete.js";
 import { fetchCoverForSong } from "../../services/covers.js";
 import { isImportedPlaylist, isPluginSyncPlaylist } from "../../utils/playlist.js";
 import { songSourceInfo, attachGroupSources, resolveSongCover } from "../../utils/songSource.js";
@@ -1240,9 +1241,7 @@ restRoutes.all("/deletePlaylist", permMiddleware(PERM.PLAYLIST_MANAGE), async (c
   if (playlist.ownerId !== user?.id && !user?.isAdmin) {
     return c.json(fail(50, "Not authorized to delete this playlist"));
   }
-  db.delete(playlistSongs).where(eq(playlistSongs.playlistId, id)).run();
-  db.delete(playlists).where(eq(playlists.id, id)).run();
-  clearPlaylistCoverCache(id);
+  deletePlaylistCascade(id);
   return c.json(ok());
 });
 

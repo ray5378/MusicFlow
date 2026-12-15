@@ -30,6 +30,119 @@ const log = createLogger("FETCH_TAG_REPAIR");
 /** 终态不可得标记的存活期:超期后视为失效,允许重探(自愈窗口)。 */
 const UNOBTAINABLE_TTL_MS = 30 * 24 * 3_600_000;
 
+// ==================== 内存统计镜像（2026-12-16 性能） ====================
+// 原来 getTagRepairMarkedCount / getTagRepairPlatformCounts / getTagRepairUnobtainableCount
+// / getTagRepairTerminalPaths / getTagRepairMarkedPaths 各自扫一遍 5 万行的
+// tag_repair_done（240 采样合计 ~380ms，占标签修复链路 16%），而统计接口每次都要全取。
+// 现改为：首次读取时单次扫表构建内存镜像（rows: fs_path → {platform, outcome, at}），
+// 之后所有统计 O(1)；markTagRepairDone/deleteMarker 写入时同步增量修正镜像
+// （单进程同步 SQLite，增量与落库同 tick 完成，不会漂移）。测试复位时丢弃镜像重建。
+interface MarkerEntry {
+  platform: string;
+  outcome: string;
+  at: string;
+}
+
+interface MarkerSnapshot {
+  rows: Map<string, MarkerEntry>;
+  markedCount: number;
+  unobtainableCount: number;
+  platformCounts: Map<string, number>;
+  allPaths: string[] | null;
+  terminal: { at: number; paths: string[] } | null;
+}
+
+let snapshot: MarkerSnapshot | null = null;
+let snapshotProbe = "";
+
+/** 轻量变更探针（COUNT/MAX(rowid)/MAX(at)，约 2–3ms）:捕获任何直写 SQL 造成的
+ *  增删或 at 变化（测试/运维脚本直写表时镜像也能保持正确）。 */
+function currentProbe(): string {
+  try {
+    const r = sqlite
+      .prepare(
+        "SELECT COUNT(*) AS n, COALESCE(MAX(rowid), 0) AS m, " +
+          "COALESCE((SELECT MAX(at) FROM tag_repair_done), '') AS a FROM tag_repair_done",
+      )
+      .get() as { n: number; m: number; a: string };
+    return `${r.n}|${r.m}|${r.a}`;
+  } catch {
+    return "";
+  }
+}
+
+function isUnobtainable(e: MarkerEntry): boolean {
+  return e.outcome === "unobtainable";
+}
+
+function addCount(s: MarkerSnapshot, e: MarkerEntry): void {
+  if (isUnobtainable(e)) {
+    s.unobtainableCount += 1;
+  } else {
+    s.markedCount += 1;
+    s.platformCounts.set(e.platform, (s.platformCounts.get(e.platform) ?? 0) + 1);
+  }
+}
+
+function removeCount(s: MarkerSnapshot, e: MarkerEntry): void {
+  if (isUnobtainable(e)) {
+    s.unobtainableCount = Math.max(0, s.unobtainableCount - 1);
+  } else {
+    s.markedCount = Math.max(0, s.markedCount - 1);
+    const n = (s.platformCounts.get(e.platform) ?? 0) - 1;
+    if (n > 0) s.platformCounts.set(e.platform, n);
+    else s.platformCounts.delete(e.platform);
+  }
+}
+
+function applySnapshotChange(fsPath: string, next: MarkerEntry | null): void {
+  if (!snapshot) return; // 镜像尚未构建：下次读取会直接从 DB 重建（已含本次变更）
+  const prev = snapshot.rows.get(fsPath) ?? null;
+  if (prev) removeCount(snapshot, prev);
+  if (next) {
+    snapshot.rows.set(fsPath, next);
+    addCount(snapshot, next);
+  } else {
+    snapshot.rows.delete(fsPath);
+  }
+  snapshot.allPaths = null;
+  snapshot.terminal = null;
+  // 自身写入同样会改变探针值:写后同步刷新,避免下次读取误判为「外部改动」而整表重建。
+  snapshotProbe = currentProbe();
+}
+
+function ensureSnapshot(): MarkerSnapshot {
+  const probe = currentProbe();
+  if (snapshot && snapshotProbe === probe) return snapshot;
+  const s: MarkerSnapshot = {
+    rows: new Map(),
+    markedCount: 0,
+    unobtainableCount: 0,
+    platformCounts: new Map(),
+    allPaths: null,
+    terminal: null,
+  };
+  try {
+    const rows = sqlite
+      .prepare("SELECT fs_path, platform, outcome, at FROM tag_repair_done")
+      .all() as Array<{ fs_path: string; platform: string | null; outcome: string | null; at: string | null }>;
+    for (const r of rows) {
+      const entry: MarkerEntry = {
+        platform: r.platform == null ? "" : String(r.platform),
+        outcome: r.outcome == null ? "" : String(r.outcome),
+        at: r.at == null ? "" : String(r.at),
+      };
+      s.rows.set(String(r.fs_path), entry);
+      addCount(s, entry);
+    }
+  } catch {
+    /* 表可能尚未建立(纯单测无 DB):按空镜像处理 */
+  }
+  snapshot = s;
+  snapshotProbe = probe;
+  return s;
+}
+
 interface MarkerRow {
   fs_path: string;
   size: number;
@@ -52,6 +165,7 @@ function loadMarker(fsPath: string): MarkerRow | null {
 function deleteMarker(fsPath: string): void {
   try {
     sqlite.prepare("DELETE FROM tag_repair_done WHERE fs_path = ?").run(fsPath);
+    applySnapshotChange(fsPath, null);
   } catch (e) {
     log.warn(`标记清理失败 fs=${fsPath}: ${e instanceof Error ? e.message : e}`);
   }
@@ -79,6 +193,7 @@ export function markTagRepairDone(
   } catch {
     return false;
   }
+  const at = new Date().toISOString();
   try {
     sqlite
       .prepare(
@@ -95,8 +210,13 @@ export function markTagRepairDone(
         src || "",
         platform ? String(platform) : null,
         outcome,
-        new Date().toISOString(),
+        at,
       );
+    applySnapshotChange(fsPath, {
+      platform: platform ? String(platform) : "",
+      outcome,
+      at,
+    });
     return true;
   } catch (e) {
     log.warn(`标记写入失败 fs=${fsPath}: ${e instanceof Error ? e.message : e}`);
@@ -186,11 +306,16 @@ export function isTagRepairTerminal(fsPath: string): boolean {
  */
 export function getTagRepairTerminalPaths(): string[] {
   try {
-    const cutoff = new Date(Date.now() - UNOBTAINABLE_TTL_MS).toISOString();
-    const rows = sqlite
-      .prepare("SELECT fs_path FROM tag_repair_done WHERE outcome = 'unobtainable' AND at >= ?")
-      .all(cutoff) as Array<{ fs_path: string }>;
-    return rows.map((r) => String(r.fs_path));
+    const s = ensureSnapshot();
+    const now = Date.now();
+    if (s.terminal && now - s.terminal.at < 60_000) return s.terminal.paths;
+    const cutoff = new Date(now - UNOBTAINABLE_TTL_MS).toISOString();
+    const paths: string[] = [];
+    for (const [fsPath, e] of s.rows) {
+      if (isUnobtainable(e) && e.at >= cutoff) paths.push(fsPath);
+    }
+    s.terminal = { at: now, paths };
+    return paths;
   } catch {
     return [];
   }
@@ -199,17 +324,7 @@ export function getTagRepairTerminalPaths(): string[] {
 /** 已达标(已修复)标记行数:供「已修复」统计。**排除** outcome='unobtainable' 的终态不可得行。 */
 export function getTagRepairMarkedCount(): number {
   try {
-    return (
-      Number(
-        (
-          sqlite
-            .prepare(
-              "SELECT COUNT(*) AS n FROM tag_repair_done WHERE outcome IS NULL OR outcome != 'unobtainable'",
-            )
-            .get() as { n: number }
-        )?.n,
-      ) || 0
-    );
+    return ensureSnapshot().markedCount;
   } catch {
     return 0;
   }
@@ -220,8 +335,9 @@ export function getTagRepairMarkedCount(): number {
  * 此处只反映「有标记 = 不再重扫」的稳定口径（含 outcome='fixed' 与 'unobtainable' 两类）。 */
 export function getTagRepairMarkedPaths(): string[] {
   try {
-    const rows = sqlite.prepare("SELECT fs_path FROM tag_repair_done").all() as Array<{ fs_path: string }>;
-    return rows.map((r) => String(r.fs_path));
+    const s = ensureSnapshot();
+    if (!s.allPaths) s.allPaths = [...s.rows.keys()];
+    return s.allPaths;
   } catch {
     return [];
   }
@@ -230,15 +346,7 @@ export function getTagRepairMarkedPaths(): string[] {
 /** 终态不可得标记行数：供「终态不可得」统计(已被标记跳过、池子不再重扫的歌数;带 30 天 TTL)。 */
 export function getTagRepairUnobtainableCount(): number {
   try {
-    return (
-      Number(
-        (
-          sqlite.prepare("SELECT COUNT(*) AS n FROM tag_repair_done WHERE outcome = 'unobtainable'").get() as {
-            n: number;
-          }
-        )?.n,
-      ) || 0
-    );
+    return ensureSnapshot().unobtainableCount;
   } catch {
     return 0;
   }
@@ -251,13 +359,8 @@ export function getTagRepairUnobtainableCount(): number {
  */
 export function getTagRepairPlatformCounts(): Array<{ platform: string; count: number }> {
   try {
-    const rows = sqlite
-      .prepare(
-        "SELECT platform, COUNT(*) AS n FROM tag_repair_done " +
-          "WHERE outcome IS NULL OR outcome != 'unobtainable' GROUP BY platform",
-      )
-      .all() as Array<{ platform: string | null; n: number }>;
-    return rows.map((r) => ({ platform: r.platform == null ? "" : String(r.platform), count: Number(r.n) || 0 }));
+    const s = ensureSnapshot();
+    return [...s.platformCounts.entries()].map(([platform, count]) => ({ platform, count }));
   } catch {
     return [];
   }
@@ -270,4 +373,6 @@ export function _resetTagRepairMarkersForTest(): void {
   } catch {
     /* 表可能尚未建立(纯单测无 DB):忽略 */
   }
+  snapshot = null;
+  snapshotProbe = "";
 }

@@ -1425,12 +1425,17 @@ describe("续跑快照 / 立刻停止", () => {
   });
 
   it("协作式停止中断 sweep：provider 回调里触发停止 → 本轮提前结束、返回 stopped:true、不写 lastResult", async () => {
-    // 验证：多首候选中途停止 → 只处理到触发点那一首；返回 stopped:true；半轮不写 lastResult。
+    // 验证：多首候选中途停止 → 不再取新候选；返回 stopped:true；半轮不写 lastResult。
+    // E2(2026-12-16)：修复阶段改为 4 并发池 —— 停止是协作式（不打断在途文件写入，避免
+    // 留下半成品），触发停止时已在写的并发行会各自完成，但循环不再取下一项。
     insertSong("s-c1", join(root, "c1.flac"), { hasLyrics: 0 });
     insertSong("s-c2", join(root, "c2.flac"), { hasLyrics: 0 });
     insertSong("s-c3", join(root, "c3.flac"), { hasLyrics: 0 });
+    insertSong("s-c4", join(root, "c4.flac"), { hasLyrics: 0 });
+    insertSong("s-c5", join(root, "c5.flac"), { hasLyrics: 0 });
+    insertSong("s-c6", join(root, "c6.flac"), { hasLyrics: 0 });
     parseFileMock.mockResolvedValue(probe({ cover: false }));
-    // 首个候选的 provider 回调里触发停止：sweep 循环头随即拦下后续候选。
+    // 首个候选的 provider 回调里触发停止：池不再取第 5、6 首。
     searchCoverMock.mockImplementation(async () => {
       stopTagRepair();
       return null;
@@ -1438,8 +1443,9 @@ describe("续跑快照 / 立刻停止", () => {
     const { busy, result, stopped } = await runTagRepairOnce("media", cfg());
     expect(busy).toBe(false);
     expect(stopped).toBe(true);
-    expect(result?.checked).toBe(1); // 仅第一首被处理，其余提前终止
-    expect(result?.checked).toBeLessThan(3);
+    expect(result?.checked).toBeGreaterThanOrEqual(1);
+    expect(result?.checked).toBeLessThanOrEqual(4); // 并发池宽度上限
+    expect(result?.checked).toBeLessThan(6); // 停止后不再取新项（6 首未全部处理）
     expect(getSetting("fetch.tagrepair.lastResult", "")).toBe(""); // 停止分支不写 lastResult
   });
 

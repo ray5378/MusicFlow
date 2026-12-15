@@ -64,16 +64,19 @@ describe("getStarred2 组内多源:group_key 索引 + group_id 精确过滤", ()
     await get("/rest/unstar?id=gmA");
   });
 
-  it("组合查询走 idx_songs_group_key 索引,不再 SCAN songs", () => {
+  it("组合查询走 group_key/group_id 索引,不再 SCAN songs", () => {
     // 与实现一致的两条件查询;守卫防未来回退成裸 group_id 全表扫。
     // 用多值占位符(贴近生产 29 个 key),确保 SQLite 仍选索引而非扫描。
+    // 2026-12-16(B1):新增 idx_songs_group_id_type(group_id,type) 后,规划器在
+    // 「group_key IN + group_id IN」两条件间可能改选 group_id 索引 —— 两者都能避免
+    // 全表扫描且精确过滤,故守卫接受任一;仍禁止 SCAN songs。
     const keys = ["kA", "kA2", "kA3", "kA4", "kA5"];
     const ids = ["gA", "gA2", "gA3", "gA4", "gA5"];
     const plan = sqlite.prepare(
       `EXPLAIN QUERY PLAN SELECT * FROM songs WHERE group_key IN (${keys.map(() => "?").join(",")}) AND group_id IN (${ids.map(() => "?").join(",")})`,
     ).all(...keys, ...ids) as any[];
     const detail = plan.map((p) => p.detail).join(" | ");
-    expect(detail).toContain("idx_songs_group_key");
+    expect(detail).toMatch(/idx_songs_group_(?:key|id_type)/);
     expect(detail).not.toContain("SCAN songs");
   });
 

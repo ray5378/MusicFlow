@@ -2,6 +2,20 @@
 
 本文件记录各版本的主要变更。版本号遵循语义化版本，仅在打 `vX.Y.Z` tag 时由 CI 构建并发布（产物：Docker 镜像）。
 
+## [5.1.22] - 2026-12-16
+
+### Perf 下游链路与全插件性能优化（导入歌单 / 在线播放 / 下载 / 洗版 / 标签修复 / 刮削 + 23 内置与 9 外置插件宿主）
+
+- **播放与索引**：新增迁移索引 `idx_songs_group_id_type(group_id, type)`，`resolvePreferredSong` 不再全表扫描（报告 B1）；`findFallbackStream` 支持 `originalTransient` 透传与 6s 总预算，预算耗尽/原链瞬时故障只写 transient 退避、不写 2h definitive 负缓存（B2/B3）；`markUnplayable` 高频日志降为 debug（B4）。
+- **插件目录/配置/健康（F1/A2/C2）**：插件清单与配置按「SQLite 连接级写版本 `total_changes()` + 短 TTL」缓存，新增 `pluginCatalogToken()`；`filterProvidersByPreference` 按目录版本缓存；`plugin_health` 成功去抖合并落盘、失败立即落盘；`listCandidateSources` 按目录令牌 + 5s TTL 缓存并支持显式失效（C2）。
+- **标签刮削（F2/F3/F5）**：`chineseConv.toSimplified/toTraditional` 与 `tagProvider.normalizeText` 增加 LRU 缓存（8000，超长文本不缓存）；刮削失败负缓存（干净空结果 90s、瞬时故障 5s 退避），`resolveBest`/`resolveAll` 互相回填共享全平台候选，metadata/cover/lyrics 能力级负缓存，`resolveAlbumConsensus` 复用已缓存的 `all:` 候选（减少 4 平台重复搜索）。
+- **外置插件宿主（F4）**：`host.http` 对 HTTP 429 做指数退避（10s→…→10min，尊重 `Retry-After`，冷却期内快速失败不再打上游）并写 `plugin_notices` 告警 `http_rate_limited`，收到正常响应后清零退避并清除告警；单次超时按接口细分（搜索/歌词/详情类显式超时封顶 12s、缺省 10s，其它保持 20s、上限 60s）。
+- **标签修复与洗版（E1/E2/E3/D1/D2/D3）**：标签缺失预筛改 `path` 前缀范围查询 + 部分索引 `idx_songs_tag_missing` 与 `idx_albums_cover_missing`（谓词常量共享）；`sweepTagRepair`/`processTagRepairQueue` 修复阶段改为 4 并发池（协作式停止不打断在途写入，快照记录 `currentFsPaths` 并在停止/续跑时清理全部半成品 tagtmp）；洗版计划统计缓存 + 明细 SQL 分页、`collectUpgradeAttemptedAt` 轻量查询、`migrateUpgradedSong` 批量事务与源计数延后批末重算。
+- **导入歌单（A1/A3）**：`libraryMatch` 曲库标题索引改为增量维护（按表探针变化只补新行），导入歌单匹配不再每次全量重建。
+- **歌单删除与一次性迁移（A4）**：新增 `deletePlaylistCascade()`（事务清理 `playlist_favorites` / `study_playlist_progress` / `playlist_songs` / `playlists` 并清封面缓存），REST `/playlist/:id`、Subsonic `/deletePlaylist`、插件 host `playlists.delete` 统一接入，修复 `playlist-cleaner` 删除触发 `FOREIGN KEY constraint failed`；新增一次性迁移 `plugin.default_off_cleanup_v1`：把 manifest `defaultEnabled=false` 且具 `playlistCleanup` 能力的已注册插件在库中置为 disabled（迁移在 `discoverExternalPlugins` 之后执行，避免内置播种早于外置发现漏掉 `playlist-cleaner`；新增回归测试 `tests/plugins/defaultOffCleanupMigration.test.ts`）。
+- **下载失败归因与 ogg 标签修复（C1/C1b）**：按用户口径新增 `failureAttribution` 三类归因（`upstreamFailed` 上游源失效 / `noEligibleResource` 无达标资源 / `localFailed` 我方故障），任务计数新增三字段并兼容旧任务补算；`PERMANENT_FAILURE_CODES` 缩减为仅 `INTEGRITY_FAILED`（上游 `HTTP_404`/`NO_CANDIDATE` 等不再累计冷却、不再清理用户网络歌；`listPermanentFailureKeys` 过滤旧台账）；`.ogg/.opus` 写标签改用 `-map 0:a:0 -map_metadata:s:a:0 1 -c:a copy` + ffmetadata 临时文件（封面写 Vorbis Comment `METADATA_BLOCK_PICTURE`），修复 ffmpeg `Unsupported codec id in stream 1` exit=234 的 `TAG_FAILED`；DNS 解析失败改错误码 `UPSTREAM_UNREACHABLE`，不再误标 `SSRF_BLOCKED`。
+- **测试/守卫/文档**：新增 `tests/fetch/tagWriter.ogg.test.ts`、tag-provider 负缓存/F5 用例、discoveryHost 429/超时细分用例；更新 `check-dead-song-purge.mjs` 白名单守卫至 C1 口径；`docs/性能优化方案-下游链路与插件-20261216.md` 增加实施与 fast-anything 复扫记录；新增 `docs/回退说明-5.1.22-下游性能优化-20261216.md`。
+
 ## [5.1.21] - 2026-12-16
 
 ### Fix 核心插件化守卫：平台短码映射迁至插件层

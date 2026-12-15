@@ -90,6 +90,9 @@ export type FetchErrorCode =
   | "HTTP_5XX"
   | "TOO_LARGE"
   | "SSRF_BLOCKED"
+  // UPSTREAM_UNREACHABLE：上游源域名 DNS 解析失败 / 解析为空（源站域名不可达，属上游问题）。
+  //   此前复用 SSRF_BLOCKED 造成「本机 SSRF 拦截」的误判，归因与展示都错位。
+  | "UPSTREAM_UNREACHABLE"
   | "INTEGRITY_FAILED"
   // SOURCE_INVALID：下载回来的**根本不是音频**（HTML/JSON 错误页、十几字节的
   //   `Failed to ...` 文本）。这是**源侧**问题，不是「文件坏了」—— 换链/重试就能好，

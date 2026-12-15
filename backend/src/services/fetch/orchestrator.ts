@@ -57,6 +57,7 @@ import {
   shouldSkipByCooldown,
 } from "./attempts.js";
 import { purgeDeadSongs, type DeadSongPurgeResult } from "./deadSongPurge.js";
+import { classifyFailureParty } from "./failureAttribution.js";
 import { ensureDownloadSource } from "./source.js";
 import {
   buildUpgradeQuality,
@@ -64,6 +65,7 @@ import {
   isBelowUpgradeBar,
   migrateUpgradedSong,
   pruneEmptyDirs,
+  recomputeUpgradeCounters,
 } from "./upgrade.js";
 import { canWriteDir, ensureWritableDir } from "./writable.js";
 import { scanLocalFiles } from "../source/scanner.js";
@@ -91,6 +93,11 @@ export interface FetchPipelineCounts {
   added: number;
   updated: number;
   bytes: number;
+  /** 失败归因三类（C1）：failed === upstreamFailed + noEligibleResource + localFailed。
+   *  上游源失效只记录/告警；无达标资源不算故障；只有 localFailed 进入我方优化/KPI。 */
+  upstreamFailed: number;
+  noEligibleResource: number;
+  localFailed: number;
 }
 
 export interface FetchItemOutcome {
@@ -607,6 +614,9 @@ export async function runFetchPipeline(opts: RunFetchPipelineOptions): Promise<F
     added: 0,
     updated: 0,
     bytes: 0,
+    upstreamFailed: 0,
+    noEligibleResource: 0,
+    localFailed: 0,
   };
 
   // 入口配置校验：非法路径直接整体失败返回（不硬着头皮往非法路径写文件）。
@@ -740,6 +750,10 @@ export async function runFetchPipeline(opts: RunFetchPipelineOptions): Promise<F
     // 🔴 顺序硬约束：迁移没成功就绝不允许删原件（disposeOriginalFile 另有多重安全闸）。
     // 全库下载（migrateRowOnly）：只迁移库行（web 行 → 指向新本地文件），**一个文件都不删**。
     if (opts.originalDisposal || opts.migrateRowOnly) {
+      // 2026-12-16(性能):批量迁移把专辑/源曲目数重算延后到本批末尾统一做（去重后各算一次），
+      // 逐首只做行迁移事务本身（原实现 21ms/首 × 整批全部串行重算 COUNT）。
+      const deferredAlbumIds: Array<string | null | undefined> = [];
+      const deferredSourceIds: string[] = [];
       for (const p of batch) {
       if (!p.originalPath || !p.oldSongId) continue;
       // 洗版：把成功项的实际取链来源（chosen）带进迁移，回写 source_data
@@ -759,9 +773,12 @@ export async function runFetchPipeline(opts: RunFetchPipelineOptions): Promise<F
         // 全库下载迁移：新文件可能落在 losslessRoot（无损分流），媒体源要跟着走。
         newSourceId: p.inPlace?.sourceId || sourceIdForRoot(p.item.destRoot),
         ...(chosenOrigin ? { origin: chosenOrigin } : {}),
+        deferCounters: true,
       });
       if (mig.warnings.length > 0) warnings.push(...mig.warnings);
       if (!mig.migrated) continue; // 迁移失败 → 保留原件，换不了就不删
+      if (Array.isArray(mig.albumIds)) deferredAlbumIds.push(...mig.albumIds);
+      if (Array.isArray(mig.sourceIds)) deferredSourceIds.push(...mig.sourceIds);
       // 新行已被删除，存活的是旧行 id。
       p.item.songId = p.oldSongId;
       if (!opts.originalDisposal) {
@@ -795,6 +812,13 @@ export async function runFetchPipeline(opts: RunFetchPipelineOptions): Promise<F
         ...(disp.deleted ? { deleted: true } : {}),
         ...(disp.movedTo ? { movedTo: disp.movedTo } : {}),
       };
+      }
+      if (deferredAlbumIds.length > 0 || deferredSourceIds.length > 0) {
+        try {
+          recomputeUpgradeCounters(deferredAlbumIds, deferredSourceIds);
+        } catch (e) {
+          warnings.push(`批量迁移计数回写失败: ${msgOf(e)}`);
+        }
       }
     }
 
@@ -861,8 +885,13 @@ export async function runFetchPipeline(opts: RunFetchPipelineOptions): Promise<F
         const item = await processTarget(t, i);
         items[i] = item;
         if (item.status === "done") counts.done++;
-        else if (item.status === "failed") counts.failed++;
-        else if (item.status === "skipped") counts.skipped++;
+        else if (item.status === "failed") {
+          counts.failed++;
+          const party = classifyFailureParty(item.errorCode);
+          if (party === "upstream") counts.upstreamFailed++;
+          else if (party === "noEligible") counts.noEligibleResource++;
+          else counts.localFailed++;
+        } else if (item.status === "skipped") counts.skipped++;
         if (item.bytes) counts.bytes += item.bytes;
 
         // 台账记录（PATCH17）：只记跑完的终态（done/failed）。中断（cancelled）与快速

@@ -38,6 +38,7 @@ import { runFetchPipeline } from "../services/fetch/orchestrator.js";
 import type { FetchItemOutcome } from "../services/fetch/orchestrator.js";
 import { ensureDownloadSource } from "../services/fetch/source.js";
 import type { TaskStatus } from "../services/fetch/types.js";
+import { classifyFailureParty } from "../services/fetch/failureAttribution.js";
 
 const log = createLogger("batch-job");
 
@@ -526,6 +527,9 @@ function addCounts(base: FetchJobCounts, delta: Partial<FetchJobCounts>): FetchJ
     added: base.added + (delta.added ?? 0),
     updated: base.updated + (delta.updated ?? 0),
     bytes: base.bytes + (delta.bytes ?? 0),
+    upstreamFailed: base.upstreamFailed + (delta.upstreamFailed ?? 0),
+    noEligibleResource: base.noEligibleResource + (delta.noEligibleResource ?? 0),
+    localFailed: base.localFailed + (delta.localFailed ?? 0),
   };
 }
 
@@ -709,12 +713,24 @@ async function fetchHandler(args: Record<string, any>, ctx: BatchJobContext): Pr
         const fresh = getFetchJob(jobId);
         if (!fresh) return;
         const merged = mergeItems(fresh.items, [o]);
-        const by = { done: 0, failed: 0, skipped: 0 };
+        const by = {
+          done: 0,
+          failed: 0,
+          skipped: 0,
+          upstreamFailed: 0,
+          noEligibleResource: 0,
+          localFailed: 0,
+        };
         let bytes = 0;
         for (const it of merged) {
           if (it.status === "done") by.done++;
-          else if (it.status === "failed") by.failed++;
-          else if (it.status === "skipped") by.skipped++;
+          else if (it.status === "failed") {
+            by.failed++;
+            const party = classifyFailureParty(it.errorCode);
+            if (party === "upstream") by.upstreamFailed++;
+            else if (party === "noEligible") by.noEligibleResource++;
+            else by.localFailed++;
+          } else if (it.status === "skipped") by.skipped++;
           if (it.bytes) bytes += it.bytes;
         }
         saveFetchJobItems(jobId, merged, {
@@ -724,6 +740,9 @@ async function fetchHandler(args: Record<string, any>, ctx: BatchJobContext): Pr
           failed: by.failed,
           skipped: by.skipped,
           bytes,
+          upstreamFailed: by.upstreamFailed,
+          noEligibleResource: by.noEligibleResource,
+          localFailed: by.localFailed,
         });
         // PATCH19 全库记账：条目终态即写 fetch_library_attempts（UPSERT 最新终态）。
         // 创建时整批预记的老做法会在中断/重启后把未处理歌锁进冷却期，废弃。

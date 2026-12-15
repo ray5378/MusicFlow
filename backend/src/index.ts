@@ -26,7 +26,7 @@ import { applyLogLevelFromSettings } from "./services/logSettings.js";
 import { authMiddleware } from "./middleware/auth.js";
 import { subsonicCompat } from "./middleware/subsonicCompat.js";
 import { isRestAuthExemptPath } from "./middleware/restExempt.js";
-import { registerBuiltinPlugins } from "./plugins/builtins.js";
+import { registerBuiltinPlugins, runDefaultOffCleanupPluginMigration } from "./plugins/builtins.js";
 import { discoverExternalPlugins, startPluginIdleSweeper } from "./plugins/discovery.js";
 import { startPluginHotReload } from "./plugins/hotReload.js";
 import { seedDefaultRegistry } from "./plugins/registryCatalog.js";
@@ -297,6 +297,10 @@ seedDefaultRegistry();
 // Phase 3: scan data/plugins for drop-in plugins, validate + register them, and
 // seed their rows (DB is already ready, so the re-seed only adds the new ids).
 await discoverExternalPlugins(APP_VERSION, undefined, { lazy: true });
+// A4 一次性迁移：外置插件清单此时已注册并入库（内置行播种早于外置发现）。
+// 把 manifest 声明 defaultEnabled=false 且带 playlistCleanup 能力的已启用插件关闭一次
+// （240 实测 playlist-cleaner enabled=1 反复报 FOREIGN KEY constraint failed）。
+runDefaultOffCleanupPluginMigration();
 // 空闲驱逐:懒加载插件闲置 10 分钟且无在途调用时释放沙箱(同步契约插件不受影响),
 // 下次调用由门面自动重建。只在主进程启动,子进程生命周期短/无需回收。
 startPluginIdleSweeper();

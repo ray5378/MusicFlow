@@ -70,6 +70,7 @@ import { existsSync, mkdirSync, rmSync, statSync, writeFileSync } from "node:fs"
 import { join } from "node:path";
 import { parseFile } from "music-metadata";
 import { sqlite } from "../../db/index.js";
+import { TAG_MISSING_PREDICATE_SQL } from "../../db/tagMissingSql.js";
 import { createLogger } from "../../utils/logger.js";
 import { getDataDir } from "../../utils/env.js";
 import { getSetting, setSetting } from "../settings.js";
@@ -266,6 +267,8 @@ export interface TagRepairRunSnapshot {
   candidateIds: string[];
   /** 正在处理的文件本地路径（供停止/启动清理遗留的半成品 tagtmp）。 */
   currentFsPath: string | null;
+  /** E2 并发修复：当前同时在写的文件路径集合（停止/启动时逐个清理半成品）。 */
+  currentFsPaths?: string[];
   /** 是否被用户主动停止：主动停止的快照不自动复活（boot 恢复会清除并跳过）。 */
   stopped: boolean;
   /** 预留：断点游标回退（当前未使用）。 */
@@ -319,16 +322,54 @@ export function getTagRepairRepairedTotal(): number {
 /** DB 派生统计（total/pending）带 5s 短缓存：轮询 5s 一次，避免重复整表扫描。 */
 let statsCache: { at: number; total: number; pending: number } | null = null;
 
+function escapeLike(s: string): string {
+  return s.replace(/[\\%_]/g, "\\$&");
+}
+
+/** 去掉被其它根包含的根（如 losslessRoot 在 downloadRoot 之下时只保留外层），
+ *  保证「落在任一根内」的并集计数不重复。 */
+function dedupeRoots(roots: string[]): string[] {
+  const norm = roots.map((r) => (r.length > 1 && r.endsWith("/") ? r.slice(0, -1) : r)).filter(Boolean);
+  norm.sort((a, b) => a.length - b.length);
+  const kept: string[] = [];
+  for (const r of norm) {
+    if (kept.some((k) => r === k || r.startsWith(k.endsWith("/") ? k : k + "/"))) continue;
+    kept.push(r);
+  }
+  return kept;
+}
+
+/** 统计落在两个下载根内的本地歌总数：纯 SQL 范围扫 + 根前缀过滤
+ *  (旧实现把 42k 行 path 全量 materialize 到 JS 再逐行 startsWith)。 */
+function countLocalInRoots(cfg: FetchConfig): number {
+  const roots = dedupeRoots([cfg.downloadRoot, cfg.losslessRoot].filter(Boolean) as string[]);
+  if (roots.length === 0) return 0;
+  const clauses: string[] = [];
+  const args: string[] = [];
+  for (const r of roots) {
+    clauses.push("(fs = ? OR fs LIKE ? ESCAPE '\\')");
+    args.push(r, escapeLike(r) + "/%");
+  }
+  try {
+    const row = sqlite
+      .prepare(
+        "SELECT COUNT(*) AS n FROM (" +
+          "SELECT substr(path, instr(substr(path, 3), ':') + 3) AS fs FROM songs WHERE path >= 'l:' AND path < 'l;'" +
+          ") WHERE " +
+          clauses.join(" OR "),
+      )
+      .get(...args) as { n?: number } | undefined;
+    return Number(row?.n) || 0;
+  } catch {
+    return 0;
+  }
+}
+
 function dbStats(): { total: number; pending: number } {
   const now = Date.now();
   if (statsCache && now - statsCache.at < 5_000) return statsCache;
   const cfg = currentFetchConfig();
-  let total = 0;
-  const rows = sqlite.prepare("SELECT path FROM songs WHERE path LIKE 'l:%'").all() as Array<{ path: string }>;
-  for (const r of rows) {
-    const fsPath = fsPathOf(r.path);
-    if (fsPath && inDownloadRoots(fsPath, cfg)) total++;
-  }
+  const total = countLocalInRoots(cfg);
   // 待修口径（2026-11-15·终态收敛）：范围内 DB 预筛「缺专辑 / 封面 / 歌词 / 歌名 / 歌手」的歌，
   // **剔除终态不可得**（outcome='unobtainable' 且未超 30 天 TTL）——它们已被判死、本轮不会再
   // 处理，计入待修会让数字永远压不下去（实测 220 = 215 判死 + 5 本轮真修）。
@@ -515,6 +556,7 @@ function newSnapshot(mode: "media" | "all", dirScope: TagRepairScope): TagRepair
     pendingIds: [],
     candidateIds: [],
     currentFsPath: null,
+    currentFsPaths: [],
     stopped: false,
   };
 }
@@ -1038,6 +1080,38 @@ function emptyResult(): TagRepairResult {
   };
 }
 
+/** E2（2026-12-16）：标签修复并发池大小（探测/搜索/写标签多为网络/ffmpeg 等待，串行墙钟长）。
+ *  固定 4：既能压掉等待时间，又不至于同时打爆上游 provider 或 NAS 磁盘。 */
+const TAG_REPAIR_CONCURRENCY = 4;
+
+/** 有限并发池：最多 limit 个 worker 并行消费 items；stop 请求后不再取新项。 */
+async function runRepairPool<T>(
+  items: T[],
+  limit: number,
+  worker: (item: T, index: number) => Promise<void>,
+): Promise<void> {
+  if (items.length === 0) return;
+  let next = 0;
+  const width = Math.max(1, Math.min(Math.floor(limit) || 1, items.length));
+  const runners = Array.from({ length: width }, async () => {
+    while (true) {
+      if (stopRequested) return;
+      const i = next++;
+      if (i >= items.length) return;
+      await worker(items[i]!, i);
+    }
+  });
+  await Promise.all(runners);
+}
+
+function cleanupSnapshotTmpPaths(snap: TagRepairRunSnapshot | null): void {
+  if (!snap) return;
+  const paths = new Set<string>();
+  if (snap.currentFsPath) paths.add(snap.currentFsPath);
+  for (const p of snap.currentFsPaths ?? []) if (p) paths.add(p);
+  for (const p of paths) cleanupTagTmp(p);
+}
+
 function accumulate(result: TagRepairResult, o: RepairSongOutcome): void {
   if (o.outcome === "fixed") {
     result.fixed++;
@@ -1061,7 +1135,7 @@ export async function processTagRepairQueue(cfg: FetchConfig, nowMs = Date.now()
   const batch = due.slice(0, QUEUE_BATCH);
   progressPhase("repair", batch.length);
 
-  for (const [songId, entry] of batch) {
+  await runRepairPool(batch, TAG_REPAIR_CONCURRENCY, async ([songId, entry]) => {
     result.checked++;
     let o: RepairSongOutcome;
     try {
@@ -1084,7 +1158,7 @@ export async function processTagRepairQueue(cfg: FetchConfig, nowMs = Date.now()
         q[songId] = { count, nextAt: nowMs + BACKOFF_MS[count - 1] };
       }
     }
-  }
+  });
   saveQueue(q);
   return result;
 }
@@ -1097,26 +1171,26 @@ export async function processTagRepairQueue(cfg: FetchConfig, nowMs = Date.now()
  *  封面缺失的判定必须 LEFT JOIN albums 取 albums.cover_art —— 本地/下载歌曲的封面只落在
  *  albums 行，songs.cover_art 恒为空，单看它会把整库都算成缺封面。 */
 export function selectMediaMissingRows(): Array<{ id: string; path: string }> {
+  // 2026-12-16(性能):拆成两个分支，各自命中专用部分索引，避免 42k 行逐行回表求值
+  // TRIM/LOWER + LEFT JOIN albums(240 实测 250–400ms/次,占标签修复链路 50%)。
+  //   分支 1: songs 侧五项缺失信号（含「无专辑且无封面」）→ 走 idx_songs_tag_missing
+  //          (部分索引,生产仅 ~870 行;谓词与索引共用 TAG_MISSING_PREDICATE_SQL)。
+  //   分支 2: 有专辑但专辑封面为空且歌曲封面为空 → 由 idx_albums_cover_missing 驱动
+  //          回查 songs.album_id(idx_songs_album)。两个分支的并集与旧 LEFT JOIN 口径等价。
   return sqlite
     .prepare(
       `SELECT s.id AS id, s.path AS path
          FROM songs s
-         LEFT JOIN albums a ON a.id = s.album_id
-        WHERE s.path LIKE 'l:%'
-          AND (
-            COALESCE(s.has_lyrics, 0) = 0
-            OR TRIM(COALESCE(s.album, '')) = ''
-            OR LOWER(TRIM(COALESCE(s.album, ''))) IN ('unknown album', '未知专辑')
-            OR TRIM(COALESCE(s.title, '')) = ''
-            OR LOWER(TRIM(COALESCE(s.title, ''))) IN ('unknown title', '未知歌曲', '未知标题')
-            OR TRIM(COALESCE(s.artist, '')) = ''
-            OR (
-              TRIM(COALESCE(s.cover_art, '')) = ''
-              AND (s.album_id IS NULL OR TRIM(COALESCE(a.cover_art, '')) = '')
-            )
-          )`,
+        WHERE s.path >= ? AND s.path < ?
+          AND ${TAG_MISSING_PREDICATE_SQL}
+       UNION
+       SELECT s.id AS id, s.path AS path
+         FROM songs s
+        WHERE s.path >= ? AND s.path < ?
+          AND TRIM(COALESCE(s.cover_art, '')) = ''
+          AND s.album_id IN (SELECT id FROM albums WHERE TRIM(COALESCE(cover_art, '')) = '')`,
     )
-    .all() as Array<{ id: string; path: string }>;
+    .all("l:", "l;", "l:", "l;") as Array<{ id: string; path: string }>;
 }
 
 /**
@@ -1208,9 +1282,9 @@ export async function sweepTagRepair(
       .prepare(
         "SELECT s.id AS id, s.path AS path, s.has_lyrics AS has_lyrics, s.album AS album, " +
           "s.title AS title, s.artist AS artist, s.cover_art AS cover_art, a.cover_art AS album_cover " +
-          "FROM songs s LEFT JOIN albums a ON a.id = s.album_id WHERE s.path LIKE 'l:%'",
+          "FROM songs s LEFT JOIN albums a ON a.id = s.album_id WHERE s.path >= ? AND s.path < ?",
       )
-      .all() as Array<{
+      .all("l:", "l;") as Array<{
       id: string;
       path: string;
       has_lyrics: number | null;
@@ -1311,14 +1385,15 @@ export async function sweepTagRepair(
   // 停止请求 → 直接返回：未跑完的候选留在快照 pendingIds 里，供下次续跑。
   if (shouldStop()) return result;
 
-  // ② 逐首修复（repairSongTags 内部再探一次拿得到才写）。
+  // ② 有限并发修复（E2：repairSongTags 内部再探一次拿得到才写；4 worker 并行吸收
+  //    provider 网络 RTT 与 ffmpeg 写标签等待，单首失败退避不阻塞后续曲目）。
   progressPhase("repair", candidates.length, resumedRepair);
-  for (const { id, fsPath } of candidates) {
-    // 循环头检查停止请求：本轮立刻退出，未修复候选留在快照 pendingIds 里供续跑。
-    if (stopRequested) break;
+  await runRepairPool(candidates, TAG_REPAIR_CONCURRENCY, async ({ id, fsPath }) => {
     // 处理前记录当前对象路径：进程被杀/主动停止时据此清理半成品 tagtmp。
     if (snap) {
       snap.currentFsPath = fsPath;
+      if (!Array.isArray(snap.currentFsPaths)) snap.currentFsPaths = [];
+      if (!snap.currentFsPaths.includes(fsPath)) snap.currentFsPaths.push(fsPath);
       syncAndCheckpoint();
     }
     result.checked++;
@@ -1328,10 +1403,14 @@ export async function sweepTagRepair(
     } catch (e) {
       log.warn(`全量修复异常 song=${id}: ${e instanceof Error ? e.message : e}`);
       o = { outcome: "unobtainable", cover: false, lyric: false, album: false, meta: false };
+    } finally {
+      if (snap && Array.isArray(snap.currentFsPaths)) {
+        snap.currentFsPaths = snap.currentFsPaths.filter((p) => p !== fsPath);
+      }
     }
     accumulate(result, o);
     progressTick(o.outcome);
-    // 断点：这一首已修复完 → 从快照剩余清单移除该 id（顺序与候选一致，正常即 shift）。
+    // 断点：这一首已修复完 → 从快照剩余清单移除该 id（并发完成顺序不定，按 id 查找）。
     if (snap) {
       if (snap.pendingIds[0] === id) snap.pendingIds.shift();
       else {
@@ -1341,7 +1420,7 @@ export async function sweepTagRepair(
     }
     sinceCheckpoint++;
     syncAndCheckpoint();
-  }
+  });
   return result;
 }
 
@@ -1478,7 +1557,7 @@ export function stopTagRepair(): { requested: boolean; running: boolean } {
     saveActiveRun(activeSnapshot); // 立即落盘，不等节流
   }
   setSetting(LAST_RUN_KEY, String(Date.now()));
-  cleanupTagTmp(activeSnapshot?.currentFsPath ?? null);
+  cleanupSnapshotTmpPaths(activeSnapshot);
   return { requested: true, running: true };
 }
 
@@ -1497,7 +1576,7 @@ export function resumeInterruptedTagRepair(): { resumed: boolean; mode?: TagRepa
     return { resumed: false };
   }
   if (isTagRepairRunning()) return { resumed: false };
-  cleanupTagTmp(snap.currentFsPath);
+  cleanupSnapshotTmpPaths(snap);
   // 异步续跑：这里不 await（boot 接线用 setTimeout 触发，不该阻塞启动）。必须挂 catch，
   // 否则 runTagRepairOnce 抛错（如本轮 cfg 读取失败）会变成 unhandled rejection 打挂进程。
   void runTagRepairOnce(snap.mode, undefined, snap.dirScope, snap).catch((e: any) => {

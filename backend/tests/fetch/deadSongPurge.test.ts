@@ -23,7 +23,7 @@ import {
   recordDownloadAttempt,
 } from "../../src/services/fetch/attempts.js";
 import { DEFAULT_FETCH_CONFIG } from "../../src/services/fetch/config.js";
-import { MAX_PURGE_PER_RUN, purgeDeadSongs } from "../../src/services/fetch/deadSongPurge.js";
+import { MAX_PURGE_PER_RUN, deadSongUnavailableReason, purgeDeadSongs } from "../../src/services/fetch/deadSongPurge.js";
 
 // 异常 / 降级分支（原用例只覆盖主路径）。四处副作用全是叶子模块，用「包装真实实现」
 // 的方式 mock：默认透传真实行为（用例 6 仍要真删 audio_analysis），仅在 dm 标记置位时抛错。
@@ -163,7 +163,7 @@ function seedEntry(playlistId: string, songId: string | null, over: EntryOver = 
 }
 
 /** 连续记 N 次永久失败（cooldownDays=0：只记不清）。 */
-function failTimes(key: string, n: number, code = "HTTP_404"): void {
+function failTimes(key: string, n: number, code = "INTEGRITY_FAILED"): void {
   for (let i = 0; i < n; i++) {
     recordDownloadAttempt(key, `b${i}`, "failed", 0, { errorCode: code, permanent: true });
   }
@@ -227,7 +227,7 @@ describe("PATCH21 死链清理", () => {
     const e = entryOf(eid);
     expect(e.song_id).toBeNull();
     expect(e.playable).toBe(0);
-    expect(String(e.unavailable_reason)).toContain("HTTP_404");
+    expect(String(e.unavailable_reason)).toContain("INTEGRITY_FAILED");
     // 快照回填 —— 「一键在线匹配」能把它拉回来的唯一依据，缺了这条就永远匹配不回来。
     expect(e.external_title).toBe("歌名X");
     expect(e.external_artist).toBe("歌手Y");
@@ -300,18 +300,22 @@ describe("PATCH21 死链清理", () => {
     expect(r2.purged).toBe(0);
   });
 
-  it("8. 多种 A 类错误码都计入（NO_CANDIDATE / INTEGRITY_FAILED）", () => {
+  it("8. C1：上游源失效（NO_CANDIDATE / HTTP_404）不再清理；仅 INTEGRITY_FAILED 计入", () => {
     const a = uid("nc");
     const b = uid("ig");
+    const c = uid("nf");
     seedSong(a);
     seedSong(b);
+    seedSong(c);
     failTimes(a, 1, "NO_CANDIDATE");
     failTimes(b, 1, "INTEGRITY_FAILED");
+    failTimes(c, 1, "HTTP_404");
 
     const r = purgeDeadSongs(cfgWith(1));
-    expect(r.purged).toBe(2);
-    expect(songExists(a)).toBe(false);
+    expect(r.purged).toBe(1);
+    expect(songExists(a)).toBe(true);
     expect(songExists(b)).toBe(false);
+    expect(songExists(c)).toBe(true);
   });
 });
 
@@ -323,7 +327,7 @@ describe("PATCH21 死链清理 — 边界与早退分支", () => {
   });
 
   /** 直接落一条台账行（绕过 recordDownloadAttempt，以构造特殊键/空 errorCode）。 */
-  function rawAttempt(songKey: string, failCount: number, errorCode: string | null = "HTTP_404"): void {
+  function rawAttempt(songKey: string, failCount: number, errorCode: string | null = "INTEGRITY_FAILED"): void {
     sqlite
       .prepare(
         `INSERT INTO fetch_download_attempts (song_key, attempted_at, batch_id, status, error_code, fail_count)
@@ -353,7 +357,7 @@ describe("PATCH21 死链清理 — 边界与早退分支", () => {
     expect(downloadFailCount("ghost-key")).toBe(0);
   });
 
-  it("11. errorCode 为 NULL：原因文案退回无码版本", () => {
+  it("11. errorCode 为 NULL（未归类失败）：C1 后不再清理；原因文案无码兜底仍可用", () => {
     const u = uid("u");
     const pl = uid("pl");
     seedUser(u);
@@ -364,11 +368,12 @@ describe("PATCH21 死链清理 — 边界与早退分支", () => {
     rawAttempt(s, 1, null);
 
     const r = purgeDeadSongs(cfgWith(1));
-    expect(r.purged).toBe(1);
-    expect(r.details[0]?.errorCode).toBeNull();
-
+    expect(r.purged).toBe(0);
+    expect(songExists(s)).toBe(true);
     const e = entryOf(eid);
-    expect(e.unavailable_reason).toBe("下载永久失败，已从曲库移除");
+    expect(e.song_id).toBe(s);
+    // 无码兜底文案仍保留（供未来其他调用/展示复用）
+    expect(deadSongUnavailableReason(null)).toBe("下载永久失败，已从曲库移除");
   });
 
   it("12. 单轮上限：超过 MAX_PURGE_PER_RUN 的候选被推迟到下一轮", () => {

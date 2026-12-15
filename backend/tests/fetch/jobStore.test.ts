@@ -72,6 +72,10 @@ describe("createFetchJob / getFetchJob", () => {
       added: 0,
       updated: 0,
       bytes: 0,
+      // C1(2026-12-16):失败按责任方三分类(上游失效/无达标资源/我方故障)
+      upstreamFailed: 0,
+      noEligibleResource: 0,
+      localFailed: 0,
     });
     expect(rec.error).toBeNull();
     expect(rec.startedAt).toBeNull();
@@ -157,6 +161,9 @@ describe("saveFetchJobItems / saveFetchJobImports", () => {
       added: 0,
       updated: 0,
       bytes: 0,
+      upstreamFailed: 0,
+      noEligibleResource: 0,
+      localFailed: 0,
     });
 
     // 第二次只更新 done，total 应保留 5。
@@ -324,6 +331,10 @@ describe("坏数据容错", () => {
       added: 0,
       updated: 0,
       bytes: 0,
+      // C1(2026-12-16):失败按责任方三分类(上游失效/无达标资源/我方故障)
+      upstreamFailed: 0,
+      noEligibleResource: 0,
+      localFailed: 0,
     });
   });
 
@@ -341,7 +352,10 @@ describe("坏数据容错", () => {
     expect(rec.counts.total).toBe(7);
     expect(rec.counts.done).toBe(0);
     expect(Object.keys(rec.counts).sort()).toEqual(
-      ["added", "bytes", "done", "failed", "skipped", "total", "updated"].sort(),
+      [
+        "added", "bytes", "done", "failed", "skipped", "total", "updated",
+        "upstreamFailed", "noEligibleResource", "localFailed",
+      ].sort(),
     );
   });
 });

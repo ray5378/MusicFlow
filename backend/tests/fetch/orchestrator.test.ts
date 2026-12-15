@@ -982,13 +982,28 @@ describe("runFetchPipeline", () => {
   });
 
   it("30. 源整体故障保护（PATCH21）：整轮 100+ 首全灭且零成功 → 回滚计数且跳过清理", async () => {
-    // 插件被禁用 / 凭据过期时，一轮任务会整批刷 NO_CANDIDATE。
-    // 没有这道闸，一次源故障就能把大批歌判死并清出曲库。
+    // C1（2026-12-16）：上游源失效（NO_CANDIDATE/HTTP_404…）已不计永久失效、也不参与
+    // 死链删除；永久失效白名单只剩 INTEGRITY_FAILED（本机确认文件坏）。这里用整批
+    // INTEGRITY_FAILED 覆盖「源整体故障保护」回滚路径（例如本机存储损坏导致的批量校验失败）。
     // 用户定调 2026-10-11「0/100 才判定」：样本量必须 ≥ 100 才够格判定源故障。
     const purge = vi.fn(() => ({ ...emptyPurge, purged: 99 }));
     const rollback = vi.fn();
+    const badDownload = vi.fn(async () => {
+      const e = new Error("坏文件") as Error & { code: string };
+      e.code = "INTEGRITY_FAILED";
+      throw e;
+    });
     const deps = makeDeps({
-      collectCandidates: vi.fn(async () => []), // 全部 NO_CANDIDATE
+      // 每首用独立 host：避免同主机限流器把 120 次请求串行拖过测试超时。
+      collectCandidates: vi.fn(async (p: { target?: { id?: string } }) => [
+        cand({
+          id: "c",
+          url: `http://${p?.target?.id ?? "h"}.test/a.mp3`,
+          container: "mp3",
+          bitrateKbps: 320,
+        }),
+      ]) as never,
+      downloadToFile: badDownload as any,
       purgeDeadSongs: purge,
       rollbackPermanentFailure: rollback,
     });
@@ -997,6 +1012,7 @@ describe("runFetchPipeline", () => {
     const r = await run({ targets, sourceId: "src-1", deps });
 
     expect(r.counts.failed).toBe(120);
+    expect(r.counts.localFailed).toBe(120);
     expect(rollback).toHaveBeenCalledTimes(120); // 每首误加的计数都退回
     expect(purge).not.toHaveBeenCalled(); // 且本轮不清理
     expect(r.purge).toBeUndefined();
@@ -1050,8 +1066,22 @@ describe("runFetchPipeline", () => {
   it("33. 源真的挂了（100 首零成功）仍必须触发保护：0/100 → 回滚且不清理", async () => {
     const purge = vi.fn(() => ({ ...emptyPurge, purged: 99 }));
     const rollback = vi.fn();
+    const badDownload = vi.fn(async () => {
+      const e = new Error("坏文件") as Error & { code: string };
+      e.code = "INTEGRITY_FAILED";
+      throw e;
+    });
     const deps = makeDeps({
-      collectCandidates: vi.fn(async () => []), // 零成功、全 A 类失败
+      // 每首用独立 host：避免同主机限流器把 120 次请求串行拖过测试超时。
+      collectCandidates: vi.fn(async (p: { target?: { id?: string } }) => [
+        cand({
+          id: "c",
+          url: `http://${p?.target?.id ?? "h"}.test/a.mp3`,
+          container: "mp3",
+          bitrateKbps: 320,
+        }),
+      ]) as never,
+      downloadToFile: badDownload as any,
       purgeDeadSongs: purge,
       rollbackPermanentFailure: rollback,
     });

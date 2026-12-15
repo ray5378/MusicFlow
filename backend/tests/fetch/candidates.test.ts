@@ -894,6 +894,8 @@ describe("listCandidateSources（注册表枚举）", () => {
   it("只保留声明 stream 且能拿到 provider 的插件", async () => {
     vi.resetModules();
     vi.doMock("../../src/plugins/registry.js", () => ({
+      // C2(2026-12-16): listCandidateSources 缓存需要目录版本令牌
+      pluginCatalogToken: () => "test-token",
       getEnabledSourcePlugins: () => [
         { manifest: { id: "no-stream", capabilities: ["search"] } },
         { manifest: { id: "stream-no-provider", capabilities: ["stream"] } },
