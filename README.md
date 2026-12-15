@@ -87,18 +87,25 @@ networks: {}
 | 音乐库管理 | 本地音乐扫描、在线音乐源（QQ / 网易云等）、多音质切换、流回退、来源徽标、同曲多源归组与本地曲库优先 |
 | 歌单 | 创建管理、每日推荐、本地推荐、歌单导入/同步、歌单同步至在线平台 |
 | 播放 | 群组播放、歌词与封面展示、播放历史；设备投屏统一由 mf-ma（Music Assistant）接管，支持 AirPlay / DLNA / Sendspin |
-| 兼容性 | **OpenSubsonic 兼容**（Subsonic v1.16.1 + OpenSubsonic 扩展），任何支持该协议的客户端均可连接，详见 [API 参考](docs/API.md) |
+| 兼容性 | **OpenSubsonic 兼容**（Subsonic v1.16.1 + 扩展），通用客户端可连接并使用协议内能力（浏览 / 搜索 / 播放 / 歌单 / 收藏等）；流转播放、群组控制等项目独有能力仅官方客户端支持，详见 [API 参考](docs/API.md) |
 | 插件 | 12 类插件类型；外置插件跑 QuickJS 沙箱（主线程 VM / longRunning 走 worker 线程 / 批量任务走一次性子进程） |
 | 首页展示 | 插件驱动首页卡片，每日推荐、本地推荐、今日漫游等 |
 
 ## 客户端
 
-[MusicFlow-client](https://github.com/ray5378/MusicFlow-client) 是本项目官方客户端，提供 Android 和 Windows 桌面版本，通过 OpenSubsonic 协议连接服务端：
+[MusicFlow-client](https://github.com/ray5378/MusicFlow-client) 是本项目**全量官方客户端**，提供 Android 和 Windows 桌面版本。它同时消费三套接口——原生 API（`/rest/api/v1/*`）、OpenSubsonic（`/rest/*`）、WebSocket（`/ws`）——因此能用上全部功能：
 
 | 平台 | 说明 |
 |------|------|
 | Android | 原生移动客户端，与本项目功能全面对接，支持后台播放、通知栏控制 |
 | Windows | 桌面客户端，与本项目功能全面对接，支持托盘运行、全局快捷键 |
+
+> **两类客户端的能力差异**：任何兼容 OpenSubsonic 的第三方客户端都能连接服务端，但只能使用协议内的基础能力（曲库浏览、搜索、播放、歌单、收藏、歌词上报等）。下列能力由本项目原生 API / WebSocket 提供，OpenSubsonic 协议没有对应端点，**仅官方客户端可用**：
+>
+> - **流转播放**：把当前播放队列在设备间流转（单击播放端卡片切换遥控目标，拖拽把源队列流转给目标端）；
+> - **群组控制**：播放组的创建、成员管理、组播放；
+> - **多播放端统一控制面**：队列编辑 / 排序、播放模式、倍速、睡眠定时（`local:` / DLNA / AirPlay / 群组）；
+> - **实时状态同步**：WebSocket 推送对端进度与状态，无需轮询。
 
 ## 关联项目
 
