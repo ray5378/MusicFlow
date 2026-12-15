@@ -2,10 +2,13 @@
 import type { Hono } from "hono";
 import {
   PERM,
+  and,
   count,
   db,
   desc,
+  eq,
   permMiddleware,
+  sql,
   uuidv4,
   wishes,
 } from "./shared.js";
@@ -16,14 +19,25 @@ app.get("/v1/wish", permMiddleware(PERM.WISH_VIEW), (c) => {
   const pageSize = Math.min(100, Math.max(1, parseInt(c.req.query("pageSize") || "20") || 20));
   const query = (c.req.query("query") || "").trim();
   const status = (c.req.query("status") || "").trim();
-  let all = db.select().from(wishes).all();
+  // 2026-12-16: 原实现 db.select().from(wishes).all() 全表 7430 行拉回再 JS filter/sort/slice
+  // （240 实测 31~36ms/次）。改为 SQL 过滤 + count + 排序分页下推；wishes 表体量小，单次
+  // 列表只返回当前页。搜索语义保持「songTitle 或 artist 不区分大小写包含」。
+  const conds: any[] = [];
+  if (status) conds.push(eq(wishes.status, status));
   if (query) {
     const q = query.toLowerCase();
-    all = all.filter(w => (w.songTitle || "").toLowerCase().includes(q) || (w.artist || "").toLowerCase().includes(q));
+    conds.push(sql`(instr(lower(coalesce(${wishes.songTitle}, '')), ${q}) > 0 OR instr(lower(coalesce(${wishes.artist}, '')), ${q}) > 0)`);
   }
-  if (status) all = all.filter(w => w.status === status);
-  const total = all.length;
-  const items = all.sort((a, b) => (b.createdAt || "").localeCompare(a.createdAt || "")).slice((page - 1) * pageSize, page * pageSize);
+  const where = conds.length ? and(...conds) : undefined;
+  const total = (where
+    ? db.select({ n: count() }).from(wishes).where(where).get()
+    : db.select({ n: count() }).from(wishes).get())?.n ?? 0;
+  const base = where ? db.select().from(wishes).where(where) : db.select().from(wishes);
+  const items = base
+    .orderBy(desc(wishes.createdAt))
+    .limit(pageSize)
+    .offset((page - 1) * pageSize)
+    .all();
   return c.json({ total, page, pageSize, items });
 });
 

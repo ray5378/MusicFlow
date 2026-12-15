@@ -440,6 +440,8 @@ export interface SyncPlugin {
   rebuildPlaylistEntries?(playlistId: string, imported: any, opts?: any): Promise<any>;
   refreshPlaylistCounts?(playlistId: string): void;
   exportPlaylistEntries?(playlistId: string): { name: string; tracks: any[] };
+  /** 批量导出（导出全部歌单用，避免逐个歌单往返）。 */
+  exportPlaylistsEntries?(playlistIds: string[]): Array<{ name: string; tracks: any[] }>;
   checkImportCooldown?(userId: string, url: string): boolean;
 }
 

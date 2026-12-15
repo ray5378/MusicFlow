@@ -348,10 +348,22 @@ export function genreIdFor(name: string): string {
   return re?.id || id;
 }
 
+const artistNameCollator = new Intl.Collator();
+
 export function buildArtistList(cacheKey: string, query: string): typeof artists.$inferSelect[] {
-  const fetched = query
-    ? db.select().from(artists).where(like(artists.name, `%${query}%`)).all()
-    : db.select().from(artists).all();
+  // 2026-12-16: 列表序列化只用到 id/name/albumCount/coverArt/scrapeMissing 五列，
+  // 原实现 select() 全列捞回 3 万+ 行（含 bio 等大文本，fast-anything hot 1.9% / 83ms）。
+  // 投影这五列后仍按同名同结构返回（原全列字段不再被任何调用方使用）。
+  const cols = {
+    id: artists.id,
+    name: artists.name,
+    albumCount: artists.albumCount,
+    coverArt: artists.coverArt,
+    scrapeMissing: artists.scrapeMissing,
+  };
+  const fetched = (query
+    ? db.select(cols).from(artists).where(like(artists.name, `%${query}%`)).all()
+    : db.select(cols).from(artists).all()) as unknown as typeof artists.$inferSelect[];
   // 2026-12-02 搜索相关度:名称完全等于关键词 → 以关键词开头 → 其余,同档再按
   // localeCompare。旧实现只有字母序,搜「许茹芸」时同名前缀的长名字会排到前面。
   const q = query.trim().toLowerCase();
@@ -361,8 +373,11 @@ export function buildArtistList(cacheKey: string, query: string): typeof artists
     if (n.startsWith(q)) return 1;
     return 2;
   };
+  // 2026-12-16: 排序用模块级 Intl.Collator（默认 locale，与 String.localeCompare 默认规则
+  // 等价）。fast-anything 复扫 buildArtistList 自耗 0.192s/2.7%（绝大多数花在 3.2 万行
+  // 排序的 localeCompare 上）；复用 collator 避免每次比较重复初始化排序规则。
   const sorted = fetched.sort(
-    (a, b) => rank(a.name) - rank(b.name) || (a.name || "").localeCompare(b.name || ""),
+    (a, b) => rank(a.name) - rank(b.name) || artistNameCollator.compare(a.name || "", b.name || ""),
   );
   setArtistList(cacheKey, sorted);
   return sorted;

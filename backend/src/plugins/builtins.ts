@@ -242,14 +242,17 @@ export function runDefaultOffCleanupPluginMigration(now?: string): void {
 export function seedPluginRows(): number {
   const now = new Date().toISOString();
   let inserted = 0;
-  const existing = new Set(
-    (db.select({ name: plugins.name }).from(plugins).all() as any[]).map((r: any) => r.name),
-  );
+  // 2026-12-16: 原实现先只查 name 再在内置插件循环里逐个 db.select().from(plugins).where(...)
+  // 复查整行（fast-anything startup：seedPluginRows io-in-loop，20+ 次额外查询 + 大 JSON 解析）。
+  // 改为一次取回并按 name 建 Map 复用。
+  const rowByName = new Map<string, any>();
+  for (const r of db.select().from(plugins).all() as any[]) rowByName.set(r.name, r);
+  const existing = new Set(rowByName.keys());
   const builtinIds = new Set(BUILTIN_PLUGINS.map((b) => b.manifest.id));
   for (const { manifest } of listRegistered()) {
     if (existing.has(manifest.id)) {
       if (builtinIds.has(manifest.id)) {
-        const row = db.select().from(plugins).where(eq(plugins.name, manifest.id)).get() as any;
+        const row = rowByName.get(manifest.id);
         // 内置 playerPage 插件(客户端/群组)只读强制启用:升级时即使历史行被关过也拉回 1。
         if (row && manifest.type === "playerPage" && !row.enabled) {
           db.update(plugins).set({ enabled: 1, updatedAt: now }).where(eq(plugins.name, manifest.id)).run();

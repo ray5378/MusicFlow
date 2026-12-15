@@ -22,6 +22,13 @@ interface ArtistListEntry {
 }
 
 const artistListCache = new Map<string, ArtistListEntry>();
+// 数据版本号:任何艺术家写入导致 invalidateArtistList() 时递增；
+// REST /getIndexes /getArtists 的投影缓存与 ETag 以此判断数据是否变化。
+let artistListVersion = 0;
+
+export function getArtistListVersion(): number {
+  return artistListVersion;
+}
 
 /** 读缓存:命中返回排好序的完整数组,未命中/过期返回 null。 */
 export function getArtistList(query: string): unknown[] | null {
@@ -57,5 +64,6 @@ export function setArtistList<T>(query: string, sorted: T[]): void {
 
 /** 任何艺术家增删改后调用:丢弃全部艺术家列表缓存。 */
 export function invalidateArtistList(): void {
+  artistListVersion++;
   artistListCache.clear();
 }

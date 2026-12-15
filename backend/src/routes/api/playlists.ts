@@ -347,10 +347,14 @@ app.get("/v1/playlists/export-all", permMiddleware(PERM.PLAYLIST_IMPORT), (c) =>
   const mine = db.select().from(playlists)
     .where(eq(playlists.ownerId, user?.id || ""))
     .all();
-  const playlistsOut = mine.map((p) => {
-    const exp = syncApi()?.exportPlaylistEntries(p.id);
-    return { name: exp?.name ?? "", tracks: exp?.tracks ?? [] };
-  });
+  const api = syncApi();
+  // 走批量导出：一次查完所有歌单条目与歌曲（原逐歌单 × N+1 查询，865 个歌单实测 3.9s）。
+  const playlistsOut = api?.exportPlaylistsEntries
+    ? api.exportPlaylistsEntries(mine.map((p) => p.id))
+    : mine.map((p) => {
+        const exp = api?.exportPlaylistEntries(p.id);
+        return { name: exp?.name ?? "", tracks: exp?.tracks ?? [] };
+      });
   const filename = `MusicFlow全部歌单_${new Date().toISOString().slice(0, 10)}.json`;
   c.header("Content-Disposition", `attachment; filename*=UTF-8''${encodeURIComponent(filename)}`);
   return c.json({ app: NATIVE_APP, version: 1, exportedAt: new Date().toISOString(), exportAll: true, playlists: playlistsOut });

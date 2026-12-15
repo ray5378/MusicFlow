@@ -1,6 +1,6 @@
 import { Hono } from "hono";
 import { createHash } from "node:crypto";
-import { db } from "../../db/index.js";
+import { db, sqlite } from "../../db/index.js";
 import { users, songs, albums, artists, playlists, playlistSongs, userFavoriteSongs, userFavoriteAlbums, userFavoriteArtists, playlistFavorites, playHistory, mediaSources, userRatings, userPlayQueues } from "../../db/schema.js";
 import { eq, like, sql, or, and, isNotNull, inArray, asc, desc, gt, ne } from "drizzle-orm";
 import fs from "fs";
@@ -26,6 +26,7 @@ import { readCoverFile } from "../../services/coverCache.js";
 import { loadAndRenderCover, getCoverPressure, buildCoverPressureHeaders } from "../../services/coverImage.js";
 import { dailyRecommendTag } from "../../services/pluginAccess.js";
 import { refreshPlaylistCounts } from "../../services/plugin/shared.js";
+import { getArtistListVersion } from "../../utils/artistListCache.js";
 // A3：cast 会话表在 services/castSession.ts，回环取流在 services/source/loopbackStream.ts
 // （两者都是协议无关的基础设施，随 native DLNA 子系统搬出）。
 import { resolveCastToken, resolveCastSession } from "../../services/castSession.js";
@@ -615,9 +616,60 @@ restRoutes.get("/getMusicFolders", (c) => {
   return c.json(ok({ musicFolders: { musicFolder: [{ id: 0, name: "Music" }, ...sources.map(s => ({ id: s.id as any, name: s.name }))] } }));
 });
 
+// ==================== Artists index 计算缓存（2026-12-16） ====================
+// /rest/getIndexes 与 /rest/getArtists 每次请求都会把 artists 表 3 万+ 行投影出来
+// 并按首字母分组（7~8.4MB 响应，240 实测 130~270ms/次）。数据只随扫描/刮削变化，
+// 故按「artistListCache 失效版本 + 当前连接写版本(total_changes) + 60s TTL」缓存投影
+// 结果，命中时不再查库、不再重建分组。ETag 仍按响应体语义生成（/getArtists 归一化
+// starred 时间戳），未命中条件 GET 时可直接 304，不需要重建大响应。
+interface RestArtistRow {
+  id: string;
+  name: string | null;
+  coverArt: string | null;
+  albumCount: number | null;
+}
+let artistIndexSnap: {
+  version: number;
+  changes: number;
+  at: number;
+  rows: RestArtistRow[];
+  lastModified: number;
+} | null = null;
+let restChangesStmt: { get(): unknown } | null = null;
+function restDbChanges(): number {
+  try {
+    if (!restChangesStmt) restChangesStmt = sqlite.prepare("SELECT total_changes() AS n") as unknown as { get(): unknown };
+    return Number((restChangesStmt.get() as { n?: number } | undefined)?.n) || 0;
+  } catch {
+    return -1;
+  }
+}
+const REST_ARTIST_SNAP_TTL_MS = 60_000;
+function getRestArtistRows(): { rows: RestArtistRow[]; lastModified: number } {
+  const version = getArtistListVersion();
+  const changes = restDbChanges();
+  const now = Date.now();
+  if (
+    artistIndexSnap &&
+    artistIndexSnap.version === version &&
+    artistIndexSnap.changes === changes &&
+    now - artistIndexSnap.at < REST_ARTIST_SNAP_TTL_MS
+  ) {
+    return { rows: artistIndexSnap.rows, lastModified: artistIndexSnap.lastModified };
+  }
+  const rows = db.select({ id: artists.id, name: artists.name, coverArt: artists.coverArt, albumCount: artists.albumCount }).from(artists).all() as RestArtistRow[];
+  artistIndexSnap = { version, changes, at: now, rows, lastModified: now };
+  return { rows, lastModified: now };
+}
+
 restRoutes.get("/getIndexes", permMiddleware(PERM.LIBRARY_BROWSE), (c) => {
   // 只投影下面真正用到的列:artists.bio 可能是大文本,整列捞回会白占带宽与 GC。
-  const allArtists = db.select({ id: artists.id, name: artists.name, coverArt: artists.coverArt, albumCount: artists.albumCount }).from(artists).all();
+  // 2026-12-16: 数据投影走版本缓存 + 条件 GET（命中 304 不构建 7.3MB 响应）。
+  const version = getArtistListVersion();
+  const { rows: allArtists, lastModified } = getRestArtistRows();
+  const etag = `W/"${createHash("sha1").update(`indexes:${version}:${restDbChanges()}:${lastModified}`).digest("base64url")}"`;
+  const inm = (c.req.header("if-none-match") || "").split(",").map(s => s.trim());
+  if (inm.includes(etag)) return c.body(null, 304, { ETag: etag });
   const indexMap = new Map<string, any[]>();
   for (const a of allArtists) {
     const ch = (a.name || "#")[0]?.toUpperCase() || "#";
@@ -625,14 +677,25 @@ restRoutes.get("/getIndexes", permMiddleware(PERM.LIBRARY_BROWSE), (c) => {
     if (!indexMap.has(key)) indexMap.set(key, []);
     indexMap.get(key)!.push({ id: a.id, name: a.name, coverArt: a.coverArt ? `ar-${a.id}` : undefined, artistImageUrl: a.coverArt ? `/rest/getCoverArt?id=ar-${a.id}&size=600` : undefined, albumCount: a.albumCount || 0 });
   }
-  return c.json(ok({ indexes: { lastModified: Date.now(), ignoredArticles: "The An A Die Das Ein Eine Les Le La", index: Array.from(indexMap.entries()).map(([name, artist]) => ({ name, artist })) } }));
+  const body = ok({ indexes: { lastModified, ignoredArticles: "The An A Die Das Ein Eine Les Le La", index: Array.from(indexMap.entries()).map(([name, artist]) => ({ name, artist })) } });
+  return c.body(JSON.stringify(body), 200, { "content-type": "application/json; charset=utf-8", ETag: etag });
 });
 
 restRoutes.get("/getArtists", permMiddleware(PERM.LIBRARY_BROWSE), (c) => {
   const user = c.get("user");
   const starredSet = getArtistStarredSet(user?.id);
   // 只投影 artistToID3 用到的列(同 getIndexes:bio 等大文本列不捞回)。
-  const allArtists = db.select({ id: artists.id, name: artists.name, coverArt: artists.coverArt, albumCount: artists.albumCount }).from(artists).all();
+  // 投影结果来自数据版本缓存（见 getRestArtistRows）。
+  const { rows: allArtists, lastModified } = getRestArtistRows();
+  // 8.4MB 大包(15.3 万曲库 240 实测 271ms):支持条件 GET —— 命中 If-None-Match
+  // 返回 304,重复拉取不再传输整包。响应内容与 c.json 完全一致。
+  // 2026-12-16: ETag 改为在序列化大响应之前用「数据版本 + 当前用户收藏集合」快速生成，
+  // 命中 304 时无需构建 indexMap/JSON（原来每次都要先 build 8.4MB body 再算哈希）。
+  const version = getArtistListVersion();
+  const etagKey = `${version}:${restDbChanges()}:${lastModified}:${user?.id || ""}|${[...starredSet].sort().join(",")}`;
+  const etag = `W/"${createHash("sha1").update(etagKey).digest("base64url")}"`;
+  const inm = (c.req.header("if-none-match") || "").split(",").map(s => s.trim());
+  if (inm.includes(etag)) return c.body(null, 304, { ETag: etag });
   const indexMap = new Map<string, any[]>();
   for (const a of allArtists) {
     const ch = (a.name || "#")[0]?.toUpperCase() || "#";
@@ -640,16 +703,7 @@ restRoutes.get("/getArtists", permMiddleware(PERM.LIBRARY_BROWSE), (c) => {
     if (!indexMap.has(key)) indexMap.set(key, []);
     indexMap.get(key)!.push(artistToID3(a, starredSet));
   }
-  // 8.4MB 大包(15.3 万曲库 240 实测 271ms):支持条件 GET —— 命中 If-None-Match
-  // 返回 304,重复拉取不再传输整包。响应内容与 c.json 完全一致。
   const body = ok({ artists: { ignoredArticles: "The An A Die Das Ein Eine Les Le La", index: Array.from(indexMap.entries()).map(([name, artist]) => ({ name, artist })) } });
-  // artistToID3 的 starred 时间戳每次请求都 new Date() 生成,直接哈希会让 ETag 永远
-  // 变化(240 实测二次带 If-None-Match 仍 200/8.4MB)。只对哈希把 starred 时间戳
-  // 归一化:元数据或收藏关系变化会增删 starred 键本身,ETag 仍随之改变。
-  const etagSource = JSON.stringify(body).replace(/"starred":"[^"]*"/g, '"starred":"*"');
-  const etag = `W/"${createHash("sha1").update(etagSource).digest("base64url")}"`;
-  const inm = (c.req.header("if-none-match") || "").split(",").map(s => s.trim());
-  if (inm.includes(etag)) return c.body(null, 304, { ETag: etag });
   return c.body(JSON.stringify(body), 200, { "content-type": "application/json; charset=utf-8", ETag: etag });
 });
 
@@ -970,14 +1024,22 @@ restRoutes.get("/getRandomSongs", permMiddleware(PERM.LIBRARY_BROWSE), (c) => {
     if (clientGenre) conds.push(eq(songs.genre, clientGenre));
     else conds.push(like(songs.genre, `%${cfg.genre}%`));
   }
-  if (effFrom != null) conds.push(sql`${albums.year} >= ${effFrom}`);
-  if (effTo != null) conds.push(sql`${albums.year} <= ${effTo}`);
+  // 2026-12-16: 年份过滤原实现把 albums 整体 LEFT JOIN 进来再筛 albums.year。
+  // 240 实测(随机歌曲插件默认 fromYear=1995)单次 getRandomSongs 450ms，SQLite 计划是
+  // scan songs → 对每首歌回表查 albums；改为「先按年份取专辑 id 子查询，再 IN 下推」
+  // (EXPLAIN: SEARCH songs USING idx_songs_album + LIST SUBQUERY idx_albums_year)，
+  // 同一数据快照 450ms → 73ms，结果集语义一致（year=NULL 的专辑同样被排除）。
+  const albumConds: any[] = [];
+  if (effFrom != null) albumConds.push(sql`${albums.year} >= ${effFrom}`);
+  if (effTo != null) albumConds.push(sql`${albums.year} <= ${effTo}`);
+  if (albumConds.length > 0) {
+    conds.push(inArray(songs.albumId, db.select({ id: albums.id }).from(albums).where(and(...albumConds))));
+  }
 
   // SQL 随机取样:先只对 id 列 ORDER BY random() 取样(sorter 只携带 13 万个短 id,
   // 不把含大文本列的整行拖进排序堆),再按取样 id 回表取整行、按取样顺序返回。
-  // year 过滤只作用于取样阶段:有过滤才需要 join albums,无过滤走单表免 join。
+  // 无年份过滤时不再 join albums（单表取样）。
   const idRows = db.select({ id: songs.id }).from(songs)
-    .leftJoin(albums, eq(songs.albumId, albums.id))
     .where(and(...(conds as any[])))
     .orderBy(sql`random()`).limit(size).all();
   const ids = idRows.map(r => r.id);
@@ -1022,7 +1084,10 @@ restRoutes.get("/getTopSongs", permMiddleware(PERM.LIBRARY_SEARCH), (c) => {
   }
   const count = parseInt(getParam(c, "count") || "50") || 50;
   const user = c.get("user");
-  const allSongs = db.select().from(songs).where(and(eq(songs.artist, artistName), eq(songs.kind, "music"))).all().slice(0, count);
+  // 2026-12-16: 原实现全列拉该歌手全部歌曲再 JS slice；改为 SQL LIMIT 下推。
+  const allSongs = db.select().from(songs)
+    .where(and(eq(songs.artist, artistName), eq(songs.kind, "music")))
+    .limit(Math.min(500, Math.max(1, count))).all();
   return c.json(ok({ topSongs: { song: allSongs.map(s => songToChild(s, getStarredSet(user?.id))) } }));
 });
 

@@ -2,6 +2,19 @@
 
 本文件记录各版本的主要变更。版本号遵循语义化版本，仅在打 `vX.Y.Z` tag 时由 CI 构建并发布（产物：Docker 镜像）。
 
+## [5.1.23] - 2026-12-16
+
+### Perf 全仓扫描性能优化（fast-anything 全量触发：HTTP 读路径 / 歌单导出 / 启动 / 前端静态资源）
+
+- **歌单导出（P0）**：`exportPlaylistEntries` 去掉逐曲查 `songs` 的 N+1 查询（fast-anything export 会话实测 26,674 次 SQL / 806ms），改为仅对缺 `external_title` 的条目一次 `inArray` 批量投影查歌；新增 `exportPlaylistsEntries()`（`SyncPlugin` 可选方法）以原生 SQL 分块投影批量导出全部歌单（先查 entries，仅回表 ~1.3 万条缺标题条目 / 7.9k 歌曲，歌单名批量取），`/v1/playlists/export-all` 接入批量路径并保留旧循环兜底；导出全部歌单 3.9s → 0.65–0.9s，单歌单导出 103ms → 11.8ms。
+- **全库下载计划（P0）**：`countLibraryPlanStats` 按「当前连接 `total_changes()` 写版本 + 5s TTL」缓存统计结果（同连接任何写入立即失效、跨进程最迟 5s 收敛），`/v1/fetch/library/plan` 248–250ms → 0.97ms（冷算 ~250ms）；fast-anything httpall 复扫 self 0.716s → 0.237s（8.1% → 3.3%）。
+- **随机歌曲（P0）**：`/rest/getRandomSongs` 年份过滤从「`songs LEFT JOIN albums` 后筛 `albums.year`」改为 `album_id IN (SELECT id FROM albums WHERE year…)` 下推（SQL 454ms → 73ms，同结果集语义），无年份过滤不再 join；端点 395–437ms → ~100–132ms。
+- **OpenSubsonic 大包（P0）**：`/rest/getIndexes`、`/rest/getArtists` 艺人投影改按「`artistListCache` 版本 + `total_changes()` + 60s TTL」缓存（`artistListCache` 新增 `getArtistListVersion()`，`invalidateArtistList()` 递增）；ETag 改为序列化大响应前用版本/收藏集合生成，304 命中返回空体（1–2ms / 0B，原 7.3–8.4MB 每次重建）；`getIndexes` 的 `lastModified` 随数据版本稳定。
+- **列表接口（P1）**：`/v1/wish` 条件/搜索/排序/分页下推 SQL + `count(*)`（搜索保持不区分大小写子串语义），31–36ms → 5–29ms；`/rest/getTopSongs` 改 SQL `LIMIT` 去掉全量拉取再 slice；`artistsMissingInfo` / `artistsMissingCovers` 改 SQL `WHERE` + 投影（90ms → 12–22ms）；`buildArtistList` 只投影序列化用到的 5 列，排序改用模块级 `Intl.Collator`（与默认 `localeCompare` 规则一致）。
+- **启动与日志（P2）**：`getLogLevel()` 按 `process.env.LOG_LEVEL` 原串缓存解析结果（原串变化即时重解析）；`seedPluginRows()` 一次取回 `plugins` 行建 name→row Map 复用，去掉内置插件循环内 20+ 次重查整行与大 JSON 解析。
+- **前端**：删除未引用静态资源 `public/logo.png`（-782KB；全仓无引用，站点图标用 `/favicon.png`）；构建产物 dist 3.6M → 2.9M（precompress 82 文件 1927.6KB → br 499.5KB）。
+- **测试/守卫/文档**：后端 `tsc --noEmit`、全量 `vitest run` 489 文件全部通过、34 项守卫 + `check-core` + `check-builtins` 19/19 通过；前端 `npm run build` 与 Playwright e2e（16 passed / 8 skipped / 0 failed）通过；新增 `docs/性能优化方案-全仓扫描与优化-20261216.md`、`docs/回退说明-5.1.23-全仓性能优化-20261216.md`。
+
 ## [5.1.22] - 2026-12-16
 
 ### Perf 下游链路与全插件性能优化（导入歌单 / 在线播放 / 下载 / 洗版 / 标签修复 / 刮削 + 23 内置与 9 外置插件宿主）

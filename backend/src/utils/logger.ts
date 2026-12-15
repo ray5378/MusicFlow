@@ -42,11 +42,20 @@ export function setLogLevel(level: LogLevel | null): void {
   runtimeLevel = level;
 }
 
-/** 当前生效级别。每次调用重新解析(测试可直接改 process.env 注入)。 */
+/** 当前生效级别。每次调用重新解析(测试可直接改 process.env 注入)。
+ *  2026-12-16: 环境变量结果按原串缓存(测试改 process.env.LOG_LEVEL 时原串变化会重新解析),
+ *  避免每行日志都做 toLowerCase + 对象查表。 */
+let envLevelRaw: string | undefined;
+let envLevelCached: LogLevel = DEFAULT_LEVEL;
 export function getLogLevel(): LogLevel {
   if (runtimeLevel) return runtimeLevel;
-  const v = (process.env.LOG_LEVEL || DEFAULT_LEVEL).toLowerCase();
-  return isLogLevel(v) ? v : DEFAULT_LEVEL;
+  const raw = process.env.LOG_LEVEL;
+  if (raw !== envLevelRaw) {
+    envLevelRaw = raw;
+    const v = (raw || DEFAULT_LEVEL).toLowerCase();
+    envLevelCached = isLogLevel(v) ? v : DEFAULT_LEVEL;
+  }
+  return envLevelCached;
 }
 
 export type LogLevelSource = "setting" | "env" | "default";

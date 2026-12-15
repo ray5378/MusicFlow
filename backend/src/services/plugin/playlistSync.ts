@@ -361,16 +361,45 @@ export async function syncAllEnabledPlaylists(opts: RebuildOptions = {}): Promis
 
 // refreshPlaylistCounts 已收敛到 services/plugin/shared.ts(宿主中性模块)。
 
-// Export a playlist's ordered tracks as MusicFlow-native ImportedTrack[], so
-// the resulting JSON can be imported back (into this or another instance) via
-// parseNativePlaylist + rebuildPlaylistEntries. Prefers external track metadata
-// (kept from a platform import) for the richest re-match, else falls back to the
-// matched local song's fields.
-export function exportPlaylistEntries(playlistId: string): { name: string; tracks: ImportedTrack[] } {
-  const playlist = db.select().from(playlists).where(eq(playlists.id, playlistId)).get();
-  if (!playlist) throw new Error("歌单不存在");
-  const entries = db.select().from(playlistSongs).where(eq(playlistSongs.playlistId, playlistId)).all()
-    .sort((a, b) => (a.position ?? 0) - (b.position ?? 0));
+// 批量取 song 行（inArray 分块，避开 SQLite 变量上限）；只投影导出真正用到的 5 列
+// （全列会带上 path/source_data 等大字段，导出全部歌单 13 万曲时 750ms+ 主要耗在这里）。
+type ExportSong = { id: string; title: string | null; artist: string | null; album: string | null; duration: number | null };
+function loadSongsByIds(songIds: string[]): Map<string, ExportSong> {
+  const map = new Map<string, ExportSong>();
+  const ids = [...new Set(songIds.filter(Boolean))];
+  const cols = { id: songs.id, title: songs.title, artist: songs.artist, album: songs.album, duration: songs.duration };
+  for (let i = 0; i < ids.length; i += 900) {
+    const chunk = ids.slice(i, i + 900);
+    if (chunk.length === 0) continue;
+    const rows = db.select(cols).from(songs).where(inArray(songs.id, chunk)).all();
+    for (const s of rows) map.set(s.id, s);
+  }
+  return map;
+}
+
+type ExportEntry = {
+  songId: string | null;
+  externalTitle: string | null;
+  externalArtist: string | null;
+  externalAlbum: string | null;
+  externalDuration: number | null;
+  externalSongId: string | null;
+  position: number | null;
+};
+const EXPORT_ENTRY_COLS = {
+  songId: playlistSongs.songId,
+  externalTitle: playlistSongs.externalTitle,
+  externalArtist: playlistSongs.externalArtist,
+  externalAlbum: playlistSongs.externalAlbum,
+  externalDuration: playlistSongs.externalDuration,
+  externalSongId: playlistSongs.externalSongId,
+  position: playlistSongs.position,
+};
+
+function buildExportTracks(
+  entries: ExportEntry[],
+  songMap: Map<string, ExportSong>,
+): ImportedTrack[] {
   const tracks: ImportedTrack[] = [];
   for (const e of entries) {
     let title = e.externalTitle || "";
@@ -379,7 +408,7 @@ export function exportPlaylistEntries(playlistId: string): { name: string; track
     let duration = e.externalDuration || undefined;
     let extId = e.externalSongId || "";
     if (!title && e.songId) {
-      const s = db.select().from(songs).where(eq(songs.id, e.songId)).get();
+      const s = songMap.get(e.songId);
       if (s) {
         title = s.title || "";
         artist = s.artist || "";
@@ -390,7 +419,88 @@ export function exportPlaylistEntries(playlistId: string): { name: string; track
     }
     if (title) tracks.push({ externalId: extId, title, artist, album, duration });
   }
-  return { name: playlist.name, tracks };
+  return tracks;
+}
+
+// Export a playlist's ordered tracks as MusicFlow-native ImportedTrack[], so
+// the resulting JSON can be imported back (into this or another instance) via
+// parseNativePlaylist + rebuildPlaylistEntries. Prefers external track metadata
+// (kept from a platform import) for the richest re-match, else falls back to the
+// matched local song's fields.
+// 2026-12-16: 原实现对每条缺 externalTitle 的条目逐首查 songs(N+1，导出全部歌单
+// 实测 26,674 次 SQL / 806ms）；改为一次 inArray 批量取回建 Map。
+export function exportPlaylistEntries(playlistId: string): { name: string; tracks: ImportedTrack[] } {
+  const playlist = db.select().from(playlists).where(eq(playlists.id, playlistId)).get();
+  if (!playlist) throw new Error("歌单不存在");
+  const entries = db.select(EXPORT_ENTRY_COLS).from(playlistSongs).where(eq(playlistSongs.playlistId, playlistId)).all()
+    .sort((a, b) => (a.position ?? 0) - (b.position ?? 0));
+  const needSongIds = entries
+    .filter((e) => !(e.externalTitle || "") && e.songId)
+    .map((e) => e.songId as string);
+  const songMap = loadSongsByIds(needSongIds);
+  return { name: playlist.name, tracks: buildExportTracks(entries, songMap) };
+}
+
+/** 批量导出多个歌单（/v1/playlists/export-all 用）：原生 SQL 分块取 entries（只投影导出
+ *  需要的列），仅对缺 external_title 的条目批量投影查 songs（实测全库导出只有 ~1.3 万条
+ *  需要回表、7.9k 首歌曲；若直接 entries LEFT JOIN songs 会对 13 万行逐行回表 ~900ms）。
+ *  排序/兜底字段规则与逐个 exportPlaylistEntries 完全一致。 */
+export function exportPlaylistsEntries(
+  playlistIds: string[],
+): Array<{ name: string; tracks: ImportedTrack[] }> {
+  if (playlistIds.length === 0) return [];
+  interface Row {
+    pid: string;
+    songId: string | null;
+    externalTitle: string | null;
+    externalArtist: string | null;
+    externalAlbum: string | null;
+    externalDuration: number | null;
+    externalSongId: string | null;
+    position: number | null;
+  }
+  const rows: Row[] = [];
+  for (let i = 0; i < playlistIds.length; i += 800) {
+    const chunk = playlistIds.slice(i, i + 800);
+    if (chunk.length === 0) continue;
+    const placeholders = chunk.map(() => "?").join(",");
+    const stmt = sqlite.prepare(
+      `SELECT playlist_id AS pid, song_id AS songId,
+              external_title AS externalTitle, external_artist AS externalArtist,
+              external_album AS externalAlbum, external_duration AS externalDuration,
+              external_song_id AS externalSongId, position AS position
+         FROM playlist_songs
+        WHERE playlist_id IN (${placeholders})`,
+    );
+    for (const r of stmt.all(...chunk) as Row[]) rows.push(r);
+  }
+  // 仅缺 external_title 且挂了 song_id 的条目需要回表取歌名；按 id 批量投影 5 列。
+  const songMap = loadSongsByIds(
+    rows.filter((e) => !(e.externalTitle || "") && e.songId).map((e) => e.songId as string),
+  );
+  // 歌单名同样批量取回（原来逐个歌单查 playlists 行 = 865 次额外 SQL）。
+  const nameById = new Map<string, string>();
+  for (let i = 0; i < playlistIds.length; i += 500) {
+    const chunk = playlistIds.slice(i, i + 500);
+    if (chunk.length === 0) continue;
+    const plRows = db.select({ id: playlists.id, name: playlists.name }).from(playlists).where(inArray(playlists.id, chunk)).all();
+    for (const r of plRows) nameById.set(r.id, r.name);
+  }
+  const byPlaylist = new Map<string, Row[]>();
+  for (const r of rows) {
+    let arr = byPlaylist.get(r.pid);
+    if (!arr) { arr = []; byPlaylist.set(r.pid, arr); }
+    arr.push(r);
+  }
+  const out: Array<{ name: string; tracks: ImportedTrack[] }> = [];
+  for (const pid of playlistIds) {
+    const name = nameById.get(pid);
+    if (name === undefined) continue;
+    const entries = (byPlaylist.get(pid) || []).slice()
+      .sort((a, b) => (a.position ?? 0) - (b.position ?? 0));
+    out.push({ name, tracks: buildExportTracks(entries, songMap) });
+  }
+  return out;
 }
 
 // ==================== Plugin (sync) ====================
@@ -474,6 +584,9 @@ export const playlistSyncPlugin: SyncPlugin = {
   },
   exportPlaylistEntries(playlistId: string): { name: string; tracks: ImportedTrack[] } {
     return exportPlaylistEntries(playlistId);
+  },
+  exportPlaylistsEntries(playlistIds: string[]): { name: string; tracks: ImportedTrack[] }[] {
+    return exportPlaylistsEntries(playlistIds);
   },
   checkImportCooldown(userId: string, url: string): boolean {
     return checkImportCooldown(userId, url);

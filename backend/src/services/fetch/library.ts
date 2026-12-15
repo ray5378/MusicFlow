@@ -162,6 +162,23 @@ export function resetLibraryAttempts(): number {
  * 的开销——240 生产该池约 8.2 万行，`better-sqlite3` 同步执行时这段 materialize 会阻塞
  * 整个事件循环，是「音乐下载」页打开卡加载的主因之一。
  */
+let planStatsCache: {
+  key: string;
+  cooldownDays: number;
+  at: number;
+  result: { total: number; attempted: number; cooled: number; pending: number };
+} | null = null;
+let planStatsChangesStmt: { get(): unknown } | null = null;
+function planStatsDbChanges(): number {
+  try {
+    if (!planStatsChangesStmt) planStatsChangesStmt = sqlite.prepare("SELECT total_changes() AS n") as unknown as { get(): unknown };
+    return Number((planStatsChangesStmt.get() as { n?: number } | undefined)?.n) || 0;
+  } catch {
+    return -1;
+  }
+}
+const PLAN_STATS_TTL_MS = 5_000;
+
 export function countLibraryPlanStats(cfg: FetchConfig): {
   total: number;
   attempted: number;
@@ -169,6 +186,19 @@ export function countLibraryPlanStats(cfg: FetchConfig): {
   pending: number;
 } {
   ensureLibraryAttemptsTable();
+  const cooldownDays = Math.min(
+    365,
+    Math.max(1, Math.floor(cfg.libraryCooldownDays > 0 ? cfg.libraryCooldownDays : 30)),
+  );
+  // 2026-12-16: fast-anything httpall session 实测该函数占 8.1% CPU（自耗 0.716s / 7 轮），
+  // 单次 ~250ms（全表 path 扫描 47ms + attempts×songs join 183ms），且每次 /v1/fetch/library/plan
+  // 或冷却续批判定都会重算。结果只随 songs/fetch_library_attempts 写入变化，故按
+  // 当前连接写版本(total_changes) + 5s TTL 缓存（同连接任何写入立即失效，跨进程最迟 5s 收敛）。
+  const cacheKey = `${planStatsDbChanges()}:${cooldownDays}`;
+  const now = Date.now();
+  if (planStatsCache && planStatsCache.key === cacheKey && now - planStatsCache.at < PLAN_STATS_TTL_MS) {
+    return { ...planStatsCache.result };
+  }
   const total = Number(
     (
       sqlite
@@ -176,12 +206,8 @@ export function countLibraryPlanStats(cfg: FetchConfig): {
         .get() as any
     )?.n ?? 0,
   );
-  const cooldownDays = Math.min(
-    365,
-    Math.max(1, Math.floor(cfg.libraryCooldownDays > 0 ? cfg.libraryCooldownDays : 30)),
-  );
   // attempted_at 统一是 new Date().toISOString()（定宽 UTC），字符串比较等价于时间比较。
-  const cutoff = new Date(Date.now() - cooldownDays * 86_400_000).toISOString();
+  const cutoff = new Date(now - cooldownDays * 86_400_000).toISOString();
   const row = sqlite
     .prepare(
       `SELECT COUNT(*) AS attempted,
@@ -193,7 +219,9 @@ export function countLibraryPlanStats(cfg: FetchConfig): {
     .get(cutoff) as any;
   const attempted = Number(row?.attempted ?? 0);
   const cooled = Number(row?.cooled ?? 0);
-  return { total, attempted, cooled, pending: Math.max(0, total - cooled) };
+  const result = { total, attempted, cooled, pending: Math.max(0, total - cooled) };
+  planStatsCache = { key: cacheKey, cooldownDays, at: now, result };
+  return { ...result };
 }
 
 /**
