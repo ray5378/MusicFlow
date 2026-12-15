@@ -112,7 +112,7 @@ networks: {}
 | 仓库 | 类型 | 作用 |
 |------|------|------|
 | [mf-ma](https://github.com/ray5378/mf-ma) | Music Assistant sidecar 镜像 | 官方 MA 镜像原样不动，启动前注入一层薄兼容 shim，承担 MF 的设备推流（AirPlay / DLNA / Sendspin） |
-| [hass-musicflow](https://github.com/ray5378/hass-musicflow) | HACS 集成 | 将 DLNA 设备与播放组变为 `media_player` 实体 |
+| [hass-musicflow](https://github.com/ray5378/hass-musicflow) | HACS 集成 | 将所有 MF 接入的播放器与播放组变为 `media_player` 实体 |
 | [hass-musicflow-card](https://github.com/ray5378/hass-musicflow-card) | HACS 前端卡片 | HA 原生风格媒体卡片，全面接入本项目媒体功能，需搭配上面的 HACS 集成使用 |
 
 **mf-ma** 是基于官方 [Music Assistant](https://github.com/music-assistant/server) 镜像构建的 sidecar：MA 升级时只需替换基础镜像 tag 重新构建，MusicFlow 主镜像无需改动。shim 让 MA 通过 MF 的 `/rest/membuf/` 接口取流，同时保留 MA 自身的「解码 → DSP → 编码」输出链路。按 `SPEC.md` 的口径，MA 是 MF 唯一的播放器推流后端，MF 自身不直接向设备推流。
