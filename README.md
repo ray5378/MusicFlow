@@ -24,6 +24,8 @@ services:
     image: ghcr.io/ray5378/musicflow:latest
     container_name: musicflow
     restart: always
+    # 需要以指定用户身份运行时取消注释(默认跟随容器当前身份,无需再写 PUID/PGID):
+    # user: "1000:1000"
     # 网络:推荐 host 模式(mDNS 自动发现、MA 默认 127.0.0.1 回连直接可用)。
     # 非强制:也可删掉本行改用端口映射,此时不能自动发现,手动填写各端地址即可:
     #   ports:
