@@ -24,6 +24,9 @@ services:
     image: ray5378/musicflow:latest
     container_name: musicflow
     restart: always
+    # 关停宽限:Docker 发 SIGTERM 后最多等 30s 让应用下发设备 TEARDOWN / 停传输,超时才 SIGKILL。
+    # 应用自身优雅退出约 5s;此值给 MA 断连等收尾留余量,别设太小以免投屏设备残留会话。
+    stop_grace_period: 30s
     # 注意:mDNS/SSDP 服务发现依赖多播,必须使用 host 网络模式。
     # host 网络仅 Linux 支持;Docker Desktop(macOS/Windows)上多播不可用。
     network_mode: host
@@ -46,7 +49,11 @@ services:
       #   plugins/          —— 外置插件
       #   .jwt-secret       —— 自动生成的 JWT 密钥
       - ./data:/app/backend/data
-      # 容器时区:镜像无 tzdata,需挂载宿主机时区文件(TZ 环境变量仅对应用层生效)
+      # 容器时区:镜像无 tzdata,需挂载宿主机时区文件。
+      #   /etc/localtime         —— 系统默认时区(date 等命令/C 库)
+      #   /usr/share/zoneinfo    —— 完整时区库,让 TZ=Asia/Shanghai 在系统层可被解析;
+      #                             应用层的 toLocaleString 等也依赖它
+      # 只挂 TZ 环境变量不挂这两项,原生层时区会回退到 UTC。
       - /etc/localtime:/etc/localtime:ro
       - /usr/share/zoneinfo:/usr/share/zoneinfo:ro
       # 本地音乐目录(默认开启):宿主 ./local/music 挂到容器 /local/music。
