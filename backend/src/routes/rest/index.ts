@@ -641,10 +641,15 @@ restRoutes.get("/getArtists", permMiddleware(PERM.LIBRARY_BROWSE), (c) => {
   }
   // 8.4MB 大包(15.3 万曲库 240 实测 271ms):支持条件 GET —— 命中 If-None-Match
   // 返回 304,重复拉取不再传输整包。响应内容与 c.json 完全一致。
-  const payload = JSON.stringify(ok({ artists: { ignoredArticles: "The An A Die Das Ein Eine Les Le La", index: Array.from(indexMap.entries()).map(([name, artist]) => ({ name, artist })) } }));
-  const etag = `W/"${createHash("sha1").update(payload).digest("base64url")}"`;
-  if (c.req.header("if-none-match") === etag) return c.body(null, 304, { ETag: etag });
-  return c.body(payload, 200, { "content-type": "application/json; charset=utf-8", ETag: etag });
+  const body = ok({ artists: { ignoredArticles: "The An A Die Das Ein Eine Les Le La", index: Array.from(indexMap.entries()).map(([name, artist]) => ({ name, artist })) } });
+  // artistToID3 的 starred 时间戳每次请求都 new Date() 生成,直接哈希会让 ETag 永远
+  // 变化(240 实测二次带 If-None-Match 仍 200/8.4MB)。只对哈希把 starred 时间戳
+  // 归一化:元数据或收藏关系变化会增删 starred 键本身,ETag 仍随之改变。
+  const etagSource = JSON.stringify(body).replace(/"starred":"[^"]*"/g, '"starred":"*"');
+  const etag = `W/"${createHash("sha1").update(etagSource).digest("base64url")}"`;
+  const inm = (c.req.header("if-none-match") || "").split(",").map(s => s.trim());
+  if (inm.includes(etag)) return c.body(null, 304, { ETag: etag });
+  return c.body(JSON.stringify(body), 200, { "content-type": "application/json; charset=utf-8", ETag: etag });
 });
 
 restRoutes.get("/getArtist", permMiddleware(PERM.LIBRARY_BROWSE), (c) => {
