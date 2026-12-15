@@ -37,6 +37,24 @@ export function normalizePlatform(raw: string | undefined | null): string {
   return PLATFORM_ALIAS[s] ?? s;
 }
 
+/** 平台短码 → 库内 source 长名（与 PLATFORM_ALIAS 互逆）；未知平台原样返回。 */
+const PLATFORM_LONG_NAME: Record<string, string> = {
+  wy: "netease",
+  qq: "qq",
+  kg: "kugou",
+  kw: "kuwo",
+  mg: "migu",
+  bili: "bilibili",
+  xmly: "ximalaya",
+};
+
+/** 平台标识归一化：短码 → 库内长名；未知平台原样返回（小写、去空白）。 */
+export function canonicalPlatformName(raw: string | undefined | null): string {
+  const s = String(raw ?? "").trim().toLowerCase();
+  if (!s) return "";
+  return PLATFORM_LONG_NAME[s] ?? s;
+}
+
 /** 取 extra 里第一个「有非空值」的键（键名大小写不敏感，忽略空白值）。 */
 function extraStr(extra: Record<string, string> | undefined, ...keys: string[]): string | undefined {
   if (!extra || typeof extra !== "object") return undefined;

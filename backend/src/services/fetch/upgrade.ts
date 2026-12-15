@@ -31,6 +31,7 @@ import type { QualityConfig } from "./types.js";
 import { effectiveBitrateKbps } from "./quality.js";
 import { ensureDownloadSource } from "./source.js";
 import { createFetchJob, type FetchJobRecord } from "./jobStore.js";
+import { canonicalPlatformName } from "../plugin/sourcePlatforms.js";
 
 /** 压缩无损容器（码率下限 = fakeLosslessMinEffBitrate = 700）。 */
 export const LOSSLESS_COMPRESSED_CONTAINERS: string[] = ["flac", "alac", "ape"];
@@ -430,17 +431,6 @@ function mergeUpgradeSourceData(it: UpgradePlanItem): Record<string, unknown> {
 
 // ==================== 洗版成功后的来源回写（source_data 反映实际取链）====================
 
-/** 候选平台短码 → 库内 source 长名（与 `sourcePlatforms.ts` 的 PLATFORM_ALIAS 互逆）。 */
-const SOURCE_LONG_NAME: Record<string, string> = {
-  wy: "netease",
-  qq: "qq",
-  kg: "kugou",
-  kw: "kuwo",
-  mg: "migu",
-  bili: "bilibili",
-  xmly: "ximalaya",
-};
-
 /** 实际取链的插件/平台（orchestrator 的 chosen 摘要）。 */
 export interface StreamOriginInfo {
   pluginId: string;
@@ -482,7 +472,7 @@ export function rewriteSourceDataForOrigin(
   const pluginId = String(origin?.pluginId ?? "").trim();
   if (!pluginId) return null;
   const rawPlatform = String(origin?.platform ?? "").trim().toLowerCase();
-  const platform = rawPlatform ? (SOURCE_LONG_NAME[rawPlatform] ?? rawPlatform) : "";
+  const platform = canonicalPlatformName(rawPlatform);
   const remoteId = originRemoteIdOf(origin.candidateId);
 
   let old: Record<string, unknown> = {};
