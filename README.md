@@ -21,22 +21,14 @@ docker compose up -d
 ```yaml
 services:
   musicflow:
-    image: ray5378/musicflow:latest
+    image: ghcr.io/ray5378/musicflow:latest
     container_name: musicflow
     restart: always
     # 注意:mDNS/SSDP 服务发现依赖多播,必须使用 host 网络模式。
     # host 网络仅 Linux 支持;Docker Desktop(macOS/Windows)上多播不可用。
     network_mode: host
     environment:
-      # 可选:JWT 签名密钥。留空则首次启动自动生成并保存到数据目录 .jwt-secret(重启稳定)。
-      - JWT_SECRET=${JWT_SECRET:-}
       - TZ=Asia/Shanghai
-      - UV_USE_IO_URING=0
-      # 可选:V8 堆上限(MB)。默认不设;内存紧张的机器可设 256 及时压堆。
-      # - NODE_OPTIONS=--max-old-space-size=256
-      # 可选:覆盖渲染器回拉流地址的基地址。默认从请求 Host 头自动探测;
-      # 反代/多网卡导致探测错误时设置此项。
-      # - DLNA_BASE_URL=http://192.168.1.100:46400
     volumes:
       # 数据与缓存目录(宿主 ./data 挂到容器 /app/backend/data,与镜像 entrypoint 一致):
       #   musicflow.db      —— SQLite 主库(歌曲/歌单/设置)
@@ -46,6 +38,21 @@ services:
       #   plugins/          —— 外置插件
       #   .jwt-secret       —— 自动生成的 JWT 密钥
       - ./data:/app/backend/data
+      # 平台/在线封面缓存独立挂载(优先级高于 ./data 内同名子目录,便于单独存放/清缓存):
+      - ./online-covers:/app/backend/data/online-covers
+      # 歌词文件独立挂载(优先级同上,便于单独清空):
+      - ./online-lyrics:/app/backend/data/online-lyrics
+      # 下载 / 洗版目录(三个容器内路径均为服务端默认值,启动时自动注册为媒体源并做可写性预检):
+      #   /MUSIC/DOWNLOAD      —— 下载成品目录 → 媒体源「已下载流媒体音质」
+      #   /MUSIC/DOWNLOADCACHE —— 下载缓存/半成品(下载中的临时文件、待转码文件);
+      #                           容器每次启动会自动清空,请单独放一个可随时重建的目录,
+      #                           且必须与 /MUSIC/DOWNLOAD 互不为祖先(否则半成品会被当成品入库)
+      #   /MUSIC/LOSSLESS      —— 洗版成品目录(无损替换后的曲目) → 媒体源「已下载无损音质」
+      # 容器内挂载点必须保持上述默认路径;若在「下载配置」里改过
+      # downloadRoot / cacheRoot / losslessRoot,挂载点要跟着一起改。
+      - ./MUSIC/DOWNLOAD:/MUSIC/DOWNLOAD
+      - ./MUSIC/DOWNLOADCACHE:/MUSIC/DOWNLOADCACHE
+      - ./MUSIC/LOSSLESS:/MUSIC/LOSSLESS
       # 容器时区:镜像无 tzdata,需挂载宿主机时区文件。
       #   /etc/localtime         —— 系统默认时区(date 等命令/C 库)
       #   /usr/share/zoneinfo    —— 完整时区库,让 TZ=Asia/Shanghai 在系统层可被解析;
@@ -53,31 +60,6 @@ services:
       # 只挂 TZ 环境变量不挂这两项,原生层时区会回退到 UTC。
       - /etc/localtime:/etc/localtime:ro
       - /usr/share/zoneinfo:/usr/share/zoneinfo:ro
-      # 本地音乐目录(默认开启):宿主 ./local/music 挂到容器 /local/music。
-      # 把你的音乐文件放到宿主机的 ./local/music 目录,容器内即 /local/music。
-      # 在「媒体源管理 → 添加媒体源 → 类型选本地目录」时,
-      # 本地路径填 /local/music(容器内路径),必须与本挂载保持一致,否则读取不到。
-      - ./local/music:/local/music
-
-      # 下载 / 洗版目录(在线音源下载 + 洗版成品落盘;三个容器内路径均为服务端默认值,
-      # 启动时自动注册为媒体源并做可写性预检,配错会在启动日志给出修复指引):
-      #   /MUSIC/DOWNLOAD      —— 下载成品目录 → 媒体源「已下载流媒体音质」
-      #   /MUSIC/DOWNLOADCACHE —— 下载缓存/半成品(下载中的临时文件、待转码文件);
-      #                           容器每次启动会自动清空其内容,请单独放一个可随时重建的目录,
-      #                           且必须与 /MUSIC/DOWNLOAD 互不为祖先(否则半成品会被扫描器当成品入库)
-      #   /MUSIC/LOSSLESS      —— 洗版成品目录(无损替换后的曲目) → 媒体源「已下载无损音质」
-      # 宿主机侧路径按需替换,容器内挂载点必须保持上述默认路径;若在「下载配置」里改过
-      # downloadRoot / cacheRoot / losslessRoot,挂载点要跟着一起改。
-      - ./download:/MUSIC/DOWNLOAD
-      - ./downloadcache:/MUSIC/DOWNLOADCACHE
-      - ./lossless:/MUSIC/LOSSLESS
-
-      # 可选:平台/在线封面缓存(online-covers)独立挂到宿主机大磁盘。
-      # 默认它在上面的 ./data 卷内,无需配置;想单独存放/单独清缓存时,
-      # 取消注释并把宿主机路径换成你的目录(优先级高于 ./data 内的同名子目录):
-      # - ./online-covers:/app/backend/data/online-covers
-      # 可选:歌词文件(online-lyrics)同理可独立挂载/单独清空:
-      # - ./online-lyrics:/app/backend/data/online-lyrics
 
 networks: {}
 ```
