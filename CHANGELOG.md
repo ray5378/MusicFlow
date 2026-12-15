@@ -2,6 +2,12 @@
 
 本文件记录各版本的主要变更。版本号遵循语义化版本，仅在打 `vX.Y.Z` tag 时由 CI 构建并发布（产物：Docker 镜像）。
 
+## [5.1.21] - 2026-12-16
+
+### Fix 核心插件化守卫：平台短码映射迁至插件层
+
+- `upgrade.ts` 中 `rewriteSourceDataForOrigin` 的候选平台短码 → 库内 source 长名映射原为硬编码，触发 CI `check-core` 规则 A（核心代码不得出现平台/provider 标识）。现将短码→长名映射迁至 `services/plugin/sourcePlatforms.ts` 的 `canonicalPlatformName()`（插件层，与既有 `normalizePlatform` 互逆），`upgrade.ts` 改为调用该函数，运行时行为不变。
+
 ## [5.1.20] - 2026-12-16
 
 ### Perf 整体性能优化第一批（搜索 / 风格 / 艺人 / 歌词 / 启动 / 前端分包）
