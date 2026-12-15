@@ -24,9 +24,6 @@ services:
     image: ray5378/musicflow:latest
     container_name: musicflow
     restart: always
-    # 关停宽限:Docker 发 SIGTERM 后最多等 30s 让应用下发设备 TEARDOWN / 停传输,超时才 SIGKILL。
-    # 应用自身优雅退出约 5s;此值给 MA 断连等收尾留余量,别设太小以免投屏设备残留会话。
-    stop_grace_period: 30s
     # 注意:mDNS/SSDP 服务发现依赖多播,必须使用 host 网络模式。
     # host 网络仅 Linux 支持;Docker Desktop(macOS/Windows)上多播不可用。
     network_mode: host
