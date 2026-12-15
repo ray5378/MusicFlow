@@ -14,7 +14,7 @@ docker compose up -d
 
 访问 `http://<机器IP>:46400`，首次启动自动创建管理员 `admin / admin`（登录后强制改密）。
 
-> 服务发现依赖 SSDP/mDNS 多播，需使用 `network_mode: host`（仅 Linux 支持）；投屏交付由 mf-ma 接管。
+> 推荐使用 `network_mode: host`（mDNS 自动发现、MA 默认 `127.0.0.1` 回连直接可用，仅 Linux 支持）。非强制：也可改用 `ports` 端口映射（如 `46400:46400`），此时自动发现失效，手动填写各端地址即可。
 
 完整的 `docker-compose.yml`（可变量根据实际路径替换）：
 
@@ -24,9 +24,10 @@ services:
     image: ghcr.io/ray5378/musicflow:latest
     container_name: musicflow
     restart: always
-    # 注意:必须用 host 网络。① MF 广播 _musicflow._tcp 供 HA 集成自动发现(依赖多播);
-    # ② MF-MA 回连 MF 音乐源默认走 127.0.0.1:46400,须与 MF 同处 host 网络才通。
-    # (设备推流的 SSDP/SOAP 已全部交给 MF-MA,MF 自身不再做。)
+    # 网络:推荐 host 模式(mDNS 自动发现、MA 默认 127.0.0.1 回连直接可用)。
+    # 非强制:也可删掉本行改用端口映射,此时不能自动发现,手动填写各端地址即可:
+    #   ports:
+    #     - 46400:46400
     # host 网络仅 Linux 支持;Docker Desktop(macOS/Windows)上多播不可用。
     network_mode: host
     environment:
@@ -38,7 +39,6 @@ services:
       #   online-covers/    —— 平台/在线封面缓存(web 歌曲、歌单导入、按需获取 A/B)
       #   online-lyrics/    —— 插件获取并落库的歌词文件(按需获取 A/B、批量补全 C)
       #   plugins/          —— 外置插件
-      #   .jwt-secret       —— 自动生成的 JWT 密钥
       - ./data:/app/backend/data
       # 平台/在线封面缓存独立挂载(优先级高于 ./data 内同名子目录,便于单独存放/清缓存):
       - ./online-covers:/app/backend/data/online-covers
@@ -65,8 +65,6 @@ services:
 
 networks: {}
 ```
-
-> CORS 来源白名单与播放历史保留天数已改为在 Web 前端设置页配置，不再通过 compose 环境变量设置（对应配置项 `app.corsOrigins` / `app.playHistoryRetentionDays`）。
 
 ## 功能概览
 
