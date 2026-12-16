@@ -1,7 +1,7 @@
 # MusicFlow 外置插件开发指南（PLUGIN\_DEV）
 
 > 适用版本：MusicFlow **沙箱运行时（QuickJS/WASM）1.3.0+**；核心按 `manifest.capabilities` 分发，**不写死任何插件名**。
-> 当前主项目主线 **v3.0.x**（沙箱运行时自 1.3.0 起）；配套实例插件 `go-music-dl` 需后端 **≥ 1.7.39**（`longRunning` / 异步任务通道）。
+> 当前主项目主线 **v5.1.x**（本次校对基线 **v5.1.27**；沙箱运行时自 1.3.0 起，`longRunning` 需后端 ≥ 1.7.39，`longRunningInMain` 需 ≥ 4.0.76）；配套实例插件 `go-music-dl` 需后端 **≥ 1.7.39**。
 > 目标：教你自己写一个 drop-in 插件，丢进 `data/plugins/<id>/` 即可被后端加载，**无需改任何核心代码**。
 
 ***
@@ -55,9 +55,9 @@ globalThis.__mfPlugin = {
 | `id`                                                     | ✅  | 全局唯一，正则 `^[a-zA-Z0-9][a-zA-Z0-9-]*$`，且必须与目录名一致。                                                                                                                                                                                                                                                                    |
 | `name`                                                   | ✅  | 展示名（插件页显示）。                                                                                                                                                                                                                                                                                                        |
 | `version`                                                | ✅  | 插件版本，语义化版本串。**必须与 plugin.json 的 version 一致**，否则拒绝加载。                                                                                                                                                                                                                                                               |
-| `type`                                                   | ✅  | `"source" \| "importer" \| "recommender" \| "sync" \| "lyrics" \| "cover" \| "metadata" \| "renderer" \| "scrobbler" \| "artist" \| "core" \| "playerPage"` 之一。`core` 为服务端内置行为开关（配置面在插件、逻辑在核心），`playerPage` 为播放器页模块提供者，均一般只用于内置插件。                                                          |
-| `capabilities`                                           | ✅  | 非空数组，声明本插件提供的能力（见 §4，**沙箱据此白名单暴露 impl 方法**）。                                                                                                                                                                                                                                                                       |
-| `configSchema`                                           | ✅  | 数组（可为空 `[]`）。描述插件配置项，自动渲染成插件页表单。                                                                                                                                                                                                                                                                                   |
+| `type`                                                   | ✅  | `"source" \| "importer" \| "recommender" \| "sync" \| "lyrics" \| "cover" \| "metadata" \| "renderer" \| "scrobbler" \| "artist" \| "core" \| "playerPage"` 之一。`core` 与 `playerPage` 为**内置专用类型**（`BUILTIN_ONLY_TYPES`），外置插件声明会被 `validateManifest` 直接拒绝；`core` 为服务端内置行为开关（配置面在插件、逻辑在核心），`playerPage` 为播放器页模块提供者。 |
+| `capabilities`                                           | ✅  | 非空数组，声明本插件提供的能力（见 §4，**沙箱据此白名单暴露 impl 方法**）。外置插件**不可声明内置专用能力**（`BUILTIN_ONLY_CAPABILITIES`：`comboPlaylist` `metadataProvider` `renderer` `songGroup` `importGate` `streamFallback` `searchFallback` `preProbe` `playPreference` `playerPage`）；遗留标记能力 `lyrics` / `webRotation` 仅保留兼容语义，声明不暴露方法。 |
+| `configSchema`                                           | ✅  | 数组（可为空 `[]`）。描述插件配置项，自动渲染成插件页表单；校验规则：字段 `key` 非空且唯一、`type` ∈ 11 种字段类型（见 §3.1）。 |
 | `description`                                            | ⬜  | 描述。                                                                                                                                                                                                                                                                                                                |
 | `i18n` ⭐                                                 | ⬜  | **插件侧 i18n 字典**：`{ zh?, en? }`，按界面语言覆盖 `name / description / platformLabels / groups / configSchema` 各字段的 `label / help / options` 文案（见 §3.4）。默认文案即中文，故 **zh 可省略、只须补 en**；未声明语言或缺词自动回退默认文案，完全向后兼容。                                                                                                                 |
 | `permissions`                                            | ⬜  | 字符串数组，声明本插件需要的权限（见 §6）。不声明则无受控能力可用。                                                                                                                                                                                                                                                                                |
@@ -66,19 +66,22 @@ globalThis.__mfPlugin = {
 | `recommendPrefix`                                        | ⬜  | source 插件专用：每日推荐歌单 URL 前缀。                                                                                                                                                                                                                                                                                         |
 | `recommendDisabledWhen` | ⬜ | 推荐类插件专用：首页推荐被配置关闭的判定规则 `{ key, values }` —— 配置项 `key` 为数组时包含 `values` 任一项（或标量等于其中一项）即视为关闭。核心据此在 `GET /v1/recommend` 同步返回 `{ channels: [], disabled: true }`（不显示「后台准备中」占位、不进入失败退避）；插件也可在 `recommend()` 运行时返回 `{ channels: [], disabled: true }` 表达同一语义。 |
 | `dailyTag`                                               | ⬜  | recommender 插件专用：每日推荐歌单标识 TAG（OpenSubsonic 等据此识别「今日推荐」）。                                                                                                                                                                                                                                                           |
-| `homePlaylistId`                                         | ⬜  | recommender 插件专用：该插件在首页展示时对应的固定歌单 id（如「ListenBrainz」=`pl-lb-recommend`）。声明后插件才有资格参与「首页固定卡」自治（见 §4.12）。                                                                                                                                                                                                             |
+| `homePlaylistId`                                         | ⬜  | recommender 插件专用：该插件在首页展示时对应的固定歌单 id（如「ListenBrainz」=`pl-lb-recommend`）。声明后插件才有资格参与「首页固定卡」自治（见 §4.3「首页固定卡」）。                                                                                                                                                                                                             |
 | `platformLabels`                                         | ⬜  | source 插件专用：平台 slug → 展示名 映射（如 `{ netease: "网易云", qq: "QQ 音乐" }`）。核心搜索结果据此显示平台中文名，**不再内置平台词典**——新增平台只需在插件里加一项。                                                                                                                                                                                                     |
 | `sourcePreference`                                       | ⬜  | source 插件专用：流兜底搜索的源排序偏好数组（越靠前越优先）。核心按此对兜底候选排序，缺省按插件返回顺序。                                                                                                                                                                                                                                                           |
 | `minAppVersion`                                          | ⬜  | 要求的最低 App 版本；低于此版本会被跳过（沙箱运行时自 **1.3.0** 起）。                                                                                                                                                                                                                                                                        |
-| `longRunning`                                            | ⬜  | 方法级长耗时预算（毫秒）：`{ methodName: ms }`。声明的方法在沙箱调用时使用该预算（**上限 600000 = 10 分钟**），否则维持默认 15s 看门狗。用于拉取平台/外网歌单等慢网络操作（如 `go-music-dl` 的 `runDailyJob`/`playlistSongs`）。需后端 **≥ 1.7.39** 才生效，老后端会静默退化到 15s 并可能超时。**同时自动**在配置页注入「允许并行执行」开关（`batchParallel`，默认关，见 §3.3）：关 → 本插件的批量任务始终参与全局队列串行执行；开 → 被计入全局并发上限，可与其它开启该开关的插件并行执行。 |
+| `longRunning`                                            | ⬜  | 方法级长耗时预算（毫秒）：`{ methodName: ms }`。声明的方法在沙箱调用时使用该预算（**上限 600000 = 10 分钟**），否则维持默认 **20s** 看门狗（`INVOKE_TIMEOUT_MS`）。用于拉取平台/外网歌单等慢网络操作（如 `go-music-dl` 的 `runDailyJob`/`playlistSongs`）。需后端 **≥ 1.7.39** 才生效，老后端会静默退化到其默认预算（旧版 15s）并可能超时。**同时自动**在配置页注入「允许并行执行」开关（`batchParallel`，默认关，见 §3.3）：关 → 本插件的批量任务始终参与全局队列串行执行；开 → 被计入全局并发上限，可与其它开启该开关的插件并行执行。 |
 | `longRunningInMain`                                      | ⬜  | **已声明在 `longRunning` 里、但必须留在主线程执行**的方法名数组。`longRunning` 一个字段同时承担「放宽预算 + 软看门狗（await 网络不计时）」与「路由到 worker 线程」两个语义，而 worker 下 `host.jsenv` 子环境不可用（一律 UNSUPPORTED）——依赖 jsenv 的插件（如需要嵌套执行第三方脚本的音源插件）因此死结：声明 `longRunning` 就跑不了 jsenv，不声明就只有默认墙钟预算且 await 网络也计时。本字段把两个语义解开：列出的方法照常拿到 `longRunning` 的预算与软看门狗，但强制走主线程 `this.invoke`；未列入 `longRunning` 的方法名填在这里**无效**（仍走默认预算，不会凭空放宽）。当它覆盖了全部 `longRunning` 键时，该插件**不再创建 worker 线程**。需后端 **≥ 4.0.76**，老后端忽略该字段（行为同未声明，longRunning 照旧路由 worker）。 |
 | `schedules`                                              | ⬜  | **定时能力声明**。指示本插件是否参与「每日定时同步 / 容器启动补拉」两条自动调度管线（见 §3.2）。取值 `true` / `false` / 对象 / 缺省（缺省按能力自动推断）。**涉及歌单能力的插件应显式声明它**。                                                                                                                                                                                                |
 | `documentation`                                          | ⬜  | **Markdown 字符串**，插件详情页的「功能介绍 + 处理逻辑」说明（用户点「详情」看到的内容）。建议每个插件都写：功能一句话 + 处理逻辑（数据来源 / 触发时机 / 边界）。未提供时前端按能力自动生成通用说明。                                                                                                                                                                                                    |
 | `author` / `homepage` / `icon` / `license` / `updateUrl` | ⬜  | 元数据，市场页展示。                                                                                                                                                                                                                                                                                                         |
-| `defaultEnabled`                                         | ⬜  | 外置插件默认 `false`（用户手动开启）。                                                                                                                                                                                                                                                                                            |
+| `defaultEnabled`                                         | ⬜  | 插件首次播种时的默认启用状态。外置插件**缺省为 `false`**（装入后需用户手动开启）；manifest 可显式声明 `true`（如官方榜单/图表类插件）；内置插件在 `builtins.ts` 中统一声明为 `true`。 |
+| `protocols`                                              | ⬜  | renderer 插件专用：本插件负责的协议标识（开放字符串数组，如 `["dlna"]`）；缺省不过滤（保持旧行为）。 |
+| `playerCapabilities`                                     | ⬜  | renderer 插件专用：播放器能力位声明（`RendererCapability` 开放集合，如切换曲目/暂停/音量/进度）；缺省 = 按现状全支持。 |
+| `builtinTagSource`                                       | ⬜  | 元数据/封面/歌词 provider 专用：声明自身为「内置标签来源」。核心只认本字段（不写死插件名）：由它下载期写入的标签会在落盘后记入「标签修复完成标记」，后续标签修复命中标记即跳过。外置插件默认不声明。 |
 | `recommendCacheTtlSeconds`                               | ⬜  | recommender 插件专用：核心侧 `recommendLocal()` 结果按插件 id 的缓存 TTL（秒）。>0 时 TTL 内复用、不再每次跨沙箱；缺省/0 表示不缓存（如内置「本地随机」每次重洗）。                                                                                                                                                              |
 | `homePlaylistIds`                                        | ⬜  | recommender 插件专用（可选）：多首页卡声明 `[{ id, name, showOnHomeKey, positionKey }]`；`id` 为固定歌单 id，`name` 为卡名，`showOnHomeKey`/`positionKey` 为该卡在 `configSchema` 中对应的显隐/位次字段名。仅声明单数 `homePlaylistId` 时等价于单元素卡。                                                                                                                                     |
-| `playerPageOnly`                                         | ⬜  | 仅提供播放器页模块、不参与任何播放解析的插件（客户端/群组内置）声明为 `true`；`getEnabledRendererPlugins` 与播放目标解析会过滤掉这类插件（见 `PLUGIN_ARCHITECTURE.md` §20.6.2）。                                                                                                                                                    |
+| `playerPageOnly`                                         | ⬜  | 仅提供播放器页模块、不参与任何播放解析的插件（客户端/群组内置）声明为 `true`；`getEnabledRendererPlugins` 与播放目标解析会过滤掉这类插件（见 `PLUGIN_ARCHITECTURE.md` §1 / §6）。                                                                                                                                                    |
 | `downloadUrl`                                            | ⬜  | 插件安装包/规范下载地址（元数据，市场与 `installPlugin(downloadUrl)` 使用）。                                                                                                                                                                                                                                                       |
 
 > 发布到官方市场的插件，`plugin.json` 与 `index.js` 里的 manifest **必须逐字段一致**（`check.mjs` 会校验 id/version/capabilities）。
@@ -202,6 +205,8 @@ globalThis.__mfPlugin = {
 > - **测试桩也受此约束**：任何要验证播放（`stream-remote` / 在线源「搜索即播」）的桩插件，`manifest.capabilities` 必须包含 `stream`，且 `create(host)` 必须返回 `streamUrl`。忘记声明会得到「is not a function」这种令人困惑的报错，而不是「插件未实现」。
 >
 > 校验脚本 `scripts/check.mjs` 会反向检查「有方法但没声明能力」并警告，但**不会**拦截「声明了能力但方法因 capability 缺失而没暴露」——那只在运行时表现为调用失败。所以：能力与方法必须成对声明。
+>
+> **内置专用能力**（`BUILTIN_ONLY_CAPABILITIES`）：`comboPlaylist` `metadataProvider` `renderer` `songGroup` `importGate` `streamFallback` `searchFallback` `preProbe` `playPreference` `playerPage` —— 外置插件声明即被 `validateManifest` 拒绝（这些能力的实现由内置插件 + 核心提供）。**遗留标记能力**：`lyrics` / `webRotation`（`LEGACY_MARKER_CAPABILITIES`）不在 `CAP_METHODS` 中，声明不会暴露任何方法（歌词请改用 `lyricProvider`）。
 
 ### 4.0 通用调用约定
 
@@ -209,7 +214,7 @@ globalThis.__mfPlugin = {
 - 只有 **`searchLyrics` / `searchCover` / `onPlay` / `onScrobble`** 这四个方法核心以 `(host, …)` 调用，沙箱门面按 `STRIP_HOST_FIRST`（`sandbox.ts`）**剥掉第一个 host 参数**——插件侧用 `create(host)` 闭包捕获的 `host`（始终实时）即可。
 - **其余方法（含 `artistInfo` 的 `fetchArtistInfo`）核心直接以业务参数调用**（如 `fetchArtistInfo(name)`），**不会**传 host。
 
-- **同步方法**：`streamUrl` / `lyricUrl` / `canHandle` / `canHandleFile` 是纯同步的（构造 URL / 判断 URL 是否可处理），**不得发起网络**。
+- **同步方法**：`streamUrl` / `canHandle` / `canHandleFile` 是纯同步的（构造 URL / 判断 URL 是否可处理），**不得发起网络**；`resolveStream` / `inspectSong` 为异步可选方法（声明 `stream` 后暴露）。
 
 - **批量/慢方法**：拉取平台/外网的方法（如 `runDailyJob` / `playlistSongs` / `searchPlaylists` / `searchAlbums` / `searchSongs`）应在 `manifest.longRunning` 声明预算（需后端 ≥ 1.7.39）。
 
@@ -226,8 +231,8 @@ globalThis.__mfPlugin = {
 | `playlistSearch` | `searchPlaylists(config, {query, sources?})` → `{ playlists: RemotePlaylistShape[] }` | **歌单搜索**（核心 `/v1/playlist-search`）。                                                    |
 | `recommend`      | `recommend(config)` → `{ channels: [...] }`                                           | 每日推荐频道。                                                                                |
 | `playlistSongs`  | `playlistSongs(config, source, id)` → `{ songs, name }`                               | 拉取单个远程歌单的歌曲。                                                                           |
-| `stream`         | `streamUrl(config, song, range?)` → **string（纯同步）**                                   | 构造可播流地址；**不发起网络**。                                                                     |
-| `lyrics`         | —（**当前沙箱** **`CAP_METHODS`** **未映射此能力**，`lyricUrl` 不会被暴露到 impl）                       | ⚠️ 已废弃路径；请改用 `lyricProvider` → `searchLyrics`（见 §4.5）。声明 `lyrics` 但实际不会暴露任何方法，歌词会静默失效。 |
+| `stream`         | `streamUrl(config, song, range?)` → **string（纯同步）**；可选 `resolveStream(config, songLike)` → `Promise<string>`（纯 stream 源按平台 ID 直查直链，兜底跨插件换源/下载取链用）；可选 `inspectSong(config, songLike)`（探测候选可用性/元信息，未实现时核心静默降级） | 构造可播流地址；`streamUrl` **不发起网络**。`resolveStream`/`inspectSong` 为异步可选入口，声明 `stream` 即一并暴露 |
+| `lyrics`         | —（**遗留标记能力**，`CAP_METHODS` 无此映射，声明不会暴露任何方法）                       | ⚠️ 已废弃路径；请改用 `lyricProvider` → `searchLyrics`（见 §4.5）。 |
 | `webRotation`    | （由核心 purge 逻辑触发，无需方法）                                                                 | 回收不再被引用的 web 歌曲/封面。                                                                    |
 | `qrLogin`        | `startBind(params?) → QrPayload`；`pollBind(params, {sessionKey}) → {code: 801\|802\|800, ...}`；`cancelBind(params, {sessionKey})` | 扫码登录：后端 `POST /v1/plugins/:id/action` 门面调用（三道门禁：capability 声明 + 方法白名单 + makeImpl 实存）。`startBind` 返回 `{kind:"image"\|"url"\|"text", value, ttlSec, pollIntervalMs, sessionKey}`，后端归一化出 `imageDataUrl`，前端通用扫码弹窗直显（零编码逻辑）。 |
 
@@ -339,7 +344,7 @@ first-match-wins（首个返回非空结果的胜出）。封面下载与数据�
 | `albumSearch`       | `searchAlbums`               |
 | `recommend`         | `recommend`                  |
 | `playlistSongs`     | `playlistSongs`              |
-| `stream`            | `streamUrl`                  |
+| `stream`            | `streamUrl`, `resolveStream`, `inspectSong` |
 | `autoMatch`         | `search`                     |
 | `lyricProvider`     | `searchLyrics`               |
 | `coverProvider`     | `searchCover`                |
@@ -353,10 +358,12 @@ first-match-wins（首个返回非空结果的胜出）。封面下载与数据�
 | `localPlatformRecommend` | `runDailyJob`, `recommendLocal` |
 | `playlistCleanup`   | `runDailyJob`                |
 | `playlistSync`      | `runSyncJob`                 |
+| `qrLogin`           | `startBind`, `pollBind`, `cancelBind`, `status` |
 
 > 记住：**这张表就是「声明了某 capability，核心才会去找对应方法」的依据。** impl 上最终只保留「capability 要求 + 插件实际实现」的交集。
 >
-> 表里**没有** `lyrics` 与 `webRotation`：`lyrics`（老 `lyricUrl` 路径）在沙箱 `CAP_METHODS` 中**没有映射**，声明它不会暴露任何方法（歌词请走 `lyricProvider`）；`webRotation` 无需方法，由核心 purge 逻辑触发。
+> 另：`source` 类型额外自动纳入 `test`；所有插件可选实现 `health()`（主动健康探测，结果缓存 60s）。
+> 表里**没有** `lyrics` 与 `webRotation`：`lyrics` 是遗留标记能力，声明不会暴露任何方法（歌词请走 `lyricProvider`）；`webRotation` 无需方法，由核心 purge 逻辑触发。内置专用能力（§4 开头列出的 10 项）不在本表。
 
 ***
 
@@ -502,7 +509,7 @@ host.comm.broadcast({ type: "tick" });
 加载外置插件时：
 
 1. **QuickJS 沙箱（两层线程模型）**：外置插件代码跑在独立 QuickJS/WASM VM 里，拿不到 Node 能力。
-   - **主线程常驻 VM**：跑交互型调用（`search*` / `streamUrl` / `lyricUrl` / `canHandle` 等），15s 看门狗；内存上限 256MB（`setMemoryLimit` 硬上限，触顶 OOM 自动重建沙箱，重建预算 30s）、栈上限 1MB、中断处理器可切断死循环。
+   - **主线程常驻 VM**：跑交互型调用（`search*` / `streamUrl` / `canHandle` 等），默认 20s 看门狗（`INVOKE_TIMEOUT_MS`）；内存上限 256MB（`setMemoryLimit` 硬上限，触顶 OOM 自动重建沙箱）、栈上限 1MB、中断处理器可切断死循环；在途 host 调用上限 256（每波最多泵 64）。
    - **worker 线程（仅 `manifest.longRunning` 非空、且未被 `longRunningInMain` 全覆盖时按需创建，每插件最多一条）**：把批量/慢方法的计算挪出主线程 event loop（根治同步刷新时前端假死）。**懒创建 + 空闲释放**：插件加载、普通交互调用不建线程，首次 `longRunning` 方法调用才启动线程；最后一次批量调用结束且空闲超过 `SANDBOX_WORKER_IDLE_MS`（默认 5 分钟）后自动释放线程，下次调用按需重建。**worker 下 `host.jsenv` 子环境不可用**——需要在沙箱里嵌套执行第三方脚本（jsenv）的插件，必须把相关方法列进 `longRunningInMain` 强制留在主线程（见上表）。注意这是**线程隔离，不是进程隔离** —— 只隔离 V8 堆与事件循环，worker 存活期间其峰值内存不归还 OS（故空闲时直接释放整条线程）；`SANDBOX_WORKER_DISABLE=1` 可整体关闭，启动失败会自动回退主线程执行。
    - 真正的「峰值内存归还 OS」发生在**批量任务子进程**（`batch/runner.ts`，一次性 fork）；native 时代的「渲染器常驻子进程」（`services/rendererHost/`）已随 v5.1.0 的 MA-Only 迁移与 v5.1.2 的宿主清理删除，与插件沙箱无关。
 2. **路径白名单**：只能加载 `<data>/plugins/<id>/index.js`，路径穿越拒绝。
@@ -520,6 +527,15 @@ host.comm.broadcast({ type: "tick" });
    - `host.net` / `host.ws` 与 `host.http` 同级（需 `net` / `websocket` 权限），socket 有连接超时；
 
    - `host.jsenv` 子环境**只有标准 JS，没有** **`host.*`**——嵌套脚本无法触达宿主。
+
+8. **资源治理上限（v5.1.27 起，宿主强制）**：
+   - `host.command`：并发进程上限默认 **8**（`MF_MAX_PLUGIN_PROCS`）；`exec` 默认 30s / 16MB、`execFile` 不经 shell；`start` 的 `stdio:"ignore"`；`stop` / 插件 `dispose` 时 SIGKILL 全部子进程；
+   - `host.net` / `host.ws`：并发 socket 上限默认 **32**（`MF_MAX_PLUGIN_SOCKETS`）；TCP 连接默认 10s 超时；`dispose` 全部关闭；
+   - `host.jsenv`：子环境数量上限默认 **16**（`MF_MAX_JSENV_ENVS`），每个子环境内存 64MB；`dispose` 时 `disposeAll`；
+   - `host.http`：响应体上限 **20MB**；默认超时 20s，短接口 10s（上限 12s），可显式设置上限 60s；遇到 429 按指数退避（base 10s → 上限 10min，尊重 `Retry-After`），冷却期快速失败并写 `plugin_notices` 的 `http_rate_limited`；
+   - `host.songs`：`list({limit})` 1..2000（默认 200）、`search(query,{limit})` 1..200、`match(arr)` 数组 ≤2000；
+   - 生命周期：插件卸载/空闲驱逐/热重载或沙箱销毁时，宿主自动联动清理 jsenv / command / net / ws（插件无需也无法手动调用 dispose）；外置插件空闲超过 10 分钟（`MF_PLUGIN_IDLE_EVICT_MS`，下限 60s）自动卸载释放；
+   - worker 线程空闲 5 分钟释放（`SANDBOX_WORKER_IDLE_MS`），`SANDBOX_WORKER_DISABLE=1` 可整体关闭；`longRunning` 方法走**软看门狗**（连续 60s 无任何 host 调用完成才判 CPU 空转中断，`SANDBOX_CPU_IDLE_MS`）。
 
 ***
 
@@ -539,19 +555,30 @@ cp -r my-plugin backend/data/plugins/
 
 管理员「插件」页 →「插件市场」→「安装」，归档自动解压到 `data/plugins/<id>/` 并热加载。
 
-> 外置插件默认 `defaultEnabled: false`，必须手动启用。
+> 外置插件默认 `defaultEnabled: false`，必须手动启用（manifest 显式声明 `"defaultEnabled": true` 的插件例外）。
 
 ***
 
 ## 10. 官方外置插件（参考实现）
 
-| id             | 版本    | type      | capabilities                                                                                                                                                                    | 说明                                                                          |
-| -------------- | ----- | --------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------- |
-| `go-music-dl`  | 1.6.2 | source    | `search` / `playlistSearch` / `songSearch` / `albumSearch` / `recommend` / `playlistSongs` / `stream` / `webRotation` / `lyricProvider` / `coverProvider` / `recommendPlaylist` | 全网聚合（源+歌词+封面+推荐 四合一）；私人歌单经 `recommendPlaylist` 持久同步                         |
-| `listenbrainz` | 1.5.9 | scrobbler | `scrobbler` / `recommendPlaylist`                                                                                                                                               | **双功能**：播放记录上报（scrobbler）+ 协同过滤推荐歌单（recommendPlaylist，固定 `pl-lb-recommend`） |
-| `lastfm`       | 1.0.4 | scrobbler | `scrobbler` / `recommendPlaylist`                                                                                                                                               | 双功能：Last.fm 播放记录上报 + 推荐歌单                                                   |
+官方插件仓库共 **11 个**（`MusicFlow-plugins` 仓；各环境实际安装数以其 `data/plugins` 为准，如 240 生产某时点部署 9 个）：
 
-> `go-music-dl` 的歌词 / 封面能力随该外置 source 插件分发（`lyricProvider` / `coverProvider`），核心按能力遍历调用，不再内置独立的歌词/封面插件。
+| id | 版本 | type | capabilities | 说明 |
+|---|---|---|---|---|
+| `go-music-dl` | 1.7.1 | source | `search` / `playlistSearch` / `songSearch` / `albumSearch` / `recommend` / `playlistSongs` / `stream` / `webRotation` / `lyricProvider` / `coverProvider` / `recommendPlaylist` | 全网聚合（源+歌词+封面+推荐）；私人歌单经 `recommendPlaylist` 持久同步；`recommendDisabledWhen` 关闭首页推荐，`recommendCacheTtlSeconds: 120`，`longRunning` 覆盖慢方法 |
+| `lx-source` | 1.2.15 | source | `stream` | 纯 stream 源（洛雪取链，`resolveStream` 按平台 ID 直查直链）；`minAppVersion 4.0.84` |
+| `listenbrainz` | 1.5.14 | scrobbler | `scrobbler` / `recommendPlaylist` | 播放记录上报 + 协同过滤推荐歌单（`pl-lb-recommend`） |
+| `lastfm` | 1.0.9 | scrobbler | `scrobbler` / `recommendPlaylist` | 播放记录上报 + 推荐歌单 |
+| `apple-music` | 1.0.5 | recommender | `localPlatformRecommend` / `playlistSearch` / `playlistSongs` / `search` / `songSearch` | Apple Music 推荐与榜单 |
+| `daily-rec-platform` | 1.2.0 | recommender | `qrLogin` / `search` / `recommendPlaylist` | 平台每日推荐（扫码登录） |
+| `qq-chart` | 1.7.1 | recommender | `localPlatformRecommend` | QQ 音乐榜单（`defaultEnabled: true`） |
+| `netease-chart` | 1.7.1 | recommender | `localPlatformRecommend` | 网易云榜单（`defaultEnabled: true`） |
+| `kugou-chart` | 1.7.1 | recommender | `localPlatformRecommend` | 酷狗榜单（`defaultEnabled: true`） |
+| `huawei-chart` | 1.2.1 | recommender | `localPlatformRecommend` / `playlistSearch` / `playlistSongs` / `search` / `songSearch` | 华为音乐榜单（`defaultEnabled: true`） |
+| `playlist-cleaner` | 1.0.4 | sync | `playlistCleanup` | 低歌曲数歌单清理（默认关闭；v5.1.27 一次性迁移 `plugin.default_off_cleanup_v1` 置为关闭） |
+
+> `go-music-dl` 的歌词/封面能力随该外置 source 插件分发（`lyricProvider` / `coverProvider`），核心按能力遍历调用，不再内置独立的歌词/封面插件。内置 `tag-provider` 插件提供 metadata / cover / lyrics 三能力。
+> 各插件要求的最低后端版本以各自 `plugin.json` 的 `minAppVersion` 为准（多数当前为 `1.7.39` 及以上）。
 
 源码在 [ray5378/MusicFlow-plugins](https://github.com/ray5378/MusicFlow-plugins)，发布前跑 **该仓库的** `node scripts/check.mjs <id>`（当前仓库里的 `backend/scripts/check-builtins.mts` 只校验**内置**插件清单）。
 插件目录结构、打包（`pack.sh`）、Release 资产上传与 `registry.json` 登记的**完整发布流程见该仓库的
@@ -758,9 +785,12 @@ globalThis.__mfPlugin = {
 
 ***
 
-## 12. 健康追踪
+## 12. 健康追踪与用户提醒
 
-每个插件的核心调用都会记录成功/失败：0 失败 → green，1–2 → yellow，≥3 → red。状态在「插件」页「健康」列实时显示。
+- **健康记录**：每次插件调用的成功/失败会记录到 `plugin_health`。成功采用 **800ms 去抖合并落库**，失败**立即落库**；落库失败按指数退避重试（2s → 上限 60s，`MF_PLUGIN_HEALTH_RETRY_MS`），进程退出前 flush。
+- **状态**：0 失败 → `green`、1–2 → `yellow`、≥3 → `red`（`down`/`unknown` 为派生展示态）；连续失败 ≥3 且 `lastCheck` 在 2 分钟内时视为熔断（`isCircuitOpen`）。状态在「插件」页「健康」列显示。
+- **主动探测**：实现 `health()` 的插件可被 `GET /v1/plugins/health` → `pingAllHealth()` 主动 ping（单次 5s 超时，结果缓存 60s，**不写 `plugin_health`**；返回项带 `source: ping|record|none`）。
+- **用户可见提醒（`plugin_notices`）**：`host.notify.upsert({ key, level?, title?, message? })`（需 `notify` 权限）同 key 幂等更新、`host.notify.clear(key)` 删除；核心也会写系统级提醒（如 `http_rate_limited`）。level 仅 `info` / `warning` / `error`。
 
 ***
 
@@ -768,7 +798,7 @@ globalThis.__mfPlugin = {
 
 - **插件没出现？** 看启动日志里的 `[PLUGIN]` 行；被跳过会写明原因。
 
-- **改了插件要生效吗？** 不需要重启——`data/plugins` 变更触发热重载（释放旧沙箱、加载新代码）。
+- **改了插件要生效吗？** 不需要重启——`data/plugins` 变更触发热重载（800ms 去抖，**只增量重新发现变更的插件**，旧沙箱释放、新代码重新加载）；隐藏目录/文件（`.` 开头）被忽略，插件私有目录 `files/` 下的写入不触发重载。只有插件 `index.js` / `plugin.json` 等自身文件变更才重载。
 
 - **能覆盖内置插件吗？** 不能。内置/先注册者优先。
 

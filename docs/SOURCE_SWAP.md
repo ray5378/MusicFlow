@@ -5,6 +5,8 @@ MusicFlow 会**自动搜索同一插件提供的可播平台候选**,把这首�
 本机播放、DLNA 投屏、专辑/歌单远程曲、auto-match 导入共用同一套严格的
 「歌名 + 歌手」匹配规则。
 
+> **现行实现（v5.1.27 口径）**：换源逻辑在 `backend/src/services/source/online/streamFallback.ts`，由内置 config-only 插件 `core-stream-fallback`（`services/plugin/core/streamFallbackPlugin.ts`，可配 `enabled` / `durationTolerance` 等）开关与容差控制；所有导入/匹配统一经导入命中门禁 `core-import-gate`（`passesImportGate` / `crossVerifySongs`，见 `SPEC.md` §1.6.2）。插件侧不复制换源/门禁逻辑，核心自动生效（插件零接入）。
+
 ## 触发条件
 
 以下播放链路在原源失败(`404` / `403` / `>=500`)时触发换源:
@@ -69,6 +71,8 @@ MusicFlow 会**自动搜索同一插件提供的可播平台候选**,把这首�
 
 - 匹配核心:`backend/src/services/plugin/shared.ts` — `normalizeTitleStrict`
 - 换源逻辑:`backend/src/services/source/online/streamFallback.ts` — `findFallbackStream` / `ensurePlayableStream` / `resolveRemoteStreamUrl`（出流前裁决，P2-7）
+- 换源开关/容差:`backend/src/services/plugin/core/streamFallbackPlugin.ts`（内置 `core-stream-fallback` 插件配置）
+- 导入门禁:`backend/src/services/plugin/core/importGate.ts`（内置 `core-import-gate` 插件，`passesImportGate` / `crossVerifySongs`；见 `SPEC.md` §1.6.2）
 - auto-match 导入:`backend/src/services/source/online/match.ts` — `scoreCandidate` / `searchBestMatch`
 - 出流:`backend/src/routes/rest/index.ts` — `servePipelinedSong`（三个出流路由共用服务端实时管道，D9）
 - 插件端 go-music-dl `matchInPool` 使用同款「只保留中英文」规则,无需额外改动。

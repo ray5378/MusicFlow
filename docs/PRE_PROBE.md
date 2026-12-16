@@ -20,7 +20,8 @@
   由 `getCachedPlayability(songId)` 读出四态:
   `playable` / `unplayable` / `transient` / `unknown`。
 - **正/负结果都带 TTL**:正结果 1 小时(不刷新 URL,过期由 `/rest/stream` 的上游
-  失败自愈),负结果默认 45s(`core-pre-probe.negativeTtlSeconds`)——**源恢复自动复活**。
+  失败自愈),负结果默认 **7200s(2 小时)**(`core-pre-probe.negativeTtlSeconds`,可设 10–86400s)——
+  **源恢复自动复活**(过期后重新探测;持久死链建议设长,抖动源恢复最长延迟该时长)。
 - `transient`(网络抖动/超时)与 `unknown`(没探过)**绝不等于不可播**。
 
 ## 触发时机(谁调 `schedulePreProbe` / `schedule`)
@@ -49,7 +50,7 @@
 ## 对外契约:`POST /rest/api/v1/stream/probe`
 
 ```
-body: { songIds: string[] }   // ≤5
+body: { songIds: string[] }   // ≤20（服务端 MAX_PROBE_BATCH=20，超出截断）
 resp: { success: true, results: [{
   songId, ok, local?, fallback?,
   verdict: "playable" | "unplayable" | "transient" | "unknown",
@@ -68,7 +69,13 @@ resp: { success: true, results: [{
 - 核心接线:`backend/src/services/player/QueueController.ts`(`schedulePreProbe` / `judgePlayable` / `ensureShuffleForLookahead`)
 - 本机链路:`backend/src/services/peer.ts`(`localPeekSource` / `scheduleLocalPreProbe`)
 - 判定与缓存:`backend/src/services/source/online/streamFallback.ts`(`ensurePlayableStream` / `getCachedPlayability`)
-- 插件配置:`backend/src/services/plugin/core/preProbe.ts`(`core-pre-probe`)
+- 插件配置:`backend/src/services/plugin/core/preProbe.ts`(`core-pre-probe` 内置插件,
+  `type: "core"` config-only,随内置插件默认启用)——可调字段:
+  `enabled`(默认 true)、`lookaheadSongs`(前方保持可播首数 N,1–5,默认 3)、
+  `deadRunLimit`(连续无源上限 M,2–200,默认 50)、`exhaustedCooldownSeconds`(大面积无源暂停,0–600s,默认 90)、
+  `probeTimeoutMs`(预探测单曲超时,1000–30000ms,默认 5000)、`probeCooldownSeconds`(同曲探测冷却,0–600s,默认 60)、
+  `windowMinutes`(向前覆盖时长,1–60 分钟,默认 8)、`negativeTtlSeconds`(负结果记住时长,10–86400s,默认 7200)、
+  `concurrency`(并发探测数,1–5,默认 3);流播路径探测超时仍用 12s,不受 `probeTimeoutMs` 影响。
 - 端侧消费:Web `frontend/src/stores/player.ts`(`probeUpcoming` / `skipKnownUnplayableOrder`);
   Flutter `lib/providers/player/player_playback_helpers.dart`(`_probeUpcoming` / `_skipKnownUnplayable`)
 
@@ -77,3 +84,5 @@ resp: { success: true, results: [{
 - `backend/tests/player/preProbeScheduler.test.ts` — 扫描纯度 / 枯竭判据 / 触底静默 / 绕过圈上限
 - `backend/tests/player/localPreProbe.test.ts` — 洗牌序物化 + 本机队列驱动 + 清空作废
 - `MusicFlow-client/test/providers/player/playback_mode_test.dart` — 四态 verdict 预跳边界
+
+> 现行判定缓存与阈值以实现为准：`services/source/online/streamFallback.ts` 的 `getCachedPlayability` 与 `core-pre-probe` 配置；本文与代码冲突时以代码为准。

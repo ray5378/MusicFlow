@@ -20,9 +20,9 @@
 | ------- | --------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- |
 | 语言      | TypeScript                                                                                                                  | `strict` 模式；target ES2022；module ESNext；moduleResolution bundler                                                                                  |
 | 后端框架    | Node.js + Hono + @hono/node-server                                                                                          | 部署基线 Node 22（Docker node:22-alpine，musl）                                                                                                          |
-| 数据库     | SQLite（better-sqlite3 单连接）+ drizzle-orm                                                                                     | 迁移工具 drizzle-kit；**每进程一个** **`new Database`（db/index.ts）**：批量任务跑在一次性子进程（`child_process.fork`），子进程自带独立 SQLite 连接，WAL + busy\_timeout=5000 支撑多进程并发写。**渲染器常驻子进程**（Sendspin / AirPlay）同样各自持有连接（AirPlay 子进程刻意只用协议栈、不碰 DB） |
+| 数据库     | SQLite（better-sqlite3 单连接）+ drizzle-orm                                                                                     | 迁移工具 drizzle-kit；**每进程一个** **`new Database`（db/index.ts）**：批量任务跑在一次性子进程（`child_process.fork`），子进程自带独立 SQLite 连接，WAL + busy\_timeout=5000 支撑多进程并发写。设备推流由 mf-ma sidecar 承担（§1.9），MF 进程不再 fork 渲染器子进程 |
 | 前端      | Vue 3 + Vite + Element Plus + Pinia + Vue Router + Howler（音频）                                                               | 构建产物 `frontend/dist`，**gitignore，不入库**；后端仅当静态资源吐给浏览器。**大列表虚拟滚动已在** **`components/SongTable.vue`** **内置**（桌面端 >200 首自动窗口化，行高 68px，无需新依赖）           |
-| 插件运行时   | quickjs-emscripten（WASM 沙箱，主线程常驻）+ worker\_threads（插件沙箱按需起）+ **批量任务子进程（`child_process.fork`，一次性，跑完** **`process.exit(0)`）** | 每启用插件一份常驻沙箱（`pluginSandboxes`）；批量任务（每日推荐/扫描/导入/同步/匹配/清理/刮削）一律在隔离子进程执行，峰值内存随进程销毁归还。**渲染器常驻子进程**（Sendspin / AirPlay，由 `services/rendererHost/` 托管）另计一路：fork 后长驻，承载设备发现 / 会话编排 / 原生 addon；**MA-Only：音频推流由 MA 执行（§1.9），本进程不再承载推流运行时**                                                                 |
+| 插件运行时   | quickjs-emscripten（WASM 沙箱，主线程常驻 VM）+ worker\_threads（`manifest.longRunning` 方法按需起、空闲 5min 释放）+ **批量任务子进程（`child_process.fork`，一次性，跑完** **`process.exit(0)`）** | 每启用插件一份主线程沙箱（`pluginSandboxes`），外置插件采用懒加载 + 空闲驱逐（默认 10min）；批量任务（每日推荐/扫描/导入/同步/匹配/清理/刮削/下载）一律在隔离子进程执行，峰值内存随进程销毁归还。**MA-Only：设备发现与推流/解码由 mf-ma sidecar 执行（§1.9），MF 进程不承载推流运行时，也不再 fork 渲染器子进程** |
 | 网络      | ws（WebSocket）、undici（HTTP/代理）、bonjour-service（mDNS/DLNA）、sharp（图像）、music-metadata（音频标签）                                     | <br />                                                                                                                                            |
 | 认证      | jsonwebtoken + md5                                                                                                          | 密码 md5+盐 / pass\_enc 加密；API key 存 hash                                                                                                            |
 | 测试      | vitest                                                                                                                      | `pool: "forks"`、每文件独立 DATA\_DIR、`sequence.shuffle`                                                                                                |
@@ -34,7 +34,7 @@
 
 - **命名规范**：
 
-  - 文件/目录：**小驼峰**（`playlistSync.ts`、`streamFallback.ts`、`dailyRecommend.ts`）；目录同（`rendererHost/`、`source/online/`）。**实测仓库内没有任何下划线文件名**，新增一律沿用驼峰
+  - 文件/目录：**小驼峰**（`playlistSync.ts`、`streamFallback.ts`、`dailyRecommend.ts`）；目录同（`plugin/renderers/`、`source/online/`）。**实测仓库内没有任何下划线文件名**，新增一律沿用驼峰
 
   - 类/接口/枚举：大驼峰（`QueueController`、`PlaybackState`）
 
@@ -42,7 +42,7 @@
 
   - 常量：全大写 + 下划线（`ASYNC_TASK_KEEP_MAX`、`CACHE_TTL`）
 
-- **代码位置**：后端 `backend/src/**`（约 218 个 TS 文件、其中 33 个 `.test.ts`；HTTP 端点全量编译入堆）；前端 `frontend/src/**`；测试 `backend/tests/**/*.test.ts`。
+- **代码位置**：后端 `backend/src/**`（约 304 个 TS 文件；HTTP 端点全量编译入堆）；前端 `frontend/src/**`；测试 `backend/tests/**/*.test.ts`（497 个测试文件）。
 
 - **脚本**：`dev`（tsx watch src/index.ts）｜ `build`（tsc）｜ `start`（node dist/index.js）｜ `test`（vitest run）｜ `db:generate/migrate/push`（drizzle-kit）。
 
@@ -115,7 +115,7 @@
 
 - **异步入口契约（v1.13.42+）**：`POST /v1/recommend/refresh`（默认路径，不带 pluginId）与 `POST /v1/{lyrics,covers}/backfill` 均为异步。刷新返回 202 + taskId，前端轮询 `GET /v1/tasks/:id`，`task.result` = `{success, seedSalt, results}`（能力缺失仍同步 503）；批量补全沿用 `GET /v1/{lyrics,covers}/backfill/status` 轮询（`startBackfill` 契约不变：同步 `COUNT` 出 total，全量候选 + 逐首补全在子进程内跑）。
 
-- **插件调用仍经沙箱（边界不因子进程而削弱）**：子进程内调 `reg.impl[method]` 走与主进程相同的沙箱代理——外置插件权限授权（permissions）照常生效；单次调用预算由沙箱 `timeoutForMethod()` 落地（`manifest.longRunning` 或默认 15s），longRunning 方法路由到批量 worker（软看门狗）。子进程不绕过沙箱、不写死 provider id、不直接 import 插件实现（`scripts/check-core.mts` 覆盖 `batch/` 目录）。
+- **插件调用仍经沙箱（边界不因子进程而削弱）**：子进程内调 `reg.impl[method]` 走与主进程相同的沙箱代理——外置插件权限授权（permissions）照常生效；单次调用预算由沙箱 `timeoutForMethod()` 落地（`manifest.longRunning` 或默认 20s / `INVOKE_TIMEOUT_MS`），longRunning 方法路由到 worker 线程（软看门狗）。子进程不绕过沙箱、不写死 provider id、不直接 import 插件实现（`scripts/check-core.mts` 覆盖 `batch/` 目录）。
 
 - **错误透传**：子进程失败携带 `sandboxCode`/`hint`（`BatchJobError`），jobRunner 的 PluginJobState 错误字段照常填充。
 
@@ -435,7 +435,7 @@ MA（Music Assistant，经 `mf-ma` shim 部署）是**唯一**的播放器推流
 | `wishes`                                          | id                            | status 默认 pending（枚举扩展需 spec 明确）                                                                                                      |
 | `audio_analysis`                                  | row\_id(=`songs.id`)          | 每**源行**一条响度/节奏/频谱测量值（对齐 MA `AudioAnalysisData`）；序列列 `beats`/`downbeats`/`rms_energy`/`spectral_centroid` 存 JSON 文本；**仅 local/webdav 行回写，网络源不入库**（D8）；删 `songs` 行由业务侧同事务清理（外键无 CASCADE） |
 
-> **上表只列核心表 —— 全库共 38 张**（`db/schema.ts` 34 张 + 仅写在 `db/index.ts` 的 3 张 + `plugins/storage.ts` 自建的 1 张）。其余按用途归组，细节以 `db/schema.ts` 为准：
+> **上表只列核心表 —— 全库共 59 张**（`db/schema.ts` 45 张 drizzle 定义 + 其余由 `db/index.ts` 与各模块 `CREATE TABLE IF NOT EXISTS` 自建，含插件相关 6 张：`plugins` / `plugin_registries` / `plugin_storage` / `plugin_health` / `plugin_notices` / `plugin_catalog_meta`）。其余按用途归组，细节以 `db/schema.ts` 与建表 SQL 为准：
 > 收藏扩展 `user_favorite_albums` / `user_favorite_artists` / `playlist_favorites`；权限与授权 `user_permissions` / `user_renderer_grants`；
 > 播放器 `player_name_overrides` / `player_prefs`；渲染器 `sendspin_device_state` / `airplay_devices`；
 > 固定推荐歌单封面锁 `playlist_cover_claims`（唯一索引 date_key+cover_ref）；外置插件 KV `plugin_storage`（**不在** `db/index.ts` 建表清单里，由 `plugins/storage.ts` 自建）；
@@ -624,22 +624,21 @@ Then  getAsyncTask 返回 null（FIFO 修剪生效）；最近 50 条仍可查
 
 | 目录                  | 职责                                                                                                                                                            |
 | ------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `routes/api/`       | 业务 API（index.ts 主文件 209 个端点；online.ts 在线搜索 15 个；entitySearch/playlistSearch）                                                                                      |
+| `routes/api/`       | 业务 API（index.ts 聚合 + 35 个模块：online.ts / playlistSearch.ts / entitySearch.ts / stream.ts / playerPage.ts / plugins.ts / 曲库/播放/设置/下载/学习等）                                                                                      |
 | `routes/rest/`      | OpenSubsonic 兼容（51 个端点）                                                                                                                                     |
 | `routes/auth/`      | 登录                                                                                                                                                            |
 | `routes/navidrome/` | Navidrome 兼容路由                                                                                                                                                |
-| `services/dlna/`    | control（设备缓存/DB）、discovery（SSDP）、eventing（GENA）、announce、queue（兼容层）                                                                                           |
-| `services/player/`  | PlayerController（去抖决策）、QueueController（队列/切歌）、UniversalPlayer、ProtocolPlayer、types                                                                            |
-| `services/group/`   | 播放器组（SyncGroup）、watchdog、protocolPlayer                                                                                                                       |
-| `services/plugin/`  | 插件编排：registry、sandbox、discovery、jobRunner、asyncTasks、batchPacer、libraryIndex、dailyRecommend/localRecommend、playlistSync、comm、health、scrobblers 入口在 `plugins/` |
+| `services/ma/`      | MA sidecar 客户端与设备/组/音量台账（`client` `devices` `groups` `player` `dsp` `airplayDeviceView` `dlnaDeviceView` `subsonicProvider` 等；设备发现/推流由 mf-ma 承担，§1.9） |
+| `services/deviceRegistry/` | 设备记录与状态台账（airplay/dlna/sendspin 记录、音量状态）                                                                                              |
+| `services/plugin/`  | 插件编排与内置插件实现：`core/*`（6 个 core 插件）、`renderers/{ma,dlna,airplay,sendspin}.ts`、`importers/*`、`jobRunner`、`asyncTasks`、`batchPacer`、`scheduleFields`、`tagProvider` 等 |
+| `services/player/`  | PlayerController（去抖决策）、QueueController（队列/切歌）、UniversalPlayer、PlaybackTracker、preProbeScheduler、types                                                                            |
+| `services/group/`   | 播放器组（SyncGroup）、watchdog                                                                                                                       |
 | `services/memory/`  | reclaim（空闲回收）、pruneOrphans（孤儿清理）                                                                                                                              |
 | `services/source/`  | scanner（本地/WebDAV 扫描）、online/（在线搜索/匹配/导入/streamFallback）                                                                                                      |
+| `services/fetch/`   | 下载/洗版/标签修复管线（candidates / upgrade / tagRepair 等）                                                                                                              |
 | `batch/`            | 批量子进程（1.3）：types.ts（kind + IPC 协议）、jobs.ts（处理器映射）、child.ts（子进程引导）、runner.ts（父进程运行器：锁/看门狗/abort/pace/收尾）                                                       |
-| `services/`         | peer、settings、proxy、lyrics、covers、coverCache、coverImage、playlistCover、content、backfill、scraper、ws                                                             |
-| `plugins/`          | 内建插件注册（builtins.ts **18 个**）、沙箱宿主（sandbox.ts/sandboxWorker.ts）、registry、health、comm、scrobblers                                                                     |
-| `services/rendererHost/` | **常驻渲染器子进程通用宿主**：supervisor（fork/握手/心跳看门狗/退避重启/RPC）、childHost（子进程侧 req→res 回填 + 快照节流 + 心跳）、ipcProtocol（通用信封 + 常量）、mode（三态 isRendererForkMode）、front、childBootstrap、paths。**新接渲染器照 index.ts 顶部六步清单走** |
-| `services/sendspin/` | Sendspin 渲染器运行时（WS 38927 / mDNS / 拨号重拨 / ESPHome 6053 桥）+ 子进程接线（child/childMain/supervisor）。**MA-Only：FLAC 编码与推流由 MA 执行，本目录保留 MF 侧编排与源交付（§1.9）** |
-| `services/airplay/` | AirPlay 渲染器运行时（设备发现 / 探活 / 会话登记 / 子进程接线）；fork 模式默认关闭，见 1.5。**MA-Only：RAOP 推流与解码由 MA 执行（§1.9）** |
+| `services/`         | 其余服务（lyrics / covers / coverCache / coverImage / proxy / peer / ws / flows / discovery / playlist / playerPage / scraper / audio / study / system / memory 等） |
+| `plugins/`          | 插件框架：类型清单（`types.ts`）、内建插件注册（`builtins.ts` **23 个**）、注册表/快照（`registry.ts`）、发现/沙箱（`discovery.ts` `sandbox.ts` `sandboxWorker.ts`）、权限（`host.ts`）、`health.ts`、`notices.ts`、`storage.ts`、`comm.ts`、`providers.ts`、`renderers.ts`、`scrobblers.ts`、`registryCatalog.ts`、`hotReload.ts`、`pluginCrypto.ts` |
 | `utils/`            | auth（JWT/md5/hashApiKey）、env、errors（BusinessErrorCode/apiError/apiOk）、logger（createLogger 结构化日志）                                                              |
 | `middleware/`       | auth（鉴权链 + 缓存）、metrics（慢请求 + 端点计数，挂 app.use("\*")）                                                                                                            |
 | `db/`               | schema.ts + 连接（唯一 `new Database`）                                                                                                                             |
@@ -700,7 +699,7 @@ WS 推送: eventing GENA → PlayerController(reportState/去抖) → QueueContr
 
 - **批量子进程测试（v1.13.42+）**：`tests/batch/` 覆盖 runner IPC 编排（假子进程注入 `_setForkImplForTest`）与 jobs 处理器注册契约；路由/插件测试用 `_setBatchRunnerForTest` / `_setPluginJobExecForTest` / `_setBackfillRunnerForTest` 进程内直调（测试专用钩子，生产禁止）。
 
-- **渲染器宿主测试（v3.0.40+）**：`tests/rendererHost/supervisorFork.test.ts`（10 例）+ 夹具 `tests/rendererHost/fixtures/stubRendererChild.mjs` —— **真 fork** 一条纯 JS 夹具子进程，覆盖 mainReady 握手 / RPC 往返（断言 pid 属于子进程）/ 快照进镜像 / `kill -9` 退避重启 / 优雅 stop / 启动即退失败分支。注意：`mode.ts` 见到 `VITEST` 一律返回 in-proc，**业务侧测试永远不可能真 fork**，该用例因此刻意绕开 `isRendererForkMode()` 直接构造 `RendererHostSupervisor`。
+- **插件沙箱测试（v5.1.x）**：`tests/plugins/`（63 文件 / 792 用例）覆盖注册表缓存/快照（`registryCache.test.ts`）、沙箱与 worker（`sandbox*.test.ts`）、发现与宿主（`discovery*.test.ts`）、权限/存储/通信/健康（`host/storage/comm/health.test.ts`）、资源治理（`resourceGovernance.test.ts`）、三通道 host API 一致性（`hostApiParity.test.ts`）、热重载（`pluginHotReloadFiles.test.ts`）、真实外置插件源码桩（`sandboxPlugins.test.ts`）。沙箱单测用短超时/小内存注入环境变量（`SANDBOX_MEMORY_LIMIT` / `SANDBOX_CPU_IDLE_MS` / `SANDBOX_WORKER_*`）。
 
 - **集成/冒烟**：行为类改动（新路由/新流程）用本地隔离实例实测（临时 DATA\_DIR + 桩插件，跑通后端直连/代理/真浏览器三层），或至少补集成测试。
 

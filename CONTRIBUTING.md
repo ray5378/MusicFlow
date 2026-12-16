@@ -43,7 +43,8 @@ DATA_DIR=<data目录> node dist/index.js   # 先 npm run build 出 dist
 ```bash
 cd backend
 npx tsc --noEmit          # 后端类型检查，必须 0 错
-npx vitest run            # 全量测试（当前 155 文件 / 1165 用例，约 3.5 分钟）
+npx vitest run            # 全量测试（当前 497 文件 / 6444 用例）
+node scripts/run-all-guards.mjs   # 34 项静态守卫全跑（或 --list 查看名单）
 
 cd frontend
 npx vue-tsc --noEmit      # 前端类型检查，必须 0 错
@@ -57,12 +58,13 @@ npx vue-tsc --noEmit      # 前端类型检查，必须 0 错
 - **TypeScript strict**：新增代码必须类型完整（禁 `any` 滥用，确需时加注释说明）。
 - **路由分层**：`routes/` 只做参数解析/鉴权/响应；业务逻辑在 `services/`。
 - **插件化铁律**：核心代码**禁止写死任何 providerId / 平台字符串**。加平台 = 写插件（见 `docs/PLUGIN_DEV.md`）。
-- **进程隔离红线**：硬实时推流运行时必须挂在 `services/rendererHost/` 上；批量任务必须在一次性子进程里跑
-  （`SPEC.md` §1.3）。不要在 `services/` 下自建 `child_process.fork`。
-- **CI 静态守卫（8 项，必须全绿）**：`check-builtins.mts`（内置插件 manifest 规范 / 能力白名单）、
-  `check-core.mts`（核心不越界，新增越界零容忍）、`check-frontend-plugins.mjs`、`check-frontend-overlays.mjs`、
-  `check-element-overrides.mjs`、`check-fixed-playlist-ids.mjs`、`check-i18n.mjs`（zh/en 键对齐 + 源码无硬编码中文）、
-  `check-dlna-realtime.mjs`（DLNA 实时发现：实际已在线且在播的设备必须尽快出现在 `/v1/peers`）。
+- **进程隔离红线**：所有批量任务必须在一次性子进程里跑（`runBatchJob` → `backend/src/batch/`，见 `SPEC.md` §1.3），
+  **禁止**在主进程内联跑批量重活，不要在 `services/` 下自建 `child_process.fork`；设备推流/解码由 **mf-ma sidecar** 承担
+  （`SPEC.md` §1.9），禁止恢复 native 渲染器运行时（`check-native-tree-removed.mjs` 守卫）。
+- **CI 静态守卫（必须全绿）**：守卫脚本按目录枚举，全量由 `backend/scripts/run-all-guards.mjs` 统一执行（当前 **34 项** `check-*.mjs`），
+  `check-builtins.mts`（内置插件 manifest/能力白名单校验，19 项）与 `check-core.mts`（核心不越界，新增越界零容忍）因需 tsx 由 `ci.yml` 的 `plugin-spec` job 单独跑。
+  常用守卫：`check-core.mts`、`check-builtins.mts`、`check-frontend-plugins.mjs`、`check-frontend-overlays.mjs`、`check-element-overrides.mjs`、
+  `check-fixed-playlist-ids.mjs`、`check-i18n.mjs`、`check-renderer-plugin-boundary.mjs`、`check-player-page-boundary.mjs`、`check-native-tree-removed.mjs`、`check-log-format.mjs`。
 - **DB 变更**：改 `db/schema.ts`（drizzle）时，同步改 `db/index.ts` 的 `CREATE TABLE IF NOT EXISTS`，两者必须一致。
   **本项目自用，不写向后兼容的迁移代码** —— 新增字段直接改建表语句，老库自行重建；
   `ALTER TABLE ... ADD COLUMN` 补列、「旧字段继承」这类逻辑已全部移除，不要再加回来。
@@ -97,5 +99,6 @@ npx vue-tsc --noEmit      # 前端类型检查，必须 0 错
 
 - 架构总览与数据流：`docs/DEVELOPER.md`
 - API 参考（鉴权、端点、WS）：`docs/API.md`
-- 插件化架构（能力模型、耦合点、里程碑）：`docs/PLUGIN_ARCHITECTURE.md`
-- 插件开发（沙箱契约、host.*、示例）：`docs/PLUGIN_DEV.md`
+- 插件系统架构（现行权威）：`docs/PLUGIN_ARCHITECTURE.md`
+- 插件开发（沙箱契约、host.*、manifest、示例）：`docs/PLUGIN_DEV.md`
+- 沙箱限制现状与历史方案：`docs/sandbox-limits-and-plan.md`

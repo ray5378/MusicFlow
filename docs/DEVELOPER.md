@@ -1,6 +1,6 @@
 # MusicFlow 架构与开发指南（DEVELOPER）
 
-> 适用于 **v3.0.x（当前主线）**。给想理解、修改、扩展本项目的开发者。
+> 适用于 **v5.1.x（当前主线，本次校对基线 v5.1.27）**。给想理解、修改、扩展本项目的开发者。
 > 与插件相关的架构见 `PLUGIN_ARCHITECTURE.md`，写插件见 `PLUGIN_DEV.md`。
 >
 > 本文件描述 **main 分支的现状**，不是某个历史版本的快照。发现描述与代码不符时以代码为准，
@@ -12,90 +12,90 @@
 |---|---|---|
 | 后端 | **Hono**（Web 框架）+ **SQLite**（`better-sqlite3` + drizzle-orm） | TypeScript。**单端口对外，但非单进程**（见 §1.1） |
 | 前端 | **Vue 3 + Element Plus + Pinia + Vue Router** | Vite 构建，生产由后端托管 dist |
-| 沙箱 | **quickjs-emscripten**（WASM QuickJS） | 外置插件隔离，**三层**（见 §1.1） |
+| 沙箱 | **quickjs-emscripten**（WASM QuickJS） | 外置插件隔离，**三层**（主线程 VM / worker 线程 / 批量子进程，见 §1.1） |
 | 实时 | **WebSocket**（ws 库） | 播放状态推送 |
-| 设备 | **DLNA/UPnP**（SSDP + SOAP）、**AirPlay/RAOP**、**Sendspin** | 三类投屏渲染器 |
+| 设备 | **mf-ma sidecar**（Music Assistant + 兼容 shim）+ 渲染器插件台账 | AirPlay / DLNA / Sendspin 的发现与推流由 MA 承担，MF 侧维护设备台账与渲染器插件（见 §1.1、§3.1） |
 | 部署 | 单容器镜像（`ghcr.io/ray5378/musicflow` + `ray5378/musicflow`） | 仅 amd64 |
 
 生产部署为**单端口**：后端在 `:46400`，前端构建产物由后端 `serveStatic` 托管；对外同时暴露
 原生 API（`/v1/*` + `/rest/api/*` 别名）、OpenSubsonic（`/rest/*`）与 WebSocket（`/ws`）。
 
-### 1.1 进程模型（一主多子）
+### 1.1 进程模型（一主多子 + 外部 MA sidecar）
 
-**主进程**：HTTP/WS 路由、`QueueController` / `PlayerManager`（队列语义的单一权威）、dailyScheduler、
-插件沙箱主线程 VM、sharp 封面渲染。
+**主进程**：HTTP/WS 路由、`QueueController` / `PlayerController`（队列语义的单一权威）、dailyScheduler、
+插件沙箱主线程 VM（QuickJS）、sharp 封面渲染、MA 客户端与设备台账（`services/ma/*`）。
 
-**子进程**（不留在主进程，避免节拍抖动与崩溃连带）：
+**额外执行单元**：
 
-| 子进程 | 生命周期 | 为什么在外 |
+| 执行单元 | 生命周期 | 为什么在外 |
 |---|---|---|
-| 渲染器运行时（Sendspin / AirPlay RAOP） | **常驻**，由 `services/rendererHost/` 托管 | 硬实时推流节拍（25ms / 7.98ms）+ 原生 addon / WASM，需崩溃隔离 |
-| 批量任务（scan / daily-jobs / boot-sync / maintenance / plugin-job） | **一次性**（fork → run → exit，全局 FIFO 只跑 1 个） | 内存峰值随退出归还 OS + 外置插件代码不可信 |
+| 批量子进程（`backend/src/batch/`：scan / daily-jobs / maintenance / plugin-job / 导入 / 匹配 / 下载等） | **一次性**（fork → run → exit；默认全局串行，开 `batchParallel` 的插件可并行） | 峰值内存随退出归还 OS + 外置插件代码不可信（子进程内仍走沙箱代理） |
+| 插件 worker 线程（`plugins/sandboxWorker.ts`） | **按需创建**，空闲 5 分钟释放；仅 `manifest.longRunning` 方法路由进入 | 把慢方法计算挪出主线程事件循环（线程隔离，非进程隔离）；worker 下 `host.net/ws/jsenv` 不可用 |
 | ffmpeg（解码 / 转码） | 每次任务 | CPU 天然在进程外 |
+| **mf-ma sidecar**（Music Assistant 兼容镜像） | 常驻独立容器 | **设备发现 + 音频推流 + 解码/DSP/编码**的唯一后端（`SPEC.md` §1.9）；MF 进程**不再** fork 渲染器子进程，原生渲染器运行时已删除（`check-native-tree-removed.mjs` 守卫） |
 
-常驻渲染器子进程**统一由 `services/rendererHost/` 托管**（fork、`mainReady` 握手、心跳看门狗、
-退避重启 3s→30s、RPC、快照镜像）。**接新渲染器照 `rendererHost/index.ts` 顶部的六步清单走**，
-不要另写一套 —— CI 的 `check-renderer-host.mjs` 会拦。
-
-> 判定「该不该独立进程」的收益/成本信号（G1-G4 / K1-K4）见
-> `PROCESS_MODEL_AND_ISOLATION_PLAN.md`（旧文档已清理） §2。
+> MF 侧设备相关代码只剩：设备台账/视图（`services/ma/{client,devices,airplayDeviceView,dlnaDeviceView,...}.ts`、`services/deviceRegistry/`）与渲染器插件（`services/plugin/renderers/{ma,dlna,airplay,sendspin}.ts`）。
+> 判定「该不该独立进程」的历史信号见旧文档 `PROCESS_MODEL_AND_ISOLATION_PLAN.md`（已清理；批量子进程契约以 `SPEC.md` §1.3 为准）。
 
 ## 2. 后端目录结构
 
 ```
 backend/src/
-  index.ts            # 入口:初始化顺序(env→db→builtin 插件→官方注册表种子→外置插件→路由→定时器→WS/DLNA)
-  utils/              # env(环境变量/DATA_DIR/JWT)/logger/...
+  index.ts            # 入口:初始化顺序(env→db→builtin 插件→官方注册表种子→外置插件→路由→定时器→WS/设备发现)
+  i18n.ts / utils/    # i18n、env(环境变量/DATA_DIR/JWT)/logger/errors/...
+  data/               # 静态数据/默认配置
   db/
-    schema.ts         # drizzle 表定义(权威)
+    schema.ts         # drizzle 表定义(权威, 45 张)
     index.ts          # db 实例 + CREATE TABLE IF NOT EXISTS(与 schema 保持双写一致)
   middleware/
     auth.ts           # 鉴权:Bearer(JWT/API Key) / OpenSubsonic u/t/s、u/p / ?token= 全部支持
   routes/
-    api/index.ts      # 原生 API /v1/*(曲库/播放/插件/设置/用户/每日推荐/DLNA/groups/peers/flows/...)
-    api/online.ts     # 在线源搜索/导入/推荐同步(按插件能力遍历)
+    api/              # 原生 API /v1/*(35 个模块:曲库/播放/插件/设置/每日推荐/在线源/搜索/下载/学习/播放器页等)
     auth/index.ts     # 登录(挂载为 /rest/api/v1/auth/* 别名 + /api/v1/auth/*)
-    rest/index.ts     # OpenSubsonic 服务端(46+ 端点)
+    rest/index.ts     # OpenSubsonic 服务端(51 端点)
     navidrome/        # Navidrome 风格原生 API 别名挂载(薄层)
   services/           # 业务逻辑(路由只做解析/鉴权/响应)
-    content.ts        # 曲库浏览聚合(专辑/歌手/流派/统计)
-    source/online/    # 在线源:搜索/流兜底/推荐导入/匹配/清理(全部按插件能力分发)
-    player/           # 播放内核:UniversalPlayer / PlayerController / QueueController / PlaybackTracker / webhook
-    dlna/             # DLNA:SSDP 发现 / SOAP 控制 / 事件订阅 / 队列
-    group/            # 播放组(多设备同步)/ 离线看门狗
-    peers.ts          # 同网段多实例发现(mDNS)
-    ws/               # WS 推送服务端(/ws?token=)
-    flows/            # 场景/自动化流
-    rendererHost/     # ★常驻渲染器子进程通用宿主(supervisor/childHost/ipcProtocol/mode/front/
-                      #   childBootstrap/paths)——新接渲染器照 index.ts 顶部六步清单
-    sendspin/         # Sendspin 渲染器运行时(WS 38927 / mDNS / 拨号 / ESPHome 6053 桥 / 编解码推流)
-    airplay/          # AirPlay 渲染器运行时(raop.ts 节拍 / sessionRuntime / decoder / 子进程接线)
-    plugin/           # 内置插件实现(importer/recommender/sync/renderer/artist/core 等)
-    lyrics.ts / coverCache.ts / playlistCover.ts / scraper/   # 歌词/封面/歌手信息抓取
-  batch/              # ★批量任务一次性子进程(runner.ts: fork → ready → run → progress → result/exit)
+    plugin/           # 内置插件实现与编排(importer/recommender/sync/renderer/core/playerPage/artistInfo...)
+                      #   jobRunner / asyncTasks / batchPacer / scheduleFields / tagProvider / core/* / renderers/*
+    source/           # 本地/WebDAV 扫描(scan) + online/(在线搜索/匹配/导入/streamFallback)
+    player/           # 播放内核:PlayerController / QueueController / UniversalPlayer / PlaybackTracker / preProbeScheduler
+    ma/               # MA sidecar 客户端、设备/组/音量台账与视图(subsonicProvider/player/dsp/...)
+    deviceRegistry/   # 设备记录与状态表(airplay/dlna/sendspin 记录与音量状态)
+    group/            # 播放组(多设备同步)/ 看门狗
+    playlist/         # 歌单相关服务
+    fetch/            # 下载/洗版/标签修复管线(candidates/upgrade/tagRepair/...)
+    playerPage/       # 播放器页模块聚合(内置 client-page / group-page 插件驱动)
+    audio/            # 音频分析/转码辅助
+    discovery/ / ws/ / flows/ / memory/ / scraper/ / study/ / system/
+    lyrics.ts / lyricsStore.ts / lyricsMatch.ts / covers.ts / coverCache.ts / coverImage.ts / proxy.ts / peer.ts ...
+    pluginAccess.ts   # 核心访问内置插件实现的门面(按能力取 impl)
+  batch/              # 批量子进程:types/jobs/child/runner(fork → ready → run → progress → result/exit)
   plugins/            # 插件框架
-    types.ts          # PluginManifest / 能力枚举
-    registry.ts       # 插件注册表 + 按能力遍历(getEnabledByCapability)
-    builtins.ts       # 18 个内置插件(见 §4 后的清单;seedPluginRows 幂等落库)
-    discovery.ts      # 外置插件扫描 + 沙箱加载 + validateManifest + host.* env 构造
-    sandbox.ts        # QuickJS 沙箱(host.* 全量桥接:http/storage/comm/songs/plugin/fs/command/net/ws/jsenv)
-    sandboxWorker.ts  # 沙箱 worker 线程入口(仅 manifest.longRunning 非空时创建)
-    host.ts           # 权限白名单 KNOWN_PERMISSIONS + 校验
-    storage.ts / comm.ts / registryCatalog.ts / hotReload.ts   # 插件 KV/通信/市场注册表/热重载
+    types.ts          # 类型/能力/配置字段清单 + PluginManifest + 各类型接口(单一来源)
+    registry.ts       # 注册表/冻结快照/配置缓存/触发器版本 + 按能力遍历
+    builtins.ts       # 23 个内置插件清单 + seedPluginRows 幂等落库 + 默认关闭迁移
+    discovery.ts      # 外置插件扫描/懒加载/空闲驱逐/validateManifest/权限推导/host.* 实现
+    sandbox.ts        # QuickJS 沙箱(CAP_METHODS 白名单、host.* 桥接、参数槽、资源限制)
+    sandboxWorker.ts  # 沙箱 worker 线程入口(仅 manifest.longRunning 方法使用)
+    host.ts           # 权限白名单 KNOWN_PERMISSIONS(16 项) + 校验 + 内置 host
+    storage.ts / comm.ts / health.ts / notices.ts / providers.ts / renderers.ts / scrobblers.ts
+    registryCatalog.ts / hotReload.ts / pluginCrypto.ts
 ```
 
-**内置插件清单（18 个，按类型）**：
+**内置插件清单（23 个，按类型；全部 `defaultEnabled: true`）**：
 
 | 类型 | 插件 |
 |---|---|
-| importer（3） | QQ 音乐、网易云、本地导入 |
-| recommender（5） | 每日推荐、本地推荐、今日漫游、随机歌曲、本地随机(按平台) |
+| importer（3） | QQ 音乐、网易云、本地文件导入 |
+| recommender（5） | 每日推荐、本地推荐、今日漫游（组合歌单）、随机歌曲、本地随机(按平台) |
 | sync（1） | 歌单同步 |
-| renderer（3） | DLNA、AirPlay、Sendspin |
+| metadata（1） | 标签提供方（`tag-provider`：metadata + cover + lyric provider） |
+| renderer（4） | MA、DLNA、AirPlay、Sendspin |
 | artist（1） | 歌手信息 |
-| core（5） | 多源组、播放优选、导入命中门禁、换源兜底、预探测（config-only，逻辑在核心） |
+| playerPage（2） | 客户端页、群组页（内置专用类型） |
+| core（6） | 多源组、播放优选、导入命中门禁、换源兜底、预探测、搜索兜底（config-only，逻辑在核心；内置专用类型） |
 
-> `BUILTIN_SOURCE_PLUGINS` 目前为空 —— go-music-dl 已改回外置插件（经 MusicFlow-plugins 仓库分发）。
+> `BUILTIN_SOURCE_PLUGINS` 目前为空 —— 在线源（`go-music-dl` / `lx-source` 等）均为外置插件（经 MusicFlow-plugins 仓库分发）。内置插件完整清单与能力映射见 `PLUGIN_ARCHITECTURE.md` §3.2。
 
 ## 3. 关键数据流
 
@@ -106,19 +106,26 @@ backend/src/
   → UniversalPlayer 驱动:单设备 或 播放组(group 多设备同步)
   → PlaybackTracker 记历史 → WS /ws 推送状态 → scrobble 插件上报(可选)
 ```
-- **渲染器后端由插件决定**：DLNA（推流地址给设备自己回连拉）、AirPlay（RAOP 推流）、
-  Sendspin（WS 推流给 ESPHome 等设备）。三者都是 renderer 插件，核心按能力遍历 ——
-  **加设备类型 = 写插件**。其中 AirPlay / Sendspin 的**推流运行时在子进程**（见 §1.1），
-  主进程只发 RPC、读快照镜像；DLNA 无节拍循环，留在主进程（字节代理 + Range）。
+- **渲染器后端由插件决定**：MA / DLNA / AirPlay / Sendspin 四类渲染器插件（`services/plugin/renderers/*`）；
+  设备发现、音频推流与解码统一由 **mf-ma sidecar**（Music Assistant）承担（`SPEC.md` §1.9），
+  MF 主进程只维护设备台账/映射（`services/ma/*`）、协议插件与播放编排，**不再运行常驻渲染器子进程**（native 渲染运行时已删除）。
+  核心按 `renderer` 能力遍历插件 —— **加设备类型 = 写插件 + MA provider**。
 - **"停止" vs "关闭"**：停止=只停当前曲、队列保留；关闭=停止+清空队列（产品语义，勿混）。
 - 播放组对 HA 只读，集成不做 GROUPING。
 
 ### 3.2 插件链路（能力驱动）
 ```
-核心需要某能力 → getEnabledByCapability("search"|"dailyPlaylist"|...) → 遍历启用插件 impl
-外置插件(不可信) → QuickJS 沙箱 → host.* 桥接(权限执行点) → 信封返回
+核心需要某能力 → getEnabledByCapability("search"|"dailyPlaylist"|...)
+  → registry 冻结快照(表级触发器版本 + total_changes 快闸门 + 5s TTL)
+  → 按能力遍历启用插件 impl
+外置插件(不可信) → 首次调用时懒加载 → QuickJS 沙箱(主线程 VM / longRunning 走 worker 线程)
+  → host.* 桥接(权限执行点在 host.ts 白名单) → 信封 { ok, value | error, sandboxCode, hint }
+批量任务 → 一次性子进程(fork) → 子进程内重建插件注册表 → 同样经沙箱代理调用
 ```
-- **铁律：核心零平台字符串**。推荐前缀、平台名、providerId 全部来自插件 manifest。
+- **铁律：核心零平台字符串**。推荐前缀、平台名、providerId、渲染器列表全部来自插件 manifest / 注册表。
+- **缓存与失效**：`plugins` 表触发器维护 `plugin_catalog_meta.plugins_version`；`pluginCatalogToken()` 供下游缓存（如 `fetch/candidates.ts`）判定失效；配置读取 `getPluginConfig` 每次返回新解析对象。
+- **外置插件治理**：`validateManifest`（id/type/能力/configSchema/permissions/longRunning）→ `derivePermissions` 按能力推导必需权限 → 空闲 10min 驱逐 → 热重载仅增量重载变更插件 → 健康/提醒落 `plugin_health` / `plugin_notices`。
+- **资源上限**：单次调用默认 20s（`longRunning` 可放宽至 600000ms）、VM 256MB/栈 1MB、在途 host 调用 256、`host.http` 响应 20MB 且 429 退避、`command` 并发 8、`net/ws` 并发 32、`jsenv` 16 个×64MB（详见 `PLUGIN_ARCHITECTURE.md` §7.4）。
 
 ### 3.3 前端数据流
 ```
@@ -126,21 +133,19 @@ Vue 页面 → src/api/(fetch 封装) → /v1/* 或 /rest/api/v1/*(同源) → P
 WS /ws?token= → 播放状态实时更新(播放中/进度/队列/设备)
 ```
 
-## 4. 数据库（SQLite，36 张表）
+## 4. 数据库（SQLite，59 张表）
 
-> 构成：`db/schema.ts`（drizzle，权威）33 张 + 仅写在 `db/index.ts` 的 2 张
-> （`airplay_devices` / `playlist_cover_claims`）+ 由 `plugins/storage.ts` 自建的
-> `plugin_storage` 1 张。
+> 构成：`db/schema.ts`（drizzle，权威）**45 张** + 其余由 `db/index.ts` 与各模块 `CREATE TABLE IF NOT EXISTS` 自建（共 59 张），其中**插件相关 6 张**：`plugins`、`plugin_registries`、`plugin_storage`、`plugin_health`、`plugin_notices`、`plugin_catalog_meta`（版本统计以 `grep -rn 'CREATE TABLE' backend/src` 去重后为准）。
 
 | 组 | 表 |
 |---|---|
 | 用户 | `users`（含 api_key）、`user_favorite_songs`、`user_favorite_albums`、`user_favorite_artists`、`user_ratings`、`user_permissions`、`user_play_queues`、`play_history` |
-| 曲库 | `artists`、`albums`、`album_artists`、`songs`、`genres`、`media_sources`、`wishes` |
-| 歌单 | `playlists`、`playlist_songs`、`playlist_favorites`、`recommend_pool`、`playlist_cover_claims`（固定推荐歌单的封面去重锁） |
-| 播放 | `dlna_devices`、`device_queues`、`local_queues`、`player_groups`、`group_queues`、`player_webhook_tokens`、`player_name_overrides`、`player_prefs` |
-| 渲染器 | `sendspin_device_state`、`airplay_devices`、`user_renderer_grants` |
-| 插件 | `plugins`（含 config JSON + enabled）、`plugin_registries`、`plugin_storage`（按 `plugin_id` 隔离 KV） |
-| 其他 | `settings`（key/value）、`flows` |
+| 曲库 | `artists`、`artist_alias`、`artist_alias_sync`、`albums`、`album_artists`、`songs`、`song_search_text`、`genres`、`media_sources`、`wishes`、`audio_analysis`、`tag_repair_done` |
+| 歌单 | `playlists`、`playlist_songs`、`playlist_favorites`、`recommend_pool`、`playlist_cover_claims`、`study_playlist_folders`、`study_playlist_progress` |
+| 播放 | `dlna_devices`、`airplay_devices`、`airplay_device_state`、`device_queues`、`local_queues`、`player_groups`、`group_queues`、`player_webhook_tokens`、`player_name_overrides`、`player_prefs`、`player_page_layouts`、`player_dsp_configs`、`player_output_configs`、`sendspin_device_state`、`raw_stream_tokens` |
+| 渲染器/权限 | `user_renderer_grants`、`notify_hooks`、`notify_deliveries` |
+| 插件 | `plugins`（含 config JSON + enabled）、`plugin_registries`、`plugin_storage`（按 `plugin_id` 隔离 KV）、`plugin_health`、`plugin_notices`、`plugin_catalog_meta` |
+| 其他 | `settings`（key/value）、`flows`、`fetch_jobs`、`fetch_download_attempts`、`fetch_library_attempts`、`fetch_upgrade_attempts`、`source_delete_jobs`、`study_progress` |
 
 > **双写约定**：改 `db/schema.ts` 必须同步 `db/index.ts` 的建表 SQL，两者必须一致。
 >
@@ -181,10 +186,10 @@ frontend/src/
 | 加一个 `/v1` 端点 | `routes/api/index.ts`（鉴权用 `adminMiddleware`） |
 | 改 OpenSubsonic 行为 | `routes/rest/index.ts`（失败体用 `fail()`，勿 `ok({error})`） |
 | 加数据库表 | `db/schema.ts` + `db/index.ts` 双写 |
-| 加插件能力 | 写插件即可（核心零改动）；如需新能力枚举改 `plugins/types.ts` + `discovery.ts` 白名单 |
+| 加插件能力 | 写插件即可（核心零改动）；如需新能力枚举改 `plugins/types.ts` 清单 + `sandbox.ts` 的 `CAP_METHODS`（必要时 `discovery.ts` 的 `CAP_PERMISSIONS`）；`VALID_TYPES`/`VALID_CAPS` 已由清单派生 |
 | 改播放行为 | `services/player/PlayerController.ts` / `QueueController.ts` |
 | 改 DLNA / AirPlay / Sendspin 投流 | **归 MA**：发现 / 推流 / 同步在 MA provider 侧改；MF 侧只维护台账映射 `services/ma/{devices,airplayDeviceView,dlnaDeviceView}.ts` 与渲染器插件 `services/plugin/renderers/{airplay,dlna,sendspin}.ts`。native 三棵子树已整树删除，反向守卫 `check-native-tree-removed.mjs` 会拦截复活 |
-| 新接一个渲染器 | 在 `services/plugin/renderers/` 增插件 + manifest；边界由 CI `check-renderer-plugin-boundary.mjs` 校验 |
+| 新接一个渲染器 | 在 `services/plugin/renderers/` 增插件 + manifest（renderer 能力内置专用）；投流由 MA provider 承担；边界由 CI `check-renderer-plugin-boundary.mjs` 校验 |
 | 改批量任务 | `src/batch/{runner,jobs,child}.ts`（一次性子进程，勿改回主进程内联） |
 | 改前端播放体验 | `stores/` + `components/` + `views/Groups|Playlists` |
 | 开 debug 日志排障 | 前端「设置 → 日志等级」切 `debug`（即时生效，无需重启）；接口 `GET/PUT /rest/api/v1/admin/log-settings` |
@@ -203,14 +208,22 @@ frontend/src/
 | `CORS_ORIGINS` | 允许的跨域来源 |
 | `LOG_LEVEL` | 日志级别初值（`debug`/`info`/`warn`/`error`，默认 `info`）。优先级低于「设置 → 日志等级」里保存的运行期值（存 `settings.log.level`）：容器带了它、而设置项为空时以 env 为准；在设置页保存过则以设置为准。排障请优先用设置页（即时生效、无需重启）。 |
 | `PLAY_HISTORY_RETENTION_DAYS` | 播放历史保留天数 |
-| `MUSICFLOW_OFFICIAL_REGISTRY` | 插件市场注册表地址覆写 |
+| `MUSICFLOW_OFFICIAL_REGISTRY` | 插件市场注册表地址覆写（留空关闭官方注册表种子） |
+| `MF_PLUGIN_IDLE_EVICT_MS` | 外置插件空闲驱逐阈值（毫秒，默认 600000，下限 60000） |
+| `MF_MAX_PLUGIN_PROCS` | 单个插件 `host.command` 并发进程上限（默认 8） |
+| `MF_MAX_PLUGIN_SOCKETS` | 单个插件 `host.net` / `host.ws` 并发 socket 上限（默认 32） |
+| `MF_MAX_JSENV_ENVS` | 单个插件 `host.jsenv` 子环境数量上限（默认 16） |
+| `MF_PLUGIN_HEALTH_RETRY_MS` | `plugin_health` 落库失败重试退避基数（默认 2000ms，上限 60000ms） |
+| `MF_PLUGIN_HTTP_429_BASE_MS` | `host.http` 429 指数退避基数（默认 10000ms，上限 10min） |
+| `SANDBOX_MEMORY_LIMIT` | 插件沙箱单 VM 内存上限（字节，默认 256MB） |
+| `SANDBOX_CPU_IDLE_MS` | 沙箱 CPU 空闲看门狗（毫秒，默认 60000） |
+| `SANDBOX_WORKER_DISABLE` | 置 `1` 关闭插件 worker 线程（longRunning 方法回退主线程） |
+| `SANDBOX_WORKER_IDLE_MS` | 插件 worker 线程空闲释放时间（毫秒，默认 5 分钟） |
+| `MF_HOTRELOAD_NO_FILES_FILTER` | 测试用：关闭热重载对插件 `files/` 私有写入的忽略 |
 
-其余按子系统分布（语义以源码为准）：DLNA（`DLNA_BASE_URL` / `DLNA_EVENT_BASE_URL`）、
-转码（`FFMPEG_PATH` / `TRANSCODE_MAX_CONCURRENT`（音质转码池上限）/
-`TRANSCODE_PIPELINE_MAX_CONCURRENT`（默认实时管道池上限））、封面缓存与代理（`COVER_CACHE_BUDGET_MB` /
-`COVER_CACHE_IDLE_MINUTES` / `COVER_PROXY_ALLOW_HOSTS` / `COVER_PROXY_ALLOW_PRIVATE`）、
-插件沙箱（`SANDBOX_MEMORY_LIMIT` / `SANDBOX_CPU_IDLE_MS` / `SANDBOX_WORKER_DISABLE` / `SANDBOX_WORKER_IDLE_MS`）、
-Sendspin 推流（`SENDSPIN_JITTER` / `SENDSPIN_PUSH_SPEED`）、
+其余按子系统分布（语义以源码为准）：DLNA/MA（`DLNA_BASE_URL`、`MF_MA_*`）、
+转码（`FFMPEG_PATH` / `TRANSCODE_MAX_CONCURRENT` / `TRANSCODE_PIPELINE_MAX_CONCURRENT`）、
+封面缓存与代理（`COVER_CACHE_BUDGET_MB` / `COVER_CACHE_IDLE_MINUTES` / `COVER_PROXY_ALLOW_HOSTS` / `COVER_PROXY_ALLOW_PRIVATE`）、
 版本注入（`APP_VERSION` / `APP_COMMIT`，由 CI 构建时写入）。
 
 > 容器部署见 `docker-compose.yml`（已给出常用项）；完整清单以 `utils/env.ts` 与各子系统源码为准。

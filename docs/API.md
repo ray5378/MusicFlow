@@ -1,6 +1,6 @@
 # MusicFlow API 参考（API）
 
-> 适用于 **v3.0.x（当前主线）**。三套接口面：
+> 适用于 **v5.1.x（当前主线，本次校对基线 v5.1.27）**。三套接口面：
 > - **原生 API**：`/rest/api/v1/*`（内部 REST 别名，前端与 HA 集成使用；`/api/v1/*` 经 Navidrome 兼容层同样可达）
 > - **OpenSubsonic**：`/rest/*`（51 个端点，第三方 Subsonic 客户端）
 > - **WebSocket**：`/ws?token=`
@@ -9,7 +9,7 @@
 
 ## 1. 鉴权
 
-`middleware/auth.ts` 统一支持四种，任选其一：
+`middleware/auth.ts` 统一支持（Bearer 两种 + OpenSubsonic 两种 + token 参数，任选其一）：
 
 | 方式 | 头/参数 | 适用 |
 |---|---|---|
@@ -75,25 +75,53 @@
 | PUT/DELETE | `/groups/:id` |
 | GET | `/flows`、`/flows/:id`；POST `/flows`、`/flows/:id/run`；PUT/DELETE `/flows/:id` |
 
-### 2.6 在线源与每日推荐
+### 2.6 在线源、搜索、推荐与流探针（按插件能力遍历）
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | POST | `/online/:providerId/search` | 搜索（body `{ q, sources? }`） |
 | POST | `/online/:providerId/test` | 连线探测 |
 | POST | `/online/:providerId/import` | 搜索结果入库 |
-| GET | `/online/:providerId/recommend`、`/recommend/local` | 推荐歌单（插件能力遍历） |
-| POST | `/online/:providerId/recommend/import`、`/recommend/sync-all` | 推荐同步 |
-| GET/POST | `/online/:providerId/unmatched`、`/match-playlist`、`/match-track` | 在线匹配 |
-| POST | `/online/:providerId/purge-web-songs` | 清理轮换歌单 |
-| GET/PUT/POST | `/daily-recommend`、`/daily-recommend/config`、`/daily-recommend/candidates`、`/daily-recommend/trigger` | 每日推荐 |
+| GET | `/online/:providerId/recommend`、`/online/:providerId/recommend/local` | 推荐歌单（插件能力遍历） |
+| POST | `/online/:providerId/recommend/import`、`/online/:providerId/recommend/sync-all` | 推荐导入/全量同步；`GET .../recommend/sync-all/status` 查同步状态 |
+| GET | `/online/:providerId/unmatched` | 歌单内未匹配条目 |
+| POST | `/online/:providerId/match-playlist`、`/match-playlists`、`/match-track` | 在线匹配；`GET .../match-playlist/status`、`.../match-playlists/status` 查进度 |
+| POST | `/online/:providerId/purge-web-songs` | 清理轮换歌单（需 `webRotation` 能力的源插件） |
+| GET/POST | `/playlist-search/providers`、`/playlist-search/aggregate/search`、`/playlist-search/:providerId/{search,import}`、`GET /playlist-search/:providerId/items` | 歌单搜索（`playlistSearch` 能力） |
+| GET/POST | `/song-search/providers`、`/song-search/aggregate/search`、`/song-search/:providerId/{search,import}`、`GET /song-search/:providerId/items` | 歌曲搜索（`songSearch` 能力） |
+| GET/POST | `/album-search/providers`、`/album-search/aggregate/search`、`/album-search/:providerId/{search,import}`、`GET /album-search/:providerId/items` | 专辑搜索（`albumSearch` 能力） |
+| GET/POST | `/artist-search/providers`、`/artist-search/aggregate/search`、`/artist-search/:providerId/search`、`GET /artist-search/:providerId/items` | 歌手搜索（`artistSearch` 能力） |
+| GET | `/recommend`、`/recommend/home-cards`、`/local-recommend`、`/home/recommend-section` | 首页推荐、推荐固定卡、本地推荐 |
+| POST | `/recommend/refresh` | 手动刷新推荐：默认路径异步返回 202 + `taskId`（轮询 `GET /v1/tasks/:id`）；带 `{ pluginId, force?, keywordOnly? }` 走单插件后台任务（轮询 `GET /v1/plugins/:id/job`） |
+| GET/POST/PUT | `/daily-recommend`、`/daily-recommend/config`、`/daily-recommend/candidates`、`/daily-recommend/trigger` | 每日推荐（候选/配置/触发） |
+| GET/POST/DELETE | `/recommend-pool`、`/recommend-pool/favorites`、`/recommend-pool/playlist/:playlistId` | 推荐池 |
+| GET/PUT | `/lyrics/settings`、`/covers/settings` | 歌词/封面 provider 设置（优先级、按需模式等） |
+| POST | `/lyrics/backfill`、`/covers/backfill`、`/covers/backfill-batch` | 批量补全（异步任务，`GET .../backfill/status` 或 `GET /covers/backfill-batch/status` 轮询） |
+| POST | `/stream/probe`（同时提供 `/rest/api/v1/stream/probe`） | 服务端预探测判定（`core-pre-probe`，单批 `songIds` ≤ 20；见 `PRE_PROBE.md`） |
+| GET | `/player-page/modules`、`/player-page/modules/:id/rows`、`/player-page/options/:key`；POST `/player-page/scan` | 播放器页模块聚合（`playerPage` 能力，需 `renderer.use` 权限） |
+| GET | `/tasks/:taskId` | 异步任务状态（推荐刷新 / 搜索导入 / 批量补全等；202 后轮询） |
+| GET | `/batch-pace` | 批量任务并发状态 |
 
 ### 2.7 插件管理（admin）
-| 方法 | 路径 |
-|---|---|
-| GET | `/plugins`（已安装，含 manifest/健康）、`/plugins/health`、`/plugins/renderers`、`/plugins/renderers/devices`、`/plugins/scrobblers` |
-| POST | `/plugins`（注册）、`/plugins/registry`（加注册表）、`/plugins/registry/install`（市场安装） |
-| PUT | `/plugins/:id`（配置/启停）、`/plugins/:id/toggle` |
-| DELETE | `/plugins/registry/:id` |
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/plugins` | 已安装插件全列表（含 manifest/health/enabled/builtin/首页位次） |
+| POST | `/plugins` | 注册插件行（body：name/version/manifest/config/enabled） |
+| PUT | `/plugins/:id` | 保存配置/启停（内置行强制 `enabled=1`；首页卡位次冲突返回 400；`batchParallel` 切换联动批处理 worker；MA 配置重连失败回滚） |
+| PUT | `/plugins/:id/reset-config` | 重置为 `configSchema` 默认值 |
+| PUT | `/plugins/:id/toggle` | 启停切换（`core` 跳过位次冲突检查；内置渲染器与 playerPage 强制启用） |
+| DELETE | `/plugins/:id` | 删除外置插件（释放沙箱、反注册、清 notices、删目录与行；内置不可删） |
+| GET | `/plugins/health` | 全部插件健康状态（含 `pingAllHealth` 主动探测结果，60s 缓存） |
+| GET | `/plugins/renderers`、`/plugins/renderers/devices` | 渲染器插件列表 / 已发现设备（`discoverRenderers`） |
+| GET | `/plugins/scrobblers` | 上报插件列表 |
+| GET | `/plugins/registry` | 插件市场（`registries` + `plugins` 列表 + 市场缓存状态） |
+| POST | `/plugins/registry` | 添加注册表源（`{ url }`） |
+| DELETE | `/plugins/registry/:id` | 删除注册表源 |
+| POST | `/plugins/registry/install` | 安装/更新市场插件（`{ downloadUrl }`；50MB 上限、tar 校验、原子替换、热加载） |
+| GET | `/plugins/:id/job` | 单插件后台任务状态（`{ running, last }`） |
+| POST | `/plugins/:id/action` | 插件动作白名单（扫码登录：`qrLogin` 能力的 `startBind/pollBind/cancelBind`，返回归一化 `imageDataUrl`） |
+| GET | `/plugins/:id/subscription` | 订阅解析回显（需 `stream` 能力且实现 `subscription`，按 usable 降序返回） |
+
+> 插件 manifest / 能力 / `host.*` 契约见 `PLUGIN_DEV.md`；架构与资源治理见 `PLUGIN_ARCHITECTURE.md`。插件相关 API 的失败响应统一为 `{ success:false, error, sandboxCode?, hint? }`（沙箱限制类错误附稳定错误码与修复提示）。
 
 ### 2.8 设置/统计/媒体源
 | 方法 | 路径 |

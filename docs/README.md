@@ -1,7 +1,7 @@
 # MusicFlow 文档库导航（先读这一篇）
 
 > 用途：对全库文档做一句话精简总结 + 场景路由，让后续开发能快速定位「该查哪篇」。
-> 覆盖：`docs/` 下现存的 MA-Only 现行文档（2026-12-12 清理了 native 直推 / 桥时代的 22 项旧文档与采样脚本）+ 仓库根 4 篇。
+> 覆盖：`docs/` 下现存的 MA-Only 现行文档（2026-12-12 清理了 native 直推 / 桥时代的 22 项旧文档与采样脚本；插件系统文档已按 v5.1.27 现状校对）+ 仓库根 5 篇（`README.md` / `SPEC.md` / `CONTRIBUTING.md` / `CHANGELOG.md` / `AUDIT.md`）。
 > 更新：新增/重命名权威文档时同步改这里的路由表与清单。
 
 ## 一、场景路由（按你要干的事直接定位）
@@ -15,6 +15,7 @@
 | 现场排障、采样、看判据 | `播放链路排障与采样手册.md` | `播放基线-基准值与判读-20261126.md`、`播放监控-多维度监控台使用手册.md` |
 | 容器 CPU / 内存 / 卡顿 | `容器排查采样方法手册.md` | `memory-optimization-plan.md` |
 | 写插件 / 沙箱能力 / 能力白名单 | `PLUGIN_DEV.md` | `PLUGIN_ARCHITECTURE.md`、`sandbox-limits-and-plan.md` |
+| 插件系统整改 / 性能优化台账 | `插件系统优化整改-任务文档-20261216.md` | `性能优化方案-下游链路与插件-20261216.md` |
 | 发版（全系列仓库） | `RELEASE_POLICY.md` | 根 `CHANGELOG.md`、各仓 CHANGELOG |
 | 已知工程缺陷台账 | `KNOWN_ISSUES.md` | 根 `AUDIT.md`（UI/UX 类） |
 | 看 AI 会话记录 | `OPENCODE_SESSION_HOWTO.md` | — |
@@ -24,8 +25,8 @@
 | 文档 | 一句话总结 |
 |---|---|
 | `播放链路与队列流转权威文档-20261114.md` | 全链路总入口 / 唯一事实源：三条时间轴、队列数据模型、逐链路流转矩阵、失败自愈、对外接口与验收口径。 |
-| `DEVELOPER.md` | 架构与开发指南：技术栈、后端/前端目录、关键数据流、37 张表、鉴权体系、常见任务速查、环境变量。 |
-| `API.md` | API 参考：四种鉴权、原生 `/rest/api/v1/*`、OpenSubsonic `/rest/*`、WebSocket `/ws`、调用示例。 |
+| `DEVELOPER.md` | 架构与开发指南：技术栈、进程模型、后端/前端目录、关键数据流、59 张表、鉴权体系、常见任务速查、环境变量。 |
+| `API.md` | API 参考：鉴权（Bearer JWT / API Key、OpenSubsonic u/t/s 与 u/p、`?token=`）、原生 `/rest/api/v1/*`（含插件管理/在线源/搜索/异步任务）、OpenSubsonic `/rest/*`、WebSocket `/ws`、调用示例。 |
 | `SPEC.md`（根） | 工程规范总集：编码/日志格式铁律（等级前置 `[LEVEL] [PREFIX]`）、catch 分级、测试与守卫纪律。 |
 
 ## 三、排障与采样方法论
@@ -68,10 +69,12 @@
 
 | 文档 | 一句话总结 |
 |---|---|
-| `PLUGIN_DEV.md` | 外置插件开发指南：放置位置、QuickJS 纯 JS、Manifest 字段、能力白名单、格式契约、`host.*` 桥接、安全边界。 |
-| `PLUGIN_ARCHITECTURE.md` | 插件化架构：耦合点清单、统一框架、数据模型、统一契约、Phase 0/1 解耦映射、验证方式。 |
-| `sandbox-limits-and-plan.md` | 沙箱限制全景审计：capabilities→impl 白名单、限制清单、完整增强方案、版本计划、待办顺序。 |
-| `RESEARCH-songloft-plugin-inspiration.md` | songloft 插件架构调研：核心要点、现状 gap、行动清单、不适合照搬项、落地路线。 |
+| `PLUGIN_DEV.md` | 外置插件开发指南（现行）：放置位置、QuickJS 纯 JS、Manifest 全字段、能力→方法白名单、`host.*` 全表、权限、安全边界与资源上限、示例、官方外置插件 11 个。 |
+| `PLUGIN_ARCHITECTURE.md` | 插件系统架构权威总览（现行，v5.1.27）：12 类型/34 能力/23 内置插件、注册表缓存与快照、外置生命周期（懒加载/驱逐/热重载）、权限与健康、市场与安装加固、资源治理、历史沿革。 |
+| `sandbox-limits-and-plan.md` | 沙箱限制现状清单（现行）+ 2026-09 增强方案 P0–P3 落地状态与待办：能力→方法白名单 22 项、调用预算/资源/数据接口/网络/调度/运行模型限制、429 退避、资源上限。 |
+| `插件系统优化整改-任务文档-20261216.md` | v5.1.27 插件系统优化整改过程台账（阶段 1–3 + 收尾）：范围、进度与验证证据。 |
+| `性能优化方案-下游链路与插件-20261216.md` | 2026-12-16 下游链路与插件性能方案（v5.1.22 时点）；插件实现后续演进至 v5.1.27，见任务文档与 `PLUGIN_ARCHITECTURE.md`。 |
+| `RESEARCH-songloft-plugin-inspiration.md` | songloft 插件架构调研（2026-08 时点设计参考）：核心要点、现状 gap、行动清单、不适合照搬项、落地路线；现状落地回填见文末。 |
 
 ## 八、工程规范 / 台账 / 工具
 

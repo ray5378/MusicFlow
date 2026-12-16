@@ -4,11 +4,12 @@
 > 目的：对照 songloft 的插件体系，找出还能把哪些内置能力「插件化」、以及如何「让插件充分调用后端能力」。
 > 结论：**不落代码，只给行动清单**。下文带 `songloft/...` 引用的是已核实的源码事实。
 >
-> **后续状态（2026-08-12）**：本调研建议的 **QuickJS 沙箱方案（方案 B）已落地**——MusicFlow ≥ 1.3.0 起，
-> 外置插件运行在 QuickJS/WASM 虚拟机里（`backend/src/plugins/sandbox.ts`），无 Node 能力、
-> 网络走 `host.http`（权限执行点强制）、`host.storage` 隔离存储、单插件内存/栈/超时上限。
-> 本文档保留为设计参考（songloft 的 provider 注册表、first-match-wins 等机制供后续迭代借鉴）；
-> 现役沙箱契约见 `docs/PLUGIN_DEV.md`。
+> **后续状态（2026-08-12 起，2026-12-16 更新）**：本调研的 P0–P3 建议已**全部落地或明确取舍**——MusicFlow 现为
+> QuickJS/WASM 真沙箱（`backend/src/plugins/sandbox.ts`，外置插件无 Node 能力）、`host.*` 受控上下文 + 16 项权限白名单与执行点、
+> `lyricProvider`/`coverProvider`/`metadataProvider` first-match-wins 注册表、`renderer`/`scrobbler`/`artist`/`playerPage` 插件化、
+> `plugin_storage` KV 与 `plugin_notices`、`registryCatalog` 分发注册表 + 市场 + 安装加固、插件健康追踪（`plugin_health`）、
+> 外置插件热重载（增量）、`host.comm` 插件间通信、`i18n` 插件字典、`schedules`/`batchParallel` 注入。
+> **本文档仅作为 2026-08 调研时点的设计参考**；§2 的「现状」列是调研时快照，现行架构以 `PLUGIN_ARCHITECTURE.md` 为准，现行沙箱契约见 `PLUGIN_DEV.md`，回填对照见文末 §6。
 
 ---
 
@@ -61,9 +62,11 @@
 
 ---
 
-## 2. 现状对照（gap）
+## 2. 现状对照（gap，**2026-08 调研时快照**；现行状态见 §6）
 
-| 维度 | songloft | MusicFlow 现状 |
+> ⚠️ 下表「MusicFlow 现状」列记录的是 2026-08 调研时点的情况，**已不代表现状**——请以 §6 回填与 `PLUGIN_ARCHITECTURE.md` 为准。
+
+| 维度 | songloft | MusicFlow 调研时现状 |
 |---|---|---|
 | 调用方向 | 宿主注入 `songloft.*` SDK，**插件反调后端** | 插件是 in-process TS 模块，**直接 import 后端内部包**（goMusicDl 等） |
 | Provider 注册 | lyrics/covers 注册成 provider，first-match-wins | 仅 `lyrics` 能力挂在 source 插件上，go-music-dl 垄断歌词；**无 coverProvider** |
@@ -145,4 +148,24 @@
 - **Phase 5（P1）**：localRecommend / rendererProvider(DLNA) / scrobbler 插件化；权限模型。
 - **Phase 6（P2）**：分发注册表 + 市场 UI + 自更新 + 健康检查 + 热重载 + Manifest/存储增强。
 
-> 注：当前已落地 Phase 0+1（能力驱动核心）+ Phase 2（importer/recommender/sync 插件化）+ Phase 3（外置插件发现）。以上为 Phase 4+ 的调研输入。
+> 注：当前已落地 Phase 0+1（能力驱动核心）+ Phase 2（importer/recommender/sync 插件化）+ Phase 3（外置插件发现）+ Phase 4–6（沙箱/host/权限/健康/市场/热重载）。
+
+---
+
+## 6. 现状回填（2026-12-16，校对基线 v5.1.27）
+
+| 调研建议（§3 行动清单） | 落地情况 |
+|---|---|
+| `host.*` 受控上下文 | ✅ 已落地：`host.log/config/version/storage/http/comm/songs/playlists/plugin/fs/command/net/ws/jsenv/crypto/notify/sources/fallback/dispose`（`PLUGIN_DEV.md` §6） |
+| lyric/cover provider 注册表（first-match-wins） | ✅ 已落地并扩展：`lyricProvider`/`coverProvider`/`metadataProvider` + `providers.ts` + 失败负缓存/`resolveAll` 共享；内置 `tag-provider` 与 go-music-dl 提供 provider |
+| `localRecommend` / `renderer` / `scrobbler` / `artist` 插件化 | ✅ 已落地：内置 23 个插件（5 recommender、4 renderer、1 scrobbler 能力分发、`artist-info`、`tag-provider`、6 core、2 playerPage）；渲染器推流归 MA sidecar（`SPEC.md` §1.9） |
+| 权限模型（声明式 + 校验 + 执行点） | ✅ 已落地：16 项 `KNOWN_PERMISSIONS` + 通配（`songs.*`/`*`）+ `derivePermissions` 按能力推导 + `host.*` 调用点强制 |
+| `host.storage` KV | ✅ 已落地：`plugin_storage` 按 `plugin_id` 隔离 |
+| 分发注册表 + 市场 UI | ✅ 已落地：`plugin_registries` + `registryCatalog.ts`（官方注册表种子/10min SWR/多来源）+ 管理页「插件市场」+ `installPlugin` 加固（50MB/tar 校验/原子替换） |
+| 自更新（`updateUrl`/`downloadUrl`） | ⚠️ 字段与市场「更新/重装」已支持；自动后台自更新未做 |
+| 健康检查 + 自动恢复 | ✅ 已落地：`plugin_health`（去抖 800ms/失败即落/退避重试）+ `isCircuitOpen`（3 连败 2min）+ `pingAllHealth` 60s 缓存 |
+| 热重载 | ✅ 已落地并增强：`fs.watch` + 800ms 去抖 + 增量重载 + 忽略隐藏路径/私有 `files/` 写入 |
+| Manifest 增强（作者/图标/hash 等） | ✅ 元数据字段已补（`author/homepage/license/icon/updateUrl/downloadUrl/documentation/i18n/protocols/playerCapabilities/...`）；安装包哈希完整性校验未做 |
+| `host.comm` 插件间通信 | ✅ 已落地：`comm.ts` 事件总线 + `inter-plugin` 门禁 |
+| 沙箱差异（原判断「仅 in-process 契约级」） | ✅ 已纠正：外置插件运行在 QuickJS/WASM VM，权限为真实运行时边界；worker 线程仅隔离事件循环，批量子进程承载重任务 |
+| 不照搬项（HTTP 端点 provider / 过度插件化） | ✅ 维持判断：provider 用 TS 方法 + 能力遍历；DSP/转码等保持核心实现 |
