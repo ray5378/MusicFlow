@@ -6,7 +6,7 @@
     <el-card>
       <h3>{{ t('settings.appearance') }}</h3>
       <div class="setting-item">
-        <div class="setting-label"><div class="title">{{ t('language.label') }}</div><div class="desc">{{ t('settings.theme.desc') }}</div></div>
+        <div class="setting-label"><div class="title">{{ t('language.label') }}</div><div class="desc">{{ t('language.desc') }}</div></div>
         <div class="setting-value">
           <el-select :model-value="localeStore.lang" style="width: 160px" @change="onLangChange">
             <el-option :label="t('language.zh-CN')" value="zh-CN" />
@@ -14,9 +14,49 @@
           </el-select>
         </div>
       </div>
-      <div class="setting-item">
-        <div class="setting-label"><div class="title">{{ t('settings.theme.title') }}</div><div class="desc">{{ t('settings.theme.desc') }}</div></div>
-        <div class="setting-value"><el-tag size="small" type="info">{{ t('settings.theme.value') }}</el-tag></div>
+    </el-card>
+
+    <!-- ===== 外观皮肤（日间 × 夜间，两套风格） ===== -->
+    <el-card>
+      <h3>{{ t('settings.theme.title') }}</h3>
+      <p class="theme-desc">{{ t('settings.theme.desc') }}</p>
+      <div class="theme-grid" role="radiogroup" :aria-label="t('settings.theme.title')">
+        <button
+          v-for="opt in themeOptions"
+          :key="opt.value"
+          type="button"
+          class="theme-card"
+          :class="[`is-${opt.value}`, { active: themeStore.skin === opt.value }]"
+          role="radio"
+          :aria-checked="themeStore.skin === opt.value"
+          :aria-label="`${t(opt.nameKey)}（${t(opt.modeKey)}）`"
+          @click="themeStore.setSkin(opt.value)"
+        >
+          <span class="theme-preview" aria-hidden="true">
+            <span class="tp-side" />
+            <span class="tp-body">
+              <span class="tp-row">
+                <span class="tp-cover" />
+                <span class="tp-lines"><i /><i /></span>
+              </span>
+              <span class="tp-row tp-row-2">
+                <span class="tp-tile" />
+                <span class="tp-tile" />
+                <span class="tp-tile" />
+              </span>
+            </span>
+            <span class="tp-bar" />
+            <span class="tp-check"><MfIcon v-if="themeStore.skin === opt.value" name="Check" :size="12" /></span>
+          </span>
+          <span class="theme-meta">
+            <span class="theme-name">
+              {{ t(opt.nameKey) }}
+              <em v-if="opt.value === 'dark-glass'" class="theme-default">{{ t('settings.theme.default') }}</em>
+            </span>
+            <span class="theme-mode">{{ t(opt.modeKey) }}</span>
+          </span>
+          <span class="theme-tip">{{ t(opt.descKey) }}</span>
+        </button>
       </div>
     </el-card>
 
@@ -185,12 +225,22 @@ import { ElMessage } from "element-plus";
 import api from "@/api";
 import { useAuthStore } from "@/stores/auth";
 import { useLocaleStore } from "@/stores/locale";
+import { useThemeStore, type ThemeSkin } from "@/stores/theme";
 import { apiErrorText } from "@/utils/apiError";
 import type { AppLocale } from "@/locales";
 
 const { t } = useI18n();
 const authStore = useAuthStore();
 const localeStore = useLocaleStore();
+const themeStore = useThemeStore();
+
+// 外观皮肤：先日间后夜间，两套风格（简洁 / 玻璃）
+const themeOptions: { value: ThemeSkin; nameKey: string; modeKey: string; descKey: string }[] = [
+  { value: "light-clean", nameKey: "settings.theme.skins.light-clean.name", modeKey: "settings.theme.day", descKey: "settings.theme.skins.light-clean.desc" },
+  { value: "light-glass", nameKey: "settings.theme.skins.light-glass.name", modeKey: "settings.theme.day", descKey: "settings.theme.skins.light-glass.desc" },
+  { value: "dark-clean", nameKey: "settings.theme.skins.dark-clean.name", modeKey: "settings.theme.night", descKey: "settings.theme.skins.dark-clean.desc" },
+  { value: "dark-glass", nameKey: "settings.theme.skins.dark-glass.name", modeKey: "settings.theme.night", descKey: "settings.theme.skins.dark-glass.desc" },
+];
 
 function onLangChange(lang: AppLocale) {
   localeStore.setLang(lang);
@@ -505,17 +555,22 @@ onUnmounted(() => { settingsObserver?.disconnect(); settingsObserver = null; });
 .settings-page { padding: 24px 32px 130px; max-width: 900px; margin: 0 auto; }
 .page-header { margin-bottom: 24px; h2 { font-size: 28px; font-weight: 700; margin: 0; } }
 .mt-card { margin-top: 18px; }
-:deep(.el-card) { background: rgba(255,255,255,0.04) !important; border: 1px solid rgba(255,255,255,0.08) !important; border-radius: var(--fnos-radius-lg) !important; }
+:deep(.el-card) {
+  background: var(--mf-surface-1) !important;
+  border: 1px solid var(--mf-border-1) !important;
+  border-radius: var(--fnos-radius-lg) !important;
+  box-shadow: var(--mf-shadow-card) !important;
+}
 :deep(.el-descriptions__body) { background: transparent !important; }
-:deep(.el-descriptions__label) { background: rgba(255,255,255,0.04) !important; color: var(--fnos-text-secondary) !important; }
+:deep(.el-descriptions__label) { background: var(--mf-fill-1) !important; color: var(--fnos-text-secondary) !important; }
 :deep(.el-descriptions__content) { background: transparent !important; color: var(--fnos-text-primary) !important; }
 h3 { font-size: 15px; font-weight: 600; margin: 0 0 2px; color: var(--fnos-text-primary); }
-.setting-item { display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; padding: 14px 0; border-bottom: 1px solid rgba(255,255,255,0.06);
+.setting-item { display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; padding: 14px 0; border-bottom: 1px solid var(--mf-border-1);
   &:last-child { border-bottom: none; }
   .setting-label { .title { font-weight: 600; color: var(--fnos-text-primary); } .desc { font-size: 12px; color: var(--fnos-text-tertiary); margin-top: 4px; } }
   .setting-value { flex-shrink: 0; }
 }
-.gh-link { color: var(--el-color-primary); text-decoration: none; &:hover { text-decoration: underline; } }
+.gh-link { color: var(--mf-red-text); text-decoration: none; &:hover { text-decoration: underline; } }
 .proxy-actions { display: flex; gap: 8px; align-items: center; }
 .proxy-input { width: 300px; }
 .service-input { width: 320px; }
@@ -524,11 +579,150 @@ h3 { font-size: 15px; font-weight: 600; margin: 0 0 2px; color: var(--fnos-text-
 .log-level-actions { display: flex; gap: 10px; align-items: center; }
 .pace-hint { font-size: 12px; color: var(--fnos-text-tertiary); }
 
+/* ===== 外观皮肤选择（2×2 卡片，纯 CSS 迷你预览） ===== */
+.theme-desc { margin: 6px 0 0; font-size: 12px; line-height: 1.6; color: var(--fnos-text-tertiary); }
+.theme-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  margin-top: 16px;
+}
+.theme-card {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px 12px;
+  text-align: left;
+  border-radius: 14px;
+  border: 1px solid var(--mf-border-2);
+  background: var(--mf-fill-1);
+  color: var(--fnos-text-primary);
+  font-family: inherit;
+  cursor: pointer;
+  transition: transform 0.16s ease, box-shadow 0.2s ease, border-color 0.2s ease, background 0.2s ease;
+  &:hover {
+    transform: translateY(-2px);
+    border-color: var(--mf-border-3);
+    background: var(--mf-fill-2);
+    box-shadow: var(--fnos-shadow-medium);
+  }
+  &:active { transform: translateY(0) scale(0.99); }
+  &:focus-visible { outline: 2px solid var(--fnos-red-ring); outline-offset: 2px; }
+  &.active {
+    border-color: var(--fnos-red);
+    background: var(--fnos-red-soft);
+    box-shadow: 0 0 0 1px var(--fnos-red-soft), var(--fnos-shadow-medium);
+  }
+}
+.theme-meta { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 4px; }
+.theme-name { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; font-weight: 600; }
+.theme-default {
+  font-style: normal;
+  font-size: 10px;
+  font-weight: 500;
+  line-height: 16px;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: var(--mf-fill-3);
+  color: var(--fnos-text-secondary);
+}
+.theme-mode { font-size: 11px; color: var(--fnos-text-tertiary); white-space: nowrap; }
+.theme-tip { font-size: 11px; line-height: 1.45; color: var(--fnos-text-tertiary); }
+
+/* 迷你界面预览：不做真实页面，只画侧栏 + 卡片 + 播放药丸，
+   让四套皮肤在设置页里「所见即所得」。纯 CSS 渐变/色块，无图片。 */
+.theme-preview {
+  position: relative;
+  display: block;
+  height: 92px;
+  border-radius: 10px;
+  overflow: hidden;
+  border: 1px solid var(--mf-border-1);
+}
+.tp-side { position: absolute; left: 0; top: 0; bottom: 0; width: 26%; }
+.tp-body { position: absolute; left: 26%; right: 0; top: 0; bottom: 0; padding: 10px 10px 0; display: flex; flex-direction: column; gap: 8px; }
+.tp-row { display: flex; align-items: center; gap: 7px; }
+.tp-cover { width: 22px; height: 22px; border-radius: 6px; background: linear-gradient(135deg, #f62c55, #fc5e25); flex-shrink: 0; }
+.tp-lines { display: flex; flex-direction: column; gap: 4px; flex: 1; }
+.tp-lines i { display: block; height: 4px; border-radius: 2px; }
+.tp-lines i:nth-child(1) { width: 72%; }
+.tp-lines i:nth-child(2) { width: 44%; }
+.tp-row-2 { gap: 6px; }
+.tp-tile { flex: 1; height: 28px; border-radius: 6px; }
+.tp-bar { position: absolute; left: 31%; right: 8%; bottom: 7px; height: 12px; border-radius: 999px; }
+.tp-check {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: var(--fnos-red);
+  color: #fff;
+  display: none;
+  align-items: center;
+  justify-content: center;
+  box-shadow: 0 2px 8px rgba(246, 44, 85, 0.45);
+}
+.theme-card.active .tp-check { display: inline-flex; }
+
+/* —— 暗色玻璃预览 —— */
+.theme-card.is-dark-glass .theme-preview {
+  background:
+    radial-gradient(60% 70% at 22% 18%, rgba(126, 96, 220, 0.45), transparent 62%),
+    radial-gradient(55% 55% at 86% 78%, rgba(246, 44, 85, 0.30), transparent 60%),
+    linear-gradient(140deg, #241f38 0%, #17141f 55%, #131019 100%);
+}
+.theme-card.is-dark-glass .tp-side { background: rgba(24, 22, 34, 0.88); border-right: 1px solid rgba(255, 255, 255, 0.07); }
+.theme-card.is-dark-glass .tp-lines i { background: rgba(255, 255, 255, 0.55); }
+.theme-card.is-dark-glass .tp-lines i:nth-child(2) { background: rgba(255, 255, 255, 0.28); }
+.theme-card.is-dark-glass .tp-tile { background: rgba(255, 255, 255, 0.08); border: 1px solid rgba(255, 255, 255, 0.06); }
+.theme-card.is-dark-glass .tp-bar { background: rgba(15, 14, 22, 0.92); border: 1px solid rgba(255, 255, 255, 0.10); }
+
+/* —— 简洁暗黑预览 —— */
+.theme-card.is-dark-clean .theme-preview { background: linear-gradient(180deg, #16181d 0%, #101114 100%); }
+.theme-card.is-dark-clean .tp-side { background: #181a1f; border-right: 1px solid rgba(255, 255, 255, 0.06); }
+.theme-card.is-dark-clean .tp-lines i { background: rgba(242, 243, 245, 0.55); }
+.theme-card.is-dark-clean .tp-lines i:nth-child(2) { background: rgba(242, 243, 245, 0.30); }
+.theme-card.is-dark-clean .tp-tile { background: #1d2025; border: 1px solid rgba(255, 255, 255, 0.06); }
+.theme-card.is-dark-clean .tp-bar { background: #181a1f; border: 1px solid rgba(255, 255, 255, 0.09); }
+
+/* —— 简洁浅白预览 —— */
+.theme-card.is-light-clean .theme-preview { background: linear-gradient(180deg, #f8f9fb 0%, #eef0f4 100%); }
+.theme-card.is-light-clean .tp-side { background: #ffffff; border-right: 1px solid rgba(15, 23, 42, 0.08); }
+.theme-card.is-light-clean .tp-lines i { background: #c3c9d4; }
+.theme-card.is-light-clean .tp-lines i:nth-child(2) { background: #dfe3ea; }
+.theme-card.is-light-clean .tp-tile { background: #ffffff; border: 1px solid rgba(15, 23, 42, 0.08); }
+.theme-card.is-light-clean .tp-bar { background: #ffffff; border: 1px solid rgba(15, 23, 42, 0.10); box-shadow: 0 4px 10px rgba(15, 23, 42, 0.10); }
+
+/* —— 浅色玻璃预览 —— */
+.theme-card.is-light-glass .theme-preview {
+  background:
+    radial-gradient(55% 65% at 20% 15%, rgba(150, 180, 255, 0.55), transparent 62%),
+    radial-gradient(50% 55% at 88% 82%, rgba(255, 150, 180, 0.42), transparent 60%),
+    linear-gradient(140deg, #eef2fc 0%, #f7eefb 55%, #eef6fb 100%);
+}
+.theme-card.is-light-glass .tp-side { background: rgba(255, 255, 255, 0.60); border-right: 1px solid rgba(255, 255, 255, 0.85); }
+.theme-card.is-light-glass .tp-lines i { background: #aab0c0; }
+.theme-card.is-light-glass .tp-lines i:nth-child(2) { background: #c9cedb; }
+.theme-card.is-light-glass .tp-tile { background: rgba(255, 255, 255, 0.62); border: 1px solid rgba(255, 255, 255, 0.85); box-shadow: 0 2px 8px rgba(80, 60, 120, 0.08); }
+.theme-card.is-light-glass .tp-bar { background: rgba(255, 255, 255, 0.78); border: 1px solid rgba(255, 255, 255, 0.9); box-shadow: 0 4px 12px rgba(80, 60, 120, 0.14); }
+
+@media (prefers-reduced-motion: reduce) {
+  .theme-card, .theme-card:hover { transition: none !important; transform: none !important; }
+}
+
 @media (max-width: 768px) {
   .settings-page { padding: 20px 16px; }
   .page-header h2 { font-size: 24px; }
   .setting-item { flex-direction: column; gap: 10px; }
   .proxy-input { width: 100%; }
   .proxy-actions { flex-wrap: wrap; }
+  .theme-grid { gap: 10px; }
+  .theme-preview { height: 80px; }
+}
+@media (max-width: 420px) {
+  .theme-grid { grid-template-columns: 1fr; }
 }
 </style>

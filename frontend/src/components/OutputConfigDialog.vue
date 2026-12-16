@@ -215,7 +215,7 @@ async function save(): Promise<void> {
   font-size: 12px;
   line-height: 1.6;
   color: var(--fnos-text-tertiary);
-  background: rgba(255, 255, 255, 0.04);
+  background: var(--mf-fill-1);
   border-left: 3px solid var(--fnos-orange);
   border-radius: 6px;
   padding: 8px 12px;
@@ -242,7 +242,7 @@ async function save(): Promise<void> {
   gap: 8px;
   font-size: 12px;
   padding-top: 4px;
-  border-top: 1px solid rgba(255, 255, 255, 0.08);
+  border-top: 1px solid var(--mf-border-2);
 }
 .oc-effective-label {
   color: var(--fnos-text-tertiary);

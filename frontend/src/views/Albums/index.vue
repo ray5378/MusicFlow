@@ -297,7 +297,7 @@ watch(cardGrid.total, (t) => { if (t > 0) cardGrid.recomputeGrid(); });
 /* 聚合模式分节标题栏 */
 .remote-results.agg {
   margin-top: 24px; padding-top: 20px;
-  border-top: 1px solid rgba(255,255,255,0.1);
+  border-top: 1px solid var(--mf-border-2);
   .agg-head { display: flex; align-items: baseline; gap: 10px; margin-bottom: 14px;
     .agg-title { font-size: 15px; font-weight: 700; display: inline-flex; align-items: center; gap: 6px; color: var(--fnos-text-primary); }
     .agg-meta { font-size: 12px; color: var(--fnos-text-tertiary); }
@@ -309,9 +309,9 @@ watch(cardGrid.total, (t) => { if (t > 0) cardGrid.recomputeGrid(); });
 .album-grid.virt-grid .album-card { box-sizing: border-box; }
 .album-card.is-placeholder {
   cursor: default;
-  .ph-cover { aspect-ratio: 1; border-radius: var(--fnos-radius-lg); background: linear-gradient(90deg, rgba(255,255,255,0.05) 25%, rgba(255,255,255,0.1) 37%, rgba(255,255,255,0.05) 63%); background-size: 400% 100%; animation: mf-ph 1.2s ease-in-out infinite; }
+  .ph-cover { aspect-ratio: 1; border-radius: var(--fnos-radius-lg); background: linear-gradient(90deg, var(--mf-fill-2) 25%, var(--mf-fill-3) 37%, var(--mf-fill-2) 63%); background-size: 400% 100%; animation: mf-ph 1.2s ease-in-out infinite; }
   .album-placeholder { padding: 12px 14px 14px; display: flex; flex-direction: column; gap: 8px;
-    .ph-bar { height: 12px; width: 60%; border-radius: 6px; background: rgba(255,255,255,0.08);
+    .ph-bar { height: 12px; width: 60%; border-radius: 6px; background: var(--mf-fill-3);
       &.short { width: 40%; }
     }
   }
@@ -321,19 +321,19 @@ watch(cardGrid.total, (t) => { if (t > 0) cardGrid.recomputeGrid(); });
   cursor: pointer;
   border-radius: var(--fnos-radius-lg);
   overflow: hidden;
-  background: rgba(255,255,255,0.04);
-  border: 1px solid rgba(255,255,255,0.06);
+  background: var(--mf-fill-1);
+  border: 1px solid var(--mf-border-1);
   transition: transform 0.22s ease, background 0.22s ease, box-shadow 0.22s ease;
   animation: home-card-in 0.45s ease backwards;  /* backwards: 动画结束后回退到元素常态（无 transform 残留），both 会保持 translateY(0) 终态形成永久 stacking context，旧 Chromium 上可能穿透 fixed 弹窗 */
   animation-delay: min(calc(var(--stagger, 0) * 0.03s), 0.6s);
-  &:hover { transform: translateY(-5px); background: rgba(255,255,255,0.08); box-shadow: 0 14px 34px rgba(0,0,0,0.4); }
+  &:hover { transform: translateY(-5px); background: var(--mf-fill-3); box-shadow: 0 14px 34px rgba(0,0,0,0.4); }
   &:active { transform: translateY(-2px) scale(0.98); }
   .album-cover { aspect-ratio: 1; overflow: hidden; position: relative;
     img { width: 100%; height: 100%; object-fit: cover; transition: transform 0.45s ease; }
-    .cover-placeholder { width: 100%; height: 100%; background: rgba(255,255,255,0.06); display: flex; align-items: center; justify-content: center; color: var(--fnos-text-muted); }
+    .cover-placeholder { width: 100%; height: 100%; background: var(--mf-fill-2); display: flex; align-items: center; justify-content: center; color: var(--fnos-text-muted); }
   }
   &:hover .album-cover img { transform: scale(1.05); }
-  .album-info:hover .album-name { color: var(--fnos-red); }
+  .album-info:hover .album-name { color: var(--mf-red-text); }
   .album-info { padding: 12px 14px 14px;
     .album-name { font-weight: 500; font-size: 14px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--fnos-text-primary); transition: color 0.18s ease; }
     .album-artist { font-size: 12px; color: var(--fnos-text-tertiary); margin-top: 4px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

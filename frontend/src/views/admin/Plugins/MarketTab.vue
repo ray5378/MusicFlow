@@ -202,8 +202,8 @@ defineProps<{
 /* 移动端卡片列表(替代 el-table) */
 .plugin-cards, .registry-cards { display: flex; flex-direction: column; gap: 12px; margin-top: 4px; }
 .plugin-card, .registry-card {
-  background: rgba(255, 255, 255, 0.04);
-  border: 1px solid rgba(255, 255, 255, 0.08);
+  background: var(--mf-fill-1);
+  border: 1px solid var(--mf-border-2);
   border-radius: var(--fnos-radius-lg);
   padding: 14px 16px;
   display: flex;

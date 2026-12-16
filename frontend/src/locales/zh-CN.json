@@ -38,6 +38,7 @@
   },
   "language": {
     "label": "界面语言",
+    "desc": "界面显示语言，立即生效并保存在当前浏览器。",
     "zh-CN": "简体中文",
     "en-US": "English"
   },
@@ -86,9 +87,17 @@
     "title": "系统设置",
     "appearance": "外观",
     "theme": {
-      "title": "主题风格",
-      "desc": "当前使用飞牛音乐暗色玻璃主题",
-      "value": "FnOS Dark"
+      "title": "外观皮肤",
+      "desc": "选择界面显示风格，立即生效并保存在当前浏览器（首次默认「暗色玻璃」）。",
+      "default": "默认",
+      "day": "日间",
+      "night": "夜间",
+      "skins": {
+        "light-clean": { "name": "简洁浅白", "desc": "雾白底 · 纯白卡片 · 细描边" },
+        "light-glass": { "name": "浅色玻璃", "desc": "柔光渐变 · 半透明面板" },
+        "dark-clean": { "name": "简洁暗黑", "desc": "深炭黑 · 平面分层 · 无模糊" },
+        "dark-glass": { "name": "暗色玻璃", "desc": "极光渐变 · 玻璃质感" }
+      }
     },
     "systemInfo": "系统信息",
     "serverVersion": "服务器版本",

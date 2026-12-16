@@ -127,8 +127,8 @@ function isForcedOn(row: any): boolean {
 /* 移动端卡片列表(替代 el-table) */
 .plugin-cards, .registry-cards { display: flex; flex-direction: column; gap: 12px; margin-top: 4px; }
 .plugin-card, .registry-card {
-  background: rgba(255, 255, 255, 0.04);
-  border: 1px solid rgba(255, 255, 255, 0.08);
+  background: var(--mf-fill-1);
+  border: 1px solid var(--mf-border-2);
   border-radius: var(--fnos-radius-lg);
   padding: 14px 16px;
   display: flex;
@@ -148,7 +148,7 @@ function isForcedOn(row: any): boolean {
 .section-hint { font-size: 12px; color: var(--fnos-text-tertiary); }
 .section-empty {
   display: flex; align-items: center; gap: 12px; padding: 18px 16px;
-  border: 1px dashed var(--fnos-border-color, rgba(255, 255, 255, 0.12));
+  border: 1px dashed var(--fnos-border-color, var(--mf-border-2));
   border-radius: var(--fnos-radius-lg);
   font-size: 13px; color: var(--fnos-text-secondary);
 }

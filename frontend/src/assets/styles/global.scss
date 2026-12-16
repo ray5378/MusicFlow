@@ -6,53 +6,14 @@
      （Montserrat 改为在 index.html 中以「非阻塞 <link>」加载，避免 CSS @import 渲染阻塞首屏）
    ========================================================================== */
 
+/* ============================================================================
+   MusicFlow Global Styles — 设计令牌消费者（令牌定义见 themes.scss）
+   - 四套皮肤：暗色玻璃（默认）/ 简洁暗黑 / 简洁浅白 / 浅色玻璃
+   - 品牌色 #f62c55（填充）/ --mf-red-text（小字文字）
+   - 本文件不再定义颜色值，只把 Element Plus 变量与组件样式映射到语义令牌
+   ========================================================================== */
+
 :root {
-  /* ===== Brand / accent colors (FnOS derived) ===== */
-  --fnos-red: #f62c55;
-  --fnos-red-hover: #e63954;
-  --fnos-red-soft: rgba(246, 44, 85, 0.16);
-  --fnos-red-ring: rgba(246, 44, 85, 0.42);
-  --fnos-blue: #1b73fb;
-  --fnos-yellow: #f8bf28;
-  --fnos-orange: #fc5e25;
-  --fnos-green: #6bab45;
-  --fnos-purple: #c934e1;
-  --fnos-pink: #f05672;
-
-  /* ===== Backgrounds ===== */
-  --fnos-bg-primary: #0f0f0f;            /* 登录页/极深色 */
-  --fnos-bg-secondary: #24202e;          /* 主界面深紫灰 */
-  --fnos-bg-elev: rgba(255, 255, 255, 0.04);
-  --fnos-bg-card: rgba(255, 255, 255, 0.06);
-  --fnos-bg-card-hover: rgba(255, 255, 255, 0.10);
-  --fnos-bg-input: rgba(0, 0, 0, 0.3);
-  --fnos-bg-glass: rgba(0, 0, 0, 0.6);
-  --fnos-bg-overlay: rgba(0, 0, 0, 0.7);
-  --fnos-bg-gradient-primary: linear-gradient(180deg, #2d293a 0%, #14121b 100%);
-  --fnos-bg-gradient-overlay: linear-gradient(180deg, rgba(20, 18, 27, 0.4) 0%, #14121b 70%);
-
-  /* 统一主体色调：标题栏/侧栏所在的"收敛端"。所有页面共用，
-     不同页的强调色只作用于内容区，并向上渗透、在标题栏处收敛回此色。 */
-  --fnos-unified-base: linear-gradient(180deg, #211d33 0%, #1a1728 52%, #15121f 100%);
-
-  /* ===== Text ===== */
-  --fnos-text-primary: #ffffff;
-  --fnos-text-primary-dim: rgba(255, 255, 255, 0.9);
-  --fnos-text-secondary: rgba(255, 255, 255, 0.7);
-  --fnos-text-tertiary: rgba(255, 255, 255, 0.5);
-  --fnos-text-muted: rgba(255, 255, 255, 0.35);
-  --fnos-text-on-accent: #ffffff;
-
-  /* ===== Borders ===== */
-  --fnos-border-default: rgba(255, 255, 255, 0.12);
-  --fnos-border-subtle: rgba(255, 255, 255, 0.08);
-  --fnos-border-emphasis: rgba(255, 255, 255, 0.2);
-
-  /* ===== Shadows ===== */
-  --fnos-shadow-small: 0 1px 4px rgba(0, 0, 0, 0.4);
-  --fnos-shadow-medium: 0 4px 16px rgba(0, 0, 0, 0.3);
-  --fnos-shadow-large: 0 8px 32px rgba(0, 0, 0, 0.35);
-
   /* ===== Layout ===== */
   --fnos-sidebar-width: 240px;
   --fnos-sidebar-collapsed: 72px;
@@ -67,7 +28,7 @@
   --fnos-font: 'Montserrat', Helvetica, 'Helvetica Neue', 'PingFang SC', -apple-system,
                BlinkMacSystemFont, 'Segoe UI', 'Hiragino Sans GB', 'Microsoft YaHei', Arial, sans-serif;
 
-  /* ===== Element Plus overrides (dark glass) ===== */
+  /* ===== Element Plus mapping ===== */
   --el-color-primary: var(--fnos-red);
   --el-color-primary-light-3: #f4778e;
   --el-color-primary-light-5: #f89aaa;
@@ -77,7 +38,7 @@
 
   --el-bg-color: transparent;
   --el-bg-color-page: transparent;
-  --el-bg-color-overlay: #1f1c2a;
+  --el-bg-color-overlay: var(--mf-popover-bg);
 
   --el-text-color-primary: var(--fnos-text-primary);
   --el-text-color-regular: var(--fnos-text-primary-dim);
@@ -85,20 +46,23 @@
   --el-text-color-placeholder: var(--fnos-text-muted);
   --el-text-color-disabled: var(--fnos-text-muted);
 
-  --el-border-color: var(--fnos-border-default);
-  --el-border-color-light: var(--fnos-border-subtle);
-  --el-border-color-lighter: rgba(255, 255, 255, 0.05);
-  --el-border-color-extra-light: rgba(255, 255, 255, 0.04);
+  --el-border-color: var(--mf-border-2);
+  --el-border-color-light: var(--mf-border-1);
+  --el-border-color-lighter: var(--mf-border-1);
+  --el-border-color-extra-light: var(--mf-fill-1);
 
-  --el-fill-color: rgba(255, 255, 255, 0.06);
-  --el-fill-color-light: rgba(255, 255, 255, 0.04);
-  --el-fill-color-lighter: rgba(255, 255, 255, 0.03);
-  --el-fill-color-extra-light: rgba(255, 255, 255, 0.02);
+  --el-fill-color: var(--mf-fill-2);
+  --el-fill-color-light: var(--mf-fill-1);
+  --el-fill-color-lighter: var(--mf-fill-1);
+  --el-fill-color-extra-light: var(--mf-fill-1);
   --el-fill-color-blank: transparent;
 
-  --el-disabled-bg-color: rgba(255, 255, 255, 0.04);
+  --el-disabled-bg-color: var(--mf-fill-1);
   --el-disabled-text-color: var(--fnos-text-muted);
-  --el-disabled-border-color: var(--fnos-border-subtle);
+  --el-disabled-border-color: var(--mf-border-1);
+
+  --el-mask-color: var(--mf-overlay);
+  --el-mask-color-extra-light: var(--mf-overlay);
 }
 
 /* ===== Base reset ===== */
@@ -108,7 +72,7 @@ html, body, #app { height: 100%; margin: 0; padding: 0; }
 body {
   font-family: var(--fnos-font);
   color: var(--fnos-text-primary);
-  background-color: var(--fnos-bg-secondary);
+  background-color: var(--mf-page-bg);
   font-size: 14px;
   line-height: 1.5;
   -webkit-font-smoothing: antialiased;
@@ -122,40 +86,40 @@ body {
 ::-webkit-scrollbar { width: 8px; height: 8px; }
 ::-webkit-scrollbar-track { background: transparent; }
 ::-webkit-scrollbar-thumb {
-  background: rgba(255, 255, 255, 0.15);
+  background: var(--mf-scroll-thumb);
   border-radius: 4px;
-  &:hover { background: rgba(255, 255, 255, 0.28); }
+  &:hover { background: var(--mf-scroll-thumb-hover); }
 }
 
 /* ===== Selection ===== */
-::selection { background: var(--fnos-red); color: #fff; }
+::selection { background: var(--fnos-red); color: var(--fnos-text-on-accent); }
 
 /* ===== Glass utility =====
    (移除了 backdrop-filter：它会把元素永久提升为合成层并持续重算背景模糊，
    手机/后台标签开销大。改用略不透明的纯色底近似，视觉几乎无差) */
 .fnos-glass {
-  background: rgba(30, 28, 42, 0.92);
-  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: var(--mf-glass-panel);
+  border: 1px solid var(--mf-border-2);
 }
 .fnos-glass-strong {
-  background: rgba(0, 0, 0, 0.85);
-  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: var(--mf-glass-panel);
+  border: 1px solid var(--mf-border-2);
 }
 
 /* ===== Element Plus dark component overrides ===== */
 
 /* Buttons */
 .el-button {
-  border-color: rgba(255, 255, 255, 0.18);
-  background: rgba(255, 255, 255, 0.06);
+  border-color: var(--mf-border-3);
+  background: var(--mf-fill-2);
   color: var(--fnos-text-primary);
   &:hover, &:focus {
-    border-color: rgba(255, 255, 255, 0.35);
-    background: rgba(255, 255, 255, 0.10);
+    border-color: var(--mf-border-3);
+    background: var(--mf-fill-3);
     color: var(--fnos-text-primary);
   }
-  &.is-circle { background: rgba(255, 255, 255, 0.06); }
-  &.is-circle:hover { background: rgba(255, 255, 255, 0.12); }
+  &.is-circle { background: var(--mf-fill-2); }
+  &.is-circle:hover { background: var(--mf-fill-4); }
 
   &--primary {
     background: var(--fnos-red);
@@ -166,12 +130,12 @@ body {
     &.is-plain {
       background: var(--fnos-red-soft);
       border-color: rgba(246, 44, 85, 0.4);
-      color: var(--fnos-red);
+      color: var(--mf-red-text);
     }
   }
   &[disabled], &.is-disabled {
-    background: rgba(255, 255, 255, 0.04) !important;
-    border-color: rgba(255, 255, 255, 0.08) !important;
+    background: var(--mf-fill-1) !important;
+    border-color: var(--mf-border-2) !important;
     color: var(--fnos-text-muted) !important;
   }
 
@@ -192,7 +156,7 @@ body {
   outline: none !important;
   box-shadow: none !important;
   &:hover, &:focus {
-    background: rgba(255, 255, 255, 0.1) !important;
+    background: var(--mf-fill-3) !important;
     outline: none !important;
     box-shadow: none !important;
   }
@@ -207,17 +171,17 @@ button, a, [role="button"] {
 /* Inputs */
 .el-input {
   --el-input-bg-color: var(--fnos-bg-input);
-  --el-input-border-color: rgba(255, 255, 255, 0.12);
-  --el-input-hover-border-color: rgba(255, 255, 255, 0.25);
+  --el-input-border-color: var(--mf-border-2);
+  --el-input-hover-border-color: var(--mf-border-3);
   --el-input-focus-border-color: var(--fnos-red);
   --el-input-text-color: var(--fnos-text-primary);
   --el-input-placeholder-color: var(--fnos-text-muted);
 }
 .el-input__wrapper {
-  background: rgba(255, 255, 255, 0.06);
-  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.12) inset !important;
+  background: var(--mf-input-bg);
+  box-shadow: 0 0 0 1px var(--mf-border-2) inset !important;
   border-radius: var(--fnos-radius);
-  &:hover { box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.25) inset !important; }
+  &:hover { box-shadow: 0 0 0 1px var(--mf-border-3) inset !important; }
   &.is-focus { box-shadow: 0 0 0 1px var(--fnos-red) inset !important; }
 }
 .el-input__inner {
@@ -225,8 +189,8 @@ button, a, [role="button"] {
   &::placeholder { color: var(--fnos-text-muted); }
 }
 .el-textarea__inner {
-  background: rgba(255, 255, 255, 0.06);
-  border-color: rgba(255, 255, 255, 0.12);
+  background: var(--mf-input-bg);
+  border-color: var(--mf-border-2);
   color: var(--fnos-text-primary);
   &:hover, &:focus { border-color: var(--fnos-red); }
 }
@@ -240,27 +204,27 @@ button, a, [role="button"] {
   animation: none !important;
 }
 .el-popper, .el-popover, .el-dropdown-menu, .el-tooltip__popper {
-  background: #1f1c2a !important;
-  border: 1px solid rgba(255, 255, 255, 0.12) !important;
+  background: var(--mf-popover-bg) !important;
+  border: 1px solid var(--mf-border-2) !important;
   color: var(--fnos-text-primary) !important;
   box-shadow: var(--fnos-shadow-large) !important;
 }
 .el-popper.is-light .el-popper__arrow::before {
-  background: #1f1c2a !important;
-  border-color: rgba(255, 255, 255, 0.12) !important;
+  background: var(--mf-popover-bg) !important;
+  border-color: var(--mf-border-2) !important;
 }
 /* 提示框只要一个框,去掉下沿的菱形箭头 */
 .el-tooltip .el-popper__arrow { display: none !important; }
 .el-dropdown-menu__item {
   color: var(--fnos-text-primary-dim);
-  &:hover, &:focus { background: rgba(255, 255, 255, 0.08); color: var(--fnos-text-primary); }
-  &.is-divided { border-top-color: rgba(255, 255, 255, 0.08); }
+  &:hover, &:focus { background: var(--mf-fill-3); color: var(--fnos-text-primary); }
+  &.is-divided { border-top-color: var(--mf-border-2); }
 }
 
 /* Dialog */
 .el-dialog {
-  background: #1f1c2a !important;
-  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: var(--mf-popover-bg) !important;
+  border: 1px solid var(--mf-border-2);
   border-radius: var(--fnos-radius-lg) !important;
   .el-dialog__header { padding: 20px 24px 0; }
   .el-dialog__title { color: var(--fnos-text-primary); font-weight: 600; }
@@ -272,8 +236,8 @@ button, a, [role="button"] {
    全局兜底暗色——必须 !important 覆盖 Element Plus 默认白色透明底,
    否则深色主题下后面页面透出、用户感知不到"这是一层模态" */
 .el-message-box {
-  background: #1f1c2a !important;
-  border: 1px solid rgba(255, 255, 255, 0.12) !important;
+  background: var(--mf-popover-bg) !important;
+  border: 1px solid var(--mf-border-2) !important;
   border-radius: var(--fnos-radius-lg) !important;
   color: var(--fnos-text-primary) !important;
   box-shadow: var(--fnos-shadow-large) !important;
@@ -282,26 +246,26 @@ button, a, [role="button"] {
   .el-message-box__content { color: var(--fnos-text-primary-dim) !important; }
   .el-message-box__container { color: var(--fnos-text-primary-dim) !important; }
   .el-message-box__btns { padding-top: 16px; }
-  .el-message-box__btns .el-button { background: rgba(255, 255, 255, 0.06); border-color: rgba(255, 255, 255, 0.18); color: var(--fnos-text-primary); }
-  .el-message-box__btns .el-button:hover { background: rgba(255, 255, 255, 0.10); border-color: rgba(255, 255, 255, 0.28); }
+  .el-message-box__btns .el-button { background: var(--mf-fill-2); border-color: var(--mf-border-3); color: var(--fnos-text-primary); }
+  .el-message-box__btns .el-button:hover { background: var(--mf-fill-3); border-color: var(--mf-border-3); }
   .el-message-box__btns .el-button--primary { background: var(--fnos-red); border-color: var(--fnos-red); color: #fff; }
   .el-message-box__btns .el-button--primary:hover { background: var(--fnos-red-hover); border-color: var(--fnos-red-hover); }
 }
 /* MessageBox 模态遮罩也必须足够深,避免半透出底层页面 */
-.el-overlay { background-color: rgba(0, 0, 0, 0.55) !important; }
+.el-overlay { background-color: var(--mf-overlay) !important; }
 .el-overlay-dialog { background-color: transparent !important; }
 
 /* ===== P0 弹层组件(Select 下拉项 / PopConfirm)===== */
 .el-select-dropdown {
-  background: #1f1c2a !important;
-  border: 1px solid rgba(255, 255, 255, 0.12) !important;
+  background: var(--mf-popover-bg) !important;
+  border: 1px solid var(--mf-border-2) !important;
   box-shadow: var(--fnos-shadow-large) !important;
 }
 .el-select-dropdown__item {
   color: var(--fnos-text-primary-dim) !important;
   background: transparent !important;
-  &:hover, &.hovering { background: rgba(255, 255, 255, 0.08) !important; color: var(--fnos-text-primary) !important; }
-  &.selected { color: var(--fnos-red) !important; font-weight: 600; }
+  &:hover, &.hovering { background: var(--mf-fill-3) !important; color: var(--fnos-text-primary) !important; }
+  &.selected { color: var(--mf-red-text) !important; font-weight: 600; }
 }
 .el-select-group__title { color: var(--fnos-text-tertiary) !important; font-size: 12px; }
 
@@ -309,8 +273,8 @@ button, a, [role="button"] {
   /* PopConfirm 浮层走 el-popper,通用暗色已覆写;这里只补它特有的按钮区 */
   .el-popconfirm__main { color: var(--fnos-text-primary-dim) !important; }
   .el-popconfirm__action { padding-top: 12px; }
-  .el-popconfirm__action .el-button { background: rgba(255, 255, 255, 0.06); border-color: rgba(255, 255, 255, 0.18); color: var(--fnos-text-primary); }
-  .el-popconfirm__action .el-button:hover { background: rgba(255, 255, 255, 0.12); border-color: rgba(255, 255, 255, 0.28); }
+  .el-popconfirm__action .el-button { background: var(--mf-fill-2); border-color: var(--mf-border-3); color: var(--fnos-text-primary); }
+  .el-popconfirm__action .el-button:hover { background: var(--mf-fill-3); border-color: var(--mf-border-3); }
   .el-popconfirm__action .el-button--primary { background: var(--fnos-red); border-color: var(--fnos-red); color: #fff; }
   .el-popconfirm__action .el-button--primary:hover { background: var(--fnos-red-hover); border-color: var(--fnos-red-hover); }
 }
@@ -320,52 +284,52 @@ button, a, [role="button"] {
    取消/确定按钮——的暗色反馈,避免深色主题下出现 EP 默认浅色残留 */
 .el-time-picker {
   .el-time-panel {
-    background: #1f1c2a;
-    border: 1px solid rgba(255, 255, 255, 0.12);
+    background: var(--mf-popover-bg);
+    border: 1px solid var(--mf-border-2);
   }
   .el-time-spinner__item { color: var(--fnos-text-primary-dim); }
   .el-time-spinner__item:hover:not(.disabled):not(.active) {
-    background: rgba(255, 255, 255, 0.08);
+    background: var(--mf-fill-3);
     color: var(--fnos-text-primary);
   }
-  .el-time-spinner__item.active:not(.disabled) { color: var(--fnos-red); font-weight: 600; }
+  .el-time-spinner__item.active:not(.disabled) { color: var(--mf-red-text); font-weight: 600; }
   .el-time-panel__btn { color: var(--fnos-text-secondary); }
-  .el-time-panel__btn.confirm { color: var(--fnos-red); font-weight: 600; }
-  .el-time-panel__footer { border-top-color: rgba(255, 255, 255, 0.08); }
+  .el-time-panel__btn.confirm { color: var(--mf-red-text); font-weight: 600; }
+  .el-time-panel__footer { border-top-color: var(--mf-border-2); }
 }
 
 /* ===== P1 表单/交互控件组件覆写 ===== */
 .el-segmented {
-  background: rgba(255, 255, 255, 0.06) !important;
-  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: var(--mf-fill-2) !important;
+  border: 1px solid var(--mf-border-2);
   color: var(--fnos-text-primary-dim);
   .el-segmented__item { color: var(--fnos-text-secondary) !important; background: transparent !important; }
-  .el-segmented__item:hover { color: var(--fnos-text-primary) !important; background: rgba(255, 255, 255, 0.04) !important; }
-  .el-segmented__item-selected { background: rgba(255, 255, 255, 0.12) !important; color: var(--fnos-text-primary) !important; box-shadow: var(--fnos-shadow-small); }
+  .el-segmented__item:hover { color: var(--fnos-text-primary) !important; background: var(--mf-fill-1) !important; }
+  .el-segmented__item-selected { background: var(--mf-fill-4) !important; color: var(--fnos-text-primary) !important; box-shadow: var(--fnos-shadow-small); }
 }
 .el-segmented.is-disabled { opacity: 0.6; }
 
 .el-switch {
-  --el-switch-off-color: rgba(255, 255, 255, 0.18);
+  --el-switch-off-color: var(--mf-fill-5);
   --el-switch-on-color: var(--fnos-red);
   --el-switch-border-color: transparent;
   .el-switch__label { color: var(--fnos-text-secondary); }
-  .el-switch__label.is-active { color: var(--fnos-red); }
-  .el-switch__core { background: rgba(255, 255, 255, 0.18); border-color: transparent; }
+  .el-switch__label.is-active { color: var(--mf-red-text); }
+  .el-switch__core { background: var(--mf-fill-5); border-color: transparent; }
   .el-switch.is-checked .el-switch__core { background: var(--fnos-red); border-color: var(--fnos-red); }
 }
 
 .el-progress {
-  .el-progress-bar__outer { background: rgba(255, 255, 255, 0.1); }
+  .el-progress-bar__outer { background: var(--mf-fill-3); }
   .el-progress-bar__inner { background: var(--fnos-red); }
   .el-progress__text { color: var(--fnos-text-primary-dim); }
-  .el-progress-circle__track { stroke: rgba(255, 255, 255, 0.1); }
+  .el-progress-circle__track { stroke: var(--mf-fill-3); }
   .el-progress-circle__path { stroke: var(--fnos-red); }
 }
 
 .el-alert {
-  background: rgba(31, 28, 42, 0.85) !important;
-  border: 1px solid rgba(255, 255, 255, 0.12) !important;
+  background: var(--mf-popover-bg) !important;
+  border: 1px solid var(--mf-border-2) !important;
   color: var(--fnos-text-primary) !important;
   .el-alert__title { color: var(--fnos-text-primary) !important; }
   .el-alert__description { color: var(--fnos-text-secondary) !important; }
@@ -385,7 +349,7 @@ button, a, [role="button"] {
 
 .el-form {
   .el-form-item__label { color: var(--fnos-text-secondary) !important; }
-  .el-form-item__error { color: var(--fnos-red) !important; }
+  .el-form-item__error { color: var(--mf-red-text) !important; }
 }
 
 .el-descriptions {
@@ -393,8 +357,8 @@ button, a, [role="button"] {
   .el-descriptions__label { color: var(--fnos-text-tertiary); }
   .el-descriptions__content { color: var(--fnos-text-primary-dim); }
   .el-descriptions__cell { background: transparent; }
-  .el-descriptions__bordered { border-color: rgba(255, 255, 255, 0.08); }
-  .el-descriptions__bordered .el-descriptions__cell { border-color: rgba(255, 255, 255, 0.08); }
+  .el-descriptions__bordered { border-color: var(--mf-border-2); }
+  .el-descriptions__bordered .el-descriptions__cell { border-color: var(--mf-border-2); }
   .el-descriptions__title { color: var(--fnos-text-primary); }
 }
 
@@ -404,10 +368,10 @@ button, a, [role="button"] {
 
 .el-upload {
   .el-upload-dragger {
-    background: rgba(255, 255, 255, 0.04) !important;
-    border: 1px dashed rgba(255, 255, 255, 0.18) !important;
+    background: var(--mf-fill-1) !important;
+    border: 1px dashed var(--mf-border-3) !important;
     color: var(--fnos-text-secondary) !important;
-    &:hover { border-color: rgba(255, 255, 255, 0.35) !important; }
+    &:hover { border-color: var(--mf-border-3) !important; }
   }
   .el-upload-list__item { color: var(--fnos-text-primary-dim); background: transparent; }
   .el-upload-list__item .el-upload-list__item-name { color: var(--fnos-text-primary-dim); }
@@ -417,19 +381,19 @@ button, a, [role="button"] {
 
 /* ===== P2 装饰/容器组件 ===== */
 .el-divider {
-  background-color: rgba(255, 255, 255, 0.08);
+  background-color: var(--mf-fill-3);
   .el-divider__text { color: var(--fnos-text-tertiary); background: transparent; }
 }
 .el-icon { color: inherit; }
 .el-dropdown { color: inherit; }
 
 /* Drawer */
-.el-drawer { background: #1f1c2a !important; }
+.el-drawer { background: var(--mf-popover-bg) !important; }
 .el-drawer__header { color: var(--fnos-text-primary); margin-bottom: 16px; }
 
 /* Slider (progress bar / volume) */
 .el-slider {
-  --el-slider-runway-bg-color: rgba(255, 255, 255, 0.18);
+  --el-slider-runway-bg-color: var(--mf-fill-5);
   --el-slider-main-bg-color: var(--fnos-red);
   --el-slider-button-size: 14px;
   --el-slider-button-wrapper-size: 28px;
@@ -441,17 +405,17 @@ button, a, [role="button"] {
 /* Pagination */
 .el-pagination {
   --el-pagination-bg-color: transparent;
-  --el-pagination-button-bg-color: rgba(255, 255, 255, 0.06);
+  --el-pagination-button-bg-color: var(--mf-fill-2);
   --el-pagination-button-color: var(--fnos-text-primary-dim);
   --el-pagination-button-disabled-color: var(--fnos-text-muted);
   --el-pagination-hover-color: var(--fnos-red);
   color: var(--fnos-text-primary-dim);
   .btn-prev, .btn-next, .el-pager li {
-    background: rgba(255, 255, 255, 0.06) !important;
+    background: var(--mf-fill-2) !important;
     color: var(--fnos-text-primary-dim) !important;
   }
   .el-pager li.is-active { background: var(--fnos-red) !important; color: #fff !important; }
-  .el-pagination__sizes .el-select .el-input__wrapper { background: rgba(255, 255, 255, 0.08); }
+  .el-pagination__sizes .el-select .el-input__wrapper { background: var(--mf-fill-3); }
   .el-pagination__total, .el-pagination__jump { color: var(--fnos-text-secondary); }
 }
 
@@ -459,39 +423,39 @@ button, a, [role="button"] {
 .el-table {
   --el-table-bg-color: transparent;
   --el-table-tr-bg-color: transparent;
-  --el-table-header-bg-color: rgba(255, 255, 255, 0.04);
-  --el-table-border-color: rgba(255, 255, 255, 0.06);
-  --el-table-border: 1px solid rgba(255, 255, 255, 0.06);
+  --el-table-header-bg-color: var(--mf-fill-1);
+  --el-table-border-color: var(--mf-border-1);
+  --el-table-border: 1px solid var(--mf-border-1);
   --el-table-header-text-color: var(--fnos-text-secondary);
   --el-table-text-color: var(--fnos-text-primary-dim);
-  --el-table-row-hover-bg-color: rgba(255, 255, 255, 0.06);
+  --el-table-row-hover-bg-color: var(--mf-fill-2);
   --el-table-current-row-bg-color: rgba(246, 44, 85, 0.12);
   background: transparent !important;
   color: var(--fnos-text-primary-dim);
   &::before, &::after { background: transparent !important; }
   th.el-table__cell {
-    background: rgba(255, 255, 255, 0.04) !important;
+    background: var(--mf-fill-1) !important;
     color: var(--fnos-text-secondary) !important;
-    border-bottom-color: rgba(255, 255, 255, 0.08) !important;
+    border-bottom-color: var(--mf-border-2) !important;
     font-weight: 500;
   }
   td.el-table__cell {
     background: transparent !important;
-    border-bottom-color: rgba(255, 255, 255, 0.06) !important;
+    border-bottom-color: var(--mf-border-1) !important;
   }
   tr { background: transparent !important; }
-  tr:hover > td.el-table__cell { background: rgba(255, 255, 255, 0.06) !important; }
+  tr:hover > td.el-table__cell { background: var(--mf-fill-2) !important; }
   tr.current-row > td.el-table__cell { background: rgba(246, 44, 85, 0.14) !important; }
   .el-table__empty-block { background: transparent !important; }
   .el-table__empty-text { color: var(--fnos-text-muted); }
 }
 
 /* Loading */
-.el-loading-mask { background: rgba(0, 0, 0, 0.55) !important; }
+.el-loading-mask { background: var(--mf-overlay) !important; }
 .el-loading-spinner .path { stroke: var(--fnos-red) !important; }
 
 /* Message */
-.el-message { background: rgba(31, 28, 42, 0.95) !important; border: 1px solid rgba(255, 255, 255, 0.1) !important; color: #fff !important; }
+.el-message { background: var(--mf-popover-bg) !important; border: 1px solid var(--mf-border-2) !important; color: var(--fnos-text-primary) !important; }
 
 /* Checkbox / Radio */
 .el-checkbox__input.is-checked .el-checkbox__inner {
@@ -510,29 +474,29 @@ button, a, [role="button"] {
   border-right: none !important;
   --el-menu-bg-color: transparent;
   --el-menu-text-color: var(--fnos-text-secondary);
-  --el-menu-hover-bg-color: rgba(255, 255, 255, 0.06);
+  --el-menu-hover-bg-color: var(--mf-fill-2);
   --el-menu-active-color: var(--fnos-red);
 }
 .el-menu-item {
   color: var(--fnos-text-secondary) !important;
-  &:hover { background: rgba(255, 255, 255, 0.06) !important; color: var(--fnos-text-primary) !important; }
-  &.is-active { color: var(--fnos-red) !important; background: rgba(246, 44, 85, 0.10) !important; }
+  &:hover { background: var(--mf-fill-2) !important; color: var(--fnos-text-primary) !important; }
+  &.is-active { color: var(--mf-red-text) !important; background: rgba(246, 44, 85, 0.10) !important; }
 }
 
 /* Image placeholder */
-.el-image__placeholder { background: rgba(255, 255, 255, 0.06) !important; }
-.el-image__error { background: rgba(255, 255, 255, 0.04) !important; }
+.el-image__placeholder { background: var(--mf-fill-2) !important; }
+.el-image__error { background: var(--mf-fill-1) !important; }
 
 /* Tabs */
 .el-tabs__item { color: var(--fnos-text-secondary) !important; }
-.el-tabs__item.is-active { color: var(--fnos-red) !important; }
+.el-tabs__item.is-active { color: var(--mf-red-text) !important; }
 .el-tabs__active-bar { background-color: var(--fnos-red) !important; }
 
 /* Tag */
-.el-tag { background: rgba(255, 255, 255, 0.08); border-color: rgba(255, 255, 255, 0.15); color: var(--fnos-text-primary-dim); }
+.el-tag { background: var(--mf-fill-2); border-color: var(--mf-border-2); color: var(--fnos-text-primary-dim); }
 
 /* Card */
-.el-card { background: rgba(255, 255, 255, 0.04) !important; border: 1px solid rgba(255, 255, 255, 0.08) !important; color: var(--fnos-text-primary-dim) !important; }
+.el-card { background: var(--mf-surface-1) !important; border: 1px solid var(--mf-border-1) !important; color: var(--fnos-text-primary-dim) !important; }
 
 /* ============================================================================
    通用交互/动画工具类
@@ -553,12 +517,12 @@ button, a, [role="button"] {
 .fnos-shimmer {
   position: relative;
   overflow: hidden;
-  background: rgba(255, 255, 255, 0.05);
+  background: var(--mf-fill-2);
   &::after {
     content: '';
     position: absolute;
     inset: 0;
-    background: linear-gradient(90deg, transparent, rgba(255,255,255,0.08), transparent);
+    background: linear-gradient(90deg, transparent, var(--mf-fill-3), transparent);
     transform: translateX(-100%);
     animation: fnos-shimmer 1.4s infinite;
   }
@@ -580,7 +544,7 @@ button, a, [role="button"] {
     width: 72px;
     height: 72px;
     border-radius: 50%;
-    background: rgba(255, 255, 255, 0.06);
+    background: var(--mf-fill-2);
     display: flex;
     align-items: center;
     justify-content: center;
@@ -612,7 +576,7 @@ button, a, [role="button"] {
     content: '';
     position: absolute;
     inset: 0;
-    background: linear-gradient(115deg, transparent 30%, rgba(255,255,255,0.12) 48%, rgba(255,255,255,0.05) 52%, transparent 70%);
+    background: linear-gradient(115deg, transparent 30%, var(--mf-fill-4) 48%, var(--mf-fill-2) 52%, transparent 70%);
     transform: translateX(-120%);
     transition: transform 0.55s ease;
     pointer-events: none;
@@ -668,7 +632,7 @@ button, a, [role="button"] {
    登录页：左下角柔和流动极光（黄→粉→品红→橙向上晕染）
    ========================================================================== */
 body.fnos-login {
-  background-color: #0d0d0f;
+  background-color: var(--mf-login-bg);
   position: relative;
   overflow: hidden;
 }
@@ -911,12 +875,12 @@ html.tab-hidden body.fnos-login::before, html.tab-hidden body.fnos-login::after 
   align-items: center;
   justify-content: center;
   padding: 0;
-  border: 1px solid rgba(255, 255, 255, 0.45);
+  border: 1px solid var(--mf-border-3);
   border-radius: 50%;
   background: rgba(20, 18, 30, 0.88);
   color: #fff;
   cursor: pointer;
-  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.38), 0 0 12px rgba(255, 255, 255, 0.10);
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.38), 0 0 12px var(--mf-fill-3);
   opacity: 0;
   transform: translate(-50%, -50%) scale(0.78);
   transition: opacity 0.2s ease, transform 0.24s cubic-bezier(0.34, 1.4, 0.64, 1),
@@ -943,7 +907,7 @@ html.tab-hidden body.fnos-login::before, html.tab-hidden body.fnos-login::after 
 .mf-cp-spin {
   width: 42%;
   height: 42%;
-  border: 2px solid rgba(255, 255, 255, 0.32);
+  border: 2px solid var(--mf-border-3);
   border-top-color: #fff;
   border-radius: 50%;
   animation: mf-cp-rotate 0.7s linear infinite;
@@ -951,7 +915,7 @@ html.tab-hidden body.fnos-login::before, html.tab-hidden body.fnos-login::after 
 @keyframes mf-cp-rotate { to { transform: rotate(360deg); } }
 
 /* 桌面端：hover 封面才出现 */
-@media (hover: hover) and (pointer: fine) {
+@media (hover:hover) and (pointer: fine) {
   .mf-coverwrap:hover .mf-cover-play,
   .mf-coverwrap:focus-within .mf-cover-play {
     opacity: 1;
@@ -961,8 +925,8 @@ html.tab-hidden body.fnos-login::before, html.tab-hidden body.fnos-login::after 
   .mf-cover-play:hover {
     /* 去除填充高亮：保持磨砂透明，仅加强亮边与光晕 */
     background: rgba(34, 30, 46, 0.55);
-    border-color: rgba(255, 255, 255, 0.75);
-    box-shadow: 0 0 18px rgba(255, 255, 255, 0.30), 0 10px 24px rgba(0, 0, 0, 0.45);
+    border-color: var(--mf-border-3);
+    box-shadow: 0 0 18px var(--mf-fill-6), 0 10px 24px rgba(0, 0, 0, 0.45);
     transform: translate(-50%, -50%) scale(1.08);
     &.pos-br { transform: translate(0, 0) scale(1.08); }
   }
@@ -981,7 +945,7 @@ html.tab-hidden body.fnos-login::before, html.tab-hidden body.fnos-login::after 
     &.sz-lg { width: 46px; height: 46px; }
     &.sz-md { width: 34px; height: 34px; }
     &.sz-sm { width: 28px; height: 28px; }
-    &:active { background: rgba(40, 36, 54, 0.6); border-color: rgba(255, 255, 255, 0.7); }
+    &:active { background: rgba(40, 36, 54, 0.6); border-color: var(--mf-border-3); }
   }
 }
 
@@ -1004,7 +968,7 @@ html.tab-hidden body.fnos-login::before, html.tab-hidden body.fnos-login::after 
   width: 30px;
   height: 30px;
   padding: 0;
-  border: 1px solid rgba(255, 255, 255, 0.22);
+  border: 1px solid var(--mf-border-3);
   border-radius: 50%;
   background: rgba(12, 10, 18, 0.55);
   color: #fff;
@@ -1015,20 +979,20 @@ html.tab-hidden body.fnos-login::before, html.tab-hidden body.fnos-login::after 
   transition: opacity 0.2s ease, transform 0.22s ease, background 0.2s ease, border-color 0.2s ease;
 
   &.active {
-    color: var(--fnos-red);
+    color: var(--mf-red-text);
     border-color: rgba(246, 44, 85, 0.55);
-    .mf-icon { color: var(--fnos-red); }
+    .mf-icon { color: var(--mf-red-text); }
   }
   &:hover {
     background: rgba(34, 30, 46, 0.7);
-    border-color: rgba(255, 255, 255, 0.5);
+    border-color: var(--mf-border-3);
     transform: scale(1.08);
   }
   &:active { transform: scale(0.92); }
 }
 
 /* 桌面端：hover 封面才出现 */
-@media (hover: hover) and (pointer: fine) {
+@media (hover:hover) and (pointer: fine) {
   .mf-coverwrap:hover .card-fav-btn,
   .mf-coverwrap:focus-within .card-fav-btn {
     opacity: 1;

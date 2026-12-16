@@ -473,7 +473,7 @@ defineExpose({ refresh });
 <style lang="scss" scoped>
 .hint { font-size: 12px; color: var(--fnos-text-tertiary); line-height: 1.6; }
 .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
-.cell-fail { color: var(--fnos-red); font-weight: 600; }
+.cell-fail { color: var(--mf-red-text); font-weight: 600; }
 
 .jobs-toolbar {
   display: flex; justify-content: space-between; align-items: center;

@@ -110,7 +110,7 @@ async function submitPassword() {
   width: 100vw;
   overflow: hidden;
   background: transparent; /* 让 body.fnos-login 的流动极光透出来 */
-  color: #fff;
+  color: var(--fnos-text-primary);
 }
 
 /* ===== Corner labels ===== */
@@ -119,7 +119,7 @@ async function submitPassword() {
   font-size: 11px;
   font-weight: 500;
   letter-spacing: 0.18em;
-  color: rgba(255, 255, 255, 0.55);
+  color: var(--fnos-text-tertiary);
   font-family: var(--fnos-font);
   text-transform: uppercase;
   pointer-events: none;
@@ -138,10 +138,10 @@ async function submitPassword() {
   width: 420px;
   padding: 44px 40px 36px;
   border-radius: 20px;
-  background: rgba(0, 0, 0, 0.82);
-  border: 1px solid rgba(255, 255, 255, 0.12);
-  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.08);
-  color: #fff;
+  background: var(--mf-glass-panel);
+  border: 1px solid var(--mf-border-2);
+  box-shadow: var(--mf-shadow-float);
+  color: var(--fnos-text-primary);
 
   .login-header {
     text-align: left;
@@ -168,11 +168,11 @@ async function submitPassword() {
       margin: 0;
       font-size: 30px; font-weight: 700;
       letter-spacing: -0.3px;
-      color: #fff;
+      color: var(--fnos-text-primary);
     }
     .subtitle {
       margin: 6px 0 0;
-      color: rgba(255, 255, 255, 0.6);
+      color: var(--fnos-text-secondary);
       font-size: 14px;
       font-weight: 400;
     }
@@ -181,21 +181,21 @@ async function submitPassword() {
   .login-form {
     :deep(.el-form-item) { margin-bottom: 18px; }
     :deep(.el-input__wrapper) {
-      background: rgba(0, 0, 0, 0.35) !important;
-      box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.12) inset !important;
+      background: var(--mf-input-bg) !important;
+      box-shadow: 0 0 0 1px var(--mf-border-2) inset !important;
       border-radius: 10px;
       padding: 4px 12px;
-      &:hover { box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.22) inset !important; }
+      &:hover { box-shadow: 0 0 0 1px var(--mf-border-3) inset !important; }
       &.is-focus { box-shadow: 0 0 0 1px var(--fnos-red) inset !important; }
     }
     :deep(.el-input__inner) {
-      color: #fff !important;
+      color: var(--fnos-text-primary) !important;
       height: 42px;
       font-size: 15px;
-      &::placeholder { color: rgba(255, 255, 255, 0.4); }
+      &::placeholder { color: var(--fnos-text-muted); }
     }
-    :deep(.el-input__prefix-inner) { color: rgba(255, 255, 255, 0.55); }
-    :deep(.el-input__suffix .el-input__icon) { color: rgba(255, 255, 255, 0.5); }
+    :deep(.el-input__prefix-inner) { color: var(--fnos-text-tertiary); }
+    :deep(.el-input__suffix .el-input__icon) { color: var(--fnos-text-tertiary); }
   }
   .login-btn {
     width: 100%;
@@ -206,7 +206,7 @@ async function submitPassword() {
     border-radius: 10px;
     background: var(--fnos-red) !important;
     border: none !important;
-    box-shadow: 0 8px 22px rgba(246, 44, 85, 0.45) !important;
+    box-shadow: 0 8px 22px rgba(246, 44, 85, 0.35) !important;
     letter-spacing: 0.5px;
     &:hover { background: var(--fnos-red-hover) !important; }
   }

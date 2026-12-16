@@ -268,7 +268,7 @@ onMounted(() => { loadPlayerTokens(); loadCtlTargets(); });
 
 <style lang="scss" scoped>
 .player-ctl {
-  background: rgba(255,255,255,0.045); border: 1px solid rgba(255,255,255,0.08);
+  background: var(--mf-fill-1); border: 1px solid var(--mf-border-2);
   border-left: 3px solid var(--fnos-blue, #4a9eff); border-radius: 10px; padding: 14px 16px; margin-bottom: 22px;
   .player-ctl-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 12px;
     .player-ctl-title { font-size: 15px; font-weight: 700; display: inline-flex; align-items: center; gap: 6px; }
@@ -276,9 +276,9 @@ onMounted(() => { loadPlayerTokens(); loadCtlTargets(); });
     .player-ctl-tokenrow { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
   }
   .player-tokens {
-    border: 1px solid rgba(255,255,255,0.08); border-radius: 8px; background: rgba(0,0,0,0.18);
+    border: 1px solid var(--mf-border-2); border-radius: 8px; background: rgba(0,0,0,0.18);
     padding: 10px 12px; margin-bottom: 12px;
-    .tokens-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 8px 4px; border-bottom: 1px dashed rgba(255,255,255,0.08);
+    .tokens-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 8px 4px; border-bottom: 1px dashed var(--mf-border-2);
       &:last-of-type { border-bottom: none; }
       .tokens-info { min-width: 0;
         .tokens-name { display: flex; align-items: center; gap: 6px;
@@ -301,7 +301,7 @@ onMounted(() => { loadPlayerTokens(); loadCtlTargets(); });
       .ctl-transport { display: flex; flex-wrap: wrap; gap: 2px 6px; align-items: center; }
     }
   }
-  .ctl-preview { border-top: 1px dashed rgba(255,255,255,0.12); padding-top: 12px;
+  .ctl-preview { border-top: 1px dashed var(--mf-border-2); padding-top: 12px;
     .ctl-label { font-size: 12px; color: var(--fnos-text-tertiary); display: block; margin-bottom: 6px; }
     .ctl-url-row { display: flex; gap: 8px; align-items: flex-start;
       .ctl-url { flex: 1; }

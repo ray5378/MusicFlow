@@ -638,7 +638,7 @@ onUnmounted(() => {
 .playlist-header { display: flex; gap: 24px; margin-bottom: 24px;
   .playlist-cover { width: 200px; height: 200px; border-radius: var(--fnos-radius-lg); overflow: hidden; flex-shrink: 0; box-shadow: 0 10px 30px rgba(0,0,0,0.4);
     img { width: 100%; height: 100%; object-fit: cover; }
-    .cover-placeholder { width: 100%; height: 100%; background: rgba(255,255,255,0.06); display: flex; align-items: center; justify-content: center; color: var(--fnos-text-muted); }
+    .cover-placeholder { width: 100%; height: 100%; background: var(--mf-fill-2); display: flex; align-items: center; justify-content: center; color: var(--fnos-text-muted); }
   }
   .playlist-meta { display: flex; flex-direction: column; justify-content: center;
     .label { font-size: 12px; color: var(--fnos-text-tertiary); text-transform: uppercase; display: flex; align-items: center; letter-spacing: 0.06em; }
@@ -651,8 +651,8 @@ onUnmounted(() => {
   }
 }
 .song-cover { width: 40px; height: 40px; border-radius: 4px; object-fit: cover; }
-.cover-placeholder { width: 40px; height: 40px; border-radius: 4px; background: rgba(255,255,255,0.06); display: flex; align-items: center; justify-content: center; color: var(--fnos-text-muted); font-size: 18px; }
-.unmatched-icon { color: #e6a23c; margin-left: 6px; vertical-align: middle; }
+.cover-placeholder { width: 40px; height: 40px; border-radius: 4px; background: var(--mf-fill-2); display: flex; align-items: center; justify-content: center; color: var(--fnos-text-muted); font-size: 18px; }
+.unmatched-icon { color: var(--fnos-yellow); margin-left: 6px; vertical-align: middle; }
 .matched-count { color: var(--fnos-green); font-weight: 500; }
 .batch-bar { margin-top: 12px; display: flex; align-items: center; gap: 12px; font-size: 13px; color: var(--fnos-text-secondary); }
 .match-progress { padding: 8px 0; }

@@ -1486,7 +1486,7 @@ watch(activeTab, (v) => {
 .fetch-tabs { margin-top: 8px; }
 .hint { font-size: 12px; color: var(--fnos-text-tertiary); line-height: 1.6; }
 .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
-.cell-fail { color: var(--fnos-red); font-weight: 600; }
+.cell-fail { color: var(--mf-red-text); font-weight: 600; }
 
 /* 配置 */
 .config-wrap { max-width: 960px; }
@@ -1559,7 +1559,7 @@ watch(activeTab, (v) => {
 .tag-repair-actions { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin: 4px 0 16px; }
 .tag-repair-write-hint { margin-top: 8px; }
 .tag-repair-stats { display: grid; grid-template-columns: repeat(4, minmax(120px, 1fr)); gap: 12px; margin: 4px 0 16px; max-width: 720px; }
-.stat-card { background: var(--fnos-bg-elevated, rgba(255, 255, 255, 0.04)); border: 1px solid var(--fnos-border, rgba(255, 255, 255, 0.1)); border-radius: 8px; padding: 12px 16px; text-align: center; }
+.stat-card { background: var(--fnos-bg-elevated, var(--mf-fill-1)); border: 1px solid var(--fnos-border, var(--mf-border-2)); border-radius: 8px; padding: 12px 16px; text-align: center; }
 .stat-value { font-size: 26px; font-weight: 700; line-height: 1.2; }
 .stat-label { margin-top: 4px; font-size: 12px; color: var(--fnos-text-tertiary); }
 .tag-repair-progress { margin: 0 0 16px; max-width: 720px; }
@@ -1571,7 +1571,7 @@ watch(activeTab, (v) => {
 .source-rows { display: flex; flex-direction: column; gap: 8px; }
 .source-row { display: grid; grid-template-columns: 96px 1fr 96px; align-items: center; gap: 10px; }
 .source-name { font-size: 13px; color: var(--fnos-text-secondary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.source-bar { height: 10px; border-radius: 5px; background: var(--fnos-bg-elevated, rgba(255, 255, 255, 0.06)); overflow: hidden; }
+.source-bar { height: 10px; border-radius: 5px; background: var(--fnos-bg-elevated, var(--mf-fill-2)); overflow: hidden; }
 .source-bar-fill { height: 100%; border-radius: 5px; background: var(--fnos-primary, #409eff); transition: width 0.3s ease; }
 .source-count { font-size: 12px; color: var(--fnos-text-tertiary); text-align: right; white-space: nowrap; }
 

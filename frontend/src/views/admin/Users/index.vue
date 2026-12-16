@@ -399,8 +399,8 @@ onMounted(loadUsers);
 .page-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 24px; flex-wrap: wrap; gap: 12px; h2 { font-size: 28px; font-weight: 700; margin: 0; } }
 .user-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 16px; }
 .user-card {
-  background: rgba(255,255,255,0.04) !important;
-  border: 1px solid rgba(255,255,255,0.07) !important;
+  background: var(--mf-fill-1) !important;
+  border: 1px solid var(--mf-border-1) !important;
   border-radius: var(--fnos-radius-lg) !important;
   color: var(--fnos-text-primary-dim);
   .user-header { display: flex; justify-content: space-between;
@@ -424,14 +424,14 @@ onMounted(loadUsers);
   }
   .access-perm-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 8px 16px; }
   .access-perm-item {
-    padding: 8px 10px; border: 1px solid rgba(255,255,255,0.06); border-radius: 8px; background: rgba(255,255,255,0.03);
+    padding: 8px 10px; border: 1px solid var(--mf-border-1); border-radius: 8px; background: var(--mf-fill-1);
     .el-checkbox { height: auto; margin-right: 0; white-space: normal; }
     .perm-label { font-size: 13px; }
     .perm-default-tag { margin-left: 6px; transform: scale(0.85); transform-origin: left center; }
     .perm-desc { font-size: 12px; color: var(--fnos-text-tertiary); line-height: 1.5; margin-top: 4px; padding-left: 24px; }
   }
   .renderer-hint { margin-bottom: 12px; }
-  .no-renderers { padding: 16px; text-align: center; color: var(--fnos-text-tertiary); font-size: 13px; border: 1px dashed rgba(255,255,255,0.12); border-radius: 8px; }
+  .no-renderers { padding: 16px; text-align: center; color: var(--fnos-text-tertiary); font-size: 13px; border: 1px dashed var(--mf-border-2); border-radius: 8px; }
   .access-renderer-grid { display: flex; flex-direction: column; gap: 8px; }
   .access-renderer-grid .el-checkbox { height: auto; margin-right: 0; white-space: normal; }
   .renderer-kind-tag { margin-right: 8px; transform: scale(0.9); transform-origin: left center; }

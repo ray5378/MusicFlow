@@ -6,8 +6,23 @@
     <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <meta name="description" content="MusicFlow - 自托管音乐库播放器" />
-    <meta name="theme-color" content="#1a1a2e" />
+    <meta name="theme-color" content="#211d33" />
     <title>MusicFlow</title>
+    <!-- 主题皮肤首屏防闪：在样式/应用脚本之前写入 <html data-theme>（默认暗色玻璃）。
+         键名与取值必须与 src/stores/theme.ts 的 THEME_STORAGE_KEY / THEME_SKINS 保持一致。 -->
+    <script>
+      (function () {
+        var skins = ["dark-glass", "dark-clean", "light-clean", "light-glass"];
+        var t = "dark-glass";
+        try {
+          var saved = localStorage.getItem("mf_theme");
+          if (saved && skins.indexOf(saved) >= 0) t = saved;
+        } catch (e) { /* 隐私模式：用默认皮肤 */ }
+        var d = document.documentElement;
+        d.setAttribute("data-theme", t);
+        d.style.colorScheme = t.indexOf("light") === 0 ? "light" : "dark";
+      })();
+    </script>
     <!-- 2026-11-05(P2):此前从 fonts.googleapis.com 拉 Montserrat(400/500/600/700)。
          该域名在生产网络内 DNS 解析超时(230 实测 15s 解析失败),每次首屏都会白等
          2 条 preconnect + 1 个外链 stylesheet + 4 个字体文件,且最终仍是回退字体。

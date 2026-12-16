@@ -377,13 +377,13 @@ onBeforeUnmount(() => window.removeEventListener("mf:song-deleted", onSongDelete
   display: flex; flex-direction: column; justify-content: space-between;
   padding: 18px;
   color: #fff;
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35), inset 0 1px 0 rgba(255, 255, 255, 0.12);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35), inset 0 1px 0 var(--mf-fill-4);
   transition: transform 0.25s ease, box-shadow 0.25s ease;
   isolation: isolate;
 }
 .tile:hover {
   transform: translateY(-4px);
-  box-shadow: 0 16px 36px rgba(0, 0, 0, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.18);
+  box-shadow: 0 16px 36px rgba(0, 0, 0, 0.45), inset 0 1px 0 var(--mf-fill-5);
 }
 .tile:active { transform: translateY(-1px) scale(0.98); }
 .tile .tile-glow {
@@ -401,7 +401,7 @@ onBeforeUnmount(() => window.removeEventListener("mf:song-deleted", onSongDelete
   align-self: flex-start;
   color: rgba(255, 255, 255, 0.92);
   /* backdrop-filter 同样提升合成层，改略不透明的纯色圆底即可（视觉几乎无差） */
-  background: rgba(255, 255, 255, 0.22);
+  background: var(--mf-fill-5);
   border-radius: 50%;
   padding: 8px;
   width: 50px; height: 50px;
@@ -444,7 +444,7 @@ onBeforeUnmount(() => window.removeEventListener("mf:song-deleted", onSongDelete
 .tile-added .tile-icon { color: #2a2a2a; background: rgba(0, 0, 0, 0.08); }
 .tile-added .tile-label { color: #2a2a2a; text-shadow: none; }
 .tile-added .tile-glow {
-  background: radial-gradient(circle, rgba(255, 255, 255, 0.8), transparent 60%);
+  background: radial-gradient(circle, var(--mf-fill-6), transparent 60%);
 }
 
 @media (max-width: 1100px) {
@@ -510,7 +510,7 @@ onBeforeUnmount(() => window.removeEventListener("mf:song-deleted", onSongDelete
 /* 聚合模式分节标题栏(与本页「全网结果」分节共用) */
 .remote-results.agg {
   margin-top: 24px; padding-top: 20px;
-  border-top: 1px solid rgba(255,255,255,0.1);
+  border-top: 1px solid var(--mf-border-2);
   .agg-head { display: flex; align-items: baseline; gap: 10px; margin-bottom: 14px;
     .agg-title { font-size: 15px; font-weight: 700; display: inline-flex; align-items: center; gap: 6px; color: var(--fnos-text-primary); }
     .agg-meta { font-size: 12px; color: var(--fnos-text-tertiary); }
@@ -538,10 +538,10 @@ onBeforeUnmount(() => window.removeEventListener("mf:song-deleted", onSongDelete
   margin: 16px auto 0;
   padding: 10px 16px;
   border-radius: 12px;
-  background: rgba(24, 24, 32, 0.85);
+  background: var(--mf-popover-bg);
   backdrop-filter: blur(10px);
-  border: 1px solid rgba(255, 255, 255, 0.1);
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+  border: 1px solid var(--mf-border-2);
+  box-shadow: var(--mf-shadow-float);
   .batch-count { font-size: 13px; color: var(--fnos-text-secondary); white-space: nowrap; }
 }
 

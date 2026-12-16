@@ -737,7 +737,7 @@ onMounted(async () => {
   font-size: 20px; font-weight: 700; margin-bottom: 16px;
   .section-sub { font-size: 13px; font-weight: 400; color: var(--fnos-text-tertiary); }
   .more { margin-left: auto; font-size: 13px; font-weight: 400; color: var(--fnos-text-secondary); cursor: pointer; }
-  .more:hover { color: var(--fnos-red); }
+  .more:hover { color: var(--mf-red-text); }
 }
 
 /* 顶部：插件自治固定推荐卡 + 随机补齐，全部等大（桌面 4 列 × 2 行 = 8 张） */
@@ -750,8 +750,8 @@ onMounted(async () => {
 .card {
   border-radius: var(--fnos-radius-lg);
   overflow: hidden;
-  background: rgba(255, 255, 255, 0.05);
-  border: 1px solid rgba(255, 255, 255, 0.08);
+  background: var(--mf-fill-2);
+  border: 1px solid var(--mf-border-2);
   cursor: pointer;
   transition: transform 0.22s ease, box-shadow 0.22s ease, background 0.22s ease;
   display: flex; flex-direction: column;
@@ -759,7 +759,7 @@ onMounted(async () => {
   animation-delay: calc(var(--stagger, 0) * 60ms);
   &:hover {
     transform: translateY(-5px);
-    background: rgba(255, 255, 255, 0.08);
+    background: var(--mf-fill-3);
     box-shadow: 0 14px 34px rgba(0, 0, 0, 0.45);
     .card-cover { transform: scale(1.06); }
   }
@@ -769,13 +769,13 @@ onMounted(async () => {
   from { opacity: 0; transform: translateY(14px); }
   to   { opacity: 1; transform: translateY(0); }
 }
-.card-cover-wrap { position: relative; overflow: hidden; border-radius: var(--fnos-radius-lg) var(--fnos-radius-lg) 0 0; background: rgba(255,255,255,0.04); }
+.card-cover-wrap { position: relative; overflow: hidden; border-radius: var(--fnos-radius-lg) var(--fnos-radius-lg) 0 0; background: var(--mf-fill-1); }
 .card-cover { width: 100%; aspect-ratio: 1; object-fit: cover; display: block; transition: transform 0.5s ease; }
 .card-cover-ph {
   width: 100%; aspect-ratio: 1;
   background: linear-gradient(135deg, rgba(246, 44, 85, 0.32), rgba(27, 115, 251, 0.30));
   display: flex; align-items: center; justify-content: center;
-  color: rgba(255, 255, 255, 0.55);
+  color: rgba(255, 255, 255, 0.82);
 }
 .badge {
   position: absolute; top: 10px; left: 10px;
@@ -799,15 +799,15 @@ onMounted(async () => {
 @keyframes mf-spin { to { transform: rotate(360deg); } }
 .card-cover-wrap { cursor: pointer; }
 .card-body { padding: 10px 12px 12px; cursor: pointer; }
-.card-body:hover .card-title { color: var(--fnos-red); }
+.card-body:hover .card-title { color: var(--mf-red-text); }
 .card-title { font-size: 14px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; transition: color 0.18s ease; }
 .card-sub { font-size: 12px; color: var(--fnos-text-tertiary); margin-top: 3px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
 /* 占位骨架 */
-.card.placeholder { cursor: default; &:hover { transform: none; box-shadow: none; background: rgba(255,255,255,0.05); } }
+.card.placeholder { cursor: default; &:hover { transform: none; box-shadow: none; background: var(--mf-fill-2); } }
 /* 首屏占位不参与入场动画（见模板注释） */
 .card.placeholder-static { animation: none; }
-.sk-line { height: 10px; border-radius: 6px; background: rgba(255, 255, 255, 0.08); margin-bottom: 7px; }
+.sk-line { height: 10px; border-radius: 6px; background: var(--mf-fill-3); margin-bottom: 7px; }
 .sk-line.short { width: 55%; }
 
 /* 中间：随机专辑（横向网格，可换行） */

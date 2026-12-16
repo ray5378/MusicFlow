@@ -10,6 +10,7 @@ import PlatformBadge from "./components/PlatformBadge.vue";
 import { i18n, loadLocaleMessages } from "./locales";
 import { useLocaleStore } from "./stores/locale";
 import { useAuthStore } from "./stores/auth";
+import { useThemeStore } from "./stores/theme";
 import { prefetchHomeData } from "./api/prefetch";
 // Element Plus 组件样式：**按需**引入(T12 打开速度优化)。
 // 说明:不再整体引入 element-plus/dist/index.css(全量样式),改为逐组件引入
@@ -70,6 +71,8 @@ import "element-plus/theme-chalk/el-config-provider.css";
 import "element-plus/theme-chalk/el-message.css";
 import "element-plus/theme-chalk/el-message-box.css";
 import "element-plus/theme-chalk/el-loading.css";
+// 四套皮肤的设计令牌（在 global.scss 之前引入；global.scss 只消费令牌、不再定义颜色）
+import "./assets/styles/themes.scss";
 import "./assets/styles/global.scss";
 
 const app = createApp(App);
@@ -99,6 +102,8 @@ async function bootstrap() {
   // mount 后才发(实测首个业务请求在 304~584ms)。先实例化 auth store:它会把
   // JWT 同步到 mf_token cookie,也让 api 拦截器读得到 token;没有 token 不预取。
   const auth = useAuthStore(pinia);
+  // 皮肤首帧落地（与 index.html 内联脚本同源，防闪；同时绑定多标签页同步）
+  useThemeStore(pinia).init();
   // 预取只在「落地页就是首页」时做(2026-11-10):此前无条件预取,导致其余 16 个
   // 路由首屏都白拉 /recommend/home-cards 与 /home/playlist-pool(实测后者可慢至
   // 2s),既拉回几十 KB 用不到的数据,又与渲染关键请求抢 HTTP/1.1 的 6 条连接。

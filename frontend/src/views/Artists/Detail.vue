@@ -159,7 +159,7 @@ onMounted(loadArtist);
 .artist-header { display: flex; gap: 24px; margin-bottom: 32px;
   .artist-avatar { width: 180px; height: 180px; border-radius: 50%; overflow: hidden; flex-shrink: 0; box-shadow: 0 8px 28px rgba(0,0,0,0.4);
     img { width: 100%; height: 100%; object-fit: cover; }
-    .avatar-placeholder { width: 100%; height: 100%; background: rgba(255,255,255,0.06); display: flex; align-items: center; justify-content: center; color: var(--fnos-text-muted); border-radius: 50%; }
+    .avatar-placeholder { width: 100%; height: 100%; background: var(--mf-fill-2); display: flex; align-items: center; justify-content: center; color: var(--fnos-text-muted); border-radius: 50%; }
   }
   .artist-meta { display: flex; flex-direction: column; justify-content: center;
     .label { font-size: 12px; color: var(--fnos-text-tertiary); text-transform: uppercase; letter-spacing: 0.06em; }
@@ -167,23 +167,23 @@ onMounted(loadArtist);
     .info { color: var(--fnos-text-tertiary); font-size: 14px; }
     .actions { margin-top: 16px; display: flex; gap: 10px; flex-wrap: wrap; }
     .actions .detail-fav-btn { display: inline-flex; align-items: center; gap: 6px; }
-    .actions .detail-fav-btn.active { color: var(--fnos-red); border-color: var(--fnos-red-ring); }
-    .actions .detail-fav-btn.active .mf-icon { color: var(--fnos-red); }
+    .actions .detail-fav-btn.active { color: var(--mf-red-text); border-color: var(--fnos-red-ring); }
+    .actions .detail-fav-btn.active .mf-icon { color: var(--mf-red-text); }
   }
 }
 h3 { margin-bottom: 16px; color: var(--fnos-text-primary); font-size: 20px; font-weight: 600; }
 .album-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 20px; }
 .album-card {
   cursor: pointer; border-radius: var(--fnos-radius-lg); overflow: hidden;
-  background: rgba(255,255,255,0.04); border: 1px solid rgba(255,255,255,0.06);
+  background: var(--mf-fill-1); border: 1px solid var(--mf-border-1);
   transition: transform 0.22s ease, background 0.22s ease, box-shadow 0.22s ease;
   animation: home-card-in 0.45s ease backwards;  /* backwards: 动画结束后回退到元素常态（无 transform 残留），both 会保持 translateY(0) 终态形成永久 stacking context，旧 Chromium 上可能穿透 fixed 弹窗 */
   animation-delay: min(calc(var(--stagger, 0) * 0.03s), 0.6s);
-  &:hover { transform: translateY(-5px); background: rgba(255,255,255,0.08); box-shadow: 0 14px 34px rgba(0,0,0,0.4); }
+  &:hover { transform: translateY(-5px); background: var(--mf-fill-3); box-shadow: 0 14px 34px rgba(0,0,0,0.4); }
   &:active { transform: translateY(-2px) scale(0.98); }
   .album-cover { aspect-ratio: 1; overflow: hidden; position: relative;
     img { width: 100%; height: 100%; object-fit: cover; transition: transform 0.45s ease; }
-    .cover-placeholder { width: 100%; height: 100%; background: rgba(255,255,255,0.06); display: flex; align-items: center; justify-content: center; color: var(--fnos-text-muted); }
+    .cover-placeholder { width: 100%; height: 100%; background: var(--mf-fill-2); display: flex; align-items: center; justify-content: center; color: var(--fnos-text-muted); }
   }
   &:hover .album-cover img { transform: scale(1.05); }
   .album-info { padding: 12px 14px 14px;

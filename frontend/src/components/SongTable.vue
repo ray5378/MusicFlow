@@ -566,13 +566,13 @@ onBeforeUnmount(unbindScroll);
   align-items: center;
   padding: 0 16px;
   height: 40px;
-  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  border-bottom: 1px solid var(--mf-border-2);
   color: var(--fnos-text-tertiary);
   font-size: 12px;
   font-weight: 500;
   letter-spacing: 0.5px;
   text-transform: uppercase;
-  background: rgba(255, 255, 255, 0.02);
+  background: var(--mf-fill-1);
   .col { padding: 0 8px; }
   .col-duration { text-align: center; }
   .col-actions { text-align: right; }
@@ -591,7 +591,7 @@ onBeforeUnmount(unbindScroll);
   color: var(--fnos-text-primary-dim);
 
   &:hover {
-    background: rgba(255, 255, 255, 0.06);
+    background: var(--mf-fill-2);
     .col-actions :deep(.row-btn) { opacity: 1; }
     .song-cover-wrap .cover-play { opacity: 1; transform: scale(1); }
     .row-index { display: none; }
@@ -601,7 +601,7 @@ onBeforeUnmount(unbindScroll);
     background: linear-gradient(90deg, rgba(255, 197, 45, 0.18) 0%, rgba(255, 197, 45, 0.03) 100%);
     .row-index { display: none; }
     .row-playing { display: inline-flex; }
-    .song-title { color: #ffc52d; }
+    .song-title { color: var(--fnos-yellow); }
   }
 
   .col { padding: 0 8px; min-width: 0; }
@@ -619,7 +619,7 @@ onBeforeUnmount(unbindScroll);
       span {
         display: block;
         width: 3px;
-        background: #ffc52d;
+        background: var(--fnos-yellow);
         border-radius: 1px;
         animation: st-bar 0.9s ease-in-out infinite;
         &:nth-child(1) { height: 8px; animation-delay: -0.3s; }
@@ -652,9 +652,9 @@ onBeforeUnmount(unbindScroll);
         border-radius: 6px;
       }
       .cover-placeholder {
-        background: rgba(255, 255, 255, 0.06);
+        background: var(--mf-fill-2);
         display: flex; align-items: center; justify-content: center;
-        color: rgba(255, 255, 255, 0.4);
+        color: var(--fnos-text-muted);
       }
       .cover-play {
         position: absolute; inset: 0;
@@ -675,8 +675,8 @@ onBeforeUnmount(unbindScroll);
       overflow: hidden;
       text-overflow: ellipsis;
       color: var(--fnos-text-primary);
-      &.is-active { color: #ffc52d; font-weight: 600; }
-      .unmatched-icon { color: #e6a23c; margin-left: 6px; vertical-align: middle; }
+      &.is-active { color: var(--fnos-yellow); font-weight: 600; }
+      .unmatched-icon { color: var(--fnos-yellow); margin-left: 6px; vertical-align: middle; }
     }
     .song-mobile-meta { display: none; }
     .song-bitrate {
@@ -724,8 +724,8 @@ onBeforeUnmount(unbindScroll);
       padding: 1px 6px 1px 2px;
       border-radius: 12px;
       transition: background 0.15s;
-      &:hover { background: rgba(255, 255, 255, 0.08); }
-      &.open { background: rgba(255, 255, 255, 0.08); }
+      &:hover { background: var(--mf-fill-3); }
+      &.open { background: var(--mf-fill-3); }
       .source-count {
         font-size: 11px;
         font-weight: 600;
@@ -736,7 +736,7 @@ onBeforeUnmount(unbindScroll);
   }
   // 展开的子行(同曲其它来源):视觉降级,来源徽标明确展示各平台
   &.is-sub-row {
-    background: rgba(255, 255, 255, 0.02);
+    background: var(--mf-fill-1);
     .song-title { color: var(--fnos-text-secondary); font-weight: 400; }
     .col-source { padding-left: 12px; }
   }
@@ -774,8 +774,8 @@ onBeforeUnmount(unbindScroll);
       display: inline-flex; align-items: center; justify-content: center;
       opacity: 0;
       transition: opacity 0.18s, color 0.18s, background 0.18s;
-      &:hover { color: var(--fnos-text-primary); background: rgba(255, 255, 255, 0.08); }
-      &.active { color: var(--fnos-red); opacity: 1; }
+      &:hover { color: var(--fnos-text-primary); background: var(--mf-fill-3); }
+      &.active { color: var(--mf-red-text); opacity: 1; }
       &.active:hover { color: var(--fnos-red-hover); }
     }
   }

@@ -1776,7 +1776,7 @@ onBeforeUnmount(() => {
 .blank-zone {
   margin-top: 14px; min-height: 120px;
   display: flex; align-items: center; justify-content: center;
-  border-radius: 12px; border: 1px dashed rgba(255, 255, 255, 0.1);
+  border-radius: 12px; border: 1px dashed var(--mf-border-2);
   color: var(--fnos-text-tertiary); font-size: 12px; user-select: none;
 }
 .folder-card.drop-active {
@@ -1808,16 +1808,16 @@ onBeforeUnmount(() => {
   position: relative;
   display: flex; align-items: center; gap: 12px; padding: 14px;
   border-radius: 12px; cursor: pointer;
-  background: rgba(255, 255, 255, 0.04);
-  border: 1px solid rgba(255, 255, 255, 0.08);
+  background: var(--mf-fill-1);
+  border: 1px solid var(--mf-border-2);
   transition: transform 0.18s ease, background 0.18s ease;
-  &:hover { transform: translateY(-2px); background: rgba(255, 255, 255, 0.08); }
+  &:hover { transform: translateY(-2px); background: var(--mf-fill-3); }
   &:hover .card-more { opacity: 1; }
   .folder-icon {
     width: 48px; height: 48px; border-radius: 10px; flex-shrink: 0;
     display: flex; align-items: center; justify-content: center;
     background: linear-gradient(135deg, rgba(255, 196, 79, 0.28), rgba(255, 214, 102, 0.12));
-    color: #f3c969;
+    color: var(--fnos-yellow);
   }
   .folder-info { min-width: 0; flex: 1; }
   /* 文件夹名称必须完整显示:允许换行,不做省略号截断。 */
@@ -1830,7 +1830,7 @@ onBeforeUnmount(() => {
 .folder-empty {
   display: flex; flex-direction: column; align-items: center; gap: 6px;
   padding: 26px 12px; color: var(--fnos-text-tertiary); font-size: 12px; text-align: center;
-  border-radius: 12px; border: 1px dashed rgba(255, 255, 255, 0.12);
+  border-radius: 12px; border: 1px dashed var(--mf-border-2);
   .hint { font-size: 11px; opacity: 0.8; margin: 0; }
 }
 
@@ -1845,9 +1845,9 @@ onBeforeUnmount(() => {
   border: 0; background: transparent; padding: 3px 6px; border-radius: 6px;
   font: inherit; color: inherit; cursor: pointer; white-space: normal; overflow-wrap: anywhere;
   text-align: left;
-  &:hover { background: rgba(255, 255, 255, 0.08); color: var(--fnos-text-primary); }
+  &:hover { background: var(--mf-fill-3); color: var(--fnos-text-primary); }
   &.drop-active {
-    background: rgba(84, 160, 255, 0.25); color: #fff;
+    background: rgba(64, 158, 255, 0.18); color: var(--fnos-text-primary);
     box-shadow: inset 0 0 0 1px rgba(84, 160, 255, 0.7);
   }
 }
@@ -1865,22 +1865,22 @@ onBeforeUnmount(() => {
   display: flex; align-items: center; gap: 10px;
   padding: 9px 12px; border-radius: 10px; cursor: pointer;
   transition: background 0.18s ease;
-  &:hover { background: rgba(255, 255, 255, 0.07); }
+  &:hover { background: var(--mf-fill-2); }
   &.active { background: rgba(64, 158, 255, 0.14); }
   /* 多选高亮:与 Windows 资源管理器一致,选中项整行描边 + 高亮。 */
   &.selected {
     background: rgba(64, 158, 255, 0.2);
     box-shadow: inset 0 0 0 1px rgba(64, 158, 255, 0.45);
   }
-  &.selected .row-play { background: rgba(64, 158, 255, 0.35); color: #fff; }
+  &.selected .row-play { background: rgba(64, 158, 255, 0.24); color: var(--fnos-text-primary); }
   .row-play {
     width: 24px; height: 24px; border-radius: 50%; flex-shrink: 0;
     display: inline-flex; align-items: center; justify-content: center;
-    background: rgba(255, 255, 255, 0.08); color: var(--fnos-text-secondary);
+    background: var(--mf-fill-3); color: var(--fnos-text-secondary);
     transition: background 0.18s ease, color 0.18s ease, transform 0.18s ease, box-shadow 0.18s ease;
     /* 悬停时二次高亮:让用户明确这里就是播放按钮。 */
     &:hover {
-      background: #409eff; color: #fff; transform: scale(1.12);
+      background: var(--fnos-blue); color: #fff; transform: scale(1.12);
       box-shadow: 0 0 0 3px rgba(64, 158, 255, 0.25);
     }
   }
@@ -1896,7 +1896,7 @@ onBeforeUnmount(() => {
 }
 .row-progress {
   flex: 0 0 160px; display: flex; align-items: center; gap: 8px; min-width: 0;
-  .bar { flex: 1; height: 4px; border-radius: 2px; background: rgba(255, 255, 255, 0.12); overflow: hidden; }
+  .bar { flex: 1; height: 4px; border-radius: 2px; background: var(--mf-fill-4); overflow: hidden; }
   .bar-in { display: block; height: 100%; border-radius: 2px; background: linear-gradient(90deg, #4facfe, #00f2fe); }
   .pct-text { font-size: 11px; color: var(--fnos-text-tertiary); white-space: nowrap; }
 }
@@ -1904,7 +1904,7 @@ onBeforeUnmount(() => {
   width: 26px; height: 26px; border-radius: 6px; flex-shrink: 0;
   display: inline-flex; align-items: center; justify-content: center;
   color: var(--fnos-text-tertiary); cursor: pointer;
-  &:hover { background: rgba(255, 255, 255, 0.1); color: var(--fnos-text-primary); }
+  &:hover { background: var(--mf-fill-3); color: var(--fnos-text-primary); }
 }
 
 /* ===== 多选工具条 / 拖拽框选 ===== */
@@ -1932,7 +1932,7 @@ onBeforeUnmount(() => {
   display: inline-flex; align-items: center; justify-content: center;
   color: var(--fnos-text-tertiary); opacity: 0;
   transition: opacity 0.15s ease, background 0.15s ease;
-  &:hover { background: rgba(255, 255, 255, 0.12); color: var(--fnos-text-primary); }
+  &:hover { background: var(--mf-fill-4); color: var(--fnos-text-primary); }
 }
 
 /* ===== 歌单 ===== */
@@ -1941,16 +1941,16 @@ onBeforeUnmount(() => {
   position: relative;
   display: flex; align-items: center; gap: 12px; padding: 14px;
   border-radius: 12px; cursor: pointer;
-  background: rgba(255, 255, 255, 0.04);
-  border: 1px solid rgba(255, 255, 255, 0.08);
+  background: var(--mf-fill-1);
+  border: 1px solid var(--mf-border-2);
   transition: transform 0.18s ease, background 0.18s ease;
-  &:hover { transform: translateY(-2px); background: rgba(255, 255, 255, 0.08); }
+  &:hover { transform: translateY(-2px); background: var(--mf-fill-3); }
   &:hover .card-more { opacity: 1; }
   .pl-icon {
     width: 44px; height: 44px; border-radius: 10px; flex-shrink: 0;
     display: flex; align-items: center; justify-content: center;
     background: linear-gradient(135deg, rgba(79, 172, 254, 0.35), rgba(0, 242, 254, 0.18));
-    color: #7fd0ff;
+    color: var(--fnos-blue);
   }
   /* 歌单图标即播放入口:悬停二次高亮并切换成播放三角。 */
   .pl-play {
@@ -1958,7 +1958,7 @@ onBeforeUnmount(() => {
     transition: background 0.18s ease, color 0.18s ease, transform 0.18s ease, box-shadow 0.18s ease;
     .ic-play { display: none; }
     &:hover {
-      background: #409eff; color: #fff; transform: scale(1.06);
+      background: var(--fnos-blue); color: #fff; transform: scale(1.06);
       box-shadow: 0 0 0 3px rgba(64, 158, 255, 0.25);
       .ic-idle { display: none; }
       .ic-play { display: block; }

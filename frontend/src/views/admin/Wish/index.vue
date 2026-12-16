@@ -246,8 +246,8 @@ onMounted(loadWishes);
   display: flex;
   align-items: center;
   gap: 10px;
-  background: rgba(255, 255, 255, 0.04);
-  border: 1px solid rgba(255, 255, 255, 0.08);
+  background: var(--mf-fill-1);
+  border: 1px solid var(--mf-border-2);
   border-radius: var(--fnos-radius-lg);
   padding: 10px 12px;
 }

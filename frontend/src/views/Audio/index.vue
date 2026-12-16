@@ -670,9 +670,9 @@ onUnmounted(stopMeasurePoll);
 .audio-page { padding: 24px 32px 130px; max-width: 900px; margin: 0 auto; }
 .page-header { margin-bottom: 24px; h2 { font-size: 28px; font-weight: 700; margin: 0; } }
 .mt-card { margin-top: 18px; }
-:deep(.el-card) { background: rgba(255,255,255,0.04) !important; border: 1px solid rgba(255,255,255,0.08) !important; border-radius: var(--fnos-radius-lg) !important; }
+:deep(.el-card) { background: var(--mf-fill-1) !important; border: 1px solid var(--mf-border-2) !important; border-radius: var(--fnos-radius-lg) !important; }
 h3 { font-size: 15px; font-weight: 600; margin: 0 0 2px; color: var(--fnos-text-primary); }
-.setting-item { display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; padding: 14px 0; border-bottom: 1px solid rgba(255,255,255,0.06);
+.setting-item { display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; padding: 14px 0; border-bottom: 1px solid var(--mf-border-1);
   &:last-child { border-bottom: none; }
   .setting-label { .title { font-weight: 600; color: var(--fnos-text-primary); } .desc { font-size: 12px; color: var(--fnos-text-tertiary); margin-top: 4px; } }
   .setting-value { flex-shrink: 0; }

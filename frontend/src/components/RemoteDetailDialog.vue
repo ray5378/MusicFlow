@@ -164,7 +164,7 @@ watch(
   display: flex;
   gap: 18px;
   padding: 4px 4px 16px;
-  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  border-bottom: 1px solid var(--mf-border-2);
   margin-bottom: 14px;
   .rd-cover {
     width: 110px;
@@ -176,9 +176,9 @@ watch(
     img { width: 100%; height: 100%; object-fit: cover; }
     .rd-cover-ph {
       width: 100%; height: 100%;
-      background: rgba(255, 255, 255, 0.06);
+      background: var(--mf-fill-2);
       display: flex; align-items: center; justify-content: center;
-      color: rgba(255, 255, 255, 0.4);
+      color: var(--fnos-text-muted);
     }
   }
   .rd-meta {
@@ -190,7 +190,7 @@ watch(
       display: flex; align-items: center; gap: 10px; margin-top: 14px;
       .rd-tag {
         margin-left: auto; padding: 2px 10px; border-radius: 6px; font-size: 11px;
-        background: rgba(0, 0, 0, 0.45); color: #fff;
+        background: var(--mf-fill-3); color: var(--fnos-text-secondary);
       }
     }
   }

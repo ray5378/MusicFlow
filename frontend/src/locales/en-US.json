@@ -38,6 +38,7 @@
   },
   "language": {
     "label": "Interface language",
+    "desc": "Interface language. Applies immediately and is saved in this browser.",
     "zh-CN": "简体中文",
     "en-US": "English"
   },
@@ -86,9 +87,17 @@
     "title": "System Settings",
     "appearance": "Appearance",
     "theme": {
-      "title": "Theme",
-      "desc": "Currently using the FnOS dark glass theme",
-      "value": "FnOS Dark"
+      "title": "Appearance skin",
+      "desc": "Choose how the interface looks. Applies immediately and is saved in this browser (defaults to Dark Glass on first visit).",
+      "default": "Default",
+      "day": "Day",
+      "night": "Night",
+      "skins": {
+        "light-clean": { "name": "Clean Light", "desc": "Mist-white canvas · crisp cards" },
+        "light-glass": { "name": "Light Glass", "desc": "Soft pastel gradients · translucent panels" },
+        "dark-clean": { "name": "Clean Dark", "desc": "Charcoal flat layers · no blur" },
+        "dark-glass": { "name": "Dark Glass", "desc": "Aurora gradients · glassmorphism" }
+      }
     },
     "systemInfo": "System Info",
     "serverVersion": "Server version",

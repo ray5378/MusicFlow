@@ -186,15 +186,15 @@ onMounted(load);
   display: grid; grid-template-columns: 40px minmax(0, 1fr) 180px 80px 60px;
   align-items: center; gap: 10px; padding: 9px 12px; border-radius: 10px; cursor: pointer;
   transition: background 0.18s ease;
-  &:hover { background: rgba(255, 255, 255, 0.07); }
+  &:hover { background: var(--mf-fill-2); }
   .row-play {
     width: 24px; height: 24px; border-radius: 50%; margin: 0 auto; flex-shrink: 0;
     display: inline-flex; align-items: center; justify-content: center;
-    background: rgba(255, 255, 255, 0.08); color: var(--fnos-text-secondary);
+    background: var(--mf-fill-3); color: var(--fnos-text-secondary);
     transition: background 0.18s ease, color 0.18s ease, transform 0.18s ease, box-shadow 0.18s ease;
     /* 与学习内容列表一致:悬停二次高亮,明确此处可点击播放。 */
     &:hover {
-      background: #409eff; color: #fff; transform: scale(1.12);
+      background: var(--fnos-blue); color: #fff; transform: scale(1.12);
       box-shadow: 0 0 0 3px rgba(64, 158, 255, 0.25);
     }
   }
@@ -207,7 +207,7 @@ onMounted(load);
   width: 26px; height: 26px; border-radius: 6px;
   display: inline-flex; align-items: center; justify-content: center;
   color: var(--fnos-text-tertiary); cursor: pointer;
-  &:hover { background: rgba(255, 255, 255, 0.1); color: var(--fnos-text-primary); }
+  &:hover { background: var(--mf-fill-3); color: var(--fnos-text-primary); }
 }
 /* 播放控制复用全局播放条:学习歌单页不再单独做播放器 */
 @media (max-width: 900px) {

@@ -1,0 +1,551 @@
+/* ============================================================================
+   MusicFlow Theme Skins — 四套皮肤设计令牌
+   ----------------------------------------------------------------------------
+   皮肤（<html data-theme="...">）：
+     dark-glass  · 暗色玻璃（默认，现有暗色主题的现代升级版）
+     dark-clean  · 简洁暗黑（深炭黑平面，无模糊无极光）
+     light-clean · 简洁浅白（雾白底 + 白色卡片 + 细描边）
+     light-glass · 浅色玻璃（浅色柔光渐变画布 + 磨砂白面板）
+
+   使用原则：
+   - 组件只消费语义令牌，不直接写死颜色；品牌红 #f62c55 仅作填充强调。
+   - 小字号红色文字用 --mf-red-text（浅色下为加深红，满足 WCAG AA ≥4.5:1）。
+   - 旧 --fnos-* 变量全部作为别名映射到新令牌，老组件自动跟随皮肤。
+   - 本文件必须在 global.scss 之前引入（global.scss 只保留布局/字号/EP 变量映射）。
+   ========================================================================== */
+
+/* ----------------------------------------------------------------------------
+   1) 暗色玻璃（默认）—— 保留深紫灰渐变 + 极光的品牌气质，收敛光晕、提升对比
+   ------------------------------------------------------------------------- */
+:root,
+html[data-theme="dark-glass"] {
+  color-scheme: dark;
+
+  /* ---- 品牌 / 语义色 ---- */
+  --fnos-red: #f62c55;
+  --fnos-red-hover: #e63954;
+  --fnos-red-soft: rgba(246, 44, 85, 0.16);
+  --fnos-red-ring: rgba(246, 44, 85, 0.48);
+  --mf-red-text: #ff5d7c;
+  --mf-danger-text: #ff6b6b;
+  --fnos-blue: #4d8dff;
+  --fnos-yellow: #f8bf28;
+  --fnos-orange: #fc5e25;
+  --fnos-green: #6bab45;
+  --fnos-purple: #c934e1;
+  --fnos-pink: #f05672;
+
+  /* ---- 文字 ---- */
+  --fnos-text-primary: #ffffff;
+  --fnos-text-primary-dim: rgba(255, 255, 255, 0.90);
+  --fnos-text-secondary: rgba(255, 255, 255, 0.70);
+  --fnos-text-tertiary: rgba(255, 255, 255, 0.52);
+  --fnos-text-muted: rgba(255, 255, 255, 0.36);
+  --fnos-text-on-accent: #ffffff;
+
+  /* ---- 表面层级（页面底 → 面板 → 浮层） ---- */
+  --mf-page-bg: #14121c;
+  --mf-canvas: linear-gradient(180deg, #211d33 0%, #1a1728 52%, #15121f 100%);
+  --mf-surface-1: rgba(255, 255, 255, 0.05);
+  --mf-surface-2: rgba(255, 255, 255, 0.075);
+  --mf-surface-3: rgba(255, 255, 255, 0.12);
+  --mf-glass-bg: rgba(24, 22, 34, 0.90);
+  --mf-glass-panel: rgba(18, 16, 27, 0.94);
+  --mf-solid-bg: #1f1c2a;
+  --mf-solid-bg-2: #262233;
+  --mf-input-bg: rgba(255, 255, 255, 0.06);
+  --mf-overlay: rgba(8, 7, 12, 0.60);
+
+  /* ---- 交互填充（中性遮罩，随皮肤反转） ---- */
+  --mf-fill-1: rgba(255, 255, 255, 0.04);
+  --mf-fill-2: rgba(255, 255, 255, 0.06);
+  --mf-fill-3: rgba(255, 255, 255, 0.09);
+  --mf-fill-4: rgba(255, 255, 255, 0.13);
+  --mf-fill-5: rgba(255, 255, 255, 0.19);
+  --mf-fill-6: rgba(255, 255, 255, 0.30);
+
+  /* ---- 边框 ---- */
+  --mf-border-1: rgba(255, 255, 255, 0.07);
+  --mf-border-2: rgba(255, 255, 255, 0.11);
+  --mf-border-3: rgba(255, 255, 255, 0.19);
+
+  /* ---- 外壳（侧栏 / 播放条 / 队列 / 浮层） ---- */
+  --mf-sidebar-bg: rgba(24, 22, 34, 0.90);
+  --mf-player-bg: rgba(15, 14, 22, 0.92);
+  --mf-queue-bg: rgba(20, 18, 30, 0.96);
+  --mf-popover-bg: #1f1c2a;
+  --mf-popover-border: rgba(255, 255, 255, 0.11);
+  --mf-login-bg: #0d0c12;
+  --mf-scroll-thumb: rgba(255, 255, 255, 0.15);
+  --mf-scroll-thumb-hover: rgba(255, 255, 255, 0.28);
+
+  /* ---- 阴影 ---- */
+  --fnos-shadow-small: 0 1px 4px rgba(0, 0, 0, 0.40);
+  --fnos-shadow-medium: 0 4px 16px rgba(0, 0, 0, 0.30);
+  --fnos-shadow-large: 0 12px 36px rgba(0, 0, 0, 0.38);
+  --mf-shadow-card: 0 1px 2px rgba(0, 0, 0, 0.22);
+  --mf-shadow-float: 0 16px 42px rgba(0, 0, 0, 0.50), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+
+  /* ---- 旧 --fnos-* 兼容别名 ---- */
+  --fnos-bg-primary: #0f0f0f;
+  --fnos-bg-secondary: #24202e;
+  --fnos-bg-elev: var(--mf-fill-1);
+  --fnos-bg-card: var(--mf-surface-1);
+  --fnos-bg-card-hover: var(--mf-surface-2);
+  --fnos-bg-input: var(--mf-input-bg);
+  --fnos-bg-glass: var(--mf-glass-panel);
+  --fnos-bg-overlay: var(--mf-overlay);
+  --fnos-bg-gradient-primary: linear-gradient(180deg, #2d293a 0%, #14121b 100%);
+  --fnos-bg-gradient-overlay: linear-gradient(180deg, rgba(20, 18, 27, 0.4) 0%, #14121b 70%);
+  --fnos-bg-elevated: var(--mf-surface-1);
+  --fnos-bg-muted: var(--mf-fill-2);
+  --fnos-unified-base: var(--mf-canvas);
+  --fnos-border-default: var(--mf-border-2);
+  --fnos-border-subtle: var(--mf-border-1);
+  --fnos-border-emphasis: var(--mf-border-3);
+  --fnos-border: var(--mf-border-2);
+  --fnos-border-color: var(--mf-border-2);
+  --fnos-hover: var(--mf-fill-2);
+  --fnos-primary: var(--fnos-red);
+}
+
+/* ----------------------------------------------------------------------------
+   2) 简洁暗黑 —— 深炭黑分层平面，细分割线，无模糊无极光
+   ------------------------------------------------------------------------- */
+html[data-theme="dark-clean"] {
+  color-scheme: dark;
+
+  --fnos-red: #f62c55;
+  --fnos-red-hover: #e63954;
+  --fnos-red-soft: rgba(246, 44, 85, 0.14);
+  --fnos-red-ring: rgba(246, 44, 85, 0.55);
+  --mf-red-text: #ff5d7c;
+  --mf-danger-text: #ff6b6b;
+  --fnos-blue: #4d8dff;
+  --fnos-yellow: #f8bf28;
+  --fnos-orange: #fc5e25;
+  --fnos-green: #6bab45;
+  --fnos-purple: #c934e1;
+  --fnos-pink: #f05672;
+
+  --fnos-text-primary: #f2f3f5;
+  --fnos-text-primary-dim: rgba(242, 243, 245, 0.90);
+  --fnos-text-secondary: rgba(242, 243, 245, 0.68);
+  --fnos-text-tertiary: rgba(242, 243, 245, 0.50);
+  --fnos-text-muted: rgba(242, 243, 245, 0.34);
+  --fnos-text-on-accent: #ffffff;
+
+  --mf-page-bg: #101114;
+  --mf-canvas: linear-gradient(180deg, #16181d 0%, #111317 55%, #0e0f12 100%);
+  --mf-surface-1: #181a1f;
+  --mf-surface-2: #1f2228;
+  --mf-surface-3: #282c34;
+  --mf-glass-bg: #14161a;
+  --mf-glass-panel: #17191e;
+  --mf-solid-bg: #1b1d22;
+  --mf-solid-bg-2: #22252b;
+  --mf-input-bg: #0d0e11;
+  --mf-overlay: rgba(0, 0, 0, 0.66);
+
+  --mf-fill-1: rgba(255, 255, 255, 0.035);
+  --mf-fill-2: rgba(255, 255, 255, 0.055);
+  --mf-fill-3: rgba(255, 255, 255, 0.085);
+  --mf-fill-4: rgba(255, 255, 255, 0.12);
+  --mf-fill-5: rgba(255, 255, 255, 0.17);
+  --mf-fill-6: rgba(255, 255, 255, 0.26);
+
+  --mf-border-1: rgba(255, 255, 255, 0.06);
+  --mf-border-2: rgba(255, 255, 255, 0.10);
+  --mf-border-3: rgba(255, 255, 255, 0.17);
+
+  --mf-sidebar-bg: #15171b;
+  --mf-player-bg: #181a1f;
+  --mf-queue-bg: #16181c;
+  --mf-popover-bg: #1c1f24;
+  --mf-popover-border: rgba(255, 255, 255, 0.10);
+  --mf-login-bg: #0e0f12;
+  --mf-scroll-thumb: rgba(255, 255, 255, 0.14);
+  --mf-scroll-thumb-hover: rgba(255, 255, 255, 0.26);
+
+  --fnos-shadow-small: 0 1px 3px rgba(0, 0, 0, 0.50);
+  --fnos-shadow-medium: 0 6px 18px rgba(0, 0, 0, 0.40);
+  --fnos-shadow-large: 0 14px 38px rgba(0, 0, 0, 0.52);
+  --mf-shadow-card: 0 1px 2px rgba(0, 0, 0, 0.35);
+  --mf-shadow-float: 0 16px 40px rgba(0, 0, 0, 0.55);
+
+  --fnos-bg-primary: #0e0f12;
+  --fnos-bg-secondary: #15171b;
+  --fnos-bg-elev: var(--mf-fill-1);
+  --fnos-bg-card: var(--mf-surface-1);
+  --fnos-bg-card-hover: var(--mf-surface-2);
+  --fnos-bg-input: var(--mf-input-bg);
+  --fnos-bg-glass: var(--mf-glass-panel);
+  --fnos-bg-overlay: var(--mf-overlay);
+  --fnos-bg-gradient-primary: linear-gradient(180deg, #1d2026 0%, #101114 100%);
+  --fnos-bg-gradient-overlay: linear-gradient(180deg, rgba(16, 17, 20, 0.4) 0%, #101114 70%);
+  --fnos-bg-elevated: var(--mf-surface-1);
+  --fnos-bg-muted: var(--mf-fill-2);
+  --fnos-unified-base: var(--mf-canvas);
+  --fnos-border-default: var(--mf-border-2);
+  --fnos-border-subtle: var(--mf-border-1);
+  --fnos-border-emphasis: var(--mf-border-3);
+  --fnos-border: var(--mf-border-2);
+  --fnos-border-color: var(--mf-border-2);
+}
+
+/* ----------------------------------------------------------------------------
+   3) 简洁浅白 —— 雾白/浅灰底 + 纯白卡片 + 细描边，清爽通透，无模糊
+   ------------------------------------------------------------------------- */
+html[data-theme="light-clean"] {
+  color-scheme: light;
+
+  --fnos-red: #f62c55;
+  --fnos-red-hover: #e02549;
+  --fnos-red-soft: rgba(246, 44, 85, 0.09);
+  --fnos-red-ring: rgba(246, 44, 85, 0.42);
+  --mf-red-text: #cf1f45;
+  --mf-danger-text: #c92a2a;
+  --fnos-blue: #1b6fe8;
+  --fnos-yellow: #b7791f;
+  --fnos-orange: #d9531c;
+  --fnos-green: #4a8a30;
+  --fnos-purple: #a52bbd;
+  --fnos-pink: #d94a66;
+
+  --fnos-text-primary: #17191d;
+  --fnos-text-primary-dim: #2b2f36;
+  --fnos-text-secondary: #4b515b;
+  --fnos-text-tertiary: #676e79;
+  --fnos-text-muted: #9aa1ac;
+  --fnos-text-on-accent: #ffffff;
+
+  --mf-page-bg: #f4f5f7;
+  --mf-canvas: linear-gradient(180deg, #f8f9fb 0%, #f2f4f7 100%);
+  --mf-surface-1: #ffffff;
+  --mf-surface-2: #f5f6f8;
+  --mf-surface-3: #eceff3;
+  --mf-glass-bg: #ffffff;
+  --mf-glass-panel: #ffffff;
+  --mf-solid-bg: #ffffff;
+  --mf-solid-bg-2: #f5f6f8;
+  --mf-input-bg: #ffffff;
+  --mf-overlay: rgba(15, 23, 42, 0.36);
+
+  --mf-fill-1: rgba(15, 23, 42, 0.025);
+  --mf-fill-2: rgba(15, 23, 42, 0.045);
+  --mf-fill-3: rgba(15, 23, 42, 0.07);
+  --mf-fill-4: rgba(15, 23, 42, 0.11);
+  --mf-fill-5: rgba(15, 23, 42, 0.17);
+  --mf-fill-6: rgba(15, 23, 42, 0.26);
+
+  --mf-border-1: rgba(15, 23, 42, 0.07);
+  --mf-border-2: rgba(15, 23, 42, 0.11);
+  --mf-border-3: rgba(15, 23, 42, 0.20);
+
+  --mf-sidebar-bg: #ffffff;
+  --mf-player-bg: #ffffff;
+  --mf-queue-bg: #ffffff;
+  --mf-popover-bg: #ffffff;
+  --mf-popover-border: rgba(15, 23, 42, 0.10);
+  --mf-login-bg: #f4f5f7;
+  --mf-scroll-thumb: rgba(15, 23, 42, 0.18);
+  --mf-scroll-thumb-hover: rgba(15, 23, 42, 0.30);
+
+  --fnos-shadow-small: 0 1px 2px rgba(15, 23, 42, 0.06), 0 1px 4px rgba(15, 23, 42, 0.04);
+  --fnos-shadow-medium: 0 4px 14px rgba(15, 23, 42, 0.08);
+  --fnos-shadow-large: 0 14px 36px rgba(15, 23, 42, 0.14);
+  --mf-shadow-card: 0 1px 2px rgba(15, 23, 42, 0.05), 0 4px 14px rgba(15, 23, 42, 0.04);
+  --mf-shadow-float: 0 18px 46px rgba(15, 23, 42, 0.15), 0 1px 0 rgba(255, 255, 255, 0.9) inset;
+
+  --fnos-bg-primary: #ffffff;
+  --fnos-bg-secondary: #f4f5f7;
+  --fnos-bg-elev: var(--mf-fill-1);
+  --fnos-bg-card: var(--mf-surface-1);
+  --fnos-bg-card-hover: var(--mf-surface-2);
+  --fnos-bg-input: var(--mf-input-bg);
+  --fnos-bg-glass: var(--mf-glass-panel);
+  --fnos-bg-overlay: var(--mf-overlay);
+  --fnos-bg-gradient-primary: linear-gradient(180deg, #ffffff 0%, #f2f4f7 100%);
+  --fnos-bg-gradient-overlay: linear-gradient(180deg, rgba(244, 245, 247, 0.4) 0%, #f4f5f7 70%);
+  --fnos-bg-elevated: var(--mf-surface-1);
+  --fnos-bg-muted: var(--mf-fill-2);
+  --fnos-unified-base: var(--mf-canvas);
+  --fnos-border-default: var(--mf-border-2);
+  --fnos-border-subtle: var(--mf-border-1);
+  --fnos-border-emphasis: var(--mf-border-3);
+  --fnos-border: var(--mf-border-2);
+  --fnos-border-color: var(--mf-border-2);
+}
+
+/* ----------------------------------------------------------------------------
+   4) 浅色玻璃 —— 浅色柔光渐变画布 + 半透明白玻璃面板 + 柔和描边阴影
+   ------------------------------------------------------------------------- */
+html[data-theme="light-glass"] {
+  color-scheme: light;
+
+  --fnos-red: #f62c55;
+  --fnos-red-hover: #e02549;
+  --fnos-red-soft: rgba(246, 44, 85, 0.10);
+  --fnos-red-ring: rgba(246, 44, 85, 0.42);
+  --mf-red-text: #cf1f45;
+  --mf-danger-text: #c92a2a;
+  --fnos-blue: #1b6fe8;
+  --fnos-yellow: #b7791f;
+  --fnos-orange: #d9531c;
+  --fnos-green: #4a8a30;
+  --fnos-purple: #a52bbd;
+  --fnos-pink: #d94a66;
+
+  --fnos-text-primary: #1b1922;
+  --fnos-text-primary-dim: #2f2c38;
+  --fnos-text-secondary: #514d5c;
+  --fnos-text-tertiary: #6d6879;
+  --fnos-text-muted: #9b96a8;
+  --fnos-text-on-accent: #ffffff;
+
+  --mf-page-bg: #f0eef6;
+  --mf-canvas: linear-gradient(140deg, #eef1fb 0%, #f7eff9 52%, #eff4f8 100%);
+  --mf-surface-1: rgba(255, 255, 255, 0.58);
+  --mf-surface-2: rgba(255, 255, 255, 0.76);
+  --mf-surface-3: rgba(255, 255, 255, 0.92);
+  --mf-glass-bg: rgba(255, 255, 255, 0.60);
+  --mf-glass-panel: rgba(255, 255, 255, 0.78);
+  --mf-solid-bg: rgba(255, 255, 255, 0.88);
+  --mf-solid-bg-2: #ffffff;
+  --mf-input-bg: rgba(255, 255, 255, 0.74);
+  --mf-overlay: rgba(30, 24, 48, 0.34);
+
+  --mf-fill-1: rgba(40, 32, 68, 0.03);
+  --mf-fill-2: rgba(40, 32, 68, 0.05);
+  --mf-fill-3: rgba(40, 32, 68, 0.08);
+  --mf-fill-4: rgba(40, 32, 68, 0.12);
+  --mf-fill-5: rgba(40, 32, 68, 0.18);
+  --mf-fill-6: rgba(40, 32, 68, 0.26);
+
+  --mf-border-1: rgba(40, 32, 68, 0.07);
+  --mf-border-2: rgba(40, 32, 68, 0.11);
+  --mf-border-3: rgba(40, 32, 68, 0.20);
+
+  --mf-sidebar-bg: rgba(255, 255, 255, 0.62);
+  --mf-player-bg: rgba(255, 255, 255, 0.74);
+  --mf-queue-bg: rgba(255, 255, 255, 0.82);
+  --mf-popover-bg: rgba(255, 255, 255, 0.92);
+  --mf-popover-border: rgba(255, 255, 255, 0.85);
+  --mf-login-bg: #f1eef7;
+  --mf-scroll-thumb: rgba(40, 32, 68, 0.18);
+  --mf-scroll-thumb-hover: rgba(40, 32, 68, 0.30);
+
+  --fnos-shadow-small: 0 1px 3px rgba(60, 42, 100, 0.08);
+  --fnos-shadow-medium: 0 6px 18px rgba(60, 42, 100, 0.10);
+  --fnos-shadow-large: 0 18px 42px rgba(60, 42, 100, 0.16);
+  --mf-shadow-card: 0 2px 10px rgba(60, 42, 100, 0.06), 0 1px 0 rgba(255, 255, 255, 0.8) inset;
+  --mf-shadow-float: 0 18px 46px rgba(60, 42, 100, 0.18), 0 1px 0 rgba(255, 255, 255, 0.9) inset;
+
+  --fnos-bg-primary: #ffffff;
+  --fnos-bg-secondary: #f0eef6;
+  --fnos-bg-elev: var(--mf-fill-1);
+  --fnos-bg-card: var(--mf-surface-1);
+  --fnos-bg-card-hover: var(--mf-surface-2);
+  --fnos-bg-input: var(--mf-input-bg);
+  --fnos-bg-glass: var(--mf-glass-panel);
+  --fnos-bg-overlay: var(--mf-overlay);
+  --fnos-bg-gradient-primary: linear-gradient(180deg, #ffffff 0%, #f3eef8 100%);
+  --fnos-bg-gradient-overlay: linear-gradient(180deg, rgba(240, 238, 246, 0.4) 0%, #f0eef6 70%);
+  --fnos-bg-elevated: var(--mf-surface-1);
+  --fnos-bg-muted: var(--mf-fill-2);
+  --fnos-unified-base: var(--mf-canvas);
+  --fnos-border-default: var(--mf-border-2);
+  --fnos-border-subtle: var(--mf-border-1);
+  --fnos-border-emphasis: var(--mf-border-3);
+  --fnos-border: var(--mf-border-2);
+  --fnos-border-color: var(--mf-border-2);
+}
+
+/* ============================================================================
+   5) 画布 / 极光按皮肤开关
+   - 玻璃皮肤：保留极光光斑与内容区主题渐变（浅色玻璃改为低饱和粉彩）
+   - 简洁皮肤：关闭 ::before/::after 模糊光斑（零 blur 零动画），只留极淡的
+     静态径向渐变做层次；大幅降低合成开销，也避免浅色下发灰/脏
+   ========================================================================== */
+
+/* ---- 简洁皮肤：彻底关掉模糊光斑与漂移动画 ---- */
+html[data-theme="light-clean"] .app-bg::before,
+html[data-theme="light-clean"] .app-bg::after,
+html[data-theme="light-clean"] .page-canvas::before,
+html[data-theme="light-clean"] .page-canvas::after,
+html[data-theme="light-clean"] .content-aurora::before,
+html[data-theme="light-clean"] .content-aurora::after,
+html[data-theme="dark-clean"] .app-bg::before,
+html[data-theme="dark-clean"] .app-bg::after,
+html[data-theme="dark-clean"] .page-canvas::before,
+html[data-theme="dark-clean"] .page-canvas::after,
+html[data-theme="dark-clean"] .content-aurora::before,
+html[data-theme="dark-clean"] .content-aurora::after {
+  display: none !important;
+}
+
+/* 简洁浅白：干净雾白画布 + 极淡冷调光感 */
+html[data-theme="light-clean"] .content-aurora.fnos-theme-blue {
+  background:
+    radial-gradient(ellipse 70% 42% at 12% 0%, rgba(27, 111, 232, 0.055), transparent 62%),
+    radial-gradient(ellipse 55% 40% at 92% 8%, rgba(246, 44, 85, 0.035), transparent 62%),
+    linear-gradient(180deg, #f7f8fb 0%, #f2f4f7 100%);
+}
+html[data-theme="light-clean"] .content-aurora.fnos-theme-red {
+  background:
+    radial-gradient(ellipse 70% 42% at 12% 0%, rgba(246, 44, 85, 0.07), transparent 62%),
+    radial-gradient(ellipse 55% 40% at 92% 8%, rgba(252, 94, 37, 0.045), transparent 62%),
+    linear-gradient(180deg, #fbf7f8 0%, #f4f3f5 100%);
+}
+html[data-theme="light-clean"] .content-aurora.fnos-theme-green {
+  background:
+    radial-gradient(ellipse 70% 42% at 12% 0%, rgba(74, 138, 48, 0.07), transparent 62%),
+    radial-gradient(ellipse 55% 40% at 92% 8%, rgba(27, 111, 232, 0.05), transparent 62%),
+    linear-gradient(180deg, #f6f9f6 0%, #f1f4f2 100%);
+}
+
+/* 简洁暗黑：深炭黑画布 + 一丝冷调层次（无 blur） */
+html[data-theme="dark-clean"] .content-aurora.fnos-theme-blue {
+  background:
+    radial-gradient(ellipse 70% 42% at 12% 0%, rgba(77, 141, 255, 0.055), transparent 62%),
+    radial-gradient(ellipse 55% 40% at 92% 8%, rgba(150, 120, 200, 0.045), transparent 62%),
+    linear-gradient(180deg, #15171c 0%, #0f1013 100%);
+}
+html[data-theme="dark-clean"] .content-aurora.fnos-theme-red {
+  background:
+    radial-gradient(ellipse 70% 42% at 12% 0%, rgba(246, 44, 85, 0.07), transparent 62%),
+    radial-gradient(ellipse 55% 40% at 92% 8%, rgba(252, 94, 37, 0.045), transparent 62%),
+    linear-gradient(180deg, #18151a 0%, #100f12 100%);
+}
+html[data-theme="dark-clean"] .content-aurora.fnos-theme-green {
+  background:
+    radial-gradient(ellipse 70% 42% at 12% 0%, rgba(107, 171, 69, 0.065), transparent 62%),
+    radial-gradient(ellipse 55% 40% at 92% 8%, rgba(60, 170, 200, 0.045), transparent 62%),
+    linear-gradient(180deg, #141815 0%, #0f1112 100%);
+}
+
+/* 浅色玻璃：低饱和粉彩内容区主题（呼应现有暗色玻璃的蓝 / 红 / 绿） */
+html[data-theme="light-glass"] .app-bg::before,
+html[data-theme="light-glass"] .page-canvas::before {
+  background:
+    radial-gradient(ellipse 50% 40% at 28% 18%, rgba(246, 44, 85, 0.10), transparent 60%),
+    radial-gradient(ellipse 40% 36% at 78% 30%, rgba(120, 110, 220, 0.12), transparent 60%);
+}
+html[data-theme="light-glass"] .app-bg::after,
+html[data-theme="light-glass"] .page-canvas::after {
+  background:
+    radial-gradient(ellipse 46% 38% at 65% 82%, rgba(70, 160, 230, 0.10), transparent 60%);
+}
+html[data-theme="light-glass"] .content-aurora.fnos-theme-blue {
+  background:
+    radial-gradient(ellipse 60% 50% at 20% 0%, rgba(120, 160, 255, 0.30), transparent 62%),
+    radial-gradient(ellipse 60% 60% at 85% 100%, rgba(186, 150, 255, 0.24), transparent 62%),
+    radial-gradient(ellipse 70% 50% at 50% 110%, rgba(110, 190, 255, 0.20), transparent 62%),
+    linear-gradient(180deg, #f4f6fd 0%, #f2f2fb 50%, #f5f2f9 100%);
+}
+html[data-theme="light-glass"] .content-aurora.fnos-theme-blue::before {
+  background:
+    radial-gradient(ellipse 55% 45% at 25% 30%, #9db8ff 0%, transparent 60%),
+    radial-gradient(ellipse 45% 40% at 80% 70%, #c9a6ff 0%, transparent 60%);
+}
+html[data-theme="light-glass"] .content-aurora.fnos-theme-blue::after {
+  background:
+    radial-gradient(ellipse 50% 45% at 70% 25%, #8fd0ff 0%, transparent 60%),
+    radial-gradient(ellipse 45% 40% at 20% 85%, #a8c4ff 0%, transparent 60%);
+}
+html[data-theme="light-glass"] .content-aurora.fnos-theme-red {
+  background:
+    radial-gradient(ellipse 60% 50% at 15% 0%, rgba(255, 140, 168, 0.28), transparent 62%),
+    radial-gradient(ellipse 60% 60% at 85% 100%, rgba(255, 176, 120, 0.22), transparent 62%),
+    radial-gradient(ellipse 70% 50% at 50% 110%, rgba(255, 120, 150, 0.16), transparent 62%),
+    linear-gradient(180deg, #fdf4f6 0%, #fbf1f0 50%, #faf0ee 100%);
+}
+html[data-theme="light-glass"] .content-aurora.fnos-theme-red::before {
+  background:
+    radial-gradient(ellipse 55% 45% at 25% 30%, #ffb3c4 0%, transparent 60%),
+    radial-gradient(ellipse 45% 40% at 80% 70%, #ffcfa6 0%, transparent 60%);
+}
+html[data-theme="light-glass"] .content-aurora.fnos-theme-red::after {
+  background:
+    radial-gradient(ellipse 50% 45% at 70% 25%, #ffc0a0 0%, transparent 60%),
+    radial-gradient(ellipse 45% 40% at 20% 85%, #ff9fb6 0%, transparent 60%);
+}
+html[data-theme="light-glass"] .content-aurora.fnos-theme-green {
+  background:
+    radial-gradient(ellipse 60% 50% at 20% 0%, rgba(120, 210, 160, 0.26), transparent 62%),
+    radial-gradient(ellipse 60% 60% at 85% 100%, rgba(120, 190, 240, 0.22), transparent 62%),
+    radial-gradient(ellipse 70% 50% at 50% 110%, rgba(160, 220, 180, 0.16), transparent 62%),
+    linear-gradient(180deg, #f3faf5 0%, #f0f7f4 50%, #eff6f6 100%);
+}
+html[data-theme="light-glass"] .content-aurora.fnos-theme-green::before {
+  background:
+    radial-gradient(ellipse 55% 45% at 25% 30%, #9fe0b8 0%, transparent 60%),
+    radial-gradient(ellipse 45% 40% at 80% 70%, #9bd4f5 0%, transparent 60%);
+}
+html[data-theme="light-glass"] .content-aurora.fnos-theme-green::after {
+  background:
+    radial-gradient(ellipse 50% 45% at 70% 25%, #a8e6c0 0%, transparent 60%),
+    radial-gradient(ellipse 45% 40% at 20% 85%, #b6e3ff 0%, transparent 60%);
+}
+
+/* ============================================================================
+   6) 登录页背景（body.fnos-login）
+   - 暗色玻璃：沿用 global.scss 的暖色流动极光
+   - 浅色玻璃：同款极光换为低饱和粉彩
+   - 简洁浅白 / 简洁暗黑：纯色画布、无光斑
+   ========================================================================== */
+html[data-theme="light-glass"] body.fnos-login {
+  background-color: #f3eff8;
+}
+html[data-theme="light-glass"] body.fnos-login::before {
+  background:
+    radial-gradient(ellipse 55% 50% at 15% 95%, rgba(248, 191, 40, 0.50) 0%, transparent 55%),
+    radial-gradient(ellipse 50% 45% at 28% 90%, rgba(246, 44, 85, 0.40) 0%, transparent 55%),
+    radial-gradient(ellipse 40% 40% at 40% 92%, rgba(201, 52, 225, 0.30) 0%, transparent 55%);
+  opacity: 0.85;
+}
+html[data-theme="light-glass"] body.fnos-login::after {
+  background:
+    radial-gradient(ellipse 50% 45% at 55% 100%, rgba(252, 94, 37, 0.42) 0%, transparent 55%),
+    radial-gradient(ellipse 45% 40% at 70% 95%, rgba(240, 86, 114, 0.36) 0%, transparent 55%);
+  opacity: 0.75;
+}
+html[data-theme="light-clean"] body.fnos-login,
+html[data-theme="dark-clean"] body.fnos-login {
+  background-color: var(--mf-login-bg);
+}
+html[data-theme="light-clean"] body.fnos-login::before,
+html[data-theme="light-clean"] body.fnos-login::after,
+html[data-theme="dark-clean"] body.fnos-login::before,
+html[data-theme="dark-clean"] body.fnos-login::after {
+  display: none !important;
+}
+body.fnos-login { background-color: var(--mf-login-bg); }
+
+/* ============================================================================
+   7) 通用控件按皮肤微调
+   ========================================================================== */
+/* 弹层遮罩：浅色皮肤下不能压太黑，保留「模态」感又不脏 */
+html[data-theme="light-clean"] .el-overlay,
+html[data-theme="light-glass"] .el-overlay {
+  background-color: rgba(20, 16, 36, 0.34) !important;
+}
+html[data-theme="light-clean"] .el-loading-mask,
+html[data-theme="light-glass"] .el-loading-mask {
+  background-color: rgba(244, 245, 247, 0.62) !important;
+}
+
+/* 简洁皮肤阴影更轻、卡片更平面：去掉输入框/按钮的内发光 */
+html[data-theme="light-clean"] .el-button--primary,
+html[data-theme="light-clean"] .el-message-box__btns .el-button--primary {
+  box-shadow: 0 4px 12px rgba(246, 44, 85, 0.22);
+}
+
+/* 选中文字高亮统一品牌红 */
+html[data-theme="light-clean"] ::selection,
+html[data-theme="light-glass"] ::selection,
+html[data-theme="dark-clean"] ::selection,
+html[data-theme="dark-glass"] ::selection {
+  background: var(--fnos-red);
+  color: #fff;
+}

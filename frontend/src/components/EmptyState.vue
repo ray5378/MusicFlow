@@ -34,7 +34,7 @@ defineProps<{
   &.compact { padding: 36px 20px; }
   .empty-icon {
     width: 80px; height: 80px; border-radius: 50%;
-    background: rgba(255,255,255,0.06);
+    background: var(--mf-fill-2);
     display: flex; align-items: center; justify-content: center;
     margin-bottom: 18px; color: var(--fnos-text-muted);
     .compact & { width: 56px; height: 56px; margin-bottom: 12px; }

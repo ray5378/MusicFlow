@@ -396,8 +396,8 @@ onUnmounted(() => {
 .artist-grid.virt-grid .artist-card { box-sizing: border-box; }
 .artist-card.is-placeholder {
   cursor: default;
-  .ph-avatar { width: 120px; height: 120px; border-radius: 50%; margin: 0 auto 12px; background: linear-gradient(90deg, rgba(255,255,255,0.05) 25%, rgba(255,255,255,0.1) 37%, rgba(255,255,255,0.05) 63%); background-size: 400% 100%; animation: mf-ph 1.2s ease-in-out infinite; }
-  .ph-bar { display: block; height: 12px; margin: 5px auto 0; width: 55%; border-radius: 6px; background: rgba(255,255,255,0.08);
+  .ph-avatar { width: 120px; height: 120px; border-radius: 50%; margin: 0 auto 12px; background: linear-gradient(90deg, var(--mf-fill-2) 25%, var(--mf-fill-3) 37%, var(--mf-fill-2) 63%); background-size: 400% 100%; animation: mf-ph 1.2s ease-in-out infinite; }
+  .ph-bar { display: block; height: 12px; margin: 5px auto 0; width: 55%; border-radius: 6px; background: var(--mf-fill-3);
     &.short { width: 40%; }
   }
 }
@@ -405,24 +405,24 @@ onUnmounted(() => {
 .artist-card {
   cursor: pointer; text-align: center; padding: 16px 12px;
   border-radius: var(--fnos-radius-lg);
-  background: rgba(255,255,255,0.04);
-  border: 1px solid rgba(255,255,255,0.06);
+  background: var(--mf-fill-1);
+  border: 1px solid var(--mf-border-1);
   transition: transform 0.22s ease, background 0.22s ease, box-shadow 0.22s ease;
   animation: home-card-in 0.45s ease backwards;  /* backwards: 动画结束后回退到元素常态（无 transform 残留），both 会保持 translateY(0) 终态形成永久 stacking context，旧 Chromium 上可能穿透 fixed 弹窗 */
   &:hover {
     transform: translateY(-5px);
-    background: rgba(255,255,255,0.08);
+    background: var(--mf-fill-3);
     box-shadow: 0 14px 34px rgba(0,0,0,0.4);
   }
   &:active { transform: translateY(-2px) scale(0.98); }
   .artist-avatar { position: relative; width: 120px; height: 120px; border-radius: 50%; overflow: hidden; margin: 0 auto 12px; box-shadow: 0 4px 16px rgba(0,0,0,0.35);
     img { width: 100%; height: 100%; object-fit: cover; transition: transform 0.45s ease; }
-    .avatar-placeholder { width: 100%; height: 100%; background: rgba(255,255,255,0.06); display: flex; align-items: center; justify-content: center; color: var(--fnos-text-muted); border-radius: 50%; }
+    .avatar-placeholder { width: 100%; height: 100%; background: var(--mf-fill-2); display: flex; align-items: center; justify-content: center; color: var(--fnos-text-muted); border-radius: 50%; }
     .missing-tag { position: absolute; top: 4px; right: 4px; }
   }
   &:hover .artist-avatar img { transform: scale(1.06); }
   .artist-name { font-weight: 600; font-size: 14px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--fnos-text-primary); transition: color 0.18s ease; }
-  .artist-name:hover { color: var(--fnos-red); }
+  .artist-name:hover { color: var(--mf-red-text); }
   .artist-meta { font-size: 12px; color: var(--fnos-text-tertiary); margin-top: 5px; min-height: 16px; }
 }
 .search-label { font-size: 14px; color: var(--fnos-text-secondary); margin-right: 2px; white-space: nowrap; }
@@ -437,7 +437,7 @@ onUnmounted(() => {
 /* 聚合模式分节标题栏 */
 .remote-results.agg {
   margin-top: 24px; padding-top: 20px;
-  border-top: 1px solid rgba(255,255,255,0.1);
+  border-top: 1px solid var(--mf-border-2);
   .agg-head { display: flex; align-items: baseline; gap: 10px; margin-bottom: 14px;
     .agg-title { font-size: 15px; font-weight: 700; display: inline-flex; align-items: center; gap: 6px; color: var(--fnos-text-primary); }
     .agg-meta { font-size: 12px; color: var(--fnos-text-tertiary); }

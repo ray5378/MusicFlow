@@ -561,7 +561,7 @@ onMounted(() => {
 .editor-header { display: flex; align-items: center; gap: 12px; margin-bottom: 20px; flex-wrap: wrap;
   .back-btn { flex-shrink: 0; }
   .editor-title-wrap { flex: 1; min-width: 220px;
-    .editor-title-input { width: 100%; background: transparent; border: none; border-bottom: 1px solid rgba(255,255,255,0.15); color: var(--fnos-text-primary); font-size: 20px; font-weight: 700; padding: 4px 0; outline: none;
+    .editor-title-input { width: 100%; background: transparent; border: none; border-bottom: 1px solid var(--mf-border-3); color: var(--fnos-text-primary); font-size: 20px; font-weight: 700; padding: 4px 0; outline: none;
       &:focus { border-bottom-color: var(--fnos-red); }
     }
     .editor-tip { display: block; font-size: 12px; color: var(--fnos-text-tertiary); margin-top: 4px; }
@@ -572,7 +572,7 @@ onMounted(() => {
   &.drag-over .node { border-color: var(--fnos-red); box-shadow: 0 0 0 2px var(--fnos-red-soft); }
 }
 .node {
-  background: rgba(255,255,255,0.045); border: 1px solid rgba(255,255,255,0.09); border-radius: 14px;
+  background: var(--mf-fill-1); border: 1px solid var(--mf-border-2); border-radius: 14px;
   padding: 12px 16px; transition: opacity 0.2s, border-color 0.15s, box-shadow 0.15s; cursor: grab;
   &.dragging { opacity: 0.4; }
   &:active { cursor: grabbing; }
@@ -591,16 +591,16 @@ onMounted(() => {
 .node--content .node-icon { background: var(--fnos-red); }
 .node--delay .node-icon { background: #22d3ee; }
 
-.add-node-btn { display: flex; align-items: center; justify-content: center; gap: 4px; margin: 8px 0; padding: 6px 0; border: 1px dashed rgba(255,255,255,0.18); border-radius: 10px; color: var(--fnos-text-secondary); font-size: 12px; cursor: pointer; transition: all 0.15s;
-  &:hover { border-color: var(--fnos-red); color: var(--fnos-red); background: var(--fnos-red-soft); }
+.add-node-btn { display: flex; align-items: center; justify-content: center; gap: 4px; margin: 8px 0; padding: 6px 0; border: 1px dashed var(--mf-border-3); border-radius: 10px; color: var(--fnos-text-secondary); font-size: 12px; cursor: pointer; transition: all 0.15s;
+  &:hover { border-color: var(--fnos-red); color: var(--mf-red-text); background: var(--fnos-red-soft); }
 }
 
-.empty-nodes { text-align: center; padding: 40px 20px; border: 1px dashed rgba(255,255,255,0.2); border-radius: 14px;
+.empty-nodes { text-align: center; padding: 40px 20px; border: 1px dashed var(--mf-border-3); border-radius: 14px;
   .empty-title { font-size: 15px; font-weight: 600; color: var(--fnos-text-primary); }
   .empty-desc { font-size: 12px; color: var(--fnos-text-tertiary); margin: 8px 0 16px; line-height: 1.7; }
 }
-.end-node { text-align: center; font-size: 13px; color: var(--fnos-text-tertiary); padding: 6px 0; border: 1px dashed rgba(255,255,255,0.2); border-radius: 12px; margin-top: 8px; }
-.adv-settings { margin-top: 16px; padding: 12px 16px; background: rgba(255,255,255,0.03); border: 1px solid rgba(255,255,255,0.08); border-radius: 12px;
+.end-node { text-align: center; font-size: 13px; color: var(--fnos-text-tertiary); padding: 6px 0; border: 1px dashed var(--mf-border-3); border-radius: 12px; margin-top: 8px; }
+.adv-settings { margin-top: 16px; padding: 12px 16px; background: var(--mf-fill-1); border: 1px solid var(--mf-border-2); border-radius: 12px;
   .adv-title { font-size: 12px; color: var(--fnos-text-secondary); margin-bottom: 10px; }
 }
 .wh-row { display: flex; align-items: center; gap: 10px;
@@ -617,11 +617,11 @@ onMounted(() => {
   .field-hint { font-size: 11px; color: var(--fnos-text-tertiary); margin-left: 8px; }
 }
 .target-list { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px;
-  .target-chip { display: inline-flex; align-items: center; gap: 6px; border: 1px solid rgba(255,255,255,0.12); border-radius: 10px; padding: 6px 10px; font-size: 12px; cursor: pointer; transition: all 0.15s; background: rgba(255,255,255,0.03); user-select: none;
+  .target-chip { display: inline-flex; align-items: center; gap: 6px; border: 1px solid var(--mf-border-2); border-radius: 10px; padding: 6px 10px; font-size: 12px; cursor: pointer; transition: all 0.15s; background: var(--mf-fill-1); user-select: none;
     .target-icon { color: var(--fnos-text-tertiary); font-size: 13px; }
     .target-name { font-weight: 500; }
     .target-id { font-family: ui-monospace, monospace; font-size: 10px; color: var(--fnos-text-muted); }
-    &:hover { border-color: rgba(255,255,255,0.3); }
+    &:hover { border-color: var(--mf-border-3); }
     &.checked { border-color: var(--fnos-red); background: var(--fnos-red-soft); }
     &.target-chip--all { opacity: 0.9; }
   }

@@ -54,10 +54,10 @@ async function onCopy() {
   gap: 4px;
   max-width: 260px;
   padding: 1px 8px;
-  border: 1px solid rgba(255, 255, 255, 0.14);
+  border: 1px solid var(--mf-border-3);
   border-radius: 999px;
-  background: rgba(255, 255, 255, 0.05);
-  color: rgba(255, 255, 255, 0.55);
+  background: var(--mf-fill-2);
+  color: var(--fnos-text-tertiary);
   font-size: 12px;
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   cursor: pointer;
@@ -65,9 +65,9 @@ async function onCopy() {
   transition: all 0.2s;
 
   &:hover {
-    border-color: rgba(255, 255, 255, 0.35);
-    background: rgba(255, 255, 255, 0.1);
-    color: rgba(255, 255, 255, 0.9);
+    border-color: var(--mf-border-3);
+    background: var(--mf-fill-3);
+    color: var(--fnos-text-primary);
   }
 
   .id-value {
@@ -79,13 +79,13 @@ async function onCopy() {
   .id-copy-icon {
     flex-shrink: 0;
     font-size: 12px;
-    color: rgba(255, 255, 255, 0.45);
+    color: var(--fnos-text-muted);
   }
 
   &.copied {
     border-color: rgba(255, 197, 45, 0.6);
-    color: #ffc52d;
-    .id-copy-icon { color: #ffc52d; }
+    color: var(--fnos-yellow);
+    .id-copy-icon { color: var(--fnos-yellow); }
   }
 }
 </style>

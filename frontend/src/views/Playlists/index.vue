@@ -248,7 +248,7 @@
         </el-form-item>
         <el-form-item :label="t('playlists.autoSync')" v-if="!nativeFile">
           <el-switch v-model="importAutoSync" />
-          <span style="margin-left: 8px; font-size: 12px; color: #999">{{ t('playlists.autoSyncHint') }}</span>
+          <span style="margin-left: 8px; font-size: 12px; color: var(--fnos-text-tertiary)">{{ t('playlists.autoSyncHint') }}</span>
         </el-form-item>
       </el-form>
       <template #footer>
@@ -1231,7 +1231,7 @@ onUnmounted(() => {
   .remote-import-btn { position: absolute; right: 8px; bottom: 8px; z-index: 2; }
   &.agg {
     margin-top: 20px; padding-top: 20px;
-    border-top: 1px solid rgba(255,255,255,0.1);
+    border-top: 1px solid var(--mf-border-2);
   }
 }
 /* 聚合模式下本地/全网分节标题栏(本地头部位于 remote-results 之外,故提为顶层共享样式)。 */
@@ -1244,13 +1244,13 @@ onUnmounted(() => {
 .platform-filter-bar {
   display: flex; align-items: center; gap: 8px; margin-bottom: 14px;
   padding: 8px 14px; border-radius: 8px; font-size: 13px;
-  background: rgba(255,255,255,0.05); border: 1px solid rgba(255,255,255,0.08);
+  background: var(--mf-fill-2); border: 1px solid var(--mf-border-2);
   .platform-filter-label { display: inline-flex; align-items: center; gap: 6px; color: var(--fnos-text-primary); }
 }
 .manage-item {
   display: flex; align-items: center; gap: 8px; padding: 8px 10px; border-radius: 6px;
   cursor: pointer; font-size: 13px; color: var(--fnos-text-primary); transition: background 0.18s ease, color 0.18s ease;
-  &:hover { background: rgba(255,255,255,0.08); color: var(--fnos-red); }
+  &:hover { background: var(--mf-fill-3); color: var(--mf-red-text); }
 }
 .playlist-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 18px; }
 // 本地网格窗口化:固定高度 spacer + 绝对定位虚拟卡片。覆盖默认 grid 布局;
@@ -1260,9 +1260,9 @@ onUnmounted(() => {
 // 窗口化懒加载:未加载槽位占位卡(封面灰块 + 骨架条),块到达后由真实卡片替换。
 .playlist-card.is-placeholder {
   cursor: default;
-  .ph-cover { aspect-ratio: 1; border-radius: 12px; background: linear-gradient(90deg, rgba(255,255,255,0.05) 25%, rgba(255,255,255,0.1) 37%, rgba(255,255,255,0.05) 63%); background-size: 400% 100%; animation: mf-ph 1.2s ease-in-out infinite; }
+  .ph-cover { aspect-ratio: 1; border-radius: 12px; background: linear-gradient(90deg, var(--mf-fill-2) 25%, var(--mf-fill-3) 37%, var(--mf-fill-2) 63%); background-size: 400% 100%; animation: mf-ph 1.2s ease-in-out infinite; }
   .playlist-placeholder { padding: 10px 4px 0; display: flex; flex-direction: column; gap: 8px;
-    .ph-bar { height: 12px; width: 60%; border-radius: 6px; background: rgba(255,255,255,0.08);
+    .ph-bar { height: 12px; width: 60%; border-radius: 6px; background: var(--mf-fill-3);
       &.short { width: 40%; }
     }
   }
@@ -1272,21 +1272,21 @@ onUnmounted(() => {
   position: relative; cursor: pointer;
   border-radius: var(--fnos-radius-lg);
   overflow: hidden;
-  background: rgba(255,255,255,0.05);
-  border: 1px solid rgba(255,255,255,0.07);
+  background: var(--mf-fill-2);
+  border: 1px solid var(--mf-border-1);
   box-shadow: 0 4px 16px rgba(0,0,0,0.25);
   transition: transform 0.22s ease, background 0.22s ease, box-shadow 0.22s ease;
   animation: home-card-in 0.45s ease backwards;  /* backwards: 动画结束后回退到元素常态（无 transform 残留），both 会保持 translateY(0) 终态形成永久 stacking context，旧 Chromium 上可能穿透 fixed 弹窗 */
   &:hover {
     transform: translateY(-5px);
-    background: rgba(255,255,255,0.08);
+    background: var(--mf-fill-3);
     box-shadow: 0 14px 34px rgba(0,0,0,0.42);
     .playlist-cover img { transform: scale(1.06); }
   }
   &:active { transform: translateY(-2px) scale(0.98); }
-  .playlist-cover { position: relative; aspect-ratio: 1; overflow: hidden; background: rgba(255,255,255,0.04);
+  .playlist-cover { position: relative; aspect-ratio: 1; overflow: hidden; background: var(--mf-fill-1);
     img { width: 100%; height: 100%; object-fit: cover; transition: transform 0.5s ease; }
-    .cover-placeholder { width: 100%; height: 100%; background: rgba(255,255,255,0.06); display: flex; align-items: center; justify-content: center; color: var(--fnos-text-muted); }
+    .cover-placeholder { width: 100%; height: 100%; background: var(--mf-fill-2); display: flex; align-items: center; justify-content: center; color: var(--fnos-text-muted); }
     &.fav-cover { background: linear-gradient(135deg, #f5b942, #e94560); color: #fff; display: flex; align-items: center; justify-content: center;
       .heart-icon { color: #fff; } }
   }
@@ -1298,11 +1298,11 @@ onUnmounted(() => {
     padding-top: 48px;
     .playlist-name { font-weight: 600; font-size: 14px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--fnos-text-primary); transition: color 0.18s ease; }
     .playlist-meta { font-size: 12px; color: var(--fnos-text-tertiary); margin-top: 4px; display: flex; align-items: center; justify-content: space-between; gap: 4px;
-      .pl-fav-heart { color: var(--fnos-red); flex-shrink: 0; }
+      .pl-fav-heart { color: var(--mf-red-text); flex-shrink: 0; }
     }
     .playlist-sub { font-size: 12px; color: var(--fnos-text-tertiary); margin-top: 4px; }
   }
-  .playlist-info:hover .playlist-name { color: var(--fnos-red); }
+  .playlist-info:hover .playlist-name { color: var(--mf-red-text); }
   .playlist-menu { position: absolute; top: 8px; right: 8px; opacity: 0; transition: opacity 0.2s; z-index: 8; }
   &:hover .playlist-menu { opacity: 1; }
 }

@@ -200,8 +200,8 @@ onMounted(loadGenres);
 .genres-page { padding: 24px 32px 130px; max-width: 1400px; margin: 0 auto; }
 .page-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 20px; flex-wrap: wrap; gap: 12px; h2 { font-size: 28px; font-weight: 700; } .header-actions { display: flex; gap: 8px; flex-wrap: wrap; } }
 .genre-list { display: flex; flex-wrap: wrap; gap: 10px; margin-bottom: 24px; min-height: 40px; }
-.genre-chip { display: flex; align-items: center; gap: 8px; padding: 8px 14px; border-radius: 20px; background: rgba(255,255,255,0.05); border: 1px solid rgba(255,255,255,0.08); cursor: pointer; transition: all 0.2s;
-  &:hover { background: rgba(255,255,255,0.1); border-color: rgba(255,255,255,0.18); }
+.genre-chip { display: flex; align-items: center; gap: 8px; padding: 8px 14px; border-radius: 20px; background: var(--mf-fill-2); border: 1px solid var(--mf-border-2); cursor: pointer; transition: all 0.2s;
+  &:hover { background: var(--mf-fill-3); border-color: var(--mf-border-3); }
   &:active { transform: scale(0.96); }
   &.active { background: var(--fnos-red); border-color: var(--fnos-red); color: #fff; box-shadow: 0 4px 14px rgba(246,44,85,0.35);
     .genre-count { color: rgba(255,255,255,0.8); }
@@ -216,12 +216,12 @@ onMounted(loadGenres);
 .playlist-count { margin-top: 6px; font-size: 12px; color: var(--fnos-text-tertiary); }
 .playlist-list { max-height: 320px; overflow-y: auto; }
 .playlist-item { display: flex; align-items: center; gap: 10px; padding: 10px 12px; border-radius: 8px; cursor: pointer; transition: background 0.2s;
-  &:hover { background: rgba(255,255,255,0.06); }
+  &:hover { background: var(--mf-fill-2); }
   &.active { background: var(--fnos-red-soft); }
   .pl-icon { font-size: 18px; color: var(--fnos-text-tertiary); }
   .pl-info { flex: 1; .pl-name { font-size: 14px; font-weight: 500; color: var(--fnos-text-primary); } .pl-meta { font-size: 12px; color: var(--fnos-text-tertiary); } }
 }
-.create-playlist-row { display: flex; gap: 8px; margin-top: 12px; padding-top: 12px; border-top: 1px solid rgba(255,255,255,0.08); }
+.create-playlist-row { display: flex; gap: 8px; margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--mf-border-2); }
 .empty-tip { text-align: center; color: var(--fnos-text-muted); font-size: 13px; padding: 20px 0; }
 
 @media (max-width: 768px) {

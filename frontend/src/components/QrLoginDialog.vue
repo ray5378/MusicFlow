@@ -278,7 +278,7 @@ onUnmounted(() => {
 .qr-poll-error { color: var(--el-color-danger); font-size: 12px; line-height: 1.5; text-align: center; white-space: pre-wrap; word-break: break-all; margin-top: -4px; }
 .qr-img { width: 240px; height: 240px; object-fit: contain; }
 .qr-waiting { color: var(--el-text-color-secondary, #909399); font-size: 13px; }
-.qr-expired { display: flex; flex-direction: column; align-items: center; gap: 8px; color: var(--el-color-warning, #e6a23c); font-size: 13px; }
+.qr-expired { display: flex; flex-direction: column; align-items: center; gap: 8px; color: var(--fnos-yellow); font-size: 13px; }
 .qr-fallback { display: flex; flex-direction: column; align-items: center; gap: 8px; max-width: 100%; }
 .qr-link-text { word-break: break-all; color: var(--el-text-color-secondary, #909399); font-size: 12px; max-width: 300px; }
 .qr-platform-row { display: flex; justify-content: center; }

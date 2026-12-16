@@ -86,9 +86,9 @@ const remainingSeconds = computed(() => {
   max-width: min(360px, calc(100vw - 48px));
   padding: 10px 12px;
   border-radius: 10px;
-  background: var(--el-bg-color, #fff);
-  border: 1px solid var(--el-border-color-light, #e4e7ed);
-  box-shadow: 0 6px 24px rgba(0, 0, 0, 0.12);
+  background: var(--mf-popover-bg);
+  border: 1px solid var(--mf-border-2);
+  box-shadow: var(--mf-shadow-float);
   transition: right 0.25s ease;
 }
 .preprobe-notice.panel-open {
@@ -104,28 +104,28 @@ const remainingSeconds = computed(() => {
   gap: 6px;
   font-size: 13px;
   font-weight: 600;
-  color: var(--el-text-color-primary, #303133);
+  color: var(--fnos-text-primary);
 }
 .preprobe-warn {
   display: inline-flex;
   align-items: center;
-  color: var(--el-color-warning, #e6a23c);
+  color: var(--fnos-yellow);
 }
 .preprobe-peer {
   font-weight: 400;
   font-size: 12px;
-  color: var(--el-text-color-secondary, #909399);
+  color: var(--fnos-text-secondary);
 }
 .preprobe-text {
   margin-top: 4px;
   font-size: 12px;
   line-height: 1.5;
-  color: var(--el-text-color-primary, #303133);
+  color: var(--fnos-text-primary);
 }
 .preprobe-sub {
   margin-top: 2px;
   font-size: 12px;
-  color: var(--el-text-color-secondary, #909399);
+  color: var(--fnos-text-secondary);
 }
 .preprobe-close {
   flex: none;
@@ -137,12 +137,12 @@ const remainingSeconds = computed(() => {
   border: none;
   border-radius: 6px;
   background: transparent;
-  color: var(--el-text-color-secondary, #909399);
+  color: var(--fnos-text-secondary);
   cursor: pointer;
 }
 .preprobe-close:hover {
-  background: var(--el-fill-color, #f0f2f5);
-  color: var(--el-text-color-primary, #303133);
+  background: var(--mf-fill-2);
+  color: var(--fnos-text-primary);
 }
 @media (max-width: 768px) {
   .preprobe-notice,
