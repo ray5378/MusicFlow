@@ -349,7 +349,9 @@ describe("④ 五道闸门", () => {
   });
 
   it("并发闸门:并发上限=2,第三路排队(前两路并行取流)", async () => {
-    // 2026-12-01:并发常量 1→2(用户拍板,下一首 + 再下一首并行)。
+    // 2026-12-01:并发 1→2(用户拍板,下一首 + 再下一首并行);
+    // 2026-12-16:默认并发改回 1,本用例要测并发 2 的闸门 ⇒ 显式设置。
+    setPrefetchSettings({ concurrency: 2 });
     // 两路都卡住上游时,第三路必须**还在排队**、没有发起取流。
     const second = { id: "pf-w2", type: "local", path: "w:davsrc:/dav/b.flac", size: 5 * MB };
     const third = { id: "pf-w3", type: "local", path: "w:davsrc:/dav/c.flac", size: 5 * MB };
@@ -376,6 +378,7 @@ describe("④ 五道闸门", () => {
     await quiesce();
     expect(calls.length).toBe(3);
     expect(prefetchStats()).toEqual({ cached: 3, inflight: 0, queued: 0, running: 0 });
+    resetPrefetchSettings();
   });
 });
 
@@ -993,6 +996,9 @@ describe("⑩ 适应度函数:预取/播放路径边界", () => {
 // 现在每个在播播放器各有一个预取桶，drain 在桶之间轮转（每轮每桶只取一首），
 // 全局并发/预算闸门与同曲 inflight 去重保持不变。
 describe("⑪ 按播放器分桶的预取调度", () => {
+  // 2026-12-16 默认并发改回 1；分桶调度用例按「并发=2」语义测,显式钉住。
+  beforeEach(() => setPrefetchSettings({ concurrency: 2 }));
+  afterEach(() => resetPrefetchSettings());
   /** 往曲库插一行 WebDAV 网络源（走真实取流桩）。 */
   function seedDav(id: string): void {
     sqlite

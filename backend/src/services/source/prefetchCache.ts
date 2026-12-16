@@ -80,8 +80,8 @@ const MB = 1024 * 1024;
 // 媒体获取」页即存即生效，见 prefetchConfig.ts）。下面的常量只作默认值与文档，
 // 热路径读 getPrefetchSettings()（getSetting 5s 缓存，成本可忽略）。
 
-/** 向前预取几首。2 = 下一首 + 再下一首（2026-12-01 用户拍板写死）。 */
-export const PREFETCH_LOOKAHEAD = 2;
+/** 向前预取几首。1 = 只预取下一首（2026-12-16 用户拍板默认改 1）。 */
+export const PREFETCH_LOOKAHEAD = 1;
 /** 单次预取的**总取流时长硬顶**（ms）。放宽到 120s：后台跑，用户感知不到。 */
 export const PREFETCH_DEADLINE_MS = 120_000;
 /** 单次预取的停摆判据（ms）。天翼是「慢但不停」，10s 太激进 —— 它不是停摆，只是慢。 */
