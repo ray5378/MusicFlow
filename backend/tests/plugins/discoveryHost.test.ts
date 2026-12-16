@@ -612,17 +612,14 @@ describe("host.playlists replaceEntries(已存在走 UPDATE,不存在走 INSERT)
     expect(after.entries).toEqual([
       expect.objectContaining({ song_id: "r-2", position: 0, playable: 1 }),
     ]);
-    // 现状记录(缺陷台账 D29-PL-REFRESH):replaceEntries 只从已有行里取 name,
-    // 其余来源字段在 UPDATE 里被无条件写回 opts 的默认值 —— 于是"刷新歌单"会把
-    // source_platform("qq"→listenbrainz)、external_id("e-keep"→null)、source_url
-    // 一并抹掉,前端徽标与 findBySource 去重随即失效。只有 source_plugin 会被改写
-    // 成"当前调用插件"(这里就是 host-kit)。
-    // 修复后下面三条应改为 `expect(after.source_platform).toBe("qq")` /
-    // `expect(after.external_id).toBe("e-keep")` / `expect(after.source_url).toBe("u-keep")`。
-    expect(after.source_platform).toBe("listenbrainz");
-    expect(after.external_id).toBe(null);
-    expect(after.source_url).toBe(`lb://pl-b29-rep`);
-    expect(after.source_plugin).toBe(PLUG_ID);
+    // MF-003(2026-12-17 修复):replaceEntries 只换条目 —— 既有名称/描述/来源元数据
+    // 原样保留;来源平台、external_id、source_url 不得被默认值抹掉(否则前端徽标与
+    // findBySource 去重键随刷新丢失)。seed 未设 source_plugin → 保持空,不改写归属。
+    expect(after.source_platform).toBe("qq");
+    expect(after.external_id).toBe("e-keep");
+    expect(after.source_url).toBe("u-keep");
+    expect(after.source_plugin ?? null).toBe(null);
+    expect(after.name).toBe("原名");
   });
 
   it("条目是全量替换而非追加(旧条目不留尾)", async () => {
@@ -976,12 +973,9 @@ describe("makeCommandApi(execFile 不经过 shell)", () => {
     expect(p.running).toBe(true);
     expect(p.pid).toBeGreaterThan(0);
     expect(await api.isRunning("mf-sleep")).toBe(true);
-    // 现状记录(缺陷台账 D29-NET-CMD):同名复用分支 return { name, running: true }
-    // 不带 pid,调用方无法确认复用的是哪个进程;修复后该断言应改为
-    // `expect(again.pid).toBe(p.pid)`。
+    // MF-004(2026-12-17 修复):同名复用分支回传既有进程 pid,调用方可确认复用对象。
     const again: any = await api.start("mf-sleep", "sleep", ["5"]);
-    expect(again).toEqual({ name: "mf-sleep", running: true });
-    expect(again.pid).toBeUndefined();
+    expect(again).toEqual({ name: "mf-sleep", running: true, pid: p.pid });
     expect(await api.isRunning("mf-sleep")).toBe(true);
     await api.stop("mf-sleep");
     expect(await api.isRunning("mf-sleep")).toBe(false);
@@ -1002,80 +996,50 @@ describe("makeCommandApi(execFile 不经过 shell)", () => {
 });
 
 // ==================== N. host.net(本机 UDP/TCP 回环) ====================
-describe("makeNetApi(本机 UDP/TCP,数据走 base64)", () => {
+describe("makeNetApi(本机 UDP/TCP,收发均为 base64 字符串)", () => {
   const api = makeNetApi();
 
-  // host.net 的编码契约:发送端收**原始字符串**(udpSend 直接 Buffer.from(String(data)) 发字节),
-  // 接收端回调给的是**收到的原始字节再 base64**(msg.toString("base64"))。
-  // 所以「发明文 → 回调拿到明文的 base64」,而不是「发 base64 → 回调拿到同一串 base64」。
-  it("UDP 双端回环往返:发明文,回调收到明文的 base64", async () => {
+  // host.net 的编码契约(MF-002 修复):收发两端**统一 base64** ——
+  // 发送端 Buffer.from(String(data), "base64") 解回原始字节;接收端回调给原始字节的 base64。
+  // 因此「发 base64 → 对端收到同一串 base64」,任意 0x00~0xFF 载荷逐字节无损。
+  it("UDP 双端回环往返:发 base64,回调收到同一串 base64", async () => {
     const a = await api.udpBind({ port: 0, address: "127.0.0.1" });
     const b = await api.udpBind({ port: 0, address: "127.0.0.1" });
     const got: any[] = [];
     api.udpOnData(b.socketId, (d) => got.push(d));
-    await api.udpSend(a.socketId, "ping", { address: "127.0.0.1", port: b.port });
+    const payload = Buffer.from("ping").toString("base64"); // cGluZw==
+    await api.udpSend(a.socketId, payload, { address: "127.0.0.1", port: b.port });
     await sleep(150);
     expect(got).toHaveLength(1);
-    expect(got[0].data).toBe(Buffer.from("ping").toString("base64")); // cGluZw==
+    expect(got[0].data).toBe(payload);
     expect(got[0].port).toBe(a.port);
     expect(await api.udpClose(a.socketId)).toBeNull();
     expect(await api.udpClose(b.socketId)).toBeNull();
   });
 
-  // ---- 现状记录(缺陷台账 D29-NET-B64):host.net 对非 UTF8 载荷并不"二进制安全" ----
-  // 源码 discovery.ts:200 注释写「数据以 base64 传输(二进制安全)」,实际:
-  //   发送端 Buffer.from(String(data))  —— 默认 utf8 **编码**
-  //   接收端 msg.toString("base64")    —— 对收到的字节做一次 base64 **编码**
-  // 既没有「解码」也没有「透传字节」,于是:
-  //   · 纯 ASCII / UTF-8 文本往返无损(实测 70696e67 / e4b8ade69687 原样带回)
-  //   · 非 UTF8 字节(latin1 视角的 0xff/0xfe)会被 utf8 重新编码成 c3bfc3be,解回是 mojibake
-  //   · 插件按注释"用 base64 传二进制"时,发出的是 ASCII 文本,对端又编一层,
-  //     收到 base64 解出来仍是那串 base64 文本(不是原始字节)
-  // 修复方向:发送端用 Buffer.from(String(data), "latin1") 保字节 / 或整条链路统一
-  // 二进制帧。修复后下面两条现状断言应改为真正的二进制安全断言。
-  it("D29-NET-B64(现状):非 UTF8 字节会被 utf8 重编码,解回是 mojibake", async () => {
+  it("MF-002:任意二进制字节(含 0x00/0xff)经 UDP 往返逐字节无损", async () => {
     const a = await api.udpBind({ port: 0, address: "127.0.0.1" });
     const b = await api.udpBind({ port: 0, address: "127.0.0.1" });
     const got: any[] = [];
     api.udpOnData(b.socketId, (d) => got.push(d));
     const raw = Buffer.from([0xff, 0xfe, 0x00, 0x41]);
-    await api.udpSend(a.socketId, raw.toString("latin1"), { address: "127.0.0.1", port: b.port });
+    await api.udpSend(a.socketId, raw.toString("base64"), { address: "127.0.0.1", port: b.port });
     await sleep(150);
     expect(got).toHaveLength(1);
-    // 现状:0xff 0xfe 被 utf8 编成 c3 c3(bf/be),整段变成 c3bfc3be0041
-    expect(Buffer.from(got[0].data, "base64").toString("hex")).toBe("c3bfc3be0041");
-    // 若某天修成二进制安全,这条会先转红 —— 作为回归哨兵保留
-    expect(Buffer.from(got[0].data, "base64").equals(raw)).toBe(false);
+    expect(Buffer.from(got[0].data, "base64").equals(raw)).toBe(true);
     await api.udpClose(a.socketId);
     await api.udpClose(b.socketId);
   });
 
-  it("D29-NET-B64(现状):按注释发 base64 会被再编码一层,解回仍是 base64 文本", async () => {
+  it("文本经 base64 通道往返无损(UTF-8 中文与 ASCII 均可)", async () => {
     const a = await api.udpBind({ port: 0, address: "127.0.0.1" });
     const b = await api.udpBind({ port: 0, address: "127.0.0.1" });
     const got: any[] = [];
     api.udpOnData(b.socketId, (d) => got.push(d));
-    const raw = Buffer.from([0xff, 0xfe, 0x00, 0x41]);
-    const pluginPayload = raw.toString("base64"); // 插件侧的 "//4AQQ=="
-    await api.udpSend(a.socketId, pluginPayload, { address: "127.0.0.1", port: b.port });
-    await sleep(150);
-    // 现状:对端对 ASCII 文本 "/ /4 A Q Q = =" 又编了一层
-    expect(got).toHaveLength(1);
-    expect(Buffer.from(got[0].data, "base64").toString()).toBe(pluginPayload);
-    expect(got[0].data).not.toBe(pluginPayload); // 确实是双层
-    await api.udpClose(a.socketId);
-    await api.udpClose(b.socketId);
-  });
-
-  it("对照:纯 ASCII 与 UTF-8 文本往返无损(base64 通道不破坏文本)", async () => {
-    const a = await api.udpBind({ port: 0, address: "127.0.0.1" });
-    const b = await api.udpBind({ port: 0, address: "127.0.0.1" });
-    const got: any[] = [];
-    api.udpOnData(b.socketId, (d) => got.push(d));
-    await api.udpSend(a.socketId, "ping", { address: "127.0.0.1", port: b.port });
-    await api.udpSend(a.socketId, "中文标题", { address: "127.0.0.1", port: b.port });
+    await api.udpSend(a.socketId, Buffer.from("ping").toString("base64"), { address: "127.0.0.1", port: b.port });
+    await api.udpSend(a.socketId, Buffer.from("中文标题", "utf8").toString("base64"), { address: "127.0.0.1", port: b.port });
     await sleep(200);
-    expect(got.map((g) => Buffer.from(g.data, "base64").toString())).toEqual(["ping", "中文标题"]);
+    expect(got.map((g) => Buffer.from(g.data, "base64").toString("utf8"))).toEqual(["ping", "中文标题"]);
     await api.udpClose(a.socketId);
     await api.udpClose(b.socketId);
   });
@@ -1094,7 +1058,7 @@ describe("makeNetApi(本机 UDP/TCP,数据走 base64)", () => {
     expect(c.remoteAddr).toBe(`127.0.0.1:${port}`);
     const got: any[] = [];
     api.tcpOnData(c.socketId, (d) => got.push(d));
-    await api.tcpSend(c.socketId, "hi"); // 发明文,回调收明文的 base64
+    await api.tcpSend(c.socketId, Buffer.from("hi").toString("base64")); // 发 base64,回调收同一串 base64
     await sleep(150);
     expect(got).toHaveLength(1);
     expect(got[0].data).toBe(Buffer.from("hi").toString("base64")); // aGk=
@@ -1109,10 +1073,10 @@ describe("makeNetApi(本机 UDP/TCP,数据走 base64)", () => {
     const c: any = await api.tcpConnect("127.0.0.1", port, { timeout: 3000 });
     const got: any[] = [];
     api.tcpOnData(c.socketId, (d) => got.push(d));
-    await api.tcpSend(c.socketId, "chunk-1");
-    await api.tcpSend(c.socketId, "chunk-2");
+    await api.tcpSend(c.socketId, Buffer.from("chunk-1").toString("base64"));
+    await api.tcpSend(c.socketId, Buffer.from("chunk-2").toString("base64"));
     await sleep(200);
-    // 现状:一次 TCP 段 = 一帧。分片与否取决于内核攒包,这里只钉「至少收到且内容完整」
+    // 一次 TCP 段 = 一帧。分片与否取决于内核攒包,这里只钉「至少收到且内容完整」
     expect(got.length).toBeGreaterThan(0);
     const joined = Buffer.concat(got.map((g) => Buffer.from(g.data, "base64"))).toString();
     expect(joined).toContain("chunk-1");

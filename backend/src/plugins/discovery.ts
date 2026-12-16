@@ -512,7 +512,9 @@ export function makeCommandApi(): any {
       });
     },
     start: async (name: string, program: string, args: string[]) => {
-      if (procs.has(name)) return { name, running: true };
+      // 同名复用回传既有进程 pid:调用方据此确认复用/监控/终止的是同一个进程(MF-004)。
+      const running = procs.get(name);
+      if (running) return { name, running: true, pid: running.pid };
       if (procs.size + activeExec >= maxProcs) throw limitErr();
       const child = spawn(String(program), args || [], { stdio: "ignore" });
       procs.set(name, child);
@@ -530,7 +532,8 @@ export function makeCommandApi(): any {
   };
 }
 
-/** host.net:原始 UDP/TCP socket。数据以 base64 传输(二进制安全)。
+/** host.net:原始 UDP/TCP socket。数据收/发均为 base64 字符串(二进制安全):
+ *  发送端先 base64 解码成字节(0x00~0xFF 任意载荷无损),接收回调给的是原始字节的 base64。
  *  资源治理:每插件 socket 上限(默认 32,MF_MAX_PLUGIN_SOCKETS);dispose() 关闭全部。 */
 export function makeNetApi(): any {
   const maxSockets = (() => {
@@ -568,7 +571,7 @@ export function makeNetApi(): any {
       const sock = udps.get(String(socketId));
       if (!sock) throw new Error("UDP socket 不存在");
       await new Promise((resolve, reject) => {
-        sock.send(Buffer.from(String(data)), Number(addr?.port) || 0, String(addr?.address || "127.0.0.1"), (err: any) => err ? reject(err) : resolve(null));
+        sock.send(Buffer.from(String(data), "base64"), Number(addr?.port) || 0, String(addr?.address || "127.0.0.1"), (err: any) => err ? reject(err) : resolve(null));
       });
       return null;
     },
@@ -605,7 +608,7 @@ export function makeNetApi(): any {
     tcpSend: async (socketId: string, data: string) => {
       const s = tcpSockets.get(String(socketId));
       if (!s) throw new Error("TCP socket 不存在");
-      s.write(Buffer.from(String(data)));
+      s.write(Buffer.from(String(data), "base64"));
       return null;
     },
     tcpClose: async (socketId: string) => {
@@ -1361,8 +1364,22 @@ export async function discoverExternalPlugins(
             const rows = sqlite.prepare("SELECT id, name, song_count, duration, source_platform, source_plugin, created_at, updated_at FROM playlists ORDER BY created_at DESC").all() as any[];
             return rows;
           },
-          replaceEntries: async (playlistId: string, entries: any[]) =>
-            upsertPluginPlaylist(String(playlistId), { name: (sqlite.prepare("SELECT name FROM playlists WHERE id = ?").get(String(playlistId)) as any)?.name || "插件歌单", entries: entries || [] }, id),
+          replaceEntries: async (playlistId: string, entries: any[]) => {
+            // 刷新歌单只换条目:既有行的名称/描述/来源元数据原样保留,不得被
+            // upsertPluginPlaylist 的缺省值抹掉(MF-003 —— 否则前端平台徽标与
+            // findBySource 去重键随刷新丢失)。新歌单仍按默认值 + 当前插件归属创建。
+            const existing = sqlite
+              .prepare("SELECT name, comment, source_platform, source_url, source_plugin, external_id FROM playlists WHERE id = ?")
+              .get(String(playlistId)) as any;
+            return upsertPluginPlaylist(String(playlistId), {
+              name: existing?.name || "插件歌单",
+              description: existing?.comment ?? undefined,
+              sourcePlatform: existing?.source_platform ?? undefined,
+              sourceUrl: existing?.source_url ?? undefined,
+              externalId: existing?.external_id ?? undefined,
+              entries: entries || [],
+            }, existing ? (existing.source_plugin ?? undefined) : id);
+          },
           updateCover: async (playlistId: string, coverSongId: string) => {
             const cover = firstPlayableCoverFile(String(playlistId), { preferSongId: String(coverSongId) });
             if (cover) sqlite.prepare("UPDATE playlists SET cover_art = ?, updated_at = ? WHERE id = ?").run(cover, new Date().toISOString(), String(playlistId));

@@ -115,7 +115,7 @@ describe("host.net(宿主实现)", () => {
     const a = await api.udpBind({ port: 0 });
     const b = await api.udpBind({ port: 0 });
     api.udpOnData(a.socketId, (d: any) => recv.push(d));
-    await api.udpSend(b.socketId, "ping-42", { address: "127.0.0.1", port: a.port });
+    await api.udpSend(b.socketId, Buffer.from("ping-42").toString("base64"), { address: "127.0.0.1", port: a.port });
     await new Promise((r) => setTimeout(r, 200));
     expect(recv.length).toBe(1);
     expect(Buffer.from(recv[0].data, "base64").toString()).toBe("ping-42");

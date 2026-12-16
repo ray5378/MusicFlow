@@ -51,7 +51,7 @@ describe("资源治理:host.command 常驻进程/并发命令上限与 dispose �
       );
       await expect(api.exec(process.execPath, ["-e", "1"])).rejects.toThrow(/数量已达上限\(1\)/);
       // 同名 start 仍是幂等复用(不新增进程、不因上限拒绝)
-      expect(await api.start("rg-p1", process.execPath, ["-e", "1"])).toEqual({ name: "rg-p1", running: true });
+      expect(await api.start("rg-p1", process.execPath, ["-e", "1"])).toEqual({ name: "rg-p1", running: true, pid: started.pid });
       expect(await api.isRunning("rg-p1")).toBe(true);
       api.dispose();
       expect(await api.isRunning("rg-p1")).toBe(false);

@@ -135,19 +135,18 @@
 
 - 内存验证基线：`[BATCH] <kind> 完成: 子进程峰值 X MB, 主进程 A MB → B MB`，要求批量执行期间主进程 RSS 平稳（B ≤ A + 5MB 或下降）。
 
-### 1.4 播放器双协议互斥契约（v1.13.42+，方案 A）
+### 1.4 播放器双协议互斥契约（v1.13.42+，方案 A；MA-Only 后移交 MA）
 
-> Linkplay/HiVi 类设备同时暴露 DLNA + AirPlay（音频输入互斥）。双协议会话**必须互斥**，否则残留会话抢占音频通道 → 设备"显示在播但无声"。
+> ⚠️ **适用性（2026-12-10，见 §1.9）**：原契约落地在 MF native 渲染栈
+> （`castToDevice` / `startSession` 等，随 `services/dlna`、`services/airplay` 一起删除）。
+> MA-Only 后 AirPlay / DLNA 的会话互斥由 **MA 侧**负责，MF 不再保留 native 互斥实现；
+> MF 仅保留同设备双协议身份映射供跨设备流转使用（`routes/api/peers.ts::isSamePhysicalDevice`，
+> 判据 = AirPlay host 与 DLNA location hostname 相同；`services/ma/airplayPeerStatus.ts::
+> hasActiveMaAirPlayOnSameDevice` 为 MA 侧同设备输出判定辅助）。
 
-- **DLNA cast 前**：`castToDevice`（services/dlna/control.ts）按 device location 的 host 调 `stopAirPlaySessionsForHost(host)`（动态 import，防 dlna↔airplay 循环依赖），停止同 host 全部活跃 AirPlay 会话（RAOP TEARDOWN）。
-
-- **AirPlay cast 前**：`startSession`（services/airplay/control.ts）用 `dlnaPeerOfAirPlay` 找同 host DLNA renderer → `stopDevicePlayback(dlnaPeer)`（SOAP Stop + 清内存态 + player\_refresh）。
-
-- 互斥钩子**失败只记日志不阻断 cast**（warn 级，含 deviceId/host 上下文）。
-
-- 音量/静音跨协议转发（`setAirPlayVolume` → DLNA RenderingControl）仍走既有 `dlnaPeerOfAirPlay` 逻辑，不受互斥影响。
-
-- 新增协议播放器（Cast 等）若与既有协议可能同设备，必须同样登记互斥（按 host IP 匹配），禁止只增不互斥。
+- **背景（历史）**：Linkplay/HiVi 类设备同时暴露 DLNA + AirPlay（音频输入互斥）。双协议会话若不互斥，残留会话会抢占音频通道 → 设备「显示在播但无声」。
+- **现行约束**：MA 统一编排协议会话互斥（同设备多协议归属由 MA player 对象承担）；**MF 侧任何新增协议路径不得自行维护 native 互斥逻辑**，也不得与 MA 的会话归属判定冲突。跨设备流转（`/v1/peers`）仍按同 host 判同一物理设备，在互斥前定格源端落点。
+- **历史实现（已删除，勿引用）**：DLNA cast 前 `stopAirPlaySessionsForHost(host)`、AirPlay cast 前 `dlnaPeerOfAirPlay` → `stopDevicePlayback` 等钩子，以及音量/静音跨协议转发，均在已删除的 `services/dlna/control.ts`、`services/airplay/control.ts` 内。
 
 ### 1.5 渲染器插件开关契约（v4.15.15 校正）
 
@@ -156,21 +155,19 @@
 > 内置判定，于是形成「保存配置掰回 1、点开关真停用」两套语义。v4.15.15 按用户裁决
 > 统一为「内置渲染器一律不可停用」。
 
-- **内置渲染器（`airplay-renderer` / `sendspin-renderer` / `dlna-renderer`）一律不可停用**：
+- **内置渲染器（`ma-renderer` / `dlna-renderer` / `airplay-renderer` / `sendspin-renderer`）一律不可停用**：
   - `PUT /v1/plugins/:id/toggle` 按 `BUILTIN_RENDERER_IDS`（`plugins/builtins.ts`，由
-    `BUILTIN_RENDERER_PLUGINS` 派生）判定：对三者**幂等写 `enabled=1`** 并返回
+    `BUILTIN_RENDERER_PLUGINS` 派生）与 `BUILTIN_PLAYER_PAGE_IDS` 判定：对命中者**幂等写 `enabled=1`** 并返回
     `{ success: true }`，**不联动任何服务启停**（管理页开关点击后回弹）。
-  - `PUT /v1/plugins/:id`（保存配置）对内置行同样恒写 `enabled=1`。
-  - 三者**均常驻**：由 `index.ts` 启动门控按 `enabled` 启动；不再承诺「停用后零常驻资源」。
-  - manifest `defaultEnabled` 一律 `true`（sendspin 于 v4.15.15 由 `false` 改为 `true`）。
-- **core 行为插件仍可停用**：`manifest.type === "core"`（同曲多源组 / 播放优选 / 导入命中门禁）
+  - `PUT /v1/plugins/:id`（保存配置）对内置行同样恒写 `enabled=1`；seed 对 `playerPage` 行强制执行 `enabled=1`。
+  - 渲染器插件 `defaultEnabled: true`；`ma-renderer` 只承载 MA 连接配置（地址 / Token / 控制模式），
+    `dlna/airplay/sendspin-renderer` 提供设备视图与协议兼容端点，实际推流由 MA sidecar 执行（见 §1.9）。
+  - 内置 playerPage 插件（`client-page` / `group-page`）同样只读强制启用，不可删除。
+- **core 行为插件仍可停用**：`manifest.type === "core"`（同曲多源组 / 播放优选 / 导入命中门禁 / 换源兜底 / 预探测 / 搜索兜底 6 个）
   的状态开关不受本契约约束；总开关之外的功能子开关仍在插件「配置」弹窗。
-- **插件身份保留**：三者继续住在插件契约侧（manifest / 配置 / `/v1/plugins/renderers` 发现接口），
-  仅不可停用；播放器工厂由插件提供（见 `renderer-plugin-migration-plan.md`（旧文档已清理））。
-- **停机逻辑保留但不可达**：`stopAirPlayService()` / `stopSendspinService()` 本体保留
-  （TEARDOWN / 清 peer / 注销 player / 停 mDNS），仅由进程停机路径使用；`/v1/airplay/*`
-  的 409 守卫保留为防御（`enabled` 恒 1 时不可达）。
-- **禁止**：未启用状态下任何代码路径调用 discovery / 设备注册（mDNS 仍是唯一设备来源）。
+- **插件身份保留**：渲染器与 playerPage 继续住在插件契约侧（manifest / 配置 / `/v1/plugins/renderers` 等发现接口），
+  仅不可停用（`renderer-plugin-migration-plan.md` 等旧迁移文档已清理）。
+- **禁止**：停用状态下任何代码路径注册设备或启停服务（MA 模式下设备发现 / 会话由 MA 负责，MF 侧端点只读视图）。
 
 ### 1.6 首页推荐展示与歌曲处理解耦契约（v1.13.42+，根治方案）
 
@@ -317,8 +314,8 @@
 
 1. 本地文件路径（local 行 / 已下载缓存）；
 2. 本进程回环 token URL：`http://127.0.0.1:${PORT}/rest/dlna/stream/<token>?raw=1`
-   （songs 表内歌曲走 `createCastSession`；插件直链等虚拟行走 `mintRawStreamToken`
-   注册表，见 `services/dlna/control.ts`）。
+   （songs 表内歌曲走 `createCastSession`（`services/castSession.ts`）；
+   插件直链等虚拟行走 `mintRawStreamToken`（`services/source/loopbackStream.ts`）注册表，见 `routes/api/dlna.ts`）。
 
 > 🔴 该回环端点是 **ffmpeg 的专用喂料口**，**不是给播放器/设备的直连出流路径**。
 > 自音频流水线改造（D9）起，**任何对端（客户端 / Web / DLNA / 音箱）都不再直连这个端点拿原始字节**，
@@ -389,7 +386,7 @@ MA（Music Assistant，经 `mf-ma` shim 部署）是**唯一**的播放器推流
 4. **唯一例外是 `local` 通路** —— 浏览器 / Flutter 客户端 / Subsonic `/rest/stream` 不经过 MA，仍由 MF 实时管道出流。**§1.8 自本条起只适用于 local 通路**。
 5. MF **不得**自建「连续流拼接」喂给三协议设备（队列无缝 / 交叉淡入应由 MA 的队列与 `CrossfadeMode` 承担）；MF 只逐首提供原始源。
 6. 组内成员按协议产生的到达延迟差异（AP1 / AP2 / Sendspin）由 MA 同步层处理；MF 的延迟补偿只对 local 与 MF 内部计时有效。
-7. **native 回退永久移除（2026-12-10 决策）**：不得以"回退路径""降级方案""离线兜底"等任何名义恢复 MF 自带的 AirPlay / DLNA / Sendspin 渲染实现。MA 不可用时的正确表现是"没有渲染后端"，不是"退回 native"。相应地，`services/airplay`、`services/dlna`、`services/sendspin` 只允许保留 MA 编排所需的窄接口，原生传输/发现/推流实现按阶段二删除，删除后不得重建。
+7. **native 回退永久移除（2026-12-10 决策）**：不得以"回退路径""降级方案""离线兜底"等任何名义恢复 MF 自带的 AirPlay / DLNA / Sendspin 渲染实现。MA 不可用时的正确表现是"没有渲染后端"，不是"退回 native"。相应地，`services/airplay`、`services/dlna`、`services/sendspin` 已按阶段二整树删除（MA 编排与设备视图在 `services/ma/`，渲染器插件在 `services/plugin/renderers/`），删除后不得重建。
 
 **判定口径（动代码前先回答这一句）**
 
@@ -400,7 +397,8 @@ MA（Music Assistant，经 `mf-ma` shim 部署）是**唯一**的播放器推流
 **迁移状态（2026-12-10，B 方案已落地）**
 
 - 已完成：AirPlay / DLNA / Sendspin 的 mint **全部**指向 `/rest/membuf/<stableToken>`，含 MA `sync_group` 的 AirPlay leader（此前该分支仍铸 `/rest/airplay/stream`，组的音色会绕过 MA）；`mf-ma` 的 passthrough 补丁已撤除；音色经 `services/ma/dsp.ts` 下发 MA `config/players/dsp/save`。
-- 已完成：`/rest/airplay/stream` 与 `/rest/dlna/stream` 已不在 MA 拉取路径上，仅剩 native 回退与 MF 内部回环使用 —— 随「放弃 native 回退」一并删除。
+- 已完成：`/rest/airplay/stream` 已删除，`/rest/dlna/stream/:token?raw=1` 仅保留给 Flutter 客户端 DLNA 投屏
+  （`routes/api/dlna.ts` 的 `/v1/dlna/stream-url` 签发）与 MF 内部 ffmpeg 回环取源，不在 MA 拉取路径上。
 - **2026-12-10 决策：彻底放弃 native 回退。** 插件页把 MA `control` 改 `off` 不再意味着"回退到 MF 自带渲染栈"，而是"没有渲染后端"；原生实现不做保留，按阶段二整树删除。
 - 跨仓定义见 mf-ma 仓库 `SPEC.md`；迁移细节见 `docs/MA渲染器复用-最终迁移方案.md`（该文档 §6 的"原生实现仍保留/阶段二删除"表述以本条为准）。
 
