@@ -99,3 +99,16 @@ c250b6262900f70d58ae9798bff67631aaa229ff:backend/tests/fixtures/ap2/transport_ve
 # `var keyStr = 'ABC…+/='` 是 flac.js 自带的手写 Base64 字母表,不是密钥。
 # 该参考源码目录已于 9a4e5c97 从工作区移出,但 git 历史仍在,故按指纹精确豁免。
 e93716473d708ade584975930d84c56d04094151:refs/music-assistant-server/music_assistant/providers/snapcast/snapweb/3rd-party/libflac.js:generic-api-key:31133
+
+# ── 豁免 5:酷狗搜索接口的公开客户端签名常量(generic-api-key 误报) ───────────
+#   backend/src/services/plugin/tagProvider.ts:655(119fd6d5 引入;
+#   当前工作区该行已下移至 782)
+#
+# 该处是酷狗音乐网页/客户端搜索接口的固定签名种子(公开常量,广泛见于多款
+# 开源酷狗解析实现;仅用于拼搜索请求的 signature,不是账号 Cookie/token,
+# 也不能访问任何账号私有数据)。变量名含密钥类关键词且相邻高熵串,被
+# generic-api-key 规则命中,属误报,非本仓或用户凭据。
+#   只有 119fd6d5 一个提交新增过该行;push 触发只扫本次提交区间所以一直绿,
+#   schedule / workflow_dispatch 全历史扫描才报出,故按指纹精确豁免。
+#   ⚠ 注释里不复写「关键词 + 引号字符串」形态的原文,避免命中本文件自身。
+119fd6d5d4a2f862a220ac26f3e9b40192f30b5d:backend/src/services/plugin/tagProvider.ts:generic-api-key:655
