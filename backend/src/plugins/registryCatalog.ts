@@ -484,6 +484,74 @@ export function syncPluginRowAfterInstall(manifest: PluginManifest): void {
     .run();
 }
 
+/** 插件包下载/解包上限:防止异常/恶意压缩包耗尽内存或磁盘(正常插件 < 2MB)。 */
+export const MAX_PLUGIN_ARCHIVE_BYTES = 50 * 1024 * 1024;
+
+/** 读取响应体并强制大小上限(优先流式累计,避免 arrayBuffer 先把超大包读进内存)。 */
+export async function readBodyLimited(res: any, maxBytes = MAX_PLUGIN_ARCHIVE_BYTES): Promise<Buffer> {
+  const cl = Number(res?.headers?.get?.("content-length") ?? 0);
+  if (Number.isFinite(cl) && cl > maxBytes) {
+    throw new Error(`插件包过大(${cl} 字节 > 上限 ${maxBytes} 字节)`);
+  }
+  const reader = res?.body && typeof res.body.getReader === "function" ? res.body.getReader() : null;
+  if (reader) {
+    const chunks: Buffer[] = [];
+    let total = 0;
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        const b = Buffer.from(value);
+        total += b.length;
+        if (total > maxBytes) {
+          try { await reader.cancel?.(); } catch { /* ignore */ }
+          throw new Error(`插件包过大(> 上限 ${maxBytes} 字节)`);
+        }
+        chunks.push(b);
+      }
+    } finally {
+      try { reader.releaseLock?.(); } catch { /* ignore */ }
+    }
+    return Buffer.concat(chunks, total);
+  }
+  const buf = Buffer.from(await res.arrayBuffer());
+  if (buf.length > maxBytes) throw new Error(`插件包过大(${buf.length} 字节 > 上限 ${maxBytes} 字节)`);
+  return buf;
+}
+
+/** 校验 tar 成员名:拒绝绝对路径与 `..` 路径穿越。返回错误信息或 null。 */
+export function validateTarEntries(listing: string): string | null {
+  const names = String(listing || "").split(/\r?\n/).filter((l) => l.length > 0);
+  if (names.length === 0) return "插件包为空";
+  for (const name of names) {
+    if (name.includes("\0")) return "插件包含非法文件名(NUL)";
+    if (name.startsWith("/") || name.startsWith("\\") || /^[a-zA-Z]:[\\/]/.test(name)) {
+      return `插件包含绝对路径成员: ${name}`;
+    }
+    const segs = name.split(/[\\/]/);
+    if (segs.some((s) => s === "..")) return `插件包含路径穿越成员: ${name}`;
+  }
+  return null;
+}
+
+/** 递归检查解包产物:拒绝符号链接/硬链接/特殊文件，并限制总大小。 */
+export function assertSafeExtractedTree(root: string, maxBytes = MAX_PLUGIN_ARCHIVE_BYTES): void {
+  let total = 0;
+  const walk = (dir: string): void => {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const p = path.join(dir, entry.name);
+      const st = fs.lstatSync(p);
+      if (st.isSymbolicLink()) throw new Error(`插件包不允许包含符号链接: ${entry.name}`);
+      if (st.isDirectory()) { walk(p); continue; }
+      if (!st.isFile()) throw new Error(`插件包包含不支持的文件类型: ${entry.name}`);
+      if (st.nlink > 1) throw new Error(`插件包不允许包含硬链接: ${entry.name}`);
+      total += st.size;
+      if (total > maxBytes) throw new Error(`插件包解压后过大(> 上限 ${maxBytes} 字节)`);
+    }
+  };
+  walk(root);
+}
+
 /** Download + extract a plugin archive into data/plugins/<id>/ and (re)discover
  *  it. Uses the OS `tar` (handles both .zip and .tgz on modern systems). */
 export async function installPlugin(downloadUrl: string): Promise<{ id: string; name: string }> {
@@ -493,18 +561,32 @@ export async function installPlugin(downloadUrl: string): Promise<{ id: string; 
   try {
     // 直连下载(无镜像回退),失败抛错由上层转成可读错误。
     const res = await fetchWithTimeout(downloadUrl, 25000);
-    const buf = Buffer.from(await res.arrayBuffer());
+    const buf = await readBodyLimited(res);
     fs.writeFileSync(archive, buf);
 
     // Extract into a staging dir, then read the manifest to learn the id.
     const stage = path.join(tmp, "stage");
     fs.mkdirSync(stage, { recursive: true });
+    const archivePath = toTarPath(archive);
+    const listArgs = ["-tf", archivePath];
+    if (process.platform === "win32") listArgs.unshift("--force-local");
+    else if (process.platform === "linux") listArgs.push("--quoting-style=literal");
+    let listing = "";
+    try {
+      const r = await execFileAsync("tar", listArgs, { windowsHide: true, maxBuffer: 4 * 1024 * 1024 });
+      listing = String((r as any).stdout || "");
+    } catch (e: any) {
+      throw new Error(`插件包无法读取(tar 列表失败): ${e?.message || e}`);
+    }
+    const entryErr = validateTarEntries(listing);
+    if (entryErr) throw new Error(entryErr);
     // BSD `tar` (the one Windows bundles) treats a `C:\...` path as a remote
     // host (`Cannot connect to C:`). `--force-local` disables that interpretation
     // so extraction works on Windows dev machines as well as Linux containers.
-    const tarArgs = ["-xf", toTarPath(archive), "-C", toTarPath(stage)];
+    const tarArgs = ["-xf", archivePath, "-C", toTarPath(stage)];
     if (process.platform === "win32") tarArgs.unshift("--force-local");
     await execFileAsync("tar", tarArgs, { windowsHide: true });
+    assertSafeExtractedTree(stage);
 
     const manifestPath = findFile(stage, "plugin.json") || findFile(stage, "manifest.json");
     if (!manifestPath) throw new Error("插件包缺少 manifest (plugin.json)");
@@ -513,12 +595,20 @@ export async function installPlugin(downloadUrl: string): Promise<{ id: string; 
     if (reason) throw new Error(`插件清单无效: ${reason}`);
 
     const dest = path.join(getDataDir(), "plugins", manifest.id);
-    fs.rmSync(dest, { recursive: true, force: true });
     // The archive may nest everything under a single top folder.
     const src = findTopDir(stage) || stage;
-    fs.mkdirSync(dest, { recursive: true });
-    for (const f of fs.readdirSync(src)) {
-      fs.renameSync(path.join(src, f), path.join(dest, f));
+    // 原子替换:旧目录先挪到暂存区备份，新目录就位后 finally 统一清理备份；
+    // 替换失败恢复旧目录，避免 rm 后中途失败留下半成品并丢旧版本。
+    const backup = path.join(tmp, "previous");
+    const hadOld = fs.existsSync(dest);
+    if (hadOld) fs.renameSync(dest, backup);
+    try {
+      fs.renameSync(src, dest);
+    } catch (e) {
+      if (hadOld && !fs.existsSync(dest)) {
+        try { fs.renameSync(backup, dest); } catch { /* ignore restore failure, 原错误优先 */ }
+      }
+      throw e;
     }
 
     // Register + seed immediately (no restart needed).

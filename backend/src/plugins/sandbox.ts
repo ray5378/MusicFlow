@@ -190,7 +190,7 @@ const SYNC_METHODS = new Set(["streamUrl", "lyricUrl", "canHandle", "canHandleFi
 const STRIP_HOST_FIRST = new Set(["searchLyrics", "searchCover", "onPlay", "onScrobble"]);
 
 // capability → 需要暴露的 impl 方法(在 VM 内调用)。
-const CAP_METHODS: Record<string, string[]> = {
+export const CAP_METHODS: Record<string, string[]> = {
   search: ["search"],
   playlistSearch: ["searchPlaylists"],
   songSearch: ["searchSongs"],
@@ -284,6 +284,12 @@ export interface SandboxHostEnv {
   version: string;
   /** 每次调用前刷新(host.config 属性指向最新的插件配置)。 */
   getConfig(): Record<string, any>;
+  /** 可选:返回当前配置的原始 JSON 串(插件未启用/不存在返回 null)。提供时 refreshConfig
+   *  只在 raw 变化时重建 host.config(跳过每次调用的深拷贝);不提供则回退 getConfig()。 */
+  getConfigRaw?: () => string | null;
+  /** 可选:宿主侧资源清理钩子(SandboxedPlugin.dispose 联动调用):关闭 jsenv 子环境、
+   *  常驻进程、net/ws socket 等。 */
+  dispose?: () => void;
   /** 权限白名单(manifest.permissions)。 */
   permissions: string[];
   /** host.http:发起 HTTP 请求,返回 { ok, status, headers, body } 信封。 */
@@ -473,6 +479,9 @@ export class SandboxedPlugin {
   private oomFaulty = false;
   /** 批量 worker 代理(longRunning 方法执行线程);attachWorker 挂接,dispose 联动销毁。 */
   private workerRemote: SandboxedPluginRemote | null = null;
+  /** 上次注入 VM 的配置原始 JSON(undefined=未注入/已销毁)。配置串未变化时 refreshConfig
+   *  跳过重建 host.config;插件不应修改 host.config(它是宿主配置的只读投影)。 */
+  private lastConfigRaw: string | undefined;
 
   constructor(id: string, env: SandboxHostEnv) {
     this.id = id;
@@ -487,6 +496,7 @@ export class SandboxedPlugin {
     // 缓存 init 入参,供内存超限后自愈重建(rebuild)使用;不随首次加载失败而丢失(init 失败路径 dispose 但不清缓存)。
     this.initCode = code;
     this.initManifest = expectedManifest;
+    this.lastConfigRaw = undefined;
     const module = await getQuickJS();
     this.runtime = module.newRuntime();
     this.runtime.setMemoryLimit(memoryLimitBytes());
@@ -607,6 +617,7 @@ export class SandboxedPlugin {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    this.lastConfigRaw = undefined;
     this.activeCalls.clear();
     try { this.workerRemote?.dispose(); } catch { /* ignore */ }
     // 先移除 host.comm.on 注册的监听器,避免 hot-reload 累积导致消息重复投递
@@ -633,6 +644,8 @@ export class SandboxedPlugin {
     // "null function" / "table index out of bounds")。捕获后标记 module 已损坏,下一个
     // 沙箱会用全新 module 重建(见 getQuickJS),避免单个插件卸载拖垮全局沙箱能力。
     try { this.runtime?.dispose(); } catch { markModulePoisoned(); }
+    // 宿主侧资源联动清理(discovery 注入的 jsenv 子环境 / 常驻进程 / net/ws socket)。
+    try { this.env.dispose?.(); } catch { /* ignore */ }
   }
 
   /** OOM 后清理 runtime:① 解除内存限制(否则任何分配都抛 OOM);② 禁用 interrupt handler
@@ -1095,10 +1108,29 @@ export class SandboxedPlugin {
     hostObj.dispose();
   }
 
-  /** 每次调用前把 host.config 刷新为最新配置(插件里应实时读 host.config)。 */
+  /** 每次调用前把 host.config 刷新为最新配置(插件里应实时读 host.config)。
+   *  宿主提供 getConfigRaw 时按原始 JSON 串判变化:未变化直接跳过(省掉每次调用的
+   *  JSON.parse + jsToHandle 深拷贝);变化才重新解析注入。 */
   private refreshConfig(): void {
     if (!this.ctx || this.disposed) return;
     try {
+      if (this.env.getConfigRaw) {
+        let raw: string | null = null;
+        try { raw = this.env.getConfigRaw(); } catch { raw = null; }
+        const key = raw == null ? "\u0000null" : raw;
+        if (key === this.lastConfigRaw) return;
+        this.lastConfigRaw = key;
+        let cfg: Record<string, any> | null = null;
+        try { cfg = raw ? JSON.parse(raw) : {}; } catch { cfg = null; }
+        if (!cfg || typeof cfg !== "object") cfg = this.env.getConfig() || {};
+        const hostHandle = this.ctx.getProp(this.ctx.global, "__mfHost");
+        if (!hostHandle) return;
+        const cfgHandle = this.jsToHandle(cfg);
+        this.ctx.setProp(hostHandle, "config", cfgHandle);
+        this.safeDispose(cfgHandle);
+        hostHandle.dispose();
+        return;
+      }
       const hostHandle = this.ctx.getProp(this.ctx.global, "__mfHost");
       if (!hostHandle) return;
       const cfgHandle = this.jsToHandle(this.env.getConfig() || {});
@@ -1291,11 +1323,29 @@ export class SandboxedPlugin {
     // 按调用登记看门狗:并发 invoke 各自持有配额/进度,互不覆盖(见 activeCalls 注释)。
     const callId = ++this.callSeq;
     this.activeCalls.set(callId, { isLong: tmo !== INVOKE_TIMEOUT_MS, deadline: Date.now() + tmo, lastProgressAt: Date.now(), killed: false });
-    const body = `globalThis.__mfImpl[${JSON.stringify(method)}](${(args || []).map((a) => JSON.stringify(a === undefined ? null : a)).join(",")})`;
-    const code = `(async () => { try { const v = await (${body}); return { ok: true, value: v }; } catch (e) { return { ok: false, error: { name: String(e && e.name || ""), message: String(e && e.message || String(e)), stack: String(e && e.stack || "") } }; } })()`;
+    // 参数传递:小参数(<1KB)沿用「字面量拼进源码」快路径(编译成本低);大参数走
+    // VM 全局字符串槽(guest 侧 JSON.parse),避免把整个大 JSON 拼进源码再编译
+    // ——20KB 参数实测 ~1.37ms → ~0.99ms。槽设置在同步段内完成(guest 在首个
+    // await 前已读完 __mfCallArgs),并发安全。
+    let argsHandle: QuickJSHandle | undefined;
     try {
+      const list = (args || []).map((a) => {
+        const s = JSON.stringify(a === undefined ? null : a);
+        return s === undefined ? "null" : s;
+      });
+      const size = list.reduce((n, s) => n + s.length, 0);
+      let body: string;
+      if (size <= 1024) {
+        body = `globalThis.__mfImpl[${JSON.stringify(method)}](${list.join(",")})`;
+      } else {
+        argsHandle = this.ctx.newString("[" + list.join(",") + "]");
+        this.ctx.setProp(this.ctx.global, "__mfCallArgs", argsHandle);
+        body = `(() => { const __a = JSON.parse(globalThis.__mfCallArgs || "[]"); return globalThis.__mfImpl[${JSON.stringify(method)}](...__a); })()`;
+      }
+      const code = `(async () => { try { const v = await (${body}); return { ok: true, value: v }; } catch (e) { return { ok: false, error: { name: String(e && e.name || ""), message: String(e && e.message || String(e)), stack: String(e && e.stack || "") } }; } })()`;
       return await this.evalAsync(code, method, tmo, callId);
     } finally {
+      if (argsHandle) { try { argsHandle.dispose(); } catch { /* ignore */ } }
       this.activeCalls.delete(callId);
     }
   }
@@ -1332,8 +1382,21 @@ export class SandboxedPlugin {
     // 归不进任何在途条目,且旧实现会覆盖共享 deadline(已废除)。
     const callId = ++this.callSeq;
     this.activeCalls.set(callId, { isLong: false, deadline: Date.now() + INVOKE_TIMEOUT_MS, lastProgressAt: Date.now(), killed: false });
+    let argsHandle: QuickJSHandle | undefined;
     try {
-      const body = `globalThis.__mfImpl[${JSON.stringify(method)}](${(args || []).map((a) => JSON.stringify(a === undefined ? null : a)).join(",")})`;
+      const list = (args || []).map((a) => {
+        const s = JSON.stringify(a === undefined ? null : a);
+        return s === undefined ? "null" : s;
+      });
+      const size = list.reduce((n, s) => n + s.length, 0);
+      let body: string;
+      if (size <= 1024) {
+        body = `globalThis.__mfImpl[${JSON.stringify(method)}](${list.join(",")})`;
+      } else {
+        argsHandle = this.ctx.newString("[" + list.join(",") + "]");
+        this.ctx.setProp(this.ctx.global, "__mfCallArgs", argsHandle);
+        body = `(() => { const __a = JSON.parse(globalThis.__mfCallArgs || "[]"); return globalThis.__mfImpl[${JSON.stringify(method)}](...__a); })()`;
+      }
       const code = `(() => { try { const v = (${body}); return { ok: true, value: v }; } catch (e) { return { ok: false, error: { name: String(e && e.name || ""), message: String(e && e.message || String(e)) } }; } })()`;
       const result = this.ctx.evalCode(code);
       if (result.error !== undefined) {
@@ -1351,6 +1414,7 @@ export class SandboxedPlugin {
       sandboxLog(this.id)("ERROR",`${method}() 同步调用失败`, { err: syncErrMsg });
       throw new Error(`插件 ${this.id} ${method}(): ${syncErrMsg}`);
     } finally {
+      if (argsHandle) { try { argsHandle.dispose(); } catch { /* ignore */ } }
       this.activeCalls.delete(callId);
     }
   }

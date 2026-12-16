@@ -12,68 +12,110 @@
 import type { PluginHost } from "./host.js";
 import type { ProtocolPlayer, RendererHealth } from "../services/player/types.js";
 
-export type PluginType =
-  | "source"      // online music source (search/stream/...)
-  | "importer"    // playlist import (URL or file)
-  | "recommender" // builds/refreshes recommendation playlists
-  | "sync"        // re-syncs imported playlists
-  | "lyrics"      // supplies lyrics (lyricProvider)
-  | "cover"       // supplies cover art (coverProvider)
-  | "metadata"    // supplies full tag metadata (metadataProvider)
-  | "renderer"    // casts audio to a device (DLNA / Chromecast / ...)
-  | "scrobbler"   // reports plays to an external service (Last.fm / ListenBrainz)
-  | "artist"      // fetches artist info (bio / avatar) from a data source
-  | "core"        // 服务端内置行为插件(多源组 / 播放优选等,端侧零改动,可开关)
-  | "playerPage"; // 播放器页模块提供者(客户端 / 群组;不参与播放解析,见 §20.6.2)
+/** 全部插件类型(单一清单:类型与运行时校验都由本数组派生,禁止另写一份)。 */
+export const PLUGIN_TYPES = [
+  "source",      // online music source (search/stream/...)
+  "importer",    // playlist import (URL or file)
+  "recommender", // builds/refreshes recommendation playlists
+  "sync",        // re-syncs imported playlists
+  "lyrics",      // supplies lyrics (lyricProvider)
+  "cover",       // supplies cover art (coverProvider)
+  "metadata",    // supplies full tag metadata (metadataProvider)
+  "renderer",    // casts audio to a device (DLNA / Chromecast / ...)
+  "scrobbler",   // reports plays to an external service (Last.fm / ListenBrainz)
+  "artist",      // fetches artist info (bio / avatar) from a data source
+  "core",        // 服务端内置行为插件(多源组 / 播放优选等,端侧零改动,可开关)
+  "playerPage",  // 播放器页模块提供者(客户端 / 群组;不参与播放解析,见 §20.6.2)
+] as const;
+export type PluginType = (typeof PLUGIN_TYPES)[number];
+
+/** 仅内置插件可用的类型(外置插件 manifest 校验明确拒绝,不给含糊的「非法」)。 */
+export const BUILTIN_ONLY_TYPES: readonly PluginType[] = ["core", "playerPage"];
 
 /** Optional abilities a plugin may declare. The core only calls the matching
- *  method when the capability is present. */
-export type PluginCapability =
+ *  method when the capability is present. 单一清单:类型与校验都由本数组派生。 */
+export const PLUGIN_CAPABILITIES = [
   // ---- source plugins ----
-  | "search" // online search
-  | "playlistSearch" // search remote playlists (aggregated across the plugin's platforms)
-  | "songSearch" // search remote songs (aggregated across the plugin's platforms)
-  | "artistSearch" // search remote artists
-  | "albumSearch" // search remote albums
-  | "recommend" // daily-recommend playlists
-  | "playlistSongs" // fetch songs of a single remote playlist
-  | "stream" // build an audio stream URL
-  | "lyrics" // online lyrics (legacy: a source plugin that also serves lyrics)
-  | "webRotation" // expire unreferenced web songs (daily-recommend rotation)
+  "search", // online search
+  "playlistSearch", // search remote playlists (aggregated across the plugin's platforms)
+  "songSearch", // search remote songs (aggregated across the plugin's platforms)
+  "artistSearch", // search remote artists
+  "albumSearch", // search remote albums
+  "recommend", // daily-recommend playlists
+  "playlistSongs", // fetch songs of a single remote playlist
+  "stream", // build an audio stream URL
+  "lyrics", // online lyrics (legacy: a source plugin that also serves lyrics)
+  "webRotation", // expire unreferenced web songs (daily-recommend rotation)
   // ---- importer plugins ----
-  | "playlistImport" // parse a share URL -> remote playlist track list
-  | "playlistFile" // parse an uploaded playlist file (native export, m3u, ...)
+  "playlistImport", // parse a share URL -> remote playlist track list
+  "playlistFile", // parse an uploaded playlist file (native export, m3u, ...)
   // ---- recommender plugins ----
-  | "dailyPlaylist" // build/refresh a scheduled recommendation playlist
-  | "localPlaylist" // contribute local-library recommendations
+  "dailyPlaylist", // build/refresh a scheduled recommendation playlist
+  "localPlaylist", // contribute local-library recommendations
   // 本地随机歌单(按平台分组):供首页「本地随机(按平台)」区块调 /v1/local-recommend
   // 动态展示本地库里各平台已入库歌单的随机刷新结果。独立于此前的 recommend(上游)。
-  | "localPlatformRecommend"
-  | "comboPlaylist" // merge other recommenders' playlists into a combined one
-  | "recommendPlaylist" // 通用推荐歌单插件:生成/刷新自身歌单(第三方,如 ListenBrainz)
+  "localPlatformRecommend",
+  "comboPlaylist", // merge other recommenders' playlists into a combined one
+  "recommendPlaylist", // 通用推荐歌单插件:生成/刷新自身歌单(第三方,如 ListenBrainz)
   // ---- sync plugins ----
-  | "playlistSync" // re-fetch an imported playlist and rebuild its entries
-  | "autoMatch" // match unmatched playlist entries against an online source
+  "playlistSync", // re-fetch an imported playlist and rebuild its entries
+  "autoMatch", // match unmatched playlist entries against an online source
   // ---- cleanup plugins ----
-  | "playlistCleanup" // 歌单清理:删除低歌曲数的歌单
+  "playlistCleanup", // 歌单清理:删除低歌曲数的歌单
   // ---- provider plugins ----
-  | "lyricProvider" // supplies lyrics via searchLyrics()
-  | "coverProvider" // supplies cover art via searchCover()
-  | "metadataProvider" // supplies full tag metadata via searchMetadata()
-  | "renderer" // casts audio to a device via discover/cast/control
-  | "scrobbler" // reports playback events via onPlay/onScrobble
+  "lyricProvider", // supplies lyrics via searchLyrics()
+  "coverProvider", // supplies cover art via searchCover()
+  "metadataProvider", // supplies full tag metadata via searchMetadata()
+  "renderer", // casts audio to a device via discover/cast/control
+  "scrobbler", // reports playback events via onPlay/onScrobble
   // ---- artist plugins ----
-  | "artistInfo" // fetches artist bio/avatar via fetchArtistInfo()
+  "artistInfo", // fetches artist bio/avatar via fetchArtistInfo()
   // ---- 交互插件(扫码登录等) ----
-  | "qrLogin" // 扫码登录:startBind/pollBind/cancelBind 经 POST /v1/plugins/:id/action 门面调用
+  "qrLogin", // 扫码登录:startBind/pollBind/cancelBind 经 POST /v1/plugins/:id/action 门面调用
   // ---- core plugins(服务端内置行为开关,端侧零改动) ----
-  | "songGroup" // 同曲多源组:匹配/写入 group_id + 序列化输出 groupId/sources
-  | "importGate" // 导入命中门禁:在线导入/匹配须同时命中标题+歌手+专辑+时长才落库
-  | "streamFallback" // 换源兜底:播放原链失效时搜索替代源换链(config-only 插件,逻辑在核心)
-  | "searchFallback" // 搜索兜底:插件搜索空/报错时核心改用其它已启用源插件再试(config-only,逻辑在核心)
-  | "preProbe"       // 预探测:提前扫出"接下来 N 首已确认可播"的歌(config-only 插件,逻辑在核心)
-  | "playPreference" // 播放优选:首选 Local + local 失败回退平台
-  | "playerPage";     // 播放器页模块声明(模块 schema + 归一化行;不参与播放解析)
+  "songGroup", // 同曲多源组:匹配/写入 group_id + 序列化输出 groupId/sources
+  "importGate", // 导入命中门禁:在线导入/匹配须同时命中标题+歌手+专辑+时长才落库
+  "streamFallback", // 换源兜底:播放原链失效时搜索替代源换链(config-only 插件,逻辑在核心)
+  "searchFallback", // 搜索兜底:插件搜索空/报错时核心改用其它已启用源插件再试(config-only,逻辑在核心)
+  "preProbe",       // 预探测:提前扫出"接下来 N 首已确认可播"的歌(config-only 插件,逻辑在核心)
+  "playPreference", // 播放优选:首选 Local + local 失败回退平台
+  "playerPage",     // 播放器页模块声明(模块 schema + 归一化行;不参与播放解析)
+] as const;
+export type PluginCapability = (typeof PLUGIN_CAPABILITIES)[number];
+
+/** 仅内置使用、外置沙箱无 impl 映射的能力(config-only 核心开关或纯进程内 provider):
+ *  外置插件声明它们无法暴露任何方法,校验期直接给出明确拒绝原因。 */
+export const BUILTIN_ONLY_CAPABILITIES: readonly PluginCapability[] = [
+  "comboPlaylist",
+  "metadataProvider",
+  "renderer",
+  "songGroup",
+  "importGate",
+  "streamFallback",
+  "searchFallback",
+  "preProbe",
+  "playPreference",
+  "playerPage",
+];
+
+/** 允许外置插件声明但沙箱不暴露方法的标记/遗留能力(核心据此做轮换/兼容;
+ *  例如 go-music-dl 声明 webRotation 由核心 purge 定时器处理)。 */
+export const LEGACY_MARKER_CAPABILITIES: readonly PluginCapability[] = ["lyrics", "webRotation"];
+
+/** `configSchema` 字段 type 的合法取值(与 ConfigField["type"] 一致)。 */
+export const CONFIG_FIELD_TYPES = [
+  "text",
+  "url",
+  "number",
+  "select",
+  "multiselect",
+  "radio",
+  "switch",
+  "playlist-multi",
+  "candidate-list",
+  "text-list",
+  "action",
+] as const;
 
 export interface ConfigField {
   key: string;

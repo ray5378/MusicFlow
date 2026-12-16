@@ -5,9 +5,9 @@
 >
 > **⏳ 本文性质（2026-09-19 标注）**：这是**插件化改造的设计记录 + 分阶段进度台账**，起点为 v1.1.29 复制基线。**第 4 节的类型/能力清单与第 7 节的完成度数字都是起草时的快照**，此后已随迭代扩充：
 >
-> - `PluginType` 由 4 种扩到 **10 种**：新增 `lyrics` / `cover` / `renderer` / `scrobbler` / `artist` / `core`；
-> - `PluginCapability` 由 6 项扩到 **约 25 项**：新增 `playlistSearch` / `songSearch` / `artistSearch` / `albumSearch` / `localPlatformRecommend` / `comboPlaylist` / `playlistCleanup` / `lyricProvider` / `coverProvider` / `renderer` / `scrobbler` / `artistInfo` + 5 项 core 能力；
-> - 内置插件由 8 个长到 **18 个**；内置 source 插件已清零（`go-music-dl` 改回**外置**分发，走官方注册表 / 市场安装）；
+> - `PluginType` 由 4 种扩到 **12 种**：新增 `lyrics` / `cover` / `metadata` / `renderer` / `scrobbler` / `artist` / `core` / `playerPage`；
+> - `PluginCapability` 由 6 项扩到 **34 项**：新增 `playlistSearch` / `songSearch` / `artistSearch` / `albumSearch` / `localPlatformRecommend` / `comboPlaylist` / `playlistCleanup` / `lyricProvider` / `coverProvider` / `metadataProvider` / `renderer` / `scrobbler` / `artistInfo` / `qrLogin` + core 能力（`songGroup` / `importGate` / `streamFallback` / `searchFallback` / `preProbe` / `playPreference` / `playerPage` 等）；
+> - 内置插件由 8 个长到 **23 个**；内置 source 插件已清零（`go-music-dl` 改回**外置**分发，走官方注册表 / 市场安装）；
 > - OpenSubsonic `/rest` 端点为 **51 个**；插件运行时已由「in-process 契约」升级为 **QuickJS/WASM 真沙箱**（见 §9.4）。
 >
 > **现行契约的唯一真相源是代码**：`backend/src/plugins/types.ts`（类型 / 能力）、`backend/src/plugins/sandbox.ts` 的 `CAP_METHODS`（能力 → impl 方法）、`backend/src/plugins/host.ts` 的 `KNOWN_PERMISSIONS`（权限白名单）；面向插件作者的手册见 `docs/PLUGIN_DEV.md`。**本文与代码冲突时一律以代码为准。**

@@ -15,6 +15,25 @@ import { createLogger } from "../utils/logger.js";
 const APP_VERSION = process.env.APP_VERSION || "dev";
 let timer: NodeJS.Timeout | null = null;
 let watcher: fs.FSWatcher | null = null;
+/** 本轮 debounce 窗口内发生变更的插件 id(首段目录名);只增量重载这些插件。 */
+const pendingIds = new Set<string>();
+
+/** 从 fs.watch 事件路径解析插件 id(首段目录名):
+ *  - 隐藏/暂存路径(任一段以 `.` 开头,如安装暂存 `.install-*`、`.DS_Store`)→ null(忽略);
+ *  - 监听根之外的绝对路径或空路径 → null。 */
+export function pluginIdFromWatchEvent(root: string, filename: string): string | null {
+  const raw = String(filename || "");
+  if (!raw) return null;
+  let rel = raw;
+  if (path.isAbsolute(raw)) {
+    rel = path.relative(root, raw);
+    if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) return null;
+  }
+  const segs = rel.split(/[\\/]/).filter(Boolean);
+  if (!segs.length) return null;
+  if (segs.some((s) => s.startsWith("."))) return null;
+  return segs[0];
+}
 
 /**
  * 某个 fs.watch 事件是否落在**插件私有数据目录** `<插件目录>/files/` 内。
@@ -61,9 +80,16 @@ function scheduleReload(): void {
   if (timer) clearTimeout(timer);
   timer = setTimeout(async () => {
     timer = null;
+    const only = [...pendingIds];
+    pendingIds.clear();
     try {
       // reload 模式:同 id 外置插件先 dispose 旧 QuickJS VM 再覆盖注册,文件改动即时生效。
-      const loaded = await discoverExternalPlugins(APP_VERSION, undefined, { reload: true, lazy: true });
+      // only:只处理本次变更的插件目录;其它已加载插件保持不动(不 dispose、不重启沙箱)。
+      const loaded = await discoverExternalPlugins(APP_VERSION, undefined, {
+        reload: true,
+        lazy: true,
+        ...(only.length ? { only } : {}),
+      });
       if (loaded > 0) log.info(`[PLUGIN-HOTRELOAD] 重新发现 ${loaded} 个外置插件`);
     } catch (e: any) {
       log.error("重载失败", { err: e?.message || e });
@@ -89,6 +115,13 @@ export function startPluginHotReload(rootOverride?: string): void {
         log.debug(`[PLUGIN-HOTRELOAD] 忽略插件运行期写入(非代码变更): ${String(filename)}`);
         return;
       }
+      // 忽略隐藏/暂存路径(.install-* 安装暂存目录等),收集变更的插件目录 id 做增量重载。
+      const id = pluginIdFromWatchEvent(root, String(filename));
+      if (!id) {
+        log.debug(`[PLUGIN-HOTRELOAD] 忽略隐藏/暂存路径事件: ${String(filename)}`);
+        return;
+      }
+      pendingIds.add(id);
       scheduleReload();
     });
     watcher.on("error", (e: any) => log.warn("监听插件目录失败", { err: e?.message || e }));
@@ -101,5 +134,6 @@ export function startPluginHotReload(rootOverride?: string): void {
 /** Stop watching (used on shutdown / tests). */
 export function stopPluginHotReload(): void {
   if (timer) { clearTimeout(timer); timer = null; }
+  pendingIds.clear();
   if (watcher) { watcher.close(); watcher = null; }
 }

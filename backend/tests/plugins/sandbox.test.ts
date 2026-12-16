@@ -120,6 +120,21 @@ globalThis.__mfPlugin = {
 };
 `;
 
+const ARGS_PLUGIN_CODE = `
+globalThis.__mfPlugin = {
+  manifest: { id: "demo-args", name: "args", version: "1.0.0", type: "source", capabilities: ["search"], configSchema: [] },
+  create(host) {
+    globalThis.__cfgSeen = null;
+    return {
+      async echo(a, b, c) { return { n: arguments.length, a, b, c }; },
+      echoSync(a, b, c) { return { n: arguments.length, a, b, c }; },
+      async configEcho() { const same = globalThis.__cfgSeen === host.config; globalThis.__cfgSeen = host.config; return { same, cfg: host.config }; },
+      configEchoSync() { const same = globalThis.__cfgSeen === host.config; globalThis.__cfgSeen = host.config; return { same, cfg: host.config }; }
+    };
+  }
+};
+`;
+
 let sandboxRef: SandboxedPlugin | null = null;
 
 afterAll(() => {
@@ -153,6 +168,55 @@ describe("QuickJS 插件沙箱", () => {
     const { impl } = await loadSandboxedPlugin("demo-sandbox", PLUGIN_CODE, makeEnv());
     const url = impl.streamUrl({ apiKey: "abc" }, { id: "s9" });
     expect(url).toBe("http://demo/stream?id=s9&apiKey=abc");
+  });
+
+  it("参数经全局 JSON 槽透传:多参数/嵌套对象/20KB 大参数/undefined→null(异步与同步一致)", async () => {
+    const { sandbox } = await loadSandboxedPlugin("demo-args", ARGS_PLUGIN_CODE, makeEnv());
+    sandboxRef = sandbox;
+    const big = "x".repeat(20 * 1024);
+    const nested = { a: 1, s: "中文\u2028换行\n\"quote\"", arr: [1, null, true, { deep: ["y"] }] };
+    const r = await sandbox.invoke("echo", ["文本", nested, big]);
+    expect(r.n).toBe(3);
+    expect(r.a).toBe("文本");
+    expect(r.b).toEqual({ ...nested, s: "中文\u2028换行\n\"quote\"" });
+    expect(r.c.length).toBe(20 * 1024);
+    expect(r.c).toBe(big);
+
+    const und = await sandbox.invoke("echo", [undefined, 2]);
+    expect(und.n).toBe(2);
+    expect(und.a).toBeNull();
+    expect(und.b).toBe(2);
+
+    const s = sandbox.invokeSync("echoSync", ["同步", { k: [1, 2, 3] }, big]);
+    expect(s.n).toBe(3);
+    expect(s.a).toBe("同步");
+    expect(s.b).toEqual({ k: [1, 2, 3] });
+    expect(s.c).toBe(big);
+    expect(s.c.length).toBe(20 * 1024);
+  });
+
+  it("refreshConfig:配置原始串未变时跳过重建 host.config,变化后立即刷新(异步与同步)", async () => {
+    let raw = JSON.stringify({ baseUrl: "http://one" });
+    let getCfgCalls = 0;
+    const env = makeEnv({
+      getConfigRaw: () => raw,
+      getConfig: () => { getCfgCalls++; return JSON.parse(raw); },
+    });
+    const { sandbox } = await loadSandboxedPlugin("demo-args", ARGS_PLUGIN_CODE, env);
+    const a = await sandbox.invoke("configEcho", []);
+    expect(a.cfg.baseUrl).toBe("http://one");
+    expect(a.same).toBe(false); // 首次注入
+    const b = await sandbox.invoke("configEcho", []);
+    expect(b.same).toBe(true); // raw 未变 → 跳过重建,复用同一 host.config 对象
+    const c = sandbox.invokeSync("configEchoSync", []);
+    expect(c.same).toBe(true);
+    raw = JSON.stringify({ baseUrl: "http://two", extra: [1, 2] });
+    const d = await sandbox.invoke("configEcho", []);
+    expect(d.same).toBe(false); // raw 变化 → 重建
+    expect(d.cfg.baseUrl).toBe("http://two");
+    expect(d.cfg.extra).toEqual([1, 2]);
+    expect(getCfgCalls).toBe(0); // 原始串合法时不回退 getConfig()
+    sandbox.dispose();
   });
 
   it("host.storage 跨调用持久(插件内 KV)", async () => {

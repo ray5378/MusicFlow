@@ -303,3 +303,46 @@ describe("discoverExternalPlugins", () => {
     expect(await discoverExternalPlugins("1.0.0", path.join(os.tmpdir(), "does-not-exist-xyz"))).toBe(0);
   });
 });
+
+describe("discoverExternalPlugins only 增量过滤", () => {
+  it("only 只处理指定 id;其它已加载插件与沙箱保持原样", async () => {
+    const root = path.join(os.tmpdir(), `mf-only-${Date.now()}-${Math.floor(Math.random() * 1e6)}`);
+    const mk = (id: string) => {
+      const dir = path.join(root, id);
+      fs.mkdirSync(dir, { recursive: true });
+      const manifest = {
+        id, name: id, version: "1.0.0", type: "source",
+        capabilities: ["search"], configSchema: [], permissions: ["net"],
+      };
+      fs.writeFileSync(path.join(dir, "plugin.json"), JSON.stringify(manifest), "utf8");
+      fs.writeFileSync(
+        path.join(dir, "index.js"),
+        `globalThis.__mfPlugin = { manifest: ${JSON.stringify(manifest)}, create() { return { async search() { return { songs: [] }; } }; } };`,
+        "utf8",
+      );
+    };
+    try {
+      mk("rg-only-a");
+      mk("rg-only-b");
+      expect(await discoverExternalPlugins("1.0.0", root)).toBe(2);
+      const sbB = pluginSandboxes.get("rg-only-b");
+      expect(sbB).toBeDefined();
+
+      // reload + only: 只重新处理 a;b 不 dispose、不重建
+      expect(await discoverExternalPlugins("1.0.0", root, { reload: true, lazy: true, only: ["rg-only-a"] })).toBe(1);
+      expect(getPlugin("rg-only-a")).toBeDefined();
+      expect(getPlugin("rg-only-b")).toBeDefined();
+      expect(pluginSandboxes.get("rg-only-b")).toBe(sbB);
+
+      // only 未命中任何目录 → 0 且不碰其它
+      expect(await discoverExternalPlugins("1.0.0", root, { reload: true, lazy: true, only: ["rg-only-zzz"] })).toBe(0);
+      expect(pluginSandboxes.get("rg-only-b")).toBe(sbB);
+    } finally {
+      try { fs.rmSync(root, { recursive: true, force: true }); } catch { /* ignore */ }
+      for (const id of ["rg-only-a", "rg-only-b"]) {
+        try { pluginSandboxes.get(id)?.dispose(); } catch { /* ignore */ }
+        pluginSandboxes.delete(id);
+      }
+    }
+  });
+});

@@ -39,6 +39,7 @@ const { createPluginCrypto } = await import(pathToFileURL(cryptoEntry).href) as 
 const port = parentPort!;
 let sandbox: InstanceType<typeof SandboxedPlugin> | null = null;
 let cachedConfig: Record<string, any> = {};
+let cachedConfigRaw = "{}";
 const pendingHost = new Map<number, { resolve: (v: any) => void; reject: (e: any) => void }>();
 let callSeq = 0;
 
@@ -59,6 +60,7 @@ function makeWorkerEnv(permissions: string[]): SandboxHostEnv {
   const env: SandboxHostEnv = {
     version: process.env.APP_VERSION || "dev",
     getConfig: () => cachedConfig,
+    getConfigRaw: () => cachedConfigRaw,
     permissions,
     http: (input, init) => hostCall("http", [input, init]),
     // host.crypto:纯同步密码学原语(唯一实现源 = pluginCrypto.ts)。纯计算,
@@ -166,6 +168,7 @@ port.on("message", async (msg: any) => {
         }
         // config 随消息携带,invoke 内部 refreshConfig() 会读 workerEnv.getConfig()。
         cachedConfig = msg.config || {};
+        cachedConfigRaw = JSON.stringify(cachedConfig);
         try {
           const value = await sandbox.invoke(msg.method, msg.args);
           port.postMessage({ type: "invoke-result", invokeId: msg.invokeId, ok: true, value });

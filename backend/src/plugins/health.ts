@@ -49,6 +49,23 @@ const cache = new Map<string, HealthRecord>();
 // 读路径(getHealth/isCircuitOpen/allHealth)全部以内存为准,不受落库延迟影响。
 const dirty = new Set<string>();
 let flushTimer: ReturnType<typeof setTimeout> | null = null;
+/** 落库失败后的重试退避(指数封顶)。此前 catch 只把 id 放回 dirty 而未重新定时,
+ *  数据库短暂故障后记录可能一直留在内存直到下一次 markDirty / 进程退出。 */
+const FLUSH_DEBOUNCE_MS = 800;
+const FLUSH_RETRY_MIN_MS = 2_000;
+const FLUSH_RETRY_MAX_MS = 60_000;
+let flushRetryMs = FLUSH_RETRY_MIN_MS;
+
+function scheduleFlush(delayMs: number): void {
+  if (flushTimer) return;
+  const t = setTimeout(() => {
+    flushTimer = null;
+    flushDirty();
+  }, delayMs);
+  // 不让去抖定时器阻止进程退出
+  (t as { unref?: () => void }).unref?.();
+  flushTimer = t;
+}
 
 function flushDirty(): void {
   if (flushTimer) {
@@ -64,9 +81,13 @@ function flushDirty(): void {
       const rec = cache.get(id);
       if (rec) persist(id, rec);
     }
+    flushRetryMs = FLUSH_RETRY_MIN_MS;
   } catch {
-    // 落库失败时把脏标记放回去,等下次调度重试(内存视图仍然正确)
+    // 落库失败时把脏标记放回去并重新调度重试(内存视图仍然正确)。
     for (const id of ids) dirty.add(id);
+    const delay = Math.max(10, Number(process.env.MF_PLUGIN_HEALTH_RETRY_MS) || flushRetryMs);
+    flushRetryMs = Math.min(FLUSH_RETRY_MAX_MS, flushRetryMs * 2);
+    if (dirty.size > 0) scheduleFlush(delay);
   }
 }
 
@@ -81,11 +102,7 @@ function markDirty(id: string, flushNow = false): void {
     flushDirty();
     return;
   }
-  if (!flushTimer) {
-    flushTimer = setTimeout(flushDirty, 800);
-    // 不让去抖定时器阻止进程退出
-    (flushTimer as { unref?: () => void }).unref?.();
-  }
+  scheduleFlush(FLUSH_DEBOUNCE_MS);
 }
 
 process.once("exit", () => {

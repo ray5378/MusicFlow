@@ -246,7 +246,7 @@ describe("validateManifest 必填字段与格式红线", () => {
   it("configSchema 非数组时拒", () => {
     expect(validateManifest({ ...MANIFEST, configSchema: {} })).toMatch(/configSchema 必须是数组/);
     expect(validateManifest({ ...MANIFEST, configSchema: undefined })).toMatch(/configSchema/);
-    expect(validateManifest({ ...MANIFEST, configSchema: [{ key: "a" }] })).toBeNull();
+    expect(validateManifest({ ...MANIFEST, configSchema: [{ key: "a", type: "text" }] })).toBeNull();
   });
 
   it("permissions 非法时拒,并把内层原因拼进错误串", () => {

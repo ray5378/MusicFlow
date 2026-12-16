@@ -56,6 +56,21 @@ describe("host.fs(宿主实现)", () => {
     expect(fs.existsSync(path.join(TMP, "evil.txt"))).toBe(false);
   });
 
+  it("files/ 内的符号链接不能用作逃逸通道", async () => {
+    const outside = path.join(TMP, "outside-secret.txt");
+    fs.writeFileSync(outside, "secret");
+    const link = path.join(pluginDir, "files", "escape-link.txt");
+    try {
+      fs.symlinkSync(outside, link);
+    } catch (e: any) {
+      if (["EPERM", "EACCES", "ENOSYS"].includes(e?.code)) return;
+      throw e;
+    }
+    await expect(api.readFile("escape-link.txt")).rejects.toThrow(/路径越界|符号链接/);
+    await expect(api.writeFile("escape-link.txt", "pwn")).rejects.toThrow(/路径越界|符号链接/);
+    expect(fs.readFileSync(outside, "utf8")).toBe("secret");
+  });
+
   it("不存在的文件返回 null / 空列表", async () => {
     expect(await api.stat("nope.txt")).toBeNull();
     expect(await api.readdir("nope")).toEqual([]);

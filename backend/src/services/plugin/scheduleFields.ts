@@ -67,6 +67,16 @@ function resolveDesiredFields(manifest: PluginManifest): ConfigField[] {
   return fields;
 }
 
+/** 克隆配置字段(浅拷贝字段对象 + 深一层 options/args):注入时不让多个 manifest
+ *  共享 SCHEDULE_FIELDS / BATCH_PARALLEL_FIELD 的同一对象引用,避免插件/前端改写
+ *  某一字段影响其他插件。 */
+export function cloneConfigField(f: ConfigField): ConfigField {
+  const copy: ConfigField = { ...f };
+  if (Array.isArray(f.options)) copy.options = f.options.map((o) => ({ ...o }));
+  if (f.args && typeof f.args === "object") copy.args = { ...f.args };
+  return copy;
+}
+
 /** 幂等地把 schedule 字段注入到 manifest.configSchema(仅注入缺失的键)。
  *  由 registerPlugin 统一调用,内置与外置插件都经过它,返回同一 manifest 引用。 */
 export function withScheduleFields(manifest: PluginManifest): PluginManifest {
@@ -77,7 +87,7 @@ export function withScheduleFields(manifest: PluginManifest): PluginManifest {
   if (desired.length === 0) return manifest;
   const keys = new Set(manifest.configSchema.map((f) => f.key));
   for (const f of desired) {
-    if (!keys.has(f.key)) manifest.configSchema.push(f);
+    if (!keys.has(f.key)) manifest.configSchema.push(cloneConfigField(f));
   }
   return manifest;
 }
@@ -142,6 +152,6 @@ export function withBatchParallelField(manifest: PluginManifest): PluginManifest
   if (!manifest || !Array.isArray(manifest.configSchema)) return manifest;
   if (!isBatchCapable(manifest)) return manifest;
   const has = manifest.configSchema.some((f) => f.key === BATCH_PARALLEL_FIELD.key);
-  if (!has) manifest.configSchema.push(BATCH_PARALLEL_FIELD);
+  if (!has) manifest.configSchema.push(cloneConfigField(BATCH_PARALLEL_FIELD));
   return manifest;
 }

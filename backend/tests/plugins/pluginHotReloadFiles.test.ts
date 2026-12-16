@@ -27,7 +27,7 @@ vi.mock("../../src/plugins/discovery.js", () => ({
   discoverExternalPlugins: reloadMock,
 }));
 
-const { startPluginHotReload, stopPluginHotReload, isPluginPrivateWrite } =
+const { startPluginHotReload, stopPluginHotReload, isPluginPrivateWrite, pluginIdFromWatchEvent } =
   await import("../../src/plugins/hotReload.js");
 
 /** 重载 debounce 800ms + 文件系统事件投递抖动 —— 每个阶段都留够余量再看结果。 */
@@ -80,6 +80,20 @@ describe("插件运行期写入(files/)不触发热重载", () => {
     expect(isPluginPrivateWrite(root, path.join(path.sep, "other", "files", "a.js"))).toBe(false);
   });
 
+  it("A2 pluginIdFromWatchEvent 解析首段插件 id,忽略隐藏/暂存/越界路径", () => {
+    const root = path.join(path.sep, "data", "plugins");
+    expect(pluginIdFromWatchEvent(root, "demo-plugin/index.js")).toBe("demo-plugin");
+    expect(pluginIdFromWatchEvent(root, "demo-plugin")).toBe("demo-plugin");
+    expect(pluginIdFromWatchEvent(root, "demo-plugin\\files\\a.js")).toBe("demo-plugin");
+    expect(pluginIdFromWatchEvent(root, path.join(root, "demo-plugin", "index.js"))).toBe("demo-plugin");
+    // 隐藏/暂存路径(.install-* 安装暂存目录、.DS_Store 等)一律忽略
+    expect(pluginIdFromWatchEvent(root, ".install-123/index.js")).toBeNull();
+    expect(pluginIdFromWatchEvent(root, "demo-plugin/.DS_Store")).toBeNull();
+    expect(pluginIdFromWatchEvent(root, ".DS_Store")).toBeNull();
+    expect(pluginIdFromWatchEvent(root, "")).toBeNull();
+    expect(pluginIdFromWatchEvent(root, path.join(path.sep, "other", "demo-plugin", "index.js"))).toBeNull();
+  });
+
   // ---------- B. 真实 watch:写 files/ 不重载,改 index.js 照常重载 ----------
   it(
     "B1 写 <id>/files/ 下文件不触发重载;随后改插件根 index.js 仍触发重载",
@@ -125,6 +139,42 @@ describe("插件运行期写入(files/)不触发热重载", () => {
 
       // 这条若变绿(写 files/ 也不再触发),说明 B1 的第一段断言已经失去判别力。
       expect(reloadMock).toHaveBeenCalled();
+    },
+    30000,
+  );
+
+  // ---------- D. 增量重载:隐藏/暂存路径忽略,只重载本次变更的插件 id ----------
+  it(
+    "D1 隐藏/暂存路径不触发重载;变化时按 only=[变更 id] 增量重载且不跨轮累积",
+    async () => {
+      const { root, cleanup } = makeRoot();
+      roots.push(cleanup);
+      for (const id of ["rg-hot-a", "rg-hot-b"]) {
+        fs.mkdirSync(path.join(root, id), { recursive: true });
+        fs.writeFileSync(path.join(root, id, "index.js"), "// v0\n");
+      }
+      startPluginHotReload(root);
+      await sleep(150);
+
+      // 阶段 1:安装暂存目录与隐藏文件 → 零次重载
+      fs.mkdirSync(path.join(root, ".install-tmp"), { recursive: true });
+      fs.writeFileSync(path.join(root, ".install-tmp", "index.js"), "// staging\n");
+      fs.writeFileSync(path.join(root, "rg-hot-a", ".DS_Store"), "x");
+      await sleep(PHASE_WAIT_MS);
+      expect(reloadMock).not.toHaveBeenCalled();
+
+      // 阶段 2:只改 rg-hot-a → only 恰为 ["rg-hot-a"]
+      fs.writeFileSync(path.join(root, "rg-hot-a", "index.js"), "// v1\n");
+      await sleep(PHASE_WAIT_MS);
+      expect(reloadMock).toHaveBeenCalledTimes(1);
+      expect(reloadMock.mock.calls[0][2]).toMatchObject({ reload: true, lazy: true, only: ["rg-hot-a"] });
+
+      // 阶段 3:改 rg-hot-b → only 只含本轮 id,不累积上一轮
+      reloadMock.mockClear();
+      fs.writeFileSync(path.join(root, "rg-hot-b", "plugin.json"), '{"v":1}');
+      await sleep(PHASE_WAIT_MS);
+      expect(reloadMock).toHaveBeenCalledTimes(1);
+      expect(reloadMock.mock.calls[0][2]).toMatchObject({ reload: true, lazy: true, only: ["rg-hot-b"] });
     },
     30000,
   );

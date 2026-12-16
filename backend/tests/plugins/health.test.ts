@@ -1,7 +1,7 @@
 // Unit tests for plugin health tracking: consecutive-failure → status mapping,
 // success reset, the optional self-check ping hook, and the active ping aggregate.
-import { describe, it, expect, beforeAll } from "vitest";
-import { initDatabase } from "../../src/db/index.js";
+import { describe, it, expect, beforeAll, vi } from "vitest";
+import { initDatabase, sqlite } from "../../src/db/index.js";
 import {
   recordSuccess,
   recordFailure,
@@ -61,6 +61,33 @@ describe("health transitions", () => {
     recordSuccess(id("listed"));
     const rows = allHealth();
     expect(rows.find((r) => r.pluginId === id("listed"))?.status).toBe("green");
+  });
+
+  it("落库失败后会自动重试并最终落盘(不丢脏记录)", async () => {
+    const pid = id("retry");
+    const origRetry = process.env.MF_PLUGIN_HEALTH_RETRY_MS;
+    process.env.MF_PLUGIN_HEALTH_RETRY_MS = "15";
+    const origPrepare = sqlite.prepare.bind(sqlite);
+    let failedOnce = false;
+    const spy = vi.spyOn(sqlite, "prepare").mockImplementation(((sql: any) => {
+      if (!failedOnce && String(sql).includes("INSERT INTO plugin_health")) {
+        failedOnce = true;
+        throw new Error("simulated db busy");
+      }
+      return origPrepare(sql);
+    }) as any);
+    try {
+      recordFailure(pid, "retry me");
+      expect(failedOnce).toBe(true);
+      await new Promise((r) => setTimeout(r, 120));
+      const row = origPrepare("SELECT status, failures FROM plugin_health WHERE plugin_id = ?").get(pid) as any;
+      expect(row?.failures).toBe(1);
+      expect(row?.status).toBe("yellow");
+    } finally {
+      spy.mockRestore();
+      if (origRetry === undefined) delete process.env.MF_PLUGIN_HEALTH_RETRY_MS;
+      else process.env.MF_PLUGIN_HEALTH_RETRY_MS = origRetry;
+    }
   });
 
   it("连续失败 3 次后熔断,成功一次立即恢复", () => {

@@ -6,8 +6,9 @@ import { createLogger } from "../utils/logger.js";
 // `inter-plugin` permission may `.send(id, msg)` to another plugin or
 // `.broadcast(msg)`; listeners register with `.on(handler)`.
 //
-// This is an in-process event bus (we have no cross-VM messaging), but the API
-// shape intentionally matches songloft so external JS plugins feel at home.
+// 进程内事件总线(无跨 VM 消息通道),API 形状对齐 songloft 的 comm 命名空间。
+// 信任边界:发送方需 `inter-plugin` 权限;接收方不额外鉴权(任何启用插件都可被
+// 其他插件 send/broadcast),密码学边界由沙箱保证。详见 docs/PLUGIN_DEV.md §6。
 
 const log = createLogger("comm");
 export type CommHandler = (message: any) => void | Promise<void>;

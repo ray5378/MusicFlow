@@ -57,6 +57,22 @@ describe("withScheduleFields（定时开关注入）", () => {
   it("畸形 manifest 原样返回", () => {
     expect(withScheduleFields({ configSchema: null } as any).configSchema).toBeNull();
   });
+
+  it("注入字段为独立克隆:两个 manifest 不共享字段对象,改写互不影响", () => {
+    const a = withScheduleFields(manifest({ id: "a", capabilities: ["dailyPlaylist"] }));
+    const b = withScheduleFields(manifest({ id: "b", capabilities: ["dailyPlaylist"] }));
+    const fa = a.configSchema.find((f) => f.key === "scheduleEnabled")!;
+    const fb = b.configSchema.find((f) => f.key === "scheduleEnabled")!;
+    expect(fa).not.toBe(fb);
+    expect(fa).not.toBe(SCHEDULE_FIELDS[0]);
+    expect(fb).not.toBe(SCHEDULE_FIELDS[0]);
+    fa.label = "被插件 A 改写";
+    fa.default = "改";
+    expect(fb.label).toBe("参与每日定时同步");
+    expect(fb.default).toBe(true);
+    expect(SCHEDULE_FIELDS[0].label).toBe("参与每日定时同步");
+    expect(SCHEDULE_FIELDS[0].default).toBe(true);
+  });
 });
 
 describe("isBatchCapable / withBatchParallelField（并行开关注入）", () => {
@@ -84,5 +100,17 @@ describe("isBatchCapable / withBatchParallelField（并行开关注入）", () =
     const m = manifest({ capabilities: ["dailyPlaylist"], configSchema: [BATCH_PARALLEL_FIELD] });
     const out = withBatchParallelField(m);
     expect(out.configSchema.filter((f) => f.key === "batchParallel").length).toBe(1);
+  });
+
+  it("batchParallel 注入为独立克隆:改写一个 manifest 不影响其他 manifest 与常量", () => {
+    const a = withBatchParallelField(manifest({ id: "a", capabilities: ["dailyPlaylist"] }));
+    const b = withBatchParallelField(manifest({ id: "b", capabilities: ["dailyPlaylist"] }));
+    const fa = a.configSchema.find((f) => f.key === "batchParallel")!;
+    const fb = b.configSchema.find((f) => f.key === "batchParallel")!;
+    expect(fa).not.toBe(fb);
+    expect(fa).not.toBe(BATCH_PARALLEL_FIELD);
+    fa.help = "被改写";
+    expect(fb.help).toBe(BATCH_PARALLEL_FIELD.help);
+    expect(BATCH_PARALLEL_FIELD.help).not.toBe("被改写");
   });
 });

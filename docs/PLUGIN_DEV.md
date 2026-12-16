@@ -55,7 +55,7 @@ globalThis.__mfPlugin = {
 | `id`                                                     | ✅  | 全局唯一，正则 `^[a-zA-Z0-9][a-zA-Z0-9-]*$`，且必须与目录名一致。                                                                                                                                                                                                                                                                    |
 | `name`                                                   | ✅  | 展示名（插件页显示）。                                                                                                                                                                                                                                                                                                        |
 | `version`                                                | ✅  | 插件版本，语义化版本串。**必须与 plugin.json 的 version 一致**，否则拒绝加载。                                                                                                                                                                                                                                                               |
-| `type`                                                   | ✅  | `"source" \| "importer" \| "recommender" \| "sync" \| "lyrics" \| "cover" \| "renderer" \| "scrobbler" \| "artist" \| "core"` 之一。`core` 为服务端内置行为开关（配置面在插件、逻辑在核心），一般只用于内置插件。                                                                                                                                                                                            |
+| `type`                                                   | ✅  | `"source" \| "importer" \| "recommender" \| "sync" \| "lyrics" \| "cover" \| "metadata" \| "renderer" \| "scrobbler" \| "artist" \| "core" \| "playerPage"` 之一。`core` 为服务端内置行为开关（配置面在插件、逻辑在核心），`playerPage` 为播放器页模块提供者，均一般只用于内置插件。                                                          |
 | `capabilities`                                           | ✅  | 非空数组，声明本插件提供的能力（见 §4，**沙箱据此白名单暴露 impl 方法**）。                                                                                                                                                                                                                                                                       |
 | `configSchema`                                           | ✅  | 数组（可为空 `[]`）。描述插件配置项，自动渲染成插件页表单。                                                                                                                                                                                                                                                                                   |
 | `description`                                            | ⬜  | 描述。                                                                                                                                                                                                                                                                                                                |
@@ -76,6 +76,10 @@ globalThis.__mfPlugin = {
 | `documentation`                                          | ⬜  | **Markdown 字符串**，插件详情页的「功能介绍 + 处理逻辑」说明（用户点「详情」看到的内容）。建议每个插件都写：功能一句话 + 处理逻辑（数据来源 / 触发时机 / 边界）。未提供时前端按能力自动生成通用说明。                                                                                                                                                                                                    |
 | `author` / `homepage` / `icon` / `license` / `updateUrl` | ⬜  | 元数据，市场页展示。                                                                                                                                                                                                                                                                                                         |
 | `defaultEnabled`                                         | ⬜  | 外置插件默认 `false`（用户手动开启）。                                                                                                                                                                                                                                                                                            |
+| `recommendCacheTtlSeconds`                               | ⬜  | recommender 插件专用：核心侧 `recommendLocal()` 结果按插件 id 的缓存 TTL（秒）。>0 时 TTL 内复用、不再每次跨沙箱；缺省/0 表示不缓存（如内置「本地随机」每次重洗）。                                                                                                                                                              |
+| `homePlaylistIds`                                        | ⬜  | recommender 插件专用（可选）：多首页卡声明 `[{ id, name, showOnHomeKey, positionKey }]`；`id` 为固定歌单 id，`name` 为卡名，`showOnHomeKey`/`positionKey` 为该卡在 `configSchema` 中对应的显隐/位次字段名。仅声明单数 `homePlaylistId` 时等价于单元素卡。                                                                                                                                     |
+| `playerPageOnly`                                         | ⬜  | 仅提供播放器页模块、不参与任何播放解析的插件（客户端/群组内置）声明为 `true`；`getEnabledRendererPlugins` 与播放目标解析会过滤掉这类插件（见 `PLUGIN_ARCHITECTURE.md` §20.6.2）。                                                                                                                                                    |
+| `downloadUrl`                                            | ⬜  | 插件安装包/规范下载地址（元数据，市场与 `installPlugin(downloadUrl)` 使用）。                                                                                                                                                                                                                                                       |
 
 > 发布到官方市场的插件，`plugin.json` 与 `index.js` 里的 manifest **必须逐字段一致**（`check.mjs` 会校验 id/version/capabilities）。
 
@@ -381,6 +385,8 @@ first-match-wins（首个返回非空结果的胜出）。封面下载与数据�
 
 插件运行在 QuickJS VM 里，`host` 是它触达宿主的**唯一**通道。权限在宿主函数的调用点检查——无权限时直接返回 `{ ok:false, error:"PERMISSION_DENIED: <perm>" }`，不会执行。
 
+> **信任边界**：`host.comm`（`inter-plugin`）是进程内事件总线，**发送方**需声明 `inter-plugin` 权限，**接收方**订阅（`on`）不额外鉴权——消息只能发给指定插件 id 或广播，接收方无法借 `comm` 访问宿主能力；隔离由各插件自己的 `permissions` 承担。
+
 ```js
 globalThis.__mfPlugin = {
   manifest: { /* ... */ },
@@ -414,7 +420,9 @@ globalThis.__mfPlugin = {
 | `host.net`               | 原始网络 socket：`udpBind({port,address,reuseAddr})` / `udpSend(id, data, {address,port})` / `udpClose` / `onData(id, handler)`；`tcpConnect(host, port, {timeout})` 返回 `{ send, onData, onClose, close }`。数据以 **base64** 传输（沙箱提供 `btoa/atob`），事件经回调推回 VM | `net`             |
 | `host.ws`                | WebSocket 客户端：`connect(url, {headers, protocols, timeout})` 返回 `{ send, onMessage, onClose, close }`（文本直传、二进制 base64）                                                                                                                               | `websocket`       |
 | `host.jsenv`             | 嵌套 QuickJS 子环境跑隔离脚本：`create(name, initCode)` / `execute(name, code)` / `destroy(name)`——子环境只有标准 JS，**没有 host.**\*，无法触达宿主                                                                                                                            | `jsenv`           |
-| `host.playlists`         | 受控写推荐歌单（需 `playlists:write`）：`upsert/get/replaceEntries/updateCover`。`opts.sourcePlatform` / `opts.sourceUrl` 写入歌单的平台标签/来源，前端据此显示平台徽标                                                                                                               | `playlists:write` |
+| `host.playlists`         | 受控歌单访问：只读 `list()` / `findBySource(sourcePlatform, externalId)`（需 `playlists:read`）；写 `upsert/get/getMeta/replaceEntries/updateCover/delete`（需 `playlists:write`）。`opts.sourcePlatform` / `opts.sourceUrl` 写入歌单的平台标签/来源，前端据此显示平台徽标                                                                                                               | `playlists:read` / `playlists:write` |
+| `host.fallback`          | 软失败空结果 helper（无需权限）：`makeEmptyResult(message, trace)` 构造显式空结果 `{ empty:true, message, trace }`，供核心自动 fallback 到其它启用源                                                                                                                                                                              | —                 |
+| `host.notify`            | 用户可见提醒：`upsert({ key, level?, title?, message?, ... })` 同 key 幂等更新、`clear(key)` 删除（落 `plugin_notices`）                                                                                                                                                                                                    | `notify`          |
 | `host.sources`           | 在线源补全（需 `songs:write`）：`complete({artist,title})` 把匹配不到本地的曲目交给已启用的 source 插件搜索并导入为可播本地 song，返回 `{ songId }`                                                                                                                                         | `songs:write`     |
 | `host.crypto`            | 纯同步密码学原语（需 `crypto` 权限），**全部同步、失败返回 `{ error }` 不抛**：`md5/sha1/sha256(input)`、`randomBytes(len)`、`aesEncrypt/aesDecrypt(opts)`（AES-128 CBC/ECB/GCM）、`rsaEncrypt(opts)`。详见 §6.2                                                                                                                                                                                            | `crypto`          |
 
@@ -424,12 +432,12 @@ manifest 的 `permissions` 只能是白名单中的值，支持命名空间通�
 
 ```
 log  storage  net  command  fs  fs:music  fs:external
-websocket  jsenv  crypto
+websocket  jsenv  crypto  notify
 songs:read  songs:write  playlists:read  playlists:write  inter-plugin
 ```
 
-> **已桥接的权限**：`log` / `storage` / `net`（`host.http` + `host.net` socket）/ `inter-plugin`（`host.comm`）/ `songs:read`（`host.songs`）/ `songs:write`（`host.sources`）/ `playlists:write`（`host.playlists`）/ `fs`（`host.fs` 插件目录内）/ `command`（`host.command`）/ `websocket`（`host.ws`）/ `jsenv`（`host.jsenv`）/ `crypto`（`host.crypto`）。
-> **挂名未桥接**（白名单校验放行，但沙箱里没有对应宿主函数——刻意保留为未来扩展位）：`fs:music`、`fs:external`、`playlists:read`。外置插件无法改宿主曲库、无法读写宿主音乐库文件；`host.fs` 被限定在插件自己的 `files/` 目录。
+> **已桥接的权限**：`log` / `storage` / `net`（`host.http` + `host.net` socket）/ `inter-plugin`（`host.comm`；接收方不额外鉴权，见 §6 顶部信任边界说明）/ `notify`（`host.notify`）/ `songs:read`（`host.songs`）/ `songs:write`（`host.sources`）/ `playlists:read`（`host.playlists.list/findBySource`）/ `playlists:write`（`host.playlists` 写入方法）/ `fs`（`host.fs` 插件目录内，拒绝路径穿越与符号链接）/ `command`（`host.command`）/ `websocket`（`host.ws`）/ `jsenv`（`host.jsenv`）/ `crypto`（`host.crypto`）。
+> **挂名未桥接**（白名单校验放行，但沙箱里没有对应宿主函数——刻意保留为未来扩展位）：`fs:music`、`fs:external`。外置插件无法改宿主曲库、无法读写宿主音乐库文件；`host.fs` 被限定在插件自己的 `files/` 目录。
 
 ### 6.2 `host.crypto` 密码学原语（插件侧平台加密）
 
@@ -485,6 +493,8 @@ host.comm.send("other-plugin-id", { type: "hello", payload: 1 });
 host.comm.broadcast({ type: "tick" });
 ```
 
+> `send`/`broadcast` 需要 `inter-plugin` 权限；`on` 订阅不额外鉴权（见 §6 顶部信任边界）。
+
 ***
 
 ## 8. 安全边界（后端强制 + 沙箱隔离）
@@ -502,7 +512,8 @@ host.comm.broadcast({ type: "tick" });
 6. **id 冲突**：内置插件不可被外置遮蔽。
 7. **高风险能力的硬限制**（均经权限执行点 + 运行期限制）：
 
-   - `host.fs` 只能读写插件自己的 `<data>/plugins/<id>/files/`，**路径穿越（`../`、绝对路径）在宿主侧直接抛错**；
+   - `host.fs` 只能读写插件自己的 `<data>/plugins/<id>/files/`，**路径穿越（`../`、绝对路径）与符号链接逃逸在宿主侧直接抛错**；
+   - 插件安装包下载受 50MB 上限保护，tar 列表校验拒绝绝对路径/`..`/NUL，解压后递归拒绝符号链接与硬链接，升级安装以整目录原子替换并失败回滚；
 
    - `host.command.exec` 走 `execFile`（**不经 shell**，参数不可拼接注入），默认 30s 超时、16MB 输出上限；`start` 管理的常驻进程随 `stop`/退出回收；
 

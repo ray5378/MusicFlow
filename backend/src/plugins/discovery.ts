@@ -25,7 +25,7 @@ import { and, eq, like, or } from "drizzle-orm";
 import { getDataDir } from "../utils/env.js";
 import { db, sqlite } from "../db/index.js";
 import { songs } from "../db/schema.js";
-import { registerPlugin, getPlugin, getPluginImpl, getPluginConfig, getEnabledByCapability } from "./registry.js";
+import { registerPlugin, getPlugin, getPluginImpl, getPluginConfig, getPluginConfigRaw, getEnabledByCapability } from "./registry.js";
 import { seedPluginRows } from "./builtins.js";
 import { validatePermissions } from "./host.js";
 import { createPluginCrypto } from "./pluginCrypto.js";
@@ -42,27 +42,27 @@ import { deletePlaylistCascade } from "../services/playlistDelete.js";
 import { createComm } from "./comm.js";
 import { upsertPluginNotice, clearPluginNotice } from "./notices.js";
 import { proxyFetch } from "../services/proxy.js";
-import type { PluginManifest, PluginType, PluginCapability } from "./types.js";
+import {
+  PLUGIN_TYPES,
+  PLUGIN_CAPABILITIES,
+  BUILTIN_ONLY_TYPES,
+  BUILTIN_ONLY_CAPABILITIES,
+  CONFIG_FIELD_TYPES,
+  type PluginManifest,
+  type PluginType,
+  type PluginCapability,
+} from "./types.js";
 import { importOnlineSongs } from "../services/source/online/service.js";
 import { passesImportGate } from "../services/source/online/importGate.js";
 import { createLogger } from "../utils/logger.js";
 
-const VALID_TYPES: PluginType[] = [
-  "source", "importer", "recommender", "sync",
-  "lyrics", "cover", "metadata", "renderer", "scrobbler", "artist",
-];
-const VALID_CAPS: PluginCapability[] = [
-  "search", "playlistSearch", "songSearch", "artistSearch", "albumSearch", "recommend", "playlistSongs", "stream", "lyrics", "webRotation",
-  "playlistImport", "playlistFile", "dailyPlaylist", "localPlaylist",
-  "recommendPlaylist", "localPlatformRecommend",
-  "playlistSync", "autoMatch",
-  "playlistCleanup",
-  "lyricProvider", "coverProvider", "metadataProvider", "renderer", "scrobbler",
-  "artistInfo",
-  // 交互能力(T05 §14):扫码登录三方法 startBind/pollBind/cancelBind,
-  // 经 POST /v1/plugins/:id/action 门面调用(sandbox.ts CAP_METHODS.qrLogin)。
-  "qrLogin",
-];
+// 外置插件可用的类型/能力 = 单一清单(types.ts PLUGIN_TYPES / PLUGIN_CAPABILITIES)
+// 去掉「内置专用」项;一致性由 tests/plugins/manifestLists.test.ts 钉死。
+const VALID_TYPES: readonly PluginType[] = PLUGIN_TYPES.filter((t) => !BUILTIN_ONLY_TYPES.includes(t));
+const VALID_CAPS: readonly PluginCapability[] = PLUGIN_CAPABILITIES.filter(
+  (c) => !BUILTIN_ONLY_CAPABILITIES.includes(c),
+);
+const VALID_CONFIG_FIELD_TYPES = new Set<string>(CONFIG_FIELD_TYPES);
 
 // 能力 → 该能力实现「必然需要」的宿主权限。
 //
@@ -426,17 +426,40 @@ function toPluginSong(s: any): any {
  *  抽出为常量是因为热重载必须按它过滤事件 —— 这里是运行期写入区,不是代码/配置。 */
 export const PLUGIN_FILES_DIR = "files";
 
-/** host.fs:插件专属目录文件读写(防路径穿越,只允许 <pluginDir>/files/ 内)。 */
+/** host.fs:插件专属目录文件读写(防路径穿越,只允许 <pluginDir>/files/ 内)。
+ *  防逃逸不仅做词法前缀检查:逐段 lstat 拒绝符号链接,已存在目标再 realpath 校验,
+ *  防止插件包内预置 `files/link -> /etc/...` 绕过前缀检查读写宿主文件。 */
 export function makeFsApi(pluginDir: string): any {
   const baseDir = path.join(pluginDir, PLUGIN_FILES_DIR);
-  const resolveSafe = (p: string): string => {
-    const full = path.resolve(baseDir, String(p));
-    if (full !== baseDir && !full.startsWith(baseDir + path.sep)) {
-      throw new Error("路径越界: 只能在插件 files/ 目录内");
-    }
-    return full;
-  };
   fs.mkdirSync(baseDir, { recursive: true });
+  const baseReal = fs.realpathSync(baseDir);
+  const outside = (p: string): boolean => {
+    const rel = path.relative(baseReal, p);
+    return rel !== "" && (rel.startsWith("..") || path.isAbsolute(rel));
+  };
+  const resolveSafe = (p: string): string => {
+    const raw = String(p ?? "");
+    const target = path.resolve(baseReal, raw);
+    if (outside(target)) throw new Error("路径越界: 只能在插件 files/ 目录内");
+    const rel = path.relative(baseReal, target);
+    if (!rel) return baseReal;
+    // 逐段检查已存在组件:遇到符号链接立即拒绝(即使 realpath 恰好指回根内,
+    // 也不接受链接组件,避免 link->外部 被后续写入跟随)。
+    let cur = baseReal;
+    for (const seg of rel.split(path.sep)) {
+      cur = path.join(cur, seg);
+      let st: fs.Stats;
+      try { st = fs.lstatSync(cur); } catch (e: any) { if (e?.code === "ENOENT") break; throw e; }
+      if (st.isSymbolicLink()) throw new Error("路径越界: 不接受符号链接");
+    }
+    if (fs.existsSync(target)) {
+      const real = fs.realpathSync(target);
+      if (outside(real)) throw new Error("路径越界: 只能在插件 files/ 目录内");
+      return real;
+    }
+    // 非存在目标:已检查的父目录前缀不存在符号链接,返回词法规范化后的目标。
+    return target;
+  };
   return {
     readFile: async (p: string, enc?: string) => fs.readFileSync(resolveSafe(p), (enc || "utf8") as any),
     writeFile: async (p: string, data: string, enc?: string) => { fs.writeFileSync(resolveSafe(p), data, (enc || "utf8") as any); return null; },
@@ -455,52 +478,89 @@ export function makeFsApi(pluginDir: string): any {
   };
 }
 
-/** host.command:执行外部命令(exec 走 execFile 不经 shell;start/stop 管理常驻进程)。 */
+/** host.command:执行外部命令(exec 走 execFile 不经 shell;start/stop 管理常驻进程)。
+ *  资源治理:常驻进程 + 并发 exec 合计上限(默认 8,MF_MAX_PLUGIN_PROCS);stdout/stderr
+ *  丢弃(stdio ignore)避免管道背压/泄漏;dispose() 强杀全部子进程(SandboxedPlugin.dispose 联动)。 */
 export function makeCommandApi(): any {
   const procs = new Map<string, any>();
+  let activeExec = 0;
+  const maxProcs = (() => {
+    const v = Number(process.env.MF_MAX_PLUGIN_PROCS);
+    return Number.isFinite(v) && v > 0 ? Math.max(1, Math.floor(v)) : 8;
+  })();
+  const limitErr = () => new Error(`沙箱限制:插件常驻进程/并发命令数量已达上限(${maxProcs}),请先 stop 或等待命令结束`);
   return {
     exec: async (program: string, args: string[], options?: any) => {
+      if (procs.size + activeExec >= maxProcs) throw limitErr();
+      activeExec++;
       const timeout = Number(options?.timeout) > 0 ? Number(options.timeout) : 30000;
       return new Promise((resolve) => {
-        execFile(program, args || [], { timeout, maxBuffer: 16 * 1024 * 1024 }, (err: any, stdout, stderr) => {
-          resolve({
-            code: err ? (err.code ?? -1) : 0,
-            stdout: String(stdout || ""),
-            stderr: String(stderr || ""),
-            timedOut: !!(err && err.killed),
+        try {
+          execFile(program, args || [], { timeout, maxBuffer: 16 * 1024 * 1024 }, (err: any, stdout, stderr) => {
+            activeExec = Math.max(0, activeExec - 1);
+            resolve({
+              code: err ? (err.code ?? -1) : 0,
+              stdout: String(stdout || ""),
+              stderr: String(stderr || ""),
+              timedOut: !!(err && err.killed),
+            });
           });
-        });
+        } catch (e) {
+          activeExec = Math.max(0, activeExec - 1);
+          throw e;
+        }
       });
     },
     start: async (name: string, program: string, args: string[]) => {
       if (procs.has(name)) return { name, running: true };
-      const child = spawn(String(program), args || [], { stdio: ["ignore", "pipe", "pipe"] });
+      if (procs.size + activeExec >= maxProcs) throw limitErr();
+      const child = spawn(String(program), args || [], { stdio: "ignore" });
       procs.set(name, child);
       child.on("exit", () => procs.delete(name));
       return { name, running: true, pid: child.pid };
     },
     stop: async (name: string) => { const p = procs.get(String(name)); if (p) { try { p.kill(); } catch { /* ignore */ } procs.delete(String(name)); } return null; },
     isRunning: async (name: string) => { const p = procs.get(String(name)); return !!(p && !p.killed); },
+    /** 沙箱销毁时联动:强杀全部常驻进程并清空登记。 */
+    dispose: () => {
+      for (const p of procs.values()) { try { p.kill("SIGKILL"); } catch { /* ignore */ } }
+      procs.clear();
+      return null;
+    },
   };
 }
 
-/** host.net:原始 UDP/TCP socket。数据以 base64 传输(二进制安全)。 */
+/** host.net:原始 UDP/TCP socket。数据以 base64 传输(二进制安全)。
+ *  资源治理:每插件 socket 上限(默认 32,MF_MAX_PLUGIN_SOCKETS);dispose() 关闭全部。 */
 export function makeNetApi(): any {
+  const maxSockets = (() => {
+    const v = Number(process.env.MF_MAX_PLUGIN_SOCKETS);
+    return Number.isFinite(v) && v > 0 ? Math.max(1, Math.floor(v)) : 32;
+  })();
   const udps = new Map<string, any>();
   const udpHooks = new Map<string, (data: any) => void>();
   const tcpSockets = new Map<string, any>();
   const tcpDataHooks = new Map<string, (data: any) => void>();
   const tcpCloseHooks = new Map<string, () => void>();
+  const pendingTcp = new Set<any>();
+  const overLimit = () => udps.size + tcpSockets.size + pendingTcp.size >= maxSockets;
+  const limitErr = () => new Error(`沙箱限制:插件网络 socket 数量已达上限(${maxSockets})`);
   const nextId = (prefix: string) => `${prefix}${Date.now()}${Math.floor(Math.random() * 10000)}`;
   return {
     udpBind: async (options?: any) => {
+      if (overLimit()) throw limitErr();
       const sock = dgram.createSocket({ type: options?.ipv6 ? "udp6" : "udp4", reuseAddr: !!options?.reuseAddr });
       const id = nextId("udp");
       sock.on("message", (msg, rinfo) => { const h = udpHooks.get(id); if (h) h({ data: msg.toString("base64"), from: rinfo.address, port: rinfo.port }); });
-      await new Promise((resolve, reject) => {
-        sock.once("error", reject);
-        sock.bind(Number(options?.port) || 0, options?.address || "0.0.0.0", () => { sock.removeListener("error", reject); resolve(null); });
-      });
+      try {
+        await new Promise((resolve, reject) => {
+          sock.once("error", reject);
+          sock.bind(Number(options?.port) || 0, options?.address || "0.0.0.0", () => { sock.removeListener("error", reject); resolve(null); });
+        });
+      } catch (e) {
+        try { sock.close(); } catch { /* ignore */ }
+        throw e;
+      }
       udps.set(id, sock);
       return { socketId: id, address: sock.address().address, port: sock.address().port };
     },
@@ -519,18 +579,22 @@ export function makeNetApi(): any {
     },
     udpOnData: (socketId: string, handler: (data: any) => void) => udpHooks.set(String(socketId), handler),
     tcpConnect: async (host: string, port: number, options?: any) => {
+      if (overLimit()) throw limitErr();
       return new Promise((resolve, reject) => {
         const sock = net.connect({ host: String(host), port: Number(port) });
+        pendingTcp.add(sock);
         const id = nextId("tcp");
-        const timer = setTimeout(() => { try { sock.destroy(); } catch { /* ignore */ } reject(new Error("TCP 连接超时")); }, Number(options?.timeout) || 10000);
+        const timer = setTimeout(() => { pendingTcp.delete(sock); try { sock.destroy(); } catch { /* ignore */ } reject(new Error("TCP 连接超时")); }, Number(options?.timeout) || 10000);
         sock.once("connect", () => {
           clearTimeout(timer);
+          pendingTcp.delete(sock);
           tcpSockets.set(id, sock);
           resolve({ socketId: id, localAddr: `${sock.localAddress}:${sock.localPort}`, remoteAddr: `${host}:${port}` });
         });
-        sock.once("error", (e) => { clearTimeout(timer); reject(e); });
+        sock.once("error", (e) => { clearTimeout(timer); pendingTcp.delete(sock); reject(e); });
         sock.on("data", (buf) => { const h = tcpDataHooks.get(id); if (h) h({ data: buf.toString("base64") }); });
         sock.on("close", () => {
+          pendingTcp.delete(sock);
           tcpSockets.delete(id);
           const h = tcpCloseHooks.get(id);
           if (h) h();
@@ -551,30 +615,51 @@ export function makeNetApi(): any {
     },
     tcpOnData: (socketId: string, handler: (data: any) => void) => tcpDataHooks.set(String(socketId), handler),
     tcpOnClose: (socketId: string, handler: () => void) => tcpCloseHooks.set(String(socketId), handler),
+    /** 沙箱销毁时联动:关闭所有 UDP/TCP socket 并清空回调。 */
+    dispose: () => {
+      for (const s of udps.values()) { try { s.close(); } catch { /* ignore */ } }
+      udps.clear(); udpHooks.clear();
+      for (const s of tcpSockets.values()) { try { s.destroy(); } catch { /* ignore */ } }
+      tcpSockets.clear();
+      for (const s of pendingTcp) { try { s.destroy(); } catch { /* ignore */ } }
+      pendingTcp.clear();
+      tcpDataHooks.clear(); tcpCloseHooks.clear();
+      return null;
+    },
   };
 }
 
-/** host.ws:WebSocket 客户端(文本直传,二进制 base64)。 */
+/** host.ws:WebSocket 客户端(文本直传,二进制 base64)。
+ *  资源治理:每插件连接上限(默认 32,MF_MAX_PLUGIN_SOCKETS);dispose() 强制关闭全部。 */
 export function makeWsApi(): any {
+  const maxSockets = (() => {
+    const v = Number(process.env.MF_MAX_PLUGIN_SOCKETS);
+    return Number.isFinite(v) && v > 0 ? Math.max(1, Math.floor(v)) : 32;
+  })();
   const sockets = new Map<string, any>();
+  const pendingWs = new Set<any>();
   const msgHooks = new Map<string, (data: any) => void>();
   const closeHooks = new Map<string, (code: number, reason: string) => void>();
   const nextId = () => `ws${Date.now()}${Math.floor(Math.random() * 10000)}`;
+  const overLimit = () => sockets.size + pendingWs.size >= maxSockets;
   return {
     connect: async (url: string, options?: any) => {
+      if (overLimit()) throw new Error(`沙箱限制:插件 WebSocket 数量已达上限(${maxSockets})`);
       return new Promise((resolve, reject) => {
         const ws = new WebSocket(String(url), options?.protocols, {
           headers: options?.headers || {},
           handshakeTimeout: Number(options?.timeout) || 10000,
         });
+        pendingWs.add(ws);
         const id = nextId();
-        ws.once("open", () => { sockets.set(id, ws); resolve({ socketId: id }); });
-        ws.once("error", (e) => reject(e));
+        ws.once("open", () => { pendingWs.delete(ws); sockets.set(id, ws); resolve({ socketId: id }); });
+        ws.once("error", (e) => { pendingWs.delete(ws); reject(e); });
         ws.on("message", (data, isBinary) => {
           const h = msgHooks.get(id);
           if (h) h(isBinary ? { data: Buffer.from(data as any).toString("base64"), binary: true } : { data: String(data), binary: false });
         });
         ws.on("close", (code, reason) => {
+          pendingWs.delete(ws);
           sockets.delete(id);
           const h = closeHooks.get(id);
           if (h) h(code || 0, String(reason || ""));
@@ -595,6 +680,19 @@ export function makeWsApi(): any {
     },
     wsOnMessage: (socketId: string, handler: (data: any) => void) => msgHooks.set(String(socketId), handler),
     wsOnClose: (socketId: string, handler: (code: number, reason: string) => void) => closeHooks.set(String(socketId), handler),
+    /** 沙箱销毁时联动:强制终止全部 WS 连接(含握手中的)并清空回调。 */
+    dispose: () => {
+      for (const ws of sockets.values()) {
+        try { if (typeof ws.terminate === "function") ws.terminate(); else ws.close(); } catch { /* ignore */ }
+      }
+      sockets.clear();
+      for (const ws of pendingWs) {
+        try { if (typeof ws.terminate === "function") ws.terminate(); else ws.close(); } catch { /* ignore */ }
+      }
+      pendingWs.clear();
+      msgHooks.clear(); closeHooks.clear();
+      return null;
+    },
   };
 }
 
@@ -604,6 +702,10 @@ export function makeWsApi(): any {
  * 挂起的请求由宿主代发(deferred 手动 settle),并由 execute() 负责推进微任务队列。
  * 不传时行为与改造前完全一致(不注入、不泵),保证既有插件不受影响。 */
 export function makeJsenvApi(opts?: { http?: (url: string, init?: any) => Promise<any> }): any {
+  const maxEnvs = (() => {
+    const v = Number(process.env.MF_MAX_JSENV_ENVS);
+    return Number.isFinite(v) && v > 0 ? Math.max(1, Math.floor(v)) : 16;
+  })();
   const envs = new Map<string, {
     runtime: any;
     ctx: any;
@@ -793,6 +895,9 @@ export function makeJsenvApi(opts?: { http?: (url: string, init?: any) => Promis
     create: async (name: string, initCode?: string) => {
       const n = String(name);
       if (envs.has(n)) return n;
+      if (envs.size >= maxEnvs) {
+        throw new Error(`沙箱限制:jsenv 子环境数量已达上限(${maxEnvs}),请先 destroy 不再使用的子环境`);
+      }
       const module = await modulePromise;
       const runtime = module.newRuntime();
       runtime.setMemoryLimit(64 * 1024 * 1024);
@@ -886,6 +991,14 @@ export function makeJsenvApi(opts?: { http?: (url: string, init?: any) => Promis
       }
       return null;
     },
+    /** 沙箱销毁时联动:安全销毁全部子环境(见 safeDisposeEntry 的 teardown 纪律)。 */
+    disposeAll: async () => {
+      for (const e of envs.values()) {
+        try { safeDisposeEntry(e); } catch { /* ignore */ }
+      }
+      envs.clear();
+      return null;
+    },
   };
   function deadlineRefresh(e: { runtime: any }, ms: number) {
     const dl = Date.now() + ms;
@@ -894,21 +1007,43 @@ export function makeJsenvApi(opts?: { http?: (url: string, init?: any) => Promis
 }
 
 /** Validate a plugin manifest. Returns an error string, or null when valid. Pure. */
-export function validateManifest(manifest: any): string | null {  if (!manifest || typeof manifest !== "object") return "manifest 必须是对象";
+export function validateManifest(manifest: any): string | null {
+  if (!manifest || typeof manifest !== "object") return "manifest 必须是对象";
   if (typeof manifest.id !== "string" || !manifest.id) return "manifest.id 缺失";
   if (!/^[a-zA-Z0-9][a-zA-Z0-9-]*$/.test(manifest.id)) {
     return "manifest.id 只能含字母/数字/连字符,且不以连字符开头";
   }
   if (typeof manifest.name !== "string" || !manifest.name) return "manifest.name 缺失";
   if (typeof manifest.version !== "string" || !manifest.version) return "manifest.version 缺失";
+  if ((BUILTIN_ONLY_TYPES as readonly string[]).includes(manifest.type)) {
+    return `manifest.type 为内置专用类型(外置插件不可使用): ${String(manifest.type)}`;
+  }
   if (!VALID_TYPES.includes(manifest.type)) return `manifest.type 非法: ${String(manifest.type)}`;
   if (!Array.isArray(manifest.capabilities) || manifest.capabilities.length === 0) {
     return "manifest.capabilities 必须是非空数组";
   }
   for (const c of manifest.capabilities) {
+    if ((BUILTIN_ONLY_CAPABILITIES as readonly string[]).includes(c)) {
+      return `manifest.capabilities 含内置专用能力(外置插件不可声明): ${String(c)}`;
+    }
     if (!VALID_CAPS.includes(c)) return `manifest.capabilities 含非法能力: ${String(c)}`;
   }
   if (!Array.isArray(manifest.configSchema)) return "manifest.configSchema 必须是数组";
+  const seenKeys = new Set<string>();
+  for (let i = 0; i < manifest.configSchema.length; i++) {
+    const f = manifest.configSchema[i];
+    if (!f || typeof f !== "object" || Array.isArray(f)) {
+      return `manifest.configSchema[${i}] 必须是对象`;
+    }
+    if (typeof f.key !== "string" || !f.key.trim()) {
+      return `manifest.configSchema[${i}].key 缺失或为空`;
+    }
+    if (seenKeys.has(f.key)) return `manifest.configSchema 含重复 key: ${f.key}`;
+    seenKeys.add(f.key);
+    if (typeof f.type !== "string" || !VALID_CONFIG_FIELD_TYPES.has(f.type)) {
+      return `manifest.configSchema[${i}].type 非法: ${String(f.type)}`;
+    }
+  }
   const permErr = validatePermissions(manifest.permissions);
   if (permErr) return `manifest.permissions: ${permErr}`;
   // longRunning:方法名(字符串)→ 预算毫秒,1s~300s 之间。
@@ -973,12 +1108,14 @@ export function safeResolve(root: string, id: string): string | null {
 export async function discoverExternalPlugins(
   appVersion: string,
   rootDir?: string,
-  opts?: { reload?: boolean; lazy?: boolean },
+  opts?: { reload?: boolean; lazy?: boolean; only?: string[] },
 ): Promise<number> {
   const reload = opts?.reload === true;
   /** 懒加载开关:开机/子进程/热重载路径显式传 true;测试与旧调用方不传 → 保持
    *  「发现即建沙箱」的原有语义(插件沙箱可被同步观测)。 */
   const lazyMode = opts?.lazy === true;
+  /** 热重载增量:只处理指定目录 id(不传 = 全量,行为等价旧实现)。 */
+  const onlySet = Array.isArray(opts?.only) ? new Set(opts!.only!.map((x) => String(x))) : null;
   const root = rootDir ?? path.join(getDataDir(), "plugins");
   if (!rootDir && !fs.existsSync(root)) return 0; // real dir absent → nothing to do
   if (rootDir && !fs.existsSync(root)) return 0;
@@ -989,6 +1126,7 @@ export async function discoverExternalPlugins(
     // 跳过隐藏/临时目录(如安装中的 .install-* 暂存目录),避免噪音日志。
     if (entry.name.startsWith(".")) continue;
     const id = entry.name;
+    if (onlySet && !onlySet.has(id)) continue;
     const file = safeResolve(root, id);
     if (!file || !fs.existsSync(file)) {
       log.warn(`[PLUGIN] 跳过外置插件 ${id}: 缺少 index.js`);
@@ -1140,9 +1278,15 @@ export async function discoverExternalPlugins(
           }
         };
 
+      const commandApi = makeCommandApi();
+      const netApi = makeNetApi();
+      const wsApi = makeWsApi();
+      const jsenvApi = makeJsenvApi({ http: pluginHttp });
       const env = {
         version: process.env.APP_VERSION || "dev",
         getConfig: () => getPluginConfig(id) ?? {},
+        // 原始 JSON 串供 sandbox.refreshConfig 判变化(未变跳过重建 host.config)。
+        getConfigRaw: () => getPluginConfigRaw(id),
         permissions: initialPerms,
         // host.crypto 原语唯一实现源 = pluginCrypto.ts(md5/sha1/sha256/randomBytes/
         // aesEncrypt/aesDecrypt/rsaEncrypt)。与主线程沙箱( sandbox.ts 转发)、worker
@@ -1244,10 +1388,16 @@ export async function discoverExternalPlugins(
           getNetworkAddresses: async () => getNetworkAddresses(),
         },
         fs: makeFsApi(path.dirname(file)),
-        command: makeCommandApi(),
-        net: makeNetApi(),
-        ws: makeWsApi(),
-        jsenv: makeJsenvApi({ http: pluginHttp }),
+        command: commandApi,
+        net: netApi,
+        ws: wsApi,
+        jsenv: jsenvApi,
+        /** 沙箱销毁时联动清理该插件的宿主侧资源(子环境/常驻进程/socket/WS)。 */
+        dispose: () => {
+          for (const fn of [() => jsenvApi.disposeAll?.(), () => commandApi.dispose?.(), () => netApi.dispose?.(), () => wsApi.dispose?.()]) {
+            try { fn(); } catch { /* ignore */ }
+          }
+        },
       };
 
       // ---- 懒加载分支:只登记元数据 + 懒门面,不建 QuickJS ----

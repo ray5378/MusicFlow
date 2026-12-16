@@ -4,10 +4,9 @@
 // user-editable settings form). Use it for caches, OAuth tokens, rate-limit
 // state, etc. Mirrors songloft's `songloft.storage` namespace.
 //
-// Backed by a `plugin_storage` table. Each plugin is isolated by `plugin_id`,
-// so plugin A can never read plugin B's keys. This is the in-process analog of
-// songloft's per-plugin storage (we have no VM boundary, but the scoping gives
-// the same logical isolation).
+// Backed by a `plugin_storage` table. Each plugin is isolated by `plugin_id`
+// (logical scoping: plugin A cannot read plugin B's keys; neither the table
+// nor its connection is exposed to sandboxed guest code).
 
 import { sqlite } from "../db/index.js";
 

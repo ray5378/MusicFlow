@@ -2,18 +2,34 @@
 //
 // The controlled surface a plugin receives instead of reaching into backend
 // internals. This mirrors songloft's `songloft.*` SDK: a plugin NEVER imports
-// core modules — it only calls what the host hands it. In songloft the host is
-// a separate VM boundary; here we are in-process, so `host.*` is a *contract*
-// (not a runtime sandbox). The contract is still valuable: it documents exactly
-// what a plugin may touch, lets us enforce a permission model at the call
-// sites, and keeps plugins swappable. See docs/RESEARCH-songloft-plugin-inspiration.md.
+// core modules — it only calls what the host hands it.
 //
-//   host.log(...)            namespaced logging
+// 运行时边界(2026-12 起):外置插件运行在 QuickJS/WASM 沙箱中(无 Node 能力),
+// `host.*` 由 sandbox.ts 注入并按权限在调用点强制校验。本文件定义 in-process
+// 基础 host(createPluginHost,供内置 twist/ scrobbler 等实现复用);外置插件的
+// 完整 host 面(含 songs/playlists/fallback/sources/plugin/crypto/fs/command/
+// net/ws/jsenv/notify)以 sandbox.ts 的 `SandboxHostEnv` 为类型真相源,文档见
+// docs/PLUGIN_DEV.md §6。
+//
+// 完整 `host.*` 命名空间:
+//   host.log(...)            namespaced logging (perm: log)
 //   host.config              the plugin's current stored config
 //   host.version             running app version
-//   host.storage             scoped JSON KV (PluginStorage)
-//   host.http(input, init)   fetch, gated by the `net` permission
-//   host.comm                inter-plugin messaging (gated by `inter-plugin`)
+//   host.storage             scoped JSON KV (perm: storage)
+//   host.http(input, init)   fetch (perm: net)
+//   host.comm                inter-plugin messaging (perm: inter-plugin)
+//   host.notify              plugin_notices upsert/clear (perm: notify)
+//   host.songs               read-only library queries (perm: songs:read)
+//   host.playlists           controlled playlist writes (perm: playlists:read/write)
+//   host.sources             online source completion (perm: songs:write)
+//   host.plugin              host url / network addresses (no perm)
+//   host.crypto              md5/sha/aes/rsa/base64 helpers (perm: crypto)
+//   host.fallback            soft-empty result helper (no perm)
+//   host.fs                  plugin files/ dir (perm: fs, symlink-safe)
+//   host.command             exec/spawn control (perm: command)
+//   host.net                 raw UDP/TCP sockets (perm: net)
+//   host.ws                  WebSocket client (perm: websocket)
+//   host.jsenv               nested QuickJS sub-environments (perm: jsenv)
 
 import type { PluginManifest } from "./types.js";
 import { makeScopedStorage, type PluginStorage } from "./storage.js";
@@ -22,6 +38,9 @@ import { upsertPluginNotice, clearPluginNotice, type PluginNoticeInput } from ".
 import { proxyFetch } from "../services/proxy.js";
 import { createLogger } from "../utils/logger.js";
 
+/** 内置 in-process 插件的基础 host 面(createPluginHost 构造)。
+ *  外置沙箱插件的扩展 host 面(host.songs/playlists/fs/command/net/ws/jsenv/crypto/
+ *  fallback/sources/plugin)由 sandbox.ts 按权限注入,类型见 `SandboxHostEnv`。 */
 export interface PluginHost {
   pluginId: string;
   version: string;

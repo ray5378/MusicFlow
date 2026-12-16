@@ -49,6 +49,7 @@ const registry = new Map<string, RegisteredPlugin>();
 export function registerPlugin(manifest: PluginManifest, impl: any) {
   const normalized = withBatchParallelField(withScheduleFields(manifest));
   registry.set(manifest.id, { manifest: normalized, impl });
+  catalogVersion++;
   // 阶段 5.4:插件注册即加载。未实现 init 的插件零调用。
   fireRendererPluginHook(normalized, impl, "init");
   // 音频管道通道由插件自述,注册时登记到聚合表(§20.2 B6)。
@@ -62,6 +63,7 @@ export function unregisterPlugin(id: string): void {
   // 阶段 5.4:插件反注册即卸载。未实现 unload 的插件零调用。
   if (entry) fireRendererPluginHook(entry.manifest, entry.impl, "unload");
   registry.delete(id);
+  catalogVersion++;
   const key = entry?.impl?.pipelineChannel?.key;
   if (key && ![...registry.values()].some((p) => p.impl?.pipelineChannel?.key === key)) {
     unregisterPipelineChannel(key);
@@ -105,68 +107,162 @@ export function getCapabilities(id: string): PluginCapability[] {
 //
 // 2026-12-16(性能):刮削/导入/播放链路每首会调 getEnabledPlugins / getPluginConfig
 // 数十次(240 采样 getEnabledPlugins 142ms/5%、getPluginConfig 56.6ms/2%)。现加
-// 「连接级写版本探针」缓存:每次读取先用 `SELECT total_changes()`(SQLite 内置计数,
-// 单次连接内任何 INSERT/UPDATE/DELETE — 含测试里的直写 SQL — 都会使其递增)判断
-// 是否有写发生;未变化且未超 5s TTL 时直接复用内存快照。这样既省掉重复的
-// prepare+扫描,又保持「直接写库后下一次读取立即可见」的写后可见契约;跨连接写库
-// 由 5s TTL 兜底,显式写点也可调用 invalidatePluginCatalog() 立即失效。
+// 「plugins 表级写版本」缓存:首次读取时建 `plugin_catalog_meta` 元数据表 +
+// `plugins` AFTER INSERT/UPDATE/DELETE 触发器递增版本号;每次读取只查这一行
+// (≤5s TTL 内的同版本快照直接复用)。相比旧 `SELECT total_changes()`(任意表写入
+// 都会令缓存失效,如 settings/播放记录),无关表写入不再触发插件目录/配置重查;
+// 直接写 `plugins` 表(含测试直写 SQL)立即 bump 版本 → 下一次读取立即可见。
+// 跨连接写库由 5s TTL 兜底,显式写点也可调用 invalidatePluginCatalog() 立即失效。
 const ENABLED_SQL = "SELECT name FROM plugins WHERE enabled = 1";
 const CATALOG_TTL_MS = 5_000;
 let catalogVersion = 0;
-let changesStmt: { get(): unknown } | null = null;
 
-function dbChangeCount(): number {
+const CATALOG_META_SQL = "SELECT value FROM plugin_catalog_meta WHERE key = 'plugins_version'";
+let catalogMetaReady = false;
+let catalogMetaStmt: { get(): unknown } | null = null;
+let totalChangesStmt: { get(): unknown } | null = null;
+
+/** 连接级写计数(极廉价,无表访问)。仅作「有没有发生任何写」的快速闸门:
+ *  未变化 → 缓存必命中(0.1µs 级);变了 → 才去查 plugins 表级版本。 */
+function totalChanges(): number {
   try {
-    if (!changesStmt) changesStmt = sqlite.prepare("SELECT total_changes() AS n") as unknown as { get(): unknown };
-    return Number((changesStmt.get() as { n?: number } | undefined)?.n) || 0;
+    if (!totalChangesStmt) {
+      totalChangesStmt = (sqlite.prepare("SELECT total_changes()") as any).pluck() as unknown as { get(): unknown };
+    }
+    const n = Number(totalChangesStmt.get());
+    return Number.isFinite(n) ? n : -1;
   } catch {
-    changesStmt = null;
+    totalChangesStmt = null;
     return -1;
   }
 }
 
-/** 插件目录版本令牌（内存版本 + 当前连接写版本）：供上层结果缓存判断是否可复用。 */
-export function pluginCatalogToken(): string {
-  return `${catalogVersion}:${dbChangeCount()}`;
+/** 惰性建元数据表 + 触发器(幂等)。仅当 `plugins` 表已存在时成功;失败不缓存失败态,
+ *  下次读取重试(返回 -1 时缓存仍受 5s TTL 约束,不会永久陈旧)。 */
+function ensureCatalogMetaSchema(): boolean {
+  if (catalogMetaReady) return true;
+  try {
+    sqlite.exec(
+      "CREATE TABLE IF NOT EXISTS plugin_catalog_meta (key TEXT PRIMARY KEY, value INTEGER NOT NULL);" +
+        "INSERT OR IGNORE INTO plugin_catalog_meta (key, value) VALUES ('plugins_version', 1);" +
+        "CREATE TRIGGER IF NOT EXISTS mf_plugins_catalog_ins AFTER INSERT ON plugins BEGIN " +
+        "UPDATE plugin_catalog_meta SET value = value + 1 WHERE key = 'plugins_version'; END;" +
+        "CREATE TRIGGER IF NOT EXISTS mf_plugins_catalog_upd AFTER UPDATE ON plugins BEGIN " +
+        "UPDATE plugin_catalog_meta SET value = value + 1 WHERE key = 'plugins_version'; END;" +
+        "CREATE TRIGGER IF NOT EXISTS mf_plugins_catalog_del AFTER DELETE ON plugins BEGIN " +
+        "UPDATE plugin_catalog_meta SET value = value + 1 WHERE key = 'plugins_version'; END;",
+    );
+    catalogMetaReady = true;
+    return true;
+  } catch {
+    catalogMetaStmt = null;
+    return false;
+  }
 }
 
-/** 立即失效插件清单/配置缓存(插件启停、改配置等写点可显式调用;写版本探针已自动覆盖同连接写)。 */
+/** plugins 表写版本(跨连接不可见,由 TTL 兜底;失败返回 -1)。 */
+function pluginTableVersion(): number {
+  try {
+    if (!ensureCatalogMetaSchema()) return -1;
+    if (!catalogMetaStmt) catalogMetaStmt = sqlite.prepare(CATALOG_META_SQL) as unknown as { get(): unknown };
+    const v = Number((catalogMetaStmt.get() as { value?: number } | undefined)?.value);
+    return Number.isFinite(v) ? v : -1;
+  } catch {
+    catalogMetaStmt = null;
+    return -1;
+  }
+}
+
+/** 插件目录版本令牌（内存版本 + plugins 表写版本）：供上层结果缓存判断是否可复用。
+ *  以 total_changes 作为快速闸门缓存令牌串:无任何写时直接返回缓存(不访问表);
+ *  有写时再核对 plugins 表级版本(无关表写入不改变令牌值)。 */
+let tokenCache: { mem: number; total: number; token: string } | null = null;
+export function pluginCatalogToken(): string {
+  const mem = catalogVersion;
+  const total = totalChanges();
+  if (tokenCache && tokenCache.mem === mem && tokenCache.total === total) return tokenCache.token;
+  const token = `${mem}:${pluginTableVersion()}`;
+  tokenCache = { mem, total, token };
+  return token;
+}
+
+/** 立即失效插件清单/配置缓存(插件启停、改配置等写点可显式调用;表级写版本已自动覆盖同连接写)。 */
 export function invalidatePluginCatalog(): void {
   catalogVersion++;
-  enabledSnap = null;
+  tokenCache = null;
+  catalogSnap = null;
   configCache.clear();
 }
 
-interface EnabledSnapshot {
-  version: number;
-  changes: number;
-  at: number;
-  names: Set<string>;
-}
-let enabledSnap: EnabledSnapshot | null = null;
+const EMPTY_PLUGIN_LIST: RegisteredPlugin[] = Object.freeze([]) as unknown as RegisteredPlugin[];
+const EMPTY_CAP_LIST: RegisteredPlugin[] = Object.freeze([]) as unknown as RegisteredPlugin[];
 
-function enabledNames(): Set<string> {
+interface CatalogSnapshot {
+  memVersion: number;
+  tableVersion: number;
+  totalChanges: number;
+  at: number;
+  enabledIds: Set<string>;
+  /** 全部启用插件(按注册顺序),key ""。 */
+  all: RegisteredPlugin[];
+  byType: Map<string, RegisteredPlugin[]>;
+  byCap: Map<PluginCapability, RegisteredPlugin[]>;
+}
+let catalogSnap: CatalogSnapshot | null = null;
+
+/** 取当前目录快照(启用集合 + type/capability 索引)。无任何写时用 total_changes 快挂命中;
+ *  有写时核对 plugins 表级版本——无关表写入只刷新闸门与时间戳、复用索引;表有写或注册表
+ *  变化才重建。返回数组全部 frozen(调用方只读,已核对全仓调用点无原地修改)。 */
+function getCatalogSnapshot(): CatalogSnapshot {
+  const mem = catalogVersion;
+  const total = totalChanges();
   const now = Date.now();
-  const changes = dbChangeCount();
-  if (
-    enabledSnap &&
-    enabledSnap.version === catalogVersion &&
-    enabledSnap.changes === changes &&
-    now - enabledSnap.at < CATALOG_TTL_MS
-  ) {
-    return enabledSnap.names;
+  const hit = catalogSnap;
+  if (hit && hit.memVersion === mem && hit.totalChanges === total && now - hit.at < CATALOG_TTL_MS) {
+    return hit;
   }
-  const names = new Set((sqlite.prepare(ENABLED_SQL).all() as { name: string }[]).map((r) => r.name));
-  enabledSnap = { version: catalogVersion, changes, at: now, names };
-  return names;
+  const table = pluginTableVersion();
+  if (hit && hit.memVersion === mem && hit.tableVersion === table && now - hit.at < CATALOG_TTL_MS) {
+    hit.totalChanges = total;
+    hit.at = now;
+    return hit;
+  }
+  const enabledIds = new Set((sqlite.prepare(ENABLED_SQL).all() as { name: string }[]).map((r) => r.name));
+  const all: RegisteredPlugin[] = [];
+  const byType = new Map<string, RegisteredPlugin[]>();
+  const byCap = new Map<PluginCapability, RegisteredPlugin[]>();
+  for (const p of registry.values()) {
+    if (!enabledIds.has(p.manifest.id)) continue;
+    all.push(p);
+    let list = byType.get(p.manifest.type);
+    if (!list) { list = []; byType.set(p.manifest.type, list); }
+    list.push(p);
+  }
+  const frozenAll = Object.freeze(all) as unknown as RegisteredPlugin[];
+  for (const [type, list] of byType) {
+    byType.set(type, Object.freeze(list) as unknown as RegisteredPlugin[]);
+  }
+  byType.set("", frozenAll);
+  for (const p of frozenAll) {
+    for (const cap of p.manifest.capabilities || []) {
+      let list = byCap.get(cap);
+      if (!list) { list = []; byCap.set(cap, list); }
+      list.push(p);
+    }
+  }
+  for (const [cap, list] of byCap) {
+    byCap.set(cap, Object.freeze(list) as unknown as RegisteredPlugin[]);
+  }
+  const snap: CatalogSnapshot = { memVersion: mem, tableVersion: table, totalChanges: total, at: now, enabledIds, all: frozenAll, byType, byCap };
+  catalogSnap = snap;
+  return snap;
 }
 
 /** Plugins that are both registered in code AND enabled in the DB. */
 export function getEnabledPlugins(type?: PluginType): RegisteredPlugin[] {
-  const enabledIds = enabledNames();
-  return listRegistered().filter(
-    (p) => (type ? p.manifest.type === type : true) && enabledIds.has(p.manifest.id),
-  );
+  const snap = getCatalogSnapshot();
+  if (!type) return snap.all;
+  return snap.byType.get(type) || EMPTY_PLUGIN_LIST;
 }
 
 export function getEnabledSourcePlugins(): RegisteredPlugin[] {
@@ -179,7 +275,7 @@ export function getEnabledSourcePlugins(): RegisteredPlugin[] {
  *  plugin id ("go-music-dl", the QQ/NetEase if-chain, ...) becomes "give me the
  *  enabled plugins that can do X". */
 export function getEnabledByCapability(cap: PluginCapability): RegisteredPlugin[] {
-  return getEnabledPlugins().filter((p) => p.manifest.capabilities.includes(cap));
+  return getCatalogSnapshot().byCap.get(cap) || EMPTY_CAP_LIST;
 }
 
 /** First enabled plugin declaring `cap`, or undefined. */
@@ -194,14 +290,15 @@ export function isCapabilityEnabled(cap: PluginCapability): boolean {
 }
 
 /** Read the stored config JSON for a plugin id (from the DB `plugins` row).
- *  只投影 name/enabled/config,避开 manifest 大 JSON 列;缓存策略同 enabledNames
- *  (total_changes 写版本探针 + 5s TTL)。getPluginConfig 每次返回新解析的对象,
+ *  只投影 name/enabled/config,避开 manifest 大 JSON 列;缓存策略同目录快照
+ *  (plugins 表级写版本 + 5s TTL)。getPluginConfig 每次返回新解析的对象,
  *  调用方修改返回值不会污染缓存。 */
 const CONFIG_SQL = "SELECT name, enabled, config FROM plugins WHERE name = ?";
 
 interface ConfigSnapshot {
-  version: number;
-  changes: number;
+  memVersion: number;
+  tableVersion: number;
+  totalChanges: number;
   at: number;
   enabled: boolean;
   raw: string;
@@ -211,20 +308,33 @@ const configCache = new Map<string, ConfigSnapshot>();
 /** 缓存后的原始 config JSON 串;插件未启用/不存在返回 null。 */
 export function getPluginConfigRaw(id: string): string | null {
   const now = Date.now();
-  const changes = dbChangeCount();
+  const mem = catalogVersion;
+  const total = totalChanges();
   const c = configCache.get(id);
   if (
     c &&
-    c.version === catalogVersion &&
-    c.changes === changes &&
+    c.memVersion === mem &&
+    c.totalChanges === total &&
     now - c.at < CATALOG_TTL_MS
   ) {
+    return c.enabled ? c.raw : null;
+  }
+  const table = pluginTableVersion();
+  if (
+    c &&
+    c.memVersion === mem &&
+    c.tableVersion === table &&
+    now - c.at < CATALOG_TTL_MS
+  ) {
+    // 无关表写入:plugins 表版本未变,仅刷新闸门/时间戳,复用缓存。
+    c.totalChanges = total;
+    c.at = now;
     return c.enabled ? c.raw : null;
   }
   const p = sqlite.prepare(CONFIG_SQL).get(id) as { enabled: number; config: string | null } | undefined;
   const enabled = Boolean(p?.enabled);
   const raw = p?.config || "{}";
-  configCache.set(id, { version: catalogVersion, changes, at: now, enabled, raw });
+  configCache.set(id, { memVersion: mem, tableVersion: table, totalChanges: total, at: now, enabled, raw });
   return enabled ? raw : null;
 }
 
