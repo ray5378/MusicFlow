@@ -82,6 +82,11 @@ describe("probeFile", () => {
     await expect(probeFile(join(DIR, "nope.mp3"))).rejects.toMatchObject({ code: "FETCH_FAILED" });
   });
 
+  it("路径是目录（非普通文件）→ 抛 FetchProbeError(FETCH_FAILED)", async () => {
+    await expect(probeFile(DIR)).rejects.toBeInstanceOf(FetchProbeError);
+    await expect(probeFile(DIR)).rejects.toMatchObject({ code: "FETCH_FAILED" });
+  });
+
   it("无法解析的垃圾文件 → 抛 FetchProbeError(INTEGRITY_FAILED)", async () => {
     expect(existsSync(JUNK)).toBe(true);
     await expect(probeFile(JUNK)).rejects.toMatchObject({ code: "INTEGRITY_FAILED" });

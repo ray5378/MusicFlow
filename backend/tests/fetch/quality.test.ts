@@ -162,6 +162,20 @@ describe("isFakeLossless", () => {
     expect(r.reason).toBe("effective 900kbps >= 700");
   });
 
+  it("meta 模式:encoder 未命中 / 缺失均不判假，reason 区分两种情形", () => {
+    const withEncoder = mk({
+      probed: { container: "flac", sampleRateHz: 44100, bitDepth: 16, encoder: "reference libFLAC 1.4.3" },
+    });
+    const r1 = isFakeLossless(withEncoder, cfgOf({ fakeLosslessDetect: "meta" }));
+    expect(r1.fake).toBe(false);
+    expect(r1.reason).toContain("未命中");
+
+    const noEncoder = mk({ probed: { container: "flac", sampleRateHz: 44100, bitDepth: 16 } });
+    const r2 = isFakeLossless(noEncoder, cfgOf({ fakeLosslessDetect: "meta" }));
+    expect(r2.fake).toBe(false);
+    expect(r2.reason).toContain("未提供 encoder");
+  });
+
   it("非无损容器不参与假无损判定", () => {
     const c = mk({ probed: { container: "mp3", bitrateKbps: 320 } });
     expect(isFakeLossless(c, cfgOf({ fakeLosslessDetect: "meta" })).fake).toBe(false);
@@ -193,6 +207,20 @@ describe("meetsFloor", () => {
     const r = meetsFloor(c, cfgOf());
     expect(r.ok).toBe(false);
     expect(r.reason).toBe("采样率 22050Hz 低于下限 44100Hz");
+  });
+
+  it("时长超上限 → 拒绝", () => {
+    const c = mk({ declared: { container: "mp3", bitrateKbps: 320, durationSec: 400, sampleRateHz: 44100 } });
+    const r = meetsFloor(c, cfgOf({ maxDurationSec: 300 }));
+    expect(r.ok).toBe(false);
+    expect(r.reason).toContain("长于上限");
+  });
+
+  it("采样率超上限 → 拒绝", () => {
+    const c = mk({ declared: { container: "mp3", bitrateKbps: 320, durationSec: 240, sampleRateHz: 96000 } });
+    const r = meetsFloor(c, cfgOf({ maxSampleRateHz: 48000 }));
+    expect(r.ok).toBe(false);
+    expect(r.reason).toContain("高于上限");
   });
 
   it("档位不够 → 拒绝", () => {

@@ -267,6 +267,22 @@ describe("ensureDownloadSource / findDownloadSource", () => {
     expect(row?.name).toBe("用户手工源");
     expect(row?.enabled).toBe(0); // 原样保留
   });
+
+  it("坏 JSON / 非对象 path / 非 local 行一律忽略：findDownloadSource 返回 null，ensure 新建", () => {
+    db.insert(mediaSources)
+      .values([
+        { id: "exm-bad-json", name: "坏 JSON", type: "local", enabled: 1, config: "{not-json" },
+        { id: "exm-bad-path", name: "坏 path", type: "local", enabled: 1, config: JSON.stringify({ path: 123 }) },
+        { id: "exm-web", name: "web", type: "web", enabled: 1, config: JSON.stringify({ path: "/MUSIC/__ex_bad__" }) },
+        { id: "exm-no-config", name: "空配置", type: "local", enabled: 1, config: "" },
+      ])
+      .run();
+
+    expect(findDownloadSource("/MUSIC/__ex_bad__")).toBeNull();
+    const r = ensureDownloadSource("/MUSIC/__ex_bad__");
+    expect(r.reusedExisting).toBe(false);
+    expect(r.created).toBe(true);
+  });
 });
 
 // ==================== 粗筛截断排序（2026-10-12 240「是你」查重 miss 修复） ====================

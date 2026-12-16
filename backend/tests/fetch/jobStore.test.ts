@@ -97,6 +97,74 @@ describe("createFetchJob / getFetchJob", () => {
   it("getFetchJob 不存在返回 null", () => {
     expect(getFetchJob("no-such-id")).toBeNull();
   });
+
+  it("旧任务 counts 缺归因三键 → 读取时按 items.errorCode 补算；已有归因或无失败原样保留", () => {
+    createFetchJob({ id: "job-legacy-attr", targets: {} });
+    const items: FetchJobItem[] = [
+      { id: "i1", targetId: "t1", status: "failed", attempts: 1, errorCode: "HTTP_404" },
+      { id: "i2", targetId: "t2", status: "failed", attempts: 1, errorCode: "BELOW_BAR" },
+      { id: "i3", targetId: "t3", status: "failed", attempts: 1, errorCode: "INTEGRITY_FAILED" },
+      { id: "i4", targetId: "t4", status: "done", attempts: 1 },
+    ];
+    const legacy = {
+      total: 4,
+      done: 1,
+      failed: 3,
+      skipped: 0,
+      added: 0,
+      updated: 0,
+      bytes: 0,
+      upstreamFailed: 0,
+      noEligibleResource: 0,
+      localFailed: 0,
+    };
+    db.update(fetchJobs)
+      .set({ countsJson: JSON.stringify(legacy), itemsJson: JSON.stringify(items) })
+      .where(eq(fetchJobs.id, "job-legacy-attr"))
+      .run();
+
+    let rec = getFetchJob("job-legacy-attr")!;
+    expect(rec.counts).toMatchObject({
+      failed: 3,
+      upstreamFailed: 1,
+      noEligibleResource: 1,
+      localFailed: 1,
+    });
+
+    // 已带非零归因 → 不再按 items 重算
+    const attributed = { ...legacy, upstreamFailed: 2, noEligibleResource: 0, localFailed: 1 };
+    db.update(fetchJobs)
+      .set({ countsJson: JSON.stringify(attributed) })
+      .where(eq(fetchJobs.id, "job-legacy-attr"))
+      .run();
+    rec = getFetchJob("job-legacy-attr")!;
+    expect(rec.counts).toMatchObject({
+      upstreamFailed: 2,
+      noEligibleResource: 0,
+      localFailed: 1,
+    });
+
+    // 无失败 → 直接返回
+    const noFail = {
+      ...legacy,
+      done: 4,
+      failed: 0,
+      upstreamFailed: 0,
+      noEligibleResource: 0,
+      localFailed: 0,
+    };
+    db.update(fetchJobs)
+      .set({ countsJson: JSON.stringify(noFail) })
+      .where(eq(fetchJobs.id, "job-legacy-attr"))
+      .run();
+    rec = getFetchJob("job-legacy-attr")!;
+    expect(rec.counts).toMatchObject({
+      failed: 0,
+      upstreamFailed: 0,
+      noEligibleResource: 0,
+      localFailed: 0,
+    });
+  });
 });
 
 describe("updateFetchJobStatus", () => {
@@ -357,6 +425,27 @@ describe("坏数据容错", () => {
         "upstreamFailed", "noEligibleResource", "localFailed",
       ].sort(),
     );
+  });
+
+  it("itemsJson 为对象 / countsJson 为数组 / null → 一律回落默认值", () => {
+    db.insert(fetchJobs)
+      .values({
+        id: "bad3",
+        targetsJson: "null",
+        itemsJson: "{}",
+        importsJson: "null",
+        configJson: "[]",
+        countsJson: "[]",
+        createdAt: "2026-03-01T00:00:00.000Z",
+        updatedAt: "2026-03-01T00:00:00.000Z",
+      })
+      .run();
+    const rec = getFetchJob("bad3")!;
+    expect(rec.targets).toEqual({});
+    expect(rec.items).toEqual([]);
+    expect(rec.imports).toEqual([]);
+    expect(rec.config).toEqual([]);
+    expect(rec.counts.failed).toBe(0);
   });
 });
 

@@ -187,6 +187,28 @@ describe("buildLibraryPlan — limit=0 快路径与明细路径统计等价", ()
     expect(fast.pending).toBe(1);
     expect(fast.pending).toBe(slow.pending);
   });
+
+  it("无写入时连续两次统计命中 5s 缓存（结果一致，total_changes 不变）", () => {
+    const cfg = resolveFetchConfig();
+    const a = buildLibraryPlan(cfg, { limit: 0 });
+    const b = buildLibraryPlan(cfg, { limit: 0 });
+    expect(b.total).toBe(a.total);
+    expect(b.attempted).toBe(a.attempted);
+    expect(b.cooled).toBe(a.cooled);
+    expect(b.pending).toBe(a.pending);
+  });
+
+  it("无 opts / 非法 limit / 空 songIds 数组 → 走快路径返回空计划", () => {
+    const a = buildLibraryPlan(resolveFetchConfig());
+    expect(a.items).toEqual([]);
+    expect(a.willEnqueue).toBe(0);
+    const b = buildLibraryPlan(resolveFetchConfig(), {
+      limit: Number.NaN,
+      songIds: [],
+    });
+    expect(b.items).toEqual([]);
+    expect(b.willEnqueue).toBe(0);
+  });
 });
 
 // ==================== 3) attempts 幂等 / reset ====================

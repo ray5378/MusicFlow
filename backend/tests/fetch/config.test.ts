@@ -11,6 +11,14 @@ import {
   resolveFetchConfig,
   validateFetchPaths,
 } from "../../src/services/fetch/config.js";
+import {
+  FETCH_CONFIG_KEY,
+  currentFetchConfig,
+  readFetchConfigOverride,
+  saveFetchConfigOverride,
+} from "../../src/services/fetch/configStore.js";
+import { _resetSettingsCacheForTest, setSetting } from "../../src/services/settings.js";
+import { sqlite } from "../../src/db/index.js";
 import { DEFAULT_NAMING_CONFIG } from "../../src/services/fetch/naming.js";
 import { DEFAULT_QUALITY_CONFIG } from "../../src/services/fetch/types.js";
 
@@ -179,5 +187,35 @@ describe("validateFetchPaths", () => {
   it("downloadRoot 位于 cacheRoot 之内 → 报错", () => {
     const r = validateFetchPaths(resolveFetchConfig({ downloadRoot: "/a/b", cacheRoot: "/a" }));
     expect(r.errors.join("|")).toContain("downloadRoot 位于 cacheRoot 之内");
+  });
+});
+
+describe("configStore — settings 覆盖项读取容错", () => {
+  it("无覆盖 / 坏 JSON / 非对象数组或 null → {}；合法对象 → 原样生效", () => {
+    sqlite.prepare("DELETE FROM settings WHERE key = ?").run(FETCH_CONFIG_KEY);
+    _resetSettingsCacheForTest();
+    try {
+      expect(readFetchConfigOverride()).toEqual({});
+      expect(currentFetchConfig()).toEqual(DEFAULT_FETCH_CONFIG);
+
+      setSetting(FETCH_CONFIG_KEY, "{broken-json");
+      expect(readFetchConfigOverride()).toEqual({});
+
+      setSetting(FETCH_CONFIG_KEY, "[1,2]");
+      expect(readFetchConfigOverride()).toEqual({});
+
+      setSetting(FETCH_CONFIG_KEY, "null");
+      expect(readFetchConfigOverride()).toEqual({});
+
+      setSetting(FETCH_CONFIG_KEY, JSON.stringify({ jobRetentionDays: 3 }));
+      expect(readFetchConfigOverride()).toEqual({ jobRetentionDays: 3 });
+      expect(currentFetchConfig().jobRetentionDays).toBe(3);
+
+      saveFetchConfigOverride({ jobRetentionDays: 5 });
+      expect(currentFetchConfig().jobRetentionDays).toBe(5);
+    } finally {
+      sqlite.prepare("DELETE FROM settings WHERE key = ?").run(FETCH_CONFIG_KEY);
+      _resetSettingsCacheForTest();
+    }
   });
 });

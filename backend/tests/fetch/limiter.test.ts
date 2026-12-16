@@ -196,4 +196,31 @@ describe("HostLimiter", () => {
     await hl.run("b", async () => undefined);
     expect(hl.hostCount).toBe(2);
   });
+
+  it("host 数达到上限(512)后继续新 host → 逐出最老 host，规模有界", async () => {
+    const hl = new HostLimiter(1, 0);
+    for (let i = 0; i < 513; i++) {
+      await hl.run(`h-${i}`, async () => undefined);
+    }
+    expect(hl.hostCount).toBe(512);
+  });
+
+  it("构造参数非法（0 / NaN）→ 归一到 perHost=1、minInterval=0 仍可运行", async () => {
+    const hl = new HostLimiter(0, Number.NaN);
+    await expect(hl.run("h", async () => 7)).resolves.toBe(7);
+    expect(hl.hostCount).toBe(1);
+  });
+
+  it("等待全局 Semaphore 额度时 abort → reject(AbortError)，同链后续任务照常执行", async () => {
+    const global = new Semaphore(1);
+    const held = await global.acquire();
+    const hl = new HostLimiter(1, 0, global);
+    const ac = new AbortController();
+    const p1 = hl.run("h", async () => "aborted", ac.signal);
+    const p2 = hl.run("h", async () => "next");
+    ac.abort();
+    await expect(p1).rejects.toBeInstanceOf(AbortError);
+    held();
+    await expect(p2).resolves.toBe("next");
+  });
 });

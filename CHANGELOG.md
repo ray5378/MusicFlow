@@ -2,6 +2,14 @@
 
 本文件记录各版本的主要变更。版本号遵循语义化版本，仅在打 `vX.Y.Z` tag 时由 CI 构建并发布（产物：Docker 镜像）。
 
+## [5.1.25] - 2026-12-16
+
+### Fix CI：后端传递依赖 semver 升级 + 下载/标签修复链覆盖率门禁补齐
+
+- **依赖安全（security 工作流）**：`backend/package-lock.json` 中 `semver` 由 `7.8.5` 升级到 `7.8.6`（修复 GHSA-rfgr-cjwv-66j6，jsonwebtoken / node-abi / sharp 共用的传递依赖；lockfile 版本号、resolved 与 integrity 同步更新，无新增直接依赖）。
+- **覆盖率门禁（ci 工作流 fetch-coverage-gate）**：补齐下载 / 标签修复链（`src/services/fetch/**`）单测缺口，新增 5 个测试文件（failureAttribution、attemptsLegacy、attemptsTableError、integritySpawnThrow、libraryStatsError）并在既有配置/探针/来源/任务台账/限流/完整性/统计/质量用例中追加边界分支；门禁实测 fetch 语句 92.17% → 93.07%、分支 83.25% → 84.21%（阈值 93% / 84%），54 个测试文件 / 1147 项通过。
+- **验证**：后端 `tsc --noEmit`、34 项守卫、`check-core`（251 文件）、`check-builtins`（19/19）、全量 `vitest run` 通过；发版 CI（security / ci / Version Guard / build-and-push 等）全绿。
+
 ## [5.1.24] - 2026-12-16
 
 ### Perf 内存优化：插件沙箱 worker 懒创建 + 空闲释放 / 空闲内存回收节流修正

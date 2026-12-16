@@ -238,4 +238,18 @@ describe("sha256Of / isDecodable 单元", () => {
     expect(r.ok).toBe(false);
     expect(r.timedOut).toBe(true);
   }, TMO.timeout);
+
+  it("isDecodable ffmpeg 不可执行（spawn error）→ ok=false、timedOut=false、带错误信息", async () => {
+    const prev = process.env.FFMPEG_PATH;
+    process.env.FFMPEG_PATH = join(DIR, "no-such-ffmpeg");
+    try {
+      const r = await isDecodable(MP3, 30_000);
+      expect(r.ok).toBe(false);
+      expect(r.timedOut).toBe(false);
+      expect(r.stderr.length).toBeGreaterThan(0);
+    } finally {
+      if (prev === undefined) delete process.env.FFMPEG_PATH;
+      else process.env.FFMPEG_PATH = prev;
+    }
+  }, TMO.timeout);
 });
