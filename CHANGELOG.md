@@ -2,6 +2,15 @@
 
 本文件记录各版本的主要变更。版本号遵循语义化版本，仅在打 `vX.Y.Z` tag 时由 CI 构建并发布（产物：Docker 镜像）。
 
+## [5.1.24] - 2026-12-16
+
+### Perf 内存优化：插件沙箱 worker 懒创建 + 空闲释放 / 空闲内存回收节流修正
+
+- **沙箱 worker 懒创建（P0）**：`SandboxedPluginRemote.init()` 不再在插件加载时 `new Worker`，只记录 init 入参；首次 `longRunning` 方法调用时才按需创建并初始化 worker 线程（启动失败仍回退主线程执行）。插件加载与普通交互调用不再连带常驻一条 worker 线程 + 独立 V8 堆/QuickJS WASM（240 实测 7 个常驻 worker 合计约 50–70MB RSS）。
+- **worker 空闲释放（P0）**：最后一次批量调用结束、无在途调用且空闲超过 `SANDBOX_WORKER_IDLE_MS`（默认 5 分钟）后主动释放 worker 线程（`dispose` 消息 + 兜底 `terminate`），下次 `longRunning` 调用自动重建；`isWorkerRunning()` 供观测。worker 异常退出/初始化超时同样清理会话并在下次调用按需重建。
+- **空闲回收节流修正（P1）**：`startIdleReclaimer()` 改为显式 `reclaimNow("idle")`（原漏传参数落到默认 `"manual"`，空闲时每分钟绕过 GC 5 分钟 / checkpoint 30 分钟节流，强行两次 GC + `wal_checkpoint(TRUNCATE)`）；`reclaimNow` 缺省 reason 保持 `"manual"`（兼容既有直接调用方/测试），手动立即回收仍由 `reclaimManual()` 显式传 `"manual"` 强制跳过。
+- **测试/验证**：新增 worker 懒创建/空闲释放用例与 idle 节流用例；后端 `tsc --noEmit`、定向测试与全量 `vitest run` 通过；240 热补丁重启后（`daily-rec-platform` 已加载但未起 worker）进程线程 18 → 12，`docker stats` 工作集 191.5 MiB → 104 MiB（VmRSS 189 MB → 139 MB），日志 ERROR/FATAL 0、`PRAGMA quick_check=ok`。
+
 ## [5.1.23] - 2026-12-16
 
 ### Perf 全仓扫描性能优化（fast-anything 全量触发：HTTP 读路径 / 歌单导出 / 启动 / 前端静态资源）

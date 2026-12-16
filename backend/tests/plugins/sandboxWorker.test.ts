@@ -129,6 +129,40 @@ describe("沙箱批量 worker 通道", () => {
     }
   });
 
+  it("worker 线程懒创建:加载与普通交互方法不建线程;首次 longRunning 调用才启动", async () => {
+    const { sandbox, impl } = await loadSandboxedPlugin("demo-worker", PLUGIN_CODE, makeEnv());
+    try {
+      const remote = (sandbox as any).workerRemote as { isWorkerRunning(): boolean };
+      expect(remote.isWorkerRunning()).toBe(false);
+      await impl.recommend({ baseUrl: "http://demo:18080", apiKey: "k" }, {});
+      expect(remote.isWorkerRunning()).toBe(false);
+      const out = await impl.search({ baseUrl: "http://demo:18080", apiKey: "k" }, { query: "lazy" });
+      expect(out.songs[0].title).toBe("hit-lazy");
+      expect(remote.isWorkerRunning()).toBe(true);
+    } finally {
+      sandbox.dispose();
+    }
+  });
+
+  it("worker 空闲超时后释放,下次 longRunning 调用自动重建", async () => {
+    process.env.SANDBOX_WORKER_IDLE_MS = "100";
+    const { sandbox, impl } = await loadSandboxedPlugin("demo-worker", PLUGIN_CODE, makeEnv());
+    try {
+      const remote = (sandbox as any).workerRemote as { isWorkerRunning(): boolean };
+      const first = await impl.search({ baseUrl: "http://demo:18080", apiKey: "k" }, { query: "a" });
+      expect(first.q).toBe("a");
+      expect(remote.isWorkerRunning()).toBe(true);
+      await new Promise((r) => setTimeout(r, 350));
+      expect(remote.isWorkerRunning()).toBe(false);
+      const second = await impl.search({ baseUrl: "http://demo:18080", apiKey: "k" }, { query: "b" });
+      expect(second.q).toBe("b");
+      expect(remote.isWorkerRunning()).toBe(true);
+    } finally {
+      delete process.env.SANDBOX_WORKER_IDLE_MS;
+      sandbox.dispose();
+    }
+  });
+
   it("SANDBOX_WORKER_DISABLE=1 时回退主线程(无 worker,批量方法照常)", async () => {
     process.env.SANDBOX_WORKER_DISABLE = "1";
     httpCalls = 0;

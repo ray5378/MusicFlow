@@ -70,6 +70,19 @@ describe("reclaimNow", () => {
     expect(typeof report.checkpoint).toBe("boolean");
   });
 
+  it("空闲回收(idle)遵守 GC/checkpoint 节流,不每分钟强行跳过", () => {
+    const first = reclaimNow("idle");
+    expect(first.reason).toBe("idle");
+    const second = reclaimNow("idle");
+    expect(second.gc).toBe(false);
+    expect(second.checkpoint).toBe(false);
+    // 缺省 reason 仍为 manual(兼容既有调用方);空闲调度器在 startIdleReclaimer
+    // 显式传 "idle",因此不会再把每分钟的空闲检查变成强制 GC/checkpoint。
+    const third = reclaimNow("idle");
+    expect(third.gc).toBe(false);
+    expect(third.checkpoint).toBe(false);
+  });
+
   it("survives a failing registered cleaner without blocking the rest", () => {
     registerCacheCleaner(() => { throw new Error("boom"); });
     const report = reclaimNow();

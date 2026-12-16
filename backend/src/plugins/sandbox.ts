@@ -1460,7 +1460,11 @@ export class SandboxedPlugin {
       impl[m] = (...args: any[]) => {
         const clean = STRIP_HOST_FIRST.has(m) ? args.slice(1) : args;
         // longRunningInMain:预算照拿(longRunning),但强制主线程 —— worker 下 jsenv 不可用
-        if (worker && this.manifest.longRunning?.[m] && !this.isLongRunningInMain(m)) return worker.invoke(m, clean, this.env.getConfig());
+        if (worker && this.manifest.longRunning?.[m] && !this.isLongRunningInMain(m)) {
+          // 沙箱重建后 worker 已随旧沙箱销毁:回退主线程执行(见 rebuild 注释)。
+          if (worker.isDisposed()) return this.invoke(m, clean);
+          return worker.invoke(m, clean, this.env.getConfig(), () => this.invoke(m, clean));
+        }
         if (SYNC_METHODS.has(m)) return this.invokeSync(m, clean);
         return this.invoke(m, clean);
       };
@@ -1515,19 +1519,28 @@ export function sandbox_makeEmptyResult(message: string, trace?: string[] | stri
 }
 /** 沙箱批量 worker 的宿主侧代理:持有 worker 线程,把 longRunning 批量方法调用发到
  *  worker 执行(插件计算不占主线程事件循环),host.* 调用由 worker 发回本代理用真实
- *  env 执行后回传。与 sandboxWorker.ts 配对(消息协议一致)。 */
+ *  env 执行后回传。与 sandboxWorker.ts 配对(消息协议一致)。
+ *
+ *  线程采用「懒创建 + 空闲释放」:init 只记录入参不建线程,首次 longRunning 方法调用
+ *  才创建并初始化 worker;最后一次调用结束空闲超过 SANDBOX_WORKER_IDLE_MS(默认 5 分钟)
+ *  后主动释放线程(下次调用按需重建)。避免插件加载后为偶尔一次的批量任务常驻一条
+ *  Node 线程 + 独立 V8 堆/QuickJS WASM(240 实测 7 个 worker 合计约 50-70MB RSS)。 */
 export class SandboxedPluginRemote {
   readonly id: string;
   private env: SandboxHostEnv;
-  private worker: Worker | null = null;
+  private session: WorkerSession | null = null;
+  private starting: Promise<WorkerSession> | null = null;
+  private code = "";
+  private expectedManifest?: PluginManifest;
   private seq = 0;
   private pendingInvoke = new Map<number, { resolve: (v: any) => void; reject: (e: any) => void }>();
-  private readyWait: Promise<void> | null = null;
-  private readyResolve: (() => void) | null = null;
-  private initWait: Promise<void> | null = null;
-  private initResolve: (() => void) | null = null;
-  private initReject: ((e: any) => void) | null = null;
+  /** 在途调用数(含等待 worker 启动):>0 时不得空闲释放。 */
+  private inflight = 0;
+  private idleTimer: ReturnType<typeof setTimeout> | null = null;
   private disposed = false;
+  /** 首次启动失败原因:置位后不再反复尝试拉起线程(后续 longRunning 直接回退主线程),
+   *  与旧版「加载期 init 失败永久回退主线程」语义一致。 */
+  private startFailedReason: string | null = null;
   /** 销毁时回调(loadSandboxedPlugin 注入:注销批量 worker 计数)。 */
   private onDispose: (() => void) | null = null;
 
@@ -1538,71 +1551,222 @@ export class SandboxedPluginRemote {
 
   setOnDispose(fn: () => void): void { this.onDispose = fn; }
 
-  /** 启动 worker 并完成插件 VM 初始化(等 ready + init-done)。 */
+  /** 记录 worker 初始化入参。不启动线程 —— 首次 longRunning 方法调用时按需创建并初始化
+   *  (插件加载本身不再为每个声明了 longRunning 的插件常驻一条线程)。 */
   async init(code: string, expectedManifest?: PluginManifest): Promise<void> {
-    if (this.initWait) return this.initWait;
-    this.readyWait = new Promise<void>((r) => { this.readyResolve = r; });
-    this.initWait = new Promise<void>((r, j) => { this.initResolve = r; this.initReject = j; });
-
-    const here = dirname(fileURLToPath(import.meta.url));
-    const workerPath = existsSync(join(here, "sandboxWorker.js"))
-      ? join(here, "sandboxWorker.js")
-      : join(here, "sandboxWorker.ts");
-    const w = new Worker(workerPath);
-    this.worker = w;
-    // 不阻止宿主进程退出(测试/关闭时无需等待 worker)。
-    w.unref();
-    w.on("message", (msg: any) => this.onMessage(msg));
-    w.on("error", (e: Error) => {
-      this.failAll(`沙箱 worker 错误: ${e?.message || e}`);
-      this.initReject?.(e);
-    });
-    w.on("exit", (code) => {
-      if (code !== 0 && !this.disposed) this.failAll(`沙箱 worker 异常退出(code=${code})`);
-    });
-
-    const timer = setTimeout(() => this.initReject?.(new Error("沙箱 worker 初始化超时")), 20000);
-    try {
-      await this.readyWait; // worker 启动就绪
-      w.postMessage({ type: "init", id: this.id, code, expectedManifest, permissions: expectedManifest?.permissions || this.env.permissions || [] });
-      await this.initWait;  // VM init 完成
-      clearTimeout(timer);
-    } catch (e) {
-      clearTimeout(timer);
-      try { w.terminate(); } catch { /* ignore */ }
-      throw e;
-    }
+    this.code = code;
+    this.expectedManifest = expectedManifest;
   }
 
-  /** 调用 worker 里的批量方法。config 随消息携带(worker 侧 refreshConfig 同步可读)。 */
-  async invoke(method: string, args: any[], config?: Record<string, any>): Promise<any> {
-    if (!this.worker) throw new Error("沙箱 worker 未初始化");
-    const invokeId = ++this.seq;
-    return new Promise((resolve, reject) => {
-      this.pendingInvoke.set(invokeId, { resolve, reject });
-      this.worker!.postMessage({ type: "invoke", invokeId, method, args, config: config || {} });
-    });
+  /** 是否已永久销毁(用于重建后回退主线程执行)。 */
+  isDisposed(): boolean { return this.disposed; }
+
+  /** 当前是否有存活的批量 worker 线程(供诊断/测试观测;懒创建前为 false)。 */
+  isWorkerRunning(): boolean { return this.session !== null; }
+
+  /** 调用 worker 里的批量方法。config 随消息携带(worker 侧 refreshConfig 同步可读)。
+   *  fallback:worker 启动失败时回退主线程执行(与旧版加载期 init 失败回退语义一致);
+   *  仅启动阶段失败才回退,插件方法自身抛错不重试(避免重复执行)。 */
+  async invoke(
+    method: string,
+    args: any[],
+    config?: Record<string, any>,
+    fallback?: () => Promise<any>,
+  ): Promise<any> {
+    if (this.disposed) throw new Error("沙箱 worker 已销毁");
+    this.cancelIdle();
+    this.inflight++;
+    try {
+      let session: WorkerSession;
+      try {
+        session = await this.ensureWorker();
+      } catch (e: any) {
+        const reason = e?.message || String(e);
+        const first = this.startFailedReason === null;
+        if (fallback && !this.disposed) {
+          this.startFailedReason = reason;
+          if (first) {
+            sandboxLog(this.id)("WARN", "批量 worker 启动失败，longRunning 方法回退主线程执行", { err: reason });
+          }
+          return await fallback();
+        }
+        throw e;
+      }
+      if (this.disposed) throw new Error("沙箱 worker 已销毁");
+      if (this.session !== session) throw new Error("沙箱 worker 已释放");
+      const invokeId = ++this.seq;
+      return await new Promise<any>((resolve, reject) => {
+        this.pendingInvoke.set(invokeId, { resolve, reject });
+        try {
+          session.worker.postMessage({ type: "invoke", invokeId, method, args, config: config || {} });
+        } catch (e) {
+          this.pendingInvoke.delete(invokeId);
+          reject(e);
+        }
+      });
+    } finally {
+      this.inflight--;
+      if (this.inflight === 0) this.armIdle();
+    }
   }
 
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    this.cancelIdle();
     this.failAll("沙箱 worker 已销毁");
+    const session = this.session;
+    this.session = null;
+    if (session) {
+      session.closing = true;
+      if (session.timer) { clearTimeout(session.timer); session.timer = null; }
+      try { session.worker.postMessage({ type: "dispose" }); } catch { /* ignore */ }
+      const w = session.worker;
+      const t = setTimeout(() => { try { w.terminate(); } catch { /* ignore */ } }, 50);
+      t.unref?.();
+    }
     try { this.onDispose?.(); } catch { /* ignore */ }
-    try { this.worker?.postMessage({ type: "dispose" }); } catch { /* ignore */ }
-    setTimeout(() => { try { this.worker?.terminate(); } catch { /* ignore */ } }, 50);
   }
 
   // ---------- 内部 ----------
 
-  private onMessage(msg: any): void {
+  private workerIdleMs(): number {
+    const v = Number(process.env.SANDBOX_WORKER_IDLE_MS);
+    return Number.isFinite(v) && v > 0 ? Math.max(100, v) : 5 * 60 * 1000;
+  }
+
+  private cancelIdle(): void {
+    if (this.idleTimer) { clearTimeout(this.idleTimer); this.idleTimer = null; }
+  }
+
+  private armIdle(): void {
+    this.cancelIdle();
+    if (this.disposed || this.inflight > 0 || !this.session) return;
+    this.idleTimer = setTimeout(() => {
+      this.idleTimer = null;
+      this.releaseIdleWorker();
+    }, this.workerIdleMs());
+    this.idleTimer.unref?.();
+  }
+
+  /** 空闲释放:终止 worker 线程、释放独立 V8 堆与 QuickJS WASM;下次调用自动重建。 */
+  private releaseIdleWorker(): void {
+    if (this.disposed || this.inflight > 0) return;
+    const session = this.session;
+    if (!session) return;
+    this.session = null;
+    session.closing = true;
+    if (session.timer) { clearTimeout(session.timer); session.timer = null; }
+    sandboxLog(this.id)("INFO", `批量 worker 空闲释放(闲置 ${Math.round(this.workerIdleMs() / 1000)}s，下次批量调用按需重建)`);
+    try { session.worker.postMessage({ type: "dispose" }); } catch { /* ignore */ }
+    const w = session.worker;
+    const t = setTimeout(() => { try { w.terminate(); } catch { /* ignore */ } }, 50);
+    t.unref?.();
+  }
+
+  private ensureWorker(): Promise<WorkerSession> {
+    if (this.disposed) return Promise.reject(new Error("沙箱 worker 已销毁"));
+    if (this.startFailedReason !== null) return Promise.reject(new Error(`沙箱 worker 启动失败: ${this.startFailedReason}`));
+    if (this.session) return Promise.resolve(this.session);
+    if (!this.starting) {
+      this.starting = this.startWorker().finally(() => { this.starting = null; });
+    }
+    return this.starting;
+  }
+
+  private spawnSession(): WorkerSession {
+    const here = dirname(fileURLToPath(import.meta.url));
+    const workerPath = existsSync(join(here, "sandboxWorker.js"))
+      ? join(here, "sandboxWorker.js")
+      : join(here, "sandboxWorker.ts");
+    const w = new Worker(workerPath);
+    // 不阻止宿主进程退出(测试/关闭时无需等待 worker)。
+    w.unref();
+    const mkSignal = () => {
+      let resolve!: () => void;
+      let reject!: (e: Error) => void;
+      const promise = new Promise<void>((res, rej) => { resolve = res; reject = rej; });
+      promise.catch(() => { /* 由 await 方捕获;此处避免未处理 rejection 告警 */ });
+      return { promise, resolve, reject };
+    };
+    const session: WorkerSession = {
+      worker: w,
+      ready: mkSignal(),
+      init: mkSignal(),
+      timer: null,
+      closing: false,
+    };
+    w.on("message", (msg: any) => this.onMessage(session, msg));
+    w.on("error", (e: Error) => this.handleWorkerGone(session, `沙箱 worker 错误: ${e?.message || e}`, false));
+    w.on("exit", (code) => {
+      if (session.closing) return;
+      this.handleWorkerGone(session, code === 0 ? "沙箱 worker 已退出" : `沙箱 worker 异常退出(code=${code})`, false);
+    });
+    return session;
+  }
+
+  private async startWorker(): Promise<WorkerSession> {
+    if (this.disposed) throw new Error("沙箱 worker 已销毁");
+    if (!this.code) throw new Error("沙箱 worker 未初始化");
+    const session = this.spawnSession();
+    const w = session.worker;
+    session.timer = setTimeout(() => {
+      this.handleWorkerGone(session, "沙箱 worker 初始化超时", true);
+    }, 20000);
+    session.timer.unref?.();
+    try {
+      await session.ready.promise; // worker 线程启动就绪
+      if (this.disposed) throw new Error("沙箱 worker 已销毁");
+      w.postMessage({
+        type: "init",
+        id: this.id,
+        code: this.code,
+        expectedManifest: this.expectedManifest,
+        permissions: this.expectedManifest?.permissions || this.env.permissions || [],
+      });
+      await session.init.promise; // VM init 完成
+      if (this.disposed) throw new Error("沙箱 worker 已销毁");
+      if (session.timer) { clearTimeout(session.timer); session.timer = null; }
+      this.session = session;
+      return session;
+    } catch (e) {
+      if (session.timer) { clearTimeout(session.timer); session.timer = null; }
+      session.closing = true;
+      try { w.terminate(); } catch { /* ignore */ }
+      if (this.session === session) this.session = null;
+      throw e;
+    }
+  }
+
+  /** worker 错误/退出/初始化超时统一处理:拒绝等待中的 ready/init、结算在途调用、清空会话,
+   *  下次调用会自动重建线程。 */
+  private handleWorkerGone(session: WorkerSession, reason: string, terminate: boolean): void {
+    if (session.closing) return;
+    session.closing = true;
+    const err = new Error(reason);
+    session.ready.reject(err);
+    session.init.reject(err);
+    if (session.timer) { clearTimeout(session.timer); session.timer = null; }
+    const active = this.session === session;
+    if (active) {
+      this.session = null;
+      this.cancelIdle();
+      this.failAll(reason);
+    }
+    if (terminate) { try { session.worker.terminate(); } catch { /* ignore */ } }
+    if (active && !this.disposed) {
+      sandboxLog(this.id)("WARN", `${reason}，已释放批量 worker（下次调用按需重建）`);
+    }
+  }
+
+  private onMessage(session: WorkerSession, msg: any): void {
     switch (msg.type) {
       case "ready":
-        this.readyResolve?.();
+        session.ready.resolve();
         break;
       case "init-done":
-        if (msg.ok) this.initResolve?.();
-        else this.initReject?.(new Error(msg.error || "沙箱 worker 初始化失败"));
+        if (msg.ok) session.init.resolve();
+        else session.init.reject(new Error(msg.error || "沙箱 worker 初始化失败"));
         break;
       case "invoke-result": {
         const p = this.pendingInvoke.get(msg.invokeId);
@@ -1619,7 +1783,7 @@ export class SandboxedPluginRemote {
         break;
       }
       case "host-call": {
-        this.dispatchHostCall(msg.callId, msg.name, msg.args).catch(() => { /* dispatch 内已兜底 */ });
+        this.dispatchHostCall(session, msg.callId, msg.name, msg.args).catch(() => { /* dispatch 内已兜底 */ });
         break;
       }
       default:
@@ -1627,7 +1791,11 @@ export class SandboxedPluginRemote {
     }
   }
 
-  private async dispatchHostCall(callId: number, name: string, args: any[]): Promise<void> {
+  private async dispatchHostCall(session: WorkerSession, callId: number, name: string, args: any[]): Promise<void> {
+    const reply = (msg: any) => {
+      if (session.closing) return;
+      try { session.worker.postMessage(msg); } catch { /* ignore */ }
+    };
     try {
       const [m, sub] = name.split(".");
       const env = this.env as any;
@@ -1645,9 +1813,9 @@ export class SandboxedPluginRemote {
         case "notify": value = await env.notify[sub](...args); break;
         default: throw new Error(`未知 host 能力: ${name}`);
       }
-      this.worker?.postMessage({ type: "host-result", callId, ok: true, value });
+      reply({ type: "host-result", callId, ok: true, value });
     } catch (e: any) {
-      this.worker?.postMessage({ type: "host-result", callId, ok: false, error: String((e && e.message) || e) });
+      reply({ type: "host-result", callId, ok: false, error: String((e && e.message) || e) });
     }
   }
 
@@ -1655,6 +1823,14 @@ export class SandboxedPluginRemote {
     for (const [, p] of this.pendingInvoke) p.reject(new Error(reason));
     this.pendingInvoke.clear();
   }
+}
+
+interface WorkerSession {
+  worker: Worker;
+  ready: { promise: Promise<void>; resolve: () => void; reject: (e: Error) => void };
+  init: { promise: Promise<void>; resolve: () => void; reject: (e: Error) => void };
+  timer: ReturnType<typeof setTimeout> | null;
+  closing: boolean;
 }
 
 // 通用常量:并行开关的 key 与 scheduleFields.BATCH_PARALLEL_FIELD.key 保持一致。
@@ -1666,11 +1842,13 @@ function parallelEnabled(config: Record<string, any> | undefined): boolean {
 }
 
 /** 加载沙箱插件:返回 manifest(与 plugin.json 校验过)与 impl 门面。
- *  插件声明了 longRunning 批量方法时,额外启动批量 worker(挂到 sandbox,dispose 联动),
+ *  插件声明了 longRunning 批量方法时,额外挂接批量 worker 代理(dispose 联动),
  *  这些方法由 worker 线程执行——worker 线程是为**线程隔离**而建(主进程事件循环不卡),
  *  不因并行开关而省略;但是否把该 worker 计入全局并发上限(registerBatchWorker)由插件
  *  配置 `batchParallel` 门控:默认关 → 不提升并发,所有批量任务统一排队串行;
- *  开 → 该插件被计入并发,可与其它的并行(利用多核)。SANDBOX_WORKER_DISABLE=1 可关。 */
+ *  开 → 该插件被计入并发,可与其它的并行(利用多核)。SANDBOX_WORKER_DISABLE=1 可关。
+ *  worker 线程为懒创建:加载时只登记代理,首次 longRunning 方法调用才起线程;
+ *  空闲超过 SANDBOX_WORKER_IDLE_MS(默认 5 分钟)自动释放线程、下次调用重建。 */
 export async function loadSandboxedPlugin(
   id: string,
   code: string,
@@ -1692,9 +1870,11 @@ export async function loadSandboxedPlugin(
       // 延迟拿批量闸(避免 sandbox.ts 顶层拉入 batchPacer→settings→db 的模块链,worker 里会重复开 DB)。
       const pacer = await import("../services/plugin/batchPacer.js");
       worker.setOnDispose(() => { try { pacer.unregisterBatchWorker(id); } catch { /* ignore */ } });
+      // 只记录 init 入参,不启动线程:首次 longRunning 方法调用时才懒创建 worker 线程,
+      // 空闲超时后释放(见 SandboxedPluginRemote.invoke / releaseIdleWorker)。
       await worker.init(code, expectedManifest);
       // 并发注册由配置门控:默认关 → 不提升并发上限(全部任务排队串行);
-      // 开 → 该插件计入并发,可与其它的并行(幂等)。worker 线程仍为隔离而建。
+      // 开 → 该插件计入并发,可与其它的并行(幂等)。与线程是否已创建无关。
       if (parallelEnabled(env.getConfig())) pacer.registerBatchWorker(id);
       sandbox.attachWorker(worker);
     } catch (e: any) {

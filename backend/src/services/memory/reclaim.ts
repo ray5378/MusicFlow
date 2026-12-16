@@ -167,7 +167,9 @@ let lastReclaimReport: ReclaimReport | null = null;
 /** 执行一轮完整回收(手动「立即回收」与空闲定时器共用)。返回含回收前后内存的报告。
  *  手动回收强制跳过 GC/checkpoint 节流:空闲回收只在空闲时跑,活跃服务器上
  *  heapUsed 很小但批量任务(每日同步等)会把 V8 提交页顶高且迟迟不回落,
- *  用户点「立即回收」应当真的把内存压回来。 */
+ *  用户点「立即回收」应当真的把内存压回来。
+ *  缺省仍为 "manual"(兼容既有直接调用方/测试);空闲调度器必须显式传 "idle"
+ *  (见 startIdleReclaimer),否则会每分钟绕过节流强行 GC + WAL checkpoint。 */
 export function reclaimNow(reason: "idle" | "manual" = "manual"): ReclaimReport {
   const memBefore = getMemorySnapshot();
   const force = reason === "manual";
@@ -226,7 +228,7 @@ export function startIdleReclaimer(): void {
     if (running) return;
     running = true;
     try {
-      if (isIdle()) reclaimNow();
+      if (isIdle()) reclaimNow("idle");
     } catch (e: any) {
       log.error("空闲回收出错", { err: e?.message || e });
     } finally {
