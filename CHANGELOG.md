@@ -2,6 +2,18 @@
 
 本文件记录各版本的主要变更。版本号遵循语义化版本，仅在打 `vX.Y.Z` tag 时由 CI 构建并发布（产物：Docker 镜像）。
 
+## [5.1.27] - 2026-12-16
+
+### Perf/Fix 插件系统加固与性能改造（安全加固 / 目录缓存版本化 / 资源治理 / 热重载增量）
+
+- **安全加固**：`registryCatalog.installPlugin` 下载体 50MB 上限（流式限长）、`tar` 成员名校验（拒绝绝对路径/`..`/空名）、解包后递归拒绝符号链接/硬链接、旧目录备份 + 原子替换/失败恢复；`discovery.makeFsApi` 逐段 `lstat` 拒绝符号链接逃逸（含文件已存在时 `realpath` 复核）；`health.flushDirty` 落库失败放回 dirty 并按 800ms→2s→…→60s 指数退避重试，不丢数据。
+- **目录/配置缓存（registry.ts）**：新增 `plugin_catalog_meta` + `plugins` 表级写版本触发器（`IF NOT EXISTS` 惰性建表，失败安全回退），以 `total_changes()` 廉价快闸门避免每次读查元数据表；目录/配置/能力索引按版本缓存并冻结返回，无关表写入不再使缓存失效；`pluginCatalogToken()` 语义保持。
+- **沙箱参数与配置刷新（sandbox.ts/discovery.ts/sandboxWorker.ts）**：`invoke/invokeSync` 小参数（≤1024 字符）保持字面量快路径、大参数改经全局 `__mfCallArgs` 槽一次 `JSON.parse`（不再拼进源码）；`refreshConfig` 优先用 `getConfigRaw()` 原始串比较，未变化跳过整份配置 `jsToHandle` 重建（无 `getConfigRaw` 的旧 env 回退原路径）。
+- **清单单一来源与校验（types.ts/discovery.ts）**：`PLUGIN_TYPES`（12）/`PLUGIN_CAPABILITIES`（34）常量派生类型与 `VALID_TYPES`/`VALID_CAPS`；显式区分内置专用类型（`core`/`playerPage`）与内置专用能力（`renderer`/`metadataProvider`/`songGroup` 等 10 项），外置 manifest 声明时给出明确拒绝原因；`validateManifest` 增加 `configSchema` 结构校验（对象、key 非空唯一、type 属 11 种合法值）。
+- **资源治理**：`host.jsenv` 子环境上限（默认 16，`MF_MAX_JSENV_ENVS`）+ `disposeAll()`；`host.command` 常驻进程/并发命令上限（默认 8，`MF_MAX_PLUGIN_PROCS`）、`stdio: "ignore"`、`dispose()` 强杀；`host.net`/`host.ws` socket 上限（默认 32，`MF_MAX_PLUGIN_SOCKETS`）与 `dispose()` 关闭释放；`SandboxedPlugin.dispose()` 统一联动 `env.dispose()`。
+- **热重载增量**：watcher 忽略以 `.` 开头的隐藏/暂存路径（`.install-*`、`.DS_Store`），只收集本次变更的插件目录 id 并以 `discoverExternalPlugins(..., { reload, lazy, only })` 增量重载，其它已加载插件保持沙箱不动；`scheduleFields` 注入配置字段改为逐项克隆，避免共享对象引用。
+- **测试/验证**：新增 `manifestLists.test.ts`、`resourceGovernance.test.ts`，扩充 `registryCache`/`sandbox`/`scheduleFields`/`hostCaps`/`registryCatalog`/`health`/`pluginHotReloadFiles`/`discovery` 用例；全量插件测试 63 文件 792 项通过，后端 `tsc --noEmit` 通过；基准 `getEnabledByCapability` ~3.5µs→~0.4–0.55µs、20KB 参数 ~1.39ms→~1.0ms、fast-anything 同 workload `outcome=measured`/`profile=true`（session `mxqamw09-05e837c656`，2.35s→2.31s）；全量后端 vitest 与 34 项守卫通过。
+
 ## [5.1.26] - 2026-12-16
 
 ### Fix 关闭首页推荐时不再显示「平台精选后台准备中」占位
