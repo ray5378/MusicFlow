@@ -206,7 +206,7 @@ export const seekLog = createLogger("Peer");
 
 export const RECOMMEND_CACHE_TTL_MS = 5 * 60_000;
 
-export const recommendCache = new Map<string, { ts: number; channels: any[] }>();
+export const recommendCache = new Map<string, { ts: number; channels: any[]; disabled?: boolean }>();
 /**
  * POST /v1/stream/probe 单批最大歌曲数。
  * 原为 5(只够客户端 _probeWindow=3 用);客户端现在会在「单曲临近结束」时
@@ -218,6 +218,13 @@ export const MAX_PROBE_BATCH = 20;
 
 export function clearRecommendCache(): void {
   recommendCache.clear();
+  // 同步清理聚合缓存落库行:插件配置变更(如关闭/重新开启首页推荐)后必须让
+  // /v1/recommend 立刻重新判定,不能等 5min TTL 或从 DB 回灌旧结果。
+  try {
+    sqlite.prepare("DELETE FROM settings WHERE key LIKE 'recommend.aggCache.%'").run();
+  } catch {
+    /* settings 表尚未初始化(单测早期)时忽略 */
+  }
 }
 // 空闲内存回收时一并清空(经注册回调,避免 reclaim 与路由层循环依赖)。
 

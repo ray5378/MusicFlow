@@ -159,6 +159,13 @@ export interface PluginManifest {
   homePlaylistIds?: Array<{ id: string; name: string; showOnHomeKey: string; positionKey: string }>;
   /** Source plugins only: prefix used to tag daily-recommend imported playlists. */
   recommendPrefix?: string;
+  /** 推荐插件专用(可选):「首页推荐被配置关闭」的判定规则 —— 配置项 `key` 的值为
+   *  数组时包含 `values` 任一项(或标量等于其中一项)即视为关闭。核心据此在
+   *  GET /v1/recommend 同步返回 { channels: [], disabled: true }(不再走冷启动
+   *  pending 轮询与后台失败退避),首页不显示「平台精选后台准备中」占位。
+   *  插件也可在 recommend() 运行时返回 { channels: [], disabled: true } 表达同一语义。
+   *  核心只读该声明,不写死插件名或配置键。 */
+  recommendDisabledWhen?: { key: string; values: string[] };
   minAppVersion?: string;
   /** 方法级长耗时预算(毫秒):声明的方法在沙箱调用时使用该预算而非默认 15s。
    *  用于拉取平台/外网歌单等慢网络操作(如 go-music-dl 的 runDailyJob/playlistSongs)。

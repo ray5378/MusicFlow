@@ -71,12 +71,12 @@
     </section>
 
     <!-- 平台精选加载失败提示 -->
-    <div v-if="recommendError && platformGroups.length === 0" class="recommend-error">
+    <div v-if="recommendError && !recommendDisabled && platformGroups.length === 0" class="recommend-error">
       <MfIcon name="TriangleAlert" :size="16" /> {{ t('home.recommendError') }}
     </div>
 
     <!-- 平台精选冷启动占位(后端后台拉取中;数据到位自动填充,不阻塞其它分区) -->
-    <div v-if="recommendPending && platformGroups.length === 0" class="recommend-error recommend-pending">
+    <div v-if="recommendPending && !recommendDisabled && platformGroups.length === 0" class="recommend-error recommend-pending">
       <MfIcon name="RefreshCw" :size="16" class="spinning" /> {{ t('home.recommendPending') }}
     </div>
 
@@ -512,6 +512,9 @@ async function loadHomeConfig() {
 // 占位提示(recommendPending)。重试耗尽仍无内容 → 置 recommendError 给出诊断提示
 // (改造前后端会因 15s/150s 超时进入 catch 显示该提示,不能让这条路径静默消失)。
 const recommendPending = ref(false);
+// 插件配置显式关闭首页推荐(如 go-music-dl「关闭首页推荐」):后端返回 disabled:true,
+// 此时是稳态关闭而非后台准备中 —— 停止轮询,也不显示 pending/error 提示。
+const recommendDisabled = ref(false);
 let recommendRetryTimer: ReturnType<typeof setTimeout> | null = null;
 let recommendRetryCount = 0;
 const RECOMMEND_RETRY_MS = 8000;
@@ -532,6 +535,17 @@ async function loadRecommend() {
     recommendChannels.value = res.data.channels || [];
     recommendProviderId.value = res.data.providerId || "";
     recommendError.value = false;
+    const disabled = res.data?.disabled === true;
+    recommendDisabled.value = disabled;
+    if (disabled) {
+      recommendPending.value = false;
+      recommendRetryCount = 0;
+      if (recommendRetryTimer) {
+        clearTimeout(recommendRetryTimer);
+        recommendRetryTimer = null;
+      }
+      return;
+    }
     const pending = !!res.data?.pending && recommendChannels.value.length === 0;
     recommendPending.value = pending;
     if (pending) {
@@ -686,6 +700,9 @@ onActivated(() => {
   // 首次进入:下半屏由 onMounted 排期,这里不得抢跑(抢跑会让「延迟拉」当场失效)。
   if (!lowerStarted) return;
   if (localRandomChannels.value.length === 0) void loadLocalRandom();
+  // 返回首页时刷新平台精选:插件配置可能在后台页被改为「关闭/开启首页推荐」,
+  // 保持分区与后端 disabled/channels 状态一致(后端有缓存,命中时秒回)。
+  void loadRecommend();
 });
 
 onMounted(async () => {

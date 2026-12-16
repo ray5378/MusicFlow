@@ -9,6 +9,7 @@ import {
   adminMiddleware,
   apiError,
   apiErrorStatus,
+  clearRecommendCache,
   collectRegistryGroups,
   db,
   discoverRenderers,
@@ -120,6 +121,9 @@ app.put("/v1/plugins/:id", adminMiddleware, async (c) => {
     name: typeof body.name === "string" ? body.name : p.name,
     updatedAt: new Date().toISOString(),
   }).where(eq(plugins.id, p.id)).run();
+  // 插件配置变更(如 go-music-dl 勾选/取消「关闭首页推荐」、改首页平台或数量)后
+  // 立即清空平台精选聚合缓存,避免首页继续命中旧的 5min 缓存/pending 占位。
+  if (body.config !== undefined) clearRecommendCache();
   // 并行开关实时联动:该插件参与批量任务队列 && 「允许并行执行」切换
   // → 同步批量并发上限(register/unregisterBatchWorker 幂等,无需重启,重复保存不重复计)。
   // 内置与外置、声明与否 longRunning 一律按批量能力(isBatchCapable)纳入。
@@ -185,6 +189,7 @@ app.put("/v1/plugins/:id/reset-config", adminMiddleware, (c) => {
     .set({ config: JSON.stringify(fresh), updatedAt: new Date().toISOString() })
     .where(eq(plugins.id, p.id))
     .run();
+  clearRecommendCache();
   return c.json({ success: true, config: fresh });
 });
 
@@ -215,6 +220,7 @@ app.put("/v1/plugins/:id/toggle", adminMiddleware, (c) => {
   const forcedOn = builtinRenderer || BUILTIN_PLAYER_PAGE_IDS.has(p.id) || BUILTIN_PLAYER_PAGE_IDS.has(p.name);
   const nextEnabled = forcedOn ? 1 : (p.enabled ? 0 : 1);
   db.update(plugins).set({ enabled: nextEnabled }).where(eq(plugins.id, p.id)).run();
+  clearRecommendCache();
   return c.json({ success: true });
 });
 // 删除插件(仅外置插件;内置核心插件不可删除)。删除目录 + 释放沙箱 + 反注册 + 删 DB 行。

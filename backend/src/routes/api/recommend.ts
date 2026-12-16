@@ -56,7 +56,7 @@ const AGG_CACHE_PREFIX = "recommend.aggCache.";
 const AGG_CACHE_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 
 /** 内存 miss → 读 DB 回灌(不回写内存:PK 点查微秒级,避免旧值长驻)。 */
-function readAggCacheDb(cacheKey: string): { ts: number; channels: any[] } | null {
+function readAggCacheDb(cacheKey: string): { ts: number; channels: any[]; disabled?: boolean } | null {
   try {
     const row = sqlite
       .prepare("SELECT value FROM settings WHERE key = ?")
@@ -64,7 +64,9 @@ function readAggCacheDb(cacheKey: string): { ts: number; channels: any[] } | nul
     if (!row?.value) return null;
     const parsed = JSON.parse(String(row.value));
     if (!parsed || typeof parsed.ts !== "number" || !Array.isArray(parsed.channels)) return null;
-    return { ts: parsed.ts, channels: parsed.channels };
+    return parsed.disabled === true
+      ? { ts: parsed.ts, channels: parsed.channels, disabled: true }
+      : { ts: parsed.ts, channels: parsed.channels };
   } catch (e: any) {
     log.warn("聚合缓存回灌失败", { err: e?.message || e });
     return null;
@@ -76,7 +78,7 @@ function readAggCacheDb(cacheKey: string): { ts: number; channels: any[] } | nul
  *  列名必须是 settings 表的真实列 `updated_at` —— 写成 drizzle 属性名 updatedAt 会在
  *  prepare 阶段抛 no such column,被下方 catch 静默吞掉,表现为「看似落库成功、
  *  实则从未写入」(2026-10-15 复查发现的缺陷)。 */
-function writeAggCache(cacheKey: string, entry: { ts: number; channels: any[] }): void {
+function writeAggCache(cacheKey: string, entry: { ts: number; channels: any[]; disabled?: boolean }): void {
   recommendCache.set(cacheKey, entry);
   try {
     sqlite
@@ -94,49 +96,112 @@ function writeAggCache(cacheKey: string, entry: { ts: number; channels: any[] })
   }
 }
 
+/** 判断插件配置是否声明「首页推荐已关闭」。规则由 manifest.recommendDisabledWhen
+ *  提供(配置键 + 哨兵值数组),核心不写死插件名或配置键。 */
+function isRecommendDisabledByManifest(manifest: any, config: any): boolean {
+  const rule = manifest?.recommendDisabledWhen;
+  if (!rule || typeof rule.key !== "string" || !Array.isArray(rule.values) || rule.values.length === 0) {
+    return false;
+  }
+  const v = config?.[rule.key];
+  if (Array.isArray(v)) return rule.values.some((x: any) => v.includes(x));
+  return v !== undefined && rule.values.includes(v);
+}
+
+/** 参与 /v1/recommend 聚合、且实际可调用 recommend() 的插件注册列表。 */
+function recommendProviderList(
+  providerId: string,
+  rp: ReturnType<typeof firstEnabledByCapability>,
+  rpList: any[],
+): any[] {
+  const list: any[] = [];
+  if (rp && typeof rp.impl?.recommend === "function") list.push(rp);
+  for (const p of rpList) {
+    if (p?.manifest?.id !== providerId && typeof p?.impl?.recommend === "function") list.push(p);
+  }
+  return list;
+}
+
+/** 主推荐插件是否已在配置中声明关闭(用于冷启动同步返回 disabled,避免首页
+ *  先闪一下「平台精选后台准备中」占位)。 */
+function primaryRecommendDisabledByConfig(
+  providerId: string,
+  rp: ReturnType<typeof firstEnabledByCapability>,
+): boolean {
+  if (!rp || typeof rp.impl?.recommend !== "function") return false;
+  return isRecommendDisabledByManifest(rp.manifest, getPluginConfig(providerId) || {});
+}
+
+/** 所有可调用推荐插件是否都已在配置中声明关闭(用于冷启动同步返回 disabled,
+ *  避免先回 pending 让首页闪一下「平台精选后台准备中」占位)。 */
+function allRecommendProvidersDisabledByConfig(
+  providerId: string,
+  rp: ReturnType<typeof firstEnabledByCapability>,
+  rpList: any[],
+): boolean {
+  const regs = recommendProviderList(providerId, rp, rpList);
+  if (regs.length === 0) return false;
+  return regs.every((p: any) =>
+    isRecommendDisabledByManifest(p.manifest, getPluginConfig(p.manifest.id) || {}),
+  );
+}
+
 /** 聚合所有推荐插件频道(请求路径与后台刷新共用)。 */
 async function fetchRecommendChannels(
   providerId: string,
   rp: ReturnType<typeof firstEnabledByCapability>,
   rpList: any[],
-): Promise<{ channels: any[]; primaryError?: string }> {
+): Promise<{ channels: any[]; primaryError?: string; disabled: boolean }> {
   const allChannels: any[] = [];
   let primaryError: string | undefined;
+  let providersCalled = 0;
+  let disabledProviders = 0;
 
   // ---- 1. 主推荐插件(如 go-music-dl) ----
   if (rp && typeof rp.impl?.recommend === "function") {
+    providersCalled++;
     const config = getPluginConfig(providerId) || {};
-    try {
-      const result = await rp.impl.recommend(config);
-      const baseUrl = String(config.baseUrl || "").replace(/\/+$/, "");
-      const channels = (Array.isArray(result?.channels) ? result.channels : []).map((ch: any) => ({
-        source: ch.source || "",
-        name: ch.name || ch.source || "",
-        count: ch.count || 0,
-        sortOrder: typeof ch.sortOrder === "number" ? ch.sortOrder : 99,
-        _pluginId: providerId,
-        playlists: (Array.isArray(ch.playlists) ? ch.playlists : []).map((pl: any) => {
-          const source = pl.source || ch.source || "";
-          const local = findLocalRemotePlaylist(pl.id, source, pl.name || "");
-          return {
-            id: pl.id,
-            source,
-            name: pl.name || "",
-            creator: pl.creator || "",
-            cover: pl.cover && !/^https?:\/\//i.test(String(pl.cover))
-              ? `${baseUrl}${String(pl.cover).startsWith("/") ? "" : "/"}${pl.cover}`
-              : (pl.cover || ""),
-            trackCount: local ? String(local.songCount ?? "") : "",
-            link: pl.link || "",
-            imported: !!local,
-          };
-        }),
-      }));
-      for (const ch of channels) allChannels.push(ch);
-    } catch (e: any) {
-      log.warn(`主推荐插件 ${providerId} recommend() 失败`, { err: e?.message || e });
-      primaryError = String(e?.message || e);
-      // 主推荐插件失败不阻断其他插件
+    if (isRecommendDisabledByManifest(rp.manifest, config)) {
+      // 插件配置声明「关闭首页推荐」:不调沙箱、不请求上游,直接记为关闭态。
+      disabledProviders++;
+    } else {
+      try {
+        const result = await rp.impl.recommend(config);
+        if (result?.disabled === true) {
+          // 运行时关闭信号({ channels: [], disabled: true }),与配置声明同语义。
+          disabledProviders++;
+        } else {
+          const baseUrl = String(config.baseUrl || "").replace(/\/+$/, "");
+          const channels = (Array.isArray(result?.channels) ? result.channels : []).map((ch: any) => ({
+            source: ch.source || "",
+            name: ch.name || ch.source || "",
+            count: ch.count || 0,
+            sortOrder: typeof ch.sortOrder === "number" ? ch.sortOrder : 99,
+            _pluginId: providerId,
+            playlists: (Array.isArray(ch.playlists) ? ch.playlists : []).map((pl: any) => {
+              const source = pl.source || ch.source || "";
+              const local = findLocalRemotePlaylist(pl.id, source, pl.name || "");
+              return {
+                id: pl.id,
+                source,
+                name: pl.name || "",
+                creator: pl.creator || "",
+                cover: pl.cover && !/^https?:\/\//i.test(String(pl.cover))
+                  ? `${baseUrl}${String(pl.cover).startsWith("/") ? "" : "/"}${pl.cover}`
+                  : (pl.cover || ""),
+                trackCount: local ? String(local.songCount ?? "") : "",
+                link: pl.link || "",
+                imported: !!local,
+              };
+            }),
+          }));
+          for (const ch of channels) allChannels.push(ch);
+        }
+      } catch (e: any) {
+        log.warn(`主推荐插件 ${providerId} recommend() 失败`, { err: e?.message || e });
+        primaryError = String(e?.message || e);
+        // 主推荐插件失败不阻断其他插件
+      }
     }
   }
 
@@ -151,9 +216,25 @@ async function fetchRecommendChannels(
     .filter((p: any) => p.manifest.id !== providerId && typeof p.impl?.recommend === "function")
     .map((p: any) =>
       (async () => {
+        providersCalled++;
         const pConfig = getPluginConfig(p.manifest.id) || {};
+        if (isRecommendDisabledByManifest(p.manifest, pConfig)) {
+          disabledProviders++;
+          return;
+        }
         try {
           const result = await p.impl.recommend(pConfig);
+          if (result === undefined || result === null) {
+            // 懒加载门面会为 capability 白名单里的方法都生成函数;插件实际未实现
+            // recommend() 时调用得到 undefined —— 视为该插件不参与聚合,不计入
+            // 「仍有活跃推荐 provider」判定(否则会掩盖其它 provider 的 disabled 状态)。
+            providersCalled--;
+            return;
+          }
+          if (result?.disabled === true) {
+            disabledProviders++;
+            return;
+          }
           const channels = Array.isArray(result?.channels) ? result.channels : [];
           for (const ch of channels) {
             const playlists = (Array.isArray(ch.playlists) ? ch.playlists : []).map((pl: any) => {
@@ -193,7 +274,8 @@ async function fetchRecommendChannels(
     return sa - sb;
   });
 
-  return { channels: allChannels, primaryError };
+  const disabled = allChannels.length === 0 && providersCalled > 0 && disabledProviders === providersCalled;
+  return { channels: allChannels, primaryError, disabled };
 }
 
 /** 后台刷新 single-flight 表:key = 缓存 key。同一缓存在途刷新至多一个。 */
@@ -293,7 +375,15 @@ function refreshRecommendCacheInBackground(
     return recommendRefreshBackoffMs(streak);
   };
   const task = (async () => {
-    const { channels, primaryError } = await fetchRecommendChannels(providerId, rp, rpList);
+    const { channels, primaryError, disabled } = await fetchRecommendChannels(providerId, rp, rpList);
+    // 推荐插件全部在配置中关闭(如 go-music-dl「关闭首页推荐」):这是稳态的「已关闭」,
+    // 不是拉取失败 —— 写 disabled 缓存(不再 pending / 失败退避),前端隐藏占位与分区。
+    if (disabled) {
+      recommendColdFailAt.delete(cacheKey);
+      writeAggCache(cacheKey, { ts: Date.now(), channels: [], disabled: true });
+      log.info(`[RECOMMEND] 后台拉取完成(推荐已关闭): ${cacheKey}`);
+      return;
+    }
     // 冷启动(无旧缓存)时**空 channels 也绝不当稳态落库**:插件已注册但 recommend() 返回空
     // 且无 primaryError(如插件配置/上游为空)时,若照写会被当成稳态结果锁住整个 TTL(5min),
     // 首页空 5 分钟。故冷启动一律走失败退避 —— 保留 pending 语义,由前端轮询/预热冷档重试兜住。
@@ -567,13 +657,25 @@ app.get("/v1/recommend", async (c) => {
   const rpSigs = rpList.map((p: any) => p.manifest.id).sort().join(",");
   const cacheKey = providerId + "|" + rpSigs;
   const cached = recommendCache.get(cacheKey) ?? readAggCacheDb(cacheKey);
+  const cachedResponse = (entry: { channels: any[]; disabled?: boolean }) =>
+    entry.disabled
+      ? { success: true, channels: entry.channels, providerId, disabled: true }
+      : { success: true, channels: entry.channels, providerId };
   if (cached && Date.now() - cached.ts < RECOMMEND_CACHE_TTL_MS) {
-    return c.json({ success: true, channels: cached.channels, providerId });
+    return c.json(cachedResponse(cached));
   }
   // SWR:有过期缓存 → 立即返回 stale + 后台单飞刷新(响应体形状与热路径一致)。
   if (cached) {
     refreshRecommendCacheInBackground(cacheKey, providerId, rp, rpList);
-    return c.json({ success: true, channels: cached.channels, providerId });
+    return c.json(cachedResponse(cached));
+  }
+
+  // 冷启动时主推荐插件 manifest 声明「关闭首页推荐」配置命中(或所有可调用 provider 均关闭):
+  // 同步返回 disabled(不显示 pending 占位),同时后台刷新一次以兼容其它 provider 仍可能有
+  // 内容的情形(后台若确认全为关闭会写入 disabled 缓存,下次请求直接命中)。
+  if (primaryRecommendDisabledByConfig(providerId, rp) || allRecommendProvidersDisabledByConfig(providerId, rp, rpList)) {
+    refreshRecommendCacheInBackground(cacheKey, providerId, rp, rpList, { cold: true });
+    return c.json({ success: true, channels: [], providerId, disabled: true });
   }
 
   // 无任何缓存(冷启动,2026-10-15 B2 起不再阻塞):立即返回空频道 + pending:true,

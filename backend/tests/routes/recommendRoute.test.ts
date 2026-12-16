@@ -200,4 +200,115 @@ describe("GET /rest/api/v1/recommend (capability-driven)", () => {
     expect(body.pending).toBe(true); // 退避内重试仍是 pending 空频道
     expect(body.error).toBeUndefined();
   });
+
+  it("manifest.recommendDisabledWhen 命中:同步返回 disabled 空频道,不调插件、不返回 pending", async () => {
+    const manifestOff = {
+      ...fakeManifest,
+      recommendDisabledWhen: { key: "recommendPlatforms", values: ["__off__"] },
+    };
+    db.insert(plugins).values({
+      name: FAKE_ID,
+      enabled: 1,
+      config: JSON.stringify({ baseUrl: "http://gmdl:8080", recommendPlatforms: ["__off__"] }),
+    }).run();
+    const disabledImpl = {
+      manifest: manifestOff,
+      async recommend() {
+        fakeCalls++;
+        return { channels: [] };
+      },
+    };
+    unregisterPlugin(FAKE_ID);
+    registerPlugin(manifestOff as any, disabledImpl as any);
+    const first = await getRecommend();
+    expect(first.res.status).toBe(200);
+    expect(first.body).toEqual({ success: true, channels: [], providerId: FAKE_ID, disabled: true });
+    expect(first.body.pending).toBeUndefined();
+    expect(fakeCalls).toBe(0); // 命中配置声明:连沙箱 recommend() 都不调用
+    await settle(); // 后台刷新确认关闭并写入 disabled 缓存
+    // 第二次命中 disabled 缓存,仍为稳态 disabled
+    const second = await getRecommend();
+    expect(second.body).toEqual({ success: true, channels: [], providerId: FAKE_ID, disabled: true });
+    expect(fakeCalls).toBe(0);
+  });
+
+  it("主插件关闭首页推荐 + recommendPlaylist 插件无实际 recommend 实现(门面返回 undefined):仍判定 disabled", async () => {
+    const manifestOff = {
+      ...fakeManifest,
+      recommendDisabledWhen: { key: "recommendPlatforms", values: ["__off__"] },
+    };
+    db.insert(plugins).values({
+      name: FAKE_ID,
+      enabled: 1,
+      config: JSON.stringify({ baseUrl: "http://gmdl:8080", recommendPlatforms: ["__off__"] }),
+    }).run();
+    const disabledImpl = { manifest: manifestOff, async recommend() { fakeCalls++; return { channels: [] }; } };
+    unregisterPlugin(FAKE_ID);
+    registerPlugin(manifestOff as any, disabledImpl as any);
+    // 模拟懒加载门面:capability 有 recommendPlaylist 但插件脚本未实现 recommend()
+    const phantomManifest = { ...fakeManifest, id: "phantom-rec-list", capabilities: ["recommendPlaylist"] };
+    registerPlugin(phantomManifest as any, { async recommend() { return undefined; } } as any);
+    try {
+      const first = await getRecommend();
+      expect(first.body).toMatchObject({ success: true, channels: [], providerId: FAKE_ID, disabled: true });
+      await settle();
+      const second = await getRecommend();
+      expect(second.body).toEqual({ success: true, channels: [], providerId: FAKE_ID, disabled: true });
+      expect(fakeCalls).toBe(0);
+    } finally {
+      unregisterPlugin("phantom-rec-list");
+    }
+  });
+
+  it("清缓存(插件配置变更)后重新开启首页推荐:恢复拉取并返回频道", async () => {
+    const manifestOff = {
+      ...fakeManifest,
+      recommendDisabledWhen: { key: "recommendPlatforms", values: ["__off__"] },
+    };
+    db.insert(plugins).values({
+      name: FAKE_ID,
+      enabled: 1,
+      config: JSON.stringify({ baseUrl: "http://gmdl:8080", recommendPlatforms: ["__off__"] }),
+    }).run();
+    const impl = {
+      manifest: manifestOff,
+      async recommend(_cfg: any) {
+        fakeCalls++;
+        return { channels: [{ source: "netease", name: "网易云", count: 1, playlists: [] }] };
+      },
+    };
+    unregisterPlugin(FAKE_ID);
+    registerPlugin(manifestOff as any, impl as any);
+    expect((await getRecommend()).body).toMatchObject({ disabled: true, channels: [] });
+    // 模拟 PUT /v1/plugins/:id 保存配置:重新开启 + 清缓存
+    db.update(plugins).set({ config: JSON.stringify({ baseUrl: "http://gmdl:8080", recommendPlatforms: ["netease"] }) })
+      .where(eq(plugins.name, FAKE_ID)).run();
+    clearRecommendCache();
+    const first = await getRecommend();
+    expect(first.body.pending).toBe(true); // 重新启用后走冷启动
+    await settle();
+    const second = await getRecommend();
+    expect(second.body.disabled).toBeUndefined();
+    expect(second.body.channels).toHaveLength(1);
+    expect(fakeCalls).toBe(1);
+  });
+
+  it("插件运行时返回 disabled:true:后台落 disabled 缓存,后续返回 disabled 且无 pending/退避", async () => {
+    db.insert(plugins).values({ name: FAKE_ID, enabled: 1, config: "{}" }).run();
+    const runtimeOff = {
+      manifest: fakeManifest,
+      async recommend() {
+        fakeCalls++;
+        return { channels: [], disabled: true };
+      },
+    };
+    unregisterPlugin(FAKE_ID);
+    registerPlugin(fakeManifest as any, runtimeOff as any);
+    const first = await getRecommend();
+    expect(first.body.pending).toBe(true); // manifest 未声明规则:冷启动首拉先 pending
+    await settle();
+    const second = await getRecommend();
+    expect(second.body).toEqual({ success: true, channels: [], providerId: FAKE_ID, disabled: true });
+    expect(fakeCalls).toBe(1);
+  });
 });
