@@ -2,6 +2,17 @@
 
 本文件记录各版本的主要变更。版本号遵循语义化版本，仅在打 `vX.Y.Z` tag 时由 CI 构建并发布（产物：Docker 镜像）。
 
+## [5.1.26] - 2026-12-16
+
+### Fix 关闭首页推荐时不再显示「平台精选后台准备中」占位
+
+- **问题**：go-music-dl 勾选「关闭首页推荐」（`recommendPlatforms: ["__off__"]`）后插件返回空频道，核心把这当成冷启动无缓存（`pending: true`）并进入失败退避循环，首页一直提示「平台精选后台准备中，内容就绪后自动展示」。
+- **插件协议（manifest 新增可选 `recommendDisabledWhen`）**：`{ key, values }` 声明配置项取值命中即视为推荐关闭（配置值为数组时包含 `values` 任一项、标量等于其中一项即命中）；插件也可在 `recommend()` 运行时返回 `{ channels: [], disabled: true }`。核心不写死插件名或配置键。`go-music-dl` **v1.7.1** 已声明 `recommendDisabledWhen: { key: "recommendPlatforms", values: ["__off__"] }`，关闭时 `recommend()` 直接返回空频道 + `disabled: true`（零网络请求、不读写快照缓存）；`MusicFlow-plugins` 推送 master 后由 `auto-release` 自动发布 tag `go-music-dl-v1.7.1`、Release 与 `go-music-dl.tar.gz`（市场 `downloadUrl` 对应）。
+- **核心 `/v1/recommend`**：识别配置声明关闭或运行时 `disabled: true` 后同步返回 `{ success: true, channels: [], providerId, disabled: true }`（不返回 `pending`，不触发前端轮询），后台刷新写入 `disabled` 缓存且不进入失败退避；聚合判定只统计实际参与拉取的 provider（懒加载门面声明了方法但插件未实现而返回 `undefined` 时不计入），所有参与 provider 均关闭且无频道时才判 disabled。
+- **配置变更即时生效**：`clearRecommendCache()` 同时清空内存缓存与 DB `settings` 表中 `recommend.aggCache.%` 持久化缓存；`PUT /v1/plugins/:id`（保存配置）、`PUT /v1/plugins/:id/reset-config`、`PUT /v1/plugins/:id/toggle` 写库后调用，开/关切换无需等待缓存 TTL。
+- **前端首页**：收到 `disabled: true` 时停止轮询并隐藏 pending / error 占位（不渲染「后台准备中」与加载失败提示）；`onActivated` 返回首页时重新拉取，同步在后台插件页改配置后的状态。
+- **测试/验证**：`recommendRoute.test.ts` 新增 4 个用例（配置声明关闭同步 disabled 且零插件调用、无实际 `recommend` 实现的 recommendPlaylist 插件仍判定关闭、清缓存后重新开启恢复拉取、运行时返回 `disabled: true` 写 disabled 缓存），推荐相关 73 项通过；后端 `tsc --noEmit`、34 项守卫、`check-core`、前端 `vue-tsc` + vite build 与 vitest 17 项通过；插件侧 `tests/go-music-dl-recommend-off.mjs` 27 项断言 + `scripts/check.mjs go-music-dl`（11 项能力）+ `gate-check` 通过。240 实测：关闭态 `GET /rest/api/v1/recommend` 恒返回 `disabled: true / channelCount: 0`，浏览器全页滚动无 `.recommend-pending` / `.recommend-error` 元素与平台精选分区；开启态第 2 次轮询恢复 4 频道（网易云 20 / QQ 12 / 酷狗 20 / 酷我 20），首页渲染「网易云精选 / QQ精选 / 酷狗精选 / 酷我精选」4 个分区。
+
 ## [5.1.25] - 2026-12-16
 
 ### Fix CI：后端传递依赖 semver 升级 + 下载/标签修复链覆盖率门禁补齐
