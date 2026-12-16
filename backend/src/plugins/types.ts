@@ -102,13 +102,18 @@ export const BUILTIN_ONLY_CAPABILITIES: readonly PluginCapability[] = [
  *  例如 go-music-dl 声明 webRotation 由核心 purge 定时器处理)。 */
 export const LEGACY_MARKER_CAPABILITIES: readonly PluginCapability[] = ["lyrics", "webRotation"];
 
-/** `configSchema` 字段 type 的合法取值(与 ConfigField["type"] 一致)。 */
+/** `configSchema` 字段 type 的合法取值(与 ConfigField["type"] 一致)。
+ *  含前端已支持、官方外置插件在用的别名:`password`(密码输入框,如 go-music-dl/lastfm)
+ *  与 `multi-select`(对应 multiselect,如 lastfm/listenbrainz)。校验白名单必须覆盖
+ *  这些官方插件实际声明的类型,否则插件会被整份跳过(推荐 provider 缺失)。 */
 export const CONFIG_FIELD_TYPES = [
   "text",
   "url",
+  "password",
   "number",
   "select",
   "multiselect",
+  "multi-select",
   "radio",
   "switch",
   "playlist-multi",
@@ -122,7 +127,8 @@ export interface ConfigField {
   label: string;
   // playlist-multi:参考歌单多选(本地 + 平台导入歌单,前端渲染为可搜索下拉多选)。
   // candidate-list:推荐榜单列表(每项 {platform,url,name}),前端渲染为可增删替换的编辑行。
-  type: "text" | "url" | "number" | "select" | "multiselect" | "radio" | "switch" | "playlist-multi" | "candidate-list" | "text-list" | "action";
+  // password:密码输入框;multi-select:multiselect 的兼容别名(前端同样按多选渲染)。
+  type: "text" | "url" | "password" | "number" | "select" | "multiselect" | "multi-select" | "radio" | "switch" | "playlist-multi" | "candidate-list" | "text-list" | "action";
   required?: boolean;
   default?: unknown;
   options?: { label: string; value: string }[];

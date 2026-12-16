@@ -22,7 +22,7 @@
 | 内置插件 | **23 个**（`builtins.ts` 清单，见 §3.2） | `plugins/builtins.ts` |
 | 官方外置插件（仓库） | **11 个**（MusicFlow-plugins 仓；240 生产某时点部署 9 个，以实际安装为准） | 独立仓库 |
 | 权限白名单 `KNOWN_PERMISSIONS` | **16 项**（见 §6.3） | `plugins/host.ts` |
-| 配置字段类型 `CONFIG_FIELD_TYPES` | **11 种**：`text` `url` `number` `select` `multiselect` `radio` `switch` `playlist-multi` `candidate-list` `text-list` `action` | `plugins/types.ts` |
+| 配置字段类型 `CONFIG_FIELD_TYPES` | **13 种**：`text` `url` `password` `number` `select` `multiselect` `multi-select` `radio` `switch` `playlist-multi` `candidate-list` `text-list` `action` | `plugins/types.ts` |
 | 能力→方法白名单 `CAP_METHODS` | **22 项**（+ `source` 的 `test` + 可选 `health`；见 §6.2） | `plugins/sandbox.ts` |
 | 插件相关表 | **6 张**：`plugins` `plugin_registries` `plugin_storage` `plugin_health` `plugin_notices` `plugin_catalog_meta`（全库 59 张） | `db/schema.ts` / 各模块自建 |
 | OpenSubsonic | **51 端点**（`/rest/*`） | `routes/rest/index.ts` |

@@ -57,7 +57,7 @@ globalThis.__mfPlugin = {
 | `version`                                                | ✅  | 插件版本，语义化版本串。**必须与 plugin.json 的 version 一致**，否则拒绝加载。                                                                                                                                                                                                                                                               |
 | `type`                                                   | ✅  | `"source" \| "importer" \| "recommender" \| "sync" \| "lyrics" \| "cover" \| "metadata" \| "renderer" \| "scrobbler" \| "artist" \| "core" \| "playerPage"` 之一。`core` 与 `playerPage` 为**内置专用类型**（`BUILTIN_ONLY_TYPES`），外置插件声明会被 `validateManifest` 直接拒绝；`core` 为服务端内置行为开关（配置面在插件、逻辑在核心），`playerPage` 为播放器页模块提供者。 |
 | `capabilities`                                           | ✅  | 非空数组，声明本插件提供的能力（见 §4，**沙箱据此白名单暴露 impl 方法**）。外置插件**不可声明内置专用能力**（`BUILTIN_ONLY_CAPABILITIES`：`comboPlaylist` `metadataProvider` `renderer` `songGroup` `importGate` `streamFallback` `searchFallback` `preProbe` `playPreference` `playerPage`）；遗留标记能力 `lyrics` / `webRotation` 仅保留兼容语义，声明不暴露方法。 |
-| `configSchema`                                           | ✅  | 数组（可为空 `[]`）。描述插件配置项，自动渲染成插件页表单；校验规则：字段 `key` 非空且唯一、`type` ∈ 11 种字段类型（见 §3.1）。 |
+| `configSchema`                                           | ✅  | 数组（可为空 `[]`）。描述插件配置项，自动渲染成插件页表单；校验规则：字段 `key` 非空且唯一、`type` ∈ 13 种字段类型（见 §3.1；含官方插件在用的 `password` 与 `multi-select`）。 |
 | `description`                                            | ⬜  | 描述。                                                                                                                                                                                                                                                                                                                |
 | `i18n` ⭐                                                 | ⬜  | **插件侧 i18n 字典**：`{ zh?, en? }`，按界面语言覆盖 `name / description / platformLabels / groups / configSchema` 各字段的 `label / help / options` 文案（见 §3.4）。默认文案即中文，故 **zh 可省略、只须补 en**；未声明语言或缺词自动回退默认文案，完全向后兼容。                                                                                                                 |
 | `permissions`                                            | ⬜  | 字符串数组，声明本插件需要的权限（见 §6）。不声明则无受控能力可用。                                                                                                                                                                                                                                                                                |
@@ -92,7 +92,8 @@ globalThis.__mfPlugin = {
 { key: "token", label: "访问令牌", type: "text", required: false, default: "", help: "可选" }
 ```
 
-`type` 可选：`"text" | "url" | "number" | "select" | "multiselect" | "radio" | "switch" | "playlist-multi" | "candidate-list" | "text-list" | "action"`。
+`type` 可选：`"text" | "url" | "password" | "number" | "select" | "multiselect" | "multi-select" | "radio" | "switch" | "playlist-multi" | "candidate-list" | "text-list" | "action"`。
+`password` 渲染为密码输入框（如 go-music-dl 的登录密码、lastfm 的 apiKey）；`multi-select` 是 `multiselect` 的兼容别名（前端同样按多选渲染，如 lastfm/listenbrainz）。
 `select/multiselect/radio` 需提供 `options: [{ label, value }]`。
 
 - `playlist-multi`：本地 + 平台导入歌单多选（可搜索），常用于「参考歌单」类配置（如本地推荐的 sourcePlaylists）。值 = 歌单 id 数组。

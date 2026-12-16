@@ -55,10 +55,10 @@ describe("类型/能力单一清单", () => {
     for (const t of BUILTIN_ONLY_TYPES) expect(PLUGIN_TYPES as readonly string[]).toContain(t);
   });
 
-  it("CONFIG_FIELD_TYPES 覆盖 ConfigField.type 的 11 种取值且唯一", () => {
-    expect(CONFIG_FIELD_TYPES).toHaveLength(11);
-    expect(new Set(CONFIG_FIELD_TYPES).size).toBe(11);
-    for (const t of ["text", "url", "number", "select", "multiselect", "radio", "switch", "playlist-multi", "candidate-list", "text-list", "action"]) {
+  it("CONFIG_FIELD_TYPES 覆盖 ConfigField.type 的 13 种取值且唯一", () => {
+    expect(CONFIG_FIELD_TYPES).toHaveLength(13);
+    expect(new Set(CONFIG_FIELD_TYPES).size).toBe(13);
+    for (const t of ["text", "url", "password", "number", "select", "multiselect", "multi-select", "radio", "switch", "playlist-multi", "candidate-list", "text-list", "action"]) {
       expect(CONFIG_FIELD_TYPES as readonly string[]).toContain(t);
     }
   });
@@ -96,5 +96,22 @@ describe("validateManifest 增强:builtin-only 明确报错 + configSchema 校�
     for (const t of CONFIG_FIELD_TYPES) {
       expect(validateManifest(base({ configSchema: [{ key: "k_" + t, type: t }] })), t).toBeNull();
     }
+  });
+
+  it("回归:官方外置插件使用 password / multi-select 字段类型不被跳过", () => {
+    // go-music-dl v1.7.1 configSchema 含 type=password;lastfm/listenbrainz 含 multi-select。
+    // 5.1.27 白名单漏收会把整份 manifest 判非法并跳过插件,导致推荐 provider 缺失、
+    // 首页一直停在「平台精选后台准备中」。
+    const goMusicDl = base({
+      configSchema: [
+        { key: "baseUrl", type: "url" },
+        { key: "username", type: "text" },
+        { key: "password", type: "password" },
+        { key: "recommendPlatforms", type: "multiselect" },
+      ],
+    });
+    expect(validateManifest(goMusicDl)).toBeNull();
+    const lastfm = base({ configSchema: [{ key: "apiKey", type: "password" }, { key: "tags", type: "multi-select" }] });
+    expect(validateManifest(lastfm)).toBeNull();
   });
 });

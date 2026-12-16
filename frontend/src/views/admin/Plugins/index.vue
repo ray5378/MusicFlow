@@ -1110,7 +1110,7 @@ function editPlugin(plugin: any) {
     let v = cfg[f.key];
     if (v === undefined) v = f.default;
     if (v === undefined) {
-      if (f.type === "multiselect" || f.type === "select" || f.type === "playlist-multi" || f.type === "text-list") v = [];
+      if (f.type === "multiselect" || f.type === "multi-select" || f.type === "select" || f.type === "playlist-multi" || f.type === "text-list") v = [];
       else if (f.type === "switch") v = false;
       else if (f.type === "number") v = 0;
       else v = "";
