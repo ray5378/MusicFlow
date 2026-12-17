@@ -2,6 +2,14 @@
 
 本文件记录各版本的主要变更。版本号遵循语义化版本，仅在打 `vX.Y.Z` tag 时由 CI 构建并发布（产物：Docker 镜像）。
 
+## [5.2.3] - 2026-12-17
+
+### Fix Web 切歌进度越界触发「曲尾重拉」，播 0.5 秒就跳下一首（预取命中也会被绕过）
+
+- **根因**：`startLocalPlayback` 换歌时只播种 `localDuration`（新曲时长），未复位 `localCurrentTime`（仍是上一首旧位置）。上一首位置 > 新曲时长时 `progress = 旧位置 / 新时长 * 100 > 100`；Element Plus `el-slider` 的 `watch(modelValue)` 在 `val > max` 时把值钳成 100 并回吐 `update:modelValue` + `input` 事件，`MainLayout` 的 `@input` 把它当成用户拖动 → `seekPercent(100)` → `seek(duration)` → `localSeek` 钳到 `duration - 0.5` → 带 `timeOffset=dur-0.5` 重拉（240 日志实测 4/4 次偏移均等于曲长 - 0.5s）→ 只播 0.5 秒即 `onend` 跳下一首；且 seek 重建会丢弃已预取 blob（`resetPrefetch`），所以已预取的歌也会「像没预取一样」从曲尾重拉。
+- **修复**：`startLocalPlayback` 起流即把 `localCurrentTime` 复位到新流起点（`offset`）；`progress` 改为经 `progressPercent()` 钳位 0..100；`seekPercent()` 对入参再做 0..100 防御钳位。
+- **验证**：新增 `frontend/src/utils/transcodedSeek.test.ts`（5 项回归），前端 `vitest` 29/29、`vue-tsc --noEmit` 0 错、`npm run build` 通过；前端产物已部署 240（`index-CblsXT8h.js`）。
+
 ## [5.2.2] - 2026-12-17
 
 ### Fix/Feat 榜单插件 gmdl 单源化 / 首页推荐分区收敛 / Web 播放停住与换源预算统一 15s
