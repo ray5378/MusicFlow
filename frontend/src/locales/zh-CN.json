@@ -1113,7 +1113,7 @@
       "smbPort": "端口",
       "smbDomain": "域",
       "smbExample": "示例：\\\\192.168.1.100\\Music\\无损音乐 —— 服务器地址 192.168.1.100、共享名 Music、根目录 /docker/musicflow/无损音乐（开头斜杠可省略）",
-      "smbSpecialChars": "SMB 不支持 ? * : / \\ < > | \" 等特殊字符,带这些字符的文件名会显示成 8.3 短名;建议优先使用 Local 或 WebDAV 源。",
+      "smbSpecialChars": "！不建议使用SMB，SMB 不支持歌曲名带有 ? * : / \\ < >",
       "songCount": "歌曲数",
       "songUnit": "首",
       "namePlaceholder": "输入音源名称",

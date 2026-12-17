@@ -45,7 +45,7 @@
       <template v-for="g in gridViews" :key="g.item ? g.item.id : 'ph-' + g.idx">
       <div
         v-if="g.item"
-        class="artist-card"
+        class="artist-card fnos-card-sheen"
         :style="cardStyle(g.idx)"
         @contextmenu="openContextMenu($event, artistActions(g.item), g.item.name, formatAlbumCount(g.item.albumCount))"
         v-longpress="() => openActionSheet(artistActions(g.item), g.item.name, formatAlbumCount(g.item.albumCount))"
@@ -89,7 +89,7 @@
           <span class="agg-meta">{{ t('artists.aggMeta') }}</span>
         </div>
         <div class="artist-grid" v-loading="aggregateSearching">
-          <div class="artist-card" v-for="(item, i) in aggregateItems" :key="item.providerId + ':' + item.source + ':' + item.id">
+          <div class="artist-card fnos-card-sheen" v-for="(item, i) in aggregateItems" :key="item.providerId + ':' + item.source + ':' + item.id">
             <div class="artist-avatar mf-coverwrap" @click="openRemote(item)">
               <img v-if="item.avatar" :src="item.avatar" loading="lazy" decoding="async" fetchpriority="low" referrerpolicy="no-referrer" />
               <div v-else class="avatar-placeholder"><MfIcon name="User" :size="48" /></div>
@@ -118,7 +118,7 @@
         <p>{{ searchQuery.trim() ? t('artists.noResult') : t('artists.remoteHint', { provider: currentProviderName }) }}</p>
       </div>
       <div v-else class="artist-grid">
-        <div class="artist-card" v-for="(item, i) in remoteItems" :key="i">
+        <div class="artist-card fnos-card-sheen" v-for="(item, i) in remoteItems" :key="i">
           <div class="artist-avatar mf-coverwrap" @click="openRemote(item)">
             <img v-if="item.avatar" :src="item.avatar" loading="lazy" decoding="async" fetchpriority="low" referrerpolicy="no-referrer" />
             <div v-else class="avatar-placeholder"><MfIcon name="User" :size="48" /></div>

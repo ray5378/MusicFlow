@@ -112,7 +112,7 @@
         <div class="info-row" v-if="infoDlg.song.comment"><span class="info-k">{{ t('globalItem.comment') }}</span><span class="info-v">{{ infoDlg.song.comment }}</span></div>
         <div class="info-row" v-if="sizeText"><span class="info-k">{{ t('globalItem.fileSize') }}</span><span class="info-v">{{ sizeText }}</span></div>
         <div class="info-row"><span class="info-k">{{ t('globalItem.lyrics') }}</span><span class="info-v">{{ lyricsText }}</span></div>
-        <!-- 保存路径 / 来源:本地/WebDAV 显示真实保存路径(w:<源id>: 前缀在 UI 层剥掉);
+        <!-- 保存路径 / 来源:本地/WebDAV/SMB 显示音乐源内真实路径(l:/w:/s: 内部前缀在 UI 层剥掉);
              平台(web)歌曲显示「平台中文名（插件名）」。标签随类型动态变化。 -->
         <div class="info-row"><span class="info-k">{{ savedPathLabel }}</span><span class="info-v info-path">{{ savedPathText }}</span></div>
         <!-- 原始标签(文件头全量解析入库):键值可能很多,默认折叠;列表接口不返回它 -->
@@ -186,7 +186,9 @@ watch(
     const id = infoDlg.song?.id;
     if (!id || isRemoteRow(infoDlg.song)) return;
     try {
-      const res = await api.get(`/v1/songs/${id}`);
+      // 后端歌曲接口统一挂在 /rest/api 下(此前漏前缀会拿到 SPA index.html,
+      // 导致 path/tags 取不到 → 保存路径显示「—」)。
+      const res = await api.get(`/rest/api/v1/songs/${id}`);
       detailSong.value = res.data;
     } catch {
       detailSong.value = null;
@@ -236,11 +238,11 @@ const lyricsText = computed(() => {
   return t("globalItem.lyricsEmbedded");
 });
 
-/** WebDAV path 形如 `w:<sourceId>:<href>`;UI 层剥掉前缀只展示真实路径/href。
- *  注意:`path` 字段本身语义不改,剥前缀**仅在 UI 层**做。 */
-function stripWebdav(p: string) {
-  const m = /^w:([^:]*):(.*)$/.exec(p || "");
-  return m ? m[2] : (p || "");
+/** 源内路径前缀:`l:<sourceId>:<绝对路径>` / `w:<sourceId>:<href>` / `s:<sourceId>:<共享内路径>`。
+ *  UI 层剥掉内部前缀只展示音乐源里的真实路径;`path` 字段本身语义不改。 */
+function stripSourcePrefix(p: string) {
+  const m = /^(?:l|w|s):[^:]*(?::(.*))?$/.exec(p || "");
+  return m ? (m[1] ?? "") : (p || "");
 }
 
 /** 取数优先详情(detailSong),回退列表行(详情拉取失败时仍能展示来源/路径)。 */
@@ -269,7 +271,7 @@ const savedPathText = computed(() => {
     const plug = pluginId ? (pluginNameOf(pluginId) || pluginId) : "";
     return plug ? (p ? `${p}（${plug}）` : plug) : (p || "—");
   }
-  return stripWebdav(s.path) || "—";
+  return stripSourcePrefix(s.path) || "—";
 });
 
 const MENU_W = 224;

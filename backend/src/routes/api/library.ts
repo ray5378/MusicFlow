@@ -43,6 +43,7 @@ import {
 } from "./shared.js";
 import { translate } from "../../i18n.js";
 import { songsSearchPrefilterCondition } from "../../utils/searchFts.js";
+import { stripSourceProvenanceFromTags } from "../../utils/songSource.js";
 
 // ==================== 列表查询的可复用实现 ====================
 // 把「歌曲/专辑/艺术家」列表处理器的查询实现从路由中抽出为「入参即原始 query
@@ -309,7 +310,10 @@ app.get("/v1/songs/:id", (c) => {
   if (typeof rawTags === "string" && rawTags.trim()) {
     try {
       const parsed = JSON.parse(rawTags);
-      if (parsed && typeof parsed === "object") tags = parsed as Record<string, unknown>;
+      if (parsed && typeof parsed === "object") {
+        // 历史自造取链备注(「来源:... 取链时间:...」)不展示;普通备注/标签原样保留。
+        tags = stripSourceProvenanceFromTags(parsed as Record<string, unknown>);
+      }
     } catch {
       // tags 损坏(手工改库/半截写入)时降级为 null,不影响详情主体
       tags = null;

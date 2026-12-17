@@ -108,6 +108,25 @@ describe("QueueController 可听显示延迟(4.11.12 A 方案)", () => {
     expect(qc.displayHoldState("d1")).toBeUndefined();
   });
 
+  it("跨曲采样(旧曲从未播出,采样属于上一首)→ 不设 displayHold,显示立即跟随新曲(2026-12-17 显示/播放不一致)", async () => {
+    // TIME ZONE(付费/404)从未真正播出:lastPlaying 残留的是上一首的采样(songId=s-prev)。
+    // 若不校验采样归属,会用 s-prev 的 pos=190 配旧曲 s1 的 dur=200 算出 remain≈10s,
+    // 把 UI 显示钉在旧曲 s1,而音频已切到 s2 ⇒ 用户看到「显示 A、播放 B」。
+    (qc as any).lastPlaying.set("d1", { pos: 190, dur: 200, at: Date.now(), songId: "s-prev" });
+    await qc.handleDecision("advance", "dlna:d1");
+    expect(mockPlayer.calls).toContain("playMedia");
+    // 跨曲采样被拒 ⇒ 不设 hold ⇒ snapshot 对外显示内部已切走的新曲。
+    expect(qc.snapshot("d1").currentIndex).not.toBe(0);
+    expect(qc.displayHoldState("d1")).toBeUndefined();
+  });
+
+  it("旧曲自身采样(songId 匹配)→ 正常设 displayHold(回归:兼容不破坏原机制)", async () => {
+    (qc as any).lastPlaying.set("d1", { pos: 190, dur: 200, at: Date.now(), songId: "s1" });
+    await qc.handleDecision("advance", "dlna:d1");
+    expect(qc.snapshot("d1").currentIndex).toBe(0);
+    expect(qc.displayHoldState("d1")?.media.songId).toBe("s1");
+  });
+
   it("设备进入新曲(position 重新从小值走)→ 放开显示并广播 queue_changed", async () => {
     setPlayingSample(190, 200);
     await qc.handleDecision("advance", "dlna:d1");

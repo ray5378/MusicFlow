@@ -44,6 +44,42 @@ export function songSourceInfo(song: {
 }
 
 // ==================== 客户端歌曲行序列化 + 组内多源 ====================
+// 自造取链诊断备注(2026-10 旧行为):「来源:... 声明音质:... 源实测音质:... 取链时间:...」。
+// 2026-12-17 起不再写入标签;历史上已落库/已写文件的此类备注在展示层统一过滤,
+// 避免歌曲信息里继续出现无意义的内部诊断串。
+const SOURCE_PROVENANCE_COMMENT_RE = /^来源:.*(?:声明音质:|源实测音质:).*取链时间:/;
+export function isSourceProvenanceComment(v: unknown): boolean {
+  return typeof v === "string" && SOURCE_PROVENANCE_COMMENT_RE.test(v.trim());
+}
+
+/** 展示用备注:过滤历史自造取链诊断备注,普通用户/文件备注原样保留。 */
+export function sanitizeDisplayComment(v: unknown): string {
+  const s = typeof v === "string" ? v : "";
+  return isSourceProvenanceComment(s) ? "" : s;
+}
+
+/** 递归剔除原始标签里的历史自造备注,仅用于详情接口展示(tags 原数据不改)。 */
+export function stripSourceProvenanceFromTags(tags: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(tags)) {
+    if (isSourceProvenanceComment(v)) continue;
+    if (Array.isArray(v)) {
+      const arr = v
+        .filter((it) => !isSourceProvenanceComment(it))
+        .filter((it) => !(it && typeof it === "object" && isSourceProvenanceComment((it as any).text)))
+        .map((it) => (it && typeof it === "object" && !Array.isArray(it)
+          ? stripSourceProvenanceFromTags(it as Record<string, unknown>)
+          : it));
+      if (arr.length > 0) out[k] = arr;
+    } else if (v && typeof v === "object") {
+      const child = stripSourceProvenanceFromTags(v as Record<string, unknown>);
+      if (Object.keys(child).length > 0) out[k] = child;
+    } else {
+      out[k] = v;
+    }
+  }
+  return out;
+}
 // 统一输出点:全部歌曲 /v1/songs、歌单详情 items、songToChild(收藏页)。
 // 主行与 sources(组内各源行)用同一序列化,前端合并展示/展开子行/播放优选
 // 都消费这些字段。
@@ -70,7 +106,9 @@ export interface ClientSongRow {
   albumArtist: string;
   /** 作曲家(TCOM / COMPOSER;缺失为空串) */
   composer: string;
-  /** 备注(COMM / COMMENT;缺失为空串) */
+  /** 源内保存路径(本地 `l:<源id>:<绝对路径>` / WebDAV `w:<源id>:<href>` / SMB `s:<源id>:<路径>`) */
+  path: string;
+  /** 备注(COMM / COMMENT;缺失为空串;历史自造取链备注在展示层过滤为空串) */
   comment: string;
   /** 是否有歌词(库内只标注存在性,不存正文;true 表示内嵌标签有词或已落歌词文件) */
   hasLyrics: boolean;
@@ -110,7 +148,8 @@ export function serializeSongRow(s: any, coverRef?: string): ClientSongRow {
     year: s.year || 0,
     albumArtist: s.albumArtist || "",
     composer: s.composer || "",
-    comment: s.comment || "",
+    path: s.path || "",
+    comment: sanitizeDisplayComment(s.comment),
     hasLyrics: s.hasLyrics === 1 || !!s.lyrics,
     coverArt: coverRef !== undefined ? coverRef : (s.coverArt ? `so-${s.id}` : undefined),
     type: s.type || "local",

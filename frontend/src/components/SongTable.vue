@@ -15,7 +15,7 @@
     </div>
 
     <div class="list-body" ref="listBodyEl" :style="virtualized ? { paddingTop: padTop + 'px', paddingBottom: padBottom + 'px' } : undefined">
-    <template v-for="(row, i) in visibleRows" :key="row && row.song ? (row.song.id || `ext-${rowGlobalIdx(i)}`) : `load-${rowGlobalIdx(i)}`">
+    <template v-for="(row, i) in visibleRows" :key="row && row.song ? `${row.song.id || 'song'}-${row.sourceIndex}-${rowGlobalIdx(i)}` : `load-${rowGlobalIdx(i)}`">
     <div
       v-if="row"
       class="song-row"
@@ -292,32 +292,44 @@ interface DisplayRow {
   song: any;
   isMain: boolean;
   groupId?: string;
+  /** 对应 props.songs 的原始下标;虚拟窗口据此换算成 useInfiniteList 的块范围。 */
+  sourceIndex: number;
 }
 
 // 显示行:组内多源合并(主行 + 可选展开子行),undefined 槽位保留给加载占位。
-// 非合并模式(remote/未开来源列/移动端)返回原行,行为与旧版完全一致。
+// 关键:这里对「全长稀疏数组」整体做合并,而不是只切当前虚拟窗口。旧实现先切窗口
+// 再合并,窗口/padding 仍按原始下标算,合并掉的行就在视口底部留下空洞(用户看到的
+// 「截断」)。现在虚拟滚动的行号/高度/padding 全部改按 displayRows 计算,列表高度
+// 与真实可见行数严格一致;sourceIndex 只用于把显示窗口映射回原始分页块。
 const displayRows = computed<Array<DisplayRow | undefined>>(() => {
   const merging = props.showSource && !isMobile.value;
-  const source = virtualized.value ? props.songs.slice(startIndex.value, endIndex.value) : props.songs;
+  const source = props.songs;
+  const out: Array<DisplayRow | undefined> = [];
   // 非 merging 模式也必须包成 DisplayRow:模板统一按 row.song 取值,
   // 直接返回裸 song 会让 row.song 变 undefined 导致整表渲染崩溃(v1.13.19 回归)。
-  if (!merging) return (source as any[]).map((s) => (s ? { song: s, isMain: false } : undefined));
-  const out: Array<DisplayRow | undefined> = [];
+  if (!merging) {
+    for (let i = 0; i < source.length; i++) {
+      const s = source[i];
+      out.push(s ? { song: s, isMain: false, sourceIndex: i } : undefined);
+    }
+    return out;
+  }
   const seen = new Set<string>();
-  for (const s of source) {
+  for (let i = 0; i < source.length; i++) {
+    const s = source[i];
     if (!s) { out.push(undefined); continue; }
     if (seen.has(s.id)) continue;
     const sources = Array.isArray(s.sources) && s.sources.length > 1 ? s.sources : null;
     if (sources) {
       const main = sources[0];
       const gid = main.groupId || s.groupId || "";
-      out.push({ song: main, isMain: true, groupId: gid });
+      out.push({ song: main, isMain: true, groupId: gid, sourceIndex: i });
       for (const m of sources) seen.add(m.id);
       if (gid && isGroupExpanded(gid)) {
-        for (let k = 1; k < sources.length; k++) out.push({ song: sources[k], isMain: false, groupId: gid });
+        for (let k = 1; k < sources.length; k++) out.push({ song: sources[k], isMain: false, groupId: gid, sourceIndex: i });
       }
     } else {
-      out.push({ song: s, isMain: false });
+      out.push({ song: s, isMain: false, sourceIndex: i });
       seen.add(s.id);
     }
   }
@@ -459,14 +471,14 @@ const listBodyEl = ref<HTMLElement | null>(null);
 const scrollParentEl = ref<HTMLElement | Window | null>(null);
 const startIndex = ref(0);
 const endIndex = ref(0);
-const virtualized = computed(() => props.songs.length > VIRTUAL_THRESHOLD);
-// 显示行 = displayRows(窗口切片 + 同曲多源合并);窗口/padding 仍按 props.songs
-// 原始索引计算(虚拟滚动范围不变,合并后行数略少 → 底部少量留白,无碍)。
-const visibleRows = computed(() => displayRows.value);
-/** 行号/索引换算:虚拟化时加上窗口起点,保证显示的行号仍是全局序号 */
+const virtualized = computed(() => displayRows.value.length > VIRTUAL_THRESHOLD);
+// 虚拟窗口直接切片 displayRows:行号、渲染行、padding 使用同一套索引,
+// 不再出现「合并掉的行仍占 padding → 视口底部空洞」。
+const visibleRows = computed(() => (virtualized.value ? displayRows.value.slice(startIndex.value, endIndex.value) : displayRows.value));
+/** 行号/索引换算:虚拟化时加上窗口起点,保证显示的行号是「显示行」全局序号 */
 const rowGlobalIdx = (i: number) => (virtualized.value ? startIndex.value : 0) + i;
 const padTop = computed(() => startIndex.value * rowH.value);
-const padBottom = computed(() => (props.songs.length - endIndex.value) * rowH.value);
+const padBottom = computed(() => Math.max(0, displayRows.value.length - endIndex.value) * rowH.value);
 
 function findScrollParent(el: HTMLElement | null): HTMLElement | Window {
   let node = el?.parentElement ?? null;
@@ -489,13 +501,20 @@ function recomputeWindow() {
   const bodyRect = body.getBoundingClientRect();
   const spTop = isWin ? 0 : (sp as HTMLElement).getBoundingClientRect().top;
   const listTopInSp = bodyRect.top - spTop + scrollTopV;
-  const total = props.songs.length;
+  const total = displayRows.value.length;
   const s = Math.max(0, Math.floor((scrollTopV - listTopInSp) / rowH.value) - BUFFER);
   const e = Math.min(total, Math.ceil((scrollTopV + vh - listTopInSp) / rowH.value) + BUFFER);
   startIndex.value = s;
   endIndex.value = Math.max(e, s);
-  // 无限滚动模式:把可见行区间交给父级窗口化加载器(按块预取 + 剪枝)。
-  if (props.onWindow) props.onWindow(s, Math.max(e, s));
+  // 无限滚动模式:显示行区间要映射回原始稀疏数组下标,才能正确命中分页块。
+  // 合并行只保留主行的 sourceIndex(其余源数据已随 sources 一起下发,无需再拉块)。
+  if (props.onWindow) {
+    const first = displayRows.value[s];
+    const last = displayRows.value[Math.min(endIndex.value, total) - 1];
+    const srcStart = first?.sourceIndex ?? s;
+    const srcEnd = (last?.sourceIndex ?? e) + 1;
+    props.onWindow(srcStart, Math.max(srcStart + 1, srcEnd));
+  }
 }
 
 let scrollBound = false;
@@ -541,8 +560,8 @@ watch(virtualized, (v) => {
     endIndex.value = 0;
   }
 });
-// 列表长度变化(翻页/过滤)后重算窗口,避免停留在越界区间。
-watch(() => props.songs.length, () => {
+// 显示行数变化(翻页/过滤/组展开/合并结果变化)后重算窗口,避免停留在越界区间。
+watch(() => displayRows.value.length, () => {
   if (virtualized.value) recomputeWindow();
 });
 
@@ -557,7 +576,10 @@ onBeforeUnmount(unbindScroll);
 <style lang="scss" scoped>
 .song-list {
   border-radius: 12px;
-  overflow: hidden;
+  // 不能用 overflow:hidden:行 hover 浮起(translateY(-5px))与 34px 阴影会被列表
+  // 盒模型边缘硬切,看起来像浮窗被窗口截断。改用 overflow:visible, 顶部圆角
+  // 由 .list-header 自己承担(列表本身无背景,不需要靠裁剪出圆角)。
+  overflow: visible;
 }
 
 .list-header {
@@ -573,6 +595,7 @@ onBeforeUnmount(unbindScroll);
   letter-spacing: 0.5px;
   text-transform: uppercase;
   background: var(--mf-fill-1);
+  border-radius: 12px 12px 0 0;
   .col { padding: 0 8px; }
   .col-duration { text-align: center; }
   .col-actions { text-align: right; }
@@ -587,11 +610,18 @@ onBeforeUnmount(unbindScroll);
   border-radius: 8px;
   margin: 2px 0;
   cursor: pointer;
-  transition: background 0.18s ease;
+  position: relative;
+  // 悬浮浮动效果:与艺术家/专辑卡片同款(translateY(-5px)+阴影+0.22s)。
+  // 仅 :hover 时施加 transform,非 hover 计算值为 none → 不留永久 stacking context,
+  // 避免旧 Chromium 上穿透 fixed 弹窗/迷你播放器(同 home-card-in backwards 的考量)。
+  transition: background 0.18s ease, transform 0.22s ease, box-shadow 0.22s ease;
   color: var(--fnos-text-primary-dim);
 
   &:hover {
     background: var(--mf-fill-2);
+    transform: translateY(-5px);
+    box-shadow: 0 14px 34px rgba(0, 0, 0, 0.4);
+    z-index: 2;
     .col-actions :deep(.row-btn) { opacity: 1; }
     .song-cover-wrap .cover-play { opacity: 1; transform: scale(1); }
     .row-index { display: none; }

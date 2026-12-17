@@ -1113,7 +1113,7 @@
       "smbPort": "Port",
       "smbDomain": "Domain",
       "smbExample": "Example: \\\\192.168.1.100\\Music\\无损音乐 — host 192.168.1.100, share Music, root /docker/musicflow/无损音乐 (leading slash optional)",
-      "smbSpecialChars": "SMB does not support special characters such as ? * : / \\ < > | \". Such filenames appear as 8.3 short names — prefer a Local or WebDAV source.",
+      "smbSpecialChars": "! SMB is not recommended - SMB does not support song names containing ? * : / \\ < >",
       "songCount": "Songs",
       "songUnit": "tracks",
       "namePlaceholder": "Enter a name",

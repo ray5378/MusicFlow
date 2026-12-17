@@ -7,9 +7,9 @@
       <div class="fav-meta">
         <div class="label">{{ t('favorites.title') }}</div>
         <h1>{{ t('favorites.title') }}</h1>
-        <div class="info">{{ t('favorites.info', { count: total }) }}</div>
+        <div class="info">{{ t('favorites.info', { count: favCounts.song }) }}</div>
         <div class="actions">
-          <el-button type="primary" @click="playAll" :disabled="total === 0">{{ t('favorites.playAll') }}</el-button>
+          <el-button type="primary" @click="playAll" :disabled="favCounts.song === 0">{{ t('favorites.playAll') }}</el-button>
           <el-button @click="togglePool"><MfIcon name="Wand2" />{{ inPool ? t('favorites.removeFromPool') : t('favorites.addToPool') }}</el-button>
         </div>
       </div>
@@ -37,7 +37,7 @@
         <template v-for="g in playlistViews" :key="g.item ? g.item.id : 'ph-' + g.idx">
           <div
             v-if="g.item"
-            class="playlist-card"
+            class="playlist-card fnos-card-sheen"
             :style="playlistCardStyle(g.idx)"
             @contextmenu="openContextMenu($event, plActions(g.item), g.item.name, playlistMeta(g.item))"
             v-longpress="() => openActionSheet(plActions(g.item), g.item.name, playlistMeta(g.item))"
@@ -80,7 +80,7 @@
         <template v-for="g in albumViews" :key="g.item ? g.item.id : 'ph-' + g.idx">
           <div
             v-if="g.item"
-            class="album-card"
+            class="album-card fnos-card-sheen"
             :style="albumCardStyle(g.idx)"
             @contextmenu="openContextMenu($event, albumActions(g.item), g.item.name, albumMeta(g.item))"
             v-longpress="() => openActionSheet(albumActions(g.item), g.item.name, albumMeta(g.item))"
@@ -119,7 +119,7 @@
         <template v-for="g in artistViews" :key="g.item ? g.item.id : 'ph-' + g.idx">
           <div
             v-if="g.item"
-            class="artist-card"
+            class="artist-card fnos-card-sheen"
             :style="artistCardStyle(g.idx)"
             @contextmenu="openContextMenu($event, artistActions(g.item), g.item.name, formatAlbumCount(g.item.albumCount))"
             v-longpress="() => openActionSheet(artistActions(g.item), g.item.name, formatAlbumCount(g.item.albumCount))"
@@ -179,11 +179,15 @@ const fav = useFavoritesStore();
 // ===== 分区 =====
 type FavTab = "playlist" | "song" | "album" | "artist";
 const tab = ref<FavTab>("playlist");
+// 各分区总数:分区未打开时列表数据尚未加载,不能直接用各列表的 total(会一直是 0)。
+// 挂载时先发一次极轻量的 getStarred2?size=1 只取三类 total 作为初始计数,
+// 之后对应分区加载完成时再用列表返回的 total 覆盖。
+const favCounts = reactive({ song: 0, album: 0, artist: 0 });
 const tabs = computed(() => [
   { key: "playlist" as FavTab, label: t("favorites.tab.playlist"), count: playlistTotal.value },
-  { key: "song" as FavTab, label: t("favorites.tab.song"), count: total.value },
-  { key: "album" as FavTab, label: t("favorites.tab.album"), count: albumTotal.value },
-  { key: "artist" as FavTab, label: t("favorites.tab.artist"), count: artistTotal.value },
+  { key: "song" as FavTab, label: t("favorites.tab.song"), count: favCounts.song },
+  { key: "album" as FavTab, label: t("favorites.tab.album"), count: favCounts.album },
+  { key: "artist" as FavTab, label: t("favorites.tab.artist"), count: favCounts.artist },
 ]);
 function switchTab(key: FavTab) {
   if (tab.value === key) return;
@@ -228,7 +232,9 @@ const { list: songs, loading, total, reload: loadFavorites, onWindow } = useInfi
   async (offset, size) => {
     const res = await api.get("/rest/getStarred2", { params: { offset, size } });
     const starred2 = res.data["subsonic-response"]?.starred2;
-    return { items: starred2?.song || [], total: starred2?.songTotal || 0 };
+    const t = starred2?.songTotal || 0;
+    favCounts.song = t;
+    return { items: starred2?.song || [], total: t };
   },
   { chunk: 200, keepRows: 300, prefetchBlocks: 2, concurrency: 3 }
 );
@@ -238,7 +244,9 @@ const albumGrid = useCardGrid<any>(
   async (offset, size) => {
     const res = await api.get("/rest/getStarred2", { params: { offset, size } });
     const starred2 = res.data["subsonic-response"]?.starred2;
-    return { items: starred2?.album || [], total: starred2?.albumTotal || 0 };
+    const t = starred2?.albumTotal || 0;
+    favCounts.album = t;
+    return { items: starred2?.album || [], total: t };
   },
   { chunk: 60, keepRows: 120, prefetchBlocks: 2, concurrency: 3, minTileWidth: 180, gap: 20, coverRatio: 1, rowFooter: 80 }
 );
@@ -260,7 +268,9 @@ const artistGrid = useCardGrid<any>(
   async (offset, size) => {
     const res = await api.get("/rest/getStarred2", { params: { offset, size } });
     const starred2 = res.data["subsonic-response"]?.starred2;
-    return { items: starred2?.artist || [], total: starred2?.artistTotal || 0 };
+    const t = starred2?.artistTotal || 0;
+    favCounts.artist = t;
+    return { items: starred2?.artist || [], total: t };
   },
   { chunk: 60, keepRows: 120, prefetchBlocks: 2, concurrency: 3, minTileWidth: 160, gap: 18, rowHeight: 212 }
 );
@@ -304,7 +314,17 @@ async function togglePool() {
 }
 
 function playSong(song: any) { playerStore.playSong(song); }
-function playAll() { const all = songs.value.filter(Boolean); if (all.length > 0) playerStore.playQueue(all); }
+async function playAll() {
+  let all = songs.value.filter(Boolean);
+  // 未打开过歌曲分区时列表尚未加载;直接点「播放全部」需先拉取收藏歌曲
+  if (!loadedTabs.has("song")) {
+    try {
+      const res = await api.get("/rest/getStarred2", { params: { offset: 0, size: 0 } });
+      all = res.data["subsonic-response"]?.starred2?.song || [];
+    } catch { all = []; }
+  }
+  if (all.length > 0) playerStore.playQueue(all);
+}
 
 function openAlbum(album: any) {
   if (menuGuard()) return;
@@ -412,9 +432,24 @@ function loadAll() {
   if (loadedTabs.has("album")) albumGrid.reload();
   if (loadedTabs.has("artist")) artistGrid.reload();
 }
+// 只取三类收藏总数:size=1 时后端仅序列化 1 条歌曲/专辑/艺人(实测 ~4ms),但会返回
+// 完整的 songTotal/albumTotal/artistTotal,避免为了显示页签数字把四个分区全量加载。
+let countsSeq = 0;
+async function loadFavoriteCounts() {
+  const seq = ++countsSeq;
+  try {
+    const res = await api.get("/rest/getStarred2", { params: { offset: 0, size: 1 } });
+    const s = res.data["subsonic-response"]?.starred2;
+    if (!s || seq !== countsSeq) return;
+    favCounts.song = s.songTotal || 0;
+    favCounts.album = s.albumTotal || 0;
+    favCounts.artist = s.artistTotal || 0;
+  } catch { /* 保留已有计数 */ }
+}
 
 onMounted(() => {
   loadAll();
+  loadFavoriteCounts();
   fav.loadFavorites();
   loadPoolStatus();
   nextTick(() => {
@@ -426,11 +461,13 @@ onMounted(() => {
 // 收藏状态在任何页面发生变化(点击我喜欢/取消收藏)后,列表实时重载。
 watch(() => fav.revision, () => {
   loadAll();
+  loadFavoriteCounts();
   fav.loadFavorites();
 });
 // 右键「从音乐库删除」成功后刷新(收藏里的 web 歌曲被级联清除)
 function onSongDeleted() {
   loadAll();
+  loadFavoriteCounts();
   fav.loadFavorites();
 }
 onBeforeUnmount(() => window.removeEventListener("mf:song-deleted", onSongDeleted));

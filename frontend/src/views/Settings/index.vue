@@ -51,7 +51,7 @@
           <span class="theme-meta">
             <span class="theme-name">
               {{ t(opt.nameKey) }}
-              <em v-if="opt.value === 'dark-glass'" class="theme-default">{{ t('settings.theme.default') }}</em>
+              <em v-if="opt.value === 'light-clean'" class="theme-default">{{ t('settings.theme.default') }}</em>
             </span>
             <span class="theme-mode">{{ t(opt.modeKey) }}</span>
           </span>

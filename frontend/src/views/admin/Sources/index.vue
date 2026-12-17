@@ -146,7 +146,7 @@
         </template>
         <template v-else-if="newSource.type === 'smb'">
           <p style="margin: -4px 0 6px 100px; font-size: 12px; color: var(--el-text-color-secondary); line-height: 1.5;">{{ t('admin.sources.smbExample') }}</p>
-          <p class="smb-warn" style="margin: 0 0 12px 100px; font-size: 12px; line-height: 1.6;">{{ t('admin.sources.smbSpecialChars') }}</p>
+          <p class="smb-warn" style="margin: 0 0 12px 100px; font-size: 14px; font-weight: 700; line-height: 1.6;">{{ t('admin.sources.smbSpecialChars') }}</p>
           <el-form-item :label="t('admin.sources.smbHost')"><el-input v-model="newSource.config.host" placeholder="192.168.1.100" /></el-form-item>
           <el-form-item :label="t('admin.sources.smbShare')"><el-input v-model="newSource.config.share" placeholder="Music" /></el-form-item>
           <el-form-item :label="t('admin.sources.smbPort')"><el-input-number v-model="newSource.config.port" :min="1" :max="65535" controls-position="right" /></el-form-item>
@@ -193,7 +193,7 @@
           <el-form-item :label="t('admin.sources.rootPath')"><el-input v-model="editSource.config.root_path" /></el-form-item>
         </template>
         <template v-else-if="editSource.type === 'smb'">
-          <p class="smb-warn" style="margin: 0 0 12px 100px; font-size: 12px; line-height: 1.6;">{{ t('admin.sources.smbSpecialChars') }}</p>
+          <p class="smb-warn" style="margin: 0 0 12px 100px; font-size: 14px; font-weight: 700; line-height: 1.6;">{{ t('admin.sources.smbSpecialChars') }}</p>
           <el-form-item :label="t('admin.sources.smbHost')"><el-input v-model="editSource.config.host" /></el-form-item>
           <el-form-item :label="t('admin.sources.smbShare')"><el-input v-model="editSource.config.share" /></el-form-item>
           <el-form-item :label="t('admin.sources.smbPort')"><el-input-number v-model="editSource.config.port" :min="1" :max="65535" controls-position="right" /></el-form-item>
@@ -458,6 +458,8 @@ onUnmounted(() => {
 <style lang="scss" scoped>
 .admin-sources { padding: 24px 32px 130px; max-width: 1200px; margin: 0 auto; }
 .smb-warn {
+  font-size: 14px;
+  font-weight: 700;
   color: var(--el-color-warning);
   background: var(--el-color-warning-light-9);
   border: 1px solid var(--el-color-warning-light-7);

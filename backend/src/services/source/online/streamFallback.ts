@@ -72,8 +72,15 @@ export const PROBE_TIMEOUT_DEFAULT_MS = 12 * 1000;
 /** 单次换源链路的总预算(毫秒):覆盖 search + 全部候选 probe + 纯 stream 插件 resolveStream。
  *  2026-12-16(性能):此前每个候选/插件各享独立 timeout(12s),lx-source 全源回退实测阻塞
  *  8.2s、叠加本尊搜索/探测可到十几秒。预算耗尽视为「不可判定」(写 transient 短期退避),
- *  绝不写 definitive 负缓存。 */
-const FALLBACK_TOTAL_BUDGET_DEFAULT_MS = 6 * 1000;
+ *  绝不写 definitive 负缓存。
+ *  2026-12-17(用户拍板):预算 6s → 15s。实测换源搜索 + lx-source 全源回退合计 8~9s,
+ *  旧 6s 预算先耗尽 ⇒ budgetHit=true ⇒ 即使所有源都明确付费/404 也只写 transient,
+ *  宽容尾巴放行后真实出流 404 ⇒ 客户端自动跳歌。放宽到 15s 让换源链完整跑完,
+ *  明确全败时落到 definitive(自动跳下一首,无提示)。
+ *  为何不是 30s/10s:30s 会把换源耗时直接暴露进首字节链路 —— 客户端 idle 看门狗 10s
+ *  (跨仓契约,镜像服务端首字节等待 8s)会抢先判死、投屏设备 10~15s 超时断连;
+ *  10s 又截断 lx-source 实测 20s 降档,回到 transient 老坑。15s 兼顾两者。 */
+const FALLBACK_TOTAL_BUDGET_DEFAULT_MS = 15 * 1000;
 const BUDGET_EXHAUSTED = Symbol("budget-exhausted");
 
 /** 剩余预算与单步超时的较小值(<=0 表示预算已耗尽)。 */

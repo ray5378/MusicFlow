@@ -14,6 +14,7 @@ import { seekTargetFromLogical, toLogicalPosition, withTimeOffset } from "@/util
 import { prefetchEnabled, prefetchNext, resetPrefetch, takePrefetched } from "@/utils/nextPrefetch";
 import { alignSeekSeconds } from "@/utils/seekGranularity";
 import { adoptPolledPosition } from "@/utils/pollPosition";
+import { newStallState, tickStallWatchdog } from "@/utils/stallWatchdog";
 import { peerTargetMeta } from "@/utils/playerTargetMeta";
 import { gt } from "@/locales";
 
@@ -650,6 +651,8 @@ export const usePlayerStore = defineStore("player", () => {
     localSeekActive = false; // 重建开始：手指值已落地，后续由 timer 按新流位置推进
     localStreamOffset.value = offset;
     if (howl) { howl.unload(); howl = null; }
+    // 换歌/重建：复位无进展看门狗，避免上一首的停滞计时串到新流。
+    Object.assign(webStall, newStallState());
     if (localPrefetchBlobUrl) { try { URL.revokeObjectURL(localPrefetchBlobUrl); } catch {} localPrefetchBlobUrl = null; }
     const song = localQueue.value[localIndex.value];
     if (!song) { localHowlSong = null; return; }
@@ -1216,6 +1219,13 @@ export const usePlayerStore = defineStore("player", () => {
     }
   }
 
+  // Web 本地播放「无进展看门狗」(2026-12-17)：Howler 2.2.4 的 html5 模式只监听 <audio>.error，
+  // 不监听 stalled/waiting。换源/首字节等待/缓冲挂起时既不 ended 也不 error → UI 永久停住、
+  // 无法下一首。这里在 250ms 进度轮询里检测「想播但位置零前进」，命中即走与原 loaderror
+  // 相同的 localHandlePlaybackError（静默自动跳下一首，与确定不可播一致，不弹提示）。
+  // 判定逻辑与阈值在 @/utils/stallWatchdog（纯函数、可单测）。
+  const webStall = newStallState();
+
   let localProgressTimer: ReturnType<typeof setInterval> | null = null;
   function startLocalProgressTimer() {
     stopLocalProgressTimer();
@@ -1228,10 +1238,21 @@ export const usePlayerStore = defineStore("player", () => {
       // 拖动手势进行中（S1）：显示以手指为准，timer 不覆盖 currentTime，只做按钮自愈。
       if (localSeekActive) return;
       if (playing) {
-        localCurrentTime.value = toLogicalPosition(howl.seek() as number || 0, localStreamOffset.value, localDuration.value);
+        const rawPos = (howl.seek() as number) || 0;
+        localCurrentTime.value = toLogicalPosition(rawPos, localStreamOffset.value, localDuration.value);
         updateLocalLyric();
         // 学习音频每 10 秒心跳一次进度(内部按 studyReportAt 节流,非学习音频直接返回)。
         reportStudyProgress();
+        // 无进展看门狗：position 有前进即复位；想播却卡在起点分 idle/loading 两档计时。
+        const node = (howl as any)?._sounds?.[0]?._node as HTMLAudioElement | undefined;
+        const hasSource = !!node && node.readyState >= 2;
+        if (tickStallWatchdog(webStall, rawPos, hasSource, Date.now())) {
+          const stalledSongId = localHowlSong?.id || localQueue.value[localIndex.value]?.id || "";
+          const hitLevel = webStall.level === "idle" ? "idle(no-source/first-byte)" : "loading(no-progress)";
+          console.warn(`[player] Stall watchdog hit ${hitLevel}, auto-skip: ${stalledSongId}`);
+          localHandlePlaybackError(stalledSongId);
+          return;
+        }
       }
     }, 250);
   }

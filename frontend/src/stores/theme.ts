@@ -1,5 +1,5 @@
 // 外观皮肤：浏览器本地偏好（不跟账号同步），四套皮肤 = 2 套日间 + 2 套夜间。
-// 默认「暗色玻璃」(dark-glass)。首屏防闪由 index.html 内联脚本提前写入
+// 默认「简洁浅白」(light-clean)。首屏防闪由 index.html 内联脚本提前写入
 // <html data-theme>；本模块负责运行时切换、持久化与多标签页同步。
 import { defineStore } from "pinia";
 import { ref } from "vue";
@@ -11,7 +11,7 @@ export const THEME_SKINS = [
   "light-glass",
 ] as const;
 export type ThemeSkin = (typeof THEME_SKINS)[number];
-export const DEFAULT_THEME: ThemeSkin = "dark-glass";
+export const DEFAULT_THEME: ThemeSkin = "light-clean";
 export const THEME_STORAGE_KEY = "mf_theme";
 
 // 移动端地址栏 / 浏览器顶栏主题色（与 themes.scss 的 canvas 顶色一致）

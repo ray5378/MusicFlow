@@ -4,7 +4,12 @@
 import "../plugins/_env.js";
 
 import { describe, it, expect } from "vitest";
-import { songSourceInfo } from "../../src/utils/songSource.js";
+import {
+  songSourceInfo,
+  serializeSongRow,
+  sanitizeDisplayComment,
+  stripSourceProvenanceFromTags,
+} from "../../src/utils/songSource.js";
 
 describe("songSourceInfo", () => {
   it("非 web 类型一律返回空来源(前端不显示徽标)", () => {
@@ -70,5 +75,43 @@ describe("songSourceInfo", () => {
 
   it("pluginEntry 缺失 → sourcePluginId 空串", () => {
     expect(songSourceInfo({ type: "web", sourceData: JSON.stringify({ source: "qq" }) }).sourcePluginId).toBe("");
+  });
+});
+
+describe("serializeSongRow — 路径与备注展示过滤", () => {
+  const base = {
+    id: "s1",
+    title: "T",
+    artist: "A",
+    album: "B",
+    duration: 200,
+    bitRate: 1000,
+    suffix: "flac",
+    contentType: "audio/flac",
+    size: 100,
+    type: "local",
+    path: "l:dl-648:/MUSIC/LOSSLESS/A/B.flac",
+  };
+
+  it("列表行带真实 path(客户端歌曲信息不再显示 —)", () => {
+    const row = serializeSongRow(base);
+    expect(row.path).toBe("l:dl-648:/MUSIC/LOSSLESS/A/B.flac");
+  });
+
+  it("自造取链备注不展示；普通备注原样保留", () => {
+    const generated = "来源:kg 声明音质:flac/1189kbps 源实测音质:flac/1183kbps/48kHz/16bit 取链时间:2026-10-21T14:42:41.358Z";
+    expect(serializeSongRow({ ...base, comment: generated }).comment).toBe("");
+    expect(serializeSongRow({ ...base, comment: "我的备注" }).comment).toBe("我的备注");
+    expect(sanitizeDisplayComment(undefined)).toBe("");
+  });
+
+  it("原始标签里的同类备注被递归剔除，其余标签保留", () => {
+    const generated = "来源:kg 声明音质:flac/1189kbps 源实测音质:flac/1183kbps/48kHz/16bit 取链时间:2026-10-21T14:42:41.358Z";
+    const tags = stripSourceProvenanceFromTags({
+      title: "FAYA",
+      comment: [{ text: generated }],
+      native: { TITLE: "FAYA", DESCRIPTION: generated },
+    });
+    expect(tags).toEqual({ title: "FAYA", native: { TITLE: "FAYA" } });
   });
 });

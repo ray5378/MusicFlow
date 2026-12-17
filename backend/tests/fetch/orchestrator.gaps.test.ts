@@ -746,7 +746,7 @@ describe("orchestrator — 缺口补齐", () => {
     expect(got.genre).toBe("Rock");
     expect(got.album).toBe("Alb");
     expect(got.lyric).toBe("[00:01.00]la\n[00:02.00]la\n[00:03.00]la\n[00:04.00]la\n[00:05.00]la");
-    expect(got.comment).toContain("44kHz"); // describeQuality 的采样率分支
+    expect(got.comment).toBeUndefined(); // 不写来源/音质/取链时间自造备注
     expect(r.warnings.some((w) => w.includes("封面获取失败"))).toBe(true);
     expect(r.warnings.some((w) => w.includes("标签告警"))).toBe(true);
   });
@@ -990,10 +990,9 @@ describe("orchestrator — 缺口补齐", () => {
     expect(r.warnings.some((w) => w.includes("增值标签采集异常"))).toBe(true);
   });
 
-  it("G33. comment 双口径：平台声明 mp3/128、源实测 flac/817 → 两个口径都必须落进 comment", async () => {
-    // 复现 240 真实场景：酷狗把无损源**声明**成 mp3/128（extra 阶梯虚标），下载后内容嗅探
-    // 判定 flac、有效码率 817，按「源达标无损」落 losslessRoot。comment 只写声明值会让
-    // 「128K 为何在无损目录」变成悬案，故必须同时写出「声明音质」与「源实测音质」两个口径。
+  it("G33. 不写来源诊断备注：声明 mp3/128、源实测 flac/817 时 comment 仍不写入", async () => {
+    // 2026-12-17 产品调定：平台声明/源实测/取链时间这类内部诊断信息只留在任务日志，
+    // 不再写进音频文件备注标签（历史文件里的同类备注由展示层过滤）。
     let got: Record<string, unknown> = {};
     const deps = makeDeps({
       collectCandidates: async () => [
@@ -1026,9 +1025,6 @@ describe("orchestrator — 缺口补齐", () => {
       deps,
     });
     expect(r.items[0].status).toBe("done");
-    const comment = String(got.comment);
-    expect(comment).toContain("声明音质:mp3/128kbps"); // 口径一：平台声明（cand.declared）
-    expect(comment).toContain("源实测音质:flac/817kbps"); // 口径二：下载后源探针（probed）
-    expect(comment).toMatch(/取链时间:/);
+    expect(got.comment).toBeUndefined();
   });
 });

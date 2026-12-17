@@ -72,7 +72,7 @@
       <template v-for="g in gridViews" :key="g.item ? g.item.id : 'ph-' + g.idx">
       <div
         v-if="g.item"
-        class="playlist-card"
+        class="playlist-card fnos-card-sheen"
         :style="cardStyle(g.idx)"
         @contextmenu="openContextMenu($event, cardActions(g.item), g.item.name, cardMeta(g.item))"
         v-longpress="() => openActionSheet(cardActions(g.item), g.item.name, cardMeta(g.item))"
@@ -93,7 +93,6 @@
             <span>{{ cardMetaShort(g.item) }}</span>
             <MfIcon v-if="g.item.favorite" name="Heart" :filled="true" :size="13" class="pl-fav-heart" />
           </div>
-          <div class="playlist-sub" v-if="g.item.isImported && g.item.created">{{ t('playlists.importedOn', { date: formatCreated(g.item.created) }) }}</div>
         </div>
         <el-dropdown trigger="click" class="playlist-menu" @click.stop @command="(cmd: string) => handleCardCommand(cmd, g.item)">
           <el-button size="small" circle @click.stop><MfIcon name="MoreHorizontal" /></el-button>
@@ -130,7 +129,7 @@
         <p>{{ searchQuery.trim() ? t('playlists.noResults') : t('playlists.remoteSearchHint', { name: currentProviderName }) }}</p>
       </div>
       <div class="playlist-grid">
-        <div class="playlist-card" v-for="(rp, i) in remoteResults" :key="i">
+        <div class="playlist-card fnos-card-sheen" v-for="(rp, i) in remoteResults" :key="i">
           <div class="playlist-cover mf-coverwrap" @click="openRemote(rp)">
             <span class="remote-source-tag">{{ rp.providerName ? rp.providerName + "·" : "" }}{{ rp.platformLabel }}</span>
             <img v-if="rp.cover" :src="rp.cover" loading="lazy" decoding="async" fetchpriority="low" referrerpolicy="no-referrer" />
@@ -176,7 +175,7 @@
           <span class="agg-meta">{{ t('playlists.webResultsMeta') }}</span>
         </div>
         <div class="playlist-grid">
-        <div class="playlist-card" v-for="(rp, i) in remoteResults" :key="rp.providerId + ':' + rp.source + ':' + rp.id">
+        <div class="playlist-card fnos-card-sheen" v-for="(rp, i) in remoteResults" :key="rp.providerId + ':' + rp.source + ':' + rp.id">
           <div class="playlist-cover mf-coverwrap" @click="openRemote(rp)">
             <span class="remote-source-tag">{{ rp.providerName ? rp.providerName + "·" : "" }}{{ rp.platformLabel }}</span>
             <img v-if="rp.cover" :src="rp.cover" loading="lazy" decoding="async" fetchpriority="low" referrerpolicy="no-referrer" />
@@ -1293,14 +1292,15 @@ onUnmounted(() => {
   .playlist-info {
     position: relative;
     padding: 12px;
-    background: linear-gradient(180deg, rgba(0,0,0,0.25) 0%, rgba(0,0,0,0.55) 100%);
+    /* 封面底部信息条底色随皮肤反转（暗色深遮罩 / 浅色浅白渐变），
+       保证标题与元信息文字在任何皮肤下都清晰可读。 */
+    background: var(--mf-cover-info-bg);
     margin-top: -40px;
     padding-top: 48px;
     .playlist-name { font-weight: 600; font-size: 14px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--fnos-text-primary); transition: color 0.18s ease; }
     .playlist-meta { font-size: 12px; color: var(--fnos-text-tertiary); margin-top: 4px; display: flex; align-items: center; justify-content: space-between; gap: 4px;
       .pl-fav-heart { color: var(--mf-red-text); flex-shrink: 0; }
     }
-    .playlist-sub { font-size: 12px; color: var(--fnos-text-tertiary); margin-top: 4px; }
   }
   .playlist-info:hover .playlist-name { color: var(--mf-red-text); }
   .playlist-menu { position: absolute; top: 8px; right: 8px; opacity: 0; transition: opacity 0.2s; z-index: 8; }

@@ -126,7 +126,6 @@ export interface FetchConfig {
   inspectTopN?: number;
   fileConflictPolicy: ConflictPolicy;
   overwriteExisting: boolean;
-  writeSourceComment: boolean;
   embedCover: boolean;
   maxConcurrentDownloads: number;
   /** 同时推进多少首歌的流水线（目标级并行，PATCH16）。1 = 串行（旧行为）；上限 64（PATCH20）。
@@ -219,7 +218,6 @@ export const DEFAULT_FETCH_CONFIG: FetchConfig = {
   inspectTopN: 6,
   fileConflictPolicy: "keepBetter",
   overwriteExisting: false,
-  writeSourceComment: true,
   embedCover: true,
   maxConcurrentDownloads: 2,
   /** PATCH16 目标级并行：同时推进多少首歌的流水线（下载仍受 maxConcurrentDownloads / 单站闸约束）。默认 3 */

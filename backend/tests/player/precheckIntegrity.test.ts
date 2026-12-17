@@ -170,13 +170,14 @@ describe("第六闸 precheckIntegrity：有界等待与判死落地", () => {
     expect(dt).toBeLessThan(4000);
   });
 
-  it("等待上界的硬约束：precheckWaitMs 上界 9000 < playCurrent 外层 withTimeout 的 10_000", () => {
+  it("等待上界的硬约束：precheckWaitMs 上界 9000 < playCurrent 外层 withTimeout 的 25_000", () => {
     // 2026-10-21 240 事故：playCurrent 被一次 await 永久占用。这一闸的等待必须**严格小于**
-    // 外层 10s 兜底，否则等于把「永久占用」的口子又开了一遍。
+    // 外层兜底（2026-12-17 换源预算 6s→15s 后由 10s 调到 25s），否则等于把「永久占用」
+    // 的口子又开了一遍。precheck 上限仍是 9000，只是外层变大，约束依旧成立。
     const spec = (PREFETCH_NUM_SPECS as Record<string, any>).precheckWaitMs;
     expect(spec).toBeTruthy();
     expect(spec.max).toBe(9000);
-    expect(spec.max).toBeLessThan(10_000);
+    expect(spec.max).toBeLessThan(25_000);
     expect(spec.def).toBe(3000);
     expect(spec.min).toBe(0); // 0 = 关闸
   });

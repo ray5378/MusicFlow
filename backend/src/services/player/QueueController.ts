@@ -297,8 +297,11 @@ export class QueueController extends EventEmitter {
    *  必须据此判断「设备上那条流是不是按当前偏好编码的」，不同就得重投。 */
   private appliedSpeed = new Map<string, number>();
   /** 最后一次**PLAYING**采样(位置/时长/时刻),供 advance 时外推旧曲还能听多久。
-   *  与 lastPos 分开:lastPos 只记位置(链路恢复/冻结用),这里还要时长与时间戳。 */
-  private lastPlaying = new Map<string, { pos: number; dur: number; at: number; disp?: number }>();
+   *  与 lastPos 分开:lastPos 只记位置(链路恢复/冻结用),这里还要时长与时间戳。
+   *  songId(2026-12-17):采样属于哪首歌。advance 设 displayHold 前必须校验它==旧曲,
+   *  否则一首从未播出(付费/404)的歌会拿上一首的残留采样算出虚假尾巴,把 UI 显示
+   *  钉在旧曲,而音频已切下一首 ⇒「显示 A 播放 B」。 */
+  private lastPlaying = new Map<string, { pos: number; dur: number; at: number; disp?: number; songId?: string }>();
   /** 最近一拍从设备读到的「当前播的歌 id」（MA 从出流 token 反解）。
    *  预灌后 MA 会自己切歌，track_changed 分支靠它在 MF 队列里定位、只同步不重投。 */
   private lastMediaSongId = new Map<string, string>();
@@ -670,7 +673,7 @@ export class QueueController extends EventEmitter {
       const q = this.queues.get(playerId);
       const item = q && q.currentIndex >= 0 ? q.items[q.currentIndex] : undefined;
       const dur = item ? this.knownDuration(item) : 0;
-      if (dur > 0) this.lastPlaying.set(playerId, { pos: Math.max(0, arg), dur, at: Date.now() });
+      if (dur > 0) this.lastPlaying.set(playerId, { pos: Math.max(0, arg), dur, at: Date.now(), songId: item?.songId });
     }
     // debug:传输命令入口留痕。拖动进度条时这里是"一次拖动实际发了几个 seek"的第一手证据
     // (前端有 250ms 防抖,但连拖/多点仍可能并发下发;tid 相同即为同一个请求链)。
@@ -1059,6 +1062,8 @@ export class QueueController extends EventEmitter {
               disp: typeof state.displayPosition === "number" ? state.displayPosition : undefined,
               dur: typeof state.duration === "number" ? state.duration : 0,
               at: Date.now(),
+              // 2026-12-17:标记采样属于队列当前曲,供 advance/displayHold 校验跨曲误用。
+              songId: q.items[q.currentIndex]?.songId,
             });
           }
         }
@@ -1363,10 +1368,18 @@ export class QueueController extends EventEmitter {
           const holdItem = holdIndex >= 0 ? q.items[holdIndex] : undefined;
           if (holdItem) {
             const sample = this.lastPlaying.get(id);
+            // 2026-12-17(显示/音频不一致根因):displayHold 用最后一次 PLAYING 采样外推
+            // 「旧曲还可听多久」。若旧曲从未真正播出(付费/404 起播失败),采样残留的是
+            // 上一首歌的位置/时长,会算出几秒~几分钟的虚假尾巴,把 UI 显示钉在旧曲
+            // (TIME ZONE),而音频已切下一首(《倒带》) ⇒ 用户以为匹配错歌。
+            // 采样带 songId 后:仅当它属于旧曲(或旧数据无 songId,保守兼容)才据此设 hold;
+            // 跨曲采样一律不设 ⇒ 显示立即跟随队列切到真正出声的新曲。
+            const sampleMatchesOld =
+              !!sample && (!sample.songId || sample.songId === holdItem?.songId);
             const holdDur = this.knownDuration(holdItem) || sample?.dur || 0;
             let holdPosAtSet = 0;
             let holdRemain = 0;
-            if (holdDur > 0 && sample) {
+            if (holdDur > 0 && sample && sampleMatchesOld) {
               holdPosAtSet = Math.min(holdDur, (sample.disp ?? sample.pos) + (Date.now() - sample.at) / 1000);
               // ★ 用「本轮 poll 刚上报的位置」钳住外推值(2026-11-14 240 混合组实测)。
               //   泵在曲末会一次推满(位置从 190 跳到 202),而 lastPlaying 只在 PLAYING
@@ -2310,7 +2323,7 @@ export class QueueController extends EventEmitter {
    *    ④ 完整性判官开着。
    *
    *  等待上界 `precheckWaitMs`(默认 3000ms,`0` = 关闸),**严格小于** playCurrent 外层
-   *  `withTimeout(...,10_000,...)`;超时 / 预取异常 / 仍判定不出 ⇒ 一律返回 "play"。
+   *  `withTimeout(...,25_000,...)`;超时 / 预取异常 / 仍判定不出 ⇒ 一律返回 "play"。
    *  2026-10-21 240 事故就是 playCurrent 被一次 await 永久占用(HiVi 卡在《亲爱的你啊》),
    *  所以这里复用 withTimeout:超时必然继续,且不新增任何无兜底的 await。 */
   private async precheckIntegrity(songId: string, songRow: any, bucketId?: string): Promise<"skip" | "play"> {
@@ -2545,9 +2558,12 @@ export class QueueController extends EventEmitter {
       // 可播性裁决可能走网络探测(在线直链复核 / 优选换行);一旦某条链路挂死,
       // 这里就是 advancing 永久占用的入口(2026-10-21 240:HiVi 卡在《亲爱的你啊》)。
       // 超时按「未知」处理 = 照常试播,与既有「不把不知道当成死的」语义一致。
+      // 2026-12-17(换源预算 6s→15s):外层必须 > 内部换源预算 + 起播前完整性预检(waitMs≤9s),
+      // 否则 15s 换源还没跑完就被外层按「未知即放行」截断,又回到「宽容尾巴→真实出流 404→跳歌」。
+      // 取 25s = 15s 换源 + 9s 预检余量 + 1s 抖动;不用 45s 是避免投屏设备(10~15s 超时)提前断连。
       const verdict = await withTimeout(
         this.judgePlayable(item, deviceId),
-        10_000,
+        25_000,
         `${deviceId} judgePlayable(${item.songId})`,
         () => "play" as const,
       );
@@ -3043,7 +3059,7 @@ export class QueueController extends EventEmitter {
       const item = idx >= 0 ? items[idx] : undefined;
       const dur = item ? this.knownDuration(item) : 0;
       const startSec = Math.max(0, (startPositionMs ?? 0) / 1000);
-      if (dur > 0 && startSec > 0) this.lastPlaying.set(playerId, { pos: startSec, dur, at: Date.now() });
+      if (dur > 0 && startSec > 0) this.lastPlaying.set(playerId, { pos: startSec, dur, at: Date.now(), songId: item?.songId });
       else this.lastPlaying.delete(playerId);
     }
     this.setQueue(playerId, items, idx, baseUrl, contentContext, ownerUserId);

@@ -121,7 +121,7 @@ describe("QA④ 配置优先级：settings(DB) > env —— env 兜底并非总�
     expect(getPrefetchSettings().precheckWaitMs).toBe(0);
   });
 
-  it("越界值被 clamp：12000 ⇒ 9000；负数 ⇒ 0（上界严格小于 playCurrent 的 10s）", () => {
+  it("越界值被 clamp：12000 ⇒ 9000；负数 ⇒ 0（上界严格小于 playCurrent 的 25s）", () => {
     setPrefetchSettings({ precheckWaitMs: 12000 });
     expect(getPrefetchSettings().precheckWaitMs).toBe(9000);
     setPrefetchSettings({ precheckWaitMs: -5 });

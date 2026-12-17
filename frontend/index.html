@@ -6,14 +6,14 @@
     <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <meta name="description" content="MusicFlow - 自托管音乐库播放器" />
-    <meta name="theme-color" content="#211d33" />
+    <meta name="theme-color" content="#f4f5f7" />
     <title>MusicFlow</title>
-    <!-- 主题皮肤首屏防闪：在样式/应用脚本之前写入 <html data-theme>（默认暗色玻璃）。
+    <!-- 主题皮肤首屏防闪：在样式/应用脚本之前写入 <html data-theme>（默认简洁浅白）。
          键名与取值必须与 src/stores/theme.ts 的 THEME_STORAGE_KEY / THEME_SKINS 保持一致。 -->
     <script>
       (function () {
         var skins = ["dark-glass", "dark-clean", "light-clean", "light-glass"];
-        var t = "dark-glass";
+        var t = "light-clean";
         try {
           var saved = localStorage.getItem("mf_theme");
           if (saved && skins.indexOf(saved) >= 0) t = saved;
