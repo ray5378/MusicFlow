@@ -10,7 +10,7 @@ import { coverUrl } from "@/utils/cover";
 import { waitAsyncTask } from "@/utils/asyncTask";
 import { getClientId } from "@/utils/clientId";
 import { getDeviceCard } from "@/utils/deviceCard";
-import { seekTargetFromLogical, toLogicalPosition, withTimeOffset } from "@/utils/transcodedSeek";
+import { progressPercent, seekTargetFromLogical, toLogicalPosition, withTimeOffset } from "@/utils/transcodedSeek";
 import { prefetchEnabled, prefetchNext, resetPrefetch, takePrefetched } from "@/utils/nextPrefetch";
 import { alignSeekSeconds } from "@/utils/seekGranularity";
 import { adoptPolledPosition } from "@/utils/pollPosition";
@@ -558,7 +558,9 @@ export const usePlayerStore = defineStore("player", () => {
     if (idx >= 0 && idx < q.length) return q[idx];
     return null;
   });
-  const progress = computed(() => duration.value > 0 ? (currentTime.value / duration.value) * 100 : 0);
+  // 钳位 0..100：换歌瞬间旧位置/新时长的比值可能 >100，直接喂给 el-slider 会被它钳成
+  // 100 并回吐 input 事件 → 触发 seekPercent(100) → 从曲尾重拉（见 progressPercent 注释）。
+  const progress = computed(() => progressPercent(currentTime.value, duration.value));
 
   // 播放源 URL:远程歌(带 streamUrl)直接用它(需补 token),否则走后端 /rest/stream?id=。
   // timeOffsetSec > 0 时追加 `timeOffset`(0.1s 粒度)让服务端 ffmpeg 从该位置起出流(P2-4)。
@@ -650,6 +652,10 @@ export const usePlayerStore = defineStore("player", () => {
     if (localSeekTimer) { clearTimeout(localSeekTimer); localSeekTimer = null; }
     localSeekActive = false; // 重建开始：手指值已落地，后续由 timer 按新流位置推进
     localStreamOffset.value = offset;
+    // 换歌/重建即把显示位置复位到新流起点（offset）：否则 localCurrentTime 仍保留上一首的
+    // 旧位置，配合下面播种的新曲时长会让 progress >100 → el-slider 回吐 input(100) →
+    // seekPercent(100) → 从曲尾重拉、播 0.5s 就跳下一首（2026-12-17 240 实测）。
+    localCurrentTime.value = offset;
     if (howl) { howl.unload(); howl = null; }
     // 换歌/重建：复位无进展看门狗，避免上一首的停滞计时串到新流。
     Object.assign(webStall, newStallState());
@@ -2062,7 +2068,9 @@ export const usePlayerStore = defineStore("player", () => {
   }
   function seekPercent(percent: number) {
     if (!Number.isFinite(percent) || duration.value <= 0) return;
-    seek((percent / 100) * duration.value);
+    // 防御性钳位：进度条事件即使越界也只按 0~100 处理，绝不让越界值变成「跳到曲尾」。
+    const p = Math.min(100, Math.max(0, percent));
+    seek((p / 100) * duration.value);
   }
   // 音量拖拽防抖:el-slider @input 每拖拽一帧触发一次 setVolume,若每帧都发远程
   // /volume,配合后端 setDeviceVolume 的「10s 确认窗口 + 持续重发」,会并发堆积成

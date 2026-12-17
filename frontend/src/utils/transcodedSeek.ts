@@ -54,6 +54,23 @@ export function toLogicalPosition(
 }
 
 /**
+ * 进度百分比（0..100，钳位）。
+ *
+ * 必须钳位：换歌瞬间 currentTime 可能还是上一首的旧位置，而 duration 已播种成新曲时长
+ * ⇒ 未钳位会得到 >100 的值；Element Plus slider 的 watch(modelValue) 在 val>max 时
+ * 会把值钳成 max 并回吐 `update:modelValue` + `input` 事件，父级 @input 把它当成用户
+ * 拖动 → seekPercent(100) → seek(duration) → 从曲尾（duration-0.5s）重拉 → 只播 0.5s
+ * 就 onend 跳下一首（2026-12-17 240 实测：timeOffset 恒为 dur-0.5s）。
+ */
+export function progressPercent(currentSec: number, durationSec: number): number {
+  if (!Number.isFinite(durationSec) || durationSec <= 0) return 0;
+  const cur = Number.isFinite(currentSec) ? currentSec : 0;
+  const p = (cur / durationSec) * 100;
+  if (!Number.isFinite(p) || p < 0) return 0;
+  return p > 100 ? 100 : p;
+}
+
+/**
  * 给流 URL 追加 `timeOffset`（0.1s 粒度）。0 / 非正 / 非法值不追加（保持原 URL 形态，
  * 便于浏览器与中间层缓存未 seek 的常规请求）。
  */
