@@ -2,6 +2,15 @@
 
 本文件记录各版本的主要变更。版本号遵循语义化版本，仅在打 `vX.Y.Z` tag 时由 CI 构建并发布（产物：Docker 镜像）。
 
+## [5.2.4] - 2026-12-17
+
+### Fix host.jsenv 子环境默认上限 16→32（lx-source 多音源加载不再「沙箱无返回」）
+
+- **现象**：240 日志刷屏 `host.create 执行异常 err=沙箱限制:jsenv 子环境数量已达上限(16)` + 每条 7 次 `host.execute 执行异常 err=jsenv 不存在`，随后 `lx-source` 报 `音源脚本加载失败(读取注册结果): … -> 沙箱无返回`，下标 ≥16 的音源全部不可用。
+- **根因**：`lx-source` 每个音源脚本独占一个 jsenv 子环境并常驻（取链要复用其 handlers）；其订阅（`pdone/lx-music-source` 解析出 17 个源）+ 手填 5 个源 = 22 个，超过宿主默认上限 16（`MF_MAX_JSENV_ENVS`）。且宿主异步 `host.*` 失败时是 resolve 错误信封 `{ok:false,status:0,error:{name,message}}` 而非 reject，插件旧实现忽略 `create` 返回值 → 创建被拒仍置 `envReady=true` → 探针反复对不存在的环境执行。
+- **修复**：`backend/src/plugins/discovery.ts` 的 jsenv 默认上限 16 → **32**（`MF_MAX_JSENV_ENVS` 仍可覆盖；子环境 64MB 是内存上限非预分配，实际常驻数 MB/个）；同步更新 `docs/PLUGIN_DEV.md`、`docs/PLUGIN_ARCHITECTURE.md`、`docs/DEVELOPER.md`、`docs/sandbox-limits-and-plan.md`；`resourceGovernance.test.ts` 新增「默认上限可同时创建 22 个子环境」回归用例。配套 `lx-source` v1.2.16 识别错误信封（创建被拒时抛出明确错误、探针遇 `jsenv 不存在/已销毁` 立即收手）。
+- **验证**：`tsc --noEmit` 0 错、`npm run build` 通过、`tests/plugins/resourceGovernance.test.ts` 6/6 通过；240 热部署后端 dist + lx-source v1.2.16 后复测音源加载。
+
 ## [5.2.3] - 2026-12-17
 
 ### Fix Web 切歌进度越界触发「曲尾重拉」，播 0.5 秒就跳下一首（预取命中也会被绕过）
