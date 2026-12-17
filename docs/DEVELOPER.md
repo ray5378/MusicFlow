@@ -125,7 +125,7 @@ backend/src/
 - **铁律：核心零平台字符串**。推荐前缀、平台名、providerId、渲染器列表全部来自插件 manifest / 注册表。
 - **缓存与失效**：`plugins` 表触发器维护 `plugin_catalog_meta.plugins_version`；`pluginCatalogToken()` 供下游缓存（如 `fetch/candidates.ts`）判定失效；配置读取 `getPluginConfig` 每次返回新解析对象。
 - **外置插件治理**：`validateManifest`（id/type/能力/configSchema/permissions/longRunning）→ `derivePermissions` 按能力推导必需权限 → 空闲 10min 驱逐 → 热重载仅增量重载变更插件 → 健康/提醒落 `plugin_health` / `plugin_notices`。
-- **资源上限**：单次调用默认 20s（`longRunning` 可放宽至 600000ms）、VM 256MB/栈 1MB、在途 host 调用 256、`host.http` 响应 20MB 且 429 退避、`command` 并发 8、`net/ws` 并发 32、`jsenv` 16 个×64MB（详见 `PLUGIN_ARCHITECTURE.md` §7.4）。
+- **资源上限**：单次调用默认 20s（`longRunning` 可放宽至 600000ms）、VM 256MB/栈 1MB、在途 host 调用 256、`host.http` 响应 20MB 且 429 退避、`command` 并发 8、`net/ws` 并发 32、`jsenv` 32 个×64MB（详见 `PLUGIN_ARCHITECTURE.md` §7.4）。
 
 ### 3.3 前端数据流
 ```
@@ -212,7 +212,7 @@ frontend/src/
 | `MF_PLUGIN_IDLE_EVICT_MS` | 外置插件空闲驱逐阈值（毫秒，默认 600000，下限 60000） |
 | `MF_MAX_PLUGIN_PROCS` | 单个插件 `host.command` 并发进程上限（默认 8） |
 | `MF_MAX_PLUGIN_SOCKETS` | 单个插件 `host.net` / `host.ws` 并发 socket 上限（默认 32） |
-| `MF_MAX_JSENV_ENVS` | 单个插件 `host.jsenv` 子环境数量上限（默认 16） |
+| `MF_MAX_JSENV_ENVS` | 单个插件 `host.jsenv` 子环境数量上限（默认 32） |
 | `MF_PLUGIN_HEALTH_RETRY_MS` | `plugin_health` 落库失败重试退避基数（默认 2000ms，上限 60000ms） |
 | `MF_PLUGIN_HTTP_429_BASE_MS` | `host.http` 429 指数退避基数（默认 10000ms，上限 10min） |
 | `SANDBOX_MEMORY_LIMIT` | 插件沙箱单 VM 内存上限（字节，默认 256MB） |

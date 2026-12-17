@@ -532,7 +532,7 @@ host.comm.broadcast({ type: "tick" });
 8. **资源治理上限（v5.1.27 起，宿主强制）**：
    - `host.command`：并发进程上限默认 **8**（`MF_MAX_PLUGIN_PROCS`）；`exec` 默认 30s / 16MB、`execFile` 不经 shell；`start` 的 `stdio:"ignore"`；`stop` / 插件 `dispose` 时 SIGKILL 全部子进程；
    - `host.net` / `host.ws`：并发 socket 上限默认 **32**（`MF_MAX_PLUGIN_SOCKETS`）；TCP 连接默认 10s 超时；`dispose` 全部关闭；
-   - `host.jsenv`：子环境数量上限默认 **16**（`MF_MAX_JSENV_ENVS`），每个子环境内存 64MB；`dispose` 时 `disposeAll`；
+   - `host.jsenv`：子环境数量上限默认 **32**（`MF_MAX_JSENV_ENVS`，2026-12-17 由 16 上调），每个子环境内存 64MB；`dispose` 时 `disposeAll`；
    - `host.http`：响应体上限 **20MB**；默认超时 20s，短接口 10s（上限 12s），可显式设置上限 60s；遇到 429 按指数退避（base 10s → 上限 10min，尊重 `Retry-After`），冷却期快速失败并写 `plugin_notices` 的 `http_rate_limited`；
    - `host.songs`：`list({limit})` 1..2000（默认 200）、`search(query,{limit})` 1..200、`match(arr)` 数组 ≤2000；
    - 生命周期：插件卸载/空闲驱逐/热重载或沙箱销毁时，宿主自动联动清理 jsenv / command / net / ws（插件无需也无法手动调用 dispose）；外置插件空闲超过 10 分钟（`MF_PLUGIN_IDLE_EVICT_MS`，下限 60s）自动卸载释放；

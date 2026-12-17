@@ -226,7 +226,7 @@
 | `host.http` | 响应体 ≤20MB；默认超时 20s，短接口 10s（上限 12s），显式上限 60s；429 指数退避（base 10s→上限 10min，尊重 `Retry-After`，冷却期快速失败 + notice） | `MF_PLUGIN_HTTP_429_BASE_MS` |
 | `host.command` | 最多 8 个并发进程；`exec` 默认 30s、maxBuffer 16MB、`execFile` 不走 shell；`start` stdio ignore，`stop/dispose` SIGKILL | `MF_MAX_PLUGIN_PROCS` |
 | `host.net` / `host.ws` | 最多 32 个并发 socket；TCP 连接默认 10s 超时 | `MF_MAX_PLUGIN_SOCKETS` |
-| `host.jsenv` | 最多 16 个子环境；子环境内存 64MB；`disposeAll` 随插件 dispose | `MF_MAX_JSENV_ENVS` |
+| `host.jsenv` | 最多 32 个子环境（2026-12-17 由 16 上调）；子环境内存 64MB；`disposeAll` 随插件 dispose | `MF_MAX_JSENV_ENVS` |
 | `host.fs` | 仅插件目录 `<data>/plugins/<id>/files/`；`realpath` + 逐段 `lstat` 拒绝符号链接与越界 | — |
 | `host.songs` | `list` limit 1..2000（默认 200）、`search` limit 1..200、`match` 数组 ≤2000 | — |
 

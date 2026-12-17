@@ -76,7 +76,7 @@
 | B6 | 429 限流 | 指数退避：base 默认 10s（`MF_PLUGIN_HTTP_429_BASE_MS`），上限 10min，尊重 `Retry-After`；冷却期快速失败；写 `plugin_notices` 的 `http_rate_limited`，恢复后清除 | 防止插件被上游风控后持续锤 |
 | B7 | 命令进程 | `host.command` 并发上限默认 8（`MF_MAX_PLUGIN_PROCS`）；`exec` 默认 30s、maxBuffer 16MB、`execFile` 不经 shell；`start` 的 `spawn` 用 `stdio:"ignore"`；`stop`/`dispose` SIGKILL 全部 | 进程随插件 dispose 回收 |
 | B8 | 网络 socket | `host.net` 与 `host.ws` 共用并发上限 32（`MF_MAX_PLUGIN_SOCKETS`）；TCP 连接默认 10s 超时；`dispose` 关闭全部 | — |
-| B9 | jsenv 子环境 | 每插件最多 16 个（`MF_MAX_JSENV_ENVS`）；每个子环境内存 64MB；`disposeAll` 随插件 dispose 联动 | 子环境只有标准 JS，无 `host.*` |
+| B9 | jsenv 子环境 | 每插件最多 32 个（`MF_MAX_JSENV_ENVS`，2026-12-17 由 16 上调）；每个子环境内存 64MB；`disposeAll` 随插件 dispose 联动 | 子环境只有标准 JS，无 `host.*` |
 | B10 | 线程/驱逐 | 每插件最多 1 条 worker 线程（空闲默认 5min 释放，`SANDBOX_WORKER_IDLE_MS`；`SANDBOX_WORKER_DISABLE=1` 整体关闭并回退主线程）；外置插件空闲驱逐默认 10min（`MF_PLUGIN_IDLE_EVICT_MS`，下限 60s） | 控制常驻资源 |
 
 ### C. 数据接口限额类

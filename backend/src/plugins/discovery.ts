@@ -705,9 +705,13 @@ export function makeWsApi(): any {
  * 挂起的请求由宿主代发(deferred 手动 settle),并由 execute() 负责推进微任务队列。
  * 不传时行为与改造前完全一致(不注入、不泵),保证既有插件不受影响。 */
 export function makeJsenvApi(opts?: { http?: (url: string, init?: any) => Promise<any> }): any {
+  // 默认 32（2026-12-17 由 16 上调）：lx-source 这类「每个音源脚本一个子环境」的插件，
+  // 订阅（pdone/lx-music-source 17 个）+ 手填（5 个）合计 22 个源，16 个名额会让
+  // 下标 ≥16 的源直接 create 失败（240 实测「子环境数量已达上限(16)」→ 音源脚本加载失败
+  // → 沙箱无返回）。子环境内存限制 64MB 是**上限**而非预分配，实际常驻仅数 MB/个。
   const maxEnvs = (() => {
     const v = Number(process.env.MF_MAX_JSENV_ENVS);
-    return Number.isFinite(v) && v > 0 ? Math.max(1, Math.floor(v)) : 16;
+    return Number.isFinite(v) && v > 0 ? Math.max(1, Math.floor(v)) : 32;
   })();
   const envs = new Map<string, {
     runtime: any;

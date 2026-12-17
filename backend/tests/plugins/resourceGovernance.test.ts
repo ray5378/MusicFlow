@@ -38,6 +38,20 @@ describe("资源治理:host.jsenv 子环境数量上限与 disposeAll", () => {
   });
 });
 
+describe("资源治理:host.jsenv 默认上限覆盖 lx-source 多源场景", () => {
+  it("默认上限 32：可同时创建 22 个子环境（17 订阅源 + 5 手填源）并执行", async () => {
+    delete process.env.MF_MAX_JSENV_ENVS;
+    const api = makeJsenvApi();
+    for (let i = 0; i < 22; i++) {
+      expect(await api.create("lx-source:" + i, "globalThis.__i = " + i)).toBe("lx-source:" + i);
+    }
+    expect((await api.execute("lx-source:21", "__i")).result).toBe(21);
+    // 22 已超旧上限 16，且 32 以内仍可继续创建
+    expect(await api.create("lx-source:22")).toBe("lx-source:22");
+    await api.disposeAll();
+  }, 30_000);
+});
+
 describe("资源治理:host.command 常驻进程/并发命令上限与 dispose 强杀", () => {
   it("达到上限后 start/exec 明确拒绝;dispose 强杀全部并释放名额", async () => {
     process.env.MF_MAX_PLUGIN_PROCS = "1";
