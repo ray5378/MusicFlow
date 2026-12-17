@@ -52,6 +52,10 @@ export function remoteItemToSong(item: any, providerId: string): Song {
     suffix: item.suffix || "mp3",
     // 远程歌(未入库):streamUrl 指向 /rest/stream-remote 代理流。
     streamUrl: `/rest/stream-remote?${qs.toString()}`,
+    // 未入库的远程行:显式标记,供「歌曲信息」弹窗等区分来源展示(不当作库内 web 歌曲)。
+    isRemote: true,
+    sourcePlatform: item.source || "",
+    sourcePluginId: providerId || "",
   };
   (song as any)._item = item;
   return song;

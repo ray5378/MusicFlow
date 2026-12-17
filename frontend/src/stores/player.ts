@@ -46,6 +46,11 @@ export interface Song {
   /** 远程(未入库)歌曲:直接指向后端代理流的相对 URL(如 /rest/stream-remote?...)。
    *  有值时代替 /rest/stream?id= 作为播放源,播放不要求先入库。 */
   streamUrl?: string;
+  /** 未入库的远程搜索结果行(区别于库内 type=web 的插件歌曲)。 */
+  isRemote?: boolean;
+  /** 来源信息(库内 web 行由后端序列化返回;远程行由前端映射填入)。 */
+  sourcePlatform?: string;
+  sourcePluginId?: string;
   /** 内容类型:study = 学习音频(不写音乐历史、启用学习进度与倍速),缺省 music。 */
   kind?: string;
   sourceId?: string;

@@ -101,14 +101,16 @@
         <div class="info-row"><span class="info-k">{{ t('songTable.artist') }}</span><span class="info-v">{{ infoDlg.song.artist || '—' }}</span></div>
         <div class="info-row"><span class="info-k">{{ t('songTable.album') }}</span><span class="info-v">{{ infoDlg.song.album || '—' }}</span></div>
         <div class="info-row"><span class="info-k">{{ t('songTable.duration') }}</span><span class="info-v">{{ fmt(infoDlg.song.duration) }}</span></div>
-        <div class="info-row" v-if="infoDlg.song.bitRate"><span class="info-k">{{ t('globalItem.bitrate') }}</span><span class="info-v">{{ infoDlg.song.bitRate }}kbps · {{ (infoDlg.song.suffix || '').toUpperCase() }}</span></div>
+        <div class="info-row" v-if="bitrateText"><span class="info-k">{{ t('globalItem.bitrateFormat') }}</span><span class="info-v">{{ bitrateText }}</span></div>
         <!-- 文件标签落库后的补充信息:空值整行不显示(web 歌曲多数没有这些标签) -->
         <div class="info-row" v-if="infoDlg.song.year"><span class="info-k">{{ t('globalItem.year') }}</span><span class="info-v">{{ infoDlg.song.year }}</span></div>
         <div class="info-row" v-if="infoDlg.song.albumArtist"><span class="info-k">{{ t('globalItem.albumArtist') }}</span><span class="info-v">{{ infoDlg.song.albumArtist }}</span></div>
         <div class="info-row" v-if="infoDlg.song.composer"><span class="info-k">{{ t('globalItem.composer') }}</span><span class="info-v">{{ infoDlg.song.composer }}</span></div>
         <div class="info-row" v-if="infoDlg.song.genre"><span class="info-k">{{ t('globalItem.genre') }}</span><span class="info-v">{{ infoDlg.song.genre }}</span></div>
         <div class="info-row" v-if="infoDlg.song.track"><span class="info-k">{{ t('globalItem.track') }}</span><span class="info-v">{{ infoDlg.song.track }}</span></div>
+        <div class="info-row" v-if="infoDlg.song.discNumber > 0"><span class="info-k">{{ t('globalItem.disc') }}</span><span class="info-v">{{ infoDlg.song.discNumber }}</span></div>
         <div class="info-row" v-if="infoDlg.song.comment"><span class="info-k">{{ t('globalItem.comment') }}</span><span class="info-v">{{ infoDlg.song.comment }}</span></div>
+        <div class="info-row" v-if="sizeText"><span class="info-k">{{ t('globalItem.fileSize') }}</span><span class="info-v">{{ sizeText }}</span></div>
         <div class="info-row"><span class="info-k">{{ t('globalItem.lyrics') }}</span><span class="info-v">{{ lyricsText }}</span></div>
         <!-- 保存路径 / 来源:本地/WebDAV 显示真实保存路径(w:<源id>: 前缀在 UI 层剥掉);
              平台(web)歌曲显示「平台中文名（插件名）」。标签随类型动态变化。 -->
@@ -131,7 +133,7 @@ import { useI18n } from "vue-i18n";
 
 import api from "@/api";
 import { useItemActions, MenuAction } from "@/composables/useItemActions";
-import { platformLabelOf, pluginNameOf, PLATFORM_META } from "@/utils/platformMeta";
+import { ensurePluginMeta, platformLabelOf, pluginNameOf, PLATFORM_META } from "@/utils/platformMeta";
 
 const { t } = useI18n();
 
@@ -143,15 +145,46 @@ function onPlScroll(e: Event) {
   if (el.scrollHeight - el.scrollTop - el.clientHeight <= 24) addPl.loadMore();
 }
 
+/** 是否为「未入库的远程搜索结果行」(插件/聚合搜索,尚未导入音乐库)。
+ *  这类行没有库内 id/path,不能去调 /v1/songs/:id,信息弹窗按平台来源展示。 */
+function isRemoteRow(s: any): boolean {
+  if (!s) return false;
+  if (s.isRemote) return true;
+  if (typeof s.id === "string" && s.id.startsWith("remote:")) return true;
+  return typeof s.streamUrl === "string" && s.streamUrl.startsWith("/rest/stream-remote");
+}
+
+/** 远程行来源解析:id 形如 `remote:<plugin>:<platform>:<remoteId>`;
+ *  缺失时回退 streamUrl 查询参数(source / provider)。 */
+function remoteSource(s: any): { platform: string; plugin: string } {
+  let platform = s?.sourcePlatform || s?._item?.source || "";
+  let plugin = s?.sourcePluginId || "";
+  const m = /^remote:([^:]*):([^:]*):/.exec(String(s?.id || ""));
+  if (m) {
+    if (!plugin) plugin = m[1] || "";
+    if (!platform) platform = m[2] || "";
+  }
+  if ((!platform || !plugin) && typeof s?.streamUrl === "string") {
+    const qs = new URLSearchParams(s.streamUrl.split("?")[1] || "");
+    if (!platform) platform = qs.get("source") || "";
+    if (!plugin) plugin = qs.get("provider") || "";
+  }
+  return { platform, plugin };
+}
+
 // 单曲详情(仅弹窗打开时按需拉取):tags 原始标签 + 歌词概况体积较大,
 // 列表接口刻意不返回,这里单独取一次。失败不影响基础信息展示。
+// 未入库的远程搜索行没有库内 id,直接跳过详情请求(避免必然 404)。
 const detailSong = ref<any>(null);
 watch(
   () => infoDlg.open,
   async (open) => {
     detailSong.value = null;
+    if (!open) return;
+    // 平台来源名/插件名来自 manifest,弹窗打开时确保已加载(失败静默,回退 id 原文)
+    void ensurePluginMeta();
     const id = infoDlg.song?.id;
-    if (!open || !id) return;
+    if (!id || isRemoteRow(infoDlg.song)) return;
     try {
       const res = await api.get(`/v1/songs/${id}`);
       detailSong.value = res.data;
@@ -160,6 +193,25 @@ watch(
     }
   },
 );
+
+/** 码率/格式行:平台歌 bit_rate=0 但仍可展示格式(如 MP3),有码率时合并显示。 */
+const bitrateText = computed(() => {
+  const s = infoDlg.song;
+  if (!s) return "";
+  const rate = Number(s.bitRate) || 0;
+  const fmt = String(s.suffix || "").trim().toUpperCase();
+  if (rate > 0) return fmt ? `${rate}kbps · ${fmt}` : `${rate}kbps`;
+  return fmt;
+});
+
+/** 文件大小行:size<=0(平台歌/未落库)整行不显示。 */
+const sizeText = computed(() => {
+  const bytes = Number(infoDlg.song?.size) || 0;
+  if (bytes <= 0) return "";
+  if (bytes >= 1024 * 1024) return `${(bytes / 1024 / 1024).toFixed(2)} MB`;
+  if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${bytes} B`;
+});
 
 /** 原始标签 → 展示用键值对(数组折叠为逗号串,对象序列化)。 */
 const tagEntries = computed<{ k: string; v: string }[]>(() => {
@@ -174,6 +226,8 @@ const tagEntries = computed<{ k: string; v: string }[]>(() => {
 // 歌词状态:库内只标注「有没有」(has_lyrics,列表行即带),正文不落库。
 // 只有在线歌词文件真正存在时才能进一步区分时间轴/纯文本。
 const lyricsText = computed(() => {
+  // 未入库的远程搜索结果:库内没有歌词标注,明确提示而不是误报「无」
+  if (isRemoteRow(infoDlg.song)) return t("globalItem.lyricsRemote");
   const det = detailSong.value?.lyrics;
   const present = det ? det.present : !!infoDlg.song?.hasLyrics;
   if (!present) return t("globalItem.lyricsNone");
@@ -192,22 +246,27 @@ function stripWebdav(p: string) {
 /** 取数优先详情(detailSong),回退列表行(详情拉取失败时仍能展示来源/路径)。 */
 const srcRow = computed<any>(() => detailSong.value ?? infoDlg.song);
 
-/** 行标签随类型动态变化:平台(web)歌 → 「来源」;本地/WebDAV → 「保存路径」。 */
+/** 行标签随类型动态变化:平台歌(库内 web / 未入库远程)→「来源」;本地/WebDAV →「保存路径」。 */
 const savedPathLabel = computed(() =>
-  (srcRow.value?.isWeb || srcRow.value?.rowType === "web") ? t("globalItem.source") : t("globalItem.savedPath"),
+  (srcRow.value?.isWeb || srcRow.value?.rowType === "web" || isRemoteRow(srcRow.value))
+    ? t("globalItem.source")
+    : t("globalItem.savedPath"),
 );
 
 /** 行内容:平台歌 → 「平台中文名（插件名）」;本地/WebDAV → 剥掉 `w:<源id>:` 前缀的真实路径。 */
 const savedPathText = computed(() => {
   const s = srcRow.value;
   if (!s) return "—";
-  if (s.isWeb || s.rowType === "web") {
-    const slug = s.sourcePlatform ? String(s.sourcePlatform).toLowerCase() : "";
+  if (s.isWeb || s.rowType === "web" || isRemoteRow(s)) {
+    const remote = isRemoteRow(s) ? remoteSource(s) : null;
+    const rawPlatform = remote ? remote.platform : (s.sourcePlatform ? String(s.sourcePlatform) : "");
+    const slug = rawPlatform.toLowerCase();
     // 静态映射(i18n key,需 t 转译)优先 → 动态 manifest.platformLabels → 平台 id 原文
     const p = slug
-      ? (t(PLATFORM_META[slug]?.label || "") || platformLabelOf(slug) || s.sourcePlatform)
+      ? (t(PLATFORM_META[slug]?.label || "") || platformLabelOf(slug) || rawPlatform)
       : "";
-    const plug = s.sourcePluginId ? (pluginNameOf(s.sourcePluginId) || s.sourcePluginId) : "";
+    const pluginId = remote ? remote.plugin : (s.sourcePluginId || "");
+    const plug = pluginId ? (pluginNameOf(pluginId) || pluginId) : "";
     return plug ? (p ? `${p}（${plug}）` : plug) : (p || "—");
   }
   return stripWebdav(s.path) || "—";
