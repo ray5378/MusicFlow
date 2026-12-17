@@ -1992,6 +1992,7 @@
     "duration": "时长",
     "libraryNotFound": "曲库中未找到",
     "unmatched": "未匹配",
+    "unmatchedTag": "未命中",
     "moreActions": "更多操作",
     "empty": "暂无歌曲",
     "like": "我喜欢",

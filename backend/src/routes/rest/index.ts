@@ -2440,6 +2440,8 @@ export async function resolveTranscodeInput(
     return { source: localPath };
   }
   // ③ 网络源(web 插件直链 / WebDAV)—— 与后台预取共用同一份推导(networkInput.ts)。
+  // 同步首字节链路与后台共用 15s 换源预算（8s 会截断 lx-source 8~9s 全链）；
+  // 跨端看门狗已按 15s+8s 缓冲+15s ffmpeg = 38s 最坏链对齐（Web 45s / 客户端 25s/45s）。
   const net = await resolveNetworkInput(song);
   if (!net) return null; // 无可用源 ⇒ 调用方显式失败
   if (opts?.buffering !== false) {

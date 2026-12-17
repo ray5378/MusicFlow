@@ -72,7 +72,10 @@ export interface NetworkInput {
  *
  * 与 `resolveLocalFilePath` 互斥：本函数返回非 null 时，前者必为 null。
  */
-export async function resolveNetworkInput(song: SongLike | null | undefined): Promise<NetworkInput | null> {
+export async function resolveNetworkInput(
+  song: SongLike | null | undefined,
+  opts?: { fallbackBudgetMs?: number },
+): Promise<NetworkInput | null> {
   if (!song) return null;
 
   // ---- 分支 A：web 行（插件 / 在线源）----
@@ -89,7 +92,11 @@ export async function resolveNetworkInput(song: SongLike | null | undefined): Pr
     if (!url) {
       // 空直链 web 行（纯核实源导入）：兜底解析，解析不出就没有可用源。
       const { resolveEmptyUrlStream } = await import("./online/streamFallback.js");
-      url = await resolveEmptyUrlStream(song as any);
+      url = await resolveEmptyUrlStream(
+        song as any,
+        undefined,
+        opts?.fallbackBudgetMs ? { budgetMs: opts.fallbackBudgetMs } : undefined,
+      );
     }
     return url ? { url, headers } : null;
   }

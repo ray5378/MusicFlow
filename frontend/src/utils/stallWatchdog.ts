@@ -5,12 +5,13 @@
 // 这里检测「想播但 position 零前进」，命中即由调用方走播放失败兜底（静默自动下一首）。
 //
 // 阈值口径（跨仓对齐客户端 player_watchdog_policy.dart）：
-//   - idle（从未拿到音源，readyState<2）：25s。Web 换源发生在 /rest/stream 请求内部
-//     （实测 ms=15074），必须覆盖「换源 15s + 服务端首字节有界等待 8s + 余量」，
-//     否则会在慢源合法出首字节前误跳。客户端 idle=10s 不适用——客户端音源在起播前已 resolve。
+//   - idle（从未拿到音源，readyState<2）：45s。Web 首字节最坏链路 =
+//     服务端换源预算 15s + 整曲缓冲有界等待 8s + ffmpeg 首字节超时 15s = 38s，
+//     取 45s（38s + 7s 余量）覆盖整条链，不会在慢源合法出首字节前误跳；服务端自身超时后
+//     会关闭响应，看门狗只是最后兜底。客户端 idle 档 25s 不适用——客户端音源在起播前已 resolve。
 //   - loading（已拿到音源 readyState>=2 但位置零前进）：30s = 客户端
-//     kStreamLoadNoProgressCeilingMs，属真卡死。
-export const WEB_STALL_IDLE_CEILING_MS = 25_000;
+//     kStreamLoadNoProgressCeilingMs（客户端 loading 档 45s），属真卡死。
+export const WEB_STALL_IDLE_CEILING_MS = 45_000;
 export const WEB_STALL_LOADING_CEILING_MS = 30_000;
 /** position 前进超过该秒数视为有进展、复位计时（避开缓冲抖动与浮点噪声）。 */
 const POS_ADVANCE_EPS_SEC = 0.3;

@@ -797,9 +797,15 @@ export const usePlayerStore = defineStore("player", () => {
     }
     if (localIsPlaying.value) {
       howl.pause();
+      localIsPlaying.value = false;
+      // 加载中(Howler 尚未 canplaythrough)时 pause() 只是入队、不会立刻发 pause 事件，
+      // 这里主动停表并复位看门狗，避免用户已暂停却还在计时并误跳下一首。
+      stopLocalProgressTimer();
+      Object.assign(webStall, newStallState());
     } else {
       howl.play();
       localIsPlaying.value = true; // 乐观置位,避免 onplay 丢失导致按钮不切换
+      Object.assign(webStall, newStallState());
       startLocalProgressTimer();
     }
   }
@@ -877,7 +883,9 @@ export const usePlayerStore = defineStore("player", () => {
     if (!cands.length) return;
     probing = true;
     try {
-      const res = await api.post("/rest/api/v1/stream/probe", { songIds: cands });
+      // 全局 axios 超时 6s 小于探测本身(probe 12s + 换源预算 15s)：不放大会在换源时
+      // 被前端掐断，探测结论永远拿不到（probeCache 一直是空，预跳/换源缓存失效）。
+      const res = await api.post("/rest/api/v1/stream/probe", { songIds: cands }, { timeout: 30000 });
       const results = res.data?.results || [];
       for (const r of results) {
         const verdict: ProbeVerdict = (r.verdict as ProbeVerdict) || (r.ok ? "playable" : "unknown");
@@ -1231,28 +1239,34 @@ export const usePlayerStore = defineStore("player", () => {
     stopLocalProgressTimer();
     localProgressTimer = setInterval(() => {
       if (!howl) return;
-      // 自愈校正:onplay/onpause 偶发丢失时,以 howl.playing()(源自 <audio>.paused,权威)
-      // 为真值源修正按钮状态,避免"在播却显示播放"或"已暂停却仍显示暂停"的偶发不同步。
+      const node = (howl as any)?._sounds?.[0]?._node as HTMLAudioElement | undefined;
+      const hasSource = !!node && node.readyState >= 2;
+      // Howler html5 在 canplaythrough 之前 sound._paused 仍为 true ⇒ howl.playing() 恒 false。
+      // 加载期不能用它自愈按钮（否则按钮会在等首字节时翻成暂停态，看起来像停住），
+      // 也不能因此跳过看门狗（2026-12-17 停住根因）。
+      const howlLoading = (howl as any)._state === "loading" || (howl as any)._playLock === true;
       const playing = howl.playing();
-      if (playing !== localIsPlaying.value) localIsPlaying.value = playing;
+      // 自愈校正:仅在非加载期以 howl.playing()(源自 <audio>.paused,权威)修正按钮状态,
+      // 避免"在播却显示播放"或"已暂停却仍显示暂停"的偶发不同步。
+      if (!howlLoading && playing !== localIsPlaying.value) localIsPlaying.value = playing;
       // 拖动手势进行中（S1）：显示以手指为准，timer 不覆盖 currentTime，只做按钮自愈。
       if (localSeekActive) return;
+      const rawPos = (howl.seek() as number) || 0;
       if (playing) {
-        const rawPos = (howl.seek() as number) || 0;
         localCurrentTime.value = toLogicalPosition(rawPos, localStreamOffset.value, localDuration.value);
         updateLocalLyric();
         // 学习音频每 10 秒心跳一次进度(内部按 studyReportAt 节流,非学习音频直接返回)。
         reportStudyProgress();
-        // 无进展看门狗：position 有前进即复位；想播却卡在起点分 idle/loading 两档计时。
-        const node = (howl as any)?._sounds?.[0]?._node as HTMLAudioElement | undefined;
-        const hasSource = !!node && node.readyState >= 2;
-        if (tickStallWatchdog(webStall, rawPos, hasSource, Date.now())) {
-          const stalledSongId = localHowlSong?.id || localQueue.value[localIndex.value]?.id || "";
-          const hitLevel = webStall.level === "idle" ? "idle(no-source/first-byte)" : "loading(no-progress)";
-          console.warn(`[player] Stall watchdog hit ${hitLevel}, auto-skip: ${stalledSongId}`);
-          localHandlePlaybackError(stalledSongId);
-          return;
-        }
+      }
+      // 无进展看门狗：position 有前进即复位；想播却卡在起点分 idle/loading 两档计时。
+      // 必须独立于 howl.playing()：首字节/缓冲等待期 playing() 为 false，旧实现包在
+      // if (playing) 内导致这一档完全不设防，流挂起时 UI 永久停住。
+      if (tickStallWatchdog(webStall, rawPos, hasSource, Date.now())) {
+        const stalledSongId = localHowlSong?.id || localQueue.value[localIndex.value]?.id || "";
+        const hitLevel = webStall.level === "idle" ? "idle(no-source/first-byte)" : "loading(no-progress)";
+        console.warn(`[player] Stall watchdog hit ${hitLevel}, auto-skip: ${stalledSongId}`);
+        localHandlePlaybackError(stalledSongId);
+        return;
       }
     }, 250);
   }

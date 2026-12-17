@@ -248,6 +248,7 @@ function sourceMeta(song: any): { label: string; color: string; pluginName: stri
   };
 }
 function sourceTooltip(song: any): string {
+  if (song?.isMatched === false) return song.unavailableReason || t("songTable.libraryNotFound");
   const meta = sourceMeta(song);
   if (!meta) return "";
   return meta.pluginName ? `${meta.pluginName} · ${meta.label}` : meta.label;
@@ -256,6 +257,8 @@ function sourceTooltip(song: any): string {
 // 行来源标签:本地/SMB/WebDAV 用固定标签,web 走平台徽标(sourceMeta)。
 // 合并主行/子行与单源行的来源列统一走这里(行类型 local | smb | webdav | web)。
 function sourceLabelFor(song: any): { label: string; color: string } | null {
+  // 未命中占位条目(playlist_songs.playable=0 / isMatched=false)没有 type,不能落到 local 默认
+  if (song?.isMatched === false) return { label: t("songTable.unmatchedTag"), color: "#e6a23c" };
   const st = song?.type || song?.rowType || "local";
   if (st === "local") return { label: t("songTable.localSource"), color: "#3f7ef0" };
   if (st === "smb") return { label: "SMB", color: "#8b5cf6" };
@@ -264,6 +267,7 @@ function sourceLabelFor(song: any): { label: string; color: string } | null {
 }
 // 展开子行标题前缀的短标签(仅本地/SMB/WebDAV 显示,web 子行徽标已在其来源列)
 function sourceShortLabel(song: any): string {
+  if (song?.isMatched === false) return t("songTable.unmatchedTag");
   const st = song?.type || song?.rowType || "local";
   if (st === "local") return t("songTable.localSource");
   if (st === "smb") return "SMB";

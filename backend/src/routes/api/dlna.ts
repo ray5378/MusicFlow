@@ -48,6 +48,8 @@ export function registerDlna(app: Hono): void {
         if (song.cachePath && fs.existsSync(song.cachePath)) {
           playable = true;
         } else if (song.pluginEntry) {
+          // 投前预检：换源预算 15s（与后台统一），客户端 Dio 超时 30s 内可完整跑完，
+          // 命中即回写 songs.url，设备后续拉流走快路径。
           playable = !!(await ensurePlayableStream(song as any));
         } else {
           playable = !!song.url;

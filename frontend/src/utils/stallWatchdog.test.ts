@@ -23,7 +23,7 @@ describe("Web 播放无进展看门狗", () => {
     expect(st.level).toBe("none");
   });
 
-  it("idle 档：首字节/换源卡住未达 25s 不判死，达到即判死", () => {
+  it("idle 档：首字节/换源卡住未达 45s 不判死，达到即判死", () => {
     const st = newStallState();
     const t0 = 1_000;
     tickStallWatchdog(st, 0, false, t0);          // 记录起点
@@ -32,20 +32,20 @@ describe("Web 播放无进展看门狗", () => {
     t += 250;
     expect(tickStallWatchdog(st, 0, false, t)).toBe(false); // idle 开始计时
     expect(st.level).toBe("idle");
-    // 距 idle 起算点 24.9s
+    // 距 idle 起算点 44.9s
     expect(tickStallWatchdog(st, 0, false, t0 + 250 + WEB_STALL_IDLE_CEILING_MS - 1)).toBe(false);
-    // 达到 25s
+    // 达到 45s
     expect(tickStallWatchdog(st, 0, false, t0 + 250 + WEB_STALL_IDLE_CEILING_MS)).toBe(true);
   });
 
-  it("loading 档：已有音源但位置零前进 30s 才判死，25s 不判死（不被 idle 阈值误杀）", () => {
+  it("loading 档：已有音源但位置零前进 30s 才判死，29s 不判死（不被 idle 阈值误杀）", () => {
     const st = newStallState();
     const t0 = 5_000;
     tickStallWatchdog(st, 10, true, t0);          // 播到 10s，有音源
     let t = t0 + 250;
     expect(tickStallWatchdog(st, 10, true, t)).toBe(false); // 卡住，loading 开始计时
     expect(st.level).toBe("loading");
-    expect(tickStallWatchdog(st, 10, true, t0 + 250 + 25_000)).toBe(false);
+    expect(tickStallWatchdog(st, 10, true, t0 + 250 + 29_000)).toBe(false);
     expect(tickStallWatchdog(st, 10, true, t0 + 250 + WEB_STALL_LOADING_CEILING_MS - 1)).toBe(false);
     expect(tickStallWatchdog(st, 10, true, t0 + 250 + WEB_STALL_LOADING_CEILING_MS)).toBe(true);
   });

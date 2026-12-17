@@ -77,9 +77,12 @@ export const PROBE_TIMEOUT_DEFAULT_MS = 12 * 1000;
  *  旧 6s 预算先耗尽 ⇒ budgetHit=true ⇒ 即使所有源都明确付费/404 也只写 transient,
  *  宽容尾巴放行后真实出流 404 ⇒ 客户端自动跳歌。放宽到 15s 让换源链完整跑完,
  *  明确全败时落到 definitive(自动跳下一首,无提示)。
- *  为何不是 30s/10s:30s 会把换源耗时直接暴露进首字节链路 —— 客户端 idle 看门狗 10s
- *  (跨仓契约,镜像服务端首字节等待 8s)会抢先判死、投屏设备 10~15s 超时断连;
- *  10s 又截断 lx-source 实测 20s 降档,回到 transient 老坑。15s 兼顾两者。 */
+ *  同步首字节链路（/rest/stream、/rest/stream-remote、/rest/dlna/stream 与投屏预检
+ *  /v1/dlna/stream-url）与后台路径（probe/prefetch/judge）**统一用这 15s**：
+ *  8s 会截断 lx-source 全源回退实测 8~9s 的主体，把可播歌误判成不可播。
+ *  跨端看门狗按「15s 换源 + 8s 整曲缓冲首字节等待 + 15s ffmpeg 首字节 = 38s」最坏链对齐：
+ *    - Web stall idle 档 45s（frontend/src/utils/stallWatchdog.ts）；
+ *    - 客户端 idle 档 25s / loading 档 45s（MusicFlow-client player_watchdog_policy.dart）。 */
 const FALLBACK_TOTAL_BUDGET_DEFAULT_MS = 15 * 1000;
 const BUDGET_EXHAUSTED = Symbol("budget-exhausted");
 
@@ -782,6 +785,7 @@ export async function resolveRemoteStreamUrl(
   url: string,
   meta: { cacheKey: string; title?: string; artist?: string; album?: string; duration?: number; provider: string; source: string },
   timeoutMs: number = PROBE_TIMEOUT_DEFAULT_MS,
+  opts?: { budgetMs?: number },
 ): Promise<string | null> {
   if (!url) return null;
   const outcome: ProbeOutcome =
@@ -794,6 +798,7 @@ export async function resolveRemoteStreamUrl(
   const fb = await findFallbackStream(
     meta.cacheKey, meta.title || "", meta.artist || "", meta.album || "",
     Number(meta.duration || 0), meta.provider, meta.source, timeoutMs,
+    opts?.budgetMs ? { budgetMs: opts.budgetMs } : undefined,
   );
   return fb?.url || null;
 }
@@ -810,6 +815,7 @@ export async function resolveEmptyUrlStream(
     duration?: number | null; pluginEntry?: string | null; sourceData?: string | null;
   },
   timeoutMs: number = PROBE_TIMEOUT_DEFAULT_MS,
+  opts?: { budgetMs?: number },
 ): Promise<string | null> {
   if (!song?.id || !song.pluginEntry) return null;
   let sd: any = null;
@@ -818,6 +824,7 @@ export async function resolveEmptyUrlStream(
     song.id, song.title || sd?.title || "", song.artist || sd?.artist || "",
     song.album || sd?.album || "", Number(song.duration || sd?.duration || 0),
     song.pluginEntry, sd?.source || "", timeoutMs,
+    opts?.budgetMs ? { budgetMs: opts.budgetMs } : undefined,
   );
   if (!fb) return null;
   updateSongUrl(song.id, fb.url, fb.source || undefined);
@@ -839,6 +846,7 @@ export async function resolveEmptyUrlStream(
 export async function ensurePlayableStream(
   song: { id: string; title?: string | null; artist?: string | null; album?: string | null; duration?: number | null; url?: string | null; pluginEntry?: string | null; sourceData?: string | null },
   timeoutMs: number = PROBE_TIMEOUT_DEFAULT_MS,
+  opts?: { budgetMs?: number },
 ): Promise<string | null> {
   if (!song?.id) return null;
   if (isPlayableFresh(song.id)) return song.url || null;
@@ -855,7 +863,7 @@ export async function ensurePlayableStream(
   }
 
   // Original missing → 空直链兜底(命中回写),不再直接判死。
-  if (!song.url) return resolveEmptyUrlStream(song, timeoutMs);
+  if (!song.url) return resolveEmptyUrlStream(song, timeoutMs, opts);
 
   const origOutcome = await probe(song.url, timeoutMs);
   if (origOutcome === "ok") {
@@ -871,7 +879,7 @@ export async function ensurePlayableStream(
     song.id, song.title || sd?.title || "", song.artist || sd?.artist || "",
     song.album || sd?.album || "", Number(song.duration || sd?.duration || 0),
     defaultStreamProviderId(song.pluginEntry), sd?.source || "", timeoutMs,
-    { originalTransient: origOutcome === "transient" },
+    { originalTransient: origOutcome === "transient", ...(opts?.budgetMs ? { budgetMs: opts.budgetMs } : {}) },
   );
   if (fb) {
     addPlayable(song.id);
