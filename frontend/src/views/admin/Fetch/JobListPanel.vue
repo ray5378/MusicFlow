@@ -4,10 +4,10 @@
   「下载任务」与「洗版任务」现在是两个独立 tab，但列表本身完全同构 —— 只是要看的
   job kind 不同。与其把上百行模板复制两份（迟早漂移），不如抽成这个面板，由 props
   的 `kinds` 决定拉哪几类任务：
-    - 下载任务 tab：kinds = ["search", "library", "retry", "manual"]（全部非洗版）
+    - 下载任务 tab：kinds = ["search", "import", "library", "retry", "manual"]（全部非洗版）
     - 洗版任务 tab：kinds = ["upgrade"]
-  面板自带筛选、轮询、详情弹窗与逐条操作，父组件只需 `ref.refresh()` 在新建任务后
-  把它刷一下。
+  面板自带筛选、轮询、详情弹窗与逐条操作；父组件用 `ref.refresh()` 刷新，并传入
+  `active` 控制轮询只在可见页签进行。
 -->
 <template>
   <div class="job-list-panel">
@@ -34,6 +34,9 @@
     <el-table v-if="jobs.length" :data="jobs" stripe v-loading="jobsLoading" @row-dblclick="openDetail">
       <el-table-column :label="t('admin.fetch.jobs.colId')" width="120">
         <template #default="{ row }"><span class="mono">{{ shortId(row.id) }}</span></template>
+      </el-table-column>
+      <el-table-column v-if="kinds.length > 1" :label="t('admin.fetch.jobs.colKind')" width="100">
+        <template #default="{ row }">{{ kindText(row.kind) }}</template>
       </el-table-column>
       <el-table-column :label="t('admin.fetch.jobs.colStatus')" width="110">
         <template #default="{ row }">
@@ -70,8 +73,8 @@
     <EmptyState
       v-else-if="!jobsLoading"
       icon="box"
-      :title="t('admin.fetch.jobs.emptyTitle')"
-      :description="t('admin.fetch.jobs.emptyDesc')"
+      :title="emptyTitle || t('admin.fetch.jobs.emptyTitle')"
+      :description="emptyHint || t('admin.fetch.jobs.emptyDesc')"
       compact
     />
 
@@ -158,7 +161,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, onMounted, onUnmounted } from "vue";
+import { ref, watch, onMounted, onUnmounted } from "vue";
 import { useI18n } from "vue-i18n";
 import { ElMessage, ElMessageBox } from "element-plus";
 import EmptyState from "@/components/EmptyState.vue";
@@ -178,6 +181,7 @@ import {
   statusText as fmtStatusText,
   statusTagType,
   errorText as fmtErrorText,
+  kindText as fmtKindText,
   shortId,
   formatBytes,
   formatDateTime,
@@ -194,8 +198,13 @@ const props = withDefaults(
     kinds: string[];
     /** 是否在挂载时立即拉一次。 */
     immediate?: boolean;
+    /** 当前页签是否可见：不可见时停止轮询，避免后台空转请求。 */
+    active?: boolean;
+    /** 空状态标题/说明覆盖（洗版列表与下载列表文案不同）。 */
+    emptyTitle?: string;
+    emptyHint?: string;
   }>(),
-  { immediate: true },
+  { immediate: true, active: true },
 );
 
 const emit = defineEmits<{ (e: "created", payload: { id: string }): void }>();
@@ -206,6 +215,7 @@ const tt = t as unknown as TFn;
 // 模板里保持与原实现同名的薄封装，避免大面积改模板。
 const statusText = (s?: string) => fmtStatusText(tt, s);
 const errorText = (c?: string) => fmtErrorText(tt, c);
+const kindText = (k?: string) => fmtKindText(tt, k);
 
 const jobs = ref<FetchJobSummary[]>([]);
 const jobsLoading = ref(false);
@@ -264,7 +274,7 @@ function hasActiveJobs(): boolean {
   return jobs.value.some((j) => isActiveStatus(j.status));
 }
 function ensurePolling() {
-  if (hasActiveJobs()) {
+  if (props.active && hasActiveJobs()) {
     if (!pollTimer) pollTimer = setInterval(pollTick, 2000);
   } else {
     stopPolling();
@@ -277,6 +287,7 @@ function stopPolling() {
   }
 }
 async function pollTick() {
+  if (!props.active || document.hidden) return;
   try {
     // 走 fetchListOnce（而非直接 fetchJobList）：与手动刷新共用单飞，避免同 key 并发的两个
     // 请求互相覆盖（旧响应盖新）。2026-10-16 修正。
@@ -288,7 +299,7 @@ async function pollTick() {
   } catch {
     /* 轮询失败静默，下个 tick 再试 */
   }
-  if (!hasActiveJobs()) stopPolling();
+  if (!props.active || !hasActiveJobs()) stopPolling();
 }
 
 // ---------- 任务详情 ----------
@@ -463,8 +474,15 @@ async function retryItem(item: any) {
 }
 
 onMounted(() => {
-  if (props.immediate) refresh();
+  if (props.immediate && props.active) void refresh();
 });
+watch(
+  () => props.active,
+  (v) => {
+    if (v) void refresh();
+    else stopPolling();
+  },
+);
 onUnmounted(stopPolling);
 
 defineExpose({ refresh });

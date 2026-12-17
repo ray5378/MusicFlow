@@ -1587,6 +1587,7 @@
       "tabUpgradeJobs": "Upgrade job list",
       "tabUpgrade": "Upgrade",
       "tabTagRepair": "Tag Repair",
+      "unsavedChanges": "Unsaved changes",
       "config": {
         "basic": "Basic",
         "enabled": "Master switch",
@@ -1666,7 +1667,11 @@
         "sourceRemove": "Remove",
         "save": "Save config",
         "saved": "Config saved",
-        "saveFailed": "Failed to save config"
+        "saveFailed": "Failed to save config",
+        "loadFailed": "Failed to load config",
+        "notLoaded": "Config is not loaded yet, please wait",
+        "timeInvalid": "Invalid daily time format (expected HH:mm)",
+        "refreshDiscardConfirm": "There are unsaved changes to the config. Refreshing will discard them. Continue?"
       },
       "floor": {
         "lossless": "Lossless",
@@ -1680,6 +1685,7 @@
         "keepBetter": "Keep better"
       },
       "create": {
+        "sectionTitle": "Create download task from tracks",
         "inputLabel": "Track list",
         "inputHint": "One track per line, either \"Title - Artist\" or \"Title\"",
         "placeholder": "For example:\nSunny - Jay Chou\nRice Field - Jay Chou\nPeninsula Iron Box",
@@ -1780,7 +1786,9 @@
         "cleared": "Cleared {n} task records",
         "clearFailed": "Failed to clear",
         "emptyTitle": "No download tasks yet",
-        "emptyDesc": "Submit tracks in the New Task tab and their progress will appear here",
+        "emptyDesc": "Submit tracks in the Download tab and their progress will appear here",
+        "emptyUpgradeTitle": "No upgrade tasks yet",
+        "emptyUpgradeHint": "Click Start upgrade in the Upgrade tab and progress will appear here",
         "loadFailed": "Failed to load task list",
         "detailTitle": "Task details",
         "detailFailed": "Failed to load task details",
@@ -1804,6 +1812,10 @@
       },
       "tagRepair": {
         "reload": "Refresh",
+        "localTitle": "Local tag repair",
+        "overviewTitle": "Repair overview",
+        "manualTitle": "Manual repair",
+        "forceTitle": "Force retry unobtainable",
         "running": "Repair in progress…",
         "idle": "Idle",
         "stopBtn": "Stop Now",
@@ -1919,7 +1931,10 @@
         "start": "Start upgrade",
         "started": "Upgrade task {id} created",
         "startFailed": "Failed to create upgrade task",
-        "loadFailed": "Failed to load upgrade stats"
+        "loadFailed": "Failed to load upgrade stats",
+        "configLoadFailed": "Failed to load upgrade settings",
+        "thresholdTitle": "Target thresholds (read-only)",
+        "thresholdHint": "Defined by the backend and shown for reference only; not editable on this page."
       },
       "library": {
         "title": "Download whole library",

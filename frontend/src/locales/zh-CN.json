@@ -1587,6 +1587,7 @@
       "tabUpgradeJobs": "洗版任务列表",
       "tabUpgrade": "洗版",
       "tabTagRepair": "标签修复",
+      "unsavedChanges": "有未保存的修改",
       "config": {
         "basic": "基础",
         "enabled": "总开关",
@@ -1666,7 +1667,11 @@
         "sourceRemove": "移除",
         "save": "保存配置",
         "saved": "配置已保存",
-        "saveFailed": "保存配置失败"
+        "saveFailed": "保存配置失败",
+        "loadFailed": "加载配置失败",
+        "notLoaded": "配置尚未加载完成，请稍候",
+        "timeInvalid": "每日触发时刻格式无效（应为 HH:mm）",
+        "refreshDiscardConfirm": "当前配置有未保存的修改，刷新将丢弃这些修改，确定继续？"
       },
       "floor": {
         "lossless": "无损",
@@ -1680,6 +1685,7 @@
         "keepBetter": "保留更优"
       },
       "create": {
+        "sectionTitle": "按歌曲创建下载任务",
         "inputLabel": "歌曲列表",
         "inputHint": "每行一首,支持「歌名 - 歌手」或「歌名」格式",
         "placeholder": "例如:\n晴天 - 周杰伦\n稻香 - 周杰伦\n半岛铁盒",
@@ -1780,7 +1786,9 @@
         "cleared": "已清空 {n} 条任务记录",
         "clearFailed": "清空失败",
         "emptyTitle": "暂无下载任务",
-        "emptyDesc": "在「新建任务」中提交歌曲后,这里会显示任务进度",
+        "emptyDesc": "在「下载」页签提交歌曲后,这里会显示任务进度",
+        "emptyUpgradeTitle": "暂无洗版任务",
+        "emptyUpgradeHint": "在「洗版」页签点击「开始洗版」后,这里会显示任务进度",
         "loadFailed": "加载任务列表失败",
         "detailTitle": "任务详情",
         "detailFailed": "加载任务详情失败",
@@ -1804,6 +1812,10 @@
       },
       "tagRepair": {
         "reload": "刷新状态",
+        "localTitle": "本地标签修复",
+        "overviewTitle": "修复概览",
+        "manualTitle": "手动触发修复",
+        "forceTitle": "强制重试终态不可得",
         "running": "修复进行中…",
         "idle": "空闲",
         "stopBtn": "立刻停止",
@@ -1919,7 +1931,10 @@
         "start": "开始洗版",
         "started": "已创建洗版任务 {id}",
         "startFailed": "创建洗版任务失败",
-        "loadFailed": "加载洗版统计失败"
+        "loadFailed": "加载洗版统计失败",
+        "configLoadFailed": "加载洗版设置失败",
+        "thresholdTitle": "目标门槛（只读）",
+        "thresholdHint": "由后端定义，仅作展示，不在本页修改。"
       },
       "library": {
         "title": "全库下载",
