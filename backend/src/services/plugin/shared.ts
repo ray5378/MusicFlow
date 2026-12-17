@@ -165,6 +165,7 @@ export async function buildMatchCandidates(
 export async function matchPlaylistInBackground(
   playlistId: string,
   onFinished?: (stats: AutoMatchStats) => void,
+  providerId?: string,
 ): Promise<AutoMatchStats> {
   // 上一轮还在跑 —— 直接返回空战果,但标记为「并发空跑」,让调用方能区别于
   // 「真的跑完但一首都没匹配上」这两种 totally 不同的语义。
@@ -180,13 +181,19 @@ export async function matchPlaylistInBackground(
   const started = Date.now();
   let stats: AutoMatchStats = EMPTY_MATCH_STATS;
   try {
-    const matcher = firstEnabledByCapability("autoMatch") ?? firstEnabledByCapability("search");
+    // Explicit providerId (chart plugins -> go-music-dl): pin matching to a single
+    // source instead of fanning out to all search plugins via the candidate chain.
+    let matcher = providerId
+      ? getEnabledByCapability("search").find((p) => p.manifest.id === providerId)
+      : (firstEnabledByCapability("autoMatch") ?? firstEnabledByCapability("search"));
     if (!matcher) return stats; // no capable plugin enabled -> nothing to do
     const config = getPluginConfig(matcher.manifest.id);
     if (!config) return stats; // plugin disabled between lookup and read
     if (typeof matcher.impl?.search !== "function") return stats; // can't actually match
     // 候选链:首选插件 + 其它已启用且声明 search 的插件(排除本尊,受 maxCandidates 约束)。
-    const candidates = await buildMatchCandidates(matcher.manifest.id, config, matcher.impl);
+    const candidates = providerId
+      ? [{ providerId: matcher.manifest.id, config, provider: matcher.impl }]
+      : await buildMatchCandidates(matcher.manifest.id, config, matcher.impl);
     if (candidates.length > 1) {
       log.debug(`歌单 ${playlistId} 匹配候选链: ${candidates.map((c) => c.providerId).join(" -> ")}`);
     }

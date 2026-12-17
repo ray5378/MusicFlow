@@ -417,7 +417,7 @@ export interface SandboxHostEnv {
   /** host.sources:在线源补全(需 songs:write 权限)。把匹配不到本地的曲目交给
    *  已启用的 source 插件搜索并导入为可播本地 song,返回 songId。 */
   sources: {
-    complete(opts: { artist?: string; title?: string }): Promise<{ songId: string | null }>;
+    complete(opts: { artist?: string; title?: string; album?: string; duration?: number; sourceId?: string }): Promise<{ songId: string | null }>;
   };
 }
 

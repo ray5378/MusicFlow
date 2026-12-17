@@ -1584,7 +1584,8 @@ async function upsertPluginPlaylist(playlistId: string, opts: any, sourcePlugin?
     "SELECT COUNT(*) AS n FROM playlist_songs WHERE playlist_id = ? AND playable = 0 AND external_title IS NOT NULL AND external_title <> ''",
   ).get(playlistId) as { n: number };
   if ((extCount?.n || 0) > 0) {
-    matchPlaylistInBackground(playlistId).catch((e) => {
+    const matchProvider = typeof opts?.matchProvider === "string" && opts.matchProvider ? opts.matchProvider : undefined;
+    matchPlaylistInBackground(playlistId, undefined, matchProvider).catch((e) => {
       log.error(`${playlistId} 后台匹配失败`, { err: e?.message || e });
     });
   }
@@ -1594,7 +1595,8 @@ async function upsertPluginPlaylist(playlistId: string, opts: any, sourcePlugin?
 /** 未匹配本地的曲目,经已启用 source 插件(go-music-dl 等)搜索并导入本地库,返回可播 songId。
  *  候选必须通过导入命中门禁(passesImportGate:标题+歌手强制、专辑/时长按配置),
  *  不再盲取搜索第一条——旧逻辑 songs[0] 直接导入是假源混入的第 3 条道。
- *  opts 扩展:album/duration(秒)由调用方插件透传,提供后门禁按全维度核实。 */
+ *  opts 扩展:album/duration(秒)由调用方插件透传,提供后门禁按全维度核实;
+ *  sourceId 指定时只走该单个 source 插件(榜单插件固定 go-music-dl)。 */
 async function completeFromSources(opts: any): Promise<{ songId: string | null }> {
   const artist = String(opts?.artist || "").trim();
   const title = String(opts?.title || "").trim();
@@ -1602,7 +1604,11 @@ async function completeFromSources(opts: any): Promise<{ songId: string | null }
   const wantAlbum = typeof opts?.album === "string" ? opts.album : "";
   const wantDuration = Number(opts?.duration || 0); // 秒
   const query = [artist, title].filter(Boolean).join(" ");
+  // Explicit single-source routing: chart plugins pass sourceId="go-music-dl" so
+  // online completion never fans out to every enabled search plugin.
+  const onlySource = typeof opts?.sourceId === "string" && opts.sourceId ? opts.sourceId : "";
   for (const { manifest, impl } of getEnabledByCapability("search")) {
+    if (onlySource && manifest.id !== onlySource) continue;
     if (typeof impl?.search !== "function") continue;
     try {
       // 在线源 search 契约是 (config, { query })——config 里含 baseUrl 等;此前

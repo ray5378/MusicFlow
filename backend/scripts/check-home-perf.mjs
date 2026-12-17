@@ -237,7 +237,7 @@ mustMatch(
   /rootMargin: "200px"/,
   "lazyCover 的 rootMargin 必须保留（提前一屏预载；改成 0 会在快速滚动时出现空白）",
 );
-mustCountRawExact(HOME, /v-lazy-cover=/g, 2, "首页仅下半屏 2 处封面走 v-lazy-cover（首屏顶部 2 处已改 eager 高优先级）");
+mustCountRawExact(HOME, /v-lazy-cover=/g, 1, "首页仅下半屏 1 处封面走 v-lazy-cover（首屏顶部 2 处已改 eager 高优先级；平台精选分区已移除）");
 mustCountRawExact(
   HOME,
   /fetchpriority="high"/g,
@@ -250,7 +250,7 @@ mustCountRawExact(
   2,
   "首屏顶部两处封面必须直接绑定 :src（走 eager 即时发请求，不再等 IntersectionObserver 回调才赋 src）",
 );
-mustCountRawExact(HOME, /fetchpriority="low"/g, 2, "下半屏两处封面必须保持低优先级（不得与首屏封面抢同源 6 连接）");
+mustCountRawExact(HOME, /fetchpriority="low"/g, 1, "下半屏封面必须保持低优先级（不得与首屏封面抢同源 6 连接；平台精选分区已移除）");
 mustNotMatch(
   HOME,
   /loading="lazy"/,

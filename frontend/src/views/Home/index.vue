@@ -70,53 +70,13 @@
       </div>
     </section>
 
-    <!-- 平台精选加载失败提示 -->
-    <div v-if="recommendError && !recommendDisabled && platformGroups.length === 0" class="recommend-error">
-      <MfIcon name="TriangleAlert" :size="16" /> {{ t('home.recommendError') }}
-    </div>
-
-    <!-- 平台精选冷启动占位(后端后台拉取中;数据到位自动填充,不阻塞其它分区) -->
-    <div v-if="recommendPending && !recommendDisabled && platformGroups.length === 0" class="recommend-error recommend-pending">
-      <MfIcon name="RefreshCw" :size="16" class="spinning" /> {{ t('home.recommendPending') }}
-    </div>
-
     <!-- ===== 首页推荐分区（按 sortOrder 排序，go-music-dl 推荐 + 本地随机混合排列） ===== -->
     <LazyMount
-      v-for="group in sortedAllGroups"
-      :key="group.type + '-' + group.source + '-' + (group._pluginId || '')"
+      v-for="group in localRandomGroups"
+      :key="'lr-group-' + group.source"
       :reserve="reserveFor(group.playlists.length)"
     >
     <section class="section">
-      <template v-if="group.type === 'recommend'">
-        <div class="section-title">
-          <span>{{ group.name }}{{ t('home.featured') }}</span>
-          <span class="section-sub">{{ t('home.forYouSub', { name: group.name }) }}</span>
-          <span class="more" @click="go('/playlists?filter=' + encodeURIComponent(group.source))">{{ t('home.viewGroupPlaylists', { name: group.name }) }} ›</span>
-        </div>
-        <div class="grid-row">
-          <div
-            v-for="pl in group.playlists"
-            :key="pl.id"
-            class="card fnos-card-sheen"
-          >
-            <div class="card-cover-wrap mf-coverwrap" @click="pl.imported ? playPl(pl) : playRemotePl(group, pl)">
-              <img v-if="pl.cover" v-lazy-cover="pl.cover" class="card-cover" decoding="async" fetchpriority="low" referrerpolicy="no-referrer" />
-              <div v-else class="card-cover-ph"><MfIcon name="Headphones" :size="28" /></div>
-              <PlatformBadge :source="group.source" />
-              <CoverPlay size="md" :label="t('home.play', { name: pl.name })" :action="() => pl.imported ? playPl(pl) : playRemotePl(group, pl)" />
-            </div>
-            <div class="card-body" @click="pl.imported ? playPl(pl) : playRemotePl(group, pl)">
-              <div class="card-title">{{ pl.name }}</div>
-              <div class="card-sub">{{ pl.trackCount ? t('home.trackCount', { count: pl.trackCount }) : t('home.playlist') }}</div>
-            </div>
-          </div>
-          <div v-for="n in placeholderCount(null, group.playlists, 6)" :key="'ph-' + group.source + '-' + (group._pluginId || '') + '-' + n" class="card placeholder fnos-shimmer">
-            <div class="card-cover-wrap"><div class="card-cover-ph"></div></div>
-            <div class="card-body"><div class="sk-line"></div><div class="sk-line short"></div></div>
-          </div>
-        </div>
-      </template>
-      <template v-else>
         <div class="section-title">
           <span>{{ group.subtag ? group.name + '·' + group.subtag : group.name + '·' + t('home.localRandom') }}</span>
           <span v-if="group.tagline" class="section-sub">{{ group.tagline }}</span>
@@ -140,7 +100,6 @@
             </div>
           </div>
         </div>
-      </template>
     </section>
     </LazyMount>
   </div>
@@ -170,12 +129,6 @@ const play = usePlayContent();
 
 const playlists = ref<any[]>([]);
 const loading = ref(false);
-// 平台精选：由启用的 recommend 能力插件提供(如 go-music-dl /music/recommend)，
-// 每平台歌单数由插件配置 homeCount 控制，核心透传。
-const recommendChannels = ref<any[]>([]);
-const recommendProviderId = ref("");
-const recommendError = ref(false);
-const importingId = ref("");
 // 「为你推荐」section:服务端确定性组装的结果(固定卡 + 随机补位),前端只做字段归一。
 const section = ref<any>(null);
 // 首页顶部展示张数:优先用服务端 section.homeCount(服务端才是真源),
@@ -300,18 +253,6 @@ async function refreshRoam() {
   }
 }
 
-// 各平台精选：直接渲染 recommend 能力插件的输出（每个 channel = 一个平台分区）。
-// 每平台歌单数已在插件内部按 homeCount 截断，前端不再写死 slice 数量。
-const platformGroups = computed(() =>
-  recommendChannels.value
-    .map((ch: any) => ({
-      source: ch.source || "",
-      name: (ch.name || ch.source || "").replace(/\u97f3\u4e50$/, ""),
-      playlists: ch.playlists || [],
-    }))
-    .filter((g) => g.playlists.length > 0)
-);
-
 // 本地随机(按平台)：由 local-random-recommend 插件(localPlatformRecommend 能力)
 // 输出——从本地库按 source_platform 分组随机挑歌单，每次刷新内容不同。歌单均已
 // 入库，可直接打开/播放（playPl 按本地 id 播放），无需走导入。数据由后端提供，
@@ -332,20 +273,10 @@ const localRandomGroups = computed(() =>
     .filter((g) => g.playlists.length > 0)
 );
 
-// 合并推荐 + 本地随机，按 sortOrder 升序排列（数值越小越靠前）
-const sortedAllGroups = computed(() => {
-  const recommend = recommendChannels.value
-    .map((ch: any) => ({
-      type: "recommend" as const,
-      source: ch.source || "",
-      name: (ch.name || ch.source || "").replace(/\u97f3\u4e50$/, ""),
-      playlists: ch.playlists || [],
-      sortOrder: typeof ch.sortOrder === "number" ? ch.sortOrder : 99,
-      _pluginId: ch._pluginId || "",
-    }))
-    .filter((g) => g.playlists.length > 0);
-  return [...recommend, ...localRandomGroups.value].sort((a, b) => a.sortOrder - b.sortOrder);
-});
+// 本地随机分区按 sortOrder 升序排列（数值越小越靠前）
+const sortedAllGroups = computed(() =>
+  [...localRandomGroups.value].sort((a, b) => a.sortOrder - b.sortOrder)
+);
 /** 安排下一轮本地随机重试。needRetry=true 且未耗尽次数 → 8s 后再拉;否则复位并停表。
  *  轮询自愈的两类触发:后端 pending(冷启动未产出)+ 请求失败(超时/网络)。 */
 function scheduleLocalRecommendRetry(needRetry: boolean) {
@@ -353,7 +284,7 @@ function scheduleLocalRecommendRetry(needRetry: boolean) {
   if (needRetry && !localRecommendPaused && localRecommendRetryCount < LOCAL_RECOMMEND_RETRY_MAX) {
     localRecommendRetryCount += 1;
     if (localRecommendRetryTimer) clearTimeout(localRecommendRetryTimer);
-    localRecommendRetryTimer = setTimeout(loadLocalRandom, RECOMMEND_RETRY_MS);
+    localRecommendRetryTimer = setTimeout(loadLocalRandom, LOCAL_RECOMMEND_RETRY_MS);
   } else {
     localRecommendRetryCount = 0;
     if (localRecommendRetryTimer) {
@@ -380,34 +311,6 @@ async function loadLocalRandom() {
     scheduleLocalRecommendRetry(true);
   } finally {
     localRecommendInFlight = false;
-  }
-}
-
-// 平台精选卡片：导入为本地歌单后播放（复用现有 recommend/import 接口）。
-async function playRemotePl(group: any, pl: any) {
-  if (menuGuard() || !pl || !recommendProviderId.value) return;
-  importingId.value = pl.id;
-  try {
-    const res = await api.post(`/rest/api/v1/online/${recommendProviderId.value}/recommend/import`, {
-      source: pl.source || group.source,
-      id: pl.id,
-      name: pl.name,
-      cover: pl.cover || "",
-      creator: pl.creator || "",
-      trackCount: pl.trackCount || "",
-      link: pl.link || "",
-    });
-    if (res.data?.playlistId) {
-      const n = await play.playPlaylist(res.data.playlistId);
-      if (n) ElMessage.success(t("home.playingPlaylist", { name: pl.name }));
-      else ElMessage.warning(t("home.importedEmpty"));
-    } else {
-      ElMessage.warning(res.data?.message || t("home.importFailed"));
-    }
-  } catch (e: any) {
-    ElMessage.error(e.response?.data?.error || e.message || t("home.importFailed"));
-  } finally {
-    importingId.value = "";
   }
 }
 
@@ -506,72 +409,14 @@ async function loadHomeConfig() {
   }
 }
 
-// 平台精选冷启动轮询:后端无缓存时立即返回空频道 + pending:true(不再阻塞),
-// 后台 single-flight 拉取。前端每 8s 重试一次(≤18 次 ≈144s,与改造前的 150s 超时
-// 窗口对齐,避免上游聚合偏慢时内容永不出现),数据到位自动填充;轮询期间模板显示
-// 占位提示(recommendPending)。重试耗尽仍无内容 → 置 recommendError 给出诊断提示
-// (改造前后端会因 15s/150s 超时进入 catch 显示该提示,不能让这条路径静默消失)。
-const recommendPending = ref(false);
-// 插件配置显式关闭首页推荐(如 go-music-dl「关闭首页推荐」):后端返回 disabled:true,
-// 此时是稳态关闭而非后台准备中 —— 停止轮询,也不显示 pending/error 提示。
-const recommendDisabled = ref(false);
-let recommendRetryTimer: ReturnType<typeof setTimeout> | null = null;
-let recommendRetryCount = 0;
-const RECOMMEND_RETRY_MS = 8000;
-const RECOMMEND_RETRY_MAX = 18;
-
 // 本地随机(按平台)冷启动/失败轮询:后端 pending(冷启动未产出)或请求失败(超时)时,
-// 前端每 8s 重试(≤6 次 ≈48s),数据到位自动填充;与 /v1/recommend 同策略。
+// 前端每 8s 重试(≤6 次 ≈48s),数据到位自动填充。
 let localRecommendRetryTimer: ReturnType<typeof setTimeout> | null = null;
 let localRecommendRetryCount = 0;
 let localRecommendInFlight = false;
 let localRecommendPaused = false;
+const LOCAL_RECOMMEND_RETRY_MS = 8000;
 const LOCAL_RECOMMEND_RETRY_MAX = 6;
-
-async function loadRecommend() {
-  try {
-    // 后端已非阻塞(冷启动返回 pending 空频道,SWR/热路径秒回),默认超时足够。
-    const res = await api.get("/rest/api/v1/recommend");
-    recommendChannels.value = res.data.channels || [];
-    recommendProviderId.value = res.data.providerId || "";
-    recommendError.value = false;
-    const disabled = res.data?.disabled === true;
-    recommendDisabled.value = disabled;
-    if (disabled) {
-      recommendPending.value = false;
-      recommendRetryCount = 0;
-      if (recommendRetryTimer) {
-        clearTimeout(recommendRetryTimer);
-        recommendRetryTimer = null;
-      }
-      return;
-    }
-    const pending = !!res.data?.pending && recommendChannels.value.length === 0;
-    recommendPending.value = pending;
-    if (pending) {
-      if (recommendRetryCount < RECOMMEND_RETRY_MAX) {
-        recommendRetryCount += 1;
-        if (recommendRetryTimer) clearTimeout(recommendRetryTimer);
-        recommendRetryTimer = setTimeout(loadRecommend, RECOMMEND_RETRY_MS);
-      } else {
-        // 重试耗尽仍无内容:停止轮询,并给出诊断提示(而非静默留空区块)。
-        recommendPending.value = false;
-        recommendError.value = true;
-      }
-    } else {
-      recommendRetryCount = 0;
-      if (recommendRetryTimer) {
-        clearTimeout(recommendRetryTimer);
-        recommendRetryTimer = null;
-      }
-    }
-  } catch {
-    recommendChannels.value = [];
-    recommendProviderId.value = "";
-    recommendError.value = true;
-    recommendPending.value = false;
-  }
-}
 
 // ==================== 下半屏懒挂载占位高度（2026-11-14，方案 B） ====================
 // LazyMount 未挂载时外层 div 高度为 0，首屏之后所有分区的触发点会塌缩成同一条线：
@@ -631,8 +476,8 @@ function onResizeMeasure(): void {
 
 // ==================== 首屏外呼分层（2026-10-19） ====================
 // 首屏只有 3 路是真关键:歌单(loadPlaylists,并排随机卡直接由它派生)、首页配置
-// (loadHomeConfig)、固定推荐卡(loadHomeCards)。平台精选(loadRecommend)与本地随机
-// (loadLocalRandom)是**下半屏**分区,此前与上面 3 路一起在 onMounted 即时并发:
+// (loadHomeConfig)、固定推荐卡(loadHomeCards)。本地随机(loadLocalRandom)是
+// **下半屏**分区,此前与上面 3 路一起在 onMounted 即时并发:
 // HTTP/1.1 同源只有 6 条连接,冷启动下 local-recommend 实测 3.7s(容器重启后插件
 // 沙箱装载),会把首屏内容整体往后挤。改为「上半屏数据到位并完成一次绘制后自动延迟拉」——
 // 刻意不用视口/滚动触发:用户不滚动就永不加载,且滚动那一刻才付冷启动延迟。
@@ -647,7 +492,6 @@ function startLowerSections(): void {
     lowerTimer = null;
   }
   void loadLocalRandom();
-  void loadRecommend();
 }
 
 function scheduleLowerSections(): void {
@@ -659,10 +503,6 @@ function scheduleLowerSections(): void {
 }
 
 onUnmounted(() => {
-  if (recommendRetryTimer) {
-    clearTimeout(recommendRetryTimer);
-    recommendRetryTimer = null;
-  }
   if (localRecommendRetryTimer) {
     clearTimeout(localRecommendRetryTimer);
     localRecommendRetryTimer = null;
@@ -700,15 +540,12 @@ onActivated(() => {
   // 首次进入:下半屏由 onMounted 排期,这里不得抢跑(抢跑会让「延迟拉」当场失效)。
   if (!lowerStarted) return;
   if (localRandomChannels.value.length === 0) void loadLocalRandom();
-  // 返回首页时刷新平台精选:插件配置可能在后台页被改为「关闭/开启首页推荐」,
-  // 保持分区与后端 disabled/channels 状态一致(后端有缓存,命中时秒回)。
-  void loadRecommend();
 });
 
 onMounted(async () => {
   // P1-3 渐进渲染:各分区基于各自响应式 ref 独立渲染(模板未整页骨架门控 loading)。
-  // 只有上半屏 3 路进首屏关键路径(并排随机卡 / 固定卡 / 占位都只依赖它们);平台精选
-  // 与本地随机两路由 scheduleLowerSections 在首屏绘制后延迟拉,不阻塞 loading 复位。
+  // 只有上半屏 3 路进首屏关键路径(并排随机卡 / 固定卡 / 占位都只依赖它们);本地随机
+  // 由 scheduleLowerSections 在首屏绘制后延迟拉,不阻塞 loading 复位。
   // 2026-11-05(P1):先同步铺本地兜底(歌单池 24h 缓存),再给 3 路各加 2s 软截止 ——
   // 任一接口慢(冷启动索引重建 / 空闲回收后 provider 冷调)都不再拖住整屏骨架,
   // 在途请求照常落地并覆盖。
