@@ -26,7 +26,14 @@ import { songs, albums } from "../../db/schema.js";
 import { applyAlbumConsensus, extractMetadataLocal, upsertSong } from "../source/scanner.js";
 import { recomputeSourceSongCount, sourceIdOfSongPath } from "../source/songCount.js";
 import type { FetchTarget } from "./candidates.js";
-import { DEFAULT_DOWNLOAD_ROOT, DEFAULT_LOSSLESS_ROOT, type FetchConfig } from "./config.js";
+import {
+  DEFAULT_DOWNLOAD_ROOT,
+  DEFAULT_LOSSLESS_ROOT,
+  DEFAULT_UPGRADE_COMPRESSED_MIN_KBPS,
+  DEFAULT_UPGRADE_UNCOMPRESSED_MIN_KBPS,
+  clampUpgradeMinKbps,
+  type FetchConfig,
+} from "./config.js";
 import type { QualityConfig } from "./types.js";
 import { effectiveBitrateKbps } from "./quality.js";
 import { ensureDownloadSource } from "./source.js";
@@ -52,8 +59,8 @@ const AUDIO_EXTENSIONS = new Set([
  *   ② 下载按品质分流（orchestrator：达标 → 无损目录，未达标 → 下载目录）。
  * ⚠️ 它**不**决定「哪些歌进洗版队列」——洗版候选 = 目标目录全量（见 buildUpgradePlan）。
  */
-const UPGRADE_COMPRESSED_MIN_KBPS = 700;
-const UPGRADE_UNCOMPRESSED_MIN_KBPS = 1400;
+const UPGRADE_COMPRESSED_MIN_KBPS = DEFAULT_UPGRADE_COMPRESSED_MIN_KBPS;
+const UPGRADE_UNCOMPRESSED_MIN_KBPS = DEFAULT_UPGRADE_UNCOMPRESSED_MIN_KBPS;
 
 function msgOf(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
@@ -99,17 +106,36 @@ export interface UpgradePlanItem {
  * 由基础质量配置派生「洗版档」：无损 + 双档码率。
  * 保留 base 的时长区间 / 关键词 / 采样率上下限等旋钮，只覆盖与「无损原生」相关的项。
  */
-export function buildUpgradeQuality(base: QualityConfig): QualityConfig {
+export interface UpgradeThresholds {
+  compressedMinKbps?: number;
+  uncompressedMinKbps?: number;
+}
+
+/** 从完整配置取两口洗版目标门槛（供 buildUpgradeQuality 的第二个参数）。 */
+export function upgradeThresholdsOf(
+  cfg: Pick<FetchConfig, "upgradeCompressedMinKbps" | "upgradeUncompressedMinKbps">,
+): { compressedMinKbps: number; uncompressedMinKbps: number } {
+  return {
+    compressedMinKbps: clampUpgradeMinKbps(cfg.upgradeCompressedMinKbps, UPGRADE_COMPRESSED_MIN_KBPS),
+    uncompressedMinKbps: clampUpgradeMinKbps(cfg.upgradeUncompressedMinKbps, UPGRADE_UNCOMPRESSED_MIN_KBPS),
+  };
+}
+
+export function buildUpgradeQuality(base: QualityConfig, thresholds?: UpgradeThresholds): QualityConfig {
+  // 目标门槛可由配置覆盖（upgradeCompressedMinKbps / upgradeUncompressedMinKbps，64-8192 钳制）；
+  // 未给时回落默认 700 / 1400（保持既有调用方零改动语义）。
+  const compressed = clampUpgradeMinKbps(thresholds?.compressedMinKbps, UPGRADE_COMPRESSED_MIN_KBPS);
+  const uncompressed = clampUpgradeMinKbps(thresholds?.uncompressedMinKbps, UPGRADE_UNCOMPRESSED_MIN_KBPS);
   return {
     ...base,
     qualityFloor: "lossless",
-    minBitrateKbps: UPGRADE_COMPRESSED_MIN_KBPS, // 第 6 步 lossy 专用，这里仅兜底
+    minBitrateKbps: compressed, // 第 6 步 lossy 专用，这里仅兜底
     allowedContainers: [...LOSSLESS_COMPRESSED_CONTAINERS, ...LOSSLESS_UNCOMPRESSED_CONTAINERS],
     preferLossless: true,
     fakeLosslessDetect: "bitrate",
-    fakeLosslessMinEffBitrate: UPGRADE_COMPRESSED_MIN_KBPS, // 压缩无损下限
+    fakeLosslessMinEffBitrate: compressed, // 压缩无损下限
     uncompressedContainers: [...LOSSLESS_UNCOMPRESSED_CONTAINERS],
-    uncompressedMinKbps: UPGRADE_UNCOMPRESSED_MIN_KBPS, // 未压缩无损下限
+    uncompressedMinKbps: uncompressed, // 未压缩无损下限
   };
 }
 
@@ -360,7 +386,7 @@ export function buildUpgradePlan(
     };
   }
 
-  const upQ = buildUpgradeQuality(cfg.quality);
+  const upQ = buildUpgradeQuality(cfg.quality, upgradeThresholdsOf(cfg));
 
   // 冷却过滤：N 天内尝试过（无论成败）的歌自动跳过；显式 songIds 视为用户点名重试，绕过冷却。
   const cooldownDays = Math.min(365, Math.max(1, Math.floor(cfg.upgradeCooldownDays > 0 ? cfg.upgradeCooldownDays : 30)));
@@ -973,9 +999,10 @@ export function buildUpgradeJobConfig(
     // 「候选有效码率是否高于原件」，不预探就只能信信源虚标的声明值，误判率极高。
     // 这里硬钉 true，避免历史遗留的 `inspectCandidates:false` 覆盖项把它静默关掉。
     inspectCandidates: true,
-    // 洗版档 = 洗版**目标**：压缩无损 ≥700kbps / 未压缩无损 ≥1400kbps（见 buildUpgradeQuality）。
+    // 洗版档 = 洗版**目标**：默认压缩无损 ≥700kbps / 未压缩无损 ≥1400kbps，
+    // 可被 upgradeCompressedMinKbps / upgradeUncompressedMinKbps 覆盖（见 buildUpgradeQuality）。
     // 它决定「取链时要求候选达到什么音质」，与「哪些歌进洗版队列」（目标目录全量）是两件事。
-    quality: buildUpgradeQuality(cfg.quality),
+    quality: buildUpgradeQuality(cfg.quality, upgradeThresholdsOf(cfg)),
     __upgrade: {
       downloadRootOverride: cfg.losslessRoot || DEFAULT_LOSSLESS_ROOT,
       // 点名批次（手动指定 songIds）不接续：语义是「洗完点名的这几首」。

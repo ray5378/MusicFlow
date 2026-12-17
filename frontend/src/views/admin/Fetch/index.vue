@@ -500,6 +500,8 @@ function defaultConfig(): ConfigForm {
     tagRepairIntervalHours: 168,
     tagRepairScope: "both",
     chineseVariant: "simplified",
+    upgradeCompressedMinKbps: 700,
+    upgradeUncompressedMinKbps: 1400,
   };
 }
 
@@ -597,6 +599,15 @@ async function loadConfig(): Promise<void> {
       merged.tagRepairScope = "both";
     }
     if (merged.chineseVariant !== "traditional") merged.chineseVariant = "simplified";
+    // 洗版目标门槛（kbps）：64-8192 钳制（配置页签保存时随整份覆盖项一起回传，避免被清空）。
+    merged.upgradeCompressedMinKbps = Math.min(
+      8192,
+      Math.max(64, Math.floor(Number(merged.upgradeCompressedMinKbps) || 700)),
+    );
+    merged.upgradeUncompressedMinKbps = Math.min(
+      8192,
+      Math.max(64, Math.floor(Number(merged.upgradeUncompressedMinKbps) || 1400)),
+    );
     Object.assign(config, merged);
     ssrfHostsText.value = (config.ssrfTrustedHosts ?? []).join(", ");
     configLoaded.value = true;

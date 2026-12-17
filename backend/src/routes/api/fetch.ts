@@ -31,6 +31,9 @@ import { mediaSources } from "../../db/schema.js";
 import {
   DEFAULT_DOWNLOAD_ROOT,
   DEFAULT_FETCH_CONFIG,
+  DEFAULT_UPGRADE_COMPRESSED_MIN_KBPS,
+  DEFAULT_UPGRADE_UNCOMPRESSED_MIN_KBPS,
+  clampUpgradeMinKbps,
   resolveFetchConfig,
   validateFetchPaths,
   type FetchConfig,
@@ -41,7 +44,6 @@ import { ensureDownloadSource } from "../../services/fetch/source.js";
 import {
   buildUpgradeJobConfig,
   buildUpgradePlan,
-  buildUpgradeQuality,
   buildUpgradeTargets,
   recordUpgradeAttempts,
   resetUpgradeAttempts,
@@ -143,6 +145,19 @@ export function registerFetch(app: Hono): void {
       (override as Record<string, unknown>).ssrfTrustedHosts = Array.isArray(raw)
         ? Array.from(new Set(raw.map((x) => String(x).trim()).filter(Boolean)))
         : [];
+    }
+    // 洗版目标门槛（kbps）：64-8192 钳制（与 PUT /upgrade/config 同口径）。
+    if ("upgradeCompressedMinKbps" in override) {
+      (override as Record<string, unknown>).upgradeCompressedMinKbps = clampUpgradeMinKbps(
+        Number((override as Record<string, unknown>).upgradeCompressedMinKbps),
+        DEFAULT_UPGRADE_COMPRESSED_MIN_KBPS,
+      );
+    }
+    if ("upgradeUncompressedMinKbps" in override) {
+      (override as Record<string, unknown>).upgradeUncompressedMinKbps = clampUpgradeMinKbps(
+        Number((override as Record<string, unknown>).upgradeUncompressedMinKbps),
+        DEFAULT_UPGRADE_UNCOMPRESSED_MIN_KBPS,
+      );
     }
     // 转码目标只留 FLAC（产品定调 2026-10-10）：历史遗留 alac/wav 覆盖项一律归一。
     if ("transcodeTarget" in override) {
@@ -495,18 +510,18 @@ export function registerFetch(app: Hono): void {
 
   /**
    * GET/PUT /upgrade/config 的对外视图。
-   * `compressedMinKbps` / `uncompressedMinKbps` 是**洗版目标门槛**（取自 buildUpgradeQuality 硬钉的
-   * 700 / 1400）——它决定洗版取链要求什么音质，**不是**「哪些歌要洗」的筛选条件。
-   * 前端这两个值目前仅为展示（PUT 不接收，改了不落库）。
+   * `compressedMinKbps` / `uncompressedMinKbps` 是**洗版目标门槛**（配置项
+   * `upgradeCompressedMinKbps` / `upgradeUncompressedMinKbps`，默认 700 / 1400，64-8192 钳制）——
+   * 它决定洗版取链要求什么音质，也用于下载时判定源是否达标无损（落无损目录），
+   * **不是**「哪些歌要洗」的筛选条件。
    */
   function upgradeConfigView(cfg: FetchConfig): Record<string, unknown> {
-    const upQ = buildUpgradeQuality(cfg.quality);
     return {
       sourceIds: cfg.upgradeSourceIds,
       batchLimit: cfg.upgradeBatchLimit,
       losslessRoot: cfg.losslessRoot,
-      compressedMinKbps: upQ.fakeLosslessMinEffBitrate,
-      uncompressedMinKbps: upQ.uncompressedMinKbps,
+      compressedMinKbps: cfg.upgradeCompressedMinKbps,
+      uncompressedMinKbps: cfg.upgradeUncompressedMinKbps,
       upgradeCooldownDays: cfg.upgradeCooldownDays,
       upgradeAutoEnabled: cfg.upgradeAutoEnabled,
       upgradeAutoIntervalDays: cfg.upgradeAutoIntervalDays,
@@ -586,6 +601,19 @@ export function registerFetch(app: Hono): void {
     }
     if (typeof body?.batchLimit === "number" && Number.isFinite(body.batchLimit) && body.batchLimit > 0) {
       patch.upgradeBatchLimit = Math.floor(body.batchLimit);
+    }
+    // 洗版目标门槛（kbps）：数字入参钳制 64-8192 后落库；非数字忽略（保持旧值）。
+    if (typeof body?.compressedMinKbps === "number" && Number.isFinite(body.compressedMinKbps)) {
+      patch.upgradeCompressedMinKbps = clampUpgradeMinKbps(
+        body.compressedMinKbps,
+        DEFAULT_UPGRADE_COMPRESSED_MIN_KBPS,
+      );
+    }
+    if (typeof body?.uncompressedMinKbps === "number" && Number.isFinite(body.uncompressedMinKbps)) {
+      patch.upgradeUncompressedMinKbps = clampUpgradeMinKbps(
+        body.uncompressedMinKbps,
+        DEFAULT_UPGRADE_UNCOMPRESSED_MIN_KBPS,
+      );
     }
     if (typeof body?.losslessRoot === "string" && body.losslessRoot.trim()) {
       patch.losslessRoot = body.losslessRoot.trim();

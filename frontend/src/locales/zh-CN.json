@@ -1902,8 +1902,8 @@
         "losslessRootPlaceholder": "例:/MUSIC/LOSSLESS",
         "compressedMinKbps": "压缩无损门槛 (kbps)",
         "uncompressedMinKbps": "未压缩无损门槛 (kbps)",
-        "compressedMinKbpsHint": "洗版目标:压缩无损(flac/alac/ape)洗成后需达到的有效码率下限;低于它视为未达标。",
-        "uncompressedMinKbpsHint": "洗版目标:未压缩无损(wav/aiff)洗成后需达到的有效码率下限。",
+        "compressedMinKbpsHint": "洗版目标：压缩无损(flac/alac/ape)洗成后需达到的有效码率下限；低于它视为未达标。默认 700，范围 64–8192。",
+        "uncompressedMinKbpsHint": "洗版目标：未压缩无损(wav/aiff)洗成后需达到的有效码率下限。默认 1400，范围 64–8192。",
         "upgradeCooldownDays": "洗版冷却天数",
         "upgradeCooldownDaysHint": "同一首歌 N 天内尝试过洗版(无论成败)就自动跳过;1-365 天,默认 30",
         "upgradeAutoEnabled": "定时自动洗版",
@@ -1933,8 +1933,8 @@
         "startFailed": "创建洗版任务失败",
         "loadFailed": "加载洗版统计失败",
         "configLoadFailed": "加载洗版设置失败",
-        "thresholdTitle": "目标门槛（只读）",
-        "thresholdHint": "由后端定义，仅作展示，不在本页修改。"
+        "thresholdTitle": "目标门槛",
+        "thresholdHint": "洗版要达成的有效码率下限：压缩无损(flac/alac/ape)与未压缩无损(wav/aiff)分档设置，单位 kbps，取 64–8192 的整数。它决定洗版取链要求的音质，也用于下载时判断源是否达标无损(达标落无损目录)；保存后对之后的新任务生效。"
       },
       "library": {
         "title": "全库下载",

@@ -81,23 +81,33 @@
           </el-form-item>
         </div>
 
-        <!-- 目标门槛：后端固定由洗版档给出，前端只读展示，不参与保存 -->
+        <!-- 目标门槛：可编辑（压缩 / 未压缩无损有效码率下限，单位 kbps，64-8192 整数） -->
         <div class="threshold-block">
           <div class="threshold-head">
             <span class="threshold-title">{{ t("admin.fetch.upgrade.thresholdTitle") }}</span>
             <span class="hint">{{ t("admin.fetch.upgrade.thresholdHint") }}</span>
           </div>
-          <div class="threshold-grid">
-            <div class="threshold-item">
-              <span class="threshold-label">{{ t("admin.fetch.upgrade.compressedMinKbps") }}</span>
-              <strong class="threshold-value">{{ formatKbps(upgradeConfig.compressedMinKbps) }}</strong>
-              <span class="hint">{{ t("admin.fetch.upgrade.compressedMinKbpsHint") }}</span>
-            </div>
-            <div class="threshold-item">
-              <span class="threshold-label">{{ t("admin.fetch.upgrade.uncompressedMinKbps") }}</span>
-              <strong class="threshold-value">{{ formatKbps(upgradeConfig.uncompressedMinKbps) }}</strong>
-              <span class="hint">{{ t("admin.fetch.upgrade.uncompressedMinKbpsHint") }}</span>
-            </div>
+          <div class="config-grid threshold-grid">
+            <el-form-item :label="t('admin.fetch.upgrade.compressedMinKbps')">
+              <el-input-number
+                v-model="upgradeConfig.compressedMinKbps"
+                :min="64"
+                :max="8192"
+                :step="10"
+                controls-position="right"
+              />
+              <div class="hint">{{ t("admin.fetch.upgrade.compressedMinKbpsHint") }}</div>
+            </el-form-item>
+            <el-form-item :label="t('admin.fetch.upgrade.uncompressedMinKbps')">
+              <el-input-number
+                v-model="upgradeConfig.uncompressedMinKbps"
+                :min="64"
+                :max="8192"
+                :step="10"
+                controls-position="right"
+              />
+              <div class="hint">{{ t("admin.fetch.upgrade.uncompressedMinKbpsHint") }}</div>
+            </el-form-item>
           </div>
         </div>
 
@@ -194,6 +204,15 @@ async function loadUpgradeConfig(): Promise<void> {
       merged.upgradeAutoTimeOfDay = "03:00";
     }
     if (merged.upgradeAutoContinue == null) merged.upgradeAutoContinue = true;
+    // 目标门槛（kbps）：与后端同口径钳制 64-8192（整数）。
+    merged.compressedMinKbps = Math.min(
+      8192,
+      Math.max(64, Math.floor(Number(merged.compressedMinKbps) || 700)),
+    );
+    merged.uncompressedMinKbps = Math.min(
+      8192,
+      Math.max(64, Math.floor(Number(merged.uncompressedMinKbps) || 1400)),
+    );
     Object.assign(upgradeConfig, merged);
     upgradeConfigLoaded.value = true;
     upgradeConfigLoadFailed.value = false;
@@ -219,9 +238,8 @@ async function saveUpgradeConfig(): Promise<void> {
   upgradeConfig.upgradeAutoTimeOfDay = time;
   upgradeSaving.value = true;
   try {
-    // 目标门槛（compressedMinKbps / uncompressedMinKbps）由后端固定、仅展示，不随 PUT 提交。
-    const { compressedMinKbps: _c, uncompressedMinKbps: _u, ...payload } = upgradeConfig;
-    await updateUpgradeConfig(payload);
+    // 目标门槛（compressedMinKbps / uncompressedMinKbps）为可编辑配置项，随 PUT 一起提交。
+    await updateUpgradeConfig({ ...upgradeConfig });
     upgradeBaseline.value = serializeUpgradeConfig();
     ElMessage.success(t("admin.fetch.upgrade.saved"));
   } catch (e: any) {
@@ -236,10 +254,6 @@ const planLoading = ref(false);
 const upgradeStarting = ref(false);
 const upgradeAttemptsResetting = ref(false);
 const upgradePlan = ref<UpgradePlan | null>(null);
-
-function formatKbps(n?: number): string {
-  return n == null ? "-" : `${n} kbps`;
-}
 
 // silent=true 用于页签内的轮询：不闪「刷新统计」按钮的 loading，也不重复弹错误提示。
 async function loadUpgradeStats(opts?: { silent?: boolean }): Promise<void> {
@@ -407,21 +421,8 @@ defineExpose({ refresh });
 }
 .threshold-title { font-size: 13px; font-weight: 600; color: var(--fnos-text-secondary); }
 .threshold-grid {
-  display: grid;
   grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
-  gap: 12px;
 }
-.threshold-item {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  padding: 10px 12px;
-  border: 1px solid var(--mf-border-1);
-  border-radius: 8px;
-  background: var(--mf-fill-1);
-}
-.threshold-label { font-size: 12px; color: var(--fnos-text-secondary); }
-.threshold-value { font-size: 18px; font-weight: 600; color: var(--fnos-text-primary); }
 .dirty-chip {
   font-size: 12px;
   color: var(--el-color-warning);

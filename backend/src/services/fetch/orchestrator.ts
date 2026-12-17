@@ -66,6 +66,8 @@ import {
   migrateUpgradedSong,
   pruneEmptyDirs,
   recomputeUpgradeCounters,
+  upgradeThresholdsOf,
+  type UpgradeThresholds,
 } from "./upgrade.js";
 import { canWriteDir, ensureWritableDir } from "./writable.js";
 import { scanLocalFiles } from "../source/scanner.js";
@@ -579,21 +581,25 @@ function emitProgress(
  * 下载品质分流判据（产品定调 2026-10-11）：**源音频**是否已达洗版的无损门槛。
  *
  * 直接复用洗版同一套判据（`buildUpgradeQuality` + `isBelowUpgradeBar`）：
- *   - 压缩无损容器（flac / alac / ape）≥ 700kbps；
- *   - 未压缩无损容器（wav / aiff） ≥ 1400kbps；
+ *   - 压缩无损容器（flac / alac / ape）≥ 配置的压缩门槛（默认 700kbps）；
+ *   - 未压缩无损容器（wav / aiff） ≥ 配置的未压缩门槛（默认 1400kbps）；
  *   - 有损容器（mp3 / m4a / ogg…）一律不算。
  * 码率走 `upgradeBaselineKbps`：`size/duration` 现场换算优先，平台不声明码率也能算出来。
  *
  * 🔴 判据必须取**转码前**的源探针。因为 `transcodeEnabled` 时成品会被统一转成 flac，
  * 只看最终容器无法区分「真无损」与「有损转 flac」；源容器 + 源有效码率才是真信号。
  */
-function isLosslessGradeSource(q: CandidateQuality | undefined, quality: QualityConfig): boolean {
+function isLosslessGradeSource(
+  q: CandidateQuality | undefined,
+  quality: QualityConfig,
+  thresholds?: UpgradeThresholds,
+): boolean {
   if (!q) return false;
   const container = String(q.container ?? "").toLowerCase();
   if (!container) return false;
   return !isBelowUpgradeBar(
     { suffix: container, size: q.bytes, durationSec: q.durationSec, bitRate: q.bitrateKbps },
-    buildUpgradeQuality(quality),
+    buildUpgradeQuality(quality, thresholds),
   ).below;
 }
 
@@ -1569,7 +1575,7 @@ export async function runFetchPipeline(opts: RunFetchPipelineOptions): Promise<F
     // g.5) 下载品质分流（产品定调 2026-10-11）：用**转码前**的源探针判定 —— 源本身
     //      达标无损（复用洗版同一门槛）则成品直接落 losslessRoot，不再混进流媒体下载目录。
     //      原地替换（inPlace）语义更强，优先，不受本项影响。
-    const losslessGrade = losslessRoutable && isLosslessGradeSource(probed, cfg.quality);
+    const losslessGrade = losslessRoutable && isLosslessGradeSource(probed, cfg.quality, upgradeThresholdsOf(cfg));
 
     // h) 写标签（含增值项：风格 / 歌词 / 封面）。
     //    title/artist/album 用 let：下方中文字形转换会回写它们，保证**文件名与内嵌标签

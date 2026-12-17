@@ -111,6 +111,10 @@ export interface FetchConfig {
   libraryAutoTimeOfDay?: string;
   /** 标签缺失修复（歌词/封面/专辑）开关。默认 true */
   tagRepairEnabled?: boolean;
+  /** 洗版目标门槛：压缩无损（flac/alac/ape）有效码率下限（kbps，64-8192）。默认 700 */
+  upgradeCompressedMinKbps?: number;
+  /** 洗版目标门槛：未压缩无损（wav/aiff）有效码率下限（kbps，64-8192）。默认 1400 */
+  upgradeUncompressedMinKbps?: number;
   /** 标签常规修复扫描间隔（小时）。默认 168 */
   tagRepairIntervalHours?: number;
   /** 标签修复扫描目录范围：download=仅流媒体下载目录 / lossless=仅无损目录 / both=两者。默认 both */
@@ -238,9 +242,9 @@ export interface UpgradeConfig {
   sourceIds?: string[];
   batchLimit?: number;
   losslessRoot?: string;
-  /** 洗版**目标门槛**(只读,取自后端洗版档):压缩无损 ≥700 / 未压缩无损 ≥1400。 */
+  /** 洗版**目标门槛**（kbps，64-8192，可编辑）：压缩无损（flac/alac/ape）有效码率下限。默认 700。 */
   compressedMinKbps?: number;
-  /** 洗版**目标门槛**(只读,取自后端洗版档)。 */
+  /** 洗版**目标门槛**（kbps，64-8192，可编辑）：未压缩无损（wav/aiff）有效码率下限。默认 1400。 */
   uncompressedMinKbps?: number;
   /** 洗版冷却天数(1-365,默认 30):N 天内尝试过(无论成败)就跳过。 */
   upgradeCooldownDays?: number;

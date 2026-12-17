@@ -1902,8 +1902,8 @@
         "losslessRootPlaceholder": "e.g. /MUSIC/LOSSLESS",
         "compressedMinKbps": "Compressed-lossless floor (kbps)",
         "uncompressedMinKbps": "Uncompressed-lossless floor (kbps)",
-        "compressedMinKbpsHint": "Upgrade target: the effective bitrate a compressed-lossless (flac/alac/ape) result must reach; below it counts as not upgraded.",
-        "uncompressedMinKbpsHint": "Upgrade target: the effective bitrate an uncompressed-lossless (wav/aiff) result must reach.",
+        "compressedMinKbpsHint": "Upgrade target: the effective bitrate a compressed-lossless (flac/alac/ape) result must reach; below it counts as not upgraded. Default 700, range 64–8192.",
+        "uncompressedMinKbpsHint": "Upgrade target: the effective bitrate an uncompressed-lossless (wav/aiff) result must reach. Default 1400, range 64–8192.",
         "upgradeCooldownDays": "Upgrade cooldown (days)",
         "upgradeCooldownDaysHint": "Songs attempted within N days (success or failure) are skipped; 1-365, default 30",
         "upgradeAutoEnabled": "Scheduled auto upgrade",
@@ -1933,8 +1933,8 @@
         "startFailed": "Failed to create upgrade task",
         "loadFailed": "Failed to load upgrade stats",
         "configLoadFailed": "Failed to load upgrade settings",
-        "thresholdTitle": "Target thresholds (read-only)",
-        "thresholdHint": "Defined by the backend and shown for reference only; not editable on this page."
+        "thresholdTitle": "Target thresholds",
+        "thresholdHint": "Effective bitrate floors an upgrade must reach: configured separately for compressed lossless (flac/alac/ape) and uncompressed lossless (wav/aiff), in kbps (integer 64–8192). They decide what quality an upgrade candidate must reach and whether a download source already counts as lossless-grade (routed to the lossless folder); changes apply to new tasks."
       },
       "library": {
         "title": "Download whole library",

@@ -253,6 +253,23 @@ describe("buildUpgradeQuality — 洗版档派生", () => {
     const base = { ...DEFAULT_QUALITY_CONFIG, minDurationSec: 55 };
     expect(buildUpgradeQuality(base).minDurationSec).toBe(55);
   });
+
+  it("目标门槛可覆盖：自定义压缩/未压缩阈值生效，越界钳制 64-8192", () => {
+    const custom = buildUpgradeQuality(DEFAULT_QUALITY_CONFIG, {
+      compressedMinKbps: 900,
+      uncompressedMinKbps: 1800,
+    });
+    expect(custom.fakeLosslessMinEffBitrate).toBe(900);
+    expect(custom.minBitrateKbps).toBe(900);
+    expect(custom.uncompressedMinKbps).toBe(1800);
+
+    const clamped = buildUpgradeQuality(DEFAULT_QUALITY_CONFIG, {
+      compressedMinKbps: 10,
+      uncompressedMinKbps: 99999,
+    });
+    expect(clamped.fakeLosslessMinEffBitrate).toBe(64);
+    expect(clamped.uncompressedMinKbps).toBe(8192);
+  });
 });
 
 // ==================== 3) isFakeLossless 分档（洗版档集成） ====================
@@ -791,6 +808,51 @@ describe("fetch 路由：洗版端点", () => {
     expect(r.status).toBe(200);
     expect(r.body.success).toBe(true);
     expect(r.body.config.batchLimit).toBe(5);
+  });
+
+  it("PUT /v1/fetch/upgrade/config 可更新洗版目标门槛，且钳制 64-8192", async () => {
+    const r = await call("PUT", "/v1/fetch/upgrade/config", {
+      compressedMinKbps: 900,
+      uncompressedMinKbps: 1800,
+    });
+    expect(r.status).toBe(200);
+    expect(r.body.config.compressedMinKbps).toBe(900);
+    expect(r.body.config.uncompressedMinKbps).toBe(1800);
+    // 落库：GET 读回同一值
+    const g = await call("GET", "/v1/fetch/upgrade/config");
+    expect(g.body.config.compressedMinKbps).toBe(900);
+    expect(g.body.config.uncompressedMinKbps).toBe(1800);
+    // 越界钳制：下界 64 / 上界 8192
+    const low = await call("PUT", "/v1/fetch/upgrade/config", { compressedMinKbps: 1 });
+    expect(low.body.config.compressedMinKbps).toBe(64);
+    expect(low.body.config.uncompressedMinKbps).toBe(1800);
+    const high = await call("PUT", "/v1/fetch/upgrade/config", { uncompressedMinKbps: 99999 });
+    expect(high.body.config.uncompressedMinKbps).toBe(8192);
+    // 非数字忽略，不改旧值
+    const bad = await call("PUT", "/v1/fetch/upgrade/config", { compressedMinKbps: "abc" });
+    expect(bad.body.config.compressedMinKbps).toBe(64);
+  });
+
+  it("POST /v1/fetch/upgrade/tasks：job.config 的洗版档使用自定义目标门槛", async () => {
+    seedSong({ id: "s-lo2", path: "l:s-up:/dl/lo2.mp3", suffix: "mp3", bitRate: 320 });
+    await call("PUT", "/v1/fetch/upgrade/config", { compressedMinKbps: 950, uncompressedMinKbps: 1900 });
+    const r = await call("POST", "/v1/fetch/upgrade/tasks", { sourceId: "s-up" });
+    expect(r.status).toBe(200);
+    const job = getFetchJob(r.body.job.id)!;
+    const cfg = job.config as any;
+    expect(cfg.quality.fakeLosslessMinEffBitrate).toBe(950);
+    expect(cfg.quality.uncompressedMinKbps).toBe(1900);
+    await vi.waitFor(() => expect(runBatchJobMock).toHaveBeenCalled(), { timeout: 5000 });
+  });
+
+  it("PUT /v1/fetch/config 也钳制洗版目标门槛（64-8192）", async () => {
+    const r = await call("PUT", "/v1/fetch/config", {
+      upgradeCompressedMinKbps: 30,
+      upgradeUncompressedMinKbps: 20000,
+    });
+    expect(r.status).toBe(200);
+    expect(r.body.config.upgradeCompressedMinKbps).toBe(64);
+    expect(r.body.config.upgradeUncompressedMinKbps).toBe(8192);
   });
 });
 

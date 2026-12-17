@@ -24,6 +24,18 @@ export const DEFAULT_DOWNLOAD_ROOT = "/MUSIC/DOWNLOAD";
 export const DEFAULT_CACHE_ROOT = "/MUSIC/DOWNLOADCACHE";
 /** 洗版成品根目录（容器内英文目录；宿主机挂载自 …/无损音乐）。 */
 export const DEFAULT_LOSSLESS_ROOT = "/MUSIC/LOSSLESS";
+/** 洗版目标门槛默认值（kbps）：压缩无损（flac/alac/ape）≥700；未压缩无损（wav/aiff）≥1400。 */
+export const DEFAULT_UPGRADE_COMPRESSED_MIN_KBPS = 700;
+export const DEFAULT_UPGRADE_UNCOMPRESSED_MIN_KBPS = 1400;
+/** 洗版目标门槛允许范围（kbps）：配置解析与 PUT /upgrade/config 都会钳制到该闭区间。 */
+export const UPGRADE_MIN_KBPS_FLOOR = 64;
+export const UPGRADE_MAX_KBPS_CEIL = 8192;
+/** 把洗版目标门槛归一成范围内的整数；非有限数回落 fallback。 */
+export function clampUpgradeMinKbps(v: unknown, fallback: number): number {
+  return typeof v === "number" && Number.isFinite(v)
+    ? Math.min(UPGRADE_MAX_KBPS_CEIL, Math.max(UPGRADE_MIN_KBPS_FLOOR, Math.floor(v)))
+    : fallback;
+}
 
 /** 标签修复扫描范围(2026-10-16):download=仅流媒体下载目录 / lossless=仅无损目录 / both=两者。 */
 export type TagRepairScope = "download" | "lossless" | "both";
@@ -141,6 +153,10 @@ export interface FetchConfig {
   upgradeSourceIds: string[];
   /** 单次洗版最多处理多少首（手动触发的默认批量上限）。 */
   upgradeBatchLimit: number;
+  /** 洗版目标门槛：压缩无损（flac/alac/ape）有效码率下限（kbps，64-8192）。默认 700。 */
+  upgradeCompressedMinKbps: number;
+  /** 洗版目标门槛：未压缩无损（wav/aiff）有效码率下限（kbps，64-8192）。默认 1400。 */
+  upgradeUncompressedMinKbps: number;
   /** 「全库下载」单批上限（产品定 500/次，防止一次把平台接口打爆）。 */
   libraryBatchLimit: number;
   /** 洗版冷却期（天，1-365）：同一首歌 N 天内尝试过洗版（无论成败）就自动跳过。 */
@@ -225,6 +241,8 @@ export const DEFAULT_FETCH_CONFIG: FetchConfig = {
   losslessRoot: DEFAULT_LOSSLESS_ROOT,
   upgradeSourceIds: [],
   upgradeBatchLimit: 20,
+  upgradeCompressedMinKbps: DEFAULT_UPGRADE_COMPRESSED_MIN_KBPS,
+  upgradeUncompressedMinKbps: DEFAULT_UPGRADE_UNCOMPRESSED_MIN_KBPS,
   libraryBatchLimit: 500,
   upgradeCooldownDays: 30,
   upgradeAutoEnabled: false,
@@ -281,6 +299,15 @@ export function resolveFetchConfig(partial?: Partial<FetchConfig>): FetchConfig 
     syncToPlaylistIds: p.syncToPlaylistIds
       ? [...p.syncToPlaylistIds]
       : [...DEFAULT_FETCH_CONFIG.syncToPlaylistIds],
+    // 洗版目标门槛（kbps）：64-8192 钳制，非有限数回落默认 700 / 1400。
+    upgradeCompressedMinKbps: clampUpgradeMinKbps(
+      p.upgradeCompressedMinKbps,
+      DEFAULT_UPGRADE_COMPRESSED_MIN_KBPS,
+    ),
+    upgradeUncompressedMinKbps: clampUpgradeMinKbps(
+      p.upgradeUncompressedMinKbps,
+      DEFAULT_UPGRADE_UNCOMPRESSED_MIN_KBPS,
+    ),
     // 标签修复（2026-10-11）：兜底扫描间隔 1..8760 小时。
     tagRepairIntervalHours:
       typeof p.tagRepairIntervalHours === "number" && Number.isFinite(p.tagRepairIntervalHours)
