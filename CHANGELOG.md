@@ -2,6 +2,17 @@
 
 本文件记录各版本的主要变更。版本号遵循语义化版本，仅在打 `vX.Y.Z` tag 时由 CI 构建并发布（产物：Docker 镜像）。
 
+## [5.2.0] - 2026-12-17
+
+### Feat/Fix 音乐下载页组件化与洗版门槛可配 / 歌曲信息补全 / 插件清单白名单修复
+
+- **音乐下载页组件化**：`frontend/src/views/admin/Fetch/index.vue` 由 1589 行拆分为页签容器 + `CreateTab.vue` / `UpgradeTab.vue` / `TagRepairTab.vue` / 复用 `JobListPanel.vue`，新增 `types.ts`；除默认「配置」外 6 个页签均懒加载，`?tab=` 与浏览器前进/后退同步，创建下载或洗版任务后自动跳到对应任务列表。
+- **配置与显示逻辑规范**：配置页改为卡片分组与吸底保存栏，新增「有未保存的修改」标记、加载失败提示条、刷新前丢弃确认与 `HH:mm` 时刻校验；SSRF 主机输入保留原文、提交时再解析去重，来源优先级支持上下移/删除/点击可用源标签追加；首屏只请求 `/fetch/config` 与 `/fetch/sources`，配置分组分 3 段渐进渲染；任务列表新增 `kind` 列，洗版任务列表使用独立空态文案；`JobListPanel` 非激活页签停止轮询、浏览器隐藏时跳过轮询；标签修复设置保存提交完整 payload（含 `chineseVariant`、`tagRepair*`、`ssrfTrustedHosts`），避免整体替换语义清空其它覆盖项；中英文各新增 16 个文案键。
+- **洗版目标门槛可编辑（前后端）**：`FetchConfig` 新增 `upgradeCompressedMinKbps`（默认 700）/ `upgradeUncompressedMinKbps`（默认 1400），`PUT /v1/fetch/upgrade/config` 与 `PUT /v1/fetch/config` 均按 64–8192 钳制落库；`buildUpgradeQuality(base, thresholds)` 支持自定义门槛并新增 `upgradeThresholdsOf(cfg)`，洗版计划、洗版任务配置与 `orchestrator` 无损分流判据统一使用配置门槛；洗版页签改为两个 `el-input-number`（64–8192，步进 10），参与未保存检测与保存提交；新增 4 个后端用例。
+- **歌曲信息补全（Web）**：`GlobalItemUI` 识别未入库远程行，显示「来源」（平台中文名 + 插件名）与「歌词 —（未入库，暂无歌词信息）」，不再请求不存在的 `/v1/songs/:id`；补全码率/格式（`bit_rate` 为 0 时仍显示后缀）、碟号、文件大小；`remoteItemToSong` 补充 `isRemote`/`sourcePlatform`/`sourcePluginId`，`player.ts` 类型同步；中英文各新增 4 个文案键。
+- **插件清单白名单**：`CONFIG_FIELD_TYPES`/`ConfigField` 补齐 `password`/`multi-select`（共 13 种），恢复官方外置插件（go-music-dl / lastfm / listenbrainz 等）加载；前端 `multi-select` 默认数组初值，新增官方插件清单回归用例。
+- **测试/验证**：后端 `tsc --noEmit`、`tests/fetch` 53 文件 1024 项与 `tests/plugins` 63 文件 792 项通过；后端构建、34 项守卫、`check-i18n`（共享键 1952）、前端 `vue-tsc --noEmit` 与 `vite build` 通过；Playwright `first-paint-requests.spec.ts` T20 与 6 页签切换冒烟通过。
+
 ## [5.1.27] - 2026-12-16
 
 ### Perf/Fix 插件系统加固与性能改造（安全加固 / 目录缓存版本化 / 资源治理 / 热重载增量）
