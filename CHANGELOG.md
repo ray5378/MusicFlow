@@ -2,6 +2,14 @@
 
 本文件记录各版本的主要变更。版本号遵循语义化版本，仅在打 `vX.Y.Z` tag 时由 CI 构建并发布（产物：Docker 镜像）。
 
+## [5.2.1] - 2026-12-17
+
+### Fix CI：vite 升级 7.3.8（修复 GHSA-p4f5-76q4-ffq7）与清理未命中的 OSV 忽略项
+
+- **依赖安全（security 工作流）**：`frontend/package.json`、`backend/package.json` 及其 `package-lock.json` 中构建期 devDependency `vite` 由 `7.3.7` 升级到 `7.3.8`（修复 GHSA-p4f5-76q4-ffq7；lockfile 的 version/resolved/integrity 同步更新，已校验 tarball sha512 一致，无新增直接依赖）。
+- **OSV 配置**：移除 `osv-scanner.toml` 中两条已不再命中的 `[[IgnoredVulns]]`（GHSA-c6wh-w8c3-cv3g、GHSA-mp7h-j8pr-w35w），消除 OSV-Scanner「unused ignores」判失败；当前无忽略项。
+- **验证**：230 实测 vite 7.3.8 下前端 `vue-tsc + vite build + precompress` 通过、前端 vitest 17 项通过；后端 `tsc --noEmit`、34 项守卫、`check-core`（251 文件）、`check-builtins`（19/19）与全量 vitest 通过；发版 CI security 全绿。
+
 ## [5.2.0] - 2026-12-17
 
 ### Feat/Fix 音乐下载页组件化与洗版门槛可配 / 歌曲信息补全 / 插件清单白名单修复
