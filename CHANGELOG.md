@@ -2,6 +2,17 @@
 
 本文件记录各版本的主要变更。版本号遵循语义化版本，仅在打 `vX.Y.Z` tag 时由 CI 构建并发布（产物：Docker 镜像）。
 
+## [5.2.2] - 2026-12-17
+
+### Fix/Feat 榜单插件 gmdl 单源化 / 首页推荐分区收敛 / Web 播放停住与换源预算统一 15s
+
+- **榜单插件单源路由（后端）**：`discovery.ts` 的 `completeFromSources` 支持 `sourceId` 只走指定 source 插件、`upsertPluginPlaylist` 把 `matchProvider` 透传给 `matchPlaylistInBackground`；`shared.ts` 的 `matchPlaylistInBackground(playlistId, onFinished, providerId)` 指定 providerId 时固定单源且候选链只含该源（不再扇出到全部 search 插件）；`sandbox.ts` 的 `host.sources.complete` 契约补 `album/duration/sourceId`。配合 qq-chart / netease-chart / kugou-chart / apple-music / huawei-chart 插件升级到 go-music-dl 数据源。
+- **未命中占位来源标签（Web）**：`SongTable.vue` 的 `sourceLabelFor` / `sourceShortLabel` 优先识别 `isMatched === false` 并显示「未命中」（#e6a23c），`sourceTooltip` 展示 `unavailableReason`；中英文新增 `songTable.unmatchedTag`。
+- **Web 播放停住修复**：`player.ts` 进度轮询的看门狗移出 `if (playing)`（Howler html5 在 canplaythrough 前 `howl.playing()` 恒 false，加载期看门狗永不 tick），加载期（`_state==='loading' || _playLock`）不再误翻 `localIsPlaying`，暂停/恢复主动停表与复位 `webStall`；`probeUpcoming` 的 `/rest/api/v1/stream/probe` 请求超时放宽到 30s。
+- **换源预算统一 15s + 看门狗对齐**：去掉同步首字节路径的 8s 覆写，`/rest/stream`、`/rest/stream-remote`、`/rest/dlna/stream` 与投屏预检 `/v1/dlna/stream-url` 和后台共用 `FALLBACK_TOTAL_BUDGET_DEFAULT_MS = 15s`（最坏首字节链 = 15s 换源 + 8s 整曲缓冲等待 + 15s ffmpeg 首字节 = 38s）；`WEB_STALL_IDLE_CEILING_MS` 25s→45s（38s + 7s 余量），loading 档 30s 不变。
+- **首页推荐分区收敛（Web）**：`Home/index.vue` 移除「平台精选」推荐分区与加载失败/冷启动占位，只保留本地随机分区；`check-home-perf.mjs` 封面计数断言随分区收敛由 2 处改为 1 处。
+- **测试/验证**：后端 `tsc --noEmit`、`npm run build`、34 项静态守卫、`tests/source` 相关 50/50 与 `tests/source/online` 192/192 通过；前端 `vitest` 7/7 与 `npm run build`（vue-tsc + vite）通过。
+
 ## [5.2.1] - 2026-12-17
 
 ### Fix CI：vite 升级 7.3.8（修复 GHSA-p4f5-76q4-ffq7）与清理未命中的 OSV 忽略项
