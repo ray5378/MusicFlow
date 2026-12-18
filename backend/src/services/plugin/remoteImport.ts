@@ -11,7 +11,7 @@ import { db } from "../../db/index.js";
 import { playlists } from "../../db/schema.js";
 import { eq, and } from "drizzle-orm";
 import { importOnlineSongs } from "../source/online/service.js";
-import { crossVerifySongs } from "../source/online/match.js";
+import { crossVerifySongs, type CrossVerifyResult } from "../source/online/match.js";
 import { replacePlaylistSongs } from "../source/online/recommendImport.js";
 import { refreshPlaylistCounts } from "./shared.js";
 import { cacheRemoteCover } from "../playlistCover.js";
@@ -19,6 +19,7 @@ import { clearLibraryIndex } from "./libraryIndex.js";
 import { matchSongsToLibrary } from "./libraryMatch.js";
 import { markInteractiveStart, markInteractiveEnd } from "./batchPacer.js";
 import { touch } from "../memory/reclaim.js";
+import type { OnlineSongResult } from "../source/online/types.js";
 
 export interface RemotePlaylistImportInput {
   providerId: string;
@@ -44,38 +45,75 @@ export async function importRemotePlaylistLike(input: RemotePlaylistImportInput)
     if (!Array.isArray(list) || list.length === 0) {
       throw new Error("该歌单没有可导入的歌曲");
     }
-    // 导入命中门禁:上游歌单自带 id/元数据不可信,逐首搜索交叉比对
-    // (标题+歌手+专辑+时长全命中才导),拒导的不进歌单。
-    const { verified, rejected } = await crossVerifySongs(providerId, config, plugin, list, { interactive: true });
+    // 导入命中门禁 + 库内优先:crossVerifySongs 先批量匹配曲库,已入库的直接短路
+    // (不在线搜索、不重复入库);未命中的才逐首在线交叉比对(标题+歌手+专辑+时长全命中才导)。
+    const cv = await crossVerifySongs(providerId, config, plugin, list, { interactive: true });
+    const verified = cv.verified;
+    const rejected = cv.rejected;
 
-    // 先匹配曲库已有行(方案A,与榜单同步 matchLocal 行为对齐):命中的歌直接
-    // 绑旧行、不再插新行——否则已在曲库的歌(指纹含平台外部 id,榜单/歌单两个
-    // 接口的 id 不同)会重复入库一行 source=本平台 的 web 行。未命中的才走入库。
-    const libHits = matchSongsToLibrary(verified);
-    const matchedIds = new Map<number, string>(); // verified 下标 → 已有 songId
-    const toImport: typeof verified = [];
-    verified.forEach((s, i) => {
-      const hit = libHits[i];
-      if (hit) matchedIds.set(i, hit);
-      else toImport.push(s);
-    });
-
-    // 歌曲入库为在线歌曲(可播),返回 { songs, added, deduped, failed }
-    const imp = await importOnlineSongs(providerId, toImport, { userId, interactive: true, gate: "verified" });
-
-    // 合成歌单条目(保持原歌单顺序):命中的绑已有行;入库的按 imp.songs 顺序
-    // 回填(importOnlineSongs 保序输出成功项,失败项自然跳过)。
     const entries: { id: string; title: string }[] = [];
-    let impCursor = 0;
-    verified.forEach((s, i) => {
-      const hit = matchedIds.get(i);
-      if (hit) {
-        entries.push({ id: hit, title: s.name });
-        return;
+    let libraryMatched = 0;
+    let imp: { added: number; deduped: number; failed: number; songs: { id: string; title: string; fingerprint?: string }[] };
+
+    if (Array.isArray(cv.libraryHits) && Array.isArray(cv.verifiedAt)) {
+      // 新版跨核实结果:libraryHits 与入参等长;verifiedAt 让 verified 能还原到原顺序
+      const matchedByIdx = new Map<number, string>();
+      cv.libraryHits.forEach((sid, i) => { if (sid) matchedByIdx.set(i, sid); });
+      // 在线核实通过的候选再匹配一次库内(其元数据可能更准确) — 命中的同样直接绑旧行
+      const verifiedLibHits = matchSongsToLibrary(verified);
+      const toImport: OnlineSongResult[] = [];
+      verified.forEach((s, j) => {
+        const idx = cv.verifiedAt![j];
+        if (idx == null) return;
+        const hit = verifiedLibHits[j];
+        if (hit) matchedByIdx.set(idx, hit);
+        else toImport.push(s);
+      });
+      imp = await importOnlineSongs(providerId, toImport, { userId, interactive: true, gate: "verified" });
+      // importOnlineSongs 按入参顺序返回成功项;用指纹映射还原到原歌单顺序
+      const impByFp = new Map<string, { id: string; title: string }>();
+      for (const r of imp.songs || []) {
+        if (r.fingerprint) impByFp.set(r.fingerprint, r);
       }
-      const imported = imp.songs[impCursor++];
-      if (imported) entries.push({ id: imported.id, title: imported.title });
-    });
+      const verifiedAt = cv.verifiedAt;
+      for (let i = 0; i < list.length; i++) {
+        const srcSong: any = list[i];
+        const hit = matchedByIdx.get(i);
+        if (hit) {
+          entries.push({ id: hit, title: String(srcSong?.name || srcSong?.title || "") });
+          continue;
+        }
+        const j = verifiedAt.indexOf(i);
+        if (j < 0) continue; // 在线门禁拒导
+        const cand = verified[j]!;
+        const r = impByFp.get(`${providerId}:${cand.source}:${cand.id}`);
+        if (r) entries.push({ id: r.id, title: r.title || cand.name || String(srcSong?.name || "") });
+      }
+      libraryMatched = matchedByIdx.size;
+    } else {
+      // 兼容旧 crossVerifySongs 桩/实现(未返回 libraryHits/verifiedAt):保持原行为
+      const libHits = matchSongsToLibrary(verified);
+      const matchedIds = new Map<number, string>(); // verified 下标 → 已有 songId
+      const toImport: typeof verified = [];
+      verified.forEach((s, i) => {
+        const hit = libHits[i];
+        if (hit) matchedIds.set(i, hit);
+        else toImport.push(s);
+      });
+      imp = await importOnlineSongs(providerId, toImport, { userId, interactive: true, gate: "verified" });
+      let impCursor = 0;
+      verified.forEach((s, i) => {
+        const hit = matchedIds.get(i);
+        if (hit) {
+          entries.push({ id: hit, title: s.name });
+          return;
+        }
+        const imported = imp.songs[impCursor++];
+        if (imported) entries.push({ id: imported.id, title: imported.title });
+      });
+      libraryMatched = matchedIds.size;
+    }
+
     if (!entries.length) {
       throw new Error(
         rejected > 0
@@ -131,7 +169,7 @@ export async function importRemotePlaylistLike(input: RemotePlaylistImportInput)
       trackCount: entries.length,
       added: imp.added,
       deduped: imp.deduped,
-      libraryMatched: matchedIds.size,
+      libraryMatched,
       failed: imp.failed,
       rejected,
       created: !existing,

@@ -112,6 +112,10 @@ describe("外置插件 host.playlists / host.sources 宿主实现(真实 DB)", (
     expect(loaded).toBeGreaterThanOrEqual(1);
     const reg = getPlugin("lb-test");
     expect(reg).toBeTruthy();
+    // 隔离:其它用例(shuffle 顺序不定)可能已把 pl-test 的 e1 后台匹配成可播;
+    // 本用例验证「首次 upsert 的混合条目」落库状态,先清掉旧歌单行。
+    sqlite.prepare("DELETE FROM playlist_songs WHERE playlist_id IN ('pl-test','pl-test2','pl-test3')").run();
+    sqlite.prepare("DELETE FROM playlists WHERE id IN ('pl-test','pl-test2','pl-test3')").run();
 
     const res = await reg.impl.runDailyJob({ force: true });
     expect(String(res)).toContain("ok:");

@@ -307,7 +307,7 @@ async function gateVerify(
   provider: any,
   list: OnlineSongResult[],
   opts?: { interactive?: boolean },
-): Promise<{ verified: OnlineSongResult[]; rejected: number }> {
+): Promise<{ verified: OnlineSongResult[]; rejected: number; libraryHits?: (string | null)[]; verifiedAt?: number[] }> {
   if (!provider || typeof provider.search !== "function" || !configured) {
     log.warn("provider 无 search 能力,门禁 verify 降级为直接入库(无比对对象)", { providerId, count: list.length });
     return { verified: list, rejected: 0 };
@@ -342,6 +342,11 @@ export async function importOnlineSong(
 
   if ((opts?.gate ?? "verify") === "verify") {
     const g = await gateVerify(providerId, configured, provider, [song], { interactive: true });
+    // 库内已有 → 直接复用旧行,不导入重复 web 行
+    const localHit = g.libraryHits?.[0];
+    if (localHit) {
+      return { success: true, songId: localHit, deduped: true };
+    }
     if (!g.verified.length) {
       return { success: false, error: `未通过导入门禁(标题/歌手/专辑/时长校验),拒导 ${g.rejected} 首` };
     }
@@ -380,7 +385,19 @@ export async function importOnlineSongs(
   const provider = getOnlineProvider(providerId);
   if ((opts?.gate ?? "verify") === "verify") {
     const g = await gateVerify(providerId, configured, provider, songList, opts);
+    const localHits = g.libraryHits;
+    const localHitCount = localHits ? localHits.filter(Boolean).length : 0;
     if (!g.verified.length) {
+      if (localHitCount > 0 && localHits) {
+        // 全部库内命中 → 直接复用旧行,不发起在线搜索/不重复入库
+        const songs = songList
+          .map((s, i) => {
+            const sid = localHits[i];
+            return sid ? { id: sid, title: s.name || "", fingerprint: `${providerId}:${s.source}:${s.id}` } : null;
+          })
+          .filter((x): x is { id: string; title: string; fingerprint: string } => !!x);
+        return { added: 0, deduped: songs.length, failed: 0, songs };
+      }
       log.warn("整批未通过导入门禁,拒导", { providerId, total: songList.length, rejected: g.rejected });
       return { added: 0, deduped: 0, failed: 0, rejected: g.rejected, songs: [] };
     }

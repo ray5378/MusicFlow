@@ -17,7 +17,9 @@ import { eq, inArray } from "drizzle-orm";
 import { getConfiguredProvider } from "./index.js";
 import { importOnlineSongs } from "./service.js";
 import { crossVerifySongs } from "./match.js";
+import { matchSongsToLibrary } from "../../plugin/libraryMatch.js";
 import { OnlinePlaylistInfo } from "./types.js";
+import type { OnlineSongResult } from "./types.js";
 import { cacheRemoteCover, clearPlaylistCoverCache } from "../../playlistCover.js";
 import { invalidatePlatformPool } from "../../plugin/localPlatformRecommend.js";
 import { refreshPlaylistCounts } from "../../plugin/shared.js";
@@ -202,16 +204,58 @@ export async function importRecommendPlaylist(
   }
 
   const { songs: list } = await configured.provider.playlistSongs(configured.config, info.source, info.id);
-  // 导入命中门禁:上游歌单自带 id/元数据不可信,逐首搜索交叉比对
-  // (标题+歌手+专辑+时长全命中才导),拒导的计入 rejected,绝不落库。
-  const { verified, rejected } = await crossVerifySongs(providerId, configured.config, configured.provider, list);
-  const imp = await importOnlineSongs(providerId, verified, { userId: opts?.userId, gate: "verified" });
+  // 导入命中门禁 + 库内优先:crossVerifySongs 先批量匹配曲库(已入库直接短路,不搜索);
+  // 未命中的才逐首搜索交叉比对(标题+歌手+专辑+时长全命中才导),拒导计入 rejected,绝不落库。
+  const cv = await crossVerifySongs(providerId, configured.config, configured.provider, list);
+  const verified = cv.verified;
+  const rejected = cv.rejected;
+  let entries: { id: string; title: string }[] = [];
+  let localBound = 0;
+  let imp: { added: number; deduped: number; failed: number; songs: { id: string; title: string; fingerprint?: string }[] };
+  if (Array.isArray(cv.libraryHits) && Array.isArray(cv.verifiedAt)) {
+    const matchedByIdx = new Map<number, string>();
+    cv.libraryHits.forEach((sid, i) => { if (sid) matchedByIdx.set(i, sid); });
+    const verifiedLibHits = matchSongsToLibrary(verified);
+    const toImport: OnlineSongResult[] = [];
+    verified.forEach((s, j) => {
+      const idx = cv.verifiedAt![j];
+      if (idx == null) return;
+      const hit = verifiedLibHits[j];
+      if (hit) matchedByIdx.set(idx, hit);
+      else toImport.push(s);
+    });
+    const rawImp = await importOnlineSongs(providerId, toImport, { userId: opts?.userId, gate: "verified" });
+    imp = rawImp;
+    const impByFp = new Map<string, { id: string; title: string }>();
+    for (const r of imp.songs || []) {
+      if (r.fingerprint) impByFp.set(r.fingerprint, r);
+    }
+    for (let i = 0; i < list.length; i++) {
+      const srcSong: any = list[i];
+      const hit = matchedByIdx.get(i);
+      if (hit) {
+        entries.push({ id: hit, title: String(srcSong?.name || srcSong?.title || "") });
+        continue;
+      }
+      const j = cv.verifiedAt.indexOf(i);
+      if (j < 0) continue;
+      const cand = verified[j]!;
+      const r = impByFp.get(`${providerId}:${cand.source}:${cand.id}`);
+      if (r) entries.push({ id: r.id, title: r.title || cand.name || "" });
+    }
+    localBound = matchedByIdx.size;
+  } else {
+    // 兼容旧 crossVerifySongs 桩/实现(未返回 libraryHits/verifiedAt):保持原行为
+    imp = await importOnlineSongs(providerId, verified, { userId: opts?.userId, gate: "verified" });
+    entries = (imp.songs || []).map((r) => ({ id: r.id, title: r.title }));
+  }
+  const dedupedTotal = (imp.deduped || 0) + localBound;
   // D28 修复:落库与返回值统一用兜底名「每日推荐」,避免「库里叫每日推荐、返回空串」不一致。
   const displayName = truncateName(info.name);
   const finalName = displayName || "每日推荐";
 
   // 平台歌单音乐为 0(空歌单)→ 自动删除本地对应歌单,不保留空占位。
-  if (imp.songs.length === 0) {
+  if (entries.length === 0) {
     const existing = findRecommendPlaylist(info.id, providerId);
     if (existing) {
       removePlaylistRows(existing.id);
@@ -222,7 +266,7 @@ export async function importRecommendPlaylist(
 
   const existing = findRecommendPlaylist(info.id, providerId);
   if (existing) {
-    await replacePlaylistSongs(existing.id, imp.songs);
+    await replacePlaylistSongs(existing.id, entries);
     db.update(playlists).set({
       name: finalName,
       comment: COMMENT_PREFIX + info.source,
@@ -235,7 +279,7 @@ export async function importRecommendPlaylist(
     if (playlistCover) db.update(playlists).set({ coverArt: playlistCover, updatedAt: new Date().toISOString() }).where(eq(playlists.id, existing.id)).run();
     return {
       success: true, playlistId: existing.id, created: false, name: finalName,
-      platform: info.source, trackCount: imp.songs.length, added: imp.added, deduped: imp.deduped, failed: imp.failed,
+      platform: info.source, trackCount: entries.length, added: imp.added, deduped: dedupedTotal, failed: imp.failed,
     };
   }
 
@@ -264,10 +308,10 @@ export async function importRecommendPlaylist(
     if (cached) db.update(playlists).set({ coverArt: cached }).where(eq(playlists.id, id)).run();
   }
 
-  await replacePlaylistSongs(id, imp.songs);
+  await replacePlaylistSongs(id, entries);
   return {
     success: true, playlistId: id, created: true, name: finalName,
-    platform: info.source, trackCount: imp.songs.length, added: imp.added, deduped: imp.deduped, failed: imp.failed,
+    platform: info.source, trackCount: entries.length, added: imp.added, deduped: dedupedTotal, failed: imp.failed,
   };
 }
 

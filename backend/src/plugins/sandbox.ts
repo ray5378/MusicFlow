@@ -401,7 +401,7 @@ export interface SandboxHostEnv {
    *  来源标记,写入 playlists.source_platform / source_url——前端据此显示平台徽标。
    *  opts.externalId:远端平台歌单 ID,配合 findBySource 用于去重判断。 */
   playlists: {
-    upsert(playlistId: string, opts: { name?: string; description?: string; entries?: any[]; coverSongId?: string; coverUrl?: string; sourcePlatform?: string; sourceUrl?: string; externalId?: string }): Promise<any>;
+    upsert(playlistId: string, opts: { name?: string; description?: string; entries?: any[]; coverSongId?: string; coverUrl?: string; sourcePlatform?: string; sourceUrl?: string; externalId?: string; matchProvider?: string; skipAutoMatch?: boolean }): Promise<any>;
     get(playlistId: string): Promise<any | null>;
     /** 轻量只读:只回 playlists 行,不查 playlist_songs(榜单类插件只读标量字段)。 */
     getMeta(playlistId: string): Promise<any | null>;
@@ -417,7 +417,7 @@ export interface SandboxHostEnv {
   /** host.sources:在线源补全(需 songs:write 权限)。把匹配不到本地的曲目交给
    *  已启用的 source 插件搜索并导入为可播本地 song,返回 songId。 */
   sources: {
-    complete(opts: { artist?: string; title?: string; album?: string; duration?: number; sourceId?: string }): Promise<{ songId: string | null }>;
+    complete(opts: { artist?: string; title?: string; album?: string; duration?: number; sourceId?: string; source?: string; remoteId?: string; force?: boolean }): Promise<{ songId: string | null }>;
   };
 }
 

@@ -329,19 +329,34 @@ onlineRoutes.post("/v1/online/:providerId/import", permMiddleware(PERM.PLAYLIST_
   try {
     let toImport = songList;
     let rejected = 0;
+    // 库内已有的条目经 crossVerifySongs 短路(不搜索/不重导),直接复用旧行并回报。
+    const localSongs: { id: string; title: string; fingerprint: string }[] = [];
     if (body.verified !== true) {
       const configured = getConfiguredProvider(providerId);
       if (!configured) return c.json({ ...apiError(BusinessErrorCode.CONFLICT, "errors.online.notConfigured") }, apiErrorStatus(BusinessErrorCode.CONFLICT));
       const r = await crossVerifySongs(providerId, configured.config, configured.provider, songList);
       toImport = r.verified;
       rejected = r.rejected;
-      if (!toImport.length) {
+      if (Array.isArray(r.libraryHits)) {
+        r.libraryHits.forEach((sid, i) => {
+          if (!sid) return;
+          const s: any = songList[i];
+          localSongs.push({ id: sid, title: String(s?.name || s?.title || ""), fingerprint: `${providerId}:${s?.source}:${s?.id}` });
+        });
+      }
+      if (!toImport.length && !localSongs.length) {
         return c.json({ ...apiError(BusinessErrorCode.INVALID_PARAM, "errors.import.allRejected", { count: rejected }), rejected }, apiErrorStatus(BusinessErrorCode.INVALID_PARAM));
       }
     }
     // verified=true 是用户亲选的搜索结果(SPEC 明文契约豁免)→ 显式 skip;
     // 否则上方已跑 crossVerifySongs → verified,避免入库时二次网络核实。
-    const result = await importOnlineSongs(providerId, toImport, { playlistId, userId: user?.id, gate: body.verified === true ? "skip" : "verified" });
+    const result = toImport.length
+      ? await importOnlineSongs(providerId, toImport, { playlistId, userId: user?.id, gate: body.verified === true ? "skip" : "verified" })
+      : { added: 0, deduped: 0, failed: 0, songs: [] as { id: string; title: string; fingerprint: string }[] };
+    if (localSongs.length) {
+      result.songs = [...result.songs, ...localSongs];
+      result.deduped = (result.deduped || 0) + localSongs.length;
+    }
     return c.json({ success: true, rejected, ...result });
   } catch (e: any) {
     log.error(`[ONLINE] import 失败: ${e?.message || e}`);

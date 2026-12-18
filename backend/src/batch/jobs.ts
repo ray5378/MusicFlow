@@ -375,10 +375,20 @@ async function songSearchImportHandler(args: Record<string, any>, _ctx: BatchJob
       if (configured) {
         const r = await crossVerifySongs(providerId, configured.config, configured.provider, list, { interactive: true });
         const verifiedIds = new Set(r.verified.map((s: any) => `${s.source}:${s.id}`));
+        // 库内已有条目 crossVerifySongs 直接短路(不出现在 verified),同样视为通过。
+        let localHits = 0;
+        if (Array.isArray(r.libraryHits)) {
+          r.libraryHits.forEach((sid, i) => {
+            if (!sid) return;
+            localHits++;
+            const s: any = list[i];
+            if (s) verifiedIds.add(`${s.source}:${s.id}`);
+          });
+        }
         const rejectedSongs = list.filter((s: any) => !verifiedIds.has(`${s.source}:${s.id}`));
         reverify = {
           enabled: true,
-          passed: r.verified.length,
+          passed: r.verified.length + localHits,
           rejected: r.rejected,
           rejectedTitles: rejectedSongs.slice(0, 50).map((s: any) => [s.name, s.artist].filter(Boolean).join(" - ")),
         };

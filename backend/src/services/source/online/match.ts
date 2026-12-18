@@ -16,6 +16,7 @@ import { OnlineSongResult } from "./types.js";
 import { importOnlineSong, importOnlineSongs } from "./service.js";
 import { passesImportGate } from "./importGate.js";
 import { getSearchFallbackConfig, type SearchFallbackConfig } from "./searchFallback.js";
+import { isSearchNegativeCached, markSearchNegative, clearSearchNegativeCache } from "./searchNegativeCache.js";
 
 export interface MatchTarget {
   entryId: number;
@@ -378,6 +379,7 @@ export async function matchUnmatchedPlaylistEntries(
   playlistId: string,
   onProgress?: (done: number, total: number, outcome: MatchOutcome) => void,
   candidates?: MatchProviderCandidate[],
+  opts?: { bypassNegativeCache?: boolean },
 ): Promise<{ total: number; matched: number; noMatch: number; error: number; results: MatchOutcome[] }> {
   const entries = db.select().from(playlistSongs)
     .where(eq(playlistSongs.playlistId, playlistId))
@@ -453,11 +455,29 @@ export async function matchUnmatchedPlaylistEntries(
         continue;
       }
 
+      // 负缓存:带 externalSongId 的占位条目近期在线搜索已失败 → 直接跳过搜索(阶段0 库内匹配仍优先)。
+      const cands = candidates ?? [{ providerId, config, provider }];
+      const ncScope = cands.map((c) => c.providerId).join(",");
+      const ncBase = e.externalSongId ? `auto:${ncScope}:${String(e.externalSongId)}` : "";
+      const ncKey = ncBase && !opts?.bypassNegativeCache ? ncBase : "";
+      if (ncKey && isSearchNegativeCached(ncKey)) {
+        results[i] = { entryId: target.entryId, title: target.title, status: "no-match", message: "负缓存命中(近期搜索无结果),跳过在线搜索" };
+        noMatch++;
+        done++;
+        onProgress?.(done, entries.length, results[i]);
+        continue;
+      }
+
       const m = await searchBestMatchWithFallback(
-        candidates ?? [{ providerId, config, provider }],
+        cands,
         target,
         searchCache,
       );
+      if (m.status === "matched" && m.best) {
+        if (ncBase) clearSearchNegativeCache(ncBase);
+      } else if (m.status === "no-match" && ncBase) {
+        markSearchNegative(ncBase);
+      }
       // 节流:每 10 首主动睡眠(batchPacer:档位 + ELD 自适应),让 CPU 真正空闲,
       // 前台轮询/stream 有喘息;全速档 sleepMs=0 即退回旧行为。
       searchedSinceSleep++;
@@ -564,9 +584,23 @@ export async function matchUnmatchedPlaylistEntries(
  * 每首先按「标题+歌手」在线搜索,候选须通过导入命中门禁(passesImportGate),
  * 命中的以【搜索验证过的候选】导入(替换原上游对象),搜不到全命中候选则拒导。
  *
+ * 2026-12 批量优化:搜索前先批量 matchSongsToLibrary——曲库已有同名同歌手行
+ * 直接短路(不消耗在线搜索),通过可选返回 `libraryHits`(与入参等长,index→songId)
+ * 与 `verifiedAt`(verified 对应入参下标)告知调用方绑定旧行;rejected 只统计
+ * 在线核实被拒的曲目(库内命中不计 rejected)。
+ *
  * 性能:批内 (title,artist) 结果缓存(重复标题只搜一次)+ batchConcurrency 并发
  * + sleepBetweenBatch 节流,与 matchUnmatchedPlaylistEntries 同节奏。
  */
+export interface CrossVerifyResult {
+  verified: OnlineSongResult[];
+  rejected: number;
+  /** 与入参等长的库内命中映射:index → 已有 songId;无命中为 null。空入参时不返回该字段(保持旧形状)。 */
+  libraryHits?: (string | null)[];
+  /** 与 verified 等长:verified[j] 来自入参 songs[verifiedAt[j]](供调用方恢复原顺序/合并)。 */
+  verifiedAt?: number[];
+}
+
 export async function crossVerifySongs(
   providerId: string,
   config: any,
@@ -574,16 +608,38 @@ export async function crossVerifySongs(
   songs: OnlineSongResult[],
   opts?: { interactive?: boolean },
   candidates?: MatchProviderCandidate[],
-): Promise<{ verified: OnlineSongResult[]; rejected: number }> {
+): Promise<CrossVerifyResult> {
   const verified: OnlineSongResult[] = [];
   let rejected = 0;
   if (!Array.isArray(songs) || songs.length === 0) return { verified, rejected };
 
+  // 阶段 0:库内优先短路(与 matchUnmatchedPlaylistEntries / 榜单 matchLocal 同语义)
+  let libraryHits: (string | null)[];
+  try {
+    libraryHits = matchSongsToLibrary(
+      songs.map((s) => ({
+        name: s.name || (s as any).title || "",
+        artist: s.artist || "",
+        album: s.album || null,
+        duration: typeof s.duration === "number" ? s.duration : null,
+      })),
+    );
+    if (!Array.isArray(libraryHits) || libraryHits.length !== songs.length) {
+      libraryHits = songs.map(() => null);
+    }
+  } catch {
+    libraryHits = songs.map(() => null);
+  }
+
+  const byIndex: (SearchBestResult | null)[] = new Array(songs.length).fill(null);
+  const pending: number[] = [];
+  for (let i = 0; i < songs.length; i++) if (!libraryHits[i]) pending.push(i);
+
   const cache = new Map<string, SearchMatchCache>();
   let next = 0;
   const worker = async () => {
-    while (next < songs.length) {
-      const i = next++;
+    while (next < pending.length) {
+      const i = pending[next++];
       const s = songs[i]!;
       const m = await searchBestMatchWithFallback(
         candidates ?? [{ providerId, config, provider }],
@@ -596,17 +652,26 @@ export async function crossVerifySongs(
         },
         cache,
       );
-      if (m.status === "matched" && m.best) {
-        verified.push(m.best);
-      } else {
-        rejected++;
-      }
+      byIndex[i] = m;
       // 节流:后台批量(每日推荐等)与 auto-match 同节奏(sleepBetweenBatch:档位 +
       // ELD 自适应);交互式导入(搜索加入库)走全速,不 sleep。
       if (!opts?.interactive) await sleepBetweenBatch();
     }
   };
-  const workers = Array.from({ length: Math.max(1, Math.min(batchConcurrency(), songs.length)) }, () => worker());
+  const workers = Array.from({ length: Math.max(1, Math.min(batchConcurrency(), Math.max(pending.length, 1))) }, () => worker());
   await Promise.all(workers);
-  return { verified, rejected };
+
+  // 按入参顺序整理 verified(并发完成顺序不影响调用方合并原顺序)
+  const verifiedAt: number[] = [];
+  for (let i = 0; i < songs.length; i++) {
+    if (libraryHits[i]) continue;
+    const m = byIndex[i];
+    if (m && m.status === "matched" && m.best) {
+      verifiedAt.push(i);
+      verified.push(m.best);
+    } else {
+      rejected++;
+    }
+  }
+  return { verified, rejected, libraryHits, verifiedAt };
 }

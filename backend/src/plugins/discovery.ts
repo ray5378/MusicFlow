@@ -54,6 +54,7 @@ import {
 } from "./types.js";
 import { importOnlineSongs } from "../services/source/online/service.js";
 import { passesImportGate } from "../services/source/online/importGate.js";
+import { isSearchNegativeCached, markSearchNegative, clearSearchNegativeCache } from "../services/source/online/searchNegativeCache.js";
 import { createLogger } from "../utils/logger.js";
 
 // 外置插件可用的类型/能力 = 单一清单(types.ts PLUGIN_TYPES / PLUGIN_CAPABILITIES)
@@ -1518,8 +1519,17 @@ function refreshPluginPlaylistCounts(playlistId: string): void {
     .run(count, Math.round(duration), new Date().toISOString(), playlistId);
 }
 
-/** 按固定 id 创建或全量更新一张歌单(同名刷新覆盖)。entries 为混合条目:
- *  { songId } 本地歌曲;或 { externalSongId, externalTitle, externalArtist, externalAlbum?, externalDuration? } 外部条目。 */
+/** 按固定 id 创建或增量更新一张歌单(同名刷新覆盖)。entries 为混合条目:
+ *  { songId, externalSongId?, externalTitle?, ... } 本地歌曲或外部条目。
+ *
+ * 2026-12 批量优化(P1):不再 DELETE 全表 + 重插,而是按 external_song_id 优先、
+ * song_id 回退做 diff:
+ *   - 已有行原地 UPDATE(position/绑定/外部元数据),保留 playlist_songs.id 与上轮绑定;
+ *   - 新条目仅 INSERT,消失的条目才 DELETE;
+ *   - 命中条目也可携带 external_song_id(平台:id)供下一轮刷新复用;
+ *   - 占位条目本轮未命中但上轮已被 auto-match 绑定到库里仍存在的 song_id 时,保留该绑定
+ *     (不覆盖回不可播占位),下一轮无需再在线搜索;
+ *   - opts.skipAutoMatch=true 时跳过同轮后台 auto-match(插件自己已做过在线补全)。 */
 async function upsertPluginPlaylist(playlistId: string, opts: any, sourcePlugin?: string): Promise<any> {
   const now = new Date().toISOString();
   // 缺省名中性化(遗留 "ListenBrainz 推荐" 会把其他插件 replaceEntries 新建的歌单误标成 LB);
@@ -1543,25 +1553,96 @@ async function upsertPluginPlaylist(playlistId: string, opts: any, sourcePlugin?
     sqlite.prepare("UPDATE playlists SET name = ?, comment = ?, source_url = ?, source_platform = ?, source_plugin = ?, external_id = ?, updated_at = ? WHERE id = ?")
       .run(name, desc, sourceUrl, sourcePlatform, plugin, externalId, now, playlistId);
   }
-  sqlite.prepare("DELETE FROM playlist_songs WHERE playlist_id = ?").run(playlistId);
+
   const entries = Array.isArray(opts?.entries) ? opts.entries : [];
-  entries.forEach((e: any, i: number) => {
-    if (e && e.songId) {
-      // 命中分支只写 song_id,external_* 三列保持空。
-      // 这里曾经把 sid 顶进 external_song_id/external_title 当「占位」,导致某行日后失去
-      // song_id 时(导入门禁重验不命中、歌曲被删),matchUnmatchedPlaylistEntries 会拿这串
-      // UUID 当歌名去在线搜索(externalSongId 直通路径已废除,只按 external_title/artist 搜),
-      // 永远搜不到 → 永久卡死,且歌曲列表对未匹配行直接渲染 external_title → 界面显示 UUID。
-      // 插件侧本来就在未命中分支才提供平台来源(如 "netease:<id>" + 歌名/歌手),命中分支无需占位。
-      sqlite.prepare(`INSERT INTO playlist_songs (playlist_id, song_id, position, playable)
-        VALUES (?, ?, ?, 1)`)
-        .run(playlistId, String(e.songId), i);
-    } else if (e && (e.externalTitle || e.externalSongId)) {
-      sqlite.prepare(`INSERT INTO playlist_songs (playlist_id, position, playable, external_song_id, external_title, external_artist, external_album, external_duration)
-        VALUES (?, ?, 0, ?, ?, ?, ?, ?)`)
-        .run(playlistId, i, e.externalSongId || null, e.externalTitle || null, e.externalArtist || null, e.externalAlbum || null, e.externalDuration || null);
+  const prevRows = sqlite.prepare(
+    "SELECT id, song_id, playable, external_song_id FROM playlist_songs WHERE playlist_id = ? ORDER BY position, id",
+  ).all(playlistId) as any[];
+  const byExt = new Map<string, any[]>();
+  const bySong = new Map<string, any[]>();
+  const pushMap = (m: Map<string, any[]>, k: string, row: any) => {
+    const arr = m.get(k);
+    if (arr) arr.push(row);
+    else m.set(k, [row]);
+  };
+  for (const r of prevRows) {
+    if (r.external_song_id) pushMap(byExt, String(r.external_song_id), r);
+    if (r.song_id) pushMap(bySong, String(r.song_id), r);
+  }
+  const used = new Set<number>();
+  const take = (m: Map<string, any[]>, key: string): any | null => {
+    const arr = m.get(key);
+    if (!arr) return null;
+    for (const r of arr) {
+      if (!used.has(Number(r.id))) {
+        used.add(Number(r.id));
+        return r;
+      }
     }
-  });
+    return null;
+  };
+  const songExistsCache = new Map<string, boolean>();
+  const songExists = (id: string): boolean => {
+    const hit = songExistsCache.get(id);
+    if (hit !== undefined) return hit;
+    let ok = false;
+    try {
+      ok = !!sqlite.prepare("SELECT 1 AS ok FROM songs WHERE id = ? LIMIT 1").get(id);
+    } catch {
+      ok = false;
+    }
+    songExistsCache.set(id, ok);
+    return ok;
+  };
+  const updStmt = sqlite.prepare(
+    `UPDATE playlist_songs
+        SET song_id = ?, position = ?, playable = ?, external_song_id = ?, external_title = ?,
+            external_artist = ?, external_album = ?, external_duration = ?, unavailable_reason = NULL
+      WHERE id = ?`,
+  );
+  const insStmt = sqlite.prepare(
+    `INSERT INTO playlist_songs
+       (playlist_id, song_id, position, playable, external_song_id, external_title, external_artist, external_album, external_duration)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+  );
+  const delStmt = sqlite.prepare("DELETE FROM playlist_songs WHERE id = ?");
+
+  sqlite.transaction(() => {
+    entries.forEach((e: any, i: number) => {
+      if (!e) return;
+      let sid: string | null = e.songId != null && String(e.songId).trim() ? String(e.songId) : null;
+      let extId: string | null = e.externalSongId != null && String(e.externalSongId).trim() ? String(e.externalSongId) : null;
+      const extTitleRaw = e.externalTitle != null ? String(e.externalTitle) : "";
+      const extTitle: string | null = extTitleRaw !== "" ? extTitleRaw : null;
+      const extArtist: string | null = e.externalArtist != null ? String(e.externalArtist) : null;
+      const extAlbum: string | null = e.externalAlbum != null ? String(e.externalAlbum) : null;
+      const extDurationNum = e.externalDuration != null ? Number(e.externalDuration) : NaN;
+      const extDuration: number | null = Number.isFinite(extDurationNum) ? extDurationNum : null;
+      // 旧契约:既无本地 songId 也无外部占位键的条目跳过(保持原有行为)
+      if (!sid && !extId && !extTitle) return;
+
+      let prev: any = null;
+      if (extId) prev = take(byExt, extId);
+      if (!prev && sid) prev = take(bySong, sid);
+
+      if (prev) {
+        // 占位条目本轮没有显式 songId:若上一轮已绑定到仍存在的歌曲,保留绑定
+        if (!sid && prev.song_id && Number(prev.playable) === 1) {
+          const prevSid = String(prev.song_id);
+          if (songExists(prevSid)) sid = prevSid;
+        }
+        // 新条目未带外部键时保留旧外部键(旧插件 {songId} 升级后逐步补齐)
+        if (!extId && prev.external_song_id) extId = String(prev.external_song_id);
+        updStmt.run(sid, i, sid ? 1 : 0, extId, extTitle, extArtist, extAlbum, extDuration, prev.id);
+      } else {
+        insStmt.run(playlistId, sid, i, sid ? 1 : 0, extId, extTitle, extArtist, extAlbum, extDuration);
+      }
+    });
+    for (const r of prevRows) {
+      if (!used.has(Number(r.id))) delStmt.run(r.id);
+    }
+  })();
+
   refreshPluginPlaylistCounts(playlistId);
   // 封面:插件可传 coverUrl(官方榜单/歌单封面直链),优先下载缓存为歌单封面
   // (ref=pl-<id>,force 每次刷新到最新官方图);失败或未传时回退确定性选取——
@@ -1584,14 +1665,17 @@ async function upsertPluginPlaylist(playlistId: string, opts: any, sourcePlugin?
   // 生成后自动补匹配:仍存在外部(不可播)条目时,后台经已启用在线源再匹配一轮
   // (复用共享宿主服务 matchPlaylistInBackground,与导入歌单 rebuildPlaylistEntries
   // 后的 auto-match 行为一致),成功即导入为可播 web 歌曲。失败不阻塞、不报错。
-  const extCount = sqlite.prepare(
-    "SELECT COUNT(*) AS n FROM playlist_songs WHERE playlist_id = ? AND playable = 0 AND external_title IS NOT NULL AND external_title <> ''",
-  ).get(playlistId) as { n: number };
-  if ((extCount?.n || 0) > 0) {
-    const matchProvider = typeof opts?.matchProvider === "string" && opts.matchProvider ? opts.matchProvider : undefined;
-    matchPlaylistInBackground(playlistId, undefined, matchProvider).catch((e) => {
-      log.error(`${playlistId} 后台匹配失败`, { err: e?.message || e });
-    });
+  // 插件若已自行完成在线补全,可传 skipAutoMatch:true 跳过同轮重复搜索。
+  if (opts?.skipAutoMatch !== true) {
+    const extCount = sqlite.prepare(
+      "SELECT COUNT(*) AS n FROM playlist_songs WHERE playlist_id = ? AND playable = 0 AND external_title IS NOT NULL AND external_title <> ''",
+    ).get(playlistId) as { n: number };
+    if ((extCount?.n || 0) > 0) {
+      const matchProvider = typeof opts?.matchProvider === "string" && opts.matchProvider ? opts.matchProvider : undefined;
+      matchPlaylistInBackground(playlistId, undefined, matchProvider).catch((e) => {
+        log.error(`${playlistId} 后台匹配失败`, { err: e?.message || e });
+      });
+    }
   }
   return sqlite.prepare("SELECT * FROM playlists WHERE id = ?").get(playlistId);
 }
@@ -1600,7 +1684,10 @@ async function upsertPluginPlaylist(playlistId: string, opts: any, sourcePlugin?
  *  候选必须通过导入命中门禁(passesImportGate:标题+歌手强制、专辑/时长按配置),
  *  不再盲取搜索第一条——旧逻辑 songs[0] 直接导入是假源混入的第 3 条道。
  *  opts 扩展:album/duration(秒)由调用方插件透传,提供后门禁按全维度核实;
- *  sourceId 指定时只走该单个 source 插件(榜单插件固定 go-music-dl)。 */
+ *  sourceId 指定时只走该单个 source 插件(榜单插件固定 go-music-dl);
+ *  source/remoteId(平台 + 平台歌曲 id):先按 songs.fingerprint(`${providerId}:${source}:${remoteId}`)
+ *  直查库内已有行,命中直接返回 songId(不搜索、不过门禁);未命中且在线搜索无合格候选时记负缓存,
+ *  TTL 内同一平台歌曲 id 不再重复搜索(force:true 绕过负缓存)。 */
 async function completeFromSources(opts: any): Promise<{ songId: string | null }> {
   const artist = String(opts?.artist || "").trim();
   const title = String(opts?.title || "").trim();
@@ -1611,15 +1698,44 @@ async function completeFromSources(opts: any): Promise<{ songId: string | null }
   // Explicit single-source routing: chart plugins pass sourceId="go-music-dl" so
   // online completion never fans out to every enabled search plugin.
   const onlySource = typeof opts?.sourceId === "string" && opts.sourceId ? opts.sourceId : "";
+  const wantSource = typeof opts?.source === "string" ? opts.source.trim() : "";
+  const remoteId = opts?.remoteId != null ? String(opts.remoteId).trim() : "";
+  const force = opts?.force === true;
+
+  const selected: { manifest: any; impl: any }[] = [];
   for (const { manifest, impl } of getEnabledByCapability("search")) {
     if (onlySource && manifest.id !== onlySource) continue;
     if (typeof impl?.search !== "function") continue;
+    selected.push({ manifest, impl });
+  }
+  if (!selected.length) return { songId: null };
+
+  // 指纹直查 + 负缓存(仅当调用方提供平台与平台歌曲 id)
+  const canCache = !!(wantSource && remoteId);
+  const cacheScope = onlySource || selected.map((s) => s.manifest.id).join(",");
+  const negKey = canCache ? `complete:${cacheScope}:${wantSource}:${remoteId}` : "";
+  if (canCache) {
+    try {
+      const fps = selected.map(({ manifest }) => `${manifest.id}:${wantSource}:${remoteId}`);
+      const ph = fps.map(() => "?").join(",");
+      const row = sqlite.prepare(`SELECT id FROM songs WHERE fingerprint IN (${ph}) LIMIT 1`).get(...fps) as any;
+      if (row?.id) {
+        clearSearchNegativeCache(negKey);
+        return { songId: String(row.id) };
+      }
+    } catch { /* 查询失败按未命中继续 */ }
+    if (!force && isSearchNegativeCached(negKey)) return { songId: null };
+  }
+
+  let sawSearchResponse = false;
+  for (const { manifest, impl } of selected) {
     try {
       // 在线源 search 契约是 (config, { query })——config 里含 baseUrl 等;此前
       // 单参 impl.search(query) 把字符串当 config 传,内置 go-music-dl 读不到
       // baseUrl → 补全恒失败 → 歌单全是外部占位。与 matchToOnlineSong 同约定。
       const config = getPluginConfig(manifest.id) || {};
       const res: any = await impl.search(config, { query });
+      sawSearchResponse = true;
       const songs: any[] = Array.isArray(res?.songs) ? res.songs : [];
       // 归一化全部候选并按门禁过滤(不再盲取第一条),命中者中取时长最接近的。
       let best: any = null;
@@ -1640,7 +1756,7 @@ async function completeFromSources(opts: any): Promise<{ songId: string | null }
           { title, artist, album: wantAlbum, duration: wantDuration > 0 ? wantDuration : null },
           normalized,
         );
-          if (!gate.ok) continue;
+        if (!gate.ok) continue;
         // 排序:有期望时长取差值最小者;无期望时长取搜索序首位(diff=0 保证首个命中入选)。
         const diff = wantDuration > 0 && normalized.duration > 0
           ? Math.abs(normalized.duration - wantDuration)
@@ -1649,8 +1765,13 @@ async function completeFromSources(opts: any): Promise<{ songId: string | null }
       }
       if (!best) continue;
       const imp = await importOnlineSongs(manifest.id, [best], { userId: systemOwnerId(), gate: "verified" });
-      if (imp?.songs && imp.songs[0]?.id) return { songId: imp.songs[0].id };
+      if (imp?.songs && imp.songs[0]?.id) {
+        if (canCache) clearSearchNegativeCache(negKey);
+        return { songId: imp.songs[0].id };
+      }
     } catch { /* 单源失败跳过,试下一个 */ }
   }
+  // 只在确实收到搜索响应(而非全部异常/超时)时记负缓存,避免把瞬时故障放大成 7 天失败
+  if (canCache && sawSearchResponse) markSearchNegative(negKey);
   return { songId: null };
 }
