@@ -2,6 +2,14 @@
 
 本文件记录各版本的主要变更。版本号遵循语义化版本，仅在打 `vX.Y.Z` tag 时由 CI 构建并发布（产物：Docker 镜像）。
 
+## [5.2.7] - 2026-12-19
+
+### Fix 插件市场安装/升级兼容 BusyBox tar（Alpine 镜像）
+
+- **问题**：`plugins/registryCatalog.ts installPlugin` 在 Linux 上给 `tar -tf` 固定追加 GNU 专有参数 `--quoting-style=literal`；容器镜像（Alpine/BusyBox tar 1.38）不支持该参数，报 `tar: unrecognized option: quoting-style=literal`，导致插件市场安装/升级全部失败。
+- **修复**：新增并导出 `listTarEntries`：Linux 下先带 `--quoting-style=literal` 调用（GNU tar 保持特殊文件名不转义）；若 stderr 明确是选项不支持（`unrecognized option` / `not supported` 等），去掉该参数重试一次；其它错误（包损坏等）不重试、原样抛出。BusyBox 的 `tar -tf` 与 `tar -xf ... -C`（含 gzip 自动识别）已在 240 容器（BusyBox v1.38.0）实测可用。
+- **测试**：新增 `tests/plugins/registryCatalogBusyBoxTar.test.ts`（模拟 BusyBox tar shim：GNU 参数被拒时降级重试、非选项错误只调用一次、完整 `installPlugin` 下载解包注册成功）3/3 通过；`registryCatalog` / `registryCatalogLongTail` 等 3 个文件 27/27 通过；`tsc --noEmit` 通过。
+
 ## [5.2.6] - 2026-12-19
 
 ### Perf 批量任务「库内优先」短路 + 搜索负缓存 + 插件歌单增量 upsert（榜单/歌单导入/每日推荐同享）
