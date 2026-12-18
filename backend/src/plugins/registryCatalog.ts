@@ -552,6 +552,27 @@ export function assertSafeExtractedTree(root: string, maxBytes = MAX_PLUGIN_ARCH
   walk(root);
 }
 
+/** 列出 tar 归档成员名。Linux 上优先给 GNU tar 传 `--quoting-style=literal`(避免特殊文件名被转义)；
+ *  BusyBox tar / BSD tar 不认识该 GNU 专有参数(如 Alpine 容器会报 unrecognized option) → 去掉参数重试一次。
+ *  其它错误(包损坏等)不吞，原样抛出。 */
+export async function listTarEntries(archivePath: string): Promise<string> {
+  const baseArgs = ["-tf", archivePath];
+  if (process.platform === "win32") baseArgs.unshift("--force-local");
+  const run = async (args: string[]): Promise<string> => {
+    const r = await execFileAsync("tar", args, { windowsHide: true, maxBuffer: 4 * 1024 * 1024 });
+    return String((r as any).stdout || "");
+  };
+  if (process.platform !== "linux") return run(baseArgs);
+  try {
+    return await run([...baseArgs, "--quoting-style=literal"]);
+  } catch (e: any) {
+    const msg = String(e?.stderr || e?.message || e);
+    // 注意只认「选项不支持」类 stderr；e.message 会带命令行本身(--quoting-style=literal),不能用来判断。
+    if (!/unrecognized option|invalid option|illegal option|unknown option|unsupported option|not supported/i.test(msg)) throw e;
+    return run(baseArgs);
+  }
+}
+
 /** Download + extract a plugin archive into data/plugins/<id>/ and (re)discover
  *  it. Uses the OS `tar` (handles both .zip and .tgz on modern systems). */
 export async function installPlugin(downloadUrl: string): Promise<{ id: string; name: string }> {
@@ -568,13 +589,9 @@ export async function installPlugin(downloadUrl: string): Promise<{ id: string; 
     const stage = path.join(tmp, "stage");
     fs.mkdirSync(stage, { recursive: true });
     const archivePath = toTarPath(archive);
-    const listArgs = ["-tf", archivePath];
-    if (process.platform === "win32") listArgs.unshift("--force-local");
-    else if (process.platform === "linux") listArgs.push("--quoting-style=literal");
     let listing = "";
     try {
-      const r = await execFileAsync("tar", listArgs, { windowsHide: true, maxBuffer: 4 * 1024 * 1024 });
-      listing = String((r as any).stdout || "");
+      listing = await listTarEntries(archivePath);
     } catch (e: any) {
       throw new Error(`插件包无法读取(tar 列表失败): ${e?.message || e}`);
     }
