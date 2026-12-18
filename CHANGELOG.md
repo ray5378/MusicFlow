@@ -2,6 +2,24 @@
 
 本文件记录各版本的主要变更。版本号遵循语义化版本，仅在打 `vX.Y.Z` tag 时由 CI 构建并发布（产物：Docker 镜像）。
 
+## [5.2.6] - 2026-12-19
+
+### Perf 批量任务「库内优先」短路 + 搜索负缓存 + 插件歌单增量 upsert（榜单/歌单导入/每日推荐同享）
+
+- **背景**：榜单刷新、每日推荐导入、插件/远程歌单导入这类批量任务，明明歌曲已在曲库（`songs`）里，仍会对每条未命中项先走在线搜索再按 `fingerprint` 去重；同一轮重复刷新对同一首持续 no-match 的曲目每次都要重新搜一遍；插件 `host.playlists.upsert` 过去整单 `DELETE` + 重插，导致上轮 auto-match 绑定与行 id 丢失，后台 auto-match 把已绑定歌曲再搜一遍。
+- **后端**：
+  - 新增进程级搜索负缓存 `services/source/online/searchNegativeCache.ts`（按 key 记忆近期无结果，TTL 7 天、上限 5000、惰性清理；提供 `markSearchNegative / clearSearchNegativeCache / resetSearchNegativeCache`）。
+  - `plugins/discovery.ts`：`completeFromSources` 支持 `source/remoteId/force`，先按 `fingerprint = providerId:source:remoteId` 直查曲库命中即返回（不搜索），否则查负缓存短路；仅在收到真实搜索响应时写负缓存，成功后清除。`upsertPluginPlaylist` 改为按 `external_song_id`（回退 `song_id`）增量 diff：已有行原地 UPDATE（保留 `song_id`/绑定/行 id），新行 INSERT，消失行 DELETE；占位条目沿用上轮绑定（歌曲仍在时）；新增 `skipAutoMatch: true` 跳过同轮后台 auto-match。
+  - `plugins/sandbox.ts`：补充 `upsert` 的 `skipAutoMatch` 与 `sources.complete` 的 `source/remoteId/force` 类型声明。
+  - `services/source/online/match.ts`：`crossVerifySongs` 搜索前先批量 `matchSongsToLibrary` 库内短路（库内命中不搜索、不计 `rejected`），返回 `{verified, rejected, libraryHits?, verifiedAt?}`；`matchUnmatchedPlaylistEntries` 带 `externalSongId` 的占位条目在阶段 1 搜索前查负缓存（命中直接 `no-match` 跳过搜索，`bypassNegativeCache` 可强制重搜）。
+  - `services/source/online/service.ts` / `services/plugin/remoteImport.ts` / `services/source/online/recommendImport.ts` / `routes/api/online.ts` / `batch/jobs.ts`：`gate:"verify"` 路径复用库内命中（全库内命中返回 `added:0, deduped:N, songs`，不报拒导）；歌单/专辑「加入库」与每日推荐导入按 `libraryHits + verifiedAt` 恢复原歌单顺序并仅对未命中项在线核实；`/v1/online/:id/import` 与批量搜索导入的 reverify 计数把库内命中计入通过。
+- **插件（MusicFlow-plugins，随本版发 10 个插件）**：
+  - 7 个榜单插件（qq/netease/kugou/kuwo/migu/soda/huawei-chart）：榜单条目改为一次批量 `host.songs.match`，读取上轮条目 `external_song_id → song_id` 映射复用已绑定歌曲，`host.sources.complete` 透传 `source/remoteId`，命中/补全/占位统一带 `externalSongId + 外部元数据`，`host.playlists.upsert` 传 `skipAutoMatch: true`。
+  - `go-music-dl`：新增 `batchMatchLocal`（曲库池 O(1) 优先 + 一次批量 `host.songs.match`，旧宿主逐首回退），用于私人歌单同步与关键词搜索入库，命中条目也保存 `externalSongId + 外部元数据`。
+  - `daily-rec-platform`：l2 补全透传 `source/remoteId`，`buildEntry` 命中条目保留平台 id/外部元数据，`HistoryRoller.entryKey` 优先 `externalSongId`，`writeDaily`/`roll` 在 l2 时传 `skipAutoMatch`。
+  - `apple-music`：`completeOnline` 透传 `source/remoteId`，条目统一带外部键，三处 upsert 传 `skipAutoMatch: true`。
+- **验证**：新增 4 个回归测试（`tests/plugins/batchOptimizeHost.test.ts`、`tests/services/crossVerifyOptimize.test.ts`、`tests/services/plugin/remoteImportLibraryFirst.test.ts`、`tests/source/online/recommendImportLibraryFirst.test.ts`）12/12 通过；16 个既有相关套件 374/374 通过；`tsc --noEmit` 通过；插件 `scripts/check.mjs`（10 个插件，版本升至 qq/netease/kugou 1.8.1、kuwo/migu/soda 1.0.1、huawei 1.2.3、go-music-dl 1.8.1、daily-rec-platform 1.2.1、apple-music 1.1.1）与 `scripts/gate-check.mjs` 全过；node:vm 模拟沙箱 host 验证批量 match 仅 1 次、仅未命中项调 complete、绑定复用与 `skipAutoMatch` 生效。全量后端测试 502/503 文件通过，唯一失败为既有 `sandboxPlugins` 的 go-music-dl `recommend` 能力不一致（非本次改动引入）。
+
 ## [5.2.5] - 2026-12-18
 
 ### Fix 混合群组音流等待阶段按成员协议开 MA 唤醒窗 + 组对账单飞/状态轮询只读
