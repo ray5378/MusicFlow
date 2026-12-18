@@ -2,6 +2,24 @@
 
 本文件记录各版本的主要变更。版本号遵循语义化版本，仅在打 `vX.Y.Z` tag 时由 CI 构建并发布（产物：Docker 镜像）。
 
+## [5.2.5] - 2026-12-18
+
+### Fix 混合群组音流等待阶段按成员协议开 MA 唤醒窗 + 组对账单飞/状态轮询只读
+
+- **现象**：对混合群组（AirPlay + Sendspin 成员）触发音流时组内设备全部离线，约 40s 后 HiVi 的 AirPlay 上电，但 MA 一直没有重新发现它，音流一直等到失败/超时不播。
+- **根因**：`flows/index.ts` 等待循环的 `wakeTargets` 只认「目标本身就是 `airplay:<id>`」，对 `group:<uuid>` 目标不展开成员 → 组内 AirPlay/Sendspin 成员**从未开过 `musicflow/wake` 唤醒窗**；MA 的 AirPlay provider 自身不会把掉电设备重新发现回来。等待循环每轮反而空转 `refreshDlnaDevices()`（给无关 DLNA 设备开 30s 窗并阻塞最多 5s、每秒 `players/all`）。另外组对账/状态轮询存在重复命令：`ensureMaGroupPlayer` 无单飞、每次轮询都可能重发 `players/cmd/set_members` 并写 settings；`getGroupStatus → pollState` 每次状态查询都走 `ensureTarget`。
+- **修复**：
+  - `flows/index.ts` 新增 `buildWakePlan`：`group:<id>` 展开成员，AirPlay 成员按 MA universal id（查不到快照时退回成员 id 走 provider 级 replay）、Sendspin 成员按协议侧 client id（不能用 universal `up...`，shim 的 `get_client_url` 只认 client id/ws URL）逐个走唤醒链；直连 sendspin 目标同样走窗；`refreshDlnaDevices` 只在目标本身含 dlna 时调用。
+  - `ma/wake.ts` 新增 `wakeOnFlowWait`：30s 窗、活跃期内幂等、到期下一轮自动重开、**不走** `wakeOnStreamStart` 的 60s 探测节流（否则 30s 窗到期后空窗 30s）；AirPlay 无条件探、Sendspin 在线跳过；`syncMaWakes` 关窗匹配扩展为 `maPlayerId / protocolId / deviceId`。
+  - `ensureMaGroupPlayer` 同组单飞（并发共享一次对账）+ 映射无变化不写库（按用户要求**不做**被拒成员冷却，保实时性）；组状态轮询通过 `resolveReadTarget` 优先读映射，不再每次 poll 都 ensure 对账。
+- **验证**：新增/更新 `flowWakeTargets`、`maWake`、`groups`、`player` 回归用例；后端 `tests/ma + tests/services + tests/player` 199 文件 2430 例全过；`tsc --noEmit` 无错；240 部署后 `/ping` `7c22d68`，全屋组正常播放。
+
+### Feat 监控传递到 MA 的投放曲目，未消费超 30 分钟逐项清理
+
+- **背景**：MF 通过 `player_queues/play_media`（`play` / `replace_next`）把「当前曲 + 预灌曲」推给 MA 队列；已播项被 MA 留作历史（`delete_item` 对 `<= committed` 项忽略），未消费的预灌项在停止/切走/换歌后可能长期挂在队尾。已有清理仅在总项数 > 500（`MF_MA_QUEUE_MAX`）时整队清空，缺少单曲投放时间/消费状态。
+- **实现**：新增 `backend/src/services/ma/deliveryTracker.ts`：`playMedia`/`preload` 成功投递后登记（`queueId` + `songId`/provider URI/builtin URL 匹配键 + 投放时刻）；每 60s（`ma/lifecycle.ts` 定时器）对账 `player_queues/get` + `player_queues/items`：已消费/已缓冲（`index <= max(current_index, index_in_buffer)`）清账本、已不在队列清账本、仍在未消费区且投放满 30 分钟（`MF_MA_UNCONSUMED_TTL_MS` 默认 `1800000`，`0` 关闭删除）→ `player_queues/delete_item` **逐项删除**；绝不整队清空、不动当前曲/已播历史/用户原生项；`clearMaQueue` / 队列超阈值清空时同步清账本；仅 `control=on` 时删除，`MF_MA_DELIVERY_JANITOR=0` 可关定时器。
+- **验证**：新增 `tests/ma/maDeliveryTracker.test.ts`（11 例）、`tests/ma/maDeliveryJanitor.test.ts`（3 例）、`player.test.ts` 投放记账 3 例；`tests/ma + tests/services + tests/player` 201 文件 2447 例全过；`tsc --noEmit` 无错；240 部署后 `[MA-Lifecycle] MA 未消费投放清理定时器已启动 intervalMs=60000`，全屋组正常播放。
+
 ## [5.2.4] - 2026-12-17
 
 ### Fix host.jsenv 子环境默认上限 16→32（lx-source 多音源加载不再「沙箱无返回」）
