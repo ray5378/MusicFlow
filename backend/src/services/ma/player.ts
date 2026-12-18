@@ -12,6 +12,7 @@ import { MaApiError, type MaApiClient } from "./client.js";
 import { listDiscoveredDevices, type MaDeviceKind, type MaDiscoveredDevice } from "./devices.js";
 import { getMaClient, getMaDeviceSync } from "./runtime.js";
 import { wakeOnStreamStart } from "./wake.js";
+import { clearMaDeliveries, recordMaDeliveries } from "./deliveryTracker.js";
 // 预灌前预热（见 ensurePrefetchedForMa）用到 source/prefetchCache，但**不能**顶层 import：
 // plugins/builtins → services/plugin/renderers/{airplay,dlna,sendspin} → ma/player 是既有静态链，
 // 而 prefetchCache → preProbeScheduler → … → source/online/index → plugins/builtins 正好把它闭上环，
@@ -100,6 +101,8 @@ async function pruneMaQueueIfNeeded(
     const items = Number(q?.items) || 0;
     if (items <= maxItems) return;
     await client.command("player_queues/clear", { queue_id: target, skip_stop: true });
+    // 整队清掉后投放账本里的记录也一并作废（否则残留条目只会被下轮 sweep 当 stale 清）。
+    clearMaDeliveries(target);
     log.info("MA 队列超阈值，起播前清空重建", { playerId, items, maxItems });
   } catch (err) {
     log.warn("MA 队列收口失败（不影响起播）", { playerId, err: errorText(err) });
@@ -528,6 +531,22 @@ export function createMaProtocolPlayer(
           });
           pushedOnProvider = true;
           preloadMerged = canMergePreload;
+          // 投放账本：登记当前曲（+ 合并入同一批的预灌曲），供 30 分钟未消费清理对账。
+          recordMaDeliveries(target, [
+            {
+              songId: item.songId,
+              keys: [providerUri, item.songId || ""].filter(Boolean) as string[],
+            },
+            ...(canMergePreload && providerInstance
+              ? upcomingItems.map((it) => ({
+                  songId: it.songId,
+                  keys: [
+                    buildProviderTrackUri(providerInstance, it.songId),
+                    it.songId || "",
+                  ].filter(Boolean) as string[],
+                }))
+              : []),
+          ]);
           if (canMergePreload) {
             // 起播这条已经把「当前曲 + 预灌曲」一起入队了，紧接着的 preload() 是同一批，
             // 靠这个键把它挡掉（否则就是多发一条 REPLACE_NEXT）。
@@ -557,6 +576,12 @@ export function createMaProtocolPlayer(
             media: maTrackPayload(item, uri),
             option: "play",
           });
+          recordMaDeliveries(target, [
+            {
+              songId: item.songId,
+              keys: [uri, minted, item.songId || ""].filter(Boolean) as string[],
+            },
+          ]);
         } catch (err) {
           // 只在「这条命令本身在老版本 MA 上不存在」时才回退到 players/play_media。
           //
@@ -581,6 +606,9 @@ export function createMaProtocolPlayer(
               custom_data: { musicflow_passthrough: true, ...extra },
             },
           });
+          recordMaDeliveries(target, [
+            { songId: item.songId, keys: [uri, item.songId || ""].filter(Boolean) as string[] },
+          ]);
         }
       }
 
@@ -607,15 +635,33 @@ export function createMaProtocolPlayer(
               media: preload.map((it) => buildProviderTrackUri(providerInstance, it.songId)),
               option: "replace_next",
             });
+            recordMaDeliveries(
+              target,
+              preload
+                .filter((it) => !!it.songId)
+                .map((it) => ({
+                  songId: it.songId,
+                  keys: [
+                    buildProviderTrackUri(providerInstance, it.songId),
+                    it.songId || "",
+                  ].filter(Boolean) as string[],
+                })),
+            );
           } else {
             // 后台登记预取（默认不等落地）：元数据已随 MediaItem 直传，MA 入队不再探测；
             // 预取只为出流那一步的 ffprobe 能拿到整曲（见 ensurePrefetchedForMa）。
             await ensurePrefetchedForMa(preload, playerId);
             const preloadTracks: Array<Record<string, unknown>> = [];
+            const delivered: Array<{ songId?: string; keys: string[] }> = [];
             for (const it of preload) {
               const mintedNext = await source.mint(it, baseUrl);
               const extraNext = (await source.query?.(it)) ?? {};
-              preloadTracks.push(maTrackPayload(it, decorateUri(mintedNext, extraNext)));
+              const trackUri = decorateUri(mintedNext, extraNext);
+              preloadTracks.push(maTrackPayload(it, trackUri));
+              delivered.push({
+                songId: it.songId,
+                keys: [trackUri, mintedNext, it.songId || ""].filter(Boolean) as string[],
+              });
             }
             if (preloadTracks.length > 0) {
               await client.command("player_queues/play_media", {
@@ -623,6 +669,7 @@ export function createMaProtocolPlayer(
                 media: preloadTracks,
                 option: "replace_next",
               });
+              recordMaDeliveries(target, delivered);
             }
           }
         } catch (err) {
@@ -695,15 +742,33 @@ export function createMaProtocolPlayer(
           media: items.map((it) => buildProviderTrackUri(providerInstance, it.songId)),
           option: "replace_next",
         });
+        recordMaDeliveries(
+          target,
+          items
+            .filter((it) => !!it.songId)
+            .map((it) => ({
+              songId: it.songId,
+              keys: [
+                buildProviderTrackUri(providerInstance, it.songId),
+                it.songId || "",
+              ].filter(Boolean) as string[],
+            })),
+        );
         return;
       }
       // 同 playMedia 的预灌段：后台登记预取（默认不等），再按 MediaItem 形态投递。
       await ensurePrefetchedForMa(items, playerId);
       const tracks: Array<Record<string, unknown>> = [];
+      const delivered: Array<{ songId?: string; keys: string[] }> = [];
       for (const it of items) {
         const mintedNext = await source.mint(it, baseUrlArg);
         const extraNext = (await source.query?.(it)) ?? {};
-        tracks.push(maTrackPayload(it, decorateUri(mintedNext, extraNext)));
+        const trackUri = decorateUri(mintedNext, extraNext);
+        tracks.push(maTrackPayload(it, trackUri));
+        delivered.push({
+          songId: it.songId,
+          keys: [trackUri, mintedNext, it.songId || ""].filter(Boolean) as string[],
+        });
       }
       if (tracks.length === 0) return;
       await client.command("player_queues/play_media", {
@@ -711,6 +776,7 @@ export function createMaProtocolPlayer(
         media: tracks,
         option: "replace_next",
       });
+      recordMaDeliveries(target, delivered);
     },
 
     async stop() {
@@ -813,6 +879,7 @@ export async function clearMaQueue(
       target = await resolvePlayerId(kind as MaDeviceKind, deviceId);
     }
     await client.command("player_queues/clear", { queue_id: target, skip_stop: true });
+    clearMaDeliveries(target);
     return true;
   } catch (err) {
     log.warn("MA 清队列失败", { kind, deviceId, err: errorText(err) });

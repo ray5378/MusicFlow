@@ -52,6 +52,8 @@ describe("MA 冷启动就绪退避", () => {
     attempts.length = 0;
     nowMs = 0;
     failTimes = 2;
+    // 本文件只测就绪退避:关掉 MA 投放清理的 60s 周期定时器,否则 runAllTimersAsync 会无限推进。
+    process.env.MF_MA_DELIVERY_JANITOR = "0";
     vi.resetModules();
     vi.useFakeTimers();
     // [MA 迁移适配] vi.useFakeTimers 已接管 Date.now;不再手动 mock+维护 nowMs,
@@ -60,6 +62,7 @@ describe("MA 冷启动就绪退避", () => {
   });
 
   afterEach(() => {
+    delete process.env.MF_MA_DELIVERY_JANITOR;
     vi.restoreAllMocks();
     vi.useRealTimers();
   });

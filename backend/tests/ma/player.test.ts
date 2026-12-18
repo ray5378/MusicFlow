@@ -39,6 +39,11 @@ vi.mock("../../src/services/source/prefetchCache.js", () => ({
 import { createMaProtocolPlayer } from "../../src/services/ma/player.js";
 import { resetMaProviderCacheForTest } from "../../src/services/ma/subsonicProvider.js";
 import { resetMaPreloadKeyForTest } from "../../src/services/ma/player.js";
+import {
+  resetMaDeliveryTrackerForTest,
+  snapshotMaDeliveries,
+} from "../../src/services/ma/deliveryTracker.js";
+import { clearMaQueue } from "../../src/services/ma/player.js";
 import { PlaybackState } from "../../src/services/player/types.js";
 
 const dlnaDevice = {
@@ -61,6 +66,7 @@ beforeEach(() => {
   resetMaProviderCacheForTest();
   // 预灌幂等键同样是模块级（playerId → 上次推的 songId 串），不清会串味。
   resetMaPreloadKeyForTest();
+  resetMaDeliveryTrackerForTest();
 });
 
 afterEach(() => {
@@ -501,6 +507,64 @@ describe("createMaProtocolPlayer", () => {
     const calls = runtime.client!.command.mock.calls.filter(([n]) => n === "player_queues/play_media");
     expect(calls).toHaveLength(1);
     expect(Array.isArray(calls[0]![1].media)).toBe(true);
+  });
+
+  it("投放账本:A 方案合并起播时登记当前曲 + 预灌曲(songId + provider URI)", async () => {
+    runtime.client = fakeClient((name) => {
+      if (name === "providers") {
+        return [{ domain: "opensubsonic", instance_id: "opensubsonic--musicflow", name: "MusicFlow", available: true }];
+      }
+      return undefined;
+    });
+    const player = createMaProtocolPlayer("dlna", "study", { mint: () => "http://x/y" });
+
+    await player.playMedia({ songId: "s1", title: "一", mime: "audio/flac" }, "http://mf.local", 0, {
+      preloadItems: [
+        { songId: "s2", title: "二", mime: "audio/flac" },
+        { songId: "s3", title: "三", mime: "audio/flac" },
+      ],
+    });
+
+    const led = snapshotMaDeliveries();
+    expect(led.map((e) => `${e.queueId}|${e.songId}`).sort()).toEqual([
+      "up-study|s1",
+      "up-study|s2",
+      "up-study|s3",
+    ]);
+    expect(led.find((e) => e.songId === "s2")!.keys).toContain(
+      "opensubsonic--musicflow://track/s2",
+    );
+  });
+
+  it("投放账本:builtin 路径起播 + preload 各记各的 URI", async () => {
+    runtime.client = fakeClient((name) => {
+      if (name === "player_queues/get") return { items: 2, elapsed_time: 0.2 };
+      return undefined;
+    });
+    const player = createMaProtocolPlayer("dlna", "study", {
+      mint: (it) => `http://mf.local/rest/dlna/stream/${it.songId}`,
+    });
+
+    await player.playMedia({ songId: "s1", title: "一", mime: "audio/flac" }, "http://mf.local");
+    await player.preload([{ songId: "s2", title: "二", mime: "audio/flac" }], "http://mf.local");
+
+    const led = snapshotMaDeliveries();
+    expect(led.find((e) => e.songId === "s1")!.keys).toContain(
+      "http://mf.local/rest/dlna/stream/s1",
+    );
+    expect(led.find((e) => e.songId === "s2")!.keys).toContain(
+      "http://mf.local/rest/dlna/stream/s2",
+    );
+  });
+
+  it("投放账本:clearMaQueue 清 MA 队列时同步清账本", async () => {
+    runtime.client = fakeClient(() => undefined);
+    const player = createMaProtocolPlayer("dlna", "study", { mint: () => "http://x/y" });
+    await player.playMedia({ songId: "s1", title: "一", mime: "audio/flac" }, "http://mf.local");
+    expect(snapshotMaDeliveries()).toHaveLength(1);
+
+    await clearMaQueue("dlna", "study");
+    expect(snapshotMaDeliveries()).toEqual([]);
   });
 
 });

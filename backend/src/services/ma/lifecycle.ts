@@ -9,6 +9,7 @@ import { createLogger } from "../../utils/logger.js";
 import { isMaBackend, loadMaConfig } from "./config.js";
 import { refreshMaConfig } from "./configStore.js";
 import { resyncMaGroups, startMaGroupSync, stopMaGroupSync } from "./groups.js";
+import { sweepMaUnconsumedDeliveries } from "./deliveryTracker.js";
 import { getMaClient, getMaDeviceSync, startMaDeviceSync, stopMaDeviceSync } from "./runtime.js";
 import type { MaDeviceSinks } from "./devices.js";
 
@@ -16,6 +17,36 @@ const log = createLogger("MA-Lifecycle");
 
 let sinks: MaDeviceSinks | null = null;
 let reloading: Promise<boolean> | null = null;
+
+// ── MA 未消费投放清理定时器（2026-12-18）───────────────────────────────
+// 每 60s 对账一次投放账本：推给 MA 却一直没被消费、仍留在队尾的曲目，超时（默认 30 分钟）
+// 逐项 delete_item。只在 control=on 时删；纯读/关闭模式不碰队列。
+const DELIVERY_SWEEP_INTERVAL_MS = 60_000;
+let deliveryTimer: NodeJS.Timeout | null = null;
+
+function startDeliveryJanitor(): void {
+  if (deliveryTimer) return;
+  // 测试/排障可关：`MF_MA_DELIVERY_JANITOR=0` 不启动 60s 对账定时器（不清队列投放）。
+  if (process.env.MF_MA_DELIVERY_JANITOR === "0") return;
+  deliveryTimer = setInterval(() => {
+    const client = getMaClient();
+    if (!client) return;
+    if (loadMaConfig().control !== "on") return;
+    void sweepMaUnconsumedDeliveries(client).catch((err) => {
+      log.debug("MA 未消费投放清理失败", {
+        err: err instanceof Error ? err.message : String(err),
+      });
+    });
+  }, DELIVERY_SWEEP_INTERVAL_MS);
+  deliveryTimer.unref?.();
+  log.info("MA 未消费投放清理定时器已启动", { intervalMs: DELIVERY_SWEEP_INTERVAL_MS });
+}
+
+function stopDeliveryJanitor(): void {
+  if (!deliveryTimer) return;
+  clearInterval(deliveryTimer);
+  deliveryTimer = null;
+}
 
 /** 启动装配层注册设备 sink（只需注册一次，热重连复用）。 */
 export function setMaDeviceSinks(next: MaDeviceSinks): void {
@@ -63,6 +94,7 @@ export async function startMaRuntime(): Promise<boolean> {
   // 首连：startMaDeviceSync 已完成首轮台账同步，这里直接跑一次旁路。
   runConnectedSideEffects();
   startMaGroupSync();
+  startDeliveryJanitor();
   const cfg = loadMaConfig();
   log.info("MA 运行时已启动", { url: cfg.url, control: cfg.control });
   return true;
@@ -133,6 +165,7 @@ export function isMaStartupRetrying(): boolean {
 
 /** 停止 MA 运行时（组同步 → 设备同步 → 旁路）。 */
 async function stopInternal(): Promise<void> {
+  stopDeliveryJanitor();
   stopMaGroupSync();
   await stopMaDeviceSync();
 }
