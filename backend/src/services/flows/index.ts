@@ -17,6 +17,8 @@ import { isFixedRecommendPlaylist, ensureHomePlaylist } from "../plugin/fixedRec
 import { getGroupManager, splitMemberId } from "../group/index.js";
 import { checkPlayTarget } from "../playTarget.js";
 import { rescanAirPlayDevices } from "../ma/airplayDeviceView.js";
+import { wakeOnFlowWait } from "../ma/wake.js";
+import { getMaDeviceSync } from "../ma/runtime.js";
 import { createLogger } from "../../utils/logger.js";
 
 const log = createLogger("INDEX");
@@ -182,61 +184,103 @@ export function isFlowRunning(id: string): boolean {
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-// ── 目标唤醒(2026-09-25)──────────────────────────────────────────────────
-// 等待阶段原本只做两件事:`refreshDevices()`(只扫 DLNA)+ 读 `peer.available`。
-// 而 sendspin 的 peer **只在设备已连上时才注册**(peer.ts registerSendspin),
-// airplay 靠自己的常驻 mDNS browser —— 两者都不在 refreshDevices 的覆盖范围内:
-//   - sendspin 的 browser 每 60s 才重建一次(discover.ts BROWSER_REFRESH_MS),
-//     音流的等待窗口(waitTimeoutSec,常见 30~60s)往往更短 ⇒ 不主动催,必然
-//     等到 timeout 也看不见设备;
-//   - airplay 的常驻句柄收不到刚上电设备的首轮应答(见 discovery.ts spinQuery 注释),
-//     得开个短命句柄重扫一次。
-// 这里在每轮扫描时**主动催一次发现**,全程复用既有链路(不新增拨号路径):
-//   sendspin(独立设备 **与** 群组里的 sendspin 成员一视同仁)
-//            → wakeSendspinDiscovery():重建 browser(在线设备重新 emit up →
-//              discover 自动入册 + 开重试窗口)+ 对拨号名单里「当前未在线」的目标补一枪
-//   airplay  → rescanAirPlayDevices()(短命 `_raop._tcp` 查询,upsert 后 peer 实时桥接)
-// DLNA 无需唤醒:refreshDevices() 本来就是同步扫描。
-//
-// 🔴 sendspin 那一路**必须**走 wakeSendspinDiscovery() 这个入口,不能在本文件里直调
-// refreshPlayerDiscoveryNow / armDialTarget:发现循环(browser + 重试状态机)活在
-// **sendspin 子进程**里,而音流引擎跑在主进程 —— fork 模式下直调是**静默空转**
-// (2026-09-25 实测:音流唤醒 100% 无效,日志只有 `armDialTarget: sendspin 服务未运行`)。
-// 入口内部按 isForkMode() 分派到 RPC / 直跑,并统一做「插件启用 + autoDiscover」守卫。
-const WAKE_MIN_GAP_MS = 5_000; // 与 discover.refreshPlayerDiscoveryNow 的默认节流对齐
-let lastWakeAt = 0;            // 进程级节流(多条音流共享,避免叠加轰炸 mDNS)
-let airplayRescanBusy = false; // airplay 重扫的 in-flight 门(其内部要等 2.5s 收应答)
+// ── 目标唤醒(2026-09-25;2026-12-18 混合群组补齐)────────────────────────────
+// 等待阶段每轮扫描**主动催一次发现**,全程复用既有 MA 唤醒链路(不新增拨号路径):
+//   - 直连 airplay 目标 → rescanAirPlayDevices()(短命 mDNS 查询;5s 节流 + in-flight 门)
+//   - 直连 dlna 目标    → refreshDevices()(刷新 DLNA 台账;没有 dlna 目标时不空转)
+//   - 直连 sendspin 目标 **与群组内成员** → wakeOnFlowWait(proto, target):
+//       MA `musicflow/wake` 窗口(shim 每 5s 一拍:airplay 定向 mDNS + TCP 探活喂 Added、
+//       sendspin connect_to_client 重拨),30s 窗到期由下一轮循环重开,上线即提前关窗。
+//     群组目标必须**展开成员**:组自己的 `available` 恒 true,而成员设备得先被发现/连上
+//     才可能出声(2026-12-18 真机:混合组触发音流时全员离线,40s 后 HiVi 的 AirPlay 上电,
+//     但组目标不展开 → 从没给成员开过 airplay 唤醒窗 → MA 永远发现不了它)。
+//     能加入混合群组的协议只有 airplay / sendspin(DLNA 已禁止入组),DLNA 成员跳过。
+const WAKE_MIN_GAP_MS = 5_000; // 直连目标旧链路节流(避免叠加轰炸 mDNS)
+let lastWakeAt = 0;            // 进程级节流(多条音流共享)
+let airplayRescanBusy = false; // airplay 重扫的 in-flight 门
 let wakeLogged = false;        // 每次执行首轮打 info,之后降 debug(免得每 3s 刷屏)
 
-/** 目标需要哪条唤醒通道。group 只看**组内是否真有 sendspin 成员** ——
- *  组自己的 `available` 恒 true(不因成员掉线而不可用,故也不在等待里挂成员),
- *  但成员设备得先连上才可能出声,所以要按独立设备同一条通道去催。 */
-function wakeChannels(targets: Set<string>): { airplay: boolean } {
-  // [MA-Only 2026-12-10] sendspin 的发现/重拨随 native 运行时删除：MA 的 sendspin
-  // provider 自己维护设备在线态，本进程再催一遍只是空转（且会误报「插件未启用」）。
-  let airplay = false;
+interface FlowWakePlan {
+  /** 直连 airplay 目标:走旧的整机重扫入口(有 5s 节流)。 */
+  rescanAirplay: boolean;
+  /** 直连 dlna 目标:等待阶段需要刷新 DLNA 台账。 */
+  refreshDlna: boolean;
+  /** 需要定向开唤醒窗的成员:群组内 airplay/sendspin 成员 + 直连 sendspin 目标。 */
+  members: Array<{ kind: "airplay" | "sendspin"; target: string }>;
+}
+
+/** 把目标集合翻译成唤醒计划。组目标展开成员(只取能入组的 airplay/sendspin)。 */
+function buildWakePlan(targets: Set<string>): FlowWakePlan {
+  const plan: FlowWakePlan = { rescanAirplay: false, refreshDlna: false, members: [] };
+  const devices = getMaDeviceSync()?.currentDevices ?? [];
   for (const pid of targets) {
     const p = parsePeerId(pid);
     if (!p) continue;
-    if (p.kind === "airplay") airplay = true;
+    if (p.kind === "airplay") {
+      plan.rescanAirplay = true;
+      continue;
+    }
+    if (p.kind === "dlna") {
+      plan.refreshDlna = true;
+      continue;
+    }
+    if (p.kind === "sendspin") {
+      // 直连 sendspin:shim 按 client id / ws URL 重拨,传成员 id 即可。
+      plan.members.push({ kind: "sendspin", target: p.id });
+      continue;
+    }
+    if (p.kind !== "group") continue;
+    const group = getGroupManager().get(p.id);
+    for (const m of group?.memberIds ?? []) {
+      const ref = splitMemberId(m);
+      if (!ref) continue;
+      if (ref.kind === "airplay") {
+        // AirPlay 窗开在 MA universal player id 上(shim 自己按 protocol_parent_id
+        // 下钻到协议子播放器);快照里查不到时退回成员 id —— shim 找不到 player
+        // 会退回 provider 级 replay(全局重发现),仍能把刚上电的设备带回来。
+        const dev = devices.find((d) => d.kind === "airplay" && d.deviceId === ref.id);
+        plan.members.push({ kind: "airplay", target: dev?.maPlayerId || ref.id });
+      } else if (ref.kind === "sendspin") {
+        // Sendspin 必须传协议侧 client id(shim 的 get_client_url 只认 client id/ws URL),
+        // 不能用 universal `up...` id;快照 protocolId 优先,缺省用成员 id 本身(clientId)。
+        const dev = devices.find((d) => d.kind === "sendspin" && d.deviceId === ref.id);
+        plan.members.push({ kind: "sendspin", target: dev?.protocolId || ref.id });
+      }
+    }
   }
-  return { airplay };
+  // 同窗口(proto:target)去重,组内重复成员/多目标叠加时只开一次。
+  const seen = new Set<string>();
+  plan.members = plan.members.filter((m) => {
+    const key = `${m.kind}:${m.target}`;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+  return plan;
 }
 
-/** 主动唤醒目标设备(节流 + 非阻塞)。失败静默:下一轮还会来。 */
-async function wakeTargets(targets: Set<string>, flowName: string): Promise<void> {
-  const need = wakeChannels(targets);
-  if (!need.airplay) return;
-  const now = Date.now();
-  if (now - lastWakeAt < WAKE_MIN_GAP_MS) return;
-  lastWakeAt = now;
+/** 主动唤醒目标设备(成员窗口 await 下发;直连旧链路节流 + 非阻塞)。失败静默:下一轮还会来。 */
+async function wakeTargets(plan: FlowWakePlan, flowName: string): Promise<void> {
   const did: string[] = [];
-  if (need.airplay && !airplayRescanBusy) {
-    airplayRescanBusy = true;
-    void rescanAirPlayDevices()
-      .catch(() => { /* ignore */ })
-      .finally(() => { airplayRescanBusy = false; });
-    did.push("airplay 重扫");
+  if (plan.members.length > 0) {
+    const results = await Promise.allSettled(
+      plan.members.map((m) => wakeOnFlowWait(m.kind, m.target)),
+    );
+    const opened = results.filter((r) => r.status === "fulfilled" && r.value).length;
+    if (opened > 0) did.push(`成员唤醒×${opened}`);
+  }
+  if (plan.rescanAirplay) {
+    const now = Date.now();
+    if (now - lastWakeAt >= WAKE_MIN_GAP_MS) {
+      lastWakeAt = now;
+      if (!airplayRescanBusy) {
+        airplayRescanBusy = true;
+        void rescanAirPlayDevices()
+          .catch(() => { /* ignore */ })
+          .finally(() => { airplayRescanBusy = false; });
+        did.push("airplay 重扫");
+      }
+    }
   }
   if (did.length === 0) return;
   if (!wakeLogged) {
@@ -326,10 +370,17 @@ async function runInternal(flowId: string, baseUrl: string): Promise<void> {
   let online: string[] = [];
   wakeLogged = false; // 本次执行的首轮唤醒打 info,之后降 debug
   while (true) {
-    try { await refreshDevices(); } catch { /* 扫描失败下一轮重试 */ }
-    // 主动催一次 sendspin / airplay 的发现(见上方 wakeTargets 注释):
-    // 这两类设备的 peer 不靠 refreshDevices 更新,不催的话等待窗口内根本看不见它们。
-    await wakeTargets(declaredTargets, flow.name);
+    // 每轮重算唤醒计划:组员可能随时被用户编辑;设备快照也在变。
+    const plan = buildWakePlan(declaredTargets);
+    // DLNA 台账只在目标本身含 dlna 时才刷(MA-Only 下 refreshDlnaDevices 会开一个
+    // 30s DLNA 唤醒窗并阻塞最多 5s 等扫描结果 —— 组目标全是 airplay/sendspin 时
+    // 每轮空转它只会拖慢等待循环、对组员发现毫无帮助,还会刷无关的 DLNA 唤醒窗)。
+    if (plan.refreshDlna) {
+      try { await refreshDevices(); } catch { /* 扫描失败下一轮重试 */ }
+    }
+    // 主动催一次发现(见上方 wakeTargets 注释):混合群组按成员逐个开 airplay/sendspin
+    // 唤醒窗;直连 airplay 仍走旧重扫入口(5s 节流)。
+    await wakeTargets(plan, flow.name);
     // 目标解析:本机播放器对外只有 local:<userId>(临时端 ID 不外露),这里按该用户
     // 已注册的客户端实例解析成真实 peerId;客户端还没连上时保留原样下一轮再试。
     online = [...declaredTargets]

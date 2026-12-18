@@ -38,6 +38,10 @@ const H = vi.hoisted(() => ({
   checkThrows: false,       // 让目标判定抛错,验证 executeFlow 的兜底
   // ——— 群组替身(只给 wakeChannels 的组分支用)———
   groupMembers: [] as string[],
+  // ——— 混合群组定向唤醒(2026-12-18) ———
+  flowWakes: [] as string[],      // wakeOnFlowWait 收到的 `${kind}:${target}`
+  maDevices: [] as Array<{ kind: string; deviceId: string; maPlayerId: string; protocolId?: string; available?: boolean }>,
+  dlnaRefreshCalls: 0,
 }));
 
 vi.mock("../../src/services/playTarget.js", () => ({
@@ -62,7 +66,7 @@ vi.mock("../../src/services/peer.js", () => ({
   }),
 }));
 vi.mock("../../src/services/ma/dlnaDeviceView.js", () => ({
-  refreshDlnaDevices: async () => {},
+  refreshDlnaDevices: async () => { H.dlnaRefreshCalls += 1; },
   setDlnaVolume: async () => {},
 }));
 vi.mock("../../src/services/queueCompat.js", () => ({
@@ -89,6 +93,16 @@ vi.mock("../../src/services/ma/airplayDeviceView.js", () => ({
   hasAirPlayDevice: () => false,
   getAirPlayStatus: (id: string) => ({ available: false, name: id }),
 }));
+// 混合群组定向唤醒：flow 等待阶段把组内 airplay/sendspin 成员逐个交给 wakeOnFlowWait。
+vi.mock("../../src/services/ma/wake.js", () => ({
+  wakeOnFlowWait: async (kind: string, target: string) => {
+    H.flowWakes.push(`${kind}:${target}`);
+    return true;
+  },
+}));
+vi.mock("../../src/services/ma/runtime.js", () => ({
+  getMaDeviceSync: () => ({ currentDevices: H.maDevices }),
+}));
 
 vi.mock("../../src/services/plugin/fixedRecommend.js", () => ({
   isFixedRecommendPlaylist: () => false,
@@ -100,6 +114,7 @@ vi.mock("../../src/services/group/index.js", () => ({
     if (typeof m !== "string" || !m) return null;
     if (m.startsWith("group:") || m.startsWith("local:")) return null;
     if (m.startsWith("sendspin:")) return { kind: "sendspin", id: m.slice("sendspin:".length) };
+    if (m.startsWith("airplay:")) return { kind: "airplay", id: m.slice("airplay:".length) };
     if (m.startsWith("dlna:")) return { kind: "dlna", id: m.slice("dlna:".length) };
     return { kind: "dlna", id: m };
   },
@@ -176,6 +191,9 @@ beforeEach(() => {
   H.airplayThrows = false;
   H.airplayCalls = 0;
   H.groupMembers = [];
+  H.flowWakes.length = 0;
+  H.maDevices = [];
+  H.dlnaRefreshCalls = 0;
   // ⚠️ wakeTargets 有**进程级节流**(WAKE_MIN_GAP_MS = 5s,模块级 lastWakeAt)。
   // 上一条用例留下的时间戳会让本条一进来就被跳过 —— 那覆盖不到任何分支。
   // 这里只 fake Date、不动 setTimeout:时钟逐级前推(恒大于节流窗口),
@@ -287,5 +305,73 @@ describe("唤醒节流与日志降级(慢用例:真实时钟 + 受控 Date)", ()
     // 首条音流靠自己走到成功(它没有被第二条打断,也没被节流拖成 timeout)。
     const f1 = await awaitStatus("f-slow", 6_000);
     expect(`${f1.lastRunStatus}|${f1.lastRunError}`).toBe("success|");
+  });
+});
+
+describe("混合群组目标:把能入组的协议全部走 MA 唤醒链路(2026-12-18)", () => {
+  it("组内 airplay/sendspin 成员逐个开窗(airplay 用 maPlayerId、sendspin 用 clientId);DLNA 成员跳过且不刷 DLNA", async () => {
+    H.groupMembers = ["airplay:AA", "sendspin:CID1", "dlna:d1"];
+    H.maDevices = [
+      { kind: "airplay", deviceId: "AA", maPlayerId: "up-a", protocolId: "apaa", available: false },
+      { kind: "sendspin", deviceId: "CID1", maPlayerId: "up-s", protocolId: "CID1", available: false },
+    ];
+    seed("f-group-mixed", ["group:g1"]);
+    await executeFlow("f-group-mixed", "http://x");
+    const f = await awaitStatus("f-group-mixed");
+    expect(`${f.lastRunStatus}|${f.lastRunError}`).toBe("success|");
+
+    expect(H.flowWakes.sort()).toEqual(["airplay:up-a", "sendspin:CID1"]);
+    // 组目标不再走「重扫全部 AirPlay」旧入口，也不在等待阶段空转 DLNA 扫描
+    expect(H.airplayCalls).toBe(0);
+    expect(H.dlnaRefreshCalls).toBe(0);
+  });
+
+  it("成员不在 MA 快照 ⇒ 用成员自身 id 兜底开窗(airplay=member id、sendspin=clientId),不丢唤醒", async () => {
+    H.groupMembers = ["airplay:00AA11", "sendspin:CID2"];
+    H.maDevices = [];
+    seed("f-group-fallback", ["group:g1"]);
+    await executeFlow("f-group-fallback", "http://x");
+    await awaitStatus("f-group-fallback");
+
+    expect(H.flowWakes.sort()).toEqual(["airplay:00AA11", "sendspin:CID2"]);
+  });
+
+  it("等待多轮:成员未上线期间每轮都重新催(窗口续期/重开交给 wake.ts),上线后放行", async () => {
+    H.groupMembers = ["airplay:AA"];
+    H.maDevices = [
+      { kind: "airplay", deviceId: "AA", maPlayerId: "up-a", protocolId: "apaa", available: false },
+    ];
+    H.ready = false;
+    seed("f-group-wait", ["group:g1"], 0, 1);
+    await executeFlow("f-group-wait", "http://x");
+    await sleep(2300);
+    expect(getFlow("f-group-wait")?.lastRunStatus).toBe("waiting");
+    const mid = H.flowWakes.filter((w) => w === "airplay:up-a").length;
+    expect(mid).toBeGreaterThanOrEqual(2); // 每轮扫描都催一次
+
+    H.ready = true;
+    const f = await awaitStatus("f-group-wait", 6_000);
+    expect(`${f.lastRunStatus}|${f.lastRunError}`).toBe("success|");
+    expect(H.played).toContain("g1");
+  });
+
+  it("直连 dlna 目标仍然刷新 DLNA 台账,不发成员唤醒窗", async () => {
+    seed("f-dlna-refresh", ["dlna:kitchen"]);
+    await executeFlow("f-dlna-refresh", "http://x");
+    await awaitStatus("f-dlna-refresh");
+
+    expect(H.dlnaRefreshCalls).toBeGreaterThanOrEqual(1);
+    expect(H.flowWakes).toEqual([]);
+  });
+
+  it("直连 sendspin 目标也走唤醒窗(MA client id)", async () => {
+    H.maDevices = [
+      { kind: "sendspin", deviceId: "CID9", maPlayerId: "up-9", protocolId: "CID9", available: false },
+    ];
+    seed("f-spin-direct", ["sendspin:CID9"]);
+    await executeFlow("f-spin-direct", "http://x");
+    await awaitStatus("f-spin-direct");
+
+    expect(H.flowWakes).toEqual(["sendspin:CID9"]);
   });
 });

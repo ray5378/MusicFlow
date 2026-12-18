@@ -22,6 +22,9 @@ const log = createLogger("MA-Groups");
 const MAP_KEY_PREFIX = "ma.group.";
 const RESYNC_INTERVAL_MS = 30_000;
 
+/** 同组 ensure 单飞：状态轮询/起播/组对账并发进来时共享同一次对账，不叠发命令。 */
+const ensureInflight = new Map<string, Promise<string>>();
+
 type Rec = Record<string, unknown>;
 
 export interface MaGroupMember {
@@ -233,8 +236,20 @@ export async function sweepZombieMaGroups(client: MaApiClient): Promise<number> 
 /** 确保该 MusicFlow 组在 MA 里存在并和成员/名称/组音量一致；返回 MA 组 player id。
  *
  * 每次播放/音量操作都会调用：已存在时只做差异命令（无变化时零命令）。
- * 成员以 MusicFlow 为准（双向 diff），因为用户编辑组一定经过 GroupManager。 */
-export async function ensureMaGroupPlayer(groupId: string): Promise<string> {
+ * 成员以 MusicFlow 为准（双向 diff），因为用户编辑组一定经过 GroupManager。
+ * 同组并发调用走单飞（共享同一轮对账），避免状态轮询/起播/组对账叠发命令。 */
+export function ensureMaGroupPlayer(groupId: string): Promise<string> {
+  const existing = ensureInflight.get(groupId);
+  if (existing) return existing;
+  let p: Promise<string>;
+  p = ensureMaGroupPlayerInner(groupId).finally(() => {
+    if (ensureInflight.get(groupId) === p) ensureInflight.delete(groupId);
+  });
+  ensureInflight.set(groupId, p);
+  return p;
+}
+
+async function ensureMaGroupPlayerInner(groupId: string): Promise<string> {
   const group = getGroupManager().get(groupId);
   if (!group) throw new Error(`组不存在: ${groupId}`);
   const client = getMaClient();
@@ -258,6 +273,8 @@ export async function ensureMaGroupPlayer(groupId: string): Promise<string> {
     const currentMembers = (await readMaGroupMembers(client, saved.playerId)) ?? saved.members;
     // 离线成员不下发（对齐 Python `_resolve_ma_members(require_available=True)`）：
     // set_members 带不可用成员会被 MA 整条拒绝，连可加的成员也一起失败。
+    // 注意：不做「被拒成员冷却」—— 成员随时可能从 AUX/DLNA 切回 AirPlay 变成可并组，
+    // 冷却会吞掉这段实时性；重复下发由下面的单飞 + 只读轮询不走 ensure 收敛。
     const availableOf = new Map(members.map((m) => [m.maPlayerId, m.available]));
     const add = desired.filter(
       (id) => !currentMembers.includes(id) && availableOf.get(id) !== false,
@@ -281,13 +298,22 @@ export async function ensureMaGroupPlayer(groupId: string): Promise<string> {
         .command("players/cmd/group_volume", { player_id: saved.playerId, volume_level: group.volume })
         .catch((err: unknown) => log.warn("MA 组音量同步失败", { groupId, err: String(err) }));
     }
-    saveMapping(groupId, {
-      playerId: saved.playerId,
-      name: group.name,
-      members: desired,
-      pairs: members.map((m) => ({ memberId: m.memberId, maPlayerId: m.maPlayerId })),
-      volume: group.volume,
-    });
+    const nextPairs = members.map((m) => ({ memberId: m.memberId, maPlayerId: m.maPlayerId }));
+    const needSave =
+      saved.name !== group.name ||
+      saved.volume !== group.volume ||
+      saved.members.length !== desired.length ||
+      saved.members.some((id, i) => id !== desired[i]) ||
+      JSON.stringify(saved.pairs) !== JSON.stringify(nextPairs);
+    if (needSave) {
+      saveMapping(groupId, {
+        playerId: saved.playerId,
+        name: group.name,
+        members: desired,
+        pairs: nextPairs,
+        volume: group.volume,
+      });
+    }
     return saved.playerId;
   }
 

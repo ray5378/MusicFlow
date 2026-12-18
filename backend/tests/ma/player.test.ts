@@ -414,6 +414,28 @@ describe("createMaProtocolPlayer", () => {
     expect(state.unavailable).toBe(true);
   });
 
+  it("resolveReadTarget:只读状态轮询走轻量读目标,不触发 ensure/写对账", async () => {
+    runtime.client = fakeClient((name) => {
+      if (name === "players/get") return { player_id: "sync_9", state: "playing", elapsed_time: 5, available: true };
+      if (name === "player_queues/get") {
+        return { state: "playing", elapsed_time: 12, current_item: { duration: 180, streamdetails: { item_id: "u" } } };
+      }
+      return undefined;
+    });
+    const resolveTarget = vi.fn(async () => "sync_9");
+    const resolveReadTarget = vi.fn(async () => "sync_9");
+    const player = createMaProtocolPlayer("sendspin", "", { mint: () => "http://x/y" }, {
+      playerId: "group:g1",
+      resolveTarget,
+      resolveReadTarget,
+    });
+
+    const state = await player.pollState();
+    expect(state).toMatchObject({ playbackState: PlaybackState.PLAYING, position: 12, duration: 180 });
+    expect(resolveReadTarget).toHaveBeenCalledTimes(1);
+    expect(resolveTarget).not.toHaveBeenCalled();
+  });
+
   it("停/暂停/继续/音量映射到 players/cmd/*", async () => {
     runtime.client = fakeClient(() => undefined);
     const player = createMaProtocolPlayer("dlna", "study", { mint: () => "http://x/y" });

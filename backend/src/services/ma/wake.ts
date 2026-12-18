@@ -41,6 +41,8 @@ const AIRPLAY_PROBE_TTL_S = 30;
 const AIRPLAY_PROBE_MIN_MS = 60_000;
 /** 「重新扫描」的窗口：设备真不在时 shim 会按 5s 节拍连拨 30s，够它发现/上报。 */
 const SCAN_TTL_S = 30;
+/** 音流等待阶段的成员唤醒窗：与扫描同宽（30s），到期由等待循环下一轮重开。 */
+const FLOW_WAIT_TTL_S = 30;
 /** 扫描时逐台开窗的上限（airplay/sendspin）。dlna 是 provider 级 SSDP，只开一个。 */
 const SCAN_MAX_TARGETS = 8;
 /** 异常路径兜底：同时等待上线的目标数上限（正常只有个位数）。 */
@@ -57,6 +59,11 @@ export interface MaWakeDeviceView {
   kind: string;
   maPlayerId: string;
   available: boolean;
+  /** 协议子播放器 id（AirPlay `ap...` / Sendspin client id）；Sendspin 唤醒窗的
+   *  target 是它（shim 的 get_client_url 只认 client id / ws URL），关窗匹配时要用。 */
+  protocolId?: string;
+  /** 归一后的旧栈设备 id（Sendspin 即 client id）。 */
+  deviceId?: string;
 }
 
 const windows = new Map<string, WakeWindow>();
@@ -143,7 +150,7 @@ async function openWindow(
   kind: MaWakeKind,
   target: string,
   ttlS: number,
-  trigger: "stream" | "scan",
+  trigger: "stream" | "scan" | "flow",
 ): Promise<boolean> {
   if (unsupported) return false;
   const wanted = String(target || "").trim();
@@ -202,6 +209,32 @@ export async function wakeOnStreamStart(
   );
   if (view?.available) return false;
   return openWindow(kind, wanted, STREAM_TTL_S, "stream");
+}
+
+/** 音流等待阶段的成员保活唤醒窗：30s 一窗，活跃期内幂等（同一窗口不重复下发），
+ *  到期后由等待循环下一轮重开 —— 直到设备上线（syncMaWakes 会发 ttl_s=0 提前关窗）
+ *  或音流超时。
+ *
+ *  与 wakeOnStreamStart 的区别：
+ *  - **不走 60s 探测节流**：等待循环要持续覆盖「设备 40s 后才上电」的场景，60s 节流
+ *    会让 30s 窗口到期后空窗 30s；
+ *  - AirPlay 无论快照 available 与否都开窗（`available` 恒 true 不可信，必须定向探活）；
+ *  - Sendspin 按协议侧 client id 开窗（shim 的 `get_client_url` 只认 client id /
+ *    ws URL，传 universal `up...` 会被 shim 判「无法解析」直接关窗），快照已在线时跳过。
+ */
+export async function wakeOnFlowWait(kind: MaWakeKind, target: string): Promise<boolean> {
+  if (unsupported) return false;
+  const wanted = String(target || "").trim();
+  if (!wanted) return false;
+  if (kind !== "airplay") {
+    const view = getMaDeviceSync()?.currentDevices?.find(
+      (d) =>
+        d.kind === kind &&
+        (d.maPlayerId === wanted || d.protocolId === wanted || d.deviceId === wanted),
+    );
+    if (view?.available) return false;
+  }
+  return openWindow(kind, wanted, FLOW_WAIT_TTL_S, "flow");
 }
 
 /**
@@ -280,7 +313,10 @@ export function syncMaWakes(devices: readonly MaWakeDeviceView[]): void {
       continue;
     }
     const online = devices.some(
-      (d) => d.kind === win.kind && d.maPlayerId === win.target && d.available,
+      (d) =>
+        d.kind === win.kind &&
+        d.available &&
+        (d.maPlayerId === win.target || d.protocolId === win.target || d.deviceId === win.target),
     );
     if (!online) continue;
     windows.delete(key);

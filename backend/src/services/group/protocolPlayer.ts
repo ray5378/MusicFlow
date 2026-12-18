@@ -108,6 +108,13 @@ function createMaGroupPlayer(groupId: string): ProtocolPlayer {
     const { ensureMaGroupPlayer } = await import("../ma/groups.js");
     return ensureMaGroupPlayer(groupId);
   };
+  // 只读状态轮询(QueueController poll / 客户端 /status 轮询)优先读映射:已有 MA 组
+  // 就直接读真实状态,不每次 poll 都跑 ensureMaGroupPlayer(那会发 players/get×2,
+  // 并在成员差集未收敛时反复 set_members)。映射缺失(未起播/首次访问)才 ensure 一次。
+  const readTarget = async (): Promise<string> => {
+    const { getMaGroupPlayerId } = await import("../ma/groups.js");
+    return getMaGroupPlayerId(groupId) ?? ensureTarget();
+  };
 
   const source: MaPlaybackSource = {
     mint: async (item, baseUrl) => {
@@ -135,6 +142,7 @@ function createMaGroupPlayer(groupId: string): ProtocolPlayer {
   return createMaProtocolPlayer("sendspin", "", source, {
     playerId: `group:${groupId}`,
     resolveTarget: ensureTarget,
+    resolveReadTarget: readTarget,
     groupVolume: true,
   });
 }

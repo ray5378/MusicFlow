@@ -7,6 +7,7 @@ const runtime = vi.hoisted(() => ({
 }));
 
 const store = vi.hoisted(() => new Map<string, string>());
+const writes = vi.hoisted(() => ({ count: 0 }));
 
 const groups = vi.hoisted(() => {
   const map = new Map<string, unknown>();
@@ -28,6 +29,7 @@ vi.mock("../../src/services/ma/runtime.js", () => ({
 vi.mock("../../src/services/settings.js", () => ({
   getSetting: (key: string, def = "") => store.get(key) ?? def,
   setSetting: (key: string, value: string) => {
+    writes.count += 1;
     store.set(key, value);
   },
 }));
@@ -60,6 +62,7 @@ function fakeClient(handler: (name: string, args: Record<string, unknown>) => un
 
 beforeEach(() => {
   store.clear();
+  writes.count = 0;
   groups.map.clear();
   groups.map.set("g1", {
     id: "g1",
@@ -179,6 +182,46 @@ describe("ensureMaGroupPlayer", () => {
     runtime.client = fakeClient(() => undefined);
     await expect(ensureMaGroupPlayer("g2")).rejects.toThrow(/没有 MA 可识别/);
     expect(runtime.client!.command).not.toHaveBeenCalled();
+  });
+
+  it("并发调用同一组 ⇒ 单飞合并(建组命令只发一次)", async () => {
+    runtime.client = fakeClient((name) =>
+      name === "players/create_group_player"
+        ? new Promise((resolve) => setTimeout(() => resolve({ player_id: "sync_1" }), 30))
+        : undefined,
+    );
+    const [a, b] = await Promise.all([ensureMaGroupPlayer("g1"), ensureMaGroupPlayer("g1")]);
+    expect(a).toBe("sync_1");
+    expect(b).toBe("sync_1");
+    expect(
+      runtime.client!.command.mock.calls.filter(([n]) => n === "players/create_group_player"),
+    ).toHaveLength(1);
+  });
+
+  it("成员/名称/音量/映射都没变 ⇒ 不再重复写 settings", async () => {
+    store.set(
+      "ma.group.g1",
+      JSON.stringify({
+        playerId: "sync_9",
+        name: "全屋",
+        members: ["up-s", "up-a"],
+        pairs: [
+          { memberId: "sendspin:s1", maPlayerId: "up-s" },
+          { memberId: "airplay:AA", maPlayerId: "up-a" },
+        ],
+        volume: 20,
+      }),
+    );
+    runtime.client = fakeClient((name) => {
+      if (name === "players/get") return { player_id: "sync_9", group_members: ["up-s", "up-a"] };
+      return undefined;
+    });
+
+    await ensureMaGroupPlayer("g1");
+    expect(writes.count).toBe(0);
+
+    await ensureMaGroupPlayer("g1");
+    expect(writes.count).toBe(0);
   });
 });
 

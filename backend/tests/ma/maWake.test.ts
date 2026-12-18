@@ -10,6 +10,8 @@ interface View {
   kind: string;
   maPlayerId: string;
   available: boolean;
+  protocolId?: string;
+  deviceId?: string;
 }
 
 const runtime = vi.hoisted(() => ({
@@ -33,6 +35,7 @@ import {
   rescanWithWake,
   syncMaWakes,
   WAKE_COMMAND,
+  wakeOnFlowWait,
   wakeOnScan,
   wakeOnStreamStart,
 } from "../../src/services/ma/wake.js";
@@ -129,6 +132,71 @@ describe("wakeOnStreamStart:音流触发才开窗", () => {
     vi.setSystemTime(new Date("2026-12-08T23:41:05+08:00"));
     expect(await wakeOnStreamStart("airplay", "up-b", { probe: true })).toBe(true);
     expect(client.command).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("wakeOnFlowWait:音流等待阶段按成员保活唤醒窗口", () => {
+  it("AirPlay:即便快照 available=true 也开 30s 窗(available 不可信);活跃期内不重复下发", async () => {
+    setDevices([{ kind: "airplay", maPlayerId: "up-b", available: true }]);
+    const client = runtime.client as { command: ReturnType<typeof vi.fn> };
+
+    expect(await wakeOnFlowWait("airplay", "up-b")).toBe(true);
+    expect(calls(client)[0]).toEqual({ proto: "airplay", target: "up-b", ttl_s: 30 });
+
+    // 等待循环下一轮(仍在 30s 活跃窗内)不再打第二条命令
+    expect(await wakeOnFlowWait("airplay", "up-b")).toBe(true);
+    expect(client.command).toHaveBeenCalledTimes(1);
+  });
+
+  it("AirPlay:没有 60s 探测节流,窗口到期后下一轮立即重开(等待期间持续催发现)", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-18T20:00:00+08:00"));
+    setDevices([{ kind: "airplay", maPlayerId: "up-b", available: false }]);
+    const client = runtime.client as { command: ReturnType<typeof vi.fn> };
+
+    expect(await wakeOnFlowWait("airplay", "up-b")).toBe(true);
+    expect(client.command).toHaveBeenCalledTimes(1);
+
+    // 只过 35s(仍落在 wakeOnStreamStart 的 60s 探测节流窗内)——flow 等待必须能重开
+    vi.setSystemTime(new Date("2026-12-18T20:00:35+08:00"));
+    expect(await wakeOnFlowWait("airplay", "up-b")).toBe(true);
+    expect(client.command).toHaveBeenCalledTimes(2);
+  });
+
+  it("Sendspin:target 传协议侧 client id(不是 universal id),开 30s 窗", async () => {
+    setDevices([
+      { kind: "sendspin", deviceId: "CID1", protocolId: "CID1", maPlayerId: "up-s", available: false },
+    ]);
+    const client = runtime.client as { command: ReturnType<typeof vi.fn> };
+
+    expect(await wakeOnFlowWait("sendspin", "CID1")).toBe(true);
+    expect(calls(client)[0]).toEqual({ proto: "sendspin", target: "CID1", ttl_s: 30 });
+  });
+
+  it("Sendspin:快照已 available → 不开窗(已连着,别重复拨号)", async () => {
+    setDevices([
+      { kind: "sendspin", deviceId: "CID1", protocolId: "CID1", maPlayerId: "up-s", available: true },
+    ]);
+    const client = runtime.client as { command: ReturnType<typeof vi.fn> };
+
+    expect(await wakeOnFlowWait("sendspin", "CID1")).toBe(false);
+    expect(client.command).not.toHaveBeenCalled();
+  });
+
+  it("Sendspin 上线(按 protocolId/deviceId 匹配) ⇒ syncMaWakes 也能提前关窗", async () => {
+    setDevices([
+      { kind: "sendspin", deviceId: "CID1", protocolId: "CID1", maPlayerId: "up-s", available: false },
+    ]);
+    const client = runtime.client as { command: ReturnType<typeof vi.fn> };
+    await wakeOnFlowWait("sendspin", "CID1");
+
+    syncMaWakes([
+      { kind: "sendspin", deviceId: "CID1", protocolId: "CID1", maPlayerId: "up-s", available: true },
+    ] as never);
+    await flush();
+
+    expect(calls(client)[1]).toEqual({ proto: "sendspin", target: "CID1", ttl_s: 0 });
+    expect(activeMaWakes()).toEqual([]);
   });
 });
 

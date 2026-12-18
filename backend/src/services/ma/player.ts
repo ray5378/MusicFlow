@@ -50,6 +50,9 @@ export interface MaPlayerOptions {
   playerId?: string;
   /** 每次操作现解析 MA player/queue id（组用：确保 MA 组存在并返回组 id）。 */
   resolveTarget?: () => Promise<string>;
+  /** 只读状态轮询专用解析器（组用：优先读映射，不每次 poll 都 ensure/对账；
+   *  缺映射时才回落 ensure）。缺省 = 与 resolveTarget 同源。 */
+  resolveReadTarget?: () => Promise<string>;
   /** 组音量必须走 `group_volume`（MA 2.10 组播放器 volume_set 是 no-op）。 */
   groupVolume?: boolean;
 }
@@ -761,7 +764,10 @@ export function createMaProtocolPlayer(
 
     async pollState(): Promise<PlayerState> {
       // P2 纯抽取：状态解析已移到 playerStatus.ts，此处仅保留协议 player 的 target 解析。
-      return readMaPlayerStatus({ playerId, resolveTarget: targetOf });
+      return readMaPlayerStatus({
+        playerId,
+        resolveTarget: options.resolveReadTarget ?? targetOf,
+      });
     },
   };
 }
