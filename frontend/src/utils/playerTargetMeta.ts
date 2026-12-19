@@ -103,3 +103,24 @@ export function hasTargetCapability(p: PeerMetaLike | null | undefined, cap: str
   const caps = peerTargetMeta(p).capabilities;
   return caps.length === 0 || caps.includes(cap);
 }
+
+/** 流转播放选择器行所需的最小字段(peer 行 + meta)。 */
+export interface SwitcherPeerLike extends PeerMetaLike {
+  peerId?: string;
+  available?: boolean;
+}
+
+/**
+ * 「流转播放」选择器是否展示该行(与 HA 卡片同口径:只列在线的播放目标)。
+ *   · 在线(available !== false)的设备/客户端 → 展示;
+ *   · 离线的设备 / 别的本机实例 → 隐藏;
+ *   · 例外两处恒展示:①「自己那条」本机(ownPeerId,Web 播放器 UI 的落点);
+ *     ② 群组(容器,成员全离线/空组也要能点进去管理成员)。
+ * 数据层 peers 仍保留离线行(管理页照常显示「离线」),只在这里收窄选择器视图。
+ */
+export function isVisibleInSwitcher(p: SwitcherPeerLike | null | undefined, ownPeerId: string): boolean {
+  if (!p) return false;
+  if (ownPeerId && p.peerId === ownPeerId) return true;
+  if (peerTargetMeta(p).protocol === "group") return true;
+  return p.available !== false;
+}

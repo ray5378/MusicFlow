@@ -6,7 +6,7 @@
         v-for="p in playerStore.peersForSwitcher"
         :key="p.peerId"
         class="psw-item"
-        :class="{ active: p.peerId === playerStore.currentPeerId, unavailable: !p.available, managing: groupManageId === p.peerId }"
+        :class="{ active: p.peerId === playerStore.currentPeerId, managing: groupManageId === p.peerId }"
         @click="pick(p)"
       >
         <MfIcon :name="metaOf(p).icon" class="psw-icon" />
@@ -14,7 +14,6 @@
           <div class="psw-name">
             {{ playerStore.peerDisplayName(p) }}
             <span class="peer-kind-tag" :class="{ 'peer-self-tag': playerStore.isSelfPeer(p) }">{{ kindLabel(p) }}</span>
-            <span v-if="!p.available" class="psw-offline">{{ t('layout.offline') }}</span>
           </div>
           <div class="psw-meta">
             <span v-if="isGroupPeer(p) && groupManageId === p.peerId">{{ t('layout.groupManaging', { name: playerStore.peerDisplayName(p) }) }}</span>
@@ -39,7 +38,7 @@
         >✓</span>
         <MfIcon name="Check" v-if="p.peerId === playerStore.currentPeerId && !(groupManageId && checkable(p))" class="psw-check" />
       </div>
-      <div v-if="playerStore.peers.length === 0" class="psw-empty">{{ t('layout.noPeerAvailable') }}</div>
+      <div v-if="playerStore.peersForSwitcher.length === 0" class="psw-empty">{{ t('layout.noPeerAvailable') }}</div>
     </div>
     <div class="psw-scan">
       <el-button size="small" :loading="scanning" @click="runScan">
@@ -199,18 +198,12 @@ async function runScan() {
     .psw-name { color: var(--mf-red-text); }
     .psw-icon { color: var(--mf-red-text); }
   }
-  &.unavailable { opacity: 0.55; }
   .psw-icon { font-size: 18px; color: var(--fnos-text-tertiary); flex-shrink: 0; }
   .psw-info { flex: 1; min-width: 0;
     .psw-name {
       font-size: 14px; font-weight: 500;
       display: flex; align-items: center; gap: 6px;
       white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
-    }
-    .psw-offline {
-      font-size: 11px; color: var(--fnos-text-primary);
-      background: var(--mf-fill-5); border-radius: 8px;
-      padding: 0 6px;
     }
     .peer-kind-tag {
       font-size: 10px; color: var(--fnos-text-tertiary);

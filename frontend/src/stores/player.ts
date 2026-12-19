@@ -15,7 +15,7 @@ import { prefetchEnabled, prefetchNext, resetPrefetch, takePrefetched } from "@/
 import { alignSeekSeconds } from "@/utils/seekGranularity";
 import { adoptPolledPosition } from "@/utils/pollPosition";
 import { newStallState, tickStallWatchdog } from "@/utils/stallWatchdog";
-import { peerTargetMeta } from "@/utils/playerTargetMeta";
+import { peerTargetMeta, isVisibleInSwitcher } from "@/utils/playerTargetMeta";
 import { gt } from "@/locales";
 
 /**
@@ -1960,6 +1960,7 @@ export const usePlayerStore = defineStore("player", () => {
           firstRestored = true;
         }
       }
+      ensureCurrentPeerVisible();
     } catch {}
   }
 
@@ -2251,7 +2252,9 @@ export const usePlayerStore = defineStore("player", () => {
    *  removeRemoteState):不清理的话,那台客户端残留的 2s status 轮询 + 250ms
    * 插值 tick 会一直空转,UI 也停在一个已经下线的目标上。
    *  客户端实例不能像 DLNA 那样直接删行(「自己那条」必须恒在),故这里只负责
-   *  「控制目标」与「轮询」两侧的收尾,不走删行。 */
+   *  「控制目标」与「轮询」两侧的收尾,不走删行。
+   *  注:refreshPeers() 末尾的 ensureCurrentPeerVisible() 已按同一口径兜底
+   *  (切下一台在线目标,无则回本机);这里保留为兜底,防止列表拉取异常时漏处理。 */
   function dropCurrentIfStaleLocal(): void {
     const cur = peers.value.find((p: any) => p.peerId === currentPeerId.value);
     if (!cur || !isStaleLocalPeer(cur)) return;
@@ -2304,22 +2307,38 @@ export const usePlayerStore = defineStore("player", () => {
       .map((p) => (overrides[p.peerId] ? { ...p, name: overrides[p.peerId] } : p));
   }
 
-  // ==================== 切换器视图:按 meta.order 排序 + 本机置顶 ====================
+  // ==================== 切换器视图:只列在线目标 + 按 meta.order 排序 + 本机置顶 ====================
   // 排序唯一来源是服务端 `meta.order`(本机 0 / 群组 10 / 设备 20+),不再写协议判断。
   // 「自己那条」仍强制置顶(与「本机」角标一起构成视角标识);sort 稳定,
   // 同 order 的多台设备保持后端顺序。
   //
-  // 离线设备(含别的本机实例)**一律保留**在切换器里并打「离线」标记,不再剪掉:
-  // 服务端对 local 只标 available=false、不删行(「自己那条」必须恒在,它是播放器
-  // UI 的落点,见 WS 的 peer_unavailable 分支),这里也就没有理由再筛掉别的离线实例。
+  // 与 HA 卡片的流转播放同口径:只展示**在线**(available !== false)的目标,
+  // 离线设备 / 离线客户端一律不出现在选择器里(数据层 peers 仍保留离线行,管理页照常
+  // 显示「离线」标记)。例外两处恒保留:①「自己那条」本机(Web 播放器 UI 的落点);
+  // ② 群组(容器,成员全离线/空组也要能点进去管理成员)。判定收口在 isVisibleInSwitcher。
   const peersForSwitcher = computed(() => {
-    const list = [...(peers.value || [])];
-    list.sort((a: any, b: any) => peerTargetMeta(a).order - peerTargetMeta(b).order);
     const own = localPeerId.value;
+    const list = [...(peers.value || [])].filter((p: any) => isVisibleInSwitcher(p, own));
+    list.sort((a: any, b: any) => peerTargetMeta(a).order - peerTargetMeta(b).order);
     const i = list.findIndex((p: any) => p.peerId === own);
     if (i <= 0) return list;
     return [list[i], ...list.slice(0, i), ...list.slice(i + 1)];
   });
+
+  /** 当前受控目标已离线(不在切换器可见列表)时的保底:自动切到下一台在线目标,
+   *  没有则回本机并清掉偏好。refreshPeers / peer_snapshot / peer_unavailable 共用。 */
+  function ensureCurrentPeerVisible(): void {
+    const cur = currentPeerId.value;
+    if (!cur || cur === localPeerId.value) return;
+    const visible = peersForSwitcher.value;
+    if (visible.some((p: any) => p.peerId === cur)) return;
+    removeRemoteState(cur);
+    const next = visible.find((p: any) => p.available !== false && p.peerId !== localPeerId.value);
+    if (next) { void switchPeer(next.peerId).catch(() => {}); return; }
+    currentPeerId.value = localPeerId.value;
+    localStorage.removeItem(PREFERRED_PEER_KEY);
+    resyncVolumeForPeer(localPeerId.value);
+  }
 
   /** 切换器一行的显示名(优先级:**用户改名 > 设备名片 > 上报名 > 兜底**):
    *  - 非本机 peer → 设备名(name,已套用用户改名);
@@ -2406,6 +2425,7 @@ export const usePlayerStore = defineStore("player", () => {
           lastActiveAt: Date.now(),
         });
       }
+      ensureCurrentPeerVisible();
     } catch {}
   }
 
@@ -2633,6 +2653,7 @@ export const usePlayerStore = defineStore("player", () => {
             && (msg.peers || []).some((p: any) => p.kind !== "local" && p.queue?.isActive && !remoteStates.has(p.peerId))) {
             void restoreCast().catch(() => {});
           }
+          ensureCurrentPeerVisible();
           break;
         case "playlist_appended":
           playlistAppended.value = {
@@ -2659,31 +2680,23 @@ export const usePlayerStore = defineStore("player", () => {
             // 本机实例(客户端 / 网页):**不删行**,只标离线。
             // 「自己那条」必须恒在(删了播放器 UI 会失去落点);管理页的
             // 「客户端」模块仍列出该行并打「离线」标签(与 DLNA 区块一致),
-            // 只有「流转播放」的选择器(peersForSwitcher)会剪掉**别的**离线客户端。
+            // 「流转播放」的选择器(peersForSwitcher)只列在线目标(自己那条与群组除外)。
             // 重新心跳/注册时由 peer_available 把状态置回。
             const pid = normPeerId(p.peerId || "");
             const i = peers.value.findIndex(x => x.peerId === pid);
             if (i >= 0) peers.value[i] = { ...peers.value[i], available: false };
+            ensureCurrentPeerVisible();
             break;
           }
           // 离线设备**不再删行**:与上面的 local 分支一致,只把该 peer 标成
-          // available=false 留在列表里(常驻可见,由 UI 打「离线」标记);
+          // available=false 留在列表里(管理页照常显示,由 UI 打「离线」标记);
           // 重新上线由 peer_available / peer_registered 把状态置回。
           {
             const i = peers.value.findIndex(x => x.peerId === p.peerId);
             if (i >= 0) peers.value[i] = { ...peers.value[i], available: false };
           }
           // 当前播放设备离线 → 自动切换到下一个**在线**设备;无在线则回本机。
-          if (currentPeerId.value === p.peerId) {
-            const next = peers.value.find(x => x.available && x.peerId !== localPeerId.value);
-            if (next) void switchPeer(next.peerId).catch(() => {});
-            else {
-              currentPeerId.value = localPeerId.value;
-              // 无在线设备可切、自动回本机:与显式回本机同样清掉偏好。
-              localStorage.removeItem(PREFERRED_PEER_KEY);
-              resyncVolumeForPeer(localPeerId.value);
-            }
-          }
+          ensureCurrentPeerVisible();
           // 回收离线设备残留的 RemoteState(pollTimer 2s + tickTimer 250ms),
           // 与 castClearQueue/stopCast 同款清理,避免定时器永久空转与状态泄漏。
           // 设备重新上线/再次投屏时 ensureRemoteState 自动重建,无需保留。
