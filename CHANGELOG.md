@@ -2,6 +2,26 @@
 
 本文件记录各版本的主要变更。版本号遵循语义化版本，仅在打 `vX.Y.Z` tag 时由 CI 构建并发布（产物：Docker 镜像）。
 
+## [5.2.8] - 2026-12-19
+
+### Fix 前端「流转播放」只列在线播放器（与 HA 卡片同口径）
+
+- **问题**：Web 端流转播放选择器列出全部 peer，离线设备/已退出的客户端实例仍在列表里（仅打「离线」角标），与 HA 卡片「只显示可用目标」的行为不一致。
+- **修复**：
+  - 新增 `frontend/src/utils/playerTargetMeta.ts` 的 `isVisibleInSwitcher(p, ownPeerId)`：自己那条本机与群组恒保留，其余目标仅 `available !== false` 才展示。
+  - `frontend/src/stores/player.ts`：`peersForSwitcher` 先按该规则过滤再排序/本机置顶；新增 `ensureCurrentPeerVisible()`，当前受控目标不在可见列表时清掉其 RemoteState 并自动切到下一台在线目标，无则回本机并清除偏好；已在 `refreshPeers` / `peer_snapshot` / `peer_unavailable` / `restoreCast` 后统一调用。
+  - `frontend/src/components/PlayerSwitcher.vue`：移除离线角标与 `unavailable` 样式，空态按 `peersForSwitcher.length === 0` 判断。
+- **测试**：新增 `frontend/src/utils/playerTargetMeta.test.ts` 7 例；前端 vitest 4 文件 36 例全过，`vue-tsc --noEmit`、`npm run build`、B10 边界守卫均通过。
+
+### Style 浅色/暗色玻璃皮肤改为毛玻璃（backdrop-filter）并上调可读性
+
+- **问题**：浅色玻璃面板不透明度偏低且无背景模糊，下层专辑封面/页面文字直接透出，播放条与卡片文字看不清；暗色玻璃同样缺少毛玻璃质感。
+- **修改**：`frontend/src/assets/styles/themes.scss`
+  - `dark-glass` / `light-glass` 新增 `--mf-glass-blur`（`blur(24px) saturate(160%/170%)`），简洁皮肤保持 `none`；第 8 节仅对叠加在内容之上的面板（侧栏、播放条/移动播放条、移动顶栏、队列及按钮、`.fnos-glass*`、上下文菜单、action sheet、Element Plus 弹层/菜单/对话框/抽屉/消息）启用 `-webkit-backdrop-filter` + `backdrop-filter`。
+  - 面板透明度调整为毛玻璃档位：暗色玻璃 `glass-bg .56 / glass-panel .62 / sidebar .58 / player .60 / queue .68 / popover .78`；浅色玻璃 `surface-1/2/3 .64/.74/.84、glass-bg .56、glass-panel .64、solid .88、input .72、cover-info .72/.90、sidebar .60、player .66、queue .74、popover .84`。
+  - `frontend/src/views/Settings/index.vue`：主题预览卡片同步加入 `backdrop-filter` 与对应透明度。
+- **验证**：`vue-tsc --noEmit`、`npm run build` 通过；240 容器实际下发 CSS 已核对各皮肤变量生效。
+
 ## [5.2.7] - 2026-12-19
 
 ### Fix 插件市场安装/升级兼容 BusyBox tar（Alpine 镜像）
