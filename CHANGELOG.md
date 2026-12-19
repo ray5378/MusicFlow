@@ -2,6 +2,18 @@
 
 本文件记录各版本的主要变更。版本号遵循语义化版本，仅在打 `vX.Y.Z` tag 时由 CI 构建并发布（产物：Docker 镜像）。
 
+## [5.2.12] - 2026-12-19
+
+### Perf 批量任务新增 host.sources.completeBatch，降低后台资源占用
+
+- **新增批量补全宿主 API**（`backend/src/plugins/discovery.ts`、`sandbox.ts`、`sandboxWorker.ts`）：`host.sources.completeBatch(list)` 入参/返回等长，搜索仍串行（不抬高上游并发），命中候选按 provider 合并为一次 `importOnlineSongs` 批量入库，替代逐首「宿主 RPC + 单曲入库」。
+  - 指纹直查前先收集全部待补全指纹，按 500 条一组批量 `IN` 查询，避免逐条 SELECT 打满 SQLite。
+  - 同一 provider 连续 5 次搜索抛错后本轮熔断跳过剩余条目，且不写负缓存，下一轮可重试。
+- **自动匹配/跨核实异常保护**（`backend/src/services/source/online/match.ts`）：`matchUnmatchedPlaylistEntries` 与 `crossVerifySongs` 搜索调用加 `try/catch` 并加连续 5 次搜索失败熔断，避免单条异常拖垮整批；熔断只影响当前轮，不污染负缓存。
+- **文档与守卫**：`docs/PLUGIN_DEV.md` 补充 `completeBatch` 说明；新增 `backend/scripts/check-batch-complete.mjs` 并在 `ci.yml` 增加 `batch-complete-guard` 作业，锁定宿主接线、内置插件批量路径并带反例自测。
+- **测试**：`batchOptimizeHost.test.ts`（8 例）与 `match.test.ts`（15 例）覆盖批量补全、批量指纹、熔断与不写负缓存；相关 6 个测试文件 154 例全部通过。
+- **配套外置插件**（`MusicFlow-plugins` 独立仓库）：9 个榜单/推荐插件（`qq-chart` 1.8.2、`netease-chart` 1.8.2、`kugou-chart` 1.8.2、`kuwo-chart` 1.0.2、`migu-chart` 1.0.2、`soda-chart` 1.0.2、`huawei-chart` 1.2.4、`apple-music` 1.1.2、`daily-rec-platform` 1.2.2）改用 `completeBatch` 并保留旧宿主回退；移除 lastfm、listenbrainz 插件；插件仓新增 `scripts/batch-complete-check.mjs` 接入 CI 与发布流程，强制批量场景使用 `completeBatch`。
+
 ## [5.2.11] - 2026-12-19
 
 ### Fix 首页性能守卫适配公用歌单卡片
