@@ -2,6 +2,13 @@
 
 本文件记录各版本的主要变更。版本号遵循语义化版本，仅在打 `vX.Y.Z` tag 时由 CI 构建并发布（产物：Docker 镜像）。
 
+## [5.2.11] - 2026-12-19
+
+### Fix 首页性能守卫适配公用歌单卡片
+
+- `backend/scripts/check-home-perf.mjs`：封面懒加载断言从「Home 里直接写 img/v-lazy-cover/fetchpriority」改为同时校验 Home 的 `lazy-cover` / `fetch-priority` / `cover-src` props 与 `PlaylistCard.vue` 内部的 `v-lazy-cover` / `:src` / `fetchpriority` 透传，避免重构后守卫误报或静默失效。
+- 验证：守卫本地 84 条断言全部通过，`vue-tsc --noEmit` 与 `npm run build` 通过。
+
 ## [5.2.10] - 2026-12-19
 
 ### Fix 公用歌单卡片兼容首页封面 e2e 选择器
