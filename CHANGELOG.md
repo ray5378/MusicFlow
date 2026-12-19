@@ -2,6 +2,20 @@
 
 本文件记录各版本的主要变更。版本号遵循语义化版本，仅在打 `vX.Y.Z` tag 时由 CI 构建并发布（产物：Docker 镜像）。
 
+## [5.2.9] - 2026-12-19
+
+### Refactor 歌单卡片抽成公用组件（首页与歌单页同一套）
+
+- 新增 `frontend/src/components/PlaylistCard.vue`：统一封面、标题/副标题、平台角标、悬浮播放按钮、占位骨架、静态阴影（`0 4px 16px rgba(0,0,0,.25)`）与悬停动效；提供 `cover-start` / `badge` / `cover-overlay` / `title-extra` / `meta` / `meta-extra` / `corner` 插槽。
+- `Home/index.vue`：固定推荐、随机歌单、推荐分区、占位骨架全部改用 `PlaylistCard`，移除重复 `.card*` 样式。
+- `Playlists/index.vue`：本地/远程/聚合/占位全部改用 `PlaylistCard`；修复封面底部被文字区渐变底色层遮盖的问题（去掉 `.playlist-info` 的负 margin 与渐变底，改为与首页一致的独立上下排列），保留歌单页特有的菜单、来源角标与收藏样式。
+
+### Style 暗色/浅色玻璃毛玻璃进一步提升透明度
+
+- `themes.scss`：`dark-glass` 调为 `glass-bg .30 / glass-panel .36 / sidebar .32 / player .34 / queue .42 / popover .52`、`blur(28px) saturate(180%)`；`light-glass` 调为 `surface-1/2/3 .38/.48/.60`、`glass-bg .30`、`glass-panel .36`、`solid .68`、`input .50`、`cover-info .46/.70`、`sidebar .34`、`player .40`、`queue .48`、`popover .58`、`blur(28px) saturate(190%)`。
+- `Settings/index.vue`：主题预览卡片透明度同步调整。
+- 验证：`vue-tsc --noEmit` 通过、`npm run build` 成功；240 实际下发 CSS 已核对两套皮肤变量生效。
+
 ## [5.2.8] - 2026-12-19
 
 ### Fix 前端「流转播放」只列在线播放器（与 HA 卡片同口径）
