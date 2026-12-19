@@ -210,6 +210,18 @@ jobs:
       - name: 校验预热器接线/TTL 过滤/单飞共享、聚合接口复用与权限、懒加载与尺寸、在途去重、首屏外呼分层
         run: node backend/scripts/check-home-perf.mjs
 
+  # 批量补全契约守卫(2026-12-19):榜单/推荐/歌单导入这类批量任务必须走
+  # host.sources.completeBatch(串行搜索 + 命中合并一次批量入库),禁止逐首
+  # host.sources.complete/importOnlineSong(;主仓库同时锁宿主接线与内置插件批量路径,
+  # 并带反例夹具自测证明守卫不会空转。零依赖 node 脚本,秒级完成。
+  batch-complete-guard:
+    name: 批量补全契约守卫(宿主 completeBatch 接线 + 内置插件批量路径)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: 校验宿主 completeBatch 接线、内置插件批量路径与反例自测
+        run: node backend/scripts/check-batch-complete.mjs
+
   # 列表接口懒加载与索引纪律守卫(2026-12-08)。
   # 事故背景:2026-11-13 df4475d1 给 buildSongsPage 的 WHERE 加了 kind='music'
   # 分区过滤,使 2026-08-20 e0171a8d 为无限滚动补的 idx_songs_title 失宠 ——
