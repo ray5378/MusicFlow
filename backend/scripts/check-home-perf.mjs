@@ -45,6 +45,7 @@ const FAVORITES = "frontend/src/stores/favorites.ts";
 const MAIN = "frontend/src/main.ts";
 const LAZYCOVER = "frontend/src/directives/lazyCover.ts";
 const HOME = "frontend/src/views/Home/index.vue";
+const PLAYLIST_CARD = "frontend/src/components/PlaylistCard.vue";
 const MAINLAYOUT = "frontend/src/layouts/MainLayout.vue";
 
 const errors = [];
@@ -237,20 +238,28 @@ mustMatch(
   /rootMargin: "200px"/,
   "lazyCover 的 rootMargin 必须保留（提前一屏预载；改成 0 会在快速滚动时出现空白）",
 );
-mustCountRawExact(HOME, /v-lazy-cover=/g, 1, "首页仅下半屏 1 处封面走 v-lazy-cover（首屏顶部 2 处已改 eager 高优先级；平台精选分区已移除）");
+// 2026-12-19：封面卡片抽成 PlaylistCard 后，首页不再直接写 img/v-lazy-cover，
+// 改为传 lazy-cover / fetch-priority / cover-src props；这里同时锁住两侧：
+//   - 首页按 props 声明首屏 eager / 下半屏懒加载的语义；
+//   - 公用组件内部确实把 props 落到 v-lazy-cover、:src、fetchpriority 上，
+//     避免「props 写了但组件没接」导致静默退化。
+mustCountRawExact(HOME, /lazy-cover/g, 1, "首页仅下半屏 1 处封面走 PlaylistCard 的 lazy-cover（首屏顶部 2 处已改 eager 高优先级）");
 mustCountRawExact(
   HOME,
-  /fetchpriority="high"/g,
+  /fetch-priority="high"/g,
   2,
-  "首屏顶部两处封面（固定卡 + 并排随机）必须 eager + fetchpriority=\"high\"：若退回低优先级，浏览器会把它们排在页面的 XHR 之后，用户看到「卡片出来了、封面迟迟不显示」",
+  "首屏顶部两处封面（固定卡 + 并排随机）必须传 fetch-priority=\"high\"：若退回低优先级，浏览器会把它们排在页面的 XHR 之后，用户看到「卡片出来了、封面迟迟不显示」",
 );
 mustCountRawExact(
   HOME,
-  /:src="cover\(/g,
-  2,
-  "首屏顶部两处封面必须直接绑定 :src（走 eager 即时发请求，不再等 IntersectionObserver 回调才赋 src）",
+  /:cover-src="/g,
+  3,
+  "首页三处封面卡片必须直接绑定 :cover-src（组件内部走 eager 即时发请求，不再等 IntersectionObserver 回调才赋 src）",
 );
-mustCountRawExact(HOME, /fetchpriority="low"/g, 1, "下半屏封面必须保持低优先级（不得与首屏封面抢同源 6 连接；平台精选分区已移除）");
+mustCountRawExact(HOME, /fetch-priority="low"/g, 1, "下半屏封面必须保持低优先级（不得与首屏封面抢同源 6 连接）");
+mustMatch(PLAYLIST_CARD, /v-lazy-cover="coverSrc"/, "PlaylistCard 必须把 lazy-cover 落到 v-lazy-cover 指令");
+mustMatch(PLAYLIST_CARD, /:src="coverSrc"/, "PlaylistCard 必须为非懒加载封面直接绑定 :src（eager 即时发请求）");
+mustMatch(PLAYLIST_CARD, /:fetchpriority="fetchPriority"/, "PlaylistCard 必须把 fetch-priority 透传到 img 的 fetchpriority");
 mustNotMatch(
   HOME,
   /loading="lazy"/,
