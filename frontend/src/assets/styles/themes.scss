@@ -49,12 +49,14 @@ html[data-theme="dark-glass"] {
   --mf-surface-1: rgba(255, 255, 255, 0.05);
   --mf-surface-2: rgba(255, 255, 255, 0.075);
   --mf-surface-3: rgba(255, 255, 255, 0.12);
-  --mf-glass-bg: rgba(24, 22, 34, 0.90);
-  --mf-glass-panel: rgba(18, 16, 27, 0.94);
+  --mf-glass-bg: rgba(24, 22, 34, 0.56);
+  --mf-glass-panel: rgba(18, 16, 27, 0.62);
   --mf-solid-bg: #1f1c2a;
   --mf-solid-bg-2: #262233;
   --mf-input-bg: rgba(255, 255, 255, 0.06);
   --mf-overlay: rgba(8, 7, 12, 0.60);
+  /* 毛玻璃：面板半透明 + backdrop-filter 模糊背景（仅玻璃皮肤，见第 8 节） */
+  --mf-glass-blur: blur(24px) saturate(160%);
 
   /* ---- 交互填充（中性遮罩，随皮肤反转） ---- */
   --mf-fill-1: rgba(255, 255, 255, 0.04);
@@ -72,11 +74,11 @@ html[data-theme="dark-glass"] {
   --mf-border-2: rgba(255, 255, 255, 0.11);
   --mf-border-3: rgba(255, 255, 255, 0.19);
 
-  /* ---- 外壳（侧栏 / 播放条 / 队列 / 浮层） ---- */
-  --mf-sidebar-bg: rgba(24, 22, 34, 0.90);
-  --mf-player-bg: rgba(15, 14, 22, 0.92);
-  --mf-queue-bg: rgba(20, 18, 30, 0.96);
-  --mf-popover-bg: #1f1c2a;
+  /* ---- 外壳（侧栏 / 播放条 / 队列 / 浮层）：毛玻璃半透明底 ---- */
+  --mf-sidebar-bg: rgba(24, 22, 34, 0.58);
+  --mf-player-bg: rgba(15, 14, 22, 0.60);
+  --mf-queue-bg: rgba(20, 18, 30, 0.68);
+  --mf-popover-bg: rgba(31, 28, 42, 0.78);
   --mf-popover-border: rgba(255, 255, 255, 0.11);
   --mf-login-bg: #0d0c12;
   --mf-scroll-thumb: rgba(255, 255, 255, 0.15);
@@ -149,6 +151,7 @@ html[data-theme="dark-clean"] {
   --mf-solid-bg-2: #22252b;
   --mf-input-bg: #0d0e11;
   --mf-overlay: rgba(0, 0, 0, 0.66);
+  --mf-glass-blur: none;   /* 简洁皮肤：零 blur（见第 8 节） */
 
   --mf-fill-1: rgba(255, 255, 255, 0.035);
   --mf-fill-2: rgba(255, 255, 255, 0.055);
@@ -237,6 +240,7 @@ html[data-theme="light-clean"] {
   --mf-solid-bg-2: #f5f6f8;
   --mf-input-bg: #ffffff;
   --mf-overlay: rgba(15, 23, 42, 0.36);
+  --mf-glass-blur: none;   /* 简洁皮肤：零 blur（见第 8 节） */
 
   --mf-fill-1: rgba(15, 23, 42, 0.025);
   --mf-fill-2: rgba(15, 23, 42, 0.045);
@@ -316,15 +320,20 @@ html[data-theme="light-glass"] {
 
   --mf-page-bg: #f0eef6;
   --mf-canvas: linear-gradient(140deg, #eef1fb 0%, #f7eff9 52%, #eff4f8 100%);
-  --mf-surface-1: rgba(255, 255, 255, 0.58);
-  --mf-surface-2: rgba(255, 255, 255, 0.76);
-  --mf-surface-3: rgba(255, 255, 255, 0.92);
-  --mf-glass-bg: rgba(255, 255, 255, 0.60);
-  --mf-glass-panel: rgba(255, 255, 255, 0.78);
+  /* 2026-12-19：浅色玻璃改为真毛玻璃（backdrop-filter，见第 8 节）。
+     有背景模糊后不再需要 0.84~0.96 的接近实底，这里回调到半透明毛玻璃档位，
+     既保留通透感，又不会让下层专辑封面/文字直接透出来干扰前景文字。 */
+  --mf-surface-1: rgba(255, 255, 255, 0.64);
+  --mf-surface-2: rgba(255, 255, 255, 0.74);
+  --mf-surface-3: rgba(255, 255, 255, 0.84);
+  --mf-glass-bg: rgba(255, 255, 255, 0.56);
+  --mf-glass-panel: rgba(255, 255, 255, 0.64);
   --mf-solid-bg: rgba(255, 255, 255, 0.88);
   --mf-solid-bg-2: #ffffff;
-  --mf-input-bg: rgba(255, 255, 255, 0.74);
+  --mf-input-bg: rgba(255, 255, 255, 0.72);
   --mf-overlay: rgba(30, 24, 48, 0.34);
+  /* 毛玻璃：面板半透明 + backdrop-filter 模糊背景（仅玻璃皮肤，见第 8 节） */
+  --mf-glass-blur: blur(24px) saturate(170%);
 
   --mf-fill-1: rgba(40, 32, 68, 0.03);
   --mf-fill-2: rgba(40, 32, 68, 0.05);
@@ -334,16 +343,16 @@ html[data-theme="light-glass"] {
   --mf-fill-6: rgba(40, 32, 68, 0.26);
 
   /* ---- 封面信息条：浅色玻璃同样用浅白渐变，深色标题/元信息在封面上仍清晰可读 ---- */
-  --mf-cover-info-bg: linear-gradient(180deg, rgba(255, 255, 255, 0.74) 0%, rgba(255, 255, 255, 0.94) 100%);
+  --mf-cover-info-bg: linear-gradient(180deg, rgba(255, 255, 255, 0.72) 0%, rgba(255, 255, 255, 0.90) 100%);
 
   --mf-border-1: rgba(40, 32, 68, 0.07);
   --mf-border-2: rgba(40, 32, 68, 0.11);
   --mf-border-3: rgba(40, 32, 68, 0.20);
 
-  --mf-sidebar-bg: rgba(255, 255, 255, 0.62);
-  --mf-player-bg: rgba(255, 255, 255, 0.74);
-  --mf-queue-bg: rgba(255, 255, 255, 0.82);
-  --mf-popover-bg: rgba(255, 255, 255, 0.92);
+  --mf-sidebar-bg: rgba(255, 255, 255, 0.60);
+  --mf-player-bg: rgba(255, 255, 255, 0.66);
+  --mf-queue-bg: rgba(255, 255, 255, 0.74);
+  --mf-popover-bg: rgba(255, 255, 255, 0.84);
   --mf-popover-border: rgba(255, 255, 255, 0.85);
   --mf-login-bg: #f1eef7;
   --mf-scroll-thumb: rgba(40, 32, 68, 0.18);
@@ -562,4 +571,44 @@ html[data-theme="dark-clean"] ::selection,
 html[data-theme="dark-glass"] ::selection {
   background: var(--fnos-red);
   color: #fff;
+}
+
+/* ============================================================================
+   8) 毛玻璃（backdrop-filter）—— 仅暗色玻璃 / 浅色玻璃皮肤
+   ----------------------------------------------------------------------------
+   玻璃皮肤的半透明面板必须模糊背后的滚动内容才是「毛玻璃」；否则只是半透明
+   「玻璃片」，下层专辑封面/页面文字直接透出来会干扰前景文字可读性。
+   - 只作用于叠加在内容之上的面板与浮层（侧栏 / 播放条 / 队列 / 移动顶栏 /
+     弹层 / 菜单 / 抽屉）；内容流里的卡片背后是静态渐变画布，无叠加内容可模糊，
+     不启用（--mf-surface-* 仍靠不透明度保证可读性）。
+   - 简洁皮肤（light-clean / dark-clean）的 --mf-glass-blur 为 none，零 blur。
+   - 需要毛玻璃的弹层类名：Element Plus 弹层挂到 body，html[data-theme] 仍是祖先，
+     全局选择器可直接命中。
+   ========================================================================== */
+html[data-theme="dark-glass"],
+html[data-theme="light-glass"] {
+  .sidebar,
+  .sidebar.mobile,
+  .player-bar,
+  .player-bar-mobile,
+  .mobile-header,
+  .queue-panel,
+  .queue-expand-btn,
+  .queue-hide-btn,
+  .fnos-glass,
+  .fnos-glass-strong,
+  .ctx-menu,
+  .action-sheet,
+  .el-popper,
+  .el-popover,
+  .el-dropdown-menu,
+  .el-tooltip__popper,
+  .el-select-dropdown,
+  .el-dialog,
+  .el-message-box,
+  .el-drawer,
+  .el-message {
+    -webkit-backdrop-filter: var(--mf-glass-blur);
+    backdrop-filter: var(--mf-glass-blur);
+  }
 }
