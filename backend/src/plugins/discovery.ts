@@ -1404,6 +1404,7 @@ export async function discoverExternalPlugins(
         },
         sources: {
           complete: async (opts: any) => completeFromSources(opts || {}),
+          completeBatch: async (list: any) => completeBatchFromSources(list),
         },
         plugin: {
           getHostUrl: async () => process.env.DLNA_BASE_URL || "",
@@ -1688,6 +1689,51 @@ async function upsertPluginPlaylist(playlistId: string, opts: any, sourcePlugin?
  *  source/remoteId(平台 + 平台歌曲 id):先按 songs.fingerprint(`${providerId}:${source}:${remoteId}`)
  *  直查库内已有行,命中直接返回 songId(不搜索、不过门禁);未命中且在线搜索无合格候选时记负缓存,
  *  TTL 内同一平台歌曲 id 不再重复搜索(force:true 绕过负缓存)。 */
+/** 选出本次补全可用的在线搜索源（onlySource 为空时用全部已启用 search 插件）。 */
+function selectCompleteSources(onlySource: string): { manifest: any; impl: any }[] {
+  const selected: { manifest: any; impl: any }[] = [];
+  for (const { manifest, impl } of getEnabledByCapability("search")) {
+    if (onlySource && manifest.id !== onlySource) continue;
+    if (typeof impl?.search !== "function") continue;
+    selected.push({ manifest, impl });
+  }
+  return selected;
+}
+
+/** 在搜索结果里按导入门禁过滤并取时长最接近的候选；无合格候选返回 null。 */
+function pickBestCompleteCandidate(
+  songs: any[],
+  manifestId: string,
+  target: { title: string; artist: string; wantAlbum: string; wantDuration: number },
+): any | null {
+  let best: any = null;
+  let bestDurDiff = Infinity;
+  for (const cand of songs) {
+    if (!cand || !cand.id) continue;
+    const normalized: any = {
+      id: cand.id,
+      source: cand.source || manifestId,
+      name: cand.name || cand.title || target.title,
+      artist: cand.artist || target.artist,
+      album: cand.album || "",
+      duration: cand.duration || 0,
+      cover: cand.cover || "",
+      extra: cand.extra || null,
+    };
+    const gate = passesImportGate(
+      { title: target.title, artist: target.artist, album: target.wantAlbum, duration: target.wantDuration > 0 ? target.wantDuration : null },
+      normalized,
+    );
+    if (!gate.ok) continue;
+    // 排序:有期望时长取差值最小者;无期望时长取搜索序首位(diff=0 保证首个命中入选)。
+    const diff = target.wantDuration > 0 && normalized.duration > 0
+      ? Math.abs(normalized.duration - target.wantDuration)
+      : 0;
+    if (diff < bestDurDiff) { bestDurDiff = diff; best = normalized; }
+  }
+  return best;
+}
+
 async function completeFromSources(opts: any): Promise<{ songId: string | null }> {
   const artist = String(opts?.artist || "").trim();
   const title = String(opts?.title || "").trim();
@@ -1702,12 +1748,7 @@ async function completeFromSources(opts: any): Promise<{ songId: string | null }
   const remoteId = opts?.remoteId != null ? String(opts.remoteId).trim() : "";
   const force = opts?.force === true;
 
-  const selected: { manifest: any; impl: any }[] = [];
-  for (const { manifest, impl } of getEnabledByCapability("search")) {
-    if (onlySource && manifest.id !== onlySource) continue;
-    if (typeof impl?.search !== "function") continue;
-    selected.push({ manifest, impl });
-  }
+  const selected = selectCompleteSources(onlySource);
   if (!selected.length) return { songId: null };
 
   // 指纹直查 + 负缓存(仅当调用方提供平台与平台歌曲 id)
@@ -1737,32 +1778,7 @@ async function completeFromSources(opts: any): Promise<{ songId: string | null }
       const res: any = await impl.search(config, { query });
       sawSearchResponse = true;
       const songs: any[] = Array.isArray(res?.songs) ? res.songs : [];
-      // 归一化全部候选并按门禁过滤(不再盲取第一条),命中者中取时长最接近的。
-      let best: any = null;
-      let bestDurDiff = Infinity;
-      for (const cand of songs) {
-        if (!cand || !cand.id) continue;
-        const normalized: any = {
-          id: cand.id,
-          source: cand.source || manifest.id,
-          name: cand.name || cand.title || title,
-          artist: cand.artist || artist,
-          album: cand.album || "",
-          duration: cand.duration || 0,
-          cover: cand.cover || "",
-          extra: cand.extra || null,
-        };
-        const gate = passesImportGate(
-          { title, artist, album: wantAlbum, duration: wantDuration > 0 ? wantDuration : null },
-          normalized,
-        );
-        if (!gate.ok) continue;
-        // 排序:有期望时长取差值最小者;无期望时长取搜索序首位(diff=0 保证首个命中入选)。
-        const diff = wantDuration > 0 && normalized.duration > 0
-          ? Math.abs(normalized.duration - wantDuration)
-          : 0;
-        if (diff < bestDurDiff) { bestDurDiff = diff; best = normalized; }
-      }
+      const best = pickBestCompleteCandidate(songs, manifest.id, { title, artist, wantAlbum, wantDuration });
       if (!best) continue;
       const imp = await importOnlineSongs(manifest.id, [best], { userId: systemOwnerId(), gate: "verified" });
       if (imp?.songs && imp.songs[0]?.id) {
@@ -1774,4 +1790,166 @@ async function completeFromSources(opts: any): Promise<{ songId: string | null }
   // 只在确实收到搜索响应(而非全部异常/超时)时记负缓存,避免把瞬时故障放大成 7 天失败
   if (canCache && sawSearchResponse) markSearchNegative(negKey);
   return { songId: null };
+}
+
+/** 批量补全(资源优先):搜索串行(不放大上游并发),命中候选按 provider 合并后
+ *  只调一次 importOnlineSongs —— 把逐首的指纹/歌手/专辑预载、事务、计数刷新、
+ *  封面回填从 N 次压到 1 次。返回与入参等长的 { songId } 数组;失败/无命中为 null。 */
+async function completeBatchChunk(list: any[]): Promise<{ songId: string | null }[]> {
+  const results: { songId: string | null }[] = list.map(() => ({ songId: null }));
+  if (!list.length) return results;
+
+  type ItemState = {
+    idx: number; artist: string; title: string; wantAlbum: string; wantDuration: number;
+    onlySource: string; wantSource: string; remoteId: string; force: boolean; query: string;
+    selected: { manifest: any; impl: any }[]; canCache: boolean; negKey: string;
+  };
+  const states: ItemState[] = [];
+  const stateByIdx = new Map<number, ItemState>();
+  for (let i = 0; i < list.length; i++) {
+    const opts = list[i] || {};
+    const artist = String(opts?.artist || "").trim();
+    const title = String(opts?.title || "").trim();
+    if (!artist && !title) continue;
+    const onlySource = typeof opts?.sourceId === "string" && opts.sourceId ? opts.sourceId : "";
+    const selected = selectCompleteSources(onlySource);
+    if (!selected.length) continue;
+    const wantSource = typeof opts?.source === "string" ? opts.source.trim() : "";
+    const remoteId = opts?.remoteId != null ? String(opts.remoteId).trim() : "";
+    const canCache = !!(wantSource && remoteId);
+    const cacheScope = onlySource || selected.map((s) => s.manifest.id).join(",");
+    const st: ItemState = {
+      idx: i,
+      artist,
+      title,
+      wantAlbum: typeof opts?.album === "string" ? opts.album : "",
+      wantDuration: Number(opts?.duration || 0),
+      onlySource,
+      wantSource,
+      remoteId,
+      force: opts?.force === true,
+      query: [artist, title].filter(Boolean).join(" "),
+      selected,
+      canCache,
+      negKey: canCache ? `complete:${cacheScope}:${wantSource}:${remoteId}` : "",
+    };
+    states.push(st);
+    stateByIdx.set(i, st);
+  }
+
+  // 阶段 1:指纹批量直查 + 负缓存短路(命中直接返回,不搜索)
+  // 先把所有可缓存的指纹收集起来按 500 个一组 IN 查询(避免逐条 SELECT 打满 SQLite)。
+  const fpsByState = new Map<number, string[]>();
+  const allFps = new Set<string>();
+  for (const st of states) {
+    if (!st.canCache) continue;
+    const fps = st.selected.map(({ manifest }) => `${manifest.id}:${st.wantSource}:${st.remoteId}`);
+    fpsByState.set(st.idx, fps);
+    for (const fp of fps) allFps.add(fp);
+  }
+  const fpToId = new Map<string, string>();
+  const fpList = Array.from(allFps);
+  const FP_QUERY_CHUNK = 500;
+  for (let off = 0; off < fpList.length; off += FP_QUERY_CHUNK) {
+    const chunk = fpList.slice(off, off + FP_QUERY_CHUNK);
+    try {
+      const ph = chunk.map(() => "?").join(",");
+      const rows = sqlite.prepare(`SELECT id, fingerprint FROM songs WHERE fingerprint IN (${ph})`).all(...chunk) as any[];
+      for (const row of rows) {
+        if (row?.fingerprint && row?.id) fpToId.set(String(row.fingerprint), String(row.id));
+      }
+    } catch { /* 单块查询失败按未命中继续 */ }
+  }
+  const pending: ItemState[] = [];
+  for (const st of states) {
+    if (st.canCache) {
+      const fps = fpsByState.get(st.idx) || [];
+      let hit: string | undefined;
+      for (const fp of fps) {
+        const sid = fpToId.get(fp);
+        if (sid) { hit = sid; break; }
+      }
+      if (hit) {
+        clearSearchNegativeCache(st.negKey);
+        results[st.idx] = { songId: hit };
+        continue;
+      }
+      if (!st.force && isSearchNegativeCached(st.negKey)) continue;
+    }
+    pending.push(st);
+  }
+
+  // 阶段 2:串行搜索(与逐首补全相同上游节奏),批内按 provider+query 复用结果。
+  // 连续失败熔断:同一 provider 连续 N 次抛错后,本轮跳过它剩余条目(不写负缓存,
+  // 下一轮仍会重试),避免上游宕机/429 时整批空转消耗宿主调用与超时时间。
+  const SEARCH_FAIL_STREAK_LIMIT = 5;
+  const failStreak = new Map<string, number>();
+  const searchCache = new Map<string, any>();
+  const candidateGroups = new Map<string, { manifest: any; candidates: Map<string, any> }>();
+  const itemHit = new Map<number, { manifestId: string; cand: any }>();
+  const toMarkNegative: string[] = [];
+  for (const st of pending) {
+    let sawSearchResponse = false;
+    for (const { manifest, impl } of st.selected) {
+      if ((failStreak.get(manifest.id) || 0) >= SEARCH_FAIL_STREAK_LIMIT) continue;
+      try {
+        const cacheKey = `${manifest.id}\u0000${st.query}`;
+        let res = searchCache.get(cacheKey);
+        if (!res) {
+          const config = getPluginConfig(manifest.id) || {};
+          res = await impl.search(config, { query: st.query });
+          searchCache.set(cacheKey, res);
+        }
+        failStreak.set(manifest.id, 0);
+        sawSearchResponse = true;
+        const songs: any[] = Array.isArray(res?.songs) ? res.songs : [];
+        const best = pickBestCompleteCandidate(songs, manifest.id, {
+          title: st.title, artist: st.artist, wantAlbum: st.wantAlbum, wantDuration: st.wantDuration,
+        });
+        if (!best) continue;
+        let group = candidateGroups.get(manifest.id);
+        if (!group) { group = { manifest, candidates: new Map() }; candidateGroups.set(manifest.id, group); }
+        group.candidates.set(`${manifest.id}:${best.source}:${best.id}`, best);
+        itemHit.set(st.idx, { manifestId: manifest.id, cand: best });
+        break;
+      } catch {
+        failStreak.set(manifest.id, (failStreak.get(manifest.id) || 0) + 1);
+      }
+    }
+    if (!itemHit.has(st.idx) && st.canCache && sawSearchResponse) toMarkNegative.push(st.negKey);
+  }
+
+  // 阶段 3:按 provider 各做一次批量入库(所有候选共用一次预载/事务/计数/封面回填)
+  const importedByFp = new Map<string, string>();
+  for (const [providerId, group] of candidateGroups) {
+    try {
+      const imp = await importOnlineSongs(providerId, Array.from(group.candidates.values()), {
+        userId: systemOwnerId(), gate: "verified",
+      });
+      for (const s of imp?.songs || []) {
+        if (s?.fingerprint && s?.id) importedByFp.set(s.fingerprint, s.id);
+      }
+    } catch { /* 整组入库失败:保持 null,不写负缓存 */ }
+  }
+  for (const [idx, hit] of itemHit) {
+    const fp = `${hit.manifestId}:${hit.cand.source}:${hit.cand.id}`;
+    const sid = importedByFp.get(fp);
+    if (!sid) continue;
+    results[idx] = { songId: sid };
+    const st = stateByIdx.get(idx);
+    if (st?.canCache) clearSearchNegativeCache(st.negKey);
+  }
+  for (const key of toMarkNegative) markSearchNegative(key);
+  return results;
+}
+
+const COMPLETE_BATCH_CHUNK = 2000;
+async function completeBatchFromSources(list: any): Promise<{ songId: string | null }[]> {
+  const all = Array.isArray(list) ? list : [];
+  if (!all.length) return [];
+  const out: { songId: string | null }[] = [];
+  for (let off = 0; off < all.length; off += COMPLETE_BATCH_CHUNK) {
+    out.push(...(await completeBatchChunk(all.slice(off, off + COMPLETE_BATCH_CHUNK))));
+  }
+  return out;
 }

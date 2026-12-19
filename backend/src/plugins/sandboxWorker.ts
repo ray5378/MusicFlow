@@ -145,6 +145,7 @@ function makeWorkerEnv(permissions: string[]): SandboxHostEnv {
     },
     sources: {
       complete: (o) => hostCall("sources.complete", [o]),
+      completeBatch: (list) => hostCall("sources.completeBatch", [list]),
     },
   };
   return env;

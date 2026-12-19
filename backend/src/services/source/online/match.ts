@@ -434,6 +434,10 @@ export async function matchUnmatchedPlaylistEntries(
   // 注意:平台 id 直通已废除——所有条目(含带 source:id 的)一律搜索 + 门禁交叉比对。
   const searchCache = new Map<string, SearchMatchCache>();
   let searchedSinceSleep = 0;
+  // 连续搜索异常熔断:同一轮里连续 N 条都抛错(上游宕机/超时/429)时,剩余条目直接
+  // 标记 error 跳过,不再逐条等超时;不写负缓存,下一轮仍会重试。
+  const SEARCH_ERROR_CIRCUIT_LIMIT = 5;
+  let consecutiveSearchErrors = 0;
   const worker = async () => {
     while (next < entries.length) {
       const i = next++;
@@ -468,11 +472,26 @@ export async function matchUnmatchedPlaylistEntries(
         continue;
       }
 
-      const m = await searchBestMatchWithFallback(
-        cands,
-        target,
-        searchCache,
-      );
+      if (consecutiveSearchErrors >= SEARCH_ERROR_CIRCUIT_LIMIT) {
+        results[i] = { entryId: target.entryId, title: target.title, status: "error", message: "在线搜索连续失败,本轮已熔断跳过(未写负缓存)" };
+        error++;
+        done++;
+        onProgress?.(done, entries.length, results[i]);
+        continue;
+      }
+
+      let m: SearchBestResult;
+      try {
+        m = await searchBestMatchWithFallback(
+          cands,
+          target,
+          searchCache,
+        );
+      } catch (e: any) {
+        m = { entryId: target.entryId, title: target.title, status: "error", message: `在线搜索异常:${e?.message || e}` };
+      }
+      if (m.status === "error") consecutiveSearchErrors++;
+      else consecutiveSearchErrors = 0;
       if (m.status === "matched" && m.best) {
         if (ncBase) clearSearchNegativeCache(ncBase);
       } else if (m.status === "no-match" && ncBase) {
@@ -637,21 +656,35 @@ export async function crossVerifySongs(
 
   const cache = new Map<string, SearchMatchCache>();
   let next = 0;
+  const SEARCH_ERROR_CIRCUIT_LIMIT = 5;
+  let consecutiveSearchErrors = 0;
   const worker = async () => {
     while (next < pending.length) {
       const i = pending[next++];
       const s = songs[i]!;
-      const m = await searchBestMatchWithFallback(
-        candidates ?? [{ providerId, config, provider }],
-        {
-          entryId: i,
-          title: s.name || "",
-          artist: s.artist || "",
-          album: s.album || undefined,
-          duration: s.duration ? Math.round(s.duration * 1000) : undefined, // 秒 → ms
-        },
-        cache,
-      );
+      const title = s.name || "";
+      if (consecutiveSearchErrors >= SEARCH_ERROR_CIRCUIT_LIMIT) {
+        byIndex[i] = { entryId: i, title, status: "error", message: "在线搜索连续失败,本轮已熔断跳过(未写负缓存)" };
+        continue;
+      }
+      let m: SearchBestResult;
+      try {
+        m = await searchBestMatchWithFallback(
+          candidates ?? [{ providerId, config, provider }],
+          {
+            entryId: i,
+            title,
+            artist: s.artist || "",
+            album: s.album || undefined,
+            duration: s.duration ? Math.round(s.duration * 1000) : undefined, // 秒 → ms
+          },
+          cache,
+        );
+      } catch (e: any) {
+        m = { entryId: i, title, status: "error", message: `在线搜索异常:${e?.message || e}` };
+      }
+      if (m.status === "error") consecutiveSearchErrors++;
+      else consecutiveSearchErrors = 0;
       byIndex[i] = m;
       // 节流:后台批量(每日推荐等)与 auto-match 同节奏(sleepBetweenBatch:档位 +
       // ELD 自适应);交互式导入(搜索加入库)走全速,不 sleep。

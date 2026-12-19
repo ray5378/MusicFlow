@@ -289,3 +289,28 @@ describe("searchBestMatch — 导入命中门禁", () => {
     expect(m.status).toBe("no-match");
   });
 });
+
+describe("matchUnmatchedPlaylistEntries — 连续搜索异常熔断", () => {
+  it("搜索连续抛错 5 次后跳过剩余条目,且不写负缓存(下一轮仍可重试)", async () => {
+    const { searchCalls, provider } = enableProvider(async () => {
+      throw new Error("upstream down");
+    });
+    seed(Array.from({ length: 10 }, (_, i) => ({
+      id: `cc${i}`, title: `熔断曲${i}`, artist: `熔断人${i}`, extId: `qq:circuit-${i}`,
+    })));
+
+    const res = await matchUnmatchedPlaylistEntries(PROVIDER, fakeConfig, provider as any, PL);
+    expect(res.matched).toBe(0);
+    expect(res.error).toBe(10);
+    expect(searchCalls.length).toBeGreaterThanOrEqual(5);
+    expect(searchCalls.length).toBeLessThan(10); // 熔断后不再逐条等超时
+
+    // 第二轮同一批条目仍会重新尝试(未写负缓存)
+    const before = searchCalls.length;
+    const res2 = await matchUnmatchedPlaylistEntries(PROVIDER, fakeConfig, provider as any, PL);
+    expect(res2.error).toBe(10);
+    expect(searchCalls.length).toBeGreaterThan(before);
+
+    resetRows();
+  });
+});

@@ -71,6 +71,7 @@ beforeAll(async () => {
         return {
           async runDailyJob(opts) {
             if (opts && opts.mode === "complete") return await host.sources.complete(opts.complete);
+            if (opts && opts.mode === "completeBatch") return await host.sources.completeBatch(opts.batch);
             if (opts && opts.mode === "upsert") return await host.playlists.upsert(opts.playlistId, opts.upsert);
             return null;
           }
@@ -138,6 +139,71 @@ describe("completeFromSources 批量优化", () => {
     await reg.impl.runDailyJob({ mode: "complete", complete: payload });
     await reg.impl.runDailyJob({ mode: "complete", complete: payload });
     expect(searchCalls.length).toBe(2);
+  });
+});
+
+describe("completeBatch 批量补全", () => {
+  it("指纹命中/搜索命中/无命中按入参顺序返回;无命中写负缓存,二次调用不再搜索", async () => {
+    const reg = getPlugin(PLUGIN_ID);
+    expect(reg).toBeTruthy();
+    searchFn = (_config, params) => {
+      if (String(params?.query || "").includes("批量命中曲")) {
+        return { songs: [{ id: "batch-q1", source: "qq", name: "批量命中曲", artist: "批量人", album: "批量专辑", duration: 200 }] };
+      }
+      return { songs: [] };
+    };
+    const batch = [
+      { artist: "指纹人", title: "指纹曲", album: "", duration: 200, sourceId: SRC_ID, source: "qq", remoteId: "remote-1" },
+      { artist: "批量人", title: "批量命中曲", album: "批量专辑", duration: 200, sourceId: SRC_ID, source: "qq", remoteId: "batch-q1" },
+      { artist: "批量人", title: "批量无命中曲", album: "批量专辑", duration: 200, sourceId: SRC_ID, source: "qq", remoteId: "batch-miss-1" },
+    ];
+    const r1 = await reg.impl.runDailyJob({ mode: "completeBatch", batch });
+    expect(Array.isArray(r1)).toBe(true);
+    expect(r1.length).toBe(3);
+    expect(r1[0]).toEqual({ songId: "s-fp" }); // 指纹直查,不搜索
+    expect(r1[1]?.songId).toBeTruthy(); // 搜索命中并批量入库
+    expect(r1[2]).toEqual({ songId: null });
+    expect(searchCalls.length).toBe(2); // 指纹命中不搜;另两条各搜一次
+
+    // 入库结果可查询,且 song 行只落一条
+    const row = sqlite.prepare("SELECT id, title, artist FROM songs WHERE id = ?").get(r1[1].songId) as any;
+    expect(row?.title).toBe("批量命中曲");
+    expect(row?.artist).toBe("批量人");
+
+    // 二次调用:无命中条目命中负缓存,不再触发搜索
+    const r2 = await reg.impl.runDailyJob({ mode: "completeBatch", batch });
+    expect(r2[0]).toEqual({ songId: "s-fp" });
+    expect(r2[1]?.songId).toBe(r1[1]?.songId); // 指纹直查复用已入库行
+    expect(r2[2]).toEqual({ songId: null });
+    expect(searchCalls.length).toBe(2);
+  });
+
+  it("搜索连续抛错 → 熔断跳过剩余条目且不写负缓存", async () => {
+    const reg = getPlugin(PLUGIN_ID);
+    let calls = 0;
+    searchFn = () => { calls++; throw new Error("upstream down"); };
+    const batch = Array.from({ length: 10 }, (_, i) => ({
+      artist: `熔断人${i}`, title: `熔断曲${i}`, album: "", duration: 100,
+      sourceId: SRC_ID, source: "qq", remoteId: `circuit-${i}`,
+    }));
+    const r1 = await reg.impl.runDailyJob({ mode: "completeBatch", batch });
+    expect(r1).toHaveLength(10);
+    expect(r1.every((x: any) => x.songId === null)).toBe(true);
+    expect(calls).toBe(5); // 串行搜索,连续 5 次失败后熔断
+
+    // 第二轮:熔断状态不跨 batch,也不应因写负缓存而跳过全部搜索
+    calls = 0;
+    const r2 = await reg.impl.runDailyJob({ mode: "completeBatch", batch });
+    expect(r2.every((x: any) => x.songId === null)).toBe(true);
+    expect(calls).toBe(5);
+  });
+
+  it("空数组/空条目返回等长 null,不触发搜索", async () => {
+    const reg = getPlugin(PLUGIN_ID);
+    expect(await reg.impl.runDailyJob({ mode: "completeBatch", batch: [] })).toEqual([]);
+    const r = await reg.impl.runDailyJob({ mode: "completeBatch", batch: [{}, { artist: " ", title: "" }] });
+    expect(r).toEqual([{ songId: null }, { songId: null }]);
+    expect(searchCalls.length).toBe(0);
   });
 });
 

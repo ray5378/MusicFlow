@@ -418,6 +418,8 @@ export interface SandboxHostEnv {
    *  已启用的 source 插件搜索并导入为可播本地 song,返回 songId。 */
   sources: {
     complete(opts: { artist?: string; title?: string; album?: string; duration?: number; sourceId?: string; source?: string; remoteId?: string; force?: boolean }): Promise<{ songId: string | null }>;
+    /** 批量补全(资源优先):搜索串行、命中候选合并为一次批量入库。 */
+    completeBatch(list: { artist?: string; title?: string; album?: string; duration?: number; sourceId?: string; source?: string; remoteId?: string; force?: boolean }[]): Promise<{ songId: string | null }[]>;
   };
 }
 
@@ -1030,8 +1032,11 @@ export class SandboxedPlugin {
     // host.sources(在线源补全,需 songs:write)
     const sourcesObj = c.newObject();
     const srcComplete = this.hostAsync("complete", (opts: any) => this.env.sources.complete(opts || {}), "songs:write");
+    const srcCompleteBatch = this.hostAsync("completeBatch", (list: any) => this.env.sources.completeBatch(Array.isArray(list) ? list : []), "songs:write");
     c.setProp(sourcesObj, "complete", srcComplete);
+    c.setProp(sourcesObj, "completeBatch", srcCompleteBatch);
     srcComplete.dispose();
+    srcCompleteBatch.dispose();
 
     // host.notify(用户可见提醒,需 notify 权限):同一 key 幂等更新,clear 删除。
     const notifyObj = c.newObject();
