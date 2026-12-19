@@ -1,33 +1,33 @@
 <template>
   <!-- 歌单/媒体卡片统一组件：首页推荐、歌单页本地/远程歌单共用同一套封面/文字/阴影/交互样式 -->
   <div
-    class="mf-card"
-    :class="{ 'fnos-card-sheen': !placeholder, 'mf-card-placeholder': placeholder }"
+    class="mf-card card playlist-card"
+    :class="{ 'fnos-card-sheen': !placeholder, 'mf-card-placeholder placeholder': placeholder }"
     :style="stagger ? { '--stagger': stagger } : undefined"
     @click="onOpen"
   >
     <template v-if="placeholder">
-      <div class="mf-card-cover ph-cover"></div>
-      <div class="mf-card-body">
+      <div class="mf-card-cover card-cover-wrap ph-cover"></div>
+      <div class="mf-card-body card-body">
         <span class="ph-bar"></span>
         <span class="ph-bar short"></span>
       </div>
     </template>
     <template v-else>
-      <div class="mf-card-cover mf-coverwrap">
+      <div class="mf-card-cover card-cover-wrap mf-coverwrap">
         <slot name="cover-start" />
         <template v-if="coverSrc">
           <img
             v-if="lazyCover"
             v-lazy-cover="coverSrc"
-            class="mf-card-cover-img"
+            class="mf-card-cover-img card-cover"
             decoding="async"
             :fetchpriority="fetchPriority"
           />
           <img
             v-else
             :src="coverSrc"
-            class="mf-card-cover-img"
+            class="mf-card-cover-img card-cover"
             decoding="async"
             :fetchpriority="fetchPriority"
             referrerpolicy="no-referrer"
@@ -41,7 +41,7 @@
         <CoverPlay v-if="playAction" size="md" :label="playLabel" :action="playAction" />
         <slot name="cover-overlay" />
       </div>
-      <div class="mf-card-body">
+      <div class="mf-card-body card-body">
         <div class="mf-card-title">
           <span class="mf-card-title-text">{{ title }}</span>
           <slot name="title-extra" />
