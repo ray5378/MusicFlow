@@ -674,11 +674,11 @@ h3 { font-size: 15px; font-weight: 600; margin: 0 0 2px; color: var(--fnos-text-
     radial-gradient(55% 55% at 86% 78%, rgba(246, 44, 85, 0.30), transparent 60%),
     linear-gradient(140deg, #241f38 0%, #17141f 55%, #131019 100%);
 }
-.theme-card.is-dark-glass .tp-side { background: rgba(24, 22, 34, 0.72); border-right: 1px solid rgba(255, 255, 255, 0.07); -webkit-backdrop-filter: blur(6px); backdrop-filter: blur(6px); }
+.theme-card.is-dark-glass .tp-side { background: rgba(24, 22, 34, 0.42); border-right: 1px solid rgba(255, 255, 255, 0.07); -webkit-backdrop-filter: blur(6px); backdrop-filter: blur(6px); }
 .theme-card.is-dark-glass .tp-lines i { background: rgba(255, 255, 255, 0.55); }
 .theme-card.is-dark-glass .tp-lines i:nth-child(2) { background: rgba(255, 255, 255, 0.28); }
 .theme-card.is-dark-glass .tp-tile { background: rgba(255, 255, 255, 0.08); border: 1px solid rgba(255, 255, 255, 0.06); }
-.theme-card.is-dark-glass .tp-bar { background: rgba(15, 14, 22, 0.78); border: 1px solid rgba(255, 255, 255, 0.10); -webkit-backdrop-filter: blur(8px); backdrop-filter: blur(8px); }
+.theme-card.is-dark-glass .tp-bar { background: rgba(15, 14, 22, 0.46); border: 1px solid rgba(255, 255, 255, 0.10); -webkit-backdrop-filter: blur(8px); backdrop-filter: blur(8px); }
 
 /* —— 简洁暗黑预览 —— */
 .theme-card.is-dark-clean .theme-preview { background: linear-gradient(180deg, #16181d 0%, #101114 100%); }
@@ -703,11 +703,11 @@ h3 { font-size: 15px; font-weight: 600; margin: 0 0 2px; color: var(--fnos-text-
     radial-gradient(50% 55% at 88% 82%, rgba(255, 150, 180, 0.42), transparent 60%),
     linear-gradient(140deg, #eef2fc 0%, #f7eefb 55%, #eef6fb 100%);
 }
-.theme-card.is-light-glass .tp-side { background: rgba(255, 255, 255, 0.72); border-right: 1px solid rgba(255, 255, 255, 0.85); -webkit-backdrop-filter: blur(6px); backdrop-filter: blur(6px); }
+.theme-card.is-light-glass .tp-side { background: rgba(255, 255, 255, 0.42); border-right: 1px solid rgba(255, 255, 255, 0.85); -webkit-backdrop-filter: blur(6px); backdrop-filter: blur(6px); }
 .theme-card.is-light-glass .tp-lines i { background: #aab0c0; }
 .theme-card.is-light-glass .tp-lines i:nth-child(2) { background: #c9cedb; }
-.theme-card.is-light-glass .tp-tile { background: rgba(255, 255, 255, 0.74); border: 1px solid rgba(255, 255, 255, 0.85); box-shadow: 0 2px 8px rgba(80, 60, 120, 0.08); }
-.theme-card.is-light-glass .tp-bar { background: rgba(255, 255, 255, 0.82); border: 1px solid rgba(255, 255, 255, 0.9); box-shadow: 0 4px 12px rgba(80, 60, 120, 0.14); -webkit-backdrop-filter: blur(8px); backdrop-filter: blur(8px); }
+.theme-card.is-light-glass .tp-tile { background: rgba(255, 255, 255, 0.44); border: 1px solid rgba(255, 255, 255, 0.85); box-shadow: 0 2px 8px rgba(80, 60, 120, 0.08); }
+.theme-card.is-light-glass .tp-bar { background: rgba(255, 255, 255, 0.52); border: 1px solid rgba(255, 255, 255, 0.9); box-shadow: 0 4px 12px rgba(80, 60, 120, 0.14); -webkit-backdrop-filter: blur(8px); backdrop-filter: blur(8px); }
 
 @media (prefers-reduced-motion: reduce) {
   .theme-card, .theme-card:hover { transition: none !important; transform: none !important; }
