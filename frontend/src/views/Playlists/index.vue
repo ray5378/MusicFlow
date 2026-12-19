@@ -70,55 +70,51 @@
     <div v-if="showLocalGrid" class="playlist-grid virt-grid" ref="gridEl" v-loading="loading" :style="{ height: frameHeight }">
       <!-- User playlists (windowed: fixed-height spacer + absolutely positioned virtual tiles) -->
       <template v-for="g in gridViews" :key="g.item ? g.item.id : 'ph-' + g.idx">
-      <div
+      <PlaylistCard
         v-if="g.item"
-        class="playlist-card fnos-card-sheen"
+        class="playlist-card"
         :style="cardStyle(g.idx)"
+        :cover-src="g.item.coverArt ? coverUrl(g.item.coverArt) : ''"
+        :title="g.item.name"
+        :subtitle="cardMetaShort(g.item)"
+        :source="g.item.sourcePlatform"
+        :play-action="() => playAll(g.item)"
+        :play-label="t('playlists.play', { name: g.item.name })"
+        @open="open(g.item)"
         @contextmenu="openContextMenu($event, cardActions(g.item), g.item.name, cardMeta(g.item))"
         v-longpress="() => openActionSheet(cardActions(g.item), g.item.name, cardMeta(g.item))"
       >
-        <div class="playlist-cover mf-coverwrap" @click.stop="open(g.item)">
-          <PlatformBadge :source="g.item.sourcePlatform" />
-          <img v-if="g.item.coverArt" :src="coverUrl(g.item.coverArt)" loading="lazy" decoding="async" fetchpriority="low" />
-          <div v-else class="cover-placeholder"><MfIcon name="List" :size="48"  /></div>
-          <CoverPlay size="md" :label="t('playlists.play', { name: g.item.name })" :action="() => playAll(g.item)" />
-        </div>
-        <div class="playlist-info" @click="open(g.item)">
-          <div class="playlist-name">
-            {{ g.item.name }}
-            <el-tag v-if="g.item.sourcePlatform" size="small" style="margin-left: 4px">{{ platformLabel(g.item.sourcePlatform) }}</el-tag>
-            <el-tag v-if="g.item.public" size="small" type="success" style="margin-left: 4px">{{ t('playlists.public') }}</el-tag>
-          </div>
-          <div class="playlist-meta">
-            <span>{{ cardMetaShort(g.item) }}</span>
-            <MfIcon v-if="g.item.favorite" name="Heart" :filled="true" :size="13" class="pl-fav-heart" />
-          </div>
-        </div>
-        <el-dropdown trigger="click" class="playlist-menu" @click.stop @command="(cmd: string) => handleCardCommand(cmd, g.item)">
-          <el-button size="small" circle @click.stop><MfIcon name="MoreHorizontal" /></el-button>
-          <template #dropdown>
-            <el-dropdown-menu>
-              <el-dropdown-item command="play"><MfIcon name="Play" />{{ t('playlists.playAll') }}</el-dropdown-item>
-              <el-dropdown-item v-if="g.item.isImported" command="sync"><MfIcon name="RefreshCw" />{{ t('playlists.sync') }}</el-dropdown-item>
-              <el-dropdown-item v-else-if="g.item.pluginSynced" command="refresh"><MfIcon name="RefreshCw" />{{ t('playlists.refresh') }}</el-dropdown-item>
-              <el-dropdown-item v-if="g.item.isDaily" command="convertLocal"><MfIcon name="Pin" />{{ t('playlists.convertLocal') }}</el-dropdown-item>
-              <el-dropdown-item command="rename"><MfIcon name="Pencil" />{{ t('playlists.rename') }}</el-dropdown-item>
-              <el-dropdown-item command="export"><MfIcon name="Download" />{{ t('playlists.export') }}</el-dropdown-item>
-              <el-dropdown-item command="favorite">
-                <MfIcon name="Heart" :filled="g.item.favorite" :size="14" />{{ g.item.favorite ? t('playlists.unfavorite') : t('playlists.favorite') }}
-              </el-dropdown-item>
-              <el-dropdown-item command="addToDaily" divided>
-                <MfIcon name="Wand2" />{{ g.item._inPool ? t('playlists.removeFromPool') : t('playlists.addToPool') }}
-              </el-dropdown-item>
-              <el-dropdown-item command="delete" divided><MfIcon name="Trash2" />{{ t('playlists.deletePlaylist') }}</el-dropdown-item>
-            </el-dropdown-menu>
-          </template>
-        </el-dropdown>
-      </div>
-      <div v-else class="playlist-card is-placeholder" :style="cardStyle(g.idx)">
-        <div class="playlist-cover ph-cover"></div>
-        <div class="playlist-placeholder"><span class="ph-bar"></span><span class="ph-bar short"></span></div>
-      </div>
+        <template #title-extra>
+          <el-tag v-if="g.item.sourcePlatform" size="small" style="margin-left: 4px">{{ platformLabel(g.item.sourcePlatform) }}</el-tag>
+          <el-tag v-if="g.item.public" size="small" type="success" style="margin-left: 4px">{{ t('playlists.public') }}</el-tag>
+        </template>
+        <template #meta-extra>
+          <MfIcon v-if="g.item.favorite" name="Heart" :filled="true" :size="13" class="pl-fav-heart" />
+        </template>
+        <template #corner>
+          <el-dropdown trigger="click" class="playlist-menu" @click.stop @command="(cmd: string) => handleCardCommand(cmd, g.item)">
+            <el-button size="small" circle @click.stop><MfIcon name="MoreHorizontal" /></el-button>
+            <template #dropdown>
+              <el-dropdown-menu>
+                <el-dropdown-item command="play"><MfIcon name="Play" />{{ t('playlists.playAll') }}</el-dropdown-item>
+                <el-dropdown-item v-if="g.item.isImported" command="sync"><MfIcon name="RefreshCw" />{{ t('playlists.sync') }}</el-dropdown-item>
+                <el-dropdown-item v-else-if="g.item.pluginSynced" command="refresh"><MfIcon name="RefreshCw" />{{ t('playlists.refresh') }}</el-dropdown-item>
+                <el-dropdown-item v-if="g.item.isDaily" command="convertLocal"><MfIcon name="Pin" />{{ t('playlists.convertLocal') }}</el-dropdown-item>
+                <el-dropdown-item command="rename"><MfIcon name="Pencil" />{{ t('playlists.rename') }}</el-dropdown-item>
+                <el-dropdown-item command="export"><MfIcon name="Download" />{{ t('playlists.export') }}</el-dropdown-item>
+                <el-dropdown-item command="favorite">
+                  <MfIcon name="Heart" :filled="g.item.favorite" :size="14" />{{ g.item.favorite ? t('playlists.unfavorite') : t('playlists.favorite') }}
+                </el-dropdown-item>
+                <el-dropdown-item command="addToDaily" divided>
+                  <MfIcon name="Wand2" />{{ g.item._inPool ? t('playlists.removeFromPool') : t('playlists.addToPool') }}
+                </el-dropdown-item>
+                <el-dropdown-item command="delete" divided><MfIcon name="Trash2" />{{ t('playlists.deletePlaylist') }}</el-dropdown-item>
+              </el-dropdown-menu>
+            </template>
+          </el-dropdown>
+        </template>
+      </PlaylistCard>
+      <PlaylistCard v-else class="playlist-card" placeholder :style="cardStyle(g.idx)" />
       </template>
     </div>
 
@@ -129,28 +125,31 @@
         <p>{{ searchQuery.trim() ? t('playlists.noResults') : t('playlists.remoteSearchHint', { name: currentProviderName }) }}</p>
       </div>
       <div class="playlist-grid">
-        <div class="playlist-card fnos-card-sheen" v-for="(rp, i) in remoteResults" :key="i">
-          <div class="playlist-cover mf-coverwrap" @click="openRemote(rp)">
+        <PlaylistCard
+          v-for="(rp, i) in remoteResults"
+          :key="i"
+          class="playlist-card"
+          :cover-src="rp.cover || ''"
+          :title="rp.name"
+          :subtitle="(rp.creator ? rp.creator + ' · ' : '') + (rp.trackCount ? t('playlists.songsCount', { count: rp.trackCount }) : '')"
+          :play-action="() => playRemotePl(rp)"
+          :play-label="t('playlists.play', { name: rp.name })"
+          @open="openRemote(rp)"
+        >
+          <template #cover-start>
             <span class="remote-source-tag">{{ rp.providerName ? rp.providerName + "·" : "" }}{{ rp.platformLabel }}</span>
-            <img v-if="rp.cover" :src="rp.cover" loading="lazy" decoding="async" fetchpriority="low" referrerpolicy="no-referrer" />
-            <div v-else class="cover-placeholder"><MfIcon name="List" :size="48" /></div>
-            <CoverPlay size="md" :label="t('playlists.play', { name: rp.name })" :action="() => playRemotePl(rp)" />
-          </div>
-          <div class="playlist-info" @click="openRemote(rp)">
-            <div class="playlist-name">{{ rp.name }}</div>
-            <div class="playlist-meta">
-              <span>{{ rp.creator ? rp.creator + " · " : "" }}{{ rp.trackCount ? t('playlists.songsCount', { count: rp.trackCount }) : "" }}</span>
-            </div>
-          </div>
-          <el-button
-            class="remote-import-btn"
-            size="small"
-            type="primary"
-            :loading="importingId === rp.providerId + ':' + rp.source + ':' + rp.id"
-            :disabled="rp._imported"
-            @click="importRemote(rp)"
-          >{{ rp._imported ? t('playlists.inLibrary') : t('playlists.library') }}</el-button>
-        </div>
+          </template>
+          <template #corner>
+            <el-button
+              class="remote-import-btn"
+              size="small"
+              type="primary"
+              :loading="importingId === rp.providerId + ':' + rp.source + ':' + rp.id"
+              :disabled="rp._imported"
+              @click="importRemote(rp)"
+            >{{ rp._imported ? t('playlists.inLibrary') : t('playlists.library') }}</el-button>
+          </template>
+        </PlaylistCard>
       </div>
 
       <!-- 远程歌单详情:点击卡片 → 预览歌单歌曲(未入库也可播放/加入库) -->
@@ -175,28 +174,31 @@
           <span class="agg-meta">{{ t('playlists.webResultsMeta') }}</span>
         </div>
         <div class="playlist-grid">
-        <div class="playlist-card fnos-card-sheen" v-for="(rp, i) in remoteResults" :key="rp.providerId + ':' + rp.source + ':' + rp.id">
-          <div class="playlist-cover mf-coverwrap" @click="openRemote(rp)">
+        <PlaylistCard
+          v-for="(rp, i) in remoteResults"
+          :key="rp.providerId + ':' + rp.source + ':' + rp.id"
+          class="playlist-card"
+          :cover-src="rp.cover || ''"
+          :title="rp.name"
+          :subtitle="(rp.creator ? rp.creator + ' · ' : '') + (rp.trackCount ? t('playlists.songsCount', { count: rp.trackCount }) : '')"
+          :play-action="() => playRemotePl(rp)"
+          :play-label="t('playlists.play', { name: rp.name })"
+          @open="openRemote(rp)"
+        >
+          <template #cover-start>
             <span class="remote-source-tag">{{ rp.providerName ? rp.providerName + "·" : "" }}{{ rp.platformLabel }}</span>
-            <img v-if="rp.cover" :src="rp.cover" loading="lazy" decoding="async" fetchpriority="low" referrerpolicy="no-referrer" />
-            <div v-else class="cover-placeholder"><MfIcon name="List" :size="48" /></div>
-            <CoverPlay size="md" :label="t('playlists.play', { name: rp.name })" :action="() => playRemotePl(rp)" />
-          </div>
-          <div class="playlist-info" @click="openRemote(rp)">
-            <div class="playlist-name">{{ rp.name }}</div>
-            <div class="playlist-meta">
-              <span>{{ rp.creator ? rp.creator + " · " : "" }}{{ rp.trackCount ? t('playlists.songsCount', { count: rp.trackCount }) : "" }}</span>
-            </div>
-          </div>
-          <el-button
-            class="remote-import-btn"
-            size="small"
-            type="primary"
-            :loading="importingId === rp.providerId + ':' + rp.source + ':' + rp.id"
-            :disabled="rp._imported"
-            @click="importRemote(rp)"
-          >{{ rp._imported ? t('playlists.inLibrary') : t('playlists.library') }}</el-button>
-        </div>
+          </template>
+          <template #corner>
+            <el-button
+              class="remote-import-btn"
+              size="small"
+              type="primary"
+              :loading="importingId === rp.providerId + ':' + rp.source + ':' + rp.id"
+              :disabled="rp._imported"
+              @click="importRemote(rp)"
+            >{{ rp._imported ? t('playlists.inLibrary') : t('playlists.library') }}</el-button>
+          </template>
+        </PlaylistCard>
       </div>
       </template>
     </div>
@@ -269,7 +271,7 @@ let playlistProvidersCache: { at: number; list: any[] } | null = null;
 import { ref, computed, watch, nextTick, onMounted, onActivated, onDeactivated, onUnmounted } from "vue";
 import { useI18n } from "vue-i18n";
 import { useRoute, useRouter } from "vue-router";
-import CoverPlay from "@/components/CoverPlay.vue";
+import PlaylistCard from "@/components/PlaylistCard.vue";
 import RemoteDetailDialog from "@/components/RemoteDetailDialog.vue";
 import { useItemActions, MenuAction } from "@/composables/useItemActions";
 import { playRemoteCollection } from "@/composables/useEntitySearch";
@@ -1256,73 +1258,17 @@ onUnmounted(() => {
 // `.playlist-grid`(远程结果)仍走自动 grid 排列。
 .playlist-grid.virt-grid { display: block; position: relative; width: 100%; }
 .playlist-grid.virt-grid .playlist-card { box-sizing: border-box; }
-// 窗口化懒加载:未加载槽位占位卡(封面灰块 + 骨架条),块到达后由真实卡片替换。
-.playlist-card.is-placeholder {
-  cursor: default;
-  .ph-cover { aspect-ratio: 1; border-radius: 12px; background: linear-gradient(90deg, var(--mf-fill-2) 25%, var(--mf-fill-3) 37%, var(--mf-fill-2) 63%); background-size: 400% 100%; animation: mf-ph 1.2s ease-in-out infinite; }
-  .playlist-placeholder { padding: 10px 4px 0; display: flex; flex-direction: column; gap: 8px;
-    .ph-bar { height: 12px; width: 60%; border-radius: 6px; background: var(--mf-fill-3);
-      &.short { width: 40%; }
-    }
-  }
-}
-@keyframes mf-ph { 0% { background-position: 100% 0; } 100% { background-position: 0 0; } }
-.playlist-card {
-  position: relative; cursor: pointer;
-  border-radius: var(--fnos-radius-lg);
-  overflow: hidden;
-  background: var(--mf-fill-2);
-  border: 1px solid var(--mf-border-1);
-  box-shadow: 0 4px 16px rgba(0,0,0,0.25);
-  transition: transform 0.22s ease, background 0.22s ease, box-shadow 0.22s ease;
-  animation: home-card-in 0.45s ease backwards;  /* backwards: 动画结束后回退到元素常态（无 transform 残留），both 会保持 translateY(0) 终态形成永久 stacking context，旧 Chromium 上可能穿透 fixed 弹窗 */
-  &:hover {
-    transform: translateY(-5px);
-    background: var(--mf-fill-3);
-    box-shadow: 0 14px 34px rgba(0,0,0,0.42);
-    .playlist-cover img { transform: scale(1.06); }
-  }
-  &:active { transform: translateY(-2px) scale(0.98); }
-  .playlist-cover { position: relative; aspect-ratio: 1; overflow: hidden; background: var(--mf-fill-1);
-    img { width: 100%; height: 100%; object-fit: cover; transition: transform 0.5s ease; }
-    .cover-placeholder { width: 100%; height: 100%; background: var(--mf-fill-2); display: flex; align-items: center; justify-content: center; color: var(--fnos-text-muted); }
-    &.fav-cover { background: linear-gradient(135deg, #f5b942, #e94560); color: #fff; display: flex; align-items: center; justify-content: center;
-      .heart-icon { color: #fff; } }
-  }
-  .playlist-info {
-    position: relative;
-    padding: 12px;
-    /* 封面底部信息条底色随皮肤反转（暗色深遮罩 / 浅色浅白渐变），
-       保证标题与元信息文字在任何皮肤下都清晰可读。 */
-    background: var(--mf-cover-info-bg);
-    margin-top: -40px;
-    padding-top: 48px;
-    .playlist-name { font-weight: 600; font-size: 14px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--fnos-text-primary); transition: color 0.18s ease; }
-    .playlist-meta { font-size: 12px; color: var(--fnos-text-tertiary); margin-top: 4px; display: flex; align-items: center; justify-content: space-between; gap: 4px;
-      .pl-fav-heart { color: var(--mf-red-text); flex-shrink: 0; }
-    }
-  }
-  .playlist-info:hover .playlist-name { color: var(--mf-red-text); }
-  .playlist-menu { position: absolute; top: 8px; right: 8px; opacity: 0; transition: opacity 0.2s; z-index: 8; }
-  &:hover .playlist-menu { opacity: 1; }
-}
-@keyframes home-card-in {
-  from { opacity: 0; transform: translateY(14px); }
-  to   { opacity: 1; transform: translateY(0); }
-}
+/* 卡片外框/封面/文字/阴影已统一收口到 components/PlaylistCard.vue，
+   这里只保留歌单页特有的角标与操作位样式。 */
+.pl-fav-heart { color: var(--mf-red-text); flex-shrink: 0; }
+.playlist-card .playlist-menu { position: absolute; top: 8px; right: 8px; opacity: 0; transition: opacity 0.2s; z-index: 8; }
+.playlist-card:hover .playlist-menu { opacity: 1; }
 .pagination-bar { margin-top: 24px; display: flex; justify-content: center; }
 
 @media (max-width: 768px) {
   .playlists-page { padding: 20px 16px; }
   .page-header { flex-direction: column; align-items: flex-start; }
   .playlist-grid { grid-template-columns: repeat(2, 1fr); gap: 12px; }
-  .playlist-card .playlist-info {
-    padding: 10px;
-    margin-top: -32px;
-    padding-top: 36px;
-    .playlist-name { font-size: 13px; white-space: normal; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; line-clamp: 2; }
-    .playlist-meta { font-size: 11px; }
-  }
-  .playlist-menu { opacity: 1; }
+  .playlist-card .playlist-menu { opacity: 1; }
 }
 </style>

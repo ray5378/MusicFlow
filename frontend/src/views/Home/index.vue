@@ -11,21 +11,23 @@
       <div class="top-row">
         <!-- 固定推荐卡：由各推荐插件配置 showOnHome + homePosition 决定(按位次排序)。
              今日漫游(combo 能力)卡片带刷新按钮。 -->
-        <div
+        <PlaylistCard
           v-for="(card, idx) in fixedCards"
           :key="card.playlistId"
-          class="card fnos-card-sheen"
-          :style="{ '--stagger': Math.min(idx + 1, 4) }"
+          :cover-src="card.coverArt ? cover(card.coverArt) : ''"
+          :title="card.playlistName || card.name"
+          :subtitle="card.songCount ? t('home.trackCount', { count: card.songCount }) : t('home.playlist')"
+          :play-action="() => playPl(card)"
+          :play-label="t('home.play', { name: card.playlistName })"
+          :stagger="Math.min(idx + 1, 4)"
+          fetch-priority="high"
+          @open="go('/playlists/' + card.playlistId)"
           @contextmenu="openContextMenu($event, playlistActions(card), card.playlistName, t('home.playlist'))"
           v-longpress="() => openActionSheet(playlistActions(card), card.playlistName, t('home.playlist'))"
         >
-          <div class="card-cover-wrap mf-coverwrap" @click="go('/playlists/' + card.playlistId)">
-            <img v-if="card.coverArt" :src="cover(card.coverArt)" class="card-cover" decoding="async" fetchpriority="high" />
-            <div v-else class="card-cover-ph"><MfIcon name="Headphones" :size="32"  /></div>
-            <span class="badge">{{ card.playlistName || card.name }}</span>
-            <CoverPlay size="md" :label="t('home.play', { name: card.playlistName })" :action="() => playPl(card)" />
+          <template #badge><span class="badge">{{ card.playlistName || card.name }}</span></template>
+          <template v-if="card.isCombo" #cover-overlay>
             <button
-              v-if="card.isCombo"
               class="refresh-btn"
               :title="t('home.refreshRoamTitle')"
               :disabled="refreshing"
@@ -33,40 +35,27 @@
             >
               <MfIcon name="RefreshCw" :size="16" :class="{ spinning: refreshing }" />
             </button>
-          </div>
-          <div class="card-body" @click="go(`/playlists/${card.playlistId}`)">
-            <div class="card-title">{{ card.playlistName || card.name }}</div>
-            <div class="card-sub">{{ card.songCount ? t('home.trackCount', { count: card.songCount }) : t('home.playlist') }}</div>
-          </div>
-        </div>
+          </template>
+        </PlaylistCard>
 
         <!-- 并排随机抽取的歌单 -->
-        <div
+        <PlaylistCard
           v-for="(pl, idx) in randomCards"
           :key="pl.id"
-          class="card fnos-card-sheen"
-          :style="{ '--stagger': Math.min(idx + 1, 4) }"
+          :cover-src="pl.coverArt ? cover(pl.coverArt) : ''"
+          :title="pl.name"
+          :subtitle="pl.songCount ? t('home.trackCount', { count: pl.songCount }) : t('home.playlist')"
+          :play-action="() => playPl(pl)"
+          :play-label="t('home.play', { name: pl.name })"
+          :stagger="Math.min(idx + 1, 4)"
+          fetch-priority="high"
+          @open="go('/playlists/' + pl.id)"
           @contextmenu="openContextMenu($event, playlistActions(pl), pl.name, t('home.playlist'))"
           v-longpress="() => openActionSheet(playlistActions(pl), pl.name, t('home.playlist'))"
-        >
-          <div class="card-cover-wrap mf-coverwrap" @click="go('/playlists/' + pl.id)">
-            <img v-if="pl.coverArt" :src="cover(pl.coverArt)" class="card-cover" decoding="async" fetchpriority="high" />
-            <div v-else class="card-cover-ph"><MfIcon name="Headphones" :size="32"  /></div>
-            <CoverPlay size="md" :label="t('home.play', { name: pl.name })" :action="() => playPl(pl)" />
-          </div>
-          <div class="card-body" @click="go(`/playlists/${pl.id}`)">
-            <div class="card-title">{{ pl.name }}</div>
-            <div class="card-sub">{{ pl.songCount ? t('home.trackCount', { count: pl.songCount }) : t('home.playlist') }}</div>
-          </div>
-        </div>
+        />
 
-        <!-- 占位（无数据时，按 homeCount 补齐）
-             首屏占位只保留静态骨架：不用 fnos-shimmer（每张卡一个带动画的 ::after 图层），
-             也不跑 home-card-in 入场动画——它们会在数据到达后被整体替换，动画纯属浪费首帧预算。 -->
-        <div v-for="n in placeholderHomeCount()" :key="'ph-pl-' + n" class="card placeholder placeholder-static">
-          <div class="card-cover-wrap"><div class="card-cover-ph"></div></div>
-          <div class="card-body"><div class="sk-line"></div><div class="sk-line short"></div></div>
-        </div>
+        <!-- 占位（无数据时，按 homeCount 补齐） -->
+        <PlaylistCard v-for="n in placeholderHomeCount()" :key="'ph-pl-' + n" placeholder />
       </div>
     </section>
 
@@ -83,22 +72,19 @@
           <span class="more" @click="go('/playlists?filter=' + encodeURIComponent(group.source))">{{ t('home.viewGroupPlaylists', { name: group.name }) }} ›</span>
         </div>
         <div class="grid-row">
-          <div
+          <PlaylistCard
             v-for="pl in group.playlists"
             :key="'lr-' + group.source + '-' + pl.id"
-            class="card fnos-card-sheen"
-          >
-            <div class="card-cover-wrap mf-coverwrap" @click="go('/playlists/' + pl.id)">
-              <img v-if="pl.coverArt" v-lazy-cover="cover(pl.coverArt)" class="card-cover" decoding="async" fetchpriority="low" />
-              <div v-else class="card-cover-ph"><MfIcon name="Headphones" :size="28" /></div>
-              <PlatformBadge :source="group.source" />
-              <CoverPlay size="md" :label="t('home.play', { name: pl.name })" :action="() => playPl(pl)" />
-            </div>
-            <div class="card-body" @click="go('/playlists/' + pl.id)">
-              <div class="card-title">{{ pl.name }}</div>
-              <div class="card-sub">{{ pl.songCount ? t('home.trackCount', { count: pl.songCount }) : t('home.playlist') }}</div>
-            </div>
-          </div>
+            :cover-src="pl.coverArt ? cover(pl.coverArt) : ''"
+            :title="pl.name"
+            :subtitle="pl.songCount ? t('home.trackCount', { count: pl.songCount }) : t('home.playlist')"
+            :source="group.source"
+            :play-action="() => playPl(pl)"
+            :play-label="t('home.play', { name: pl.name })"
+            lazy-cover
+            fetch-priority="low"
+            @open="go('/playlists/' + pl.id)"
+          />
         </div>
     </section>
     </LazyMount>
@@ -112,7 +98,7 @@ import { useRouter } from "vue-router";
 import api, { formatApiError } from "@/api";
 import { waitAsyncTask } from "@/utils/asyncTask";
 import { ElMessage } from "element-plus";
-import CoverPlay from "@/components/CoverPlay.vue";
+import PlaylistCard from "@/components/PlaylistCard.vue";
 import LazyMount from "@/components/LazyMount.vue";
 import { useItemActions } from "@/composables/useItemActions";
 import { usePlayContent } from "@/composables/usePlayContent";
@@ -601,36 +587,6 @@ onMounted(async () => {
   grid-auto-rows: 1fr;
   gap: 16px;
 }
-.card {
-  border-radius: var(--fnos-radius-lg);
-  overflow: hidden;
-  background: var(--mf-fill-2);
-  border: 1px solid var(--mf-border-2);
-  cursor: pointer;
-  transition: transform 0.22s ease, box-shadow 0.22s ease, background 0.22s ease;
-  display: flex; flex-direction: column;
-  animation: home-card-in 0.45s ease backwards;  /* backwards: 动画结束后回退到元素常态（无 transform 残留），both 会保持 translateY(0) 终态形成永久 stacking context，旧 Chromium 上可能穿透 fixed 弹窗 */
-  animation-delay: calc(var(--stagger, 0) * 60ms);
-  &:hover {
-    transform: translateY(-5px);
-    background: var(--mf-fill-3);
-    box-shadow: 0 14px 34px rgba(0, 0, 0, 0.45);
-    .card-cover { transform: scale(1.06); }
-  }
-  &:active { transform: translateY(-2px) scale(0.98); }
-}
-@keyframes home-card-in {
-  from { opacity: 0; transform: translateY(14px); }
-  to   { opacity: 1; transform: translateY(0); }
-}
-.card-cover-wrap { position: relative; overflow: hidden; border-radius: var(--fnos-radius-lg) var(--fnos-radius-lg) 0 0; background: var(--mf-fill-1); }
-.card-cover { width: 100%; aspect-ratio: 1; object-fit: cover; display: block; transition: transform 0.5s ease; }
-.card-cover-ph {
-  width: 100%; aspect-ratio: 1;
-  background: linear-gradient(135deg, rgba(246, 44, 85, 0.32), rgba(27, 115, 251, 0.30));
-  display: flex; align-items: center; justify-content: center;
-  color: rgba(255, 255, 255, 0.82);
-}
 .badge {
   position: absolute; top: 10px; left: 10px;
   background: var(--fnos-red); color: #fff;
@@ -651,18 +607,6 @@ onMounted(async () => {
 }
 .refresh-btn .spinning { animation: mf-spin 0.9s linear infinite; }
 @keyframes mf-spin { to { transform: rotate(360deg); } }
-.card-cover-wrap { cursor: pointer; }
-.card-body { padding: 10px 12px 12px; cursor: pointer; }
-.card-body:hover .card-title { color: var(--mf-red-text); }
-.card-title { font-size: 14px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; transition: color 0.18s ease; }
-.card-sub { font-size: 12px; color: var(--fnos-text-tertiary); margin-top: 3px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-
-/* 占位骨架 */
-.card.placeholder { cursor: default; &:hover { transform: none; box-shadow: none; background: var(--mf-fill-2); } }
-/* 首屏占位不参与入场动画（见模板注释） */
-.card.placeholder-static { animation: none; }
-.sk-line { height: 10px; border-radius: 6px; background: var(--mf-fill-3); margin-bottom: 7px; }
-.sk-line.short { width: 55%; }
 
 /* 中间：随机专辑（横向网格，可换行） */
 .grid-row {
@@ -684,9 +628,6 @@ onMounted(async () => {
   /* 移动端：8 张等大卡 2 列（4 行），正好铺满 */
   .top-row { grid-template-columns: repeat(2, 1fr); gap: 12px; grid-auto-rows: auto; }
   .grid-row { grid-template-columns: repeat(2, 1fr); gap: 12px; }
-  .card-body { padding: 8px 10px 10px; }
-  .card-title { font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .card-sub { font-size: 11.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .badge { font-size: 11px; padding: 2px 8px; }
 }
 </style>
