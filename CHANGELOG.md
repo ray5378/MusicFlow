@@ -2,6 +2,13 @@
 
 本文件记录各版本的主要变更。版本号遵循语义化版本，仅在打 `vX.Y.Z` tag 时由 CI 构建并发布（产物：Docker 镜像）。
 
+## [5.2.10] - 2026-12-19
+
+### Fix 公用歌单卡片兼容首页封面 e2e 选择器
+
+- `frontend/src/components/PlaylistCard.vue`：重构后补回 `.card` / `.playlist-card` / `.placeholder` / `.card-cover` / `.card-cover-wrap` / `.card-body` 兼容类名，首页首屏封面 `fetchpriority=high/low` 与歌单页卡片断言恢复。
+- 验证：修复后 `frontend-responsive`（首页封面 e2e）CI 由 4 failed 转为 success。
+
 ## [5.2.9] - 2026-12-19
 
 ### Refactor 歌单卡片抽成公用组件（首页与歌单页同一套）
