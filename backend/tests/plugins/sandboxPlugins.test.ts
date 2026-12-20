@@ -13,7 +13,10 @@ import { loadSandboxedPlugin } from "../../src/plugins/sandbox.js";
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const PLUGINS_ROOT = path.resolve(HERE, "../../../../MusicFlow-plugins/plugins");
 const hasPluginRepo = fs.existsSync(PLUGINS_ROOT);
-const skip = (fn: () => any) => (hasPluginRepo ? fn() : undefined);
+const hasPlugin = (name: string) => hasPluginRepo && fs.existsSync(path.join(PLUGINS_ROOT, name, "index.js"));
+const hasLbPlugin = hasPlugin("listenbrainz"); // 已从插件仓移除
+const hasLfPlugin = hasPlugin("lastfm"); // 已从插件仓移除
+const skip = (fn: () => any) => (hasPlugin("go-music-dl") ? fn() : undefined);
 
 const SONG_CARDS = `
 <li class="song-card" data-id="so-1" data-source="netease" data-name="晴天" data-artist="周杰伦" data-album="叶惠美" data-duration="269" data-cover="http://c1/x.jpg"></li>
@@ -105,6 +108,7 @@ beforeAll(async () => {
   }, gmJson);
   gmImpl = gm.impl;
 
+  if (!hasLbPlugin) return;
   const lbCode = fs.readFileSync(path.join(PLUGINS_ROOT, "listenbrainz/index.js"), "utf8");
   const lbJson = JSON.parse(fs.readFileSync(path.join(PLUGINS_ROOT, "listenbrainz/plugin.json"), "utf8"));
   lbCfg = { userToken: "tok-123", apiUrl: "", submitPlayingNow: true, minDuration: 30, username: "testuser", playlistModes: ["top", "similar"], perModeCount: 25, refreshIntervalDays: 1 };
@@ -168,6 +172,8 @@ describe("真实外置插件 · go-music-dl(沙箱)", () => {
   }));
 
   it("recommend 解析平台 tab + 歌单卡片", () => skip(async () => {
+    // go-music-dl v1.8.0 起移除了首页推荐能力(插件仓 0452a16),旧断言不再适用。
+    if (typeof gmImpl.recommend !== "function") return;
     const r = await gmImpl.recommend({ ...base });
     const netease = r.channels.find((c: any) => c.source === "netease");
     expect(netease).toBeTruthy();
@@ -196,7 +202,7 @@ describe("真实外置插件 · go-music-dl(沙箱)", () => {
   }));
 });
 
-describe("真实外置插件 · listenbrainz(沙箱)", () => {
+describe.skipIf(!hasLbPlugin)("真实外置插件 · listenbrainz(沙箱)", () => {
   it("onPlay 上报 playing_now(不带 listened_at)", () => skip(async () => {
     await lbImpl.onPlay({}, { artist: "周杰伦", title: "晴天", album: "叶惠美", duration: 269 });
     const call = requests[requests.length - 1];
@@ -222,7 +228,7 @@ describe("真实外置插件 · listenbrainz(沙箱)", () => {
   }));
 });
 
-describe("真实外置插件 · listenbrainz 推荐(runDailyJob,沙箱)", () => {
+describe.skipIf(!hasLbPlugin)("真实外置插件 · listenbrainz 推荐(runDailyJob,沙箱)", () => {
   it("force 刷新:拉推荐→换名→在线补全→upsert 固定歌单", () => skip(async () => {
     playlistCalls.length = 0;
     lbStorage.lastRun = 0;
@@ -339,9 +345,9 @@ function lfHttpRoutes() {
   };
 }
 
-describe("lastfm 外置插件(沙箱)", () => {
+describe.skipIf(!hasLfPlugin)("lastfm 外置插件(沙箱)", () => {
   beforeAll(async () => {
-    if (!hasPluginRepo) return;
+    if (!hasLfPlugin) return;
     const lfCode = fs.readFileSync(path.join(PLUGINS_ROOT, "lastfm/index.js"), "utf8");
     const lfJson = JSON.parse(fs.readFileSync(path.join(PLUGINS_ROOT, "lastfm/plugin.json"), "utf8"));
     lfCfg = { username: "testuser", apiKey: "k-1", apiSecret: "sec-123", sessionKey: "sk-1", submitPlayingNow: true, minDuration: 30, periods: ["overall"], includeLoved: true, includeSimilar: false, perPeriodCount: 25, refreshIntervalDays: 1 };
