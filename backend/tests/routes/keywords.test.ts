@@ -118,7 +118,7 @@ describe("GET /v1/keywords", () => {
     expect(res.status).toBe(200);
     expect(res.body.success).toBe(true);
     expect(res.body.items).toHaveLength(DEFAULT_KEYWORDS.length);
-    expect(res.body.items.map((k: any) => k.name)).toEqual(["抖音", "热歌", "经典", "粤语", "流行", "DJ", "学习"]);
+    expect(res.body.items.map((k: any) => k.name)).toEqual(["抖音", "热歌", "经典", "粤语", "流行", "DJ", "学习", "车载"]);
     const dy = res.body.items[0];
     expect(dy).toMatchObject({
       id: keywordIdFor("抖音"),
@@ -217,7 +217,7 @@ describe("GET /v1/local-recommend 透传关键词频道", () => {
     expect(res.status).toBe(200);
     const ch = (res.body.channels || []).find((c: any) => c.source === "keyword");
     expect(ch).toBeTruthy();
-    expect(ch.name).toBe("关键词");
+    expect(ch.name).toBe("类合歌单");
     expect(ch.sortOrder).toBe(30);
     expect(ch.playlists.map((p: any) => p.name)).toEqual(["抖音", "经典"]);
     expect(ch.playlists[0]).toMatchObject({

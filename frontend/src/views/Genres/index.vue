@@ -15,22 +15,7 @@
       </div>
     </div>
 
-    <!-- Genre filter chips -->
-    <div class="genre-list" v-loading="genresLoading">
-      <div
-        class="genre-chip"
-        :class="{ active: currentGenre === g.name }"
-        v-for="g in genres"
-        :key="g.name"
-        @click="selectGenre(g)"
-      >
-        <span class="genre-name">{{ g.name }}</span>
-        <span class="genre-count">{{ t('genres.songsCount', { count: g.songCount }) }}</span>
-      </div>
-      <div v-if="genres.length === 0 && !genresLoading" class="genre-empty">{{ t('genres.empty') }}</div>
-    </div>
-
-    <!-- Keyword filter chips (same page as genres; hidden when plugin disabled / empty) -->
+    <!-- 类合歌单 chips 放在流派标签之上(同一页面,插件停用/为空时整块隐藏) -->
     <div v-if="keywords.length > 0" class="keyword-section">
       <div class="section-label">{{ t('genres.keywordsTitle') }}</div>
       <div class="genre-list keyword-list" v-loading="keywordsLoading">
@@ -45,6 +30,22 @@
           <span class="genre-count">{{ t('genres.playlistsCount', { count: k.playlistCount }) }}</span>
         </div>
       </div>
+    </div>
+
+    <!-- Genre filter chips -->
+    <div class="section-label">{{ t('genres.genresTitle') }}</div>
+    <div class="genre-list" v-loading="genresLoading">
+      <div
+        class="genre-chip"
+        :class="{ active: currentGenre === g.name }"
+        v-for="g in genres"
+        :key="g.name"
+        @click="selectGenre(g)"
+      >
+        <span class="genre-name">{{ g.name }}</span>
+        <span class="genre-count">{{ t('genres.songsCount', { count: g.songCount }) }}</span>
+      </div>
+      <div v-if="genres.length === 0 && !genresLoading" class="genre-empty">{{ t('genres.empty') }}</div>
     </div>
 
     <!-- Songs of selected genre -->

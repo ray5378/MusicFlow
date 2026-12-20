@@ -12,7 +12,9 @@ export function coverUrl(id: string | undefined, fallback = 300): string {
     typeof window !== "undefined" && window.innerWidth <= 768
       ? Math.min(fallback, 150)
       : fallback;
-  const q = `/rest/getCoverArt?id=${id}&size=${size}`;
+  // 必须编码:歌单 id 可能含 + / = 等字符(如 JOOX 导入歌单 pl-kw-joox-xxx+yy==),
+  // 直接拼接会让 + 在查询串里被解析成空格 → 后端查不到封面返回占位图。
+  const q = `/rest/getCoverArt?id=${encodeURIComponent(id)}&size=${size}`;
   // 封面 <img> 无法携带请求头。2026-11-09 起登录会把 JWT 同步到 mf_token cookie
   // (见 stores/auth.ts),由浏览器自动随图片请求携带 —— URL 因此不含 token,
   // 保持稳定,浏览器缓存可跨会话复用。

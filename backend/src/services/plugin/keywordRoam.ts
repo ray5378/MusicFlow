@@ -31,7 +31,7 @@ export const KEYWORD_ROAM_PLAYLIST_PREFIX = "pl-kw-";
 export const KEYWORD_ROAM_MAX_SONGS = 1000;
 export const DEFAULT_HOME_COUNT = 6;
 export const MAX_HOME_COUNT = 50;
-export const DEFAULT_KEYWORDS = ["抖音", "热歌", "经典", "粤语", "流行|POP", "DJ", "学习"];
+export const DEFAULT_KEYWORDS = ["抖音", "热歌", "经典", "粤语", "流行|POP", "DJ", "学习", "车载"];
 
 const HOUSE_TAG = "[keyword-roam]";
 const COUNTS_SIG_KEY = "keyword-roam:counts-signature";
@@ -587,7 +587,7 @@ export function ensureKeywordRoam(
   const cover = pickDailyCover(matched);
   const display = parsed.display;
   const name = `${display}·漫游`;
-  const comment = `${HOUSE_TAG} ${dateStr} 关键词「${display}」漫游 ${picked.length} 首`;
+  const comment = `${HOUSE_TAG} ${dateStr} 类合歌单「${display}」漫游 ${picked.length} 首`;
   const owner = systemOwnerId();
 
   const tx = sqlite.transaction(() => {
@@ -802,7 +802,7 @@ export function recommendLocalKeywords(): { channels: KeywordChannel[] } {
       channels: [
         {
           source: "keyword",
-          name: "关键词",
+          name: "类合歌单",
           count: playlists.length,
           sortOrder: cfg.sortOrder,
           playlists,
@@ -833,7 +833,7 @@ export function runKeywordRoamDailyJob(opts?: { force?: boolean }): string | nul
     }
     touchCountsSignature();
     if (rows.length === 0) return null;
-    return `${dateStr}: ${rows.length} 个关键词,漫游歌单共 ${totalSongs} 首`;
+    return `${dateStr}: ${rows.length} 个类合歌单,漫游歌单共 ${totalSongs} 首`;
   } catch (e: any) {
     log.error("keyword roam daily job failed", { err: e?.message || e });
     return null;
@@ -844,29 +844,29 @@ export function runKeywordRoamDailyJob(opts?: { force?: boolean }): string | nul
 
 export const keywordRoamManifest: PluginManifest = {
   id: KEYWORD_ROAM_PLUGIN_ID,
-  name: "关键词漫游",
+  name: "类合歌单漫游",
   version: "1.0.0",
   type: "recommender",
-  description: "按歌单名关键词归类歌单,提供关键词详情与每日漫游动态歌单及首页卡片",
+  description: "按歌单名归类类合歌单,提供类合歌单详情与每日漫游动态歌单及首页卡片",
   capabilities: ["localPlatformRecommend"],
   defaultEnabled: true,
   configSchema: [
     {
       key: "keywords",
-      label: "关键词列表",
+      label: "类合歌单列表",
       type: "text-list",
       default: DEFAULT_KEYWORDS,
       resetDefault: true,
       group: "frontend",
-      help: "一行一个关键词,支持 | 表示别名(如 流行|POP 命中歌单名含“流行”或“POP”的歌单);显示名为第一个词。",
+      help: "一行一个类合歌单,支持 | 表示别名(如 流行|POP 命中歌单名含“流行”或“POP”的歌单);显示名为第一个词;行顺序即首页与风格页显示顺序,可用上下按钮调整。",
     },
     {
       key: "homeCount",
-      label: "首页显示关键词数",
+      label: "首页显示类合歌单数",
       type: "number",
       default: DEFAULT_HOME_COUNT,
       group: "frontend",
-      help: "1~50,默认 6;按关键词配置顺序取前 N 个有命中的关键词。",
+      help: "1~50,默认 6;按类合歌单配置顺序取前 N 个有命中的类合歌单。",
     },
     {
       key: "sortOrder",
@@ -880,9 +880,9 @@ export const keywordRoamManifest: PluginManifest = {
   ],
   i18n: {
     en: {
-      name: "Keyword Roam",
+      name: "Merged Playlist Roam",
       description:
-        "Group playlists by keywords in playlist names, with keyword detail, daily deduplicated roam playlists and home cards",
+        "Group playlists by names into merged playlists, with merged-playlist detail, daily deduplicated roam playlists and home cards",
       documentation: `### Features
 Virtual keyword tags derived from playlist names: any music playlist whose name contains a configured keyword (or one of its \`|\` aliases) is grouped under that keyword. No song tags are written and no keyword↔song table is kept.
 
@@ -890,7 +890,7 @@ Virtual keyword tags derived from playlist names: any music playlist whose name 
 1. The \`keywords\` config is a \`text-list\` (one keyword per line, \`|\` means OR aliases, e.g. \`流行|POP\`). The first alias is the display name.
 2. Daily job (\`runDailyJob\`): syncs keywords, recomputes cached playlist/song counts, and rebuilds one deduplicated random roam playlist per keyword (\`pl-kw-<keywordId>\`, at most 1000 songs; lazily generated on first access if missed).
 3. A daily cover is picked randomly from the keyword's matching playlists (falls back to the first song cover, then to the placeholder).
-4. \`recommendLocal()\` returns a home channel named "关键词" with one playlist-style card per keyword (ordered by config order, limited by \`homeCount\`, cards with 0 matches hidden).
+4. \`recommendLocal()\` returns a home channel named "类合歌单" with one playlist-style card per merged playlist (ordered by config order, limited by \`homeCount\`, cards with 0 matches hidden).
 
 ### Notes
 - Only \`kind='music'\` playlists are matched; system playlists (daily / roam / random) and keyword roam playlists themselves are excluded.
@@ -898,12 +898,12 @@ Virtual keyword tags derived from playlist names: any music playlist whose name 
 - Disabling the plugin hides keyword entries and stops updating roam playlists (existing playlists are kept).`,
       fields: {
         keywords: {
-          label: "Keywords",
-          help: "One keyword per line; use | for aliases (e.g. 流行|POP matches playlists containing either word). The first word is the display name.",
+          label: "Merged playlists",
+          help: "One entry per line; use | for aliases (e.g. 流行|POP matches playlists containing either word). The first word is the display name; row order is the display order on Home and Styles (use the up/down buttons to reorder).",
         },
         homeCount: {
-          label: "Home keyword count",
-          help: "1–50, default 6; shows the first N keywords (in config order) that have matches.",
+          label: "Home merged playlist count",
+          help: "1–50, default 6; shows the first N merged playlists (in config order) that have matches.",
         },
         sortOrder: {
           label: "Home display order",
@@ -925,18 +925,18 @@ Virtual keyword tags derived from playlist names: any music playlist whose name 
     },
   },
   documentation: `### 功能介绍
-按「歌单名包含关键词」把音乐歌单归到关键词虚拟分类下(不写歌曲标签、不建关键词↔歌曲表)。支持 \`|\` 表示别名 OR(如 \`流行|POP\`),显示名为第一个词;内置默认关键词:抖音、热歌、经典、粤语、流行|POP、DJ、学习,可删可加,"恢复默认"仅回填表单。
+按「歌单名包含类合歌单词」把音乐歌单归类到类合歌单下(不写歌曲标签、不建类合歌单↔歌曲表)。支持 \`|\` 表示别名 OR(如 \`流行|POP\`),显示名为第一个词;内置默认类合歌单:抖音、热歌、经典、粤语、流行|POP、DJ、学习、车载,可删可加、可用上下按钮调整顺序,"恢复默认"仅回填表单。
 
 ### 处理逻辑
-1. 配置 \`keywords\`(text-list,一行一个关键词)同步进 keywords 表;
-2. 实时按歌单名匹配(仅 \`kind='music'\`,排除今日推荐/本地推荐/今日漫游/随机歌曲等系统歌单与关键词漫游歌单自身);共享集合 = 公开 + 导入/插件歌单,当前用户视图再叠加自己的私有歌单;
-3. 每日任务:重算计数缓存 → 每个关键词生成/重建当日动态漫游歌单(跨歌单按 song_id 去重后随机,上限 1000 首,当日幂等,漏跑/新关键词首次访问懒生成)→ 随机抽一张命中歌单封面作为当日封面(回退首曲封面,再回退占位图);
-4. \`recommendLocal()\` 输出首页「关键词」分区:按配置顺序取前 \`homeCount\` 个有命中的关键词,每个关键词一张歌单样式卡片(封面为当日封面,点播放 = 关键词漫游,点卡片进入 = 命中歌单列表)。
+1. 配置 \`keywords\`(text-list,一行一个类合歌单)同步进 keywords 表,数组顺序即显示顺序;
+2. 实时按歌单名匹配(仅 \`kind='music'\`,排除今日推荐/本地推荐/今日漫游/随机歌曲等系统歌单与类合歌单漫游歌单自身);共享集合 = 公开 + 导入/插件歌单,当前用户视图再叠加自己的私有歌单;
+3. 每日任务:重算计数缓存 → 每个类合歌单生成/重建当日动态漫游歌单(跨歌单按 song_id 去重后随机,上限 1000 首,当日幂等,漏跑/新类合歌单首次访问懒生成)→ 随机抽一张命中歌单封面作为当日封面(回退首曲封面,再回退占位图);
+4. \`recommendLocal()\` 输出首页「类合歌单」分区:按配置顺序取前 \`homeCount\` 个有命中的类合歌单,每个类合歌单一张歌单样式卡片(封面为当日封面,点播放 = 随机漫游,点卡片进入 = 命中歌单列表)。
 
 ### 说明
-- 动态漫游歌单(\`pl-kw-<keywordId>\`,名称 \`<首词>·漫游\`)不出现在普通歌单列表/搜索/REST getPlaylists,只经关键词入口/首页卡片访问;
+- 动态漫游歌单(\`pl-kw-<keywordId>\`,名称 \`<首词>·漫游\`)不出现在普通歌单列表/搜索/REST getPlaylists,只经类合歌单入口/首页卡片访问;
 - 每次播放/随机漫游由端侧对当天动态歌单重新洗牌;投屏走 \`playMode:'shuffle'\`;
-- 停用本插件后首页分区与关键词入口隐藏,动态歌单停止更新但保留;重新启用后恢复。`,
+- 停用本插件后首页分区与类合歌单入口隐藏,动态歌单停止更新但保留;重新启用后恢复。`,
 };
 
 export const keywordRoamPlugin: any = {

@@ -205,6 +205,21 @@
                 <!-- text-list:一行一个字符串的可增删编辑行(如 lx-source 音源列表),由 manifest configSchema 声明 -->
                 <div v-else-if="f.type === 'text-list'" class="candidate-list">
                   <div v-for="(row, idx) in (editConfig[f.key] || [])" :key="idx" class="candidate-row">
+                    <!-- 顺序即配置数组顺序(如类合歌单的首页/风格页排序):上移/下移后保存生效 -->
+                    <el-button
+                      circle
+                      text
+                      :disabled="idx === 0"
+                      :title="t('admin.plugins.moveRowUpTitle')"
+                      @click="moveTextRow(f.key, idx, -1)"
+                    >↑</el-button>
+                    <el-button
+                      circle
+                      text
+                      :disabled="idx === (editConfig[f.key] || []).length - 1"
+                      :title="t('admin.plugins.moveRowDownTitle')"
+                      @click="moveTextRow(f.key, idx, 1)"
+                    >↓</el-button>
                     <el-input v-model="editConfig[f.key][idx]" style="flex: 1; min-width: 0" />
                     <el-button circle text type="danger" :title="t('admin.plugins.removeRowTitle')" @click="removeTextRow(f.key, idx)">✕</el-button>
                   </div>
@@ -1158,6 +1173,16 @@ function addTextRow(key: string) {
 function removeTextRow(key: string, idx: number) {
   const arr = editConfig[key];
   if (Array.isArray(arr)) arr.splice(idx, 1);
+}
+
+// text-list:上移/下移一行(数组顺序即插件配置顺序,如类合歌单的首页/风格页显示顺序)
+function moveTextRow(key: string, idx: number, delta: number) {
+  const arr = editConfig[key];
+  if (!Array.isArray(arr)) return;
+  const target = idx + delta;
+  if (target < 0 || target >= arr.length) return;
+  const [item] = arr.splice(idx, 1);
+  arr.splice(target, 0, item);
 }
 
 // text-list:把字段 default 深拷贝回填表单(只改表单,点「保存配置」后才真正生效)

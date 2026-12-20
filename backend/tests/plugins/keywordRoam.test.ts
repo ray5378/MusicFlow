@@ -163,12 +163,12 @@ describe("关键词解析与稳定 id", () => {
 });
 
 describe("配置同步", () => {
-  it("默认 7 个关键词按配置顺序写入 keywords 表", () => {
+  it("默认 8 个类合歌单按配置顺序写入 keywords 表", () => {
     const rows = syncKeywordsFromConfig();
     expect(rows.map((r) => r.keyword_raw)).toEqual(DEFAULT_KEYWORDS);
-    expect(rows.map((r) => r.sort_order)).toEqual([0, 1, 2, 3, 4, 5, 6]);
+    expect(rows.map((r) => r.sort_order)).toEqual(DEFAULT_KEYWORDS.map((_, i) => i));
     expect(rows.find((r) => r.keyword_raw === "流行|POP")!.keyword_display).toBe("流行");
-    expect(rows).toHaveLength(7);
+    expect(rows).toHaveLength(DEFAULT_KEYWORDS.length);
   });
 
   it("删除关键词会清理 keywords 行与动态漫游歌单及曲目;顺序变化刷新 sort_order", () => {
@@ -442,7 +442,7 @@ describe("对外视图 / 首页推荐 / 每日任务", () => {
     expect(res.channels).toHaveLength(1);
     const ch = res.channels[0];
     expect(ch.source).toBe("keyword");
-    expect(ch.name).toBe("关键词");
+    expect(ch.name).toBe("类合歌单");
     expect(ch.sortOrder).toBe(30);
     expect(ch.playlists.map((p) => p.name)).toEqual(["抖音", "热歌"]); // 经典 0 命中隐藏
     expect(ch.count).toBe(2);
@@ -478,7 +478,7 @@ describe("对外视图 / 首页推荐 / 每日任务", () => {
   it("runDailyJob: 同步配置、重算计数并生成所有动态歌单;停用返回 null", async () => {
     const summary = runKeywordRoamDailyJob({ force: true });
     expect(summary).toBeTruthy();
-    expect(summary).toContain("3 个关键词");
+    expect(summary).toContain("3 个类合歌单");
     const rows = listKeywordRows();
     const dy = rows.find((r) => r.keyword_raw === "抖音")!;
     expect(dy.playlist_count).toBe(1);
@@ -510,6 +510,6 @@ describe("对外视图 / 首页推荐 / 每日任务", () => {
     expect(cfg.homeCount).toBe(50);
     expect(cfg.sortOrder).toBe(30);
     expect(cfg.enabled).toBe(true);
-    expect(cfg.keywords).toHaveLength(7);
+    expect(cfg.keywords).toHaveLength(DEFAULT_KEYWORDS.length);
   });
 });
