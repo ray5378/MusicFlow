@@ -31,7 +31,36 @@ export const KEYWORD_ROAM_PLAYLIST_PREFIX = "pl-kw-";
 export const KEYWORD_ROAM_MAX_SONGS = 1000;
 export const DEFAULT_HOME_COUNT = 6;
 export const MAX_HOME_COUNT = 50;
-export const DEFAULT_KEYWORDS = ["抖音", "热歌", "经典", "粤语", "流行|POP", "DJ", "学习", "车载"];
+export const DEFAULT_KEYWORDS = [
+  // 现有类合歌单(补全别名扩大召回)
+  "抖音|短视频",
+  "热歌|热门|爆款|最火|飙升|神曲",
+  "经典|怀旧|老歌|金曲|回忆|珍藏",
+  "粤语|港乐|香港|港风",
+  "流行|POP|国语",
+  "DJ|舞曲|慢摇|串烧|蹦迪|夜店|劲爆",
+  "学习|自习|刷题|专注|背书|考试|考研",
+  "车载|开车|兜风|车友|驾驶",
+  // 新增:高命中主题(伤感/民谣/抒情/情歌 排前,首页默认展示前12个)
+  "伤感|伤心|流泪|emo|心碎|失恋|难过",
+  "民谣",
+  "抒情|慢歌",
+  "情歌|对唱|告白|恋爱|甜蜜|浪漫|婚礼",
+  // 新增:场景/曲风/情绪/地区/音质
+  "助眠|睡眠|睡前|失眠|催眠|哄睡|好梦|安眠|睡觉|卧室|白噪音|冥想",
+  "新歌|上新|新曲|抢鲜|首发",
+  "说唱|嘻哈|Rap|HipHop|Hip-Hop|Trap",
+  "电音|电子|EDM|House|Techno|Synthwave|Funk|Disco",
+  "影视|OST|原声|配乐|主题曲|插曲|电影|电视剧|古偶",
+  "综艺|音综|选秀",
+  "K歌|KTV|麦霸|唱歌|浴室|点唱",
+  "纯音|纯音乐|轻音乐|钢琴|古典|器乐|吉他",
+  "欧美|英文|英语",
+  "治愈|疗愈|放松|减压|解压",
+  "古风|国风|国潮|国乐|戏腔",
+  "无损|HiFi|发烧|试音|煲机|DSD",
+  "华语|国语",
+];
 
 const HOUSE_TAG = "[keyword-roam]";
 const COUNTS_SIG_KEY = "keyword-roam:counts-signature";

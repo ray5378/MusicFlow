@@ -118,15 +118,15 @@ describe("GET /v1/keywords", () => {
     expect(res.status).toBe(200);
     expect(res.body.success).toBe(true);
     expect(res.body.items).toHaveLength(DEFAULT_KEYWORDS.length);
-    expect(res.body.items.map((k: any) => k.name)).toEqual(["抖音", "热歌", "经典", "粤语", "流行", "DJ", "学习", "车载"]);
+    expect(res.body.items.map((k: any) => k.name)).toEqual(DEFAULT_KEYWORDS.map((raw) => raw.split("|")[0]));
     const dy = res.body.items[0];
     expect(dy).toMatchObject({
-      id: keywordIdFor("抖音"),
-      raw: "抖音",
+      id: keywordIdFor(DEFAULT_KEYWORDS[0]),
+      raw: DEFAULT_KEYWORDS[0],
       name: "抖音",
       playlistCount: 1,
       songCount: 2,
-      roamPlaylistId: roamPlaylistIdFor(keywordIdFor("抖音")),
+      roamPlaylistId: roamPlaylistIdFor(keywordIdFor(DEFAULT_KEYWORDS[0])),
     });
     expect(dy.coverArt).toBeNull();
     expect(res.body.items[2]).toMatchObject({ name: "经典", playlistCount: 0, songCount: 0 });
@@ -161,11 +161,11 @@ describe("GET /v1/keywords/:id/playlists", () => {
     seedPlaylist("p3", "抖音私有", 0, USER_ID, ["s2"]);
     seedPlaylist("pl-daily-today", "抖音今日推荐", 1, ADMIN_ID, ["s1"]);
 
-    const kwId = keywordIdFor("抖音");
+    const kwId = keywordIdFor(DEFAULT_KEYWORDS[0]);
     const res = await call("GET", `/v1/keywords/${kwId}/playlists?page=1&pageSize=2`, "kwadmin");
     expect(res.status).toBe(200);
     expect(res.body.success).toBe(true);
-    expect(res.body.keyword).toMatchObject({ id: kwId, raw: "抖音", name: "抖音", playlistCount: 2, songCount: 2 });
+    expect(res.body.keyword).toMatchObject({ id: kwId, raw: DEFAULT_KEYWORDS[0], name: "抖音", playlistCount: 2, songCount: 2 });
     expect(res.body.keyword.roamPlaylistId).toBe(roamPlaylistIdFor(kwId));
     expect(res.body.total).toBe(2); // 系统歌单排除
     expect(res.body.page).toBe(1);
@@ -221,7 +221,7 @@ describe("GET /v1/local-recommend 透传关键词频道", () => {
     expect(ch.sortOrder).toBe(30);
     expect(ch.playlists.map((p: any) => p.name)).toEqual(["抖音", "经典"]);
     expect(ch.playlists[0]).toMatchObject({
-      id: roamPlaylistIdFor(keywordIdFor("抖音")),
+      id: roamPlaylistIdFor(keywordIdFor(DEFAULT_KEYWORDS[0])),
       kind: "keyword",
       imported: true,
       songCount: 1,

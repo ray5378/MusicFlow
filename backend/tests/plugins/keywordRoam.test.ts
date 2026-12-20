@@ -163,11 +163,12 @@ describe("关键词解析与稳定 id", () => {
 });
 
 describe("配置同步", () => {
-  it("默认 8 个类合歌单按配置顺序写入 keywords 表", () => {
+  it("默认类合歌单按配置顺序写入 keywords 表", () => {
     const rows = syncKeywordsFromConfig();
     expect(rows.map((r) => r.keyword_raw)).toEqual(DEFAULT_KEYWORDS);
     expect(rows.map((r) => r.sort_order)).toEqual(DEFAULT_KEYWORDS.map((_, i) => i));
-    expect(rows.find((r) => r.keyword_raw === "流行|POP")!.keyword_display).toBe("流行");
+    expect(rows[0].keyword_raw).toBe("抖音|短视频");
+    expect(rows.find((r) => r.keyword_display === "流行")!.keyword_raw).toBe("流行|POP|国语");
     expect(rows).toHaveLength(DEFAULT_KEYWORDS.length);
   });
 
@@ -176,7 +177,7 @@ describe("配置同步", () => {
     seedSong("s1");
     seedPlaylist({ id: "p1", name: "抖音金曲", isPublic: 1 });
     addPlaylistSongs("p1", ["s1"]);
-    const kwId = keywordIdFor("抖音");
+    const kwId = keywordIdFor(DEFAULT_KEYWORDS[0]);
     const roamId = roamPlaylistIdFor(kwId);
     ensureKeywordRoam(kwId, { force: true });
     expect(sqlite.prepare("SELECT id FROM playlists WHERE id = ?").get(roamId)).toBeTruthy();
