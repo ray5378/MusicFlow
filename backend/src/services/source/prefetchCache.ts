@@ -528,6 +528,7 @@ export async function registerVerifiedMemBuffer(
   for (const from of opts.aliasFrom || []) {
     if (from && from !== primary) alias.set(from, primary);
   }
+  log.info(`验证字节已登记 membuf song=${primary} bytes=${entry.bytes} token=${token.slice(0, 12)}`);
   return true;
 }
 

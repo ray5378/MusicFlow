@@ -58,6 +58,19 @@ describe("分桶预取链路源码守卫", () => {
     expect(s).toContain("bucket=${b.id}");
   });
 
+  it("D 字节复用三段日志必须在位（验证→登记→复用，真机取证判据不能丢）", () => {
+    const sf = SRC("services/source/online/streamFallback.ts");
+    const pc = SRC("services/source/prefetchCache.ts");
+    // ① 闸门 verified 决策 + 登记成功/失败
+    expect(sf).toContain("换源候选内容已验证 ⇒ 登记整曲字节供复用");
+    expect(sf).toContain("换源候选内容已验证但字节登记失败");
+    expect(sf).toContain("换源候选字节登记异常");
+    // ② 字节落地登记（含 token 取证）
+    expect(pc).toContain("验证字节已登记 membuf song=");
+    // ③ 出流侧复用命中（不再二次下载）
+    expect(pc).toContain("换源闸门已验证并登记字节 ⇒ 复用(不再二次下载)");
+  });
+
   it("调用点必须传各自的播放器桶（不允许退回 default 全局桶）", () => {
     expect(SRC("services/player/QueueController.ts")).toContain("prefetchUpcoming(q, undefined, playerId)");
     const peer = SRC("services/peer.ts");

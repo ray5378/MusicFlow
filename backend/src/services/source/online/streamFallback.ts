@@ -112,6 +112,7 @@ async function gateCandidateContent(
   const pc = await import("../prefetchCache.js");
   // 不论预取判官总开关是否开启，换源闸门都必须用同一套判据校验内容(身份/时长/假成功)，
   // 否则关掉判官会让错链重新获得写回资格。
+  let verifiedVia = "metadata";
   {
     const verdict = await pc.judgePrefetchedBuffer(
       r.buf,
@@ -131,12 +132,24 @@ async function gateCandidateContent(
       log.info(`换源候选内容身份不符 ⇒ 拒绝 url=${url.slice(0, 96)} reason=${verdict.reason}${detail}`);
       return { outcome: "rejected", reason: verdict.reason, detail: verdict.detail };
     }
+    verifiedVia = verdict.via || "metadata";
   }
   // verified：这次下载的整曲字节直接进内存索引，后续出流 prefetchHit 命中，不再二次下载。
   if (songId && !songId.startsWith("remote:")) {
     try {
-      await pc.registerVerifiedMemBuffer(r.buf, r.bytes, { songId });
-    } catch { /* 登记失败不影响已验证结论(出流侧会回退常规整曲缓冲) */ }
+      const registered = await pc.registerVerifiedMemBuffer(r.buf, r.bytes, { songId });
+      if (registered) {
+        log.info(
+          `换源候选内容已验证 ⇒ 登记整曲字节供复用 song=${songId} url=${url.slice(0, 96)} bytes=${r.bytes}` +
+            ` via=${verifiedVia}`,
+        );
+      } else {
+        log.warn(`换源候选内容已验证但字节登记失败 ⇒ 出流回退常规整曲缓冲 song=${songId} url=${url.slice(0, 96)}`);
+      }
+    } catch (e) {
+      // 登记失败不影响已验证结论(出流侧会回退常规整曲缓冲)，但必须留痕以便真机取证。
+      log.warn(`换源候选字节登记异常 ⇒ 出流回退常规整曲缓冲 song=${songId} err=${String(e)}`);
+    }
   }
   return { outcome: "verified" };
 }
