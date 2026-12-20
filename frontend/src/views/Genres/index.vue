@@ -2,97 +2,85 @@
   <div class="genres-page">
     <div class="page-header">
       <h2>{{ t('genres.title') }}</h2>
-      <div class="header-actions" v-if="currentGenre">
+      <div class="header-actions" v-if="activeTab === 'tags' && currentGenre">
         <el-button type="primary" @click="playAll" :disabled="songs.length === 0"><MfIcon name="Play" />{{ t('genres.playAll') }}</el-button>
         <el-button :disabled="selectedSongs.length === 0" @click="openAddToPlaylistDialog"><MfIcon name="Plus" />{{ t('genres.addToPlaylist', { count: selectedSongs.length }) }}</el-button>
         <el-button @click="clearGenre"><MfIcon name="X" />{{ t('genres.back') }}</el-button>
       </div>
-      <div class="header-actions" v-else-if="currentKeyword">
-        <el-button type="primary" :loading="roaming" @click="playKeywordRoam">
-          <MfIcon name="Shuffle" />{{ t('genres.randomRoam') }}
-        </el-button>
-        <el-button @click="clearKeyword"><MfIcon name="X" />{{ t('genres.back') }}</el-button>
-      </div>
     </div>
 
-    <!-- 类合歌单 chips 放在流派标签之上(同一页面,插件停用/为空时整块隐藏) -->
-    <div v-if="keywords.length > 0" class="keyword-section">
-      <div class="section-label">{{ t('genres.keywordsTitle') }}</div>
-      <div class="genre-list keyword-list" v-loading="keywordsLoading">
-        <div
-          class="genre-chip"
-          :class="{ active: currentKeyword && currentKeyword.id === k.id }"
-          v-for="k in keywords"
-          :key="k.id"
-          @click="selectKeyword(k)"
-        >
-          <span class="genre-name">{{ k.name }}</span>
-          <span class="genre-count">{{ t('genres.playlistsCount', { count: k.playlistCount }) }}</span>
-        </div>
-      </div>
-    </div>
-
-    <!-- Genre filter chips -->
-    <div class="section-label">{{ t('genres.genresTitle') }}</div>
-    <div class="genre-list" v-loading="genresLoading">
-      <div
-        class="genre-chip"
-        :class="{ active: currentGenre === g.name }"
-        v-for="g in genres"
-        :key="g.name"
-        @click="selectGenre(g)"
+    <!-- 子标题切换:类合歌单 | 音乐标签(默认展示类合歌单) -->
+    <div class="sub-tabs" role="tablist">
+      <button
+        type="button"
+        role="tab"
+        class="sub-tab"
+        :class="{ active: activeTab === 'keywords' }"
+        :aria-selected="activeTab === 'keywords'"
+        @click="switchTab('keywords')"
       >
-        <span class="genre-name">{{ g.name }}</span>
-        <span class="genre-count">{{ t('genres.songsCount', { count: g.songCount }) }}</span>
-      </div>
-      <div v-if="genres.length === 0 && !genresLoading" class="genre-empty">{{ t('genres.empty') }}</div>
+        {{ t('genres.keywordsTitle') }}
+      </button>
+      <button
+        type="button"
+        role="tab"
+        class="sub-tab"
+        :class="{ active: activeTab === 'tags' }"
+        :aria-selected="activeTab === 'tags'"
+        @click="switchTab('tags')"
+      >
+        {{ t('genres.genresTitle') }}
+      </button>
     </div>
 
-    <!-- Songs of selected genre -->
-    <template v-if="currentGenre">
-      <SongTable
-        :songs="songs"
-        :offset="(currentPage - 1) * pageSize"
-        :selectable="!isMobile"
-        :loading="loading"
-        @play="playSong"
-        @select="onSelectionChange"
-      />
-      <div class="pagination-bar">
-        <PagePagination :total="total" :page="currentPage" :page-size="pageSize" storage-key="genresPageSize" @change="onPageChange" />
+    <!-- 类合歌单:全部类合歌单卡片网格(卡片点播放=随机漫游,点卡片进详情) -->
+    <template v-if="activeTab === 'keywords'">
+      <div class="keyword-grid" v-loading="keywordsLoading">
+        <PlaylistCard
+          v-for="(k, idx) in keywords"
+          :key="k.id"
+          :cover-src="k.coverArt ? cover(k.coverArt) : ''"
+          :title="k.name"
+          :subtitle="cardSubtitle(k)"
+          :play-action="k.playlistCount > 0 ? () => playKeywordRoam(k) : undefined"
+          :play-label="t('home.play', { name: k.name })"
+          :stagger="Math.min(idx + 1, 8)"
+          lazy-cover
+          @open="openKeyword(k)"
+        />
+        <div v-if="!keywordsLoading && keywords.length === 0" class="genre-empty">{{ t('keywords.empty') }}</div>
       </div>
     </template>
 
-    <!-- Playlists of selected keyword (only playlists, no songs; cards open playlist detail) -->
-    <template v-if="currentKeyword">
-      <div class="keyword-header">
-        <h3>{{ currentKeyword.name }}</h3>
-        <span class="keyword-meta">{{ t('genres.playlistsCount', { count: currentKeyword.playlistCount }) }}</span>
+    <!-- 音乐标签:流派 chips + 选中流派后的歌曲列表 -->
+    <template v-else>
+      <div class="genre-list" v-loading="genresLoading">
+        <div
+          class="genre-chip"
+          :class="{ active: currentGenre === g.name }"
+          v-for="g in genres"
+          :key="g.name"
+          @click="selectGenre(g)"
+        >
+          <span class="genre-name">{{ g.name }}</span>
+          <span class="genre-count">{{ t('genres.songsCount', { count: g.songCount }) }}</span>
+        </div>
+        <div v-if="genres.length === 0 && !genresLoading" class="genre-empty">{{ t('genres.empty') }}</div>
       </div>
-      <div class="keyword-grid" v-loading="keywordLoading">
-        <PlaylistCard
-          v-for="(pl, idx) in keywordPlaylists"
-          :key="pl.id"
-          :cover-src="pl.coverArt ? cover(pl.coverArt) : ''"
-          :title="pl.name"
-          :subtitle="pl.songCount ? t('home.trackCount', { count: pl.songCount }) : t('home.playlist')"
-          :play-action="() => playKeywordPlaylist(pl)"
-          :play-label="t('home.play', { name: pl.name })"
-          :stagger="Math.min(idx + 1, 6)"
-          lazy-cover
-          @open="go('/playlists/' + pl.id)"
+
+      <template v-if="currentGenre">
+        <SongTable
+          :songs="songs"
+          :offset="(currentPage - 1) * pageSize"
+          :selectable="!isMobile"
+          :loading="loading"
+          @play="playSong"
+          @select="onSelectionChange"
         />
-        <div v-if="!keywordLoading && keywordPlaylists.length === 0" class="genre-empty">{{ t('genres.keywordEmpty') }}</div>
-      </div>
-      <div class="pagination-bar" v-if="keywordTotal > 0">
-        <PagePagination
-          :total="keywordTotal"
-          :page="keywordPage"
-          :page-size="keywordPageSize"
-          storage-key="genresKeywordPageSize"
-          @change="onKeywordPageChange"
-        />
-      </div>
+        <div class="pagination-bar">
+          <PagePagination :total="total" :page="currentPage" :page-size="pageSize" storage-key="genresPageSize" @change="onPageChange" />
+        </div>
+      </template>
     </template>
 
     <!-- Add to playlist dialog -->
@@ -154,16 +142,13 @@ const total = ref(0);
 const pageSize = ref(parseInt(localStorage.getItem("genresPageSize") || "25"));
 if (![15, 25, 50, 100].includes(pageSize.value)) pageSize.value = 25;
 
-// Keywords (keyword-roam plugin): chips + playlist-only detail view
+// 子标题:类合歌单(默认) / 音乐标签
+type TabKey = "keywords" | "tags";
+const activeTab = ref<TabKey>("keywords");
+
+// Keywords (keyword-roam plugin): 全部类合歌单卡片网格(与 /keywords 页同源)
 const keywords = ref<any[]>([]);
 const keywordsLoading = ref(false);
-const currentKeyword = ref<any>(null);
-const keywordPlaylists = ref<any[]>([]);
-const keywordLoading = ref(false);
-const keywordPage = ref(1);
-const keywordTotal = ref(0);
-const keywordPageSize = ref(parseInt(localStorage.getItem("genresKeywordPageSize") || "25"));
-if (![15, 25, 50, 100].includes(keywordPageSize.value)) keywordPageSize.value = 25;
 const roaming = ref(false);
 
 function cover(id: string) {
@@ -171,6 +156,9 @@ function cover(id: string) {
 }
 function go(path: string) {
   router.push(path);
+}
+function cardSubtitle(k: any) {
+  return `${t("genres.playlistsCount", { count: k.playlistCount })} · ${t("home.trackCount", { count: k.songCount })}`;
 }
 
 // Batch add to playlist
@@ -180,6 +168,10 @@ const selectedSongs = ref<Song[]>([]);
 const plPicker = usePagedPlaylists();
 const addingPlaylistId = ref("");
 const newPlaylistName = ref("");
+
+function switchTab(tab: TabKey) {
+  activeTab.value = tab;
+}
 
 function playSong(song: Song) { playerStore.playSong(song); }
 function playAll() { if (songs.value.length > 0) playerStore.playQueue(songs.value); }
@@ -201,18 +193,35 @@ async function loadKeywords() {
     keywords.value = res.data.disabled ? [] : (res.data.items || []);
   } catch { keywords.value = []; }
   finally { keywordsLoading.value = false; }
-  // Home keyword card click: /genres?keyword=<keywordId|roamPlaylistId>
-  const q = typeof route.query.keyword === "string" ? route.query.keyword : "";
-  if (q) {
-    const hit = keywords.value.find((k: any) => k.id === q || k.roamPlaylistId === q);
-    if (hit) selectKeyword(hit);
+}
+
+/** 类合歌单卡片点击:进独立类合歌单详情页(命中歌单网格)。 */
+function openKeyword(k: any) {
+  router.push({ path: "/keywords", query: { keyword: k.id } });
+}
+
+/** 类合歌单卡片点播放:随机漫游(动态歌单洗牌整单播放)。 */
+async function playKeywordRoam(k?: any) {
+  if (!k || roaming.value) return;
+  const roamId = k.roamPlaylistId;
+  if (!roamId) return;
+  roaming.value = true;
+  try {
+    const n = await play.playShuffledPlaylist(roamId);
+    if (n) ElMessage.success(t("genres.roaming", { name: k.name }));
+    else ElMessage.warning(t("genres.roamEmpty"));
+  } catch (e: any) {
+    ElMessage.error(e?.response?.data?.error || t("genres.createFailed"));
+  } finally {
+    roaming.value = false;
   }
 }
 
 function selectGenre(g: any) {
-  currentKeyword.value = null;
-  keywordPlaylists.value = [];
-  keywordTotal.value = 0;
+  if (currentGenre.value === g.name) {
+    clearGenre();
+    return;
+  }
   currentGenre.value = g.name;
   currentPage.value = 1;
   loadSongs();
@@ -222,64 +231,6 @@ function clearGenre() {
   currentGenre.value = "";
   songs.value = [];
   total.value = 0;
-}
-
-function selectKeyword(k: any) {
-  currentGenre.value = "";
-  songs.value = [];
-  total.value = 0;
-  currentKeyword.value = k;
-  keywordPage.value = 1;
-  loadKeywordPlaylists();
-}
-
-function clearKeyword() {
-  currentKeyword.value = null;
-  keywordPlaylists.value = [];
-  keywordTotal.value = 0;
-}
-
-async function loadKeywordPlaylists() {
-  const kw = currentKeyword.value;
-  if (!kw) return;
-  keywordLoading.value = true;
-  try {
-    const res = await api.get(`/rest/api/v1/keywords/${kw.id}/playlists`, {
-      params: { page: keywordPage.value, pageSize: keywordPageSize.value },
-    });
-    keywordPlaylists.value = res.data.items || [];
-    keywordTotal.value = res.data.total || 0;
-    if (res.data.keyword) currentKeyword.value = res.data.keyword;
-  } catch {
-    keywordPlaylists.value = [];
-    keywordTotal.value = 0;
-  } finally { keywordLoading.value = false; }
-}
-
-function onKeywordPageChange(page: number, size?: number) {
-  keywordPage.value = page;
-  if (size) keywordPageSize.value = size;
-  loadKeywordPlaylists();
-}
-
-async function playKeywordPlaylist(pl: any) {
-  if (!pl) return;
-  const n = await play.playPlaylist(pl.id);
-  if (n) ElMessage.success(t("home.playingPlaylist", { name: pl.name }));
-  else ElMessage.warning(t("home.playlistEmpty"));
-}
-
-async function playKeywordRoam() {
-  const kw = currentKeyword.value;
-  if (!kw || roaming.value) return;
-  roaming.value = true;
-  try {
-    const n = await play.playShuffledPlaylist(kw.roamPlaylistId);
-    if (n) ElMessage.success(t("genres.roaming", { name: kw.name }));
-    else ElMessage.warning(t("genres.roamEmpty"));
-  } catch (e: any) {
-    ElMessage.error(e?.response?.data?.error || t("genres.createFailed"));
-  } finally { roaming.value = false; }
 }
 
 async function loadSongs() {
@@ -350,6 +301,12 @@ async function createAndAdd() {
 }
 
 onMounted(() => {
+  // 旧链接 /genres?keyword=<id|roamId> 兼容:重定向到独立类合歌单页。
+  const q = typeof route.query.keyword === "string" ? route.query.keyword : "";
+  if (q) {
+    router.replace({ path: "/keywords", query: { keyword: q } });
+    return;
+  }
   loadGenres();
   loadKeywords();
 });
@@ -357,11 +314,14 @@ onMounted(() => {
 
 <style lang="scss" scoped>
 .genres-page { padding: 24px 32px 130px; max-width: 1400px; margin: 0 auto; }
-.page-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 20px; flex-wrap: wrap; gap: 12px; h2 { font-size: 28px; font-weight: 700; } .header-actions { display: flex; gap: 8px; flex-wrap: wrap; } }
+.page-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 16px; flex-wrap: wrap; gap: 12px; h2 { font-size: 28px; font-weight: 700; } .header-actions { display: flex; gap: 8px; flex-wrap: wrap; } }
+.sub-tabs { display: flex; align-items: center; gap: 24px; border-bottom: 1px solid var(--mf-border-2); margin-bottom: 20px; }
+.sub-tab { position: relative; padding: 8px 2px 12px; background: none; border: none; cursor: pointer; font-size: 15px; font-weight: 500; color: var(--fnos-text-secondary); transition: color 0.2s;
+  &::after { content: ""; position: absolute; left: 0; right: 0; bottom: -1px; height: 2px; border-radius: 2px; background: transparent; transition: background 0.2s; }
+  &:hover { color: var(--fnos-text-primary); }
+  &.active { color: var(--fnos-red); font-weight: 600; &::after { background: var(--fnos-red); } }
+}
 .genre-list { display: flex; flex-wrap: wrap; gap: 10px; margin-bottom: 24px; min-height: 40px; }
-.keyword-section { margin-bottom: 8px; }
-.section-label { font-size: 13px; font-weight: 600; color: var(--fnos-text-secondary); margin-bottom: 10px; }
-.keyword-list { margin-bottom: 20px; }
 .genre-chip { display: flex; align-items: center; gap: 8px; padding: 8px 14px; border-radius: 20px; background: var(--mf-fill-2); border: 1px solid var(--mf-border-2); cursor: pointer; transition: all 0.2s;
   &:hover { background: var(--mf-fill-3); border-color: var(--mf-border-3); }
   &:active { transform: scale(0.96); }
@@ -372,7 +332,6 @@ onMounted(() => {
   .genre-count { font-size: 11px; color: var(--fnos-text-tertiary); }
 }
 .genre-empty { width: 100%; text-align: center; color: var(--fnos-text-muted); padding: 30px 0; font-size: 13px; }
-.keyword-header { display: flex; align-items: baseline; gap: 10px; margin: 4px 0 16px; h3 { font-size: 20px; font-weight: 600; color: var(--fnos-text-primary); } .keyword-meta { font-size: 12px; color: var(--fnos-text-tertiary); } }
 .keyword-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 16px; min-height: 80px; }
 .pagination-bar { margin-top: 20px; display: flex; justify-content: center; }
 .playlist-dialog-song { font-size: 13px; color: var(--fnos-text-secondary); margin-bottom: 12px; }
@@ -393,6 +352,7 @@ onMounted(() => {
   .page-header { flex-direction: column; align-items: flex-start; }
   .header-actions { width: 100%; }
   .header-actions .el-button { flex: 1; }
+  .sub-tabs { gap: 20px; margin-bottom: 16px; }
   .keyword-grid { grid-template-columns: repeat(auto-fill, minmax(130px, 1fr)); gap: 12px; }
 }
 </style>

@@ -12,6 +12,7 @@ import { registerBuiltinPlugins } from "../../src/plugins/builtins.js";
 import { clearCoverResolveCache } from "../../src/services/playlistCover.js";
 import {
   recommendLocalPlatforms,
+  listLocalPlatformChannel,
   invalidatePlatformPool,
   dropPlatformPool,
   LOCAL_PLATFORM_REC_PLUGIN_ID,
@@ -155,5 +156,18 @@ describe("P0-3 候选池缓存不吞随机性", () => {
 
   it("边界:空库 → channels 为空数组(不报错)", () => {
     expect(recommendLocalPlatforms()).toEqual({ channels: [] });
+  });
+
+  it("频道全量 listLocalPlatformChannel: 返回该平台全部歌单(不受 homeCount 截断),未知平台 null", () => {
+    for (const id of ["p-1", "p-2", "p-3", "p-4"]) seedPlaylist(id, "netease");
+    seedPlaylist("q-1", "qq");
+    setPluginConfig({ homeCount: 2 });
+    expect(recommendLocalPlatforms().channels.find((c) => c.source === "netease")!.playlists).toHaveLength(2);
+    const full = listLocalPlatformChannel("netease")!;
+    expect(full.count).toBe(4);
+    expect(new Set(full.playlists.map((p) => p.id))).toEqual(new Set(["p-1", "p-2", "p-3", "p-4"]));
+    expect(full.name).toBe("网易云");
+    expect(listLocalPlatformChannel("qq")!.playlists.map((p) => p.id)).toEqual(["q-1"]);
+    expect(listLocalPlatformChannel("nope")).toBeNull();
   });
 });

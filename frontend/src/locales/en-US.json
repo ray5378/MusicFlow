@@ -1059,7 +1059,7 @@
   },
   "genres": {
     "title": "Genres",
-    "genresTitle": "Genres",
+    "genresTitle": "Music Tags",
     "keywordsTitle": "Merged Playlists",
     "playlistsCount": "{count} playlists",
     "randomRoam": "Random roam",
@@ -1070,7 +1070,7 @@
     "addToPlaylist": "Add to playlist ({count})",
     "back": "Back",
     "songsCount": "{count} songs",
-    "empty": "No genre tags yet (songs are auto-categorized by tag when scraped)",
+    "empty": "No music tags yet (songs are auto-categorized by tag when scraped)",
     "addToPlaylistTitle": "Add to playlist",
     "addToPlaylistHint": "Add the selected {count} songs to:",
     "noPlaylists": "No playlists yet; create one first",

@@ -535,3 +535,110 @@ describe("POST /v1/recommend/refresh", () => {
     expect(f.startAsyncTask).toHaveBeenCalledWith("recommend-refresh", "targets:daily,local,roam", expect.anything());
   });
 });
+
+
+// ==================== GET /v1/local-recommend/channel ====================
+
+describe("GET /v1/local-recommend/channel —— 频道全量歌单", () => {
+  it("缺 pluginId / source → 400", async () => {
+    const r1 = await get("/v1/local-recommend/channel");
+    expect(r1.status).toBe(400);
+    expect((await json(r1)).success).toBe(false);
+    const r2 = await get("/v1/local-recommend/channel?pluginId=qq-chart");
+    expect(r2.status).toBe(400);
+  });
+
+  it("插件未启用 / 无 recommendLocal → 404", async () => {
+    f.getEnabledByCapability.mockReturnValue([
+      cap("x-chart", {}, ["localPlatformRecommend"]),
+    ]);
+    const r = await get("/v1/local-recommend/channel?pluginId=x-chart&source=qq");
+    expect(r.status).toBe(404);
+    expect((await json(r)).success).toBe(false);
+  });
+
+  it("全量模式:传 full:true + source + 不截断 homeCount;返回对应 source 的映射 channel 与 playlistCount", async () => {
+    const calls: any[] = [];
+    f.getPluginConfig.mockReturnValue({ chartIds: ["1", "2", "3"], homeCount: 2 });
+    f.getEnabledByCapability.mockReturnValue([
+      {
+        manifest: { id: "qq-chart", capabilities: ["localPlatformRecommend"] },
+        impl: {
+          recommendLocal: async (cfg: any) => {
+            calls.push(cfg);
+            return {
+              channels: [
+                {
+                  source: "qq", name: "QQ音乐榜单", count: 3, sortOrder: 3, subtag: "每日更新",
+                  playlists: [
+                    { id: "pl-a", name: "榜1", coverArt: "pl-pl-a", songCount: 10, playlistCount: 4, kind: "keyword" },
+                    { id: "pl-b", name: "榜2", coverArt: null, songCount: 20 },
+                    { id: "pl-c", name: "榜3", coverArt: null, songCount: 30 },
+                  ],
+                },
+                { source: "other", name: "别的", playlists: [] },
+              ],
+            };
+          },
+        },
+      },
+    ]);
+    const r = await get("/v1/local-recommend/channel?pluginId=qq-chart&source=qq");
+    expect(r.status).toBe(200);
+    const b = await json(r);
+    expect(b.success).toBe(true);
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).toMatchObject({ chartIds: ["1", "2", "3"], full: true, source: "qq" });
+    expect(calls[0].homeCount).toBeGreaterThan(3);
+    expect(b.channel).toMatchObject({
+      source: "qq", name: "QQ音乐榜单", count: 3, sortOrder: 3, subtag: "每日更新", pluginId: "qq-chart",
+    });
+    // 全量:3 个歌单一个不截断
+    expect(b.channel.playlists.map((p: any) => p.id)).toEqual(["pl-a", "pl-b", "pl-c"]);
+    expect(b.channel.playlists[0]).toMatchObject({
+      id: "pl-a", name: "榜1", coverArt: "pl-pl-a", songCount: 10, imported: true, kind: "keyword", playlistCount: 4,
+    });
+    // 未提供 playlistCount 的歌单不落该键(契约稳定)
+    expect(b.channel.playlists[1].playlistCount).toBeUndefined();
+    expect(b.channel.playlists[1].kind).toBeUndefined();
+  });
+
+  it("provider 返回无该 source 频道 → success + channel:null", async () => {
+    f.getEnabledByCapability.mockReturnValue([
+      { manifest: { id: "qq-chart" }, impl: { recommendLocal: async () => ({ channels: [{ source: "kugou", playlists: [] }] }) } },
+    ]);
+    const b = await json(await get("/v1/local-recommend/channel?pluginId=qq-chart&source=qq"));
+    expect(b).toEqual({ success: true, channel: null });
+  });
+
+  it("声明 TTL 的 provider:结果 TTL 内复用(第二次不再调用插件)", async () => {
+    const fn = vi.fn(async () => ({ channels: [{ source: "qq", count: 1, playlists: [{ id: "p1", name: "a", songCount: 1 }] }] }));
+    f.getEnabledByCapability.mockReturnValue([
+      { manifest: { id: "ttl-chart", recommendCacheTtlSeconds: 120 }, impl: { recommendLocal: fn } },
+    ]);
+    const a = await json(await get("/v1/local-recommend/channel?pluginId=ttl-chart&source=qq"));
+    const b = await json(await get("/v1/local-recommend/channel?pluginId=ttl-chart&source=qq"));
+    expect(a.channel.playlists[0].id).toBe("p1");
+    expect(b.channel.playlists[0].id).toBe("p1");
+    expect(fn).toHaveBeenCalledTimes(1);
+  });
+
+  it("provider 抛错 → 502 + success:false(不 500 裸抛)", async () => {
+    f.getEnabledByCapability.mockReturnValue([
+      { manifest: { id: "bad" }, impl: { recommendLocal: async () => { throw new Error("boom"); } } },
+    ]);
+    const r = await get("/v1/local-recommend/channel?pluginId=bad&source=qq");
+    expect(r.status).toBe(502);
+    expect((await json(r)).success).toBe(false);
+  });
+
+  it("/v1/local-recommend 频道附 pluginId 标识归属插件", async () => {
+    f.getEnabledByCapability.mockReturnValue([
+      cap("qq-chart", { recommendLocal: async () => ({ channels: [{ source: "qq", playlists: [] }] }) }),
+      cap("local-random-recommend", { recommendLocal: async () => ({ channels: [{ source: "qq", sortOrder: 80, playlists: [] }] }) }),
+    ]);
+    const chs = (await json(await get("/v1/local-recommend"))).channels;
+    const byPlugin = chs.map((c: Any) => `${c.source}:${c.pluginId}`).sort();
+    expect(byPlugin).toEqual(["qq:local-random-recommend", "qq:qq-chart"]);
+  });
+});

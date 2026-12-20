@@ -26,6 +26,8 @@ import {
   getKeywordsForUser,
   getKeywordPlaylists,
   recommendLocalKeywords,
+  recommendLocalKeywordsFull,
+  keywordRoamPlugin,
   runKeywordRoamDailyJob,
 } from "../../src/services/plugin/keywordRoam.js";
 
@@ -474,6 +476,34 @@ describe("对外视图 / 首页推荐 / 每日任务", () => {
   it("recommendLocal: 插件停用返回空", () => {
     setConfig({ keywords: ["抖音"] }, 0);
     expect(recommendLocalKeywords().channels).toEqual([]);
+  });
+
+
+  it("recommendLocal(full): 返回全部类合歌单(不按 homeCount 截断、含 0 命中),附 playlistCount", async () => {
+    setConfig({ keywords: ["抖音", "热歌", "经典"], homeCount: 1, sortOrder: 12 }, 1);
+    refreshAllKeywordCounts();
+    const res = recommendLocalKeywordsFull();
+    expect(res.channels).toHaveLength(1);
+    const ch = res.channels[0];
+    expect(ch.source).toBe("keyword");
+    expect(ch.name).toBe("类合歌单");
+    expect(ch.sortOrder).toBe(12);
+    expect(ch.playlists.map((p) => p.name)).toEqual(["抖音", "热歌", "经典"]);
+    expect(ch.playlists[0]).toMatchObject({
+      id: roamPlaylistIdFor(keywordIdFor("抖音")),
+      playlistCount: 1,
+      songCount: 2,
+      imported: true,
+      kind: "keyword",
+    });
+    // 0 命中仍展示(与 /v1/keywords 全量口径一致)
+    expect(ch.playlists[2]).toMatchObject({ playlistCount: 0, songCount: 0 });
+    // 首页模式仍按 homeCount 截断
+    expect(recommendLocalKeywords().channels[0].playlists).toHaveLength(1);
+    // 插件 full 模式走全量
+    expect((await keywordRoamPlugin.recommendLocal({ full: true })).channels[0].playlists).toHaveLength(3);
+    setConfig({ keywords: ["抖音"] }, 0);
+    expect(recommendLocalKeywordsFull().channels).toEqual([]);
   });
 
   it("runDailyJob: 同步配置、重算计数并生成所有动态歌单;停用返回 null", async () => {

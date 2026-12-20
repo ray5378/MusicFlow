@@ -781,6 +781,8 @@ export interface KeywordChannel {
     name: string;
     coverArt: string | null;
     songCount: number;
+    /** 命中歌单数(频道全量页卡片副标题用;首页截断结果可选)。 */
+    playlistCount?: number;
     imported: true;
     kind: "keyword";
   }[];
@@ -822,6 +824,7 @@ export function recommendLocalKeywords(): { channels: KeywordChannel[] } {
         name: cur.keyword_display,
         coverArt: cur.cover_ref || null,
         songCount,
+        playlistCount: Number(cur.playlist_count || 0),
         imported: true,
         kind: "keyword",
       });
@@ -840,6 +843,60 @@ export function recommendLocalKeywords(): { channels: KeywordChannel[] } {
     };
   } catch (e: any) {
     log.error("keyword recommendLocal failed", { err: e?.message || e });
+    return { channels: [] };
+  }
+}
+
+/**
+ * 频道全量模式(风格页「类合歌单」/ 频道页):返回**全部**类合歌单(含 0 命中,
+ * 按配置顺序),不做 homeCount 截断;每项附命中歌单数 playlistCount 与命中歌曲数
+ * songCount(与 /v1/keywords 同口径,卡片副标题「N 个歌单 · M 首」)。
+ * 插件停用时返回空 channels。
+ */
+export function recommendLocalKeywordsFull(): { channels: KeywordChannel[] } {
+  try {
+    const cfg = getKeywordRoamConfig();
+    if (!cfg.enabled) return { channels: [] };
+    syncKeywordsFromConfig();
+    refreshKeywordCountsIfStale();
+    const today = todayStr();
+    const rows = listKeywordRows();
+    const playlists: KeywordChannel["playlists"] = [];
+    for (const row of rows) {
+      let cur = row;
+      if (cur.cover_date !== today) {
+        try {
+          ensureKeywordRoam(cur.id, { dateStr: today });
+          cur = getKeywordRow(cur.id) || cur;
+        } catch (e: any) {
+          log.warn(`懒生成关键词漫游失败(${cur.keyword_raw})`, { err: e?.message || e });
+        }
+      }
+      const counts = countsForUser(cur);
+      playlists.push({
+        id: roamPlaylistIdFor(cur.id),
+        name: cur.keyword_display,
+        coverArt: cur.cover_ref || null,
+        songCount: counts.songCount,
+        playlistCount: counts.playlistCount,
+        imported: true,
+        kind: "keyword",
+      });
+    }
+    if (playlists.length === 0) return { channels: [] };
+    return {
+      channels: [
+        {
+          source: "keyword",
+          name: "类合歌单",
+          count: playlists.length,
+          sortOrder: cfg.sortOrder,
+          playlists,
+        },
+      ],
+    };
+  } catch (e: any) {
+    log.error("keyword recommendLocal(full) failed", { err: e?.message || e });
     return { channels: [] };
   }
 }
@@ -973,7 +1030,9 @@ export const keywordRoamPlugin: any = {
   async runDailyJob(opts?: { force?: boolean }): Promise<string | null> {
     return runKeywordRoamDailyJob(opts);
   },
-  async recommendLocal(): Promise<{ channels: KeywordChannel[] }> {
+  async recommendLocal(config?: any): Promise<{ channels: KeywordChannel[] }> {
+    // full:true = 频道全量模式(不按 homeCount 截断、含 0 命中)。
+    if (config && config.full === true) return recommendLocalKeywordsFull();
     return recommendLocalKeywords();
   },
 };

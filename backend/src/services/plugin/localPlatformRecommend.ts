@@ -441,6 +441,36 @@ export function recommendLocalPlatforms(): { channels: LocalPlatformChannel[] } 
   }
 }
 
+/**
+ * 频道全量模式(频道页):某平台(如 qq)本地库中**全部**已入库歌单(不洗牌、不截断)。
+ * 候选池/封面快照与首页「本地随机」共用(已做 SWR + 落盘),这里只做映射。
+ * 平台在池中不存在返回 null。
+ */
+export function listLocalPlatformChannel(source: string): LocalPlatformChannel | null {
+  try {
+    const pool = getPool();
+    const rows = pool.bySource.get(source);
+    if (!rows) return null;
+    const cfg = getConfig();
+    return {
+      source,
+      name: PLATFORM_LABELS[source] || source,
+      count: rows.length,
+      sortOrder: cfg.sortOrder,
+      playlists: rows.map((r) => ({
+        id: r.id,
+        name: r.name,
+        coverArt: coverOf(r),
+        songCount: r.song_count || 0,
+        imported: true,
+      })),
+    };
+  } catch (e: any) {
+    log.error("list local platform channel failed", { err: e?.message || e });
+    return null;
+  }
+}
+
 // ==================== Plugin (recommender, localPlatformRecommend) ====================
 export const localPlatformRecommendManifest: PluginManifest = {
   id: LOCAL_PLATFORM_REC_PLUGIN_ID,
@@ -540,7 +570,12 @@ Randomly picks imported playlists from the local library, grouped by platform, f
 
 export const localPlatformRecommendPlugin: any = {
   manifest: localPlatformRecommendManifest,
-  async recommendLocal(): Promise<{ channels: LocalPlatformChannel[] }> {
+  async recommendLocal(config?: any): Promise<{ channels: LocalPlatformChannel[] }> {
+    // full:true + source = 频道全量模式(某平台全部本地歌单,不洗牌不截断)。
+    if (config && config.full === true && typeof config.source === "string" && config.source) {
+      const ch = listLocalPlatformChannel(config.source);
+      return { channels: ch ? [ch] : [] };
+    }
     return recommendLocalPlatforms();
   },
 };

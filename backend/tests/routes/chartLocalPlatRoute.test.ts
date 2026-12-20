@@ -201,4 +201,39 @@ describe("三个榜单插件(改动后)声明 localPlatformRecommend 并走本�
 
     unregisterPlugin("go-music-dl");
   });
+
+
+  it("/v1/local-recommend/channel:返回该榜单插件已入库的全部榜单(不受 homeCount 截断)", async () => {
+    if (!hasPluginRepo) return;
+    enablePlugin("qq-chart", { chartIds: ["26", "27", "28"], homeCount: 2, sortOrder: 30 });
+    seedPlaylist("pl-qq-chart-26", "QQ音乐·热歌榜", 50, "c26");
+    seedPlaylist("pl-qq-chart-27", "QQ音乐·新歌榜", 40, "c27");
+    seedPlaylist("pl-qq-chart-28", "QQ音乐·飙升榜", 30, "c28");
+
+    // 首页接口按 homeCount=2 截断
+    const home = await get("v1/local-recommend");
+    const homeQq = (home.body.channels as any[]).find(
+      (c: any) => c.source === "qq" && c.pluginId === "qq-chart",
+    );
+    expect(homeQq.playlists.length).toBe(2);
+    expect(homeQq.subtag).toBe("每日更新");
+
+    // 频道全量接口返回全部 3 个榜单
+    const res = await app.request(
+      `/rest/api/v1/local-recommend/channel?pluginId=qq-chart&source=qq&${authQS()}`,
+    );
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.success).toBe(true);
+    expect(body.channel.source).toBe("qq");
+    expect(body.channel.name).toBe("QQ音乐榜单");
+    expect(body.channel.pluginId).toBe("qq-chart");
+    expect(body.channel.subtag).toBe("每日更新");
+    expect(body.channel.playlists.map((p: any) => p.id)).toEqual([
+      "pl-qq-chart-26", "pl-qq-chart-27", "pl-qq-chart-28",
+    ]);
+    expect(body.channel.playlists[0]).toMatchObject({
+      name: "QQ音乐·热歌榜", songCount: 50, coverArt: "pl-pl-qq-chart-26", imported: true,
+    });
+  });
 });

@@ -1059,7 +1059,7 @@
   },
   "genres": {
     "title": "风格",
-    "genresTitle": "流派",
+    "genresTitle": "音乐标签",
     "keywordsTitle": "类合歌单",
     "playlistsCount": "{count} 个歌单",
     "randomRoam": "随机漫游",
@@ -1070,7 +1070,7 @@
     "addToPlaylist": "添加到歌单({count})",
     "back": "返回",
     "songsCount": "{count}首",
-    "empty": "暂无风格标签(刮削歌曲时会根据标签自动分类)",
+    "empty": "暂无音乐标签(刮削歌曲时会根据标签自动分类)",
     "addToPlaylistTitle": "添加到歌单",
     "addToPlaylistHint": "将选中的 {count} 首歌曲添加到:",
     "noPlaylists": "暂无歌单,先创建一个吧",

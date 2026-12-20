@@ -291,6 +291,11 @@ const recommendRefreshInflight = new Map<string, Promise<void>>();
  */
 const providerInvokeInflight = new Map<string, Promise<any>>();
 
+/** 频道全量接口(/v1/local-recommend/channel)的 TTL 缓存与在途单飞表:
+ *  key = `${pluginId}|${source}`;与首页 provider 缓存分开,不污染首页截断结果。 */
+const providerFullChannelCache = new Map<string, { ts: number; channel: any }>();
+const providerFullChannelInflight = new Map<string, Promise<any>>();
+
 // ==================== provider 结果 last-good 落库(P0,2026-11-05) ====================
 // 痛点:进程重启 / 空闲内存回收(reclaim 会清空 providerRecommendCache)之后,首页首个
 // /v1/local-recommend 对每个声明 TTL 的插件退化为「内存无缓存 → raceDeadline 硬等
@@ -633,6 +638,8 @@ export function __resetRecommendRefreshStateForTest(): void {
   recommendRefreshInflight.clear();
   providerInvokeInflight.clear();
   providerRecommendCache.clear();
+  providerFullChannelCache.clear();
+  providerFullChannelInflight.clear();
 }
 
 export function registerRecommend(app: Hono): void {
@@ -714,6 +721,40 @@ function raceDeadline<T>(p: Promise<T>, ms: number): Promise<{ ok: true; value: 
   });
 }
 
+/**
+ * 归一化 provider 返回的 channel(首页与频道全量接口共用):字段兜底 + 透传承载
+ * 卡片类型 kind 与命中歌单数 playlistCount;附 pluginId 标识频道归属插件 ——
+ * 同名 source 可能来自不同插件(如 qq 榜单 qq-chart vs qq 本地歌单 local-random-recommend)。
+ */
+function mapLocalChannel(ch: any, pluginId: string): any {
+  return {
+    source: ch?.source || "",
+    name: ch?.name || ch?.source || "",
+    count: ch?.count || 0,
+    sortOrder: typeof ch?.sortOrder === "number" ? ch.sortOrder : 99,
+    // 可选展示文案(由提供方决定;缺省时前端回落为「本地随机」默认表述):
+    //   subtag  → 分区标题后缀(如「每日更新」),缺省用「本地随机」
+    //   tagline → 分区副标题说明,缺省用「从你的 X 歌单里随机(每次刷新不同)」
+    subtag: typeof ch?.subtag === "string" ? ch.subtag : undefined,
+    tagline: typeof ch?.tagline === "string" ? ch.tagline : undefined,
+    pluginId,
+    // 本地歌单:直接透传 DB 字段(coverArt 为本地封面 ref,三端用各自 cover 工具拼 URL)。
+    playlists: (Array.isArray(ch?.playlists) ? ch.playlists : []).map((pl: any) => ({
+      id: pl.id ?? "",
+      name: pl.name ?? "",
+      coverArt: pl.coverArt ?? null,
+      songCount: pl.songCount ?? 0,
+      imported: true,
+      // 可选卡片类型(如关键词漫游 kind='keyword'):三端据此走关键词详情/洗牌分支。
+      ...(typeof pl.kind === "string" && pl.kind ? { kind: pl.kind } : {}),
+      // 可选命中歌单数(关键词卡「N 个歌单 · M 首」)。
+      ...(typeof pl.playlistCount === "number" && Number.isFinite(pl.playlistCount)
+        ? { playlistCount: pl.playlistCount }
+        : {}),
+    })),
+  };
+}
+
 app.get("/v1/local-recommend", async (c) => {
   // 遍历所有具备该能力的插件,合并多插件的 channels(支持多提供方共存)。
   // 并发调用各 provider(P0-1):把若干「榜单类」插件(P1-1 命中缓存后近乎零成本)与
@@ -775,27 +816,7 @@ app.get("/v1/local-recommend", async (c) => {
         }
         const channels = Array.isArray(result?.channels) ? result.channels : [];
         for (const ch of channels) {
-          allChannels.push({
-            source: ch.source || "",
-            name: ch.name || ch.source || "",
-            count: ch.count || 0,
-            sortOrder: typeof ch.sortOrder === "number" ? ch.sortOrder : 99,
-            // 可选展示文案(由提供方决定;缺省时前端回落为「本地随机」默认表述):
-            //   subtag  → 分区标题后缀(如「每日更新」),缺省用「本地随机」
-            //   tagline → 分区副标题说明,缺省用「从你的 X 歌单里随机(每次刷新不同)」
-            subtag: typeof ch.subtag === "string" ? ch.subtag : undefined,
-            tagline: typeof ch.tagline === "string" ? ch.tagline : undefined,
-            // 本地歌单:直接透传 DB 字段(coverArt 为本地封面 ref,三端用各自 cover 工具拼 URL)。
-            playlists: (Array.isArray(ch.playlists) ? ch.playlists : []).map((pl: any) => ({
-              id: pl.id ?? "",
-              name: pl.name ?? "",
-              coverArt: pl.coverArt ?? null,
-              songCount: pl.songCount ?? 0,
-              imported: true,
-              // 可选卡片类型(如关键词漫游 kind='keyword'):三端据此走关键词详情/洗牌分支。
-              ...(typeof pl.kind === "string" && pl.kind ? { kind: pl.kind } : {}),
-            })),
-          });
+          allChannels.push(mapLocalChannel(ch, pluginId));
         }
       } catch (e: any) {
         // provider 本轮未产出(调起失败/拒绝):置 pending,前端据此继续轮询自愈 ——
@@ -816,6 +837,139 @@ app.get("/v1/local-recommend", async (c) => {
       ? { success: true, channels: allChannels, pending: true }
       : { success: true, channels: allChannels },
   );
+});
+
+// ==================== 频道全量歌单(风格页「类合歌单」/ 首页频道标题跳转页) ====================
+// 首页 /v1/local-recommend 按各插件配置的 homeCount 截断(如 12);风格页与频道独立页
+// 需要该频道的**全部**歌单。复用首页 provider 的缓存策略(TTL 复用 / 过期 SWR 后台单飞
+// 刷新 / last-good 落库兜底冷启动 / 在途调用单飞),仅缓存键带 full 维度,不污染首页结果。
+const FULL_CHANNEL_HOME_COUNT = 100000; // 传给插件的 homeCount(等效不截断)
+const FULL_CHANNEL_LASTGOOD_PREFIX = "localrec.full.";
+
+/** 读全量频道的 last-good(内存 miss 时调用;坏行当无)。 */
+function readFullChannelLastGoodDb(key: string): { ts: number; channel: any } | null {
+  try {
+    const row = sqlite
+      .prepare("SELECT value FROM settings WHERE key = ?")
+      .get(FULL_CHANNEL_LASTGOOD_PREFIX + key) as any;
+    if (!row?.value) return null;
+    const parsed = JSON.parse(String(row.value));
+    if (!parsed || typeof parsed.ts !== "number" || !parsed.channel) return null;
+    return { ts: parsed.ts, channel: parsed.channel };
+  } catch (e: any) {
+    localLog.warn("full channel last-good 回灌失败", { err: e?.message || e });
+    return null;
+  }
+}
+
+/** 写全量频道 last-good(settings 表)并顺手清理超龄行。失败仅告警。 */
+function writeFullChannelLastGood(key: string, entry: { ts: number; channel: any }): void {
+  try {
+    sqlite
+      .prepare(
+        `INSERT INTO settings(key, value, updated_at) VALUES(?, ?, ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+      )
+      .run(FULL_CHANNEL_LASTGOOD_PREFIX + key, JSON.stringify(entry), new Date().toISOString());
+    sqlite
+      .prepare("DELETE FROM settings WHERE key LIKE ? AND updated_at < ?")
+      .run(
+        FULL_CHANNEL_LASTGOOD_PREFIX + "%",
+        new Date(Date.now() - PROVIDER_LASTGOOD_MAX_AGE_MS).toISOString(),
+      );
+  } catch (e: any) {
+    localLog.warn("full channel last-good 落库失败", { err: e?.message || e });
+  }
+}
+
+/** 单飞拉取某插件的全量频道:传 full:true + 上限 homeCount,让插件返回不截断的列表。 */
+function invokeFullChannel(pluginId: string, p: any, source: string): Promise<any> {
+  const key = `${pluginId}|${source}`;
+  const existing = providerFullChannelInflight.get(key);
+  if (existing) return existing;
+  const config = {
+    ...(getPluginConfig(pluginId) || {}),
+    full: true,
+    source,
+    homeCount: FULL_CHANNEL_HOME_COUNT,
+  };
+  const task: Promise<any> = Promise.resolve()
+    .then(() => p.impl.recommendLocal(config))
+    .then((result: any) => {
+      const channels = Array.isArray(result?.channels) ? result.channels : [];
+      const raw = channels.find((ch: any) => (ch?.source || "") === source);
+      return raw ? mapLocalChannel(raw, pluginId) : null;
+    })
+    .finally(() => {
+      providerFullChannelInflight.delete(key);
+    });
+  providerFullChannelInflight.set(key, task);
+  return task;
+}
+
+app.use("/v1/local-recommend/channel", permMiddleware(PERM.RECOMMEND_VIEW));
+
+app.get("/v1/local-recommend/channel", async (c) => {
+  const pluginId = (c.req.query("pluginId") || "").trim();
+  const source = (c.req.query("source") || "").trim();
+  if (!pluginId || !source) {
+    return c.json({ success: false, error: "pluginId 与 source 必填" }, 400);
+  }
+  const p = getEnabledByCapability("localPlatformRecommend").find(
+    (x: any) => x?.manifest?.id === pluginId && typeof x?.impl?.recommendLocal === "function",
+  );
+  if (!p) {
+    return c.json({ success: false, error: "频道插件未启用或不存在" }, 404);
+  }
+  const key = `${pluginId}|${source}`;
+  const ttlSec = Number(p.manifest?.recommendCacheTtlSeconds);
+  const cacheable = Number.isFinite(ttlSec) && ttlSec > 0;
+  const refreshInBackground = () => {
+    invokeFullChannel(pluginId, p, source)
+      .then((channel: any) => {
+        if (!channel) return;
+        providerFullChannelCache.set(key, { ts: Date.now(), channel });
+        if (Array.isArray(channel.playlists) && channel.playlists.length > 0) {
+          writeFullChannelLastGood(key, { ts: Date.now(), channel });
+        }
+      })
+      .catch((e: any) => {
+        localLog.warn(`插件 ${pluginId} 全量频道后台刷新失败`, { err: e?.message || e });
+      });
+  };
+  try {
+    if (cacheable) {
+      const cached = providerFullChannelCache.get(key);
+      if (cached && Date.now() - cached.ts < ttlSec * 1000) {
+        return c.json({ success: true, channel: cached.channel });
+      }
+      if (cached) {
+        // SWR:过期缓存立即返回,后台单飞刷新。
+        refreshInBackground();
+        return c.json({ success: true, channel: cached.channel });
+      }
+      const lastGood = readFullChannelLastGoodDb(key);
+      if (lastGood) {
+        providerFullChannelCache.set(key, lastGood);
+        if (Date.now() - lastGood.ts >= ttlSec * 1000) refreshInBackground();
+        return c.json({ success: true, channel: lastGood.channel });
+      }
+      const channel = await invokeFullChannel(pluginId, p, source);
+      if (channel) {
+        providerFullChannelCache.set(key, { ts: Date.now(), channel });
+        if (Array.isArray(channel.playlists) && channel.playlists.length > 0) {
+          writeFullChannelLastGood(key, { ts: Date.now(), channel });
+        }
+      }
+      return c.json({ success: true, channel: channel ?? null });
+    }
+    // 未声明 TTL 的内置 provider(类合歌单 / 本地随机全量):进程内直算。
+    const channel = await invokeFullChannel(pluginId, p, source);
+    return c.json({ success: true, channel: channel ?? null });
+  } catch (e: any) {
+    localLog.warn(`插件 ${pluginId} 全量频道拉取失败`, { err: e?.message || e });
+    return c.json({ success: false, error: "频道加载失败" }, 502);
+  }
 });
 
 // 首页顶部「每日推荐 + 本地推荐 + 随机歌单」展示张数(含两张固定推荐)。
