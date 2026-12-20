@@ -492,6 +492,7 @@ async function tryPrioritySearchProvider(
       if (g.outcome === "rejected") continue;
       return { url, source: cand.source, verified: g.outcome === "verified" };
     }
+    if (outcome === "gone") markUrlDead(url);
     if (outcome === "transient") flags.sawTransient = true;
   }
   return null;
@@ -539,6 +540,7 @@ async function tryPriorityResolveStream(
     if (g.outcome === "rejected") return null;
     return { url, source: manifest.id, verified: g.outcome === "verified" };
   }
+  if (outcome === "gone") markUrlDead(url);
   if (outcome === "transient") flags.sawTransient = true;
   return null;
 }
@@ -720,6 +722,7 @@ export async function findFallbackStream(
       else setFallback(songId, url, { ttlMs: CANDIDATE_PROVISIONAL_TTL_MS, provisional: true });
       return { url, source: cand.source };
     }
+    if (outcome === "gone") markUrlDead(url);
     if (outcome === "transient") sawTransient = true;
   }
 
@@ -777,6 +780,7 @@ export async function findFallbackStream(
       else setFallback(songId, url, { ttlMs: CANDIDATE_PROVISIONAL_TTL_MS, provisional: true });
       return { url, source: manifest.id };
     }
+    if (outcome === "gone") markUrlDead(url);
     if (outcome === "transient") sawTransient = true;
   }
 
@@ -856,7 +860,9 @@ export async function recheckOnlineDirect(
     typeof row?.pluginEntry === "string" && !!row.pluginEntry;
   if (!isOnlineDirect) return "skip";
   try {
-    return await probe(url, timeoutMs);
+    const outcome = await probe(url, timeoutMs);
+    if (outcome === "gone") markUrlDead(url);
+    return outcome;
   } catch {
     return "transient";
   }
@@ -1030,6 +1036,7 @@ export async function resolveRemoteStreamUrl(
     return url;
   }
   if (outcome !== "gone") return url;
+  markUrlDead(url);
   const fb = await findFallbackStream(
     meta.cacheKey, meta.title || "", meta.artist || "", meta.album || "",
     Number(meta.duration || 0), meta.provider, meta.source, timeoutMs,
@@ -1113,6 +1120,7 @@ export async function ensurePlayableStream(
     addPlayable(song.id);
     return song.url;
   }
+  if (origOutcome === "gone") markUrlDead(song.url);
 
   // Original fails → try the multi-source fallback.
   // 原链为 transient(429/5xx/超时)时向下透传:换源全败只能写短期退避,不写 definitive 负缓存。

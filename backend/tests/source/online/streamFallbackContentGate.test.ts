@@ -279,6 +279,23 @@ describe("A 只放行不落库 / D 一次下载字节复用 / E URL 冷却 / B �
     expect(isUrlInCooldown(wrongUrl)).toBe(false);
   });
 
+  it("E 探针明确 gone(404)：同样登记 URL 冷却，后续候选直接跳过", async () => {
+    seedSong("cg-e2", { url: "" });
+    candidates = [{ ...CAND_GOOD, id: "c-gone", marker: "DEAD404" }];
+    vi.stubGlobal("fetch", async (input: any) => {
+      const url = String(typeof input === "string" ? input : input?.url);
+      fetchCalls.push(url);
+      return new Response("not found", { status: 404, headers: { "content-type": "text/html" } });
+    });
+    expect(await findFallbackStream("cg-e2", "恋人", "李荣浩", "黑马", 275, PROVIDER, "qq")).toBeNull();
+    const deadUrl = "http://gm/DEAD404?id=c-gone";
+    expect(isUrlInCooldown(deadUrl)).toBe(true);
+    clearFallbackCache("cg-e2");
+    fetchCalls.length = 0;
+    expect(await findFallbackStream("cg-e2", "恋人", "李荣浩", "黑马", 275, PROVIDER, "qq")).toBeNull();
+    expect(fetchCalls.some((u) => u.includes("DEAD404"))).toBe(false);
+  });
+
   it("E URL 冷却 TTL：默认 10 分钟，到期自动过期", () => {
     const url = "http://gm/cooldown-ttl.mp3";
     markUrlDead(url);
