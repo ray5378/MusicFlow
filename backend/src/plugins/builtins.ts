@@ -37,6 +37,7 @@ import { localRecommendManifest, localRecommendPlugin } from "../services/plugin
 import { dailyRoamManifest, dailyRoamPlugin } from "../services/plugin/dailyRoam.js";
 import { randomSongsManifest, randomSongsPlugin } from "../services/plugin/randomSongs.js";
 import { localPlatformRecommendManifest, localPlatformRecommendPlugin } from "../services/plugin/localPlatformRecommend.js";
+import { keywordRoamManifest, keywordRoamPlugin } from "../services/plugin/keywordRoam.js";
 // ---- sync ----
 import { playlistSyncManifest, playlistSyncPlugin } from "../services/plugin/playlistSync.js";
 // ---- lyrics / cover providers ----
@@ -89,6 +90,8 @@ export const BUILTIN_RECOMMENDER_PLUGINS: BuiltinPlugin[] = [
   { manifest: randomSongsManifest, impl: randomSongsPlugin },
   // 「本地随机(按平台)」:首页动态分区数据源(独立能力,不占 /v1/recommend)。
   { manifest: localPlatformRecommendManifest, impl: localPlatformRecommendPlugin },
+  // 「关键词漫游」:按歌单名关键词归类 + 每日漫游动态歌单 + 首页「关键词」分区卡片。
+  { manifest: keywordRoamManifest, impl: keywordRoamPlugin },
 ];
 
 export const BUILTIN_SYNC_PLUGINS: BuiltinPlugin[] = [

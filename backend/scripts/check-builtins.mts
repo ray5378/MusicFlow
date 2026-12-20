@@ -116,6 +116,7 @@ const BUILTINS: Array<{ id: string; file: string; exportName: string }> = [
   { id: "daily-roam", file: "../src/services/plugin/dailyRoam.js", exportName: "dailyRoamManifest" },
   { id: "random-songs", file: "../src/services/plugin/randomSongs.js", exportName: "randomSongsManifest" },
   { id: "local-random-recommend", file: "../src/services/plugin/localPlatformRecommend.js", exportName: "localPlatformRecommendManifest" },
+  { id: "keyword-roam", file: "../src/services/plugin/keywordRoam.js", exportName: "keywordRoamManifest" },
   { id: "dlna-renderer", file: "../src/services/plugin/renderers/dlna.js", exportName: "dlnaRendererManifest" },
   { id: "airplay-renderer", file: "../src/services/plugin/renderers/airplay.js", exportName: "airplayRendererManifest" },
   { id: "sendspin-renderer", file: "../src/services/plugin/renderers/sendspin.js", exportName: "sendspinRendererManifest" },

@@ -1102,9 +1102,13 @@ restRoutes.get("/getPlaylists", permMiddleware(PERM.PLAYLIST_VIEW), (c) => {
   // (sourceUrl 非空,音乐库内容对所有用户开放)。Pushed to SQL,
   // and the daily-recommend-first ordering is expressed as a CASE + recency.
   const where = user?.isAdmin
-    ? eq(playlists.kind, "music")
+    ? and(
+        eq(playlists.kind, "music"),
+        sql`COALESCE(${playlists.sourcePlugin}, '') != 'keyword-roam'`,
+      )
     : and(
         eq(playlists.kind, "music"),
+        sql`COALESCE(${playlists.sourcePlugin}, '') != 'keyword-roam'`,
         or(
           eq(playlists.isPublic, 1),
           eq(playlists.ownerId, user?.id ?? ""),

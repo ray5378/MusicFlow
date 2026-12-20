@@ -67,9 +67,9 @@
     >
     <section class="section">
         <div class="section-title">
-          <span>{{ group.subtag ? group.name + '·' + group.subtag : group.name + '·' + t('home.localRandom') }}</span>
-          <span v-if="group.tagline" class="section-sub">{{ group.tagline }}</span>
-          <span class="more" @click="go('/playlists?filter=' + encodeURIComponent(group.source))">{{ t('home.viewGroupPlaylists', { name: group.name }) }} ›</span>
+          <span>{{ group.isKeyword ? t('home.keywordSection') : (group.subtag ? group.name + '·' + group.subtag : group.name + '·' + t('home.localRandom')) }}</span>
+          <span v-if="!group.isKeyword && group.tagline" class="section-sub">{{ group.tagline }}</span>
+          <span v-if="!group.isKeyword" class="more" @click="go('/playlists?filter=' + encodeURIComponent(group.source))">{{ t('home.viewGroupPlaylists', { name: group.name }) }} ›</span>
         </div>
         <div class="grid-row">
           <PlaylistCard
@@ -78,12 +78,12 @@
             :cover-src="pl.coverArt ? cover(pl.coverArt) : ''"
             :title="pl.name"
             :subtitle="pl.songCount ? t('home.trackCount', { count: pl.songCount }) : t('home.playlist')"
-            :source="group.source"
-            :play-action="() => playPl(pl)"
+            :source="group.isKeyword ? null : group.source"
+            :play-action="() => (group.isKeyword ? playKeywordRoam(pl) : playPl(pl))"
             :play-label="t('home.play', { name: pl.name })"
             lazy-cover
             fetch-priority="low"
-            @open="go('/playlists/' + pl.id)"
+            @open="group.isKeyword ? go('/genres?keyword=' + encodeURIComponent(pl.id)) : go('/playlists/' + pl.id)"
           />
         </div>
     </section>
@@ -139,6 +139,14 @@ function go(path: string) {
 async function playPl(pl: any) {
   if (menuGuard() || !pl) return;
   const n = await play.playPlaylist(pl.id);
+  if (n) ElMessage.success(t("home.playingPlaylist", { name: pl.name }));
+  else ElMessage.warning(t("home.playlistEmpty"));
+}
+
+/** 关键词漫游卡片播放：每次点击重新洗牌动态歌单;投屏走 playMode=shuffle。 */
+async function playKeywordRoam(pl: any) {
+  if (menuGuard() || !pl) return;
+  const n = await play.playShuffledPlaylist(pl.id);
   if (n) ElMessage.success(t("home.playingPlaylist", { name: pl.name }));
   else ElMessage.warning(t("home.playlistEmpty"));
 }
@@ -249,6 +257,7 @@ const localRandomGroups = computed(() =>
     .map((ch: any) => ({
       type: "localRandom" as const,
       source: ch.source || "",
+      isKeyword: ch.source === "keyword",
       name: (ch.name || ch.source || "").replace(/\u97f3\u4e50$/, ""),
       playlists: ch.playlists || [],
       sortOrder: typeof ch.sortOrder === "number" ? ch.sortOrder : 99,

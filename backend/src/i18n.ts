@@ -37,6 +37,7 @@ const CATALOG: Record<BackendLocale, Catalog> = {
     "errors.apikey.revokeForbidden": "无权撤销该用户的 API Key",
 
     "errors.playlist.notFound": "歌单不存在",
+    "errors.keyword.notFound": "关键词不存在",
     "errors.playlist.modifyForbidden": "无权修改该歌单",
     "errors.playlist.syncForbidden": "无权同步该歌单",
     "errors.playlist.syncNotEnabled": "歌单同步插件未启用",
@@ -238,6 +239,7 @@ const CATALOG: Record<BackendLocale, Catalog> = {
     "errors.apikey.revokeForbidden": "Not allowed to revoke this user's API key",
 
     "errors.playlist.notFound": "Playlist not found",
+    "errors.keyword.notFound": "Keyword not found",
     "errors.playlist.modifyForbidden": "Not allowed to modify this playlist",
     "errors.playlist.syncForbidden": "Not allowed to sync this playlist",
     "errors.playlist.syncNotEnabled": "Playlist sync plugin is not enabled",

@@ -78,6 +78,8 @@ export function buildPlaylistsPage(qp: {
   const where = and(
     // 分区隔离:音乐歌单列表不含学习歌单(学习歌单走 /v1/study/playlists)。
     eq(playlists.kind, "music"),
+    // 关键词漫游动态歌单(pl-kw-*)不在普通歌单列表/搜索暴露,只经关键词入口访问。
+    sql`COALESCE(${playlists.sourcePlugin}, '') != 'keyword-roam'`,
     user?.isAdmin
       ? undefined
       : or(
@@ -193,7 +195,10 @@ function readPlaylistPoolEntries(force = false): PlaylistPoolEntry[] {
       updatedAt: playlists.updatedAt,
     })
     .from(playlists)
-    .where(eq(playlists.kind, "music"))
+    .where(and(
+      eq(playlists.kind, "music"),
+      sql`COALESCE(${playlists.sourcePlugin}, '') != 'keyword-roam'`,
+    ))
     .all();
   const entries = rows.map((r) => ({
     id: r.id,
@@ -345,7 +350,10 @@ app.get("/v1/playlists/:id/export", permMiddleware(PERM.PLAYLIST_IMPORT), (c) =>
 app.get("/v1/playlists/export-all", permMiddleware(PERM.PLAYLIST_IMPORT), (c) => {
   const user = c.get("user");
   const mine = db.select().from(playlists)
-    .where(eq(playlists.ownerId, user?.id || ""))
+    .where(and(
+      eq(playlists.ownerId, user?.id || ""),
+      sql`COALESCE(${playlists.sourcePlugin}, '') != 'keyword-roam'`,
+    ))
     .all();
   const api = syncApi();
   // 走批量导出：一次查完所有歌单条目与歌曲（原逐歌单 × N+1 查询，865 个歌单实测 3.9s）。
@@ -487,7 +495,7 @@ app.get("/v1/playlists", permMiddleware(PERM.PLAYLIST_VIEW), (c) => {
 
 app.get("/playlist", (c) => {
   const user = c.get("user");
-  const all = db.select().from(playlists).all().filter(p => p.kind !== "study" && (p.ownerId === user?.id || p.isPublic || p.sourceUrl));
+  const all = db.select().from(playlists).all().filter(p => p.kind !== "study" && p.sourcePlugin !== "keyword-roam" && (p.ownerId === user?.id || p.isPublic || p.sourceUrl));
   const dailyRank = (p: any) => {
     const c = p.comment || "";
     const tag = dailyRecommendTag() || "每日推荐";

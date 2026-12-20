@@ -108,6 +108,22 @@ export function usePlayContent() {
     if (songs.length) playWholeContent("playlist", id, songs);
     return songs.length;
   }
+
+  /** 洗牌播放整张歌单(关键词漫游等每次点击都要重新洗牌的场景):
+   *  本机:取全量可播歌曲 → Fisher–Yates 洗牌 → 入队播放;
+   *  投屏:声明 playlist 来源并强制 playMode='shuffle'(/v1/play 透传)。 */
+  async function playShuffledPlaylist(id: string) {
+    const songs = await fetchPlaylistSongs(id);
+    if (!songs.length) return 0;
+    const shuffled = songs.slice();
+    for (let i = shuffled.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [shuffled[i], shuffled[j]] = [shuffled[j], shuffled[i]];
+    }
+    player.setContentOrigin("playlist", id, { playMode: "shuffle" });
+    player.playQueue(shuffled, 0);
+    return shuffled.length;
+  }
   async function playAlbum(id: string) {
     const songs = await fetchAlbumSongs(id);
     if (songs.length) playWholeContent("album", id, songs);
@@ -119,5 +135,5 @@ export function usePlayContent() {
     return songs.length;
   }
 
-  return { fetchPlaylistTracks, fetchPlaylistSongs, fetchAlbumSongs, fetchArtistSongs, playWholeContent, playPlaylist, playAlbum, playArtist };
+  return { fetchPlaylistTracks, fetchPlaylistSongs, fetchAlbumSongs, fetchArtistSongs, playWholeContent, playPlaylist, playShuffledPlaylist, playAlbum, playArtist };
 }

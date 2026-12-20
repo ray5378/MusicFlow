@@ -792,6 +792,8 @@ app.get("/v1/local-recommend", async (c) => {
               coverArt: pl.coverArt ?? null,
               songCount: pl.songCount ?? 0,
               imported: true,
+              // 可选卡片类型(如关键词漫游 kind='keyword'):三端据此走关键词详情/洗牌分支。
+              ...(typeof pl.kind === "string" && pl.kind ? { kind: pl.kind } : {}),
             })),
           });
         }

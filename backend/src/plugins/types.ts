@@ -142,6 +142,9 @@ export interface ConfigField {
   args?: Record<string, string>;
   /** 配置分组标识,前端按此字段将配置项圈入带标题的功能模块框。如 "backend","recommend","keyword","frontend"。 */
   group?: string;
+  /** 字段级「恢复默认」开关:text-list 等列表类字段声明 true 且同时给出 default 时,
+   *  管理后台渲染「恢复默认」按钮 —— 点击只把 default 回填到当前表单,仍需保存才生效。 */
+  resetDefault?: boolean;
 }
 
 /** 插件配置字段的单语 i18n 文案(按字段 key 覆盖 manifest 默认文案)。 */

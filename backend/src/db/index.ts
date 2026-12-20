@@ -594,6 +594,20 @@ export function initDatabase() {
       updated_at TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
     );
 
+    CREATE TABLE IF NOT EXISTS keywords (
+      id TEXT PRIMARY KEY,
+      keyword_raw TEXT UNIQUE NOT NULL,
+      keyword_display TEXT NOT NULL,
+      sort_order INTEGER NOT NULL DEFAULT 0,
+      playlist_count INTEGER NOT NULL DEFAULT 0,
+      song_count INTEGER NOT NULL DEFAULT 0,
+      cover_playlist_id TEXT,
+      cover_ref TEXT,
+      cover_date TEXT,
+      created_at TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+      updated_at TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+    );
+
     CREATE TABLE IF NOT EXISTS flows (
       id TEXT PRIMARY KEY,
       token TEXT UNIQUE NOT NULL,
@@ -860,6 +874,8 @@ export function initDatabase() {
     CREATE INDEX IF NOT EXISTS idx_songs_kind_genre ON songs(kind, genre);
     -- 专辑列表按艺术家排序:无索引时 SCAN albums + TEMP B-TREE(69k 行 535ms)
     CREATE INDEX IF NOT EXISTS idx_albums_artist_name ON albums(artist, name);
+    -- 关键词漫游:关键词列表按配置顺序读取。
+    CREATE INDEX IF NOT EXISTS idx_keywords_sort ON keywords(sort_order, id);
   `);
 
   // SQLite 统计信息会随数据增长而过期;过期后优化器会**挑错索引** —— 这是本轮

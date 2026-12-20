@@ -102,9 +102,10 @@
               <!-- Config form is driven entirely by the plugin manifest's configSchema.
                    No field is hardcoded to go-music-dl. -->
               <el-form-item v-for="f in g.fields" :key="f.key" :label="f.label">
-                <!-- keywords 字段特殊处理：渲染为标签输入组件，内置搜索入库按钮。
+                <!-- keywords 字段特殊处理：渲染为标签输入组件，内置搜索入库按钮（仅当字段不是
+                     text-list 时；text-list 类型的关键词列表，如「关键词漫游」插件，走下方通用可增删行）。
                      必须在 type === 'text' 之前，否则 keywords (type: text) 会被普通文本输入框吃掉。 -->
-                <div v-if="f.key === 'keywords'" class="tag-input-wrap">
+                <div v-if="f.key === 'keywords' && f.type !== 'text-list'" class="tag-input-wrap">
                   <el-input
                     v-model="tagInputValue"
                     :placeholder="t('admin.plugins.tagPlaceholder')"
@@ -207,7 +208,17 @@
                     <el-input v-model="editConfig[f.key][idx]" style="flex: 1; min-width: 0" />
                     <el-button circle text type="danger" :title="t('admin.plugins.removeRowTitle')" @click="removeTextRow(f.key, idx)">✕</el-button>
                   </div>
-                  <el-button text type="primary" @click="addTextRow(f.key)">+ {{ t('admin.plugins.addRow') }}</el-button>
+                  <div class="candidate-row">
+                    <el-button text type="primary" @click="addTextRow(f.key)">+ {{ t('admin.plugins.addRow') }}</el-button>
+                    <!-- 字段级「恢复默认」:manifest 声明 resetDefault 且有 default 时显示;
+                         只深拷贝回填当前表单,需再点「保存配置」才生效。 -->
+                    <el-button
+                      v-if="f.resetDefault && f.default !== undefined"
+                      text
+                      type="warning"
+                      @click="resetTextListDefault(f)"
+                    >{{ t('admin.plugins.fieldResetDefault') }}</el-button>
+                  </div>
                 </div>
                 <el-switch v-else-if="f.type === 'switch'" v-model="editConfig[f.key]" />
                 <!-- action:点击按钮 → POST /v1/plugins/:id/action 调用 f.action 指定的插件方法
@@ -215,7 +226,7 @@
                 <el-button v-else-if="f.type === 'action'" type="primary" plain @click="openQrAction(f)">
                   {{ f.label || f.action || f.key }}
                 </el-button>
-                <span v-if="f.help && f.key !== 'keywords'" class="field-hint">{{ f.help }}</span>
+                <span v-if="f.help && !(f.key === 'keywords' && f.type !== 'text-list')" class="field-hint">{{ f.help }}</span>
                 <!-- 配置项下方的「获取链接」:点击快速进入对应申请 / 授权 / 说明页。
                      支持 ${fieldKey} 插值当前配置值(如把已填的 apiKey 拼进授权页 URL)。
                      纯 manifest 驱动,不写死任何插件。 -->
@@ -1147,6 +1158,12 @@ function addTextRow(key: string) {
 function removeTextRow(key: string, idx: number) {
   const arr = editConfig[key];
   if (Array.isArray(arr)) arr.splice(idx, 1);
+}
+
+// text-list:把字段 default 深拷贝回填表单(只改表单,点「保存配置」后才真正生效)
+function resetTextListDefault(f: any) {
+  const d = f?.default;
+  editConfig[f.key] = Array.isArray(d) ? JSON.parse(JSON.stringify(d)) : [];
 }
 
 // ---- 扫码登录弹窗(configSchema type:"action" 字段触发;零 QR 编码逻辑) ----

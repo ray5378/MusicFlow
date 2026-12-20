@@ -32,6 +32,7 @@ import { registerWebhook } from "./webhook.js";
 import { registerNotify } from "./notify.js";
 import { registerSystem } from "./system.js";
 import { registerStudy } from "./study.js";
+import { registerKeywords } from "./keywords.js";
 
 export const apiRoutes = new Hono();
 
@@ -62,6 +63,7 @@ registerDailyRecommend(apiRoutes);
 registerTasks(apiRoutes);
 registerHistory(apiRoutes);
 registerStudy(apiRoutes);
+registerKeywords(apiRoutes);
 registerDlna(apiRoutes);
 registerPlayerPage(apiRoutes);
 registerPeers(apiRoutes);

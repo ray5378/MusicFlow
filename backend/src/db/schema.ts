@@ -437,6 +437,22 @@ export const genres = sqliteTable("genres", {
   updatedAt: text("updated_at").default(""),
 });
 
+// 关键词漫游:关键词定义 + 计数缓存 + 当日封面。命中歌单实时按 playlists.name
+// 匹配(不落关键词↔歌单/歌曲表),动态漫游歌单以 source_plugin='keyword-roam' 落 playlists。
+export const keywords = sqliteTable("keywords", {
+  id: text("id").primaryKey(), // kw- + sha1(keyword_raw) 前 10 位(稳定,删除再加回 id 不漂移)
+  keywordRaw: text("keyword_raw").notNull().unique(), // 原始配置行,如 流行|POP
+  keywordDisplay: text("keyword_display").notNull(), // 首词显示名,如 流行
+  sortOrder: integer("sort_order").notNull().default(0),
+  playlistCount: integer("playlist_count").notNull().default(0), // 缓存:共享集合命中歌单数
+  songCount: integer("song_count").notNull().default(0), // 缓存:共享集合去重歌曲数
+  coverPlaylistId: text("cover_playlist_id"), // 当日封面来源歌单 id
+  coverRef: text("cover_ref"), // 当日封面 ref(pl-<id> / 歌曲封面 ref / null)
+  coverDate: text("cover_date"), // YYYY-MM-DD
+  createdAt: text("created_at").default(""),
+  updatedAt: text("updated_at").default(""),
+});
+
 // 音流(MusicFlow):一条可复用的自动播放流程(等设备上线→音量→播放模式→播歌单)。
 // 每个流程持有一个唯一 token,对外暴露免登录的 webhook 链接。
 // 按用户划分:ownerUserId 记录创建者,普通用户仅见/管自己的音流,管理员见全部。

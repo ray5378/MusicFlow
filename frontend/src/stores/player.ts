@@ -361,7 +361,7 @@ export const usePlayerStore = defineStore("player", () => {
     //
     // ⚠️ 单曲点播也必须清空：服务端按 type/id 解析出的是**整份内容**，
     // 传 songId 只能定位到该内容里已有的那首；单曲队列与内容队列不是一回事。
-    contentOrigin: { type: "playlist" | "album" | "artist"; id: string } | null;
+    contentOrigin: { type: "playlist" | "album" | "artist"; id: string; playMode?: PlayMode } | null;
   }
   // reactive Map so Vue tracks deep changes to each peer's state.
   const remoteStates = reactive(new Map<string, RemoteState>());
@@ -1358,7 +1358,7 @@ export const usePlayerStore = defineStore("player", () => {
   // 兜底通道：payload 是整队 items（几千首 ≈ MB 级）。只在「服务端无从解析的队列」
   // 场景使用（首页随机 / 搜索结果快照 / 本地任意队列），以及主通道失败时回落。
   // 起播一律优先走 `playContentOnPeer`（主通道，几百字节）。
-  async function pushCastQueueToBackend(st: RemoteState, startIndex: number): Promise<void> {
+  async function pushCastQueueToBackend(st: RemoteState, startIndex: number, mode: PlayMode = st.playMode): Promise<void> {
     const items = st.queue.map(songToQueueItem);
     try {
       await api.post(peerApi(st.peerId, "/queue/play"), {
@@ -1366,7 +1366,7 @@ export const usePlayerStore = defineStore("player", () => {
         startIndex,
       });
       await api.post(peerApi(st.peerId, "/play-mode"), {
-        mode: st.playMode,
+        mode,
       }).catch(() => {});
     } catch (e: any) {
       console.error("pushCastQueueToBackend failed:", e?.message || e);
@@ -1394,6 +1394,8 @@ export const usePlayerStore = defineStore("player", () => {
   // 单曲/远程歌/随机/搜索快照 → contentOrigin 为 null → 兜底通道整队推送。
   async function startCastPlaybackMainChannelFirst(st: RemoteState, startIndex: number): Promise<void> {
     const origin = st.contentOrigin;
+    // 来源级强制播放模式(如关键词漫游 playMode='shuffle'):优先于设备当前模式
+    const originMode: PlayMode = origin?.playMode || st.playMode;
     if (origin && st.queue.length > 0) {
       const start = Math.min(Math.max(startIndex, 0), st.queue.length - 1);
       const startSongId = st.queue[start]?.id;
@@ -1407,9 +1409,9 @@ export const usePlayerStore = defineStore("player", () => {
             type: origin.type,
             id: origin.id,
             songId: startSongId,
-            playMode: st.playMode,
+            playMode: originMode,
           });
-          await api.post(peerApi(st.peerId, "/play-mode"), { mode: st.playMode }).catch(() => {});
+          await api.post(peerApi(st.peerId, "/play-mode"), { mode: originMode }).catch(() => {});
           return;
         } catch (e: any) {
           console.warn(
@@ -1419,7 +1421,7 @@ export const usePlayerStore = defineStore("player", () => {
         }
       }
     }
-    await pushCastQueueToBackend(st, startIndex);
+    await pushCastQueueToBackend(st, startIndex, originMode);
   }
 
   async function loadCastLyrics(st: RemoteState, songId: string) {
@@ -1975,10 +1977,12 @@ export const usePlayerStore = defineStore("player", () => {
   //
   // 其余所有起播入口（playSong / 搜索快照 / 首页随机 / 本地任意队列 / 远程歌导入）
   // 都会清空来源 —— 服务端无法按 (type,id) 解析出那些队列，只能走兜底整队推送。
-  function setContentOrigin(type: "playlist" | "album" | "artist", id: string) {
+  function setContentOrigin(type: "playlist" | "album" | "artist", id: string, opts?: { playMode?: PlayMode }) {
     if (!id) return;
     const st = activeRemote.value;
-    if (isRemotePeer.value && st) st.contentOrigin = { type, id };
+    if (isRemotePeer.value && st) {
+      st.contentOrigin = { type, id, ...(opts?.playMode ? { playMode: opts.playMode } : {}) };
+    }
   }
 
   function playSong(song: Song) {
