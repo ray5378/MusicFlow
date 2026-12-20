@@ -91,7 +91,15 @@ function regOwner() {
 /** 通过真实换源链路把缓存种进去,返回 findFallbackStream 结果。 */
 async function seedCache(songId: string, probeStatus: number) {
   insertSong(songId);
-  vi.stubGlobal("fetch", vi.fn(async () => new Response(new ArrayBuffer(8), { status: probeStatus, headers: { "content-type": probeStatus === 206 ? "audio/mpeg" : "text/html" } })));
+  vi.stubGlobal("fetch", vi.fn(async () => {
+    if (probeStatus === 206) {
+      // 换源内容闸门会整曲下载校验：70KB + fLaC magic 假音频。
+      const buf = new Uint8Array(70 * 1024);
+      buf.set([0x66, 0x4c, 0x61, 0x43], 0);
+      return new Response(buf, { status: 206, headers: { "content-type": "audio/mpeg", "content-length": String(buf.length) } });
+    }
+    return new Response(new ArrayBuffer(8), { status: probeStatus, headers: { "content-type": "text/html" } });
+  }));
   return findFallbackStream(songId, "碎碎念", "队长", "", 240, "qa-owner", "qq");
 }
 

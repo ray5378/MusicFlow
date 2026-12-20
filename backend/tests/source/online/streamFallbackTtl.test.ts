@@ -48,7 +48,16 @@ const realNow = Date.now;
 // 而 probeStream 现在会把 200/206 + 明确非音频 content-type 判 gone —— 所有期望
 // "可播"的 mock 必须显式带音频 content-type(走 audioResponse)。
 const AUDIO_HEADERS = { "content-type": "audio/mpeg" };
-const audioResponse = (status: number, body = "bytes") => new Response(body, { status, headers: AUDIO_HEADERS });
+/** 换源内容闸门整曲校验用：70KB + fLaC magic 假音频（metadata 解析失败保守放过 ⇒ verified）。 */
+const fakeAudioBody = () => {
+  const buf = new Uint8Array(70 * 1024);
+  buf.set([0x66, 0x4c, 0x61, 0x43], 0);
+  return buf;
+};
+const audioResponse = (status: number, body?: BodyInit) => {
+  const isOk = status === 200 || status === 206;
+  return new Response(body ?? (isOk ? fakeAudioBody() : "bytes"), { status, headers: AUDIO_HEADERS });
+};
 let fetchHandler: (url: string) => Response | Promise<Response> = () => audioResponse(206);
 const fetchCalls: string[] = [];
 

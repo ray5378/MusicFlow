@@ -53,7 +53,7 @@ import {
   sweepMemStreams,
 } from "../../src/services/source/bufferedFetch.js";
 import { resolveNetworkInput } from "../../src/services/source/networkInput.js";
-import { getCachedPlayability, markUnplayable, clearStreamFallbackCache } from "../../src/services/source/online/streamFallback.js";
+import { getCachedPlayability, markUnplayable, clearStreamFallbackCache, isUrlInCooldown } from "../../src/services/source/online/streamFallback.js";
 import { getPrefetchSettings, resetPrefetchSettings, setPrefetchSettings } from "../../src/services/source/prefetchConfig.js";
 // 出流侧的解析函数(已 export 供本文件做一致性断言):它内部走的就是与预取同一份
 // networkInput 推导,这里用「真实调用 + 抓 fetch 入参」证明两边没有漂移。
@@ -740,6 +740,8 @@ describe("⑦-I 标签身份判定 + 判死清坏链", () => {
     await quiesce();
     expect(prefetchHit(id)).toBeNull();
     expect(getCachedPlayability(id)).toBe("unplayable");
+    // E：预取判官所有死因统一登记 URL 级冷却(10min)
+    expect(isUrlInCooldown("http://up.example/dead.mp3")).toBe(true);
     const row = sqlite.prepare("SELECT url, source_data FROM songs WHERE id = ?").get(id) as any;
     expect(row.url).toBe("");
     const sd = JSON.parse(row.source_data);

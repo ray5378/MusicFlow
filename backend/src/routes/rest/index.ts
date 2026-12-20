@@ -32,7 +32,7 @@ import { getArtistListVersion } from "../../utils/artistListCache.js";
 import { resolveCastToken, resolveCastSession } from "../../services/castSession.js";
 import { resolveRawStreamToken, loopbackBase, loopbackRawStreamUrl } from "../../services/source/loopbackStream.js";
 import { isBlockedCoverProxyUrl } from "../../utils/ssrf.js";
-import { findFallbackStream, resolveRemoteStreamUrl, markUnplayable, clearDeadPersistedUrl, getCachedPlayability } from "../../services/source/online/streamFallback.js";
+import { findFallbackStream, resolveRemoteStreamUrl, markUnplayable, clearDeadPersistedUrl, markUrlDead, getCachedPlayability } from "../../services/source/online/streamFallback.js";
 import { resolvePreferredSong } from "../../services/source/preferredSource.js";
 // 出流与后台预取**共用同一份**源解析推导(见 services/source/networkInput.ts 文件头)。
 import { resolveLocalFilePath, resolveNetworkInput, getWebDAVUrl } from "../../services/source/networkInput.js";
@@ -2448,6 +2448,14 @@ export async function resolveTranscodeInput(
   // 跨端看门狗已按 15s+8s 缓冲+15s ffmpeg = 38s 最坏链对齐（Web 45s / 客户端 25s/45s）。
   const net = await resolveNetworkInput(song);
   if (!net) return null; // 无可用源 ⇒ 调用方显式失败
+  // D(一次下载+字节复用)：空直链/换源在本步解析出 URL 时，换源闸门已验证并登记了内存 buffer
+  //（registerVerifiedMemBuffer 按 song.id 建索引）。此处再查一次命中即直接内存回环供流，
+  // 不再用 net.url 二次整曲下载。
+  const hitAfterNet = prefetchHit(song?.id);
+  if (hitAfterNet) {
+    log.info(`[membuf] ${song?.id} 换源闸门已验证登记字节 → 内存回环供流(网络源不复二次下载)`);
+    return { source: hitAfterNet };
+  }
   if (opts?.buffering !== false) {
     const buffered = await bufferNetworkSource(
       song.id,
@@ -2568,6 +2576,12 @@ async function bufferNetworkSource(
   allowLargeFileDirect: boolean = false,
   want?: { title?: string | null; artist?: string | null; album?: string | null },
 ): Promise<{ source: string } | null | undefined> {
+  // D：换源闸门验证通过时已登记内存 buffer（含按 song.id 索引）⇒ 直接复用，不再二次下载。
+  const preHit = prefetchHit(songId);
+  if (preHit) {
+    log.info(`[membuf] ${songId} 换源闸门已验证登记字节 → 复用内存回环(未起第二份下载)`);
+    return { source: preHit };
+  }
   // batch44(D · 用户最终拍板):新流取流失败 ⇒ **挂起本请求**进入长窗口自动重试
   // (前 1 分钟每 10s → 之后每 60s → 总窗口 30min;参数常量化 env 可配;同曲并发
   // 请求 single-flight 共享同一循环;挂起等待不占缓冲预算 —— 预算只在
@@ -2661,6 +2675,8 @@ async function bufferNetworkSource(
         markUnplayable(songId);
         // 2026-12-20：判死即清坏链（仅当命中的 url 就是库内持久化的 songs.url）。
         clearDeadPersistedUrl(songId, url);
+        // E：所有死因统一登记 URL 级冷却（10min）：换源候选跳过、updateSongUrl 拒绝写回。
+        markUrlDead(url);
         log.warn(
           `[membuf] ${songId} 整曲缓冲完整性判死 reason=${verdict.reason}${actual}${expected}` +
             `${verdict.detail ? ` (${verdict.detail})` : ""} ⇒ 记无源负缓存 + 显式失败(客户端跳下一首)`,

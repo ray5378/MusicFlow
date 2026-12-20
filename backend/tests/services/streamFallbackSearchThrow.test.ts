@@ -65,7 +65,12 @@ function insertSong(id: string, sourceData: string) {
   cleanups.push(() => { try { sqlite.prepare("DELETE FROM songs WHERE id = ?").run(id); } catch { /* noop */ } });
 }
 
-const RESP_OK = () => new Response(new ArrayBuffer(16), { status: 206, headers: { "content-type": "audio/mpeg" } });
+// 换源内容闸门整曲校验：70KB + fLaC magic 假音频（metadata 解析失败保守放过 ⇒ verified）。
+const RESP_OK = () => {
+  const buf = new Uint8Array(70 * 1024);
+  buf.set([0x66, 0x4c, 0x61, 0x43], 0);
+  return new Response(buf, { status: 206, headers: { "content-type": "audio/mpeg", "content-length": String(buf.length) } });
+};
 
 beforeEach(() => {
   clearStreamFallbackCache();

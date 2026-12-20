@@ -31,51 +31,124 @@ import { getEffectiveBaseUrl } from "../../baseUrl.js";
 import { getStreamSourcePriority } from "./streamSourcePriority.js";
 import { createLogger } from "../../../utils/logger.js";
 import { fetchWholeSongBuffered } from "../bufferedFetch.js";
-import { inspectAudioIdentityBuffer, AUDIO_IDENTITY_DURATION_TOLERANCE_SEC } from "../audioIdentity.js";
 
 const log = createLogger("StreamFallback");
 
-/** 读取换源兜底配置(core-stream-fallback 内置插件):enabled 总开关 + 元数据时长容差覆写
- *  + 内容身份闸门时长容差(默认 3 秒,可配)。 */
-function getFallbackConfig(): { enabled: boolean; durationTolerance: number; contentDurationTolerance: number } {
+/** 读取换源兜底配置(core-stream-fallback 内置插件):enabled 总开关 + 元数据时长容差覆写。 */
+function getFallbackConfig(): { enabled: boolean; durationTolerance: number } {
   const cfg = (getPluginConfig(STREAM_FALLBACK_PLUGIN_ID) || {}) as Record<string, unknown>;
   const tol = Number(cfg.durationTolerance);
-  const ctol = Number(cfg.contentDurationTolerance);
   return {
     enabled: cfg.enabled !== false,
     durationTolerance: Number.isFinite(tol) && tol > 0 ? tol : 0,
-    contentDurationTolerance:
-      Number.isFinite(ctol) && ctol >= 0 ? ctol : AUDIO_IDENTITY_DURATION_TOLERANCE_SEC,
   };
 }
 
-/** 换源候选内容身份闸门(2026-12-20):probe 通过后抓整曲字节跑统一音频身份校验
- *  (标签标题+歌手强校验、时长绝对差 ≤ 容差;标签缺失/解析失败放行)。只在有明确
- *  矛盾证据时拒绝;下载失败/预算不足不误杀(按 probe 口径接受,交给后续判官)。 */
-async function candidatePassesContentIdentity(
+// ==================== 候选内容闸门 + 一次下载字节复用(2026-12-21 D/A) ====================
+//
+// 换源候选 probe 通过后，用**与预取判官同一套**判据整曲验证(magic / too-small /
+// 标签身份 / 时长绝对差 8s 或码率 15s)：
+//   - verified   ：判官通过 ⇒ 本次抓到的整曲字节直接登记 membuf 供后续出流命中
+//                  (只下载一次)，允许写回 songs.url / extra.streamSource / 1h 正缓存；
+//   - rejected   ：判官判死(非 too-small) ⇒ 记 URL 冷却 + 清库内同条坏链，丢弃字节换下一候选；
+//   - unverified ：取流失败/超时/预算不足/too-small 弱信号 ⇒ 本次放行出流，但**不落库、
+//                  不写 1h 正缓存**，只留短时临时记录(默认 60s)，下次请求或预取判官再验。
+export const CANDIDATE_PROVISIONAL_TTL_MS = 60 * 1000;
+export type CandidateGateOutcome = "verified" | "rejected" | "unverified";
+export interface CandidateGateResult { outcome: CandidateGateOutcome; reason?: string; detail?: string }
+
+/** 判死 URL 的短期冷却(默认 10 分钟)：冷却期内换源候选跳过该 URL、updateSongUrl 拒绝写回。 */
+export const URL_DEAD_COOLDOWN_MS = 10 * 60 * 1000;
+const URL_DEAD_CACHE_MAX = 2000;
+const urlDeadCooldown = new Map<string, number>();
+
+/** 登记一条已判死 URL(供冷却期跳过候选/拒绝写回)。 */
+export function markUrlDead(url: string): void {
+  const u = String(url || "");
+  if (!u) return;
+  urlDeadCooldown.set(u, Date.now());
+  if (urlDeadCooldown.size > URL_DEAD_CACHE_MAX) {
+    const oldest = urlDeadCooldown.keys().next().value;
+    if (oldest !== undefined) urlDeadCooldown.delete(oldest);
+  }
+}
+
+/** 该 URL 是否仍在判死冷却期内(惰性过期)。 */
+export function isUrlInCooldown(url: string): boolean {
+  const u = String(url || "");
+  if (!u) return false;
+  const at = urlDeadCooldown.get(u);
+  if (at === undefined) return false;
+  if (Date.now() - at >= URL_DEAD_COOLDOWN_MS) {
+    urlDeadCooldown.delete(u);
+    return false;
+  }
+  return true;
+}
+
+/** 换源候选内容闸门(整曲下载 → 预取判官 → verified 登记 membuf 字节复用)。 */
+async function gateCandidateContent(
   url: string,
-  want: { title?: string | null; artist?: string | null; album?: string | null; durationSec?: number | null },
-  toleranceSec: number,
+  want: { title: string; artist: string; album: string; durationSec: number },
   budgetMs: number,
-): Promise<boolean> {
-  const budget = Math.min(Math.max(budgetMs, 0), 6000);
-  if (budget <= 0) return true;
-  let buf: Buffer | null = null;
+  songId: string,
+): Promise<CandidateGateResult> {
+  const budget = Math.min(Math.max(budgetMs, 0), PROBE_TIMEOUT_DEFAULT_MS);
+  if (budget <= 0) return { outcome: "unverified", reason: "no-budget" };
+  let r: Awaited<ReturnType<typeof fetchWholeSongBuffered>>;
   try {
-    const r = await fetchWholeSongBuffered(url, {}, {
+    r = await fetchWholeSongBuffered(url, {}, {
       retries: 0,
       deadlineMs: budget,
       stallMs: Math.min(2500, budget),
     });
-    if (r.ok) buf = r.buf;
-  } catch { /* 抓流异常不误杀 */ }
-  if (!buf) return true;
-  const res = await inspectAudioIdentityBuffer(buf, want, { durationToleranceSec: toleranceSec });
-  if (!res.ok) {
-    log.info(`换源候选内容身份不符 ⇒ 拒绝 url=${url.slice(0, 96)} reason=${res.reason} ${res.detail || ""}`);
-    return false;
+  } catch {
+    return { outcome: "unverified", reason: "fetch-error" };
   }
-  return true;
+  if (!r.ok) {
+    log.info(`换源候选内容未验证(取流失败 kind=${r.kind}) ⇒ 本次放行不落库 url=${url.slice(0, 96)}`);
+    return { outcome: "unverified", reason: `fetch-${r.kind}` };
+  }
+  const pc = await import("../prefetchCache.js");
+  // 不论预取判官总开关是否开启，换源闸门都必须用同一套判据校验内容(身份/时长/假成功)，
+  // 否则关掉判官会让错链重新获得写回资格。
+  {
+    const verdict = await pc.judgePrefetchedBuffer(
+      r.buf,
+      want.durationSec > 0 ? want.durationSec : 0,
+      { title: want.title, artist: want.artist, album: want.album },
+    );
+    if (verdict.dead) {
+      if (verdict.reason === "too-small") {
+        // 弱信号(上游一次截断):不判死、不记冷却,本次放行不落库。
+        log.info(`换源候选 too-small(弱信号) ⇒ 本次放行不落库 url=${url.slice(0, 96)}`);
+        return { outcome: "unverified", reason: "too-small" };
+      }
+      // 所有明确死因统一:URL 冷却 + 清掉库内同一条持久坏链(仅当 songs.url === 该 URL)。
+      markUrlDead(url);
+      if (songId && !songId.startsWith("remote:")) clearDeadPersistedUrl(songId, url);
+      const detail = verdict.detail ? ` (${verdict.detail})` : "";
+      log.info(`换源候选内容身份不符 ⇒ 拒绝 url=${url.slice(0, 96)} reason=${verdict.reason}${detail}`);
+      return { outcome: "rejected", reason: verdict.reason, detail: verdict.detail };
+    }
+  }
+  // verified：这次下载的整曲字节直接进内存索引，后续出流 prefetchHit 命中，不再二次下载。
+  if (songId && !songId.startsWith("remote:")) {
+    try {
+      await pc.registerVerifiedMemBuffer(r.buf, r.bytes, { songId });
+    } catch { /* 登记失败不影响已验证结论(出流侧会回退常规整曲缓冲) */ }
+  }
+  return { outcome: "verified" };
+}
+
+/** 统一组装判官期望身份(候选换源共用)。 */
+function gateWant(song: { title?: string | null; artist?: string | null; album?: string | null; duration?: number | null }) {
+  return {
+    title: song.title || "",
+    artist: song.artist || "",
+    album: song.album || "",
+    durationSec: Number(song.duration || 0) > 0 ? Number(song.duration) : 0,
+  };
 }
 
 // Bounded in-memory caches. Both grow with every web song played, so enforce a
@@ -181,17 +254,19 @@ function defaultStreamProviderId(songPluginEntry?: string | null): string {
 }
 
 // songId -> 换源结果。url=命中 URL / null=无替代源；at=写入时间；ttlMs=有效期
-// (负结果与网络异常两种)；transient=true 表示"这是网络异常，不是判定不可播"。
-type FallbackEntry = { url: string | null; at: number; ttlMs: number; transient: boolean };
+// (负结果与网络异常两种)；transient=true 表示"这是网络异常，不是判定不可播"；
+// provisional=true 表示「本次放行不落库」的短时临时记录(闸门未验成,默认 60s)。
+type FallbackEntry = { url: string | null; at: number; ttlMs: number; transient: boolean; provisional?: boolean };
 const fallbackCache = new Map<string, FallbackEntry>();
 
-function setFallback(key: string, url: string | null, opts?: { transient?: boolean; ttlMs?: number }) {
+function setFallback(key: string, url: string | null, opts?: { transient?: boolean; ttlMs?: number; provisional?: boolean }) {
   const transient = opts?.transient === true;
   fallbackCache.set(key, {
     url,
     at: Date.now(),
     ttlMs: opts?.ttlMs ?? (transient ? transientBackoffMs : negativeTtlMs),
     transient,
+    provisional: opts?.provisional === true,
   });
   // 取证日志(2026-10-30,纯增量):只记**负结果**写入 —— 正结果每次切歌都有,记了是噪音。
   // ttl 从缓存读回,不重算 TTL 表达式,确保与真实生效值一致。
@@ -218,6 +293,12 @@ function getFallback(key: string): FallbackEntry | undefined {
     return undefined;
   }
   return e;
+}
+
+/** 该曲当前的换源结果是否只是「未验证临时放行」(只放行不落库,60s 后重验)。 */
+export function isFallbackProvisional(songId: string): boolean {
+  const e = getFallback(songId);
+  return !!e && e.provisional === true && !!e.url;
 }
 
 /**
@@ -262,6 +343,40 @@ function resolveStreamProvider(providerId: string): { provider: any; config: Rec
 // 任一项拿到 probe 通过的 URL 即返回;全部失败 → 用与默认路径同一把尺子写负缓存/退避。
 // 列表为空 → 原有路径(本尊优先 → 启用顺序,含纯 stream 轮询)完全不变。
 
+/** B(2026-12-21):固定顺序下的分项预算 —— 每项 prep 保底 5s,探针/内容闸门硬预留 2s。 */
+export const PRIORITY_MIN_PLUGIN_MS = 5 * 1000;
+export const PRIORITY_PROBE_RESERVE_MS = 2 * 1000;
+
+/**
+ * 按剩余预算与后续插件个数计算「当前插件可用窗口」。规则(用户拍板):
+ *   - 每项至少保底 5s;当前项最多用到「剩余 − 后续项保底(5s×backlog) − 2s 探针预留」;
+ *   - 最后一项把结尾 2s 预留也划给自己做 probe+内容闸门;
+ *   - 剩余不足 2s(或算出的窗口 <=0)⇒ 不再启动新插件(返回 null)。
+ * 某项提前结束时,剩余时间自然顺延给下一项(每次按当时剩余重算)。
+ */
+export function priorityPluginWindow(
+  remainingMs: number,
+  backlog: number,
+): { pluginMs: number; prepMs: number } | null {
+  // 剩余不足 2s(probe+内容闸门硬预留)⇒ 不再启动新插件。
+  if (remainingMs <= PRIORITY_PROBE_RESERVE_MS) return null;
+  // 最后一项把 2s 预留也划给自己。
+  if (backlog <= 0) {
+    return { pluginMs: remainingMs, prepMs: Math.max(0, remainingMs - PRIORITY_PROBE_RESERVE_MS) };
+  }
+  const allocatable = remainingMs - PRIORITY_PROBE_RESERVE_MS;
+  // 每项保底「5s prep + 2s probe/内容闸门」;若预算不足以给所有后续都留 5s 保底,
+  // 当前项仍至少拿到保底窗口(若可分配时间本身不足则给满可分配时间),避免列表前面
+  // 有无效/空结果条目时把后面的真候选直接饿死。
+  const minWindow = PRIORITY_MIN_PLUGIN_MS + PRIORITY_PROBE_RESERVE_MS;
+  const pluginMs = Math.min(allocatable, Math.max(minWindow, allocatable - backlog * PRIORITY_MIN_PLUGIN_MS));
+  if (pluginMs <= 0) return null;
+  return { pluginMs, prepMs: Math.max(0, pluginMs - PRIORITY_PROBE_RESERVE_MS) };
+}
+
+/** 内部命中结果:verified=false 表示本次放行但不落库(见 gateCandidateContent)。 */
+type PriorityHit = { url: string; source: string; verified: boolean };
+
 /** 优先级取源上下文(把 findFallbackStream 的入参与预计算项打包,供各 helper 共用)。 */
 interface PriorityContext {
   songId: string;
@@ -272,7 +387,9 @@ interface PriorityContext {
   providerId: string;
   failingSource: string;
   timeoutMs: number;
-  /** 本次换源链路的总预算截止时刻(ms epoch)；预算耗尽按 transient 处理，不判死。 */
+  /** 当前插件 prep(search / resolveStream)的截止时刻(ms epoch)。 */
+  prepDeadline: number;
+  /** 当前插件整体(含 probe + 内容闸门)的截止时刻(ms epoch)。 */
   deadline: number;
   query: string;
   gateCfg: ImportGateConfig | undefined;
@@ -311,13 +428,13 @@ async function tryPrioritySearchProvider(
   configured: { provider: any; config: Record<string, any> },
   ctx: PriorityContext,
   flags: PriorityFlags,
-): Promise<{ url: string; source: string } | null> {
+): Promise<PriorityHit | null> {
   const { provider, config } = configured;
   if (typeof provider?.search !== "function" || typeof provider?.streamUrl !== "function") return null;
 
   const params = { query: ctx.query };
   let results: OnlineSongResult[];
-  const searchLeft = leftMs(ctx.deadline, ctx.timeoutMs);
+  const searchLeft = leftMs(ctx.prepDeadline, ctx.timeoutMs);
   if (searchLeft <= 0) {
     flags.searchFailed = true;
     return null;
@@ -356,9 +473,14 @@ async function tryPrioritySearchProvider(
       return (ar === -1 ? 99 : ar) - (br === -1 ? 99 : br);
     });
 
+  const want = gateWant({ title: ctx.title, artist: ctx.artist, album: ctx.album, duration: ctx.duration });
   for (const cand of ranked) {
     const url = provider.streamUrl(config, cand);
     if (!url) continue;
+    if (isUrlInCooldown(url)) {
+      log.info(`换源候选处于判死冷却期 ⇒ 跳过 url=${url.slice(0, 96)}`);
+      continue;
+    }
     const left = leftMs(ctx.deadline, ctx.timeoutMs);
     if (left <= 0) {
       flags.sawTransient = true;
@@ -366,15 +488,9 @@ async function tryPrioritySearchProvider(
     }
     const outcome = await probe(url, left);
     if (outcome === "ok") {
-      const gateLeft = leftMs(ctx.deadline, ctx.timeoutMs);
-      const okContent = await candidatePassesContentIdentity(
-        url,
-        { title: ctx.title, artist: ctx.artist, album: ctx.album, durationSec: ctx.duration > 0 ? ctx.duration : 0 },
-        getFallbackConfig().contentDurationTolerance,
-        gateLeft,
-      );
-      if (okContent) return { url, source: cand.source };
-      continue;
+      const g = await gateCandidateContent(url, want, leftMs(ctx.deadline, ctx.timeoutMs), ctx.songId);
+      if (g.outcome === "rejected") continue;
+      return { url, source: cand.source, verified: g.outcome === "verified" };
     }
     if (outcome === "transient") flags.sawTransient = true;
   }
@@ -387,10 +503,10 @@ async function tryPriorityResolveStream(
   configured: { provider: any; config: Record<string, any> },
   ctx: PriorityContext,
   flags: PriorityFlags,
-): Promise<{ url: string; source: string } | null> {
+): Promise<PriorityHit | null> {
   const { provider, config } = configured;
   if (typeof provider?.resolveStream !== "function") return null;
-  const rsLeft = leftMs(ctx.deadline, ctx.timeoutMs);
+  const rsLeft = leftMs(ctx.prepDeadline, ctx.timeoutMs);
   if (rsLeft <= 0) {
     flags.sawTransient = true;
     return null;
@@ -407,6 +523,10 @@ async function tryPriorityResolveStream(
     url = ""; // 插件内部错误 = 该跳失败,与返回 "" 同语义,不阻塞后续候选
   }
   if (!url) return null;
+  if (isUrlInCooldown(url)) {
+    log.info(`换源候选处于判死冷却期 ⇒ 跳过 url=${url.slice(0, 96)}`);
+    return null;
+  }
   const left = leftMs(ctx.deadline, ctx.timeoutMs);
   if (left <= 0) {
     flags.sawTransient = true;
@@ -414,45 +534,52 @@ async function tryPriorityResolveStream(
   }
   const outcome = await probe(url, left);
   if (outcome === "ok") {
-    const gateLeft = leftMs(ctx.deadline, ctx.timeoutMs);
-    const okContent = await candidatePassesContentIdentity(
-      url,
-      { title: ctx.title, artist: ctx.artist, album: ctx.album, durationSec: ctx.duration > 0 ? ctx.duration : 0 },
-      getFallbackConfig().contentDurationTolerance,
-      gateLeft,
-    );
-    if (okContent) return { url, source: manifest.id };
-    return null;
+    const want = gateWant({ title: ctx.title, artist: ctx.artist, album: ctx.album, duration: ctx.duration });
+    const g = await gateCandidateContent(url, want, leftMs(ctx.deadline, ctx.timeoutMs), ctx.songId);
+    if (g.outcome === "rejected") return null;
+    return { url, source: manifest.id, verified: g.outcome === "verified" };
   }
   if (outcome === "transient") flags.sawTransient = true;
   return null;
 }
 
 /**
- * 严格按用户优先级列表逐项尝试取源。命中 → {url, source};全部失败 → null。
+ * 严格按用户优先级列表逐项尝试取源。命中 → {url, source, verified};全部失败 → null。
  * 列表条目即规范化的 plugin id:有 search 能力走 search 路径,否则纯 stream
  * 插件走 resolveStream。未启用/未配置的插件条目直接跳过(可用性由 UI 保障)。
+ * B(2026-12-21):每插件独立预算窗口(见 priorityPluginWindow) —— 前一项最多用到
+ * 「剩余 − 后续保底 5s×N − 2s 探针预留」,提前结束则剩余顺延;避免第一项吃光 15s。
  */
 async function tryPrioritySources(
   priority: string[],
   ctx: PriorityContext,
   flags: PriorityFlags,
-): Promise<{ url: string; source: string } | null> {
-  for (const pluginId of priority) {
-    if (ctx.deadline - Date.now() <= 0) {
+): Promise<PriorityHit | null> {
+  const total = priority.length;
+  for (let i = 0; i < total; i++) {
+    const pluginId = priority[i];
+    const backlog = total - 1 - i;
+    const win = priorityPluginWindow(ctx.deadline - Date.now(), backlog);
+    if (!win) {
       flags.sawTransient = true;
       break;
     }
+    const now = Date.now();
+    const subCtx: PriorityContext = {
+      ...ctx,
+      prepDeadline: now + win.prepMs,
+      deadline: now + win.pluginMs,
+    };
     const configured = getConfiguredProvider(pluginId);
     if (!configured?.provider) continue;
     if (typeof configured.provider.search === "function") {
-      const hit = await tryPrioritySearchProvider(pluginId, configured, ctx, flags);
+      const hit = await tryPrioritySearchProvider(pluginId, configured, subCtx, flags);
       if (hit) return hit;
       continue;
     }
     const manifest = getPluginManifest(pluginId);
     if (manifest && typeof configured.provider.resolveStream === "function") {
-      const hit = await tryPriorityResolveStream(manifest, configured, ctx, flags);
+      const hit = await tryPriorityResolveStream(manifest, configured, subCtx, flags);
       if (hit) return hit;
     }
   }
@@ -499,11 +626,15 @@ export async function findFallbackStream(
   const priority = getStreamSourcePriority();
   if (priority.length > 0) {
     const flags: PriorityFlags = { sawTransient: false, searchFailed: false };
-    const ctx: PriorityContext = { songId, title, artist, album, duration, providerId, failingSource, timeoutMs, deadline, query, gateCfg };
+    const ctx: PriorityContext = {
+      songId, title, artist, album, duration, providerId, failingSource, timeoutMs,
+      prepDeadline: deadline, deadline, query, gateCfg,
+    };
     const hit = await tryPrioritySources(priority, ctx, flags);
     if (hit) {
-      setFallback(songId, hit.url);
-      return hit;
+      if (hit.verified) setFallback(songId, hit.url);
+      else setFallback(songId, hit.url, { ttlMs: CANDIDATE_PROVISIONAL_TTL_MS, provisional: true });
+      return { url: hit.url, source: hit.source };
     }
     // 列表内全部候选都不可播:与默认路径同一把尺子 —— 只要出现过网络异常/search 抛错
     // 就只短期退避(网络抖动 ≠ 没有源),否则写负结果(45s 后重探,源恢复即复活)。
@@ -567,6 +698,7 @@ export async function findFallbackStream(
     });
 
   let sawTransient = false;
+  const gateExpect = gateWant({ title, artist, album, duration });
   for (const cand of ranked) {
     const left = leftMs(deadline, timeoutMs);
     if (left <= 0) {
@@ -575,19 +707,18 @@ export async function findFallbackStream(
       break;
     }
     const url = configured.provider.streamUrl(configured.config, cand);
+    if (!url) continue;
+    if (isUrlInCooldown(url)) {
+      log.info(`换源候选处于判死冷却期 ⇒ 跳过 url=${url.slice(0, 96)}`);
+      continue;
+    }
     const outcome = await probe(url, left);
     if (outcome === "ok") {
-      const okContent = await candidatePassesContentIdentity(
-        url,
-        { title, artist, album, durationSec: duration > 0 ? duration : 0 },
-        fbCfg.contentDurationTolerance,
-        leftMs(deadline, timeoutMs),
-      );
-      if (okContent) {
-        setFallback(songId, url);
-        return { url, source: cand.source };
-      }
-      continue;
+      const g = await gateCandidateContent(url, gateExpect, leftMs(deadline, timeoutMs), songId);
+      if (g.outcome === "rejected") continue;
+      if (g.outcome === "verified") setFallback(songId, url);
+      else setFallback(songId, url, { ttlMs: CANDIDATE_PROVISIONAL_TTL_MS, provisional: true });
+      return { url, source: cand.source };
     }
     if (outcome === "transient") sawTransient = true;
   }
@@ -628,6 +759,10 @@ export async function findFallbackStream(
       url = ""; // 插件内部错误=该跳失败,与返回 "" 同语义,不阻塞后续候选
     }
     if (!url) continue;
+    if (isUrlInCooldown(url)) {
+      log.info(`换源候选处于判死冷却期 ⇒ 跳过 url=${url.slice(0, 96)}`);
+      continue;
+    }
     const pLeft = leftMs(deadline, timeoutMs);
     if (pLeft <= 0) {
       budgetHit = true;
@@ -636,17 +771,11 @@ export async function findFallbackStream(
     }
     const outcome = await probe(url, pLeft);
     if (outcome === "ok") {
-      const okContent = await candidatePassesContentIdentity(
-        url,
-        { title, artist, album, durationSec: duration > 0 ? duration : 0 },
-        fbCfg.contentDurationTolerance,
-        leftMs(deadline, timeoutMs),
-      );
-      if (okContent) {
-        setFallback(songId, url);
-        return { url, source: manifest.id };
-      }
-      continue;
+      const g = await gateCandidateContent(url, gateExpect, leftMs(deadline, timeoutMs), songId);
+      if (g.outcome === "rejected") continue;
+      if (g.outcome === "verified") setFallback(songId, url);
+      else setFallback(songId, url, { ttlMs: CANDIDATE_PROVISIONAL_TTL_MS, provisional: true });
+      return { url, source: manifest.id };
     }
     if (outcome === "transient") sawTransient = true;
   }
@@ -802,10 +931,11 @@ export function evictStreamFallbackCache(songId: string): void {
   playableCache.delete(songId);
 }
 
-/** 清空全部回退缓存(含可播记忆,供空闲内存回收;下次使用会重新探测)。 */
+/** 清空全部回退缓存(含可播记忆/URL 判死冷却;下次使用会重新探测)。 */
 export function clearStreamFallbackCache(): void {
   fallbackCache.clear();
   playableCache.clear();
+  urlDeadCooldown.clear();
 }
 
 // songId -> 确认可播的时间戳（带 TTL,见文件头说明）。
@@ -932,7 +1062,12 @@ export async function resolveEmptyUrlStream(
     opts?.budgetMs ? { budgetMs: opts.budgetMs } : undefined,
   );
   if (!fb) return null;
-  updateSongUrl(song.id, fb.url, fb.source || undefined);
+  if (isFallbackProvisional(song.id)) {
+    // A:未验证候选只放行本次出流,不落库(60s 后重验;判死另有冷却)。
+    log.info(`空直链换源结果未验证 ⇒ 本次放行不落库 song=${song.id} url=${fb.url.slice(0, 96)}`);
+  } else {
+    updateSongUrl(song.id, fb.url, fb.source || undefined);
+  }
   return fb.url;
 }
 
@@ -959,10 +1094,13 @@ export async function ensurePlayableStream(
   if (cachedEntry) {
     const cached = cachedEntry.url;
     if (cached) {
-      addPlayable(song.id);
-      // Persist the previously-discovered replacement URL if the song still
-      // carries the failing original (keeps /rest/stream fast on later plays).
-      if (song.url && cached !== song.url) updateSongUrl(song.id, cached);
+      // A:未验证临时记录(60s)只放行,不写 1h 正缓存、不落库。
+      if (!cachedEntry.provisional) {
+        addPlayable(song.id);
+        // Persist the previously-discovered replacement URL if the song still
+        // carries the failing original (keeps /rest/stream fast on later plays).
+        if (song.url && cached !== song.url) updateSongUrl(song.id, cached);
+      }
     }
     return cached;
   }
@@ -987,8 +1125,13 @@ export async function ensurePlayableStream(
     { originalTransient: origOutcome === "transient", ...(opts?.budgetMs ? { budgetMs: opts.budgetMs } : {}) },
   );
   if (fb) {
-    addPlayable(song.id);
-    updateSongUrl(song.id, fb.url, fb.source || undefined);
+    if (isFallbackProvisional(song.id)) {
+      // A:未验证候选只放行本次出流,不写 1h 正缓存、不落库。
+      log.info(`换源结果未验证 ⇒ 本次放行不落库 song=${song.id} url=${fb.url.slice(0, 96)}`);
+    } else {
+      addPlayable(song.id);
+      updateSongUrl(song.id, fb.url, fb.source || undefined);
+    }
     return fb.url;
   }
 
@@ -1019,7 +1162,13 @@ async function resolvePreferredStreamUrl(songId: string): Promise<string | null>
   }
 }
 
-function updateSongUrl(songId: string, url: string, streamSource?: string): void {
+/** 写回换源命中 URL(可带显示用 streamSource)。E:判死冷却期内的 URL 一律拒绝写回。 */
+export function updateSongUrl(songId: string, url: string, streamSource?: string): boolean {
+  if (!songId || !url) return false;
+  if (isUrlInCooldown(url)) {
+    log.info(`判死冷却期内的 URL 拒绝写回 song=${songId} url=${url.slice(0, 96)}`);
+    return false;
+  }
   try {
     const patch: { url: string; sourceData?: string } = { url };
     if (streamSource) {
@@ -1033,5 +1182,8 @@ function updateSongUrl(songId: string, url: string, streamSource?: string): void
       patch.sourceData = JSON.stringify(sd);
     }
     db.update(songs).set(patch).where(eq(songs.id, songId)).run();
-  } catch {}
+    return true;
+  } catch {
+    return false;
+  }
 }

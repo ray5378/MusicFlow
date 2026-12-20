@@ -40,12 +40,15 @@ const streamUrl = (_config: any, song: any) =>
   `http://gm:18080/music/download?id=${song.id}&source=${song.source}&name=${encodeURIComponent(song.name)}`;
 
 // 探测 stub:orig 原 URL 一律 404(触发换源),其余候选 URL 一律 206(可播)。
+// 换源内容闸门会整曲下载校验：206 返回 70KB + fLaC magic 假音频(metadata 解析失败保守放过 ⇒ verified)。
 vi.stubGlobal(
   "fetch",
-  async (url: string) =>
-    String(url).includes("orig")
-      ? new Response("not found", { status: 404 })
-      : new Response("stream-bytes", { status: 206, headers: { "content-type": "audio/mpeg" } }),
+  async (url: string) => {
+    if (String(url).includes("orig")) return new Response("not found", { status: 404 });
+    const buf = new Uint8Array(70 * 1024);
+    buf.set([0x66, 0x4c, 0x61, 0x43], 0);
+    return new Response(buf, { status: 206, headers: { "content-type": "audio/mpeg", "content-length": String(buf.length) } });
+  },
 );
 
 function enableProvider(cands: any[]) {

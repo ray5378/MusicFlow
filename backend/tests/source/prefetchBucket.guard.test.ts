@@ -42,7 +42,14 @@ describe("分桶预取链路源码守卫", () => {
     const reg = s.indexOf("registerMemStream(");
     expect(judge).toBeGreaterThan(0);
     expect(reg).toBeGreaterThan(judge);
-    expect((s.match(/registerMemStream\(/g) || []).length).toBe(1);
+    // 两处登记：预取主路径 + 换源闸门 verified 字节复用（registerVerifiedMemBuffer）；
+    // 后者必须由闸门在 judgePrefetchedBuffer 判过之后调用（见下条断言）。
+    expect((s.match(/registerMemStream\(/g) || []).length).toBe(2);
+    const sf = SRC("services/source/online/streamFallback.ts");
+    const sfJudge = sf.indexOf("judgePrefetchedBuffer(");
+    const sfReg = sf.indexOf("registerVerifiedMemBuffer(");
+    expect(sfJudge).toBeGreaterThan(0);
+    expect(sfReg).toBeGreaterThan(sfJudge);
   });
 
   it("预取日志必须带 bucket=<id>（取证判据不能丢）", () => {

@@ -7,12 +7,27 @@ import "../../plugins/_env.js";
 import { describe, it, expect, beforeAll, afterEach, vi } from "vitest";
 import { initDatabase, db, sqlite } from "../../../src/db/index.js";
 import { songs } from "../../../src/db/schema.js";
+import { eq } from "drizzle-orm";
 import { registerPlugin, unregisterPlugin } from "../../../src/plugins/registry.js";
 import {
   findFallbackStream,
   getCachedPlayability,
   clearStreamFallbackCache,
+  clearFallbackCache,
+  isFallbackProvisional,
+  isUrlInCooldown,
+  markUrlDead,
+  updateSongUrl,
+  ensurePlayableStream,
+  resolveEmptyUrlStream,
+  priorityPluginWindow,
+  URL_DEAD_COOLDOWN_MS,
+  CANDIDATE_PROVISIONAL_TTL_MS,
+  PRIORITY_MIN_PLUGIN_MS,
+  PRIORITY_PROBE_RESERVE_MS,
 } from "../../../src/services/source/online/streamFallback.js";
+import { prefetchHit, resetPrefetchForTest } from "../../../src/services/source/prefetchCache.js";
+import { resetMemStreamsForTest } from "../../../src/services/source/bufferedFetch.js";
 
 const PROVIDER = "cg-test-provider";
 
@@ -50,7 +65,7 @@ const audioBuf = (marker: string) =>
 let candidates: any[] = [];
 const fetchCalls: string[] = [];
 
-function seedSong(id: string): void {
+function seedSong(id: string, over: { url?: string } = {}): void {
   db.insert(songs).values({
     id,
     title: "恋人",
@@ -61,6 +76,7 @@ function seedSong(id: string): void {
     suffix: "mp3",
     type: "web",
     path: `web:${PROVIDER}:qq`,
+    url: over.url ?? "",
     pluginEntry: PROVIDER,
     sourceData: JSON.stringify({ source: "qq" }),
     createdAt: new Date().toISOString(),
@@ -91,6 +107,8 @@ beforeAll(() => {
 
 afterEach(() => {
   clearStreamFallbackCache();
+  resetPrefetchForTest();
+  resetMemStreamsForTest();
   fetchCalls.length = 0;
   sqlite.exec("DELETE FROM songs;");
 });
@@ -164,5 +182,128 @@ describe("换源内容身份闸门", () => {
     });
     const hit = await findFallbackStream("cg-4", "恋人", "李荣浩", "黑马", 275, PROVIDER, "qq");
     expect(hit).toEqual({ url: "http://gm/UNKNOWN?id=c-unknown", source: "netease" });
+  });
+});
+
+/** 候选 probe 成功（首次 fetch），但整曲下载阶段失败（第二次 fetch 抛错）⇒ unverified。 */
+function stubProbeOkFullFail(marker: string): void {
+  const seen = new Map<string, number>();
+  vi.stubGlobal("fetch", async (input: any) => {
+    const url = String(typeof input === "string" ? input : input?.url);
+    fetchCalls.push(url);
+    if (!url.includes(marker)) return new Response(new ArrayBuffer(4), { status: 404 });
+    const n = (seen.get(url) || 0) + 1;
+    seen.set(url, n);
+    if (n === 1) {
+      const buf = audioBuf(marker);
+      return new Response(new Uint8Array(buf), {
+        status: 206,
+        headers: { "content-type": "audio/mpeg", "content-length": String(buf.length) },
+      });
+    }
+    throw new TypeError("full fetch boom");
+  });
+}
+
+describe("A 只放行不落库 / D 一次下载字节复用 / E URL 冷却 / B 分项预算", () => {
+  it("D verified：整曲字节直接登记 membuf，prefetchHit 命中内存回环(出流不二次下载)", async () => {
+    seedSong("cg-d1");
+    candidates = [CAND_GOOD];
+    stubFetchByMarker();
+    const hit = await findFallbackStream("cg-d1", "恋人", "李荣浩", "黑马", 275, PROVIDER, "qq");
+    expect(hit).toEqual({ url: "http://gm/GOODAUDIO?id=c-good", source: "netease" });
+    expect(isFallbackProvisional("cg-d1")).toBe(false);
+    const loopUrl = prefetchHit("cg-d1");
+    expect(loopUrl).toBeTruthy();
+    expect(loopUrl).toContain("/rest/membuf/");
+  });
+
+  it("A unverified：整曲校验取流失败 ⇒ 本次放行出流，但不落库、不写正缓存，仅 60s 临时记录", async () => {
+    seedSong("cg-a1", { url: "http://orig/broken.mp3" });
+    candidates = [CAND_GOOD];
+    stubProbeOkFullFail("GOODAUDIO");
+    const row = db.select().from(songs).where(eq(songs.id, "cg-a1")).get() as any;
+    const out = await ensurePlayableStream(row);
+    expect(out).toBe("http://gm/GOODAUDIO?id=c-good");
+    expect(isFallbackProvisional("cg-a1")).toBe(true);
+    expect(CANDIDATE_PROVISIONAL_TTL_MS).toBe(60 * 1000);
+    // 不写回 songs.url
+    const after = db.select().from(songs).where(eq(songs.id, "cg-a1")).get() as any;
+    expect(after.url).toBe("http://orig/broken.mp3");
+    // 60s 后临时记录过期 ⇒ 下次请求重新验证
+    const realNow = Date.now;
+    const spy = vi.spyOn(Date, "now").mockImplementation(() => realNow() + CANDIDATE_PROVISIONAL_TTL_MS + 1);
+    try {
+      expect(isFallbackProvisional("cg-a1")).toBe(false);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it("A unverified 空直链兜底：返回可播 URL 但本次不写回 songs.url", async () => {
+    seedSong("cg-a2", { url: "" });
+    candidates = [CAND_GOOD];
+    stubProbeOkFullFail("GOODAUDIO");
+    const row = db.select().from(songs).where(eq(songs.id, "cg-a2")).get() as any;
+    const url = await resolveEmptyUrlStream(row);
+    expect(url).toBe("http://gm/GOODAUDIO?id=c-good");
+    expect(isFallbackProvisional("cg-a2")).toBe(true);
+    const after = db.select().from(songs).where(eq(songs.id, "cg-a2")).get() as any;
+    expect(after.url).toBe("");
+  });
+
+  it("E rejected 统一登记 URL 冷却(10min)：冷却期内候选跳过、updateSongUrl 拒绝写回、清缓存同步清冷却", async () => {
+    seedSong("cg-e1", { url: "" });
+    candidates = [CAND_WRONG];
+    stubFetchByMarker();
+    const wrongUrl = "http://gm/WRONGAUDIO?id=c-wrong";
+
+    expect(await findFallbackStream("cg-e1", "恋人", "李荣浩", "黑马", 275, PROVIDER, "qq")).toBeNull();
+    expect(isUrlInCooldown(wrongUrl)).toBe(true);
+    expect(getCachedPlayability("cg-e1")).toBe("unplayable");
+
+    // 清掉内存负缓存后重试：冷却期内候选直接跳过（不 probe、不整曲下载）
+    clearFallbackCache("cg-e1");
+    fetchCalls.length = 0;
+    expect(await findFallbackStream("cg-e1", "恋人", "李荣浩", "黑马", 275, PROVIDER, "qq")).toBeNull();
+    expect(fetchCalls.some((u) => u.includes("WRONGAUDIO"))).toBe(false);
+
+    // updateSongUrl 拒绝写回冷却期内 URL；非冷却 URL 正常写回
+    expect(updateSongUrl("cg-e1", wrongUrl)).toBe(false);
+    expect((db.select().from(songs).where(eq(songs.id, "cg-e1")).get() as any).url).toBe("");
+    expect(updateSongUrl("cg-e1", "http://gm/GOODAUDIO?id=c-good")).toBe(true);
+    expect((db.select().from(songs).where(eq(songs.id, "cg-e1")).get() as any).url).toBe("http://gm/GOODAUDIO?id=c-good");
+
+    // clearStreamFallbackCache 一并清空冷却
+    clearStreamFallbackCache();
+    expect(isUrlInCooldown(wrongUrl)).toBe(false);
+  });
+
+  it("E URL 冷却 TTL：默认 10 分钟，到期自动过期", () => {
+    const url = "http://gm/cooldown-ttl.mp3";
+    markUrlDead(url);
+    expect(URL_DEAD_COOLDOWN_MS).toBe(10 * 60 * 1000);
+    expect(isUrlInCooldown(url)).toBe(true);
+    const realNow = Date.now;
+    const spy = vi.spyOn(Date, "now").mockImplementation(() => realNow() + URL_DEAD_COOLDOWN_MS + 1);
+    try {
+      expect(isUrlInCooldown(url)).toBe(false);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it("B priorityPluginWindow：每项保底 5s prep + 2s probe/闸门预留，最后一项拿走 2s 预留，剩余≤2s 不启动", () => {
+    expect(PRIORITY_MIN_PLUGIN_MS).toBe(5000);
+    expect(PRIORITY_PROBE_RESERVE_MS).toBe(2000);
+    // 两项:第一项最多 15 - 5(后续保底) - 2(预留) = 8s(prep 6s)，剩余 7s 给最后一项
+    expect(priorityPluginWindow(15000, 1)).toEqual({ pluginMs: 8000, prepMs: 6000 });
+    // 最后一项把 2s 预留也划给自己
+    expect(priorityPluginWindow(7000, 0)).toEqual({ pluginMs: 7000, prepMs: 5000 });
+    // 剩余不足 2s(含等于)不再启动新插件
+    expect(priorityPluginWindow(2000, 0)).toBeNull();
+    expect(priorityPluginWindow(2001, 0)).toEqual({ pluginMs: 2001, prepMs: 1 });
+    // 预算不足以让所有后续都保底 5s 时，当前项仍至少拿到保底窗口，避免被无效条目饿死
+    expect(priorityPluginWindow(15000, 2)).toEqual({ pluginMs: 7000, prepMs: 5000 });
   });
 });

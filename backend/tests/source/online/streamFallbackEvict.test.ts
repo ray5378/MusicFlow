@@ -43,7 +43,13 @@ vi.stubGlobal(
   "fetch",
   async (_url: string) => {
     probeCount++;
-    return new Response("stream-bytes", { status: 206, headers: { "content-type": "audio/mpeg" } });
+    // 换源闸门会整曲下载校验内容：70KB + fLaC magic 假音频。
+    const buf = new Uint8Array(70 * 1024);
+    buf.set([0x66, 0x4c, 0x61, 0x43], 0);
+    return new Response(buf, {
+      status: 206,
+      headers: { "content-type": "audio/mpeg", "content-length": String(buf.length) },
+    });
   },
 );
 

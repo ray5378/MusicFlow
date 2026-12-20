@@ -499,6 +499,38 @@ function dropAliasesFor(resolvedId: string): void {
   }
 }
 
+/**
+ * D(2026-12-21) 一次下载字节复用：换源内容闸门 verified 后，把这次抓到的整曲字节
+ * 直接登记进 membuf + prefetch 索引 —— 出流侧 `prefetchHit(songId)` 立即命中内存回环，
+ * 不再二次下载。`aliasFrom` 可把队列行 id 指向同一份字节（同区内解析后 id 语义）。
+ */
+export async function registerVerifiedMemBuffer(
+  buf: Buffer,
+  bytes: number,
+  opts: { songId: string; resolvedId?: string; aliasFrom?: string[] },
+): Promise<boolean> {
+  const primary = opts.resolvedId || opts.songId;
+  if (!primary || !buf || buf.length === 0) return false;
+  await ensureLoopbackBase();
+  if (!loopbackBaseRef) return false;
+  const token = registerMemStream(buf, undefined, { songId: primary, prefetched: true });
+  if (!token) return false;
+  const entry: PrefetchEntry = {
+    token,
+    url: `${loopbackBaseRef()}/rest/membuf/${token}`,
+    bytes: bytes > 0 ? bytes : buf.length,
+    at: Date.now(),
+  };
+  const keys = new Set<string>([primary, opts.songId]);
+  for (const k of opts.aliasFrom || []) if (k) keys.add(k);
+  for (const k of keys) if (k) bySong.set(k, entry);
+  if (opts.songId && opts.songId !== primary) alias.set(opts.songId, primary);
+  for (const from of opts.aliasFrom || []) {
+    if (from && from !== primary) alias.set(from, primary);
+  }
+  return true;
+}
+
 /** 预取请求的落地形态（只用于排程计数与可观测日志，调用方多数忽略）。
  *  - started  : 当场启动（占用并发槽）
  *  - queued   : 并发已满，进 FIFO 等待
@@ -873,6 +905,32 @@ async function doPrefetch(songId: string, bucketId: string = DEFAULT_PREFETCH_BU
     // 与出流**共用同一份** URL 推导（见 networkInput.ts）—— 喂候选行。
     const net = await resolveNetworkInput(cand);
     if (!net) return "skip";
+    // D(2026-12-21)：空直链候选在 resolveNetworkInput → 换源闸门里已经「整曲下载 + 判官 +
+    // 登记 membuf」⇒ 这里直接复用那次下载的字节，绝不再下第二遍。
+    const reused = liveEntryFor(cand.id) ?? (cand.id !== resolvedId ? liveEntryFor(resolvedId) : null);
+    if (reused) {
+      bySong.set(cand.id, reused);
+      bySong.set(resolvedId, reused);
+      alias.set(songId, resolvedId);
+      if (pendingRelease.has(songId) || pendingRelease.has(resolvedId)) {
+        pendingRelease.delete(songId);
+        pendingRelease.delete(resolvedId);
+        if (!ownedByOtherBucket(songId) && !ownedByOtherBucket(resolvedId)) {
+          dropPrefetchedSong(songId);
+          log.info(`[prefetch] bucket=${bucketId} ${songId} 下载途中桶已释放 ⇒ 落地即回收`);
+          return "ok";
+        }
+      }
+      log.info(`[prefetch] bucket=${bucketId} ${songId} cand=${cand.id} 换源闸门已验证并登记字节 ⇒ 复用(不再二次下载)`);
+      const { evictStreamFallbackCache } = await import("./online/streamFallback.js");
+      evictStreamFallbackCache(cand.id);
+      if (songId !== cand.id) evictStreamFallbackCache(songId);
+      return "ok";
+    }
+    if (sf0.isUrlInCooldown(net.url)) {
+      log.info(`[prefetch] ${songId} cand=${cand.id} URL 处于判死冷却期 ⇒ 跳过`);
+      return "skip";
+    }
     const r = await fetchWholeSongBuffered(net.url, net.headers, {
       signal: ctrl.signal,
       retries: 0,
@@ -908,6 +966,9 @@ async function doPrefetch(songId: string, bucketId: string = DEFAULT_PREFETCH_BU
         }
         deadIds.add(cand.id);
         sf?.markUnplayable(cand.id); // 逐个记：出流侧换源/探测/判跳都读这份负缓存
+        // E(2026-12-21): 所有判死原因统一登记 URL 冷却(10min) —— 冷却期内换源候选跳过、
+        // updateSongUrl 拒绝写回，防止「判死→又换回同一条→再判死」抖动。
+        try { sf?.markUrlDead?.(net.url); } catch { /* 冷却登记失败不影响判死结论 */ }
         // 2026-12-20：判死即清坏链 —— 仅当命中的候选 URL 就是库内持久化的 songs.url
         // （避免把组内其他行的正常 url 清掉）；下次播放重新走换源/解析取链。
         try {

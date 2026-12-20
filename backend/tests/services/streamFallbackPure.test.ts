@@ -65,7 +65,13 @@ function insertSong(id: string, sourceData: string) {
   cleanups.push(() => { try { sqlite.prepare("DELETE FROM songs WHERE id = ?").run(id); } catch { /* noop */ } });
 }
 
-const RESP_OK = () => new Response(new ArrayBuffer(16), { status: 206, headers: { "content-type": "audio/mpeg" } });
+// 换源内容闸门会整曲下载并用判官校验：70KB + fLaC magic 的假音频可过 magic/体积判据，
+// metadata 解析失败按保守放过 ⇒ verified。
+const RESP_OK = () => {
+  const buf = new Uint8Array(70 * 1024);
+  buf.set([0x66, 0x4c, 0x61, 0x43], 0);
+  return new Response(buf, { status: 206, headers: { "content-type": "audio/mpeg", "content-length": String(buf.length) } });
+};
 const RESP_GONE = () => new Response(new ArrayBuffer(4), { status: 404, headers: { "content-type": "text/html" } });
 
 beforeEach(() => {

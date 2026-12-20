@@ -103,7 +103,17 @@ function cand(source: string, url?: string) {
   return { id: source, source, name: "碎碎念", artist: "队长", album: "", duration: 240, cover: "", url: url || `http://x/${source}.mp3` };
 }
 
-const RESP_OK = () => new Response(new ArrayBuffer(16), { status: 206, headers: { "content-type": "audio/mpeg" } });
+// 换源内容闸门会整曲下载并用预取判官校验(magic + 体积 + 身份/时长)：
+// 约 70KB、带 fLaC magic 的假音频可过「magic/体积」两道，music-metadata 解析失败按保守放过，
+// 从而走 verified 分支（写回缓存/可播状态与旧断言一致）。
+const RESP_OK = () => {
+  const buf = new Uint8Array(70 * 1024);
+  buf.set([0x66, 0x4c, 0x61, 0x43], 0); // "fLaC"
+  return new Response(buf, {
+    status: 206,
+    headers: { "content-type": "audio/mpeg", "content-length": String(buf.length) },
+  });
+};
 const RESP_GONE = () => new Response(new ArrayBuffer(4), { status: 404, headers: { "content-type": "text/html" } });
 
 function clearPrioritySetting() {

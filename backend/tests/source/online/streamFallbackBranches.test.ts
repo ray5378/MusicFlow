@@ -68,7 +68,15 @@ const realNow = Date.now;
 
 // ---- 可控的 fetch ----
 const AUDIO_HEADERS = { "content-type": "audio/mpeg" };
-const audioResponse = (status: number) => new Response("bytes", { status, headers: AUDIO_HEADERS });
+// 换源内容闸门整曲校验：200/206 返回 70KB + fLaC magic 假音频（metadata 解析失败保守放过 ⇒ verified）。
+const audioResponse = (status: number) => {
+  if (status === 200 || status === 206) {
+    const buf = new Uint8Array(70 * 1024);
+    buf.set([0x66, 0x4c, 0x61, 0x43], 0);
+    return new Response(buf, { status, headers: { ...AUDIO_HEADERS, "content-length": String(buf.length) } });
+  }
+  return new Response("bytes", { status, headers: AUDIO_HEADERS });
+};
 const fetchCalls: string[] = [];
 let fetchHandler: (url: string) => Response | Promise<Response> = () => audioResponse(206);
 

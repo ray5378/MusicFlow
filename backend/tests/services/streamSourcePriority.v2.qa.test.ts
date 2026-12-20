@@ -72,7 +72,12 @@ function mkProvider(songs: any[], calls?: any[]) {
 function cand(source: string, url: string) {
   return { id: source, source, name: "碎碎念", artist: "队长", album: "", duration: 240, cover: "", url };
 }
-const ok = () => new Response(new ArrayBuffer(8), { status: 206, headers: { "content-type": "audio/mpeg" } });
+// 换源内容闸门整曲校验：70KB + fLaC magic 假音频（metadata 解析失败保守放过 ⇒ verified）。
+const ok = () => {
+  const buf = new Uint8Array(70 * 1024);
+  buf.set([0x66, 0x4c, 0x61, 0x43], 0);
+  return new Response(buf, { status: 206, headers: { "content-type": "audio/mpeg", "content-length": String(buf.length) } });
+};
 const gone = () => new Response(new ArrayBuffer(8), { status: 404, headers: { "content-type": "text/html" } });
 
 function clearPriority() {

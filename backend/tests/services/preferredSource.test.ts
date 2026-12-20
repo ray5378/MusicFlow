@@ -9,6 +9,7 @@ import { initDatabase, sqlite } from "../../src/db/index.js";
 // (真实实现走插件注册表)、日志(要断言「继续下一个」与否的分支)。
 const h = vi.hoisted(() => ({
   probeOk: vi.fn(async (_song: any) => true),
+  probeStream: vi.fn(async (_url: string, _ms?: number): Promise<string> => "ok"),
   active: true,
   preferLocal: true,
   fallbackToWeb: true,
@@ -17,6 +18,11 @@ const h = vi.hoisted(() => ({
 
 vi.mock("../../src/utils/localSourceProbe.js", () => ({
   probeLocalSourceOk: (song: any) => h.probeOk(song),
+}));
+
+// C1:同组多条 web 行候选探测走 streamFallback.probeStream(真实实现要发 Range 请求)
+vi.mock("../../src/services/source/online/streamFallback.js", () => ({
+  probeStream: (url: string, ms?: number) => h.probeStream(url, ms),
 }));
 
 vi.mock("../../src/services/plugin/core/playPreference.js", () => ({
@@ -33,7 +39,10 @@ vi.mock("../../src/utils/logger.js", () => ({
   }),
 }));
 
-import { resolvePreferredSong } from "../../src/services/source/preferredSource.js";
+import {
+  resolvePreferredSong,
+  clearPreferredWebProbeCache,
+} from "../../src/services/source/preferredSource.js";
 
 /**
  * ⚠️ 单位**秒**(不是毫秒)。
@@ -52,8 +61,8 @@ const iso = (sec = 0) => new Date(Date.now() + sec * 1000).toISOString();
 function seedSong(id: string, type: string | null, groupId: string | null, over: Record<string, any> = {}) {
   sqlite
     .prepare(
-      `INSERT INTO songs (id, title, artist, album, path, suffix, type, group_id, created_at)
-       VALUES (?,?,?,?,?,?,?,?,?)`,
+      `INSERT INTO songs (id, title, artist, album, path, suffix, type, group_id, url, created_at)
+       VALUES (?,?,?,?,?,?,?,?,?,?)`,
     )
     .run(
       id,
@@ -64,6 +73,7 @@ function seedSong(id: string, type: string | null, groupId: string | null, over:
       "mp3",
       type,
       groupId,
+      over.url ?? null,
       over.createdAt ?? iso(),
     );
 }
@@ -82,7 +92,9 @@ beforeAll(() => {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  clearPreferredWebProbeCache();
   h.probeOk.mockImplementation(async () => true);
+  h.probeStream.mockImplementation(async () => "ok");
   h.active = true;
   h.preferLocal = true;
   h.fallbackToWeb = true;
@@ -179,14 +191,66 @@ describe("resolvePreferredSong:方向 1 web → 组内 local/webdav 优选", () 
   });
 });
 
+describe("resolvePreferredSong:C1 同组多条 web 行排序探测", () => {
+  it("本尊 web 行失效 → 按排序探测同组其他 web 行,首个失效换下一条(有 URL 优先 → createdAt 早者优先)", async () => {
+    // 无 local/webdav 核心源 → 方向 1 无候选,进入 C1
+    seedSong("w1", "web", "g1", { createdAt: iso(0), url: "http://w1/x.mp3" });
+    seedSong("w2", "web", "g1", { createdAt: iso(1), url: "http://w2/x.mp3" });
+    seedSong("w3", "web", "g1", { createdAt: iso(2), url: "http://w3/x.mp3" });
+    h.probeStream.mockImplementation(async (url: string) => (url.includes("w3") ? "ok" : "gone"));
+    const out = await resolvePreferredSong(readSong("w1"));
+    expect(out.id).toBe("w3");
+    // 探测顺序:本尊同插件靠前(w1) → createdAt 早者(w2) → w3
+    expect(h.probeStream.mock.calls.map(([u]) => u)).toEqual([
+      "http://w1/x.mp3",
+      "http://w2/x.mp3",
+      "http://w3/x.mp3",
+    ]);
+    expect(h.logs.info.some(([m]) => m === "播放优选:同组 web 源切换")).toBe(true);
+    // 失败候选逐条记日志
+    expect(h.logs.info.filter(([m]) => m === "播放优选:web 候选不可用,继续下一个")).toHaveLength(2);
+  });
+
+  it("有持久化 URL 的候选优先于空链候选(空链直接跳过不发送探测)", async () => {
+    seedSong("w1", "web", "g1", { createdAt: iso(0), url: null });
+    seedSong("w2", "web", "g1", { createdAt: iso(2), url: "http://w2/x.mp3" });
+    h.probeStream.mockImplementation(async () => "ok");
+    const out = await resolvePreferredSong(readSong("w1"));
+    expect(out.id).toBe("w2");
+    expect(h.probeStream.mock.calls.map(([u]) => u)).toEqual(["http://w2/x.mp3"]);
+  });
+
+  it("全部 web 候选都不可用(空链/探测失败) → 原样返回,交回外部换源链", async () => {
+    seedSong("w1", "web", "g1", { createdAt: iso(0), url: "http://w1/x.mp3" });
+    seedSong("w2", "web", "g1", { createdAt: iso(1), url: "http://w2/x.mp3" });
+    h.probeStream.mockImplementation(async () => "gone");
+    const out = await resolvePreferredSong(readSong("w1"));
+    expect(out.id).toBe("w1");
+    expect(h.logs.info.some(([m]) => m === "播放优选:同组 web 源切换")).toBe(false);
+  });
+
+  it("候选探测成功短记忆 30s 内重复解析不重复探测", async () => {
+    seedSong("w1", "web", "g1", { createdAt: iso(0), url: "http://w1/x.mp3" });
+    seedSong("w2", "web", "g1", { createdAt: iso(1), url: "http://w2/x.mp3" });
+    h.probeStream.mockImplementation(async (url: string) => (url.includes("w2") ? "ok" : "gone"));
+    expect((await resolvePreferredSong(readSong("w1"))).id).toBe("w2");
+    expect(h.probeStream).toHaveBeenCalledTimes(2); // w1 gone + w2 ok
+    expect((await resolvePreferredSong(readSong("w1"))).id).toBe("w2");
+    // 第二次:w1 仍须重探(gone 不缓存) → 再探 w1;w2 命中 30s 短记忆不重探
+    expect(h.probeStream).toHaveBeenCalledTimes(3);
+  });
+});
+
 describe("resolvePreferredSong:方向 2 local/webdav 不可用 → 组内 web 回退", () => {
-  it("local 探测失败且组内有 web 源 → 切到 web(按 createdAt 取最早那条)", async () => {
-    seedSong("w9", "web", "g1", { createdAt: iso(2) });
-    seedSong("w2", "web", "g1", { createdAt: iso(1) });
+  it("local 探测失败且组内有多条 web 源 → 按排序探测,切到可播的那条(createdAt 早者优先)", async () => {
+    seedSong("w9", "web", "g1", { createdAt: iso(2), url: "http://w9/x.mp3" });
+    seedSong("w2", "web", "g1", { createdAt: iso(1), url: "http://w2/x.mp3" });
     seedSong("l1", "local", "g1");
     h.probeOk.mockImplementation(async (song: any) => song.type === "web");
     const out = await resolvePreferredSong(readSong("l1"));
     expect(out.id).toBe("w2"); // createdAt 更早
+    expect(h.probeStream).toHaveBeenCalledTimes(1);
+    expect(h.probeStream.mock.calls[0][0]).toBe("http://w2/x.mp3");
     expect(h.logs.info.some(([m]) => m === "流回退:核心曲库源不可用,切组内 web 源")).toBe(true);
     expect(h.logs.info[0][1]).toMatchObject({ localId: "l1", webId: "w2" });
   });
