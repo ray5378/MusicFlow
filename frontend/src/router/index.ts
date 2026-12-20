@@ -19,6 +19,7 @@ const routes = [
       { path: "", name: "Home", component: () => import("@/views/Home/index.vue") },
       { path: "songs", name: "Songs", component: () => import("@/views/Music/index.vue"), meta: { perm: PERM.LIBRARY_BROWSE } },
       { path: "genres", name: "Genres", component: () => import("@/views/Genres/index.vue"), meta: { perm: PERM.LIBRARY_BROWSE } },
+      { path: "keywords", name: "Keywords", component: () => import("@/views/Keywords/index.vue"), meta: { perm: PERM.LIBRARY_BROWSE } },
       { path: "albums", name: "Albums", component: () => import("@/views/Albums/index.vue"), meta: { perm: PERM.LIBRARY_BROWSE } },
       { path: "albums/:id", name: "AlbumDetail", component: () => import("@/views/Albums/Detail.vue"), meta: { perm: PERM.LIBRARY_BROWSE } },
       { path: "artists", name: "Artists", component: () => import("@/views/Artists/index.vue"), meta: { perm: PERM.LIBRARY_BROWSE } },

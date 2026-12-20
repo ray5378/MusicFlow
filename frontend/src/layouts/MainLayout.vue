@@ -518,6 +518,7 @@ function schedulePlayerPeers(): void {
 const routePrefetchers: Record<string, () => Promise<unknown>> = {
   "/songs": () => import("@/views/Music/index.vue"),
   "/genres": () => import("@/views/Genres/index.vue"),
+  "/keywords": () => import("@/views/Keywords/index.vue"),
   "/albums": () => import("@/views/Albums/index.vue"),
   "/artists": () => import("@/views/Artists/index.vue"),
   "/playlists": () => import("@/views/Playlists/index.vue"),

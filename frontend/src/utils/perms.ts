@@ -33,6 +33,7 @@ export const ROUTE_PERM: Record<string, PermKey | undefined> = {
   "/albums": PERM.LIBRARY_BROWSE,
   "/favorites": PERM.FAVORITES_MANAGE,
   "/genres": PERM.LIBRARY_BROWSE,
+  "/keywords": PERM.LIBRARY_BROWSE,
   "/history": PERM.HISTORY_MANAGE,
   "/groups": undefined, // 管理页仍按 requiresAdmin
   "/flows": PERM.FLOW_MANAGE,

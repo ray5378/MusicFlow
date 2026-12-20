@@ -469,6 +469,7 @@
     "featured": "Picks",
     "forYouSub": "Curated for you on {name}",
     "viewGroupPlaylists": "View {name} playlists",
+    "viewAllKeywords": "View all merged playlists",
     "localRandom": "Local shuffle",
     "keywordSection": "Merged Playlists",
     "playingPlaylist": "Playing \"{name}\"",
@@ -1051,6 +1052,10 @@
     "actionFailed": "Action failed",
     "moduleLoadFailed": "Failed to load module",
     "scanResults": "Scan results"
+  },
+  "keywords": {
+    "title": "Merged Playlists",
+    "empty": "No merged playlists"
   },
   "genres": {
     "title": "Genres",

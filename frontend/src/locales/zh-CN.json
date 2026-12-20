@@ -469,6 +469,7 @@
     "featured": "精选",
     "forYouSub": "为你精选的 {name} 歌单",
     "viewGroupPlaylists": "查看{name}歌单",
+    "viewAllKeywords": "查看全部类合歌单",
     "localRandom": "本地随机",
     "keywordSection": "类合歌单",
     "playingPlaylist": "正在播放「{name}」",
@@ -1051,6 +1052,10 @@
     "actionFailed": "操作失败",
     "moduleLoadFailed": "模块加载失败",
     "scanResults": "扫描结果"
+  },
+  "keywords": {
+    "title": "类合歌单",
+    "empty": "暂无类合歌单"
   },
   "genres": {
     "title": "风格",

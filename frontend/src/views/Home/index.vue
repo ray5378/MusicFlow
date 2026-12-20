@@ -70,6 +70,7 @@
           <span>{{ group.isKeyword ? t('home.keywordSection') : (group.subtag ? group.name + '·' + group.subtag : group.name + '·' + t('home.localRandom')) }}</span>
           <span v-if="!group.isKeyword && group.tagline" class="section-sub">{{ group.tagline }}</span>
           <span v-if="!group.isKeyword" class="more" @click="go('/playlists?filter=' + encodeURIComponent(group.source))">{{ t('home.viewGroupPlaylists', { name: group.name }) }} ›</span>
+          <span v-else class="more" @click="go('/keywords')">{{ t('home.viewAllKeywords') }} ›</span>
         </div>
         <div class="grid-row">
           <PlaylistCard
@@ -83,7 +84,7 @@
             :play-label="t('home.play', { name: pl.name })"
             lazy-cover
             fetch-priority="low"
-            @open="group.isKeyword ? go('/genres?keyword=' + encodeURIComponent(pl.id)) : go('/playlists/' + pl.id)"
+            @open="group.isKeyword ? go('/keywords?keyword=' + encodeURIComponent(pl.id)) : go('/playlists/' + pl.id)"
           />
         </div>
     </section>
