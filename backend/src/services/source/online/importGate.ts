@@ -14,7 +14,8 @@
 //   无从比较,不否决(有比对对象才谈命中);
 // - 候选侧缺字段视为「无法核实」→ 不命中(宁可拒导,不可错导)。
 
-import { normalizeTitleStrict, strictNormEquals } from "../../plugin/shared.js";
+import { strictNormEquals } from "../../plugin/shared.js";
+import { titlesLooseEqual, artistsLooseMatch } from "../audioIdentity.js";
 import { getPluginConfig } from "../../../plugins/registry.js";
 
 export const IMPORT_GATE_PLUGIN_ID = "core-import-gate";
@@ -59,16 +60,6 @@ export function getImportGateConfig(): ImportGateConfig {
   };
 }
 
-/** 歌手 token 化:合并歌手「A、B」拆分为规范化 token 集合(与 match.ts 同口径)。
- *  纯假名/谚文 token 规范化为空串,回退保留原文(trim+lowercase),避免假名歌手
- *  token 被静默丢弃导致歌手维度被跳过。 */
-function artistTokens(artist: string | null | undefined): string[] {
-  return (artist || "")
-    .split(/[/、&,；;，.&]|feat\.|ft\./i)
-    .map((s) => normalizeTitleStrict(s) || String(s || "").replace(/\s+/g, "").trim().toLowerCase())
-    .filter(Boolean);
-}
-
 /**
  * 门禁判定:标题 + 歌手(强制)+ 专辑(开关)+ 时长(容差)全命中才放行。
  *
@@ -86,20 +77,15 @@ export function passesImportGate(
 ): ImportGateResult {
   const cfg = cfgOverride ?? getImportGateConfig();
 
-  // 1. 标题(强制):规范化全串相等;假名/纯符号归一为空时原文回退全等。
-  if (!strictNormEquals(want.title || "", cand.name || "")) {
+  // 1. 标题(强制):统一身份口径(严格规范化相等,或剥离说明性括号后缀后相等;
+  //    Live/Remix 等版本词括号保留必须一致;假名/纯符号归一为空时原文回退全等)。
+  if (!titlesLooseEqual(want.title || "", cand.name || "")) {
     return { ok: false, reason: "title", detail: `标题不一致 want="${want.title}" cand="${cand.name}"` };
   }
 
-  // 2. 歌手(强制,期望侧有歌手时):全部 token 命中。
-  const wantArtists = artistTokens(want.artist);
-  if (wantArtists.length > 0) {
-    const candArtists = artistTokens(cand.artist);
-    const allHit = wantArtists.every((a) =>
-      candArtists.some((ca) => a === ca || a.includes(ca) || ca.includes(a)));
-    if (!allHit) {
-      return { ok: false, reason: "artist", detail: `歌手不一致 want="${want.artist}" cand="${cand.artist}"` };
-    }
+  // 2. 歌手(强制,期望侧有歌手时):全部 token 命中(统一身份口径,与判官标签校验同源)。
+  if (!artistsLooseMatch(want.artist, cand.artist)) {
+    return { ok: false, reason: "artist", detail: `歌手不一致 want="${want.artist}" cand="${cand.artist}"` };
   }
 
   // 3. 专辑(开关,默认开;期望侧有专辑时必须核实)。

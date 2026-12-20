@@ -32,7 +32,7 @@ import { getArtistListVersion } from "../../utils/artistListCache.js";
 import { resolveCastToken, resolveCastSession } from "../../services/castSession.js";
 import { resolveRawStreamToken, loopbackBase, loopbackRawStreamUrl } from "../../services/source/loopbackStream.js";
 import { isBlockedCoverProxyUrl } from "../../utils/ssrf.js";
-import { findFallbackStream, resolveRemoteStreamUrl, markUnplayable, getCachedPlayability } from "../../services/source/online/streamFallback.js";
+import { findFallbackStream, resolveRemoteStreamUrl, markUnplayable, clearDeadPersistedUrl, getCachedPlayability } from "../../services/source/online/streamFallback.js";
 import { resolvePreferredSong } from "../../services/source/preferredSource.js";
 // 出流与后台预取**共用同一份**源解析推导(见 services/source/networkInput.ts 文件头)。
 import { resolveLocalFilePath, resolveNetworkInput, getWebDAVUrl } from "../../services/source/networkInput.js";
@@ -2457,6 +2457,7 @@ export async function resolveTranscodeInput(
       song.size,
       song.duration,
       opts?.largeFileDirect === true,
+      { title: song.title, artist: song.artist, album: song.album },
     );
     if (buffered === null) return null; // 显式失败 ⇒ 调用方 fail,客户端走既有跳歌/重试
     if (buffered) return buffered;      // membuf 回环 URL
@@ -2565,6 +2566,7 @@ async function bufferNetworkSource(
   sizeHint?: number,
   expectedSec?: number,
   allowLargeFileDirect: boolean = false,
+  want?: { title?: string | null; artist?: string | null; album?: string | null },
 ): Promise<{ source: string } | null | undefined> {
   // batch44(D · 用户最终拍板):新流取流失败 ⇒ **挂起本请求**进入长窗口自动重试
   // (前 1 分钟每 10s → 之后每 60s → 总窗口 30min;参数常量化 env 可配;同曲并发
@@ -2646,7 +2648,7 @@ async function bufferNetworkSource(
     //   - too-small:弱信号(上游一次截断/错误页,240 实测同曲随后 1.93MB 成功),
     //     播放路径没有预取的重试/换源兜底 ⇒ **不判死、不写负缓存**,回退直通。
     if (prefetchIntegrityConfig().enabled) {
-      const verdict = await judgePrefetchedBuffer(r.buf, expectedSec && expectedSec > 0 ? expectedSec : 0);
+      const verdict = await judgePrefetchedBuffer(r.buf, expectedSec && expectedSec > 0 ? expectedSec : 0, want);
       if (verdict.dead) {
         const actual = verdict.actualSec !== undefined ? ` 实际${Math.round(verdict.actualSec)}s` : "";
         const expected = verdict.expectedSec !== undefined ? ` 期望${Math.round(verdict.expectedSec)}s` : "";
@@ -2657,9 +2659,11 @@ async function bufferNetworkSource(
           return undefined;
         }
         markUnplayable(songId);
+        // 2026-12-20：判死即清坏链（仅当命中的 url 就是库内持久化的 songs.url）。
+        clearDeadPersistedUrl(songId, url);
         log.warn(
           `[membuf] ${songId} 整曲缓冲完整性判死 reason=${verdict.reason}${actual}${expected}` +
-            ` ⇒ 记无源负缓存 + 显式失败(客户端跳下一首)`,
+            `${verdict.detail ? ` (${verdict.detail})` : ""} ⇒ 记无源负缓存 + 显式失败(客户端跳下一首)`,
         );
         return null;
       }

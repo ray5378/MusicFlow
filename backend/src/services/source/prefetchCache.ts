@@ -18,16 +18,19 @@
 //      地盘，把「慢」误判成「无源」会冤枉好歌）。
 //      ⚠ 唯一例外 = 下面的**完整性判官**：它依据是「整首歌的字节已经抓下来了」这个硬事实，比
 //      PreProbe 的在线探测结论更强 —— 文件头是 HTML/JSON 错误页（假成功）、或实际时长比曲库
-//      基准短 15s 以上（平台试听片段/截断）。这种歌登记进预取缓存只会害播放器，故判死后写
+//      基准绝对差超过判死线（默认 8s）/标签身份矛盾（平台试听片段/截断/错歌）。这种歌登记进预取缓存只会害播放器，故判死后写
 //      streamFallback 负缓存（复用「无可用源」语义，PreProbe 与播放路径都读它）。
 //
 // ### 完整性判官（2026-10-12 用户拍板：差值兜底判「试听/截断片段」）
 //   网络平台大量歌曲整首只放几十秒试听。判官在 `registerMemStream` **之前**跑，判死即放弃登记：
 //     档 1 too-small ：buf < 64KB —— 音频不可能这么小；
 //     档 2 magic     ：`sniffMagic` 判非音频 —— 上游把 HTML/JSON 错误页当 200 返回（最常见假成功）；
-//     档 3 duration  ：`parseBuffer` 拿实际时长，与曲库基准（`songs.duration`，队列 item 同源）
-//                      比，**实际比期望短超过 15s ⇒ 判死**（覆盖 4 分钟给 30 秒、也覆盖给 3 分钟）；
-//     档 4 bitrate   ：duration 缺失（ogg 等）时码率×字节推算实际时长，判死线**单独放宽到 80s**
+//     档 3 identity  ：`parseBuffer` 读出的标题/歌手标签与期望矛盾 ⇒ 判死（reason=identity；
+//                      缺标签放行，说明性括号宽松等价，版本关键词括号保留并必须一致）；
+//     档 4 duration  ：`parseBuffer` 拿实际时长，与曲库基准（`songs.duration`，队列 item 同源）
+//                      比，**绝对差超过 `integrityDeltaSec`（默认 8s）⇒ 判死**；
+//     档 5 bitrate   ：duration 缺失（ogg 等）时码率×字节推算实际时长，判死线单独放宽到
+//                      `integrityBitrateDeltaSec`（默认 15s）
 //                      （推算是近似值，VBR/封面/tag 都会偏 —— 宁可漏杀不可误杀）。
 //   保守原则：无基准（曲库 duration=0）不杀；magic 认音频但 metadata 解析失败不杀（防冷门容器误杀）。
 //   ffmpeg 全解码档（decodable）**不做**：它抓「头对中间坏」，抓不到完整的短文件，还每首几秒 CPU。
@@ -58,6 +61,7 @@ import { createLogger } from "../../utils/logger.js";
 import { isNetworkSong, resolveNetworkInput } from "./networkInput.js";
 import { sniffMagic } from "../fetch/integrity.js";
 import { parseBuffer } from "music-metadata";
+import { checkAudioTagIdentity } from "./audioIdentity.js";
 import {
   bufferedInFlightBytes,
   fetchWholeSongBuffered,
@@ -75,10 +79,10 @@ const log = createLogger("PREFETCH");
 
 const MB = 1024 * 1024;
 
-// ---------------- 配置（模块常量 = **文档默认值**；运行时一律读 settings 表） ----------------
-// 2026-10-12 起全部可调项搬到 settings 表（`prefetch.settings`，前端「插件管理 →
-// 媒体获取」页即存即生效，见 prefetchConfig.ts）。下面的常量只作默认值与文档，
-// 热路径读 getPrefetchSettings()（getSetting 5s 缓存，成本可忽略）。
+// ---------------- 配置（模块常量 = **文档默认值**；运行时一律读内置插件 core-prefetch 配置） ----------------
+// 全部可调项归口内置插件 `core-prefetch`（configSchema 即 UI 表单，即存即生效，见
+// prefetchConfig.ts）。旧 settings 表键 `prefetch.settings` 只在升级时一次性迁移。
+// 下面的常量只作默认值与文档，热路径读 getPrefetchSettings()（插件配置缓存，成本可忽略）。
 
 /** 向前预取几首。1 = 只预取下一首（2026-12-16 用户拍板默认改 1）。 */
 export const PREFETCH_LOOKAHEAD = 1;
@@ -110,11 +114,11 @@ const PREFETCH_GUARD_GRACE_MS = 5_000;
 // ---------------- 完整性判官配置 ----------------
 
 /**
- * 判死线（秒）：实际时长比曲库基准**短超过这么多** ⇒ 判「试听/截断片段」。
- * 用户 2026-10-12 拍板用差值兜底（不用比例）：既覆盖「4 分钟给 30 秒」，也覆盖
- * 「4 分钟给 3 分钟」这种截一半的。env `PREFETCH_INTEGRITY_DELTA_SEC` 可调。
+ * 判死线（秒，默认 8）：实际时长与曲库基准**绝对差超过这么多** ⇒ 判「试听/截断片段」。
+ * 用绝对差（不用比例）：既覆盖「4 分钟给 30 秒」，也覆盖「4 分钟给 3 分钟」。
+ * 真源 `core-prefetch.integrityDeltaSec`；env `PREFETCH_INTEGRITY_DELTA_SEC` 仅作兜底。
  */
-export const PREFETCH_INTEGRITY_DELTA_SEC = 15;
+export const PREFETCH_INTEGRITY_DELTA_SEC = 8;
 /** 音频文件的最小合理字节数（低于此高度可疑：真音频不可能这么小）。 */
 export const PREFETCH_MIN_AUDIO_BYTES = 64 * 1024;
 /**
@@ -126,18 +130,17 @@ export const PREFETCH_MIN_AUDIO_BYTES = 64 * 1024;
  */
 export const PREFETCH_HARD_MIN_BYTES_PER_SEC = 4000;
 /**
- * **码率推算路径**的判死线（秒），默认 80 —— 比 metadata 真值路径（15s）宽松得多。
- * 用户 2026-10-12 拍板：推算 `actual ≈ bytes*8/bitrate` 是近似值（VBR 文件平均码率
- * ≠ 瞬时码率、大封面/冗余地 tag 也占字节，可超可不足），只在 duration 缺失
- * （ogg 等容器）时兜底 —— 判据松一档，宁可漏过一个截断片段，也不可误杀正常歌。
- * env `PREFETCH_INTEGRITY_DELTA_SEC_BITRATE` 可调。
+ * **码率推算路径**的判死线（秒），默认 15 —— 比 metadata 真值路径（8s）宽松。
+ * 推算 `actual ≈ bytes*8/bitrate` 是近似值（VBR 文件平均码率 ≠ 瞬时码率、封面/冗余
+ * tag 也占字节），只在 duration 缺失（ogg 等容器）时兜底 —— 判据松一档，宁可漏过
+ * 一个截断片段，也不可误杀正常歌。真源 `core-prefetch.integrityBitrateDeltaSec`。
  */
-export const PREFETCH_INTEGRITY_DELTA_SEC_BITRATE = 80;
+export const PREFETCH_INTEGRITY_DELTA_SEC_BITRATE = 15;
 
 /**
- * 判官总开关 + 两条判死线。真源在 settings 表(`prefetch.settings`,前端「媒体获取」
- * 页可调,即存即生效);UI 从没保存过时回落 env / 模块默认(见 prefetchConfig.ts)。
- * 本函数保留为兼容导出(tests 与旧调用方沿用)。
+ * 判官总开关 + 两条判死线。真源在内置插件 `core-prefetch` 的 config（插件管理 →
+ * 配置弹窗按 manifest configSchema 渲染，即存即生效）；未显式配置时回落 env / 默认值
+ * （见 prefetchConfig.ts）。本函数保留为兼容导出(tests 与旧调用方沿用)。
  */
 export function prefetchIntegrityConfig(): { enabled: boolean; deltaSec: number; bitrateDeltaSec: number } {
   const s = getPrefetchSettings();
@@ -150,7 +153,7 @@ export function prefetchIntegrityConfig(): { enabled: boolean; deltaSec: number;
 
 export interface PrefetchVerdict {
   dead: boolean;
-  /** 判死原因（too-small / too-small-hard / not-audio / preview）；放过时为 undefined。 */
+  /** 判死原因（too-small / too-small-hard / not-audio / preview / identity）；放过时为 undefined。 */
   reason?: string;
   /** probe 档拿到的实际时长（秒，能解析出才有）。 */
   actualSec?: number;
@@ -158,6 +161,16 @@ export interface PrefetchVerdict {
   expectedSec?: number;
   /** 实际时长来源：metadata 真值 / 码率推算（两条路径判死线不同，日志可辨）。 */
   via?: "metadata" | "bitrate";
+  /** reason=identity 时的标签矛盾明细（期望值 vs 音频内嵌标签）。 */
+  identity?: { field: "title" | "artist"; expected: string; actual: string };
+  detail?: string;
+}
+
+/** 判官期望曲目身份(标题/歌手用于核对音频内嵌标签;专辑不强制)。 */
+export interface JudgeExpectation {
+  title?: string | null;
+  artist?: string | null;
+  album?: string | null;
 }
 
 /**
@@ -176,96 +189,111 @@ export interface PrefetchVerdict {
  *      chunked 兜底，见 bufferedFetch.ts TRUNCATION_TOLERANCE）；
  *   3. 基准 <= 0（曲库无 duration）→ 放过（没有参考答案，只靠绝对阈值会误杀真短歌）；
  *   4. `parseBuffer` 解析失败 → 放过（magic 已认它是音频容器；冷门容器/怪 metadata 不杀）；
- *   5. 能解析出时长且 `expected - actual > deltaSec` → dead: preview；
- *   6. **解析不出时长但有码率** → 码率推算兜底 `actual ≈ bytes*8/bitrate`（240 实测：
+ *   5. 标签身份矛盾 → dead: identity（标题/歌手强校验；缺标签放行）；
+ *   6. 能解析出时长且 `|actual - expected| > deltaSec` → dead: preview；
+ *   7. **解析不出时长但有码率** → 码率推算兜底 `actual ≈ bytes*8/bitrate`（240 实测：
  *      ogg Buffer 模式 duration=undefined，但 640kbps×20.31MB ⇒ 253s 成功抓出截断；
  *      mp3 128kbps×5.04MB=330s 与 music-metadata 真值完全吻合 —— 推算可信）。
- *      ⚠ 推算是近似值（VBR/封面/tag 都会让字节≠时长×码率）⇒ 该路径判死线**单独放宽
- *      到 80s**（`PREFETCH_INTEGRITY_DELTA_SEC_BITRATE`，用户 2026-10-12 拍板），
- *      宁可漏杀不可误杀。
+ *      ⚠ 推算是近似值（VBR/封面/tag 都会让字节≠时长×码率）⇒ 该路径判死线单独放宽
+ *      到 `integrityBitrateDeltaSec`（默认 15s），宁可漏杀不可误杀。
  *      240 实测样例（泪海-许茹芸，基准 298s）：汽水音乐源 = 0.89MB M4A，
  *      duration=29.0017s、256kbps —— 差值 269s ⇒ 必判死。
  */
-export async function judgePrefetchedBuffer(buf: Buffer, expectedSec: number): Promise<PrefetchVerdict> {
+export async function judgePrefetchedBuffer(
+  buf: Buffer,
+  expectedSec: number,
+  want?: JudgeExpectation,
+): Promise<PrefetchVerdict> {
   const base: PrefetchVerdict = dead0(expectedSec);
   // ==================== 判据顺序（2026-10-27 240 生产缺陷修复）====================
-  //
-  // **magic 必须先于 too-small**。原顺序是 too-small 在前，于是插件源（web/汽水音乐）
-  // 回的那几 KB JSON/HTML 错误页先撞上 `<64KB`，被归类成「弱信号 too-small」——
-  // 按 2026-10-21 的策略（见下方 tooSmallRetry）**只重试一次、不写负缓存**，等于放行；
-  // 播放侧随后照播这段假成功内容，整首歌的「无源」结论永远建立不起来。
-  //
-  // 两个判据的**证据强度不同**，所以不能合并、也不能颠倒：
-  //   · `sniffMagic` 判非音频 = **硬结论**。文件头既不是任何已知音频容器（flac/ogg/
-  //     mp3/ape/wav/aiff/mp4），也不是裸帧同步字，而是 `<` / `{` / `[` 开头的文本
-  //     （或彻底认不出的字节）—— 这份字节**不可能是音频**，与「字节少」无关：
-  //     哪怕上游给了 10MB 的 HTML 错误页，它照样不是音频。故直接 `not-audio` →
-  //     调用方 `markUnplayable()` 记负缓存 → 出流侧换源 / 队列判跳。
-  //   · `<64KB` 只是**弱信号**。「这次拿到的字节太少」既可能是错误页，也可能是
-  //     上游一次截断（240 实测同一首预取两次 <64KB，几分钟后播放路径整曲缓冲
-  //     1.93MB 成功）。所以它必须留在 magic **之后**：真错误页已被上一档摘走，
-  //     能走到这里的「音频头 + 字节少」才配得上「重试一次、不记负缓存」的宽待。
-  //
-  // 这也是 2026-10-21 那条策略（重试一次 / 不记负缓存）的**前提**：它的适用面被
-  // magic 收窄到「确实是音频、只是这次拿少了」，而不是「任何小响应」。
+  // magic 必须先于 too-small：真错误页（非音频）是硬结论，且不受体积影响；
+  // too-small 是弱信号（本次拿少了），只有「magic 认音频 + 字节少」才配得上重试宽待。
   const sniff = sniffMagic(buf);
   if (!sniff.audio) {
     return { ...base, dead: true, reason: "not-audio" };
   }
-  if (buf.length < prefetchMinAudioBytes()) {
-    // ★ 硬算术下界（2026-10-27，《纵身一跃》事故补刀）：期望时长连地板码率都装不下
-    //   ⇒ 必然残缺，不是「弱信号」。fetch 层对账只拦「有 content-length」的截断，
-    //   chunked 响应（无 cl）提前断流时会漏到这里 —— 用 32kbps 地板一算便知。
-    //   命中即走 markUnplayable 记负缓存（调用方对非 "too-small" 的 reason 一律判死），
-    //   不再享受「重试一次、不记负缓存」的宽待。expectedSec<=0 无从算起，保持弱信号。
+  const icfg = prefetchIntegrityConfig();
+  const minBytes = prefetchMinAudioBytes();
+  // 元数据只解析一次（标签身份 + 时长共用）；解析失败保持旧口径「保守放过」。
+  let metaParsed = false;
+  let meta: any = null;
+  const readMeta = async (): Promise<any> => {
+    if (metaParsed) return meta;
+    metaParsed = true;
+    try {
+      meta = await parseBuffer(buf, { duration: true } as any);
+    } catch {
+      meta = null;
+    }
+    return meta;
+  };
+  const tagExpected = !!(String(want?.title || "").trim() || String(want?.artist || "").trim());
+  // 2026-12-20 统一身份校验：有标签才比、缺标签放行；标题(允许剥离说明性括号后缀)+
+  // 歌手强校验；专辑不强制。与换源兜底内容闸门共用 audioIdentity.ts。
+  const tagVerdict = (m: any): PrefetchVerdict | null => {
+    if (!m || !tagExpected) return null;
+    const r = checkAudioTagIdentity(want || {}, {
+      title: m?.common?.title,
+      artist: m?.common?.artist,
+    });
+    if (r.ok) return null;
+    return {
+      ...base,
+      dead: true,
+      reason: "identity",
+      identity: {
+        field: r.reason === "artist" ? "artist" : "title",
+        expected: r.expected || "",
+        actual: r.actual || "",
+      },
+      detail: r.detail,
+    };
+  };
+  if (buf.length < minBytes) {
+    // ★ 硬算术下界：期望时长连 32kbps 地板都装不下 ⇒ 必然残缺，直接判死。
     if (expectedSec > 0 && buf.length < expectedSec * PREFETCH_HARD_MIN_BYTES_PER_SEC) {
       return { ...base, dead: true, reason: "too-small-hard" };
     }
-    // ★ 中段缓冲兜底（2026-10-27 二次补刀：240 把 minAudioKB 调到 2048 后暴露）。
-    //   《纵身一跃》上游给的 972KB 是**真音频**（129kbps 的 60s 试听），在
-    //   minAudioKB=2048 的实例上落进本分支 —— 32kbps 地板装得下它（217s×4KB=868KB），
-    //   于是按弱信号放行 ⇒ 照播 60s 假歌。「太小」的判据值是可调的，跟着它调就会
-    //   漏掉所有「够小但内容仍不完整」的源，故不能只靠体积判。
-    //   ≥64KB 的缓冲 music-metadata 解析是可靠的：解析出时长且比基准短超判死线
-    //   ⇒ 照 preview 档判死（与下方主路径同一把尺子）；解析失败/解不出时长才弱信号放行。
-    if (buf.length >= PREFETCH_MIN_AUDIO_BYTES && expectedSec > 0) {
-      const icfg = prefetchIntegrityConfig();
-      try {
-        const meta = await parseBuffer(buf, { duration: true } as any);
-        const d = (meta as any)?.format?.duration;
-        if (typeof d === "number" && Number.isFinite(d) && d > 0 && expectedSec - d > icfg.deltaSec) {
-          return { ...base, dead: true, reason: "preview", actualSec: d, via: "metadata" };
-        }
-      } catch {
-        // 解析不出（冷门容器/怪 tag）⇒ 保守放过，保持弱信号（同规则 4）。
+    // ★ 中段缓冲兜底：≥64KB 的缓冲 metadata 解析可靠；标签矛盾或实际时长与基准
+    //   绝对差超过判死线 ⇒ 照 preview/identity 档判死；解析失败才按弱信号放行。
+    if (buf.length >= PREFETCH_MIN_AUDIO_BYTES && (expectedSec > 0 || tagExpected)) {
+      const m = await readMeta();
+      const tv = tagVerdict(m);
+      if (tv) return tv;
+      const d = m?.format?.duration;
+      if (
+        expectedSec > 0 &&
+        typeof d === "number" && Number.isFinite(d) && d > 0 &&
+        Math.abs(d - expectedSec) > icfg.deltaSec
+      ) {
+        return { ...base, dead: true, reason: "preview", actualSec: d, via: "metadata" };
       }
     }
     return { ...base, dead: true, reason: "too-small" };
   }
+  if (!(expectedSec > 0) && !tagExpected) return base;
+  const m = await readMeta();
+  if (!m) return base; // magic 认音频但 metadata 解析不出 ⇒ 冷门容器/怪 tag，保守放过
+  const tv = tagVerdict(m);
+  if (tv) return tv;
   if (!(expectedSec > 0)) return base;
+  const f: any = m?.format;
   let actualSec: number | undefined;
   let via: "metadata" | "bitrate" | undefined;
-  try {
-    const meta = await parseBuffer(buf, { duration: true } as any);
-    const f: any = meta?.format;
-    const d = f?.duration;
-    if (typeof d === "number" && Number.isFinite(d) && d > 0) {
-      actualSec = d;
-      via = "metadata";
-    } else if (typeof f?.bitrate === "number" && f.bitrate > 0) {
-      // 规则 6：duration 缺失（ogg 等）时用码率×字节推算（单位：bit → 秒）。
-      actualSec = (buf.length * 8) / f.bitrate;
-      via = "bitrate";
-    }
-  } catch {
-    // magic 说是音频但 metadata 解析不出：冷门容器/怪 tag，保守放过（见规则 4）。
-    return base;
+  const d = f?.duration;
+  if (typeof d === "number" && Number.isFinite(d) && d > 0) {
+    actualSec = d;
+    via = "metadata";
+  } else if (typeof f?.bitrate === "number" && f.bitrate > 0) {
+    // 规则 6：duration 缺失（ogg 等）时用码率×字节推算（单位：bit → 秒）。
+    actualSec = (buf.length * 8) / f.bitrate;
+    via = "bitrate";
   }
   if (actualSec === undefined) return base;
-  const icfg = prefetchIntegrityConfig();
-  // 码率推算是近似值 ⇒ 判死线放宽到 80s（防误杀）；metadata 真值路径仍 15s。
+  // 码率推算是近似值 ⇒ 独立判死线（默认 15s，可配）；metadata 真值路径默认 8s。
   const deltaSec = via === "bitrate" ? icfg.bitrateDeltaSec : icfg.deltaSec;
-  if (expectedSec - actualSec > deltaSec) {
+  // 2026-12-20：原「只拦偏短」改为**绝对差**双向拦截（偏长同样判死）。
+  if (Math.abs(actualSec - expectedSec) > deltaSec) {
     return { ...base, dead: true, reason: "preview", actualSec, via };
   }
   return via ? { ...base, via } : base;
@@ -290,9 +318,9 @@ function prefetchMaxFileBytes(): number {
   return (Number.isFinite(n) && n > 0 ? Math.floor(n) : STREAM_BUFFER_MAX_FILE_MB) * MB;
 }
 
-// ---------------- 运行时配置(settings 表,前端「媒体获取」页可调,即存即生效) ----------------
-// 真源在 prefetchConfig.ts;下面的 getter 只是把秒/KB 换算成本模块使用的毫秒/字节。
-// 模块常量(如 PREFETCH_DEADLINE_MS)降级为**文档默认值**,运行时一律读 settings。
+// ---------------- 运行时配置(core-prefetch 插件 config,即存即生效) ----------------
+// 真源在 prefetchConfig.ts(getPluginConfig("core-prefetch"));下面的 getter 只是把秒/KB
+// 换算成本模块使用的毫秒/字节。模块常量降级为**文档默认值**。
 
 function prefetchDeadlineMs(): number {
   return getPrefetchSettings().deadlineSec * 1000;
@@ -862,7 +890,11 @@ async function doPrefetch(songId: string, bucketId: string = DEFAULT_PREFETCH_BU
     // 依据是「整首字节已在手里」这个硬事实：判死 ⇒ 不登记 + 记无源负缓存 + 换下一个候选。
     if (icfg.enabled) {
       const expectedSec = candidateDurationSec(cand, row);
-      const verdict = await judgePrefetchedBuffer(r.buf, expectedSec);
+      const verdict = await judgePrefetchedBuffer(r.buf, expectedSec, {
+        title: cand.title ?? row.title ?? "",
+        artist: cand.artist ?? row.artist ?? "",
+        album: cand.album ?? row.album ?? "",
+      });
       if (verdict.dead) {
         evaluatedIds.add(cand.id);
         const act = verdict.actualSec !== undefined ? ` 实际${Math.round(verdict.actualSec)}s` : "";
@@ -876,9 +908,15 @@ async function doPrefetch(songId: string, bucketId: string = DEFAULT_PREFETCH_BU
         }
         deadIds.add(cand.id);
         sf?.markUnplayable(cand.id); // 逐个记：出流侧换源/探测/判跳都读这份负缓存
+        // 2026-12-20：判死即清坏链 —— 仅当命中的候选 URL 就是库内持久化的 songs.url
+        // （避免把组内其他行的正常 url 清掉）；下次播放重新走换源/解析取链。
+        try {
+          sf?.clearDeadPersistedUrl?.(cand.id, net.url);
+          if (row?.id && row.id !== cand.id) sf?.clearDeadPersistedUrl?.(row.id, net.url);
+        } catch { /* 清链失败不影响判死结论 */ }
         log.info(
           `[prefetch] ${songId} cand=${cand.id} 完整性判死 reason=${verdict.reason}${act}${exp}` +
-            ` ⇒ 记无源负缓存（不登记预取）`,
+            `${verdict.detail ? ` (${verdict.detail})` : ""} ⇒ 记无源负缓存（不登记预取）`,
         );
         return "dead";
       }

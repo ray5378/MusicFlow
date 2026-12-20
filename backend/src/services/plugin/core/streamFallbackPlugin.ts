@@ -14,7 +14,7 @@ export const STREAM_FALLBACK_PLUGIN_ID = "core-stream-fallback";
 export const streamFallbackManifest: PluginManifest = {
   id: STREAM_FALLBACK_PLUGIN_ID,
   name: "换源兜底",
-  version: "1.0.0",
+  version: "1.1.0",
   type: "core",
   description:
     "播放原链失效(403/404/5xx)时自动在其它平台搜索同名同歌手的替代源并换链播放;候选与导入同套门禁核实(标题+歌手+专辑+时长)。本插件提供兜底开关与时长容差覆写,兜底逻辑本身在核心。",
@@ -23,6 +23,7 @@ export const streamFallbackManifest: PluginManifest = {
   configSchema: [
     { key: "enabled", label: "换源兜底", type: "switch", default: true, help: "开启后,播放时原链失效的歌曲自动搜索其它平台的替代源换链播放(候选过导入门禁)。关闭后原链失效即播放失败" },
     { key: "durationTolerance", label: "时长容差覆写(秒)", type: "number", default: 0, help: "兜底候选的时长差上限覆写(秒)。0 = 沿用「导入命中门禁」的时长容差;>0 时以本值为准(可比导入稍宽松)。标题/歌手/专辑维度始终与导入门禁一致,不可放宽" },
+    { key: "contentDurationTolerance", label: "内容身份时长容差(秒)", type: "number", default: 3, help: "换源候选整曲内容身份闸门的时长绝对差上限(秒):实际音频时长与期望差超过该值即拒绝该候选。默认 3(可配置)" },
   ],
   i18n: {
     en: {
@@ -37,6 +38,10 @@ export const streamFallbackManifest: PluginManifest = {
         durationTolerance: {
           label: "Duration tolerance override (seconds)",
           help: "Overrides the maximum duration difference allowed for fallback candidates (seconds). 0 = use the Import Match Gate tolerance; >0 uses this value (may be looser than import). Title/artist/album always follow the import gate and cannot be relaxed.",
+        },
+        contentDurationTolerance: {
+          label: "Content identity duration tolerance (seconds)",
+          help: "Maximum absolute duration difference for the full-audio content identity gate applied to fallback candidates (seconds). Default 3 (configurable).",
         },
       },
     },

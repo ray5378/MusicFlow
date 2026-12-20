@@ -1,18 +1,20 @@
 // ==================== 判官「中段缓冲」兜底（2026-10-27 二次补刀） ====================
 //
-// 事故（240 实测《纵身一跃》）：`minAudioKB` 是 settings 可调项，240 上被调到 **2048**。
+// 事故（240 实测《纵身一跃》）：`minAudioKB` 是可调项，240 上被调到 **2048**。
 // 上游给的是 972KB 的**真音频**（129kbps 的 60s 试听），按 2MB 阈值落进 too-small 分支，
 // 而我按 32kbps 地板算的硬下界（217s×4KB=868KB）**装得下它** ⇒ 按弱信号放行 ⇒ 照播
 // 60s 假歌。体积判据跟着可调项一起漂，光靠它必然漏掉「够小但内容仍不完整」的源。
 //
 // 本文件锁住修复后的语义：**≥64KB 的缓冲 music-metadata 解析是可靠的** —— 解析出
-// 真实时长且比基准短超判死线 ⇒ 照 preview 档判死；解析失败/解不出时长才保守放过。
+// 真实时长且与基准绝对差超判死线（双向）⇒ 照 preview 档判死；解析失败/解不出时长才保守放过。
+// 2026-12-20 起配置真源是 core-prefetch 插件行 config（不再写 settings 表）。
 // DATA_DIR 隔离由 vitest 的 tests/setup.ts 统一负责（每文件独立 SQLite 库）。
 import { beforeAll, afterAll, afterEach, describe, expect, it, vi } from "vitest";
 import { initDatabase, sqlite } from "../../../src/db/index.js";
+import { invalidatePluginCatalog } from "../../../src/plugins/registry.js";
+import { PREFETCH_PLUGIN_ID } from "../../../src/services/plugin/core/prefetch.js";
 import { judgePrefetchedBuffer } from "../../../src/services/source/prefetchCache.js";
 
-const KEY = "prefetch.settings";
 /** 240 生产实例的实际值（minAudioKB=2048）。 */
 const SETTINGS_240 = JSON.stringify({
   lookahead: 1,
@@ -48,11 +50,15 @@ function mp3Bytes(bytes: number): Buffer {
 
 beforeAll(() => {
   initDatabase();
+  const now = new Date().toISOString();
+  sqlite.prepare("DELETE FROM plugins WHERE name = ?").run(PREFETCH_PLUGIN_ID);
   sqlite
     .prepare(
-      "INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+      `INSERT INTO plugins (id, name, version, description, manifest, enabled, config, created_at, updated_at)
+       VALUES (?,?,?,?,?,?,?,?,?)`,
     )
-    .run(KEY, SETTINGS_240);
+    .run(PREFETCH_PLUGIN_ID, PREFETCH_PLUGIN_ID, "1.0.0", "", "{}", 1, SETTINGS_240, now, now);
+  invalidatePluginCatalog();
 });
 
 afterEach(() => {
@@ -61,7 +67,8 @@ afterEach(() => {
 });
 
 afterAll(() => {
-  sqlite.prepare("DELETE FROM settings WHERE key = ?").run(KEY);
+  sqlite.prepare("DELETE FROM plugins WHERE name = ?").run(PREFETCH_PLUGIN_ID);
+  invalidatePluginCatalog();
 });
 
 describe("minAudioKB=2048：972KB 的真实 60s 试听必须判死", () => {

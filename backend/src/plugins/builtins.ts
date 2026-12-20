@@ -18,7 +18,7 @@ import { db, sqlite, onDatabaseReady } from "../db/index.js";
 import { plugins } from "../db/schema.js";
 import { eq } from "drizzle-orm";
 import type { PluginManifest } from "./types.js";
-import { registerPlugin, listRegistered } from "./registry.js";
+import { registerPlugin, listRegistered, invalidatePluginCatalog } from "./registry.js";
 import { createLogger } from "../utils/logger.js";
 
 const log = createLogger("PLUGIN");
@@ -62,6 +62,7 @@ import { importGateManifest, importGatePlugin } from "../services/plugin/core/im
 import { streamFallbackManifest, streamFallbackPlugin } from "../services/plugin/core/streamFallbackPlugin.js";
 import { searchFallbackManifest, searchFallbackPlugin } from "../services/plugin/core/searchFallbackPlugin.js";
 import { preProbeManifest, preProbePlugin } from "../services/plugin/core/preProbe.js";
+import { prefetchManifest, prefetchPlugin, PREFETCH_PLUGIN_ID } from "../services/plugin/core/prefetch.js";
 // ---- playerPage(播放器页模块:客户端 / 群组,只读强制启用,不参与播放解析) ----
 import { clientPageManifest, clientPagePlugin } from "../services/plugin/playerPage/client.js";
 import { groupPageManifest, groupPagePlugin } from "../services/plugin/playerPage/group.js";
@@ -143,7 +144,13 @@ export const BUILTIN_CORE_PLUGINS: BuiltinPlugin[] = [
   { manifest: preProbeManifest, impl: preProbePlugin },
   // 搜索兜底:某源插件搜索空/报错时自动改用其它已启用源插件再试(config-only,逻辑在核心)。
   { manifest: searchFallbackManifest, impl: searchFallbackPlugin },
+  // 预取与完整性判官(2026-12-20):整张预取/判官配置卡片搬进插件,强制启用不可停用。
+  { manifest: prefetchManifest, impl: prefetchPlugin },
 ];
+
+/** 只读强制启用、不可停用的内置插件 id 集合(toggle 幂等置 1、种子行拉回 1)。
+ *  DLNA 等渲染器/播放器页模块另有专门集合;本次新增「预取与完整性判官」。 */
+export const BUILTIN_FORCE_ENABLED_IDS = new Set([PREFETCH_PLUGIN_ID]);
 
 /** All built-in plugins (any type). */
 export const BUILTIN_PLUGINS: BuiltinPlugin[] = [
@@ -242,6 +249,47 @@ export function runDefaultOffCleanupPluginMigration(now?: string): void {
   migrateDefaultOffCleanupPlugins(now ?? new Date().toISOString());
 }
 
+/** 旧 settings 键 prefetch.settings → core-prefetch 插件配置的一次性迁移(幂等)。
+ *  2026-12-20 整张「预取 + 判官」卡片搬进 core-prefetch 插件:升级部署若曾存过旧配置,
+ *  原样保留旧值搬进插件 config(不悄悄回默认);新部署直接用 manifest 默认值(8s/15s)。 */
+const PREFETCH_MIGRATION_FLAG = "plugin.prefetch.migrated.v1";
+const PREFETCH_LEGACY_KEYS = [
+  "lookahead", "concurrency", "budgetRatio", "deadlineSec", "stallSec", "entryTtlSec",
+  "maxAltSources", "integrityEnabled", "integrityDeltaSec", "integrityBitrateDeltaSec",
+  "minAudioKB", "precheckWaitMs",
+];
+function migrateLegacyPrefetchSettings(now: string): void {
+  try {
+    const done = sqlite.prepare(`SELECT value FROM settings WHERE key = ?`).get(PREFETCH_MIGRATION_FLAG) as any;
+    if (done?.value === "1") return;
+    const row = db.select().from(plugins).where(eq(plugins.name, PREFETCH_PLUGIN_ID)).get() as any;
+    if (!row) return;
+    const legacyRaw = sqlite.prepare(`SELECT value FROM settings WHERE key = ?`).get("prefetch.settings") as any;
+    if (legacyRaw?.value) {
+      try {
+        const legacy = JSON.parse(String(legacyRaw.value));
+        if (legacy && typeof legacy === "object" && !Array.isArray(legacy)) {
+          let cfg: Record<string, any> = {};
+          try { cfg = JSON.parse(row.config || "{}") || {}; } catch { cfg = {}; }
+          let touched = false;
+          for (const k of PREFETCH_LEGACY_KEYS) {
+            if (legacy[k] !== undefined && legacy[k] !== null) { cfg[k] = legacy[k]; touched = true; }
+          }
+          if (touched) {
+            db.update(plugins).set({ config: JSON.stringify(cfg), updatedAt: now }).where(eq(plugins.name, PREFETCH_PLUGIN_ID)).run();
+            invalidatePluginCatalog();
+            log.info("旧配置 prefetch.settings 已迁移进 core-prefetch 插件配置(保留旧值)");
+          }
+        }
+      } catch { /* 坏 JSON ⇒ 忽略,保持插件默认 */ }
+    }
+    sqlite.prepare(`INSERT INTO settings (key, value, updated_at) VALUES (?, '1', ?)
+      ON CONFLICT(key) DO UPDATE SET value = '1', updated_at = excluded.updated_at`).run(PREFETCH_MIGRATION_FLAG, now);
+  } catch (e: any) {
+    log.warn(`prefetch.settings 迁移失败(忽略): ${String(e?.message || e)}`);
+  }
+}
+
 export function seedPluginRows(): number {
   const now = new Date().toISOString();
   let inserted = 0;
@@ -256,8 +304,8 @@ export function seedPluginRows(): number {
     if (existing.has(manifest.id)) {
       if (builtinIds.has(manifest.id)) {
         const row = rowByName.get(manifest.id);
-        // 内置 playerPage 插件(客户端/群组)只读强制启用:升级时即使历史行被关过也拉回 1。
-        if (row && manifest.type === "playerPage" && !row.enabled) {
+        // 内置 playerPage / 预取判官插件只读强制启用:升级时即使历史行被关过也拉回 1。
+        if (row && (manifest.type === "playerPage" || BUILTIN_FORCE_ENABLED_IDS.has(manifest.id)) && !row.enabled) {
           db.update(plugins).set({ enabled: 1, updatedAt: now }).where(eq(plugins.name, manifest.id)).run();
         }
         if (row && row.manifest !== JSON.stringify(manifest)) {
@@ -281,12 +329,16 @@ export function seedPluginRows(): number {
         // hardcoded core paths and must be on by default, or importing a
         // playlist / daily recommend would silently stop working.
         enabled: manifest.defaultEnabled ? 1 : 0,
-        config: JSON.stringify(defaultConfigFor(manifest)),
+        // core-prefetch 播种空配置:字段缺省由 prefetchConfig 逐字段回落 env/默认,
+        // 保留部署期 env 覆盖能力(旧配置迁移会按需合并进显式字段);UI 配置弹窗
+        // 打开时按 manifest 默认值回填。
+        config: JSON.stringify(manifest.id === PREFETCH_PLUGIN_ID ? {} : defaultConfigFor(manifest)),
         createdAt: now,
         updatedAt: now,
       })
       .run();
     inserted++;
   }
+  migrateLegacyPrefetchSettings(now);
   return inserted;
 }

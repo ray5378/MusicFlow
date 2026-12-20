@@ -1,23 +1,26 @@
-// ==================== 预取与判官配置(settings 表,前端「媒体获取」页可调) ====================
+// ==================== 预取与完整性判官配置(core-prefetch 内置插件配置) ====================
 //
-// 用户 2026-10-12 拍板:「不要完全写死」—— 下一首内存预取的各档参数 + 完整性判官的
-// 两条判死线,全部暴露在「插件管理 → 媒体获取」页,改完即存即生效。
-//
-// 存储:settings 表单键 `prefetch.settings`(JSON 全量快照)。读走 getSetting
-// (5s TTL 内存缓存),setSetting 写后主动失效 —— UI 保存后下一首预取即按新值跑,
-// 无需重启。
-//
-// 读优先级(与 log.level 同范式):
-//   **settings 表(UI 保存过) > 环境变量 > 模块默认**。
-//   env 只在「从没在 UI 保存过」时兜底(兼容部署期注入);一旦 UI 保存过,该字段
-//   以 UI 为准 —— 避免「运维注入了 env、用户在 UI 改了没效果」的割裂。
+// 2026-12-20 用户拍板:原「插件管理 → 媒体获取」页手写的预取/判官卡片**整张搬进**
+// 内置核心插件 core-prefetch(config-only)。本模块是唯一读取门面:
+//   - 配置真源 = plugins 表 core-prefetch 行的 config(JSON),插件管理页由
+//     manifest.configSchema 自动渲染表单,即存即生效;
+//   - 原 settings 表键 `prefetch.settings` 只在升级时一次性迁移(见 builtins.ts
+//     migrateLegacyPrefetchSettings),之后不再读写(常量保留供迁移/测试引用);
+//   - env 只在配置里缺该字段时兜底(兼容部署期注入)。
 //
 // 边界:每个字段独立 clamp(单字段坏值/越界只回退那一个字段,不坏整包);
-// 整数字段四舍五入;PUT 为**合并**语义(只改带上来的字段,其余保持现值)。
+// 整数字段四舍五入;PUT/PATCH 合并语义(只改带上来的字段,其余保持现值)。
 
-import { getSetting, setSetting } from "../settings.js";
+import { eq } from "drizzle-orm";
+import { db } from "../../db/index.js";
+import { plugins } from "../../db/schema.js";
+import { getPluginConfig, invalidatePluginCatalog } from "../../plugins/registry.js";
+import {
+  PREFETCH_PLUGIN_ID,
+  prefetchManifest,
+} from "../plugin/core/prefetch.js";
 
-/** settings 表键。 */
+/** 旧设置键(仅升级迁移读取;运行时配置真源见 core-prefetch 插件 config)。 */
 export const PREFETCH_SETTINGS_KEY = "prefetch.settings";
 
 export interface PrefetchSettings {
@@ -37,9 +40,9 @@ export interface PrefetchSettings {
   maxAltSources: number;
   /** 完整性判官总开关。 */
   integrityEnabled: boolean;
-  /** metadata 真值路径判死线(秒):实际时长比曲库基准短超过这么多 ⇒ 判死。 */
+  /** metadata 真值路径判死线(秒):实际时长与曲库基准的绝对差超过这么多 ⇒ 判死。 */
   integrityDeltaSec: number;
-  /** 码率推算路径判死线(秒):duration 缺失时按 字节×8÷码率 推算,近似值 ⇒ 放宽档。 */
+  /** 码率推算路径判死线(秒):duration 缺失时按 字节×8÷码率 推算,近似值 ⇒ 独立放宽档。 */
   integrityBitrateDeltaSec: number;
   /** 音频文件的最小合理字节数(KB,低于此判 too-small)。 */
   minAudioKB: number;
@@ -54,11 +57,11 @@ interface NumSpec {
   max: number;
   def: number;
   int?: boolean;
-  /** 仅在 settings 无该字段时兜底读的 env 名(留空 = 无 env 兜底,直接用默认)。 */
+  /** 仅在配置缺该字段时兜底读的 env 名(留空 = 无 env 兜底,直接用默认)。 */
   env?: string;
 }
 
-/** 数值字段的取值范围/默认/env 兜底。UI 与后端共用这一份 clamp(前端也按同范围校验)。 */
+/** 数值字段的取值范围/默认/env 兜底。插件 manifest 的字段说明与本表保持同值。 */
 export const PREFETCH_NUM_SPECS: Record<string, NumSpec> = {
   // 2026-12-16 用户拍板：默认预取首数 2→1（只预取下一首）、默认并发 2→1（串行）。
   lookahead: { min: 1, max: 5, def: 1, int: true },
@@ -68,9 +71,10 @@ export const PREFETCH_NUM_SPECS: Record<string, NumSpec> = {
   stallSec: { min: 5, max: 300, def: 30, int: true },
   entryTtlSec: { min: 60, max: 3600, def: 600, int: true },
   maxAltSources: { min: 0, max: 8, def: 3, int: true },
-  integrityDeltaSec: { min: 1, max: 600, def: 15, int: true, env: "PREFETCH_INTEGRITY_DELTA_SEC" },
+  // 2026-12-20 用户拍板：判官时长绝对差默认值——元数据 15→8 秒，码率推算 80→15 秒。
+  integrityDeltaSec: { min: 1, max: 600, def: 8, int: true, env: "PREFETCH_INTEGRITY_DELTA_SEC" },
   integrityBitrateDeltaSec: {
-    min: 5, max: 1800, def: 80, int: true, env: "PREFETCH_INTEGRITY_DELTA_SEC_BITRATE",
+    min: 5, max: 1800, def: 15, int: true, env: "PREFETCH_INTEGRITY_DELTA_SEC_BITRATE",
   },
   minAudioKB: { min: 8, max: 4096, def: 64, int: true },
   // 上界 9000 是硬约束:playCurrent 外层 withTimeout 是 10s,这一闸必须严格小于它
@@ -83,11 +87,11 @@ function clamp(n: number, spec: NumSpec): number {
   return spec.int ? Math.round(v) : v;
 }
 
-/** 单字段求解:settings 值(有且合法) > env(配了且合法) > 默认。 */
-function resolveNum(key: string, fromSettings: unknown): number {
+/** 单字段求解:配置值(有且合法) > env(配了且合法) > 默认。 */
+function resolveNum(key: string, fromConfig: unknown): number {
   const spec = PREFETCH_NUM_SPECS[key];
-  if (fromSettings !== undefined && fromSettings !== null && fromSettings !== "") {
-    const n = Number(fromSettings);
+  if (fromConfig !== undefined && fromConfig !== null && fromConfig !== "") {
+    const n = Number(fromConfig);
     if (Number.isFinite(n)) return clamp(n, spec);
   }
   const envName = spec.env;
@@ -102,35 +106,58 @@ function resolveNum(key: string, fromSettings: unknown): number {
 }
 
 /**
- * 读当前生效配置。settings 无记录(或坏 JSON)⇒ 逐字段回落 env/默认。
- * 热路径每次预取读一次(getSetting 有 5s 缓存),成本可忽略。
+ * 读当前生效配置。插件行不存在/配置为空(测试或未注册场景)⇒ 逐字段回落 env/默认。
+ * 热路径每次预取读一次(getPluginConfig 有目录版本缓存),成本可忽略。
  */
 export function getPrefetchSettings(): PrefetchSettings {
-  let saved: Record<string, unknown> | null = null;
-  const raw = getSetting(PREFETCH_SETTINGS_KEY, "");
-  if (raw) {
-    try {
-      const parsed = JSON.parse(raw);
-      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) saved = parsed as Record<string, unknown>;
-    } catch {
-      /* 坏 JSON ⇒ 当作没保存过,回落 env/默认 */
-    }
-  }
+  let saved: Record<string, unknown> = {};
+  const cfg = getPluginConfig(PREFETCH_PLUGIN_ID);
+  if (cfg && typeof cfg === "object" && !Array.isArray(cfg)) saved = cfg as Record<string, unknown>;
   const out: Record<string, unknown> = {};
   for (const key of Object.keys(PREFETCH_NUM_SPECS)) {
-    out[key] = resolveNum(key, saved ? saved[key] : undefined);
+    out[key] = resolveNum(key, saved[key]);
   }
-  // 判官总开关:settings 布尔优先;无记录时 env PREFETCH_INTEGRITY_OFF=1 可整体关闭。
-  const integrityEnabled = saved && typeof saved.integrityEnabled === "boolean"
+  // 判官总开关:配置布尔优先;无记录时 env PREFETCH_INTEGRITY_OFF=1 可整体关闭。
+  const integrityEnabled = typeof saved.integrityEnabled === "boolean"
     ? saved.integrityEnabled
     : process.env.PREFETCH_INTEGRITY_OFF !== "1";
   return { ...(out as unknown as PrefetchSettings), integrityEnabled };
 }
 
+/** 写入 core-prefetch 插件行 config(不存在则补种一行,强制 enabled=1)。 */
+function writePrefetchPluginConfig(config: Record<string, unknown>): void {
+  const now = new Date().toISOString();
+  const row = db
+    .select({ id: plugins.id })
+    .from(plugins)
+    .where(eq(plugins.name, PREFETCH_PLUGIN_ID))
+    .get() as any;
+  if (row) {
+    db.update(plugins)
+      .set({ config: JSON.stringify(config), enabled: 1, updatedAt: now })
+      .where(eq(plugins.name, PREFETCH_PLUGIN_ID))
+      .run();
+  } else {
+    db.insert(plugins)
+      .values({
+        id: PREFETCH_PLUGIN_ID,
+        name: PREFETCH_PLUGIN_ID,
+        version: prefetchManifest.version,
+        description: prefetchManifest.description || "",
+        manifest: JSON.stringify(prefetchManifest),
+        enabled: 1,
+        config: JSON.stringify(config),
+        createdAt: now,
+        updatedAt: now,
+      })
+      .run();
+  }
+  invalidatePluginCatalog();
+}
+
 /**
- * 合并式保存:只改 patch 里带上来的字段(非 number 的数值字段/越界值忽略 —— 越界
- * 由前端同范围校验拦着,这里是后端侧的最后防线),其余保持现值。落库后即时生效。
- * 返回实际生效的全量配置,供调用方回读。
+ * 合并式保存:只改 patch 里带上来的字段(非数值/越界值由后端 clamp 兜底),其余保持现值。
+ * 落库后即时生效。返回实际生效的全量配置,供调用方回读。
  */
 export function setPrefetchSettings(patch: unknown): PrefetchSettings {
   const cur = getPrefetchSettings();
@@ -143,12 +170,16 @@ export function setPrefetchSettings(patch: unknown): PrefetchSettings {
     if (!Number.isFinite(n)) continue;
     (next as unknown as Record<string, unknown>)[key] = clamp(n, spec);
   }
-  setSetting(PREFETCH_SETTINGS_KEY, JSON.stringify(next));
-  return next;
+  // 保留插件 config 里可能存在的其它字段(未来字段向前兼容)。
+  let stored: Record<string, unknown> = {};
+  const rawCfg = getPluginConfig(PREFETCH_PLUGIN_ID);
+  if (rawCfg && typeof rawCfg === "object" && !Array.isArray(rawCfg)) stored = rawCfg;
+  writePrefetchPluginConfig({ ...stored, ...next });
+  return getPrefetchSettings();
 }
 
-/** 恢复默认(删记录 ⇒ 回落 env/模块默认)。供 UI「恢复默认」与测试复用。 */
+/** 恢复默认(把插件 config 清空 ⇒ 逐字段回落 env/模块默认)。供 UI「恢复默认」与测试复用。 */
 export function resetPrefetchSettings(): PrefetchSettings {
-  setSetting(PREFETCH_SETTINGS_KEY, "");
+  writePrefetchPluginConfig({});
   return getPrefetchSettings();
 }

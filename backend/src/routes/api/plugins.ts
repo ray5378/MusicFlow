@@ -43,7 +43,7 @@ import {
   uuidv4,
 } from "./shared.js";
 import { isQrActionMethod, withImageDataUrl } from "../../plugins/qrAction.js";
-import { BUILTIN_PLAYER_PAGE_IDS } from "../../plugins/builtins.js";
+import { BUILTIN_PLAYER_PAGE_IDS, BUILTIN_FORCE_ENABLED_IDS } from "../../plugins/builtins.js";
 // MA id 常量取 MA 配置层(非插件实现),避免核心直 import renderers/ 违反 check-core 规则B。
 import { MA_RENDERER_ID } from "../../services/ma/configStore.js";
 import { clearPluginNotices } from "../../plugins/notices.js";
@@ -217,7 +217,8 @@ app.put("/v1/plugins/:id/toggle", adminMiddleware, (c) => {
   // 状态开关不受影响,仍可整体停用。
   const builtinRenderer = BUILTIN_RENDERER_IDS.has(p.id) || BUILTIN_RENDERER_IDS.has(p.name);
   // 内置 playerPage 插件(客户端/群组)同样只读强制启用:幂等置 1。
-  const forcedOn = builtinRenderer || BUILTIN_PLAYER_PAGE_IDS.has(p.id) || BUILTIN_PLAYER_PAGE_IDS.has(p.name);
+  const forcedOn = builtinRenderer || BUILTIN_PLAYER_PAGE_IDS.has(p.id) || BUILTIN_PLAYER_PAGE_IDS.has(p.name)
+    || BUILTIN_FORCE_ENABLED_IDS.has(p.id) || BUILTIN_FORCE_ENABLED_IDS.has(p.name);
   const nextEnabled = forcedOn ? 1 : (p.enabled ? 0 : 1);
   db.update(plugins).set({ enabled: nextEnabled }).where(eq(plugins.id, p.id)).run();
   clearRecommendCache();

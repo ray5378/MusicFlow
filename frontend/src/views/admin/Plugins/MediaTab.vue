@@ -88,80 +88,6 @@
     </div>
   </el-card>
 
-  <el-card class="mf-card" shadow="never">
-    <template #header>
-      <div class="card-head">
-        <span class="card-title">{{ t('admin.plugins.prefetchSettings') }}</span>
-      </div>
-    </template>
-    <div class="mf-media">
-      <div class="mf-media-row">
-        <span class="field-hint">{{ t('admin.plugins.prefetchSettingsHint') }}</span>
-      </div>
-      <div class="mf-media-row">
-        <span class="mf-media-label">{{ t('admin.plugins.prefetchSectionPrefetch') }}</span>
-      </div>
-      <div class="mf-media-row">
-        <span class="mf-media-label">{{ t('admin.plugins.prefetchLookahead') }}</span>
-        <el-input-number v-model="prefetchSettings.lookahead" v-bind="specRange('lookahead')" size="small" controls-position="right" @change="savePrefetchSettings" />
-        <span class="field-hint">{{ t('admin.plugins.prefetchLookaheadHint') }}</span>
-      </div>
-      <div class="mf-media-row">
-        <span class="mf-media-label">{{ t('admin.plugins.prefetchConcurrency') }}</span>
-        <el-input-number v-model="prefetchSettings.concurrency" v-bind="specRange('concurrency')" size="small" controls-position="right" @change="savePrefetchSettings" />
-        <span class="field-hint">{{ t('admin.plugins.prefetchConcurrencyHint') }}</span>
-      </div>
-      <div class="mf-media-row">
-        <span class="mf-media-label">{{ t('admin.plugins.prefetchBudgetRatio') }}</span>
-        <el-input-number v-model="prefetchSettings.budgetRatio" v-bind="specRange('budgetRatio')" size="small" controls-position="right" @change="savePrefetchSettings" />
-        <span class="field-hint">{{ t('admin.plugins.prefetchBudgetRatioHint') }}</span>
-      </div>
-      <div class="mf-media-row">
-        <span class="mf-media-label">{{ t('admin.plugins.prefetchDeadlineSec') }}</span>
-        <el-input-number v-model="prefetchSettings.deadlineSec" v-bind="specRange('deadlineSec')" size="small" controls-position="right" @change="savePrefetchSettings" />
-        <span class="field-hint">{{ t('admin.plugins.prefetchDeadlineSecHint') }}</span>
-      </div>
-      <div class="mf-media-row">
-        <span class="mf-media-label">{{ t('admin.plugins.prefetchStallSec') }}</span>
-        <el-input-number v-model="prefetchSettings.stallSec" v-bind="specRange('stallSec')" size="small" controls-position="right" @change="savePrefetchSettings" />
-        <span class="field-hint">{{ t('admin.plugins.prefetchStallSecHint') }}</span>
-      </div>
-      <div class="mf-media-row">
-        <span class="mf-media-label">{{ t('admin.plugins.prefetchEntryTtlSec') }}</span>
-        <el-input-number v-model="prefetchSettings.entryTtlSec" v-bind="specRange('entryTtlSec')" size="small" controls-position="right" @change="savePrefetchSettings" />
-        <span class="field-hint">{{ t('admin.plugins.prefetchEntryTtlSecHint') }}</span>
-      </div>
-      <div class="mf-media-row">
-        <span class="mf-media-label">{{ t('admin.plugins.prefetchMaxAltSources') }}</span>
-        <el-input-number v-model="prefetchSettings.maxAltSources" v-bind="specRange('maxAltSources')" size="small" controls-position="right" @change="savePrefetchSettings" />
-        <span class="field-hint">{{ t('admin.plugins.prefetchMaxAltSourcesHint') }}</span>
-      </div>
-      <div class="mf-media-row">
-        <span class="mf-media-label">{{ t('admin.plugins.prefetchSectionJudge') }}</span>
-      </div>
-      <div class="mf-media-row">
-        <span class="mf-media-label">{{ t('admin.plugins.prefetchIntegrityEnabled') }}</span>
-        <el-switch v-model="prefetchSettings.integrityEnabled" @change="savePrefetchSettings" />
-        <span class="field-hint">{{ t('admin.plugins.prefetchIntegrityEnabledHint') }}</span>
-      </div>
-      <div class="mf-media-row">
-        <span class="mf-media-label">{{ t('admin.plugins.prefetchIntegrityDeltaSec') }}</span>
-        <el-input-number v-model="prefetchSettings.integrityDeltaSec" v-bind="specRange('integrityDeltaSec')" size="small" controls-position="right" @change="savePrefetchSettings" />
-        <span class="field-hint">{{ t('admin.plugins.prefetchIntegrityDeltaSecHint') }}</span>
-      </div>
-      <div class="mf-media-row">
-        <span class="mf-media-label">{{ t('admin.plugins.prefetchIntegrityBitrateDeltaSec') }}</span>
-        <el-input-number v-model="prefetchSettings.integrityBitrateDeltaSec" v-bind="specRange('integrityBitrateDeltaSec')" size="small" controls-position="right" @change="savePrefetchSettings" />
-        <span class="field-hint">{{ t('admin.plugins.prefetchIntegrityBitrateDeltaSecHint') }}</span>
-      </div>
-      <div class="mf-media-row">
-        <span class="mf-media-label">{{ t('admin.plugins.prefetchMinAudioKB') }}</span>
-        <el-input-number v-model="prefetchSettings.minAudioKB" v-bind="specRange('minAudioKB')" size="small" controls-position="right" @change="savePrefetchSettings" />
-        <span class="field-hint">{{ t('admin.plugins.prefetchMinAudioKBHint') }}</span>
-      </div>
-    </div>
-  </el-card>
-
   <!-- 起播 TTFB 金丝雀探针(默认关;开不开用户定,开启需先钉死一首网络源歌曲) -->
   <el-card class="mf-card" shadow="never">
     <template #header>
@@ -241,9 +167,6 @@ defineProps<{
   streamSourcePriority: string[];
   availableStreamSources: any[];
   onStreamPriorityChange: (v: string[]) => void;
-  prefetchSettings: any;
-  specRange: (k: string) => { min: number; max: number; step: number };
-  savePrefetchSettings: () => void;
   probeSettings: any;
   savingProbe: boolean;
   onProbeToggle: (val: any) => void;

@@ -158,15 +158,6 @@ export {
   listAvailableStreamSources,
 } from "../../services/source/online/streamSourcePriority.js";
 
-// 预取与判官运行时配置(settings 表,媒体获取页读写):下一首内存预取各档参数 +
-// 完整性判官两条判死线。读优先级 settings>env>默认,PUT 合并语义,即存即生效。
-export {
-  getPrefetchSettings,
-  setPrefetchSettings,
-  resetPrefetchSettings,
-  PREFETCH_NUM_SPECS,
-} from "../../services/source/prefetchConfig.js";
-
 // 起播 TTFB 金丝雀探针(settings 表,媒体获取页开关,默认关):配置读写 + 运行快照
 // + 「开启即探一次」。金丝雀定位/三条卫生条件见 services/source/streamProbe.ts 头部。
 export {

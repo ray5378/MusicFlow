@@ -447,24 +447,6 @@ const streamSourcePriority = ref<string[]>([]);
 const availableStreamSources = ref<Array<{ value: string; label: string }>>([]);
 const savingStreamPriority = ref(false);
 
-// ---- 预取与判定参数(下一首内存预取 + 试听片段完整性判定;settings 存储,即存即生效) ----
-const prefetchSettings = reactive({
-  lookahead: 1,
-  concurrency: 1,
-  budgetRatio: 0.5,
-  deadlineSec: 120,
-  stallSec: 30,
-  entryTtlSec: 600,
-  maxAltSources: 3,
-  integrityEnabled: true,
-  integrityDeltaSec: 15,
-  integrityBitrateDeltaSec: 80,
-  minAudioKB: 64,
-});
-/** 后端下发的取值范围(min/max/int),输入框按同一把尺子钳制 —— 前后端不各写一套。 */
-const prefetchSpecs = ref<Record<string, { min: number; max: number; def: number; int?: boolean }>>({});
-const savingPrefetch = ref(false);
-
 // ---- 起播 TTFB 金丝雀探针(默认关;settings 存储,即存即切;开启需先钉死一首网络源歌曲) ----
 const probeSettings = reactive({ enabled: false, songId: "" });
 const probeSnapshot = ref<any>(null);
@@ -500,13 +482,6 @@ const probeStatusText = computed(() => {
   }
   return t('admin.plugins.probeNoData');
 });
-
-/** el-input-number 的 min/max/step(整数步长 1,小数 0.1);specs 未就绪时放宽不拦。 */
-function specRange(k: string): { min: number; max: number; step: number } {
-  const s = prefetchSpecs.value[k];
-  if (!s) return { min: 0, max: 9999, step: 1 };
-  return { min: s.min, max: s.max, step: s.int ? 1 : 0.1 };
-}
 
 // ---- health ----
 const healthMap = ref<Record<string, any>>({});
@@ -1447,13 +1422,6 @@ async function loadMediaSettings() {
     const p = await api.get("/rest/api/v1/playback-sources/settings");
     if (Array.isArray(p.data?.priority)) streamSourcePriority.value = p.data.priority;
     if (Array.isArray(p.data?.available)) availableStreamSources.value = p.data.available;
-    // 预取与判定参数:与歌词/封面同一批次加载(specs 供输入框按同范围钳制)。
-    const pf = await api.get("/rest/api/v1/playback-sources/prefetch-settings");
-    if (pf.data) {
-      const { specs, ...rest } = pf.data;
-      Object.assign(prefetchSettings, rest);
-      if (specs) prefetchSpecs.value = specs;
-    }
     // 起播 TTFB 探针开关(默认关):与预取参数同一批次加载,附带运行快照。
     await loadProbeSettings();
   } catch { /* 后端旧版本无此端点时保持默认 */ }
@@ -1486,20 +1454,6 @@ async function saveStreamSourcePriority(): Promise<boolean> {
     return false;
   } finally {
     savingStreamPriority.value = false;
-  }
-}
-
-/** 预取/判官参数:改动即存(与开关/列表同一即时保存范式),后端按 specs 钳制。 */
-async function savePrefetchSettings(): Promise<boolean> {
-  savingPrefetch.value = true;
-  try {
-    await api.put("/rest/api/v1/playback-sources/prefetch-settings", { ...prefetchSettings });
-    return true;
-  } catch (e: any) {
-    ElMessage.error(e?.response?.data?.error || t('admin.plugins.prefetchSaveFailed'));
-    return false;
-  } finally {
-    savingPrefetch.value = false;
   }
 }
 
@@ -1578,17 +1532,16 @@ async function onPickProbeSong(row: any): Promise<void> {
   await saveProbeSettings();
 }
 
-/** 一次性保存「歌词获取」+「封面获取」+「播放来源优先级」+「预取与判定参数」。 */
+/** 一次性保存「歌词获取」+「封面获取」+「播放来源优先级」(预取/判官参数改在 core-prefetch 插件配置弹窗)。 */
 async function saveAllMedia() {
   savingMedia.value = true;
-  const [a, b, c, d] = await Promise.all([
+  const [a, b, c] = await Promise.all([
     saveMediaSettings("lyrics"),
     saveMediaSettings("covers"),
     saveStreamSourcePriority(),
-    savePrefetchSettings(),
   ]);
   savingMedia.value = false;
-  if (a && b && c && d) ElMessage.success(t('admin.plugins.mediaSaved'));
+  if (a && b && c) ElMessage.success(t('admin.plugins.mediaSaved'));
 }
 
 async function startBackfill(kind: "lyrics" | "covers") {
@@ -1797,9 +1750,6 @@ const mediaCtx = computed(() => ({
   streamSourcePriority: streamSourcePriority.value,
   availableStreamSources: availableStreamSources.value,
   onStreamPriorityChange,
-  prefetchSettings,
-  specRange,
-  savePrefetchSettings,
   probeSettings,
   savingProbe: savingProbe.value,
   onProbeToggle,

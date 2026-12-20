@@ -78,6 +78,7 @@ export const PLUGIN_CAPABILITIES = [
   "streamFallback", // 换源兜底:播放原链失效时搜索替代源换链(config-only 插件,逻辑在核心)
   "searchFallback", // 搜索兜底:插件搜索空/报错时核心改用其它已启用源插件再试(config-only,逻辑在核心)
   "preProbe",       // 预探测:提前扫出"接下来 N 首已确认可播"的歌(config-only 插件,逻辑在核心)
+  "prefetchJudge",  // 预取与完整性判官:整张预取卡片搬进 core-prefetch 插件(config-only,逻辑在核心;强制启用)
   "playPreference", // 播放优选:首选 Local + local 失败回退平台
   "playerPage",     // 播放器页模块声明(模块 schema + 归一化行;不参与播放解析)
 ] as const;
@@ -94,6 +95,7 @@ export const BUILTIN_ONLY_CAPABILITIES: readonly PluginCapability[] = [
   "streamFallback",
   "searchFallback",
   "preProbe",
+  "prefetchJudge",
   "playPreference",
   "playerPage",
 ];

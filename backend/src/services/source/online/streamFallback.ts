@@ -30,17 +30,52 @@ import { resolvePreferredSong } from "../preferredSource.js";
 import { getEffectiveBaseUrl } from "../../baseUrl.js";
 import { getStreamSourcePriority } from "./streamSourcePriority.js";
 import { createLogger } from "../../../utils/logger.js";
+import { fetchWholeSongBuffered } from "../bufferedFetch.js";
+import { inspectAudioIdentityBuffer, AUDIO_IDENTITY_DURATION_TOLERANCE_SEC } from "../audioIdentity.js";
 
 const log = createLogger("StreamFallback");
 
-/** 读取换源兜底配置(core-stream-fallback 内置插件):enabled 总开关 + 时长容差覆写。 */
-function getFallbackConfig(): { enabled: boolean; durationTolerance: number } {
+/** 读取换源兜底配置(core-stream-fallback 内置插件):enabled 总开关 + 元数据时长容差覆写
+ *  + 内容身份闸门时长容差(默认 3 秒,可配)。 */
+function getFallbackConfig(): { enabled: boolean; durationTolerance: number; contentDurationTolerance: number } {
   const cfg = (getPluginConfig(STREAM_FALLBACK_PLUGIN_ID) || {}) as Record<string, unknown>;
   const tol = Number(cfg.durationTolerance);
+  const ctol = Number(cfg.contentDurationTolerance);
   return {
     enabled: cfg.enabled !== false,
     durationTolerance: Number.isFinite(tol) && tol > 0 ? tol : 0,
+    contentDurationTolerance:
+      Number.isFinite(ctol) && ctol >= 0 ? ctol : AUDIO_IDENTITY_DURATION_TOLERANCE_SEC,
   };
+}
+
+/** 换源候选内容身份闸门(2026-12-20):probe 通过后抓整曲字节跑统一音频身份校验
+ *  (标签标题+歌手强校验、时长绝对差 ≤ 容差;标签缺失/解析失败放行)。只在有明确
+ *  矛盾证据时拒绝;下载失败/预算不足不误杀(按 probe 口径接受,交给后续判官)。 */
+async function candidatePassesContentIdentity(
+  url: string,
+  want: { title?: string | null; artist?: string | null; album?: string | null; durationSec?: number | null },
+  toleranceSec: number,
+  budgetMs: number,
+): Promise<boolean> {
+  const budget = Math.min(Math.max(budgetMs, 0), 6000);
+  if (budget <= 0) return true;
+  let buf: Buffer | null = null;
+  try {
+    const r = await fetchWholeSongBuffered(url, {}, {
+      retries: 0,
+      deadlineMs: budget,
+      stallMs: Math.min(2500, budget),
+    });
+    if (r.ok) buf = r.buf;
+  } catch { /* 抓流异常不误杀 */ }
+  if (!buf) return true;
+  const res = await inspectAudioIdentityBuffer(buf, want, { durationToleranceSec: toleranceSec });
+  if (!res.ok) {
+    log.info(`换源候选内容身份不符 ⇒ 拒绝 url=${url.slice(0, 96)} reason=${res.reason} ${res.detail || ""}`);
+    return false;
+  }
+  return true;
 }
 
 // Bounded in-memory caches. Both grow with every web song played, so enforce a
@@ -330,7 +365,17 @@ async function tryPrioritySearchProvider(
       break;
     }
     const outcome = await probe(url, left);
-    if (outcome === "ok") return { url, source: cand.source };
+    if (outcome === "ok") {
+      const gateLeft = leftMs(ctx.deadline, ctx.timeoutMs);
+      const okContent = await candidatePassesContentIdentity(
+        url,
+        { title: ctx.title, artist: ctx.artist, album: ctx.album, durationSec: ctx.duration > 0 ? ctx.duration : 0 },
+        getFallbackConfig().contentDurationTolerance,
+        gateLeft,
+      );
+      if (okContent) return { url, source: cand.source };
+      continue;
+    }
     if (outcome === "transient") flags.sawTransient = true;
   }
   return null;
@@ -368,7 +413,17 @@ async function tryPriorityResolveStream(
     return null;
   }
   const outcome = await probe(url, left);
-  if (outcome === "ok") return { url, source: manifest.id };
+  if (outcome === "ok") {
+    const gateLeft = leftMs(ctx.deadline, ctx.timeoutMs);
+    const okContent = await candidatePassesContentIdentity(
+      url,
+      { title: ctx.title, artist: ctx.artist, album: ctx.album, durationSec: ctx.duration > 0 ? ctx.duration : 0 },
+      getFallbackConfig().contentDurationTolerance,
+      gateLeft,
+    );
+    if (okContent) return { url, source: manifest.id };
+    return null;
+  }
   if (outcome === "transient") flags.sawTransient = true;
   return null;
 }
@@ -522,8 +577,17 @@ export async function findFallbackStream(
     const url = configured.provider.streamUrl(configured.config, cand);
     const outcome = await probe(url, left);
     if (outcome === "ok") {
-      setFallback(songId, url);
-      return { url, source: cand.source };
+      const okContent = await candidatePassesContentIdentity(
+        url,
+        { title, artist, album, durationSec: duration > 0 ? duration : 0 },
+        fbCfg.contentDurationTolerance,
+        leftMs(deadline, timeoutMs),
+      );
+      if (okContent) {
+        setFallback(songId, url);
+        return { url, source: cand.source };
+      }
+      continue;
     }
     if (outcome === "transient") sawTransient = true;
   }
@@ -572,8 +636,17 @@ export async function findFallbackStream(
     }
     const outcome = await probe(url, pLeft);
     if (outcome === "ok") {
-      setFallback(songId, url);
-      return { url, source: manifest.id };
+      const okContent = await candidatePassesContentIdentity(
+        url,
+        { title, artist, album, durationSec: duration > 0 ? duration : 0 },
+        fbCfg.contentDurationTolerance,
+        leftMs(deadline, timeoutMs),
+      );
+      if (okContent) {
+        setFallback(songId, url);
+        return { url, source: manifest.id };
+      }
+      continue;
     }
     if (outcome === "transient") sawTransient = true;
   }
@@ -674,6 +747,38 @@ export function clearFallbackCache(songId?: string) {
  * 判据是完整字节跑出来的硬结论，不是一次抖动；又不锁死太久：平台版权/VIP/试听
  * 策略会变，过期后自动复活重探。
  */
+/**
+ * 判官判死后清掉库里的赃直链(2026-12-20):仅当 songs.url 仍等于刚才判死的那条
+ * URL 才清(清空 url + 删除 extra.streamSource),让下次解析走换源重新取链;
+ * 不删歌曲行、不动 provider/source/remoteId 等去重指纹字段。
+ */
+export function clearDeadPersistedUrl(songId: string, deadUrl: string): boolean {
+  if (!songId || !deadUrl) return false;
+  try {
+    const row = db
+      .select({ url: songs.url, sourceData: songs.sourceData })
+      .from(songs)
+      .where(eq(songs.id, songId))
+      .get() as any;
+    if (!row || row.url !== deadUrl) return false;
+    let sd: any = {};
+    let sourceChanged = false;
+    try { sd = JSON.parse(row.sourceData || "{}") || {}; } catch { sd = {}; }
+    if (sd.extra && typeof sd.extra === "object" && "streamSource" in sd.extra) {
+      delete sd.extra.streamSource;
+      sourceChanged = true;
+    }
+    db.update(songs)
+      .set({ url: "", ...(sourceChanged ? { sourceData: JSON.stringify(sd) } : {}) })
+      .where(eq(songs.id, songId))
+      .run();
+    log.info(`判死赃直链已清除 song=${songId} url=${deadUrl.slice(0, 96)}`);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function markUnplayable(songId: string, opts?: { ttlMs?: number }): void {
   if (!songId) return;
   const ttlMs = opts?.ttlMs && opts.ttlMs > 0 ? opts.ttlMs : negativeTtlMs;

@@ -7,9 +7,10 @@
 //   ④ 五道闸门各自生效(不做无意义的预取);
 //   ⑤ 取流失败全静默(不抛、不写 streamFallback 可播性缓存);
 //   ⑥ 出流与预取对同一首歌推导出完全相同的 url + headers;
-//   ⑦ 完整性判官:试听片段(实际时长比曲库基准短 >15s)/假成功(HTML 错误页)/过小文件
-//      ⇒ 不登记预取 + 记无源负缓存;无基准/差值 ≤15s/开关关闭 ⇒ 一律放过。
-//      码率推算路径(duration 缺失,ogg 等)判死线单独放宽到 80s(推算是近似值,防误杀)。
+//   ⑦ 完整性判官:试听片段/假成功(HTML 错误页)/过小文件/标签身份矛盾
+//      ⇒ 不登记预取 + 记无源负缓存(命中持久化坏链时清 songs.url);
+//      无基准/标签缺失/差值未超判死线/开关关闭 ⇒ 一律放过。
+//      2026-12-20 起双向绝对差:metadata 默认 8s、码率推算默认 15s(可配)。
 //   ⑧ 判官组内换源:首选行判死 ⇒ 试同组其他网络源(双写索引),全部判死才把队列行
 //      也标负缓存(judgePlayable 按队列行 id 判跳);有候选没评估 ⇒ 不标队列行。
 //   ⑨ 配置走 settings(UI「媒体获取」页保存即生效):enabled/lookahead/maxAltSources/delta。
@@ -87,12 +88,19 @@ vi.mock("../../src/services/plugin/core/playPreference.js", async (importOrigina
 // fail=true 模拟「magic 认音频但 metadata 解析失败」——判官须保守放过。
 // duration=0 且 bitrate>0 ⇒ 模拟 ogg 等「duration 缺失、只有码率」的容器（规则 6 兜底路径）。
 // queue 非空 ⇒ 按调用序逐次返回（换源测试用：第一个候选判死、第二个放过）。
-const mm = vi.hoisted(() => ({ duration: 200, fail: false, bitrate: 0, queue: [] as number[] }));
+const mm = vi.hoisted(() => ({
+  duration: 200, fail: false, bitrate: 0, queue: [] as number[],
+  title: "", artist: "", album: "",
+}));
 vi.mock("music-metadata", () => ({
   parseBuffer: async () => {
     if (mm.fail) throw new Error("mock parse failure");
     const d = mm.queue.length > 0 ? (mm.queue.shift() as number) : mm.duration;
-    return { format: { duration: d, bitrate: mm.bitrate, container: "flac" }, common: {} };
+    const common: Record<string, string> = {};
+    if (mm.title) common.title = mm.title;
+    if (mm.artist) common.artist = mm.artist;
+    if (mm.album) common.album = mm.album;
+    return { format: { duration: d, bitrate: mm.bitrate, container: "flac" }, common };
   },
 }));
 
@@ -206,6 +214,13 @@ beforeEach(() => {
   mm.fail = false;
   mm.bitrate = 0;
   mm.queue = [];
+  mm.title = "";
+  mm.artist = "";
+  mm.album = "";
+  // 判死清坏链会改写 songs.url/source_data:每用例回到初始种子状态,避免跨用例污染。
+  sqlite.prepare("UPDATE songs SET url = ?, source_data = NULL WHERE id = ?").run(ROW_G_WEB.url, ROW_G_WEB.id);
+  sqlite.prepare("UPDATE songs SET url = ?, source_data = NULL WHERE id = ?").run(null, ROW_WEB.id);
+  sqlite.prepare("DELETE FROM songs WHERE id IN ('pf-dead-url','pf-keep-url')").run();
 });
 
 afterEach(() => {
@@ -511,8 +526,8 @@ describe("⑦ 完整性判官", () => {
     expect(getCachedPlayability(ROW_W.id)).toBe("unplayable"); // 负缓存已写
   });
 
-  it("(b) 差值 ≤15s 放过(190 vs 200):正常登记", async () => {
-    mm.duration = 190;
+  it("(b) 差值 ≤8s 放过(193 vs 200):正常登记", async () => {
+    mm.duration = 193;
     await prefetchSong(ROW_W.id);
     await quiesce();
     expect(prefetchHit(ROW_W.id)).not.toBeNull();
@@ -596,31 +611,37 @@ describe("⑦ 完整性判官", () => {
   });
 });
 
-// ==================== ⑦-K 判官单元:两条判死线(metadata 15s / 码率推算 80s) ====================
+// ==================== ⑦-K 判官单元:两条判死线(metadata 8s / 码率推算 15s) ====================
 describe("⑦-K 判官单元:两条判死线", () => {
   // 与 fetch stub 的 ok 模式同款假数据(合法 flac 头 + 128KB);parseBuffer 被 mock,内容不参与判定。
   const buf = Buffer.concat([Buffer.from("fLaC", "latin1"), Buffer.alloc(128 * 1024, 0)]);
   const BYTES = buf.length; // 131076
 
-  it("metadata 真值路径:差 16s 判死 / 差 14s 放过(线=15s)", async () => {
-    mm.duration = 184; mm.bitrate = 0;
+  it("metadata 真值路径:差 9s 判死 / 差 7s 放过(线=8s,双向)", async () => {
+    mm.duration = 191; mm.bitrate = 0; // |191-200|=9 > 8
     const dead = await judgePrefetchedBuffer(buf, 200);
     expect(dead.dead).toBe(true);
     expect(dead.reason).toBe("preview");
     expect(dead.via).toBe("metadata");
-    mm.duration = 186;
+    mm.duration = 193; // 差 7 ≤ 8 ⇒ 放过
     const ok = await judgePrefetchedBuffer(buf, 200);
     expect(ok.dead).toBe(false);
   });
 
-  it("码率推算路径:差 79s 放过 / 差 81s 判死(线=80s,比 metadata 宽一档)", async () => {
-    // actual ≈ BYTES*8/bitrate:bitrate=BYTES*8/121 ⇒ actual≈121s,差 79s(<80) ⇒ 放过。
-    mm.duration = 0; mm.bitrate = Math.round((BYTES * 8) / 121);
+  it("metadata 真值路径双向:偏长差 9s 同样判死", async () => {
+    mm.duration = 209; mm.bitrate = 0;
+    const v = await judgePrefetchedBuffer(buf, 200);
+    expect(v.dead).toBe(true);
+    expect(v.reason).toBe("preview");
+    expect(v.via).toBe("metadata");
+  });
+
+  it("码率推算路径:差 14s 放过 / 差 16s 判死(线=15s,比 metadata 宽一档)", async () => {
+    mm.duration = 0; mm.bitrate = Math.round((BYTES * 8) / 186); // actual≈186s,差14 ≤15
     const ok = await judgePrefetchedBuffer(buf, 200);
     expect(ok.dead).toBe(false);
     expect(ok.via).toBe("bitrate");
-    // bitrate=BYTES*8/119 ⇒ actual≈119s,差 81s(>80) ⇒ 判死。
-    mm.bitrate = Math.round((BYTES * 8) / 119);
+    mm.bitrate = Math.round((BYTES * 8) / 184); // actual≈184s,差16 >15
     const dead = await judgePrefetchedBuffer(buf, 200);
     expect(dead.dead).toBe(true);
     expect(dead.reason).toBe("preview");
@@ -636,17 +657,17 @@ describe("⑦-K 判官单元:两条判死线", () => {
     expect(v.via).toBe("bitrate");
   });
 
-  it("同一条数据两条线互不干扰:差 30s 时 metadata 判死、码率推算放过", async () => {
-    mm.duration = 170; mm.bitrate = 0; // metadata:差 30s > 15s ⇒ 判死
+  it("同一条数据两条线互不干扰:差 12s 时 metadata 判死、码率推算放过", async () => {
+    mm.duration = 188; mm.bitrate = 0; // metadata:差 12s > 8s ⇒ 判死
     expect((await judgePrefetchedBuffer(buf, 200)).dead).toBe(true);
-    mm.duration = 0; mm.bitrate = Math.round((BYTES * 8) / 170); // 码率:actual≈170s,差 30s < 80s ⇒ 放过
+    mm.duration = 0; mm.bitrate = Math.round((BYTES * 8) / 188); // 码率:actual≈188s,差 12s ≤ 15s ⇒ 放过
     expect((await judgePrefetchedBuffer(buf, 200)).dead).toBe(false);
   });
 });
 
 // ==================== ⑦-L 码率推算路径的端到端(预取入口) ====================
 describe("⑦-L 码率推算路径端到端", () => {
-  it("(j) duration 缺失 + 码率推算出 30s(差 170s > 80s):判死 + 负缓存", async () => {
+  it("(j) duration 缺失 + 码率推算出 30s(差 170s > 15s):判死 + 负缓存", async () => {
     mm.duration = 0;
     mm.bitrate = Math.round((131076 * 8) / 30); // actual≈30s
     await prefetchSong(ROW_W.id);
@@ -656,13 +677,91 @@ describe("⑦-L 码率推算路径端到端", () => {
     expect(getCachedPlayability(ROW_W.id)).toBe("unplayable");
   });
 
-  it("(k) 码率推算差 30s(>15s 但 <80s):不判死,正常登记(放宽档的核心回归)", async () => {
+  it("(k) 码率推算差 12s(>8s 的 metadata 线但 ≤15s 码率线):不判死,正常登记(放宽档的核心回归)", async () => {
     mm.duration = 0;
-    mm.bitrate = Math.round((131076 * 8) / 170); // actual≈170s,差 30s
+    mm.bitrate = Math.round((131076 * 8) / 188); // actual≈188s,差 12s
     await prefetchSong(ROW_W.id);
     await quiesce();
     expect(prefetchHit(ROW_W.id)).not.toBeNull();
     expect(getCachedPlayability(ROW_W.id)).toBe("unknown");
+  });
+});
+
+// ==================== ⑦-I 标签身份判定 + 判死清坏链 ====================
+describe("⑦-I 标签身份判定 + 判死清坏链", () => {
+  const BUF = Buffer.concat([Buffer.from("fLaC", "latin1"), Buffer.alloc(128 * 1024, 0)]);
+  it("(a) 标题标签矛盾 ⇒ identity 判死(field=title)", async () => {
+    mm.duration = 233; mm.bitrate = 0;
+    mm.title = "未知"; mm.artist = "容祖儿";
+    const v = await judgePrefetchedBuffer(BUF, 233, { title: "不潮不用花钱", artist: "林俊杰" });
+    expect(v.dead).toBe(true);
+    expect(v.reason).toBe("identity");
+    expect(v.identity).toEqual({ field: "title", expected: "不潮不用花钱", actual: "未知" });
+  });
+  it("(b) 标题一致、歌手矛盾 ⇒ identity 判死(field=artist)", async () => {
+    mm.duration = 233; mm.bitrate = 0;
+    mm.title = "未知"; mm.artist = "容祖儿";
+    const v = await judgePrefetchedBuffer(BUF, 233, { title: "未知", artist: "林俊杰" });
+    expect(v.dead).toBe(true);
+    expect(v.reason).toBe("identity");
+    expect(v.identity?.field).toBe("artist");
+  });
+  it("(c) 缺标签放行(有期望但音频无标签)", async () => {
+    mm.duration = 233; mm.bitrate = 0;
+    mm.title = ""; mm.artist = "";
+    const v = await judgePrefetchedBuffer(BUF, 233, { title: "不潮不用花钱", artist: "林俊杰" });
+    expect(v.dead).toBe(false);
+  });
+  it("(d) 标题说明性括号放宽:库标题带电视剧插曲后缀,标签主标题 ⇒ 通过", async () => {
+    mm.duration = 233; mm.bitrate = 0;
+    mm.title = "不潮不用花钱"; mm.artist = "林俊杰";
+    const v = await judgePrefetchedBuffer(BUF, 233, {
+      title: "不潮不用花钱（电视剧《乌鸦嘴妙女郎》插曲）", artist: "林俊杰",
+    });
+    expect(v.dead).toBe(false);
+  });
+  it("(e) 版本括号保留:库标题 Live 版,标签录音室版 ⇒ identity 判死", async () => {
+    mm.duration = 233; mm.bitrate = 0;
+    mm.title = "夜曲"; mm.artist = "周杰伦";
+    const v = await judgePrefetchedBuffer(BUF, 233, { title: "夜曲 (Live)", artist: "周杰伦" });
+    expect(v.dead).toBe(true);
+    expect(v.reason).toBe("identity");
+    expect(v.identity?.field).toBe("title");
+  });
+  it("(f) 判死清坏链:命中的候选 URL == 持久化 songs.url 时清 url + 删 extra.streamSource", async () => {
+    const id = "pf-dead-url";
+    sqlite.prepare("DELETE FROM songs WHERE id = ?").run(id);
+    sqlite.prepare(
+      "INSERT INTO songs (id, title, artist, path, type, size, duration, suffix, url, source_data) VALUES (?,?,?,?,?,?,?,?,?,?)",
+    ).run(id, "t", "a", "web:plugin:dead", "web", 0, 200, "mp3", "http://up.example/dead.mp3",
+      JSON.stringify({ extra: { streamSource: "lx-source", content_id: "x" } }));
+    mm.duration = 30; mm.bitrate = 0; mm.title = ""; mm.artist = "";
+    await prefetchSong(id);
+    await quiesce();
+    expect(prefetchHit(id)).toBeNull();
+    expect(getCachedPlayability(id)).toBe("unplayable");
+    const row = sqlite.prepare("SELECT url, source_data FROM songs WHERE id = ?").get(id) as any;
+    expect(row.url).toBe("");
+    const sd = JSON.parse(row.source_data);
+    expect(sd.extra.streamSource).toBeUndefined();
+    expect(sd.extra.content_id).toBe("x"); // 其它字段不动
+  });
+  it("(g) 判死但候选 URL 与持久化 songs.url 不同 ⇒ 不清库;相同才清", async () => {
+    const id = "pf-keep-url";
+    sqlite.prepare("DELETE FROM songs WHERE id = ?").run(id);
+    sqlite.prepare(
+      "INSERT INTO songs (id, title, artist, path, type, size, duration, suffix, url, source_data) VALUES (?,?,?,?,?,?,?,?,?,?)",
+    ).run(id, "t", "a", "web:plugin:keep", "web", 0, 200, "mp3", "http://up.example/keep.mp3",
+      JSON.stringify({ extra: { streamSource: "lx-source" } }));
+    const sf = await import("../../src/services/source/online/streamFallback.js");
+    expect(sf.clearDeadPersistedUrl(id, "http://up.example/other.mp3")).toBe(false);
+    const row = sqlite.prepare("SELECT url, source_data FROM songs WHERE id = ?").get(id) as any;
+    expect(row.url).toBe("http://up.example/keep.mp3");
+    expect(JSON.parse(row.source_data).extra.streamSource).toBe("lx-source");
+    expect(sf.clearDeadPersistedUrl(id, "http://up.example/keep.mp3")).toBe(true);
+    const row2 = sqlite.prepare("SELECT url, source_data FROM songs WHERE id = ?").get(id) as any;
+    expect(row2.url).toBe("");
+    expect(JSON.parse(row2.source_data).extra.streamSource).toBeUndefined();
   });
 });
 
@@ -827,24 +926,24 @@ describe("⑦-M 判官真机场景固化(240 实测样例 + 精确边界)", () =
     expect(v.via).toBe("metadata"); // 走过了时长档,只是差值不够
   });
 
-  it("(n) metadata 判死线精确边界:差恰 15s 放过、差 15.1s 判死(> 是严格大于)", async () => {
-    mm.duration = 185; mm.bitrate = 0; // 200 - 185 = 15 ⇒ 不大于 15
+  it("(n) metadata 判死线精确边界:差恰 8s 放过、差 8.1s 判死(> 是严格大于)", async () => {
+    mm.duration = 192; mm.bitrate = 0; // 200 - 192 = 8 ⇒ 不大于 8
     expect((await judgePrefetchedBuffer(FLAC_BUF, 200)).dead).toBe(false);
-    mm.duration = 184.9;               // 200 - 184.9 = 15.1 ⇒ 判死
+    mm.duration = 191.9;               // 200 - 191.9 = 8.1 ⇒ 判死
     const dead = await judgePrefetchedBuffer(FLAC_BUF, 200);
     expect(dead.dead).toBe(true);
     expect(dead.reason).toBe("preview");
     expect(dead.via).toBe("metadata");
   });
 
-  it("(o) 码率推算判死线精确边界:差恰 80s 放过、差 80.1s 判死(放宽档只到 80)", async () => {
+  it("(o) 码率推算判死线精确边界:差恰 15s 放过、差 15.1s 判死(放宽档只到 15)", async () => {
     const bytes = FLAC_BUF.length;
     mm.duration = 0;
-    mm.bitrate = (bytes * 8) / 120;   // actual=120s,差 80 ⇒ 不大于 80 ⇒ 放过
+    mm.bitrate = (bytes * 8) / 185;   // actual=185s,差 15 ⇒ 不大于 15 ⇒ 放过
     const ok = await judgePrefetchedBuffer(FLAC_BUF, 200);
     expect(ok.dead).toBe(false);
     expect(ok.via).toBe("bitrate");
-    mm.bitrate = (bytes * 8) / 119.9; // actual=119.9s,差 80.1 ⇒ 判死
+    mm.bitrate = (bytes * 8) / 184.9; // actual=184.9s,差 15.1 ⇒ 判死
     const dead = await judgePrefetchedBuffer(FLAC_BUF, 200);
     expect(dead.dead).toBe(true);
     expect(dead.reason).toBe("preview");

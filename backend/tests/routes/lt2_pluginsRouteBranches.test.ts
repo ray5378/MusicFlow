@@ -109,7 +109,7 @@ function putPlugin(id: string, name: string, enabled: number, config = "{}") {
 beforeEach(() => {
   // 清掉本文件用到的插件行:否则"已安装态合并"用例留下的 ext-1 会让
   // "未安装"断言随执行顺序漂移(shuffle 下必现)。
-  for (const id of ["ext-1", "sendspin-renderer", "airplay-renderer", "ext-del-1"]) {
+  for (const id of ["ext-1", "sendspin-renderer", "airplay-renderer", "ext-del-1", "core-prefetch"]) {
     db.delete(plugins).where(eq(plugins.id, id)).run();
   }
   for (const f of Object.values(leaf)) (f as any).mockReset();
@@ -157,6 +157,20 @@ describe("PUT /v1/plugins/:id/toggle (内置渲染器不可停用)", () => {
     expect(row.enabled).toBe(1);
     expect(leaf.stopSendspinService).not.toHaveBeenCalled();
     expect(leaf.startSendspinService).not.toHaveBeenCalled();
+  });
+
+  it("core-prefetch(预取与判官):强制启用不可停用,toggle 幂等置 1", async () => {
+    putPlugin("core-prefetch", "core-prefetch", 1, "{}");
+    const off = await call("PUT", "/v1/plugins/core-prefetch/toggle");
+    expect(off.status).toBe(200);
+    expect(off.body.success).toBe(true);
+    const row = db.select().from(plugins).where(eq(plugins.id, "core-prefetch")).get() as any;
+    expect(row.enabled).toBe(1);
+    // DB 被外部改成 0 后再点一次 → 幂等拉回 1
+    db.update(plugins).set({ enabled: 0 }).where(eq(plugins.id, "core-prefetch")).run();
+    await call("PUT", "/v1/plugins/core-prefetch/toggle");
+    const row2 = db.select().from(plugins).where(eq(plugins.id, "core-prefetch")).get() as any;
+    expect(row2.enabled).toBe(1);
   });
 });
 

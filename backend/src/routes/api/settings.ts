@@ -21,7 +21,6 @@ import {
   getSetting,
   getSettingBool,
   getProviderPriority,
-  getPrefetchSettings,
   getStreamProbeSettings,
   getStreamProbeSnapshot,
   getStreamSourcePriority,
@@ -31,13 +30,11 @@ import {
   listAvailableStreamSources,
   log,
   logLevelSnapshot,
-  PREFETCH_NUM_SPECS,
   plugins,
   preferLocalEnabled,
   reclaimManual,
   saveLogLevel,
   setLyricsCoversSettings,
-  setPrefetchSettings,
   setSetting,
   setStreamProbeSettings,
   setStreamSourcePriority,
@@ -225,27 +222,9 @@ app.put("/v1/playback-sources/settings", adminMiddleware, async (c) => {
   return c.json({ success: true, priority });
 });
 
-// ==================== 预取与判官参数(内存预取 + 完整性判官) ====================
-// 「下一首预缓冲」各档参数 + 判官两条判死线存 settings 表(`prefetch.settings`),
-// 「插件管理 → 媒体获取」页即存即生效(下一首预取就按新值跑,无需重启)。
-// 读优先级 settings>env>默认见 services/source/prefetchConfig.ts;PUT 为**合并**
-// 语义(只改带上来的字段);非法/越界值由后端按 specs 钳制(前端同范围校验)。
-// 路径沿用 playback-sources 命名空间(与 /v1/stream 前缀的流播权限门禁解耦,
-// 理由见上方 playback-sources 注释)。
-
-app.get("/v1/playback-sources/prefetch-settings", adminMiddleware, (c) => c.json({
-  success: true,
-  ...getPrefetchSettings(),
-  specs: PREFETCH_NUM_SPECS,
-}));
-
-app.put("/v1/playback-sources/prefetch-settings", adminMiddleware, async (c) => {
-  const body = await c.req.json().catch(() => ({} as any));
-  const next = setPrefetchSettings(body);
-  // 一次「人主动做的运维动作」,任何时候都该看得见(含改动后的全量生效值)。
-  createLogger("ADMIN").info(`[prefetch] 预取/判官参数已更新 ${JSON.stringify(next)}`);
-  return c.json({ success: true, ...next });
-});
+// 2026-12-20:预取/判官参数已整张搬进内置插件 core-prefetch(plugins 表 config),
+// 原 /v1/playback-sources/prefetch-settings 端点随 UI 卡片一并移除;配置读写走
+// 插件管理页的插件配置表单(PUT /v1/plugins/core-prefetch),兼容旧值由升级迁移完成。
 
 // ==================== 起播 TTFB 探针开关(默认关,「媒体获取」页可随时开关) ====================
 // 金丝雀定位(空闲心跳 + 源配置静默腐烂检测)与三条卫生条件(钉死歌曲/播放避让/

@@ -22,10 +22,10 @@ const base = (patch: any = {}) => ({
 });
 
 describe("类型/能力单一清单", () => {
-  it("数量与唯一性:12 类型 / 34 能力", () => {
+  it("数量与唯一性:12 类型 / 35 能力", () => {
     expect(PLUGIN_TYPES).toHaveLength(12);
     expect(new Set(PLUGIN_TYPES).size).toBe(PLUGIN_TYPES.length);
-    expect(PLUGIN_CAPABILITIES).toHaveLength(34);
+    expect(PLUGIN_CAPABILITIES).toHaveLength(35);
     expect(new Set(PLUGIN_CAPABILITIES).size).toBe(PLUGIN_CAPABILITIES.length);
   });
 
@@ -78,7 +78,7 @@ describe("validateManifest 增强:builtin-only 明确报错 + configSchema 校�
   });
 
   it("内置专用能力给出明确报错,未知能力仍报非法", () => {
-    for (const cap of ["renderer", "metadataProvider", "songGroup", "importGate", "streamFallback", "searchFallback", "preProbe", "playPreference", "playerPage", "comboPlaylist"]) {
+    for (const cap of ["renderer", "metadataProvider", "songGroup", "importGate", "streamFallback", "searchFallback", "preProbe", "playPreference", "playerPage", "comboPlaylist", "prefetchJudge"]) {
       expect(validateManifest(base({ capabilities: [cap] })), cap).toMatch(/内置专用能力.*/);
     }
     expect(validateManifest(base({ capabilities: ["godMode"] }))).toMatch(/含非法能力: godMode/);
