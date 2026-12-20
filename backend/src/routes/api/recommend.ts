@@ -913,13 +913,13 @@ app.get("/v1/local-recommend/channel", async (c) => {
   const pluginId = (c.req.query("pluginId") || "").trim();
   const source = (c.req.query("source") || "").trim();
   if (!pluginId || !source) {
-    return c.json({ success: false, error: "pluginId 与 source 必填" }, 400);
+    return c.json(apiError(BusinessErrorCode.INVALID_PARAM, "pluginId 与 source 必填"), apiErrorStatus(BusinessErrorCode.INVALID_PARAM));
   }
   const p = getEnabledByCapability("localPlatformRecommend").find(
     (x: any) => x?.manifest?.id === pluginId && typeof x?.impl?.recommendLocal === "function",
   );
   if (!p) {
-    return c.json({ success: false, error: "频道插件未启用或不存在" }, 404);
+    return c.json(apiError(BusinessErrorCode.NOT_FOUND, "频道插件未启用或不存在"), apiErrorStatus(BusinessErrorCode.NOT_FOUND));
   }
   const key = `${pluginId}|${source}`;
   const ttlSec = Number(p.manifest?.recommendCacheTtlSeconds);
@@ -968,7 +968,7 @@ app.get("/v1/local-recommend/channel", async (c) => {
     return c.json({ success: true, channel: channel ?? null });
   } catch (e: any) {
     localLog.warn(`插件 ${pluginId} 全量频道拉取失败`, { err: e?.message || e });
-    return c.json({ success: false, error: "频道加载失败" }, 502);
+    return c.json(apiError(BusinessErrorCode.UPSTREAM_ERROR, "频道加载失败"), apiErrorStatus(BusinessErrorCode.UPSTREAM_ERROR));
   }
 });
 
