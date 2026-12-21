@@ -20,6 +20,9 @@ import { db, initDatabase } from "../../src/db/index.js";
 import { albums, playlistFavorites, playlistSongs, playlists, songs, users } from "../../src/db/schema.js";
 import { registerPlaylists } from "../../src/routes/api/playlists.js";
 import { fns, resetFakes } from "./_sharedFakes.js";
+import { registerBuiltinPlugins } from "../../src/plugins/builtins.js";
+import { getPlugin } from "../../src/plugins/registry.js";
+import { markUserPlaylistState } from "../../src/services/smartShuffle/userPlaylists.js";
 
 type Any = any;
 
@@ -91,6 +94,7 @@ function seedUser(id: string, isAdmin = 0) {
 beforeAll(() => {
   if (!process.env.APP_VERSION) process.env.APP_VERSION = "1.0.0";
   initDatabase();
+  registerBuiltinPlugins();
   seedUser(OWNER);
   seedUser(OTHER);
   seedUser("u-admin", 1);
@@ -633,7 +637,7 @@ describe("GET /v1/playlists/:id/tracks", () => {
     expect(b.items[0].coverArt).toBeUndefined();
   });
 
-  it("随机歌曲固定歌单 → 读取曲目时惰性刷新", async () => {
+  it("随机歌曲固定歌单 → 读取曲目时经通用读取钩子惰性刷新", async () => {
     // 每用户物理副本:plugin_logical_id='pl-random-songs',按当前用户懒刷新
     const id = seedPlaylist({
       id: "pl-random-songs:u-owner",
@@ -641,15 +645,31 @@ describe("GET /v1/playlists/:id/tracks", () => {
       ownerId: OWNER,
       pluginLogicalId: "pl-random-songs",
     });
+    const songId = seedSong({ id: "s-random-refresh" });
+    seedEntry({ playlistId: id, songId, playable: 1, position: 0 });
+    const now = new Date().toISOString();
+    markUserPlaylistState("pl-random-songs", OWNER, {
+      status: "ready",
+      startedAt: now,
+      completedAt: now,
+      lastGeneratedAt: now,
+      partial: false,
+    });
+    const impl = getPlugin("random-songs")!.impl;
+    const spy = vi.spyOn(impl, "onUserPlaylistRead");
     await get(`/v1/playlists/${encodeURIComponent(id)}/tracks`);
-    expect(fns.maybeRefreshRandomSongs).toHaveBeenCalledTimes(1);
-    expect(fns.maybeRefreshRandomSongs).toHaveBeenCalledWith(OWNER);
+    expect(spy).toHaveBeenCalledTimes(1);
+    expect(spy).toHaveBeenCalledWith("pl-random-songs", OWNER);
+    spy.mockRestore();
   });
 
   it("普通歌单不触发随机歌曲刷新", async () => {
     const id = seedPlaylist();
+    const impl = getPlugin("random-songs")!.impl;
+    const spy = vi.spyOn(impl, "onUserPlaylistRead");
     await get(`/v1/playlists/${id}/tracks`);
-    expect(fns.maybeRefreshRandomSongs).not.toHaveBeenCalled();
+    expect(spy).not.toHaveBeenCalled();
+    spy.mockRestore();
   });
 
   it("页内有组内多源成员时附加 sources", async () => {

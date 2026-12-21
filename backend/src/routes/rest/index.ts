@@ -15,7 +15,7 @@ import { notifyScrobble, dedupeScrobbleDispatch, dedupePlayDispatch } from "../.
 import { getPlaylistCover, cacheRemoteCover, clearPlaylistCoverCache, resolveCoverFile } from "../../services/playlistCover.js";
 import { deletePlaylistCascade } from "../../services/playlistDelete.js";
 import { recordPlay } from "../../services/playHistory.js";
-import { resolvePlaylistForActor } from "../../services/smartShuffle/userPlaylists.js";
+import { notifyUserPlaylistRead, resolvePlaylistForActor } from "../../services/smartShuffle/userPlaylists.js";
 import { fetchCoverForSong } from "../../services/covers.js";
 import { isImportedPlaylist, isPluginSyncPlaylist } from "../../utils/playlist.js";
 import { songSourceInfo, attachGroupSources, resolveSongCover } from "../../utils/songSource.js";
@@ -23,7 +23,7 @@ import { getSetting } from "../../services/settings.js";
 import { withAtempo, contentToStreamSec } from "../../services/player/playbackSpeed.js";
 import { setFlowProgress, clearFlowProgress } from "../../services/player/flowProgress.js";
 import { isFixedRecommendPlaylist } from "../../services/plugin/fixedRecommend.js";
-import { maybeRefreshRandomSongs, RANDOM_PLAYLIST_ID, getRandomSongsConfig } from "../../services/plugin/randomSongs.js";
+import { getRandomSongsConfig } from "../../services/plugin/randomSongs.js";
 import { readCoverFile } from "../../services/coverCache.js";
 import { loadAndRenderCover, getCoverPressure, buildCoverPressureHeaders } from "../../services/coverImage.js";
 import { dailyRecommendTag } from "../../services/pluginAccess.js";
@@ -1103,17 +1103,14 @@ restRoutes.get("/getPlaylists", permMiddleware(PERM.PLAYLIST_VIEW), (c) => {
   // Visibility: admin sees all; others see their own + public + 导入/插件歌单
   // (sourceUrl 非空,音乐库内容对所有用户开放)。Pushed to SQL,
   // and the daily-recommend-first ordering is expressed as a CASE + recency.
-  const legacyHidden = sql`NOT (COALESCE(${playlists.sourcePlugin}, '') = 'keyword-roam' AND COALESCE(${playlists.pluginLogicalId}, '') = '')`;
   const where = user?.isAdmin
     ? and(
         eq(playlists.kind, "music"),
-        legacyHidden,
         // 管理员列表仅自己副本 + 全部非副本歌单(不暴露他人插件副本)。
         sql`(COALESCE(${playlists.pluginLogicalId}, '') = '' OR ${playlists.ownerId} = ${user?.id ?? ""})`,
       )
     : and(
         eq(playlists.kind, "music"),
-        legacyHidden,
         or(
           eq(playlists.isPublic, 1),
           eq(playlists.ownerId, user?.id ?? ""),
@@ -1144,16 +1141,15 @@ restRoutes.get("/getPlaylist", permMiddleware(PERM.PLAYLIST_VIEW), async (c) => 
   const id = getParam(c, "id") || "";
   const user = c.get("user");
   // 统一解析:插件托管逻辑 id(类合/固定推荐/漫游)按 actor 确保并取本人副本;普通歌单/物理 id 原样。
-  const resolved = await resolvePlaylistForActor(id, (user as any)?.id ?? null);
+  const resolved = await resolvePlaylistForActor(id, (user as any)?.id ?? null, { allowAdminRead: !!(user as any)?.isAdmin });
   if (!resolved.ok || !resolved.row) return c.json(fail(70, "Playlist not found"));
   const playlist = resolved.row;
   // 学习歌单不对第三方客户端开放(与音乐歌单严格分开)。
   if (playlist.kind === "study") return c.json(fail(70, "Playlist not found"));
   const physicalId = playlist.id as string;
   const outId = (playlist.pluginLogicalId as string) || physicalId;
-  // 「随机歌曲」固定歌单惰性刷新:距上次生成超时则立即重建(毫秒级),客户端播完
-  // 一轮再来读取时歌单必然已刷新好 → 消除「现场生成导致的空白等待」。
-  if (physicalId === RANDOM_PLAYLIST_ID || (playlist as any).pluginLogicalId === RANDOM_PLAYLIST_ID) maybeRefreshRandomSongs((user as any)?.id ?? null);
+  // 用户级歌单读取时的通用懒刷新(核心不写死插件;仅启用插件钩子生效)。
+  if (resolved.logicalId) notifyUserPlaylistRead(resolved.logicalId, (user as any)?.id ?? null);
   // Private playlists are only visible to the owner (admins can view all).
   // 导入/插件歌单(sourceUrl 非空)属于音乐库内容,对所有登录用户开放。
   if (!playlist.isPublic && playlist.ownerId !== user?.id && !user?.isAdmin && !playlist.sourceUrl) {
@@ -3709,25 +3705,49 @@ restRoutes.get("/getCoverArt", permMiddleware(PERM.COVER_VIEW), async (c) => {
       filePath = resolveCandidates(coverRef);
     }
   } else if (id.startsWith("pl-")) {
-    // Playlist cover: plain local image (imported platform cover or first song's album cover)
+    // Playlist cover: logical id resolves to actor copy (sync ensure); physical copy id
+    // requires owner (admin read-only audit allowed).
     const rawPlId = decodeURIComponent(id.slice(3));
-    let playlistCover = getPlaylistCover(rawPlId);
-    if (!playlistCover) {
-      // 逻辑 id(类合/固定推荐等)封面:解析为当前用户物理副本;物理副本 id 直接查。
-      try {
-        const u = c.get("user") as any;
-        const { isDeclaredLogicalPlaylist, toLogicalPlaylistId } = await import("../../services/smartShuffle/identity.js");
-        const { physicalPlaylistId } = await import("../../services/smartShuffle/userPlaylists.js");
-        const logical = toLogicalPlaylistId(rawPlId);
-        if (isDeclaredLogicalPlaylist(logical) && u?.id) {
-          const phys = rawPlId.includes(":") ? rawPlId : physicalPlaylistId(logical, u.id);
-          playlistCover = getPlaylistCover(phys);
+    try {
+      const u = c.get("user") as any;
+      const isAdmin = !!(u?.isAdmin ?? u?.is_admin);
+      const { isDeclaredLogicalPlaylist } = await import("../../services/smartShuffle/identity.js");
+      const { parsePhysicalPlaylistId, ensureUserPlaylist, resolveUserPlaylistRead } = await import("../../services/smartShuffle/userPlaylists.js");
+      const phys = parsePhysicalPlaylistId(rawPlId);
+      if (phys) {
+        if (u?.id && (phys.userId === u.id || isAdmin)) {
+          const r = resolveUserPlaylistRead(rawPlId, phys.userId);
+          if (r.ok && r.physicalId) {
+            const cover = getPlaylistCover(r.physicalId);
+            if (cover) filePath = resolveCoverFile(cover.file);
+          }
         }
-      } catch {
-        /* 解析失败走占位图 */
+      } else if (isDeclaredLogicalPlaylist(rawPlId)) {
+        if (u?.id) {
+          const r = await ensureUserPlaylist(rawPlId, u.id, { requirePlayable: false });
+          if (r.ok && r.physicalId) {
+            const cover = getPlaylistCover(r.physicalId);
+            if (cover) filePath = resolveCoverFile(cover.file);
+          }
+          if (!filePath) {
+            // 生成中/停用缺失:回退快照封面(若有)。
+            try {
+              const { readSnapshot, coverRefFromItems } = await import("../../services/smartShuffle/snapshots.js");
+              const snap = readSnapshot(rawPlId);
+              const ref = snap ? coverRefFromItems(snap.items, null) : null;
+              filePath = resolveCandidates(ref);
+            } catch {
+              /* ignore */
+            }
+          }
+        }
+      } else {
+        const cover = getPlaylistCover(rawPlId);
+        if (cover) filePath = resolveCoverFile(cover.file);
       }
+    } catch {
+      /* 解析失败走占位图 */
     }
-    if (playlistCover) filePath = resolveCoverFile(playlistCover.file);
   } else if (/^https?:\/\//i.test(id)) {
     // 远程封面直链(远程歌曲 / 远程歌单、专辑搜索结果的完整 http URL)在队列、播放器、
     // 详情页会经 getCoverArt 代理。浏览器直连会被部分平台防盗链拦截,后端代理取图稳定,

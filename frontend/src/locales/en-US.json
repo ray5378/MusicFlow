@@ -463,6 +463,8 @@
     "playlist": "Playlist",
     "play": "Play {name}",
     "refreshRoamTitle": "Refresh manually (regenerate daily/local recommendations and rebuild today's roam)",
+    "refreshRoamConfirmTitle": "Rebuild today's roam?",
+    "refreshRoamConfirm": "Rebuilding will regenerate Today's Roam for all active users and clear manual track additions/removals made today (rebuilt by merging source playlists). Continue?",
     "trackCount": "{count} tracks",
     "recommendError": "Failed to load platform picks. Please check whether the go-music-dl plugin is enabled and its service address is configured",
     "recommendPending": "Platform picks are being prepared in the background and will appear automatically",

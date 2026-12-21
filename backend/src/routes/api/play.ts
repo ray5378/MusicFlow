@@ -51,10 +51,15 @@ app.post("/v1/play", async (c) => {
     }
   }
   // 歌单内容:逻辑 id(类合/固定推荐/漫游)按 actor 解析并确保本人副本后再取曲目。
+  // contentContext / 自动匹配统一使用逻辑 id(物理副本 id 归一为逻辑 id)。
   let targetId = id;
+  let logicalPlaylistId = id;
   if (type === "playlist") {
     const target = await resolvePlaylistForActor(id, user?.id ?? null);
-    if (target.ok && target.row) targetId = target.row.id;
+    if (target.ok && target.row) {
+      targetId = target.row.id;
+      logicalPlaylistId = target.logicalId || (target.row.pluginLogicalId as string) || id;
+    }
   }
   const resolved = await resolveContentSongs(type, targetId);
   if (!resolved) return c.json(apiError(BusinessErrorCode.NOT_FOUND, "errors.renderer.invalidTypeId", { type }), 404);
@@ -107,7 +112,7 @@ app.post("/v1/play", async (c) => {
       // 漏传 => 队列上 contentContext 恒 undefined => 比对恒失败 => 补齐永远不执行。
       // 第 6 参 startPositionMs / 第 7 参 ownerUserId:起播即落位 + 本次播放归属用户。
       else effectiveStart = await getQueueManager()
-        .playFrom(parsed.id, items, start, baseUrl, type === "playlist" ? `playlist:${id}` : undefined, castStartMs, user?.id);
+        .playFrom(parsed.id, items, start, baseUrl, type === "playlist" ? `playlist:${logicalPlaylistId}` : undefined, castStartMs, user?.id);
     } catch (e: any) { return c.json(apiError(BusinessErrorCode.UPSTREAM_ERROR, e.message || "errors.player.playFailed"), apiErrorStatus(BusinessErrorCode.UPSTREAM_ERROR)); }
     if (!enqueue && askPosition !== null) {
       // 起点已随 cast 落位:不再二次 seek;保留回执语义(客户端据此判断是否要兜底)。
@@ -122,7 +127,7 @@ app.post("/v1/play", async (c) => {
       if (at !== undefined) landedPosition = at;
       // 第 6 参歌单来源:与 cast 路径同款(type=playlist 时传逻辑/物理 id),供本机队列
       // 洗牌经 smartShuffleApi().buildOrder 取歌单上下文;非歌单内容不套歌单策略。
-      pm.localPlayFrom(peerId, c.get("user")?.id, items, effectiveStart, at, type === "playlist" ? id : undefined);
+      pm.localPlayFrom(peerId, c.get("user")?.id, items, effectiveStart, at, type === "playlist" ? logicalPlaylistId : undefined);
     }
   }
   if (typeof playMode === "string" && ["order", "one", "all", "shuffle"].includes(playMode)) {
@@ -136,16 +141,16 @@ app.post("/v1/play", async (c) => {
   // 刻意 **不等** —— 它会去抢全局批量闸(可能被全库扫描占住),而播放已经开始,
   // 补不补都影响不到正在听的那一首(2026-09-25 收敛)。
   if (type === "playlist") {
-    void runPlaylistAutoMatch(id, {
+    void runPlaylistAutoMatch(logicalPlaylistId, {
       playerId: isCastPeer(parsed) ? parsed.id : peerId,
-      contentContext: `playlist:${id}`,
+      contentContext: `playlist:${logicalPlaylistId}`,
       baseUrl,
       // 阶段 5 精确补齐:起播后的版本号,补齐前校验队列没被用户改动过。
       expectedRev: snap?.revision,
       // 阶段 4B:按发起用户解析到本人物理副本,匹配只作用于本人副本并写高优先级 job。
       actorUserId: user?.id ?? null,
       priority: 10,
-    }).catch((e: any) => log.warn(`歌单 ${id} 自动匹配触发失败`, { err: e?.message || e }));
+    }).catch((e: any) => log.warn(`歌单 ${logicalPlaylistId} 自动匹配触发失败`, { err: e?.message || e }));
   }
   return c.json({
     // 回执里的 peerId 必须是**对外形式**:local 的真实行带着 clientId,直接回显会把它

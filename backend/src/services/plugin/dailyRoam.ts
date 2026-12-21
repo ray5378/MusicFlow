@@ -23,7 +23,6 @@ import {
   listDeclaredLogicalIds,
 } from "../smartShuffle/identity.js";
 import {
-  ENSURE_BUDGET_MS,
   ensureUserPlaylist,
   listActiveUserIds,
   physicalPlaylistId,
@@ -53,6 +52,7 @@ export interface RoamResult {
   sources: string[];
   skipped: boolean;
   partial?: boolean;
+  status?: "ready" | "generating";
 }
 
 export interface RoamGenerateOpts {
@@ -69,7 +69,7 @@ function loadSources(): string[] {
     const ids = Array.isArray(cfg.sourcePlaylists)
       ? cfg.sourcePlaylists.filter((x: any) => typeof x === "string" && x.length > 0)
       : [];
-    return ids.length > 0 ? ids : DEFAULT_SOURCES;
+    return (ids.length > 0 ? ids : DEFAULT_SOURCES).map((x: string) => normalizeRoamSourceId(x));
   } catch {
     return DEFAULT_SOURCES;
   }
@@ -125,6 +125,74 @@ function collectSourceEntries(playlistId: string): RoamEntry[] {
   return rows;
 }
 
+/**
+ * 第 4 级补足:全库随机抽取可播放音乐曲目(O(remain) 采样,避免大表 ORDER BY RANDOM()).
+ * 过滤口径与补足规则一致:path/suffix 非空、kind='music'、排除已收录曲目。
+ */
+function pickRandomLibraryEntries(limit: number, exclude: Set<string>): RoamEntry[] {
+  if (limit <= 0) return [];
+  const baseFrom =
+    "FROM songs s WHERE s.path IS NOT NULL AND s.suffix IS NOT NULL AND COALESCE(s.kind, 'music') = 'music'";
+  const select = `SELECT s.id AS songId, COALESCE(s.duration, 0) AS duration, s.artist AS artist, s.artist_id AS artistId ${baseFrom}`;
+  const meta = sqlite.prepare(`SELECT COUNT(*) AS n, MIN(s.rowid) AS minR, MAX(s.rowid) AS maxR ${baseFrom}`).get() as {
+    n: number;
+    minR: number | null;
+    maxR: number | null;
+  };
+  if (!meta?.n || meta.maxR == null) return [];
+
+  // 曲库规模接近请求量:全量取回后随机索引抽取(不做整表随机排序)。
+  if (meta.n <= limit * 2 + exclude.size) {
+    const rows = sqlite.prepare(select).all() as RoamEntry[];
+    if (rows.length === 0) return [];
+    const picked: RoamEntry[] = [];
+    const usedIdx = new Set<number>();
+    const maxTry = rows.length * 2 + 10;
+    for (let t = 0; t < maxTry && picked.length < limit && usedIdx.size < rows.length; t++) {
+      const i = Math.floor(Math.random() * rows.length);
+      if (usedIdx.has(i)) continue;
+      usedIdx.add(i);
+      if (!exclude.has(rows[i].songId)) picked.push(rows[i]);
+    }
+    return picked;
+  }
+
+  const minRowid = meta.minR ?? 1;
+  const span = meta.maxR - minRowid + 1;
+  // rowid 区间相对请求量很小(空洞极少):小结果集直接随机排序,代价可控。
+  if (span <= limit * 4 + exclude.size) {
+    const rows = sqlite.prepare(`${select} ORDER BY RANDOM() LIMIT ?`).all(limit + exclude.size) as RoamEntry[];
+    return rows.filter((r) => !exclude.has(r.songId)).slice(0, limit);
+  }
+
+  // 大曲库:rowid 范围过采样(2x 吸收删除空洞),按 rowid 索引取行,不足再补一批。
+  const picked = new Map<string, RoamEntry>();
+  const usedRowids = new Set<number>();
+  let attempt = 0;
+  while (picked.size < limit && attempt < 4) {
+    attempt++;
+    const want = (limit - picked.size) * 2 + exclude.size;
+    const rowids = new Set<number>();
+    for (let i = 0; i < want; i++) {
+      rowids.add(minRowid + Math.floor(Math.random() * span));
+    }
+    const arr = [...rowids].filter((r) => !usedRowids.has(r));
+    for (const r of arr) usedRowids.add(r);
+    for (let i = 0; i < arr.length; i += 500) {
+      const batch = arr.slice(i, i + 500);
+      const ph = batch.map(() => "?").join(",");
+      const rows = sqlite.prepare(`${select} AND s.rowid IN (${ph})`).all(...batch) as RoamEntry[];
+      for (const r of rows) {
+        if (picked.size >= limit) break;
+        if (exclude.has(r.songId) || picked.has(r.songId)) continue;
+        picked.set(r.songId, r);
+      }
+      if (picked.size >= limit) break;
+    }
+  }
+  return [...picked.values()];
+}
+
 /** 为指定用户生成/确保「今日漫游」物理副本(目标 500 首,逐级按需 ensure)。 */
 export async function generateRoamPlaylistForUser(userId: string, opts: RoamGenerateOpts = {}): Promise<RoamResult> {
   const uid = String(userId || "").trim();
@@ -153,7 +221,8 @@ export async function generateRoamPlaylistForUser(userId: string, opts: RoamGene
     }
   }
 
-  const deadline = opts.deadline ?? Date.now() + ENSURE_BUDGET_MS;
+  // 同步 ensure 由调用方传入请求级共享 deadline;每日任务(无 deadline)不受 1.8s 预算限制。
+  const deadline = typeof opts.deadline === "number" && Number.isFinite(opts.deadline) ? opts.deadline : Number.POSITIVE_INFINITY;
   const visiting = new Set(opts.visiting || []);
   visiting.add(ROAM_PLAYLIST_ID);
   const depth = opts.depth ?? 0;
@@ -163,6 +232,7 @@ export async function generateRoamPlaylistForUser(userId: string, opts: RoamGene
   const sourceNames: string[] = [];
   const processedLogical = new Set<string>();
   let partial = false;
+  let timedOut = false;
 
   const addEntries = (list: RoamEntry[]): void => {
     for (const e of list) {
@@ -177,17 +247,30 @@ export async function generateRoamPlaylistForUser(userId: string, opts: RoamGene
     if (processedLogical.has(logicalId)) return false;
     processedLogical.add(logicalId);
     if (Date.now() >= deadline) {
+      timedOut = true;
       partial = true;
       return false;
     }
+    // 依赖插件停用/缺失 → 跳过该级(不读取冻结副本、不触发生成)。
+    const decl = findPlaylistDeclaration(logicalId);
+    if (!decl || !decl.pluginEnabled) return false;
     const res = await ensureUserPlaylist(logicalId, uid, {
       deadline,
       visiting,
       depth: depth + 1,
       requirePlayable: false,
     });
-    if (!res.ok || !res.physicalId) return false;
-    if (res.reason === "timeout" || res.partial) partial = true;
+    if (!res.ok || !res.physicalId) {
+      if (res.reason === "timeout" || res.reason === "dependency_cycle" || res.reason === "dependency_depth_exceeded") {
+        if (res.reason === "timeout") timedOut = true;
+        partial = true;
+      }
+      return false;
+    }
+    if (res.reason === "timeout" || res.partial) {
+      if (res.reason === "timeout") timedOut = true;
+      partial = true;
+    }
     const entries = collectSourceEntries(res.physicalId);
     if (entries.length > 0) {
       sourceNames.push(label || res.row?.name || logicalId);
@@ -198,7 +281,7 @@ export async function generateRoamPlaylistForUser(userId: string, opts: RoamGene
 
   // ---- 第 1 级:配置来源歌单 ----
   for (const rawSrc of loadSources()) {
-    if (merged.length >= TARGET_TOTAL) break;
+    if (merged.length >= TARGET_TOTAL || timedOut) break;
     const src = normalizeRoamSourceId(rawSrc);
     if (!src) continue;
     if (isDeclaredLogicalPlaylist(src)) {
@@ -224,38 +307,41 @@ export async function generateRoamPlaylistForUser(userId: string, opts: RoamGene
 
   // ---- 第 2 级:四个优先类合歌单(逻辑 id 经身份注册表钩子解析) ----
   for (const kwId of PRIORITY_KEYWORD_IDS) {
-    if (merged.length >= TARGET_TOTAL) break;
+    if (merged.length >= TARGET_TOTAL || timedOut) break;
     const logical = findDeclaredLogicalIdForKey(kwId);
     if (logical) await collectLogical(logical);
   }
 
   // ---- 第 3 级:全部类合歌单(identity 枚举 scope 声明) ----
-  if (merged.length < TARGET_TOTAL) {
+  if (merged.length < TARGET_TOTAL && !timedOut) {
     for (const logical of listDeclaredLogicalIds()) {
-      if (merged.length >= TARGET_TOTAL) break;
+      if (merged.length >= TARGET_TOTAL || timedOut) break;
       if (processedLogical.has(logical)) continue;
       const decl = findPlaylistDeclaration(logical);
-      if (!decl || decl.kind !== "scope") continue;
+      if (!decl || decl.kind !== "scope" || !decl.pluginEnabled) continue;
       await collectLogical(logical);
     }
   }
 
   // ---- 第 4 级:全库随机(kind='music' 可播放,过滤已收录) ----
-  if (merged.length < TARGET_TOTAL) {
+  if (merged.length < TARGET_TOTAL && !timedOut && Date.now() < deadline) {
     const remain = TARGET_TOTAL - merged.length;
-    const rows = sqlite.prepare(`
-      SELECT s.id AS songId, COALESCE(s.duration, 0) AS duration,
-             s.artist AS artist, s.artist_id AS artistId
-      FROM songs s
-      WHERE s.path IS NOT NULL AND COALESCE(s.kind, 'music') = 'music'
-      ORDER BY RANDOM() LIMIT ?
-    `).all(Math.max(remain * 2, remain)) as RoamEntry[];
-    addEntries(rows);
+    addEntries(pickRandomLibraryEntries(remain, seen));
   }
 
   // 没有任何可播放内容:保留旧歌单,不报错(等源歌单生成后再重建)。
   if (merged.length === 0) {
-    return { date: dateStr, playlistId: ROAM_PLAYLIST_ID, logicalId: ROAM_PLAYLIST_ID, userId: uid, name: NAME_ROAM, total: 0, sources: loadSources(), skipped: true };
+    return {
+      date: dateStr,
+      playlistId: ROAM_PLAYLIST_ID,
+      logicalId: ROAM_PLAYLIST_ID,
+      userId: uid,
+      name: NAME_ROAM,
+      total: 0,
+      sources: loadSources(),
+      skipped: true,
+      partial: timedOut || partial,
+    };
   }
 
   // ---- 统一智能排序(head 打乱起播 + tail 沉底 + 歌手间隔) ----
@@ -300,13 +386,15 @@ export async function generateRoamPlaylistForUser(userId: string, opts: RoamGene
   sqlite.prepare("UPDATE playlists SET song_count = ?, duration = ?, cover_art = ?, comment = ?, updated_at = ? WHERE id = ?")
     .run(ordered.length, totalDuration, cover, `${ROAM_TAG} ${dateStr} 合并自「${label}」`, now, physicalId);
 
+  // status:超时中断=generating(后台/下次可续跑);完成但曲库确实不足=ready + partial。
+  const isPartial = ordered.length < TARGET_TOTAL || partial || timedOut;
   markUserPlaylistState(ROAM_PLAYLIST_ID, uid, {
-    status: ordered.length < TARGET_TOTAL ? "generating" : "ready",
+    status: timedOut ? "generating" : "ready",
     startedAt: now,
-    completedAt: ordered.length < TARGET_TOTAL ? null : now,
+    completedAt: timedOut ? null : now,
     lastGeneratedAt: now,
     targetCount: TARGET_TOTAL,
-    partial: ordered.length < TARGET_TOTAL || partial,
+    partial: isPartial,
   });
 
   return {
@@ -318,7 +406,8 @@ export async function generateRoamPlaylistForUser(userId: string, opts: RoamGene
     total: ordered.length,
     sources: loadSources(),
     skipped: false,
-    partial: ordered.length < TARGET_TOTAL || partial,
+    partial: isPartial,
+    status: timedOut ? "generating" : "ready",
   };
 }
 

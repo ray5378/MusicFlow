@@ -50,6 +50,7 @@ import { smartShuffleAdmin } from "../../services/pluginAccess.js";
 import { pruneUndeclaredPluginPlaylists } from "../../services/smartShuffle/userPlaylists.js";
 import { pruneOrphanSnapshots } from "../../services/smartShuffle/snapshots.js";
 import { SMART_SHUFFLE_PLUGIN_ID } from "../../services/smartShuffle/constants.js";
+import { toLogicalPlaylistId } from "../../services/smartShuffle/identity.js";
 import { createLogger } from "../../utils/logger.js";
 
 function isSmartShuffleRow(p: { id?: string | null; name?: string | null }): boolean {
@@ -109,6 +110,16 @@ app.put("/v1/plugins/:id", adminMiddleware, async (c) => {
   const p = db.select().from(plugins).where(eq(plugins.id, c.req.param("id")!)).get();
   if (!p) return c.json(apiError(BusinessErrorCode.NOT_FOUND, "errors.plugin.notFound"), 404);
   const body = await c.req.json().catch(() => ({}));
+  // sourcePlaylists 保存归一:插件托管歌单(物理副本/逻辑 id)一律归一为逻辑 id,
+  // 运行时再按 actor 解析到本人副本(阶段 3 / line 465)。
+  if (body && body.config && typeof body.config === "object" && Array.isArray(body.config.sourcePlaylists)) {
+    body.config = {
+      ...body.config,
+      sourcePlaylists: body.config.sourcePlaylists
+        .filter((x: any) => typeof x === "string" && x.trim().length > 0)
+        .map((x: string) => toLogicalPlaylistId(x.trim())),
+    };
+  }
   // MA 音乐源地址变更检测：保存后通知建源模块删旧源重建（其余插件无副作用）。
   let previousMaCfg: Record<string, unknown> = {};
   try { previousMaCfg = p.config ? JSON.parse(p.config) : {}; } catch { /* ignore */ }

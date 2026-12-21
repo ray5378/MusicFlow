@@ -37,6 +37,8 @@ export interface EnsureOpts {
   depth?: number;
   /** 是否要求有可播内容才算成功(默认 true)。 */
   requirePlayable?: boolean;
+  /** 管理员只读审计:允许跨用户读取已有物理副本(不触发生成/修改)。 */
+  allowAdminRead?: boolean;
 }
 
 export interface UserPlaylistResult {
@@ -292,6 +294,20 @@ export function isUserPlaylistFresh(logicalId: string, userId: string, nowMs = D
   return isUserPlaylistFreshToday(logicalId, userId, nowMs);
 }
 
+/** 用户读取副本时通用懒刷新钩子:仅启用插件生效(停用即停止自愈)。 */
+export function notifyUserPlaylistRead(logicalId: string, userId: string | null | undefined): void {
+  const uid = String(userId || "").trim();
+  if (!uid || !logicalId) return;
+  try {
+    const plugin = findInstalledPluginForLogical(logicalId);
+    if (!plugin || !plugin.enabled) return;
+    const fn = plugin.impl?.onUserPlaylistRead;
+    if (typeof fn === "function") fn.call(plugin.impl, logicalId, uid);
+  } catch {
+    /* 懒刷新失败不影响读取 */
+  }
+}
+
 const inFlight = new Map<string, Promise<UserPlaylistResult>>();
 
 /**
@@ -309,6 +325,21 @@ export async function ensureUserPlaylist(
   let logicalId: string | null = null;
   if (physical) {
     if (actor && physical.userId !== actor) {
+      if (opts.allowAdminRead) {
+        const row = getUserCopyRow(physical.logicalId, physical.userId);
+        if (row) {
+          const decl = findPlaylistDeclaration(physical.logicalId);
+          return {
+            ok: true,
+            logicalId: physical.logicalId,
+            physicalId: row.id,
+            row,
+            pluginId: decl?.pluginId,
+            enabled: decl?.pluginEnabled,
+            partial: !hasPlayableContent(row.id),
+          };
+        }
+      }
       return { ok: false, logicalId: physical.logicalId, physicalId: raw, reason: "forbidden_cross_user" };
     }
     logicalId = physical.logicalId;
@@ -404,7 +435,7 @@ export async function ensureUserPlaylist(
     try {
       const startedAt = new Date().toISOString();
       markUserPlaylistState(logicalId, actor, { status: "generating", startedAt });
-      await plugin.impl.generateForUser(actor, {
+      const genRes = await plugin.impl.generateForUser(actor, {
         logicalId,
         force: !!opts.force,
         deadline,
@@ -412,11 +443,17 @@ export async function ensureUserPlaylist(
         depth: depth + 1,
       });
       const row = getUserCopyRow(logicalId, actor);
-      const partial = row ? (requirePlayable ? !hasPlayableContent(row.id) : false) : true;
+      const genPartial = !!(genRes && typeof genRes === "object" && (genRes as any).partial);
+      const partial = genPartial || (row ? (requirePlayable ? !hasPlayableContent(row.id) : false) : true);
+      const genStatus =
+        genRes && typeof genRes === "object" && ((genRes as any).status === "generating" || (genRes as any).status === "ready")
+          ? ((genRes as any).status as "generating" | "ready")
+          : null;
       if (row) {
+        const status = genStatus ?? (partial ? "generating" : "ready");
         markUserPlaylistState(logicalId, actor, {
-          status: partial ? "generating" : "ready",
-          completedAt: partial ? null : new Date().toISOString(),
+          status,
+          completedAt: status === "ready" ? new Date().toISOString() : null,
           lastGeneratedAt: new Date().toISOString(),
           partial,
         });

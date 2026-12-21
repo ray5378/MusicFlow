@@ -4,7 +4,7 @@ import {
   BusinessErrorCode,
   NATIVE_APP,
   PERM,
-  RANDOM_PLAYLIST_ID,
+
   albums,
   and,
   apiError,
@@ -27,7 +27,7 @@ import {
   isPluginSyncPlaylist,
   like,
   log,
-  maybeRefreshRandomSongs,
+
   or,
   parsePlaylistFile,
   permMiddleware,
@@ -46,7 +46,7 @@ import {
 } from "./shared.js";
 import { createLogger } from "../../utils/logger.js";
 import { deletePlaylistCascade } from "../../services/playlistDelete.js";
-import { resolvePlaylistForActor } from "../../services/smartShuffle/userPlaylists.js";
+import { notifyUserPlaylistRead, resolvePlaylistForActor } from "../../services/smartShuffle/userPlaylists.js";
 import { isDeclaredLogicalPlaylist } from "../../services/smartShuffle/identity.js";
 
 const playlistLog = createLogger("PLAYLIST");
@@ -88,9 +88,6 @@ export function buildPlaylistsPage(qp: {
   const where = and(
     // 分区隔离:音乐歌单列表不含学习歌单(学习歌单走 /v1/study/playlists)。
     eq(playlists.kind, "music"),
-    // 旧全局共享类合行(无 plugin_logical_id 的 keyword-roam)已迁移删除,列表兜底隐藏;
-    // 用户级副本(plugin_logical_id 非空)按 owner/可见性正常展示(本人可见、与自建混排平铺)。
-    sql`NOT (COALESCE(${playlists.sourcePlugin}, '') = 'keyword-roam' AND COALESCE(${playlists.pluginLogicalId}, '') = '')`,
     user?.isAdmin
       ? or(
           // 管理员列表仅自己副本 + 全部非副本歌单(不暴露他人插件副本)。
@@ -216,9 +213,8 @@ function readPlaylistPoolEntries(force = false): PlaylistPoolEntry[] {
     .from(playlists)
     .where(and(
       eq(playlists.kind, "music"),
-      // 首页随机歌单池排除全部插件托管用户副本(通用规则:plugin_logical_id 非空)与旧共享类合行。
+      // 首页随机歌单池排除全部插件托管用户副本(通用规则:plugin_logical_id 非空)。
       sql`COALESCE(${playlists.pluginLogicalId}, '') = ''`,
-      sql`COALESCE(${playlists.sourcePlugin}, '') != 'keyword-roam'`,
     ))
     .all();
   const entries = rows.map((r) => ({
@@ -373,9 +369,8 @@ app.get("/v1/playlists/export-all", permMiddleware(PERM.PLAYLIST_IMPORT), (c) =>
   const mine = db.select().from(playlists)
     .where(and(
       eq(playlists.ownerId, user?.id || ""),
-      // 导出排除全部插件托管用户副本(通用规则)与旧共享类合行。
+      // 导出排除全部插件托管用户副本(通用规则)。
       sql`COALESCE(${playlists.pluginLogicalId}, '') = ''`,
-      sql`COALESCE(${playlists.sourcePlugin}, '') != 'keyword-roam'`,
     ))
     .all();
   const api = syncApi();
@@ -552,7 +547,6 @@ app.get("/playlist", (c) => {
   const user = c.get("user");
   const all = db.select().from(playlists).all()
     .filter(p => p.kind !== "study"
-      && !(p.sourcePlugin === "keyword-roam" && !p.pluginLogicalId)
       && (p.ownerId === user?.id || p.isPublic || p.sourceUrl))
     // 对外统一逻辑 id(副本行返回 plugin_logical_id)。
     .map(p => (p.pluginLogicalId ? { ...p, id: p.pluginLogicalId, physicalId: p.id } : p as any));
@@ -572,13 +566,14 @@ app.get("/playlist", (c) => {
 app.get("/playlist/:id/tracks", async (c) => {
   const user = c.get("user") as any;
   const id = decodeRouteId(c.req.param("id")!);
-  const resolved = await resolvePlaylistForActor(id, user?.id);
+  const resolved = await resolvePlaylistForActor(id, user?.id, { allowAdminRead: !!user?.isAdmin });
   if (!resolved.ok || !resolved.row) return c.json(apiError(BusinessErrorCode.NOT_FOUND, "errors.playlist.notFound"), apiErrorStatus(BusinessErrorCode.NOT_FOUND));
   const row = resolved.row;
   if (row.kind === "study") return c.json(apiError(BusinessErrorCode.NOT_FOUND, "errors.playlist.notFound"), apiErrorStatus(BusinessErrorCode.NOT_FOUND));
   if (!row.isPublic && row.ownerId !== user?.id && !user?.isAdmin && !row.sourceUrl) {
     return c.json(apiError(BusinessErrorCode.NOT_FOUND, "errors.playlist.notFound"), apiErrorStatus(BusinessErrorCode.NOT_FOUND));
   }
+  if (resolved.logicalId) notifyUserPlaylistRead(resolved.logicalId, user?.id);
   return c.json(db.select().from(playlistSongs).where(eq(playlistSongs.playlistId, row.id)).all().filter(e => e.playable && e.songId));
 });
 
@@ -593,7 +588,7 @@ app.get("/v1/playlists/:id/tracks", permMiddleware(PERM.PLAYLIST_VIEW), async (c
   const pageSize = Math.min(200, Math.max(1, parseInt(c.req.query("pageSize") || "50") || 50));
   // 统一解析:插件用户级逻辑 id(类合/固定推荐/漫游)按当前 actor 确保本人副本;
   // 普通歌单/物理副本原样读取(物理副本要求 owner/admin 可见性)。
-  const resolved = await resolvePlaylistForActor(id, user?.id);
+  const resolved = await resolvePlaylistForActor(id, user?.id, { allowAdminRead: !!user?.isAdmin });
   if (!resolved.ok || !resolved.row) return c.json(apiError(BusinessErrorCode.NOT_FOUND, "errors.playlist.notFound"), apiErrorStatus(BusinessErrorCode.NOT_FOUND));
   const playlist = resolved.row;
   if (playlist.kind === "study") return c.json(apiError(BusinessErrorCode.NOT_FOUND, "errors.playlist.notFound"), apiErrorStatus(BusinessErrorCode.NOT_FOUND));
@@ -602,9 +597,8 @@ app.get("/v1/playlists/:id/tracks", permMiddleware(PERM.PLAYLIST_VIEW), async (c
   }
   const physicalId = playlist.id as string;
   const outId = (playlist.pluginLogicalId as string) || physicalId;
-  // 「随机歌曲」固定歌单惰性刷新:客户端(音流随心听)读取曲目列表时若超过
-  // 刷新间隔则立即重建,播完一轮再来取时歌单必然已刷新好 → 无空白等待。
-  if (physicalId === RANDOM_PLAYLIST_ID || playlist.pluginLogicalId === RANDOM_PLAYLIST_ID) maybeRefreshRandomSongs(user?.id);
+  // 用户级歌单读取时的通用懒刷新(核心不写死插件;仅启用插件钩子生效)。
+  if (resolved.logicalId) notifyUserPlaylistRead(resolved.logicalId, user?.id);
   // Push total / matched counts + the page slice to SQL instead of pulling
   // every entry and slicing in JS. orderBy(position, id) keeps pagination
   // stable and follows the playlist's intended track order.

@@ -98,7 +98,7 @@ import { useI18n } from "vue-i18n";
 import { useRouter } from "vue-router";
 import api, { formatApiError } from "@/api";
 import { waitAsyncTask } from "@/utils/asyncTask";
-import { ElMessage } from "element-plus";
+import { ElMessage, ElMessageBox } from "element-plus";
 import PlaylistCard from "@/components/PlaylistCard.vue";
 import LazyMount from "@/components/LazyMount.vue";
 import { useItemActions } from "@/composables/useItemActions";
@@ -230,6 +230,15 @@ const homeCardsMerged = computed<any[]>(() => [...fixedCards.value, ...randomCar
 const refreshing = ref(false);
 async function refreshRoam() {
   if (refreshing.value) return;
+  try {
+    await ElMessageBox.confirm(t("home.refreshRoamConfirm"), t("home.refreshRoamConfirmTitle"), {
+      type: "warning",
+      confirmButtonText: t("common.confirm"),
+      cancelButtonText: t("common.cancel"),
+    });
+  } catch {
+    return;
+  }
   refreshing.value = true;
   try {
     const res = await api.post("/rest/api/v1/recommend/refresh", {}, { timeout: 15000 });

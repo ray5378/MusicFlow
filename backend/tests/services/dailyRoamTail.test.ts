@@ -77,6 +77,10 @@ beforeEach(() => {
 
 describe("dailyRoam 长尾", () => {
   it("读配置抛错 → 回落默认两张固定源,日调度不中断", async () => {
+    // 隔离:随机顺序执行时其它用例可能已在曲库补入 tail-s5+;固定回基线 5 首。
+    sqlite.prepare("DELETE FROM playlist_songs WHERE song_id LIKE 'tail-s%'").run();
+    sqlite.prepare("DELETE FROM songs WHERE id LIKE 'tail-s%'").run();
+    seedSongs(5);
     seedUserCopy(TODAY_PHYS, "每日推荐", "pl-daily-today", 0, 3);
     seedUserCopy(LOCAL_PHYS, "本地推荐", "pl-daily-local", 2, 5);
     const r = await generateRoamPlaylistForUser(UID, { force: true });
@@ -110,8 +114,8 @@ describe("dailyRoam 长尾", () => {
     // 清空全库歌曲,使全库随机补足也无内容
     const backup = sqlite.prepare("SELECT COUNT(*) AS n FROM songs").get() as any;
     try {
+      sqlite.prepare("DELETE FROM playlist_songs").run();
       sqlite.prepare("DELETE FROM songs WHERE id LIKE 'tail-s%'").run();
-      sqlite.prepare("DELETE FROM playlist_songs WHERE song_id LIKE 'tail-s%'").run();
       const r = await generateRoamPlaylistForUser(UID, { force: true });
       expect(r.skipped).toBe(true);
       const row = sqlite.prepare("SELECT comment FROM playlists WHERE id = ?").get(ROAM_PHYS) as any;

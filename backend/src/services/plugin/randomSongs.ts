@@ -594,4 +594,8 @@ export const randomSongsPlugin: any = {
     if (logicalId !== RANDOM_PLAYLIST_ID) return false;
     return isRandomSongsUserFresh(userId, nowMs);
   },
+  onUserPlaylistRead(logicalId: string, userId: string): void {
+    if (logicalId !== RANDOM_PLAYLIST_ID) return;
+    maybeRefreshRandomSongs(userId);
+  },
 };

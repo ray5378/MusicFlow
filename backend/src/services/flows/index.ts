@@ -14,6 +14,7 @@ import { getQueueController } from "../player/index.js";
 import { setDlnaVolume as setDeviceVolume, refreshDlnaDevices as refreshDevices } from "../ma/dlnaDeviceView.js";
 import { resolveContentSongs, songsToQueueItems } from "../content.js";
 import { isFixedRecommendPlaylist, ensureHomePlaylist } from "../plugin/fixedRecommend.js";
+import { toLogicalPlaylistId } from "../smartShuffle/identity.js";
 import { getGroupManager, splitMemberId } from "../group/index.js";
 import { checkPlayTarget } from "../playTarget.js";
 import { rescanAirPlayDevices } from "../ma/airplayDeviceView.js";
@@ -433,9 +434,12 @@ async function runInternal(flowId: string, baseUrl: string): Promise<void> {
             throw new Error(`内容解析失败:${node.name ? `「${node.name}」` : "所选内容"}无可播放歌曲`);
           }
             const items = songsToQueueItems(resolved.rows);
+          // 队列来源上下文保留逻辑 id;队列归属流程 owner。
+          const logicalPlaylistId = node.contentType === "playlist" ? toLogicalPlaylistId(node.id) : node.id;
+          const contentContext = node.contentType === "playlist" ? `playlist:${logicalPlaylistId}` : undefined;
           for (const pid of activeTargets) {
             const parsed = parseOrThrow(pid);
-            await qm.playFrom(parsed.id, items, node.startIndex || 0, baseUrl);
+            await qm.playFrom(parsed.id, items, node.startIndex || 0, baseUrl, contentContext, undefined, flow.ownerUserId);
             log.debug(`流程 ${flow.name} 已播放 ${nameOf(pid)} → 「${resolved.name}」`);
           }
           break;

@@ -489,6 +489,8 @@ export interface RecommenderPlugin {
   /** 可选:按插件自身规则判定某用户副本是否仍新鲜(如 random-songs 按 refreshMinutes);
    *  未提供时核心按 plugin_playlist_user_state.last_generated_at 是否今日判定。 */
   isUserPlaylistFresh?(logicalId: string, userId: string, nowMs?: number): boolean;
+  /** 可选:用户读取其副本时的懒刷新钩子(核心按逻辑 id 通用调用,不写死插件)。 */
+  onUserPlaylistRead?(logicalId: string, userId: string): void;
   /** 通用用户级逻辑歌单声明钩子(动态逻辑 id,如类合 pl-kw-*)。 */
   isDeclaredUserPlaylist?(logicalId: string): boolean;
   listDeclaredUserPlaylists?(): string[];
@@ -513,6 +515,8 @@ export interface ComboPlaylistPlugin {
   /** 可选:按插件自身规则判定某用户副本是否仍新鲜(如 random-songs 按 refreshMinutes);
    *  未提供时核心按 plugin_playlist_user_state.last_generated_at 是否今日判定。 */
   isUserPlaylistFresh?(logicalId: string, userId: string, nowMs?: number): boolean;
+  /** 可选:用户读取其副本时的懒刷新钩子(核心按逻辑 id 通用调用,不写死插件)。 */
+  onUserPlaylistRead?(logicalId: string, userId: string): void;
 }
 
 /** Implemented by `sync` plugins that declare "playlistSync". Called by the
@@ -550,6 +554,8 @@ export interface LocalRecommendPlugin {
   /** 可选:按插件自身规则判定某用户副本是否仍新鲜(如 random-songs 按 refreshMinutes);
    *  未提供时核心按 plugin_playlist_user_state.last_generated_at 是否今日判定。 */
   isUserPlaylistFresh?(logicalId: string, userId: string, nowMs?: number): boolean;
+  /** 可选:用户读取其副本时的懒刷新钩子(核心按逻辑 id 通用调用,不写死插件)。 */
+  onUserPlaylistRead?(logicalId: string, userId: string): void;
 }
 
 /** Implemented by `lyrics` plugins that declare "lyricProvider".
