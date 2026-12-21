@@ -2,7 +2,6 @@
 import type { Hono } from "hono";
 import { forgetExternalPlugin } from "../../plugins/discovery.js";
 import {
-  BUILTIN_RENDERER_IDS,
   BusinessErrorCode,
   MAX_PROBE_BATCH,
   addRegistry,
@@ -43,11 +42,19 @@ import {
   uuidv4,
 } from "./shared.js";
 import { isQrActionMethod, withImageDataUrl } from "../../plugins/qrAction.js";
-import { BUILTIN_PLAYER_PAGE_IDS, BUILTIN_FORCE_ENABLED_IDS } from "../../plugins/builtins.js";
+import { isBuiltinForcedEnabled } from "../../plugins/forcedEnabled.js";
 // MA id 常量取 MA 配置层(非插件实现),避免核心直 import renderers/ 违反 check-core 规则B。
 import { MA_RENDERER_ID } from "../../services/ma/configStore.js";
 import { clearPluginNotices } from "../../plugins/notices.js";
+import { smartShuffleAdmin } from "../../services/pluginAccess.js";
+import { pruneUndeclaredPluginPlaylists } from "../../services/smartShuffle/userPlaylists.js";
+import { pruneOrphanSnapshots } from "../../services/smartShuffle/snapshots.js";
+import { SMART_SHUFFLE_PLUGIN_ID } from "../../services/smartShuffle/constants.js";
 import { createLogger } from "../../utils/logger.js";
+
+function isSmartShuffleRow(p: { id?: string | null; name?: string | null }): boolean {
+  return p.name === SMART_SHUFFLE_PLUGIN_ID || p.id === SMART_SHUFFLE_PLUGIN_ID;
+}
 
 /** Derive a fresh default config from a plugin manifest's configSchema.
  *  Generic "restore defaults" for any plugin: only fields that declare a
@@ -112,15 +119,32 @@ app.put("/v1/plugins/:id", adminMiddleware, async (c) => {
     const conflict = homePositionConflictForSave(p.id, body.config);
     if (conflict) return c.json(apiError(BusinessErrorCode.INVALID_PARAM, conflict), apiErrorStatus(BusinessErrorCode.INVALID_PARAM));
   }
+  // 智能随机配置:严格校验 defaultDays ≥1;通用表单未带 playlistOverrides 时保留原覆盖表
+  // (覆盖表由管理员接口/歌单页独立维护,不能被通用配置保存清空)。
+  let nextConfig: any = body.config;
+  if (isSmartShuffleRow(p)) {
+    const merged = smartShuffleAdmin.normalizePluginConfigForSave(p.config, body.config ?? {});
+    if (!merged.ok) {
+      return c.json(apiError(BusinessErrorCode.INVALID_PARAM, merged.error), 400);
+    }
+    nextConfig = merged.config;
+  }
+  // 内置强制启用插件(渲染器/播放器页/预取判官)保持 enabled=1;其余内置插件(如
+  // core-smart-shuffle 等 core 行为开关)保存配置时**必须保留原启停状态**,不能借
+  // 保存配置把已停用插件重新启用(四轮审计修正)。
+  const builtinForcedOn = isBuiltinForcedEnabled(p.id) || isBuiltinForcedEnabled(p.name);
   db.update(plugins).set({
-    config: body.config !== undefined ? JSON.stringify(body.config) : p.config,
-    // 内置核心插件强制启用,忽略停用请求(可更新配置/描述,不可停用)。
-    enabled: builtin ? 1 : (body.enabled !== undefined ? (body.enabled ? 1 : 0) : p.enabled),
+    config: nextConfig !== undefined ? JSON.stringify(nextConfig) : p.config,
+    enabled: builtinForcedOn ? 1 : (body.enabled !== undefined ? (body.enabled ? 1 : 0) : p.enabled),
     description: typeof body.description === "string" ? body.description : p.description,
     version: typeof body.version === "string" ? body.version : p.version,
     name: typeof body.name === "string" ? body.name : p.name,
     updatedAt: new Date().toISOString(),
   }).where(eq(plugins.id, p.id)).run();
+  if (isSmartShuffleRow(p) && nextConfig !== undefined) {
+    // 保存设置后立即按新保留期清理播放历史。
+    smartShuffleAdmin.recomputeRetentionAndCleanup();
+  }
   // 插件配置变更(如 go-music-dl 勾选/取消「关闭首页推荐」、改首页平台或数量)后
   // 立即清空平台精选聚合缓存,避免首页继续命中旧的 5min 缓存/pending 占位。
   if (body.config !== undefined) clearRecommendCache();
@@ -184,11 +208,17 @@ app.put("/v1/plugins/:id/reset-config", adminMiddleware, (c) => {
   if (schema.length === 0) {
     return c.json(apiError(BusinessErrorCode.INVALID_PARAM, "No resettable config for this plugin"), 400);
   }
-  const fresh = configDefaultsFromManifest(manifest);
+  // 智能随机:恢复默认保留 defaultDays=7 + 已有 playlistOverrides(覆盖表不走通用表单)。
+  const fresh = isSmartShuffleRow(p)
+    ? smartShuffleAdmin.resetConfig(p.config)
+    : configDefaultsFromManifest(manifest);
   db.update(plugins)
     .set({ config: JSON.stringify(fresh), updatedAt: new Date().toISOString() })
     .where(eq(plugins.id, p.id))
     .run();
+  if (isSmartShuffleRow(p)) {
+    smartShuffleAdmin.recomputeRetentionAndCleanup();
+  }
   clearRecommendCache();
   return c.json({ success: true, config: fresh });
 });
@@ -215,10 +245,7 @@ app.put("/v1/plugins/:id/toggle", adminMiddleware, (c) => {
   // 服务,且 DB 与运行时状态容易失配(改配置的 PUT 会把 enabled 写回 1 却不重启)。
   // 服务启动只由 index.ts 启动门控掌握;core 行为插件(同曲多源组/播放优选)的
   // 状态开关不受影响,仍可整体停用。
-  const builtinRenderer = BUILTIN_RENDERER_IDS.has(p.id) || BUILTIN_RENDERER_IDS.has(p.name);
-  // 内置 playerPage 插件(客户端/群组)同样只读强制启用:幂等置 1。
-  const forcedOn = builtinRenderer || BUILTIN_PLAYER_PAGE_IDS.has(p.id) || BUILTIN_PLAYER_PAGE_IDS.has(p.name)
-    || BUILTIN_FORCE_ENABLED_IDS.has(p.id) || BUILTIN_FORCE_ENABLED_IDS.has(p.name);
+  const forcedOn = isBuiltinForcedEnabled(p.id) || isBuiltinForcedEnabled(p.name);
   const nextEnabled = forcedOn ? 1 : (p.enabled ? 0 : 1);
   db.update(plugins).set({ enabled: nextEnabled }).where(eq(plugins.id, p.id)).run();
   clearRecommendCache();
@@ -246,6 +273,19 @@ app.delete("/v1/plugins/:id", adminMiddleware, (c) => {
   db.delete(plugins).where(eq(plugins.id, p.id)).run();
   // 删除插件时清掉它遗留的提醒,避免同 id 重装后弹出一条与当前状态无关的旧提醒。
   clearPluginNotices(p.id);
+  // 插件卸载 → 其声明的逻辑歌单失效:清理对应 playlistOverrides 并立即重算保留期清理历史;
+  // 同时清理声明失效的物理副本与孤儿快照(逻辑 delete/卸载/声明失效才清快照)。
+  try {
+    smartShuffleAdmin.onPluginDeclarationsChanged();
+  } catch (e: any) {
+    log.warn(`[PLUGIN] 卸载后清理智能随机覆盖失败(忽略): ${String(e?.message || e)}`);
+  }
+  try {
+    pruneUndeclaredPluginPlaylists();
+    pruneOrphanSnapshots();
+  } catch (e: any) {
+    log.warn(`[PLUGIN] 卸载后清理失效副本/快照失败(忽略): ${String(e?.message || e)}`);
+  }
   log.info(`[PLUGIN] 已删除插件 ${p.id} (${p.name || ""})`);
   return c.json({ success: true });
 });

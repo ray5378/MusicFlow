@@ -26,6 +26,7 @@ import {
   runLocalDailyRecommendJob,
   localRecommendPlugin,
   LOCAL_FIXED_PLAYLIST_ID,
+  localPlaylistIdFor,
   LOCAL_RECOMMEND_PLUGIN_ID,
   DAILY_TAG_LOCAL,
   DEFAULT_SONG_COUNT,
@@ -104,7 +105,7 @@ function seedPlaylist(id: string, songIds: string[], playable = true) {
 }
 
 function mp(): string[] {
-  return (sqlite.prepare("SELECT song_id FROM playlist_songs WHERE playlist_id = ? ORDER BY position").all(LOCAL_FIXED_PLAYLIST_ID) as any[]).map(
+  return (sqlite.prepare("SELECT song_id FROM playlist_songs WHERE playlist_id = ? ORDER BY position").all(localPlaylistIdFor(owner)) as any[]).map(
     (r) => r.song_id,
   );
 }
@@ -139,6 +140,7 @@ beforeAll(() => {
 beforeEach(() => {
   sqlite.prepare("DELETE FROM playlist_songs").run();
   sqlite.prepare("DELETE FROM playlists").run();
+  sqlite.prepare("DELETE FROM plugin_playlist_user_state").run();
   sqlite.prepare("DELETE FROM play_history").run();
   sqlite.prepare("DELETE FROM user_favorite_songs").run();
   sqlite.prepare("DELETE FROM playlist_cover_claims").run();
@@ -146,6 +148,11 @@ beforeEach(() => {
   sqlite.prepare("DELETE FROM albums").run();
   sqlite.prepare("DELETE FROM artists").run();
   sqlite.prepare("DELETE FROM settings").run();
+  sqlite.prepare("UPDATE users SET is_active = 1, last_active_at = ?, created_at = ? WHERE id = ?").run(
+    new Date().toISOString(),
+    new Date().toISOString(),
+    owner,
+  );
   setCfg({});
 });
 
@@ -364,14 +371,15 @@ describe("pickRandomLibrarySongs:O(limit) 抽样", () => {
 describe("generateLocalDailyPlaylist 的其余分支", () => {
   it("固定歌单已存在但名字是旧名 → 自动改名并继续生成", async () => {
     seedLibrary();
+    const pid = localPlaylistIdFor(owner);
     sqlite
       .prepare(
-        "INSERT INTO playlists (id, name, owner_id, is_public, comment, created_at, updated_at) VALUES (?,?,?,1,'',?,?)",
+        "INSERT INTO playlists (id, name, owner_id, is_public, comment, created_at, updated_at) VALUES (?,?,?,0,'',?,?)",
       )
-      .run(LOCAL_FIXED_PLAYLIST_ID, "每日推荐", owner, iso(1), iso(1));
+      .run(pid, "每日推荐", owner, iso(1), iso(1));
     const r = await generateLocalDailyPlaylist(new Date("2026-09-20T12:00:00Z"), { force: true });
     expect(r!.skipped).toBe(false);
-    const row = sqlite.prepare("SELECT name, comment FROM playlists WHERE id = ?").get(LOCAL_FIXED_PLAYLIST_ID) as any;
+    const row = sqlite.prepare("SELECT name, comment FROM playlists WHERE id = ?").get(pid) as any;
     expect(row.name).toBe("本地推荐");
     expect(row.comment).toContain(DAILY_TAG_LOCAL);
   });
@@ -431,7 +439,7 @@ describe("插件入口", () => {
     seedLibrary();
     seedPlaylist("pl-pool", ["s0", "s1", "s2"]);
     setCfg({ sourcePlaylists: ["pl-pool"], count: 2, excludeRecent: false });
-    sqlite.prepare("DELETE FROM playlists WHERE id = ?").run(LOCAL_FIXED_PLAYLIST_ID);
+    sqlite.prepare("DELETE FROM playlists WHERE id = ?").run(localPlaylistIdFor(owner));
     const msg = await localRecommendPlugin.runDailyJob!({ force: true });
     expect(typeof msg).toBe("string");
     expect(msg).toContain("本地推荐");
@@ -442,7 +450,7 @@ describe("插件入口", () => {
 
   it("plugin.generateLocalDailyPlaylist 直接转发生成函数", async () => {
     seedLibrary();
-    sqlite.prepare("DELETE FROM playlists WHERE id = ?").run(LOCAL_FIXED_PLAYLIST_ID);
+    sqlite.prepare("DELETE FROM playlists WHERE id = ?").run(localPlaylistIdFor(owner));
     const r = await localRecommendPlugin.generateLocalDailyPlaylist!(new Date("2026-09-24T12:00:00Z"), { force: true });
     expect(r!.skipped).toBe(false);
     expect(r!.playlistId).toBe(LOCAL_FIXED_PLAYLIST_ID);

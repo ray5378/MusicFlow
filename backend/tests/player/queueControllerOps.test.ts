@@ -1214,3 +1214,177 @@ describe("预探测回调守卫", () => {
   });
 
 });
+
+// ==================== 阶段 5 / line 519:晚到可播曲精确入队 ====================
+describe("appendMatchedItems:晚到可播曲按游标位置精确补齐", () => {
+  const mk = (over: Any = {}) => {
+    const built = mkQC("m1", {
+      items: [
+        { songId: "s1", title: "t1", entryKey: "k:s1", duration: 200 },
+        { songId: "s2", title: "t2", entryKey: "k:s2", duration: 200 },
+        { songId: "s3", title: "t3", entryKey: "k:s3", duration: 200 },
+      ],
+      currentIndex: 0,
+      playMode: "order",
+      ...over,
+    });
+    const q = built.any.queues.get("m1");
+    q.contentContext = "playlist:pl1";
+    built.any.queueRevisions.set("m1", 5);
+    built.any.startEntryKey.set("m1", "k:s1");
+    built.any.lastPos.delete("m1");
+    built.any.lastPlaying.delete("m1");
+    built.any.playStartedAt.delete("m1");
+    return built;
+  };
+
+  const extras = [{ songId: "s4", title: "t4", entryKey: "k:s4" }];
+
+  it("闸门① :contentContext 不符(用户切内容)→ context-mismatch,不入队", () => {
+    const { qc } = mk();
+    const r = qc.appendMatchedItems("dlna:m1", extras, { contentContext: "playlist:other" });
+    expect(r.skipped).toBe("context-mismatch");
+    expect(qc.snapshot("dlna:m1").items.map((i: Any) => i.songId)).toEqual(["s1", "s2", "s3"]);
+  });
+
+  it("闸门② :queue_rev 已变(补齐期间用户改队列)→ rev-changed,不入队", () => {
+    const { qc } = mk();
+    const r = qc.appendMatchedItems("dlna:m1", extras, { contentContext: "playlist:pl1", expectedRev: 4 });
+    expect(r.skipped).toBe("rev-changed");
+    expect(qc.snapshot("dlna:m1").items.length).toBe(3);
+  });
+
+  it("闸门③ :songId 已在队列 → 去重不重复补", () => {
+    const { qc } = mk();
+    const r = qc.appendMatchedItems("dlna:m1", [{ songId: "s2", title: "dup" }], { contentContext: "playlist:pl1" });
+    expect(r.appended).toBe(0);
+    expect(qc.snapshot("dlna:m1").items.length).toBe(3);
+  });
+
+  it("未开播/未前进(当前曲=起播项、无进度)→ 插游标后,下一首即播", () => {
+    const { qc } = mk();
+    const r = qc.appendMatchedItems("dlna:m1", extras, { contentContext: "playlist:pl1" });
+    expect(r.appended).toBe(1);
+    expect(qc.snapshot("dlna:m1").items.map((i: Any) => i.songId)).toEqual(["s1", "s4", "s2", "s3"]);
+  });
+
+  it("已开播(有播放进度)→ 追加队尾,不插队", () => {
+    const { qc, any } = mk();
+    any.lastPos.set("m1", 30);
+    const r = qc.appendMatchedItems("dlna:m1", extras, { contentContext: "playlist:pl1" });
+    expect(r.appended).toBe(1);
+    expect(qc.snapshot("dlna:m1").items.map((i: Any) => i.songId)).toEqual(["s1", "s2", "s3", "s4"]);
+  });
+
+  it("已切歌(当前曲≠起播项)→ 追加队尾,不插队", () => {
+    const { qc, any } = mk({ currentIndex: 2 });
+    const r = qc.appendMatchedItems("dlna:m1", extras, { contentContext: "playlist:pl1" });
+    expect(r.appended).toBe(1);
+    expect(qc.snapshot("dlna:m1").items.map((i: Any) => i.songId)).toEqual(["s1", "s2", "s3", "s4"]);
+  });
+
+  it("shuffle 模式未开播 → 新下标插到 shufflePos+1,既有下标不动", () => {
+    const { qc, any } = mk({ playMode: "shuffle", extra: { shuffleOrder: [0, 2, 1], shufflePos: 0, shuffleLen: 3 } });
+    const r = qc.appendMatchedItems("dlna:m1", extras, { contentContext: "playlist:pl1" });
+    expect(r.appended).toBe(1);
+    const q = any.queues.get("m1");
+    // 新曲下标=3,插到 pos=0 之后 → [0,3,2,1];下一首即播 s4。
+    expect(q.shuffleOrder).toEqual([0, 3, 2, 1]);
+    expect(q.shuffleLen).toBe(4);
+    expect(q.items.map((i: Any) => i.songId)).toEqual(["s1", "s2", "s3", "s4"]);
+  });
+
+  it("shuffle 模式已开播 → 新下标追加到剩余序列尾部(非插队)", () => {
+    const { qc, any } = mk({ playMode: "shuffle", extra: { shuffleOrder: [0, 2, 1], shufflePos: 1, shuffleLen: 3 } });
+    any.lastPos.set("m1", 30);
+    const r = qc.appendMatchedItems("dlna:m1", extras, { contentContext: "playlist:pl1" });
+    expect(r.appended).toBe(1);
+    const q = any.queues.get("m1");
+    expect(q.shuffleOrder).toEqual([0, 2, 1, 3]);
+    expect(q.shufflePos).toBe(1); // 游标不变,正在播的曲不受影响
+  });
+
+  it("无队列 → no-queue,不崩", () => {
+    const { qc } = mk();
+    const r = qc.appendMatchedItems("dlna:none", extras, { contentContext: "playlist:pl1" });
+    expect(r.skipped).toBe("no-queue");
+  });
+});
+
+// ==================== 阶段 5 / line 519:shuffle 增量维护(删/加/跳/拖,不整体重算) ====================
+describe("shuffle 增量维护:删歌 key 重映射 / 加歌插游标后 / 跳播只定位 / 拖拽只重排未播", () => {
+  // 预设一条合法 shuffle 序列(4 首带 entryKey),播放序 [s1,s3,s2,s4],游标停在 s3。
+  const mkShuf = () => {
+    const built = mkQC("sh", {
+      items: [
+        { songId: "s1", title: "t1", entryKey: "k1", mime: "audio/mpeg", duration: 200 },
+        { songId: "s2", title: "t2", entryKey: "k2", mime: "audio/mpeg", duration: 200 },
+        { songId: "s3", title: "t3", entryKey: "k3", mime: "audio/mpeg", duration: 200 },
+        { songId: "s4", title: "t4", entryKey: "k4", mime: "audio/mpeg", duration: 200 },
+      ],
+      currentIndex: 2, // 当前曲 = s3
+      playMode: "shuffle",
+      extra: { shuffleOrder: [0, 2, 1, 3], shufflePos: 1, shuffleLen: 4 },
+    });
+    return built;
+  };
+
+  it("删歌:按 entryKey 移除被删项并重映射剩余下标,不整体重排", () => {
+    const { qc, any } = mkShuf();
+    // 删 items[0]=s1(k1),当前曲 s3 应左移为 idx=1。
+    qc.removeAt("dlna:sh", 0, "http://b");
+    const q = any.queues.get("sh");
+    expect(q.items.map((i: Any) => i.songId)).toEqual(["s2", "s3", "s4"]);
+    // 旧播放序 [s1,s3,s2,s4] 去掉 s1 → [s3,s2,s4] = 下标 [1,0,2]
+    expect(q.shuffleOrder).toEqual([1, 0, 2]);
+    expect(q.shuffleLen).toBe(3);
+    // 当前曲 s3 新下标=1,在序列 [1,0,2] 的位置=0
+    expect(q.shufflePos).toBe(0);
+  });
+
+  it("加歌(shuffle):新曲插游标后(下一首即播),既有下标不变", async () => {
+    const { qc, any } = mkShuf();
+    await qc.enqueue("dlna:sh", [{ songId: "s5", title: "t5", entryKey: "k5", mime: "audio/mpeg" }], "http://b");
+    const q = any.queues.get("sh");
+    // 新曲 push 到 items 队尾 idx=4;插到 shufflePos=1 之后 → [0,2,4,1,3]
+    expect(q.shuffleOrder).toEqual([0, 2, 4, 1, 3]);
+    expect(q.shufflePos).toBe(1); // 当前曲不受影响
+    expect(q.shuffleLen).toBe(5);
+    expect(q.items.map((i: Any) => i.songId)).toEqual(["s1", "s2", "s3", "s4", "s5"]);
+  });
+
+  it("加歌(order):保持追加队尾语义(兼容既有 API)", async () => {
+    const built = mkQC("sh", { currentIndex: 1, playMode: "order" });
+    await built.qc.enqueue("dlna:sh", [{ songId: "s5", title: "t5", mime: "audio/mpeg" }], "http://b");
+    expect(built.any.queues.get("sh").items.map((i: Any) => i.songId)).toEqual(["s1", "s2", "s3", "s5"]);
+  });
+
+  it("跳播:只定位 shufflePos 到目标曲在现有序列中的位置,不改剩余序列", async () => {
+    const { qc, any } = mkShuf();
+    // 跳到 s2(items idx=1),它在播放序 [0,2,1,3] 中的位置=2。
+    await qc.jumpTo("dlna:sh", 1, "http://b");
+    const q = any.queues.get("sh");
+    expect(q.shuffleOrder).toEqual([0, 2, 1, 3]); // 序列未被重建/钉头
+    expect(q.shufflePos).toBe(2);
+  });
+
+  it("拖拽:只重排剩余未播段,游标与已播部分不动,不整体重算", () => {
+    const { qc, any } = mkShuf();
+    // 播放序 [s1,s3,s2,s4],游标在 s3(已播 s1,s3)。把 items[0]=s1 拖到 items[3]。
+    qc.reorder("dlna:sh", 0, 3);
+    const q = any.queues.get("sh");
+    expect(q.items.map((i: Any) => i.songId)).toEqual(["s2", "s3", "s4", "s1"]);
+    // 已播段 [s1,s3] 保持原顺序 = 新下标 [3,1];未播段按 items 新顺序 = [0(s2),2(s4)]
+    expect(q.shuffleOrder).toEqual([3, 1, 0, 2]);
+    expect(q.shufflePos).toBe(1); // 当前曲 s3 仍在已播段末尾(shuffleOrder[1]=1=新 s3)
+  });
+
+  it("删歌后序列仍合法(无重复/无越界),下一首沿新序列推进", () => {
+    const { qc, any } = mkShuf();
+    qc.removeAt("dlna:sh", 0, "http://b");
+    const q = any.queues.get("sh");
+    const order: number[] = q.shuffleOrder;
+    expect(new Set(order).size).toBe(order.length);
+    expect(order.every((v) => Number.isInteger(v) && v >= 0 && v < q.items.length)).toBe(true);
+  });
+});

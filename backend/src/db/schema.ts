@@ -14,6 +14,8 @@ export const users = sqliteTable("users", {
   apiKeyHash: text("api_key_hash"),
   apiKeyExpiresAt: text("api_key_expires_at"),
   mustChangePassword: integer("must_change_password").default(0),
+  /** 最近活跃时间(任意认证请求节流更新;每日任务按 >= now-7d 选活跃用户)。 */
+  lastActiveAt: text("last_active_at"),
   createdAt: text("created_at").default(""),
   updatedAt: text("updated_at").default(""),
 });
@@ -120,6 +122,8 @@ export const playlists = sqliteTable("playlists", {
   sourceUrl: text("source_url"),
   sourcePlatform: text("source_platform"),
   sourcePlugin: text("source_plugin"), // 插件同步歌单的归属插件 id(如 go-music-dl 私人歌单);导入歌单为空
+  /** 插件托管用户级副本的逻辑 id(非空即副本标记;普通歌单/旧共享行为 NULL)。 */
+  pluginLogicalId: text("plugin_logical_id"),
   externalId: text("external_id"),
   /** 分区:'music' | 'study'。学习歌单与音乐歌单严格分开,列表互不可见。 */
   kind: text("kind").notNull().default("music"),
@@ -356,7 +360,9 @@ export const recommendPool = sqliteTable("recommend_pool", {
   enabled: integer("enabled").default(1),
   createdAt: text("created_at").default(""),
   updatedAt: text("updated_at").default(""),
-});
+}, (t) => ({
+  uq: uniqueIndex("uq_recommend_pool_user_source").on(t.userId, t.sourceType, t.sourceId),
+}));
 
 // 持久化的 DLNA 设备记录。发现/下线都会 upsert;离线设备保留显示(用户可在
 // 「播放器」页手动重命名或删除)。alias 为用户自定义显示名,播放控件/HA 卡片
@@ -382,6 +388,16 @@ export const deviceQueues = sqliteTable("device_queues", {
   currentIndex: integer("current_index").notNull().default(-1),
   playMode: text("play_mode").notNull().default("order"), // order|one|all|shuffle
   isActive: integer("is_active").notNull().default(0),     // 1 = currently casting
+  /** 队列归属用户(整队替换/新建队列 = 发起人;增量/流转/续播沿用;清空清归属)。 */
+  ownerUserId: text("owner_user_id"),
+  /** 来源歌单(保留调用方逻辑 id)。 */
+  sourcePlaylistId: text("source_playlist_id"),
+  /** 智能随机序列:队列条目 entryKey 列表(不存 songId,支持重复曲目)。 */
+  shuffleOrderJson: text("shuffle_order_json"),
+  shufflePos: integer("shuffle_pos").notNull().default(0),
+  shuffleLen: integer("shuffle_len").notNull().default(0),
+  /** 队列版本号:任何队列变更递增(晚到自动匹配补齐校验用)。 */
+  queueRev: integer("queue_rev").notNull().default(0),
   updatedAt: text("updated_at").default(""),
 });
 
@@ -399,6 +415,12 @@ export const localQueues = sqliteTable("local_queues", {
   playMode: text("play_mode").notNull().default("order"),
   isActive: integer("is_active").notNull().default(0),
   lastActiveAt: text("last_active_at").notNull(),
+  /** 归属/actor 复用已有 user_id(不新增 owner_user_id);以下为队列来源与洗牌持久化。 */
+  sourcePlaylistId: text("source_playlist_id"),
+  shuffleOrderJson: text("shuffle_order_json"),
+  shufflePos: integer("shuffle_pos").notNull().default(0),
+  shuffleLen: integer("shuffle_len").notNull().default(0),
+  queueRev: integer("queue_rev").notNull().default(0),
   updatedAt: text("updated_at").default(""),
 });
 
@@ -424,6 +446,12 @@ export const groupQueues = sqliteTable("group_queues", {
   currentIndex: integer("current_index").notNull().default(-1),
   playMode: text("play_mode").notNull().default("order"), // order|one|all|shuffle
   isActive: integer("is_active").notNull().default(0),     // 1 = 组当前在播
+  ownerUserId: text("owner_user_id"),
+  sourcePlaylistId: text("source_playlist_id"),
+  shuffleOrderJson: text("shuffle_order_json"),
+  shufflePos: integer("shuffle_pos").notNull().default(0),
+  shuffleLen: integer("shuffle_len").notNull().default(0),
+  queueRev: integer("queue_rev").notNull().default(0),
   updatedAt: text("updated_at").default(""),
 });
 
@@ -652,4 +680,68 @@ export const artistAliasSync = sqliteTable("artist_alias_sync", {
   mbid: text("mbid"),
   status: text("status").notNull().default("done"),
   updatedAt: text("updated_at").notNull().default(""),
+});
+
+// ==================== 智能随机 / 用户级插件歌单 ====================
+
+/** 类合歌单每用户生成状态:幂等键 (keyword, user, date);跨进程原子占位。 */
+export const keywordRoamUserState = sqliteTable(
+  "keyword_roam_user_state",
+  {
+    keywordId: text("keyword_id").notNull(),
+    userId: text("user_id").notNull(),
+    dateStr: text("date_str").notNull(),
+    playlistId: text("playlist_id").notNull().default(""),
+    generatedAt: text("generated_at").default(""),
+  },
+  (t) => ({
+    pk: primaryKey({ columns: [t.keywordId, t.userId, t.dateStr] }),
+  }),
+);
+
+/** 插件每用户状态:random-songs 刷新间隔、固定推荐/漫游懒生成幂等与生成状态(跨进程)。 */
+export const pluginPlaylistUserState = sqliteTable(
+  "plugin_playlist_user_state",
+  {
+    logicalId: text("logical_id").notNull(),
+    userId: text("user_id").notNull(),
+    /** idle | generating | ready | partial | failed */
+    status: text("status").notNull().default("idle"),
+    startedAt: text("started_at").default(""),
+    completedAt: text("completed_at").default(""),
+    lastGeneratedAt: text("last_generated_at").default(""),
+    targetCount: integer("target_count").notNull().default(0),
+    partial: integer("partial").notNull().default(0),
+    updatedAt: text("updated_at").default(""),
+  },
+  (t) => ({
+    pk: primaryKey({ columns: [t.logicalId, t.userId] }),
+  }),
+);
+
+/** 副本自动匹配待处理表:batch 子进程写标记,主进程 worker 限额消费。 */
+export const pluginAutoMatchJobs = sqliteTable("plugin_auto_match_jobs", {
+  playlistId: text("playlist_id").primaryKey(),
+  requestedAt: text("requested_at").notNull().default(""),
+  attempts: integer("attempts").notNull().default(0),
+  /** pending | running | done | failed */
+  status: text("status").notNull().default("pending"),
+  lastError: text("last_error").default(""),
+  priority: integer("priority").notNull().default(0),
+  skipAutoMatch: integer("skip_auto_match").notNull().default(0),
+  matchProvider: text("match_provider").default(""),
+  updatedAt: text("updated_at").default(""),
+});
+
+/** 插件歌单内部快照:按逻辑 id 保存最新生成期状态(不按天删有效逻辑 id)。 */
+export const pluginPlaylistSnapshots = sqliteTable("plugin_playlist_snapshots", {
+  logicalId: text("logical_id").primaryKey(),
+  name: text("name").notNull().default(""),
+  comment: text("comment").default(""),
+  coverArt: text("cover_art"),
+  itemsJson: text("items_json").notNull().default("[]"),
+  songCount: integer("song_count").notNull().default(0),
+  duration: integer("duration").notNull().default(0),
+  snapshotDate: text("snapshot_date").default(""),
+  updatedAt: text("updated_at").default(""),
 });

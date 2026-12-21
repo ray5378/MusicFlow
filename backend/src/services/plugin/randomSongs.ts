@@ -13,11 +13,19 @@
 
 import { EventEmitter } from "events";
 import { sqlite } from "../../db/index.js";
-import { systemOwnerId } from "./shared.js";
 import { pickDailyRotatedCover } from "../playlistCover.js";
 import { createLogger } from "../../utils/logger.js";
 import type { PluginManifest } from "../../plugins/types.js";
 import { SCHEDULE_FIELDS } from "./scheduleFields.js";
+import { smartShuffleApi } from "../pluginAccess.js";
+import { migrateLegacySharedFixedRows } from "../smartShuffle/legacyMigration.js";
+import { enqueuePendingNotification } from "../ws/notificationQueue.js";
+import {
+  listActiveUserIds,
+  markUserPlaylistState,
+  physicalPlaylistId,
+  readUserPlaylistState,
+} from "../smartShuffle/userPlaylists.js";
 
 const log = createLogger("RANDOM-SONGS");
 
@@ -88,13 +96,39 @@ export function getRandomSongsConfig(): RandomSongsConfig {
   }
 }
 
-/** 上次生成时间(歌单 updated_at)。歌单不存在返回 0。 */
-function lastRefreshMs(): number {
-  const row = sqlite
-    .prepare("SELECT updated_at FROM playlists WHERE id = ?")
-    .get(RANDOM_PLAYLIST_ID) as any;
-  if (!row?.updated_at) return 0;
-  return new Date(row.updated_at).getTime() || 0;
+/** 用户物理副本 id:pl-random-songs:<userId>。 */
+export function randomPlaylistIdFor(userId: string): string {
+  return physicalPlaylistId(RANDOM_PLAYLIST_ID, String(userId || "").trim());
+}
+
+/** 某用户副本是否仍新鲜:按 plugin_playlist_user_state.last_generated_at + refreshMinutes 判定。 */
+export function isRandomSongsUserFresh(userId: string, nowMs = Date.now()): boolean {
+  const uid = String(userId || "").trim();
+  if (!uid) return false;
+  const { refreshMinutes } = getRandomSongsConfig();
+  const st = readUserPlaylistState(RANDOM_PLAYLIST_ID, uid);
+  if (!st || st.status === "failed") return false;
+  const last = Date.parse(String(st.last_generated_at || ""));
+  if (!Number.isFinite(last) || last <= 0) return false;
+  return nowMs - last < refreshMinutes * 60_000;
+}
+
+/** 歌曲元数据(供 buildOrder 的歌手身份/时长)。 */
+function loadSongMeta(ids: string[]): Map<string, { artist: string; artistId: string | null; duration: number }> {
+  const out = new Map<string, { artist: string; artistId: string | null; duration: number }>();
+  if (ids.length === 0) return out;
+  const CHUNK = 400;
+  for (let i = 0; i < ids.length; i += CHUNK) {
+    const chunk = ids.slice(i, i + CHUNK);
+    const ph = chunk.map(() => "?").join(",");
+    const rows = sqlite
+      .prepare(`SELECT id, artist, artist_id, duration FROM songs WHERE id IN (${ph})`)
+      .all(...chunk) as Array<{ id: string; artist: string | null; artist_id: string | null; duration: number | null }>;
+    for (const r of rows) {
+      out.set(r.id, { artist: r.artist || "", artistId: r.artist_id || null, duration: Number(r.duration || 0) });
+    }
+  }
+  return out;
 }
 
 /** 可播歌曲总数(随机抽取的候选源,含过滤条件)。 */
@@ -219,94 +253,202 @@ function pickRandomPlayableSongs(
   return out;
 }
 
-/** 重建「随机歌曲」歌单(覆盖旧内容)。返回 null 表示曲库为空/无可抽取歌曲。 */
-export function generateRandomSongsPlaylist(
-  count?: number,
+/**
+ * 为指定用户重建「随机歌曲」物理副本(每用户独立随机抽 ≤count + buildOrder 智能排序)。
+ * 返回 null 表示无 userId;{total:0,skipped:true} 表示曲库为空/无可抽取歌曲。
+ */
+export function generateRandomSongsForUser(
+  userId: string,
+  opts?: { count?: number; force?: boolean; emit?: boolean },
 ): { total: number; skipped: boolean } | null {
-  const ownerId = systemOwnerId();
+  const uid = String(userId || "").trim();
+  if (!uid) return null;
+  const physicalId = randomPlaylistIdFor(uid);
   const now = new Date().toISOString();
   const cfg = getRandomSongsConfig();
-  const limit = count && count > 0 ? count : cfg.count;
+  const limit = opts?.count && opts.count > 0 ? opts.count : cfg.count;
 
-  if (playableSongCount(cfg) === 0) return { total: 0, skipped: true };
-
-  // 保证歌单行存在。
-  let row = sqlite.prepare("SELECT * FROM playlists WHERE id = ?").get(RANDOM_PLAYLIST_ID) as any;
-  if (!row) {
-    sqlite
-      .prepare(
-        `INSERT INTO playlists (id, name, owner_id, is_public, comment, cover_art, source_url, source_platform, external_id, sync_enabled, created_at, updated_at)
-         VALUES (?, ?, ?, 1, ?, NULL, NULL, '', NULL, 0, ?, ?)`,
-      )
-      .run(RANDOM_PLAYLIST_ID, PLAYLIST_NAME, ownerId, RANDOM_TAG, now, now);
-    row = sqlite.prepare("SELECT * FROM playlists WHERE id = ?").get(RANDOM_PLAYLIST_ID) as any;
-  } else if (row.name !== PLAYLIST_NAME) {
-    sqlite
-      .prepare("UPDATE playlists SET name = ?, updated_at = ? WHERE id = ?")
-      .run(PLAYLIST_NAME, now, RANDOM_PLAYLIST_ID);
+  if (playableSongCount(cfg) === 0) {
+    markUserPlaylistState(RANDOM_PLAYLIST_ID, uid, {
+      status: "ready",
+      startedAt: now,
+      completedAt: now,
+      lastGeneratedAt: now,
+      targetCount: limit,
+      partial: true,
+    });
+    return { total: 0, skipped: true };
   }
 
-  const songIds = pickRandomPlayableSongs(limit, cfg);
-  if (!songIds.length) return { total: 0, skipped: true };
-
-  // 重建内容:清空旧 entries 再插入。
-  sqlite.prepare("DELETE FROM playlist_songs WHERE playlist_id = ?").run(RANDOM_PLAYLIST_ID);
-  const insert = sqlite.prepare(
-    "INSERT INTO playlist_songs (playlist_id, song_id, position, playable, created_at) VALUES (?, ?, ?, 1, ?)",
-  );
-  const tx = sqlite.transaction((ids: string[]) => {
-    ids.forEach((id, pos) => insert.run(RANDOM_PLAYLIST_ID, id, pos, now));
+  markUserPlaylistState(RANDOM_PLAYLIST_ID, uid, {
+    status: "generating",
+    startedAt: now,
+    targetCount: limit,
   });
-  tx(songIds);
 
-  // 时长合计。
-  const ph = songIds.map(() => "?").join(",");
-  const durRows = sqlite
-    .prepare(`SELECT duration FROM songs WHERE id IN (${ph})`)
-    .all(...songIds) as { duration: number }[];
-  const totalDuration = durRows.reduce((s, r) => s + (r.duration || 0), 0);
+  try {
+    const picked = pickRandomPlayableSongs(limit, cfg);
+    if (!picked.length) {
+      markUserPlaylistState(RANDOM_PLAYLIST_ID, uid, {
+        status: "ready",
+        completedAt: new Date().toISOString(),
+        lastGeneratedAt: new Date().toISOString(),
+        targetCount: limit,
+        partial: true,
+      });
+      return { total: 0, skipped: true };
+    }
 
-  // 封面:取歌单自身某首有封面歌曲的封面 ref(被其它固定歌单认领的自动跳过)。
-  let cover: string | null = null;
-  if (songIds.length > 0) cover = pickDailyRotatedCover(RANDOM_PLAYLIST_ID, {});
+    // 智能排序(用户历史窗口);插件停用/异常回退抽样序,不阻塞生成。
+    const meta = loadSongMeta(picked);
+    const items = picked.map((sid, i) => ({
+      entryKey: `${sid}#${i}`,
+      songId: sid,
+      artist: meta.get(sid)?.artist ?? "",
+      artistId: meta.get(sid)?.artistId ?? null,
+    }));
+    let ordered = picked;
+    try {
+      const built = smartShuffleApi().buildOrder({
+        userId: uid,
+        playlistId: RANDOM_PLAYLIST_ID,
+        items,
+        mode: "shuffle",
+        now: Date.now(),
+      });
+      if (built && Array.isArray(built.order) && built.order.length === items.length) {
+        const keyToSong = new Map(items.map((it) => [it.entryKey, it.songId]));
+        const mapped = built.order.map((k) => keyToSong.get(k)).filter(Boolean) as string[];
+        if (mapped.length === items.length) ordered = mapped;
+      }
+    } catch {
+      /* 插件停用/异常 → 保持随机抽样顺序 */
+    }
 
-  sqlite
-    .prepare("UPDATE playlists SET song_count = ?, duration = ?, cover_art = ?, comment = ?, updated_at = ? WHERE id = ?")
-    .run(
-      songIds.length,
-      totalDuration,
-      cover,
-      `${RANDOM_TAG} 全库随机 ${songIds.length} 首${describeFilters(cfg)}`,
-      now,
-      RANDOM_PLAYLIST_ID,
-    );
+    const totalDuration = ordered.reduce((sum, sid) => sum + (meta.get(sid)?.duration || 0), 0);
+    const comment = `${RANDOM_TAG} 全库随机 ${ordered.length} 首${describeFilters(cfg)}`;
 
-  // 歌单内容已变动:通过事件总线通知 ws 服务广播「random-songs-changed」信号,
-  // 客户端(音流 / 前端)收到后按需重拉歌单,替代「客户端轮询随机歌曲歌单」。
-  randomSongsEvents.emit(RANDOM_SONGS_CHANGED_EVENT, RANDOM_PLAYLIST_ID, now);
+    const tx = sqlite.transaction(() => {
+      const existing = sqlite.prepare("SELECT id FROM playlists WHERE id = ?").get(physicalId);
+      if (!existing) {
+        sqlite
+          .prepare(
+            `INSERT INTO playlists (id, name, owner_id, is_public, comment, cover_art,
+               source_url, source_platform, source_plugin, external_id, sync_enabled, favorite,
+               plugin_logical_id, kind, created_at, updated_at)
+             VALUES (?, ?, ?, 0, ?, ?, NULL, '', NULL, NULL, 0, 0, ?, 'music', ?, ?)`,
+          )
+          .run(physicalId, PLAYLIST_NAME, uid, comment, null, RANDOM_PLAYLIST_ID, now, now);
+      } else {
+        sqlite
+          .prepare(
+            `UPDATE playlists SET name = ?, owner_id = ?, is_public = 0, comment = ?, cover_art = ?,
+               source_url = NULL, source_platform = '', source_plugin = NULL, external_id = NULL,
+               sync_enabled = 0, favorite = 0, plugin_logical_id = ?, kind = 'music', updated_at = ?
+             WHERE id = ?`,
+          )
+          .run(PLAYLIST_NAME, uid, comment, null, RANDOM_PLAYLIST_ID, now, physicalId);
+      }
+      sqlite.prepare("DELETE FROM playlist_songs WHERE playlist_id = ?").run(physicalId);
+      const insert = sqlite.prepare(
+        "INSERT INTO playlist_songs (playlist_id, song_id, position, playable, created_at) VALUES (?, ?, ?, 1, ?)",
+      );
+      ordered.forEach((sid, pos) => insert.run(physicalId, sid, pos, now));
+      sqlite
+        .prepare("UPDATE playlists SET song_count = ?, duration = ? WHERE id = ?")
+        .run(ordered.length, totalDuration, physicalId);
+    });
+    tx();
+    // 封面必须在写入新曲目后再按新歌单内容挑选(否则会沿用上一轮旧曲目的封面)
+    let cover: string | null = null;
+    if (ordered.length > 0) cover = pickDailyRotatedCover(physicalId, {});
+    sqlite.prepare("UPDATE playlists SET cover_art = ? WHERE id = ?").run(cover, physicalId);
 
-  return { total: songIds.length, skipped: false };
+    markUserPlaylistState(RANDOM_PLAYLIST_ID, uid, {
+      status: "ready",
+      startedAt: now,
+      completedAt: now,
+      lastGeneratedAt: now,
+      targetCount: limit,
+      partial: false,
+    });
+
+    if (opts?.emit !== false) {
+      // 事件带逻辑 id + userId:主进程据此定向通知该用户(不再全量广播)。
+      randomSongsEvents.emit(RANDOM_SONGS_CHANGED_EVENT, RANDOM_PLAYLIST_ID, now, uid);
+      // batch 子进程内 EventEmitter 事件主进程收不到:同时写 DB 待通知标记,
+      // 由主进程 notification worker 消费后经 WS 定向推送(幂等,主进程直调时重复推送无害)。
+      enqueuePendingNotification(RANDOM_PLAYLIST_ID, uid, RANDOM_SONGS_CHANGED_EVENT);
+    }
+    return { total: ordered.length, skipped: false };
+  } catch (e: any) {
+    markUserPlaylistState(RANDOM_PLAYLIST_ID, uid, {
+      status: "failed",
+      completedAt: new Date().toISOString(),
+      targetCount: limit,
+      partial: true,
+    });
+    log.error("generateForUser error", { userId: uid, err: e?.message || e });
+    return null;
+  }
+}
+
+/**
+ * 兼容入口:传入 userId 时生成该用户副本;否则遍历全部活跃用户逐个生成。
+ * 返回聚合摘要(null 表示曲库为空/全部跳过)。
+ */
+export function generateRandomSongsPlaylist(
+  count?: number,
+  userId?: string,
+): { total: number; skipped: boolean } | null {
+  const ids = userId ? [String(userId).trim()] : listActiveUserIds();
+  if (ids.length === 0) return { total: 0, skipped: true };
+  let total = 0;
+  let any = false;
+  for (const uid of ids) {
+    const r = generateRandomSongsForUser(uid, { count });
+    if (r && !r.skipped) {
+      any = true;
+      total += r.total;
+    }
+  }
+  return any ? { total, skipped: false } : { total: 0, skipped: true };
 }
 
 /**
  * 惰性刷新:距上次生成超过 refreshMinutes 时立即重建(同步、轻量,毫秒级)。
  * 供 OpenSubsonic getPlaylist 读取钩子 + 定时器调用。返回是否触发了重建。
  */
-export function maybeRefreshRandomSongs(): boolean {
-  const { refreshMinutes } = getRandomSongsConfig();
-  const now = Date.now();
-  const last = lastRefreshMs();
-  if (last > 0 && now - last < refreshMinutes * 60_000) return false;
-  const r = generateRandomSongsPlaylist();
-  return r !== null && !r.skipped;
+export function maybeRefreshRandomSongs(userId?: string | null): boolean {
+  const target = String(userId || "").trim();
+  const ids = target ? [target] : listActiveUserIds();
+  let refreshed = false;
+  for (const uid of ids) {
+    if (isRandomSongsUserFresh(uid)) continue;
+    const r = generateRandomSongsForUser(uid);
+    if (r && !r.skipped) refreshed = true;
+  }
+  return refreshed;
 }
 
 /** 插件 runDailyJob 入口(定时/手动刷新,永不抛错)。 */
 export function runRandomSongsJob(opts?: { force?: boolean; count?: number }): string | null {
   try {
-    const r = generateRandomSongsPlaylist(opts?.count);
-    if (!r || r.skipped) return null;
-    return `全库随机 ${r.total} 首`;
+    migrateLegacySharedFixedRows();
+    const users = listActiveUserIds();
+    if (users.length === 0) return null;
+    let okUsers = 0;
+    let total = 0;
+    for (const uid of users) {
+      if (!opts?.force && isRandomSongsUserFresh(uid)) continue;
+      const r = generateRandomSongsForUser(uid, { count: opts?.count, force: opts?.force });
+      if (r && !r.skipped) {
+        okUsers++;
+        total += r.total;
+      }
+    }
+    if (okUsers === 0) return null;
+    return okUsers === 1 ? `全库随机 ${total} 首` : `全库随机 ${total} 首(${okUsers} 位用户)`;
   } catch (e: any) {
     log.error("error", { err: e?.message || e });
     return null;
@@ -342,6 +484,7 @@ export const randomSongsManifest: PluginManifest = {
   description: "从全部曲库随机抽取歌曲,维护一个实时更新的「随机歌曲」歌单(客户端随机歌曲 / 前端通用)",
   capabilities: ["recommendPlaylist"],
   defaultEnabled: true,
+  playlistPolicy: "user-scoped",
   configSchema: [
     { key: "count", label: "歌曲总数", type: "number", default: 48, help: "歌单歌曲总数量(1~500,默认 48 = 客户端一轮的两倍,留足缓冲)" },
     { key: "genre", label: "流派过滤", type: "text", default: "", help: "只从该流派抽取(支持部分匹配,如 Pop / 华语)。留空=不限流派" },
@@ -439,5 +582,16 @@ export const randomSongsPlugin: any = {
   manifest: randomSongsManifest,
   async runDailyJob(opts?: { force?: boolean; count?: number }): Promise<string | null> {
     return runRandomSongsJob(opts);
+  },
+  async generateForUser(
+    userId: string,
+    opts?: { logicalId?: string; force?: boolean; deadline?: number; visiting?: Set<string>; depth?: number },
+  ) {
+    if (opts?.logicalId && opts.logicalId !== RANDOM_PLAYLIST_ID) return null;
+    return generateRandomSongsForUser(userId, { force: opts?.force });
+  },
+  isUserPlaylistFresh(logicalId: string, userId: string, nowMs?: number): boolean {
+    if (logicalId !== RANDOM_PLAYLIST_ID) return false;
+    return isRandomSongsUserFresh(userId, nowMs);
   },
 };

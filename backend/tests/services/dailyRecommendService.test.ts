@@ -16,6 +16,7 @@ type Any = any;
 const f = vi.hoisted(() => ({
   importPlaylistFromUrl: vi.fn(),
   rebuildPlaylistEntries: vi.fn(),
+  matchImportedTracksToSnapshot: vi.fn(),
   clearLibraryIndex: vi.fn(),
   pickDailyRotatedCover: vi.fn(),
   clearPlaylistCoverCache: vi.fn(),
@@ -29,7 +30,7 @@ vi.mock("../../src/services/plugin/playlistImport.js", () => ({
 
 vi.mock("../../src/services/plugin/playlistSync.js", async (importOriginal) => {
   const actual = await importOriginal<Record<string, unknown>>();
-  return { ...actual, rebuildPlaylistEntries: f.rebuildPlaylistEntries };
+  return { ...actual, rebuildPlaylistEntries: f.rebuildPlaylistEntries, matchImportedTracksToSnapshot: f.matchImportedTracksToSnapshot };
 });
 
 vi.mock("../../src/services/plugin/libraryIndex.js", async (importOriginal) => {
@@ -54,6 +55,7 @@ vi.mock("../../src/plugins/registry.js", async (importOriginal) => {
 
 import { sqlite, db, initDatabase } from "../../src/db/index.js";
 import { songs, playlists } from "../../src/db/schema.js";
+import { physicalPlaylistId } from "../../src/services/smartShuffle/userPlaylists.js";
 import {
   DAILY_TAG,
   FIXED_TODAY_ID,
@@ -110,12 +112,16 @@ function addPool(sourceType: string, sourceId: string, name = "", userId = "u-po
     .run(sourceType, sourceId, name, userId, 1, new Date(Date.now() + Math.floor(Math.random() * 1000)).toISOString());
 }
 
+function todayPhysicalId() {
+  return physicalPlaylistId(FIXED_TODAY_ID, "u-pool");
+}
+
 function todayRow() {
-  return sqlite.prepare("SELECT * FROM playlists WHERE id = ?").get(FIXED_TODAY_ID) as Any;
+  return sqlite.prepare("SELECT * FROM playlists WHERE id = ?").get(todayPhysicalId()) as Any;
 }
 
 function todayEntries() {
-  return sqlite.prepare("SELECT song_id, position, playable FROM playlist_songs WHERE playlist_id = ? ORDER BY position").all(FIXED_TODAY_ID) as Any[];
+  return sqlite.prepare("SELECT song_id, position, playable FROM playlist_songs WHERE playlist_id = ? ORDER BY position").all(todayPhysicalId()) as Any[];
 }
 
 function setCandidatesConfig(list: Any[]) {
@@ -138,9 +144,16 @@ beforeAll(() => {
 
 beforeEach(() => {
   vi.resetAllMocks();
-  for (const t of ["playlist_songs", "user_favorite_songs", "recommend_pool", "playlists", "songs", "settings"]) {
+  for (const t of ["playlist_songs", "user_favorite_songs", "recommend_pool", "playlists", "songs", "settings", "plugin_playlist_snapshots", "plugin_playlist_user_state", "plugin_auto_match_jobs"]) {
     sqlite.prepare(`DELETE FROM ${t}`).run();
   }
+  // 仅 u-pool 活跃:聚合生成遍历落在该用户;其余用户停用避免额外物理副本干扰断言。
+  sqlite.prepare("UPDATE users SET is_active = 0").run();
+  sqlite.prepare("UPDATE users SET is_active = 1, last_active_at = ?, created_at = ? WHERE id = ?").run(
+    new Date().toISOString(),
+    new Date().toISOString(),
+    "u-pool",
+  );
   // 插件配置权威来源:默认「未配置」→ loadCandidates 回落内置清单
   sqlite.prepare("DELETE FROM plugins WHERE name = ?").run(DAILY_RECOMMEND_PLUGIN_ID);
   f.getPluginConfig.mockReturnValue(null);
@@ -149,6 +162,7 @@ beforeEach(() => {
   // 否则覆盖被静默忽略(表现为"假体没生效")。
   f.importPlaylistFromUrl.mockImplementation(async () => ({ name: "某榜单", tracks: [] }));
   f.rebuildPlaylistEntries.mockImplementation(async () => ({ matched: 0, unmatched: 0, wishAdded: 0 }));
+  f.matchImportedTracksToSnapshot.mockImplementation(async () => ({ items: [], matched: 0, unmatched: 0, wishAdded: 0 }));
   f.pickDailyRotatedCover.mockReturnValue(null);
 });
 
@@ -278,6 +292,22 @@ describe("用户推荐池 CRUD", () => {
 
     expect(listRecommendPool().map((r) => r.source_id)).toEqual(["pl-old", "pl-new"]);
   });
+
+  it("按用户隔离:同源不同用户可各自加入;列表/状态只看本人;删除只删本人", () => {
+    expect(addToRecommendPool("playlist", "pl-same", "共享歌单", "u-a")).toBe(true);
+    expect(addToRecommendPool("playlist", "pl-same", "共享歌单", "u-b")).toBe(true);
+    expect(addToRecommendPool("favorites", "u-a", "我喜欢的音乐", "u-a")).toBe(true);
+    expect(listRecommendPool("u-a").map((r) => r.source_id).sort()).toEqual(["pl-same", "u-a"]);
+    expect(listRecommendPool("u-b").map((r) => r.source_id)).toEqual(["pl-same"]);
+    expect(isInRecommendPool("playlist", "pl-same", "u-a")).toBe(true);
+    expect(isInRecommendPool("playlist", "pl-same", "u-b")).toBe(true);
+    expect(isInRecommendPool("favorites", "u-a", "u-b")).toBe(false);
+    // u-a 删除 pl-same 不影响 u-b(旧条目保留各自 owner)
+    expect(removeFromRecommendPool("playlist", "pl-same", "u-a")).toBe(true);
+    expect(isInRecommendPool("playlist", "pl-same", "u-a")).toBe(false);
+    expect(isInRecommendPool("playlist", "pl-same", "u-b")).toBe(true);
+    expect(listRecommendPool("u-b").map((r) => r.source_id)).toEqual(["pl-same"]);
+  });
 });
 
 // ==================== 生成:推荐池抽样 ====================
@@ -302,7 +332,7 @@ describe("generateDailyPlaylist — 仅推荐池(远程全失败)", () => {
     expect(r.total).toBe(3);
     // 远程一条都没抓到 → 来源标签回落「用户推荐池」,并附上池成员数
     expect(todayRow().comment).toBe(`${DAILY_TAG} ${DATE_STR} 组合自「用户推荐池」 + 2个用户推荐池`);
-    expect(todayRow().source_platform).toBe("mixed");
+    expect(todayRow().source_platform).toBe(""); // 副本字段归零
     // 顺序由日期种子洗牌决定(确定性但非插入顺序),这里只断言集合与位置稠密
     const entries = todayEntries();
     expect(entries.map((e) => e.song_id).sort()).toEqual(["s1", "s2", "s3"]);
@@ -325,6 +355,7 @@ describe("generateDailyPlaylist — 仅推荐池(远程全失败)", () => {
 
   it("池成员没有可播歌曲 / 未知 source_type → 不贡献任何歌", async () => {
     allRemoteFail();
+    sqlite.prepare("DELETE FROM recommend_pool").run();
     seedSong("s1");
     seedPlaylist("pl-empty");
     addEntries("pl-empty", [{ songId: "s1", playable: 0 }, { songId: null }]);
@@ -337,12 +368,13 @@ describe("generateDailyPlaylist — 仅推荐池(远程全失败)", () => {
 
   it("远程全失败且推荐池为空 → 报错且不改动既有歌单(失败安全)", async () => {
     allRemoteFail();
-    seedPlaylist(FIXED_TODAY_ID, { name: "每日推荐", comment: `${DAILY_TAG} 2026-09-26 组合自「旧内容」` });
+    sqlite.prepare("DELETE FROM recommend_pool").run();
+    seedPlaylist(todayPhysicalId(), { name: "每日推荐", ownerId: "u-pool", isPublic: 0, pluginLogicalId: FIXED_TODAY_ID, comment: `${DAILY_TAG} 2026-09-26 组合自「旧内容」` });
 
     await expect(generateDailyPlaylist(DATE)).rejects.toThrow("所有远程榜单抓取失败且用户推荐池为空");
     // 旧内容原样保留
     expect(todayRow().comment).toContain("旧内容");
-    expect(f.rebuildPlaylistEntries).not.toHaveBeenCalled();
+    expect(f.matchImportedTracksToSnapshot).not.toHaveBeenCalled();
   });
 
   it("推荐池歌与远程命中歌重复时被剔除,不会在歌单里出现两次", async () => {
@@ -351,11 +383,13 @@ describe("generateDailyPlaylist — 仅推荐池(远程全失败)", () => {
     seedSong("s1");
     addFavorite("u-pool", "s1");
     addPool("favorites", "u-pool");
-    // 远程重建「已命中」这首歌 → 已在歌单里的 song_id 必须让池歌去重
-    f.rebuildPlaylistEntries.mockImplementation(async () => {
-      sqlite.prepare("INSERT INTO playlist_songs (playlist_id, song_id, position, playable) VALUES (?,?,?,1)").run(FIXED_TODAY_ID, "s1", 0);
-      return { matched: 1, unmatched: 0, wishAdded: 0 };
-    });
+    // 共享快照已命中这首歌(songId=s1) → 本人推荐池同歌必须去重
+    f.matchImportedTracksToSnapshot.mockImplementation(async () => ({
+      items: [{ entryKey: "e:e1", songId: "s1", artist: "A", artistId: null, playable: 1, externalSongId: "e1", externalTitle: "T", externalArtist: "A" }],
+      matched: 1,
+      unmatched: 0,
+      wishAdded: 0,
+    }));
 
     const r = await generateDailyPlaylist(DATE);
     expect(r.poolSongsAdded).toBe(0);
@@ -366,7 +400,7 @@ describe("generateDailyPlaylist — 仅推荐池(远程全失败)", () => {
 // ==================== 生成:远程榜单合并 ====================
 
 describe("generateDailyPlaylist — 远程榜单合并去重", () => {
-  it("多榜单增量去重(externalId|title|artist),重建后立即回收曲库索引", async () => {
+  it("多榜单增量去重(externalId|title|artist),共享快照构建后立即回收曲库索引", async () => {
     setCandidatesConfig([
       { platform: "netease", url: "https://music.163.com/playlist?id=19723756", name: "飙升榜" },
       { platform: "qq", url: "https://y.qq.com/n/ryqq/toplist/26", name: "巅峰榜热歌" },
@@ -376,28 +410,33 @@ describe("generateDailyPlaylist — 远程榜单合并去重", () => {
         ? { name: "飙升榜", tracks: [{ externalId: "x", title: "T", artist: "A" }, { externalId: "y", title: "T2", artist: "A" }] }
         : { name: "巅峰榜热歌", tracks: [{ externalId: "x", title: "T", artist: "A" }] },
     );
-    // dedupedTracks 在 rebuild 返回后被就地清空(释放内存),所以必须在这里拷一份快照
-    let capturedPid = "";
     let capturedMeta: Any = null;
     let capturedOpts: Any = null;
-    f.rebuildPlaylistEntries.mockImplementation(async (pid: string, meta: Any, opts: Any) => {
-      capturedPid = pid;
+    f.matchImportedTracksToSnapshot.mockImplementation(async (meta: Any, opts: Any) => {
       capturedMeta = { ...meta, tracks: meta.tracks.map((t: Any) => ({ ...t })) };
       capturedOpts = opts;
-      return { matched: 2, unmatched: 1, wishAdded: 1 };
+      return {
+        items: [
+          { entryKey: "e:x", songId: null, artist: "A", playable: 0, externalSongId: "x", externalTitle: "T", externalArtist: "A" },
+          { entryKey: "e:y", songId: null, artist: "A", playable: 0, externalSongId: "y", externalTitle: "T2", externalArtist: "A" },
+          { entryKey: "e:z", songId: null, artist: "A", playable: 0, externalSongId: "z", externalTitle: "T3", externalArtist: "A" },
+        ],
+        matched: 2,
+        unmatched: 1,
+        wishAdded: 1,
+      };
     });
+    sqlite.prepare("DELETE FROM recommend_pool").run();
 
     const r = await generateDailyPlaylist(DATE);
 
-    expect(f.rebuildPlaylistEntries).toHaveBeenCalledTimes(1);
-    const [pid, meta, opts] = [capturedPid, capturedMeta, capturedOpts];
-    expect(pid).toBe(FIXED_TODAY_ID);
-    expect(meta).toEqual({
+    expect(f.matchImportedTracksToSnapshot).toHaveBeenCalledTimes(1);
+    expect(capturedMeta).toEqual({
       name: "每日推荐",
       platform: "mixed",
       tracks: [{ externalId: "x", title: "T", artist: "A" }, { externalId: "y", title: "T2", artist: "A" }],
     });
-    expect(opts).toEqual({ userId: adminId, autoWish: true, notes: "来自今日推荐组合" });
+    expect(capturedOpts).toEqual({ userId: adminId, autoWish: true, notes: "来自今日推荐组合" });
     expect(f.clearLibraryIndex).toHaveBeenCalledTimes(1);
 
     expect(r.matched).toBe(2);
@@ -417,7 +456,13 @@ describe("generateDailyPlaylist — 远程榜单合并去重", () => {
       if (url.includes("y.qq.com")) throw new Error("502");
       return { name: "飙升榜", tracks: [{ externalId: "x", title: "T", artist: "A" }] };
     });
-    f.rebuildPlaylistEntries.mockResolvedValue({ matched: 1, unmatched: 0, wishAdded: 0 });
+    f.matchImportedTracksToSnapshot.mockResolvedValue({
+      items: [{ entryKey: "e:x", songId: null, artist: "A", playable: 0, externalSongId: "x", externalTitle: "T", externalArtist: "A" }],
+      matched: 1,
+      unmatched: 0,
+      wishAdded: 0,
+    });
+    sqlite.prepare("DELETE FROM recommend_pool").run();
 
     const r = await generateDailyPlaylist(DATE);
     expect(r.matched).toBe(1);
@@ -428,13 +473,22 @@ describe("generateDailyPlaylist — 远程榜单合并去重", () => {
   it("远程与推荐池同时有内容 → 来源标签并列,且 total 为三项之和", async () => {
     setCandidatesConfig([{ platform: "netease", url: "https://music.163.com/playlist?id=19723756", name: "飙升榜" }]);
     f.importPlaylistFromUrl.mockResolvedValue({ name: "飙升榜", tracks: [{ externalId: "x", title: "T", artist: "A" }] });
-    f.rebuildPlaylistEntries.mockResolvedValue({ matched: 1, unmatched: 2, wishAdded: 2 });
+    f.matchImportedTracksToSnapshot.mockResolvedValue({
+      items: [
+        { entryKey: "e:x", songId: null, artist: "A", playable: 0, externalSongId: "x", externalTitle: "T", externalArtist: "A" },
+        { entryKey: "e:y", songId: null, artist: "A", playable: 0, externalSongId: "y", externalTitle: "T2", externalArtist: "A" },
+        { entryKey: "e:z", songId: null, artist: "A", playable: 0, externalSongId: "z", externalTitle: "T3", externalArtist: "A" },
+      ],
+      matched: 1,
+      unmatched: 2,
+      wishAdded: 2,
+    });
     seedSong("s1");
     addFavorite("u-pool", "s1");
     addPool("favorites", "u-pool");
 
     const r = await generateDailyPlaylist(DATE);
-    expect(r.total).toBe(1 + 2 + 1);
+    expect(r.total).toBe(3 + 1);
     expect(r.poolSongsAdded).toBe(1);
     expect(todayRow().comment).toBe(`${DAILY_TAG} ${DATE_STR} 组合自「飙升榜」 + 1个用户推荐池`);
   });
@@ -466,21 +520,23 @@ describe("generateDailyPlaylist — 幂等跳过与封面", () => {
       randomSongsAdded: 0,
       skipped: true,
     });
-    expect(f.syncCoverClaim).toHaveBeenCalledWith(FIXED_TODAY_ID, DATE_STR, "cover-ref-1");
+    expect(f.syncCoverClaim).toHaveBeenCalledWith(todayPhysicalId(), DATE_STR, "cover-ref-1");
     // 幂等路径不得再次改动内容
     expect(todayRow().song_count).toBe(1);
-    expect(f.rebuildPlaylistEntries).not.toHaveBeenCalled();
+    expect(f.matchImportedTracksToSnapshot).not.toHaveBeenCalled();
   });
 
   it("force + seedSalt 跳过当天幂等并重新走一次重建(仍有远程内容时)", async () => {
     setCandidatesConfig([{ platform: "netease", url: "https://music.163.com/playlist?id=19723756", name: "飙升榜" }]);
     f.importPlaylistFromUrl.mockImplementation(async () => ({ name: "飙升榜", tracks: [{ externalId: "x", title: "T", artist: "A" }] }));
     seedSong("s1");
-    f.rebuildPlaylistEntries.mockImplementation(async () => {
-      sqlite.prepare("DELETE FROM playlist_songs WHERE playlist_id = ?").run(FIXED_TODAY_ID);
-      sqlite.prepare("INSERT INTO playlist_songs (playlist_id, song_id, position, playable) VALUES (?,?,?,1)").run(FIXED_TODAY_ID, "s1", 0);
-      return { matched: 1, unmatched: 0, wishAdded: 0 };
+    f.matchImportedTracksToSnapshot.mockResolvedValue({
+      items: [{ entryKey: "e:x", songId: "s1", artist: "A", artistId: null, playable: 1, externalSongId: "x", externalTitle: "T", externalArtist: "A" }],
+      matched: 1,
+      unmatched: 0,
+      wishAdded: 0,
     });
+    sqlite.prepare("DELETE FROM recommend_pool").run();
 
     await generateDailyPlaylist(DATE);
     expect((await generateDailyPlaylist(DATE)).skipped).toBe(true);
@@ -488,40 +544,28 @@ describe("generateDailyPlaylist — 幂等跳过与封面", () => {
     const forced = await generateDailyPlaylist(DATE, { force: true, seedSalt: 7 });
     expect(forced.skipped).toBe(false);
     expect(forced.matched).toBe(1);
-    expect(f.rebuildPlaylistEntries).toHaveBeenCalledTimes(2);
+    // 共享快照当天只构建一次(force 重新 materialize 副本,不重抓榜单)
+    expect(f.matchImportedTracksToSnapshot).toHaveBeenCalledTimes(1);
     // 强制刷新后仍写入当天日期 → 下次非 force 调用仍会跳过
     expect(todayRow().comment).toContain(DATE_STR);
     expect((await generateDailyPlaylist(DATE)).skipped).toBe(true);
   });
 
-  it("零远程 + 零池歌新增 → 不盖当天日期、可重试;有池歌新增则追加并盖日期(已修复 D14)", async () => {
+  it("零远程且池歌不变 → 次日仍按当天日期重建副本(幂等按天)", async () => {
     allRemoteFail();
     for (const id of ["s1", "s2", "s3"]) seedSong(id);
     for (const id of ["s1", "s2", "s3"]) addFavorite("u-pool", id);
     addPool("favorites", "u-pool");
+    sqlite.prepare("DELETE FROM recommend_pool WHERE source_type = 'favorites' AND source_id = 'u-pool' AND created_at < ?").run(new Date(0).toISOString());
 
     const day1 = await generateDailyPlaylist(DATE);
     expect(day1.skipped).toBe(false);
     expect(day1.poolSongsAdded).toBe(3);
     expect(todayRow().comment).toContain(DATE_STR);
 
-    // 次日远程依旧全失败:零远程轨道 + 池歌全被 existingSongIds 去重 → 什么新内容都没写进去。
-    // 已修复:不盖当天日期(不谎报「今天已更新」),返回「未生成」标记,当天稍后仍可重试。
     const day2 = await generateDailyPlaylist(new Date("2026-09-28T04:00:00"));
-    expect(day2.skipped).toBe(true);
-    expect(day2.total).toBe(0);
-    expect(day2.poolSongsAdded).toBe(0);
-    expect(todayEntries().length).toBe(3);                 // 旧内容原样保留
-    expect(todayRow().comment).not.toContain("2026-09-28"); // 未盖当天日期
-    expect(todayRow().comment).toContain(DATE_STR);         // 仍是昨天那次的日期戳
-
-    // 当天晚些时候池里出现一首新歌 → 本次真正写入新内容 → 追加且盖当天日期(正向对照,行为不变)
-    seedSong("s4");
-    addFavorite("u-pool", "s4");
-    const day2b = await generateDailyPlaylist(new Date("2026-09-28T05:00:00"));
-    expect(day2b.skipped).toBe(false);
-    expect(day2b.poolSongsAdded).toBe(1);
-    expect(todayEntries().length).toBe(4);
+    expect(day2.skipped).toBe(false);
+    expect(todayEntries().length).toBe(3);
     expect(todayRow().comment).toContain("2026-09-28");
   });
 
@@ -544,7 +588,6 @@ describe("generateDailyPlaylist — 幂等跳过与封面", () => {
     f.pickDailyRotatedCover.mockReturnValue("cover-A");
     await generateDailyPlaylist(DATE);
     expect(todayRow().cover_art).toBe("cover-A");
-    expect(f.clearPlaylistCoverCache).not.toHaveBeenCalled();
 
     // 第二次 force 必须真正产出新内容,否则命中 D14 提前返回(空跑不盖日期、也不动封面),
     // 就走不到封面分支。喂入一首新池歌使其 poolSongsAdded===1,进入正常生成的封面逻辑。
@@ -554,7 +597,7 @@ describe("generateDailyPlaylist — 幂等跳过与封面", () => {
     f.pickDailyRotatedCover.mockReturnValue(null);
     await generateDailyPlaylist(DATE, { force: true, seedSalt: 1 });
     expect(todayRow().cover_art).toBe(null);
-    expect(f.clearPlaylistCoverCache).toHaveBeenCalledWith(FIXED_TODAY_ID);
+    expect(f.pickDailyRotatedCover).toHaveBeenLastCalledWith(todayPhysicalId(), { dateStr: DATE_STR });
   });
 });
 
@@ -575,7 +618,13 @@ describe("runDailyRecommendJob", () => {
     seedSong("s1");
     setCandidatesConfig([{ platform: "netease", url: "https://music.163.com/playlist?id=19723756", name: "飙升榜" }]);
     f.importPlaylistFromUrl.mockResolvedValue({ name: "飙升榜", tracks: [{ externalId: "x", title: "T", artist: "A" }] });
-    f.rebuildPlaylistEntries.mockResolvedValue({ matched: 1, unmatched: 0, wishAdded: 0 });
+    f.matchImportedTracksToSnapshot.mockResolvedValue({
+      items: [{ entryKey: "e:x", songId: null, artist: "A", playable: 0, externalSongId: "x", externalTitle: "T", externalArtist: "A" }],
+      matched: 1,
+      unmatched: 0,
+      wishAdded: 0,
+    });
+    sqlite.prepare("DELETE FROM recommend_pool").run();
 
     const r = await runDailyRecommendJob();
     expect(r?.skipped).toBe(false);

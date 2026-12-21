@@ -20,6 +20,7 @@ import {
   songsToQueueItems,
 } from "./shared.js";
 import { createLogger } from "../../utils/logger.js";
+import { resolvePlaylistForActor } from "../../services/smartShuffle/userPlaylists.js";
 
 const log = createLogger("PLAY");
 
@@ -49,7 +50,13 @@ app.post("/v1/play", async (c) => {
       return c.json(apiError(BusinessErrorCode.FORBIDDEN, "errors.renderer.operationForbidden"), 403);
     }
   }
-  const resolved = await resolveContentSongs(type, id);
+  // 歌单内容:逻辑 id(类合/固定推荐/漫游)按 actor 解析并确保本人副本后再取曲目。
+  let targetId = id;
+  if (type === "playlist") {
+    const target = await resolvePlaylistForActor(id, user?.id ?? null);
+    if (target.ok && target.row) targetId = target.row.id;
+  }
+  const resolved = await resolveContentSongs(type, targetId);
   if (!resolved) return c.json(apiError(BusinessErrorCode.NOT_FOUND, "errors.renderer.invalidTypeId", { type }), 404);
   const items = songsToQueueItems(resolved.rows);
   if (items.length === 0) return c.json(apiError(BusinessErrorCode.CONFLICT, "errors.renderer.noPlayableSongs", { name: resolved.name }), apiErrorStatus(BusinessErrorCode.CONFLICT));
@@ -113,7 +120,9 @@ app.post("/v1/play", async (c) => {
       // local 目标:起点随起播交出去(见 seekPeerToSeconds 上方注释)。
       const at = askPosition !== null && askPosition > 0 ? askPosition : undefined;
       if (at !== undefined) landedPosition = at;
-      pm.localPlayFrom(peerId, c.get("user")?.id, items, effectiveStart, at);
+      // 第 6 参歌单来源:与 cast 路径同款(type=playlist 时传逻辑/物理 id),供本机队列
+      // 洗牌经 smartShuffleApi().buildOrder 取歌单上下文;非歌单内容不套歌单策略。
+      pm.localPlayFrom(peerId, c.get("user")?.id, items, effectiveStart, at, type === "playlist" ? id : undefined);
     }
   }
   if (typeof playMode === "string" && ["order", "one", "all", "shuffle"].includes(playMode)) {
@@ -131,6 +140,11 @@ app.post("/v1/play", async (c) => {
       playerId: isCastPeer(parsed) ? parsed.id : peerId,
       contentContext: `playlist:${id}`,
       baseUrl,
+      // 阶段 5 精确补齐:起播后的版本号,补齐前校验队列没被用户改动过。
+      expectedRev: snap?.revision,
+      // 阶段 4B:按发起用户解析到本人物理副本,匹配只作用于本人副本并写高优先级 job。
+      actorUserId: user?.id ?? null,
+      priority: 10,
     }).catch((e: any) => log.warn(`歌单 ${id} 自动匹配触发失败`, { err: e?.message || e }));
   }
   return c.json({

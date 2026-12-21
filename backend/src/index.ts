@@ -21,7 +21,7 @@ import {
   validatePlayerWebhookToken, listPlayerWebhookTokens, getPlayerWebhookTokenById,
   resolvePlayerDevicePeers, handlePlayerWebhook,
 } from "./services/player/playerWebhook.js";
-import { initDatabase, cleanupPlayHistory, sqlite, backfillGenres } from "./db/index.js";
+import { initDatabase, sqlite, backfillGenres } from "./db/index.js";
 import { applyLogLevelFromSettings } from "./services/logSettings.js";
 import { authMiddleware } from "./middleware/auth.js";
 import { subsonicCompat } from "./middleware/subsonicCompat.js";
@@ -35,11 +35,15 @@ import { loadPersistedDevices } from "./services/deviceRegistry/dlnaRecords.js";
 import { setRuntimePort } from "./services/source/loopbackStream.js";
 import { refreshDlnaDevices, syncDlnaDevicesFromMa } from "./services/ma/dlnaDeviceView.js";
 import { startRandomSongsAutoRefresh } from "./services/plugin/randomSongs.js";
+import { startAutoMatchWorker } from "./services/smartShuffle/autoMatchQueue.js";
+import { startNotificationWorker } from "./services/ws/notificationQueue.js";
+import { migrateLegacySharedFixedRows } from "./services/smartShuffle/legacyMigration.js";
 import { runBatchJob } from "./batch/runner.js";
 import {
   setDailyRunner, startDailyScheduler, getDailyMasterEnabled, formatDailyTime,
 } from "./services/dailyScheduler.js";
-import { corsOrigins, playHistoryRetentionDays } from "./services/appConfig.js";
+import { corsOrigins } from "./services/appConfig.js";
+import { smartShuffleAdmin } from "./services/pluginAccess.js";
 import { runWithLocale, parseLocale, translate } from "./i18n.js";
 
 const app = new Hono();
@@ -309,8 +313,19 @@ startPluginIdleSweeper();
 // (no restart needed when an admin edits a drop-in plugin).
 startPluginHotReload();
 
-// Retention cleanup for play history (play_history grows with every play).
-cleanupPlayHistory(playHistoryRetentionDays());
+// 播放历史保留期改由 core-smart-shuffle 插件配置推导(max(defaultDays, 有效覆盖));
+// 升级时清理旧 app.playHistoryRetentionDays 键,并按新窗口立即清理旧历史。
+smartShuffleAdmin.purgeLegacyRetentionSetting();
+smartShuffleAdmin.recomputeRetentionAndCleanup();
+// 旧全局共享固定推荐行迁移:保留当天内容作复制源(播种快照+活跃用户副本)后删除旧行。
+try {
+  const legacyMigrated = migrateLegacySharedFixedRows();
+  if (legacyMigrated.length) {
+    log.info(`[LEGACY-MIGRATE] 旧共享固定推荐行已迁移: ${legacyMigrated.map((r) => `${r.logicalId}(${r.migrated})`).join(", ")}`);
+  }
+} catch (e: any) {
+  log.warn(`[LEGACY-MIGRATE] 旧共享固定推荐行迁移失败: ${e?.message || e}`);
+}
 
 // ==================== Daily sync scheduler ====================
 // 每天在**可配置的具体时刻**触发一次全量同步管线(settings.daily_recommend_time
@@ -348,6 +363,10 @@ if (getDailyMasterEnabled()) {
 // 「随机歌曲」固定歌单后台自动刷新:按插件配置 refreshMinutes(默认 30 分钟)
 // 自适应循环触发;配合 getPlaylist 的惰性刷新,保证客户端/前端随时取到已备好的歌单。
 startRandomSongsAutoRefresh();
+// 副本自动匹配待处理队列 worker(主进程限额串行消费)
+startAutoMatchWorker();
+// batch 子进程写 DB 的待通知标记 → 主进程轮询消费并 WS 定向推送
+startNotificationWorker();
 
 // ==================== Maintenance (按每天定点任务后执行一次) ====================
 // 原 6h 独立定时循环取消:歌单自动同步(playlistSync.runSyncJob)+ 新歌手刮削 + 播放历史
@@ -357,7 +376,7 @@ async function runMaintenanceOnce() {
   // play_history 保留期清理留在主进程(单条 DELETE,不构成内存峰)。
   // 单独 try/catch:任何异常都不能中断定时器 re-arm 链(见 services/dailyScheduler.ts)。
   try {
-    cleanupPlayHistory(playHistoryRetentionDays());
+    smartShuffleAdmin.recomputeRetentionAndCleanup();
   } catch (e: any) {
     log.error("[AUTO-SYNC] history cleanup error", { err: e?.message || e });
   }

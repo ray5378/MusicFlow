@@ -194,6 +194,18 @@ describe("validateManifest", () => {
   it("rejects non-array configSchema", () => {
     expect(validateManifest({ id: "p", name: "X", version: "1", type: "source", capabilities: ["search"], configSchema: {} })).toMatch(/configSchema/);
   });
+  it("accepts the two legal playlistPolicy values, missing is allowed", () => {
+    const base = { id: "p", name: "X", version: "1", type: "source", capabilities: ["search"], configSchema: [] };
+    expect(validateManifest({ ...base, playlistPolicy: "user-scoped" })).toBeNull();
+    expect(validateManifest({ ...base, playlistPolicy: "shared-source" })).toBeNull();
+    expect(validateManifest(base)).toBeNull();
+  });
+  it("rejects illegal playlistPolicy (incl. legacy import)", () => {
+    const base = { id: "p", name: "X", version: "1", type: "source", capabilities: ["search"], configSchema: [] };
+    expect(validateManifest({ ...base, playlistPolicy: "import" })).toMatch(/playlistPolicy/);
+    expect(validateManifest({ ...base, playlistPolicy: "shared" })).toMatch(/playlistPolicy/);
+    expect(validateManifest({ ...base, playlistPolicy: 123 })).toMatch(/playlistPolicy/);
+  });
 });
 
 describe("compareVersion", () => {

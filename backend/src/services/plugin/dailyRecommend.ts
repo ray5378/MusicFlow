@@ -32,14 +32,23 @@
 // networks are down, existing playlists are untouched.
 import { sqlite } from "../../db/index.js";
 import { importPlaylistFromUrl } from "./playlistImport.js";
-import { rebuildPlaylistEntries } from "./playlistSync.js";
+import { matchImportedTracksToSnapshot } from "./playlistSync.js";
 import { clearLibraryIndex } from "./libraryIndex.js";
-import { clearPlaylistCoverCache, pickDailyRotatedCover, syncCoverClaim } from "../playlistCover.js";
+import { syncCoverClaim } from "../playlistCover.js";
 import { getPluginConfig } from "../../plugins/registry.js";
 import { todayStr, systemOwnerId } from "./shared.js";
 import type { PluginManifest, RecommenderPlugin } from "../../plugins/types.js";
 import { createLogger } from "../../utils/logger.js";
 import { SCHEDULE_FIELDS } from "./scheduleFields.js";
+import {
+  listActiveUserIds,
+  localDateStr,
+  markUserPlaylistState,
+  physicalPlaylistId,
+  readUserPlaylistState,
+} from "../smartShuffle/userPlaylists.js";
+import { readSnapshot, saveSnapshot, materializeUserCopy } from "../smartShuffle/snapshots.js";
+import { migrateLegacySharedFixedRows } from "../smartShuffle/legacyMigration.js";
 
 const log = createLogger("DAILY-RECOMMEND");
 export interface DailyCandidate {
@@ -262,30 +271,45 @@ export interface RecommendPoolEntry {
   enabled: number;
 }
 
-export function listRecommendPool(): RecommendPoolEntry[] {
+export function listRecommendPool(userId?: string): RecommendPoolEntry[] {
+  const uid = String(userId || "").trim();
+  if (uid) {
+    return sqlite
+      .prepare("SELECT * FROM recommend_pool WHERE enabled = 1 AND user_id = ? ORDER BY created_at")
+      .all(uid) as RecommendPoolEntry[];
+  }
   return sqlite.prepare("SELECT * FROM recommend_pool WHERE enabled = 1 ORDER BY created_at").all() as RecommendPoolEntry[];
 }
 
-// Add a source to the user recommend pool. Idempotent (unique index on
-// source_type + source_id). Returns true if newly added, false if already present.
+// Add a source to the user recommend pool. Idempotent per user (unique index on
+// user_id + source_type + source_id). Returns true if newly added, false if already present.
 export function addToRecommendPool(sourceType: string, sourceId: string, sourceName: string, userId: string): boolean {
-  const existing = sqlite.prepare("SELECT id FROM recommend_pool WHERE source_type = ? AND source_id = ?").get(sourceType, sourceId) as any;
+  const uid = String(userId || "").trim();
+  const existing = sqlite
+    .prepare("SELECT id FROM recommend_pool WHERE user_id = ? AND source_type = ? AND source_id = ?")
+    .get(uid, sourceType, sourceId) as any;
   if (existing) return false;
   const now = new Date().toISOString();
   sqlite.prepare(`
     INSERT INTO recommend_pool (source_type, source_id, source_name, user_id, enabled, created_at, updated_at)
     VALUES (?, ?, ?, ?, 1, ?, ?)
-  `).run(sourceType, sourceId, sourceName, userId, now, now);
+  `).run(sourceType, sourceId, sourceName, uid, now, now);
   return true;
 }
 
-export function removeFromRecommendPool(sourceType: string, sourceId: string): boolean {
-  const r = sqlite.prepare("DELETE FROM recommend_pool WHERE source_type = ? AND source_id = ?").run(sourceType, sourceId);
+export function removeFromRecommendPool(sourceType: string, sourceId: string, userId?: string): boolean {
+  const uid = String(userId || "").trim();
+  const r = uid
+    ? sqlite.prepare("DELETE FROM recommend_pool WHERE user_id = ? AND source_type = ? AND source_id = ?").run(uid, sourceType, sourceId)
+    : sqlite.prepare("DELETE FROM recommend_pool WHERE source_type = ? AND source_id = ?").run(sourceType, sourceId);
   return r.changes > 0;
 }
 
-export function isInRecommendPool(sourceType: string, sourceId: string): boolean {
-  const row = sqlite.prepare("SELECT id FROM recommend_pool WHERE source_type = ? AND source_id = ?").get(sourceType, sourceId) as any;
+export function isInRecommendPool(sourceType: string, sourceId: string, userId?: string): boolean {
+  const uid = String(userId || "").trim();
+  const row = uid
+    ? sqlite.prepare("SELECT id FROM recommend_pool WHERE user_id = ? AND source_type = ? AND source_id = ?").get(uid, sourceType, sourceId)
+    : sqlite.prepare("SELECT id FROM recommend_pool WHERE source_type = ? AND source_id = ?").get(sourceType, sourceId);
   return !!row;
 }
 
@@ -382,8 +406,8 @@ function sampleFavoriteSongIds(userId: string, rng: () => number, limit: number)
 // Collect playable song ids from every enabled pool member, merge+dedupe, then
 // pick POOL_FINAL_SIZE with a date-seeded shuffle so the whole pool contributes
 // a fixed number of songs to the daily playlist.
-function collectPoolSongs(date: Date): { songIds: string[]; members: number } {
-  const pool = listRecommendPool();
+function collectPoolSongs(date: Date, userId?: string): { songIds: string[]; members: number } {
+  const pool = listRecommendPool(userId);
   if (pool.length === 0) return { songIds: [], members: 0 };
   const all = new Set<string>();
   for (const entry of pool) {
@@ -402,55 +426,47 @@ function collectPoolSongs(date: Date): { songIds: string[]; members: number } {
   return { songIds: arr.slice(0, POOL_FINAL_SIZE), members: pool.length };
 }
 
-// ==================== Main generation ====================
+// ==================== 共享快照 + 每用户副本生成 ====================
 
-export async function generateDailyPlaylist(
-  date = new Date(),
-  opts?: { force?: boolean; seedSalt?: number }
-): Promise<DailyRecommendResult> {
-  const dateStr = todayStr(date);
-  ensureDailyPlaylists();
-
-  const todayRow = sqlite.prepare("SELECT * FROM playlists WHERE id = ?").get(FIXED_TODAY_ID) as any;
-  // force=true 时跳过当天幂等,重新触发随机生成;seedSalt 混入随机种子让内容不同。
-  if (!opts?.force && isGeneratedToday(todayRow, dateStr)) {
-    // 幂等跳过:把当天实际封面同步进封面源图 id 锁表(先删己再插,抢占式),
-    // 保证「今天已生成、直接跳过」时后续固定歌单(今日漫游等)仍能正确排除。
-    syncCoverClaim(FIXED_TODAY_ID, dateStr, todayRow?.cover_art);
-    return {
-      date: dateStr,
-      playlistId: FIXED_TODAY_ID,
-      name: NAME_TODAY,
-      picked: [],
-      platform: "mixed",
-      total: 0, matched: 0, unmatched: 0, wishAdded: 0,
-      poolSongsAdded: 0, poolMembers: 0,
-      randomSongsAdded: 0,
-      skipped: true,
-    };
-  }
-
-  // 手动刷新:设置随机盐,结束后恢复(保证默认行为仍是确定性)。
-  const prevSalt = activeSeedSalt;
-  if (opts?.force) activeSeedSalt = Number.isFinite(opts.seedSalt) ? opts.seedSalt! : Math.floor(Math.random() * 1_000_000);
-  try {
-    return await doGenerate(date, dateStr, todayRow);
-  } finally {
-    activeSeedSalt = prevSalt;
-  }
+function isDailyFreshForUser(userId: string, dateStr: string): boolean {
+  const st = readUserPlaylistState(FIXED_TODAY_ID, userId);
+  if (!st || st.status === "failed") return false;
+  const last = st.last_generated_at ? localDateStr(new Date(st.last_generated_at)) : "";
+  return last === dateStr;
 }
 
-async function doGenerate(date: Date, dateStr: string, todayRow: any): Promise<DailyRecommendResult> {
-  const candidates = loadCandidates();
-  const ownerId = systemOwnerId();
+function skippedResult(dateStr: string, candidates: DailyCandidate[] = []): DailyRecommendResult {
+  return {
+    date: dateStr,
+    playlistId: FIXED_TODAY_ID,
+    name: NAME_TODAY,
+    picked: candidates,
+    platform: "mixed",
+    total: 0,
+    matched: 0,
+    unmatched: 0,
+    wishAdded: 0,
+    poolSongsAdded: 0,
+    poolMembers: 0,
+    randomSongsAdded: 0,
+    skipped: true,
+  };
+}
 
-  // Step 1: fetch ALL remote playlists, but merge + dedupe INCREMENTALLY — a
-  // single seenTrackKeys set and one combined array, each playlist's track
-  // array dropped the moment it's folded in. (Old code kept every fetched
-  // playlist's full `tracks` array in remoteImports AND a separate flatMap +
-  // filter copy until after the rebuild — 3x the track objects held at once.)
-  // Failures are logged but don't abort the run — we still want pool songs +
-  // local mix to work.
+interface SharedDailyBuild {
+  items: any[];
+  matched: number;
+  unmatched: number;
+  wishAdded: number;
+  sourceNames: string[];
+  reused: boolean;
+}
+
+const sharedBuildInFlight = new Map<string, Promise<SharedDailyBuild | null>>();
+
+/** 当天共享快照:远端榜单抓取 + 本地匹配 + 未匹配 stub + autoWish 只做一次,写 plugin_playlist_snapshots。 */
+async function buildSharedDailySnapshot(date: Date, dateStr: string): Promise<SharedDailyBuild | null> {
+  const candidates = loadCandidates();
   const dedupedTracks: any[] = [];
   const seenTrackKeys = new Set<string>();
   const sourceNames: string[] = [];
@@ -471,156 +487,190 @@ async function doGenerate(date: Date, dateStr: string, todayRow: any): Promise<D
       log.error(`fetch failed for ${c.platform} "${c.name || c.url}": ${e.message || e}`);
     }
   }
-
-  // Step 2: collect user pool songs.
-  const { songIds: poolSongIds, members: poolMembers } = collectPoolSongs(date);
-
-  // If we have nothing at all (no remote, no pool), bail out without touching
-  // the existing playlist — better to keep today's previous content than to
-  // have an empty one. (本地曲库推荐已由 local-recommend「本地推荐」歌单独立承担,
-  // 每日推荐只做在线发现:榜单候选 + 用户推荐池。)
-  if (totalRemoteTracks === 0 && poolSongIds.length === 0) {
-    throw new Error("每日推荐生成失败:所有远程榜单抓取失败且用户推荐池为空");
+  if (totalRemoteTracks === 0 || dedupedTracks.length === 0) {
+    return null;
   }
-
-  // ============ Rebuild today's fixed-id playlist ============
-  // rebuildPlaylistEntries clears today's existing entries and inserts the new
-  // remote-matched tracks. The previous day's content is simply discarded —
-  // there is no "昨日推荐" archive anymore.
-  const now = new Date().toISOString();
-  const playlistId = FIXED_TODAY_ID;
-
-  const sourceLabel = sourceNames.join(" + ") || "用户推荐池";
-  const extraParts: string[] = [];
-  if (poolMembers > 0) extraParts.push(`${poolMembers}个用户推荐池`);
-
-  // Seed remote tracks via rebuildPlaylistEntries (matching + stubs + wishes).
-  let matched = 0, unmatched = 0, wishAdded = 0;
-  if (dedupedTracks.length > 0) {
-    const result = await rebuildPlaylistEntries(playlistId, {
-      name: NAME_TODAY,
-      platform: "mixed",
-      tracks: dedupedTracks,
-    }, {
-      userId: ownerId,
-      autoWish: true,
-      notes: `来自今日推荐组合`,
-    });
-    matched = result.matched;
-    unmatched = result.unmatched;
-    wishAdded = result.wishAdded;
-    // rebuild 完成后立即释放远程轨道引用 + 曲库索引,进入 pool/local 阶段前
-    // 把峰值压下来(大候选集时最占内存的两个结构)。
-    dedupedTracks.length = 0;
-    seenTrackKeys.clear();
-    clearLibraryIndex(); // 今日推荐生成结束,立即回收曲库索引缓存
-  }
-
-  // Collect song_ids already in the playlist (from remote matching)
-  // so we can dedup pool songs and local songs against them.
-  const existingSongIds = new Set<string>(
-    sqlite.prepare("SELECT song_id FROM playlist_songs WHERE playlist_id = ?").all(playlistId)
-      .map((r: any) => r.song_id as string)
+  const m = await matchImportedTracksToSnapshot(
+    { name: NAME_TODAY, platform: "mixed", tracks: dedupedTracks },
+    { userId: systemOwnerId(), autoWish: true, notes: "来自今日推荐组合" },
   );
+  // 释放远程轨道引用与曲库索引
+  dedupedTracks.length = 0;
+  seenTrackKeys.clear();
+  clearLibraryIndex();
+  saveSnapshot(FIXED_TODAY_ID, {
+    name: NAME_TODAY,
+    comment: `${DAILY_TAG} ${dateStr} 共享榜单候选`,
+    coverArt: null,
+    items: m.items,
+    snapshotDate: dateStr,
+  });
+  return { items: m.items, matched: m.matched, unmatched: m.unmatched, wishAdded: m.wishAdded, sourceNames, reused: false };
+}
 
-  // Append pool songs as playable entries, DEDUPED against remote-matched songs.
-  let poolSongsAdded = 0;
-  const dedupedPoolIds = poolSongIds.filter(id => !existingSongIds.has(id));
-  if (dedupedPoolIds.length > 0) {
-    // Determine next position.
-    const maxPosRow = sqlite.prepare("SELECT MAX(position) AS m FROM playlist_songs WHERE playlist_id = ?").get(playlistId) as any;
-    let nextPos = (maxPosRow?.m ?? -1) + 1;
+async function ensureSharedDailySnapshot(date: Date, dateStr: string): Promise<SharedDailyBuild | null> {
+  const existing = readSnapshot(FIXED_TODAY_ID);
+  if (existing && existing.snapshotDate === dateStr && existing.items.length > 0) {
+    const matched = existing.items.filter((it) => it.playable === 1 || !!it.songId).length;
+    return {
+      items: existing.items,
+      matched,
+      unmatched: existing.items.length - matched,
+      wishAdded: 0,
+      sourceNames: [],
+      reused: true,
+    };
+  }
+  if (sharedBuildInFlight.has(dateStr)) return sharedBuildInFlight.get(dateStr)!;
+  const p = buildSharedDailySnapshot(date, dateStr).finally(() => {
+    if (sharedBuildInFlight.get(dateStr) === p) sharedBuildInFlight.delete(dateStr);
+  });
+  sharedBuildInFlight.set(dateStr, p);
+  return p;
+}
 
-    // Fetch durations.
-    const idToDuration = new Map<string, number>();
-    for (let i = 0; i < dedupedPoolIds.length; i += 500) {
-      const batch = dedupedPoolIds.slice(i, i + 500);
-      const placeholders = batch.map(() => "?").join(",");
-      const rows = sqlite.prepare(`SELECT id, duration FROM songs WHERE id IN (${placeholders})`).all(...batch) as { id: string; duration: number }[];
-      for (const r of rows) idToDuration.set(r.id, r.duration || 0);
-    }
+function loadSongMeta(ids: string[]): Map<string, { artist: string; artistId: string | null }> {
+  const out = new Map<string, { artist: string; artistId: string | null }>();
+  if (ids.length === 0) return out;
+  const uniq = Array.from(new Set(ids));
+  for (let i = 0; i < uniq.length; i += 400) {
+    const chunk = uniq.slice(i, i + 400);
+    const ph = chunk.map(() => "?").join(",");
+    const rows = sqlite.prepare(`SELECT id, artist, artist_id FROM songs WHERE id IN (${ph})`).all(...chunk) as any[];
+    for (const r of rows) out.set(String(r.id), { artist: r.artist || "", artistId: r.artist_id || null });
+  }
+  return out;
+}
 
-    const now2 = new Date().toISOString();
-    const insertStmt = sqlite.prepare(`
-      INSERT INTO playlist_songs (playlist_id, song_id, position, playable, created_at)
-      VALUES (?, ?, ?, 1, ?)
-    `);
-    let addedDuration = 0;
-    const tx = sqlite.transaction((ids: string[]) => {
-      for (const id of ids) {
-        insertStmt.run(playlistId, id, nextPos++, now2);
-        addedDuration += idToDuration.get(id) || 0;
-        poolSongsAdded++;
-        existingSongIds.add(id);
-      }
-    });
-    tx(dedupedPoolIds);
+/** 为指定用户生成「每日推荐」物理副本:共享榜单快照 + 本人推荐池去重 + buildOrder。 */
+export async function generateDailyForUser(
+  userId: string,
+  opts?: { date?: Date; force?: boolean; seedSalt?: number },
+): Promise<DailyRecommendResult> {
+  const uid = String(userId || "").trim();
+  if (!uid) throw new Error("daily recommend userId required");
+  const date = opts?.date ?? new Date();
+  const dateStr = todayStr(date);
+  const physicalId = physicalPlaylistId(FIXED_TODAY_ID, uid);
+  const now = new Date().toISOString();
+  const candidates = loadCandidates();
 
-    // Update counts.
-    const plRow = sqlite.prepare("SELECT song_count, duration FROM playlists WHERE id = ?").get(playlistId) as any;
-    sqlite.prepare("UPDATE playlists SET song_count = ?, duration = ?, updated_at = ? WHERE id = ?")
-      .run((plRow?.song_count || 0) + poolSongsAdded, (plRow?.duration || 0) + addedDuration, now2, playlistId);
+  if (!opts?.force && isDailyFreshForUser(uid, dateStr)) {
+    const row = sqlite.prepare("SELECT cover_art FROM playlists WHERE id = ?").get(physicalId) as any;
+    syncCoverClaim(physicalId, dateStr, row?.cover_art);
+    return skippedResult(dateStr);
   }
 
-  // D14 修复:只有**真正产生了本次生成结果**才盖当天日期。零远程轨道且本次池歌新增为 0
-  // (即什么新内容都没写进去)时,不盖日期、返回「未生成」标记(skipped:true),使当天稍后
-  // 仍可重试。旧实现无条件盖当天日期,于是次日 isGeneratedToday() 为真、不再重试,却仍
-  // 返回 skipped:false,谎报「今天已更新」;且旧条目既不被清、又被 existingSongIds 挡掉当天候选。
-  if (totalRemoteTracks === 0 && poolSongsAdded === 0) {
-    log.info(`[DAILY-RECOMMEND] ${dateStr}: 无新增内容(远程全失败且池歌无新增),保留既有内容,不盖当天日期`);
+  markUserPlaylistState(FIXED_TODAY_ID, uid, { status: "generating", startedAt: now });
+  const prevSalt = activeSeedSalt;
+  if (opts?.force) activeSeedSalt = Number.isFinite(opts.seedSalt) ? opts.seedSalt! : Math.floor(Math.random() * 1_000_000);
+  try {
+    const shared = await ensureSharedDailySnapshot(date, dateStr);
+    const snapItems = shared?.items ?? [];
+    const { songIds: poolSongIds, members: poolMembers } = collectPoolSongs(date, uid);
+    const snapshotSongIds = new Set<string>(snapItems.map((it: any) => it.songId).filter(Boolean));
+    const dedupedPoolIds = poolSongIds.filter((id) => !snapshotSongIds.has(id));
+    if (snapItems.length === 0 && dedupedPoolIds.length === 0) {
+      throw new Error("每日推荐生成失败:所有远程榜单抓取失败且用户推荐池为空");
+    }
+    const meta = loadSongMeta(dedupedPoolIds);
+    const poolItems = dedupedPoolIds.map((sid, i) => ({
+      entryKey: `pool:${sid}#${i}`,
+      songId: sid,
+      artist: meta.get(sid)?.artist ?? "",
+      artistId: meta.get(sid)?.artistId ?? null,
+      playable: 1,
+    }));
+    const items = [...snapItems, ...poolItems];
+    const matched = shared ? shared.matched : 0;
+    const unmatched = shared ? shared.unmatched : Math.max(0, snapItems.length - matched);
+    const sourceLabel = shared?.sourceNames.length ? shared.sourceNames.join(" + ") : "用户推荐池";
+    const extraParts: string[] = [];
+    if (poolMembers > 0) extraParts.push(`${poolMembers}个用户推荐池`);
+    const comment = `${DAILY_TAG} ${dateStr} 组合自「${sourceLabel}」${extraParts.length > 0 ? ` + ${extraParts.join(" + ")}` : ""}`;
+    const res = materializeUserCopy({
+      logicalId: FIXED_TODAY_ID,
+      userId: uid,
+      name: NAME_TODAY,
+      comment,
+      items,
+      pickRotatedCover: true,
+      dateStr,
+      syncCover: true,
+      pluginId: DAILY_RECOMMEND_PLUGIN_ID,
+      lastGeneratedAt: `${dateStr}T12:00:00`,
+    });
     return {
       date: dateStr,
-      playlistId,
+      playlistId: FIXED_TODAY_ID,
       name: NAME_TODAY,
       picked: candidates,
       platform: "mixed",
-      total: 0, matched: 0, unmatched: 0, wishAdded: 0,
-      poolSongsAdded: 0, poolMembers,
+      total: res.songCount,
+      matched,
+      unmatched,
+      wishAdded: shared?.wishAdded ?? 0,
+      poolSongsAdded: dedupedPoolIds.length,
+      poolMembers,
       randomSongsAdded: 0,
-      skipped: true,
+      skipped: false,
     };
+  } catch (e: any) {
+    markUserPlaylistState(FIXED_TODAY_ID, uid, { status: "failed", completedAt: new Date().toISOString(), partial: true });
+    log.error(`generateForUser error(userId=${uid}): ${e?.message || e}`);
+    throw e;
+  } finally {
+    activeSeedSalt = prevSalt;
   }
+}
 
-  // 封面:取歌单自身可播条目中某首有封面歌曲的封面 ref(同一首封面每天固定,
-  // 跨天自动轮换成另一首的封面;被其它固定推荐歌单占用的 ref 自动跳过,保证各
-  // 固定歌单封面两两不同)。无封面时清掉旧缓存文件。
-  let coverRef: string | null = null;
-  const ownCover = pickDailyRotatedCover(playlistId, { dateStr });
-  if (ownCover) {
-    coverRef = ownCover;
-  } else {
-    clearPlaylistCoverCache(playlistId);
-  }
-
-  // Finalize the TODAY row: stamp the generation date into the comment (for
-  // idempotency), set the new cover, and refresh timestamps.
-  sqlite.prepare("UPDATE playlists SET cover_art = ?, comment = ?, updated_at = ? WHERE id = ?")
-    .run(
-      coverRef,
-      `${DAILY_TAG} ${dateStr} 组合自「${sourceLabel}」${extraParts.length > 0 ? ` + ${extraParts.join(" + ")}` : ""}`,
-      now,
-      playlistId
-    );
-
+function aggregateResults(list: DailyRecommendResult[]): DailyRecommendResult {
+  const first = list[0];
   return {
-    date: dateStr,
-    playlistId,
+    date: first?.date || todayStr(new Date()),
+    playlistId: FIXED_TODAY_ID,
     name: NAME_TODAY,
-    picked: candidates,
+    picked: first?.picked || [],
     platform: "mixed",
-    total: matched + unmatched + poolSongsAdded,
-    matched,
-    unmatched,
-    wishAdded,
-    poolSongsAdded,
-    poolMembers,
+    total: list.reduce((s, r) => s + r.total, 0),
+    matched: list.reduce((s, r) => s + r.matched, 0),
+    unmatched: list.reduce((s, r) => s + r.unmatched, 0),
+    wishAdded: list.reduce((s, r) => s + r.wishAdded, 0),
+    poolSongsAdded: list.reduce((s, r) => s + r.poolSongsAdded, 0),
+    poolMembers: list.reduce((s, r) => s + r.poolMembers, 0),
     randomSongsAdded: 0,
-    skipped: false,
+    skipped: list.every((r) => r.skipped),
   };
+}
+
+export async function generateDailyPlaylist(
+  date = new Date(),
+  opts?: { force?: boolean; seedSalt?: number; userId?: string }
+): Promise<DailyRecommendResult | null> {
+  if (opts?.userId) return generateDailyForUser(opts.userId, { date, force: opts.force, seedSalt: opts.seedSalt });
+  const users = listActiveUserIds();
+  if (users.length === 0) return null;
+  const results: DailyRecommendResult[] = [];
+  let lastErr: any = null;
+  for (const uid of users) {
+    try {
+      results.push(await generateDailyForUser(uid, { date, force: opts?.force, seedSalt: opts?.seedSalt }));
+    } catch (e) {
+      lastErr = e;
+      log.error(`generateDailyPlaylist user=${uid} 失败: ${(e as any)?.message || e}`);
+    }
+  }
+  if (results.length === 0) throw lastErr || new Error("每日推荐生成失败");
+  return aggregateResults(results);
 }
 
 export async function runDailyRecommendJob(opts?: { force?: boolean; seedSalt?: number }): Promise<DailyRecommendResult | null> {
   if (!getSettingBool("daily_recommend_enabled", true)) return null;
+  try {
+    migrateLegacySharedFixedRows();
+  } catch {
+    /* 迁移失败不阻塞当天生成 */
+  }
   // Fresh installs have no local library yet; generating "今日推荐" from empty
   // would only create a playlist full of non-playable remote stubs. Skip until
   // the user actually has songs.
@@ -630,11 +680,24 @@ export async function runDailyRecommendJob(opts?: { force?: boolean; seedSalt?: 
     return null;
   }
   try {
-    const result = await generateDailyPlaylist(new Date(), opts);
-    if (!result.skipped) {
-      log.info(`[DAILY-RECOMMEND] ${result.date}: ${result.picked.length} charts + ${result.poolMembers} pool members -> ${result.matched} matched, ${result.unmatched} stubs, ${result.wishAdded} wishes, ${result.poolSongsAdded} pool`);
+    const users = listActiveUserIds();
+    if (users.length === 0) return null;
+    const results: DailyRecommendResult[] = [];
+    let lastErr: any = null;
+    for (const uid of users) {
+      try {
+        results.push(await generateDailyForUser(uid, { date: new Date(), force: opts?.force, seedSalt: opts?.seedSalt }));
+      } catch (e: any) {
+        lastErr = e;
+        log.error(`runDailyRecommendJob user=${uid} 失败: ${e?.message || e}`);
+      }
     }
-    return result;
+    if (results.length === 0) throw lastErr || new Error("每日推荐生成失败");
+    const agg = aggregateResults(results);
+    if (!agg.skipped) {
+      log.info(`[DAILY-RECOMMEND] ${agg.date}: ${agg.picked.length} charts + ${agg.poolMembers} pool members -> ${agg.matched} matched, ${agg.unmatched} stubs, ${agg.wishAdded} wishes, ${agg.poolSongsAdded} pool`);
+    }
+    return agg;
   } catch (e: any) {
     log.error("error", { err: e.message || e });
     return null;
@@ -658,6 +721,7 @@ export const dailyRecommendManifest: PluginManifest = {
   description: "每天生成「每日推荐」歌单:平台榜单候选 + 用户推荐池成员(在线发现新歌)",
   capabilities: ["dailyPlaylist"],
   defaultEnabled: true,
+  playlistPolicy: "user-scoped",
   configSchema: [
     {
       key: "candidates",
@@ -750,19 +814,30 @@ export const dailyRecommendPlugin: RecommenderPlugin = {
   loadCandidates(): DailyCandidate[] { return loadCandidates(); },
   saveCandidates(candidates: DailyCandidate[]): void { saveCandidates(candidates); },
   pickDailyCandidate(date?: Date) { return pickDailyCandidate(date); },
-  generateDailyPlaylist(date?: Date, opts?: { force?: boolean; seedSalt?: number }) {
+  generateDailyPlaylist(date?: Date, opts?: { force?: boolean; seedSalt?: number; userId?: string }) {
     return generateDailyPlaylist(date, opts);
   },
   isCandidateBlocked(c: { platform?: string; url?: string; name?: string }): boolean { return isCandidateBlocked(c); },
-  listRecommendPool(): RecommendPoolEntry[] { return listRecommendPool(); },
+  async generateForUser(
+    userId: string,
+    opts?: { logicalId?: string; force?: boolean; deadline?: number; visiting?: Set<string>; depth?: number },
+  ) {
+    if (opts?.logicalId && opts.logicalId !== FIXED_TODAY_ID) return null;
+    try {
+      return await generateDailyForUser(userId, { force: opts?.force });
+    } catch {
+      return null;
+    }
+  },
+  listRecommendPool(userId?: string): RecommendPoolEntry[] { return listRecommendPool(userId); },
   addToRecommendPool(sourceType: string, sourceId: string, sourceName: string, userId: string): boolean {
     return addToRecommendPool(sourceType, sourceId, sourceName, userId);
   },
-  removeFromRecommendPool(sourceType: string, sourceId: string): boolean {
-    return removeFromRecommendPool(sourceType, sourceId);
+  removeFromRecommendPool(sourceType: string, sourceId: string, userId?: string): boolean {
+    return removeFromRecommendPool(sourceType, sourceId, userId);
   },
-  isInRecommendPool(sourceType: string, sourceId: string): boolean {
-    return isInRecommendPool(sourceType, sourceId);
+  isInRecommendPool(sourceType: string, sourceId: string, userId?: string): boolean {
+    return isInRecommendPool(sourceType, sourceId, userId);
   },
   getHomeCount(): number { return getDailyHomeCount(); },
 };

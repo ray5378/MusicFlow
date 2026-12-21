@@ -48,6 +48,8 @@ export interface FixedCardCandidate {
   isCombo: boolean;
   /** true = playlists 表里查不到这一行(插件还没生成/歌单被删/id 配错)。 */
   missing: boolean;
+  /** true = 仅靠最新快照兜底展示元数据(本人副本尚未生成),前端可显示"生成中"。 */
+  generating?: boolean;
 }
 
 /** 歌单池最小投影(buildPlaylistPool 的 items 元素,已做可见性过滤)。 */
@@ -70,6 +72,8 @@ export interface RecommendSectionFixedCard {
   isCombo: boolean;
   /** 仅在该卡指向的歌单行不存在时出现(= true);正常卡不带这个键。 */
   missing?: true;
+  /** 仅靠快照兜底展示元数据(本人副本后台生成中),前端可显示"生成中"。 */
+  generating?: true;
 }
 
 /** 卡片最小投影(随机补位卡 / 最近更新卡共用)。coverArt 由服务端算好。 */
@@ -235,7 +239,9 @@ export function buildRecommendSection(input: RecommendSectionInput): RecommendSe
         isCombo: c.isCombo,
       };
       // 只在缺行时带 missing,健康卡的响应形状/体积与旧版一致。
-      return c.missing ? { ...card, missing: true } : card;
+      if (c.missing) return { ...card, missing: true } as RecommendSectionFixedCard;
+      if (c.generating) return { ...card, generating: true } as RecommendSectionFixedCard;
+      return card;
     }),
     random,
     randomIds,

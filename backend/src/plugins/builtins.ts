@@ -63,6 +63,7 @@ import { streamFallbackManifest, streamFallbackPlugin } from "../services/plugin
 import { searchFallbackManifest, searchFallbackPlugin } from "../services/plugin/core/searchFallbackPlugin.js";
 import { preProbeManifest, preProbePlugin } from "../services/plugin/core/preProbe.js";
 import { prefetchManifest, prefetchPlugin, PREFETCH_PLUGIN_ID } from "../services/plugin/core/prefetch.js";
+import { smartShuffleManifest, smartShufflePlugin } from "../services/plugin/core/smartShuffle.js";
 // ---- playerPage(播放器页模块:客户端 / 群组,只读强制启用,不参与播放解析) ----
 import { clientPageManifest, clientPagePlugin } from "../services/plugin/playerPage/client.js";
 import { groupPageManifest, groupPagePlugin } from "../services/plugin/playerPage/group.js";
@@ -146,6 +147,8 @@ export const BUILTIN_CORE_PLUGINS: BuiltinPlugin[] = [
   { manifest: searchFallbackManifest, impl: searchFallbackPlugin },
   // 预取与完整性判官(2026-12-20):整张预取/判官配置卡片搬进插件,强制启用不可停用。
   { manifest: prefetchManifest, impl: prefetchPlugin },
+  // 智能随机播放(2026-12-21):独立内置插件,可单独启停;算法/配置在 services/smartShuffle。
+  { manifest: smartShuffleManifest, impl: smartShufflePlugin },
 ];
 
 /** 只读强制启用、不可停用的内置插件 id 集合(toggle 幂等置 1、种子行拉回 1)。

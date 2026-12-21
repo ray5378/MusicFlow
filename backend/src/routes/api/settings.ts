@@ -1,6 +1,6 @@
 // 自动生成 —— 由 index.ts 物理拆分而来（settings 域，19 条路由）。零逻辑改动。
 import type { Hono } from "hono";
-import { corsOrigins, playHistoryRetentionDays, saveAppConfig } from "../../services/appConfig.js";
+import { corsOrigins, saveAppConfig } from "../../services/appConfig.js";
 import {
   BusinessErrorCode,
   PLAY_PREFERENCE_PLUGIN_ID,
@@ -46,10 +46,11 @@ import {
 export function registerSettings(app: Hono): void {
 app.get("/v1/settings", adminMiddleware, (c) => c.json({ writeBackTags: false, fingerprintEnabled: false }));
 
-// 服务配置(原 compose 的 CORS_ORIGINS / PLAY_HISTORY_RETENTION_DAYS):前端设置页读写。
-// 改完即时生效 —— CORS 按请求读设置表,播放记录清理每次跑批也现读。
+// 服务配置(原 compose 的 CORS_ORIGINS):前端设置页读写。
+// 播放历史保留天数已改为由 core-smart-shuffle 插件配置推导(GET/PUT /v1/smart-shuffle/*),
+// 旧字段 playHistoryRetentionDays 不再读写(仍接受旧客户端提交但忽略)。
 app.get("/v1/admin/app-settings", adminMiddleware, (c) =>
-  c.json({ corsOrigins: corsOrigins(), playHistoryRetentionDays: playHistoryRetentionDays() }),
+  c.json({ corsOrigins: corsOrigins() }),
 );
 
 app.put("/v1/admin/app-settings", adminMiddleware, async (c) => {

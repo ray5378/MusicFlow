@@ -421,7 +421,8 @@ describe("POST /v1/playlists/:id/favorite", () => {
   });
 
   it("取消收藏:仍有别人收藏 → 全局标记保留", async () => {
-    const id = seedPlaylist();
+    // 收藏已按可见性校验(规格:不得对他人私有歌单写收藏),用公开歌单让两个用户都可收藏。
+    const id = seedPlaylist({ isPublic: 1 });
     currentUser = { id: OTHER, isAdmin: false };
     await post(`/v1/playlists/${id}/favorite`, { favorite: true });
     currentUser = { id: OWNER, isAdmin: false };
@@ -633,9 +634,16 @@ describe("GET /v1/playlists/:id/tracks", () => {
   });
 
   it("随机歌曲固定歌单 → 读取曲目时惰性刷新", async () => {
-    const id = seedPlaylist({ id: "pl-random-songs", name: "随机歌曲" });
-    await get(`/v1/playlists/${id}/tracks`);
+    // 每用户物理副本:plugin_logical_id='pl-random-songs',按当前用户懒刷新
+    const id = seedPlaylist({
+      id: "pl-random-songs:u-owner",
+      name: "随机歌曲",
+      ownerId: OWNER,
+      pluginLogicalId: "pl-random-songs",
+    });
+    await get(`/v1/playlists/${encodeURIComponent(id)}/tracks`);
     expect(fns.maybeRefreshRandomSongs).toHaveBeenCalledTimes(1);
+    expect(fns.maybeRefreshRandomSongs).toHaveBeenCalledWith(OWNER);
   });
 
   it("普通歌单不触发随机歌曲刷新", async () => {
@@ -722,7 +730,8 @@ describe("POST /v1/playlist/:id/auto-match", () => {
     const r = await post(`/v1/playlist/${id}/auto-match`);
     expect(r.status).toBe(200);
     expect(await r.json()).toEqual({ success: true, started: true, playlistId: id });
-    expect(fns.runPlaylistAutoMatch).toHaveBeenCalledWith(id);
+    // 阶段 4B:路由传 actorUserId + 高 priority(按本人副本解析 + worker 优先消费)
+    expect(fns.runPlaylistAutoMatch).toHaveBeenCalledWith(id, expect.objectContaining({ actorUserId: expect.any(String), priority: 10 }));
     release();
     await new Promise((res) => setTimeout(res, 0));
   });
@@ -731,5 +740,72 @@ describe("POST /v1/playlist/:id/auto-match", () => {
     currentUser = { id: "u-admin", isAdmin: true };
     const foreign = seedPlaylist({ ownerId: OTHER });
     expect((await post(`/v1/playlist/${foreign}/auto-match`)).status).toBe(200);
+  });
+});
+
+
+// ==================== POST /v1/playlists/:id/save-as(阶段 4B) ====================
+describe("POST /v1/playlists/:id/save-as", () => {
+  it("复制插件副本条目为普通歌单:字段归零、归当前用户、stub 不入、封面沿用", async () => {
+    const sid = seedSong();
+    seedPlaylist({ id: "pl-copy-src", coverArt: "cover-x", songCount: 2, duration: 200 });
+    db.insert(playlistSongs).values([
+      { playlistId: "pl-copy-src", songId: sid, position: 0, playable: 1, externalDuration: 200000 },
+      { playlistId: "pl-copy-src", songId: null, position: 1, playable: 0, externalTitle: "stub", externalArtist: "x" },
+    ]).run();
+
+    const r = await post("/v1/playlists/pl-copy-src/save-as", { name: "我的副本" });
+    expect(r.status).toBe(200);
+    const body: any = await r.json();
+    expect(body.success).toBe(true);
+    expect(body.name).toBe("我的副本");
+    expect(body.songCount).toBe(1);
+    expect(body.skippedStubs).toBe(1);
+
+    const created: any = rowOf(body.playlistId);
+    expect(created).toBeTruthy();
+    expect(created.ownerId).toBe(OWNER);
+    expect(created.pluginLogicalId).toBeNull();
+    expect(created.sourceUrl).toBeNull();
+    expect(created.sourcePlugin).toBeNull();
+    expect(created.syncEnabled).toBe(0);
+    expect(created.isPublic).toBe(0);
+    expect(created.coverArt).toBe("cover-x");
+    expect(created.kind).toBe("music");
+
+    const entries: any[] = db.select().from(playlistSongs).where(eq(playlistSongs.playlistId, body.playlistId)).all();
+    expect(entries).toHaveLength(1);
+    expect(entries[0].songId).toBe(sid);
+    expect(entries[0].playable).toBe(1);
+    expect(entries[0].position).toBe(0);
+  });
+
+  it("未指定 name 时用源歌单名 + (副本)", async () => {
+    seedPlaylist({ id: "pl-copy-src2", name: "今日推荐" });
+    const r = await post("/v1/playlists/pl-copy-src2/save-as", {});
+    expect(r.status).toBe(200);
+    const body: any = await r.json();
+    expect(body.name).toBe("今日推荐 (副本)");
+  });
+
+  it("源歌单不存在 → 404", async () => {
+    expect((await post("/v1/playlists/pl-nope/save-as", {})).status).toBe(404);
+  });
+
+  it("他人私有歌单 → 404(可见性校验)", async () => {
+    seedPlaylist({ id: "pl-copy-foreign", ownerId: OTHER, isPublic: 0 });
+    currentUser = { id: OWNER, isAdmin: false };
+    expect((await post("/v1/playlists/pl-copy-foreign/save-as", {})).status).toBe(404);
+  });
+
+  it("管理员可对他人歌单另存为,但副本归管理员自己", async () => {
+    const sid = seedSong();
+    seedPlaylist({ id: "pl-copy-admin", ownerId: OTHER, isPublic: 1 });
+    db.insert(playlistSongs).values({ playlistId: "pl-copy-admin", songId: sid, position: 0, playable: 1 }).run();
+    currentUser = { id: "u-admin", isAdmin: true };
+    const r = await post("/v1/playlists/pl-copy-admin/save-as", {});
+    expect(r.status).toBe(200);
+    const body: any = await r.json();
+    expect((rowOf(body.playlistId) as any).ownerId).toBe("u-admin");
   });
 });

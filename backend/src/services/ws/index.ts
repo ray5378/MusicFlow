@@ -56,6 +56,7 @@ import {
   randomSongsEvents,
   RANDOM_SONGS_CHANGED_EVENT,
 } from "../plugin/randomSongs.js";
+import { pendingNotifEvents, PENDING_NOTIF_EVENT } from "./notificationQueue.js";
 
 // 模块级 logger:WS 事件的转发回调(subscribeAndForward)在顶层函数里,
 // 拿不到 initWebSocketServer 内部的局部 logger,故统一提到模块级。
@@ -93,8 +94,22 @@ export function initWebSocketServer(server: import("http").Server): void {
 
   // 「随机歌曲」歌单变动广播:插件(后台定时 / 惰性刷新)重建歌单后 emit,
   // 此处转发给所有已连接客户端,客户端收到后按需重拉歌单,不再轮询。
-  randomSongsEvents.on(RANDOM_SONGS_CHANGED_EVENT, (playlistId: unknown) => {
-    broadcastToClients({ type: RANDOM_SONGS_CHANGED_EVENT, playlistId });
+  randomSongsEvents.on(RANDOM_SONGS_CHANGED_EVENT, (playlistId: unknown, _at?: unknown, userId?: unknown) => {
+    const msg = { type: RANDOM_SONGS_CHANGED_EVENT, playlistId };
+    // 每用户副本:带 userId 时定向通知该用户,避免把 A 的刷新推给 B。
+    if (typeof userId === "string" && userId) {
+      sendToUser(userId, msg);
+    } else {
+      broadcastToClients(msg);
+    }
+  });
+
+  // batch 子进程写 DB 待通知标记 → 主进程 worker 消费 → 经此事件定向推送。
+  // 消息格式与 randomSongsEvents 一致(type/playlistId),客户端无需区分来源。
+  pendingNotifEvents.on(PENDING_NOTIF_EVENT, (userId: unknown, eventType: unknown, playlistId: unknown) => {
+    const msg = { type: String(eventType || ""), playlistId };
+    if (typeof userId === "string" && userId) sendToUser(userId, msg);
+    else broadcastToClients(msg);
   });
 
   server.on("upgrade", (req, socket, head) => {

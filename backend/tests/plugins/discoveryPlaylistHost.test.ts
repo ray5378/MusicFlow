@@ -10,6 +10,7 @@ import { users, songs, playlists, playlistSongs, plugins } from "../../src/db/sc
 import { and, eq } from "drizzle-orm";
 import { discoverExternalPlugins } from "../../src/plugins/discovery.js";
 import { getPlugin, registerPlugin, unregisterPlugin } from "../../src/plugins/registry.js";
+import { runAutoMatchWorkerOnce } from "../../src/services/smartShuffle/autoMatchQueue.js";
 import { TMP_DATA_DIR } from "../plugins/_env.js";
 
 // 验证外置插件经沙箱 host.playlists / host.sources 写歌单的「宿主实现层」
@@ -39,7 +40,7 @@ beforeAll(() => {
     globalThis.__mfPlugin = {
       manifest: {
         id: "lb-test", name: "LB Test", version: "1.0.0", type: "recommender",
-        capabilities: ["dailyPlaylist"], configSchema: [],
+        capabilities: ["dailyPlaylist"], playlistPolicy: "shared-source", configSchema: [],
         permissions: ["net","storage","songs:read","songs:write","playlists:write"],
       },
       create(host) {
@@ -65,7 +66,7 @@ beforeAll(() => {
   fs.writeFileSync(path.join(PLUGIN_DIR, "index.js"), indexJs, "utf8");
   fs.writeFileSync(path.join(PLUGIN_DIR, "plugin.json"), JSON.stringify({
     id: "lb-test", name: "LB Test", version: "1.0.0", type: "recommender",
-    capabilities: ["dailyPlaylist"], configSchema: [],
+    capabilities: ["dailyPlaylist"], playlistPolicy: "shared-source", configSchema: [],
     permissions: ["net","storage","songs:read","songs:write","playlists:write"],
   }), "utf8");
 
@@ -75,7 +76,7 @@ beforeAll(() => {
   fs.writeFileSync(path.join(PLUGIN_DIR2, "index.js"), `
     globalThis.__mfPlugin = {
       manifest: { id: "lb-test2", name: "LB Test2", version: "1.0.0", type: "recommender",
-        capabilities: ["dailyPlaylist"], configSchema: [], permissions: ["playlists:write"] },
+        capabilities: ["dailyPlaylist"], playlistPolicy: "shared-source", configSchema: [], permissions: ["playlists:write"] },
       create(host) {
         return {
           async runDailyJob() {
@@ -90,7 +91,7 @@ beforeAll(() => {
     };`, "utf8");
   fs.writeFileSync(path.join(PLUGIN_DIR2, "plugin.json"), JSON.stringify({
     id: "lb-test2", name: "LB Test2", version: "1.0.0", type: "recommender",
-    capabilities: ["dailyPlaylist"], configSchema: [], permissions: ["playlists:write"],
+    capabilities: ["dailyPlaylist"], playlistPolicy: "shared-source", configSchema: [], permissions: ["playlists:write"],
   }), "utf8");
 });
 
@@ -230,6 +231,8 @@ describe("外置插件 host.playlists / host.sources 宿主实现(真实 DB)", (
             .where(and(eq(playlistSongs.playlistId, "pl-test"), eq(playlistSongs.externalSongId, "e1")))
             .get() as any;
           if (e && e.playable === 1 && e.songId) break;
+          // 阶段 4B:upsert 只写待匹配 job,这里显式驱动一次 worker 消费(模拟主进程)。
+          await runAutoMatchWorkerOnce();
           await sleep(250);
         }
       },
@@ -267,6 +270,8 @@ describe("外置插件 host.playlists / host.sources 宿主实现(真实 DB)", (
             .where(and(eq(playlistSongs.playlistId, "pl-test"), eq(playlistSongs.externalSongId, "e1")))
             .get() as any;
           if (e && e.playable === 1 && e.songId) { updated = true; break; }
+          // 阶段 4B:upsert 只写待匹配 job,显式驱动 worker 消费。
+          await runAutoMatchWorkerOnce();
           await sleep(250);
         }
         expect(updated).toBe(true); // 外部条目已被后台自动匹配为可播 web 歌曲

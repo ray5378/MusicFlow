@@ -58,6 +58,8 @@ import {
   matchUnmatchedPlaylistEntries,
   crossVerifySongs,
 } from "../../src/services/source/online/match.js";
+// 共享匹配缓存是进程级跨用例的:每个用例清空,避免相同曲目键在前一个用例写入后污染本用例。
+import { resetSharedMatchCacheForTest } from "../../src/services/smartShuffle/matchSharedCache.js";
 
 // ---------------- seed 助手(外键顺序:users → playlists → songs → playlist_songs) ----------------
 const iso = () => new Date().toISOString();
@@ -112,6 +114,7 @@ function provByQuery(map: Record<string, any[]>) {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  resetSharedMatchCacheForTest();
   H.importOnlineSong.mockImplementation(async () => ({ success: true, songId: "s-new", deduped: false }));
   H.importOnlineSongs.mockImplementation(async () => ({ added: 0, deduped: 0, failed: 0, songs: [] }));
   H.matchSongsToLibrary.mockImplementation(() => []);
@@ -287,6 +290,26 @@ describe("searchBestMatch:查询构造 / 打分排序 / 门禁 / 批内缓存", 
 
 // ==================== matchToOnlineSong ====================
 describe("matchToOnlineSong:搜索 → 导入 → 链接歌单条目", () => {
+  it("阶段 4B:匹配回填保留原行 id(队列 entryKey 依赖的稳定性)", async () => {
+    const pid = nextPid();
+    seedPlaylist(pid);
+    seedSongRow("s-new");
+    const e = addEntry(pid, { externalTitle: "歌", externalArtist: "歌手", externalAlbum: "专辑", externalDuration: 200000 });
+    const before = entryRow(e);
+    expect(before.song_id).toBeNull();
+    expect(before.playable).toBe(0);
+    const r = await matchToOnlineSong("prov", {}, prov([cand()]), pid, { entryId: e, title: "歌", artist: "歌手" });
+    expect(r.status).toBe("matched");
+    const after = entryRow(e);
+    // 同一行 id 上的原位更新:行 id 不变、外部键保留、只填 song_id/playable
+    expect(after.id).toBe(before.id);
+    expect(after.external_title).toBe("歌");
+    expect(after.song_id).toBe("s-new");
+    expect(after.playable).toBe(1);
+    // 旧 id 仍在(没有删行重建),总数仍为 1
+    expect(sqlite.prepare("SELECT COUNT(*) AS n FROM playlist_songs WHERE playlist_id = ?").get(pid) as any).toMatchObject({ n: 1 });
+  });
+
   it("命中且导入成功 → 条目落 song_id/playable=1/清空不可用原因 + 刷计数 + 回填封面", async () => {
     const pid = nextPid();
     seedPlaylist(pid);

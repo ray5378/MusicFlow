@@ -26,6 +26,7 @@ import {
   type FixedCardCandidate,
 } from "./homeRecommendSection.js";
 import { clampRecentLimit, selectRecentPlaylists } from "./homeRecentPlaylists.js";
+import { resolveHomeCardMeta, scheduleHomeCardGeneration } from "../../services/smartShuffle/homeFixedCards.js";
 
 /** 固定卡失效的告警去重桶(同一小时内只喊一次,避免每请求刷屏)。
  *  注意:这**不是**结果缓存——section 每次都现算或读快照,这里只记「上次已告警的 hourBucket」。 */
@@ -103,24 +104,34 @@ function writeSectionSnapshot(userId: string | undefined, hourBucket: number, ra
  * 因此歌单行缺失时也照样返回这条卡,只标 missing:true —— 让前端能区分
  * 「插件今天还没生成 / 歌单被删 / manifest id 配错」,而不是静默变 0 首消失。
  */
-function loadHomeFixedCandidates(hourBucket: number): FixedCardCandidate[] {
+function loadHomeFixedCandidates(hourBucket: number, userId?: string | null): FixedCardCandidate[] {
   const stmt = sqlite.prepare("SELECT id, name, song_count, cover_art FROM playlists WHERE id = ?");
   const out: FixedCardCandidate[] = [];
   for (const p of listHomeCardPlugins()) {
     if (!p.showOnHome) continue;
-    const row = stmt.get(p.playlistId) as any;
-    if (!row) warnMissingCardOnce(p.playlistId, p.pluginId, hourBucket);
+    // 每用户化后的固定卡:逻辑行 → 本人物理副本 → 最新快照(位置稳定不跳位)。
+    // 只读解析,不触发生成;缺卡时后台 single-flight 补充并 WS 定向刷新。
+    const pl = stmt.get(p.playlistId) as any;
+    const meta = pl
+      ? { name: String(pl.name || ""), songCount: Number(pl.song_count) || 0, source: "row" as const, generating: false }
+      : resolveHomeCardMeta(p.playlistId, userId);
+    if (meta.source === "none") {
+      warnMissingCardOnce(p.playlistId, p.pluginId, hourBucket);
+      // 仅对声明逻辑 id + 有 actor 触发后台生成;普通歌单卡不生成。
+      scheduleHomeCardGeneration(p.playlistId, userId);
+    }
     out.push({
       pluginId: p.pluginId,
       playlistId: p.playlistId,
       name: p.name,
-      playlistName: row?.name || "",
+      playlistName: meta.name,
       position: p.position,
-      songCount: row?.song_count || 0,
-      // 与 GET /v1/recommend/home-cards 同一口径:只在歌单行存在时给 pl-<id>。
-      coverArt: row ? `pl-${p.playlistId}` : null,
+      songCount: meta.songCount,
+      // 快照/物理副本兜底也给 pl-<逻辑id>(getCoverArt 经 resolver 解析本人副本)。
+      coverArt: meta.source === "none" ? null : `pl-${p.playlistId}`,
       isCombo: (p.capabilities || []).includes("comboPlaylist"),
-      missing: !row,
+      missing: meta.source === "none",
+      generating: meta.generating || undefined,
     });
   }
   return out;
@@ -162,7 +173,7 @@ export function registerHomePreload(app: Hono): void {
     const user = c.get("user");
     const refresh = c.req.query("refresh") === "1";
     const hourBucket = hourBucketOf(Date.now());
-    const fixedCandidates = loadHomeFixedCandidates(hourBucket);
+    const fixedCandidates = loadHomeFixedCandidates(hourBucket, user?.id);
     // 手动刷新:不读快照,连歌单池索引也强制重建(新建的歌单立刻可参与补位)。
     const frozenRandomIds = refresh ? undefined : readSectionSnapshot(user?.id, hourBucket);
     const section = buildRecommendSection({

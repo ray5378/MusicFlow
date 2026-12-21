@@ -10,9 +10,10 @@ import type { PluginManifest, SyncPlugin } from "../../plugins/types.js";
 import { SCHEDULE_FIELDS } from "./scheduleFields.js";
 // 共享匹配/计数工具已收敛到 services/plugin/shared.ts(宿主中性模块),本插件只消费,
 // 不再持有定义,以免核心路由被迫直接 import 本实现文件(check-core 规则 B)。
-import { normalizeKey, matchPlaylistInBackground, refreshPlaylistCounts } from "./shared.js";
+import { normalizeKey, refreshPlaylistCounts } from "./shared.js";
 import { getLibraryIndex, clearLibraryIndex } from "./libraryIndex.js";
 import { sleepBetweenBatch } from "./batchPacer.js";
+import { enqueueAutoMatchJob } from "../smartShuffle/autoMatchQueue.js";
 import { createLogger } from "../../utils/logger.js";
 
 const log = createLogger("auto-match");
@@ -106,6 +107,58 @@ function addWishesBulk(candidates: ImportedTrack[], opts: RebuildOptions): numbe
     }));
   if (rows.length) db.insert(wishes).values(rows).run();
   return rows.length;
+}
+
+/** 把远端歌单匹配结果直接产出为内部快照条目(不写任何 playlists/playlist_songs 行):
+ *  matched → 可播条目(songId/artist/artistId);unmatched → stub(外部元数据,playable=0),
+ *  未命中且 autoWish!==false 时批量补 wish(当天共享快照只做一次)。 */
+export async function matchImportedTracksToSnapshot(
+  imported: ImportedPlaylist,
+  opts: RebuildOptions = {},
+): Promise<{ items: any[]; matched: number; unmatched: number; wishAdded: number }> {
+  const index = getLibraryIndex();
+  const wishCandidates: ImportedTrack[] = [];
+  const items: any[] = [];
+  let matched = 0;
+  let unmatched = 0;
+  imported.tracks.forEach((t, i) => {
+    const m = matchTrack(t, index);
+    const extKey = t.externalId ? `e:${t.externalId}` : `k:${normalizeKey(t.title || "", t.artist || "")}#${i}`;
+    if (m) {
+      matched++;
+      items.push({
+        entryKey: extKey,
+        songId: m.id,
+        artist: m.artist || "",
+        artistId: m.artist_id || null,
+        playable: 1,
+        externalSongId: t.externalId ?? null,
+        externalTitle: t.title ?? null,
+        externalArtist: t.artist ?? null,
+        externalAlbum: t.album ?? null,
+        externalDuration: t.duration ?? null,
+        unavailableReason: null,
+      });
+    } else {
+      unmatched++;
+      if (opts.autoWish !== false) wishCandidates.push(t);
+      items.push({
+        entryKey: extKey,
+        songId: null,
+        artist: t.artist || "",
+        artistId: null,
+        playable: 0,
+        externalSongId: t.externalId ?? null,
+        externalTitle: t.title ?? null,
+        externalArtist: t.artist ?? null,
+        externalAlbum: t.album ?? null,
+        externalDuration: t.duration ?? null,
+        unavailableReason: "曲库中未找到",
+      });
+    }
+  });
+  const wishAdded = addWishesBulk(wishCandidates, opts);
+  return { items, matched, unmatched, wishAdded };
 }
 
 // Rebuild a playlist's entries from a remote playlist *incrementally*:
@@ -279,12 +332,10 @@ export async function rebuildPlaylistEntries(
   wishAdded += addWishesBulk(wishCandidates, opts);
   refreshPlaylistCounts(playlistId);
 
-  // Fire background auto-match only when genuinely new unmatched tracks appeared
-  // (skip re-firing for previously-known stubs that are still unmatched).
+  // 阶段 4B:batch 子进程/批量同步路径只写待匹配 job(不 fire-and-forget 跑在线搜索),
+  // 由主进程 worker 限额消费,避免子进程抢在线源/重复匹配。仅在真正新增 stub 时入队。
   if (newUnmatched > 0) {
-    matchPlaylistInBackground(playlistId).catch((e) => {
-      log.error(`playlist ${playlistId} 自动匹配失败`, { err: e?.message || e });
-    });
+    enqueueAutoMatchJob(playlistId);
   }
 
   return { total: imported.tracks.length, matched, unmatched, wishAdded, platform: imported.platform };

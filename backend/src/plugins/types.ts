@@ -79,6 +79,7 @@ export const PLUGIN_CAPABILITIES = [
   "searchFallback", // 搜索兜底:插件搜索空/报错时核心改用其它已启用源插件再试(config-only,逻辑在核心)
   "preProbe",       // 预探测:提前扫出"接下来 N 首已确认可播"的歌(config-only 插件,逻辑在核心)
   "prefetchJudge",  // 预取与完整性判官:整张预取卡片搬进 core-prefetch 插件(config-only,逻辑在核心;强制启用)
+  "smartShuffle",   // 智能随机播放:播放历史分层约束洗牌(独立内置插件,可单独启停)
   "playPreference", // 播放优选:首选 Local + local 失败回退平台
   "playerPage",     // 播放器页模块声明(模块 schema + 归一化行;不参与播放解析)
 ] as const;
@@ -96,6 +97,7 @@ export const BUILTIN_ONLY_CAPABILITIES: readonly PluginCapability[] = [
   "searchFallback",
   "preProbe",
   "prefetchJudge",
+  "smartShuffle",
   "playPreference",
   "playerPage",
 ];
@@ -220,6 +222,10 @@ export interface PluginManifest {
    *  核心只读该声明,不写死插件名或配置键。 */
   recommendDisabledWhen?: { key: string; values: string[] };
   minAppVersion?: string;
+  /** 插件歌单写入策略(合法值仅两值;缺失则宿主桥写歌单被拒绝 fail-closed):
+   *  - user-scoped:写声明逻辑歌单 → 快照 + 活跃用户物理副本 + 生成时智能排序;
+   *  - shared-source:平台/榜单/账号同步共享歌单(owner=system、公开、sourceUrl 非空)。 */
+  playlistPolicy?: "user-scoped" | "shared-source";
   /** 方法级长耗时预算(毫秒):声明的方法在沙箱调用时使用该预算而非默认 15s。
    *  用于拉取平台/外网歌单等慢网络操作(如 go-music-dl 的 runDailyJob/playlistSongs)。
    *  上限 600000(10 分钟),未声明的方法一律维持 INVOKE_TIMEOUT_MS 看门狗。 */
@@ -475,6 +481,19 @@ export interface RecommenderPlugin {
   isInRecommendPool?(sourceType: string, sourceId: string): boolean;
   /** 首页顶部「每日推荐 + 本地推荐 + 随机歌单」展示张数(由插件配置 homeCount 控制)。 */
   getHomeCount?(): number;
+  /** 通用用户级歌单:为指定用户生成/确保其物理副本(进程内直调,DB 幂等)。 */
+  generateForUser?(
+    userId: string,
+    opts?: { logicalId?: string; force?: boolean; deadline?: number; visiting?: Set<string>; depth?: number },
+  ): Promise<any>;
+  /** 可选:按插件自身规则判定某用户副本是否仍新鲜(如 random-songs 按 refreshMinutes);
+   *  未提供时核心按 plugin_playlist_user_state.last_generated_at 是否今日判定。 */
+  isUserPlaylistFresh?(logicalId: string, userId: string, nowMs?: number): boolean;
+  /** 通用用户级逻辑歌单声明钩子(动态逻辑 id,如类合 pl-kw-*)。 */
+  isDeclaredUserPlaylist?(logicalId: string): boolean;
+  listDeclaredUserPlaylists?(): string[];
+  /** 按插件内部键(如关键词 id)解析其逻辑歌单 id。 */
+  logicalPlaylistIdForKey?(key: string): string | null;
 }
 
 /** Implemented by `recommender` plugins that declare "comboPlaylist".
@@ -486,6 +505,14 @@ export interface ComboPlaylistPlugin {
   runDailyJob(): Promise<string | null>;
   /** force=true 跳过当天幂等强制重建(供手动刷新)。 */
   generateComboPlaylist?(opts?: { force?: boolean }): Promise<any>;
+  /** 通用用户级歌单:为指定用户生成/确保其物理副本(进程内直调,DB 幂等;核心 ensureHomePlaylist 调用)。 */
+  generateForUser?(
+    userId: string,
+    opts?: { logicalId?: string; force?: boolean; deadline?: number; visiting?: Set<string>; depth?: number },
+  ): Promise<any>;
+  /** 可选:按插件自身规则判定某用户副本是否仍新鲜(如 random-songs 按 refreshMinutes);
+   *  未提供时核心按 plugin_playlist_user_state.last_generated_at 是否今日判定。 */
+  isUserPlaylistFresh?(logicalId: string, userId: string, nowMs?: number): boolean;
 }
 
 /** Implemented by `sync` plugins that declare "playlistSync". Called by the
@@ -515,6 +542,14 @@ export interface LocalRecommendPlugin {
   runDailyJob?(): Promise<string | null>;
   /** force=true 跳过当天幂等强制重建;seedSalt 混入随机种子(供手动刷新)。 */
   generateLocalDailyPlaylist?(date?: Date, opts?: { force?: boolean; seedSalt?: number }): Promise<any>;
+  /** 通用用户级歌单:为指定用户生成/确保其物理副本。 */
+  generateForUser?(
+    userId: string,
+    opts?: { logicalId?: string; force?: boolean; deadline?: number; visiting?: Set<string>; depth?: number },
+  ): Promise<any>;
+  /** 可选:按插件自身规则判定某用户副本是否仍新鲜(如 random-songs 按 refreshMinutes);
+   *  未提供时核心按 plugin_playlist_user_state.last_generated_at 是否今日判定。 */
+  isUserPlaylistFresh?(logicalId: string, userId: string, nowMs?: number): boolean;
 }
 
 /** Implemented by `lyrics` plugins that declare "lyricProvider".

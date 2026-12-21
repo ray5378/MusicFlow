@@ -11,18 +11,36 @@
 // 外键开启下必须先把所有引用行清掉再删主行，且整体放事务里避免中途失败留下半删状态。
 import { sqlite } from "../db/index.js";
 import { clearPlaylistCoverCache } from "./playlistCover.js";
+import { onPlaylistRemoved } from "./smartShuffle/config.js";
 
 /** 删除歌单及其全部关联行（歌单条目 / 收藏 / 学习播放进度），事务内完成。返回歌单是否存在。 */
 export function deletePlaylistCascade(playlistId: string): boolean {
   const id = String(playlistId ?? "");
   if (!id) return false;
+  let deletedRow: { id: string; plugin_logical_id: string | null } | undefined;
   const tx = sqlite.transaction(() => {
-    const exists = sqlite.prepare(`SELECT id FROM playlists WHERE id = ?`).get(id);
+    const exists = sqlite
+      .prepare(`SELECT id, plugin_logical_id FROM playlists WHERE id = ?`)
+      .get(id) as { id: string; plugin_logical_id: string | null } | undefined;
     if (!exists) return false;
+    deletedRow = exists;
     // 外键引用表（无 ON DELETE CASCADE，必须先删引用行）。
+    // 同时清理插件歌单相关状态:待匹配任务/用户状态/recommend_pool 来源引用。
     sqlite.prepare(`DELETE FROM playlist_favorites WHERE playlist_id = ?`).run(id);
     sqlite.prepare(`DELETE FROM study_playlist_progress WHERE playlist_id = ?`).run(id);
     sqlite.prepare(`DELETE FROM playlist_songs WHERE playlist_id = ?`).run(id);
+    try {
+      sqlite.prepare(`DELETE FROM plugin_auto_match_jobs WHERE playlist_id = ?`).run(id);
+    } catch {
+      /* 老库/极简单测无该表:忽略 */
+    }
+    try {
+      sqlite
+        .prepare(`DELETE FROM recommend_pool WHERE source_type = 'playlist' AND source_id = ?`)
+        .run(id);
+    } catch {
+      /* 忽略 */
+    }
     sqlite.prepare(`DELETE FROM playlists WHERE id = ?`).run(id);
     return true;
   });
@@ -32,6 +50,15 @@ export function deletePlaylistCascade(playlistId: string): boolean {
       clearPlaylistCoverCache(id);
     } catch {
       /* 封面缓存清理失败不影响删除结果 */
+    }
+    // 普通歌单(非插件托管副本)被删除 → 清理其 playlistOverrides 并立即重算保留期清理历史。
+    // 副本删除不影响逻辑 id 覆盖(其目标逻辑歌单仍存在)。
+    if (!deletedRow?.plugin_logical_id) {
+      try {
+        onPlaylistRemoved(id);
+      } catch {
+        /* 覆盖清理失败不影响删除结果 */
+      }
     }
   }
   return removed;

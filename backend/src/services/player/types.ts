@@ -82,6 +82,9 @@ export type PlayMode = "order" | "one" | "all" | "shuffle";
 
 export interface QueueItem {
   songId: string;
+  /** 稳定条目身份(阶段 5):跨歌单重复曲目按 entryKey 区分,shuffle 序列/增量映射据此定位。
+   *  缺省时消费方按 songId 生成兼容键。 */
+  entryKey?: string;
   title: string;
   artist?: string;
   album?: string;

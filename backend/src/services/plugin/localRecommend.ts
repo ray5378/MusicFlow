@@ -10,11 +10,23 @@
 // 抽取算法:date-seeded 确定性随机(同一天相同顺序,不同天不同),保证每天内容
 // 稳定可复现;无口味数据且未选歌单池时全库随机兜底。
 import { sqlite } from "../../db/index.js";
-import { todayStr, systemOwnerId } from "./shared.js";
+import { todayStr } from "./shared.js";
 import type { LocalRecommendPlugin, PluginManifest } from "../../plugins/types.js";
 import { pickDailyRotatedCover, syncCoverClaim } from "../playlistCover.js";
 import { createLogger } from "../../utils/logger.js";
 import { SCHEDULE_FIELDS } from "./scheduleFields.js";
+import { smartShuffleApi } from "../pluginAccess.js";
+import { getEffectiveWindowDays } from "../smartShuffle/config.js";
+import { toLogicalPlaylistId } from "../smartShuffle/identity.js";
+import { migrateLegacySharedFixedRows } from "../smartShuffle/legacyMigration.js";
+import {
+  listActiveUserIds,
+  localDateStr,
+  markUserPlaylistState,
+  physicalPlaylistId,
+  readUserPlaylistState,
+  resolvePlaylistForActor,
+} from "../smartShuffle/userPlaylists.js";
 
 const log = createLogger("LOCAL-RECOMMEND");
 export const HISTORY_WINDOW_DAYS = 30;
@@ -71,6 +83,31 @@ function dateSeed(d: Date, mult: number, add = 0): number {
   return dayOfYear(d) * mult + add + seedSalt();
 }
 
+/** 各歌单用自身生效窗口(默认/覆盖),不跟随全局保留期。 */
+function getLocalWindowDays(): number {
+  try {
+    return getEffectiveWindowDays(LOCAL_FIXED_PLAYLIST_ID) || HISTORY_WINDOW_DAYS;
+  } catch {
+    return HISTORY_WINDOW_DAYS;
+  }
+}
+
+/** 用户隔离的确定性随机盐(同一天同一用户可复现,不同用户不同)。 */
+function userSaltOf(userId?: string): number {
+  const uid = String(userId || "").trim();
+  if (!uid) return 0;
+  let h = 2166136261;
+  for (let i = 0; i < uid.length; i++) {
+    h ^= uid.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return (h >>> 0) % 1000003;
+}
+
+function tasteSeed(date: Date, mult: number, add = 0, userId?: string): number {
+  return dateSeed(date, mult, add) + userSaltOf(userId);
+}
+
 // Tiny seeded PRNG (mulberry32) so the same day produces the same shuffle,
 // but two different days produce visibly different orders.
 function mulberry32(seed: number): () => number {
@@ -95,14 +132,18 @@ interface TasteProfile {
   userCount: number;
 }
 
-function buildTasteProfile(): TasteProfile {
-  const since = new Date(Date.now() - HISTORY_WINDOW_DAYS * 86400000).toISOString();
+function buildTasteProfile(userId?: string): TasteProfile {
+  const windowDays = getLocalWindowDays();
+  const since = new Date(Date.now() - windowDays * 86400000).toISOString();
+  const uid = String(userId || "").trim();
+  const userCond = uid ? " AND user_id = ?" : "";
+  const userArgs = uid ? [uid] : [];
 
   // 方案1:play_history 用 rowid 游标分批读取,避免一次把窗口内全部播放记录载入内存
   // (重度使用场景可达几十万行)。聚合(weight 累加)与顺序无关,分批结果与一次性读取等价。
   const userCountRow = sqlite.prepare(`
-    SELECT COUNT(DISTINCT user_id) AS n FROM play_history WHERE played_at >= ?
-  `).get(since) as { n: number };
+    SELECT COUNT(DISTINCT user_id) AS n FROM play_history WHERE played_at >= ?${userCond}
+  `).get(since, ...userArgs) as { n: number };
 
   const songScores = new Map<string, number>();
   const recentSongIds = new Set<string>();
@@ -112,14 +153,14 @@ function buildTasteProfile(): TasteProfile {
   for (;;) {
     const playRows = sqlite.prepare(`
       SELECT song_id, played_at, rowid AS rid FROM play_history
-      WHERE played_at >= ? AND rowid > ?
+      WHERE played_at >= ?${userCond} AND rowid > ?
       ORDER BY rowid ASC LIMIT ?
-    `).all(since, cursor, PLAY_HISTORY_BATCH) as { song_id: string; played_at: string; rid: number }[];
+    `).all(since, ...userArgs, cursor, PLAY_HISTORY_BATCH) as { song_id: string; played_at: string; rid: number }[];
     if (playRows.length === 0) break;
     for (const r of playRows) {
       const t = new Date(r.played_at).getTime() || nowMs;
       const ageDays = Math.max(0, (nowMs - t) / 86400000);
-      const weight = Math.max(0.05, 1 - ageDays / HISTORY_WINDOW_DAYS);
+      const weight = Math.max(0.05, 1 - ageDays / windowDays);
       songScores.set(r.song_id, (songScores.get(r.song_id) || 0) + weight);
       recentSongIds.add(r.song_id);
     }
@@ -128,7 +169,9 @@ function buildTasteProfile(): TasteProfile {
   }
 
   // Favorites count as a strong, non-decaying signal.
-  const favRows = sqlite.prepare(`SELECT song_id FROM user_favorite_songs`).all() as { song_id: string }[];
+  const favRows = (uid
+    ? sqlite.prepare(`SELECT song_id FROM user_favorite_songs WHERE user_id = ?`).all(uid)
+    : sqlite.prepare(`SELECT song_id FROM user_favorite_songs`).all()) as { song_id: string }[];
   for (const r of favRows) {
     songScores.set(r.song_id, (songScores.get(r.song_id) || 0) + 2.0);
   }
@@ -171,7 +214,7 @@ function buildTasteProfile(): TasteProfile {
 // Pull ALL candidate songs from the local library based on the taste profile,
 // excluding recently played ones when `excludeRecent` is on (D17:口味路径与
 // 「参考歌单池」路径读同一个开关,关掉时近期歌可重新入候选)。
-function pickCandidateSongs(profile: TasteProfile, date: Date, excludeRecent: boolean): string[] {
+function pickCandidateSongs(profile: TasteProfile, date: Date, excludeRecent: boolean, userId?: string): string[] {
   const excludeIds = excludeRecent ? profile.recentSongIds : new Set<string>();
   const seen = new Set<string>();
   const candidates: { id: string; rank: number }[] = [];
@@ -225,7 +268,7 @@ function pickCandidateSongs(profile: TasteProfile, date: Date, excludeRecent: bo
 
   // Deterministic shuffle with date seed: rank weights the probability, but
   // the seed makes the same day reproducible.
-  const rng = mulberry32(dateSeed(date, 2654435761));
+  const rng = mulberry32(tasteSeed(date, 2654435761, 0, userId));
   for (const c of candidates) {
     (c as any).key = Math.pow(rng(), 1 / Math.max(0.1, c.rank));
   }
@@ -236,12 +279,12 @@ function pickCandidateSongs(profile: TasteProfile, date: Date, excludeRecent: bo
 
 // Fallback: when there's no history, pull ALL songs from the library with a
 // deterministic shuffle (no size cap).
-function pickRandomSample(date: Date): string[] {
+function pickRandomSample(date: Date, userId?: string): string[] {
   const total = sqlite.prepare("SELECT COUNT(*) AS n FROM songs WHERE suffix IS NOT NULL AND path IS NOT NULL AND kind = 'music'").get() as { n: number };
   if (!total.n) return [];
   // Fetch all song ids and shuffle deterministically by date seed.
   const rows = sqlite.prepare("SELECT id FROM songs WHERE suffix IS NOT NULL AND path IS NOT NULL AND kind = 'music'").all() as { id: string }[];
-  const rng = mulberry32(dateSeed(date, 40503, 1));
+  const rng = mulberry32(tasteSeed(date, 40503, 1, userId));
   // Fisher-Yates shuffle with the seeded RNG.
   for (let i = rows.length - 1; i > 0; i--) {
     const j = Math.floor(rng() * (i + 1));
@@ -263,10 +306,10 @@ function pickRandomSample(date: Date): string[] {
 //      with one more over-sampled batch.
 // This avoids both `ORDER BY RANDOM()` (full scan + sort) and loading all ids
 // into memory.
-export function pickRandomLibrarySongs(date: Date, limit: number): string[] {
+export function pickRandomLibrarySongs(date: Date, limit: number, userId?: string): string[] {
   const meta = sqlite.prepare("SELECT COUNT(*) AS n, MAX(rowid) AS maxR FROM songs WHERE suffix IS NOT NULL AND path IS NOT NULL AND kind = 'music'").get() as { n: number; maxR: number | null };
   if (!meta.n || !meta.maxR) return [];
-  const rng = mulberry32(dateSeed(date, 774631, 7));
+  const rng = mulberry32(tasteSeed(date, 774631, 7, userId));
   const maxRowid = meta.maxR;
 
   // Small library: just return everything shuffled (cheap enough).
@@ -321,16 +364,20 @@ function getSettingBool(key: string, def: boolean): boolean {
 }
 
 /** 近期播放过的歌曲 id 集合(「排除近期播放」用)。 */
-function recentlyPlayedSongIds(): Set<string> {
-  const since = new Date(Date.now() - HISTORY_WINDOW_DAYS * 86400000).toISOString();
-  const rows = sqlite.prepare("SELECT DISTINCT song_id FROM play_history WHERE played_at >= ?").all(since) as { song_id: string }[];
+function recentlyPlayedSongIds(userId?: string): Set<string> {
+  const windowDays = getLocalWindowDays();
+  const since = new Date(Date.now() - windowDays * 86400000).toISOString();
+  const uid = String(userId || "").trim();
+  const rows = (uid
+    ? sqlite.prepare("SELECT DISTINCT song_id FROM play_history WHERE played_at >= ? AND user_id = ?").all(since, uid)
+    : sqlite.prepare("SELECT DISTINCT song_id FROM play_history WHERE played_at >= ?").all(since)) as { song_id: string }[];
   return new Set(rows.map((r) => r.song_id));
 }
 
 /** 从用户选定的歌单池抽取 `limit` 首可播放歌曲(date-seeded 确定性随机,多歌单合并去重)。 */
-function pickFromPlaylistPool(date: Date, playlistIds: string[], limit: number, excludeRecent: boolean): string[] {
+function pickFromPlaylistPool(date: Date, playlistIds: string[], limit: number, excludeRecent: boolean, userId?: string): string[] {
   if (!playlistIds.length) return [];
-  const recentIds = excludeRecent ? recentlyPlayedSongIds() : new Set<string>();
+  const recentIds = excludeRecent ? recentlyPlayedSongIds(userId) : new Set<string>();
   const ph = playlistIds.map(() => "?").join(",");
   const rows = sqlite.prepare(`
     SELECT DISTINCT ps.song_id AS id FROM playlist_songs ps
@@ -343,7 +390,7 @@ function pickFromPlaylistPool(date: Date, playlistIds: string[], limit: number, 
   }
   const arr = Array.from(all);
   if (!arr.length) return [];
-  const rng = mulberry32(dateSeed(date, 774631, 11));
+  const rng = mulberry32(tasteSeed(date, 774631, 11, userId));
   for (let i = arr.length - 1; i > 0; i--) {
     const j = Math.floor(rng() * (i + 1));
     [arr[i], arr[j]] = [arr[j], arr[i]];
@@ -354,24 +401,25 @@ function pickFromPlaylistPool(date: Date, playlistIds: string[], limit: number, 
 // Pick local-recommend song ids based on play-history taste profile (or a
 // user-selected playlist pool — see plugin config). Capped at configured count.
 // Returns { songIds, sourceUsers, fallback }.
-export function pickLocalRecommendSongs(date: Date): { songIds: string[]; sourceUsers: number; fallback: boolean } {
+export function pickLocalRecommendSongs(date: Date, userId?: string, resolvedSourceIds?: string[]): { songIds: string[]; sourceUsers: number; fallback: boolean } {
   if (!getSettingBool("daily_recommend_local_enabled", true)) {
     return { songIds: [], sourceUsers: 0, fallback: false };
   }
   const { sourcePlaylists, count, excludeRecent } = getLocalRecommendConfig();
 
-  // 配置了参考歌单池 → 优先从池抽取(本地+平台歌单均可)
-  if (sourcePlaylists.length > 0) {
-    const fromPool = pickFromPlaylistPool(date, sourcePlaylists, count, excludeRecent);
+  // 配置了参考歌单池 → 优先从池抽取(本地+平台歌单均可);传入 resolvedSourceIds 时用按 actor 解析后的物理 id
+  const poolIds = (resolvedSourceIds || sourcePlaylists.map((x) => toLogicalPlaylistId(x))).filter(Boolean);
+  if (poolIds.length > 0) {
+    const fromPool = pickFromPlaylistPool(date, poolIds, count, excludeRecent, userId);
     if (fromPool.length) return { songIds: fromPool, sourceUsers: 0, fallback: false };
     // 池内无可播放歌曲 → 回落口味推荐
   }
 
-  const profile = buildTasteProfile();
-  let songIds = pickCandidateSongs(profile, date, excludeRecent);
+  const profile = buildTasteProfile(userId);
+  let songIds = pickCandidateSongs(profile, date, excludeRecent, userId);
   let fallback = false;
   if (songIds.length < 5) {
-    songIds = pickRandomSample(date);
+    songIds = pickRandomSample(date, userId);
     fallback = true;
   }
   // Cap to configured count — candidates are already deterministically
@@ -392,90 +440,248 @@ export function pickLocalRecommendSongs(date: Date): { songIds: string[]; source
 export const LOCAL_FIXED_PLAYLIST_ID = "pl-daily-local";
 const NAME_LOCAL = "本地推荐";
 
-export async function generateLocalDailyPlaylist(
-  date = new Date(),
-  opts?: { force?: boolean; seedSalt?: number }
+export function localPlaylistIdFor(userId: string): string {
+  return physicalPlaylistId(LOCAL_FIXED_PLAYLIST_ID, String(userId || "").trim());
+}
+
+/** 某用户当天是否已生成(按 plugin_playlist_user_state.last_generated_at 的日期,不用行 updated_at)。 */
+function isLocalFreshForDate(userId: string, dateStr: string): boolean {
+  const st = readUserPlaylistState(LOCAL_FIXED_PLAYLIST_ID, userId);
+  if (!st || st.status !== "ready") return false;
+  const last = st.last_generated_at ? localDateStr(new Date(st.last_generated_at)) : "";
+  return last === dateStr;
+}
+
+function loadSongMeta(ids: string[]): Map<string, { artist: string; artistId: string | null; duration: number }> {
+  const out = new Map<string, { artist: string; artistId: string | null; duration: number }>();
+  if (ids.length === 0) return out;
+  const CHUNK = 400;
+  for (let i = 0; i < ids.length; i += CHUNK) {
+    const chunk = ids.slice(i, i + CHUNK);
+    const ph = chunk.map(() => "?").join(",");
+    const rows = sqlite
+      .prepare(`SELECT id, artist, artist_id, duration FROM songs WHERE id IN (${ph})`)
+      .all(...chunk) as Array<{ id: string; artist: string | null; artist_id: string | null; duration: number | null }>;
+    for (const r of rows) {
+      out.set(r.id, { artist: r.artist || "", artistId: r.artist_id || null, duration: Number(r.duration || 0) });
+    }
+  }
+  return out;
+}
+
+/** 按 actor 解析 sourcePlaylists:插件逻辑 id → 本人副本(缺失 ensure、防环/停用跳过);普通歌单校验可见性。 */
+async function resolveLocalSourcePlaylists(
+  userId: string,
+  opts?: { deadline?: number; visiting?: Set<string>; depth?: number },
+): Promise<string[]> {
+  const { sourcePlaylists } = getLocalRecommendConfig();
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of sourcePlaylists) {
+    try {
+      const r = await resolvePlaylistForActor(raw, userId, {
+        deadline: opts?.deadline,
+        visiting: opts?.visiting,
+        depth: opts?.depth,
+      });
+      if (!r.ok || !r.row) continue;
+      const row: any = r.row;
+      if (row.kind === "study") continue;
+      const isCopy = !!row.pluginLogicalId;
+      if (!isCopy) {
+        // 普通歌单:仅 owner / 公开 / 导入开放;跨用户私有跳过
+        if (!row.isPublic && row.ownerId !== userId && !row.sourceUrl) continue;
+      }
+      if (!row.id || seen.has(row.id)) continue;
+      seen.add(row.id);
+      out.push(row.id);
+    } catch {
+      /* 依赖插件停用/缺失/异常 → 跳过该来源 */
+    }
+  }
+  return out;
+}
+
+/**
+ * 为指定用户生成「本地推荐」物理副本(每用户独立):
+ *  - 物理 id pl-daily-local:<userId>,owner=userId,is_public=0,source_url=NULL,plugin_logical_id='pl-daily-local';
+ *  - 口味画像/收藏按当前用户过滤;排除近期用自身生效窗口 getEffectiveWindowDays('pl-daily-local');
+ *  - sourcePlaylists 归一逻辑 id 后按 actor 解析(防环/停用跳过);无数据回落全库随机;
+ *  - 生成收尾 buildOrder 智能排序;当天幂等按 plugin_playlist_user_state。
+ */
+export async function generateLocalForUser(
+  userId: string,
+  opts?: { date?: Date; force?: boolean; seedSalt?: number; deadline?: number; visiting?: Set<string>; depth?: number },
 ): Promise<LocalRecommendResult | null> {
+  const uid = String(userId || "").trim();
+  if (!uid) return null;
+  const date = opts?.date ?? new Date();
   const dateStr = todayStr(date);
-  const ownerId = systemOwnerId();
+  const physicalId = localPlaylistIdFor(uid);
   const now = new Date().toISOString();
+  const logicalId = LOCAL_FIXED_PLAYLIST_ID;
 
-  let row = sqlite.prepare("SELECT * FROM playlists WHERE id = ?").get(LOCAL_FIXED_PLAYLIST_ID) as any;
-  if (!row) {
-    sqlite.prepare(`
-      INSERT INTO playlists (id, name, owner_id, is_public, comment, cover_art, source_url, source_platform, external_id, sync_enabled, created_at, updated_at)
-      VALUES (?, ?, ?, 1, ?, NULL, NULL, '', NULL, 0, ?, ?)
-    `).run(LOCAL_FIXED_PLAYLIST_ID, NAME_LOCAL, ownerId, DAILY_TAG_LOCAL, now, now);
-    row = sqlite.prepare("SELECT * FROM playlists WHERE id = ?").get(LOCAL_FIXED_PLAYLIST_ID) as any;
-  } else if (row.name !== NAME_LOCAL) {
-    // 2026-08-13 歌单名「每日推荐」→「本地推荐」:已存在的固定行同步改名。
-    sqlite.prepare("UPDATE playlists SET name = ?, updated_at = ? WHERE id = ?")
-      .run(NAME_LOCAL, now, LOCAL_FIXED_PLAYLIST_ID);
-    row.name = NAME_LOCAL;
-  }
-  // 当天幂等:comment 含今天日期 = 今天已生成过(与 daily-recommend 同机制;
-  // 不能用 created_at 前缀——行是固定的,created_at 始终是首次创建那天)
-  if (!opts?.force && (row.comment || "").includes(dateStr)) {
-    // 幂等跳过:把当天实际封面同步进封面源图 id 锁表,保证后续固定歌单正确排除。
-    syncCoverClaim(LOCAL_FIXED_PLAYLIST_ID, dateStr, row.cover_art);
-    return { date: dateStr, playlistId: LOCAL_FIXED_PLAYLIST_ID, name: NAME_LOCAL, total: 0, sourceUsers: 0, fallback: false, skipped: true };
+  if (!opts?.force && isLocalFreshForDate(uid, dateStr)) {
+    const row = sqlite.prepare("SELECT cover_art FROM playlists WHERE id = ?").get(physicalId) as any;
+    syncCoverClaim(physicalId, dateStr, row?.cover_art);
+    return { date: dateStr, playlistId: logicalId, name: NAME_LOCAL, total: 0, sourceUsers: 0, fallback: false, skipped: true };
   }
 
-  // 手动刷新:设置随机盐,结束后恢复(保证默认行为仍是确定性)。
+  markUserPlaylistState(logicalId, uid, {
+    status: "generating",
+    startedAt: now,
+    targetCount: getLocalRecommendConfig().count,
+  });
+
   const prevSalt = activeSeedSalt;
   if (opts?.force) activeSeedSalt = Number.isFinite(opts.seedSalt) ? opts.seedSalt! : Math.floor(Math.random() * 1_000_000);
   try {
-    return await doGenerateLocal(date, dateStr, row);
+    const resolvedSources = await resolveLocalSourcePlaylists(uid, opts);
+    const { songIds: picked, sourceUsers, fallback } = pickLocalRecommendSongs(date, uid, resolvedSources);
+    if (!picked.length) {
+      markUserPlaylistState(logicalId, uid, {
+        status: "ready",
+        completedAt: new Date().toISOString(),
+        lastGeneratedAt: `${dateStr}T12:00:00`,
+        targetCount: getLocalRecommendConfig().count,
+        partial: true,
+      });
+      return { date: dateStr, playlistId: logicalId, name: NAME_LOCAL, total: 0, sourceUsers, fallback, skipped: true };
+    }
+
+    // 生成时 buildOrder(用户历史);停用/异常回退原序。
+    const meta = loadSongMeta(picked);
+    const items = picked.map((sid, i) => ({
+      entryKey: `${sid}#${i}`,
+      songId: sid,
+      artist: meta.get(sid)?.artist ?? "",
+      artistId: meta.get(sid)?.artistId ?? null,
+    }));
+    let songIds = picked;
+    try {
+      const built = smartShuffleApi().buildOrder({ userId: uid, playlistId: logicalId, items, mode: "shuffle", now: Date.now() });
+      if (built && Array.isArray(built.order) && built.order.length === items.length) {
+        const keyToSong = new Map(items.map((it) => [it.entryKey, it.songId]));
+        const mapped = built.order.map((k) => keyToSong.get(k)).filter(Boolean) as string[];
+        if (mapped.length === items.length) songIds = mapped;
+      }
+    } catch {
+      /* 保持原序 */
+    }
+
+    const totalDuration = songIds.reduce((sum, sid) => sum + (meta.get(sid)?.duration || 0), 0);
+    const comment = `${DAILY_TAG_LOCAL} ${dateStr} 本地口味推荐`;
+
+    const tx = sqlite.transaction(() => {
+      const existing = sqlite.prepare("SELECT id FROM playlists WHERE id = ?").get(physicalId);
+      if (!existing) {
+        sqlite
+          .prepare(
+            `INSERT INTO playlists (id, name, owner_id, is_public, comment, cover_art,
+               source_url, source_platform, source_plugin, external_id, sync_enabled, favorite,
+               plugin_logical_id, kind, created_at, updated_at)
+             VALUES (?, ?, ?, 0, ?, ?, NULL, '', NULL, NULL, 0, 0, ?, 'music', ?, ?)`,
+          )
+          .run(physicalId, NAME_LOCAL, uid, comment, null, logicalId, now, now);
+      } else {
+        sqlite
+          .prepare(
+            `UPDATE playlists SET name = ?, owner_id = ?, is_public = 0, comment = ?, cover_art = ?,
+               source_url = NULL, source_platform = '', source_plugin = NULL, external_id = NULL,
+               sync_enabled = 0, favorite = 0, plugin_logical_id = ?, kind = 'music', updated_at = ?
+             WHERE id = ?`,
+          )
+          .run(NAME_LOCAL, uid, comment, null, logicalId, now, physicalId);
+      }
+      sqlite.prepare("DELETE FROM playlist_songs WHERE playlist_id = ?").run(physicalId);
+      const insert = sqlite.prepare(
+        "INSERT INTO playlist_songs (playlist_id, song_id, position, playable, created_at) VALUES (?, ?, ?, 1, ?)",
+      );
+      songIds.forEach((id, pos) => insert.run(physicalId, id, pos, now));
+      sqlite.prepare("UPDATE playlists SET song_count = ?, duration = ? WHERE id = ?").run(songIds.length, totalDuration, physicalId);
+    });
+    tx();
+    // 封面必须在写入新曲目后再按新歌单内容挑选(否则会沿用上一轮旧曲目的封面)
+    let cover: string | null = null;
+    if (songIds.length > 0) cover = pickDailyRotatedCover(physicalId, { dateStr });
+    sqlite.prepare("UPDATE playlists SET cover_art = ? WHERE id = ?").run(cover, physicalId);
+    syncCoverClaim(physicalId, dateStr, cover);
+    markUserPlaylistState(logicalId, uid, {
+      status: "ready",
+      startedAt: now,
+      completedAt: now,
+      lastGeneratedAt: `${dateStr}T12:00:00`,
+      targetCount: getLocalRecommendConfig().count,
+      partial: false,
+    });
+
+    return {
+      date: dateStr,
+      playlistId: logicalId,
+      name: NAME_LOCAL,
+      total: songIds.length,
+      sourceUsers,
+      fallback,
+      skipped: false,
+    };
+  } catch (e: any) {
+    markUserPlaylistState(logicalId, uid, {
+      status: "failed",
+      completedAt: new Date().toISOString(),
+      targetCount: getLocalRecommendConfig().count,
+      partial: true,
+    });
+    log.error("generateForUser error", { userId: uid, err: e?.message || e });
+    return null;
   } finally {
     activeSeedSalt = prevSalt;
   }
 }
 
-async function doGenerateLocal(date: Date, dateStr: string, row: any): Promise<LocalRecommendResult | null> {
-  const ownerId = systemOwnerId();
-  const now = new Date().toISOString();
-  const { songIds, sourceUsers, fallback } = pickLocalRecommendSongs(date);
-  if (!songIds.length) {
-    return { date: dateStr, playlistId: LOCAL_FIXED_PLAYLIST_ID, name: NAME_LOCAL, total: 0, sourceUsers, fallback, skipped: true };
+/**
+ * 兼容入口:opts.userId 给定时生成该用户;否则遍历活跃用户逐个生成并聚合摘要。
+ */
+export async function generateLocalDailyPlaylist(
+  date = new Date(),
+  opts?: { force?: boolean; seedSalt?: number; userId?: string },
+): Promise<LocalRecommendResult | null> {
+  if (opts?.userId) {
+    return generateLocalForUser(opts.userId, { date, force: opts.force, seedSalt: opts.seedSalt });
   }
-
-  // 重建内容:清空旧 entries 再插入
-  sqlite.prepare("DELETE FROM playlist_songs WHERE playlist_id = ?").run(LOCAL_FIXED_PLAYLIST_ID);
-  const insert = sqlite.prepare("INSERT INTO playlist_songs (playlist_id, song_id, position, playable, created_at) VALUES (?, ?, ?, 1, ?)");
-  const tx = sqlite.transaction((ids: string[]) => {
-    ids.forEach((id, pos) => insert.run(LOCAL_FIXED_PLAYLIST_ID, id, pos, now));
-  });
-  tx(songIds);
-
-  // 时长合计
-  const ph = songIds.map(() => "?").join(",");
-  const durRows = sqlite.prepare(`SELECT duration FROM songs WHERE id IN (${ph})`).all(...songIds) as { duration: number }[];
-  const totalDuration = durRows.reduce((s, r) => s + (r.duration || 0), 0);
-
-  // 封面:取歌单自身可播条目中某首有封面歌曲的封面 ref(按天轮换;当天已被其它
-  // 固定歌单认领的封面自动跳过,保证各固定歌单封面两两不同)。
-  let cover: string | null = null;
-  if (songIds.length > 0) {
-    cover = pickDailyRotatedCover(LOCAL_FIXED_PLAYLIST_ID, { dateStr });
+  const users = listActiveUserIds();
+  if (users.length === 0) return null;
+  let total = 0;
+  let sourceUsers = 0;
+  let fallback = false;
+  let anyGenerated = false;
+  let anyResult = false;
+  for (const uid of users) {
+    const r = await generateLocalForUser(uid, { date, force: opts?.force, seedSalt: opts?.seedSalt });
+    if (!r) continue;
+    anyResult = true;
+    if (!r.skipped) anyGenerated = true;
+    total += r.total;
+    if (r.sourceUsers > sourceUsers) sourceUsers = r.sourceUsers;
+    fallback = fallback || r.fallback;
   }
-
-  sqlite.prepare("UPDATE playlists SET song_count = ?, duration = ?, cover_art = ?, comment = ?, updated_at = ? WHERE id = ?")
-    .run(songIds.length, totalDuration, cover, `${DAILY_TAG_LOCAL} ${dateStr} 本地口味推荐`, now, LOCAL_FIXED_PLAYLIST_ID);
-
+  // 全部用户均生成异常(返回 null)→ 整体按失败返回 null,让定时任务吞掉记录;
+  // 至少一个用户正常返回(含 skipped)则返回聚合摘要。
+  if (!anyResult) return null;
   return {
-    date: dateStr,
+    date: todayStr(date),
     playlistId: LOCAL_FIXED_PLAYLIST_ID,
     name: NAME_LOCAL,
-    total: songIds.length,
+    total,
     sourceUsers,
     fallback,
-    skipped: false,
+    skipped: !anyGenerated,
   };
 }
 
 // Top-level entry for the scheduler. Never throws.
 export async function runLocalDailyRecommendJob(opts?: { force?: boolean; seedSalt?: number }): Promise<LocalRecommendResult | null> {
   try {
+    migrateLegacySharedFixedRows();
     return await generateLocalDailyPlaylist(new Date(), opts);
   } catch (e: any) {
     log.error("error", { err: e?.message || e });
@@ -500,6 +706,7 @@ export const localRecommendManifest: PluginManifest = {
   description: "基于播放历史与收藏口味,每天独立生成「本地推荐」歌单(本地曲库)",
   capabilities: ["localPlaylist"],
   defaultEnabled: true,
+  playlistPolicy: "user-scoped",
   configSchema: [
     { key: "sourcePlaylists", label: "参考歌单", type: "playlist-multi", help: "从这些歌单中抽取歌曲生成「本地推荐」(支持本地与平台导入歌单,可多选,可搜索)。留空则按播放口味从全库推荐。" },
     { key: "count", label: "歌曲总数", type: "number", default: 50, help: "生成的歌单歌曲总数量(1~500,默认 50)" },
@@ -590,5 +797,17 @@ export const localRecommendPlugin: LocalRecommendPlugin = {
   },
   generateLocalDailyPlaylist(date?: Date, opts?: { force?: boolean; seedSalt?: number }) {
     return generateLocalDailyPlaylist(date, opts);
+  },
+  async generateForUser(
+    userId: string,
+    opts?: { logicalId?: string; force?: boolean; deadline?: number; visiting?: Set<string>; depth?: number },
+  ) {
+    if (opts?.logicalId && opts.logicalId !== LOCAL_FIXED_PLAYLIST_ID) return null;
+    return generateLocalForUser(userId, {
+      force: opts?.force,
+      deadline: opts?.deadline,
+      visiting: opts?.visiting,
+      depth: opts?.depth,
+    });
   },
 };

@@ -18,6 +18,8 @@
 import { getQueueController } from "../player/index.js";
 import { resolveContentSongs, songsToQueueItems } from "../content.js";
 import { matchPlaylistInBackground, type AutoMatchStats } from "../plugin/shared.js";
+import { resolvePlaylistForActor } from "../smartShuffle/userPlaylists.js";
+import { enqueueAutoMatchJob } from "../smartShuffle/autoMatchQueue.js";
 import { createLogger } from "../../utils/logger.js";
 
 const log = createLogger("PlaylistAutoMatch");
@@ -52,15 +54,24 @@ export interface AutoMatchOnPlaybackOptions {
   contentContext?: string;
   /** QueueController.enqueue 用的 baseUrl(取流前缀)。 */
   baseUrl?: string;
+  /** 起播时记录的队列版本号(阶段 5 精确补齐):补齐前校验 queue_rev 未变,
+   *  等待批量闸期间用户若增增删/跳播过队列则放弃补齐,避免补错位置。 */
+  expectedRev?: number;
   /** 忽略节流窗口强制执行(手动按钮 / 需要重跑时用)。 */
   force?: boolean;
   /** 排队等批量闸的超时(ms),默认 LOCK_WAIT_MS。 */
   lockWaitMs?: number;
+  /** 阶段 4B:发起播放/详情的用户 id。逻辑 id 会按该 actor 解析到本人物理副本,
+   *  匹配只作用在本人副本上(不碰别人/共享行)。 */
+  actorUserId?: string | null;
+  /** 阶段 4B:匹配优先级。播放/详情即时触发传高值(如 10),让主进程 worker
+   *  优先消费该副本的待匹配项。默认 0。 */
+  priority?: number;
 }
 
 export interface AutoMatchOnPlaybackResult {
   /** 被跳过的原因(不补队列、不算失败);undefined 表示真的跑了一轮。 */
-  skipped?: "throttled" | "context-mismatch" | "no-queue";
+  skipped?: "throttled" | "context-mismatch" | "no-queue" | "rev-changed";
   /** 本轮有多少条目被尝试匹配(0 = 已全部匹配)。 */
   total: number;
   /** 其中成功导入并链接到歌单的条数。 */
@@ -86,8 +97,24 @@ export async function runPlaylistAutoMatch(
 ): Promise<AutoMatchOnPlaybackResult> {
   const result: AutoMatchOnPlaybackResult = { total: 0, matched: 0, appended: 0 };
 
+  // 阶段 4B:逻辑 id 按 actor 解析到本人物理副本,匹配只作用于本人副本。
+  // 解析失败(普通歌单/无 actor/DB 未就绪)保持原 id,向后兼容既有调用方与单测。
+  let matchId = playlistId;
+  if (opts.actorUserId) {
+    try {
+      const resolved = await resolvePlaylistForActor(playlistId, opts.actorUserId);
+      if (resolved.ok && resolved.row?.id) {
+        matchId = resolved.row.id as string;
+        // 播放/详情路径即时异步触发本人副本匹配:写高 priority job,让主进程
+        // worker 优先消费(进程重启/24h 节流跳过时的兜底)。实际匹配由下方
+        // matchPlaylistInBackground 立即发起,二者对同一副本幂等(只处理 stub)。
+        enqueueAutoMatchJob(matchId, { priority: opts.priority ?? 10 });
+      }
+    } catch { /* 解析异常回退原 id */ }
+  }
+
   if (!opts.force) {
-    const last = lastAutoMatchAt.get(playlistId);
+    const last = lastAutoMatchAt.get(matchId);
     if (last && Date.now() - last < AUTO_MATCH_TTL_MS) {
       result.skipped = "throttled";
       return result;
@@ -105,7 +132,7 @@ export async function runPlaylistAutoMatch(
   // null/never,取 .total/.matched 会直接编译报错。
   const box: { value: AutoMatchStats | null; error?: unknown } = { value: null };
   const finished = new Promise<void>((resolve) => {
-    void matchPlaylistInBackground(playlistId, (r) => { box.value = r; resolve(); })
+    void matchPlaylistInBackground(matchId, (r) => { box.value = r; resolve(); })
       // D19 修复:底层 reject 也把原因收进 box,让「匹配失败」与「等闸超时」分成两条路。
       .catch((e) => { box.error = e; resolve(); });
   });
@@ -132,7 +159,7 @@ export async function runPlaylistAutoMatch(
   // 只有**真的拿到锁跑完**才记节流:
   //  ·超时分支——已在上面提前返回,不吃额度;
   //  ·被并发锁挡下的空跑(concurrencySkipped)——一次什么都没做的调用,也不该占额度。
-  if (!stats.concurrencySkipped) markAutoMatch(playlistId);
+  if (!stats.concurrencySkipped) markAutoMatch(matchId);
 
   // ② 补齐:只有明确给了 playerId + contentContext 才做,且必须**标记一致**。
   if (!opts.playerId || !opts.contentContext) return result;
@@ -145,7 +172,7 @@ export async function runPlaylistAutoMatch(
 
   let extra: any[] = [];
   try {
-    const resolved = await resolveContentSongs("playlist", playlistId);
+    const resolved = await resolveContentSongs("playlist", matchId);
     if (resolved?.rows?.length) {
       const items = songsToQueueItems(resolved.rows) as any[];
       const have = new Set(qc.snapshot(opts.playerId).items.map((i: any) => i.songId));
@@ -158,9 +185,26 @@ export async function runPlaylistAutoMatch(
 
   if (extra.length > 0) {
     try {
-      await qc.enqueue(opts.playerId, extra, opts.baseUrl ?? "");
-      result.appended = extra.length;
-      log.info(`[auto-match] ${playlistId}: 已把 ${extra.length} 首新匹配曲目补齐到队尾`);
+      // 阶段 5 精确入队:优先用新接口(按游标位置+queue_rev 判定);老 mock/旧控制器
+      // 无该方法时回退 enqueue 追加队尾,保持向后兼容。
+      if (typeof (qc as any).appendMatchedItems === "function") {
+        const r = (qc as any).appendMatchedItems(opts.playerId, extra, {
+          contentContext: opts.contentContext,
+          expectedRev: opts.expectedRev,
+          baseUrl: opts.baseUrl ?? "",
+        });
+        if (r?.skipped) {
+          result.skipped = r.skipped === "rev-changed" ? "rev-changed" : "context-mismatch";
+          log.info(`[auto-match] ${playlistId}: 补齐跳过(${r.skipped}),队列已变,不补错位置`);
+        } else {
+          result.appended = r?.appended ?? 0;
+          log.info(`[auto-match] ${playlistId}: 已把 ${result.appended} 首新匹配曲目精确补齐到队列`);
+        }
+      } else {
+        await qc.enqueue(opts.playerId, extra, opts.baseUrl ?? "");
+        result.appended = extra.length;
+        log.info(`[auto-match] ${playlistId}: 已把 ${extra.length} 首新匹配曲目补齐到队尾`);
+      }
     } catch (e: any) {
       log.warn(`[auto-match] ${playlistId}: 补齐队列失败: ${e.message}`);
     }

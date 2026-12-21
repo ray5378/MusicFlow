@@ -11,6 +11,7 @@ import { JWT_SECRET, getDataDir } from "../utils/env.js";
 import { createLogger } from "../utils/logger.js";
 import { ensureSongCountColumn } from "./songCountColumn.js";
 import { ensureStudyColumns } from "./studyColumns.js";
+import { ensureSmartShuffleColumns } from "./smartShuffleColumns.js";
 import { ensureSongsFts } from "./songsFts.js";
 import { ensureSongSearchText } from "./songSearchText.js";
 import { TAG_MISSING_PREDICATE_SQL } from "./tagMissingSql.js";
@@ -112,6 +113,7 @@ export function initDatabase() {
       api_key_hash TEXT,
       api_key_expires_at TEXT,
       must_change_password INTEGER DEFAULT 0,
+      last_active_at TEXT,
       created_at TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
       updated_at TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
     );
@@ -224,6 +226,8 @@ export function initDatabase() {
       sync_enabled INTEGER DEFAULT 0,
       favorite INTEGER DEFAULT 0,
       source_plugin TEXT,
+      -- 插件托管用户级副本的逻辑 id(非空即副本标记;普通歌单/旧共享行为 NULL)。
+      plugin_logical_id TEXT,
       source_url TEXT,
       source_platform TEXT,
       external_id TEXT,
@@ -438,7 +442,7 @@ export function initDatabase() {
       created_at TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
       updated_at TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
     );
-    CREATE UNIQUE INDEX IF NOT EXISTS idx_recommend_pool_unique ON recommend_pool(source_type, source_id);
+    CREATE UNIQUE INDEX IF NOT EXISTS uq_recommend_pool_user_source ON recommend_pool(user_id, source_type, source_id);
 
     -- 封面源图 id 锁:固定推荐歌单(每日推荐/今日漫游/本地推荐/随机)每天封面互斥。
     -- 锁单元 = 封面源图 ref(源歌曲/专辑封面文件名,直接引用源图、无独立拷贝)。
@@ -551,6 +555,12 @@ export function initDatabase() {
       current_index INTEGER NOT NULL DEFAULT -1,
       play_mode TEXT NOT NULL DEFAULT 'order',
       is_active INTEGER NOT NULL DEFAULT 0,
+      owner_user_id TEXT,
+      source_playlist_id TEXT,
+      shuffle_order_json TEXT,
+      shuffle_pos INTEGER NOT NULL DEFAULT 0,
+      shuffle_len INTEGER NOT NULL DEFAULT 0,
+      queue_rev INTEGER NOT NULL DEFAULT 0,
       updated_at TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
     );
 
@@ -562,6 +572,11 @@ export function initDatabase() {
       play_mode TEXT NOT NULL DEFAULT 'order',
       is_active INTEGER NOT NULL DEFAULT 0,
       last_active_at TEXT NOT NULL,
+      source_playlist_id TEXT,
+      shuffle_order_json TEXT,
+      shuffle_pos INTEGER NOT NULL DEFAULT 0,
+      shuffle_len INTEGER NOT NULL DEFAULT 0,
+      queue_rev INTEGER NOT NULL DEFAULT 0,
       updated_at TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
       FOREIGN KEY (user_id) REFERENCES users(id)
     );
@@ -583,7 +598,63 @@ export function initDatabase() {
       current_index INTEGER NOT NULL DEFAULT -1,
       play_mode TEXT NOT NULL DEFAULT 'order',
       is_active INTEGER NOT NULL DEFAULT 0,
+      owner_user_id TEXT,
+      source_playlist_id TEXT,
+      shuffle_order_json TEXT,
+      shuffle_pos INTEGER NOT NULL DEFAULT 0,
+      shuffle_len INTEGER NOT NULL DEFAULT 0,
+      queue_rev INTEGER NOT NULL DEFAULT 0,
       updated_at TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+    );
+
+    -- 类合每用户生成状态(幂等键 keyword+user+date;跨进程原子占位)。
+    CREATE TABLE IF NOT EXISTS keyword_roam_user_state (
+      keyword_id TEXT NOT NULL,
+      user_id TEXT NOT NULL,
+      date_str TEXT NOT NULL,
+      playlist_id TEXT NOT NULL DEFAULT '',
+      generated_at TEXT DEFAULT '',
+      PRIMARY KEY (keyword_id, user_id, date_str)
+    );
+
+    -- 插件每用户状态(random-songs 刷新间隔、固定推荐/漫游懒生成幂等与生成状态)。
+    CREATE TABLE IF NOT EXISTS plugin_playlist_user_state (
+      logical_id TEXT NOT NULL,
+      user_id TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'idle',
+      started_at TEXT DEFAULT '',
+      completed_at TEXT DEFAULT '',
+      last_generated_at TEXT DEFAULT '',
+      target_count INTEGER NOT NULL DEFAULT 0,
+      partial INTEGER NOT NULL DEFAULT 0,
+      updated_at TEXT DEFAULT '',
+      PRIMARY KEY (logical_id, user_id)
+    );
+
+    -- 副本自动匹配待处理表(batch 子进程写标记,主进程 worker 限额消费)。
+    CREATE TABLE IF NOT EXISTS plugin_auto_match_jobs (
+      playlist_id TEXT PRIMARY KEY,
+      requested_at TEXT NOT NULL DEFAULT '',
+      attempts INTEGER NOT NULL DEFAULT 0,
+      status TEXT NOT NULL DEFAULT 'pending',
+      last_error TEXT DEFAULT '',
+      priority INTEGER NOT NULL DEFAULT 0,
+      skip_auto_match INTEGER NOT NULL DEFAULT 0,
+      match_provider TEXT DEFAULT '',
+      updated_at TEXT DEFAULT ''
+    );
+
+    -- 插件歌单内部快照(按逻辑 id 保存最新生成期状态,不进入列表/接口/resolver)。
+    CREATE TABLE IF NOT EXISTS plugin_playlist_snapshots (
+      logical_id TEXT PRIMARY KEY,
+      name TEXT NOT NULL DEFAULT '',
+      comment TEXT DEFAULT '',
+      cover_art TEXT,
+      items_json TEXT NOT NULL DEFAULT '[]',
+      song_count INTEGER NOT NULL DEFAULT 0,
+      duration INTEGER NOT NULL DEFAULT 0,
+      snapshot_date TEXT DEFAULT '',
+      updated_at TEXT DEFAULT ''
     );
 
     CREATE TABLE IF NOT EXISTS genres (
@@ -853,6 +924,9 @@ export function initDatabase() {
   // study_progress)。新库由上面的 CREATE TABLE 建好,老库补列/补表逻辑在
   // db/studyColumns.ts —— 与 song_count 同模式,本文件不放 ad-hoc 迁移语句。
   ensureStudyColumns(sqlite);
+  // 智能随机 / 用户级插件歌单(2026-12-21):老库补列/补表/回填 last_active_at、
+  // 推荐池唯一键迁移、补索引;逻辑与 studyColumns 同模式(本文件不放 ad-hoc 迁移)。
+  ensureSmartShuffleColumns(sqlite);
   // 学习相关索引必须在 ensureStudyColumns 补完 kind/source_id/rel_dir 之后创建:
   // 老库升级时上面 CREATE TABLE 不会新增列,提前建索引会直接 SQLITE_ERROR 启动崩溃。
   sqlite.exec(`

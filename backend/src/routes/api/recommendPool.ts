@@ -16,7 +16,8 @@ export function registerRecommendPool(app: Hono): void {
 app.use("/v1/recommend-pool", permMiddleware(PERM.RECOMMEND_VIEW));
 
 app.get("/v1/recommend-pool", (c) => {
-  const pool = dailyApi()?.listRecommendPool() ?? [];
+  const user = c.get("user");
+  const pool = dailyApi()?.listRecommendPool(user?.id || "") ?? [];
   return c.json({ pool });
 });
 
@@ -35,16 +36,18 @@ app.post("/v1/recommend-pool/playlist/:playlistId", async (c) => {
 // Remove a playlist from the pool.
 
 app.delete("/v1/recommend-pool/playlist/:playlistId", (c) => {
+  const user = c.get("user");
   const playlistId = c.req.param("playlistId");
-  const removed = dailyApi()?.removeFromRecommendPool("playlist", playlistId) ?? false;
+  const removed = dailyApi()?.removeFromRecommendPool("playlist", playlistId, user?.id || "") ?? false;
   return c.json({ success: true, removed });
 });
 
 // Check if a playlist is in the pool (for the UI to show toggle state).
 
 app.get("/v1/recommend-pool/playlist/:playlistId/status", (c) => {
+  const user = c.get("user");
   const playlistId = c.req.param("playlistId");
-  return c.json({ inPool: dailyApi()?.isInRecommendPool("playlist", playlistId) ?? false });
+  return c.json({ inPool: dailyApi()?.isInRecommendPool("playlist", playlistId, user?.id || "") ?? false });
 });
 
 // Add the current user's favorites ("我喜欢的音乐") to the pool.
@@ -61,7 +64,7 @@ app.post("/v1/recommend-pool/favorites", async (c) => {
 app.delete("/v1/recommend-pool/favorites", (c) => {
   const user = c.get("user");
   if (!user?.id) return c.json(apiError(BusinessErrorCode.UNAUTHORIZED, "errors.auth.notLoggedIn"), apiErrorStatus(BusinessErrorCode.UNAUTHORIZED));
-  const removed = dailyApi()?.removeFromRecommendPool("favorites", user.id) ?? false;
+  const removed = dailyApi()?.removeFromRecommendPool("favorites", user.id, user.id) ?? false;
   return c.json({ success: true, removed });
 });
 
@@ -70,7 +73,7 @@ app.delete("/v1/recommend-pool/favorites", (c) => {
 app.get("/v1/recommend-pool/favorites/status", (c) => {
   const user = c.get("user");
   if (!user?.id) return c.json({ inPool: false });
-  return c.json({ inPool: dailyApi()?.isInRecommendPool("favorites", user.id) ?? false });
+  return c.json({ inPool: dailyApi()?.isInRecommendPool("favorites", user.id, user.id) ?? false });
 });
 
 // ==================== Playlist import (built-in plugins: QQ / NetEase / MusicFlow native file) ====================

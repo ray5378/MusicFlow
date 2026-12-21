@@ -28,6 +28,10 @@ import { isMaBackend } from "../ma/config.js";
 import { suffixToMime } from "../queueCompat.js";
 import type { TrackDecision } from "./PlaybackTracker.js";
 import { createLogger } from "../../utils/logger.js";
+// 阶段 5:队列随机播放统一走智能随机门面(停用/异常回退普通 Fisher-Yates)。
+// pluginAccess 与算法层只依赖 db/config/identity,不反向 import 队列,无循环。
+import { smartShuffleApi } from "../pluginAccess.js";
+import { recordPlay } from "../playHistory.js";
 import { markSeekIssued, withinSeekSettle, logSeekSettleSuppressed, clearSeekSettle } from "./seekSettle.js";
 import { withinPauseStopSettle, clearPauseStop, markPauseStopIssued } from "./pauseStopSettle.js";
 import { getPlaybackSpeed, setPlaybackSpeed, normalizePlaybackSpeed } from "./playbackSpeed.js";
@@ -348,6 +352,10 @@ export class QueueController extends EventEmitter {
    *  客户端控制远端时每 2s 轮询 /status,据此判断「队列是否真的变了」——
    *  只有变了才去拉 /queue,替代此前每 2s 无条件整包重拉(4.12.9)。 */
   private queueRevisions = new Map<string, number>();
+  /** 起播项的 entryKey(阶段 5 晚到可播曲补齐):整队替换时记录起播曲身份。
+   *  自动匹配补齐据此判断「当前游标是否仍停在起播项」——是则插游标后(下一首即播),
+   *  否则(已切歌/跳播)追加剩余序列尾部。进程内存态,重启即失效=放弃精确补齐。 */
+  private startEntryKey = new Map<string, string>();
 
   constructor() {
     super();
@@ -470,7 +478,9 @@ export class QueueController extends EventEmitter {
     }
   }
 
-  /** 切曲/暂停/停止/清队列时把**当前曲的最后位置**强制落库。 */
+  /** 切曲/暂停/停止/清队列时把**当前曲的最后位置**强制落库(仅学习进度)。
+   *  音乐播放历史不走这里:它由服务端出流记录(/rest/stream 认证拉流 + cast 成功点),
+   *  不采信设备侧上报的位置/进度(用户 2026-12-21 纠偏)。 */
   private flushStudyProgress(id: string): void {
     try {
       const q = this.queues.get(id);
@@ -2097,7 +2107,11 @@ export class QueueController extends EventEmitter {
   /** 重建洗牌序列:队列 index 打乱(一轮内不重复)。
    *  keepCurrent:当前曲保留在序列头部——随机起播/跳播/队列增删后"上一首"
    *  仍能沿序列回退(旧实现把当前曲排除出序列且 pos=-1,导致随机起播曲成为
-   *  "序列外"孤曲,自动切歌后 prev 要求 pos>0 而切不回去)。 */
+   *  "序列外"孤曲,自动切歌后 prev 要求 pos>0 而切不回去)。
+   *
+   *  阶段 5:随机播放统一走 smartShuffleApi().buildOrder(按用户 play_history 分层
+   *  约束洗牌)。仅当队列有「歌单来源 + 归属用户」时能用该上下文调算法;无来源
+   *  (单曲点播/测试直设队列)或插件停用/异常时回退原 Fisher-Yates,语义完全不变。 */
   private rebuildShuffle(q: QueueData, opts?: { keepCurrent?: boolean }): void {
     const n = q.items.length;
     const idxs: number[] = [];
@@ -2108,7 +2122,9 @@ export class QueueController extends EventEmitter {
         idxs.push(i);
       }
     }
-    // Fisher-Yates(不动头部当前曲)
+    // 优先智能随机(有歌单上下文 + 归属用户时);返回合法序列则采用。
+    if (this.trySmartShuffleOrder(q, idxs, opts)) return;
+    // 回退:Fisher-Yates(不动头部当前曲)
     for (let i = 1; i < idxs.length; i++) {
       const j = 1 + Math.floor(Math.random() * i);
       [idxs[i], idxs[j]] = [idxs[j], idxs[i]];
@@ -2116,6 +2132,105 @@ export class QueueController extends EventEmitter {
     q.shuffleOrder = idxs;
     q.shufflePos = opts?.keepCurrent && q.currentIndex >= 0 ? 0 : -1; // 当前曲在新序列头
     q.shuffleLen = n;
+  }
+
+  /** 尝试用智能随机门面重排 idxs(按 entryKey 稳定映射)。成功并写回 q 返回 true;
+   *  无歌单上下文/无归属用户/插件停用/返回非法序列均返回 false(由调用方回退)。 */
+  private trySmartShuffleOrder(q: QueueData, idxs: number[], opts?: { keepCurrent?: boolean }): boolean {
+    try {
+      const ctx = String(q.contentContext || "");
+      if (!ctx.startsWith("playlist:")) return false;
+      const playlistId = ctx.slice("playlist:".length);
+      const userId = String(q.ownerUserId || "");
+      if (!playlistId || !userId) return false;
+      // entryKey:item 自带优先(重复曲目区分),否则 songId + 位置兜底。
+      const keyFor = (idx: number) => {
+        const it = q.items[idx] as any;
+        return typeof it?.entryKey === "string" && it.entryKey
+          ? it.entryKey
+          : `q:${it?.songId || "x"}#${idx}`;
+      };
+      const items = idxs.map((idx) => {
+        const it = q.items[idx] as any;
+        return { entryKey: keyFor(idx), songId: it?.songId, artist: it?.artist };
+      });
+      const keepAnchor = !!opts?.keepCurrent && q.currentIndex >= 0;
+      const result = smartShuffleApi().buildOrder({
+        userId,
+        playlistId,
+        items,
+        mode: keepAnchor ? "anchor" : "shuffle",
+        anchorEntryKey: keepAnchor ? keyFor(q.currentIndex) : undefined,
+      });
+      if (!result || !Array.isArray(result.order) || result.order.length !== items.length) return false;
+      // entryKey → 原 index 映射(重复曲目按各自 key 精确区分)。
+      const idxByKey = new Map<string, number>();
+      for (const idx of idxs) idxByKey.set(keyFor(idx), idx);
+      const ordered = result.order.map((k) => idxByKey.get(String(k)));
+      if (ordered.some((v) => v === undefined)) return false;
+      const used = new Set<number>();
+      for (const v of ordered) { if (used.has(v!)) return false; used.add(v!); }
+      q.shuffleOrder = ordered as number[];
+      q.shufflePos = keepAnchor ? 0 : -1; // 锚点/起播曲钉在序列头
+      q.shuffleLen = q.items.length;
+      return true;
+    } catch {
+      return false; // 算法异常一律回退普通随机,不阻塞播放
+    }
+  }
+
+  /** 条目的稳定身份:自带 entryKey 优先,否则 songId+位置兜底。
+   *  与 trySmartShuffleOrder 的 keyFor 同口径(重复曲目按各自 key 精确区分)。 */
+  private entryKeyOf(it: QueueItem | undefined, idx: number): string {
+    const k = (it as any)?.entryKey;
+    return typeof k === "string" && k ? k : `q:${it?.songId || "x"}#${idx}`;
+  }
+
+  /** 为整组 items 生成稳定身份序列(阶段 5 增量维护)。
+   *  与 entryKeyOf 同口径,但缺省 key 用「同 songId 第 n 次出现」而非数组下标 ——
+   *  这样拖拽/增删后同一条目的 key 不随位置漂移,可用于增量重映射。 */
+  private keysFor(items: QueueItem[]): string[] {
+    const seen = new Map<string, number>();
+    return items.map((it) => {
+      const explicit = (it as any)?.entryKey;
+      if (typeof explicit === "string" && explicit) return explicit;
+      const base = `q:${it?.songId || "x"}`;
+      const n = seen.get(base) ?? 0;
+      seen.set(base, n + 1);
+      return `${base}#${n}`;
+    });
+  }
+
+  /** 条目稳定 entryKey 协议(阶段 0 / line 429):服务端为队列条目生成并随 items_json
+   *  持久化;已有唯一 entryKey 保留(插件生成的 `${songId}#${i}` 等),缺省/重复的按
+   *  「同 songId 第 n 次出现」补齐并保证队列内唯一。返回是否新分配了 key。 */
+  private ensureEntryKeys(items: QueueItem[]): boolean {
+    const used = new Set<string>();
+    let changed = false;
+    // 第一遍:保留唯一且非空的显式 entryKey;重复/空的先清掉待重新分配。
+    for (const it of items) {
+      const k = (it as any)?.entryKey;
+      if (typeof k === "string" && k && !used.has(k)) { used.add(k); continue; }
+      if (k !== undefined) (it as any).entryKey = undefined;
+    }
+    // 第二遍:缺省的按「同 songId 第 n 次出现」补齐,跳过已占用 key。
+    for (const it of items) {
+      const k = (it as any)?.entryKey;
+      if (typeof k === "string" && k) continue;
+      const base = `q:${it?.songId || "x"}`;
+      let n = 0, key = "";
+      do { key = `${base}#${n}`; n++; } while (used.has(key));
+      used.add(key);
+      (it as any).entryKey = key;
+      changed = true;
+    }
+    return changed;
+  }
+
+  /** 记录起播项 entryKey(整队替换时调用)。 */
+  private noteStartEntry(playerId: string, q: QueueData): void {
+    const key = this.entryKeyOf(q.items[q.currentIndex], q.currentIndex);
+    this.startEntryKey.set(stripPlayerPrefix(playerId), key);
   }
 
   /** 队列增删(长度变化)后序列失效 → 惰性重建(保留当前曲)。 */
@@ -2749,6 +2864,13 @@ export class QueueController extends EventEmitter {
       log.debug(`[QueueController][cast] ${playerId} 完成 ${Date.now() - castT0}ms sourceWaitMs=${srcWaitMs} sourceReady=true mediaUri=${mediaUri}`);
       // cast 命令已送达 → 断开连续失败链(下面的 catch 才计失败)。
       this.castFailStreak.delete(deviceId);
+      // 播放历史由服务端出流记录(用户 2026-12-21 纠偏:不采信设备侧进度上报)。
+      // 投屏/群组由服务端把流推出去(cast 成功)时按队列归属记一条;出流那一刻就知道
+      // 「出了哪首歌给哪个用户」,无需等设备回报位置/时长。10min 去重窗口由 recordPlay
+      // 吸收 seek 重投 / 恢复重投 / 预取后正式播放等重复出流。学习音频不写音乐历史。
+      if (q.ownerUserId && fullItem.songId && fullItem.kind !== "study") {
+        recordPlay(q.ownerUserId, fullItem.songId, { trigger: "cast" });
+      }
       // 记下本次出流实际编码用的倍速（恢复播放时据此判断要不要重投，见 transport(play)）。
       this.appliedSpeed.set(deviceId, getPlaybackSpeed(deviceId));
       // 乐观窗口阶段 2:命令已送达,现在才起 5s「等设备确认 PLAYING」计时。
@@ -2921,7 +3043,10 @@ export class QueueController extends EventEmitter {
     // getOwnerUserId(id) 原样回传,保证会话延续时归属不丢。
     q.ownerUserId = ownerUserId;
     q.items = items;
+    // 阶段 0 entryKey 协议:服务端为条目补齐稳定 entryKey(随 items_json 持久化)。
+    this.ensureEntryKeys(q.items);
     q.currentIndex = Math.max(-1, Math.min(items.length - 1, startIndex));
+    this.noteStartEntry(playerId, q);
     if (q.playMode === "shuffle" && items.length > 1) this.rebuildShuffle(q, { keepCurrent: true });
     q.isActive = true;
     q.ended = false;
@@ -2937,6 +3062,79 @@ export class QueueController extends EventEmitter {
    *  歌单吗」——只有标记一致才允许把新匹配到的曲目补进队尾,避免补错队列。 */
   getContentContext(playerId: string): string | undefined {
     return this.queues.get(stripPlayerPrefix(playerId))?.contentContext;
+  }
+
+  /**
+   * 晚到可播曲精确入队(阶段 5 / line 519):自动匹配把 stub 补成可播后,由服务端
+   * 把这些新曲补进**正在播的队列**。相比朴素 enqueue(一律追加队尾),这里按
+   * 「当前游标是否仍停在起播项 + 有无播放进度」决定插入位置:
+   *   - 未开播/未前进(当前曲仍起播项、无进度、未切歌/跳播)→ 插游标后(下一首即播);
+   *   - 已开播/已切歌 → 追加剩余序列尾部(非 shuffle 队尾,不在当前轮插队)。
+   *
+   * 三重安全闸门:① contentContext 必须与起播时一致(用户没切内容);② queue_rev
+   * 必须与调用方记录的一致(补齐等待期间队列没被用户增增删/跳播);③ 按 songId
+   * 去重(已在队列的曲目不重复补)。任一不满足即放弃,绝不补错队列。
+   *
+   * 实现要点:shuffleOrder 存的是 items 下标,splice 插队会使所有下标偏移。故新曲
+   * 一律 push 到 items 队尾(既有下标不变),只把新下标按位置插进 shuffleOrder ——
+   * 「插游标后」=插到 shufflePos+1,「剩余序列尾部」=追加到 shuffleOrder 末尾。
+   */
+  appendMatchedItems(
+    playerId: string,
+    items: QueueItem[],
+    opts: { contentContext: string; expectedRev?: number; baseUrl?: string },
+  ): { appended: number; skipped?: "no-queue" | "context-mismatch" | "rev-changed" } {
+    const bare = stripPlayerPrefix(playerId);
+    const q = this.queues.get(bare);
+    if (!q) return { appended: 0, skipped: "no-queue" };
+    // 闸门① :用户没切内容。
+    if (this.getContentContext(bare) !== opts.contentContext) return { appended: 0, skipped: "context-mismatch" };
+    // 闸门② :补齐等待期间队列没被改动。
+    if (typeof opts.expectedRev === "number" && this.queueRevision(bare) !== opts.expectedRev) {
+      return { appended: 0, skipped: "rev-changed" };
+    }
+    // 闸门③ :按 songId 去重(stub 不入队:resolve 阶段只返回已绑定歌曲,这里不接收 stub)。
+    const have = new Set(q.items.map((i) => i.songId));
+    const extra = items.filter((it) => !have.has(it.songId));
+    if (extra.length === 0) return { appended: 0 };
+
+    // 判定「未开播/未前进」:当前曲仍是起播项 + 无播放进度(位置/起播时刻均无)。
+    const startKey = this.startEntryKey.get(bare);
+    const curKey = this.entryKeyOf(q.items[q.currentIndex], q.currentIndex);
+    const onStartItem = !!startKey && startKey === curKey;
+    const pos = Math.max(this.lastPos.get(bare) ?? 0, this.lastPlaying.get(bare)?.pos ?? 0);
+    const startedAt = this.playStartedAt.get(bare);
+    const hasProgress = pos > 0.5 || (startedAt !== undefined && Date.now() - startedAt > 8000);
+    const insertAfterCursor = onStartItem && !hasProgress;
+
+    // push 到 items 队尾:既有下标完全不变,避免 shuffleOrder 全量重映射。
+    const base = q.items.length;
+    q.items.push(...extra);
+    this.ensureEntryKeys(q.items); // 新条目补齐稳定 entryKey
+    const newIdx = extra.map((_, i) => base + i);
+
+    if (q.playMode === "shuffle" && Array.isArray(q.shuffleOrder) && q.shuffleLen === base) {
+      if (insertAfterCursor) {
+        // 插到当前曲之后:下一首即播(锚点之后、其余未播之前)。
+        const at = Math.min(Math.max((q.shufflePos ?? -1) + 1, 0), q.shuffleOrder.length);
+        q.shuffleOrder.splice(at, 0, ...newIdx);
+      } else {
+        // 追加剩余序列尾部:当前轮播完已排曲目后才轮到,不插队。
+        q.shuffleOrder.push(...newIdx);
+      }
+      q.shuffleLen = q.items.length;
+    } else if (insertAfterCursor && q.playMode !== "shuffle") {
+      // 顺序模式且未开播:插到当前曲之后。用精确下标切片把刚 push 的 extra 从队尾
+      // 搬到 currentIndex+1(不用对象引用 filter,避免与队列既有条目同引用时误删)。
+      q.items.splice(base, extra.length);           // 撤掉刚 push 的 extra
+      const at = Math.min(q.currentIndex + 1, q.items.length);
+      q.items.splice(at, 0, ...extra);
+    }
+
+    this.persist(bare);
+    this.emit("queue_changed", bare, this.snapshot(bare));
+    this.schedulePreProbe(bare); this.schedulePrefetch(bare);
+    return { appended: extra.length };
   }
 
   /** 读队列的**归属用户**(学习记录按用户隔离;无则 undefined)。
@@ -3092,9 +3290,19 @@ export class QueueController extends EventEmitter {
       q.currentIndex = index;
       q.isActive = true;
       q.ended = false;
-      // 随机模式下跳播后重建序列:当前曲固定到新序列头,避免 next/prev 沿用旧
-      // shufflePos 错位(旧 pos 指向跳播前的位置,切歌会跳到无关的歌)。
-      if (q.playMode === "shuffle") this.rebuildShuffle(q, { keepCurrent: true });
+      // 阶段 5 增量维护:跳播只定位 shufflePos 到目标曲在现有序列中的位置,不改剩余序列。
+      // 目标 key 若不在当前序列(序列失效/目标被排除)才兜底重建并把当前曲钉到序列头。
+      if (q.playMode === "shuffle") {
+        if (Array.isArray(q.shuffleOrder) && q.shuffleOrder.length === q.items.length) {
+          const keys = this.keysFor(q.items);
+          const targetKey = keys[index];
+          const targetPos = q.shuffleOrder.findIndex((oi) => keys[oi] === targetKey);
+          if (targetPos >= 0) q.shufflePos = targetPos;
+          else this.rebuildShuffle(q, { keepCurrent: true });
+        } else {
+          this.rebuildShuffle(q, { keepCurrent: true });
+        }
+      }
       await this.playCurrent(playerId, baseUrl);
       this.persist(playerId);
       this.emit("queue_changed", playerId, this.snapshot(playerId));
@@ -3233,6 +3441,7 @@ export class QueueController extends EventEmitter {
     this.flushStudyProgress(playerId);
     this.flowOwned.delete(playerId); // 队列清空 → 进行中的 flow 会话作废
     this.queueClock.delete(playerId); // 队列侧时钟随队列一起作废
+    this.startEntryKey.delete(playerId); // 队列清空 → 起播项身份作废
     const q = this.queues.get(playerId); if (!q) return;
     // 清空队列同时停止实际播放(dlna=stopDevice,group=扇出各成员)。
     // 成员设备个人清空不打断归属的进行中群组播放。
@@ -3515,15 +3724,32 @@ export class QueueController extends EventEmitter {
       this.queues.set(playerId, q);
     }
     if (ownerUserId) q.ownerUserId = ownerUserId;
+    // 增量维护(加歌插游标后):记录入队前的序列,新曲 push 到 items 队尾(既有下标不变),
+    // 只把新下标插进 shuffleOrder 的游标后 —— 下一首即播,不整体重排。
+    const keysBefore = this.keysFor(q.items);
+    const orderBefore = Array.isArray(q.shuffleOrder) ? q.shuffleOrder.slice() : null;
+    const posBefore = q.shufflePos ?? -1;
+    const base = q.items.length;
     q.items.push(...items);
+    this.ensureEntryKeys(q.items); // 新条目补齐稳定 entryKey(随 items_json 持久化)
+    const newIdx = items.map((_, i) => base + i);
     if (q.currentIndex < 0 && q.items.length > 0) {
       q.currentIndex = 0;
       q.isActive = true;
       q.ended = false;
+      this.noteStartEntry(playerId, q); // 空队列首次入队 = 本次起播项
       await this.playCurrent(playerId, baseUrl);
     }
-    // 长度变了 → 洗牌序失效;预探测前先物化,否则 shuffle 下 lookahead 扫 0 个位置。
-    this.ensureShuffleForLookahead(q);
+    if (q.playMode === "shuffle" && orderBefore && orderBefore.length === keysBefore.length
+        && q.items.length > 0) {
+      const at = Math.min(Math.max(posBefore + 1, 0), orderBefore.length);
+      q.shuffleOrder = [...orderBefore.slice(0, at), ...newIdx, ...orderBefore.slice(at)];
+      q.shuffleLen = q.items.length;
+      // 当前曲不变 → shufflePos 不变(新曲排在它后面,下一首即播)。
+    } else {
+      // 空队列/序列不合法 → 兜底重建,预探测前先物化。
+      this.ensureShuffleForLookahead(q);
+    }
     this.persist(playerId);
     this.emit("queue_changed", playerId, this.snapshot(playerId));
     this.schedulePreProbe(playerId); this.schedulePrefetch(playerId);
@@ -3541,6 +3767,13 @@ export class QueueController extends EventEmitter {
     const q = this.queues.get(playerId); if (!q) return;
     if (index < 0 || index >= q.items.length) return;
     if (index === q.currentIndex) this.flushStudyProgress(playerId);
+    // 增量维护(删歌删 key 重映射):在 splice 前按 entryKey 精确移除被删条目并重映射
+    // 剩余下标,不整体重排 —— 用户删歌后其余歌曲的相对播放顺序应保持不变。
+    this.ensureEntryKeys(q.items); // entryKey 协议:老队列无 key 先补发
+    const keysBefore = this.keysFor(q.items);
+    const removedKey = keysBefore[index];
+    const orderBefore = Array.isArray(q.shuffleOrder) ? q.shuffleOrder.slice() : null;
+    const posBefore = q.shufflePos ?? -1;
     q.items.splice(index, 1);
     if (index < q.currentIndex) {
       q.currentIndex--;
@@ -3554,26 +3787,89 @@ export class QueueController extends EventEmitter {
       }
       this.playCurrent(playerId, baseUrl).catch(() => {});
     }
-    // 长度变了 → 洗牌序失效;预探测前先物化。
-    this.ensureShuffleForLookahead(q);
+    // shuffle 序增量维护:仅当旧序列合法(长度匹配)时按 key 重映射;否则惰性重建。
+    if (q.playMode === "shuffle" && orderBefore && orderBefore.length === keysBefore.length
+        && q.items.length > 0) {
+      const keysAfter = this.keysFor(q.items);
+      const idxAfter = new Map<string, number>();
+      keysAfter.forEach((k, i) => { if (!idxAfter.has(k)) idxAfter.set(k, i); });
+      const remapped: number[] = [];
+      for (const oi of orderBefore) {
+        const k = keysBefore[oi];
+        if (k === removedKey) continue;     // 被删条目 → 从序列移除
+        const ni = idxAfter.get(k);
+        if (ni !== undefined && !remapped.includes(ni)) remapped.push(ni);
+      }
+      // 游标:按当前曲 key 重新定位(删的若在已播区,游标前移一位)。
+      const curKey = q.currentIndex >= 0 ? keysAfter[q.currentIndex] : undefined;
+      const curPos = curKey !== undefined ? remapped.indexOf(idxAfter.get(curKey) ?? -1) : -1;
+      q.shuffleOrder = remapped;
+      q.shuffleLen = q.items.length;
+      q.shufflePos = curPos >= 0 ? curPos : Math.max(-1, Math.min(posBefore, remapped.length - 1));
+    } else {
+      // 长度变了 → 洗牌序失效;预探测前先物化。
+      this.ensureShuffleForLookahead(q);
+    }
     this.persist(playerId);
     this.emit("queue_changed", playerId, this.snapshot(playerId));
     this.schedulePreProbe(playerId); this.schedulePrefetch(playerId);
   }
 
-  /** 拖拽排序:搬移一条,当前播放曲目下标跟随到新位置(不打断播放)。 */
+  /** 拖拽排序:搬移一条,当前播放曲目下标跟随到新位置(不打断播放)。
+   *
+   *  阶段 5 增量维护:shuffle 模式下「只按拖拽结果重排剩余未播序列」——
+   *  游标及已播部分(序列头..shufflePos)保持不动,把 items 的新顺序映射到
+   *  未播段即可,不整体重算(不调 buildOrder)。下次重算时机(新建/切 shuffle/
+   *  一轮播完)才恢复智能顺序。 */
   reorder(playerId: string, from: number, to: number): void {
     playerId = stripPlayerPrefix(playerId);
     const q = this.queues.get(playerId); if (!q) return;
     if (from < 0 || from >= q.items.length || to < 0 || to >= q.items.length || from === to) return;
+    this.ensureEntryKeys(q.items); // entryKey 协议:老队列无 key 先补发
+    const keysBefore = this.keysFor(q.items);
+    const orderBefore = Array.isArray(q.shuffleOrder) ? q.shuffleOrder.slice() : null;
+    const posBefore = q.shufflePos ?? -1;
+    const currentKeyBefore = q.currentIndex >= 0 ? keysBefore[q.currentIndex] : undefined;
     const moved = q.items[from];
     q.items.splice(from, 1);
     q.items.splice(to, 0, moved);
-    // 当前播放曲目跟随移动(对象引用定位新下标)
-    q.currentIndex = q.items.indexOf(moved);
-    // 长度未变,但「下标 → 歌曲」的映射变了:旧序列现在指向别的歌。
-    // 长度检查(ensureShuffleReady)看不出这种变化,故显式重建(保留当前曲在序列头)。
-    if (q.playMode === "shuffle") this.rebuildShuffle(q, { keepCurrent: true });
+    const keysAfter = this.keysFor(q.items);
+    // 当前播放曲目按**身份**重新定位:拖的不是当前曲时保持当前曲不变(旧实现用
+    // indexOf(moved) 会在拖其它曲时把当前曲错切到被拖曲)。
+    q.currentIndex = currentKeyBefore !== undefined ? keysAfter.indexOf(currentKeyBefore) : -1;
+    if (q.currentIndex < 0 && q.items.length > 0) q.currentIndex = Math.max(0, Math.min(to, q.items.length - 1));
+    // 长度未变,但「下标 → 歌曲」的映射变了。shuffle 下增量重映射未播段,保持游标与已播不动。
+    if (q.playMode === "shuffle" && orderBefore && orderBefore.length === keysBefore.length
+        && q.items.length > 0) {
+      const idxAfter = new Map<string, number>();
+      keysAfter.forEach((k, i) => { if (!idxAfter.has(k)) idxAfter.set(k, i); });
+      // 已播段 = 序列头..游标(含当前曲),不参与重排。
+      const playedIdx = new Set<number>();
+      for (let p = 0; p <= posBefore && p < orderBefore.length; p++) {
+        const k = keysBefore[orderBefore[p]];
+        const ni = idxAfter.get(k);
+        if (ni !== undefined) playedIdx.add(ni);
+      }
+      // 未播段按 items 新顺序排列(index 升序且不在已播集合中)。
+      const remaining: number[] = [];
+      for (let i = 0; i < q.items.length; i++) if (!playedIdx.has(i)) remaining.push(i);
+      // 保持已播段的原播放顺序,拼接新未播段。
+      const head: number[] = [];
+      for (let p = 0; p <= posBefore && p < orderBefore.length; p++) {
+        const k = keysBefore[orderBefore[p]];
+        const ni = idxAfter.get(k);
+        if (ni !== undefined && !head.includes(ni)) head.push(ni);
+      }
+      const cursorKey = keysAfter[q.currentIndex];
+      const cursorNewIdx = idxAfter.get(cursorKey) ?? -1;
+      const newPos = head.indexOf(cursorNewIdx);
+      q.shuffleOrder = [...head, ...remaining];
+      q.shuffleLen = q.items.length;
+      q.shufflePos = newPos >= 0 ? newPos : Math.max(0, head.length - 1);
+    } else if (q.playMode === "shuffle") {
+      // 序列不合法 → 兜底整体重建(保留当前曲在序列头)。
+      this.rebuildShuffle(q, { keepCurrent: true });
+    }
     this.persist(playerId);
     this.emit("queue_changed", playerId, this.snapshot(playerId));
     this.schedulePreProbe(playerId); this.schedulePrefetch(playerId);
@@ -3806,31 +4102,62 @@ export class QueueController extends EventEmitter {
    *  设备队列存 device_queues,组队列存 group_queues,都按裸 id 装入。
    *  ended 字段 DB 不存(旧表无此列),默认 false。 */
   loadFromDb(): void {
+    const restore = (id: string, r: any) => {
+      const items = JSON.parse(r.itemsJson || "[]") as QueueItem[];
+      // 阶段 0 entryKey 协议:老行无 entryKey → 就地补发(随下次 persist 落库)。
+      const keysAssigned = this.ensureEntryKeys(items);
+      let shuffleOrder: number[] | undefined;
+      let legacyNumericOrder = false;
+      try {
+        const parsed = JSON.parse(r.shuffleOrderJson || "null");
+        // 只接受与条目数一致的序列,否则视为失效(重启后惰性重建)。
+        if (Array.isArray(parsed) && parsed.length === items.length) {
+          if (parsed.length > 0 && parsed.every((v) => typeof v === "string")) {
+            // 现行格式:entryKey 列表 → 按键映射回 items 下标(重复曲目按各自 key 精确区分)。
+            const idxByKey = new Map<string, number>();
+            for (let i = 0; i < items.length; i++) {
+              const k = (items[i] as any)?.entryKey;
+              if (typeof k === "string" && k && !idxByKey.has(k)) idxByKey.set(k, i);
+            }
+            const mapped = parsed.map((k) => idxByKey.get(String(k)));
+            if (mapped.every((v) => typeof v === "number") && new Set(mapped).size === items.length) {
+              shuffleOrder = mapped as number[];
+            }
+          } else if (parsed.every((v) => Number.isInteger(v) && v >= 0 && v < items.length)
+                     && new Set(parsed).size === items.length) {
+            // 兼容旧版:下标数组(下次 persist 转成 entryKey 列表)。
+            shuffleOrder = parsed as number[];
+            legacyNumericOrder = parsed.length > 0;
+          }
+        }
+      } catch { /* 序列损坏,按失效处理 */ }
+      const q: QueueData = {
+        items,
+        currentIndex: r.currentIndex,
+        playMode: (r.playMode as PlayMode) || "shuffle",
+        isActive: !!r.isActive,
+        ended: false,
+        shuffleOrder,
+        shufflePos: r.shufflePos ?? -1,
+        shuffleLen: r.shuffleLen ?? 0,
+      };
+      // 来源/归属恢复:contentContext 供自动匹配与智能随机判定,ownerUserId 供历史归属。
+      if (r.sourcePlaylistId) q.contentContext = `playlist:${r.sourcePlaylistId}`;
+      if (r.ownerUserId) q.ownerUserId = r.ownerUserId;
+      this.queues.set(id, q);
+      if (r.queueRev) this.queueRevisions.set(stripPlayerPrefix(id), Number(r.queueRev) || 0);
+      // 老行补发 entryKey / 旧数字序列 → 落库一次(items_json 带 key,序列转 entryKey 列表)。
+      if (keysAssigned || legacyNumericOrder) {
+        try { this.persist(id); } catch { /* 迁移落库失败不挡启动 */ }
+      }
+    };
     const rows = db.select().from(deviceQueues).all();
     for (const r of rows) {
-      try {
-        const items = JSON.parse(r.itemsJson || "[]") as QueueItem[];
-        this.queues.set(r.deviceId, {
-          items,
-          currentIndex: r.currentIndex,
-          playMode: (r.playMode as PlayMode) || "shuffle",
-          isActive: !!r.isActive,
-          ended: false,
-        });
-      } catch {}
+      try { restore(r.deviceId, r); } catch {}
     }
     const groupRows = db.select().from(groupQueues).all();
     for (const r of groupRows) {
-      try {
-        const items = JSON.parse(r.itemsJson || "[]") as QueueItem[];
-        this.queues.set(r.groupId, {
-          items,
-          currentIndex: r.currentIndex,
-          playMode: (r.playMode as PlayMode) || "shuffle",
-          isActive: !!r.isActive,
-          ended: false,
-        });
-      } catch {}
+      try { restore(r.groupId, r); } catch {}
     }
     log.info(`[QueueController] loaded ${this.queues.size} persisted queue(s) (${groupRows.length} group) from DB`);
   }
@@ -3838,6 +4165,24 @@ export class QueueController extends EventEmitter {
   private persist(playerId: string): void {
     const q = this.queues.get(playerId); if (!q) return;
     const now = new Date().toISOString();
+    // 阶段 5:洗牌序/游标/版本/来源/归属一并持久化,重启恢复原序列。
+    const ctx = String(q.contentContext || "");
+    const sourcePlaylistId = ctx.startsWith("playlist:") ? ctx.slice("playlist:".length) : null;
+    // 阶段 0 entryKey 协议:调度前先给条目补发稳定 key(随 items_json 持久化);
+    // shuffle_order_json 存「entryKey 列表」而非下标数组(重复曲目按各自 key 精确区分)。
+    this.ensureEntryKeys(q.items);
+    let shuffleOrderJson: string | null = null;
+    if (q.shuffleOrder) {
+      const keys = q.shuffleOrder.map((idx) => {
+        const it = q.items[idx];
+        return it ? this.entryKeyOf(it, idx) : null;
+      });
+      shuffleOrderJson = keys.every((k) => typeof k === "string" && k) ? JSON.stringify(keys) : null;
+    }
+    const shufflePos = q.shufflePos ?? -1;
+    const shuffleLen = q.shuffleLen ?? 0;
+    const queueRev = this.queueRevisions.get(stripPlayerPrefix(playerId)) ?? 0;
+    const ownerUserId = q.ownerUserId || null;
     const isGroup = !!getGroupManager().get(playerId);
     if (isGroup) {
       db.insert(groupQueues).values({
@@ -3846,6 +4191,7 @@ export class QueueController extends EventEmitter {
         currentIndex: q.currentIndex,
         playMode: q.playMode,
         isActive: q.isActive ? 1 : 0,
+        ownerUserId, sourcePlaylistId, shuffleOrderJson, shufflePos, shuffleLen, queueRev,
         updatedAt: now,
       }).onConflictDoUpdate({
         target: groupQueues.groupId,
@@ -3854,6 +4200,7 @@ export class QueueController extends EventEmitter {
           currentIndex: q.currentIndex,
           playMode: q.playMode,
           isActive: q.isActive ? 1 : 0,
+          ownerUserId, sourcePlaylistId, shuffleOrderJson, shufflePos, shuffleLen, queueRev,
           updatedAt: now,
         },
       }).run();
@@ -3865,6 +4212,7 @@ export class QueueController extends EventEmitter {
       currentIndex: q.currentIndex,
       playMode: q.playMode,
       isActive: q.isActive ? 1 : 0,
+      ownerUserId, sourcePlaylistId, shuffleOrderJson, shufflePos, shuffleLen, queueRev,
       updatedAt: now,
     }).onConflictDoUpdate({
       target: deviceQueues.deviceId,
@@ -3873,6 +4221,7 @@ export class QueueController extends EventEmitter {
         currentIndex: q.currentIndex,
         playMode: q.playMode,
         isActive: q.isActive ? 1 : 0,
+        ownerUserId, sourcePlaylistId, shuffleOrderJson, shufflePos, shuffleLen, queueRev,
         updatedAt: now,
       },
     }).run();

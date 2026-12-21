@@ -7,12 +7,22 @@ import fs from "fs";
 import path from "path";
 import { initDatabase, sqlite } from "../../src/db/index.js";
 import { registerBuiltinPlugins } from "../../src/plugins/builtins.js";
-import { generateLocalDailyPlaylist, LOCAL_FIXED_PLAYLIST_ID } from "../../src/services/plugin/localRecommend.js";
+import {
+  generateLocalDailyPlaylist,
+  localPlaylistIdFor,
+  LOCAL_FIXED_PLAYLIST_ID,
+} from "../../src/services/plugin/localRecommend.js";
 import { setSetting } from "../../src/services/settings.js";
 
 // local-recommend 独立生成「本地推荐」歌单:默认口味/全库随机,可配置参考歌单池与数量。
+// 每用户物理副本:pl-daily-local:<userId>,owner=userId,plugin_logical_id='pl-daily-local'。
 
 const LOCAL_ID = "local-recommend";
+let uid = "";
+
+function physicalId(): string {
+  return localPlaylistIdFor(uid);
+}
 
 function seedSongs(n: number) {
   const ins = sqlite.prepare("INSERT INTO songs (id, title, artist, album, duration, path, suffix, type, created_at) VALUES (?,?,?,?,?,?,?,?,?)");
@@ -23,15 +33,20 @@ function seedSongs(n: number) {
 
 // 建一个含 [from, to) 歌曲的歌单(owner 用实际 admin id,避免外键失败)
 function seedPlaylist(id: string, from: number, to: number) {
-  const owner = sqlite.prepare("SELECT id FROM users WHERE is_admin = 1 LIMIT 1").get() as any;
   sqlite.prepare("INSERT INTO playlists (id, name, owner_id, is_public, comment, created_at, updated_at) VALUES (?,?,?,1,?,?,?)")
-    .run(id, `歌单 ${id}`, owner.id, "", new Date().toISOString(), new Date().toISOString());
+    .run(id, `歌单 ${id}`, uid, "", new Date().toISOString(), new Date().toISOString());
   const ins = sqlite.prepare("INSERT INTO playlist_songs (playlist_id, song_id, position, playable, created_at) VALUES (?,?,?,1,?)");
   for (let i = from; i < to; i++) ins.run(id, `s${i}`, i - from, new Date().toISOString());
 }
 
 function setLocalConfig(cfg: Record<string, any>) {
   sqlite.prepare("UPDATE plugins SET config = ? WHERE name = ?").run(JSON.stringify(cfg), LOCAL_ID);
+}
+
+function playlistSongIds(): string[] {
+  return (sqlite.prepare("SELECT song_id FROM playlist_songs WHERE playlist_id = ? ORDER BY position").all(physicalId()) as any[]).map(
+    (r) => r.song_id,
+  );
 }
 
 beforeAll(() => {
@@ -43,6 +58,12 @@ beforeAll(() => {
       "INSERT INTO users (id, username, password, salt, subsonic_salt, pass_enc, is_admin, is_active, email, created_at, updated_at) VALUES ('u1','admin','','s','ss','',1,1,'a@b.c',?,?)",
     ).run(new Date().toISOString(), new Date().toISOString());
   }
+  uid = (sqlite.prepare("SELECT id FROM users WHERE is_admin=1 LIMIT 1").get() as any).id;
+  sqlite.prepare("UPDATE users SET is_active = 1, last_active_at = ?, created_at = ? WHERE id = ?").run(
+    new Date().toISOString(),
+    new Date().toISOString(),
+    uid,
+  );
   seedSongs(60);
   setSetting("daily_recommend_local_enabled", "true");
 });
@@ -52,15 +73,18 @@ beforeEach(() => {
 });
 
 describe("generateLocalDailyPlaylist (独立「本地推荐」歌单)", () => {
-  it("默认(无参考歌单):口味/全库随机生成,歌曲入固定 id 歌单", async () => {
+  it("默认(无参考歌单):口味/全库随机生成,歌曲入每用户物理副本", async () => {
     const r = await generateLocalDailyPlaylist(new Date("2026-08-13T12:00:00"));
     expect(r).not.toBeNull();
     expect(r!.skipped).toBe(false);
     expect(r!.playlistId).toBe(LOCAL_FIXED_PLAYLIST_ID);
     expect(r!.total).toBeGreaterThan(0);
 
-    const row = sqlite.prepare("SELECT * FROM playlists WHERE id = ?").get(LOCAL_FIXED_PLAYLIST_ID) as any;
+    const row = sqlite.prepare("SELECT * FROM playlists WHERE id = ?").get(physicalId()) as any;
     expect(row.name).toBe("本地推荐");
+    expect(row.owner_id).toBe(uid);
+    expect(row.plugin_logical_id).toBe(LOCAL_FIXED_PLAYLIST_ID);
+    expect(row.is_public).toBe(0);
     expect(row.song_count).toBe(r!.total);
   });
 
@@ -72,11 +96,11 @@ describe("generateLocalDailyPlaylist (独立「本地推荐」歌单)", () => {
     const r = await generateLocalDailyPlaylist(new Date("2026-08-14T12:00:00"));
     expect(r!.skipped).toBe(false);
     expect(r!.total).toBe(20); // count 生效
-    const ids = sqlite.prepare("SELECT song_id FROM playlist_songs WHERE playlist_id = ?").all(LOCAL_FIXED_PLAYLIST_ID) as any[];
+    const ids = playlistSongIds();
     expect(ids.length).toBe(20);
     // 全部来自池内歌曲
-    for (const row of ids) {
-      expect(parseInt(String(row.song_id).slice(1), 10)).toBeLessThan(60);
+    for (const id of ids) {
+      expect(parseInt(String(id).slice(1), 10)).toBeLessThan(60);
     }
   });
 
@@ -106,9 +130,9 @@ describe("generateLocalDailyPlaylist (独立「本地推荐」歌单)", () => {
   it("不同 seedSalt 同一天产出不同内容(手动刷新真正变化)", async () => {
     // 用固定日期 + 不同盐,分别生成,比较歌曲集合
     const a = await generateLocalDailyPlaylist(new Date("2026-08-16T12:00:00"), { force: true, seedSalt: 1 });
-    const aIds = (sqlite.prepare("SELECT song_id FROM playlist_songs WHERE playlist_id = ?").all(LOCAL_FIXED_PLAYLIST_ID) as any[]).map(r => r.song_id);
+    const aIds = playlistSongIds();
     const b = await generateLocalDailyPlaylist(new Date("2026-08-16T12:00:00"), { force: true, seedSalt: 999 });
-    const bIds = (sqlite.prepare("SELECT song_id FROM playlist_songs WHERE playlist_id = ?").all(LOCAL_FIXED_PLAYLIST_ID) as any[]).map(r => r.song_id);
+    const bIds = playlistSongIds();
     expect(a!.skipped).toBe(false);
     expect(b!.skipped).toBe(false);
     // 全库 60 首、取 50 首,两个不同种子序列基本必然不同
@@ -124,8 +148,8 @@ describe("generateLocalDailyPlaylist (独立「本地推荐」歌单)", () => {
     const r = await generateLocalDailyPlaylist(new Date("2026-08-17T12:00:00"), { force: true, seedSalt: 42 });
     expect(r!.skipped).toBe(false);
     // 生成歌单里的歌曲应该有部分带封面
-    const ids = (sqlite.prepare("SELECT song_id FROM playlist_songs WHERE playlist_id = ?").all(LOCAL_FIXED_PLAYLIST_ID) as any[]).map(x => x.song_id);
-    const row = sqlite.prepare("SELECT cover_art FROM playlists WHERE id = ?").get(LOCAL_FIXED_PLAYLIST_ID) as any;
+    const ids = playlistSongIds();
+    const row = sqlite.prepare("SELECT cover_art FROM playlists WHERE id = ?").get(physicalId()) as any;
     // 若歌单内存在带封面的歌,封面必须来自歌单内歌曲;否则留空(不报错)
     const covered = ids.filter((id: string) => ["s10", "s20", "s30"].includes(id));
     if (covered.length > 0) {

@@ -62,6 +62,7 @@ const MANIFEST = {
   version: "1.0.0",
   type: "recommender",
   capabilities: ["dailyPlaylist"],
+  playlistPolicy: "shared-source",
   configSchema: [],
   permissions: [
     "net", "storage", "songs:read", "songs:write",
@@ -120,7 +121,9 @@ function seedSong(id: string, extra: any = {}) {
 function seedPlaylist(id: string, extra: any = {}) {
   db.delete(playlistSongs).where(eq(playlistSongs.playlistId, id)).run();
   db.delete(playlists).where(eq(playlists.id, id)).run();
-  db.insert(playlists).values({ id, name: id, ownerId: "u-b29", isPublic: 1, ...extra } as any).run();
+  // shared-source 歌单归属系统用户(与宿主桥结果校验一致)
+  const sysOwner = (sqlite.prepare("SELECT id FROM users WHERE is_admin = 1 LIMIT 1").get() as any)?.id || "u-b29";
+  db.insert(playlists).values({ id, name: id, ownerId: sysOwner, isPublic: 1, ...extra } as any).run();
 }
 
 beforeAll(async () => {
@@ -444,8 +447,9 @@ describe("host.playlists 只读接口", () => {
       { playlistId: "pl-b29-read", songId: "f-1", position: 0, playable: 1 },
       { playlistId: "pl-b29-read", songId: "f-2", position: 1, playable: 0 },
     ] as any).run();
-    seedPlaylist("pl-b29-list-a", { name: "A" });
-    seedPlaylist("pl-b29-list-b", { name: "B" });
+    // list() 新口径只返回插件托管/共享视图(source_plugin 非空或 plugin_logical_id 非空)
+    seedPlaylist("pl-b29-list-a", { name: "A", sourcePlugin: PLUG_ID });
+    seedPlaylist("pl-b29-list-b", { name: "B", sourcePlugin: PLUG_ID });
   });
 
   it("get 返回歌单本体 + 按 position 排序的条目", async () => {
@@ -468,6 +472,9 @@ describe("host.playlists 只读接口", () => {
     expect(picked.map((r) => r.id).sort()).toEqual(["pl-b29-list-a", "pl-b29-list-b"]);
     expect(Object.keys(picked[0])).toContain("song_count"); // 裸 SQL 列,不带 drizzle 驼峰别名
     expect((picked[0] as any).entries).toBeUndefined();
+    expect(picked[0]).toHaveProperty("plugin_logical_id");
+    expect(picked[0]).toHaveProperty("user_scoped");
+    expect(picked[0]).toHaveProperty("protected");
   });
 
   it("findBySource 按 (source_platform, external_id) 精确去重", async () => {
@@ -535,25 +542,22 @@ describe("host.playlists 写接口 / 封面兜底", () => {
     expect(row.coverArt).toBeFalsy(); // 回退:找不到可用封面 → 清空,不留旧值
   });
 
-  it("仍有外部条目时触发后台 auto-match(失败只记日志,不影响返回结果)", async () => {
-    H.bgMatchCalls.length = 0;
-    H.bgMatch = async () => { throw new Error("后台匹配炸了"); };
+  it("仍有外部条目时写待匹配 job(由主进程 worker 消费,不在本进程跑匹配)", async () => {
     seedPlaylist("pl-b29-bg");
+    sqlite.prepare("DELETE FROM plugin_auto_match_jobs WHERE playlist_id = ?").run("pl-b29-bg");
     const row: any = await kitEnv().playlists.upsert("pl-b29-bg", {
       name: "BG",
       entries: [{ externalSongId: "e8", externalTitle: "外", externalArtist: "人", externalDuration: 1000 }],
     });
     expect(row).toBeTruthy();
-    expect(H.bgMatchCalls).toContain("pl-b29-bg");
-    await new Promise((r) => setTimeout(r, 30)); // 让 fire-and-forget 的 catch 跑完
+    expect((sqlite.prepare("SELECT COUNT(*) AS n FROM plugin_auto_match_jobs WHERE playlist_id = ?").get("pl-b29-bg") as any).n).toBe(1);
   });
 
-  it("全本地可播条目则不触发 auto-match(省一轮无效重扫)", async () => {
-    H.bgMatchCalls.length = 0;
-    H.bgMatch = async () => { throw new Error("不应被调用"); };
+  it("全本地可播条目则不写待匹配 job(省一轮无效重扫)", async () => {
     seedPlaylist("pl-b29-nobg");
+    sqlite.prepare("DELETE FROM plugin_auto_match_jobs WHERE playlist_id = ?").run("pl-b29-nobg");
     await kitEnv().playlists.upsert("pl-b29-nobg", { name: "NB", entries: [{ songId: "w-1" }] });
-    expect(H.bgMatchCalls).not.toContain("pl-b29-nobg");
+    expect((sqlite.prepare("SELECT COUNT(*) AS n FROM plugin_auto_match_jobs WHERE playlist_id = ?").get("pl-b29-nobg") as any).n).toBe(0);
   });
 });
 

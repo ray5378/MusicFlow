@@ -74,11 +74,28 @@ export function invalidateAuthCaches(): void {
   userCache.clear();
 }
 
+/** 认证成功统一收口:set user + 节流更新 last_active_at(用户活跃度,供每日任务活跃用户过滤)。
+ *  同一用户 1 小时最多写一次 DB;写失败绝不阻断认证;不缓存失败(下小时还能重试)。 */
+const LAST_ACTIVE_UPDATE_MS = 60 * 60 * 1000;
+const lastActiveStamp = new Map<string, number>();
+function authSuccess(c: Context, user: AuthUser, next: Next): Promise<void> | void {
+  c.set("user", user);
+  try {
+    const now = Date.now();
+    const last = lastActiveStamp.get(user.id) ?? 0;
+    if (now - last >= LAST_ACTIVE_UPDATE_MS) {
+      lastActiveStamp.set(user.id, now);
+      db.update(users).set({ lastActiveAt: new Date(now).toISOString() }).where(eq(users.id, user.id)).run();
+    }
+  } catch { /* 活跃度更新失败不影响认证 */ }
+  return next();
+}
+
 export async function authMiddleware(c: Context, next: Next) {
   const apiKey = c.req.header("X-API-Key");
   if (apiKey) {
     const user = await authenticateApiKey(apiKey);
-    if (user) { c.set("user", user); return next(); }
+    if (user) { return authSuccess(c, user, next); }
   }
 
   // Bearer token: first try JWT, then fall back to a long-lived API key.
@@ -96,7 +113,7 @@ export async function authMiddleware(c: Context, next: Next) {
       // Not a valid JWT — fall through to API-key check below.
     }
     if (!user) user = await authenticateApiKey(token);
-    if (user) { c.set("user", user); return next(); }
+    if (user) { return authSuccess(c, user, next); }
   }
 
   // mf_token cookie:封面等 <img> 请求无法自带 Authorization 头,登录后前端把 JWT
@@ -109,7 +126,7 @@ export async function authMiddleware(c: Context, next: Next) {
       const payload = jwt.verify(decodeURIComponent(cookieToken), JWT_SECRET) as any;
       user = await getUserById(payload.uid || payload.sub);
     } catch {}
-    if (user) { c.set("user", user); return next(); }
+    if (user) { return authSuccess(c, user, next); }
   }
 
   const ndAuth = c.req.header("X-ND-Authorization");
@@ -121,7 +138,7 @@ export async function authMiddleware(c: Context, next: Next) {
       user = await getUserById(payload.uid || payload.sub);
     } catch {}
     if (!user) user = await authenticateApiKey(token);
-    if (user) { c.set("user", user); return next(); }
+    if (user) { return authSuccess(c, user, next); }
   }
 
   // Read OpenSubsonic auth params from query string OR form body (MA/libopensonic POSTs form data)
@@ -136,11 +153,11 @@ export async function authMiddleware(c: Context, next: Next) {
   const p = getParam("p");
   if (u && t && s) {
     const user = await authenticateOpenSubsonic(u, t, s);
-    if (user) { c.set("user", user); return next(); }
+    if (user) { return authSuccess(c, user, next); }
   }
   if (u && p) {
     const user = await authenticateLegacy(u, p);
-    if (user) { c.set("user", user); return next(); }
+    if (user) { return authSuccess(c, user, next); }
   }
 
   // HTTP Basic (RFC 7617): `Authorization: Basic base64(user:pass)`。
@@ -160,7 +177,7 @@ export async function authMiddleware(c: Context, next: Next) {
     const sep = decoded.indexOf(":");
     if (sep > 0) {
       const user = await authenticateLegacy(decoded.slice(0, sep), decoded.slice(sep + 1));
-      if (user) { c.set("user", user); return next(); }
+      if (user) { return authSuccess(c, user, next); }
     }
   }
 
@@ -173,10 +190,10 @@ export async function authMiddleware(c: Context, next: Next) {
     try {
       const payload = jwt.verify(tokenParam, JWT_SECRET) as any;
       const user = await getUserById(payload.uid || payload.sub);
-      if (user) { c.set("user", user); return next(); }
+      if (user) { return authSuccess(c, user, next); }
     } catch {}
     const user = await authenticateApiKey(tokenParam);
-    if (user) { c.set("user", user); return next(); }
+    if (user) { return authSuccess(c, user, next); }
   }
 
   // D26:落一条**可诊断**的现场,密钥/口令一律不落日志。

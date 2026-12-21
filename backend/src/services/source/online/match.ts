@@ -17,6 +17,9 @@ import { importOnlineSong, importOnlineSongs } from "./service.js";
 import { passesImportGate } from "./importGate.js";
 import { getSearchFallbackConfig, type SearchFallbackConfig } from "./searchFallback.js";
 import { isSearchNegativeCached, markSearchNegative, clearSearchNegativeCache } from "./searchNegativeCache.js";
+// 阶段 4B:跨用户副本/跨轮次共享的在线匹配结果缓存。scope 含候选链配置指纹,
+// 音源/匹配插件配置变更即失效;只缓存 matched/no-match,error 不缓存。
+import { matchCacheScope, sharedMatchKey, getSharedMatch, setSharedMatch } from "../../smartShuffle/matchSharedCache.js";
 
 export interface MatchTarget {
   entryId: number;
@@ -433,6 +436,8 @@ export async function matchUnmatchedPlaylistEntries(
   // 只发一次真实在线搜索,后续命中直接沿用 first 结果(截断重复网络往返 + 打分 CPU)。
   // 注意:平台 id 直通已废除——所有条目(含带 source:id 的)一律搜索 + 门禁交叉比对。
   const searchCache = new Map<string, SearchMatchCache>();
+  // 跨副本/跨轮次共享缓存 scope:候选链配置指纹,配置变更即失效(不复用旧结果)。
+  const sharedScope = matchCacheScope(candidates ?? [{ providerId, config, provider }]);
   let searchedSinceSleep = 0;
   // 连续搜索异常熔断:同一轮里连续 N 条都抛错(上游宕机/超时/429)时,剩余条目直接
   // 标记 error 跳过,不再逐条等超时;不写负缓存,下一轮仍会重试。
@@ -480,15 +485,25 @@ export async function matchUnmatchedPlaylistEntries(
         continue;
       }
 
+      // 跨副本/跨轮次共享缓存:先按曲目键查,命中直接复用(matched/no-match 均可),
+      // 不再打在线源。force(bypassNegativeCache)时跳过,保证手动刷新真重搜。
+      const sharedKey = sharedMatchKey(sharedScope, target);
+      const sharedHit = opts?.bypassNegativeCache ? undefined : getSharedMatch(sharedScope, sharedKey);
       let m: SearchBestResult;
-      try {
-        m = await searchBestMatchWithFallback(
-          cands,
-          target,
-          searchCache,
-        );
-      } catch (e: any) {
-        m = { entryId: target.entryId, title: target.title, status: "error", message: `在线搜索异常:${e?.message || e}` };
+      if (sharedHit) {
+        m = { entryId: target.entryId, title: target.title, status: sharedHit.status, best: sharedHit.best, score: sharedHit.score, message: sharedHit.message };
+      } else {
+        try {
+          m = await searchBestMatchWithFallback(
+            cands,
+            target,
+            searchCache,
+          );
+          // error 不写共享缓存(瞬时故障不放大);setSharedMatch 内部也会再挡一道。
+          setSharedMatch(sharedScope, sharedKey, { status: m.status, best: m.best, score: m.score, message: m.message });
+        } catch (e: any) {
+          m = { entryId: target.entryId, title: target.title, status: "error", message: `在线搜索异常:${e?.message || e}` };
+        }
       }
       if (m.status === "error") consecutiveSearchErrors++;
       else consecutiveSearchErrors = 0;

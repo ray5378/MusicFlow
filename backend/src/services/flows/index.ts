@@ -420,12 +420,15 @@ async function runInternal(flowId: string, baseUrl: string): Promise<void> {
         }
         case "content": {
           if (activeTargets.size === 0) throw new Error("播放内容节点执行时无在线目标(请把目标设备/组节点放在播放内容之前)");
-          // 固定推荐歌单(今日漫游/今日推荐/本地推荐)自愈:缺失或暂无内容时自动生成。
+          // 固定推荐歌单(今日漫游/今日推荐/本地推荐/类合等)自愈:按流程 owner 解析
+          // 到其用户级物理副本,缺失或暂无内容时进程内直调插件钩子生成。
+          let ensuredPlaylistId: string | null = null;
           if (node.contentType === "playlist" && isFixedRecommendPlaylist(node.id)) {
-            const ensure = await ensureHomePlaylist(node.id);
+            const ensure = await ensureHomePlaylist(node.id, flow.ownerUserId);
             if (!ensure.ok) throw new Error(`推荐歌单「${node.name || node.id}」未就绪:${ensure.reason || "生成失败"}`);
+            ensuredPlaylistId = ensure.physicalId || null;
           }
-          const resolved = await resolveContentSongs(node.contentType || "playlist", node.id);
+          const resolved = await resolveContentSongs(node.contentType || "playlist", ensuredPlaylistId || node.id);
           if (!resolved || resolved.rows.length === 0) {
             throw new Error(`内容解析失败:${node.name ? `「${node.name}」` : "所选内容"}无可播放歌曲`);
           }

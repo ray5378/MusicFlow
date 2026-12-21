@@ -305,13 +305,14 @@ describe("收藏与评分", () => {
 });
 
 describe("scrobble 与播放队列", () => {
-  it("scrobble 记历史(10 分钟内同曲去重)并累加 playCount", async () => {
+  it("scrobble 记历史(10 分钟内同曲去重):只刷新 played_at,playCount 仅新插入 +1", async () => {
     await get("/rest/scrobble?id=s1");
     await get("/rest/scrobble?id=s1");
     const hist = db.select().from(playHistory).all();
     expect(hist.length).toBe(1);
     const song = db.select().from(songs).where(eq(songs.id, "s1")).get();
-    expect(song?.playCount).toBe(2);
+    // 阶段 5:窗口内重复只刷新 played_at,playCount 不重复累加(修正旧实现每次 +1)。
+    expect(song?.playCount).toBe(1);
   });
 
   it("savePlayQueue / getPlayQueue 持久化", async () => {
@@ -320,6 +321,34 @@ describe("scrobble 与播放队列", () => {
     expect(sr(r)?.playQueue?.entry?.length).toBe(2);
     expect(sr(r)?.playQueue?.current).toBe("s1");
     expect(sr(r)?.playQueue?.username).toBe("alice");
+  });
+
+  it("/rest/stream 出流即记历史(服务端出流,不采信设备上报);prefetch 预取不记", async () => {
+    // 造一首有真实本地文件的歌,让出流链路真正走到 noteStreamPlay(确认有源才记)。
+    const fs = await import("node:fs");
+    const p = "/tmp/mf-stream-hist.mp3";
+    fs.writeFileSync(p, Buffer.alloc(2048, 0xff));
+    db.insert(songs).values({ id: "s-stream", title: "Stream Song", duration: 10, path: `l:src:${p}`, suffix: "mp3", type: "local" }).onConflictDoNothing().run();
+    await db.delete(playHistory).run();
+
+    // 服务端出流那一刻就知道「出了哪首歌给哪个用户」→ 按认证用户记,不看设备进度。
+    await get("/rest/stream?id=s-stream&format=raw");
+    const hist1 = db.select().from(playHistory).all() as any[];
+    expect(hist1.length).toBe(1);
+    expect(hist1[0].songId).toBe("s-stream");
+    expect(hist1[0].userId).toBe("u1");
+    // 同一首被重复出流(seek 重拉/投屏重投)→ 10min 窗口内只刷新,playCount 不重复 +1。
+    await get("/rest/stream?id=s-stream&format=raw");
+    expect((db.select().from(playHistory).all() as any[]).length).toBe(1);
+    expect((db.select().from(songs).where(eq(songs.id, "s-stream")).get() as any).playCount).toBe(1);
+    // 预取不算播放。
+    await db.delete(playHistory).run();
+    await get("/rest/stream?id=s-stream&format=raw&prefetch=1");
+    expect((db.select().from(playHistory).all() as any[]).length).toBe(0);
+    // 清理本用例造的歌曲,避免 sequence.shuffle 下污染 search3 全量计数等其它用例。
+    await db.delete(playHistory).run();
+    await db.delete(songs).where(eq(songs.id, "s-stream")).run();
+    fs.unlinkSync(p);
   });
 });
 

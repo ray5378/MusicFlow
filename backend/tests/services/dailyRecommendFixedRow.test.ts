@@ -59,6 +59,7 @@ vi.mock("../../src/plugins/registry.js", async (importOriginal) => {
 
 import { sqlite, db, initDatabase } from "../../src/db/index.js";
 import { songs } from "../../src/db/schema.js";
+import { physicalPlaylistId } from "../../src/services/smartShuffle/userPlaylists.js";
 import {
   DAILY_TAG,
   FIXED_TODAY_ID,
@@ -95,8 +96,12 @@ function addPool(sourceType: string, sourceId: string) {
     .run(sourceType, sourceId, "", "u-pool", new Date().toISOString());
 }
 
+function todayPhysicalId() {
+  return physicalPlaylistId(FIXED_TODAY_ID, "u-pool");
+}
+
 function todayRow() {
-  return sqlite.prepare("SELECT * FROM playlists WHERE id = ?").get(FIXED_TODAY_ID) as Any;
+  return sqlite.prepare("SELECT * FROM playlists WHERE id = ?").get(todayPhysicalId()) as Any;
 }
 
 beforeAll(() => {
@@ -112,6 +117,15 @@ beforeEach(() => {
   for (const t of ["playlist_songs", "user_favorite_songs", "recommend_pool", "playlists", "songs"]) {
     sqlite.prepare(`DELETE FROM ${t}`).run();
   }
+  // 仅 u-pool 活跃,生成聚合遍历落在这位用户上(每用户物理副本口径)
+  sqlite.prepare("UPDATE users SET is_active = 0").run();
+  sqlite.prepare("UPDATE users SET is_active = 1, last_active_at = ?, created_at = ? WHERE id = ?").run(
+    new Date().toISOString(),
+    new Date().toISOString(),
+    "u-pool",
+  );
+  sqlite.prepare("DELETE FROM plugin_playlist_user_state").run();
+  sqlite.prepare("DELETE FROM plugin_playlist_snapshots").run();
   setPluginRow("{}", 1);
   f.getPluginConfig.mockReturnValue(null);
   f.importPlaylistFromUrl.mockRejectedValue(new Error("network down"));
@@ -175,11 +189,15 @@ describe("「每日推荐」固定行 —— 换内容不换行", () => {
     await generateDailyPlaylist(new Date("2026-12-01T04:00:00"));
     const row = todayRow();
     expect(row).toBeTruthy();
-    expect(row.id).toBe(FIXED_TODAY_ID);
+    expect(row.id).toBe(todayPhysicalId());
     expect(row.name).toBe("每日推荐");
-    // source_platform='mixed' + sync_enabled=0:它是本地聚合歌单,
-    // 绝不能被歌单自动同步当成「导入歌单」去回拉远程源。
-    expect(row.source_platform).toBe("mixed");
+    // 每用户物理副本:owner=userId / is_public=0 / plugin_logical_id=<逻辑 id>,
+    // 副本字段归零(source_platform='' / source_url=NULL / sync_enabled=0 / favorite=0)。
+    expect(row.owner_id).toBe("u-pool");
+    expect(row.is_public).toBe(0);
+    expect(row.plugin_logical_id).toBe(FIXED_TODAY_ID);
+    expect(row.source_platform).toBe("");
+    expect(row.source_url).toBeNull();
     expect(row.sync_enabled).toBe(0);
     expect(row.cover_art).toBeNull();
     // comment 里带插件标记 + 当天日期:这是「今天已生成过」的唯一判据
@@ -211,7 +229,7 @@ describe("「每日推荐」固定行 —— 换内容不换行", () => {
     await generateDailyPlaylist(new Date("2026-12-04T04:00:00"));
     await generateDailyPlaylist(new Date("2026-12-05T04:00:00"), { force: true });
     await generateDailyPlaylist(new Date("2026-12-06T04:00:00"), { force: true });
-    const n = sqlite.prepare("SELECT COUNT(*) AS n FROM playlists WHERE id = ?").get(FIXED_TODAY_ID) as Any;
+    const n = sqlite.prepare("SELECT COUNT(*) AS n FROM playlists WHERE id = ?").get(todayPhysicalId()) as Any;
     expect(n.n).toBe(1);
   });
 });

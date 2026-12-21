@@ -144,4 +144,41 @@ describe("DELETE /v1/users/:id 清理用户私有状态与凭据", () => {
     // 用户行本身仍然删掉了
     expect(sqlite.prepare("SELECT id FROM users WHERE id = ?").get(UID)).toBeUndefined();
   });
+
+  it("队列归属清理(device_queues/group_queues owner_user_id 置空) + 自建歌单被他人收藏/有学习进度时不阻删", async () => {
+    const UID = "u-queueowner";
+    const OTHER = "u-otherfav";
+    makeUser(UID, "queueowner");
+    makeUser(OTHER, "otherfav");
+    const now = new Date().toISOString();
+    // 投屏队列 + 组队列归属该用户(队列是共享资源,保留,仅清归属)
+    sqlite.prepare(
+      "INSERT INTO device_queues (device_id, items_json, current_index, play_mode, is_active, owner_user_id, updated_at) VALUES (?,?,?,?,?,?,?)",
+    ).run(`dev-${UID}`, "[]", 0, "shuffle", 1, UID, now);
+    sqlite.prepare(
+      "INSERT INTO group_queues (group_id, items_json, current_index, play_mode, is_active, owner_user_id, updated_at) VALUES (?,?,?,?,?,?,?)",
+    ).run(`grp-${UID}`, "[]", 0, "shuffle", 1, UID, now);
+    // 该用户的自建歌单被另一用户收藏 + 有学习进度(FK 引用,不先清会 FK 约束失败)
+    const PID = `pl-own-${UID}`;
+    sqlite.prepare("INSERT INTO playlists (id, name, owner_id, is_public, created_at, updated_at) VALUES (?,?,?,?,?,?)")
+      .run(PID, "我的歌单", UID, 1, now, now);
+    sqlite.prepare("INSERT INTO playlist_favorites (user_id, playlist_id) VALUES (?,?)").run(OTHER, PID);
+    sqlite.prepare("INSERT INTO songs (id, title, path) VALUES (?,?,?)").run(`song-${UID}`, "t", "/tmp/t.mp3");
+    sqlite.prepare("INSERT INTO study_playlist_progress (user_id, playlist_id, song_id) VALUES (?,?,?)")
+      .run(OTHER, PID, `song-${UID}`);
+
+    const r = await call("DELETE", `/v1/users/${UID}`);
+    expect(r.status).toBe(200);
+    // 队列保留,归属置空
+    expect(sqlite.prepare("SELECT owner_user_id FROM device_queues WHERE device_id = ?").get(`dev-${UID}`))
+      .toEqual({ owner_user_id: null });
+    expect(sqlite.prepare("SELECT owner_user_id FROM group_queues WHERE group_id = ?").get(`grp-${UID}`))
+      .toEqual({ owner_user_id: null });
+    // 自建歌单与其引用行清干净
+    expect(sqlite.prepare("SELECT id FROM playlists WHERE id = ?").get(PID)).toBeUndefined();
+    expect(sqlite.prepare("SELECT COUNT(*) AS c FROM playlist_favorites WHERE playlist_id = ?").get(PID)).toEqual({ c: 0 });
+    expect(sqlite.prepare("SELECT COUNT(*) AS c FROM study_playlist_progress WHERE playlist_id = ?").get(PID)).toEqual({ c: 0 });
+    // 其它用户不受影响
+    expect(sqlite.prepare("SELECT id FROM users WHERE id = ?").get(OTHER)).toBeTruthy();
+  });
 });

@@ -8,10 +8,13 @@ import { registerBuiltinPlugins } from "../../src/plugins/builtins.js";
 import {
   generateRandomSongsPlaylist,
   maybeRefreshRandomSongs,
+  randomPlaylistIdFor,
   RANDOM_PLAYLIST_ID,
   RANDOM_PLUGIN_ID,
   DEFAULT_SONG_COUNT,
 } from "../../src/services/plugin/randomSongs.js";
+
+let uid = "";
 
 function seedSongs(n: number) {
   const ins = sqlite.prepare("INSERT INTO songs (id, title, artist, album, duration, path, suffix, type, created_at) VALUES (?,?,?,?,?,?,?,?,?)");
@@ -21,7 +24,7 @@ function seedSongs(n: number) {
 }
 
 function playlistSongIds(): string[] {
-  return (sqlite.prepare("SELECT song_id FROM playlist_songs WHERE playlist_id = ? ORDER BY position").all(RANDOM_PLAYLIST_ID) as any[]).map(r => r.song_id);
+  return (sqlite.prepare("SELECT song_id FROM playlist_songs WHERE playlist_id = ? ORDER BY position").all(randomPlaylistIdFor(uid)) as any[]).map(r => r.song_id);
 }
 
 beforeAll(() => {
@@ -33,6 +36,13 @@ beforeAll(() => {
       "INSERT INTO users (id, username, password, salt, subsonic_salt, pass_enc, is_admin, is_active, email, created_at, updated_at) VALUES ('u1','admin','','s','ss','',1,1,'a@b.c',?,?)",
     ).run(new Date().toISOString(), new Date().toISOString());
   }
+  uid = (sqlite.prepare("SELECT id FROM users WHERE is_admin=1 LIMIT 1").get() as any).id;
+  // 活跃用户判据按 last_active_at/created_at 7 天内;测试库默认 admin 可能创建于更早,这里刷新为活跃
+  sqlite.prepare("UPDATE users SET is_active = 1, last_active_at = ?, created_at = ? WHERE id = ?").run(
+    new Date().toISOString(),
+    new Date().toISOString(),
+    uid,
+  );
   seedSongs(100);
 });
 
@@ -44,9 +54,13 @@ describe("randomSongs 插件", () => {
     expect(r!.skipped).toBe(false);
     expect(r!.total).toBe(DEFAULT_SONG_COUNT);
 
-    const pl = sqlite.prepare("SELECT * FROM playlists WHERE id = ?").get(RANDOM_PLAYLIST_ID) as any;
+    const physicalId = randomPlaylistIdFor(uid);
+    const pl = sqlite.prepare("SELECT * FROM playlists WHERE id = ?").get(physicalId) as any;
     expect(pl).toBeTruthy();
     expect(pl.name).toBe("随机歌曲");
+    expect(pl.owner_id).toBe(uid);
+    expect(pl.plugin_logical_id).toBe(RANDOM_PLAYLIST_ID);
+    expect(pl.is_public).toBe(0);
     expect(pl.song_count).toBe(DEFAULT_SONG_COUNT);
 
     const ids = playlistSongIds();
@@ -79,16 +93,18 @@ describe("randomSongs 插件", () => {
     expect(playlistSongIds().length).toBe(10);
   });
 
-  it("惰性刷新:刚生成后不重建;改写 refreshMinutes 后重建内容变化", () => {
-    // 置为 1 分钟刷新间隔,并先生成一次(updated_at=now)→ 距上次生成 < 1 分钟,不触发。
+  it("惰性刷新:刚生成后不重建;超过刷新间隔后重建", () => {
+    // 置为 1 分钟刷新间隔,并先生成一次(state.last_generated_at=now)→ 未到期,不触发。
     sqlite.prepare("UPDATE plugins SET config = ? WHERE name = ?").run(JSON.stringify({ count: 20, refreshMinutes: 1 }), RANDOM_PLUGIN_ID);
     generateRandomSongsPlaylist();
-    const triggered = maybeRefreshRandomSongs();
+    const triggered = maybeRefreshRandomSongs(uid);
     expect(triggered).toBe(false);
 
-    // 强制把上次生成时间改为很久以前 → 触发重建。
-    sqlite.prepare("UPDATE playlists SET updated_at = ? WHERE id = ?").run(new Date(Date.now() - 2 * 60_000).toISOString(), RANDOM_PLAYLIST_ID);
-    const triggered2 = maybeRefreshRandomSongs();
+    // 把该用户状态表的 last_generated_at 改为很久以前 → 触发重建(不看 playlists.updated_at)
+    sqlite
+      .prepare("UPDATE plugin_playlist_user_state SET last_generated_at = ? WHERE logical_id = ? AND user_id = ?")
+      .run(new Date(Date.now() - 2 * 60_000).toISOString(), RANDOM_PLAYLIST_ID, uid);
+    const triggered2 = maybeRefreshRandomSongs(uid);
     expect(triggered2).toBe(true);
     expect(playlistSongIds().length).toBe(20);
   });

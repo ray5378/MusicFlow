@@ -14,6 +14,8 @@ import { getLyricsForSongId, getLyricsForSong, lrcToStructured } from "../../ser
 import { notifyScrobble, dedupeScrobbleDispatch, dedupePlayDispatch } from "../../plugins/scrobblers.js";
 import { getPlaylistCover, cacheRemoteCover, clearPlaylistCoverCache, resolveCoverFile } from "../../services/playlistCover.js";
 import { deletePlaylistCascade } from "../../services/playlistDelete.js";
+import { recordPlay } from "../../services/playHistory.js";
+import { resolvePlaylistForActor } from "../../services/smartShuffle/userPlaylists.js";
 import { fetchCoverForSong } from "../../services/covers.js";
 import { isImportedPlaylist, isPluginSyncPlaylist } from "../../utils/playlist.js";
 import { songSourceInfo, attachGroupSources, resolveSongCover } from "../../utils/songSource.js";
@@ -1101,14 +1103,17 @@ restRoutes.get("/getPlaylists", permMiddleware(PERM.PLAYLIST_VIEW), (c) => {
   // Visibility: admin sees all; others see their own + public + 导入/插件歌单
   // (sourceUrl 非空,音乐库内容对所有用户开放)。Pushed to SQL,
   // and the daily-recommend-first ordering is expressed as a CASE + recency.
+  const legacyHidden = sql`NOT (COALESCE(${playlists.sourcePlugin}, '') = 'keyword-roam' AND COALESCE(${playlists.pluginLogicalId}, '') = '')`;
   const where = user?.isAdmin
     ? and(
         eq(playlists.kind, "music"),
-        sql`COALESCE(${playlists.sourcePlugin}, '') != 'keyword-roam'`,
+        legacyHidden,
+        // 管理员列表仅自己副本 + 全部非副本歌单(不暴露他人插件副本)。
+        sql`(COALESCE(${playlists.pluginLogicalId}, '') = '' OR ${playlists.ownerId} = ${user?.id ?? ""})`,
       )
     : and(
         eq(playlists.kind, "music"),
-        sql`COALESCE(${playlists.sourcePlugin}, '') != 'keyword-roam'`,
+        legacyHidden,
         or(
           eq(playlists.isPublic, 1),
           eq(playlists.ownerId, user?.id ?? ""),
@@ -1132,18 +1137,23 @@ restRoutes.get("/getPlaylists", permMiddleware(PERM.PLAYLIST_VIEW), (c) => {
   const size = parseInt(getParam(c, "size") || "0", 10) || 0;
   const base = db.select().from(playlists).where(whereAll).orderBy(dailyOrder, desc(recency));
   const page = size > 0 ? base.limit(size).offset(offset).all() : base.all();
-  return c.json(ok({ playlists: { total, playlist: page.map(p => ({ id: p.id, name: p.name, owner: p.ownerId, public: !!p.isPublic, created: p.createdAt || new Date().toISOString(), changed: p.updatedAt || new Date().toISOString(), songCount: p.songCount || 0, duration: p.duration || 0, coverArt: `pl-${p.id}`, comment: p.comment || "", isImported: !!p.sourceUrl, syncEnabled: !!p.syncEnabled, favorite: favIds.has(p.id), sourcePlatform: p.sourcePlatform || "" })) } }));
+  return c.json(ok({ playlists: { total, playlist: page.map(p => { const outId = p.pluginLogicalId || p.id; return { id: outId, name: p.name, owner: p.ownerId, public: !!p.isPublic, created: p.createdAt || new Date().toISOString(), changed: p.updatedAt || new Date().toISOString(), songCount: p.songCount || 0, duration: p.duration || 0, coverArt: `pl-${outId}`, comment: p.comment || "", isImported: !!p.sourceUrl, syncEnabled: !!p.syncEnabled, favorite: favIds.has(p.id), sourcePlatform: p.sourcePlatform || "" }; }) } }));
 });
 
-restRoutes.get("/getPlaylist", permMiddleware(PERM.PLAYLIST_VIEW), (c) => {
+restRoutes.get("/getPlaylist", permMiddleware(PERM.PLAYLIST_VIEW), async (c) => {
   const id = getParam(c, "id") || "";
   const user = c.get("user");
-  const playlist = db.select().from(playlists).where(eq(playlists.id, id)).get();
+  // 统一解析:插件托管逻辑 id(类合/固定推荐/漫游)按 actor 确保并取本人副本;普通歌单/物理 id 原样。
+  const resolved = await resolvePlaylistForActor(id, (user as any)?.id ?? null);
+  if (!resolved.ok || !resolved.row) return c.json(fail(70, "Playlist not found"));
+  const playlist = resolved.row;
   // 学习歌单不对第三方客户端开放(与音乐歌单严格分开)。
-  if (!playlist || playlist.kind === "study") return c.json(fail(70, "Playlist not found"));
+  if (playlist.kind === "study") return c.json(fail(70, "Playlist not found"));
+  const physicalId = playlist.id as string;
+  const outId = (playlist.pluginLogicalId as string) || physicalId;
   // 「随机歌曲」固定歌单惰性刷新:距上次生成超时则立即重建(毫秒级),客户端播完
   // 一轮再来读取时歌单必然已刷新好 → 消除「现场生成导致的空白等待」。
-  if (playlist.id === RANDOM_PLAYLIST_ID) maybeRefreshRandomSongs();
+  if (physicalId === RANDOM_PLAYLIST_ID || (playlist as any).pluginLogicalId === RANDOM_PLAYLIST_ID) maybeRefreshRandomSongs((user as any)?.id ?? null);
   // Private playlists are only visible to the owner (admins can view all).
   // 导入/插件歌单(sourceUrl 非空)属于音乐库内容,对所有登录用户开放。
   if (!playlist.isPublic && playlist.ownerId !== user?.id && !user?.isAdmin && !playlist.sourceUrl) {
@@ -1155,7 +1165,7 @@ restRoutes.get("/getPlaylist", permMiddleware(PERM.PLAYLIST_VIEW), (c) => {
   // stubs are NOT exposed to third-party clients (they cannot be streamed);
   // the web UI uses /rest/api/v1/playlists/:id/tracks to see the full list.
   const playableWhere = and(
-    eq(playlistSongs.playlistId, playlist.id),
+    eq(playlistSongs.playlistId, physicalId),
     eq(playlistSongs.playable, 1),
     isNotNull(playlistSongs.songId),
   );
@@ -1183,10 +1193,10 @@ restRoutes.get("/getPlaylist", permMiddleware(PERM.PLAYLIST_VIEW), (c) => {
     duration += song?.duration || 0;
   }
   return c.json(ok({ playlist: {
-    id: playlist.id, name: playlist.name, owner: playlist.ownerId, public: !!playlist.isPublic,
+    id: outId, name: playlist.name, owner: playlist.ownerId, public: !!playlist.isPublic,
     created: playlist.createdAt || new Date().toISOString(), changed: playlist.updatedAt || new Date().toISOString(),
     songCount: entryChildren.length, songTotal, duration,
-    coverArt: `pl-${playlist.id}`, comment: playlist.comment || "",
+    coverArt: `pl-${outId}`, comment: playlist.comment || "",
     sourcePlatform: playlist.sourcePlatform || "",
     isImported: isImportedPlaylist(playlist),
     pluginSynced: isPluginSyncPlaylist(playlist),
@@ -1245,13 +1255,21 @@ restRoutes.all("/createPlaylist", permMiddleware(PERM.PLAYLIST_MANAGE), async (c
 restRoutes.all("/updatePlaylist", permMiddleware(PERM.PLAYLIST_MANAGE), async (c) => {
   const user = c.get("user");
   const body = await parseBody(c);
-  const playlistId = (body.playlistId as string) || (body.id as string) || "";
-  if (!playlistId) return c.json(fail(10, "Missing playlistId"));
-  const playlist = db.select().from(playlists).where(eq(playlists.id, playlistId)).get();
-  if (!playlist) return c.json(fail(70, "Playlist not found"));
+  const rawPlaylistId = (body.playlistId as string) || (body.id as string) || "";
+  if (!rawPlaylistId) return c.json(fail(10, "Missing playlistId"));
+  const resolved = await resolvePlaylistForActor(rawPlaylistId, (user as any)?.id ?? null);
+  if (!resolved.ok || !resolved.row) return c.json(fail(70, "Playlist not found"));
+  const playlist = resolved.row;
+  const playlistId = playlist.id as string;
   // Only owner (or admin) can modify a playlist; others' public playlists are read-only
   if (playlist.ownerId !== user?.id && !user?.isAdmin) {
     return c.json(fail(50, "Not authorized to modify this playlist"));
+  }
+  // 插件托管副本:禁止改 name / comment / public / syncEnabled(仅允许曲目增删)。
+  if (playlist.pluginLogicalId) {
+    if (body.name !== undefined || body.comment !== undefined || body.public !== undefined || body.syncEnabled !== undefined) {
+      return c.json(fail(50, "插件托管的推荐歌单不可修改名称/备注/公开/同步,仅可增删曲目"));
+    }
   }
   const isImported = !!playlist.sourceUrl;
   // Imported playlists are read-only for tracks: track list follows the platform, sync via /sync
@@ -1259,10 +1277,12 @@ restRoutes.all("/updatePlaylist", permMiddleware(PERM.PLAYLIST_MANAGE), async (c
   if (isImported && wantsTrackEdit) {
     return c.json(fail(50, "导入歌单的曲目只读,请在原平台修改后同步"));
   }
-  if (body.name) db.update(playlists).set({ name: body.name as string, updatedAt: new Date().toISOString() }).where(eq(playlists.id, playlistId)).run();
-  if (body.comment !== undefined) db.update(playlists).set({ comment: String(body.comment), updatedAt: new Date().toISOString() }).where(eq(playlists.id, playlistId)).run();
-  if (body.public !== undefined) db.update(playlists).set({ isPublic: body.public ? 1 : 0, updatedAt: new Date().toISOString() }).where(eq(playlists.id, playlistId)).run();
-  if (body.syncEnabled !== undefined) db.update(playlists).set({ syncEnabled: body.syncEnabled ? 1 : 0, updatedAt: new Date().toISOString() }).where(eq(playlists.id, playlistId)).run();
+  if (!playlist.pluginLogicalId) {
+    if (body.name) db.update(playlists).set({ name: body.name as string, updatedAt: new Date().toISOString() }).where(eq(playlists.id, playlistId)).run();
+    if (body.comment !== undefined) db.update(playlists).set({ comment: String(body.comment), updatedAt: new Date().toISOString() }).where(eq(playlists.id, playlistId)).run();
+    if (body.public !== undefined) db.update(playlists).set({ isPublic: body.public ? 1 : 0, updatedAt: new Date().toISOString() }).where(eq(playlists.id, playlistId)).run();
+    if (body.syncEnabled !== undefined) db.update(playlists).set({ syncEnabled: body.syncEnabled ? 1 : 0, updatedAt: new Date().toISOString() }).where(eq(playlists.id, playlistId)).run();
+  }
 
   // Remove by song index (OpenSubsonic: songIndexToRemove, zero-based positions)
   const indicesToRemove: number[] = toIdArray(body.songIndexToRemove).map(x => parseInt(x)).filter(n => !isNaN(n));
@@ -1306,6 +1326,7 @@ restRoutes.all("/deletePlaylist", permMiddleware(PERM.PLAYLIST_MANAGE), async (c
   if (isFixedRecommendPlaylist(id)) return c.json(fail(10, "固定推荐歌单(今日/本地/漫游)由插件每日重建,不可删除"));
   const playlist = db.select().from(playlists).where(eq(playlists.id, id)).get();
   if (!playlist) return c.json(fail(70, "Playlist not found"));
+  if (playlist.pluginLogicalId) return c.json(fail(10, "插件托管的推荐歌单由插件每日重建,不可删除"));
   // Only owner (or admin) can delete; others' public playlists are read-only
   if (playlist.ownerId !== user?.id && !user?.isAdmin) {
     return c.json(fail(50, "Not authorized to delete this playlist"));
@@ -1537,10 +1558,8 @@ restRoutes.get("/getStarred2", permMiddleware(PERM.FAVORITES_MANAGE), (c) => {
 
 // ==================== Scrobble ====================
 
-// 播放历史去重窗口:同一用户同一首歌 10 分钟内重复播放,只保留最新的一次记录
-// (UPDATE played_at 刷新,不新增行)。用 DB 查询实现,重启不丢状态,替代旧的
-// 10 秒内存 Map 去重。songs.playCount 仍按真实播放次数累加。
-const HISTORY_DEDUPE_WINDOW_MS = 10 * 60 * 1000; // 10 分钟
+// 播放历史写入与去重统一在 services/playHistory.recordPlay(10min 窗口只刷新
+// played_at,playCount 仅新插入 +1),设备/投屏结算与 /rest/scrobble 共用同一口径。
 
 // 播放记录上报。Subsonic/OpenSubsonic 规范是 **GET**;客户端实现里则两种都有
 // (Web 前端与多数第三方客户端用 GET,MusicFlow-client ≤v5.0.1 用 POST)。
@@ -1557,17 +1576,9 @@ restRoutes.on(["GET", "POST"], "/scrobble", permMiddleware(PERM.HISTORY_MANAGE),
   if (!songRow || songRow.kind === "study") return c.json(ok());
   const submission = (getParam(c, "submission") || "true") !== "false";
   if (submission) {
-    const windowStart = new Date(Date.now() - HISTORY_DEDUPE_WINDOW_MS).toISOString();
-    // 10 分钟内已有同一首歌 → 只刷新播放时间(保留最新一次);否则插入新记录。
-    const existing = db.select({ id: playHistory.id }).from(playHistory)
-      .where(and(eq(playHistory.userId, user.id), eq(playHistory.songId, id), gt(playHistory.playedAt, windowStart)))
-      .get();
-    if (existing) {
-      db.update(playHistory).set({ playedAt: nowIso }).where(eq(playHistory.id, existing.id)).run();
-    } else {
-      db.insert(playHistory).values({ userId: user.id, songId: id, playedAt: nowIso }).run();
-    }
-    db.update(songs).set({ playCount: sql`${songs.playCount} + 1` }).where(eq(songs.id, id)).run();
+    // 统一走 recordPlay:同用户同曲 10 分钟窗口只刷新 played_at,playCount 仅新插入 +1
+    // (修正旧实现窗口内重复也 +1 的问题);学习音频由 recordPlay 内部跳过。
+    recordPlay(user.id, id, { trigger: "scrobble" });
   }
   // Dispatch to enabled scrobbler plugins (Last.fm / ListenBrainz / ...).
   // Fire-and-forget: a scrobbler failure must never break the request, and the
@@ -2829,6 +2840,17 @@ restRoutes.get("/stream", permMiddleware(PERM.LIBRARY_STREAM), async (c) => {
   // 客户端静默放弃并回退在线流;不排队、不拼 flow 队列、不写边播边测/播放统计。
   const prefetch = getParam(c, "prefetch") === "1";
 
+  // 播放历史由服务端出流记录(用户 2026-12-21 纠偏:不采信设备侧进度上报)。
+  // web / 客户端 / MA 三类认证拉流都走本端点(MA 每播一首都带 format=raw 请求这里),
+  // 出流那一刻服务端就知道「出了哪首歌给哪个用户」→ 直接记。prefetch 预取不算播放;
+  // seek 重拉 / Range 多次请求 / 同一首被重复出流由 recordPlay 的 10min 窗口吸收。
+  // 只在确认有可出流源(input 就绪)后调用,文件缺失/无源等失败不改历史。
+  const noteStreamPlay = () => {
+    if (prefetch) return;
+    const streamUser = c.get("user");
+    if (streamUser?.id) recordPlay(streamUser.id, song.id, { trigger: "stream" });
+  };
+
   // debug:seek 重拉流的服务端入口。客户端(Web / 安卓 / Windows)拖动进度条后
   // 不是改播放位置,而是带 timeOffset 重新拉一次流 —— 想确认「拖动到底有没有
   // 传到服务端」「传的是多少秒」,只有这一行能看到。timeOffset=0 是常规起播,不打。
@@ -2851,6 +2873,7 @@ restRoutes.get("/stream", permMiddleware(PERM.LIBRARY_STREAM), async (c) => {
       // buffering 保持默认开:在线源先落 membuf 再出(抗上游抖动),本地源走直读分支。
       const input = await resolveTranscodeInput(c, song, { buffering: true });
       if (!input) return c.json(fail(0, "No playable stream"));
+      noteStreamPlay();
       return await serveRawSong(c, song, input);
     } catch (e: any) {
       return c.json(fail(0, e.message || "Stream failed"));
@@ -2868,6 +2891,7 @@ restRoutes.get("/stream", permMiddleware(PERM.LIBRARY_STREAM), async (c) => {
   if (transcode.should && transcode.format) {
     const input = await resolveTranscodeInput(c, song, { buffering: timeOffset === 0 });
     if (input) {
+      noteStreamPlay();
       return serveTranscodedSong(c, input, {
         format: transcode.format,
         bitrateKbps: transcode.bitrateKbps,
@@ -2895,6 +2919,7 @@ restRoutes.get("/stream", permMiddleware(PERM.LIBRARY_STREAM), async (c) => {
         if (!fs.existsSync(parsedLocal.filePath)) return c.json(fail(70, "File not found"));
       }
     }
+    noteStreamPlay();
 
     // P3-1(HTTP 侧):调用方显式 opt-in(`flow=1` + `peerId=`)且开关打开时出队列连续流。
     // **为什么 HTTP 必须显式 opt-in,而 DLNA 可以默认接管**:HTTP 客户端的"下一首"是
@@ -3685,7 +3710,23 @@ restRoutes.get("/getCoverArt", permMiddleware(PERM.COVER_VIEW), async (c) => {
     }
   } else if (id.startsWith("pl-")) {
     // Playlist cover: plain local image (imported platform cover or first song's album cover)
-    const playlistCover = getPlaylistCover(id.slice(3));
+    const rawPlId = decodeURIComponent(id.slice(3));
+    let playlistCover = getPlaylistCover(rawPlId);
+    if (!playlistCover) {
+      // 逻辑 id(类合/固定推荐等)封面:解析为当前用户物理副本;物理副本 id 直接查。
+      try {
+        const u = c.get("user") as any;
+        const { isDeclaredLogicalPlaylist, toLogicalPlaylistId } = await import("../../services/smartShuffle/identity.js");
+        const { physicalPlaylistId } = await import("../../services/smartShuffle/userPlaylists.js");
+        const logical = toLogicalPlaylistId(rawPlId);
+        if (isDeclaredLogicalPlaylist(logical) && u?.id) {
+          const phys = rawPlId.includes(":") ? rawPlId : physicalPlaylistId(logical, u.id);
+          playlistCover = getPlaylistCover(phys);
+        }
+      } catch {
+        /* 解析失败走占位图 */
+      }
+    }
     if (playlistCover) filePath = resolveCoverFile(playlistCover.file);
   } else if (/^https?:\/\//i.test(id)) {
     // 远程封面直链(远程歌曲 / 远程歌单、专辑搜索结果的完整 http URL)在队列、播放器、

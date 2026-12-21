@@ -1,113 +1,136 @@
-// ==================== 固定推荐歌单注册表 ====================
+// ==================== 固定推荐歌单注册表与统一 ensure ====================
 //
-// 「今日推荐 / 本地推荐 / 今日漫游」等 recommender 插件在首页展示的歌单使用
-// **固定 id**(manifest.homePlaylistId 声明):pl-daily-today / pl-daily-local /
-// pl-daily-roam。客户端(音流 Flows / OpenSubsonic / HA 集成)可长期稳定引用,
-// 这些 id **永远固定**,不随日期/重建变化(内容每日 UPDATE,id 不变)。
+// 插件无用户主语的推荐歌单(首页固定卡/组合歌单/类合等)统一为「逻辑 id + 每用户
+// 物理副本」:逻辑 id 由已安装插件(含停用)的 manifest.homePlaylistId(s) 或
+// impl.isDeclaredUserPlaylist 声明;物理副本 `<logicalId>:<userId>`。
 //
-// 本模块集中提供:
-//   isFixedRecommendPlaylist(id) — 判断某歌单是否固定推荐歌单
-//   ensureHomePlaylist(id)       — 歌单缺失/无内容时自动触发生成(自愈,Flows 用)
+// 本模块提供:
+//   isFixedRecommendPlaylist(id)  — 逻辑 id 或用户级物理副本 id 均受固定推荐保护
+//   ensureHomePlaylist(id, actorUserId, opts) — 按 actor 确保本人物理副本存在且有可播
+//     内容;先查已有行,缺失/空时进程内直调启用插件 generateForUser 钩子(不经
+//     runPluginJob,不轮询 90s);停用插件冻结保留已有行、不生成。
 //
 // 契约:
-//   - 核心其它代码一律不得写死 pl-daily-* 字面量(check-fixed-playlist-ids.mjs
-//     CI 守卫);固定 id 只存在于三个插件服务文件的常量 + 本模块经 manifest 收集;
-//   - 固定推荐歌单不可被删除(管理端 / OpenSubsonic DELETE 均拒绝)。
+//   - 核心其它代码一律不得写死 pl-daily-* 等字面量;识别只经身份注册表(含停用插件);
+//   - 固定推荐逻辑 id 与用户级物理副本不可被删除/改名(由上层按本模块判定)。
 
-import { getEnabledByCapability } from "../../plugins/registry.js";
-import { PluginCapability } from "../../plugins/types.js";
-import { runPluginJob } from "./jobRunner.js";
 import { sqlite } from "../../db/index.js";
-import { sleep } from "./batchPacer.js";
-import { FIXED_TODAY_ID } from "./dailyRecommend.js";
-import { LOCAL_FIXED_PLAYLIST_ID } from "./localRecommend.js";
-import { ROAM_PLAYLIST_ID } from "./dailyRoam.js";
-import { RANDOM_PLAYLIST_ID } from "./randomSongs.js";
+import { isDeclaredLogicalPlaylist } from "../smartShuffle/identity.js";
+import {
+  ENSURE_BUDGET_MS,
+  ensureUserPlaylist,
+  getUserCopyRow,
+  hasPlayableContent,
+  isUserPlaylistFreshToday,
+  parsePhysicalPlaylistId,
+  physicalPlaylistId,
+} from "../smartShuffle/userPlaylists.js";
 
-/** 内置固定推荐歌单(兜底:即使插件未注册/禁用也能识别)。顺序即依赖倾向(漫游依赖前两者)。 */
-const BUILTIN_FIXED = [FIXED_TODAY_ID, LOCAL_FIXED_PLAYLIST_ID, ROAM_PLAYLIST_ID, RANDOM_PLAYLIST_ID];
-const BUILTIN_FIXED_SET = new Set<string>(BUILTIN_FIXED);
-
-const HOME_RECOMMENDER_CAPS: PluginCapability[] = ["dailyPlaylist", "localPlaylist", "recommendPlaylist"];
-
-/** 插件声明的首页固定卡 id 列表(多卡 homePlaylistIds 优先;仅单数 homePlaylistId
- *  时回落为单元素列表,行为不变)。 */
-function homeCardIdsOf(manifest: any): string[] {
-  if (Array.isArray(manifest?.homePlaylistIds) && manifest.homePlaylistIds.length) {
-    return manifest.homePlaylistIds.map((c: any) => String(c?.id || "")).filter(Boolean);
-  }
-  return manifest?.homePlaylistId ? [String(manifest.homePlaylistId)] : [];
-}
-
-/** 某 id 是否固定推荐歌单(内置兜底 + 任意启用插件声明的任一首页卡 id)。 */
+/** 某 id 是否固定推荐歌单(声明逻辑 id 或用户级物理副本 id)。 */
 export function isFixedRecommendPlaylist(id: string): boolean {
-  if (!id) return false;
-  if (BUILTIN_FIXED_SET.has(id)) return true;
-  for (const cap of HOME_RECOMMENDER_CAPS) {
-    for (const { manifest } of getEnabledByCapability(cap)) {
-      if (homeCardIdsOf(manifest).includes(id)) return true;
-    }
-  }
-  return false;
+  const raw = String(id || "").trim();
+  if (!raw) return false;
+  if (isDeclaredLogicalPlaylist(raw)) return true;
+  return !!parsePhysicalPlaylistId(raw);
 }
 
-/** 找声明该首页卡 id 的推荐插件(启用,任一卡命中即可);无则 null。 */
-function findHomePlugin(playlistId: string): any {
-  for (const cap of HOME_RECOMMENDER_CAPS) {
-    for (const reg of getEnabledByCapability(cap)) {
-      if (homeCardIdsOf(reg.manifest).includes(playlistId)) return reg;
-    }
-  }
-  return null;
-}
-
-/** 歌单是否有可播条目(与 resolveContentSongs 同款标准:playable + 已链接歌曲)。 */
-function hasPlayableContent(playlistId: string): boolean {
-  const row = sqlite.prepare(`
-    SELECT COUNT(*) AS n FROM playlist_songs ps
-    WHERE ps.playlist_id = ? AND ps.playable = 1 AND ps.song_id IS NOT NULL
-  `).get(playlistId) as any;
-  return !!row && row.n > 0;
-}
+export { hasPlayableContent };
 
 export interface EnsureResult {
   ok: boolean;
   reason?: string;
   triggered?: boolean;
+  logicalId?: string;
+  physicalId?: string;
+  partial?: boolean;
+}
+
+async function waitForRow(physicalId: string, deadline: number): Promise<any | null> {
+  for (;;) {
+    const row = sqlite.prepare("SELECT * FROM playlists WHERE id = ?").get(physicalId) as any;
+    if (row && hasPlayableContent(physicalId)) return row;
+    if (Date.now() >= deadline) return row || null;
+    await new Promise((r) => setTimeout(r, 200));
+  }
+}
+
+export interface EnsureHomeOpts {
+  force?: boolean;
+  /** 请求级共享 deadline(绝对时间戳 ms);缺省为当前时间 + 1800ms。 */
+  deadline?: number;
+  /** 兼容旧调用:无 deadline 时的等待上限。 */
+  timeoutMs?: number;
 }
 
 /**
- * 确保固定推荐歌单存在且有可播内容。歌单缺失/为空时:
- *   - 触发声明该歌单的插件 runDailyJob(force) 后台生成;
- *   - 其余内置固定歌单若无内容则顺带非 force 触发(今日漫游依赖今日/本地推荐,
- *     先让源歌单生成,漫游重建才有内容;非 force 有当天幂等,不重复全量);
- *   - 轮询等待目标歌单出现可播条目(默认上限 90s,超时返回原因)。
- * 非固定歌单不做任何生成,直接返回失败。
+ * 确保固定推荐/用户级逻辑歌单对 actor 的物理副本存在且有可播内容。
+ * actorUserId 必传(HTTP 当前用户 / 队列 owner / Flows 流程 owner / 任务参数)。
  */
-export async function ensureHomePlaylist(playlistId: string, opts?: { timeoutMs?: number }): Promise<EnsureResult> {
-  if (hasPlayableContent(playlistId)) return { ok: true };
-  if (!isFixedRecommendPlaylist(playlistId)) return { ok: false, reason: "非固定推荐歌单,不做自动生成" };
-
-  const plugin = findHomePlugin(playlistId);
-  if (!plugin || typeof plugin.impl?.runDailyJob !== "function") {
-    return { ok: false, reason: "无可用插件生成该歌单(插件未启用?)" };
+export async function ensureHomePlaylist(
+  playlistId: string,
+  actorUserId: string | null | undefined,
+  opts: EnsureHomeOpts = {},
+): Promise<EnsureResult> {
+  const raw = String(playlistId || "").trim();
+  if (!raw) return { ok: false, reason: "非固定推荐歌单,不做自动生成" };
+  const physical = parsePhysicalPlaylistId(raw);
+  const logicalId = physical ? physical.logicalId : raw;
+  if (!physical && !isDeclaredLogicalPlaylist(logicalId)) {
+    return { ok: false, reason: "非固定推荐歌单,不做自动生成" };
+  }
+  const actor = String(actorUserId || "").trim();
+  if (!actor) {
+    return { ok: false, reason: "缺少 actorUserId,无法解析用户级固定推荐歌单", logicalId };
+  }
+  if (physical && physical.userId !== actor) {
+    return { ok: false, logicalId, physicalId: raw, reason: "跨用户访问固定推荐歌单被拒绝" };
   }
 
-  // 目标插件 force 重建;其余内置固定歌单顺带非 force 触发(源依赖兜底)。
-  runPluginJob(plugin.manifest.id, "runDailyJob", { force: true });
-  for (const id of BUILTIN_FIXED) {
-    if (id === playlistId || hasPlayableContent(id)) continue;
-    const p2 = findHomePlugin(id);
-    if (p2 && typeof p2.impl?.runDailyJob === "function") {
-      runPluginJob(p2.manifest.id, "runDailyJob", { force: false });
+  const physId = physical ? raw : physicalPlaylistId(logicalId, actor);
+  if (!opts.force) {
+    const existing = getUserCopyRow(logicalId, actor);
+    if (existing && hasPlayableContent(existing.id) && isUserPlaylistFreshToday(logicalId, actor)) {
+      return { ok: true, logicalId, physicalId: existing.id };
     }
   }
 
-  // 轮询等待目标歌单出现可播条目。
-  const deadline = Date.now() + (opts?.timeoutMs ?? 90000);
-  while (Date.now() < deadline) {
-    await sleep(2000);
-    if (hasPlayableContent(playlistId)) return { ok: true, triggered: true };
+  const deadline = opts.deadline ?? Date.now() + Math.min(opts.timeoutMs ?? ENSURE_BUDGET_MS, 90000);
+  const res = await ensureUserPlaylist(logicalId, actor, {
+    force: !!opts.force,
+    deadline,
+    requirePlayable: true,
+  });
+  if (res.ok) {
+    return {
+      ok: true,
+      triggered: !!res.generated,
+      logicalId,
+      physicalId: res.physicalId || physId,
+      partial: !!res.partial,
+    };
   }
-  return { ok: false, reason: "等待生成超时(推荐歌单仍在后台生成中),可稍后重试", triggered: true };
+  const reasonMap: Record<string, string> = {
+    timeout: "等待生成超时(推荐歌单仍在后台生成中),可稍后重试",
+    disabled_missing: "固定推荐歌单所属插件已停用且无已有副本",
+    no_generator: "无可用插件生成该歌单(插件未启用?)",
+    generate_error: "生成该歌单失败,请稍后重试",
+    forbidden_cross_user: "跨用户访问固定推荐歌单被拒绝",
+    no_actor: "缺少 actorUserId,无法解析用户级固定推荐歌单",
+    generated_missing: "生成后仍未找到歌单行",
+    dependency_cycle: "歌单生成依赖成环,已跳过",
+  };
+  // 生成钩子可能异步占位尚未落内容:在剩余预算内短暂等待行出现。
+  if (Date.now() < deadline) {
+    const row = await waitForRow(physId, deadline);
+    if (row && hasPlayableContent(physId)) {
+      return { ok: true, triggered: true, logicalId, physicalId: physId };
+    }
+  }
+  return {
+    ok: false,
+    triggered: true,
+    logicalId,
+    physicalId: physId,
+    reason: reasonMap[res.reason || ""] || `生成失败: ${res.reason || "unknown"}`,
+  };
 }

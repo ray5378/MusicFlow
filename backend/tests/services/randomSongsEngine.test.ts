@@ -24,6 +24,7 @@ import {
   startRandomSongsAutoRefresh,
   randomSongsEvents,
   randomSongsPlugin,
+  randomPlaylistIdFor,
   RANDOM_PLAYLIST_ID,
   RANDOM_PLUGIN_ID,
   RANDOM_SONGS_CHANGED_EVENT,
@@ -70,12 +71,16 @@ function seedLibrary(n: number, genre = "Pop") {
   for (let i = 0; i < n; i++) seedSong(`s${i}`, { genre });
 }
 
+function physicalId(): string {
+  return randomPlaylistIdFor(owner);
+}
+
 function commentOf(): string {
-  return (sqlite.prepare("SELECT comment FROM playlists WHERE id = ?").get(RANDOM_PLAYLIST_ID) as any)?.comment ?? "";
+  return (sqlite.prepare("SELECT comment FROM playlists WHERE id = ?").get(physicalId()) as any)?.comment ?? "";
 }
 
 function playlistSongIds(): string[] {
-  return (sqlite.prepare("SELECT song_id FROM playlist_songs WHERE playlist_id = ? ORDER BY position").all(RANDOM_PLAYLIST_ID) as any[]).map(
+  return (sqlite.prepare("SELECT song_id FROM playlist_songs WHERE playlist_id = ? ORDER BY position").all(physicalId()) as any[]).map(
     (r) => r.song_id,
   );
 }
@@ -95,13 +100,24 @@ beforeAll(() => {
       .run(NOW, NOW);
     owner = "u1";
   }
+  sqlite.prepare("UPDATE users SET is_active = 1, last_active_at = ?, created_at = ? WHERE id = ?").run(
+    new Date().toISOString(),
+    new Date().toISOString(),
+    owner,
+  );
 });
 
 beforeEach(() => {
   sqlite.prepare("DELETE FROM playlist_songs").run();
   sqlite.prepare("DELETE FROM playlists").run();
+  sqlite.prepare("DELETE FROM plugin_playlist_user_state WHERE logical_id = ?").run(RANDOM_PLAYLIST_ID);
   sqlite.prepare("DELETE FROM songs").run();
   sqlite.prepare("DELETE FROM albums").run();
+  sqlite.prepare("UPDATE users SET is_active = 1, last_active_at = ?, created_at = ? WHERE id = ?").run(
+    new Date().toISOString(),
+    new Date().toISOString(),
+    owner,
+  );
   setCfg({});
 });
 
@@ -225,7 +241,7 @@ describe("过滤条件真的下推到 SQL(经歌单生成观察)", () => {
 describe("generateRandomSongsPlaylist:抽取路径与歌单行", () => {
   it("空库 → skipped=true,total=0,不创建歌单行", () => {
     expect(generateRandomSongsPlaylist()).toEqual({ total: 0, skipped: true });
-    expect(sqlite.prepare("SELECT id FROM playlists WHERE id = ?").get(RANDOM_PLAYLIST_ID)).toBeUndefined();
+    expect(sqlite.prepare("SELECT id FROM playlists WHERE id = ?").get(physicalId())).toBeUndefined();
   });
 
   it("无可播歌(suffix 为空)→ 同样跳过", () => {
@@ -249,7 +265,7 @@ describe("generateRandomSongsPlaylist:抽取路径与歌单行", () => {
     const ids = playlistSongIds();
     expect(ids).toHaveLength(DEFAULT_SONG_COUNT);
     expect(new Set(ids).size).toBe(DEFAULT_SONG_COUNT);
-    expect((sqlite.prepare("SELECT song_count, duration FROM playlists WHERE id = ?").get(RANDOM_PLAYLIST_ID) as any).song_count).toBe(
+    expect((sqlite.prepare("SELECT song_count, duration FROM playlists WHERE id = ?").get(physicalId()) as any).song_count).toBe(
       DEFAULT_SONG_COUNT,
     );
   });
@@ -277,11 +293,11 @@ describe("generateRandomSongsPlaylist:抽取路径与歌单行", () => {
   it("歌单行缺失时创建(带标签 comment);名字被改过则自动改回", () => {
     seedLibrary(3);
     generateRandomSongsPlaylist(2);
-    expect((sqlite.prepare("SELECT name FROM playlists WHERE id = ?").get(RANDOM_PLAYLIST_ID) as any).name).toBe("随机歌曲");
+    expect((sqlite.prepare("SELECT name FROM playlists WHERE id = ?").get(physicalId()) as any).name).toBe("随机歌曲");
 
-    sqlite.prepare("UPDATE playlists SET name = '被改过的名字' WHERE id = ?").run(RANDOM_PLAYLIST_ID);
+    sqlite.prepare("UPDATE playlists SET name = '被改过的名字' WHERE id = ?").run(physicalId());
     generateRandomSongsPlaylist(2);
-    expect((sqlite.prepare("SELECT name FROM playlists WHERE id = ?").get(RANDOM_PLAYLIST_ID) as any).name).toBe("随机歌曲");
+    expect((sqlite.prepare("SELECT name FROM playlists WHERE id = ?").get(physicalId()) as any).name).toBe("随机歌曲");
   });
 
   it("重建会清空旧条目(不是追加)", () => {
@@ -317,25 +333,25 @@ describe("generateRandomSongsPlaylist:抽取路径与歌单行", () => {
 describe("maybeRefreshRandomSongs:惰性刷新判据", () => {
   it("歌单从未生成过 → 立即生成并返回 true", () => {
     seedLibrary(5);
-    expect(maybeRefreshRandomSongs()).toBe(true);
+    expect(maybeRefreshRandomSongs(owner)).toBe(true);
     expect(playlistSongIds().length).toBe(5);
   });
 
   it("超过刷新间隔 → 重建;未超过 → false", () => {
     seedLibrary(8);
     setCfg({ count: 4, refreshMinutes: 10 });
-    sqlite.prepare("DELETE FROM playlists WHERE id = ?").run(RANDOM_PLAYLIST_ID);
-    expect(maybeRefreshRandomSongs()).toBe(true);
-    expect(maybeRefreshRandomSongs()).toBe(false); // 刚生成,未到期
+    sqlite.prepare("DELETE FROM playlists WHERE id = ?").run(physicalId());
+    expect(maybeRefreshRandomSongs(owner)).toBe(true);
+    expect(maybeRefreshRandomSongs(owner)).toBe(false); // 刚生成,未到期
 
     sqlite
-      .prepare("UPDATE playlists SET updated_at = ? WHERE id = ?")
-      .run(new Date(Date.now() - 11 * 60_000).toISOString(), RANDOM_PLAYLIST_ID);
-    expect(maybeRefreshRandomSongs()).toBe(true);
+      .prepare("UPDATE plugin_playlist_user_state SET last_generated_at = ? WHERE logical_id = ? AND user_id = ?")
+      .run(new Date(Date.now() - 11 * 60_000).toISOString(), RANDOM_PLAYLIST_ID, owner);
+    expect(maybeRefreshRandomSongs(owner)).toBe(true);
   });
 
   it("空库时返回 false(没有内容可刷新)", () => {
-    expect(maybeRefreshRandomSongs()).toBe(false);
+    expect(maybeRefreshRandomSongs(owner)).toBe(false);
   });
 });
 
@@ -376,9 +392,9 @@ describe("runRandomSongsJob / 插件入口 / 定时刷新", () => {
 
     // 强制到过期后再走一轮 → 证明回调重新排了定时器
     sqlite
-      .prepare("UPDATE playlists SET updated_at = ? WHERE id = ?")
-      .run(new Date(Date.now() - 3 * 60_000).toISOString(), RANDOM_PLAYLIST_ID);
-    sqlite.prepare("DELETE FROM playlist_songs WHERE playlist_id = ?").run(RANDOM_PLAYLIST_ID);
+      .prepare("UPDATE plugin_playlist_user_state SET last_generated_at = ? WHERE logical_id = ? AND user_id = ?")
+      .run(new Date(Date.now() - 3 * 60_000).toISOString(), RANDOM_PLAYLIST_ID, owner);
+    sqlite.prepare("DELETE FROM playlist_songs WHERE playlist_id = ?").run(physicalId());
     vi.advanceTimersByTime(2 * 60_000);
     expect(playlistSongIds()).toHaveLength(3);
   });
@@ -396,7 +412,7 @@ describe("runRandomSongsJob / 插件入口 / 定时刷新", () => {
     spy.mockRestore();
 
     // 抛错那一轮里「重新排定时器」也读不到配置 → 回落默认 30 分钟,故要跨过 30 分钟
-    sqlite.prepare("DELETE FROM playlists WHERE id = ?").run(RANDOM_PLAYLIST_ID);
+    sqlite.prepare("DELETE FROM playlists WHERE id = ?").run(physicalId());
     vi.advanceTimersByTime(31 * 60_000);
     expect(playlistSongIds()).toHaveLength(2); // 定时器仍然活着
   });

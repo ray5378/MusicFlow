@@ -1,4 +1,4 @@
-// 自动生成 —— 由 index.ts 物理拆分而来（playlists 域，14 条路由）。零逻辑改动。
+// 自动生成 —— 由 index.ts 物理拆分而来（playlists 域，15 条路由；含阶段 4B 另存为）。
 import type { Hono } from "hono";
 import {
   BusinessErrorCode,
@@ -46,9 +46,19 @@ import {
 } from "./shared.js";
 import { createLogger } from "../../utils/logger.js";
 import { deletePlaylistCascade } from "../../services/playlistDelete.js";
+import { resolvePlaylistForActor } from "../../services/smartShuffle/userPlaylists.js";
+import { isDeclaredLogicalPlaylist } from "../../services/smartShuffle/identity.js";
 
 const playlistLog = createLogger("PLAYLIST");
 const matchLog = createLogger("AUTO-MATCH");
+// Hono 路径参数可能保留 %3A 等编码(物理副本 id 形如 pl-kw-xxx:u1),路由查库前统一安全解码。
+function decodeRouteId(raw: string): string {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw;
+  }
+}
 
 // ==================== 歌单列表查询的可复用实现 ====================
 // 抽出为「入参即原始 query 字符串 + 当前用户」的纯函数,供路由直接调用 ——
@@ -78,10 +88,15 @@ export function buildPlaylistsPage(qp: {
   const where = and(
     // 分区隔离:音乐歌单列表不含学习歌单(学习歌单走 /v1/study/playlists)。
     eq(playlists.kind, "music"),
-    // 关键词漫游动态歌单(pl-kw-*)不在普通歌单列表/搜索暴露,只经关键词入口访问。
-    sql`COALESCE(${playlists.sourcePlugin}, '') != 'keyword-roam'`,
+    // 旧全局共享类合行(无 plugin_logical_id 的 keyword-roam)已迁移删除,列表兜底隐藏;
+    // 用户级副本(plugin_logical_id 非空)按 owner/可见性正常展示(本人可见、与自建混排平铺)。
+    sql`NOT (COALESCE(${playlists.sourcePlugin}, '') = 'keyword-roam' AND COALESCE(${playlists.pluginLogicalId}, '') = '')`,
     user?.isAdmin
-      ? undefined
+      ? or(
+          // 管理员列表仅自己副本 + 全部非副本歌单(不暴露他人插件副本)。
+          sql`COALESCE(${playlists.pluginLogicalId}, '') = ''`,
+          eq(playlists.ownerId, user?.id ?? ""),
+        )
       : or(
           eq(playlists.ownerId, user?.id ?? ""),
           eq(playlists.isPublic, 1),
@@ -131,17 +146,21 @@ export function buildPlaylistsPage(qp: {
     ? db.select({ c: count() }).from(playlists).where(where)
     : db.select({ c: count() }).from(playlists))
     .get()?.c ?? 0;
-  const items = rows.map(p => ({
-    id: p.id, name: p.name, owner: p.ownerId, public: !!p.isPublic,
-    songCount: p.songCount || 0, duration: p.duration || 0,
-    // Always expose a cover ref; getCoverArt falls back to a 4-grid collage for self-built playlists
-    coverArt: `pl-${p.id}`, sourcePlatform: p.sourcePlatform || "",
-    isImported: isImportedPlaylist(p), pluginSynced: isPluginSyncPlaylist(p), sourcePluginId: p.sourcePlugin || "", syncEnabled: !!p.syncEnabled,
-    // favorite 改为「当前用户是否收藏」(按 playlist_favorites 判断),不再用全局标记。
-    favorite: favIds.has(p.id),
-    isDaily: isDailyRecommendPlaylist(p),
-    created: p.createdAt, changed: p.updatedAt,
-  }));
+  const items = rows.map(p => {
+    // 对外统一逻辑 id:插件托管副本返回 plugin_logical_id,物理 id 仅内部使用。
+    const outId = p.pluginLogicalId || p.id;
+    return {
+      id: outId, name: p.name, owner: p.ownerId, public: !!p.isPublic,
+      songCount: p.songCount || 0, duration: p.duration || 0,
+      // Always expose a cover ref; getCoverArt falls back to a 4-grid collage for self-built playlists
+      coverArt: `pl-${outId}`, sourcePlatform: p.sourcePlatform || "",
+      isImported: isImportedPlaylist(p), pluginSynced: isPluginSyncPlaylist(p), sourcePluginId: p.sourcePlugin || "", syncEnabled: !!p.syncEnabled,
+      // favorite 按物理 id 落库(playlist_favorites),对外 id 回逻辑 id。
+      favorite: favIds.has(p.id),
+      isDaily: isDailyRecommendPlaylist(p),
+      created: p.createdAt, changed: p.updatedAt,
+    };
+  });
   return { total, page, pageSize, items };
 }
 
@@ -197,6 +216,8 @@ function readPlaylistPoolEntries(force = false): PlaylistPoolEntry[] {
     .from(playlists)
     .where(and(
       eq(playlists.kind, "music"),
+      // 首页随机歌单池排除全部插件托管用户副本(通用规则:plugin_logical_id 非空)与旧共享类合行。
+      sql`COALESCE(${playlists.pluginLogicalId}, '') = ''`,
       sql`COALESCE(${playlists.sourcePlugin}, '') != 'keyword-roam'`,
     ))
     .all();
@@ -352,6 +373,8 @@ app.get("/v1/playlists/export-all", permMiddleware(PERM.PLAYLIST_IMPORT), (c) =>
   const mine = db.select().from(playlists)
     .where(and(
       eq(playlists.ownerId, user?.id || ""),
+      // 导出排除全部插件托管用户副本(通用规则)与旧共享类合行。
+      sql`COALESCE(${playlists.pluginLogicalId}, '') = ''`,
       sql`COALESCE(${playlists.sourcePlugin}, '') != 'keyword-roam'`,
     ))
     .all();
@@ -391,11 +414,31 @@ app.post("/v1/playlists/:id/sync", permMiddleware(PERM.PLAYLIST_IMPORT), async (
 
 app.put("/v1/playlists/:id", permMiddleware(PERM.PLAYLIST_MANAGE), async (c) => {
   const user = c.get("user");
-  const id = c.req.param("id")!;
+  const id = decodeRouteId(c.req.param("id")!);
   const body = await c.req.json().catch(() => ({}));
+  // 插件托管逻辑 id(如 pl-kw-xxx/pl-daily-*)无物理行,同样按固定推荐保护拒绝改名类修改。
+  if (isDeclaredLogicalPlaylist(id)) {
+    if (body.name !== undefined || body.isPublic !== undefined || body.syncEnabled !== undefined || body.comment !== undefined) {
+      return c.json(
+        apiError(BusinessErrorCode.INVALID_PARAM, "插件托管的推荐歌单不可修改名称/公开/同步/备注,仅可增删曲目"),
+        apiErrorStatus(BusinessErrorCode.INVALID_PARAM),
+      );
+    }
+    return c.json({ success: true });
+  }
   const playlist = db.select().from(playlists).where(eq(playlists.id, id)).get();
   if (!playlist) return c.json(apiError(BusinessErrorCode.NOT_FOUND, "errors.playlist.notFound"), apiErrorStatus(BusinessErrorCode.NOT_FOUND));
   if (playlist.ownerId !== user?.id && !user?.isAdmin) return c.json(apiError(BusinessErrorCode.FORBIDDEN, "errors.playlist.modifyForbidden"), apiErrorStatus(BusinessErrorCode.FORBIDDEN));
+  // 插件托管副本(plugin_logical_id 非空):禁止改 name / is_public / sync_enabled / comment,仅允许曲目增删。
+  if (playlist.pluginLogicalId) {
+    if (body.name !== undefined || body.isPublic !== undefined || body.syncEnabled !== undefined || body.comment !== undefined) {
+      return c.json(
+        apiError(BusinessErrorCode.INVALID_PARAM, "插件托管的推荐歌单不可修改名称/公开/同步/备注,仅可增删曲目"),
+        apiErrorStatus(BusinessErrorCode.INVALID_PARAM),
+      );
+    }
+    return c.json({ success: true });
+  }
   const update: any = { updatedAt: new Date().toISOString() };
   if (body.name !== undefined) update.name = String(body.name).trim() || playlist.name;
   if (body.isPublic !== undefined) update.isPublic = body.isPublic ? 1 : 0;
@@ -440,38 +483,50 @@ app.post("/v1/playlists/:id/convert-to-local", permMiddleware(PERM.PLAYLIST_MANA
 
 app.post("/v1/playlists/:id/favorite", permMiddleware(PERM.FAVORITES_MANAGE), async (c) => {
   const user = c.get("user");
-  const id = c.req.param("id")!;
+  const id = decodeRouteId(c.req.param("id")!);
   const body = await c.req.json().catch(() => ({}));
   const favorite = body.favorite === true;
-  const playlist = db.select().from(playlists).where(eq(playlists.id, id)).get();
-  if (!playlist) return c.json(apiError(BusinessErrorCode.NOT_FOUND, "errors.playlist.notFound"), apiErrorStatus(BusinessErrorCode.NOT_FOUND));
+  // 逻辑 id(如 pl-kw-<kw>/pl-daily-*)按当前 actor 解析并确保本人副本;普通歌单/物理 id 原样。
+  const resolved = await resolvePlaylistForActor(id, user?.id);
+  if (!resolved.ok || !resolved.row) {
+    return c.json(apiError(BusinessErrorCode.NOT_FOUND, "errors.playlist.notFound"), apiErrorStatus(BusinessErrorCode.NOT_FOUND));
+  }
+  const playlist = resolved.row;
+  const physicalId = playlist.id as string;
+  // 可见性校验:私有歌单仅 owner/管理员/导入歌单可收藏。
+  if (!playlist.isPublic && playlist.ownerId !== user?.id && !user?.isAdmin && !playlist.sourceUrl) {
+    return c.json(apiError(BusinessErrorCode.NOT_FOUND, "errors.playlist.notFound"), apiErrorStatus(BusinessErrorCode.NOT_FOUND));
+  }
 
   const now = new Date().toISOString();
   if (favorite) {
-    // 收藏:写入当前用户 × 该歌单的多对多关系。
+    // 收藏:按物理 id 落库(playlist_favorites),对外回逻辑 id。
     try {
-      db.insert(playlistFavorites).values({ userId: user.id, playlistId: id, createdAt: now }).run();
+      db.insert(playlistFavorites).values({ userId: user.id, playlistId: physicalId, createdAt: now }).run();
     } catch {
       // 已收藏过(唯一键冲突)则忽略,幂等。
     }
     const isPlatform = !!playlist.sourceUrl;
-    db.update(playlists).set({
-      // 兼容旧全局字段:仍置 1(有用户收藏),供每日推荐轮换保护等旧逻辑判断。
-      favorite: 1,
-      // 平台歌单收藏后每天自动同步(默认打开);本地歌单保持原 syncEnabled 不变。
-      syncEnabled: isPlatform ? 1 : playlist.syncEnabled || 0,
-      updatedAt: now,
-    }).where(eq(playlists.id, id)).run();
+    const isCopy = !!playlist.pluginLogicalId;
+    if (!isCopy) {
+      db.update(playlists).set({
+        // 兼容旧全局字段:仍置 1(有用户收藏),供每日推荐轮换保护等旧逻辑判断。
+        favorite: 1,
+        // 平台歌单收藏后每天自动同步(默认打开);本地歌单保持原 syncEnabled 不变。
+        syncEnabled: isPlatform ? 1 : playlist.syncEnabled || 0,
+        updatedAt: now,
+      }).where(eq(playlists.id, physicalId)).run();
+    }
   } else {
     // 取消收藏:仅移除当前用户的收藏记录。
     db.delete(playlistFavorites).where(and(
       eq(playlistFavorites.userId, user.id),
-      eq(playlistFavorites.playlistId, id),
+      eq(playlistFavorites.playlistId, physicalId),
     )).run();
     // 若无任何用户收藏该歌单,清除全局收藏标记(恢复可被每日推荐轮换的资格)。
-    const others = db.select({ c: count() }).from(playlistFavorites).where(eq(playlistFavorites.playlistId, id)).get()?.c ?? 0;
-    if (others === 0) {
-      db.update(playlists).set({ favorite: 0, updatedAt: now }).where(eq(playlists.id, id)).run();
+    const others = db.select({ c: count() }).from(playlistFavorites).where(eq(playlistFavorites.playlistId, physicalId)).get()?.c ?? 0;
+    if (others === 0 && !playlist.pluginLogicalId) {
+      db.update(playlists).set({ favorite: 0, updatedAt: now }).where(eq(playlists.id, physicalId)).run();
     }
   }
   return c.json({ success: true, favorite });
@@ -495,7 +550,12 @@ app.get("/v1/playlists", permMiddleware(PERM.PLAYLIST_VIEW), (c) => {
 
 app.get("/playlist", (c) => {
   const user = c.get("user");
-  const all = db.select().from(playlists).all().filter(p => p.kind !== "study" && p.sourcePlugin !== "keyword-roam" && (p.ownerId === user?.id || p.isPublic || p.sourceUrl));
+  const all = db.select().from(playlists).all()
+    .filter(p => p.kind !== "study"
+      && !(p.sourcePlugin === "keyword-roam" && !p.pluginLogicalId)
+      && (p.ownerId === user?.id || p.isPublic || p.sourceUrl))
+    // 对外统一逻辑 id(副本行返回 plugin_logical_id)。
+    .map(p => (p.pluginLogicalId ? { ...p, id: p.pluginLogicalId, physicalId: p.id } : p as any));
   const dailyRank = (p: any) => {
     const c = p.comment || "";
     const tag = dailyRecommendTag() || "每日推荐";
@@ -509,25 +569,46 @@ app.get("/playlist", (c) => {
   }));
 });
 
-app.get("/playlist/:id/tracks", (c) => c.json(db.select().from(playlistSongs).where(eq(playlistSongs.playlistId, c.req.param("id"))).all().filter(e => e.playable && e.songId)));
+app.get("/playlist/:id/tracks", async (c) => {
+  const user = c.get("user") as any;
+  const id = decodeRouteId(c.req.param("id")!);
+  const resolved = await resolvePlaylistForActor(id, user?.id);
+  if (!resolved.ok || !resolved.row) return c.json(apiError(BusinessErrorCode.NOT_FOUND, "errors.playlist.notFound"), apiErrorStatus(BusinessErrorCode.NOT_FOUND));
+  const row = resolved.row;
+  if (row.kind === "study") return c.json(apiError(BusinessErrorCode.NOT_FOUND, "errors.playlist.notFound"), apiErrorStatus(BusinessErrorCode.NOT_FOUND));
+  if (!row.isPublic && row.ownerId !== user?.id && !user?.isAdmin && !row.sourceUrl) {
+    return c.json(apiError(BusinessErrorCode.NOT_FOUND, "errors.playlist.notFound"), apiErrorStatus(BusinessErrorCode.NOT_FOUND));
+  }
+  return c.json(db.select().from(playlistSongs).where(eq(playlistSongs.playlistId, row.id)).all().filter(e => e.playable && e.songId));
+});
 
-app.delete("/playlist/:id", (c) => { const user = c.get("user"); const id = c.req.param("id")!; if (isFixedRecommendPlaylist(id)) return c.json(apiError(BusinessErrorCode.INVALID_PARAM, "errors.playlist.fixedNotDeleteable"), 400); const pl = db.select().from(playlists).where(eq(playlists.id, id)).get(); if (!pl) return c.json(apiError(BusinessErrorCode.NOT_FOUND, "errors.playlist.notFound"), apiErrorStatus(BusinessErrorCode.NOT_FOUND)); if (pl.ownerId !== user?.id && !user?.isAdmin) return c.json(apiError(BusinessErrorCode.FORBIDDEN, "errors.user.deleteForbidden"), 403); deletePlaylistCascade(id); return c.json({ success: true }); });
+app.delete("/playlist/:id", (c) => { const user = c.get("user"); const id = decodeRouteId(c.req.param("id")!); if (isFixedRecommendPlaylist(id)) return c.json(apiError(BusinessErrorCode.INVALID_PARAM, "errors.playlist.fixedNotDeleteable"), 400); const pl = db.select().from(playlists).where(eq(playlists.id, id)).get(); if (!pl) return c.json(apiError(BusinessErrorCode.NOT_FOUND, "errors.playlist.notFound"), apiErrorStatus(BusinessErrorCode.NOT_FOUND)); if (pl.pluginLogicalId) return c.json(apiError(BusinessErrorCode.INVALID_PARAM, "errors.playlist.fixedNotDeleteable"), 400); if (pl.ownerId !== user?.id && !user?.isAdmin) return c.json(apiError(BusinessErrorCode.FORBIDDEN, "errors.user.deleteForbidden"), 403); deletePlaylistCascade(id); return c.json({ success: true }); });
 
 // ==================== Playlist tracks (paginated) ====================
 
-app.get("/v1/playlists/:id/tracks", permMiddleware(PERM.PLAYLIST_VIEW), (c) => {
-  const id = c.req.param("id")!;
+app.get("/v1/playlists/:id/tracks", permMiddleware(PERM.PLAYLIST_VIEW), async (c) => {
+  const user = c.get("user") as any;
+  const id = decodeRouteId(c.req.param("id")!);
   const page = Math.max(1, parseInt(c.req.query("page") || "1") || 1);
   const pageSize = Math.min(200, Math.max(1, parseInt(c.req.query("pageSize") || "50") || 50));
-  const playlist = db.select().from(playlists).where(eq(playlists.id, id)).get();
-  if (!playlist || playlist.kind === "study") return c.json(apiError(BusinessErrorCode.NOT_FOUND, "errors.playlist.notFound"), apiErrorStatus(BusinessErrorCode.NOT_FOUND));
+  // 统一解析:插件用户级逻辑 id(类合/固定推荐/漫游)按当前 actor 确保本人副本;
+  // 普通歌单/物理副本原样读取(物理副本要求 owner/admin 可见性)。
+  const resolved = await resolvePlaylistForActor(id, user?.id);
+  if (!resolved.ok || !resolved.row) return c.json(apiError(BusinessErrorCode.NOT_FOUND, "errors.playlist.notFound"), apiErrorStatus(BusinessErrorCode.NOT_FOUND));
+  const playlist = resolved.row;
+  if (playlist.kind === "study") return c.json(apiError(BusinessErrorCode.NOT_FOUND, "errors.playlist.notFound"), apiErrorStatus(BusinessErrorCode.NOT_FOUND));
+  if (!playlist.isPublic && playlist.ownerId !== user?.id && !user?.isAdmin && !playlist.sourceUrl) {
+    return c.json(apiError(BusinessErrorCode.NOT_FOUND, "errors.playlist.notFound"), apiErrorStatus(BusinessErrorCode.NOT_FOUND));
+  }
+  const physicalId = playlist.id as string;
+  const outId = (playlist.pluginLogicalId as string) || physicalId;
   // 「随机歌曲」固定歌单惰性刷新:客户端(音流随心听)读取曲目列表时若超过
   // 刷新间隔则立即重建,播完一轮再来取时歌单必然已刷新好 → 无空白等待。
-  if (playlist.id === RANDOM_PLAYLIST_ID) maybeRefreshRandomSongs();
+  if (physicalId === RANDOM_PLAYLIST_ID || playlist.pluginLogicalId === RANDOM_PLAYLIST_ID) maybeRefreshRandomSongs(user?.id);
   // Push total / matched counts + the page slice to SQL instead of pulling
   // every entry and slicing in JS. orderBy(position, id) keeps pagination
   // stable and follows the playlist's intended track order.
-  const baseWhere = eq(playlistSongs.playlistId, id);
+  const baseWhere = eq(playlistSongs.playlistId, physicalId);
   const total = (db.select({ c: count() }).from(playlistSongs).where(baseWhere).get()?.c) ?? 0;
   const matchedWhere = and(
     baseWhere,
@@ -593,7 +674,90 @@ app.get("/v1/playlists/:id/tracks", permMiddleware(PERM.PLAYLIST_VIEW), (c) => {
       log.error("歌单曲目组内多源查询失败", { err: (e as Error)?.message || e });
     }
   }
-  return c.json({ total, matched, page, pageSize, items, playlist: { id: playlist.id, name: playlist.name, songCount: playlist.songCount || 0, matched, duration: playlist.duration || 0, coverArt: `pl-${playlist.id}`, sourcePlatform: playlist.sourcePlatform || "", isImported: isImportedPlaylist(playlist), pluginSynced: isPluginSyncPlaylist(playlist), sourcePluginId: playlist.sourcePlugin || "", syncEnabled: !!playlist.syncEnabled, public: !!playlist.isPublic, owner: playlist.ownerId, isDaily: isDailyRecommendPlaylist(playlist) } });
+  // 待匹配(未命中 stub)数:前端详情页/曲目页据此折叠显示「匹配中 N 首」,
+  // 固定卡 songCount 以 matched(可播数)为准,避免把 stub 当成可播曲目。
+  const matchingCount = Math.max(0, total - matched);
+  // 有 stub 时 songCount 以可播数为准(固定卡/详情页准确标注);无 stub 的普通歌单保持库值不变。
+  const displaySongCount = matchingCount > 0 ? matched : (playlist.songCount || 0);
+  return c.json({ total, matched, matchingCount, page, pageSize, items, playlist: { id: outId, name: playlist.name, songCount: displaySongCount, matched, matchingCount, duration: playlist.duration || 0, coverArt: `pl-${outId}`, sourcePlatform: playlist.sourcePlatform || "", isImported: isImportedPlaylist(playlist), pluginSynced: isPluginSyncPlaylist(playlist), sourcePluginId: playlist.sourcePlugin || "", syncEnabled: !!playlist.syncEnabled, public: !!playlist.isPublic, owner: playlist.ownerId, isDaily: isDailyRecommendPlaylist(playlist) } });
+});
+
+// ==================== 另存为我的歌单(阶段 4B) ====================
+// 把当前歌单(含插件托管副本/逻辑 id)的条目复制为一张**普通歌单**,归当前用户所有。
+// 副本字段全部归零(plugin_logical_id/source_*/sync_enabled 等),不再被插件每日覆盖。
+app.post("/v1/playlists/:id/save-as", permMiddleware(PERM.PLAYLIST_MANAGE), async (c) => {
+  const user = c.get("user");
+  const rawId = decodeRouteId(c.req.param("id")!);
+  const body = await c.req.json().catch(() => ({} as any));
+  // 按当前 actor 解析:逻辑 id 确保本人副本,物理副本校验 owner/可见性。
+  const resolved = await resolvePlaylistForActor(rawId, user?.id ?? null);
+  if (!resolved.ok || !resolved.row) {
+    return c.json(apiError(BusinessErrorCode.NOT_FOUND, "errors.playlist.notFound"), apiErrorStatus(BusinessErrorCode.NOT_FOUND));
+  }
+  const src = resolved.row as any;
+  if (src.kind === "study") {
+    return c.json(apiError(BusinessErrorCode.NOT_FOUND, "errors.playlist.notFound"), apiErrorStatus(BusinessErrorCode.NOT_FOUND));
+  }
+  if (!src.isPublic && src.ownerId !== user?.id && !user?.isAdmin && !src.sourceUrl) {
+    return c.json(apiError(BusinessErrorCode.NOT_FOUND, "errors.playlist.notFound"), apiErrorStatus(BusinessErrorCode.NOT_FOUND));
+  }
+  const wantedName = typeof body?.name === "string" && body.name.trim() ? body.name.trim() : "";
+  const newId = `pl-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  const now = new Date().toISOString();
+  const name = wantedName || `${src.name || "歌单"} (副本)`;
+  const srcEntries = db.select().from(playlistSongs)
+    .where(eq(playlistSongs.playlistId, src.id as string))
+    .orderBy(playlistSongs.position, playlistSongs.id)
+    .all();
+  // 只复制可播条目(stub 不入普通歌单),保留 songId/position/外部元数据与 entry 顺序。
+  const playable = srcEntries.filter((e) => e.playable && e.songId);
+  let duration = 0;
+  for (const e of playable) {
+    const sec = (e as any).externalDuration ? Number((e as any).externalDuration) / 1000 : 0;
+    if (Number.isFinite(sec) && sec > 0) duration += sec;
+    else {
+      const songRow = db.select({ duration: songs.duration }).from(songs).where(eq(songs.id, e.songId as string)).get();
+      if (songRow?.duration) duration += Number(songRow.duration);
+    }
+  }
+  db.transaction((tx) => {
+    tx.insert(playlists).values({
+      id: newId,
+      name,
+      ownerId: user?.id || "",
+      isPublic: 0,
+      comment: "",
+      coverArt: src.coverArt || null,
+      songCount: playable.length,
+      duration: Math.round(duration),
+      syncEnabled: 0,
+      favorite: 0,
+      sourceUrl: null,
+      sourcePlatform: "",
+      sourcePlugin: null,
+      pluginLogicalId: null,
+      externalId: null,
+      kind: "music",
+      folder: "",
+      createdAt: now,
+      updatedAt: now,
+    }).run();
+    playable.forEach((e, i) => {
+      tx.insert(playlistSongs).values({
+        playlistId: newId,
+        songId: e.songId,
+        position: i,
+        playable: 1,
+        externalSongId: e.externalSongId,
+        externalTitle: e.externalTitle,
+        externalArtist: e.externalArtist,
+        externalAlbum: e.externalAlbum,
+        externalDuration: e.externalDuration,
+      }).run();
+    });
+  });
+  touch();
+  return c.json({ success: true, playlistId: newId, name, songCount: playable.length, skippedStubs: srcEntries.length - playable.length });
 });
 
 // ==================== Play history (paginated) ====================
@@ -612,7 +776,7 @@ app.post("/v1/playlist/:id/auto-match", permMiddleware(PERM.PLAYLIST_IMPORT), as
   // 与 /v1/play 那条快路径**共用同一份 24h 节流**,避免客户端每次本机起播歌单都真打
   // 一轮在线源(连点即 429,正是节流要防的场景)。不传 playerId/contentContext =>
   // 只做匹配、不做服务端补齐,队列由调用方本机自行 diff 追加队尾,语义不变。
-  void runPlaylistAutoMatch(id).then((r) => {
+  void runPlaylistAutoMatch(id, { actorUserId: user?.id ?? null, priority: 10 }).then((r) => {
     matchLog.info(
       `歌单 ${id} 自动匹配完成 total=${r.total} matched=${r.matched}` +
       ` appended=${r.appended} skipped=${r.skipped || "-"}${r.lockTimeout ? " lockTimeout" : ""}`,

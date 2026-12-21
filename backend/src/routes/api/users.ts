@@ -14,6 +14,8 @@ import {
   userRendererGrants,
 } from "../../db/schema.js";
 import { resolvePeerTargetMeta } from "../../services/playerTargetMeta.js";
+import { cleanupUserPluginCopies } from "../../services/smartShuffle/userPlaylists.js";
+import { sqlite } from "../../db/index.js";
 import {
   BusinessErrorCode,
   adminMiddleware,
@@ -96,11 +98,39 @@ app.delete("/v1/users/:id", adminMiddleware, (c) => {
   if (id === user?.id) return c.json(apiError(BusinessErrorCode.INVALID_PARAM, "errors.user.selfDelete"), 400);
   const target = db.select().from(users).where(eq(users.id, id)).get();
   if (!target) return c.json(apiError(BusinessErrorCode.NOT_FOUND, "errors.user.notFound"), 404);
+  // 先清插件托管物理副本及其用户状态/待匹配任务/收藏/推荐池(副本行也被 owner 查询覆盖,
+  // 但状态表与待匹配任务需在副本行删除前按 id 清理)。
+  try {
+    cleanupUserPluginCopies(id);
+  } catch {
+    /* 无关表缺失忽略 */
+  }
+  // 队列归属清理:该用户名下的投屏/群组队列清空归属(队列本身是共享资源,保留);
+  // 本机队列行在下方按 userId 删除。
+  try {
+    sqlite.prepare("UPDATE device_queues SET owner_user_id = NULL WHERE owner_user_id = ?").run(id);
+    sqlite.prepare("UPDATE group_queues SET owner_user_id = NULL WHERE owner_user_id = ?").run(id);
+  } catch {
+    /* 旧库无表/列忽略 */
+  }
   const owned = db.select().from(playlists).where(eq(playlists.ownerId, id)).all();
   if (owned.length > 0) {
-    db.delete(playlistSongs).where(inArray(playlistSongs.playlistId, owned.map(p => p.id))).run();
+    const ownedIds = owned.map(p => p.id);
+    // 外键引用行必须先清(任一用户对该歌单的收藏/学习进度都可能引用它,否则 FK
+    // 约束失败),并顺带清插件歌单相关引用(待匹配任务/推荐池来源/封面认领)。
+    db.delete(playlistFavorites).where(inArray(playlistFavorites.playlistId, ownedIds)).run();
+    try {
+      const ph = ownedIds.map(() => "?").join(",");
+      sqlite.prepare(`DELETE FROM study_playlist_progress WHERE playlist_id IN (${ph})`).run(...ownedIds);
+      sqlite.prepare(`DELETE FROM plugin_auto_match_jobs WHERE playlist_id IN (${ph})`).run(...ownedIds);
+      sqlite.prepare(`DELETE FROM recommend_pool WHERE source_type = 'playlist' AND source_id IN (${ph})`).run(...ownedIds);
+      sqlite.prepare(`DELETE FROM playlist_cover_claims WHERE playlist_id IN (${ph})`).run(...ownedIds);
+    } catch {
+      /* 旧库无表忽略 */
+    }
+    db.delete(playlistSongs).where(inArray(playlistSongs.playlistId, ownedIds)).run();
     owned.forEach(p => clearPlaylistCoverCache(p.id));
-    db.delete(playlists).where(inArray(playlists.id, owned.map(p => p.id))).run();
+    db.delete(playlists).where(inArray(playlists.id, ownedIds)).run();
   }
   db.delete(userFavoriteSongs).where(eq(userFavoriteSongs.userId, id)).run();
   db.delete(userFavoriteAlbums).where(eq(userFavoriteAlbums.userId, id)).run();

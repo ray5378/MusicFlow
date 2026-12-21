@@ -46,6 +46,7 @@ import {
   runLocalDailyRecommendJob,
   localRecommendPlugin,
   LOCAL_FIXED_PLAYLIST_ID,
+  localPlaylistIdFor,
   LOCAL_RECOMMEND_PLUGIN_ID,
   DEFAULT_SONG_COUNT,
   MAX_SONG_COUNT,
@@ -115,6 +116,7 @@ function reset() {
   for (const t of ["playlist_songs", "play_history", "user_favorite_songs", "playlists", "songs"]) {
     sqlite.prepare(`DELETE FROM ${t}`).run();
   }
+  sqlite.prepare("DELETE FROM plugin_playlist_user_state").run();
   setCfg({}, 1);
   setSetting("daily_recommend_local_enabled", "true");
   COV.boom = false;
@@ -131,6 +133,11 @@ beforeAll(() => {
     ).run(new Date().toISOString(), new Date().toISOString());
     adminId = "u1";
   }
+  sqlite.prepare("UPDATE users SET is_active = 1, last_active_at = ?, created_at = ? WHERE id = ?").run(
+    new Date().toISOString(),
+    new Date().toISOString(),
+    adminId,
+  );
 });
 
 beforeEach(reset);
@@ -336,14 +343,15 @@ describe("generateLocalDailyPlaylist —— 固定行的自愈与空结果收口
   it("已存在的固定行名字不对 → 自动改回「本地推荐」", async () => {
     seedSongs(20);
     const now = new Date().toISOString();
+    const pid = localPlaylistIdFor(adminId);
     sqlite
-      .prepare("INSERT INTO playlists (id, name, owner_id, is_public, comment, created_at, updated_at) VALUES (?,?,?,1,?,?,?)")
-      .run(LOCAL_FIXED_PLAYLIST_ID, "每日推荐", adminId, "", now, now);
+      .prepare("INSERT INTO playlists (id, name, owner_id, is_public, comment, created_at, updated_at) VALUES (?,?,?,0,?,?,?)")
+      .run(pid, "每日推荐", adminId, "", now, now);
 
     const r = await generateLocalDailyPlaylist(new Date("2026-11-01T10:00:00"));
     expect(r!.skipped).toBe(false);
-    // 历史遗留行(旧版共用「每日推荐」名)必须被纠正,否则首页出现两张同名卡。
-    const row = sqlite.prepare("SELECT name FROM playlists WHERE id = ?").get(LOCAL_FIXED_PLAYLIST_ID) as Any;
+    // 已有副本名字不对(旧名)必须被纠正,否则首页出现旧名卡片。
+    const row = sqlite.prepare("SELECT name FROM playlists WHERE id = ?").get(pid) as Any;
     expect(row.name).toBe("本地推荐");
   });
 
@@ -353,7 +361,7 @@ describe("generateLocalDailyPlaylist —— 固定行的自愈与空结果收口
     expect(r).not.toBeNull();
     expect(r!.skipped).toBe(true);
     expect(r!.total).toBe(0);
-    const n = sqlite.prepare("SELECT COUNT(*) AS n FROM playlist_songs WHERE playlist_id = ?").get(LOCAL_FIXED_PLAYLIST_ID) as Any;
+    const n = sqlite.prepare("SELECT COUNT(*) AS n FROM playlist_songs WHERE playlist_id = ?").get(localPlaylistIdFor(adminId)) as Any;
     expect(n.n).toBe(0);
   });
 

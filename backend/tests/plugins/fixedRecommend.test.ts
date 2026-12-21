@@ -11,12 +11,16 @@ import { eq } from "drizzle-orm";
 import { authMiddleware } from "../../src/middleware/auth.js";
 import { apiRoutes } from "../../src/routes/api/index.js";
 import { registerPlugin, unregisterPlugin } from "../../src/plugins/registry.js";
+import { registerBuiltinPlugins } from "../../src/plugins/builtins.js";
 import { isFixedRecommendPlaylist, ensureHomePlaylist } from "../../src/services/plugin/fixedRecommend.js";
 import { listHomeCardPlugins, homePositionConflictForSave } from "../../src/services/pluginAccess.js";
 import { FIXED_TODAY_ID } from "../../src/services/plugin/dailyRecommend.js";
 import { LOCAL_FIXED_PLAYLIST_ID } from "../../src/services/plugin/localRecommend.js";
 import { ROAM_PLAYLIST_ID } from "../../src/services/plugin/dailyRoam.js";
 import { installInProcessBatchRunner } from "../batch/fakeRunner.js";
+import { dailyRecommendManifest, dailyRecommendPlugin } from "../../src/services/plugin/dailyRecommend.js";
+import { localRecommendManifest, localRecommendPlugin } from "../../src/services/plugin/localRecommend.js";
+import { dailyRoamManifest, dailyRoamPlugin } from "../../src/services/plugin/dailyRoam.js";
 
 // 固定推荐歌单契约:pl-daily-today/local/roam 永远固定,供音流稳定引用——
 // 识别(内置兜底 + manifest 动态)、自愈(缺失触发生成)、删除保护(管理端 400)。
@@ -34,6 +38,7 @@ beforeAll(() => {
   // 本进程注册,子进程看不到 → 改用进程内直调。
   installInProcessBatchRunner();
   initDatabase();
+  registerBuiltinPlugins();
   if (!db.select().from(users).where(eq(users.username, "alice")).get()) {
     db.insert(users).values({ id: "u1", username: "alice", password: "", salt: "salt", subsonicSalt: "subsalt", passEnc: encryptPassword(PLAIN), isAdmin: 1, isActive: 1, email: "a@b.c" }).run();
   }
@@ -44,6 +49,10 @@ afterEach(() => {
     db.delete(plugins).where(eq(plugins.name, id)).run();
     unregisterPlugin(id);
   }
+  // 个别用例临时反注册内置推荐插件以命中假插件;每个用例后恢复内置注册。
+  registerPlugin(dailyRecommendManifest, dailyRecommendPlugin);
+  registerPlugin(localRecommendManifest, localRecommendPlugin);
+  registerPlugin(dailyRoamManifest, dailyRoamPlugin);
 });
 
 function fakeRecommender(id: string, cap: string, playlistId: string, runDailyJob?: () => Promise<any>) {
@@ -97,40 +106,83 @@ describe("fixedRecommend 固定推荐歌单契约", () => {
   });
 
   it("ensureHomePlaylist:非固定歌单不做自动生成", async () => {
-    const r = await ensureHomePlaylist("pl-user-1");
+    const r = await ensureHomePlaylist("pl-user-1", "u1");
     expect(r.ok).toBe(false);
     expect(r.reason).toContain("非固定");
   });
 
-  it("ensureHomePlaylist:歌单已有可播内容直接 ok,不触发生成", async () => {
-    seedPlaylistWithContent("pl-daily-today", "每日推荐");
-    const called: string[] = [];
-    const p = fakeRecommender("f-today", "dailyPlaylist", "pl-daily-today", async () => { called.push("run"); return "ok"; });
-    registerPlugin(p.manifest as any, p.impl as any);
-    db.insert(plugins).values({ id: "f-today", name: "f-today", enabled: 1, config: "{}" }).run();
-    const r = await ensureHomePlaylist("pl-daily-today", { timeoutMs: 500 });
-    expect(r.ok).toBe(true);
-    expect(called.length).toBe(0); // 未触发任何任务
+  it("ensureHomePlaylist:无 actorUserId 解析逻辑 id 返回失败", async () => {
+    const r = await ensureHomePlaylist("pl-daily-today", null);
+    expect(r.ok).toBe(false);
+    expect(r.reason).toContain("actorUserId");
   });
 
-  it("ensureHomePlaylist:固定歌单缺失 → 触发插件生成,轮询超时返回原因", async () => {
-    // 清理内置推荐插件(apiRoutes import 会注册),确保 findHomePlugin 命中假插件,
-    // 避免真实 daily-recommend runDailyJob 联网生成。
+  it("ensureHomePlaylist:物理副本已有可播内容直接 ok,不触发生成", async () => {
+    seedPlaylistWithContent("pl-daily-today:u1", "每日推荐");
+    // 归属 u1(物理副本),避免 ensure 按 owner 查不到
+    sqlite.prepare("UPDATE playlists SET owner_id = 'u1', plugin_logical_id = 'pl-daily-today' WHERE id = 'pl-daily-today:u1'").run();
+    const called: string[] = [];
+    const p = fakeRecommender("f-today", "dailyPlaylist", "pl-daily-today", async () => { called.push("run"); return "ok"; });
+    (p.impl as any).generateForUser = async () => { called.push("gen"); return { skipped: true }; };
+    registerPlugin(p.manifest as any, p.impl as any);
+    db.insert(plugins).values({ id: "f-today", name: "f-today", enabled: 1, config: "{}" }).run();
+    const r = await ensureHomePlaylist("pl-daily-today", "u1", { timeoutMs: 500 });
+    expect(r.ok).toBe(true);
+    expect(r.physicalId).toBe("pl-daily-today:u1");
+    expect(called.length).toBe(0); // 未触发任何生成
+  });
+
+  it("ensureHomePlaylist:固定歌单缺失 → 进程内直调插件 generateForUser 生成物理副本", async () => {
     for (const id of ["daily-recommend", "local-recommend", "daily-roam"]) {
       db.delete(plugins).where(eq(plugins.name, id)).run();
       unregisterPlugin(id);
     }
-    // 确保该 id 无内容(临时删条目)。
-    sqlite.prepare("DELETE FROM playlist_songs WHERE playlist_id = ?").run("pl-daily-today");
+    sqlite.prepare("DELETE FROM playlist_songs WHERE playlist_id = 'pl-daily-today:u1'").run();
+    sqlite.prepare("DELETE FROM playlists WHERE id = 'pl-daily-today:u1'").run();
     const called: string[] = [];
     const p = fakeRecommender("f-today", "dailyPlaylist", "pl-daily-today", async () => { called.push("run"); return "ok"; });
+    (p.impl as any).generateForUser = async (userId: string) => {
+      called.push(`gen:${userId}`);
+      const now = new Date().toISOString();
+      sqlite.prepare("INSERT OR REPLACE INTO playlists (id, name, owner_id, is_public, plugin_logical_id, created_at, updated_at) VALUES (?,?,?,0,?,?,?)")
+        .run(`pl-daily-today:${userId}`, "每日推荐", userId, "pl-daily-today", now, now);
+      sqlite.prepare("INSERT INTO playlist_songs (playlist_id, song_id, playable, position) VALUES (?,?,1,0)")
+        .run(`pl-daily-today:${userId}`, "s-fixed-1");
+      return { total: 1 };
+    };
     registerPlugin(p.manifest as any, p.impl as any);
     db.insert(plugins).values({ id: "f-today", name: "f-today", enabled: 1, config: "{}" }).run();
-    const r = await ensureHomePlaylist("pl-daily-today", { timeoutMs: 400 });
-    expect(called.length).toBe(1); // 目标插件被触发
+    const r = await ensureHomePlaylist("pl-daily-today", "u1", { timeoutMs: 500 });
+    expect(called).toEqual(["gen:u1"]);
+    expect(r.ok).toBe(true);
+    expect(r.triggered).toBe(true);
+    expect(r.physicalId).toBe("pl-daily-today:u1");
+  });
+
+  it("ensureHomePlaylist:生成后仍无内容 → 返回失败与原因", async () => {
+    for (const id of ["daily-recommend", "local-recommend", "daily-roam"]) {
+      db.delete(plugins).where(eq(plugins.name, id)).run();
+      unregisterPlugin(id);
+    }
+    sqlite.prepare("DELETE FROM playlist_songs WHERE playlist_id = 'pl-daily-today:u1'").run();
+    sqlite.prepare("DELETE FROM playlists WHERE id = 'pl-daily-today:u1'").run();
+    const called: string[] = [];
+    const p = fakeRecommender("f-today", "dailyPlaylist", "pl-daily-today", async () => { called.push("run"); return "ok"; });
+    (p.impl as any).generateForUser = async (userId: string) => { called.push(`gen:${userId}`); return { total: 0 }; };
+    registerPlugin(p.manifest as any, p.impl as any);
+    db.insert(plugins).values({ id: "f-today", name: "f-today", enabled: 1, config: "{}" }).run();
+    const r = await ensureHomePlaylist("pl-daily-today", "u1", { timeoutMs: 300 });
+    expect(called).toEqual(["gen:u1"]);
     expect(r.ok).toBe(false);
     expect(r.triggered).toBe(true);
-    expect(r.reason).toContain("超时");
+  });
+
+  it("ensureHomePlaylist:逻辑 id 缺省只允许访问自己的物理副本(跨用户拒绝)", async () => {
+    seedPlaylistWithContent("pl-daily-today:u1", "每日推荐");
+    sqlite.prepare("UPDATE playlists SET owner_id = 'u1', plugin_logical_id = 'pl-daily-today' WHERE id = 'pl-daily-today:u1'").run();
+    const r = await ensureHomePlaylist("pl-daily-today:u1", "u2", { timeoutMs: 200 });
+    expect(r.ok).toBe(false);
+    expect(r.reason).toContain("跨用户");
   });
 
   it("删除保护:管理端 DELETE 固定推荐歌单 → 400", async () => {

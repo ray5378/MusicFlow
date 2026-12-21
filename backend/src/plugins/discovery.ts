@@ -29,8 +29,8 @@ import { registerPlugin, getPlugin, getPluginImpl, getPluginConfig, getPluginCon
 import { seedPluginRows } from "./builtins.js";
 import { validatePermissions } from "./host.js";
 import { createPluginCrypto } from "./pluginCrypto.js";
-import { matchPlaylistInBackground } from "../services/plugin/shared.js";
 import { systemOwnerId } from "../services/plugin/shared.js";
+import { enqueueAutoMatchJob } from "../services/smartShuffle/autoMatchQueue.js";
 import { cacheRemoteCover, firstPlayableCoverFile } from "../services/playlistCover.js";
 import {
   loadSandboxedPlugin, type SandboxedPlugin, getSandboxModule, markSandboxModulePoisoned,
@@ -39,6 +39,7 @@ import {
 import { makeScopedStorage } from "./storage.js";
 import { matchSongsToLibrary } from "../services/plugin/libraryMatch.js";
 import { deletePlaylistCascade } from "../services/playlistDelete.js";
+import { applyPluginPlaylistWritePolicy, listPluginManagedPlaylists, PLAYLIST_POLICY_VALUES } from "../services/smartShuffle/playlistGateway.js";
 import { createComm } from "./comm.js";
 import { upsertPluginNotice, clearPluginNotice } from "./notices.js";
 import { proxyFetch } from "../services/proxy.js";
@@ -1054,6 +1055,13 @@ export function validateManifest(manifest: any): string | null {
   }
   const permErr = validatePermissions(manifest.permissions);
   if (permErr) return `manifest.permissions: ${permErr}`;
+  // playlistPolicy(可选):声明歌单写入策略时只能是 user-scoped / shared-source 两值。
+  // 缺失放行(只读插件/清理插件本就不写歌单);出现 import 等非法值必须拒绝(fail-closed)。
+  if (manifest.playlistPolicy != null) {
+    if (!(PLAYLIST_POLICY_VALUES as readonly string[]).includes(manifest.playlistPolicy)) {
+      return `manifest.playlistPolicy 非法: ${String(manifest.playlistPolicy)}(仅允许 user-scoped / shared-source)`;
+    }
+  }
   // longRunning:方法名(字符串)→ 预算毫秒,1s~300s 之间。
   if (manifest.longRunning != null) {
     if (typeof manifest.longRunning !== "object" || Array.isArray(manifest.longRunning)) {
@@ -1350,58 +1358,69 @@ export async function discoverExternalPlugins(
             return matchSongsToLibrary(arr as any);
           },
         },
-        playlists: {
-          upsert: async (playlistId: string, opts: any) => upsertPluginPlaylist(String(playlistId), opts || {}, id),
-          get: async (playlistId: string) => {
-            const p = sqlite.prepare("SELECT * FROM playlists WHERE id = ?").get(String(playlistId)) as any;
-            if (!p) return null;
-            const entries = sqlite.prepare("SELECT * FROM playlist_songs WHERE playlist_id = ? ORDER BY position").all(String(playlistId)) as any[];
-            return { ...p, entries };
-          },
-          // P1-2:轻量只读入口 —— 只回 playlists 行,不查 playlist_songs(避免把整张
-          // 歌单条目跨 VM 编组回插件)。榜单类插件只读 id/name/cover_art/song_count 4 个
-          // 标量,用 getMeta 即可,每条省掉一次大查询;get 保留不动(仍需 entries 的照用)。
-          getMeta: async (playlistId: string) => {
-            const p = sqlite.prepare("SELECT * FROM playlists WHERE id = ?").get(String(playlistId)) as any;
-            return p || null;
-          },
-          list: async () => {
-            const rows = sqlite.prepare("SELECT id, name, song_count, duration, source_platform, source_plugin, created_at, updated_at FROM playlists ORDER BY created_at DESC").all() as any[];
-            return rows;
-          },
-          replaceEntries: async (playlistId: string, entries: any[]) => {
-            // 刷新歌单只换条目:既有行的名称/描述/来源元数据原样保留,不得被
-            // upsertPluginPlaylist 的缺省值抹掉(MF-003 —— 否则前端平台徽标与
-            // findBySource 去重键随刷新丢失)。新歌单仍按默认值 + 当前插件归属创建。
-            const existing = sqlite
-              .prepare("SELECT name, comment, source_platform, source_url, source_plugin, external_id FROM playlists WHERE id = ?")
-              .get(String(playlistId)) as any;
-            return upsertPluginPlaylist(String(playlistId), {
-              name: existing?.name || "插件歌单",
-              description: existing?.comment ?? undefined,
-              sourcePlatform: existing?.source_platform ?? undefined,
-              sourceUrl: existing?.source_url ?? undefined,
-              externalId: existing?.external_id ?? undefined,
-              entries: entries || [],
-            }, existing ? (existing.source_plugin ?? undefined) : id);
-          },
-          updateCover: async (playlistId: string, coverSongId: string) => {
-            const cover = firstPlayableCoverFile(String(playlistId), { preferSongId: String(coverSongId) });
-            if (cover) sqlite.prepare("UPDATE playlists SET cover_art = ?, updated_at = ? WHERE id = ?").run(cover, new Date().toISOString(), String(playlistId));
-            return { ok: true };
-          },
-          findBySource: async (sourcePlatform: string, externalId: string) => {
-            const p = sqlite.prepare("SELECT * FROM playlists WHERE source_platform = ? AND external_id = ? LIMIT 1").get(String(sourcePlatform), String(externalId)) as any;
-            return p || null;
-          },
-          delete: async (playlistId: string) => {
-            // A4（2026-12-16）：playlist_favorites / study_playlist_progress 有指向
-            // playlists(id) 的 FK 且无 CASCADE —— 只删 playlist_songs 会抛
-            // `FOREIGN KEY constraint failed`（240 playlist-cleaner 日志实测）。
-            // 统一走 deletePlaylistCascade：事务内清空全部引用行再删主行。
-            return deletePlaylistCascade(String(playlistId));
-          },
-        },
+        playlists: (() => {
+          const legacyGateway = {
+            upsert: async (pid: string, o: any) => upsertPluginPlaylist(String(pid), o || {}, id),
+            delete: async (pid: string) => deletePlaylistCascade(String(pid)),
+            updateCover: async (pid: string, coverSongId: string) => {
+              const cover = firstPlayableCoverFile(String(pid), { preferSongId: String(coverSongId) });
+              if (cover) sqlite.prepare("UPDATE playlists SET cover_art = ?, updated_at = ? WHERE id = ?").run(cover, new Date().toISOString(), String(pid));
+              return { ok: true };
+            },
+            replaceEntries: async (pid: string, entries: any[]) => {
+              // 刷新歌单只换条目:既有行的名称/描述/来源元数据原样保留,不得被
+              // upsertPluginPlaylist 的缺省值抹掉(MF-003 —— 否则前端平台徽标与
+              // findBySource 去重键随刷新丢失)。新歌单仍按默认值 + 当前插件归属创建。
+              const existing = sqlite
+                .prepare("SELECT name, comment, source_platform, source_url, source_plugin, external_id FROM playlists WHERE id = ?")
+                .get(String(pid)) as any;
+              return upsertPluginPlaylist(String(pid), {
+                name: existing?.name || "插件歌单",
+                description: existing?.comment ?? undefined,
+                sourcePlatform: existing?.source_platform ?? undefined,
+                sourceUrl: existing?.source_url ?? undefined,
+                externalId: existing?.external_id ?? undefined,
+                entries: entries || [],
+              }, existing ? (existing.source_plugin ?? undefined) : id);
+            },
+          };
+          const readableId = (raw: any): string => {
+            let v = String(raw ?? "").trim();
+            try { v = decodeURIComponent(v); } catch { /* 保持原值 */ }
+            if (v.includes(":")) throw new Error(`物理副本 id 不允许经插件宿主桥访问: ${v}`);
+            return v;
+          };
+          return {
+            upsert: async (playlistId: string, opts: any) =>
+              applyPluginPlaylistWritePolicy({ method: "upsert", pluginId: id, playlistId, opts: opts || {}, legacy: legacyGateway }),
+            get: async (playlistId: string) => {
+              const pid = readableId(playlistId);
+              const p = sqlite.prepare("SELECT * FROM playlists WHERE id = ?").get(pid) as any;
+              if (!p) return null;
+              const entries = sqlite.prepare("SELECT * FROM playlist_songs WHERE playlist_id = ? ORDER BY position").all(pid) as any[];
+              return { ...p, entries };
+            },
+            // P1-2:轻量只读入口 —— 只回 playlists 行,不查 playlist_songs(避免把整张
+            // 歌单条目跨 VM 编组回插件)。榜单类插件只读 id/name/cover_art/song_count 4 个
+            // 标量,用 getMeta 即可,每条省掉一次大查询;get 保留不动(仍需 entries 的照用)。
+            getMeta: async (playlistId: string) => {
+              const pid = readableId(playlistId);
+              const p = sqlite.prepare("SELECT * FROM playlists WHERE id = ?").get(pid) as any;
+              return p || null;
+            },
+            list: async () => listPluginManagedPlaylists(),
+            replaceEntries: async (playlistId: string, entries: any[]) =>
+              applyPluginPlaylistWritePolicy({ method: "replaceEntries", pluginId: id, playlistId, entries: entries || [], legacy: legacyGateway }),
+            updateCover: async (playlistId: string, coverSongId: string) =>
+              applyPluginPlaylistWritePolicy({ method: "updateCover", pluginId: id, playlistId, coverSongId: String(coverSongId ?? ""), legacy: legacyGateway }),
+            findBySource: async (sourcePlatform: string, externalId: string) => {
+              const p = sqlite.prepare("SELECT * FROM playlists WHERE source_platform = ? AND external_id = ? LIMIT 1").get(String(sourcePlatform), String(externalId)) as any;
+              return p || null;
+            },
+            delete: async (playlistId: string) =>
+              applyPluginPlaylistWritePolicy({ method: "delete", pluginId: id, playlistId, legacy: legacyGateway }),
+          };
+        })(),
         sources: {
           complete: async (opts: any) => completeFromSources(opts || {}),
           completeBatch: async (list: any) => completeBatchFromSources(list),
@@ -1672,10 +1691,9 @@ async function upsertPluginPlaylist(playlistId: string, opts: any, sourcePlugin?
       "SELECT COUNT(*) AS n FROM playlist_songs WHERE playlist_id = ? AND playable = 0 AND external_title IS NOT NULL AND external_title <> ''",
     ).get(playlistId) as { n: number };
     if ((extCount?.n || 0) > 0) {
+      // 阶段 4B:只写待匹配 job,由主进程 worker 限额消费;透传 matchProvider。
       const matchProvider = typeof opts?.matchProvider === "string" && opts.matchProvider ? opts.matchProvider : undefined;
-      matchPlaylistInBackground(playlistId, undefined, matchProvider).catch((e) => {
-        log.error(`${playlistId} 后台匹配失败`, { err: e?.message || e });
-      });
+      enqueueAutoMatchJob(playlistId, { matchProvider });
     }
   }
   return sqlite.prepare("SELECT * FROM playlists WHERE id = ?").get(playlistId);

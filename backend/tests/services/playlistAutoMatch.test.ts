@@ -11,8 +11,12 @@ const h = vi.hoisted(() => ({
     getContentContext: vi.fn(() => "playlist:pl1"),
     snapshot: vi.fn(() => ({ items: [] as any[] })),
     enqueue: vi.fn(async () => undefined),
+    // 阶段 5 精确入队接口:默认不挂(走 enqueue 回退,兼容既有用例),专项用例临时挂上。
+    appendMatchedItems: undefined as undefined | ((...a: any[]) => any),
   },
   match: vi.fn(),
+  resolveActor: vi.fn(async () => ({ ok: false })),
+  enqueueJob: vi.fn(),
   resolveContentSongs: vi.fn(),
   songsToQueueItems: vi.fn((rows: any[]) => rows.map((r) => ({ songId: r.id, title: r.title }))),
   broadcast: vi.fn(),
@@ -30,6 +34,14 @@ vi.mock("../../src/services/content.js", () => ({
 
 vi.mock("../../src/services/plugin/shared.js", () => ({
   matchPlaylistInBackground: (...a: any[]) => (h.match as any)(...a),
+}));
+
+// 阶段 4B:actor 解析 + 高优先级 job 标记
+vi.mock("../../src/services/smartShuffle/userPlaylists.js", () => ({
+  resolvePlaylistForActor: (...a: any[]) => (h.resolveActor as any)(...a),
+}));
+vi.mock("../../src/services/smartShuffle/autoMatchQueue.js", () => ({
+  enqueueAutoMatchJob: (...a: any[]) => (h.enqueueJob as any)(...a),
 }));
 
 vi.mock("../../src/services/ws/index.js", () => ({
@@ -68,9 +80,12 @@ beforeEach(() => {
   h.qc.snapshot.mockReturnValue({ items: [] });
   h.qc.enqueue.mockResolvedValue(undefined);
   h.match.mockImplementation(finishingWith(okStats()));
+  h.resolveActor.mockImplementation(async () => ({ ok: false }));
+  h.enqueueJob.mockImplementation(() => undefined);
   h.resolveContentSongs.mockResolvedValue({ rows: [{ id: "s1", title: "A" }], name: "pl1" });
   h.songsToQueueItems.mockImplementation((rows: any[]) => rows.map((r) => ({ songId: r.id, title: r.title })));
   h.broadcast.mockImplementation(() => undefined);
+  h.qc.appendMatchedItems = undefined; // 默认走 enqueue 回退(兼容既有断言)
   h.logs.info.length = 0;
   h.logs.warn.length = 0;
 });
@@ -274,5 +289,81 @@ describe("runPlaylistAutoMatch:WS 回执(歌单页据此刷新)", () => {
     const r = await runPlaylistAutoMatch("pl-ws-c", { playerId: "p", contentContext: "playlist:pl1" });
     expect(r.matched).toBe(3);
     expect(r.appended).toBe(1);
+  });
+});
+
+describe("阶段 4B:按 actor 解析本人副本 + 高优先级 job", () => {
+  it("传 actorUserId 且解析成功 → 匹配作用于物理副本 id,并写高优先级 job", async () => {
+    h.resolveActor.mockResolvedValue({ ok: true, row: { id: "pl-actor-u1-copy" } });
+    const r = await runPlaylistAutoMatch("pl-actor-logical", { actorUserId: "u1", priority: 10 });
+    expect(r.skipped).toBeUndefined();
+    expect(h.resolveActor).toHaveBeenCalledWith("pl-actor-logical", "u1");
+    expect(h.match).toHaveBeenCalledTimes(1);
+    expect(h.match.mock.calls[0][0]).toBe("pl-actor-u1-copy");
+    expect(h.enqueueJob).toHaveBeenCalledWith("pl-actor-u1-copy", { priority: 10 });
+  });
+
+  it("未传 priority → 默认高优先级 10", async () => {
+    h.resolveActor.mockResolvedValue({ ok: true, row: { id: "pl-actor-u1-copy2" } });
+    await runPlaylistAutoMatch("pl-actor-logical2", { actorUserId: "u1" });
+    expect(h.enqueueJob).toHaveBeenCalledWith("pl-actor-u1-copy2", { priority: 10 });
+  });
+
+  it("解析失败 → 回退原 id,不写 job(向后兼容普通歌单)", async () => {
+    h.resolveActor.mockResolvedValue({ ok: false });
+    await runPlaylistAutoMatch("pl-actor-plain-fail", { actorUserId: "u1" });
+    expect(h.match.mock.calls[0][0]).toBe("pl-actor-plain-fail");
+    expect(h.enqueueJob).not.toHaveBeenCalled();
+  });
+
+  it("未传 actorUserId → 完全不解析、不写 job(既有调用方语义不变)", async () => {
+    await runPlaylistAutoMatch("pl-actor-plain-noactor");
+    expect(h.resolveActor).not.toHaveBeenCalled();
+    expect(h.enqueueJob).not.toHaveBeenCalled();
+    expect(h.match.mock.calls[0][0]).toBe("pl-actor-plain-noactor");
+  });
+
+  it("actor 解析抛错 → 回退原 id 不崩", async () => {
+    h.resolveActor.mockRejectedValue(new Error("db down"));
+    const r = await runPlaylistAutoMatch("pl-actor-plain-throw", { actorUserId: "u1" });
+    expect(r.skipped).toBeUndefined();
+    expect(h.match.mock.calls[0][0]).toBe("pl-actor-plain-throw");
+  });
+});
+
+describe("阶段 5:精确入队接口透传与 queue_rev 校验", () => {
+  it("控制器有 appendMatchedItems → 优先走新接口,透传 contentContext/expectedRev/baseUrl", async () => {
+    const fn = vi.fn(() => ({ appended: 1 }));
+    h.qc.appendMatchedItems = fn;
+    h.resolveContentSongs.mockResolvedValue({ rows: [{ id: "s1", title: "s1" }, { id: "s9", title: "s9" }], name: "pl1" });
+    h.qc.snapshot.mockReturnValue({ items: [{ songId: "s1" }] });
+    const r = await runPlaylistAutoMatch("pl-newapi-a", {
+      playerId: "dlna:x", contentContext: "playlist:pl1", baseUrl: "http://h:1", expectedRev: 7,
+    });
+    expect(r.appended).toBe(1);
+    expect(fn).toHaveBeenCalledWith("dlna:x", [{ songId: "s9", title: "s9" }], {
+      contentContext: "playlist:pl1", expectedRev: 7, baseUrl: "http://h:1",
+    });
+    expect(h.qc.enqueue).not.toHaveBeenCalled();
+  });
+
+  it("新接口报 rev-changed → skipped='rev-changed',appended 保持 0", async () => {
+    h.qc.appendMatchedItems = vi.fn(() => ({ appended: 0, skipped: "rev-changed" }));
+    const r = await runPlaylistAutoMatch("pl-newapi-b", { playerId: "p", contentContext: "playlist:pl1" });
+    expect(r.skipped).toBe("rev-changed");
+    expect(r.appended).toBe(0);
+  });
+
+  it("新接口报 context-mismatch → 归一为 'context-mismatch'", async () => {
+    h.qc.appendMatchedItems = vi.fn(() => ({ appended: 0, skipped: "context-mismatch" }));
+    const r = await runPlaylistAutoMatch("pl-newapi-c", { playerId: "p", contentContext: "playlist:pl1" });
+    expect(r.skipped).toBe("context-mismatch");
+  });
+
+  it("新接口返回 appended=0(队列已全有)→ 不报错", async () => {
+    h.qc.appendMatchedItems = vi.fn(() => ({ appended: 0 }));
+    const r = await runPlaylistAutoMatch("pl-newapi-d", { playerId: "p", contentContext: "playlist:pl1" });
+    expect(r.appended).toBe(0);
+    expect(r.matched).toBe(3);
   });
 });

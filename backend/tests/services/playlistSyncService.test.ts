@@ -87,6 +87,10 @@ function wishCount() {
   return (sqlite.prepare("SELECT COUNT(*) AS n FROM wishes").get() as Any).n as number;
 }
 
+function jobCount(playlistId: string) {
+  return (sqlite.prepare("SELECT COUNT(*) AS n FROM plugin_auto_match_jobs WHERE playlist_id = ?").get(playlistId) as Any).n as number;
+}
+
 function plRow(id: string) {
   return sqlite.prepare("SELECT * FROM playlists WHERE id = ?").get(id) as Any;
 }
@@ -110,7 +114,7 @@ beforeEach(() => {
   vi.resetAllMocks();
   vi.useRealTimers();
   clearLibraryIndex();
-  for (const t of ["playlist_songs", "wishes", "playlists", "songs", "user_favorite_songs", "recommend_pool"]) {
+  for (const t of ["playlist_songs", "wishes", "playlists", "songs", "user_favorite_songs", "recommend_pool", "plugin_auto_match_jobs"]) {
     sqlite.prepare(`DELETE FROM ${t}`).run();
   }
   f.importPlaylistFromUrl.mockImplementation(async () => ({ name: "远程歌单", platform: "netease", tracks: [] }));
@@ -243,25 +247,23 @@ describe("rebuildPlaylistEntries — 首次重建", () => {
     expect(entries("pl-1")[0].song_id).toBe("s1");
   });
 
-  it("已是 stub 且仍然匹配不上 → 不放后台自动匹配(newUnmatched 才算新)", async () => {
+  it("已是 stub 且仍然匹配不上 → 不写待匹配 job(newUnmatched 才算新)", async () => {
     seedPlaylist("pl-1");
     const t = [track({ externalId: "e9", title: "没有的", artist: "A" })];
     await rebuildPlaylistEntries("pl-1", imported(t), { userId: adminId });
-    expect(f.matchPlaylistInBackground).toHaveBeenCalledTimes(1);
+    expect(jobCount("pl-1")).toBe(1);
 
     await rebuildPlaylistEntries("pl-1", imported(t), { userId: adminId });
-    // 第二次仍是同一 stub,未新增 → 不再触发
-    expect(f.matchPlaylistInBackground).toHaveBeenCalledTimes(1);
+    // 第二次仍是同一 stub,未新增 → 不再入队
+    expect(jobCount("pl-1")).toBe(1);
   });
 
-  it("后台自动匹配失败 → 只记日志,不把重建结果判成失败", async () => {
+  it("新增 stub → 只写待匹配 job,不在本进程 fire-and-forget 跑匹配", async () => {
     seedPlaylist("pl-1");
-    f.matchPlaylistInBackground.mockRejectedValue(new Error("匹配服务不可达"));
     const r = await rebuildPlaylistEntries("pl-1", imported([track({ externalId: "e1", title: "没有的", artist: "A" })]), { userId: adminId });
     expect(r.unmatched).toBe(1);
-    // fire-and-forget 的 catch 在下一个宏任务里执行,给它一次机会跑完(覆盖日志分支)
-    await new Promise((done) => setTimeout(done, 0));
-    expect(f.matchPlaylistInBackground).toHaveBeenCalledTimes(1);
+    expect(jobCount("pl-1")).toBe(1);
+    expect(f.matchPlaylistInBackground).not.toHaveBeenCalled();
   });
 
   it("wish 批量去重:批内同曲只建一条;已有 pending 的不重复建", async () => {

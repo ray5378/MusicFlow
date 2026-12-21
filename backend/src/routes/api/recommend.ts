@@ -33,6 +33,7 @@ import {
   touch,
 } from "./shared.js";
 import { warmPlatformPoolOnBoot } from "../../services/plugin/localPlatformRecommend.js";
+import { resolveHomeCardMeta, scheduleHomeCardGeneration } from "../../services/smartShuffle/homeFixedCards.js";
 import { createLogger } from "../../utils/logger.js";
 
 const localLog = createLogger("LOCAL-RECOMMEND");
@@ -994,6 +995,7 @@ app.get("/v1/recommend/home-cards", (c) => {
   // ?all=1 返回全部固定推荐歌单(含未开启「在首页显示」的),供音流等场景
   // 选择固定引用;默认只返回 showOnHome(首页展示)。
   const all = c.req.query("all") === "1";
+  const userId = (c.get("user") as any)?.id || "";
   const plugins = listHomeCardPlugins().filter((p) => p.showOnHome || all);
   // 位次排序:0(未固定)排最后,固定位次升序。
   const sorted = [...plugins].sort((a, b) => {
@@ -1002,13 +1004,19 @@ app.get("/v1/recommend/home-cards", (c) => {
     return pa - pb || a.pluginId.localeCompare(b.pluginId);
   });
   const cards = sorted.map((p) => {
+    // 每用户化后固定卡逻辑行可能不存在:先查逻辑行,缺行再按「本人物理副本 → 最新快照」
+    // 兜底(位置稳定不跳位并标 generating);none 时后台 single-flight 补充生成。
     const pl = sqlite.prepare("SELECT id, name, song_count, cover_art FROM playlists WHERE id = ?").get(p.playlistId) as any;
+    const meta = pl
+      ? { name: String(pl.name || ""), songCount: Number(pl.song_count) || 0, source: "row" as const, generating: false }
+      : resolveHomeCardMeta(p.playlistId, userId);
     // 缺行可观测(2026-11-15):固定卡声明的歌单行不存在时(插件当日还没生成 / 歌单被删 /
     // manifest id 配错),songCount 会静默变成 0、coverArt 变 null,前端按门槛把整张卡吞掉,
     // 现场只表现为「首页少了一张卡」,任何日志都查不到。这里补一条 warn 带上两侧 id,
     // 并在该卡对象上标 missing(只在缺行时出现,既有字段名/类型一律不变)。
-    const missing = !pl;
+    const missing = meta.source === "none";
     if (missing) {
+      scheduleHomeCardGeneration(p.playlistId, userId);
       // 每张卡每小时最多一条:长期坏卡不会把日志刷爆。
       const hourBucket = Math.floor(Date.now() / 3600000);
       if (homeCardsMissingWarnedBucket !== hourBucket) {
@@ -1030,14 +1038,16 @@ app.get("/v1/recommend/home-cards", (c) => {
       capabilities: p.capabilities,
       isCombo: p.capabilities.includes("comboPlaylist"),
       // 歌单信息(前端按 songCount > 30 门槛展示)
-      playlistName: pl?.name || "",
-      songCount: pl?.song_count || 0,
+      playlistName: meta.name,
+      songCount: meta.songCount,
       // 统一返回标准逻辑 ref pl-<id>(getCoverArt 按 pl- 前缀查歌单行解析;
       // 直接返回 cover_art 原始值(如 pl-pl-daily-today.jpg)会被当成 playlistId
       // 查表失败 → 首页卡片无封面)。
-      coverArt: pl ? `pl-${p.playlistId}` : null,
+      coverArt: meta.source === "none" ? null : `pl-${p.playlistId}`,
     };
-    return missing ? { ...card, missing: true } : card;
+    if (missing) return { ...card, missing: true };
+    if (meta.generating) return { ...card, generating: true };
+    return card;
   });
   return c.json({ success: true, cards });
 });

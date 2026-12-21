@@ -1,41 +1,65 @@
-// Daily-roam「今日漫游」组合歌单生成器。
+// Daily-roam「今日漫游」组合歌单生成器(每用户物理副本)。
 //
-// 职责:把其他 recommender 插件生成的歌单(默认:每日推荐 pl-daily-today +
-// 本地推荐 pl-daily-local)合并、去重,重建为固定 id 的「今日漫游」组合歌单
-// (pl-daily-roam)。首页顶部固定展示的就是这个组合歌单。
-//
-// 关键设计:
-//   - 按 capability("comboPlaylist")注册,调度器在 dailyPlaylist / localPlaylist
-//     之后跑,保证先有源歌单、再有组合歌单。
-//   - 源歌单列表可配置(sourcePlaylists,playlist-multi),默认取两张固定推荐;
-//     用户可增删,但至少保留 1 个。
-//   - 只合并「可播放」条目(playable=1 且 song_id 非空),按源歌单 position 顺序,
-//     跨源去重(song_id 唯一)。
-//   - 固定 id pl-daily-roam,当天幂等(comment 含日期),force 可强制重建。
+// 职责:为每个活跃用户在其私有物理歌单 `pl-daily-roam:<userId>` 中生成「今日漫游」
+// 组合歌单(目标 500 首):
+//   1. 配置来源 sourcePlaylists(默认逻辑 id pl-daily-today + pl-daily-local,经统一
+//      resolver 解析到当前用户副本并确保生成);
+//   2. 四个优先类合歌单(按默认关键词 id,经身份注册表钩子解析逻辑 id);
+//   3. 全部类合歌单(身份注册表枚举,不自行拼 pl-kw- 前缀);
+//   4. 全库随机(kind='music'、可播放)。
+// 排序统一调用 smartShuffleApi().buildOrder(...),本文件不实现第二份分层/间隔算法。
+// 当天幂等(comment 含日期),force 强制重建;依赖插件停用/缺失跳过该级,不报错。
 import { sqlite } from "../../db/index.js";
 import { getPluginConfig } from "../../plugins/registry.js";
 import type { ComboPlaylistPlugin, PluginManifest } from "../../plugins/types.js";
-import { FIXED_TODAY_ID } from "./dailyRecommend.js";
-import { LOCAL_FIXED_PLAYLIST_ID } from "./localRecommend.js";
-import { todayStr, systemOwnerId } from "./shared.js";
+import { todayStr } from "./shared.js";
 import { pickDailyRotatedCover, syncCoverClaim } from "../playlistCover.js";
 import { SCHEDULE_FIELDS } from "./scheduleFields.js";
+import { smartShuffleApi } from "../pluginAccess.js";
+import {
+  findDeclaredLogicalIdForKey,
+  findPlaylistDeclaration,
+  isDeclaredLogicalPlaylist,
+  listDeclaredLogicalIds,
+} from "../smartShuffle/identity.js";
+import {
+  ENSURE_BUDGET_MS,
+  ensureUserPlaylist,
+  listActiveUserIds,
+  physicalPlaylistId,
+  markUserPlaylistState,
+  parsePhysicalPlaylistId,
+} from "../smartShuffle/userPlaylists.js";
+import { migrateLegacySharedFixedRows } from "../smartShuffle/legacyMigration.js";
 
 export const DAILY_ROAM_PLUGIN_ID = "daily-roam";
 export const ROAM_PLAYLIST_ID = "pl-daily-roam";
 export const ROAM_TAG = "[daily-recommend-roam]";
 const NAME_ROAM = "今日漫游";
+const TARGET_TOTAL = 500;
 
-// 默认组合来源:每日推荐 + 本地推荐(固定 id 是内置插件间的稳定契约,不写死插件名)。
-const DEFAULT_SOURCES = [FIXED_TODAY_ID, LOCAL_FIXED_PLAYLIST_ID];
+// 默认组合来源:每日推荐 + 本地推荐(逻辑 id 是插件间稳定契约)。
+const DEFAULT_SOURCES = ["pl-daily-today", "pl-daily-local"];
+// 四个优先类合关键词 id(仅内部匹配常量;逻辑 id 一律经身份注册表钩子解析)。
+const PRIORITY_KEYWORD_IDS = ["kw-fcada73f13", "kw-54d5bc9160", "kw-7949f4cdf2", "kw-b63d633a0d"];
 
 export interface RoamResult {
   date: string;
   playlistId: string;
+  logicalId?: string;
+  userId?: string;
   name: string;
   total: number;
   sources: string[];
   skipped: boolean;
+  partial?: boolean;
+}
+
+export interface RoamGenerateOpts {
+  force?: boolean;
+  deadline?: number;
+  visiting?: Set<string>;
+  depth?: number;
 }
 
 /** 读配置的源歌单 id 列表(playlist-multi);非法/为空时回落默认两张固定推荐。 */
@@ -51,104 +75,282 @@ function loadSources(): string[] {
   }
 }
 
-// 确保固定 id 的「今日漫游」歌单行存在(首次创建)。
-function ensureRoamPlaylist(): any {
-  let row = sqlite.prepare("SELECT * FROM playlists WHERE id = ?").get(ROAM_PLAYLIST_ID) as any;
+/** 配置来源保存时归一:插件托管逻辑/物理 id 一律归一为逻辑 id。 */
+export function normalizeRoamSourceId(raw: string): string {
+  const id = String(raw || "").trim();
+  if (!id) return id;
+  if (isDeclaredLogicalPlaylist(id)) return id;
+  const phys = parsePhysicalPlaylistId(id);
+  if (phys) return phys.logicalId;
+  return id;
+}
+
+// 确保当前用户的物理漫游歌单行存在(首次创建)。
+function ensureRoamPlaylistRow(userId: string): any {
+  const physicalId = physicalPlaylistId(ROAM_PLAYLIST_ID, userId);
+  let row = sqlite.prepare("SELECT * FROM playlists WHERE id = ?").get(physicalId) as any;
+  const now = new Date().toISOString();
   if (!row) {
-    const now = new Date().toISOString();
     sqlite.prepare(`
-      INSERT INTO playlists (id, name, owner_id, is_public, comment, cover_art, source_url, source_platform, external_id, sync_enabled, created_at, updated_at)
-      VALUES (?, ?, ?, 1, ?, NULL, NULL, 'mixed', NULL, 0, ?, ?)
-    `).run(ROAM_PLAYLIST_ID, NAME_ROAM, systemOwnerId(), ROAM_TAG, now, now);
-    row = sqlite.prepare("SELECT * FROM playlists WHERE id = ?").get(ROAM_PLAYLIST_ID) as any;
-  } else if (row.name !== NAME_ROAM) {
-    sqlite.prepare("UPDATE playlists SET name = ?, updated_at = ? WHERE id = ?")
-      .run(NAME_ROAM, new Date().toISOString(), ROAM_PLAYLIST_ID);
-    row.name = NAME_ROAM;
+      INSERT INTO playlists (id, name, owner_id, is_public, comment, cover_art, source_url, source_plugin, source_platform, external_id, sync_enabled, favorite, plugin_logical_id, kind, created_at, updated_at)
+      VALUES (?, ?, ?, 0, ?, NULL, NULL, ?, NULL, NULL, 0, 0, ?, 'music', ?, ?)
+    `).run(physicalId, NAME_ROAM, userId, ROAM_TAG, DAILY_ROAM_PLUGIN_ID, ROAM_PLAYLIST_ID, now, now);
+    row = sqlite.prepare("SELECT * FROM playlists WHERE id = ?").get(physicalId) as any;
+  } else if (row.name !== NAME_ROAM || row.owner_id !== userId || row.plugin_logical_id !== ROAM_PLAYLIST_ID) {
+    sqlite.prepare("UPDATE playlists SET name = ?, owner_id = ?, is_public = 0, plugin_logical_id = ?, updated_at = ? WHERE id = ?")
+      .run(NAME_ROAM, userId, ROAM_PLAYLIST_ID, now, physicalId);
+    row = sqlite.prepare("SELECT * FROM playlists WHERE id = ?").get(physicalId) as any;
   }
   return row;
 }
 
-// 收集单个源歌单的可播放条目(按 position 顺序)。返回 {songId, duration} 列表。
-function collectSourceEntries(playlistId: string): { songId: string; duration: number }[] {
+interface RoamEntry {
+  songId: string;
+  duration: number;
+  artist: string | null;
+  artistId: string | null;
+}
+
+// 收集单个歌单的可播放音乐条目(按 position 顺序)。
+function collectSourceEntries(playlistId: string): RoamEntry[] {
   const rows = sqlite.prepare(`
-    SELECT ps.song_id AS songId, COALESCE(s.duration, 0) AS duration
+    SELECT ps.song_id AS songId, COALESCE(s.duration, 0) AS duration,
+           s.artist AS artist, s.artist_id AS artistId
     FROM playlist_songs ps
-    LEFT JOIN songs s ON ps.song_id = s.id
-    WHERE ps.playlist_id = ? AND ps.playable = 1 AND ps.song_id IS NOT NULL AND s.path IS NOT NULL
+    JOIN songs s ON ps.song_id = s.id
+    WHERE ps.playlist_id = ? AND ps.playable = 1 AND ps.song_id IS NOT NULL
+      AND s.path IS NOT NULL AND COALESCE(s.kind, 'music') = 'music'
     ORDER BY ps.position ASC
-  `).all(playlistId) as { songId: string; duration: number }[];
+  `).all(playlistId) as RoamEntry[];
   return rows;
 }
 
-/** 重建「今日漫游」组合歌单(默认当天幂等;opts.force=true 强制重建)。 */
-export function generateRoamPlaylist(opts?: { force?: boolean }): RoamResult {
+/** 为指定用户生成/确保「今日漫游」物理副本(目标 500 首,逐级按需 ensure)。 */
+export async function generateRoamPlaylistForUser(userId: string, opts: RoamGenerateOpts = {}): Promise<RoamResult> {
+  const uid = String(userId || "").trim();
   const dateStr = todayStr();
-  const row = ensureRoamPlaylist();
-  // 当天幂等:comment 含今天日期 = 今天已生成过(force 跳过)。
-  // 例外:某个源歌单在漫游生成之后又更新过(如当天手动刷新「每日推荐」,封面/内容
-  // 已变)→ 跟随重建,否则漫游封面停留在旧值,可能与其源歌单的新封面撞车。
-  if (!opts?.force && (row.comment || "").includes(dateStr)) {
-    // 每源一次轻量查询:同时判断「源歌单比漫游更新」与「封面与源歌单撞车」。
-    const srcRows = loadSources().map((src) =>
-      sqlite.prepare("SELECT cover_art, updated_at FROM playlists WHERE id = ?").get(src) as any
+  if (!uid) {
+    return { date: dateStr, playlistId: ROAM_PLAYLIST_ID, name: NAME_ROAM, total: 0, sources: [], skipped: true };
+  }
+  const physicalId = physicalPlaylistId(ROAM_PLAYLIST_ID, uid);
+  const row = ensureRoamPlaylistRow(uid);
+
+  // 当天幂等(force 跳过):源歌单在漫游之后又更新或封面撞车 → 跟随重建自愈。
+  if (!opts.force && (row.comment || "").includes(dateStr)) {
+    const configuredSources = loadSources().map(normalizeRoamSourceId);
+    const sourcePhysicalIds = configuredSources
+      .filter((s) => isDeclaredLogicalPlaylist(s))
+      .map((s) => physicalPlaylistId(s, uid))
+      .filter((id) => !!sqlite.prepare("SELECT id FROM playlists WHERE id = ?").get(id));
+    const srcRows = sourcePhysicalIds.map(
+      (id) => sqlite.prepare("SELECT cover_art, updated_at FROM playlists WHERE id = ?").get(id) as any,
     );
     const srcNewer = srcRows.some((s) => s && s.updated_at > row.updated_at);
-    // 自愈:封面与任一源歌单相同(历史遗留/手动改动导致的撞车)→ 也重建,
-    // 让「都已跳过幂等」的存量撞车状态能被自动修复。
     const coverClash = !!row.cover_art && srcRows.some((s) => s && s.cover_art === row.cover_art);
     if (!srcNewer && !coverClash) {
-      // 幂等跳过:把当天实际封面同步进锁表,保证后续歌单生成时正确排除。
-      syncCoverClaim(ROAM_PLAYLIST_ID, dateStr, row.cover_art);
-      return { date: dateStr, playlistId: ROAM_PLAYLIST_ID, name: NAME_ROAM, total: 0, sources: [], skipped: true };
+      syncCoverClaim(physicalId, dateStr, row.cover_art);
+      return { date: dateStr, playlistId: ROAM_PLAYLIST_ID, logicalId: ROAM_PLAYLIST_ID, userId: uid, name: NAME_ROAM, total: 0, sources: [], skipped: true };
     }
   }
 
-  const sources = loadSources();
-  // 跨源合并 + 去重(保留先出现源的顺序)。
+  const deadline = opts.deadline ?? Date.now() + ENSURE_BUDGET_MS;
+  const visiting = new Set(opts.visiting || []);
+  visiting.add(ROAM_PLAYLIST_ID);
+  const depth = opts.depth ?? 0;
+
+  const merged: RoamEntry[] = [];
   const seen = new Set<string>();
-  const merged: { songId: string; duration: number }[] = [];
   const sourceNames: string[] = [];
-  for (const src of sources) {
-    const pl = sqlite.prepare("SELECT name FROM playlists WHERE id = ?").get(src) as any;
-    if (!pl) continue;
-    sourceNames.push(pl.name || src);
-    for (const e of collectSourceEntries(src)) {
-      if (seen.has(e.songId)) continue;
+  const processedLogical = new Set<string>();
+  let partial = false;
+
+  const addEntries = (list: RoamEntry[]): void => {
+    for (const e of list) {
+      if (merged.length >= TARGET_TOTAL) return;
+      if (!e?.songId || seen.has(e.songId)) continue;
       seen.add(e.songId);
       merged.push(e);
     }
+  };
+
+  const collectLogical = async (logicalId: string, label?: string): Promise<boolean> => {
+    if (processedLogical.has(logicalId)) return false;
+    processedLogical.add(logicalId);
+    if (Date.now() >= deadline) {
+      partial = true;
+      return false;
+    }
+    const res = await ensureUserPlaylist(logicalId, uid, {
+      deadline,
+      visiting,
+      depth: depth + 1,
+      requirePlayable: false,
+    });
+    if (!res.ok || !res.physicalId) return false;
+    if (res.reason === "timeout" || res.partial) partial = true;
+    const entries = collectSourceEntries(res.physicalId);
+    if (entries.length > 0) {
+      sourceNames.push(label || res.row?.name || logicalId);
+      addEntries(entries);
+    }
+    return entries.length > 0;
+  };
+
+  // ---- 第 1 级:配置来源歌单 ----
+  for (const rawSrc of loadSources()) {
+    if (merged.length >= TARGET_TOTAL) break;
+    const src = normalizeRoamSourceId(rawSrc);
+    if (!src) continue;
+    if (isDeclaredLogicalPlaylist(src)) {
+      await collectLogical(src);
+      continue;
+    }
+    const phys = parsePhysicalPlaylistId(src);
+    if (phys) {
+      // 旧物理 id:跨用户私有副本一律跳过
+      if (phys.userId !== uid) continue;
+      await collectLogical(phys.logicalId);
+      continue;
+    }
+    const pl = sqlite.prepare("SELECT * FROM playlists WHERE id = ?").get(src) as any;
+    if (!pl) continue;
+    if (pl.owner_id !== uid && !pl.is_public && !pl.source_url) continue;
+    const entries = collectSourceEntries(src);
+    if (entries.length > 0) {
+      sourceNames.push(pl.name || src);
+      addEntries(entries);
+    }
+  }
+
+  // ---- 第 2 级:四个优先类合歌单(逻辑 id 经身份注册表钩子解析) ----
+  for (const kwId of PRIORITY_KEYWORD_IDS) {
+    if (merged.length >= TARGET_TOTAL) break;
+    const logical = findDeclaredLogicalIdForKey(kwId);
+    if (logical) await collectLogical(logical);
+  }
+
+  // ---- 第 3 级:全部类合歌单(identity 枚举 scope 声明) ----
+  if (merged.length < TARGET_TOTAL) {
+    for (const logical of listDeclaredLogicalIds()) {
+      if (merged.length >= TARGET_TOTAL) break;
+      if (processedLogical.has(logical)) continue;
+      const decl = findPlaylistDeclaration(logical);
+      if (!decl || decl.kind !== "scope") continue;
+      await collectLogical(logical);
+    }
+  }
+
+  // ---- 第 4 级:全库随机(kind='music' 可播放,过滤已收录) ----
+  if (merged.length < TARGET_TOTAL) {
+    const remain = TARGET_TOTAL - merged.length;
+    const rows = sqlite.prepare(`
+      SELECT s.id AS songId, COALESCE(s.duration, 0) AS duration,
+             s.artist AS artist, s.artist_id AS artistId
+      FROM songs s
+      WHERE s.path IS NOT NULL AND COALESCE(s.kind, 'music') = 'music'
+      ORDER BY RANDOM() LIMIT ?
+    `).all(Math.max(remain * 2, remain)) as RoamEntry[];
+    addEntries(rows);
   }
 
   // 没有任何可播放内容:保留旧歌单,不报错(等源歌单生成后再重建)。
   if (merged.length === 0) {
-    return { date: dateStr, playlistId: ROAM_PLAYLIST_ID, name: NAME_ROAM, total: 0, sources, skipped: true };
+    return { date: dateStr, playlistId: ROAM_PLAYLIST_ID, logicalId: ROAM_PLAYLIST_ID, userId: uid, name: NAME_ROAM, total: 0, sources: loadSources(), skipped: true };
   }
 
-  // 重建内容。
-  sqlite.prepare("DELETE FROM playlist_songs WHERE playlist_id = ?").run(ROAM_PLAYLIST_ID);
-  const insert = sqlite.prepare("INSERT INTO playlist_songs (playlist_id, song_id, position, playable, created_at) VALUES (?, ?, ?, 1, ?)");
-  const now = new Date().toISOString();
-  const tx = sqlite.transaction((items: { songId: string }[]) => {
-    items.forEach((it, pos) => insert.run(ROAM_PLAYLIST_ID, it.songId, pos, now));
+  // ---- 统一智能排序(head 打乱起播 + tail 沉底 + 歌手间隔) ----
+  const entryKeyOf = (e: RoamEntry, i: number) => `${e.songId}#${i}`;
+  const keyToEntry = new Map<string, RoamEntry>();
+  const items = merged.map((e, i) => {
+    const key = entryKeyOf(e, i);
+    keyToEntry.set(key, e);
+    return { entryKey: key, songId: e.songId, artist: e.artist ?? "", artistId: e.artistId ?? null };
   });
-  tx(merged);
-
-  const totalDuration = merged.reduce((s, e) => s + (e.duration || 0), 0);
-
-  // 封面:取歌单自身可播条目中某首有封面歌曲的封面 ref(按天轮换)。封面互斥由
-  // 数据库级「封面源图 id 锁」(playlist_cover_claims)统一保证——当天已被其它
-  // 固定歌单认领的源图自动跳过,任何进程/时序下首页固定卡封面都两两不同;
-  // 候选全部被占用时返回 null(无封面),绝不回退撞车。
-  let cover: string | null = null;
-  if (merged.length > 0) {
-    cover = pickDailyRotatedCover(ROAM_PLAYLIST_ID, { dateStr });
+  let ordered = merged;
+  try {
+    const built = smartShuffleApi().buildOrder({
+      userId: uid,
+      playlistId: ROAM_PLAYLIST_ID,
+      items,
+      mode: "shuffle",
+      now: Date.now(),
+    });
+    if (built && Array.isArray(built.order) && built.order.length === items.length) {
+      ordered = built.order.map((k) => keyToEntry.get(k)).filter(Boolean) as RoamEntry[];
+    }
+  } catch {
+    /* 插件停用/异常 → 保持来源顺序,不阻塞生成 */
   }
 
-  sqlite.prepare("UPDATE playlists SET song_count = ?, duration = ?, cover_art = ?, comment = ?, updated_at = ? WHERE id = ?")
-    .run(merged.length, totalDuration, cover, `${ROAM_TAG} ${dateStr} 合并自「${sourceNames.join(" + ")}」`, now, ROAM_PLAYLIST_ID);
+  // ---- 写回物理歌单(事务) ----
+  const now = new Date().toISOString();
+  const tx = sqlite.transaction((list: RoamEntry[]) => {
+    sqlite.prepare("DELETE FROM playlist_songs WHERE playlist_id = ?").run(physicalId);
+    const insert = sqlite.prepare("INSERT INTO playlist_songs (playlist_id, song_id, position, playable, created_at) VALUES (?, ?, ?, 1, ?)");
+    list.forEach((it, pos) => insert.run(physicalId, it.songId, pos, now));
+  });
+  tx(ordered);
 
-  return { date: dateStr, playlistId: ROAM_PLAYLIST_ID, name: NAME_ROAM, total: merged.length, sources, skipped: false };
+  const totalDuration = ordered.reduce((s, e) => s + (e.duration || 0), 0);
+  let cover: string | null = null;
+  if (ordered.length > 0) {
+    cover = pickDailyRotatedCover(physicalId, { dateStr });
+  }
+  const label = sourceNames.length > 0 ? sourceNames.join(" + ") : "全库随机";
+  sqlite.prepare("UPDATE playlists SET song_count = ?, duration = ?, cover_art = ?, comment = ?, updated_at = ? WHERE id = ?")
+    .run(ordered.length, totalDuration, cover, `${ROAM_TAG} ${dateStr} 合并自「${label}」`, now, physicalId);
+
+  markUserPlaylistState(ROAM_PLAYLIST_ID, uid, {
+    status: ordered.length < TARGET_TOTAL ? "generating" : "ready",
+    startedAt: now,
+    completedAt: ordered.length < TARGET_TOTAL ? null : now,
+    lastGeneratedAt: now,
+    targetCount: TARGET_TOTAL,
+    partial: ordered.length < TARGET_TOTAL || partial,
+  });
+
+  return {
+    date: dateStr,
+    playlistId: ROAM_PLAYLIST_ID,
+    logicalId: ROAM_PLAYLIST_ID,
+    userId: uid,
+    name: NAME_ROAM,
+    total: ordered.length,
+    sources: loadSources(),
+    skipped: false,
+    partial: ordered.length < TARGET_TOTAL || partial,
+  };
+}
+
+/** 旧共享 pl-daily-roam 行迁移:为活跃用户生成物理副本后删除旧共享行。 */
+export async function migrateLegacySharedRoam(): Promise<{ migrated: number; removed: boolean }> {
+  const legacy = sqlite.prepare("SELECT * FROM playlists WHERE id = ? AND plugin_logical_id IS NULL").get(ROAM_PLAYLIST_ID) as any;
+  if (!legacy) return { migrated: 0, removed: false };
+  let migrated = 0;
+  for (const uid of listActiveUserIds()) {
+    const r = await generateRoamPlaylistForUser(uid, { force: false });
+    if (!r.skipped && r.total > 0) migrated++;
+  }
+  const tx = sqlite.transaction(() => {
+    sqlite.prepare("DELETE FROM playlist_songs WHERE playlist_id = ?").run(ROAM_PLAYLIST_ID);
+    // 旧共享行可能被收藏/有学习进度/封面认领/待匹配/推荐池引用:删主行前先清引用(FK 安全)。
+    for (const pSql of [
+      "DELETE FROM playlist_favorites WHERE playlist_id = ?",
+      "DELETE FROM study_playlist_progress WHERE playlist_id = ?",
+      "DELETE FROM playlist_cover_claims WHERE playlist_id = ?",
+      "DELETE FROM plugin_auto_match_jobs WHERE playlist_id = ?",
+      "DELETE FROM recommend_pool WHERE source_type = 'playlist' AND source_id = ?",
+    ]) {
+      try {
+        sqlite.prepare(pSql).run(ROAM_PLAYLIST_ID);
+      } catch {
+        /* 老库/极简单测可能缺表:忽略 */
+      }
+    }
+    sqlite.prepare("DELETE FROM playlists WHERE id = ? AND plugin_logical_id IS NULL").run(ROAM_PLAYLIST_ID);
+  });
+  tx();
+  return { migrated, removed: true };
 }
 
 // ==================== Plugin (recommender, comboPlaylist) ====================
@@ -161,6 +363,7 @@ export const dailyRoamManifest: PluginManifest = {
   description: "合并「每日推荐」与「本地推荐」生成「今日漫游」组合歌单(去重)",
   capabilities: ["comboPlaylist"],
   defaultEnabled: true,
+  playlistPolicy: "user-scoped",
   configSchema: [
     {
       key: "sourcePlaylists",
@@ -233,14 +436,41 @@ Merges other recommended playlists into the "Today's Roam" combined playlist (fi
 - 停用本插件后「今日漫游」不再更新,但两个源歌单照常生成。`,
 };
 
+async function runRoamDailyJob(opts?: { force?: boolean }): Promise<string | null> {
+  try {
+    migrateLegacySharedFixedRows();
+  } catch {
+    /* 忽略 */
+  }
+  await migrateLegacySharedRoam();
+  const users = listActiveUserIds();
+  let totalUsers = 0;
+  let totalSongs = 0;
+  for (const uid of users) {
+    try {
+      const r = await generateRoamPlaylistForUser(uid, { force: opts?.force });
+      if (!r.skipped && r.total > 0) {
+        totalUsers++;
+        totalSongs += r.total;
+      }
+    } catch {
+      /* 单个用户失败不阻塞其它用户 */
+    }
+  }
+  if (totalUsers === 0) return null;
+  return `${todayStr()}: 为 ${totalUsers} 位活跃用户生成今日漫游 (共 ${totalSongs} 首)`;
+}
+
 export const dailyRoamPlugin: ComboPlaylistPlugin = {
   manifest: dailyRoamManifest,
   async runDailyJob(opts?: { force?: boolean }): Promise<string | null> {
-    const r = generateRoamPlaylist(opts);
-    if (!r || r.skipped) return null;
-    return `${r.date}: ${r.total} 首今日漫游 (${r.sources.length} 个来源)`;
+    return runRoamDailyJob(opts);
+  },
+  async generateForUser(userId: string, opts?: { force?: boolean; deadline?: number; visiting?: Set<string>; depth?: number }) {
+    return generateRoamPlaylistForUser(userId, opts);
   },
   async generateComboPlaylist(opts?: { force?: boolean }) {
-    return generateRoamPlaylist(opts);
+    const summary = await runRoamDailyJob(opts);
+    return summary ? { ok: true, summary } : { ok: true, skipped: true };
   },
 };

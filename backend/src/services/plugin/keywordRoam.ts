@@ -19,8 +19,11 @@ import { sqlite } from "../../db/index.js";
 import { createLogger } from "../../utils/logger.js";
 import type { PluginManifest } from "../../plugins/types.js";
 import { resolveCoverFile, firstPlayableCoverRef } from "../playlistCover.js";
-import { todayStr, systemOwnerId } from "./shared.js";
+import { todayStr } from "./shared.js";
 import { SCHEDULE_FIELDS } from "./scheduleFields.js";
+import { smartShuffleApi, smartShuffleAdmin } from "../pluginAccess.js";
+import { listActiveUserIds, markUserPlaylistState } from "../smartShuffle/userPlaylists.js";
+import { listDeclaredLogicalIds } from "../smartShuffle/identity.js";
 
 const log = createLogger("KEYWORD-ROAM");
 
@@ -170,14 +173,53 @@ export function keywordIdFor(raw: string): string {
   return `kw-${digest}`;
 }
 
-/** 关键词动态漫游歌单 id:pl-<keywordId>。 */
+/** 关键词动态漫游歌单**逻辑 id**:pl-<keywordId>(对外统一使用)。 */
 export function roamPlaylistIdFor(keywordId: string): string {
   return `pl-${keywordId}`;
 }
 
-/** 某歌单 id 是否关键词漫游动态歌单。 */
+/** 关键词动态漫游歌单**物理副本 id**:<logicalId>:<userId>(仅内部/管理员只读审计)。 */
+export function roamPhysicalPlaylistIdFor(keywordId: string, userId: string): string {
+  return `${roamPlaylistIdFor(keywordId)}:${String(userId || "").trim()}`;
+}
+
+/** 某歌单 id 是否关键词漫游动态歌单(兼容逻辑 id 与物理副本 id)。 */
 export function isKeywordRoamPlaylistId(id: string): boolean {
   return !!id && id.startsWith(KEYWORD_ROAM_PLAYLIST_PREFIX);
+}
+
+/** 从逻辑/物理漫游歌单 id 解析 keywordId;非类合 id 返回 null。 */
+export function keywordIdFromRoamId(id: string): string | null {
+  const raw = String(id || "");
+  if (!raw.startsWith(KEYWORD_ROAM_PLAYLIST_PREFIX)) return null;
+  let rest = raw.slice(KEYWORD_ROAM_PLAYLIST_PREFIX.length);
+  const colon = rest.indexOf(":");
+  if (colon >= 0) rest = rest.slice(0, colon);
+  if (!rest) return null;
+  return `kw-${rest}`;
+}
+
+export interface KeywordRoamUserStateRow {
+  keyword_id: string;
+  user_id: string;
+  date_str: string;
+  playlist_id: string;
+  generated_at: string;
+}
+
+/** 读用户级幂等状态 (keyword, user, date)。 */
+export function getKeywordRoamUserState(
+  keywordId: string,
+  userId: string,
+  dateStr: string,
+): KeywordRoamUserStateRow | undefined {
+  try {
+    return sqlite
+      .prepare("SELECT * FROM keyword_roam_user_state WHERE keyword_id = ? AND user_id = ? AND date_str = ?")
+      .get(keywordId, userId, dateStr) as unknown as KeywordRoamUserStateRow | undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 // ==================== 配置读取 ====================
@@ -277,25 +319,76 @@ export function getKeywordRow(id: string): KeywordRow | undefined {
     | undefined;
 }
 
-/** 删除某关键词的动态漫游歌单及其曲目(只删 source_plugin='keyword-roam' 的行)。 */
-function deleteRoamPlaylist(roamId: string): void {
+/** 删单行歌单及其所有关联(曲目/封面占位/待匹配任务/推荐池/收藏)。 */
+function purgePlaylistRow(roamId: string): void {
   sqlite.prepare("DELETE FROM playlist_songs WHERE playlist_id = ?").run(roamId);
-  sqlite
-    .prepare("DELETE FROM playlists WHERE id = ? AND COALESCE(source_plugin, '') = ?")
-    .run(roamId, KEYWORD_ROAM_SOURCE_PLUGIN);
+  try {
+    // 外键引用:任一用户的学习进度可能引用该歌单,不清会 FK 失败。
+    sqlite.prepare("DELETE FROM study_playlist_progress WHERE playlist_id = ?").run(roamId);
+  } catch {
+    /* 旧库可能无该表,忽略 */
+  }
   try {
     sqlite.prepare("DELETE FROM playlist_cover_claims WHERE playlist_id = ?").run(roamId);
   } catch {
     /* 旧库可能无该表,忽略 */
   }
+  try {
+    sqlite.prepare("DELETE FROM plugin_auto_match_jobs WHERE playlist_id = ?").run(roamId);
+  } catch {
+    /* 旧库可能无该表,忽略 */
+  }
+  try {
+    sqlite.prepare("DELETE FROM playlist_favorites WHERE playlist_id = ?").run(roamId);
+  } catch {
+    /* 旧库可能无该表,忽略 */
+  }
+  try {
+    sqlite.prepare("DELETE FROM recommend_pool WHERE source_type = 'playlist' AND source_id = ?").run(roamId);
+  } catch {
+    /* 旧库可能无该表,忽略 */
+  }
+  sqlite.prepare("DELETE FROM playlists WHERE id = ?").run(roamId);
 }
 
-/** 删除关键词行 + 动态漫游歌单(配置里移除关键词时调用)。 */
-function deleteKeywordRow(row: KeywordRow): void {
-  const roamId = roamPlaylistIdFor(row.id);
+/** 删除某关键词的动态漫游歌单及其曲目(旧共享行或本人副本)。 */
+function deleteRoamPlaylist(roamId: string): void {
+  purgePlaylistRow(roamId);
+}
+
+/** 列出某关键词逻辑 id 对应的全部物理副本行 id(含旧共享行本身)。 */
+function listRoamRowsForKeyword(keywordId: string): string[] {
+  const logicalId = roamPlaylistIdFor(keywordId);
+  const rows = sqlite
+    .prepare(
+      "SELECT id FROM playlists WHERE plugin_logical_id = ? OR id = ? OR id LIKE ?",
+    )
+    .all(logicalId, logicalId, `${logicalId}:%`) as { id: string }[];
+  return rows.map((r) => r.id);
+}
+
+/** 删除关键词行 + 全部用户副本/状态/待匹配任务/推荐池;返回需清理 override 的逻辑 id。 */
+function deleteKeywordRow(row: KeywordRow): string[] {
+  const logicalId = roamPlaylistIdFor(row.id);
+  const ids = new Set<string>(listRoamRowsForKeyword(row.id));
+  ids.add(logicalId);
   sqlite.transaction(() => {
-    deleteRoamPlaylist(roamId);
+    for (const id of ids) purgePlaylistRow(id);
+    sqlite.prepare("DELETE FROM playlists WHERE plugin_logical_id = ?").run(logicalId);
+    sqlite.prepare("DELETE FROM keyword_roam_user_state WHERE keyword_id = ?").run(row.id);
+    sqlite.prepare("DELETE FROM plugin_playlist_user_state WHERE logical_id = ?").run(logicalId);
+    sqlite.prepare("DELETE FROM recommend_pool WHERE source_type = 'playlist' AND source_id = ?").run(logicalId);
     sqlite.prepare("DELETE FROM keywords WHERE id = ?").run(row.id);
+  })();
+  return [logicalId];
+}
+
+/** 删除某关键词所有用户副本(0 命中刷新时清理旧副本;保留 keywords 行与状态表)。 */
+function deleteAllCopiesForKeyword(keywordId: string): void {
+  const ids = listRoamRowsForKeyword(keywordId).filter((id) => id !== roamPlaylistIdFor(keywordId));
+  if (ids.length === 0) return;
+  sqlite.transaction(() => {
+    for (const id of ids) purgePlaylistRow(id);
   })();
 }
 
@@ -325,8 +418,9 @@ export function syncKeywordsFromConfig(): KeywordRow[] {
 
   const now = new Date().toISOString();
   const desiredSet = new Set(desired.map((k) => k.raw));
+  const removedLogicalIds: string[] = [];
   for (const row of existing) {
-    if (!desiredSet.has(row.keyword_raw)) deleteKeywordRow(row);
+    if (!desiredSet.has(row.keyword_raw)) removedLogicalIds.push(...deleteKeywordRow(row));
   }
   const upsert = sqlite.prepare(`
     INSERT INTO keywords (id, keyword_raw, keyword_display, sort_order, created_at, updated_at)
@@ -343,6 +437,14 @@ export function syncKeywordsFromConfig(): KeywordRow[] {
       upsert.run(keywordIdFor(k.raw), k.raw, k.display, i, now, now);
     });
   })();
+  // 关键词删除 → 对应逻辑 id 的 playlistOverrides 清理并立即重算保留期/清理历史。
+  for (const lid of removedLogicalIds) {
+    try {
+      smartShuffleAdmin.onPlaylistRemoved(lid);
+    } catch (e: any) {
+      log.warn("清理已删关键词的覆盖窗口失败", { logicalId: lid, err: e?.message || e });
+    }
+  }
   return listKeywordRows();
 }
 
@@ -370,28 +472,14 @@ function escapeLike(s: string): string {
  * (不写死 pl-daily-* 字面量,符合 check-fixed-playlist-ids 守卫)。
  */
 function collectFixedHomeIds(): Set<string> {
-  const ids = new Set<string>();
   try {
-    const rows = sqlite.prepare("SELECT manifest FROM plugins").all() as { manifest?: string }[];
-    for (const r of rows) {
-      let m: any;
-      try {
-        m = JSON.parse(r.manifest || "{}");
-      } catch {
-        continue;
-      }
-      if (!m) continue;
-      if (m.homePlaylistId) ids.add(String(m.homePlaylistId));
-      if (Array.isArray(m.homePlaylistIds)) {
-        for (const c of m.homePlaylistIds) {
-          if (c && c.id) ids.add(String(c.id));
-        }
-      }
-    }
+    // 经身份注册表(含停用插件)收集所有声明的逻辑歌单 id(首页固定卡 + 类合等
+    // 动态声明),不自行解析 plugins 表 manifest、不写死任何前缀。
+    return new Set(listDeclaredLogicalIds());
   } catch {
-    // plugins 表尚不存在时忽略(极端初始化阶段),由下方 source_plugin 排除兜底
+    // 极端初始化阶段(注册表未就绪)忽略
+    return new Set<string>();
   }
-  return ids;
 }
 export function queryMatchingPlaylists(
   parsed: ParsedKeyword,
@@ -401,6 +489,8 @@ export function queryMatchingPlaylists(
   const params: any[] = parsed.aliases.map((a) => `%${escapeLike(a)}%`);
   const conds = [
     "p.kind = 'music'",
+    // 排除全部插件托管用户级副本(plugin_logical_id 非空)与旧共享类合行(无 plugin_logical_id 的 keyword-roam)。
+    "COALESCE(p.plugin_logical_id, '') = ''",
     "COALESCE(p.source_plugin, '') != 'keyword-roam'",
     `(${likeSql})`,
   ];
@@ -528,10 +618,15 @@ function countsForUser(row: KeywordRow, userId?: string): { playlistCount: numbe
 
 export interface EnsureKeywordRoamResult {
   date: string;
+  /** 对外统一逻辑 id:pl-kw-<keywordId> */
   playlistId: string;
+  /** 物理副本 id(仅内部/管理员只读审计) */
+  physicalId?: string;
+  userId?: string;
   total: number;
   skipped: boolean;
   matchedPlaylists: number;
+  partial?: boolean;
 }
 
 interface PickedCover {
@@ -543,7 +638,7 @@ interface PickedCover {
 /**
  * 当日封面:从命中歌单里随机抽一张。
  *   - 优先抽歌单自身可解析封面(封面 ref = pl-<playlistId>,同时把原封面文件名写入
- *     动态歌单的 cover_art,使 pl-kw-* 封面请求也能拿到图);
+ *     副本的 cover_art,使副本封面请求也能拿到图);
  *   - 都没有则回退某张命中歌单的首曲封面 ref;
  *   - 仍没有返回 null(前端占位图)。
  */
@@ -562,110 +657,294 @@ function pickDailyCover(matched: PlaylistLiteRow[]): PickedCover {
 }
 
 /**
- * 确保某关键词的当日动态漫游歌单存在(当日幂等;opts.force 强制重建)。
- *   - 命中歌单为 0:不保留动态歌单(删除旧行),封面清空,cover_date 记为当天;
- *   - 歌曲按 song_id 跨命中歌单去重后随机打乱,截断 ≤1000 首;
- *   - 动态歌单 is_public=1(内容只来自共享集合,详情/曲目接口对所有登录用户可用),
- *     source_plugin='keyword-roam'(普通列表/搜索/REST getPlaylists 统一隐藏)。
+ * 旧全局共享 pl-kw-* 行迁移:直接删除(不做只读兜底),之后按用户懒生成/每日生成衔接。
+ * 仅删除 plugin_logical_id 为空且(source_plugin='keyword-roam' 或 id 以 pl-kw- 开头)的行。
  */
-export function ensureKeywordRoam(
+export function migrateLegacySharedKeywordRoam(): number {
+  try {
+    const rows = sqlite
+      .prepare(
+        `SELECT id FROM playlists
+         WHERE COALESCE(plugin_logical_id, '') = ''
+           AND (COALESCE(source_plugin, '') = ? OR id LIKE ?)`,
+      )
+      .all(KEYWORD_ROAM_SOURCE_PLUGIN, `${KEYWORD_ROAM_PLAYLIST_PREFIX}%`) as { id: string }[];
+    if (rows.length === 0) return 0;
+    sqlite.transaction(() => {
+      for (const r of rows) purgePlaylistRow(r.id);
+    })();
+    return rows.length;
+  } catch {
+    return 0;
+  }
+}
+
+export interface KeywordSharedMeta {
+  row: KeywordRow;
+  matched: PlaylistLiteRow[];
+  songIds: string[];
+  cover: PickedCover;
+  refreshed: boolean;
+}
+
+/** 共享封面文件:keywords.cover_playlist_id 指向的命中歌单自身封面文件(镜像到各副本)。 */
+function sharedCoverFile(row: KeywordRow): string | null {
+  if (!row.cover_playlist_id) return null;
+  try {
+    const pl = sqlite.prepare("SELECT cover_art FROM playlists WHERE id = ?").get(row.cover_playlist_id) as
+      | { cover_art?: string | null }
+      | undefined;
+    const f = pl?.cover_art;
+    if (f && /\.(jpg|jpeg|png|gif|webp)$/i.test(f) && resolveCoverFile(f)) return f;
+  } catch {
+    /* 忽略 */
+  }
+  return null;
+}
+
+/**
+ * 刷新/读取关键词共享元数据(共享计数 + 当日封面 + cover_date)。
+ * 不批量生成任何用户副本;cover_date 只标识共享封面/计数刷新日期,不再作为每用户幂等判据。
+ */
+export function refreshKeywordSharedMeta(
   keywordId: string,
-  opts?: { force?: boolean; dateStr?: string },
-): EnsureKeywordRoamResult | null {
+  opts?: { dateStr?: string; force?: boolean },
+): KeywordSharedMeta | null {
   const row = getKeywordRow(keywordId);
   if (!row) return null;
   const dateStr = opts?.dateStr || todayStr();
-  const roamId = roamPlaylistIdFor(row.id);
+  const parsed = parseKeywordRaw(row.keyword_raw);
+  const matched = parsed ? queryMatchingPlaylists(parsed, { sharedOnly: true }) : [];
+  const songIds = collectDistinctSongIds(matched.map((m) => m.id));
+  const needRefresh = !!opts?.force || row.cover_date !== dateStr;
+  if (!needRefresh) {
+    const cover: PickedCover = {
+      ref: row.cover_ref || null,
+      file: sharedCoverFile(row),
+      playlistId: row.cover_playlist_id || null,
+    };
+    return { row, matched, songIds, cover, refreshed: false };
+  }
+  const cover = pickDailyCover(matched);
+  const now = new Date().toISOString();
+  sqlite
+    .prepare(
+      `UPDATE keywords SET playlist_count = ?, song_count = ?,
+         cover_playlist_id = ?, cover_ref = ?, cover_date = ?, updated_at = ?
+       WHERE id = ?`,
+    )
+    .run(matched.length, songIds.length, cover.playlistId, cover.ref, dateStr, now, row.id);
+  const fresh = getKeywordRow(row.id) || row;
+  return { row: fresh, matched, songIds, cover, refreshed: true };
+}
 
-  if (!opts?.force && row.cover_date === dateStr) {
-    const pl = sqlite.prepare("SELECT song_count FROM playlists WHERE id = ?").get(roamId) as
-      | { song_count?: number }
-      | undefined;
+export interface EnsureKeywordRoamOpts {
+  force?: boolean;
+  dateStr?: string;
+  deadline?: number;
+  visiting?: Set<string>;
+  depth?: number;
+}
+
+function loadSongMeta(ids: string[]): Map<string, { artist: string; artistId: string | null; duration: number }> {
+  const out = new Map<string, { artist: string; artistId: string | null; duration: number }>();
+  if (ids.length === 0) return out;
+  const CHUNK = 400;
+  for (let i = 0; i < ids.length; i += CHUNK) {
+    const chunk = ids.slice(i, i + CHUNK);
+    const ph = chunk.map(() => "?").join(",");
+    const rows = sqlite
+      .prepare(`SELECT id, artist, artist_id, duration FROM songs WHERE id IN (${ph})`)
+      .all(...chunk) as Array<{ id: string; artist: string | null; artist_id: string | null; duration: number | null }>;
+    for (const r of rows) {
+      out.set(r.id, { artist: r.artist || "", artistId: r.artist_id || null, duration: Number(r.duration || 0) });
+    }
+  }
+  return out;
+}
+
+/**
+ * 确保某关键词对指定用户的当日漫游物理副本存在(每用户隔离):
+ *   - 共享池 sharedOnly 命中歌单的去重曲目 → 本用户独立随机抽 ≤1000 首;
+ *   - 按该用户历史调 smartShuffleApi().buildOrder(...) 完整智能排序(停用/异常回退抽样序);
+ *   - 物理 id `pl-kw-<keywordId>:<userId>`,owner=userId,is_public=0,source_url=NULL,
+ *     source_plugin='keyword-roam',plugin_logical_id='pl-kw-<keywordId>';共享封面镜像复用;
+ *   - 幂等按 (keyword, user, date):keyword_roam_user_state 唯一约束 + 事务原子占位,
+ *     跨主进程/batch 子进程并发安全;keywords.cover_date 不再作每用户判据。
+ */
+export function ensureKeywordRoam(
+  keywordId: string,
+  userId: string | null | undefined,
+  opts?: EnsureKeywordRoamOpts,
+): EnsureKeywordRoamResult | null {
+  const row0 = getKeywordRow(keywordId);
+  if (!row0) return null;
+  const uid = String(userId || "").trim();
+  if (!uid) return null;
+  const dateStr = opts?.dateStr || todayStr();
+  const logicalId = roamPlaylistIdFor(row0.id);
+  const physicalId = roamPhysicalPlaylistIdFor(row0.id, uid);
+
+  // 旧全局共享行删除(无兜底)
+  migrateLegacySharedKeywordRoam();
+
+  // 共享元数据按天刷新(不强制改写同日封面,保证多用户看到同一封面)
+  const shared = refreshKeywordSharedMeta(row0.id, { dateStr, force: false });
+  const cur = shared?.row || getKeywordRow(row0.id) || row0;
+  const matched = shared?.matched || [];
+  const matchedCount = matched.length;
+
+  // 每用户幂等状态原子占位
+  const claim = sqlite.transaction(() => {
+    const st = sqlite
+      .prepare("SELECT * FROM keyword_roam_user_state WHERE keyword_id = ? AND user_id = ? AND date_str = ?")
+      .get(row0.id, uid, dateStr) as KeywordRoamUserStateRow | undefined;
+    if (st && !opts?.force) return { claimed: false, state: st };
+    sqlite
+      .prepare(
+        `INSERT INTO keyword_roam_user_state (keyword_id, user_id, date_str, playlist_id, generated_at)
+         VALUES (?, ?, ?, ?, '')
+         ON CONFLICT(keyword_id, user_id, date_str) DO UPDATE SET
+           playlist_id = excluded.playlist_id, generated_at = ''`,
+      )
+      .run(row0.id, uid, dateStr, physicalId);
+    return { claimed: true, state: null as KeywordRoamUserStateRow | null };
+  })();
+
+  if (!claim.claimed) {
+    const existingCopy = sqlite
+      .prepare("SELECT song_count FROM playlists WHERE id = ?")
+      .get(physicalId) as { song_count?: number } | undefined;
     return {
       date: dateStr,
-      playlistId: roamId,
-      total: Number(pl?.song_count || 0),
+      playlistId: logicalId,
+      physicalId,
+      userId: uid,
+      total: Number(existingCopy?.song_count || 0),
       skipped: true,
-      matchedPlaylists: Number(row.playlist_count || 0),
+      matchedPlaylists: matchedCount,
     };
   }
 
-  const parsed = parseKeywordRaw(row.keyword_raw);
-  const matched = parsed ? queryMatchingPlaylists(parsed, { sharedOnly: true }) : [];
   const now = new Date().toISOString();
-
-  if (!parsed || matched.length === 0) {
-    sqlite.transaction(() => {
-      deleteRoamPlaylist(roamId);
-      sqlite
-        .prepare(
-          `UPDATE keywords SET playlist_count = 0, song_count = 0,
-             cover_playlist_id = NULL, cover_ref = NULL, cover_date = ?, updated_at = ?
-           WHERE id = ?`,
-        )
-        .run(dateStr, now, row.id);
-    })();
-    touchCountsSignature();
-    return { date: dateStr, playlistId: roamId, total: 0, skipped: true, matchedPlaylists: 0 };
-  }
-
-  const matchedIds = matched.map((m) => m.id);
-  const allSongs = collectDistinctSongIds(matchedIds);
-  const picked = shuffle(allSongs).slice(0, KEYWORD_ROAM_MAX_SONGS);
-  const duration = sumSongDurations(picked);
-  const cover = pickDailyCover(matched);
-  const display = parsed.display;
-  const name = `${display}·漫游`;
-  const comment = `${HOUSE_TAG} ${dateStr} 类合歌单「${display}」漫游 ${picked.length} 首`;
-  const owner = systemOwnerId();
-
-  const tx = sqlite.transaction(() => {
-    const existing = sqlite.prepare("SELECT id FROM playlists WHERE id = ?").get(roamId);
-    if (!existing) {
-      sqlite
-        .prepare(
-          `INSERT INTO playlists (id, name, owner_id, is_public, comment, cover_art,
-             source_url, source_platform, source_plugin, external_id, sync_enabled, kind,
-             created_at, updated_at)
-           VALUES (?, ?, ?, 1, ?, ?, NULL, '', ?, NULL, 0, 'music', ?, ?)`,
-        )
-        .run(roamId, name, owner, comment, cover.file, KEYWORD_ROAM_SOURCE_PLUGIN, now, now);
-    } else {
-      sqlite
-        .prepare(
-          `UPDATE playlists SET name = ?, owner_id = ?, is_public = 1, comment = ?, cover_art = ?,
-             source_url = NULL, source_platform = '', source_plugin = ?, sync_enabled = 0,
-             kind = 'music', updated_at = ?
-           WHERE id = ?`,
-        )
-        .run(name, owner, comment, cover.file, KEYWORD_ROAM_SOURCE_PLUGIN, now, roamId);
+  try {
+    const parsed = parseKeywordRaw(cur.keyword_raw);
+    if (!parsed || matched.length === 0) {
+      // 0 命中:删除本人旧副本,状态标记已生成(当天不再重复)
+      sqlite.transaction(() => {
+        purgePlaylistRow(physicalId);
+        sqlite
+          .prepare(
+            "UPDATE keyword_roam_user_state SET playlist_id = '', generated_at = ? WHERE keyword_id = ? AND user_id = ? AND date_str = ?",
+          )
+          .run(now, row0.id, uid, dateStr);
+      })();
+      return { date: dateStr, playlistId: logicalId, physicalId, userId: uid, total: 0, skipped: true, matchedPlaylists: 0 };
     }
-    sqlite.prepare("DELETE FROM playlist_songs WHERE playlist_id = ?").run(roamId);
-    const ins = sqlite.prepare(
-      "INSERT INTO playlist_songs (playlist_id, song_id, position, playable, created_at) VALUES (?, ?, ?, 1, ?)",
-    );
-    picked.forEach((sid, pos) => ins.run(roamId, sid, pos, now));
-    sqlite
-      .prepare("UPDATE playlists SET song_count = ?, duration = ? WHERE id = ?")
-      .run(picked.length, duration, roamId);
-    sqlite
-      .prepare(
-        `UPDATE keywords SET playlist_count = ?, song_count = ?,
-           cover_playlist_id = ?, cover_ref = ?, cover_date = ?, updated_at = ?
-         WHERE id = ?`,
-      )
-      .run(matched.length, allSongs.length, cover.playlistId, cover.ref, dateStr, now, row.id);
-  });
-  tx();
-  touchCountsSignature();
 
-  return {
-    date: dateStr,
-    playlistId: roamId,
-    total: picked.length,
-    skipped: false,
-    matchedPlaylists: matched.length,
-  };
+    const allSongs = shared?.songIds || collectDistinctSongIds(matched.map((m) => m.id));
+    const picked = shuffle(allSongs).slice(0, KEYWORD_ROAM_MAX_SONGS);
+    const meta = loadSongMeta(picked);
+    const items = picked.map((sid, i) => ({
+      entryKey: `${sid}#${i}`,
+      songId: sid,
+      artist: meta.get(sid)?.artist ?? "",
+      artistId: meta.get(sid)?.artistId ?? null,
+    }));
+    let ordered = picked;
+    try {
+      const built = smartShuffleApi().buildOrder({
+        userId: uid,
+        playlistId: logicalId,
+        items,
+        mode: "shuffle",
+        now: Date.now(),
+      });
+      if (built && Array.isArray(built.order) && built.order.length === items.length) {
+        const keyToSong = new Map(items.map((it) => [it.entryKey, it.songId]));
+        const mapped = built.order.map((k) => keyToSong.get(k)).filter(Boolean) as string[];
+        if (mapped.length === items.length) ordered = mapped;
+      }
+    } catch {
+      /* 插件停用/异常 → 保持随机抽样顺序,不阻塞生成 */
+    }
+
+    const duration = ordered.reduce((sum, sid) => sum + (meta.get(sid)?.duration || 0), 0);
+    const display = parsed.display;
+    const name = `${display}·漫游`;
+    const comment = `${HOUSE_TAG} ${dateStr} 类合歌单「${display}」漫游 ${ordered.length} 首`;
+    const coverFile = shared?.cover?.file ?? sharedCoverFile(cur);
+
+    const tx = sqlite.transaction(() => {
+      const existing = sqlite.prepare("SELECT id FROM playlists WHERE id = ?").get(physicalId);
+      if (!existing) {
+        sqlite
+          .prepare(
+            `INSERT INTO playlists (id, name, owner_id, is_public, comment, cover_art,
+               source_url, source_platform, source_plugin, external_id, sync_enabled, favorite,
+               plugin_logical_id, kind, created_at, updated_at)
+             VALUES (?, ?, ?, 0, ?, ?, NULL, '', ?, NULL, 0, 0, ?, 'music', ?, ?)`,
+          )
+          .run(physicalId, name, uid, comment, coverFile, KEYWORD_ROAM_SOURCE_PLUGIN, logicalId, now, now);
+      } else {
+        sqlite
+          .prepare(
+            `UPDATE playlists SET name = ?, owner_id = ?, is_public = 0, comment = ?, cover_art = ?,
+               source_url = NULL, source_platform = '', source_plugin = ?, external_id = NULL,
+               sync_enabled = 0, favorite = 0, plugin_logical_id = ?, kind = 'music', updated_at = ?
+             WHERE id = ?`,
+          )
+          .run(name, uid, comment, coverFile, KEYWORD_ROAM_SOURCE_PLUGIN, logicalId, now, physicalId);
+      }
+      sqlite.prepare("DELETE FROM playlist_songs WHERE playlist_id = ?").run(physicalId);
+      const ins = sqlite.prepare(
+        "INSERT INTO playlist_songs (playlist_id, song_id, position, playable, created_at) VALUES (?, ?, ?, 1, ?)",
+      );
+      ordered.forEach((sid, pos) => ins.run(physicalId, sid, pos, now));
+      sqlite.prepare("UPDATE playlists SET song_count = ?, duration = ? WHERE id = ?").run(ordered.length, duration, physicalId);
+      sqlite
+        .prepare(
+          "UPDATE keyword_roam_user_state SET playlist_id = ?, generated_at = ? WHERE keyword_id = ? AND user_id = ? AND date_str = ?",
+        )
+        .run(physicalId, now, row0.id, uid, dateStr);
+    });
+    tx();
+    touchCountsSignature();
+    try {
+      markUserPlaylistState(logicalId, uid, {
+        status: "ready",
+        startedAt: now,
+        completedAt: now,
+        lastGeneratedAt: now,
+        targetCount: KEYWORD_ROAM_MAX_SONGS,
+        partial: false,
+      });
+    } catch {
+      /* 状态表缺失(极简单测)忽略 */
+    }
+
+    return {
+      date: dateStr,
+      playlistId: logicalId,
+      physicalId,
+      userId: uid,
+      total: ordered.length,
+      skipped: false,
+      matchedPlaylists: matchedCount,
+    };
+  } catch (e) {
+    // 失败释放占位,允许后续重试
+    try {
+      sqlite
+        .prepare(
+          "DELETE FROM keyword_roam_user_state WHERE keyword_id = ? AND user_id = ? AND date_str = ? AND generated_at = ''",
+        )
+        .run(row0.id, uid, dateStr);
+    } catch {
+      /* 忽略 */
+    }
+    throw e;
+  }
 }
 
 // ==================== 对外视图 ====================
@@ -683,10 +962,11 @@ export function getKeywordsForUser(userId?: string): { items: KeywordView[]; dis
     let cur = row;
     if (cur.cover_date !== today) {
       try {
-        ensureKeywordRoam(cur.id, { dateStr: today });
+        // 列表/首页只刷新共享计数与当日封面,不批量生成任何用户副本。
+        refreshKeywordSharedMeta(cur.id, { dateStr: today });
         cur = getKeywordRow(cur.id) || cur;
       } catch (e: any) {
-        log.warn(`懒生成关键词漫游失败(${cur.keyword_raw})`, { err: e?.message || e });
+        log.warn(`刷新关键词共享元数据失败(${cur.keyword_raw})`, { err: e?.message || e });
       }
     }
     const counts = countsForUser(cur, userId);
@@ -731,10 +1011,11 @@ export function getKeywordPlaylists(
     const today = todayStr();
     if (row.cover_date !== today) {
       try {
-        ensureKeywordRoam(row.id, { dateStr: today });
+        // 只刷新共享计数/当日封面,不批量生成任何用户副本。
+        refreshKeywordSharedMeta(row.id, { dateStr: today });
         row = getKeywordRow(row.id) || row;
       } catch (e: any) {
-        log.warn(`懒生成关键词漫游失败(${row.keyword_raw})`, { err: e?.message || e });
+        log.warn(`刷新关键词共享元数据失败(${row.keyword_raw})`, { err: e?.message || e });
       }
     }
   }
@@ -807,20 +1088,17 @@ export function recommendLocalKeywords(): { channels: KeywordChannel[] } {
       let cur = row;
       if (cur.cover_date !== today) {
         try {
-          ensureKeywordRoam(cur.id, { dateStr: today });
+          refreshKeywordSharedMeta(cur.id, { dateStr: today });
           cur = getKeywordRow(cur.id) || cur;
         } catch (e: any) {
-          log.warn(`懒生成关键词漫游失败(${cur.keyword_raw})`, { err: e?.message || e });
+          log.warn(`刷新关键词共享元数据失败(${cur.keyword_raw})`, { err: e?.message || e });
         }
       }
-      const roamId = roamPlaylistIdFor(cur.id);
-      const pl = sqlite.prepare("SELECT song_count FROM playlists WHERE id = ?").get(roamId) as
-        | { song_count?: number }
-        | undefined;
-      const songCount = Number(pl?.song_count || 0);
+      // 只返回逻辑 id 与共享计数/封面;不批量生成用户副本(首次播放/详情按 actor 懒生成)。
+      const songCount = Math.min(KEYWORD_ROAM_MAX_SONGS, Number(cur.song_count || 0));
       if (songCount <= 0) continue;
       playlists.push({
-        id: roamId,
+        id: roamPlaylistIdFor(cur.id),
         name: cur.keyword_display,
         coverArt: cur.cover_ref || null,
         songCount,
@@ -866,10 +1144,10 @@ export function recommendLocalKeywordsFull(): { channels: KeywordChannel[] } {
       let cur = row;
       if (cur.cover_date !== today) {
         try {
-          ensureKeywordRoam(cur.id, { dateStr: today });
+          refreshKeywordSharedMeta(cur.id, { dateStr: today });
           cur = getKeywordRow(cur.id) || cur;
         } catch (e: any) {
-          log.warn(`懒生成关键词漫游失败(${cur.keyword_raw})`, { err: e?.message || e });
+          log.warn(`刷新关键词共享元数据失败(${cur.keyword_raw})`, { err: e?.message || e });
         }
       }
       const counts = countsForUser(cur);
@@ -877,7 +1155,7 @@ export function recommendLocalKeywordsFull(): { channels: KeywordChannel[] } {
         id: roamPlaylistIdFor(cur.id),
         name: cur.keyword_display,
         coverArt: cur.cover_ref || null,
-        songCount: counts.songCount,
+        songCount: Math.min(KEYWORD_ROAM_MAX_SONGS, counts.songCount),
         playlistCount: counts.playlistCount,
         imported: true,
         kind: "keyword",
@@ -903,7 +1181,10 @@ export function recommendLocalKeywordsFull(): { channels: KeywordChannel[] } {
 
 // ==================== 每日任务 ====================
 
-/** 每日任务:同步配置 → 重算计数 → 为每个关键词生成/重建当日动态歌单与封面。 */
+/**
+ * 每日任务(签名/调度器不变):同步配置 → 重算共享计数 → 刷新共享封面 →
+ * 遍历「活跃用户 × 关键词」生成/重建每用户物理副本;旧全局共享 pl-kw-* 行删除。
+ */
 export function runKeywordRoamDailyJob(opts?: { force?: boolean }): string | null {
   try {
     const cfg = getKeywordRoamConfig();
@@ -912,14 +1193,28 @@ export function runKeywordRoamDailyJob(opts?: { force?: boolean }): string | nul
     refreshAllKeywordCounts();
     const dateStr = todayStr();
     const rows = listKeywordRows();
+    migrateLegacySharedKeywordRoam();
+    const users = listActiveUserIds();
     let totalSongs = 0;
     for (const row of rows) {
-      const r = ensureKeywordRoam(row.id, { force: opts?.force, dateStr });
-      totalSongs += Number(r?.total || 0);
+      const meta = refreshKeywordSharedMeta(row.id, { dateStr, force: opts?.force });
+      if (!meta || meta.matched.length === 0) {
+        // 0 命中:清理旧用户副本,不生成
+        deleteAllCopiesForKeyword(row.id);
+        continue;
+      }
+      for (const uid of users) {
+        try {
+          const r = ensureKeywordRoam(row.id, uid, { force: opts?.force, dateStr });
+          totalSongs += Number(r?.total || 0);
+        } catch (e: any) {
+          log.warn(`每日生成类合漫游失败(${row.keyword_raw}, user=${uid})`, { err: e?.message || e });
+        }
+      }
     }
     touchCountsSignature();
     if (rows.length === 0) return null;
-    return `${dateStr}: ${rows.length} 个类合歌单,漫游歌单共 ${totalSongs} 首`;
+    return `${dateStr}: ${rows.length} 个类合歌单,为 ${users.length} 位活跃用户生成漫游共 ${totalSongs} 首`;
   } catch (e: any) {
     log.error("keyword roam daily job failed", { err: e?.message || e });
     return null;
@@ -936,6 +1231,7 @@ export const keywordRoamManifest: PluginManifest = {
   description: "按歌单名归类类合歌单,提供类合歌单详情与每日漫游动态歌单及首页卡片",
   capabilities: ["localPlatformRecommend"],
   defaultEnabled: true,
+  playlistPolicy: "user-scoped",
   configSchema: [
     {
       key: "keywords",
@@ -1034,5 +1330,31 @@ export const keywordRoamPlugin: any = {
     // full:true = 频道全量模式(不按 homeCount 截断、含 0 命中)。
     if (config && config.full === true) return recommendLocalKeywordsFull();
     return recommendLocalKeywords();
+  },
+  // 身份注册钩子:声明本插件负责的用户级逻辑歌单(核心身份注册表/统一 resolver 使用;
+  // 核心不硬编码 pl-kw- 前缀)。已安装插件(含停用)仍可识别既有逻辑 id。
+  isDeclaredUserPlaylist(logicalId: string): boolean {
+    // 仅声明逻辑 id;物理副本 id `<logical>:<userId>` 交由统一归一逻辑(identity.toLogicalPlaylistId)。
+    if (String(logicalId || "").includes(":")) return false;
+    const kwId = keywordIdFromRoamId(logicalId);
+    if (!kwId) return false;
+    return !!getKeywordRow(kwId);
+  },
+  listDeclaredUserPlaylists(): string[] {
+    return listKeywordRows().map((r) => roamPlaylistIdFor(r.id));
+  },
+  logicalPlaylistIdForKey(key: string): string | null {
+    const kwId = String(key || "").trim();
+    if (!kwId || !getKeywordRow(kwId)) return null;
+    return roamPlaylistIdFor(kwId);
+  },
+  // 通用用户级生成钩子:核心 resolver 进程内直调;按 logicalId 判定关键词并生成本人副本。
+  async generateForUser(
+    userId: string,
+    opts?: { logicalId?: string; force?: boolean; deadline?: number; visiting?: Set<string>; depth?: number },
+  ) {
+    const kwId = keywordIdFromRoamId(opts?.logicalId || "");
+    if (!kwId) return null;
+    return ensureKeywordRoam(kwId, userId, { force: opts?.force, deadline: opts?.deadline });
   },
 };

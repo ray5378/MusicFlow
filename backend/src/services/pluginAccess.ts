@@ -10,6 +10,37 @@ import { getEnabledByCapability, getPluginConfig, getPluginManifest } from "../p
 import type { ProtocolPlayer } from "./player/types.js";
 import type { DeviceConfigField, RendererCapability, RendererPlugin, RendererProtocol } from "../plugins/types.js";
 import { manifestProtocols, playerCapabilitiesOf } from "./player/protocols.js";
+import { buildOrder, applyIncremental } from "./smartShuffle/algorithm.js";
+import type {
+  BuildOrderInput,
+  BuildOrderResult,
+  ApplyIncrementalInput,
+  ApplyIncrementalResult,
+} from "./smartShuffle/algorithm.js";
+import {
+  getEffectiveWindowDays,
+  getRetentionDays,
+  getSmartShuffleSettings,
+  normalizeSmartShufflePluginConfigForSave,
+  smartShuffleResetConfig,
+  setDefaultDays,
+  setPlaylistOverride,
+  computeRetentionDaysFor,
+  parseDaysValue,
+  recomputeRetentionAndCleanup,
+  onPlaylistRemoved,
+  onPluginDeclarationsChanged,
+  purgeLegacyRetentionSetting,
+} from "./smartShuffle/config.js";
+import {
+  isDeclaredLogicalPlaylist,
+  toLogicalPlaylistId,
+  findPlaylistDeclaration,
+  listDeclaredLogicalIds,
+} from "./smartShuffle/identity.js";
+import { createLogger } from "../utils/logger.js";
+
+const shuffleLog = createLogger("SMART-SHUFFLE");
 
 /** 每日推荐能力(dailyPlaylist):候选池/生成等参数化方法。 */
 export function dailyRecommendApi(): any {
@@ -244,3 +275,78 @@ export function getRendererDeviceConfigSchema(
   const schema = impl.getDeviceConfigSchema(protocol, deviceId);
   return Array.isArray(schema) ? schema : null;
 }
+
+// ==================== 智能随机(核心消费方统一门面) ====================
+//
+// 所有消费方(QueueController / PeerManager / dailyRoam / keywordRoam / dailyRecommend /
+// localRecommend / randomSongs / 外置扇出)一律经本门面调用,不直接 import 插件文件、
+// 不复制第二份算法实现。
+//
+// 语义:
+//   - 读配置/推导窗口与保留期 不受插件停用影响(直接读 plugins 行);
+//   - buildOrder 仅在插件启用时委托插件 impl,停用/异常/输出不合法返回 null,消费方回退普通随机;
+//   - applyIncremental 为纯映射函数(不依赖插件启停;消费方在启用时使用其增量结果)。
+
+export interface SmartShuffleApi {
+  /** 智能排序当前是否启用(只看插件启用状态与能力可用性)。 */
+  isEnabled(): boolean;
+  /** 某歌单生效窗口天数(逻辑/物理 id 归一;覆盖优先否则默认)。 */
+  getEffectiveWindowDays(playlistId: string): number;
+  /** 播放历史保留期 = max(默认天数, 有效覆盖),只决定历史存多久。 */
+  getRetentionDays(): number;
+  /** 设置页只读视图(默认/覆盖/保留期/各逻辑歌单生效窗口)。 */
+  getSettings(): ReturnType<typeof getSmartShuffleSettings>;
+  /** 生成智能顺序;停用/异常/自校验失败返回 null(消费方降级普通随机)。 */
+  buildOrder(input: BuildOrderInput): BuildOrderResult | null;
+  /** 按 entryKey 的增量映射(纯函数)。 */
+  applyIncremental(input: ApplyIncrementalInput): ApplyIncrementalResult;
+}
+
+export function smartShuffleApi(): SmartShuffleApi {
+  return {
+    isEnabled(): boolean {
+      const reg = getEnabledByCapability("smartShuffle")[0];
+      return typeof reg?.impl?.buildOrder === "function";
+    },
+    getEffectiveWindowDays,
+    getRetentionDays,
+    getSettings: getSmartShuffleSettings,
+    buildOrder(input: BuildOrderInput): BuildOrderResult | null {
+      const reg = getEnabledByCapability("smartShuffle")[0];
+      const fn = reg?.impl?.buildOrder;
+      if (typeof fn !== "function") return null;
+      try {
+        const out = fn.call(reg!.impl, input);
+        if (!out || !Array.isArray(out.order)) {
+          shuffleLog.warn("buildOrder 返回非法结果,降级普通随机");
+          return null;
+        }
+        return out as BuildOrderResult;
+      } catch (e: any) {
+        shuffleLog.warn(`buildOrder 失败,降级普通随机: ${String(e?.message || e)}`);
+        return null;
+      }
+    },
+    applyIncremental(input: ApplyIncrementalInput): ApplyIncrementalResult {
+      return applyIncremental(input);
+    },
+  };
+}
+
+/** 智能随机配置/覆盖管理(仅管理员路由调用;与 smartShuffleApi 同源但含写方法)。 */
+export const smartShuffleAdmin = {
+  normalizePluginConfigForSave: normalizeSmartShufflePluginConfigForSave,
+  resetConfig: smartShuffleResetConfig,
+  setDefaultDays,
+  setPlaylistOverride,
+  computeRetentionDaysFor,
+  parseDaysValue,
+  recomputeRetentionAndCleanup,
+  onPlaylistRemoved,
+  onPluginDeclarationsChanged,
+  purgeLegacyRetentionSetting,
+  isDeclaredLogicalPlaylist,
+  toLogicalPlaylistId,
+  findPlaylistDeclaration,
+  listDeclaredLogicalIds,
+};

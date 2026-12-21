@@ -165,7 +165,7 @@ function buildPool(now: number): PlatformPool {
     .prepare(
       `SELECT id, name, source_platform, song_count, cover_art
        FROM playlists
-       WHERE source_platform IS NOT NULL AND source_platform != ''`,
+       WHERE source_platform IS NOT NULL AND source_platform != '' AND COALESCE(plugin_logical_id, '') = ''`,
     )
     .all() as PlatformPoolRow[];
   const bySource = new Map<string, PlatformPoolRow[]>();

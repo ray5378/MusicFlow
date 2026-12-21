@@ -29,7 +29,13 @@ import {
   recommendLocalKeywordsFull,
   keywordRoamPlugin,
   runKeywordRoamDailyJob,
+  roamPhysicalPlaylistIdFor,
+  keywordIdFromRoamId,
+  getKeywordRoamUserState,
+  migrateLegacySharedKeywordRoam,
 } from "../../src/services/plugin/keywordRoam.js";
+import { cleanupUserPluginCopies } from "../../src/services/smartShuffle/userPlaylists.js";
+import { smartShuffleAdmin } from "../../src/services/pluginAccess.js";
 
 const ADMIN_ID = "u-admin";
 const USER_A = "u-alice";
@@ -51,9 +57,9 @@ function seedUsers() {
       const now = new Date().toISOString();
       sqlite
         .prepare(
-          "INSERT INTO users (id, username, password, salt, subsonic_salt, pass_enc, is_admin, is_active, email, created_at, updated_at) VALUES (?,?,'','s','ss','',?,1,'x@y.z',?,?)",
+          "INSERT INTO users (id, username, password, salt, subsonic_salt, pass_enc, is_admin, is_active, email, created_at, updated_at, last_active_at) VALUES (?,?,'','s','ss','',?,1,'x@y.z',?,?,?)",
         )
-        .run(id, name, admin, now, now);
+        .run(id, name, admin, now, now, now);
     }
   }
 }
@@ -112,6 +118,11 @@ function clearData() {
   sqlite.prepare("DELETE FROM playlists").run();
   sqlite.prepare("DELETE FROM keywords").run();
   sqlite.prepare("DELETE FROM songs").run();
+  sqlite.prepare("DELETE FROM keyword_roam_user_state").run();
+  sqlite.prepare("DELETE FROM plugin_playlist_user_state").run();
+  sqlite.prepare("DELETE FROM plugin_auto_match_jobs").run();
+  sqlite.prepare("DELETE FROM recommend_pool").run();
+  sqlite.prepare("DELETE FROM playlist_favorites").run();
   sqlite.prepare("DELETE FROM settings WHERE key LIKE 'keyword-roam:%'").run();
 }
 
@@ -159,6 +170,12 @@ describe("关键词解析与稳定 id", () => {
     expect(keywordIdFor("流行|POP")).toBe(id);
     expect(roamPlaylistIdFor(id)).toBe(`pl-${id}`);
     expect(isKeywordRoamPlaylistId(`pl-${id}`)).toBe(true);
+    // 物理副本 id = <逻辑 id>:<userId>;逻辑/物理均按前缀识别,并可反解 keywordId
+    expect(roamPhysicalPlaylistIdFor(id, "u1")).toBe(`pl-${id}:u1`);
+    expect(isKeywordRoamPlaylistId(`pl-${id}:u1`)).toBe(true);
+    expect(keywordIdFromRoamId(`pl-${id}`)).toBe(id);
+    expect(keywordIdFromRoamId(`pl-${id}:u1`)).toBe(id);
+    expect(keywordIdFromRoamId("pl-daily-today")).toBeNull();
     expect(isKeywordRoamPlaylistId("pl-daily-today")).toBe(false);
     expect(isKeywordRoamPlaylistId("")).toBe(false);
   });
@@ -180,22 +197,36 @@ describe("配置同步", () => {
     seedPlaylist({ id: "p1", name: "抖音金曲", isPublic: 1 });
     addPlaylistSongs("p1", ["s1"]);
     const kwId = keywordIdFor(DEFAULT_KEYWORDS[0]);
-    const roamId = roamPlaylistIdFor(kwId);
-    ensureKeywordRoam(kwId, { force: true });
-    expect(sqlite.prepare("SELECT id FROM playlists WHERE id = ?").get(roamId)).toBeTruthy();
+    const logicalId = roamPlaylistIdFor(kwId);
+    const physicalId = roamPhysicalPlaylistIdFor(kwId, USER_A);
+    ensureKeywordRoam(kwId, USER_A, { force: true });
+    ensureKeywordRoam(kwId, USER_B, { force: true });
+    expect(sqlite.prepare("SELECT id FROM playlists WHERE id = ?").get(physicalId)).toBeTruthy();
     expect(
-      (sqlite.prepare("SELECT COUNT(*) AS n FROM playlist_songs WHERE playlist_id = ?").get(roamId) as any).n,
+      (sqlite.prepare("SELECT COUNT(*) AS n FROM playlist_songs WHERE playlist_id = ?").get(physicalId) as any).n,
     ).toBe(1);
+    // 写入一个逻辑 id 覆盖,验证删关键词时同步清理 override 并重算保留期
+    smartShuffleAdmin.setPlaylistOverride(logicalId, 3);
 
     setConfig({ keywords: ["热歌", "经典"] }, 1);
     const rows = syncKeywordsFromConfig();
     expect(rows.map((r) => r.keyword_raw)).toEqual(["热歌", "经典"]);
     expect(rows.map((r) => r.sort_order)).toEqual([0, 1]);
     expect(sqlite.prepare("SELECT id FROM keywords WHERE id = ?").get(kwId)).toBeUndefined();
-    expect(sqlite.prepare("SELECT id FROM playlists WHERE id = ?").get(roamId)).toBeUndefined();
+    expect(sqlite.prepare("SELECT id FROM playlists WHERE id = ?").get(physicalId)).toBeUndefined();
+    expect(sqlite.prepare("SELECT id FROM playlists WHERE id = ?").get(roamPhysicalPlaylistIdFor(kwId, USER_B))).toBeUndefined();
     expect(
-      (sqlite.prepare("SELECT COUNT(*) AS n FROM playlist_songs WHERE playlist_id = ?").get(roamId) as any).n,
+      (sqlite.prepare("SELECT COUNT(*) AS n FROM playlist_songs WHERE playlist_id = ?").get(physicalId) as any).n,
     ).toBe(0);
+    expect(
+      (sqlite.prepare("SELECT COUNT(*) AS n FROM keyword_roam_user_state WHERE keyword_id = ?").get(kwId) as any).n,
+    ).toBe(0);
+    expect(
+      (sqlite.prepare("SELECT COUNT(*) AS n FROM plugin_playlist_user_state WHERE logical_id = ?").get(logicalId) as any).n,
+    ).toBe(0);
+    const ssRow = sqlite.prepare("SELECT config FROM plugins WHERE name = 'core-smart-shuffle'").get() as any;
+    const ssCfg = ssRow?.config ? JSON.parse(ssRow.config) : {};
+    expect(ssCfg.playlistOverrides?.[logicalId]).toBeUndefined();
   });
 
   it("配置为空:同步后 keywords 表为空,不报错", () => {
@@ -252,8 +283,8 @@ describe("命中过滤与可见性", () => {
   });
 });
 
-describe("动态漫游歌单", () => {
-  it("跨歌单按 song_id 去重、当日幂等、force 重建", () => {
+describe("动态漫游歌单(每用户物理副本)", () => {
+  it("跨歌单按 song_id 去重、每用户副本字段/当日幂等/force 重建", () => {
     setConfig({ keywords: ["抖音"] }, 1);
     syncKeywordsFromConfig();
     seedSong("s1");
@@ -265,39 +296,84 @@ describe("动态漫游歌单", () => {
     addPlaylistSongs("p2", ["s2", "s3"]);
 
     const kwId = keywordIdFor("抖音");
-    const roamId = roamPlaylistIdFor(kwId);
-    const first = ensureKeywordRoam(kwId, { force: true, dateStr: "2026-12-20" })!;
+    const logicalId = roamPlaylistIdFor(kwId);
+    const physicalId = roamPhysicalPlaylistIdFor(kwId, USER_A);
+    const first = ensureKeywordRoam(kwId, USER_A, { force: true, dateStr: "2026-12-20" })!;
     expect(first.total).toBe(3);
     expect(first.matchedPlaylists).toBe(2);
+    expect(first.playlistId).toBe(logicalId);
+    expect(first.physicalId).toBe(physicalId);
+    expect(first.userId).toBe(USER_A);
 
-    const pl = sqlite.prepare("SELECT * FROM playlists WHERE id = ?").get(roamId) as any;
+    // 旧全局共享行不再创建
+    expect(sqlite.prepare("SELECT id FROM playlists WHERE id = ?").get(logicalId)).toBeUndefined();
+    const pl = sqlite.prepare("SELECT * FROM playlists WHERE id = ?").get(physicalId) as any;
     expect(pl.name).toBe("抖音·漫游");
     expect(pl.kind).toBe("music");
+    expect(pl.owner_id).toBe(USER_A);
+    expect(pl.is_public).toBe(0);
     expect(pl.source_plugin).toBe(KEYWORD_ROAM_SOURCE_PLUGIN);
+    expect(pl.source_url).toBeNull();
+    expect(pl.source_platform).toBe("");
+    expect(pl.external_id).toBeNull();
+    expect(pl.sync_enabled).toBe(0);
+    expect(pl.favorite).toBe(0);
+    expect(pl.plugin_logical_id).toBe(logicalId);
     expect(pl.song_count).toBe(3);
     expect(pl.comment).toContain("2026-12-20");
-    const ids = (sqlite.prepare("SELECT song_id FROM playlist_songs WHERE playlist_id = ? ORDER BY position").all(roamId) as any[]).map((r) => r.song_id);
+    const ids = (sqlite.prepare("SELECT song_id FROM playlist_songs WHERE playlist_id = ? ORDER BY position").all(physicalId) as any[]).map((r) => r.song_id);
     expect(new Set(ids)).toEqual(new Set(["s1", "s2", "s3"]));
     expect(ids).toHaveLength(3);
 
-    // 同日重复调用幂等跳过
-    const second = ensureKeywordRoam(kwId, { dateStr: "2026-12-20" })!;
+    // 同日重复调用幂等跳过(每用户状态表)
+    const st = getKeywordRoamUserState(kwId, USER_A, "2026-12-20");
+    expect(st?.generated_at).toBeTruthy();
+    const second = ensureKeywordRoam(kwId, USER_A, { dateStr: "2026-12-20" })!;
     expect(second.skipped).toBe(true);
     expect(second.total).toBe(3);
 
     // force 重建不累积重复行
     addPlaylistSongs("p1", ["s1"]); // 追加一行重复引用
-    const third = ensureKeywordRoam(kwId, { force: true, dateStr: "2026-12-20" })!;
+    const third = ensureKeywordRoam(kwId, USER_A, { force: true, dateStr: "2026-12-20" })!;
     expect(third.total).toBe(3);
     expect(
-      (sqlite.prepare("SELECT COUNT(*) AS n FROM playlist_songs WHERE playlist_id = ?").get(roamId) as any).n,
+      (sqlite.prepare("SELECT COUNT(*) AS n FROM playlist_songs WHERE playlist_id = ?").get(physicalId) as any).n,
     ).toBe(3);
 
-    // keywords 计数缓存同步
+    // keywords 共享计数/封面日期同步
     const row = sqlite.prepare("SELECT * FROM keywords WHERE id = ?").get(kwId) as any;
     expect(row.playlist_count).toBe(2);
     expect(row.song_count).toBe(3);
     expect(row.cover_date).toBe("2026-12-20");
+  });
+
+  it("每用户隔离:不同用户各自独立副本,owner/私有/逻辑 id 正确", () => {
+    setConfig({ keywords: ["抖音"] }, 1);
+    syncKeywordsFromConfig();
+    seedSong("s1");
+    seedSong("s2");
+    seedPlaylist({ id: "p1", name: "抖音一", isPublic: 1 });
+    addPlaylistSongs("p1", ["s1", "s2"]);
+    const kwId = keywordIdFor("抖音");
+    const logicalId = roamPlaylistIdFor(kwId);
+    const ra = ensureKeywordRoam(kwId, USER_A, { force: true, dateStr: "2026-12-20" })!;
+    const rb = ensureKeywordRoam(kwId, USER_B, { force: true, dateStr: "2026-12-20" })!;
+    expect(ra.physicalId).toBe(roamPhysicalPlaylistIdFor(kwId, USER_A));
+    expect(rb.physicalId).toBe(roamPhysicalPlaylistIdFor(kwId, USER_B));
+    expect(ra.physicalId).not.toBe(rb.physicalId);
+    for (const [uid, pid] of [[USER_A, ra.physicalId!], [USER_B, rb.physicalId!]] as const) {
+      const row = sqlite.prepare("SELECT * FROM playlists WHERE id = ?").get(pid) as any;
+      expect(row.owner_id).toBe(uid);
+      expect(row.is_public).toBe(0);
+      expect(row.plugin_logical_id).toBe(logicalId);
+      expect(row.song_count).toBe(2);
+    }
+    // 每用户独立幂等状态
+    expect(getKeywordRoamUserState(kwId, USER_A, "2026-12-20")?.generated_at).toBeTruthy();
+    expect(getKeywordRoamUserState(kwId, USER_B, "2026-12-20")?.generated_at).toBeTruthy();
+    // 不同日期重新生成新副本内容(状态按 (keyword,user,date))
+    const nextDay = ensureKeywordRoam(kwId, USER_A, { dateStr: "2026-12-21" })!;
+    expect(nextDay.skipped).toBe(false);
   });
 
   it("超过 1000 首截断为 1000 首", () => {
@@ -311,28 +387,30 @@ describe("动态漫游歌单", () => {
     seedPlaylist({ id: "p-big", name: "抖音大歌单", isPublic: 1 });
     addPlaylistSongs("p-big", songIds);
     const kwId = keywordIdFor("抖音");
-    const r = ensureKeywordRoam(kwId, { force: true, dateStr: "2026-12-20" })!;
+    const r = ensureKeywordRoam(kwId, USER_A, { force: true, dateStr: "2026-12-20" })!;
     expect(r.total).toBe(1000);
-    const roamId = roamPlaylistIdFor(kwId);
+    const physicalId = roamPhysicalPlaylistIdFor(kwId, USER_A);
     expect(
-      (sqlite.prepare("SELECT COUNT(*) AS n FROM playlist_songs WHERE playlist_id = ?").get(roamId) as any).n,
+      (sqlite.prepare("SELECT COUNT(*) AS n FROM playlist_songs WHERE playlist_id = ?").get(physicalId) as any).n,
     ).toBe(1000);
   });
 
-  it("0 命中:不生成动态歌单,计数为 0", () => {
+  it("0 命中:不生成用户副本,共享计数为 0", () => {
     setConfig({ keywords: ["无此关键词"] }, 1);
     syncKeywordsFromConfig();
     const kwId = keywordIdFor("无此关键词");
-    const r = ensureKeywordRoam(kwId, { force: true, dateStr: "2026-12-20" })!;
+    const r = ensureKeywordRoam(kwId, USER_A, { force: true, dateStr: "2026-12-20" })!;
     expect(r.total).toBe(0);
-    expect(sqlite.prepare("SELECT id FROM playlists WHERE id = ?").get(roamPlaylistIdFor(kwId))).toBeUndefined();
+    expect(
+      sqlite.prepare("SELECT id FROM playlists WHERE id = ?").get(roamPhysicalPlaylistIdFor(kwId, USER_A)),
+    ).toBeUndefined();
     const row = sqlite.prepare("SELECT * FROM keywords WHERE id = ?").get(kwId) as any;
     expect(row.playlist_count).toBe(0);
     expect(row.song_count).toBe(0);
     expect(row.cover_ref).toBeNull();
   });
 
-  it("封面:优先抽命中歌单自身可解析封面,pl-<id> 作为 cover_ref", () => {
+  it("封面:优先抽命中歌单自身可解析封面,pl-<id> 作为 cover_ref,并镜像到各用户副本", () => {
     writeCoverFile("kw-cover-a.jpg");
     writeCoverFile("kw-cover-b.jpg");
     setConfig({ keywords: ["抖音"] }, 1);
@@ -344,12 +422,17 @@ describe("动态漫游歌单", () => {
     addPlaylistSongs("p2", ["s1"]);
 
     const kwId = keywordIdFor("抖音");
-    ensureKeywordRoam(kwId, { force: true, dateStr: "2026-12-20" });
+    ensureKeywordRoam(kwId, USER_A, { force: true, dateStr: "2026-12-20" });
+    ensureKeywordRoam(kwId, USER_B, { force: true, dateStr: "2026-12-20" });
     const row = sqlite.prepare("SELECT * FROM keywords WHERE id = ?").get(kwId) as any;
     expect(row.cover_ref).toBe("pl-p2");
     expect(row.cover_playlist_id).toBe("p2");
-    const roam = sqlite.prepare("SELECT cover_art FROM playlists WHERE id = ?").get(roamPlaylistIdFor(kwId)) as any;
-    expect(roam.cover_art).toBe("kw-cover-a.jpg");
+    for (const uid of [USER_A, USER_B]) {
+      const roam = sqlite
+        .prepare("SELECT cover_art FROM playlists WHERE id = ?")
+        .get(roamPhysicalPlaylistIdFor(kwId, uid)) as any;
+      expect(roam.cover_art).toBe("kw-cover-a.jpg");
+    }
   });
 
   it("封面:歌单无封面时回退首曲封面", () => {
@@ -360,7 +443,7 @@ describe("动态漫游歌单", () => {
     seedPlaylist({ id: "p1", name: "抖音一", isPublic: 1, coverArt: null });
     addPlaylistSongs("p1", ["s1"]);
     const kwId = keywordIdFor("抖音");
-    ensureKeywordRoam(kwId, { force: true, dateStr: "2026-12-20" });
+    ensureKeywordRoam(kwId, USER_A, { force: true, dateStr: "2026-12-20" });
     const row = sqlite.prepare("SELECT * FROM keywords WHERE id = ?").get(kwId) as any;
     expect(row.cover_ref).toBe("kw-song-cover.jpg");
     expect(row.cover_playlist_id).toBe("p1");
@@ -373,10 +456,73 @@ describe("动态漫游歌单", () => {
     seedPlaylist({ id: "p1", name: "抖音一", isPublic: 1, coverArt: null });
     addPlaylistSongs("p1", ["s1"]);
     const kwId = keywordIdFor("抖音");
-    ensureKeywordRoam(kwId, { force: true, dateStr: "2026-12-20" });
+    ensureKeywordRoam(kwId, USER_A, { force: true, dateStr: "2026-12-20" });
     const row = sqlite.prepare("SELECT * FROM keywords WHERE id = ?").get(kwId) as any;
     expect(row.cover_ref).toBeNull();
     expect(row.cover_playlist_id).toBeNull();
+  });
+
+  it("旧全局共享 pl-kw-* 行迁移删除(无只读兜底),随后按用户懒生成", () => {
+    setConfig({ keywords: ["抖音"] }, 1);
+    syncKeywordsFromConfig();
+    seedSong("s1");
+    seedPlaylist({ id: "p1", name: "抖音一", isPublic: 1 });
+    addPlaylistSongs("p1", ["s1"]);
+    const kwId = keywordIdFor("抖音");
+    const logicalId = roamPlaylistIdFor(kwId);
+    // 旧共享行(source_plugin='keyword-roam', plugin_logical_id 为空)
+    seedPlaylist({ id: logicalId, name: "抖音·漫游", isPublic: 1, sourcePlugin: KEYWORD_ROAM_SOURCE_PLUGIN });
+    addPlaylistSongs(logicalId, ["s1"]);
+    expect(sqlite.prepare("SELECT id FROM playlists WHERE id = ?").get(logicalId)).toBeTruthy();
+
+    expect(migrateLegacySharedKeywordRoam()).toBe(1);
+    expect(sqlite.prepare("SELECT id FROM playlists WHERE id = ?").get(logicalId)).toBeUndefined();
+    expect(
+      (sqlite.prepare("SELECT COUNT(*) AS n FROM playlist_songs WHERE playlist_id = ?").get(logicalId) as any).n,
+    ).toBe(0);
+
+    const r = ensureKeywordRoam(kwId, USER_A, { force: true, dateStr: "2026-12-20" })!;
+    expect(r.total).toBe(1);
+    expect(r.physicalId).toBe(roamPhysicalPlaylistIdFor(kwId, USER_A));
+  });
+
+  it("智能随机插件停用/异常时回退随机抽样顺序,不阻塞生成", () => {
+    setConfig({ keywords: ["抖音"] }, 1);
+    syncKeywordsFromConfig();
+    seedSong("s1");
+    seedSong("s2");
+    seedPlaylist({ id: "p1", name: "抖音一", isPublic: 1 });
+    addPlaylistSongs("p1", ["s1", "s2"]);
+    const kwId = keywordIdFor("抖音");
+    const orig = sqlite.prepare("SELECT enabled FROM plugins WHERE name = 'core-smart-shuffle'").get() as any;
+    sqlite.prepare("UPDATE plugins SET enabled = 0 WHERE name = 'core-smart-shuffle'").run();
+    try {
+      const r = ensureKeywordRoam(kwId, USER_A, { force: true, dateStr: "2026-12-20" })!;
+      expect(r.total).toBe(2);
+      const ids = (sqlite.prepare("SELECT song_id FROM playlist_songs WHERE playlist_id = ?").all(r.physicalId!) as any[]).map((x) => x.song_id);
+      expect(new Set(ids)).toEqual(new Set(["s1", "s2"]));
+    } finally {
+      sqlite.prepare("UPDATE plugins SET enabled = ? WHERE name = 'core-smart-shuffle'").run(orig?.enabled ?? 1);
+    }
+  });
+
+  it("cleanupUserPluginCopies:删除用户全部类合副本/状态/待匹配任务,不影响其他用户", () => {
+    setConfig({ keywords: ["抖音"] }, 1);
+    syncKeywordsFromConfig();
+    seedSong("s1");
+    seedPlaylist({ id: "p1", name: "抖音一", isPublic: 1 });
+    addPlaylistSongs("p1", ["s1"]);
+    const kwId = keywordIdFor("抖音");
+    const ra = ensureKeywordRoam(kwId, USER_A, { force: true, dateStr: "2026-12-20" })!;
+    ensureKeywordRoam(kwId, USER_B, { force: true, dateStr: "2026-12-20" });
+    sqlite.prepare("INSERT INTO plugin_auto_match_jobs (playlist_id, status, priority) VALUES (?, 'pending', 0)").run(ra.physicalId!);
+    const res = cleanupUserPluginCopies(USER_A);
+    expect(res.playlists).toBe(1);
+    expect(sqlite.prepare("SELECT id FROM playlists WHERE id = ?").get(ra.physicalId!)).toBeUndefined();
+    expect(sqlite.prepare("SELECT playlist_id FROM plugin_auto_match_jobs WHERE playlist_id = ?").get(ra.physicalId!)).toBeUndefined();
+    expect((sqlite.prepare("SELECT COUNT(*) AS n FROM keyword_roam_user_state WHERE user_id = ?").get(USER_A) as any).n).toBe(0);
+    // USER_B 副本保留
+    expect(sqlite.prepare("SELECT id FROM playlists WHERE id = ?").get(roamPhysicalPlaylistIdFor(kwId, USER_B))).toBeTruthy();
   });
 });
 
@@ -409,6 +555,10 @@ describe("对外视图 / 首页推荐 / 每日任务", () => {
     const dyA = aliceView.items[0];
     expect(dyA.playlistCount).toBe(2); // 共享 1 + 本人私有 1
     expect(dyA.songCount).toBe(2); // 去重后仍 2 首
+    // 列表只返回逻辑 id 与共享元数据,不批量生成任何用户副本
+    expect(
+      (sqlite.prepare("SELECT COUNT(*) AS n FROM playlists WHERE COALESCE(plugin_logical_id, '') != ''").get() as any).n,
+    ).toBe(0);
   });
 
   it("getKeywordsForUser: 插件停用返回空 + disabled", () => {
@@ -506,7 +656,7 @@ describe("对外视图 / 首页推荐 / 每日任务", () => {
     expect(recommendLocalKeywordsFull().channels).toEqual([]);
   });
 
-  it("runDailyJob: 同步配置、重算计数并生成所有动态歌单;停用返回 null", async () => {
+  it("runDailyJob: 同步配置、重算计数并为活跃用户×关键词生成副本;停用返回 null", async () => {
     const summary = runKeywordRoamDailyJob({ force: true });
     expect(summary).toBeTruthy();
     expect(summary).toContain("3 个类合歌单");
@@ -514,13 +664,26 @@ describe("对外视图 / 首页推荐 / 每日任务", () => {
     const dy = rows.find((r) => r.keyword_raw === "抖音")!;
     expect(dy.playlist_count).toBe(1);
     expect(dy.song_count).toBe(2);
-    expect(sqlite.prepare("SELECT id FROM playlists WHERE id = ?").get(roamPlaylistIdFor(dy.id))).toBeTruthy();
-    // 经典 0 命中不生成动态歌单
+    // 每个活跃用户都有独立物理副本(管理员/ALICE/BOB 均活跃)
+    for (const uid of [ADMIN_ID, USER_A, USER_B]) {
+      const pid = roamPhysicalPlaylistIdFor(dy.id, uid);
+      const pl = sqlite.prepare("SELECT * FROM playlists WHERE id = ?").get(pid) as any;
+      expect(pl, `user=${uid}`).toBeTruthy();
+      expect(pl.owner_id).toBe(uid);
+      expect(pl.plugin_logical_id).toBe(roamPlaylistIdFor(dy.id));
+      expect(pl.is_public).toBe(0);
+      expect(sqlite.prepare("SELECT COUNT(*) AS n FROM playlist_songs WHERE playlist_id = ?").get(pid)!.n).toBe(2);
+    }
+    // 旧全局共享行不生成
+    expect(sqlite.prepare("SELECT id FROM playlists WHERE id = ? AND COALESCE(plugin_logical_id, '') = ''").get(roamPlaylistIdFor(dy.id))).toBeUndefined();
+    // 经典 0 命中不生成任何用户副本
     const jd = rows.find((r) => r.keyword_raw === "经典")!;
-    expect(sqlite.prepare("SELECT id FROM playlists WHERE id = ?").get(roamPlaylistIdFor(jd.id))).toBeUndefined();
+    expect(
+      (sqlite.prepare("SELECT COUNT(*) AS n FROM playlists WHERE plugin_logical_id = ?").get(roamPlaylistIdFor(jd.id)) as any).n,
+    ).toBe(0);
 
     setConfig({ keywords: ["抖音"] }, 0);
-    expect(runKeywordRoamDailyJob()).toBeNull();
+    expect(runKeywordRoamDailyJob()).toBe(null);
   });
 
   it("刷新计数缓存:歌单变化后 refreshAllKeywordCounts 更新计数", () => {

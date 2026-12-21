@@ -128,3 +128,24 @@ describe("鉴权缓存: JWT Bearer", () => {
     expect((await app.request("/ping", { headers: { Authorization: `Bearer ${token}` } })).status).toBe(401);
   });
 });
+
+
+describe("认证节流更新 last_active_at(阶段6)", () => {
+  it("认证成功 → 写 last_active_at;同用户 1 小时内重复认证不重复写(节流)", async () => {
+    const id = "u-lastactive-" + Date.now();
+    const old = new Date(Date.now() - 2 * 60 * 60 * 1000).toISOString();
+    db.insert(users).values({
+      id, username: "u-lastactive-" + Date.now(), password: md5("x"), salt: "s", subsonicSalt: "ss",
+      isAdmin: 0, isActive: 1, createdAt: old, updatedAt: old, lastActiveAt: old,
+    }).run();
+    const token = generateToken(id, "u-lastactive", false);
+    const app = makeApp();
+    expect((await app.request("/ping", { headers: { Authorization: `Bearer ${token}` } })).status).toBe(200);
+    const after1 = (db.select().from(users).where(eq(users.id, id)).get() as any).lastActiveAt;
+    expect(after1 > old).toBe(true);
+    // 第二次认证:节流窗口内(lastActiveStamp 内存),不再写 DB —— 值保持 after1
+    await new Promise(r => setTimeout(r, 5));
+    expect((await app.request("/ping", { headers: { Authorization: `Bearer ${token}` } })).status).toBe(200);
+    expect((db.select().from(users).where(eq(users.id, id)).get() as any).lastActiveAt).toBe(after1);
+  });
+});
