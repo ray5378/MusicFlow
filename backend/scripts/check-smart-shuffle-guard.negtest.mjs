@@ -97,6 +97,24 @@ expectRed("R4 核心 import 插件业务", () => {
 expectRed("R5 第二份洗牌", () => {
   mk("services/player/queue.ts", `// shuffle 洗牌\nexport function s(a:any[]){return a.sort(()=>Math.random-0.5)}\n`);
 });
+expectRed("R6 核心硬编码 pl-kw- 前缀", () => {
+  mk("services/smartShuffle/prefixBranch.ts", `export function isKeyword(id:string){ return id.startsWith("pl-kw-"); }\n`);
+});
+expectRed("R7 调度器能力清单被改", () => {
+  mk("batch/jobs.ts", `async function runSyncPipeline(gate:any, tag:string){ for (const cap of ["dailyPlaylist"]) {} }\n`);
+});
+expectRed("R7 smartShuffle 接入调度器", () => {
+  mk(
+    "batch/jobs.ts",
+    `async function runSyncPipeline(gate:any, tag:string){ for (const cap of ["dailyPlaylist", "localPlaylist", "recommendPlaylist", "localPlatformRecommend"]) {} getEnabledByCapability("comboPlaylist"); getEnabledByCapability("smartShuffle"); }\n`,
+  );
+});
+expectRed("R7 jobRunner 扩懒生成方法", () => {
+  mk("services/plugin/jobRunner.ts", `export function generateForUser(){}\n`);
+});
+expectRed("R7 fixedRecommend 硬编码 BUILTIN_FIXED", () => {
+  mk("services/plugin/fixedRecommend.ts", `const BUILTIN_FIXED = ["pl-daily-today"];\n`);
+});
 
 fs.rmSync(tmp, { recursive: true, force: true });
 if (failures) { console.error(`[negtest] FAIL ${failures}`); process.exit(1); }
