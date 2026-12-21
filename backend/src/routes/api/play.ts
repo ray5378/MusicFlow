@@ -15,6 +15,7 @@ import {
   pm,
   resolveBodyPeerId,
   resolveContentSongs,
+  resolvePlaylistFailure,
   runPlaylistAutoMatch,
   seekPeerToSeconds,
   songsToQueueItems,
@@ -50,18 +51,31 @@ app.post("/v1/play", async (c) => {
       return c.json(apiError(BusinessErrorCode.FORBIDDEN, "errors.renderer.operationForbidden"), 403);
     }
   }
+  // 队列归属与 actor:整队替换/新建队列 = 发起人立即成为归属;仅增量(enqueue)
+  // 沿用队列当前归属(不改变归属);local 路径沿用既有 user_id。
+  let queueOwner = "";
+  if (isCastPeer(parsed)) {
+    try { queueOwner = getQueueManager().getOwnerUserId(parsed.id) || ""; } catch { queueOwner = ""; }
+  }
+  const actorUserId = enqueue && queueOwner ? queueOwner : (user?.id ?? null);
   // 歌单内容:逻辑 id(类合/固定推荐/漫游)按 actor 解析并确保本人副本后再取曲目。
   // contentContext / 自动匹配统一使用逻辑 id(物理副本 id 归一为逻辑 id)。
   let targetId = id;
   let logicalPlaylistId = id;
   if (type === "playlist") {
-    const target = await resolvePlaylistForActor(id, user?.id ?? null);
-    if (target.ok && target.row) {
-      targetId = target.row.id;
-      logicalPlaylistId = target.logicalId || (target.row.pluginLogicalId as string) || id;
+    const target = await resolvePlaylistForActor(id, actorUserId);
+    if (!target.ok || !target.row) return resolvePlaylistFailure(c, target);
+    {
+      const pl: any = target.row;
+      // 可见性校验:私有歌单仅 owner/管理员可见(逻辑 id 副本已按 actor 确保为本人副本)。
+      if (!pl.isPublic && pl.ownerId !== actorUserId && !user?.isAdmin && !pl.sourceUrl) {
+        return c.json(apiError(BusinessErrorCode.NOT_FOUND, "errors.playlist.notFound"), apiErrorStatus(BusinessErrorCode.NOT_FOUND));
+      }
+      targetId = pl.id;
+      logicalPlaylistId = target.logicalId || (pl.pluginLogicalId as string) || id;
     }
   }
-  const resolved = await resolveContentSongs(type, targetId);
+  const resolved = await resolveContentSongs(type, targetId, actorUserId);
   if (!resolved) return c.json(apiError(BusinessErrorCode.NOT_FOUND, "errors.renderer.invalidTypeId", { type }), 404);
   const items = songsToQueueItems(resolved.rows);
   if (items.length === 0) return c.json(apiError(BusinessErrorCode.CONFLICT, "errors.renderer.noPlayableSongs", { name: resolved.name }), apiErrorStatus(BusinessErrorCode.CONFLICT));
@@ -106,7 +120,11 @@ app.post("/v1/play", async (c) => {
       : undefined;
   if (isCastPeer(parsed)) {
     try {
-      if (enqueue) { await getQueueManager().enqueue(parsed.id, items, baseUrl, user?.id); effectiveStart = 0; }
+      if (enqueue) {
+        // 增量加歌:已有归属保持不变;空归属队列首次操作由发起人认领。
+        await getQueueManager().enqueue(parsed.id, items, baseUrl, queueOwner ? undefined : (user?.id ?? undefined));
+        effectiveStart = 0;
+      }
       // 第 5 参 contentContext 必须传:它是 QueueData 上唯一的「这条队列来自哪个内容」
       // 标记,runPlaylistAutoMatch 靠它与 opts.contentContext 严格比对来确认队列没被换掉。
       // 漏传 => 队列上 contentContext 恒 undefined => 比对恒失败 => 补齐永远不执行。
@@ -133,9 +151,16 @@ app.post("/v1/play", async (c) => {
   if (typeof playMode === "string" && ["order", "one", "all", "shuffle"].includes(playMode)) {
     const mode = playMode as "order" | "one" | "all" | "shuffle";
     if (isCastPeer(parsed)) getQueueManager().setPlayMode(parsed.id, mode);
-    else pm.localSetPlayMode(peerId, mode);
+    else pm.localSetPlayMode(peerId, mode, { freshStart: !enqueue });
   }
   const snap = isCastPeer(parsed) ? getQueueManager().snapshot(parsed.id) : null;
+  const localSnap = !isCastPeer(parsed) ? pm.getQueueSnapshot(peerId) : null;
+  // 随机整队新起播时实际当前曲由服务端序列头决定(可能不是请求里的 startIndex)。
+  const finalIndex = enqueue
+    ? effectiveStart
+    : (isCastPeer(parsed)
+      ? (typeof snap?.currentIndex === "number" ? snap.currentIndex : effectiveStart)
+      : (typeof localSnap?.currentIndex === "number" ? localSnap.currentIndex : effectiveStart));
   // 起播成功后再 fire-and-forget 做一次「歌单自动匹配 + 补齐」:
   // 播歌单时,此前匹配不上(门禁拦下/在线源下架)的条目会被重新搜一次,命中的追加到队尾。
   // 刻意 **不等** —— 它会去抢全局批量闸(可能被全库扫描占住),而播放已经开始,
@@ -158,13 +183,16 @@ app.post("/v1/play", async (c) => {
     success: true, peerId: parsed.kind === "local" ? maskLocalPeerId(peerId) : peerId,
     type, id, name: resolved.name,
     queued: items.length,
-    startIndex: enqueue ? undefined : effectiveStart,
-    songId: enqueue ? undefined : items[effectiveStart]?.songId,
+    startIndex: enqueue ? undefined : finalIndex,
+    currentIndex: enqueue ? undefined : finalIndex,
+    songId: enqueue ? undefined : (items[finalIndex]?.songId ?? (localSnap?.items as any[])?.[finalIndex]?.songId),
     // 实际落到的起始位置(秒):null = 未要求/未落上。客户端据此判断是否要对旧服务端兜底。
     position: landedPosition,
-    // 权威洗牌序列(客户端镜像用,免一次额外请求)。非 cast peer(local)不适用。
-    shuffleOrder: enqueue ? undefined : snap?.shuffleOrder,
-    shufflePos: enqueue ? undefined : snap?.shufflePos,
+    // 权威洗牌序列(客户端镜像用,免一次额外请求):投屏/群组与本地队列共用同一套返回。
+    shuffleOrder: enqueue ? undefined : (snap?.shuffleOrder ?? localSnap?.shuffleOrder),
+    shufflePos: enqueue ? undefined : (snap?.shufflePos ?? localSnap?.shufflePos),
+    // 队列结构版本:cast 用 QueueController revision,local 用 local_queues.queue_rev。
+    queueRev: enqueue ? undefined : (isCastPeer(parsed) ? snap?.revision : ((localSnap as any)?.queueRev ?? 0)),
   });
 });
 

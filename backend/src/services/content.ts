@@ -6,6 +6,7 @@ import { groupMemberSort } from "../utils/songSource.js";
 import { probeLocalSourceOk } from "../utils/localSourceProbe.js";
 import { playPreferenceActive, preferLocalEnabled, fallbackToWebEnabled } from "./plugin/core/playPreference.js";
 import { createLogger } from "../utils/logger.js";
+import { resolvePlaylistForActor } from "./smartShuffle/userPlaylists.js";
 
 const log = createLogger("CONTENT");
 
@@ -47,7 +48,11 @@ export function songsToQueueItems(rows: any[]): any[] {
 // Resolve a content reference (song / playlist / artist / album / genre) into
 // song rows + a display name. Mirrors the frontend usePlayContent behavior.
 // async:多源组 song 分支需探测 local 源可用性(失败回退 web)。
-export async function resolveContentSongs(type: string, id: string): Promise<{ rows: any[]; name: string } | null> {
+export async function resolveContentSongs(
+  type: string,
+  id: string,
+  actorUserId?: string | null,
+): Promise<{ rows: any[]; name: string } | null> {
   if (type === "song") {
     // Single track. Kept here (rather than making callers hand-build a
     // QueueItem) so the mime/coverArt derivation stays in one place — the HA
@@ -81,8 +86,11 @@ export async function resolveContentSongs(type: string, id: string): Promise<{ r
     return { rows: [s], name: s.title || "未知" };
   }
   if (type === "playlist") {
-    const pl = db.select().from(playlists).where(eq(playlists.id, id)).get();
+    // 统一 resolver:逻辑 id 按 actor 解析/确保本人物理副本;普通歌单原样返回。
+    const target = await resolvePlaylistForActor(id, actorUserId ?? null);
+    const pl = target.ok ? (target.row as any) : null;
     if (!pl) return null;
+    const physicalId = target.physicalId || pl.id || id;
     // Batch-load the playlist's songs in one query instead of N+1 (was one
     // songs query per entry). Order preserved via the id->row Map.
     // ORDER BY 是**必须**的：调用方(/v1/play、音流 content 节点)按 startIndex 取第 N 首，
@@ -90,7 +98,7 @@ export async function resolveContentSongs(type: string, id: string): Promise<{ r
     // 此前无 ORDER BY 时 SQLite 返回 rowid 序，与排序序不一致 → 静默播错歌
     // (2026-09-10 实测:24 个歌单抽样 6 个「同集异序」；且 /v1/play 的 startIndex 越界
     // 会静默归 0，不给任何提示)。album/artist/genre 分支本来就都有 ORDER BY。
-    const entries = db.select().from(playlistSongs).where(eq(playlistSongs.playlistId, id))
+    const entries = db.select().from(playlistSongs).where(eq(playlistSongs.playlistId, physicalId))
       .orderBy(playlistSongs.position, playlistSongs.id).all()
       .filter(e => e.playable && e.songId);
     const songIds = entries.map(e => e.songId!);

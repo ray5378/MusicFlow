@@ -28,6 +28,16 @@ import { runBatchJob } from "../../batch/runner.js";
 import { translate } from "../../i18n.js";
 import { apiError, apiErrorStatus, BusinessErrorCode } from "./shared.js";
 import { createLogger } from "../../utils/logger.js";
+import { resolvePlaylistForActor } from "../../services/smartShuffle/userPlaylists.js";
+import { enqueueAutoMatchJob } from "../../services/smartShuffle/autoMatchQueue.js";
+
+const decodeOnlinePlaylistId = (raw: string): string => {
+  try {
+    return decodeURIComponent(String(raw || ""));
+  } catch {
+    return String(raw || "");
+  }
+};
 
 const log = createLogger("ONLINE");
 
@@ -156,16 +166,30 @@ onlineRoutes.post("/v1/online/:providerId/match-playlist", permMiddleware(PERM.P
   const configured = getConfiguredProvider(providerId);
   if (!configured) return c.json({ ...apiError(BusinessErrorCode.CONFLICT, "errors.online.notConfigured") }, apiErrorStatus(BusinessErrorCode.CONFLICT));
 
+  const user = c.get("user");
   const body = await c.req.json().catch(() => ({}));
-  const playlistId = typeof body.playlistId === "string" ? body.playlistId : null;
-  if (!playlistId) return c.json({ ...apiError(BusinessErrorCode.INVALID_PARAM, "errors.playlist.idRequired") }, apiErrorStatus(BusinessErrorCode.INVALID_PARAM));
+  const rawId = typeof body.playlistId === "string" ? decodeOnlinePlaylistId(body.playlistId) : null;
+  if (!rawId) return c.json({ ...apiError(BusinessErrorCode.INVALID_PARAM, "errors.playlist.idRequired") }, apiErrorStatus(BusinessErrorCode.INVALID_PARAM));
 
-  const pl = db.select().from(playlists).where(eq(playlists.id, playlistId)).get();
+  // 统一 resolver:逻辑 id 按 actor 确保本人副本;普通歌单/物理 id 校验可见性。
+  const resolved = await resolvePlaylistForActor(rawId, user?.id ?? null, { allowAdminRead: !!user?.isAdmin });
+  const pl = resolved.ok ? resolved.row : null;
   if (!pl) return c.json({ ...apiError(BusinessErrorCode.NOT_FOUND, "errors.playlist.notFound") }, apiErrorStatus(BusinessErrorCode.NOT_FOUND));
+  if (!pl.isPublic && pl.ownerId !== user?.id && !user?.isAdmin && !pl.sourceUrl) {
+    return c.json({ ...apiError(BusinessErrorCode.NOT_FOUND, "errors.playlist.notFound") }, apiErrorStatus(BusinessErrorCode.NOT_FOUND));
+  }
+  const playlistId = pl.id as string;
+  const outId = (pl.pluginLogicalId as string) || playlistId;
 
   const entryCount = db.select().from(playlistSongs).where(eq(playlistSongs.playlistId, playlistId)).all()
     .filter((e) => !e.playable && !e.songId && (e.externalTitle || "").trim()).length;
   if (entryCount === 0) return c.json({ success: true, total: 0, matched: 0, noMatch: 0, error: 0, results: [], alreadyMatched: true });
+
+  // 插件托管副本不直接走在线匹配/批量子进程:写待匹配队列,由主进程 worker 按物理 id 消费。
+  if (pl.pluginLogicalId) {
+    enqueueAutoMatchJob(playlistId, { priority: 10, matchProvider: providerId });
+    return c.json({ success: true, started: true, queued: true, total: entryCount, matched: 0, noMatch: 0, error: 0, playlistId: outId });
+  }
 
   // Small playlists match inline; large ones run in the background for the UI.
   if (entryCount <= INLINE_MATCH_LIMIT) {
@@ -193,7 +217,7 @@ onlineRoutes.post("/v1/online/:providerId/match-playlist", permMiddleware(PERM.P
       matchJobs.set(jobId, { status: "failed", playlistId, startedAt: matchJobs.get(jobId)!.startedAt, finishedAt: new Date().toISOString(), progress: matchJobs.get(jobId)!.progress, result: null, error: translate("errors.online.matchFailed") });
     }
   })();
-  return c.json({ success: true, jobId, running: true, progress: { done: 0, total: entryCount } });
+  return c.json({ success: true, jobId, running: true, playlistId: outId, progress: { done: 0, total: entryCount } });
 });
 
 // Poll status of a background match job.
@@ -215,9 +239,14 @@ onlineRoutes.post("/v1/online/:providerId/match-playlists", permMiddleware(PERM.
   const configured = getConfiguredProvider(providerId);
   if (!configured) return c.json({ ...apiError(BusinessErrorCode.CONFLICT, "errors.online.notConfigured") }, apiErrorStatus(BusinessErrorCode.CONFLICT));
 
-  // 收集所有含未匹配条目的歌单(entryCount > 0)。
+  // 收集当前用户可见、非插件副本、且含未匹配条目的歌单(entryCount > 0)。
+  // 插件托管副本一律走 plugin_auto_match_jobs(不在此批量直打在线源)。
   // 单条 GROUP BY 聚合替代「每歌单全量扫描」的 N+1 查询。
-  const all = db.select().from(playlists).all();
+  const user = c.get("user");
+  const all = db.select().from(playlists).all().filter((p) =>
+    !p.pluginLogicalId &&
+    (p.isPublic || p.ownerId === user?.id || user?.isAdmin || !!p.sourceUrl),
+  );
   const allById = new Map(all.map((p) => [p.id, p]));
   const targets: { id: string; name: string; count: number }[] = [];
   const counts = sqlite.prepare(`
@@ -241,7 +270,7 @@ onlineRoutes.post("/v1/online/:providerId/match-playlists", permMiddleware(PERM.
     // 批量匹配在一次性批量子进程里执行(方案3);进度经 IPC 转发,全局批量闸由
     // runBatchJob 持有(整个批量适配作为一个批量任务参与全局互斥)。
     try {
-      const { result } = await runBatchJob("match-playlists", { providerId }, {
+      const { result } = await runBatchJob("match-playlists", { providerId, playlistIds: targets.map((t) => t.id) }, {
         onProgress: (p) => { if (p) Object.assign(job, { done: p.done, total: p.total, current: p.current || "" }); },
       });
       job.results = Array.isArray(result?.results) ? result.results : [];
@@ -300,8 +329,16 @@ onlineRoutes.post("/v1/online/:providerId/match-track", permMiddleware(PERM.PLAY
 // GET /v1/online/:providerId/unmatched?playlistId=
 onlineRoutes.get("/v1/online/:providerId/unmatched", permMiddleware(PERM.PLAYLIST_IMPORT), async (c) => {
   const providerId = c.req.param("providerId");
-  const playlistId = c.req.query("playlistId");
-  if (!providerId || !playlistId) return c.json({ ...apiError(BusinessErrorCode.INVALID_PARAM, "errors.common.paramsRequired") }, apiErrorStatus(BusinessErrorCode.INVALID_PARAM));
+  const rawPlaylistId = c.req.query("playlistId");
+  if (!providerId || !rawPlaylistId) return c.json({ ...apiError(BusinessErrorCode.INVALID_PARAM, "errors.common.paramsRequired") }, apiErrorStatus(BusinessErrorCode.INVALID_PARAM));
+  const user = c.get("user");
+  const resolved = await resolvePlaylistForActor(decodeOnlinePlaylistId(rawPlaylistId), user?.id ?? null, { allowAdminRead: !!user?.isAdmin });
+  const pl = resolved.ok ? resolved.row : null;
+  if (!pl) return c.json({ ...apiError(BusinessErrorCode.NOT_FOUND, "errors.playlist.notFound") }, apiErrorStatus(BusinessErrorCode.NOT_FOUND));
+  if (!pl.isPublic && pl.ownerId !== user?.id && !user?.isAdmin && !pl.sourceUrl) {
+    return c.json({ ...apiError(BusinessErrorCode.NOT_FOUND, "errors.playlist.notFound") }, apiErrorStatus(BusinessErrorCode.NOT_FOUND));
+  }
+  const playlistId = pl.id as string;
   try {
     const entries = db.select().from(playlistSongs).where(eq(playlistSongs.playlistId, playlistId)).all();
     const unmatched = entries.filter((e) => !e.playable && !e.songId && (e.externalTitle || "").trim());

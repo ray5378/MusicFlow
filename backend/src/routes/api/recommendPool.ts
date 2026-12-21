@@ -11,13 +11,29 @@ import {
   plugins,
   sqlite,
 } from "./shared.js";
+import { resolvePlaylistForActor } from "../../services/smartShuffle/userPlaylists.js";
+import { toLogicalPlaylistId } from "../../services/smartShuffle/identity.js";
+
+const normalizePoolPlaylistId = (raw: string): string => {
+  let id = String(raw || "");
+  try {
+    id = decodeURIComponent(id);
+  } catch {
+    /* keep raw */
+  }
+  return toLogicalPlaylistId(id);
+};
 
 export function registerRecommendPool(app: Hono): void {
 app.use("/v1/recommend-pool", permMiddleware(PERM.RECOMMEND_VIEW));
 
 app.get("/v1/recommend-pool", (c) => {
   const user = c.get("user");
-  const pool = dailyApi()?.listRecommendPool(user?.id || "") ?? [];
+  const rawPool = dailyApi()?.listRecommendPool(user?.id || "") ?? [];
+  // 对外统一回显逻辑 id(旧条目可能存物理副本 id);池成员仍按当前用户隔离。
+  const pool = rawPool.map((e: any) =>
+    e.source_type === "playlist" ? { ...e, source_id: toLogicalPlaylistId(String(e.source_id || "")) } : e,
+  );
   return c.json({ pool });
 });
 
@@ -26,10 +42,17 @@ app.get("/v1/recommend-pool", (c) => {
 
 app.post("/v1/recommend-pool/playlist/:playlistId", async (c) => {
   const user = c.get("user");
-  const playlistId = c.req.param("playlistId");
-  const row = sqlite.prepare("SELECT name FROM playlists WHERE id = ?").get(playlistId) as any;
+  if (!user?.id) return c.json(apiError(BusinessErrorCode.UNAUTHORIZED, "errors.auth.notLoggedIn"), apiErrorStatus(BusinessErrorCode.UNAUTHORIZED));
+  const rawId = normalizePoolPlaylistId(c.req.param("playlistId"));
+  // 逻辑 id 按 actor 确保本人副本;物理 id 校验 owner/管理员/可见性。
+  const resolved = await resolvePlaylistForActor(rawId, user.id, { allowAdminRead: !!user?.isAdmin });
+  const row = resolved.ok ? resolved.row : null;
   if (!row) return c.json(apiError(BusinessErrorCode.NOT_FOUND, "errors.playlist.notFound"), 404);
-  const added = dailyApi()?.addToRecommendPool("playlist", playlistId, row.name || "", user?.id || "") ?? false;
+  if (!row.isPublic && row.ownerId !== user.id && !user.isAdmin && !row.sourceUrl) {
+    return c.json(apiError(BusinessErrorCode.NOT_FOUND, "errors.playlist.notFound"), 404);
+  }
+  const outId = toLogicalPlaylistId(String(row.id));
+  const added = dailyApi()?.addToRecommendPool("playlist", outId, row.name || "", user.id) ?? false;
   return c.json({ success: true, added, message: added ? "已加入每日推荐池" : "该歌单已在推荐池中" });
 });
 
@@ -37,8 +60,9 @@ app.post("/v1/recommend-pool/playlist/:playlistId", async (c) => {
 
 app.delete("/v1/recommend-pool/playlist/:playlistId", (c) => {
   const user = c.get("user");
-  const playlistId = c.req.param("playlistId");
-  const removed = dailyApi()?.removeFromRecommendPool("playlist", playlistId, user?.id || "") ?? false;
+  if (!user?.id) return c.json(apiError(BusinessErrorCode.UNAUTHORIZED, "errors.auth.notLoggedIn"), apiErrorStatus(BusinessErrorCode.UNAUTHORIZED));
+  const playlistId = normalizePoolPlaylistId(c.req.param("playlistId"));
+  const removed = dailyApi()?.removeFromRecommendPool("playlist", playlistId, user.id) ?? false;
   return c.json({ success: true, removed });
 });
 
@@ -46,8 +70,9 @@ app.delete("/v1/recommend-pool/playlist/:playlistId", (c) => {
 
 app.get("/v1/recommend-pool/playlist/:playlistId/status", (c) => {
   const user = c.get("user");
-  const playlistId = c.req.param("playlistId");
-  return c.json({ inPool: dailyApi()?.isInRecommendPool("playlist", playlistId, user?.id || "") ?? false });
+  if (!user?.id) return c.json({ inPool: false });
+  const playlistId = normalizePoolPlaylistId(c.req.param("playlistId"));
+  return c.json({ inPool: dailyApi()?.isInRecommendPool("playlist", playlistId, user.id) ?? false });
 });
 
 // Add the current user's favorites ("我喜欢的音乐") to the pool.

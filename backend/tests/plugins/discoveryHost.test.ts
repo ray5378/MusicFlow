@@ -464,6 +464,13 @@ describe("host.playlists 只读接口", () => {
     expect(await kitEnv().playlists.get("pl-b29-不存在")).toBeNull();
   });
 
+  it("get/getMeta 拒绝物理副本 id(含冒号),编码形式同样拒绝", async () => {
+    await expect(kitEnv().playlists.get("pl-b29-read:u1")).rejects.toThrow(/物理副本/);
+    await expect(kitEnv().playlists.get("pl-b29-read%3Au1")).rejects.toThrow(/物理副本/);
+    await expect(kitEnv().playlists.getMeta("pl-b29-read:u1")).rejects.toThrow(/物理副本/);
+    await expect(kitEnv().playlists.getMeta("pl-b29-read%3Au1")).rejects.toThrow(/物理副本/);
+  });
+
   it("list 只投影展示列,不把条目一起带出来", async () => {
     const rows: any[] = await kitEnv().playlists.list();
     const picked = rows.filter((r) => ["pl-b29-list-a", "pl-b29-list-b"].includes(r.id));

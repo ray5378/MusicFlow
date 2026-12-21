@@ -278,6 +278,16 @@ describe("HA 首页/详情/播放(逻辑 id 下行为不变)", () => {
     expect(exported.status, exported.text).toBe(200);
     expect((exported.body.playlists || []).map((p: any) => p.name)).not.toContain("抖音·漫游");
     hasNoPhysical(exported);
+
+    // 副本存在后:首页推荐分区随机池与 home-cards 仍排除副本(不泄漏逻辑/物理 id)
+    const section = await apiReq("GET", "/v1/home/recommend-section", "alice");
+    expect(section.status, section.text).toBe(200);
+    expect((section.body.random || []).map((c: any) => c.id)).not.toContain(logicalId);
+    hasNoPhysical(section);
+    const cards = await apiReq("GET", "/v1/recommend/home-cards", "alice");
+    expect(cards.status, cards.text).toBe(200);
+    expect((cards.body.cards || []).map((c: any) => c.id)).not.toContain(logicalId);
+    hasNoPhysical(cards);
   });
 
   it("HA 播放:POST /v1/play playlist + shuffle + 逻辑 id → 按 actor 解析副本并成功起播", async () => {
@@ -310,5 +320,79 @@ describe("HA 首页/详情/播放(逻辑 id 下行为不变)", () => {
     expect(row).toBeTruthy();
     expect(row.source_playlist_id).toBe(logicalId);
     expect(row.play_mode).toBe("shuffle");
+  });
+
+  it("stub 不入队端到端:含未匹配条目的歌单起播只入可播曲,不设占位", async () => {
+    const now = new Date().toISOString();
+    sqlite
+      .prepare(
+        `INSERT INTO playlists (id, name, owner_id, is_public, comment, cover_art, source_url, source_platform, source_plugin, external_id, sync_enabled, kind, created_at, updated_at)
+         VALUES ('p-stub', '含待匹配', 'u3', 0, '', NULL, NULL, '', NULL, NULL, 0, 'music', ?, ?)`,
+      )
+      .run(now, now);
+    const insPS = sqlite.prepare(
+      "INSERT INTO playlist_songs (playlist_id, song_id, position, playable, external_title, created_at) VALUES (?,?,?,?,?,?)",
+    );
+    insPS.run("p-stub", "s1", 0, 1, null, now);
+    insPS.run("p-stub", null, 1, 0, "未匹配占位", now);
+
+    const reg = await apiReq("POST", "/v1/peers/register", "carol", {
+      name: "Carol 本机",
+      clientId: "carol-client-1",
+      platform: "android",
+    });
+    expect(reg.status, reg.text).toBe(200);
+    const peerId = reg.body?.peer?.peerId as string;
+    const play = await apiReq("POST", "/v1/play", "carol", {
+      peerId,
+      type: "playlist",
+      id: "p-stub",
+      playMode: "shuffle",
+    });
+    expect(play.status, play.text).toBe(200);
+    expect(play.body.success).toBe(true);
+    expect(play.body.queued).toBe(1);
+
+    const q = sqlite.prepare("SELECT items_json FROM local_queues WHERE user_id = 'u3'").get() as any;
+    expect(q).toBeTruthy();
+    const items = JSON.parse(q.items_json);
+    expect(items).toHaveLength(1);
+    expect(items[0].songId).toBe("s1");
+  });
+});
+
+describe("停用端到端:类合停用冻结保留、不再懒生成、列表隐藏、重新启用恢复", () => {
+  it("已有副本可读且受保护;无副本用户逻辑 id 404;推荐/关键词隐藏;启用后恢复", async () => {
+    await ensureCopy("alice");
+    sqlite.prepare("UPDATE plugins SET enabled = 0 WHERE name = ?").run(KEYWORD_ROAM_PLUGIN_ID);
+    try {
+      // 已有副本冻结可读,对外仍回显逻辑 id
+      const frozen = await apiReq("GET", `/v1/playlists/${logicalId}/tracks`, "alice");
+      expect(frozen.status, frozen.text).toBe(200);
+      expect(frozen.body.playlist.id).toBe(logicalId);
+      hasNoPhysical(frozen);
+      // 副本不可删除/改名(固定保护 + 副本禁改)
+      const del = await apiReq("DELETE", `/playlist/${logicalId}`, "alice");
+      expect(del.status).toBe(400);
+      // 无副本用户按逻辑 id 读取 404,不懒生成
+      const bob = await apiReq("GET", `/v1/playlists/${logicalId}/tracks`, "bob");
+      expect(bob.status).toBe(404);
+      expect(sqlite.prepare("SELECT id FROM playlists WHERE owner_id = 'u2' AND plugin_logical_id IS NOT NULL").get()).toBeUndefined();
+      // 关键词/推荐入口隐藏
+      const kw = await apiReq("GET", "/v1/keywords", "alice");
+      expect(kw.status, kw.text).toBe(200);
+      expect(kw.body.items || []).toHaveLength(0);
+      const rec = await apiReq("GET", "/v1/local-recommend", "alice");
+      expect(rec.status, rec.text).toBe(200);
+      expect((rec.body.channels || []).find((c: any) => c.source === "keyword")).toBeFalsy();
+    } finally {
+      sqlite.prepare("UPDATE plugins SET enabled = 1 WHERE name = ?").run(KEYWORD_ROAM_PLUGIN_ID);
+    }
+    // 重新启用后恢复入口与懒生成能力
+    const kw2 = await apiReq("GET", "/v1/keywords", "alice");
+    expect(kw2.status, kw2.text).toBe(200);
+    expect(kw2.body.items).toHaveLength(1);
+    const rec2 = await apiReq("GET", "/v1/local-recommend", "alice");
+    expect((rec2.body.channels || []).find((c: any) => c.source === "keyword")).toBeTruthy();
   });
 });

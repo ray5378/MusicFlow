@@ -99,6 +99,12 @@ describe("阶段4C:playlistPolicy 网关负向", () => {
       await expect(applyPluginPlaylistWritePolicy({
         method: "delete", pluginId: "gw-user2", playlistId: "pl-declared2%3Au-gw", legacy,
       })).rejects.toThrow(/编码|物理副本/);
+      await expect(applyPluginPlaylistWritePolicy({
+        method: "updateCover", pluginId: "gw-user2", playlistId: "pl-declared2:u-gw", opts: {}, legacy,
+      })).rejects.toThrow(/物理副本/);
+      await expect(applyPluginPlaylistWritePolicy({
+        method: "replaceEntries", pluginId: "gw-user2", playlistId: "pl-declared2:u-gw", opts: { entries: [] }, legacy,
+      })).rejects.toThrow(/物理副本/);
     } finally {
       unregisterPlugin("gw-user2");
     }

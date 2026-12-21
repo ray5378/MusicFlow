@@ -73,10 +73,10 @@ export function removePlaylistRows(playlistId: string): void {
 export function findRecommendPlaylist(id: string, providerId?: string): any | null {
   if (providerId) {
     const rows = db.select().from(playlists).where(eq(playlists.sourceUrl, recommendSourceUrl(providerId, id))).all();
-    return rows[0] || null;
+    return rows.find((p) => !p.pluginLogicalId) || null;
   }
   const all = db.select().from(playlists).all();
-  return all.find((p) => allRecommendPrefixes().some((pref) => p.sourceUrl === `${pref}${id}`)) || null;
+  return all.find((p) => !p.pluginLogicalId && allRecommendPrefixes().some((pref) => p.sourceUrl === `${pref}${id}`)) || null;
 }
 
 /** Update a local playlist's entry set to the given online songs *incrementally*.
@@ -295,6 +295,9 @@ export async function importRecommendPlaylist(
     songCount: 0,
     duration: 0,
     syncEnabled: 0,
+    favorite: 0,
+    sourcePlugin: null,
+    pluginLogicalId: null,
     sourceUrl: recommendSourceUrl(providerId, info.id),
     sourcePlatform: info.source,
     externalId: info.id,
@@ -382,7 +385,7 @@ async function doSyncAllRecommendPlaylists(
   // 把本次新建的歌单也计进 oldByChannel ⇒ 闸门 `current.size >= oldByChannel` 等价于
   // `n >= m + n`,只要 m>=1 就永不成立,轮换删除实际从不生效(旧歌单只增不减)。
   // 前置快照后分母回到「昨天的量」,远端下架的旧单才删得掉。
-  const old = db.select().from(playlists).all().filter((p) => isDailyRecommendPlaylist(p));
+  const old = db.select().from(playlists).all().filter((p) => !p.pluginLogicalId && isDailyRecommendPlaylist(p));
   const oldByChannel = new Map<string, number>();
   for (const p of old) {
     const src = p.sourcePlatform || "";

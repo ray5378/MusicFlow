@@ -21,6 +21,7 @@
           <el-button v-if="playlist.isImported" :loading="syncing" @click="syncPlaylist"><MfIcon name="RefreshCw" />{{ t('playlists.sync') }}</el-button>
           <el-button v-else-if="playlist.pluginSynced" :loading="gmdlRefreshing" @click="refreshGmdlPlugin"><MfIcon name="RefreshCw" />{{ t('playlists.refresh') }}</el-button>
           <el-button v-if="playlist.isDaily" @click="convertToLocal"><MfIcon name="Pin" />{{ t('playlists.convertLocal') }}</el-button>
+          <el-button v-if="isPluginCopy" :loading="savingAs" @click="saveAsCopy"><MfIcon name="Copy" />{{ t('playlists.saveAsMine') }}</el-button>
           <el-button @click="togglePool"><MfIcon name="Wand2" />{{ inPool ? t('playlists.removeFromPool') : t('playlists.addToPool') }}</el-button>
           <el-button type="danger" plain @click="deletePlaylist"><MfIcon name="Trash2" />{{ t('playlists.deletePlaylist') }}</el-button>
         </div>
@@ -86,6 +87,7 @@ import { useI18n } from "vue-i18n";
 import { useRoute, useRouter } from "vue-router";
 import { usePlayerStore } from "@/stores/player";
 import { ElMessage, ElMessageBox } from "element-plus";
+import { isPluginCopyPlaylist } from "../../utils/smartShuffleUi";
 import api from "@/api";
 import { waitAsyncTask, runBatched } from "@/utils/asyncTask";
 import { useIsMobile } from "@/composables/useIsMobile";
@@ -120,6 +122,32 @@ const matchTotal = ref(0);
 const matchDone = ref(0);
 const matchResult = ref<any>(null);
 const hasOnlineSource = computed(() => !!onlineSourceId.value);
+// 插件托管副本(类合/固定推荐/漫游/随机歌曲):每日重建会覆盖,提供「另存为我的歌单」。
+const isPluginCopy = computed(() => isPluginCopyPlaylist(playlist.value));
+const savingAs = ref(false);
+async function saveAsCopy() {
+  const p: any = playlist.value;
+  if (!p?.id) return;
+  try {
+    await ElMessageBox.confirm(
+      t("playlists.saveAsHint"),
+      t("playlists.saveAsMine"),
+      { type: "info", confirmButtonText: t("common.confirm"), cancelButtonText: t("common.cancel") },
+    );
+  } catch { return; }
+  savingAs.value = true;
+  try {
+    const res = await api.post(`/rest/api/v1/playlists/${encodeURIComponent(p.id)}/save-as`, {});
+    const name = res.data?.name || t("playlists.saveAsMine");
+    ElMessage.success(t("playlists.saveAsDone", { name }));
+    const newId = res.data?.playlistId;
+    if (newId) void router.push(`/playlists/${encodeURIComponent(newId)}`);
+  } catch (e: any) {
+    ElMessage.error(e?.response?.data?.error || t("playlists.saveAsFailed"));
+  } finally {
+    savingAs.value = false;
+  }
+}
 
 // 窗口化分块加载(与 HA 卡片同构):全曲目稀疏数组 + 视口窗口预取 + 越界剪枝。
 // 分块 fetch 的同时把歌单头信息吸附到 playlist(首块响应即带 total/playlist 元数据)。

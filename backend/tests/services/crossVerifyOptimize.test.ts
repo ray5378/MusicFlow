@@ -38,6 +38,7 @@ vi.mock("../../src/services/plugin/shared.js", async (io) => ({
 
 import { crossVerifySongs, matchUnmatchedPlaylistEntries } from "../../src/services/source/online/match.js";
 import { resetSearchNegativeCache } from "../../src/services/source/online/searchNegativeCache.js";
+import { resetSharedMatchCacheForTest } from "../../src/services/smartShuffle/matchSharedCache.js";
 
 const iso = () => new Date().toISOString();
 let seq = 0;
@@ -83,6 +84,7 @@ beforeEach(() => {
   H.importOnlineSongs.mockReset().mockResolvedValue({ added: 0, deduped: 0, failed: 0, songs: [] });
   H.sleepBetweenBatch.mockClear();
   resetSearchNegativeCache();
+  resetSharedMatchCacheForTest();
 });
 
 describe("crossVerifySongs 库内优先短路", () => {
@@ -162,7 +164,8 @@ describe("matchUnmatchedPlaylistEntries 负缓存", () => {
     expect(r2.matched).toBe(0); // 无 import 产物时由 phase2 报 error,但搜索本身已发出
     expect(hit.search).toHaveBeenCalledTimes(1);
 
-    // 负缓存已清除 → 再次不带 bypass 也会重新搜索(而非直接跳过)
+    // 负缓存已清除 → 清掉共享匹配缓存后,再次不带 bypass 也会重新搜索(而非直接跳过)
+    resetSharedMatchCacheForTest();
     await matchUnmatchedPlaylistEntries("prov", {}, hit, pid);
     expect(hit.search).toHaveBeenCalledTimes(2);
   });

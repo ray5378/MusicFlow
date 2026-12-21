@@ -214,6 +214,8 @@ export interface QueueSnapshot {
    * 旧后端无此字段 → 客户端退回按 `media.songId` 判断换歌。
    */
   revision?: number;
+  /** 本机队列结构版本(local_queues.queue_rev;投屏/群组使用 revision)。 */
+  queueRev?: number;
   /**
    * 本次起播的**起始位置**(秒);**仅一次性下发**,服务端广播后即清。
    *

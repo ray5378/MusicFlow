@@ -32,6 +32,12 @@ async function get(path: string) {
 
 beforeAll(() => {
   initDatabase();
+  sqlite.exec(
+    "INSERT OR IGNORE INTO users (id,username,password,salt,subsonic_salt,pass_enc,is_admin,is_active,created_at,updated_at) VALUES ('u1','u1','','s','ss','',1,1,'','')",
+  );
+  sqlite.exec(
+    "INSERT OR IGNORE INTO playlists (id,name,owner_id,is_public,created_at,updated_at) VALUES ('pl-1','x','u1',1,'',''),('pl-none','y','u1',1,'','')",
+  );
 });
 
 afterAll(() => {

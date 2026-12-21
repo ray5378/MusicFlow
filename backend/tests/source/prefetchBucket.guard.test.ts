@@ -74,9 +74,9 @@ describe("分桶预取链路源码守卫", () => {
   it("调用点必须传各自的播放器桶（不允许退回 default 全局桶）", () => {
     expect(SRC("services/player/QueueController.ts")).toContain("prefetchUpcoming(q, undefined, playerId)");
     const peer = SRC("services/peer.ts");
-    // 起播 / 改播放模式 / 切歌 三处
+    // 起播 / 增量队列变更 / 改播放模式 / 切歌 四处
     expect((peer.match(/prefetchUpcoming\(this\.localPeekSource\(peerId\), undefined, peerId\)/g) || []).length)
-      .toBe(3);
+      .toBe(4);
     expect(SRC("services/player/drainPreheat.ts")).toContain("void prefetchSong(songId, playerId)");
   });
 

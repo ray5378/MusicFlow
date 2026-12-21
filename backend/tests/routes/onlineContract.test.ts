@@ -110,10 +110,9 @@ describe("online 路由契约 - 返回体形态", () => {
     expect(r.body).toMatchObject({ success: false, code: "INVALID_PARAM" });
   });
 
-  it("unmatched 列表返回数组形态", async () => {
+  it("unmatched 列表:不存在的歌单返回 404(NOT_FOUND,统一 resolver 可见性校验)", async () => {
     const r = await call("GET", "/v1/online/no-such-provider/unmatched?playlistId=nope");
-    expect(r.status).toBe(200);
-    expect(r.body).toMatchObject({ success: true, count: 0 });
-    expect(Array.isArray(r.body.entries)).toBe(true);
+    expect(r.status).toBe(404);
+    expect(r.body).toMatchObject({ success: false, code: "NOT_FOUND" });
   });
 });

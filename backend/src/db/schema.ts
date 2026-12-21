@@ -245,6 +245,8 @@ export const userRatings = sqliteTable("user_ratings", {
 
 // OpenSubsonic 播放队列持久化(getPlayQueue/savePlayQueue):每个用户一份,
 // 存第三方客户端(如 Symfonik/DSub)的排队现场,换设备/重开客户端可恢复。
+// 注意:user_play_queues 不纳入 shuffle 持久化(无 shuffle_order_json/pos 列),
+// 恢复时按 entry 原顺序播放;客户端首次切到 shuffle 时由队列侧重新计算序列。
 export const userPlayQueues = sqliteTable("user_play_queues", {
   userId: text("user_id").primaryKey(),
   entryIdsJson: text("entry_ids_json").notNull().default("[]"), // songId[] serialized
@@ -405,8 +407,9 @@ export const deviceQueues = sqliteTable("device_queues", {
 // peerId = "local:<userId>"). Lets the user close the tab and reopen it to
 // find their queue again, and lets HA browse the same queue. The actual
 // audio playback runs on the Web client (Howl); the backend only stores the
-// queue metadata. lastActiveAt is updated by heartbeats and drives the
-// 10-minute inactivity cleanup (peer becomes unavailable → queue cleared).
+// queue metadata. lastActiveAt is updated by heartbeats; 无心跳约 10 分钟标记
+// peer 离线,队列回收需同时满足「6 小时无变动」且「对应播放端离线 6 小时」
+// (见 peer.ts sweepStaleQueues),避免暂停/单曲循环误清。
 export const localQueues = sqliteTable("local_queues", {
   peerId: text("peer_id").primaryKey(),
   userId: text("user_id").notNull(),

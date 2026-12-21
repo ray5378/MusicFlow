@@ -93,10 +93,22 @@
       "day": "日间",
       "night": "夜间",
       "skins": {
-        "light-clean": { "name": "简洁浅白", "desc": "雾白底 · 纯白卡片 · 细描边" },
-        "light-glass": { "name": "浅色玻璃", "desc": "柔光渐变 · 半透明面板" },
-        "dark-clean": { "name": "简洁暗黑", "desc": "深炭黑 · 平面分层 · 无模糊" },
-        "dark-glass": { "name": "暗色玻璃", "desc": "极光渐变 · 玻璃质感" }
+        "light-clean": {
+          "name": "简洁浅白",
+          "desc": "雾白底 · 纯白卡片 · 细描边"
+        },
+        "light-glass": {
+          "name": "浅色玻璃",
+          "desc": "柔光渐变 · 半透明面板"
+        },
+        "dark-clean": {
+          "name": "简洁暗黑",
+          "desc": "深炭黑 · 平面分层 · 无模糊"
+        },
+        "dark-glass": {
+          "name": "暗色玻璃",
+          "desc": "极光渐变 · 玻璃质感"
+        }
       }
     },
     "systemInfo": "系统信息",
@@ -275,7 +287,23 @@
       "title": "关于 MusicFlow",
       "desc": "自托管音乐库播放器 · 飞牛风格重构版（版本号见「系统信息」）"
     },
-    "sendspin": {}
+    "sendspin": {},
+    "smartShuffle": {
+      "title": "智能随机播放",
+      "desc": "由内置 core-smart-shuffle 插件提供:随机播放/今日漫游/类合歌单按窗口避开近期听过的歌,同歌手间隔分布。普通用户可查看生效窗口,仅管理员可修改配置。",
+      "defaultDays": "默认窗口(天)",
+      "defaultDaysDesc": "未单独配置的歌单按此窗口排除近期播放;最小 1 天。",
+      "retention": "播放历史保留期",
+      "retentionDesc": "由默认窗口与各歌单覆盖的最大值推导,仅决定播放历史保留多久;调小会立即清理更早历史。",
+      "retentionValue": "当前保留 {days} 天",
+      "override": "已单独覆盖",
+      "defaultSource": "使用默认窗口",
+      "effectiveDays": "生效窗口 {days} 天",
+      "clearOverride": "清除覆盖",
+      "saved": "智能随机配置已保存",
+      "confirmTitle": "确认调小保留期",
+      "confirmDecrease": "保留期将从 {oldDays} 天降为 {newDays} 天,并立即不可逆删除更早的播放历史。确认继续?"
+    }
   },
   "layout": {
     "menu": "菜单",
@@ -917,7 +945,11 @@
     "removeFailed": "移除失败",
     "removedCount": "已移除 {count} 首",
     "convertTitle": "转成本地歌单",
-    "refreshed": "刷新完成"
+    "refreshed": "刷新完成",
+    "saveAsMine": "另存为我的歌单",
+    "saveAsHint": "将把当前歌单的可播曲目复制为一张归你所有的普通歌单;插件后续重建/刷新不会覆盖这张副本。继续?",
+    "saveAsDone": "已另存为「{name}」",
+    "saveAsFailed": "另存为失败"
   },
   "favorites": {
     "title": "我喜欢",
@@ -1568,7 +1600,8 @@
       "subscriptionUnusable": "不可用",
       "subscriptionColVersion": "版本",
       "subscriptionColError": "错误摘要",
-      "subscriptionParseFailed": "订阅解析失败"
+      "subscriptionParseFailed": "订阅解析失败",
+      "refreshConfirm": "手动刷新会重新生成并覆盖该插件的托管歌单内容,继续?"
     },
     "fetch": {
       "title": "音乐下载",

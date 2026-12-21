@@ -2,6 +2,23 @@
 
 本文件记录各版本的主要变更。版本号遵循语义化版本，仅在打 `vX.Y.Z` tag 时由 CI 构建并发布（产物：Docker 镜像）。
 
+## [5.3.0] - 2026-12-21
+
+### Feat 智能随机播放与洗牌:统一歌单身份、每用户副本与增量队列
+
+- **歌单身份与统一解析**：插件托管歌单改为逻辑 id（`pl-daily-*`、`pl-kw-*`、`pl-random-songs`、`pl-daily-rec-*` 等）对外统一返回，物理副本 `plugin_logical_id` 仅内部使用；新增统一 resolver（`resolvePlaylistForActor`/`resolveContentSongs`），HTTP、`/v1/play`、歌单详情/曲目/封面、Flows、OpenSubsonic、HA、自动匹配与队列 `contentContext` 全部按 actor 解析本人副本并做 owner/可见性校验；`/v1/play` 整队替换/新建归属发起人，仅增量沿用队列归属；无 actor 返回 404。
+- **每用户物理副本**：类合、固定推荐（今日推荐/本地推荐/随机歌曲）、今日漫游及外置日推改为每用户副本（owner=用户、非公开、来源字段归零），列表/搜索/详情/曲目/REST/Navidrome 仅见本人副本，管理员仅自己副本（他人物理 id 仅只读审计）；「我的歌单」与搜索保持与自建歌单混排平铺；列表/搜索不触发懒生成，播放/详情/曲目/封面/队列同步 ensure 设请求级共享约 1.8s deadline（嵌套依赖共用预算），超时返回“生成中/已生成部分”并后台补齐后 WS 定向通知；`generating` 超 10 分钟视为失败可重试。
+- **首页固定卡与展示**：缺卡优先按快照展示卡元数据（位置稳定不跳位）并后台 single-flight 生成；详情/曲目页 stub 折叠“匹配中 N 首”；固定卡 `songCount` 以可播数或标注待匹配；不可改名/删除、禁止修改 `name`/`is_public`/`sync_enabled`/`comment`；曲目可手动增删（次日/刷新覆盖）并提供「另存为我的歌单」入口（`POST /v1/playlists/:id/save-as`）。
+- **停用与保护**：插件停用后冻结保留已有副本与数据（仍可解析身份/固定保护/不删除），仅停止懒生成与定时自愈；清理钩子覆盖删除歌单、关键词删除、用户删除、导入覆盖/同步删除、插件卸载。
+- **自动匹配按副本**：新增 `plugin_auto_match_jobs` 待匹配表（batch 子进程只写标记，主进程 worker 限额按优先级消费并推 WS）；主进程跨用户共享匹配缓存（provider+严格归一化标题/歌手/专辑+时长，命中/负缓存共享、TTL 可配、配置变更失效，结果仍只写各自副本）；队列只含可播条目（stub 不入队），晚到可播曲按 `songId`/来源去重并在未开播时插当前游标后、已开播/已切歌时追加剩余序列尾部，补齐前校验同一 `contentContext` 且 `queue_rev` 未变；匹配回填原位更新保留行 id/条目 key；`contentContext` 仍为逻辑 id。
+- **统一网关与 policy**：插件宿主桥写方法统一经策略网关，未声明 `playlistPolicy` 一律拒绝（fail-closed）；合法值仅 `user-scoped`（声明 id 校验 → 快照 → 扇出活跃用户副本 + `buildOrder` + 待匹配标记 + 封面镜像）与 `shared-source`（必须带 `sourceUrl` 且不得写私有语义）；物理副本 id 禁止经宿主桥读写；`host.playlists.list()` 仅返回插件托管/共享歌单元数据（不含 items）并带 `plugin_logical_id`/`user_scoped`/`protected`/`owner_is_system`；清理插件 `delete` 仅允许 `owner=system`、非 user-scoped 副本、非固定保护且 `source_plugin` 非空的共享歌单，不再清理任何用户自建歌单（默认配置基本为空操作）。
+- **外置插件**：`daily-rec-platform` 声明 `user-scoped`；`apple-music`、各 chart 插件、`go-music-dl` 声明 `shared-source`；只读/清理插件不声明；外置仓新增 `scripts/smart-shuffle-check.mjs` 及负向样例并接入 CI；`playlistPolicy` 仅两值，无 `import` 值。
+- **队列与智能随机**：投屏 `QueueController` 与本机 `local_queues` 统一经 `smartShuffleApi()` 取序列（停用/异常回退普通随机），引入条目稳定 `entryKey` 协议（`items_json`/`shuffle_order_json` 持久化，兼容旧数字下标并迁移）；整队快照 diff 增量、显式增量接口 `POST /v1/peers/:peerId/queue/incremental`（add/remove/reorder/jump，按 `entryKey`），新增 `queue_rev` 校验；整列随机起播以 `head` 打乱后的 `order[0]` 为起播曲（当前曲/指定曲按 `entryKey` 锚定并豁免分层），学习歌单与非歌单内容不套歌单策略；旧 items 路径智能排序后续序列并钉当前曲，旧端覆盖窗口不生效属已知限制。
+- **播放历史与保留期**：播放历史改由服务端出流记录（`/rest/stream` 三出流分支确认有源后按认证用户记录，投屏/群组 cast 成功点按队列归属记录，不再采信设备进度阈值）；同用户同曲 10 分钟窗口只刷新 `played_at`、`playCount` 不重复 +1（与客户端 `/rest/scrobble` 去重）；保留期改由 `core-smart-shuffle` 插件配置推导（`max(defaultDays, 有效覆盖)`），仅决定存储不扩大其它歌单窗口；旧 `app.playHistoryRetentionDays` 字段忽略/移除，升级时按新窗口清理一次历史；`users.last_active_at` 回填用于活跃用户遍历。
+- **配置接口**：`GET /v1/smart-shuffle/settings` 任意用户可读（返回生效窗口、保留期来源、`canEdit`），`PUT default-days|overrides` 仅管理员（复用 `adminMiddleware`）；调小有效保留期（含移除覆盖）返回 409 `RETENTION_DECREASE_CONFIRM_REQUIRED`，需 `confirm:true` 二次确认；保存后立即清理并返回 `deleted`；无效覆盖键忽略并清理；Web 设置页/歌单页/插件页与 Flutter/音流客户端、HA 卡片同步适配（Web/客户端内部随机起播取消前端 Fisher-Yates 预洗与随机起点，等待服务端序列头后起播，增删/拖拽/跳播走增量；HA 已走 `/v1/play` playlist+shuffle+逻辑 id 无需改动）。
+- **数据约束与兼容**：Subsonic `user_play_queues` 不纳入 shuffle 持久化（按顺序恢复，首次切 shuffle 重算）；`local_queues` 无心跳约 10 分钟标记离线、队列回收需“6 小时无变动且对应播放端离线 6 小时”双条件；推荐池按 `(user_id, source_type, source_id)` 隔离且旧条目仅原 owner 可见；pool/导出/统计排除插件副本；首次打开固定歌单/漫游可能短暂显示“生成中/部分”后自动刷新。
+- **验证**：后端 `tsc --noEmit`、37 项守卫、全量测试；前端 `vue-tsc --noEmit`、vitest、`npm run build`；外置插件仓 `smart-shuffle-check` 及负向样例、`check.mjs`；Flutter 客户端 `flutter analyze` 与相关测试；240 部署后按检查清单观察每日任务、副本与 `plugin_logical_id`、待匹配队列、共享缓存、统一网关拒绝日志、出流历史、推荐池隔离、`queue_rev` 校验、`generating` 滞留、ensure 超时率与配置审计。
+
 ## [5.2.12] - 2026-12-19
 
 ### Perf 批量任务新增 host.sources.completeBatch，降低后台资源占用

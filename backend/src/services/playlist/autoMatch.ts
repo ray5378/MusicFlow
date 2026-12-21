@@ -172,7 +172,7 @@ export async function runPlaylistAutoMatch(
 
   let extra: any[] = [];
   try {
-    const resolved = await resolveContentSongs("playlist", matchId);
+    const resolved = await resolveContentSongs("playlist", matchId, opts.actorUserId ?? null);
     if (resolved?.rows?.length) {
       const items = songsToQueueItems(resolved.rows) as any[];
       const have = new Set(qc.snapshot(opts.playerId).items.map((i: any) => i.songId));

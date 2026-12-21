@@ -49,6 +49,7 @@ import {
 } from "../smartShuffle/userPlaylists.js";
 import { readSnapshot, saveSnapshot, materializeUserCopy } from "../smartShuffle/snapshots.js";
 import { migrateLegacySharedFixedRows } from "../smartShuffle/legacyMigration.js";
+import { isDeclaredLogicalPlaylist } from "../smartShuffle/identity.js";
 
 const log = createLogger("DAILY-RECOMMEND");
 export interface DailyCandidate {
@@ -327,7 +328,11 @@ function pickSongsFromPoolMember(entry: RecommendPoolEntry, date: Date, limit: n
   const rng = mulberry32(dateSeed(date, 2654435761, entry.id * 40503));
   let candidateIds: string[] = [];
   if (entry.source_type === "playlist") {
-    candidateIds = samplePlayablePlaylistSongIds(entry.source_id, rng, limit);
+    // 池内对外存逻辑 id;生成时按条目归属用户解析到其物理副本(旧条目存物理 id 原样可用)。
+    const sourceId = isDeclaredLogicalPlaylist(entry.source_id)
+      ? `${entry.source_id}:${entry.user_id}`
+      : entry.source_id;
+    candidateIds = samplePlayablePlaylistSongIds(sourceId, rng, limit);
   } else if (entry.source_type === "favorites") {
     candidateIds = sampleFavoriteSongIds(entry.source_id, rng, limit);
   }

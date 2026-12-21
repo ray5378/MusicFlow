@@ -709,6 +709,17 @@ onUnmounted(stopPluginJobPoll);
 
 async function refreshPlugin() {
   if (!editing.value || refreshingPlugin.value) return;
+  const m: any = parseManifest(editing.value);
+  // 用户级插件(类合/固定推荐/漫游/随机歌曲)手动刷新会重建/覆盖托管内容,先二次确认。
+  if (m?.playlistPolicy === "user-scoped" || m?.id === "keyword-roam") {
+    try {
+      await ElMessageBox.confirm(t("admin.plugins.refreshConfirm"), t("admin.plugins.refreshNow"), {
+        type: "warning",
+        confirmButtonText: t("common.confirm"),
+        cancelButtonText: t("common.cancel"),
+      });
+    } catch { return; }
+  }
   const pluginId = editing.value.id;
   refreshingPlugin.value = true;
   pluginRefreshResult.value = null;

@@ -115,21 +115,21 @@ describe("localShuffleInfo", () => {
   it("快照字段齐全时原样透出", () => {
     expect(localShuffleInfo({
       currentIndex: 3, playMode: "shuffle", isActive: true,
-      shuffleOrder: [2, 0, 1], shufflePos: 1, shuffleEpoch: 4,
+      shuffleOrder: [2, 0, 1], shufflePos: 1, shuffleEpoch: 4, queueRev: 7,
     })).toEqual({
       currentIndex: 3, playMode: "shuffle", isActive: true,
-      shuffleOrder: [2, 0, 1], shufflePos: 1, shuffleEpoch: 4,
+      shuffleOrder: [2, 0, 1], shufflePos: 1, shuffleEpoch: 4, queueRev: 7,
     });
   });
 
   it("字段缺失/类型不对时逐个兜底(游标 -1、模式 order、序列空、epoch 0)", () => {
     expect(localShuffleInfo(undefined)).toEqual({
       currentIndex: -1, playMode: "order", isActive: false,
-      shuffleOrder: [], shufflePos: -1, shuffleEpoch: 0,
+      shuffleOrder: [], shufflePos: -1, shuffleEpoch: 0, queueRev: 0,
     });
     expect(localShuffleInfo({ shuffleOrder: "not-array", shufflePos: "1", shuffleEpoch: null })).toEqual({
       currentIndex: -1, playMode: "order", isActive: false,
-      shuffleOrder: [], shufflePos: -1, shuffleEpoch: 0,
+      shuffleOrder: [], shufflePos: -1, shuffleEpoch: 0, queueRev: 0,
     });
     // 0 是合法值,不能被 `||` 吃掉
     expect(localShuffleInfo({ currentIndex: 0, shufflePos: 0, shuffleEpoch: 0 })).toMatchObject({

@@ -250,6 +250,29 @@ export function normalizePlaylistName(name: unknown): string {
  * 覆盖不同入库途径:每日推荐同步/点播导入(有平台 id)、URL/搜索导入(仅剩歌名可对齐)。
  */
 
+/**
+ * 统一 resolver 失败响应:生成超时/失败(插件启用但副本暂不可用)→ 503 UNAVAILABLE;
+ * 停用缺失/不存在/普通歌单缺失 → 404 NOT_FOUND(与业务 409/403 区分)。
+ */
+export function resolvePlaylistFailure(c: any, resolved: any, notFoundMessage = "errors.playlist.notFound") {
+  const reason = String(resolved?.reason || "");
+  const unavailableReasons = new Set([
+    "timeout",
+    "generate_error",
+    "generated_missing",
+    "no_generator",
+    "dependency_cycle",
+    "dependency_depth_exceeded",
+  ]);
+  if (unavailableReasons.has(reason)) {
+    return c.json(
+      apiError(BusinessErrorCode.UNAVAILABLE, "歌单正在生成或暂不可用，请稍后重试"),
+      apiErrorStatus(BusinessErrorCode.UNAVAILABLE),
+    );
+  }
+  return c.json(apiError(BusinessErrorCode.NOT_FOUND, notFoundMessage), apiErrorStatus(BusinessErrorCode.NOT_FOUND));
+}
+
 export function findLocalRemotePlaylist(remoteId: string, source: string, name: string): any | null {
   if (remoteId) {
     const bySourceUrl = findRecommendPlaylist(remoteId);
@@ -259,12 +282,14 @@ export function findLocalRemotePlaylist(remoteId: string, source: string, name: 
   if (remoteId && src) {
     const byExternal = db.select().from(playlists)
       .where(and(eq(playlists.externalId, remoteId), eq(playlists.sourcePlatform, src)))
-      .get();
+      .all()
+      .find((p) => !p.pluginLogicalId);
     if (byExternal) return byExternal;
   }
   const norm = normalizePlaylistName(name);
   if (norm.length >= 3 && src) {
-    const candidates = db.select().from(playlists).where(eq(playlists.sourcePlatform, src)).all();
+    const candidates = db.select().from(playlists).where(eq(playlists.sourcePlatform, src)).all()
+      .filter((p) => !p.pluginLogicalId);
     const hit = candidates.find((p) => normalizePlaylistName(p.name) === norm);
     if (hit) return hit;
   }
@@ -526,6 +551,7 @@ export function localShuffleInfo(snap: any) {
     shuffleOrder: Array.isArray(snap?.shuffleOrder) ? snap.shuffleOrder : [],
     shufflePos: typeof snap?.shufflePos === "number" ? snap.shufflePos : -1,
     shuffleEpoch: typeof snap?.shuffleEpoch === "number" ? snap.shuffleEpoch : 0,
+    queueRev: typeof snap?.queueRev === "number" ? snap.queueRev : 0,
   };
 }
 

@@ -93,10 +93,22 @@
       "day": "Day",
       "night": "Night",
       "skins": {
-        "light-clean": { "name": "Clean Light", "desc": "Mist-white canvas · crisp cards" },
-        "light-glass": { "name": "Light Glass", "desc": "Soft pastel gradients · translucent panels" },
-        "dark-clean": { "name": "Clean Dark", "desc": "Charcoal flat layers · no blur" },
-        "dark-glass": { "name": "Dark Glass", "desc": "Aurora gradients · glassmorphism" }
+        "light-clean": {
+          "name": "Clean Light",
+          "desc": "Mist-white canvas · crisp cards"
+        },
+        "light-glass": {
+          "name": "Light Glass",
+          "desc": "Soft pastel gradients · translucent panels"
+        },
+        "dark-clean": {
+          "name": "Clean Dark",
+          "desc": "Charcoal flat layers · no blur"
+        },
+        "dark-glass": {
+          "name": "Dark Glass",
+          "desc": "Aurora gradients · glassmorphism"
+        }
       }
     },
     "systemInfo": "System Info",
@@ -275,7 +287,23 @@
       "title": "About MusicFlow",
       "desc": "Self-hosted music library player · FnOS-style rebuild (version in \"System Info\")"
     },
-    "sendspin": {}
+    "sendspin": {},
+    "smartShuffle": {
+      "title": "Smart Shuffle",
+      "desc": "Provided by the built-in core-smart-shuffle plugin: shuffle, daily roam and keyword playlists avoid recently played songs within each playlist's window and space out the same artist. All users can view effective windows; only admins can edit settings.",
+      "defaultDays": "Default window (days)",
+      "defaultDaysDesc": "Playlists without an override use this window to exclude recent plays; minimum 1 day.",
+      "retention": "Play history retention",
+      "retentionDesc": "Derived from the maximum of the default window and playlist overrides; it only controls how long play history is kept. Lowering it immediately deletes older history.",
+      "retentionValue": "Currently keeping {days} days",
+      "override": "Custom override",
+      "defaultSource": "Using default window",
+      "effectiveDays": "Effective window: {days} days",
+      "clearOverride": "Clear override",
+      "saved": "Smart shuffle settings saved",
+      "confirmTitle": "Confirm shorter retention",
+      "confirmDecrease": "Retention will drop from {oldDays} to {newDays} days and older play history will be deleted immediately and irreversibly. Continue?"
+    }
   },
   "layout": {
     "menu": "Menu",
@@ -917,7 +945,11 @@
     "removeFailed": "Remove failed",
     "removedCount": "Removed {count} songs",
     "convertTitle": "Convert to local playlist",
-    "refreshed": "Refresh complete"
+    "refreshed": "Refresh complete",
+    "saveAsMine": "Save as my playlist",
+    "saveAsHint": "This copies the playable tracks into a normal playlist you own. Future plugin rebuilds/refreshes will not overwrite this copy. Continue?",
+    "saveAsDone": "Saved as \"{name}\"",
+    "saveAsFailed": "Save as failed"
   },
   "favorites": {
     "title": "Favorites",
@@ -1568,7 +1600,8 @@
       "subscriptionUnusable": "No",
       "subscriptionColVersion": "Version",
       "subscriptionColError": "Error",
-      "subscriptionParseFailed": "Subscription parse failed"
+      "subscriptionParseFailed": "Subscription parse failed",
+      "refreshConfirm": "Refreshing will regenerate and overwrite this plugin's managed playlists. Continue?"
     },
     "fetch": {
       "title": "Music Fetch",

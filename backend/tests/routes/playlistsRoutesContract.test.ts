@@ -763,6 +763,36 @@ describe("POST /v1/playlist/:id/auto-match", () => {
   });
 });
 
+// ==================== 详情/曲目路径即时触发自动匹配(阶段 4B) ====================
+describe("GET /v1/playlists/:id/tracks 详情路径自动匹配触发", () => {
+  it("本人歌单存在 stub 时异步触发高优先级匹配;无 stub 或非属主不触发", async () => {
+    const sid = seedSong();
+    const id = seedPlaylist({ songCount: 2 });
+    seedEntry({ playlistId: id, songId: sid, position: 0, playable: 1 });
+    seedEntry({ playlistId: id, songId: null, position: 1, playable: 0, externalTitle: "stub" });
+    const r = await get(`/v1/playlists/${id}/tracks`);
+    expect(r.status).toBe(200);
+    const body: any = await r.json();
+    expect(body.matchingCount).toBe(1);
+    expect(body.playlist.songCount).toBe(1);
+    expect(fns.runPlaylistAutoMatch).toHaveBeenCalledWith(id, { actorUserId: OWNER, priority: 10 });
+
+    // 无 stub 的本人歌单不触发
+    fns.runPlaylistAutoMatch.mockClear();
+    const clean = seedPlaylist({ songCount: 1 });
+    seedEntry({ playlistId: clean, songId: sid, position: 0, playable: 1 });
+    expect((await get(`/v1/playlists/${clean}/tracks`)).status).toBe(200);
+    expect(fns.runPlaylistAutoMatch).not.toHaveBeenCalled();
+
+    // 非属主(公开歌单他人读取)不触发本人副本匹配
+    fns.runPlaylistAutoMatch.mockClear();
+    const foreign = seedPlaylist({ ownerId: OTHER, isPublic: 1, songCount: 1 });
+    seedEntry({ playlistId: foreign, songId: null, position: 0, playable: 0, externalTitle: "stub" });
+    expect((await get(`/v1/playlists/${foreign}/tracks`)).status).toBe(200);
+    expect(fns.runPlaylistAutoMatch).not.toHaveBeenCalled();
+  });
+});
+
 
 // ==================== POST /v1/playlists/:id/save-as(阶段 4B) ====================
 describe("POST /v1/playlists/:id/save-as", () => {

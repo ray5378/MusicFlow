@@ -428,7 +428,9 @@ async function matchPlaylistsHandler(args: Record<string, any>, ctx: BatchJobCon
   const configured = getConfiguredProvider(providerId);
   if (!configured) throw new Error("在线源未启用或未配置");
 
-  const all = db.select().from(playlists).all();
+  const allowed = Array.isArray(args.playlistIds) ? new Set(args.playlistIds.map(String)) : null;
+  // 插件托管副本不参与批量在线适配(走 plugin_auto_match_jobs);可选 playlistIds 限定当前 actor 可见集合。
+  const all = db.select().from(playlists).all().filter((p) => !p.pluginLogicalId && (!allowed || allowed.has(p.id)));
   const allById = new Map(all.map(p => [p.id, p]));
   const targets: { id: string; name: string; count: number }[] = [];
   const counts = sqlite.prepare(`

@@ -219,8 +219,39 @@ function validateSharedSourceResult(pluginId: string, method: PlaylistWriteMetho
 }
 
 /**
+ * playlistCleanup 能力插件的删除例外:不要求声明 playlistPolicy,但只允许删除
+ * 「owner=system、非用户级副本、非固定保护、由插件创建(source_plugin 非空)」的
+ * 共享歌单;其它写方法/其它目标一律拒绝(fail-closed)。
+ */
+async function writeCleanupDelete(
+  pluginId: string,
+  playlistId: string,
+  legacy: GatewayLegacy,
+): Promise<any> {
+  const row = sqlite.prepare("SELECT * FROM playlists WHERE id = ?").get(playlistId) as any;
+  if (!row) return false;
+  const sys = systemOwnerId();
+  if (!sys || row.owner_id !== sys) {
+    throw new Error(`清理插件 ${pluginId} 仅允许删除 owner=system 的共享歌单,拒绝删除 ${playlistId}`);
+  }
+  if (row.plugin_logical_id) {
+    throw new Error(`清理插件 ${pluginId} 不允许删除 user-scoped 副本: ${playlistId}`);
+  }
+  // 必须确为插件创建/托管(source_plugin 非空),避免误删管理员本人自建歌单
+  // (管理员 id 即 systemOwnerId,仅凭 owner 无法区分)。
+  if (!row.source_plugin) {
+    throw new Error(`清理插件 ${pluginId} 不允许删除用户自建歌单: ${playlistId}`);
+  }
+  if (findPlaylistDeclaration(playlistId)) {
+    throw new Error(`清理插件 ${pluginId} 不允许删除固定保护歌单: ${playlistId}`);
+  }
+  return await legacy.delete(playlistId);
+}
+
+/**
  * 插件宿主桥写策略统一入口。所有写方法必须经过本函数。
- * 未声明合法 playlistPolicy 的插件一律拒绝(fail-closed)。
+ * 未声明合法 playlistPolicy 的插件一律拒绝(fail-closed);
+ * 唯一例外是 playlistCleanup 能力的 delete(见 writeCleanupDelete)。
  */
 export async function applyPluginPlaylistWritePolicy(args: {
   method: PlaylistWriteMethod;
@@ -236,6 +267,10 @@ export async function applyPluginPlaylistWritePolicy(args: {
   const manifest: any = getPluginManifest(pluginId);
   const policy = manifest?.playlistPolicy;
   if (policy !== "user-scoped" && policy !== "shared-source") {
+    const caps: string[] = Array.isArray(manifest?.capabilities) ? manifest.capabilities : [];
+    if (method === "delete" && caps.includes("playlistCleanup") && !policy) {
+      return writeCleanupDelete(pluginId, rejectIdBoundary(args.playlistId), args.legacy);
+    }
     const msg = `插件 ${pluginId} 未声明合法 playlistPolicy(user-scoped/shared-source),拒绝写入歌单 ${args.playlistId}`;
     log.error(msg);
     throw new Error(msg);
@@ -273,14 +308,17 @@ export function listPluginManagedPlaylists(): any[] {
         ORDER BY created_at DESC`,
     )
     .all() as any[];
+  const sys = systemOwnerId();
   return rows.map((r) => {
     const logical = r.plugin_logical_id || null;
-    const declared = logical ? !!findPlaylistDeclaration(logical) : false;
+    // 副本必然受保护;旧共享固定推荐行按逻辑 id 声明(含停用插件)判定保护。
+    const declared = logical ? !!findPlaylistDeclaration(logical) : !!findPlaylistDeclaration(r.id);
     return {
       ...r,
       plugin_logical_id: logical,
       user_scoped: logical ? 1 : 0,
-      protected: logical ? 1 : declared ? 1 : 0,
+      protected: logical || declared ? 1 : 0,
+      owner_is_system: sys && r.owner_id === sys ? 1 : 0,
     };
   });
 }

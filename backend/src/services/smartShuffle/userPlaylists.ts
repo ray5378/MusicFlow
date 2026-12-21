@@ -123,7 +123,7 @@ export function markUserPlaylistState(
            started_at = COALESCE(excluded.started_at, plugin_playlist_user_state.started_at),
            completed_at = COALESCE(excluded.completed_at, plugin_playlist_user_state.completed_at),
            last_generated_at = COALESCE(excluded.last_generated_at, plugin_playlist_user_state.last_generated_at),
-           target_count = COALESCE(excluded.target_count, plugin_playlist_user_state.target_count),
+           target_count = CASE WHEN excluded.target_count <> 0 THEN excluded.target_count ELSE plugin_playlist_user_state.target_count END,
            partial = excluded.partial,
            updated_at = excluded.updated_at`,
       )
@@ -134,7 +134,7 @@ export function markUserPlaylistState(
         patch.startedAt ?? null,
         patch.completedAt ?? null,
         patch.lastGeneratedAt ?? null,
-        patch.targetCount ?? null,
+        patch.targetCount ?? 0,
         patch.partial ? 1 : 0,
         now,
       );

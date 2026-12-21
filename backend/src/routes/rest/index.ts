@@ -28,6 +28,7 @@ import { readCoverFile } from "../../services/coverCache.js";
 import { loadAndRenderCover, getCoverPressure, buildCoverPressureHeaders } from "../../services/coverImage.js";
 import { dailyRecommendTag } from "../../services/pluginAccess.js";
 import { refreshPlaylistCounts } from "../../services/plugin/shared.js";
+import { runPlaylistAutoMatch } from "../../services/playlist/autoMatch.js";
 import { getArtistListVersion } from "../../utils/artistListCache.js";
 // A3：cast 会话表在 services/castSession.ts，回环取流在 services/source/loopbackStream.ts
 // （两者都是协议无关的基础设施，随 native DLNA 子系统搬出）。
@@ -1154,6 +1155,18 @@ restRoutes.get("/getPlaylist", permMiddleware(PERM.PLAYLIST_VIEW), async (c) => 
   // 导入/插件歌单(sourceUrl 非空)属于音乐库内容,对所有登录用户开放。
   if (!playlist.isPublic && playlist.ownerId !== user?.id && !user?.isAdmin && !playlist.sourceUrl) {
     return c.json(fail(50, "Playlist is private"));
+  }
+  // 详情/读取路径即时异步触发本人副本高优先级匹配(有 stub 时;不阻塞响应)。
+  if ((user as any)?.id && playlist.ownerId === (user as any).id) {
+    const stubCount = (db.select({ n: sql<number>`count(*)` }).from(playlistSongs).where(and(
+      eq(playlistSongs.playlistId, physicalId),
+      eq(playlistSongs.playable, 0),
+      isNotNull(playlistSongs.externalTitle),
+      sql`${playlistSongs.externalTitle} != ''`,
+    )).get()?.n) ?? 0;
+    if (stubCount > 0) {
+      void runPlaylistAutoMatch(outId, { actorUserId: (user as any).id, priority: 10 }).catch(() => {});
+    }
   }
   // Server-side paging: only the requested page of playable entries is pulled
   // from SQL (was: read the whole playlist into memory, slice, then O(N) scan).
@@ -3819,9 +3832,14 @@ restRoutes.get("/getCoverArt", permMiddleware(PERM.COVER_VIEW), async (c) => {
 //  - 插件推荐:依赖已从平台导入的歌单(sourceUrl 非空)。
 restRoutes.get("/api/v1/home/sections", permMiddleware(PERM.LIBRARY_BROWSE), (c) => {
   const songCount = db.select({ n: sql<number>`count(*)` }).from(songs).where(eq(songs.kind, "music")).get()?.n ?? 0;
-  const playlistCount = db.select({ n: sql<number>`count(*)` }).from(playlists).get()?.n ?? 0;
+  // 首页分区统计排除插件托管用户副本(避免把每用户副本计入公共统计/泄漏规模)。
+  const playlistCount = db.select({ n: sql<number>`count(*)` }).from(playlists)
+    .where(sql`COALESCE(${playlists.pluginLogicalId}, '') = ''`).get()?.n ?? 0;
   const importedCount = db.select({ n: sql<number>`count(*)` }).from(playlists)
-    .where(isNotNull(playlists.sourceUrl)).get()?.n ?? 0;
+    .where(and(
+      isNotNull(playlists.sourceUrl),
+      sql`COALESCE(${playlists.pluginLogicalId}, '') = ''`,
+    )).get()?.n ?? 0;
   // sortOrder 升序(数值越小越靠前),由服务端决定首页展示顺序。
   // 推荐模块新定位:「平台推荐」= local-recommend(本地库),"插件推荐" =
   // platform-recommend(插件提供方,原「平台推荐」),前者在前。

@@ -5,7 +5,7 @@
 // 接管原 QueueManager 的决策职责；兼容层见 services/queueCompat.ts（纯数据层）。
 import { EventEmitter } from "events";
 import { eq } from "drizzle-orm";
-import { db } from "../../db/index.js";
+import { db, sqlite } from "../../db/index.js";
 import { albums, deviceQueues, groupQueues, songs } from "../../db/schema.js";
 import { PlayMode, PlayerState, PlaybackState, QueueItem, QueueSnapshot } from "./types.js";
 import { UniversalPlayer } from "./UniversalPlayer.js";
@@ -2124,10 +2124,18 @@ export class QueueController extends EventEmitter {
     }
     // 优先智能随机(有歌单上下文 + 归属用户时);返回合法序列则采用。
     if (this.trySmartShuffleOrder(q, idxs, opts)) return;
-    // 回退:Fisher-Yates(不动头部当前曲)
-    for (let i = 1; i < idxs.length; i++) {
-      const j = 1 + Math.floor(Math.random() * i);
-      [idxs[i], idxs[j]] = [idxs[j], idxs[i]];
+    // 回退:Fisher-Yates。keepCurrent 保留头部锚点(只洗 1..n-1);
+    // 非锚点(整队新起播随机)全量洗牌,head 也参与随机。
+    if (opts?.keepCurrent) {
+      for (let i = 1; i < idxs.length; i++) {
+        const j = 1 + Math.floor(Math.random() * i);
+        [idxs[i], idxs[j]] = [idxs[j], idxs[i]];
+      }
+    } else {
+      for (let i = idxs.length - 1; i > 0; i--) {
+        const j = Math.floor(Math.random() * (i + 1));
+        [idxs[i], idxs[j]] = [idxs[j], idxs[i]];
+      }
     }
     q.shuffleOrder = idxs;
     q.shufflePos = opts?.keepCurrent && q.currentIndex >= 0 ? 0 : -1; // 当前曲在新序列头
@@ -2143,6 +2151,9 @@ export class QueueController extends EventEmitter {
       const playlistId = ctx.slice("playlist:".length);
       const userId = String(q.ownerUserId || "");
       if (!playlistId || !userId) return false;
+      // 学习歌单(kind='study')不套歌单智能随机策略:回退普通随机。
+      const kindRow = sqlite.prepare("SELECT kind FROM playlists WHERE id = ? OR plugin_logical_id = ? LIMIT 1").get(playlistId, playlistId) as any;
+      if (kindRow?.kind === "study") return false;
       // entryKey:item 自带优先(重复曲目区分),否则 songId + 位置兜底。
       const keyFor = (idx: number) => {
         const it = q.items[idx] as any;
@@ -3026,7 +3037,7 @@ export class QueueController extends EventEmitter {
   /** 仅设数据,不触发播放(供测试 + playFrom 复用)。
    *  `contentContext` 可选:不传表示**清空**来源(点播单曲等无来源队列),
    *  播放触发的后台自动匹配据此跳过补齐。 */
-  setQueue(playerId: string, items: QueueItem[], startIndex: number, baseUrl: string, contentContext?: string, ownerUserId?: string): void {
+  setQueue(playerId: string, items: QueueItem[], startIndex: number, baseUrl: string, contentContext?: string, ownerUserId?: string, freshShuffle = false): void {
     playerId = stripPlayerPrefix(playerId);
     // 整队替换 = 用户新意图,放开旧的显示延迟。
     this.clearDisplayHold(playerId);
@@ -3047,7 +3058,18 @@ export class QueueController extends EventEmitter {
     this.ensureEntryKeys(q.items);
     q.currentIndex = Math.max(-1, Math.min(items.length - 1, startIndex));
     this.noteStartEntry(playerId, q);
-    if (q.playMode === "shuffle" && items.length > 1) this.rebuildShuffle(q, { keepCurrent: true });
+    if (q.playMode === "shuffle" && items.length > 1) {
+      if (freshShuffle) {
+        // 整队新起播随机:不锚定首项,由插件 head 选起播(当前曲=序列头,pos=0)。
+        this.rebuildShuffle(q, { keepCurrent: false });
+        if (Array.isArray(q.shuffleOrder) && q.shuffleOrder.length === items.length) {
+          q.currentIndex = q.shuffleOrder[0] ?? 0;
+          q.shufflePos = 0;
+        }
+      } else {
+        this.rebuildShuffle(q, { keepCurrent: true });
+      }
+    }
     q.isActive = true;
     q.ended = false;
     // 整队替换 → 旧队列的预探测状态(含枯竭告警)全部作废。
@@ -3243,12 +3265,10 @@ export class QueueController extends EventEmitter {
     const mode = this.queues.get(playerId)?.playMode ?? "shuffle";
     // 整列表播放 = 未给起点 / startIndex<=0（默认从第 1 首开始）。指定居中某首(>0)则尊重。
     const listStart = !(typeof startIndex === "number" && Number.isInteger(startIndex) && startIndex > 0);
-    // 整列表播放 + 随机模式 + 多于 1 首 → 服务端随机挑首（唯一的随机点）。
-    const idx = !listStart
-      ? (startIndex as number)
-      : mode === "shuffle" && items.length > 1
-        ? Math.floor(Math.random() * items.length)
-        : 0;
+    // 整列表播放 + 随机模式 + 多于 1 首 → 由 smartShuffle buildOrder 选 head(见 setQueue freshShuffle);
+    // 无歌单上下文/插件停用时 setQueue 回退 Fisher-Yates 后同样取序列头。
+    const freshShuffle = listStart && mode === "shuffle" && items.length > 1;
+    const idx = !listStart ? (startIndex as number) : 0;
     // 起播落位同样刷新可听采样(与 transport seek 同口径),避免首曲曲末外推用旧值。
     // 只在**带进度起播**(startPositionMs>0)时注入:从 0 起播时不写 pos=0 的假采样 ——
     // 那会让「曲目提前结束」(短曲/截断音源)在 advance 时按整首时长外推,凭空把显示
@@ -3260,7 +3280,7 @@ export class QueueController extends EventEmitter {
       if (dur > 0 && startSec > 0) this.lastPlaying.set(playerId, { pos: startSec, dur, at: Date.now(), songId: item?.songId });
       else this.lastPlaying.delete(playerId);
     }
-    this.setQueue(playerId, items, idx, baseUrl, contentContext, ownerUserId);
+    this.setQueue(playerId, items, idx, baseUrl, contentContext, ownerUserId, freshShuffle);
     if (!this.advancing.has(playerId)) {
       this.advancing.add(playerId);
       try { await this.playCurrent(playerId, baseUrl, startPositionMs); }

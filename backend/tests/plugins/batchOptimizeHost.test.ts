@@ -64,7 +64,7 @@ beforeAll(async () => {
     globalThis.__mfPlugin = {
       manifest: {
         id: "${PLUGIN_ID}", name: "Opt Test", version: "1.0.0", type: "recommender",
-        capabilities: ["dailyPlaylist"], configSchema: [],
+        capabilities: ["dailyPlaylist"], playlistPolicy: "shared-source", configSchema: [],
         permissions: ["net","storage","songs:read","songs:write","playlists:write"],
       },
       create(host) {
@@ -80,7 +80,7 @@ beforeAll(async () => {
     };`, "utf8");
   fs.writeFileSync(path.join(PLUGIN_DIR, "plugin.json"), JSON.stringify({
     id: PLUGIN_ID, name: "Opt Test", version: "1.0.0", type: "recommender",
-    capabilities: ["dailyPlaylist"], configSchema: [],
+    capabilities: ["dailyPlaylist"], playlistPolicy: "shared-source", configSchema: [],
     permissions: ["net", "storage", "songs:read", "songs:write", "playlists:write"],
   }), "utf8");
 

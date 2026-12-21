@@ -191,12 +191,44 @@
         <div class="setting-value"><el-input v-model="corsOriginsText" type="textarea" :rows="3" class="service-input" placeholder="http://192.168.1.10:5173" /></div>
       </div>
       <div class="setting-item">
-        <div class="setting-label"><div class="title">{{ t('settings.service.retention.title') }}</div><div class="desc">{{ t('settings.service.retention.desc') }}</div></div>
-        <div class="setting-value"><el-input-number v-model="retentionDays" :min="0" :max="3650" /></div>
-      </div>
-      <div class="setting-item">
         <div class="setting-label"></div>
         <div class="setting-value"><el-button type="primary" :loading="serviceSaving" @click="saveServiceConfig">{{ t('common.save') }}</el-button></div>
+      </div>
+    </el-card>
+
+    <!-- ===== 智能随机播放(默认窗口 / 保留期 / 逐歌单覆盖;普通用户只读) ===== -->
+    <el-card class="mt-card" data-settings-load="smartShuffle">
+      <h3>{{ t('settings.smartShuffle.title') }}</h3>
+      <p class="theme-desc">{{ t('settings.smartShuffle.desc') }}</p>
+      <div class="setting-item">
+        <div class="setting-label"><div class="title">{{ t('settings.smartShuffle.defaultDays') }}</div><div class="desc">{{ t('settings.smartShuffle.defaultDaysDesc') }}</div></div>
+        <div class="setting-value">
+          <el-input-number v-model="smartDefaultDays" :min="1" :max="3650" :disabled="!smartCanEdit" />
+          <el-button v-if="smartCanEdit" type="primary" :loading="smartSaving" @click="saveSmartDefaultDays">{{ t('common.save') }}</el-button>
+        </div>
+      </div>
+      <div class="setting-item">
+        <div class="setting-label"><div class="title">{{ t('settings.smartShuffle.retention') }}</div><div class="desc">{{ t('settings.smartShuffle.retentionDesc') }}</div></div>
+        <div class="setting-value"><span class="pace-hint">{{ t('settings.smartShuffle.retentionValue', { days: smartRetentionDays }) }}</span></div>
+      </div>
+      <div v-for="w in smartWindows" :key="w.playlistId" class="setting-item">
+        <div class="setting-label">
+          <div class="title">{{ w.playlistId }}</div>
+          <div class="desc">{{ w.source === 'override' ? t('settings.smartShuffle.override') : t('settings.smartShuffle.defaultSource') }} · {{ t('settings.smartShuffle.effectiveDays', { days: w.days }) }}</div>
+        </div>
+        <div class="setting-value">
+          <template v-if="smartCanEdit">
+            <el-input-number
+              :model-value="smartOverrideDraft[w.playlistId] ?? w.days"
+              :min="1"
+              :max="3650"
+              @change="(v: any) => { if (typeof v === 'number') smartOverrideDraft[w.playlistId] = v }"
+            />
+            <el-button type="primary" :loading="smartSaving" @click="saveSmartOverride(w.playlistId, smartOverrideDraft[w.playlistId] ?? w.days)">{{ t('common.save') }}</el-button>
+            <el-button v-if="w.source === 'override'" :loading="smartSaving" @click="clearSmartOverride(w.playlistId)">{{ t('settings.smartShuffle.clearOverride') }}</el-button>
+          </template>
+          <span v-else class="pace-hint">{{ t('settings.smartShuffle.effectiveDays', { days: w.days }) }}</span>
+        </div>
       </div>
     </el-card>
 
@@ -221,7 +253,8 @@
 <script setup lang="ts">
 import { ref, reactive, computed, onMounted, onUnmounted } from "vue";
 import { useI18n } from "vue-i18n";
-import { ElMessage } from "element-plus";
+import { ElMessage, ElMessageBox } from "element-plus";
+import { isRetentionDecreaseConfirmError } from "../../utils/smartShuffleUi";
 import api from "@/api";
 import { useAuthStore } from "@/stores/auth";
 import { useLocaleStore } from "@/stores/locale";
@@ -478,14 +511,12 @@ function clearCache() {
 // 这两项原先只能写在 docker-compose 的 environment 里,改一次得重建容器;
 // 现在落设置表,保存即生效(CORS 按请求读、保留天数每次清理现读)。
 const corsOriginsText = ref("");
-const retentionDays = ref(3);
 const serviceSaving = ref(false);
 
 async function loadServiceConfig() {
   try {
     const res = await api.get("/rest/api/v1/admin/app-settings");
     corsOriginsText.value = Array.isArray(res.data?.corsOrigins) ? res.data.corsOrigins.join("\n") : "";
-    if (Number.isFinite(res.data?.playHistoryRetentionDays)) retentionDays.value = res.data.playHistoryRetentionDays;
   } catch { /* 静默 */ }
 }
 
@@ -494,7 +525,6 @@ async function saveServiceConfig() {
   try {
     const res = await api.put("/rest/api/v1/admin/app-settings", {
       corsOrigins: corsOriginsText.value,
-      playHistoryRetentionDays: retentionDays.value,
     });
     corsOriginsText.value = Array.isArray(res.data?.corsOrigins) ? res.data.corsOrigins.join("\n") : "";
     ElMessage.success(t("settings.service.saved"));
@@ -502,6 +532,87 @@ async function saveServiceConfig() {
     ElMessage.error(apiErrorText(e, t("settings.saveFailed")));
   } finally {
     serviceSaving.value = false;
+  }
+}
+
+// ---------- 智能随机播放(配置归 core-smart-shuffle 插件;普通用户只读生效窗口) ----------
+const smartSettings = ref<any>(null);
+const smartDefaultDays = ref(7);
+const smartRetentionDays = ref(7);
+const smartCanEdit = ref(false);
+const smartSaving = ref(false);
+const smartOverrideDraft = reactive<Record<string, number>>({});
+const smartWindows = computed<any[]>(() => smartSettings.value?.windows || []);
+
+function applySmartSettings(data: any) {
+  if (!data || typeof data !== "object") return;
+  smartSettings.value = data;
+  if (Number.isFinite(data.defaultDays)) smartDefaultDays.value = data.defaultDays;
+  if (Number.isFinite(data.retentionDays)) smartRetentionDays.value = data.retentionDays;
+  smartCanEdit.value = !!data.canEdit;
+  for (const k of Object.keys(smartOverrideDraft)) delete smartOverrideDraft[k];
+}
+
+async function loadSmartShuffle() {
+  try {
+    const res = await api.get("/rest/api/v1/smart-shuffle/settings");
+    applySmartSettings(res.data);
+  } catch { /* 静默 */ }
+}
+
+async function putSmartWithConfirm(url: string, payload: Record<string, any>) {
+  try {
+    return await api.put(url, payload);
+  } catch (e: any) {
+    const data = e?.response?.data;
+    if (isRetentionDecreaseConfirmError(e)) {
+      await ElMessageBox.confirm(
+        t("settings.smartShuffle.confirmDecrease", { oldDays: data.oldRetentionDays, newDays: data.newRetentionDays }),
+        t("settings.smartShuffle.confirmTitle"),
+        { type: "warning", confirmButtonText: t("common.confirm"), cancelButtonText: t("common.cancel") },
+      );
+      return await api.put(url, { ...payload, confirm: true });
+    }
+    throw e;
+  }
+}
+
+async function saveSmartDefaultDays() {
+  smartSaving.value = true;
+  try {
+    const res = await putSmartWithConfirm("/rest/api/v1/smart-shuffle/default-days", { defaultDays: smartDefaultDays.value });
+    applySmartSettings(res.data);
+    ElMessage.success(t("settings.smartShuffle.saved"));
+  } catch (e: any) {
+    if (e !== "cancel" && e !== "close") ElMessage.error(apiErrorText(e, t("settings.saveFailed")));
+  } finally {
+    smartSaving.value = false;
+  }
+}
+
+async function saveSmartOverride(playlistId: string, days: number) {
+  smartSaving.value = true;
+  try {
+    const res = await putSmartWithConfirm("/rest/api/v1/smart-shuffle/overrides", { playlistId, days });
+    applySmartSettings(res.data);
+    ElMessage.success(t("settings.smartShuffle.saved"));
+  } catch (e: any) {
+    if (e !== "cancel" && e !== "close") ElMessage.error(apiErrorText(e, t("settings.saveFailed")));
+  } finally {
+    smartSaving.value = false;
+  }
+}
+
+async function clearSmartOverride(playlistId: string) {
+  smartSaving.value = true;
+  try {
+    const res = await putSmartWithConfirm("/rest/api/v1/smart-shuffle/overrides", { playlistId, days: null });
+    applySmartSettings(res.data);
+    ElMessage.success(t("settings.smartShuffle.saved"));
+  } catch (e: any) {
+    if (e !== "cancel" && e !== "close") ElMessage.error(apiErrorText(e, t("settings.saveFailed")));
+  } finally {
+    smartSaving.value = false;
   }
 }
 
@@ -517,6 +628,7 @@ const settingCardLoaders: Record<string, () => void> = {
   daily: () => { void loadDailyConfig(); },
   memory: () => { void loadMemorySettings(); },
   service: () => { void loadServiceConfig(); },
+  smartShuffle: () => { void loadSmartShuffle(); },
   // 日志等级卡只在管理员可见(模板里 v-if="authStore.isAdmin"):非管理员没有这张卡,
   // 也就没有元素被观察 → 天然不发请求(与原先 if (authStore.isAdmin) 等效)。
   logLevel: () => { void loadLogLevel(); },

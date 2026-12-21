@@ -59,6 +59,11 @@ const { users, playlists, playlistSongs } = await import("../../src/db/schema.js
 const { eq } = await import("drizzle-orm");
 
 const app = new Hono();
+// 统一 resolver 需要 actor 做可见性校验;测试放行鉴权后补一个管理员用户上下文。
+app.use("*", async (c: Any, next: Any) => {
+  c.set("user", { id: "u1", isAdmin: true });
+  await next();
+});
 app.route("/", onlineRoutes);
 
 const PROVIDER = "gmd";

@@ -349,6 +349,7 @@ export async function rebuildPlaylistEntries(
 export async function syncPlaylist(playlistId: string, opts: RebuildOptions = {}): Promise<SyncResult> {
   const playlist = db.select().from(playlists).where(eq(playlists.id, playlistId)).get();
   if (!playlist) throw new Error("歌单不存在");
+  if (playlist.pluginLogicalId) throw new Error("插件托管副本不支持同步");
   if (!playlist.sourceUrl || !playlist.sourcePlatform) throw new Error("该歌单不是导入歌单,无法同步");
 
   if (syncLocks.has(playlistId)) throw new Error("该歌单正在同步中,请稍候");
@@ -383,7 +384,8 @@ export async function syncPlaylist(playlistId: string, opts: RebuildOptions = {}
 
 // Sync all playlists with syncEnabled=1 (used by the scheduled task)
 export async function syncAllEnabledPlaylists(opts: RebuildOptions = {}): Promise<{ synced: number; results: SyncResult[]; errors: string[] }> {
-  const enabled = db.select().from(playlists).where(eq(playlists.syncEnabled, 1)).all();
+  const enabled = db.select().from(playlists).where(eq(playlists.syncEnabled, 1)).all()
+    .filter((p) => !p.pluginLogicalId);
   const results: SyncResult[] = [];
   const errors: string[] = [];
   let synced = 0;

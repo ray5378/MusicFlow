@@ -777,6 +777,85 @@ app.post("/v1/peers/:peerId/queue/reorder", async (c) => {
   return c.json({ success: true });
 });
 
+// 显式增量队列接口(阶段 5 / line 524):按 entryKey 做 add / remove / reorder / jump,
+// 本地与投屏共用;只做增量维护,不整体重洗。返回最新序列/游标/queueRev 供新端镜像。
+// Body: { op: "add", items, afterEntryKey? } | { op: "remove", entryKeys }
+//     | { op: "reorder", entryKeys } | { op: "jump", entryKey }
+app.post("/v1/peers/:peerId/queue/incremental", async (c) => {
+  const peerId = decodePeerId(c);
+  const parsed = parsePeerId(peerId);
+  if (!parsed) return c.json(apiError(BusinessErrorCode.INVALID_PARAM, "errors.renderer.invalidPeerId"), 400);
+  const body = await c.req.json().catch(() => ({} as any));
+  const op = String(body?.op || "");
+  const cast = isCastPeer(parsed);
+  const readSnap = (): any => (cast ? getQueueManager().snapshot(parsed.id) : pm.getQueueSnapshot(peerId));
+  const keysOf = (items: any[]): string[] => {
+    const seen = new Map<string, number>();
+    return (items || []).map((it) => {
+      const explicit = typeof it?.entryKey === "string" && it.entryKey ? it.entryKey : "";
+      if (explicit) return explicit;
+      const base = String(it?.songId || "x");
+      const n = seen.get(base) || 0;
+      seen.set(base, n + 1);
+      return `q:${base}#${n}`;
+    });
+  };
+  const baseUrl = getDlnaBaseUrl(c);
+  const userId = c.get("user")?.id || "";
+  const before = readSnap();
+  if (!before) return c.json(apiError(BusinessErrorCode.NOT_FOUND, "errors.renderer.invalidPeerId"), 404);
+  if (op === "add") {
+    const items = Array.isArray(body?.items) ? body.items : [];
+    if (items.length === 0) return c.json(apiError(BusinessErrorCode.INVALID_PARAM, "errors.renderer.needsItemsArray"), 400);
+    if (cast) await getQueueManager().enqueue(parsed.id, items, baseUrl);
+    else pm.localEnqueue(peerId, userId, items);
+  } else if (op === "remove") {
+    const want: string[] = Array.isArray(body?.entryKeys) ? (body.entryKeys as any[]).map((x) => String(x)) : [];
+    if (want.length === 0) return c.json(apiError(BusinessErrorCode.INVALID_PARAM, "entryKeys 不能为空"), 400);
+    const keys = keysOf(before.items);
+    const idxs = want.map((k: string) => keys.indexOf(k)).filter((i: number) => i >= 0).sort((a: number, b: number) => b - a);
+    for (const idx of idxs) {
+      if (cast) getQueueManager().removeAt(parsed.id, idx, baseUrl);
+      else pm.localRemoveAt(peerId, idx);
+    }
+  } else if (op === "reorder") {
+    const want: string[] = Array.isArray(body?.entryKeys) ? (body.entryKeys as any[]).map((x) => String(x)) : [];
+    const keys = keysOf(before.items);
+    const sameSet = want.length === keys.length && new Set(want).size === keys.length && want.every((k: string) => keys.includes(k));
+    if (!sameSet) return c.json(apiError(BusinessErrorCode.INVALID_PARAM, "entryKeys 必须为当前队列条目的完整排列"), 400);
+    const cur = keys.slice();
+    for (let i = 0; i < want.length; i++) {
+      const pos = cur.indexOf(want[i]);
+      if (pos < 0 || pos === i) continue;
+      if (cast) getQueueManager().reorder(parsed.id, pos, i);
+      else pm.localReorder(peerId, pos, i);
+      const [moved] = cur.splice(pos, 1);
+      cur.splice(i, 0, moved);
+    }
+  } else if (op === "jump") {
+    const key = String(body?.entryKey || "");
+    const keys = keysOf(before.items);
+    const idx = keys.indexOf(key);
+    if (idx < 0) return c.json(apiError(BusinessErrorCode.NOT_FOUND, "entryKey 不存在"), 404);
+    if (cast) await getQueueManager().jumpTo(parsed.id, idx, baseUrl);
+    else pm.localSetIndex(peerId, idx);
+  } else {
+    return c.json(apiError(BusinessErrorCode.INVALID_PARAM, "op 必须为 add/remove/reorder/jump"), 400);
+  }
+  const after = readSnap() || before;
+  const keys = keysOf(after.items);
+  const curIdx = typeof after.currentIndex === "number" ? after.currentIndex : -1;
+  return c.json({
+    success: true,
+    queueRev: cast ? (after.revision ?? getQueueManager().queueRevision(parsed.id)) : (after.queueRev ?? 0),
+    shuffleOrder: Array.isArray(after.shuffleOrder) ? after.shuffleOrder : [],
+    shufflePos: typeof after.shufflePos === "number" ? after.shufflePos : -1,
+    currentIndex: curIdx,
+    currentEntryKey: curIdx >= 0 ? keys[curIdx] : null,
+    entryKeys: keys,
+  });
+});
+
 // Set the play mode (order | one | all | shuffle).
 // Body: { mode: PlayMode }
 

@@ -110,7 +110,7 @@ describe("shared: 队列/进度工具", () => {
   it("localShuffleInfo 空快照给出安全缺省", () => {
     expect(localShuffleInfo(null)).toEqual({
       currentIndex: -1, playMode: "order", isActive: false,
-      shuffleOrder: [], shufflePos: -1, shuffleEpoch: 0,
+      shuffleOrder: [], shufflePos: -1, shuffleEpoch: 0, queueRev: 0,
     });
     expect(localShuffleInfo({ currentIndex: 2, shuffleOrder: [1, 0], shufflePos: 1, shuffleEpoch: 3, isActive: true, playMode: "shuffle" }))
       .toMatchObject({ currentIndex: 2, shufflePos: 1, shuffleEpoch: 3, isActive: true, playMode: "shuffle" });

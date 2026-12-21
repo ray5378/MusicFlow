@@ -16,6 +16,7 @@ import { alignSeekSeconds } from "@/utils/seekGranularity";
 import { adoptPolledPosition } from "@/utils/pollPosition";
 import { newStallState, tickStallWatchdog } from "@/utils/stallWatchdog";
 import { peerTargetMeta, isVisibleInSwitcher } from "@/utils/playerTargetMeta";
+import { queueEntryKeys } from "@/utils/smartShuffleUi";
 import { gt } from "@/locales";
 
 /**
@@ -587,6 +588,35 @@ export const usePlayerStore = defineStore("player", () => {
 
   // ==================== Local playback (本机) ====================
 
+  function localEntryKeysOf(items: Song[]): string[] {
+    return queueEntryKeys((items || []).map((s: any) => ({ ...s, songId: s.songId ?? s.id })));
+  }
+
+  /** 显式增量队列接口(阶段 5):按 entryKey 做 add/remove/reorder/jump;失败返回 null 由调用方回退整队同步。 */
+  async function incrementalLocalQueueOp(op: "add" | "remove" | "reorder" | "jump", payload: Record<string, any>): Promise<any | null> {
+    const pid = localPeerId.value;
+    if (!pid || !useAuthStore().userId) return null;
+    try {
+      const res = await api.post(`/rest/api/v1/peers/${encodeURIComponent(pid)}/queue/incremental`, { op, ...payload });
+      const d: any = res?.data ?? res;
+      if (!d?.success) return null;
+      if (Array.isArray(d.shuffleOrder)) {
+        const order = d.shuffleOrder.filter((x: any) => Number.isInteger(x)) as number[];
+        shuffleOrder = order.slice();
+        shufflePos = Number.isInteger(d.shufflePos) ? d.shufflePos : -1;
+        shuffleLen = order.length;
+        srvShuffleOrder = order.slice();
+        srvShufflePos = shufflePos;
+      }
+      if (Array.isArray(d.entryKeys)) {
+        d.entryKeys.forEach((k: string, i: number) => { if (localQueue.value[i]) (localQueue.value[i] as any).entryKey = k; });
+      }
+      return d;
+    } catch {
+      return null;
+    }
+  }
+
   function localPlaySong(song: Song) {
     const idx = localQueue.value.findIndex(s => s.id === song.id);
     if (idx >= 0) {
@@ -598,28 +628,87 @@ export const usePlayerStore = defineStore("player", () => {
       localQueue.value.push(song);
       localIndex.value = localQueue.value.length - 1;
     }
-    // 随机模式下跳播后重建序列:当前曲固定到新序列头,避免 next/prev 沿用旧
-    // shufflePos 错位(旧 pos 指向跳播前位置,切歌会跳到无关的歌)。
-    if (localPlayMode.value === "shuffle") rebuildShuffle({ keepCurrent: true });
     startLocalPlayback();
+    // 随机模式下跳播改走增量接口(只定位游标,不重洗剩余序列);旧服务端/失败回退本地锚点重建。
+    if (localPlayMode.value === "shuffle") {
+      const key = localEntryKeysOf(localQueue.value)[localIndex.value];
+      void incrementalLocalQueueOp("jump", { entryKey: key }).then((d) => {
+        if (!d) {
+          rebuildShuffle({ keepCurrent: true });
+          syncLocalQueueToBackend();
+        }
+      });
+    }
   }
 
   function localAddToQueue(song: Song) {
     if (localQueue.value.findIndex(s => s.id === song.id) >= 0) return;
     localQueue.value.push(song);
-    syncLocalQueueToBackend();
+    void incrementalLocalQueueOp("add", { items: [songToQueueItem(song)] }).then((d) => {
+      if (!d) syncLocalQueueToBackend();
+    });
   }
 
   function localPlayQueue(songs: Song[], index: number = 0) {
     localQueue.value = [...songs];
-    if (localPlayMode.value === "shuffle" && songs.length > 1) {
-      localIndex.value = Math.floor(Math.random() * songs.length); // 随机起点开播
-      rebuildShuffle({ keepCurrent: true });                       // 其后走洗牌序列(当前曲除外)
-    } else {
-      localIndex.value = index;
-    }
+    // 取消客户端预洗/随机起点:顺序由服务端队列权威给出;若当前处于 shuffle,
+    // 后续由 playShuffledPlaylist(服务端 head)或回退路径(锚点重建)接管。
+    localIndex.value = Math.max(0, Math.min(index, Math.max(0, songs.length - 1)));
+    if (localPlayMode.value === "shuffle" && songs.length > 1) rebuildShuffle({ keepCurrent: true });
     startLocalPlayback();
     syncLocalQueueToBackend();
+  }
+
+  /** 歌单洗牌起播(阶段 6):不预洗,交服务端按逻辑 playlistId + 窗口生成权威序列;
+   *  入队后等待/采用服务端序列头曲;投屏走 /v1/play 主通道,旧服务端回退本地双路径。 */
+  async function playShuffledPlaylist(id: string, songs: Song[]): Promise<number> {
+    if (!songs.length) return 0;
+    if (isRemotePeer.value && activeRemote.value) {
+      setContentOrigin("playlist", id, { playMode: "shuffle" });
+      castPlayQueue(activeRemote.value, songs, 0);
+      return songs.length;
+    }
+    const pid = localPeerId.value;
+    const uid = useAuthStore().userId;
+    localQueue.value = [...songs];
+    localIndex.value = 0;
+    localPlayMode.value = "shuffle";
+    if (pid && uid) {
+      try {
+        // songId 留空(不序列化):整列随机由服务端 buildOrder 选 head 起播,不锚定首曲。
+        const res: any = await api.post("/rest/api/v1/play", { peerId: pid, type: "playlist", id: id, songId: undefined, playMode: "shuffle" });
+        const data: any = res?.data ?? res;
+        if (data?.success && Array.isArray(data?.shuffleOrder) && data.shuffleOrder.length === songs.length) {
+          // 拉取服务端快照对齐 entryKey/当前曲(权威条目序与 tracks 一致)。
+          let snap: any = null;
+          try {
+            const sres: any = await api.get(`/rest/api/v1/peers/${encodeURIComponent(pid)}/queue`);
+            snap = sres?.data ?? sres;
+          } catch { snap = null; }
+          if (snap && Array.isArray(snap.items) && snap.items.length === songs.length) {
+            snap.items.forEach((it: any, i: number) => { if (it?.entryKey && localQueue.value[i]) (localQueue.value[i] as any).entryKey = it.entryKey; });
+          }
+          const order = data.shuffleOrder.filter((x: any) => Number.isInteger(x)) as number[];
+          const curIdx = Number.isInteger(snap?.currentIndex) ? snap.currentIndex : 0;
+          localIndex.value = curIdx >= 0 && curIdx < songs.length ? curIdx : 0;
+          shuffleOrder = order.slice();
+          shufflePos = Number.isInteger(data.shufflePos) ? data.shufflePos : 0;
+          shuffleLen = songs.length;
+          srvShuffleOrder = order.slice();
+          srvShufflePos = shufflePos;
+          startLocalPlayback();
+          scheduleNextPrefetch();
+          return songs.length;
+        }
+      } catch { /* 旧服务端/失败 → 回退双路径 */ }
+    }
+    // 回退:旧服务端(全局默认窗口/无服务端序列)按当前曲锚点钉头,本地重建序列。
+    localQueue.value = [...songs];
+    localIndex.value = 0;
+    rebuildShuffle({ keepCurrent: true });
+    startLocalPlayback();
+    syncLocalQueueToBackend();
+    return songs.length;
   }
 
   // Push the current local queue + index + play mode to the backend's
@@ -1193,10 +1282,13 @@ export const usePlayerStore = defineStore("player", () => {
   }
 
   function localRemoveFromQueue(index: number) {
+    const key = localEntryKeysOf(localQueue.value)[index];
     localQueue.value.splice(index, 1);
     if (index < localIndex.value) localIndex.value--;
     else if (index === localIndex.value) startLocalPlayback();
-    syncLocalQueueToBackend();
+    void incrementalLocalQueueOp("remove", { entryKeys: key ? [key] : [] }).then((d) => {
+      if (!d) syncLocalQueueToBackend();
+    });
   }
 
   function localClearQueue() {
@@ -2856,7 +2948,7 @@ export const usePlayerStore = defineStore("player", () => {
     // group events (播放器群组页刷新信号)
     groupVersion,
     // UI-routed controls
-    playSong, addToQueue, playQueue, setContentOrigin, togglePlay, next, prev,
+    playSong, addToQueue, playQueue, playShuffledPlaylist, setContentOrigin, togglePlay, next, prev,
     seek, seekPercent, setVolume, cyclePlayMode,
     // 学习模块控制(倍速 / ±15 秒 / 进度上报)
     studyRate, setStudyRate, skipBy, isStudyPlaying, reportStudyProgress,
