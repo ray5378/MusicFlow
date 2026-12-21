@@ -807,8 +807,29 @@ app.post("/v1/peers/:peerId/queue/incremental", async (c) => {
   if (op === "add") {
     const items = Array.isArray(body?.items) ? body.items : [];
     if (items.length === 0) return c.json(apiError(BusinessErrorCode.INVALID_PARAM, "errors.renderer.needsItemsArray"), 400);
+    const afterKey = typeof body?.afterEntryKey === "string" ? body.afterEntryKey : "";
+    if (afterKey && !keysOf(before.items).includes(afterKey)) {
+      return c.json(apiError(BusinessErrorCode.INVALID_PARAM, "afterEntryKey 不存在"), 400);
+    }
     if (cast) await getQueueManager().enqueue(parsed.id, items, baseUrl);
     else pm.localEnqueue(peerId, userId, items);
+    // add 支持插到指定 entryKey 之后(不传则追加队尾):入队后把尾部新增项搬到锚点后。
+    if (afterKey) {
+      const mid = readSnap();
+      const midItems = Array.isArray(mid?.items) ? mid.items : [];
+      const midKeys = keysOf(midItems);
+      const targetIdx = midKeys.indexOf(afterKey);
+      const tailStart = midItems.length - items.length;
+      if (targetIdx >= 0 && tailStart >= 0) {
+        for (let k = 0; k < items.length; k++) {
+          const from = tailStart + k;
+          const to = targetIdx + 1 + k;
+          if (from === to) continue;
+          if (cast) getQueueManager().reorder(parsed.id, from, to);
+          else pm.localReorder(peerId, from, to);
+        }
+      }
+    }
   } else if (op === "remove") {
     const want: string[] = Array.isArray(body?.entryKeys) ? (body.entryKeys as any[]).map((x) => String(x)) : [];
     if (want.length === 0) return c.json(apiError(BusinessErrorCode.INVALID_PARAM, "entryKeys 不能为空"), 400);

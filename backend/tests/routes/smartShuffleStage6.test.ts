@@ -161,6 +161,31 @@ describe("本地随机队列权威序列与显式增量接口", () => {
     expect(bad.status).toBe(400);
   });
 
+  it("增量 add 支持 afterEntryKey 插到锚点后;锚点不存在返回 400 且不落库", async () => {
+    const reset = await req("POST", "/v1/play", "alice", { peerId, type: "playlist", id: "p-shuffle", playMode: "shuffle" });
+    expect(reset.status, reset.text).toBe(200);
+    const snap0 = (await req("GET", `/v1/peers/${encodeURIComponent(peerId)}/queue`, "alice")).body;
+    const keys: string[] = snap0.items.map((it: any) => it.entryKey);
+
+    const add = await req("POST", `/v1/peers/${encodeURIComponent(peerId)}/queue/incremental`, "alice", {
+      op: "add",
+      items: [{ songId: "s99", title: "Song 99", artist: "Artist Z", duration: 180, entryKey: "q:s99#0" }],
+      afterEntryKey: keys[2],
+    });
+    expect(add.status, add.text).toBe(200);
+    expect(add.body.entryKeys).toEqual([...keys.slice(0, 3), "q:s99#0", ...keys.slice(3)]);
+
+    const bad = await req("POST", `/v1/peers/${encodeURIComponent(peerId)}/queue/incremental`, "alice", {
+      op: "add",
+      items: [{ songId: "s98", title: "Song 98", artist: "Artist Z", duration: 180, entryKey: "q:s98#0" }],
+      afterEntryKey: "q:missing#0",
+    });
+    expect(bad.status).toBe(400);
+    const snap1 = (await req("GET", `/v1/peers/${encodeURIComponent(peerId)}/queue`, "alice")).body;
+    expect(snap1.items).toHaveLength(11);
+    expect(snap1.items.some((it: any) => it.songId === "s98")).toBe(false);
+  });
+
   it("queue/play 快照 diff:单次增歌/同集合重排增量维护 shuffleOrder 并递增 queueRev;换队列重建", async () => {
     // 独立重建队列(测试可能乱序执行)
     const reset = await req("POST", "/v1/play", "alice", { peerId, type: "playlist", id: "p-shuffle", playMode: "shuffle" });
