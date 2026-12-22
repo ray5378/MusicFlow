@@ -2,6 +2,28 @@
 
 本文件记录各版本的主要变更。版本号遵循语义化版本，仅在打 `vX.Y.Z` tag 时由 CI 构建并发布（产物：Docker 镜像）。
 
+## [5.3.2] - 2026-12-23
+
+### Feat 本机播放服务端提前准备链
+
+- **本机 peer 曲末预热**：播放进度进入曲末 40 秒窗口时，服务端按本机权威队列提前解析并预热下一首；暂停、seek、切歌、手动切歌/清空/停止、增删排序均会清理预热标记与旧预取窗口，STOPPED 释放本机预取桶。
+- **`/v1/stream/probe` 支持 prepare**：新增可选 `peerId` / `prepare`；`prepare=true` 时按 `core-prefetch.lookahead` 上限对可播候选触发服务端预取并返回 `prepared / ready / preparing`，旧请求体与四态 verdict 保持兼容。
+
+### Fix 随机模式（shuffle）提前准备
+
+- 曲末预热与预取始终按当前曲（实时上报 `songId` 优先）在服务端洗牌序列中的实际位置对齐，不再依赖可能过期的 `shufflePos`；`localSetIndex` 同步持久化游标；删歌/拖拽持久化改用新队列映射，重启恢复不串歌。
+- Web 随机模式「上一首」改为优先沿服务端权威序列回退。
+
+### Fix Web 本机播放
+
+- **补齐 `/local-status` 上报**：播放/暂停/切歌/清空即时上报，在线期间每 4 秒补报 `state / position / duration / volume / songId`，服务端曲末预热对 Web 生效（与 Flutter 客户端同口径）。
+- `probeUpcoming` 请求带 `peerId + prepare:true`，第一候选始终保留实际下一首（已判 playable 也不跳过）；`nextPrefetch` 带 `prefetch=1`；暂停释放客户端预取、恢复时重新探测与预取。
+
+### 验证
+
+- 后端定向 9 文件 196 用例（含 5 个随机专项）；前端 `npm run build` + 40 tests 通过；CI 全量 536 文件 6856 passed / 13 skipped；240 上线冒烟无 `ERROR/FATAL/OOM`，活跃随机队列对齐校验通过。
+- Flutter 客户端（独立仓库 v5.17.42）同步补齐 probe `peerId + prepare` 与第一候选保留。
+
 ## [5.3.1] - 2026-12-22
 
 ### Perf 内存治理、流式输出与子进程隔离

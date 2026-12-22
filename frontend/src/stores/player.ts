@@ -750,7 +750,7 @@ export const usePlayerStore = defineStore("player", () => {
     Object.assign(webStall, newStallState());
     if (localPrefetchBlobUrl) { try { URL.revokeObjectURL(localPrefetchBlobUrl); } catch {} localPrefetchBlobUrl = null; }
     const song = localQueue.value[localIndex.value];
-    if (!song) { localHowlSong = null; return; }
+    if (!song) { localHowlSong = null; reportLocalStatusNow(); return; }
     localHowlSong = song;
     loadLocalLyrics(song);
     // 时长播种（S5）：管道流无 Content-Length，howl.duration() 在首包前是
@@ -789,12 +789,13 @@ export const usePlayerStore = defineStore("player", () => {
         localIsPlaying.value = true;
         syncDuration();
         startLocalProgressTimer();
+        reportLocalStatusNow();
         // 远程歌(未入库)不 scrobble:后端按 songId 写播放记录,remote: 伪 id 会外键报错。
         // 学习音频也不写音乐历史(进度走 study_progress),避免污染「播放历史」与推荐。
         // offset>0 是 seek 重建（同一首），不重复上报（换歌时 offset=0 照常上报）。
         if (!song.streamUrl && song.kind !== "study" && offset === 0) api.get(`/rest/scrobble?id=${song.id}`).catch(() => {});
       },
-      onpause: () => { localIsPlaying.value = false; stopLocalProgressTimer(); reportStudyProgress(true); },
+      onpause: () => { localIsPlaying.value = false; stopLocalProgressTimer(); reportStudyProgress(true); reportLocalStatusNow(); },
       onend: () => { localNext(); },
       onload: syncDuration,
       onloaderror: () => { localHandlePlaybackError(song.id); },
@@ -811,6 +812,7 @@ export const usePlayerStore = defineStore("player", () => {
       // 暂停态下拖动：只重建流、不自动播（管道有背压，不会空跑），保持暂停外观。
       localIsPlaying.value = false;
       localCurrentTime.value = toLogicalPosition(0, offset);
+      reportLocalStatusNow();
       return;
     }
     howl.play();
@@ -824,6 +826,7 @@ export const usePlayerStore = defineStore("player", () => {
     probeUpcoming();
     // 当前曲已在播 → 立刻开始把下一首整曲拉到本地，切歌时 0 等待。
     scheduleNextPrefetch();
+    reportLocalStatusNow();
   }
 
   // Auto-skip when a song can't be fetched/played (e.g. no stream available on
@@ -899,6 +902,7 @@ export const usePlayerStore = defineStore("player", () => {
       Object.assign(webStall, newStallState());
       // 暂停时释放客户端预取 Blob/在途请求；恢复播放时再按服务端准备状态重排。
       resetPrefetch();
+      reportLocalStatusNow();
     } else {
       howl.play();
       localIsPlaying.value = true; // 乐观置位,避免 onplay 丢失导致按钮不切换
@@ -906,6 +910,7 @@ export const usePlayerStore = defineStore("player", () => {
       startLocalProgressTimer();
       probeUpcoming();
       scheduleNextPrefetch();
+      reportLocalStatusNow();
     }
   }
 
@@ -1228,7 +1233,7 @@ export const usePlayerStore = defineStore("player", () => {
     }
     const nextIdx = localIndex.value < localQueue.value.length - 1 ? localIndex.value + 1
       : localPlayMode.value === "all" ? 0 : -1;
-    if (nextIdx < 0) { localIsPlaying.value = false; syncLocalIndex(); return; }
+    if (nextIdx < 0) { localIsPlaying.value = false; syncLocalIndex(); reportLocalStatusNow(); return; }
     // 服务端裁决:排在后面且判定不可播的,推进时直接越过(仍有失败兜底)。
     localIndex.value = skipKnownUnplayableOrder(nextIdx);
     startLocalPlayback();
@@ -1351,6 +1356,7 @@ export const usePlayerStore = defineStore("player", () => {
     if (pid && useAuthStore().userId) {
       api.delete(`/rest/api/v1/peers/${encodeURIComponent(pid)}/queue`).catch(() => {});
     }
+    reportLocalStatusNow();
   }
 
   function localCyclePlayMode() {
@@ -2620,6 +2626,41 @@ export const usePlayerStore = defineStore("player", () => {
     }
   }
 
+  // ==================== 本机播放状态上报 (/local-status) ====================
+  // 服务端曲末预热、跨端进度镜像都依赖这份上报（与 Flutter 客户端同口径）：
+  // 播放/暂停/切歌/清空时立即报一次，在线期间每 4s 补报，保证 30s TTL 内有效。
+  let localStatusTimer: ReturnType<typeof setInterval> | null = null;
+
+  function localStatusPayload(): Record<string, unknown> {
+    const song = localQueue.value[localIndex.value] || null;
+    const vol = Math.round(Math.max(0, Math.min(1, volume.value)) * 100);
+    if (!song) return { state: "STOPPED", position: 0, duration: 0, volume: vol };
+    return {
+      state: localIsPlaying.value ? "PLAYING" : "PAUSED_PLAYBACK",
+      position: Math.max(0, Number(localCurrentTime.value) || 0),
+      duration: Math.max(0, Number(localDuration.value || song.duration) || 0),
+      volume: vol,
+      // 远程歌(remote: 伪 id)无 DB 行，不上报 songId，避免服务端按 songId 对齐错位。
+      ...(!song.streamUrl && song.id ? { songId: song.id } : {}),
+    };
+  }
+
+  function reportLocalStatusNow(): void {
+    const pid = localPeerId.value;
+    if (!pid || !useAuthStore().userId) return;
+    api.post(`/rest/api/v1/peers/${encodeURIComponent(pid)}/local-status`, localStatusPayload()).catch(() => {});
+  }
+
+  function startLocalStatusReporting(): void {
+    stopLocalStatusReporting();
+    if (!localPeerId.value || !useAuthStore().userId) return;
+    reportLocalStatusNow();
+    localStatusTimer = setInterval(reportLocalStatusNow, 4_000);
+  }
+  function stopLocalStatusReporting(): void {
+    if (localStatusTimer) { clearInterval(localStatusTimer); localStatusTimer = null; }
+  }
+
   function startHeartbeat(): void {
     stopHeartbeat();
     const pid = localPeerId.value;
@@ -2628,9 +2669,11 @@ export const usePlayerStore = defineStore("player", () => {
     heartbeatTimer = setInterval(() => {
       api.post(`/rest/api/v1/peers/${encodeURIComponent(pid)}/heartbeat`).catch(() => {});
     }, 30_000);
+    startLocalStatusReporting();
   }
   function stopHeartbeat(): void {
     if (heartbeatTimer) { clearInterval(heartbeatTimer); heartbeatTimer = null; }
+    stopLocalStatusReporting();
   }
 
   /**
