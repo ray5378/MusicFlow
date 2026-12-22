@@ -24,7 +24,7 @@
     "cors": "^2.8.5",
     "drizzle-orm": "^0.45.2",
     "ffmpeg-static": "^5.3.0",
-    "hono": "^4.13.23",
+    "hono": "^4.13.26",
     "jsonwebtoken": "^9.0.2",
     "md5": "^2.3.0",
     "music-metadata": "^11.16.1",

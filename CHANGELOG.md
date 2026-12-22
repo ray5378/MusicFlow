@@ -2,6 +2,16 @@
 
 本文件记录各版本的主要变更。版本号遵循语义化版本，仅在打 `vX.Y.Z` tag 时由 CI 构建并发布（产物：Docker 镜像）。
 
+## [5.3.5] - 2026-12-23
+
+### Security 依赖漏洞修复
+
+- 后端 `hono` 由 `4.13.23` 升级到 `4.13.26`（`^4.13.26`），修复 OSV 新披露漏洞 `GHSA-fchq-xxfc-3c5m`（CVSS 3.7），`security.yml` 依赖漏洞扫描门禁恢复全绿。
+
+### 验证
+
+- 后端 `npm run build` 通过；`apiStreamProbe` / `apiStreamProbePrepare` / `localPreparationSimulation` / `localStatusReport` 定向测试通过；240 部署 `v5.3.5`。
+
 ## [5.3.4] - 2026-12-23
 
 ### Security 依赖漏洞修复
