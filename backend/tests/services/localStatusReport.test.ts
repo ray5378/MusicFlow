@@ -10,19 +10,42 @@
 // MUST be the first import: redirects DATA_DIR to an isolated temp dir.
 import "../plugins/_env.js";
 
-import { describe, it, expect, beforeAll, afterEach, vi } from "vitest";
-import { initDatabase } from "../../src/db/index.js";
+import { describe, it, expect, beforeAll, beforeEach, afterEach, vi } from "vitest";
+import { db, initDatabase, sqlite } from "../../src/db/index.js";
+import { users } from "../../src/db/schema.js";
+import { eq } from "drizzle-orm";
 import { getPeerManager } from "../../src/services/peer.js";
+import {
+  resetDrainPreheatForTest,
+  setDrainPreheatExecutorForTest,
+} from "../../src/services/player/drainPreheat.js";
+import { prefetchBucketsForTest, resetPrefetchForTest } from "../../src/services/source/prefetchCache.js";
 
 const SELF = "local:u1:app-bbb";
 
 beforeAll(() => {
   initDatabase();
+  if (!db.select().from(users).where(eq(users.id, "u1")).get()) {
+    sqlite
+      .prepare("INSERT INTO users (id, username, password, salt, subsonic_salt) VALUES (?, ?, ?, ?, ?)")
+      .run("u1", "drain-user", "", "s", "ss");
+  }
+});
+
+beforeEach(() => {
+  resetDrainPreheatForTest();
+  resetPrefetchForTest();
 });
 
 afterEach(() => {
+  resetDrainPreheatForTest();
   vi.useRealTimers();
 });
+
+async function flush(): Promise<void> {
+  for (let i = 0; i < 5; i++) await Promise.resolve();
+  await new Promise((r) => setTimeout(r, 0));
+}
 
 describe("本机实例播放状态上报 PeerManager.reportLocalStatus", () => {
   it("记录一次完整上报,读回同值", () => {
@@ -152,5 +175,83 @@ describe("本机实例播放状态上报 PeerManager.reportLocalStatus", () => {
     // 幂等:重复清 / 清一个从没上报过的端,都不报错。
     expect(() => pm.clearLocalStatusReport(id)).not.toThrow();
     expect(() => pm.clearLocalStatusReport("local:u1:never-reported")).not.toThrow();
+  });
+});
+
+describe("本机曲末预热 PeerManager.reportLocalStatus", () => {
+  const queueItems = () => ([
+    { songId: "d-a", duration: 200 },
+    { songId: "d-b", duration: 180 },
+    { songId: "d-c", duration: 170 },
+  ] as any);
+
+  it("进入曲末窗口才预热下一首，重复上报幂等；暂停后恢复可重新预热", async () => {
+    const id = "local:u1:drain-window";
+    const calls: string[] = [];
+    setDrainPreheatExecutorForTest(async (songId: string) => {
+      calls.push(songId);
+      return { row: { id: songId }, reason: "local-probe-ok" };
+    });
+    const pm = getPeerManager();
+    pm.localPlayFrom(id, "u1", queueItems(), 0);
+
+    pm.reportLocalStatus(id, { state: "PLAYING", position: 10, duration: 200, songId: "d-a" });
+    await flush();
+    expect(calls).toEqual([]);
+
+    pm.reportLocalStatus(id, { state: "PLAYING", position: 170, duration: 200, songId: "d-a" });
+    await flush();
+    expect(calls).toEqual(["d-b"]);
+
+    pm.reportLocalStatus(id, { state: "PLAYING", position: 171, duration: 200, songId: "d-a" });
+    await flush();
+    expect(calls).toEqual(["d-b"]);
+
+    pm.reportLocalStatus(id, { state: "PAUSED_PLAYBACK" });
+    pm.reportLocalStatus(id, { state: "PLAYING", position: 172, duration: 200, songId: "d-a" });
+    await flush();
+    expect(calls).toEqual(["d-b", "d-b"]);
+  });
+
+  it("用实时上报 songId 对齐索引：索引同步滞后也预热真正下一首", async () => {
+    const id = "local:u1:drain-align";
+    const calls: string[] = [];
+    setDrainPreheatExecutorForTest(async (songId: string) => {
+      calls.push(songId);
+      return { row: { id: songId }, reason: "local-probe-ok" };
+    });
+    const pm = getPeerManager();
+    pm.localPlayFrom(id, "u1", queueItems(), 0);
+    // 队列 currentIndex 仍是 0，但客户端实际在播 d-b（索引 1）→ 下一首应为 d-c。
+    pm.reportLocalStatus(id, { state: "PLAYING", position: 170, duration: 180, songId: "d-b" });
+    await flush();
+    expect(calls).toEqual(["d-c"]);
+  });
+
+  it("localSetIndex 重置曲末预热标记，同一首再次进入窗口可重新预热", async () => {
+    const id = "local:u1:drain-reset";
+    const calls: string[] = [];
+    setDrainPreheatExecutorForTest(async (songId: string) => {
+      calls.push(songId);
+      return { row: { id: songId }, reason: "local-probe-ok" };
+    });
+    const pm = getPeerManager();
+    pm.localPlayFrom(id, "u1", queueItems(), 0);
+    pm.reportLocalStatus(id, { state: "PLAYING", position: 170, duration: 200, songId: "d-a" });
+    await flush();
+    expect(calls).toEqual(["d-b"]);
+    pm.localSetIndex(id, 0);
+    pm.reportLocalStatus(id, { state: "PLAYING", position: 171, duration: 200, songId: "d-a" });
+    await flush();
+    expect(calls).toEqual(["d-b", "d-b"]);
+  });
+
+  it("STOPPED 释放本机预取 bucket", async () => {
+    const id = "local:u1:drain-stop-release";
+    const pm = getPeerManager();
+    pm.localPlayFrom(id, "u1", queueItems(), 0);
+    expect(prefetchBucketsForTest().some(b => b.id === id)).toBe(true);
+    pm.reportLocalStatus(id, { state: "STOPPED" });
+    expect(prefetchBucketsForTest().some(b => b.id === id)).toBe(false);
   });
 });

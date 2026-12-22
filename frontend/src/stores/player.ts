@@ -897,11 +897,15 @@ export const usePlayerStore = defineStore("player", () => {
       // 这里主动停表并复位看门狗，避免用户已暂停却还在计时并误跳下一首。
       stopLocalProgressTimer();
       Object.assign(webStall, newStallState());
+      // 暂停时释放客户端预取 Blob/在途请求；恢复播放时再按服务端准备状态重排。
+      resetPrefetch();
     } else {
       howl.play();
       localIsPlaying.value = true; // 乐观置位,避免 onplay 丢失导致按钮不切换
       Object.assign(webStall, newStallState());
       startLocalProgressTimer();
+      probeUpcoming();
+      scheduleNextPrefetch();
     }
   }
 
@@ -980,7 +984,11 @@ export const usePlayerStore = defineStore("player", () => {
     try {
       // 全局 axios 超时 6s 小于探测本身(probe 12s + 换源预算 15s)：不放大会在换源时
       // 被前端掐断，探测结论永远拿不到（probeCache 一直是空，预跳/换源缓存失效）。
-      const res = await api.post("/rest/api/v1/stream/probe", { songIds: cands }, { timeout: 30000 });
+      const res = await api.post("/rest/api/v1/stream/probe", {
+        songIds: cands,
+        peerId: localPeerId.value || undefined,
+        prepare: true,
+      }, { timeout: 30000 });
       const results = res.data?.results || [];
       for (const r of results) {
         const verdict: ProbeVerdict = (r.verdict as ProbeVerdict) || (r.ok ? "playable" : "unknown");
@@ -1167,7 +1175,10 @@ export const usePlayerStore = defineStore("player", () => {
     if (probeCache.get(song.id) === "unplayable") return;
     const nav = typeof navigator !== "undefined" ? (navigator as any) : null;
     if (nav?.connection?.saveData) return; // 省流量模式：不提前拉
-    prefetchNext(song.id, getStreamUrl(song, 0));
+    const url = getStreamUrl(song, 0);
+    // 必须带 prefetch=1：服务端据此跳过播放历史记录、走预取槽，避免被当成正常播放。
+    const prefetchUrl = url.includes("prefetch=1") ? url : `${url}${url.includes("?") ? "&" : "?"}prefetch=1`;
+    prefetchNext(song.id, prefetchUrl);
   }
 
   function localNext() {

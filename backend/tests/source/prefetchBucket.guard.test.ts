@@ -74,9 +74,9 @@ describe("分桶预取链路源码守卫", () => {
   it("调用点必须传各自的播放器桶（不允许退回 default 全局桶）", () => {
     expect(SRC("services/player/QueueController.ts")).toContain("prefetchUpcoming(q, undefined, playerId)");
     const peer = SRC("services/peer.ts");
-    // 起播 / 增量队列变更 / 改播放模式 / 切歌 四处
+    // 起播 / 增量队列变更(入队/删除/排序) / 改播放模式 / 切歌 七处
     expect((peer.match(/prefetchUpcoming\(this\.localPeekSource\(peerId\), undefined, peerId\)/g) || []).length)
-      .toBe(4);
+      .toBe(7);
     expect(SRC("services/player/drainPreheat.ts")).toContain("void prefetchSong(songId, playerId)");
   });
 
@@ -84,7 +84,7 @@ describe("分桶预取链路源码守卫", () => {
     // QueueController.stopPlayback：用户停止、流转源端停止、冲突组被停
     expect(SRC("services/player/QueueController.ts")).toContain("releasePrefetchBucket(playerId)");
     const peer = SRC("services/peer.ts");
-    expect((peer.match(/releasePrefetchBucket\(/g) || []).length).toBeGreaterThanOrEqual(3); // 换队/清空/下线
+    expect((peer.match(/releasePrefetchBucket\(/g) || []).length).toBeGreaterThanOrEqual(4); // 换队/清空/下线/STOPPED
     // /stop 与 DELETE /queue 两条路（cast + local）
     const routes = SRC("routes/api/peers.ts");
     expect((routes.match(/releasePrefetchBucket\(/g) || []).length).toBeGreaterThanOrEqual(2);

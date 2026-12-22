@@ -52,6 +52,7 @@ import { getGroupManager } from "./group/index.js";
 import { createLogger } from "../utils/logger.js";
 import { getAirPlayDevices, onAirPlayEvent } from "./deviceRegistry/airplayDevices.js";
 import { getPreProbeScheduler, type QueuePeekSource } from "./player/preProbeScheduler.js";
+import { preheatNextOnDrain, resetDrainPreheat } from "./player/drainPreheat.js";
 import { prefetchUpcoming, releasePrefetchBucket } from "./source/prefetchCache.js";
 import { getSetting } from "./settings.js";
 // 阶段 5:本机队列洗牌统一经能力门面 smartShuffleApi().buildOrder(与投屏队列
@@ -312,6 +313,7 @@ export class PeerManager extends EventEmitter {
     try { getPreProbeScheduler().clear(p.peerId); } catch { /* 预探测清理失败不阻断下线 */ }
     // 页面关闭 = 播放结束：立即回收该端的预取桶与内存（重开页面时按需重新预取）。
     try { releasePrefetchBucket(p.peerId); } catch { /* 回收失败不阻断下线 */ }
+    try { resetDrainPreheat(p.peerId); } catch { /* 曲末预热标记清理失败不阻断下线 */ }
     this.emit("peer_unavailable", p);
   }
 
@@ -1047,7 +1049,44 @@ export class PeerManager extends EventEmitter {
       reportedAt: Date.now(),
     };
     this.localReports.set(peerId, report);
+    this.maybeLocalDrainPreheat(peerId, report, prev);
     return report;
+  }
+
+  /** 本机曲末预热：与投流 QueueController 共用 drainPreheat 的解析/字节预取。 */
+  private maybeLocalDrainPreheat(
+    peerId: string,
+    report: LocalPlaybackReport,
+    prev?: LocalPlaybackReport,
+  ): void {
+    try {
+      if (report.state !== "PLAYING") {
+        resetDrainPreheat(peerId);
+        if (report.state === "STOPPED") {
+          try { releasePrefetchBucket(peerId); } catch { /* 停止时回收预取失败不影响状态上报 */ }
+        }
+        return;
+      }
+      if (prev) {
+        const elapsedSec = Math.max(0, (report.reportedAt - prev.reportedAt) / 1000);
+        const expected = prev.position + elapsedSec;
+        const seeked = Math.abs(report.position - expected) > 2.5;
+        if (prev.songId !== report.songId || prev.state !== "PLAYING" || seeked) {
+          resetDrainPreheat(peerId);
+        }
+      }
+      const peek = this.localPeekSource(peerId, report.songId);
+      if (!peek) return;
+      let durSec = report.duration;
+      if (!(durSec > 0) && report.songId) {
+        const item = peek.items?.find((i: any) => i.songId === report.songId) as any;
+        durSec = Number(item?.duration) || 0;
+      }
+      if (!(durSec > 0)) return;
+      preheatNextOnDrain(peerId, peek, report.position * 1000, durSec * 1000);
+    } catch (e: any) {
+      log.debug(`本机曲末预热排程异常（已忽略）: ${String(e?.message || e).slice(0, 120)}`);
+    }
   }
 
   /** 读取本机实例最近一次上报;无 / 已过期 → undefined。 */
@@ -1067,6 +1106,7 @@ export class PeerManager extends EventEmitter {
    */
   clearLocalStatusReport(peerId: string): void {
     this.localReports.delete(peerId);
+    resetDrainPreheat(peerId);
   }
 
   // ==================== Local pre-probe (本机链路的服务端预探测)====================
@@ -1080,8 +1120,9 @@ export class PeerManager extends EventEmitter {
   // shuffle 分支**对本机队列已生效**。order/all
   // 模式下服务端按下标预扫,效果与投屏链路一致。
 
-  /** 从 local_queues 行构造只读 peek 源;无行/解析失败 → undefined(不扫)。 */
-  private localPeekSource(peerId: string): QueuePeekSource | undefined {
+  /** 从 local_queues 行构造只读 peek 源;无行/解析失败 → undefined(不扫)。
+   *  songId 可选：用本机实时上报的当前曲对齐索引，避免索引同步滞后导致预热错歌。 */
+  private localPeekSource(peerId: string, songId?: string): QueuePeekSource | undefined {
     const row = db.select().from(localQueues).where(eq(localQueues.peerId, peerId)).get();
     if (!row) return undefined;
     let items: QueueItem[];
@@ -1090,10 +1131,15 @@ export class PeerManager extends EventEmitter {
     } catch {
       return undefined;
     }
+    let currentIndex = row.currentIndex;
+    if (songId) {
+      const reportedIdx = items.findIndex(i => i.songId === songId);
+      if (reportedIdx >= 0) currentIndex = reportedIdx;
+    }
     const playMode = (row.playMode as PlayMode) || "order";
     const src: QueuePeekSource = {
       items: items.map(i => ({ songId: i.songId, duration: i.duration })),
-      currentIndex: row.currentIndex,
+      currentIndex,
       playMode,
     };
     // shuffle:惰性物化并带上序列 → peekUpcomingPositions 的 shuffle 分支
@@ -1103,7 +1149,8 @@ export class PeerManager extends EventEmitter {
         items, sourcePlaylistId: row.sourcePlaylistId, userId: row.userId || userIdOfLocalPeer(peerId),
       });
       src.shuffleOrder = sh.order;
-      src.shufflePos = sh.pos;
+      const alignedPos = currentIndex !== row.currentIndex ? sh.order.indexOf(currentIndex) : sh.pos;
+      src.shufflePos = alignedPos >= 0 ? alignedPos : sh.pos;
     }
     return src;
   }
@@ -1119,6 +1166,7 @@ export class PeerManager extends EventEmitter {
   localPlayFrom(peerId: string, userId: string, items: QueueItem[], startIndex: number, startPosition?: number, sourcePlaylistId?: string | null): void {
     // 整队替换 = 上一轮播放结束：先回收旧桶的预取内存，再按新队列重新预取。
     try { releasePrefetchBucket(peerId); } catch { /* 回收失败不挡起播 */ }
+    try { resetDrainPreheat(peerId); } catch { /* 曲末预热标记清理失败不挡起播 */ }
     const now = new Date().toISOString();
     // 阶段 0 entryKey 协议:服务端为条目补齐稳定 entryKey(随 items_json 持久化)。
     this.ensureLocalEntryKeys(items);
@@ -1311,6 +1359,8 @@ export class PeerManager extends EventEmitter {
       .run();
     this.bumpLocalQueueRev(peerId);
     this.scheduleLocalPreProbe(peerId);
+    resetDrainPreheat(peerId);
+    void prefetchUpcoming(this.localPeekSource(peerId), undefined, peerId);
     this.emit("peer_queue_changed", peerId, this.getQueueSnapshot(peerId));
   }
 
@@ -1396,6 +1446,8 @@ export class PeerManager extends EventEmitter {
     }).where(eq(localQueues.peerId, peerId)).run();
     this.bumpLocalQueueRev(peerId);
     this.scheduleLocalPreProbe(peerId);
+    resetDrainPreheat(peerId);
+    void prefetchUpcoming(this.localPeekSource(peerId), undefined, peerId);
     this.emit("peer_queue_changed", peerId, this.getQueueSnapshot(peerId));
   }
 
@@ -1455,6 +1507,8 @@ export class PeerManager extends EventEmitter {
     }).where(eq(localQueues.peerId, peerId)).run();
     this.bumpLocalQueueRev(peerId);
     this.scheduleLocalPreProbe(peerId);
+    resetDrainPreheat(peerId);
+    void prefetchUpcoming(this.localPeekSource(peerId), undefined, peerId);
     this.emit("peer_queue_changed", peerId, this.getQueueSnapshot(peerId));
   }
 
@@ -1464,6 +1518,7 @@ export class PeerManager extends EventEmitter {
     this.localShuffle.delete(peerId);
     // 清空队列 = 播放结束：回收该端的预取内存（不含其它端共享的条目）。
     try { releasePrefetchBucket(peerId); } catch { /* 回收失败不阻断清队列 */ }
+    try { resetDrainPreheat(peerId); } catch { /* 曲末预热标记清理失败不阻断清队列 */ }
     db.update(localQueues).set({
       itemsJson: "[]",
       currentIndex: -1,
@@ -1563,6 +1618,7 @@ export class PeerManager extends EventEmitter {
     }
     // 播放模式变化 → 预探测窗口位置整体重算(已探过的曲复用缓存,只补缺口)。
     this.scheduleLocalPreProbe(peerId);
+    resetDrainPreheat(peerId);
     // 播放模式变了 ⇒ 「下一首是谁」整体重算,旧预取窗口作废(预取器自己去重,不重复取)。
     void prefetchUpcoming(this.localPeekSource(peerId), undefined, peerId);
     this.emit("peer_queue_changed", peerId, this.getQueueSnapshot(peerId));
@@ -1588,6 +1644,7 @@ export class PeerManager extends EventEmitter {
       if (pos >= 0) sh.pos = pos;
     }
     this.scheduleLocalPreProbe(peerId);
+    resetDrainPreheat(peerId);
     // ★ 切歌事件 = 最准的预取时机:游标刚动,立刻把下一首取进内存。
     void prefetchUpcoming(this.localPeekSource(peerId), undefined, peerId);
     this.emit("peer_queue_changed", peerId, this.getQueueSnapshot(peerId));
