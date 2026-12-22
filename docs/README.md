@@ -12,6 +12,7 @@
 | 改播放、队列、投屏代码前（不可协商的硬约束） | `播放链路与队列流转权威文档-20261114.md` | `MA渲染器复用-最终迁移方案.md`（现行 MA-Only 台账） |
 | Sendspin 设备 / 协议 / 真机联调 | `播放器链路调试与模拟播放器验收手册.md` | `Sendspin慢写复测-口径修正与结论-2026-12-12.md`、`今日待办-MA-sendspin链路慢写与验证-2026-12-12.md` |
 | 进度跳转 / 位置回跳 / 换源 | `PLAYBACK_SEEK_MA_REWORK.md` | `PLAYBACK_SEEK_OPTIMIZATION.md`、`SOURCE_SWAP.md`、`PRE_PROBE.md` |
+| 本机播放切歌准备 / 服务端提前预热 | `本机播放服务端提前准备-任务文档-20261223.md` | `PRE_PROBE.md`、`播放链路与队列流转权威文档-20261114.md` |
 | 现场排障、采样、看判据 | `播放链路排障与采样手册.md` | `播放基线-基准值与判读-20261126.md`、`播放监控-多维度监控台使用手册.md` |
 | 容器 CPU / 内存 / 卡顿 | `容器排查采样方法手册.md` | `memory-optimization-plan.md` |
 | 写插件 / 沙箱能力 / 能力白名单 | `PLUGIN_DEV.md` | `PLUGIN_ARCHITECTURE.md`、`sandbox-limits-and-plan.md` |
@@ -48,6 +49,7 @@
 | `PLAYBACK_SEEK_OPTIMIZATION.md` | 跳转进度优化：三段独立开销实测、候选 A~F、A/B 已落地，DLNA/Web/客户端/AirPlay 四链路对照。 |
 | `SOURCE_SWAP.md` | 换源匹配规则：触发条件、歌名严格全串对齐、歌手规则、候选排序与探测、代码位置与测试。 |
 | `PRE_PROBE.md` | 服务端预探测：三链路共用判定、写入/读取点、触发时机、洗牌序物化要求、`/stream/probe` 契约。 |
+| `本机播放服务端提前准备-任务文档-20261223.md` | 本机播放对齐投流准备链任务台账：曲末预热、预取窗口清理、probe prepare、客户端预取修正与模拟验证。 |
 | `播放与队列接口复核报告-20261108.md` | 新旧栈接口族复核：POST /play、队列读写、播放模式、preProbe 差异、补测与未测项。 |
 
 ## 五、桥接 / AirPlay / Sendspin 方案与复盘
