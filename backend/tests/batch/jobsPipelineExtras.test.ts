@@ -49,12 +49,18 @@ vi.mock("../../src/plugins/registry.js", () => ({
   getPluginManifest: (id: string) => H.manifests[id],
 }));
 
-vi.mock("../../src/services/pluginAccess.js", () => ({
-  playlistSyncApi: () => H.syncApi,
-  dailyRecommendApi: () => null,
-  localRecommendApi: () => null,
-  comboPlaylistApi: () => null,
-}));
+vi.mock("../../src/services/pluginAccess.js", async () => {
+  const nativeStream = await vi.importActual<typeof import("../../src/services/plugin/importers/nativeStream.js")>(
+    "../../src/services/plugin/importers/nativeStream.js",
+  );
+  return {
+    playlistSyncApi: () => H.syncApi,
+    dailyRecommendApi: () => null,
+    localRecommendApi: () => null,
+    comboPlaylistApi: () => null,
+    streamNativePlaylistsFromFile: nativeStream.streamNativePlaylistsFromFile,
+  };
+});
 
 vi.mock("../../src/services/plugin/playlistImport.js", () => ({
   importPlaylistFromUrl: async (url: string) => {

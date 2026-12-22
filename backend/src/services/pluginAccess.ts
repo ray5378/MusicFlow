@@ -40,6 +40,9 @@ import { createLogger } from "../utils/logger.js";
 
 const shuffleLog = createLogger("SMART-SHUFFLE");
 
+// 批量任务子进程复用内置导入器的流式解析实现(核心经门面访问,避免直接 import 插件实现)。
+export { streamNativePlaylistsFromFile } from "./plugin/importers/nativeStream.js";
+
 /** 每日推荐能力(dailyPlaylist):候选池/生成等参数化方法。 */
 export function dailyRecommendApi(): any {
   return getEnabledByCapability("dailyPlaylist")[0]?.impl;
