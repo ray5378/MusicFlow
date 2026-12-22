@@ -13,6 +13,7 @@ vi.mock("../../src/services/ma/config.js", () => ({
 
 import {
   buildProviderTrackUri,
+  listConfiguredMusicFlowProviderIds,
   parseProviderTrackUri,
   resetMaProviderCacheForTest,
   resolveMaProviderInstance,
@@ -119,5 +120,36 @@ describe("resolveMaProviderInstance", () => {
       { domain: "opensubsonic", instance_id: "opensubsonic--musicflow-2", name: "MusicFlow", available: true },
     ]);
     await expect(resolveMaProviderInstance(c)).resolves.toBe("opensubsonic--musicflow");
+  });
+});
+
+describe("listConfiguredMusicFlowProviderIds（建源幂等判定）", () => {
+  it("[2026-12-22] available=false 的已有实例仍算存在（MA 加载期不误判成没有源）", async () => {
+    const c = clientReturning([
+      { domain: "opensubsonic", instance_id: "opensubsonic--q5qWE9Hv", name: "MusicFlow", available: false },
+    ]);
+    await expect(listConfiguredMusicFlowProviderIds(c)).resolves.toEqual({
+      ok: true,
+      total: 1,
+      ids: ["opensubsonic--q5qWE9Hv"],
+    });
+  });
+
+  it("别人的 opensubsonic 不算；显式配置的实例算存在", async () => {
+    const c = clientReturning([
+      { domain: "opensubsonic", instance_id: "opensubsonic--navidrome", name: "Navidrome", available: true },
+    ]);
+    await expect(listConfiguredMusicFlowProviderIds(c)).resolves.toEqual({ ok: true, total: 1, ids: [] });
+    cfg.provider = "opensubsonic--navidrome";
+    await expect(listConfiguredMusicFlowProviderIds(c)).resolves.toEqual({
+      ok: true,
+      total: 1,
+      ids: ["opensubsonic--navidrome"],
+    });
+  });
+
+  it("命令失败 ⇒ ok=false（调用方重试，不建源）", async () => {
+    const boom = { command: vi.fn(async () => { throw new Error("MA down"); }) } as never;
+    await expect(listConfiguredMusicFlowProviderIds(boom)).resolves.toEqual({ ok: false, total: 0, ids: [] });
   });
 });

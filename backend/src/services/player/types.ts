@@ -87,6 +87,8 @@ export interface QueueItem {
   entryKey?: string;
   title: string;
   artist?: string;
+  /** 歌手身份 id(songs.artist_id):智能随机同歌手间隔优先按 id 判定,缺失回退 artist。 */
+  artistId?: string;
   album?: string;
   albumId?: string;
   mime: string;

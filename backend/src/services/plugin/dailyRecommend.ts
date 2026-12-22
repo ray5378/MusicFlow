@@ -88,6 +88,10 @@ const NAME_TODAY = "每日推荐";
 export const DEFAULT_HOME_COUNT = 8;
 export const MAX_HOME_COUNT = 24;
 
+// 默认生成的歌曲总数(可经插件配置 count 覆盖,1~2000)。
+export const DEFAULT_SONG_COUNT = 500;
+export const MAX_SONG_COUNT = 2000;
+
 /** 读本插件配置里的首页随机歌单数(1~24,默认 8)。非法/未配置时回落默认值。 */
 export function getDailyHomeCount(): number {
   try {
@@ -98,6 +102,18 @@ export function getDailyHomeCount(): number {
     return DEFAULT_HOME_COUNT;
   } catch {
     return DEFAULT_HOME_COUNT;
+  }
+}
+
+/** 读本插件配置里的歌曲总数(1~2000,默认 500)。非法/未配置时回落默认值。 */
+export function getDailyRecommendCount(): number {
+  try {
+    const cfg = getPluginConfig(DAILY_RECOMMEND_PLUGIN_ID) || {};
+    const raw = parseInt(String(cfg.count), 10);
+    if (Number.isFinite(raw) && raw >= 1) return Math.min(raw, MAX_SONG_COUNT);
+    return DEFAULT_SONG_COUNT;
+  } catch {
+    return DEFAULT_SONG_COUNT;
   }
 }
 
@@ -411,7 +427,7 @@ function sampleFavoriteSongIds(userId: string, rng: () => number, limit: number)
 // Collect playable song ids from every enabled pool member, merge+dedupe, then
 // pick POOL_FINAL_SIZE with a date-seeded shuffle so the whole pool contributes
 // a fixed number of songs to the daily playlist.
-function collectPoolSongs(date: Date, userId?: string): { songIds: string[]; members: number } {
+function collectPoolSongs(date: Date, userId?: string, finalSize: number = POOL_FINAL_SIZE): { songIds: string[]; members: number } {
   const pool = listRecommendPool(userId);
   if (pool.length === 0) return { songIds: [], members: 0 };
   const all = new Set<string>();
@@ -428,16 +444,18 @@ function collectPoolSongs(date: Date, userId?: string): { songIds: string[]; mem
     const j = Math.floor(rng() * (i + 1));
     [arr[i], arr[j]] = [arr[j], arr[i]];
   }
-  return { songIds: arr.slice(0, POOL_FINAL_SIZE), members: pool.length };
+  return { songIds: arr.slice(0, finalSize), members: pool.length };
 }
 
 // ==================== 共享快照 + 每用户副本生成 ====================
 
-function isDailyFreshForUser(userId: string, dateStr: string): boolean {
+function isDailyFreshForUser(userId: string, dateStr: string, targetCount?: number): boolean {
   const st = readUserPlaylistState(FIXED_TODAY_ID, userId);
   if (!st || st.status === "failed") return false;
   const last = st.last_generated_at ? localDateStr(new Date(st.last_generated_at)) : "";
-  return last === dateStr;
+  if (last !== dateStr) return false;
+  if (targetCount != null && Number(st.target_count || 0) !== targetCount) return false;
+  return true;
 }
 
 function skippedResult(dateStr: string, candidates: DailyCandidate[] = []): DailyRecommendResult {
@@ -550,7 +568,7 @@ function loadSongMeta(ids: string[]): Map<string, { artist: string; artistId: st
 /** 为指定用户生成「每日推荐」物理副本:共享榜单快照 + 本人推荐池去重 + buildOrder。 */
 export async function generateDailyForUser(
   userId: string,
-  opts?: { date?: Date; force?: boolean; seedSalt?: number },
+  opts?: { date?: Date; force?: boolean; seedSalt?: number; deadline?: number; visiting?: Set<string>; depth?: number },
 ): Promise<DailyRecommendResult> {
   const uid = String(userId || "").trim();
   if (!uid) throw new Error("daily recommend userId required");
@@ -559,8 +577,9 @@ export async function generateDailyForUser(
   const physicalId = physicalPlaylistId(FIXED_TODAY_ID, uid);
   const now = new Date().toISOString();
   const candidates = loadCandidates();
+  const count = getDailyRecommendCount();
 
-  if (!opts?.force && isDailyFreshForUser(uid, dateStr)) {
+  if (!opts?.force && isDailyFreshForUser(uid, dateStr, count)) {
     const row = sqlite.prepare("SELECT cover_art FROM playlists WHERE id = ?").get(physicalId) as any;
     syncCoverClaim(physicalId, dateStr, row?.cover_art);
     return skippedResult(dateStr);
@@ -572,7 +591,8 @@ export async function generateDailyForUser(
   try {
     const shared = await ensureSharedDailySnapshot(date, dateStr);
     const snapItems = shared?.items ?? [];
-    const { songIds: poolSongIds, members: poolMembers } = collectPoolSongs(date, uid);
+    const poolFinalSize = Math.min(POOL_FINAL_SIZE, count);
+    const { songIds: poolSongIds, members: poolMembers } = collectPoolSongs(date, uid, poolFinalSize);
     const snapshotSongIds = new Set<string>(snapItems.map((it: any) => it.songId).filter(Boolean));
     const dedupedPoolIds = poolSongIds.filter((id) => !snapshotSongIds.has(id));
     if (snapItems.length === 0 && dedupedPoolIds.length === 0) {
@@ -586,7 +606,15 @@ export async function generateDailyForUser(
       artistId: meta.get(sid)?.artistId ?? null,
       playable: 1,
     }));
-    const items = [...snapItems, ...poolItems];
+    const snapBudget = Math.max(0, count - dedupedPoolIds.length);
+    let snapSelected = snapItems;
+    if (snapItems.length > snapBudget) {
+      // 超过配置歌曲总数:优先保留可播命中曲(有 songId),未匹配 stub 仅在有剩余额度时保留
+      const playable = snapItems.filter((it: any) => !!it.songId);
+      const stubs = snapItems.filter((it: any) => !it.songId);
+      snapSelected = [...playable, ...stubs].slice(0, snapBudget);
+    }
+    const items = [...snapSelected, ...poolItems];
     const matched = shared ? shared.matched : 0;
     const unmatched = shared ? shared.unmatched : Math.max(0, snapItems.length - matched);
     const sourceLabel = shared?.sourceNames.length ? shared.sourceNames.join(" + ") : "用户推荐池";
@@ -604,6 +632,7 @@ export async function generateDailyForUser(
       syncCover: true,
       pluginId: DAILY_RECOMMEND_PLUGIN_ID,
       lastGeneratedAt: `${dateStr}T12:00:00`,
+      targetCount: count,
     });
     return {
       date: dateStr,
@@ -728,6 +757,7 @@ export const dailyRecommendManifest: PluginManifest = {
   defaultEnabled: true,
   playlistPolicy: "user-scoped",
   configSchema: [
+    { key: "count", label: "歌曲总数", type: "number", default: DEFAULT_SONG_COUNT, help: "生成的「每日推荐」歌曲总数量(1~2000,默认 500)" },
     {
       key: "candidates",
       label: "推荐榜单",
@@ -755,8 +785,13 @@ Generates the "Daily Recommendation" playlist (id: \`pl-daily-today\`) every day
 3. Merges and deduplicates, then writes \`pl-daily-today\` (replacing the previous day's version).
 
 ### Notes
-- **Scope**: local-library taste recommendations are generated independently by the \`local-recommend\` plugin ("Local Recommendation"); this playlist does not add local random picks, so the two playlists never overlap.`,
+- **Scope**: local-library taste recommendations are generated independently by the \`local-recommend\` plugin ("Local Recommendation"); this playlist does not add local random picks, so the two playlists never overlap.
+- **Song count**: configurable via \`count\` (1–2000, default 500); when candidates exceed the limit, playable matched songs are kept first. Still ordered by the Smart Shuffle plugin at generation time.`,
       fields: {
+        count: {
+          label: "Song count",
+          help: "Total number of songs in the Daily Recommendation playlist (1–2000, default 500).",
+        },
         candidates: {
           label: "Recommendation charts",
           help: "Which platform charts the daily recommendation fetches candidates from (one playlist URL per entry). Pre-filled with common charts; can be replaced / added / removed, at least 1 required.",
@@ -801,6 +836,7 @@ Generates the "Daily Recommendation" playlist (id: \`pl-daily-today\`) every day
 3. 合并去重后写入 \`pl-daily-today\`（覆盖当天旧版）。
 
 ### 说明
+- **歌曲总数可配置**：配置项 \`count\`（1~2000，默认 500）；超出上限时优先保留可播命中曲，生成时仍统一经智能随机插件排序；
 - **职责边界**：本地曲库口味推荐由 \`local-recommend\` 插件独立生成「本地推荐」歌单，本歌单不做本地随机补充，两歌单内容不重复；
 - 远程榜单全部抓取失败且推荐池为空时保留旧歌单，不报错（等网络恢复后自动重建）；
 - 配置项 \`推荐榜单\`：在插件设置页可直接编辑「每日推荐」抓取哪些平台榜单（已预填网易云/QQ 常用榜单，可手动替换、增删，至少保留 1 个）；修改后次日生成或手动触发即生效；
@@ -829,7 +865,12 @@ export const dailyRecommendPlugin: RecommenderPlugin = {
   ) {
     if (opts?.logicalId && opts.logicalId !== FIXED_TODAY_ID) return null;
     try {
-      return await generateDailyForUser(userId, { force: opts?.force });
+      return await generateDailyForUser(userId, {
+        force: opts?.force,
+        deadline: opts?.deadline,
+        visiting: opts?.visiting,
+        depth: opts?.depth,
+      });
     } catch {
       return null;
     }

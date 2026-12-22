@@ -210,6 +210,24 @@ describe("本机队列 shuffle 增量维护", () => {
     expect(after.shufflePos).toBe(before.indexOf(2));
   });
 
+  it("顺序→随机切回:按当前曲锚定重算,不复用旧序列/旧游标(重启后仍一致)", () => {
+    const peerId = uniq("modeswitch");
+    pm.localPlayFrom(peerId, "lq-user", items(5), 0);
+    pm.localSetPlayMode(peerId, "shuffle" as any);
+    pm.localSetPlayMode(peerId, "order" as any);
+    const row0 = db.select().from(localQueues).where(eq(localQueues.peerId, peerId)).get()!;
+    expect(row0.shuffleOrderJson).toBeNull();
+    pm.localSetIndex(peerId, 3);
+    pm.localSetPlayMode(peerId, "shuffle" as any);
+    const snap = pm.getQueueSnapshot(peerId)!;
+    expect(snap.shuffleOrder![0]).toBe(3);
+    expect(snap.shufflePos).toBe(0);
+    // 模拟重启:内存序列清空后从 DB 恢复的仍是新锚定序列。
+    (pm as any).localShuffle.delete(peerId);
+    const snap2 = pm.getQueueSnapshot(peerId)!;
+    expect(snap2.shuffleOrder![0]).toBe(3);
+  });
+
   it("拖拽:只重排剩余未播段,游标与已播不动,不整体重算", () => {
     const peerId = uniq("inc-move");
     seed(peerId);

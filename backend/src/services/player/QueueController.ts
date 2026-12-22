@@ -322,7 +322,11 @@ export class QueueController extends EventEmitter {
   private resolvedRowHints = new Map<string, { songId: string; rowId: string; at: number }>();
   /** 冷启动预热结论(key=songId):`warmPlayability` 写入、`judgePlayable` 消费。
    *  生命周期极短(见 WARM_VERDICT_TTL_MS),只为「即将起播的这几首」服务。 */
-  private warmVerdicts = new Map<string, { verdict: "skip" | "play"; rowId?: string; at: number }>();
+  /** 判官对某首歌是否只是「未知即放行 / 宽容尾巴」（没有确定可播行）。
+   *  playCurrent 起播时读取并立即删除；用于隔离 MA 队列，避免当前曲实际出流失败时
+   *  MA 自动跳到预灌的下一首，而 MF 仍显示当前曲（2026-12-22 240 全屋《黄梅戏》/《喜欢你》）。 */
+  private judgeUncertain = new Set<string>();
+  private warmVerdicts = new Map<string, { verdict: "skip" | "play"; rowId?: string; uncertain?: boolean; at: number }>();
   /** 在途预热(key=songId):单飞去重 —— 同一首绝不跑第二份探测(不加大源站压力)。 */
   private warmInflight = new Map<string, Promise<void>>();
   /** 探测到「链路/子进程不可用」的 player(key=裸 id):记下当时的播放位置。
@@ -2074,6 +2078,53 @@ export class QueueController extends EventEmitter {
     }
   }
 
+  /**
+   * 起播后对账（2026-12-22 240 全屋错位）：cast 返回后读一次 MA 实际 `mediaSongId`。
+   * 只有「MA 已经前移到队列更后面的曲目（预灌项或洗牌序列后续）」才采纳；
+   * 读到 cast 之前的旧曲（MA 还没应用新命令）或更靠前的曲目一律不采纳，避免误判。
+   */
+  private async reconcileMaAfterCast(
+    id: string,
+    q: QueueData,
+    requestedSongId: string,
+    preCastMaSongId: string,
+    preloadIds: Set<string>,
+  ): Promise<{ adoptedIndex: number; actualSongId: string } | null> {
+    if (!isMaBackend()) return null;
+    const player = this.players.get(id);
+    if (!player || typeof player.pollState !== "function") return null;
+    let st: PlayerState | null = null;
+    try {
+      st = await withTimeout(
+        player.pollState(),
+        1_200,
+        `${id} post-cast pollState`,
+        () => null as PlayerState | null,
+      );
+    } catch {
+      return null;
+    }
+    const actual = st?.mediaSongId || "";
+    if (!actual || actual === requestedSongId) return null;
+    // 读到的仍是 cast 之前那首（MA 尚未应用新命令）⇒ 不是前移，不能采纳。
+    if (preCastMaSongId && actual === preCastMaSongId) return null;
+    const idx = q.items.findIndex((it) => it.songId === actual);
+    if (idx < 0 || idx === q.currentIndex) return null;
+    let forward = preloadIds.has(actual);
+    if (!forward) {
+      if (q.playMode === "shuffle" && q.shuffleOrder?.length) {
+        const curPos = q.shuffleOrder.indexOf(q.currentIndex);
+        const actPos = q.shuffleOrder.indexOf(idx);
+        forward = curPos >= 0 && actPos > curPos;
+      } else {
+        forward = idx > q.currentIndex;
+      }
+    }
+    if (!forward) return null;
+    this.applyNativeAlign(id, q, idx, actual, "（起播后 MA 实际已前移，采纳实际位置）");
+    return { adoptedIndex: idx, actualSongId: actual };
+  }
+
   private peekNext(q: QueueData): number {
     const n = q.items.length;
     if (n === 0 || q.currentIndex < 0) return -1;
@@ -2161,9 +2212,30 @@ export class QueueController extends EventEmitter {
           ? it.entryKey
           : `q:${it?.songId || "x"}#${idx}`;
       };
+      // artistId 优先从条目取;旧队列/精简条目缺失时按 songId 批量回查 songs.artist_id。
+      const artistIdBySong = new Map<string, string>();
+      const missingIds = new Set<string>();
+      for (const idx of idxs) {
+        const it = q.items[idx] as any;
+        if (it?.songId && !it?.artistId) missingIds.add(String(it.songId));
+      }
+      if (missingIds.size > 0) {
+        try {
+          const arr = Array.from(missingIds);
+          const rows = sqlite
+            .prepare(`SELECT id, artist_id FROM songs WHERE id IN (${arr.map(() => "?").join(",")})`)
+            .all(...arr) as Array<{ id: string; artist_id: string | null }>;
+          for (const r of rows) if (r.artist_id) artistIdBySong.set(String(r.id), String(r.artist_id));
+        } catch { /* 回查失败回退 artist 名 */ }
+      }
       const items = idxs.map((idx) => {
         const it = q.items[idx] as any;
-        return { entryKey: keyFor(idx), songId: it?.songId, artist: it?.artist };
+        return {
+          entryKey: keyFor(idx),
+          songId: it?.songId,
+          artist: it?.artist,
+          artistId: it?.artistId || artistIdBySong.get(String(it?.songId ?? "")) || undefined,
+        };
       });
       const keepAnchor = !!opts?.keepCurrent && q.currentIndex >= 0;
       const result = smartShuffleApi().buildOrder({
@@ -2323,14 +2395,14 @@ export class QueueController extends EventEmitter {
   }
 
   /** 取「本次起播」可用的预热结论(过期即弃)。 */
-  private takeWarmVerdict(songId: string): { verdict: "skip" | "play"; rowId?: string } | null {
+  private takeWarmVerdict(songId: string): { verdict: "skip" | "play"; rowId?: string; uncertain?: boolean } | null {
     const w = this.warmVerdicts.get(songId);
     if (!w) return null;
     if (Date.now() - w.at >= WARM_VERDICT_TTL_MS) {
       this.warmVerdicts.delete(songId);
       return null;
     }
-    return { verdict: w.verdict, rowId: w.rowId };
+    return { verdict: w.verdict, rowId: w.rowId, ...(w.uncertain ? { uncertain: true } : {}) };
   }
 
   /**
@@ -2340,6 +2412,7 @@ export class QueueController extends EventEmitter {
    * **绝不把「不知道」当成「死的」** —— 这是 2026-09-11 拆除永久拉黑时定下的边界。
    */
   private async judgePlayable(item: QueueItem, deviceId?: string): Promise<"skip" | "play"> {
+    this.judgeUncertain.delete(item.songId);
     // 0) 预热结论(流转/起播准备阶段已并行算好)⇒ 零等待。
     //    裁决行照旧透传给 player(preferRowId),避免把 resolve 成本转移到出流侧。
     //    ★ 在途也要等(2026-11-10 实测):只认「已完成」的话,判官会自己再跑一份
@@ -2363,6 +2436,7 @@ export class QueueController extends EventEmitter {
         log.info(
           `[QueueController][judge] ${item.songId}: 预热 ${WARM_JUDGE_WAIT_MS}ms 内未收敛 ⇒ 先放行(后台复核继续)`,
         );
+        this.judgeUncertain.add(item.songId);
         return "play";
       }
     }
@@ -2371,6 +2445,7 @@ export class QueueController extends EventEmitter {
       if (warm.verdict === "play" && warm.rowId && deviceId) {
         this.resolvedRowHints.set(deviceId, { songId: item.songId, rowId: warm.rowId, at: Date.now() });
       }
+      if (warm.verdict === "play" && warm.uncertain) this.judgeUncertain.add(item.songId);
       log.debug(`[QueueController][judge] ${item.songId}: 命中预热结论(${warm.verdict})`);
       return warm.verdict;
     }
@@ -2378,12 +2453,13 @@ export class QueueController extends EventEmitter {
     if (r.verdict === "play" && r.rowId && deviceId) {
       this.resolvedRowHints.set(deviceId, { songId: item.songId, rowId: r.rowId, at: Date.now() });
     }
+    if (r.verdict === "play" && r.uncertain) this.judgeUncertain.add(item.songId);
     return r.verdict;
   }
 
   /** 可播性裁决的唯一实现(判官与预热共用,口径只此一份)。返回判官结论 +
    *  裁决出的可播行(供调用方写成 resolvedRowHints)。 */
-  private async decidePlayable(item: QueueItem, deviceId?: string): Promise<{ verdict: "skip" | "play"; rowId?: string }> {
+  private async decidePlayable(item: QueueItem, deviceId?: string): Promise<{ verdict: "skip" | "play"; rowId?: string; uncertain?: boolean }> {
     // 1) 缓存判定(预探测的成果)→ 零成本。热路径上多数歌在这里就返回了。
     //    正缓存(1 小时 TTL)不盲信:扫描时活、播时死是常态(直链下架),在线直链
     //    做一次短超时复核 —— 与预探测扫描共用 recheckOnlineDirect(同一把尺子)。
@@ -2412,9 +2488,9 @@ export class QueueController extends EventEmitter {
     try {
       songRow = db.select().from(songs).where(eq(songs.id, item.songId)).get();
     } catch {
-      return { verdict: "play" };
+      return { verdict: "play", uncertain: true };
     }
-    if (!songRow) return { verdict: "play" };
+    if (!songRow) return { verdict: "play", uncertain: true };
 
     // 2) 统一裁决(与 /rest/stream 同口径,见 source/resolveAudio):
     //    快缓存 → 优选换行(含验证) → 本行探测 → 本行复核。
@@ -2436,7 +2512,8 @@ export class QueueController extends EventEmitter {
     }
     log.info(`[QueueController][judge] ${item.songId}: 无可播行(${r.reason}),进宽容尾巴`);
     // 返回 null 时再确认是「没有源」还是「网络抖动」—— 抖动不跳,照常试播。
-    return { verdict: getCachedPlayability(item.songId) === "unplayable" ? "skip" : "play" };
+    if (getCachedPlayability(item.songId) === "unplayable") return { verdict: "skip" };
+    return { verdict: "play", uncertain: true };
   }
 
   /** 起播前完整性预检(第六闸,2026-10-28):负缓存 unknown 的**网络源**在起播前先触发
@@ -2596,6 +2673,8 @@ export class QueueController extends EventEmitter {
     /** prev 专用：落点现场被判死时，跳过循环的方向（forward=推进方向，backward=往回）。
      *  仅手动「上一首」传 backward —— 其余起播来源必须保持 forward（auto-advance 语义）。 */
     skipDir: "forward" | "backward" = "forward",
+    /** 整队切换（playFrom）：起播前让 MA 清空旧队列与音频缓存，见 PlayMediaOptions.queueSwitch。 */
+    queueSwitch = false,
   ): Promise<void> {
     const player = this.players.get(deviceId);
     const ctrl = this.ctrls.get(deviceId);
@@ -2609,7 +2688,7 @@ export class QueueController extends EventEmitter {
     ctrl.noteSourcePending?.(playerId, true);
     if (isGroup) noteGroupSourcePending(deviceId, true);
     try {
-      await this.playCurrentInner(deviceId, baseUrl, startPositionMs, source, manual, skipDir);
+      await this.playCurrentInner(deviceId, baseUrl, startPositionMs, source, manual, skipDir, queueSwitch);
     } finally {
       ctrl.noteSourcePending?.(playerId, false);
       if (isGroup) noteGroupSourcePending(deviceId, false);
@@ -2625,6 +2704,8 @@ export class QueueController extends EventEmitter {
      *  track 边界标成「用户操作」(1 次 FLUSH + ts 回拨),其余起播来源一律 false。 */
     manual = false,
     skipDir: "forward" | "backward" = "forward",
+    /** 整队切换（playFrom）：起播前让 MA 清空旧队列与音频缓存（见 PlayMediaOptions.queueSwitch）。 */
+    queueSwitch = false,
   ): Promise<void> {
     const q = this.queues.get(deviceId);
     const player = this.players.get(deviceId);
@@ -2679,6 +2760,7 @@ export class QueueController extends EventEmitter {
     //    (dlna_manager.dart 的 probeSkips >= _queue.length),服务端此前缺失。
     const skipLimit = Math.max(1, q.items.length);
     let skips = 0;
+    let currentUncertain = false;
     let item = q.currentIndex >= 0 ? q.items[q.currentIndex] : undefined;
     while (item) {
       // 可播性裁决可能走网络探测(在线直链复核 / 优选换行);一旦某条链路挂死,
@@ -2687,13 +2769,22 @@ export class QueueController extends EventEmitter {
       // 2026-12-17(换源预算 6s→15s):外层必须 > 内部换源预算 + 起播前完整性预检(waitMs≤9s),
       // 否则 15s 换源还没跑完就被外层按「未知即放行」截断,又回到「宽容尾巴→真实出流 404→跳歌」。
       // 取 25s = 15s 换源 + 9s 预检余量 + 1s 抖动;不用 45s 是避免投屏设备(10~15s 超时)提前断连。
+      let judgeTimedOut = false;
       const verdict = await withTimeout(
         this.judgePlayable(item, deviceId),
         25_000,
         `${deviceId} judgePlayable(${item.songId})`,
-        () => "play" as const,
+        () => {
+          judgeTimedOut = true;
+          return "play" as const;
+        },
       );
-      if (verdict === "play") break;
+      if (verdict === "play") {
+        currentUncertain = judgeTimedOut || this.judgeUncertain.has(item.songId);
+        this.judgeUncertain.delete(item.songId);
+        break;
+      }
+      this.judgeUncertain.delete(item.songId);
 
       if (skips >= skipLimit) {
         log.warn(`[QueueController][playCurrent] ${deviceId}: 整队无源(已跳过 ${skips} 首),停止推进`);
@@ -2847,20 +2938,31 @@ export class QueueController extends EventEmitter {
         : undefined;
       // MA 预灌：把当前曲之后 N 首一并交给 player（其它协议忽略该字段）。
       // 目的：MA 队列永不空 ⇒ flow 不断 ⇒ AirPlay 桥不销毁（11.8s → 291ms）。
-      const preloadItems = this.preloadItemsFor(q);
+      // 但当前曲只是「未知即放行/宽容尾巴」时禁止预灌，并让 MA 用 REPLACE 清空尾部：
+      // 当前曲真实出流可能 404，MA 会自己跳到下一首，而 MF 仍显示当前曲（2026-12-22 错位）。
+      const preloadItems = currentUncertain ? [] : this.preloadItemsFor(q);
+      if (currentUncertain) {
+        log.info(
+          `[QueueController][preload] ${playerId}: 当前曲 ${fullItem.songId} 为宽容尾巴/未知放行`
+          + ` ⇒ 关闭 MA 预灌并清尾部，避免出流失败后 MA 自跳到下一首`,
+        );
+      }
       log.debug(
         `[QueueController][preload] ${playerId} mode=${q.playMode} idx=${q.currentIndex}/${q.items.length}`
         + ` shuffle=${q.shufflePos ?? -1}/${q.shuffleLen ?? -1}/${(q.shuffleOrder || []).length}`
         + ` -> ${preloadItems.length} 首`,
       );
-      const castOpts = (manual || nextSongId || resolvedRowId || preloadItems.length > 0)
+      const castOpts = (manual || nextSongId || resolvedRowId || preloadItems.length > 0 || currentUncertain || queueSwitch)
         ? {
             ...(manual ? { manual: true } : {}),
             ...(nextSongId ? { nextSongId } : {}),
             ...(resolvedRowId ? { resolvedRowId } : {}),
             ...(preloadItems.length > 0 ? { preloadItems } : {}),
+            ...(currentUncertain ? { isolateCurrent: true } : {}),
+            ...(queueSwitch ? { queueSwitch: true } : {}),
           }
         : undefined;
+      const preCastMaSongId = this.lastMediaSongId.get(deviceId) || "";
       const { mediaUri } = (await withTimeout(
         player.playMedia(fullItem, baseUrl, castStartMs, castOpts),
         castTimeoutMs,
@@ -2875,11 +2977,49 @@ export class QueueController extends EventEmitter {
       log.debug(`[QueueController][cast] ${playerId} 完成 ${Date.now() - castT0}ms sourceWaitMs=${srcWaitMs} sourceReady=true mediaUri=${mediaUri}`);
       // cast 命令已送达 → 断开连续失败链(下面的 catch 才计失败)。
       this.castFailStreak.delete(deviceId);
+      // 起播后对账（2026-12-22 240 全屋《黄梅戏》显示/《喜欢你》出声）：
+      // MA 可能在当前曲出流失败时自己跳到队列更后面的曲目（预灌项或旧尾部）。
+      // cast 返回后立刻读一次 MA 实际 mediaSongId；如果已经前移到更后面的曲目，
+      // 采纳它的位置并同步前端，而不是继续按原曲写历史/等 tracker 3 分钟后才纠正。
+      const preloadIds = new Set(preloadItems.map((it) => it.songId).filter(Boolean));
+      if (currentUncertain || preloadIds.size > 0) {
+        const reconciled = await this.reconcileMaAfterCast(
+          deviceId,
+          q,
+          fullItem.songId,
+          preCastMaSongId,
+          preloadIds,
+        );
+        if (reconciled) {
+          const actualItem = q.items[reconciled.adoptedIndex];
+          log.warn(
+            `[QueueController][playCurrent] ${playerId}: 起播后 MA 实际曲目已前移`
+            + ` requested=${fullItem.songId} actual=${reconciled.actualSongId}`
+            + ` idx=${reconciled.adoptedIndex}，已采纳实际位置`,
+          );
+          this.sourceReadyAt.set(deviceId, Date.now());
+          if (q.ownerUserId && reconciled.actualSongId && actualItem?.kind !== "study") {
+            recordPlay(q.ownerUserId, reconciled.actualSongId, { trigger: "cast" });
+          }
+          this.appliedSpeed.set(deviceId, getPlaybackSpeed(deviceId));
+          ctrl.armOptimisticTimeout?.(playerId);
+          this.queueClock.set(deviceId, {
+            songId: reconciled.actualSongId,
+            atMs: Date.now(),
+            baseSec: 0,
+          });
+          ctrl.resetTracker(playerId);
+          resetDrainPreheat(deviceId);
+          return;
+        }
+      }
       // 播放历史由服务端出流记录(用户 2026-12-21 纠偏:不采信设备侧进度上报)。
       // 投屏/群组由服务端把流推出去(cast 成功)时按队列归属记一条;出流那一刻就知道
       // 「出了哪首歌给哪个用户」,无需等设备回报位置/时长。10min 去重窗口由 recordPlay
       // 吸收 seek 重投 / 恢复重投 / 预取后正式播放等重复出流。学习音频不写音乐历史。
-      if (q.ownerUserId && fullItem.songId && fullItem.kind !== "study") {
+      // 宽容尾巴/未知放行的当前曲可能实际 404（MA 不会出流）：不在这里提前写它的历史，
+      // 等 /rest/stream 真正出流时由出流侧记录实际播放的那一首。
+      if (!currentUncertain && q.ownerUserId && fullItem.songId && fullItem.kind !== "study") {
         recordPlay(q.ownerUserId, fullItem.songId, { trigger: "cast" });
       }
       // 记下本次出流实际编码用的倍速（恢复播放时据此判断要不要重投，见 transport(play)）。
@@ -3069,6 +3209,11 @@ export class QueueController extends EventEmitter {
       } else {
         this.rebuildShuffle(q, { keepCurrent: true });
       }
+    } else {
+      // 顺序/单曲模式或单曲队列:清掉旧洗牌序列,避免之后切 shuffle 时误用旧下标/旧游标。
+      q.shuffleOrder = undefined;
+      q.shufflePos = undefined;
+      q.shuffleLen = 0;
     }
     q.isActive = true;
     q.ended = false;
@@ -3283,7 +3428,8 @@ export class QueueController extends EventEmitter {
     this.setQueue(playerId, items, idx, baseUrl, contentContext, ownerUserId, freshShuffle);
     if (!this.advancing.has(playerId)) {
       this.advancing.add(playerId);
-      try { await this.playCurrent(playerId, baseUrl, startPositionMs); }
+      // 整队切换：第 7 参 queueSwitch=true，让 MA 起播前先清空旧队列与音频缓存。
+      try { await this.playCurrent(playerId, baseUrl, startPositionMs, "direct", false, "forward", true); }
       finally { this.advancing.delete(playerId); }
       this.schedulePreProbe(playerId); this.schedulePrefetch(playerId);
     }
@@ -3335,10 +3481,34 @@ export class QueueController extends EventEmitter {
   setPlayMode(playerId: string, mode: PlayMode): void {
     playerId = stripPlayerPrefix(playerId);
     const q = this.queues.get(playerId); if (!q) return;
+    const wasShuffle = q.playMode === "shuffle";
     q.playMode = mode;
-    // 切到 shuffle 时旧序列可能为空/过期(此前只在推进时惰性重建)→ 先物化,
-    // 否则紧随其后的预探测在 shuffle 分支拿空序列扫 0 个位置。
-    this.ensureShuffleForLookahead(q);
+    if (mode === "shuffle") {
+      const hasUsable =
+        Array.isArray(q.shuffleOrder) && q.shuffleOrder.length === q.items.length && q.shuffleLen === q.items.length;
+      if (!wasShuffle || !hasUsable) {
+        // 切到 shuffle:按当前曲锚定重算,不复用旧序列/旧游标(文档 3.4/line 519)。
+        if (q.items.length > 0) {
+          this.rebuildShuffle(q, { keepCurrent: q.currentIndex >= 0 });
+          if (q.currentIndex < 0) {
+            q.currentIndex = q.shuffleOrder?.[0] ?? 0;
+            q.shufflePos = 0;
+          }
+        } else {
+          q.shuffleOrder = undefined;
+          q.shufflePos = undefined;
+          q.shuffleLen = 0;
+        }
+      } else {
+        // 已是 shuffle 且序列可用:保持既有序列(仅补缺失/过期)。
+        this.ensureShuffleForLookahead(q);
+      }
+    } else {
+      // 离开 shuffle:清空序列,避免下次切回复用旧游标/跨队列同长度误用。
+      q.shuffleOrder = undefined;
+      q.shufflePos = undefined;
+      q.shuffleLen = 0;
+    }
     this.persist(playerId);
     this.emit("queue_changed", playerId, this.snapshot(playerId));
     // 改播放模式 → 窗口位置整体重算。**重算 ≠ 重探**:已探过的曲直接复用缓存,

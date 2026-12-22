@@ -5,7 +5,7 @@
 //   - 关键词配置同步(configSchema.keywords text-list,| 表示别名 OR,首词为显示名);
 //   - 实时命中歌单(排除系统歌单 / 关键词漫游歌单,只匹配 kind='music');
 //   - 计数缓存(共享集合 = 公开 + 导入/插件歌单;当前用户视图叠加本人私有歌单);
-//   - 每个关键词每日一份去重随机动态漫游歌单(pl-kw-<keywordId>,≤1000 首,当日幂等,
+//   - 每个关键词每日一份去重随机动态漫游歌单(pl-kw-<keywordId>,≤配置歌曲总数,当日幂等,
 //     漏跑/新关键词首次访问懒生成);
 //   - 当日封面(从命中歌单随机抽一张,回退歌单首曲封面,再回退 null);
 //   - 首页「关键词」分区(recommendLocal,走 /v1/local-recommend 链路)。
@@ -22,7 +22,12 @@ import { resolveCoverFile, firstPlayableCoverRef } from "../playlistCover.js";
 import { todayStr } from "./shared.js";
 import { SCHEDULE_FIELDS } from "./scheduleFields.js";
 import { smartShuffleApi, smartShuffleAdmin } from "../pluginAccess.js";
-import { listActiveUserIds, markUserPlaylistState } from "../smartShuffle/userPlaylists.js";
+import {
+  isUserPlaylistFreshToday,
+  listActiveUserIds,
+  markUserPlaylistState,
+  readUserPlaylistState,
+} from "../smartShuffle/userPlaylists.js";
 import { listDeclaredLogicalIds } from "../smartShuffle/identity.js";
 
 const log = createLogger("KEYWORD-ROAM");
@@ -31,7 +36,9 @@ export const KEYWORD_ROAM_PLUGIN_ID = "keyword-roam";
 /** 动态漫游歌单在 playlists.source_plugin 上的归属标记(隐藏过滤依据)。 */
 export const KEYWORD_ROAM_SOURCE_PLUGIN = "keyword-roam";
 export const KEYWORD_ROAM_PLAYLIST_PREFIX = "pl-kw-";
-export const KEYWORD_ROAM_MAX_SONGS = 1000;
+// 歌曲总数默认 500,可经插件配置 count 覆盖(1~2000)。
+export const DEFAULT_SONG_COUNT = 500;
+export const MAX_SONG_COUNT = 2000;
 export const DEFAULT_HOME_COUNT = 6;
 export const MAX_HOME_COUNT = 50;
 export const DEFAULT_KEYWORDS = [
@@ -228,6 +235,7 @@ export interface KeywordRoamConfig {
   keywords: ParsedKeyword[];
   homeCount: number;
   sortOrder: number;
+  count: number;
   enabled: boolean;
 }
 
@@ -257,7 +265,10 @@ export function getKeywordRoamConfig(): KeywordRoamConfig {
     Number.isFinite(hcRaw) && hcRaw > 0 ? Math.min(hcRaw, MAX_HOME_COUNT) : DEFAULT_HOME_COUNT;
   const soRaw = parseInt(String(cfg.sortOrder), 10);
   const sortOrder = Number.isFinite(soRaw) && soRaw > 0 ? soRaw : 30;
-  return { keywords, homeCount, sortOrder, enabled: !!row?.enabled };
+  const cntRaw = parseInt(String(cfg.count), 10);
+  const count =
+    Number.isFinite(cntRaw) && cntRaw >= 1 ? Math.min(cntRaw, MAX_SONG_COUNT) : DEFAULT_SONG_COUNT;
+  return { keywords, homeCount, sortOrder, count, enabled: !!row?.enabled };
 }
 
 export function isKeywordRoamEnabled(): boolean {
@@ -658,7 +669,11 @@ function pickDailyCover(matched: PlaylistLiteRow[]): PickedCover {
 
 /**
  * 旧全局共享 pl-kw-* 行迁移:直接删除(不做只读兜底),之后按用户懒生成/每日生成衔接。
- * 仅删除 plugin_logical_id 为空且(source_plugin='keyword-roam' 或 id 以 pl-kw- 开头)的行。
+ * 仅删除真正的 keyword-roam 旧共享行:
+ *   - source_plugin = 'keyword-roam';或
+ *   - 无来源插件/无 source_url 且 id 以 pl-kw- 开头(极老版本遗留)。
+ * 绝不能只按 id 前缀删:外置插件(如 go-music-dl 关键词入库)也使用 pl-kw-<平台>-<id>
+ * 作为普通歌单 id,误删会导致这些歌单及其被类合抽中的封面一起消失。
  */
 export function migrateLegacySharedKeywordRoam(): number {
   try {
@@ -666,7 +681,10 @@ export function migrateLegacySharedKeywordRoam(): number {
       .prepare(
         `SELECT id FROM playlists
          WHERE COALESCE(plugin_logical_id, '') = ''
-           AND (COALESCE(source_plugin, '') = ? OR id LIKE ?)`,
+           AND (
+             COALESCE(source_plugin, '') = ?
+             OR (id LIKE ? AND COALESCE(source_plugin, '') = '' AND COALESCE(source_url, '') = '')
+           )`,
       )
       .all(KEYWORD_ROAM_SOURCE_PLUGIN, `${KEYWORD_ROAM_PLAYLIST_PREFIX}%`) as { id: string }[];
     if (rows.length === 0) return 0;
@@ -702,6 +720,18 @@ function sharedCoverFile(row: KeywordRow): string | null {
   return null;
 }
 
+/** 当日已存封面是否仍可用:指向的命中歌单必须还存在,且至少有一条可解析封面线索。 */
+function isStoredKeywordCoverUsable(row: KeywordRow, matched: PlaylistLiteRow[]): boolean {
+  if (!row.cover_playlist_id) return matched.length === 0; // 无命中才允许保持空封面
+  try {
+    const exists = sqlite.prepare("SELECT 1 AS ok FROM playlists WHERE id = ?").get(row.cover_playlist_id);
+    if (!exists) return false;
+  } catch {
+    return false;
+  }
+  return !!row.cover_ref || !!sharedCoverFile(row);
+}
+
 /**
  * 刷新/读取关键词共享元数据(共享计数 + 当日封面 + cover_date)。
  * 不批量生成任何用户副本;cover_date 只标识共享封面/计数刷新日期,不再作为每用户幂等判据。
@@ -716,7 +746,9 @@ export function refreshKeywordSharedMeta(
   const parsed = parseKeywordRaw(row.keyword_raw);
   const matched = parsed ? queryMatchingPlaylists(parsed, { sharedOnly: true }) : [];
   const songIds = collectDistinctSongIds(matched.map((m) => m.id));
-  const needRefresh = !!opts?.force || row.cover_date !== dateStr;
+  // 同日也校验已存封面:命中歌单被删除/封面失效时立即重抽,避免整个当天一直缺封面。
+  const storedCoverUsable = isStoredKeywordCoverUsable(row, matched);
+  const needRefresh = !!opts?.force || row.cover_date !== dateStr || !storedCoverUsable;
   if (!needRefresh) {
     const cover: PickedCover = {
       ref: row.cover_ref || null,
@@ -794,12 +826,17 @@ export function ensureKeywordRoam(
   const matched = shared?.matched || [];
   const matchedCount = matched.length;
 
+  // 配置歌曲总数(变更时即使当天已生成也重建,保证设置立即生效)
+  const desiredCount = getKeywordRoamConfig().count;
+  const prevState = readUserPlaylistState(logicalId, uid);
+  const countChanged = !!prevState && Number(prevState.target_count || 0) !== desiredCount;
+
   // 每用户幂等状态原子占位
   const claim = sqlite.transaction(() => {
     const st = sqlite
       .prepare("SELECT * FROM keyword_roam_user_state WHERE keyword_id = ? AND user_id = ? AND date_str = ?")
       .get(row0.id, uid, dateStr) as KeywordRoamUserStateRow | undefined;
-    if (st && !opts?.force) return { claimed: false, state: st };
+    if (st && !opts?.force && !countChanged) return { claimed: false, state: st };
     sqlite
       .prepare(
         `INSERT INTO keyword_roam_user_state (keyword_id, user_id, date_str, playlist_id, generated_at)
@@ -843,7 +880,7 @@ export function ensureKeywordRoam(
     }
 
     const allSongs = shared?.songIds || collectDistinctSongIds(matched.map((m) => m.id));
-    const picked = shuffle(allSongs).slice(0, KEYWORD_ROAM_MAX_SONGS);
+    const picked = shuffle(allSongs).slice(0, desiredCount);
     const meta = loadSongMeta(picked);
     const items = picked.map((sid, i) => ({
       entryKey: `${sid}#${i}`,
@@ -916,7 +953,7 @@ export function ensureKeywordRoam(
         startedAt: now,
         completedAt: now,
         lastGeneratedAt: now,
-        targetCount: KEYWORD_ROAM_MAX_SONGS,
+        targetCount: desiredCount,
         partial: false,
       });
     } catch {
@@ -1095,7 +1132,7 @@ export function recommendLocalKeywords(): { channels: KeywordChannel[] } {
         }
       }
       // 只返回逻辑 id 与共享计数/封面;不批量生成用户副本(首次播放/详情按 actor 懒生成)。
-      const songCount = Math.min(KEYWORD_ROAM_MAX_SONGS, Number(cur.song_count || 0));
+      const songCount = Math.min(cfg.count, Number(cur.song_count || 0));
       if (songCount <= 0) continue;
       playlists.push({
         id: roamPlaylistIdFor(cur.id),
@@ -1155,7 +1192,7 @@ export function recommendLocalKeywordsFull(): { channels: KeywordChannel[] } {
         id: roamPlaylistIdFor(cur.id),
         name: cur.keyword_display,
         coverArt: cur.cover_ref || null,
-        songCount: Math.min(KEYWORD_ROAM_MAX_SONGS, counts.songCount),
+        songCount: Math.min(cfg.count, counts.songCount),
         playlistCount: counts.playlistCount,
         imported: true,
         kind: "keyword",
@@ -1233,6 +1270,7 @@ export const keywordRoamManifest: PluginManifest = {
   defaultEnabled: true,
   playlistPolicy: "user-scoped",
   configSchema: [
+    { key: "count", label: "歌曲总数", type: "number", default: DEFAULT_SONG_COUNT, help: "每个类合歌单漫游歌单的歌曲总数量(1~2000,默认 500)" },
     {
       key: "keywords",
       label: "类合歌单列表",
@@ -1270,7 +1308,7 @@ Virtual keyword tags derived from playlist names: any music playlist whose name 
 
 ### How it works
 1. The \`keywords\` config is a \`text-list\` (one keyword per line, \`|\` means OR aliases, e.g. \`流行|POP\`). The first alias is the display name.
-2. Daily job (\`runDailyJob\`): syncs keywords, recomputes cached playlist/song counts, and rebuilds one deduplicated random roam playlist per keyword (\`pl-kw-<keywordId>\`, at most 1000 songs; lazily generated on first access if missed).
+2. Daily job (\`runDailyJob\`): syncs keywords, recomputes cached playlist/song counts, and rebuilds one deduplicated random roam playlist per keyword (\`pl-kw-<keywordId>\`, capped at the configured song count, default 500, 1–2000; lazily generated on first access if missed).
 3. A daily cover is picked randomly from the keyword's matching playlists (falls back to the first song cover, then to the placeholder).
 4. \`recommendLocal()\` returns a home channel named "类合歌单" with one playlist-style card per merged playlist (ordered by config order, limited by \`homeCount\`, cards with 0 matches hidden).
 
@@ -1279,6 +1317,10 @@ Virtual keyword tags derived from playlist names: any music playlist whose name 
 - Visibility: public + imported/plugin playlists are shared; your own private playlists are added only to your own view.
 - Disabling the plugin hides keyword entries and stops updating roam playlists (existing playlists are kept).`,
       fields: {
+        count: {
+          label: "Song count",
+          help: "Total number of songs in each merged playlist roam (1–2000, default 500).",
+        },
         keywords: {
           label: "Merged playlists",
           help: "One entry per line; use | for aliases (e.g. 流行|POP matches playlists containing either word). The first word is the display name; row order is the display order on Home and Styles (use the up/down buttons to reorder).",
@@ -1312,7 +1354,7 @@ Virtual keyword tags derived from playlist names: any music playlist whose name 
 ### 处理逻辑
 1. 配置 \`keywords\`(text-list,一行一个类合歌单)同步进 keywords 表,数组顺序即显示顺序;
 2. 实时按歌单名匹配(仅 \`kind='music'\`,排除今日推荐/本地推荐/今日漫游/随机歌曲等系统歌单与类合歌单漫游歌单自身);共享集合 = 公开 + 导入/插件歌单,当前用户视图再叠加自己的私有歌单;
-3. 每日任务:重算计数缓存 → 每个类合歌单生成/重建当日动态漫游歌单(跨歌单按 song_id 去重后随机,上限 1000 首,当日幂等,漏跑/新类合歌单首次访问懒生成)→ 随机抽一张命中歌单封面作为当日封面(回退首曲封面,再回退占位图);
+3. 每日任务:重算计数缓存 → 每个类合歌单生成/重建当日动态漫游歌单(跨歌单按 song_id 去重后随机,按配置「歌曲总数」截断,默认 500 首/1~2000,当日幂等,漏跑/新类合歌单首次访问懒生成)→ 随机抽一张命中歌单封面作为当日封面(回退首曲封面,再回退占位图);
 4. \`recommendLocal()\` 输出首页「类合歌单」分区:按配置顺序取前 \`homeCount\` 个有命中的类合歌单,每个类合歌单一张歌单样式卡片(封面为当日封面,点播放 = 随机漫游,点卡片进入 = 命中歌单列表)。
 
 ### 说明
@@ -1333,6 +1375,14 @@ export const keywordRoamPlugin: any = {
   },
   // 身份注册钩子:声明本插件负责的用户级逻辑歌单(核心身份注册表/统一 resolver 使用;
   // 核心不硬编码 pl-kw- 前缀)。已安装插件(含停用)仍可识别既有逻辑 id。
+  // 读路径新鲜度:配置歌曲总数变化时视为不新鲜,触发按新数量重建。
+  isUserPlaylistFresh(logicalId: string, userId: string, nowMs?: number): boolean {
+    const uid = String(userId || "").trim();
+    if (!uid || !keywordIdFromRoamId(logicalId)) return false;
+    const st = readUserPlaylistState(logicalId, uid);
+    if (st && Number(st.target_count || 0) !== getKeywordRoamConfig().count) return false;
+    return isUserPlaylistFreshToday(logicalId, uid, nowMs);
+  },
   isDeclaredUserPlaylist(logicalId: string): boolean {
     // 仅声明逻辑 id;物理副本 id `<logical>:<userId>` 交由统一归一逻辑(identity.toLogicalPlaylistId)。
     if (String(logicalId || "").includes(":")) return false;

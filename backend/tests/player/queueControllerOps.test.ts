@@ -1388,3 +1388,99 @@ describe("shuffle 增量维护:删歌 key 重映射 / 加歌插游标后 / 跳�
     expect(order.every((v) => Number.isInteger(v) && v >= 0 && v < q.items.length)).toBe(true);
   });
 });
+
+// 2026-12-22 240 全屋错位（显示《黄梅戏》、出声《喜欢你》）回归：
+//   ① 宽容尾巴当前曲关闭 MA 预灌并 isolateCurrent；
+//   ② 起播后若 MA 实际已前移到下一首，立即采纳位置而不是继续显示旧曲；
+//   ③ cast 之前读到的旧 MA mediaSongId 不得被误采纳。
+describe("MA 起播错位防护（宽容尾巴隔离 + 起播后对账）", () => {
+  it("判官宽容尾巴放行 → 标记 uncertain；确定无源/可播不标记", async () => {
+    const { any } = mkQC("d1", { raw: true });
+    seedSong("judge-u");
+    H.resolvedRow = { row: null, definitive: false, reason: "网络抖动" };
+    H.cachedPlayability = null;
+    await expect(any.judgePlayable({ songId: "judge-u" })).resolves.toBe("play");
+    expect(any.judgeUncertain.has("judge-u")).toBe(true);
+    any.judgeUncertain.clear();
+    H.resolvedRow = { row: { id: "judge-u" } };
+    await expect(any.judgePlayable({ songId: "judge-u" })).resolves.toBe("play");
+    expect(any.judgeUncertain.has("judge-u")).toBe(false);
+  });
+
+  it("宽容尾巴当前曲：不生成预灌、castOpts 带 isolateCurrent", async () => {
+    H.maBackend = true;
+    try {
+      const captured: Any[] = [];
+      const player = mkPlayer("dlna:d1", {
+        playMedia: vi.fn(async (item: Any, _base?: string, _start?: number, opts?: Any) => {
+          captured.push({ item, opts });
+          return { mediaUri: "uri:d1" };
+        }),
+      });
+      const { any } = mkQC("d1", { player });
+      any.judgeUncertain.add("s1");
+      any.preloadItemsFor = vi.fn(() => [
+        { songId: "s2", title: "t2", mime: "audio/mpeg", duration: 200 },
+      ]);
+      await any.playCurrent("d1", "http://b");
+      expect(any.preloadItemsFor).not.toHaveBeenCalled();
+      expect(captured).toHaveLength(1);
+      expect(captured[0].opts).toMatchObject({ isolateCurrent: true });
+      expect(captured[0].opts.preloadItems).toBeUndefined();
+    } finally {
+      H.maBackend = false;
+    }
+  });
+
+  it("cast 返回后 MA 实际已前移到预灌下一首 → 采纳实际位置、不重投", async () => {
+    H.maBackend = true;
+    try {
+      const player = mkPlayer("dlna:d1", {
+        pollState: vi.fn(async () => ({
+          playerId: "dlna:d1",
+          playbackState: PlaybackState.PLAYING,
+          position: 0.2,
+          duration: 200,
+          mediaSongId: "s2",
+          updatedAt: Date.now(),
+        })),
+      });
+      const { any } = mkQC("d1", { player });
+      any.preloadItemsFor = vi.fn(() => [
+        { songId: "s2", title: "t2", mime: "audio/mpeg", duration: 200 },
+      ]);
+      await any.playCurrent("d1", "http://b");
+      const q = any.queues.get("d1");
+      expect(q.currentIndex).toBe(1);
+      expect(player.playMedia).toHaveBeenCalledTimes(1);
+    } finally {
+      H.maBackend = false;
+    }
+  });
+
+  it("cast 前读到的旧 MA mediaSongId 不采纳（避免手动切歌时误跳回旧曲）", async () => {
+    H.maBackend = true;
+    try {
+      const player = mkPlayer("dlna:d1", {
+        pollState: vi.fn(async () => ({
+          playerId: "dlna:d1",
+          playbackState: PlaybackState.PLAYING,
+          position: 10,
+          duration: 200,
+          mediaSongId: "s3",
+          updatedAt: Date.now(),
+        })),
+      });
+      const { any } = mkQC("d1", { player });
+      any.lastMediaSongId.set("d1", "s3");
+      any.preloadItemsFor = vi.fn(() => [
+        { songId: "s2", title: "t2", mime: "audio/mpeg", duration: 200 },
+      ]);
+      await any.playCurrent("d1", "http://b");
+      const q = any.queues.get("d1");
+      expect(q.currentIndex).toBe(0);
+    } finally {
+      H.maBackend = false;
+    }
+  });
+});

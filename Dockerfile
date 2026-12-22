@@ -93,13 +93,14 @@ ARG GIT_COMMIT=unknown
 # 故运行时用 ffmpeg-static 即可,无需系统 ffmpeg。
 # V8 旧生代上限:240 实测主进程堆 used 仅 41MB,而默认上限(约物理内存一半)
 # 让 V8 认为堆很宽裕 → 延迟回收、不压紧 256KB 页,anon 长期停在 192MB。
-# 压到 160MB 后 V8 会更早触发增量/全量 GC,把空闲页还给 OS。子进程
-# (airplay/sendspin)继承同一上限,与其 96MB 实测 RSS 相比仍有余量。
+# 压到 160MB 后 V8 会更早触发增量/全量 GC,把空闲页还给 OS;但 2026-12-22
+# 240 实测 160MB 下主进程堆触顶 OOM 自动重启,默认放宽到 180MB。
+# 批量子进程由 batch/runner.ts 单独改写为 384MB,不受此默认值影响。
 ENV NODE_ENV=production \
     PORT=46400 \
     TZ=Asia/Shanghai \
     UV_USE_IO_URING=0 \
-    NODE_OPTIONS=--max-old-space-size=160 \
+    NODE_OPTIONS=--max-old-space-size=180 \
     PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     APP_VERSION=${APP_VERSION} \

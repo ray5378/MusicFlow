@@ -170,10 +170,10 @@ app.post("/v1/play", async (c) => {
       playerId: isCastPeer(parsed) ? parsed.id : peerId,
       contentContext: `playlist:${logicalPlaylistId}`,
       baseUrl,
-      // 阶段 5 精确补齐:起播后的版本号,补齐前校验队列没被用户改动过。
-      expectedRev: snap?.revision,
-      // 阶段 4B:按发起用户解析到本人物理副本,匹配只作用于本人副本并写高优先级 job。
-      actorUserId: user?.id ?? null,
+      // 阶段 5 精确补齐:起播后的版本号,补齐前校验队列没被用户改动过(本机用 queue_rev)。
+      expectedRev: isCastPeer(parsed) ? snap?.revision : ((localSnap as any)?.queueRev),
+      // 阶段 4B:按队列归属 actor 解析本人物理副本(跨用户向他人队列增量加歌时沿用队列 owner)。
+      actorUserId: actorUserId ?? null,
       priority: 10,
     }).catch((e: any) => log.warn(`歌单 ${logicalPlaylistId} 自动匹配触发失败`, { err: e?.message || e }));
   }

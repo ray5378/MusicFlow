@@ -16,6 +16,7 @@ import {
   markUserPlaylistState,
 } from "../../../src/services/smartShuffle/userPlaylists.js";
 import { scheduleHomeCardGeneration } from "../../../src/services/smartShuffle/homeFixedCards.js";
+import { saveSnapshot } from "../../../src/services/smartShuffle/snapshots.js";
 
 const UID = "u-ensure";
 const LOGICAL_A = "pl-ensure-a";
@@ -230,5 +231,72 @@ describe("用户级副本 ensure:请求级共享 deadline 与生成状态", () =
       UID,
       expect.objectContaining({ type: "playlist:generated", playlistId: LOGICAL_A }),
     );
+  });
+
+  it("生成器慢于 deadline:请求按时返回 timeout,后台完成后 WS 通知", async () => {
+    registerPlugin(manifest(PLUGIN_A, [LOGICAL_A]), {
+      async generateForUser() {
+        await new Promise((r) => setTimeout(r, 120));
+        createCopy(LOGICAL_A, ["es-1"]);
+        return { status: "ready" };
+      },
+    });
+    enablePlugin(PLUGIN_A);
+    const t0 = Date.now();
+    const r = await ensureUserPlaylist(LOGICAL_A, UID, { deadline: Date.now() + 30 });
+    expect(Date.now() - t0).toBeLessThan(100);
+    expect(r.ok).toBe(false);
+    expect(r.reason).toBe("timeout");
+    await vi.waitFor(() => {
+      expect(sendToUserMock).toHaveBeenCalledWith(
+        UID,
+        expect.objectContaining({ type: "playlist:generated", playlistId: LOGICAL_A }),
+      );
+    }, { timeout: 1500 });
+  });
+
+  it("外置无生成钩子:有最新快照时按 actor 从快照懒物化副本", async () => {
+    const now = new Date().toISOString();
+    sqlite
+      .prepare("INSERT INTO songs (id, title, artist, album, duration, path, suffix, type, kind, created_at) VALUES (?,?,?,?,?,?,?,?,?,?)")
+      .run("es-2", "Song 2", "Artist 2", "Album", 180, "l:src:/tmp/es-2.mp3", "mp3", "local", "music", now);
+    registerPlugin(manifest(PLUGIN_A, [LOGICAL_A]), {});
+    enablePlugin(PLUGIN_A);
+    saveSnapshot(LOGICAL_A, {
+      name: "外置日推快照",
+      comment: "snapshot",
+      items: [
+        { songId: "es-1", entryKey: "e:1", artist: "Artist" },
+        { songId: "es-2", entryKey: "e:2", artist: "Artist 2" },
+      ],
+      snapshotDate: "2026-12-21",
+    });
+
+    const r = await ensureUserPlaylist(LOGICAL_A, UID);
+    expect(r.ok).toBe(true);
+    expect(r.generated).toBe(true);
+    expect(r.partial).toBe(false);
+    const pid = physicalPlaylistId(LOGICAL_A, UID);
+    expect(r.physicalId).toBe(pid);
+    const row = sqlite.prepare("SELECT * FROM playlists WHERE id = ?").get(pid) as any;
+    expect(row.owner_id).toBe(UID);
+    expect(row.plugin_logical_id).toBe(LOGICAL_A);
+    expect(row.source_plugin).toBe(PLUGIN_A);
+    const songs = sqlite.prepare("SELECT song_id FROM playlist_songs WHERE playlist_id = ? ORDER BY position").all(pid) as any[];
+    expect(songs.map((s) => s.song_id).sort()).toEqual(["es-1", "es-2"]);
+    const st = readUserPlaylistState(LOGICAL_A, UID);
+    expect(st.status).toBe("ready");
+    expect(st.partial).toBe(0);
+    expect(st.target_count).toBe(2);
+  });
+
+  it("外置无生成钩子且无快照:仍返回 no_generator", async () => {
+    registerPlugin(manifest(PLUGIN_A, [LOGICAL_A]), {});
+    enablePlugin(PLUGIN_A);
+    const r = await ensureUserPlaylist(LOGICAL_A, UID);
+    expect(r.ok).toBe(false);
+    expect(r.reason).toBe("no_generator");
+    const cnt = (sqlite.prepare("SELECT COUNT(*) AS n FROM playlists WHERE plugin_logical_id = ?").get(LOGICAL_A) as any).n;
+    expect(cnt).toBe(0);
   });
 });

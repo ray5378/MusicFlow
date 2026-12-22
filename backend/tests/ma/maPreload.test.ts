@@ -110,4 +110,16 @@ describe("MA 预灌投递", () => {
     });
     expect(playCmd()).toHaveLength(1);
   });
+
+  it("isolateCurrent ⇒ 只发 REPLACE 一条且不带预灌（宽容尾巴当前曲防 MA 自跳下一首）", async () => {
+    await newPlayer().playMedia(item("X"), "http://mf.local:46400", 0, {
+      preloadItems: [item("Y"), item("Z")],
+      isolateCurrent: true,
+    });
+    const cmds = playCmd();
+    expect(cmds).toHaveLength(1);
+    expect(cmds[0].args).toMatchObject({ queue_id: "syncgroup_x", option: "replace" });
+    expect(urlOf(cmds[0].args.media)).toBe("http://mf.local:46400/rest/membuf/tok-X");
+    expect(cmds.some((c) => c.args.option === "replace_next")).toBe(false);
+  });
 });

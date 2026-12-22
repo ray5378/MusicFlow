@@ -354,6 +354,11 @@ app.get("/v1/playlists/:id/export", permMiddleware(PERM.PLAYLIST_IMPORT), (c) =>
   const playlist = db.select().from(playlists).where(eq(playlists.id, id)).get();
   if (!playlist) return c.json(apiError(BusinessErrorCode.NOT_FOUND, "errors.playlist.notFound"), apiErrorStatus(BusinessErrorCode.NOT_FOUND));
   if (playlist.ownerId !== user?.id && !user?.isAdmin) return c.json(apiError(BusinessErrorCode.FORBIDDEN, "errors.user.exportForbidden"), 403);
+  // export-all 已统一排除插件托管用户副本;单歌单 export 同样拦截,保持口径一致。
+  // 副本内容受插件托管,次日/下次刷新覆盖,导出无持久意义且与 export-all 行为不一致。
+  if (playlist.pluginLogicalId) {
+    return c.json(apiError(BusinessErrorCode.INVALID_PARAM, "errors.playlist.notFound"), apiErrorStatus(BusinessErrorCode.INVALID_PARAM));
+  }
   const exported = syncApi()?.exportPlaylistEntries(id);
   if (!exported) return c.json(apiError(BusinessErrorCode.UNAVAILABLE, "errors.playlist.syncNotEnabled"), apiErrorStatus(BusinessErrorCode.UNAVAILABLE));
   const { name, tracks } = exported;
@@ -785,8 +790,11 @@ app.post("/v1/playlist/:id/auto-match", permMiddleware(PERM.PLAYLIST_IMPORT), as
   const resolved = await resolvePlaylistForActor(id, user?.id ?? null, { allowAdminRead: !!user?.isAdmin });
   const playlist = resolved.ok ? resolved.row : null;
   if (!playlist) return resolvePlaylistFailure(c, resolved);
-  if (playlist.ownerId !== user?.id && !user?.isAdmin) {
-    return c.json(apiError(BusinessErrorCode.FORBIDDEN, "errors.playlist.modifyForbidden"), apiErrorStatus(BusinessErrorCode.FORBIDDEN));
+  if (playlist.ownerId !== user?.id) {
+    // 管理员对他人插件副本只读审计:不允许触发会改写副本的自动匹配。
+    if (playlist.pluginLogicalId || !user?.isAdmin) {
+      return c.json(apiError(BusinessErrorCode.FORBIDDEN, "errors.playlist.modifyForbidden"), apiErrorStatus(BusinessErrorCode.FORBIDDEN));
+    }
   }
   const outId = (playlist.pluginLogicalId as string) || (playlist.id as string);
   // fire-and-forget:拿全局批量闸可能要排队,绝不能把触发方挂住。

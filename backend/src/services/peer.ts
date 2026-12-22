@@ -773,9 +773,30 @@ export class PeerManager extends EventEmitter {
           ? it.entryKey
           : `q:${it?.songId || "x"}#${idx}`;
       };
+      // artistId 优先从条目取;旧队列/精简条目缺失时按 songId 批量回查 songs.artist_id。
+      const artistIdBySong = new Map<string, string>();
+      const missingIds = new Set<string>();
+      for (const idx of idxs) {
+        const it = items[idx] as any;
+        if (it?.songId && !it?.artistId) missingIds.add(String(it.songId));
+      }
+      if (missingIds.size > 0) {
+        try {
+          const arr = Array.from(missingIds);
+          const rows = sqlite
+            .prepare(`SELECT id, artist_id FROM songs WHERE id IN (${arr.map(() => "?").join(",")})`)
+            .all(...arr) as Array<{ id: string; artist_id: string | null }>;
+          for (const r of rows) if (r.artist_id) artistIdBySong.set(String(r.id), String(r.artist_id));
+        } catch { /* 回查失败回退 artist 名 */ }
+      }
       const smartItems = idxs.map((idx) => {
         const it = items[idx] as any;
-        return { entryKey: keyFor(idx), songId: it?.songId, artist: it?.artist };
+        return {
+          entryKey: keyFor(idx),
+          songId: it?.songId,
+          artist: it?.artist,
+          artistId: it?.artistId || artistIdBySong.get(String(it?.songId ?? "")) || undefined,
+        };
       });
       const result = smartShuffleApi().buildOrder({
         userId,
@@ -961,6 +982,7 @@ export class PeerManager extends EventEmitter {
         const sh = this.ensureLocalShuffle(peerId, row.currentIndex, items.length, {
           items, sourcePlaylistId: row.sourcePlaylistId, userId: row.userId || userIdOfLocalPeer(peerId),
         });
+        // 以 DB 行 userId 为准(测试/异常 peerId 格式下从 peerId 解析可能不匹配)。
         const sp1 = this.pendingStartPosition.get(peerId);
         return {
           items, currentIndex: row.currentIndex, playMode,
@@ -1149,9 +1171,22 @@ export class PeerManager extends EventEmitter {
             newKeys.forEach((k, i) => { if (!idxByKey.has(k)) idxByKey.set(k, i); });
             const mapped = inc.order.map((k) => idxByKey.get(k));
             if (mapped.every((v) => typeof v === "number")) {
-              const pos = Math.max(0, Math.min(Number(inc.pos) || 0, mapped.length - 1));
+              // 请求显式指定了另一首起点(同队列换歌起播)→ 尊重 startIndex,不沿用旧游标。
+              const reqStart = Math.max(0, Math.min(Number(startIndex) || 0, items.length - 1));
+              const oldCurKey = oldKeys[Math.max(0, Math.min(Number(prevRow.currentIndex) || 0, oldKeys.length - 1))];
+              const reqKey = newKeys[reqStart];
+              const honorStart = !!reqKey && reqKey !== oldCurKey;
+              let pos: number;
+              let curIdx: number;
+              if (honorStart) {
+                const reqOrderPos = inc.order.indexOf(reqKey);
+                pos = reqOrderPos >= 0 ? reqOrderPos : 0;
+                curIdx = reqStart;
+              } else {
+                pos = Math.max(0, Math.min(Number(inc.pos) || 0, mapped.length - 1));
+                curIdx = (mapped as number[])[pos] ?? 0;
+              }
               const orderIdx = mapped as number[];
-              const curIdx = orderIdx[pos] ?? 0;
               const nextEntry = { order: orderIdx, pos, len: items.length, epoch: oldEpoch + 1 };
               this.localShuffle.set(peerId, nextEntry);
               const nextRev = (Number((prevRow as any).queueRev) || 0) + 1;
@@ -1277,6 +1312,36 @@ export class PeerManager extends EventEmitter {
     this.bumpLocalQueueRev(peerId);
     this.scheduleLocalPreProbe(peerId);
     this.emit("peer_queue_changed", peerId, this.getQueueSnapshot(peerId));
+  }
+
+  /**
+   * 晚到可播曲精确入队(本机队列):校验来源上下文(sourcePlaylistId)与 queueRev 后
+   * 追加到队尾,不重排已播段。返回 skipped 时调用方不提示已补齐。
+   */
+  localAppendMatchedItems(
+    peerId: string,
+    items: QueueItem[],
+    opts?: { contentContext?: string; expectedRev?: number },
+  ): { appended: number; skipped?: "context-mismatch" | "rev-changed" | "no-queue" } {
+    const row = db.select().from(localQueues).where(eq(localQueues.peerId, peerId)).get();
+    if (!row) return { appended: 0, skipped: "no-queue" };
+    const curRev = Number((row as any).queueRev) || 0;
+    if (opts?.expectedRev !== undefined && curRev !== opts.expectedRev) {
+      return { appended: 0, skipped: "rev-changed" };
+    }
+    if (opts?.contentContext) {
+      const srcId = (row as any).sourcePlaylistId ? String((row as any).sourcePlaylistId) : "";
+      if (!srcId || opts.contentContext !== `playlist:${srcId}`) {
+        return { appended: 0, skipped: "context-mismatch" };
+      }
+    }
+    let existingItems: QueueItem[] = [];
+    try { existingItems = JSON.parse(row.itemsJson || "[]") as QueueItem[]; } catch { existingItems = []; }
+    const have = new Set(existingItems.map((i: any) => String(i?.songId ?? "")));
+    const extra = items.filter((it: any) => it?.songId && !have.has(String(it.songId)));
+    if (extra.length === 0) return { appended: 0 };
+    this.localEnqueue(peerId, String(row.userId || userIdOfLocalPeer(peerId) || ""), extra);
+    return { appended: extra.length };
   }
 
   /** Remove a single item from a local queue by index. */
@@ -1417,19 +1482,37 @@ export class PeerManager extends EventEmitter {
     // Ensure the row exists so the mode isn't lost.
     const existing = db.select().from(localQueues).where(eq(localQueues.peerId, peerId)).get();
     if (!existing) return;
-    if (mode !== "shuffle") this.localShuffle.delete(peerId);
-    db.update(localQueues).set({ playMode: mode, updatedAt: now }).where(eq(localQueues.peerId, peerId)).run();
-    // 整队新起播随机:不锚定首项,由 smartShuffle buildOrder 选 head,当前曲落序列头(pos=0)。
-    if (mode === "shuffle" && opts?.freshStart) {
+    const prevMode = (existing.playMode as PlayMode) || "order";
+    if (mode !== "shuffle") {
+      this.localShuffle.delete(peerId);
+      // 离开 shuffle 同时清空 DB 序列/游标,避免下次切回随机复用旧序列。
+      db.update(localQueues).set({
+        playMode: mode,
+        shuffleOrderJson: null,
+        shufflePos: -1,
+        shuffleLen: 0,
+        updatedAt: now,
+      }).where(eq(localQueues.peerId, peerId)).run();
+    } else {
       let items: QueueItem[] = [];
       try { items = JSON.parse(existing.itemsJson || "[]") as QueueItem[]; } catch { items = []; }
-      if (items.length > 1) {
-        this.ensureLocalEntryKeys(items);
+      this.ensureLocalEntryKeys(items);
+      if (items.length <= 1) {
+        this.localShuffle.delete(peerId);
+        db.update(localQueues).set({
+          playMode: mode,
+          shuffleOrderJson: null,
+          shufflePos: -1,
+          shuffleLen: 0,
+          updatedAt: now,
+        }).where(eq(localQueues.peerId, peerId)).run();
+      } else if (opts?.freshStart) {
+        // 整队新起播随机:不锚定首项,由 smartShuffle buildOrder 选 head,当前曲落序列头(pos=0)。
         this.localShuffle.delete(peerId);
         const sh = this.rebuildLocalShuffle(peerId, existing.currentIndex, items.length, false, {
           items,
           sourcePlaylistId: existing.sourcePlaylistId,
-          userId: userIdOfLocalPeer(peerId) || existing.userId,
+          userId: existing.userId || userIdOfLocalPeer(peerId),
         });
         if (Array.isArray(sh.order) && sh.order.length === items.length) {
           const headIdx = sh.order[0] ?? 0;
@@ -1437,6 +1520,7 @@ export class PeerManager extends EventEmitter {
           this.localShuffle.set(peerId, sh);
           this.persistLocalShuffle(peerId, sh);
           db.update(localQueues).set({
+            playMode: mode,
             currentIndex: headIdx,
             itemsJson: JSON.stringify(items),
             shufflePos: 0,
@@ -1444,7 +1528,37 @@ export class PeerManager extends EventEmitter {
             queueRev: sql`${localQueues.queueRev} + 1`,
             updatedAt: now,
           }).where(eq(localQueues.peerId, peerId)).run();
+        } else {
+          db.update(localQueues).set({ playMode: mode, updatedAt: now }).where(eq(localQueues.peerId, peerId)).run();
         }
+      } else if (prevMode !== "shuffle") {
+        // 顺序/单曲切回随机:按当前曲锚定重算,不复用旧序列/旧游标(文档 3.4/line 519)。
+        this.localShuffle.delete(peerId);
+        const curIdx = existing.currentIndex >= 0 && existing.currentIndex < items.length ? existing.currentIndex : -1;
+        const sh = this.rebuildLocalShuffle(peerId, curIdx, items.length, curIdx >= 0, {
+          items,
+          sourcePlaylistId: existing.sourcePlaylistId,
+          userId: existing.userId || userIdOfLocalPeer(peerId),
+        });
+        let nextIdx = existing.currentIndex;
+        if (curIdx < 0) {
+          nextIdx = sh.order[0] ?? 0;
+          sh.pos = 0;
+          this.localShuffle.set(peerId, sh);
+          this.persistLocalShuffle(peerId, sh);
+        }
+        db.update(localQueues).set({
+          playMode: mode,
+          itemsJson: JSON.stringify(items),
+          currentIndex: nextIdx,
+          shufflePos: sh.pos,
+          shuffleLen: items.length,
+          queueRev: sql`${localQueues.queueRev} + 1`,
+          updatedAt: now,
+        }).where(eq(localQueues.peerId, peerId)).run();
+      } else {
+        // 已是 shuffle(含重启恢复):保持既有/DB 序列,仅更新模式。
+        db.update(localQueues).set({ playMode: mode, updatedAt: now }).where(eq(localQueues.peerId, peerId)).run();
       }
     }
     // 播放模式变化 → 预探测窗口位置整体重算(已探过的曲复用缓存,只补缺口)。

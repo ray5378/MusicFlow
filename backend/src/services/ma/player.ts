@@ -109,6 +109,37 @@ async function pruneMaQueueIfNeeded(
   }
 }
 
+/** 整队切换（用户点了新歌单/新队列）时清空 MA 队列与音频缓存。
+ *
+ *  与 pruneMaQueueIfNeeded 不同：这里不看项数、无条件清空。原因（2026-12-22 240 全屋）：
+ *  MA 的 `play` 语义是插到 `committed_index + 1` 并播放新项，旧队列项与它们的 PCM
+ *  缓冲（`streamdetails.buffer`）/旧 flow 会话都还留在 MF-MA 里；切换播放队列时
+ *  旧缓存可能继续出声，直到旧曲结束才被 MA 切走（显示新曲、出声旧曲）。
+ *  切换队列 = 整队替换，旧队列没有任何保留价值，起播前直接 `clear(skip_stop)`：
+ *  清空 items + 释放全部 PCM 缓冲 + （shim）结束旧流会话，随后 `play_media` 的
+ *  `play` 在空队列上从第 0 项起播。失败一律吞掉（最坏退回旧行为，不影响起播）。
+ */
+async function clearMaQueueForSwitch(
+  client: MaApiClient,
+  target: string,
+  playerId: string,
+): Promise<void> {
+  let items = -1;
+  try {
+    const q = await client.command<{ items?: number }>("player_queues/get", { queue_id: target });
+    items = Number(q?.items) || 0;
+  } catch {
+    /* 读不到项数不影响清空 */
+  }
+  try {
+    await client.command("player_queues/clear", { queue_id: target, skip_stop: true });
+    clearMaDeliveries(target);
+    log.info("切换播放队列：起播前清空 MA 队列与音频缓存", { playerId, items });
+  } catch (err) {
+    log.warn("MA 队列清空失败（不影响起播）", { playerId, err: errorText(err) });
+  }
+}
+
 /** 起播前把 MA 队列的 shuffle 钉成 off（`MF_MA_SHUFFLE_OFF=0` 可关）。
  *
  *  为什么必须钉：预灌的那 N 首是 **MF 自己的洗牌序列**算出来的「真正的下一首」
@@ -459,6 +490,10 @@ export function createMaProtocolPlayer(
       let pushedOnProvider = false;
       // provider 起播把预灌项**并入同一条** play_media 时置真（随后跳过 REPLACE_NEXT 段）。
       let preloadMerged = false;
+      // 宽容尾巴/未知放行：当前曲可能出流失败。MA 侧必须只留当前曲（REPLACE 清尾部、
+      // 不预灌），否则当前曲 404 时 MA 会自动播预灌的下一首，造成显示/出声错位。
+      const isolateCurrent = opts?.isolateCurrent === true;
+      const playOption = isolateCurrent ? "replace" : "play";
 
       // MA 2.10 实测：队列播放走 `player_queues/play_media`，且裸 URL 会被当成
       // sound_effect（几毫秒就结束），必须包成 track 类条目。
@@ -478,7 +513,13 @@ export function createMaProtocolPlayer(
       // insert_at_index = committed_index + 1，已缓冲的下一首被保护 ⇒ 每次自切补灌
       // 净 +1 项，长期连播会缓慢增长（240 实测 21 项 / current_index 18）。cast 是
       // 唯一能安全清历史的时机，所以阈值检查放在这条命令之前。
-      await pruneMaQueueIfNeeded(client, target, playerId);
+      if (opts?.queueSwitch === true) {
+        // 整队切换：先清空 MA 旧队列/旧音频缓存，再让 play_media 在空队列上从 0 起播。
+        await clearMaQueueForSwitch(client, target, playerId);
+        lastPreloadKey.delete(playerId);
+      } else {
+        await pruneMaQueueIfNeeded(client, target, playerId);
+      }
       // 再把 MA 的 shuffle 钉成 off：必须在 play_media 之前，否则紧随的
       // REPLACE_NEXT 会把预灌项重新随机排（见 pinMaShuffleOff 注释）。
       await pinMaShuffleOff(client, target, playerId);
@@ -493,7 +534,7 @@ export function createMaProtocolPlayer(
         // 预算默认 0：只登记、不等落地（曲名/时长由 provider 的 getSong 拿，
         // 不依赖 ffprobe），cast 的 HTTP 响应不被拖慢；`MF_MA_PRELOAD_WARM_MS>0`
         // 才等落地（AB/回滚用），`-1` 为 kill switch。
-        const upcomingItems = Array.isArray(opts?.preloadItems) ? opts!.preloadItems : [];
+        const upcomingItems = !isolateCurrent && Array.isArray(opts?.preloadItems) ? opts!.preloadItems : [];
         await ensurePrefetchedForMa([item, ...upcomingItems], playerId);
         // [2026-12-12 240 实测] 起播 + 预灌必须合成**一条** play_media。
         //
@@ -527,7 +568,7 @@ export function createMaProtocolPlayer(
           await client.command("player_queues/play_media", {
             queue_id: target,
             media,
-            option: "play",
+            option: playOption,
           });
           pushedOnProvider = true;
           preloadMerged = canMergePreload;
@@ -574,7 +615,7 @@ export function createMaProtocolPlayer(
           await client.command("player_queues/play_media", {
             queue_id: target,
             media: maTrackPayload(item, uri),
-            option: "play",
+            option: playOption,
           });
           recordMaDeliveries(target, [
             {
@@ -618,7 +659,7 @@ export function createMaProtocolPlayer(
       // 用 REPLACE_NEXT（不是 REPLACE）：前者只替换 cur_index+1 之后的尾部、
       // 不调 play_index，当前曲与桥零影响（240 真机验证 16:15：elapsed 22s 连续、
       // current_index 恒定、MA 日志零 bridge 事件）。
-      const preload = Array.isArray(opts?.preloadItems) ? opts!.preloadItems : [];
+      const preload = !isolateCurrent && Array.isArray(opts?.preloadItems) ? opts!.preloadItems : [];
       // [2026-12-12] 已随起播那条 play_media 一起入队 ⇒ 不能再发 REPLACE_NEXT：
       // 第二条命令会 cancel 起播 timer 并打断刚建立的流（见上方实测注释）。
       if (preload.length > 0 && !preloadMerged) {

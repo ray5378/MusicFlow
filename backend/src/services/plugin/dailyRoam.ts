@@ -1,7 +1,7 @@
 // Daily-roam「今日漫游」组合歌单生成器(每用户物理副本)。
 //
 // 职责:为每个活跃用户在其私有物理歌单 `pl-daily-roam:<userId>` 中生成「今日漫游」
-// 组合歌单(目标 500 首):
+// 组合歌单(目标歌曲总数可配置 count,默认 500 首):
 //   1. 配置来源 sourcePlaylists(默认逻辑 id pl-daily-today + pl-daily-local,经统一
 //      resolver 解析到当前用户副本并确保生成);
 //   2. 四个优先类合歌单(按默认关键词 id,经身份注册表钩子解析逻辑 id);
@@ -24,10 +24,12 @@ import {
 } from "../smartShuffle/identity.js";
 import {
   ensureUserPlaylist,
+  isUserPlaylistFreshToday,
   listActiveUserIds,
   physicalPlaylistId,
   markUserPlaylistState,
   parsePhysicalPlaylistId,
+  readUserPlaylistState,
 } from "../smartShuffle/userPlaylists.js";
 import { migrateLegacySharedFixedRows } from "../smartShuffle/legacyMigration.js";
 
@@ -35,7 +37,9 @@ export const DAILY_ROAM_PLUGIN_ID = "daily-roam";
 export const ROAM_PLAYLIST_ID = "pl-daily-roam";
 export const ROAM_TAG = "[daily-recommend-roam]";
 const NAME_ROAM = "今日漫游";
-const TARGET_TOTAL = 500;
+// 歌曲总数默认 500,可经插件配置 count 覆盖(1~2000)。
+export const DEFAULT_SONG_COUNT = 500;
+export const MAX_SONG_COUNT = 2000;
 
 // 默认组合来源:每日推荐 + 本地推荐(逻辑 id 是插件间稳定契约)。
 const DEFAULT_SOURCES = ["pl-daily-today", "pl-daily-local"];
@@ -72,6 +76,18 @@ function loadSources(): string[] {
     return (ids.length > 0 ? ids : DEFAULT_SOURCES).map((x: string) => normalizeRoamSourceId(x));
   } catch {
     return DEFAULT_SOURCES;
+  }
+}
+
+/** 读配置的歌曲总数(1~2000,默认 500);非法/未配置回落默认。 */
+function loadTargetCount(): number {
+  try {
+    const cfg = getPluginConfig(DAILY_ROAM_PLUGIN_ID) || {};
+    const raw = parseInt(String(cfg.count), 10);
+    if (Number.isFinite(raw) && raw >= 1) return Math.min(raw, MAX_SONG_COUNT);
+    return DEFAULT_SONG_COUNT;
+  } catch {
+    return DEFAULT_SONG_COUNT;
   }
 }
 
@@ -202,6 +218,7 @@ export async function generateRoamPlaylistForUser(userId: string, opts: RoamGene
   }
   const physicalId = physicalPlaylistId(ROAM_PLAYLIST_ID, uid);
   const row = ensureRoamPlaylistRow(uid);
+  const targetTotal = loadTargetCount();
 
   // 当天幂等(force 跳过):源歌单在漫游之后又更新或封面撞车 → 跟随重建自愈。
   if (!opts.force && (row.comment || "").includes(dateStr)) {
@@ -215,7 +232,9 @@ export async function generateRoamPlaylistForUser(userId: string, opts: RoamGene
     );
     const srcNewer = srcRows.some((s) => s && s.updated_at > row.updated_at);
     const coverClash = !!row.cover_art && srcRows.some((s) => s && s.cover_art === row.cover_art);
-    if (!srcNewer && !coverClash) {
+    const prevState = readUserPlaylistState(ROAM_PLAYLIST_ID, uid);
+    const countChanged = !!prevState && Number(prevState.target_count || 0) !== targetTotal;
+    if (!srcNewer && !coverClash && !countChanged) {
       syncCoverClaim(physicalId, dateStr, row.cover_art);
       return { date: dateStr, playlistId: ROAM_PLAYLIST_ID, logicalId: ROAM_PLAYLIST_ID, userId: uid, name: NAME_ROAM, total: 0, sources: [], skipped: true };
     }
@@ -236,7 +255,7 @@ export async function generateRoamPlaylistForUser(userId: string, opts: RoamGene
 
   const addEntries = (list: RoamEntry[]): void => {
     for (const e of list) {
-      if (merged.length >= TARGET_TOTAL) return;
+      if (merged.length >= targetTotal) return;
       if (!e?.songId || seen.has(e.songId)) continue;
       seen.add(e.songId);
       merged.push(e);
@@ -281,7 +300,7 @@ export async function generateRoamPlaylistForUser(userId: string, opts: RoamGene
 
   // ---- 第 1 级:配置来源歌单 ----
   for (const rawSrc of loadSources()) {
-    if (merged.length >= TARGET_TOTAL || timedOut) break;
+    if (merged.length >= targetTotal || timedOut) break;
     const src = normalizeRoamSourceId(rawSrc);
     if (!src) continue;
     if (isDeclaredLogicalPlaylist(src)) {
@@ -307,15 +326,15 @@ export async function generateRoamPlaylistForUser(userId: string, opts: RoamGene
 
   // ---- 第 2 级:四个优先类合歌单(逻辑 id 经身份注册表钩子解析) ----
   for (const kwId of PRIORITY_KEYWORD_IDS) {
-    if (merged.length >= TARGET_TOTAL || timedOut) break;
+    if (merged.length >= targetTotal || timedOut) break;
     const logical = findDeclaredLogicalIdForKey(kwId);
     if (logical) await collectLogical(logical);
   }
 
   // ---- 第 3 级:全部类合歌单(identity 枚举 scope 声明) ----
-  if (merged.length < TARGET_TOTAL && !timedOut) {
+  if (merged.length < targetTotal && !timedOut) {
     for (const logical of listDeclaredLogicalIds()) {
-      if (merged.length >= TARGET_TOTAL || timedOut) break;
+      if (merged.length >= targetTotal || timedOut) break;
       if (processedLogical.has(logical)) continue;
       const decl = findPlaylistDeclaration(logical);
       if (!decl || decl.kind !== "scope" || !decl.pluginEnabled) continue;
@@ -324,8 +343,8 @@ export async function generateRoamPlaylistForUser(userId: string, opts: RoamGene
   }
 
   // ---- 第 4 级:全库随机(kind='music' 可播放,过滤已收录) ----
-  if (merged.length < TARGET_TOTAL && !timedOut && Date.now() < deadline) {
-    const remain = TARGET_TOTAL - merged.length;
+  if (merged.length < targetTotal && !timedOut && Date.now() < deadline) {
+    const remain = targetTotal - merged.length;
     addEntries(pickRandomLibraryEntries(remain, seen));
   }
 
@@ -387,13 +406,13 @@ export async function generateRoamPlaylistForUser(userId: string, opts: RoamGene
     .run(ordered.length, totalDuration, cover, `${ROAM_TAG} ${dateStr} 合并自「${label}」`, now, physicalId);
 
   // status:超时中断=generating(后台/下次可续跑);完成但曲库确实不足=ready + partial。
-  const isPartial = ordered.length < TARGET_TOTAL || partial || timedOut;
+  const isPartial = ordered.length < targetTotal || partial || timedOut;
   markUserPlaylistState(ROAM_PLAYLIST_ID, uid, {
     status: timedOut ? "generating" : "ready",
     startedAt: now,
     completedAt: timedOut ? null : now,
     lastGeneratedAt: now,
-    targetCount: TARGET_TOTAL,
+    targetCount: targetTotal,
     partial: isPartial,
   });
 
@@ -454,6 +473,7 @@ export const dailyRoamManifest: PluginManifest = {
   defaultEnabled: true,
   playlistPolicy: "user-scoped",
   configSchema: [
+    { key: "count", label: "歌曲总数", type: "number", default: DEFAULT_SONG_COUNT, help: "生成的今日漫游歌曲总数量(1~2000,默认 500)" },
     {
       key: "sourcePlaylists",
       label: "组合来源歌单",
@@ -480,8 +500,13 @@ Merges other recommended playlists into the "Today's Roam" combined playlist (fi
 3. Rebuilds "Today's Roam" (replacing the previous day's version).
 
 ### Notes
-- **Configurable sources**: add/remove source playlists in the plugin settings (two fixed recommended playlists by default).`,
+- **Configurable sources**: add/remove source playlists in the plugin settings (two fixed recommended playlists by default).
+- **Song count**: configurable via \`count\` (1–2000, default 500); still ordered by the Smart Shuffle plugin at generation time.`,
       fields: {
+        count: {
+          label: "Song count",
+          help: "Total number of songs in Today's Roam (1–2000, default 500).",
+        },
         sourcePlaylists: {
           label: "Combination source playlists",
           help: "Merge these playlists to build Today's Roam (default: Daily Recommendation + Local Recommendation, multi-select, searchable). At least 1 required.",
@@ -520,6 +545,7 @@ Merges other recommended playlists into the "Today's Roam" combined playlist (fi
 3. 重建「今日漫游」歌单(覆盖当天旧版)。
 
 ### 说明
+- **歌曲总数可配置**:配置项 \`count\`(1~2000,默认 500),生成时仍统一经智能随机插件排序;
 - **组合来源可配置**:在插件设置页可增删来源歌单(默认两张固定推荐);
 - 来源歌单全部为空时保留旧内容,不报错;
 - 停用本插件后「今日漫游」不再更新,但两个源歌单照常生成。`,
@@ -557,6 +583,34 @@ export const dailyRoamPlugin: ComboPlaylistPlugin = {
   },
   async generateForUser(userId: string, opts?: { force?: boolean; deadline?: number; visiting?: Set<string>; depth?: number }) {
     return generateRoamPlaylistForUser(userId, opts);
+  },
+  /**
+   * 读路径新鲜度:今日已生成且源歌单未更新/无封面撞车才算新鲜;否则返回 false,
+   * 让 ensureUserPlaylist 立即调 generateForUser 走自愈重建(不等到每日任务)。
+   */
+  isUserPlaylistFresh(logicalId: string, userId: string, nowMs?: number): boolean {
+    const uid = String(userId || "").trim();
+    if (!uid) return false;
+    if (logicalId !== ROAM_PLAYLIST_ID) return isUserPlaylistFreshToday(logicalId, uid, nowMs);
+    const physicalId = physicalPlaylistId(ROAM_PLAYLIST_ID, uid);
+    const row = sqlite
+      .prepare("SELECT id, comment, cover_art, updated_at FROM playlists WHERE id = ?")
+      .get(physicalId) as any;
+    if (!row) return false;
+    const configuredSources = loadSources().map(normalizeRoamSourceId);
+    const sourcePhysicalIds = configuredSources
+      .filter((s) => isDeclaredLogicalPlaylist(s))
+      .map((s) => physicalPlaylistId(s, uid))
+      .filter((id) => !!sqlite.prepare("SELECT id FROM playlists WHERE id = ?").get(id));
+    const srcRows = sourcePhysicalIds.map(
+      (id) => sqlite.prepare("SELECT cover_art, updated_at FROM playlists WHERE id = ?").get(id) as any,
+    );
+    const srcNewer = srcRows.some((s) => s && s.updated_at > row.updated_at);
+    const coverClash = !!row.cover_art && srcRows.some((s) => s && s.cover_art === row.cover_art);
+    if (srcNewer || coverClash) return false;
+    const st = readUserPlaylistState(ROAM_PLAYLIST_ID, uid);
+    if (st && Number(st.target_count || 0) !== loadTargetCount()) return false;
+    return isUserPlaylistFreshToday(ROAM_PLAYLIST_ID, uid, nowMs);
   },
   async generateComboPlaylist(opts?: { force?: boolean }) {
     const summary = await runRoamDailyJob(opts);

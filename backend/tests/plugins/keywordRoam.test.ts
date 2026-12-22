@@ -33,6 +33,7 @@ import {
   keywordIdFromRoamId,
   getKeywordRoamUserState,
   migrateLegacySharedKeywordRoam,
+  refreshKeywordSharedMeta,
 } from "../../src/services/plugin/keywordRoam.js";
 import { cleanupUserPluginCopies } from "../../src/services/smartShuffle/userPlaylists.js";
 import { smartShuffleAdmin } from "../../src/services/pluginAccess.js";
@@ -376,7 +377,7 @@ describe("动态漫游歌单(每用户物理副本)", () => {
     expect(nextDay.skipped).toBe(false);
   });
 
-  it("超过 1000 首截断为 1000 首", () => {
+  it("默认超过 500 首截断为 500 首,配置 count 生效且变更触发重建", () => {
     setConfig({ keywords: ["抖音"] }, 1);
     syncKeywordsFromConfig();
     const songIds: string[] = [];
@@ -388,11 +389,16 @@ describe("动态漫游歌单(每用户物理副本)", () => {
     addPlaylistSongs("p-big", songIds);
     const kwId = keywordIdFor("抖音");
     const r = ensureKeywordRoam(kwId, USER_A, { force: true, dateStr: "2026-12-20" })!;
-    expect(r.total).toBe(1000);
+    expect(r.total).toBe(500);
     const physicalId = roamPhysicalPlaylistIdFor(kwId, USER_A);
     expect(
       (sqlite.prepare("SELECT COUNT(*) AS n FROM playlist_songs WHERE playlist_id = ?").get(physicalId) as any).n,
-    ).toBe(1000);
+    ).toBe(500);
+    // 配置 count=3 → 当天即使已生成也按新数量重建
+    setConfig({ keywords: ["抖音"], count: 3 }, 1);
+    const r2 = ensureKeywordRoam(kwId, USER_A, { dateStr: "2026-12-20" })!;
+    expect(r2.skipped).toBe(false);
+    expect(r2.total).toBe(3);
   });
 
   it("0 命中:不生成用户副本,共享计数为 0", () => {
@@ -484,6 +490,53 @@ describe("动态漫游歌单(每用户物理副本)", () => {
     const r = ensureKeywordRoam(kwId, USER_A, { force: true, dateStr: "2026-12-20" })!;
     expect(r.total).toBe(1);
     expect(r.physicalId).toBe(roamPhysicalPlaylistIdFor(kwId, USER_A));
+  });
+
+  it("旧共享迁移不误删外置插件 pl-kw-* 歌单(go-music-dl 关键词入库)", () => {
+    setConfig({ keywords: ["抖音"] }, 1);
+    syncKeywordsFromConfig();
+    seedSong("s1");
+    seedPlaylist({
+      id: "pl-kw-kugou-7690288",
+      name: "抖音热歌",
+      isPublic: 1,
+      sourcePlugin: "go-music-dl",
+      sourceUrl: "gmdl://keyword/kugou/7690288",
+      coverArt: "cover.jpg",
+    });
+    addPlaylistSongs("pl-kw-kugou-7690288", ["s1"]);
+    const kwId = keywordIdFor("抖音");
+    const logicalId = roamPlaylistIdFor(kwId);
+    seedPlaylist({ id: logicalId, name: "抖音·漫游", isPublic: 1, sourcePlugin: KEYWORD_ROAM_SOURCE_PLUGIN });
+    addPlaylistSongs(logicalId, ["s1"]);
+
+    expect(migrateLegacySharedKeywordRoam()).toBe(1);
+    expect(sqlite.prepare("SELECT id FROM playlists WHERE id = ?").get("pl-kw-kugou-7690288")).toBeTruthy();
+    expect(sqlite.prepare("SELECT id FROM playlists WHERE id = ?").get(logicalId)).toBeUndefined();
+  });
+
+  it("同日封面指向的命中歌单被删:refresh 立即重抽可用封面", () => {
+    setConfig({ keywords: ["抖音"] }, 1);
+    syncKeywordsFromConfig();
+    seedSong("s1");
+    writeCoverFile("a.jpg");
+    writeCoverFile("b.jpg");
+    seedPlaylist({ id: "p1", name: "抖音一", isPublic: 1, coverArt: "a.jpg" });
+    addPlaylistSongs("p1", ["s1"]);
+    const kwId = keywordIdFor("抖音");
+    const r1 = refreshKeywordSharedMeta(kwId, { dateStr: "2026-12-20", force: true })!;
+    expect(r1.cover.playlistId).toBe("p1");
+
+    sqlite.prepare("DELETE FROM playlist_songs WHERE playlist_id = 'p1'").run();
+    sqlite.prepare("DELETE FROM playlists WHERE id = 'p1'").run();
+    seedPlaylist({ id: "p2", name: "抖音二", isPublic: 1, coverArt: "b.jpg" });
+    addPlaylistSongs("p2", ["s1"]);
+    const r2 = refreshKeywordSharedMeta(kwId, { dateStr: "2026-12-20" })!;
+    expect(r2.refreshed).toBe(true);
+    expect(r2.cover.playlistId).toBe("p2");
+    expect(r2.cover.ref).toBe("pl-p2");
+    const row = sqlite.prepare("SELECT cover_playlist_id, cover_ref FROM keywords WHERE id = ?").get(kwId) as any;
+    expect(row.cover_playlist_id).toBe("p2");
   });
 
   it("智能随机插件停用/异常时回退随机抽样顺序,不阻塞生成", () => {

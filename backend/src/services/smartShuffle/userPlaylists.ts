@@ -21,6 +21,8 @@ import {
   isDeclaredLogicalPlaylist,
   toLogicalPlaylistId,
 } from "./identity.js";
+import { deletePlaylistCascade } from "../playlistDelete.js";
+import { onPlaylistRemoved } from "./config.js";
 
 const log = createLogger("SMART-SHUFFLE");
 
@@ -308,7 +310,64 @@ export function notifyUserPlaylistRead(logicalId: string, userId: string | null 
   }
 }
 
-const inFlight = new Map<string, Promise<UserPlaylistResult>>();
+interface EnsureFlight {
+  promise: Promise<UserPlaylistResult>;
+  /** 是否有请求在等待预算耗尽后提前返回(后台完成后需 WS 通知)。 */
+  timedOut: boolean;
+}
+const inFlight = new Map<string, EnsureFlight>();
+/** 请求超时后后台续跑的预算(远大于请求级 1.8s,让嵌套依赖有机会完成)。 */
+const BACKGROUND_CONTINUE_BUDGET_MS = 60_000;
+/** 每个 logical:actor 的后台续跑次数上限,防止慢生成无限自触发。 */
+const backgroundContinueCount = new Map<string, number>();
+
+/** 在剩余预算内等待生成结果;到点返回 null 表示本次请求超时(后台生成继续)。 */
+async function waitFlightWithinDeadline(flight: EnsureFlight, deadline: number): Promise<UserPlaylistResult | null> {
+  const remain = deadline - Date.now();
+  if (remain <= 0) return null;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  try {
+    return await Promise.race<UserPlaylistResult | null>([
+      flight.promise,
+      new Promise<null>((resolve) => {
+        timer = setTimeout(() => resolve(null), remain);
+        (timer as any).unref?.();
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+/** 超时请求的兜底返回:已有副本则返回旧内容并标 partial/timeout,缺失则返回 timeout。 */
+function timeoutResult(
+  logicalId: string,
+  actor: string,
+  decl: ReturnType<typeof findPlaylistDeclaration>,
+  requirePlayable: boolean,
+): UserPlaylistResult {
+  const existing = getUserCopyRow(logicalId, actor);
+  if (existing) {
+    return {
+      ok: true,
+      logicalId,
+      physicalId: existing.id,
+      row: existing,
+      pluginId: decl?.pluginId,
+      enabled: decl?.pluginEnabled,
+      partial: true,
+      reason: "timeout",
+    };
+  }
+  return {
+    ok: false,
+    logicalId,
+    physicalId: physicalPlaylistId(logicalId, actor),
+    pluginId: decl?.pluginId,
+    enabled: !!decl?.pluginEnabled,
+    reason: "timeout",
+  };
+}
 
 /**
  * 解析并确保某用户级逻辑歌单存在(缺失/无内容时进程内直调启用插件钩子生成)。
@@ -391,20 +450,52 @@ export async function ensureUserPlaylist(
   }
 
   const plugin = findInstalledPluginForLogical(logicalId);
-  if (!plugin || typeof plugin.impl?.generateForUser !== "function") {
-    if (existing) {
-      return {
-        ok: true,
-        logicalId,
-        physicalId: existing.id,
-        row: existing,
-        pluginId: decl.pluginId,
-        enabled: true,
-        partial: requirePlayable ? !hasPlayableContent(existing.id) : false,
+  let runGenerator: ((uid: string, genOpts: any) => Promise<any>) | null = null;
+  if (plugin && typeof plugin.impl?.generateForUser === "function") {
+    runGenerator = (uid, genOpts) => plugin.impl!.generateForUser!(uid, genOpts);
+  } else if (existing) {
+    return {
+      ok: true,
+      logicalId,
+      physicalId: existing.id,
+      row: existing,
+      pluginId: decl.pluginId,
+      enabled: true,
+      partial: requirePlayable ? !hasPlayableContent(existing.id) : false,
+    };
+  } else {
+    // 外置 user-scoped 插件可能只负责写入快照+扇出活跃用户,未实现 generateForUser。
+    // 无副本的新用户/非活跃用户读取时,按 actor 从最新快照懒物化副本(内部按历史 buildOrder)。
+    let snap: any = null;
+    if (plugin) {
+      try {
+        const { readSnapshot } = await import("./snapshots.js");
+        snap = readSnapshot(logicalId);
+      } catch {
+        snap = null;
+      }
+    }
+    if (snap && Array.isArray(snap.items) && snap.items.length > 0) {
+      runGenerator = async (uid) => {
+        const { materializeUserCopy } = await import("./snapshots.js");
+        const res = materializeUserCopy({
+          logicalId,
+          userId: uid,
+          name: snap.name || logicalId,
+          comment: snap.comment || "",
+          items: snap.items,
+          coverArt: snap.coverArt ?? null,
+          pluginId: decl.pluginId,
+          lastGeneratedAt: snap.snapshotDate ? `${snap.snapshotDate}T12:00:00` : undefined,
+        });
+        return { status: "ready", partial: res.playableCount === 0 && res.songCount > 0 };
       };
     }
+  }
+  if (!runGenerator) {
     return { ok: false, logicalId, physicalId: physicalPlaylistId(logicalId, actor), pluginId: decl.pluginId, enabled: true, reason: "no_generator" };
   }
+  const generateForUser = runGenerator;
 
   const visiting = opts.visiting || new Set<string>();
   const depth = opts.depth ?? 0;
@@ -431,11 +522,26 @@ export async function ensureUserPlaylist(
   const nextVisiting = new Set(visiting);
   nextVisiting.add(logicalId);
   const flightKey = `${logicalId}:${actor}:${opts.force ? "f" : "n"}`;
+  const flight: EnsureFlight = { promise: null as any, timedOut: false };
+  const notifyBackgroundDone = async (row: any, partial: boolean): Promise<void> => {
+    if (!flight.timedOut) return;
+    try {
+      const { sendToUser } = await import("../ws/index.js");
+      sendToUser(actor, {
+        type: "playlist:generated",
+        playlistId: logicalId,
+        physicalId: row?.id ?? physicalPlaylistId(logicalId, actor),
+        partial,
+      });
+    } catch {
+      /* WS 不可用不影响生成结果 */
+    }
+  };
   const run = async (): Promise<UserPlaylistResult> => {
     try {
       const startedAt = new Date().toISOString();
       markUserPlaylistState(logicalId, actor, { status: "generating", startedAt });
-      const genRes = await plugin.impl.generateForUser(actor, {
+      const genRes = await generateForUser(actor, {
         logicalId,
         force: !!opts.force,
         deadline,
@@ -449,8 +555,33 @@ export async function ensureUserPlaylist(
         genRes && typeof genRes === "object" && ((genRes as any).status === "generating" || (genRes as any).status === "ready")
           ? ((genRes as any).status as "generating" | "ready")
           : null;
+      if (depth === 0 && genStatus === "ready") backgroundContinueCount.delete(flightKey);
+      // 请求已超时且生成器因预算中断(如今日漫游返回 generating):后台用更宽预算续跑一次,
+      // 完成后经 WS 通知该用户刷新(最多续跑 2 次,避免慢生成无限自触发)。
+      if (depth === 0 && flight.timedOut && genStatus === "generating") {
+        const n = backgroundContinueCount.get(flightKey) || 0;
+        if (n < 2) {
+          backgroundContinueCount.set(flightKey, n + 1);
+          void ensureUserPlaylist(logicalId, actor, {
+            force: true,
+            deadline: Date.now() + BACKGROUND_CONTINUE_BUDGET_MS,
+          }).then(async (r) => {
+            if (!r?.ok) return;
+            try {
+              const { sendToUser } = await import("../ws/index.js");
+              sendToUser(actor, {
+                type: "playlist:generated",
+                playlistId: logicalId,
+                physicalId: r.physicalId,
+                partial: !!r.partial,
+              });
+            } catch { /* WS 不可用不影响生成 */ }
+          }).catch(() => { /* 后台续跑失败由下次请求重试 */ });
+        }
+      }
       if (row) {
-        const status = genStatus ?? (partial ? "generating" : "ready");
+        // 后台续跑完成:统一落 ready(除非生成器明确仍在 generating);历史缺失由 partial 标记。
+        const status = genStatus === "generating" ? "generating" : "ready";
         markUserPlaylistState(logicalId, actor, {
           status,
           completedAt: status === "ready" ? new Date().toISOString() : null,
@@ -460,8 +591,10 @@ export async function ensureUserPlaylist(
       }
       if (!row) {
         markUserPlaylistState(logicalId, actor, { status: "failed", completedAt: new Date().toISOString(), partial: true });
+        await notifyBackgroundDone(null, true);
         return { ok: false, logicalId, pluginId: decl.pluginId, enabled: true, reason: "generated_missing" };
       }
+      await notifyBackgroundDone(row, partial);
       return {
         ok: true,
         logicalId,
@@ -477,6 +610,7 @@ export async function ensureUserPlaylist(
       log.warn(`generateForUser 失败(${logicalId}, user=${actor}): ${msg}`);
       markUserPlaylistState(logicalId, actor, { status: "failed", completedAt: new Date().toISOString(), partial: true });
       const row = getUserCopyRow(logicalId, actor);
+      await notifyBackgroundDone(row, true);
       if (row) {
         return {
           ok: true,
@@ -494,12 +628,24 @@ export async function ensureUserPlaylist(
   };
 
   // 同请求(非 force)single-flight:同一 logical:user 共享一次生成。
-  if (!opts.force && inFlight.has(flightKey)) return inFlight.get(flightKey)!;
+  // 请求级共享 deadline:到点立即返回(timeout/旧内容 partial),后台生成继续,
+  // 完成后经 WS playlist:generated 定向通知该用户。
+  if (!opts.force && inFlight.has(flightKey)) {
+    const existingFlight = inFlight.get(flightKey)!;
+    const waited = await waitFlightWithinDeadline(existingFlight, deadline);
+    if (waited) return waited;
+    existingFlight.timedOut = true;
+    return timeoutResult(logicalId, actor, decl, requirePlayable);
+  }
   const p = run().finally(() => {
-    if (inFlight.get(flightKey) === p) inFlight.delete(flightKey);
+    if (inFlight.get(flightKey)?.promise === p) inFlight.delete(flightKey);
   });
-  if (!opts.force) inFlight.set(flightKey, p);
-  return p;
+  flight.promise = p;
+  if (!opts.force) inFlight.set(flightKey, flight);
+  const waited = await waitFlightWithinDeadline(flight, deadline);
+  if (waited) return waited;
+  flight.timedOut = true;
+  return timeoutResult(logicalId, actor, decl, requirePlayable);
 }
 
 /**
@@ -513,52 +659,24 @@ export function cleanupUserPluginCopies(userId: string): { playlists: number } {
     const rows = sqlite
       .prepare("SELECT id FROM playlists WHERE owner_id = ? AND COALESCE(plugin_logical_id, '') != ''")
       .all(uid) as { id: string }[];
-    const ids = rows.map((r) => r.id);
-    const tx = sqlite.transaction(() => {
-      for (const id of ids) {
-        sqlite.prepare("DELETE FROM playlist_songs WHERE playlist_id = ?").run(id);
-        try {
-          // 外键引用:任一用户的学习进度可能引用该副本,不清会 FK 失败。
-          sqlite.prepare("DELETE FROM study_playlist_progress WHERE playlist_id = ?").run(id);
-        } catch {
-          /* 旧库可能无该表 */
-        }
-        try {
-          sqlite.prepare("DELETE FROM playlist_cover_claims WHERE playlist_id = ?").run(id);
-        } catch {
-          /* 旧库可能无该表 */
-        }
-        try {
-          sqlite.prepare("DELETE FROM plugin_auto_match_jobs WHERE playlist_id = ?").run(id);
-        } catch {
-          /* 旧库可能无该表 */
-        }
-        try {
-          sqlite.prepare("DELETE FROM playlist_favorites WHERE playlist_id = ?").run(id);
-        } catch {
-          /* 旧库可能无该表 */
-        }
-        try {
-          sqlite.prepare("DELETE FROM recommend_pool WHERE source_type = 'playlist' AND source_id = ?").run(id);
-        } catch {
-          /* 旧库可能无该表 */
-        }
-        sqlite.prepare("DELETE FROM playlists WHERE id = ?").run(id);
-      }
-      try {
-        sqlite.prepare("DELETE FROM plugin_playlist_user_state WHERE user_id = ?").run(uid);
-      } catch {
-        /* 旧库可能无该表 */
-      }
-      try {
-        sqlite.prepare("DELETE FROM keyword_roam_user_state WHERE user_id = ?").run(uid);
-      } catch {
-        /* 旧库可能无该表 */
-      }
-    });
-    tx();
-    return { playlists: ids.length };
-  } catch {
+    let removed = 0;
+    // 统一复用级联删除(条目/收藏/学习进度/封面占用/待匹配/推荐池),避免口径漂移。
+    for (const r of rows) {
+      if (deletePlaylistCascade(r.id)) removed++;
+    }
+    try {
+      sqlite.prepare("DELETE FROM plugin_playlist_user_state WHERE user_id = ?").run(uid);
+    } catch {
+      /* 旧库可能无该表 */
+    }
+    try {
+      sqlite.prepare("DELETE FROM keyword_roam_user_state WHERE user_id = ?").run(uid);
+    } catch {
+      /* 旧库可能无该表 */
+    }
+    return { playlists: removed };
+  } catch (e: any) {
+    log.warn(`清理用户插件副本失败(${uid}): ${e?.message || e}`);
     return { playlists: 0 };
   }
 }
@@ -572,43 +690,35 @@ export function pruneUndeclaredPluginPlaylists(): { playlists: number } {
     const rows = sqlite
       .prepare("SELECT id, plugin_logical_id FROM playlists WHERE COALESCE(plugin_logical_id, '') != ''")
       .all() as Array<{ id: string; plugin_logical_id: string }>;
-    const tx = sqlite.transaction(() => {
-      for (const r of rows) {
-        if (isDeclaredLogicalPlaylist(r.plugin_logical_id)) continue;
-        sqlite.prepare("DELETE FROM playlist_songs WHERE playlist_id = ?").run(r.id);
-        try {
-          // 外键引用:任一用户的学习进度可能引用该副本,不清会 FK 失败。
-          sqlite.prepare("DELETE FROM study_playlist_progress WHERE playlist_id = ?").run(r.id);
-        } catch {
-          /* 旧库可能无该表 */
-        }
-        try {
-          sqlite.prepare("DELETE FROM playlist_cover_claims WHERE playlist_id = ?").run(r.id);
-        } catch {
-          /* 旧库可能无该表 */
-        }
-        try {
-          sqlite.prepare("DELETE FROM plugin_auto_match_jobs WHERE playlist_id = ?").run(r.id);
-        } catch {
-          /* 旧库可能无该表 */
-        }
-        try {
-          sqlite.prepare("DELETE FROM playlist_favorites WHERE playlist_id = ?").run(r.id);
-        } catch {
-          /* 旧库可能无该表 */
-        }
-        try {
-          sqlite.prepare("DELETE FROM recommend_pool WHERE source_type = 'playlist' AND source_id = ?").run(r.id);
-        } catch {
-          /* 旧库可能无该表 */
-        }
-        sqlite.prepare("DELETE FROM playlists WHERE id = ?").run(r.id);
+    const removedLogical = new Set<string>();
+    for (const r of rows) {
+      if (isDeclaredLogicalPlaylist(r.plugin_logical_id)) continue;
+      // 统一复用级联删除(条目/收藏/学习进度/封面占用/待匹配/推荐池)。
+      if (deletePlaylistCascade(r.id)) {
         removed++;
+        removedLogical.add(r.plugin_logical_id);
       }
-    });
-    tx();
-  } catch {
-    /* 清理失败不挡卸载 */
+    }
+    // 逻辑 id 已不再被任何插件声明 → 清理其覆盖配置/用户状态/推荐池引用并重算保留期。
+    for (const logicalId of removedLogical) {
+      try {
+        sqlite.prepare("DELETE FROM plugin_playlist_user_state WHERE logical_id = ?").run(logicalId);
+      } catch {
+        /* 旧库可能无该表 */
+      }
+      try {
+        sqlite.prepare("DELETE FROM recommend_pool WHERE source_type = 'playlist' AND source_id = ?").run(logicalId);
+      } catch {
+        /* 旧库可能无该表 */
+      }
+      try {
+        onPlaylistRemoved(logicalId);
+      } catch {
+        /* 覆盖清理失败不影响卸载 */
+      }
+    }
+  } catch (e: any) {
+    log.warn(`清理失效插件歌单失败: ${e?.message || e}`);
   }
   return { playlists: removed };
 }

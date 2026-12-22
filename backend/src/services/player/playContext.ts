@@ -43,6 +43,27 @@ export interface PlayMediaOptions {
    * `cur_index + 1` 之后并清掉旧尾部，当前曲与正在播的桥都不受影响。
    */
   preloadItems?: QueueItem[];
+  /**
+   * 当前曲起播前裁决为「未知即放行 / 宽容尾巴」时置真（**仅 MA 协议消费**）：
+   * 不预灌后续曲目，并用 REPLACE 清空 MA 队列尾部，只留当前曲。
+   *
+   * 为什么：当前曲实际可能出流失败（membuf 404 / MA 判不可播），若同一条
+   * play_media 里还垫着下一首，MA 会自己跳到下一首继续播，而 MF 的队列游标/前端
+   * 仍停在当前曲 ⇒ 「显示 A、出声 B」（2026-12-22 240 全屋《黄梅戏》/《喜欢你》）。
+   */
+  isolateCurrent?: boolean;
+  /**
+   * 整队切换（用户点了新歌单 / 新队列）时置真（**仅 MA 协议消费**）：
+   * MA 侧在起播前先清空旧队列与音频缓存（`player_queues/clear skip_stop`），
+   * 再 `play_media` 在空队列上从第 0 项起播。
+   *
+   * 为什么：MA 的 `play` 语义是插到 `committed_index + 1` 并播放新项，不会动旧队列项；
+   * 旧队列项及其 PCM 缓冲 / 旧 flow 会话仍留在 MF-MA 里，切换队列时可能继续出旧歌
+   * （2026-12-22 240 全屋：显示新队列首曲、出声旧曲，第一首播完切歌后才恢复）。
+   * 只在 `QueueController.playFrom` 首次起播传；自动续播 / 上一首 / 下一首 / 跳播
+   * 不传（那些必须保留 MA 队列里的预灌项与正在播的流）。
+   */
+  queueSwitch?: boolean;
 }
 
 /** 播放上下文 v2。除 `baseUrl` 外全部可选;`hints` 仅供**协议插件自己**读取,

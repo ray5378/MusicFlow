@@ -27,6 +27,7 @@ export function songsToQueueItems(rows: any[]): any[] {
       songId: s.id,
       title: s.title || "未知",
       artist: s.artist || undefined,
+      artistId: s.artistId || undefined,
       album: s.album || undefined,
       albumId: s.albumId || undefined,
       mime: suffixToMime(s.suffix || ""),

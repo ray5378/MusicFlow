@@ -285,6 +285,8 @@ export interface MaterializeUserCopyOpts {
   markState?: boolean;
   syncCover?: boolean;
   mode?: "shuffle" | "daily";
+  /** 插件配置的目标歌曲总数(写入用户状态表 target_count,供配置变更检测);缺省=实际条目数。 */
+  targetCount?: number;
 }
 
 export interface MaterializeResult {
@@ -442,7 +444,7 @@ export function materializeUserCopy(opts: MaterializeUserCopyOpts): MaterializeR
       startedAt: now,
       completedAt: now,
       lastGeneratedAt: opts.lastGeneratedAt ?? now,
-      targetCount: ordered.length,
+      targetCount: opts.targetCount ?? ordered.length,
       partial: playableCount === 0 && ordered.length > 0,
     });
   }

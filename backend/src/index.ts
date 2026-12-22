@@ -38,6 +38,7 @@ import { startRandomSongsAutoRefresh } from "./services/plugin/randomSongs.js";
 import { startAutoMatchWorker } from "./services/smartShuffle/autoMatchQueue.js";
 import { startNotificationWorker } from "./services/ws/notificationQueue.js";
 import { migrateLegacySharedFixedRows } from "./services/smartShuffle/legacyMigration.js";
+import { migrateLegacySharedRoam } from "./services/plugin/dailyRoam.js";
 import { runBatchJob } from "./batch/runner.js";
 import {
   setDailyRunner, startDailyScheduler, getDailyMasterEnabled, formatDailyTime,
@@ -326,6 +327,16 @@ try {
 } catch (e: any) {
   log.warn(`[LEGACY-MIGRATE] 旧共享固定推荐行迁移失败: ${e?.message || e}`);
 }
+// 旧共享 pl-daily-roam 行迁移:不能只等下一次每日任务(否则部署后旧行长期残留,
+// 列表/REST 会同时暴露管理员旧共享行和用户副本,逻辑 id 重复)。
+// 启动时后台跑一次:已有当天副本的活跃用户会跳过,不会重复生成;随后删除旧共享行。
+void migrateLegacySharedRoam()
+  .then((r) => {
+    if (r.removed) {
+      log.info(`[LEGACY-MIGRATE] 旧共享今日漫游已迁移: ${r.migrated} 份,旧行已删除`);
+    }
+  })
+  .catch((e: any) => log.warn(`[LEGACY-MIGRATE] 旧共享今日漫游迁移失败: ${e?.message || e}`));
 
 // ==================== Daily sync scheduler ====================
 // 每天在**可配置的具体时刻**触发一次全量同步管线(settings.daily_recommend_time

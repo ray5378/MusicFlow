@@ -303,4 +303,21 @@ describe("MA 预灌前预热（ensurePrefetchedForMa）", () => {
       "opensubsonic--musicflow://track/a",
     ]);
   });
+
+  it("A 方案 isolateCurrent ⇒ REPLACE 只投当前曲，不合并预灌、不发 REPLACE_NEXT", async () => {
+    maState.provider = true;
+    pf.autoLand = false;
+    const p = makePlayer();
+    await p.playMedia(item("cur"), "http://base", 0, {
+      preloadItems: [item("a"), item("b")],
+      isolateCurrent: true,
+    });
+    const cmds = maState.cmds.filter((c) => c.name === "player_queues/play_media");
+    expect(cmds).toHaveLength(1);
+    expect(cmds[0]!.args.option).toBe("replace");
+    expect(cmds[0]!.args.media).toBe("opensubsonic--musicflow://track/cur");
+    expect(preloadCmds()).toHaveLength(0);
+    // 只登记当前曲预取，不再登记预灌曲
+    expect(pf.asked).toEqual(["cur"]);
+  });
 });

@@ -31,7 +31,7 @@ import { db, decryptPassword } from "../../db/index.js";
 import { users } from "../../db/schema.js";
 import type { MaApiClient } from "./client.js";
 import { loadMaConfig } from "./config.js";
-import { resolveMaProviderInstance, invalidateMaProviderCache } from "./subsonicProvider.js";
+import { listConfiguredMusicFlowProviderIds, invalidateMaProviderCache } from "./subsonicProvider.js";
 
 const log = createLogger("MA-ProviderSetup");
 
@@ -171,25 +171,55 @@ async function applyLibrarySyncOptions(
   return true;
 }
 
+/** MA 启动/重启加载期重试：`config/providers` 暂时读不到或为空时等一等再判，
+ *  绝不在 MA 还没加载出配置时急着新建（否则每次 MA 重启都多一个重复源）。 */
+const ENSURE_RETRY_DELAY_MS = 1500;
+const ENSURE_RETRY_ATTEMPTS = 3;
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+let inflightEnsure: Promise<EnsureProviderResult> | null = null;
+
 /** 确保 MA 中有指向 MF 的 opensubsonic provider；幂等、全失败降级。
- *  在 MA 连接就绪（首连 / 每次重启 / 断线重连）后调用。 */
-export async function ensureMaProvider(client: MaApiClient | null): Promise<EnsureProviderResult> {
+ *  在 MA 连接就绪（首连 / 每次重启 / 断线重连）后调用。
+ *  并发去重（single-flight）：首连回调与生命周期钩子可能同时触发，同一时刻只跑一次。 */
+export function ensureMaProvider(client: MaApiClient | null): Promise<EnsureProviderResult> {
+  if (inflightEnsure) return inflightEnsure;
+  inflightEnsure = ensureMaProviderInner(client).finally(() => {
+    inflightEnsure = null;
+  });
+  return inflightEnsure;
+}
+
+async function ensureMaProviderInner(client: MaApiClient | null): Promise<EnsureProviderResult> {
   if (!client) return { action: "skipped", reason: "MA 客户端未就绪" };
 
   const endpoint = resolveSourceEndpoint();
   const shouldRebuild = rebuildRequested;
   rebuildRequested = false;
 
-  // 1) 幂等：已有可用实例（自动识别 或 配置显式指定）⇒ 默认不动；
-  //    仅当插件页刚改过音乐源地址时才删旧源、按新地址重建。
-  let existing = "";
-  try {
-    existing = await resolveMaProviderInstance(client);
-  } catch (err) {
-    log.debug("查询现有 provider 失败，继续尝试建源", { err: (err as Error)?.message });
+  // 1) 幂等：按「配置存在」找现有 MF 源（**不看 available/enabled 运行态**）。
+  //    MA 刚启动/重启加载 provider 期间，providers 里实例会短暂 available=false；
+  //    旧逻辑按「可用」判定，会把已有源当成没有 → 每次 MA 重启都新建一个重复源
+  //    （2026-12-22 240 实测累计 5 个 opensubsonic MusicFlow）。
+  //    config/providers 暂时读不到（MA 还在起）就短重试几次，绝不在加载期建源。
+  let found = await listConfiguredMusicFlowProviderIds(client);
+  for (let attempt = 0; attempt < ENSURE_RETRY_ATTEMPTS && (!found.ok || found.total === 0); attempt++) {
+    await sleep(ENSURE_RETRY_DELAY_MS);
+    found = await listConfiguredMusicFlowProviderIds(client);
   }
+  const existingIds = found.ids;
+  const existing = existingIds[0] || "";
   if (existing) {
     if (!shouldRebuild) {
+      if (existingIds.length > 1) {
+        log.warn("MA 中有多个指向 MusicFlow 的 opensubsonic 实例，取第一个（不自动删除）", {
+          picked: existing,
+          candidates: existingIds,
+        });
+      }
       // 源已在：不重建，但要把插件页的 7 个同步开关按勾选值对齐（增量为空则不写）。
       try {
         await applyLibrarySyncOptions(client, existing);
@@ -206,33 +236,36 @@ export async function ensureMaProvider(client: MaApiClient | null): Promise<Ensu
       });
       return { action: "exists", instanceId: existing };
     }
-    try {
-      await client.command("config/providers/remove", { instance_id: existing });
-      log.info("MF 音乐源地址已变更：删除旧源后重建", {
-        old_instance_id: existing,
-        ...endpoint,
-      });
-    } catch (err) {
-      // 240 实测：MA 删除 provider 会阻塞到命令超时，但服务端其实已经删掉了。
-      // 不能再查一次就判失败返回，否则源已被删、却又没建新源 ⇒ 播放链路缺源。
-      invalidateMaProviderCache();
-      let stillThere = "";
+    // 地址变更：把所有匹配的旧源都删掉（含历史重复），再按新地址建一个。
+    for (const id of existingIds) {
       try {
-        stillThere = await resolveMaProviderInstance(client);
-      } catch {
-        /* 查询失败按「仍在」处理，宁可保留旧源也不重复建 */
-      }
-      if (stillThere) {
-        log.warn("旧音乐源删除失败，保留原源", {
-          instance_id: existing,
+        await client.command("config/providers/remove", { instance_id: id });
+        log.info("MF 音乐源地址已变更：删除旧源后重建", {
+          old_instance_id: id,
+          ...endpoint,
+        });
+      } catch (err) {
+        // 240 实测：MA 删除 provider 会阻塞到命令超时，但服务端其实已经删掉了。
+        // 不能再查一次就判失败返回，否则源已被删、却又没建新源 ⇒ 播放链路缺源。
+        invalidateMaProviderCache();
+        let stillThere: string[] = [];
+        try {
+          stillThere = (await listConfiguredMusicFlowProviderIds(client)).ids;
+        } catch {
+          /* 查询失败按「仍在」处理，宁可保留旧源也不重复建 */
+        }
+        if (stillThere.includes(id)) {
+          log.warn("旧音乐源删除失败，保留原源", {
+            instance_id: id,
+            err: err instanceof Error ? err.message : String(err),
+          });
+          return { action: "failed", reason: "remove_failed" };
+        }
+        log.warn("旧音乐源删除命令超时但已生效，继续按新地址建源", {
+          old_instance_id: id,
           err: err instanceof Error ? err.message : String(err),
         });
-        return { action: "failed", reason: "remove_failed" };
       }
-      log.warn("旧音乐源删除命令超时但已生效，继续按新地址建源", {
-        old_instance_id: existing,
-        err: err instanceof Error ? err.message : String(err),
-      });
     }
   }
 

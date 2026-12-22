@@ -30,6 +30,11 @@ export function deletePlaylistCascade(playlistId: string): boolean {
     sqlite.prepare(`DELETE FROM study_playlist_progress WHERE playlist_id = ?`).run(id);
     sqlite.prepare(`DELETE FROM playlist_songs WHERE playlist_id = ?`).run(id);
     try {
+      sqlite.prepare(`DELETE FROM playlist_cover_claims WHERE playlist_id = ?`).run(id);
+    } catch {
+      /* 老库/极简单测无该表:忽略 */
+    }
+    try {
       sqlite.prepare(`DELETE FROM plugin_auto_match_jobs WHERE playlist_id = ?`).run(id);
     } catch {
       /* 老库/极简单测无该表:忽略 */

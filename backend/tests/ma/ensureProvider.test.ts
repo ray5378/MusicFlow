@@ -11,6 +11,7 @@ const s = vi.hoisted(() => ({
   mfSourceUrl: "" as string,
   resolveCalls: 0,
   removeGoneAfterThrow: false,
+  listResponses: null as Array<{ ok: boolean; total: number; ids: string[] }> | null,
   librarySync: {
     artists: false,
     albums: false,
@@ -34,11 +35,14 @@ vi.mock("../../src/services/ma/config.js", () => ({
   loadMaConfig: () => ({ mfSourceUrl: s.mfSourceUrl, librarySync: s.librarySync }),
 }));
 vi.mock("../../src/services/ma/subsonicProvider.js", () => ({
-  resolveMaProviderInstance: async () => {
+  listConfiguredMusicFlowProviderIds: async () => {
     s.resolveCalls += 1;
+    if (s.listResponses && s.listResponses.length > 0) {
+      return s.listResponses.length > 1 ? s.listResponses.shift()! : s.listResponses[0];
+    }
     // 模拟 MA remove 命令超时但服务端已删：第一次仍见旧源，之后查不到。
-    if (s.removeGoneAfterThrow && s.resolveCalls > 1) return "";
-    return s.existing;
+    if (s.removeGoneAfterThrow && s.resolveCalls > 1) return { ok: true, total: 25, ids: [] };
+    return { ok: true, total: 25, ids: s.existing ? [s.existing] : [] };
   },
   invalidateMaProviderCache: vi.fn(),
 }));
@@ -72,6 +76,7 @@ beforeEach(() => {
   s.mfSourceUrl = "";
   s.resolveCalls = 0;
   s.removeGoneAfterThrow = false;
+  s.listResponses = null;
   s.librarySync = {
     artists: false,
     albums: false,
@@ -256,5 +261,45 @@ describe("ensureMaProvider", () => {
     const r = await ensureMaProvider(fakeClient());
     expect(r.action).toBe("failed");
     expect(s.commands.map((c) => c.name)).not.toContain("config/flows/abort");
+  });
+
+  it("[2026-12-22] MA 启动加载期 config/providers 暂时读不到 ⇒ 重试后判 exists，不新建重复源", async () => {
+    vi.useFakeTimers();
+    try {
+      s.listResponses = [
+        { ok: false, total: 0, ids: [] },
+        { ok: true, total: 25, ids: ["opensubsonic--OLD"] },
+      ];
+      const p = ensureMaProvider(fakeClient());
+      await vi.advanceTimersByTimeAsync(1500);
+      const r = await p;
+      expect(r.action).toBe("exists");
+      expect(r.instanceId).toBe("opensubsonic--OLD");
+      expect(s.commands.map((c) => c.name)).not.toContain("config/providers/setup");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("[2026-12-22] 并发调用只建一次源（single-flight，首连 + 生命周期钩子不重复建）", async () => {
+    const c = fakeClient();
+    const [r1, r2] = await Promise.all([ensureMaProvider(c), ensureMaProvider(c)]);
+    expect(r1.action).toBe("created");
+    expect(r2.action).toBe("created");
+    expect(s.commands.filter((x) => x.name === "config/providers/setup").length).toBe(1);
+  });
+
+  it("[2026-12-22] 地址变更重建：把多个历史重复源一并删掉", async () => {
+    s.existing = "opensubsonic--OLD1";
+    s.listResponses = [
+      { ok: true, total: 25, ids: ["opensubsonic--OLD1", "opensubsonic--OLD2"] },
+      { ok: true, total: 24, ids: ["opensubsonic--OLD2"] },
+      { ok: true, total: 23, ids: [] },
+    ];
+    requestMaProviderRebuild();
+    const r = await ensureMaProvider(fakeClient());
+    expect(r.action).toBe("recreated");
+    const removed = s.commands.filter((x) => x.name === "config/providers/remove").map((x) => x.args.instance_id);
+    expect(removed).toEqual(["opensubsonic--OLD1", "opensubsonic--OLD2"]);
   });
 });

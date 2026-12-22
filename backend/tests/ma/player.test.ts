@@ -216,6 +216,43 @@ describe("createMaProtocolPlayer", () => {
     expect(mint).not.toHaveBeenCalled();
   });
 
+  it("[2026-12-22] 整队切换 queueSwitch=true：起播前先 player_queues/clear 清空旧队列与缓存", async () => {
+    runtime.client = fakeClient((name) => {
+      if (name === "providers") {
+        return [
+          { domain: "opensubsonic", instance_id: "opensubsonic--musicflow", name: "MusicFlow", available: true },
+        ];
+      }
+      return undefined;
+    });
+    const player = createMaProtocolPlayer("dlna", "study", {
+      mint: (it: { songId: string }) => `http://mf.local/rest/dlna/stream/${it.songId}`,
+    });
+
+    await player.playMedia({ songId: "s1", title: "歌", mime: "audio/flac" }, "http://mf.local", 0, {
+      queueSwitch: true,
+      preloadItems: [{ songId: "s2", title: "二", mime: "audio/flac" }],
+    });
+
+    const calls = runtime.client!.command.mock.calls.map((c) => c[0]);
+    const clearIdx = calls.indexOf("player_queues/clear");
+    const playIdx = calls.indexOf("player_queues/play_media");
+    expect(clearIdx).toBeGreaterThanOrEqual(0);
+    // 必须先清空、再出流（play_media 在 clear 之后）
+    expect(playIdx).toBeGreaterThan(clearIdx);
+    expect(runtime.client!.command.mock.calls[clearIdx]![1]).toMatchObject({
+      queue_id: "up-study",
+      skip_stop: true,
+    });
+    // 清空后 play_media 仍用 play（空队列 ⇒ 从第 0 项起播），预灌仍合并同一条
+    const playCall = runtime.client!.command.mock.calls[playIdx]!;
+    expect(playCall[1].option).toBe("play");
+    expect(playCall[1].media).toEqual([
+      "opensubsonic--musicflow://track/s1",
+      "opensubsonic--musicflow://track/s2",
+    ]);
+  });
+
   it("[2026-12-12] 预灌项缺 songId → 退回 play + replace_next 两段（不投半成品列表）", async () => {
     runtime.client = fakeClient((name) => {
       if (name === "providers") {

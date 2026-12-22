@@ -338,6 +338,10 @@ onlineRoutes.get("/v1/online/:providerId/unmatched", permMiddleware(PERM.PLAYLIS
   if (!pl.isPublic && pl.ownerId !== user?.id && !user?.isAdmin && !pl.sourceUrl) {
     return c.json({ ...apiError(BusinessErrorCode.NOT_FOUND, "errors.playlist.notFound") }, apiErrorStatus(BusinessErrorCode.NOT_FOUND));
   }
+  // 插件托管副本不暴露未匹配条目:副本匹配走 plugin_auto_match_jobs,不走 online 旁路。
+  if (pl.pluginLogicalId) {
+    return c.json({ ...apiError(BusinessErrorCode.NOT_FOUND, "errors.playlist.notFound") }, apiErrorStatus(BusinessErrorCode.NOT_FOUND));
+  }
   const playlistId = pl.id as string;
   try {
     const entries = db.select().from(playlistSongs).where(eq(playlistSongs.playlistId, playlistId)).all();

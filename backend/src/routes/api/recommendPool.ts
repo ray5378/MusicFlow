@@ -13,6 +13,8 @@ import {
 } from "./shared.js";
 import { resolvePlaylistForActor } from "../../services/smartShuffle/userPlaylists.js";
 import { toLogicalPlaylistId } from "../../services/smartShuffle/identity.js";
+import { eq } from "drizzle-orm";
+import { db } from "../../db/index.js";
 
 const normalizePoolPlaylistId = (raw: string): string => {
   let id = String(raw || "");
@@ -21,7 +23,9 @@ const normalizePoolPlaylistId = (raw: string): string => {
   } catch {
     /* keep raw */
   }
-  return toLogicalPlaylistId(id);
+  // 不在这里提前归一化物理副本 id:跨用户传 <logical>:<otherUserId> 会被归一成逻辑 id 再按当前用户解析,
+  // 绕过 owner 校验。由 add 路由先按物理 id 直查 owner,再决定是否归一化。
+  return id;
 };
 
 export function registerRecommendPool(app: Hono): void {
@@ -44,11 +48,27 @@ app.post("/v1/recommend-pool/playlist/:playlistId", async (c) => {
   const user = c.get("user");
   if (!user?.id) return c.json(apiError(BusinessErrorCode.UNAUTHORIZED, "errors.auth.notLoggedIn"), apiErrorStatus(BusinessErrorCode.UNAUTHORIZED));
   const rawId = normalizePoolPlaylistId(c.req.param("playlistId"));
-  // 逻辑 id 按 actor 确保本人副本;物理 id 校验 owner/管理员/可见性。
+  // 物理副本 id (<logical>:<userId>) 先直查物理行做 owner 校验;若为他人副本直接 404,
+  // 不走 toLogicalPlaylistId -> resolvePlaylistForActor 绕过去解析到请求者本人副本。
+  if (rawId.includes(":")) {
+    const physical = db.select().from(playlists).where(eq(playlists.id, rawId)).get() as any;
+    if (physical) {
+      if (!physical.pluginLogicalId) return c.json(apiError(BusinessErrorCode.NOT_FOUND, "errors.playlist.notFound"), 404);
+      // 跨用户传他人物理副本 id:先直接 404,绝不走 toLogicalPlaylistId 归一化后再按 actor 解析到请求者自己副本的弯路。
+      if (physical.ownerId !== user.id && !user.isAdmin) {
+        return c.json(apiError(BusinessErrorCode.NOT_FOUND, "errors.playlist.notFound"), 404);
+      }
+      // 本人插件物理副本:不在这里 early return,落到后面的通用分支统一拦截 pluginLogicalId。
+      // 这样物理 id 与逻辑 id 的行为完全一致——插件托管副本一律 404,普通副本按 owner 放行。
+    }
+  }
   const resolved = await resolvePlaylistForActor(rawId, user.id, { allowAdminRead: !!user?.isAdmin });
   const row = resolved.ok ? resolved.row : null;
   if (!row) return c.json(apiError(BusinessErrorCode.NOT_FOUND, "errors.playlist.notFound"), 404);
   if (!row.isPublic && row.ownerId !== user.id && !user.isAdmin && !row.sourceUrl) {
+    return c.json(apiError(BusinessErrorCode.NOT_FOUND, "errors.playlist.notFound"), 404);
+  }
+  if (row.pluginLogicalId) {
     return c.json(apiError(BusinessErrorCode.NOT_FOUND, "errors.playlist.notFound"), 404);
   }
   const outId = toLogicalPlaylistId(String(row.id));

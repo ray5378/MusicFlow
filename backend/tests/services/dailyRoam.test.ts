@@ -7,6 +7,7 @@ import { initDatabase, sqlite } from "../../src/db/index.js";
 import { registerBuiltinPlugins } from "../../src/plugins/builtins.js";
 import {
   generateRoamPlaylistForUser,
+  migrateLegacySharedRoam,
   dailyRoamPlugin,
   ROAM_PLAYLIST_ID,
   ROAM_TAG,
@@ -208,6 +209,23 @@ describe("今日漫游每用户物理副本生成", () => {
     expect(["ready", "generating"]).toContain(st.status);
   });
 
+  it("配置 count 生效、状态写入 target_count,且变更后当天自动重建", async () => {
+    onlySongs(["s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7"]);
+    seedUserCopy(TODAY_PHYS, "每日推荐", "pl-daily-today", 0, 8);
+    setRoamConfig({ sourcePlaylists: ["pl-daily-today"], count: 3 });
+    const r = await generateRoamPlaylistForUser(UID, { force: true });
+    expect(r.skipped).toBe(false);
+    expect(r.total).toBe(3);
+    expect(roamSongIds()).toHaveLength(3);
+    const st = sqlite.prepare("SELECT target_count FROM plugin_playlist_user_state WHERE logical_id = ? AND user_id = ?").get(ROAM_PLAYLIST_ID, UID) as any;
+    expect(st.target_count).toBe(3);
+    // 当天已生成后把 count 调为 5:无需 force 也自动重建
+    setRoamConfig({ sourcePlaylists: ["pl-daily-today"], count: 5 });
+    const r2 = await generateRoamPlaylistForUser(UID);
+    expect(r2.skipped).toBe(false);
+    expect(r2.total).toBe(5);
+  });
+
   it("补足链第2/3级:优先类合与全部类合均经身份钩子 ensure 到本人副本", async () => {
     onlySongs(["s0", "s1", "s2"]);
     const now = new Date().toISOString();
@@ -301,6 +319,25 @@ describe("今日漫游每用户物理副本生成", () => {
     expect(roamSongIds()).toEqual(["s0"]);
   });
 
+  it("读路径自愈:源歌单当天更新/封面撞车 → isUserPlaylistFresh 立即判定不新鲜", async () => {
+    onlySongs(["s0", "s1"]);
+    seedUserCopy(TODAY_PHYS, "每日推荐", "pl-daily-today", 0, 2);
+    setRoamConfig({ sourcePlaylists: ["pl-daily-today"] });
+    await generateRoamPlaylistForUser(UID, { force: true });
+    expect(dailyRoamPlugin.isUserPlaylistFresh!(ROAM_PLAYLIST_ID, UID)).toBe(true);
+
+    // 源歌单 updated_at 变新 → 读路径立即不新鲜(ensure 会触发 generateForUser 自愈)
+    sqlite.prepare("UPDATE playlists SET updated_at = ? WHERE id = ?").run(new Date(Date.now() + 1000).toISOString(), TODAY_PHYS);
+    expect(dailyRoamPlugin.isUserPlaylistFresh!(ROAM_PLAYLIST_ID, UID)).toBe(false);
+    // 源恢复较旧 → 重新判定新鲜
+    sqlite.prepare("UPDATE playlists SET updated_at = ? WHERE id = ?").run("2020-01-01T00:00:00.000Z", TODAY_PHYS);
+    expect(dailyRoamPlugin.isUserPlaylistFresh!(ROAM_PLAYLIST_ID, UID)).toBe(true);
+
+    // 封面撞车 → 不新鲜
+    sqlite.prepare("UPDATE playlists SET cover_art = 'cover-same' WHERE id IN (?, ?)").run(ROAM_PHYS, TODAY_PHYS);
+    expect(dailyRoamPlugin.isUserPlaylistFresh!(ROAM_PLAYLIST_ID, UID)).toBe(false);
+  });
+
   it("deadline 预算耗尽时跳过后续补足并返回生成中状态", async () => {
     onlySongs(["s0", "s1"]);
     seedUserCopy(TODAY_PHYS, "每日推荐", "pl-daily-today", 0, 2);
@@ -317,5 +354,25 @@ describe("今日漫游每用户物理副本生成", () => {
       const row = sqlite.prepare("SELECT id FROM playlists WHERE id = ?").get(phys);
       expect(row).toBeTruthy();
     }
+  });
+
+  it("启动迁移旧共享 pl-daily-roam:已有当天副本的用户跳过,其余活跃用户补建,最后删除旧行", async () => {
+    onlySongs(["s0", "s1"]);
+    seedUserCopy(TODAY_PHYS, "每日推荐", "pl-daily-today", 0, 2);
+    await generateRoamPlaylistForUser(UID, { force: true });
+    const now = new Date().toISOString();
+    sqlite
+      .prepare("INSERT INTO playlists (id, name, owner_id, is_public, comment, created_at, updated_at) VALUES (?,?,?,1,?,?,?)")
+      .run(ROAM_PLAYLIST_ID, "今日漫游", UID, "", now, now);
+    sqlite
+      .prepare("INSERT INTO playlist_songs (playlist_id, song_id, position, playable, created_at) VALUES (?,?,?,1,?)")
+      .run(ROAM_PLAYLIST_ID, "s0", 0, now);
+    const r = await migrateLegacySharedRoam();
+    expect(r.removed).toBe(true);
+    expect(sqlite.prepare("SELECT id FROM playlists WHERE id = ?").get(ROAM_PLAYLIST_ID)).toBeUndefined();
+    expect(sqlite.prepare("SELECT id FROM playlists WHERE id = ?").get(ROAM_PHYS)).toBeTruthy();
+    expect(sqlite.prepare("SELECT id FROM playlists WHERE id = ?").get(physicalPlaylistId(ROAM_PLAYLIST_ID, "u2"))).toBeTruthy();
+    // 再跑一次幂等：无旧行直接返回
+    await expect(migrateLegacySharedRoam()).resolves.toEqual({ migrated: 0, removed: false });
   });
 });

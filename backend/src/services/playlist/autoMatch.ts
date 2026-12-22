@@ -163,8 +163,9 @@ export async function runPlaylistAutoMatch(
 
   // ② 补齐:只有明确给了 playerId + contentContext 才做,且必须**标记一致**。
   if (!opts.playerId || !opts.contentContext) return result;
+  const isLocalPeer = String(opts.playerId).startsWith("local:");
   const qc = getQueueController();
-  if (qc.getContentContext(opts.playerId) !== opts.contentContext) {
+  if (!isLocalPeer && qc.getContentContext(opts.playerId) !== opts.contentContext) {
     // 用户中途切了内容(单曲点播 / 换歌单 / 队列已重建)——宁可不补,也不补错队列。
     result.skipped = "context-mismatch";
     return result;
@@ -175,8 +176,20 @@ export async function runPlaylistAutoMatch(
     const resolved = await resolveContentSongs("playlist", matchId, opts.actorUserId ?? null);
     if (resolved?.rows?.length) {
       const items = songsToQueueItems(resolved.rows) as any[];
-      const have = new Set(qc.snapshot(opts.playerId).items.map((i: any) => i.songId));
-      extra = items.filter((it) => !have.has(it.songId));
+      let have: Set<string>;
+      if (isLocalPeer) {
+        // 本机队列由 PeerManager 持有(local_queues),不走投屏 QueueController。
+        const { getPeerManager } = await import("../peer.js");
+        const snap = getPeerManager().getQueueSnapshot(opts.playerId);
+        if (!snap) {
+          result.skipped = "no-queue";
+          return result;
+        }
+        have = new Set(snap.items.map((i: any) => String(i.songId)));
+      } else {
+        have = new Set(qc.snapshot(opts.playerId).items.map((i: any) => String(i.songId)));
+      }
+      extra = items.filter((it) => !have.has(String(it.songId)));
     }
   } catch (e: any) {
     log.warn(`[auto-match] ${playlistId}: 解析歌单失败,跳过补齐: ${e.message}`);
@@ -185,9 +198,23 @@ export async function runPlaylistAutoMatch(
 
   if (extra.length > 0) {
     try {
-      // 阶段 5 精确入队:优先用新接口(按游标位置+queue_rev 判定);老 mock/旧控制器
-      // 无该方法时回退 enqueue 追加队尾,保持向后兼容。
-      if (typeof (qc as any).appendMatchedItems === "function") {
+      if (isLocalPeer) {
+        // 本机晚到补齐:校验 sourcePlaylistId/queueRev 后追加到 local_queues,不重排已播段。
+        const { getPeerManager } = await import("../peer.js");
+        const r = getPeerManager().localAppendMatchedItems(opts.playerId, extra, {
+          contentContext: opts.contentContext,
+          expectedRev: opts.expectedRev,
+        });
+        if (r?.skipped) {
+          result.skipped = r.skipped === "rev-changed" ? "rev-changed" : r.skipped === "no-queue" ? "no-queue" : "context-mismatch";
+          log.info(`[auto-match] ${playlistId}: 本机补齐跳过(${r.skipped}),队列已变,不补错位置`);
+        } else {
+          result.appended = r?.appended ?? 0;
+          log.info(`[auto-match] ${playlistId}: 已把 ${result.appended} 首新匹配曲目精确补齐到本机队列`);
+        }
+      } else if (typeof (qc as any).appendMatchedItems === "function") {
+        // 阶段 5 精确入队:优先用新接口(按游标位置+queue_rev 判定);老 mock/旧控制器
+        // 无该方法时回退 enqueue 追加队尾,保持向后兼容。
         const r = (qc as any).appendMatchedItems(opts.playerId, extra, {
           contentContext: opts.contentContext,
           expectedRev: opts.expectedRev,

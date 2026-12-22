@@ -62,14 +62,56 @@ export function parseProviderTrackUri(uri: string): { instanceId: string; songId
  *  MF 侧的自动配置/文档统一让实例 id 以 `opensubsonic--musicflow` 开头、
  *  实例名就叫 `MusicFlow`。用户手工起的别的名字走配置项覆盖（见 resolveMaProviderInstance）。
  *  `is_streaming_provider=true` 的实例（Tidal/Qobuz 一类）一律排除。 */
-function isMusicFlowInstance(row: ProviderRow): boolean {
+/** 「配置上指向 MusicFlow」的判据（**不看 available/enabled 运行态**）。
+ *
+ *  为什么单列：MA 刚启动 / 重载 provider 期间，`providers` 里实例会短暂
+ *  `available=false`；`ensureMaProvider` 若按「可用」判定，会把已有源当成「没有源」
+ *  而新建一个 —— 2026-12-22 240 实测累计出 5 个重复 opensubsonic 源（每次 MA
+ *  重启/加载期 MF 重连就多一个）。建源幂等只看配置存在，不看运行态。 */
+function isConfiguredMusicFlowInstance(row: ProviderRow): boolean {
   if (String(row.domain ?? "").toLowerCase() !== "opensubsonic") return false;
   if (row.is_streaming_provider) return false;
-  if (row.available === false) return false;
-  if (row.enabled === false) return false;
   const instanceId = String(row.instance_id ?? "");
   const name = String(row.name ?? "").trim().toLowerCase();
   return /^opensubsonic--musicflow/i.test(instanceId) || name === "musicflow";
+}
+
+function isMusicFlowInstance(row: ProviderRow): boolean {
+  if (!isConfiguredMusicFlowInstance(row)) return false;
+  if (row.available === false) return false;
+  if (row.enabled === false) return false;
+  return true;
+}
+
+/** 给 `ensureMaProvider` 的幂等判定用：按 **配置存在** 列出所有指向 MF 的 opensubsonic 实例 id。
+ *
+ *  数据源用 `config/providers`（持久化配置条目，provider 还没加载完也能读到），不走
+ *  `listProviderRows` 的 60s 缓存；显式配置的 `opensubsonicProvider` 也算存在。
+ *  `ok=false`（命令失败）或 `total=0`（MA 还没加载出配置）时调用方应重试，不要急着建源。 */
+export async function listConfiguredMusicFlowProviderIds(
+  client: MaApiClient | null,
+): Promise<{ ok: boolean; total: number; ids: string[] }> {
+  if (!client) return { ok: false, total: 0, ids: [] };
+  let rows: ProviderRow[];
+  try {
+    const res = await client.command<ProviderRow[]>("config/providers", {});
+    rows = Array.isArray(res) ? res : [];
+  } catch (err) {
+    log.debug("读取 MA provider 配置失败", { err: (err as Error)?.message });
+    return { ok: false, total: 0, ids: [] };
+  }
+  const cfg = loadMaConfig() as { opensubsonicProvider?: unknown };
+  const configured = typeof cfg.opensubsonicProvider === "string" ? cfg.opensubsonicProvider.trim() : "";
+  const ids: string[] = [];
+  if (configured && rows.some((r) => String(r.instance_id ?? "") === configured)) {
+    ids.push(configured);
+  }
+  for (const row of rows) {
+    if (!isConfiguredMusicFlowInstance(row)) continue;
+    const id = String(row.instance_id ?? "");
+    if (id && !ids.includes(id)) ids.push(id);
+  }
+  return { ok: true, total: rows.length, ids };
 }
 
 let cache: { rows: ProviderRow[] | null; at: number } = { rows: null, at: 0 };

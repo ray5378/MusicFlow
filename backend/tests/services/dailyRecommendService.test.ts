@@ -341,6 +341,35 @@ describe("generateDailyPlaylist — 仅推荐池(远程全失败)", () => {
     expect(todayRow().duration).toBe(360);
   });
 
+  it("配置 count 生效:超量时优先保留可播命中曲并裁剪到总数,变更后当天自动重建", async () => {
+    const cands = [{ platform: "netease", url: "https://music.163.com/playlist?id=19723756", name: "热歌榜" }];
+    f.getPluginConfig.mockReturnValue({ candidates: cands, count: 3 });
+    f.importPlaylistFromUrl.mockResolvedValue({ name: "热歌榜", tracks: [{ externalId: "e1", title: "T", artist: "A" }] });
+    f.matchImportedTracksToSnapshot.mockImplementation(async () => ({
+      items: [
+        { entryKey: "e:e1", songId: "s1", artist: "A", artistId: null, playable: 1, externalSongId: "e1", externalTitle: "T", externalArtist: "A" },
+        { entryKey: "e:e2", songId: "s2", artist: "A", artistId: null, playable: 1, externalSongId: "e2", externalTitle: "T2", externalArtist: "A" },
+        { entryKey: "e:e3", songId: null, artist: "A", playable: 0, externalSongId: "e3", externalTitle: "T3", externalArtist: "A" },
+        { entryKey: "e:e4", songId: "s4", artist: "A", artistId: null, playable: 1, externalSongId: "e4", externalTitle: "T4", externalArtist: "A" },
+        { entryKey: "e:e5", songId: "s5", artist: "A", artistId: null, playable: 1, externalSongId: "e5", externalTitle: "T5", externalArtist: "A" },
+      ],
+      matched: 4,
+      unmatched: 1,
+      wishAdded: 0,
+    }));
+    for (const id of ["s1", "s2", "s4", "s5"]) seedSong(id);
+    const r = await generateDailyPlaylist(DATE);
+    expect(r.total).toBe(3);
+    const entries = todayEntries();
+    expect(entries.length).toBe(3);
+    expect(entries.every((e) => e.playable === 1)).toBe(true);
+    // count 改为 2 → 当天自动重建为 2 首
+    f.getPluginConfig.mockReturnValue({ candidates: cands, count: 2 });
+    const r2 = await generateDailyPlaylist(DATE);
+    expect(r2.skipped).toBe(false);
+    expect(todayEntries().length).toBe(2);
+  });
+
   it("推荐池最终只取 POOL_FINAL_SIZE(50) 首,即使池成员更多", async () => {
     allRemoteFail();
     const ids = Array.from({ length: 60 }, (_, i) => `s${String(i).padStart(2, "0")}`);

@@ -51,7 +51,11 @@ import {
   readPeerPositionSeconds,
   refreshDevices,
   resolveBodyPeerId,
+  resolveContentSongs,
   resolveLocalPeerId,
+  resolvePlaylistFailure,
+  runPlaylistAutoMatch,
+  songsToQueueItems,
   sanitizeClientId,
   sanitizeLabel,
   seekLog,
@@ -72,6 +76,7 @@ import { getRendererCapabilities } from "../../services/pluginAccess.js";
 import { attachRendererHealth } from "../../services/player/rendererHealth.js";
 import { resolveRendererDetailed } from "../../services/player/bindings.js";
 import { deviceConfigView, saveDeviceConfig } from "../../services/player/deviceConfig.js";
+import { resolvePlaylistForActor } from "../../services/smartShuffle/userPlaylists.js";
 
 /** 启动期设备列表的队列瘦身:保留 isActive / total / 当前曲,丢弃整条队列与内部预探测
  *  字段(preProbe / shuffleOrder)。完整响应会把每台设备整个队列的歌曲对象都带上
@@ -303,23 +308,51 @@ app.get("/v1/peers/:peerId/queue", (c) => {
 
 app.post("/v1/peers/:peerId/queue/play", async (c) => {
   const peerId = decodePeerId(c);
-  const { items, startIndex, position } = await c.req.json().catch(() => ({} as any));
-  if (!Array.isArray(items)) return c.json(apiError(BusinessErrorCode.INVALID_PARAM, "errors.renderer.needsItemsArray"), 400);
+  const { items, startIndex, position, playlistId, playMode } = await c.req.json().catch(() => ({} as any));
   const start = typeof startIndex === "number" ? startIndex : 0;
   const parsed = parsePeerId(peerId);
   if (!parsed) return c.json(apiError(BusinessErrorCode.INVALID_PARAM, "errors.renderer.invalidPeerId"), 400);
+  // 阶段 4B:带 playlistId 的整队起播 —— 逻辑 id 按 actor 解析/懒生成本人副本,
+  // 并把逻辑来源写入队列(本地 sourcePlaylistId / 投屏 contentContext),供智能随机
+  // 取歌单上下文与晚到自动匹配精确补齐。未传 items 时直接按歌单内容构建队列。
+  const actorId = c.get("user")?.id ?? null;
+  let queueItems: any[] | null = Array.isArray(items) ? items : null;
+  let logicalPlaylistId: string | null = null;
+  if (typeof playlistId === "string" && playlistId.trim()) {
+    const target = await resolvePlaylistForActor(playlistId.trim(), actorId);
+    if (!target.ok || !target.row) return resolvePlaylistFailure(c, target);
+    const pl: any = target.row;
+    if (!pl.isPublic && pl.ownerId !== actorId && !c.get("user")?.isAdmin && !pl.sourceUrl) {
+      return c.json(apiError(BusinessErrorCode.NOT_FOUND, "errors.playlist.notFound"), apiErrorStatus(BusinessErrorCode.NOT_FOUND));
+    }
+    logicalPlaylistId = target.logicalId || pl.pluginLogicalId || playlistId.trim();
+    if (!queueItems) {
+      const resolved = await resolveContentSongs("playlist", pl.id, actorId);
+      if (!resolved || resolved.rows.length === 0) {
+        return c.json(
+          apiError(BusinessErrorCode.CONFLICT, "errors.renderer.noPlayableSongs", { name: resolved?.name || "" }),
+          apiErrorStatus(BusinessErrorCode.CONFLICT),
+        );
+      }
+      queueItems = songsToQueueItems(resolved.rows);
+    }
+  }
+  if (!Array.isArray(queueItems)) return c.json(apiError(BusinessErrorCode.INVALID_PARAM, "errors.renderer.needsItemsArray"), 400);
+  const playItems = queueItems;
   // 起始位置(流转场景:整队推送时把源端进度一起带过来)。
   const askPosition = typeof position === "number" && Number.isFinite(position) ? Math.max(0, position) : null;
   // 整队推送的身份快照(debug 级,默认级别不输出)。
   // 判据:同一 start 下标下 songId[start] 是否每次都变(队列被重建)、pos 是否携带
   // (只有「带着进度交队列」的路径才带),用于定位「流转后反复重推整队」的来源。
   log.debug(
-    `[queue/play] peer=${peerId} kind=${parsed.kind} client=${clientIdOf(c) ?? "-"} items=${items.length} start=${start} `
+    `[queue/play] peer=${peerId} kind=${parsed.kind} client=${clientIdOf(c) ?? "-"} items=${playItems.length} start=${start} `
       + `pos=${askPosition === null ? "-" : askPosition.toFixed(2)} `
-      + `songId[0]=${items[0]?.songId ?? "-"} songId[start]=${items[start]?.songId ?? "-"} `
-      + `songId[start+1]=${items[start + 1]?.songId ?? "-"} songId[last]=${items[items.length - 1]?.songId ?? "-"} `
-      + `title[start]=${items[start]?.title ?? "-"}`,
+      + `songId[0]=${playItems[0]?.songId ?? "-"} songId[start]=${playItems[start]?.songId ?? "-"} `
+      + `songId[start+1]=${playItems[start + 1]?.songId ?? "-"} songId[last]=${playItems[playItems.length - 1]?.songId ?? "-"} `
+      + `title[start]=${playItems[start]?.title ?? "-"}`,
   );
+  const baseUrl = getDlnaBaseUrl(c);
+  const contentContext = logicalPlaylistId ? `playlist:${logicalPlaylistId}` : undefined;
   if (isCastPeer(parsed)) {
     // 成员被显式指派播放 → 先脱离活跃组再独立播(MA ensure_player_ungrouped)。
     await detachFromActiveGroups(parsed);
@@ -333,18 +366,67 @@ app.post("/v1/peers/:peerId/queue/play", async (c) => {
         ? Math.round(askPosition * 1000)
         : undefined;
     try {
-      await getQueueManager().playFrom(parsed.id, items, start, getDlnaBaseUrl(c), undefined, castStartMs, c.get("user")?.id);
+      await getQueueManager().playFrom(parsed.id, playItems, start, baseUrl, contentContext, castStartMs, c.get("user")?.id);
     } catch (e: any) { return c.json(apiInternalError(e), 500); }
     let landed: number | null = null;
     if (askPosition !== null) {
       if (castStartMs !== undefined) landed = askPosition;
       else if (await seekPeerToSeconds(peerId, askPosition)) landed = askPosition;
     }
-    return c.json({ success: true, position: landed });
+    const hasPlayMode = typeof playMode === "string" && ["order", "one", "all", "shuffle"].includes(playMode);
+    if (hasPlayMode) getQueueManager().setPlayMode(parsed.id, playMode as any);
+    if (!logicalPlaylistId && !hasPlayMode) return c.json({ success: true, position: landed });
+    let snap: any = null;
+    try { snap = getQueueManager().snapshot?.(parsed.id) ?? null; } catch { snap = null; }
+    if (logicalPlaylistId) {
+      void runPlaylistAutoMatch(logicalPlaylistId, {
+        playerId: parsed.id,
+        contentContext: `playlist:${logicalPlaylistId}`,
+        baseUrl,
+        expectedRev: snap?.revision,
+        actorUserId: actorId,
+        priority: 10,
+      }).catch((e: any) => log.warn(`歌单 ${logicalPlaylistId} 自动匹配触发失败`, { err: e?.message || e }));
+    }
+    return c.json({
+      success: true,
+      position: landed,
+      currentIndex: snap?.currentIndex,
+      songId: snap?.items?.[snap?.currentIndex ?? -1]?.songId,
+      shuffleOrder: snap?.shuffleOrder,
+      shufflePos: snap?.shufflePos,
+      queueRev: snap?.revision,
+    });
   }
   // local:起点随起播交出去(见 seekPeerToSeconds 上方注释)。
-  pm.localPlayFrom(peerId, c.get("user")!.id, items, start, askPosition ?? undefined);
-  return c.json({ success: true, position: askPosition });
+  if (logicalPlaylistId) {
+    pm.localPlayFrom(peerId, c.get("user")!.id, playItems, start, askPosition ?? undefined, logicalPlaylistId);
+  } else {
+    pm.localPlayFrom(peerId, c.get("user")!.id, playItems, start, askPosition ?? undefined);
+  }
+  const hasPlayMode = typeof playMode === "string" && ["order", "one", "all", "shuffle"].includes(playMode);
+  if (hasPlayMode) pm.localSetPlayMode(peerId, playMode as any, { freshStart: true });
+  if (!logicalPlaylistId && !hasPlayMode) return c.json({ success: true, position: askPosition });
+  const localSnap: any = pm.getQueueSnapshot(peerId);
+  if (logicalPlaylistId) {
+    void runPlaylistAutoMatch(logicalPlaylistId, {
+      playerId: peerId,
+      contentContext: `playlist:${logicalPlaylistId}`,
+      baseUrl,
+      expectedRev: localSnap?.queueRev,
+      actorUserId: actorId,
+      priority: 10,
+    }).catch((e: any) => log.warn(`歌单 ${logicalPlaylistId} 自动匹配触发失败`, { err: e?.message || e }));
+  }
+  return c.json({
+    success: true,
+    position: askPosition,
+    currentIndex: localSnap?.currentIndex,
+    songId: localSnap?.items?.[localSnap?.currentIndex ?? -1]?.songId,
+    shuffleOrder: localSnap?.shuffleOrder,
+    shufflePos: localSnap?.shufflePos,
+    queueRev: localSnap?.queueRev,
+  });
 });
 
 // 队列流转:把**另一个播放端**的队列整体搬到目标端,并从同一位置起播。

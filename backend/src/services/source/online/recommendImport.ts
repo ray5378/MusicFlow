@@ -25,6 +25,7 @@ import { invalidatePlatformPool } from "../../plugin/localPlatformRecommend.js";
 import { refreshPlaylistCounts } from "../../plugin/shared.js";
 import { getPluginManifest, listRegistered } from "../../../plugins/registry.js";
 import { acquireBatchLock, sleepBetweenBatch } from "../../plugin/batchPacer.js";
+import { deletePlaylistCascade } from "../../playlistDelete.js";
 import { createLogger } from "../../../utils/logger.js";
 
 const log = createLogger("recommend-sync");
@@ -59,13 +60,13 @@ export function isDailyRecommendPlaylist(pl: any): boolean {
   return !!pl.sourceUrl && allRecommendPrefixes().some((p) => pl.sourceUrl!.startsWith(p));
 }
 
-/** Hard-delete a playlist row plus its entries and cover cache. */
+/** Hard-delete a playlist row plus all referencing rows (收藏/学习进度/待匹配/推荐池/覆盖) and cover cache. */
 export function removePlaylistRows(playlistId: string): void {
-  db.delete(playlistSongs).where(eq(playlistSongs.playlistId, playlistId)).run();
+  // 统一走级联删除:避免被收藏/有学习进度时外键失败,并清理 override/保留期。
+  deletePlaylistCascade(playlistId);
   clearPlaylistCoverCache(playlistId);
   // P0-3:歌单行增删 → 首页「本地随机」候选池立即失效(其余写入点靠 120s TTL 兜底)。
   invalidatePlatformPool();
-  db.delete(playlists).where(eq(playlists.id, playlistId)).run();
 }
 
 /** Find the local playlist that already imported this recommended playlist.

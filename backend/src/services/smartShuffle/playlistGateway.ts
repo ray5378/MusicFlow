@@ -28,8 +28,9 @@ import {
   MaterializeResult,
 } from "./snapshots.js";
 import { deletePlaylistCascade } from "../playlistDelete.js";
-import { cacheRemoteCover } from "../playlistCover.js";
+import { cacheRemoteCover, clearPlaylistCoverCache } from "../playlistCover.js";
 import { systemOwnerId } from "../plugin/shared.js";
+import { onPlaylistRemoved } from "./config.js";
 import { createLogger } from "../../utils/logger.js";
 
 const log = createLogger("PLAYLIST-GATEWAY");
@@ -119,7 +120,14 @@ async function writeUserScoped(
 ): Promise<any> {
   const logicalId = playlistId;
   if (!pluginDeclares(pluginId, logicalId)) {
-    throw new Error(`插件 ${pluginId} 未声明逻辑歌单 ${logicalId},拒绝 user-scoped 写入`);
+    // delete 例外:插件可删除自己曾生成、现已不再声明的逻辑歌单(仍有快照或本人副本)。
+    const ownOnDelete = method === "delete" && (
+      !!readSnapshot(logicalId)
+      || !!sqlite.prepare("SELECT 1 AS ok FROM playlists WHERE plugin_logical_id = ? AND source_plugin = ? LIMIT 1").get(logicalId, pluginId)
+    );
+    if (!ownOnDelete) {
+      throw new Error(`插件 ${pluginId} 未声明逻辑歌单 ${logicalId},拒绝 user-scoped 写入`);
+    }
   }
   if (method === "upsert") {
     const opts = payload.opts || {};
@@ -197,7 +205,38 @@ async function writeUserScoped(
   }
   // 旧共享行(若有,id === logicalId)一并删除
   if (deletePlaylistCascade(logicalId)) removed++;
+  if (snapDeleted || removed > 0) {
+    // 任何删除路径:清理逻辑 id 的覆盖配置(立即重算保留期/清历史)、用户状态、推荐池引用。
+    try {
+      clearPlaylistCoverCache(logicalId);
+    } catch { /* 封面缓存清理失败不影响删除结果 */ }
+    try {
+      sqlite.prepare("DELETE FROM plugin_playlist_user_state WHERE logical_id = ?").run(logicalId);
+    } catch { /* 旧库可能无该表 */ }
+    try {
+      sqlite.prepare("DELETE FROM recommend_pool WHERE source_type = 'playlist' AND source_id = ?").run(logicalId);
+    } catch { /* 旧库可能无该表 */ }
+    try {
+      sqlite.prepare("DELETE FROM plugin_auto_match_jobs WHERE playlist_id = ?").run(logicalId);
+    } catch { /* 旧库可能无该表 */ }
+    try {
+      onPlaylistRemoved(logicalId);
+    } catch { /* 覆盖清理失败不影响删除结果 */ }
+  }
   return snapDeleted || removed > 0;
+}
+
+/** shared-source 写入前预检:避免违规写入落库后才发现(事后校验只作兜底)。 */
+function validateSharedSourcePreWrite(pluginId: string, playlistId: string): void {
+  const row = sqlite.prepare("SELECT * FROM playlists WHERE id = ?").get(playlistId) as any;
+  if (!row) return; // 新建行由 legacy 写入系统归属/公开/sourceUrl,天然满足约束
+  if (row.plugin_logical_id) throw new Error("shared-source 不允许覆盖 user-scoped 副本");
+  if (row.owner_id !== systemOwnerId()) throw new Error("shared-source 歌单必须归属系统");
+  if (Number(row.is_public) !== 1) throw new Error("shared-source 歌单必须公开");
+  // source_url 不预检:legacy.upsert/replaceEntries 会写入/回填默认 sourceUrl,结果由事后校验兜底。
+  if (row.source_plugin && String(row.source_plugin) !== pluginId) {
+    throw new Error("shared-source 歌单归属其它插件,拒绝覆盖");
+  }
 }
 
 function validateSharedSourceResult(pluginId: string, method: PlaylistWriteMethod, playlistId: string, result: any): void {
@@ -287,6 +326,7 @@ export async function applyPluginPlaylistWritePolicy(args: {
 
   // shared-source:交给宿主既有实现,再做结果约束校验(不产生用户级副本/快照)
   let result: any;
+  if (method === "upsert" || method === "replaceEntries") validateSharedSourcePreWrite(pluginId, playlistId);
   if (method === "upsert") result = await args.legacy.upsert(playlistId, args.opts || {});
   else if (method === "replaceEntries") result = await args.legacy.replaceEntries(playlistId, args.entries || []);
   else if (method === "updateCover") result = await args.legacy.updateCover(playlistId, String(args.coverSongId || ""));
