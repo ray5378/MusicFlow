@@ -51,7 +51,31 @@ jobs:
         run: |
           set -o pipefail
           cd backend
-          npx vitest run tests/routes/dlnaStreamUrlGuard.test.ts tests/routes/streamRemoteFallback.test.ts tests/source/online/streamFallback.test.ts tests/source/online/streamFallbackEvict.test.ts tests/player/QueueController.test.ts tests/player/queueChangedLeakGuard.test.ts tests/rest/scrobbleMethodGuard.test.ts tests/routes/queueTransfer.test.ts tests/routes/queueTransferPosition.test.ts tests/routes/peersRoutesContract.test.ts tests/routes/peersQueueLocal.test.ts tests/player/PlayStartOwnership.test.ts tests/services/peerCastQueue.test.ts tests/ma/dlnaDeviceView.test.ts tests/ma/airplayPeerStatus.test.ts tests/frontend/playerContract.test.ts tests/frontend/playContentContract.test.ts tests/services/contentOrder.test.ts tests/source/prefetchCache.test.ts tests/source/prefetchBucket.guard.test.ts 2>&1 | tee /tmp/chain-guard.log
+          npx vitest run tests/routes/dlnaStreamUrlGuard.test.ts tests/routes/streamRemoteFallback.test.ts tests/source/online/streamFallback.test.ts tests/source/online/streamFallbackEvict.test.ts tests/player/QueueController.test.ts tests/player/queueChangedLeakGuard.test.ts tests/rest/scrobbleMethodGuard.test.ts tests/routes/queueTransfer.test.ts tests/routes/queueTransferPosition.test.ts tests/routes/peersRoutesContract.test.ts tests/routes/peersQueueLocal.test.ts tests/player/PlayStartOwnership.test.ts tests/services/peerCastQueue.test.ts tests/ma/dlnaDeviceView.test.ts tests/ma/airplayPeerStatus.test.ts tests/frontend/playerContract.test.ts tests/frontend/playContentContract.test.ts tests/services/contentOrder.test.ts tests/source/prefetchCache.test.ts tests/source/prefetchBucket.guard.test.ts tests/source/localPreparation.guard.test.ts 2>&1 | tee /tmp/chain-guard.log
+
+      # 静态守卫：本机播放「服务端提前准备」链路（2026-12-23 拍板）。
+      # 任何一环被绕开都会让线上退化成「只有服务端预取窗口，没有实际下一首提前准备」：
+      # 曲末预热 / 随机序列对齐 / probe prepare / prefetch=1 语义 / Web local-status 上报。
+      - name: "Guard - local preparation chain (drain preheat + probe prepare + Web local-status)"
+        shell: bash
+        run: |
+          miss=0
+          check() { grep -qF "$2" "$1" || { echo "::error::本机提前准备链路回归:$1 缺少 $2"; miss=1; }; }
+          check backend/src/services/peer.ts "maybeLocalDrainPreheat(peerId, report, prev)"
+          check backend/src/services/peer.ts "preheatNextOnDrain(peerId, peek"
+          check backend/src/services/peer.ts "const alignedPos = sh.order.indexOf(currentIndex);"
+          check backend/src/routes/api/stream.ts "const prepare = body.prepare === true;"
+          check backend/src/routes/api/stream.ts "void prefetchSong(id, bucketId)"
+          check backend/src/routes/rest/index.ts 'const prefetch = getParam(c, "prefetch") === "1";'
+          check backend/src/routes/rest/index.ts "if (prefetch) return;"
+          check frontend/src/stores/player.ts "function startLocalStatusReporting(): void"
+          check frontend/src/stores/player.ts "setInterval(reportLocalStatusNow, 4_000)"
+          check frontend/src/stores/player.ts "peerId: localPeerId.value || undefined,"
+          check frontend/src/stores/player.ts "prepare: true,"
+          check frontend/src/stores/player.ts "if (v && !first) return false;"
+          check frontend/src/stores/player.ts "prefetch=1"
+          [ "$miss" = "0" ] || exit 1
+          echo "OK: 本机播放服务端提前准备链路在位"
 
       # 静态守卫：QueueController 的停播阈值（skipCounters/连跳 N 停）已按
       # 2026-09-09 决策整体移除（不可播逐曲移除、队列自然排空），回归即失败。

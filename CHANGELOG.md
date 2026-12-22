@@ -2,6 +2,17 @@
 
 本文件记录各版本的主要变更。版本号遵循语义化版本，仅在打 `vX.Y.Z` tag 时由 CI 构建并发布（产物：Docker 镜像）。
 
+## [5.3.3] - 2026-12-23
+
+### Test 本机播放提前准备链路回归守卫
+
+- 新增 `backend/tests/source/localPreparation.guard.test.ts`（5 用例），钉死服务端与 Web 端关键接线：`/local-status → 曲末预热`、随机序列按当前曲实际位置对齐与游标持久化、`probe prepare` 的 lookahead 上限与旧 verdict 兼容、`/rest/stream?prefetch=1` 不写播放历史、Web 端 `local-status` 上报 / `probe prepare` / 第一候选保留 / `prefetch=1`。
+- `playback-chain-guard.yml` 阻塞门禁纳入该守卫并新增静态接线检查步骤（push main / PR / tag `v*` 均触发），任一处回退直接红灯。
+
+### 验证
+
+- 服务端守卫 `5 passed`；客户端 `v5.17.43` 新增 4 用例守卫并纳入 blocking workflow；240 已部署 `v5.3.3`。
+
 ## [5.3.2] - 2026-12-23
 
 ### Feat 本机播放服务端提前准备链
