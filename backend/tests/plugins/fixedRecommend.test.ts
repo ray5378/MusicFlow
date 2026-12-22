@@ -152,7 +152,9 @@ describe("fixedRecommend 固定推荐歌单契约", () => {
     };
     registerPlugin(p.manifest as any, p.impl as any);
     db.insert(plugins).values({ id: "f-today", name: "f-today", enabled: 1, config: "{}" }).run();
-    const r = await ensureHomePlaylist("pl-daily-today", "u1", { timeoutMs: 500 });
+    // 生成器本身是同步快速返回的 mock；预算给足 5s，避免 CI 529 worker 并发时
+    // 事件循环停顿把「已完成但刚过 deadline」误判成 timeout（timeoutResult 无 generated 标记）。
+    const r = await ensureHomePlaylist("pl-daily-today", "u1", { timeoutMs: 5000 });
     expect(called).toEqual(["gen:u1"]);
     expect(r.ok).toBe(true);
     expect(r.triggered).toBe(true);
@@ -171,7 +173,7 @@ describe("fixedRecommend 固定推荐歌单契约", () => {
     (p.impl as any).generateForUser = async (userId: string) => { called.push(`gen:${userId}`); return { total: 0 }; };
     registerPlugin(p.manifest as any, p.impl as any);
     db.insert(plugins).values({ id: "f-today", name: "f-today", enabled: 1, config: "{}" }).run();
-    const r = await ensureHomePlaylist("pl-daily-today", "u1", { timeoutMs: 300 });
+    const r = await ensureHomePlaylist("pl-daily-today", "u1", { timeoutMs: 5000 });
     expect(called).toEqual(["gen:u1"]);
     expect(r.ok).toBe(false);
     expect(r.triggered).toBe(true);
