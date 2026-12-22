@@ -17,6 +17,8 @@ name: 全量守卫
 on:
   push:
     branches: ["**"]
+    # 发版 tag 也走全量守卫流:release 构建与守卫并行,守卫结果在 Actions 可见。
+    tags: ["v*"]
     paths-ignore:
       - "**/*.md"
       - "docs/**"

@@ -2,7 +2,7 @@
 
 本文件记录各版本的主要变更。版本号遵循语义化版本，仅在打 `vX.Y.Z` tag 时由 CI 构建并发布（产物：Docker 镜像）。
 
-## [5.3.0] - 2026-12-21
+## [5.3.0] - 2026-12-22
 
 ### Feat 智能随机播放与洗牌:统一歌单身份、每用户副本与增量队列
 
@@ -18,6 +18,13 @@
 - **配置接口**：`GET /v1/smart-shuffle/settings` 任意用户可读（返回生效窗口、保留期来源、`canEdit`），`PUT default-days|overrides` 仅管理员（复用 `adminMiddleware`）；调小有效保留期（含移除覆盖）返回 409 `RETENTION_DECREASE_CONFIRM_REQUIRED`，需 `confirm:true` 二次确认；保存后立即清理并返回 `deleted`；无效覆盖键忽略并清理；Web 设置页/歌单页/插件页与 Flutter/音流客户端、HA 卡片同步适配（Web/客户端内部随机起播取消前端 Fisher-Yates 预洗与随机起点，等待服务端序列头后起播，增删/拖拽/跳播走增量；HA 已走 `/v1/play` playlist+shuffle+逻辑 id 无需改动）。
 - **数据约束与兼容**：Subsonic `user_play_queues` 不纳入 shuffle 持久化（按顺序恢复，首次切 shuffle 重算）；`local_queues` 无心跳约 10 分钟标记离线、队列回收需“6 小时无变动且对应播放端离线 6 小时”双条件；推荐池按 `(user_id, source_type, source_id)` 隔离且旧条目仅原 owner 可见；pool/导出/统计排除插件副本；首次打开固定歌单/漫游可能短暂显示“生成中/部分”后自动刷新。
 - **验证**：后端 `tsc --noEmit`、37 项守卫、全量测试；前端 `vue-tsc --noEmit`、vitest、`npm run build`；外置插件仓 `smart-shuffle-check` 及负向样例、`check.mjs`；Flutter 客户端 `flutter analyze` 与相关测试；240 部署后按检查清单观察每日任务、副本与 `plugin_logical_id`、待匹配队列、共享缓存、统一网关拒绝日志、出流历史、推荐池隔离、`queue_rev` 校验、`generating` 滞留、ensure 超时率与配置审计。
+
+### Fix 客户端 ↔ 投流 MA 双向流转播放队列
+
+- **投流 → 客户端被清空队列/不播放**：本机流转到投流时服务端本机队列被 reset 清空，客户端「上次已同步」缓存未作废；接回本机后因歌曲序列未变被短路，只补发 play-mode/queue-index 到空队列，服务端空快照回声被客户端当成远端清空而 `clearQueue` 停播。现客户端在离开本机会话时作废同步缓存、接回本机后立即强制整队重推；服务端 `localSetIndex` 对空队列不再广播空快照。
+- **接回本机错歌/错进度**：接回时改用源端 `/status` 实报当前曲 `songId`（MA `mediaSongId`）定位起点，镜像 `currentIndex` 滞后也不会接错；dlna/airplay/group/sendspin 的状态 `media/songId` 均按 MA 实报当前曲对齐，`readPeerCurrentSongId` 兼容 `mediaSongId`，流转 `transfer-from` 的起点校正对全部投流类型生效；实报曲不在源端队列时不再套用其进度。
+- **客户端 → 投流偶发切歌**：`QueueController.playFrom` 新增 `honorStart`，`/v1/play` 按 `songId` 点播、`/queue/play`、`transfer-from` 即使命中第 0 首也严格尊重显式起点，不被目标端旧 shuffle 或新队列默认 shuffle 随机改写；本地目标切模式在显式起点下不再 `freshStart` 重挑首曲；客户端流转时携带本地播放模式（主通道与整队兜底）。
+- **守卫**：服务端播放链路守卫补齐流转行为测试与静态契约（显式起点 / 实报当前曲对齐 / 空队列游标保护），发版 tag 也触发守卫流；客户端播放链路与流转守卫补齐位置/回归测试与同步缓存静态契约。后端全量 529 文件 6815 通过，客户端 cast/流转测试全通过。
 
 ## [5.2.12] - 2026-12-19
 

@@ -20,6 +20,8 @@ name: Playback Chain Guard
 on:
   push:
     branches: ["main"]
+    # 发版 tag 也走守卫流:release 构建与守卫并行,守卫失败必须可见(不靠 main 推送时那一轮)。
+    tags: ["v*"]
   pull_request:
 
 concurrency:
@@ -49,7 +51,7 @@ jobs:
         run: |
           set -o pipefail
           cd backend
-          npx vitest run tests/routes/dlnaStreamUrlGuard.test.ts tests/routes/streamRemoteFallback.test.ts tests/source/online/streamFallback.test.ts tests/source/online/streamFallbackEvict.test.ts tests/player/QueueController.test.ts tests/player/queueChangedLeakGuard.test.ts tests/rest/scrobbleMethodGuard.test.ts tests/routes/queueTransfer.test.ts tests/frontend/playerContract.test.ts tests/frontend/playContentContract.test.ts tests/services/contentOrder.test.ts tests/source/prefetchCache.test.ts tests/source/prefetchBucket.guard.test.ts 2>&1 | tee /tmp/chain-guard.log
+          npx vitest run tests/routes/dlnaStreamUrlGuard.test.ts tests/routes/streamRemoteFallback.test.ts tests/source/online/streamFallback.test.ts tests/source/online/streamFallbackEvict.test.ts tests/player/QueueController.test.ts tests/player/queueChangedLeakGuard.test.ts tests/rest/scrobbleMethodGuard.test.ts tests/routes/queueTransfer.test.ts tests/routes/queueTransferPosition.test.ts tests/routes/peersRoutesContract.test.ts tests/routes/peersQueueLocal.test.ts tests/player/PlayStartOwnership.test.ts tests/services/peerCastQueue.test.ts tests/ma/dlnaDeviceView.test.ts tests/ma/airplayPeerStatus.test.ts tests/frontend/playerContract.test.ts tests/frontend/playContentContract.test.ts tests/services/contentOrder.test.ts tests/source/prefetchCache.test.ts tests/source/prefetchBucket.guard.test.ts 2>&1 | tee /tmp/chain-guard.log
 
       # 静态守卫：QueueController 的停播阈值（skipCounters/连跳 N 停）已按
       # 2026-09-09 决策整体移除（不可播逐曲移除、队列自然排空），回归即失败。
@@ -166,6 +168,51 @@ jobs:
             miss=1
           fi
           if [ "$miss" -eq 0 ]; then echo "OK: 队列流转端点 + 零上传契约在位"; fi
+          exit "$miss"
+
+      # 双向流转行为契约(2026-12-22 拍板):
+      #   1) 显式起点必须尊重 —— 流转/整队推送/按 songId 点播即使命中第 0 首,也不能被
+      #      目标端 shuffle(含新队列默认 shuffle)随机挑首改写成别的歌;
+      #   2) 源端当前曲以 MA 实报 mediaSongId 为准,镜像 currentIndex 滞后时状态 media/songId
+      #      仍对齐实时曲(否则流转接回会错歌/错进度);
+      #   3) 本机空队列上的迟到游标同步不得广播空快照(回声清空客户端队列导致停播)。
+      # 动态断言见 PlayStartOwnership / peersRoutesContract / peerCastQueue / dlnaDeviceView /
+      # airplayPeerStatus 测试(均已做变异验证:回退对应修复即转红)。
+      - name: "Guard - queue transfer explicit start + live song alignment + empty-queue cursor"
+        shell: bash
+        run: |
+          miss=0
+          if ! grep -qF "honorStart" backend/src/services/player/QueueController.ts; then
+            echo "::error::队列流转回归:playFrom 缺少 honorStart 显式起点判定(第 0 首会被 shuffle 随机改写)"
+            miss=1
+          fi
+          if ! grep -qF "{ honorStart: true }" backend/src/routes/api/peers.ts; then
+            echo "::error::队列流转回归:/queue/play 与 transfer-from 必须向 playFrom 传 honorStart:true"
+            miss=1
+          fi
+          if ! grep -qF "honorStart: typeof songId" backend/src/routes/api/play.ts; then
+            echo "::error::队列流转回归:/v1/play 按 songId 点播必须传 honorStart(否则点第一首被随机切歌)"
+            miss=1
+          fi
+          if ! grep -qF "if (hasPlayMode) pm.localSetPlayMode(peerId, playMode as any);" backend/src/routes/api/peers.ts; then
+            echo "::error::队列流转回归:/queue/play 本地目标切模式不得 freshStart 重挑首曲"
+            miss=1
+          fi
+          for f in \
+            backend/src/services/ma/dlnaDeviceView.ts \
+            backend/src/services/ma/airplayPeerStatus.ts \
+            backend/src/services/group/protocolPlayer.ts \
+            backend/src/routes/api/shared.ts; do
+            if ! grep -qF "mediaSongId" "$f"; then
+              echo "::error::队列流转回归:$f 未用 MA 实报 mediaSongId 对齐当前曲"
+              miss=1
+            fi
+          done
+          if ! grep -qF "if (items.length === 0) return;" backend/src/services/peer.ts; then
+            echo "::error::队列流转回归:localSetIndex 空队列保护缺失(空快照回声会清空客户端队列)"
+            miss=1
+          fi
+          if [ "$miss" -eq 0 ]; then echo "OK: 流转显式起点 / 实报当前曲对齐 / 空队列游标保护在位"; fi
           exit "$miss"
 
       # —— 客户端(安卓 / Windows)链路守卫(2026-09-15) ——
