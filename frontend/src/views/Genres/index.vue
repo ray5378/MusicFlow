@@ -35,6 +35,10 @@
 
     <!-- 类合歌单:全部类合歌单卡片网格(卡片点播放=随机漫游,点卡片进详情) -->
     <template v-if="activeTab === 'keywords'">
+      <div v-if="keywordsError" class="load-error">
+        <span>{{ t('common.loadFailed') }}</span>
+        <el-button size="small" @click="loadKeywords">{{ t('genres.retry') }}</el-button>
+      </div>
       <div class="keyword-grid" v-loading="keywordsLoading">
         <PlaylistCard
           v-for="(k, idx) in keywords"
@@ -48,12 +52,16 @@
           lazy-cover
           @open="openKeyword(k)"
         />
-        <div v-if="!keywordsLoading && keywords.length === 0" class="genre-empty">{{ t('keywords.empty') }}</div>
+        <div v-if="!keywordsLoading && !keywordsError && keywords.length === 0" class="genre-empty">{{ t('keywords.empty') }}</div>
       </div>
     </template>
 
     <!-- 音乐标签:流派 chips + 选中流派后的歌曲列表 -->
     <template v-else>
+      <div v-if="genresError" class="load-error">
+        <span>{{ t('common.loadFailed') }}</span>
+        <el-button size="small" @click="loadGenres">{{ t('genres.retry') }}</el-button>
+      </div>
       <div class="genre-list" v-loading="genresLoading">
         <div
           class="genre-chip"
@@ -65,7 +73,7 @@
           <span class="genre-name">{{ g.name }}</span>
           <span class="genre-count">{{ t('genres.songsCount', { count: g.songCount }) }}</span>
         </div>
-        <div v-if="genres.length === 0 && !genresLoading" class="genre-empty">{{ t('genres.empty') }}</div>
+        <div v-if="genres.length === 0 && !genresLoading && !genresError" class="genre-empty">{{ t('genres.empty') }}</div>
       </div>
 
       <template v-if="currentGenre">
@@ -146,6 +154,13 @@ if (![15, 25, 50, 100].includes(pageSize.value)) pageSize.value = 25;
 type TabKey = "keywords" | "tags";
 const activeTab = ref<TabKey>("keywords");
 
+// 类合歌单/音乐标签聚合接口耗时可能随歌单量增长;单独放宽超时,避免默认 6s 被
+// 中断后静默清空页面(失败时保留已有数据并显示重试)。
+const KEYWORDS_TIMEOUT_MS = 30_000;
+const GENRES_TIMEOUT_MS = 30_000;
+const genresError = ref(false);
+const keywordsError = ref(false);
+
 // Keywords (keyword-roam plugin): 全部类合歌单卡片网格(与 /keywords 页同源)
 const keywords = ref<any[]>([]);
 const keywordsLoading = ref(false);
@@ -171,6 +186,8 @@ const newPlaylistName = ref("");
 
 function switchTab(tab: TabKey) {
   activeTab.value = tab;
+  if (tab === "tags" && genresError.value && genres.value.length === 0 && !genresLoading.value) loadGenres();
+  if (tab === "keywords" && keywordsError.value && keywords.value.length === 0 && !keywordsLoading.value) loadKeywords();
 }
 
 function playSong(song: Song) { playerStore.playSong(song); }
@@ -179,20 +196,25 @@ function onSelectionChange(rows: Song[]) { selectedSongs.value = rows; }
 
 async function loadGenres() {
   genresLoading.value = true;
+  genresError.value = false;
   try {
-    const res = await api.get("/rest/api/v1/genres");
+    const res = await api.get("/rest/api/v1/genres", { timeout: GENRES_TIMEOUT_MS });
     genres.value = res.data.items || [];
-  } catch { genres.value = []; }
-  finally { genresLoading.value = false; }
+  } catch {
+    // 保留已有列表;仅标记失败,由页面显示重试,避免超时被误判成“没有风格”。
+    genresError.value = true;
+  } finally { genresLoading.value = false; }
 }
 
 async function loadKeywords() {
   keywordsLoading.value = true;
+  keywordsError.value = false;
   try {
-    const res = await api.get("/rest/api/v1/keywords");
+    const res = await api.get("/rest/api/v1/keywords", { timeout: KEYWORDS_TIMEOUT_MS });
     keywords.value = res.data.disabled ? [] : (res.data.items || []);
-  } catch { keywords.value = []; }
-  finally { keywordsLoading.value = false; }
+  } catch {
+    keywordsError.value = true;
+  } finally { keywordsLoading.value = false; }
 }
 
 /** 类合歌单卡片点击:进独立类合歌单详情页(命中歌单网格)。 */
@@ -332,6 +354,7 @@ onMounted(() => {
   .genre-count { font-size: 11px; color: var(--fnos-text-tertiary); }
 }
 .genre-empty { width: 100%; text-align: center; color: var(--fnos-text-muted); padding: 30px 0; font-size: 13px; }
+.load-error { display: flex; align-items: center; gap: 10px; padding: 10px 14px; margin-bottom: 12px; border-radius: 8px; background: var(--fnos-red-soft); color: var(--fnos-red); font-size: 13px; }
 .keyword-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 16px; min-height: 80px; }
 .pagination-bar { margin-top: 20px; display: flex; justify-content: center; }
 .playlist-dialog-song { font-size: 13px; color: var(--fnos-text-secondary); margin-bottom: 12px; }

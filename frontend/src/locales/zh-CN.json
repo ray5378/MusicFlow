@@ -1113,6 +1113,7 @@
     "noPlaylists": "暂无歌单,先创建一个吧",
     "newPlaylistPlaceholder": "新建歌单名称...",
     "createAndAdd": "新建并添加",
+    "retry": "重试",
     "added": "已添加 {count} 首到「{name}」",
     "addFailed": "添加失败",
     "createdAndAdded": "已创建并添加 {count} 首",

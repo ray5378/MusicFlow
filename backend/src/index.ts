@@ -28,6 +28,7 @@ import { subsonicCompat } from "./middleware/subsonicCompat.js";
 import { isRestAuthExemptPath } from "./middleware/restExempt.js";
 import { registerBuiltinPlugins, runDefaultOffCleanupPluginMigration } from "./plugins/builtins.js";
 import { discoverExternalPlugins, startPluginIdleSweeper } from "./plugins/discovery.js";
+import { runChartRecommenderSourceCleanup } from "./services/plugin/chartSourceCleanup.js";
 import { startPluginHotReload } from "./plugins/hotReload.js";
 import { seedDefaultRegistry } from "./plugins/registryCatalog.js";
 import { getEffectiveBaseUrl } from "./services/baseUrl.js";
@@ -308,6 +309,15 @@ await discoverExternalPlugins(APP_VERSION, undefined, { lazy: true });
 // 把 manifest 声明 defaultEnabled=false 且带 playlistCleanup 能力的已启用插件关闭一次
 // （240 实测 playlist-cleaner enabled=1 反复报 FOREIGN KEY constraint failed）。
 runDefaultOffCleanupPluginMigration();
+// 一次性清理:历史导入/同步把榜单平台自身(Apple Music/华为音乐/各榜单插件)当成可播源
+// 入库的 web 歌曲 → 歌单条目转「未命中」占位(与 gmdl 导入歌单一致),后续可自动/手动匹配补回。
+const chartSourceCleanup = runChartRecommenderSourceCleanup();
+if (chartSourceCleanup.cleanedSongs > 0) {
+  log.info(
+    `[CHART-CLEANUP] 已清理榜单平台自身来源 web 歌曲 ${chartSourceCleanup.cleanedSongs} 首,` +
+      `歌单条目转未匹配 ${chartSourceCleanup.convertedEntries} 条`,
+  );
+}
 // 空闲驱逐:懒加载插件闲置 10 分钟且无在途调用时释放沙箱(同步契约插件不受影响),
 // 下次调用由门面自动重建。只在主进程启动,子进程生命周期短/无需回收。
 startPluginIdleSweeper();

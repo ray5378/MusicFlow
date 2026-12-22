@@ -2,6 +2,37 @@
 
 本文件记录各版本的主要变更。版本号遵循语义化版本，仅在打 `vX.Y.Z` tag 时由 CI 构建并发布（产物：Docker 镜像）。
 
+## [5.3.1] - 2026-12-22
+
+### Perf 内存治理、流式输出与子进程隔离
+
+- **主进程堆上限可配置**：默认 256MB，设置页「内存回收」支持 128–1024MB 调整并写入 `data/heap-limit.txt`，重启后生效；批量子进程 V8 堆预算由 384MB 提高到 512MB。
+- **重任务流式/子进程化**：音乐歌单 `export-all` 与单歌单导出改为逐歌单/逐曲目流式 JSON；native 歌单导入改为原始文件流上传 + 临时文件 + batch 子进程流式解析；学习歌单导出/导入同样流式化并迁入 batch 子进程；Subsonic `/getIndexes`、`/getArtists` 流式输出；`/v1/wish/export` 分页流式；在线匹配接口 SQL 聚合/投影优化；`artistListCache` 增加行数预算 LRU 淘汰。
+- **本地推荐有界采样**：移除全库/全歌单池全量 id 加载，歌单池改用 SQL 聚合 + 哈希排序 + `LIMIT`，兜底改为 O(limit) 随机取样。
+- **插件长任务子进程隔离**：`longRunning`/重内存插件任务由 `worker_threads` 改为 `fork` 独立子进程，独立 V8 堆预算 512MB，QuickJS guest 256MB 上限不变；崩溃/OOM 只影响自身并自动重建，保持懒创建、空闲释放与 `SANDBOX_WORKER_DISABLE` 回退。
+
+### Feat 榜单歌单导入统一为「本地 → gmdl → 未命中占位」
+
+- 新增榜单类推荐插件识别（`type=recommender` 且声明 `localPlatformRecommend` / `playlistSearch` / `playlistSongs`），Apple Music、华为及 QQ/酷狗/网易云/酷我/咪咕/汽水等榜单插件歌单导入统一走：先本地曲库 → 未命中用 `go-music-dl` 补全 → 仍未命中生成 `song_id=NULL / playable=0 / unavailable_reason="曲库中未找到"` 占位条目，不再把 Apple Music、华为音乐等榜单平台自身写入可播来源。
+- 在线补全源选择排除 `recommender` 插件；榜单同步占位条目补齐 `unavailable_reason`。
+- 新增历史数据一次性清理：将榜单平台自身来源的 web 歌曲转为歌单未命中占位，并清理收藏/历史/学习进度/评分/音频分析引用；保留已有本地下载文件的 `type=local` 真实歌曲。240 清理 3093 首假来源歌曲、3431 条歌单条目。
+
+### Perf 类合歌单与音乐标签预计算
+
+- 新增 `keyword_playlists` 关键词 ↔ 共享命中歌单关系快照表，`refreshAllKeywordCounts()` 按歌单签名重建，详情分页直接 JOIN 读取，不再逐次 `LIKE` 扫描；当前用户私有歌单仍少量实时合并，关键词配置变更立即失效。
+- `/v1/genres` 改为只读 `genres` 统计表，按 30 秒 TTL 惰性重建；`backfillGenres()` 同步最新歌曲数并清理已无歌曲的旧风格。
+- 修复 `playlist_songs` 计数查询走错索引问题，强制使用 `idx_playlist_songs_playlist`；类合歌单/标签接口热响应降至百毫秒级。
+
+### Fix Web 类合歌单/音乐标签页加载稳定性
+
+- `Genres/index.vue`、`Keywords/index.vue`：列表/详情接口超时放宽到 30 秒；失败时保留已有数据并显示「加载失败 + 重试」，不再静默清空；切换类合歌单时清理旧详情；补充 `genres.retry` 中英文文案。
+- 客户端与 HA 卡片接口契约保持不变（`/v1/keywords`、`/v1/genres`、`/v1/local-recommend/channel`、`/rest/getGenres` 等），无需改动客户端/HA 卡片。
+
+### 验证
+
+- 后端全量测试 534 个文件、6843 passed、13 skipped；前端 `npm run build` 与 40 个测试通过；智能随机/插件守卫通过。
+- 240 部署后背压测试：慢客户端读取 `export-all` / `getArtists` 时主进程 heap 峰值 126MB / 146MB，容器无重启/OOM；类合歌单详情约 106ms、列表热响应约 140ms。
+
 ## [5.3.0] - 2026-12-22
 
 ### Feat 智能随机播放与洗牌:统一歌单身份、每用户副本与增量队列

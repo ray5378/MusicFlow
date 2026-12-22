@@ -12,8 +12,9 @@ import { playlists } from "../../db/schema.js";
 import { eq, and } from "drizzle-orm";
 import { importOnlineSongs } from "../source/online/service.js";
 import { crossVerifySongs, type CrossVerifyResult } from "../source/online/match.js";
-import { replacePlaylistSongs } from "../source/online/recommendImport.js";
+import { replacePlaylistSongs, type PlaylistEntryInput } from "../source/online/recommendImport.js";
 import { refreshPlaylistCounts } from "./shared.js";
+import { isChartRecommenderProvider } from "./chartRecommender.js";
 import { cacheRemoteCover } from "../playlistCover.js";
 import { clearLibraryIndex } from "./libraryIndex.js";
 import { matchSongsToLibrary } from "./libraryMatch.js";
@@ -36,6 +37,138 @@ export interface RemotePlaylistImportInput {
   sourceUrl: string;
 }
 
+/** 榜单类插件的歌单导入:本地曲库 → go-music-dl 补全 → 未命中占位。
+ *  不使用榜单插件自身搜索做导入核实(它只能证明“自己搜得到自己”,不是可播源)。 */
+async function importChartRecommenderPlaylist(
+  input: Omit<RemotePlaylistImportInput, "plugin" | "config">,
+  list: any[],
+): Promise<any> {
+  const { providerId, userId, source, id, name, cover, sourceUrl } = input;
+  const libHits = matchSongsToLibrary(list);
+  const entriesByIdx: (PlaylistEntryInput | null)[] = new Array(list.length).fill(null);
+  const pending: {
+    idx: number;
+    meta: { title: string; artist: string; album: string; durationSec: number; externalSongId: string | null };
+    req: Record<string, unknown>;
+  }[] = [];
+  let libraryMatched = 0;
+
+  for (let i = 0; i < list.length; i++) {
+    const raw: any = list[i] || {};
+    const title = String(raw.name || raw.title || "").trim();
+    const artistRaw = raw.artist ?? raw.artists ?? "";
+    const artist = Array.isArray(artistRaw)
+      ? artistRaw.map((x: any) => String(x)).join(" / ").trim()
+      : String(artistRaw).trim();
+    const album = String(raw.album || "").trim();
+    const durNum = Number(raw.duration || 0);
+    const durationSec = Number.isFinite(durNum) && durNum > 0 ? durNum : 0;
+    const trackSource = String(raw.source || source || "").trim();
+    const remoteId = raw.id != null ? String(raw.id) : (raw.songId != null ? String(raw.songId) : "");
+    const externalSongId = trackSource && remoteId ? `${trackSource}:${remoteId}` : (remoteId || null);
+    const hit = libHits[i];
+    if (hit) {
+      libraryMatched++;
+      entriesByIdx[i] = { id: hit, title };
+      continue;
+    }
+    pending.push({
+      idx: i,
+      meta: { title, artist, album, durationSec, externalSongId },
+      req: {
+        title,
+        artist,
+        album,
+        duration: durationSec,
+        sourceId: "go-music-dl",
+        source: trackSource,
+        remoteId,
+      },
+    });
+  }
+
+  let completeResults: { songId: string | null }[] = [];
+  if (pending.length) {
+    try {
+      // 动态导入避免普通(非榜单)插件导入路径加载 discovery 宿主模块。
+      const { completeBatchFromSources } = await import("../../plugins/discovery.js");
+      completeResults = await completeBatchFromSources(pending.map((p) => p.req));
+    } catch { /* 补全异常全部按未命中占位处理,不阻塞歌单导入 */ }
+  }
+
+  let gmdlMatched = 0;
+  let unmatched = 0;
+  pending.forEach((p, j) => {
+    const sid = completeResults?.[j]?.songId || null;
+    if (sid) {
+      gmdlMatched++;
+      entriesByIdx[p.idx] = { id: sid, title: p.meta.title };
+    } else {
+      unmatched++;
+      entriesByIdx[p.idx] = {
+        title: p.meta.title,
+        externalSongId: p.meta.externalSongId || undefined,
+        externalArtist: p.meta.artist || null,
+        externalAlbum: p.meta.album || null,
+        // playlist_songs.external_duration 统一存毫秒(API 返回时 /1000)
+        externalDuration: p.meta.durationSec > 0 ? Math.round(p.meta.durationSec * 1000) : null,
+        unavailableReason: "曲库中未找到",
+      };
+    }
+  });
+
+  const entries = entriesByIdx.filter((e): e is PlaylistEntryInput => !!e);
+  const fallbackName = (name && name.trim()) || `歌单 ${source}/${id}`;
+  const existing = db.select().from(playlists)
+    .where(and(eq(playlists.sourceUrl, sourceUrl), eq(playlists.ownerId, userId || "")))
+    .get();
+
+  let playlistId: string;
+  if (existing) {
+    playlistId = existing.id;
+    const upd: any = { updatedAt: new Date().toISOString() };
+    if (name && name.trim()) upd.name = fallbackName;
+    db.update(playlists).set(upd).where(eq(playlists.id, playlistId)).run();
+  } else {
+    playlistId = `pl-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    db.insert(playlists).values({
+      id: playlistId,
+      name: fallbackName,
+      ownerId: userId || "",
+      sourceUrl,
+      sourcePlatform: source,
+      sourcePlugin: providerId,
+      externalId: id,
+      coverArt: undefined,
+      syncEnabled: 0,
+    }).run();
+  }
+
+  await replacePlaylistSongs(playlistId, entries);
+  refreshPlaylistCounts(playlistId);
+
+  if (cover) {
+    const cached = await cacheRemoteCover(cover, `pl-${playlistId}`, true);
+    if (cached) db.update(playlists).set({ coverArt: cached, updatedAt: new Date().toISOString() }).where(eq(playlists.id, playlistId)).run();
+  }
+
+  return {
+    success: true,
+    playlistId,
+    name: fallbackName,
+    platform: source,
+    trackCount: entries.length,
+    added: libraryMatched + gmdlMatched,
+    deduped: libraryMatched,
+    libraryMatched,
+    gmdlMatched,
+    unmatched,
+    failed: 0,
+    rejected: 0,
+    created: !existing,
+  };
+}
+
 /** 拉取远程歌单/专辑歌曲并入库,以平台歌单形式持久化。返回任务结果(供异步任务回传)。 */
 export async function importRemotePlaylistLike(input: RemotePlaylistImportInput): Promise<any> {
   const { providerId, plugin, config, userId, source, id, name, cover, sourceUrl } = input;
@@ -44,6 +177,12 @@ export async function importRemotePlaylistLike(input: RemotePlaylistImportInput)
     const { songs: list } = await plugin.playlistSongs(config, source, id);
     if (!Array.isArray(list) || list.length === 0) {
       throw new Error("该歌单没有可导入的歌曲");
+    }
+    // 榜单类插件(Apple Music/华为/QQ/酷狗/网易云/酷我/咪咕/汽水等)只提供榜单元数据,
+    // 自身不是可播源:统一「本地曲库 → go-music-dl 补全 → 未命中占位」,不能把榜单平台
+    // 自己入库成可播 web 歌曲(否则来源列会显示 Apple Music/华为音乐等假来源)。
+    if (isChartRecommenderProvider(providerId)) {
+      return await importChartRecommenderPlaylist({ providerId, userId, source, id, name, cover, sourceUrl }, list);
     }
     // 导入命中门禁 + 库内优先:crossVerifySongs 先批量匹配曲库,已入库的直接短路
     // (不在线搜索、不重复入库);未命中的才逐首在线交叉比对(标题+歌手+专辑+时长全命中才导)。

@@ -20,7 +20,6 @@ import {
   deleteSongDb,
   desc,
   eq,
-  genreIdFor,
   genres,
   getArtistList,
   inArray,
@@ -44,6 +43,7 @@ import {
 import { translate } from "../../i18n.js";
 import { songsSearchPrefilterCondition } from "../../utils/searchFts.js";
 import { stripSourceProvenanceFromTags } from "../../utils/songSource.js";
+import { refreshGenresCacheIfStale } from "../../db/index.js";
 
 // ==================== 列表查询的可复用实现 ====================
 // 把「歌曲/专辑/艺术家」列表处理器的查询实现从路由中抽出为「入参即原始 query
@@ -372,15 +372,18 @@ app.get("/v1/genres", (c) => {
   const page = Math.max(1, parseInt(c.req.query("page") || "1") || 1);
   const pageSize = Math.min(200, Math.max(1, parseInt(c.req.query("pageSize") || "50") || 50));
   const query = (c.req.query("query") || "").trim();
-  const rows = db.select({
-    name: songs.genre,
-    songCount: sql<number>`count(*)`,
-  }).from(songs)
-    .where(and(sql`genre != ''`, eq(songs.kind, "music")))
-    .groupBy(songs.genre)
-    .orderBy(sql`count(*) DESC`)
-    .all();
-  const mapped = rows.filter((r) => r.name).map(r => ({ id: genreIdFor(r.name as string), name: r.name, songCount: r.songCount }));
+  // 只读 genres 统计表(30s TTL 惰性重建);不再每次请求扫 songs 做 GROUP BY。
+  refreshGenresCacheIfStale();
+  const mapped = db.select({
+    id: genres.id,
+    name: genres.name,
+    songCount: genres.songCount,
+  }).from(genres)
+    .where(sql`${genres.songCount} > 0`)
+    .orderBy(sql`${genres.songCount} DESC, ${genres.name} ASC`)
+    .all()
+    .filter((r) => !!r.name)
+    .map((r) => ({ id: r.id, name: r.name as string, songCount: Number(r.songCount || 0) }));
   const filtered = query ? mapped.filter(g => (g.name || "").toLowerCase().includes(query.toLowerCase())) : mapped;
   const total = filtered.length;
   const start = (page - 1) * pageSize;

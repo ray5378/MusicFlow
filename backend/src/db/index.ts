@@ -679,6 +679,15 @@ export function initDatabase() {
       updated_at TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
     );
 
+    -- 关键词↔共享命中歌单预计算关系(按歌单签名重建;详情分页直接 JOIN 读取)。
+    CREATE TABLE IF NOT EXISTS keyword_playlists (
+      keyword_id TEXT NOT NULL,
+      playlist_id TEXT NOT NULL,
+      position INTEGER NOT NULL DEFAULT 0,
+      updated_at TEXT DEFAULT '',
+      PRIMARY KEY (keyword_id, playlist_id)
+    );
+
     CREATE TABLE IF NOT EXISTS flows (
       id TEXT PRIMARY KEY,
       token TEXT UNIQUE NOT NULL,
@@ -950,6 +959,8 @@ export function initDatabase() {
     CREATE INDEX IF NOT EXISTS idx_albums_artist_name ON albums(artist, name);
     -- 关键词漫游:关键词列表按配置顺序读取。
     CREATE INDEX IF NOT EXISTS idx_keywords_sort ON keywords(sort_order, id);
+    CREATE INDEX IF NOT EXISTS idx_keyword_playlists_kw ON keyword_playlists(keyword_id, position);
+    CREATE INDEX IF NOT EXISTS idx_keyword_playlists_pl ON keyword_playlists(playlist_id);
   `);
 
   // SQLite 统计信息会随数据增长而过期;过期后优化器会**挑错索引** —— 这是本轮
@@ -1036,14 +1047,16 @@ export function backfillSongTypes(): number {
   return changes;
 }
 
-// 风格表回填:从 songs.genre 全量同步(幂等,启动时调用)。
-// 每个风格名只分配一次 uuid,之后保持不变;同步最新计数。
+const GENRES_CACHE_TTL_MS = 30_000;
+let genresCacheAt = 0;
+
+// 风格统计缓存:从 songs.genre 全量同步 genres 表(幂等)。
+// 每个风格名只分配一次 uuid,之后保持不变;同步最新计数并清理已无歌曲的旧风格。
 // 2026-12-15:原实现每条风格 2 条 SQL + 每条都生成 uuidv4,且不在事务里 —— 15.3 万行
 // 生产库实测 0.85s(fast-anything profile 第一热点)。改为单事务 + ON CONFLICT 单语句,
 // 且计数未变化时不写盘(WHERE 排除无变化行),减少 WAL 写入与 updated_at 抖动。
 export function backfillGenres(): void {
   const rows = sqlite.prepare("SELECT genre AS name, COUNT(*) AS n FROM songs WHERE genre != '' AND kind = 'music' GROUP BY genre").all() as Array<{ name: string; n: number }>;
-  if (rows.length === 0) return;
   const now = new Date().toISOString();
   const upsert = sqlite.prepare(`
     INSERT INTO genres (id, name, song_count, created_at, updated_at)
@@ -1053,10 +1066,30 @@ export function backfillGenres(): void {
       updated_at = excluded.updated_at
     WHERE genres.song_count IS NOT excluded.song_count
   `);
-  const runAll = sqlite.transaction((list: Array<{ name: string; n: number }>) => {
+  const existing = sqlite.prepare("SELECT id, name FROM genres").all() as Array<{ id: string; name: string }>;
+  const currentNames = new Set(rows.map((r) => r.name));
+  const stale = existing.filter((r) => !currentNames.has(r.name));
+  const del = sqlite.prepare("DELETE FROM genres WHERE id = ?");
+  const runAll = sqlite.transaction((list: Array<{ name: string; n: number }>, staleList: Array<{ id: string; name: string }>) => {
     for (const r of list) upsert.run(uuidv4(), r.name, r.n, now, now);
+    for (const s of staleList) del.run(s.id);
   });
-  runAll(rows);
+  runAll(rows, stale);
+  genresCacheAt = Date.now();
+}
+
+/** /v1/genres 只读 genres 表;按 30s TTL 从 songs 重建统计,避免每次进入风格页全表 GROUP BY。 */
+export function refreshGenresCacheIfStale(force = false): void {
+  const now = Date.now();
+  if (!force && genresCacheAt > 0 && now - genresCacheAt < GENRES_CACHE_TTL_MS) {
+    try {
+      const row = sqlite.prepare("SELECT COUNT(*) AS n FROM genres WHERE song_count > 0").get() as { n?: number } | undefined;
+      if (Number(row?.n || 0) > 0) return;
+    } catch {
+      /* 表尚未就绪时走重建 */
+    }
+  }
+  backfillGenres();
 }
 
 // Delete play history rows older than the retention window (ISO comparison is

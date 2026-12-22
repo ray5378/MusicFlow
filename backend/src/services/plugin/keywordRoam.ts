@@ -1,16 +1,16 @@
 // ==================== 关键词漫游内置插件(recommender / localPlatformRecommend) ====================
 //
-// 用途:按「歌单名包含关键词」把歌单归到关键词虚拟分类下(不写歌曲标签、不建
-// 关键词↔歌单/歌曲表),提供:
+// 用途:按「歌单名包含关键词」把歌单归到关键词虚拟分类下(不写歌曲标签),提供:
 //   - 关键词配置同步(configSchema.keywords text-list,| 表示别名 OR,首词为显示名);
-//   - 实时命中歌单(排除系统歌单 / 关键词漫游歌单,只匹配 kind='music');
+//   - 共享命中歌单预计算到 keyword_playlists(按歌单签名惰性重建),详情直接 JOIN 读取;
 //   - 计数缓存(共享集合 = 公开 + 导入/插件歌单;当前用户视图叠加本人私有歌单);
 //   - 每个关键词每日一份去重随机动态漫游歌单(pl-kw-<keywordId>,≤配置歌曲总数,当日幂等,
 //     漏跑/新关键词首次访问懒生成);
 //   - 当日封面(从命中歌单随机抽一张,回退歌单首曲封面,再回退 null);
 //   - 首页「关键词」分区(recommendLocal,走 /v1/local-recommend 链路)。
 //
-// 数据表:keywords(id, keyword_raw, keyword_display, sort_order, 计数缓存, 当日封面)。
+// 数据表:keywords(id, keyword_raw, keyword_display, sort_order, 计数缓存, 当日封面);
+// keyword_playlists(keyword_id, playlist_id, position) 共享命中关系快照。
 // 动态歌单落 playlists 表(source_plugin='keyword-roam'),普通列表/搜索/REST getPlaylists
 // 统一隐藏,只经关键词入口/首页卡片访问;歌单详情与曲目接口照常可用。
 
@@ -75,7 +75,12 @@ export const DEFAULT_KEYWORDS = [
 const HOUSE_TAG = "[keyword-roam]";
 const COUNTS_SIG_KEY = "keyword-roam:counts-signature";
 const COUNTS_AT_KEY = "keyword-roam:counts-at";
+const RELATIONS_SIG_KEY = "keyword-roam:relations-signature";
+const RELATIONS_AT_KEY = "keyword-roam:relations-at";
 const COUNTS_TTL_MS = 10 * 60_000;
+// 自动匹配/歌单同步会频繁更新歌单签名;签名变了也不允许每次请求都同步全量重算,
+// 至少间隔 30s 再刷一次,避免长时间阻塞事件循环把 /keywords、/genres 一起拖超时。
+const COUNTS_MIN_INTERVAL_MS = 30_000;
 
 export interface ParsedKeyword {
   /** 规范化 raw:别名 trim/去重后以 | 连接(如 流行|POP)。 */
@@ -448,6 +453,16 @@ export function syncKeywordsFromConfig(): KeywordRow[] {
       upsert.run(keywordIdFor(k.raw), k.raw, k.display, i, now, now);
     });
   })();
+  // 关键词配置变化(新增/删除/重排/别名):关系快照与计数缓存立即失效,下个请求强制重算。
+  try {
+    sqlite.prepare("DELETE FROM keyword_playlists").run();
+  } catch {
+    /* 旧库尚未建关系表时忽略 */
+  }
+  setSetting(COUNTS_SIG_KEY, "");
+  setSetting(COUNTS_AT_KEY, "0");
+  setSetting(RELATIONS_SIG_KEY, "");
+  setSetting(RELATIONS_AT_KEY, "0");
   // 关键词删除 → 对应逻辑歌单失效,立即重算保留期/清理历史(窗口为全局默认窗口,无逐歌单覆盖)。
   for (const lid of removedLogicalIds) {
     try {
@@ -528,6 +543,27 @@ export function queryMatchingPlaylists(
   return rows.filter((r) => !fixedIds.has(r.id));
 }
 
+/** 从预计算关系表读取某关键词的共享命中歌单(JOIN playlists 取最新展示字段)。
+ *  仍过滤当前可见性/插件副本/固定推荐歌单,避免关系快照过期时泄漏或误展示。 */
+function querySharedMatchedFromRelations(keywordId: string): PlaylistLiteRow[] {
+  const fixedIds = collectFixedHomeIds();
+  const rows = sqlite
+    .prepare(
+      `SELECT p.id, p.name, p.owner_id, p.is_public, p.cover_art, p.song_count, p.duration,
+              p.source_platform, p.source_url, p.source_plugin, p.updated_at, p.created_at
+       FROM keyword_playlists kp
+       JOIN playlists p ON p.id = kp.playlist_id
+       WHERE kp.keyword_id = ?
+         AND p.kind = 'music'
+         AND COALESCE(p.plugin_logical_id, '') = ''
+         AND COALESCE(p.source_plugin, '') != 'keyword-roam'
+         AND ${SHARED_VISIBILITY_SQL}
+       ORDER BY COALESCE(p.updated_at, p.created_at) DESC, p.id ASC`,
+    )
+    .all(keywordId) as unknown as PlaylistLiteRow[];
+  return rows.filter((r) => !fixedIds.has(r.id));
+}
+
 /** 收集多个歌单里可播放歌曲的去重 song_id 列表(分批 IN 查询,避免 SQLite 变量上限)。 */
 export function collectDistinctSongIds(playlistIds: string[]): string[] {
   const ids = [...new Set(playlistIds.filter(Boolean))];
@@ -539,7 +575,7 @@ export function collectDistinctSongIds(playlistIds: string[]): string[] {
     const ph = chunk.map(() => "?").join(",");
     const rows = sqlite
       .prepare(
-        `SELECT DISTINCT song_id FROM playlist_songs
+        `SELECT DISTINCT song_id FROM playlist_songs INDEXED BY idx_playlist_songs_playlist
          WHERE playlist_id IN (${ph}) AND playable = 1 AND song_id IS NOT NULL`,
       )
       .all(...chunk) as { song_id: string }[];
@@ -575,25 +611,117 @@ function shuffle<T>(arr: T[]): T[] {
 
 // ==================== 计数缓存 ====================
 
-/** 全量重算所有关键词的共享集合计数(歌单数 + 去重歌曲数)。返回实际更新行数。 */
+/** 全量重算所有关键词的共享集合计数(歌单数 + 去重歌曲数)。返回实际更新行数。
+ *  旧实现按关键词逐个跑 LIKE + collectDistinctSongIds,25 个关键词会反复扫歌单与
+ *  playlist_songs(线上约 12s 同步阻塞)。这里改为:共享歌单只查一次、在内存里按
+ *  别名匹配,命中的歌单再分块一次性取歌,按关键词累加去重集合。 */
 export function refreshAllKeywordCounts(): number {
+  const sig = playlistsSignature();
   const rows = listKeywordRows();
-  if (rows.length === 0) return 0;
+  if (rows.length === 0) {
+    sqlite.prepare("DELETE FROM keyword_playlists").run();
+    setSetting(RELATIONS_SIG_KEY, sig);
+    setSetting(RELATIONS_AT_KEY, String(Date.now()));
+    return 0;
+  }
+  const parsedRows = rows.map((row) => ({ row, parsed: parseKeywordRaw(row.keyword_raw) }));
+
+  // 与 queryMatchingPlaylists(sharedOnly) 同口径的候选歌单,一次取出。
+  const fixedIds = collectFixedHomeIds();
+  const sharedPlaylists = sqlite
+    .prepare(
+      `SELECT p.id, p.name FROM playlists p
+       WHERE p.kind = 'music'
+         AND COALESCE(p.plugin_logical_id, '') = ''
+         AND COALESCE(p.source_plugin, '') != 'keyword-roam'
+         AND ${SHARED_VISIBILITY_SQL}
+       ORDER BY COALESCE(p.updated_at, p.created_at) DESC, p.id ASC`,
+    )
+    .all() as { id: string; name: string | null }[];
+  const eligible = sharedPlaylists.filter((p) => !fixedIds.has(p.id));
+
+  const matchedPlaylists: string[][] = parsedRows.map(() => []);
+  const playlistToKeywords = new Map<string, number[]>();
+  for (let ki = 0; ki < parsedRows.length; ki++) {
+    const parsed = parsedRows[ki].parsed;
+    if (!parsed) continue;
+    const aliases = parsed.aliases.map((a) => a.toLowerCase());
+    for (const p of eligible) {
+      const name = String(p.name || "").toLowerCase();
+      if (!aliases.some((a) => name.includes(a))) continue;
+      matchedPlaylists[ki].push(p.id);
+      const list = playlistToKeywords.get(p.id);
+      if (list) list.push(ki);
+      else playlistToKeywords.set(p.id, [ki]);
+    }
+  }
+
+  // 只查被任一关键词命中的歌单歌曲,一次扫描同时累加到所有命中的关键词去重集合。
+  const songSets = parsedRows.map(() => new Set<string>());
+  const matchedIds = [...playlistToKeywords.keys()];
+  const CHUNK = 400;
+  for (let i = 0; i < matchedIds.length; i += CHUNK) {
+    const chunk = matchedIds.slice(i, i + CHUNK);
+    const ph = chunk.map(() => "?").join(",");
+    const songRows = sqlite
+      .prepare(
+        `SELECT playlist_id, song_id FROM playlist_songs INDEXED BY idx_playlist_songs_playlist
+         WHERE playlist_id IN (${ph}) AND playable = 1 AND song_id IS NOT NULL`,
+      )
+      .all(...chunk) as { playlist_id: string; song_id: string }[];
+    for (const sr of songRows) {
+      const kis = playlistToKeywords.get(sr.playlist_id);
+      if (!kis) continue;
+      for (const ki of kis) songSets[ki].add(sr.song_id);
+    }
+  }
+
   const now = new Date().toISOString();
   const upd = sqlite.prepare(`
     UPDATE keywords SET playlist_count = ?, song_count = ?, updated_at = ?
     WHERE id = ? AND (playlist_count != ? OR song_count != ?)
   `);
   let updated = 0;
-  for (const row of rows) {
-    const parsed = parseKeywordRaw(row.keyword_raw);
-    const matched = parsed ? queryMatchingPlaylists(parsed, { sharedOnly: true }) : [];
-    const pc = matched.length;
-    const sc = pc > 0 ? collectDistinctSongIds(matched.map((m) => m.id)).length : 0;
+  for (let ki = 0; ki < parsedRows.length; ki++) {
+    const { row } = parsedRows[ki];
+    const pc = matchedPlaylists[ki].length;
+    const sc = songSets[ki].size;
     const r = upd.run(pc, sc, now, row.id, pc, sc);
     updated += Number(r?.changes || 0);
   }
+
+  // 同步写入关键词↔共享命中歌单关系快照,供详情分页直接 JOIN 读取。
+  const delRelations = sqlite.prepare("DELETE FROM keyword_playlists");
+  const insRelation = sqlite.prepare(
+    "INSERT OR REPLACE INTO keyword_playlists (keyword_id, playlist_id, position, updated_at) VALUES (?, ?, ?, ?)",
+  );
+  const writeRelations = sqlite.transaction(() => {
+    delRelations.run();
+    for (let ki = 0; ki < parsedRows.length; ki++) {
+      const { row } = parsedRows[ki];
+      const ids = matchedPlaylists[ki];
+      for (let pos = 0; pos < ids.length; pos++) {
+        insRelation.run(row.id, ids[pos], pos, now);
+      }
+    }
+  });
+  writeRelations();
+  setSetting(RELATIONS_SIG_KEY, sig);
+  setSetting(RELATIONS_AT_KEY, String(Date.now()));
   return updated;
+}
+
+/** 详情路径用:确保 keyword_playlists 关系快照对应当前歌单签名。
+ *  首次/迁移(无 marker)立即重建;之后沿用 30s 最小间隔,避免自动匹配写歌单时
+ *  每个详情请求都同步重算。 */
+function ensureKeywordRelationsFresh(): void {
+  const sig = playlistsSignature();
+  if (getSetting(RELATIONS_SIG_KEY) === sig) return;
+  const at = parseInt(getSetting(RELATIONS_AT_KEY) || "0", 10) || 0;
+  const age = at > 0 ? Date.now() - at : Number.POSITIVE_INFINITY;
+  if (age < COUNTS_MIN_INTERVAL_MS) return;
+  refreshAllKeywordCounts();
+  touchCountsSignature();
 }
 
 /** 计数缓存惰性刷新:歌单签名变化(或超过 TTL)时全量重算。返回是否发生了重算。 */
@@ -601,10 +729,34 @@ export function refreshKeywordCountsIfStale(force = false): boolean {
   const sig = playlistsSignature();
   const stored = getSetting(COUNTS_SIG_KEY);
   const at = parseInt(getSetting(COUNTS_AT_KEY) || "0", 10) || 0;
-  if (!force && stored === sig && at > 0 && Date.now() - at < COUNTS_TTL_MS) return false;
+  const age = at > 0 ? Date.now() - at : Number.POSITIVE_INFINITY;
+  if (!force) {
+    if (stored === sig && at > 0 && age < COUNTS_TTL_MS) return false;
+    // 签名频繁变化(自动匹配写歌单)时限制最小刷新间隔,防止每个请求都同步重算。
+    if (age < COUNTS_MIN_INTERVAL_MS) return false;
+  }
   refreshAllKeywordCounts();
   touchCountsSignature();
   return true;
+}
+
+/** 统计一组歌单内可播歌曲的去重数:优先在 SQL 里 COUNT(DISTINCT),避免把
+ *  数万 song_id 拉回 JS 再建 Set(私有歌单命中时线上可省 ~1s)。超过 SQLite
+ *  变量上限(999)时回退到分块收集去重。 */
+function countDistinctPlayableSongs(playlistIds: string[]): number {
+  const ids = [...new Set(playlistIds.filter(Boolean))];
+  if (ids.length === 0) return 0;
+  if (ids.length <= 800) {
+    const ph = ids.map(() => "?").join(",");
+    const row = sqlite
+      .prepare(
+        `SELECT COUNT(DISTINCT song_id) AS n FROM playlist_songs INDEXED BY idx_playlist_songs_playlist
+         WHERE playlist_id IN (${ph}) AND playable = 1 AND song_id IS NOT NULL`,
+      )
+      .get(...ids) as { n?: number } | undefined;
+    return Number(row?.n || 0);
+  }
+  return collectDistinctSongIds(ids).length;
 }
 
 /**
@@ -622,7 +774,55 @@ function countsForUser(row: KeywordRow, userId?: string): { playlistCount: numbe
   if (privateRows.length === 0) return { playlistCount: cachedPlaylists, songCount: cachedSongs };
   const sharedRows = queryMatchingPlaylists(parsed, { sharedOnly: true });
   const ids = [...new Set([...sharedRows.map((r) => r.id), ...privateRows.map((r) => r.id)])];
-  return { playlistCount: ids.length, songCount: collectDistinctSongIds(ids).length };
+  return { playlistCount: ids.length, songCount: countDistinctPlayableSongs(ids) };
+}
+
+/** 批量计算一组关键词对当前用户的计数:私有歌单只查一次并在内存匹配,
+ *  绝大多数用户没有命中私有歌单时直接复用共享缓存,避免 25 次全表 LIKE。 */
+function countsForUserBatch(rows: KeywordRow[], userId?: string): Map<string, { playlistCount: number; songCount: number }> {
+  const out = new Map<string, { playlistCount: number; songCount: number }>();
+  let privateRows: { id: string; name: string | null }[] = [];
+  if (userId) {
+    const fixedIds = collectFixedHomeIds();
+    privateRows = (sqlite
+      .prepare(
+        `SELECT p.id, p.name FROM playlists p
+         WHERE p.kind = 'music'
+           AND COALESCE(p.plugin_logical_id, '') = ''
+           AND COALESCE(p.source_plugin, '') != 'keyword-roam'
+           AND p.owner_id = ?
+           AND NOT ${SHARED_VISIBILITY_SQL}`,
+      )
+      .all(userId) as { id: string; name: string | null }[])
+      .filter((p) => !fixedIds.has(p.id));
+  }
+  for (const row of rows) {
+    const cached = { playlistCount: Number(row.playlist_count || 0), songCount: Number(row.song_count || 0) };
+    if (!userId || privateRows.length === 0) {
+      out.set(row.id, cached);
+      continue;
+    }
+    const parsed = parseKeywordRaw(row.keyword_raw);
+    if (!parsed) {
+      out.set(row.id, cached);
+      continue;
+    }
+    const aliases = parsed.aliases.map((a) => a.toLowerCase());
+    const privIds = privateRows
+      .filter((p) => {
+        const name = String(p.name || "").toLowerCase();
+        return aliases.some((a) => name.includes(a));
+      })
+      .map((p) => p.id);
+    if (privIds.length === 0) {
+      out.set(row.id, cached);
+      continue;
+    }
+    const sharedRows = queryMatchingPlaylists(parsed, { sharedOnly: true });
+    const ids = [...new Set([...sharedRows.map((r) => r.id), ...privIds])];
+    out.set(row.id, { playlistCount: ids.length, songCount: countDistinctPlayableSongs(ids) });
+  }
+  return out;
 }
 
 // ==================== 动态漫游歌单 / 当日封面 ====================
@@ -994,7 +1194,7 @@ export function getKeywordsForUser(userId?: string): { items: KeywordView[]; dis
   refreshKeywordCountsIfStale();
   const today = todayStr();
   const rows = listKeywordRows();
-  const items: KeywordView[] = [];
+  const resolved: KeywordRow[] = [];
   for (const row of rows) {
     let cur = row;
     if (cur.cover_date !== today) {
@@ -1006,7 +1206,15 @@ export function getKeywordsForUser(userId?: string): { items: KeywordView[]; dis
         log.warn(`刷新关键词共享元数据失败(${cur.keyword_raw})`, { err: e?.message || e });
       }
     }
-    const counts = countsForUser(cur, userId);
+    resolved.push(cur);
+  }
+  const countsMap = countsForUserBatch(resolved, userId);
+  const items: KeywordView[] = [];
+  for (const cur of resolved) {
+    const counts = countsMap.get(cur.id) || {
+      playlistCount: Number(cur.playlist_count || 0),
+      songCount: Number(cur.song_count || 0),
+    };
     items.push({
       id: cur.id,
       raw: cur.keyword_raw,
@@ -1055,12 +1263,31 @@ export function getKeywordPlaylists(
         log.warn(`刷新关键词共享元数据失败(${row.keyword_raw})`, { err: e?.message || e });
       }
     }
+    ensureKeywordRelationsFresh();
   }
 
   const page = Math.max(1, Math.floor(Number(opts.page) || 1));
   const pageSize = Math.min(100, Math.max(1, Math.floor(Number(opts.pageSize) || 20)));
   const query = String(opts.query || "").trim().toLowerCase();
-  let matched = queryMatchingPlaylists(parsed, userId ? { userId } : { sharedOnly: true });
+  // 共享命中直接读预计算关系表;当前用户私有命中歌单仍实时少量合并(与旧语义一致)。
+  let matched = querySharedMatchedFromRelations(row.id);
+  if (userId) {
+    const privateRows = queryMatchingPlaylists(parsed, { privateOwnerId: userId });
+    if (privateRows.length > 0) {
+      const seen = new Set(matched.map((p) => p.id));
+      for (const p of privateRows) {
+        if (seen.has(p.id)) continue;
+        seen.add(p.id);
+        matched.push(p);
+      }
+      matched.sort((a, b) => {
+        const ta = a.updated_at || a.created_at || "";
+        const tb = b.updated_at || b.created_at || "";
+        if (ta !== tb) return ta < tb ? 1 : -1;
+        return a.id.localeCompare(b.id);
+      });
+    }
+  }
   if (query) matched = matched.filter((p) => (p.name || "").toLowerCase().includes(query));
   const total = matched.length;
   const slice = matched.slice((page - 1) * pageSize, page * pageSize);

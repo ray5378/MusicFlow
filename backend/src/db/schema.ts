@@ -468,8 +468,8 @@ export const genres = sqliteTable("genres", {
   updatedAt: text("updated_at").default(""),
 });
 
-// 关键词漫游:关键词定义 + 计数缓存 + 当日封面。命中歌单实时按 playlists.name
-// 匹配(不落关键词↔歌单/歌曲表),动态漫游歌单以 source_plugin='keyword-roam' 落 playlists。
+// 关键词漫游:关键词定义 + 计数缓存 + 当日封面。共享命中歌单预计算到
+// keyword_playlists(按歌单签名惰性重建),动态漫游歌单以 source_plugin='keyword-roam' 落 playlists。
 export const keywords = sqliteTable("keywords", {
   id: text("id").primaryKey(), // kw- + sha1(keyword_raw) 前 10 位(稳定,删除再加回 id 不漂移)
   keywordRaw: text("keyword_raw").notNull().unique(), // 原始配置行,如 流行|POP
@@ -483,6 +483,21 @@ export const keywords = sqliteTable("keywords", {
   createdAt: text("created_at").default(""),
   updatedAt: text("updated_at").default(""),
 });
+
+// 关键词 ↔ 共享命中歌单预计算关系(只存共享集合;当前用户私有命中歌单仍实时少量合并)。
+// 由 refreshAllKeywordCounts 按歌单签名重建,详情分页直接 JOIN playlists 读取,不再逐次 LIKE。
+export const keywordPlaylists = sqliteTable(
+  "keyword_playlists",
+  {
+    keywordId: text("keyword_id").notNull(),
+    playlistId: text("playlist_id").notNull(),
+    position: integer("position").notNull().default(0),
+    updatedAt: text("updated_at").default(""),
+  },
+  (t) => ({
+    pk: primaryKey({ columns: [t.keywordId, t.playlistId] }),
+  }),
+);
 
 // 音流(MusicFlow):一条可复用的自动播放流程(等设备上线→音量→播放模式→播歌单)。
 // 每个流程持有一个唯一 token,对外暴露免登录的 webhook 链接。

@@ -1113,6 +1113,7 @@
     "noPlaylists": "No playlists yet; create one first",
     "newPlaylistPlaceholder": "New playlist name...",
     "createAndAdd": "Create and add",
+    "retry": "Retry",
     "added": "Added {count} songs to \"{name}\"",
     "addFailed": "Add failed",
     "createdAndAdded": "Created and added {count} songs",

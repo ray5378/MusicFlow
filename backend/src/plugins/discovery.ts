@@ -1640,13 +1640,13 @@ async function upsertPluginPlaylist(playlistId: string, opts: any, sourcePlugin?
   const updStmt = sqlite.prepare(
     `UPDATE playlist_songs
         SET song_id = ?, position = ?, playable = ?, external_song_id = ?, external_title = ?,
-            external_artist = ?, external_album = ?, external_duration = ?, unavailable_reason = NULL
+            external_artist = ?, external_album = ?, external_duration = ?, unavailable_reason = ?
       WHERE id = ?`,
   );
   const insStmt = sqlite.prepare(
     `INSERT INTO playlist_songs
-       (playlist_id, song_id, position, playable, external_song_id, external_title, external_artist, external_album, external_duration)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       (playlist_id, song_id, position, playable, external_song_id, external_title, external_artist, external_album, external_duration, unavailable_reason)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   );
   const delStmt = sqlite.prepare("DELETE FROM playlist_songs WHERE id = ?");
 
@@ -1676,9 +1676,11 @@ async function upsertPluginPlaylist(playlistId: string, opts: any, sourcePlugin?
         }
         // 新条目未带外部键时保留旧外部键(旧插件 {songId} 升级后逐步补齐)
         if (!extId && prev.external_song_id) extId = String(prev.external_song_id);
-        updStmt.run(sid, i, sid ? 1 : 0, extId, extTitle, extArtist, extAlbum, extDuration, prev.id);
+        const unavailableReason: string | null = sid ? null : (typeof e.unavailableReason === "string" && e.unavailableReason ? e.unavailableReason : "曲库中未找到");
+        updStmt.run(sid, i, sid ? 1 : 0, extId, extTitle, extArtist, extAlbum, extDuration, unavailableReason, prev.id);
       } else {
-        insStmt.run(playlistId, sid, i, sid ? 1 : 0, extId, extTitle, extArtist, extAlbum, extDuration);
+        const unavailableReason: string | null = sid ? null : (typeof e.unavailableReason === "string" && e.unavailableReason ? e.unavailableReason : "曲库中未找到");
+        insStmt.run(playlistId, sid, i, sid ? 1 : 0, extId, extTitle, extArtist, extAlbum, extDuration, unavailableReason);
       }
     });
     for (const r of prevRows) {
@@ -1735,6 +1737,9 @@ function selectCompleteSources(onlySource: string): { manifest: any; impl: any }
   const selected: { manifest: any; impl: any }[] = [];
   for (const { manifest, impl } of getEnabledByCapability("search")) {
     if (onlySource && manifest.id !== onlySource) continue;
+    // 榜单/推荐类插件(recommender)只提供榜单与元数据,自身不是可播源;
+    // 即使没显式指定 sourceId,也绝不能把它们当在线补全源导入成 web 歌曲。
+    if (String(manifest?.type || "").toLowerCase() === "recommender") continue;
     if (typeof impl?.search !== "function") continue;
     selected.push({ manifest, impl });
   }
@@ -1985,7 +1990,7 @@ async function completeBatchChunk(list: any[]): Promise<{ songId: string | null 
 }
 
 const COMPLETE_BATCH_CHUNK = 2000;
-async function completeBatchFromSources(list: any): Promise<{ songId: string | null }[]> {
+export async function completeBatchFromSources(list: any): Promise<{ songId: string | null }[]> {
   const all = Array.isArray(list) ? list : [];
   if (!all.length) return [];
   const out: { songId: string | null }[] = [];

@@ -80,8 +80,21 @@ export function findRecommendPlaylist(id: string, providerId?: string): any | nu
   return all.find((p) => !p.pluginLogicalId && allRecommendPrefixes().some((pref) => p.sourceUrl === `${pref}${id}`)) || null;
 }
 
+export interface PlaylistEntryInput {
+  /** 可播歌曲绑定;未命中占位时为空 */
+  id?: string | null;
+  title: string;
+  /** 榜单/外部平台歌曲键(如 apple:123 / huawei:456);占位条目用于稳定复用 */
+  externalSongId?: string | null;
+  externalArtist?: string | null;
+  externalAlbum?: string | null;
+  /** 毫秒(与 playlist_songs.external_duration 约定一致) */
+  externalDuration?: number | null;
+  unavailableReason?: string | null;
+}
+
 /** Update a local playlist's entry set to the given online songs *incrementally*.
- *  Already-present entries (keyed by song id) are reused — only their position is
+ *  Already-present entries (keyed by song id / external id) are reused — only their position is
  *  corrected when it drifted — removed entries are deleted, and genuinely new
  *  ones are inserted. Avoids clearing and re-inserting the whole playlist.
  *
@@ -89,7 +102,7 @@ export function findRecommendPlaylist(id: string, providerId?: string): any | nu
  *  sleepBetweenBatch() pause between chunks, so a few-thousand-row sync no
  *  longer blocks the event loop for one long synchronous transaction. Small
  *  diffs run as a single transaction, exactly like the old path. */
-export async function replacePlaylistSongs(playlistId: string, songIds: { id: string; title: string }[]) {
+export async function replacePlaylistSongs(playlistId: string, songIds: PlaylistEntryInput[]) {
   const existingRows = db.select().from(playlistSongs)
     .where(eq(playlistSongs.playlistId, playlistId)).all();
   const existMap = new Map<string, any>();
@@ -98,25 +111,65 @@ export async function replacePlaylistSongs(playlistId: string, songIds: { id: st
     if (key) existMap.set(key, e);
   }
   const seen = new Set<string>();
+  const entryKey = (s: PlaylistEntryInput): string =>
+    s.id ? String(s.id) : (s.externalSongId ? String(s.externalSongId) : `ext:${s.title}|${s.externalArtist || ""}`);
 
-  // 一次遍历分出「新增」与「position 漂移需更新」两批,避免逐行 INSERT/UPDATE。
+  // 一次遍历分出「新增」「position 漂移」「绑定/占位状态变化」三批,避免逐行 INSERT/UPDATE。
   const inserts: any[] = [];
   const posUpdates: { id: number; position: number }[] = [];
+  const statusUpdates: {
+    id: number; position: number; songId: string | null; playable: number;
+    externalSongId: string | null; externalTitle: string | null; externalArtist: string | null;
+    externalAlbum: string | null; externalDuration: number | null; unavailableReason: string | null;
+  }[] = [];
   songIds.forEach((s, gi) => {
-    seen.add(s.id);
-    const prev = existMap.get(s.id);
+    const sid = s.id ? String(s.id) : null;
+    const key = entryKey(s);
+    seen.add(key);
+    const prev = existMap.get(key);
     if (prev) {
-      if (prev.position !== gi) posUpdates.push({ id: prev.id, position: gi });
-    } else {
+      const desiredPlayable = sid ? 1 : 0;
+      const statusChanged = (prev.songId || null) !== sid || Number(prev.playable || 0) !== desiredPlayable;
+      if (statusChanged) {
+        statusUpdates.push({
+          id: prev.id,
+          position: gi,
+          songId: sid,
+          playable: desiredPlayable,
+          externalSongId: s.externalSongId || prev.externalSongId || null,
+          externalTitle: prev.externalTitle || s.title || null,
+          externalArtist: s.externalArtist ?? prev.externalArtist ?? null,
+          externalAlbum: s.externalAlbum ?? prev.externalAlbum ?? null,
+          externalDuration: s.externalDuration ?? prev.externalDuration ?? null,
+          unavailableReason: sid ? null : (s.unavailableReason || "曲库中未找到"),
+        });
+      } else if (prev.position !== gi) {
+        posUpdates.push({ id: prev.id, position: gi });
+      }
+    } else if (sid) {
       inserts.push({
         playlistId,
-        songId: s.id,
+        songId: sid,
         position: gi,
         playable: 1,
         // external_title 保留真实歌名(该行若日后失去 song_id,未匹配匹配路径还能按名字搜回);
         // external_song_id 不再写 s.id —— 那是库内歌曲自己的 UUID,不是平台 id,
         // 写进去既无消费者,又会在导出时被当作 externalId 带出去(见 exportPlaylistEntries)。
         externalTitle: s.title,
+      });
+    } else {
+      // 未命中占位:不可播 + 保留外部元数据,前端显示「未命中」,后续可被自动匹配补回。
+      inserts.push({
+        playlistId,
+        songId: null,
+        position: gi,
+        playable: 0,
+        externalSongId: s.externalSongId || null,
+        externalTitle: s.title || null,
+        externalArtist: s.externalArtist || null,
+        externalAlbum: s.externalAlbum || null,
+        externalDuration: s.externalDuration ?? null,
+        unavailableReason: s.unavailableReason || "曲库中未找到",
       });
     }
   });
@@ -129,6 +182,28 @@ export async function replacePlaylistSongs(playlistId: string, songIds: { id: st
       if (chunk.length) db.insert(playlistSongs).values(chunk).run();
     });
     if (off + TX_CHUNK < inserts.length) await sleepBetweenBatch();
+  }
+
+  // 绑定/占位状态变化(如重新导入后由可播变未命中,或反之):逐条更新(正常重导通常为空)。
+  if (statusUpdates.length) {
+    const upd = sqlite.prepare(
+      `UPDATE playlist_songs
+          SET song_id = ?, position = ?, playable = ?, external_song_id = ?, external_title = ?,
+              external_artist = ?, external_album = ?, external_duration = ?, unavailable_reason = ?
+        WHERE id = ?`,
+    );
+    for (let off = 0; off < statusUpdates.length; off += TX_CHUNK) {
+      const chunk = statusUpdates.slice(off, off + TX_CHUNK);
+      db.transaction(() => {
+        for (const u of chunk) {
+          upd.run(
+            u.songId, u.position, u.playable, u.externalSongId, u.externalTitle,
+            u.externalArtist, u.externalAlbum, u.externalDuration, u.unavailableReason, u.id,
+          );
+        }
+      });
+      if (off + TX_CHUNK < statusUpdates.length) await sleepBetweenBatch();
+    }
   }
 
   // position 漂移的行:单条 CASE 批量更新(替代逐行 UPDATE)。只有 position 一列,

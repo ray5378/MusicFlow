@@ -12,6 +12,10 @@
 
     <!-- 全部类合歌单:每个类合歌单一张卡(封面为当日封面,与首页分区同源) -->
     <template v-if="!currentKeyword">
+      <div v-if="keywordsError" class="load-error">
+        <span>{{ t('common.loadFailed') }}</span>
+        <el-button size="small" @click="loadKeywords">{{ t('genres.retry') }}</el-button>
+      </div>
       <div class="keyword-grid" v-loading="keywordsLoading">
         <PlaylistCard
           v-for="(k, idx) in keywords"
@@ -25,7 +29,7 @@
           lazy-cover
           @open="openKeyword(k)"
         />
-        <div v-if="!keywordsLoading && keywords.length === 0" class="keyword-empty">{{ t('keywords.empty') }}</div>
+        <div v-if="!keywordsLoading && !keywordsError && keywords.length === 0" class="keyword-empty">{{ t('keywords.empty') }}</div>
       </div>
     </template>
 
@@ -34,6 +38,10 @@
       <div class="keyword-header">
         <h3>{{ currentKeyword.name }}</h3>
         <span class="keyword-meta">{{ t('genres.playlistsCount', { count: currentKeyword.playlistCount }) }}</span>
+      </div>
+      <div v-if="keywordDetailError" class="load-error">
+        <span>{{ t('common.loadFailed') }}</span>
+        <el-button size="small" @click="loadKeywordPlaylists">{{ t('genres.retry') }}</el-button>
       </div>
       <div class="keyword-grid" v-loading="keywordLoading">
         <PlaylistCard
@@ -48,7 +56,7 @@
           lazy-cover
           @open="go('/playlists/' + pl.id)"
         />
-        <div v-if="!keywordLoading && keywordPlaylists.length === 0" class="keyword-empty">{{ t('genres.keywordEmpty') }}</div>
+        <div v-if="!keywordLoading && !keywordDetailError && keywordPlaylists.length === 0" class="keyword-empty">{{ t('genres.keywordEmpty') }}</div>
       </div>
       <div class="pagination-bar" v-if="keywordTotal > 0">
         <PagePagination
@@ -79,6 +87,11 @@ const router = useRouter();
 const route = useRoute();
 const play = usePlayContent();
 
+// 列表/详情接口耗时可能随歌单量增长;单独放宽超时,失败时保留已有数据并显示重试。
+const KEYWORDS_TIMEOUT_MS = 30_000;
+const keywordsError = ref(false);
+const keywordDetailError = ref(false);
+
 const keywords = ref<any[]>([]);
 const keywordsLoading = ref(false);
 const currentKeywordId = ref("");
@@ -107,11 +120,12 @@ function cardSubtitle(k: any) {
 
 async function loadKeywords() {
   keywordsLoading.value = true;
+  keywordsError.value = false;
   try {
-    const res = await api.get("/rest/api/v1/keywords");
+    const res = await api.get("/rest/api/v1/keywords", { timeout: KEYWORDS_TIMEOUT_MS });
     keywords.value = res.data.disabled ? [] : (res.data.items || []);
   } catch {
-    keywords.value = [];
+    keywordsError.value = true;
   } finally {
     keywordsLoading.value = false;
   }
@@ -138,6 +152,8 @@ function syncFromRoute() {
   currentKeywordId.value = hit.id;
   if (changed) {
     keywordPage.value = 1;
+    keywordPlaylists.value = [];
+    keywordTotal.value = 0;
     loadKeywordPlaylists();
   }
 }
@@ -154,15 +170,16 @@ async function loadKeywordPlaylists() {
   const kw = currentKeyword.value;
   if (!kw) return;
   keywordLoading.value = true;
+  keywordDetailError.value = false;
   try {
     const res = await api.get(`/rest/api/v1/keywords/${kw.id}/playlists`, {
       params: { page: keywordPage.value, pageSize: keywordPageSize.value },
+      timeout: KEYWORDS_TIMEOUT_MS,
     });
     keywordPlaylists.value = res.data.items || [];
     keywordTotal.value = res.data.total || 0;
   } catch {
-    keywordPlaylists.value = [];
-    keywordTotal.value = 0;
+    keywordDetailError.value = true;
   } finally {
     keywordLoading.value = false;
   }
@@ -212,6 +229,7 @@ onMounted(async () => {
 .keyword-header { display: flex; align-items: baseline; gap: 10px; margin: 4px 0 16px; h3 { font-size: 20px; font-weight: 600; color: var(--fnos-text-primary); } .keyword-meta { font-size: 12px; color: var(--fnos-text-tertiary); } }
 .keyword-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 16px; min-height: 80px; }
 .keyword-empty { width: 100%; text-align: center; color: var(--fnos-text-muted); padding: 30px 0; font-size: 13px; }
+.load-error { display: flex; align-items: center; gap: 10px; padding: 10px 14px; margin-bottom: 12px; border-radius: 8px; background: var(--fnos-red-soft); color: var(--fnos-red); font-size: 13px; }
 .pagination-bar { margin-top: 20px; display: flex; justify-content: center; }
 
 @media (max-width: 768px) {
