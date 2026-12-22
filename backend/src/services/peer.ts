@@ -865,12 +865,18 @@ export class PeerManager extends EventEmitter {
   private persistLocalShuffle(
     peerId: string,
     entry: { order: number[]; pos: number; len: number },
+    itemsOverride?: QueueItem[],
   ): void {
     try {
-      const row = db.select().from(localQueues).where(eq(localQueues.peerId, peerId)).get();
-      let items: QueueItem[] = [];
-      if (row) {
-        try { items = JSON.parse(row.itemsJson || "[]") as QueueItem[]; } catch { items = []; }
+      let items: QueueItem[];
+      if (itemsOverride) {
+        items = itemsOverride;
+      } else {
+        items = [];
+        const row = db.select().from(localQueues).where(eq(localQueues.peerId, peerId)).get();
+        if (row) {
+          try { items = JSON.parse(row.itemsJson || "[]") as QueueItem[]; } catch { items = []; }
+        }
       }
       this.ensureLocalEntryKeys(items);
       const keys = this.keysFor(items);
@@ -1145,12 +1151,15 @@ export class PeerManager extends EventEmitter {
     // shuffle:惰性物化并带上序列 → peekUpcomingPositions 的 shuffle 分支
     // 从此对本机队列生效(此前缺序列只能扫 0 个位置)。
     if (playMode === "shuffle" && items.length > 1) {
-      const sh = this.ensureLocalShuffle(peerId, row.currentIndex, items.length, {
+      const sh = this.ensureLocalShuffle(peerId, currentIndex, items.length, {
         items, sourcePlaylistId: row.sourcePlaylistId, userId: row.userId || userIdOfLocalPeer(peerId),
       });
       src.shuffleOrder = sh.order;
-      const alignedPos = currentIndex !== row.currentIndex ? sh.order.indexOf(currentIndex) : sh.pos;
+      // 始终按当前曲（实时上报 songId 优先）在序列中的位置对齐：shufflePos 可能因重启/旧数据过期，
+      // 直接用过期游标会把当前曲当「下一首」预热/预取错歌。
+      const alignedPos = sh.order.indexOf(currentIndex);
       src.shufflePos = alignedPos >= 0 ? alignedPos : sh.pos;
+      src.shuffleLen = sh.len;
     }
     return src;
   }
@@ -1432,7 +1441,7 @@ export class PeerManager extends EventEmitter {
         epoch: (sh.epoch ?? 0) + 1,
       };
       this.localShuffle.set(peerId, next);
-      this.persistLocalShuffle(peerId, next);
+      this.persistLocalShuffle(peerId, next, items);
     } else {
       this.localShuffle.delete(peerId);
     }
@@ -1494,7 +1503,7 @@ export class PeerManager extends EventEmitter {
         epoch: (sh.epoch ?? 0) + 1,
       };
       this.localShuffle.set(peerId, next);
-      this.persistLocalShuffle(peerId, next);
+      this.persistLocalShuffle(peerId, next, items);
     } else {
       this.localShuffle.delete(peerId);
     }
@@ -1636,13 +1645,25 @@ export class PeerManager extends EventEmitter {
     // 误判成「远端清空队列」而停播(流转接回时的竞态实测),直接忽略。
     if (items.length === 0) return;
     const now = new Date().toISOString();
-    db.update(localQueues).set({ currentIndex: index, lastActiveAt: now, updatedAt: now })
-      .where(eq(localQueues.peerId, peerId)).run();
-    const sh = this.localShuffle.get(peerId);
-    if (sh) {
+    const mode = (existing.playMode as PlayMode) || "order";
+    let shufflePos: number | undefined;
+    if (mode === "shuffle" && items.length > 1) {
+      // 随机模式：游标变化必须同步序列位置并落库，否则重启后旧 shufflePos 会预热/预取错歌。
+      const sh = this.ensureLocalShuffle(peerId, index, items.length, {
+        items, sourcePlaylistId: existing.sourcePlaylistId, userId: existing.userId || userIdOfLocalPeer(peerId),
+      });
       const pos = sh.order.indexOf(index);
-      if (pos >= 0) sh.pos = pos;
+      if (pos >= 0) {
+        sh.pos = pos;
+        shufflePos = pos;
+      }
     }
+    db.update(localQueues).set({
+      currentIndex: index,
+      lastActiveAt: now,
+      updatedAt: now,
+      ...(shufflePos !== undefined ? { shufflePos } : {}),
+    }).where(eq(localQueues.peerId, peerId)).run();
     this.scheduleLocalPreProbe(peerId);
     resetDrainPreheat(peerId);
     // ★ 切歌事件 = 最准的预取时机:游标刚动,立刻把下一首取进内存。

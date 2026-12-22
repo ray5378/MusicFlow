@@ -933,11 +933,20 @@ export const usePlayerStore = defineStore("player", () => {
     if (probing || localQueue.value.length === 0) return;
     const n = localQueue.value.length;
     const cands: string[] = [];
-    const unseen = (idx: number): boolean => {
+    // 候选选择：实际下一首（第一候选）即便已判过 playable 也要带上 —— 服务端 prepare 按
+    // 候选顺序只预取前 lookahead 首，若把它跳过就会把预取额度浪费在更后面的歌上。
+    // 已判 unplayable 的跳过（推进时会预跳它，不该占预取额度）。
+    // 远程歌(带 streamUrl)跳过预探测:后端 probe 按 DB songId 判可用性,远程歌
+    // 无 DB 行会被误判不可播;其可用性由播放时的失败兜底(跳过/换源)处理。
+    const pickCandidate = (idx: number, first: boolean): boolean => {
       const s = localQueue.value[idx];
-      // 远程歌(带 streamUrl)跳过预探测:后端 probe 按 DB songId 判可用性,远程歌
-      // 无 DB 行会被误判不可播;其可用性由播放时的失败兜底(跳过/换源)处理。
-      return !!s && !s.streamUrl && !probeCache.has(s.id) && idx !== localIndex.value;
+      if (!s || s.streamUrl || idx === localIndex.value) return false;
+      const v = probeCache.get(s.id);
+      if (v === "unplayable") return false;
+      if (v && !first) return false;
+      if (cands.includes(s.id)) return false;
+      cands.push(s.id);
+      return true;
     };
     if (localPlayMode.value === "shuffle") {
       // 随机模式:优先沿**服务端权威序列**取接下来 3 首(精确命中实际播放顺序)。
@@ -952,30 +961,33 @@ export const usePlayerStore = defineStore("player", () => {
         }
         if (pos >= 0) {
           for (let i = pos + 1; i < order.length && used < PROBE_WINDOW; i++) {
-            const s = localQueue.value[order[i]];
-            if (s && !s.streamUrl && !probeCache.has(s.id)) { cands.push(s.id); used++; }
+            if (pickCandidate(order[i], used === 0)) used++;
           }
         }
       } else {
         ensureShuffleReady();
         for (let i = shufflePos + 1; i < shuffleOrder.length && used < PROBE_WINDOW; i++) {
-          const s = localQueue.value[shuffleOrder[i]];
-          if (s && !s.streamUrl && !probeCache.has(s.id)) { cands.push(s.id); used++; }
+          if (pickCandidate(shuffleOrder[i], used === 0)) used++;
         }
       }
       // 序列剩余不足 3 首:为下一轮洗牌补随机未探测候选(渐进预热)。
       for (let tries = 0; tries < n && used < PROBE_WINDOW; tries++) {
         const idx = Math.floor(Math.random() * n);
         const s = localQueue.value[idx];
-        if (s && !s.streamUrl && !probeCache.has(s.id) && !cands.includes(s.id)) { cands.push(s.id); used++; }
+        if (s && !s.streamUrl && !probeCache.has(s.id) && idx !== localIndex.value && !cands.includes(s.id)) {
+          cands.push(s.id);
+          used++;
+        }
       }
     } else {
+      let used = 0;
       for (let i = 1; i <= PROBE_WINDOW; i++) {
         const idx = localIndex.value + i;
-        if (idx < n && unseen(idx)) cands.push(localQueue.value[idx].id);
-        else if (idx >= n && localPlayMode.value === "all") {
+        if (idx < n) {
+          if (pickCandidate(idx, used === 0)) used++;
+        } else if (localPlayMode.value === "all") {
           const wrap = idx % n;
-          if (wrap !== localIndex.value && unseen(wrap)) cands.push(localQueue.value[wrap].id);
+          if (wrap !== localIndex.value && pickCandidate(wrap, used === 0)) used++;
         }
       }
     }
@@ -1228,6 +1240,25 @@ export const usePlayerStore = defineStore("player", () => {
     // 上一首始终切歌:不做「进度>3s 先回到当前曲开头」的常规播放器行为——用户
     // 要求点上一首就是跳转,不重播当前曲。
     if (localPlayMode.value === "shuffle") {
+      // 随机模式优先沿服务端权威序列回退（与 localNext 同一套），避免只推进了
+      // srvShufflePos 而本地 shufflePos 停在旧位置导致「上一首」原地不动。
+      if (serverShuffleUsable()) {
+        const order = srvShuffleOrder as number[];
+        let pos = srvShufflePos;
+        if (pos < 0 || pos >= order.length || order[pos] !== localIndex.value) {
+          pos = order.indexOf(localIndex.value);
+        }
+        if (pos > 0) {
+          srvShufflePos = pos - 1;
+          localIndex.value = order[srvShufflePos];
+          shuffleOrder = order.slice();
+          shufflePos = srvShufflePos;
+          shuffleLen = order.length;
+        }
+        startLocalPlayback();
+        syncLocalIndex();
+        return;
+      }
       ensureShuffleReady();
       if (shufflePos > 0) {
         shufflePos--;

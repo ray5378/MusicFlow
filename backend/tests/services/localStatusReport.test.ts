@@ -12,7 +12,7 @@ import "../plugins/_env.js";
 
 import { describe, it, expect, beforeAll, beforeEach, afterEach, vi } from "vitest";
 import { db, initDatabase, sqlite } from "../../src/db/index.js";
-import { users } from "../../src/db/schema.js";
+import { users, localQueues } from "../../src/db/schema.js";
 import { eq } from "drizzle-orm";
 import { getPeerManager } from "../../src/services/peer.js";
 import {
@@ -253,5 +253,107 @@ describe("本机曲末预热 PeerManager.reportLocalStatus", () => {
     expect(prefetchBucketsForTest().some(b => b.id === id)).toBe(true);
     pm.reportLocalStatus(id, { state: "STOPPED" });
     expect(prefetchBucketsForTest().some(b => b.id === id)).toBe(false);
+  });
+});
+
+describe("本机曲末预热（随机模式 shuffle）", () => {
+  const IDS = ["s0", "s1", "s2", "s3", "s4"];
+
+  function installCapture(calls: string[]): void {
+    setDrainPreheatExecutorForTest(async (songId: string) => {
+      calls.push(songId);
+      return { row: { id: songId }, reason: "local-probe-ok" };
+    });
+  }
+
+  /** 建一个 5 首 shuffle 队列，并把持久化序列固定为 order（entryKey 格式）。 */
+  function forceShuffleOrder(id: string, order: number[]): void {
+    const pm = getPeerManager();
+    pm.localPlayFrom(id, "u1", IDS.map((songId) => ({ songId, duration: 200 })) as any, 0);
+    const row = db.select().from(localQueues).where(eq(localQueues.peerId, id)).get() as any;
+    const items = JSON.parse(row.itemsJson || "[]") as any[];
+    const keys = items.map((it) => String(it.entryKey));
+    db.update(localQueues).set({
+      playMode: "shuffle",
+      shuffleOrderJson: JSON.stringify(order.map((i) => keys[i])),
+      shufflePos: 0,
+      shuffleLen: order.length,
+      currentIndex: order[0],
+    }).where(eq(localQueues.peerId, id)).run();
+    (pm as any).localShuffle.delete(id);
+  }
+
+  function orderSongIds(id: string): string[] {
+    const snap = getPeerManager().getQueueSnapshot(id)!;
+    return (snap.shuffleOrder || []).map((i) => snap.items[i]?.songId);
+  }
+
+  it("曲末预热沿服务端洗牌序取下一首，而不是队列下标下一首", async () => {
+    const id = "local:u1:sh-drain-order";
+    const calls: string[] = [];
+    installCapture(calls);
+    forceShuffleOrder(id, [0, 3, 1, 4, 2]);
+    const pm = getPeerManager();
+    pm.reportLocalStatus(id, { state: "PLAYING", position: 170, duration: 200, songId: "s0" });
+    await flush();
+    // 顺序下标下一首是 s1；洗牌序列下一首是 order[1]=3 → s3
+    expect(calls).toEqual(["s3"]);
+  });
+
+  it("localSetIndex 同步并持久化 shufflePos：重启恢复后序列与游标不回退", async () => {
+    const id = "local:u1:sh-index-persist";
+    forceShuffleOrder(id, [0, 3, 1, 4, 2]);
+    const pm = getPeerManager();
+    pm.localSetIndex(id, 3);
+    expect(pm.getQueueSnapshot(id)!.shufflePos).toBe(1);
+    // 模拟重启：清内存，仅靠 DB 恢复
+    (pm as any).localShuffle.delete(id);
+    const restored = pm.getQueueSnapshot(id)!;
+    expect(orderSongIds(id)).toEqual(["s0", "s3", "s1", "s4", "s2"]);
+    expect(restored.shufflePos).toBe(1);
+    // 重启后曲末预热仍取 order[2]=s1
+    const calls: string[] = [];
+    installCapture(calls);
+    pm.reportLocalStatus(id, { state: "PLAYING", position: 170, duration: 200, songId: "s3" });
+    await flush();
+    expect(calls).toEqual(["s1"]);
+  });
+
+  it("DB shufflePos 过期时按当前曲在序列中的实际位置对齐（不预热当前曲/错歌）", async () => {
+    const id = "local:u1:sh-stale-pos";
+    forceShuffleOrder(id, [0, 3, 1, 4, 2]);
+    const pm = getPeerManager();
+    pm.localSetIndex(id, 4); // 序列位置 3，下一首应为 order[4]=2 → s2
+    // 模拟旧版/中断导致 DB 游标停在 0，且内存已丢失
+    db.update(localQueues).set({ shufflePos: 0 }).where(eq(localQueues.peerId, id)).run();
+    (pm as any).localShuffle.delete(id);
+    const calls: string[] = [];
+    installCapture(calls);
+    pm.reportLocalStatus(id, { state: "PLAYING", position: 170, duration: 200, songId: "s4" });
+    await flush();
+    expect(calls).toEqual(["s2"]);
+  });
+
+  it("删歌后持久化洗牌序按新队列映射，重启恢复不串歌", async () => {
+    const id = "local:u1:sh-remove-persist";
+    forceShuffleOrder(id, [0, 3, 1, 4, 2]);
+    const pm = getPeerManager();
+    pm.localRemoveAt(id, 3); // 删 s3；原序列剩 s0,s1,s4,s2
+    (pm as any).localShuffle.delete(id);
+    expect(orderSongIds(id)).toEqual(["s0", "s1", "s4", "s2"]);
+    const calls: string[] = [];
+    installCapture(calls);
+    pm.reportLocalStatus(id, { state: "PLAYING", position: 170, duration: 200, songId: "s0" });
+    await flush();
+    expect(calls).toEqual(["s1"]);
+  });
+
+  it("拖拽排序后持久化洗牌序按新队列映射，重启恢复不串歌", async () => {
+    const id = "local:u1:sh-reorder-persist";
+    forceShuffleOrder(id, [0, 3, 1, 4, 2]);
+    const pm = getPeerManager();
+    pm.localReorder(id, 4, 1); // 新 items 顺序：s0,s4,s1,s2,s3；已播段 s0 固定头，未播段按新顺序
+    (pm as any).localShuffle.delete(id);
+    expect(orderSongIds(id)).toEqual(["s0", "s4", "s1", "s2", "s3"]);
   });
 });
