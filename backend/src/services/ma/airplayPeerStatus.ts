@@ -43,6 +43,8 @@ export interface MaAirPlayPeerStatus {
     album?: string;
     coverArt?: string;
   };
+  /** 实时当前曲 songId（MA mediaSongId；流转起点校正/客户端接回定位用）。 */
+  songId?: string;
 }
 
 /** MA 快照里这台 AirPlay 设备的显示名与可用性（快照缺失时给保守值）。 */
@@ -112,11 +114,17 @@ export async function readMaAirPlayPeerStatus(deviceId: string): Promise<MaAirPl
   // 拿不到 song metadata，与 playerStatus.ts 的时长兜底同一前提）。
   let media: MaAirPlayPeerStatus["media"];
   let duration = st.duration;
+  const liveSongId = st.mediaSongId || undefined;
   try {
     const { getQueueController } = await import("../player/index.js");
     const qsnap: any = getQueueController().snapshot(playerId);
     const items = Array.isArray(qsnap?.items) ? qsnap.items : [];
-    const idx = typeof qsnap?.currentIndex === "number" ? qsnap.currentIndex : -1;
+    let idx = typeof qsnap?.currentIndex === "number" ? qsnap.currentIndex : -1;
+    // 优先按 MA 实报当前曲对齐（镜像 currentIndex 可能滞后一拍）。
+    if (liveSongId) {
+      const hit = items.findIndex((it: any) => it?.songId === liveSongId);
+      if (hit >= 0) idx = hit;
+    }
     const cur = idx >= 0 && idx < items.length ? (items[idx] as any) : undefined;
     if (cur?.songId) {
       media = {
@@ -142,6 +150,7 @@ export async function readMaAirPlayPeerStatus(deviceId: string): Promise<MaAirPl
     trackUri: st.mediaUri || "",
     available,
     ...(media ? { media } : {}),
+    ...(liveSongId ? { songId: liveSongId } : {}),
   };
 }
 

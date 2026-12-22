@@ -170,6 +170,8 @@ export function createGroupProtocolPlayer(groupId: string): ProtocolPlayer {
 
 export async function getGroupStatus(groupId: string): Promise<{
   state: string; position: number; duration: number; volume: number; muted: boolean; media?: unknown;
+  /** 实时当前曲 songId(MA mediaSongId;流转起点校正/客户端接回定位用)。 */
+  songId?: string;
   updatedAt: number;
 }> {
   // 音量权威 = GroupManager 持久库值(空组/全离线也回显用户上次调节)。
@@ -204,6 +206,7 @@ export async function getGroupStatus(groupId: string): Promise<{
       duration: Math.floor(st.duration || 0),
       volume: persistedVolume,
       muted: muted ?? false,
+      ...(st.mediaSongId ? { songId: st.mediaSongId } : {}),
       updatedAt: st.updatedAt,
     };
   }

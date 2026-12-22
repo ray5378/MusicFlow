@@ -613,7 +613,7 @@ export async function readPeerCurrentSongId(peerId: string): Promise<string | nu
     }
     else if (parsed.kind === "sendspin") st = await getQueueController().getPlayerState(parsed.id);
     else st = pm.getLocalStatusReport(peerId);
-    const sid = st?.songId ?? st?.media?.songId ?? st?.currentMedia?.songId;
+    const sid = st?.songId ?? st?.mediaSongId ?? st?.media?.songId ?? st?.currentMedia?.songId;
     return typeof sid === "string" && sid ? sid : null;
   } catch (e: any) {
     seekLog.debug(`[position] 读取 ${peerId} 当前曲失败: ${e?.message || e}`);

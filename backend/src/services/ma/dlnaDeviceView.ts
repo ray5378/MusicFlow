@@ -40,20 +40,29 @@ export interface DlnaDeviceStatus {
   volume: number;     // 0-100
   muted: boolean;
   /** 当前曲（封面/歌词/队列视图用）。MA 只回 mediaUri，**不带歌曲元数据**，所以这条
-   *  永远取 MF 自己的权威队列镜像（currentIndex 指向的那一项）—— 与 AirPlay 的
-   *  `ma/airplayPeerStatus` 同口径。取不到就留空，不猜。 */
+   *  取 MF 自己的权威队列项；优先按 MA 实报的 mediaSongId 对齐（镜像 currentIndex
+   *  可能滞后一拍），对不上再回落镜像下标。取不到就留空，不猜。 */
   media?: { songId: string; title?: string; artist?: string; album?: string; coverArt?: string };
+  /** 实时当前曲 songId（MA mediaSongId，流转起点校正/客户端接回定位用）。 */
+  songId?: string;
   trackUri?: string;
   updatedAt: number;
 }
 
 /** MF 权威队列里的当前项（设备队列以**裸 deviceId** 为键）。 */
-async function mediaFromLocalQueue(deviceId: string): Promise<DlnaDeviceStatus["media"]> {
+async function mediaFromLocalQueue(
+  deviceId: string,
+  liveSongId?: string | null,
+): Promise<DlnaDeviceStatus["media"]> {
   try {
     const { getQueueController } = await import("../player/index.js");
     const snap: any = getQueueController()?.snapshot?.(deviceId);
     const items = Array.isArray(snap?.items) ? snap.items : [];
-    const idx = typeof snap?.currentIndex === "number" ? snap.currentIndex : -1;
+    let idx = typeof snap?.currentIndex === "number" ? snap.currentIndex : -1;
+    if (liveSongId) {
+      const hit = items.findIndex((it: any) => it?.songId === liveSongId);
+      if (hit >= 0) idx = hit;
+    }
     const cur = idx >= 0 && idx < items.length ? items[idx] : undefined;
     if (!cur?.songId) return undefined;
     return { songId: cur.songId, title: cur.title, artist: cur.artist, album: cur.album, coverArt: cur.coverArt };
@@ -121,7 +130,8 @@ export async function getDlnaDeviceStatus(deviceId: string): Promise<DlnaDeviceS
     // 顺带刷新同步镜像供 peek 调用方用。读不到退 0/false —— 音量读失败不该把整条
     // 状态判成不可用（位置与播放态仍然有效）。
     const mv = await readMaPlayerVolume("dlna", deviceId);
-    const media = await mediaFromLocalQueue(deviceId);
+    const liveSongId = ps.mediaSongId || undefined;
+    const media = await mediaFromLocalQueue(deviceId, liveSongId);
     return {
       // UPnP 词表：MA 的 PAUSED → PAUSED_PLAYBACK，BUFFERING → TRANSITIONING（原实现同映射）。
       state: ps.playbackState === PlaybackState.PLAYING ? "PLAYING"
@@ -132,6 +142,7 @@ export async function getDlnaDeviceStatus(deviceId: string): Promise<DlnaDeviceS
       volume: mv?.volume ?? 0,
       muted: mv?.muted ?? false,
       ...(media ? { media } : {}),
+      ...(liveSongId ? { songId: liveSongId } : {}),
       ...(ps.mediaUri ? { trackUri: ps.mediaUri } : {}),
       updatedAt: ps.updatedAt,
     };

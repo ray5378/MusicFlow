@@ -86,9 +86,11 @@ app.post("/v1/play", async (c) => {
   // `start` 为 null 表示**调用方未指定起点** → 交给 QueueController.playFrom 在
   // shuffle 模式下随机挑首（随机只发生在服务端这一处，客户端不再自行洗牌）。
   //
-  // 2026-09-14 起：`songId`/`startIndex` 命中**居中的具体某首（>0）**仍在 playFrom
-  // 内严格尊重；命中**第 1 首（=0）**的"整列表播放"在 shuffle 下也会被服务端随机
-  // 挑首（见 playFrom 的 listStart 判定），与纯 web 前端整列表 shuffle 行为对齐。
+  // 2026-09-14 起：`startIndex` 命中**居中的具体某首（>0）**在 playFrom 内严格尊重；
+  // 未指定具体某首（无 songId 且 startIndex<=0）的「整列表播放」在 shuffle 下由服务端
+  // 随机挑首（见 playFrom 的 listStart 判定），与纯 web 前端整列表 shuffle 行为对齐。
+  // 2026-12-22 起：显式 `songId` 点播（即便命中第 0 首）视为指定具体某首，传 honorStart
+  // 给 playFrom 严格尊重起点 —— 否则流转/点播第一首时会被 shuffle 随机改成别的歌。
   let start: number | null = null;
   if (typeof songId === "string" && songId.length > 0) {
     const idx = items.findIndex((it) => it.songId === songId);
@@ -130,7 +132,18 @@ app.post("/v1/play", async (c) => {
       // 漏传 => 队列上 contentContext 恒 undefined => 比对恒失败 => 补齐永远不执行。
       // 第 6 参 startPositionMs / 第 7 参 ownerUserId:起播即落位 + 本次播放归属用户。
       else effectiveStart = await getQueueManager()
-        .playFrom(parsed.id, items, start, baseUrl, type === "playlist" ? `playlist:${logicalPlaylistId}` : undefined, castStartMs, user?.id);
+        .playFrom(
+          parsed.id,
+          items,
+          start,
+          baseUrl,
+          type === "playlist" ? `playlist:${logicalPlaylistId}` : undefined,
+          castStartMs,
+          user?.id,
+          // 按 songId 点播 = 显式指定某一首(即便它是第 0 首):必须尊重起点,
+          // 否则目标端处于 shuffle/新队列默认 shuffle 时会被随机挑首 → 切歌。
+          { honorStart: typeof songId === "string" && songId.length > 0 },
+        );
     } catch (e: any) { return c.json(apiError(BusinessErrorCode.UPSTREAM_ERROR, e.message || "errors.player.playFailed"), apiErrorStatus(BusinessErrorCode.UPSTREAM_ERROR)); }
     if (!enqueue && askPosition !== null) {
       // 起点已随 cast 落位:不再二次 seek;保留回执语义(客户端据此判断是否要兜底)。
@@ -151,7 +164,10 @@ app.post("/v1/play", async (c) => {
   if (typeof playMode === "string" && ["order", "one", "all", "shuffle"].includes(playMode)) {
     const mode = playMode as "order" | "one" | "all" | "shuffle";
     if (isCastPeer(parsed)) getQueueManager().setPlayMode(parsed.id, mode);
-    else pm.localSetPlayMode(peerId, mode, { freshStart: !enqueue });
+    // 只有「未指定具体起点」(整列表播放)才允许 shuffle 重新挑序列头;
+    // 带 songId / startIndex 的显式起播必须保持当前曲,不能被随机改成别的歌。
+    else if (start === null && !enqueue) pm.localSetPlayMode(peerId, mode, { freshStart: true });
+    else pm.localSetPlayMode(peerId, mode);
   }
   const snap = isCastPeer(parsed) ? getQueueManager().snapshot(parsed.id) : null;
   const localSnap = !isCastPeer(parsed) ? pm.getQueueSnapshot(peerId) : null;

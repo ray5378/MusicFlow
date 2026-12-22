@@ -365,7 +365,7 @@ describe("POST /v1/peers/:peerId/queue/play", () => {
     fns.seekPeerToSeconds.mockResolvedValueOnce(true);
     const b = await json(await post("/v1/peers/dlna:dev1/queue/play", { items: [{ songId: "s1" }], startIndex: 3, position: 12.5 }));
     expect(fns.detachFromActiveGroups).toHaveBeenCalled();
-    expect(queueManager.playFrom).toHaveBeenCalledWith("dev1", [{ songId: "s1" }], 3, "http://127.0.0.1:46400", undefined, undefined, "u1");
+    expect(queueManager.playFrom).toHaveBeenCalledWith("dev1", [{ songId: "s1" }], 3, "http://127.0.0.1:46400", undefined, undefined, "u1", { honorStart: true });
     expect(fns.seekPeerToSeconds).toHaveBeenCalledWith("dlna:dev1", 12.5);
     expect(b).toEqual({ success: true, position: 12.5 });
   });
@@ -403,6 +403,18 @@ describe("POST /v1/peers/:peerId/queue/play", () => {
     const b = await json(await post("/v1/peers/local:u1/queue/play", { items: [] }));
     expect(pm.localPlayFrom.mock.calls[0][3]).toBe(0);
     expect(b.position).toBeNull();
+  });
+
+  it("local 端:整队推送带 playMode 时按当前 startIndex 锚定(不 freshStart 重挑首曲)", async () => {
+    await post("/v1/peers/local:u1/queue/play", {
+      items: [{ songId: "s1" }, { songId: "s2" }],
+      startIndex: 0,
+      playMode: "shuffle",
+    });
+    expect(pm.localPlayFrom).toHaveBeenCalledWith(
+      "local:u1", "u1", [{ songId: "s1" }, { songId: "s2" }], 0, undefined,
+    );
+    expect(pm.localSetPlayMode).toHaveBeenCalledWith("local:u1", "shuffle");
   });
 });
 
@@ -476,6 +488,45 @@ describe("POST /v1/peers/:peerId/queue/transfer-from", () => {
     expect(fns.seekPeerToSeconds).not.toHaveBeenCalled();
     expect(b.position).toBe(8);
     expect(pm.localSetPlayMode).toHaveBeenCalledWith("local:u1", "shuffle");
+  });
+
+  it("local 目标:源端实报当前曲校正镜像 currentIndex(避免接回上一首/错进度)", async () => {
+    pm.getQueueSnapshot.mockReturnValueOnce({
+      items: [{ songId: "a" }, { songId: "b" }, { songId: "c" }],
+      currentIndex: 0,
+      playMode: "order",
+    });
+    fns.readPeerCurrentSongId.mockResolvedValueOnce("c");
+    fns.readPeerPositionSeconds.mockResolvedValue(21.5);
+    await post("/v1/peers/local:u1/queue/transfer-from", { from: "dlna:src" });
+    expect(pm.localPlayFrom).toHaveBeenCalledWith(
+      "local:u1", "u1", [{ songId: "a" }, { songId: "b" }, { songId: "c" }], 2, 21.5,
+    );
+  });
+
+  it("cast 目标:源端实报当前曲校正起点,且 playFrom 明确要求尊重起点(首曲不被 shuffle 改写)", async () => {
+    pm.getQueueSnapshot.mockReturnValueOnce({
+      items: [{ songId: "a" }, { songId: "b" }],
+      currentIndex: 1,
+      playMode: "order",
+    });
+    fns.readPeerCurrentSongId.mockResolvedValueOnce("a");
+    fns.readPeerPositionSeconds.mockResolvedValue(5);
+    await post("/v1/peers/dlna:dev1/queue/transfer-from", { from: "dlna:src" });
+    expect(queueManager.playFrom.mock.calls[0][2]).toBe(0);
+    expect(queueManager.playFrom.mock.calls[0][7]).toEqual({ honorStart: true });
+  });
+
+  it("group /status:media 按实时 songId 对齐镜像 currentIndex(避免歌/进度错配)", async () => {
+    pm.getQueueSnapshot.mockReturnValueOnce({
+      items: [{ songId: "a" }, { songId: "b" }],
+      currentIndex: 0,
+    });
+    fns.getGroupStatus.mockResolvedValueOnce({
+      state: "PLAYING", position: 30, duration: 100, volume: 50, muted: false, songId: "b", updatedAt: 1,
+    });
+    const b = await json(await get("/v1/peers/group:g1/status"));
+    expect(b.media?.songId).toBe("b");
   });
 
   it("local 目标:进度为 0 → 不带起点(at=undefined)", async () => {

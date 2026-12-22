@@ -85,6 +85,29 @@ describe("readMaAirPlayPeerStatus", () => {
     expect(H.resolvePlayerId).toHaveBeenCalledWith("airplay", "AP1");
   });
 
+  it("★ 镜像 currentIndex 滞后时按 MA 实报 mediaSongId 对齐当前曲(流转接回不接错歌)", async () => {
+    H.readMaPlayerStatus.mockResolvedValue({
+      playerId: "airplay:AP1",
+      playbackState: "PLAYING",
+      position: 18,
+      duration: 210,
+      mediaSongId: "s2",
+      updatedAt: 1,
+    });
+    H.snapshot.mockReturnValue({
+      currentIndex: 0,
+      items: [
+        { songId: "s1", title: "旧", artist: "手", album: "辑", coverArt: "http://c/1" },
+        { songId: "s2", title: "新", artist: "手", album: "辑", coverArt: "http://c/2" },
+      ],
+    });
+    const st = await readMaAirPlayPeerStatus("AP1");
+    expect(st.songId).toBe("s2");
+    expect(st.media?.songId).toBe("s2");
+    expect(st.media?.title).toBe("新");
+    expect(st.position).toBe(18);
+  });
+
   it("MA 约不到时长时用 MF 队列项时长兜底（playerStatus 兜底失败的第二道）", async () => {
     H.readMaPlayerStatus.mockResolvedValue({
       playerId: "airplay:AP1", playbackState: "PLAYING", position: 5, duration: 0, updatedAt: 1,

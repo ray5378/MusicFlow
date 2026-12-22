@@ -33,6 +33,12 @@ const MA = vi.hoisted(() => ({
   setMute: null as any,
   readVolume: null as any,
   status: null as any,
+  snap: null as any,
+}));
+
+vi.mock("../../src/services/player/index.js", async (orig) => ({
+  ...(await orig<typeof import("../../src/services/player/index.js")>()),
+  getQueueController: () => ({ snapshot: () => MA.snap }),
 }));
 
 vi.mock("../../src/services/ma/config.js", async (orig) => ({
@@ -100,6 +106,7 @@ beforeEach(() => {
     duration: 200,
     updatedAt: Date.now(),
   }));
+  MA.snap = { items: [], currentIndex: -1 };
   EV.volume = [];
   EV.muted = [];
 });
@@ -155,5 +162,37 @@ describe("getDeviceStatus:MA 分支的音量面", () => {
     expect(s.volume).toBe(0);
     expect(s.muted).toBe(false);
     expect(s.state).toBe("PLAYING");
+  });
+});
+
+describe("getDeviceStatus:MA 分支的当前曲对齐", () => {
+  it("★ 镜像 currentIndex 滞后时,media/songId 按 MA 实报 mediaSongId 对齐(流转接回不接错歌)", async () => {
+    MA.snap = {
+      items: [{ songId: "s1", title: "t1" }, { songId: "s2", title: "t2" }],
+      currentIndex: 0,
+    };
+    MA.status = vi.fn(async () => ({
+      playerId: `dlna:${DEV}`,
+      playbackState: PlaybackState.PLAYING,
+      position: 31.5,
+      duration: 200,
+      mediaSongId: "s2",
+      updatedAt: Date.now(),
+    }));
+    const s = await getDeviceStatus(DEV);
+    expect(s.songId).toBe("s2");
+    expect(s.media?.songId).toBe("s2");
+    expect(s.media?.title).toBe("t2");
+    expect(s.position).toBe(31.5);
+  });
+
+  it("MA 未报 mediaSongId 时回落镜像 currentIndex(旧行为不变)", async () => {
+    MA.snap = {
+      items: [{ songId: "s1", title: "t1" }, { songId: "s2", title: "t2" }],
+      currentIndex: 1,
+    };
+    const s = await getDeviceStatus(DEV);
+    expect(s.songId).toBeUndefined();
+    expect(s.media?.songId).toBe("s2");
   });
 });

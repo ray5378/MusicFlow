@@ -1572,6 +1572,13 @@ export class PeerManager extends EventEmitter {
    *  游标一动 = 预探测窗口整体前移 → 重新扫描(滑动缓冲的「头随播放消费」)。
    *  shuffle:同步序列位置(客户端沿序列推进,服务端据此保持预探测窗口对齐)。 */
   localSetIndex(peerId: string, index: number): void {
+    const existing = db.select().from(localQueues).where(eq(localQueues.peerId, peerId)).get();
+    if (!existing) return;
+    let items: QueueItem[] = [];
+    try { items = JSON.parse(existing.itemsJson || "[]") as QueueItem[]; } catch { items = []; }
+    // 空队列没有「当前曲」可言:更新游标并广播空快照会把正在播放的客户端
+    // 误判成「远端清空队列」而停播(流转接回时的竞态实测),直接忽略。
+    if (items.length === 0) return;
     const now = new Date().toISOString();
     db.update(localQueues).set({ currentIndex: index, lastActiveAt: now, updatedAt: now })
       .where(eq(localQueues.peerId, peerId)).run();

@@ -235,9 +235,15 @@ app.post("/v1/peers/:peerId/local-status", async (c) => {
  *  队列兜底(airplay 分支 2026-11-10 起已用同一手法,这里把口径统一出来)。
  *  durationGuardSec:对外 duration。给了就做一致性校验 —— 队列已 advance 而泵还在放
  *  上一首时(换代窗口)宁可留空,也不要错配封面/歌词。 */
-function mediaFromQueueCurrent(snap: any, durationGuardSec?: number): any {
+function mediaFromQueueCurrent(snap: any, durationGuardSec?: number, preferredSongId?: string | null): any {
   const items = Array.isArray(snap?.items) ? snap.items : [];
-  const idx = typeof snap?.currentIndex === "number" ? snap.currentIndex : -1;
+  let idx = typeof snap?.currentIndex === "number" ? snap.currentIndex : -1;
+  // 实时当前曲(MA mediaSongId)优先于队列镜像下标:镜像可能滞后一拍,
+  // 用旧下标拼 media 会与实时 position 错配成「歌/进度对不上」。
+  if (preferredSongId) {
+    const hit = items.findIndex((it: any) => it?.songId === preferredSongId);
+    if (hit >= 0) idx = hit;
+  }
   const cur = idx >= 0 && idx < items.length ? (items[idx] as any) : undefined;
   if (!cur?.songId) return undefined;
   if (typeof durationGuardSec === "number" && durationGuardSec > 0 &&
@@ -366,7 +372,11 @@ app.post("/v1/peers/:peerId/queue/play", async (c) => {
         ? Math.round(askPosition * 1000)
         : undefined;
     try {
-      await getQueueManager().playFrom(parsed.id, playItems, start, baseUrl, contentContext, castStartMs, c.get("user")?.id);
+      // 整队推送的 startIndex 是调用方明确指定的当前曲下标(流转/兜底推送),
+      // 即使为 0 也必须尊重 —— 否则目标端 shuffle 时会被随机挑首导致切歌。
+      await getQueueManager().playFrom(
+        parsed.id, playItems, start, baseUrl, contentContext, castStartMs, c.get("user")?.id, { honorStart: true },
+      );
     } catch (e: any) { return c.json(apiInternalError(e), 500); }
     let landed: number | null = null;
     if (askPosition !== null) {
@@ -405,7 +415,8 @@ app.post("/v1/peers/:peerId/queue/play", async (c) => {
     pm.localPlayFrom(peerId, c.get("user")!.id, playItems, start, askPosition ?? undefined);
   }
   const hasPlayMode = typeof playMode === "string" && ["order", "one", "all", "shuffle"].includes(playMode);
-  if (hasPlayMode) pm.localSetPlayMode(peerId, playMode as any, { freshStart: true });
+  // 整队推送已带明确 startIndex(当前播放曲):切模式时按当前曲锚定,不得 freshStart 重挑首曲。
+  if (hasPlayMode) pm.localSetPlayMode(peerId, playMode as any);
   if (!logicalPlaylistId && !hasPlayMode) return c.json({ success: true, position: askPosition });
   const localSnap: any = pm.getQueueSnapshot(peerId);
   if (logicalPlaylistId) {
@@ -661,6 +672,9 @@ app.post("/v1/peers/:peerId/queue/transfer-from", async (c) => {
           ? Math.round(inCastPos * 1000)
           : (groupStartPos !== null ? Math.round(groupStartPos * 1000) : undefined),
         c.get("user")?.id,
+        // 流转起点由源端实报当前曲校正而来,是明确的一首(可能是第 0 首),
+        // 必须尊重,不能被目标端旧 shuffle 模式随机改写。
+        { honorStart: true },
       );
     } catch (e: any) { return c.json(apiInternalError(e), 500); }
     if (inCastPos !== null && inCastPos > 0) {
@@ -1793,7 +1807,7 @@ app.get("/v1/peers/:peerId/status", async (c) => {
       // media 兜底(2026-11-26):泵侧镜像 current 为空时按组队列 currentIndex 补。
       // 只补 media,不动 state/position/duration —— 那三项由泵时间线权威给出。
       if (!(status as any).media?.songId) {
-        const fb = mediaFromQueueCurrent(pm.getQueueSnapshot(peerId), status.duration);
+        const fb = mediaFromQueueCurrent(pm.getQueueSnapshot(peerId), status.duration, (status as any).songId);
         if (fb) (status as any).media = fb;
       }
       const evt = getEventManager().getEventState(getGroupLeaderDeviceId(parsed.id) || "");
@@ -1846,6 +1860,7 @@ app.get("/v1/peers/:peerId/status", async (c) => {
         updatedAt: ma.updatedAt,
         trackUri: ma.trackUri,
         media: ma.media,
+        ...(ma.songId ? { songId: ma.songId } : {}),
       };
       if (st.state === "PAUSED") st.state = "PAUSED_PLAYBACK";
       else if (st.state === "IDLE") st.state = "STOPPED";
@@ -1920,7 +1935,7 @@ app.get("/v1/peers/:peerId/status", async (c) => {
         // 2026-11-26 兜底:群组播放时泵组名是 ug:<gid>,裸 clientId 查 currentMedia 恒空
         // ⇒ ESP32 的 songId/封面全丢;空时按宿主组队列 currentIndex 补(duration 校验)。
         media: hold ? hold.media
-          : mediaFromQueueCurrent(sendspinMemberQueueSnap(peerId), st.duration),
+          : mediaFromQueueCurrent(sendspinMemberQueueSnap(peerId), st.duration, st.mediaSongId),
       });
     } catch (e: any) { return c.json(apiInternalError(e), 500); }
   }

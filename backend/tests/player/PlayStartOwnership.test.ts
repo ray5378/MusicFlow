@@ -164,6 +164,39 @@ describe("playFrom 起点归属（整列表播放 random / 指定居中尊重）
     const random = await qc.playFrom("d1", makeItems(100), 0, "http://base");
     expect(random).toBe(qc.snapshot("d1").currentIndex);
   });
+
+  it("★ 显式起点 honorStart：即使下标为 0 且 shuffle/新队列默认 shuffle 也精确命中(流转/整队推送)", async () => {
+    const { qc } = setup();
+    for (let i = 0; i < 20; i++) {
+      const idx = await qc.playFrom(
+        "d1", makeItems(50), 0, "http://base", undefined, undefined, undefined, { honorStart: true },
+      );
+      expect(idx).toBe(0);
+      expect(qc.snapshot("d1").currentIndex).toBe(0);
+    }
+  });
+
+  it("★ 流转:目标端先按 honorStart 起播第 0 首,再切 shuffle 仍保持当前曲(不切歌)", async () => {
+    const { qc } = setup();
+    const idx = await qc.playFrom(
+      "d1", makeItems(20), 0, "http://base", undefined, undefined, undefined, { honorStart: true },
+    );
+    expect(idx).toBe(0);
+    qc.setPlayMode("d1", "shuffle");
+    expect(qc.snapshot("d1").currentIndex).toBe(0);
+    expect(qc.snapshot("d1").playMode).toBe("shuffle");
+    expect(qc.snapshot("d1").shuffleOrder?.[0]).toBe(0);
+  });
+
+  it("honorStart 不改变旧契约：未传 opts 且 startIndex=0 时 shuffle 仍随机", async () => {
+    const { qc } = setup();
+    const seen = new Set<number>();
+    for (let i = 0; i < 30; i++) {
+      const idx = await qc.playFrom("d1", makeItems(200), 0, "http://base");
+      seen.add(idx);
+    }
+    expect(seen.size).toBeGreaterThan(1);
+  });
 });
 
 describe("shuffleOrder 权威下发（客户端镜像用）", () => {

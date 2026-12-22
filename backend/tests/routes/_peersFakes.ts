@@ -126,6 +126,7 @@ const DEFAULTS = {
 
   // ---- 流转 / 进度对齐 ----
   readPeerPositionSeconds: async () => null as Any,
+  readPeerCurrentSongId: async () => null as Any,
   seekPeerToSeconds: async () => true,
   detachFromActiveGroups: async () => undefined,
 

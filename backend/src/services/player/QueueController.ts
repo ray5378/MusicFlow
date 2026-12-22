@@ -3402,18 +3402,26 @@ export class QueueController extends EventEmitter {
     startPositionMs?: number,
     /** 本次播放归属用户(学习记录按用户隔离;不传则沿用队列已有归属)。 */
     ownerUserId?: string,
+    /** honorStart=true:调用方明确指定了具体起点(流转 / 整队推送 / 按 songId 点播),
+     *  即使下标为 0 也必须尊重,不得被 shuffle 的「整列表随机挑首」改写。
+     *  不传时保持旧语义:startIndex<=0 视为整列表播放。 */
+    opts?: { honorStart?: boolean },
   ): Promise<number> {
     playerId = stripPlayerPrefix(playerId);
     this.clearDisplayHold(playerId);
     // 组起播互斥:先停掉与本组共享成员的其他活跃组(避免两组同时出声)。
     await this.stopConflictingGroupsForStart(playerId);
     const mode = this.queues.get(playerId)?.playMode ?? "shuffle";
+    const explicitStart =
+      typeof startIndex === "number" && Number.isInteger(startIndex) && startIndex >= 0 && startIndex < items.length;
+    const honorStart = opts?.honorStart === true && explicitStart;
     // 整列表播放 = 未给起点 / startIndex<=0（默认从第 1 首开始）。指定居中某首(>0)则尊重。
-    const listStart = !(typeof startIndex === "number" && Number.isInteger(startIndex) && startIndex > 0);
+    // honorStart 时即使起点是第 0 首也按显式起点起播(流转/整队推送/点播第一首的确定性)。
+    const listStart = !honorStart && !(typeof startIndex === "number" && Number.isInteger(startIndex) && startIndex > 0);
     // 整列表播放 + 随机模式 + 多于 1 首 → 由 smartShuffle buildOrder 选 head(见 setQueue freshShuffle);
     // 无歌单上下文/插件停用时 setQueue 回退 Fisher-Yates 后同样取序列头。
     const freshShuffle = listStart && mode === "shuffle" && items.length > 1;
-    const idx = !listStart ? (startIndex as number) : 0;
+    const idx = honorStart ? (startIndex as number) : (!listStart ? (startIndex as number) : 0);
     // 起播落位同样刷新可听采样(与 transport seek 同口径),避免首曲曲末外推用旧值。
     // 只在**带进度起播**(startPositionMs>0)时注入:从 0 起播时不写 pos=0 的假采样 ——
     // 那会让「曲目提前结束」(短曲/截断音源)在 advance 时按整首时长外推,凭空把显示

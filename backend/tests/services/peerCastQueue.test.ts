@@ -209,6 +209,38 @@ describe("localSetPlayMode —— 行不存在时不建行", () => {
   });
 });
 
+describe("流转到本机(local 目标)—— 起点锚定与空队列保护", () => {
+  it("★ 第 0 首起播后再切 shuffle:当前曲保持第 0 首(不切歌)", () => {
+    const pm = newPm();
+    const peerId = `local:${UID}:t1`;
+    pm.localPlayFrom(peerId, UID, [
+      { songId: "a", title: "t", mime: "audio/mpeg" },
+      { songId: "b", title: "t", mime: "audio/mpeg" },
+      { songId: "c", title: "t", mime: "audio/mpeg" },
+    ], 0);
+    pm.localSetPlayMode(peerId, "shuffle");
+    const snap = pm.getQueueSnapshot(peerId)!;
+    expect(snap.playMode).toBe("shuffle");
+    expect(snap.currentIndex).toBe(0);
+    expect(snap.items[0].songId).toBe("a");
+    expect(snap.shuffleOrder?.[0]).toBe(0);
+  });
+
+  it("★ 队列被清空后迟到的 index 同步不广播空快照(避免回声清空正在播放的客户端)", () => {
+    const pm = newPm();
+    const peerId = `local:${UID}:t2`;
+    pm.localPlayFrom(peerId, UID, [
+      { songId: "a", title: "t", mime: "audio/mpeg" },
+      { songId: "b", title: "t", mime: "audio/mpeg" },
+    ], 0);
+    pm.localClear(peerId);
+    H.events = [];
+    pm.localSetIndex(peerId, 1);
+    expect(H.events.filter((e) => e.name === "peer_queue_changed")).toHaveLength(0);
+    expect(pm.getQueueSnapshot(peerId)!.items).toHaveLength(0);
+  });
+});
+
 describe("localRemoveAt —— 删到边界的游标收口", () => {
   const items = () => [
     { songId: "a", title: "t", mime: "audio/mpeg" },
