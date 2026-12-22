@@ -13,7 +13,8 @@
 // 不在本通用迁移范围内。
 
 import { sqlite } from "../../db/index.js";
-import { listInstalledPlugins, homePlaylistIdsOf } from "./identity.js";
+import { listInstalledPlugins, homePlaylistIdsOf, findPlaylistDeclaration } from "./identity.js";
+import { getPluginConfig, getPluginManifest } from "../../plugins/registry.js";
 import { localDateStr } from "./userPlaylists.js";
 import { saveSnapshot, coverRefFromItems, normalizeSnapshotItems, fanoutSnapshotToUsers } from "./snapshots.js";
 import { clearPlaylistCoverCache } from "../playlistCover.js";
@@ -116,6 +117,24 @@ function deleteLegacyRow(logicalId: string): void {
   }
 }
 
+/** 读该逻辑歌单所属插件配置里的歌曲总数(count + schema 默认值);无该配置项返回 undefined。 */
+function configuredTargetCount(logicalId: string): number | undefined {
+  try {
+    const decl = findPlaylistDeclaration(logicalId);
+    if (!decl) return undefined;
+    const manifest: any = getPluginManifest(decl.pluginId);
+    const field = Array.isArray(manifest?.configSchema)
+      ? manifest.configSchema.find((f: any) => f && f.key === "count")
+      : null;
+    if (!field) return undefined;
+    const cfg = getPluginConfig(decl.pluginId) || {};
+    const raw = parseInt(String(cfg.count ?? field.default ?? ""), 10);
+    return Number.isFinite(raw) && raw >= 1 ? raw : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 /**
  * 迁移单条旧共享固定推荐行:播种快照 → 活跃用户扇出物理副本 → 删除旧行。
  * 无旧行返回 null。
@@ -150,7 +169,8 @@ export function migrateLegacySharedFixedRow(logicalId: string): LegacyFixedMigra
   let migrated = 0;
   if (items.length > 0) {
     saveSnapshot(id, { name, comment, coverArt, items, snapshotDate });
-    const res = fanoutSnapshotToUsers(id);
+    const targetCount = configuredTargetCount(id);
+    const res = fanoutSnapshotToUsers(id, targetCount !== undefined ? { targetCount } : {});
     migrated = res.length;
   }
 

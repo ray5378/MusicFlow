@@ -43,6 +43,7 @@ describe("插件身份与 capability 未变(阶段 3/4 改造只增可选钩子)
     expect(dailyRoamManifest.homePlaylistId).toBe("pl-daily-roam");
     expect(dailyRoamManifest.playlistPolicy).toBe("user-scoped");
     expect(schemaKeys(dailyRoamManifest)).toEqual([
+      "count",
       "sourcePlaylists",
       "showOnHome",
       "homePosition",
@@ -59,6 +60,7 @@ describe("插件身份与 capability 未变(阶段 3/4 改造只增可选钩子)
     expect(keywordRoamManifest.playlistPolicy).toBe("user-scoped");
     expect((keywordRoamManifest as any).homePlaylistId).toBeUndefined();
     expect(schemaKeys(keywordRoamManifest)).toEqual([
+      "count",
       "keywords",
       "homeCount",
       "sortOrder",
@@ -90,6 +92,7 @@ describe("插件身份与 capability 未变(阶段 3/4 改造只增可选钩子)
       expect(m.defaultEnabled).toBe(true);
     }
     expect(schemaKeys(dailyRecommendManifest)).toEqual([
+      "count",
       "candidates",
       "homeCount",
       "showOnHome",

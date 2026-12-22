@@ -58,17 +58,13 @@ app.post("/v1/recommend-pool/playlist/:playlistId", async (c) => {
       if (physical.ownerId !== user.id && !user.isAdmin) {
         return c.json(apiError(BusinessErrorCode.NOT_FOUND, "errors.playlist.notFound"), 404);
       }
-      // 本人插件物理副本:不在这里 early return,落到后面的通用分支统一拦截 pluginLogicalId。
-      // 这样物理 id 与逻辑 id 的行为完全一致——插件托管副本一律 404,普通副本按 owner 放行。
+      // 本人插件物理副本:落到后面的通用分支按逻辑 id 加入本人推荐池(与逻辑 id 行为一致)。
     }
   }
   const resolved = await resolvePlaylistForActor(rawId, user.id, { allowAdminRead: !!user?.isAdmin });
   const row = resolved.ok ? resolved.row : null;
   if (!row) return c.json(apiError(BusinessErrorCode.NOT_FOUND, "errors.playlist.notFound"), 404);
   if (!row.isPublic && row.ownerId !== user.id && !user.isAdmin && !row.sourceUrl) {
-    return c.json(apiError(BusinessErrorCode.NOT_FOUND, "errors.playlist.notFound"), 404);
-  }
-  if (row.pluginLogicalId) {
     return c.json(apiError(BusinessErrorCode.NOT_FOUND, "errors.playlist.notFound"), 404);
   }
   const outId = toLogicalPlaylistId(String(row.id));

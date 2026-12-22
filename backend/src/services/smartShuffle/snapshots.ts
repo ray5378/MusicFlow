@@ -461,6 +461,8 @@ export function fanoutSnapshotToUsers(
     matchProvider?: string;
     priority?: number;
     pluginId?: string | null;
+    /** 插件配置的目标歌曲总数(透传给 materializeUserCopy,供配置变更检测)。 */
+    targetCount?: number;
   } = {},
 ): MaterializeResult[] {
   const snap = readSnapshot(logicalId);
@@ -484,6 +486,7 @@ export function fanoutSnapshotToUsers(
           skipAutoMatch: opts.skipAutoMatch,
           matchProvider: opts.matchProvider,
           priority: opts.priority ?? 0,
+          targetCount: opts.targetCount,
         }),
       );
     } catch (e: any) {

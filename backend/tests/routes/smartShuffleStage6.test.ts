@@ -250,6 +250,9 @@ describe("推荐池/管理员可见性/旧设置兼容", () => {
     expect(JSON.stringify(list.body)).not.toContain(physicalId);
     const bobList = await req("GET", "/v1/recommend-pool", "bob");
     expect(bobList.body.pool || []).toHaveLength(0);
+    // 跨用户传 alice 物理副本 id → 404(不能被归一化成 bob 自己副本)
+    const bobAddPhysical = await req("POST", `/v1/recommend-pool/playlist/${encodeURIComponent(physicalId)}`, "bob");
+    expect(bobAddPhysical.status, bobAddPhysical.text).toBe(404);
 
     // 私有他人歌单不可加入(普通用户 carol 看不到 bob 私有歌单)
     const priv = await req("POST", "/v1/recommend-pool/playlist/p-private-bob", "carol");
