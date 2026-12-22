@@ -74,6 +74,40 @@ if [ -d /app/backend/preloaded-plugins ] && [ ! -f "$PRELOAD_FLAG" ]; then
   fi
 fi
 
+# ---------- 主进程 V8 堆上限（设置页可配，不写死在 compose）----------
+# 设置页「内存回收 → 主进程堆上限」保存时由后端写 data/heap-limit.txt（纯数字，单位 MB），
+# 这里在启动 Node 前读取并注入 NODE_OPTIONS=--max-old-space-size=<N>：
+#   - 文件缺失 / 非纯数字 / 超出 [128,1024] → 回退默认 256MB（与 Dockerfile 默认一致）；
+#   - 只替换 NODE_OPTIONS 中的 --max-old-space-size，保留其它已有 flag；
+#   - V8 堆上限无法热改，设置页保存后需重启容器/服务才生效。
+HEAP_LIMIT_FILE="${DATA_DIR:-/app/backend/data}/heap-limit.txt"
+HEAP_LIMIT_MB=256
+if [ -f "$HEAP_LIMIT_FILE" ]; then
+  raw=$(tr -d '[:space:]' < "$HEAP_LIMIT_FILE" 2>/dev/null || true)
+  case "$raw" in
+    ''|*[!0-9]*)
+      echo "[heap] heap-limit.txt 非法('$raw'),回退默认 ${HEAP_LIMIT_MB}MB" >&2
+      ;;
+    *)
+      if [ "$raw" -ge 128 ] && [ "$raw" -le 1024 ]; then
+        HEAP_LIMIT_MB="$raw"
+      else
+        echo "[heap] heap-limit.txt 超出范围($raw),回退默认 ${HEAP_LIMIT_MB}MB" >&2
+      fi
+      ;;
+  esac
+fi
+case " ${NODE_OPTIONS:-} " in
+  *" --max-old-space-size="*)
+    NODE_OPTIONS=$(printf '%s' "${NODE_OPTIONS:-}" | sed -E "s/--max-old-space-size=[0-9]+/--max-old-space-size=${HEAP_LIMIT_MB}/g")
+    ;;
+  *)
+    NODE_OPTIONS="${NODE_OPTIONS:+$NODE_OPTIONS }--max-old-space-size=${HEAP_LIMIT_MB}"
+    ;;
+esac
+export NODE_OPTIONS
+echo "[heap] 主进程 V8 堆上限 ${HEAP_LIMIT_MB}MB (NODE_OPTIONS=${NODE_OPTIONS})"
+
 # 目标身份与「当前进程身份」一致时直接运行（默认即如此，无需降权）；
 # 仅当显式指定了不同的 PUID / PGID 时才用 su-exec 切换身份——避免非 root 启动下
 # su-exec 的 `setgroups: Operation not permitted` 报错（music-dl 同款问题的成因）。

@@ -6,6 +6,9 @@
 // the backend opens its SQLite DB at module-load time.
 import "../plugins/_env.js";
 
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { describe, it, expect, beforeAll, beforeEach, vi } from "vitest";
 import { db, initDatabase, sqlite } from "../../src/db/index.js";
 import { mediaSources } from "../../src/db/schema.js";
@@ -481,6 +484,91 @@ describe("歌单导入与同步", () => {
     expect(n.c).toBe(1);
     const row = sqlite.prepare("SELECT name FROM playlists WHERE id = ?").get(b.playlistId) as any;
     expect(row.name).toBe("改名");
+  });
+
+  it("nativeFile 导入:流式解析多歌单、逐个重建并上报进度，结束后删除临时文件", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mf-native-job-"));
+    const file = path.join(dir, "export.json");
+    fs.writeFileSync(file, JSON.stringify({
+      app: "MusicFlow", version: 1, exportAll: true,
+      playlists: [
+        { name: "  早间  ", tracks: [{ title: "t1" }, { title: "t2" }] },
+        { name: "", tracks: [{ title: "t3" }] },
+      ],
+    }));
+    const createdIds: string[] = [];
+    H.access.playlistSync = {
+      rebuildPlaylistEntries: async (id: string, imported: any, opts: any) => {
+        createdIds.push(id);
+        H.calls.push({ fn: "rebuild", args: [id, imported.name, imported.tracks.length, opts] });
+        return { total: imported.tracks.length, matched: imported.tracks.length - 1, unmatched: 1, wishAdded: 1 };
+      },
+    };
+    const c = ctx();
+    try {
+      const r = await batchJobHandlers["playlist-import"]({ nativeFile: file, userId: "u1" }, c.c);
+      expect(r).toMatchObject({
+        success: true, platform: "local", created: 2,
+        name: "早间", trackCount: 3, matched: 1, unmatched: 2, wishAdded: 2,
+      });
+      expect(r.playlistId).toBe(createdIds[0]);
+      expect(c.progress).toEqual([
+        { stage: "import", done: 1, total: 2, current: "早间" },
+        { stage: "import", done: 2, total: 2, current: "导入歌单" },
+      ]);
+      const rows = sqlite
+        .prepare(`SELECT id, name, owner_id, source_url, source_platform, sync_enabled FROM playlists WHERE id IN (${createdIds.map(() => "?").join(",")}) ORDER BY rowid`)
+        .all(...createdIds) as any[];
+      expect(rows.map((x) => x.name)).toEqual(["早间", "导入歌单"]);
+      expect(rows.every((x) => x.owner_id === "u1" && x.source_url === null && x.source_platform === "local" && x.sync_enabled === 0)).toBe(true);
+      expect(fs.existsSync(file)).toBe(false);
+    } finally {
+      for (const id of createdIds) sqlite.prepare("DELETE FROM playlists WHERE id = ?").run(id);
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("nativeFile 导入:校验失败(非 MusicFlow / 后续歌单无曲目)→ 不建任何歌单并清理临时文件", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mf-native-job-"));
+    const rebuilt: string[] = [];
+    H.access.playlistSync = {
+      rebuildPlaylistEntries: async (id: string) => { rebuilt.push(id); return { total: 0, matched: 0, unmatched: 0, wishAdded: 0 }; },
+    };
+    try {
+      const badApp = path.join(dir, "bad-app.json");
+      fs.writeFileSync(badApp, JSON.stringify({ app: "Other", playlists: [{ name: "P", tracks: [{ title: "t" }] }] }));
+      await expect(batchJobHandlers["playlist-import"]({ nativeFile: badApp, userId: "u1" }, ctx().c))
+        .rejects.toThrow("不是 MusicFlow 导出的歌单文件");
+      expect(fs.existsSync(badApp)).toBe(false);
+
+      const badBlock = path.join(dir, "bad-block.json");
+      fs.writeFileSync(badBlock, JSON.stringify({
+        app: "MusicFlow",
+        playlists: [
+          { name: "P1", tracks: [{ title: "t" }] },
+          { name: "P2", tracks: [] },
+        ],
+      }));
+      await expect(batchJobHandlers["playlist-import"]({ nativeFile: badBlock, userId: "u1" }, ctx().c))
+        .rejects.toThrow("歌单文件里没有可用曲目");
+      expect(rebuilt).toHaveLength(0);
+      expect(fs.existsSync(badBlock)).toBe(false);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("nativeFile 导入:同步插件未启用 → 抛错并清理临时文件", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mf-native-job-"));
+    const file = path.join(dir, "export.json");
+    fs.writeFileSync(file, JSON.stringify({ app: "MusicFlow", tracks: [{ title: "t" }] }));
+    try {
+      await expect(batchJobHandlers["playlist-import"]({ nativeFile: file, userId: "u1" }, ctx().c))
+        .rejects.toThrow("歌单同步插件未启用");
+      expect(fs.existsSync(file)).toBe(false);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it("playlist-sync:插件未启用 → 抛错", async () => {

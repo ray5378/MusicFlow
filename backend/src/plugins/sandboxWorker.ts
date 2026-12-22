@@ -1,18 +1,22 @@
-// ==================== 沙箱 worker 线程执行器 ====================
+// ==================== 沙箱批量子进程执行器 ====================
 //
 // 目的:把插件的 longRunning 批量方法(playlistSongs/searchPlaylists/runDailyJob/
-// runSyncJob 等)放到独立 worker 线程执行——插件计算(QuickJS evalCode/泵送/值转换)
-// 不再占用主线程事件循环,根治「同步刷新歌单时前端假死」。
+// runSyncJob 等)放到独立子进程执行——插件计算(QuickJS evalCode/泵送/值转换)既不占用
+// 主线程事件循环,也不与主进程共享 V8 堆/WASM 内存;QuickJS OOM、SIGABRT 或异常
+// 分配最多杀死子进程,主进程只按会话重建,不会把整个服务带走。
 //
-// 设计:worker 内复用 SandboxedPlugin 的完整 VM 逻辑(init/invoke/evalAsync/泵送分片/
+// 设计:子进程内复用 SandboxedPlugin 的完整 VM 逻辑(init/invoke/evalAsync/泵送分片/
 // 软看门狗/内存限制),唯一差异是 host.* 换成「异步桥」——每次 host 调用发 host-call
-// 消息回主线程,由主线程用真实 env 执行后回传结果。批量方法只用 http/config/storage/
-// log 等无函数句柄能力,天然适配结构化克隆;net/ws/jsenv 等含函数句柄的高级能力
-// 在 worker 模式返回「不支持」信封(批量任务用不到,事件仍走主线程 runtime)。
+// 消息回主进程,由主进程用真实 env 执行后回传结果。批量方法只用 http/config/storage/
+// log 等无函数句柄能力,天然适配 IPC 序列化;net/ws/jsenv 等含函数句柄的高级能力
+// 在子进程模式返回「不支持」信封(批量任务用不到,事件仍走主进程 runtime)。
+//
+// 2026-12-22: 原实现是 worker_threads(共享进程地址空间),现由主进程 fork 为独立
+// 子进程;同时保留 parentPort 适配分支,便于 worker_threads 兼容/单测。
 //
 // 消息协议(与 SandboxedPluginRemote 配对):
-//   主线程 → worker: init / invoke / host-result / dispose
-//   worker → 主线程: ready / init-done / invoke-result / host-call
+//   主进程 → 子进程: init / invoke / host-result / dispose
+//   子进程 → 主进程: ready / init-done / invoke-result / host-call
 
 import { parentPort } from "worker_threads";
 import { fileURLToPath, pathToFileURL } from "url";
@@ -36,8 +40,19 @@ const cryptoEntry = existsSync(join(HERE, "pluginCrypto.js"))
   : join(HERE, "pluginCrypto.ts");
 const { createPluginCrypto } = await import(pathToFileURL(cryptoEntry).href) as typeof import("./pluginCrypto.js");
 
-const port = parentPort!;
+// fork 出的子进程里 parentPort 为 null,改用 process IPC 通道;worker_threads 下保持原行为。
+const port = (parentPort ?? {
+  postMessage: (msg: any) => { if (typeof process.send === "function") process.send(msg); },
+  on: (_event: "message", cb: (msg: any) => void) => { process.on("message", cb); },
+}) as { postMessage(msg: any): void; on(event: "message", cb: (msg: any) => void): void };
 let sandbox: InstanceType<typeof SandboxedPlugin> | null = null;
+if (!parentPort) {
+  // 父进程退出/IPC 断开时子进程自行收尾,避免遗留孤儿进程。
+  process.on("disconnect", () => {
+    try { sandbox?.dispose(); } catch { /* ignore */ }
+    process.exit(0);
+  });
+}
 let cachedConfig: Record<string, any> = {};
 let cachedConfigRaw = "{}";
 const pendingHost = new Map<number, { resolve: (v: any) => void; reject: (e: any) => void }>();

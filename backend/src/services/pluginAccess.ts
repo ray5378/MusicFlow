@@ -24,8 +24,6 @@ import {
   normalizeSmartShufflePluginConfigForSave,
   smartShuffleResetConfig,
   setDefaultDays,
-  setPlaylistOverride,
-  computeRetentionDaysFor,
   parseDaysValue,
   recomputeRetentionAndCleanup,
   onPlaylistRemoved,
@@ -290,11 +288,11 @@ export function getRendererDeviceConfigSchema(
 export interface SmartShuffleApi {
   /** 智能排序当前是否启用(只看插件启用状态与能力可用性)。 */
   isEnabled(): boolean;
-  /** 某歌单生效窗口天数(逻辑/物理 id 归一;覆盖优先否则默认)。 */
+  /** 某歌单生效窗口天数(所有歌单统一使用全局默认窗口)。 */
   getEffectiveWindowDays(playlistId: string): number;
-  /** 播放历史保留期 = max(默认天数, 有效覆盖),只决定历史存多久。 */
+  /** 播放历史保留期 = 全局默认窗口天数,只决定历史存多久。 */
   getRetentionDays(): number;
-  /** 设置页只读视图(默认/覆盖/保留期/各逻辑歌单生效窗口)。 */
+  /** 设置页只读视图(全局默认窗口/保留期)。 */
   getSettings(): ReturnType<typeof getSmartShuffleSettings>;
   /** 生成智能顺序;停用/异常/自校验失败返回 null(消费方降级普通随机)。 */
   buildOrder(input: BuildOrderInput): BuildOrderResult | null;
@@ -333,13 +331,11 @@ export function smartShuffleApi(): SmartShuffleApi {
   };
 }
 
-/** 智能随机配置/覆盖管理(仅管理员路由调用;与 smartShuffleApi 同源但含写方法)。 */
+/** 智能随机配置管理(仅管理员路由调用;与 smartShuffleApi 同源但含写方法)。 */
 export const smartShuffleAdmin = {
   normalizePluginConfigForSave: normalizeSmartShufflePluginConfigForSave,
   resetConfig: smartShuffleResetConfig,
   setDefaultDays,
-  setPlaylistOverride,
-  computeRetentionDaysFor,
   parseDaysValue,
   recomputeRetentionAndCleanup,
   onPlaylistRemoved,

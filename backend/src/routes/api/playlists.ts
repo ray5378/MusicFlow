@@ -1,5 +1,9 @@
 // 自动生成 —— 由 index.ts 物理拆分而来（playlists 域，15 条路由；含阶段 4B 另存为）。
 import type { Hono } from "hono";
+import fs from "node:fs";
+import path from "node:path";
+import { Readable, Transform } from "node:stream";
+import { pipeline } from "node:stream/promises";
 import {
   BusinessErrorCode,
   NATIVE_APP,
@@ -11,7 +15,6 @@ import {
   apiErrorStatus,
   asc,
   attachGroupSources,
-  clearLibraryIndex,
   clearPlaylistCoverCache,
   count,
   dailyRecommendTag,
@@ -29,7 +32,6 @@ import {
   log,
 
   or,
-  parsePlaylistFile,
   permMiddleware,
   playlistFavorites,
   playlistSongs,
@@ -45,6 +47,8 @@ import {
   syncApi,
   touch,
 } from "./shared.js";
+import { sqlite } from "../../db/index.js";
+import { getDataDir } from "../../utils/env.js";
 import { createLogger } from "../../utils/logger.js";
 import { deletePlaylistCascade } from "../../services/playlistDelete.js";
 import { notifyUserPlaylistRead, resolvePlaylistForActor } from "../../services/smartShuffle/userPlaylists.js";
@@ -52,6 +56,111 @@ import { isDeclaredLogicalPlaylist } from "../../services/smartShuffle/identity.
 
 const playlistLog = createLogger("PLAYLIST");
 const matchLog = createLogger("AUTO-MATCH");
+
+// 原生歌单导入上传限制：原始文件流式落盘上限 1GB（防磁盘写满）；
+// 旧 JSON 包装体（{native: object}）需在主进程解析，限制 8MB，避免主进程堆随文件增长。
+const NATIVE_UPLOAD_MAX_BYTES = 1024 * 1024 * 1024;
+const LEGACY_NATIVE_JSON_MAX_BYTES = 8 * 1024 * 1024;
+const NATIVE_UPLOAD_FILE_RE = /^native-\d+-[a-z0-9]+\.json$/;
+
+function nativeUploadDir(): string {
+  return path.join(getDataDir(), "tmp", "playlist-imports");
+}
+
+function makeNativeUploadPath(): string {
+  return path.join(nativeUploadDir(), `native-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.json`);
+}
+
+/** 清掉超过 24h 的遗留上传临时文件（子进程被强杀/进程重启时可能留下）。 */
+function cleanupStaleNativeUploads(): void {
+  try {
+    const dir = nativeUploadDir();
+    if (!fs.existsSync(dir)) return;
+    const cutoff = Date.now() - 24 * 60 * 60 * 1000;
+    for (const name of fs.readdirSync(dir)) {
+      if (!NATIVE_UPLOAD_FILE_RE.test(name)) continue;
+      const p = path.join(dir, name);
+      try {
+        if (fs.statSync(p).mtimeMs < cutoff) fs.unlinkSync(p);
+      } catch { /* 单个文件清理失败忽略 */ }
+    }
+  } catch { /* 目录不存在/不可读忽略 */ }
+}
+
+/** 把请求体流式写入临时文件，不经过主进程整包 JSON.parse。 */
+async function saveRequestStreamToFile(body: any, filePath: string, maxBytes: number): Promise<void> {
+  if (!body) throw new Error("缺少歌单文件内容");
+  await fs.promises.mkdir(path.dirname(filePath), { recursive: true });
+  let bytes = 0;
+  const limiter = new Transform({
+    transform(chunk: any, _enc: any, cb: any) {
+      const len = typeof chunk === "string" ? Buffer.byteLength(chunk) : chunk.length;
+      bytes += len;
+      if (bytes > maxBytes) {
+        cb(new Error("FILE_TOO_LARGE"));
+        return;
+      }
+      cb(null, chunk);
+    },
+  });
+  try {
+    await pipeline(Readable.fromWeb(body as any), limiter, fs.createWriteStream(filePath));
+  } catch (e) {
+    try { await fs.promises.unlink(filePath); } catch { /* ignore */ }
+    throw e;
+  }
+}
+
+/** 读取 JSON 请求体文本并强制上限（旧包装体路径用）。 */
+async function readBodyTextWithLimit(body: any, maxBytes: number): Promise<{ text: string; tooLarge: boolean }> {
+  if (!body) return { text: "", tooLarge: false };
+  const chunks: Buffer[] = [];
+  let bytes = 0;
+  if (typeof body.getReader === "function") {
+    const reader = body.getReader();
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        const buf = Buffer.isBuffer(value) ? value : Buffer.from(value);
+        bytes += buf.length;
+        if (bytes > maxBytes) {
+          try { await reader.cancel(); } catch { /* ignore */ }
+          return { text: "", tooLarge: true };
+        }
+        chunks.push(buf);
+      }
+    } finally {
+      try { reader.releaseLock?.(); } catch { /* ignore */ }
+    }
+  } else {
+    for await (const value of body) {
+      const buf = Buffer.isBuffer(value) ? value : Buffer.from(value);
+      bytes += buf.length;
+      if (bytes > maxBytes) return { text: "", tooLarge: true };
+      chunks.push(buf);
+    }
+  }
+  return { text: Buffer.concat(chunks).toString("utf8"), tooLarge: false };
+}
+
+/** 启动批量子进程流式导入临时文件；失败时清掉临时文件。 */
+function startNativeImport(filePath: string, userId: string) {
+  let started: ReturnType<typeof startAsyncTask>;
+  try {
+    started = startAsyncTask("playlist-import", `native:${userId}:${Date.now()}:${Math.random().toString(36).slice(2, 8)}`, {
+      kind: "playlist-import",
+      args: { nativeFile: filePath, userId },
+    });
+  } catch (e) {
+    try { fs.unlinkSync(filePath); } catch { /* ignore */ }
+    throw e;
+  }
+  if (!started.started) {
+    try { fs.unlinkSync(filePath); } catch { /* ignore */ }
+  }
+  return started;
+}
 // Hono 路径参数可能保留 %3A 等编码(物理副本 id 形如 pl-kw-xxx:u1),路由查库前统一安全解码。
 function decodeRouteId(raw: string): string {
   try {
@@ -282,67 +391,79 @@ export function startPlaylistPoolWarmer(): void {
 startPlaylistPoolWarmer();
 
 export function registerPlaylists(app: Hono): void {
+cleanupStaleNativeUploads();
 app.use("/v1/playlist-search", permMiddleware(PERM.LIBRARY_SEARCH));
 
 app.post("/v1/playlists/import", permMiddleware(PERM.PLAYLIST_IMPORT), async (c) => {
   const user = c.get("user");
-  const body = await c.req.json().catch(() => ({}));
-  const url = (body.url || "").trim();
-  const native = body.native; // MusicFlow-exported JSON (object) for native files
-  if (!url && !native) return c.json(apiError(BusinessErrorCode.INVALID_PARAM, "errors.playlist.linkOrFileRequired"), apiErrorStatus(BusinessErrorCode.INVALID_PARAM));
-  if (native) {
-      // Uploaded playlist file — routed to whichever enabled importer plugin
-      // recognizes the payload (built-in: MusicFlow export, one or many playlists).
-      const nativeList = parsePlaylistFile(native);
-      const created: { id: string; name: string }[] = [];
-      const totals = { total: 0, matched: 0, unmatched: 0, wishAdded: 0 };
-      for (let i = 0; i < nativeList.length; i++) {
-        const imp = nativeList[i];
-        const name = imp.name.trim() || "导入歌单";
-        const id = `pl-${Date.now()}-${i}-${Math.random().toString(36).slice(2, 6)}`;
-        db.insert(playlists).values({
-          id, name, ownerId: user?.id || "",
-          sourceUrl: null, sourcePlatform: imp.platform, externalId: null,
-          syncEnabled: 0,
-        }).run();
-        if (!syncApi()) return c.json(apiError(BusinessErrorCode.UNAVAILABLE, "errors.playlist.syncNotEnabled"), apiErrorStatus(BusinessErrorCode.UNAVAILABLE));
-        const result = await syncApi().rebuildPlaylistEntries(id, imp, {
-          userId: user?.id,
-          notes: `从本地歌单文件导入「${name}」`,
-        });
-        totals.total += result.total;
-        totals.matched += result.matched;
-        totals.unmatched += result.unmatched;
-        totals.wishAdded += result.wishAdded;
-        created.push({ id, name });
-      }
-      clearLibraryIndex(); // 本批本地歌单文件导入结束,立即回收曲库索引缓存
-      touch(); // 标记活动:歌单导入
-      return c.json({
-        success: true,
-        playlistId: created[0]?.id,
-        name: created[0]?.name || "导入歌单",
-        platform: "local",
-        trackCount: totals.total,
-        matched: totals.matched,
-        unmatched: totals.unmatched,
-        wishAdded: totals.wishAdded,
-        created: created.length,
-      });
-    }
-    if (syncApi()?.checkImportCooldown(user?.id || "", url) ?? false) {
-      return c.json(apiError(BusinessErrorCode.CONFLICT, "errors.playlist.importDup"), apiErrorStatus(BusinessErrorCode.CONFLICT));
-    }
+  const userId = user?.id || "";
+
+  // 原始文件流式上传：前端直接 POST 文件字节（?native=1 或请求头标记），
+  // 主进程只把请求流写临时文件，不在主进程 JSON.parse；解析/重建在批量子进程流式完成。
+  const rawNative = c.req.query("native") === "1" || c.req.header("x-musicflow-native-import") === "1";
+  if (rawNative) {
     if (!syncApi()) return c.json(apiError(BusinessErrorCode.UNAVAILABLE, "errors.playlist.syncNotEnabled"), apiErrorStatus(BusinessErrorCode.UNAVAILABLE));
-    const ownerKey = `${url}:${user?.id || ""}`;
-    // URL 导入跑在一次性批量子进程里(方案3):子进程内 importPlaylistFromUrl +
-    // 增量重建,进度/结果经 IPC 回传;clearLibraryIndex/touch 由 runBatchJob 收尾。
-    const started = startAsyncTask("playlist-import", `url:${ownerKey}`, {
-      kind: "playlist-import",
-      args: { url, userId: user?.id, name: typeof body.name === "string" ? body.name : undefined, autoSync: !!body.autoSync },
-    });
+    const len = Number(c.req.header("content-length") || 0);
+    if (Number.isFinite(len) && len > NATIVE_UPLOAD_MAX_BYTES) {
+      return c.json(apiError(BusinessErrorCode.INVALID_PARAM, "errors.playlist.fileTooLarge"), apiErrorStatus(BusinessErrorCode.INVALID_PARAM));
+    }
+    const filePath = makeNativeUploadPath();
+    try {
+      await saveRequestStreamToFile(c.req.raw.body, filePath, NATIVE_UPLOAD_MAX_BYTES);
+    } catch (e: any) {
+      if (String(e?.message || "") === "FILE_TOO_LARGE") {
+        return c.json(apiError(BusinessErrorCode.INVALID_PARAM, "errors.playlist.fileTooLarge"), apiErrorStatus(BusinessErrorCode.INVALID_PARAM));
+      }
+      playlistLog.warn("原生歌单文件上传失败", { err: String(e?.message || e) });
+      return c.json(apiError(BusinessErrorCode.INVALID_PARAM, "errors.playlist.uploadFailed"), apiErrorStatus(BusinessErrorCode.INVALID_PARAM));
+    }
+    const started = startNativeImport(filePath, userId);
     if (!started.started) return c.json({ success: false, alreadyRunning: true, taskId: started.taskId });
     return c.json({ success: true, taskId: started.taskId });
+  }
+
+  // JSON 包装体：URL 导入，或旧客户端把原生导出对象放在 {native} 里。
+  // 读取时强制 8MB 上限，避免旧包装体把主进程堆拉高；超限提示走文件流式上传。
+  const raw = await readBodyTextWithLimit(c.req.raw.body, LEGACY_NATIVE_JSON_MAX_BYTES);
+  if (raw.tooLarge) {
+    return c.json(apiError(BusinessErrorCode.INVALID_PARAM, "errors.playlist.fileTooLarge"), apiErrorStatus(BusinessErrorCode.INVALID_PARAM));
+  }
+  let body: any = {};
+  if (raw.text.trim()) {
+    try { body = JSON.parse(raw.text); } catch { body = {}; }
+  }
+  const url = (body.url || "").trim();
+  const native = body.native; // MusicFlow-exported JSON (object) for native files (legacy wrapper)
+  if (!url && !native) return c.json(apiError(BusinessErrorCode.INVALID_PARAM, "errors.playlist.linkOrFileRequired"), apiErrorStatus(BusinessErrorCode.INVALID_PARAM));
+  if (native) {
+    if (!syncApi()) return c.json(apiError(BusinessErrorCode.UNAVAILABLE, "errors.playlist.syncNotEnabled"), apiErrorStatus(BusinessErrorCode.UNAVAILABLE));
+    const filePath = makeNativeUploadPath();
+    try {
+      await fs.promises.mkdir(path.dirname(filePath), { recursive: true });
+      await fs.promises.writeFile(filePath, JSON.stringify(native), "utf8");
+    } catch (e: any) {
+      try { await fs.promises.unlink(filePath); } catch { /* ignore */ }
+      playlistLog.warn("原生歌单临时文件写入失败", { err: String(e?.message || e) });
+      return c.json(apiError(BusinessErrorCode.INTERNAL, "errors.playlist.uploadFailed"), apiErrorStatus(BusinessErrorCode.INTERNAL));
+    }
+    // 旧客户端包装体：同样交给批量子进程流式解析/重建，不在主进程循环重建。
+    const started = startNativeImport(filePath, userId);
+    if (!started.started) return c.json({ success: false, alreadyRunning: true, taskId: started.taskId });
+    return c.json({ success: true, taskId: started.taskId });
+  }
+  if (syncApi()?.checkImportCooldown(userId, url) ?? false) {
+    return c.json(apiError(BusinessErrorCode.CONFLICT, "errors.playlist.importDup"), apiErrorStatus(BusinessErrorCode.CONFLICT));
+  }
+  if (!syncApi()) return c.json(apiError(BusinessErrorCode.UNAVAILABLE, "errors.playlist.syncNotEnabled"), apiErrorStatus(BusinessErrorCode.UNAVAILABLE));
+  const ownerKey = `${url}:${userId}`;
+  // URL 导入跑在一次性批量子进程里(方案3):子进程内 importPlaylistFromUrl +
+  // 增量重建,进度/结果经 IPC 回传;clearLibraryIndex/touch 由 runBatchJob 收尾。
+  const started = startAsyncTask("playlist-import", `url:${ownerKey}`, {
+    kind: "playlist-import",
+    args: { url, userId: user?.id, name: typeof body.name === "string" ? body.name : undefined, autoSync: !!body.autoSync },
+  });
+  if (!started.started) return c.json({ success: false, alreadyRunning: true, taskId: started.taskId });
+  return c.json({ success: true, taskId: started.taskId });
 });
 
 // Export a playlist as a MusicFlow-native JSON file that round-trips back
@@ -362,36 +483,90 @@ app.get("/v1/playlists/:id/export", permMiddleware(PERM.PLAYLIST_IMPORT), (c) =>
   const exported = syncApi()?.exportPlaylistEntries(id);
   if (!exported) return c.json(apiError(BusinessErrorCode.UNAVAILABLE, "errors.playlist.syncNotEnabled"), apiErrorStatus(BusinessErrorCode.UNAVAILABLE));
   const { name, tracks } = exported;
-  const payload = { app: NATIVE_APP, version: 1, exportedAt: new Date().toISOString(), name, tracks };
+  const exportedAt = new Date().toISOString();
   const filename = `${(name || "歌单").replace(/[\\/:*?"<>|]/g, "_")}.json`;
-  c.header("Content-Disposition", `attachment; filename*=UTF-8''${encodeURIComponent(filename)}`);
-  return c.json(payload);
+  // 2026-12-22: 单歌单导出也改为逐曲目流式写出，不再构造完整 payload 字符串。
+  async function* generate(): AsyncGenerator<Buffer, void, void> {
+    yield Buffer.from(
+      `{"app":${JSON.stringify(NATIVE_APP)},"version":1,"exportedAt":${JSON.stringify(exportedAt)},"name":${JSON.stringify(name ?? "")},"tracks":[`,
+      "utf8",
+    );
+    let first = true;
+    for (const track of tracks) {
+      const json = JSON.stringify(track);
+      yield Buffer.from(first ? json : `,${json}`, "utf8");
+      first = false;
+    }
+    yield Buffer.from("]}", "utf8");
+  }
+  const nodeStream = Readable.from(generate(), { objectMode: false });
+  return new Response(Readable.toWeb(nodeStream) as any, {
+    status: 200,
+    headers: {
+      "Content-Type": "application/json; charset=utf-8",
+      "Content-Disposition": `attachment; filename*=UTF-8''${encodeURIComponent(filename)}`,
+      "Cache-Control": "no-store",
+    },
+  });
 });
 
 // Export ALL of the current user's playlists into a single MusicFlow-native
 // file (raw.playlists array). Re-imports through the same /import endpoint,
 // which recreates each playlist.
+//
+// 2026-12-22: 改为「分歌单流式输出」。旧实现把全部歌单条目一次性加载进 JS 数组
+// 再整体 JSON.stringify，实测 2088 歌单/34 万条时隔离进程 heap 峰值 246MB（256MB
+// 上限几乎触顶）。现在按 rowid 分批取歌单 id（每批 200，仅 id），逐个歌单调用
+// 导出提供方并立刻写出 JSON 片段；Readable.from 的背压保证慢客户端下也只缓存
+// 当前/相邻歌单，内存与歌单总数无关。
 
 app.get("/v1/playlists/export-all", permMiddleware(PERM.PLAYLIST_IMPORT), (c) => {
   const user = c.get("user");
-  const mine = db.select().from(playlists)
-    .where(and(
-      eq(playlists.ownerId, user?.id || ""),
-      // 导出排除全部插件托管用户副本(通用规则)。
-      sql`COALESCE(${playlists.pluginLogicalId}, '') = ''`,
-    ))
-    .all();
+  const ownerId = user?.id || "";
   const api = syncApi();
-  // 走批量导出：一次查完所有歌单条目与歌曲（原逐歌单 × N+1 查询，865 个歌单实测 3.9s）。
-  const playlistsOut = api?.exportPlaylistsEntries
-    ? api.exportPlaylistsEntries(mine.map((p) => p.id))
-    : mine.map((p) => {
-        const exp = api?.exportPlaylistEntries(p.id);
-        return { name: exp?.name ?? "", tracks: exp?.tracks ?? [] };
-      });
-  const filename = `MusicFlow全部歌单_${new Date().toISOString().slice(0, 10)}.json`;
-  c.header("Content-Disposition", `attachment; filename*=UTF-8''${encodeURIComponent(filename)}`);
-  return c.json({ app: NATIVE_APP, version: 1, exportedAt: new Date().toISOString(), exportAll: true, playlists: playlistsOut });
+  const exportedAt = new Date().toISOString();
+  const filename = `MusicFlow全部歌单_${exportedAt.slice(0, 10)}.json`;
+  // keyset 分页：按 rowid 顺序逐批取 id，避免一次性加载全部歌单行，也保持既有插入顺序。
+  const pageStmt = sqlite.prepare(
+    `SELECT rowid AS rid, id AS id
+       FROM playlists
+      WHERE owner_id = ? AND COALESCE(plugin_logical_id, '') = '' AND rowid > ?
+      ORDER BY rowid
+      LIMIT 200`,
+  );
+  async function* generate(): AsyncGenerator<Buffer, void, void> {
+    yield Buffer.from(
+      `{"app":${JSON.stringify(NATIVE_APP)},"version":1,"exportedAt":${JSON.stringify(exportedAt)},"exportAll":true,"playlists":[`,
+      "utf8",
+    );
+    let first = true;
+    let lastRid = 0;
+    for (;;) {
+      const rows = pageStmt.all(ownerId, lastRid) as Array<{ rid: number; id: string }>;
+      if (rows.length === 0) break;
+      for (const row of rows) {
+        lastRid = row.rid;
+        const exp = api?.exportPlaylistEntries
+          ? api.exportPlaylistEntries(row.id)
+          : api?.exportPlaylistsEntries
+            ? api.exportPlaylistsEntries([row.id])[0]
+            : undefined;
+        const payload = { name: exp?.name ?? "", tracks: exp?.tracks ?? [] };
+        yield Buffer.from((first ? "" : ",") + JSON.stringify(payload), "utf8");
+        first = false;
+      }
+    }
+    yield Buffer.from("]}", "utf8");
+  }
+  const nodeStream = Readable.from(generate(), { objectMode: false });
+  return new Response(Readable.toWeb(nodeStream) as any, {
+    status: 200,
+    headers: {
+      "Content-Type": "application/json; charset=utf-8",
+      "Content-Disposition": `attachment; filename*=UTF-8''${encodeURIComponent(filename)}`,
+      "Cache-Control": "no-store",
+    },
+  });
 });
 
 // ==================== Playlist sync ====================

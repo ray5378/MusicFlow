@@ -18,6 +18,8 @@ import { registerLibrary } from "../../src/routes/api/library.js";
 import { registerPlaylists } from "../../src/routes/api/playlists.js";
 import { registerHistory } from "../../src/routes/api/history.js";
 import { normalizeRelDir } from "../../src/services/study/browse.js";
+import { _setBatchRunnerForTest, getAsyncTask } from "../../src/services/plugin/asyncTasks.js";
+import { batchJobHandlers } from "../../src/batch/jobs.js";
 
 const app = new Hono();
 app.use("/rest/*", authMiddleware);
@@ -50,10 +52,37 @@ async function rest(pathAndQuery: string) {
   return { res, body };
 }
 
+async function waitTask(taskId: string): Promise<any> {
+  for (let i = 0; i < 2000; i++) {
+    const t = getAsyncTask(taskId);
+    if (t?.status === "ok") return t.result;
+    if (t?.status === "error") throw new Error(t.error || "task failed");
+    await new Promise((r) => setTimeout(r, 1));
+  }
+  throw new Error("task timeout");
+}
+
+/** 旧 JSON 包装体导入入口：路由返回 taskId 后等待注入的批量子进程执行结果。 */
+async function importStudy(native: any, folder?: string) {
+  const r = await call("POST", "/v1/study/playlists/import", {
+    native, ...(folder !== undefined ? { folder } : {}),
+  });
+  if (r.res.status !== 200 || !r.body?.taskId) return r;
+  const result = await waitTask(r.body.taskId);
+  return { res: r.res, body: result };
+}
+
 let studyRoot = "";
 
 beforeAll(() => {
   initDatabase();
+  // 学习歌单导入已迁入批量子进程：测试注入进程内 runner，直接执行同一处理器，避免 fork。
+  _setBatchRunnerForTest(async (kind, args) => ({
+    result: await batchJobHandlers[kind](args, {
+      onProgress: () => {},
+      signal: new AbortController().signal,
+    }),
+  }));
   db.insert(users).values({
     id: "u1", username: "alice", password: "", salt: "salt", subsonicSalt: "subsalt",
     passEnc: encryptPassword(PLAIN), isAdmin: 1, isActive: 1, email: "a@b.c",
@@ -408,7 +437,7 @@ describe("学习 API", () => {
       name: "导入课程",
       tracks: [{ songId: "st1", title: "第01课", relPath: "数学/第01课.mp3", sourceId: "src-study", sourceName: "课程" }],
     };
-    const first = await call("POST", "/v1/study/playlists/import", { native: payload });
+    const first = await importStudy(payload);
     expect(first.res.status).toBe(200);
     expect(first.body.created).toBe(1);
     expect(first.body.matched).toBe(1);
@@ -418,16 +447,14 @@ describe("学习 API", () => {
     expect(tracks.body.items.map((i: any) => i.id)).toEqual(["st1"]);
 
     // 同名重复导入 → 合并,不重复加曲
-    const again = await call("POST", "/v1/study/playlists/import", { native: payload });
+    const again = await importStudy(payload);
     expect(again.body.merged).toBe(1);
     expect(again.body.created).toBe(0);
     tracks = await call("GET", `/v1/study/playlists/${id}/tracks`);
     expect(tracks.body.total).toBe(1);
 
     // 只给相对路径(模拟换库后 songId 失效):按 sourceId + relPath 重新入库
-    const byPath = await call("POST", "/v1/study/playlists/import", {
-      native: { name: "路径恢复", tracks: [{ title: "单词", relPath: "英语/words.mp3", sourceId: "src-study" }] },
-    });
+    const byPath = await importStudy({ name: "路径恢复", tracks: [{ title: "单词", relPath: "英语/words.mp3", sourceId: "src-study" }] });
     expect(byPath.body.matched).toBe(1);
     const restoredId = byPath.body.playlists[0].id as string;
     tracks = await call("GET", `/v1/study/playlists/${restoredId}/tracks`);
@@ -436,7 +463,7 @@ describe("学习 API", () => {
 
   it("在歌单文件夹内导入:歌单直接归入该文件夹,同名歌单跟随移动", async () => {
     const payload = { name: "子目录课程", tracks: [{ songId: "st1", title: "第01课" }] };
-    const first = await call("POST", "/v1/study/playlists/import", { native: payload, folder: "高数" });
+    const first = await importStudy(payload, "高数");
     expect(first.res.status).toBe(200);
     expect(first.body.created).toBe(1);
     const id = first.body.playlists[0].id as string;
@@ -445,7 +472,7 @@ describe("学习 API", () => {
     expect(list.body.items.find((p: any) => p.id === id)?.folder).toBe("高数");
 
     // 同名歌单再次从根目录导入:不应把它从文件夹里拖出来
-    await call("POST", "/v1/study/playlists/import", { native: payload });
+    await importStudy(payload);
     list = await call("GET", "/v1/study/playlists");
     expect(list.body.items.find((p: any) => p.id === id)?.folder).toBe("高数");
   });
@@ -453,12 +480,29 @@ describe("学习 API", () => {
   it("导入学习歌单:非法文件返回 400,空曲目也允许建空歌单", async () => {
     const bad = await call("POST", "/v1/study/playlists/import", { native: { foo: 1 } });
     expect(bad.res.status).toBe(400);
-    const empty = await call("POST", "/v1/study/playlists/import", {
-      native: { playlists: [{ name: "空课程", tracks: [] }] },
-    });
+    const empty = await importStudy({ playlists: [{ name: "空课程", tracks: [] }] });
     expect(empty.res.status).toBe(200);
     expect(empty.body.created).toBe(1);
     expect(empty.body.trackCount).toBe(0);
+  });
+
+  it("导入学习歌单:原始文件流上传 → 异步任务完成导入", async () => {
+    const payload = {
+      app: "MusicFlow-StudyPlaylists", version: 1, exportAll: true,
+      playlists: [{ name: "流式课程", tracks: [{ songId: "st1", title: "第01课" }] }],
+    };
+    const res = await app.request(
+      `/rest/api/v1/study/playlists/import?native=1&${authQS()}`,
+      { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(payload) },
+    );
+    expect(res.status).toBe(200);
+    const queued = await res.json() as any;
+    expect(queued.success).toBe(true);
+    expect(queued.taskId).toBeTruthy();
+    const result = await waitTask(queued.taskId);
+    expect(result.created).toBe(1);
+    expect(result.matched).toBe(1);
+    expect(result.playlists[0].name).toBe("流式课程");
   });
 
   it("删除学习记录:只删自己的那一条", async () => {

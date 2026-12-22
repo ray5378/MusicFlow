@@ -45,6 +45,8 @@ import {
 } from "./services/dailyScheduler.js";
 import { corsOrigins } from "./services/appConfig.js";
 import { smartShuffleAdmin } from "./services/pluginAccess.js";
+import { syncHeapLimitFileOnBoot } from "./services/system/heapLimit.js";
+import { purgeTransientPluginNotices } from "./plugins/notices.js";
 import { runWithLocale, parseLocale, translate } from "./i18n.js";
 
 const app = new Hono();
@@ -314,10 +316,17 @@ startPluginIdleSweeper();
 // (no restart needed when an admin edits a drop-in plugin).
 startPluginHotReload();
 
-// 播放历史保留期改由 core-smart-shuffle 插件配置推导(max(defaultDays, 有效覆盖));
-// 升级时清理旧 app.playHistoryRetentionDays 键,并按新窗口立即清理旧历史。
+// 播放历史保留期 = core-smart-shuffle 全局默认窗口(默认 7 天,不再支持逐歌单覆盖);
+// 升级时清理旧 app.playHistoryRetentionDays 键与遗留 playlistOverrides,并按新窗口立即清理旧历史。
 smartShuffleAdmin.purgeLegacyRetentionSetting();
 smartShuffleAdmin.recomputeRetentionAndCleanup();
+// 启动同步:主进程堆上限(settings 真源 → data/heap-limit.txt,供 entrypoint 下次重启读取)。
+syncHeapLimitFileOnBoot();
+// 清理历史遗留的限流/获取失败提醒(只写日志,不在打开 MF 时弹窗;Cookie 过期提醒保留)。
+const purgedNotices = purgeTransientPluginNotices();
+if (purgedNotices > 0) {
+  log.info(`[BOOT-NOTICE] 已清理 ${purgedNotices} 条历史限流/获取失败提醒(只写日志,不再弹窗)`);
+}
 // 旧全局共享固定推荐行迁移:保留当天内容作复制源(播种快照+活跃用户副本)后删除旧行。
 try {
   const legacyMigrated = migrateLegacySharedFixedRows();

@@ -167,7 +167,14 @@
       "reclaimedWal": "Reclaimed {count} cache group(s) and merged WAL",
       "reclaimedFull": "Reclaimed {count} cache group(s), ran GC, merged WAL",
       "reclaimFailed": "Reclamation failed",
-      "saved": "Memory settings saved"
+      "saved": "Memory settings saved",
+      "heapLimitTitle": "Main process heap limit",
+      "heapLimitDesc": "V8 heap limit for the main Node process (MB), default 256, range 128–1024. Saved to settings and written to data/heap-limit.txt; the entrypoint applies it on container restart, so no docker-compose change is needed. Too low causes OOM restarts; too high uses more memory.",
+      "heapLimitCurrent": "Current process effective limit ~{mb} MB (applies after restart)",
+      "saveAndRestart": "Save and restart service",
+      "restartConfirm": "Saving will immediately restart the MusicFlow service (unavailable for about 3 seconds; active playback resumes automatically). Continue?",
+      "heapSaved": "Heap limit saved; restart the service to apply",
+      "restarting": "Saved and requested restart; the service will recover in a few seconds"
     },
     "logLevel": {
       "title": "Log level",
@@ -290,16 +297,12 @@
     "sendspin": {},
     "smartShuffle": {
       "title": "Smart Shuffle",
-      "desc": "Provided by the built-in core-smart-shuffle plugin: shuffle, daily roam and keyword playlists avoid recently played songs within each playlist's window and space out the same artist. All users can view effective windows; only admins can edit settings.",
+      "desc": "Provided by the built-in core-smart-shuffle plugin: shuffle, daily roam and keyword playlists avoid recently played songs within one global default window and space out the same artist. All users can view the effective window; only admins can edit settings.",
       "defaultDays": "Default window (days)",
-      "defaultDaysDesc": "Playlists without an override use this window to exclude recent plays; minimum 1 day.",
+      "defaultDaysDesc": "Applied to all playlists to exclude recent plays; minimum 1 day, default 7 days.",
       "retention": "Play history retention",
-      "retentionDesc": "Derived from the maximum of the default window and playlist overrides; it only controls how long play history is kept. Lowering it immediately deletes older history.",
+      "retentionDesc": "Equals the global default window; it only controls how long play history is kept. Lowering it immediately deletes older history.",
       "retentionValue": "Currently keeping {days} days",
-      "override": "Custom override",
-      "defaultSource": "Using default window",
-      "effectiveDays": "Effective window: {days} days",
-      "clearOverride": "Clear override",
       "saved": "Smart shuffle settings saved",
       "confirmTitle": "Confirm shorter retention",
       "confirmDecrease": "Retention will drop from {oldDays} to {newDays} days and older play history will be deleted immediately and irreversibly. Continue?"

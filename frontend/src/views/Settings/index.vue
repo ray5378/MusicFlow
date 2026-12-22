@@ -159,6 +159,19 @@
             <el-button type="primary" :loading="reclaiming" @click="reclaimNow">{{ t('settings.memoryReclaim.reclaimNow') }}</el-button>
           </div>
         </div>
+        <div class="setting-item">
+          <div class="setting-label">
+            <div class="title">{{ t('settings.memoryReclaim.heapLimitTitle') }}</div>
+            <div class="desc">{{ t('settings.memoryReclaim.heapLimitDesc') }}</div>
+          </div>
+          <div class="setting-value memory-actions">
+            <el-input-number v-model="memoryHeapLimitMB" :min="128" :max="1024" :step="64" size="small" />
+            <span class="pace-hint">MB</span>
+            <el-button type="primary" :loading="memoryHeapSaving" @click="saveHeapLimit(false)">{{ t('common.save') }}</el-button>
+            <el-button type="danger" plain :loading="memoryHeapSaving" @click="saveHeapLimit(true)">{{ t('settings.memoryReclaim.saveAndRestart') }}</el-button>
+            <span class="pace-hint">{{ t('settings.memoryReclaim.heapLimitCurrent', { mb: memoryHeapEffectiveMB }) }}</span>
+          </div>
+        </div>
       </el-card>
 
       <el-card class="mt-card" data-settings-load="logLevel">
@@ -196,7 +209,7 @@
       </div>
     </el-card>
 
-    <!-- ===== 智能随机播放(默认窗口 / 保留期 / 逐歌单覆盖;普通用户只读) ===== -->
+    <!-- ===== 智能随机播放(全局默认窗口 / 保留期;普通用户只读) ===== -->
     <el-card class="mt-card" data-settings-load="smartShuffle">
       <h3>{{ t('settings.smartShuffle.title') }}</h3>
       <p class="theme-desc">{{ t('settings.smartShuffle.desc') }}</p>
@@ -210,25 +223,6 @@
       <div class="setting-item">
         <div class="setting-label"><div class="title">{{ t('settings.smartShuffle.retention') }}</div><div class="desc">{{ t('settings.smartShuffle.retentionDesc') }}</div></div>
         <div class="setting-value"><span class="pace-hint">{{ t('settings.smartShuffle.retentionValue', { days: smartRetentionDays }) }}</span></div>
-      </div>
-      <div v-for="w in smartWindows" :key="w.playlistId" class="setting-item">
-        <div class="setting-label">
-          <div class="title">{{ w.playlistId }}</div>
-          <div class="desc">{{ w.source === 'override' ? t('settings.smartShuffle.override') : t('settings.smartShuffle.defaultSource') }} · {{ t('settings.smartShuffle.effectiveDays', { days: w.days }) }}</div>
-        </div>
-        <div class="setting-value">
-          <template v-if="smartCanEdit">
-            <el-input-number
-              :model-value="smartOverrideDraft[w.playlistId] ?? w.days"
-              :min="1"
-              :max="3650"
-              @change="(v: any) => { if (typeof v === 'number') smartOverrideDraft[w.playlistId] = v }"
-            />
-            <el-button type="primary" :loading="smartSaving" @click="saveSmartOverride(w.playlistId, smartOverrideDraft[w.playlistId] ?? w.days)">{{ t('common.save') }}</el-button>
-            <el-button v-if="w.source === 'override'" :loading="smartSaving" @click="clearSmartOverride(w.playlistId)">{{ t('settings.smartShuffle.clearOverride') }}</el-button>
-          </template>
-          <span v-else class="pace-hint">{{ t('settings.smartShuffle.effectiveDays', { days: w.days }) }}</span>
-        </div>
       </div>
     </el-card>
 
@@ -251,7 +245,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, reactive, computed, onMounted, onUnmounted } from "vue";
+import { ref, computed, onMounted, onUnmounted } from "vue";
 import { useI18n } from "vue-i18n";
 import { ElMessage, ElMessageBox } from "element-plus";
 import { isRetentionDecreaseConfirmError } from "../../utils/smartShuffleUi";
@@ -420,9 +414,12 @@ async function saveDailyConfig() {
   }
 }
 
-// ---------- 空闲内存自动回收 ----------
+// ---------- 空闲内存自动回收 / 主进程堆上限 ----------
 const memoryAutoReclaim = ref(true);
 const memoryIdleMinutes = ref(5);
+const memoryHeapLimitMB = ref(256);
+const memoryHeapEffectiveMB = ref(0);
+const memoryHeapSaving = ref(false);
 const reclaiming = ref(false);
 
 async function loadMemorySettings() {
@@ -430,6 +427,8 @@ async function loadMemorySettings() {
     const res = await api.get("/rest/api/v1/admin/memory-settings");
     memoryAutoReclaim.value = !!res.data?.enabled;
     if (Number.isFinite(res.data?.idleMinutes)) memoryIdleMinutes.value = res.data.idleMinutes;
+    if (Number.isFinite(res.data?.heapLimitMB)) memoryHeapLimitMB.value = res.data.heapLimitMB;
+    if (Number.isFinite(res.data?.heapLimitEffectiveMB)) memoryHeapEffectiveMB.value = res.data.heapLimitEffectiveMB;
   } catch { /* 静默 */ }
 }
 async function saveMemorySettings() {
@@ -441,6 +440,34 @@ async function saveMemorySettings() {
     ElMessage.success(t("settings.memoryReclaim.saved"));
   } catch (e: any) {
     ElMessage.error(apiErrorText(e, t("settings.saveFailed")));
+  }
+}
+// 主进程堆上限:落 settings 表 + 写 data/heap-limit.txt,容器重启时由 entrypoint 读取并
+// 注入 NODE_OPTIONS=--max-old-space-size=...;运行中无法改 V8 堆上限,必须重启才生效。
+async function saveHeapLimit(restart: boolean) {
+  memoryHeapSaving.value = true;
+  try {
+    if (restart) {
+      await ElMessageBox.confirm(
+        t("settings.memoryReclaim.restartConfirm"),
+        t("settings.memoryReclaim.saveAndRestart"),
+        { type: "warning", confirmButtonText: t("common.confirm"), cancelButtonText: t("common.cancel") },
+      );
+    }
+    const res = await api.put("/rest/api/v1/admin/memory-settings", {
+      heapLimitMB: memoryHeapLimitMB.value,
+    });
+    if (Number.isFinite(res.data?.heapLimitMB)) memoryHeapLimitMB.value = res.data.heapLimitMB;
+    if (!restart) {
+      ElMessage.success(t("settings.memoryReclaim.heapSaved"));
+      return;
+    }
+    await api.post("/rest/api/v1/system/restart", {});
+    ElMessage.success(t("settings.memoryReclaim.restarting"));
+  } catch (e: any) {
+    if (e !== "cancel" && e !== "close") ElMessage.error(apiErrorText(e, t("settings.saveFailed")));
+  } finally {
+    memoryHeapSaving.value = false;
   }
 }
 async function reclaimNow() {
@@ -535,22 +562,17 @@ async function saveServiceConfig() {
   }
 }
 
-// ---------- 智能随机播放(配置归 core-smart-shuffle 插件;普通用户只读生效窗口) ----------
-const smartSettings = ref<any>(null);
+// ---------- 智能随机播放(配置归 core-smart-shuffle 插件;全局默认窗口,普通用户只读) ----------
 const smartDefaultDays = ref(7);
 const smartRetentionDays = ref(7);
 const smartCanEdit = ref(false);
 const smartSaving = ref(false);
-const smartOverrideDraft = reactive<Record<string, number>>({});
-const smartWindows = computed<any[]>(() => smartSettings.value?.windows || []);
 
 function applySmartSettings(data: any) {
   if (!data || typeof data !== "object") return;
-  smartSettings.value = data;
   if (Number.isFinite(data.defaultDays)) smartDefaultDays.value = data.defaultDays;
   if (Number.isFinite(data.retentionDays)) smartRetentionDays.value = data.retentionDays;
   smartCanEdit.value = !!data.canEdit;
-  for (const k of Object.keys(smartOverrideDraft)) delete smartOverrideDraft[k];
 }
 
 async function loadSmartShuffle() {
@@ -581,32 +603,6 @@ async function saveSmartDefaultDays() {
   smartSaving.value = true;
   try {
     const res = await putSmartWithConfirm("/rest/api/v1/smart-shuffle/default-days", { defaultDays: smartDefaultDays.value });
-    applySmartSettings(res.data);
-    ElMessage.success(t("settings.smartShuffle.saved"));
-  } catch (e: any) {
-    if (e !== "cancel" && e !== "close") ElMessage.error(apiErrorText(e, t("settings.saveFailed")));
-  } finally {
-    smartSaving.value = false;
-  }
-}
-
-async function saveSmartOverride(playlistId: string, days: number) {
-  smartSaving.value = true;
-  try {
-    const res = await putSmartWithConfirm("/rest/api/v1/smart-shuffle/overrides", { playlistId, days });
-    applySmartSettings(res.data);
-    ElMessage.success(t("settings.smartShuffle.saved"));
-  } catch (e: any) {
-    if (e !== "cancel" && e !== "close") ElMessage.error(apiErrorText(e, t("settings.saveFailed")));
-  } finally {
-    smartSaving.value = false;
-  }
-}
-
-async function clearSmartOverride(playlistId: string) {
-  smartSaving.value = true;
-  try {
-    const res = await putSmartWithConfirm("/rest/api/v1/smart-shuffle/overrides", { playlistId, days: null });
     applySmartSettings(res.data);
     ElMessage.success(t("settings.smartShuffle.saved"));
   } catch (e: any) {

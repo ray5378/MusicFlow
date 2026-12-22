@@ -5,7 +5,7 @@
 // 之后新建的提醒会在下一次页面加载时各下发一次 —— 同一提醒每次重启只弹一次,
 // 不会重复打扰;插件在问题修复后调用 host.notify.clear 删除提醒。
 
-import { listPluginNotices, type PluginNotice } from "../../plugins/notices.js";
+import { isTransientPluginNoticeKey, listPluginNotices, type PluginNotice } from "../../plugins/notices.js";
 import { createLogger } from "../../utils/logger.js";
 
 const log = createLogger("BOOT-NOTICE");
@@ -48,6 +48,8 @@ export function takeBootNotices(): BootNotice[] {
   }
   const out: BootNotice[] = [];
   for (const n of notices) {
+    // 限流/获取失败等临时上游状态只写日志,不在打开 MF 时弹窗(即使库里有遗留行也跳过)。
+    if (isTransientPluginNoticeKey(n.key)) continue;
     const id = `${n.pluginId}:${n.key}`;
     if (delivered.has(id)) continue;
     delivered.add(id);

@@ -140,6 +140,11 @@ describe("fixedRecommend 固定推荐歌单契约", () => {
     sqlite.prepare("DELETE FROM playlist_songs WHERE playlist_id = 'pl-daily-today:u1'").run();
     sqlite.prepare("DELETE FROM playlists WHERE id = 'pl-daily-today:u1'").run();
     const called: string[] = [];
+    // vitest sequence.shuffle 会打乱用例顺序：不能依赖前一个用例 seed 的 s-fixed-1 行，
+    // 否则 mock 的 playlist_songs INSERT 会因外键失败，被 ensureUserPlaylist 吞成 generated=false。
+    if (!sqlite.prepare("SELECT id FROM songs WHERE id = 's-fixed-1'").get()) {
+      sqlite.prepare("INSERT INTO songs (id, title, path) VALUES ('s-fixed-1', '测试歌曲', '/tmp/fixed.mp3')").run();
+    }
     const p = fakeRecommender("f-today", "dailyPlaylist", "pl-daily-today", async () => { called.push("run"); return "ok"; });
     (p.impl as any).generateForUser = async (userId: string) => {
       called.push(`gen:${userId}`);

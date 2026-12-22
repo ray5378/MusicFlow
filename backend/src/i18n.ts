@@ -44,6 +44,8 @@ const CATALOG: Record<BackendLocale, Catalog> = {
     "errors.playlist.alreadyLocal": "该歌单已是本地歌单,无需转换",
     "errors.playlist.importDup": "相同歌单刚导入过,请稍候再试",
     "errors.playlist.linkOrFileRequired": "请输入歌单链接或选择歌单文件",
+    "errors.playlist.fileTooLarge": "歌单文件过大,请使用文件上传方式导入",
+    "errors.playlist.uploadFailed": "歌单文件上传失败,请重试",
     "errors.playlist.idRequired": "缺少歌单 id",
     "errors.playlist.refRequired": "缺少歌单 source/id",
 
@@ -247,6 +249,8 @@ const CATALOG: Record<BackendLocale, Catalog> = {
     "errors.playlist.alreadyLocal": "This playlist is already local; nothing to convert",
     "errors.playlist.importDup": "This playlist was just imported; please try again later",
     "errors.playlist.linkOrFileRequired": "Please provide a playlist link or choose a playlist file",
+    "errors.playlist.fileTooLarge": "The playlist file is too large; please upload it as a file",
+    "errors.playlist.uploadFailed": "Failed to upload the playlist file; please try again",
     "errors.playlist.idRequired": "Missing playlist id",
     "errors.playlist.refRequired": "Missing playlist source/id",
 

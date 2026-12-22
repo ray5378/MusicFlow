@@ -1,5 +1,5 @@
-// 智能随机配置接口回归(任务文档 line 548/550):管理员写、普通用户只读、调小保留期 409 二次确认、
-// 覆盖归一/删除、无效键忽略、保存后立即清理并返回 deleted。
+// 智能随机配置接口回归:全局默认窗口(默认 7 天)、管理员写/普通用户只读、
+// 调小保留期 409 二次确认、保存后立即清理并返回 deleted。
 import "../plugins/_env.js";
 
 import { describe, it, expect, beforeAll, beforeEach } from "vitest";
@@ -54,20 +54,19 @@ beforeAll(() => {
 beforeEach(() => {
   sqlite
     .prepare("UPDATE plugins SET config = ? WHERE name = ?")
-    .run(JSON.stringify({ defaultDays: 7, playlistOverrides: {} }), "core-smart-shuffle");
+    .run(JSON.stringify({ defaultDays: 7 }), "core-smart-shuffle");
   sqlite.prepare("DELETE FROM play_history").run();
 });
 
 describe("智能随机配置接口", () => {
-  it("普通用户只读:GET 返回生效窗口/canEdit=false,PUT 一律 403", async () => {
+  it("普通用户只读:GET 返回全局默认窗口/canEdit=false,PUT 一律 403;逐歌单覆盖接口已移除", async () => {
     const get = await req("GET", "/v1/smart-shuffle/settings", "bob");
     expect(get.status, get.text).toBe(200);
     expect(get.body.canEdit).toBe(false);
     expect(get.body.defaultDays).toBe(7);
     expect(get.body.retentionDays).toBe(7);
     expect(get.body.retentionSource).toMatchObject({ type: "default", days: 7 });
-    expect(Array.isArray(get.body.windows)).toBe(true);
-    expect(get.body.windows.length).toBeGreaterThan(0);
+    expect(get.body.windows).toBeUndefined();
 
     const putDefault = await req("PUT", "/v1/smart-shuffle/default-days", "bob", { defaultDays: 30 });
     expect(putDefault.status).toBe(403);
@@ -75,7 +74,7 @@ describe("智能随机配置接口", () => {
       playlistId: "pl-daily-local",
       days: 30,
     });
-    expect(putOverride.status).toBe(403);
+    expect(putOverride.status).toBe(404);
   });
 
   it("管理员调小保留期需 confirm:true,返回 deleted;调大无需确认", async () => {
@@ -104,53 +103,14 @@ describe("智能随机配置接口", () => {
     expect(typeof downConfirmed.body.deleted).toBe("number");
   });
 
-  it("歌单覆盖:物理 id 归一逻辑 id、生效窗口与保留期来源、移除后恢复默认", async () => {
-    const put = await req("PUT", "/v1/smart-shuffle/overrides", "alice", {
-      playlistId: "pl-daily-local:u-admin",
-      days: 20,
-    });
-    expect(put.status, put.text).toBe(200);
-    expect(put.body.playlistOverrides["pl-daily-local"]).toBe(20);
-    expect(put.body.retentionDays).toBe(20);
-    expect(put.body.retentionSource).toMatchObject({ type: "override", playlistId: "pl-daily-local", days: 20 });
-    const win = put.body.windows.find((w: any) => w.playlistId === "pl-daily-local");
-    expect(win).toMatchObject({ days: 20, source: "override" });
-
-    // 移除覆盖(传 null)同样会调小保留期 → 未确认 409,确认后回到默认窗口
-    const delNoConfirm = await req("PUT", "/v1/smart-shuffle/overrides", "alice", {
-      playlistId: "pl-daily-local",
-      days: null,
-    });
-    expect(delNoConfirm.status).toBe(409);
-    expect(delNoConfirm.body.code).toBe("RETENTION_DECREASE_CONFIRM_REQUIRED");
-    const del = await req("PUT", "/v1/smart-shuffle/overrides", "alice", {
-      playlistId: "pl-daily-local",
-      days: null,
-      confirm: true,
-    });
-    expect(del.status, del.text).toBe(200);
-    expect(del.body.playlistOverrides["pl-daily-local"]).toBeUndefined();
-    expect(del.body.retentionDays).toBe(7);
-    const winAfter = del.body.windows.find((w: any) => w.playlistId === "pl-daily-local");
-    expect(winAfter).toMatchObject({ days: 7, source: "default" });
-  });
-
-  it("非法参数/无效覆盖目标被拒绝", async () => {
+  it("非法参数被拒绝", async () => {
     const badDays = await req("PUT", "/v1/smart-shuffle/default-days", "alice", { defaultDays: 0 });
     expect(badDays.status).toBe(400);
-    const badTarget = await req("PUT", "/v1/smart-shuffle/overrides", "alice", {
-      playlistId: "pl-not-exist-xyz",
-      days: 15,
-    });
-    expect(badTarget.status).toBe(400);
-    const badOverrideDays = await req("PUT", "/v1/smart-shuffle/overrides", "alice", {
-      playlistId: "pl-daily-local",
-      days: -1,
-    });
-    expect(badOverrideDays.status).toBe(400);
+    const badDays2 = await req("PUT", "/v1/smart-shuffle/default-days", "alice", { defaultDays: "abc" });
+    expect(badDays2.status).toBe(400);
   });
 
-  it("保存后立即清理超期播放历史并返回 deleted", async () => {
+  it("调小默认窗口未确认不删历史,确认后立即清理超期播放历史", async () => {
     const old = new Date(Date.now() - 20 * 24 * 3600_000).toISOString();
     const recent = new Date().toISOString();
     const ins = sqlite.prepare("INSERT INTO play_history (user_id, song_id, played_at) VALUES (?,?,?)");
@@ -161,7 +121,19 @@ describe("智能随机配置接口", () => {
       .run("ph-s1", "Song", "Artist", "Album", 200, "l:src:/tmp/ph-s1.mp3", "mp3", "local", "music", recent);
     ins.run("u-admin", "ph-s1", old);
     ins.run("u-admin", "ph-s1", recent);
-    const res = await req("PUT", "/v1/smart-shuffle/default-days", "alice", { defaultDays: 7 });
+
+    // 先调到 30 天,让 20 天前的历史处于保留期内
+    const up = await req("PUT", "/v1/smart-shuffle/default-days", "alice", { defaultDays: 30 });
+    expect(up.status, up.text).toBe(200);
+    expect((sqlite.prepare("SELECT COUNT(*) AS n FROM play_history WHERE user_id = ?").get("u-admin") as any).n).toBe(2);
+
+    // 调小未确认:409 且历史不动
+    const downNoConfirm = await req("PUT", "/v1/smart-shuffle/default-days", "alice", { defaultDays: 7 });
+    expect(downNoConfirm.status).toBe(409);
+    expect((sqlite.prepare("SELECT COUNT(*) AS n FROM play_history WHERE user_id = ?").get("u-admin") as any).n).toBe(2);
+
+    // 确认后立即清理 20 天前的旧历史
+    const res = await req("PUT", "/v1/smart-shuffle/default-days", "alice", { defaultDays: 7, confirm: true });
     expect(res.status, res.text).toBe(200);
     expect(res.body.deleted).toBeGreaterThanOrEqual(1);
     const remaining = (sqlite.prepare("SELECT COUNT(*) AS n FROM play_history WHERE user_id = ?").get("u-admin") as any).n;

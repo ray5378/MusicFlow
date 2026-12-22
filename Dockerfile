@@ -91,16 +91,17 @@ ARG GIT_COMMIT=unknown
 # ffmpeg 输入硬性只允许回环 token URL / 本地路径(见 SPEC §1.8 与
 # services/dlna/control.ts 注释),域名与 302 全部由 Node 侧处理,
 # 故运行时用 ffmpeg-static 即可,无需系统 ffmpeg。
-# V8 旧生代上限:240 实测主进程堆 used 仅 41MB,而默认上限(约物理内存一半)
-# 让 V8 认为堆很宽裕 → 延迟回收、不压紧 256KB 页,anon 长期停在 192MB。
-# 压到 160MB 后 V8 会更早触发增量/全量 GC,把空闲页还给 OS;但 2026-12-22
-# 240 实测 160MB 下主进程堆触顶 OOM 自动重启,默认放宽到 180MB。
+# V8 旧生代上限默认 256MB:240 实测主进程 heapUsed 峰值约 125MB,160/180MB 上限余量
+# 过小会触顶 OOM 自动重启,256MB 约 2 倍余量且远小于整机内存。
+# 该值只是镜像默认/回退值:运行中可在「设置 → 内存回收 → 主进程堆上限」修改,
+# 后端保存到 settings 表并写 data/heap-limit.txt,entrypoint.sh 在 exec node 前读取覆盖
+# (缺失/非法时回退本默认 256MB),不需要写进 docker-compose。
 # 批量子进程由 batch/runner.ts 单独改写为 384MB,不受此默认值影响。
 ENV NODE_ENV=production \
     PORT=46400 \
     TZ=Asia/Shanghai \
     UV_USE_IO_URING=0 \
-    NODE_OPTIONS=--max-old-space-size=180 \
+    NODE_OPTIONS=--max-old-space-size=256 \
     PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     APP_VERSION=${APP_VERSION} \

@@ -24,9 +24,9 @@ import { buildMatchCandidates } from "../src/services/plugin/shared.js";
 import { SEARCH_FALLBACK_PLUGIN_ID as SEARCH_ID } from "../src/services/plugin/core/searchFallbackPlugin.js";
 
 /** 造一个「已启用 + 有 search」的插件描述。 */
-function plugin(id: string, opts: { withSearch?: boolean; config?: any } = {}) {
+function plugin(id: string, opts: { withSearch?: boolean; config?: any; type?: string; backgroundMatch?: boolean } = {}) {
   return {
-    manifest: { id },
+    manifest: { id, ...(opts.type ? { type: opts.type } : {}), ...(opts.backgroundMatch !== undefined ? { backgroundMatch: opts.backgroundMatch } : {}) },
     impl: opts.withSearch === false ? {} : { search: async () => ({ songs: [] }) },
   };
 }
@@ -111,6 +111,21 @@ describe("buildMatchCandidates 自动匹配候选链", () => {
     });
     const got = await buildMatchCandidates(GO, {}, plugin(GO).impl);
     expect(got.map((c) => c.providerId)).toEqual([GO]);
+  });
+
+  it("recommender 插件与 backgroundMatch:false 插件不进后台自动匹配候选链(2026-12-22)", async () => {
+    reset(
+      [
+        plugin(GO, { type: "source" }),
+        plugin("apple-music", { type: "recommender" }),
+        plugin("huawei-chart", { type: "recommender" }),
+        plugin("manual-only", { type: "source", backgroundMatch: false }),
+        plugin(LX, { type: "source" }),
+      ],
+      { [SEARCH_ID]: { maxCandidates: 4 } },
+    );
+    const got = await buildMatchCandidates(GO, {}, plugin(GO).impl);
+    expect(got.map((c) => c.providerId)).toEqual([GO, LX]);
   });
 
   it("一个兜底源都没有:链里只有首选(不报错)", async () => {

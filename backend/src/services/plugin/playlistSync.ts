@@ -494,10 +494,10 @@ export function exportPlaylistEntries(playlistId: string): { name: string; track
   return { name: playlist.name, tracks: buildExportTracks(entries, songMap) };
 }
 
-/** 批量导出多个歌单（/v1/playlists/export-all 用）：原生 SQL 分块取 entries（只投影导出
- *  需要的列），仅对缺 external_title 的条目批量投影查 songs（实测全库导出只有 ~1.3 万条
- *  需要回表、7.9k 首歌曲；若直接 entries LEFT JOIN songs 会对 13 万行逐行回表 ~900ms）。
- *  排序/兜底字段规则与逐个 exportPlaylistEntries 完全一致。 */
+/** 批量导出多个歌单（保留兼容；/v1/playlists/export-all 已改为分歌单流式调用
+ *  exportPlaylistEntries，避免一次性把全部歌单/曲目载入主进程内存）。
+ *  原生 SQL 分块取 entries（只投影导出需要的列），仅对缺 external_title 的条目批量
+ *  投影查 songs。排序/兜底字段规则与逐个 exportPlaylistEntries 完全一致。 */
 export function exportPlaylistsEntries(
   playlistIds: string[],
 ): Array<{ name: string; tracks: ImportedTrack[] }> {

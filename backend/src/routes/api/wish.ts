@@ -1,5 +1,6 @@
 // 自动生成 —— 由 index.ts 物理拆分而来（wish 域，3 条路由）。零逻辑改动。
 import type { Hono } from "hono";
+import { Readable } from "node:stream";
 import {
   PERM,
   and,
@@ -46,11 +47,37 @@ app.post("/v1/wish", permMiddleware(PERM.WISH_VIEW), async (c) => { const user =
 // Export ALL wishes as "artist songTitle" lines (for copying to import into download tools)
 
 app.get("/v1/wish/export", permMiddleware(PERM.WISH_VIEW), (c) => {
-  // createdAt 是 ISO 字符串,SQL 倒序与 localeCompare 倒序结果一致,无需捞回排
-  // (守卫 R2)。导出本身必须全量,这是功能语义(整份心愿单),不是列表接口缺陷。
-  const all = db.select().from(wishes).orderBy(desc(wishes.createdAt)).all();
-  const text = all.map(w => [w.artist, w.songTitle].filter(Boolean).join(" ")).filter(Boolean).join("\n");
-  return c.json({ text, count: all.length });
+  // 2026-12-22: 改为分页读取 + 逐行流式写出 JSON 字符串，不再把全量 wishes 行和
+  // 整份 text 字符串同时留在内存；导出语义（createdAt 倒序、按行拼接）保持不变。
+  const total = db.select({ n: count() }).from(wishes).get()?.n ?? 0;
+  const pageSize = 500;
+  async function* generate(): AsyncGenerator<Buffer, void, void> {
+    yield Buffer.from(`{"text":"`, "utf8");
+    let first = true;
+    for (let offset = 0; ; offset += pageSize) {
+      const rows = db.select({ artist: wishes.artist, songTitle: wishes.songTitle })
+        .from(wishes)
+        .orderBy(desc(wishes.createdAt))
+        .limit(pageSize)
+        .offset(offset)
+        .all();
+      if (rows.length === 0) break;
+      for (const w of rows) {
+        const line = [w.artist, w.songTitle].filter(Boolean).join(" ");
+        if (!line) continue;
+        const escaped = JSON.stringify(line).slice(1, -1);
+        yield Buffer.from((first ? "" : "\\n") + escaped, "utf8");
+        first = false;
+      }
+      if (rows.length < pageSize) break;
+    }
+    yield Buffer.from(`","count":${total}}`, "utf8");
+  }
+  const nodeStream = Readable.from(generate(), { objectMode: false });
+  return new Response(Readable.toWeb(nodeStream) as any, {
+    status: 200,
+    headers: { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" },
+  });
 });
 
 // ==================== Stats ====================

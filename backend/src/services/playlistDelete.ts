@@ -56,8 +56,7 @@ export function deletePlaylistCascade(playlistId: string): boolean {
     } catch {
       /* 封面缓存清理失败不影响删除结果 */
     }
-    // 普通歌单(非插件托管副本)被删除 → 清理其 playlistOverrides 并立即重算保留期清理历史。
-    // 副本删除不影响逻辑 id 覆盖(其目标逻辑歌单仍存在)。
+    // 普通歌单(非插件托管副本)被删除 → 立即重算保留期并清理历史(窗口为全局默认窗口,无逐歌单覆盖)。
     if (!deletedRow?.plugin_logical_id) {
       try {
         onPlaylistRemoved(id);

@@ -460,7 +460,7 @@ const importUrl = ref("");
 const importName = ref("");
 const importAutoSync = ref(true);
 const importing = ref(false);
-const nativeFile = ref<any>(null);        // parsed MusicFlow JSON (or null)
+const nativeFile = ref<File | null>(null); // raw MusicFlow export file (uploaded as stream, not parsed in browser)
 const nativeFileList = ref<any[]>([]);    // el-upload file list (for display/remove)
 const syncingId = ref("");
 // Recommend-pool membership state, so the dropdown item can toggle between
@@ -911,14 +911,23 @@ async function importPlaylist() {
   if (!hasUrl && !hasFile) { ElMessage.warning(t("playlists.enterLinkOrFile")); return; }
   importing.value = true;
   try {
-    const body: any = hasFile
-      ? { native: nativeFile.value, name: importName.value }
-      : { url: importUrl.value, name: importName.value, autoSync: importAutoSync.value };
-    const res = await api.post("/rest/api/v1/playlists/import", body);
+    // 原生文件走原始字节流上传：浏览器不 JSON.parse、后端主进程也不解析，
+    // 由批量子进程流式读取临时文件并逐歌单导入。
+    const res = hasFile
+      ? await api.post("/rest/api/v1/playlists/import?native=1", nativeFile.value, {
+          headers: { "Content-Type": "application/json" },
+          timeout: 0,
+        })
+      : await api.post("/rest/api/v1/playlists/import", {
+          url: importUrl.value, name: importName.value, autoSync: importAutoSync.value,
+        });
     if (res.data.success) {
       if (res.data.taskId) {
-        // URL 导入异步任务:轮询直到完成
-        const r = await waitAsyncTask(res.data.taskId, { intervalMs: 1000 });
+        // 导入异步任务:轮询直到完成
+        const r = await waitAsyncTask(res.data.taskId, {
+          intervalMs: 1000,
+          timeoutMs: hasFile ? 30 * 60 * 1000 : undefined,
+        });
         if (!r?.success) throw new Error(r?.error || t("playlists.importFailed"));
         if (r.created && r.created > 1) {
           ElMessage.success(t("playlists.importSuccessMultiple", { count: r.created, tracks: r.trackCount, matched: r.matched, unmatched: r.unmatched }));
@@ -952,21 +961,11 @@ async function importPlaylist() {
   }
 }
 
-// Read a selected MusicFlow .json playlist file as text, then parse it for import.
+// Keep the selected MusicFlow .json file as-is; upload raw bytes for server-side streaming import.
 function onNativeFileChange(file: any) {
   nativeFileList.value = file?.fileList?.length ? [file.fileList[file.fileList.length - 1]] : [];
   const raw = file?.raw;
-  if (!raw) return;
-  const reader = new FileReader();
-  reader.onload = () => {
-    try {
-      nativeFile.value = JSON.parse(reader.result as string);
-    } catch {
-      nativeFile.value = null;
-      ElMessage.error(t("playlists.invalidFile"));
-    }
-  };
-  reader.readAsText(raw);
+  nativeFile.value = raw || null;
 }
 function clearNativeFile() {
   nativeFile.value = null;
@@ -976,7 +975,7 @@ function clearNativeFile() {
 // Download a playlist as a MusicFlow-native .json export file.
 async function exportPlaylist(pl: any) {
   try {
-    const res = await api.get(`/rest/api/v1/playlists/${pl.id}/export`, { responseType: "blob" });
+    const res = await api.get(`/rest/api/v1/playlists/${pl.id}/export`, { responseType: "blob", timeout: 0 });
     const blob = new Blob([res.data], { type: "application/json" });
     const url = URL.createObjectURL(blob);
     const cd = (res.headers["content-disposition"] as string) || "";
@@ -996,7 +995,7 @@ async function exportPlaylist(pl: any) {
 // Download every one of the user's playlists as a single MusicFlow-native .json file.
 async function exportAllPlaylists() {
   try {
-    const res = await api.get("/rest/api/v1/playlists/export-all", { responseType: "blob" });
+    const res = await api.get("/rest/api/v1/playlists/export-all", { responseType: "blob", timeout: 0 });
     const blob = new Blob([res.data], { type: "application/json" });
     const url = URL.createObjectURL(blob);
     const cd = (res.headers["content-disposition"] as string) || "";

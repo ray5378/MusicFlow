@@ -61,4 +61,15 @@ describe("bootNotices（启动只下发一次）", () => {
     sqlite.prepare("UPDATE plugins SET enabled = 0 WHERE id = 'p1'").run();
     expect(takeBootNotices()).toEqual([]);
   });
+
+  it("限流/获取失败类临时提醒不弹窗(只写日志),Cookie 过期等仍需用户处理的提醒照常下发", () => {
+    addPlugin("apple-music");
+    addPlugin("lx-source");
+    addPlugin("daily-rec-platform");
+    upsertPluginNotice("apple-music", { key: "http_rate_limited", level: "warning", message: "429" });
+    upsertPluginNotice("lx-source", { key: "http_rate_limited", level: "warning", message: "429" });
+    upsertPluginNotice("daily-rec-platform", { key: "cookie-expired:qq", level: "error", title: "Cookie 过期", message: "请重新登录" });
+    const out = takeBootNotices();
+    expect(out.map((n) => `${n.pluginId}:${n.key}`)).toEqual(["daily-rec-platform:cookie-expired:qq"]);
+  });
 });

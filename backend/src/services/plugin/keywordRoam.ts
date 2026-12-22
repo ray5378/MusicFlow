@@ -448,12 +448,12 @@ export function syncKeywordsFromConfig(): KeywordRow[] {
       upsert.run(keywordIdFor(k.raw), k.raw, k.display, i, now, now);
     });
   })();
-  // 关键词删除 → 对应逻辑 id 的 playlistOverrides 清理并立即重算保留期/清理历史。
+  // 关键词删除 → 对应逻辑歌单失效,立即重算保留期/清理历史(窗口为全局默认窗口,无逐歌单覆盖)。
   for (const lid of removedLogicalIds) {
     try {
       smartShuffleAdmin.onPlaylistRemoved(lid);
     } catch (e: any) {
-      log.warn("清理已删关键词的覆盖窗口失败", { logicalId: lid, err: e?.message || e });
+      log.warn("清理已删关键词后的保留期重算失败", { logicalId: lid, err: e?.message || e });
     }
   }
   return listKeywordRows();

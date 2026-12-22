@@ -25,7 +25,8 @@ export type BatchJobKind =
   | "maintenance"          // 6h 维护:playlistSync.runSyncJob 全部 + 新歌手信息刮削
   | "plugin-job"           // 单插件方法(手动刷新 / 聚合同步的 Path B)
   | "scan"                 // 媒体源扫描(webdav/local)+ 扫描后新增歌手刮削
-  | "playlist-import"      // URL 歌单导入(网络拉取 + 增量重建)
+  | "playlist-import"      // URL 歌单导入 / 原生文件导入(网络拉取或流式解析 + 增量重建)
+  | "study-playlist-import" // 学习歌单文件导入(流式解析 + 合并/重建)
   | "playlist-sync"        // 手动同步一张歌单
   | "playlist-search-import" // 歌单搜索「加入库」
   | "album-search-import"  // 专辑搜索「加入库」
@@ -47,6 +48,7 @@ export const jobKinds: readonly BatchJobKind[] = [
   "plugin-job",
   "scan",
   "playlist-import",
+  "study-playlist-import",
   "playlist-sync",
   "playlist-search-import",
   "album-search-import",

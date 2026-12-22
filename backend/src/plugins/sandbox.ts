@@ -20,7 +20,7 @@
 import { newQuickJSWASMModule, type QuickJSWASMModule } from "quickjs-emscripten";
 import type { QuickJSRuntime, QuickJSContext, QuickJSHandle, QuickJSDeferredPromise } from "quickjs-emscripten";
 import type { PluginManifest, PluginSoftEmptyResult } from "./types.js";
-import { Worker } from "worker_threads";
+import { fork, type ChildProcess } from "node:child_process";
 import { fileURLToPath } from "url";
 import { existsSync } from "fs";
 import { dirname, join } from "path";
@@ -1597,14 +1597,17 @@ export function sandbox_makeEmptyResult(message: string, trace?: string[] | stri
     songs: [],
   };
 }
-/** 沙箱批量 worker 的宿主侧代理:持有 worker 线程,把 longRunning 批量方法调用发到
- *  worker 执行(插件计算不占主线程事件循环),host.* 调用由 worker 发回本代理用真实
- *  env 执行后回传。与 sandboxWorker.ts 配对(消息协议一致)。
+/** 沙箱批量子进程的宿主侧代理:持有 fork 出的独立子进程,把 longRunning 批量方法调用
+ *  发到子进程执行(插件计算不占主进程事件循环,也不与主进程共享 V8 堆/QuickJS WASM),
+ *  host.* 调用由子进程发回本代理用真实 env 执行后回传。与 sandboxWorker.ts 配对。
  *
- *  线程采用「懒创建 + 空闲释放」:init 只记录入参不建线程,首次 longRunning 方法调用
- *  才创建并初始化 worker;最后一次调用结束空闲超过 SANDBOX_WORKER_IDLE_MS(默认 5 分钟)
- *  后主动释放线程(下次调用按需重建)。避免插件加载后为偶尔一次的批量任务常驻一条
- *  Node 线程 + 独立 V8 堆/QuickJS WASM(240 实测 7 个 worker 合计约 50-70MB RSS)。 */
+ *  2026-12-22: 原为 worker_threads 线程(与主进程同地址空间,QuickJS/WASM 触发
+ *  SIGABRT/OOM 仍可能带走整个服务)。现改为一次性 fork 子进程,子进程独立堆上限
+ *  SANDBOX_CHILD_MAX_OLD_SPACE_MB=512MB;崩溃/超限只影响该子进程,下次调用自动重建。
+ *
+ *  进程采用「懒创建 + 空闲释放」:init 只记录入参不建进程,首次 longRunning 方法调用
+ *  才 fork 并初始化;最后一次调用结束空闲超过 SANDBOX_WORKER_IDLE_MS(默认 5 分钟)
+ *  后主动释放子进程(下次调用按需重建)。 */
 export class SandboxedPluginRemote {
   readonly id: string;
   private env: SandboxHostEnv;
@@ -1737,7 +1740,7 @@ export class SandboxedPluginRemote {
     this.session = null;
     session.closing = true;
     if (session.timer) { clearTimeout(session.timer); session.timer = null; }
-    sandboxLog(this.id)("INFO", `批量 worker 空闲释放(闲置 ${Math.round(this.workerIdleMs() / 1000)}s，下次批量调用按需重建)`);
+    sandboxLog(this.id)("INFO", `批量子进程空闲释放(闲置 ${Math.round(this.workerIdleMs() / 1000)}s，下次批量调用按需重建)`);
     try { session.worker.postMessage({ type: "dispose" }); } catch { /* ignore */ }
     const w = session.worker;
     const t = setTimeout(() => { try { w.terminate(); } catch { /* ignore */ } }, 50);
@@ -1759,8 +1762,16 @@ export class SandboxedPluginRemote {
     const workerPath = existsSync(join(here, "sandboxWorker.js"))
       ? join(here, "sandboxWorker.js")
       : join(here, "sandboxWorker.ts");
-    const w = new Worker(workerPath);
-    // 不阻止宿主进程退出(测试/关闭时无需等待 worker)。
+    // 2026-12-22: longRunning 插件任务改为独立子进程执行(原 worker_threads 与主进程
+    // 共享地址空间,QuickJS/WASM OOM 或 SIGABRT 可能带走主进程)。子进程单独 512MB
+    // V8 堆预算,崩溃/超限只影响子进程本身,由 handleWorkerGone 释放后按需重建。
+    const child = fork(workerPath, [], {
+      env: sandboxChildEnv(),
+      stdio: ["ignore", "inherit", "inherit", "ipc"],
+      serialization: "advanced",
+    });
+    const w = new ForkedSandboxProcess(child);
+    // 不阻止宿主进程退出(测试/关闭时无需等待子进程);断开时子进程会自行退出。
     w.unref();
     const mkSignal = () => {
       let resolve!: () => void;
@@ -1776,11 +1787,15 @@ export class SandboxedPluginRemote {
       timer: null,
       closing: false,
     };
-    w.on("message", (msg: any) => this.onMessage(session, msg));
-    w.on("error", (e: Error) => this.handleWorkerGone(session, `沙箱 worker 错误: ${e?.message || e}`, false));
-    w.on("exit", (code) => {
+    w.onMessage((msg: any) => this.onMessage(session, msg));
+    w.onError((e: Error) => this.handleWorkerGone(session, `沙箱子进程错误: ${e?.message || e}`, false));
+    w.onExit((code, signal) => {
       if (session.closing) return;
-      this.handleWorkerGone(session, code === 0 ? "沙箱 worker 已退出" : `沙箱 worker 异常退出(code=${code})`, false);
+      this.handleWorkerGone(
+        session,
+        code === 0 ? "沙箱子进程已退出" : `沙箱子进程异常退出(code=${code}${signal ? `,signal=${signal}` : ""})`,
+        false,
+      );
     });
     return session;
   }
@@ -1906,11 +1921,62 @@ export class SandboxedPluginRemote {
 }
 
 interface WorkerSession {
-  worker: Worker;
+  worker: RemoteProcess;
   ready: { promise: Promise<void>; resolve: () => void; reject: (e: Error) => void };
   init: { promise: Promise<void>; resolve: () => void; reject: (e: Error) => void };
   timer: ReturnType<typeof setTimeout> | null;
   closing: boolean;
+}
+
+/** 批量子进程的 V8 堆上限（MB）。子进程独立于主进程预算；QuickJS guest 另有
+ *  256MB setMemoryLimit 硬上限，此值给宿主胶水/JSON/IPC 留足余量，避免误杀正常重任务。 */
+const SANDBOX_CHILD_MAX_OLD_SPACE_MB = 512;
+
+/** 子进程 env：把继承的 --max-old-space-size 换成本地预算（保留其它 NODE_OPTIONS flag）。 */
+function sandboxChildEnv(): NodeJS.ProcessEnv {
+  const heap = `--max-old-space-size=${SANDBOX_CHILD_MAX_OLD_SPACE_MB}`;
+  const cur = process.env.NODE_OPTIONS ?? "";
+  const next = /--max-old-space-size=\d+/.test(cur)
+    ? cur.replace(/--max-old-space-size=\d+/, heap)
+    : `${cur} ${heap}`.trim();
+  return { ...process.env, NODE_OPTIONS: next };
+}
+
+/** 把 fork 出的 ChildProcess 适配成原先 Worker 的最小接口，复用会话/消息/回收逻辑。 */
+interface RemoteProcess {
+  postMessage(msg: any): void;
+  terminate(): void;
+  unref(): void;
+  onMessage(cb: (msg: any) => void): void;
+  onError(cb: (e: Error) => void): void;
+  onExit(cb: (code: number | null, signal: NodeJS.Signals | null) => void): void;
+}
+
+class ForkedSandboxProcess implements RemoteProcess {
+  private child: ChildProcess;
+  constructor(child: ChildProcess) {
+    this.child = child;
+  }
+  postMessage(msg: any): void {
+    if (!this.child.connected || this.child.killed) throw new Error("沙箱子进程 IPC 已断开");
+    this.child.send(msg);
+  }
+  terminate(): void {
+    try { this.child.kill("SIGKILL"); } catch { /* ignore */ }
+  }
+  unref(): void {
+    try { this.child.unref(); } catch { /* ignore */ }
+    try { (this.child.channel as any)?.unref?.(); } catch { /* ignore */ }
+  }
+  onMessage(cb: (msg: any) => void): void {
+    this.child.on("message", cb);
+  }
+  onError(cb: (e: Error) => void): void {
+    this.child.on("error", cb);
+  }
+  onExit(cb: (code: number | null, signal: NodeJS.Signals | null) => void): void {
+    this.child.on("exit", cb);
+  }
 }
 
 // 通用常量:并行开关的 key 与 scheduleFields.BATCH_PARALLEL_FIELD.key 保持一致。

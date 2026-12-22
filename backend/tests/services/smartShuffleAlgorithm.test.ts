@@ -95,7 +95,7 @@ describe("buildOrder 分层与起播", () => {
   it("全部 tail:按块大小组织,块间最久未播在前", () => {
     const ids = Array.from({ length: 12 }, (_, i) => `t${String(i).padStart(2, "0")}`);
     ensureUserAndSongs(ids);
-    // t00 最久(11 天前) → t11 最近(0.5 天前);窗口 7 天内需要全部 tail,用覆盖窗口 30 天
+    // t00 最久(11 天前) → t11 最近(0.5 天前);需要全部 tail,用全局默认窗口 30 天
     sqlite
       .prepare("INSERT INTO plugins (id, name, version, manifest, enabled, config) VALUES (?,?,?,?,1,?)")
       .run(
@@ -103,7 +103,7 @@ describe("buildOrder 分层与起播", () => {
         "core-smart-shuffle",
         "1.0.0",
         "{}",
-        JSON.stringify({ defaultDays: 7, playlistOverrides: { "pl-long": 30 } }),
+        JSON.stringify({ defaultDays: 30 }),
       );
     ids.forEach((id, i) => playAt(id, 11 - i + 0.5));
     const res = buildOrder({ userId: UID, playlistId: "pl-long", items: ids.map((s) => item(s)), seed: 7, now: NOW });
@@ -241,18 +241,22 @@ describe("非法输入与自校验", () => {
     expect(res.startPos).toBe(0);
   });
 
-  it("窗口覆盖生效:同一首 10 天前播过的歌在 7 天窗口属 head,在 30 天覆盖下属 tail", () => {
+  it("全局默认窗口生效:同一首 10 天前播过的歌在 7 天窗口属 head,调成 30 天后所有歌单都属 tail", () => {
     ensureUserAndSongs(["x", "y"]);
     sqlite
       .prepare("INSERT INTO plugins (id, name, version, manifest, enabled, config) VALUES (?,?,?,?,1,?)")
-      .run("core-smart-shuffle", "core-smart-shuffle", "1.0.0", "{}", JSON.stringify({ defaultDays: 7, playlistOverrides: { "pl-override": 30 } }));
+      .run("core-smart-shuffle", "core-smart-shuffle", "1.0.0", "{}", JSON.stringify({ defaultDays: 7 }));
     playAt("x", 10);
     const items = [item("x"), item("y", { artist: "unknown" })];
-    // 默认窗口: x 在窗口外 → head
+    // 默认窗口 7 天: x 在窗口外 → head
     let res = buildOrder({ userId: UID, playlistId: "pl-default", items, seed: 1, now: NOW });
     expect(res.tailCount).toBe(0);
-    // 覆盖窗口 30 天: x 在窗口内 → tail;y 未听 → head
-    res = buildOrder({ userId: UID, playlistId: "pl-override", items, seed: 1, now: NOW });
+    // 全局窗口改成 30 天(无逐歌单覆盖): 任意歌单 x 都在窗口内 → tail;y 未听 → head
+    sqlite
+      .prepare("UPDATE plugins SET config = ? WHERE name = 'core-smart-shuffle'")
+      .run(JSON.stringify({ defaultDays: 30 }));
+    res = buildOrder({ userId: UID, playlistId: "pl-other", items, seed: 1, now: NOW });
+    expect(res.windowDays).toBe(30);
     expect(res.tailCount).toBe(1);
     expect(res.order[0]).toBe("k-y");
     expect(res.order[1]).toBe("k-x");

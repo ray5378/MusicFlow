@@ -1252,7 +1252,7 @@ describe("CAP_METHODS: stream 能力必须暴露 resolveStream", () => {
 
 // ==================== J. F4: host.http 429 退避/告警 + 超时按接口细分 ====================
 describe("host.http 429 退避/告警与超时细分(F4)", () => {
-  it("429 → 指数退避冷却期内快速失败 + 写 plugin_notices,恢复后清零并清提醒", async () => {
+  it("429 → 指数退避冷却期内快速失败,只写日志不写 plugin_notices;恢复后清零", async () => {
     const prevBase = process.env.MF_PLUGIN_HTTP_429_BASE_MS;
     process.env.MF_PLUGIN_HTTP_429_BASE_MS = "150";
     let root = "";
@@ -1276,11 +1276,12 @@ describe("host.http 429 退避/告警与超时细分(F4)", () => {
     const first: any = await http("https://api.example.com/v1/track", { method: "GET" });
     expect(first).toMatchObject({ ok: false, status: 429 });
     expect(proxyCalls).toBe(1);
-    // 告警落库(plugin_notices 同 key 覆盖)
-    const row: any = sqlite.prepare("SELECT level, title, message FROM plugin_notices WHERE plugin_id = ? AND key = ?").get(id, "http_rate_limited");
-    expect(row).toBeTruthy();
-    expect(row.level).toBe("warning");
-    expect(String(row.message)).toContain("429");
+    // 2026-12-22:限流只写日志,不再写 plugin_notices(不在打开 MF 时弹窗;表未创建也算无行)
+    const noticeTable = sqlite.prepare("SELECT 1 AS x FROM sqlite_master WHERE type = 'table' AND name = 'plugin_notices'").get();
+    const row: any = noticeTable
+      ? sqlite.prepare("SELECT 1 AS x FROM plugin_notices WHERE plugin_id = ? AND key = ?").get(id, "http_rate_limited")
+      : undefined;
+    expect(row).toBeUndefined();
 
     // 冷却期内再次请求:不再打上游,直接快速失败(429)
     const second: any = await http("https://api.example.com/other", { method: "GET" });
@@ -1288,14 +1289,36 @@ describe("host.http 429 退避/告警与超时细分(F4)", () => {
     expect(String(second.error)).toMatch(/冷却/);
     expect(proxyCalls).toBe(1);
 
-    // 退避结束 + 上游恢复 → 成功响应清零退避并清掉提醒
+    // 退避结束 + 上游恢复 → 成功响应清零退避
     await new Promise((r) => setTimeout(r, 350));
     H.proxy = async () => { proxyCalls += 1; return fakeResponse({ status: 200, body: "ok" }); };
     const third: any = await http("https://api.example.com/v1/track", { method: "GET" });
     expect(third).toMatchObject({ ok: true, status: 200, body: "ok" });
     expect(proxyCalls).toBe(2);
-    const gone: any = sqlite.prepare("SELECT 1 AS x FROM plugin_notices WHERE plugin_id = ? AND key = ?").get(id, "http_rate_limited");
+    const noticeTable2 = sqlite.prepare("SELECT 1 AS x FROM sqlite_master WHERE type = 'table' AND name = 'plugin_notices'").get();
+    const gone: any = noticeTable2
+      ? sqlite.prepare("SELECT 1 AS x FROM plugin_notices WHERE plugin_id = ? AND key = ?").get(id, "http_rate_limited")
+      : undefined;
     expect(gone).toBeUndefined();
+  });
+
+  it("manifest.httpMinIntervalMs > 0:同插件 host.http 串行排队且相邻请求至少间隔该值", async () => {
+    const root = freshRoot("httppace");
+    const id = "http-pace-kit";
+    const json = { ...MANIFEST, id, name: "HTTP Pace Kit", httpMinIntervalMs: 120 };
+    writePlugin(path.join(root, id), KIT_JS.replace(PLUG_ID, id), json);
+    expect(await discoverExternalPlugins(APP, root)).toBe(1);
+    const http: any = (pluginSandboxes.get(id) as any)?.env?.http;
+    H.proxy = async () => fakeResponse({ status: 200, body: "{}" });
+    const t0 = Date.now();
+    // 并发发 3 个请求:必须串行,第 2/3 个各至少等一个间隔,总耗时 ≥ 2 个间隔
+    await Promise.all([
+      http("https://api.example.com/a", { method: "GET" }),
+      http("https://api.example.com/b", { method: "GET" }),
+      http("https://api.example.com/c", { method: "GET" }),
+    ]);
+    const elapsed = Date.now() - t0;
+    expect(elapsed).toBeGreaterThanOrEqual(240);
   });
 
   it("超时按接口细分:搜索/歌词类显式超时封顶 12s,未传默认 10s;其它接口保持 20s/显式值", async () => {

@@ -21,7 +21,6 @@ import {
   getSmartShuffleSettings,
   getRetentionSource,
   setDefaultDays,
-  setPlaylistOverride,
 } from "../../smartShuffle/config.js";
 
 export const smartShuffleManifest: PluginManifest = {
@@ -30,7 +29,7 @@ export const smartShuffleManifest: PluginManifest = {
   version: "1.0.0",
   type: "core",
   description:
-    "播放历史驱动的分层约束洗牌:窗口内听过的歌沉底(最久未听在前、块内随机),未听过的歌随机优先,同歌手间隔 8 首;支持当前曲/指定曲锚点与按条目 key 的增量维护。播放历史保留期由本插件配置推导;所有音乐歌单的随机播放、今日漫游/类合/固定推荐生成排序统一经本插件。",
+    "播放历史驱动的分层约束洗牌:窗口内听过的歌沉底(最久未听在前、块内随机),未听过的歌随机优先,同歌手间隔 8 首;支持当前曲/指定曲锚点与按条目 key 的增量维护。所有歌单统一使用全局默认窗口,播放历史保留期 = 该窗口天数;所有音乐歌单的随机播放、今日漫游/类合/固定推荐生成排序统一经本插件。",
   capabilities: [SMART_SHUFFLE_CAPABILITY],
   defaultEnabled: true,
   configSchema: [
@@ -39,7 +38,7 @@ export const smartShuffleManifest: PluginManifest = {
       label: "默认不重听天数",
       type: "number",
       default: SMART_SHUFFLE_DEFAULT_DAYS,
-      help: "默认窗口天数(最小 1):窗口内听过的歌排到未听过的歌之后。播放历史保留天数 = 本值与该歌单覆盖天数中的最大值。歌单级覆盖由歌单页/设置页单独配置(仅管理员可改)。",
+      help: "全局窗口天数(最小 1,默认 7):所有歌单统一使用该窗口,窗口内听过的歌排到未听过的歌之后。播放历史保留天数 = 本值;调小会立即清理更早的播放历史。",
     },
   ],
   i18n: {
@@ -50,7 +49,7 @@ export const smartShuffleManifest: PluginManifest = {
       fields: {
         defaultDays: {
           label: "Default no-repeat window (days)",
-          help: "Default window in days (minimum 1). Songs played within the window are placed after unheard songs. Play history retention = the maximum of this value and per-playlist overrides (admin-only).",
+          help: "Global window in days (minimum 1, default 7) applied to all playlists. Songs played within the window are placed after unheard songs. Play history retention equals this value; lowering it immediately deletes older play history.",
         },
       },
     },
@@ -69,9 +68,8 @@ export const smartShuffleManifest: PluginManifest = {
 全部 \`kind='music'\` 歌单的随机播放,以及今日漫游、类合歌单、每日推荐/本地推荐/随机歌曲/外置日推歌单的生成排序。学习歌单与专辑/艺人/流派/收藏/搜索不套用。
 
 ### 配置
-- \`defaultDays\`:默认不重听天数(最小 1,默认 7);
-- 歌单覆盖:按歌单逻辑 id 配置覆盖天数(仅管理员可改,所有用户副本共用);
-- 播放历史保留天数 = max(默认天数, 各歌单有效覆盖天数),只决定历史存多久,不会反过来扩大其它歌单窗口。
+- \`defaultDays\`:全局默认不重听天数(最小 1,默认 7),所有歌单统一生效,不支持逐歌单覆盖;
+- 播放历史保留天数 = \`defaultDays\`,只决定历史存多久;调小会立即清理更早的播放历史。
 
 停用本插件只停止智能排序(消费方回退普通随机),不清空播放历史,保留期仍按已保存配置推导。`,
 };
@@ -85,5 +83,4 @@ export const smartShufflePlugin = {
   getSmartShuffleSettings,
   getRetentionSource,
   setDefaultDays,
-  setPlaylistOverride,
 };

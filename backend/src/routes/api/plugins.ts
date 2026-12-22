@@ -131,8 +131,8 @@ app.put("/v1/plugins/:id", adminMiddleware, async (c) => {
     const conflict = homePositionConflictForSave(p.id, body.config);
     if (conflict) return c.json(apiError(BusinessErrorCode.INVALID_PARAM, conflict), apiErrorStatus(BusinessErrorCode.INVALID_PARAM));
   }
-  // 智能随机配置:严格校验 defaultDays ≥1;通用表单未带 playlistOverrides 时保留原覆盖表
-  // (覆盖表由管理员接口/歌单页独立维护,不能被通用配置保存清空)。
+  // 智能随机配置:严格校验 defaultDays ≥1;历史遗留 playlistOverrides 会被忽略并剔除
+  // (现在只有全局默认窗口,不再支持逐歌单覆盖)。
   let nextConfig: any = body.config;
   if (isSmartShuffleRow(p)) {
     const merged = smartShuffleAdmin.normalizePluginConfigForSave(p.config, body.config ?? {});
@@ -220,7 +220,7 @@ app.put("/v1/plugins/:id/reset-config", adminMiddleware, (c) => {
   if (schema.length === 0) {
     return c.json(apiError(BusinessErrorCode.INVALID_PARAM, "No resettable config for this plugin"), 400);
   }
-  // 智能随机:恢复默认保留 defaultDays=7 + 已有 playlistOverrides(覆盖表不走通用表单)。
+  // 智能随机:恢复默认全局窗口 defaultDays=7。
   const fresh = isSmartShuffleRow(p)
     ? smartShuffleAdmin.resetConfig(p.config)
     : configDefaultsFromManifest(manifest);
@@ -285,12 +285,12 @@ app.delete("/v1/plugins/:id", adminMiddleware, (c) => {
   db.delete(plugins).where(eq(plugins.id, p.id)).run();
   // 删除插件时清掉它遗留的提醒,避免同 id 重装后弹出一条与当前状态无关的旧提醒。
   clearPluginNotices(p.id);
-  // 插件卸载 → 其声明的逻辑歌单失效:清理对应 playlistOverrides 并立即重算保留期清理历史;
+  // 插件卸载 → 其声明的逻辑歌单失效:立即重算保留期清理历史(窗口为全局默认窗口,无逐歌单覆盖);
   // 同时清理声明失效的物理副本与孤儿快照(逻辑 delete/卸载/声明失效才清快照)。
   try {
     smartShuffleAdmin.onPluginDeclarationsChanged();
   } catch (e: any) {
-    log.warn(`[PLUGIN] 卸载后清理智能随机覆盖失败(忽略): ${String(e?.message || e)}`);
+    log.warn(`[PLUGIN] 卸载后重算保留期失败(忽略): ${String(e?.message || e)}`);
   }
   try {
     pruneUndeclaredPluginPlaylists();

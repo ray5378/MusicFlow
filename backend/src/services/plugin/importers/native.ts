@@ -16,6 +16,32 @@ export function isNativePlaylistFile(raw: any): boolean {
   return !!raw && typeof raw === "object" && raw.app === NATIVE_APP;
 }
 
+/** Normalize one raw track object from a MusicFlow export file. Returns null for empty titles. */
+export function normalizeNativeTrack(t: any): ImportedTrackShape | null {
+  const title = t && t.title != null ? String(t.title).trim() : "";
+  if (!title) return null;
+  return {
+    externalId: t?.externalId != null ? String(t.externalId) : "",
+    title,
+    artist: t?.artist != null ? String(t.artist) : "",
+    album: t?.album != null ? String(t.album) : undefined,
+    duration: typeof t?.duration === "number" && t.duration > 0 ? t.duration : undefined,
+  };
+}
+
+/** Normalize one raw playlist block into ImportedPlaylistShape. Shared by whole-file and streaming parsers. */
+export function normalizeNativePlaylistBlock(block: any): ImportedPlaylistShape {
+  const tracks: ImportedTrackShape[] = (Array.isArray(block?.tracks) ? block.tracks : [])
+    .map((t: any) => normalizeNativeTrack(t))
+    .filter((t: ImportedTrackShape | null): t is ImportedTrackShape => t !== null);
+  if (tracks.length === 0) throw new Error("歌单文件里没有可用曲目");
+  return {
+    name: (block && block.name && String(block.name).trim()) || "导入歌单",
+    platform: "local",
+    tracks,
+  };
+}
+
 /** Parse a MusicFlow export file into one ImportedPlaylist per playlist block. */
 export function parseNativePlaylists(raw: any): ImportedPlaylistShape[] {
   if (!isNativePlaylistFile(raw)) {
@@ -24,25 +50,7 @@ export function parseNativePlaylists(raw: any): ImportedPlaylistShape[] {
   const blocks = Array.isArray(raw.playlists) && raw.playlists.length > 0 ? raw.playlists : [raw];
   const imported: ImportedPlaylistShape[] = [];
   for (const block of blocks) {
-    const tracks: ImportedTrackShape[] = (Array.isArray(block?.tracks) ? block.tracks : [])
-      .map((t: any) => {
-        const title = t && t.title != null ? String(t.title).trim() : "";
-        if (!title) return null;
-        return {
-          externalId: t?.externalId != null ? String(t.externalId) : "",
-          title,
-          artist: t?.artist != null ? String(t.artist) : "",
-          album: t?.album != null ? String(t.album) : undefined,
-          duration: typeof t?.duration === "number" && t.duration > 0 ? t.duration : undefined,
-        };
-      })
-      .filter((t: ImportedTrackShape | null): t is ImportedTrackShape => t !== null);
-    if (tracks.length === 0) throw new Error("歌单文件里没有可用曲目");
-    imported.push({
-      name: (block && block.name && String(block.name).trim()) || "导入歌单",
-      platform: "local",
-      tracks,
-    });
+    imported.push(normalizeNativePlaylistBlock(block));
   }
   return imported;
 }

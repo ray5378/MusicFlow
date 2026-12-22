@@ -1062,6 +1062,17 @@ export function validateManifest(manifest: any): string | null {
       return `manifest.playlistPolicy 非法: ${String(manifest.playlistPolicy)}(仅允许 user-scoped / shared-source)`;
     }
   }
+  // backgroundMatch(可选):必须是布尔值;false = 不参与后台自动匹配候选链。
+  if (manifest.backgroundMatch != null && typeof manifest.backgroundMatch !== "boolean") {
+    return "manifest.backgroundMatch 必须是布尔值";
+  }
+  // httpMinIntervalMs(可选):同插件 host.http 最小间隔,0~10000 毫秒。
+  if (manifest.httpMinIntervalMs != null) {
+    const v = Number(manifest.httpMinIntervalMs);
+    if (!Number.isFinite(v) || v < 0 || v > 10000) {
+      return "manifest.httpMinIntervalMs 必须是 0~10000 之间的毫秒数";
+    }
+  }
   // longRunning:方法名(字符串)→ 预算毫秒,1s~300s 之间。
   if (manifest.longRunning != null) {
     if (typeof manifest.longRunning !== "object" || Array.isArray(manifest.longRunning)) {
@@ -1180,16 +1191,25 @@ export async function discoverExternalPlugins(
         && !pluginMethodNames(expectedManifest).some(isSyncPluginMethod);
       const comm = createComm(id, initialPerms);
       // 宿主 HTTP 实现(具名提升:env.http 与 jsenv 网络桥共用,避免 env 自引用)
-      // F4(2026-12-16 性能):429 限流指数退避 + 告警(plugin_notices)+ 单次超时按接口细分。
+      // F4(2026-12-16 性能):429 限流指数退避 + 单次超时按接口细分。
       //   - 上游返回 429:按插件维度指数退避(10s→20s→40s…上限 10min,尊重 Retry-After),
-      //     冷却期内直接快速失败、不再打上游;并写一条 plugin_notices 提醒用户(同一 key 覆盖)。
-      //     后续收到非 429/非 5xx 响应即清零退避并清除该提醒(问题已恢复)。
+      //     冷却期内直接快速失败、不再打上游;后续收到非 429/非 5xx 响应即清零退避。
+      //   - 2026-12-22:429/获取失败属于临时上游状态,不再写 plugin_notices / 不在打开 MF 时
+      //     弹窗,只记服务端日志(用户要求:限流/获取失败信息只写日志,不提醒;Cookie 过期等
+      //     需要用户处理的提醒仍由插件经 host.notify 写入并弹窗)。
+      //   - 可选节流:manifest.httpMinIntervalMs > 0 时,同插件请求串行排队且相邻请求至少间隔
+      //     该毫秒数(Apple Music 等易限流插件用),从源头避免短时间大量请求触发 429。
       //   - 超时:插件显式传 init.timeout 时按接口封顶(搜索/歌词/详情类短接口 12s,
       //     其余 60s);未传时搜索/歌词类默认 10s、其余 20s。
       //     目的:go-music-dl 等外置插件对搜索类请求自报 15~30s,失败时白等 20s+ 才回退。
       let http429Until = 0;
       let http429Strikes = 0;
-      let http429NoticeShown = false;
+      const httpMinIntervalMs = (() => {
+        const v = Number((expectedManifest as any)?.httpMinIntervalMs);
+        return Number.isFinite(v) && v > 0 ? Math.min(v, 10000) : 0;
+      })();
+      let httpNextAt = 0;
+      let httpQueue: Promise<any> = Promise.resolve();
       const HTTP_TIMEOUT_DEFAULT_MS = 20000;
       const HTTP_TIMEOUT_SHORT_MS = 10000;
       const HTTP_TIMEOUT_SHORT_CAP_MS = 12000;
@@ -1201,7 +1221,7 @@ export async function discoverExternalPlugins(
         return Number.isFinite(v) && v > 0 ? v : 10_000;
       })();
       const HTTP_429_MAX_MS = 10 * 60_000;
-      const pluginHttp = async (input: string, init?: any) => {
+      const pluginHttpRaw = async (input: string, init?: any) => {
           const urlStr = String(input);
           if (http429Until > Date.now()) {
             // 冷却期:直接快速失败,不打上游(避免每个调用点都去撞 429 再退避)。
@@ -1221,7 +1241,7 @@ export async function discoverExternalPlugins(
             // 走系统「网络代理」(启用时),与内置插件 host.http 一致;未配置则直连。
             const res = await proxyFetch(urlStr, { ...rest, signal: AbortSignal.timeout(timeout) });
             if (res.status === 429) {
-              // 429:指数退避 + 告警;响应仍按原样回给插件(ok:false,status:429)。
+              // 429:指数退避;响应仍按原样回给插件(ok:false,status:429)。只记日志,不写提醒。
               http429Strikes += 1;
               let retryAfterMs = 0;
               const raRaw = String(res.headers?.get?.("retry-after") ?? "").trim();
@@ -1238,25 +1258,14 @@ export async function discoverExternalPlugins(
                 Math.max(HTTP_429_BASE_MS * Math.pow(2, Math.min(http429Strikes - 1, 6)), retryAfterMs),
               );
               http429Until = Date.now() + backoff;
-              try {
-                let host = "";
-                try { host = new URL(urlStr).host; } catch { /* 非法 URL 不阻断 */ }
-                upsertPluginNotice(id, {
-                  key: "http_rate_limited",
-                  level: "warning",
-                  title: "上游接口限流 (HTTP 429)",
-                  message: `插件请求 ${host || "上游接口"} 被限流(HTTP 429),已自动退避 ${Math.ceil(backoff / 1000)} 秒;退避期间相关功能(搜索/歌词/封面/歌单等)可能暂时不可用,结束后会自动重试。`,
-                });
-                http429NoticeShown = true;
-              } catch { /* 告警写失败不影响请求返回 */ }
-              log.warn(`[PLUGIN] ${id} host.http 429 限流,退避 ${Math.ceil(backoff / 1000)}s(连续第 ${http429Strikes} 次)`);
+              let host = "";
+              try { host = new URL(urlStr).host; } catch { /* 非法 URL 不阻断 */ }
+              log.warn(
+                `[PLUGIN] ${id} host.http 429 限流(${host || "上游接口"}),退避 ${Math.ceil(backoff / 1000)}s(连续第 ${http429Strikes} 次)`,
+              );
             } else if (res.status !== 429 && res.status < 500) {
-              // 收到正常/明确响应:清零 429 退避并清除提醒(问题已恢复)。
+              // 收到正常/明确响应:清零 429 退避(问题已恢复)。
               if (http429Strikes > 0) { http429Strikes = 0; http429Until = 0; }
-              if (http429NoticeShown) {
-                http429NoticeShown = false;
-                try { clearPluginNotice(id, "http_rate_limited"); } catch { /* ignore */ }
-              }
             }
             // 响应体积护栏:超大响应(异常/恶意页面)全量入沙箱内存会打爆 256MB VM。
             const MAX_BODY = 20 * 1024 * 1024;
@@ -1293,6 +1302,20 @@ export async function discoverExternalPlugins(
             return { ok: false, status: 0, headers: {}, body: "", error: String(e?.message || e) };
           }
         };
+      // 可选节流包装:同插件请求串行 + 相邻请求至少间隔 httpMinIntervalMs(默认 0=直通)。
+      const pluginHttp = httpMinIntervalMs > 0
+        ? (input: string, init?: any) => {
+            const run = async () => {
+              const wait = Math.max(0, httpNextAt - Date.now());
+              if (wait > 0) await new Promise((r) => setTimeout(r, wait));
+              httpNextAt = Date.now() + httpMinIntervalMs;
+              return pluginHttpRaw(input, init);
+            };
+            const p = httpQueue.then(run, run);
+            httpQueue = p.then(() => undefined, () => undefined);
+            return p;
+          }
+        : pluginHttpRaw;
 
       const commandApi = makeCommandApi();
       const netApi = makeNetApi();

@@ -277,22 +277,6 @@ function pickCandidateSongs(profile: TasteProfile, date: Date, excludeRecent: bo
   return candidates.map(c => c.id);
 }
 
-// Fallback: when there's no history, pull ALL songs from the library with a
-// deterministic shuffle (no size cap).
-function pickRandomSample(date: Date, userId?: string): string[] {
-  const total = sqlite.prepare("SELECT COUNT(*) AS n FROM songs WHERE suffix IS NOT NULL AND path IS NOT NULL AND kind = 'music'").get() as { n: number };
-  if (!total.n) return [];
-  // Fetch all song ids and shuffle deterministically by date seed.
-  const rows = sqlite.prepare("SELECT id FROM songs WHERE suffix IS NOT NULL AND path IS NOT NULL AND kind = 'music'").all() as { id: string }[];
-  const rng = mulberry32(tasteSeed(date, 40503, 1, userId));
-  // Fisher-Yates shuffle with the seeded RNG.
-  for (let i = rows.length - 1; i > 0; i--) {
-    const j = Math.floor(rng() * (i + 1));
-    [rows[i], rows[j]] = [rows[j], rows[i]];
-  }
-  return rows.map(r => r.id);
-}
-
 // Pick `limit` random song ids from the ENTIRE local library (playable only),
 // deterministically seeded by date so the same day yields the same set.
 //
@@ -363,39 +347,41 @@ function getSettingBool(key: string, def: boolean): boolean {
   return v === "true" || v === "1";
 }
 
-/** 近期播放过的歌曲 id 集合(「排除近期播放」用)。 */
-function recentlyPlayedSongIds(userId?: string): Set<string> {
-  const windowDays = getLocalWindowDays();
-  const since = new Date(Date.now() - windowDays * 86400000).toISOString();
-  const uid = String(userId || "").trim();
-  const rows = (uid
-    ? sqlite.prepare("SELECT DISTINCT song_id FROM play_history WHERE played_at >= ? AND user_id = ?").all(since, uid)
-    : sqlite.prepare("SELECT DISTINCT song_id FROM play_history WHERE played_at >= ?").all(since)) as { song_id: string }[];
-  return new Set(rows.map((r) => r.song_id));
-}
-
-/** 从用户选定的歌单池抽取 `limit` 首可播放歌曲(date-seeded 确定性随机,多歌单合并去重)。 */
+/** 从用户选定的歌单池抽取 `limit` 首可播放歌曲(date-seeded 确定性随机,多歌单合并去重)。
+ *  走 SQL 聚合 + 确定性哈希排序 LIMIT：主进程不把整池歌曲 id 读进 JS 数组，
+ *  内存与池大小无关；近期播放过滤也放在 SQL 子查询里。 */
 function pickFromPlaylistPool(date: Date, playlistIds: string[], limit: number, excludeRecent: boolean, userId?: string): string[] {
-  if (!playlistIds.length) return [];
-  const recentIds = excludeRecent ? recentlyPlayedSongIds(userId) : new Set<string>();
+  if (!playlistIds.length || limit <= 0) return [];
   const ph = playlistIds.map(() => "?").join(",");
+  const params: any[] = [...playlistIds];
+  let recentCond = "";
+  if (excludeRecent) {
+    const windowDays = getLocalWindowDays();
+    const since = new Date(Date.now() - windowDays * 86400000).toISOString();
+    const uid = String(userId || "").trim();
+    if (uid) {
+      recentCond = "AND ps.song_id NOT IN (SELECT DISTINCT song_id FROM play_history WHERE played_at >= ? AND user_id = ?)";
+      params.push(since, uid);
+    } else {
+      recentCond = "AND ps.song_id NOT IN (SELECT DISTINCT song_id FROM play_history WHERE played_at >= ?)";
+      params.push(since);
+    }
+  }
+  // 二次哈希混合（rowid + 日期种子 → 大质数乘法两次取模），保证同日稳定、
+  // 跨日打乱；仅做加法平移时，小歌单在未跨界时排序会保持不变。
+  const seed = Math.abs(tasteSeed(date, 774631, 11, userId)) % 2147483647;
+  params.push(seed, limit);
   const rows = sqlite.prepare(`
-    SELECT DISTINCT ps.song_id AS id FROM playlist_songs ps
-    JOIN songs s ON ps.song_id = s.id
-    WHERE ps.playlist_id IN (${ph}) AND ps.playable = 1 AND ps.song_id IS NOT NULL
-  `).all(...playlistIds) as { id: string }[];
-  const all = new Set<string>();
-  for (const r of rows) {
-    if (!recentIds.has(r.id)) all.add(r.id);
-  }
-  const arr = Array.from(all);
-  if (!arr.length) return [];
-  const rng = mulberry32(tasteSeed(date, 774631, 11, userId));
-  for (let i = arr.length - 1; i > 0; i--) {
-    const j = Math.floor(rng() * (i + 1));
-    [arr[i], arr[j]] = [arr[j], arr[i]];
-  }
-  return arr.slice(0, limit);
+    SELECT ps.song_id AS id
+      FROM playlist_songs ps
+      JOIN songs s ON ps.song_id = s.id
+     WHERE ps.playlist_id IN (${ph}) AND ps.playable = 1 AND ps.song_id IS NOT NULL
+       ${recentCond}
+     GROUP BY ps.song_id
+     ORDER BY ((((MIN(ps.rowid) * 1103515245 + ?) & 2147483647) * 1103515245) & 2147483647), MIN(ps.rowid)
+     LIMIT ?
+  `).all(...params) as { id: string }[];
+  return rows.map((r) => r.id);
 }
 
 // Pick local-recommend song ids based on play-history taste profile (or a
@@ -419,7 +405,8 @@ export function pickLocalRecommendSongs(date: Date, userId?: string, resolvedSou
   let songIds = pickCandidateSongs(profile, date, excludeRecent, userId);
   let fallback = false;
   if (songIds.length < 5) {
-    songIds = pickRandomSample(date, userId);
+    // 兜底同样走 O(limit) 行号采样，不再把全库歌曲 id 加载进内存。
+    songIds = pickRandomLibrarySongs(date, count, userId);
     fallback = true;
   }
   // Cap to configured count — candidates are already deterministically

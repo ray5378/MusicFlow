@@ -82,6 +82,31 @@ export function clearPluginNotices(pluginId: string): void {
   sqlite.prepare("DELETE FROM plugin_notices WHERE plugin_id = ?").run(pluginId);
 }
 
+/** 临时上游状态类提醒 key(限流/源获取失败):只写日志,不在打开 MF 时弹窗提醒。
+ *  2026-12-22:历史版本曾把 429 写进 plugin_notices,升级后清理这些遗留行;
+ *  Cookie 过期等需要用户处理的提醒不在过滤范围内。 */
+export const TRANSIENT_PLUGIN_NOTICE_KEY_RE = /^http_rate_limited(?:$|:)/;
+
+export function isTransientPluginNoticeKey(key: string): boolean {
+  return TRANSIENT_PLUGIN_NOTICE_KEY_RE.test(String(key || ""));
+}
+
+/** 清理历史遗留的限流/获取失败类提醒(启动时调用;只删临时类,保留 Cookie 过期等)。 */
+export function purgeTransientPluginNotices(): number {
+  ensureTable();
+  const rows = sqlite
+    .prepare("SELECT plugin_id, key FROM plugin_notices")
+    .all() as Array<{ plugin_id: string; key: string }>;
+  const del = sqlite.prepare("DELETE FROM plugin_notices WHERE plugin_id = ? AND key = ?");
+  let removed = 0;
+  for (const r of rows) {
+    if (!isTransientPluginNoticeKey(r.key)) continue;
+    del.run(r.plugin_id, r.key);
+    removed += 1;
+  }
+  return removed;
+}
+
 /** 列出所有启用插件的提醒(供启动后一次性下发使用)。 */
 export function listPluginNotices(): PluginNotice[] {
   ensureTable();

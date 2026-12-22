@@ -5,6 +5,7 @@
 // 外部副作用换成假体。这样既覆盖路由分支,又顺带验证 SQL 过滤与排序真的成立。
 import "../plugins/_env.js";
 
+import fs from "node:fs";
 import { describe, it, expect, beforeAll, beforeEach, vi } from "vitest";
 import { Hono } from "hono";
 import { v4 as uuidv4 } from "uuid";
@@ -122,55 +123,65 @@ describe("POST /v1/playlists/import", () => {
 
   it("native 分支:同步提供方不可用 → 503", async () => {
     fns.syncApi.mockReturnValue(null);
-    fns.parsePlaylistFile.mockReturnValue([{ name: "A", platform: "local", tracks: [] }]);
     const r = await post("/v1/playlists/import", { native: { app: "MusicFlow" } });
     expect(r.status).toBe(503);
     expect((await r.json() as Any).code).toBe("UNAVAILABLE");
+    expect(fns.startAsyncTask).not.toHaveBeenCalled();
   });
 
-  it("native 分支:成功时聚合各歌单的 total/matched/unmatched/wishAdded", async () => {
-    const api = makeSyncApi({
-      rebuildPlaylistEntries: vi.fn(async () => ({ total: 4, matched: 3, unmatched: 1, wishAdded: 2 })),
-    });
-    fns.parsePlaylistFile.mockReturnValue([
-      { name: "  早间  ", platform: "local", tracks: [] },
-      { name: "", platform: "local", tracks: [] },
-    ]);
-    const r = await post("/v1/playlists/import", { native: { app: "MusicFlow" } });
-    expect(r.status).toBe(200);
-    const b = await r.json() as Any;
-    expect(b.success).toBe(true);
-    expect(b.platform).toBe("local");
-    expect(b.created).toBe(2);
-    expect(b.trackCount).toBe(8);
-    expect(b.matched).toBe(6);
-    expect(b.unmatched).toBe(2);
-    expect(b.wishAdded).toBe(4);
-    expect(b.name).toBe("早间"); // 前后空白被 trim
-    expect(api.rebuildPlaylistEntries).toHaveBeenCalledTimes(2);
-    // 名称留空的那条:入库名与备注都回落「导入歌单」
-    expect(api.rebuildPlaylistEntries.mock.calls[1][2].notes).toContain("导入歌单");
-    const names = db.select().from(playlists).where(eq(playlists.ownerId, OWNER)).all().map((r) => r.name).sort();
-    expect(names).toEqual(["导入歌单", "早间"]);
-    // 归属人 = 当前用户;平台歌单同步开关默认关闭
-    const created = rowOf(b.playlistId);
-    expect(created?.ownerId).toBe(OWNER);
-    expect(created?.syncEnabled).toBe(0);
-    expect(created?.sourceUrl).toBeNull();
-    // 收尾:回收曲库索引缓存 + 标记活动
-    expect(fns.clearLibraryIndex).toHaveBeenCalledTimes(1);
-    expect(fns.touch).toHaveBeenCalledTimes(1);
-  });
-
-  it("native 分支:空歌单列表 → created 0、name 回落、totals 全 0", async () => {
+  it("native 分支(旧包装体):落临时文件后交给批量子进程异步导入", async () => {
     makeSyncApi();
-    fns.parsePlaylistFile.mockReturnValue([]);
-    const b = await (await post("/v1/playlists/import", { native: { app: "MusicFlow" } })).json() as Any;
-    expect(b.created).toBe(0);
-    expect(b.playlistId).toBeUndefined();
-    expect(b.name).toBe("导入歌单");
-    expect(b.trackCount).toBe(0);
-    expect(await (await get("/v1/playlists")).json()).toBeTruthy();
+    fns.startAsyncTask.mockReturnValue({ started: true, taskId: "t-native-1" });
+    const native = { app: "MusicFlow", playlists: [{ name: "早间", tracks: [{ title: "t" }] }] };
+    const r = await post("/v1/playlists/import", { native });
+    expect(r.status).toBe(200);
+    expect(await r.json()).toEqual({ success: true, taskId: "t-native-1" });
+    const [kind, , job] = fns.startAsyncTask.mock.calls.at(-1) as Any[];
+    expect(kind).toBe("playlist-import");
+    expect(job.kind).toBe("playlist-import");
+    expect(job.args.userId).toBe(OWNER);
+    expect(typeof job.args.nativeFile).toBe("string");
+    expect(JSON.parse(fs.readFileSync(job.args.nativeFile, "utf8"))).toEqual(native);
+    fs.unlinkSync(job.args.nativeFile);
+    // 路由层不再同步建歌单/重建条目（全在子进程完成）
+    expect(db.select().from(playlists).all()).toHaveLength(0);
+  });
+
+  it("native 分支(原始文件流):请求体流式落盘，不在主进程解析；已在跑时清理临时文件", async () => {
+    makeSyncApi();
+    const payload = JSON.stringify({
+      app: "MusicFlow", version: 1, exportAll: true,
+      playlists: [{ name: "P1", tracks: [{ title: "t1" }] }],
+    });
+    const r = await app.request("/v1/playlists/import?native=1", {
+      method: "POST", headers: { "content-type": "application/json" }, body: payload,
+    });
+    expect(r.status).toBe(200);
+    expect(await r.json()).toEqual({ success: true, taskId: "task-1" });
+    const job = fns.startAsyncTask.mock.calls.at(-1)![2] as Any;
+    expect(fs.readFileSync(job.args.nativeFile, "utf8")).toBe(payload);
+    fs.unlinkSync(job.args.nativeFile);
+
+    // 已在跑：仍写临时文件后由路由清理，不遗留
+    fns.startAsyncTask.mockReturnValue({ started: false, taskId: "t-dup" });
+    const r2 = await app.request("/v1/playlists/import?native=1", {
+      method: "POST", headers: { "content-type": "application/json" }, body: payload,
+    });
+    expect(await r2.json()).toEqual({ success: false, alreadyRunning: true, taskId: "t-dup" });
+    const job2 = fns.startAsyncTask.mock.calls.at(-1)![2] as Any;
+    expect(fs.existsSync(job2.args.nativeFile)).toBe(false);
+  });
+
+  it("原始文件流:Content-Length 超限 → 400(fileTooLarge)，不起任务", async () => {
+    makeSyncApi();
+    const r = await app.request("/v1/playlists/import?native=1", {
+      method: "POST",
+      headers: { "content-type": "application/json", "content-length": String(2 * 1024 * 1024 * 1024) },
+      body: "{}",
+    });
+    expect(r.status).toBe(400);
+    expect((await r.json() as Any).code).toBe("INVALID_PARAM");
+    expect(fns.startAsyncTask).not.toHaveBeenCalled();
   });
 
   it("URL 分支:命中导入冷却 → 409,且不起任务", async () => {
@@ -266,6 +277,31 @@ describe("GET /v1/playlists/:id/export 与 /export-all", () => {
     const b = await (await get("/v1/playlists/export-all")).json() as Any;
     expect(b.playlists).toHaveLength(1);
     expect(b.playlists[0]).toEqual({ name: "", tracks: [] });
+  });
+
+  it("导出全部:流式分页(>200 个歌单)输出仍是合法完整 JSON", async () => {
+    makeSyncApi({
+      exportPlaylistEntries: vi.fn((pid: string) => ({ name: `N-${pid}`, tracks: [{ title: pid }] })),
+    });
+    for (let i = 0; i < 205; i++) seedPlaylist({ id: `pl-page-${String(i).padStart(3, "0")}`, ownerId: OWNER });
+    const r = await get("/v1/playlists/export-all");
+    expect(r.status).toBe(200);
+    const b = await r.json() as Any;
+    expect(b.app).toBe("MusicFlow");
+    expect(b.exportAll).toBe(true);
+    expect(b.playlists).toHaveLength(205);
+    expect(b.playlists[0].tracks).toEqual([{ title: "pl-page-000" }]);
+    expect(b.playlists[204].tracks).toEqual([{ title: "pl-page-204" }]);
+  });
+
+  it("导出全部:提供方只有批量导出方法时也逐个歌单流式输出", async () => {
+    makeSyncApi({
+      exportPlaylistEntries: undefined,
+      exportPlaylistsEntries: vi.fn((ids: string[]) => ids.map((id) => ({ name: `B-${id}`, tracks: [{ title: id }] }))),
+    });
+    seedPlaylist({ id: "pl-bulk-1", ownerId: OWNER });
+    const b = await (await get("/v1/playlists/export-all")).json() as Any;
+    expect(b.playlists).toEqual([{ name: "B-pl-bulk-1", tracks: [{ title: "pl-bulk-1" }] }]);
   });
 });
 

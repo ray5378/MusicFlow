@@ -181,8 +181,12 @@ onlineRoutes.post("/v1/online/:providerId/match-playlist", permMiddleware(PERM.P
   const playlistId = pl.id as string;
   const outId = (pl.pluginLogicalId as string) || playlistId;
 
-  const entryCount = db.select().from(playlistSongs).where(eq(playlistSongs.playlistId, playlistId)).all()
-    .filter((e) => !e.playable && !e.songId && (e.externalTitle || "").trim()).length;
+  // 2026-12-22: 只做 COUNT(*)，不再把整张歌单条目拉进主进程过滤。
+  const entryCount = Number((sqlite.prepare(`
+    SELECT COUNT(*) AS n FROM playlist_songs
+    WHERE playlist_id = ? AND playable = 0 AND song_id IS NULL
+      AND external_title IS NOT NULL AND trim(external_title) != ''
+  `).get(playlistId) as { n?: number } | undefined)?.n) || 0;
   if (entryCount === 0) return c.json({ success: true, total: 0, matched: 0, noMatch: 0, error: 0, results: [], alreadyMatched: true });
 
   // 插件托管副本不直接走在线匹配/批量子进程:写待匹配队列,由主进程 worker 按物理 id 消费。
@@ -243,7 +247,15 @@ onlineRoutes.post("/v1/online/:providerId/match-playlists", permMiddleware(PERM.
   // 插件托管副本一律走 plugin_auto_match_jobs(不在此批量直打在线源)。
   // 单条 GROUP BY 聚合替代「每歌单全量扫描」的 N+1 查询。
   const user = c.get("user");
-  const all = db.select().from(playlists).all().filter((p) =>
+  // 2026-12-22: 只投影筛选需要的列，不把歌单完整行（含封面等字段）全部加载进内存。
+  const all = db.select({
+    id: playlists.id,
+    name: playlists.name,
+    ownerId: playlists.ownerId,
+    isPublic: playlists.isPublic,
+    pluginLogicalId: playlists.pluginLogicalId,
+    sourceUrl: playlists.sourceUrl,
+  }).from(playlists).all().filter((p) =>
     !p.pluginLogicalId &&
     (p.isPublic || p.ownerId === user?.id || user?.isAdmin || !!p.sourceUrl),
   );
@@ -253,7 +265,7 @@ onlineRoutes.post("/v1/online/:providerId/match-playlists", permMiddleware(PERM.
     SELECT playlist_id AS id, COUNT(*) AS count
     FROM playlist_songs
     WHERE playable = 0 AND song_id IS NULL
-      AND external_title IS NOT NULL AND external_title != ''
+      AND external_title IS NOT NULL AND trim(external_title) != ''
     GROUP BY playlist_id
   `).all() as { id: string; count: number }[];
   for (const r of counts) {
@@ -344,11 +356,33 @@ onlineRoutes.get("/v1/online/:providerId/unmatched", permMiddleware(PERM.PLAYLIS
   }
   const playlistId = pl.id as string;
   try {
-    const entries = db.select().from(playlistSongs).where(eq(playlistSongs.playlistId, playlistId)).all();
-    const unmatched = entries.filter((e) => !e.playable && !e.songId && (e.externalTitle || "").trim());
-    return c.json({ success: true, count: unmatched.length, entries: unmatched.map((e) => ({
-      id: e.id, title: e.externalTitle, artist: e.externalArtist, album: e.externalAlbum, duration: e.externalDuration,
-    })) });
+    // 2026-12-22: SQL 直接过滤 + 只投影需要的列；count 走 COUNT(*)，避免整歌单加载。
+    const total = Number((sqlite.prepare(`
+      SELECT COUNT(*) AS n FROM playlist_songs
+      WHERE playlist_id = ? AND playable = 0 AND song_id IS NULL
+        AND external_title IS NOT NULL AND trim(external_title) != ''
+    `).get(playlistId) as { n?: number } | undefined)?.n) || 0;
+    // 兼容旧调用：默认返回全部未匹配条目；可选 limit/offset 分页（limit 上限 5000）。
+    const rawLimit = parseInt(c.req.query("limit") || "", 10);
+    const rawOffset = parseInt(c.req.query("offset") || "", 10);
+    const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(5000, rawLimit) : 0;
+    const offset = Number.isFinite(rawOffset) && rawOffset > 0 ? rawOffset : 0;
+    const entries = limit > 0
+      ? sqlite.prepare(`
+          SELECT id, external_title AS title, external_artist AS artist, external_album AS album, external_duration AS duration
+          FROM playlist_songs
+          WHERE playlist_id = ? AND playable = 0 AND song_id IS NULL
+            AND external_title IS NOT NULL AND trim(external_title) != ''
+          ORDER BY rowid LIMIT ? OFFSET ?
+        `).all(playlistId, limit, offset)
+      : sqlite.prepare(`
+          SELECT id, external_title AS title, external_artist AS artist, external_album AS album, external_duration AS duration
+          FROM playlist_songs
+          WHERE playlist_id = ? AND playable = 0 AND song_id IS NULL
+            AND external_title IS NOT NULL AND trim(external_title) != ''
+          ORDER BY rowid
+        `).all(playlistId);
+    return c.json({ success: true, count: total, entries });
   } catch (e: any) {
     log.error(`[ONLINE] unmatched 查询失败: ${e?.message || e}`);
     return c.json({ ...apiError(BusinessErrorCode.UPSTREAM_ERROR, "errors.search.queryFailed") }, apiErrorStatus(BusinessErrorCode.UPSTREAM_ERROR));

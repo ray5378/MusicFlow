@@ -665,6 +665,50 @@ function getRestArtistRows(): { rows: RestArtistRow[]; lastModified: number } {
   return { rows, lastModified: now };
 }
 
+const REST_IGNORED_ARTICLES = "The An A Die Das Ein Eine Les Le La";
+// 2026-12-22: getIndexes/getArtists 改为流式输出。原先先建完整 indexMap 再
+// JSON.stringify 整包（7~8MB），峰值会叠加一份完整响应字符串；现在按首字母分组后
+// 逐个艺术家写出 JSON 片段，Readable.from 背压保证慢客户端下内存不随艺术家数量增长。
+function streamRestArtistIndex(opts: {
+  rows: RestArtistRow[];
+  rootKey: "indexes" | "artists";
+  rootExtra: string;
+  toArtist: (a: RestArtistRow) => any;
+  etag: string;
+}): Response {
+  const groups = new Map<string, RestArtistRow[]>();
+  for (const a of opts.rows) {
+    const ch = (a.name || "#")[0]?.toUpperCase() || "#";
+    const key = /[A-Z]/.test(ch) ? ch : "#";
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key)!.push(a);
+  }
+  async function* generate(): AsyncGenerator<Buffer, void, void> {
+    yield Buffer.from(
+      `{"subsonic-response":{"status":"ok","version":${JSON.stringify(API_VERSION)},"serverVersion":${JSON.stringify(SERVER_VERSION)},"type":"MusicFlow","openSubsonic":true,${JSON.stringify(opts.rootKey)}:{${opts.rootExtra}"ignoredArticles":${JSON.stringify(REST_IGNORED_ARTICLES)},"index":[`,
+      "utf8",
+    );
+    let firstGroup = true;
+    for (const [name, group] of groups) {
+      yield Buffer.from(`${firstGroup ? "" : ","}{"name":${JSON.stringify(name)},"artist":[`, "utf8");
+      firstGroup = false;
+      let firstArtist = true;
+      for (const a of group) {
+        const json = JSON.stringify(opts.toArtist(a));
+        yield Buffer.from(firstArtist ? json : `,${json}`, "utf8");
+        firstArtist = false;
+      }
+      yield Buffer.from("]}", "utf8");
+    }
+    yield Buffer.from("]}}}", "utf8");
+  }
+  const nodeStream = Readable.from(generate(), { objectMode: false });
+  return new Response(Readable.toWeb(nodeStream) as any, {
+    status: 200,
+    headers: { "content-type": "application/json; charset=utf-8", ETag: opts.etag },
+  });
+}
+
 restRoutes.get("/getIndexes", permMiddleware(PERM.LIBRARY_BROWSE), (c) => {
   // 只投影下面真正用到的列:artists.bio 可能是大文本,整列捞回会白占带宽与 GC。
   // 2026-12-16: 数据投影走版本缓存 + 条件 GET（命中 304 不构建 7.3MB 响应）。
@@ -673,15 +717,13 @@ restRoutes.get("/getIndexes", permMiddleware(PERM.LIBRARY_BROWSE), (c) => {
   const etag = `W/"${createHash("sha1").update(`indexes:${version}:${restDbChanges()}:${lastModified}`).digest("base64url")}"`;
   const inm = (c.req.header("if-none-match") || "").split(",").map(s => s.trim());
   if (inm.includes(etag)) return c.body(null, 304, { ETag: etag });
-  const indexMap = new Map<string, any[]>();
-  for (const a of allArtists) {
-    const ch = (a.name || "#")[0]?.toUpperCase() || "#";
-    const key = /[A-Z]/.test(ch) ? ch : "#";
-    if (!indexMap.has(key)) indexMap.set(key, []);
-    indexMap.get(key)!.push({ id: a.id, name: a.name, coverArt: a.coverArt ? `ar-${a.id}` : undefined, artistImageUrl: a.coverArt ? `/rest/getCoverArt?id=ar-${a.id}&size=600` : undefined, albumCount: a.albumCount || 0 });
-  }
-  const body = ok({ indexes: { lastModified, ignoredArticles: "The An A Die Das Ein Eine Les Le La", index: Array.from(indexMap.entries()).map(([name, artist]) => ({ name, artist })) } });
-  return c.body(JSON.stringify(body), 200, { "content-type": "application/json; charset=utf-8", ETag: etag });
+  return streamRestArtistIndex({
+    rows: allArtists,
+    rootKey: "indexes",
+    rootExtra: `"lastModified":${lastModified},`,
+    toArtist: (a) => ({ id: a.id, name: a.name, coverArt: a.coverArt ? `ar-${a.id}` : undefined, artistImageUrl: a.coverArt ? `/rest/getCoverArt?id=ar-${a.id}&size=600` : undefined, albumCount: a.albumCount || 0 }),
+    etag,
+  });
 });
 
 restRoutes.get("/getArtists", permMiddleware(PERM.LIBRARY_BROWSE), (c) => {
@@ -699,15 +741,13 @@ restRoutes.get("/getArtists", permMiddleware(PERM.LIBRARY_BROWSE), (c) => {
   const etag = `W/"${createHash("sha1").update(etagKey).digest("base64url")}"`;
   const inm = (c.req.header("if-none-match") || "").split(",").map(s => s.trim());
   if (inm.includes(etag)) return c.body(null, 304, { ETag: etag });
-  const indexMap = new Map<string, any[]>();
-  for (const a of allArtists) {
-    const ch = (a.name || "#")[0]?.toUpperCase() || "#";
-    const key = /[A-Z]/.test(ch) ? ch : "#";
-    if (!indexMap.has(key)) indexMap.set(key, []);
-    indexMap.get(key)!.push(artistToID3(a, starredSet));
-  }
-  const body = ok({ artists: { ignoredArticles: "The An A Die Das Ein Eine Les Le La", index: Array.from(indexMap.entries()).map(([name, artist]) => ({ name, artist })) } });
-  return c.body(JSON.stringify(body), 200, { "content-type": "application/json; charset=utf-8", ETag: etag });
+  return streamRestArtistIndex({
+    rows: allArtists,
+    rootKey: "artists",
+    rootExtra: "",
+    toArtist: (a) => artistToID3(a, starredSet),
+    etag,
+  });
 });
 
 restRoutes.get("/getArtist", permMiddleware(PERM.LIBRARY_BROWSE), (c) => {

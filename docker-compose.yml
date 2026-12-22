@@ -11,8 +11,8 @@ services:
       - JWT_SECRET=${JWT_SECRET:-}
       - TZ=Asia/Shanghai
       - UV_USE_IO_URING=0
-      # 可选:V8 堆上限(MB)。默认不设;内存紧张的机器可设 256 及时压堆。
-      # - NODE_OPTIONS=--max-old-space-size=256
+      # 主进程 V8 堆上限不再在 compose 配置:请在「设置 → 内存回收 → 主进程堆上限」调整
+      # (后端写 data/heap-limit.txt,entrypoint 启动时读取;默认 256MB,保存后重启生效)。
       # 可选:覆盖 DLNA 渲染器回拉流地址的基地址。默认从请求 Host 头自动探测;
       # 反代/多网卡导致探测错误时设置此项。
       # - DLNA_BASE_URL=http://192.168.1.100:46400

@@ -36,7 +36,6 @@ import {
   refreshKeywordSharedMeta,
 } from "../../src/services/plugin/keywordRoam.js";
 import { cleanupUserPluginCopies } from "../../src/services/smartShuffle/userPlaylists.js";
-import { smartShuffleAdmin } from "../../src/services/pluginAccess.js";
 
 const ADMIN_ID = "u-admin";
 const USER_A = "u-alice";
@@ -206,8 +205,6 @@ describe("配置同步", () => {
     expect(
       (sqlite.prepare("SELECT COUNT(*) AS n FROM playlist_songs WHERE playlist_id = ?").get(physicalId) as any).n,
     ).toBe(1);
-    // 写入一个逻辑 id 覆盖,验证删关键词时同步清理 override 并重算保留期
-    smartShuffleAdmin.setPlaylistOverride(logicalId, 3);
 
     setConfig({ keywords: ["热歌", "经典"] }, 1);
     const rows = syncKeywordsFromConfig();
@@ -225,9 +222,6 @@ describe("配置同步", () => {
     expect(
       (sqlite.prepare("SELECT COUNT(*) AS n FROM plugin_playlist_user_state WHERE logical_id = ?").get(logicalId) as any).n,
     ).toBe(0);
-    const ssRow = sqlite.prepare("SELECT config FROM plugins WHERE name = 'core-smart-shuffle'").get() as any;
-    const ssCfg = ssRow?.config ? JSON.parse(ssRow.config) : {};
-    expect(ssCfg.playlistOverrides?.[logicalId]).toBeUndefined();
   });
 
   it("配置为空:同步后 keywords 表为空,不报错", () => {

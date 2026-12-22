@@ -32,10 +32,11 @@ const CHILD_ENTRY = fs.existsSync(path.join(here, "child.js"))
   ? path.join(here, "child.js")
   : path.join(here, "child.ts");
 
-/** 批量子进程的独立堆上限（MB，2026-12-02）。
+/** 批量子进程的独立堆上限（MB，2026-12-02；2026-12-22 注释对齐主进程新默认）。
  *
- *  容器 `NODE_OPTIONS=--max-old-space-size=160` 是给**主进程**定的（常驻 + 播放链路，
- *  160MB 足够）；fork 默认继承 ⇒ 批量子进程也被压到 160MB。批量任务要一次性建大
+ *  容器 `NODE_OPTIONS=--max-old-space-size=<N>` 是给**主进程**定的（默认 256MB，
+ *  可在「设置 → 内存回收 → 主进程堆上限」配置并由 entrypoint 读取 heap-limit.txt 注入）；
+ *  fork 默认继承 ⇒ 批量子进程也会被压到主进程的值。批量任务要一次性建大
  *  索引/歌曲表（实测 maintenance 峰值 175MB、scan 188~191MB），于是「跑一半
  *  `Reached heap limit` → SIGABRT」：
  *  240 实证 2026-12-02 03:00 `[INDEX][DAILY-SCHEDULER] 批量任务子进程异常退出
@@ -44,8 +45,9 @@ const CHILD_ENTRY = fs.existsSync(path.join(here, "child.js"))
  *  修法只动**子进程**：重写它继承的 NODE_OPTIONS 里的堆上限（保留其它 flag ——
  *  dev 的 tsx loader 也靠 NODE_OPTIONS/execArgv 传递，整体替换会弄坏加载器）。
  *  `execArgv` 不参与：它会在 argv 里追加，且 fork 的 execArgv 默认继承主进程，
- *  改动面更大；只改 env 最窄、且与 dev/prod 都一致生效。 */
-const BATCH_CHILD_MAX_OLD_SPACE_MB = 384;
+ *  改动面更大；只改 env 最窄、且与 dev/prod 都一致生效。
+ *  子进程固定 512MB，不随主进程设置变化（避免用户调小主进程堆后批量任务被误杀）。 */
+const BATCH_CHILD_MAX_OLD_SPACE_MB = 512;
 
 /** 子进程 env：把继承来的 `--max-old-space-size=<n>` 换成子进程专用上限。 */
 function batchChildEnv(): NodeJS.ProcessEnv {

@@ -6,7 +6,7 @@
 // 若 env 反向 import settings(→db)会形成循环;这里从上层汇总,不参与 db 初始化链。
 //
 // 播放历史保留天数已迁出本模块:改由 core-smart-shuffle 插件配置推导
-// (getRetentionDays() = max(defaultDays, 有效歌单覆盖)),旧 app.playHistoryRetentionDays
+// (getRetentionDays() = 全局默认窗口 defaultDays,默认 7 天),旧 app.playHistoryRetentionDays
 // 键不再读写(升级时清理,见 services/smartShuffle/config.ts)。
 import { getSetting, setSetting } from "./settings.js";
 import { getCorsOrigins } from "../utils/env.js";
@@ -30,7 +30,7 @@ export function corsOrigins(): string[] {
 
 export interface AppConfigPatch {
   corsOrigins?: unknown;
-  /** 兼容旧客户端:忽略该字段(播放历史保留期改由智能随机插件配置推导)。 */
+  /** 兼容旧客户端:忽略该字段(播放历史保留期 = 智能随机全局默认窗口)。 */
   playHistoryRetentionDays?: unknown;
 }
 

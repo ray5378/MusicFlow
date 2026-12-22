@@ -2,6 +2,14 @@
 import type { Hono } from "hono";
 import { corsOrigins, saveAppConfig } from "../../services/appConfig.js";
 import {
+  HEAP_LIMIT_DEFAULT_MB,
+  HEAP_LIMIT_MAX_MB,
+  HEAP_LIMIT_MIN_MB,
+  effectiveHeapLimitMB,
+  getHeapLimitMB,
+  setHeapLimitMB,
+} from "../../services/system/heapLimit.js";
+import {
   BusinessErrorCode,
   PLAY_PREFERENCE_PLUGIN_ID,
   adminMiddleware,
@@ -82,6 +90,13 @@ app.get("/v1/admin/memory-settings", adminMiddleware, (c) => {
     success: true,
     enabled: getSettingBool("memory_auto_reclaim", true),
     idleMinutes: Number.isFinite(v) && v > 0 ? v : 5,
+    // 主进程 V8 堆上限(MB):heapLimitMB=已保存配置;heapLimitEffectiveMB=当前进程实际生效值
+    // (来自 V8 heap_size_limit;保存后需重启服务才会变化)。
+    heapLimitMB: getHeapLimitMB(),
+    heapLimitEffectiveMB: effectiveHeapLimitMB(),
+    heapLimitDefaultMB: HEAP_LIMIT_DEFAULT_MB,
+    heapLimitMinMB: HEAP_LIMIT_MIN_MB,
+    heapLimitMaxMB: HEAP_LIMIT_MAX_MB,
     rssMB: mem.rssMB,
     heapUsedMB: mem.heapUsedMB,
     externalMB: mem.externalMB,
@@ -108,7 +123,14 @@ app.put("/v1/admin/memory-settings", adminMiddleware, async (c) => {
   if (Number.isFinite(body.idleMinutes) && (body.idleMinutes as number) >= 1) {
     setSetting("memory_idle_minutes", String(Math.round(body.idleMinutes as number)));
   }
-  return c.json({ success: true });
+  // 主进程堆上限:校验失败 fail-closed(不落库、不写文件),返回 400 给设置页提示。
+  let heapLimitMB: number | undefined;
+  if (body.heapLimitMB !== undefined) {
+    const res = setHeapLimitMB(body.heapLimitMB);
+    if (!res.ok) return c.json(apiError(BusinessErrorCode.INVALID_PARAM, res.error), 400);
+    heapLimitMB = res.heapLimitMB;
+  }
+  return c.json({ success: true, ...(heapLimitMB !== undefined ? { heapLimitMB } : {}) });
 });
 
 // 请求指标:总请求数 / 慢请求数 / 端点调用计数(内存态,重启清零)。

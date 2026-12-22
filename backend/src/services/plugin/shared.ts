@@ -114,6 +114,19 @@ export interface PluginMatchCandidate {
   provider: any;
 }
 
+/** 后台自动匹配/补齐可用的搜索源判定(2026-12-22):
+ *  - recommender 类插件(apple-music / huawei-chart 等榜单/推荐插件)只负责自己的
+ *    榜单/歌单同步与手动搜索,不能当后台每首歌的通用搜索源(否则后台几百首并发
+ *    搜索会直接打爆 Apple Music 等上游 API 触发 429);
+ *  - 插件 manifest 显式声明 backgroundMatch:false 同样排除;
+ *  - 手动搜索/手动导入仍走显式 providerId 的 crossVerifySongs 等路径,不受影响。 */
+function isBackgroundMatchSearchPlugin(p: { manifest?: any }): boolean {
+  const m = p?.manifest || {};
+  if (m.backgroundMatch === false) return false;
+  if (String(m.type || "").toLowerCase() === "recommender") return false;
+  return true;
+}
+
 /** 拼出「首选插件 + 其它已启用 search 插件」的候选链(排除本尊)。
  *
  *  修的是什么:matchPlaylistInBackground 原先只挑一个 matcher
@@ -143,6 +156,7 @@ export async function buildMatchCandidates(
   for (const p of getEnabledByCapability("search")) {
     if (others.length >= maxRaw - 1) break;
     if (p.manifest.id === primaryId) continue; // 排除本尊
+    if (!isBackgroundMatchSearchPlugin(p)) continue; // recommender/backgroundMatch:false 不做后台兜底搜索源
     const cfgOther = getPluginConfig(p.manifest.id);
     if (!cfgOther || typeof p.impl?.search !== "function") continue; // 中途被禁用 / 不支持搜索
     others.push({ providerId: p.manifest.id, config: cfgOther, provider: p.impl });
@@ -183,15 +197,24 @@ export async function matchPlaylistInBackground(
   try {
     // Explicit providerId (chart plugins -> go-music-dl): pin matching to a single
     // source instead of fanning out to all search plugins via the candidate chain.
-    let matcher = providerId
-      ? getEnabledByCapability("search").find((p) => p.manifest.id === providerId)
-      : (firstEnabledByCapability("autoMatch") ?? firstEnabledByCapability("search"));
+    // 2026-12-22: 显式 providerId 也必须是后台匹配可用搜索源(recommender 如 apple-music
+    // 即使被旧任务/导入传进来也不能当后台搜索源,回落到可用的 source 插件)。
+    const explicit = providerId
+      ? getEnabledByCapability("search").find(
+          (p) => p.manifest.id === providerId && isBackgroundMatchSearchPlugin(p),
+        )
+      : undefined;
+    const matcher =
+      explicit ??
+      getEnabledByCapability("autoMatch").find(isBackgroundMatchSearchPlugin) ??
+      getEnabledByCapability("search").find(isBackgroundMatchSearchPlugin);
     if (!matcher) return stats; // no capable plugin enabled -> nothing to do
     const config = getPluginConfig(matcher.manifest.id);
     if (!config) return stats; // plugin disabled between lookup and read
     if (typeof matcher.impl?.search !== "function") return stats; // can't actually match
-    // 候选链:首选插件 + 其它已启用且声明 search 的插件(排除本尊,受 maxCandidates 约束)。
-    const candidates = providerId
+    // 候选链:显式指定的可用 providerId 只锁单源;否则首选 + 其它可用 search 兜底。
+    const pinned = !!explicit && explicit.manifest.id === matcher.manifest.id;
+    const candidates = pinned
       ? [{ providerId: matcher.manifest.id, config, provider: matcher.impl }]
       : await buildMatchCandidates(matcher.manifest.id, config, matcher.impl);
     if (candidates.length > 1) {

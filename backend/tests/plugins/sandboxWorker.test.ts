@@ -139,6 +139,10 @@ describe("沙箱批量 worker 通道", () => {
       const out = await impl.search({ baseUrl: "http://demo:18080", apiKey: "k" }, { query: "lazy" });
       expect(out.songs[0].title).toBe("hit-lazy");
       expect(remote.isWorkerRunning()).toBe(true);
+      // 2026-12-22: longRunning 任务现在跑在 fork 出的独立子进程里，不再是同进程 worker 线程。
+      const childPid = (remote as any).session?.worker?.child?.pid;
+      expect(childPid).toBeTruthy();
+      expect(childPid).not.toBe(process.pid);
     } finally {
       sandbox.dispose();
     }

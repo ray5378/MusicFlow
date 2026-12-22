@@ -1,5 +1,6 @@
 // 学习模块(P1 Web)前端接口封装。全部走 /rest/api/v1/study/*,与音乐面隔离。
 import api from "@/api";
+import { waitAsyncTask } from "@/utils/asyncTask";
 import type { Song } from "@/stores/player";
 
 export interface StudySource {
@@ -229,11 +230,20 @@ export async function removeStudyPlaylistTracks(id: string, remove: string[]): P
   await api.post(`/rest/api/v1/study/playlists/${encodeURIComponent(id)}/tracks`, { remove });
 }
 
-/** 导入学习歌单文件:同名歌单合并,其余新建;folder 非空时导入到该文件夹。 */
+/** 导入学习歌单文件:同名歌单合并,其余新建;folder 非空时导入到该文件夹。
+ *  原始文件字节流上传，解析/重建在批量子进程完成，前端只等待异步任务结果。 */
 export async function importStudyPlaylists(
-  native: StudyPlaylistExportFile,
+  file: File,
   folder = "",
 ): Promise<StudyPlaylistImportResult> {
-  const res = await api.post("/rest/api/v1/study/playlists/import", { native, folder });
+  const params = new URLSearchParams({ native: "1" });
+  if (folder) params.set("folder", folder);
+  const res = await api.post(`/rest/api/v1/study/playlists/import?${params.toString()}`, file, {
+    headers: { "Content-Type": "application/json" },
+    timeout: 0,
+  });
+  if (res.data?.taskId) {
+    return await waitAsyncTask(res.data.taskId, { intervalMs: 1000, timeoutMs: 30 * 60 * 1000 });
+  }
   return res.data;
 }

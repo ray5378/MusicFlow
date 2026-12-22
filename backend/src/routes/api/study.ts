@@ -13,10 +13,13 @@
 //          GET  /v1/study/search             学习内容搜索
 //   歌单:  GET/POST/DELETE /v1/study/playlists..., 曲目增删
 import type { Hono } from "hono";
+import fs from "node:fs";
+import path from "node:path";
+import { Readable } from "node:stream";
 import { and, desc, eq, inArray, notInArray, or, sql, like } from "drizzle-orm";
-import { db } from "../../db/index.js";
+import { db, sqlite } from "../../db/index.js";
 import { playlists, playlistSongs, songs, studyProgress, mediaSources, studyPlaylistFolders, studyPlaylistProgress } from "../../db/schema.js";
-import { PERM, permMiddleware } from "./shared.js";
+import { PERM, permMiddleware, startAsyncTask } from "./shared.js";
 import { apiError, apiErrorStatus, BusinessErrorCode } from "../../utils/errors.js";
 import { serializeSongRow } from "../../utils/songSource.js";
 import { refreshPlaylistCounts } from "../../services/plugin/shared.js";
@@ -32,6 +35,19 @@ import {
   studyRelPathOf,
   type StudySourceRow,
 } from "../../services/study/browse.js";
+import {
+  STUDY_EXPORT_APP,
+  STUDY_IMPORT_MAX_PLAYLISTS,
+  ensureStudyFolder,
+  normalizeFolderPath,
+  studyImportListOf,
+} from "../../services/study/playlistImport.js";
+import {
+  cleanupStaleUploads,
+  makeTempUploadPath,
+  readBodyTextWithLimit,
+  saveRequestStreamToFile,
+} from "../../services/system/upload.js";
 
 /** 每个用户保留的学习记录上限(按 updatedAt 取最新)。 */
 const STUDY_PROGRESS_LIMIT = 50;
@@ -115,109 +131,76 @@ function assertStudyPlaylistNameFree(ownerId: string, name: string, excludeId = 
 
 // ==================== 歌单导出 / 导入 ====================
 
-/** 导出文件标识;导入时只校验结构,不强制 app 字段(兼容手工编辑的文件)。 */
-const STUDY_EXPORT_APP = "MusicFlow-StudyPlaylists";
-const STUDY_IMPORT_MAX_PLAYLISTS = 200;
-const STUDY_IMPORT_MAX_TRACKS = 5000;
+// 导出/导入流式说明见 services/study/playlistImport.ts 与 playlistStream.ts。
+// 导出文件标识;导入时只校验结构,不强制 app 字段(兼容手工编辑的文件)。
 
-function sourceForExport(sourceId: string, cache: Map<string, StudySourceRow | null>): StudySourceRow | null {
-  if (!sourceId) return null;
-  if (!cache.has(sourceId)) {
-    let source: StudySourceRow | null = null;
-    try { source = getStudySource(sourceId); } catch { source = null; }
-    cache.set(sourceId, source);
+// 上传限制：原始文件流式落盘上限 1GB；旧 JSON 包装体主进程解析上限 8MB。
+const STUDY_NATIVE_UPLOAD_MAX_BYTES = 1024 * 1024 * 1024;
+const STUDY_LEGACY_JSON_MAX_BYTES = 8 * 1024 * 1024;
+const STUDY_UPLOAD_SUBDIR = "study-playlist-imports";
+const STUDY_UPLOAD_PREFIX = "study";
+
+function startStudyNativeImport(filePath: string, userId: string, folder: string) {
+  let started: ReturnType<typeof startAsyncTask>;
+  try {
+    started = startAsyncTask("study-playlist-import", `study-native:${userId}:${Date.now()}:${Math.random().toString(36).slice(2, 8)}`, {
+      kind: "study-playlist-import",
+      args: { nativeFile: filePath, userId, folder },
+    });
+  } catch (e) {
+    try { fs.unlinkSync(filePath); } catch { /* ignore */ }
+    throw e;
   }
-  return cache.get(sourceId) || null;
-}
-
-/** 单个学习歌单 → 导出结构。曲目同时带 songId(同库秒恢复)与 relPath(换库可重入库)。 */
-function buildStudyPlaylistExport(playlistId: string) {
-  const pl = db.select().from(playlists).where(eq(playlists.id, playlistId)).get();
-  if (!pl || pl.kind !== "study") throw new StudyError(404, "学习歌单不存在");
-  const rows = db.select({ s: songs })
-    .from(playlistSongs)
-    .innerJoin(songs, eq(playlistSongs.songId, songs.id))
-    .where(and(eq(playlistSongs.playlistId, playlistId), eq(songs.kind, "study")))
-    .orderBy(playlistSongs.position, playlistSongs.id).all();
-  const sources = new Map<string, StudySourceRow | null>();
-  const tracks = rows.map(({ s }) => {
-    const source = sourceForExport(s.sourceId || "", sources);
-    return {
-      songId: s.id,
-      title: s.title || "",
-      artist: s.artist || "",
-      album: s.album || "",
-      relDir: s.relDir || "",
-      relPath: source ? studyRelPathOf(source, s.path || "") : "",
-      sourceId: s.sourceId || "",
-      sourceName: source?.name || "",
-      duration: s.duration || 0,
-    };
-  });
-  return { name: pl.name, comment: pl.comment || "", tracks };
-}
-
-/** 并发受限的 map:导入时批量重入库需要读远程文件头,不能无限并发。 */
-async function mapLimit<T, R>(items: T[], limit: number, fn: (item: T) => Promise<R>): Promise<R[]> {
-  const out = new Array<R>(items.length);
-  let cursor = 0;
-  const worker = async () => {
-    while (true) {
-      const idx = cursor++;
-      if (idx >= items.length) return;
-      out[idx] = await fn(items[idx]);
-    }
-  };
-  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
-  return out;
-}
-
-function findStudySourceByName(name: string): StudySourceRow | null {
-  if (!name) return null;
-  const row = db.select().from(mediaSources)
-    .where(and(eq(mediaSources.kind, "study"), eq(mediaSources.name, name))).get();
-  if (!row) return null;
-  let config: any = {};
-  try { config = JSON.parse(row.config || "{}"); } catch { config = {}; }
-  return { id: row.id, name: row.name, type: row.type, config };
-}
-
-/**
- * 导入曲目 → 本库 songId。解析顺序:
- *   1) songId 同库命中(导出后再导入最快);
- *   2) sourceId/sourceName + relPath 重入库(换库/换源 id 后仍能恢复);
- *   3) 源 + 标题 + 目录兜底(源不可达但歌曲已在库)。
- */
-async function resolveImportTrack(track: any): Promise<string> {
-  const songId = String(track?.songId || "").trim();
-  if (songId) {
-    const found = db.select({ id: songs.id }).from(songs)
-      .where(and(eq(songs.id, songId), eq(songs.kind, "study"))).get();
-    if (found) return found.id;
+  if (!started.started) {
+    try { fs.unlinkSync(filePath); } catch { /* ignore */ }
   }
-  const relPath = String(track?.relPath || "").trim();
-  const sourceId = String(track?.sourceId || "").trim();
-  if (relPath) {
-    let source: StudySourceRow | null = null;
-    if (sourceId) {
-      try { source = getStudySource(sourceId); } catch { source = null; }
-    }
-    if (!source) source = findStudySourceByName(String(track?.sourceName || "").trim());
-    if (source) {
-      try {
-        const song = await ensureStudySong(source, relPath);
-        return song.id;
-      } catch { /* 源不可达/文件已删:继续走标题兜底 */ }
-    }
+  return started;
+}
+
+function loadStudySourcesMap(): Map<string, StudySourceRow> {
+  const map = new Map<string, StudySourceRow>();
+  const rows = db.select().from(mediaSources).where(eq(mediaSources.kind, "study")).all();
+  for (const row of rows) {
+    let config: any = {};
+    try { config = JSON.parse(row.config || "{}"); } catch { config = {}; }
+    map.set(row.id, { id: row.id, name: row.name, type: row.type, config });
   }
-  const title = String(track?.title || "").trim();
-  if (!title) return "";
-  const relDir = String(track?.relDir || (relPath.includes("/") ? relPath.slice(0, relPath.lastIndexOf("/")) : "")).trim();
-  const conds: any[] = [eq(songs.kind, "study"), eq(songs.title, title)];
-  if (sourceId) conds.push(eq(songs.sourceId, sourceId));
-  if (relDir) conds.push(eq(songs.relDir, relDir));
-  const row = db.select({ id: songs.id }).from(songs).where(and(...conds)).get();
-  return row?.id || "";
+  return map;
+}
+
+/** 分页迭代单个学习歌单曲目（每页 500，避免一次加载整歌单/整文件）。 */
+function* iterateStudyPlaylistTracks(playlistId: string, sources: Map<string, StudySourceRow>) {
+  const PAGE = 500;
+  const stmt = sqlite.prepare(
+    `SELECT s.id AS id, s.title AS title, s.artist AS artist, s.album AS album,
+            s.rel_dir AS rel_dir, s.path AS path, s.source_id AS source_id, s.duration AS duration
+       FROM playlist_songs ps
+       JOIN songs s ON ps.song_id = s.id
+      WHERE ps.playlist_id = ? AND s.kind = 'study'
+      ORDER BY ps.position, ps.id
+      LIMIT ? OFFSET ?`,
+  );
+  let offset = 0;
+  for (;;) {
+    const rows = stmt.all(playlistId, PAGE, offset) as any[];
+    if (rows.length === 0) break;
+    for (const s of rows) {
+      const source = s.source_id ? sources.get(s.source_id) || null : null;
+      yield {
+        songId: s.id,
+        title: s.title || "",
+        artist: s.artist || "",
+        album: s.album || "",
+        relDir: s.rel_dir || "",
+        relPath: source ? studyRelPathOf(source, s.path || "") : "",
+        sourceId: s.source_id || "",
+        sourceName: source?.name || "",
+        duration: s.duration || 0,
+      };
+    }
+    if (rows.length < PAGE) break;
+    offset += rows.length;
+  }
 }
 
 // ==================== 学习歌单文件夹 ====================
@@ -228,15 +211,6 @@ function normalizeFolderName(raw: unknown): string {
   return String(raw ?? "").trim().slice(0, FOLDER_NAME_MAX);
 }
 
-/** 文件夹路径:用 / 分隔多级目录,空段与首尾斜杠会被清理。 */
-function normalizeFolderPath(raw: unknown): string {
-  return String(raw ?? "")
-    .split("/")
-    .map((s) => s.trim().slice(0, FOLDER_NAME_MAX))
-    .filter(Boolean)
-    .slice(0, 12)
-    .join("/");
-}
 function folderParentOf(path: string): string {
   const i = path.lastIndexOf("/");
   return i >= 0 ? path.slice(0, i) : "";
@@ -244,23 +218,6 @@ function folderParentOf(path: string): string {
 function folderBaseNameOf(path: string): string {
   const i = path.lastIndexOf("/");
   return i >= 0 ? path.slice(i + 1) : path;
-}
-
-/** 文件夹按 owner 隔离;支持 a/b 多级路径,逐级补齐父目录,存在即幂等。 */
-function ensureStudyFolder(ownerId: string, rawName: unknown): string {
-  const path = normalizeFolderPath(rawName);
-  if (!path || !ownerId) return path;
-  let acc = "";
-  for (const seg of path.split("/")) {
-    acc = acc ? `${acc}/${seg}` : seg;
-    const found = db.select().from(studyPlaylistFolders)
-      .where(and(eq(studyPlaylistFolders.ownerId, ownerId), eq(studyPlaylistFolders.name, acc))).get();
-    if (!found) {
-      const now = new Date().toISOString();
-      db.insert(studyPlaylistFolders).values({ ownerId, name: acc, createdAt: now, updatedAt: now }).run();
-    }
-  }
-  return path;
 }
 
 /** 当前用户自己的文件夹名:仅本人可见,管理员的列表也不混入他人文件夹。 */
@@ -277,6 +234,7 @@ function listStudyFolderNames(userId: string, rows: Array<{ ownerId?: string; fo
 }
 
 export function registerStudy(app: Hono): void {
+  cleanupStaleUploads(STUDY_UPLOAD_SUBDIR, STUDY_UPLOAD_PREFIX);
   // ==================== 浏览 ====================
 
   app.get("/v1/study/sources", permMiddleware(PERM.STUDY_BROWSE), (c) => {
@@ -522,7 +480,7 @@ export function registerStudy(app: Hono): void {
 
   // ==================== 学习歌单导出 / 导入 ====================
 
-  // 导出单个歌单(format 与音乐歌单一致:app + version + tracks,可回导)。
+  // 导出单个歌单(逐曲目流式输出；format 与音乐歌单一致:app + version + tracks,可回导)。
   app.get("/v1/study/playlists/:id/export", permMiddleware(PERM.STUDY_BROWSE), (c) => {
     const user = c.get("user");
     const id = c.req.param("id")!;
@@ -530,16 +488,39 @@ export function registerStudy(app: Hono): void {
     if (!pl || pl.kind !== "study") return fail(c, new StudyError(404, "学习歌单不存在"));
     if (pl.ownerId !== user?.id && !user?.isAdmin) return fail(c, new StudyError(403, "无权导出该歌单"));
     try {
-      const payload = buildStudyPlaylistExport(id);
-      const filename = `${(payload.name || "学习歌单").replace(/[\\/:*?"<>|]/g, "_")}.json`;
-      c.header("Content-Disposition", `attachment; filename*=UTF-8''${encodeURIComponent(filename)}`);
-      return c.json({ app: STUDY_EXPORT_APP, version: 1, exportedAt: new Date().toISOString(), ...payload });
+      const sources = loadStudySourcesMap();
+      const exportedAt = new Date().toISOString();
+      const plName = pl.name;
+      const plComment = pl.comment || "";
+      const filename = `${(plName || "学习歌单").replace(/[\\/:*?"<>|]/g, "_")}.json`;
+      async function* generate(): AsyncGenerator<Buffer, void, void> {
+        yield Buffer.from(
+          `{"app":${JSON.stringify(STUDY_EXPORT_APP)},"version":1,"exportedAt":${JSON.stringify(exportedAt)},"name":${JSON.stringify(plName)},"comment":${JSON.stringify(plComment)},"tracks":[`,
+          "utf8",
+        );
+        let first = true;
+        for (const track of iterateStudyPlaylistTracks(id, sources)) {
+          yield Buffer.from((first ? "" : ",") + JSON.stringify(track), "utf8");
+          first = false;
+        }
+        yield Buffer.from("]}", "utf8");
+      }
+      const nodeStream = Readable.from(generate(), { objectMode: false });
+      return new Response(Readable.toWeb(nodeStream) as any, {
+        status: 200,
+        headers: {
+          "Content-Type": "application/json; charset=utf-8",
+          "Content-Disposition": `attachment; filename*=UTF-8''${encodeURIComponent(filename)}`,
+          "Cache-Control": "no-store",
+        },
+      });
     } catch (e) {
       return fail(c, e);
     }
   });
 
   // 导出当前账号可见的全部学习歌单(管理员导出全部,普通用户导出自己的 + 公开的)。
+  // 分歌单分页 + 逐曲目流式输出：不再把所有歌单/曲目一次性装进主进程内存。
   app.get("/v1/study/playlists/export-all", permMiddleware(PERM.STUDY_BROWSE), (c) => {
     const user = c.get("user");
     const where = user?.isAdmin
@@ -548,101 +529,108 @@ export function registerStudy(app: Hono): void {
           eq(playlists.kind, "study"),
           or(eq(playlists.ownerId, user?.id ?? ""), eq(playlists.isPublic, 1)),
         );
-    const rows = db.select().from(playlists).where(where).orderBy(desc(playlists.updatedAt)).all();
-    const playlistsOut = rows.map((p) => buildStudyPlaylistExport(p.id));
-    const filename = `学习歌单_${new Date().toISOString().slice(0, 10)}.json`;
-    c.header("Content-Disposition", `attachment; filename*=UTF-8''${encodeURIComponent(filename)}`);
-    return c.json({
-      app: STUDY_EXPORT_APP,
-      version: 1,
-      exportedAt: new Date().toISOString(),
-      exportAll: true,
-      playlists: playlistsOut,
-    });
+    try {
+      const sources = loadStudySourcesMap();
+      const exportedAt = new Date().toISOString();
+      const filename = `学习歌单_${exportedAt.slice(0, 10)}.json`;
+      async function* generate(): AsyncGenerator<Buffer, void, void> {
+        yield Buffer.from(
+          `{"app":${JSON.stringify(STUDY_EXPORT_APP)},"version":1,"exportedAt":${JSON.stringify(exportedAt)},"exportAll":true,"playlists":[`,
+          "utf8",
+        );
+        let firstPlaylist = true;
+        const PAGE = 100;
+        let offset = 0;
+        for (;;) {
+          const page = db.select({ id: playlists.id, name: playlists.name, comment: playlists.comment })
+            .from(playlists).where(where)
+            .orderBy(desc(playlists.updatedAt), desc(playlists.id))
+            .limit(PAGE).offset(offset).all();
+          if (page.length === 0) break;
+          for (const p of page) {
+            yield Buffer.from(
+              (firstPlaylist ? "" : ",") +
+                `{"name":${JSON.stringify(p.name)},"comment":${JSON.stringify(p.comment || "")},"tracks":[`,
+              "utf8",
+            );
+            firstPlaylist = false;
+            let firstTrack = true;
+            for (const track of iterateStudyPlaylistTracks(p.id, sources)) {
+              yield Buffer.from((firstTrack ? "" : ",") + JSON.stringify(track), "utf8");
+              firstTrack = false;
+            }
+            yield Buffer.from("]}", "utf8");
+          }
+          if (page.length < PAGE) break;
+          offset += page.length;
+        }
+        yield Buffer.from("]}", "utf8");
+      }
+      const nodeStream = Readable.from(generate(), { objectMode: false });
+      return new Response(Readable.toWeb(nodeStream) as any, {
+        status: 200,
+        headers: {
+          "Content-Type": "application/json; charset=utf-8",
+          "Content-Disposition": `attachment; filename*=UTF-8''${encodeURIComponent(filename)}`,
+          "Cache-Control": "no-store",
+        },
+      });
+    } catch (e) {
+      return fail(c, e);
+    }
   });
 
   // 导入学习歌单:同名(同账号)歌单合并,其余新建;曲目先按 songId,再按 relPath 重入库。
   // 重入库可能要读远程文件头,与 /resolve-batch 一样限制并发 4。
+  // 文件解析/重建全部在批量子进程(study-playlist-import)流式完成，主进程只负责落临时文件。
   app.post("/v1/study/playlists/import", permMiddleware(PERM.STUDY_STREAM), async (c) => {
     const user = c.get("user");
     if (!user) return fail(c, new StudyError(401, "未登录"));
-    const body = await c.req.json().catch(() => ({} as any));
+
+    const rawNative = c.req.query("native") === "1" || c.req.header("x-musicflow-native-import") === "1";
+    if (rawNative) {
+      const len = Number(c.req.header("content-length") || 0);
+      if (Number.isFinite(len) && len > STUDY_NATIVE_UPLOAD_MAX_BYTES) {
+        return fail(c, new StudyError(400, "歌单文件过大"));
+      }
+      const filePath = makeTempUploadPath(STUDY_UPLOAD_SUBDIR, STUDY_UPLOAD_PREFIX);
+      try {
+        await saveRequestStreamToFile(c.req.raw.body, filePath, STUDY_NATIVE_UPLOAD_MAX_BYTES);
+      } catch (e: any) {
+        if (String(e?.message || "") === "FILE_TOO_LARGE") return fail(c, new StudyError(400, "歌单文件过大"));
+        return fail(c, new StudyError(400, "歌单文件上传失败,请重试"));
+      }
+      const folder = c.req.query("folder") || "";
+      const started = startStudyNativeImport(filePath, user.id, folder);
+      if (!started.started) return c.json({ success: false, alreadyRunning: true, taskId: started.taskId });
+      return c.json({ success: true, taskId: started.taskId });
+    }
+
+    // 旧 JSON 包装体：限制 8MB，校验结构后同样交给批量子进程流式导入。
+    const bodyText = await readBodyTextWithLimit(c.req.raw.body, STUDY_LEGACY_JSON_MAX_BYTES);
+    if (bodyText.tooLarge) return fail(c, new StudyError(400, "歌单文件过大,请使用文件上传方式导入"));
+    let body: any = {};
+    if (bodyText.text.trim()) {
+      try { body = JSON.parse(bodyText.text); } catch { body = {}; }
+    }
     const raw = body?.native && typeof body.native === "object" ? body.native : body;
-    const list: any[] = Array.isArray(raw?.playlists)
-      ? raw.playlists
-      : (Array.isArray(raw?.tracks) ? [raw] : []);
+    const list = studyImportListOf(raw);
     if (list.length === 0) return fail(c, new StudyError(400, "不是有效的学习歌单文件"));
     if (list.length > STUDY_IMPORT_MAX_PLAYLISTS) {
       return fail(c, new StudyError(400, `单次最多导入 ${STUDY_IMPORT_MAX_PLAYLISTS} 个学习歌单`));
     }
-    // 在子目录(文件夹)内发起导入时,歌单直接归入该文件夹;根目录导入不改变已有歌单归属。
-    const targetFolder = ensureStudyFolder(user.id, body?.folder);
-
-    let created = 0;
-    let merged = 0;
-    let totalTracks = 0;
-    let matched = 0;
-    let unmatched = 0;
-    const results: Array<{ id: string; name: string; added: number; unmatched: number }> = [];
-
-    for (let i = 0; i < list.length; i++) {
-      const rawPl = list[i] || {};
-      const name = (String(rawPl?.name || "").trim() || `导入的学习歌单 ${i + 1}`).slice(0, 120);
-      const tracks: any[] = Array.isArray(rawPl?.tracks) ? rawPl.tracks.slice(0, STUDY_IMPORT_MAX_TRACKS) : [];
-      totalTracks += tracks.length;
-
-      // 同名合并按「忽略大小写」匹配,与创建/重命名的唯一性口径一致,避免导入造出重名歌单。
-      const nameKey = name.toLocaleLowerCase();
-      let pl = db.select().from(playlists)
-        .where(and(eq(playlists.kind, "study"), eq(playlists.ownerId, user.id))).all()
-        .find((p) => String(p.name || "").trim().toLocaleLowerCase() === nameKey);
-      let isNew = false;
-      if (!pl) {
-        const id = `pl-${Date.now()}-${i}-${Math.random().toString(36).slice(2, 6)}`;
-        db.insert(playlists).values({
-          id, name, ownerId: user.id, kind: "study",
-          isPublic: 0, comment: String(rawPl?.comment || ""), folder: targetFolder,
-        }).run();
-        pl = db.select().from(playlists).where(eq(playlists.id, id)).get()!;
-        isNew = true;
-      } else if (targetFolder && (pl.folder || "") !== targetFolder) {
-        // 同名歌单已存在时,跟随本次导入位置移入目标文件夹。
-        db.update(playlists).set({ folder: targetFolder, updatedAt: new Date().toISOString() })
-          .where(eq(playlists.id, pl.id)).run();
-      }
-      const existing = new Set(
-        db.select({ sid: playlistSongs.songId }).from(playlistSongs)
-          .where(eq(playlistSongs.playlistId, pl.id)).all().map((r) => r.sid).filter(Boolean) as string[],
-      );
-      let pos = db.select({ n: sql<number>`count(*)` }).from(playlistSongs)
-        .where(eq(playlistSongs.playlistId, pl.id)).get()?.n ?? 0;
-
-      const resolved = await mapLimit(tracks, 4, (t) => resolveImportTrack(t));
-      let added = 0;
-      let missed = 0;
-      for (const songId of resolved) {
-        if (!songId) { missed++; continue; }
-        matched++;
-        if (existing.has(songId)) continue;
-        db.insert(playlistSongs).values({ playlistId: pl.id, songId, position: pos++, playable: 1 }).run();
-        existing.add(songId);
-        added++;
-      }
-      unmatched += missed;
-      refreshPlaylistCounts(pl.id);
-      if (isNew) created++; else merged++;
-      results.push({ id: pl.id, name: pl.name, added, unmatched: missed });
+    const filePath = makeTempUploadPath(STUDY_UPLOAD_SUBDIR, STUDY_UPLOAD_PREFIX);
+    try {
+      await fs.promises.mkdir(path.dirname(filePath), { recursive: true });
+      await fs.promises.writeFile(filePath, JSON.stringify(raw), "utf8");
+    } catch {
+      try { await fs.promises.unlink(filePath); } catch { /* ignore */ }
+      return fail(c, new StudyError(400, "歌单文件上传失败,请重试"));
     }
-
-    return c.json({
-      success: true,
-      created,
-      merged,
-      trackCount: totalTracks,
-      matched,
-      unmatched,
-      playlists: results,
-    });
+    const folder = typeof body?.folder === "string" ? body.folder : "";
+    const started = startStudyNativeImport(filePath, user.id, folder);
+    if (!started.started) return c.json({ success: false, alreadyRunning: true, taskId: started.taskId });
+    return c.json({ success: true, taskId: started.taskId });
   });
 
   // ==================== 学习歌单 ====================

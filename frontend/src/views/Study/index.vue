@@ -594,7 +594,6 @@ import { useItemActions, type MenuAction } from "@/composables/useItemActions";
 import {
   type StudyDirEntry,
   type StudyPlaylist,
-  type StudyPlaylistExportFile,
   type StudySong,
   type StudySource,
   addStudyPlaylistTracks,
@@ -1533,7 +1532,7 @@ function openPlaylist(p: StudyPlaylist) {
 
 // ==================== 学习歌单导出 / 导入 ====================
 const importDialogOpen = ref(false);
-const importFile = ref<StudyPlaylistExportFile | null>(null);
+const importFile = ref<File | null>(null); // raw study export file (uploaded as stream, not parsed in browser)
 const importFileList = ref<any[]>([]);
 const importing = ref(false);
 
@@ -1548,23 +1547,10 @@ function clearImportFile() {
   importFileList.value = [];
 }
 
-// 读取选中的学习歌单 JSON:结构必须是「tracks 数组(单歌单)」或「playlists 数组(全部歌单)」。
+// 保留选中的学习歌单 JSON 原始文件；结构校验与解析由后端批量子进程流式完成。
 function onImportFileChange(file: any) {
   importFileList.value = file?.fileList?.length ? [file.fileList[file.fileList.length - 1]] : [];
-  const raw = file?.raw;
-  if (!raw) return;
-  const reader = new FileReader();
-  reader.onload = () => {
-    try {
-      const parsed = JSON.parse(reader.result as string);
-      if (!Array.isArray(parsed?.tracks) && !Array.isArray(parsed?.playlists)) throw new Error("invalid");
-      importFile.value = parsed;
-    } catch {
-      importFile.value = null;
-      ElMessage.error(t("study.importInvalidFile"));
-    }
-  };
-  reader.readAsText(raw);
+  importFile.value = file?.raw || null;
 }
 
 async function confirmImport() {
@@ -1585,7 +1571,7 @@ async function confirmImport() {
       unmatched: res.unmatched || 0,
     }));
   } catch (e: any) {
-    ElMessage.error(e?.response?.data?.error || t("study.importFailed"));
+    ElMessage.error(e?.response?.data?.error || e?.message || t("study.importFailed"));
   } finally {
     importing.value = false;
   }
@@ -1608,7 +1594,7 @@ function downloadBlob(data: BlobPart, headers: any, fallbackName: string) {
 async function exportAllPlaylists() {
   if (!playlists.value.length) return;
   try {
-    const res = await api.get("/rest/api/v1/study/playlists/export-all", { responseType: "blob" });
+    const res = await api.get("/rest/api/v1/study/playlists/export-all", { responseType: "blob", timeout: 0 });
     downloadBlob(res.data, res.headers, `${t("study.exportAllFilename")}_${new Date().toISOString().slice(0, 10)}.json`);
   } catch {
     ElMessage.error(t("study.exportFailed"));
@@ -1620,6 +1606,7 @@ async function exportPlaylist(p: StudyPlaylist) {
   try {
     const res = await api.get(`/rest/api/v1/study/playlists/${encodeURIComponent(p.id)}/export`, {
       responseType: "blob",
+      timeout: 0,
     });
     downloadBlob(res.data, res.headers, `${p.name || "study-playlist"}.json`);
   } catch {

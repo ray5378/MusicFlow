@@ -8,12 +8,15 @@
 // services/pluginAccess.ts / plugins/registry.ts / services/source/online/* 调用,
 // 与主进程共享同一批 service 实现(同一份代码),只是跑在隔离的进程里。
 
+import fs from "node:fs";
 import { db, sqlite } from "../db/index.js";
 import { playlists, artists, mediaSources } from "../db/schema.js";
 import { eq, and } from "drizzle-orm";
 import { getEnabledByCapability, getEnabledSourcePlugins, getPluginConfig, getPlugin } from "../plugins/registry.js";
 import { playlistSyncApi } from "../services/pluginAccess.js";
 import { importPlaylistFromUrl } from "../services/plugin/playlistImport.js";
+import { streamNativePlaylistsFromFile } from "../services/plugin/importers/nativeStream.js";
+import { importStudyPlaylistsFromFile } from "../services/study/playlistImport.js";
 import { importRemotePlaylistLike } from "../services/plugin/remoteImport.js";
 import { cacheRemoteCover } from "../services/playlistCover.js";
 import { getConfiguredProvider } from "../services/source/online/index.js";
@@ -276,8 +279,85 @@ async function scanHandler(args: Record<string, any>, ctx: BatchJobContext): Pro
   return { result, aborted: false, scrape: null };
 }
 
+// ---------- 原生歌单文件导入(批量子进程内流式解析/重建) ----------
+// 主进程只负责把上传流落到临时文件；这里做两遍流式扫描：
+//   ① 校验整份文件（app 标记、JSON 结构、每个歌单至少有可用曲目）但不写库；
+//   ② 逐歌单建歌单 + rebuild，每完成一个歌单上报进度并释放该歌单对象。
+// 峰值内存只与当前最大单歌单块有关，与文件里的歌单总数无关。
+async function nativePlaylistImportHandler(args: Record<string, any>, ctx: BatchJobContext): Promise<any> {
+  const filePath = String(args.nativeFile || "").trim();
+  const userId = args.userId || "";
+  if (!filePath) throw new Error("缺少歌单文件");
+  try {
+    // 第一遍：只校验，避免半途失败留下一堆脏歌单。
+    let playlistCount = 0;
+    for await (const imp of streamNativePlaylistsFromFile(filePath, { signal: ctx.signal })) {
+      playlistCount++;
+      void imp;
+    }
+    const sync = playlistSyncApi();
+    if (!sync) throw new Error("歌单同步插件未启用");
+    const created: { id: string; name: string }[] = [];
+    const totals = { total: 0, matched: 0, unmatched: 0, wishAdded: 0 };
+    let index = 0;
+    for await (const imp of streamNativePlaylistsFromFile(filePath, { signal: ctx.signal })) {
+      if (ctx.signal.aborted) throw new Error("歌单文件导入已取消");
+      const name = imp.name.trim() || "导入歌单";
+      const id = `pl-${Date.now()}-${index}-${Math.random().toString(36).slice(2, 6)}`;
+      db.insert(playlists).values({
+        id, name, ownerId: userId,
+        sourceUrl: null, sourcePlatform: imp.platform, externalId: null,
+        syncEnabled: 0,
+      }).run();
+      const result = await sync.rebuildPlaylistEntries(id, imp, {
+        userId,
+        notes: `从本地歌单文件导入「${name}」`,
+      });
+      totals.total += result.total;
+      totals.matched += result.matched;
+      totals.unmatched += result.unmatched;
+      totals.wishAdded += result.wishAdded;
+      created.push({ id, name });
+      index++;
+      ctx.onProgress({ stage: "import", done: index, total: playlistCount, current: name });
+    }
+    return {
+      success: true,
+      playlistId: created[0]?.id,
+      name: created[0]?.name || "导入歌单",
+      platform: "local",
+      trackCount: totals.total,
+      matched: totals.matched,
+      unmatched: totals.unmatched,
+      wishAdded: totals.wishAdded,
+      created: created.length,
+    };
+  } finally {
+    try { fs.unlinkSync(filePath); } catch { /* 临时文件可能已被清理 */ }
+  }
+}
+
+// ---------- 学习歌单文件导入(批量子进程内流式解析/合并/重建) ----------
+async function studyPlaylistImportHandler(args: Record<string, any>, ctx: BatchJobContext): Promise<any> {
+  const filePath = String(args.nativeFile || "").trim();
+  const userId = String(args.userId || "");
+  const folder = typeof args.folder === "string" ? args.folder : "";
+  if (!filePath) throw new Error("缺少学习歌单文件");
+  try {
+    return await importStudyPlaylistsFromFile(filePath, {
+      userId,
+      folder,
+      signal: ctx.signal,
+      onProgress: (payload) => ctx.onProgress(payload),
+    });
+  } finally {
+    try { fs.unlinkSync(filePath); } catch { /* 临时文件可能已被清理 */ }
+  }
+}
+
 // ---------- URL 歌单导入(镜像主进程路由的导入闭包) ----------
-async function playlistImportHandler(args: Record<string, any>, _ctx: BatchJobContext): Promise<any> {
+async function playlistImportHandler(args: Record<string, any>, ctx: BatchJobContext): Promise<any> {
+  if (args.nativeFile) return nativePlaylistImportHandler(args, ctx);
   const url = String(args.url || "");
   const userId = args.userId || "";
   if (!url) throw new Error("缺少歌单链接");
@@ -802,6 +882,7 @@ export const batchJobHandlers: Record<BatchJobKind, BatchJobHandler> = {
   "plugin-job": async (args) => runPluginMethod(String(args.pluginId), String(args.method), args.opts || {}),
   "scan": scanHandler,
   "playlist-import": playlistImportHandler,
+  "study-playlist-import": studyPlaylistImportHandler,
   "playlist-sync": playlistSyncHandler,
   "playlist-search-import": remoteImportHandler,
   "album-search-import": remoteImportHandler,

@@ -118,6 +118,33 @@ describe("admin 内存设置", () => {
     const get = await call("GET", "/v1/admin/memory-settings");
     expect(get.body.idleMinutes).toBe(12);
   });
+
+  it("PUT /v1/admin/memory-settings:heapLimitMB 校验后写 settings + data/heap-limit.txt,GET 回显", async () => {
+    const fs = await import("node:fs");
+    const path = await import("node:path");
+    const { getDataDir } = await import("../../src/utils/env.js");
+    const put = await call("PUT", "/v1/admin/memory-settings", { heapLimitMB: 384 });
+    expect(put.status).toBe(200);
+    expect(put.body.success).toBe(true);
+    expect(put.body.heapLimitMB).toBe(384);
+    const file = path.join(getDataDir(), "heap-limit.txt");
+    expect(fs.readFileSync(file, "utf8")).toBe("384\n");
+
+    const get = await call("GET", "/v1/admin/memory-settings");
+    expect(get.body.heapLimitMB).toBe(384);
+    expect(get.body.heapLimitDefaultMB).toBe(256);
+    expect(get.body.heapLimitMinMB).toBe(128);
+    expect(get.body.heapLimitMaxMB).toBe(1024);
+    expect(get.body.heapLimitEffectiveMB).toBeGreaterThan(0);
+
+    // 非法值 fail-closed:400 且不改库/文件
+    const bad = await call("PUT", "/v1/admin/memory-settings", { heapLimitMB: 32 });
+    expect(bad.status).toBe(400);
+    expect(fs.readFileSync(file, "utf8")).toBe("384\n");
+
+    // 恢复默认,避免影响同库后续用例
+    await call("PUT", "/v1/admin/memory-settings", { heapLimitMB: 256 });
+  });
 });
 
 describe("playback 偏好写入(插件配置真源)", () => {

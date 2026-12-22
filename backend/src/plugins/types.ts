@@ -230,6 +230,14 @@ export interface PluginManifest {
    *  用于拉取平台/外网歌单等慢网络操作(如 go-music-dl 的 runDailyJob/playlistSongs)。
    *  上限 600000(10 分钟),未声明的方法一律维持 INVOKE_TIMEOUT_MS 看门狗。 */
   longRunning?: Record<string, number>;
+  /** 是否允许参与后台自动匹配/补齐的在线搜索候选(默认 true)。
+   *  recommender 类榜单/推荐插件(apple-music / huawei-chart 等)只应服务自己的
+   *  榜单/歌单同步与手动搜索,不能当后台每首歌的搜索源:声明 false 或 type=recommender
+   *  都会被后台自动匹配候选链排除(手动搜索/手动导入仍可用)。 */
+  backgroundMatch?: boolean;
+  /** 宿主 host.http 对同一插件的最小请求间隔(毫秒;0/缺省=不限速,上限 10000)。
+   *  用于对上游限流敏感的插件(如 Apple Music)做串行节流,避免短时间大量请求触发 429。 */
+  httpMinIntervalMs?: number;
   /** recommender 插件专用(可选):本插件 recommendLocal() 结果在核心侧的缓存 TTL
    *  (秒)。>0 时,核心按插件 id 缓存 recommendLocal 返回值,TTL 内直接复用、不再
    *  每次请求都跨沙箱调用(输出只随本地歌单变化的确定性插件应声明此值)。
@@ -542,7 +550,7 @@ export interface SyncPlugin {
   rebuildPlaylistEntries?(playlistId: string, imported: any, opts?: any): Promise<any>;
   refreshPlaylistCounts?(playlistId: string): void;
   exportPlaylistEntries?(playlistId: string): { name: string; tracks: any[] };
-  /** 批量导出（导出全部歌单用，避免逐个歌单往返）。 */
+  /** 批量导出（兼容保留；export-all 已改为逐歌单流式调用 exportPlaylistEntries）。 */
   exportPlaylistsEntries?(playlistIds: string[]): Array<{ name: string; tracks: any[] }>;
   checkImportCooldown?(userId: string, url: string): boolean;
 }
