@@ -6,7 +6,7 @@
 //   (a) 缓冲在 head-wait 内完成 ⇒ 行为与改造前完全一致(membuf 回环供流);
 //   (b) 缓冲超 head-wait ⇒ ~N ms 返回直通 URL,后台循环仍在跑且可被 join 命中;
 //   (c) prefetchHit 命中路径零等待,不受 head-wait 影响;
-//   (d)(e) 大文件直通:默认关闭(全缓冲),只有 DLNA 插件开关+DLNA 链路才生效;
+//   (d) 大文件直通已移除:所有链路(含 DLNA)统一内存先缓存,旧 env/旧参数不生效;
 //   (f)(g)(h) 播放路径完整性判官:preview/not-audio 判死并跳,too-small 直通不记负缓存。
 import { describe, it, expect, beforeAll, beforeEach, afterEach, vi } from "vitest";
 import { sqlite } from "../../src/db/index.js";
@@ -35,9 +35,7 @@ import {
   resolveTranscodeInput,
   STREAM_BUFFER_HEAD_WAIT_MS,
   STREAM_BUFFER_HEAD_WAIT_UNKNOWN_MS,
-  STREAM_BUFFER_SKIP_OVER_MB,
   headWaitCeilingMs,
-  streamBufferSkipOverBytes,
 } from "../../src/routes/rest/index.js";
 
 // 判官用的 metadata:默认 200s(与库内基准一致 ⇒ 不判死);各用例单独覆写。
@@ -149,7 +147,6 @@ beforeEach(() => {
 afterEach(() => {
   vi.unstubAllGlobals();
   delete process.env.STREAM_BUFFER_HEAD_WAIT_MS;
-  delete process.env.STREAM_BUFFER_SKIP_OVER_MB;
   delete process.env.STREAM_BUFFER_BUDGET_MB;
 });
 
@@ -219,28 +216,12 @@ describe("batch44-R:整曲缓冲有界等待(首字节优先)", () => {
     expect(calls.length).toBe(1);
   });
 
-  it("(d) DLNA 开关打开 + 已知总字节超阈值 ⇒ 连整曲缓冲都不起,直接直通", async () => {
-    process.env.STREAM_BUFFER_SKIP_OVER_MB = "1"; // ROW_W.size = 5MB > 1MB
-    const src = await resolveTranscodeInput({}, ROW_W, { buffering: true, largeFileDirect: true });
-    expect(calls.length).toBe(0); // 一次上游都没打:不浪费 1.5~8s
-    expect(src?.source).toContain("/rest/dlna/stream/"); // 既有直通通道
-    expect(src?.source).not.toContain("/rest/membuf/");
-  });
-
-  it("(e) 默认关闭:HTTP 链路即便 env=1 也全缓冲;阈值只有 DLNA 开关+链路才生效", async () => {
-    // 未传 largeFileDirect(HTTP / AirPlay 链路)⇒ 即便 env 给了阈值也必须整曲缓冲。
-    process.env.STREAM_BUFFER_SKIP_OVER_MB = "1";
-    const http = await resolveTranscodeInput({}, ROW_W, { buffering: true });
-    expect(calls.length).toBe(1);
-    expect(http?.source).toContain("/rest/membuf/");
-
-    // 阈值函数:清掉 env 后再验证"默认关"语义(env 是运维覆盖,优先级最高)。
-    delete process.env.STREAM_BUFFER_SKIP_OVER_MB;
-    expect(streamBufferSkipOverBytes(false)).toBe(0);
-    expect(streamBufferSkipOverBytes(true)).toBe(STREAM_BUFFER_SKIP_OVER_MB * 1024 * 1024);
-    expect(STREAM_BUFFER_SKIP_OVER_MB).toBe(20);
-    process.env.STREAM_BUFFER_SKIP_OVER_MB = "0";
-    expect(streamBufferSkipOverBytes(true)).toBe(0);
+  it("(d) 大文件直通已移除:旧 env / 旧 largeFileDirect 参数都不再生效,统一走内存缓冲", async () => {
+    process.env.STREAM_BUFFER_SKIP_OVER_MB = "1"; // 旧运维阈值,应被忽略
+    const src = await resolveTranscodeInput({}, ROW_W, { buffering: true, largeFileDirect: true } as any);
+    expect(calls.length).toBe(1); // 仍正常起整曲缓冲
+    expect(src?.source).toContain("/rest/membuf/");
+    expect(src?.source).not.toContain("/rest/dlna/stream/");
   });
 
   it("(f) 播放路径判官:试听片段(实际 30s vs 期望 200s)⇒ 判死 + 负缓存 + 显式失败", async () => {
@@ -256,6 +237,63 @@ describe("batch44-R:整曲缓冲有界等待(首字节优先)", () => {
     const src = await resolveTranscodeInput({}, ROW_W, { buffering: true });
     expect(src).toBeNull();
     expect(getCachedPlayability(ROW_W.id)).toBe("unplayable");
+  });
+
+  it("(j) 预取请求(prefetch=1):宽限等整曲+判官,不走 8s/6s,不切渐进,单次上游", async () => {
+    process.env.STREAM_BUFFER_HEAD_WAIT_MS = "60"; // 普通播放的 head-wait 极小,预取不应受影响
+    blockFirst = true;
+    const p = resolveTranscodeInput({}, ROW_W, { buffering: true, prefetch: true });
+    await waitFor(() => calls.length === 1);
+    let settled = false;
+    void p.then(() => { settled = true; });
+    await new Promise((r) => setTimeout(r, 150));
+    expect(settled).toBe(false); // 超过 head-wait 也不切渐进
+    releaseFirst();
+    const src = await p;
+    expect(src?.source).toContain("/rest/membuf/");
+    expect(getMemFill(ROW_W.id)?.ended).toBe(true);
+    expect(getMemFill(ROW_W.id)?.prefetched).toBe(true);
+    expect(calls.length).toBe(1);
+  });
+
+  it("(k) 预取请求(prefetch=1)判官判死 ⇒ 显式失败,不切渐进、不登记缓存", async () => {
+    htmlPayload = true;
+    const src = await resolveTranscodeInput({}, ROW_W, { buffering: true, prefetch: true });
+    expect(src).toBeNull();
+    expect(getCachedPlayability(ROW_W.id)).toBe("unplayable");
+    expect(prefetchHit(ROW_W.id)).toBeNull();
+    expect(calls.length).toBe(1);
+  });
+
+  it("(l) 预取宽限到期 ⇒ 显式失败不切渐进,共享填充不被取消", async () => {
+    blockFirst = true;
+    const fill = startMemFill(ROW_W.id)!;
+    fill.startedAt = Date.now() - 200_000; // 超过默认 120s 宽限
+    const p = resolveTranscodeInput({}, ROW_W, { buffering: true, prefetch: true });
+    await waitFor(() => calls.length === 1);
+    const src = await p;
+    expect(src).toBeNull();
+    expect(getMemFill(ROW_W.id)?.error).toBeFalsy();
+    releaseFirst();
+    await waitFor(() => getMemFill(ROW_W.id)?.ended === true);
+  });
+
+  it("(m) 手动请求撞上在途预取填充:保持 8s/6s 渐进,同一份填充不二次下载", async () => {
+    process.env.STREAM_BUFFER_HEAD_WAIT_MS = "60";
+    blockFirst = true;
+    const pPrefetch = resolveTranscodeInput({}, ROW_W, { buffering: true, prefetch: true });
+    await waitFor(() => calls.length === 1);
+    const t0 = Date.now();
+    const srcManual = await resolveTranscodeInput({}, ROW_W, { buffering: true });
+    expect(Date.now() - t0).toBeLessThan(2000);
+    expect(srcManual?.source).toContain("/rest/membuf/");
+    expect(getMemFill(ROW_W.id)?.ended).toBe(false);
+    expect(calls.length).toBe(1);
+    releaseFirst();
+    const srcPrefetch = await pPrefetch;
+    expect(srcPrefetch?.source).toContain("/rest/membuf/");
+    expect(getMemFill(ROW_W.id)?.ended).toBe(true);
+    expect(calls.length).toBe(1);
   });
 
   it("(h) 播放路径判官:1KB 装不下 200s ⇒ too-small-hard 硬判死(2026-10-27,不再弱信号回退直通)", async () => {

@@ -477,6 +477,7 @@ const bufferSettings = reactive({
   playbackDeadlineSec: 25,
   prefetchStallSec: 10,
   prefetchDeadlineSec: 25,
+  prefetchGraceSec: 120,
 });
 
 // ---- 起播 TTFB 金丝雀探针(默认关;settings 存储,即存即切;开启需先钉死一首网络源歌曲) ----
@@ -1546,7 +1547,7 @@ async function loadBufferSettings(): Promise<void> {
   try {
     const r = await api.get("/rest/api/v1/playback-sources/buffer-settings");
     if (r.data?.settings) Object.assign(bufferSettings, r.data.settings);
-  } catch { /* 旧版本无此端点:保持默认 15/25/10/25 */ }
+  } catch { /* 旧版本无此端点:保持默认 15/25/10/25/120 */ }
 }
 
 /** 整曲缓冲/预取候选超时保存(合并语义;后端 clamp 后返回生效值)。 */

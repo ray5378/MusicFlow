@@ -119,6 +119,11 @@
         <el-input-number v-model="bufferSettings.prefetchDeadlineSec" :min="5" :max="600" :step="1" size="small" controls-position="right" />
         <span class="field-hint">{{ t('admin.plugins.bufferPrefetchDeadlineHint') }}</span>
       </div>
+      <div class="mf-media-row">
+        <span class="mf-media-label">{{ t('admin.plugins.bufferPrefetchGrace') }}</span>
+        <el-input-number v-model="bufferSettings.prefetchGraceSec" :min="10" :max="600" :step="1" size="small" controls-position="right" />
+        <span class="field-hint">{{ t('admin.plugins.bufferPrefetchGraceHint') }}</span>
+      </div>
     </div>
   </el-card>
 

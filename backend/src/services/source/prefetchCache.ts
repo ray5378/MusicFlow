@@ -79,7 +79,7 @@ import {
   STREAM_BUFFER_MAX_FILE_MB,
   type MemFill,
 } from "./bufferedFetch.js";
-import { getPrefetchCandidateTimeoutsMs } from "./streamBufferConfig.js";
+import { getPrefetchCandidateTimeoutsMs, getPrefetchGraceMs } from "./streamBufferConfig.js";
 import { peekUpcomingPositions, type QueuePeekSource } from "../player/preProbeScheduler.js";
 import { getPrefetchSettings } from "./prefetchConfig.js";
 
@@ -94,7 +94,7 @@ const MB = 1024 * 1024;
 
 /** 向前预取几首。1 = 只预取下一首（2026-12-16 用户拍板默认改 1）。 */
 export const PREFETCH_LOOKAHEAD = 1;
-/** 单次预取的**总取流时长硬顶**（ms）。放宽到 120s：后台跑，用户感知不到。 */
+/** 预取宽限等待默认值（ms，文档默认；运行时真源为 Web「媒体获取」页 prefetchGraceSec，默认 120s）。 */
 export const PREFETCH_DEADLINE_MS = 120_000;
 /** 单次预取的停摆判据（ms）。天翼是「慢但不停」，10s 太激进 —— 它不是停摆，只是慢。 */
 export const PREFETCH_STALL_MS = 30_000;
@@ -331,8 +331,10 @@ function prefetchMaxFileBytes(): number {
 // 真源在 prefetchConfig.ts(getPluginConfig("core-prefetch"));下面的 getter 只是把秒/KB
 // 换算成本模块使用的毫秒/字节。模块常量降级为**文档默认值**。
 
-function prefetchDeadlineMs(): number {
-  return getPrefetchSettings().deadlineSec * 1000;
+// 2026-12-23:预取任务总宽限改读 Web「媒体获取」页新设置 prefetchGraceSec(默认 120s);
+// 旧 core-prefetch.deadlineSec 不再作为独立等待口径(仅保留兼容字段,不参与本模块等待)。
+function prefetchGraceMs(): number {
+  return getPrefetchGraceMs();
 }
 function prefetchStallMs(): number {
   return getPrefetchSettings().stallSec * 1000;
@@ -892,7 +894,7 @@ async function doPrefetch(songId: string, bucketId: string = DEFAULT_PREFETCH_BU
 
   // 自带 AbortController + 兜底计时器：预取没人会 abort 它，不能泄漏。
   const ctrl = new AbortController();
-  const guard = setTimeout(() => ctrl.abort(), prefetchDeadlineMs() + PREFETCH_GUARD_GRACE_MS);
+  const guard = setTimeout(() => ctrl.abort(), prefetchGraceMs() + PREFETCH_GUARD_GRACE_MS);
   // 真拿到完整字节并过了判官的候选（按 id 去重：too-small 的候选会被重试一次，
   // 不能用自增计数，否则「全候选判死」的判断会算重）。
   const evaluatedIds = new Set<string>();
@@ -913,6 +915,7 @@ async function doPrefetch(songId: string, bucketId: string = DEFAULT_PREFETCH_BU
 
   /** 抓一个候选并判定/登记。ok = 已登记；dead = 内容判死；toosmall = 可重试；skip = 闸门/取流失败。 */
   const attempt = async (cand: any): Promise<"ok" | "dead" | "toosmall" | "skip"> => {
+    if (ctrl.signal.aborted) return "skip"; // 预取宽限已到期:静默放弃,不再试后续候选
     // 闸门 4：超单文件上限必然 too-big，白取一趟（每个候选各判一次）。
     const csize = typeof cand.size === "number" && cand.size > 0 ? cand.size : 0;
     if (csize > prefetchMaxFileBytes()) return "skip";
@@ -970,7 +973,8 @@ async function doPrefetch(songId: string, bucketId: string = DEFAULT_PREFETCH_BU
     if (existingFill) {
       if (!existingFill.ended && !existingFill.error) {
         // 冷路径(或其它请求)正在填同一首:等它结束(有界),绝不并行起第二份上游。
-        await waitFillSettled(existingFill, prefetchDeadlineMs(), ctrl.signal);
+        await waitFillSettled(existingFill, prefetchGraceMs(), ctrl.signal);
+        if (ctrl.signal.aborted) return "skip";
       }
       // 只有登记 token 仍存活才算可复用;释放/驱逐后的陈旧完成条目先摘除再重新填。
       if (existingFill.ended && existingFill.readyToken && peekMemStream(existingFill.readyToken)) {
@@ -1128,12 +1132,14 @@ async function doPrefetch(songId: string, bucketId: string = DEFAULT_PREFETCH_BU
   try {
     // 第一轮：候选链按原顺序（首选 + 组内其他网络源），too-small 先挂起。
     for (const cand of candidates) {
+      if (ctrl.signal.aborted) break;
       const out = await attempt(cand);
       if (out === "ok") return;
       if (out === "toosmall") tooSmallRetry.push(cand);
     }
     // 第二轮：其他源都没成，too-small 的候选再抓一次（只此一次）。
     for (const cand of tooSmallRetry) {
+      if (ctrl.signal.aborted) break;
       const out = await attempt(cand);
       if (out === "ok") return;
       if (out === "dead") {
@@ -1155,6 +1161,10 @@ async function doPrefetch(songId: string, bucketId: string = DEFAULT_PREFETCH_BU
     if (deadIds.size > 0 && deadIds.size === evaluatedIds.size && evaluatedIds.size === candidates.length && songId !== resolvedId) {
       sf?.markUnplayable(songId);
       log.info(`[prefetch] ${songId} 全部 ${candidates.length} 个候选源均判死 ⇒ 记队列行负缓存（跳下一首）`);
+      return;
+    }
+    if (ctrl.signal.aborted) {
+      log.info(`[prefetch] bucket=${bucketId} ${songId} 预取宽限等待到期 ⇒ 静默放弃本任务(不写可播性负缓存)`);
       return;
     }
     // P1-7 三态日志的「失败」态：到这儿说明没有任何候选登记成功（每个候选的失败原因

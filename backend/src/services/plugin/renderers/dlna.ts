@@ -45,21 +45,9 @@ export const dlnaRendererManifest: PluginManifest = {
   protocols: ["dlna"],
   playerCapabilities: ["play", "pause", "seek", "volume", "next_previous"],
   defaultEnabled: true,
-  // 插件详情弹窗的配置表单完全由 configSchema 驱动(前端零改动)。
-  // 2026-10-21:默认关闭「大文件直通」—— 网络源先整曲缓冲,完整性判官(试听/
-  // 截断)才能拿到整首字节;需要更快的首字节时用户可在这里手动打开。
-  configSchema: [
-    {
-      key: "largeFileDirect",
-      label: "大文件直通（仅 DLNA）",
-      type: "switch",
-      default: false,
-      help:
-        "默认关闭：网络源先整曲下载到内存，可判定试听/截断文件，且起播后不受上游抖动影响。" +
-        "开启后，已知大小超过 20MB 的歌曲会跳过整曲缓冲直接播放（首字节更快，但会错过完整性判定）；" +
-        "仅影响 DLNA 投屏，不影响客户端 / AirPlay 出流。",
-    },
-  ],
+  // 2026-12-23 用户拍板:移除「大文件直通」配置项(DLNA 与其他链路统一走内存先缓存),
+  // configSchema 为空 ⇒ 插件列表不再显示「配置」按钮,详情弹窗也不再渲染配置表单。
+  configSchema: [],
   // 插件侧 i18n 字典:默认文案即中文,故 zh 省略、只补 en。前端按当前界面语言取用。
   i18n: {
     en: {
@@ -79,14 +67,7 @@ This plugin is the adapter between MA's device ledger and the MusicFlow player p
 - With MA not configured, no devices are listed and the player page stays empty — configure the MA renderer backend plugin first;
 - Device management (enable/disable, delete, rename) goes through the protocol-neutral \`/v1/peers/:peerId\` endpoints;
 - One DLNA-specific endpoint is kept: \`POST /v1/dlna/stream-url\` mints a token for an unauthenticated \`/rest/dlna/stream/<token>\` URL, used by the **Flutter client** after its own SSDP discovery, for receivers that cannot carry Subsonic auth parameters while pulling the stream;
-- The only option is "Large-file direct streaming (DLNA only)", **off by default**: network sources are fully buffered first so preview/truncated files can be detected.`,
-      fields: {
-        largeFileDirect: {
-          label: "Large-file direct streaming (DLNA only)",
-          help:
-            "Off by default: network sources are fully buffered first, so preview/truncated files can be judged and playback is immune to upstream jitter. When on, songs known to exceed 20MB skip the whole-song buffer (faster first byte, but no integrity check). DLNA casts only — client/AirPlay streaming is unaffected.",
-        },
-      },
+- Network sources on all playback paths (including DLNA) are uniformly buffered in memory first; there is no large-file direct-streaming option.`,
     },
   },
   documentation: `### 功能介绍
@@ -101,7 +82,7 @@ This plugin is the adapter between MA's device ledger and the MusicFlow player p
 - 未配置 MA 时不输出任何设备、播放器页为空，请先到「Music Assistant 渲染后端」插件填写地址与 Token；
 - 设备的启用/禁用、删除、改名走协议中立的 \`/v1/peers/:peerId\` 端点；
 - 保留了一条 DLNA 专属端点 \`POST /v1/dlna/stream-url\`：为 \`/rest/dlna/stream/<token>\` 签发免鉴权流地址，供 **Flutter 客户端**自己做 SSDP 发现后投屏（部分接收端拉流时带不了 Subsonic 的 u/t/s 参数）；
-- 唯一选项是「大文件直连（仅 DLNA）」，**默认关闭**：网络源先完整缓冲，才能识别预览/截断文件。`,
+- 所有播放链路（含 DLNA）的网络源统一先走内存缓存路径，不再提供大文件直通选项。`,
 };
 
 export const dlnaRendererPlugin: RendererPlugin = {

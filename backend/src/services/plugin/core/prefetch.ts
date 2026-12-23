@@ -23,7 +23,7 @@ export const prefetchManifest: PluginManifest = {
   version: "1.0.0",
   type: "core",
   description:
-    "下一首歌曲的内存预取与完整性判官:切歌前把下一首整曲取进内存(五道闸门、组内换源),并在登记/出流前用整曲字节判定试听片段、假成功、标签身份矛盾与截断(时长绝对差:元数据默认 8 秒、码率推算默认 15 秒;有标签时强校验标题+歌手,专辑不强制)。本插件提供全部可调参数,预取与判官逻辑本身在核心,强制启用不可停用。",
+    "下一首歌曲的内存预取与完整性判官:切歌前把下一首整曲取进内存(五道闸门、组内换源),并在登记/出流前用整曲字节判定试听片段、假成功、标签身份矛盾与截断(时长绝对差:元数据默认 8 秒、码率推算默认 15 秒;有标签时强校验标题+歌手,专辑不强制)。本插件提供判官与预取调度参数;预取宽限等待在「媒体获取」页单独配置(默认 120 秒)。预取与判官逻辑本身在核心,强制启用不可停用。",
   capabilities: ["prefetchJudge"],
   defaultEnabled: true,
   configSchema: [
@@ -47,13 +47,6 @@ export const prefetchManifest: PluginManifest = {
       type: "number",
       default: 0.5,
       help: "预取最多占用全局缓冲预算的比例(0.1-1),余量留给正在播放的那首。默认 0.5",
-    },
-    {
-      key: "deadlineSec",
-      label: "单曲预取超时(秒)",
-      type: "number",
-      default: 120,
-      help: "单首后台预取的总取流时长上限(10-600 秒),超过即放弃本次预取。默认 120",
     },
     {
       key: "stallSec",
@@ -129,10 +122,6 @@ export const prefetchManifest: PluginManifest = {
         budgetRatio: {
           label: "Budget ratio",
           help: "Maximum share of the global buffer budget prefetch may use (0.1-1); the rest is left for the currently playing song. Default 0.5.",
-        },
-        deadlineSec: {
-          label: "Prefetch deadline (seconds)",
-          help: "Total fetch time limit for one background prefetch (10-600s). Default 120.",
         },
         stallSec: {
           label: "Prefetch stall limit (seconds)",

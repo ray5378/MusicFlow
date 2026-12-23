@@ -114,18 +114,17 @@ beforeEach(() => {
 });
 
 describe("DLNA 渲染器插件 manifest(适配层契约,不是设备实现)", () => {
-  it("id/type/capabilities 与「默认开启、仅大文件直通一个开关」约定", () => {
+  it("id/type/capabilities 与「默认开启、无配置项」约定", () => {
     expect(DLNA_RENDERER_ID).toBe("dlna-renderer");
     expect(dlnaRendererManifest.id).toBe("dlna-renderer");
     expect(dlnaRendererManifest.type).toBe("renderer");
     expect(dlnaRendererManifest.capabilities).toEqual(["renderer"]);
     expect(dlnaRendererManifest.defaultEnabled).toBe(true);
-    // 2026-10-21:插件详情弹窗新增「大文件直通(仅 DLNA)」开关,默认关闭。
-    expect(dlnaRendererManifest.configSchema).toHaveLength(1);
-    const field = dlnaRendererManifest.configSchema[0];
-    expect(field.key).toBe("largeFileDirect");
-    expect(field.type).toBe("switch");
-    expect(field.default).toBe(false);
+    // 2026-12-23:移除「大文件直通」配置项,所有链路统一走内存先缓存;
+    // configSchema 为空 ⇒ 前端插件列表不再出现「配置」按钮。
+    expect(dlnaRendererManifest.configSchema ?? []).toHaveLength(0);
+    expect(dlnaRendererManifest.documentation).not.toContain("唯一选项是");
+    expect((dlnaRendererManifest.i18n as any)?.en?.documentation).not.toContain("The only option is");
     expect(dlnaRendererPlugin.manifest).toBe(dlnaRendererManifest);
   });
 

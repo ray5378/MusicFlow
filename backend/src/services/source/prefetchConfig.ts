@@ -30,7 +30,10 @@ export interface PrefetchSettings {
   concurrency: number;
   /** 预算闸门系数:在途 + 预估 > 全局预算 × 本系数 ⇒ 放弃(给正在播的那条留份额)。 */
   budgetRatio: number;
-  /** 单次预取总取流时长硬顶(秒)。 */
+  /**
+   * @deprecated 2026-12-23 起预取总宽限改读 Web「媒体获取」页 `stream.buffer.settings.prefetchGraceSec`
+   * (默认 120s);本字段仅保留兼容旧配置/迁移测试,不再参与预取等待口径,也不再出现在插件表单。
+   */
   deadlineSec: number;
   /** 单次预取停摆判据(秒)。 */
   stallSec: number;
@@ -67,6 +70,7 @@ export const PREFETCH_NUM_SPECS: Record<string, NumSpec> = {
   lookahead: { min: 1, max: 5, def: 1, int: true },
   concurrency: { min: 1, max: 4, def: 1, int: true },
   budgetRatio: { min: 0.1, max: 1, def: 0.5 },
+  // 兼容保留:新口径是 streamBufferConfig.prefetchGraceSec(媒体获取页,默认 120s)。
   deadlineSec: { min: 10, max: 600, def: 120, int: true },
   stallSec: { min: 5, max: 300, def: 30, int: true },
   entryTtlSec: { min: 60, max: 3600, def: 600, int: true },

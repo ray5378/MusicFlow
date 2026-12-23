@@ -2,7 +2,7 @@
 // 2026-12-20 用户拍板:整张「预取与判官」卡片搬进 core-prefetch(config-only);
 //   - 插件行强制启用(不可停用,seed 把历史被关过的行拉回 1);
 //   - 旧 settings 键 prefetch.settings 一次性迁入插件 config,保留旧值;
-//   - manifest configSchema 12 字段默认值 = 文档默认(判官 8s/15s)。
+//   - manifest configSchema 11 字段默认值 = 文档默认(判官 8s/15s);预取宽限已迁至「媒体获取」页设置。
 import { describe, it, expect, beforeAll, beforeEach } from "vitest";
 import { db, initDatabase, sqlite } from "../../src/db/index.js";
 import { plugins } from "../../src/db/schema.js";
@@ -38,14 +38,15 @@ beforeEach(() => {
 });
 
 describe("core-prefetch manifest 与默认配置", () => {
-  it("manifest:core 类型 / prefetchJudge 能力 / 12 个配置字段 / 默认 8s-15s", () => {
+  it("manifest:core 类型 / prefetchJudge 能力 / 11 个配置字段 / 默认 8s-15s", () => {
     expect(prefetchManifest.id).toBe("core-prefetch");
     expect(prefetchManifest.type).toBe("core");
     expect(prefetchManifest.capabilities).toContain("prefetchJudge");
     expect(prefetchManifest.defaultEnabled).toBe(true);
     const schema = prefetchManifest.configSchema;
-    expect(schema).toHaveLength(12);
+    expect(schema).toHaveLength(11);
     const byKey = Object.fromEntries(schema.map((f) => [f.key, f]));
+    expect(byKey.deadlineSec).toBeUndefined(); // 已迁至「媒体获取」页「预取宽限等待」
     expect(byKey.integrityEnabled.type).toBe("switch");
     expect(byKey.integrityEnabled.default).toBe(true);
     expect(byKey.integrityDeltaSec.default).toBe(8);
@@ -55,7 +56,7 @@ describe("core-prefetch manifest 与默认配置", () => {
     expect(prefetchManifest.i18n?.en?.fields).toBeTruthy();
   });
 
-  it("seed 后插件行 enabled=1,config 为空(缺省走 env/默认),生效值为 12 字段默认", () => {
+  it("seed 后插件行 enabled=1,config 为空(缺省走 env/默认),生效值为 11 字段默认", () => {
     const row = coreRow();
     expect(row).toBeTruthy();
     expect(row.enabled).toBe(1);

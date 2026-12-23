@@ -3,6 +3,7 @@
 // 2026-12-23 用户拍板:
 //   - 播放整曲缓冲(冷路径 / 播放路径):停摆 15s、总时长 25s;
 //   - 预取候选(后台预取逐个候选):停摆 10s、总时长 25s;
+//   - 预取宽限等待(预取任务总宽限):默认 120s(只作用于预取链路,不影响普通播放 8s/6s);
 //   - WebDAV 源保持 v5.3.6 已上线的 30s 停摆 / 120s 总时长(不在此处配置);
 //   - **不做 env 覆盖优先**:新增 Web 前端「媒体获取」页设置项作为配置真源,即存即生效。
 //     仅当设置项从未保存过时,才回落到旧 env(兼容部署期注入与既有测试),一旦 UI 保存过
@@ -26,6 +27,8 @@ export interface StreamBufferSettings {
   prefetchStallSec: number;
   /** 预取单候选取流(在线源)总取流时长硬顶(秒)。默认 25。 */
   prefetchDeadlineSec: number;
+  /** 预取宽限等待(秒):预取任务总宽限,覆盖候选尝试/换源/等待同曲填充落地与判官。默认 120。 */
+  prefetchGraceSec: number;
 }
 
 interface NumSpec {
@@ -42,6 +45,7 @@ export const STREAM_BUFFER_NUM_SPECS: Record<keyof StreamBufferSettings, NumSpec
   playbackDeadlineSec: { min: 5, max: 600, def: 25, legacyEnvMs: "STREAM_BUFFER_TIMEOUT_MS" },
   prefetchStallSec: { min: 2, max: 300, def: 10 },
   prefetchDeadlineSec: { min: 5, max: 600, def: 25 },
+  prefetchGraceSec: { min: 10, max: 600, def: 120 },
 };
 
 const KEYS = Object.keys(STREAM_BUFFER_NUM_SPECS) as Array<keyof StreamBufferSettings>;
@@ -139,4 +143,13 @@ export function getPrefetchCandidateTimeoutsMs(): { stallMs: number; deadlineMs:
     stallMs: resolveMs("prefetchStallSec", saved),
     deadlineMs: resolveMs("prefetchDeadlineSec", saved),
   };
+}
+
+/**
+ * 预取宽限等待(毫秒):预取任务总宽限,默认 120s。
+ * 只用于预取链路(后台预取任务 / `/rest/stream?prefetch=1`),不影响普通播放的 8s/6s 有界等待。
+ */
+export function getPrefetchGraceMs(): number {
+  const saved = readSaved();
+  return resolveMs("prefetchGraceSec", saved);
 }

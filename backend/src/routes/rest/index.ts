@@ -39,6 +39,7 @@ import { findFallbackStream, resolveRemoteStreamUrl, markUnplayable, clearDeadPe
 import { resolvePreferredSong } from "../../services/source/preferredSource.js";
 // 出流与后台预取**共用同一份**源解析推导(见 services/source/networkInput.ts 文件头)。
 import { resolveLocalFilePath, resolveNetworkInput, getWebDAVUrl, isWebDAVSourceSong } from "../../services/source/networkInput.js";
+import { getPrefetchGraceMs } from "../../services/source/streamBufferConfig.js";
 import { isStreamSourceAllowed } from "../../services/source/online/streamSourcePriority.js";
 import { parseSongPath } from "../../utils/localSourceProbe.js";
 // 方案A(2026-12-11)：渐进填充容器。这里**静态**导入两个同步入口 —— 路由必须在
@@ -50,7 +51,6 @@ import {
   appendMemFill,
   bufferedInFlightBytes,
   claimFillDriver,
-  discardMemFill,
   finishMemFill,
   getMemFill,
   getMemFillByToken,
@@ -2488,13 +2488,12 @@ async function serveFlowQueue(
 //   - dead / stalled / error ⇒ 返回 null ⇒ 调用方显式失败(客户端走既有跳歌/重试,不发僵尸 200)。
 // opts.buffering === false 跳过缓冲:seek 重拉(timeOffset>0)走 rawStreamCache 缓存路径更省;
 // flow 连续流逐曲解析,串行整曲下载会拖垮过渡延迟 —— 均由调用方显式传入。
-// opts.largeFileDirect === true 允许「大文件直通」(2026-10-21):**只有 DLNA 投屏**
-// 会按 DLNA 渲染器插件里的开关传 true;HTTP /rest/stream 与 AirPlay 一律不传
-// (默认 false = 全部整曲缓冲),避免插件里的设置意外影响其它通道。
+// 2026-12-23 用户拍板:删除 DLNA「大文件直通」例外,所有链路(含 DLNA 投屏)
+// 网络源统一走内存先缓存路径,不再按大小跳过整曲缓冲/完整性判官。
 export async function resolveTranscodeInput(
   c: any,
   song: any,
-  opts?: { buffering?: boolean; largeFileDirect?: boolean },
+  opts?: { buffering?: boolean; prefetch?: boolean },
 ): Promise<{ source: string; headers?: Record<string, string> } | null> {
   // ① 后台预取命中 ⇒ 直接内存回环供流(零上游)。
   //    放在**最前面**:命中时连源解析(DB 读 media_sources / 空直链的兜底解析,后者可能带
@@ -2534,16 +2533,14 @@ export async function resolveTranscodeInput(
       net.url,
       net.headers,
       c,
-      song.size,
       song.duration,
-      opts?.largeFileDirect === true,
       { title: song.title, artist: song.artist, album: song.album },
       isWebDAVSourceSong(song),
+      opts?.prefetch === true,
     );
     if (buffered === null) return null; // 显式失败 ⇒ 调用方 fail,客户端走既有跳歌/重试
     if (buffered) return buffered;      // membuf 回环 URL(整曲或渐进填充)
-    // undefined 仅剩两种情况:① buffering===false(seek/flow 主动跳过);
-    // ② DLNA 插件显式开启「大文件直通」且已知总大小超阈值(运维/插件 opt-in)。
+    // 仅 buffering===false(seek/flow 主动跳过)才会落到下面的 raw 直通。
   }
   return { source: loopbackRawStreamUrl(net.url, net.headers) };
 }
@@ -2585,44 +2582,10 @@ export function headWaitCeilingMs(sizeKnown: boolean): number {
   return sizeKnown ? STREAM_BUFFER_HEAD_WAIT_MS : STREAM_BUFFER_HEAD_WAIT_UNKNOWN_MS;
 }
 
-/**
- * 冷路径整曲缓冲的**大小跳过阈值**(MB,2026-10-21 最终口径:**默认关闭**)。
- *
- * 背景:上一版(v4.6.63)默认 20MB 直通,实测与用户目标冲突 ——
- *   ① 直通会跳过「完整音源」，而完整性判官(试听/截断)必须拿到整首字节才能判；
- *   ② 快源(WebDAV 实测 20MB/s 级)大文件其实 1~2s 就能缓冲完，直通反而失去
- *      「起播后不受上游抖动影响」的稳定性；
- *   ③ 音量为归一与直通无关(实测直通曲的 ffmpeg 仍带 loudnorm)，但用户要求
- *      默认全缓冲 + 可手动开启，故阈值保留、默认 0(关闭)。
- *
- * 现在的语义:
- *   - **默认全缓冲**(0~100MB，100MB 是 `fetchWholeSongBuffered` 的单文件硬顶)；
- *   - 只有 DLNA 渲染器插件的详情弹窗里把「大文件直通」开关打开(`largeFileDirect`),
- *     且本次出流是 **DLNA 链路**(`resolveTranscodeInput` 的 `largeFileDirect` 入参)
- *     时，才对「已知大小 > 20MB」的曲目跳过整曲缓冲；
- *   - env `STREAM_BUFFER_SKIP_OVER_MB` 仍可覆盖(运维/测试):显式 0 = 关闭，
- *     正数 = 该 MB 阈值(仍需 DLNA 开关+链路同时满足)。
- *   - 预取命中不受影响(命中时第 ① 步就返回了)。
- */
-export const STREAM_BUFFER_SKIP_OVER_MB = 20;
 const MB_BYTES = 1024 * 1024;
 
 /**
- * 生效阈值(字节)。0 = 不做大文件直通(默认)。
- * @param pluginEnabled DLNA 渲染器插件里的开关是否为开(只有 true 才启用阈值)
- */
-export function streamBufferSkipOverBytes(pluginEnabled: boolean = false): number {
-  // env 是运维覆盖:显式给了就按 env(0 = 强制关闭)。
-  const raw = process.env.STREAM_BUFFER_SKIP_OVER_MB;
-  if (raw !== undefined && raw !== "") {
-    const n = Number(raw);
-    if (Number.isFinite(n) && n >= 0) return n > 0 ? Math.floor(n * MB_BYTES) : 0;
-  }
-  return pluginEnabled ? Math.floor(STREAM_BUFFER_SKIP_OVER_MB * MB_BYTES) : 0;
-}
-
-/**
- * 整曲内存缓冲(网络源共用入口,WEBDAV 与插件/在线源同享)。
+ * 整曲内存缓冲(网络源共用入口,WEBDAV / SMB 与插件在线源同享;所有链路统一先缓存)。
  * batch44(D):取流失败不走「快速失败」,而是**挂起本请求**进入长窗口自动重试
  * (前 1 分钟每 10s → 之后每 60s → 总窗口 30min,常量化可配;同曲并发请求
  * single-flight 共享同一循环;窗口内恢复 ⇒ 立即整曲缓冲正常供流,耗尽 ⇒ 显式失败)。
@@ -2636,44 +2599,25 @@ export function streamBufferSkipOverBytes(pluginEnabled: boolean = false): numbe
  *   b. **冷播放搭车**:同一首(解析后 id)有预取正在飞时,不起第二份下载,等这一份
  *      落地(有界)—— 带宽是共享资源,双跑只会两边都变慢,还双倍占 membuf。
  *   - 成功  → { source: membuf 回环 URL };
- *   - 明确失败(dead/stalled/error)→ null ⇒ 调用方显式失败;
- *   - 回退类(too-big/budget/timeout/上界到期/投影早退)→ undefined ⇒ 调用方落回
- *     loopbackRawStreamUrl 直通。
+ *   - 明确失败(dead/stalled/error/判官判死)→ null ⇒ 调用方显式失败;
+ *   - 普通播放:8s/6s 有界等待到期/投影早退 ⇒ 返回同一份填充的渐进地址(不直通);
+ *   - 预取链路(`prefetch=1`):宽限等待整曲+判官通过才返回内存地址,不切渐进,到期/失败显式失败。
  */
 async function bufferNetworkSource(
   songId: string,
   url: string,
   headers: Record<string, string>,
   c: any,
-  sizeHint?: number,
   expectedSec?: number,
-  allowLargeFileDirect: boolean = false,
   want?: { title?: string | null; artist?: string | null; album?: string | null },
   webdav: boolean = false,
+  prefetch: boolean = false,
 ): Promise<{ source: string } | null | undefined> {
   // D：换源闸门验证通过时已登记内存 buffer（含按 song.id 索引）⇒ 直接复用，不再二次下载。
   const preHit = prefetchHit(songId);
   if (preHit) {
     log.info(`[membuf] ${songId} 换源闸门已验证登记字节 → 复用内存回环(未起第二份下载)`);
     return { source: preHit };
-  }
-
-  // ---- 2026-10-21:大文件直通(默认关闭,仅 DLNA 开关+DLNA 链路同时满足)----
-  // 这是唯一保留的显式直通例外(插件开关 opt-in,不是冷路径超时回退)。
-  let skipOver = 0;
-  if (allowLargeFileDirect) {
-    const { getPluginConfig } = await import("../../plugins/registry.js");
-    const { DLNA_RENDERER_ID } = await import("../../services/plugin/renderers/dlna.js");
-    const pluginOn = getPluginConfig(DLNA_RENDERER_ID)?.largeFileDirect === true;
-    skipOver = streamBufferSkipOverBytes(pluginOn);
-  }
-  const hint = typeof sizeHint === "number" && sizeHint > 0 ? sizeHint : 0;
-  if (skipOver > 0 && hint > skipOver) {
-    log.info(
-      `[membuf] ${songId} 已知 ${(hint / MB_BYTES).toFixed(1)}MB > ${(skipOver / MB_BYTES).toFixed(0)}MB 阈值` +
-        ` ⇒ 跳过整曲缓冲,直接直通(首字节优先,DLNA 插件开关已开)`,
-    );
-    return undefined;
   }
 
   // ---- 冷路径(2026-12-23 P2):单曲单次上游读取 + 渐进内存流,永不直通 ----
@@ -2700,10 +2644,11 @@ async function bufferNetworkSource(
       log.warn(`[membuf] ${songId} 并发填充已满 ⇒ 拒绝新填充(显式失败)`);
       return null;
     }
-    driveFillOnce(fill, { url, headers, webdav, expectedSec, want });
+    if (prefetch) fill.prefetched = true;
+    driveFillOnce(fill, { url, headers, webdav, expectedSec, want, prefetch });
   } else if (claimFillDriver(fill)) {
     // 已有条目但没有驱动器(极端兜底):补一个驱动器,仍复用同一份填充。
-    void driveSongMemFill(fill, { url, headers, webdav, expectedSec, want }).catch(() => {});
+    void driveSongMemFill(fill, { url, headers, webdav, expectedSec, want, prefetch }).catch(() => {});
   }
 
   if (fill.error) {
@@ -2716,19 +2661,30 @@ async function bufferNetworkSource(
     return { source: `${loopbackBase()}/rest/membuf/${tok}` };
   }
 
+  // 预取链路(`prefetch=1`):宽限等待整曲+判官通过,不切渐进;到期/失败显式失败。
+  if (prefetch) {
+    const pOutcome = await waitFillForPrefetch(fill);
+    if (pOutcome === "error" || fill.error) {
+      log.warn(`[membuf] ${songId} 预取填充失败 reason=${fill.error} ⇒ 显式失败(不切渐进/不回退直通)`);
+      return null;
+    }
+    if (pOutcome === "ended" || fill.ended) {
+      const tok = fill.readyToken || fill.token;
+      log.info(`[membuf] ${songId} 预取整曲完成 ${fill.received}B → 内存回环供流(判官已通过)`);
+      return { source: `${loopbackBase()}/rest/membuf/${tok}` };
+    }
+    log.info(
+      `[membuf] ${songId} 预取宽限等待到期(已收 ${fill.received}B${fill.total ? `/${fill.total}` : ""})` +
+        ` ⇒ 显式失败(不切渐进/不回退直通)`,
+    );
+    return null;
+  }
+
   // 有界等待:优先整曲(已知 8s / 未知 6s),投影早退立即切渐进。
-  const outcome = await waitFillBounded(fill, Date.now(), skipOver);
+  const outcome = await waitFillBounded(fill, Date.now());
   if (outcome === "error") {
     log.warn(`[membuf] ${songId} 填充失败 reason=${fill.error} ⇒ 显式失败(不回退直通)`);
     return null;
-  }
-  if (outcome === "large-direct") {
-    // DLNA 显式大文件直通:放弃本填充(避免与直通重复下载),返回 undefined 走既有直通。
-    discardMemFill(fill, "large-file-direct");
-    log.info(
-      `[membuf] ${songId} 上游总大小超大文件直通阈值 ⇒ 放弃填充,改走直通(DLNA 插件开关已开)`,
-    );
-    return undefined;
   }
   if (fill.error) {
     log.warn(`[membuf] ${songId} 填充失败 reason=${fill.error} ⇒ 显式失败(不回退直通)`);
@@ -2748,24 +2704,49 @@ async function bufferNetworkSource(
 }
 
 /**
+ * 预取链路的宽限等待:等同一份 MemFill 整曲完成并过判官(fill.ended)或失败(fill.error)。
+ * 不使用 8s/6s 有界等待、不做投影早退、不返回渐进地址;宽限从 fill.startedAt 起算,
+ * 到期返回 timeout(调用方显式失败,不切渐进)。不取消共享填充(其他请求可能仍在用)。
+ */
+async function waitFillForPrefetch(fill: MemFill): Promise<"ended" | "error" | "timeout"> {
+  const graceMs = getPrefetchGraceMs();
+  const deadline = fill.startedAt + graceMs;
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = (v: "ended" | "error" | "timeout") => {
+      if (done) return;
+      done = true;
+      clearInterval(tick);
+      resolve(v);
+    };
+    const check = () => {
+      if (fill.error) return finish("error");
+      if (fill.ended) return finish("ended");
+      if (Date.now() >= deadline) return finish("timeout");
+    };
+    const tick = setInterval(check, 100);
+    (tick as any).unref?.();
+    check();
+  });
+}
+
+/**
  * 冷路径的**填充感知有界等待**(2026-12-23 P2):
  *   - ended   : 整曲已在内存(判官通过并登记)⇒ 调用方返回完整内存条目;
  *   - error   : 填充失败(取流/判官/清扫标死)⇒ 显式失败,不回退直通;
  *   - projection : 投影早退(观测 ≥1.2s 且 ≥256KB,推算整曲超上界)⇒ 立即切渐进;
- *   - timeout : 固定上界到期(已知 8s / 未知 6s,env 可钳 ≤8000)⇒ 切渐进;
- *   - large-direct : DLNA 显式大文件直通阈值命中 ⇒ 放弃填充走既有直通。
+ *   - timeout : 固定上界到期(已知 8s / 未知 6s,env 可钳 ≤8000)⇒ 切渐进。
  * 等待期间只观察同一份 MemFill 的进度(收到的字节/总大小),不取消、不重启填充:
  * 即使本请求切渐进或客户端断开,填充仍在后台继续(驱动器未绑定请求 signal)。
  */
 async function waitFillBounded(
   fill: MemFill,
   startedAt: number,
-  skipOverBytes: number = 0,
-): Promise<"ended" | "error" | "projection" | "timeout" | "large-direct"> {
+): Promise<"ended" | "error" | "projection" | "timeout"> {
   const { shouldBailEarly, PROJECTION_TICK_MS } = await import("../../services/source/bufferedFetch.js");
   return new Promise((resolve) => {
     let done = false;
-    const finish = (v: "ended" | "error" | "projection" | "timeout" | "large-direct") => {
+    const finish = (v: "ended" | "error" | "projection" | "timeout") => {
       if (done) return;
       done = true;
       clearInterval(tick);
@@ -2775,13 +2756,6 @@ async function waitFillBounded(
       if (fill.error) return finish("error");
       if (fill.ended) return finish("ended");
       const size = fill.total ?? null;
-      if (skipOverBytes > 0 && size && size > skipOverBytes) {
-        log.info(
-          `[membuf] ${fill.songId} 上游总大小 ${(size / MB_BYTES).toFixed(1)}MB > ` +
-            `${(skipOverBytes / MB_BYTES).toFixed(0)}MB 阈值 ⇒ 放弃填充,立即直通`,
-        );
-        return finish("large-direct");
-      }
       const ceiling = headWaitCeilingMs(!!size);
       if (Date.now() - startedAt >= ceiling) return finish("timeout");
       const elapsedMs = Math.max(1, Date.now() - fill.startedAt);
@@ -2859,7 +2833,7 @@ restRoutes.get("/stream", permMiddleware(PERM.LIBRARY_STREAM), async (c) => {
     }
     try {
       // buffering 保持默认开:在线源先落 membuf 再出(抗上游抖动),本地源走直读分支。
-      const input = await resolveTranscodeInput(c, song, { buffering: true });
+      const input = await resolveTranscodeInput(c, song, { buffering: true, prefetch });
       if (!input) return c.json(fail(0, "No playable stream"));
       noteStreamPlay();
       return await serveRawSong(c, song, input);
@@ -2877,7 +2851,7 @@ restRoutes.get("/stream", permMiddleware(PERM.LIBRARY_STREAM), async (c) => {
     sourceBitRate: song.bitRate,
   });
   if (transcode.should && transcode.format) {
-    const input = await resolveTranscodeInput(c, song, { buffering: timeOffset === 0 });
+    const input = await resolveTranscodeInput(c, song, { buffering: timeOffset === 0, prefetch });
     if (input) {
       noteStreamPlay();
       return serveTranscodedSong(c, input, {
@@ -2895,7 +2869,7 @@ restRoutes.get("/stream", permMiddleware(PERM.LIBRARY_STREAM), async (c) => {
   // Range 在实时流上无意义:一律全流 200(客户端改走 timeOffset,P2-3)。
   // 本地缺文件仍 404(与旧行为一致,避免 ffmpeg 空跑后才断流)。
   try {
-    const input = await resolveTranscodeInput(c, song, { buffering: timeOffset === 0 });
+    const input = await resolveTranscodeInput(c, song, { buffering: timeOffset === 0, prefetch });
     if (!input) return c.json(fail(0, "No playable stream"));
     if ((song.type || "local") !== "web") {
       const parsedLocal = parseSongPath(song.path);
@@ -3095,8 +3069,6 @@ async function serveCastStream(
   if (transcode.should && transcode.format) {
     const input = await resolveTranscodeInput(c, resolvedSong, {
       buffering: timeOffset === 0 || airplaySeekNeedsBuffer,
-      // 大文件直通只对 DLNA 投屏开放(插件详情弹窗开关);AirPlay 不传。
-      largeFileDirect: ctx.kind === "dlna",
     });
     if (input) {
       return serveTranscodedSong(c, input, {
@@ -3117,8 +3089,6 @@ async function serveCastStream(
     const castCodec = resolveDlnaOutput(resolvedSong.suffix);
     const input = await resolveTranscodeInput(c, resolvedSong, {
       buffering: timeOffset === 0 || airplaySeekNeedsBuffer,
-      // 同上:大文件直通仅 DLNA;AirPlay 一律全缓冲(判定覆盖完整)。
-      largeFileDirect: ctx.kind === "dlna",
     });
     if (!input) return c.text("No playable stream", 404);
     if ((resolvedSong.type || "local") !== "web") {
@@ -3520,6 +3490,8 @@ interface FillSourceOpts {
   webdav?: boolean;
   expectedSec?: number;
   want?: { title?: string | null; artist?: string | null; album?: string | null };
+  /** 预取链路(`prefetch=1`)填充:在线源用「预取候选」超时档;普通播放用播放档。 */
+  prefetch?: boolean;
 }
 
 /** 记住 songId → 登记 token：填充完成后的 Range 重连直接命中内存表。 */
@@ -3604,8 +3576,11 @@ async function driveSongMemFill(fill: MemFill, opts?: FillSourceOpts): Promise<v
         onChunk: (chunk) => bf.appendMemFill(fill, chunk),
         emittedBytes: () => fill.received,
       },
-      // WebDAV 固定 30s/120s;在线源读「播放整曲缓冲」设置(默认 15s/25s)。
-      ...(webdav ? { webdav: true } : { profile: "playback" as const }),
+      // WebDAV 固定 30s/120s;在线源普通播放读「播放整曲缓冲」(15s/25s),
+      // 预取链路(`prefetch=1`)读「预取候选」设置(10s/25s)。
+      ...(webdav
+        ? { webdav: true }
+        : { profile: (opts?.prefetch ? "prefetch" : "playback") as "prefetch" | "playback" }),
     });
     if (!r.ok) {
       log.warn(
