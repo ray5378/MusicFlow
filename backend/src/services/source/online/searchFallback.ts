@@ -142,9 +142,13 @@ type RegistryMod = {
 type OnlineIndexMod = {
   getConfiguredProvider: (id: string) => { provider: any; config: Record<string, any> } | null;
 };
+type PriorityMod = {
+  isStreamSourceAllowed: (id: string) => boolean;
+};
 
 let registryMod: Promise<RegistryMod> | null = null;
 let onlineIndexMod: Promise<OnlineIndexMod> | null = null;
+let priorityMod: Promise<PriorityMod> | null = null;
 
 function loadRegistry(): Promise<RegistryMod> {
   if (!registryMod) registryMod = import("../../../plugins/registry.js") as unknown as Promise<RegistryMod>;
@@ -153,6 +157,10 @@ function loadRegistry(): Promise<RegistryMod> {
 function loadOnlineIndex(): Promise<OnlineIndexMod> {
   if (!onlineIndexMod) onlineIndexMod = import("./index.js") as unknown as Promise<OnlineIndexMod>
   return onlineIndexMod;
+}
+function loadPriority(): Promise<PriorityMod> {
+  if (!priorityMod) priorityMod = import("./streamSourcePriority.js") as unknown as Promise<PriorityMod>;
+  return priorityMod;
 }
 
 /** 读取 core-search-fallback 的插件配置(未播种/未启用时返回 null → 走默认值)。 */
@@ -193,30 +201,43 @@ export async function runSearchWithFallback(
   let upstreamError = "";
 
   // ---------- 1. 主插件 ----------
-  const onlineIndex = await loadOnlineIndex();
-  const primary = onlineIndex.getConfiguredProvider(providerId);
-  if (!primary || typeof primary.provider.search !== "function") {
-    trace.push(`${providerId}(不可用)`);
-    return {
-      songs: [], empty: true, message: `搜索源插件不可用: ${providerId}(未配置、未启用或缺少 search 能力)`,
-      trace, source: providerId, fallbackFrom: "", transient, upstreamError: "", raw: null,
-    };
-  }
-
+  const { isStreamSourceAllowed } = await loadPriority();
+  const primaryAllowed = isStreamSourceAllowed(providerId);
   let primaryAttempt: CandidateAttempt | null = null;
-  try {
-    primaryAttempt = await callSearch({ ...primary, id: providerId }, params);
-  } catch (e) {
-    if (isBudgetError(e)) transient = true;
-    upstreamError = summarizeError(e);
-    if (!cfg.enabled || !cfg.fallbackOnError) {
-      // 不兜底(开关关着):原样把上游错误交出去,调用方仍按 502 处理。
+  if (!primaryAllowed) {
+    // 播放来源优先级列表非空时,列表外插件一律不调用(如当前只配 gmdl,lx-source 不得被搜索/匹配触发)。
+    trace.push(`${providerId}(不在播放来源优先级列表)`);
+    if (!cfg.enabled) {
       return {
-        songs: [], empty: true, message: `搜索失败: ${upstreamError}`,
-        trace, source: providerId, fallbackFrom: "", transient, upstreamError, raw: null,
+        songs: [], empty: true, message: `搜索源插件不在播放来源优先级列表: ${providerId}`,
+        trace, source: providerId, fallbackFrom: "", transient, upstreamError: "", raw: null,
       };
     }
-    trace.push(`${providerId}(${upstreamError})`);
+  } else {
+    const onlineIndex = await loadOnlineIndex();
+    const primary = onlineIndex.getConfiguredProvider(providerId);
+    if (!primary || typeof primary.provider.search !== "function") {
+      trace.push(`${providerId}(不可用)`);
+      return {
+        songs: [], empty: true, message: `搜索源插件不可用: ${providerId}(未配置、未启用或缺少 search 能力)`,
+        trace, source: providerId, fallbackFrom: "", transient, upstreamError: "", raw: null,
+      };
+    }
+
+    try {
+      primaryAttempt = await callSearch({ ...primary, id: providerId }, params);
+    } catch (e) {
+      if (isBudgetError(e)) transient = true;
+      upstreamError = summarizeError(e);
+      if (!cfg.enabled || !cfg.fallbackOnError) {
+        // 不兜底(开关关着):原样把上游错误交出去,调用方仍按 502 处理。
+        return {
+          songs: [], empty: true, message: `搜索失败: ${upstreamError}`,
+          trace, source: providerId, fallbackFrom: "", transient, upstreamError, raw: null,
+        };
+      }
+      trace.push(`${providerId}(${upstreamError})`);
+    }
   }
 
   if (primaryAttempt && !hasResults(primaryAttempt.raw)) {
@@ -299,10 +320,12 @@ async function collectFallbackCandidates(
   if (!Number.isFinite(maxCandidates) || maxCandidates <= 0) return [];
   const reg = await loadRegistry();
   const onlineIndex = await loadOnlineIndex();
+  const { isStreamSourceAllowed } = await loadPriority();
   const out: { id: string; provider: any; config: Record<string, any> }[] = [];
   for (const { manifest } of reg.getEnabledSourcePlugins()) {
     if (out.length >= maxCandidates) break;
     if (manifest.id === providerId) continue; // 本尊已试过,不自我重试
+    if (!isStreamSourceAllowed(manifest.id)) continue; // 严格按播放来源优先级列表,列表外插件不参与搜索兜底
     if (!manifest.capabilities.includes("search")) continue;
     if (!manifest.capabilities.includes("stream")) continue;
     const resolved = onlineIndex.getConfiguredProvider(manifest.id);

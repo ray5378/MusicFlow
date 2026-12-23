@@ -15,8 +15,11 @@ import { sqlite } from "../../src/db/index.js";
 import {
   getWebDAVUrl,
   isNetworkSong,
+  isWebDAVSourceSong,
   resolveLocalFilePath,
   resolveNetworkInput,
+  WEBDAV_STREAM_DEADLINE_MS,
+  WEBDAV_STREAM_STALL_MS,
 } from "../../src/services/source/networkInput.js";
 
 // 空直链 web 行的兜底解析(内部动态 import):固定成一个可断言的 URL,不碰真实插件/网络。
@@ -155,5 +158,18 @@ describe("networkInput:本地直读 vs 网络源(出流与预取共用)", () => 
 
   it("getWebDAVUrl:只取 origin(源 url 上的子路径不参与拼接)", () => {
     expect(getWebDAVUrl({ url: "http://h:8080/dav/sub" }, "/dav/a.flac")).toBe("http://h:8080/dav/a.flac");
+  });
+
+  it("isWebDAVSourceSong:type=webdav 或 path 前缀 w: 都识别为 WebDAV", () => {
+    expect(isWebDAVSourceSong({ type: "webdav", path: "w:davsrc:/a.flac" })).toBe(true);
+    expect(isWebDAVSourceSong({ type: "local", path: "w:davsrc:/a.flac" })).toBe(true);
+    expect(isWebDAVSourceSong({ type: "local", path: "l:disk:/a.flac" })).toBe(false);
+    expect(isWebDAVSourceSong({ type: "web", path: "web:plugin:x", url: "http://up/a.mp3" })).toBe(false);
+    expect(isWebDAVSourceSong(null)).toBe(false);
+  });
+
+  it("WebDAV 取流超时放宽为停摆 30s / 总时长 120s", () => {
+    expect(WEBDAV_STREAM_STALL_MS).toBe(30_000);
+    expect(WEBDAV_STREAM_DEADLINE_MS).toBe(120_000);
   });
 });

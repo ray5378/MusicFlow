@@ -73,16 +73,20 @@ function rememberWebProbeOk(rowId: string, url: string): void {
  * 空链/探测失败算失败,继续下一条;全部失败返回 fallback(交给既有外部换源链)。
  */
 async function pickUsableWebRow(rows: SongRow[], fallback: SongRow): Promise<SongRow> {
-  if (rows.length === 0) return fallback;
-  if (rows.length === 1) return rows[0];
-
   const priority = getStreamSourcePriority();
+  // 严格按播放来源优先级列表筛选:列表非空时,列表外插件的历史 web 行不得作为回退候选。
+  const candidates = priority.length > 0
+    ? rows.filter((row) => priority.includes(String(row.pluginEntry || "")))
+    : rows;
+  if (candidates.length === 0) return fallback;
+  if (candidates.length === 1) return candidates[0];
+
   const pluginRank = (row: SongRow): number => {
     const pe = String(row.pluginEntry || "");
     const idx = pe ? priority.indexOf(pe) : -1;
     return idx === -1 ? 99 : idx;
   };
-  const sorted = [...rows].sort((a, b) => {
+  const sorted = [...candidates].sort((a, b) => {
     const ah = String(a.url || "").trim() ? 0 : 1;
     const bh = String(b.url || "").trim() ? 0 : 1;
     if (ah !== bh) return ah - bh; // 有持久化 URL 优先

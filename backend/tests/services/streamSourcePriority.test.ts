@@ -25,6 +25,8 @@ import {
   setStreamSourcePriority,
   normalizeStreamSourcePriority,
   listAvailableStreamSources,
+  isStreamSourceAllowed,
+  resolveAllowedStreamSourceId,
 } from "../../src/services/source/online/streamSourcePriority.js";
 import {
   clearStreamFallbackCache,
@@ -367,5 +369,32 @@ describe("PUT /v1/playback-sources/settings 使换源缓存失效", () => {
     });
     expect(res.status).toBe(400);
     expect(getCachedPlayability("cache-song2")).toBe("playable"); // 校验失败不动缓存
+  });
+});
+
+// ==================== 5. 白名单判定(播放/自动匹配共用) ====================
+
+describe("isStreamSourceAllowed / resolveAllowedStreamSourceId", () => {
+  afterEach(() => setStreamSourcePriority([]));
+
+  it("列表为空 → 不限制;列表非空 → 只允许列表内插件", () => {
+    setStreamSourcePriority([]);
+    expect(isStreamSourceAllowed("lx-source")).toBe(true);
+    expect(isStreamSourceAllowed("go-music-dl")).toBe(true);
+
+    setStreamSourcePriority(["go-music-dl"]);
+    expect(isStreamSourceAllowed("go-music-dl")).toBe(true);
+    expect(isStreamSourceAllowed("lx-source")).toBe(false);
+    expect(isStreamSourceAllowed("")).toBe(false);
+  });
+
+  it("显式 providerId 不在列表 → 按优先级选可用插件;全不允许 → null", () => {
+    setStreamSourcePriority(["go-music-dl", "lx-source"]);
+    expect(resolveAllowedStreamSourceId("lx-source", ["lx-source", "go-music-dl"])).toBe("lx-source");
+    expect(resolveAllowedStreamSourceId("other", ["lx-source", "go-music-dl"])).toBe("go-music-dl");
+    expect(resolveAllowedStreamSourceId("other", ["unrelated"])).toBeNull();
+
+    setStreamSourcePriority([]);
+    expect(resolveAllowedStreamSourceId("other", [])).toBe("other");
   });
 });

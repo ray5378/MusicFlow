@@ -11,6 +11,7 @@ import { db, sqlite } from "../../db/index.js";
 import { playlists } from "../../db/schema.js";
 import { eq } from "drizzle-orm";
 import { firstEnabledByCapability, getEnabledByCapability, getPluginConfig } from "../../plugins/registry.js";
+import { isStreamSourceAllowed } from "../source/online/streamSourcePriority.js";
 import { createLogger } from "../../utils/logger.js";
 
 const log = createLogger("auto-match");
@@ -143,9 +144,9 @@ export async function buildMatchCandidates(
   primaryConfig: any,
   primaryImpl: any,
 ): Promise<PluginMatchCandidate[]> {
-  const head: PluginMatchCandidate[] = [
-    { providerId: primaryId, config: primaryConfig, provider: primaryImpl },
-  ];
+  const head: PluginMatchCandidate[] = isStreamSourceAllowed(primaryId)
+    ? [{ providerId: primaryId, config: primaryConfig, provider: primaryImpl }]
+    : [];
   // 动态 import:searchFallback.ts 反向 import 本模块的 runSourceFallback,静态引会成环。
   const { getSearchFallbackConfig } = await import("../source/online/searchFallback.js");
   const cfg = await getSearchFallbackConfig();
@@ -156,6 +157,7 @@ export async function buildMatchCandidates(
   for (const p of getEnabledByCapability("search")) {
     if (others.length >= maxRaw - 1) break;
     if (p.manifest.id === primaryId) continue; // 排除本尊
+    if (!isStreamSourceAllowed(p.manifest.id)) continue; // 严格按播放来源优先级列表,列表外插件不参与自动匹配
     if (!isBackgroundMatchSearchPlugin(p)) continue; // recommender/backgroundMatch:false 不做后台兜底搜索源
     const cfgOther = getPluginConfig(p.manifest.id);
     if (!cfgOther || typeof p.impl?.search !== "function") continue; // 中途被禁用 / 不支持搜索
@@ -201,13 +203,20 @@ export async function matchPlaylistInBackground(
     // 即使被旧任务/导入传进来也不能当后台搜索源,回落到可用的 source 插件)。
     const explicit = providerId
       ? getEnabledByCapability("search").find(
-          (p) => p.manifest.id === providerId && isBackgroundMatchSearchPlugin(p),
+          (p) =>
+            p.manifest.id === providerId &&
+            isBackgroundMatchSearchPlugin(p) &&
+            isStreamSourceAllowed(p.manifest.id),
         )
       : undefined;
     const matcher =
       explicit ??
-      getEnabledByCapability("autoMatch").find(isBackgroundMatchSearchPlugin) ??
-      getEnabledByCapability("search").find(isBackgroundMatchSearchPlugin);
+      getEnabledByCapability("autoMatch").find(
+        (p) => isBackgroundMatchSearchPlugin(p) && isStreamSourceAllowed(p.manifest.id),
+      ) ??
+      getEnabledByCapability("search").find(
+        (p) => isBackgroundMatchSearchPlugin(p) && isStreamSourceAllowed(p.manifest.id),
+      );
     if (!matcher) return stats; // no capable plugin enabled -> nothing to do
     const config = getPluginConfig(matcher.manifest.id);
     if (!config) return stats; // plugin disabled between lookup and read

@@ -52,6 +52,20 @@ describe("localSourceProbe 长尾", () => {
     await expect(probeLocalSourceOk(song as any)).resolves.toBe(true);
   });
 
+  it("WebDAV 探测超时/网络异常 → 本次回退 web,但不写 5 分钟失败缓存(下次仍会重探)", async () => {
+    // 快速模拟「慢/暂时连不上」:HEAD/GET 都抛网络异常 → outcome=timeout(非 unavailable)。
+    const fetchImpl = vi.fn(async () => { throw new Error("timeout"); });
+    vi.stubGlobal("fetch", fetchImpl);
+
+    await expect(probeLocalSourceOk({ id: "tail-timeout-nocache", path: `w:${SRC}:/slow.flac` })).resolves.toBe(false);
+    const callsAfterFirst = fetchImpl.mock.calls.length;
+    expect(callsAfterFirst).toBeGreaterThan(0);
+
+    // 没有写失败缓存:第二次仍会重新探测,而不是 5 分钟内直接返回 false。
+    await expect(probeLocalSourceOk({ id: "tail-timeout-nocache", path: `w:${SRC}:/slow.flac` })).resolves.toBe(false);
+    expect(fetchImpl.mock.calls.length).toBeGreaterThan(callsAfterFirst);
+  });
+
   it("失败记忆超过上限(512)→ pruneCache 截断,不无界增长", async () => {
     const fetchImpl = vi.fn(async () => res(404)); // HEAD/GET 都 404 → 判定失败
     vi.stubGlobal("fetch", fetchImpl);

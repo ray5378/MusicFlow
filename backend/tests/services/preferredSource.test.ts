@@ -43,6 +43,7 @@ import {
   resolvePreferredSong,
   clearPreferredWebProbeCache,
 } from "../../src/services/source/preferredSource.js";
+import { setStreamSourcePriority } from "../../src/services/source/online/streamSourcePriority.js";
 
 /**
  * ⚠️ 单位**秒**(不是毫秒)。
@@ -285,6 +286,41 @@ describe("resolvePreferredSong:方向 2 local/webdav 不可用 → 组内 web �
     seedSong("w1", "web", "g1");
     h.probeOk.mockImplementation(async (song: any) => song.type === "web");
     expect((await resolvePreferredSong(readSong("v1"))).id).toBe("w1");
+  });
+
+  it("回退候选严格按播放来源优先级列表筛选:列表外插件的 web 行不参与回退", async () => {
+    seedSong("l1", "local", "g1");
+    seedSong("w-lx", "web", "g1", { createdAt: iso(1), url: "http://lx/x.mp3" });
+    seedSong("w-gm1", "web", "g1", { createdAt: iso(2), url: "http://gm1/x.mp3" });
+    seedSong("w-gm2", "web", "g1", { createdAt: iso(3), url: "http://gm2/x.mp3" });
+    sqlite.prepare("UPDATE songs SET plugin_entry = ? WHERE id = ?").run("lx-source", "w-lx");
+    sqlite.prepare("UPDATE songs SET plugin_entry = ? WHERE id = ?").run("go-music-dl", "w-gm1");
+    sqlite.prepare("UPDATE songs SET plugin_entry = ? WHERE id = ?").run("go-music-dl", "w-gm2");
+    h.probeOk.mockImplementation(async (song: any) => song.type === "web");
+    setStreamSourcePriority(["go-music-dl"]);
+    try {
+      const out = await resolvePreferredSong(readSong("l1"));
+      expect(out.id).toBe("w-gm1");
+      expect(h.probeStream).toHaveBeenCalledTimes(1);
+      expect(h.probeStream.mock.calls[0][0]).toBe("http://gm1/x.mp3");
+    } finally {
+      setStreamSourcePriority([]);
+    }
+  });
+
+  it("回退候选中只有列表外插件 → 不回退,原样返回核心源", async () => {
+    seedSong("l1", "local", "g1");
+    seedSong("w-lx", "web", "g1", { url: "http://lx/x.mp3" });
+    sqlite.prepare("UPDATE songs SET plugin_entry = ? WHERE id = ?").run("lx-source", "w-lx");
+    h.probeOk.mockImplementation(async () => false);
+    setStreamSourcePriority(["go-music-dl"]);
+    try {
+      const out = await resolvePreferredSong(readSong("l1"));
+      expect(out.id).toBe("l1");
+      expect(h.probeStream).not.toHaveBeenCalled();
+    } finally {
+      setStreamSourcePriority([]);
+    }
   });
 
   it("回退子开关关闭 → 不可用也不换源", async () => {

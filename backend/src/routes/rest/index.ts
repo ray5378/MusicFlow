@@ -38,7 +38,8 @@ import { isBlockedCoverProxyUrl } from "../../utils/ssrf.js";
 import { findFallbackStream, resolveRemoteStreamUrl, markUnplayable, clearDeadPersistedUrl, markUrlDead, getCachedPlayability } from "../../services/source/online/streamFallback.js";
 import { resolvePreferredSong } from "../../services/source/preferredSource.js";
 // 出流与后台预取**共用同一份**源解析推导(见 services/source/networkInput.ts 文件头)。
-import { resolveLocalFilePath, resolveNetworkInput, getWebDAVUrl } from "../../services/source/networkInput.js";
+import { resolveLocalFilePath, resolveNetworkInput, getWebDAVUrl, isWebDAVSourceSong } from "../../services/source/networkInput.js";
+import { isStreamSourceAllowed } from "../../services/source/online/streamSourcePriority.js";
 import { parseSongPath } from "../../utils/localSourceProbe.js";
 // 方案A(2026-12-11)：渐进填充容器。这里**静态**导入两个同步入口 —— 路由必须在
 // 发出响应的同一 tick 决定「复用已有填充 / 新开一条 / 并发已满(502)」，动态 import
@@ -2526,6 +2527,7 @@ export async function resolveTranscodeInput(
       song.duration,
       opts?.largeFileDirect === true,
       { title: song.title, artist: song.artist, album: song.album },
+      isWebDAVSourceSong(song),
     );
     if (buffered === null) return null; // 显式失败 ⇒ 调用方 fail,客户端走既有跳歌/重试
     if (buffered) return buffered;      // membuf 回环 URL
@@ -2635,6 +2637,7 @@ async function bufferNetworkSource(
   expectedSec?: number,
   allowLargeFileDirect: boolean = false,
   want?: { title?: string | null; artist?: string | null; album?: string | null },
+  webdav: boolean = false,
 ): Promise<{ source: string } | null | undefined> {
   // D：换源闸门验证通过时已登记内存 buffer（含按 song.id 索引）⇒ 直接复用，不再二次下载。
   const preHit = prefetchHit(songId);
@@ -2705,7 +2708,11 @@ async function bufferNetworkSource(
   // 命中(abort 语义见 bufferedFetch.ts single-flight 段落)。2026-10-13 起等待
   // 由 boundedBufferWait 驱动:固定上界(分档)+ 投影早退双判据。
   const key = `song:${songId}`;
-  const fetchP = fetchSongWithRetryWindow(key, url, headers, { signal: c?.req?.raw?.signal });
+  // WebDAV 单独放宽:停摆 30s、总时长 120s(网盘慢但可播,不套普通在线源的 10s/18s)。
+  const fetchP = fetchSongWithRetryWindow(key, url, headers, {
+    signal: c?.req?.raw?.signal,
+    ...(webdav ? { webdav: true } : {}),
+  });
   const outcome = await boundedBufferWait(key, fetchP, Date.now(), skipOver);
   let r: Awaited<typeof fetchP> | undefined;
   if (outcome.kind === "result") r = outcome.r;
@@ -3017,6 +3024,7 @@ restRoutes.get("/stream-remote", permMiddleware(PERM.LIBRARY_STREAM), async (c) 
   const source = getParam(c, "source") || "";
   const id = getParam(c, "id") || "";
   if (!providerId || !source || !id) return c.json(fail(0, "Missing provider/source/id"));
+  if (!isStreamSourceAllowed(providerId)) return c.json(fail(0, "在线源不在播放来源优先级列表"));
   const cfg = getConfiguredProvider(providerId);
   if (!cfg) return c.json(fail(0, "在线源未启用或未配置"));
   const song = {

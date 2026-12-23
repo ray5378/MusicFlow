@@ -1068,7 +1068,7 @@ describe("⑩ 适应度函数:预取/播放路径边界", () => {
     expect(PREFETCH_STALL_MS).toBeGreaterThan(STREAM_BUFFER_STALL_MS);
   });
 
-  it("(e) 行为锁:预取以单次覆写传自己的 deadline/stall,共享循环表保持为空", async () => {
+  it("(e) 行为锁:WebDAV 候选走 webdav 放宽档(停摆 30s/总时长 120s),共享循环表保持为空", async () => {
     const bf = await import("../../src/services/source/bufferedFetch.js");
     const spy = vi.spyOn(bf, "fetchWholeSongBuffered").mockResolvedValue({
       ok: false, kind: "error", attempts: 0, ms: 0, err: "fitness-stub",
@@ -1078,13 +1078,37 @@ describe("⑩ 适应度函数:预取/播放路径边界", () => {
       await prefetchSong(ROW_W.id);
       await quiesce();
       expect(spy).toHaveBeenCalledTimes(1);
-      const opts = spy.mock.calls[0]?.[2] as { deadlineMs?: number; stallMs?: number; retries?: number } | undefined;
-      // 2026-12-01:单候选取流改为 15s 硬顶 + 2.5s 停摆(用户拍板「单候选快速失败」),
-      // 不再用整首 120s/30s 的全局档把死源耗到底;全局档只作 AbortController 兜底。
-      expect(opts?.deadlineMs).toBe(PREFETCH_CANDIDATE_DEADLINE_MS);
-      expect(opts?.stallMs).toBe(PREFETCH_CANDIDATE_STALL_MS);
+      const opts = spy.mock.calls[0]?.[2] as { webdav?: boolean; deadlineMs?: number; stallMs?: number; retries?: number } | undefined;
+      // WebDAV 慢但可播:交给 bufferedFetch 的 webdav 缺省档(停摆 30s / 总时长 120s),
+      // 不显式覆写单候选 15s/2.5s 快速失败档。
+      expect(opts?.webdav).toBe(true);
+      expect(opts?.deadlineMs).toBeUndefined();
+      expect(opts?.stallMs).toBeUndefined();
       expect(opts?.retries).toBe(0); // 后台预取不走瞬时重试(同 ③)
       expect(retryLoopKeysForTest()).toEqual([]); // 红线 1 复验:共享表仍空
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it("(f) 行为锁:非 WebDAV 在线源仍用单候选 15s/2.5s 快速失败档", async () => {
+    const freshId = "pf-web-fresh-f";
+    sqlite
+      .prepare("INSERT OR REPLACE INTO songs (id, title, path, type, size, duration, suffix, url) VALUES (?,?,?,?,?,?,?,?)")
+      .run(freshId, "t-fresh", "web:plugin:x", "web", 0, 200, "flac", "http://fresh.example/f.mp3");
+    const bf = await import("../../src/services/source/bufferedFetch.js");
+    const spy = vi.spyOn(bf, "fetchWholeSongBuffered").mockResolvedValue({
+      ok: false, kind: "error", attempts: 0, ms: 0, err: "fitness-stub",
+    });
+    try {
+      resetPrefetchSettings();
+      await prefetchSong(freshId);
+      await quiesce();
+      expect(spy).toHaveBeenCalledTimes(1);
+      const opts = spy.mock.calls[0]?.[2] as { deadlineMs?: number; stallMs?: number; retries?: number } | undefined;
+      expect(opts?.deadlineMs).toBe(PREFETCH_CANDIDATE_DEADLINE_MS);
+      expect(opts?.stallMs).toBe(PREFETCH_CANDIDATE_STALL_MS);
+      expect(opts?.retries).toBe(0);
     } finally {
       spy.mockRestore();
     }

@@ -67,6 +67,36 @@ export function getStreamSourcePriority(): string[] {
 }
 
 /**
+ * 该插件是否允许参与取源(播放换源 / 预取 / 探测 / 自动匹配):
+ *   - 优先级列表为空 → 不限制(保持默认顺序,向后兼容);
+ *   - 优先级列表非空 → 严格只允许列表内插件,列表外插件一律不调用。
+ */
+export function isStreamSourceAllowed(pluginId: string): boolean {
+  if (!pluginId) return false;
+  const priority = getStreamSourcePriority();
+  return priority.length === 0 || priority.includes(pluginId);
+}
+
+/**
+ * 解析本次实际使用的源插件 id(用于自动匹配/搜索等带显式 providerId 的入口):
+ *   - 列表为空 → 保持请求指定的 providerId;
+ *   - 列表非空且 requested 在列表内 → 用 requested;
+ *   - requested 不在列表 → 从 availableIds 里按优先级顺序选第一个允许的插件;
+ *   - 一个都不允许 → null(调用方不得再调用任何列表外插件)。
+ */
+export function resolveAllowedStreamSourceId(
+  requested: string,
+  availableIds: Iterable<string>,
+): string | null {
+  const priority = getStreamSourcePriority();
+  if (priority.length === 0) return requested;
+  if (priority.includes(requested)) return requested;
+  const avail = new Set(availableIds);
+  for (const id of priority) if (avail.has(id)) return id;
+  return null;
+}
+
+/**
  * 保存播放来源优先级:校验+规范化后落库(写前已 setSetting 失效读缓存,即时生效)。
  * 空列表会显式写入 "[]" 以覆盖旧值(区分「未配置」与「配置为空」)。
  * 返回实际落库的规范化结果,供调用方回读。

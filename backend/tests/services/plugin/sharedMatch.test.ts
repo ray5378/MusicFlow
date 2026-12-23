@@ -7,6 +7,7 @@ import { initDatabase, sqlite } from "../../../src/db/index.js";
 import { registerPlugin, unregisterPlugin } from "../../../src/plugins/registry.js";
 import { matchPlaylistInBackground } from "../../../src/services/plugin/shared.js";
 import { acquireBatchLock, sleep, _resetPacerForTest } from "../../../src/services/plugin/batchPacer.js";
+import { setStreamSourcePriority } from "../../../src/services/source/online/streamSourcePriority.js";
 
 const MATCHER = "p2-test-matcher";
 const PL = "pl-p2-test";
@@ -70,6 +71,7 @@ afterAll(() => {
 
 describe("P2 matchPlaylistInBackground 排队", () => {
   it("全局闸被占时先排队,释放后才触发匹配", async () => {
+    setStreamSourcePriority([]); // 默认不限制
     const calls = { search: 0 };
     registerMatcher(calls);
     seedPlaylist();
@@ -80,5 +82,51 @@ describe("P2 matchPlaylistInBackground 排队", () => {
     release();
     await p;
     expect(calls.search).toBe(1);
+  });
+});
+
+describe("matchPlaylistInBackground 严格按播放来源优先级列表选匹配源", () => {
+  const ALLOWED = "p2-test-allowed";
+  const DISALLOWED = "p2-test-lx";
+
+  afterAll(() => {
+    setStreamSourcePriority([]);
+    for (const id of [ALLOWED, DISALLOWED]) {
+      unregisterPlugin(id);
+      sqlite.prepare("DELETE FROM plugins WHERE id = ?").run(id);
+    }
+  });
+
+  it("显式 providerId 不在优先级列表 → 不调用它,改用列表内插件", async () => {
+    const allowedCalls = { search: 0 };
+    const disallowedCalls = { search: 0 };
+    for (const [id, calls] of [[ALLOWED, allowedCalls], [DISALLOWED, disallowedCalls]] as const) {
+      const m = { ...manifest, id, name: id };
+      const impl = {
+        id,
+        manifest: m,
+        async search() {
+          calls.search++;
+          return { songs: [] };
+        },
+        streamUrl: (_c: any, s: any) => `http://${id}/stream?id=${s.id}`,
+      };
+      registerPlugin(m as any, impl as any);
+      sqlite.prepare(`
+        INSERT INTO plugins (id, name, version, description, manifest, enabled, config, created_at, updated_at)
+        VALUES (?, ?, ?, '', ?, 1, '{}', ?, ?)
+        ON CONFLICT(id) DO UPDATE SET enabled = 1, config = '{}', manifest = excluded.manifest
+      `).run(id, id, "1.0.0", JSON.stringify(m), new Date().toISOString(), new Date().toISOString());
+    }
+
+    seedPlaylist();
+    setStreamSourcePriority([ALLOWED]);
+    try {
+      await matchPlaylistInBackground(PL, undefined, DISALLOWED);
+      expect(disallowedCalls.search).toBe(0); // 列表外插件绝不被调用
+      expect(allowedCalls.search).toBeGreaterThanOrEqual(1);
+    } finally {
+      setStreamSourcePriority([]);
+    }
   });
 });

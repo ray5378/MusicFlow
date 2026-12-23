@@ -58,34 +58,56 @@ export function evictProbeOk(songId: string): void {
   webdavOkCache.delete(songId);
 }
 
+/** WebDAV 探测总预算(ms):网盘首包慢但可播,30s 留足余量;超时只算「暂时没等到」。 */
+export const WEBDAV_PROBE_TIMEOUT_MS = 30_000;
+
+export type WebDAVProbeOutcome = "ok" | "unavailable" | "timeout";
+
 /**
  * WebDAV 文件可播性判定(纯函数,可注入 fetch 单测):
  * 先 HEAD——多数 WebDAV/静态服务器支持,成功即可用(快路径)。
  * HEAD 失败(403/405/501 等——对象存储网关常不认 HEAD 直链签名,如天翼云盘实测
- * HEAD 403 但 GET Range 206 可播)或网络异常时,改用 GET Range(bytes=0-0)兜底确认,
- * 避免误判「不可用」把无损源错误回退到平台源。只有 GET 也失败才算不可用。
+ * HEAD 403 但 GET Range 206 可播)或网络异常时,改用 GET Range(bytes=0-0)兜底确认。
+ * HEAD + GET 共用同一份超时预算;只有 GET 明确返回非 2xx 才算 unavailable,
+ * 超时/网络异常返回 timeout(调用方回退 web 但不判死、不写失败缓存)。
  */
-export async function probeWebDAV(
+export async function probeWebDAVDetailed(
   fetchImpl: typeof fetch,
   url: string,
   headers: Record<string, string>,
-): Promise<boolean> {
-  try {
-    const r = await fetchImpl(url, { method: "HEAD", headers, signal: AbortSignal.timeout(8000) });
-    if (r.status === 200 || r.status === 206) return true;
-  } catch {
-    // HEAD 网络异常:继续 GET 兜底
+  timeoutMs: number = WEBDAV_PROBE_TIMEOUT_MS,
+): Promise<WebDAVProbeOutcome> {
+  const deadline = Date.now() + timeoutMs;
+  const headLeft = deadline - Date.now();
+  if (headLeft > 0) {
+    try {
+      const r = await fetchImpl(url, { method: "HEAD", headers, signal: AbortSignal.timeout(headLeft) });
+      if (r.status === 200 || r.status === 206) return "ok";
+    } catch {
+      // HEAD 网络异常/超时:继续 GET 兜底(若还有剩余预算)
+    }
   }
+  const getLeft = deadline - Date.now();
+  if (getLeft <= 0) return "timeout";
   try {
     const r = await fetchImpl(url, {
       method: "GET",
       headers: { ...headers, Range: "bytes=0-0" },
-      signal: AbortSignal.timeout(8000),
+      signal: AbortSignal.timeout(getLeft),
     });
-    return r.status === 200 || r.status === 206;
+    return r.status === 200 || r.status === 206 ? "ok" : "unavailable";
   } catch {
-    return false;
+    return "timeout";
   }
+}
+
+export async function probeWebDAV(
+  fetchImpl: typeof fetch,
+  url: string,
+  headers: Record<string, string>,
+  timeoutMs: number = WEBDAV_PROBE_TIMEOUT_MS,
+): Promise<boolean> {
+  return (await probeWebDAVDetailed(fetchImpl, url, headers, timeoutMs)) === "ok";
 }
 
 /** 探测 local/WebDAV/SMB 歌曲源是否可播(带失败记忆 + 网络源成功记忆)。 */
@@ -133,11 +155,14 @@ export function probeLocalSourceOk(song: { id: string; path?: string | null }): 
         if (config.username && config.password) {
           headers["Authorization"] = "Basic " + Buffer.from(`${config.username}:${config.password}`).toString("base64");
         }
-        const ok = await probeWebDAV(fetch, url, headers);
-        if (!ok) {
+        const outcome = await probeWebDAVDetailed(fetch, url, headers);
+        if (outcome !== "ok") {
           webdavOkCache.delete(song.id);
-          localFailCache.set(song.id, Date.now());
-          pruneCache(localFailCache);
+          // 超时只代表「慢/暂时没等到」:本次回退 web,但不判死、不写 5 分钟失败缓存
+          if (outcome === "unavailable") {
+            localFailCache.set(song.id, Date.now());
+            pruneCache(localFailCache);
+          }
           return false;
         }
         webdavOkCache.set(song.id, Date.now());

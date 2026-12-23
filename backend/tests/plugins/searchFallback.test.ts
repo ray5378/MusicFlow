@@ -7,7 +7,7 @@
 //   - 全部耗尽 → empty=true + 可读 message(含 N 次回退)+ 完整 trace
 //   - 超时/5xx 归为 transient(不写死「真的没有」)
 //   - 兼容 lx-source 旧形状({empty,message,trace} 无 songs)与新形状(带 songs:[])
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { sqlite } from "../../src/db/index.js";
 import { registerPlugin } from "../../src/plugins/registry.js";
 import {
@@ -15,6 +15,7 @@ import {
   SEARCH_FALLBACK_PLUGIN_ID,
 } from "../../src/services/plugin/core/searchFallbackPlugin.js";
 import { runSearchWithFallback } from "../../src/services/source/online/searchFallback.js";
+import { setStreamSourcePriority } from "../../src/services/source/online/streamSourcePriority.js";
 
 const now = () => new Date().toISOString();
 
@@ -222,5 +223,57 @@ describe("runSearchWithFallback — 搜索层跨插件兜底", () => {
       { query: "x", sources: ["netease"] },
       { query: "x", sources: ["netease"] },
     ]);
+  });
+});
+
+describe("runSearchWithFallback — 严格按播放来源优先级列表调用插件", () => {
+  beforeEach(() => {
+    seedFallbackConfig({});
+  });
+
+  afterEach(() => {
+    setStreamSourcePriority([]);
+    sqlite.prepare("DELETE FROM plugins").run();
+  });
+
+  it("主插件不在优先级列表 → 完全不调用它,改走列表内兜底", async () => {
+    const lxSearch = vi.fn(async () => ({ songs: songs("lx") }));
+    const gmSearch = vi.fn(async () => ({ songs: songs("gm") }));
+    seedSource("lx-source", ["search", "stream"], lxSearch);
+    seedSource("go-music-dl", ["search", "stream"], gmSearch);
+    setStreamSourcePriority(["go-music-dl"]);
+
+    const r = await runSearchWithFallback("lx-source", { query: "x" });
+
+    expect(lxSearch).not.toHaveBeenCalled();
+    expect(gmSearch).toHaveBeenCalledTimes(1);
+    expect(r.empty).toBe(false);
+    expect(r.fallbackFrom).toBe("go-music-dl");
+    expect(r.trace[0]).toContain("不在播放来源优先级列表");
+  });
+
+  it("主插件在列表内但空结果 → 兜底候选也不会调用列表外插件", async () => {
+    const gmSearch = vi.fn(async () => ({ songs: [] }));
+    const lxSearch = vi.fn(async () => ({ songs: songs("lx") }));
+    seedSource("go-music-dl", ["search", "stream"], gmSearch);
+    seedSource("lx-source", ["search", "stream"], lxSearch);
+    setStreamSourcePriority(["go-music-dl"]);
+
+    const r = await runSearchWithFallback("go-music-dl", { query: "x" });
+
+    expect(gmSearch).toHaveBeenCalledTimes(1);
+    expect(lxSearch).not.toHaveBeenCalled();
+    expect(r.empty).toBe(true);
+  });
+
+  it("优先级列表为空 → 保持默认行为(仍可调用原主插件)", async () => {
+    const lxSearch = vi.fn(async () => ({ songs: songs("lx") }));
+    seedSource("lx-source", ["search", "stream"], lxSearch);
+    setStreamSourcePriority([]);
+
+    const r = await runSearchWithFallback("lx-source", { query: "x" });
+
+    expect(lxSearch).toHaveBeenCalledTimes(1);
+    expect(r.empty).toBe(false);
   });
 });

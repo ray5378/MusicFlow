@@ -19,6 +19,7 @@ import { importStudyPlaylistsFromFile } from "../services/study/playlistImport.j
 import { importRemotePlaylistLike } from "../services/plugin/remoteImport.js";
 import { cacheRemoteCover } from "../services/playlistCover.js";
 import { getConfiguredProvider } from "../services/source/online/index.js";
+import { resolveAllowedStreamSourceId } from "../services/source/online/streamSourcePriority.js";
 import { importOnlineSongs } from "../services/source/online/service.js";
 import { matchUnmatchedPlaylistEntries, crossVerifySongs } from "../services/source/online/match.js";
 import { syncAllRecommendPlaylists } from "../services/source/online/recommendImport.js";
@@ -489,7 +490,11 @@ async function songSearchImportHandler(args: Record<string, any>, _ctx: BatchJob
 
 // ---------- 在线匹配一张歌单 ----------
 async function matchPlaylistHandler(args: Record<string, any>, ctx: BatchJobContext): Promise<any> {
-  const providerId = String(args.providerId);
+  const providerId = resolveAllowedStreamSourceId(
+    String(args.providerId),
+    getEnabledByCapability("search").map((p) => p.manifest.id),
+  );
+  if (!providerId) throw new Error("在线源不在播放来源优先级列表");
   const configured = getConfiguredProvider(providerId);
   if (!configured) throw new Error("在线源未启用或未配置");
   return matchUnmatchedPlaylistEntries(
@@ -503,7 +508,11 @@ async function matchPlaylistHandler(args: Record<string, any>, ctx: BatchJobCont
 
 // ---------- 在线批量匹配所有含占位条目的歌单 ----------
 async function matchPlaylistsHandler(args: Record<string, any>, ctx: BatchJobContext): Promise<any> {
-  const providerId = String(args.providerId);
+  const providerId = resolveAllowedStreamSourceId(
+    String(args.providerId),
+    getEnabledByCapability("search").map((p) => p.manifest.id),
+  );
+  if (!providerId) throw new Error("在线源不在播放来源优先级列表");
   const configured = getConfiguredProvider(providerId);
   if (!configured) throw new Error("在线源未启用或未配置");
 

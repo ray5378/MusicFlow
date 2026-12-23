@@ -30,6 +30,7 @@ import { seedPluginRows } from "./builtins.js";
 import { validatePermissions } from "./host.js";
 import { createPluginCrypto } from "./pluginCrypto.js";
 import { systemOwnerId } from "../services/plugin/shared.js";
+import { isStreamSourceAllowed } from "../services/source/online/streamSourcePriority.js";
 import { enqueueAutoMatchJob } from "../services/smartShuffle/autoMatchQueue.js";
 import { cacheRemoteCover, firstPlayableCoverFile } from "../services/playlistCover.js";
 import {
@@ -1737,6 +1738,7 @@ function selectCompleteSources(onlySource: string): { manifest: any; impl: any }
   const selected: { manifest: any; impl: any }[] = [];
   for (const { manifest, impl } of getEnabledByCapability("search")) {
     if (onlySource && manifest.id !== onlySource) continue;
+    if (!isStreamSourceAllowed(manifest.id)) continue; // 严格按播放来源优先级列表,列表外插件不参与补全取源
     // 榜单/推荐类插件(recommender)只提供榜单与元数据,自身不是可播源;
     // 即使没显式指定 sourceId,也绝不能把它们当在线补全源导入成 web 歌曲。
     if (String(manifest?.type || "").toLowerCase() === "recommender") continue;

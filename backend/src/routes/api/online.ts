@@ -22,6 +22,7 @@ import { buildMatchCandidates } from "../../services/plugin/shared.js";
 import { importRecommendPlaylist, isDailyRecommendPlaylist, findRecommendPlaylist } from "../../services/source/online/recommendImport.js";
 import { touch } from "../../services/memory/reclaim.js";
 import { runSearchWithFallback } from "../../services/source/online/searchFallback.js";
+import { isStreamSourceAllowed, resolveAllowedStreamSourceId } from "../../services/source/online/streamSourcePriority.js";
 import { getPluginManifest, getEnabledByCapability } from "../../plugins/registry.js";
 import { runPluginJob } from "../../services/plugin/jobRunner.js";
 import { runBatchJob } from "../../batch/runner.js";
@@ -161,8 +162,13 @@ onlineRoutes.post("/v1/online/:providerId/search", permMiddleware(PERM.LIBRARY_S
 //   POST  .../match-playlist -> { success, started, jobId, total, running }
 //   GET   .../match-playlist/status?jobId=  -> { status, progress, result?, error? }
 onlineRoutes.post("/v1/online/:providerId/match-playlist", permMiddleware(PERM.PLAYLIST_IMPORT), async (c) => {
-  const providerId = c.req.param("providerId");
+  let providerId = c.req.param("providerId");
   if (!providerId) return c.json({ ...apiError(BusinessErrorCode.INVALID_PARAM, "errors.online.providerIdRequired") }, apiErrorStatus(BusinessErrorCode.INVALID_PARAM));
+  if (!isStreamSourceAllowed(providerId)) {
+    const fallbackId = resolveAllowedStreamSourceId(providerId, getEnabledByCapability("search").map((p) => p.manifest.id));
+    if (!fallbackId) return c.json({ ...apiError(BusinessErrorCode.CONFLICT, "errors.online.notConfigured") }, apiErrorStatus(BusinessErrorCode.CONFLICT));
+    providerId = fallbackId;
+  }
   const configured = getConfiguredProvider(providerId);
   if (!configured) return c.json({ ...apiError(BusinessErrorCode.CONFLICT, "errors.online.notConfigured") }, apiErrorStatus(BusinessErrorCode.CONFLICT));
 
@@ -238,8 +244,13 @@ onlineRoutes.get("/v1/online/:providerId/match-playlist/status", permMiddleware(
 //   POST /v1/online/:providerId/match-playlists -> { success, started, batchId, total, alreadyMatched }
 //   GET  /v1/online/:providerId/match-playlists/status?batchId= -> { status, total, done, current, results, error }
 onlineRoutes.post("/v1/online/:providerId/match-playlists", permMiddleware(PERM.PLAYLIST_IMPORT), async (c) => {
-  const providerId = c.req.param("providerId");
+  let providerId = c.req.param("providerId");
   if (!providerId) return c.json({ ...apiError(BusinessErrorCode.INVALID_PARAM, "errors.online.providerIdRequired") }, apiErrorStatus(BusinessErrorCode.INVALID_PARAM));
+  if (!isStreamSourceAllowed(providerId)) {
+    const fallbackId = resolveAllowedStreamSourceId(providerId, getEnabledByCapability("search").map((p) => p.manifest.id));
+    if (!fallbackId) return c.json({ ...apiError(BusinessErrorCode.CONFLICT, "errors.online.notConfigured") }, apiErrorStatus(BusinessErrorCode.CONFLICT));
+    providerId = fallbackId;
+  }
   const configured = getConfiguredProvider(providerId);
   if (!configured) return c.json({ ...apiError(BusinessErrorCode.CONFLICT, "errors.online.notConfigured") }, apiErrorStatus(BusinessErrorCode.CONFLICT));
 
@@ -307,8 +318,13 @@ onlineRoutes.get("/v1/online/:providerId/match-playlists/status", permMiddleware
 // Auto-match a single unmatched playlist entry before playing it.
 // Body: { entryId }
 onlineRoutes.post("/v1/online/:providerId/match-track", permMiddleware(PERM.PLAYLIST_IMPORT), async (c) => {
-  const providerId = c.req.param("providerId");
+  let providerId = c.req.param("providerId");
   if (!providerId) return c.json({ ...apiError(BusinessErrorCode.INVALID_PARAM, "errors.online.providerIdRequired") }, apiErrorStatus(BusinessErrorCode.INVALID_PARAM));
+  if (!isStreamSourceAllowed(providerId)) {
+    const fallbackId = resolveAllowedStreamSourceId(providerId, getEnabledByCapability("search").map((p) => p.manifest.id));
+    if (!fallbackId) return c.json({ ...apiError(BusinessErrorCode.CONFLICT, "errors.online.notConfigured") }, apiErrorStatus(BusinessErrorCode.CONFLICT));
+    providerId = fallbackId;
+  }
   const configured = getConfiguredProvider(providerId);
   if (!configured) return c.json({ ...apiError(BusinessErrorCode.CONFLICT, "errors.online.notConfigured") }, apiErrorStatus(BusinessErrorCode.CONFLICT));
 

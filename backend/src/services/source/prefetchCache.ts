@@ -58,7 +58,7 @@ import { eq } from "drizzle-orm";
 import { db } from "../../db/index.js";
 import { songs } from "../../db/schema.js";
 import { createLogger } from "../../utils/logger.js";
-import { isNetworkSong, resolveNetworkInput } from "./networkInput.js";
+import { isNetworkSong, resolveNetworkInput, isWebDAVSourceSong } from "./networkInput.js";
 import { sniffMagic } from "../fetch/integrity.js";
 import { parseBuffer } from "music-metadata";
 import { checkAudioTagIdentity } from "./audioIdentity.js";
@@ -932,13 +932,16 @@ async function doPrefetch(songId: string, bucketId: string = DEFAULT_PREFETCH_BU
       log.info(`[prefetch] ${songId} cand=${cand.id} URL 处于判死冷却期 ⇒ 跳过`);
       return "skip";
     }
+    const webdavCand = isWebDAVSourceSong(cand);
     const r = await fetchWholeSongBuffered(net.url, net.headers, {
       signal: ctrl.signal,
       retries: 0,
       // P1-5（2026-12-01）：单候选 15s 硬顶 + 2.5s 停摆判据 —— 连不上/不动就立刻
       // 换下一个候选，不再用「整曲 120s / 停摆 30s」的全局档把一个死源耗到底。
-      deadlineMs: PREFETCH_CANDIDATE_DEADLINE_MS,
-      stallMs: PREFETCH_CANDIDATE_STALL_MS,
+      // WebDAV 例外：网盘慢但可播，走 webdav 放宽缺省（停摆 30s / 总时长 120s），避免把慢源预取误判死。
+      ...(webdavCand
+        ? { webdav: true }
+        : { deadlineMs: PREFETCH_CANDIDATE_DEADLINE_MS, stallMs: PREFETCH_CANDIDATE_STALL_MS }),
     });
     if (!r.ok) {
       // 静默：kind 不写任何可播性缓存（那是 PreProbe 的地盘）。

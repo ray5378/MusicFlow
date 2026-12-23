@@ -64,6 +64,9 @@ export const STREAM_BUFFER_TOTAL_TIMEOUT_MS = 18_000;
 export const STREAM_BUFFER_RETRIES = 2;
 /** 重试退避基数(ms),实际 = 基数 × 第几次重试。env `STREAM_BUFFER_BACKOFF_MS`。 */
 export const STREAM_BUFFER_BACKOFF_MS = 400;
+/** WebDAV 源放宽缺省:停摆 30s、总时长 120s(网盘慢但可播;显式 env 仍可覆盖)。 */
+export const WEBDAV_STREAM_STALL_MS = 30_000;
+export const WEBDAV_STREAM_DEADLINE_MS = 120_000;
 
 // ---------------- 投影早退(慢源起播保护,2026-10-13) ----------------
 // 动机:起播等待上界从 6s 提到 8s(size 已知)后,更需要「不等死」—— 慢源(在线源
@@ -129,12 +132,21 @@ interface BufferCfg {
   backoffMs: number;
 }
 
-function resolveCfg(over?: Partial<BufferCfg>): BufferCfg {
+/** 调用方可选的超时覆写;`webdav: true` 时未显式给值则用 WebDAV 放宽缺省(显式 env 仍优先)。 */
+interface BufferCfgOver extends Partial<BufferCfg> {
+  webdav?: boolean;
+}
+
+function resolveCfg(over?: BufferCfgOver): BufferCfg {
   return {
     maxFileBytes: over?.maxFileBytes ?? envInt("STREAM_BUFFER_MAX_MB", STREAM_BUFFER_MAX_FILE_MB) * MB,
     budgetBytes: over?.budgetBytes ?? envInt("STREAM_BUFFER_BUDGET_MB", STREAM_BUFFER_BUDGET_MB) * MB,
-    stallMs: over?.stallMs ?? envInt("STREAM_BUFFER_STALL_MS", STREAM_BUFFER_STALL_MS),
-    deadlineMs: over?.deadlineMs ?? envInt("STREAM_BUFFER_TIMEOUT_MS", STREAM_BUFFER_TOTAL_TIMEOUT_MS),
+    stallMs:
+      over?.stallMs ??
+      envInt("STREAM_BUFFER_STALL_MS", over?.webdav ? WEBDAV_STREAM_STALL_MS : STREAM_BUFFER_STALL_MS),
+    deadlineMs:
+      over?.deadlineMs ??
+      envInt("STREAM_BUFFER_TIMEOUT_MS", over?.webdav ? WEBDAV_STREAM_DEADLINE_MS : STREAM_BUFFER_TOTAL_TIMEOUT_MS),
     retries: over?.retries ?? envInt("STREAM_BUFFER_RETRIES", STREAM_BUFFER_RETRIES),
     backoffMs: over?.backoffMs ?? envInt("STREAM_BUFFER_BACKOFF_MS", STREAM_BUFFER_BACKOFF_MS),
   };
@@ -327,7 +339,7 @@ async function attemptOnce(
 export async function fetchWholeSongBuffered(
   url: string,
   headers: Record<string, string> = {},
-  opts?: { signal?: AbortSignal; progress?: BufferProgress } & Partial<BufferCfg>,
+  opts?: { signal?: AbortSignal; progress?: BufferProgress } & BufferCfgOver,
 ): Promise<BufferedFetchResult> {
   const cfg = resolveCfg(opts);
   const t0 = Date.now();
@@ -975,7 +987,7 @@ function sleepAbortable(ms: number, signal?: AbortSignal): Promise<boolean> {
 async function runRetryWindowLoop(
   url: string,
   headers: Record<string, string>,
-  opts: { signal?: AbortSignal; progress?: BufferProgress } & Partial<BufferCfg> & Partial<RetryCfg>,
+  opts: { signal?: AbortSignal; progress?: BufferProgress } & BufferCfgOver & Partial<RetryCfg>,
 ): Promise<BufferedFetchResult> {
   const rc = resolveRetryCfg(opts);
   const t0 = Date.now();
@@ -1023,7 +1035,7 @@ export async function fetchSongWithRetryWindow(
   key: string,
   url: string,
   headers: Record<string, string> = {},
-  opts?: { signal?: AbortSignal; singleFlight?: boolean } & Partial<BufferCfg> & Partial<RetryCfg>,
+  opts?: { signal?: AbortSignal; singleFlight?: boolean } & BufferCfgOver & Partial<RetryCfg>,
 ): Promise<BufferedFetchResult> {
   if (opts?.signal?.aborted) {
     return { ok: false, kind: "error", attempts: 0, ms: 0, err: "caller aborted" };

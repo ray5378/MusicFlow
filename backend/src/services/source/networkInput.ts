@@ -39,6 +39,16 @@ export function getWebDAVUrl(sourceConfig: any, filePath: string): string {
   return origin + filePath;
 }
 
+/** WebDAV 取流/预取专用超时(定义在 bufferedFetch,随 `webdav: true` 生效):停摆 30s、总时长 120s。 */
+export { WEBDAV_STREAM_STALL_MS, WEBDAV_STREAM_DEADLINE_MS } from "./bufferedFetch.js";
+
+/** 是否 WebDAV 源行(type=webdav 或 path 前缀 w:)。 */
+export function isWebDAVSourceSong(song: SongLike | null | undefined): boolean {
+  if (!song) return false;
+  if ((song.type || "") === "webdav") return true;
+  return parseSongPath(song.path || "")?.type === "w";
+}
+
 /**
  * 本地直读路径（ffmpeg 可直接打开的磁盘文件）。无 → null（表示要走网络源）。
  *
