@@ -73,7 +73,7 @@ export const PREFETCH_NUM_SPECS: Record<string, NumSpec> = {
   // 兼容保留:新口径是 streamBufferConfig.prefetchGraceSec(媒体获取页,默认 120s)。
   deadlineSec: { min: 10, max: 600, def: 120, int: true },
   stallSec: { min: 5, max: 300, def: 30, int: true },
-  entryTtlSec: { min: 60, max: 3600, def: 600, int: true },
+  entryTtlSec: { min: 60, max: 3600, def: 1800, int: true },
   maxAltSources: { min: 0, max: 8, def: 3, int: true },
   // 2026-12-20 用户拍板：判官时长绝对差默认值——元数据 15→8 秒，码率推算 80→15 秒。
   integrityDeltaSec: { min: 1, max: 600, def: 8, int: true, env: "PREFETCH_INTEGRITY_DELTA_SEC" },

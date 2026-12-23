@@ -74,6 +74,7 @@ import {
   peekMemStream,
   registerMemStream,
   releaseMemStream,
+  touchMemStream,
   startMemFill,
   STREAM_BUFFER_BUDGET_MB,
   STREAM_BUFFER_MAX_FILE_MB,
@@ -407,8 +408,8 @@ interface PrefetchBucket {
 const buckets = new Map<string, PrefetchBucket>();
 /** 没有播放器上下文（测试 / 未带 bucketId 的旧调用）的默认桶。 */
 const DEFAULT_PREFETCH_BUCKET = "default";
-/** 桶空闲回收：该播放器 10 分钟没有任何队列变动/起播触发，整桶丢掉（防止 Map 无界增长）。 */
-const PREFETCH_BUCKET_TTL_MS = 10 * 60_000;
+/** 桶空闲回收：该播放器 30 分钟没有任何队列变动/起播触发，整桶丢掉（防止 Map 无界增长）。 */
+const PREFETCH_BUCKET_TTL_MS = 30 * 60_000;
 /** 轮转游标：上次被服务过的桶，下一轮从它后面开始（保证各桶机会均等）。 */
 let lastServedBucket: string | null = null;
 /** 播放结束（桶被释放）时仍在下载的歌：落地即回收，不让「没有播放器等它」的字节驻留到 TTL。 */
@@ -481,12 +482,31 @@ export function prefetchHit(songId: string): string | null {
  *  之所以要句柄而不是每次 await import:闸门 0 必须在**同步**入口就能拦下排队的请求。 */
 let playabilityReader: ((songId: string) => string) | null = null;
 
-/** 该队列行 id 的「解析后 id」是否已有**存活**条目（= 去重命中）。
- *  ★ 2026-12-01：不再只看 `bySong.has` —— 条目可能已被 sweep 回收而索引未清，
- *  那样闸门 1 会把一次真需要的预取静默吞掉（240 实测 1.8s 空窗的根因）。 */
-function aliasLive(queueId: string): boolean {
+/** 续期一条仍存活的预取条目：同时续 memstream TTL 与索引条目 TTL。 */
+function refreshEntry(entry: PrefetchEntry, now: number = Date.now()): boolean {
+  if (!touchMemStream(entry.token, now)) return false;
+  entry.at = now;
+  return true;
+}
+
+/** 查队列行 id 可命中的存活条目：先直连 key，再查别名（解析后 id）。 */
+function findLiveEntry(queueId: string): { entry: PrefetchEntry; resolvedId: string } | null {
+  const direct = liveEntryFor(queueId);
+  if (direct) return { entry: direct, resolvedId: queueId };
   const resolved = alias.get(queueId);
-  return !!resolved && liveEntryFor(resolved) !== null;
+  if (resolved && resolved !== queueId) {
+    const viaAlias = liveEntryFor(resolved);
+    if (viaAlias) return { entry: viaAlias, resolvedId: resolved };
+  }
+  return null;
+}
+
+/** 该队列行 id 是否已有**存活**条目（= 去重命中）。
+ *  ★ 2026-12-01：不再只看 `bySong.has` —— 条目可能已被 sweep 回收而索引未清，
+ *  那样闸门 1 会把一次真需要的预取静默吞掉（240 实测 1.8s 空窗的根因）。
+ *  ★ 2026-12-23：兼容换源闸门 `registerVerifiedMemBuffer` 的直接登记（无别名条目）。 */
+function aliasLive(queueId: string): boolean {
+  return findLiveEntry(queueId) !== null;
 }
 
 /** membuf 回收通知（sweep / 驱逐 / TTL / 播放结束主动释放）→ 立即删索引与别名，
@@ -658,7 +678,11 @@ function requestPrefetch(songId: string, bucketId: string = DEFAULT_PREFETCH_BUC
   b.lastActiveAt = Date.now();
   // 归属登记：播放结束时按 owned 回收内存；共享曲（多桶都要）不会被单桶释放误删。
   b.owned.add(songId);
-  if (aliasLive(songId)) return "cached"; // 闸门 1（已缓存）
+  const live = findLiveEntry(songId);
+  if (live && refreshEntry(live.entry)) {
+    // cached 命中续期，避免"预取刚完成但 10/30 分钟后过期"式浪费
+    return "cached"; // 闸门 1（已缓存）
+  }
   if (inflight.has(songId)) return "inflight"; // 闸门 1（在途）
   // 同一首歌在同一桶里只排一次（多桶之间允许各排一份，inflight 全局去重兜底）。
   if (!b.queued.includes(songId)) b.queued.push(songId);
@@ -829,7 +853,10 @@ async function waitFillSettled(fill: MemFill, timeoutMs: number, signal?: AbortS
 }
 
 async function doPrefetch(songId: string, bucketId: string = DEFAULT_PREFETCH_BUCKET): Promise<void> {
-  if (aliasLive(songId)) return; // 闸门 1（排队期间可能已被填上）
+  const queuedLive = findLiveEntry(songId);
+  if (queuedLive && refreshEntry(queuedLive.entry)) {
+    return; // 闸门 1（排队期间可能已被填上，命中续期）
+  }
   const row = db.select().from(songs).where(eq(songs.id, songId)).get() as any;
   if (!row) return;
   // 闸门 0 的**权威版**（同步版本可能因句柄未装载而漏判，这里补一次，且装载句柄）：
@@ -851,9 +878,17 @@ async function doPrefetch(songId: string, bucketId: string = DEFAULT_PREFETCH_BU
   const resolvedId: string = resolved?.id ?? songId;
 
   // 解析后去重：同一个 resolvedId 可能被多个队列行映射（组内多个 web 兄弟行）。
-  if (bySong.has(resolvedId)) {
+  // ★ 2026-12-23：必须用 liveEntryFor 判断存活并续期；旧写法 `bySong.has` 不检查 TTL，
+  // 临近过期的条目会被静默跳过（不刷新也不重取），过期后播放回落冷路径（240 实测）。
+  const existing = liveEntryFor(resolvedId) ?? (songId !== resolvedId ? liveEntryFor(songId) : null);
+  if (existing) {
     alias.set(songId, resolvedId);
-    return;
+    if (refreshEntry(existing)) {
+      log.info(
+        `[prefetch] ${songId} cand=${resolvedId} 复用存活预取条目 token=${existing.token.slice(0, 12)}(已续期)`,
+      );
+      return;
+    }
   }
 
   // 闸门 5：网络源才下字节；`l:` 本地磁盘行改走「解析预热」(2026-11-05)。
@@ -931,7 +966,7 @@ async function doPrefetch(songId: string, bucketId: string = DEFAULT_PREFETCH_BU
     // D(2026-12-21)：空直链候选在 resolveNetworkInput → 换源闸门里已经「整曲下载 + 判官 +
     // 登记 membuf」⇒ 这里直接复用那次下载的字节，绝不再下第二遍。
     const reused = liveEntryFor(cand.id) ?? (cand.id !== resolvedId ? liveEntryFor(resolvedId) : null);
-    if (reused) {
+    if (reused && refreshEntry(reused)) {
       bySong.set(cand.id, reused);
       bySong.set(resolvedId, reused);
       alias.set(songId, resolvedId);
@@ -949,6 +984,11 @@ async function doPrefetch(songId: string, bucketId: string = DEFAULT_PREFETCH_BU
       evictStreamFallbackCache(cand.id);
       if (songId !== cand.id) evictStreamFallbackCache(songId);
       return "ok";
+    }
+    if (reused) {
+      // 续期失败（恰好过期）：清掉陈旧索引后继续新建填充，不能被死条目拦住。
+      bySong.delete(cand.id);
+      if (cand.id !== resolvedId) bySong.delete(resolvedId);
     }
     if (sf0.isUrlInCooldown(net.url)) {
       log.info(`[prefetch] ${songId} cand=${cand.id} URL 处于判死冷却期 ⇒ 跳过`);

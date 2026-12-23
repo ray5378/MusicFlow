@@ -432,8 +432,8 @@ export async function fetchWholeSongBuffered(
 // 子进程走的是 fetchRowBytes/WindowSource,不经本注册表),故用进程内存 Map 即可,
 // **不**沿用 raw_stream_tokens 的 SQLite 形态。
 
-/** 注册表条目空闲多久可回收。env `MEMBUF_TTL_MIN`(分钟)。 */
-export const MEM_STREAM_TTL_MS = 10 * 60 * 1000;
+/** 注册表条目空闲多久可回收（默认 30 分钟）。env `MEMBUF_TTL_MIN`(分钟)。 */
+export const MEM_STREAM_TTL_MS = 30 * 60 * 1000;
 /** 最多同时保留多少条。env `MEMBUF_MAX_ENTRIES`。 */
 export const MEM_STREAM_MAX_ENTRIES = 16;
 /** 注册表总字节上限。env `MEMBUF_MAX_TOTAL_MB`。
@@ -487,7 +487,7 @@ export function setStandbySongIds(fn: (() => Set<string>) | null): void {
 /** 在播条目的**绝对**驻留上限:长时间暂停/单曲循环也不会无限占内存。 */
 export const MEM_STREAM_PIN_MAX_MS = 30 * 60 * 1000;
 /** STANDBY 条目的空闲回收阈值:覆盖 MA 预打开下一首的提前量(实测 95s)并留 2.5 倍余量。
- *  刻意**不**用 TTL(10min) —— 那会把「已读免死」的条目长时间钉在预算里,
+ *  刻意**不**用 TTL(30min) —— 那会把「已读免死」的条目长时间钉在预算里,
  *  16 条塞满后 `registerMemStream` 腾不出位(反噬,见 2026-12-11 记录)。 */
 export const MEM_STREAM_STANDBY_IDLE_MS = 240_000;
 /** 切歌即时释放的宽限期(见 MemStreamEntry.evictAt)。 */
@@ -882,6 +882,20 @@ export function peekMemStream(token: string): boolean {
   return true;
 }
 
+/** 续期一条仍存活的内存流（不写 lastReadAt）—— 预取索引 cached/复用命中时延长 TTL。
+ *  已过期/不存在返回 false（并同步通知回收监听器，索引侧据此清掉陈旧条目）。 */
+export function touchMemStream(token: string, now: number = Date.now()): boolean {
+  const e = memStreams.get(token);
+  if (!e) return false;
+  if (now - e.at > memCfg().ttlMs) {
+    memStreams.delete(token);
+    notifyEvicted(token, e);
+    return false;
+  }
+  e.at = now;
+  return true;
+}
+
 /** 取一条内存流(命中即续期)。过期/不存在返回 null。
  *  `now` 仅供测试注入时间轴(生产不传 = Date.now(),行为不变)。 */
 export function resolveMemStream(
@@ -920,7 +934,7 @@ export function releaseMemStream(token: string): number {
 
 // ==================== 主动回收(周期清扫) ====================
 // 旧机制只有注册时惰性驱逐(条数/总量/TTL),低流量时段消费完的整曲会驻留到
-// TTL(10min)甚至更久 —— 而 membuf 条目按设计**不复用**(每次新 stream 请求都
+// TTL(30min)甚至更久 —— 而 membuf 条目按设计**不复用**(每次新 stream 请求都
 // 重新整曲缓冲),滞留即死重。这里按三态(判据见文件上方)主动回收:
 //   · PINNED  → 不回收,仅受 MEM_STREAM_PIN_MAX_MS 绝对上限;
 //   · STANDBY → 空闲 MEM_STREAM_STANDBY_IDLE_MS 回收(覆盖 MA 预打开提前量);

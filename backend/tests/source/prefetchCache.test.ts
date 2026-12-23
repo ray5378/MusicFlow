@@ -36,6 +36,7 @@ import {
   prefetchStats,
   prefetchToken,
   prefetchUpcoming,
+  registerVerifiedMemBuffer,
   releasePrefetchBucket,
   resetPrefetchForTest,
 } from "../../src/services/source/prefetchCache.js";
@@ -43,6 +44,7 @@ import { resetPrefetchSettings } from "../../src/services/source/prefetchConfig.
 import {
   bufferedInFlightBytes,
   fetchSongWithRetryWindow,
+  MEM_STREAM_TTL_MS,
   registerMemStream,
   resetMemStreamsForTest,
   resetRetryLoopsForTest,
@@ -1197,13 +1199,13 @@ describe("⑪ 按播放器分桶的预取调度", () => {
     await warm;
   });
 
-  it("桶空闲回收：10 分钟没有活动的桶整桶丢掉（含排队项）", () => {
-    // 两个桶：stale 建完后不再活动；fresh 在「10 分钟后」触发一次，drain 顺带清扫。
+  it("桶空闲回收：30 分钟没有活动的桶整桶丢掉（含排队项）", () => {
+    // 两个桶：stale 建完后不再活动；fresh 在「30 分钟后」触发一次，drain 顺带清扫。
     prefetchUpcoming(peekOf(["ttl-cur", "ttl-a"]), 1, "stale");
     expect(prefetchBucketsForTest().some((b) => b.id === "stale")).toBe(true);
 
     const realNow = Date.now();
-    const spy = vi.spyOn(Date, "now").mockReturnValue(realNow + 11 * 60_000);
+    const spy = vi.spyOn(Date, "now").mockReturnValue(realNow + 31 * 60_000);
     try {
       prefetchUpcoming(peekOf(["ttl-cur", "ttl-b"]), 1, "fresh");
     } finally {
@@ -1243,11 +1245,58 @@ describe("⑪ 按播放器分桶的预取调度", () => {
     expect(calls.length).toBe(1);
     expect(prefetchHit(ROW_W.id)).toBeTruthy();
   });
+
+  // ---- 2026-12-23：TTL 默认 30 分钟 + 直接登记条目续期/过期重取（240 线上归因修复）----
+  it("(ttl-0) 默认 TTL 常量对齐 30 分钟", () => {
+    expect(MEM_STREAM_TTL_MS).toBe(30 * 60 * 1000);
+    expect(getPrefetchSettings().entryTtlSec).toBe(1800);
+  });
+
+  it("(ttl-a) 换源闸门直接登记条目：cached 命中续期 TTL，不二次下载", async () => {
+    const buf = Buffer.concat([Buffer.from("fLaC", "latin1"), Buffer.alloc(128 * 1024, 0)]);
+    expect(await registerVerifiedMemBuffer(buf, buf.length, { songId: ROW_W.id })).toBe(true);
+    expect(prefetchHit(ROW_W.id)).toBeTruthy();
+    const before = calls.length;
+
+    const t0 = Date.now();
+    const spy = vi.spyOn(Date, "now").mockReturnValue(t0 + 20 * 60_000);
+    try {
+      await prefetchSong(ROW_W.id, "ttl-direct");
+    } finally {
+      spy.mockRestore();
+    }
+    await quiesce();
+    expect(calls.length).toBe(before);
+
+    // 40 分钟：若 20 分钟那次 cached 没续期，原 30 分钟 TTL 已过期；续期后仅过 20 分钟仍存活。
+    const spy2 = vi.spyOn(Date, "now").mockReturnValue(t0 + 40 * 60_000);
+    try {
+      expect(prefetchHit(ROW_W.id)).toBeTruthy();
+    } finally {
+      spy2.mockRestore();
+    }
+  });
+
+  it("(ttl-b) 预取条目过期后重新预取会真正取流，不被 bySong.has 静默吞掉", async () => {
+    const buf = Buffer.concat([Buffer.from("fLaC", "latin1"), Buffer.alloc(128 * 1024, 0)]);
+    expect(await registerVerifiedMemBuffer(buf, buf.length, { songId: ROW_W.id })).toBe(true);
+    const before = calls.length;
+    const t0 = Date.now();
+    const spy = vi.spyOn(Date, "now").mockReturnValue(t0 + 31 * 60_000);
+    try {
+      await prefetchSong(ROW_W.id, "ttl-expired");
+    } finally {
+      spy.mockRestore();
+    }
+    await quiesce();
+    expect(calls.length).toBe(before + 1);
+    expect(prefetchHit(ROW_W.id)).toBeTruthy();
+  });
 });
 
 // ==================== ⑫ 播放结束的预取内存回收（2026-12-01 用户要求） ====================
 // 分桶后每个播放器各自预取；播放一结束（停止/清空/下线/换队）必须立刻把它名下的
-// 预取内存与索引用掉，不能等 10 分钟桶 TTL / membuf TTL 才慢慢回收。
+// 预取内存与索引用掉，不能等 30 分钟桶 TTL / membuf TTL 才慢慢回收。
 describe("⑫ 播放结束的预取内存回收", () => {
   function seedDav(id: string): void {
     sqlite
@@ -1321,7 +1370,7 @@ describe("⑫ 播放结束的预取内存回收", () => {
     expect(prefetchHit("ttl2-a")).toBeTruthy();
 
     const realNow = Date.now();
-    const spy = vi.spyOn(Date, "now").mockReturnValue(realNow + 11 * 60_000);
+    const spy = vi.spyOn(Date, "now").mockReturnValue(realNow + 31 * 60_000);
     try {
       prefetchUpcoming(peekOf(["ttl2-cur", "ttl2-b"]), 1, "fresh-player");
     } finally {

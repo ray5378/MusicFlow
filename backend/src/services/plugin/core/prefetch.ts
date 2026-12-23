@@ -59,8 +59,8 @@ export const prefetchManifest: PluginManifest = {
       key: "entryTtlSec",
       label: "预取缓存有效期(秒)",
       type: "number",
-      default: 600,
-      help: "预取条目在内存中的保留时长(60-3600 秒);到期仍未播放则自动清除。默认 600",
+      default: 1800,
+      help: "预取条目在内存中的保留时长(60-3600 秒);到期仍未播放则自动清除。默认 1800",
     },
     {
       key: "maxAltSources",
@@ -129,7 +129,7 @@ export const prefetchManifest: PluginManifest = {
         },
         entryTtlSec: {
           label: "Prefetch entry TTL (seconds)",
-          help: "How long a prefetched entry stays in memory if unused (60-3600s). Default 600.",
+          help: "How long a prefetched entry stays in memory if unused (60-3600s). Default 1800.",
         },
         maxAltSources: {
           label: "Alternate sources",
