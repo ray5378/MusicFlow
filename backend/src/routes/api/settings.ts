@@ -10,6 +10,12 @@ import {
   setHeapLimitMB,
 } from "../../services/system/heapLimit.js";
 import {
+  STREAM_BUFFER_NUM_SPECS,
+  getStreamBufferSettings,
+  resetStreamBufferSettings,
+  setStreamBufferSettings,
+} from "../../services/source/streamBufferConfig.js";
+import {
   BusinessErrorCode,
   PLAY_PREFERENCE_PLUGIN_ID,
   adminMiddleware,
@@ -243,6 +249,29 @@ app.put("/v1/playback-sources/settings", adminMiddleware, async (c) => {
   // 用的是同文件的 evictStreamFallbackCache;这里改的是全局顺序,故清全部而非单曲)。
   clearStreamFallbackCache();
   return c.json({ success: true, priority });
+});
+
+// ==================== 整曲缓冲 / 预取候选超时(2026-12-23,「媒体获取」页设置项) ====================
+// 用户拍板:不做 env 覆盖优先,改为 Web 前端设置项(settings 表 stream.buffer.settings)。
+//   · 播放整曲缓冲:停摆默认 15s / 总时长默认 25s(WebDAV 固定 30s/120s,不在此配置);
+//   · 预取候选:停摆默认 10s / 总时长默认 25s。
+// 单位秒;PUT 合并语义(只改带上来的字段);返回实际生效全量 + 每字段范围供前端提示。
+app.get("/v1/playback-sources/buffer-settings", adminMiddleware, (c) => c.json({
+  success: true,
+  settings: getStreamBufferSettings(),
+  specs: STREAM_BUFFER_NUM_SPECS,
+}));
+
+app.put("/v1/playback-sources/buffer-settings", adminMiddleware, async (c) => {
+  const body = await c.req.json().catch(() => ({} as any));
+  if (body?.reset === true) {
+    const settings = resetStreamBufferSettings();
+    createLogger("ADMIN").info(`[buffer] 超时设置已恢复默认 ${JSON.stringify(settings)}`);
+    return c.json({ success: true, settings, specs: STREAM_BUFFER_NUM_SPECS });
+  }
+  const settings = setStreamBufferSettings(body);
+  createLogger("ADMIN").info(`[buffer] 整曲缓冲/预取候选超时设置已更新 ${JSON.stringify(settings)}`);
+  return c.json({ success: true, settings, specs: STREAM_BUFFER_NUM_SPECS });
 });
 
 // 2026-12-20:预取/判官参数已整张搬进内置插件 core-prefetch(plugins 表 config),

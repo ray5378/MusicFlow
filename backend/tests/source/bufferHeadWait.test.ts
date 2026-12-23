@@ -18,6 +18,8 @@ import {
 } from "../../src/services/source/prefetchCache.js";
 import {
   fetchSongWithRetryWindow,
+  getMemFill,
+  startMemFill,
   PROJECTION_MIN_OBSERVE_MS,
   PROJECTION_MIN_SAMPLE_BYTES,
   PROJECTION_TICK_MS,
@@ -148,6 +150,7 @@ afterEach(() => {
   vi.unstubAllGlobals();
   delete process.env.STREAM_BUFFER_HEAD_WAIT_MS;
   delete process.env.STREAM_BUFFER_SKIP_OVER_MB;
+  delete process.env.STREAM_BUFFER_BUDGET_MB;
 });
 
 /** 轮询等待条件成立(不用 vi.waitUntil,避免版本差异;超时即失败)。 */
@@ -167,7 +170,19 @@ describe("batch44-R:整曲缓冲有界等待(首字节优先)", () => {
     expect(src?.source).toContain("/rest/membuf/");
   });
 
-  it("(b) 缓冲超 head-wait ⇒ ~N ms 返回直通,后台循环不取消且可被 join 命中", async () => {
+  it("(i) 预算满 ⇒ 拒绝新填充(显式失败),不驱逐在用条目、不直通、不打上游", async () => {
+    // envInt 要求正数再向下取整:0.5MB → 0 字节预算。
+    process.env.STREAM_BUFFER_BUDGET_MB = "0.5";
+    // 已有一条在用填充(模拟正在播的大文件):预算满时绝不能被驱逐。
+    const inUse = startMemFill("in-use-song");
+    expect(inUse).toBeTruthy();
+    const src = await resolveTranscodeInput({}, ROW_W, { buffering: true });
+    expect(src).toBeNull(); // 显式失败,不走直通
+    expect(calls.length).toBe(0); // 拒绝新填充,没有发起新上游读取
+    expect(getMemFill("in-use-song")).toBe(inUse); // 在用条目仍在,未被驱逐
+  });
+
+  it("(b) 缓冲超 head-wait ⇒ 立即切渐进内存流(不直通),填充继续且完成后可复用", async () => {
     process.env.STREAM_BUFFER_HEAD_WAIT_MS = "60";
     blockFirst = true;
     const p = resolveTranscodeInput({}, ROW_W, { buffering: true });
@@ -175,21 +190,22 @@ describe("batch44-R:整曲缓冲有界等待(首字节优先)", () => {
     const t0 = Date.now();
     const src = await p;
     const elapsed = Date.now() - t0;
-    // ~60ms 量级返回(远小于 18s 单次 deadline / 30min 重试窗口),走既有直通路径。
+    // ~60ms 量级返回(远小于单次 deadline / 重试窗口),切渐进内存流(同一份填充,不直通)。
     expect(elapsed).toBeLessThan(2000);
-    expect(src?.source).not.toContain("/rest/membuf/");
-    expect(src?.source).toContain("/rest/dlna/stream/"); // loopbackRawStreamUrl 直通
-    // 后台共享循环仍在跑(key 未注销 ⇒ 循环未被取消)
-    expect(retryLoopKeysForTest()).toContain(`song:${ROW_W.id}`);
+    expect(src?.source).toContain("/rest/membuf/");
+    // 填充仍在后台继续(请求返回不取消填充)。
+    const fill = getMemFill(ROW_W.id);
+    expect(fill).toBeTruthy();
+    expect(fill!.ended).toBe(false);
 
-    // 下一个请求 join 在途循环;释放上游 ⇒ 缓冲落地,join 命中(只此一路,无第二次取流)。
-    const joiner = fetchSongWithRetryWindow(`song:${ROW_W.id}`, DAV_ORIGIN + "/dav/a.flac", {}, {});
-    await new Promise((r) => setTimeout(r, 30));
+    // 释放上游 ⇒ 同一份填充继续读完并落地(只此一路,无第二次取流)。
     releaseFirst();
-    const jr = await joiner;
-    expect(jr.ok).toBe(true);
+    await waitFor(() => getMemFill(ROW_W.id)?.ended === true);
     expect(calls.length).toBe(1);
-    await waitFor(() => retryLoopKeysForTest().length === 0); // 循环结束 ⇒ key 正常注销
+    // 下一个请求直接复用已落地内存/同一份填充,零额外上游。
+    const src2 = await resolveTranscodeInput({}, ROW_W, { buffering: true });
+    expect(src2?.source).toContain("/rest/membuf/");
+    expect(calls.length).toBe(1);
   });
 
   it("(c) prefetchHit 命中路径零等待,不受 head-wait 影响", async () => {

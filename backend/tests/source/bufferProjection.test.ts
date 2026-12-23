@@ -28,6 +28,7 @@ import {
   resetPrefetchForTest,
 } from "../../src/services/source/prefetchCache.js";
 import {
+  getMemFill,
   resetMemStreamsForTest,
   resetRetryLoopsForTest,
   retryLoopKeysForTest,
@@ -220,7 +221,7 @@ describe("投影早退 + 冷播放搭车(过 resolveTranscodeInput)", () => {
     await waitFor(() => retryLoopKeysForTest().length === 0);
   });
 
-  it("(ii) 慢源:投影超上界 ⇒ 远早于上界回退直通,后台循环不取消", async () => {
+  it("(ii) 慢源:投影超上界 ⇒ 远早于上界立即切渐进内存流(不直通),填充继续", async () => {
     totalBytes = 56 * MB;
     gapMs = 1_500; // 300KB/1.5s ≈ 0.2MB/s ⇒ 整曲 ~4.6min,投影必超 8s 上界
     const t0 = Date.now();
@@ -230,14 +231,15 @@ describe("投影早退 + 冷播放搭车(过 resolveTranscodeInput)", () => {
     // 且不小于最小观察窗(证明不是没判断就退)。
     expect(elapsed).toBeGreaterThanOrEqual(PROJECTION_MIN_OBSERVE_MS);
     expect(elapsed).toBeLessThan(4_000);
-    expect(src?.source).not.toContain("/rest/membuf/");
-    expect(src?.source).toContain("/rest/dlna/stream/"); // loopbackRawStreamUrl 直通
-    // 后台 single-flight 循环仍在跑(key 未注销 ⇒ 未被取消),缓冲落地后下一个请求可命中。
-    expect(retryLoopKeysForTest()).toContain(`song:${ROW_W.id}`);
+    // 不再回退直通:返回同一份在填填充的渐进内存地址。
+    expect(src?.source).toContain("/rest/membuf/");
+    const fill = getMemFill(ROW_W.id);
+    expect(fill).toBeTruthy();
+    expect(fill!.ended).toBe(false);
 
-    // 上游转快 ⇒ 后台循环落地(仍只此一路,没有第二份下载)。
+    // 上游转快 ⇒ 同一份填充继续读完落地(仍只此一路,没有第二份下载)。
     gapMs = 0;
-    await waitFor(() => retryLoopKeysForTest().length === 0, 15_000);
+    await waitFor(() => getMemFill(ROW_W.id)?.ended === true, 15_000);
     expect(calls.length).toBe(1);
   });
 

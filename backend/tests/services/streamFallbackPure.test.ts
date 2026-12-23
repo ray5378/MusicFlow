@@ -16,6 +16,7 @@ import {
   findFallbackStream,
   getCachedPlayability,
 } from "../../src/services/source/online/streamFallback.js";
+import { setStreamSourcePriority } from "../../src/services/source/online/streamSourcePriority.js";
 
 initDatabase();
 
@@ -100,6 +101,22 @@ describe("findFallbackStream 纯 stream 插件跨插件兜底", () => {
     expect(got.song.id).toBe("s-hit");
     expect(got.song.sourceData).toContain("314931169");
     expect(got.song.pluginEntry).toBe("gmd-like");
+  });
+
+  it("①-b P0 白名单:stream.sourcePriority 非空且不含 lx-pure ⇒ 绝不调用列表外插件", async () => {
+    insertSong("s-wl", JSON.stringify({ source: "kuwo", remoteId: "314931169" }));
+    regPrimary();
+    const lxSpy = vi.fn(async () => "http://lx.test/kw.mp3");
+    reg("lx-pure", ["stream"], { resolveStream: lxSpy });
+    setStreamSourcePriority(["gmd-like"]);
+    try {
+      vi.stubGlobal("fetch", vi.fn(async () => RESP_OK()));
+      const r = await findFallbackStream("s-wl", "碎碎念", "队长", "", 240, "gmd-like", "kuwo");
+      expect(r).toBeNull();
+      expect(lxSpy).not.toHaveBeenCalled();
+    } finally {
+      setStreamSourcePriority([]);
+    }
   });
 
   it("② resolveStream 返回空串 → 该跳跳过,整体失败(null)", async () => {

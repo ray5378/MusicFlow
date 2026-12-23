@@ -110,7 +110,8 @@ const DAV_ORIGIN = "http://127.0.0.1:18777";
 // ---------------- 库内行 ----------------
 const ROW_W = { id: "pf-w", type: "local", path: "w:davsrc:/dav/a.flac", size: 5 * MB, url: null, streamHeaders: null, cachePath: null };
 const ROW_L = { id: "pf-l", type: "local", path: "l:localdisk:/MUSIC/a.flac", size: 5 * MB, url: null, streamHeaders: null, cachePath: null };
-const ROW_BIG = { id: "pf-big", type: "local", path: "w:davsrc:/dav/big.flac", size: 200 * MB, url: null, streamHeaders: null, cachePath: null };
+// 2026-12-23:单文件上限由 100MB 放宽到 1GB(无损大文件),用 >1GB 的行验证 too-big 闸门。
+const ROW_BIG = { id: "pf-big", type: "local", path: "w:davsrc:/dav/big.flac", size: 1100 * MB, url: null, streamHeaders: null, cachePath: null };
 const ROW_WEB = { id: "pf-web", type: "web", path: "web:plugin:x", url: "http://up.example/1.mp3", streamHeaders: null, cachePath: null, size: 0 };
 /** 无时长基准行（曲库 duration=0）—— 判官应保守放过。 */
 const ROW_NODUR = { id: "pf-nodur", type: "local", path: "w:davsrc:/dav/nodur.flac", size: 5 * MB };
@@ -340,7 +341,7 @@ describe("④ 五道闸门", () => {
     expect(prefetchHit(ROW_L.id)).toBeNull();
   });
 
-  it("单曲超过 STREAM_BUFFER_MAX_MB(100MB)不预取(必然 too-big)", async () => {
+  it("单曲超过 STREAM_BUFFER_MAX_MB(1GB)不预取(必然 too-big)", async () => {
     await prefetchSong(ROW_BIG.id);
     await quiesce();
     expect(calls.length).toBe(0);
@@ -1058,9 +1059,9 @@ describe("⑩ 适应度函数:预取/播放路径边界", () => {
     expect(code).not.toMatch(/STREAM_BUFFER_(STALL_MS|TIMEOUT_MS|TOTAL_TIMEOUT_MS)\s*=[^=]/);
   });
 
-  it("(c) 常量锁:播放路径默认 stall/deadline 保持 10s/18s", () => {
-    expect(STREAM_BUFFER_STALL_MS).toBe(10_000);
-    expect(STREAM_BUFFER_TOTAL_TIMEOUT_MS).toBe(18_000);
+  it("(c) 常量锁:播放路径默认 stall/deadline 为 15s/25s(2026-12-23 用户拍板)", () => {
+    expect(STREAM_BUFFER_STALL_MS).toBe(15_000);
+    expect(STREAM_BUFFER_TOTAL_TIMEOUT_MS).toBe(25_000);
   });
 
   it("(d) 方向锁:预取默认超时严格宽于播放路径", () => {

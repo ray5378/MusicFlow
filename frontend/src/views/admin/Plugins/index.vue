@@ -470,6 +470,15 @@ const streamSourcePriority = ref<string[]>([]);
 const availableStreamSources = ref<Array<{ value: string; label: string }>>([]);
 const savingStreamPriority = ref(false);
 
+// ---- 整曲缓冲 / 预取候选超时(2026-12-23:Web 设置项为真源,不做 env 覆盖优先) ----
+// 单位秒;后端 stream.buffer.settings 合并保存,保存后下一次取流立即生效。
+const bufferSettings = reactive({
+  playbackStallSec: 15,
+  playbackDeadlineSec: 25,
+  prefetchStallSec: 10,
+  prefetchDeadlineSec: 25,
+});
+
 // ---- 起播 TTFB 金丝雀探针(默认关;settings 存储,即存即切;开启需先钉死一首网络源歌曲) ----
 const probeSettings = reactive({ enabled: false, songId: "" });
 const probeSnapshot = ref<any>(null);
@@ -1495,6 +1504,8 @@ async function loadMediaSettings() {
     const p = await api.get("/rest/api/v1/playback-sources/settings");
     if (Array.isArray(p.data?.priority)) streamSourcePriority.value = p.data.priority;
     if (Array.isArray(p.data?.available)) availableStreamSources.value = p.data.available;
+    // 整曲缓冲/预取候选超时(2026-12-23):与媒体获取设置同批次加载。
+    await loadBufferSettings();
     // 起播 TTFB 探针开关(默认关):与预取参数同一批次加载,附带运行快照。
     await loadProbeSettings();
   } catch { /* 后端旧版本无此端点时保持默认 */ }
@@ -1527,6 +1538,26 @@ async function saveStreamSourcePriority(): Promise<boolean> {
     return false;
   } finally {
     savingStreamPriority.value = false;
+  }
+}
+
+/** 整曲缓冲/预取候选超时加载(后端旧版本无此端点时保持默认值)。 */
+async function loadBufferSettings(): Promise<void> {
+  try {
+    const r = await api.get("/rest/api/v1/playback-sources/buffer-settings");
+    if (r.data?.settings) Object.assign(bufferSettings, r.data.settings);
+  } catch { /* 旧版本无此端点:保持默认 15/25/10/25 */ }
+}
+
+/** 整曲缓冲/预取候选超时保存(合并语义;后端 clamp 后返回生效值)。 */
+async function saveBufferSettings(): Promise<boolean> {
+  try {
+    const r = await api.put("/rest/api/v1/playback-sources/buffer-settings", { ...bufferSettings });
+    if (r.data?.settings) Object.assign(bufferSettings, r.data.settings);
+    return true;
+  } catch (e: any) {
+    ElMessage.error(e?.response?.data?.error || t('admin.plugins.mediaSaveFailed'));
+    return false;
   }
 }
 
@@ -1605,16 +1636,17 @@ async function onPickProbeSong(row: any): Promise<void> {
   await saveProbeSettings();
 }
 
-/** 一次性保存「歌词获取」+「封面获取」+「播放来源优先级」(预取/判官参数改在 core-prefetch 插件配置弹窗)。 */
+/** 一次性保存「歌词获取」+「封面获取」+「播放来源优先级」+「整曲缓冲/预取候选超时」。 */
 async function saveAllMedia() {
   savingMedia.value = true;
-  const [a, b, c] = await Promise.all([
+  const [a, b, c, d] = await Promise.all([
     saveMediaSettings("lyrics"),
     saveMediaSettings("covers"),
     saveStreamSourcePriority(),
+    saveBufferSettings(),
   ]);
   savingMedia.value = false;
-  if (a && b && c) ElMessage.success(t('admin.plugins.mediaSaved'));
+  if (a && b && c && d) ElMessage.success(t('admin.plugins.mediaSaved'));
 }
 
 async function startBackfill(kind: "lyrics" | "covers") {
@@ -1823,6 +1855,7 @@ const mediaCtx = computed(() => ({
   streamSourcePriority: streamSourcePriority.value,
   availableStreamSources: availableStreamSources.value,
   onStreamPriorityChange,
+  bufferSettings,
   probeSettings,
   savingProbe: savingProbe.value,
   onProbeToggle,

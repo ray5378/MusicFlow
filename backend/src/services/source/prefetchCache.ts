@@ -48,7 +48,7 @@
 //   1. 同曲去重（已缓存 / 在途）；
 //   2. 全局并发 1（串行排队，不并发 —— 天翼那跳带宽共享，并发只会一起变慢并拖慢正在播的那条）；
 //   3. 预算：在途 + 预估 > 全局预算 × 0.5 → 放弃（给正在播的那条留一半）；
-//   4. 单曲 > `STREAM_BUFFER_MAX_FILE_MB`(100MB) → 跳过（必然 too-big，白取）；
+//   4. 单曲 > `STREAM_BUFFER_MAX_FILE_MB`(1GB,2026-12-23 起) → 跳过（必然 too-big，白取）；
 //   5. 只预取网络源（web 无可用 cachePath / `w:` 行）；`l:` 本地磁盘行**不下字节**，只做
 //      「解析预热」—— 提前把 `resolvePlayableRow` 的结论算好（2026-11-05）。
 //
@@ -63,15 +63,23 @@ import { sniffMagic } from "../fetch/integrity.js";
 import { parseBuffer } from "music-metadata";
 import { checkAudioTagIdentity } from "./audioIdentity.js";
 import {
+  appendMemFill,
   bufferedInFlightBytes,
+  claimFillDriver,
+  discardMemFill,
   fetchWholeSongBuffered,
+  finishMemFill,
+  getMemFill,
   onMemStreamEvicted,
   peekMemStream,
   registerMemStream,
   releaseMemStream,
+  startMemFill,
   STREAM_BUFFER_BUDGET_MB,
   STREAM_BUFFER_MAX_FILE_MB,
+  type MemFill,
 } from "./bufferedFetch.js";
+import { getPrefetchCandidateTimeoutsMs } from "./streamBufferConfig.js";
 import { peekUpcomingPositions, type QueuePeekSource } from "../player/preProbeScheduler.js";
 import { getPrefetchSettings } from "./prefetchConfig.js";
 
@@ -91,16 +99,17 @@ export const PREFETCH_DEADLINE_MS = 120_000;
 /** 单次预取的停摆判据（ms）。天翼是「慢但不停」，10s 太激进 —— 它不是停摆，只是慢。 */
 export const PREFETCH_STALL_MS = 30_000;
 /**
- * 单候选取流的**总时长硬顶**（ms）。候选链逐个试，单个候选不能吃掉全部预算 ——
- * 首选源 15s 都拿不下来就立即换下一个候选（2026-12-01 用户拍板「单候选 15s 快速失败」）。
+ * 单候选取流的**总时长硬顶**（ms，默认值；运行时真源是 Web「媒体获取」页设置
+ * `stream.buffer.settings.prefetchDeadlineSec`，2026-12-23 用户拍板 15s → 25s）。
+ * 候选链逐个试，单个候选不能吃掉全部预算；WebDAV 候选仍走 30s/120s 固定档。
  */
-export const PREFETCH_CANDIDATE_DEADLINE_MS = 15_000;
+export const PREFETCH_CANDIDATE_DEADLINE_MS = 25_000;
 /**
- * 单候选的**停摆/首连判据**（ms）。2.5s 没有任何字节推进即判这个候选不可用，
- * 立即换下一个候选（2026-12-01 用户拍板「单候选连接 2.5s」）。后台预取放宽的总时长
- * 只服务于「慢但持续」的源；连不上就不要再占串行通道。
+ * 单候选的**停摆/首连判据**（ms，默认值；运行时真源是 Web「媒体获取」页设置
+ * `stream.buffer.settings.prefetchStallSec`，2026-12-23 用户拍板 2.5s → 10s）。
+ * 240 实测 gmdl TTFB p95 3.42s/max 3.49s，旧 2.5s 会误杀约 24% 的正常候选。
  */
-export const PREFETCH_CANDIDATE_STALL_MS = 2_500;
+export const PREFETCH_CANDIDATE_STALL_MS = 10_000;
 /** 无 size 信息（web 行常为 0）时的预估字节数 —— 取 240 曲库 `w:` 行实测均值 29.3MB。 */
 export const PREFETCH_ASSUMED_BYTES = 30 * MB;
 /**
@@ -807,6 +816,16 @@ async function warmLocalResolve(resolvedId: string, queueId: string): Promise<vo
   }
 }
 
+/** 等一个已有填充结束(ended/error)或超时/被外部 abort。轮询 50ms(后台路径,成本可忽略)。 */
+async function waitFillSettled(fill: MemFill, timeoutMs: number, signal?: AbortSignal): Promise<void> {
+  const t0 = Date.now();
+  while (!fill.ended && !fill.error) {
+    if (signal?.aborted) return;
+    if (Date.now() - t0 >= timeoutMs) return;
+    await new Promise<void>((r) => setTimeout(r, 50));
+  }
+}
+
 async function doPrefetch(songId: string, bucketId: string = DEFAULT_PREFETCH_BUCKET): Promise<void> {
   if (aliasLive(songId)) return; // 闸门 1（排队期间可能已被填上）
   const row = db.select().from(songs).where(eq(songs.id, songId)).get() as any;
@@ -933,18 +952,87 @@ async function doPrefetch(songId: string, bucketId: string = DEFAULT_PREFETCH_BU
       return "skip";
     }
     const webdavCand = isWebDAVSourceSong(cand);
-    const r = await fetchWholeSongBuffered(net.url, net.headers, {
-      signal: ctrl.signal,
-      retries: 0,
-      // P1-5（2026-12-01）：单候选 15s 硬顶 + 2.5s 停摆判据 —— 连不上/不动就立刻
-      // 换下一个候选，不再用「整曲 120s / 停摆 30s」的全局档把一个死源耗到底。
-      // WebDAV 例外：网盘慢但可播，走 webdav 放宽缺省（停摆 30s / 总时长 120s），避免把慢源预取误判死。
-      ...(webdavCand
-        ? { webdav: true }
-        : { deadlineMs: PREFETCH_CANDIDATE_DEADLINE_MS, stallMs: PREFETCH_CANDIDATE_STALL_MS }),
-    });
+
+    // ---- 统一下载器/单曲单次上游读取(2026-12-23)----
+    // 同一首歌只保留一条 MemFill:冷路径/其他请求正在填时直接等它落地并复用索引,
+    // 不再起第二份上游读取;本预取创建 fill 后边下边写进 fill,判官通过才 finishMemFill
+    // 登记进 memStreams(未过判官前不暴露完成态索引,保持原「判官先于登记」语义)。
+    const indexFillEntry = (f: MemFill, bytes: number): PrefetchEntry | null => {
+      if (!f.readyToken || !loopbackBaseRef) return null;
+      return {
+        token: f.readyToken,
+        url: `${loopbackBaseRef()}/rest/membuf/${f.readyToken}`,
+        bytes: bytes > 0 ? bytes : f.received,
+        at: Date.now(),
+      };
+    };
+    const existingFill = getMemFill(resolvedId);
+    if (existingFill) {
+      if (!existingFill.ended && !existingFill.error) {
+        // 冷路径(或其它请求)正在填同一首:等它结束(有界),绝不并行起第二份上游。
+        await waitFillSettled(existingFill, prefetchDeadlineMs(), ctrl.signal);
+      }
+      // 只有登记 token 仍存活才算可复用;释放/驱逐后的陈旧完成条目先摘除再重新填。
+      if (existingFill.ended && existingFill.readyToken && peekMemStream(existingFill.readyToken)) {
+        const entry = indexFillEntry(existingFill, existingFill.received);
+        if (!entry) return "skip";
+        bySong.set(cand.id, entry);
+        if (cand.id !== resolvedId) bySong.set(resolvedId, entry);
+        alias.set(songId, resolvedId);
+        log.info(`[prefetch] ${songId} cand=${cand.id} 复用同曲在填/已填字节(不再二次下载)`);
+        return "ok";
+      }
+      // 已有失败态:静默跳过,不重试同一死源。
+      if (existingFill.error) {
+        log.debug(`[prefetch] ${songId} cand=${cand.id} 同曲填充已失败 reason=${existingFill.error} ⇒ 跳过`);
+        return "skip";
+      }
+      // 已完成但登记 token 已释放/无 token:摘掉旧条目,继续创建新填充。
+      if (existingFill.ended) {
+        discardMemFill(existingFill, "stale-fill");
+      }
+    }
+    const fill = startMemFill(resolvedId);
+    if (!fill) {
+      log.debug(`[prefetch] ${songId} 并发填充已满 ⇒ 跳过预取`);
+      return "skip";
+    }
+    fill.prefetched = true;
+    if (!claimFillDriver(fill)) {
+      log.debug(`[prefetch] ${songId} 同曲填充已有驱动器 ⇒ 跳过(等待已有驱动)`)
+      return "skip";
+    }
+    // 独立 abort 通道:清扫/判死 abortMemFill 时只中止本次上游读取,不影响预取后续候选。
+    const fillCtrl = new AbortController();
+    const onOuterAbort = () => fillCtrl.abort(new Error("prefetch-abort"));
+    if (ctrl.signal.aborted) fillCtrl.abort(new Error("prefetch-abort"));
+    else ctrl.signal.addEventListener("abort", onOuterAbort, { once: true });
+    fill.abort = fillCtrl;
+
+    // P1(2026-12-23):预取候选超时改读 Web「媒体获取」页设置(默认停摆 10s / 总时长 25s);
+    // WebDAV 候选仍走固定 30s/120s 档。240 实测 gmdl TTFB p95 3.42s,旧 2.5s 误杀约 24%。
+    const candTimeouts = getPrefetchCandidateTimeoutsMs();
+    let r: Awaited<ReturnType<typeof fetchWholeSongBuffered>>;
+    try {
+      r = await fetchWholeSongBuffered(net.url, net.headers, {
+        signal: fillCtrl.signal,
+        retries: 0,
+        sink: {
+          onHeaders: (len) => { if (len && len > 0) fill.total = len; },
+          onChunk: (chunk) => appendMemFill(fill, chunk),
+          emittedBytes: () => fill.received,
+        },
+        ...(webdavCand
+          ? { webdav: true }
+          : { deadlineMs: candTimeouts.deadlineMs, stallMs: candTimeouts.stallMs }),
+      });
+    } finally {
+      ctrl.signal.removeEventListener("abort", onOuterAbort);
+    }
     if (!r.ok) {
       // 静默：kind 不写任何可播性缓存（那是 PreProbe 的地盘）。
+      // 取流失败:放弃本填充(摘表,让冷路径/下一候选可重新开填充)。
+      discardMemFill(fill, `fetch:${r.kind}`);
       log.debug(`[prefetch] ${songId} cand=${cand.id} 未成 kind=${r.kind}${r.err ? ` err=${r.err}` : ""}`);
       return "skip";
     }
@@ -961,6 +1049,8 @@ async function doPrefetch(songId: string, bucketId: string = DEFAULT_PREFETCH_BU
         evaluatedIds.add(cand.id);
         const act = verdict.actualSec !== undefined ? ` 实际${Math.round(verdict.actualSec)}s` : "";
         const exp = verdict.expectedSec !== undefined ? ` 期望${Math.round(verdict.expectedSec)}s` : "";
+        // 判死:放弃本填充(正在从该填充读的冷路径连接随之收尾)。
+        discardMemFill(fill, `judge:${verdict.reason}`);
         if (verdict.reason === "too-small") {
           // 先不判死、不写负缓存：主链走完其他源后再重试一次（见 tooSmallRetry）。
           log.info(
@@ -987,9 +1077,12 @@ async function doPrefetch(songId: string, bucketId: string = DEFAULT_PREFETCH_BU
       }
       evaluatedIds.add(cand.id);
     }
-    const token = registerMemStream(r.buf, undefined, { songId: resolvedId, prefetched: true });
+    // 判官通过 → 合并整曲并登记进 memStreams(后续 Range/seek 走同一份内存字节)。
+    finishMemFill(fill);
+    const token = fill.readyToken;
     // 驱逐不掉（全是正在消费的在用条目）→ 放弃登记，绝不踢正在播的那条。
     if (!token) {
+      discardMemFill(fill, "register-failed");
       log.debug(`[prefetch] ${songId} cand=${cand.id} 注册表无空位，放弃登记（不驱逐在用条目）`);
       return "skip";
     }

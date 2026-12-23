@@ -45,13 +45,24 @@ import { parseSongPath } from "../../utils/localSourceProbe.js";
 // 发出响应的同一 tick 决定「复用已有填充 / 新开一条 / 并发已满(502)」，动态 import
 // 会把这段判定推到微任务之后，且失败态判定必须是同步的。
 // bufferedFetch 不 import 本层(分层单向)，静态导入无环。
-import { getMemFill, startMemFill } from "../../services/source/bufferedFetch.js";
+import {
+  abortMemFill,
+  appendMemFill,
+  bufferedInFlightBytes,
+  claimFillDriver,
+  discardMemFill,
+  finishMemFill,
+  getMemFill,
+  getMemFillByToken,
+  resolveFillTokenAlias,
+  startMemFill,
+  streamBufferBudgetBytes,
+} from "../../services/source/bufferedFetch.js";
 import type { MemFill } from "../../services/source/bufferedFetch.js";
 import {
   bindLoopbackBase,
   judgePrefetchedBuffer,
   prefetchHit,
-  prefetchInFlight,
   prefetchIntegrityConfig,
 } from "../../services/source/prefetchCache.js";
 import { getConfiguredProvider } from "../../services/source/online/index.js";
@@ -2530,8 +2541,9 @@ export async function resolveTranscodeInput(
       isWebDAVSourceSong(song),
     );
     if (buffered === null) return null; // 显式失败 ⇒ 调用方 fail,客户端走既有跳歌/重试
-    if (buffered) return buffered;      // membuf 回环 URL
-    // undefined ⇒ 回退直通(旧行为)
+    if (buffered) return buffered;      // membuf 回环 URL(整曲或渐进填充)
+    // undefined 仅剩两种情况:① buffering===false(seek/flow 主动跳过);
+    // ② DLNA 插件显式开启「大文件直通」且已知总大小超阈值(运维/插件 opt-in)。
   }
   return { source: loopbackRawStreamUrl(net.url, net.headers) };
 }
@@ -2645,45 +2657,9 @@ async function bufferNetworkSource(
     log.info(`[membuf] ${songId} 换源闸门已验证登记字节 → 复用内存回环(未起第二份下载)`);
     return { source: preHit };
   }
-  // batch44(D · 用户最终拍板):新流取流失败 ⇒ **挂起本请求**进入长窗口自动重试
-  // (前 1 分钟每 10s → 之后每 60s → 总窗口 30min;参数常量化 env 可配;同曲并发
-  // 请求 single-flight 共享同一循环;挂起等待不占缓冲预算 —— 预算只在
-  // fetchWholeSongBuffered 真正开始取流那一刻按在途字节记账)。窗口内任一次成功
-  // ⇒ 立即整曲缓冲正常供流(用户只感觉起播晚几秒);耗尽 ⇒ 显式失败。
-  // 「15~20s 硬顶」是**单次取流尝试**的上限(即上方 18s deadline),与长窗口不冲突。
-  // batch44(R):但**本请求不再挂满整个窗口** —— 只做有界等待(见下),超时回退
-  // 直通(首字节优先);长窗口重试由共享循环在后台继续,缓冲落地后下一个请求命中。
-  const { fetchSongWithRetryWindow, registerMemStream, isBufferedDeadKind } =
-    await import("../../services/source/bufferedFetch.js");
-
-  // ---- b. 冷播放搭车(2026-10-13):同一首有预取正在飞 ⇒ 不起第二份下载 ----
-  // 语义边界(与 prefetchCache 红线 1 对齐):只**等待**在途预取,绝不把预取拉进
-  // 播放路径的 single-flight(`song:${songId}` 重试表保持为空,既有守卫不变)。
-  // 三种结局:落地 ⇒ 内存回环(零额外上游);未落地(失败/判死)⇒ 落冷路径(此时判官
-  // 负缓存已写好,选源/跳过行为与今天一致);有界窗口内没落地 ⇒ 回退直通 —— 不起
-  // 第二份(那正是本特性要避免的),后台预取继续跑,下一个请求可命中。
-  const joinP = prefetchInFlight(songId);
-  if (joinP) {
-    const joinCeiling = headWaitCeilingMs(true);
-    const settled = await raceJoin(joinP, joinCeiling);
-    if (settled) {
-      const hit = prefetchHit(songId);
-      if (hit) {
-        log.info(`[membuf] ${songId} 冷播放搭车在途预取 → 内存回环供流(未起第二份下载)`);
-        return { source: hit };
-      }
-      log.info(`[membuf] ${songId} 在途预取未落地(失败/判死)⇒ 落冷路径`);
-    } else {
-      log.warn(`[membuf] ${songId} 在途预取 ${joinCeiling}ms 内未落地 ⇒ 回退直通(不起第二份)`);
-      return undefined;
-    }
-  }
 
   // ---- 2026-10-21:大文件直通(默认关闭,仅 DLNA 开关+DLNA 链路同时满足)----
-  // 放在**搭车之后**:预取正在飞时先等它(零上游,且 WebDAV 预取实测 20MB+/s);
-  // 没有在途预取才按阈值跳过冷下载。默认 `allowLargeFileDirect=false` ⇒ 阈值 0
-  // ⇒ 全部整曲缓冲(用户拍板:完整音源是完整性判官的前提)。
-  // 开关来源:DLNA 渲染器插件详情弹窗 `largeFileDirect`(configSchema switch)。
+  // 这是唯一保留的显式直通例外(插件开关 opt-in,不是冷路径超时回退)。
   let skipOver = 0;
   if (allowLargeFileDirect) {
     const { getPluginConfig } = await import("../../plugins/registry.js");
@@ -2700,170 +2676,126 @@ async function bufferNetworkSource(
     return undefined;
   }
 
-  // ---- a. 冷路径:single-flight 共享循环 + 投影感知的有界等待 ----
-  // batch44-R(首字节优先):缓冲 promise vs 有界等待 race。等待赢 ⇒ return undefined
-  // 走本函数既有的「回退直通」路径(见上),**不等、不取消**:fetchSongWithRetryWindow
-  // 是同曲 single-flight 共享循环(key `song:${songId}` 跨调用共享、与单个调用方
-  // 生命周期解耦),超时后循环继续后台跑,缓冲落地后下一个请求 join 在途循环即可
-  // 命中(abort 语义见 bufferedFetch.ts single-flight 段落)。2026-10-13 起等待
-  // 由 boundedBufferWait 驱动:固定上界(分档)+ 投影早退双判据。
-  const key = `song:${songId}`;
-  // WebDAV 单独放宽:停摆 30s、总时长 120s(网盘慢但可播,不套普通在线源的 10s/18s)。
-  const fetchP = fetchSongWithRetryWindow(key, url, headers, {
-    signal: c?.req?.raw?.signal,
-    ...(webdav ? { webdav: true } : {}),
-  });
-  const outcome = await boundedBufferWait(key, fetchP, Date.now(), skipOver);
-  let r: Awaited<typeof fetchP> | undefined;
-  if (outcome.kind === "result") r = outcome.r;
-  if (r === undefined) {
-    log.warn(`[membuf] ${songId} 整曲缓冲有界等待未落地(上界到期/投影早退)⇒ 回退直通(首字节优先)`);
+  // ---- 冷路径(2026-12-23 P2):单曲单次上游读取 + 渐进内存流,永不直通 ----
+  // 统一到 MemFill 填充表:
+  //   · 同一首歌(解析后 songId)在填充表里只有一条,预取 / 冷路径 / `/rest/membuf`
+  //     稳定地址填充共享这一份上游读取(不再出现「直通拉一份 + 后台再拉一份」);
+  //   · 等待上界(已知 8s / 未知 6s)只决定「优先拿整曲」还是「立即切渐进」:
+  //     上界内整曲落地且判官通过 ⇒ 返回完整内存条目;投影早退 / 上界到期 ⇒ 立即返回
+  //     该填充条目的 `/rest/membuf/<fillToken>`,由同一份在填字节边到边出首字节;
+  //   · 预算满 / 并发满 ⇒ **拒绝新填充**(显式失败),绝不驱逐在用条目、也不回退直通;
+  //   · 填充驱动器与请求生命周期解耦(不传客户端 abort signal):客户端断开后继续填。
+  let fill: MemFill | null | undefined = getMemFill(songId);
+  if (!fill) {
+    const budget = streamBufferBudgetBytes();
+    if (bufferedInFlightBytes() >= budget) {
+      log.warn(
+        `[membuf] ${songId} 全局缓冲预算已满(inFlight=${Math.round(bufferedInFlightBytes() / MB_BYTES)}MB` +
+          `/budget=${Math.round(budget / MB_BYTES)}MB) ⇒ 拒绝新填充(显式失败,不驱逐在用条目)`,
+      );
+      return null;
+    }
+    fill = startMemFill(songId);
+    if (!fill) {
+      log.warn(`[membuf] ${songId} 并发填充已满 ⇒ 拒绝新填充(显式失败)`);
+      return null;
+    }
+    driveFillOnce(fill, { url, headers, webdav, expectedSec, want });
+  } else if (claimFillDriver(fill)) {
+    // 已有条目但没有驱动器(极端兜底):补一个驱动器,仍复用同一份填充。
+    void driveSongMemFill(fill, { url, headers, webdav, expectedSec, want }).catch(() => {});
+  }
+
+  if (fill.error) {
+    log.warn(`[membuf] ${songId} 填充已失败 reason=${fill.error} ⇒ 显式失败(不回退直通)`);
+    return null;
+  }
+  if (fill.ended) {
+    const tok = fill.readyToken || fill.token;
+    log.info(`[membuf] ${songId} 整曲已在内存(${fill.received}B) → 内存回环供流`);
+    return { source: `${loopbackBase()}/rest/membuf/${tok}` };
+  }
+
+  // 有界等待:优先整曲(已知 8s / 未知 6s),投影早退立即切渐进。
+  const outcome = await waitFillBounded(fill, Date.now(), skipOver);
+  if (outcome === "error") {
+    log.warn(`[membuf] ${songId} 填充失败 reason=${fill.error} ⇒ 显式失败(不回退直通)`);
+    return null;
+  }
+  if (outcome === "large-direct") {
+    // DLNA 显式大文件直通:放弃本填充(避免与直通重复下载),返回 undefined 走既有直通。
+    discardMemFill(fill, "large-file-direct");
+    log.info(
+      `[membuf] ${songId} 上游总大小超大文件直通阈值 ⇒ 放弃填充,改走直通(DLNA 插件开关已开)`,
+    );
     return undefined;
   }
-  if (r.ok) {
-    // ---- 2026-10-21:播放路径补完整性判官(与预取同一套判据)----
-    // 一整首字节已经在手里 ⇒ 可以判「试听片段 / 截断 / 假成功(HTML 错误页)」。
-    // 判死后**不登记 membuf**;动作按判据分两类:
-    //   - not-audio / preview:硬结论 ⇒ markUnplayable + 返回 null(显式失败,
-    //     客户端/队列走既有跳下一首);
-    //   - too-small:弱信号(上游一次截断/错误页,240 实测同曲随后 1.93MB 成功),
-    //     播放路径没有预取的重试/换源兜底 ⇒ **不判死、不写负缓存**,回退直通。
-    if (prefetchIntegrityConfig().enabled) {
-      const verdict = await judgePrefetchedBuffer(r.buf, expectedSec && expectedSec > 0 ? expectedSec : 0, want);
-      if (verdict.dead) {
-        const actual = verdict.actualSec !== undefined ? ` 实际${Math.round(verdict.actualSec)}s` : "";
-        const expected = verdict.expectedSec !== undefined ? ` 期望${Math.round(verdict.expectedSec)}s` : "";
-        if (verdict.reason === "too-small") {
-          log.warn(
-            `[membuf] ${songId} 整曲缓冲判 too-small${actual}${expected}(弱信号) ⇒ 回退直通(不登记/不记负缓存)`,
-          );
-          return undefined;
-        }
-        markUnplayable(songId);
-        // 2026-12-20：判死即清坏链（仅当命中的 url 就是库内持久化的 songs.url）。
-        clearDeadPersistedUrl(songId, url);
-        // E：所有死因统一登记 URL 级冷却（10min）：换源候选跳过、updateSongUrl 拒绝写回。
-        markUrlDead(url);
-        log.warn(
-          `[membuf] ${songId} 整曲缓冲完整性判死 reason=${verdict.reason}${actual}${expected}` +
-            `${verdict.detail ? ` (${verdict.detail})` : ""} ⇒ 记无源负缓存 + 显式失败(客户端跳下一首)`,
-        );
-        return null;
-      }
-    }
-    const token = registerMemStream(r.buf);
-    if (!token) {
-      // 注册表腾不出空位,且**不能**驱逐正在消费的在用条目(踢掉 = 正在播的流断掉)。
-      // 宁可回退直通(旧行为,永远安全),也绝不让 ffmpeg 拿到一个无效的 token。
-      log.warn(`[membuf] ${songId} 整曲缓冲成功但注册表无空位 ⇒ 回退直通`);
-      return undefined;
-    }
-    log.info(`[membuf] ${songId} 整曲缓冲 ${r.bytes}B/${Math.round(r.ms)}ms attempts=${r.attempts} → 内存回环供流`);
-    // 整曲字节完整拿到 = 这首歌确实可播的硬证据:失效预取/探针留下的负缓存,
-    // 避免 QueueController 依过期「无源」判定继续跳歌。
-    void import("../../services/source/online/streamFallback.js")
-      .then((m) => m.evictStreamFallbackCache(songId))
-      .catch(() => { /* 缓存失效失败不影响出流 */ });
-    return { source: `${loopbackBase()}/rest/membuf/${token}` };
+  if (fill.error) {
+    log.warn(`[membuf] ${songId} 填充失败 reason=${fill.error} ⇒ 显式失败(不回退直通)`);
+    return null;
   }
-  log.warn(`[membuf] ${songId} 整曲缓冲未成 kind=${r.kind}${isBufferedDeadKind(r.kind) ? " ⇒ 显式失败" : " ⇒ 回退直通"}`, {
-    status: (r as any).status,
-    err: (r as any).err,
-    attempts: r.attempts,
-    ms: r.ms,
-  });
-  if (isBufferedDeadKind(r.kind)) return null;
-  return undefined;
+  if (fill.ended) {
+    const tok = fill.readyToken || fill.token;
+    log.info(`[membuf] ${songId} 整曲缓冲 ${fill.received}B → 内存回环供流(判官已通过)`);
+    return { source: `${loopbackBase()}/rest/membuf/${tok}` };
+  }
+  // 投影早退 / 有界等待到期:立即切渐进内存流(同一份填充,不再起第二份上游)。
+  log.info(
+    `[membuf] ${songId} ${outcome === "projection" ? "投影早退" : "有界等待到期"}` +
+      `(已收 ${fill.received}B${fill.total ? `/${fill.total}` : ""}) ⇒ 立即切渐进内存流(不直通/不二次下载)`,
+  );
+  return { source: `${loopbackBase()}/rest/membuf/${fill.token}` };
 }
 
 /**
- * 等在途预取落地,有界。true = 预取已结束(成败不论,由调用方查 prefetchHit);
- * false = 窗口到期。joinP 由 runOne 的 catch 兜底,理论上不 reject;保险起见
- * reject 也按「已结束」算(落冷路径)。
+ * 冷路径的**填充感知有界等待**(2026-12-23 P2):
+ *   - ended   : 整曲已在内存(判官通过并登记)⇒ 调用方返回完整内存条目;
+ *   - error   : 填充失败(取流/判官/清扫标死)⇒ 显式失败,不回退直通;
+ *   - projection : 投影早退(观测 ≥1.2s 且 ≥256KB,推算整曲超上界)⇒ 立即切渐进;
+ *   - timeout : 固定上界到期(已知 8s / 未知 6s,env 可钳 ≤8000)⇒ 切渐进;
+ *   - large-direct : DLNA 显式大文件直通阈值命中 ⇒ 放弃填充走既有直通。
+ * 等待期间只观察同一份 MemFill 的进度(收到的字节/总大小),不取消、不重启填充:
+ * 即使本请求切渐进或客户端断开,填充仍在后台继续(驱动器未绑定请求 signal)。
  */
-function raceJoin(joinP: Promise<void>, ms: number): Promise<boolean> {
-  return new Promise((resolve) => {
-    let done = false;
-    const t = setTimeout(() => {
-      if (!done) {
-        done = true;
-        resolve(false);
-      }
-    }, ms);
-    joinP.then(
-      () => {
-        if (done) return;
-        done = true;
-        clearTimeout(t);
-        resolve(true);
-      },
-      () => {
-        if (done) return;
-        done = true;
-        clearTimeout(t);
-        resolve(true);
-      },
-    );
-  });
-}
-
-/**
- * 冷路径的**投影感知有界等待**(2026-10-13),对外只有两种结局:
- *   - result  : 缓冲 promise 先落地 ⇒ 照常走缓冲结果(membuf / 显式失败 / 回退);
- *   - timeout : 有界等待赢 ⇒ 回退直通(既有 head-wait 语义,后台循环不取消)。
- * 判据(每 PROJECTION_TICK_MS 一次):
- *   ① 固定上界:`headWaitCeilingMs(sizeKnown)`—— 进度里一拿到 Content-Length,
- *      上界即从「未知档 6000」单调放宽到「已知档 8000」(env 覆写时两档统一);
- *   ② 投影早退:`shouldBailEarly`—— 观测 ≥1.2s 且 ≥256KB,推算整曲总时长超上界
- *      ⇒ 立即退出,慢源不必傻等到上界(白等 + 逼近反代 ~10s 超时线)。
- * 两条退出都走「回退直通」这条既有通道,不新造回退路径;缓冲 promise 先完成时经
- * 微任务立即返回,不等 tick。
- */
-async function boundedBufferWait<T>(
-  key: string,
-  fetchP: Promise<T>,
+async function waitFillBounded(
+  fill: MemFill,
   startedAt: number,
   skipOverBytes: number = 0,
-): Promise<{ kind: "result"; r: T } | { kind: "timeout" }> {
-  const { retryLoopProgress, shouldBailEarly, PROJECTION_TICK_MS } =
-    await import("../../services/source/bufferedFetch.js");
+): Promise<"ended" | "error" | "projection" | "timeout" | "large-direct"> {
+  const { shouldBailEarly, PROJECTION_TICK_MS } = await import("../../services/source/bufferedFetch.js");
   return new Promise((resolve) => {
     let done = false;
-    const finish = (v: { kind: "result"; r: T } | { kind: "timeout" }) => {
+    const finish = (v: "ended" | "error" | "projection" | "timeout" | "large-direct") => {
       if (done) return;
       done = true;
       clearInterval(tick);
       resolve(v);
     };
-    const tick = setInterval(() => {
-      const prog = retryLoopProgress(key);
-      // ⓪ 大文件跳过(2026-10-21 方案②):上游一报出 Content-Length 就判 ——
-      //    已知总字节超阈值 ⇒ 不必等投影观测窗口(≥1.2s)也不必等满 8s,立即直通。
-      if (skipOverBytes > 0 && prog?.sizeBytes && prog.sizeBytes > skipOverBytes) {
+    const check = () => {
+      if (fill.error) return finish("error");
+      if (fill.ended) return finish("ended");
+      const size = fill.total ?? null;
+      if (skipOverBytes > 0 && size && size > skipOverBytes) {
         log.info(
-          `[membuf] ${key} 上游总大小 ${(prog.sizeBytes / MB_BYTES).toFixed(1)}MB > ` +
-            `${(skipOverBytes / MB_BYTES).toFixed(0)}MB 阈值 ⇒ 跳过整曲缓冲,立即直通`,
+          `[membuf] ${fill.songId} 上游总大小 ${(size / MB_BYTES).toFixed(1)}MB > ` +
+            `${(skipOverBytes / MB_BYTES).toFixed(0)}MB 阈值 ⇒ 放弃填充,立即直通`,
         );
-        finish({ kind: "timeout" });
-        return;
+        return finish("large-direct");
       }
-      const ceiling = headWaitCeilingMs(!!prog?.sizeBytes);
-      if (Date.now() - startedAt >= ceiling) {
-        finish({ kind: "timeout" });
-        return;
-      }
-      if (prog && shouldBailEarly(prog, ceiling)) {
+      const ceiling = headWaitCeilingMs(!!size);
+      if (Date.now() - startedAt >= ceiling) return finish("timeout");
+      const elapsedMs = Math.max(1, Date.now() - fill.startedAt);
+      if (shouldBailEarly({ downloaded: fill.received, elapsedMs, sizeBytes: size }, ceiling)) {
         log.info(
-          `[membuf] ${key} 投影早退:已下 ${prog.downloaded}B/${prog.elapsedMs}ms(size=${prog.sizeBytes})` +
-            ` 推算整曲超 ${ceiling}ms ⇒ 立即回退直通`,
+          `[membuf] ${fill.songId} 投影早退:已下 ${fill.received}B/${elapsedMs}ms(size=${size})` +
+            ` 推算整曲超 ${ceiling}ms ⇒ 立即切渐进内存流`,
         );
-        finish({ kind: "timeout" });
+        return finish("projection");
       }
-    }, PROJECTION_TICK_MS);
-    fetchP.then(
-      (r) => finish({ kind: "result", r }),
-      () => finish({ kind: "timeout" }), // 理论上不 reject;保险按超时算(回退直通)
-    );
+    };
+    const tick = setInterval(check, PROJECTION_TICK_MS);
+    (tick as any).unref?.();
+    check(); // 立即检查一次(已结束/已失败不等 100ms)
   });
 }
 
@@ -3363,6 +3295,15 @@ restRoutes.get("/membuf/:token", async (c) => {
   const { resolveMemStream } = await import("../../services/source/bufferedFetch.js");
   const entry = resolveMemStream(token);
   if (entry) return serveMemStreamResponse(c, entry);
+  // 冷路径未整曲落地时返回的渐进填充地址(2026-12-23 P2):直接服务同一份在填字节。
+  const fillByToken = getMemFillByToken(token);
+  if (fillByToken) return serveMemStreamResponse(c, { fill: fillByToken });
+  // 渐进填充已完成并登记 ⇒ 旧填充地址经别名命中整曲内存(Range 重连不失效)。
+  const aliasToken = resolveFillTokenAlias(token);
+  if (aliasToken) {
+    const aliased = resolveMemStream(aliasToken);
+    if (aliased) return serveMemStreamResponse(c, aliased);
+  }
   // 无状态签名 token(2026-12-08):mint 时不再下载字节、也不再依赖进程内表项,
   // 因此 MF 重启后 MA 队列里那条 URL 依旧有效 —— miss 分支就在这里现取。
   const { resolveStableStreamToken } = await import("../../services/source/stableStreamToken.js");
@@ -3505,10 +3446,9 @@ async function serveMemStreamResponse(
 //   ② 未命中 → 开/加入渐进填充(按条目实例单飞),边到边发,填充完自动登记。
 // 过去②走的是「源侧流式直出」+ 后台整曲回源 = 同一首歌读两遍;现在源只读一次。
 // ⚠️ 必须单飞:MA 拉不到流时每 10s 重试一次,并发多份填充会把上游打满。
-// 每个填充条目**实例**最多一个驱动器。按 songId 记账会漏一种(单测与 240 同款):
-// 条目被清扫摘除后同一首歌的请求会新建条目，而旧 promise 尚未 settle ⇒ 新条目
-// 永远没人驱动，首字节窗口耗尽后变成假 502。
-const drivenFills = new WeakSet<MemFill>();
+// 每个填充条目**实例**最多一个驱动器(claimFillDriver,定义在 bufferedFetch)。
+// 按 songId 记账会漏一种(单测与 240 同款):条目被清扫摘除后同一首歌的请求会新建
+// 条目,而旧 promise 尚未 settle ⇒ 新条目永远没人驱动,首字节窗口耗尽后变成假 502。
 // 回源登记的随机 token 按 songId 记住(2026-12-10)。
 // 只靠「按曲目单飞」挡不住这一种:MA 的 Queue Flow 会对同一条 URL 连着发多次
 // Range(240 实测 500ms 内 3 次),前一次的填充可能已经完成并从填充表摘除 —— 后到的
@@ -3552,74 +3492,170 @@ export function startSongMemFill(songId: string): MemFill | null {
     driveFillOnce(exist);
     return exist;
   }
+  // 预算满 ⇒ 拒绝新填充(2026-12-23 用户拍板):绝不驱逐在用条目、也不回退直通。
+  const budget = streamBufferBudgetBytes();
+  if (bufferedInFlightBytes() >= budget) {
+    log.warn(
+      `[membuf] 预算已满(inFlight=${Math.round(bufferedInFlightBytes() / MB_BYTES)}MB` +
+        `/budget=${Math.round(budget / MB_BYTES)}MB) song=${songId} ⇒ 拒绝新填充`,
+    );
+    return null;
+  }
   const fill = startMemFill(songId);
   if (!fill) return null;
   driveFillOnce(fill);
   return fill;
 }
 
-/** 每个填充条目**实例**最多一个驱动器(按对象身份，不按 songId)。 */
-function driveFillOnce(fill: MemFill): void {
-  if (drivenFills.has(fill)) return;
-  drivenFills.add(fill);
-  void driveSongMemFill(fill).catch(() => { /* 失败已写进 fill.error，不向调用栈抛 */ });
+/** 每个填充条目**实例**最多一个驱动器(claimFillDriver 按对象身份记账)。 */
+function driveFillOnce(fill: MemFill, opts?: FillSourceOpts): void {
+  if (!claimFillDriver(fill)) return;
+  void driveSongMemFill(fill, opts).catch(() => { /* 失败已写进 fill.error，不向调用栈抛 */ });
 }
 
-/** 填充器：源**只读一次**，每块追加进 fill(读者立刻可取)。 */
-async function driveSongMemFill(fill: MemFill): Promise<void> {
-  const [{ resolvePlayableRow, resolveRowInput }, bf] = await Promise.all([
-    import("../../services/source/resolveAudio.js"),
-    import("../../services/source/bufferedFetch.js"),
-  ]);
+/** 冷路径已知的源信息(有则不再 resolvePlayableRow / 重新推导 URL)。 */
+interface FillSourceOpts {
+  url?: string;
+  headers?: Record<string, string>;
+  webdav?: boolean;
+  expectedSec?: number;
+  want?: { title?: string | null; artist?: string | null; album?: string | null };
+}
+
+/** 记住 songId → 登记 token：填充完成后的 Range 重连直接命中内存表。 */
+function rememberSongMemToken(fill: MemFill): void {
+  if (!fill.readyToken) return;
+  songMemTokens.delete(fill.songId);
+  songMemTokens.set(fill.songId, fill.readyToken);
+  if (songMemTokens.size > SONG_MEM_TOKEN_MAX) {
+    const oldest = songMemTokens.keys().next().value;
+    if (oldest) songMemTokens.delete(oldest);
+  }
+}
+
+/**
+ * 统一填充器(2026-12-23 P2)：源**只读一次**，每块追加进 fill(读者立刻可取)。
+ * 冷路径 / `/rest/membuf` 稳定地址 / 预取(预取自行驱动同款 fill)共享同一份填充。
+ *   - 网络源走 `fetchSongWithRetryWindow(singleFlight:false)`(单次超时/停摆/重试窗口/
+ *     进度 sink 全复用),不再像旧实现那样裸 fetch 没有超时/重试/判官;
+ *   - 判官通过才 finishMemFill 登记进 memStreams;判死/失败 abortMemFill(读者收尾);
+ *   - 不绑定请求 signal:客户端断开后填充继续(断开后继续填充)。
+ */
+async function driveSongMemFill(fill: MemFill, opts?: FillSourceOpts): Promise<void> {
+  const bf = await import("../../services/source/bufferedFetch.js");
   try {
-    const resolved = await resolvePlayableRow(fill.songId);
-    if (!resolved.row) {
-      log.warn(`[membuf] 填充回源失败 song=${fill.songId} reason=${resolved.reason}`);
-      bf.abortMemFill(fill, `resolve:${resolved.reason || "null"}`);
-      return;
-    }
-    const row = resolved.row;
-    const inp = resolveRowInput(row);
-    if (!inp) {
-      bf.abortMemFill(fill, "no-input");
-      return;
-    }
-    fill.mime = MIME_MAP[row.suffix || ""] || "audio/flac";
-    if (/^https?:\/\//i.test(inp.input)) {
-      const res = await fetch(inp.input, { headers: inp.headers || {} });
-      if (!res.ok && res.status !== 206) {
-        bf.abortMemFill(fill, `http:${res.status}`);
+    let url = opts?.url;
+    let headers = opts?.headers || {};
+    let webdav = opts?.webdav === true;
+    let expectedSec = opts?.expectedSec ?? 0;
+    let want = opts?.want;
+    let mime = fill.mime;
+
+    if (!url) {
+      const { resolvePlayableRow, resolveRowInput } = await import("../../services/source/resolveAudio.js");
+      const resolved = await resolvePlayableRow(fill.songId);
+      if (!resolved.row) {
+        log.warn(`[membuf] 填充回源失败 song=${fill.songId} reason=${resolved.reason}`);
+        bf.abortMemFill(fill, `resolve:${resolved.reason || "null"}`);
         return;
       }
-      const len = Number(res.headers.get("content-length") || 0);
-      if (len > 0) fill.total = len;
-      if (res.body) {
-        for await (const chunk of res.body as unknown as AsyncIterable<Uint8Array>) {
-          bf.appendMemFill(fill, Buffer.from(chunk));
+      const row = resolved.row;
+      const inp = resolveRowInput(row);
+      if (!inp) {
+        bf.abortMemFill(fill, "no-input");
+        return;
+      }
+      mime = MIME_MAP[row.suffix || ""] || "audio/flac";
+      fill.mime = mime;
+      if (!/^https?:\/\//i.test(inp.input)) {
+        // 本地文件：磁盘直读进填充(不走网络取流层),边读边发。
+        const fs = await import("node:fs");
+        const st = await fs.promises.stat(inp.input);
+        fill.total = st.size;
+        const rs = fs.createReadStream(inp.input, { highWaterMark: 256 * 1024 });
+        for await (const chunk of rs) bf.appendMemFill(fill, chunk as Buffer);
+        if (fill.received === 0) {
+          bf.abortMemFill(fill, "empty");
+          return;
+        }
+        bf.finishMemFill(fill);
+        rememberSongMemToken(fill);
+        log.info(
+          `[membuf] 渐进填充完成 song=${fill.songId} bytes=${fill.received} mime=${fill.mime} 登记=${fill.readyToken ? "ok" : "无空位(留在填充表供读)"}`,
+        );
+        return;
+      }
+      url = inp.input;
+      headers = inp.headers || {};
+      webdav = isWebDAVSourceSong(row);
+      expectedSec = typeof row.duration === "number" && row.duration > 0 ? row.duration : 0;
+      want = { title: row.title, artist: row.artist, album: row.album };
+    }
+
+    // 独立 abort 通道:清扫/放弃填充时 abortMemFill 会中止本次上游读取。
+    const ctrl = new AbortController();
+    fill.abort = ctrl;
+    const r = await bf.fetchSongWithRetryWindow(`song:${fill.songId}`, url, headers, {
+      // 填充表按 songId 单飞;这里 singleFlight:false 直跑重试循环,让 abort 能真正中止。
+      singleFlight: false,
+      signal: ctrl.signal,
+      sink: {
+        onHeaders: (len) => { if (len && len > 0) fill.total = len; },
+        onChunk: (chunk) => bf.appendMemFill(fill, chunk),
+        emittedBytes: () => fill.received,
+      },
+      // WebDAV 固定 30s/120s;在线源读「播放整曲缓冲」设置(默认 15s/25s)。
+      ...(webdav ? { webdav: true } : { profile: "playback" as const }),
+    });
+    if (!r.ok) {
+      log.warn(
+        `[membuf] 填充取流失败 song=${fill.songId} kind=${r.kind}` +
+          `${r.err ? ` err=${r.err}` : ""} attempts=${r.attempts} ms=${r.ms} ⇒ 显式失败`,
+      );
+      bf.abortMemFill(fill, `fetch:${r.kind}`);
+      return;
+    }
+
+    // ---- 完整性判官(与预取同一套判据;整首字节已在手里)----
+    if (prefetchIntegrityConfig().enabled) {
+      const verdict = await judgePrefetchedBuffer(r.buf, expectedSec > 0 ? expectedSec : 0, want);
+      if (verdict.dead) {
+        const actual = verdict.actualSec !== undefined ? ` 实际${Math.round(verdict.actualSec)}s` : "";
+        const expected = verdict.expectedSec !== undefined ? ` 期望${Math.round(verdict.expectedSec)}s` : "";
+        if (verdict.reason === "too-small") {
+          // 弱信号(上游一次截断/错误页/本身很短的小文件):不判死、不写负缓存。
+          // 2026-12-23 P2 起冷路径不再回退直通 —— 整首字节已在内存里,直接放行登记
+          // 让 ffmpeg 自行解码判定(有效小文件能正常播,真截断由播放侧自然收尾)。
+          log.warn(
+            `[membuf] ${fill.songId} 整曲缓冲判 too-small${actual}${expected}(弱信号) ⇒ 不判死/不记负缓存,按内存字节继续供流`,
+          );
+        } else {
+        markUnplayable(fill.songId);
+        // 2026-12-20：判死即清坏链（仅当命中的 url 就是库内持久化的 songs.url）。
+        clearDeadPersistedUrl(fill.songId, url);
+        // E：所有死因统一登记 URL 级冷却（10min）：换源候选跳过、updateSongUrl 拒绝写回。
+        markUrlDead(url);
+        log.warn(
+          `[membuf] ${fill.songId} 整曲缓冲完整性判死 reason=${verdict.reason}${actual}${expected}` +
+            `${verdict.detail ? ` (${verdict.detail})` : ""} ⇒ 记无源负缓存 + 显式失败(客户端跳下一首)`,
+        );
+          bf.abortMemFill(fill, `judge:${verdict.reason}`);
+          return;
         }
       }
-    } else {
-      const fs = await import("node:fs");
-      const st = await fs.promises.stat(inp.input);
-      fill.total = st.size;
-      // 256KB 块：与 memStreams 的读取粒度同量级，252MB/s 级局域网下首块延迟可忽略。
-      const rs = fs.createReadStream(inp.input, { highWaterMark: 256 * 1024 });
-      for await (const chunk of rs) bf.appendMemFill(fill, chunk as Buffer);
     }
+
     if (fill.received === 0) {
       bf.abortMemFill(fill, "empty");
       return;
     }
     bf.finishMemFill(fill);
-    // 记住 songId → 登记 token：填充完成后的 Range 重连直接命中内存表。
-    if (fill.readyToken) {
-      songMemTokens.delete(fill.songId);
-      songMemTokens.set(fill.songId, fill.readyToken);
-      if (songMemTokens.size > SONG_MEM_TOKEN_MAX) {
-        const oldest = songMemTokens.keys().next().value;
-        if (oldest) songMemTokens.delete(oldest);
-      }
-    }
+    rememberSongMemToken(fill);
+    // 整曲字节完整拿到 = 这首歌确实可播的硬证据:失效预取/探针留下的负缓存,
+    // 避免 QueueController 依过期「无源」判定继续跳歌。
+    void import("../../services/source/online/streamFallback.js")
+      .then((m) => m.evictStreamFallbackCache(fill.songId))
+      .catch(() => { /* 缓存失效失败不影响出流 */ });
     log.info(
       `[membuf] 渐进填充完成 song=${fill.songId} bytes=${fill.received} mime=${fill.mime} 登记=${fill.readyToken ? "ok" : "无空位(留在填充表供读)"}`,
     );
@@ -3627,6 +3663,8 @@ async function driveSongMemFill(fill: MemFill): Promise<void> {
     const reason = (e as Error)?.message || String(e);
     bf.abortMemFill(fill, `read:${reason}`);
     log.warn(`[membuf] 渐进填充读取失败 song=${fill.songId} reason=${reason}`);
+  } finally {
+    fill.abort = undefined;
   }
 }
 

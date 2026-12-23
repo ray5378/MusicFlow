@@ -39,6 +39,7 @@
 
 import { randomBytes } from "node:crypto";
 import { createLogger } from "../../utils/logger.js";
+import { getPlaybackBufferTimeoutsMs, getPrefetchCandidateTimeoutsMs } from "./streamBufferConfig.js";
 
 const log = createLogger("BUF-STREAM");
 
@@ -52,19 +53,32 @@ function envInt(name: string, dflt: number): number {
 
 // ---------------- 配置常量(缺省值;env 覆盖见各字段) ----------------
 
-/** 单文件缓冲上限(MB)。env `STREAM_BUFFER_MAX_MB`。 */
-export const STREAM_BUFFER_MAX_FILE_MB = 100;
-/** 全局并发缓冲预算(MB)。env `STREAM_BUFFER_BUDGET_MB`。 */
-export const STREAM_BUFFER_BUDGET_MB = 300;
-/** 停摆看门狗:连续无字节多久判停摆(ms)。env `STREAM_BUFFER_STALL_MS`。 */
-export const STREAM_BUFFER_STALL_MS = 10_000;
-/** 总取流时长硬顶(ms),跨重试共享。env `STREAM_BUFFER_TIMEOUT_MS`。 */
-export const STREAM_BUFFER_TOTAL_TIMEOUT_MS = 18_000;
+/**
+ * 单文件缓冲上限(MB)。env `STREAM_BUFFER_MAX_MB`。
+ * 2026-12-23 用户拍板 100MB → 1024MB(1G):无损专辑整轨/大体积 FLAC 可能超过 100MB。
+ */
+export const STREAM_BUFFER_MAX_FILE_MB = 1024;
+/**
+ * 全局并发缓冲预算(MB)。env `STREAM_BUFFER_BUDGET_MB`。
+ * 2026-12-23 用户拍板 300MB → 3072MB(3G):配合单曲 1G 上限,可同时容纳多首无损大文件。
+ */
+export const STREAM_BUFFER_BUDGET_MB = 3072;
+/**
+ * 播放整曲缓冲默认停摆判据(ms,2026-12-23 用户拍板 10s → 15s)。
+ * 运行时真源是 Web「媒体获取」页设置(streamBufferConfig.ts),本常量仅作文档默认值
+ * 与测试常量锁;旧 env `STREAM_BUFFER_STALL_MS` 只在设置从未保存过时兜底。
+ */
+export const STREAM_BUFFER_STALL_MS = 15_000;
+/**
+ * 播放整曲缓冲默认总时长硬顶(ms,2026-12-23 用户拍板 18s → 25s)。
+ * 运行时真源同上(设置项 > 旧 env 兜底 > 本默认)。
+ */
+export const STREAM_BUFFER_TOTAL_TIMEOUT_MS = 25_000;
 /** 首次失败后的额外重试次数(瞬时错误)。env `STREAM_BUFFER_RETRIES`。 */
 export const STREAM_BUFFER_RETRIES = 2;
 /** 重试退避基数(ms),实际 = 基数 × 第几次重试。env `STREAM_BUFFER_BACKOFF_MS`。 */
 export const STREAM_BUFFER_BACKOFF_MS = 400;
-/** WebDAV 源放宽缺省:停摆 30s、总时长 120s(网盘慢但可播;显式 env 仍可覆盖)。 */
+/** WebDAV 源放宽缺省:停摆 30s、总时长 120s(网盘慢但可播;沿用旧 env 覆写能力便于运维/测试)。 */
 export const WEBDAV_STREAM_STALL_MS = 30_000;
 export const WEBDAV_STREAM_DEADLINE_MS = 120_000;
 
@@ -132,24 +146,57 @@ interface BufferCfg {
   backoffMs: number;
 }
 
-/** 调用方可选的超时覆写;`webdav: true` 时未显式给值则用 WebDAV 放宽缺省(显式 env 仍优先)。 */
+/**
+ * 调用方可选的超时覆写:
+ *   - `webdav: true` 固定用 WebDAV 放宽档(停摆 30s / 总时长 120s,不被 env 覆盖);
+ *   - `profile: "playback"`(缺省)读「播放整曲缓冲」设置(默认 15s/25s);
+ *   - `profile: "prefetch"` 读「预取候选」设置(默认 10s/25s);
+ *   - 显式 `stallMs/deadlineMs` 仍最优先(测试注入小超时用)。
+ */
 interface BufferCfgOver extends Partial<BufferCfg> {
   webdav?: boolean;
+  profile?: "playback" | "prefetch";
 }
 
 function resolveCfg(over?: BufferCfgOver): BufferCfg {
+  // WebDAV 档沿用旧口径:缺省 30s/120s,显式 env 可覆写(既有运维/测试契约)。
+  // 在线源(播放/预取)走 UI 设置项(设置 > 旧 env 兜底 > 默认),env 绝不覆盖已保存设置。
+  const profileTimeouts = over?.webdav
+    ? {
+        stallMs: envInt("STREAM_BUFFER_STALL_MS", WEBDAV_STREAM_STALL_MS),
+        deadlineMs: envInt("STREAM_BUFFER_TIMEOUT_MS", WEBDAV_STREAM_DEADLINE_MS),
+      }
+    : over?.profile === "prefetch"
+      ? getPrefetchCandidateTimeoutsMs()
+      : getPlaybackBufferTimeoutsMs();
   return {
     maxFileBytes: over?.maxFileBytes ?? envInt("STREAM_BUFFER_MAX_MB", STREAM_BUFFER_MAX_FILE_MB) * MB,
     budgetBytes: over?.budgetBytes ?? envInt("STREAM_BUFFER_BUDGET_MB", STREAM_BUFFER_BUDGET_MB) * MB,
-    stallMs:
-      over?.stallMs ??
-      envInt("STREAM_BUFFER_STALL_MS", over?.webdav ? WEBDAV_STREAM_STALL_MS : STREAM_BUFFER_STALL_MS),
-    deadlineMs:
-      over?.deadlineMs ??
-      envInt("STREAM_BUFFER_TIMEOUT_MS", over?.webdav ? WEBDAV_STREAM_DEADLINE_MS : STREAM_BUFFER_TOTAL_TIMEOUT_MS),
+    stallMs: over?.stallMs ?? profileTimeouts.stallMs,
+    deadlineMs: over?.deadlineMs ?? profileTimeouts.deadlineMs,
     retries: over?.retries ?? envInt("STREAM_BUFFER_RETRIES", STREAM_BUFFER_RETRIES),
     backoffMs: over?.backoffMs ?? envInt("STREAM_BUFFER_BACKOFF_MS", STREAM_BUFFER_BACKOFF_MS),
   };
+}
+
+/** 当前生效的全局缓冲预算(字节)与单文件上限(字节),供填充入口做预算闸门。 */
+export function streamBufferBudgetBytes(): number {
+  return envInt("STREAM_BUFFER_BUDGET_MB", STREAM_BUFFER_BUDGET_MB) * MB;
+}
+export function streamBufferMaxFileBytes(): number {
+  return envInt("STREAM_BUFFER_MAX_MB", STREAM_BUFFER_MAX_FILE_MB) * MB;
+}
+
+/**
+ * 取流边到边交付钩子(2026-12-23 统一下载器/渐进填充):
+ * 读循环每收到一块就回调 `onChunk`,由 MemFill 填充器写入条目,读者立即可取。
+ * `emittedBytes()` 用于判断「是否已经向下游出过字节」—— 一旦出过字节,瞬时失败
+ * **不得**自动重试(重试会从 0 再写一遍造成重复/错位),应直接以失败收尾。
+ */
+export interface BufferSink {
+  onHeaders?(sizeBytes: number | null): void;
+  onChunk?(chunk: Buffer): void;
+  emittedBytes?(): number;
 }
 
 // ---------------- 结果类型与语义 ----------------
@@ -210,6 +257,7 @@ async function attemptOnce(
   deadlineLeftMs: number,
   outer?: { signal?: AbortSignal },
   progress?: BufferProgress,
+  sink?: BufferSink,
 ): Promise<BufferedFetchResult> {
   const t0 = Date.now();
   // 每次 attempt 重置进度快照:重试间隔里消费端读到的是 {0,0}(投影返回 null,
@@ -261,6 +309,7 @@ async function attemptOnce(
     // 总大小一知道就上报(不等第一个 chunk):消费端可立即把起播上界从「未知档」
     // 提到「已知档」。206/分片响应不经过本层(无 Range 请求),cl 即整曲大小。
     if (progress) progress.sizeBytes = Number.isFinite(cl) && cl > 0 ? cl : null;
+    sink?.onHeaders?.(Number.isFinite(cl) && cl > 0 ? cl : null);
     if (Number.isFinite(cl) && cl > 0 && cl > cfg.maxFileBytes) {
       await res.body?.cancel().catch(() => {});
       return { ok: false, kind: "too-big", status: res.status, attempts: 1, ms: Date.now() - t0 };
@@ -284,6 +333,7 @@ async function attemptOnce(
         return { ok: false, kind: "too-big", status: res.status, attempts: 1, ms: Date.now() - t0 };
       }
       chunks.push(chunk);
+      sink?.onChunk?.(chunk);
       if (progress) {
         const now = Date.now();
         if (now - lastProgressAt >= PROJECTION_TICK_MS) {
@@ -339,11 +389,12 @@ async function attemptOnce(
 export async function fetchWholeSongBuffered(
   url: string,
   headers: Record<string, string> = {},
-  opts?: { signal?: AbortSignal; progress?: BufferProgress } & BufferCfgOver,
+  opts?: { signal?: AbortSignal; progress?: BufferProgress; sink?: BufferSink } & BufferCfgOver,
 ): Promise<BufferedFetchResult> {
   const cfg = resolveCfg(opts);
   const t0 = Date.now();
-  log.info(`buf-start ${url.slice(0, 120)} stall=${cfg.stallMs} deadline=${cfg.deadlineMs} retries=${cfg.retries} maxFile=${cfg.maxFileBytes} budget=${cfg.budgetBytes} inFlight=${inFlightBytes}`);
+  const profile = opts?.webdav ? "webdav" : (opts?.profile ?? "playback");
+  log.info(`buf-start ${url.slice(0, 120)} profile=${profile} stall=${cfg.stallMs} deadline=${cfg.deadlineMs} retries=${cfg.retries} maxFile=${cfg.maxFileBytes} budget=${cfg.budgetBytes} inFlight=${inFlightBytes}`);
   // 预算判断:在途字节数已达预算 ⇒ 立即回退直通(不等待 —— 等待会把起播延迟叠成不可控)。
   // 不按单文件上限悲观占位:那会让 budget ≈ maxFile 的合法组合永远进不来。
   // 并发上界 = 预算 + 单文件上限(已入场的各自最多涨到 maxFile)。
@@ -361,9 +412,11 @@ export async function fetchWholeSongBuffered(
     if (left <= 0) {
       return { ok: false, kind: "timeout", attempts, ms: Date.now() - t0, err: "deadline before attempt" };
     }
-    const r = await attemptOnce(url, headers, cfg, left, { signal: opts?.signal }, opts?.progress);
+    const r = await attemptOnce(url, headers, cfg, left, { signal: opts?.signal }, opts?.progress, opts?.sink);
     const transient = r.ok === false && (r.kind === "stalled" || r.kind === "error");
-    if (r.ok || !transient || attempts > cfg.retries) {
+    // 已向下游(渐进填充读者)出过字节 ⇒ 不得自动重试:重试会从 0 重写造成重复/错位。
+    const emitted = opts?.sink?.emittedBytes?.() ?? 0;
+    if (r.ok || !transient || attempts > cfg.retries || emitted > 0) {
       return r.ok ? r : { ...r, attempts, ms: Date.now() - t0 };
     }
     const backoff = Math.min(cfg.backoffMs * attempts, Math.max(0, cfg.deadlineMs - (Date.now() - t0)));
@@ -383,8 +436,10 @@ export async function fetchWholeSongBuffered(
 export const MEM_STREAM_TTL_MS = 10 * 60 * 1000;
 /** 最多同时保留多少条。env `MEMBUF_MAX_ENTRIES`。 */
 export const MEM_STREAM_MAX_ENTRIES = 16;
-/** 注册表总字节上限。env `MEMBUF_MAX_TOTAL_MB`。 */
-export const MEM_STREAM_MAX_TOTAL_BYTES = 400 * MB;
+/** 注册表总字节上限。env `MEMBUF_MAX_TOTAL_MB`。
+ *  2026-12-23 与整曲缓冲预算同步放大到 3G(单曲上限 1G),否则大无损文件即使缓冲
+ *  成功也会因注册表容量不足而登记失败。 */
+export const MEM_STREAM_MAX_TOTAL_BYTES = 3072 * MB;
 
 interface MemStreamEntry {
   buf: Buffer;
@@ -601,6 +656,8 @@ export const MEM_FILL_STALL_MS = 30_000;
 
 export interface MemFill {
   songId: string;
+  /** 进程内填充地址 token(冷路径未整曲落地时直接回这个 `/rest/membuf/:token`,边到边发)。 */
+  token: string;
   mime?: string;
   /** 已知总字节(本地 stat / 上游 content-length)。undefined = 不可知 ⇒ 不发 Content-Length。 */
   total?: number;
@@ -619,9 +676,22 @@ export interface MemFill {
   waiters: Set<() => void>;
   /** 完成登记后的内存条目 token；腾不出空位时为 undefined(仍可继续从本对象读)。 */
   readyToken?: string;
+  /** 由后台预取创建(驱逐优先级同预取条目)。 */
+  prefetched?: boolean;
+  /** 驱动器的 abort 通道:清扫/放弃填充时由 abortMemFill 触发,停止上游读取。 */
+  abort?: AbortController;
 }
 
 const memFills = new Map<string, MemFill>();
+/** 每个填充条目实例最多一个驱动器(按对象身份,不按 songId)。 */
+const fillDrivers = new WeakSet<MemFill>();
+
+/** 占用某填充条目的驱动器名额:true = 由本次调用启动驱动;false = 已有驱动器。 */
+export function claimFillDriver(f: MemFill): boolean {
+  if (fillDrivers.has(f)) return false;
+  fillDrivers.add(f);
+  return true;
+}
 
 /** 取填充条目(命中即记一次取用)。已失败/已超时的条目也返回，由调用方决定 502。 */
 export function getMemFill(songId: string): MemFill | undefined {
@@ -629,6 +699,28 @@ export function getMemFill(songId: string): MemFill | undefined {
   if (!f) return undefined;
   f.lastReadAt = Date.now();
   return f;
+}
+
+/** 按填充地址 token 取填充条目(冷路径渐进出流用)。 */
+export function getMemFillByToken(token: string): MemFill | undefined {
+  if (!token) return undefined;
+  for (const f of memFills.values()) {
+    if (f.token === token) {
+      f.lastReadAt = Date.now();
+      return f;
+    }
+  }
+  return undefined;
+}
+
+// 填充 token → 完成后登记的内存条目 token。填充完成后清扫会从 memFills 摘除条目,
+// 但冷路径渐进 URL(ffmpeg 已拿到的地址)后续 Range 重连仍需可解析 ⇒ 记一条别名。
+const fillTokenAliases = new Map<string, string>();
+const FILL_TOKEN_ALIAS_MAX = 128;
+
+/** 解析填充 token 的完成态别名(填充已登记后仍可按旧填充地址取整曲内存)。 */
+export function resolveFillTokenAlias(token: string): string | null {
+  return fillTokenAliases.get(token) ?? null;
 }
 
 /** 正在填(未被标死)的条目数，用于并发上限。 */
@@ -645,6 +737,7 @@ export function startMemFill(songId: string): MemFill | null {
   if (activeFillCount() >= MEM_FILL_MAX_ACTIVE) return null;
   const f: MemFill = {
     songId,
+    token: randomBytes(16).toString("hex"),
     chunks: [],
     chunkStarts: [],
     received: 0,
@@ -677,14 +770,20 @@ export function appendMemFill(f: MemFill, chunk: Buffer): void {
 /** 源读完：合并成整块并登记进 memStreams(后续 Range 走常规内存条目)。
  *  登记失败(预算腾不出位)时保留本对象可读，不丢字节、也不阻塞正在读的连接。 */
 export function finishMemFill(f: MemFill): void {
-  if (f.ended) return;
+  if (f.ended || f.error) return;
   f.ended = true;
   const buf = f.chunks.length === 1 ? f.chunks[0]! : Buffer.concat(f.chunks, f.received);
-  const token = registerMemStream(buf, f.mime, { songId: f.songId });
+  const token = registerMemStream(buf, f.mime, { songId: f.songId, prefetched: f.prefetched === true });
   if (token) {
     f.readyToken = token;
     f.chunks = [buf];
     f.chunkStarts = [0];
+    // 记住填充地址 → 登记 token,保证渐进 URL 在填充表清扫后 Range 重连仍可命中。
+    fillTokenAliases.set(f.token, token);
+    if (fillTokenAliases.size > FILL_TOKEN_ALIAS_MAX) {
+      const oldest = fillTokenAliases.keys().next().value;
+      if (oldest) fillTokenAliases.delete(oldest);
+    }
   }
   wakeFill(f);
 }
@@ -693,7 +792,19 @@ export function finishMemFill(f: MemFill): void {
 export function abortMemFill(f: MemFill, reason: string): void {
   if (f.ended || f.error) return;
   f.error = reason;
+  // 中止驱动器(上游读取/重试等待):失败态已定,不再占带宽。
+  try { f.abort?.abort(new Error(reason)); } catch { /* abort 失败不影响失败态 */ }
   wakeFill(f);
+}
+
+/**
+ * 放弃并移除一个填充条目(预取换源候选 / 判官判死 / 大文件直通时用):
+ * 先标死让正在读的连接立即收尾,再从填充表摘除 —— 后续请求(或下一个候选)
+ * 可以重新开一条新填充,而不是一直撞在失败态上。
+ */
+export function discardMemFill(f: MemFill, reason: string = "discarded"): void {
+  if (!f.ended && !f.error) abortMemFill(f, reason);
+  if (memFills.get(f.songId) === f) memFills.delete(f.songId);
 }
 
 /** 填充条目的字节数(未登记的完成条目参与日志口径)。 */
@@ -987,7 +1098,7 @@ function sleepAbortable(ms: number, signal?: AbortSignal): Promise<boolean> {
 async function runRetryWindowLoop(
   url: string,
   headers: Record<string, string>,
-  opts: { signal?: AbortSignal; progress?: BufferProgress } & BufferCfgOver & Partial<RetryCfg>,
+  opts: { signal?: AbortSignal; progress?: BufferProgress; sink?: BufferSink } & BufferCfgOver & Partial<RetryCfg>,
 ): Promise<BufferedFetchResult> {
   const rc = resolveRetryCfg(opts);
   const t0 = Date.now();
@@ -997,6 +1108,8 @@ async function runRetryWindowLoop(
     if (r.ok) return r;
     // dead / too-big / budget / timeout:明确死链或回退直通类,不挂窗口立即返回。
     if (r.kind !== "stalled" && r.kind !== "error") return r;
+    // 已经向下游出过字节 ⇒ 不再重试(重试会从 0 重写造成重复/错位),直接失败收尾。
+    if ((opts?.sink?.emittedBytes?.() ?? 0) > 0) return r;
     const elapsed = Date.now() - t0;
     if (elapsed >= rc.windowMs) {
       return {
@@ -1035,7 +1148,7 @@ export async function fetchSongWithRetryWindow(
   key: string,
   url: string,
   headers: Record<string, string> = {},
-  opts?: { signal?: AbortSignal; singleFlight?: boolean } & BufferCfgOver & Partial<RetryCfg>,
+  opts?: { signal?: AbortSignal; singleFlight?: boolean; sink?: BufferSink } & BufferCfgOver & Partial<RetryCfg>,
 ): Promise<BufferedFetchResult> {
   if (opts?.signal?.aborted) {
     return { ok: false, kind: "error", attempts: 0, ms: 0, err: "caller aborted" };

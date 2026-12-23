@@ -88,6 +88,40 @@
     </div>
   </el-card>
 
+  <!-- 整曲缓冲 / 预取候选超时(2026-12-23 用户拍板:设置项即真源,不做 env 覆盖优先) -->
+  <el-card class="mf-card" shadow="never">
+    <template #header>
+      <div class="card-head">
+        <span class="card-title">{{ t('admin.plugins.bufferTimeouts') }}</span>
+      </div>
+    </template>
+    <div class="mf-media">
+      <div class="mf-media-row">
+        <span class="field-hint">{{ t('admin.plugins.bufferTimeoutsHint') }}</span>
+      </div>
+      <div class="mf-media-row">
+        <span class="mf-media-label">{{ t('admin.plugins.bufferPlaybackStall') }}</span>
+        <el-input-number v-model="bufferSettings.playbackStallSec" :min="2" :max="300" :step="1" size="small" controls-position="right" />
+        <span class="field-hint">{{ t('admin.plugins.bufferPlaybackStallHint') }}</span>
+      </div>
+      <div class="mf-media-row">
+        <span class="mf-media-label">{{ t('admin.plugins.bufferPlaybackDeadline') }}</span>
+        <el-input-number v-model="bufferSettings.playbackDeadlineSec" :min="5" :max="600" :step="1" size="small" controls-position="right" />
+        <span class="field-hint">{{ t('admin.plugins.bufferPlaybackDeadlineHint') }}</span>
+      </div>
+      <div class="mf-media-row">
+        <span class="mf-media-label">{{ t('admin.plugins.bufferPrefetchStall') }}</span>
+        <el-input-number v-model="bufferSettings.prefetchStallSec" :min="2" :max="300" :step="1" size="small" controls-position="right" />
+        <span class="field-hint">{{ t('admin.plugins.bufferPrefetchStallHint') }}</span>
+      </div>
+      <div class="mf-media-row">
+        <span class="mf-media-label">{{ t('admin.plugins.bufferPrefetchDeadline') }}</span>
+        <el-input-number v-model="bufferSettings.prefetchDeadlineSec" :min="5" :max="600" :step="1" size="small" controls-position="right" />
+        <span class="field-hint">{{ t('admin.plugins.bufferPrefetchDeadlineHint') }}</span>
+      </div>
+    </div>
+  </el-card>
+
   <!-- 起播 TTFB 金丝雀探针(默认关;开不开用户定,开启需先钉死一首网络源歌曲) -->
   <el-card class="mf-card" shadow="never">
     <template #header>
@@ -167,6 +201,7 @@ defineProps<{
   streamSourcePriority: string[];
   availableStreamSources: any[];
   onStreamPriorityChange: (v: string[]) => void;
+  bufferSettings: any;
   probeSettings: any;
   savingProbe: boolean;
   onProbeToggle: (val: any) => void;

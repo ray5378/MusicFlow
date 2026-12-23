@@ -1,4 +1,11 @@
-// MusicFetch（网络音源自动下载入库）—— 多源候选聚合。
+// MusicFetch（网络音源自动下载入库 / 洗版）—— 多源候选聚合。
+//
+// ⚠️ 链路归属:【下载/洗版链路】。本模块的 `sourcePriority` 来自「音乐下载 → 配置 →
+// 来源优先级」`fetch.config.sourcePriority`(由 orchestrator.ts 传入),与【实时播放链路】
+// 的 `stream.sourcePriority`(「媒体获取」页「播放来源优先级」)完全独立、互不串用。
+// 本链路允许用户把 lx-source 排在最前(下载/洗版显式配置),因此这里**不得**套用
+// streamSourcePriority.ts 的 isStreamSourceAllowed 白名单(会误杀用户配置的下载源)。
+// 反之,实时播放链路(streamFallback.ts / prefetchCache.ts 等)也不得读取 fetch.config。
 //
 // 职责边界：本模块**只负责向音源插件要直链并做归一化/去重/排序**，不含下载、校验、
 // 标签、落盘（那些在 httpDownload / integrity / tagWriter / finalize 里）。
@@ -290,7 +297,12 @@ function pickGenre(extra: Record<string, string> | null | undefined): string | u
   return undefined;
 }
 
-/** 枚举可用取链源：已启用 + 声明 stream 能力 + 能拿到 provider 实例（判空是硬要求）。 */
+/**
+ * 枚举可用取链源：已启用 + 声明 stream 能力 + 能拿到 provider 实例（判空是硬要求）。
+ * 【下载/洗版链路】这里**只按插件启用状态与 stream 能力枚举**，不按 stream.sourcePriority
+ * 过滤 —— 来源顺序由 fetch.config.sourcePriority 在 collectCandidates 中排序/取用，
+ * 用户显式配置的 lx-source 等下载源必须保留(与实时播放链路白名单严格隔离)。
+ */
 // C2（2026-12-16）：现场基线 `listCandidateSources` 100 次 45–49ms（每次 getEnabledPlugins
 // + getConfiguredProvider 查库/解析配置），pipeline 每首歌都重查。这里按「插件目录版本令牌
 // （registry 内存版本 + SQLite 写版本）+ 5s TTL」缓存结果：插件启停/改配置/直写 DB 后
@@ -830,6 +842,8 @@ function withTimeout<T>(p: Promise<T>, ms: number): Promise<T> {
 
 /**
  * 向所有可用音源并行取链，聚合成按 `sourcePriority` 排序的候选数组。
+ * 【下载/洗版链路】`params.sourcePriority` = fetch.config.sourcePriority（音乐下载配置页），
+ * 不是实时播放的 stream.sourcePriority；本函数不做实时播放白名单过滤。
  * - 单源失败/超时只损失该源；零候选返回空数组，**不抛异常**（上层转 NO_CANDIDATE）。
  */
 export async function collectCandidates(params: CollectParams): Promise<Candidate[]> {

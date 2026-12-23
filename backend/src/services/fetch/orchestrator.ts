@@ -1233,6 +1233,9 @@ export async function runFetchPipeline(opts: RunFetchPipelineOptions): Promise<F
       }
       let cands: Candidate[] = [];
       try {
+        // 【下载/洗版链路】取链来源优先级 = 「音乐下载 → 配置 → 来源优先级」
+        // (fetch.config.sourcePriority,如 ["lx-source","go-music-dl"]);与【实时播放链路】
+        // 的 stream.sourcePriority 完全独立,不要在这里改读 stream.sourcePriority 或加播放白名单。
         cands = await deps.collectCandidates({
           target: t,
           sourcePriority: cfg.sourcePriority,

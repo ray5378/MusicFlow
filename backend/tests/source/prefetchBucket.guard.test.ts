@@ -40,11 +40,14 @@ describe("分桶预取链路源码守卫", () => {
     const s = SRC("services/source/prefetchCache.ts");
     const judge = s.indexOf("judgePrefetchedBuffer(");
     const reg = s.indexOf("registerMemStream(");
+    // 2026-12-23 P2:预取主路径改为先写 MemFill 再 finishMemFill(内部 registerMemStream),
+    // 判官必须仍先于 finishMemFill;换源闸门 verified 复用仍走 registerMemStream。
+    const finish = s.indexOf("finishMemFill(");
     expect(judge).toBeGreaterThan(0);
     expect(reg).toBeGreaterThan(judge);
-    // 两处登记：预取主路径 + 换源闸门 verified 字节复用（registerVerifiedMemBuffer）；
-    // 后者必须由闸门在 judgePrefetchedBuffer 判过之后调用（见下条断言）。
-    expect((s.match(/registerMemStream\(/g) || []).length).toBe(2);
+    expect(finish).toBeGreaterThan(judge);
+    expect((s.match(/registerMemStream\(/g) || []).length).toBe(1);
+    expect((s.match(/finishMemFill\(/g) || []).length).toBe(1);
     const sf = SRC("services/source/online/streamFallback.ts");
     const sfJudge = sf.indexOf("judgePrefetchedBuffer(");
     const sfReg = sf.indexOf("registerVerifiedMemBuffer(");

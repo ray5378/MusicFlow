@@ -108,6 +108,12 @@ export interface FetchConfig {
   transcodeLoudnessTargetLufs: number;
   /** 两遍（先测后编，linear）响度归一化；默认 true，false = 单遍动态。 */
   transcodeLoudnessTwoPass: boolean;
+  /**
+   * 【下载/洗版链路】来源优先级:「音乐下载 → 配置 → 来源优先级」。
+   * 同一音质档内按本列表顺序取链(排前面的先取),跨档仍以更高音质优先。
+   * 与【实时播放链路】的 `stream.sourcePriority`(媒体获取页)完全独立、互不串用;
+   * 下载/洗版允许把 lx-source 排在最前,不受实时播放白名单影响。
+   */
   sourcePriority: string[];
   maxCandidatesPerSong: number;
   /**

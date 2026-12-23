@@ -285,13 +285,12 @@ describe("整曲内存缓冲(/rest/stream 端到端,假上游 + 真 ffmpeg)", ()
     expect(JSON.parse(text)["subsonic-response"].status).toBe("failed");
   }, 30000);
 
-  it("超过单文件上限 → 回退直通仍可播(RAW_STREAM_CACHE 直通路径)", async () => {
+  it("超过单文件上限 → 显式失败(2026-12-23 起冷路径不再回退直通)", async () => {
     setEnv("STREAM_BUFFER_MAX_MB", "1");
     const b = behaviors.get("/wd-big.wav")!;
     const res = await stream("swdbig");
-    expect(res.status).toBe(200);
-    const buf = Buffer.from(await res.arrayBuffer());
-    expect(hasFlacMagic(buf)).toBe(true);
+    const text = await res.text();
+    expect(text).toContain("No playable stream");
     expect(b.hits).toBeGreaterThanOrEqual(1);
   }, 30000);
 

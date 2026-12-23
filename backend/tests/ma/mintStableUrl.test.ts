@@ -69,8 +69,9 @@ describe("MA 适配层 mint 交出稳定签名地址(2026-12-08 重启后 403 �
     // 单飞口径(方案A 2026-12-11)：按**条目实例**驱动，不按 songId 记账 ——
     // 后者在条目被清扫重建后会漏驱动新条目，首字节窗口耗尽即假 502
     // (tests/rest/stableStreamRoute.test.ts 可稳定复现)。
-    expect(code).toMatch(/drivenFills\.has\(fill\)/);
-    expect(code).toMatch(/drivenFills\.add\(fill\)/);
+    // 2026-12-23 P2:驱动器占用统一到 bufferedFetch 的 claimFillDriver(按条目实例单飞)。
+    expect(code).toMatch(/claimFillDriver\(fill\)/);
+    expect(code).toMatch(/function driveFillOnce\(fill: MemFill/);
     // 预取命中优先(不因改成稳定地址就丢掉内存直出)
     expect(code).toMatch(/prefetchToken\(songId\)/);
   });

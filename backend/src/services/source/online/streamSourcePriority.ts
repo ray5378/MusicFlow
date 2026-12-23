@@ -1,6 +1,15 @@
-// ==================== 播放来源优先级(Stream source priority) ====================
+// ==================== 实时播放来源优先级(Stream source priority) ====================
 //
-// 「插件管理 → 媒体获取」页可调顺序的来源优先级列表,用于控制**播放平台歌曲**时
+// ⚠️ 两条链路严格隔离,禁止互相套用(2026-12-23 用户定调):
+//   【实时播放链路】 ← 本文件 `stream.sourcePriority`(「媒体获取」页「播放来源优先级」)
+//     控制:播放换源 / 预取 / 探测 / 自动匹配 / 播放优选;列表外插件(如当前未配置的
+//     lx-source)在实时播放链路中一律不调用。
+//   【下载/洗版链路】 ← 「音乐下载 → 配置 → 来源优先级」`fetch.config.sourcePriority`
+//     控制(见 services/fetch/config.ts、orchestrator.ts、candidates.ts);该链路允许
+//     用户把 lx-source 排在最前,属于正常行为,严禁用本文件的 isStreamSourceAllowed
+//     去过滤下载/洗版候选源(会误杀用户显式配置的下载源)。
+//
+// 「插件管理 → 媒体获取」页可调顺序的来源优先级列表,用于控制**实时播放平台歌曲**时
 // 按什么顺序去各源**插件**找可播的流(排在前的先试,试不通再试下一个)。
 //
 // 单级粒度(仅「插件级」):
@@ -8,10 +17,13 @@
 //   - 该插件内部用哪个平台(网易/酷我/酷狗/QQ/咪咕)、按什么顺序取源,是插件自己的事,
 //     宿主不暴露、不干预 —— 因此**没有** `pluginId:platform` 这种平台级条目。
 //
-// 与「音乐下载」配置页的 `fetch.sourcePriority` **完全独立**:
-//   - 存储键不同:此处用 `stream.sourcePriority`,下载链路用 fetch 配置里的字段;
-//   - 消费链路不同:仅换源兜底(services/source/online/streamFallback.ts)读取本键,
-//     不影响也不受下载链路影响。
+// 与【下载/洗版链路】的 `fetch.config.sourcePriority` **完全独立**:
+//   - 存储键不同:实时播放用 `stream.sourcePriority`;下载/洗版用 `fetch.config` 里的
+//     `sourcePriority` 字段(音乐下载 → 配置 → 来源优先级);
+//   - 消费链路不同:仅实时播放链路(换源兜底 streamFallback.ts / 预取 prefetchCache.ts /
+//     探测 / 自动匹配 / 播放优选 preferredSource.ts)读取本键;
+//     下载/洗版链路(orchestrator.ts → candidates.ts)只读 fetch.config.sourcePriority,
+//     不读本键、也不受本键白名单影响。
 //
 // 语义(产品已确认):
 //   - 列表非空 → findFallbackStream 严格按列表顺序逐项尝试;歌曲「本尊插件」不再享有

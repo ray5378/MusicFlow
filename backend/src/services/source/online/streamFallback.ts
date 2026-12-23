@@ -28,7 +28,11 @@ import { passesImportGate, getImportGateConfig, type ImportGateConfig } from "./
 import { STREAM_FALLBACK_PLUGIN_ID } from "../../plugin/core/streamFallbackPlugin.js";
 import { resolvePreferredSong } from "../preferredSource.js";
 import { getEffectiveBaseUrl } from "../../baseUrl.js";
-import { getStreamSourcePriority } from "./streamSourcePriority.js";
+// 【实时播放链路白名单】本文件所有 isStreamSourceAllowed / getStreamSourcePriority 调用
+// 只服务实时播放(换源 / 播放优选 / 探测 / 自动匹配),读取「媒体获取」页的
+// stream.sourcePriority;与【下载/洗版链路】的 fetch.config.sourcePriority 完全独立,
+// 不要把这里的白名单逻辑套到 services/fetch/candidates.ts(下载/洗版允许配置 lx-source)。
+import { getStreamSourcePriority, isStreamSourceAllowed } from "./streamSourcePriority.js";
 import { createLogger } from "../../../utils/logger.js";
 import { fetchWholeSongBuffered } from "../bufferedFetch.js";
 
@@ -261,6 +265,8 @@ function getSourcePreference(providerId: string): string[] {
 function defaultStreamProviderId(songPluginEntry?: string | null): string {
   if (songPluginEntry) return songPluginEntry;
   for (const { manifest } of getEnabledSourcePlugins()) {
+    // 严格按「媒体获取」页 stream.sourcePriority 白名单:列表外插件绝不被调用。
+    if (!isStreamSourceAllowed(manifest.id)) continue;
     if (manifest.capabilities.includes("stream")) return manifest.id;
   }
   return "";
@@ -320,6 +326,8 @@ export function isFallbackProvisional(songId: string): boolean {
  * 回退首个「search + stream」齐备的启用源插件。都无 → null(不兜底,行为安全)。
  */
 function resolveStreamProvider(providerId: string): { provider: any; config: Record<string, any> } | null {
+  // 白名单闸门(2026-12-23 P0):列表外插件(如 lx-source)绝不进入取源/换源链路。
+  if (!isStreamSourceAllowed(providerId)) return null;
   const primary = getConfiguredProvider(providerId);
   if (
     primary?.provider &&
@@ -329,6 +337,7 @@ function resolveStreamProvider(providerId: string): { provider: any; config: Rec
     return primary;
   }
   for (const { manifest } of getEnabledSourcePlugins()) {
+    if (!isStreamSourceAllowed(manifest.id)) continue;
     if (!manifest.capabilities.includes("stream") || !manifest.capabilities.includes("search")) continue;
     if (manifest.id === providerId) continue; // 本尊已查过,不合格
     const alt = getConfiguredProvider(manifest.id);
@@ -751,6 +760,9 @@ export async function findFallbackStream(
   } catch { sdRaw = null; }
   const songLike = { id: songId, title, artist, album, duration, pluginEntry: providerId, sourceData: sdRaw };
   if (!budgetHit) for (const { manifest } of getEnabledSourcePlugins()) {
+    // P0 白名单修复(2026-12-23):旧实现漏了 stream.sourcePriority 过滤,导致 gmdl
+    // 重搜失败(32% 404)时误调列表外的 lx-source。列表外插件一律跳过。
+    if (!isStreamSourceAllowed(manifest.id)) continue;
     if (!manifest.capabilities.includes("stream") || manifest.capabilities.includes("search")) continue;
     if (manifest.id === providerId) continue; // 本尊已在上面走过,不重复
     const alt = getConfiguredProvider(manifest.id);
