@@ -1,3 +1,4 @@
+// theme-exempt-file: 浏览器地址栏 theme-color 元值，需与 themes.scss 各皮肤画布顶色一致，运行时写入 meta 必须为字面量
 // 外观皮肤：浏览器本地偏好（不跟账号同步），四套皮肤 = 2 套日间 + 2 套夜间。
 // 默认「简洁浅白」(light-clean)。首屏防闪由 index.html 内联脚本提前写入
 // <html data-theme>；本模块负责运行时切换、持久化与多标签页同步。

@@ -46,7 +46,7 @@
 | GET | `/playlists`、`/playlists/:id/tracks` | 歌单列表/曲目 |
 | POST | `/playlists/import`、`/playlists/:id/sync`、`/playlists/:id/convert-to-local`、`/playlists/:id/favorite` | 导入/同步/转本地/收藏 |
 | GET | `/playlists/:id/export`、`/playlists/export-all` | 歌单导出 |
-| GET/POST/DELETE | `/wish`、`/wish/export` | 心愿单（未匹配在线曲目） |
+| GET/POST/DELETE | `/wish` | 心愿单（未匹配在线曲目） |
 
 ### 2.3 播放与队列
 | 方法 | 路径 | 说明 |

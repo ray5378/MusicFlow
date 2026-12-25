@@ -194,8 +194,25 @@ button, a, [role="button"] {
   color: var(--fnos-text-primary);
   &:hover, &:focus { border-color: var(--fnos-red); }
 }
+/* el-select 触发器与 el-input 同源：输入底 + 内描边 + 聚焦品牌红 */
+.el-select__wrapper {
+  background: var(--mf-input-bg);
+  color: var(--fnos-text-primary);
+  box-shadow: 0 0 0 1px var(--mf-border-2) inset !important;
+  &:hover { box-shadow: 0 0 0 1px var(--mf-border-3) inset !important; }
+  &.is-focused { box-shadow: 0 0 0 1px var(--fnos-red) inset !important; }
+  &.is-disabled {
+    background: var(--mf-fill-1);
+    color: var(--fnos-text-muted);
+    box-shadow: 0 0 0 1px var(--mf-border-2) inset !important;
+  }
+}
+.el-select__placeholder.is-transparent { color: var(--fnos-text-muted); }
 
-/* Dropdown / Popover / Tooltip */
+/* Dropdown / Popover / Tooltip
+   统一由 .el-popper 容器承担底色/边框/阴影；el-dropdown-menu / el-select-dropdown /
+   el-time-panel 是浮层内部面板(不是容器)，不能重复加边框/阴影/底色，否则会出现
+   "双层边框 + 双层阴影"的错位观感。 */
 /* 全局禁用 el-popover 的 el-zoom-in-top 半透明缩放过渡 —— 动画期间弹窗半透明
    透出底层页面，用户感知为"底层闪上来"的闪烁。弹窗改为瞬时出现。 */
 .el-popper.el-popover,
@@ -203,22 +220,43 @@ button, a, [role="button"] {
   transition: none !important;
   animation: none !important;
 }
-.el-popper, .el-popover, .el-dropdown-menu, .el-tooltip__popper {
+.el-popper {
+  /* 让 EP 自带箭头/面板通过变量跟随主题：箭头边框与容器一致、底色用浮层底色。
+     不直接覆写 .el-popper__arrow::before 的 border-color —— EP 按 placement 把
+     两条边设为 transparent 形成菱形箭头，硬覆写 border-color 会让箭头变成整圈方框。 */
+  --el-popper-bg-color-light: var(--mf-popover-bg);
+  --el-popper-bg-color-dark: var(--mf-popover-bg);
+  --el-border-color-light: var(--mf-border-2);
+  --el-datepicker-border-color: var(--mf-border-2);
   background: var(--mf-popover-bg) !important;
   border: 1px solid var(--mf-border-2) !important;
   color: var(--fnos-text-primary) !important;
   box-shadow: var(--fnos-shadow-large) !important;
 }
-.el-popper.is-light .el-popper__arrow::before {
-  background: var(--mf-popover-bg) !important;
-  border-color: var(--mf-border-2) !important;
-}
+/* 深色 tooltip(含滑块数值提示)统一为浮层底色并隐藏箭头，避免深色箭头与浅色皮肤冲突 */
+.el-popper.is-dark { background: var(--mf-popover-bg) !important; color: var(--fnos-text-primary) !important; }
+.el-popper.is-dark > .el-popper__arrow { display: none !important; }
 /* 提示框只要一个框,去掉下沿的菱形箭头 */
 .el-tooltip .el-popper__arrow { display: none !important; }
+
+/* 下拉菜单：内部面板透明，交给外层 .el-dropdown__popper 容器；悬停态改用语义令牌
+   （EP 默认 --el-color-primary-light-9 是固定浅粉 #fde2e8，深色皮肤下会闪一块亮粉） */
+.el-dropdown,
+.el-dropdown__popper {
+  --el-dropdown-menuItem-hover-fill: var(--mf-fill-3);
+  --el-dropdown-menuItem-hover-color: var(--fnos-text-primary);
+}
+.el-dropdown-menu {
+  background: transparent !important;
+  border: none !important;
+  box-shadow: none !important;
+  color: var(--fnos-text-primary) !important;
+}
 .el-dropdown-menu__item {
   color: var(--fnos-text-primary-dim);
-  &:hover, &:focus { background: var(--mf-fill-3); color: var(--fnos-text-primary); }
-  &.is-divided { border-top-color: var(--mf-border-2); }
+  &:hover, &:focus { background: var(--mf-fill-3) !important; color: var(--fnos-text-primary) !important; }
+  &.el-dropdown-menu__item--divided { border-top-color: var(--mf-border-2); }
+  &.is-disabled { color: var(--fnos-text-muted); cursor: not-allowed; }
 }
 
 /* Dialog */
@@ -257,17 +295,21 @@ button, a, [role="button"] {
 
 /* ===== P0 弹层组件(Select 下拉项 / PopConfirm)===== */
 .el-select-dropdown {
-  background: var(--mf-popover-bg) !important;
-  border: 1px solid var(--mf-border-2) !important;
-  box-shadow: var(--fnos-shadow-large) !important;
+  /* 内部面板透明：外层 .el-popper(el-select__popper) 已提供底色/边框/阴影 */
+  background: transparent !important;
+  border: none !important;
+  box-shadow: none !important;
 }
 .el-select-dropdown__item {
   color: var(--fnos-text-primary-dim) !important;
   background: transparent !important;
   &:hover, &.hovering { background: var(--mf-fill-3) !important; color: var(--fnos-text-primary) !important; }
-  &.selected { color: var(--mf-red-text) !important; font-weight: 600; }
+  /* EP 实际类名是 .is-selected（旧写法 .selected 不生效，选中项会落回 EP 品牌红/粗体） */
+  &.is-selected { color: var(--mf-red-text) !important; font-weight: 600; }
+  &.is-disabled { color: var(--fnos-text-muted) !important; cursor: not-allowed; background: transparent !important; }
 }
 .el-select-group__title { color: var(--fnos-text-tertiary) !important; font-size: 12px; }
+.el-select-dropdown__empty, .el-select-dropdown__loading { color: var(--fnos-text-secondary) !important; }
 
 .el-popconfirm {
   /* PopConfirm 浮层走 el-popper,通用暗色已覆写;这里只补它特有的按钮区 */
@@ -275,7 +317,7 @@ button, a, [role="button"] {
   .el-popconfirm__action { padding-top: 12px; }
   .el-popconfirm__action .el-button { background: var(--mf-fill-2); border-color: var(--mf-border-3); color: var(--fnos-text-primary); }
   .el-popconfirm__action .el-button:hover { background: var(--mf-fill-3); border-color: var(--mf-border-3); }
-  .el-popconfirm__action .el-button--primary { background: var(--fnos-red); border-color: var(--fnos-red); color: #fff; }
+  .el-popconfirm__action .el-button--primary { background: var(--fnos-red); border-color: var(--fnos-red); color: var(--fnos-text-on-accent); }
   .el-popconfirm__action .el-button--primary:hover { background: var(--fnos-red-hover); border-color: var(--fnos-red-hover); }
 }
 
@@ -284,8 +326,9 @@ button, a, [role="button"] {
    取消/确定按钮——的暗色反馈,避免深色主题下出现 EP 默认浅色残留 */
 .el-time-picker {
   .el-time-panel {
-    background: var(--mf-popover-bg);
-    border: 1px solid var(--mf-border-2);
+    /* 面板在外层 .el-popper(el-picker__popper) 内，透明无边框避免双层框 */
+    background: transparent;
+    border: none;
   }
   .el-time-spinner__item { color: var(--fnos-text-primary-dim); }
   .el-time-spinner__item:hover:not(.disabled):not(.active) {
@@ -415,7 +458,7 @@ button, a, [role="button"] {
     color: var(--fnos-text-primary-dim) !important;
   }
   .el-pager li.is-active { background: var(--fnos-red) !important; color: #fff !important; }
-  .el-pagination__sizes .el-select .el-input__wrapper { background: var(--mf-fill-3); }
+  .el-pagination__sizes .el-select__wrapper { background: var(--mf-fill-3); }
   .el-pagination__total, .el-pagination__jump { color: var(--fnos-text-secondary); }
 }
 

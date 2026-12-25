@@ -275,15 +275,15 @@ onUnmounted(() => {
 
 <style scoped>
 .qr-body { display: flex; flex-direction: column; align-items: center; gap: 12px; min-height: 200px; justify-content: center; }
-.qr-poll-error { color: var(--el-color-danger); font-size: 12px; line-height: 1.5; text-align: center; white-space: pre-wrap; word-break: break-all; margin-top: -4px; }
+.qr-poll-error { color: var(--mf-danger-text); font-size: 12px; line-height: 1.5; text-align: center; white-space: pre-wrap; word-break: break-all; margin-top: -4px; }
 .qr-img { width: 240px; height: 240px; object-fit: contain; }
-.qr-waiting { color: var(--el-text-color-secondary, #909399); font-size: 13px; }
+.qr-waiting { color: var(--fnos-text-secondary); font-size: 13px; }
 .qr-expired { display: flex; flex-direction: column; align-items: center; gap: 8px; color: var(--fnos-yellow); font-size: 13px; }
 .qr-fallback { display: flex; flex-direction: column; align-items: center; gap: 8px; max-width: 100%; }
-.qr-link-text { word-break: break-all; color: var(--el-text-color-secondary, #909399); font-size: 12px; max-width: 300px; }
+.qr-link-text { word-break: break-all; color: var(--fnos-text-secondary); font-size: 12px; max-width: 300px; }
 .qr-platform-row { display: flex; justify-content: center; }
-.qr-status { font-size: 13px; color: var(--el-color-success, #67c23a); text-align: center; max-width: 320px; }
-.qr-status-invalid { color: var(--el-color-error, #f56c6c); }
-.qr-success-view { display: flex; flex-direction: column; align-items: center; gap: 4px; color: var(--el-color-success, #67c23a); font-size: 14px; }
+.qr-status { font-size: 13px; color: var(--fnos-green); text-align: center; max-width: 320px; }
+.qr-status-invalid { color: var(--mf-danger-text); }
+.qr-success-view { display: flex; flex-direction: column; align-items: center; gap: 4px; color: var(--fnos-green); font-size: 14px; }
 .qr-success-text { font-weight: 600; }
 </style>

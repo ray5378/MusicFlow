@@ -1260,22 +1260,15 @@
     "wish": {
       "album": "专辑",
       "artist": "歌手",
-      "copied": "已复制",
-      "copiedMessage": "已复制 {label}({count} 条)",
-      "copyFailed": "复制失败",
       "emptyDesc": "暂无未匹配的歌曲",
       "emptyTitle": "暂无点播记录",
       "fulfilled": "已匹配",
-      "labelSuffix": " ({count} 首)",
-      "list": "点歌清单",
-      "listInfo": "共 {total} 条,分成 {count} 段",
-      "loadFailed": "加载失败",
       "pending": "待匹配",
       "searchPlaceholder": "搜索歌名 / 歌手 / 专辑",
       "song": "歌名",
       "source": "来源",
       "status": "状态",
-      "title": "点歌清单"
+      "title": "未命中歌曲"
     },
     "plugins": {
       "title": "插件",

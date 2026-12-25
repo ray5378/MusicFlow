@@ -751,7 +751,7 @@ h3 { font-size: 15px; font-weight: 600; margin: 0 0 2px; color: var(--fnos-text-
 .tp-side { position: absolute; left: 0; top: 0; bottom: 0; width: 26%; }
 .tp-body { position: absolute; left: 26%; right: 0; top: 0; bottom: 0; padding: 10px 10px 0; display: flex; flex-direction: column; gap: 8px; }
 .tp-row { display: flex; align-items: center; gap: 7px; }
-.tp-cover { width: 22px; height: 22px; border-radius: 6px; background: linear-gradient(135deg, #f62c55, #fc5e25); flex-shrink: 0; }
+.tp-cover { width: 22px; height: 22px; border-radius: 6px; background: linear-gradient(135deg, var(--fnos-red), var(--fnos-orange)); flex-shrink: 0; }
 .tp-lines { display: flex; flex-direction: column; gap: 4px; flex: 1; }
 .tp-lines i { display: block; height: 4px; border-radius: 2px; }
 .tp-lines i:nth-child(1) { width: 72%; }
@@ -767,14 +767,15 @@ h3 { font-size: 15px; font-weight: 600; margin: 0 0 2px; color: var(--fnos-text-
   height: 18px;
   border-radius: 50%;
   background: var(--fnos-red);
-  color: #fff;
+  color: var(--fnos-text-on-accent);
   display: none;
   align-items: center;
   justify-content: center;
-  box-shadow: 0 2px 8px rgba(246, 44, 85, 0.45);
+  box-shadow: var(--mf-red-glow-soft);
 }
 .theme-card.active .tp-check { display: inline-flex; }
 
+/* theme-exempt-start: 四套皮肤预览缩略图需固定展示各自真实配色，不随当前皮肤变化 */
 /* —— 暗色玻璃预览 —— */
 .theme-card.is-dark-glass .theme-preview {
   background:
@@ -816,6 +817,7 @@ h3 { font-size: 15px; font-weight: 600; margin: 0 0 2px; color: var(--fnos-text-
 .theme-card.is-light-glass .tp-lines i:nth-child(2) { background: #c9cedb; }
 .theme-card.is-light-glass .tp-tile { background: rgba(255, 255, 255, 0.44); border: 1px solid rgba(255, 255, 255, 0.85); box-shadow: 0 2px 8px rgba(80, 60, 120, 0.08); }
 .theme-card.is-light-glass .tp-bar { background: rgba(255, 255, 255, 0.52); border: 1px solid rgba(255, 255, 255, 0.9); box-shadow: 0 4px 12px rgba(80, 60, 120, 0.14); -webkit-backdrop-filter: blur(8px); backdrop-filter: blur(8px); }
+/* theme-exempt-end */
 
 @media (prefers-reduced-motion: reduce) {
   .theme-card, .theme-card:hover { transition: none !important; transform: none !important; }

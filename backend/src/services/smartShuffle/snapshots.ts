@@ -320,6 +320,9 @@ export function materializeUserCopy(opts: MaterializeUserCopyOpts): MaterializeR
     const playable = m ? 1 : 0;
     return {
       ...it,
+      // 快照里可能残留已被扫描/清理删除的 songId;playlist_songs.song_id 有外键,
+      // 未命中本地曲库时必须清空,否则物化歌单会抛 FOREIGN KEY constraint failed。
+      songId: m ? it.songId : null,
       artist: m?.artist ?? it.artist ?? "",
       artistId: m?.artistId ?? it.artistId ?? null,
       playable,
@@ -382,27 +385,37 @@ export function materializeUserCopy(opts: MaterializeUserCopyOpts): MaterializeR
         .run(String(opts.name || "插件歌单"), uid, String(opts.comment ?? ""), opts.pluginId ?? null, logicalId, now, physicalId);
     }
     sqlite.prepare("DELETE FROM playlist_songs WHERE playlist_id = ?").run(physicalId);
-    const ins = sqlite.prepare(
-      `INSERT INTO playlist_songs
-         (playlist_id, song_id, position, playable, external_song_id, external_title,
-          external_artist, external_album, external_duration, unavailable_reason, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    );
-    ordered.forEach((it, pos) => {
-      ins.run(
-        physicalId,
-        it.songId ?? null,
-        pos,
-        it.playable === 1 ? 1 : 0,
-        it.externalSongId ?? null,
-        it.externalTitle ?? null,
-        it.externalArtist ?? null,
-        it.externalAlbum ?? null,
-        it.externalDuration ?? null,
-        it.playable === 1 ? null : it.unavailableReason ?? null,
-        now,
-      );
-    });
+    // 分块多行 INSERT(每块 50 首):保持单事务原子性,缩短写锁持有时间
+    // (2026-12-24 SQLite 并发优化;11 列 × 50 = 550 个绑定参数,远低于上限)。
+    const INSERT_CHUNK = 50;
+    for (let off = 0; off < ordered.length; off += INSERT_CHUNK) {
+      const chunk = ordered.slice(off, off + INSERT_CHUNK);
+      const ph = chunk.map(() => "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)").join(",");
+      const args: any[] = [];
+      chunk.forEach((it, j) => {
+        args.push(
+          physicalId,
+          it.songId ?? null,
+          off + j,
+          it.playable === 1 ? 1 : 0,
+          it.externalSongId ?? null,
+          it.externalTitle ?? null,
+          it.externalArtist ?? null,
+          it.externalAlbum ?? null,
+          it.externalDuration ?? null,
+          it.playable === 1 ? null : it.unavailableReason ?? null,
+          now,
+        );
+      });
+      sqlite
+        .prepare(
+          `INSERT INTO playlist_songs
+             (playlist_id, song_id, position, playable, external_song_id, external_title,
+              external_artist, external_album, external_duration, unavailable_reason, created_at)
+           VALUES ${ph}`,
+        )
+        .run(...args);
+    }
     sqlite
       .prepare("UPDATE playlists SET song_count = ?, duration = ?, updated_at = ? WHERE id = ?")
       .run(ordered.length, duration, now, physicalId);

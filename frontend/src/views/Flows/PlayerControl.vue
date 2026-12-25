@@ -269,14 +269,14 @@ onMounted(() => { loadPlayerTokens(); loadCtlTargets(); });
 <style lang="scss" scoped>
 .player-ctl {
   background: var(--mf-fill-1); border: 1px solid var(--mf-border-2);
-  border-left: 3px solid var(--fnos-blue, #4a9eff); border-radius: 10px; padding: 14px 16px; margin-bottom: 22px;
+  border-left: 3px solid var(--fnos-blue); border-radius: 10px; padding: 14px 16px; margin-bottom: 22px;
   .player-ctl-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 12px;
     .player-ctl-title { font-size: 15px; font-weight: 700; display: inline-flex; align-items: center; gap: 6px; }
     .player-ctl-tip { font-size: 12px; color: var(--fnos-text-tertiary); flex: 1 1 320px; min-width: 200px; line-height: 1.6; }
     .player-ctl-tokenrow { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
   }
   .player-tokens {
-    border: 1px solid var(--mf-border-2); border-radius: 8px; background: rgba(0,0,0,0.18);
+    border: 1px solid var(--mf-border-2); border-radius: 8px; background: var(--mf-fill-2);
     padding: 10px 12px; margin-bottom: 12px;
     .tokens-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 8px 4px; border-bottom: 1px dashed var(--mf-border-2);
       &:last-of-type { border-bottom: none; }

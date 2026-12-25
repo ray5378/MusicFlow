@@ -2,7 +2,7 @@
   <!-- 歌单/媒体卡片统一组件：首页推荐、歌单页本地/远程歌单共用同一套封面/文字/阴影/交互样式 -->
   <div
     class="mf-card card playlist-card"
-    :class="{ 'fnos-card-sheen': !placeholder, 'mf-card-placeholder placeholder': placeholder }"
+    :class="{ 'fnos-card-sheen': !placeholder, 'mf-card-placeholder placeholder': placeholder, 'is-artist': variant === 'artist' }"
     :style="stagger ? { '--stagger': stagger } : undefined"
     @click="onOpen"
   >
@@ -34,7 +34,7 @@
           />
         </template>
         <div v-else class="mf-card-cover-ph">
-          <MfIcon name="Headphones" :size="phIconSize" />
+          <MfIcon :name="phIcon" :size="phIconSize" />
         </div>
         <PlatformBadge v-if="source" :source="source" />
         <slot name="badge" />
@@ -83,12 +83,18 @@ withDefaults(
     placeholder?: boolean;
     /** 封面占位图标尺寸 */
     phIconSize?: number;
+    /** 封面占位图标名(专辑 Disc3 / 艺术家 User;默认 Headphones) */
+    phIcon?: string;
+    /** 卡片形态:default=首页歌单/专辑样式;artist=艺术家圆形头像 + 居中文字(共用同一套卡片容器/阴影/悬浮) */
+    variant?: "default" | "artist";
   }>(),
   {
     fetchPriority: "low",
     stagger: 0,
     placeholder: false,
     phIconSize: 32,
+    phIcon: "Headphones",
+    variant: "default",
   }
 );
 
@@ -110,7 +116,7 @@ function onOpen() {
   background: var(--mf-fill-2);
   border: 1px solid var(--mf-border-2);
   /* 统一的封面外阴影：营造卡片浮起的立体感（首页与歌单页同一套） */
-  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.25);
+  box-shadow: var(--mf-shadow-card-raised);
   cursor: pointer;
   transition: transform 0.22s ease, background 0.22s ease, box-shadow 0.22s ease;
   animation: mf-card-in 0.45s ease backwards;
@@ -118,7 +124,7 @@ function onOpen() {
   &:hover {
     transform: translateY(-5px);
     background: var(--mf-fill-3);
-    box-shadow: 0 14px 34px rgba(0, 0, 0, 0.42);
+    box-shadow: var(--mf-shadow-card-hover);
     .mf-card-cover-img { transform: scale(1.06); }
   }
   &:active { transform: translateY(-2px) scale(0.98); }
@@ -140,9 +146,9 @@ function onOpen() {
   .mf-card-cover-ph {
     width: 100%;
     aspect-ratio: 1;
-    background: linear-gradient(135deg, rgba(246, 44, 85, 0.32), rgba(27, 115, 251, 0.30));
+    background: linear-gradient(135deg, var(--fnos-red-soft), var(--mf-blue-soft-strong));
     display: flex; align-items: center; justify-content: center;
-    color: rgba(255, 255, 255, 0.82);
+    color: var(--fnos-text-primary);
   }
 }
 
@@ -166,11 +172,33 @@ function onOpen() {
   .mf-card-sub-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 }
 
+/* 艺术家形态:与歌单/专辑共用同一套卡片容器/阴影/悬浮,仅把封面改为居中圆形头像、文字居中 */
+.mf-card.is-artist {
+  align-items: center;
+  padding: 16px 12px;
+  .mf-card-cover {
+    width: 120px;
+    height: 120px;
+    aspect-ratio: auto;
+    border-radius: 50%;
+    margin: 0 auto 12px;
+    flex-shrink: 0;
+    box-shadow: var(--mf-shadow-card-raised);
+  }
+  .mf-card-body {
+    width: 100%;
+    padding: 0;
+    text-align: center;
+  }
+  .mf-card-title { justify-content: center; }
+  .mf-card-sub { justify-content: center; margin-top: 5px; min-height: 16px; }
+}
+
 /* 骨架占位 */
 .mf-card-placeholder {
   cursor: default;
   animation: none;
-  &:hover { transform: none; box-shadow: 0 4px 16px rgba(0, 0, 0, 0.25); background: var(--mf-fill-2); }
+  &:hover { transform: none; box-shadow: var(--mf-shadow-card-raised); background: var(--mf-fill-2); }
   .ph-cover {
     aspect-ratio: 1; border-radius: 12px;
     background: linear-gradient(90deg, var(--mf-fill-2) 25%, var(--mf-fill-3) 37%, var(--mf-fill-2) 63%);
@@ -178,6 +206,18 @@ function onOpen() {
     animation: mf-ph 1.2s ease-in-out infinite;
   }
   .mf-card-body { display: flex; flex-direction: column; gap: 8px; padding: 10px 4px 0; }
+  &.is-artist {
+    padding: 16px 12px;
+    .mf-card-cover {
+      width: 120px;
+      height: 120px;
+      border-radius: 50%;
+      margin: 0 auto 12px;
+      aspect-ratio: auto;
+    }
+    .mf-card-body { align-items: center; padding: 0; }
+    .ph-bar { margin: 0 auto; }
+  }
   .ph-bar {
     height: 12px; width: 60%; border-radius: 6px; background: var(--mf-fill-3);
     &.short { width: 40%; }
@@ -196,5 +236,11 @@ function onOpen() {
   .mf-card-body { padding: 8px 10px 10px; }
   .mf-card-title { font-size: 13px; }
   .mf-card-sub { font-size: 11.5px; }
+  .mf-card.is-artist {
+    padding: 12px 8px;
+    .mf-card-cover { width: 100%; max-width: 160px; height: auto; aspect-ratio: 1; }
+    .mf-card-body { padding: 0; }
+  }
+  .mf-card.is-artist.mf-card-placeholder .mf-card-cover { width: 100%; max-width: 160px; height: auto; aspect-ratio: 1; }
 }
 </style>

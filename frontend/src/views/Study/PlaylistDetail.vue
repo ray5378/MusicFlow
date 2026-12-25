@@ -194,8 +194,8 @@ onMounted(load);
     transition: background 0.18s ease, color 0.18s ease, transform 0.18s ease, box-shadow 0.18s ease;
     /* 与学习内容列表一致:悬停二次高亮,明确此处可点击播放。 */
     &:hover {
-      background: var(--fnos-blue); color: #fff; transform: scale(1.12);
-      box-shadow: 0 0 0 3px rgba(64, 158, 255, 0.25);
+      background: var(--fnos-blue); color: var(--fnos-text-on-accent); transform: scale(1.12);
+      box-shadow: 0 0 0 3px var(--mf-blue-soft-strong);
     }
   }
   .row-title { font-size: 14px; color: var(--fnos-text-primary); line-height: 1.35; overflow-wrap: anywhere; }

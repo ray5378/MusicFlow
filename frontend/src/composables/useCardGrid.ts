@@ -13,13 +13,15 @@
 //  - 列数 cols 跟随移动端断点(≤768px 固定 2 列,与匹配的移动 CSS 一致),桌面由
 //    minTileWidth 反推;
 //  - 用 ResizeObserver 监听容器宽度,容器变化(含首挂载)时重算布局与可见窗口。
-import { ref, computed, onBeforeUnmount, type CSSProperties } from "vue";
+import { ref, computed, watch, onBeforeUnmount, type CSSProperties } from "vue";
 import { useInfiniteList, type RangeFetcher, type UseInfiniteListOptions } from "./useInfiniteList";
 import { useIsMobile } from "./useIsMobile";
 
 export interface CardGridOptions extends UseInfiniteListOptions {
   /** 网格最小卡片宽(桌面由容器宽反推列数;移动端固定 2 列) */
   minTileWidth?: number;
+  /** 桌面端固定列数(设置后忽略 minTileWidth 反推;移动端仍固定 2 列) */
+  desktopColumns?: number;
   /** 卡片间距(px,与移动 CSS 的 gap 一致) */
   gap?: number;
   /** 封面纵横比(width:height),用于由卡宽估算行高(行高 = 卡宽/纵横比 + 信息条高) */
@@ -36,6 +38,9 @@ export function useCardGrid<T = any>(fetcher: RangeFetcher<T>, options: CardGrid
   const chunk = options.chunk ?? 200;
   const inf = useInfiniteList<T>(fetcher, options);
   const minTileWidth = options.minTileWidth ?? 200;
+  const fixedDesktopCols = Number.isFinite(options.desktopColumns) && (options.desktopColumns as number) > 0
+    ? Math.floor(options.desktopColumns as number)
+    : 0;
   const gap = options.gap ?? 18;
   const coverRatio = options.coverRatio ?? 1;
   const rowFooter = options.rowFooter ?? 64;
@@ -59,7 +64,11 @@ export function useCardGrid<T = any>(fetcher: RangeFetcher<T>, options: CardGrid
     if (!el) return;
     const w = el.clientWidth;
     if (w <= 0) return;
-    const c = isMobile.value ? 2 : Math.max(1, Math.floor((w + gap) / (minTileWidth + gap)));
+    const c = isMobile.value
+      ? 2
+      : fixedDesktopCols > 0
+        ? fixedDesktopCols
+        : Math.max(1, Math.floor((w + gap) / (minTileWidth + gap)));
     cols.value = c;
     const tw = (w - (c - 1) * gap) / c;
     tileW.value = tw;
@@ -161,6 +170,18 @@ export function useCardGrid<T = any>(fetcher: RangeFetcher<T>, options: CardGrid
   }
   onBeforeUnmount(unbind);
 
+  // 数据/总数到达后必须重算可见窗口:首次切到「我喜欢的专辑/歌手」分区时,
+  // bindGrid 的首次 recomputeWindow 发生在请求返回前(total=0 → 直接返回),
+  // 若只依赖 ResizeObserver 可能一直不触发,导致卡片区间保持 0..0、页面空白,
+  // 要等滚动/缩放才出现内容。这里在数据落地后主动 schedule 一次,保证立刻显示。
+  watch(
+    [() => inf.total.value, () => inf.list.value.length],
+    () => {
+      if (gridEl.value) schedule();
+    },
+    { flush: "post" },
+  );
+
   return {
     list: inf.list,
     loading: inf.loading,
@@ -176,10 +197,16 @@ export function useCardGrid<T = any>(fetcher: RangeFetcher<T>, options: CardGrid
     frameHeight,
     cardStyle,
     bindGrid: () => {
-      // DOM 挂载后先布局再绑定滚动;列表长度/总数到达后重算一次窗口。
-      if (!gridEl.value) return; // 网格被 v-if 收起(如远程模式)时等待重新挂载
-      if (!bound) bind();
-      schedule();
+      // DOM 挂载后先布局再绑定滚动;若 v-if 刚切换、ref 尚未赋值,补两帧重试。
+      const tryBind = (attempt = 0) => {
+        if (!gridEl.value) {
+          if (attempt < 2) requestAnimationFrame(() => tryBind(attempt + 1));
+          return;
+        }
+        if (!bound) bind();
+        schedule();
+      };
+      tryBind();
     },
     recomputeGrid: schedule,
   };

@@ -1260,22 +1260,15 @@
     "wish": {
       "album": "Album",
       "artist": "Artist",
-      "copied": "Copied",
-      "copiedMessage": "Copied {label} ({count} items)",
-      "copyFailed": "Copy failed",
       "emptyDesc": "No unmatched songs",
       "emptyTitle": "No wishlist entries",
       "fulfilled": "Fulfilled",
-      "labelSuffix": " ({count} tracks)",
-      "list": "Wish List",
-      "listInfo": "{total} items in {count} chunks",
-      "loadFailed": "Failed to load",
       "pending": "Pending",
       "searchPlaceholder": "Search song / artist / album",
       "song": "Song",
       "source": "Source",
       "status": "Status",
-      "title": "Wish List"
+      "title": "Unmatched Songs"
     },
     "plugins": {
       "title": "Plugins",

@@ -368,6 +368,7 @@ onBeforeUnmount(() => window.removeEventListener("mf:song-deleted", onSongDelete
   gap: 16px;
   margin-bottom: 36px;
 }
+/* theme-exempt-start: 首页功能磁贴为品牌彩色插画，四主题保持同一配色 */
 .tile {
   position: relative;
   height: 160px;
@@ -446,6 +447,7 @@ onBeforeUnmount(() => window.removeEventListener("mf:song-deleted", onSongDelete
 .tile-added .tile-glow {
   background: radial-gradient(circle, var(--mf-fill-6), transparent 60%);
 }
+/* theme-exempt-end */
 
 @media (max-width: 1100px) {
   .hero-tiles { grid-template-columns: repeat(2, 1fr); }

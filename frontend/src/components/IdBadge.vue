@@ -83,7 +83,7 @@ async function onCopy() {
   }
 
   &.copied {
-    border-color: rgba(255, 197, 45, 0.6);
+    border-color: var(--mf-yellow-border);
     color: var(--fnos-yellow);
     .id-copy-icon { color: var(--fnos-yellow); }
   }

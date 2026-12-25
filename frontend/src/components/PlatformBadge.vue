@@ -38,7 +38,7 @@ const label = computed(() => {
   // 动态层:插件 manifest.platformLabels;最终回退平台 id 原文(仍可辨认来源)
   return platformLabelOf(source.value) || source.value;
 });
-const badgeStyle = computed(() => ({ backgroundColor: PLATFORMS[source.value]?.color || "rgba(0,0,0,.55)" }));
+const badgeStyle = computed(() => ({ backgroundColor: PLATFORMS[source.value]?.color || "var(--mf-scrim)" }));
 </script>
 
 <style lang="scss" scoped>
@@ -49,11 +49,11 @@ const badgeStyle = computed(() => ({ backgroundColor: PLATFORMS[source.value]?.c
   z-index: 2;
   padding: 2px 7px;
   border-radius: 6px;
-  color: #fff;
+  color: var(--mf-on-media);
   font-size: 11px;
   font-weight: 600;
   line-height: 16px;
-  box-shadow: 0 1px 3px rgba(0, 0, 0, .35);
+  box-shadow: var(--fnos-shadow-small);
   pointer-events: none;
 }
 </style>

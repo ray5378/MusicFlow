@@ -10,7 +10,9 @@ import { playlistSongs } from "../../../db/schema.js";
 import { eq } from "drizzle-orm";
 import { refreshPlaylistCounts, strictNormEquals, withinBudget, summarizeError } from "../../plugin/shared.js";
 import { matchSongsToLibrary } from "../../plugin/libraryMatch.js";
-import { batchConcurrency, sleepBetweenBatch } from "../../plugin/batchPacer.js";
+import { batchConcurrency, sleep, sleepBetweenBatch } from "../../plugin/batchPacer.js";
+import { isBackgroundTask } from "../../../utils/backgroundTaskContext.js";
+import { withSqliteBusyRetry } from "../../../utils/sqliteBusy.js";
 import { runCoverBackfill } from "../../covers.js";
 import { OnlineSongResult } from "./types.js";
 import { importOnlineSong, importOnlineSongs } from "./service.js";
@@ -432,6 +434,13 @@ export async function matchUnmatchedPlaylistEntries(
   }
 
   // ---- 阶段1:并发搜索 + 打分(不落库),每 10 首让行 ----
+  // 后台自动匹配(shared.ts 以 auto-match 上下文包裹)降为单并发 + 逐首间隔,
+  // 配合宿主 HTTP 的后台按 host 节流,避免后台匹配把上游打到 429。
+  const bgMatch = isBackgroundTask();
+  const BG_MATCH_DELAY_MS = (() => {
+    const v = Number(process.env.MF_BG_MATCH_DELAY_MS);
+    return Number.isFinite(v) && v >= 0 ? v : (process.env.NODE_ENV === "test" ? 0 : 150);
+  })();
   // 批内结果缓存:同一歌单里重复 (title,artist)(同专辑多曲、多 source id 的同一首)
   // 只发一次真实在线搜索,后续命中直接沿用 first 结果(截断重复网络往返 + 打分 CPU)。
   // 注意:平台 id 直通已废除——所有条目(含带 source:id 的)一律搜索 + 门禁交叉比对。
@@ -515,7 +524,11 @@ export async function matchUnmatchedPlaylistEntries(
       // 节流:每 10 首主动睡眠(batchPacer:档位 + ELD 自适应),让 CPU 真正空闲,
       // 前台轮询/stream 有喘息;全速档 sleepMs=0 即退回旧行为。
       searchedSinceSleep++;
-      if (searchedSinceSleep % 10 === 0) await sleepBetweenBatch();
+      if (bgMatch) {
+        if (BG_MATCH_DELAY_MS > 0) await sleep(BG_MATCH_DELAY_MS);
+      } else if (searchedSinceSleep % 10 === 0) {
+        await sleepBetweenBatch();
+      }
       if (m.status === "matched" && m.best) {
         matchedByEntry.set(e.id, { best: m.best, fp: `${providerId}:${m.best.source}:${m.best.id}`, title: target.title });
         results[i] = { entryId: target.entryId, title: target.title, status: "matched", matchedSource: m.best.source, matchedName: m.best.name, message: "搜索命中并通过导入门禁,待导入" };
@@ -529,26 +542,28 @@ export async function matchUnmatchedPlaylistEntries(
     }
   };
 
-  const workers = Array.from({ length: Math.max(1, Math.min(batchConcurrency(), entries.length)) }, () => worker());
+  const workers = Array.from({ length: Math.max(1, Math.min(bgMatch ? 1 : batchConcurrency(), entries.length)) }, () => worker());
   await Promise.all(workers);
 
   // ---- 阶段2:批量导入所有命中(批量 dedup + 计数去重刷新一次)+ 分块事务链接 ----
-  const TX_CHUNK = 200;
+  const TX_CHUNK = 100;
   // 阶段2a:库内短路命中落库(不经 importOnlineSongs——旧行早已可用)。
   if (localById.size > 0) {
     const pairs = Array.from(localById.entries());
     for (let off = 0; off < pairs.length; off += TX_CHUNK) {
       const chunk = pairs.slice(off, off + TX_CHUNK);
-      sqlite.transaction(() => {
-        const ids = chunk.map((c) => c[0]);
-        const idPh = ids.map(() => "?").join(",");
-        const songCases = chunk.map(() => "WHEN ? THEN ?").join(" ");
-        const songArgs: any[] = [];
-        for (const c of chunk) songArgs.push(c[0], c[1]);
-        sqlite
-          .prepare(`UPDATE playlist_songs SET song_id = CASE id ${songCases} END, playable = 1, unavailable_reason = NULL WHERE id IN (${idPh})`)
-          .run(...songArgs, ...ids);
-      })();
+      await withSqliteBusyRetry("auto-match 库内短路绑定", () => {
+        sqlite.transaction(() => {
+          const ids = chunk.map((c) => c[0]);
+          const idPh = ids.map(() => "?").join(",");
+          const songCases = chunk.map(() => "WHEN ? THEN ?").join(" ");
+          const songArgs: any[] = [];
+          for (const c of chunk) songArgs.push(c[0], c[1]);
+          sqlite
+            .prepare(`UPDATE playlist_songs SET song_id = CASE id ${songCases} END, playable = 1, unavailable_reason = NULL WHERE id IN (${idPh})`)
+            .run(...songArgs, ...ids);
+        })();
+      });
       if (off + TX_CHUNK < pairs.length) await sleepBetweenBatch();
     }
   }
@@ -566,22 +581,24 @@ export async function matchUnmatchedPlaylistEntries(
 
     // 分块事务链接:每块用【单条 CASE UPDATE】替掉逐 entry 的 N 次 UPDATE(prepare+run
     // 每次),块提交避免超大歌单单事务持锁时间过长。块间主动睡眠节流。
-    const TX_CHUNK = 200;
-    for (let off = 0; off < linkPairs.length; off += TX_CHUNK) {
-      const chunk = linkPairs.slice(off, off + TX_CHUNK);
-      sqlite.transaction(() => {
-        const ids = chunk.map((c) => c.entryId);
-        const idPh = ids.map(() => "?").join(",");
-        const songCases = chunk.map(() => "WHEN ? THEN ?").join(" ");
-        const songArgs: any[] = [];
-        for (const c of chunk) songArgs.push(c.entryId, c.songId);
-        // CASE id WHEN entry THEN song END → 每行写回各自 song_id;WHERE id IN 限定本块,
-        // 未命中分支的 id 不会出现在 IN 内,因此 ELSE 分支不会被走到(缺省为 NULL 也无妨)。
-        sqlite
-          .prepare(`UPDATE playlist_songs SET song_id = CASE id ${songCases} END, playable = 1, unavailable_reason = NULL WHERE id IN (${idPh})`)
-          .run(...songArgs, ...ids);
-      })();
-      if (off + TX_CHUNK < linkPairs.length) await sleepBetweenBatch();
+    const LINK_TX_CHUNK = 100;
+    for (let off = 0; off < linkPairs.length; off += LINK_TX_CHUNK) {
+      const chunk = linkPairs.slice(off, off + LINK_TX_CHUNK);
+      await withSqliteBusyRetry("auto-match 链接回写", () => {
+        sqlite.transaction(() => {
+          const ids = chunk.map((c) => c.entryId);
+          const idPh = ids.map(() => "?").join(",");
+          const songCases = chunk.map(() => "WHEN ? THEN ?").join(" ");
+          const songArgs: any[] = [];
+          for (const c of chunk) songArgs.push(c.entryId, c.songId);
+          // CASE id WHEN entry THEN song END → 每行写回各自 song_id;WHERE id IN 限定本块,
+          // 未命中分支的 id 不会出现在 IN 内,因此 ELSE 分支不会被走到(缺省为 NULL 也无妨)。
+          sqlite
+            .prepare(`UPDATE playlist_songs SET song_id = CASE id ${songCases} END, playable = 1, unavailable_reason = NULL WHERE id IN (${idPh})`)
+            .run(...songArgs, ...ids);
+        })();
+      });
+      if (off + LINK_TX_CHUNK < linkPairs.length) await sleepBetweenBatch();
     }
     // 歌单计数整单刷新一次(替代每首刷新)。
     refreshPlaylistCounts(playlistId);

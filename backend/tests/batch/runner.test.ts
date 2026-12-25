@@ -6,7 +6,7 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { EventEmitter } from "events";
 import {
-  runBatchJob, _setForkImplForTest, anyBatchChildRunning,
+  runBatchJob, closeBatchSession, _setForkImplForTest, anyBatchChildRunning,
 } from "../../src/batch/runner.js";
 import { _resetPacerForTest, isBatchBusy } from "../../src/services/plugin/batchPacer.js";
 
@@ -78,6 +78,8 @@ describe("batch runner", () => {
     expect(seen.env.NODE_OPTIONS).toContain("--max-old-space-size=512");
     expect(seen.env.NODE_OPTIONS).toContain("--conditions=development");
     expect(seen.env.NODE_OPTIONS).not.toContain("--max-old-space-size=160");
+    // 短生命周期批量子进程标记:DB/插件 bootstrap 日志据此降级 debug,防分片任务刷屏。
+    expect(seen.env.MF_BATCH_CHILD).toBe("1");
   });
 
   it("ready → run → progress → result 完整链路,结果回传", async () => {
@@ -152,5 +154,58 @@ describe("batch runner", () => {
     fake.emit("message", { type: "result", jobId: "", result: {}, rss: 1 });
     const res = await p;
     expect(res.aborted).toBe(true);
+  });
+
+  it("sessionKey 会话复用:同一 key 连续分片只 fork 一次,keepAlive run + close 发 shutdown", async () => {
+    let forkCount = 0;
+    let shutdownSent = false;
+    const fake = new FakeChild((msg, f) => {
+      if (msg.type === "run") {
+        setTimeout(() => f.emit("message", {
+          type: "result", jobId: msg.jobId, result: { chunk: msg.args?.chunk, hasMore: (msg.args?.chunk ?? 0) < 1 }, rss: 100,
+        }), 0);
+      }
+      if (msg.type === "shutdown") shutdownSent = true;
+    });
+    setImmediate(() => fake.emit("message", { type: "ready", pid: fake.pid }));
+    _setForkImplForTest((() => { forkCount++; return fake; }) as any);
+
+    const key = "fetch:reuse-1";
+    const r0 = await runBatchJob("fetch", { chunk: 0 }, { sessionKey: key });
+    const r1 = await runBatchJob("fetch", { chunk: 1 }, { sessionKey: key });
+    expect(forkCount).toBe(1);
+    expect(r0.result).toMatchObject({ chunk: 0, hasMore: true });
+    expect(r1.result).toMatchObject({ chunk: 1, hasMore: false });
+    const runs = fake.sent.filter((m) => m.type === "run");
+    expect(runs).toHaveLength(2);
+    expect(runs.every((m) => m.keepAlive === true)).toBe(true);
+    expect(anyBatchChildRunning()).toBe(true);
+
+    closeBatchSession(key);
+    expect(shutdownSent).toBe(true);
+    expect(anyBatchChildRunning()).toBe(false);
+  });
+
+  it("sessionKey 子进程崩溃 → 该次拒绝,下次 run 自动重新 fork", async () => {
+    let forkCount = 0;
+    const first = new FakeChild((msg, f) => {
+      if (msg.type === "run") setTimeout(() => f.emit("exit", 1, null), 0);
+    });
+    const second = new FakeChild((msg, f) => {
+      if (msg.type === "run") setTimeout(() => f.emit("message", { type: "result", jobId: msg.jobId, result: { ok: 2 }, rss: 3 }), 0);
+    });
+    _setForkImplForTest((() => {
+      forkCount++;
+      const c = forkCount === 1 ? first : second;
+      setImmediate(() => c.emit("message", { type: "ready", pid: c.pid }));
+      return c;
+    }) as any);
+
+    const key = "fetch:crash-1";
+    await expect(runBatchJob("fetch", { chunk: 0 }, { sessionKey: key })).rejects.toThrow(/异常退出/);
+    const res = await runBatchJob("fetch", { chunk: 1 }, { sessionKey: key });
+    expect(forkCount).toBe(2);
+    expect(res.result).toEqual({ ok: 2 });
+    closeBatchSession(key);
   });
 });

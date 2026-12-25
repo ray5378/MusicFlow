@@ -3,6 +3,9 @@
 import "../plugins/_env.js";
 
 import { describe, it, expect, beforeAll } from "vitest";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { db, initDatabase, sqlite } from "../../src/db/index.js";
 import { songs, albums, artists } from "../../src/db/schema.js";
 import { eq } from "drizzle-orm";
@@ -11,6 +14,7 @@ import {
   upsertSong,
   resolveLocalGroup,
   cleanupOrphans,
+  scanLocalSource,
 } from "../../src/services/source/scanner.js";
 
 beforeAll(() => {
@@ -170,5 +174,69 @@ describe("scanner.cleanupOrphans", () => {
     expect(kept).toBeTruthy();
     expect(db.select().from(albums).where(eq(albums.id, kept!.albumId!)).get()).toBeTruthy();
     expect(db.select().from(artists).where(eq(artists.id, kept!.artistId!)).get()).toBeTruthy();
+  });
+
+  it("孤儿专辑/艺人被用户收藏时也能清理(不触发外键失败)", () => {
+    const tag = Date.now() + "-" + Math.random().toString(36).slice(2, 6);
+    const uid = "u-fav-orphan-" + tag;
+    const arid = "artist-fav-orphan-" + tag;
+    const alid = "album-fav-orphan-" + tag;
+    sqlite.prepare("INSERT INTO users (id, username, password, salt, subsonic_salt) VALUES (?,?,?,?,?)")
+      .run(uid, "u_" + tag, "x", "x", "x");
+    sqlite.prepare("INSERT INTO artists (id, name) VALUES (?, ?)").run(arid, "Fav Orphan Artist " + tag);
+    sqlite.prepare("INSERT INTO albums (id, name, artist_id) VALUES (?, ?, ?)").run(alid, "Fav Orphan Album " + tag, arid);
+    sqlite.prepare("INSERT INTO user_favorite_albums (user_id, album_id) VALUES (?, ?)").run(uid, alid);
+    sqlite.prepare("INSERT INTO user_favorite_artists (user_id, artist_id) VALUES (?, ?)").run(uid, arid);
+
+    expect(() => cleanupOrphans()).not.toThrow();
+    expect(sqlite.prepare("SELECT 1 FROM albums WHERE id = ?").get(alid)).toBeUndefined();
+    expect(sqlite.prepare("SELECT 1 FROM artists WHERE id = ?").get(arid)).toBeUndefined();
+    expect(sqlite.prepare("SELECT 1 FROM user_favorite_albums WHERE user_id = ? AND album_id = ?").get(uid, alid)).toBeUndefined();
+    expect(sqlite.prepare("SELECT 1 FROM user_favorite_artists WHERE user_id = ? AND artist_id = ?").get(uid, arid)).toBeUndefined();
+    sqlite.prepare("DELETE FROM users WHERE id = ?").run(uid);
+  });
+});
+
+describe("scanner.scanLocalSource 删歌级联", () => {
+  it("消失文件被歌单/收藏/历史/学习进度引用时,扫描删除不报外键失败", async () => {
+    const tag = Date.now() + "-" + Math.random().toString(36).slice(2, 6);
+    const sid = "src-scan-fx-" + tag;
+    const uid = "u-scan-fx-" + tag;
+    const plid = "pl-scan-fx-" + tag;
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mf-scan-fx-"));
+    try {
+      sqlite.prepare("INSERT INTO media_sources (id, name, type, enabled, config, kind) VALUES (?,?,?,?,?,?)")
+        .run(sid, "Scan FX " + tag, "local", 1, JSON.stringify({ path: dir }), "music");
+      sqlite.prepare("INSERT INTO users (id, username, password, salt, subsonic_salt) VALUES (?,?,?,?,?)")
+        .run(uid, "u_" + tag, "x", "x", "x");
+      sqlite.prepare("INSERT INTO playlists (id, name, owner_id) VALUES (?,?,?)")
+        .run(plid, "Scan FX Playlist " + tag, uid);
+
+      const songPath = `l:${sid}:${path.join(dir, "gone.mp3")}`;
+      expect(upsertSong(songPath, meta({ title: "Gone Song", artist: "Gone Artist", album: "Gone Album" }), sid)).toBe("added");
+      const songId = (db.select().from(songs).where(eq(songs.path, songPath)).get() as any).id as string;
+      sqlite.prepare("INSERT INTO playlist_songs (playlist_id, song_id, position, playable) VALUES (?,?,?,?)").run(plid, songId, 0, 1);
+      sqlite.prepare("INSERT INTO user_favorite_songs (user_id, song_id) VALUES (?,?)").run(uid, songId);
+      sqlite.prepare("INSERT INTO play_history (user_id, song_id, played_at) VALUES (?,?,?)").run(uid, songId, new Date().toISOString());
+      sqlite.prepare("INSERT INTO study_progress (user_id, song_id) VALUES (?,?)").run(uid, songId);
+      sqlite.prepare("INSERT INTO study_playlist_progress (user_id, playlist_id, song_id) VALUES (?,?,?)").run(uid, plid, songId);
+      sqlite.prepare("INSERT INTO audio_analysis (row_id) VALUES (?)").run(songId);
+
+      // 空目录:文件已消失 → 触发删除对账 + 从表级联清理 + cleanupOrphans。
+      const res = await scanLocalSource(sid, { path: dir }, "full");
+      expect(res.removed).toBe(1);
+      expect(sqlite.prepare("SELECT 1 FROM songs WHERE id = ?").get(songId)).toBeUndefined();
+      expect(sqlite.prepare("SELECT 1 FROM playlist_songs WHERE song_id = ?").get(songId)).toBeUndefined();
+      expect(sqlite.prepare("SELECT 1 FROM user_favorite_songs WHERE song_id = ?").get(songId)).toBeUndefined();
+      expect(sqlite.prepare("SELECT 1 FROM play_history WHERE song_id = ?").get(songId)).toBeUndefined();
+      expect(sqlite.prepare("SELECT 1 FROM study_progress WHERE song_id = ?").get(songId)).toBeUndefined();
+      expect(sqlite.prepare("SELECT 1 FROM study_playlist_progress WHERE song_id = ?").get(songId)).toBeUndefined();
+      expect(sqlite.prepare("SELECT 1 FROM audio_analysis WHERE row_id = ?").get(songId)).toBeUndefined();
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+      sqlite.prepare("DELETE FROM playlists WHERE id = ?").run(plid);
+      sqlite.prepare("DELETE FROM media_sources WHERE id = ?").run(sid);
+      sqlite.prepare("DELETE FROM users WHERE id = ?").run(uid);
+    }
   });
 });

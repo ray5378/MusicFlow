@@ -168,12 +168,6 @@ describe("心愿单 CRUD 与导出", () => {
     const page = await call("GET", "/v1/wish", undefined, "page=1&pageSize=1");
     expect(page.body.pageSize).toBe(1);
     expect(page.body.items.length).toBeLessThanOrEqual(1);
-
-    const exp = await call("GET", "/v1/wish/export");
-    expect(exp.status).toBe(200);
-    expect(typeof exp.body.text).toBe("string");
-    expect(exp.body.text).toContain("wish-song");
-    expect(exp.body.count).toBeGreaterThanOrEqual(2);
   });
 });
 

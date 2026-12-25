@@ -194,7 +194,7 @@ async function runScan() {
   &:hover { background: var(--mf-fill-2); }
   &.managing { background: var(--mf-fill-3); }
   &.active {
-    background: linear-gradient(90deg, rgba(246, 44, 85, 0.18) 0%, rgba(246, 44, 85, 0.04) 100%);
+    background: var(--mf-red-active-bg);
     .psw-name { color: var(--mf-red-text); }
     .psw-icon { color: var(--mf-red-text); }
   }
@@ -222,10 +222,10 @@ async function runScan() {
     flex-shrink: 0; width: 20px; height: 20px; border-radius: 50%;
     display: inline-flex; align-items: center; justify-content: center;
     font-size: 12px; cursor: pointer; user-select: none;
-    border: 1.5px solid var(--fnos-border, #dcdfe6); color: transparent;
+    border: 1.5px solid var(--mf-border-3); color: transparent;
     transition: all .18s ease;
     &:hover { border-color: var(--fnos-red); }
-    &.on { background: var(--fnos-red); border-color: var(--fnos-red); color: #fff; }
+    &.on { background: var(--fnos-red); border-color: var(--fnos-red); color: var(--fnos-text-on-accent); }
   }
 }
 .psw-empty { text-align: center; color: var(--fnos-text-muted); font-size: 13px; padding: 20px 0; }
@@ -252,7 +252,7 @@ async function runScan() {
     padding: 8px;
     .psw-info .psw-name { color: var(--fnos-text-primary); }
     .psw-info .psw-meta .psw-playing { color: var(--fnos-yellow); }
-    &.managing { background: var(--fnos-hover, rgba(0, 0, 0, .04)); }
+    &.managing { background: var(--mf-fill-3); }
   }
   .psw-empty { padding: 16px 0; }
   .psw-scan { padding: 8px 0 0; border-top: none; }

@@ -334,7 +334,7 @@ function fmt(sec: number) {
   color: var(--fnos-text-primary); font-size: 13.5px; border-radius: 9px;
   cursor: pointer; text-align: left; transition: background 0.14s;
   &:hover:not(:disabled) { background: var(--fnos-red-soft); color: var(--mf-red-text); }
-  &.danger { color: var(--mf-danger-text); &:hover { background: rgba(255, 80, 80, 0.16); } }
+  &.danger { color: var(--mf-danger-text); &:hover { background: var(--mf-danger-soft); } }
   &.disabled { opacity: 0.4; cursor: default; }
   .ctx-icon { width: 18px; display: flex; align-items: center; justify-content: center; color: var(--fnos-text-secondary); }
   .ctx-item:hover .ctx-icon { color: inherit; }

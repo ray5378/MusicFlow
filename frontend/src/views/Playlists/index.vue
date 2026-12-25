@@ -340,7 +340,7 @@ const cardGrid = useCardGrid<any>(
     for (const pl of items) pl._inPool = poolPlaylistIds.value.has(pl.id);
     return { items, total: res.data.total || 0 };
   },
-  { chunk: 60, keepRows: 120, prefetchBlocks: 2, concurrency: 3, minTileWidth: 220, gap: 18, coverRatio: 1, rowFooter: 64 }
+  { chunk: 60, keepRows: 120, prefetchBlocks: 2, concurrency: 3, minTileWidth: 220, desktopColumns: 6, gap: 18, coverRatio: 1, rowFooter: 64 }
 );
 const gridEl = cardGrid.gridEl;
 const loading = cardGrid.loading;
@@ -1226,7 +1226,7 @@ onUnmounted(() => {
   .remote-source-tag {
     position: absolute; top: 8px; left: 8px; z-index: 2;
     padding: 2px 8px; border-radius: 6px; font-size: 11px;
-    background: rgba(0,0,0,0.55); color: #fff; backdrop-filter: blur(4px);
+    background: var(--mf-scrim); color: var(--mf-on-media); backdrop-filter: blur(4px);
   }
   .remote-import-btn { position: absolute; right: 8px; bottom: 8px; z-index: 2; }
   &.agg {
@@ -1252,7 +1252,7 @@ onUnmounted(() => {
   cursor: pointer; font-size: 13px; color: var(--fnos-text-primary); transition: background 0.18s ease, color 0.18s ease;
   &:hover { background: var(--mf-fill-3); color: var(--mf-red-text); }
 }
-.playlist-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 18px; }
+.playlist-grid { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 18px; }
 // 本地网格窗口化:固定高度 spacer + 绝对定位虚拟卡片。覆盖默认 grid 布局;
 // `.playlist-grid`(远程结果)仍走自动 grid 排列。
 .playlist-grid.virt-grid { display: block; position: relative; width: 100%; }

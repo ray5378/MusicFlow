@@ -577,19 +577,19 @@ onMounted(() => {
   &.dragging { opacity: 0.4; }
   &:active { cursor: grabbing; }
   .node-head { display: flex; align-items: center; gap: 10px;
-    .node-icon { width: 28px; height: 28px; border-radius: 8px; display: inline-flex; align-items: center; justify-content: center; font-size: 15px; flex-shrink: 0; color: #0f0f0f; }
+    .node-icon { width: 28px; height: 28px; border-radius: 8px; display: inline-flex; align-items: center; justify-content: center; font-size: 15px; flex-shrink: 0; color: #0f0f0f; /* theme-exempt: 亮色分类底上的深色图标，四主题保持一致 */ }
     .node-name { font-size: 14px; font-weight: 600; flex: 1; }
     .node-drag-hint { font-size: 13px; color: var(--fnos-text-tertiary); letter-spacing: 1px; }
     .node-ops { display: flex; align-items: center; gap: 2px; }
   }
   .node-body { margin-top: 10px; }
 }
-.node--trigger .node-icon { background: #ffc52d; }
-.node--target .node-icon { background: #5aa2ff; }
-.node--volume .node-icon { background: #34d399; }
-.node--mode .node-icon { background: #e879f9; }
+.node--trigger .node-icon { background: var(--fnos-yellow); }
+.node--target .node-icon { background: var(--fnos-blue); }
+.node--volume .node-icon { background: var(--fnos-green); }
+.node--mode .node-icon { background: var(--fnos-purple); }
 .node--content .node-icon { background: var(--fnos-red); }
-.node--delay .node-icon { background: #22d3ee; }
+.node--delay .node-icon { background: var(--fnos-cyan); }
 
 .add-node-btn { display: flex; align-items: center; justify-content: center; gap: 4px; margin: 8px 0; padding: 6px 0; border: 1px dashed var(--mf-border-3); border-radius: 10px; color: var(--fnos-text-secondary); font-size: 12px; cursor: pointer; transition: all 0.15s;
   &:hover { border-color: var(--fnos-red); color: var(--mf-red-text); background: var(--fnos-red-soft); }

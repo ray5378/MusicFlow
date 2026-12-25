@@ -433,7 +433,7 @@ const lzCardH = ref(0);
 const lzTitleH = ref(0);
 const lzSectionMb = ref(0);
 const lzGap = ref(LZ_FALLBACK_GAP);
-const lzCols = ref(4);
+const lzCols = ref(6);
 
 function measureLazyGeom(): void {
   const topRow = document.querySelector(".home-page .top-row") as HTMLElement | null;
@@ -581,14 +581,14 @@ onMounted(async () => {
   display: flex; align-items: center; gap: 6px;
   margin: -18px 0 18px; padding: 10px 14px;
   font-size: 13px; color: var(--fnos-orange);
-  background: rgba(255, 165, 0, 0.08); border: 1px solid rgba(255, 165, 0, 0.25);
+  background: var(--mf-orange-soft); border: 1px solid var(--mf-orange-border);
   border-radius: 8px;
 }
 /* 冷启动占位:复用 recommend-error 版式但用中性色(它不是错误,是"后台搬运中") */
 .recommend-pending {
   color: var(--fnos-text-tertiary);
-  background: rgba(128, 128, 128, 0.08);
-  border-color: rgba(128, 128, 128, 0.2);
+  background: var(--mf-fill-2);
+  border-color: var(--mf-border-2);
   .spinning { animation: mf-spin 0.9s linear infinite; }
 }
 .section-title {
@@ -599,19 +599,19 @@ onMounted(async () => {
   .more:hover { color: var(--mf-red-text); }
 }
 
-/* 顶部：插件自治固定推荐卡 + 随机补齐，全部等大（桌面 4 列 × 2 行 = 8 张） */
+/* 顶部：插件自治固定推荐卡 + 随机补齐，全部等大（桌面每行 6 张） */
 .top-row {
   display: grid;
-  grid-template-columns: repeat(4, 1fr);
+  grid-template-columns: repeat(6, 1fr);
   grid-auto-rows: 1fr;
   gap: 16px;
 }
 .badge {
   position: absolute; top: 10px; left: 10px;
-  background: var(--fnos-red); color: #fff;
+  background: var(--fnos-red); color: var(--fnos-text-on-accent);
   font-size: 12px; font-weight: 600;
   padding: 3px 10px; border-radius: 999px;
-  box-shadow: 0 4px 12px rgba(246, 44, 85, 0.5);
+  box-shadow: var(--mf-red-glow);
 }
 /* 今日漫游卡刷新按钮 */
 .refresh-btn {
@@ -619,9 +619,9 @@ onMounted(async () => {
   width: 32px; height: 32px; border-radius: 50%;
   border: none; cursor: pointer;
   display: flex; align-items: center; justify-content: center;
-  color: #fff; background: rgba(0, 0, 0, 0.45);
+  color: var(--mf-on-media); background: var(--mf-scrim-soft);
   transition: background 0.18s ease, transform 0.18s ease;
-  &:hover { background: rgba(0, 0, 0, 0.65); }
+  &:hover { background: var(--mf-scrim-strong); }
   &:disabled { cursor: default; opacity: 0.7; }
 }
 .refresh-btn .spinning { animation: mf-spin 0.9s linear infinite; }
@@ -630,7 +630,7 @@ onMounted(async () => {
 /* 中间：随机专辑（横向网格，可换行） */
 .grid-row {
   display: grid;
-  grid-template-columns: repeat(4, 1fr);
+  grid-template-columns: repeat(6, 1fr);
   gap: 16px;
 }
 

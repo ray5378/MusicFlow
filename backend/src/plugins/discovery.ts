@@ -57,7 +57,8 @@ import {
 import { importOnlineSongs } from "../services/source/online/service.js";
 import { passesImportGate } from "../services/source/online/importGate.js";
 import { isSearchNegativeCached, markSearchNegative, clearSearchNegativeCache } from "../services/source/online/searchNegativeCache.js";
-import { createLogger } from "../utils/logger.js";
+import { createLogger, isBatchChildProcess } from "../utils/logger.js";
+import { isBackgroundTask } from "../utils/backgroundTaskContext.js";
 
 // 外置插件可用的类型/能力 = 单一清单(types.ts PLUGIN_TYPES / PLUGIN_CAPABILITIES)
 // 去掉「内置专用」项;一致性由 tests/plugins/manifestLists.test.ts 钉死。
@@ -114,6 +115,40 @@ const CAP_PERMISSIONS: Record<string, string[]> = {
 
 /** 按 capabilities 推导插件需要的权限集合(去重)。 */
 const log = createLogger("auto-match");
+
+// 宿主 HTTP 429 指标(2026-12-24):按 pluginId + host 聚合,供日志收敛/排查/测试读取。
+// 只做进程内聚合,不新增外部依赖;日志只打「首次 429 / 退避升级 / 恢复」三个状态转移。
+export interface PluginHttp429Stat {
+  pluginId: string;
+  host: string;
+  rateLimited: number;
+  suppressedLogs: number;
+  cooldownFastFails: number;
+  recovered: number;
+  strikes: number;
+  until: number;
+}
+const pluginHttp429Metrics = new Map<string, PluginHttp429Stat>();
+
+function http429Stat(pluginId: string, host: string): PluginHttp429Stat {
+  const key = `${pluginId}|${host}`;
+  let s = pluginHttp429Metrics.get(key);
+  if (!s) {
+    s = { pluginId, host, rateLimited: 0, suppressedLogs: 0, cooldownFastFails: 0, recovered: 0, strikes: 0, until: 0 };
+    pluginHttp429Metrics.set(key, s);
+  }
+  return s;
+}
+
+/** 读取当前进程内宿主 HTTP 429 聚合指标(测试/诊断用)。 */
+export function getPluginHttp429Stats(): PluginHttp429Stat[] {
+  return Array.from(pluginHttp429Metrics.values()).map((s) => ({ ...s }));
+}
+
+/** 清空指标(测试隔离用)。 */
+export function _resetPluginHttp429StatsForTest(): void {
+  pluginHttp429Metrics.clear();
+}
 const pluginLogs = new Map<string, ReturnType<typeof createLogger>>();
 function pluginLog(id: string): ReturnType<typeof createLogger> {
   let l = pluginLogs.get(id);
@@ -389,7 +424,9 @@ async function finishExternalLoad(
     pluginSandboxes.set(manifest.id, sandbox);
     externalOwnedIds.add(manifest.id);
     externalPlugins.set(manifest.id, rec);
-    log.info(`[PLUGIN] 已加载外置插件 ${rec.id} (${manifest.type}, ${manifest.capabilities.join("/")}) [沙箱]`);
+    (isBatchChildProcess() ? log.debug : log.info)(
+      `[PLUGIN] 已加载外置插件 ${rec.id} (${manifest.type}, ${manifest.capabilities.join("/")}) [沙箱]`,
+    );
     return true;
   } catch (e: any) {
     try { sandbox.dispose(); } catch { /* ignore */ }
@@ -1203,8 +1240,6 @@ export async function discoverExternalPlugins(
       //   - 超时:插件显式传 init.timeout 时按接口封顶(搜索/歌词/详情类短接口 12s,
       //     其余 60s);未传时搜索/歌词类默认 10s、其余 20s。
       //     目的:go-music-dl 等外置插件对搜索类请求自报 15~30s,失败时白等 20s+ 才回退。
-      let http429Until = 0;
-      let http429Strikes = 0;
       const httpMinIntervalMs = (() => {
         const v = Number((expectedManifest as any)?.httpMinIntervalMs);
         return Number.isFinite(v) && v > 0 ? Math.min(v, 10000) : 0;
@@ -1222,13 +1257,54 @@ export async function discoverExternalPlugins(
         return Number.isFinite(v) && v > 0 ? v : 10_000;
       })();
       const HTTP_429_MAX_MS = 10 * 60_000;
+      // 后台任务(自动匹配/预取)的按 host 最小间隔:串行 + 节流,避免插件内部多源并发
+      // 扇出把同一 host 打到 429。前台播放/手动搜索不受此限制。
+      const HTTP_BG_MIN_INTERVAL_MS = (() => {
+        const v = Number(process.env.MF_PLUGIN_HTTP_BG_MIN_INTERVAL_MS);
+        return Number.isFinite(v) && v >= 0 ? v : (process.env.NODE_ENV === "test" ? 0 : 250);
+      })();
+      interface Host429State {
+        until: number;
+        strikes: number;
+        probeInFlight: boolean;
+        suppressed: number;
+        lastLoggedBackoff: number;
+      }
+      const host429States = new Map<string, Host429State>();
+      const getHost429State = (hostKey: string): Host429State => {
+        let st = host429States.get(hostKey);
+        if (!st) {
+          st = { until: 0, strikes: 0, probeInFlight: false, suppressed: 0, lastLoggedBackoff: 0 };
+          host429States.set(hostKey, st);
+        }
+        return st;
+      };
+      const hostOf = (url: string): string => {
+        try { return new URL(url).host.toLowerCase(); } catch { return ""; }
+      };
+      const bgHostNextAt = new Map<string, number>();
+      const bgHostQueues = new Map<string, Promise<any>>();
       const pluginHttpRaw = async (input: string, init?: any) => {
           const urlStr = String(input);
-          if (http429Until > Date.now()) {
+          const host = hostOf(urlStr);
+          const hostKey = host || "_default";
+          const state = getHost429State(hostKey);
+          const stat = http429Stat(id, hostKey);
+          if (state.until > Date.now()) {
             // 冷却期:直接快速失败,不打上游(避免每个调用点都去撞 429 再退避)。
-            const waitSec = Math.max(1, Math.ceil((http429Until - Date.now()) / 1000));
-            return { ok: false, status: 429, headers: {}, body: "", error: `上游接口 429 限流冷却中,约 ${waitSec}s 后可重试` };
+            stat.cooldownFastFails++;
+            const waitSec = Math.max(1, Math.ceil((state.until - Date.now()) / 1000));
+            return { ok: false, status: 429, headers: {}, body: "", error: `上游接口 429 限流冷却中(${hostKey}),约 ${waitSec}s 后可重试` };
           }
+          // 冷却到期后的 single-flight 探测:只放一个请求去探上游,其余快速失败,
+          // 避免冷却刚到期时多个并发请求同时撞 429。
+          if (state.strikes > 0 && state.probeInFlight) {
+            stat.cooldownFastFails++;
+            stat.suppressedLogs++;
+            return { ok: false, status: 429, headers: {}, body: "", error: `上游接口 429 限流恢复探测中(${hostKey}),请稍后重试` };
+          }
+          const isProbe = state.strikes > 0;
+          if (isProbe) state.probeInFlight = true;
           try {
             const explicit = Number(init?.timeout);
             const shortEp = HTTP_SHORT_ENDPOINT_RE.test(urlStr);
@@ -1242,8 +1318,10 @@ export async function discoverExternalPlugins(
             // 走系统「网络代理」(启用时),与内置插件 host.http 一致;未配置则直连。
             const res = await proxyFetch(urlStr, { ...rest, signal: AbortSignal.timeout(timeout) });
             if (res.status === 429) {
-              // 429:指数退避;响应仍按原样回给插件(ok:false,status:429)。只记日志,不写提醒。
-              http429Strikes += 1;
+              // 429:按 host 维度指数退避;响应仍按原样回给插件(ok:false,status:429)。只记状态转移日志。
+              state.strikes += 1;
+              stat.rateLimited++;
+              stat.strikes = state.strikes;
               let retryAfterMs = 0;
               const raRaw = String(res.headers?.get?.("retry-after") ?? "").trim();
               if (raRaw) {
@@ -1254,19 +1332,42 @@ export async function discoverExternalPlugins(
                   if (Number.isFinite(t)) retryAfterMs = Math.max(0, t - Date.now());
                 }
               }
-              const backoff = Math.min(
+              const baseBackoff = Math.min(
                 HTTP_429_MAX_MS,
-                Math.max(HTTP_429_BASE_MS * Math.pow(2, Math.min(http429Strikes - 1, 6)), retryAfterMs),
+                Math.max(HTTP_429_BASE_MS * Math.pow(2, Math.min(state.strikes - 1, 6)), retryAfterMs),
               );
-              http429Until = Date.now() + backoff;
-              let host = "";
-              try { host = new URL(urlStr).host; } catch { /* 非法 URL 不阻断 */ }
-              log.warn(
-                `[PLUGIN] ${id} host.http 429 限流(${host || "上游接口"}),退避 ${Math.ceil(backoff / 1000)}s(连续第 ${http429Strikes} 次)`,
-              );
+              // 加 0~10% 抖动,避免多个 host/插件在同一时刻齐步重试。
+              const backoff = Math.min(HTTP_429_MAX_MS, baseBackoff + Math.floor(baseBackoff * 0.1 * Math.random()));
+              state.until = Date.now() + backoff;
+              stat.until = state.until;
+              // 日志收敛:只打首次 429 与退避升级(或退避时长变化),其余计数聚合。
+              const shouldLog = state.strikes === 1 || baseBackoff > state.lastLoggedBackoff;
+              if (shouldLog) {
+                const suppressed = state.suppressed;
+                state.suppressed = 0;
+                state.lastLoggedBackoff = baseBackoff;
+                log.warn(
+                  `[PLUGIN] ${id} host.http 429 限流(${host || "上游接口"}),退避 ${Math.ceil(backoff / 1000)}s(连续第 ${state.strikes} 次${suppressed ? `,期间抑制 ${suppressed} 条重复限流` : ""})`,
+                );
+              } else {
+                state.suppressed += 1;
+                stat.suppressedLogs += 1;
+              }
             } else if (res.status !== 429 && res.status < 500) {
-              // 收到正常/明确响应:清零 429 退避(问题已恢复)。
-              if (http429Strikes > 0) { http429Strikes = 0; http429Until = 0; }
+              // 只清零本 host 的 429 退避;其它 host 的成功不影响它(避免 A 的退避被 B 的成功清掉)。
+              if (state.strikes > 0 || state.until > 0) {
+                const suppressed = state.suppressed;
+                state.strikes = 0;
+                state.until = 0;
+                state.lastLoggedBackoff = 0;
+                state.suppressed = 0;
+                stat.strikes = 0;
+                stat.until = 0;
+                stat.recovered++;
+                log.info(
+                  `[PLUGIN] ${id} host.http 429 恢复(${hostKey})${suppressed ? `,期间抑制 ${suppressed} 条重复限流` : ""}`,
+                );
+              }
             }
             // 响应体积护栏:超大响应(异常/恶意页面)全量入沙箱内存会打爆 256MB VM。
             const MAX_BODY = 20 * 1024 * 1024;
@@ -1301,10 +1402,12 @@ export async function discoverExternalPlugins(
             return { ok: res.ok, status: res.status, headers, setCookieList, body };
           } catch (e: any) {
             return { ok: false, status: 0, headers: {}, body: "", error: String(e?.message || e) };
+          } finally {
+            if (isProbe) state.probeInFlight = false;
           }
         };
       // 可选节流包装:同插件请求串行 + 相邻请求至少间隔 httpMinIntervalMs(默认 0=直通)。
-      const pluginHttp = httpMinIntervalMs > 0
+      const pluginHttpWithManifestPace = httpMinIntervalMs > 0
         ? (input: string, init?: any) => {
             const run = async () => {
               const wait = Math.max(0, httpNextAt - Date.now());
@@ -1317,6 +1420,23 @@ export async function discoverExternalPlugins(
             return p;
           }
         : pluginHttpRaw;
+      // 后台任务节流:后台(自动匹配/预取)按 host 串行 + 最小间隔;前台调用保持原样。
+      const pluginHttp = HTTP_BG_MIN_INTERVAL_MS > 0
+        ? (input: string, init?: any) => {
+            if (!isBackgroundTask()) return pluginHttpWithManifestPace(input, init);
+            const hostKey = hostOf(String(input)) || "_default";
+            const run = async () => {
+              const wait = Math.max(0, (bgHostNextAt.get(hostKey) ?? 0) - Date.now());
+              if (wait > 0) await new Promise((r) => setTimeout(r, wait));
+              bgHostNextAt.set(hostKey, Date.now() + HTTP_BG_MIN_INTERVAL_MS);
+              return pluginHttpWithManifestPace(input, init);
+            };
+            const prev = bgHostQueues.get(hostKey) ?? Promise.resolve();
+            const p = prev.then(run, run);
+            bgHostQueues.set(hostKey, p.then(() => undefined, () => undefined));
+            return p;
+          }
+        : pluginHttpWithManifestPace;
 
       const commandApi = makeCommandApi();
       const netApi = makeNetApi();
@@ -1339,7 +1459,13 @@ export async function discoverExternalPlugins(
           upsert: async (input: any) => { upsertPluginNotice(id, input || {}); return null; },
           clear: async (key: string) => { clearPluginNotice(id, String(key || "")); return null; },
         },
-        log: (...args: any[]) => pluginLog(id).info(args.map((a) => String(a)).join(" ")),
+        log: (...args: any[]) => {
+          const line = args.map((a) => String(a)).join(" ");
+          // 批量任务子进程 bootstrap 阶段(发现/加载外置插件)插件自身的 host.log 输出
+          // 降级为 debug;进入真正任务执行后 MF_BATCH_BOOTSTRAP 被清除,恢复正常 info。
+          if (process.env.MF_BATCH_BOOTSTRAP === "1") pluginLog(id).debug(line);
+          else pluginLog(id).info(line);
+        },
         comm: {
           send: (targetId: string, message: any) => comm.send(targetId, message),
           broadcast: (message: any) => comm.broadcast(message),
@@ -1507,7 +1633,7 @@ export async function discoverExternalPlugins(
         rec.facade = makeLazyImpl(rec);
         registerPlugin(expectedManifest!, rec.facade);
         loaded++;
-        log.info(
+        (isBatchChildProcess() ? log.debug : log.info)(
           `[PLUGIN] 已登记外置插件 ${mid} (${expectedManifest!.type}, ${expectedManifest!.capabilities.join("/")}) [懒加载,首次调用时建沙箱]`,
         );
         continue;

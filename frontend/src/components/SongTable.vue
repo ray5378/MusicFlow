@@ -213,6 +213,7 @@ function coverSrc(song: any): string {
 // ==================== 来源列(web 歌曲:插件 · 平台徽标)====================
 // 平台中文名优先取已启用插件 manifest.platformLabels(合并),缺省走内置兜底映射;
 // 品牌色固定内置(manifest 不提供颜色)。插件 id → 插件名映射同样来自插件注册表。
+// theme-exempt-start: 来源平台品牌色固定映射（白字角标，四主题保持一致才可辨认平台）
 const FALLBACK_PLATFORMS: Record<string, { label: string; color: string }> = {
   netease: { label: "platform.netease", color: "#e21a1a" },
   qq: { label: "platform.qq", color: "#12b7f5" },
@@ -228,6 +229,7 @@ const FALLBACK_PLATFORMS: Record<string, { label: string; color: string }> = {
   apple: { label: "Apple Music", color: "#fa57c1" },
   huawei: { label: "platform.huawei", color: "#0d5eff" },
 };
+// theme-exempt-end
 // i18n keys referenced by FALLBACK_PLATFORMS (translated at render; non-key labels pass through)
 const FALLBACK_PLATFORM_LABEL_KEYS = new Set(
   Object.values(FALLBACK_PLATFORMS).map((p) => p.label).filter((k) => k.startsWith("platform."))
@@ -238,7 +240,7 @@ function sourceMeta(song: any): { label: string; color: string; pluginName: stri
   const src = (song.sourcePlatform || "").toLowerCase();
   if (!src || !song.isWeb) return null;
   const mergedLabel = platformLabelOf(src);
-  const base = FALLBACK_PLATFORMS[src] || { label: src, color: "rgba(0,0,0,.55)" };
+  const base = FALLBACK_PLATFORMS[src] || { label: src, color: "var(--mf-scrim)" };
   // mergedLabel is a plugin-provided display name (pass through); base.label is an i18n key (translate).
   const label = mergedLabel || (FALLBACK_PLATFORM_LABEL_KEYS.has(base.label) ? t(base.label) : base.label);
   return {
@@ -258,11 +260,11 @@ function sourceTooltip(song: any): string {
 // 合并主行/子行与单源行的来源列统一走这里(行类型 local | smb | webdav | web)。
 function sourceLabelFor(song: any): { label: string; color: string } | null {
   // 未命中占位条目(playlist_songs.playable=0 / isMatched=false)没有 type,不能落到 local 默认
-  if (song?.isMatched === false) return { label: t("songTable.unmatchedTag"), color: "#e6a23c" };
+  if (song?.isMatched === false) return { label: t("songTable.unmatchedTag"), color: "var(--fnos-yellow)" };
   const st = song?.type || song?.rowType || "local";
-  if (st === "local") return { label: t("songTable.localSource"), color: "#3f7ef0" };
-  if (st === "smb") return { label: "SMB", color: "#8b5cf6" };
-  if (st === "webdav") return { label: "WebDAV", color: "#2ea46c" };
+  if (st === "local") return { label: t("songTable.localSource"), color: "var(--fnos-blue)" };
+  if (st === "smb") return { label: "SMB", color: "var(--fnos-purple)" };
+  if (st === "webdav") return { label: "WebDAV", color: "var(--fnos-green)" };
   return sourceMeta(song);
 }
 // 展开子行标题前缀的短标签(仅本地/SMB/WebDAV 显示,web 子行徽标已在其来源列)
@@ -624,7 +626,7 @@ onBeforeUnmount(unbindScroll);
   &:hover {
     background: var(--mf-fill-2);
     transform: translateY(-5px);
-    box-shadow: 0 14px 34px rgba(0, 0, 0, 0.4);
+    box-shadow: var(--mf-shadow-card-hover);
     z-index: 2;
     .col-actions :deep(.row-btn) { opacity: 1; }
     .song-cover-wrap .cover-play { opacity: 1; transform: scale(1); }
@@ -632,7 +634,7 @@ onBeforeUnmount(unbindScroll);
     .row-hover-play { display: inline-flex; }
   }
   &.active {
-    background: linear-gradient(90deg, rgba(255, 197, 45, 0.18) 0%, rgba(255, 197, 45, 0.03) 100%);
+    background: var(--mf-yellow-active-bg);
     .row-index { display: none; }
     .row-playing { display: inline-flex; }
     .song-title { color: var(--fnos-yellow); }
@@ -679,7 +681,7 @@ onBeforeUnmount(unbindScroll);
       flex-shrink: 0;
       border-radius: 6px;
       overflow: hidden;
-      box-shadow: 0 2px 8px rgba(0, 0, 0, 0.3);
+      box-shadow: var(--fnos-shadow-small);
       .song-cover, .cover-placeholder {
         width: 100%; height: 100%;
         object-fit: cover;
@@ -692,9 +694,9 @@ onBeforeUnmount(unbindScroll);
       }
       .cover-play {
         position: absolute; inset: 0;
-        background: rgba(0, 0, 0, 0.55);
+        background: var(--mf-scrim);
         display: flex; align-items: center; justify-content: center;
-        color: #fff;
+        color: var(--mf-on-media);
         opacity: 0;
         transform: scale(0.8);
         transition: opacity 0.18s ease, transform 0.18s ease;
@@ -741,12 +743,12 @@ onBeforeUnmount(unbindScroll);
       display: inline-block;
       padding: 2px 9px;
       border-radius: 10px;
-      color: #fff;
+      color: var(--mf-on-media);
       font-size: 11px;
       font-weight: 600;
       line-height: 16px;
       white-space: nowrap;
-      box-shadow: 0 1px 3px rgba(0, 0, 0, .3);
+      box-shadow: var(--fnos-shadow-small);
     }
     .source-empty { font-size: 12px; color: var(--fnos-text-tertiary); }
     // 同曲多源主行的「主源 +N」展开按钮
@@ -832,7 +834,7 @@ onBeforeUnmount(unbindScroll);
   width: 40%;
   max-width: 240px;
   border-radius: 6px;
-  background: linear-gradient(90deg, var(--fnos-bg-muted, rgba(128,128,128,.12)) 25%, rgba(128,128,128,.22) 37%, var(--fnos-bg-muted, rgba(128,128,128,.12)) 63%);
+  background: linear-gradient(90deg, var(--mf-fill-2) 25%, var(--mf-fill-4) 37%, var(--mf-fill-2) 63%);
   background-size: 400% 100%;
   animation: st-loading 1.2s ease-in-out infinite;
   &.short { width: 22%; }
@@ -909,7 +911,7 @@ onBeforeUnmount(unbindScroll);
     opacity: 1;
     transform: scale(1);
     inset: auto 0 0 auto;
-    background: rgba(0, 0, 0, 0.45);
+    background: var(--mf-scrim-soft);
     border-radius: 6px 0 6px 0;
     padding: 4px;
     width: 20px; height: 20px;

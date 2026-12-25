@@ -9,6 +9,7 @@ import {
   listPluginManagedPlaylists,
   PLAYLIST_POLICY_VALUES,
 } from "../../../src/services/smartShuffle/playlistGateway.js";
+import { materializeUserCopy } from "../../../src/services/smartShuffle/snapshots.js";
 
 const legacy = {
   upsert: vi.fn(async (id: string, o: any) => ({ id, ...o })),
@@ -178,5 +179,37 @@ describe("阶段4C:host.playlists.list() 视图", () => {
     expect(copy.user_scoped).toBe(1);
     expect(copy.protected).toBe(1);
     expect(copy).not.toHaveProperty("entries");
+  });
+});
+
+describe("快照物化:脏 songId 外键兜底", () => {
+  it("快照中已不存在的 songId 落库时清空,不触发外键失败", () => {
+    const liveId = "s-live-" + Date.now();
+    let physicalId = "";
+    sqlite.prepare("INSERT INTO songs (id,title,artist,duration,path) VALUES (?,?,?,?,?)")
+      .run(liveId, "Live", "A", 120, "/tmp/live.mp3");
+    try {
+      const res = materializeUserCopy({
+        logicalId: "pl-stale-fx",
+        userId: "u-gw",
+        name: "Stale FX",
+        items: [
+          { entryKey: "e:missing", songId: "missing-song-id", artist: "Ghost", artistId: null },
+          { entryKey: "e:live", songId: liveId, artist: "A", artistId: null },
+        ],
+        pluginId: null,
+        markState: false,
+        enqueueMatch: false,
+      } as any);
+      physicalId = res.physicalId;
+      const rows = sqlite.prepare("SELECT song_id, playable FROM playlist_songs WHERE playlist_id = ? ORDER BY position").all(physicalId) as any[];
+      expect(rows).toHaveLength(2);
+      expect(rows[0]).toEqual({ song_id: null, playable: 0 });
+      expect(rows[1]).toEqual({ song_id: liveId, playable: 1 });
+    } finally {
+      sqlite.prepare("DELETE FROM playlist_songs WHERE playlist_id = ?").run(physicalId);
+      sqlite.prepare("DELETE FROM playlists WHERE id = ?").run(physicalId);
+      sqlite.prepare("DELETE FROM songs WHERE id = ?").run(liveId);
+    }
   });
 });

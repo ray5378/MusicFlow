@@ -79,7 +79,7 @@ onMounted(loadAlbum);
 <style lang="scss" scoped>
 .album-detail { padding: 24px 32px 130px; max-width: 1200px; margin: 0 auto; }
 .album-header { display: flex; gap: 24px; margin-bottom: 28px;
-  .album-cover { width: 200px; height: 200px; border-radius: var(--fnos-radius-lg); overflow: hidden; flex-shrink: 0; box-shadow: 0 8px 28px rgba(0,0,0,0.4);
+  .album-cover { width: 200px; height: 200px; border-radius: var(--fnos-radius-lg); overflow: hidden; flex-shrink: 0; box-shadow: var(--mf-shadow-cover);
     img { width: 100%; height: 100%; object-fit: cover; }
     .cover-placeholder { width: 100%; height: 100%; background: var(--mf-fill-2); display: flex; align-items: center; justify-content: center; color: var(--fnos-text-muted); }
   }

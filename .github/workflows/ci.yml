@@ -174,6 +174,16 @@ jobs:
       # (v1.7.59 事故:el-message-box 漏覆写 → 加入库二次确认弹窗底色全透明)。
       - name: 校验所有 el-* 组件均有暗色覆写
         run: node backend/scripts/check-element-overrides.mjs
+      # 主题样式令牌守卫:4 套皮肤(dark-glass/dark-clean/light-clean/light-glass)下
+      # 组件/弹窗不得硬编码颜色,必须消费 themes.scss 语义令牌;同时校验四套皮肤
+      # 令牌键一致、var(--mf-*/--fnos-*) 引用均已定义、禁止组件内写死单皮肤选择器。
+      - name: 校验主题样式令牌(四皮肤一致、无硬编码颜色)
+        run: node backend/scripts/check-theme-tokens.mjs
+      # 弹层/下拉窗口主题守卫:el-dropdown/el-select/el-popover/el-tooltip/el-popconfirm/
+      # el-time-picker 等 teleported 浮层必须由 .el-popper 统一承担底/框/阴影,内部面板
+      # 不得双层框,悬停/选中/禁用态必须走语义令牌(防深色皮肤闪亮粉、箭头变方框)。
+      - name: 校验弹层/下拉窗口主题样式
+        run: node backend/scripts/check-popper-theme.mjs
       # 固定推荐歌单 ID 守卫:今日/本地/漫游歌单 id(pl-daily-*)永远固定,供音流等
       # 客户端稳定引用——核心/前端不得写死字面量(只能经 manifest.homePlaylistId /
       # fixedRecommend.ts 引用),防 ID 被改动导致音流断链。

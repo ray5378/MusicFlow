@@ -24,6 +24,12 @@ import { AsyncLocalStorage } from "node:async_hooks";
 
 export type LogLevel = "debug" | "info" | "warn" | "error";
 
+/** 是否运行在批量任务短生命周期子进程中(由 batch/runner fork 时注入 MF_BATCH_CHILD=1)。
+ *  子进程 bootstrap 的 DB 初始化/插件登记加载日志据此降级为 debug,避免分片任务刷屏。 */
+export function isBatchChildProcess(): boolean {
+  return process.env.MF_BATCH_CHILD === "1";
+}
+
 /** 合法级别全集(升序严重度),供管理端枚举与校验共用。 */
 export const LOG_LEVELS: readonly LogLevel[] = ["debug", "info", "warn", "error"];
 

@@ -347,8 +347,8 @@ onMounted(() => {
 .genre-chip { display: flex; align-items: center; gap: 8px; padding: 8px 14px; border-radius: 20px; background: var(--mf-fill-2); border: 1px solid var(--mf-border-2); cursor: pointer; transition: all 0.2s;
   &:hover { background: var(--mf-fill-3); border-color: var(--mf-border-3); }
   &:active { transform: scale(0.96); }
-  &.active { background: var(--fnos-red); border-color: var(--fnos-red); color: #fff; box-shadow: 0 4px 14px rgba(246,44,85,0.35);
-    .genre-count { color: rgba(255,255,255,0.8); }
+  &.active { background: var(--fnos-red); border-color: var(--fnos-red); color: var(--fnos-text-on-accent); box-shadow: var(--mf-red-glow-soft);
+    .genre-count { color: var(--fnos-text-on-accent); opacity: 0.85; }
   }
   .genre-name { font-size: 13px; font-weight: 500; color: var(--fnos-text-primary); }
   .genre-count { font-size: 11px; color: var(--fnos-text-tertiary); }

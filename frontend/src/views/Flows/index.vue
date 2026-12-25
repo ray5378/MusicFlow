@@ -200,15 +200,15 @@ const MODE_TEXT: Record<string, string> = { order: "flows.modeOrder", shuffle: "
 function modeText(m: string): string { return MODE_TEXT[m] ? t(MODE_TEXT[m]) : m; }
 
 const NODE_META: Record<string, { icon: string; titleKey: string; bg: string; fg: string }> = {
-  trigger: { icon: "Zap", titleKey: "flows.nodeTrigger", bg: "rgba(255,197,45,0.18)", fg: "#ffc52d" },
-  target: { icon: "Radar", titleKey: "flows.nodeTarget", bg: "rgba(90,162,255,0.18)", fg: "#5aa2ff" },
-  content: { icon: "ListMusic", titleKey: "flows.nodeContent", bg: "rgba(255,90,90,0.18)", fg: "var(--fnos-red)" },
-  playmode: { icon: "Shuffle", titleKey: "flows.nodePlaymode", bg: "rgba(232,121,249,0.18)", fg: "#e879f9" },
-  volume: { icon: "Speaker", titleKey: "flows.nodeVolume", bg: "rgba(52,211,153,0.18)", fg: "#34d399" },
-  delay: { icon: "Clock", titleKey: "flows.nodeDelay", bg: "rgba(34,211,238,0.18)", fg: "#22d3ee" },
+  trigger: { icon: "Zap", titleKey: "flows.nodeTrigger", bg: "var(--mf-yellow-soft)", fg: "var(--fnos-yellow)" },
+  target: { icon: "Radar", titleKey: "flows.nodeTarget", bg: "var(--mf-blue-soft)", fg: "var(--fnos-blue)" },
+  content: { icon: "ListMusic", titleKey: "flows.nodeContent", bg: "var(--fnos-red-soft)", fg: "var(--fnos-red)" },
+  playmode: { icon: "Shuffle", titleKey: "flows.nodePlaymode", bg: "var(--mf-purple-soft)", fg: "var(--fnos-purple)" },
+  volume: { icon: "Speaker", titleKey: "flows.nodeVolume", bg: "var(--mf-green-soft)", fg: "var(--fnos-green)" },
+  delay: { icon: "Clock", titleKey: "flows.nodeDelay", bg: "var(--mf-cyan-soft)", fg: "var(--fnos-cyan)" },
 };
 
-function nodeMeta(t: string) { return NODE_META[t] || { icon: "Workflow", titleKey: "", bg: "rgba(255,255,255,0.1)", fg: "var(--fnos-text-secondary)" }; }
+function nodeMeta(t: string) { return NODE_META[t] || { icon: "Workflow", titleKey: "", bg: "var(--mf-fill-3)", fg: "var(--fnos-text-secondary)" }; }
 
 function nodeList(f: any): any[] { return f.definition?.nodes || []; }
 
@@ -481,7 +481,7 @@ onActivated(() => { load(); loadNotify(); });
   background: var(--mf-fill-1); border: 1px solid var(--mf-border-1);
   border-radius: var(--fnos-radius); padding: 16px;
   transition: transform 0.2s ease, background 0.2s ease, box-shadow 0.2s ease;
-  &:hover { transform: translateY(-2px); background: var(--mf-fill-2); box-shadow: 0 12px 30px rgba(0,0,0,0.4); }
+  &:hover { transform: translateY(-2px); background: var(--mf-fill-2); box-shadow: var(--mf-shadow-card-hover); }
   &:active { transform: translateY(0) scale(0.99); }
   .flow-card-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px; gap: 8px;
     .flow-name { display: flex; align-items: center; gap: 8px; min-width: 0;
@@ -501,7 +501,7 @@ onActivated(() => { load(); loadNotify(); });
     .webhook-label { font-size: 12px; color: var(--fnos-text-tertiary); flex-shrink: 0; }
   }
   .flow-steps {
-    background: rgba(0,0,0,0.18); border: 1px solid var(--mf-border-1); border-radius: 10px; padding: 10px 12px;
+    background: var(--mf-fill-2); border: 1px solid var(--mf-border-1); border-radius: 10px; padding: 10px 12px;
     &.flow-steps--empty { font-size: 12px; color: var(--fnos-text-tertiary); text-align: center; padding: 14px; }
     .step { display: flex; align-items: center; gap: 8px; opacity: 1;
       &.off { opacity: 0.45; }
@@ -546,7 +546,7 @@ onActivated(() => { load(); loadNotify(); });
   .test-head { font-size: 13px; font-weight: 600; margin-bottom: 8px; }
   .test-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
   .test-result {
-    margin-top: 10px; max-height: 260px; overflow: auto; background: rgba(0,0,0,0.35);
+    margin-top: 10px; max-height: 260px; overflow: auto; background: var(--mf-input-bg);
     border: 1px solid var(--mf-border-2); border-radius: 8px; padding: 10px;
     font-size: 11px; line-height: 1.5; white-space: pre-wrap; word-break: break-all;
   }

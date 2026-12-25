@@ -13,6 +13,7 @@ import { eq } from "drizzle-orm";
 import { firstEnabledByCapability, getEnabledByCapability, getPluginConfig } from "../../plugins/registry.js";
 import { isStreamSourceAllowed } from "../source/online/streamSourcePriority.js";
 import { createLogger } from "../../utils/logger.js";
+import { runAsBackgroundTask } from "../../utils/backgroundTaskContext.js";
 
 const log = createLogger("auto-match");
 
@@ -235,19 +236,21 @@ export async function matchPlaylistInBackground(
     let lastBcast = 0;
     const ws = await import("../ws/index.js");
     const { matchUnmatchedPlaylistEntries } = await import("../source/online/match.js");
-    const result = await matchUnmatchedPlaylistEntries(
-      matcher.manifest.id,
-      config,
-      matcher.impl,
-      playlistId,
-      (done, total) => {
-        if (total <= 0) return;
-        const now = Date.now();
-        if (done < total && now - lastBcast < 1000) return; // 限频:每秒最多广播一次
-        lastBcast = now;
-        ws.broadcastToClients({ type: "match_progress", playlistId, done, total });
-      },
-      candidates,
+    const result = await runAsBackgroundTask("auto-match", () =>
+      matchUnmatchedPlaylistEntries(
+        matcher.manifest.id,
+        config,
+        matcher.impl,
+        playlistId,
+        (done, total) => {
+          if (total <= 0) return;
+          const now = Date.now();
+          if (done < total && now - lastBcast < 1000) return; // 限频:每秒最多广播一次
+          lastBcast = now;
+          ws.broadcastToClients({ type: "match_progress", playlistId, done, total });
+        },
+        candidates,
+      ),
     );
     stats = {
       total: result.total,

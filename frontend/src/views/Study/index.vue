@@ -1767,13 +1767,13 @@ onBeforeUnmount(() => {
   color: var(--fnos-text-tertiary); font-size: 12px; user-select: none;
 }
 .folder-card.drop-active {
-  background: rgba(84, 160, 255, 0.18);
-  border-color: rgba(84, 160, 255, 0.65);
+  background: var(--mf-blue-soft);
+  border-color: var(--mf-blue-border);
 }
 .folder-grid.playlists { margin-bottom: 12px; }
 .playlist-card.selected {
-  background: rgba(84, 160, 255, 0.14);
-  outline: 2px solid rgba(84, 160, 255, 0.55);
+  background: var(--mf-blue-soft);
+  outline: 2px solid var(--mf-blue-border);
   outline-offset: -2px;
 }
 .search-sort { display: flex; align-items: center; gap: 8px; }
@@ -1803,7 +1803,7 @@ onBeforeUnmount(() => {
   .folder-icon {
     width: 48px; height: 48px; border-radius: 10px; flex-shrink: 0;
     display: flex; align-items: center; justify-content: center;
-    background: linear-gradient(135deg, rgba(255, 196, 79, 0.28), rgba(255, 214, 102, 0.12));
+    background: var(--mf-yellow-soft);
     color: var(--fnos-yellow);
   }
   .folder-info { min-width: 0; flex: 1; }
@@ -1834,8 +1834,8 @@ onBeforeUnmount(() => {
   text-align: left;
   &:hover { background: var(--mf-fill-3); color: var(--fnos-text-primary); }
   &.drop-active {
-    background: rgba(64, 158, 255, 0.18); color: var(--fnos-text-primary);
-    box-shadow: inset 0 0 0 1px rgba(84, 160, 255, 0.7);
+    background: var(--mf-blue-soft-strong); color: var(--fnos-text-primary);
+    box-shadow: inset 0 0 0 1px var(--mf-blue-border);
   }
 }
 .crumb-home { display: inline-flex; align-items: center; gap: 4px; flex-shrink: 0; }
@@ -1853,13 +1853,13 @@ onBeforeUnmount(() => {
   padding: 9px 12px; border-radius: 10px; cursor: pointer;
   transition: background 0.18s ease;
   &:hover { background: var(--mf-fill-2); }
-  &.active { background: rgba(64, 158, 255, 0.14); }
+  &.active { background: var(--mf-blue-soft); }
   /* 多选高亮:与 Windows 资源管理器一致,选中项整行描边 + 高亮。 */
   &.selected {
-    background: rgba(64, 158, 255, 0.2);
-    box-shadow: inset 0 0 0 1px rgba(64, 158, 255, 0.45);
+    background: var(--mf-blue-soft-strong);
+    box-shadow: inset 0 0 0 1px var(--mf-blue-border);
   }
-  &.selected .row-play { background: rgba(64, 158, 255, 0.24); color: var(--fnos-text-primary); }
+  &.selected .row-play { background: var(--mf-blue-soft-strong); color: var(--fnos-text-primary); }
   .row-play {
     width: 24px; height: 24px; border-radius: 50%; flex-shrink: 0;
     display: inline-flex; align-items: center; justify-content: center;
@@ -1867,8 +1867,8 @@ onBeforeUnmount(() => {
     transition: background 0.18s ease, color 0.18s ease, transform 0.18s ease, box-shadow 0.18s ease;
     /* 悬停时二次高亮:让用户明确这里就是播放按钮。 */
     &:hover {
-      background: var(--fnos-blue); color: #fff; transform: scale(1.12);
-      box-shadow: 0 0 0 3px rgba(64, 158, 255, 0.25);
+      background: var(--fnos-blue); color: var(--fnos-text-on-accent); transform: scale(1.12);
+      box-shadow: 0 0 0 3px var(--mf-blue-soft-strong);
     }
   }
   /* 课名完整显示:允许换行,不再用省略号截断。 */
@@ -1884,7 +1884,7 @@ onBeforeUnmount(() => {
 .row-progress {
   flex: 0 0 160px; display: flex; align-items: center; gap: 8px; min-width: 0;
   .bar { flex: 1; height: 4px; border-radius: 2px; background: var(--mf-fill-4); overflow: hidden; }
-  .bar-in { display: block; height: 100%; border-radius: 2px; background: linear-gradient(90deg, #4facfe, #00f2fe); }
+  .bar-in { display: block; height: 100%; border-radius: 2px; background: var(--fnos-blue); }
   .pct-text { font-size: 11px; color: var(--fnos-text-tertiary); white-space: nowrap; }
 }
 .row-btn {
@@ -1898,8 +1898,8 @@ onBeforeUnmount(() => {
 .sel-bar {
   display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
   margin: 0 0 12px; padding: 8px 12px; border-radius: 10px;
-  background: rgba(64, 158, 255, 0.12);
-  border: 1px solid rgba(64, 158, 255, 0.3);
+  background: var(--mf-blue-soft);
+  border: 1px solid var(--mf-blue-border);
   .sel-count { font-size: 13px; font-weight: 600; color: var(--fnos-text-primary); }
 }
 .sel-hint {
@@ -1907,8 +1907,8 @@ onBeforeUnmount(() => {
 }
 .marquee {
   position: fixed; z-index: 3000; pointer-events: none;
-  border: 1px solid rgba(64, 158, 255, 0.9);
-  background: rgba(64, 158, 255, 0.16);
+  border: 1px solid var(--mf-blue-border);
+  background: var(--mf-blue-soft-strong);
   border-radius: 2px;
 }
 
@@ -1936,7 +1936,7 @@ onBeforeUnmount(() => {
   .pl-icon {
     width: 44px; height: 44px; border-radius: 10px; flex-shrink: 0;
     display: flex; align-items: center; justify-content: center;
-    background: linear-gradient(135deg, rgba(79, 172, 254, 0.35), rgba(0, 242, 254, 0.18));
+    background: var(--mf-blue-soft);
     color: var(--fnos-blue);
   }
   /* 歌单图标即播放入口:悬停二次高亮并切换成播放三角。 */
@@ -1945,8 +1945,8 @@ onBeforeUnmount(() => {
     transition: background 0.18s ease, color 0.18s ease, transform 0.18s ease, box-shadow 0.18s ease;
     .ic-play { display: none; }
     &:hover {
-      background: var(--fnos-blue); color: #fff; transform: scale(1.06);
-      box-shadow: 0 0 0 3px rgba(64, 158, 255, 0.25);
+      background: var(--fnos-blue); color: var(--fnos-text-on-accent); transform: scale(1.06);
+      box-shadow: 0 0 0 3px var(--mf-blue-soft-strong);
       .ic-idle { display: none; }
       .ic-play { display: block; }
     }

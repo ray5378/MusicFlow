@@ -960,7 +960,7 @@ watch(controlsDrawerOpen, (open) => {
     gap: 10px;
     height: var(--fnos-topbar-height);
     flex-shrink: 0;
-    .logo-img { width: 32px; height: 32px; border-radius: 8px; flex-shrink: 0; box-shadow: 0 4px 12px rgba(246, 44, 85, 0.35); }
+    .logo-img { width: 32px; height: 32px; border-radius: 8px; flex-shrink: 0; box-shadow: var(--mf-red-glow-soft); }
     .logo-text { font-size: 17px; font-weight: 600; white-space: nowrap; letter-spacing: 0.3px; }
   }
 
@@ -992,7 +992,7 @@ watch(controlsDrawerOpen, (open) => {
         color: var(--fnos-text-primary) !important;
       }
       &.is-active {
-        background: linear-gradient(90deg, rgba(246, 44, 85, 0.22) 0%, rgba(246, 44, 85, 0.06) 100%) !important;
+        background: var(--mf-red-active-bg) !important;
         color: var(--mf-red-text) !important;
         &::before {
           content: '';
@@ -1001,7 +1001,7 @@ watch(controlsDrawerOpen, (open) => {
           width: 3px;
           background: var(--fnos-red);
           border-radius: 0 2px 2px 0;
-          box-shadow: 0 0 12px rgba(246, 44, 85, 0.6);
+          box-shadow: var(--mf-red-glow);
         }
       }
     }
@@ -1092,7 +1092,7 @@ watch(controlsDrawerOpen, (open) => {
       border-radius: 8px;
       object-fit: cover;
       flex-shrink: 0;
-      box-shadow: 0 4px 12px rgba(0, 0, 0, 0.4);
+      box-shadow: var(--mf-shadow-card-raised);
     }
     .player-cover-placeholder {
       width: 52px; height: 52px;
@@ -1259,13 +1259,13 @@ watch(controlsDrawerOpen, (open) => {
   min-width: 44px; min-height: 44px;
   background: var(--fnos-red) !important;
   border-color: var(--fnos-red) !important;
-  box-shadow: 0 4px 16px rgba(246, 44, 85, 0.5);
+  box-shadow: var(--mf-red-glow);
 }
 /* 选中态（如播放模式/歌单面板激活）：保留红色实心提示 */
 .ctrl-btn.el-button--primary {
   background: var(--fnos-red) !important;
   border-color: var(--fnos-red) !important;
-  color: #fff !important;
+  color: var(--fnos-text-on-accent) !important;
   &:hover { background: var(--fnos-red-hover) !important; }
 }
 /* 音量按钮：同样无边框透明 */
@@ -1289,7 +1289,7 @@ watch(controlsDrawerOpen, (open) => {
   background: var(--mf-queue-bg);
   border-left: 1px solid var(--mf-border-1);
   z-index: 200;
-  box-shadow: -4px 0 24px rgba(0, 0, 0, 0.45);
+  box-shadow: var(--fnos-shadow-large);
   display: flex; flex-direction: column;
   color: var(--fnos-text-primary);
   .queue-hide-btn {
@@ -1301,7 +1301,7 @@ watch(controlsDrawerOpen, (open) => {
     border-left: none;
     color: var(--fnos-text-secondary);
     display: flex; align-items: center; justify-content: center;
-    box-shadow: 4px 0 12px rgba(0, 0, 0, 0.3);
+    box-shadow: var(--fnos-shadow-medium);
     transition: color 0.18s, background 0.18s;
     &:hover { color: var(--fnos-text-primary); background: var(--mf-surface-3); }
   }
@@ -1323,7 +1323,7 @@ watch(controlsDrawerOpen, (open) => {
       color: var(--fnos-text-primary-dim);
       &:hover { background: var(--mf-fill-2); }
       &.active {
-        background: linear-gradient(90deg, rgba(255, 197, 45, 0.22) 0%, rgba(255, 197, 45, 0.04) 100%);
+        background: var(--mf-yellow-active-bg);
         color: var(--fnos-yellow);
         .queue-artist { color: var(--fnos-yellow); opacity: 0.8; }
       }
@@ -1339,7 +1339,7 @@ watch(controlsDrawerOpen, (open) => {
         }
         .playing-indicator {
           position: absolute; inset: 0;
-          background: rgba(0, 0, 0, 0.5);
+          background: var(--mf-scrim);
           display: flex; align-items: center; justify-content: center;
           &::before {
             content: ''; width: 8px; height: 12px;
@@ -1372,7 +1372,7 @@ watch(controlsDrawerOpen, (open) => {
   border: 1px solid var(--mf-border-1); border-right: none;
   background: var(--mf-queue-bg); color: var(--fnos-text-secondary);
   cursor: pointer; z-index: 210; display: flex; align-items: center; gap: 6px;
-  box-shadow: -4px 0 12px rgba(0, 0, 0, 0.3);
+  box-shadow: var(--fnos-shadow-medium);
   transition: color 0.18s, background 0.18s;
   &:hover { color: var(--fnos-text-primary); background: var(--mf-surface-3); }
   .queue-expand-count { font-size: 12px; font-weight: 600; }
@@ -1381,23 +1381,20 @@ watch(controlsDrawerOpen, (open) => {
 /* ===== Fullscreen play mode (FnOS-inspired aurora) ===== */
 .play-mode {
   position: fixed; inset: 0; z-index: 300;
-  background: linear-gradient(160deg, #1a1825 0%, #2d293a 40%, #14121b 100%);
-  color: #fff; display: flex; flex-direction: column; overflow: hidden;
+  background: var(--mf-playmode-bg);
+  color: var(--fnos-text-primary); display: flex; flex-direction: column; overflow: hidden;
   .play-mode-bg {
     position: absolute; inset: 0;
-    background:
-      radial-gradient(ellipse 70% 50% at 30% 30%, rgba(246, 44, 85, 0.22), transparent 60%),
-      radial-gradient(ellipse 60% 50% at 75% 70%, rgba(201, 52, 225, 0.18), transparent 60%),
-      radial-gradient(ellipse 50% 40% at 50% 100%, rgba(27, 115, 251, 0.14), transparent 60%);
+    background: var(--mf-playmode-glow);
     pointer-events: none;
   }
   .play-mode-close {
     position: absolute; top: 20px; right: 24px; z-index: 10;
-    background: rgba(255, 255, 255, 0.1); border: none; color: #fff;
+    background: var(--mf-fill-3); border: none; color: var(--fnos-text-primary);
     width: 44px; height: 44px; border-radius: 50%; cursor: pointer;
     display: flex; align-items: center; justify-content: center;
     transition: background 0.2s;
-    &:hover { background: rgba(255, 255, 255, 0.2); }
+    &:hover { background: var(--mf-fill-4); }
   }
   .play-mode-body {
     flex: 1;
@@ -1415,27 +1412,27 @@ watch(controlsDrawerOpen, (open) => {
       position: relative;
       width: 340px; height: 340px;
       border-radius: 50%; overflow: hidden;
-      box-shadow: 0 24px 64px rgba(0, 0, 0, 0.6), 0 0 0 1px rgba(255, 255, 255, 0.06);
+      box-shadow: var(--mf-shadow-float);
       .pm-disc-img { width: 100%; height: 100%; object-fit: cover; }
       .pm-disc-ph {
         width: 100%; height: 100%;
-        background: #1a1a24;
+        background: var(--mf-solid-bg);
         display: flex; align-items: center; justify-content: center;
-        color: rgba(255, 255, 255, 0.3);
+        color: var(--fnos-text-muted);
       }
       .pm-disc-hole {
         position: absolute; top: 50%; left: 50%;
         transform: translate(-50%, -50%);
         width: 44px; height: 44px;
         border-radius: 50%;
-        background: #14121b;
-        border: 4px solid rgba(255, 255, 255, 0.18);
+        background: var(--mf-solid-bg-2);
+        border: 4px solid var(--mf-border-3);
       }
       &.spinning { animation: spin 20s linear infinite; }
     }
     .pm-song-title { margin-top: 28px; font-size: 22px; font-weight: 700; text-align: center; max-width: 380px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-    .pm-song-artist { margin-top: 8px; font-size: 15px; color: rgba(255, 255, 255, 0.7); }
-    .pm-song-album { margin-top: 4px; font-size: 13px; color: rgba(255, 255, 255, 0.4); }
+    .pm-song-artist { margin-top: 8px; font-size: 15px; color: var(--fnos-text-secondary); }
+    .pm-song-album { margin-top: 4px; font-size: 13px; color: var(--fnos-text-muted); }
   }
   .pm-right {
     width: 480px; height: 60vh; overflow-y: auto;
@@ -1445,17 +1442,17 @@ watch(controlsDrawerOpen, (open) => {
     .pm-lyrics { width: 100%; display: flex; flex-direction: column; align-items: center; padding: 45% 0; }
     .pm-lyric-line {
       font-size: 15px;
-      color: rgba(255, 255, 255, 0.35);
+      color: var(--fnos-text-muted);
       padding: 10px 0; text-align: center; line-height: 1.6;
       transition: all 0.4s ease; cursor: default;
       &.active {
         color: var(--fnos-yellow);
         font-size: 21px;
         font-weight: 700;
-        text-shadow: 0 0 24px rgba(248, 191, 40, 0.5);
+        text-shadow: 0 0 24px var(--mf-yellow-glow);
       }
     }
-    .pm-lyrics-empty { color: rgba(255, 255, 255, 0.3); font-size: 15px; padding: 60px 0; }
+    .pm-lyrics-empty { color: var(--fnos-text-muted); font-size: 15px; padding: 60px 0; }
   }
   .play-mode-controls {
     padding: 24px 80px 40px;
@@ -1464,18 +1461,18 @@ watch(controlsDrawerOpen, (open) => {
     .pm-progress {
       display: flex; align-items: center; gap: 12px;
       width: 100%; max-width: 700px;
-      .time { font-size: 12px; color: rgba(255, 255, 255, 0.6); min-width: 40px; }
+      .time { font-size: 12px; color: var(--fnos-text-secondary); min-width: 40px; }
       .pm-slider { flex: 1; }
     }
     .pm-buttons {
       display: flex; align-items: center; gap: 16px;
-      .pm-play-btn { width: 60px; height: 60px; min-width: 60px; min-height: 60px; background: var(--fnos-red) !important; border-color: var(--fnos-red) !important; box-shadow: 0 4px 24px rgba(246, 44, 85, 0.55); }
+      .pm-play-btn { width: 60px; height: 60px; min-width: 60px; min-height: 60px; background: var(--fnos-red) !important; border-color: var(--fnos-red) !important; box-shadow: var(--mf-red-glow-strong); }
       .pm-nav-btn { width: 48px; height: 48px; min-width: 48px; min-height: 48px; }
     }
     .pm-extra {
       display: flex; align-items: center; justify-content: center; gap: 8px;
       margin-top: 2px;
-      .pm-extra-label { font-size: 12px; color: rgba(255, 255, 255, 0.6); }
+      .pm-extra-label { font-size: 12px; color: var(--fnos-text-secondary); }
       .pm-rate { width: 92px; }
     }
   }
@@ -1519,7 +1516,7 @@ watch(controlsDrawerOpen, (open) => {
 :deep(.el-slider__bar) { background: var(--fnos-red) !important; }
 :deep(.el-slider__button) {
   border: 2px solid var(--fnos-red) !important;
-  background: #fff !important;
+  background: var(--fnos-text-on-accent) !important;
 }
 
 /* 音量条:Windows 10 风格 —— 白色竖线贯穿轨道,悬停高亮
@@ -1545,20 +1542,20 @@ watch(controlsDrawerOpen, (open) => {
   }
 }
 
-.play-mode :deep(.el-slider__runway) { background: rgba(255, 255, 255, 0.2) !important; }
+.play-mode :deep(.el-slider__runway) { background: var(--mf-fill-4) !important; }
 .play-mode :deep(.el-slider__bar) { background: var(--fnos-red) !important; }
 .play-mode :deep(.el-button) {
   border-color: transparent !important;
-  color: #fff !important;
+  color: var(--fnos-text-primary) !important;
   background: transparent !important;   /* 播放模式面板按钮统一透明（无圆形淡白"外框"） */
   box-shadow: none !important;
   outline: none !important;
-  &:hover { border-color: transparent !important; background: rgba(255, 255, 255, 0.1) !important; box-shadow: none !important; outline: none !important; }
+  &:hover { border-color: transparent !important; background: var(--mf-fill-3) !important; box-shadow: none !important; outline: none !important; }
 }
 .play-mode :deep(.el-button--primary) {
   background: var(--fnos-red) !important;
   border-color: var(--fnos-red) !important;
-  box-shadow: 0 4px 16px rgba(246, 44, 85, 0.5);
+  box-shadow: var(--mf-red-glow);
   &:hover { background: var(--fnos-red-hover) !important; }
 }
 
@@ -1653,7 +1650,7 @@ watch(controlsDrawerOpen, (open) => {
     background: var(--mf-queue-bg);
     border-right: 1px solid var(--mf-border-1);
     border-radius: 0 18px 18px 0;
-    box-shadow: 4px 0 24px rgba(0, 0, 0, 0.5);
+    box-shadow: var(--fnos-shadow-large);
     &.mobile-open { transform: translateX(0); visibility: visible; }
     &.collapsed { width: min(280px, 82vw); }
     /* 移动端侧边栏同样隐藏滚动条（含 Element Plus 内部滚动容器） */
@@ -1710,9 +1707,9 @@ watch(controlsDrawerOpen, (open) => {
         background: transparent; color: var(--fnos-text-primary); cursor: pointer;
         &:active { background: var(--mf-fill-3); }
         &.mp-play {
-          background: var(--fnos-red); color: #fff;
+          background: var(--fnos-red); color: var(--fnos-text-on-accent);
           width: 42px; height: 42px;
-          box-shadow: 0 4px 12px rgba(246, 44, 85, 0.5);
+          box-shadow: var(--mf-red-glow);
         }
         &.mp-more.active { color: var(--mf-red-text); }
       }
@@ -1739,7 +1736,7 @@ watch(controlsDrawerOpen, (open) => {
     border-radius: 0;
     border-left: 1px solid var(--mf-border-1);
     z-index: 550;
-    box-shadow: -4px 0 24px rgba(0, 0, 0, 0.5);
+    box-shadow: var(--fnos-shadow-large);
     .queue-hide-btn { display: flex; }                    /* 左缘中部收起按钮，同桌面 */
     .queue-collapse-mobile { display: none !important; }  /* 收起统一用左缘按钮 */
     .queue-duration { display: none; }                    /* 移动端隐藏时长 */
@@ -1817,7 +1814,7 @@ watch(controlsDrawerOpen, (open) => {
 }
 .cctrl { display: flex; align-items: center; justify-content: space-around; gap: 8px;
   .cplay {
-    background: var(--fnos-red); border-color: var(--fnos-red); color: #fff;
+    background: var(--fnos-red); border-color: var(--fnos-red); color: var(--fnos-text-on-accent);
     width: 48px; height: 48px;
     &:hover { background: var(--fnos-red-hover); border-color: var(--fnos-red-hover); }
   }

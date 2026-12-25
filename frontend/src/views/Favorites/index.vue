@@ -35,17 +35,22 @@
       <EmptyState v-if="!loadingPlaylists && playlistTotal === 0" icon="List" :title="t('favorites.emptyPlaylistTitle')" :description="t('favorites.emptyPlaylistDesc')" compact />
       <div v-else class="playlist-grid virt-grid" ref="playlistGridEl" v-loading="loadingPlaylists" :style="{ height: playlistFrameHeight }">
         <template v-for="g in playlistViews" :key="g.item ? g.item.id : 'ph-' + g.idx">
-          <div
+          <PlaylistCard
             v-if="g.item"
-            class="playlist-card fnos-card-sheen"
+            class="playlist-card"
             :style="playlistCardStyle(g.idx)"
+            :cover-src="g.item.coverArt ? coverUrl(g.item.coverArt) : ''"
+            :title="g.item.name"
+            :subtitle="playlistMeta(g.item)"
+            ph-icon="List"
+            lazy-cover
+            :play-action="() => playPl(g.item)"
+            :play-label="t('favorites.play', { name: g.item.name })"
+            @open="openPl(g.item)"
             @contextmenu="openContextMenu($event, plActions(g.item), g.item.name, playlistMeta(g.item))"
             v-longpress="() => openActionSheet(plActions(g.item), g.item.name, playlistMeta(g.item))"
           >
-            <div class="playlist-cover mf-coverwrap" @click="openPl(g.item)">
-              <img v-if="g.item.coverArt" :src="coverUrl(g.item.coverArt)" loading="lazy" decoding="async" fetchpriority="low" />
-              <div v-else class="cover-placeholder"><MfIcon name="List" :size="48" /></div>
-              <CoverPlay size="md" :label="t('favorites.play', { name: g.item.name })" :action="() => playPl(g.item)" />
+            <template #cover-overlay>
               <button
                 class="card-fav-btn active"
                 :title="t('favorites.unfavPlaylist')"
@@ -53,16 +58,9 @@
               >
                 <MfIcon name="Heart" :filled="true" :size="16" />
               </button>
-            </div>
-            <div class="playlist-info" @click="openPl(g.item)">
-              <div class="playlist-name">{{ g.item.name }}</div>
-              <div class="playlist-meta">{{ playlistMeta(g.item) }}</div>
-            </div>
-          </div>
-          <div v-else class="playlist-card is-placeholder" :style="playlistCardStyle(g.idx)">
-            <div class="playlist-cover ph-cover"></div>
-            <div class="playlist-placeholder"><span class="ph-bar"></span><span class="ph-bar short"></span></div>
-          </div>
+            </template>
+          </PlaylistCard>
+          <PlaylistCard v-else class="playlist-card" placeholder ph-icon="List" :style="playlistCardStyle(g.idx)" />
         </template>
       </div>
     </div>
@@ -78,17 +76,22 @@
       <EmptyState v-if="!loadingAlbums && albumTotal === 0" icon="Disc3" :title="t('favorites.emptyAlbumTitle')" :description="t('favorites.emptyAlbumDesc')" compact />
       <div v-else class="album-grid virt-grid" ref="albumGridEl" v-loading="loadingAlbums" :style="{ height: albumFrameHeight }">
         <template v-for="g in albumViews" :key="g.item ? g.item.id : 'ph-' + g.idx">
-          <div
+          <PlaylistCard
             v-if="g.item"
-            class="album-card fnos-card-sheen"
+            class="album-card"
             :style="albumCardStyle(g.idx)"
+            :cover-src="g.item.coverArt ? coverUrl(g.item.coverArt) : ''"
+            :title="g.item.name"
+            :subtitle="albumMeta(g.item)"
+            ph-icon="Disc3"
+            lazy-cover
+            :play-action="() => playAl(g.item)"
+            :play-label="t('favorites.play', { name: g.item.name })"
+            @open="openAlbum(g.item)"
             @contextmenu="openContextMenu($event, albumActions(g.item), g.item.name, albumMeta(g.item))"
             v-longpress="() => openActionSheet(albumActions(g.item), g.item.name, albumMeta(g.item))"
           >
-            <div class="album-cover mf-coverwrap" @click="openAlbum(g.item)">
-              <img v-if="g.item.coverArt" :src="coverUrl(g.item.coverArt)" loading="lazy" decoding="async" fetchpriority="low" />
-              <div v-else class="cover-placeholder"><MfIcon name="Disc3" :size="48" /></div>
-              <CoverPlay size="md" :label="t('favorites.play', { name: g.item.name })" :action="() => playAl(g.item)" />
+            <template #cover-overlay>
               <button
                 class="card-fav-btn"
                 :class="{ active: fav.isAlbumFavorite(g.item.id) }"
@@ -97,17 +100,9 @@
               >
                 <MfIcon name="Heart" :filled="fav.isAlbumFavorite(g.item.id)" :size="16" />
               </button>
-            </div>
-            <div class="album-info" @click="openAlbum(g.item)">
-              <div class="album-name">{{ g.item.name }}</div>
-              <div class="album-artist">{{ g.item.artist }}</div>
-              <div class="album-meta">{{ g.item.year || '' }} {{ t('favorites.songsCount', { count: g.item.songCount }) }}</div>
-            </div>
-          </div>
-          <div v-else class="album-card is-placeholder" :style="albumCardStyle(g.idx)">
-            <div class="album-cover ph-cover"></div>
-            <div class="album-placeholder"><span class="ph-bar"></span><span class="ph-bar short"></span></div>
-          </div>
+            </template>
+          </PlaylistCard>
+          <PlaylistCard v-else class="album-card" placeholder ph-icon="Disc3" :style="albumCardStyle(g.idx)" />
         </template>
       </div>
     </div>
@@ -117,17 +112,23 @@
       <EmptyState v-if="!loadingArtists && artistTotal === 0" icon="User" :title="t('favorites.emptyArtistTitle')" :description="t('favorites.emptyArtistDesc')" compact />
       <div v-else class="artist-grid virt-grid" ref="artistGridEl" v-loading="loadingArtists" :style="{ height: artistFrameHeight }">
         <template v-for="g in artistViews" :key="g.item ? g.item.id : 'ph-' + g.idx">
-          <div
+          <PlaylistCard
             v-if="g.item"
-            class="artist-card fnos-card-sheen"
+            class="artist-card"
+            variant="artist"
             :style="artistCardStyle(g.idx)"
+            :cover-src="g.item.coverArt ? coverUrl(g.item.coverArt) : ''"
+            :title="g.item.name"
+            :subtitle="formatAlbumCount(g.item.albumCount)"
+            ph-icon="User"
+            lazy-cover
+            :play-action="() => playAr(g.item)"
+            :play-label="t('favorites.playArtist', { name: g.item.name })"
+            @open="openArtist(g.item)"
             @contextmenu="openContextMenu($event, artistActions(g.item), g.item.name, formatAlbumCount(g.item.albumCount))"
             v-longpress="() => openActionSheet(artistActions(g.item), g.item.name, formatAlbumCount(g.item.albumCount))"
           >
-            <div class="artist-avatar mf-coverwrap" @click="openArtist(g.item)">
-              <img v-if="g.item.coverArt" :src="coverUrl(g.item.coverArt)" loading="lazy" decoding="async" fetchpriority="low" />
-              <div v-else class="avatar-placeholder"><MfIcon name="User" :size="48" /></div>
-              <CoverPlay size="md" :label="t('favorites.playArtist', { name: g.item.name })" :action="() => playAr(g.item)" />
+            <template #cover-overlay>
               <button
                 class="card-fav-btn"
                 :class="{ active: fav.isArtistFavorite(g.item.id) }"
@@ -136,15 +137,9 @@
               >
                 <MfIcon name="Heart" :filled="fav.isArtistFavorite(g.item.id)" :size="16" />
               </button>
-            </div>
-            <div class="artist-name" @click="openArtist(g.item)">{{ g.item.name }}</div>
-            <div class="artist-meta" @click="openArtist(g.item)">{{ formatAlbumCount(g.item.albumCount) }}</div>
-          </div>
-          <div v-else class="artist-card is-placeholder" :style="artistCardStyle(g.idx)">
-            <div class="artist-avatar ph-avatar"></div>
-            <div class="artist-name ph-bar"></div>
-            <div class="artist-meta ph-bar short"></div>
-          </div>
+            </template>
+          </PlaylistCard>
+          <PlaylistCard v-else class="artist-card" variant="artist" placeholder ph-icon="User" :style="artistCardStyle(g.idx)" />
         </template>
       </div>
     </div>
@@ -165,7 +160,7 @@ import { ElMessage } from "element-plus";
 import api from "@/api";
 import SongTable from "@/components/SongTable.vue";
 import EmptyState from "@/components/EmptyState.vue";
-import CoverPlay from "@/components/CoverPlay.vue";
+import PlaylistCard from "@/components/PlaylistCard.vue";
 import { useInfiniteList } from "@/composables/useInfiniteList";
 import { coverUrl } from "@/utils/cover";
 
@@ -476,8 +471,8 @@ onBeforeUnmount(() => window.removeEventListener("mf:song-deleted", onSongDelete
 <style lang="scss" scoped>
 .favorites-page { padding: 24px 32px 130px; max-width: 1400px; margin: 0 auto; }
 .fav-header { display: flex; gap: 24px; margin-bottom: 24px;
-  .fav-cover { width: 200px; height: 200px; border-radius: var(--fnos-radius-lg); background: linear-gradient(135deg, #f5b942, #e94560); display: flex; align-items: center; justify-content: center; color: #fff; flex-shrink: 0; box-shadow: 0 10px 30px rgba(233,69,96,0.35);
-    .fav-heart { color: #fff; } }
+  .fav-cover { width: 200px; height: 200px; border-radius: var(--fnos-radius-lg); background: linear-gradient(135deg, var(--fnos-yellow), var(--fnos-pink)); display: flex; align-items: center; justify-content: center; color: var(--fnos-text-on-accent); flex-shrink: 0; box-shadow: var(--mf-shadow-cover);
+    .fav-heart { color: var(--fnos-text-on-accent); } }
   .fav-meta { display: flex; flex-direction: column; justify-content: center;
     .label { font-size: 12px; color: var(--fnos-text-tertiary); text-transform: uppercase; letter-spacing: 0.06em; }
     h1 { font-size: 28px; font-weight: 700; margin: 8px 0; color: var(--fnos-text-primary); }
@@ -496,8 +491,8 @@ onBeforeUnmount(() => window.removeEventListener("mf:song-deleted", onSongDelete
     transition: background 0.18s ease, color 0.18s ease;
     .count { font-size: 12px; color: var(--fnos-text-muted); }
     &:hover { background: var(--mf-fill-2); color: var(--fnos-text-primary); }
-    &.active { background: var(--fnos-red); color: #fff;
-      .count { color: rgba(255,255,255,0.85); }
+    &.active { background: var(--fnos-red); color: var(--fnos-text-on-accent);
+      .count { color: var(--fnos-text-on-accent); opacity: 0.85; }
     }
   }
 }
@@ -508,83 +503,16 @@ onBeforeUnmount(() => window.removeEventListener("mf:song-deleted", onSongDelete
 .album-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 20px; }
 .album-grid.virt-grid { display: block; position: relative; width: 100%; }
 .album-grid.virt-grid .album-card { box-sizing: border-box; }
-.album-card {
-  cursor: pointer; border-radius: var(--fnos-radius-lg); overflow: hidden;
-  background: var(--mf-fill-1); border: 1px solid var(--mf-border-1);
-  transition: transform 0.22s ease, background 0.22s ease, box-shadow 0.22s ease;
-  &:hover { transform: translateY(-5px); background: var(--mf-fill-3); box-shadow: 0 14px 34px rgba(0,0,0,0.4); }
-  &:active { transform: translateY(-2px) scale(0.98); }
-  .album-cover { aspect-ratio: 1; overflow: hidden; position: relative;
-    img { width: 100%; height: 100%; object-fit: cover; transition: transform 0.45s ease; }
-    .cover-placeholder { width: 100%; height: 100%; background: var(--mf-fill-2); display: flex; align-items: center; justify-content: center; color: var(--fnos-text-muted); }
-  }
-  &:hover .album-cover img { transform: scale(1.05); }
-  .album-info { padding: 12px 14px 14px;
-    .album-name { font-weight: 500; font-size: 14px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--fnos-text-primary); transition: color 0.18s ease; }
-    .album-artist { font-size: 12px; color: var(--fnos-text-tertiary); margin-top: 4px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-    .album-meta { font-size: 11px; color: var(--fnos-text-muted); margin-top: 2px; }
-  }
-  &.is-placeholder { cursor: default;
-    .ph-cover { width: 100%; aspect-ratio: 1; background: linear-gradient(90deg, var(--mf-fill-2) 25%, var(--mf-fill-3) 37%, var(--mf-fill-2) 63%); background-size: 400% 100%; animation: mf-ph 1.2s ease-in-out infinite; }
-    .album-placeholder { padding: 12px 14px 14px; display: flex; flex-direction: column; gap: 8px;
-      .ph-bar { height: 12px; width: 60%; border-radius: 6px; background: var(--mf-fill-3); &.short { width: 40%; } }
-    }
-  }
-}
 
 /* ===== 歌手网格 ===== */
 .artist-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(160px, 1fr)); gap: 18px; }
 .artist-grid.virt-grid { display: block; position: relative; width: 100%; }
 .artist-grid.virt-grid .artist-card { box-sizing: border-box; }
-.artist-card {
-  cursor: pointer; text-align: center; padding: 16px 12px;
-  border-radius: var(--fnos-radius-lg);
-  background: var(--mf-fill-1); border: 1px solid var(--mf-border-1);
-  transition: transform 0.22s ease, background 0.22s ease, box-shadow 0.22s ease;
-  &:hover { transform: translateY(-5px); background: var(--mf-fill-3); box-shadow: 0 14px 34px rgba(0,0,0,0.4); }
-  &:active { transform: translateY(-2px) scale(0.98); }
-  .artist-avatar { position: relative; width: 120px; height: 120px; border-radius: 50%; overflow: hidden; margin: 0 auto 12px; box-shadow: 0 4px 16px rgba(0,0,0,0.35);
-    img { width: 100%; height: 100%; object-fit: cover; transition: transform 0.45s ease; }
-    .avatar-placeholder { width: 100%; height: 100%; background: var(--mf-fill-2); display: flex; align-items: center; justify-content: center; color: var(--fnos-text-muted); border-radius: 50%; }
-  }
-  &:hover .artist-avatar img { transform: scale(1.06); }
-  .artist-name { font-weight: 600; font-size: 14px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--fnos-text-primary); transition: color 0.18s ease; }
-  .artist-name:hover { color: var(--mf-red-text); }
-  .artist-meta { font-size: 12px; color: var(--fnos-text-tertiary); margin-top: 5px; min-height: 16px; }
-  &.is-placeholder { cursor: default;
-    .ph-avatar { width: 120px; height: 120px; border-radius: 50%; margin: 0 auto 12px; background: linear-gradient(90deg, var(--mf-fill-2) 25%, var(--mf-fill-3) 37%, var(--mf-fill-2) 63%); background-size: 400% 100%; animation: mf-ph 1.2s ease-in-out infinite; }
-    .ph-bar { display: block; height: 12px; margin: 5px auto 0; width: 55%; border-radius: 6px; background: var(--mf-fill-3); &.short { width: 40%; } }
-  }
-}
 
 /* ===== 歌单网格 ===== */
 .playlist-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 18px; }
 .playlist-grid.virt-grid { display: block; position: relative; width: 100%; }
 .playlist-grid.virt-grid .playlist-card { box-sizing: border-box; }
-.playlist-card {
-  cursor: pointer; border-radius: var(--fnos-radius-lg); overflow: hidden;
-  background: var(--mf-fill-1); border: 1px solid var(--mf-border-1);
-  transition: transform 0.22s ease, background 0.22s ease, box-shadow 0.22s ease;
-  &:hover { transform: translateY(-5px); background: var(--mf-fill-3); box-shadow: 0 14px 34px rgba(0,0,0,0.4); }
-  &:active { transform: translateY(-2px) scale(0.98); }
-  .playlist-cover { aspect-ratio: 1; overflow: hidden; position: relative;
-    img { width: 100%; height: 100%; object-fit: cover; transition: transform 0.45s ease; }
-    .cover-placeholder { width: 100%; height: 100%; background: var(--mf-fill-2); display: flex; align-items: center; justify-content: center; color: var(--fnos-text-muted); }
-  }
-  &:hover .playlist-cover img { transform: scale(1.05); }
-  .playlist-info { padding: 12px 14px 14px;
-    .playlist-name { font-weight: 500; font-size: 14px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--fnos-text-primary); transition: color 0.18s ease; }
-    .playlist-meta { font-size: 12px; color: var(--fnos-text-tertiary); margin-top: 4px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  }
-  &.is-placeholder { cursor: default;
-    .ph-cover { width: 100%; aspect-ratio: 1; background: linear-gradient(90deg, var(--mf-fill-2) 25%, var(--mf-fill-3) 37%, var(--mf-fill-2) 63%); background-size: 400% 100%; animation: mf-ph 1.2s ease-in-out infinite; }
-    .playlist-placeholder { padding: 12px 14px 14px; display: flex; flex-direction: column; gap: 8px;
-      .ph-bar { height: 12px; width: 60%; border-radius: 6px; background: var(--mf-fill-3); &.short { width: 40%; } }
-    }
-  }
-}
-
-@keyframes mf-ph { 0% { background-position: 100% 0; } 100% { background-position: 0 0; } }
 
 @media (max-width: 768px) {
   .favorites-page { padding: 20px 16px; }
@@ -597,11 +525,5 @@ onBeforeUnmount(() => window.removeEventListener("mf:song-deleted", onSongDelete
   .album-grid { grid-template-columns: repeat(2, 1fr); gap: 14px; }
   .artist-grid { grid-template-columns: repeat(2, 1fr); gap: 14px; }
   .playlist-grid { grid-template-columns: repeat(2, 1fr); gap: 14px; }
-  .album-card .album-info { padding: 10px 10px 12px; }
-  .album-card .album-info .album-name { font-size: 13px; }
-  .album-card .album-info .album-meta { display: none; }
-  .artist-card { padding: 12px 8px; }
-  .artist-card .artist-avatar { width: 100%; max-width: 160px; aspect-ratio: 1; height: auto; }
-  .artist-card .artist-name { font-size: 13px; }
 }
 </style>

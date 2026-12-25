@@ -17,6 +17,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("../../src/batch/runner.js", () => ({
   runBatchJob: vi.fn(),
+  closeBatchSession: vi.fn(),
 }));
 vi.mock("../../src/services/plugin/batchPacer.js", () => ({
   sleepBetweenBatch: vi.fn(async () => {}),

@@ -157,7 +157,7 @@ onMounted(loadArtist);
 <style lang="scss" scoped>
 .artist-detail { padding: 24px 32px 130px; max-width: 1400px; margin: 0 auto; }
 .artist-header { display: flex; gap: 24px; margin-bottom: 32px;
-  .artist-avatar { width: 180px; height: 180px; border-radius: 50%; overflow: hidden; flex-shrink: 0; box-shadow: 0 8px 28px rgba(0,0,0,0.4);
+  .artist-avatar { width: 180px; height: 180px; border-radius: 50%; overflow: hidden; flex-shrink: 0; box-shadow: var(--mf-shadow-cover);
     img { width: 100%; height: 100%; object-fit: cover; }
     .avatar-placeholder { width: 100%; height: 100%; background: var(--mf-fill-2); display: flex; align-items: center; justify-content: center; color: var(--fnos-text-muted); border-radius: 50%; }
   }
@@ -179,7 +179,7 @@ h3 { margin-bottom: 16px; color: var(--fnos-text-primary); font-size: 20px; font
   transition: transform 0.22s ease, background 0.22s ease, box-shadow 0.22s ease;
   animation: home-card-in 0.45s ease backwards;  /* backwards: 动画结束后回退到元素常态（无 transform 残留），both 会保持 translateY(0) 终态形成永久 stacking context，旧 Chromium 上可能穿透 fixed 弹窗 */
   animation-delay: min(calc(var(--stagger, 0) * 0.03s), 0.6s);
-  &:hover { transform: translateY(-5px); background: var(--mf-fill-3); box-shadow: 0 14px 34px rgba(0,0,0,0.4); }
+  &:hover { transform: translateY(-5px); background: var(--mf-fill-3); box-shadow: var(--mf-shadow-card-hover); }
   &:active { transform: translateY(-2px) scale(0.98); }
   .album-cover { aspect-ratio: 1; overflow: hidden; position: relative;
     img { width: 100%; height: 100%; object-fit: cover; transition: transform 0.45s ease; }

@@ -246,6 +246,19 @@ export function isBatchBusy(): boolean {
   return pendingLocks > 0;
 }
 
+/**
+ * 后台写任务让路(2026-12-24):等待批量任务空闲,最多等 maxWaitMs。
+ * 只给非批内路径(随机歌曲/智能漫游生成)调用;批内调用会直接看到 busy 而空等,
+ * 因此调用方应只在主进程非批内入口使用,超时后继续走正常重试。
+ */
+export async function waitForBatchIdle(maxWaitMs = 800): Promise<boolean> {
+  const deadline = Date.now() + Math.max(0, maxWaitMs);
+  while (isBatchBusy() && Date.now() < deadline) {
+    await sleep(120 + Math.floor(Math.random() * 80));
+  }
+  return !isBatchBusy();
+}
+
 // ---------- 测试钩子 ----------
 export function _batchLimitForTest(): number { return batchLimit; }
 

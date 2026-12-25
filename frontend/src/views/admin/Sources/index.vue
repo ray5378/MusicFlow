@@ -484,7 +484,7 @@ onUnmounted(() => {
   }
 
   .scan-progress {
-    margin: 12px 0; padding: 12px; background: rgba(27, 115, 251, 0.08); border-radius: 8px; border: 1px solid rgba(27, 115, 251, 0.15);
+    margin: 12px 0; padding: 12px; background: var(--mf-blue-soft); border-radius: 8px; border: 1px solid var(--mf-blue-border);
     .progress-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px;
       .progress-label { font-weight: 500; color: var(--fnos-blue); font-size: 13px; }
       .progress-count { font-size: 12px; color: var(--fnos-text-tertiary); .mode-tag { margin-right: 4px; } }

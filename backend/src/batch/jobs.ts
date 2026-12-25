@@ -32,6 +32,7 @@ import { dailyRecommendApi, localRecommendApi, comboPlaylistApi } from "../servi
 import type { BackfillKind } from "../services/backfill.js";
 import type { BatchJobKind } from "./types.js";
 import { createLogger } from "../utils/logger.js";
+import { runAsBackgroundTask } from "../utils/backgroundTaskContext.js";
 import { getPluginManifest } from "../plugins/registry.js";
 import { getFetchJob, saveFetchJobItems, saveFetchJobImports, updateFetchJobStatus } from "../services/fetch/jobStore.js";
 import type { FetchJobItem, FetchJobImport, FetchJobCounts } from "../services/fetch/jobStore.js";
@@ -795,6 +796,62 @@ async function fetchHandler(args: Record<string, any>, ctx: BatchJobContext): Pr
     return { jobId, chunk, hasMore, counts: job.counts, warnings: [] };
   }
 
+  // 2026-12-24 SQLite 并发优化:onItem 不再每首歌整列重写 items_json(大任务下
+  // 每条都会重写数 MB JSON,持写锁久),改为每 10 首或 1s 批量落一次;片尾强制 flush,
+  // 随后仍有 result 全量落库兜底,断点续跑最多丢最近 1s 的进度(重跑成本可接受)。
+  const ITEM_FLUSH_BATCH = 10;
+  const ITEM_FLUSH_INTERVAL_MS = 1000;
+  let pendingOutcomes: FetchItemOutcome[] = [];
+  let lastItemFlushAt = 0;
+  const flushPendingItems = (force = false): void => {
+    if (pendingOutcomes.length === 0) return;
+    if (!force && pendingOutcomes.length < ITEM_FLUSH_BATCH && Date.now() - lastItemFlushAt < ITEM_FLUSH_INTERVAL_MS) return;
+    const outcomes = pendingOutcomes;
+    pendingOutcomes = [];
+    lastItemFlushAt = Date.now();
+    try {
+      const fresh = getFetchJob(jobId);
+      if (!fresh) return;
+      const merged = mergeItems(fresh.items, outcomes);
+      const by = {
+        done: 0,
+        failed: 0,
+        skipped: 0,
+        upstreamFailed: 0,
+        noEligibleResource: 0,
+        localFailed: 0,
+      };
+      let bytes = 0;
+      for (const it of merged) {
+        if (it.status === "done") by.done++;
+        else if (it.status === "failed") {
+          by.failed++;
+          const party = classifyFailureParty(it.errorCode);
+          if (party === "upstream") by.upstreamFailed++;
+          else if (party === "noEligible") by.noEligibleResource++;
+          else by.localFailed++;
+        } else if (it.status === "skipped") by.skipped++;
+        if (it.bytes) bytes += it.bytes;
+      }
+      saveFetchJobItems(jobId, merged, {
+        ...fresh.counts,
+        total: allTargets.length,
+        done: by.done,
+        failed: by.failed,
+        skipped: by.skipped,
+        bytes,
+        upstreamFailed: by.upstreamFailed,
+        noEligibleResource: by.noEligibleResource,
+        localFailed: by.localFailed,
+      });
+      // PATCH19 全库记账：条目终态即写 fetch_library_attempts（UPSERT 最新终态）。
+      // 创建时整批预记的老做法会在中断/重启后把未处理歌锁进冷却期，废弃。
+      for (const o of outcomes) recordLibraryTerminal(o);
+    } catch {
+      /* 增量落库失败不影响主流程（片尾还有全量落库兜底） */
+    }
+  };
+
   const result = await runFetchPipeline({
     targets: todo,
     config: cfg,
@@ -806,52 +863,14 @@ async function fetchHandler(args: Record<string, any>, ctx: BatchJobContext): Pr
     migrateRowOnly,
     // 🔴 progress 即心跳:每完成一首回报一次,防 15min 看门狗 SIGKILL。
     onProgress: (p) => ctx.onProgress({ stage: "fetch", ...p }),
-    // PATCH17 增量落库：每首歌终态立刻进 fetch_jobs.items_json（done 项在 flush 反查
-    // songId 后回调），中断重跑按终态秒跳。计数从 items 重推导（幂等，可安全覆盖）。
+    // PATCH17 增量落库：每首歌终态先入待写队列,按批/按秒落 fetch_jobs.items_json,
+    // 中断重跑按终态秒跳;片尾强制 flush + result 全量落库兜底。
     onItem: (o) => {
-      try {
-        const fresh = getFetchJob(jobId);
-        if (!fresh) return;
-        const merged = mergeItems(fresh.items, [o]);
-        const by = {
-          done: 0,
-          failed: 0,
-          skipped: 0,
-          upstreamFailed: 0,
-          noEligibleResource: 0,
-          localFailed: 0,
-        };
-        let bytes = 0;
-        for (const it of merged) {
-          if (it.status === "done") by.done++;
-          else if (it.status === "failed") {
-            by.failed++;
-            const party = classifyFailureParty(it.errorCode);
-            if (party === "upstream") by.upstreamFailed++;
-            else if (party === "noEligible") by.noEligibleResource++;
-            else by.localFailed++;
-          } else if (it.status === "skipped") by.skipped++;
-          if (it.bytes) bytes += it.bytes;
-        }
-        saveFetchJobItems(jobId, merged, {
-          ...fresh.counts,
-          total: allTargets.length,
-          done: by.done,
-          failed: by.failed,
-          skipped: by.skipped,
-          bytes,
-          upstreamFailed: by.upstreamFailed,
-          noEligibleResource: by.noEligibleResource,
-          localFailed: by.localFailed,
-        });
-        // PATCH19 全库记账：条目终态即写 fetch_library_attempts（UPSERT 最新终态）。
-        // 创建时整批预记的老做法会在中断/重启后把未处理歌锁进冷却期，废弃。
-        recordLibraryTerminal(o);
-      } catch {
-        /* 增量落库失败不影响主流程（片尾还有全量落库兜底） */
-      }
+      pendingOutcomes.push(o);
+      flushPendingItems(false);
     },
   });
+  flushPendingItems(true);
 
   // 本片结果合并进 fetch_jobs(按 targetId/itemId 对齐,不丢其它片)。
   const mergedItems = mergeItems(job.items, result.items);
@@ -895,8 +914,8 @@ export const batchJobHandlers: Record<BatchJobKind, BatchJobHandler> = {
   "playlist-search-import": remoteImportHandler,
   "album-search-import": remoteImportHandler,
   "song-search-import": songSearchImportHandler,
-  "match-playlist": matchPlaylistHandler,
-  "match-playlists": matchPlaylistsHandler,
+  "match-playlist": (args, ctx) => runAsBackgroundTask("auto-match", () => matchPlaylistHandler(args, ctx)),
+  "match-playlists": (args, ctx) => runAsBackgroundTask("auto-match", () => matchPlaylistsHandler(args, ctx)),
   "recommend-sync-all": recommendSyncAllHandler,
   "purge-web-songs": purgeWebSongsHandler,
   "scrape-artists": scrapeArtistsHandler,

@@ -973,11 +973,11 @@ onBeforeUnmount(() => { stopPolling(); });
 }
 .section-head-actions { display: flex; gap: 8px; flex-wrap: wrap; justify-content: flex-end; }
 .section-note { color: var(--fnos-text-tertiary); font-size: 12px; margin: -4px 0 12px; line-height: 1.6; }
-.devices-box { border: 1px solid var(--mf-border-2); border-radius: 10px; padding: 6px; background: rgba(0,0,0,0.15); min-height: 60px; }
+.devices-box { border: 1px solid var(--mf-border-2); border-radius: 10px; padding: 6px; background: var(--mf-fill-1); min-height: 60px; }
 .device-row { display: flex; align-items: center; gap: 10px; padding: 9px 12px; border-radius: 8px; transition: background 0.15s, border-color 0.15s; border: 1px solid transparent;
   &:hover { background: var(--mf-fill-2); }
-  &.is-disabled { opacity: 0.62; border-color: rgba(245,108,108,0.45); background: rgba(245,108,108,0.05);
-    &:hover { background: rgba(245,108,108,0.08); }
+  &.is-disabled { opacity: 0.62; border-color: var(--mf-danger-border); background: var(--mf-danger-soft);
+    &:hover { background: var(--fnos-red-soft); }
     .device-row-icon { color: var(--fnos-text-muted); }
   }
   &.is-unavailable { .device-row-icon { color: var(--fnos-text-muted); } }
@@ -1008,7 +1008,7 @@ onBeforeUnmount(() => { stopPolling(); });
   font-size: 12px; border-radius: 8px;
   color: var(--mf-red-text);
   background: var(--fnos-red-soft);
-  border: 1px solid rgba(245, 108, 108, 0.32);
+  border: 1px solid var(--mf-danger-border);
   .section-error-icon { font-size: 14px; flex: none; }
   .section-error-text { flex: 1; min-width: 0; line-height: 1.5; }
 }
@@ -1017,7 +1017,7 @@ onBeforeUnmount(() => { stopPolling(); });
   margin-bottom: 16px; padding: 10px 14px; border-radius: 8px;
   font-size: 13px; color: var(--mf-red-text);
   background: var(--fnos-red-soft);
-  border: 1px solid rgba(245, 108, 108, 0.32);
+  border: 1px solid var(--mf-danger-border);
   border-left: 3px solid var(--fnos-red);
   .load-error-icon { font-size: 16px; flex: none; }
   .load-error-text { flex: 1; min-width: 0; line-height: 1.5; }

@@ -1,5 +1,5 @@
 import { db, sqlite } from "../../db/index.js";
-import { songs, albums, artists, mediaSources, albumArtists } from "../../db/schema.js";
+import { songs, albums, artists, mediaSources, albumArtists, userFavoriteAlbums, userFavoriteArtists } from "../../db/schema.js";
 import { eq, inArray } from "drizzle-orm";
 import { v4 as uuidv4 } from "uuid";
 import fs from "fs";
@@ -399,11 +399,7 @@ export async function scanWebDAVSource(sourceId: string, config: any, mode: Scan
     // 成功扫描自然校正;removed 如实报 0,不谎报"已回收"。
     // 顺序(可达分支):先回写后歌曲行(audio_analysis.row_id 有 FK 无 CASCADE)。
     if (visited.size > 0) {
-      deleteAnalysisMany(removedIds);
-      deleteStudyProgressFor(removedIds);
-      for (const id of removedIds) {
-        db.delete(songs).where(eq(songs.id, id)).run();
-      }
+      deleteSongsCascade(removedIds);
       removed = removedIds.length;
     } else {
       log.warn(`[SCANNER] WebDAV ${mode} scan: 源 ${sourceId} 本次零目录可达 -> 判定源整体不可达,不删除任何行(保留 ${removedIds.length} 首待下次成功扫描核对)`);
@@ -630,9 +626,7 @@ export async function scanSmbSource(
       return { added, updated, removed: 0, skipped, failed };
     }
     if (visited.size > 0) {
-      deleteAnalysisMany(removedIds);
-      deleteStudyProgressFor(removedIds);
-      for (const id of removedIds) db.delete(songs).where(eq(songs.id, id)).run();
+      deleteSongsCascade(removedIds);
       removed = removedIds.length;
     } else {
       log.warn(`[SCANNER] SMB ${mode} scan: 源 ${sourceId} 本次零目录可达 -> 判定源整体不可达,不删除任何行(保留 ${removedIds.length} 首待下次成功扫描核对)`);
@@ -1140,12 +1134,32 @@ function stripRoot(prefix: string, full: string): string | null {
   return f.startsWith(root + "/") ? f.slice(root.length + 1) : null;
 }
 
-/** 删歌前清学习进度(study_progress.song_id 有 FK 且无 CASCADE)。分批避变量上限。 */
-function deleteStudyProgressFor(ids: string[]): void {
-  for (let i = 0; i < ids.length; i += 400) {
-    const chunk = ids.slice(i, i + 400);
-    const ph = chunk.map(() => "?").join(",");
-    sqlite.prepare(`DELETE FROM study_progress WHERE song_id IN (${ph})`).run(...chunk);
+/** 删歌前清理所有引用 songs 的从表(FK 均无 CASCADE),按 400 一批避开 SQLite 变量上限。 */
+function deleteSongDependentsChunk(ids: string[]): void {
+  const ph = ids.map(() => "?").join(",");
+  for (const table of ["playlist_songs", "user_favorite_songs", "play_history", "study_progress", "study_playlist_progress"]) {
+    sqlite.prepare(`DELETE FROM ${table} WHERE song_id IN (${ph})`).run(...ids);
+  }
+}
+
+/**
+ * 级联删除 songs 行:先清 audio_analysis 与所有无 CASCADE 的从表引用,再删 songs。
+ * 之前只清 audio_analysis/study_progress,遇到歌单/收藏/播放历史/学习歌单进度引用时
+ * DELETE FROM songs 会直接抛 FOREIGN KEY constraint failed,整次扫描失败。
+ * 每 400 首一个 IMMEDIATE 事务:既控事务大小,也避免依赖清理与删歌之间被并发写入插空。
+ */
+function deleteSongsCascade(ids: string[], onDeleted?: (id: string) => void): void {
+  const clean = ids.filter(Boolean);
+  for (let i = 0; i < clean.length; i += 400) {
+    const chunk = clean.slice(i, i + 400);
+    deleteAnalysisMany(chunk);
+    const tx = sqlite.transaction(() => {
+      deleteSongDependentsChunk(chunk);
+      const del = sqlite.prepare("DELETE FROM songs WHERE id = ?");
+      for (const id of chunk) del.run(id);
+    });
+    tx.immediate();
+    if (onDeleted) for (const id of chunk) onDeleted(id);
   }
 }
 
@@ -1266,27 +1280,34 @@ function buildFingerprint(entry: { size: number; lastModified?: string; etag?: s
 
 // Remove albums/artists that no longer have any songs
 export function cleanupOrphans() {
-  // Albums with no songs (single NOT EXISTS pass instead of one count query per album)
-  const deadAlbums = sqlite.prepare(
-    "SELECT id FROM albums a WHERE NOT EXISTS (SELECT 1 FROM songs s WHERE s.album_id = a.id)"
-  ).all() as { id: string }[];
-  if (deadAlbums.length > 0) {
-    const ids = deadAlbums.map(a => a.id);
-    db.delete(albumArtists).where(inArray(albumArtists.albumId, ids)).run();
-    db.delete(albums).where(inArray(albums.id, ids)).run();
-  }
-  // Artists with no albums (excluding the empty-name placeholder used by online songs)
-  const deadArtists = sqlite.prepare(
-    "SELECT id FROM artists a WHERE NOT EXISTS (SELECT 1 FROM albums al WHERE al.artist_id = a.id)"
-  ).all() as { id: string }[];
-  if (deadArtists.length > 0) {
-    const ids = deadArtists.map(a => a.id);
-    // Songs may still reference the artist (artists are shared across sources) — clear those refs first
-    db.update(songs).set({ artistId: null }).where(inArray(songs.artistId, ids)).run();
-    db.delete(albumArtists).where(inArray(albumArtists.artistId, ids)).run();
-    db.delete(artists).where(inArray(artists.id, ids)).run();
-    invalidateArtistList();
-  }
+  const tx = sqlite.transaction(() => {
+    // Albums with no songs (single NOT EXISTS pass instead of one count query per album)
+    const deadAlbums = sqlite.prepare(
+      "SELECT id FROM albums a WHERE NOT EXISTS (SELECT 1 FROM songs s WHERE s.album_id = a.id)"
+    ).all() as { id: string }[];
+    for (let i = 0; i < deadAlbums.length; i += 400) {
+      const ids = deadAlbums.slice(i, i + 400).map(a => a.id);
+      // 所有引用 albums 的从表都要先清(FK 均无 CASCADE);此前漏了用户收藏专辑,
+      // 收藏过的孤儿专辑会让清理直接抛 FOREIGN KEY constraint failed。
+      db.delete(albumArtists).where(inArray(albumArtists.albumId, ids)).run();
+      db.delete(userFavoriteAlbums).where(inArray(userFavoriteAlbums.albumId, ids)).run();
+      db.delete(albums).where(inArray(albums.id, ids)).run();
+    }
+    // Artists with no albums (excluding the empty-name placeholder used by online songs)
+    const deadArtists = sqlite.prepare(
+      "SELECT id FROM artists a WHERE NOT EXISTS (SELECT 1 FROM albums al WHERE al.artist_id = a.id)"
+    ).all() as { id: string }[];
+    for (let i = 0; i < deadArtists.length; i += 400) {
+      const ids = deadArtists.slice(i, i + 400).map(a => a.id);
+      // Songs may still reference the artist (artists are shared across sources) — clear those refs first
+      db.update(songs).set({ artistId: null }).where(inArray(songs.artistId, ids)).run();
+      db.delete(albumArtists).where(inArray(albumArtists.artistId, ids)).run();
+      db.delete(userFavoriteArtists).where(inArray(userFavoriteArtists.artistId, ids)).run();
+      db.delete(artists).where(inArray(artists.id, ids)).run();
+    }
+    if (deadArtists.length > 0) invalidateArtistList();
+  });
+  tx.immediate();
 }
 
 /** 取本地源的根目录,仅供「指定文件是否越界」校验;查不到(源未登记/配置缺 path/
@@ -1457,7 +1478,6 @@ export async function scanLocalSource(sourceId: string, config: any, mode: ScanM
   const existingSongs = sqlite.prepare("SELECT id, path FROM songs WHERE path LIKE ?").all(`l:${sourceId}:%`) as { id: string; path: string }[];
   let removed = 0;
   const removedIds: string[] = [];
-  const deleteStmt = sqlite.prepare("DELETE FROM songs WHERE id = ?");
   for (const s of existingSongs) {
     if (!seenPaths.has(s.path)) {
       removedIds.push(s.id);
@@ -1467,14 +1487,7 @@ export async function scanLocalSource(sourceId: string, config: any, mode: ScanM
   // P0-6:本地源走到这里=目录存在且完整遍历过(缺目录早抛错、中断早返回),
   // 源可达成立,回写跟删。顺序:先回写后歌曲行(FK 无 CASCADE)。
   if (removedIds.length > 0) {
-    deleteAnalysisMany(removedIds);
-    deleteStudyProgressFor(removedIds);
-    for (const s of existingSongs) {
-      if (!seenPaths.has(s.path)) {
-        deleteStmt.run(s.id);
-        deleteSongLyric(s.id);
-      }
-    }
+    deleteSongsCascade(removedIds, (id) => deleteSongLyric(id));
   }
   if (removed > 0) cleanupOrphans();
   progress.phase = "done";

@@ -15,6 +15,8 @@ import { sqlite, db } from "../../db/index.js";
 import { playlists } from "../../db/schema.js";
 import { eq as eqDrizzle } from "drizzle-orm";
 import { createLogger } from "../../utils/logger.js";
+import { withSqliteBusyRetry } from "../../utils/sqliteBusy.js";
+import { waitForBatchIdle } from "../plugin/batchPacer.js";
 import {
   findInstalledPluginForLogical,
   findPlaylistDeclaration,
@@ -541,13 +543,17 @@ export async function ensureUserPlaylist(
     try {
       const startedAt = new Date().toISOString();
       markUserPlaylistState(logicalId, actor, { status: "generating", startedAt });
-      const genRes = await generateForUser(actor, {
-        logicalId,
-        force: !!opts.force,
-        deadline,
-        visiting: nextVisiting,
-        depth: depth + 1,
-      });
+      // 批量任务忙时先短暂让路,再对 SQLITE_BUSY 做应用层重试(2026-12-24 SQLite 并发优化)。
+      await waitForBatchIdle(400);
+      const genRes = await withSqliteBusyRetry(`SMART-SHUFFLE ${logicalId}`, () =>
+        generateForUser(actor, {
+          logicalId,
+          force: !!opts.force,
+          deadline,
+          visiting: nextVisiting,
+          depth: depth + 1,
+        }),
+      );
       const row = getUserCopyRow(logicalId, actor);
       const genPartial = !!(genRes && typeof genRes === "object" && (genRes as any).partial);
       const partial = genPartial || (row ? (requirePlayable ? !hasPlayableContent(row.id) : false) : true);

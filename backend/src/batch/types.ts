@@ -7,7 +7,8 @@
 // 内存不再被批量任务拉高。
 //
 // 本文件定义任务契约与 IPC 协议(JSON 安全):
-//   父 → 子   run{jobId,kind,args} / abort{jobId} / drain{jobId} / pace{active}
+//   父 → 子   run{jobId,kind,args,keepAlive?} / abort{jobId} / drain{jobId} /
+//             pace{active} / shutdown
 //   子 → 父   ready / heartbeat / progress{jobId,payload} /
 //             result{jobId,result,rss} / error{jobId,error,sandboxCode,hint}
 //
@@ -16,8 +17,12 @@
 //
 // 约束:
 //   - args 必须 JSON 可序列化(子进程从自己的注册表/DB 重建 provider/config/plugin)。
-//   - 每个子进程只跑一个 job(一次性),跑完 process.exit(0)。
-//   - 主进程持有全局批量闸(acquireBatchLock)串行化所有批量任务(同一时刻 1 个子进程)。
+//   - 默认一次性:run 不带 keepAlive 时跑完 process.exit(0)。
+//   - 会话复用:run 带 keepAlive=true 时子进程跑完不退出，等待下一条 run；
+//     同一任务的分片循环复用该子进程，避免每片重新 bootstrap(建 DB/加载插件)。
+//     调用方结束时发 shutdown 回收。
+//   - 主进程持有全局批量闸(acquireBatchLock)串行化所有批量任务(同一时刻只跑 1 个任务;
+//     会话复用的空闲子进程在片间保留,不占闸)。
 
 export type BatchJobKind =
   | "daily-jobs"           // 每日推荐全管线(内置/外置推荐 + 组合歌单 + 平台推荐同步 + 网页歌清理)
@@ -65,10 +70,11 @@ export const jobKinds: readonly BatchJobKind[] = [
 
 /** 父 → 子 消息。 */
 export type ParentToChildMessage =
-  | { type: "run"; jobId: string; kind: BatchJobKind; args: Record<string, any> }
+  | { type: "run"; jobId: string; kind: BatchJobKind; args: Record<string, any>; keepAlive?: boolean }
   | { type: "abort"; jobId: string }
   | { type: "drain"; jobId: string }
-  | { type: "pace"; active: boolean };
+  | { type: "pace"; active: boolean }
+  | { type: "shutdown" };
 
 /** 子 → 父 消息。 */
 export type ChildToParentMessage =

@@ -18,7 +18,10 @@ import {
   makeNetApi,
   makeWsApi,
   makeJsenvApi,
+  getPluginHttp429Stats,
+  _resetPluginHttp429StatsForTest,
 } from "../../src/plugins/discovery.js";
+import { runAsBackgroundTask } from "../../src/utils/backgroundTaskContext.js";
 import netMod from "net";
 import { WebSocketServer } from "ws";
 import { getPlugin, registerPlugin, unregisterPlugin } from "../../src/plugins/registry.js";
@@ -1319,6 +1322,83 @@ describe("host.http 429 退避/告警与超时细分(F4)", () => {
     ]);
     const elapsed = Date.now() - t0;
     expect(elapsed).toBeGreaterThanOrEqual(240);
+  });
+
+  it("429 per-host 隔离:其它 host 不受冷却影响,A host 成功才清 A 的退避(2026-12-24)", async () => {
+    const prevBase = process.env.MF_PLUGIN_HTTP_429_BASE_MS;
+    process.env.MF_PLUGIN_HTTP_429_BASE_MS = "80";
+    const root = freshRoot("rlperhost");
+    const id = "rate-limit-perhost-kit";
+    const json = { ...MANIFEST, id, name: "Rate Limit Per Host Kit" };
+    writePlugin(path.join(root, id), KIT_JS.replace(PLUG_ID, id), json);
+    try {
+      expect(await discoverExternalPlugins(APP, root)).toBe(1);
+    } finally {
+      if (prevBase === undefined) delete process.env.MF_PLUGIN_HTTP_429_BASE_MS;
+      else process.env.MF_PLUGIN_HTTP_429_BASE_MS = prevBase;
+    }
+    _resetPluginHttp429StatsForTest();
+    const http: any = (pluginSandboxes.get(id) as any)?.env?.http;
+    const calls: string[] = [];
+    H.proxy = async (url: string) => {
+      calls.push(url);
+      if (url.includes("a.example")) return fakeResponse({ status: 429, ok: false, body: "too many" });
+      return fakeResponse({ status: 200, body: "ok" });
+    };
+    const a1: any = await http("https://a.example/1", { method: "GET" });
+    expect(a1.status).toBe(429);
+    // 其它 host 不受 A 冷却影响,正常打上游
+    const b1: any = await http("https://b.example/1", { method: "GET" });
+    expect(b1).toMatchObject({ ok: true, status: 200 });
+    // b 的成功不能清掉 A 的冷却:再次请求 A 应快速失败,不打上游
+    const a2: any = await http("https://a.example/2", { method: "GET" });
+    expect(a2.status).toBe(429);
+    expect(String(a2.error)).toMatch(/冷却/);
+    expect(calls.filter((u) => u.includes("a.example")).length).toBe(1);
+    const sa = getPluginHttp429Stats().find((s) => s.pluginId === id && s.host === "a.example");
+    expect(sa?.rateLimited).toBe(1);
+    expect(sa?.cooldownFastFails).toBeGreaterThanOrEqual(1);
+    // 冷却到期后 A 成功 → 只清 A 的退避,后续可正常请求
+    await new Promise((r) => setTimeout(r, 120));
+    H.proxy = async () => fakeResponse({ status: 200, body: "ok" });
+    const a3: any = await http("https://a.example/3", { method: "GET" });
+    expect(a3).toMatchObject({ ok: true, status: 200 });
+    const saAfter = getPluginHttp429Stats().find((s) => s.pluginId === id && s.host === "a.example");
+    expect(saAfter?.recovered).toBe(1);
+    expect(saAfter?.strikes).toBe(0);
+  });
+
+  it("后台任务按 host 串行节流,前台调用不节流(2026-12-24)", async () => {
+    const prevBg = process.env.MF_PLUGIN_HTTP_BG_MIN_INTERVAL_MS;
+    process.env.MF_PLUGIN_HTTP_BG_MIN_INTERVAL_MS = "50";
+    const root = freshRoot("bgpace");
+    const id = "http-bg-pace-kit";
+    const json = { ...MANIFEST, id, name: "HTTP BG Pace Kit" };
+    writePlugin(path.join(root, id), KIT_JS.replace(PLUG_ID, id), json);
+    try {
+      expect(await discoverExternalPlugins(APP, root)).toBe(1);
+    } finally {
+      if (prevBg === undefined) delete process.env.MF_PLUGIN_HTTP_BG_MIN_INTERVAL_MS;
+      else process.env.MF_PLUGIN_HTTP_BG_MIN_INTERVAL_MS = prevBg;
+    }
+    const http: any = (pluginSandboxes.get(id) as any)?.env?.http;
+    H.proxy = async () => fakeResponse({ status: 200, body: "{}" });
+    const t0 = Date.now();
+    await runAsBackgroundTask("auto-match", () =>
+      Promise.all([
+        http("https://bg.example/a", { method: "GET" }),
+        http("https://bg.example/b", { method: "GET" }),
+        http("https://bg.example/c", { method: "GET" }),
+      ]),
+    );
+    expect(Date.now() - t0).toBeGreaterThanOrEqual(90);
+    const t1 = Date.now();
+    await Promise.all([
+      http("https://fg.example/a", { method: "GET" }),
+      http("https://fg.example/b", { method: "GET" }),
+      http("https://fg.example/c", { method: "GET" }),
+    ]);
+    expect(Date.now() - t1).toBeLessThan(100);
   });
 
   it("超时按接口细分:搜索/歌词类显式超时封顶 12s,未传默认 10s;其它接口保持 20s/显式值", async () => {

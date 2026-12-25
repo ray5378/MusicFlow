@@ -3,7 +3,7 @@
 // 路由（手动建任务 / 重试）与定时洗版调度器（upgradeScheduler）共用同一条
 // 「逐片 runBatchJob + hasMore 续片 + AbortController」语义，抽到 service 层避免
 // routes 被非 HTTP 模块反向 import。
-import { runBatchJob } from "../../batch/runner.js";
+import { runBatchJob, closeBatchSession } from "../../batch/runner.js";
 import { sleepBetweenBatch, ensureBaseBatchLimit } from "../plugin/batchPacer.js";
 import { createLogger } from "../../utils/logger.js";
 import { sqlite } from "../../db/index.js";
@@ -54,6 +54,8 @@ export function startFetchJob(jobId: string): void {
   void (async () => {
     // drain 被请求后必须在循环退出处补全终态与未开始条目（详见 finalizeDrainedFetchJob）。
     let drained = false;
+    // 同一 fetch 任务的各分片复用同一个常驻子进程(避免每片重新 bootstrap DB/插件)。
+    const sessionKey = `fetch:${jobId}`;
     try {
       let chunk = 0;
       for (;;) {
@@ -63,6 +65,7 @@ export function startFetchJob(jobId: string): void {
         const r = await runBatchJob("fetch", { jobId, chunk }, {
           signal: hard.signal,
           drainSignal: drain.signal,
+          sessionKey,
         });
         // 子进程按 drain 语义收尾（在途走完、未开始的不再开始）后返回；此时必须停链。
         if (drain.signal.aborted) { drained = true; break; }
@@ -78,6 +81,8 @@ export function startFetchJob(jobId: string): void {
       });
       log.error("fetch 任务失败", { jobId, err: String(e?.message || e) });
     } finally {
+      // 先回收常驻子进程(幂等):任务结束/异常都不留空闲子进程。
+      closeBatchSession(sessionKey);
       // 排空收尾 / 完全停止收尾：任务记录补全（未开始项补写 cancelled）+ 落 cancelled 终态。
       // 必须在 maybeContinue*/autoScanAfterJob 之前完成，让它们看到正确的终态。
       // 完全停止（hard abort）优先于排空（两者同时 abort 时按「用户完全停止」记终态说明）：

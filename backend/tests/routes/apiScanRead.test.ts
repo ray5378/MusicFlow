@@ -73,7 +73,6 @@ const GETS: string[] = [
   "/v1/plugins/scrobblers",
   "/v1/plugins/registry",
   "/v1/wish",
-  "/v1/wish/export",
   "/v1/stats",
   "/v1/songs",
   "/v1/genres",

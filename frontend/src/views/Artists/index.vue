@@ -43,20 +43,28 @@
     </div>
     <div class="artist-grid virt-grid" v-if="isLocalMode" ref="gridEl" v-loading="loading" :style="{ height: frameHeight }">
       <template v-for="g in gridViews" :key="g.item ? g.item.id : 'ph-' + g.idx">
-      <div
+      <PlaylistCard
         v-if="g.item"
-        class="artist-card fnos-card-sheen"
+        class="artist-card"
+        variant="artist"
         :style="cardStyle(g.idx)"
+        :cover-src="g.item.coverArt ? coverUrl(g.item.coverArt) : ''"
+        :title="g.item.name"
+        :subtitle="formatAlbumCount(g.item.albumCount)"
+        ph-icon="User"
+        lazy-cover
+        :play-action="() => playAr(g.item)"
+        :play-label="t('artists.play', { name: g.item.name })"
+        @open="open(g.item)"
         @contextmenu="openContextMenu($event, artistActions(g.item), g.item.name, formatAlbumCount(g.item.albumCount))"
         v-longpress="() => openActionSheet(artistActions(g.item), g.item.name, formatAlbumCount(g.item.albumCount))"
       >
-        <div class="artist-avatar mf-coverwrap" @click="open(g.item)">
-          <img v-if="g.item.coverArt" :src="coverUrl(g.item.coverArt)" loading="lazy" decoding="async" fetchpriority="low" />
-          <div v-else class="avatar-placeholder"><MfIcon name="User" :size="48"  /></div>
-          <el-tooltip v-if="g.item.scrapeMissing" :content="t('artists.missingTooltip')" placement="top">
+        <template v-if="g.item.scrapeMissing" #cover-start>
+          <el-tooltip :content="t('artists.missingTooltip')" placement="top">
             <el-tag size="small" type="warning" class="missing-tag">{{ t('artists.missingInfo') }}</el-tag>
           </el-tooltip>
-          <CoverPlay size="md" :label="t('artists.play', { name: g.item.name })" :action="() => playAr(g.item)" />
+        </template>
+        <template #cover-overlay>
           <button
             class="card-fav-btn"
             :class="{ active: fav.isArtistFavorite(g.item.id) }"
@@ -65,15 +73,9 @@
           >
             <MfIcon name="Heart" :filled="fav.isArtistFavorite(g.item.id)" :size="16" />
           </button>
-        </div>
-        <div class="artist-name" @click="open(g.item)">{{ g.item.name }}</div>
-        <div class="artist-meta" @click="open(g.item)">{{ formatAlbumCount(g.item.albumCount) }}</div>
-      </div>
-      <div v-else class="artist-card is-placeholder" :style="cardStyle(g.idx)">
-        <div class="artist-avatar ph-avatar"></div>
-        <div class="artist-name ph-bar"></div>
-        <div class="artist-meta ph-bar short"></div>
-      </div>
+        </template>
+      </PlaylistCard>
+      <PlaylistCard v-else class="artist-card" variant="artist" placeholder ph-icon="User" :style="cardStyle(g.idx)" />
       </template>
     </div>
 
@@ -89,16 +91,23 @@
           <span class="agg-meta">{{ t('artists.aggMeta') }}</span>
         </div>
         <div class="artist-grid" v-loading="aggregateSearching">
-          <div class="artist-card fnos-card-sheen" v-for="(item, i) in aggregateItems" :key="item.providerId + ':' + item.source + ':' + item.id">
-            <div class="artist-avatar mf-coverwrap" @click="openRemote(item)">
-              <img v-if="item.avatar" :src="item.avatar" loading="lazy" decoding="async" fetchpriority="low" referrerpolicy="no-referrer" />
-              <div v-else class="avatar-placeholder"><MfIcon name="User" :size="48" /></div>
+          <PlaylistCard
+            v-for="(item, i) in aggregateItems"
+            :key="item.providerId + ':' + item.source + ':' + item.id"
+            class="artist-card"
+            variant="artist"
+            :cover-src="item.avatar || ''"
+            :title="item.name"
+            :subtitle="formatRemoteMeta(item)"
+            ph-icon="User"
+            :play-action="() => playRemoteAr(item)"
+            :play-label="t('artists.play', { name: item.name })"
+            @open="openRemote(item)"
+          >
+            <template #cover-start>
               <span class="remote-source-tag">{{ item.providerName ? item.providerName + "·" : "" }}{{ item.platformLabel }}</span>
-              <CoverPlay size="md" :label="t('artists.play', { name: item.name })" :action="() => playRemoteAr(item)" />
-            </div>
-            <div class="artist-name" @click="openRemote(item)">{{ item.name }}</div>
-            <div class="artist-meta" @click="openRemote(item)">{{ formatRemoteMeta(item) }}</div>
-          </div>
+            </template>
+          </PlaylistCard>
         </div>
       </template>
 
@@ -118,16 +127,23 @@
         <p>{{ searchQuery.trim() ? t('artists.noResult') : t('artists.remoteHint', { provider: currentProviderName }) }}</p>
       </div>
       <div v-else class="artist-grid">
-        <div class="artist-card fnos-card-sheen" v-for="(item, i) in remoteItems" :key="i">
-          <div class="artist-avatar mf-coverwrap" @click="openRemote(item)">
-            <img v-if="item.avatar" :src="item.avatar" loading="lazy" decoding="async" fetchpriority="low" referrerpolicy="no-referrer" />
-            <div v-else class="avatar-placeholder"><MfIcon name="User" :size="48" /></div>
+        <PlaylistCard
+          v-for="(item, i) in remoteItems"
+          :key="i"
+          class="artist-card"
+          variant="artist"
+          :cover-src="item.avatar || ''"
+          :title="item.name"
+          :subtitle="formatRemoteMeta(item)"
+          ph-icon="User"
+          :play-action="() => playRemoteAr(item)"
+          :play-label="t('artists.play', { name: item.name })"
+          @open="openRemote(item)"
+        >
+          <template #cover-start>
             <span class="remote-source-tag">{{ item.platformLabel }}</span>
-            <CoverPlay size="md" :label="t('artists.play', { name: item.name })" :action="() => playRemoteAr(item)" />
-          </div>
-          <div class="artist-name" @click="openRemote(item)">{{ item.name }}</div>
-          <div class="artist-meta" @click="openRemote(item)">{{ formatRemoteMeta(item) }}</div>
-        </div>
+          </template>
+        </PlaylistCard>
       </div>
 
       <!-- 远程艺术家详情:点击卡片 → 按名字搜歌预览(仅展示+播放,无导入) -->
@@ -146,7 +162,7 @@ import { ref, computed, watch, nextTick, onMounted, onUnmounted } from "vue";
 import { useRouter } from "vue-router";
 import { useI18n } from "vue-i18n";
 import { ElMessage } from "element-plus";
-import CoverPlay from "@/components/CoverPlay.vue";
+import PlaylistCard from "@/components/PlaylistCard.vue";
 import RemoteDetailDialog from "@/components/RemoteDetailDialog.vue";
 import { useItemActions } from "@/composables/useItemActions";
 import { usePlayContent } from "@/composables/usePlayContent";
@@ -394,44 +410,14 @@ onUnmounted(() => {
 // 本地网格窗口化:固定高度 spacer + 绝对定位虚拟卡片;`.artist-grid`(远程结果)仍走自动 grid。
 .artist-grid.virt-grid { display: block; position: relative; width: 100%; }
 .artist-grid.virt-grid .artist-card { box-sizing: border-box; }
-.artist-card.is-placeholder {
-  cursor: default;
-  .ph-avatar { width: 120px; height: 120px; border-radius: 50%; margin: 0 auto 12px; background: linear-gradient(90deg, var(--mf-fill-2) 25%, var(--mf-fill-3) 37%, var(--mf-fill-2) 63%); background-size: 400% 100%; animation: mf-ph 1.2s ease-in-out infinite; }
-  .ph-bar { display: block; height: 12px; margin: 5px auto 0; width: 55%; border-radius: 6px; background: var(--mf-fill-3);
-    &.short { width: 40%; }
-  }
-}
-@keyframes mf-ph { 0% { background-position: 100% 0; } 100% { background-position: 0 0; } }
-.artist-card {
-  cursor: pointer; text-align: center; padding: 16px 12px;
-  border-radius: var(--fnos-radius-lg);
-  background: var(--mf-fill-1);
-  border: 1px solid var(--mf-border-1);
-  transition: transform 0.22s ease, background 0.22s ease, box-shadow 0.22s ease;
-  animation: home-card-in 0.45s ease backwards;  /* backwards: 动画结束后回退到元素常态（无 transform 残留），both 会保持 translateY(0) 终态形成永久 stacking context，旧 Chromium 上可能穿透 fixed 弹窗 */
-  &:hover {
-    transform: translateY(-5px);
-    background: var(--mf-fill-3);
-    box-shadow: 0 14px 34px rgba(0,0,0,0.4);
-  }
-  &:active { transform: translateY(-2px) scale(0.98); }
-  .artist-avatar { position: relative; width: 120px; height: 120px; border-radius: 50%; overflow: hidden; margin: 0 auto 12px; box-shadow: 0 4px 16px rgba(0,0,0,0.35);
-    img { width: 100%; height: 100%; object-fit: cover; transition: transform 0.45s ease; }
-    .avatar-placeholder { width: 100%; height: 100%; background: var(--mf-fill-2); display: flex; align-items: center; justify-content: center; color: var(--fnos-text-muted); border-radius: 50%; }
-    .missing-tag { position: absolute; top: 4px; right: 4px; }
-  }
-  &:hover .artist-avatar img { transform: scale(1.06); }
-  .artist-name { font-weight: 600; font-size: 14px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--fnos-text-primary); transition: color 0.18s ease; }
-  .artist-name:hover { color: var(--mf-red-text); }
-  .artist-meta { font-size: 12px; color: var(--fnos-text-tertiary); margin-top: 5px; min-height: 16px; }
-}
+.missing-tag { position: absolute; top: 4px; right: 4px; z-index: 2; }
 .search-label { font-size: 14px; color: var(--fnos-text-secondary); margin-right: 2px; white-space: nowrap; }
 .remote-results {
   .remote-empty { display: flex; flex-direction: column; align-items: center; gap: 8px; padding: 60px 0; color: var(--fnos-text-tertiary); font-size: 13px; }
   .remote-source-tag {
     position: absolute; top: 6px; right: 6px; z-index: 2;
     padding: 2px 8px; border-radius: 6px; font-size: 11px;
-    background: rgba(0,0,0,0.55); color: #fff; backdrop-filter: blur(4px);
+    background: var(--mf-scrim); color: var(--mf-on-media); backdrop-filter: blur(4px);
   }
 }
 /* 聚合模式分节标题栏 */
@@ -443,19 +429,11 @@ onUnmounted(() => {
     .agg-meta { font-size: 12px; color: var(--fnos-text-tertiary); }
   }
 }
-@keyframes home-card-in {
-  from { opacity: 0; transform: translateY(14px); }
-  to   { opacity: 1; transform: translateY(0); }
-}
-
 @media (max-width: 768px) {
   .artists-page { padding: 20px 16px; }
   .page-header { flex-direction: column; align-items: flex-start; }
   .header-actions { width: 100%; }
   .header-actions .el-input { width: 100% !important; flex: 1; }
   .artist-grid { grid-template-columns: repeat(2, 1fr); gap: 14px; }
-  .artist-card { padding: 12px 8px; }
-  .artist-card .artist-avatar { width: 100%; max-width: 160px; aspect-ratio: 1; height: auto; }
-  .artist-card .artist-name { font-size: 13px; }
 }
 </style>

@@ -22,17 +22,22 @@
     </div>
     <div class="album-grid virt-grid" v-if="isLocalMode" ref="gridEl" v-loading="loading" :style="{ height: frameHeight }">
       <template v-for="g in gridViews" :key="g.item ? g.item.id : 'ph-' + g.idx">
-      <div
+      <PlaylistCard
         v-if="g.item"
-        class="album-card fnos-card-sheen"
-        :style="[cardStyle(g.idx), { '--stagger': g.idx }]"
+        class="album-card"
+        :style="cardStyle(g.idx)"
+        :cover-src="g.item.coverArt ? coverUrl(g.item.coverArt) : ''"
+        :title="g.item.name"
+        :subtitle="albumMeta(g.item)"
+        ph-icon="Disc3"
+        lazy-cover
+        :play-action="() => playAl(g.item)"
+        :play-label="t('albums.play', { name: g.item.name })"
+        @open="open(g.item)"
         @contextmenu="openContextMenu($event, albumActions(g.item), g.item.name, albumMeta(g.item))"
         v-longpress="() => openActionSheet(albumActions(g.item), g.item.name, albumMeta(g.item))"
       >
-        <div class="album-cover mf-coverwrap" @click="open(g.item)">
-          <img v-if="g.item.coverArt" :src="coverUrl(g.item.coverArt)" loading="lazy" decoding="async" fetchpriority="low" />
-          <div v-else class="cover-placeholder"><MfIcon name="Disc3" :size="48"  /></div>
-          <CoverPlay size="md" :label="t('albums.play', { name: g.item.name })" :action="() => playAl(g.item)" />
+        <template #cover-overlay>
           <button
             class="card-fav-btn"
             :class="{ active: fav.isAlbumFavorite(g.item.id) }"
@@ -41,17 +46,9 @@
           >
             <MfIcon name="Heart" :filled="fav.isAlbumFavorite(g.item.id)" :size="16" />
           </button>
-        </div>
-        <div class="album-info" @click="open(g.item)">
-          <div class="album-name">{{ g.item.name }}</div>
-          <div class="album-artist">{{ g.item.artist }}</div>
-          <div class="album-meta">{{ g.item.year || '' }} {{ t('albums.songCount', { count: g.item.songCount }) }}</div>
-        </div>
-      </div>
-      <div v-else class="album-card is-placeholder" :style="cardStyle(g.idx)">
-        <div class="album-cover ph-cover"></div>
-        <div class="album-placeholder"><span class="ph-bar"></span><span class="ph-bar short"></span></div>
-      </div>
+        </template>
+      </PlaylistCard>
+      <PlaylistCard v-else class="album-card" placeholder ph-icon="Disc3" :style="cardStyle(g.idx)" />
       </template>
     </div>
 
@@ -67,27 +64,32 @@
           <span class="agg-meta">{{ t('albums.aggMeta') }}</span>
         </div>
         <div class="album-grid" v-loading="aggregateSearching">
-          <div class="album-card fnos-card-sheen" v-for="(item, i) in aggregateItems" :key="item.providerId + ':' + item.source + ':' + item.id">
-            <div class="album-cover mf-coverwrap" @click="openRemote(item)">
-              <img v-if="item.cover" :src="item.cover" loading="lazy" decoding="async" fetchpriority="low" referrerpolicy="no-referrer" />
-              <div v-else class="cover-placeholder"><MfIcon name="Disc3" :size="48" /></div>
+          <PlaylistCard
+            v-for="(item, i) in aggregateItems"
+            :key="item.providerId + ':' + item.source + ':' + item.id"
+            class="album-card"
+            :cover-src="item.cover || ''"
+            :title="item.name"
+            :subtitle="remoteAlbumMeta(item)"
+            ph-icon="Disc3"
+            :play-action="() => playRemoteAl(item)"
+            :play-label="t('albums.play', { name: item.name })"
+            @open="openRemote(item)"
+          >
+            <template #cover-start>
               <span class="remote-source-tag">{{ item.providerName ? item.providerName + "·" : "" }}{{ item.platformLabel }}</span>
-              <CoverPlay size="md" :label="t('albums.play', { name: item.name })" :action="() => playRemoteAl(item)" />
-            </div>
-            <div class="album-info" @click="openRemote(item)">
-              <div class="album-name">{{ item.name }}</div>
-              <div class="album-artist">{{ item.artist }}</div>
-              <div class="album-meta">{{ item.year || "" }} {{ item.trackCount ? t('albums.songCount', { count: item.trackCount }) : "" }}</div>
-            </div>
-            <el-button
-              class="remote-import-btn"
-              size="small"
-              type="primary"
-              :loading="importingId === item.source + ':' + item.id"
-              :disabled="item._imported"
-              @click="importAlbum(item, item.providerId)"
-            >{{ item._imported ? t('albums.inLibrary') : t('albums.addLibrary') }}</el-button>
-          </div>
+            </template>
+            <template #corner>
+              <el-button
+                class="remote-import-btn"
+                size="small"
+                type="primary"
+                :loading="importingId === item.source + ':' + item.id"
+                :disabled="item._imported"
+                @click.stop="importAlbum(item, item.providerId)"
+              >{{ item._imported ? t('albums.inLibrary') : t('albums.addLibrary') }}</el-button>
+            </template>
+          </PlaylistCard>
         </div>
       </template>
 
@@ -108,27 +110,32 @@
         <p>{{ searchQuery.trim() ? t('albums.noResult') : t('albums.remoteHint', { provider: currentProviderName }) }}</p>
       </div>
       <div v-else class="album-grid">
-        <div class="album-card fnos-card-sheen" v-for="(item, i) in remoteItems" :key="i">
-          <div class="album-cover mf-coverwrap" @click="openRemote(item)">
-            <img v-if="item.cover" :src="item.cover" loading="lazy" decoding="async" fetchpriority="low" referrerpolicy="no-referrer" />
-            <div v-else class="cover-placeholder"><MfIcon name="Disc3" :size="48" /></div>
+        <PlaylistCard
+          v-for="(item, i) in remoteItems"
+          :key="i"
+          class="album-card"
+          :cover-src="item.cover || ''"
+          :title="item.name"
+          :subtitle="remoteAlbumMeta(item)"
+          ph-icon="Disc3"
+          :play-action="() => playRemoteAl(item)"
+          :play-label="t('albums.play', { name: item.name })"
+          @open="openRemote(item)"
+        >
+          <template #cover-start>
             <span class="remote-source-tag">{{ item.platformLabel }}</span>
-            <CoverPlay size="md" :label="t('albums.play', { name: item.name })" :action="() => playRemoteAl(item)" />
-          </div>
-          <div class="album-info" @click="openRemote(item)">
-            <div class="album-name">{{ item.name }}</div>
-            <div class="album-artist">{{ item.artist }}</div>
-            <div class="album-meta">{{ item.year || "" }} {{ item.trackCount ? t('albums.songCount', { count: item.trackCount }) : "" }}</div>
-          </div>
-          <el-button
-            class="remote-import-btn"
-            size="small"
-            type="primary"
-            :loading="importingId === item.source + ':' + item.id"
-            :disabled="item._imported"
-            @click="importAlbum(item)"
-          >{{ item._imported ? t('albums.inLibrary') : t('albums.addLibrary') }}</el-button>
-        </div>
+          </template>
+          <template #corner>
+            <el-button
+              class="remote-import-btn"
+              size="small"
+              type="primary"
+              :loading="importingId === item.source + ':' + item.id"
+              :disabled="item._imported"
+              @click.stop="importAlbum(item)"
+            >{{ item._imported ? t('albums.inLibrary') : t('albums.addLibrary') }}</el-button>
+          </template>
+        </PlaylistCard>
       </div>
 
       <!-- 远程专辑详情:点击卡片 → 预览专辑歌曲(未入库也可播放/加入库) -->
@@ -148,7 +155,7 @@ import { ref, computed, watch, nextTick, onMounted } from "vue";
 import { useRouter } from "vue-router";
 import { useI18n } from "vue-i18n";
 import { ElMessage } from "element-plus";
-import CoverPlay from "@/components/CoverPlay.vue";
+import PlaylistCard from "@/components/PlaylistCard.vue";
 import RemoteDetailDialog from "@/components/RemoteDetailDialog.vue";
 import { useItemActions } from "@/composables/useItemActions";
 import { usePlayContent } from "@/composables/usePlayContent";
@@ -182,6 +189,11 @@ function open(album: any) {
 }
 function albumMeta(album: any) {
   return [album.artist, album.year, album.songCount ? t('albums.songCount', { count: album.songCount }) : ""]
+    .filter(Boolean)
+    .join(" · ");
+}
+function remoteAlbumMeta(item: any) {
+  return [item.artist, item.year, item.trackCount ? t('albums.songCount', { count: item.trackCount }) : ""]
     .filter(Boolean)
     .join(" · ");
 }
@@ -290,7 +302,7 @@ watch(cardGrid.total, (t) => { if (t > 0) cardGrid.recomputeGrid(); });
   .remote-source-tag {
     position: absolute; top: 8px; left: 8px; z-index: 2;
     padding: 2px 8px; border-radius: 6px; font-size: 11px;
-    background: rgba(0,0,0,0.55); color: #fff; backdrop-filter: blur(4px);
+    background: var(--mf-scrim); color: var(--mf-on-media); backdrop-filter: blur(4px);
   }
   .remote-import-btn { position: absolute; right: 8px; bottom: 8px; z-index: 2; }
 }
@@ -307,52 +319,11 @@ watch(cardGrid.total, (t) => { if (t > 0) cardGrid.recomputeGrid(); });
 // 本地网格窗口化:固定高度 spacer + 绝对定位虚拟卡片;`.album-grid`(远程结果)仍走自动 grid。
 .album-grid.virt-grid { display: block; position: relative; width: 100%; }
 .album-grid.virt-grid .album-card { box-sizing: border-box; }
-.album-card.is-placeholder {
-  cursor: default;
-  .ph-cover { aspect-ratio: 1; border-radius: var(--fnos-radius-lg); background: linear-gradient(90deg, var(--mf-fill-2) 25%, var(--mf-fill-3) 37%, var(--mf-fill-2) 63%); background-size: 400% 100%; animation: mf-ph 1.2s ease-in-out infinite; }
-  .album-placeholder { padding: 12px 14px 14px; display: flex; flex-direction: column; gap: 8px;
-    .ph-bar { height: 12px; width: 60%; border-radius: 6px; background: var(--mf-fill-3);
-      &.short { width: 40%; }
-    }
-  }
-}
-@keyframes mf-ph { 0% { background-position: 100% 0; } 100% { background-position: 0 0; } }
-.album-card {
-  cursor: pointer;
-  border-radius: var(--fnos-radius-lg);
-  overflow: hidden;
-  background: var(--mf-fill-1);
-  border: 1px solid var(--mf-border-1);
-  transition: transform 0.22s ease, background 0.22s ease, box-shadow 0.22s ease;
-  animation: home-card-in 0.45s ease backwards;  /* backwards: 动画结束后回退到元素常态（无 transform 残留），both 会保持 translateY(0) 终态形成永久 stacking context，旧 Chromium 上可能穿透 fixed 弹窗 */
-  animation-delay: min(calc(var(--stagger, 0) * 0.03s), 0.6s);
-  &:hover { transform: translateY(-5px); background: var(--mf-fill-3); box-shadow: 0 14px 34px rgba(0,0,0,0.4); }
-  &:active { transform: translateY(-2px) scale(0.98); }
-  .album-cover { aspect-ratio: 1; overflow: hidden; position: relative;
-    img { width: 100%; height: 100%; object-fit: cover; transition: transform 0.45s ease; }
-    .cover-placeholder { width: 100%; height: 100%; background: var(--mf-fill-2); display: flex; align-items: center; justify-content: center; color: var(--fnos-text-muted); }
-  }
-  &:hover .album-cover img { transform: scale(1.05); }
-  .album-info:hover .album-name { color: var(--mf-red-text); }
-  .album-info { padding: 12px 14px 14px;
-    .album-name { font-weight: 500; font-size: 14px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--fnos-text-primary); transition: color 0.18s ease; }
-    .album-artist { font-size: 12px; color: var(--fnos-text-tertiary); margin-top: 4px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-    .album-meta { font-size: 11px; color: var(--fnos-text-muted); margin-top: 2px; }
-  }
-}
-@keyframes home-card-in {
-  from { opacity: 0; transform: translateY(14px); }
-  to   { opacity: 1; transform: translateY(0); }
-}
 
 @media (max-width: 768px) {
   .albums-page { padding: 20px 16px; }
   .page-header { flex-direction: column; align-items: flex-start; }
   .page-header .el-input { width: 100% !important; flex: 1; }
   .album-grid { grid-template-columns: repeat(2, 1fr); gap: 14px; }
-  .album-card .album-info { padding: 10px 10px 12px; }
-  .album-card .album-info .album-name { font-size: 13px; }
-  /* 移动端只保留专辑名 + 艺术家，年份/曲目数收进长按面板 */
-  .album-card .album-info .album-meta { display: none; }
 }
 </style>

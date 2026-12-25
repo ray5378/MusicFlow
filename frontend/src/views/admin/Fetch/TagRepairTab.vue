@@ -833,7 +833,7 @@ defineExpose({ refresh });
 .source-bar-fill {
   height: 100%;
   border-radius: 5px;
-  background: var(--fnos-primary, #409eff);
+  background: var(--fnos-primary);
   transition: width 0.3s ease;
 }
 .source-count {

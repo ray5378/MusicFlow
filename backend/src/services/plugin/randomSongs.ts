@@ -15,6 +15,8 @@ import { EventEmitter } from "events";
 import { sqlite } from "../../db/index.js";
 import { pickDailyRotatedCover } from "../playlistCover.js";
 import { createLogger } from "../../utils/logger.js";
+import { isSqliteBusyError, withSqliteBusyRetry } from "../../utils/sqliteBusy.js";
+import { isBatchBusy, waitForBatchIdle } from "./batchPacer.js";
 import type { PluginManifest } from "../../plugins/types.js";
 import { SCHEDULE_FIELDS } from "./scheduleFields.js";
 import { smartShuffleApi } from "../pluginAccess.js";
@@ -259,7 +261,7 @@ function pickRandomPlayableSongs(
  */
 export function generateRandomSongsForUser(
   userId: string,
-  opts?: { count?: number; force?: boolean; emit?: boolean },
+  opts?: { count?: number; force?: boolean; emit?: boolean; throwOnBusy?: boolean; _retryAttempt?: number },
 ): { total: number; skipped: boolean } | null {
   const uid = String(userId || "").trim();
   if (!uid) return null;
@@ -350,10 +352,18 @@ export function generateRandomSongsForUser(
           .run(PLAYLIST_NAME, uid, comment, null, RANDOM_PLAYLIST_ID, now, physicalId);
       }
       sqlite.prepare("DELETE FROM playlist_songs WHERE playlist_id = ?").run(physicalId);
-      const insert = sqlite.prepare(
-        "INSERT INTO playlist_songs (playlist_id, song_id, position, playable, created_at) VALUES (?, ?, ?, 1, ?)",
-      );
-      ordered.forEach((sid, pos) => insert.run(physicalId, sid, pos, now));
+      // 分块多行 INSERT(每块 100 首):保持单事务原子性,同时减少逐首 prepare/run 开销,
+      // 缩短写锁持有时间(2026-12-24 SQLite 并发优化)。
+      const INSERT_CHUNK = 100;
+      for (let off = 0; off < ordered.length; off += INSERT_CHUNK) {
+        const chunk = ordered.slice(off, off + INSERT_CHUNK);
+        const ph = chunk.map(() => "(?, ?, ?, 1, ?)").join(",");
+        const args: any[] = [];
+        chunk.forEach((sid, j) => args.push(physicalId, sid, off + j, now));
+        sqlite
+          .prepare(`INSERT INTO playlist_songs (playlist_id, song_id, position, playable, created_at) VALUES ${ph}`)
+          .run(...args);
+      }
       sqlite
         .prepare("UPDATE playlists SET song_count = ?, duration = ? WHERE id = ?")
         .run(ordered.length, totalDuration, physicalId);
@@ -382,6 +392,21 @@ export function generateRandomSongsForUser(
     }
     return { total: ordered.length, skipped: false };
   } catch (e: any) {
+    // SQLITE_BUSY:异步上层会重试;同步调用方(定时/惰性刷新)安排一次后台延迟重试,
+    // 不立即把歌单标 failed(2026-12-24 SQLite 并发优化)。
+    if (isSqliteBusyError(e)) {
+      if (opts?.throwOnBusy) throw e;
+      const attempt = opts?._retryAttempt ?? 0;
+      if (attempt < 2) {
+        const delay = 100 * Math.pow(3, attempt) + Math.floor(Math.random() * 50);
+        log.warn("generateForUser 遇到 SQLITE_BUSY，安排后台重试", { userId: uid, attempt: attempt + 1, delay });
+        const timer = setTimeout(() => {
+          try { generateRandomSongsForUser(uid, { ...opts, _retryAttempt: attempt + 1 }); } catch { /* ignore */ }
+        }, delay);
+        if (typeof (timer as any).unref === "function") (timer as any).unref();
+        return null;
+      }
+    }
     markUserPlaylistState(RANDOM_PLAYLIST_ID, uid, {
       status: "failed",
       completedAt: new Date().toISOString(),
@@ -419,7 +444,26 @@ export function generateRandomSongsPlaylist(
  * 惰性刷新:距上次生成超过 refreshMinutes 时立即重建(同步、轻量,毫秒级)。
  * 供 OpenSubsonic getPlaylist 读取钩子 + 定时器调用。返回是否触发了重建。
  */
+let randomRefreshRetryTimer: ReturnType<typeof setTimeout> | null = null;
+/** 批量任务忙时:随机歌曲周期/惰性刷新延后执行(合并重复触发)。 */
+function scheduleRandomRefreshRetry(delayMs = 1200): void {
+  if (randomRefreshRetryTimer) return;
+  randomRefreshRetryTimer = setTimeout(() => {
+    randomRefreshRetryTimer = null;
+    try {
+      maybeRefreshRandomSongs();
+    } catch (e: any) {
+      log.warn("随机歌曲延后刷新失败", { err: e?.message || e });
+    }
+  }, delayMs + Math.floor(Math.random() * 300));
+  if (typeof (randomRefreshRetryTimer as any).unref === "function") (randomRefreshRetryTimer as any).unref();
+}
+
 export function maybeRefreshRandomSongs(userId?: string | null): boolean {
+  if (isBatchBusy()) {
+    scheduleRandomRefreshRetry();
+    return false;
+  }
   const target = String(userId || "").trim();
   const ids = target ? [target] : listActiveUserIds();
   let refreshed = false;
@@ -434,6 +478,11 @@ export function maybeRefreshRandomSongs(userId?: string | null): boolean {
 /** 插件 runDailyJob 入口(定时/手动刷新,永不抛错)。 */
 export function runRandomSongsJob(opts?: { force?: boolean; count?: number }): string | null {
   try {
+    if (isBatchBusy()) {
+      log.info("批量任务进行中，随机歌曲刷新延后执行");
+      scheduleRandomRefreshRetry();
+      return null;
+    }
     migrateLegacySharedFixedRows();
     const users = listActiveUserIds();
     if (users.length === 0) return null;
@@ -460,6 +509,9 @@ let refreshTimer: ReturnType<typeof setTimeout> | null = null;
 export function startRandomSongsAutoRefresh(): void {
   if (refreshTimer) clearTimeout(refreshTimer);
   const { refreshMinutes } = getRandomSongsConfig();
+  // 加 0~15s 抖动:避免周期刷新恰好撞上整点/半点的批量任务(2026-12-24)。
+  const jitterMs = process.env.NODE_ENV === "test" ? 0 : Math.floor(Math.random() * 15_000);
+  const delay = refreshMinutes * 60_000 + jitterMs;
   refreshTimer = setTimeout(() => {
     try {
       maybeRefreshRandomSongs();
@@ -467,7 +519,7 @@ export function startRandomSongsAutoRefresh(): void {
       log.error("auto refresh error", { err: e?.message || e });
     }
     startRandomSongsAutoRefresh();
-  }, refreshMinutes * 60_000);
+  }, delay);
 }
 
 // ==================== Plugin (recommender, recommendPlaylist) ====================
@@ -588,7 +640,10 @@ export const randomSongsPlugin: any = {
     opts?: { logicalId?: string; force?: boolean; deadline?: number; visiting?: Set<string>; depth?: number },
   ) {
     if (opts?.logicalId && opts.logicalId !== RANDOM_PLAYLIST_ID) return null;
-    return generateRandomSongsForUser(userId, { force: opts?.force });
+    await waitForBatchIdle(600);
+    return withSqliteBusyRetry(`RANDOM-SONGS ${userId}`, () =>
+      generateRandomSongsForUser(userId, { force: opts?.force, throwOnBusy: true }),
+    );
   },
   isUserPlaylistFresh(logicalId: string, userId: string, nowMs?: number): boolean {
     if (logicalId !== RANDOM_PLAYLIST_ID) return false;

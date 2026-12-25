@@ -58,6 +58,7 @@ import { eq } from "drizzle-orm";
 import { db } from "../../db/index.js";
 import { songs } from "../../db/schema.js";
 import { createLogger } from "../../utils/logger.js";
+import { runAsBackgroundTask } from "../../utils/backgroundTaskContext.js";
 import { isNetworkSong, resolveNetworkInput, isWebDAVSourceSong } from "./networkInput.js";
 import { sniffMagic } from "../fetch/integrity.js";
 import { parseBuffer } from "music-metadata";
@@ -852,7 +853,13 @@ async function waitFillSettled(fill: MemFill, timeoutMs: number, signal?: AbortS
   }
 }
 
+// 后台预取上下文包裹:让宿主 HTTP 对预取链路的插件请求按 host 温和节流
+// (2026-12-24 限流治理 C),不影响前台播放/手动搜索。
 async function doPrefetch(songId: string, bucketId: string = DEFAULT_PREFETCH_BUCKET): Promise<void> {
+  return runAsBackgroundTask("prefetch", () => doPrefetchInner(songId, bucketId));
+}
+
+async function doPrefetchInner(songId: string, bucketId: string = DEFAULT_PREFETCH_BUCKET): Promise<void> {
   const queuedLive = findLiveEntry(songId);
   if (queuedLive && refreshEntry(queuedLive.entry)) {
     return; // 闸门 1（排队期间可能已被填上，命中续期）

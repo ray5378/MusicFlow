@@ -8,7 +8,7 @@ import crypto from "crypto";
 import { v4 as uuidv4 } from "uuid";
 import md5 from "md5";
 import { JWT_SECRET, getDataDir } from "../utils/env.js";
-import { createLogger } from "../utils/logger.js";
+import { createLogger, isBatchChildProcess } from "../utils/logger.js";
 import { ensureSongCountColumn } from "./songCountColumn.js";
 import { ensureStudyColumns } from "./studyColumns.js";
 import { ensureSmartShuffleColumns } from "./smartShuffleColumns.js";
@@ -1028,7 +1028,9 @@ export function initDatabase() {
   // initDatabase() guarantees the schema already exists.
   seedRegisteredPlugins();
 
-  log.info("Database initialized successfully");
+  // 批量任务子进程每次 bootstrap 都会走到这里;默认 info 会在分片任务中刷屏,
+  // 子进程降级 debug(排障时把日志等级切到 debug 仍可见),主进程保持 info。
+  (isBatchChildProcess() ? log.debug : log.info)("Database initialized successfully");
 }
 
 // 歌曲行类型回填(幂等,启动时调用):2026-11 之前扫描器入库不写 type,WebDAV 行
