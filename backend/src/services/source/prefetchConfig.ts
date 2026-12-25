@@ -1,12 +1,15 @@
-// ==================== 预取与完整性判官配置(core-prefetch 内置插件配置) ====================
+// ==================== 预取调度配置(core-prefetch 内置插件配置) ====================
 //
-// 2026-12-20 用户拍板:原「插件管理 → 媒体获取」页手写的预取/判官卡片**整张搬进**
+// 2026-12-20 用户拍板:原「插件管理 → 媒体获取」页手写的预取卡片**整张搬进**
 // 内置核心插件 core-prefetch(config-only)。本模块是唯一读取门面:
 //   - 配置真源 = plugins 表 core-prefetch 行的 config(JSON),插件管理页由
 //     manifest.configSchema 自动渲染表单,即存即生效;
 //   - 原 settings 表键 `prefetch.settings` 只在升级时一次性迁移(见 builtins.ts
 //     migrateLegacyPrefetchSettings),之后不再读写(常量保留供迁移/测试引用);
 //   - env 只在配置里缺该字段时兜底(兼容部署期注入)。
+//
+// 内容确定性判官（判官开关/阈值/起播前预检等待）已拆到独立内置插件
+// core-content-judge，配置门面见 services/contentJudge/config.ts。
 //
 // 边界:每个字段独立 clamp(单字段坏值/越界只回退那一个字段,不坏整包);
 // 整数字段四舍五入;PUT/PATCH 合并语义(只改带上来的字段,其余保持现值)。
@@ -41,18 +44,6 @@ export interface PrefetchSettings {
   entryTtlSec: number;
   /** 组内换源候选上限(0 = 关闭换源,判死即跳下一首)。 */
   maxAltSources: number;
-  /** 完整性判官总开关。 */
-  integrityEnabled: boolean;
-  /** metadata 真值路径判死线(秒):实际时长与曲库基准的绝对差超过这么多 ⇒ 判死。 */
-  integrityDeltaSec: number;
-  /** 码率推算路径判死线(秒):duration 缺失时按 字节×8÷码率 推算,近似值 ⇒ 独立放宽档。 */
-  integrityBitrateDeltaSec: number;
-  /** 音频文件的最小合理字节数(KB,低于此判 too-small)。 */
-  minAudioKB: number;
-  /** 起播前完整性预检的等待上限(ms):judgePlayable 在「负缓存 unknown + 网络源 +
-   *  曲库 duration>0 + 判官开」时触发一次预取并**有界等**它的判官结论;判死 ⇒ 跳过。
-   *  0 = 关闭这一闸。超时 / 预取异常 / 仍判不出 ⇒ 一律放行(绝不卡住起播)。 */
-  precheckWaitMs: number;
 }
 
 interface NumSpec {
@@ -75,15 +66,6 @@ export const PREFETCH_NUM_SPECS: Record<string, NumSpec> = {
   stallSec: { min: 5, max: 300, def: 30, int: true },
   entryTtlSec: { min: 60, max: 3600, def: 1800, int: true },
   maxAltSources: { min: 0, max: 8, def: 3, int: true },
-  // 2026-12-20 用户拍板：判官时长绝对差默认值——元数据 15→8 秒，码率推算 80→15 秒。
-  integrityDeltaSec: { min: 1, max: 600, def: 8, int: true, env: "PREFETCH_INTEGRITY_DELTA_SEC" },
-  integrityBitrateDeltaSec: {
-    min: 5, max: 1800, def: 15, int: true, env: "PREFETCH_INTEGRITY_DELTA_SEC_BITRATE",
-  },
-  minAudioKB: { min: 8, max: 4096, def: 64, int: true },
-  // 上界 9000 是硬约束:playCurrent 外层 withTimeout 是 10s,这一闸必须严格小于它
-  // (2026-10-21 240 事故 = playCurrent 被一次 await 永久占用)。env 兜底便于真机调参。
-  precheckWaitMs: { min: 0, max: 9000, def: 3000, int: true, env: "PREFETCH_PRECHECK_WAIT_MS" },
 };
 
 function clamp(n: number, spec: NumSpec): number {
@@ -121,11 +103,7 @@ export function getPrefetchSettings(): PrefetchSettings {
   for (const key of Object.keys(PREFETCH_NUM_SPECS)) {
     out[key] = resolveNum(key, saved[key]);
   }
-  // 判官总开关:配置布尔优先;无记录时 env PREFETCH_INTEGRITY_OFF=1 可整体关闭。
-  const integrityEnabled = typeof saved.integrityEnabled === "boolean"
-    ? saved.integrityEnabled
-    : process.env.PREFETCH_INTEGRITY_OFF !== "1";
-  return { ...(out as unknown as PrefetchSettings), integrityEnabled };
+  return out as unknown as PrefetchSettings;
 }
 
 /** 写入 core-prefetch 插件行 config(不存在则补种一行,强制 enabled=1)。 */
@@ -167,7 +145,6 @@ export function setPrefetchSettings(patch: unknown): PrefetchSettings {
   const cur = getPrefetchSettings();
   const p = (patch && typeof patch === "object" ? (patch as Record<string, unknown>) : {}) as Record<string, unknown>;
   const next: PrefetchSettings = { ...cur };
-  if (typeof p.integrityEnabled === "boolean") next.integrityEnabled = p.integrityEnabled;
   for (const [key, spec] of Object.entries(PREFETCH_NUM_SPECS)) {
     if (!(key in p)) continue;
     const n = Number((p as Record<string, unknown>)[key]);

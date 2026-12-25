@@ -20,7 +20,7 @@ import { getPreProbeScheduler } from "./preProbeScheduler.js";
 import { prefetchSong, prefetchUpcoming, releasePrefetchBucket } from "../source/prefetchCache.js";
 import { releaseSongMemStreams } from "../source/bufferedFetch.js";
 import { preheatNextOnDrain, resetDrainPreheat } from "./drainPreheat.js";
-import { getPrefetchSettings } from "../source/prefetchConfig.js";
+import { getContentJudgeSettings } from "../contentJudge/config.js";
 import { createGroupProtocolPlayer, getGroupStatus, hasOnlineMember, noteGroupSourcePending } from "../group/protocolPlayer.js";
 import { checkPlayTarget } from "../playTarget.js";
 import { getGroupManager } from "../group/index.js";
@@ -2531,9 +2531,9 @@ export class QueueController extends EventEmitter {
    *  所以这里复用 withTimeout:超时必然继续,且不新增任何无兜底的 await。 */
   private async precheckIntegrity(songId: string, songRow: any, bucketId?: string): Promise<"skip" | "play"> {
     try {
-      const cfg = getPrefetchSettings();
+      const cfg = getContentJudgeSettings();
       const waitMs = Math.max(0, Math.min(9000, Number(cfg.precheckWaitMs) || 0));
-      if (waitMs <= 0 || !cfg.integrityEnabled) return "play";
+      if (waitMs <= 0 || !cfg.enabled) return "play";
       // ① 负缓存:已有**确定**结论的不重复劳动 —— playable 直接放行(否则每首都要等
       //   一次预取,把起播白白拖慢 3s);unplayable 直接跳过(与 judgePlayable 尾巴同判)。
       //   只有 unknown / transient(弱信号的软失败)才值得在起播前再判一次。

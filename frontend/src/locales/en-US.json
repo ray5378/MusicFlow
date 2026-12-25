@@ -1506,6 +1506,7 @@
         "importGate": "Online imports/matches must hit title + artist + album + duration before being saved",
         "streamFallback": "Re-links to an alternative source on another platform when the original URL fails",
         "preProbe": "Scans ahead for playable sources so track switches never wait (pauses and reports on a queue-wide outage)",
+        "contentJudge": "Judges audio content determinism for playback/download/upgrade (fake-success pages, abnormal size, tag identity, duration and bitrate estimates)",
         "playerPage": "Declares player-page modules (clients / groups) without participating in playback resolution"
       },
       "group": {
@@ -1573,6 +1574,7 @@
         "importGate": "Import Match Gate",
         "streamFallback": "Stream Fallback",
         "preProbe": "Pre-probe",
+        "contentJudge": "Content Determinism Judge",
         "playerPage": "Player page modules"
       },
       "perm": {
@@ -1636,8 +1638,6 @@
         "qualityFloor": "Minimum quality tier",
         "minBitrateKbps": "Min bitrate (kbps)",
         "minBitrateKbpsHint": "Fallback floor: sources below this bitrate are rejected. Auto-best-quality and lossless-upgrade already handle quality, so keep this low - otherwise a song whose only sources are low-bitrate is skipped entirely.",
-        "durationToleranceSec": "Duration tolerance (sec)",
-        "durationToleranceSecHint": "Reject candidates whose duration deviates more than this from the library row. Default 10: a tight value (e.g. 3s) wrongly rejects live/remaster/alternate-edition sources. 0 = do not match by duration.",
         "minSampleRateHz": "Min sample rate (Hz)",
         "preferLossless": "Prefer lossless",
         "semantics": "Behaviour switches",

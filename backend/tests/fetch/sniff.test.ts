@@ -66,6 +66,14 @@ describe("sniffMagic 容器识别", () => {
     expect(sniffMagic(Buffer.from([0xff]))).toEqual(notAudio("unknown"));
   });
 
+  it("MPEG 裸帧须通过完整帧头校验：保留值/非法码率不再当 mp3（fail-closed）", () => {
+    expect(sniffMagic(Buffer.from([0xff, 0xff, 0xff, 0xff]))).toEqual(notAudio("unknown")); // 码率索引 15 非法
+    expect(sniffMagic(Buffer.from([0xff, 0xfb, 0x00, 0x00]))).toEqual(notAudio("unknown")); // 码率索引 0(free) 不认
+    expect(sniffMagic(Buffer.from([0xff, 0xfb, 0xf0, 0x00]))).toEqual(notAudio("unknown")); // 码率索引 15 非法
+    expect(sniffMagic(Buffer.from([0xff, 0xfb, 0x9c, 0x00]))).toEqual(notAudio("unknown")); // 采样率索引 3 保留
+    expect(sniffMagic(Buffer.from([0xff, 0xfb, 0x90, 0x00]))).toEqual(audio("mp3")); // 合法帧头
+  });
+
   it("超长缓冲（>64）在前 64 字节内无同步字 → 未知", () => {
     expect(sniffMagic(Buffer.alloc(100, 0x41))).toEqual(notAudio("unknown"));
   });

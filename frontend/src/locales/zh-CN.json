@@ -1506,6 +1506,7 @@
         "importGate": "导入命中门禁:在线导入/匹配须同时命中标题+歌手+专辑+时长才落库",
         "streamFallback": "播放原链失效时自动搜索其它平台的替代源换链播放",
         "preProbe": "提前扫描后续歌曲是否有可用音源,使切歌零等待(连续多首无源时暂停并提示)",
+        "contentJudge": "对播放/下载/洗版取到的音频统一做内容确定性判定(假成功/体积异常/标签身份/时长与码率推算)",
         "playerPage": "为播放器页声明模块(客户端 / 群组),不参与播放解析"
       },
       "group": {
@@ -1573,6 +1574,7 @@
         "importGate": "导入命中门禁",
         "streamFallback": "换源兜底",
         "preProbe": "预探测",
+        "contentJudge": "内容确定性判官",
         "playerPage": "播放器页模块"
       },
       "perm": {
@@ -1636,8 +1638,6 @@
         "qualityFloor": "最低音质档",
         "minBitrateKbps": "最低码率 (kbps)",
         "minBitrateKbpsHint": "兜底下限：低于此码率的源不下载。已有「自动取最高音质」与「洗版」两道机制兜着，建议保持低位，免得「只找得到低码率源」的歌整首下不下来。",
-        "durationToleranceSec": "时长容差（秒）",
-        "durationToleranceSecHint": "候选与库内歌曲时长偏差超过该秒数即判不匹配。默认 10：过小（如 3 秒）会把 Live 版/重制版/不同发行版全部判为「不达质量门槛」。0 = 不按时长匹配。",
         "minSampleRateHz": "最低采样率 (Hz)",
         "preferLossless": "优先无损",
         "semantics": "语义开关",

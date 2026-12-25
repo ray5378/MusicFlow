@@ -76,6 +76,7 @@ vi.mock("../../src/services/fetch/jobRunner.js", () => ({
 import {
   IMPORT_TRIGGER_IDLE_MS,
   _resetImportTriggerForTest,
+  cancelPendingImportTrigger,
   enqueueImportedSongs,
   flushImportedSongs,
   registerFetchImportTrigger,
@@ -263,5 +264,56 @@ describe("importTrigger 挂载与监听器兜底", () => {
     } finally {
       globalThis.setTimeout = real;
     }
+  });
+});
+
+describe("下载总开关关闭：入库不自动触发下载（2026-12-25 收紧）", () => {
+  it("总开关关闭时入库广播：不入队、不设计时器；之后打开总开关也不会补下", () => {
+    h.cfg = { enabled: false };
+    registerFetchImportTrigger();
+    h.listener!(["a", "b"], { providerId: "p" });
+    expect(h.store.get(PENDING_KEY)).toBeUndefined(); // 从未落库
+    h.cfg = { enabled: true };
+    vi.advanceTimersByTime(IMPORT_TRIGGER_IDLE_MS * 2);
+    expect(h.created.length).toBe(0);
+    expect(h.started.length).toBe(0);
+  });
+
+  it("总开关关闭时 enqueue：直接忽略并丢弃此前残留的待下载集合", () => {
+    h.store.set(PENDING_KEY, '["old"]');
+    _resetImportTriggerForTest();
+    h.cfg = { enabled: false };
+    expect(enqueueImportedSongs(["a"])).toBe(0);
+    expect(h.store.get(PENDING_KEY)).toBe("[]");
+    h.cfg = { enabled: true };
+    vi.advanceTimersByTime(IMPORT_TRIGGER_IDLE_MS * 2);
+    expect(h.created.length).toBe(0);
+  });
+
+  it("总开关关闭时重启恢复：不恢复计时并丢弃待下载集合", () => {
+    h.store.set(PENDING_KEY, '["k1","k2"]');
+    h.cfg = { enabled: false };
+    registerFetchImportTrigger();
+    expect(h.store.get(PENDING_KEY)).toBe("[]");
+    h.cfg = { enabled: true };
+    vi.advanceTimersByTime(IMPORT_TRIGGER_IDLE_MS * 2);
+    expect(h.created.length).toBe(0);
+  });
+
+  it("总开关关闭时 flush：丢弃待下载集合、不建任务、reason=disabled", () => {
+    enqueueImportedSongs(["a"]); // 打开时先入队
+    h.cfg = { enabled: false };
+    expect(flushImportedSongs()).toEqual({ enqueued: 0, reason: "disabled" });
+    expect(h.store.get(PENDING_KEY)).toBe("[]");
+    expect(h.created.length).toBe(0);
+  });
+
+  it("cancelPendingImportTrigger：清计时器与待下载集合（幂等）", () => {
+    enqueueImportedSongs(["a", "b"]);
+    expect(cancelPendingImportTrigger()).toBe(2);
+    expect(h.store.get(PENDING_KEY)).toBe("[]");
+    expect(cancelPendingImportTrigger()).toBe(0);
+    vi.advanceTimersByTime(IMPORT_TRIGGER_IDLE_MS * 2);
+    expect(h.created.length).toBe(0);
   });
 });

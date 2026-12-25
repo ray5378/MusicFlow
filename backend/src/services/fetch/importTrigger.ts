@@ -15,7 +15,10 @@
 //      （existing.ts 的 skipIfInLibrary + 质量探针的时长容差）——**此处不做任何预筛**，
 //      避免在下载链路之外再造一套口径（两套口径 = 必然漂移）。
 //
-// 唯一的前置判定是**下载总开关** `fetch.enabled`：关闭时导入照常、不下载。
+// 唯一的前置判定是**下载总开关** `fetch.enabled`：关闭时导入照常、不下载 ——
+// 且从源头遵守（2026-12-25）：总开关关闭时**不入待下载队列、不设计时器**；关闭瞬间
+// 丢弃已累积的待下载集合；启动恢复同样不捡回。否则「关闭期间导入 / 关闭前待下」的歌
+// 会在之后打开总开关时被补下，等于绕过总开关。
 //
 // `__library.noAutoContinue`：这批的语义是「把刚入库的歌下完」，不是「开始全库下载」——
 // 不带这个标记的话，任务终态后 jobRunner 会顺手开「全库自动续批」，把范围放大成全库。
@@ -116,13 +119,42 @@ function armIdleTimer(): void {
 }
 
 /**
+ * 取消已累积的待下载集合与活跃间隔计时器（下载总开关关闭时调用）。
+ * 返回被丢弃的曲目数（幂等；无待下载项时返回 0）。
+ */
+export function cancelPendingImportTrigger(): number {
+  if (idleTimer) {
+    clearTimeout(idleTimer);
+    idleTimer = null;
+  }
+  const p = loadPending();
+  const n = p.size;
+  if (n > 0) {
+    p.clear();
+    savePending();
+  }
+  return n;
+}
+
+/**
  * 收到「本轮新入库」广播：并入待处理集合并**重置**活跃间隔计时器。
  * 本函数**不建任务**——真正的下发在 `flushImportedSongs`（由计时器到期触发）。
  * 返回并入后的待处理总数（便于日志/测试）。
+ *
+ * 下载总开关关闭（2026-12-25 起）：不再累积、不设计时器，并丢弃此前残留的待下载项 ——
+ * 关闭后导入的歌不得在之后打开总开关时被补下。
  */
 export function enqueueImportedSongs(songIds: string[]): number {
   const ids = normalizeIds(songIds);
   if (ids.length === 0) return loadPending().size;
+  if (!currentFetchConfig().enabled) {
+    const dropped = cancelPendingImportTrigger();
+    log.info(
+      `下载总开关关闭：忽略本轮入库的自动下载（${ids.length} 首）` +
+        `${dropped > 0 ? `，并丢弃此前待下载 ${dropped} 首` : ""}`,
+    );
+    return 0;
+  }
   const p = loadPending();
   let added = 0;
   for (const id of ids) {
@@ -152,9 +184,13 @@ export function flushImportedSongs(): ImportTriggerResult {
   p.clear();
   savePending();
   const r = triggerFetchForImportedSongs(ids);
-  log.info(
-    `活跃间隔已满（${IMPORT_TRIGGER_IDLE_MS / 60_000} 分钟）：累计 ${ids.length} 首入库歌下发${r.jobId ? `（job=${r.jobId}）` : ""}`,
-  );
+  if (r.reason === "disabled") {
+    log.info(`下载总开关关闭：丢弃 ${ids.length} 首待下载入库歌（不自动触发下载）`);
+  } else {
+    log.info(
+      `活跃间隔已满（${IMPORT_TRIGGER_IDLE_MS / 60_000} 分钟）：累计 ${ids.length} 首入库歌下发${r.jobId ? `（job=${r.jobId}）` : ""}`,
+    );
+  }
   return r;
 }
 
@@ -218,10 +254,16 @@ export function registerFetchImportTrigger(): void {
     }
   });
   // 重启恢复：上次进程退出时还没满活跃间隔的待处理集合，捡回来继续计时。
+  // 下载总开关关闭时不恢复（丢弃待下载项），否则打开总开关后会被补下。
   const p = loadPending();
   if (p.size > 0) {
-    log.info(`重启恢复：${p.size} 首待下载歌继续等待活跃间隔`);
-    armIdleTimer();
+    if (!currentFetchConfig().enabled) {
+      const dropped = cancelPendingImportTrigger();
+      log.info(`下载总开关关闭：丢弃上次未下发的 ${dropped} 首待下载入库歌（不恢复计时）`);
+    } else {
+      log.info(`重启恢复：${p.size} 首待下载歌继续等待活跃间隔`);
+      armIdleTimer();
+    }
   }
   log.info(
     `已挂载：网络歌曲入库 → 累积待下载，距最后一次入库满 ${IMPORT_TRIGGER_IDLE_MS / 60_000} 分钟自动走一轮下载流程`,

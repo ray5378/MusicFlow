@@ -107,11 +107,12 @@ beforeAll(async () => {
   authHeaders = { Authorization: `Bearer ${generateToken("stream-fb-user", "stream-fb-user", false)}` };
 
   // 真 mp3 fixture（管道按 mp3 320 出流 → 断言响应头与字节都拿得到解码产物）。
+  // 10s/192kbps ≈ 240KB > 64KB：2026-12-25 起判官 fail-closed，过小的真音频会被 too-small 拒绝。
   fs.mkdirSync(fixtureDir, { recursive: true });
   const mp3Path = path.join(fixtureDir, "sine.mp3");
   const r = spawnSync(resolveFfmpeg(), [
     "-hide_banner", "-loglevel", "error", "-y",
-    "-f", "lavfi", "-i", "sine=frequency=440:duration=2:sample_rate=44100",
+    "-f", "lavfi", "-i", "sine=frequency=440:duration=10:sample_rate=44100",
     "-ac", "2", "-c:a", "libmp3lame", "-b:a", "192k", mp3Path,
   ], { encoding: "utf8" });
   if (r.status !== 0) throw new Error(`fixture 生成失败: ${r.stderr?.slice(0, 400)}`);

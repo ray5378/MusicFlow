@@ -884,6 +884,7 @@ const CAP_LABELS: Record<string, string> = {
   importGate: t('admin.plugins.cap.importGate'),
   streamFallback: t('admin.plugins.cap.streamFallback'),
   preProbe: t('admin.plugins.cap.preProbe'),
+  contentJudge: t('admin.plugins.cap.contentJudge'),
   playerPage: t('admin.plugins.cap.playerPage'),
 };
 const PERM_LABELS: Record<string, string> = {
@@ -934,6 +935,7 @@ const CAP_DOCS: Record<string, string> = {
   importGate: t('admin.plugins.capDoc.importGate'),
   streamFallback: t('admin.plugins.capDoc.streamFallback'),
   preProbe: t('admin.plugins.capDoc.preProbe'),
+  contentJudge: t('admin.plugins.capDoc.contentJudge'),
   playerPage: t('admin.plugins.capDoc.playerPage'),
 };
 

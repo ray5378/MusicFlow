@@ -1,7 +1,9 @@
 // ==================== 换源兜底「内容身份闸门」回归守卫 ====================
 // 2026-12-20 用户拍板:换源候选 probe 通过后抓整曲字节跑统一音频身份校验
-// (标题+歌手标签强校验、时长绝对差 ≤ 容差,双向;标签缺失/解析失败放行),
+// (标题+歌手标签强校验、时长绝对差 ≤ 容差,双向;标签缺失放行),
 // 有明确矛盾证据才拒绝并继续试下一个候选 —— 防止把「换了个错的平台文件」当成功。
+// 2026-12-25 起按「宁愿拿不到,不允许错误通过」收紧:解析失败(unverifiable)与 too-small
+// 同样拒绝并记 URL 冷却,不再弱放行。
 import "../../plugins/_env.js";
 
 import { describe, it, expect, beforeAll, afterEach, vi } from "vitest";
@@ -41,6 +43,9 @@ vi.mock("music-metadata", () => ({
       return { format: { duration: 275, bitrate: 128000, container: "flac" }, common: { title: "未知", artist: "容祖儿", album: "Joey" } };
     }
     if (buf.includes("GOODAUDIO")) {
+      return { format: { duration: 275, bitrate: 128000, container: "flac" }, common: { title: "恋人", artist: "李荣浩", album: "黑马" } };
+    }
+    if (buf.includes("TINYAUDIO")) {
       return { format: { duration: 275, bitrate: 128000, container: "flac" }, common: { title: "恋人", artist: "李荣浩", album: "黑马" } };
     }
     throw new Error("not audio");
@@ -168,7 +173,7 @@ describe("换源内容身份闸门", () => {
     expect(getCachedPlayability("cg-3")).toBe("unplayable");
   });
 
-  it("内容无法解析(缺标签/解析失败) ⇒ 保守放行,仍按 probe 结论接受", async () => {
+  it("内容无法解析(metadata 解析失败) ⇒ fail-closed 拒绝(unverifiable)+ URL 冷却(2026-12-25)", async () => {
     seedSong("cg-4");
     candidates = [{ ...CAND_GOOD, id: "c-unknown", marker: "UNKNOWN" }];
     vi.stubGlobal("fetch", async (input: any) => {
@@ -181,7 +186,27 @@ describe("换源内容身份闸门", () => {
       });
     });
     const hit = await findFallbackStream("cg-4", "恋人", "李荣浩", "黑马", 275, PROVIDER, "qq");
-    expect(hit).toEqual({ url: "http://gm/UNKNOWN?id=c-unknown", source: "netease" });
+    expect(hit).toBeNull();
+    expect(getCachedPlayability("cg-4")).toBe("unplayable");
+    expect(isUrlInCooldown("http://gm/UNKNOWN?id=c-unknown")).toBe(true);
+  });
+
+  it("too-small(标签/时长都匹配但体积过小) ⇒ 同样拒绝 + URL 冷却(不再弱放行)", async () => {
+    seedSong("cg-tiny");
+    candidates = [{ ...CAND_GOOD, id: "c-tiny", marker: "TINYAUDIO" }];
+    vi.stubGlobal("fetch", async (input: any) => {
+      const url = String(typeof input === "string" ? input : input?.url);
+      fetchCalls.push(url);
+      const buf = Buffer.concat([Buffer.from("fLaC TINYAUDIO", "latin1"), Buffer.alloc(8 * 1024, 0)]);
+      return new Response(new Uint8Array(buf), {
+        status: 206,
+        headers: { "content-type": "audio/mpeg", "content-length": String(buf.length) },
+      });
+    });
+    const hit = await findFallbackStream("cg-tiny", "恋人", "李荣浩", "黑马", 275, PROVIDER, "qq");
+    expect(hit).toBeNull();
+    expect(getCachedPlayability("cg-tiny")).toBe("unplayable");
+    expect(isUrlInCooldown("http://gm/TINYAUDIO?id=c-tiny")).toBe(true);
   });
 });
 

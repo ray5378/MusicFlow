@@ -221,8 +221,11 @@ const NON_STUDIO_PATTERN: RegExp = /(^|[^a-z])(live|remix|acoustic|cover)([^a-z]
 /**
  * 达标判定：按顺序检查，任一不通过即返回 ok=false 并带中文原因（面向用户展示）。
  *
- * 顺序：容器白名单 → 时长区间 → 时长偏差 → 采样率上下限 → 档位下限
+ * 顺序：容器白名单 → 时长区间 → 采样率上下限 → 档位下限
  *      → 比特率下限（unknown / 有损档，与档位下限取严者）→ 标题关键词。
+ *
+ * 时长与目标曲目的确定性判定不在这里做：统一由内置插件「内容确定性判官」的
+ * durationDeltaSec（默认 2 秒）在下载/洗版落盘前判定，避免质量门槛另设一套容差。
  *
  * `opts.tolerateUnknown`：**预筛阶段**开关。信源（尤其聚合源 go-music-dl / lx-source）
  * 常常只给一个 URL，不声明容器/比特率/档位；此时若按「未知即一票否决」处理，会在
@@ -233,7 +236,6 @@ const NON_STUDIO_PATTERN: RegExp = /(^|[^a-z])(live|remix|acoustic|cover)([^a-z]
 export function meetsFloor(
   c: Candidate,
   cfg: QualityConfig,
-  target?: { durationSec?: number },
   opts?: { tolerateUnknown?: boolean },
 ): { ok: boolean; reason?: string } {
   const q = pickQuality(c);
@@ -265,18 +267,7 @@ export function meetsFloor(
     }
   }
 
-  // 3) 与目标时长的偏差
-  if (target?.durationSec && target.durationSec > 0 && duration > 0) {
-    const diff = Math.abs(duration - target.durationSec);
-    if (diff > cfg.durationToleranceSec) {
-      return {
-        ok: false,
-        reason: `时长 ${duration.toFixed(1)}s 与目标 ${target.durationSec.toFixed(1)}s 偏差 ${diff.toFixed(1)}s 超过容差 ${cfg.durationToleranceSec}s`,
-      };
-    }
-  }
-
-  // 4) 采样率上下限
+  // 3) 采样率上下限
   const sr = q?.sampleRateHz ?? 0;
   if (sr > 0) {
     if (sr < cfg.minSampleRateHz) {
@@ -289,7 +280,7 @@ export function meetsFloor(
 
   const tier = tierOf(c, cfg);
 
-  // 5) 档位下限（tolerateUnknown 时，档位 unknown 放行到探针阶段复核）
+  // 4) 档位下限（tolerateUnknown 时，档位 unknown 放行到探针阶段复核）
   if (cfg.qualityFloor !== "any" && !(opts?.tolerateUnknown && tier === "unknown")) {
     const floorRank = TIER_RANK[cfg.qualityFloor];
     if (TIER_RANK[tier] < floorRank) {
@@ -297,7 +288,7 @@ export function meetsFloor(
     }
   }
 
-  // 6) 比特率下限：与「数字档位门槛」取严者。
+  // 5) 比特率下限：与「数字档位门槛」取严者。
   // unknown 档也走这一闸：比特率低于 128 的流没有更低档位可归，会被 classifyTier 判成
   // unknown；若把它排除在外，`minBitrateKbps` 对 <128kbps 的流就完全失效（兜底形同虚设）。
   // 真正「无质量信息」的候选 kbps = 0，会被下面的 `kbps > 0` 挡住，不受影响。
@@ -311,7 +302,7 @@ export function meetsFloor(
     }
   }
 
-  // 7) 标题关键词
+  // 6) 标题关键词
   const hit = hitsExcludeKeywords(c.title ?? "", cfg.excludeTitleKeywords);
   if (hit) {
     return { ok: false, reason: `标题命中排除关键词「${hit}」` };
@@ -365,7 +356,6 @@ export function scoreCandidate(c: Candidate, cfg: QualityConfig): number {
 export function rankCandidates(
   cands: Candidate[],
   cfg: QualityConfig,
-  target?: { durationSec?: number },
 ): Candidate[] {
   const seen = new Set<string>();
   const unique: Candidate[] = [];
@@ -378,7 +368,7 @@ export function rankCandidates(
   // 预筛阶段只能用信源的**声明值**（此时还没下载、没有 probed）。
   // 聚合源普遍不报容器/比特率 → 必须容忍 unknown，否则全部候选会在此被误杀；
   // 真实音质由 orchestrator 下载后的 probed 复筛（strict）把关。
-  const passed = unique.filter((c) => meetsFloor(c, cfg, target, { tolerateUnknown: true }).ok);
+  const passed = unique.filter((c) => meetsFloor(c, cfg, { tolerateUnknown: true }).ok);
 
   let pool = passed;
   if (cfg.preferLossless) {

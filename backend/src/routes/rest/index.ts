@@ -61,10 +61,10 @@ import {
 import type { MemFill } from "../../services/source/bufferedFetch.js";
 import {
   bindLoopbackBase,
-  judgePrefetchedBuffer,
   prefetchHit,
-  prefetchIntegrityConfig,
 } from "../../services/source/prefetchCache.js";
+import { isContentJudgeEnabled } from "../../services/contentJudge/config.js";
+import { judgeBuffer } from "../../services/contentJudge/judge.js";
 import { getConfiguredProvider } from "../../services/source/online/index.js";
 import { permMiddleware } from "../../middleware/auth.js";
 import { PERM, hasPerm } from "../../services/access.js";
@@ -3591,20 +3591,14 @@ async function driveSongMemFill(fill: MemFill, opts?: FillSourceOpts): Promise<v
       return;
     }
 
-    // ---- 完整性判官(与预取同一套判据;整首字节已在手里)----
-    if (prefetchIntegrityConfig().enabled) {
-      const verdict = await judgePrefetchedBuffer(r.buf, expectedSec > 0 ? expectedSec : 0, want);
+    // ---- 内容确定性判官(与预取/下载/洗版同一套判据;整首字节已在手里)----
+    if (isContentJudgeEnabled()) {
+      const verdict = await judgeBuffer(r.buf, expectedSec > 0 ? expectedSec : 0, want);
       if (verdict.dead) {
         const actual = verdict.actualSec !== undefined ? ` 实际${Math.round(verdict.actualSec)}s` : "";
         const expected = verdict.expectedSec !== undefined ? ` 期望${Math.round(verdict.expectedSec)}s` : "";
-        if (verdict.reason === "too-small") {
-          // 弱信号(上游一次截断/错误页/本身很短的小文件):不判死、不写负缓存。
-          // 2026-12-23 P2 起冷路径不再回退直通 —— 整首字节已在内存里,直接放行登记
-          // 让 ffmpeg 自行解码判定(有效小文件能正常播,真截断由播放侧自然收尾)。
-          log.warn(
-            `[membuf] ${fill.songId} 整曲缓冲判 too-small${actual}${expected}(弱信号) ⇒ 不判死/不记负缓存,按内存字节继续供流`,
-          );
-        } else {
+        // 2026-12-25 起按「宁愿拿不到，不允许错误通过」收紧：too-small / unverifiable 等
+        // 所有死因一律判死（不再弱放行）。
         markUnplayable(fill.songId);
         // 2026-12-20：判死即清坏链（仅当命中的 url 就是库内持久化的 songs.url）。
         clearDeadPersistedUrl(fill.songId, url);
@@ -3614,9 +3608,8 @@ async function driveSongMemFill(fill: MemFill, opts?: FillSourceOpts): Promise<v
           `[membuf] ${fill.songId} 整曲缓冲完整性判死 reason=${verdict.reason}${actual}${expected}` +
             `${verdict.detail ? ` (${verdict.detail})` : ""} ⇒ 记无源负缓存 + 显式失败(客户端跳下一首)`,
         );
-          bf.abortMemFill(fill, `judge:${verdict.reason}`);
-          return;
-        }
+        bf.abortMemFill(fill, `judge:${verdict.reason}`);
+        return;
       }
     }
 

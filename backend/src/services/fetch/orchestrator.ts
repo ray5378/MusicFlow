@@ -41,6 +41,7 @@ import {
 } from "./quality.js";
 import { probeFile, toCandidateQuality } from "./probe.js";
 import { verifyIntegrity } from "./integrity.js";
+import { getContentJudgeSettings } from "../contentJudge/config.js";
 import { recoverUnknownTags, isUnknownAlbum, needsAlbumConsensus, consensusAlbum } from "../source/tagRecovery.js";
 import { writeTags, applyTagsVariant, type SongTags } from "./tagWriter.js";
 import { transcodeFile } from "./transcode.js";
@@ -1191,7 +1192,8 @@ export async function runFetchPipeline(opts: RunFetchPipelineOptions): Promise<F
       try {
         existing = deps.findExistingPlayable(
           { title: t.title, artist: t.artist, album: t.album, durationSec: t.durationSec },
-          cfg.quality.durationToleranceSec,
+          // 库内查重沿用内容确定性判官的时长判死线（质量门槛不再单独设时长容差）。
+          getContentJudgeSettings().durationDeltaSec,
         );
       } catch (e) {
         warnings.push(`库内查重失败(忽略，继续下载): ${msgOf(e)}`);
@@ -1274,12 +1276,12 @@ export async function runFetchPipeline(opts: RunFetchPipelineOptions): Promise<F
       // 故此处不再按估算值预拒，避免把「该落流媒体目录的假无损」整次下载省掉。
 
       // 4) 门槛过滤与排序。
-      const ranked = deps.rankCandidates(cands, cfg.quality, { durationSec: t.durationSec });
+      const ranked = deps.rankCandidates(cands, cfg.quality);
       let eligible: Candidate[];
       if (!ranked || ranked.length === 0) {
         for (const c of cands) {
           // 与 rankCandidates 的预筛口径保持一致（tolerateUnknown）：否则「原因」会对不上。
-          const r = meetsFloor(c, cfg.quality, { durationSec: t.durationSec }, { tolerateUnknown: true });
+          const r = meetsFloor(c, cfg.quality, { tolerateUnknown: true });
           if (!r.ok) item.rejected.push({ candidateId: c.id, reason: "BELOW_BAR", detail: r.reason });
         }
         // 洗版抢救通道（PATCH14B）：声明档全低于门槛时，「无损容器且声明码率高于原件」的
@@ -1431,13 +1433,14 @@ export async function runFetchPipeline(opts: RunFetchPipelineOptions): Promise<F
       return { kind: "fail", code: "MOVE_FAILED", detail: `下载完成但改名失败: ${msgOf(e)}` };
     }
 
-    // c) 完整性校验。
+    // c) 完整性校验 + 内容确定性判官（播放/下载/洗版共用同一套判据）。
     try {
       // 转码常开时「全解码」档自动降级 probe：转码本身就是一次完整解码（文件烂了转码
       // 自己会失败），再做全解码纯属重复花销；probe 档的时长对比零额外成本（探针本来
       // 就要做）。产品定调 2026-10-10：完整性只对时长，不花多余钱。
       const effIntegrityLevel: typeof cfg.integrityLevel =
         cfg.transcodeEnabled && cfg.integrityLevel === "decodable" ? "probe" : cfg.integrityLevel;
+      const judgeEnabled = getContentJudgeSettings().enabled;
       const ir = await deps.verifyIntegrity(
         {
           file: cachePath,
@@ -1449,6 +1452,13 @@ export async function runFetchPipeline(opts: RunFetchPipelineOptions): Promise<F
             bytes: dl.bytes,
             sha256: dl.partial ? undefined : dl.sha256,
             durationSec: t.durationSec,
+            title: t.title,
+            artist: t.artist,
+            album: t.album,
+            // 判官开启时由 verifyIntegrity 内的内容确定性判官统一判定身份/时长/码率，
+            // 并跳过旧的时长容差对比，避免双重口径。
+            contentJudge: judgeEnabled,
+            skipDuration: judgeEnabled,
           },
         },
         effIntegrityLevel,
@@ -1536,7 +1546,7 @@ export async function runFetchPipeline(opts: RunFetchPipelineOptions): Promise<F
     }
 
     // f) 用探针值复筛（原地替换已豁免假无损门槛；其余失败照旧）。
-    const floor = meetsFloor(enriched, cfg.quality, { durationSec: t.durationSec });
+    const floor = meetsFloor(enriched, cfg.quality);
     if (!floor.ok && !inPlace) {
       cleanup();
       return { kind: "fail", code: "BELOW_BAR", detail: floor.reason };
@@ -1551,17 +1561,22 @@ export async function runFetchPipeline(opts: RunFetchPipelineOptions): Promise<F
       // 会把这种「歌还在、只是元数据缺时长」的条目算成死链（同 DURATION_MISMATCH 的坑）。
       return { kind: "fail", code: "DURATION_UNKNOWN", detail: "探针拿不到时长，无法确认是完整曲目（可能是片段）" };
     }
-    if (t.durationSec && t.durationSec > 0 && Math.abs(pd - t.durationSec) > cfg.quality.durationToleranceSec) {
-      cleanup();
-      // 必须用 DURATION_MISMATCH，**不能**沿用 INTEGRITY_FAILED：后者在
-      // PERMANENT_FAILURE_CODES 白名单里（见 attempts.ts），而「时长对不上」只说明
-      // 拿到的是另一个版本，文件本身完整、歌也还能在线播放。误用会把这种歌判成死链
-      // 移出曲库（2026-10-11 生产实测）。
-      return {
-        kind: "fail",
-        code: "DURATION_MISMATCH",
-        detail: `时长 ${pd.toFixed(1)}s 与目标 ${t.durationSec}s 偏差超容差 ${cfg.quality.durationToleranceSec}s`,
-      };
+    if (t.durationSec && t.durationSec > 0) {
+      // 时长确定性统一走内容确定性判官的 durationDeltaSec（质量门槛不再单独设时长容差）；
+      // 这里保留同口径守卫，兜底 verifyIntegrity 被跳过时的完整性判定。
+      const tolSec = getContentJudgeSettings().durationDeltaSec;
+      if (Math.abs(pd - t.durationSec) > tolSec) {
+        cleanup();
+        // 必须用 DURATION_MISMATCH，**不能**沿用 INTEGRITY_FAILED：后者在
+        // PERMANENT_FAILURE_CODES 白名单里（见 attempts.ts），而「时长对不上」只说明
+        // 拿到的是另一个版本，文件本身完整、歌也还能在线播放。误用会把这种歌判成死链
+        // 移出曲库（2026-10-11 生产实测）。
+        return {
+          kind: "fail",
+          code: "DURATION_MISMATCH",
+          detail: `时长 ${pd.toFixed(1)}s 与目标 ${t.durationSec}s 偏差超判死线 ${tolSec}s`,
+        };
+      }
     }
 
     // g.5) 下载品质分流（产品定调 2026-10-11）：用**转码前**的源探针判定 —— 源本身

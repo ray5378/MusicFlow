@@ -79,6 +79,14 @@ describe("标题宽松等价(说明性括号剥离 / 版本括号保留)", () =>
     expect(titlesLooseEqual("", "夜曲")).toBe(false);
     expect(titlesLooseEqual("夜曲", "")).toBe(false);
   });
+
+  it("繁简统一:比较前统一转简体(只做字形统一,不做别名/拆分放宽)", () => {
+    expect(titlesLooseEqual("說好不哭", "说好不哭")).toBe(true);
+    expect(titlesLooseEqual("12號", "12号")).toBe(true);
+    expect(titlesLooseEqual("夜曲（現場版）", "夜曲（现场版）")).toBe(true);
+    // 版本词仍须一致:繁体现场版 ≠ 录音室版。
+    expect(titlesLooseEqual("夜曲（現場版）", "夜曲")).toBe(false);
+  });
 });
 
 describe("歌手 token 与宽松匹配", () => {
@@ -98,6 +106,12 @@ describe("歌手 token 与宽松匹配", () => {
     expect(artistsLooseMatch("", "容祖儿")).toBe(true); // 期望缺失 = 不比
     expect(artistsLooseMatch("林俊杰", "")).toBe(false); // 期望有值、候选缺失 ⇒ 不命中(调用方按两侧都有才比)
     expect(artistsLooseMatch("周杰伦", "周杰")).toBe(true); // 互为包含兼容简称
+  });
+
+  it("繁简统一:歌手 token 统一转简体后比较", () => {
+    expect(artistTokens("周杰倫")).toEqual(["周杰伦"]);
+    expect(artistsLooseMatch("周杰伦", "周杰倫")).toBe(true);
+    expect(artistsLooseMatch("張學友", "张学友")).toBe(true);
   });
 });
 
@@ -145,6 +159,14 @@ describe("checkAudioTagIdentity:标题+歌手强校验,专辑不强制,缺标签
     const r = checkAudioTagIdentity(
       { title: "未知", artist: "容祖儿", album: "Joey" },
       { title: "未知", artist: "容祖儿", album: "另一个专辑" },
+    );
+    expect(r.ok).toBe(true);
+  });
+
+  it("繁简同歌异体:标题/歌手统一简体后通过", () => {
+    const r = checkAudioTagIdentity(
+      { title: "說好不哭", artist: "周杰倫" },
+      { title: "说好不哭", artist: "周杰伦" },
     );
     expect(r.ok).toBe(true);
   });

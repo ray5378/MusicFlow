@@ -97,6 +97,16 @@ mustMatch(BOOT, /registerFetchImportTrigger\(\)/, "启动文件必须调用 regi
 
 // ---------- R3 实现侧闸门 ----------
 mustMatch(TRIGGER, /if \(!cfg\.enabled\)/, "必须尊重下载总开关 fetch.enabled（关闭时不下载）");
+mustMatch(
+  TRIGGER,
+  /if \(!currentFetchConfig\(\)\.enabled\)/,
+  "入库广播入队前必须检查下载总开关（关闭时不累积、不设计时器；2026-12-25 收紧）",
+);
+mustMatch(
+  "backend/src/routes/api/fetch.ts",
+  /cancelPendingImportTrigger\(\)/,
+  "PUT 配置关闭下载总开关时必须丢弃已累积的待下载入库歌（防之后打开总开关时补下）",
+);
 mustMatch(TRIGGER, /buildLibraryPlan\(cfg, \{ songIds: ids, limit: ids\.length \}\)/, "必须按 songIds 点名进计划（复用全库下载链路）");
 mustMatch(TRIGGER, /buildLibraryTargets\(/, "必须复用全库下载的 target 构造（含 web 行迁移语义）");
 mustMatch(TRIGGER, /buildLibraryJobConfig\(cfg, \{ noAutoContinue: true \}\)/, "必须带 noAutoContinue（防放大成全库自动续批）");

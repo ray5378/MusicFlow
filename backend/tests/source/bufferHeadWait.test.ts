@@ -7,7 +7,7 @@
 //   (b) 缓冲超 head-wait ⇒ ~N ms 返回直通 URL,后台循环仍在跑且可被 join 命中;
 //   (c) prefetchHit 命中路径零等待,不受 head-wait 影响;
 //   (d) 大文件直通已移除:所有链路(含 DLNA)统一内存先缓存,旧 env/旧参数不生效;
-//   (f)(g)(h) 播放路径完整性判官:preview/not-audio 判死并跳,too-small 直通不记负缓存。
+//   (f)(g)(h)(i) 播放路径完整性判官:preview/not-audio/too-small-hard/too-small 一律判死并跳(2026-12-25 fail-closed)。
 import { describe, it, expect, beforeAll, beforeEach, afterEach, vi } from "vitest";
 import { sqlite } from "../../src/db/index.js";
 import {
@@ -299,12 +299,23 @@ describe("batch44-R:整曲缓冲有界等待(首字节优先)", () => {
   it("(h) 播放路径判官:1KB 装不下 200s ⇒ too-small-hard 硬判死(2026-10-27,不再弱信号回退直通)", async () => {
     // 2026-10-27 起判官先过硬算术下界:1KB 连 32kbps 地板(800KB/200s)都装不下 ⇒
     // 「残缺」是硬结论 —— 记负缓存 + 显式失败(队列跳下一首),不再回退直通让用户
-    // 听到播到一半断的歌(《纵身一跃》事故)。弱信号宽待只配给「装得下、只是这次
-    // 拿少了」的场景(覆盖见 integrityOrder.test.ts 45KB/10s 与 prefetchCache (e2))。
+    // 听到播到一半断的歌(《纵身一跃》事故)。
     payloadBytes = 1024; // <64KB 且远小于 200s×32kbps
     const src = await resolveTranscodeInput({}, ROW_W, { buffering: true });
     expect(src).toBeNull(); // 显式失败,不落直通(与 (f) 试听片段同语义)
     expect(getCachedPlayability(ROW_W.id)).toBe("unplayable");
+  });
+
+  it("(i) 播放路径判官:装得下期望时长但 <64KB 的 too-small 同样判死(2026-12-25 fail-closed)", async () => {
+    sqlite
+      .prepare("INSERT INTO songs (id, title, path, type, size, duration, suffix) VALUES (?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING")
+      .run("hw-tiny", "t-hw-tiny", ROW_W.path, ROW_W.type, ROW_W.size, 10, "flac");
+    payloadBytes = 45 * 1000; // > 10s×32kbps 硬地板(40KB)，但 < 64KB ⇒ too-small
+    mm.duration = 10; // 时长与基准一致，只触发体积档
+    const row = { ...ROW_W, id: "hw-tiny", duration: 10 };
+    const src = await resolveTranscodeInput({}, row, { buffering: true });
+    expect(src).toBeNull();
+    expect(getCachedPlayability("hw-tiny")).toBe("unplayable");
   });
 });
 

@@ -44,6 +44,24 @@ export function readHead(file: string, n: number): Buffer {
   }
 }
 
+/**
+ * 校验 MPEG 音频帧头（4 字节）：除 11 位同步字外，版本/层/码率/采样率都不得是保留值。
+ * 码率索引 0（free format）也拒绝 —— 极罕见，按 fail-closed 不认（认不出比误认好）。
+ */
+function isMpegFrameHeader(buf: Buffer, i: number): boolean {
+  if (i + 3 >= buf.length) return false;
+  if (buf[i] !== 0xff) return false;
+  const b1 = buf[i + 1];
+  const b2 = buf[i + 2];
+  if ((b1 & 0xe0) !== 0xe0) return false;
+  if (((b1 >> 3) & 0x03) === 0x01) return false; // version = reserved
+  if (((b1 >> 1) & 0x03) === 0x00) return false; // layer = reserved
+  const bitrateIndex = (b2 >> 4) & 0x0f;
+  if (bitrateIndex === 0x00 || bitrateIndex === 0x0f) return false; // free / invalid
+  if (((b2 >> 2) & 0x03) === 0x03) return false; // sample rate = reserved
+  return true;
+}
+
 /** 按文件头判断是不是音频；返回 kind 与是否音频。 */
 export function sniffMagic(buf: Buffer): SniffResult {
   if (!buf || buf.length === 0) return { kind: "empty", audio: false };
@@ -57,10 +75,13 @@ export function sniffMagic(buf: Buffer): SniffResult {
   if (head === "RIFF" && buf.subarray(8, 12).toString("latin1") === "WAVE") return { kind: "wav", audio: true };
   if (head === "FORM" && buf.subarray(8, 12).toString("latin1") === "AIFF") return { kind: "aiff", audio: true };
   if (buf.subarray(4, 8).toString("latin1") === "ftyp") return { kind: "mp4", audio: true };
-  // MPEG 裸帧同步字（无 ID3 头的 mp3）：11 位 1。允许在头部若干字节内搜索 ——
+  // MPEG 裸帧同步字（无 ID3 头的 mp3）：2026-12-25 起校验完整 4 字节帧头
+  // （版本/层/码率/采样率均不得为保留值），不再只看 11 位同步字 —— 后者会把
+  // 任意含 0xFF 高位字节的二进制垃圾当成 mp3 放行。仍允许在头部前 64 字节内搜索：
   // 有些编码器先写一个 "Info"/Xing 头再跟帧同步字。
-  for (let i = 0; i + 1 < Math.min(buf.length, 64); i++) {
-    if (buf[i] === 0xff && (buf[i + 1] & 0xe0) === 0xe0) return { kind: "mp3", audio: true };
+  const syncEnd = Math.min(buf.length, 64);
+  for (let i = 0; i + 3 < syncEnd; i++) {
+    if (isMpegFrameHeader(buf, i)) return { kind: "mp3", audio: true };
   }
 
   // 「假成功」识别：服务端把 HTML / JSON / XML 错误页当 200 返回。

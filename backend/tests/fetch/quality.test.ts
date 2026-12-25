@@ -265,12 +265,6 @@ describe("meetsFloor", () => {
     expect(r.reason).toContain("低于门槛");
   });
 
-  it("时长偏差超过容差 → 拒绝", () => {
-    const c = mk({ declared: { container: "mp3", bitrateKbps: 320, durationSec: 100 } });
-    const r = meetsFloor(c, cfgOf(), { durationSec: 240 });
-    expect(r.ok).toBe(false);
-    expect(r.reason).toContain("偏差");
-  });
 });
 
 describe("rankCandidates", () => {
@@ -409,19 +403,19 @@ describe("meetsFloor — tolerateUnknown", () => {
 
   it("tolerateUnknown + 无任何质量信息 → 放行（交给探针复核）", () => {
     const c = mk();
-    expect(meetsFloor(c, cfgOf(), undefined, { tolerateUnknown: true }).ok).toBe(true);
+    expect(meetsFloor(c, cfgOf(), { tolerateUnknown: true }).ok).toBe(true);
   });
 
   it("tolerateUnknown + 已声明坏容器（wma 不在白名单）→ 仍拒绝（可信信号不许漏过）", () => {
     const c = mk({ declared: { container: "wma", bitrateKbps: 320 } });
-    const r = meetsFloor(c, cfgOf({ allowedContainers: ["mp3", "flac"] }), undefined, { tolerateUnknown: true });
+    const r = meetsFloor(c, cfgOf({ allowedContainers: ["mp3", "flac"] }), { tolerateUnknown: true });
     expect(r.ok).toBe(false);
     expect(r.reason).toContain("wma");
   });
 
   it("tolerateUnknown + 已声明 128kbps + qualityFloor 320 → 仍拒绝（低音质不许漏过）", () => {
     const c = mk({ declared: { container: "mp3", bitrateKbps: 128 } });
-    const r = meetsFloor(c, cfgOf({ qualityFloor: "320" }), undefined, { tolerateUnknown: true });
+    const r = meetsFloor(c, cfgOf({ qualityFloor: "320" }), { tolerateUnknown: true });
     expect(r.ok).toBe(false);
     expect(r.reason).toContain("低于门槛");
   });
@@ -431,7 +425,6 @@ describe("meetsFloor — tolerateUnknown", () => {
     const r = meetsFloor(
       c,
       cfgOf({ qualityFloor: "any", minBitrateKbps: 320 }),
-      undefined,
       { tolerateUnknown: true },
     );
     expect(r.ok).toBe(false);
@@ -518,7 +511,6 @@ describe("rankCandidates — 过门槛者取最高音质（需求回归锁定）
     const out = rankCandidates(
       [byEffBitrate("mid320", 320), byEffBitrate("low192", 192), byEffBitrate("hi1100", 1100)],
       loose(),
-      { durationSec: N },
     );
     expect(out).toHaveLength(3);
     expect(out.map((c) => c.id)).toEqual(["gmd:wy:hi1100", "gmd:wy:mid320", "gmd:wy:low192"]);
@@ -533,7 +525,7 @@ describe("rankCandidates — 过门槛者取最高音质（需求回归锁定）
       title: "歌",
       declared: { container: "flac" },
     });
-    const out = rankCandidates([byEffBitrate("mp3320", 320), flac], loose(), { durationSec: N });
+    const out = rankCandidates([byEffBitrate("mp3320", 320), flac], loose());
     expect(out[0].id).toBe("gmd:wy:flac");
     expect(out.map((c) => c.id)).toEqual(["gmd:wy:flac", "gmd:wy:mp3320"]);
   });
@@ -547,9 +539,7 @@ describe("rankCandidates — 过门槛者取最高音质（需求回归锁定）
       title: "歌",
       declared: { container: "flac" },
     });
-    const out = rankCandidates([byEffBitrate("mp3320", 320), flac], cfgOf({ preferLossless: true }), {
-      durationSec: N,
-    });
+    const out = rankCandidates([byEffBitrate("mp3320", 320), flac], cfgOf({ preferLossless: true }));
     expect(out.map((c) => c.id)).toEqual(["gmd:wy:flac"]);
   });
 });
@@ -578,7 +568,7 @@ describe("declared 比特率优先级：精确 bitrateKbps 胜过被量化的 by
   }
 
   it("meetsFloor：按 128 判（低于 320 门槛被拒），不因 bytes 隐含 320 而放行", () => {
-    const r = meetsFloor(quantized(), cfgOf({ qualityFloor: "320", minBitrateKbps: 320 }), { durationSec: N }, {
+    const r = meetsFloor(quantized(), cfgOf({ qualityFloor: "320", minBitrateKbps: 320 }), {
       tolerateUnknown: true,
     });
     expect(r.ok).toBe(false);
@@ -594,7 +584,7 @@ describe("declared 比特率优先级：精确 bitrateKbps 胜过被量化的 by
       title: "歌",
       declared: { container: "mp3", bitrateKbps: 320, durationSec: N },
     });
-    const out = rankCandidates([quantized(), real], loose(), { durationSec: N });
+    const out = rankCandidates([quantized(), real], loose());
     expect(out.map((c) => c.id)).toEqual(["gmd:wy:real", "gmd:wy:q"]);
   });
 
@@ -616,7 +606,7 @@ describe("declared 比特率优先级：精确 bitrateKbps 胜过被量化的 by
       declared: { container: "mp3", bitrateKbps: 1749, durationSec: N },
       probed: { container: "mp3", bytes: bytesFor(128, N), durationSec: N }, // 下载后实测只有 128
     });
-    const out = rankCandidates([probedLow, declaredHi], loose(), { durationSec: N });
+    const out = rankCandidates([probedLow, declaredHi], loose());
     expect(out[0].id).toBe("gmd:wy:decl"); // probedLow 按真实 128 判 → 排后
     expect(out[1].id).toBe("gmd:wy:prob");
   });
@@ -713,7 +703,7 @@ describe("DEFAULT_QUALITY_CONFIG — 兜底门槛（2026-10-10 默认调整）",
   });
 
   it("缺省放行「无质量声明」候选（预筛阶段，kbps=0 不触发兜底闸）", () => {
-    expect(meetsFloor(mk(), cfgOf(), undefined, { tolerateUnknown: true }).ok).toBe(true);
+    expect(meetsFloor(mk(), cfgOf(), { tolerateUnknown: true }).ok).toBe(true);
   });
 
   it("缺省不改「未声明容器」的严格性：探针复筛阶段照旧拒绝", () => {

@@ -13,7 +13,7 @@
 import { and, or, sql, type SQL } from "drizzle-orm";
 import { db } from "../../db/index.js";
 import { songs } from "../../db/schema.js";
-import { DEFAULT_QUALITY_CONFIG } from "./types.js";
+import { getContentJudgeSettings } from "../contentJudge/config.js";
 import { effectiveBitrateKbps } from "./quality.js";
 
 export type ExistingKind = "local" | "smb" | "webdav";
@@ -276,7 +276,7 @@ function pickBestOne(q: ExistingQuery, cands: ExistingRow[], toleranceSec: numbe
 function resolveTolerance(toleranceSec?: number): number {
   return typeof toleranceSec === "number" && toleranceSec >= 0
     ? toleranceSec
-    : DEFAULT_QUALITY_CONFIG.durationToleranceSec;
+    : getContentJudgeSettings().durationDeltaSec;
 }
 
 // ==================== 对外 API ====================

@@ -22,10 +22,10 @@ const base = (patch: any = {}) => ({
 });
 
 describe("类型/能力单一清单", () => {
-  it("数量与唯一性:12 类型 / 36 能力", () => {
+  it("数量与唯一性:12 类型 / 37 能力", () => {
     expect(PLUGIN_TYPES).toHaveLength(12);
     expect(new Set(PLUGIN_TYPES).size).toBe(PLUGIN_TYPES.length);
-    expect(PLUGIN_CAPABILITIES).toHaveLength(36);
+    expect(PLUGIN_CAPABILITIES).toHaveLength(37);
     expect(new Set(PLUGIN_CAPABILITIES).size).toBe(PLUGIN_CAPABILITIES.length);
   });
 

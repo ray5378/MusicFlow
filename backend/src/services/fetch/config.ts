@@ -265,12 +265,17 @@ export const DEFAULT_FETCH_CONFIG: FetchConfig = {
  * 避免调用方改到 DEFAULT_FETCH_CONFIG 里的常量对象。
  */
 export function resolveFetchConfig(partial?: Partial<FetchConfig>): FetchConfig {
-  const p = partial ?? {};
+  const p = { ...(partial ?? {}) } as Partial<FetchConfig> & { durationToleranceSec?: unknown };
+  // 旧质量门槛时长容差已清理（统一由内容确定性判官 durationDeltaSec 判定）：
+  // 旧覆盖项里可能残留顶层或 quality 内的 durationToleranceSec，合并时一律剔除。
+  delete p.durationToleranceSec;
+  const qualityIn = { ...(p.quality ?? {}) } as QualityConfig & { durationToleranceSec?: unknown };
+  delete qualityIn.durationToleranceSec;
   return {
     ...DEFAULT_FETCH_CONFIG,
     ...p,
     naming: { ...DEFAULT_NAMING_CONFIG, ...(p.naming ?? {}) },
-    quality: { ...DEFAULT_QUALITY_CONFIG, ...(p.quality ?? {}) },
+    quality: { ...DEFAULT_QUALITY_CONFIG, ...qualityIn },
     sourcePriority: p.sourcePriority ? [...p.sourcePriority] : [...DEFAULT_FETCH_CONFIG.sourcePriority],
     ssrfTrustedHosts: p.ssrfTrustedHosts
       ? [...p.ssrfTrustedHosts]

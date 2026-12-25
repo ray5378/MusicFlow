@@ -51,11 +51,12 @@ function getFallbackConfig(): { enabled: boolean; durationTolerance: number } {
 // ==================== 候选内容闸门 + 一次下载字节复用(2026-12-21 D/A) ====================
 //
 // 换源候选 probe 通过后，用**与预取判官同一套**判据整曲验证(magic / too-small /
-// 标签身份 / 时长绝对差 8s 或码率 15s)：
+// 标签身份 / 时长绝对差 2s 或码率 10s；fail-closed：解析不出判 unverifiable 同样拒绝)：
 //   - verified   ：判官通过 ⇒ 本次抓到的整曲字节直接登记 membuf 供后续出流命中
 //                  (只下载一次)，允许写回 songs.url / extra.streamSource / 1h 正缓存；
-//   - rejected   ：判官判死(非 too-small) ⇒ 记 URL 冷却 + 清库内同条坏链，丢弃字节换下一候选；
-//   - unverified ：取流失败/超时/预算不足/too-small 弱信号 ⇒ 本次放行出流，但**不落库、
+//   - rejected   ：判官判死(含 too-small / unverifiable) ⇒ 记 URL 冷却 + 清库内同条坏链，
+//                  丢弃字节换下一候选（2026-12-25 起不再弱放行 too-small）；
+//   - unverified ：取流失败/超时/预算不足/判官关闭 ⇒ 本次放行出流，但**不落库、
 //                  不写 1h 正缓存**，只留短时临时记录(默认 60s)，下次请求或预取判官再验。
 export const CANDIDATE_PROVISIONAL_TTL_MS = 60 * 1000;
 export type CandidateGateOutcome = "verified" | "rejected" | "unverified";
@@ -90,7 +91,7 @@ export function isUrlInCooldown(url: string): boolean {
   return true;
 }
 
-/** 换源候选内容闸门(整曲下载 → 预取判官 → verified 登记 membuf 字节复用)。 */
+/** 换源候选内容闸门(整曲下载 → 内容确定性判官 → verified 登记 membuf 字节复用)。 */
 async function gateCandidateContent(
   url: string,
   want: { title: string; artist: string; album: string; durationSec: number },
@@ -99,6 +100,11 @@ async function gateCandidateContent(
 ): Promise<CandidateGateResult> {
   const budget = Math.min(Math.max(budgetMs, 0), PROBE_TIMEOUT_DEFAULT_MS);
   if (budget <= 0) return { outcome: "unverified", reason: "no-budget" };
+  // 内容确定性判官（独立内置插件）总开关关闭时：跳过内容闸门，放行但不写回/不登记 verified。
+  const { getContentJudgeSettings } = await import("../../contentJudge/config.js");
+  if (!getContentJudgeSettings().enabled) {
+    return { outcome: "unverified", reason: "judge-disabled" };
+  }
   let r: Awaited<ReturnType<typeof fetchWholeSongBuffered>>;
   try {
     r = await fetchWholeSongBuffered(url, {}, {
@@ -114,26 +120,24 @@ async function gateCandidateContent(
     return { outcome: "unverified", reason: `fetch-${r.kind}` };
   }
   const pc = await import("../prefetchCache.js");
-  // 不论预取判官总开关是否开启，换源闸门都必须用同一套判据校验内容(身份/时长/假成功)，
-  // 否则关掉判官会让错链重新获得写回资格。
+  const { judgeBuffer } = await import("../../contentJudge/judge.js");
+  // 判官开启时，换源闸门与预取/下载/洗版共用同一套内容判据(身份/时长/假成功)，
+  // 否则错链会重新获得写回资格；判官关闭时已在上面直接放行不落库。
   let verifiedVia = "metadata";
   {
-    const verdict = await pc.judgePrefetchedBuffer(
+    const verdict = await judgeBuffer(
       r.buf,
       want.durationSec > 0 ? want.durationSec : 0,
       { title: want.title, artist: want.artist, album: want.album },
     );
     if (verdict.dead) {
-      if (verdict.reason === "too-small") {
-        // 弱信号(上游一次截断):不判死、不记冷却,本次放行不落库。
-        log.info(`换源候选 too-small(弱信号) ⇒ 本次放行不落库 url=${url.slice(0, 96)}`);
-        return { outcome: "unverified", reason: "too-small" };
-      }
-      // 所有明确死因统一:URL 冷却 + 清掉库内同一条持久坏链(仅当 songs.url === 该 URL)。
+      // 所有死因（含 too-small / unverifiable）统一：URL 冷却 + 清掉库内同一条持久坏链
+      // （仅当 songs.url === 该 URL）。2026-12-25 起按「宁愿拿不到，不允许错误通过」
+      // 收紧：不再对 too-small 弱信号放行。
       markUrlDead(url);
       if (songId && !songId.startsWith("remote:")) clearDeadPersistedUrl(songId, url);
       const detail = verdict.detail ? ` (${verdict.detail})` : "";
-      log.info(`换源候选内容身份不符 ⇒ 拒绝 url=${url.slice(0, 96)} reason=${verdict.reason}${detail}`);
+      log.info(`换源候选内容不符 ⇒ 拒绝 url=${url.slice(0, 96)} reason=${verdict.reason}${detail}`);
       return { outcome: "rejected", reason: verdict.reason, detail: verdict.detail };
     }
     verifiedVia = verdict.via || "metadata";

@@ -22,7 +22,7 @@ vi.mock("../../../src/utils/logger.js", () => ({
   }),
 }));
 
-// parseBuffer：GOODAUDIO → 身份/时长一致；其余抛错（保守放过，仍 verified）。
+// parseBuffer：GOODAUDIO → 身份/时长一致；其余抛错（fail-closed 下会判 unverifiable）。
 vi.mock("music-metadata", () => ({
   parseBuffer: async (buf: Buffer) => {
     if (buf.includes("GOODAUDIO")) {

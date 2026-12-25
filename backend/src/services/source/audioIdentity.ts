@@ -6,6 +6,8 @@
 //     (如「（电视剧《XX》插曲）」),括号里含版本关键词(live/remix/伴奏/...)时保留,
 //     必须两侧一致 —— 既能匹配曲库带说明的标题,又不把 Live 版和录音室版混同;
 //   - 歌手:按分隔符拆 token,期望 token 全部被候选命中(相等或互为包含;合并歌手兼容);
+//   - 字形:标题与歌手比较前统一转简体(2026-12-25 用户拍板,只做字形统一;
+//     别名/括号拆分/标题去歌手后缀等可能错配的放宽一律不做);
 //   - 专辑:本模块不强制(由调用方按需决定);
 //   - 时长:metadata 真值与期望的**绝对差**超过容差才判死(双向拦截,不再只拦偏短)。
 //
@@ -13,7 +15,13 @@
 // 两侧都有值且矛盾时判死 —— 大量正常直链音频本来就没有内嵌标签,不能据此误杀。
 
 import { normalizeTitleStrict, strictNormEquals } from "../plugin/shared.js";
+import { applyVariant } from "../../utils/chineseConv.js";
 import { parseBuffer } from "music-metadata";
+
+/** 统一简体字形后再比较（只做繁转简，幂等；不做任何别名/拆分放宽）。 */
+function toSimplified(text: string | null | undefined): string {
+  return applyVariant(String(text || ""), "simplified");
+}
 
 /** 括号内出现这些词 = 版本标识(必须保留并一致),其余括号按说明性后缀剥离。 */
 const VERSION_BRACKET_KEYWORDS =
@@ -55,8 +63,8 @@ export function stripDecorativeTitleBrackets(title: string): string {
 
 /** 标题宽松等价:严格规范化相等,或剥离说明性括号后缀后规范化相等。 */
 export function titlesLooseEqual(wantTitle: string | null | undefined, candTitle: string | null | undefined): boolean {
-  const a = String(wantTitle || "");
-  const b = String(candTitle || "");
+  const a = toSimplified(wantTitle);
+  const b = toSimplified(candTitle);
   if (!a.trim() || !b.trim()) return false;
   if (strictNormEquals(a, b)) return true;
   const sa = stripDecorativeTitleBrackets(a);
@@ -68,7 +76,7 @@ export function titlesLooseEqual(wantTitle: string | null | undefined, candTitle
 /** 歌手 token 化:合并歌手「A、B」拆分为规范化 token 集合(与 match.ts / importGate 同口径)。
  *  纯假名/谚文 token 规范化为空串,回退保留原文(trim+lowercase),避免假名歌手 token 被静默丢弃。 */
 export function artistTokens(artist: string | null | undefined): string[] {
-  return String(artist || "")
+  return toSimplified(artist)
     .split(/[/、&,；;，.&]|feat\.|ft\./i)
     .map((s) => normalizeTitleStrict(s) || String(s || "").replace(/\s+/g, "").trim().toLowerCase())
     .filter(Boolean);

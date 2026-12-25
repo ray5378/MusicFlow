@@ -2,7 +2,15 @@
 // the backend opens its SQLite DB at module-load time.
 import "../plugins/_env.js";
 
-import { describe, it, expect, beforeAll, afterAll } from "vitest";
+import { describe, it, expect, beforeAll, afterAll, vi } from "vitest";
+
+// 本文件只验证 DLNA 全通道管道出流（fixture 是 2s 小音频）；内容判官由
+// contentJudge / bufferHeadWait / streamFallbackContentGate 专项覆盖
+// （2026-12-25 起 too-small 不再弱放行，2s 小文件会被判死）。
+vi.mock("../../src/services/contentJudge/judge.js", async (importOriginal) => {
+  const actual = await importOriginal<any>();
+  return { ...actual, judgeBuffer: async () => ({ dead: false, via: "metadata" }) };
+});
 import { Hono } from "hono";
 import { getRequestListener } from "@hono/node-server";
 import fs from "node:fs";

@@ -13,6 +13,13 @@
 //      (ii)  慢源:投影超上界 ⇒ 远早于上界回退直通,后台循环不取消、可再命中;
 //      (iii) 搭车:预取在途 ⇒ 冷播放零额外上游(calls 不 +1)。
 import { describe, it, expect, beforeAll, beforeEach, afterEach, vi } from "vitest";
+
+// 本文件只验证投影早退/搭车；内容判官由 prefetchCache/bufferHeadWait 专项覆盖
+// （2026-12-25 起解析失败 fail-closed，旧假 FLAC 不再能靠「保守放过」通过）。
+vi.mock("../../src/services/contentJudge/judge.js", async (importOriginal) => {
+  const actual = await importOriginal<any>();
+  return { ...actual, judgeBuffer: async () => ({ dead: false, via: "metadata" }) };
+});
 import { sqlite } from "../../src/db/index.js";
 import {
   PROJECTION_MIN_OBSERVE_MS,

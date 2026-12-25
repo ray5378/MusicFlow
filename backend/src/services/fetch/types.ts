@@ -166,8 +166,6 @@ export interface QualityConfig {
   minDurationSec: number;
   /** 最长时长（秒），过滤串烧 */
   maxDurationSec: number;
-  /** 与目标时长的容差（秒） */
-  durationToleranceSec: number;
   /** 标题命中即排除 */
   excludeTitleKeywords: string[];
   /** 打分时是否惩罚 live / remix / acoustic / cover 等非录音室版本 */
@@ -212,8 +210,8 @@ export const DEFAULT_QUALITY_CONFIG: QualityConfig = {
   fakeLosslessMinEffBitrate: 700,
   minDurationSec: 30,
   maxDurationSec: 900,
-  // 默认 3.0s 过严（2026-10-10 240 实测：Live/重制版与候选动辄差 3s+ → 79/140 全拒 BELOW_BAR）。
-  durationToleranceSec: 10.0,
+  // 时长确定性不再由质量门槛单独设容差（原 durationToleranceSec 已清理）：
+  // 统一由内置插件「内容确定性判官」的 durationDeltaSec（默认 2 秒）判定。
   excludeTitleKeywords: ["试听", "铃声", "片段", "DJ版", "串烧", "伴奏", "清唱", "广场舞"],
   preferStudioVersion: true,
   fakeLosslessEncoderHints: ["Lavc", "LAME", "Fraunhofer"],

@@ -64,16 +64,6 @@
                 <el-form-item :label="t('admin.fetch.config.preferLossless')">
                   <el-switch v-model="config.preferLossless" />
                 </el-form-item>
-                <el-form-item :label="t('admin.fetch.config.durationToleranceSec')">
-                  <el-input-number
-                    v-model="config.durationToleranceSec"
-                    :min="0"
-                    :max="60"
-                    :step="1"
-                    controls-position="right"
-                  />
-                  <div class="hint">{{ t("admin.fetch.config.durationToleranceSecHint") }}</div>
-                </el-form-item>
               </div>
             </section>
 
@@ -468,7 +458,6 @@ function defaultConfig(): ConfigForm {
     cacheRoot: "/MUSIC/DOWNLOADCACHE",
     qualityFloor: "any",
     minBitrateKbps: 90,
-    durationToleranceSec: 10,
     minSampleRateHz: 44100,
     preferLossless: true,
     skipIfInLibrary: true,
@@ -539,6 +528,12 @@ function onSsrfInput(v: string): void {
 // 转码采样率/位深为「可选」字段：UI 用 "follow" 表示「跟随源」，提交时省略该键。
 function buildConfigPayload(): Record<string, unknown> {
   const payload: Record<string, unknown> = { ...config };
+  // 旧质量门槛时长容差已清理（统一由内容确定性判官的 durationDeltaSec 判定）：不再回传。
+  delete payload.durationToleranceSec;
+  if (payload.quality && typeof payload.quality === "object" && !Array.isArray(payload.quality)) {
+    payload.quality = { ...(payload.quality as Record<string, unknown>) };
+    delete (payload.quality as Record<string, unknown>).durationToleranceSec;
+  }
   if (payload.transcodeSampleRateHz === "follow") delete payload.transcodeSampleRateHz;
   if (payload.transcodeBitDepth === "follow") delete payload.transcodeBitDepth;
   return payload;

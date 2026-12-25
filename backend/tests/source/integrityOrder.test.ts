@@ -9,14 +9,14 @@
 //   ① 非音频（HTML/JSON 错误页）⇒ not-audio 硬结论（无论多小/多大都走负缓存）；
 //   ② 是音频但太小 ⇒ 先过**硬算术下界**（2026-10-27，《纵身一跃》补刀）：
 //      buf < expectedSec × 4000（32kbps 地板，装不下期望时长）⇒ too-small-hard
-//      硬判死（记负缓存）；装得下但 <64KB ⇒ too-small 弱信号（保持「重试一次、
-//      不记负缓存」—— 那套宽待只配给「装得下、只是这次拿少了」的场景）；
+//      硬判死；装得下但 <64KB ⇒ too-small（2026-12-25 起同样判死；预取侧仅重试一次，
+//      重试仍过小按判死记负缓存，不再弱放行）；
 //   ③ 正常 mp3 不受影响（缓存路径未退化）；
 //   ④ 60s 真音频 vs 期望 276s ⇒ preview（metadata 口径 15s）；
 //   ⑤ 期望 0 ⇒ 放过。
 // 判据只读入参 Buffer + music-metadata 的 mock 返回值，不碰网络 / 不解真码。
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { judgePrefetchedBuffer } from "../../src/services/source/prefetchCache.js";
+import { judgeBuffer } from "../../src/services/contentJudge/judge.js";
 
 // music-metadata 的 parseBuffer 由本文件控制返回时长/码率（判官档 3/4 的输入）。
 const mm = vi.hoisted(() => ({ duration: 276, bitrate: 0, fail: false }));
@@ -52,48 +52,48 @@ beforeEach(() => {
   mm.fail = false;
 });
 
-describe("judgePrefetchedBuffer：magic 先于 too-small（顺序锁）", () => {
+describe("judgeBuffer：magic 先于 too-small（顺序锁）", () => {
   it("2KB HTML 错误页（<64KB）⇒ not-audio 硬结论，而不是 too-small", async () => {
-    const v = await judgePrefetchedBuffer(htmlErrorPage(2 * 1024), 276);
+    const v = await judgeBuffer(htmlErrorPage(2 * 1024), 276);
     expect(v.dead).toBe(true);
     expect(v.reason).toBe("not-audio");
     expect(v.reason).not.toBe("too-small");
   });
 
   it("900B JSON 错误页 ⇒ not-audio（体积再小也走硬结论）", async () => {
-    const v = await judgePrefetchedBuffer(jsonErrorPage(), 276);
+    const v = await judgeBuffer(jsonErrorPage(), 276);
     expect(v.dead).toBe(true);
     expect(v.reason).toBe("not-audio");
   });
 
   it("80KB HTML（> 64KB，旧顺序也能抓到）⇒ 仍是 not-audio（不小于阈值不影响判据）", async () => {
-    const v = await judgePrefetchedBuffer(htmlErrorPage(80 * 1024), 276);
+    const v = await judgeBuffer(htmlErrorPage(80 * 1024), 276);
     expect(v.dead).toBe(true);
     expect(v.reason).toBe("not-audio");
   });
 
   it("10KB 真 mp3 vs 期望 276s ⇒ too-small-hard 硬判死（装不下 276s，2026-10-27 起不再按弱信号放行）", async () => {
-    const v = await judgePrefetchedBuffer(mp3Bytes(10 * 1024), 276);
+    const v = await judgeBuffer(mp3Bytes(10 * 1024), 276);
     expect(v.dead).toBe(true);
     expect(v.reason).toBe("too-small-hard");
   });
 
-  it("45KB 真 mp3 vs 期望 10s（装得下 10s×32kbps）⇒ too-small 弱信号（重试一次、不记负缓存）", async () => {
-    // 45_000 > 10×4000=40_000：地板码率下装得下 10s ⇒ 不是硬结论，保持弱信号宽待。
-    const v = await judgePrefetchedBuffer(mp3Bytes(45 * 1000), 10);
+  it("45KB 真 mp3 vs 期望 10s（装得下 10s×32kbps）⇒ too-small 判死（2026-12-25 起不再弱放行）", async () => {
+    // 45_000 > 10×4000=40_000：地板码率下装得下 10s ⇒ 不落硬下界，仍按 too-small 判死。
+    const v = await judgeBuffer(mp3Bytes(45 * 1000), 10);
     expect(v.dead).toBe(true);
     expect(v.reason).toBe("too-small");
   });
 
   it("39KB 真 mp3 vs 期望 10s（差 1KB 装不下）⇒ too-small-hard（下界贴线不放过）", async () => {
-    const v = await judgePrefetchedBuffer(mp3Bytes(39 * 1000), 10);
+    const v = await judgeBuffer(mp3Bytes(39 * 1000), 10);
     expect(v.dead).toBe(true);
     expect(v.reason).toBe("too-small-hard");
   });
 
   it("正常 mp3（128KB / 解析出 276s）⇒ 放过（缓存路径不受影响）", async () => {
     mm.duration = 276;
-    const v = await judgePrefetchedBuffer(mp3Bytes(128 * 1024), 276);
+    const v = await judgeBuffer(mp3Bytes(128 * 1024), 276);
     expect(v.dead).toBe(false);
     expect(v.reason).toBeUndefined();
     expect(v.via).toBe("metadata");
@@ -101,10 +101,10 @@ describe("judgePrefetchedBuffer：magic 先于 too-small（顺序锁）", () => 
   });
 });
 
-describe("judgePrefetchedBuffer：时长档（不受顺序调整影响）", () => {
+describe("judgeBuffer：时长档（不受顺序调整影响）", () => {
   it("60s 真音频 vs 期望 276s ⇒ preview（metadata 口径 15s）", async () => {
     mm.duration = 60;
-    const v = await judgePrefetchedBuffer(mp3Bytes(128 * 1024), 276);
+    const v = await judgeBuffer(mp3Bytes(128 * 1024), 276);
     expect(v.dead).toBe(true);
     expect(v.reason).toBe("preview");
     expect(v.via).toBe("metadata");
@@ -114,13 +114,13 @@ describe("judgePrefetchedBuffer：时长档（不受顺序调整影响）", () =
 
   it("期望 0（曲库无基准）⇒ 60s 也放过", async () => {
     mm.duration = 60;
-    const v = await judgePrefetchedBuffer(mp3Bytes(128 * 1024), 0);
+    const v = await judgeBuffer(mp3Bytes(128 * 1024), 0);
     expect(v.dead).toBe(false);
     expect(v.expectedSec).toBeUndefined();
   });
 
   it("期望 0 且内容是非音频 ⇒ 仍判 not-audio（硬结论不依赖基准）", async () => {
-    const v = await judgePrefetchedBuffer(htmlErrorPage(2 * 1024), 0);
+    const v = await judgeBuffer(htmlErrorPage(2 * 1024), 0);
     expect(v.dead).toBe(true);
     expect(v.reason).toBe("not-audio");
   });

@@ -29,6 +29,13 @@
 // 「recheckOnlineDirect 自己的 catch 是构造上够不到的」。
 import "../../plugins/_env.js";
 
+// 本文件只验证换源/缓存收尾；内容判官由 streamFallbackContentGate.test.ts 专项覆盖
+// （2026-12-25 起解析失败 fail-closed，旧 70KB 假音频不再能靠「保守放过」通过）。
+vi.mock("../../../src/services/contentJudge/judge.js", async (importOriginal) => {
+  const actual = await importOriginal<any>();
+  return { ...actual, judgeBuffer: async () => ({ dead: false, via: "metadata" }) };
+});
+
 import { describe, it, expect, beforeAll, afterAll, afterEach, vi } from "vitest";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";

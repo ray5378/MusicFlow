@@ -26,7 +26,9 @@ import { createLogger } from "../../utils/logger.js";
 import { resolveFfmpeg } from "../transcode.js";
 import { probeFile } from "./probe.js";
 import { SNIFF_BYTES, readHead, sniffMagic } from "./sniff.js";
-import { DEFAULT_QUALITY_CONFIG, type FetchErrorCode } from "./types.js";
+import { type FetchErrorCode } from "./types.js";
+import { getContentJudgeSettings } from "../contentJudge/config.js";
+import { judgeFile } from "../contentJudge/judge.js";
 
 // `sniffMagic` 的历史出口在本模块（取流侧 prefetchCache.ts 与 integrity.test.ts 都从这里
 // import）。实现已下沉到 `sniff.ts`（免得与 probe.ts 形成循环依赖），此处原样再导出，
@@ -46,8 +48,16 @@ export interface IntegrityExpect {
   sha256?: string;
   /** 期望时长（秒） */
   durationSec?: number;
-  /** 时长容差（秒），缺省取 DEFAULT_QUALITY_CONFIG.durationToleranceSec */
+  /** 时长容差（秒），缺省取内容确定性判官的 durationDeltaSec */
   durationToleranceSec?: number;
+  /** 跳过时长对比（内容确定性判官开启时由判官统一按插件配置判时长/码率推算，避免双重口径） */
+  skipDuration?: boolean;
+  /** 是否调用内容确定性判官（core-content-judge 插件）；由编排层按插件总开关传入。 */
+  contentJudge?: boolean;
+  /** 曲目身份（内容判官核对内嵌标签；专辑不强制）。 */
+  title?: string;
+  artist?: string;
+  album?: string;
 }
 
 /** 校验细节，全部可留痕（日志/排障用）。 */
@@ -180,6 +190,30 @@ export async function verifyIntegrity(
       };
     }
   }
+  // ---- ①.5 内容确定性判官（core-content-judge 插件）：播放/下载/洗版共用同一套身份/时长判据 ----
+  if (expect.contentJudge) {
+    const jv = await judgeFile(file, typeof expect.durationSec === "number" ? expect.durationSec : 0, {
+      title: expect.title,
+      artist: expect.artist,
+      album: expect.album,
+    });
+    if (jv.dead) {
+      const act = jv.actualSec !== undefined ? ` 实际${Math.round(jv.actualSec)}s` : "";
+      const exp = jv.expectedSec !== undefined ? ` 期望${Math.round(jv.expectedSec)}s` : "";
+      return {
+        ok: false,
+        level: "probe",
+        // 非音频错误页 / 无法解析核实（unverifiable）属源侧问题（非永久）；身份/试听/截断/
+        // 过小用 DURATION_MISMATCH（非永久），避免误进 deadSongPurge 把歌曲移出曲库。
+        code: jv.reason === "not-audio" || jv.reason === "unverifiable" ? "SOURCE_INVALID" : "DURATION_MISMATCH",
+        detail,
+        warnings: [
+          ...warnings,
+          `内容确定性判官拒绝: reason=${jv.reason}${act}${exp}${jv.detail ? ` (${jv.detail})` : ""}`,
+        ],
+      };
+    }
+  }
   if (level === "length") return { ok: true, level, detail, warnings };
 
   // ---- ② magic：文件头必须是音频（挡 HTML/JSON 错误页这类假成功）----
@@ -217,10 +251,10 @@ export async function verifyIntegrity(
   }
   detail.durationSec = media.durationSec;
   detail.container = media.container;
-  if (typeof expect.durationSec === "number" && expect.durationSec > 0) {
+  if (!expect.skipDuration && typeof expect.durationSec === "number" && expect.durationSec > 0) {
     const tol = typeof expect.durationToleranceSec === "number"
       ? expect.durationToleranceSec
-      : DEFAULT_QUALITY_CONFIG.durationToleranceSec;
+      : getContentJudgeSettings().durationDeltaSec;
     if (media.durationSec === undefined) {
       // 「解析得到音频流但读不出时长」≠ 文件坏：Ogg/Opus 之类容器可以不写时长，
       // 拿不到时长只说明**无法证明是完整曲目**（可能被截断，也可能是元数据缺失）。

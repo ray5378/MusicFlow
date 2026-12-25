@@ -1,8 +1,5 @@
-// ==================== core-prefetch 内置插件:播种 / 强制启用 / 旧配置迁移 ====================
-// 2026-12-20 用户拍板:整张「预取与判官」卡片搬进 core-prefetch(config-only);
-//   - 插件行强制启用(不可停用,seed 把历史被关过的行拉回 1);
-//   - 旧 settings 键 prefetch.settings 一次性迁入插件 config,保留旧值;
-//   - manifest configSchema 11 字段默认值 = 文档默认(判官 8s/15s);预取宽限已迁至「媒体获取」页设置。
+// ==================== core-prefetch / core-content-judge 内置插件:播种 / 强制启用 / 旧配置迁移 ====================
+// 判官已从 core-prefetch 拆成独立内置插件 core-content-judge（播放/下载/洗版统一生效）。
 import { describe, it, expect, beforeAll, beforeEach } from "vitest";
 import { db, initDatabase, sqlite } from "../../src/db/index.js";
 import { plugins } from "../../src/db/schema.js";
@@ -10,21 +7,27 @@ import { eq } from "drizzle-orm";
 import { registerBuiltinPlugins, seedPluginRows } from "../../src/plugins/builtins.js";
 import { getPluginConfig, invalidatePluginCatalog } from "../../src/plugins/registry.js";
 import { prefetchManifest, PREFETCH_PLUGIN_ID } from "../../src/services/plugin/core/prefetch.js";
+import {
+  contentJudgeManifest,
+  CONTENT_JUDGE_PLUGIN_ID,
+} from "../../src/services/plugin/core/contentJudge.js";
 import { getPrefetchSettings, PREFETCH_SETTINGS_KEY } from "../../src/services/source/prefetchConfig.js";
+import { getContentJudgeSettings } from "../../src/services/contentJudge/config.js";
 
 const LEGACY_KEY = PREFETCH_SETTINGS_KEY;
 const FLAG_KEY = "plugin.prefetch.migrated.v1";
+const JUDGE_FLAG_KEY = "plugin.contentJudge.migrated.v1";
 
-function coreRow(): any {
-  return db.select().from(plugins).where(eq(plugins.name, PREFETCH_PLUGIN_ID)).get();
+function rowOf(id: string): any {
+  return db.select().from(plugins).where(eq(plugins.name, id)).get();
 }
 
 function resetPluginSeedState(): void {
-  sqlite.prepare("DELETE FROM settings WHERE key IN (?, ?)").run(LEGACY_KEY, FLAG_KEY);
-  sqlite.prepare("DELETE FROM plugins WHERE name = ?").run(PREFETCH_PLUGIN_ID);
+  sqlite.prepare("DELETE FROM settings WHERE key IN (?, ?, ?)").run(LEGACY_KEY, FLAG_KEY, JUDGE_FLAG_KEY);
+  sqlite.prepare("DELETE FROM plugins WHERE name IN (?, ?)").run(PREFETCH_PLUGIN_ID, CONTENT_JUDGE_PLUGIN_ID);
   invalidatePluginCatalog();
-  seedPluginRows(); // 种出默认 core-prefetch 行(此调用会顺手写迁移标记)
-  sqlite.prepare("DELETE FROM settings WHERE key = ?").run(FLAG_KEY); // 让每个用例都可独立验证迁移
+  seedPluginRows(); // 种出默认行(此调用会顺手写迁移标记)
+  sqlite.prepare("DELETE FROM settings WHERE key IN (?, ?)").run(FLAG_KEY, JUDGE_FLAG_KEY);
   invalidatePluginCatalog();
 }
 
@@ -38,57 +41,88 @@ beforeEach(() => {
 });
 
 describe("core-prefetch manifest 与默认配置", () => {
-  it("manifest:core 类型 / prefetchJudge 能力 / 11 个配置字段 / 默认 8s-15s", () => {
+  it("manifest:core 类型 / prefetchJudge 能力 / 6 个预取配置字段", () => {
     expect(prefetchManifest.id).toBe("core-prefetch");
     expect(prefetchManifest.type).toBe("core");
     expect(prefetchManifest.capabilities).toContain("prefetchJudge");
     expect(prefetchManifest.defaultEnabled).toBe(true);
     const schema = prefetchManifest.configSchema;
-    expect(schema).toHaveLength(11);
+    expect(schema).toHaveLength(6);
     const byKey = Object.fromEntries(schema.map((f) => [f.key, f]));
-    expect(byKey.deadlineSec).toBeUndefined(); // 已迁至「媒体获取」页「预取宽限等待」
-    expect(byKey.integrityEnabled.type).toBe("switch");
-    expect(byKey.integrityEnabled.default).toBe(true);
-    expect(byKey.integrityDeltaSec.default).toBe(8);
-    expect(byKey.integrityBitrateDeltaSec.default).toBe(15);
-    expect(byKey.minAudioKB.default).toBe(64);
-    expect(byKey.precheckWaitMs.default).toBe(3000);
+    expect(byKey.deadlineSec).toBeUndefined();
+    expect(byKey.integrityEnabled).toBeUndefined();
+    expect(byKey.integrityDeltaSec).toBeUndefined();
+    expect(byKey.integrityBitrateDeltaSec).toBeUndefined();
+    expect(byKey.minAudioKB).toBeUndefined();
+    expect(byKey.precheckWaitMs).toBeUndefined();
     expect(prefetchManifest.i18n?.en?.fields).toBeTruthy();
   });
 
-  it("seed 后插件行 enabled=1,config 为空(缺省走 env/默认),生效值为 11 字段默认", () => {
-    const row = coreRow();
+  it("seed 后插件行 enabled=1,config 为空(缺省走 env/默认),生效值为 manifest 默认", () => {
+    const row = rowOf(PREFETCH_PLUGIN_ID);
     expect(row).toBeTruthy();
     expect(row.enabled).toBe(1);
-    expect(JSON.parse(row.manifest).capabilities).toContain("prefetchJudge");
-    // 空配置播种:保留 env 覆盖能力(否则默认值被写成显式配置会盖掉 env)。
     expect(JSON.parse(row.config)).toEqual({});
     const s = getPrefetchSettings();
     for (const f of prefetchManifest.configSchema) {
       expect((s as any)[f.key], f.key).toEqual(f.default);
     }
-    expect(s.integrityDeltaSec).toBe(8);
-    expect(s.integrityBitrateDeltaSec).toBe(15);
   });
 });
 
-describe("core-prefetch 强制启用(不可停用)", () => {
-  it("历史行 enabled=0 ⇒ seedPluginRows 拉回 1", () => {
-    db.update(plugins).set({ enabled: 0 }).where(eq(plugins.name, PREFETCH_PLUGIN_ID)).run();
-    expect(coreRow().enabled).toBe(0);
+describe("core-content-judge manifest 与默认配置", () => {
+  it("manifest:core 类型 / contentJudge 能力 / 5 个判官配置字段 / 默认 8s-15s", () => {
+    expect(contentJudgeManifest.id).toBe("core-content-judge");
+    expect(contentJudgeManifest.type).toBe("core");
+    expect(contentJudgeManifest.capabilities).toContain("contentJudge");
+    expect(contentJudgeManifest.defaultEnabled).toBe(true);
+    const schema = contentJudgeManifest.configSchema;
+    expect(schema).toHaveLength(5);
+    const byKey = Object.fromEntries(schema.map((f) => [f.key, f]));
+    expect(byKey.enabled.type).toBe("switch");
+    expect(byKey.enabled.default).toBe(true);
+    expect(byKey.durationDeltaSec.default).toBe(2);
+    expect(byKey.bitrateDeltaSec.default).toBe(10);
+    expect(byKey.minAudioKB.default).toBe(64);
+    expect(byKey.precheckWaitMs.default).toBe(3000);
+    expect(contentJudgeManifest.i18n?.en?.fields).toBeTruthy();
+  });
+
+  it("seed 后插件行 enabled=1,config 为空,生效值为 manifest 默认", () => {
+    const row = rowOf(CONTENT_JUDGE_PLUGIN_ID);
+    expect(row).toBeTruthy();
+    expect(row.enabled).toBe(1);
+    expect(JSON.parse(row.config)).toEqual({});
+    const s = getContentJudgeSettings();
+    expect(s.enabled).toBe(true);
+    expect(s.durationDeltaSec).toBe(2);
+    expect(s.bitrateDeltaSec).toBe(10);
+    expect(s.minAudioKB).toBe(64);
+    expect(s.precheckWaitMs).toBe(3000);
+  });
+});
+
+describe("强制启用(不可停用)", () => {
+  it("历史行 enabled=0 ⇒ seedPluginRows 拉回 1（预取与判官两个插件）", () => {
+    for (const id of [PREFETCH_PLUGIN_ID, CONTENT_JUDGE_PLUGIN_ID]) {
+      db.update(plugins).set({ enabled: 0 }).where(eq(plugins.name, id)).run();
+      expect(rowOf(id).enabled).toBe(0);
+    }
     seedPluginRows();
-    expect(coreRow().enabled).toBe(1);
+    expect(rowOf(PREFETCH_PLUGIN_ID).enabled).toBe(1);
+    expect(rowOf(CONTENT_JUDGE_PLUGIN_ID).enabled).toBe(1);
   });
 
   it("手工写库关闭后,不因重复 seed 丢失用户 config(只拉 enabled)", () => {
+    const cur = JSON.parse(rowOf(CONTENT_JUDGE_PLUGIN_ID).config);
     db.update(plugins)
-      .set({ enabled: 0, config: JSON.stringify({ ...JSON.parse(coreRow().config), lookahead: 4 }) })
-      .where(eq(plugins.name, PREFETCH_PLUGIN_ID))
+      .set({ enabled: 0, config: JSON.stringify({ ...cur, durationDeltaSec: 12 }) })
+      .where(eq(plugins.name, CONTENT_JUDGE_PLUGIN_ID))
       .run();
     seedPluginRows();
-    const row = coreRow();
+    const row = rowOf(CONTENT_JUDGE_PLUGIN_ID);
     expect(row.enabled).toBe(1);
-    expect(JSON.parse(row.config).lookahead).toBe(4);
+    expect(JSON.parse(row.config).durationDeltaSec).toBe(12);
   });
 });
 
@@ -101,76 +135,92 @@ describe("旧 settings 键 prefetch.settings 一次性迁移", () => {
     stallSec: 20,
     entryTtlSec: 300,
     maxAltSources: 4,
-    integrityEnabled: true,
+    integrityEnabled: false,
     integrityDeltaSec: 30,
     integrityBitrateDeltaSec: 80,
     minAudioKB: 2048,
     precheckWaitMs: 1500,
   };
 
-  it("迁移保留旧值(不悄悄回默认),并写入 plugins 表 core-prefetch config", () => {
+  it("预取字段进 core-prefetch，判官字段映射进 core-content-judge，旧判官键从预取配置移除", () => {
     sqlite
       .prepare("INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES (?,?,?)")
       .run(LEGACY_KEY, JSON.stringify(LEGACY), new Date().toISOString());
-    sqlite.prepare("DELETE FROM plugins WHERE name = ?").run(PREFETCH_PLUGIN_ID);
+    sqlite.prepare("DELETE FROM plugins WHERE name IN (?, ?)").run(PREFETCH_PLUGIN_ID, CONTENT_JUDGE_PLUGIN_ID);
     invalidatePluginCatalog();
     seedPluginRows();
-    const row = coreRow();
-    expect(row.enabled).toBe(1);
-    const cfg = JSON.parse(row.config);
-    for (const [k, v] of Object.entries(LEGACY)) expect(cfg[k], k).toEqual(v);
-    // 判官入口读到的也是旧值(240 迁移后需手动改 8/15 的场景)。
-    const s = getPrefetchSettings();
-    expect(s.integrityDeltaSec).toBe(30);
-    expect(s.integrityBitrateDeltaSec).toBe(80);
-    expect(s.minAudioKB).toBe(2048);
-    // 迁移标记已写入 ⇒ 不再重复迁移。
-    const flag = sqlite.prepare("SELECT value FROM settings WHERE key = ?").get(FLAG_KEY) as any;
-    expect(flag?.value).toBe("1");
+    const prefetchCfg = JSON.parse(rowOf(PREFETCH_PLUGIN_ID).config);
+    expect(prefetchCfg.lookahead).toBe(2);
+    expect(prefetchCfg.maxAltSources).toBe(4);
+    expect(prefetchCfg.integrityEnabled).toBeUndefined();
+    expect(prefetchCfg.integrityDeltaSec).toBeUndefined();
+    expect(prefetchCfg.precheckWaitMs).toBeUndefined();
+
+    const judgeCfg = JSON.parse(rowOf(CONTENT_JUDGE_PLUGIN_ID).config);
+    expect(judgeCfg.enabled).toBe(false);
+    expect(judgeCfg.durationDeltaSec).toBe(30);
+    expect(judgeCfg.bitrateDeltaSec).toBe(80);
+    expect(judgeCfg.minAudioKB).toBe(2048);
+    expect(judgeCfg.precheckWaitMs).toBe(1500);
+
+    const js = getContentJudgeSettings();
+    expect(js.enabled).toBe(false);
+    expect(js.durationDeltaSec).toBe(30);
+    expect(js.bitrateDeltaSec).toBe(80);
+    expect(js.minAudioKB).toBe(2048);
+    expect(js.precheckWaitMs).toBe(1500);
+
+    // 旧 settings 键里的判官字段同步清理(预取字段保留,不误删)。
+    const legacyLeft = JSON.parse((sqlite.prepare("SELECT value FROM settings WHERE key = ?").get(LEGACY_KEY) as any)?.value || "{}");
+    expect(legacyLeft.integrityEnabled).toBeUndefined();
+    expect(legacyLeft.integrityDeltaSec).toBeUndefined();
+    expect(legacyLeft.integrityBitrateDeltaSec).toBeUndefined();
+    expect(legacyLeft.minAudioKB).toBeUndefined();
+    expect(legacyLeft.precheckWaitMs).toBeUndefined();
+    expect(legacyLeft.lookahead).toBe(2);
+
+    expect((sqlite.prepare("SELECT value FROM settings WHERE key = ?").get(FLAG_KEY) as any)?.value).toBe("1");
+    expect((sqlite.prepare("SELECT value FROM settings WHERE key = ?").get(JUDGE_FLAG_KEY) as any)?.value).toBe("1");
   });
 
   it("只迁移一次:迁移后用户改成 8/15,后续 seed/重启不再被旧 settings 覆盖", () => {
     sqlite
       .prepare("INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES (?,?,?)")
       .run(LEGACY_KEY, JSON.stringify(LEGACY), new Date().toISOString());
-    sqlite.prepare("DELETE FROM plugins WHERE name = ?").run(PREFETCH_PLUGIN_ID);
-    seedPluginRows(); // 触发迁移,标记置 1
-    // 240 手动改 8/15(旧 settings 仍留在库里)
-    const cur = JSON.parse(coreRow().config);
+    sqlite.prepare("DELETE FROM plugins WHERE name IN (?, ?)").run(PREFETCH_PLUGIN_ID, CONTENT_JUDGE_PLUGIN_ID);
+    seedPluginRows();
+    const cur = JSON.parse(rowOf(CONTENT_JUDGE_PLUGIN_ID).config);
     db.update(plugins)
-      .set({ config: JSON.stringify({ ...cur, integrityDeltaSec: 8, integrityBitrateDeltaSec: 15 }) })
-      .where(eq(plugins.name, PREFETCH_PLUGIN_ID))
+      .set({ config: JSON.stringify({ ...cur, durationDeltaSec: 8, bitrateDeltaSec: 15 }) })
+      .where(eq(plugins.name, CONTENT_JUDGE_PLUGIN_ID))
       .run();
     invalidatePluginCatalog();
-    // 再次 seed(模拟重启):已有行保留配置;即使删行重种,标记也阻止旧值回灌
     seedPluginRows();
-    expect(JSON.parse(coreRow().config).integrityDeltaSec).toBe(8);
-    db.delete(plugins).where(eq(plugins.name, PREFETCH_PLUGIN_ID)).run();
+    expect(JSON.parse(rowOf(CONTENT_JUDGE_PLUGIN_ID).config).durationDeltaSec).toBe(8);
+    db.delete(plugins).where(eq(plugins.name, CONTENT_JUDGE_PLUGIN_ID)).run();
     seedPluginRows();
-    // 空配置播种 ⇒ 生效值回落默认 8/15(旧 settings 不再回灌)
-    const eff = getPrefetchSettings();
-    expect(eff.integrityDeltaSec).toBe(8);
-    expect(eff.integrityBitrateDeltaSec).toBe(15);
+    const eff = getContentJudgeSettings();
+    expect(eff.durationDeltaSec).toBe(2);
+    expect(eff.bitrateDeltaSec).toBe(10);
   });
 
   it("旧 settings 坏 JSON ⇒ 忽略,保持插件默认(8/15),仍写迁移标记", () => {
     sqlite
       .prepare("INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES (?,?,?)")
       .run(LEGACY_KEY, "{bad-json", new Date().toISOString());
-    sqlite.prepare("DELETE FROM plugins WHERE name = ?").run(PREFETCH_PLUGIN_ID);
+    sqlite.prepare("DELETE FROM plugins WHERE name IN (?, ?)").run(PREFETCH_PLUGIN_ID, CONTENT_JUDGE_PLUGIN_ID);
     invalidatePluginCatalog();
     seedPluginRows();
-    const eff = getPrefetchSettings();
-    expect(eff.integrityDeltaSec).toBe(8);
-    expect(eff.integrityBitrateDeltaSec).toBe(15);
-    const flag = sqlite.prepare("SELECT value FROM settings WHERE key = ?").get(FLAG_KEY) as any;
-    expect(flag?.value).toBe("1");
+    const eff = getContentJudgeSettings();
+    expect(eff.durationDeltaSec).toBe(2);
+    expect(eff.bitrateDeltaSec).toBe(10);
+    expect((sqlite.prepare("SELECT value FROM settings WHERE key = ?").get(JUDGE_FLAG_KEY) as any)?.value).toBe("1");
   });
 });
 
 describe("getPluginConfig 读取的是插件行 config", () => {
   it("写入 config 后 getPluginConfig 返回新值", () => {
-    const cur = JSON.parse(coreRow().config);
+    const cur = JSON.parse(rowOf(PREFETCH_PLUGIN_ID).config);
     db.update(plugins)
       .set({ config: JSON.stringify({ ...cur, lookahead: 5 }) })
       .where(eq(plugins.name, PREFETCH_PLUGIN_ID))

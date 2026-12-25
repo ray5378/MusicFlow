@@ -8,6 +8,13 @@
 // MUST be the first import: redirects DATA_DIR to an isolated temp dir.
 import "../plugins/_env.js";
 
+// 本文件只验证保存优先级后清缓存；内容判官由 streamFallbackContentGate.test.ts 专项覆盖
+// （2026-12-25 起解析失败 fail-closed，旧 70KB 假音频不再能靠「保守放过」通过）。
+vi.mock("../../src/services/contentJudge/judge.js", async (importOriginal) => {
+  const actual = await importOriginal<any>();
+  return { ...actual, judgeBuffer: async () => ({ dead: false, via: "metadata" }) };
+});
+
 import { describe, it, expect, beforeAll, afterEach, vi } from "vitest";
 import { Hono } from "hono";
 import md5 from "md5";

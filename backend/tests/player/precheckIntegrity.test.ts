@@ -56,7 +56,7 @@ vi.mock("../../src/services/source/resolveAudio.js", () => ({
 
 import { QueueController } from "../../src/services/player/QueueController.js";
 import { sqlite } from "../../src/db/index.js";
-import { PREFETCH_NUM_SPECS } from "../../src/services/source/prefetchConfig.js";
+import { CONTENT_JUDGE_NUM_SPECS } from "../../src/services/contentJudge/config.js";
 
 const ENV_KEYS = ["PREFETCH_PRECHECK_WAIT_MS", "PREFETCH_INTEGRITY_OFF"] as const;
 let envSaved: Record<string, string | undefined> = {};
@@ -174,7 +174,7 @@ describe("第六闸 precheckIntegrity：有界等待与判死落地", () => {
     // 2026-10-21 240 事故：playCurrent 被一次 await 永久占用。这一闸的等待必须**严格小于**
     // 外层兜底（2026-12-17 换源预算 6s→15s 后由 10s 调到 25s），否则等于把「永久占用」
     // 的口子又开了一遍。precheck 上限仍是 9000，只是外层变大，约束依旧成立。
-    const spec = (PREFETCH_NUM_SPECS as Record<string, any>).precheckWaitMs;
+    const spec = (CONTENT_JUDGE_NUM_SPECS as Record<string, any>).precheckWaitMs;
     expect(spec).toBeTruthy();
     expect(spec.max).toBe(9000);
     expect(spec.max).toBeLessThan(25_000);

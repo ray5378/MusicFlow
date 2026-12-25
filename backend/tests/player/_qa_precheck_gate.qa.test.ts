@@ -44,7 +44,11 @@ vi.mock("../../src/services/source/resolveAudio.js", () => ({
 }));
 
 import { QueueController } from "../../src/services/player/QueueController.js";
-import { setPrefetchSettings, resetPrefetchSettings, getPrefetchSettings } from "../../src/services/source/prefetchConfig.js";
+import {
+  getContentJudgeSettings,
+  resetContentJudgeSettings,
+  setContentJudgeSettings,
+} from "../../src/services/contentJudge/config.js";
 
 const WEB_ROW = { id: "qg-x", duration: 200, type: "web", path: "web:abc", url: "http://x/a.mp3" };
 
@@ -106,26 +110,26 @@ describe("QA③ 第六闸：异常与弱信号必须放行（绝不误杀）", (
   });
 });
 
-describe("QA④ 配置优先级：settings(DB) > env —— env 兜底并非总是生效", () => {
-  it("无 DB 记录时：env 生效", () => {
+describe("QA④ 配置优先级：插件配置(DB) > env —— env 兜底并非总是生效", () => {
+  it("无插件配置记录时：env 生效", () => {
     process.env.PREFETCH_PRECHECK_WAIT_MS = "0";
-    resetPrefetchSettings();
-    expect(getPrefetchSettings().precheckWaitMs).toBe(0);
+    resetContentJudgeSettings();
+    expect(getContentJudgeSettings().precheckWaitMs).toBe(0);
   });
 
-  it("★ DB 里有 settings 时：env 被**覆盖**（夹具里那句 env=0 只在没人写过 settings 时才有效）", () => {
+  it("★ 插件配置有值时：env 被**覆盖**（夹具里那句 env=0 只在没人写过插件配置时才有效）", () => {
     process.env.PREFETCH_PRECHECK_WAIT_MS = "0";
-    setPrefetchSettings({ precheckWaitMs: 1500 });
-    expect(getPrefetchSettings().precheckWaitMs).toBe(1500);
-    resetPrefetchSettings();
-    expect(getPrefetchSettings().precheckWaitMs).toBe(0);
+    setContentJudgeSettings({ precheckWaitMs: 1500 });
+    expect(getContentJudgeSettings().precheckWaitMs).toBe(1500);
+    resetContentJudgeSettings();
+    expect(getContentJudgeSettings().precheckWaitMs).toBe(0);
   });
 
   it("越界值被 clamp：12000 ⇒ 9000；负数 ⇒ 0（上界严格小于 playCurrent 的 25s）", () => {
-    setPrefetchSettings({ precheckWaitMs: 12000 });
-    expect(getPrefetchSettings().precheckWaitMs).toBe(9000);
-    setPrefetchSettings({ precheckWaitMs: -5 });
-    expect(getPrefetchSettings().precheckWaitMs).toBe(0);
-    resetPrefetchSettings();
+    setContentJudgeSettings({ precheckWaitMs: 12000 });
+    expect(getContentJudgeSettings().precheckWaitMs).toBe(9000);
+    setContentJudgeSettings({ precheckWaitMs: -5 });
+    expect(getContentJudgeSettings().precheckWaitMs).toBe(0);
+    resetContentJudgeSettings();
   });
 });

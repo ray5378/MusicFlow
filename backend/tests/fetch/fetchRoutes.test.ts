@@ -133,6 +133,20 @@ describe("fetch 域：配置 / 音源 / 任务", () => {
     expect(after.body.config.downloadRoot).toBe("/MUSIC/DOWNLOAD");
   });
 
+  it("PUT /v1/fetch/config 关闭总开关：丢弃已累积的待下载入库歌（不自动触发下载）", async () => {
+    const { setSetting, getSetting } = await import("../../src/services/settings.js");
+    // 模拟已有待下发的入库歌（入库触发器把待下载集合持久化在 settings）。
+    setSetting("fetch.import.pending", JSON.stringify(["s1", "s2"]));
+    try {
+      const r = await call("PUT", "/v1/fetch/config", { enabled: false });
+      expect(r.status).toBe(200);
+      expect(r.body.config.enabled).toBe(false);
+      expect(getSetting("fetch.import.pending", "[]")).toBe("[]");
+    } finally {
+      db.delete(settings).where(eq(settings.key, "fetch.import.pending")).run();
+    }
+  });
+
   it("GET /v1/fetch/sources 返回数组", async () => {
     const r = await call("GET", "/v1/fetch/sources");
     expect(r.status).toBe(200);

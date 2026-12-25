@@ -49,6 +49,7 @@ import {
   resetUpgradeAttempts,
 } from "../../services/fetch/upgrade.js";
 import { setAutoSession } from "../../services/fetch/autoSession.js";
+import { cancelPendingImportTrigger } from "../../services/fetch/importTrigger.js";
 import {
   buildLibraryJobConfig,
   buildLibraryPlan,
@@ -139,6 +140,14 @@ export function registerFetch(app: Hono): void {
   app.put("/v1/fetch/config", adminMiddleware, async (c) => {
     const body = await c.req.json().catch(() => ({}));
     const override = body && typeof body === "object" && !Array.isArray(body) ? body : {};
+    // 旧质量门槛时长容差已清理（统一由内容确定性判官 durationDeltaSec 判定）：丢弃旧覆盖项。
+    if (override && typeof override === "object") {
+      delete (override as Record<string, unknown>).durationToleranceSec;
+      const q = (override as Record<string, unknown>).quality;
+      if (q && typeof q === "object" && !Array.isArray(q)) {
+        delete (q as Record<string, unknown>).durationToleranceSec;
+      }
+    }
     // ssrfTrustedHosts：字符串数组（trim + 去空 + 去重）；坏类型一律置空数组。
     if ("ssrfTrustedHosts" in override) {
       const raw = (override as Record<string, unknown>).ssrfTrustedHosts;
@@ -264,6 +273,12 @@ export function registerFetch(app: Hono): void {
       );
     }
     setSetting(FETCH_CONFIG_KEY, JSON.stringify(override));
+    // 下载总开关关闭 = 不再接受新的下载任务：丢弃已累积的入库待下载集合（含活跃间隔计时器），
+    // 防止关闭期间/关闭前导入的歌在之后打开总开关时被补下（2026-12-25）。
+    if (merged.enabled === false) {
+      const dropped = cancelPendingImportTrigger();
+      if (dropped > 0) log.info(`下载总开关关闭：已丢弃待下载入库歌 ${dropped} 首（不自动触发下载）`);
+    }
     // PATCH19：任务并行数改动**即时生效**（不等下一个任务启动）——立刻刷新全局批量闸保底。
     ensureBaseBatchLimit(merged.maxConcurrentJobs);
     return c.json({ success: true, config: merged, warnings: v.warnings });
