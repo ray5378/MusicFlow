@@ -103,4 +103,18 @@ describe("内容确定性判官作用域：仅在线平台", () => {
     expect(rest).toContain("isOnlineJudgeSong(song)");
     expect(rest).toContain("if (online)");
   });
+
+  it("歌词/封面/回填对自有音源跳过 L1，并走无判官凭证的写入", () => {
+    const lyrics = codeLines("services/lyrics.ts").join("\n");
+    expect(lyrics).toContain("isOnlineJudgeSong(song)");
+    expect(lyrics).toContain("saveLyricFileForOwnedSource");
+    const covers = codeLines("services/covers.ts").join("\n");
+    expect(covers).toContain("isOnlineJudgeSong(song)");
+    expect(covers).toContain("cacheRemoteCover(hit.url, song.id)");
+    const backfill = codeLines("services/backfill.ts").join("\n");
+    expect(backfill).toContain("isOnlineJudgeSong(song)");
+    expect(backfill).toContain("saveLyricFileForOwnedSource");
+    const store = codeLines("services/lyricsStore.ts").join("\n");
+    expect(store).toContain("export function saveLyricFileForOwnedSource");
+  });
 });

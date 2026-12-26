@@ -16,7 +16,7 @@ const L3 = (s: string) => s + "\n[00:10.00]second\n[00:20.00]third\n[00:30.00]fo
 const H = vi.hoisted(() => {
   return {
     settings: { getSettingBool: vi.fn() },
-    store: { saveLyricFile: vi.fn(), resolveLyricContent: vi.fn() },
+    store: { saveLyricFile: vi.fn(), saveLyricFileForOwnedSource: vi.fn(), resolveLyricContent: vi.fn() },
     registry: { getPluginImpl: vi.fn(), getPluginConfig: vi.fn() },
     providers: {
       hasLyricProvider: vi.fn(),
@@ -34,6 +34,7 @@ vi.mock("../../src/services/settings.js", async (importOriginal) => ({
 vi.mock("../../src/services/lyricsStore.js", async (importOriginal) => ({
   ...(await importOriginal<any>()),
   saveLyricFile: H.store.saveLyricFile,
+  saveLyricFileForOwnedSource: H.store.saveLyricFileForOwnedSource,
   resolveLyricContent: H.store.resolveLyricContent,
 }));
 vi.mock("../../src/plugins/registry.js", async (importOriginal) => ({
@@ -112,6 +113,7 @@ beforeEach(() => {
   vi.resetAllMocks();
   H.store.resolveLyricContent.mockImplementation((raw: string | null) => raw ?? null);
   H.store.saveLyricFile.mockReturnValue(`${"x"}.lrc`);
+  H.store.saveLyricFileForOwnedSource.mockReturnValue(`${"x"}.lrc`);
   H.providers.hasLyricProvider.mockReturnValue(false);
   H.providers.searchLyrics.mockResolvedValue(null);
   H.anchor.resolve.mockImplementation(async (song: any) => ({
@@ -439,7 +441,7 @@ describe("fetchLrcForSong ③ 在线 provider", () => {
 
   it("provider 命中 + persist 开 → 落库成文件引用并写回 songs.lyrics(拉一次永存)", async () => {
     const id = "p5";
-    seedSong(id);
+    seedSong(id, { type: "web" });
     H.providers.hasLyricProvider.mockReturnValue(true);
     H.providers.searchLyrics.mockResolvedValue(L3("[00:23.00]provider词") as any);
     defaultSettings(true, true);
@@ -457,7 +459,7 @@ describe("fetchLrcForSong ③ 在线 provider", () => {
 
   it("provider 命中但落库失败(返回 null)→ 不影响本次返回值", async () => {
     const id = "p6";
-    seedSong(id);
+    seedSong(id, { type: "web" });
     H.providers.hasLyricProvider.mockReturnValue(true);
     H.providers.searchLyrics.mockResolvedValue(L3("[00:24.00]provider词") as any);
     defaultSettings(true, true);
@@ -475,7 +477,7 @@ describe("fetchLrcForSong ③ 在线 provider", () => {
     H.providers.searchLyrics.mockResolvedValue(L3("[00:25.00]x") as any);
     defaultSettings(true);
 
-    await fetchLrcForSong({ id, path: "l:src1/a.mp3", title: "歌名", artist: "歌手", album: "专辑", url: "http://u/s.mp3", duration: 240, sourceData: JSON.stringify({ source: "qq", extra: { a: 1 } }) } as any);
+    await fetchLrcForSong({ id, type: "web", path: "l:src1/a.mp3", title: "歌名", artist: "歌手", album: "专辑", url: "http://u/s.mp3", duration: 240, sourceData: JSON.stringify({ source: "qq", extra: { a: 1 } }) } as any);
     expect(H.providers.searchLyrics).toHaveBeenCalledWith(
       expect.objectContaining({
         title: "歌名",
@@ -491,7 +493,7 @@ describe("fetchLrcForSong ③ 在线 provider", () => {
 
   it("sourceData 不是合法 JSON → 兜成 {} ,不抛错", async () => {
     const id = "p8";
-    seedSong(id, { sourceData: "{bad" });
+    seedSong(id, { type: "web", sourceData: "{bad" });
     H.providers.hasLyricProvider.mockReturnValue(true);
     H.providers.searchLyrics.mockResolvedValue(L3("[00:26.00]x") as any);
     defaultSettings(true);
@@ -633,6 +635,36 @@ describe("fetchLrcForSong ④ web 源插件 lyricUrl", () => {
       title: "T-w12",
       artist: "歌手",
     }));
+  });
+});
+
+describe("自有音源(本地/SMB/WebDAV)完全跳过 L1 核对", () => {
+  it("落库歌词不经过 L1、不因占位/短文本被清理", async () => {
+    const id = "own1";
+    seedSong(id, { type: "local", path: "l:src1/a/own1.mp3", lyrics: "placeholder" });
+    H.store.resolveLyricContent.mockReturnValue("placeholder");
+    const r = await fetchLrcForSong(row(id) as any);
+    expect(r).toBe("placeholder");
+    expect(row(id).lyrics).toBe("placeholder");
+    expect(H.anchor.resolve).not.toHaveBeenCalled();
+    expect(H.store.saveLyricFile).not.toHaveBeenCalled();
+  });
+
+  it("provider 命中不传 validateLyrics、用自有写入，不要求判官凭证", async () => {
+    const id = "own2";
+    seedSong(id, { type: "webdav", path: "w:src1/a/own2.mp3" });
+    H.providers.hasLyricProvider.mockReturnValue(true);
+    H.providers.searchLyrics.mockResolvedValue(L3("[00:40.00]自有音源词") as any);
+    defaultSettings(true, true);
+    H.store.saveLyricFileForOwnedSource.mockReturnValue("own2.lrc");
+
+    const r = await fetchLrcForSong(row(id) as any);
+    expect(r).toBe(L3("[00:40.00]自有音源词"));
+    expect(H.anchor.resolve).not.toHaveBeenCalled();
+    expect(H.providers.searchLyrics.mock.calls[0][1]).toBeUndefined();
+    expect(H.store.saveLyricFile).not.toHaveBeenCalled();
+    expect(H.store.saveLyricFileForOwnedSource).toHaveBeenCalledWith(id, L3("[00:40.00]自有音源词"));
+    expect(row(id).lyrics).toBe("own2.lrc");
   });
 });
 

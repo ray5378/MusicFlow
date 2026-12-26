@@ -240,6 +240,44 @@ describe("runBackfillLoop:歌词逐首", () => {
     expect(fs.readFileSync(path.join(dataDir(), "online-lyrics", row.lyrics), "utf8")).toBe(L5);
   });
 
+  it("自有音源(WebDAV/SMB/本地)不传 validateLyrics、不要求判官凭证直接落盘", async () => {
+    seedSong("own-dav", { type: "webdav", pathPrefix: "w:src:" });
+    seedSong("own-smb", { type: "smb", pathPrefix: "s:src:" });
+    H.searchLyrics.mockResolvedValue(L5);
+    const r = await runBackfillLoop("lyrics", collectCandidates("lyrics"));
+    expect(r.ok).toBe(2);
+    expect(r.fail).toBe(0);
+    for (const call of H.searchLyrics.mock.calls) expect(call[1]).toBeUndefined();
+    for (const id of ["own-dav", "own-smb"]) {
+      const row = sqlite.prepare("SELECT lyrics, has_lyrics FROM songs WHERE id = ?").get(id) as any;
+      expect(row.lyrics).toBe(`${id}.lrc`);
+      expect(row.has_lyrics).toBe(1);
+      expect(fs.existsSync(path.join(dataDir(), "online-lyrics", row.lyrics))).toBe(true);
+    }
+  });
+
+  it("自有音源本地旁挂 .lrc 不经过 L1：占位短文本也直接标 has_lyrics=1", async () => {
+    const lrc = `${dataDir()}/sidecar-short.lrc`;
+    fs.mkdirSync(dataDir(), { recursive: true });
+    fs.writeFileSync(lrc, "x"); // 会被 L1 判为占位/过短
+    seedSong("s-sidecar-short", { filePath: `${dataDir()}/sidecar-short.mp3` });
+    const r = await runBackfillLoop("lyrics", collectCandidates("lyrics"));
+    expect(r.skipped).toBe(1);
+    expect(H.searchLyrics).not.toHaveBeenCalled();
+    expect((sqlite.prepare("SELECT has_lyrics AS h FROM songs WHERE id = ?").get("s-sidecar-short") as any).h).toBe(1);
+  });
+
+  it("在线 web 批量补歌词仍走 L1：占位文本被拒绝，不落库", async () => {
+    seedSong("w-placeholder", { type: "web", pathPrefix: "w:src:" });
+    H.searchLyrics.mockResolvedValue("bad");
+    const r = await runBackfillLoop("lyrics", collectCandidates("lyrics"));
+    expect(r.fail).toBe(1);
+    expect(H.searchLyrics.mock.calls[0][1]).toBeDefined();
+    const row = sqlite.prepare("SELECT lyrics, has_lyrics FROM songs WHERE id = ?").get("w-placeholder") as any;
+    expect(row.lyrics).toBeNull();
+    expect(row.has_lyrics).toBeNull();
+  });
+
   it("未命中 → fail+1,库里不写任何东西", async () => {
     seedSong("s-miss");
     H.searchLyrics.mockResolvedValue(null);

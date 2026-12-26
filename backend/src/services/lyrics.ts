@@ -4,12 +4,13 @@ import { eq } from "drizzle-orm";
 import { getPluginImpl, getPluginConfig } from "../plugins/registry.js";
 import { hasLyricProvider, searchLyricsWithEvidence } from "../plugins/providers.js";
 import { getSettingBool } from "./settings.js";
-import { saveLyricFile, resolveLyricContent, deleteSongLyric } from "./lyricsStore.js";
+import { saveLyricFile, saveLyricFileForOwnedSource, resolveLyricContent, deleteSongLyric } from "./lyricsStore.js";
 import { createLogger } from "../utils/logger.js";
 import { applyVariant } from "../utils/chineseConv.js";
 import { lrcBelongsToSong, MIN_LYRIC_LINES } from "./lyricsMatch.js";
 import { resolveSongRealTagsAnchor } from "./contentJudge/anchorResolve.js";
 import { judgeLyricAsset, judgeLyricContent } from "./contentJudge/assetJudge.js";
+import { isOnlineJudgeSong } from "./contentJudge/scope.js";
 export { lrcBelongsToSong } from "./lyricsMatch.js";
 export { MIN_LYRIC_LINES };
 import { currentFetchConfig } from "./fetch/configStore.js";
@@ -290,16 +291,25 @@ async function fetchLrcForSongCore(song: SongRow): Promise<string | null> {
     return cached.content ? applyVariant(cached.content, variant) : cached.content;
   }
 
-  // L2/L4：先拿判官真实标签锚点；无锚点 → 不取不写不返回（也不缓存 null，待判官通过后可重试）。
-  const anchor = await resolveSongRealTagsAnchor(song as any, {
-    purpose: "play",
-    waitMs: song.type === "web" ? 800 : 0,
-  });
-  if (!anchor) {
-    log.debug(`[lyrics] 无判官真实标签锚点，跳过歌词 song=${song.id}`);
-    return null;
+  // 作用域：仅在线平台（web）走判官锚点与 L1 核对；本地/SMB/WebDAV 自有音源完全跳过 L1。
+  const online = isOnlineJudgeSong(song);
+  let anchor: Awaited<ReturnType<typeof resolveSongRealTagsAnchor>> = null;
+  if (online) {
+    // L2/L4：先拿判官真实标签锚点；无锚点 → 不取不写不返回（也不缓存 null，待判官通过后可重试）。
+    anchor = await resolveSongRealTagsAnchor(song as any, {
+      purpose: "play",
+      waitMs: song.type === "web" ? 800 : 0,
+    });
+    if (!anchor) {
+      log.debug(`[lyrics] 无判官真实标签锚点，跳过歌词 song=${song.id}`);
+      return null;
+    }
   }
-  const proof = { ok: true as const, anchor };
+  const proof = anchor ? { ok: true as const, anchor } : null;
+  const metaTitle = anchor?.title ?? song.title;
+  const metaArtist = anchor?.artist ?? song.artist ?? "";
+  const metaAlbum = anchor?.album || song.album || "";
+  const metaDuration = anchor?.durationSec ?? song.duration ?? 0;
 
   let content: string | null = null;
   // 学习音频:只能用同目录 sidecar .lrc。旧版本没有 SMB sidecar 分支,已把在线
@@ -307,38 +317,45 @@ async function fetchLrcForSongCore(song: SongRow): Promise<string | null> {
   // 音频也只会继续误匹配。故学习行跳过 ①落库缓存 与 ③在线检索。
   const isStudy = (song as any).kind === "study";
 
-  // ① 已落库的歌词:必须通过 L1（内容/头信息/时间戳）才返回；不匹配自愈清掉。
+  // ① 已落库的歌词:在线 web 必须通过 L1；自有音源直接返回，不核对。
   if (!isStudy) {
     try {
       const row = sqlite.prepare("SELECT lyrics FROM songs WHERE id = ?").get(song.id) as any;
       if (row?.lyrics) {
         const cachedText = resolveLyricContent(row.lyrics);
-        const verdict = cachedText ? judgeLyricContent(anchor, cachedText) : { ok: false, reason: "empty" };
-        if (cachedText && verdict.ok) {
+        if (cachedText && !online) {
           content = cachedText;
-        } else {
-          // 错词/未验证缓存自愈:丢弃并清掉 DB 引用与缓存文件。
-          log.warn(
-            `[lyrics] 落库歌词未通过判官(${verdict.reason || "empty"})，已清理 song=${song.id} ` +
-              `title=${song.title ?? "-"} artist=${song.artist ?? "-"}`,
-          );
-          try { deleteSongLyric(song.id); } catch { /* ignore */ }
-          try { sqlite.prepare("UPDATE songs SET lyrics = NULL WHERE id = ?").run(song.id); } catch { /* ignore */ }
+        } else if (online && anchor) {
+          const verdict = cachedText ? judgeLyricContent(anchor, cachedText) : { ok: false, reason: "empty" };
+          if (cachedText && verdict.ok) {
+            content = cachedText;
+          } else {
+            // 错词/未验证缓存自愈:丢弃并清掉 DB 引用与缓存文件。
+            log.warn(
+              `[lyrics] 落库歌词未通过判官(${verdict.reason || "empty"})，已清理 song=${song.id} ` +
+                `title=${song.title ?? "-"} artist=${song.artist ?? "-"}`,
+            );
+            try { deleteSongLyric(song.id); } catch { /* ignore */ }
+            try { sqlite.prepare("UPDATE songs SET lyrics = NULL WHERE id = ?").run(song.id); } catch { /* ignore */ }
+          }
         }
       }
     } catch { /* ignore */ }
   }
 
-  // ② sidecar .lrc(离线优先、最准)：同样先过 L1
+  // ② sidecar .lrc(离线优先、最准)：在线 web 过 L1；自有音源直接采用。
   if (!content) {
     const side = await readSidecarLrc(song);
     if (side) {
-      const sv = judgeLyricContent(anchor, side);
-      if (sv.ok) content = side;
-      else {
-        log.warn(
-          `[lyrics] sidecar 歌词未通过判官(${sv.reason || "reject"})，已忽略 song=${song.id} title=${song.title ?? "-"}`,
-        );
+      if (!online) content = side;
+      else if (anchor) {
+        const sv = judgeLyricContent(anchor, side);
+        if (sv.ok) content = side;
+        else {
+          log.warn(
+            `[lyrics] sidecar 歌词未通过判官(${sv.reason || "reject"})，已忽略 song=${song.id} title=${song.title ?? "-"}`,
+          );
+        }
       }
     }
   }
@@ -355,17 +372,19 @@ async function fetchLrcForSongCore(song: SongRow): Promise<string | null> {
         searchLyricsWithEvidence(
           {
             url: song.url,
-            duration: anchor.durationSec ?? song.duration,
-            title: anchor.title,
-            artist: anchor.artist,
-            album: anchor.album || song.album,
+            duration: metaDuration,
+            title: metaTitle,
+            artist: metaArtist,
+            album: metaAlbum,
             source: sourceData?.source || undefined,
             extra: sourceData?.extra || null,
           },
-          {
-            // 判官 L1 统一判定：校验不通过则 provider 链继续尝试下一个源。
-            validateLyrics: (text, evidence) => judgeLyricAsset(anchor, evidence, text).ok,
-          },
+          online && anchor
+            ? {
+                // 判官 L1 统一判定：校验不通过则 provider 链继续尝试下一个源。
+                validateLyrics: (text, evidence) => judgeLyricAsset(anchor, evidence, text).ok,
+              }
+            : undefined,
         ),
         ONDEMAND_LYRIC_TIMEOUT_MS,
       );
@@ -374,13 +393,17 @@ async function fetchLrcForSongCore(song: SongRow): Promise<string | null> {
       log.warn(`[lyrics] 在线歌词搜索超时(>${ONDEMAND_LYRIC_TIMEOUT_MS}ms),按无歌词处理 song=${song.id}`);
       providerHit = null;
     }
-    if (providerHit && judgeLyricAsset(anchor, providerHit.match, providerHit.text).ok) {
+    const providerAccepted =
+      !!providerHit && (!online || (!!anchor && judgeLyricAsset(anchor, providerHit.match, providerHit.text).ok));
+    if (providerHit && providerAccepted) {
       // 生产侧先转一次：B 落库会把这个字符串写成 online-lyrics/<id>.lrc 文件，
       // 让**落盘产物**也随设置字形（否则文件里是繁体、界面显示简体，两处不一致）。
       content = applyVariant(providerHit.text, variant);
-      // B 落库(默认关):命中且判官通过才写 online-lyrics/<id>.lrc + songs.lyrics 存引用。
+      // B 落库(默认关):在线 web 命中且判官通过才写；自有音源直接写，不走判官凭证。
       if (getSettingBool("lyrics.persist", false)) {
-        const ref = saveLyricFile(song.id, content, proof);
+        const ref = online && proof
+          ? saveLyricFile(song.id, content, proof)
+          : saveLyricFileForOwnedSource(song.id, content);
         if (ref) {
           try { sqlite.prepare("UPDATE songs SET lyrics = ? WHERE id = ?").run(ref, song.id); } catch { /* ignore */ }
         }
@@ -393,16 +416,16 @@ async function fetchLrcForSongCore(song: SongRow): Promise<string | null> {
   }
 
   // ④ web 歌曲 legacy 源插件 lyricUrl(仅当上面都没有):必须有锚点 + 通过 L1 内容判定。
-  if (!content && song.type === "web" && song.pluginEntry) {
+  if (!content && online && song.type === "web" && song.pluginEntry && anchor) {
     try {
       const impl = getPluginImpl(song.pluginEntry);
       if (impl?.lyricUrl) {
         const cfg = getPluginConfig(song.pluginEntry) || {};
         const lrcUrl = impl.lyricUrl(cfg, {
           url: song.url,
-          duration: anchor.durationSec ?? song.duration,
-          title: anchor.title,
-          artist: anchor.artist,
+          duration: metaDuration,
+          title: metaTitle,
+          artist: metaArtist,
         });
         if (lrcUrl) {
           const controller = new AbortController();

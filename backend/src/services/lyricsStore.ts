@@ -52,6 +52,22 @@ export function saveLyricFile(
   }
 }
 
+/**
+ * 自有音源（本地/SMB/WebDAV）歌词写入：完全跳过内容确定性判官与 L1 核对，
+ * 不要求判官凭证；仍复用同一落盘目录与引用格式。
+ */
+export function saveLyricFileForOwnedSource(songId: string, content: string): string | null {
+  if (!songId || !content) return null;
+  try {
+    ensureDir();
+    const ref = `${songId}.lrc`;
+    fs.writeFileSync(path.join(LYRICS_DIR, ref), content, "utf8");
+    return ref;
+  } catch {
+    return null;
+  }
+}
+
 /** 按引用读取歌词文件内容,文件不存在返回 null。 */
 export function readLyricFile(ref: string): string | null {
   if (!ref) return null;

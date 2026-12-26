@@ -22,6 +22,8 @@ const H = vi.hoisted(() => ({
   resolveThrows: false,
   resolveOk: true,
   searchCalls: 0,
+  validateCalls: 0,
+  mismatch: false,
 }));
 
 vi.mock("../../src/plugins/providers.js", async (imp) => {
@@ -30,13 +32,18 @@ vi.mock("../../src/plugins/providers.js", async (imp) => {
     H.searchCalls += 1;
     if (H.searchThrows) throw new Error("provider 502");
     if (!H.searchUrl) return null;
-    const match = {
-      title: input?.title,
-      artist: input?.artist,
-      album: input?.album,
-      durationSec: input?.duration,
-    };
-    if (opts?.validateCover && !opts.validateCover(H.searchUrl, match)) return null;
+    const match = H.mismatch
+      ? { title: "完全错误的标题", artist: "完全错误的歌手", album: "错误专辑", durationSec: 1 }
+      : {
+          title: input?.title,
+          artist: input?.artist,
+          album: input?.album,
+          durationSec: input?.duration,
+        };
+    if (opts?.validateCover) {
+      H.validateCalls += 1;
+      if (!opts.validateCover(H.searchUrl, match)) return null;
+    }
     return { url: H.searchUrl, match };
   };
   return {
@@ -100,6 +107,8 @@ beforeEach(() => {
   H.resolveThrows = false;
   H.resolveOk = true;
   H.searchCalls = 0;
+  H.validateCalls = 0;
+  H.mismatch = false;
   sqlite.prepare("DELETE FROM songs WHERE id LIKE 'cov-tail-%'").run();
   sqlite.prepare("DELETE FROM albums WHERE id = ?").run(ALBUM);
   clearContentJudgeAnchorCache();
@@ -131,6 +140,34 @@ describe("covers: 本地歌曲专辑封面兜底", () => {
     const ref = await fetchCoverForSong(song);
     expect(ref).toBe("cov-tail-2.jpg");
     expect(H.searchCalls).toBe(1);
+  });
+});
+
+describe("covers: 自有音源完全跳过 L1", () => {
+  it("WebDAV/SMB/本地行不传 validateCover、不因证据不匹配拒绝、直接下载缓存", async () => {
+    H.searchUrl = "http://cover.example/owned.jpg";
+    H.cacheReturns = "owned-cover.jpg";
+    H.mismatch = true; // 在线 web 会被判官拒绝的证据
+    for (const type of ["local", "smb", "webdav"]) {
+      H.validateCalls = 0;
+      const id = `cov-tail-owned-${type}`;
+      clearCoverAttempt(id);
+      const song = { id, title: "自有歌", artist: "A", album: "AL", type, path: type === "local" ? "l:s/a.mp3" : type === "smb" ? "s:s/a.mp3" : "w:s/a.mp3" };
+      const ref = await fetchCoverForSong(song);
+      expect(ref).toBe("owned-cover.jpg");
+      expect(H.validateCalls).toBe(0);
+    }
+  });
+
+  it("在线 web 行仍走 L1：证据不匹配 ⇒ 拒绝且不下载缓存", async () => {
+    H.searchUrl = "http://cover.example/web.jpg";
+    H.cacheReturns = "web-cover.jpg";
+    H.mismatch = true;
+    seedAnchor("cov-tail-web", "在线歌", "A", "AL", 100);
+    const song = { id: "cov-tail-web", title: "在线歌", artist: "A", album: "AL", type: "web", path: "web:plugin:x" };
+    const ref = await fetchCoverForSong(song);
+    expect(ref).toBeNull();
+    expect(H.validateCalls).toBe(1);
   });
 });
 

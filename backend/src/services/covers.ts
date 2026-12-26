@@ -1,12 +1,13 @@
-// 封面按需获取服务（内容确定性判官全生命周期收口 L5/L9/L10）。
+// 封面按需获取服务（内容确定性判官全生命周期收口 L5/L9/L10；作用域仅在线 web 音源）。
 // 链路:歌曲无封面(cover_art 空)且 A(cover.onDemand,默认开)时,
-//   1) 先拿判官真实标签锚点（本地文件现判 / web 用播放判官通过后的锚点缓存；无锚点跳过）；
+//   0) 自有音源（本地/SMB/WebDAV）完全跳过判官与 L1：直接用曲库元数据搜封面并 cacheRemoteCover 落盘；
+//   1) 在线 web 先拿判官真实标签锚点（web 用播放判官通过后的锚点缓存；无锚点跳过）；
 //   2) 若存在在线导入的待验证封面候选，用候选元数据过判官 L1 后再缓存/写库；
 //   3) 否则经 coverProvider 插件（带候选证据）搜索，候选必须通过 L1 才下载缓存；
 //   4) B(cover.persist,默认开)时把引用写回 songs.cover_art，一次落库永久命中。
 // 防风暴(getCoverArt 是高频端点):每首歌在一次失败后,短 TTL 内不再重复触发;
 //   批量补全(C)用 force 绕过该门控,但自身节流。
-// 写入统一走受保护函数 cacheVerifiedSongCover（必须携带判官通过凭证）。
+// 在线 web 写入统一走受保护函数 cacheVerifiedSongCover（必须携带判官通过凭证）。
 import { db, sqlite } from "../db/index.js";
 import { songs, albums } from "../db/schema.js";
 import { inArray, eq } from "drizzle-orm";
@@ -16,6 +17,7 @@ import { getSettingBool } from "./settings.js";
 import { createLogger } from "../utils/logger.js";
 import { resolveSongRealTagsAnchor } from "./contentJudge/anchorResolve.js";
 import { judgeCoverAsset } from "./contentJudge/assetJudge.js";
+import { isOnlineJudgeSong } from "./contentJudge/scope.js";
 import { clearPendingCover, getPendingCover, getRealTagsAnchor } from "./contentJudge/anchor.js";
 import type { ContentJudgeRealTags } from "./contentJudge/types.js";
 
@@ -162,35 +164,46 @@ export async function fetchCoverForSong(song: CoverSongInput, force = false): Pr
   const last = attempts.get(song.id);
   if (!force && last && Date.now() - last < ATTEMPT_TTL) return null;
 
-  // L2/L5：先拿判官真实标签锚点（列表封面请求不触发音频下载；无锚点跳过且不记失败）。
-  const anchor = await resolveSongRealTagsAnchor(song as any, {
-    purpose: "play",
-    waitMs: 0,
-    allowWebdavFetch: false,
-  });
-  if (!anchor) return null;
+  // 作用域：仅在线平台（web）走判官锚点与 L1 核对；本地/SMB/WebDAV 自有音源完全跳过 L1。
+  const online = isOnlineJudgeSong(song);
+  let anchor: Awaited<ReturnType<typeof resolveSongRealTagsAnchor>> = null;
+  if (online) {
+    // L2/L5：先拿判官真实标签锚点（列表封面请求不触发音频下载；无锚点跳过且不记失败）。
+    anchor = await resolveSongRealTagsAnchor(song as any, {
+      purpose: "play",
+      waitMs: 0,
+      allowWebdavFetch: false,
+    });
+    if (!anchor) return null;
 
-  // L9：在线导入的待验证封面候选（首次判官通过后过 L1 再缓存/写库）。
-  const pendingRef = await consumePendingCover(song.id);
-  if (pendingRef) return pendingRef;
+    // L9：在线导入的待验证封面候选（首次判官通过后过 L1 再缓存/写库）。
+    const pendingRef = await consumePendingCover(song.id);
+    if (pendingRef) return pendingRef;
+  }
+  const metaTitle = anchor?.title ?? song.title;
+  const metaArtist = anchor?.artist ?? song.artist ?? "";
+  const metaAlbum = anchor?.album || song.album || undefined;
+  const metaDuration = anchor?.durationSec ?? song.duration ?? undefined;
 
   // A 开关 + 存在启用的 coverProvider
   if (!getSettingBool("cover.onDemand", true) || !hasCoverProvider()) return null;
 
-  // L5：去掉无门禁旧逻辑 —— provider 必须带候选元数据证据且通过 L1 才下载缓存。
+  // L5：在线 web 候选必须带证据且通过 L1；自有音源跳过 L1（仍由 provider 返回证据）。
   let hit: Awaited<ReturnType<typeof searchCoverWithEvidence>> = null;
   try {
     hit = await searchCoverWithEvidence(
       {
         url: song.url || undefined,
-        title: anchor.title,
-        artist: anchor.artist,
-        album: anchor.album || song.album || undefined,
-        duration: anchor.durationSec ?? song.duration ?? undefined,
+        title: metaTitle,
+        artist: metaArtist,
+        album: metaAlbum,
+        duration: metaDuration,
       },
-      {
-        validateCover: (_url, evidence) => judgeCoverAsset(anchor, evidence).ok,
-      },
+      online && anchor
+        ? {
+            validateCover: (_url, evidence) => judgeCoverAsset(anchor, evidence).ok,
+          }
+        : undefined,
     );
   } catch {
     hit = null;
@@ -199,15 +212,19 @@ export async function fetchCoverForSong(song: CoverSongInput, force = false): Pr
     markAttempt(song.id, force);
     return null;
   }
-  const verdict = judgeCoverAsset(anchor, hit.match);
-  if (!verdict.ok) {
-    log.warn(`[cover] 在线封面未通过判官(${verdict.reason})，已拒绝 song=${song.id}`);
-    markAttempt(song.id, force);
-    return null;
+  if (online && anchor) {
+    const verdict = judgeCoverAsset(anchor, hit.match);
+    if (!verdict.ok) {
+      log.warn(`[cover] 在线封面未通过判官(${verdict.reason})，已拒绝 song=${song.id}`);
+      markAttempt(song.id, force);
+      return null;
+    }
   }
 
   // 下载缓存成本地文件(引用形如 <songId>.jpg,与 deleteSongCover 约定一致)
-  const ref = await cacheVerifiedSongCover(hit.url, song.id, { ok: true, anchor });
+  const ref = online && anchor
+    ? await cacheVerifiedSongCover(hit.url, song.id, { ok: true, anchor })
+    : await cacheRemoteCover(hit.url, song.id);
   if (!ref) {
     markAttempt(song.id, force);
     return null;
