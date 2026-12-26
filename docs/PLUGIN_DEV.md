@@ -292,17 +292,26 @@ globalThis.__mfPlugin = {
 
 ### 4.5 `lyricProvider`（歌词提供方）
 
-| capability      | impl 方法                                                |
-| --------------- | ------------------------------------------------------ |
-| `lyricProvider` | `searchLyrics(song): Promise<{ lrc?, text? } \| null>` |
+| capability      | impl 方法                                                              |
+| --------------- | -------------------------------------------------------------------- |
+| `lyricProvider` | `searchLyrics(song): Promise<{ lrc?, text?, match? } \| null>` |
 
 first-match-wins（首个返回非空结果的胜出；抛错被记入健康追踪后跳过）。
 
+**内容确定性判官证据契约（2026-12-26 起）**：`match` 是可选字段，用于描述命中候选的元数据
+`{ title?, artist?, album?, durationSec?, platform?, score?, url? }`。核心在写入歌词前会用音频判官
+`realTags` 锚点核对 `match` 的标题/歌手/时长与歌词内容（占位文本、行数下限、`[ti:]`/`[ar:]` 头、
+时间戳上界）。**外置插件不返回 `match` 时按未验证处理**（不写盘、不落库、不返回展示）；请尽量
+返回候选自身的标题/歌手/专辑/时长。内置 `tag-provider` 已完整返回证据。
+
 ### 4.6 `coverProvider`（封面提供方）
 
-| capability      | impl 方法                                        |
-| --------------- | ---------------------------------------------- |
-| `coverProvider` | `searchCover(song): Promise<{ url? } \| null>` |
+| capability      | impl 方法                                                     |
+| --------------- | ----------------------------------------------------------- |
+| `coverProvider` | `searchCover(song): Promise<{ url?, match? } \| null>` |
+
+**证据契约**：`match` 同上（封面还需 `album` 与锚点专辑对齐）。不返回 `match` 的封面候选按未验证
+处理，不会被下载缓存或写库。内置 `tag-provider` 已完整返回证据。
 
 ### 4.7 `renderer`（设备投屏）
 

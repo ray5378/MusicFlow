@@ -1,31 +1,33 @@
-// ==================== 内容确定性判官（播放/下载/洗版共用核心判定） ====================
+// ==================== 内容确定性判官（播放/下载/洗版/修复共用核心判定） ====================
 //
 // 纯判定层：不碰缓存/索引/数据库；配置由调用方决定（默认读 core-content-judge 插件配置）。
-// 原则（2026-12-25 用户拍板）：**宁愿拿不到，不允许错误通过** —— 解析不出/信息不足就判死，
-// 不靠「弱信号放行」赌运气；唯一放宽是标签身份比较前统一转简体（audioIdentity.ts）。
+// 最高原则（2026-12-26 用户拍板）：**判官永久开启不可关闭；宁愿拿不到，不允许错误通过**。
+//   - 解析不出/信息不足/无锚点/别名确认失败 ⇒ 判死，不靠弱信号放行；
+//   - 无标签音频（标题或歌手标签缺任一）在播放/下载/洗版永久判死（dead:tagless，无开关）；
+//     仅标签修复用途 repair 允许无标签修复，但必须至少有有效时长或有效身份字段作为锚点；
+//   - 歌手比较可注入严格别名匹配器（只认 artist_alias.kind='alias'，受 allowArtistAlias 开关控制）。
 // 规则：
 //   1. sniff 非音频 → dead: not-audio（HTML/JSON 错误页假成功）；
-//   2. 体积小于最小文件 → too-small（同样判死，调用方不再放行）；但小于期望时长 × 32kbps
-//      硬地板 → too-small-hard；中段缓冲（≥64KB）仍尝试 metadata 判 preview/identity；
-//   3. 无基准时长（expectedSec <= 0）且无期望标签 → 放行（没有任何可核实的基准）；
-//   4. metadata 解析失败 → dead: unverifiable（fail-closed：音频魔数只证明「像音频」，
-//      不能证明是完整正确的曲目；适配器会先按嗅探 MIME 重试解析，仍失败才判死）；
-//   5. 标签身份矛盾 → dead: identity（标题/歌手强校验；专辑不强制）；
-//      期望标题带版本标注而音频无标题标签 → 仍 dead: identity（版本无法确认，开关也不放行）；
-//      无标签音频（标题或歌手标签缺任一）默认 dead: tagless；仅当对应用途的开关
-//      allowTaglessPlayback（播放）/ allowTaglessDownload（下载/洗版）打开时放行；
-//   6. 能解析出时长且 |actual - expected| > durationDeltaSec → dead: preview；
-//   7. 解析不出时长但有码率 → 按 bytes*8/bitrate 推算，使用独立 bitrateDeltaSec；
-//   8. 有时长基准但既无时长也无码率 → dead: unverifiable（无法核实完整性）。
+//   2. 体积小于最小文件 → too-small；但小于期望时长 × 32kbps 硬地板 → too-small-hard；
+//   3. metadata 解析失败 → dead: unverifiable（fail-closed）；
+//   4. 标签身份矛盾 → dead: identity（标题/歌手强校验；专辑不强制）；
+//      期望标题带版本标注而音频无标题标签 → 仍 dead: identity（版本无法确认）；
+//      无标签音频（标题或歌手标签缺任一）→ play/download 永久 dead: tagless；repair 需有锚点；
+//   5. 能解析出时长且 |actual - expected| > durationDeltaSec → dead: preview；
+//   6. 解析不出时长但有码率 → 按 bytes*8/bitrate 推算，使用独立 bitrateDeltaSec；
+//   7. 有时长基准但既无时长也无码率 → dead: unverifiable（无法核实完整性）；
+//   8. 判官通过/判死都会尽量返回从音频实际 metadata 提取的 realTags（写入/修复/歌词封面锚点用）。
 
 import { createReadStream, statSync } from "node:fs";
 import { parseBuffer, parseFile, parseStream } from "music-metadata";
 import { checkAudioTagIdentity, fullTagArtist, recoverGbkMojibake } from "../source/audioIdentity.js";
 import { SNIFF_BYTES, readHead, sniffMagic, sniffMimeType } from "../fetch/sniff.js";
 import { getContentJudgeSettings } from "./config.js";
+import { makeArtistAliasMatcher } from "./alias.js";
 import type {
   ContentJudgeExpectation,
   ContentJudgePurpose,
+  ContentJudgeRealTags,
   ContentJudgeSettings,
   ContentJudgeVerdict,
 } from "./types.js";
@@ -37,7 +39,7 @@ export const CONTENT_JUDGE_HARD_MIN_BYTES_PER_SEC = 4000;
 export interface ContentJudgeEvidence {
   sizeBytes: number;
   sniff: { kind: string; audio: boolean };
-  /** 惰性读取 metadata；只在需要标签/时长判定时才调用。 */
+  /** 惰性读取 metadata；只在需要标签/时长/真实标签判定时才调用（同一份 metadata 只解析一次）。 */
   readMeta: () => Promise<any | null>;
 }
 
@@ -50,35 +52,141 @@ function unverifiable(expectedSec: number): ContentJudgeVerdict {
   return { ...dead0(expectedSec), dead: true, reason: "unverifiable" };
 }
 
+const PLACEHOLDER_ALBUM_RE = /^(?:unknown(?:\s+album)?|未知(?:专辑)?|n\/a|none|null|various(?:\s+artists)?|va|\[unknown\]|\(unknown\))$/i;
+
+/** 清洗占位专辑/纯符号专辑（空串表示无有效专辑）。 */
+function cleanAlbumValue(raw: unknown): string {
+  const v = recoverGbkMojibake(String(raw ?? "")).trim();
+  if (!v) return "";
+  if (PLACEHOLDER_ALBUM_RE.test(v)) return "";
+  if (!/[\p{L}\p{N}]/u.test(v)) return "";
+  return v;
+}
+
+/** 清洗占位歌手（专辑艺术家用；空串表示无有效值）。 */
+function cleanArtistValue(raw: unknown): string {
+  const v = recoverGbkMojibake(String(raw ?? "")).trim();
+  if (!v) return "";
+  if (/^(?:unknown(?:\s+artist)?|未知(?:歌手|艺术家)?|n\/a|none|null|various(?:\s+artists)?|va)$/i.test(v)) return "";
+  return v;
+}
+
+function cleanPositiveInt(raw: unknown, max: number): number | null {
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return null;
+  const i = Math.trunc(n);
+  if (i <= 0 || i > max) return null;
+  return i;
+}
+
+function cleanYear(raw: unknown): number | null {
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return null;
+  const y = Math.trunc(n);
+  const nowYear = new Date().getFullYear();
+  if (y < 1900 || y > nowYear + 1) return null;
+  return y;
+}
+
+function lyricPartText(item: any): string {
+  if (typeof item === "string") return item;
+  if (!item || typeof item !== "object") return "";
+  if (typeof item.text === "string" && item.text.trim()) return item.text;
+  if (typeof item.syncText === "string" && item.syncText.trim()) return item.syncText;
+  if (Array.isArray(item.syncText)) {
+    const joined = item.syncText
+      .map((s: any) => (typeof s === "string" ? s : String(s?.text ?? "")))
+      .filter(Boolean)
+      .join("\n");
+    if (joined.trim()) return joined;
+  }
+  return "";
+}
+
+/** 从 music-metadata 的 common.lyrics 提取歌词文本（兼容 v11 对象数组 / 纯字符串）。 */
+function extractLyricText(common: any): string {
+  const raw = common?.lyrics;
+  if (!raw) return "";
+  const parts: string[] = [];
+  if (Array.isArray(raw)) {
+    for (const item of raw) {
+      const t = recoverGbkMojibake(lyricPartText(item)).trim();
+      if (t && !parts.includes(t)) parts.push(t);
+    }
+  } else {
+    const t = recoverGbkMojibake(lyricPartText(raw)).trim();
+    if (t) parts.push(t);
+  }
+  return parts.join("\n").trim();
+}
+
+/** 从一份 metadata 提取真实标签（同一份 metadata 只解析一次）。 */
+export function extractRealTags(meta: any): ContentJudgeRealTags {
+  const common = meta?.common || {};
+  const format = meta?.format || {};
+  const title = String(recoverGbkMojibake(common?.title) || "").trim();
+  const artist = String(fullTagArtist(common) || "").trim();
+  const album = cleanAlbumValue(common?.album);
+  const albumArtistRaw = Array.isArray(common?.albumartist)
+    ? common.albumartist.map((x: any) => cleanArtistValue(x)).filter(Boolean).join("、")
+    : cleanArtistValue(common?.albumartist || common?.albumArtist);
+  let trackNo = cleanPositiveInt(common?.track?.no, 999);
+  let trackTotal = cleanPositiveInt(common?.track?.of, 999);
+  if (trackNo !== null && trackTotal !== null && trackNo > trackTotal) trackTotal = null;
+  const year = cleanYear(common?.year);
+  const genreRaw = Array.isArray(common?.genre) ? common.genre : common?.genre ? [common.genre] : [];
+  const genre = String(
+    genreRaw.map((g: any) => recoverGbkMojibake(String(g ?? "")).trim()).find(Boolean) || "",
+  ).slice(0, 60);
+  const lyric = extractLyricText(common);
+  const hasCover = Array.isArray(common?.picture) ? common.picture.length > 0 : !!common?.picture;
+  const d = Number(format?.duration);
+  const durationSec = Number.isFinite(d) && d > 0 ? d : null;
+  return {
+    title,
+    artist,
+    album,
+    albumArtist: albumArtistRaw,
+    trackNo,
+    trackTotal,
+    year,
+    genre,
+    lyric,
+    hasCover,
+    durationSec,
+  };
+}
+
 /**
- * 无标签策略：音频标题或歌手标签缺任一（为空）即视为「无标签」。
- * 默认播放/下载都拒绝（dead: tagless）；对应开关打开才放行。
- * 版本标注无标题标签的 fail-closed 已在 checkAudioTagIdentity 内先判为 identity，不受本开关影响。
+ * 无标签策略（2026-12-26 用户确认 D17）：
+ *   - 播放/下载/洗版：标题或歌手标签缺任一即无标签 ⇒ 永久硬判死（无任何开关放行）；
+ *   - repair（标签修复）：允许无标签，但必须有有效锚点（由调用方在解析后检查时长/身份字段）。
+ * 版本标注无标题标签的 fail-closed 已在 checkAudioTagIdentity 内先判为 identity。
  */
 function taglessPolicyVerdict(
   actualTitle: string,
   actualArtist: string,
-  cfg: ContentJudgeSettings,
   purpose: ContentJudgePurpose,
   base: ContentJudgeVerdict,
+  realTags: ContentJudgeRealTags,
 ): ContentJudgeVerdict | null {
   const hasTitle = !!actualTitle;
   const hasArtist = !!actualArtist;
   if (hasTitle && hasArtist) return null;
-  const allow = purpose === "download" ? cfg.allowTaglessDownload : cfg.allowTaglessPlayback;
-  if (allow) return null;
+  if (purpose === "repair") return null;
   const missing = !hasTitle && !hasArtist ? "标题与歌手" : !hasTitle ? "标题" : "歌手";
   return {
     ...base,
     dead: true,
     reason: "tagless",
-    detail: `音频缺少${missing}标签（无标签音频），当前配置不允许${purpose === "download" ? "下载/洗版" : "播放"}`,
+    realTags,
+    detail: `音频缺少${missing}标签（无标签音频），判官永久拒绝${purpose === "download" ? "下载/洗版" : "播放"}（不存在放行开关）`,
   };
 }
 
 /**
  * 对一份内容证据做判定（纯判定；Buffer/文件适配器共用）。
- * settings 缺省时读 core-content-judge 插件配置；purpose 决定无标签策略读哪个开关（默认播放）。
+ * settings 缺省时读 core-content-judge 插件配置；purpose 决定用途（play/download/repair）。
  */
 export async function judgeContentEvidence(
   evidence: ContentJudgeEvidence,
@@ -108,55 +216,81 @@ export async function judgeContentEvidence(
   };
   const tagExpected = !!(String(want?.title || "").trim() || String(want?.artist || "").trim());
   const tagVerdict = (m: any): ContentJudgeVerdict | null => {
-    if (!m || !tagExpected) return null;
-    const actualTitle = String(recoverGbkMojibake(m?.common?.title) || "").trim();
-    const actualArtist = String(fullTagArtist(m?.common) || "").trim();
-    const r = checkAudioTagIdentity(want || {}, { title: actualTitle, artist: actualArtist });
-    if (!r.ok) {
-      return {
-        ...base,
-        dead: true,
-        reason: "identity",
-        identity: {
-          field: r.reason === "artist" ? "artist" : "title",
-          expected: r.expected || "",
-          actual: r.actual || "",
-        },
-        detail: r.detail,
-      };
+    if (!m) return null;
+    const realTags = extractRealTags(m);
+    const actualTitle = realTags.title;
+    const actualArtist = realTags.artist;
+    if (tagExpected) {
+      const r = checkAudioTagIdentity(
+        want || {},
+        { title: actualTitle, artist: actualArtist },
+        { artistMatcher: makeArtistAliasMatcher(cfg.allowArtistAlias) },
+      );
+      if (!r.ok) {
+        return {
+          ...base,
+          dead: true,
+          reason: "identity",
+          identity: {
+            field: r.reason === "artist" ? "artist" : "title",
+            expected: r.expected || "",
+            actual: r.actual || "",
+          },
+          detail: r.detail,
+          realTags,
+        };
+      }
     }
-    // 身份校验通过后再看无标签策略（缺任一身份标签即 tagless，按用途读对应开关）。
-    return taglessPolicyVerdict(actualTitle, actualArtist, cfg, purpose, base);
+    // 身份校验通过后看无标签策略（play/download 永久判死；repair 允许但需锚点）。
+    return taglessPolicyVerdict(actualTitle, actualArtist, purpose, base, realTags);
   };
+  /** repair 用途的无标签锚点校验：至少要有有效时长或有效身份字段，全无锚点按无法核实拒绝。 */
+  const repairAnchorVerdict = (m: any): ContentJudgeVerdict | null => {
+    if (purpose !== "repair") return null;
+    const realTags = extractRealTags(m);
+    const hasTags = !!realTags.title || !!realTags.artist;
+    const d = m?.format?.duration;
+    const hasDuration = typeof d === "number" && Number.isFinite(d) && d > 0;
+    if (!hasTags && !hasDuration) {
+      return { ...base, dead: true, reason: "unverifiable", detail: "修复用途缺少有效锚点（无标签且无有效时长）", realTags };
+    }
+    return null;
+  };
+
   if (sizeBytes < minBytes) {
     // 硬算术下界：期望时长连 32kbps 地板都装不下 ⇒ 必然残缺，直接判死。
     if (expectedSec > 0 && sizeBytes < expectedSec * CONTENT_JUDGE_HARD_MIN_BYTES_PER_SEC) {
       return { ...base, dead: true, reason: "too-small-hard" };
     }
     // 中段缓冲兜底：≥64KB 的缓冲 metadata 解析可靠；标签矛盾或实际时长与基准
-    // 绝对差超过判死线 ⇒ 照 preview/identity 档判死；解析失败才按弱信号放行。
-    if (sizeBytes >= CONTENT_JUDGE_MIN_AUDIO_BYTES && (expectedSec > 0 || tagExpected)) {
+    // 绝对差超过判死线 ⇒ 照 preview/identity/tagless 档判死；解析失败仍按 too-small。
+    if (sizeBytes >= CONTENT_JUDGE_MIN_AUDIO_BYTES && (expectedSec > 0 || tagExpected || purpose === "repair")) {
       const m = await readMeta();
       const tv = tagVerdict(m);
       if (tv) return tv;
+      const rv = repairAnchorVerdict(m);
+      if (rv) return rv;
       const d = m?.format?.duration;
       if (
         expectedSec > 0 &&
         typeof d === "number" && Number.isFinite(d) && d > 0 &&
         Math.abs(d - expectedSec) > cfg.durationDeltaSec
       ) {
-        return { ...base, dead: true, reason: "preview", actualSec: d, via: "metadata" };
+        return { ...base, dead: true, reason: "preview", actualSec: d, via: "metadata", realTags: m ? extractRealTags(m) : undefined };
       }
     }
     return { ...base, dead: true, reason: "too-small" };
   }
-  if (!(expectedSec > 0) && !tagExpected) return base;
+
   const m = await readMeta();
-  // fail-closed（2026-12-25）：解析失败不再盲目放行 —— 有基准/期望标签却核不了 ⇒ 判死。
+  // fail-closed（最高原则）：解析失败不再放行 —— 无法核实就判死。
   if (!m) return unverifiable(expectedSec);
+  const realTags = extractRealTags(m);
   const tv = tagVerdict(m);
   if (tv) return tv;
-  if (!(expectedSec > 0)) return base;
+  const rv = repairAnchorVerdict(m);
+  if (rv) return rv;
+  if (!(expectedSec > 0)) return { ...base, realTags };
   const f: any = m?.format;
   let actualSec: number | undefined;
   let via: "metadata" | "bitrate" | undefined;
@@ -169,12 +303,12 @@ export async function judgeContentEvidence(
     via = "bitrate";
   }
   // fail-closed：有时长基准却既拿不到时长也没有码率可推算 ⇒ 无法核实，判死。
-  if (actualSec === undefined) return unverifiable(expectedSec);
+  if (actualSec === undefined) return { ...unverifiable(expectedSec), realTags };
   const deltaSec = via === "bitrate" ? cfg.bitrateDeltaSec : cfg.durationDeltaSec;
   if (Math.abs(actualSec - expectedSec) > deltaSec) {
-    return { ...base, dead: true, reason: "preview", actualSec, via };
+    return { ...base, dead: true, reason: "preview", actualSec, via, realTags };
   }
-  return via ? { ...base, via } : base;
+  return { ...base, ...(via ? { via } : {}), realTags };
 }
 
 /** 对预取/播放拿到的完整 Buffer 做内容判定。 */
@@ -222,8 +356,7 @@ export async function judgeFile(
     sizeBytes = statSync(filePath).size;
     sniff = sniffMagic(readHead(filePath, SNIFF_BYTES));
   } catch {
-    // fail-closed（2026-12-25）：文件不可读/不存在就无法证明内容正确 ⇒ 判死。
-    // （下载/洗版调用方 verifyIntegrity 在更前面已有 statSync 失败判定，这里不改变其语义。）
+    // fail-closed：文件不可读/不存在就无法证明内容正确 ⇒ 判死。
     return unverifiable(expectedSec);
   }
   const mimeType = sniffMimeType(sniff.kind);

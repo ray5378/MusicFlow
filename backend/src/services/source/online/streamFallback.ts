@@ -137,11 +137,7 @@ async function gateCandidateContent(
 ): Promise<CandidateGateResult> {
   const budget = Math.min(Math.max(budgetMs, 0), PROBE_TIMEOUT_DEFAULT_MS);
   if (budget <= 0) return { outcome: "unverified", reason: "no-budget" };
-  // 内容确定性判官（独立内置插件）总开关关闭时：跳过内容闸门，放行但不写回/不登记 verified。
-  const { getContentJudgeSettings } = await import("../../contentJudge/config.js");
-  if (!getContentJudgeSettings().enabled) {
-    return { outcome: "unverified", reason: "judge-disabled" };
-  }
+  // 内容确定性判官永久开启：不存在关闭分支，任何候选都必须整曲下载后过 judgeBuffer。
   let r: Awaited<ReturnType<typeof fetchWholeSongBuffered>>;
   try {
     r = await fetchWholeSongBuffered(url, {}, {
@@ -158,8 +154,7 @@ async function gateCandidateContent(
   }
   const pc = await import("../prefetchCache.js");
   const { judgeBuffer } = await import("../../contentJudge/judge.js");
-  // 判官开启时，换源闸门与预取/下载/洗版共用同一套内容判据(身份/时长/假成功)，
-  // 否则错链会重新获得写回资格；判官关闭时已在上面直接放行不落库。
+  // 换源闸门与预取/下载/洗版共用同一套内容判据(身份/时长/假成功/无标签永久判死)。
   let verifiedVia = "metadata";
   {
     const verdict = await judgeBuffer(
@@ -170,18 +165,8 @@ async function gateCandidateContent(
       "play",
     );
     if (verdict.dead) {
-      // 无标签按配置拒绝属于策略拒绝：只拒绝本候选/换下一个源，不登记 URL 冷却、
-      // 不清库内持久化直链（保存插件配置会清空播放侧缓存使开关立即生效）。
-      if (verdict.reason === "tagless") {
-        log.info(
-          `换源候选无标签按配置拒绝（软拒绝：不记 URL 冷却/不清直链） url=${url.slice(0, 96)}` +
-            `${verdict.detail ? ` (${verdict.detail})` : ""}`,
-        );
-        return { outcome: "rejected", reason: verdict.reason, detail: verdict.detail };
-      }
-      // 所有死因（含 too-small / unverifiable）统一：URL 冷却 + 清掉库内同一条持久坏链
-      // （仅当 songs.url === 该 URL）。2026-12-25 起按「宁愿拿不到，不允许错误通过」
-      // 收紧：不再对 too-small 弱信号放行。
+      // 所有死因（含无标签/too-small/unverifiable）统一硬拒绝：URL 冷却 + 清掉库内同一条
+      // 持久坏链（仅当 songs.url === 该 URL）。无标签不存在任何软拒绝/放行开关。
       markUrlDead(url);
       if (songId && !songId.startsWith("remote:")) clearDeadPersistedUrl(songId, url);
       const detail = verdict.detail ? ` (${verdict.detail})` : "";
@@ -189,6 +174,13 @@ async function gateCandidateContent(
       return { outcome: "rejected", reason: verdict.reason, detail: verdict.detail };
     }
     verifiedVia = verdict.via || "metadata";
+    // 判官通过：登记真实标签锚点（web 在线歌曲的歌词/封面只认这个锚点）。
+    if (verdict.realTags && songId && !songId.startsWith("remote:")) {
+      try {
+        const { rememberRealTags } = await import("../../contentJudge/anchor.js");
+        rememberRealTags(songId, verdict.realTags, "fallback");
+      } catch { /* 锚点登记失败不影响出流 */ }
+    }
   }
   // 标记该 (songId,url) 内容已验，供 seek/flow 的 buffering=false 直通路径判定。
   markPlayContentVerified(songId, url);
@@ -725,7 +717,9 @@ export async function findFallbackStream(
     // 列表内全部候选都不可播:与默认路径同一把尺子 —— 只要出现过网络异常/search 抛错
     // 就只短期退避(网络抖动 ≠ 没有源),否则写负结果(45s 后重探,源恢复即复活)。
     setFallback(songId, null, {
-      transient: flags.sawTransient || flags.searchFailed || flags.sawPolicyReject || originalTransient,
+      // 无标签等策略硬拒绝必须写「不可播」负缓存（不可用 transient 软退避）；
+      // 其它情况只要出现过网络异常/search 抛错就只短期退避。
+      transient: !flags.sawPolicyReject && (flags.sawTransient || flags.searchFailed || originalTransient),
     });
     return null;
   }
@@ -883,7 +877,8 @@ export async function findFallbackStream(
   // 全候选都不可播:只要其中有「网络异常/超时」就不判定不可播(网络抖动 ≠ 没有源),
   // 只按短期退避记;只有全是明确的 403/404/410 才写负结果。
   setFallback(songId, null, {
-    transient: sawTransient || searchFailed || originalTransient || budgetHit || sawPolicyReject,
+    // 无标签等策略硬拒绝写「不可播」负缓存；其它情况保留网络异常短期退避语义。
+    transient: !sawPolicyReject && (sawTransient || searchFailed || originalTransient || budgetHit),
   });
   return null;
 }
@@ -1154,8 +1149,7 @@ export async function gateRemoteStreamContent(
   meta: { cacheKey: string; title?: string; artist?: string; album?: string; duration?: number },
   timeoutMs: number = PROBE_TIMEOUT_DEFAULT_MS,
 ): Promise<CandidateGateResult & { membufUrl?: string }> {
-  const { getContentJudgeSettings } = await import("../../contentJudge/config.js");
-  if (!getContentJudgeSettings().enabled) return { outcome: "unverified", reason: "judge-disabled" };
+  // 判官永久开启：不存在关闭分支。
   if (meta.cacheKey && isPlayContentVerified(meta.cacheKey, url)) {
     return { outcome: "verified", reason: "verified-cache" };
   }
@@ -1182,9 +1176,15 @@ export async function gateRemoteStreamContent(
     "play",
   );
   if (verdict.dead) {
-    // 无标签按配置拒绝属于软拒绝：不登记 URL 冷却；其它死因记 URL 冷却。
-    if (verdict.reason !== "tagless") markUrlDead(url);
+    // 所有死因统一硬拒绝：URL 冷却（无标签不再软拒绝/放行）。
+    markUrlDead(url);
     return { outcome: "rejected", reason: verdict.reason, detail: verdict.detail };
+  }
+  if (verdict.realTags && meta.cacheKey && !meta.cacheKey.startsWith("remote:")) {
+    try {
+      const { rememberRealTags } = await import("../../contentJudge/anchor.js");
+      rememberRealTags(meta.cacheKey, verdict.realTags, "remote");
+    } catch { /* 锚点登记失败不影响出流 */ }
   }
   if (meta.cacheKey) markPlayContentVerified(meta.cacheKey, url);
   let membufUrl: string | undefined;

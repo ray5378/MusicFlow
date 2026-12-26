@@ -80,9 +80,10 @@ function configDefaultsFromManifest(manifest: any): Record<string, any> {
   return cfg;
 }
 
-/** 内容判官配置变更（如无标签允许播放/下载开关）后清空播放侧缓存，让新策略立即生效：
- *  换源/可播负缓存与 URL 冷却（streamFallback）+ 预取内存索引/桶队列（prefetchCache）。
- *  懒加载避免路由模块加载期拉起预取/换源依赖。 */
+/** 内容判官配置变更（如歌手别名核对开关）后清空播放侧/内容缓存，让新策略立即生效：
+ *  换源/可播负缓存与 URL 冷却（streamFallback）+ 预取内存索引/桶队列（prefetchCache）
+ *  + 判官真实标签锚点缓存 + 歌词内存缓存 + 封面失败/判定缓存（L11）。
+ *  不删除已落盘的已验证歌词/封面文件。懒加载避免路由模块加载期拉起预取/换源依赖。 */
 async function clearPlaybackCachesForContentJudge(): Promise<void> {
   try {
     const sf = await import("../../services/source/online/streamFallback.js");
@@ -92,6 +93,32 @@ async function clearPlaybackCachesForContentJudge(): Promise<void> {
     const pc = await import("../../services/source/prefetchCache.js");
     pc.clearPrefetchCache();
   } catch { /* 清缓存失败不影响配置保存 */ }
+  try {
+    const anchor = await import("../../services/contentJudge/anchor.js");
+    anchor.clearContentJudgeAnchorCache();
+  } catch { /* 清缓存失败不影响配置保存 */ }
+  try {
+    const lyrics = await import("../../services/lyrics.js");
+    lyrics.clearLyricsCache();
+  } catch { /* 清缓存失败不影响配置保存 */ }
+  try {
+    const coversMod = await import("../../services/covers.js");
+    coversMod.clearAllCoverAttempts();
+  } catch { /* 清缓存失败不影响配置保存 */ }
+  try {
+    const pcov = await import("../../services/playlistCover.js");
+    pcov.clearCoverResolveCache();
+  } catch { /* 清缓存失败不影响配置保存 */ }
+}
+
+/** 内容判官旧配置清理：移除已删除的 enabled / allowTaglessPlayback / allowTaglessDownload。 */
+function sanitizeContentJudgeConfig(cfg: unknown): Record<string, any> {
+  const out: Record<string, any> = cfg && typeof cfg === "object" && !Array.isArray(cfg) ? { ...(cfg as any) } : {};
+  delete out.enabled;
+  delete out.allowTaglessPlayback;
+  delete out.allowTaglessDownload;
+  delete out.baseUrl;
+  return out;
 }
 
 export function registerPlugins(app: Hono): void {
@@ -155,6 +182,11 @@ app.put("/v1/plugins/:id", adminMiddleware, async (c) => {
       return c.json(apiError(BusinessErrorCode.INVALID_PARAM, merged.error), 400);
     }
     nextConfig = merged.config;
+  }
+  // 内容判官永久启用不可关闭：保存时忽略 enabled 并清理旧的无标签/总开关字段。
+  const isContentJudgeRow = p.id === CONTENT_JUDGE_PLUGIN_ID || p.name === CONTENT_JUDGE_PLUGIN_ID;
+  if (isContentJudgeRow && body.config !== undefined) {
+    nextConfig = sanitizeContentJudgeConfig(body.config);
   }
   // 内置强制启用插件(渲染器/播放器页/预取判官)保持 enabled=1;其余内置插件(如
   // core-smart-shuffle 等 core 行为开关)保存配置时**必须保留原启停状态**,不能借
@@ -238,6 +270,12 @@ app.put("/v1/plugins/:id/reset-config", adminMiddleware, async (c) => {
   if (!p) return c.json(apiError(BusinessErrorCode.NOT_FOUND, "errors.plugin.notFound"), 404);
   let manifest: any = {};
   try { manifest = p.manifest ? JSON.parse(p.manifest) : {}; } catch { /* keep {} */ }
+  const isContentJudgeRow = p.id === CONTENT_JUDGE_PLUGIN_ID || p.name === CONTENT_JUDGE_PLUGIN_ID;
+  if (isContentJudgeRow) {
+    // 旧 DB manifest 可能还带已删除字段；内容判官重置时以注册表最新 manifest 为准。
+    const live = getPluginManifest(p.name);
+    if (live) manifest = live;
+  }
   const schema = Array.isArray(manifest.configSchema) ? manifest.configSchema : [];
   if (schema.length === 0) {
     return c.json(apiError(BusinessErrorCode.INVALID_PARAM, "No resettable config for this plugin"), 400);
@@ -245,7 +283,9 @@ app.put("/v1/plugins/:id/reset-config", adminMiddleware, async (c) => {
   // 智能随机:恢复默认全局窗口 defaultDays=7。
   const fresh = isSmartShuffleRow(p)
     ? smartShuffleAdmin.resetConfig(p.config)
-    : configDefaultsFromManifest(manifest);
+    : isContentJudgeRow
+      ? sanitizeContentJudgeConfig(configDefaultsFromManifest(manifest))
+      : configDefaultsFromManifest(manifest);
   db.update(plugins)
     .set({ config: JSON.stringify(fresh), updatedAt: new Date().toISOString() })
     .where(eq(plugins.id, p.id))

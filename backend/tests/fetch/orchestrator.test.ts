@@ -74,7 +74,16 @@ function makeDeps(over: AnyDeps = {}): FetchDeps {
     collectCandidates: (async () => []) as any,
     downloadToFile: defaultDownload as any,
     probeRemoteSize: (async () => null) as any,
-    verifyIntegrity: (async () => ({ ok: true, level: "probe", detail: { bytes: 1000 }, warnings: [] })) as any,
+    verifyIntegrity: (async () => ({
+      ok: true,
+      level: "probe",
+      detail: { bytes: 1000 },
+      warnings: [],
+      realTags: {
+        title: "Song", artist: "A", album: "Alb", albumArtist: "A",
+        trackNo: null, trackTotal: null, year: null, genre: "", lyric: "", hasCover: false, durationSec: 200,
+      },
+    })) as any,
     probeFile: (async (file: string) => {
       const flac = file.endsWith(".flac");
       return {
@@ -111,6 +120,9 @@ function makeDeps(over: AnyDeps = {}): FetchDeps {
     searchLyrics: (async () => null) as any,
     searchCover: (async () => null) as any,
     searchMetadata: (async () => null) as any,
+    searchLyricsWithEvidence: (async () => null) as any,
+    searchCoverWithEvidence: (async () => null) as any,
+    searchMetadataWithEvidence: (async () => null) as any,
     // 专辑多平台一致判定：默认无一致结果（走既有的候选投票/歌名兜底路径）。
     searchAlbumConsensus: (async () => null) as any,
     // PATCH17 下载尝试台账：默认桩掉（真实实现是 DB 单例，跨用例污染 —— 用例 A 记过的
@@ -124,7 +136,36 @@ function makeDeps(over: AnyDeps = {}): FetchDeps {
     purgeDeadSongs: (() => ({ ...emptyPurge })) as any,
     rollbackPermanentFailure: (() => undefined) as any,
   };
-  return { ...base, ...over } as FetchDeps;
+  const merged = { ...base, ...over } as any;
+  // 兼容旧用例只 mock 旧 provider 函数：WithEvidence 版本自动包一层候选证据 + 判官校验。
+  if (!("searchLyricsWithEvidence" in (over as any))) {
+    merged.searchLyricsWithEvidence = async (input: any, opts: any) => {
+      const text = await merged.searchLyrics(input, opts);
+      if (!text) return null;
+      const match = { title: input?.title, artist: input?.artist, album: input?.album, durationSec: input?.duration };
+      if (opts?.validateLyrics && !opts.validateLyrics(text, match)) return null;
+      return { text, match };
+    };
+  }
+  if (!("searchCoverWithEvidence" in (over as any))) {
+    merged.searchCoverWithEvidence = async (input: any, opts: any) => {
+      const url = await merged.searchCover(input, opts);
+      if (!url) return null;
+      const match = { title: input?.title, artist: input?.artist, album: input?.album, durationSec: input?.duration };
+      if (opts?.validateCover && !opts.validateCover(url, match)) return null;
+      return { url, match };
+    };
+  }
+  if (!("searchMetadataWithEvidence" in (over as any))) {
+    merged.searchMetadataWithEvidence = async (input: any, opts: any) => {
+      const meta = await merged.searchMetadata(input, opts);
+      if (!meta) return null;
+      const match = meta.match || { title: input?.title, artist: input?.artist, album: input?.album, durationSec: input?.duration };
+      if (opts?.validateMetadata && !opts.validateMetadata(meta, match)) return null;
+      return { metadata: { ...meta, match }, match };
+    };
+  }
+  return merged as FetchDeps;
 }
 
 function cand(o: {
@@ -535,6 +576,68 @@ describe("runFetchPipeline", () => {
     expect(Buffer.isBuffer(got.cover)).toBe(true);
     expect((got.cover as Buffer).length).toBeGreaterThan(0);
     expect(coverSearch).not.toHaveBeenCalled(); // 候选自带 coverUrl → 不调 provider
+  });
+
+  it("17b. D7 真实标签写入：别名等价保留目标规范写法，其余真实标签优先，占位专辑被清理", async () => {
+    sqlite
+      .prepare(
+        "INSERT OR REPLACE INTO artist_alias (alias, alias_norm, canonical, canonical_norm, kind, source, updated_at) VALUES (?,?,?,?,?,?,?)",
+      )
+      .run("A-Lin", "alin", "黄丽玲", "黄丽玲", "alias", "test", "");
+    let got: any;
+    const writeTags = vi.fn(async (src: string, tags: any) => {
+      got = tags;
+      return { ok: true, file: src, bytes: 1000, mtimeMs: Date.now(), warnings: [] };
+    });
+    const lyricSearch = vi.fn(async (_input: any, opts: any) => {
+      const text = "[00:01.00]一\n[00:10.00]二\n[00:20.00]三\n[00:30.00]四\n[00:40.00]五";
+      const match = { title: "Song", artist: "A-Lin", album: "真专辑", durationSec: 200 };
+      if (opts?.validateLyrics && !opts.validateLyrics(text, match)) return null;
+      return { text, match };
+    });
+    const deps = makeDeps({
+      collectCandidates: async () => [
+        {
+          ...cand({ id: "c", url: "http://h/a.mp3", container: "mp3", bitrateKbps: 320 }),
+          title: "Song",
+          artist: "黄丽玲",
+          album: "Unknown Album",
+          genre: "Pop",
+        },
+      ],
+      verifyIntegrity: async () => ({
+        ok: true,
+        level: "probe",
+        detail: { bytes: 1000 },
+        warnings: [],
+        realTags: {
+          title: "Song", artist: "A-Lin", album: "真专辑", albumArtist: "AA",
+          trackNo: 3, trackTotal: 12, year: 2024, genre: "Rock",
+          lyric: "", hasCover: false, durationSec: 200,
+        },
+      }),
+      writeTags,
+      searchLyricsWithEvidence: lyricSearch,
+    });
+    const r = await run({
+      targets: [tgt({ id: "t1", title: "Song", artist: "黄丽玲", album: "Unknown Album", durationSec: 200 })],
+      sourceId: "src-1",
+      deps,
+    });
+    expect(r.items[0].status).toBe("done");
+    expect(got.title).toBe("Song");
+    expect(got.artist).toBe("黄丽玲"); // 别名等价 ⇒ 保留目标规范写法
+    expect(got.album).toBe("真专辑");
+    expect(got.albumArtist).toBe("AA");
+    expect(got.track).toBe(3);
+    expect(got.trackTotal).toBe(12);
+    expect(got.year).toBe(2024);
+    expect(got.genre).toBe("Rock"); // 真实标签优先于信源声明 Pop
+    expect(got.lyric).toContain("一");
+    expect(lyricSearch).toHaveBeenCalledWith(
+      expect.objectContaining({ title: "Song", artist: "A-Lin", album: "真专辑", duration: 200 }),
+      expect.anything(),
+    );
   });
 
   it("18. 无候选封面 → 回落 searchCover provider 取图", async () => {

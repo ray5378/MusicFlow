@@ -18,7 +18,12 @@ const H = vi.hoisted(() => {
     settings: { getSettingBool: vi.fn() },
     store: { saveLyricFile: vi.fn(), resolveLyricContent: vi.fn() },
     registry: { getPluginImpl: vi.fn(), getPluginConfig: vi.fn() },
-    providers: { hasLyricProvider: vi.fn(), searchLyrics: vi.fn() },
+    providers: {
+      hasLyricProvider: vi.fn(),
+      searchLyrics: vi.fn(),
+      searchLyricsWithEvidence: vi.fn(),
+    },
+    anchor: { resolve: vi.fn() },
   };
 });
 
@@ -40,6 +45,10 @@ vi.mock("../../src/plugins/providers.js", async (importOriginal) => ({
   ...(await importOriginal<any>()),
   hasLyricProvider: H.providers.hasLyricProvider,
   searchLyrics: H.providers.searchLyrics,
+  searchLyricsWithEvidence: H.providers.searchLyricsWithEvidence,
+}));
+vi.mock("../../src/services/contentJudge/anchorResolve.js", () => ({
+  resolveSongRealTagsAnchor: H.anchor.resolve,
 }));
 
 const {
@@ -105,6 +114,32 @@ beforeEach(() => {
   H.store.saveLyricFile.mockReturnValue(`${"x"}.lrc`);
   H.providers.hasLyricProvider.mockReturnValue(false);
   H.providers.searchLyrics.mockResolvedValue(null);
+  H.anchor.resolve.mockImplementation(async (song: any) => ({
+    title: String(song?.title || "T"),
+    artist: String(song?.artist || "歌手"),
+    album: String(song?.album || "专辑"),
+    albumArtist: "",
+    trackNo: null,
+    trackTotal: null,
+    year: null,
+    genre: "",
+    lyric: "",
+    hasCover: false,
+    durationSec: typeof song?.duration === "number" && song.duration > 0 ? song.duration : null,
+  }));
+  // 模拟真实 providers：包一层证据 + 判官校验回调（保持旧测试对 searchLyrics 的调用断言）
+  H.providers.searchLyricsWithEvidence.mockImplementation(async (input: any, opts: any) => {
+    const text = await H.providers.searchLyrics(input, opts);
+    if (!text) return null;
+    const match = {
+      title: input?.title,
+      artist: input?.artist,
+      album: input?.album,
+      durationSec: input?.duration,
+    };
+    if (opts?.validateLyrics && !opts.validateLyrics(text, match)) return null;
+    return { text, match };
+  });
   H.registry.getPluginImpl.mockReturnValue(undefined);
   H.registry.getPluginConfig.mockReturnValue({});
   defaultSettings();
@@ -412,7 +447,11 @@ describe("fetchLrcForSong ③ 在线 provider", () => {
 
     const r = await fetchLrcForSong(row(id) as any);
     expect(r).toBe(L3("[00:23.00]provider词"));
-    expect(H.store.saveLyricFile).toHaveBeenCalledWith(id, L3("[00:23.00]provider词"));
+    expect(H.store.saveLyricFile).toHaveBeenCalledWith(
+      id,
+      L3("[00:23.00]provider词"),
+      expect.objectContaining({ ok: true }),
+    );
     expect(row(id).lyrics).toBe("p5.lrc");
   });
 
@@ -446,6 +485,7 @@ describe("fetchLrcForSong ③ 在线 provider", () => {
         extra: { a: 1 },
         duration: 240,
       }),
+      expect.anything(),
     );
   });
 
@@ -460,6 +500,7 @@ describe("fetchLrcForSong ③ 在线 provider", () => {
     expect(r).toBe(L3("[00:26.00]x"));
     expect(H.providers.searchLyrics).toHaveBeenCalledWith(
       expect.objectContaining({ source: undefined, extra: null }),
+      expect.anything(),
     );
   });
 });

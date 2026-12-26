@@ -63,8 +63,8 @@ import {
   bindLoopbackBase,
   prefetchHit,
 } from "../../services/source/prefetchCache.js";
-import { isContentJudgeEnabled } from "../../services/contentJudge/config.js";
 import { judgeBuffer } from "../../services/contentJudge/judge.js";
+import { rememberRealTags } from "../../services/contentJudge/anchor.js";
 import { getConfiguredProvider } from "../../services/source/online/index.js";
 import { permMiddleware } from "../../middleware/auth.js";
 import { PERM, hasPerm } from "../../services/access.js";
@@ -2541,7 +2541,7 @@ export async function resolveTranscodeInput(
     if (buffered === null) return null; // 显式失败 ⇒ 调用方 fail,客户端走既有跳歌/重试
     if (buffered) return buffered;      // membuf 回环 URL(整曲或渐进填充)
     // 仅 buffering===false(seek/flow 主动跳过)才会落到下面的 raw 直通。
-  } else if (isContentJudgeEnabled() && !isPlayContentVerified(song?.id, net.url)) {
+  } else if (!isPlayContentVerified(song?.id, net.url)) {
     // seek(timeOffset>0)/flow 主动跳过整曲缓冲时，未通过判官的网络源不得 raw 直通：
     // 先走一次整曲缓冲 + judgeBuffer(play)（prefetch=true 等整曲判完才返回），
     // 通过后由缓存标记放行后续 seek/flow；gmdl 持久直链与 lx-source 换源链同一口径。
@@ -3618,28 +3618,16 @@ async function driveSongMemFill(fill: MemFill, opts?: FillSourceOpts): Promise<v
       return;
     }
 
-    // ---- 内容确定性判官(与预取/下载/洗版同一套判据;整首字节已在手里)----
-    if (isContentJudgeEnabled()) {
+    // ---- 内容确定性判官（永久开启、无条件执行；与预取/下载/洗版同一套判据）----
+    {
       const verdict = await judgeBuffer(r.buf, expectedSec > 0 ? expectedSec : 0, want, undefined, "play");
       if (verdict.dead) {
-        // 无标签按配置拒绝属于策略拒绝：只让本次播放显式失败，不记不可播负缓存、
-        // 不清库内持久化直链、不登记 URL 冷却（保存插件配置会清空播放侧缓存使开关立即生效）。
-        if (verdict.reason === "tagless") {
-          log.warn(
-            `[membuf] ${fill.songId} 整曲缓冲无标签按配置拒绝（软拒绝：不记不可播负缓存/不清直链/不登记 URL 冷却）` +
-              `${verdict.detail ? ` (${verdict.detail})` : ""} ⇒ 显式失败(客户端跳下一首)`,
-          );
-          bf.abortMemFill(fill, `judge:${verdict.reason}`);
-          return;
-        }
         const actual = verdict.actualSec !== undefined ? ` 实际${Math.round(verdict.actualSec)}s` : "";
         const expected = verdict.expectedSec !== undefined ? ` 期望${Math.round(verdict.expectedSec)}s` : "";
-        // 2026-12-25 起按「宁愿拿不到，不允许错误通过」收紧：too-small / unverifiable 等
-        // 所有死因一律判死（不再弱放行）。
+        // 所有死因（含无标签/too-small/unverifiable）一律普通硬拒绝：写不可播负缓存、
+        // 清库内持久化直链、登记 URL 冷却；不存在任何放行开关。
         markUnplayable(fill.songId);
-        // 2026-12-20：判死即清坏链（仅当命中的 url 就是库内持久化的 songs.url）。
         clearDeadPersistedUrl(fill.songId, url);
-        // E：所有死因统一登记 URL 级冷却（10min）：换源候选跳过、updateSongUrl 拒绝写回。
         markUrlDead(url);
         log.warn(
           `[membuf] ${fill.songId} 整曲缓冲完整性判死 reason=${verdict.reason}${actual}${expected}` +
@@ -3648,7 +3636,10 @@ async function driveSongMemFill(fill: MemFill, opts?: FillSourceOpts): Promise<v
         bf.abortMemFill(fill, `judge:${verdict.reason}`);
         return;
       }
-      // 判官通过：登记 (songId,url) 内容已验，后续 seek/flow 的 buffering=false 可直通。
+      // 判官通过：登记真实标签锚点（在线歌词/封面判定用）与 (songId,url) 内容已验。
+      if (verdict.realTags) {
+        try { rememberRealTags(fill.songId, verdict.realTags, "play"); } catch { /* 锚点登记失败不影响出流 */ }
+      }
       markPlayContentVerified(fill.songId, url);
     }
 

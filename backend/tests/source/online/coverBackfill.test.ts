@@ -17,6 +17,14 @@ import { eq } from "drizzle-orm";
 import { registerPlugin, unregisterPlugin } from "../../../src/plugins/registry.js";
 import { runCoverBackfill } from "../../../src/services/covers.js";
 import { cacheRemoteCover } from "../../../src/services/playlistCover.js";
+import { clearContentJudgeAnchorCache, rememberRealTags } from "../../../src/services/contentJudge/anchor.js";
+
+function seedAnchor(id: string): void {
+  rememberRealTags(id, {
+    title: `t-${id}`, artist: "a", album: "al", albumArtist: "a",
+    trackNo: null, trackTotal: null, year: null, genre: "", lyric: "", hasCover: false, durationSec: 100,
+  });
+}
 
 const PROVIDER = "cover-fill-provider";
 const mockedCache = cacheRemoteCover as unknown as ReturnType<typeof vi.fn>;
@@ -32,7 +40,17 @@ function registerCoverProvider(enabled: boolean) {
     configSchema: [],
     permissions: ["net"],
   } as const;
-  registerPlugin(manifest as any, { searchCover: async () => ({ url: "http://cover/1.jpg" }) });
+  registerPlugin(manifest as any, {
+    searchCover: async (_host: any, input: any) => ({
+      url: "http://cover/1.jpg",
+      match: {
+        title: input?.title,
+        artist: input?.artist,
+        album: input?.album,
+        durationSec: input?.duration,
+      },
+    }),
+  });
   sqlite.prepare(`
     INSERT INTO plugins (id, name, version, description, manifest, enabled, config, created_at, updated_at)
     VALUES (?, ?, '1.0.0', '', ?, ?, '{}', ?, ?)
@@ -69,6 +87,7 @@ function clearRows() {
   for (const id of ["cov-a", "cov-b", "cov-c"]) {
     sqlite.prepare("DELETE FROM songs WHERE id = ?").run(id);
   }
+  clearContentJudgeAnchorCache();
   sqlite.prepare("DELETE FROM plugins WHERE id = ?").run(PROVIDER);
   unregisterPlugin(PROVIDER);
 }
@@ -104,6 +123,8 @@ describe("runCoverBackfill — 后台封面回填", () => {
     seedSong("cov-a", false);
     seedSong("cov-b", false);
     seedSong("cov-c", true);
+    seedAnchor("cov-a");
+    seedAnchor("cov-b");
 
     const res = await runCoverBackfill(["cov-a", "cov-b", "cov-c", "cov-missing"]);
 

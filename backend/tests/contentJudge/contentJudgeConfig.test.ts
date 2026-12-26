@@ -1,5 +1,6 @@
 // ==================== 内容确定性判官配置(core-content-judge)回归守卫 ====================
 // 判官配置真源 = plugins 表 core-content-judge 行 config；播放/下载/洗版共用。
+// 2026-12-26 最高原则：判官永久开启不可关闭；无标签开关已移除；新增歌手别名核对开关（默认 true）。
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { sqlite } from "../../src/db/index.js";
 import { invalidatePluginCatalog } from "../../src/plugins/registry.js";
@@ -49,63 +50,71 @@ afterEach(() => {
 });
 
 describe("contentJudgeConfig 读优先级与钳制(core-content-judge 插件配置)", () => {
-  it("① 无插件行:回落模块默认(判官开 / 3s / 10s / 64KB / 3000ms)", () => {
+  it("① 无插件行:回落模块默认(判官永久开 / 别名开 / 3s / 10s / 64KB / 3000ms)", () => {
     const s = getContentJudgeSettings();
-    expect(s.enabled).toBe(true);
+    expect(isContentJudgeEnabled()).toBe(true);
+    expect(s.allowArtistAlias).toBe(true);
     expect(s.durationDeltaSec).toBe(3);
     expect(s.bitrateDeltaSec).toBe(10);
     expect(s.minAudioKB).toBe(64);
     expect(s.precheckWaitMs).toBe(3000);
-    expect(s.allowTaglessPlayback).toBe(false);
-    expect(s.allowTaglessDownload).toBe(false);
-    expect(isContentJudgeEnabled()).toBe(true);
+    // 已移除字段不再存在于设置对象
+    expect("enabled" in (s as any)).toBe(false);
+    expect("allowTaglessPlayback" in (s as any)).toBe(false);
+    expect("allowTaglessDownload" in (s as any)).toBe(false);
   });
 
-  it("⑩ 无标签开关默认关闭；可独立保存/合并/重置；非布尔值忽略", () => {
-    const def = getContentJudgeSettings();
-    expect(def.allowTaglessPlayback).toBe(false);
-    expect(def.allowTaglessDownload).toBe(false);
+  it("⑩ 歌手别名开关默认 true；可保存/重置；非布尔值忽略；旧关闭/无标签字段被清理", () => {
+    expect(getContentJudgeSettings().allowArtistAlias).toBe(true);
 
-    const playOn = setContentJudgeSettings({ allowTaglessPlayback: true });
-    expect(playOn.allowTaglessPlayback).toBe(true);
-    expect(playOn.allowTaglessDownload).toBe(false);
-
-    const downloadOn = setContentJudgeSettings({ allowTaglessDownload: true });
-    expect(downloadOn.allowTaglessPlayback).toBe(true);
-    expect(downloadOn.allowTaglessDownload).toBe(true);
+    const off = setContentJudgeSettings({ allowArtistAlias: false });
+    expect(off.allowArtistAlias).toBe(false);
+    expect(JSON.parse(pluginRow()!.config).allowArtistAlias).toBe(false);
 
     // 非布尔值不生效（保持现值）
-    const ignored = setContentJudgeSettings({ allowTaglessPlayback: "yes", allowTaglessDownload: 0 });
-    expect(ignored.allowTaglessPlayback).toBe(true);
-    expect(ignored.allowTaglessDownload).toBe(true);
+    const ignored = setContentJudgeSettings({ allowArtistAlias: "no" });
+    expect(ignored.allowArtistAlias).toBe(false);
 
+    // 保存时携带旧字段：全部忽略并清理
+    const cleaned = setContentJudgeSettings({
+      enabled: false,
+      allowTaglessPlayback: true,
+      allowTaglessDownload: true,
+      allowArtistAlias: true,
+    } as any);
+    expect(cleaned.allowArtistAlias).toBe(true);
     const stored = JSON.parse(pluginRow()!.config);
-    expect(stored.allowTaglessPlayback).toBe(true);
-    expect(stored.allowTaglessDownload).toBe(true);
+    expect(stored.allowArtistAlias).toBe(true);
+    expect("enabled" in stored).toBe(false);
+    expect("allowTaglessPlayback" in stored).toBe(false);
+    expect("allowTaglessDownload" in stored).toBe(false);
 
     const reset = resetContentJudgeSettings();
-    expect(reset.allowTaglessPlayback).toBe(false);
-    expect(reset.allowTaglessDownload).toBe(false);
+    expect(reset.allowArtistAlias).toBe(true);
   });
 
-  it("② 无配置时 env 兜底:判官三项 env 生效", () => {
+  it("② 无配置时 env 兜底:数值 env 生效，PREFETCH_INTEGRITY_OFF 无法关闭判官", () => {
     process.env.PREFETCH_INTEGRITY_OFF = "1";
     process.env.PREFETCH_INTEGRITY_DELTA_SEC = "30";
     process.env.PREFETCH_INTEGRITY_DELTA_SEC_BITRATE = "120";
     process.env.PREFETCH_PRECHECK_WAIT_MS = "1500";
     const s = getContentJudgeSettings();
-    expect(s.enabled).toBe(false);
+    expect(isContentJudgeEnabled()).toBe(true);
     expect(s.durationDeltaSec).toBe(30);
     expect(s.bitrateDeltaSec).toBe(120);
     expect(s.precheckWaitMs).toBe(1500);
   });
 
-  it("③ 插件配置优先于 env:UI 保存过后 env 不再覆盖", () => {
+  it("③ 插件配置优先于 env；旧 enabled:false 配置无法关闭判官", () => {
     process.env.PREFETCH_INTEGRITY_DELTA_SEC = "30";
     setContentJudgeSettings({ durationDeltaSec: 45 });
     expect(getContentJudgeSettings().durationDeltaSec).toBe(45);
-    setContentJudgeSettings({ enabled: false });
-    expect(isContentJudgeEnabled()).toBe(false);
+    writePluginConfig({ enabled: false, durationDeltaSec: 45 });
+    expect(isContentJudgeEnabled()).toBe(true);
+    expect(getContentJudgeSettings().durationDeltaSec).toBe(45);
+    // 保存时旧 enabled 字段被清理
+    setContentJudgeSettings({ durationDeltaSec: 50 });
+    expect("enabled" in JSON.parse(pluginRow()!.config)).toBe(false);
   });
 
   it("④ 越界值 clamp 到范围端(单字段坏不掉整包)", () => {
@@ -134,12 +143,20 @@ describe("contentJudgeConfig 读优先级与钳制(core-content-judge 插件配�
     expect(stored.minAudioKB).toBe(128);
   });
 
-  it("⑥ 旧字段名(integrityEnabled / integrityDeltaSec)不再读取(迁移由 builtins 完成)", () => {
-    writePluginConfig({ integrityEnabled: false, integrityDeltaSec: 25, integrityBitrateDeltaSec: 70 });
+  it("⑥ 旧字段名(integrityEnabled / integrityDeltaSec / 无标签开关)不再读取", () => {
+    writePluginConfig({
+      integrityEnabled: false,
+      integrityDeltaSec: 25,
+      integrityBitrateDeltaSec: 70,
+      allowTaglessPlayback: true,
+      allowTaglessDownload: true,
+      enabled: false,
+    });
     const s = getContentJudgeSettings();
-    expect(s.enabled).toBe(true);
+    expect(isContentJudgeEnabled()).toBe(true);
     expect(s.durationDeltaSec).toBe(3);
     expect(s.bitrateDeltaSec).toBe(10);
+    expect(s.allowArtistAlias).toBe(true);
   });
 
   it("⑦ 坏 JSON / 非数值字段不坏包", () => {

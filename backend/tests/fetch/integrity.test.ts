@@ -24,8 +24,9 @@ function ff(args: string[]): void {
 beforeAll(() => {
   MP3 = join(DIR, "ok.mp3");
   FLAC = join(DIR, "ok.flac");
-  ff(["-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=3", "-c:a", "libmp3lame", "-b:a", "320k", MP3]);
-  ff(["-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=3", "-c:a", "flac", FLAC]);
+  ff(["-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=3", "-c:a", "libmp3lame", "-b:a", "320k", "-metadata", "title=Test Song", "-metadata", "artist=Test Artist", MP3]);
+  // 白噪声 FLAC 体积 >64KB，避免被判官最小文件阈值拦下，确保 decodable 档用例走到解码。
+  ff(["-y", "-f", "lavfi", "-i", "anoisesrc=d=3:c=white:r=44100", "-c:a", "flac", "-metadata", "title=Test Song", "-metadata", "artist=Test Artist", FLAC]);
 }, TMO.timeout);
 
 afterAll(() => rmSync(DIR, { recursive: true, force: true }));
@@ -103,7 +104,7 @@ describe("verifyIntegrity — probe 档", () => {
     // 拿到的是另一个版本 ≠ 文件残缺：用 INTEGRITY_FAILED 会被永久失效白名单收进去，
     // 于是「歌还在、还能在线播放」的条目会被判死链移出曲库（2026-10-11 生产实测）。
     expect(r.code).toBe("DURATION_MISMATCH");
-    expect(r.warnings.join("|")).toContain("时长");
+    expect(r.warnings.join("|")).toMatch(/时长|reason=preview/);
   }, TMO.timeout);
 
   it("时长在容差内 + 可解析 → ok,并回带容器与时长", async () => {
@@ -113,34 +114,34 @@ describe("verifyIntegrity — probe 档", () => {
     expect(r.detail.durationSec).toBeGreaterThan(2.9);
   }, TMO.timeout);
 
-  it("ID3 头 + 垃圾内容:magic 与 probe 都放过,只有 decodable 能抓(档位分工实证)", async () => {
-    // 构造「文件头合法但内容不是音频」。实测:magic 认 ID3 头放行;music-metadata
-    // 也认 ID3 头就算解析成功(probe 放行);只有全解码会报
-    // "Failed to find two consecutive MPEG audio frames"。
-    // 这条用例钉住「内容级损坏必须靠 decodable」—— 别指望 probe 能兜。
+  it("ID3 头 + 垃圾内容:判官永久开启后无条件拒绝(不再等 decodable)", async () => {
+    // 构造「文件头合法但内容不是音频」。判官在 magic 嗅探后无条件执行：
+    // 解析失败/无标签一律 fail-closed 拒绝（magic/probe/decodable 三档都不得放行）。
     const f = join(DIR, "fakeid3.mp3");
     writeFileSync(f, Buffer.concat([Buffer.from("ID3\x04\x00\x00\x00\x00\x00\x00", "latin1"), Buffer.alloc(2048, 7)]));
     const magic = await verifyIntegrity(f, "magic");
-    expect(magic.ok).toBe(true);
+    expect(magic.ok).toBe(false);
     expect(magic.detail.sniff).toBe("mp3");
+    expect(magic.warnings.join("|")).toContain("内容确定性判官");
     const probe = await verifyIntegrity(f, "probe");
-    expect(probe.ok).toBe(true);
+    expect(probe.ok).toBe(false);
+    const dec = await verifyIntegrity(f, "decodable");
+    expect(dec.ok).toBe(false);
+    expect(dec.level).toBe("probe");
+    expect(["SOURCE_INVALID", "DURATION_MISMATCH"]).toContain(dec.code);
+  }, TMO.timeout);
+
+  it("截断文件(>64KB 且标签可解析):probe 档可能仍通过,必须靠 decodable 兜", async () => {
+    // 截断到 80KB：仍大于判官最小文件阈值，metadata 头完整（3s/带标签）可过判官与 probe；
+    // 尾部帧残缺只有全解码能抓。
+    const f = join(DIR, "trunc.mp3");
+    execFileSync("cp", [MP3, f]);
+    execFileSync("truncate", ["-s", String(80 * 1024), f]);
+    const probe = await verifyIntegrity(f, "probe");
     const dec = await verifyIntegrity(f, "decodable");
     expect(dec.ok).toBe(false);
     expect(dec.level).toBe("decodable");
     expect(dec.code).toBe("INTEGRITY_FAILED");
-  }, TMO.timeout);
-
-  it("截断文件:probe 档可能仍通过(ID3 头带时长),必须靠 decodable 兜", async () => {
-    // 这是档位存在的理由:截断到 600 字节的 mp3 头信息完整,probe 看不出问题。
-    const f = join(DIR, "trunc.mp3");
-    execFileSync("cp", [MP3, f]);
-    execFileSync("truncate", ["-s", "600", f]);
-    const probe = await verifyIntegrity(f, "probe");
-    const dec = await verifyIntegrity(f, "decodable");
-    expect(dec.ok).toBe(false);
-    expect(dec.level).toBe("decodable");
-    // 记录 probe 的真实行为(可能通过),避免后人误以为 probe 能抓截断
     expect(typeof probe.ok).toBe("boolean");
   }, TMO.timeout);
 });
@@ -155,7 +156,7 @@ describe("verifyIntegrity — decodable 档", () => {
   it("截断文件全解码失败 → INTEGRITY_FAILED", async () => {
     const f = join(DIR, "trunc2.mp3");
     execFileSync("cp", [MP3, f]);
-    execFileSync("truncate", ["-s", "500", f]);
+    execFileSync("truncate", ["-s", String(80 * 1024), f]);
     const r = await verifyIntegrity(f, "decodable");
     expect(r.ok).toBe(false);
     expect(r.level).toBe("decodable");
@@ -204,13 +205,13 @@ describe("verifyIntegrity — IO 与解析异常分支", () => {
     expect(r.warnings.join("|")).toContain("读取文件头失败");
   });
 
-  it("头部合法(嗅探 flac)但内容不可解析 → probe 抛错被捕获(回带解析错误码)", async () => {
+  it("头部合法(嗅探 flac)但内容不可解析 → 判官 fail-closed 拒绝(回带拒绝原因)", async () => {
     const f = join(DIR, "bogus-magic");
     writeFileSync(f, Buffer.concat([Buffer.from("fLaC", "latin1"), Buffer.alloc(2048, 7)]));
     const r = await verifyIntegrity(f, "probe");
     expect(r.ok).toBe(false);
     expect(r.level).toBe("probe");
-    expect(r.code).toBe("INTEGRITY_FAILED");
+    expect(["SOURCE_INVALID", "DURATION_MISMATCH"]).toContain(r.code);
     expect(r.warnings.length).toBeGreaterThan(0);
   }, TMO.timeout);
 

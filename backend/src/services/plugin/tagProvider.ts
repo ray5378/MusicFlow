@@ -75,9 +75,12 @@ import type {
   LyricSongInput,
   MetadataProviderPlugin,
   PluginManifest,
+  ProviderMatchEvidence,
   SongMetadata,
 } from "../../plugins/types.js";
 import type { PluginHost } from "../../plugins/host.js";
+import { aliasDisplayNames, strictAliasRelated } from "../contentJudge/alias.js";
+import { getContentJudgeSettings } from "../contentJudge/config.js";
 // 中文简繁字形表(200KB+ 词表,与 tagWriter 写入侧共用同一份):仅用于**匹配比较**。
 import { applyVariant } from "../../utils/chineseConv.js";
 
@@ -409,15 +412,34 @@ function titleMatches(candName: any, wantTitle: string): boolean {
   });
 }
 
-/** 歌手打分:2 精确 / 1 包含 / 0 本地无歌手 / -1 本地有歌手但完全不匹配(否决)。 */
+/**
+ * 歌手打分:2 精确 / 1 包含 / 0 本地无歌手 / -1 本地有歌手但完全不匹配(否决)。
+ * 2026-12-26（D6）：严格匹配失败后按 allowArtistAlias 开关查严格别名表（仅 kind='alias'）：
+ * 期望的每个歌手 token 都通过精确/别名命中 → 2 分；部分包含或别名命中 → 1 分；否则 -1。
+ */
 function scoreArtist(candSinger: any, wantArtist: string): number {
   const want = splitArtists(wantArtist);
   if (want.length === 0) return 0;
   const have = splitArtists(candSinger);
   if (have.length === 0) return -1;
   if (want.some((w) => have.includes(w))) return 2;
-  if (want.some((w) => have.some((h) => h.includes(w) || w.includes(h)))) return 1;
+  const allowAlias = getContentJudgeSettings().allowArtistAlias;
+  const aliasHit = (w: string, h: string): boolean => allowAlias && strictAliasRelated(w, h);
+  if (want.every((w) => have.some((h) => h === w || aliasHit(w, h)))) return 2;
+  if (want.some((w) => have.some((h) => h.includes(w) || w.includes(h) || aliasHit(w, h)))) return 1;
   return -1;
+}
+
+/** 别名展示名兜底：只在主关键词搜索未命中时触发，最多取 1 个别名（限制请求量）。 */
+function aliasFallbackArtist(song: LyricSongInput): string {
+  try {
+    const artist = isArtistPlaceholder(song?.artist) ? "" : cleanPlatformText(song?.artist);
+    if (!artist) return "";
+    const names = aliasDisplayNames(artist, 1);
+    return names[0] || "";
+  } catch {
+    return "";
+  }
 }
 
 /** scanner 对「无专辑标签」写入的占位值,视同空(不参与专辑评分)。 */
@@ -845,13 +867,24 @@ async function kugouLyric(host: PluginHost, c: PlatformCandidate): Promise<strin
 
   const kw = [c.name, isArtistPlaceholder(c.singerName) ? "" : c.singerName].filter(Boolean).join(" ");
   const durMs = Math.max(0, Math.round((Number(c.durationSec) || 0) * 1000));
-  const search = await requestJson(
-    host,
-    "https://lyrics.kugou.com/search?ver=1&man=yes&client=pc&keyword=" + encodeURIComponent(kw)
-      + `&duration=${durMs}&hash=${encodeURIComponent(c.id)}`,
-    { headers: { Referer: "https://www.kugou.com/" } },
-  );
-  const list = search?.candidates;
+  const queryKugouLyric = (keyword: string) =>
+    requestJson(
+      host,
+      "https://lyrics.kugou.com/search?ver=1&man=yes&client=pc&keyword=" + encodeURIComponent(keyword)
+        + `&duration=${durMs}&hash=${encodeURIComponent(c.id)}`,
+      { headers: { Referer: "https://www.kugou.com/" } },
+    );
+  const search = await queryKugouLyric(kw);
+  let list = search?.candidates;
+  if ((!Array.isArray(list) || list.length === 0) && !isArtistPlaceholder(c.singerName)) {
+    // 别名关键词兜底：主关键词未命中时用别名展示名补搜一次（沿用原 memo 键）。
+    const aliasName = aliasDisplayNames(c.singerName, 1)[0];
+    if (aliasName) {
+      const altKw = [c.name, aliasName].filter(Boolean).join(" ");
+      const alt = await queryKugouLyric(altKw);
+      if (Array.isArray(alt?.candidates) && alt.candidates.length > 0) list = alt.candidates;
+    }
+  }
   if (!Array.isArray(list) || list.length === 0) return null;
   const pick = pickKugouLyricCandidate(list, durMs);
   if (!pick?.id) return null;
@@ -1124,6 +1157,33 @@ async function resolveBest(host: PluginHost, song: LyricSongInput): Promise<Matc
     memoSet(key, out);
     return out;
   }
+  // 别名关键词兜底（D6）：仅在主关键词完全未命中时触发一次，沿用原缓存键。
+  const aliasArtist = aliasFallbackArtist(song);
+  if (aliasArtist) {
+    const aqq = await qqSearch(host, title, aliasArtist);
+    const aqqRanked = rankByScore(aqq, song);
+    const bestAqq = aqqRanked[0];
+    if (bestAqq && isStrongMatch(bestAqq.score)) {
+      const out: MatchResult = { ranked: aqqRanked.slice(0, MAX_MATCH_TRIES), earlyExit: true };
+      memoSet(key, out);
+      return out;
+    }
+    const aranked = await searchAllRanked(host, song, title, aliasArtist, aqq);
+    if (aranked.length > 0) {
+      const out: MatchResult = { ranked: aranked.slice(0, MAX_MATCH_TRIES), earlyExit: false };
+      memoSet(key, out);
+      memoSet(`all:${resolveKey(song)}`, aranked);
+      return out;
+    }
+    const arelaxed = (
+      await searchAllRanked(host, song, title, aliasArtist, aqq, DURATION_RELAXED_SEC)
+    ).filter((c) => c.score.title === 2 && c.score.artist === 2);
+    if (arelaxed.length > 0) {
+      const out: MatchResult = { ranked: arelaxed.slice(0, MAX_MATCH_TRIES), earlyExit: false, relaxed: true };
+      memoSet(key, out);
+      return out;
+    }
+  }
   // F3:失败负缓存 —— 瞬时故障仅 5s 退避,干净空结果 90s(上游恢复后可重试)。
   negSet(key, netFailureSeq !== failSeq0);
   return null;
@@ -1138,7 +1198,12 @@ async function resolveAll(host: PluginHost, song: LyricSongInput): Promise<Array
   const cached = memoGet<Array<PlatformCandidate & { score: CandidateScore }>>(key);
   if (cached) return cached;
   const failSeq0 = netFailureSeq;
-  const ranked = await searchAllRanked(host, song, title, artist);
+  let ranked = await searchAllRanked(host, song, title, artist);
+  // 别名关键词兜底：主关键词全平台无候选时补一次（沿用原缓存键）。
+  if (ranked.length === 0) {
+    const aliasArtist = aliasFallbackArtist(song);
+    if (aliasArtist) ranked = await searchAllRanked(host, song, title, aliasArtist);
+  }
   if (ranked.length > 0) {
     memoSet(key, ranked);
     // F3:全平台候选已就绪 → 同步回填 resolveBest,后续 firstAvailable 不再重复搜索。
@@ -1290,22 +1355,43 @@ async function resolveAlbumConsensus(
   const albums = await Promise.all(
     platforms.map((_p, i) => platformBestAlbum(host, perPlatform![i]!, song)),
   );
-
-  const groups = new Map<string, { value: string; platforms: Set<string> }>();
-  for (let i = 0; i < platforms.length; i++) {
-    const album = albums[i];
-    if (!album) continue;
-    const k = albumConsensusKey(album);
-    if (!k) continue;
-    const g = groups.get(k) ?? { value: album, platforms: new Set<string>() };
-    g.platforms.add(platforms[i]!);
-    groups.set(k, g);
-  }
-  let best: { album: string; platforms: string[] } | null = null;
-  for (const g of groups.values()) {
-    if (g.platforms.size >= ALBUM_CONSENSUS_MIN_PLATFORMS) {
-      best = { album: g.value, platforms: [...g.platforms] };
-      break;
+  const pickConsensus = (list: string[]): { album: string; platforms: string[] } | null => {
+    const groups = new Map<string, { value: string; platforms: Set<string> }>();
+    for (let i = 0; i < platforms.length; i++) {
+      const album = list[i];
+      if (!album) continue;
+      const k = albumConsensusKey(album);
+      if (!k) continue;
+      const g = groups.get(k) ?? { value: album, platforms: new Set<string>() };
+      g.platforms.add(platforms[i]!);
+      groups.set(k, g);
+    }
+    for (const g of groups.values()) {
+      if (g.platforms.size >= ALBUM_CONSENSUS_MIN_PLATFORMS) {
+        return { album: g.value, platforms: [...g.platforms] };
+      }
+    }
+    return null;
+  };
+  let best = pickConsensus(albums);
+  // 别名关键词兜底：主关键词无一致结果时，用别名展示名补搜一次四平台（沿用原缓存键）。
+  if (!best) {
+    const aliasArtist = aliasFallbackArtist(song);
+    if (aliasArtist) {
+      const settled = await Promise.allSettled([
+        qqSearch(host, title, aliasArtist),
+        nsSearch(host, title, aliasArtist),
+        kugouSearch(host, title, aliasArtist),
+        kuwoSearch(host, title, aliasArtist),
+      ]);
+      const perAlias = platforms.map((_p, i) => {
+        const r = settled[i];
+        return r && r.status === "fulfilled" ? r.value : [];
+      });
+      const albums2 = await Promise.all(
+        platforms.map((_p, i) => platformBestAlbum(host, perAlias[i]!, song)),
+      );
+      best = pickConsensus(albums2);
     }
   }
   if (best) memoSet(key, best);
@@ -1412,10 +1498,16 @@ async function qqGenreFor(host: PluginHost, song: LyricSongInput): Promise<strin
   const cached = memoGet<string>(memoKey);
   if (cached) return cached;
 
-  const cands = rankByScore(await qqSearch(host, title, artist), song);
-  const hit = cands
-    .slice(0, MAX_MATCH_TRIES)
-    .find((c) => c.score.title === 2 && (!artist || c.score.artist === 2));
+  const findHit = (list: Array<PlatformCandidate & { score: CandidateScore }>) =>
+    list
+      .slice(0, MAX_MATCH_TRIES)
+      .find((c) => c.score.title === 2 && (!artist || c.score.artist === 2));
+  let hit = findHit(rankByScore(await qqSearch(host, title, artist), song));
+  if (!hit) {
+    // 别名关键词兜底：主关键词未命中时按别名展示名补搜一次 QQ。
+    const aliasArtist = aliasFallbackArtist(song);
+    if (aliasArtist) hit = findHit(rankByScore(await qqSearch(host, title, aliasArtist), song));
+  }
   if (!hit) return undefined;
   const genre = pickGenre((await qqSongDetail(host, hit.id))?.info);
   if (!genre) return undefined;
@@ -1450,8 +1542,33 @@ async function lyricFor(host: PluginHost, c: PlatformCandidate): Promise<string 
   return kuwoLyric(host, c.id);
 }
 
+/** 由命中候选组装 provider 元数据证据（P3：供判官 L1 独立复核归属）。 */
+function evidenceFromCandidate(
+  c: PlatformCandidate,
+  score: CandidateScore,
+  extra?: Partial<ProviderMatchEvidence>,
+): ProviderMatchEvidence {
+  const dur = Number(extra?.durationSec || c.durationSec) || 0;
+  return {
+    title: String(extra?.title || c.name || "").trim(),
+    artist: String(extra?.artist || c.singerName || "").trim(),
+    album: String(extra?.album || c.albumName || "").trim(),
+    ...(dur > 0 ? { durationSec: dur } : {}),
+    platform: c.platform,
+    score: score.total,
+    url: c.id,
+  };
+}
+
+interface FirstAvailableHit<T> {
+  value: T;
+  candidate: PlatformCandidate;
+  score: CandidateScore;
+  tolSec: number;
+}
+
 /**
- * 依次尝试候选(评分最高的先;最多 MAX_MATCH_TRIES 条),任一成功即返回。
+ * 依次尝试候选(评分最高的先;最多 MAX_MATCH_TRIES 条),任一成功即返回（带命中候选与评分证据）。
  * 若此前是「QQ 强命中提前收口」,且这批候选全部拿不到 → 再搜全平台兜底
  * (例如 QQ 详情接口挂了,但网易云/酷狗/酷我有同一首)。
  */
@@ -1459,20 +1576,20 @@ async function firstAvailable<T>(
   host: PluginHost,
   song: LyricSongInput,
   pick: (host: PluginHost, c: PlatformCandidate, song: LyricSongInput, tolSec: number) => Promise<T | null>,
-): Promise<T | null> {
+): Promise<FirstAvailableHit<T> | null> {
   const res = await resolveBest(host, song);
   if (!res) return null;
   const tol = res.relaxed ? DURATION_RELAXED_SEC : DURATION_TOLERANCE_SEC;
   for (const c of res.ranked) {
     const v = await pick(host, c, song, tol);
-    if (v) return v;
+    if (v) return { value: v, candidate: c, score: c.score, tolSec: tol };
   }
   // 只有「QQ 强命中提前收口」才需要补搜其它平台(否则上面的候选已覆盖四平台)。
   if (!res.earlyExit) return null;
   const all = await resolveAll(host, song);
   for (const c of all.slice(0, MAX_MATCH_TRIES)) {
     const v = await pick(host, c, song, DURATION_TOLERANCE_SEC);
-    if (v) return v;
+    if (v) return { value: v, candidate: c, score: c.score, tolSec: DURATION_TOLERANCE_SEC };
   }
   return null;
 }
@@ -1484,7 +1601,7 @@ export const tagProviderManifest: PluginManifest = {
   name: "在线标签补全",
   version: "1.3.0",
   type: "metadata",
-  description: "从 QQ 音乐(默认)、网易云音乐、酷狗音乐、酷我音乐补全歌曲标签(轨号/年份/时长/专辑/风格等)、封面与歌词",
+  description: "从 QQ 音乐(默认)、网易云音乐、酷狗音乐、酷我音乐补全歌曲标签(轨号/年份/时长/专辑/风格等)、封面与歌词；歌手匹配支持内容确定性判官的「歌手别名核对」开关（仅严格别名表），并随命中结果返回候选元数据证据供判官复核",
   capabilities: ["metadataProvider", "coverProvider", "lyricProvider"],
   platforms: ["qq", "netease", "kugou", "kuwo"],
   platformLabels: { qq: "QQ音乐", netease: "网易云音乐", kugou: "酷狗音乐", kuwo: "酷我音乐" },
@@ -1498,7 +1615,7 @@ export const tagProviderManifest: PluginManifest = {
     en: {
       name: "Online Tag Filler",
       description:
-        "Enrich song tags (track/year/duration/album/genre...), cover art and lyrics from QQ Music (default), NetEase Cloud Music, Kugou Music and Kuwo Music",
+        "Enrich song tags (track/year/duration/album/genre...), cover art and lyrics from QQ Music (default), NetEase Cloud Music, Kugou Music and Kuwo Music; artist matching honors the Content Judge artist-alias switch (strict alias table only) and every hit returns candidate metadata evidence for the judge",
       documentation: `### Features
 Enriches a song's tags, cover art and lyrics from four platforms: QQ Music (default), NetEase Cloud Music, Kugou Music and Kuwo Music. It declares \`metadataProvider\`, \`coverProvider\` and \`lyricProvider\` at once, so the core's tag-repair / download-enrich / cover / lyrics pipelines all use this plugin.
 
@@ -1542,7 +1659,15 @@ When a local album tag cannot prove itself (empty, a placeholder such as "Unknow
    \`(Deluxe)\` / \`(Remastered)\` 等尾部版本标注,**至少 2 个不同平台一致**才采用;
 7. 占位歌手(Unknown Artist / 未知歌手 / 网络歌手 / 群星 / 华语群星 / 佚名 / Various Artists)
    不拼进搜索关键词、不参与歌手否决;「片段 / 抖音 / 剪辑 / 试听」为温和版本标记,
-   不否决候选,仅在同分时优先选择标记一致者(Live / 伴奏 / 纯音乐 / 翻唱仍否决)。`,
+   不否决候选,仅在同分时优先选择标记一致者(Live / 伴奏 / 纯音乐 / 翻唱仍否决);
+8. **歌手别名核对（2026-12-26）**：读取内容确定性判官的「歌手别名核对」开关（默认开启）。
+   严格歌手匹配失败后只查本地 artist_alias 表 kind='alias' 的实体别名（不用成员关系/近似字），
+   期望的每个歌手 token 都必须命中；全部命中记 2 分、部分命中 1 分、不匹配仍否决。
+   主关键词搜索全部未命中时，最多用 1 个别名展示名补搜一次（元数据/封面/歌词、专辑一致、
+   QQ 流派、酷狗歌词搜索同规则，沿用原缓存键）；命中时不额外搜索；
+9. **候选元数据证据**：searchMetadata / searchCover / searchLyrics 的命中结果均带
+   match（标题/歌手/专辑/时长/平台/得分），供内容确定性判官 L1 独立复核归属；
+   核心不会采信没有证据的在线歌词/封面（外置插件不返回证据同样按未验证拒绝）。`,
 };
 
 // ==================== Plugin impl ====================
@@ -1556,10 +1681,19 @@ export const tagProviderPlugin: MetadataProviderPlugin & CoverProviderPlugin & L
       const nk = `cap:meta:${resolveKey(song)}`;
       if (negGet(nk)) return null; // F3:同曲刚失败过,负缓存窗口内不再打上游
       const failSeq0 = netFailureSeq;
-      const meta = await firstAvailable(host, song, metadataFor);
-      if (meta && !meta.genre) {
-        const genre = await qqGenreFor(host, song);
-        if (genre) meta.genre = genre;
+      const hit = await firstAvailable(host, song, metadataFor);
+      const meta = hit?.value ?? null;
+      if (meta && hit) {
+        if (!meta.genre) {
+          const genre = await qqGenreFor(host, song);
+          if (genre) meta.genre = genre;
+        }
+        meta.match = evidenceFromCandidate(hit.candidate, hit.score, {
+          title: meta.title,
+          artist: meta.artist,
+          album: meta.album,
+          durationSec: meta.duration,
+        });
       }
       if (!meta) negSet(nk, netFailureSeq !== failSeq0);
       return meta;
@@ -1568,33 +1702,33 @@ export const tagProviderPlugin: MetadataProviderPlugin & CoverProviderPlugin & L
     }
   },
 
-  async searchCover(host: PluginHost, song: LyricSongInput): Promise<{ url?: string } | null> {
+  async searchCover(host: PluginHost, song: LyricSongInput): Promise<{ url?: string; match?: ProviderMatchEvidence } | null> {
     try {
       if (!cleanPlatformText(song?.title)) return null;
       const nk = `cap:cover:${resolveKey(song)}`;
       if (negGet(nk)) return null;
       const failSeq0 = netFailureSeq;
-      const url = await firstAvailable(host, song, coverFor);
-      if (!url) {
+      const hit = await firstAvailable(host, song, coverFor);
+      if (!hit) {
         negSet(nk, netFailureSeq !== failSeq0);
         return null;
       }
-      return { url };
+      return { url: hit.value, match: evidenceFromCandidate(hit.candidate, hit.score) };
     } catch {
       return null;
     }
   },
 
-  async searchLyrics(host: PluginHost, song: LyricSongInput): Promise<{ lrc?: string; text?: string } | null> {
+  async searchLyrics(host: PluginHost, song: LyricSongInput): Promise<{ lrc?: string; text?: string; match?: ProviderMatchEvidence } | null> {
     try {
       if (!cleanPlatformText(song?.title)) return null;
       const nk = `cap:lyric:${resolveKey(song)}`;
       if (negGet(nk)) return null;
       const failSeq0 = netFailureSeq;
-      const raw = await firstAvailable(host, song, lyricFor);
-      const lrc = normalizeLrc(raw);
+      const hit = await firstAvailable(host, song, lyricFor);
+      const lrc = hit ? normalizeLrc(hit.value) : "";
       if (!lrc) negSet(nk, netFailureSeq !== failSeq0);
-      return lrc ? { lrc } : null;
+      return lrc && hit ? { lrc, match: evidenceFromCandidate(hit.candidate, hit.score) } : null;
     } catch {
       return null;
     }

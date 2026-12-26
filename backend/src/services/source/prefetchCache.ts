@@ -63,7 +63,7 @@ import { createLogger } from "../../utils/logger.js";
 import { runAsBackgroundTask } from "../../utils/backgroundTaskContext.js";
 import { isNetworkSong, resolveNetworkInput, isWebDAVSourceSong } from "./networkInput.js";
 import { judgeBuffer } from "../contentJudge/judge.js";
-import { getContentJudgeSettings } from "../contentJudge/config.js";
+import { rememberRealTags } from "../contentJudge/anchor.js";
 import {
   appendMemFill,
   bufferedInFlightBytes,
@@ -729,11 +729,11 @@ async function doPrefetchInner(songId: string, bucketId: string = DEFAULT_PREFET
 
   // 闸门 3：预算 —— 给正在播的那条留一半（在途字节是**全局**记账，预取也占）。
   const budgetBytes = prefetchBudgetBytes();
-  const icfg = getContentJudgeSettings();
+
   // 判官开时才惰性 import streamFallback（会拉进 registry/plugins，静态引入有环风险；
   // networkInput 对同一模块也是惰性 import，模式已验证）。
   // ⚠ 相对基准是本文件（src/services/source/）—— online 在 source **下面**，是 ./ 不是 ../
-  const sf = icfg.enabled ? await import("./online/streamFallback.js") : null;
+  const sf = await import("./online/streamFallback.js");
   await ensureLoopbackBase();
 
   // ---- 冷播放搭车登记（2026-10-13）----
@@ -894,9 +894,10 @@ async function doPrefetchInner(songId: string, bucketId: string = DEFAULT_PREFET
       log.debug(`[prefetch] ${songId} cand=${cand.id} 未成 kind=${r.kind}${r.err ? ` err=${r.err}` : ""}`);
       return "skip";
     }
-    // ---- 完整性判官（红线 3 的唯一例外，理由见文件头）----
+    // ---- 完整性判官（永久开启、无条件执行）----
     // 依据是「整首字节已在手里」这个硬事实：判死 ⇒ 不登记 + 记无源负缓存 + 换下一个候选。
-    if (icfg.enabled) {
+    // 无标签属于普通硬拒绝（写不可播负缓存、清库内直链、登记 URL 冷却），无任何放行开关。
+    {
       const expectedSec = candidateDurationSec(cand, row);
       const verdict = await judgeBuffer(
         r.buf,
@@ -910,17 +911,6 @@ async function doPrefetchInner(songId: string, bucketId: string = DEFAULT_PREFET
         "play",
       );
       if (verdict.dead) {
-        // 无标签按配置拒绝属于策略拒绝：只放弃本候选/换下一个源，不记歌曲级不可播负缓存、
-        // 不清库内持久化直链、不登记 URL 冷却（保存插件配置会清空播放侧缓存使开关立即生效）。
-        if (verdict.reason === "tagless") {
-          evaluatedIds.add(cand.id);
-          discardMemFill(fill, `judge:${verdict.reason}`);
-          log.info(
-            `[prefetch] ${songId} cand=${cand.id} 无标签按配置拒绝（软拒绝：不记不可播负缓存/不清直链/不登记 URL 冷却）` +
-              `${verdict.detail ? ` (${verdict.detail})` : ""} ⇒ 换下一个候选`,
-          );
-          return "dead";
-        }
         evaluatedIds.add(cand.id);
         const act = verdict.actualSec !== undefined ? ` 实际${Math.round(verdict.actualSec)}s` : "";
         const exp = verdict.expectedSec !== undefined ? ` 期望${Math.round(verdict.expectedSec)}s` : "";
@@ -935,15 +925,15 @@ async function doPrefetchInner(songId: string, bucketId: string = DEFAULT_PREFET
           return "toosmall";
         }
         deadIds.add(cand.id);
-        sf?.markUnplayable(cand.id); // 逐个记：出流侧换源/探测/判跳都读这份负缓存
+        sf.markUnplayable(cand.id); // 逐个记：出流侧换源/探测/判跳都读这份负缓存
         // E(2026-12-21): 所有判死原因统一登记 URL 冷却(10min) —— 冷却期内换源候选跳过、
         // updateSongUrl 拒绝写回，防止「判死→又换回同一条→再判死」抖动。
-        try { sf?.markUrlDead?.(net.url); } catch { /* 冷却登记失败不影响判死结论 */ }
+        try { sf.markUrlDead?.(net.url); } catch { /* 冷却登记失败不影响判死结论 */ }
         // 2026-12-20：判死即清坏链 —— 仅当命中的候选 URL 就是库内持久化的 songs.url
         // （避免把组内其他行的正常 url 清掉）；下次播放重新走换源/解析取链。
         try {
-          sf?.clearDeadPersistedUrl?.(cand.id, net.url);
-          if (row?.id && row.id !== cand.id) sf?.clearDeadPersistedUrl?.(row.id, net.url);
+          sf.clearDeadPersistedUrl?.(cand.id, net.url);
+          if (row?.id && row.id !== cand.id) sf.clearDeadPersistedUrl?.(row.id, net.url);
         } catch { /* 清链失败不影响判死结论 */ }
         log.info(
           `[prefetch] ${songId} cand=${cand.id} 完整性判死${retryTooSmall ? "（重试仍判死）" : ""} ` +
@@ -953,13 +943,19 @@ async function doPrefetchInner(songId: string, bucketId: string = DEFAULT_PREFET
         return "dead";
       }
       evaluatedIds.add(cand.id);
-      if (sf) {
+      // 判官通过：登记真实标签锚点（供该 web 歌曲在线歌词/封面判定使用）。
+      if (verdict.realTags) {
         try {
-          sf.markPlayContentVerified(cand.id, net.url);
-          if (resolvedId && resolvedId !== cand.id) sf.markPlayContentVerified(resolvedId, net.url);
-          if (row?.id && row.id !== cand.id && row.id !== resolvedId) sf.markPlayContentVerified(row.id, net.url);
-        } catch { /* 标记失败不影响预取登记 */ }
+          rememberRealTags(cand.id, verdict.realTags, "prefetch");
+          if (resolvedId && resolvedId !== cand.id) rememberRealTags(resolvedId, verdict.realTags, "prefetch");
+          if (row?.id && row.id !== cand.id && row.id !== resolvedId) rememberRealTags(row.id, verdict.realTags, "prefetch");
+        } catch { /* 锚点登记失败不影响预取 */ }
       }
+      try {
+        sf.markPlayContentVerified(cand.id, net.url);
+        if (resolvedId && resolvedId !== cand.id) sf.markPlayContentVerified(resolvedId, net.url);
+        if (row?.id && row.id !== cand.id && row.id !== resolvedId) sf.markPlayContentVerified(row.id, net.url);
+      } catch { /* 标记失败不影响预取登记 */ }
     }
     // 判官通过 → 合并整曲并登记进 memStreams(后续 Range/seek 走同一份内存字节)。
     finishMemFill(fill);

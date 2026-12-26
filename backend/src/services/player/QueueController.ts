@@ -2523,7 +2523,7 @@ export class QueueController extends EventEmitter {
    *    ① 负缓存 unknown —— 已有结论的不重复劳动(正/负都由别处负责);
    *    ② 网络源(`type==="web"` 或 `path` 以 `web:` 开头)—— 本地文件不存在试听片段;
    *    ③ 曲库 `duration > 0` —— **无基准不杀**,与判官自身同一条原则;
-   *    ④ 完整性判官开着。
+   *    ④ 判官永久开启不可关闭（不再检查总开关）。
    *
    *  等待上界 `precheckWaitMs`(默认 3000ms,`0` = 关闸),**严格小于** playCurrent 外层
    *  `withTimeout(...,25_000,...)`;超时 / 预取异常 / 仍判定不出 ⇒ 一律返回 "play"。
@@ -2533,7 +2533,7 @@ export class QueueController extends EventEmitter {
     try {
       const cfg = getContentJudgeSettings();
       const waitMs = Math.max(0, Math.min(9000, Number(cfg.precheckWaitMs) || 0));
-      if (waitMs <= 0 || !cfg.enabled) return "play";
+      if (waitMs <= 0) return "play";
       // ① 负缓存:已有**确定**结论的不重复劳动 —— playable 直接放行(否则每首都要等
       //   一次预取,把起播白白拖慢 3s);unplayable 直接跳过(与 judgePlayable 尾巴同判)。
       //   只有 unknown / transient(弱信号的软失败)才值得在起播前再判一次。

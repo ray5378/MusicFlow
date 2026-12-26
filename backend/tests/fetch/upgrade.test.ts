@@ -706,7 +706,10 @@ describe("orchestrator — downloadRootOverride（洗版成品根覆盖）", () 
           writeFileSync(o.destPath, "DATA");
           return { bytes: 22_500_000, httpStatus: 200, sha256: "x", rangeSupported: true, finalUrl: o.url, partial: false };
         },
-        verifyIntegrity: async () => ({ ok: true, level: "probe", detail: { bytes: 22_500_000 }, warnings: [] }),
+        verifyIntegrity: async () => ({
+      ok: true, level: "probe", detail: { bytes: 22_500_000 }, warnings: [],
+      realTags: { title: "Song", artist: "A", album: "Alb", albumArtist: "A", trackNo: null, trackTotal: null, year: null, genre: "", lyric: "", hasCover: false, durationSec: 200 },
+    }),
         probeFile: async (file: string) => ({
           path: file,
           bytes: 22_500_000,
@@ -727,6 +730,9 @@ describe("orchestrator — downloadRootOverride（洗版成品根覆盖）", () 
         searchLyrics: async () => null,
         searchCover: async () => null,
         searchMetadata: async () => null,
+        searchLyricsWithEvidence: async () => null,
+        searchCoverWithEvidence: async () => null,
+        searchMetadataWithEvidence: async () => null,
         searchAlbumConsensus: async () => null,
       } as unknown as FetchDeps;
 

@@ -305,26 +305,56 @@ function migrateLegacyPrefetchSettings(now: string): void {
  *  原样搬到新插件 config，并从旧插件配置移除，避免两处配置漂移。 */
 const CONTENT_JUDGE_MIGRATION_FLAG = "plugin.contentJudge.migrated.v1";
 const CONTENT_JUDGE_LEGACY_KEY_MAP: Array<[string, string]> = [
-  ["integrityEnabled", "enabled"],
   ["integrityDeltaSec", "durationDeltaSec"],
   ["integrityBitrateDeltaSec", "bitrateDeltaSec"],
   ["minAudioKB", "minAudioKB"],
   ["precheckWaitMs", "precheckWaitMs"],
 ];
+/** 已删除的旧字段：判官永久开启不可关闭、无标签开关已移除 ⇒ 迁移/清理时一律丢弃不写入。 */
+const CONTENT_JUDGE_DROPPED_KEYS = [
+  "integrityEnabled",
+  "enabled",
+  "allowTaglessPlayback",
+  "allowTaglessDownload",
+];
 function migrateContentJudgeSettings(now: string): void {
   try {
-    const done = sqlite.prepare(`SELECT value FROM settings WHERE key = ?`).get(CONTENT_JUDGE_MIGRATION_FLAG) as any;
-    if (done?.value === "1") return;
     const newRow = db.select().from(plugins).where(eq(plugins.name, CONTENT_JUDGE_PLUGIN_ID)).get() as any;
     if (!newRow) return;
     let newCfg: Record<string, any> = {};
     try { newCfg = JSON.parse(newRow.config || "{}") || {}; } catch { newCfg = {}; }
-    const oldRow = db.select().from(plugins).where(eq(plugins.name, PREFETCH_PLUGIN_ID)).get() as any;
     let newTouched = false;
+    // 即使迁移标记已完成，也持续清理旧配置里的已删除字段（enabled / 无标签开关）。
+    for (const k of CONTENT_JUDGE_DROPPED_KEYS) {
+      if (k in newCfg) {
+        delete newCfg[k];
+        newTouched = true;
+      }
+    }
+    const oldRow = db.select().from(plugins).where(eq(plugins.name, PREFETCH_PLUGIN_ID)).get() as any;
     let oldTouched = false;
+    let oldCfg: Record<string, any> = {};
     if (oldRow) {
-      let oldCfg: Record<string, any> = {};
       try { oldCfg = JSON.parse(oldRow.config || "{}") || {}; } catch { oldCfg = {}; }
+      for (const k of CONTENT_JUDGE_DROPPED_KEYS) {
+        if (k in oldCfg) {
+          delete oldCfg[k];
+          oldTouched = true;
+        }
+      }
+    }
+    const done = sqlite.prepare(`SELECT value FROM settings WHERE key = ?`).get(CONTENT_JUDGE_MIGRATION_FLAG) as any;
+    if (done?.value === "1") {
+      if (newTouched) {
+        db.update(plugins).set({ config: JSON.stringify(newCfg), updatedAt: now }).where(eq(plugins.name, CONTENT_JUDGE_PLUGIN_ID)).run();
+      }
+      if (oldTouched) {
+        db.update(plugins).set({ config: JSON.stringify(oldCfg), updatedAt: now }).where(eq(plugins.name, PREFETCH_PLUGIN_ID)).run();
+      }
+      if (newTouched || oldTouched) invalidatePluginCatalog();
+      return;
+    }
+    if (oldRow) {
       for (const [oldKey, newKey] of CONTENT_JUDGE_LEGACY_KEY_MAP) {
         const oldVal = oldCfg[oldKey];
         if (oldVal !== undefined && oldVal !== null) {
@@ -354,6 +384,12 @@ function migrateContentJudgeSettings(now: string): void {
           for (const [oldKey] of CONTENT_JUDGE_LEGACY_KEY_MAP) {
             if (oldKey in legacy) {
               delete legacy[oldKey];
+              legacyTouched = true;
+            }
+          }
+          for (const k of CONTENT_JUDGE_DROPPED_KEYS) {
+            if (k in legacy) {
+              delete legacy[k];
               legacyTouched = true;
             }
           }

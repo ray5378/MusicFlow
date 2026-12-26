@@ -150,24 +150,24 @@ const CAND_GOOD = { id: "c-good", name: "恋人", artist: "李荣浩", album: "�
 const CAND_TAGLESS = { id: "c-tagless", name: "恋人", artist: "李荣浩", album: "黑马", duration: 275, source: "netease", marker: "TAGLESSAUDIO" };
 
 describe("换源内容身份闸门", () => {
-  it("无标签候选默认拒绝(软拒绝：不记 URL 冷却/不清库直链/不标不可播)，打开播放开关后放行", async () => {
+  it("无标签候选永久硬拒绝(记 URL 冷却/清库直链/写不可播负缓存；无任何开关可放行)", async () => {
     const u = "http://gm/TAGLESSAUDIO?id=c-tagless";
     seedSong("cg-tagless", { url: u });
     candidates = [CAND_TAGLESS];
     stubFetchByMarker();
-    resetContentJudgeSettings(); // 默认两个无标签开关都关
+    resetContentJudgeSettings();
     const hit = await findFallbackStream("cg-tagless", "恋人", "李荣浩", "黑马", 275, PROVIDER, "qq");
     expect(hit).toBeNull();
-    expect(isUrlInCooldown(u)).toBe(false); // 不登记 URL 冷却
-    expect(getCachedPlayability("cg-tagless")).not.toBe("unplayable"); // 不写 2h 不可播负缓存
+    expect(isUrlInCooldown(u)).toBe(true); // 普通硬拒绝：登记 URL 冷却
+    expect(getCachedPlayability("cg-tagless")).toBe("unplayable"); // 写不可播负缓存
     const row = db.select().from(songs).where(eq(songs.id, "cg-tagless")).get() as any;
-    expect(row?.url).toBe(u); // 不清库内持久化直链
+    expect(row?.url).not.toBe(u); // 清库内持久化坏链
 
-    // 打开播放开关 + 清播放侧缓存（保存插件配置时的真实动作）⇒ 同一候选立即可用
-    setContentJudgeSettings({ allowTaglessPlayback: true });
+    // 旧开关字段无法放行；清播放侧缓存后仍拒绝
+    setContentJudgeSettings({ allowTaglessPlayback: true } as any);
     clearStreamFallbackCache();
     const hit2 = await findFallbackStream("cg-tagless", "恋人", "李荣浩", "黑马", 275, PROVIDER, "qq");
-    expect(hit2).toEqual({ url: u, source: "netease" });
+    expect(hit2).toBeNull();
   });
 
   it("首个候选内容不符(时长/标签矛盾) ⇒ 拒绝并继续,命中下一个合格候选", async () => {

@@ -36,7 +36,10 @@ const MP3 = join(DIR, "ok.mp3");
 beforeAll(() => {
   execFileSync(
     resolveFfmpeg(),
-    ["-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=3", "-c:a", "libmp3lame", "-b:a", "320k", MP3],
+    [
+      "-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=3", "-c:a", "libmp3lame", "-b:a", "320k",
+      "-metadata", "title=Test Song", "-metadata", "artist=Test Artist", MP3,
+    ],
     { stdio: ["ignore", "ignore", "pipe"] },
   );
 }, TMO.timeout);
@@ -55,7 +58,8 @@ describe("verifyIntegrity — 错误码语义", () => {
   });
 
   it("能解析但拿不到时长 → DURATION_UNKNOWN，且不进永久失效白名单", async () => {
-    const r = await verifyIntegrity({ file: MP3, expect: { durationSec: 200, durationToleranceSec: 3 } }, "probe");
+    // 判官用真实 metadata 时长(3s)通过后，probe 桩读不出时长 → DURATION_UNKNOWN
+    const r = await verifyIntegrity({ file: MP3, expect: { durationSec: 3, durationToleranceSec: 3 } }, "probe");
     expect(r.ok).toBe(false);
     expect(r.level).toBe("probe");
     expect(r.code).toBe("DURATION_UNKNOWN");

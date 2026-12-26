@@ -17,6 +17,7 @@
 import { strictNormEquals } from "../../plugin/shared.js";
 import { titlesLooseEqual, artistsLooseMatch } from "../audioIdentity.js";
 import { getPluginConfig } from "../../../plugins/registry.js";
+import { defaultArtistAliasMatcher } from "../../contentJudge/alias.js";
 
 export const IMPORT_GATE_PLUGIN_ID = "core-import-gate";
 
@@ -84,7 +85,8 @@ export function passesImportGate(
   }
 
   // 2. 歌手(强制,期望侧有歌手时):全部 token 命中(统一身份口径,与判官标签校验同源)。
-  if (!artistsLooseMatch(want.artist, cand.artist)) {
+  //    严格匹配失败后按 allowArtistAlias 开关查严格别名表(kind='alias',期望每个 token 仍须命中)。
+  if (!artistsLooseMatch(want.artist, cand.artist, defaultArtistAliasMatcher())) {
     return { ok: false, reason: "artist", detail: `歌手不一致 want="${want.artist}" cand="${cand.artist}"` };
   }
 

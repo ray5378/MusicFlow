@@ -43,9 +43,9 @@ import {
 } from "../../src/routes/rest/index.js";
 
 // 判官用的 metadata:默认 200s(与库内基准一致 ⇒ 不判死);各用例单独覆写。
-const mm = vi.hoisted(() => ({ duration: 200 }));
+const mm = vi.hoisted(() => ({ duration: 200, tags: { title: "t", artist: "a" } as Record<string, string> }));
 vi.mock("music-metadata", () => ({
-  parseBuffer: async () => ({ format: { duration: mm.duration, bitrate: 0, container: "flac" }, common: {} }),
+  parseBuffer: async () => ({ format: { duration: mm.duration, bitrate: 0, container: "flac" }, common: mm.tags }),
 }));
 
 // 与 prefetchCache.test.ts 同款 hoisted mock:探活/播放优选可确定性触发,不摸真实
@@ -140,10 +140,10 @@ beforeEach(() => {
   payloadBytes = 128 * 1024;
   htmlPayload = false;
   mm.duration = 200;
+  mm.tags = { title: "t-" + ROW_W.id, artist: "a" };
   clearStreamFallbackCache();
-  // 本文件假音频无标签；机制用例默认允许无标签播放，无标签默认拒绝在 (f2) 单独覆盖。
+  // 判官永久开启：机制用例默认假音频带真实标签；无标签永久拒绝在 (f2)/(j) 单独覆盖。
   resetContentJudgeSettings();
-  setContentJudgeSettings({ allowTaglessPlayback: true });
   ph.probeOk.mockReset();
   ph.probeOk.mockImplementation(async () => true);
   ph.active = true;
@@ -240,12 +240,12 @@ describe("batch44-R:整曲缓冲有界等待(首字节优先)", () => {
     expect(prefetchHit(ROW_W.id)).toBeNull();     // 判死的缓存不登记
   });
 
-  it("(f2) 播放路径判官:无标签默认关闭 ⇒ 软拒绝(显式失败，不记不可播负缓存/不清直链)", async () => {
-    resetContentJudgeSettings(); // 无标签开关默认都关
+  it("(f2) 播放路径判官:无标签永久硬拒绝(显式失败 + 不可播负缓存 + 不登记预取)", async () => {
+    mm.tags = {};
     const row = { ...ROW_W, title: "t-hw-w", artist: "a" };
     const src = await resolveTranscodeInput({}, row, { buffering: true });
     expect(src).toBeNull(); // 显式失败 ⇒ 客户端跳下一首
-    expect(getCachedPlayability(ROW_W.id)).toBe("unknown"); // 软拒绝：不写歌曲级不可播负缓存
+    expect(getCachedPlayability(ROW_W.id)).toBe("unplayable"); // 普通硬拒绝：写不可播负缓存
     expect(prefetchHit(ROW_W.id)).toBeNull();
   });
 
@@ -335,9 +335,8 @@ describe("batch44-R:整曲缓冲有界等待(首字节优先)", () => {
     expect(getCachedPlayability("hw-tiny")).toBe("unplayable");
   });
 
-  it("(j) seek/flow(buffering:false) 未验证网络源不得绕过判官：无标签默认拒绝", async () => {
-    resetContentJudgeSettings();
-    setContentJudgeSettings({ allowTaglessPlayback: false });
+  it("(j) seek/flow(buffering:false) 未验证网络源不得绕过判官：无标签永久拒绝", async () => {
+    mm.tags = {};
     sqlite
       .prepare("INSERT INTO songs (id, title, path, type, size, duration, suffix) VALUES (?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING")
       .run("hw-seek-tagless", "t-seek", ROW_W.path, ROW_W.type, ROW_W.size, 200, "flac");

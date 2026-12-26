@@ -579,20 +579,47 @@ export interface LocalRecommendPlugin {
   onUserPlaylistRead?(logicalId: string, userId: string): void;
 }
 
+/** 候选元数据证据（provider 随命中结果返回；内容确定性判官据此核对歌词/封面归属）。
+ *  2026-12-26 新增：外置插件不返回证据时按「未验证」处理（不写盘/不落库/不展示在线内容）。 */
+export interface ProviderMatchEvidence {
+  title?: string;
+  artist?: string;
+  album?: string;
+  /** 候选时长(秒)，用于与判官真实标签锚点做 ±3s 核对。 */
+  durationSec?: number;
+  /** 命中的平台 slug（qq / netease / kugou / kuwo / 外置自定义）。 */
+  platform?: string;
+  /** 候选评分（内置 tagProvider 的 match_score，仅观测/排序参考）。 */
+  score?: number;
+  /** 候选来源 URL / ID（观测用）。 */
+  url?: string;
+  [key: string]: unknown;
+}
+
 /** Implemented by `lyrics` plugins that declare "lyricProvider".
  *  First-match-wins across all enabled lyric providers. */
 export interface LyricProviderPlugin {
   manifest: PluginManifest;
-  /** Return LRC/plain lyrics for a song, or null if this provider can't. */
-  searchLyrics(host: PluginHost, song: LyricSongInput): Promise<{ lrc?: string; text?: string } | null>;
+  /** Return LRC/plain lyrics for a song, or null if this provider can't.
+   *  `match` 必须携带命中候选的元数据证据（标题/歌手/专辑/时长/平台/得分）；
+   *  不返回证据的候选按未验证处理，判官链路直接拒绝。 */
+  searchLyrics(
+    host: PluginHost,
+    song: LyricSongInput,
+  ): Promise<{ lrc?: string; text?: string; match?: ProviderMatchEvidence } | null>;
 }
 
 /** Implemented by `cover` plugins that declare "coverProvider".
  *  First-match-wins across all enabled cover providers. */
 export interface CoverProviderPlugin {
   manifest: PluginManifest;
-  /** Return a cover URL for a song, or null if this provider can't. */
-  searchCover(host: PluginHost, song: LyricSongInput): Promise<{ url?: string } | null>;
+  /** Return a cover URL for a song, or null if this provider can't.
+   *  `match` 必须携带命中候选的元数据证据（标题/歌手/专辑/时长/平台/得分）；
+   *  不返回证据的候选按未验证处理，判官链路直接拒绝。 */
+  searchCover(
+    host: PluginHost,
+    song: LyricSongInput,
+  ): Promise<{ url?: string; match?: ProviderMatchEvidence } | null>;
 }
 
 /** A song's full tag metadata as returned by a `metadataProvider` plugin.
@@ -616,6 +643,8 @@ export interface SongMetadata {
   duration?: number;
   /** 命中的平台 slug(仅用于日志/观测,核心不据此分支)。 */
   platform?: string;
+  /** 命中候选的元数据证据；未提供时核心以返回的 title/artist/album/duration/platform 作为证据。 */
+  match?: ProviderMatchEvidence;
 }
 
 /** Implemented by `metadata` plugins that declare "metadataProvider".

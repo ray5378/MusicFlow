@@ -26,13 +26,26 @@ const H = vi.hoisted(() => ({
 
 vi.mock("../../src/plugins/providers.js", async (imp) => {
   const real: any = await imp();
+  const searchCoverWithEvidence = async (input: any, opts: any) => {
+    H.searchCalls += 1;
+    if (H.searchThrows) throw new Error("provider 502");
+    if (!H.searchUrl) return null;
+    const match = {
+      title: input?.title,
+      artist: input?.artist,
+      album: input?.album,
+      durationSec: input?.duration,
+    };
+    if (opts?.validateCover && !opts.validateCover(H.searchUrl, match)) return null;
+    return { url: H.searchUrl, match };
+  };
   return {
     ...real,
     hasCoverProvider: () => H.hasProvider,
-    searchCover: async () => {
-      H.searchCalls += 1;
-      if (H.searchThrows) throw new Error("provider 502");
-      return H.searchUrl;
+    searchCoverWithEvidence,
+    searchCover: async (input: any, opts: any) => {
+      const r = await searchCoverWithEvidence(input, opts);
+      return r ? r.url : null;
     },
   };
 });
@@ -55,6 +68,14 @@ vi.mock("../../src/services/settings.js", async (imp) => {
 });
 
 import { fetchCoverForSong, runCoverBackfill, withCoverLimit, clearCoverAttempt } from "../../src/services/covers.js";
+import { clearContentJudgeAnchorCache, rememberRealTags } from "../../src/services/contentJudge/anchor.js";
+
+function seedAnchor(id: string, title: string, artist = "A", album = "AL", durationSec = 100): void {
+  rememberRealTags(id, {
+    title, artist, album, albumArtist: artist,
+    trackNo: null, trackTotal: null, year: null, genre: "", lyric: "", hasCover: false, durationSec,
+  });
+}
 
 const ALBUM = "alb-tail-1";
 const ARTIST = "art-tail-1";
@@ -81,7 +102,12 @@ beforeEach(() => {
   H.searchCalls = 0;
   sqlite.prepare("DELETE FROM songs WHERE id LIKE 'cov-tail-%'").run();
   sqlite.prepare("DELETE FROM albums WHERE id = ?").run(ALBUM);
+  clearContentJudgeAnchorCache();
   for (const id of SONGS) clearCoverAttempt(id);
+  seedAnchor("cov-tail-2", "本地歌");
+  seedAnchor("cov-tail-3", "T");
+  seedAnchor("cov-tail-4", "T");
+  seedAnchor("cov-tail-5", "T5");
 });
 
 describe("covers: 本地歌曲专辑封面兜底", () => {

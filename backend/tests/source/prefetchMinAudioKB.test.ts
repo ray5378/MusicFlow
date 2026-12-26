@@ -33,7 +33,7 @@ vi.mock("music-metadata", () => ({
     if (mm.fail) throw new Error("mock parse failure");
     return {
       format: { duration: mm.duration, bitrate: 128000, container: "mp3" },
-      common: {},
+      common: { title: "t", artist: "a" },
     };
   },
 }));

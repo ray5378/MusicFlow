@@ -129,12 +129,14 @@ describe("QA:filterProvidersByPreference 边界", () => {
 
 // ==================== B. searchLyrics / searchCover 端到端 ====================
 
+const MATCH = { title: "x", artist: "y", album: "z", durationSec: 240 };
+
 describe("QA:searchLyrics/searchCover 按优先级", () => {
   it("B1 priority 顺序覆盖注册序;命中即止;未列出不被调用", async () => {
     const calls: string[] = [];
-    reg("zq-a", ["lyricProvider"], { searchLyrics: async () => { calls.push("a"); return { lrc: L5("A") }; } });
-    reg("zq-b", ["lyricProvider"], { searchLyrics: async () => { calls.push("b"); return { lrc: L5("B") }; } });
-    reg("zq-c", ["lyricProvider"], { searchLyrics: async () => { calls.push("c"); return { lrc: L5("C") }; } });
+    reg("zq-a", ["lyricProvider"], { searchLyrics: async () => { calls.push("a"); return { lrc: L5("A"), match: MATCH }; } });
+    reg("zq-b", ["lyricProvider"], { searchLyrics: async () => { calls.push("b"); return { lrc: L5("B"), match: MATCH }; } });
+    reg("zq-c", ["lyricProvider"], { searchLyrics: async () => { calls.push("c"); return { lrc: L5("C"), match: MATCH }; } });
     setSetting("lyrics.providerPriority", JSON.stringify(["zq-c", "zq-a"])); // c 先于 a;b 未列出
 
     const r = await searchLyrics({ title: "x", artist: "y" });
@@ -144,7 +146,7 @@ describe("QA:searchLyrics/searchCover 按优先级", () => {
 
   it("B2 priority 含 ghost → 跳过 ghost 继续下一个命中", async () => {
     const calls: string[] = [];
-    reg("zq-a", ["lyricProvider"], { searchLyrics: async () => { calls.push("a"); return { lrc: L5("A") }; } });
+    reg("zq-a", ["lyricProvider"], { searchLyrics: async () => { calls.push("a"); return { lrc: L5("A"), match: MATCH }; } });
     setSetting("lyrics.providerPriority", JSON.stringify(["ghost-ly", "zq-a"]));
 
     const r = await searchLyrics({ title: "x", artist: "y" });
@@ -154,7 +156,7 @@ describe("QA:searchLyrics/searchCover 按优先级", () => {
 
   it("B3 priority 全 ghost → providers 为空 → null(有启用 provider 也不兜底)", async () => {
     const calls: string[] = [];
-    reg("zq-live", ["lyricProvider"], { searchLyrics: async () => { calls.push("live"); return { lrc: L5("LIVE") }; } });
+    reg("zq-live", ["lyricProvider"], { searchLyrics: async () => { calls.push("live"); return { lrc: L5("LIVE"), match: MATCH }; } });
     setSetting("lyrics.providerPriority", JSON.stringify(["ghost-x"]));
 
     const r = await searchLyrics({ title: "x", artist: "y" });
@@ -165,7 +167,7 @@ describe("QA:searchLyrics/searchCover 按优先级", () => {
   it("B4 首源返空 → 继续下一个命中(cover 同款)", async () => {
     const calls: string[] = [];
     reg("zq-cv1", ["coverProvider"], { searchCover: async () => { calls.push("1"); return null; } });
-    reg("zq-cv2", ["coverProvider"], { searchCover: async () => { calls.push("2"); return { url: "http://x/2.jpg" }; } });
+    reg("zq-cv2", ["coverProvider"], { searchCover: async () => { calls.push("2"); return { url: "http://x/2.jpg", match: MATCH }; } });
     setSetting("cover.providerPriority", JSON.stringify(["zq-cv2", "zq-cv1"])); // 2 先,直接命中
 
     const r = await searchCover({ title: "x", artist: "y" });
@@ -176,7 +178,7 @@ describe("QA:searchLyrics/searchCover 按优先级", () => {
   it("B5 空列表 → 全部启用(注册序 first-match-wins)", async () => {
     const seq: string[] = [];
     reg("zq-e1", ["lyricProvider"], { searchLyrics: async () => { seq.push("1"); return { lrc: "" }; } });
-    reg("zq-e2", ["lyricProvider"], { searchLyrics: async () => { seq.push("2"); return { lrc: L5("E2") }; } });
+    reg("zq-e2", ["lyricProvider"], { searchLyrics: async () => { seq.push("2"); return { lrc: L5("E2"), match: MATCH }; } });
     setSetting("lyrics.providerPriority", "");
     setSetting("lyrics.providerId", "");
 

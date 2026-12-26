@@ -19,12 +19,28 @@ import { initDatabase, sqlite } from "../../src/db/index.js";
 
 const H = vi.hoisted(() => ({
   searchLyrics: vi.fn(),
+  searchLyricsWithEvidence: vi.fn(),
   fetchCoverForSong: vi.fn(),
   runCoverBackfill: vi.fn(),
   runBatchJob: vi.fn(),
 }));
 
-vi.mock("../../src/plugins/providers.js", () => ({ searchLyrics: H.searchLyrics }));
+vi.mock("../../src/plugins/providers.js", () => ({
+  searchLyrics: H.searchLyrics,
+  searchLyricsWithEvidence: H.searchLyricsWithEvidence,
+}));
+// 判官锚点：本文件歌曲为临时路径/不存在文件，统一用判官通过后的真实标签锚点替身。
+vi.mock("../../src/services/contentJudge/anchorResolve.js", () => ({
+  resolveSongRealTagsAnchor: async (song: any) => ({
+    title: String(song?.title || "T"),
+    artist: String(song?.artist || "A"),
+    album: String(song?.album || "AL"),
+    albumArtist: String(song?.artist || "A"),
+    trackNo: null, trackTotal: null, year: null, genre: "", lyric: "", hasCover: false,
+    durationSec: typeof song?.duration === "number" && song.duration > 0 ? song.duration : null,
+  }),
+}));
+const L5 = "[00:01.00]词\n[00:02.00]二\n[00:03.00]三\n[00:04.00]四\n[00:05.00]五";
 vi.mock("../../src/services/covers.js", () => ({
   fetchCoverForSong: H.fetchCoverForSong,
   runCoverBackfill: H.runCoverBackfill,
@@ -110,6 +126,14 @@ beforeEach(() => {
   _resetBackfillJobsForTest();
   _setBackfillRunnerForTest(null);
   H.searchLyrics.mockReset();
+  H.searchLyricsWithEvidence.mockReset();
+  H.searchLyricsWithEvidence.mockImplementation(async (input: any, opts: any) => {
+    const text = await H.searchLyrics(input, opts);
+    if (!text) return null;
+    const match = { title: input?.title, artist: input?.artist, album: input?.album, durationSec: input?.duration };
+    if (opts?.validateLyrics && !opts.validateLyrics(text, match)) return null;
+    return { text, match };
+  });
   H.fetchCoverForSong.mockReset();
   H.runCoverBackfill.mockReset();
   H.runBatchJob.mockReset();
@@ -175,7 +199,7 @@ describe("runBackfillLoop:歌词逐首", () => {
   it("本地歌已有 sidecar .lrc → 直接跳过并标注 has_lyrics=1,不问 provider", async () => {
     const lrc = `${dataDir()}/sidecar-song.lrc`;
     fs.mkdirSync(dataDir(), { recursive: true });
-    fs.writeFileSync(lrc, "[00:01.00]词");
+    fs.writeFileSync(lrc, L5);
     seedSong("s-sidecar", { filePath: `${dataDir()}/sidecar-song.mp3` });
     seedSong("s-nosidecar");
 
@@ -203,7 +227,7 @@ describe("runBackfillLoop:歌词逐首", () => {
 
   it("命中在线歌词 → 写 lyrics 引用 + has_lyrics=1,ok+1", async () => {
     seedSong("s-hit");
-    H.searchLyrics.mockResolvedValue("[00:01.00]词");
+    H.searchLyrics.mockResolvedValue(L5);
     const r = await runBackfillLoop("lyrics", collectCandidates("lyrics"));
     expect(r.ok).toBe(1);
     expect(r.fail).toBe(0);
@@ -213,7 +237,7 @@ describe("runBackfillLoop:歌词逐首", () => {
     expect(row.lyrics).toBe("s-hit.lrc");
     expect(row.has_lyrics).toBe(1);
     expect(fs.existsSync(path.join(dataDir(), "online-lyrics", row.lyrics))).toBe(true);
-    expect(fs.readFileSync(path.join(dataDir(), "online-lyrics", row.lyrics), "utf8")).toBe("[00:01.00]词");
+    expect(fs.readFileSync(path.join(dataDir(), "online-lyrics", row.lyrics), "utf8")).toBe(L5);
   });
 
   it("未命中 → fail+1,库里不写任何东西", async () => {
@@ -231,7 +255,7 @@ describe("runBackfillLoop:歌词逐首", () => {
     sqlite.prepare("UPDATE songs SET title = 'BOOM' WHERE id = 's-boom'").run();
     H.searchLyrics.mockImplementation(async (s: any) => {
       if (s.title === "BOOM") throw new Error("provider 崩了");
-      return "[00:02.00]词";
+      return L5;
     });
     const r = await runBackfillLoop("lyrics", collectCandidates("lyrics"));
     expect(r.fail).toBe(1);

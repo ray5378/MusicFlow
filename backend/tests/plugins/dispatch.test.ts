@@ -28,10 +28,20 @@ const failLyric: PluginManifest = { id: "mock-lyric-fail", name: "Fail Lyric", v
 const failLyricImpl: LyricProviderPlugin = { searchLyrics: async () => { throw new Error("boom"); } };
 
 const okLyric: PluginManifest = { id: "mock-lyric-ok", name: "OK Lyric", version: "1", type: "lyrics", capabilities: ["lyricProvider"], configSchema: [] };
-const okLyricImpl: LyricProviderPlugin = { searchLyrics: async () => ({ text: "mock lyrics\nline two\nline three\nline four\nline five" }) };
+const okLyricImpl: LyricProviderPlugin = {
+  searchLyrics: async (_h, song) => ({
+    text: "mock lyrics\nline two\nline three\nline four\nline five",
+    match: { title: song.title, artist: song.artist, album: song.album, durationSec: song.duration },
+  }),
+};
 
 const okCover: PluginManifest = { id: "mock-cover-ok", name: "OK Cover", version: "1", type: "cover", capabilities: ["coverProvider"], configSchema: [] };
-const okCoverImpl: CoverProviderPlugin = { searchCover: async () => ({ url: "http://cover/x" }) };
+const okCoverImpl: CoverProviderPlugin = {
+  searchCover: async (_h, song) => ({
+    url: "http://cover/x",
+    match: { title: song.title, artist: song.artist, album: song.album, durationSec: song.duration },
+  }),
+};
 
 const okRenderer: PluginManifest = { id: "mock-renderer", name: "OK Renderer", version: "1", type: "renderer", capabilities: ["renderer"], configSchema: [] };
 const okRendererImpl: RendererPlugin = {

@@ -1,12 +1,10 @@
 // ==================== 内容确定性判官配置(core-content-judge 内置插件配置) ====================
 //
+// 最高原则：判官永久开启不可关闭（不存在总开关，也不存在环境变量关闭兜底）。
 // 配置真源 = plugins 表 core-content-judge 行的 config(JSON)，插件管理页由
 // manifest.configSchema 自动渲染，即存即生效。env 仅在配置缺该字段时兜底。
-// 旧 core-prefetch 里的判官字段由 builtins.ts 一次性迁移到本插件；旧字段名
-// (integrityEnabled / integrityDeltaSec / integrityBitrateDeltaSec) 迁移后不再读取。
-//
-// 边界：每个字段独立 clamp（坏值/越界只回退该字段）；整数字段四舍五入；
-// PUT/PATCH 合并语义（只改带上来的字段，其余保持现值）。
+// 旧 core-prefetch 里的判官字段由 builtins.ts 一次性迁移到本插件；旧字段
+// (enabled/allowTaglessPlayback/allowTaglessDownload) 一律忽略并在保存时清理。
 
 import { eq } from "drizzle-orm";
 import { db } from "../../db/index.js";
@@ -46,6 +44,8 @@ export const CONTENT_JUDGE_NUM_SPECS: Record<string, NumSpec> = {
   },
 };
 
+const REMOVED_KEYS = ["enabled", "allowTaglessPlayback", "allowTaglessDownload"] as const;
+
 function clamp(n: number, spec: NumSpec): number {
   const v = Math.min(spec.max, Math.max(spec.min, n));
   return spec.int ? Math.round(v) : v;
@@ -71,6 +71,7 @@ function resolveNum(key: string, saved: Record<string, unknown>): number {
 
 /**
  * 读当前生效配置。插件行不存在/配置为空（测试或未注册场景）⇒ 逐字段回落 env/默认。
+ * 判官永远开启：旧配置里的 enabled/allowTagless* 一律忽略。
  */
 export function getContentJudgeSettings(): ContentJudgeSettings {
   let saved: Record<string, unknown> = {};
@@ -80,24 +81,17 @@ export function getContentJudgeSettings(): ContentJudgeSettings {
   for (const key of Object.keys(CONTENT_JUDGE_NUM_SPECS)) {
     out[key] = resolveNum(key, saved);
   }
-  // 判官总开关：插件配置 enabled 优先；无记录时 env 可整体关闭。
-  const enabled = typeof saved.enabled === "boolean"
-    ? saved.enabled
-    : process.env.PREFETCH_INTEGRITY_OFF !== "1";
-  // 无标签开关：老配置/未保存过该字段 ⇒ 默认关闭（false），缺任一身份标签即判死 tagless。
-  const allowTaglessPlayback = saved.allowTaglessPlayback === true;
-  const allowTaglessDownload = saved.allowTaglessDownload === true;
+  // 歌手别名核对：默认 true；只有显式 false 才关闭（关闭只会更严格，不是放宽）。
+  const allowArtistAlias = saved.allowArtistAlias !== false;
   return {
     ...(out as unknown as ContentJudgeSettings),
-    enabled,
-    allowTaglessPlayback,
-    allowTaglessDownload,
+    allowArtistAlias,
   };
 }
 
-/** 判官总开关快捷读取（播放/下载/洗版热路径使用）。 */
+/** 判官永久开启（保留函数供调用方语义化使用，但永远返回 true）。 */
 export function isContentJudgeEnabled(): boolean {
-  return getContentJudgeSettings().enabled;
+  return true;
 }
 
 /** 写入 core-content-judge 插件行 config（不存在则补种一行，强制 enabled=1）。 */
@@ -133,25 +127,23 @@ function writeContentJudgePluginConfig(config: Record<string, unknown>): void {
 
 /**
  * 合并式保存：只改 patch 里带上来的字段（越界值 clamp 兜底），其余保持现值。
- * 返回实际生效的全量配置。
+ * 忽略并清理旧字段 enabled/allowTagless*；判官不可关闭。
  */
 export function setContentJudgeSettings(patch: unknown): ContentJudgeSettings {
   const p = (patch && typeof patch === "object" ? (patch as Record<string, unknown>) : {}) as Record<string, unknown>;
-  // 只落库本次显式提供的字段（未提供的字段继续走 env/默认兜底；插件页保存会带全量字段）。
   const storedPatch: Record<string, unknown> = {};
-  if (typeof p.enabled === "boolean") storedPatch.enabled = p.enabled;
-  if (typeof p.allowTaglessPlayback === "boolean") storedPatch.allowTaglessPlayback = p.allowTaglessPlayback;
-  if (typeof p.allowTaglessDownload === "boolean") storedPatch.allowTaglessDownload = p.allowTaglessDownload;
+  if (typeof p.allowArtistAlias === "boolean") storedPatch.allowArtistAlias = p.allowArtistAlias;
   for (const [key, spec] of Object.entries(CONTENT_JUDGE_NUM_SPECS)) {
     if (!(key in p)) continue;
     const n = Number((p as Record<string, unknown>)[key]);
     if (!Number.isFinite(n)) continue;
     storedPatch[key] = clamp(n, spec);
   }
-  // 保留插件 config 里可能存在的其它字段（未来字段向前兼容）。
+  // 保留插件 config 里可能存在的其它字段（未来字段向前兼容），但清理旧关闭/无标签字段。
   let stored: Record<string, unknown> = {};
   const rawCfg = getPluginConfig(CONTENT_JUDGE_PLUGIN_ID);
-  if (rawCfg && typeof rawCfg === "object" && !Array.isArray(rawCfg)) stored = rawCfg;
+  if (rawCfg && typeof rawCfg === "object" && !Array.isArray(rawCfg)) stored = { ...(rawCfg as Record<string, unknown>) };
+  for (const k of REMOVED_KEYS) delete stored[k];
   writeContentJudgePluginConfig({ ...stored, ...storedPatch });
   return getContentJudgeSettings();
 }

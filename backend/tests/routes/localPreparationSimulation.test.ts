@@ -15,7 +15,10 @@ vi.mock("../../src/services/source/online/streamFallback.js", async (io) => ({
   getCachedPlayability: f.getCachedPlayability,
 }));
 vi.mock("music-metadata", () => ({
-  parseBuffer: async () => ({ format: { duration: 200, bitrate: 0, container: "flac" }, common: {} }),
+  parseBuffer: async () => ({
+    format: { duration: 200, bitrate: 0, container: "flac" },
+    common: { title: "sim", artist: "sim-artist" },
+  }),
 }));
 
 import { db, initDatabase } from "../../src/db/index.js";
@@ -82,9 +85,8 @@ async function waitFor(cond: () => boolean, ms = 3000): Promise<void> {
 beforeAll(() => {
   if (!process.env.APP_VERSION) process.env.APP_VERSION = "1.0.0";
   initDatabase();
-  // 本文件 mock 音频无标签；准备机制用例默认允许无标签播放（无标签默认拒绝在判官单测覆盖）。
+  // 判官永久开启：mock 音频带真实标签（无标签永久拒绝在判官单测覆盖）。
   resetContentJudgeSettings();
-  setContentJudgeSettings({ allowTaglessPlayback: true });
   bindLoopbackBase(() => "http://127.0.0.1:1");
   db.insert(users)
     .values({

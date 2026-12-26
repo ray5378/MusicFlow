@@ -39,7 +39,6 @@ import {
   releasePrefetchBucket,
   resetPrefetchForTest,
 } from "../../src/services/source/prefetchCache.js";
-import { resetPrefetchSettings } from "../../src/services/source/prefetchConfig.js";
 import { judgeBuffer } from "../../src/services/contentJudge/judge.js";
 import {
   bufferedInFlightBytes,
@@ -179,19 +178,19 @@ beforeAll(() => {
   for (const r of [ROW_W, ROW_L, ROW_BIG, ROW_WEB]) {
     sqlite
       .prepare("INSERT INTO songs (id, title, path, type, size, duration, suffix) VALUES (?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING")
-      .run(r.id, "t-" + r.id, r.path, r.type, r.size, 200, "flac");
+      .run(r.id, "t", r.path, r.type, r.size, 200, "flac");
   }
   // 无基准行：duration=0（其余同 ROW_W）。
   sqlite
     .prepare("INSERT INTO songs (id, title, path, type, size, duration, suffix) VALUES (?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING")
-    .run(ROW_NODUR.id, "t-" + ROW_NODUR.id, ROW_NODUR.path, ROW_NODUR.type, ROW_NODUR.size, 0, "flac");
+    .run(ROW_NODUR.id, "t", ROW_NODUR.path, ROW_NODUR.type, ROW_NODUR.size, 0, "flac");
   // 同曲多源组两行(带 group_id;web 行带 url)。
   const seedGrouped = sqlite.prepare(
     "INSERT INTO songs (id, title, path, type, size, duration, suffix, group_id, url) VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING",
   );
-  seedGrouped.run(ROW_G_WEB.id, "t-" + ROW_G_WEB.id, ROW_G_WEB.path, ROW_G_WEB.type, 0, 200, "flac", GRP, ROW_G_WEB.url);
-  seedGrouped.run(ROW_G_DAV.id, "t-" + ROW_G_DAV.id, ROW_G_DAV.path, ROW_G_DAV.type, ROW_G_DAV.size, 200, "flac", GRP, null);
-  seedGrouped.run(ROW_G_LOCAL.id, "t-" + ROW_G_LOCAL.id, ROW_G_LOCAL.path, ROW_G_LOCAL.type, ROW_G_LOCAL.size, 200, "flac", GRP, null);
+  seedGrouped.run(ROW_G_WEB.id, "t", ROW_G_WEB.path, ROW_G_WEB.type, 0, 200, "flac", GRP, ROW_G_WEB.url);
+  seedGrouped.run(ROW_G_DAV.id, "t", ROW_G_DAV.path, ROW_G_DAV.type, ROW_G_DAV.size, 200, "flac", GRP, null);
+  seedGrouped.run(ROW_G_LOCAL.id, "t", ROW_G_LOCAL.path, ROW_G_LOCAL.type, ROW_G_LOCAL.size, 200, "flac", GRP, null);
 });
 
 beforeEach(() => {
@@ -199,10 +198,9 @@ beforeEach(() => {
   resetMemStreamsForTest();
   resetRetryLoopsForTest();
   clearStreamFallbackCache(); // 判官写的负缓存跨用例会污染
-  // 本文件多数用例的假音频没有标签、假曲目无歌手；预取机制用例默认打开「无标签允许播放」，
-  // 保持原行为；无标签默认拒绝/软拒绝/开关即时生效在 ⑦-I (c)(h) 单独覆盖。
+  // 判官永久开启：机制用例默认假音频带真实标签（title/artist = t/a，与种子行一致）；
+  // 无标签永久拒绝在 ⑦-I (c)(h) 单独覆盖。
   resetContentJudgeSettings();
-  setContentJudgeSettings({ allowTaglessPlayback: true });
   installFetchStub();
   calls = [];
   mode = "ok";
@@ -222,8 +220,8 @@ beforeEach(() => {
   mm.fail = false;
   mm.bitrate = 0;
   mm.queue = [];
-  mm.title = "";
-  mm.artist = "";
+  mm.title = "t";
+  mm.artist = "a";
   mm.album = "";
   // 判死清坏链会改写 songs.url/source_data:每用例回到初始种子状态,避免跨用例污染。
   sqlite.prepare("UPDATE songs SET url = ?, source_data = NULL WHERE id = ?").run(ROW_G_WEB.url, ROW_G_WEB.id);
@@ -579,12 +577,13 @@ describe("⑦ 完整性判官", () => {
     expect(getCachedPlayability(ROW_NODUR.id)).toBe("unplayable");
   });
 
-  it("(f) env PREFETCH_INTEGRITY_OFF=1:整体关闭判官,试听片段也正常登记(一键回退)", async () => {
+  it("(f) env PREFETCH_INTEGRITY_OFF=1 已失效:判官永久开启,试听片段仍判死并记不可播负缓存", async () => {
     process.env.PREFETCH_INTEGRITY_OFF = "1";
     mm.duration = 30;
     await prefetchSong(ROW_W.id);
     await quiesce();
-    expect(prefetchHit(ROW_W.id)).not.toBeNull();
+    expect(prefetchHit(ROW_W.id)).toBeNull();
+    expect(getCachedPlayability(ROW_W.id)).toBe("unplayable");
   });
 
   it("(g) 判死线可调:delta=300 时 30s 片段不再判死", async () => {
@@ -729,10 +728,11 @@ describe("⑦-I 标签身份判定 + 判死清坏链", () => {
     const vPartial = await judgeBuffer(BUF, 233, { title: "不潮不用花钱", artist: "林俊杰" });
     expect(vPartial.dead).toBe(true);
     expect(vPartial.reason).toBe("tagless");
-    // 打开播放开关 ⇒ 放行
-    setContentJudgeSettings({ allowTaglessPlayback: true });
+    // 旧开关字段无法放行：无标签永久判 tagless
+    setContentJudgeSettings({ allowTaglessPlayback: true } as any);
     const vAllowed = await judgeBuffer(BUF, 233, { title: "不潮不用花钱", artist: "林俊杰" });
-    expect(vAllowed.dead).toBe(false);
+    expect(vAllowed.dead).toBe(true);
+    expect(vAllowed.reason).toBe("tagless");
   });
   it("(d) 标题说明性括号放宽:库标题带电视剧插曲后缀,标签主标题 ⇒ 通过", async () => {
     mm.duration = 233; mm.bitrate = 0;
@@ -770,27 +770,28 @@ describe("⑦-I 标签身份判定 + 判死清坏链", () => {
     expect(sd.extra.streamSource).toBeUndefined();
     expect(sd.extra.content_id).toBe("x"); // 其它字段不动
   });
-  it("(h) 无标签默认关闭：预取软拒绝(不记不可播负缓存/不清直链/不登记 URL 冷却)，打开开关后立即可播", async () => {
+  it("(h) 无标签永久硬拒绝：不登记预取 + 写不可播负缓存 + 清直链 + 登记 URL 冷却；无任何开关可放行", async () => {
     const id = "pf-tagless";
     sqlite.prepare("DELETE FROM songs WHERE id = ?").run(id);
     sqlite.prepare(
       "INSERT INTO songs (id, title, artist, path, type, size, duration, suffix, url) VALUES (?,?,?,?,?,?,?,?,?)",
     ).run(id, "t", "a", "web:plugin:tagless", "web", 0, 200, "mp3", "http://up.example/tagless.mp3");
-    resetContentJudgeSettings(); // 两个无标签开关都关（默认）
+    resetContentJudgeSettings();
     mm.duration = 200; mm.bitrate = 0; mm.title = ""; mm.artist = "";
     await prefetchSong(id);
     await quiesce();
     expect(prefetchHit(id)).toBeNull();
-    expect(getCachedPlayability(id)).toBe("unknown"); // 不写歌曲级不可播负缓存
-    expect(isUrlInCooldown("http://up.example/tagless.mp3")).toBe(false); // 不登记 URL 冷却
+    expect(getCachedPlayability(id)).toBe("unplayable"); // 普通硬拒绝：写不可播负缓存
+    expect(isUrlInCooldown("http://up.example/tagless.mp3")).toBe(true); // 登记 URL 冷却
     const row = sqlite.prepare("SELECT url FROM songs WHERE id = ?").get(id) as any;
-    expect(row.url).toBe("http://up.example/tagless.mp3"); // 不清库内持久化直链
+    expect(row.url).toBe(""); // 清库内持久化坏链
 
-    // 打开播放开关后无需清缓存/重启，同一候选立即放行
-    setContentJudgeSettings({ allowTaglessPlayback: true });
+    // 旧开关字段无法放行
+    setContentJudgeSettings({ allowTaglessPlayback: true } as any);
+    clearStreamFallbackCache();
     await prefetchSong(id);
     await quiesce();
-    expect(prefetchHit(id)).toContain("/rest/membuf/");
+    expect(prefetchHit(id)).toBeNull();
   });
 
   it("(g) 判死但候选 URL 与持久化 songs.url 不同 ⇒ 不清库;相同才清", async () => {
@@ -882,13 +883,13 @@ describe("⑧ 判官组内换源", () => {
 
 // ==================== ⑨ 配置走 settings(UI 保存即生效,不靠 env) ====================
 describe("⑨ 配置走 settings", () => {
-  it("(a) content judge enabled=false ⇒ 判官关闭(试听片段也登记)", async () => {
-    setContentJudgeSettings({ enabled: false });
+  it("(a) 旧配置 enabled=false 无法关闭判官：试听片段仍判死", async () => {
+    setContentJudgeSettings({ enabled: false } as any);
     mm.duration = 30;
     await prefetchSong(ROW_W.id);
     await quiesce();
-    expect(prefetchHit(ROW_W.id)).not.toBeNull();
-    expect(getCachedPlayability(ROW_W.id)).toBe("unknown");
+    expect(prefetchHit(ROW_W.id)).toBeNull();
+    expect(getCachedPlayability(ROW_W.id)).toBe("unplayable");
     resetContentJudgeSettings();
   });
 
@@ -1041,7 +1042,7 @@ describe("⑧-F 换源链路边界", () => {
     const ins = sqlite.prepare(
       "INSERT INTO songs (id, title, path, type, size, duration, suffix, group_id) VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING",
     );
-    for (const r of rows) ins.run(r.id, "t-" + r.id, r.path, "local", 5 * MB, 200, "flac", gid);
+    for (const r of rows) ins.run(r.id, "t", r.path, "local", 5 * MB, 200, "flac", gid);
 
     // 每个被评估的候选都判死 ⇒ 只应有 1(首选) + 3(换源上限) = 4 次取流。
     mm.queue = [30, 30, 30, 30, 30, 30];
@@ -1142,7 +1143,7 @@ describe("⑩ 适应度函数:预取/播放路径边界", () => {
     const freshId = "pf-web-fresh-f";
     sqlite
       .prepare("INSERT OR REPLACE INTO songs (id, title, path, type, size, duration, suffix, url) VALUES (?,?,?,?,?,?,?,?)")
-      .run(freshId, "t-fresh", "web:plugin:x", "web", 0, 200, "flac", "http://fresh.example/f.mp3");
+      .run(freshId, "t", "web:plugin:x", "web", 0, 200, "flac", "http://fresh.example/f.mp3");
     const bf = await import("../../src/services/source/bufferedFetch.js");
     const spy = vi.spyOn(bf, "fetchWholeSongBuffered").mockResolvedValue({
       ok: false, kind: "error", attempts: 0, ms: 0, err: "fitness-stub",
@@ -1175,7 +1176,7 @@ describe("⑪ 按播放器分桶的预取调度", () => {
   function seedDav(id: string): void {
     sqlite
       .prepare("INSERT INTO songs (id, title, path, type, size, duration, suffix) VALUES (?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING")
-      .run(id, "t-" + id, `w:davsrc:/dav/${id}.flac`, "local", 5 * MB, 200, "flac");
+      .run(id, "t", `w:davsrc:/dav/${id}.flac`, "local", 5 * MB, 200, "flac");
   }
   /** 队列只读视图：items[0] 是当前曲，后面是前方 N 首。 */
   function peekOf(ids: string[]): any {
@@ -1345,7 +1346,7 @@ describe("⑫ 播放结束的预取内存回收", () => {
   function seedDav(id: string): void {
     sqlite
       .prepare("INSERT INTO songs (id, title, path, type, size, duration, suffix) VALUES (?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING")
-      .run(id, "t-" + id, `w:davsrc:/dav/${id}.flac`, "local", 5 * MB, 200, "flac");
+      .run(id, "t", `w:davsrc:/dav/${id}.flac`, "local", 5 * MB, 200, "flac");
   }
   function peekOf(ids: string[]): any {
     return { items: ids.map((songId) => ({ songId })), currentIndex: 0, playMode: "order" };

@@ -94,7 +94,16 @@ function makeDeps(over: Record<string, unknown> = {}): FetchDeps {
       };
     },
     probeRemoteSize: async () => null,
-    verifyIntegrity: async () => ({ ok: true, level: "probe", detail: { bytes: 1000 }, warnings: [] }),
+    verifyIntegrity: async () => ({
+      ok: true,
+      level: "probe",
+      detail: { bytes: 1000 },
+      warnings: [],
+      realTags: {
+        title: "Song", artist: "A", album: "Alb", albumArtist: "A",
+        trackNo: null, trackTotal: null, year: null, genre: "", lyric: "", hasCover: false, durationSec: 200,
+      },
+    }),
     probeFile: async (file: string) => ({
       path: file,
       bytes: 8_000_000,
@@ -130,6 +139,9 @@ function makeDeps(over: Record<string, unknown> = {}): FetchDeps {
     searchLyrics: async () => null,
     searchCover: async () => null,
     searchMetadata: async () => null,
+    searchLyricsWithEvidence: async () => null,
+    searchCoverWithEvidence: async () => null,
+    searchMetadataWithEvidence: async () => null,
     searchAlbumConsensus: async () => null,
     shouldSkipByCooldown: () => false,
     lastDownloadAttempt: () => null,
@@ -149,7 +161,35 @@ function makeDeps(over: Record<string, unknown> = {}): FetchDeps {
     }),
     rollbackPermanentFailure: () => undefined,
   };
-  return { ...base, ...over } as unknown as FetchDeps;
+  const merged = { ...base, ...over } as any;
+  if (!("searchLyricsWithEvidence" in over)) {
+    merged.searchLyricsWithEvidence = async (input: any, opts: any) => {
+      const text = await merged.searchLyrics(input, opts);
+      if (!text) return null;
+      const match = { title: input?.title, artist: input?.artist, album: input?.album, durationSec: input?.duration };
+      if (opts?.validateLyrics && !opts.validateLyrics(text, match)) return null;
+      return { text, match };
+    };
+  }
+  if (!("searchCoverWithEvidence" in over)) {
+    merged.searchCoverWithEvidence = async (input: any, opts: any) => {
+      const url = await merged.searchCover(input, opts);
+      if (!url) return null;
+      const match = { title: input?.title, artist: input?.artist, album: input?.album, durationSec: input?.duration };
+      if (opts?.validateCover && !opts.validateCover(url, match)) return null;
+      return { url, match };
+    };
+  }
+  if (!("searchMetadataWithEvidence" in over)) {
+    merged.searchMetadataWithEvidence = async (input: any, opts: any) => {
+      const meta = await merged.searchMetadata(input, opts);
+      if (!meta) return null;
+      const match = meta.match || { title: input?.title, artist: input?.artist, album: input?.album, durationSec: input?.duration };
+      if (opts?.validateMetadata && !opts.validateMetadata(meta, match)) return null;
+      return { metadata: { ...meta, match }, match };
+    };
+  }
+  return merged as FetchDeps;
 }
 
 /** 统一注入合法路径；perHostMinIntervalMs=0 让用例免于 500ms 站点间隔拖慢。 */

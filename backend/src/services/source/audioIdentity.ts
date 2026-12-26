@@ -6,8 +6,11 @@
 //     (如「（电视剧《XX》插曲）」),括号里含版本关键词(live/remix/伴奏/...)时保留,
 //     必须两侧一致 —— 既能匹配曲库带说明的标题,又不把 Live 版和录音室版混同;
 //   - 歌手:按分隔符拆 token,期望 token 全部被候选命中(相等或互为包含;合并歌手兼容);
+//     2026-12-26 起可选注入「歌手别名匹配器」(判官/导入门禁/在线标签补全共用,只认
+//     artist_alias.kind='alias',期望每个 token 仍必须命中);本模块自身不查表,
+//     不注入时保持严格匹配(不做 member_of/近似字放宽);
 //   - 字形:标题与歌手比较前统一转简体(2026-12-25 用户拍板,只做字形统一;
-//     别名/括号拆分/标题去歌手后缀等可能错配的放宽一律不做);
+//     括号拆分/标题去歌手后缀等可能错配的放宽一律不做);
 //   - 专辑:本模块不强制(由调用方按需决定);
 //   - 时长:metadata 真值与期望的**绝对差**超过容差才判死(双向拦截,不再只拦偏短)。
 //
@@ -357,20 +360,34 @@ export function tagTitleVariants(
   return out;
 }
 
-/** 歌手宽松匹配:期望 token 全部能在候选 token 中命中(相等或互为包含)。 */
-export function artistsLooseMatch(wantArtist: string | null | undefined, candArtist: string | null | undefined): boolean {
+/** 歌手 token 别名匹配器(可选注入;只认严格别名表,返回 true 表示该对 token 视为同一歌手)。 */
+export type ArtistTokenMatcher = (wantToken: string, candToken: string) => boolean;
+
+/** 歌手宽松匹配:期望 token 全部能在候选 token 中命中(相等或互为包含;可选别名匹配器)。 */
+export function artistsLooseMatch(
+  wantArtist: string | null | undefined,
+  candArtist: string | null | undefined,
+  aliasMatcher?: ArtistTokenMatcher,
+): boolean {
   const wantTokens = artistTokens(wantArtist);
   if (wantTokens.length === 0) return true;
   const candTokens = artistTokens(candArtist);
   if (candTokens.length === 0) return false;
-  return wantTokens.every((a) => candTokens.some((ca) => artistTokenMatches(a, ca)));
+  return wantTokens.every((a) =>
+    candTokens.some((ca) => artistTokenMatches(a, ca) || (aliasMatcher ? aliasMatcher(a, ca) : false)),
+  );
 }
 
 /**
  * 标签身份判定:标题 + 歌手强校验(两侧都有值才比;缺失维度放行);专辑不强制。
  * 返回 ok=false 时给出首个矛盾维度及期望/实际值(日志与判官 verdict 复用)。
+ * opts.artistMatcher:可选严格别名匹配器(判官/门禁注入;不传保持严格)。
  */
-export function checkAudioTagIdentity(want: AudioTagWant, actual: AudioTagActual): AudioTagIdentityResult {
+export function checkAudioTagIdentity(
+  want: AudioTagWant,
+  actual: AudioTagActual,
+  opts?: { artistMatcher?: ArtistTokenMatcher },
+): AudioTagIdentityResult {
   const wTitle = String(want?.title || "").trim();
   const aTitle = String(actual?.title || "").trim();
   // 期望标题带版本标注(Live/Remix/DJ版/伴奏/0.8x/…),而音频没有标题标签 ⇒ 无法确认版本,不能放行。
@@ -400,7 +417,7 @@ export function checkAudioTagIdentity(want: AudioTagWant, actual: AudioTagActual
   }
   const wArtist = String(want?.artist || "").trim();
   const aArtist = String(actual?.artist || "").trim();
-  if (wArtist && aArtist && !artistsLooseMatch(wArtist, aArtist)) {
+  if (wArtist && aArtist && !artistsLooseMatch(wArtist, aArtist, opts?.artistMatcher)) {
     return {
       ok: false,
       reason: "artist",

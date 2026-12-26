@@ -74,13 +74,20 @@ import { TAG_MISSING_PREDICATE_SQL } from "../../db/tagMissingSql.js";
 import { createLogger } from "../../utils/logger.js";
 import { getDataDir } from "../../utils/env.js";
 import { getSetting, setSetting } from "../settings.js";
-import { searchAlbumConsensus, searchCover, searchLyrics, searchMetadata } from "../../plugins/providers.js";
-import { coverAllowed, needLyricByFile, writableAlbum } from "./tagTrust.js";
-import { artistAliasMatch } from "../artistAlias.js";
-import { lrcBelongsToSong } from "../lyrics.js";
+import {
+  searchAlbumConsensus,
+  searchCoverWithEvidence,
+  searchLyricsWithEvidence,
+  searchMetadataWithEvidence,
+} from "../../plugins/providers.js";
+import { needLyricByFile, writableAlbum } from "./tagTrust.js";
 import { needsAlbumConsensus } from "../source/tagRecovery.js";
-import { cacheRemoteCover, resolveCoverFile } from "../playlistCover.js";
-import { withCoverLimit } from "../covers.js";
+import { resolveCoverFile } from "../playlistCover.js";
+import { cacheVerifiedSongCover, withCoverLimit } from "../covers.js";
+import { judgeFile } from "../contentJudge/judge.js";
+import { judgeAssetIdentity, judgeCoverAsset, judgeLyricAsset } from "../contentJudge/assetJudge.js";
+import { rememberRealTags } from "../contentJudge/anchor.js";
+import type { ContentJudgeRealTags } from "../contentJudge/types.js";
 import { FetchTagError, writeTags, applyTagsVariant, tmpPathFor, type SongTags } from "./tagWriter.js";
 import { currentFetchConfig } from "./configStore.js";
 import type { FetchConfig, TagRepairScope } from "./config.js";
@@ -572,9 +579,10 @@ function fsPathForSongId(songId: string): string | null {
 // 探针：文件头内嵌标签（music-metadata 统一处理 flac/mp3/m4a/ogg）
 // ---------------------------------------------------------------------------
 
-/** 内嵌标签存在性（各维度 true = 文件里已有值，无需补）。 */
+/** 内嵌标签存在性（cover/album/title/artist 等 true = 文件里已有值；lyric 语义见字段注释）。 */
 interface EmbeddedTags {
   cover: boolean;
+  /** true = 文件歌词缺失/不可用，需要补歌词（与其余维度语义相反，调用方注意）。 */
   lyric: boolean;
   album: boolean;
   /** 专辑原始值（供「无法自证」判定用；空串 = 文件无专辑标签）。 */
@@ -587,27 +595,42 @@ interface EmbeddedTags {
   genre: boolean;
 }
 
-/** 返回 null = 文件不可解析（不确定，保守跳过不写）。 */
-async function probeEmbedded(fsPath: string): Promise<EmbeddedTags | null> {
-  try {
-    const mm = await parseFile(fsPath, { duration: false });
-    const c = mm.common;
-    const albumName = String(c.album ?? "").trim();
-    return {
-      cover: Array.isArray(c.picture) && c.picture.length > 0,
-      lyric: Array.isArray(c.lyrics) && c.lyrics.some((l) => String(l || "").trim()),
-      album: Boolean(albumName),
-      albumName,
-      title: Boolean(String(c.title ?? "").trim()),
-      artist: Boolean(String(c.artist ?? "").trim()),
-      albumArtist: Boolean(String(c.albumartist ?? "").trim()),
-      track: Number(c.track?.no ?? 0) > 0,
-      year: Number(c.year ?? 0) > 0,
-      genre: Array.isArray(c.genre) && c.genre.some((g) => String(g || "").trim()),
-    };
-  } catch {
-    return null;
-  }
+/**
+ * 判官真实标签 → 内嵌标签存在性视图（M5/D8：修复一律以 judgeFile(..., "repair") 的
+ * realTags 为唯一探针来源；无标签修复必须有有效锚点，判官判死/不可解析一律跳过）。
+ */
+function embeddedFromRealTags(real: ContentJudgeRealTags): EmbeddedTags {
+  return {
+    cover: real.hasCover,
+    lyric: needLyricByFile(!!real.lyric),
+    album: Boolean(real.album),
+    albumName: real.album,
+    title: Boolean(real.title),
+    artist: Boolean(real.artist),
+    albumArtist: Boolean(real.albumArtist),
+    track: real.trackNo !== null,
+    year: real.year !== null,
+    genre: Boolean(real.genre),
+  };
+}
+
+/** 扫描阶段探针：判官 repair 用途通过返回真实标签视图；判死/不可解析返回 null。 */
+async function probeEmbeddedByJudge(fsPath: string): Promise<EmbeddedTags | null> {
+  const jv = await judgeFile(fsPath, 0, undefined, undefined, "repair");
+  if (jv.dead || !jv.realTags) return null;
+  return embeddedFromRealTags(jv.realTags);
+}
+
+/** 判官通过凭证校验（专辑封面回写前必须携带）。 */
+function repairProofOk(proof: unknown): boolean {
+  const p = proof as any;
+  return (
+    !!p &&
+    p.ok === true &&
+    !!p.anchor &&
+    typeof p.anchor.title === "string" &&
+    typeof p.anchor.artist === "string"
+  );
 }
 
 /** `l:<sourceId>:<fsPath>` → `<fsPath>`；非 `l:` 前缀返回 null。 */
@@ -719,7 +742,13 @@ function saveEmbeddedAlbumCover(albumId: string, pic: { format: string; data: Bu
  * 只看文件头而不回写专辑行 → 「已内嵌封面但专辑行无封面」的歌每轮都被当候选重扫
  * （实测 19 首、pending 恒高）。已有封面则不动（绝不覆盖既有值）。
  */
-async function syncAlbumCoverFromEmbedded(fsPath: string, albumId: string | null): Promise<void> {
+async function syncAlbumCoverFromEmbedded(
+  fsPath: string,
+  albumId: string | null,
+  proof?: { ok: true; anchor: Pick<ContentJudgeRealTags, "title" | "artist"> } | null,
+): Promise<void> {
+  // L7：回写专辑封面（落盘 data/covers + 写 albums.cover_art）前必须判官通过并携带凭证。
+  if (!repairProofOk(proof)) return;
   if (!albumId) return;
   try {
     const cur = sqlite.prepare("SELECT cover_art FROM albums WHERE id = ?").get(albumId) as
@@ -767,35 +796,55 @@ export async function repairSongTags(songId: string, cfg: FetchConfig): Promise<
   const fsPath = fsPathOf(row.path);
   if (!fsPath || !inDownloadRoots(fsPath, cfg) || !existsSync(fsPath)) return none;
 
-  const embedded = await probeEmbedded(fsPath);
-  if (!embedded) return none; // 不可解析的文件不动（保守）
+  // M5/D8：用判官 repair 用途替代旧 probe（无标签修复必须有有效锚点；判死/不可解析跳过）。
+  const jv = await judgeFile(
+    fsPath,
+    Number(row.duration) || 0,
+    { title: row.title, artist: row.artist, album: row.album },
+    undefined,
+    "repair",
+  );
+  if (jv.dead || !jv.realTags) {
+    log.debug(`[tagrepair] 判官未通过(${jv.reason || "no-real-tags"})，跳过修复 song=${songId}`);
+    return none;
+  }
+  const real = jv.realTags;
+  rememberRealTags(songId, real, "repair");
+  const proof = { ok: true as const, anchor: real };
+  const embedded = embeddedFromRealTags(real);
 
-  // 内嵌已有封面 → **无论本轮修复结果如何**先把专辑行封面补上（2026-11-15 实测病灶）。
-  // 此前只在「写标签成功」之后调用回写，一旦「只缺歌词、而歌词各来源都拿不到」走
-  // unobtainable 提前 return，回写就被整段跳过 → albums.cover_art 永远空 → 第一档预筛
-  // 每轮又把它当「缺封面」重选（实测 14 首死循环，「专辑封面回写」日志 0 次）。
-  if (embedded.cover) await syncAlbumCoverFromEmbedded(fsPath, row.album_id);
+  // 内嵌已有封面 → **无论本轮修复结果如何**先把专辑行封面补上（必须携带判官通过凭证）。
+  if (embedded.cover) await syncAlbumCoverFromEmbedded(fsPath, row.album_id, proof);
 
   const dbAlbumRaw = String(row.album ?? "").trim();
   // scanner 对「无专辑标签文件」写入的占位值（Unknown Album）视同空：既不作为兜底写进文件
   // （否则把「无专辑」变成假专辑名），也不作为 needMeta 的「DB 已有值」依据（转为走网络补全）。
   const dbAlbum = isAlbumPlaceholder(dbAlbumRaw) ? "" : dbAlbumRaw;
   const needCover = !embedded.cover;
-  // 只看文件里有没有（不再信 DB has_lyrics：云盘扫描出来的这一列经常是脏的）
-  const needLyric = needLyricByFile(embedded.lyric);
+  // 只看文件里有没有（真实标签来自判官，不再信 DB has_lyrics）
+  const needLyric = embedded.lyric;
   const needAlbum = !embedded.album && Boolean(dbAlbum); // DB 声明值兜底，无需网络
   // 歌名 / 歌手：只在内嵌缺失时补（2026-11-12 产品要求），其余字段一律不采集。
   const needTitle = !embedded.title;
   const needArtist = !embedded.artist;
   const needMeta = needTitle || needArtist;
 
+  // 修复锚点：真实标签优先；无标签修复时用 DB 身份/时长作为允许的锚点（D2/D8）。
+  const repairAnchor: ContentJudgeRealTags = {
+    ...real,
+    title: real.title || String(row.title || "").trim(),
+    artist: real.artist || String(row.artist || "").trim(),
+    album: real.album || dbAlbum,
+    durationSec: real.durationSec ?? (Number(row.duration) > 0 ? Number(row.duration) : null),
+  };
+
   // 专辑「无法自证」(空 / 占位 / 纯符号 ♡·? ·…):与下载/洗版/扫描入库同一口径,
   // 先让多平台各自给出最优候选,**≥2 个不同平台一致**才采用(产品定调 2026-11)。
-  const albumNow = String(embedded.albumName ?? "").trim() || dbAlbum;
+  const albumNow = String(real.album || dbAlbum || "").trim();
   const albumUnprovable = needsAlbumConsensus(albumNow);
 
   // songInput：与 orchestrator.collectExtraTags 同形（url 带 /music/download 时
-  // 插件可短路抠 cover 参数；source 传 provider 平台）。
+  // 插件可短路抠 cover 参数；source 传 provider 平台）；搜索输入优先用真实标签。
   let sd: { source?: string; provider?: string } = {};
   try {
     sd = row.source_data ? JSON.parse(row.source_data) : {};
@@ -803,10 +852,10 @@ export async function repairSongTags(songId: string, cfg: FetchConfig): Promise<
     /* 旧数据无 source_data */
   }
   const songInput = {
-    title: row.title,
-    artist: row.artist,
-    album: row.album,
-    duration: row.duration,
+    title: repairAnchor.title,
+    artist: repairAnchor.artist || null,
+    album: repairAnchor.album || null,
+    duration: repairAnchor.durationSec ?? row.duration,
     url: row.url,
     source: sd.source ?? sd.provider ?? null,
   };
@@ -825,7 +874,7 @@ export async function repairSongTags(songId: string, cfg: FetchConfig): Promise<
 
   if (!needCover && !needLyric && !needAlbum && !needMeta && !consensusAlbum) {
     // 文件其实齐了、DB 滞后（如 repair 前刚被重扫过）→ 只对齐 DB，不重写文件。
-    if (!row.has_lyrics && embedded.lyric) {
+    if (!row.has_lyrics && !embedded.lyric) {
       sqlite.prepare("UPDATE songs SET has_lyrics = 1, updated_at = ? WHERE id = ?").run(
         new Date().toISOString(),
         songId,
@@ -871,21 +920,20 @@ export async function repairSongTags(songId: string, cfg: FetchConfig): Promise<
   // 封面归属：先拿元数据（同时也是 needMeta 的来源），再判「这张图是不是这首歌的」。
   // 实测错图（2026-11-23）：何韵诗《好奇心杀死猫》→ SNOW THA PRODUCT 的封面；
   // 吴奇隆《思念就像一条河流》→《追风少年》的封面。都是"搜到了别的专辑的图"。
-  let metaAlbum = "";
-  let metaArtist = "";
   let metaProvider: string | null = null;
   if (needCover || needMeta) {
     try {
-      const meta = await searchMetadata(songInput, {
+      const hit = await searchMetadataWithEvidence(songInput, {
         onMatch: (pid, builtin) => {
           onMatch(pid, builtin);
           metaProvider = pid;
         },
+        // L1：候选元数据证据必须对锚点通过身份判定（缺证据/不匹配即跳过）。
+        validateMetadata: (_meta, evidence) => judgeAssetIdentity(repairAnchor, evidence, "metadata").ok,
       });
-      if (meta) {
+      const meta = hit?.metadata;
+      if (meta && hit && judgeAssetIdentity(repairAnchor, hit.match, "metadata").ok) {
         if (typeof meta.platform === "string" && meta.platform) platformId = meta.platform;
-        metaAlbum = String(meta.album ?? "");
-        metaArtist = String(meta.artist ?? "");
         if (needTitle && meta.title) {
           tags.title = meta.title;
           metaWrote = true;
@@ -903,40 +951,28 @@ export async function repairSongTags(songId: string, cfg: FetchConfig): Promise<
   if (needCover) {
     try {
       let coverProvider: string | null = null;
-      let builtinCover: boolean | undefined;
-      const url = await withCoverLimit(() =>
-        searchCover(songInput, {
+      const hit = await withCoverLimit(() =>
+        searchCoverWithEvidence(songInput, {
           onMatch: (pid, builtin) => {
             onMatch(pid, builtin);
             coverProvider = pid;
-            builtinCover = builtin;
           },
+          validateCover: (_url, evidence) => judgeCoverAsset(repairAnchor, evidence).ok,
         }),
       );
-      if (url) {
-        const decision = coverAllowed({
-          title: row.title,
-          artist: row.artist,
-          dbAlbum: row.album,
-          metaAlbum,
-          metaArtist,
-          metaProvider,
-          coverProvider,
-          builtinCover,
-          aliasMatch: artistAliasMatch,
-        });
-        if (!decision.allowed) {
-          log.warn(`封面不可信，跳过 song=${songId} title=${row.title} 原因=${decision.reason}`);
-        } else {
-        // cacheRemoteCover：复用封面下载全局限流 + SSRF 防护 + 本地缓存目录。
-        const ref = await cacheRemoteCover(url, `tagfix-${songId}`);
-          if (ref) {
-            const local = resolveCoverFile(ref);
-            if (local && existsSync(local)) {
-              tags.cover = local;
-            }
+      if (hit && judgeCoverAsset(repairAnchor, hit.match).ok) {
+        // 受保护封面写入：必须携带判官通过凭证（L10）。
+        const ref = await withCoverLimit(() =>
+          cacheVerifiedSongCover(hit.url, `tagfix-${songId}`, { ok: true, anchor: repairAnchor }),
+        );
+        if (ref) {
+          const local = resolveCoverFile(ref);
+          if (local && existsSync(local)) {
+            tags.cover = local;
           }
         }
+      } else if (hit) {
+        log.warn(`封面未通过判官，跳过 song=${songId} title=${row.title}`);
       }
     } catch (e) {
       log.warn(`封面探测失败(不计入，进退避重试): song=${songId} err=${e instanceof Error ? e.message : e}`);
@@ -945,24 +981,17 @@ export async function repairSongTags(songId: string, cfg: FetchConfig): Promise<
 
   if (needLyric) {
     try {
-      const text = await searchLyrics(songInput, { onMatch });
-      if (text && text.trim()) {
-        // 2026-11-22:写入文件前必须过归属闸门。provider 按 id 取回的可能是别的歌
-        //   (真机:狂信者 → 分开旅行;本地 4 万 flac 里实测 1395 个文件的歌词标签是错的),
-        //   写进文件后无法自动修复,比显示层的错词更贵。
-        if (
-          lrcBelongsToSong(
-            text,
-            { title: songInput.title, artist: songInput.artist, album: songInput.album, duration: songInput.duration },
-            { strictArtist: true },
-          )
-        ) {
-          tags.lyric = text;
-        } else {
-          log.warn(
-            `[tagrepair] 歌词与曲目不符,不写入: song=${songId} title=${songInput.title ?? "-"} artist=${songInput.artist ?? "-"}`,
-          );
-        }
+      const hit = await searchLyricsWithEvidence(songInput, {
+        onMatch,
+        // L1：候选证据 + 歌词内容必须通过判官，否则继续下一个源/不写入。
+        validateLyrics: (text, evidence) => judgeLyricAsset(repairAnchor, evidence, text).ok,
+      });
+      if (hit && judgeLyricAsset(repairAnchor, hit.match, hit.text).ok) {
+        tags.lyric = hit.text;
+      } else if (hit) {
+        log.warn(
+          `[tagrepair] 歌词未通过判官,不写入: song=${songId} title=${songInput.title ?? "-"} artist=${songInput.artist ?? "-"}`,
+        );
       }
     } catch (e) {
       log.warn(`歌词探测失败(不计入，进退避重试): song=${songId} err=${e instanceof Error ? e.message : e}`);
@@ -1030,9 +1059,21 @@ export async function repairSongTags(songId: string, cfg: FetchConfig): Promise<
   } else {
     sqlite.prepare("UPDATE songs SET updated_at = ? WHERE id = ?").run(new Date().toISOString(), songId);
   }
-  // 专辑行缺封面（而文件已有内嵌封面）→ 落盘内嵌封面并回写 albums.cover_art，让第一档
-  // DB 预筛不再把这首歌当「缺封面」重复选中（见文件头【修正 2·专辑封面回写】）。
-  await syncAlbumCoverFromEmbedded(fsPath, row.album_id);
+  // D8：DB 身份字段只补空（标题/歌手）；专辑只补空/占位（不覆盖 DB 已有有效值）。
+  try {
+    const nowIso = new Date().toISOString();
+    if (gotMeta && tags.title && (!String(row.title || "").trim() || isTitlePlaceholder(row.title))) {
+      sqlite.prepare("UPDATE songs SET title = ?, updated_at = ? WHERE id = ?").run(tags.title, nowIso, songId);
+    }
+    if (gotMeta && tags.artist && !String(row.artist || "").trim()) {
+      sqlite.prepare("UPDATE songs SET artist = ?, updated_at = ? WHERE id = ?").run(tags.artist, nowIso, songId);
+    }
+    if (gotAlbum && tags.album && (!dbAlbumRaw || isAlbumPlaceholder(dbAlbumRaw))) {
+      sqlite.prepare("UPDATE songs SET album = ?, updated_at = ? WHERE id = ?").run(tags.album, nowIso, songId);
+    }
+  } catch { /* DB 回写失败不影响已完成的文件修复 */ }
+  // 专辑行缺封面（而文件已有内嵌封面）→ 落盘内嵌封面并回写 albums.cover_art（必须带判官凭证）。
+  await syncAlbumCoverFromEmbedded(fsPath, row.album_id, proof);
   // 修复**真正写入**后登记「标签修复完成标记」：后续扫描命中且文件未变即跳过（不再探针/联网）。
   // 此前只在下载期标记 → 实测 tag_repair_done 0 行，修过的歌下轮仍被当候选重扫。
   // src 取命中的来源 provider id，无 provider 命中（仅 DB 专辑兜底）时回落 "tag-repair"。
@@ -1342,10 +1383,10 @@ export async function sweepTagRepair(
       // 用 embedded=null 落地，下面的「快照出队 + 断点」尾巴照常执行。
       const terminal = !force && isTagRepairTerminal(fsPath);
       if (terminal) markedSkipped++;
-      const embedded = terminal ? null : await probeEmbedded(fsPath);
+      const embedded = terminal ? null : await probeEmbeddedByJudge(fsPath);
       const embeddedShort =
         !!embedded &&
-        (!embedded.cover || !embedded.lyric || !embedded.album || !embedded.title || !embedded.artist);
+        (!embedded.cover || embedded.lyric || !embedded.album || !embedded.title || !embedded.artist);
       if (embedded && (dbMissing.has(id) || embeddedShort)) {
         candidates.push({ id, fsPath });
         // 命中候选登记进快照：scan 结束后整体转入 pendingIds，供修复阶段续跑。

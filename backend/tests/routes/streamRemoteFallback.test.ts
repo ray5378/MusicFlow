@@ -66,6 +66,7 @@ let upstreamServer: http.Server;
 let upstreamPort = 0;
 let mp3Body: Buffer;
 let mp3LiveBody: Buffer;
+let mp3TaglessBody: Buffer;
 
 const streamUrl = (_config: any, s: any) =>
   `http://127.0.0.1:${upstreamPort}/download?id=${s.id}&source=${s.source}&name=${encodeURIComponent(s.name)}`;
@@ -95,9 +96,8 @@ let authHeaders: Record<string, string> = {};
 
 beforeAll(async () => {
   initDatabase();
-  // 本文件 mp3 fixture 无内嵌标签；机制用例默认允许无标签播放（无标签默认拒绝在判官单测覆盖）。
+  // 判官永久开启：主 fixture 带真实标签；无标签永久拒绝用例使用单独的 tagless fixture。
   resetContentJudgeSettings();
-  setContentJudgeSettings({ allowTaglessPlayback: true });
   if (!process.env.APP_VERSION) process.env.APP_VERSION = "1.0.0";
   if (!db.select().from(users).where(eq(users.username, "stream-fb-user")).get()) {
     db.insert(users).values({
@@ -121,10 +121,22 @@ beforeAll(async () => {
   const r = spawnSync(resolveFfmpeg(), [
     "-hide_banner", "-loglevel", "error", "-y",
     "-f", "lavfi", "-i", "sine=frequency=440:duration=10:sample_rate=44100",
-    "-ac", "2", "-c:a", "libmp3lame", "-b:a", "192k", mp3Path,
+    "-ac", "2", "-c:a", "libmp3lame", "-b:a", "192k",
+    "-metadata", "title=听妈妈的话", "-metadata", "artist=周杰伦",
+    "-id3v2_version", "3", mp3Path,
   ], { encoding: "utf8" });
   if (r.status !== 0) throw new Error(`fixture 生成失败: ${r.stderr?.slice(0, 400)}`);
   mp3Body = fs.readFileSync(mp3Path);
+
+  // 无标签 fixture（验证判官永久拒绝无标签，不存在放行开关）
+  const mp3TaglessPath = path.join(fixtureDir, "sine-tagless.mp3");
+  const rTagless = spawnSync(resolveFfmpeg(), [
+    "-hide_banner", "-loglevel", "error", "-y",
+    "-f", "lavfi", "-i", "sine=frequency=440:duration=10:sample_rate=44100",
+    "-ac", "2", "-c:a", "libmp3lame", "-b:a", "192k", mp3TaglessPath,
+  ], { encoding: "utf8" });
+  if (rTagless.status !== 0) throw new Error(`tagless fixture 生成失败: ${rTagless.stderr?.slice(0, 400)}`);
+  mp3TaglessBody = fs.readFileSync(mp3TaglessPath);
 
   // 带版本标注(Live)的用例：无标签音频会按版本标注 fail-closed 判死，故该候选使用带正确标签的 fixture。
   const mp3LivePath = path.join(fixtureDir, "sine-live.mp3");
@@ -146,7 +158,7 @@ beforeAll(async () => {
       res.end("Failed to get URL");
       return;
     }
-    const body = url.includes("id=alt4") ? mp3LiveBody : mp3Body;
+    const body = url.includes("id=ok2") ? mp3TaglessBody : url.includes("id=alt4") ? mp3LiveBody : mp3Body;
     res.writeHead(200, { "content-type": "audio/mpeg", "content-length": String(body.length) });
     res.end(body);
   });
@@ -236,16 +248,11 @@ describe("/rest/stream-remote 多源换源 + 管道出流（P2-7）", () => {
     expect(upstreamHits.some((u) => u.includes("id=alt4"))).toBe(true);
   }, 30000);
 
-  it("gmdl 直连 streamUrl 也必须过内容判官：无标签默认拒绝 → 404（不得绕过判官直出）", async () => {
-    setContentJudgeSettings({ allowTaglessPlayback: false });
-    try {
-      enableProvider([]);
-      const res = await app.request(remoteUrl("ok2", "听妈妈的话", "周杰伦"), { method: "GET", headers: authHeaders });
-      expect(res.status).toBe(404);
-      // 判官必须实际拉取过整曲字节（证明不是仅 probe 后直通）
-      expect(upstreamHits.some((u) => u.includes("id=ok2"))).toBe(true);
-    } finally {
-      setContentJudgeSettings({ allowTaglessPlayback: true });
-    }
+  it("gmdl 直连 streamUrl 也必须过内容判官：无标签永久拒绝 → 404（不得绕过判官直出）", async () => {
+    enableProvider([]);
+    const res = await app.request(remoteUrl("ok2", "听妈妈的话", "周杰伦"), { method: "GET", headers: authHeaders });
+    expect(res.status).toBe(404);
+    // 判官必须实际拉取过整曲字节（证明不是仅 probe 后直通）
+    expect(upstreamHits.some((u) => u.includes("id=ok2"))).toBe(true);
   }, 30000);
 });

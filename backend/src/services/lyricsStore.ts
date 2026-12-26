@@ -6,6 +6,7 @@
 import fs from "fs";
 import path from "path";
 import { getDataDir } from "../utils/env.js";
+import type { ContentJudgeRealTags } from "./contentJudge/types.js";
 
 const LYRICS_DIR = path.join(getDataDir(), "online-lyrics");
 
@@ -13,8 +14,33 @@ function ensureDir() {
   if (!fs.existsSync(LYRICS_DIR)) fs.mkdirSync(LYRICS_DIR, { recursive: true });
 }
 
-/** 落库歌词:写入 <songId>.lrc 并返回文件引用,失败返回 null。 */
-export function saveLyricFile(songId: string, content: string): string | null {
+/** 判官通过凭证（L10 受保护写入）：必须携带判官通过结果与真实标签锚点。 */
+export interface ContentJudgeWriteProof {
+  ok: true;
+  anchor: Pick<ContentJudgeRealTags, "title" | "artist">;
+}
+
+/** 校验判官通过凭证；无凭证/锚点不全一律拒绝写入。 */
+export function isValidContentJudgeProof(proof: unknown): proof is ContentJudgeWriteProof {
+  const p = proof as any;
+  return (
+    !!p &&
+    p.ok === true &&
+    !!p.anchor &&
+    typeof p.anchor.title === "string" &&
+    p.anchor.title.trim() !== "" &&
+    typeof p.anchor.artist === "string" &&
+    p.anchor.artist.trim() !== ""
+  );
+}
+
+/** 落库歌词（受保护：必须携带判官通过凭证）：写入 <songId>.lrc 并返回文件引用，失败/无凭证返回 null。 */
+export function saveLyricFile(
+  songId: string,
+  content: string,
+  proof?: ContentJudgeWriteProof | null,
+): string | null {
+  if (!isValidContentJudgeProof(proof)) return null;
   if (!songId || !content) return null;
   try {
     ensureDir();

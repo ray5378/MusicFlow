@@ -192,6 +192,13 @@
 
 `log` `storage` `net` `command` `fs` `fs:music` `fs:external` `websocket` `jsenv` `songs:read` `songs:write` `playlists:read` `playlists:write` `inter-plugin` `crypto` `notify`；支持命名空间通配（`songs.*`）与全局 `*`；未知权限在校验阶段拒绝。其中 `fs:music`/`fs:external` 为挂名保留位（白名单放行但无宿主函数）。`host.*` 桥接见 `PLUGIN_DEV.md` §6。
 
+### 6.4 内容确定性判官与标签补全职责（2026-12-26）
+
+- **内容确定性判官永久开启、不可关闭**：播放/下载/洗版/标签修复/歌词/封面全链路 fail-closed，必须同时具备判官通过结果、真实标签锚点 `realTags` 与候选元数据证据；解析失败/异常/超时/无锚点/无证据一律拒绝或跳过。无标签音频在播放/下载/洗版永久判死（`repair` 允许无标签但需有效时长或身份锚点）。
+- **`realTags` 与别名**：判官从音频实际 metadata 提取并清洗真实标签（标题、完整歌手、专辑、专辑艺术家、轨号/总轨数、年份、流派、歌词、是否有封面、实际时长）；歌手别名只认 `artist_alias.kind='alias'`（不用 `member_of`/近似字），由 `core-content-judge` 插件 `allowArtistAlias`（默认 true）控制，判官、`importGate` 与 `tag-provider` 共用。
+- **`tag-provider` 内置在线标签补全**：产出 `metadata`/`cover`/`lyrics` 时附带候选证据 `match`；外置 `lyricProvider`/`coverProvider` 不返回 `match` 时按未验证处理（不写盘/不落库/不展示）；详见 `PLUGIN_DEV.md` §4.5/§4.6。
+- **受保护写入**：歌词/歌曲封面写入入口要求判官通过凭证；在线导入的搜索结果封面只登记为待验证候选，首次音频判官通过后再过 L1 缓存/写库；保存/重置判官配置会清空锚点与歌词/封面内存缓存（不删除已落盘的已验证内容）。
+
 ---
 
 ## 7. 关键机制：健康 / 提醒 / 市场 / 资源治理

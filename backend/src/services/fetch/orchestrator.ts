@@ -25,9 +25,20 @@ import { eq } from "drizzle-orm";
 import { db } from "../../db/index.js";
 import { songs } from "../../db/schema.js";
 import { downloadToFile, probeRemoteSize, type DownloadResult } from "../../utils/httpDownload.js";
-import { searchAlbumConsensus, searchCover, searchLyrics, searchMetadata } from "../../plugins/providers.js";
-import { lrcBelongsToSong } from "../lyricsMatch.js";
+import {
+  searchAlbumConsensus,
+  searchCover,
+  searchCoverWithEvidence,
+  searchLyrics,
+  searchLyricsWithEvidence,
+  searchMetadata,
+  searchMetadataWithEvidence,
+} from "../../plugins/providers.js";
 import type { LyricSongInput } from "../../plugins/types.js";
+import type { ContentJudgeRealTags } from "../contentJudge/types.js";
+import { judgeAssetIdentity, judgeCoverAsset, judgeLyricAsset } from "../contentJudge/assetJudge.js";
+import { makeArtistAliasMatcher } from "../contentJudge/alias.js";
+import { artistsLooseMatch, tagTitleVariants, titlesLooseEqual } from "../source/audioIdentity.js";
 import { markTagRepairDone } from "./tagRepairMarker.js";
 import { collectCandidates, type FetchTarget } from "./candidates.js";
 import {
@@ -202,10 +213,16 @@ export interface FetchDeps {
   rankCandidates: typeof rankCandidates;
   /** 歌词 provider（价值增值项：拿不到只告警，不让整首歌失败）。 */
   searchLyrics: typeof searchLyrics;
+  /** 歌词 provider（带候选元数据证据，判官 L1 链路使用）。 */
+  searchLyricsWithEvidence: typeof searchLyricsWithEvidence;
   /** 封面 provider（同上；优先用 Candidate.coverUrl，缺了才调它）。 */
   searchCover: typeof searchCover;
+  /** 封面 provider（带候选元数据证据，判官 L1 链路使用）。 */
+  searchCoverWithEvidence: typeof searchCoverWithEvidence;
   /** 元数据 provider（价值增值项：一次调用补齐缺失的轨/碟/年/流派/专辑，拿不到只告警）。 */
   searchMetadata: typeof searchMetadata;
+  /** 元数据 provider（带候选元数据证据，判官 L1 链路使用）。 */
+  searchMetadataWithEvidence: typeof searchMetadataWithEvidence;
   /** 专辑多平台一致判定（本地专辑无法自证时空/占位/纯符号；≥2 平台一致才采用）。 */
   searchAlbumConsensus: typeof searchAlbumConsensus;
   /** 下载尝试台账（PATCH17 / 2026-10-11 定调 B）：窗口内试过即跳过，**永久失效类除外**
@@ -234,8 +251,11 @@ const DEFAULT_DEPS: FetchDeps = {
   ensureDownloadSource,
   rankCandidates,
   searchLyrics,
+  searchLyricsWithEvidence,
   searchCover,
+  searchCoverWithEvidence,
   searchMetadata,
+  searchMetadataWithEvidence,
   searchAlbumConsensus,
   shouldSkipByCooldown,
   lastDownloadAttempt,
@@ -1032,7 +1052,7 @@ export async function runFetchPipeline(opts: RunFetchPipelineOptions): Promise<F
   async function collectExtraTags(
     t: FetchTarget,
     cand: Candidate,
-    base: { title: string; artist?: string; album?: string },
+    anchor: ContentJudgeRealTags,
   ): Promise<{ extra: Partial<SongTags>; builtinSrc: string | null }> {
     const extra: Partial<SongTags> = {};
 
@@ -1043,59 +1063,66 @@ export async function runFetchPipeline(opts: RunFetchPipelineOptions): Promise<F
       if (builtin && !builtinSrc) builtinSrc = providerId;
     };
 
-    // 风格：只认信源声明值（candidates.ts 从 OnlineSongResult.extra 抽取）。
-    if (cand.genre) extra.genre = cand.genre;
+    // 真实标签优先：已有风格不被信源/线上覆盖；缺失时才用信源声明值。
+    if (!anchor.genre && cand.genre) extra.genre = cand.genre;
 
+    // L6：provider 搜索输入使用判官真实标签（不用目标/候选的未核实值）。
     const songInput: LyricSongInput = {
-      title: base.title,
-      artist: base.artist ?? null,
-      album: base.album ?? null,
-      duration: t.durationSec ?? cand.declared?.durationSec ?? null,
+      title: anchor.title,
+      artist: anchor.artist || null,
+      album: anchor.album || null,
+      duration: anchor.durationSec ?? t.durationSec ?? cand.declared?.durationSec ?? null,
       url: cand.url,
       source: cand.platform || cand.pluginId,
     };
 
-    // 歌词：provider 可能并发多插件，套短超时护栏。
-    try {
-      const lyric = await withTimeout(deps.searchLyrics(songInput, { onMatch }), ENRICH_TIMEOUT_MS);
-      if (lyric && lyric.trim()) {
-        // 归属闸门（2026-11-23）：provider 按 id 取回的可能是别的歌，写进文件后很难回收。
-        if (
-          lrcBelongsToSong(
-            lyric,
-            { title: songInput.title, artist: songInput.artist, album: songInput.album, duration: songInput.duration },
-            { strictArtist: true },
-          )
-        ) {
-          extra.lyric = lyric;
-        } else {
-          warnings.push("歌词与曲目不符(已丢弃)");
+    // 歌词：真实标签已有歌词不重复线上拉取；否则 provider 候选必须带证据并通过 L1。
+    if (!anchor.lyric) {
+      try {
+        const hit = await withTimeout(
+          deps.searchLyricsWithEvidence(songInput, {
+            onMatch,
+            validateLyrics: (text, evidence) => judgeLyricAsset(anchor, evidence, text).ok,
+          }),
+          ENRICH_TIMEOUT_MS,
+        );
+        if (hit && judgeLyricAsset(anchor, hit.match, hit.text).ok) {
+          extra.lyric = hit.text;
+        } else if (hit) {
+          warnings.push("歌词未通过判官(已丢弃)");
         }
+      } catch (e) {
+        warnings.push(`歌词获取失败(忽略，不影响入库): ${msgOf(e)}`);
       }
-    } catch (e) {
-      warnings.push(`歌词获取失败(忽略，不影响入库): ${msgOf(e)}`);
     }
 
-    // 封面：优先候选自带；回落 provider；再下载成 Buffer 交给 tagWriter（由它落临时图）。
-    if (cfg.embedCover) {
+    // 封面：真实标签已有封面不重复线上拉取；候选 coverUrl 也必须用候选元数据过 L1。
+    if (cfg.embedCover && !anchor.hasCover) {
       try {
-        let coverUrl = cand.coverUrl;
+        let coverUrl: string | null = null;
+        if (cand.coverUrl) {
+          const candEvidence = {
+            title: cand.title || anchor.title,
+            artist: cand.artist || anchor.artist,
+            album: cand.album || anchor.album || "",
+            durationSec: cand.declared?.durationSec ?? t.durationSec ?? anchor.durationSec ?? undefined,
+            platform: cand.platform || cand.pluginId || undefined,
+            url: cand.coverUrl,
+          };
+          const cv = judgeCoverAsset(anchor, candEvidence);
+          if (cv.ok) coverUrl = cand.coverUrl;
+          else warnings.push(`候选封面未通过判官(${cv.reason}，已丢弃)`);
+        }
         if (!coverUrl) {
-          // 回落 provider 时只采信内置标签来源（严格评分），外置来源的封面不采信：
-          // 实测外置来源按标题松匹配，会把别的歌/别的专辑的封面写进文件。
-          let fallbackBuiltin: boolean | undefined;
-          const u = await withTimeout(
-            deps.searchCover(songInput, {
-              onMatch: (pid, builtin) => {
-                onMatch(pid, builtin);
-                fallbackBuiltin = builtin;
-              },
+          const hit = await withTimeout(
+            deps.searchCoverWithEvidence(songInput, {
+              onMatch,
+              validateCover: (_url, evidence) => judgeCoverAsset(anchor, evidence).ok,
             }),
             ENRICH_TIMEOUT_MS,
           );
-          // 明确来自外置来源（builtin=false）时不采信；未上报来源按历史行为放行。
-          if (u && fallbackBuiltin !== false) coverUrl = u;
-          else if (u) warnings.push("封面来源非内置(不采信)");
+          if (hit && judgeCoverAsset(anchor, hit.match).ok) coverUrl = hit.url;
+          else if (hit) warnings.push("在线封面未通过判官(已丢弃)");
         }
         if (coverUrl) {
           const buf = await fetchCoverBuffer(coverUrl);
@@ -1111,19 +1138,35 @@ export async function runFetchPipeline(opts: RunFetchPipelineOptions): Promise<F
       }
     }
 
-    // 元数据补全：一次调用补齐缺失的轨/年/流派/专辑；只补缺失项，信源声明值优先。
+    // 元数据补全：真实标签缺失时才线上补；候选证据必须通过 L1，只补缺失不覆盖真实值。
     // 碟号（disc）**一律不采集不写入**：成品文件不留 DISCNUMBER/DISCTOTAL（见 tagWriter 文件头【碟号纪律】）。
-    try {
-      const meta = await withTimeout(deps.searchMetadata(songInput, { onMatch }), ENRICH_TIMEOUT_MS);
-      if (meta) {
-        if (!cand.track && meta.track) extra.track = meta.track;
-        if (meta.trackTotal) extra.trackTotal = meta.trackTotal;
-        if (!cand.year && meta.year !== undefined && meta.year !== null) extra.year = meta.year;
-        if (!cand.genre && meta.genre) extra.genre = meta.genre;
-        if (!base.album && meta.album) extra.album = meta.album;
+    const needMeta =
+      !anchor.album ||
+      anchor.trackNo == null ||
+      anchor.trackTotal == null ||
+      anchor.year == null ||
+      !anchor.genre ||
+      (cfg.embedCover && !anchor.hasCover && !extra.cover);
+    if (needMeta) {
+      try {
+        const hit = await withTimeout(
+          deps.searchMetadataWithEvidence(songInput, {
+            onMatch,
+            validateMetadata: (_meta, evidence) => judgeAssetIdentity(anchor, evidence, "metadata").ok,
+          }),
+          ENRICH_TIMEOUT_MS,
+        );
+        const meta = hit?.metadata;
+        if (meta && hit && judgeAssetIdentity(anchor, hit.match, "metadata").ok) {
+          if (meta.trackTotal && anchor.trackTotal == null && !extra.trackTotal) extra.trackTotal = meta.trackTotal;
+          if (meta.track && anchor.trackNo == null && !extra.track) extra.track = meta.track;
+          if (meta.year !== undefined && meta.year !== null && anchor.year == null && !extra.year) extra.year = meta.year;
+          if (meta.genre && !anchor.genre && !extra.genre) extra.genre = meta.genre;
+          if (meta.album && !anchor.album && !extra.album) extra.album = meta.album;
+        }
+      } catch (e) {
+        warnings.push(`标签补全失败(忽略，不影响入库): ${msgOf(e)}`);
       }
-    } catch (e) {
-      warnings.push(`标签补全失败(忽略，不影响入库): ${msgOf(e)}`);
     }
 
     return { extra, builtinSrc };
@@ -1433,14 +1476,14 @@ export async function runFetchPipeline(opts: RunFetchPipelineOptions): Promise<F
       return { kind: "fail", code: "MOVE_FAILED", detail: `下载完成但改名失败: ${msgOf(e)}` };
     }
 
-    // c) 完整性校验 + 内容确定性判官（播放/下载/洗版共用同一套判据）。
+    // c) 完整性校验 + 内容确定性判官（永久开启、无条件执行；播放/下载/洗版共用同一套判据）。
+    let judgeRealTags: ContentJudgeRealTags | undefined;
     try {
       // 转码常开时「全解码」档自动降级 probe：转码本身就是一次完整解码（文件烂了转码
       // 自己会失败），再做全解码纯属重复花销；probe 档的时长对比零额外成本（探针本来
       // 就要做）。产品定调 2026-10-10：完整性只对时长，不花多余钱。
       const effIntegrityLevel: typeof cfg.integrityLevel =
         cfg.transcodeEnabled && cfg.integrityLevel === "decodable" ? "probe" : cfg.integrityLevel;
-      const judgeEnabled = getContentJudgeSettings().enabled;
       const ir = await deps.verifyIntegrity(
         {
           file: cachePath,
@@ -1455,10 +1498,10 @@ export async function runFetchPipeline(opts: RunFetchPipelineOptions): Promise<F
             title: t.title,
             artist: t.artist,
             album: t.album,
-            // 判官开启时由 verifyIntegrity 内的内容确定性判官统一判定身份/时长/码率，
+            // 判官永久开启：由 verifyIntegrity 内的内容确定性判官统一判定身份/时长/码率，
             // 并跳过旧的时长容差对比，避免双重口径。
-            contentJudge: judgeEnabled,
-            skipDuration: judgeEnabled,
+            contentJudge: true,
+            skipDuration: true,
           },
         },
         effIntegrityLevel,
@@ -1471,6 +1514,12 @@ export async function runFetchPipeline(opts: RunFetchPipelineOptions): Promise<F
           detail: ir.warnings.join("; ") || "完整性校验失败",
         };
       }
+      // fail-closed：判官通过必须同时带回真实标签锚点，缺失即拒绝（不退回旧逻辑）。
+      if (!ir.realTags) {
+        cleanup();
+        return { kind: "fail", code: "SOURCE_INVALID", detail: "内容确定性判官未返回真实标签锚点" };
+      }
+      judgeRealTags = ir.realTags;
     } catch (e) {
       cleanup();
       return { kind: "fail", code: codeOf(e, "INTEGRITY_FAILED"), detail: msgOf(e) };
@@ -1584,27 +1633,60 @@ export async function runFetchPipeline(opts: RunFetchPipelineOptions): Promise<F
     //      原地替换（inPlace）语义更强，优先，不受本项影响。
     const losslessGrade = losslessRoutable && isLosslessGradeSource(probed, cfg.quality, upgradeThresholdsOf(cfg));
 
-    // h) 写标签（含增值项：风格 / 歌词 / 封面）。
-    //    title/artist/album 用 let：下方中文字形转换会回写它们，保证**文件名与内嵌标签
-    //    一致**（否则会出现「文件名是繁体、标签已转简体」的割裂）。
-    let title = t.title || cand.title || "Unknown Title";
-    let artist = t.artist || cand.artist;
-    let album = t.album || cand.album;
+    // h) 写标签（含增值项：风格 / 歌词 / 封面）。以判官真实标签为基础（D7）：
+    //    - 标题/歌手：目标已有且判官判定等价（严格/别名/装饰变体）保留目标规范写法，
+    //      目标缺失或 Unknown 才用真实标签；
+    //    - 专辑/专辑艺术家/轨号/总轨数/年份/流派/歌词：真实标签有就用真实值，缺失才补；
+    //    - 写完同步回写 title/artist/album 变量，保证文件名、内嵌标签、入库一致。
+    const real = judgeRealTags!;
+    const targetTitle = String(t.title || "").trim();
+    const targetArtist = String(t.artist || "").trim();
+    const titleEquivalent =
+      !!targetTitle &&
+      !/^unknown(\s*title)?$/i.test(targetTitle) &&
+      (titlesLooseEqual(targetTitle, real.title) ||
+        tagTitleVariants(real.title, targetTitle, real.artist).some((v) => titlesLooseEqual(targetTitle, v)));
+    const artistEquivalent =
+      !!targetArtist &&
+      !/^unknown(\s*artist)?$/i.test(targetArtist) &&
+      artistsLooseMatch(targetArtist, real.artist, makeArtistAliasMatcher());
+    let title = titleEquivalent
+      ? targetTitle
+      : real.title || targetTitle || cand.title || "Unknown Title";
+    let artist = artistEquivalent
+      ? targetArtist
+      : real.artist || targetArtist || cand.artist;
+    // 专辑：真实标签优先；缺失时才回落目标/候选声明值，并清掉占位值（Unknown Album/未知专辑等）。
+    const cleanAlbumFallback = (v: unknown): string => {
+      const s = String(v ?? "").trim();
+      return !s || isUnknownAlbum(s) ? "" : s;
+    };
+    let album = real.album || cleanAlbumFallback(t.album) || cleanAlbumFallback(cand.album);
     const tags: SongTags = {
       title,
       artist,
       album,
-      albumArtist: artist,
-      track: cand.track,
-      year: cand.year,
+      albumArtist: real.albumArtist || artist,
+      track: real.trackNo ?? cand.track,
+      trackTotal: real.trackTotal ?? undefined,
+      year: real.year ?? cand.year,
+      genre: real.genre || undefined,
+      lyric: real.lyric || undefined,
     };
     // 2026-12-17 产品调定：不把「来源/声明音质/源实测音质/取链时间」写进文件备注标签。
     // 这些取链诊断信息只留在任务日志/台账，歌曲信息里也不应出现自造备注。
     // 增值项采集：风格 / 歌词 / 封面。整体 try 兜底，异常只告警（绝不让整首歌失败）。
     let builtinTagSrc: string | null = null;
     try {
-      const extra = await collectExtraTags(t, cand, { title, artist, album });
-      Object.assign(tags, extra.extra);
+      const extra = await collectExtraTags(t, cand, real);
+      // 只补缺失：真实标签优先，缺失才用信源/候选/线上补。
+      if (extra.extra.cover) tags.cover = extra.extra.cover;
+      if (extra.extra.lyric && !tags.lyric) tags.lyric = extra.extra.lyric;
+      if (extra.extra.trackTotal && !tags.trackTotal) tags.trackTotal = extra.extra.trackTotal;
+      if (extra.extra.track && !tags.track) tags.track = extra.extra.track;
+      if (extra.extra.year && !tags.year) tags.year = extra.extra.year;
+      if (extra.extra.genre && !tags.genre) tags.genre = extra.extra.genre;
+      if (extra.extra.album && !tags.album) tags.album = extra.extra.album;
       builtinTagSrc = extra.builtinSrc;
       // 兜底(2026-11):Unknown 的歌手/专辑先用歌词头回填,再用信源搜索结果兜底。
       // 必须放在这里 —— 下面的 title/artist/album 回写与 finalizeFile 的命名模板

@@ -1,8 +1,23 @@
 // ==================== 内容确定性判官：类型与共享契约 ====================
-// 判官被播放（预取/换源/整曲缓冲）、下载、洗版三条链路共用。
-// 这里只放纯类型，避免核心逻辑与配置/插件 manifest 互相循环引用。
+// 判官被在线播放（预取/换源/整曲缓冲）、下载、洗版、标签修复、歌词/封面生命周期共用。
+// 最高原则：判官永久开启不可关闭；全部在线内容信息 fail-closed（宁愿拿不到，不能错误通过）。
 
-export type ContentJudgePurpose = "play" | "download";
+export type ContentJudgePurpose = "play" | "download" | "repair";
+
+/** 从音频实际 metadata 解析出的真实标签（判官通过后供写入/修复/歌词封面锚点使用）。 */
+export interface ContentJudgeRealTags {
+  title: string;
+  artist: string;
+  album: string;
+  albumArtist: string;
+  trackNo: number | null;
+  trackTotal: number | null;
+  year: number | null;
+  genre: string;
+  lyric: string;
+  hasCover: boolean;
+  durationSec: number | null;
+}
 
 export interface ContentJudgeVerdict {
   dead: boolean;
@@ -17,6 +32,8 @@ export interface ContentJudgeVerdict {
   /** reason=identity 时的标签矛盾明细（期望值 vs 音频内嵌标签）。 */
   identity?: { field: "title" | "artist"; expected: string; actual: string };
   detail?: string;
+  /** 判官从音频实际读到的真实标签；判死时仅供诊断，写入链路仅在 dead=false 时使用。 */
+  realTags?: ContentJudgeRealTags;
 }
 
 /** 判官期望曲目身份（标题/歌手用于核对音频内嵌标签；专辑不强制）。 */
@@ -27,12 +44,8 @@ export interface ContentJudgeExpectation {
 }
 
 export interface ContentJudgeSettings {
-  /** 判官总开关：同时作用于播放、下载、洗版。 */
-  enabled: boolean;
-  /** 无标签音频（标题或歌手标签缺任一）是否允许播放；默认 false（判死 tagless）。 */
-  allowTaglessPlayback: boolean;
-  /** 无标签音频（标题或歌手标签缺任一）是否允许下载/洗版；默认 false（判死 tagless）。 */
-  allowTaglessDownload: boolean;
+  /** 歌手别名核对（默认 true；只认 kind='alias'，期望歌手全部命中；关闭只会更严格）。 */
+  allowArtistAlias: boolean;
   /** metadata 真值路径判死线（秒）。 */
   durationDeltaSec: number;
   /** 码率推算路径判死线（秒）。 */

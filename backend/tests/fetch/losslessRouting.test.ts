@@ -109,7 +109,10 @@ function makeDeps(over: Record<string, any> = {}): FetchDeps {
     collectCandidates: (async () => []) as any,
     downloadToFile: defaultDownload as any,
     probeRemoteSize: (async () => null) as any,
-    verifyIntegrity: (async () => ({ ok: true, level: "probe", detail: { bytes: 1000 }, warnings: [] })) as any,
+    verifyIntegrity: (async () => ({
+      ok: true, level: "probe", detail: { bytes: 1000 }, warnings: [],
+      realTags: { title: "Song", artist: "A", album: "Alb", albumArtist: "A", trackNo: null, trackTotal: null, year: null, genre: "", lyric: "", hasCover: false, durationSec: 200 },
+    })) as any,
     // 探针按**落盘文件的扩展名**给容器/体量：.flac → 900kbps（达标）；其余 → 320kbps。
     probeFile: (async (file: string) => {
       const flac = file.endsWith(".flac");
@@ -146,6 +149,9 @@ function makeDeps(over: Record<string, any> = {}): FetchDeps {
     searchLyrics: (async () => null) as any,
     searchCover: (async () => null) as any,
     searchMetadata: (async () => null) as any,
+    searchLyricsWithEvidence: (async () => null) as any,
+    searchCoverWithEvidence: (async () => null) as any,
+    searchMetadataWithEvidence: (async () => null) as any,
     shouldSkipByCooldown: (() => false) as any,
     recordDownloadAttempt: (() => undefined) as any,
   };

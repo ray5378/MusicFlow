@@ -5,10 +5,12 @@
 //   云盘：整文件读进内存 Buffer → 用 memTags 直接重组 metadata → PUT 临时名 → MOVE 覆盖。
 // 全程不落盘（临时文件也不需要），一次只持有一首歌的 Buffer。
 //
-// 判据与本地严格同源（避免两条路漂移）：
-//   - 只修**缺**的：内嵌没有封面/歌词/专辑/歌名/歌手才补，已有值一律不动；
-//   - 专辑优先用 DB 声明值（下载时 provider 写的），DB 也为空才走多平台一致判定；
-//   - 歌词必须过 lrcBelongsToSong（归属 + 内容量≥5 行），不合格宁可不写。
+// 2026-12-26 内容确定性判官全生命周期收口（M6/D8/L7）：
+//   - 整文件写标签前必须 judgeBuffer(..., purpose="repair") 判官通过并拿到 realTags；
+//     判官通过前不得写任何标签/DB/封面；判死/无锚点直接跳过；
+//   - 只有「文件头显示标签齐全 且 DB 也无需补写」的纯读快速路径才不下载整文件；
+//   - 缺失维度用 realTags 判断；已有真实标签不覆盖；DB 标题/歌手只补空，专辑只补空/占位；
+//   - 在线封面/歌词候选必须带证据并通过 L1；专辑封面落盘/回写前必须判官通过。
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { sqlite } from "../../db/index.js";
@@ -18,13 +20,11 @@ import { createLogger } from "../../utils/logger.js";
 const log = createLogger("wdav-repair");
 import { applyTagsVariant, type SongTags } from "./tagWriter.js";
 import { containerOfName, readTags, writeTags, type Container, type MemTags } from "./memTags.js";
-import { lrcBelongsToSong } from "../lyricsMatch.js";
-import { albumIsPlaceholder, coverAllowed, isPlaceholderAlbum, needLyricByFile, writableAlbum } from "./tagTrust.js";
-import { artistAliasMatch } from "../artistAlias.js";
+import { albumIsPlaceholder, isPlaceholderAlbum, needLyricByFile, writableAlbum } from "./tagTrust.js";
 import {
-  searchCover,
-  searchLyrics,
-  searchMetadata,
+  searchCoverWithEvidence,
+  searchLyricsWithEvidence,
+  searchMetadataWithEvidence,
 } from "../../plugins/providers.js";
 import {
   wdavCtxOfSource,
@@ -39,6 +39,10 @@ import {
   wdavTmpNameFor,
 } from "./wdavIO.js";
 import type { FetchConfig } from "./config.js";
+import { judgeBuffer } from "../contentJudge/judge.js";
+import { judgeAssetIdentity, judgeCoverAsset, judgeLyricAsset } from "../contentJudge/assetJudge.js";
+import { rememberRealTags } from "../contentJudge/anchor.js";
+import type { ContentJudgeRealTags } from "../contentJudge/types.js";
 
 export interface WdavRepairRow {
   id: string;
@@ -77,6 +81,18 @@ const none = (note?: string): WdavRepairOutcome => ({
 function dbAlbumOf(raw: string | null | undefined): string {
   const v = String(raw ?? "").trim();
   return isPlaceholderAlbum(v) ? "" : v;
+}
+
+/** 判官通过凭证校验（专辑封面落盘/回写前必须携带）。 */
+function wdavProofOk(proof: unknown): boolean {
+  const p = proof as any;
+  return (
+    !!p &&
+    p.ok === true &&
+    !!p.anchor &&
+    typeof p.anchor.title === "string" &&
+    typeof p.anchor.artist === "string"
+  );
 }
 
 /** 下载封面图（插件会给 URL），上限 8MB，失败返回 null。 */
@@ -125,71 +141,97 @@ export async function repairWebdavSongTags(
   const ctx = wdavCtxOfSource(parts.sourceId);
   if (!ctx) return none("找不到音乐源配置");
 
-  // 1) 先只读头部判断缺不缺（标签都在文件头：MP3=ID3v2，FLAC=metadata blocks）。
-  //    标签齐全就**完全不下载整文件** —— 1000 首的目录能省下几十 GB 流量。
-  let embedded: MemTags;
+  // 1) 快速路径：只读头部；只有「文件头已齐 且 DB 无需补写」才允许不下载整文件直接跳过。
+  //    任何会写标签/DB/封面的路径都必须整文件下载并过判官（见下方）。
+  let headTags: MemTags;
   try {
-    embedded = readTags(await wdavProbeTags(ctx, parts.filePath, container), container);
+    headTags = readTags(await wdavProbeTags(ctx, parts.filePath, container), container);
   } catch (e) {
     return none(`读文件头失败: ${e instanceof Error ? e.message : e}`);
   }
-
   const dbAlbum = dbAlbumOf(row.album);
-  // 专辑占位判定：DB 里的专辑等于歌名（scanner 对"无专辑"文件的兜底写法）⇒ 不可信。
-  // 实测（2026-11-23）：三首被写进「专辑=歌名」的文件，全是这种占位值。
   const dbAlbumIsPlaceholder = albumIsPlaceholder(dbAlbum, row.title);
-  let needCover = !embedded.cover;
-  // 歌词只看文件本身：DB 的 has_lyrics 对云盘经常是脏的（实测 has_lyrics=1 但文件无词、
-  // 同目录也没有 .lrc）——信它会让歌词永远补不上。
-  let needLyric = needLyricByFile(embedded.lyric);
-  let needAlbum = !embedded.album && Boolean(dbAlbum) && !dbAlbumIsPlaceholder;
-  let needTitle = !embedded.title;
-  let needArtist = !embedded.artist;
-  let needMeta = needTitle || needArtist;
-
-  // 2) 需要修才整文件进内存（修复必须重组整个容器），并**用全文再判一次**：
-  //    头部窗口（MP3 tagLen / FLAC 1MB）之外如果还藏着大封面，这里会纠正误判。
-  let buf: Buffer = Buffer.alloc(0);
-  if (needCover || needLyric || needAlbum || needMeta) {
+  let albumCoverPresent = false;
+  if (row.album_id) {
     try {
-      buf = await wdavGetWhole(ctx, parts.filePath);
-    } catch (e) {
-      return none(`下载失败: ${e instanceof Error ? e.message : e}`);
-    }
-    try {
-      embedded = readTags(buf, container);
-    } catch (e) {
-      return none(`解析标签失败: ${e instanceof Error ? e.message : e}`);
-    }
-    needCover = !embedded.cover;
-    needLyric = !embedded.lyric && !row.has_lyrics;
-    needAlbum = !embedded.album && Boolean(dbAlbum);
-    needTitle = !embedded.title;
-    needArtist = !embedded.artist;
-    needMeta = needTitle || needArtist;
-  }
-
-  if (!needCover && !needLyric && !needAlbum && !needMeta) {
-    // 文件其实齐了：只把 DB 的 has_lyrics / 专辑封面补齐（不重写文件）。
-    if (!row.has_lyrics && embedded.lyric) {
-      sqlite
-        .prepare("UPDATE songs SET has_lyrics = 1, updated_at = ? WHERE id = ?")
-        .run(new Date().toISOString(), row.id);
-    }
-    if (row.album_id && embedded.cover) {
       const cur = sqlite.prepare("SELECT cover_art FROM albums WHERE id = ?").get(row.album_id) as
         | { cover_art: string | null }
         | undefined;
-      if (cur && !String(cur.cover_art ?? "").trim()) {
-        const ref = saveAlbumCover(row.album_id, { data: embedded.cover.data, mime: embedded.cover.mime });
-        if (ref) {
-          sqlite
-            .prepare("UPDATE albums SET cover_art = ?, updated_at = ? WHERE id = ?")
-            .run(ref, new Date().toISOString(), row.album_id);
+      albumCoverPresent = !!String(cur?.cover_art ?? "").trim();
+    } catch {
+      albumCoverPresent = false;
+    }
+  }
+  const headAllPresent =
+    !!headTags.cover &&
+    !needLyricByFile(headTags.lyric) &&
+    !!headTags.album &&
+    !!headTags.title &&
+    !!headTags.artist;
+  const dbNoWriteNeeded = !!row.has_lyrics && (!row.album_id || albumCoverPresent);
+  if (headAllPresent && dbNoWriteNeeded) {
+    return none("标签已齐（只读了文件头，未下载整文件）");
+  }
+
+  // 2) 整文件进内存 → 判官（repair 用途）通过并拿到 realTags 之前，不得写任何标签/DB/封面。
+  let buf: Buffer;
+  try {
+    buf = await wdavGetWhole(ctx, parts.filePath);
+  } catch (e) {
+    return none(`下载失败: ${e instanceof Error ? e.message : e}`);
+  }
+  const jv = await judgeBuffer(
+    buf,
+    Number(row.duration) || 0,
+    { title: row.title, artist: row.artist, album: row.album },
+    undefined,
+    "repair",
+  );
+  if (jv.dead || !jv.realTags) {
+    return none(`判官未通过(${jv.reason || "no-real-tags"})`);
+  }
+  const real = jv.realTags;
+  rememberRealTags(row.id, real, "repair");
+  const proof = { ok: true as const, anchor: real };
+
+  let embedded: MemTags;
+  try {
+    embedded = readTags(buf, container);
+  } catch (e) {
+    return none(`解析标签失败: ${e instanceof Error ? e.message : e}`);
+  }
+
+  let needCover = !real.hasCover;
+  let needLyric = needLyricByFile(!!real.lyric);
+  let needAlbum = !real.album && Boolean(dbAlbum) && !dbAlbumIsPlaceholder;
+  let needTitle = !real.title;
+  let needArtist = !real.artist;
+  let needMeta = needTitle || needArtist;
+
+  if (!needCover && !needLyric && !needAlbum && !needMeta) {
+    // 判官通过且文件标签齐：只补 DB 的 has_lyrics / 专辑封面（不重写文件）。
+    try {
+      const now = new Date().toISOString();
+      if (!row.has_lyrics && real.lyric) {
+        sqlite.prepare("UPDATE songs SET has_lyrics = 1, updated_at = ? WHERE id = ?").run(now, row.id);
+      }
+      if (row.album_id && real.hasCover && embedded.cover) {
+        const cur = sqlite.prepare("SELECT cover_art FROM albums WHERE id = ?").get(row.album_id) as
+          | { cover_art: string | null }
+          | undefined;
+        if (cur && !String(cur.cover_art ?? "").trim() && wdavProofOk(proof)) {
+          const ref = saveAlbumCover(row.album_id, { data: embedded.cover.data, mime: embedded.cover.mime });
+          if (ref) {
+            sqlite
+              .prepare("UPDATE albums SET cover_art = ?, updated_at = ? WHERE id = ?")
+              .run(ref, now, row.album_id);
+          }
         }
       }
+    } catch (e) {
+      log.warn(`[wdav-repair] DB 回写失败 song=${row.id}: ${e instanceof Error ? e.message : e}`);
     }
-    return none("标签已齐（只读了文件头，未下载整文件）");
+    return none("标签已齐（判官通过，无需写标签）");
   }
 
   let sd: { source?: string; provider?: string } = {};
@@ -198,11 +240,19 @@ export async function repairWebdavSongTags(
   } catch {
     /* 旧数据无 source_data */
   }
+  // 修复锚点：真实标签优先；无标签修复时用 DB 身份/时长作为允许的锚点（D2/D8）。
+  const repairAnchor: ContentJudgeRealTags = {
+    ...real,
+    title: real.title || String(row.title || "").trim(),
+    artist: real.artist || String(row.artist || "").trim(),
+    album: real.album || dbAlbum,
+    durationSec: real.durationSec ?? (Number(row.duration) > 0 ? Number(row.duration) : null),
+  };
   const songInput = {
-    title: row.title,
-    artist: row.artist,
-    album: row.album,
-    duration: row.duration,
+    title: repairAnchor.title,
+    artist: repairAnchor.artist || null,
+    album: repairAnchor.album || null,
+    duration: repairAnchor.durationSec ?? row.duration,
     url: row.url,
     source: sd.source ?? sd.provider ?? null,
   };
@@ -210,77 +260,55 @@ export async function repairWebdavSongTags(
   const tags: SongTags = {};
   let gotCover: { data: Buffer; mime: string } | null = null;
 
-  // 先拿元数据：它是「这首歌到底是谁的」唯一严格判据（标题精确 + 歌手分词 + 时长闸门），
-  // 也是封面可否采信的前置条件。没有强命中的元数据时，宁可不写封面 ——
-  // 实测：何韵诗《好奇心杀死猫》被写进 SNOW THA PRODUCT 的封面、吴奇隆《思念就像一条河流》
-  // 被写进《追风少年》的封面，都是「只按标题/歌手拿到了别的专辑的图」。
+  // 元数据：候选证据必须对锚点通过 L1；只取缺失的 title/artist（专辑见下方）。
   let meta: { title?: string; artist?: string; album?: string } | null = null;
   if (needCover || needAlbum || needMeta) {
     try {
-      const m = await searchMetadata(songInput as any);
-      if (m) meta = { title: m.title, artist: m.artist, album: m.album };
+      const hit = await searchMetadataWithEvidence(songInput as any, {
+        validateMetadata: (_m, ev) => judgeAssetIdentity(repairAnchor, ev, "metadata").ok,
+      });
+      const m = hit?.metadata;
+      if (m && hit && judgeAssetIdentity(repairAnchor, hit.match, "metadata").ok) {
+        meta = { title: m.title, artist: m.artist, album: m.album };
+      }
     } catch (e) {
       log.warn(`[wdav-repair] 取元数据失败 song=${row.id}: ${e instanceof Error ? e.message : e}`);
     }
   }
-
   const metaAlbum = String(meta?.album ?? "").trim();
 
-  let coverProvider: string | null = null;
-  let builtinCover: boolean | undefined;
   if (needCover) {
-    const coverDecision = coverAllowed({
-      title: row.title,
-      artist: row.artist,
-      dbAlbum,
-      metaAlbum,
-      metaArtist: meta?.artist,
-      coverProvider,
-      builtinCover,
-      aliasMatch: artistAliasMatch,
-    });
-    if (!coverDecision.allowed) {
-      log.warn(
-        `[wdav-repair] 封面跳过(${coverDecision.reason}) song=${row.id} title=${row.title} ` +
-          `meta=${meta ? `${meta.title}/${meta.artist}/${meta.album}` : "null"}`,
-      );
-    } else {
-      try {
-        const coverUrl = await searchCover(songInput as any, {
-          onMatch: (pid: string, builtin: boolean) => {
-            coverProvider = pid;
-            builtinCover = builtin;
-          },
-        });
-        if (coverUrl) gotCover = await fetchImageBytes(coverUrl);
+    try {
+      const hit = await searchCoverWithEvidence(songInput as any, {
+        validateCover: (_url, evidence) => judgeCoverAsset(repairAnchor, evidence).ok,
+      });
+      if (hit && judgeCoverAsset(repairAnchor, hit.match).ok) {
+        gotCover = await fetchImageBytes(hit.url);
         if (gotCover) tags.cover = gotCover.data;
-      } catch (e) {
-        log.warn(`[wdav-repair] 取封面失败 song=${row.id}: ${e instanceof Error ? e.message : e}`);
+      } else if (hit) {
+        log.warn(`[wdav-repair] 封面未通过判官，跳过 song=${row.id} title=${row.title}`);
       }
+    } catch (e) {
+      log.warn(`[wdav-repair] 取封面失败 song=${row.id}: ${e instanceof Error ? e.message : e}`);
     }
   }
 
   if (needLyric) {
     try {
-      const lrc = await searchLyrics(songInput as any);
-      if (
-        lrc &&
-        lrcBelongsToSong(
-          lrc,
-          { title: row.title, artist: row.artist, album: row.album, duration: row.duration },
-          { strictArtist: true },
-        )
-      ) {
-        tags.lyric = lrc;
-      } else if (lrc) {
-        log.warn(`[wdav-repair] 歌词与曲目不符，不写入 song=${row.id} title=${row.title}`);
+      const hit = await searchLyricsWithEvidence(songInput as any, {
+        validateLyrics: (text, evidence) => judgeLyricAsset(repairAnchor, evidence, text).ok,
+      });
+      if (hit && judgeLyricAsset(repairAnchor, hit.match, hit.text).ok) {
+        tags.lyric = hit.text;
+      } else if (hit) {
+        log.warn(`[wdav-repair] 歌词未通过判官，不写入 song=${row.id} title=${row.title}`);
       }
     } catch (e) {
       log.warn(`[wdav-repair] 取歌词失败 song=${row.id}: ${e instanceof Error ? e.message : e}`);
     }
   }
 
-  // 专辑：DB 值可信就用 DB 值，否则用元数据的专辑；**「专辑=歌名」一律不写**（占位值）。
+  // 专辑：DB 值可信就用 DB 值，否则用通过 L1 的元数据专辑；「专辑=歌名」一律不写（占位值）。
   if (needAlbum) {
     const target = writableAlbum({ dbAlbum, metaAlbum, title: row.title });
     if (target) tags.album = target;
@@ -307,7 +335,7 @@ export async function repairWebdavSongTags(
     return { outcome: "unobtainable", cover: false, lyric: false, album: false, meta: false, note: "各来源均未取到" };
   }
 
-  // 5) 内存改标签
+  // 5) 内存改标签（判官已通过）
   let out: Buffer;
   try {
     out = writeTags(buf, container as Container, patch);
@@ -354,18 +382,19 @@ export async function repairWebdavSongTags(
     return { ...none(`替换失败: ${e instanceof Error ? e.message : e}`), outcome: "error" };
   }
 
-  // 7) 回写 DB（只补空白维度，不覆盖既有值）
+  // 7) 回写 DB（判官已通过；只补空白维度，不覆盖既有值）
   try {
     const now = new Date().toISOString();
     if (patch.lyric) {
       sqlite.prepare("UPDATE songs SET has_lyrics = 1, updated_at = ? WHERE id = ?").run(now, row.id);
     }
-    if (patch.album && row.album_id && !String(row.album ?? "").trim()) {
+    // D8：专辑只补空/占位。
+    if (patch.album && (!String(row.album ?? "").trim() || dbAlbumIsPlaceholder)) {
       sqlite
         .prepare("UPDATE songs SET album = ?, updated_at = ? WHERE id = ?")
         .run(String(patch.album), now, row.id);
     }
-    if (gotCover && row.album_id) {
+    if (gotCover && row.album_id && wdavProofOk(proof)) {
       const ref = saveAlbumCover(row.album_id, gotCover);
       if (ref) {
         const cur = sqlite.prepare("SELECT cover_art FROM albums WHERE id = ?").get(row.album_id) as
@@ -378,6 +407,7 @@ export async function repairWebdavSongTags(
         }
       }
     }
+    // D8：标题/歌手只补空。
     if (patch.title || patch.artist) {
       sqlite
         .prepare(

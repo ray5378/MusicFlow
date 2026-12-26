@@ -16,12 +16,12 @@ import { v4 as uuidv4 } from "uuid";
 import { db, sqlite } from "../../../db/index.js";
 import { songs, artists, albums } from "../../../db/schema.js";
 import { eq, inArray, and, isNotNull } from "drizzle-orm";
-import { cacheRemoteCover, copyOnlineCoverToRef } from "../../playlistCover.js";
+import { rememberPendingCover } from "../../contentJudge/anchor.js";
 import { invalidateArtistList } from "../../../utils/artistListCache.js";
 import { translate } from "../../../i18n.js";
 import { getOnlineProvider, getSourcePluginConfig, OnlineSongResult } from "./index.js";
 import { batchConcurrency, interactiveConcurrency, sleepBetweenBatch } from "../../plugin/batchPacer.js";
-import { runCoverBackfill, withCoverLimit } from "../../covers.js";
+import { runCoverBackfill } from "../../covers.js";
 import { createLogger } from "../../../utils/logger.js";
 import { emitImportedSongs } from "./importTriggerHook.js";
 import { newGroupId, normalizeGroupText } from "../../../utils/songGroup.js";
@@ -170,16 +170,15 @@ async function planSongInsert(
   // to a single import call (bounded by distinct covers) and discarded after.
   let coverArt: string | null | undefined;
   if (song.cover) {
-    const memoRef = coverUrls.get(song.cover);
-    if (memoRef) coverArt = copyOnlineCoverToRef(memoRef, songId);
-    if (!coverArt) {
-      const cached = await withCoverLimit(() => cacheRemoteCover(song.cover, songId));
-      if (cached) {
-        coverArt = cached;
-        coverUrls.set(song.cover, cached);
-      }
-      // 封面下载走全局限流(≤2 并发),避免批量匹配时网络洪峰挤占前台请求。
-    }
+    // L9/D15：导入搜索结果封面改为「待验证候选」，不直接缓存/写库；
+    // 等该歌曲首次音频判官通过后，用候选元数据过 L1 再缓存/写库（covers.consumePendingCover）。
+    rememberPendingCover(songId, song.cover, {
+      title: song.name || "",
+      artist: song.artist || "",
+      album: song.album || "",
+      durationSec: song.duration || undefined,
+      platform: providerId,
+    });
   }
 
   // Referer 只在 bilibili 需要;其余 source 的 stream_headers 恒为空对象,直接用常量

@@ -23,7 +23,7 @@ const mm = vi.hoisted(() => ({ duration: 276, bitrate: 0, fail: false }));
 vi.mock("music-metadata", () => ({
   parseBuffer: async () => {
     if (mm.fail) throw new Error("mock parse failure");
-    return { format: { duration: mm.duration, bitrate: mm.bitrate, container: "mp3" }, common: {} };
+    return { format: { duration: mm.duration, bitrate: mm.bitrate, container: "mp3" }, common: { title: "t", artist: "a" } };
   },
 }));
 

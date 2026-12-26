@@ -136,8 +136,8 @@ describe("findFallbackStream 纯 stream 插件跨插件兜底", () => {
     const r = await findFallbackStream("s-lx-bad", "碎碎念", "队长", "", 240, "gmd-like", "kuwo");
     expect(r).toBeNull();
     expect(judgeBuffer).toHaveBeenCalled();
-    // 无标签属软拒绝：不写不可播负缓存，仅 transient 短期退避
-    expect(getCachedPlayability("s-lx-bad")).toBe("transient");
+    // 无标签永久硬拒绝：写不可播负缓存（不再走 transient 软拒绝）
+    expect(getCachedPlayability("s-lx-bad")).toBe("unplayable");
   });
 
   it("② resolveStream 返回空串 → 该跳跳过,整体失败(null)", async () => {

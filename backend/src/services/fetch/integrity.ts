@@ -29,6 +29,7 @@ import { SNIFF_BYTES, readHead, sniffMagic } from "./sniff.js";
 import { type FetchErrorCode } from "./types.js";
 import { getContentJudgeSettings } from "../contentJudge/config.js";
 import { judgeFile } from "../contentJudge/judge.js";
+import type { ContentJudgeRealTags } from "../contentJudge/types.js";
 
 // `sniffMagic` 的历史出口在本模块（取流侧 prefetchCache.ts 与 integrity.test.ts 都从这里
 // import）。实现已下沉到 `sniff.ts`（免得与 probe.ts 形成循环依赖），此处原样再导出，
@@ -52,7 +53,7 @@ export interface IntegrityExpect {
   durationToleranceSec?: number;
   /** 跳过时长对比（内容确定性判官开启时由判官统一按插件配置判时长/码率推算，避免双重口径） */
   skipDuration?: boolean;
-  /** 是否调用内容确定性判官（core-content-judge 插件）；由编排层按插件总开关传入。 */
+  /** @deprecated 判官永久开启不可关闭；字段保留仅为旧调用方兼容，不再影响行为。 */
   contentJudge?: boolean;
   /** 曲目身份（内容判官核对内嵌标签；专辑不强制）。 */
   title?: string;
@@ -81,6 +82,8 @@ export interface IntegrityResult {
   code?: FetchErrorCode;
   detail: IntegrityDetail;
   warnings: string[];
+  /** 内容确定性判官从音频实际 metadata 提取的真实标签（通过时回传，供标签写入/歌词封面锚点使用）。 */
+  realTags?: ContentJudgeRealTags;
 }
 
 /** 嗅探缓冲区大小：足以覆盖 ID3 头后的同步字 / ftyp / fLaC / RIFF。 */
@@ -190,9 +193,33 @@ export async function verifyIntegrity(
       };
     }
   }
-  // ---- ①.5 内容确定性判官（core-content-judge 插件）：播放/下载/洗版共用同一套身份/时长判据 ----
-  if (expect.contentJudge) {
-    // 下载/洗版落盘统一按 download 用途判定（无标签策略读 allowTaglessDownload 开关）。
+  // ---- ①.2 文件头嗅探（挡 HTML/JSON 错误页假成功；先于判官，保留源侧诊断信息）----
+  let head: Buffer;
+  try {
+    head = readHead(file, SNIFF_BYTES);
+  } catch (e) {
+    return {
+      ok: false, level: "magic", code: "INTEGRITY_FAILED",
+      detail, warnings: [...warnings, `读取文件头失败: ${e instanceof Error ? e.message : String(e)}`],
+    };
+  }
+  const sniff = sniffMagic(head);
+  detail.sniff = sniff.kind;
+  if (!sniff.audio) {
+    // 非音频响应体是**源侧**问题（错误页 / 十几字节的失败文本），换链或重试就可能好，
+    // 与「文件残缺」是两回事：用 INTEGRITY_FAILED 会被 attempts.ts 的永久失效白名单
+    // 收进去，于是「源站偶发挂掉」被算成「这首歌死了」，连续两次就被 deadSongPurge
+    // 移出曲库（就是 2026-10-11 那类「歌莫名消失」）。故单开 SOURCE_INVALID。
+    return {
+      ok: false, level: "magic", code: "SOURCE_INVALID",
+      detail, warnings: [...warnings, `文件头不是音频(sniff=${sniff.kind})，源站返回的疑似错误页/非音频内容`],
+    };
+  }
+
+  // ---- ①.5 内容确定性判官（永久开启，无条件执行）：播放/下载/洗版/修复共用同一套身份/时长判据 ----
+  let judgeRealTags: ContentJudgeRealTags | undefined;
+  try {
+    // 下载/洗版落盘统一按 download 用途判定（无标签永久判死，无任何开关放行）。
     const jv = await judgeFile(
       file,
       typeof expect.durationSec === "number" ? expect.durationSec : 0,
@@ -220,32 +247,19 @@ export async function verifyIntegrity(
         ],
       };
     }
-  }
-  if (level === "length") return { ok: true, level, detail, warnings };
-
-  // ---- ② magic：文件头必须是音频（挡 HTML/JSON 错误页这类假成功）----
-  let head: Buffer;
-  try {
-    head = readHead(file, SNIFF_BYTES);
+    judgeRealTags = jv.realTags;
   } catch (e) {
+    // fail-closed：判官异常一律拒绝，不退回旧逻辑。
     return {
-      ok: false, level: "magic", code: "INTEGRITY_FAILED",
-      detail, warnings: [...warnings, `读取文件头失败: ${e instanceof Error ? e.message : String(e)}`],
+      ok: false,
+      level: "probe",
+      code: "SOURCE_INVALID",
+      detail,
+      warnings: [...warnings, `内容确定性判官异常: ${e instanceof Error ? e.message : String(e)}`],
     };
   }
-  const sniff = sniffMagic(head);
-  detail.sniff = sniff.kind;
-  if (!sniff.audio) {
-    // 非音频响应体是**源侧**问题（错误页 / 十几字节的失败文本），换链或重试就可能好，
-    // 与「文件残缺」是两回事：用 INTEGRITY_FAILED 会被 attempts.ts 的永久失效白名单
-    // 收进去，于是「源站偶发挂掉」被算成「这首歌死了」，连续两次就被 deadSongPurge
-    // 移出曲库（就是 2026-10-11 那类「歌莫名消失」）。故单开 SOURCE_INVALID。
-    return {
-      ok: false, level: "magic", code: "SOURCE_INVALID",
-      detail, warnings: [...warnings, `文件头不是音频(sniff=${sniff.kind})，源站返回的疑似错误页/非音频内容`],
-    };
-  }
-  if (level === "magic") return { ok: true, level, detail, warnings };
+  if (level === "length") return { ok: true, level, detail, warnings, realTags: judgeRealTags };
+  if (level === "magic") return { ok: true, level, detail, warnings, realTags: judgeRealTags };
 
   // ---- ③ probe：能解析 + 时长在容差内 ----
   let media;
@@ -280,7 +294,7 @@ export async function verifyIntegrity(
       };
     }
   }
-  if (level === "probe") return { ok: true, level, detail, warnings };
+  if (level === "probe") return { ok: true, level, detail, warnings, realTags: judgeRealTags };
 
   // ---- ④ decodable：ffmpeg 全解码 ----
   const dec = await isDecodable(file);
@@ -294,5 +308,5 @@ export async function verifyIntegrity(
     };
   }
   log.info("完整性校验通过", { file, level, bytes });
-  return { ok: true, level, detail, warnings };
+  return { ok: true, level, detail, warnings, realTags: judgeRealTags };
 }

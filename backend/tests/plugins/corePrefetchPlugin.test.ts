@@ -71,29 +71,27 @@ describe("core-prefetch manifest 与默认配置", () => {
 });
 
 describe("core-content-judge manifest 与默认配置", () => {
-  it("manifest:core 类型 / contentJudge 能力 / 7 个判官配置字段(含无标签开关默认关闭) / 默认 3s-10s", () => {
+  it("manifest:core 类型 / contentJudge 能力 / 5 个判官配置字段(永久开启无总开关、无标签开关已移除、别名开关默认开) / 默认 3s-10s", () => {
     expect(contentJudgeManifest.id).toBe("core-content-judge");
     expect(contentJudgeManifest.type).toBe("core");
     expect(contentJudgeManifest.capabilities).toContain("contentJudge");
     expect(contentJudgeManifest.defaultEnabled).toBe(true);
     const schema = contentJudgeManifest.configSchema;
-    expect(schema).toHaveLength(7);
+    expect(schema).toHaveLength(5);
     const byKey = Object.fromEntries(schema.map((f) => [f.key, f]));
-    expect(byKey.enabled.type).toBe("switch");
-    expect(byKey.enabled.default).toBe(true);
-    expect(byKey.allowTaglessPlayback.type).toBe("switch");
-    expect(byKey.allowTaglessPlayback.default).toBe(false);
-    expect(byKey.allowTaglessPlayback.help).toContain("无标签");
-    expect(byKey.allowTaglessDownload.type).toBe("switch");
-    expect(byKey.allowTaglessDownload.default).toBe(false);
-    expect(byKey.allowTaglessDownload.help).toContain("无标签");
+    // 判官永久开启不可关闭：不存在 enabled / allowTaglessPlayback / allowTaglessDownload 字段
+    expect(byKey.enabled).toBeUndefined();
+    expect(byKey.allowTaglessPlayback).toBeUndefined();
+    expect(byKey.allowTaglessDownload).toBeUndefined();
+    expect(byKey.allowArtistAlias.type).toBe("switch");
+    expect(byKey.allowArtistAlias.default).toBe(true);
+    expect(byKey.allowArtistAlias.help).toContain("别名");
     expect(byKey.durationDeltaSec.default).toBe(3);
     expect(byKey.bitrateDeltaSec.default).toBe(10);
     expect(byKey.minAudioKB.default).toBe(64);
     expect(byKey.precheckWaitMs.default).toBe(3000);
     expect(contentJudgeManifest.i18n?.en?.fields).toBeTruthy();
-    expect(contentJudgeManifest.i18n?.en?.fields?.allowTaglessPlayback).toBeTruthy();
-    expect(contentJudgeManifest.i18n?.en?.fields?.allowTaglessDownload).toBeTruthy();
+    expect(contentJudgeManifest.i18n?.en?.fields?.allowArtistAlias).toBeTruthy();
   });
 
   it("seed 后插件行 enabled=1,config 为空,生效值为 manifest 默认", () => {
@@ -102,9 +100,10 @@ describe("core-content-judge manifest 与默认配置", () => {
     expect(row.enabled).toBe(1);
     expect(JSON.parse(row.config)).toEqual({});
     const s = getContentJudgeSettings();
-    expect(s.enabled).toBe(true);
-    expect(s.allowTaglessPlayback).toBe(false);
-    expect(s.allowTaglessDownload).toBe(false);
+    expect((s as any).enabled).toBeUndefined();
+    expect((s as any).allowTaglessPlayback).toBeUndefined();
+    expect((s as any).allowTaglessDownload).toBeUndefined();
+    expect(s.allowArtistAlias).toBe(true);
     expect(s.durationDeltaSec).toBe(3);
     expect(s.bitrateDeltaSec).toBe(10);
     expect(s.minAudioKB).toBe(64);
@@ -167,14 +166,15 @@ describe("旧 settings 键 prefetch.settings 一次性迁移", () => {
     expect(prefetchCfg.precheckWaitMs).toBeUndefined();
 
     const judgeCfg = JSON.parse(rowOf(CONTENT_JUDGE_PLUGIN_ID).config);
-    expect(judgeCfg.enabled).toBe(false);
+    // 旧 integrityEnabled=false 不再迁移为 enabled（判官永久开启不可关闭）
+    expect(judgeCfg.enabled).toBeUndefined();
     expect(judgeCfg.durationDeltaSec).toBe(30);
     expect(judgeCfg.bitrateDeltaSec).toBe(80);
     expect(judgeCfg.minAudioKB).toBe(2048);
     expect(judgeCfg.precheckWaitMs).toBe(1500);
 
     const js = getContentJudgeSettings();
-    expect(js.enabled).toBe(false);
+    expect((js as any).enabled).toBeUndefined();
     expect(js.durationDeltaSec).toBe(30);
     expect(js.bitrateDeltaSec).toBe(80);
     expect(js.minAudioKB).toBe(2048);
