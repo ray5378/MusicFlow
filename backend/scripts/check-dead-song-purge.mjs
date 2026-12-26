@@ -160,7 +160,12 @@ mustMatch(
 );
 mustMatch(
   ORCH,
-  /偏差超容差 \$\{cfg\.quality\.durationToleranceSec\}s/,
+  /const tolSec = getContentJudgeSettings\(\)\.durationDeltaSec;/,
+  "时长偏差守卫必须保留并统一使用内容确定性判官的 durationDeltaSec（它挡住的是「下到别的版本」）",
+);
+mustMatch(
+  ORCH,
+  /Math\.abs\(pd - t\.durationSec\) > tolSec/,
   "时长偏差守卫必须保留（它挡住的是「下到别的版本」）",
 );
 mustMatch(
