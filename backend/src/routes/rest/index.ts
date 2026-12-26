@@ -361,7 +361,9 @@ function songToChild(s: any, starredSet?: Set<string>, rating?: number): any {
     // Web/online songs cache their cover on the song row (songs.cover_art);
     // local songs rely on the album cover. Prefer the song's own cover so
     // imported platform songs always show artwork.
-    coverArt: s.coverArt ? `so-${s.id}` : resolveAlbumCover(s.albumId),
+    // web/webdav 即使当前无封面也返回 so-<id>：让客户端请求 getCoverArt 触发按需补封面；
+    // local/SMB 仍走专辑封面 ref，避免无谓的在线搜索。
+    coverArt: (s.coverArt || s.type === "web" || s.type === "webdav") ? `so-${s.id}` : resolveAlbumCover(s.albumId),
     size: s.size || 0,
     contentType: s.contentType || "audio/mpeg",
     suffix: s.suffix || "mp3",
@@ -3746,6 +3748,9 @@ restRoutes.get("/getCoverArt", permMiddleware(PERM.COVER_VIEW), async (c) => {
   // 封面 <img> 经 URL ?token= 鉴权(前端 coverUrl 自动附加,与 /rest/stream 一致),
   // OpenSubsonic 规范要求 getCoverArt 鉴权,故保留 COVER_VIEW 门禁:撤销后 403。
   const id = getParam(c, "id") || "";
+  // 兼容裸 song UUID：前端播放条在 coverArt 为空时会回退成裸 songId 请求封面，
+  // 按 so-<id> 同一路径解析并触发按需补封面。
+  const rawSongId = !id.startsWith("so-") && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id) ? id : null;
   const size = Number(getParam(c, "size") || "300") || 300;
   const accept = c.req.header("Accept") || "";
   const wantWebp = accept.toLowerCase().includes("image/webp");
@@ -3791,8 +3796,8 @@ restRoutes.get("/getCoverArt", permMiddleware(PERM.COVER_VIEW), async (c) => {
       coverRef = song?.coverArt || null;
     }
     filePath = resolveCandidates(coverRef);
-  } else if (id.startsWith("so-")) {
-    const song = db.select().from(songs).where(eq(songs.id, id.slice(3))).get();
+  } else if (id.startsWith("so-") || rawSongId) {
+    const song = db.select().from(songs).where(eq(songs.id, id.startsWith("so-") ? id.slice(3) : rawSongId!)).get();
     let coverRef: string | null = null;
     if (song?.albumId) {
       // Prefer album cover; fall back to the song's own cover (web/online songs

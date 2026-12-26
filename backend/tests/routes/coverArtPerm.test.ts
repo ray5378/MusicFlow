@@ -2,15 +2,21 @@
 // the backend opens its SQLite DB at module-load time.
 import "../plugins/_env.js";
 
-import { describe, it, expect, beforeAll } from "vitest";
+import { describe, it, expect, beforeAll, vi } from "vitest";
 import { Hono } from "hono";
 import md5 from "md5";
-import { db, initDatabase, encryptPassword } from "../../src/db/index.js";
+import { db, sqlite, initDatabase, encryptPassword } from "../../src/db/index.js";
 import { users } from "../../src/db/schema.js";
 import { eq } from "drizzle-orm";
 import { authMiddleware } from "../../src/middleware/auth.js";
 import { restRoutes } from "../../src/routes/rest/index.js";
 import { PERM, setUserPermission } from "../../src/services/access.js";
+
+vi.mock("../../src/services/covers.js", async (imp) => {
+  const real: any = await imp();
+  return { ...real, fetchCoverForSong: vi.fn(async () => null) };
+});
+import { fetchCoverForSong } from "../../src/services/covers.js";
 
 // 封面回归(方案B):OpenSubsonic 规范要求 getCoverArt 鉴权,前端封面 <img> 用
 // URL ?token= 携带凭据(与 /rest/stream 一致)。因此:
@@ -97,5 +103,32 @@ describe("getCoverArt 安全防护", () => {
     expect(res.status).toBe(200);
     const ct = (res.headers.get("content-type") || "").toLowerCase();
     expect(ct).toContain("image/"); // 与代理失败一致回落到占位图
+  });
+});
+
+describe("getCoverArt 按需补封面触发", () => {
+  const WEB_ID = "00000000-0000-4000-8000-000000000545";
+  beforeAll(() => {
+    const now = new Date().toISOString();
+    sqlite.prepare("DELETE FROM songs WHERE id = ?").run(WEB_ID);
+    sqlite.prepare(
+      "INSERT INTO songs (id, title, artist, album, duration, path, suffix, type, cover_art, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,NULL,?,?)",
+    ).run(WEB_ID, "在线无封面", "歌手", "专辑", 180, "http://example.invalid/x", "mp3", "web", now, now);
+  });
+
+  it("裸 song UUID 请求按 so- 路径触发按需补封面", async () => {
+    vi.mocked(fetchCoverForSong).mockClear();
+    const res = await app.request(`/rest/getCoverArt?id=${WEB_ID}&size=300&` + authQS("root"));
+    expect(res.status).toBe(200);
+    expect(fetchCoverForSong).toHaveBeenCalledTimes(1);
+    expect((vi.mocked(fetchCoverForSong).mock.calls[0][0] as any).id).toBe(WEB_ID);
+  });
+
+  it("web 歌曲缺封面时 /rest/getSong 返回 so-<id>，让客户端请求 getCoverArt", async () => {
+    const res = await app.request(`/rest/getSong?id=${WEB_ID}&` + authQS("root"));
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as any;
+    const song = body?.["subsonic-response"]?.song || body?.song;
+    expect(song?.coverArt).toBe(`so-${WEB_ID}`);
   });
 });

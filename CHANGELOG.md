@@ -2,6 +2,15 @@
 
 本文件记录各版本的主要变更。版本号遵循语义化版本，仅在打 `vX.Y.Z` tag 时由 CI 构建并发布（产物：Docker 镜像）。
 
+## [5.4.5] - 2026-12-27
+
+### Fix 在线播放按需补封面触发链路
+
+- `songToChild` 对 `web`/`webdav` 歌曲即使当前无封面也返回 `so-<songId>`，让 MA/Subsonic 客户端主动请求 `getCoverArt` 触发按需补封面。
+- `getCoverArt` 兼容裸 song UUID，按 `so-` 同一路径解析并调用 `fetchCoverForSong`（覆盖 Web 前端播放条回退与旧客户端）。
+- 保留 local/SMB 原有专辑封面 ref 逻辑，避免无谓在线搜索；新增路由回归测试覆盖裸 UUID 触发与 `getSong` 返回 `so-`。
+- 定向测试 40 项、`tsc --noEmit`、全量守卫 39 个通过。
+
 ## [5.4.4] - 2026-12-27
 
 ### Fix 修复测试门禁并补发超时调整
