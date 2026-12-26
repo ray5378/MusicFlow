@@ -182,6 +182,28 @@ describe("searchLyrics/searchCover 按优先级取源", () => {
     expect(r).toBe("http://x/b.jpg");
     expect(calls).toEqual(["a", "b"]); // cv-c 未列出
   });
+
+  it("searchLyrics:首源卡住超单源预算 → 跳过并命中后面的快源", async () => {
+    const calls: string[] = [];
+    enablePlugin("ly-slow", ["lyricProvider"], { searchLyrics: async () => { calls.push("slow"); return new Promise(() => {}); } });
+    enablePlugin("ly-fast", ["lyricProvider"], { searchLyrics: async () => { calls.push("fast"); return { lrc: L5("[00:00.00]FAST") }; } });
+    setSetting("lyrics.providerPriority", JSON.stringify(["ly-slow", "ly-fast"]));
+
+    const r = await searchLyrics({ title: "x", artist: "y" });
+    expect(r).toContain("FAST");
+    expect(calls).toEqual(["slow", "fast"]);
+  }, 5000);
+
+  it("searchCover:首源卡住超单源预算 → 跳过并命中后面的快源", async () => {
+    const calls: string[] = [];
+    enablePlugin("cv-slow", ["coverProvider"], { searchCover: async () => { calls.push("slow"); return new Promise(() => {}); } });
+    enablePlugin("cv-fast", ["coverProvider"], { searchCover: async () => { calls.push("fast"); return { url: "http://x/fast.jpg" }; } });
+    setSetting("cover.providerPriority", JSON.stringify(["cv-slow", "cv-fast"]));
+
+    const r = await searchCover({ title: "x", artist: "y" });
+    expect(r).toBe("http://x/fast.jpg");
+    expect(calls).toEqual(["slow", "fast"]);
+  }, 5000);
 });
 
 // ==================== 路由 GET/PUT 兼容 ====================

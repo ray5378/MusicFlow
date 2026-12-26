@@ -125,7 +125,7 @@ const CACHE_TTL = 10 * 60 * 1000; // 10 min
 // 等待挂起的 provider(内置 tag-provider 串行遍历多平台,单个代理请求可挂数秒)。
 // 正常有歌词的响应是 ms 级;让整条请求为坏源等 8s 会占住连接并拖慢前端歌词展示。
 // 同时 providers.ts 增加连续失败熔断(3 次失败冷却 2 分钟),坏源不会被反复等待。
-const ONDEMAND_LYRIC_TIMEOUT_MS = 1_500;
+const ONDEMAND_LYRIC_TIMEOUT_MS = 3_000;
 function withTimeout<T>(p: Promise<T>, ms: number): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const guard = new Promise<never>((_, reject) => {

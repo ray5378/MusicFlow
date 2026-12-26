@@ -24,6 +24,8 @@ export interface CoverSongInput {
   artist?: string | null;
   album?: string | null;
   duration?: number | null;
+  /** 歌曲播放地址：透传给封面源，供 go-music-dl 用 URL 里的 cover 参数走快速路径。 */
+  url?: string | null;
   coverArt?: string | null;
   /** 歌曲来源类型(local / web …)。本地歌曲的"已有封面不覆盖"守卫据此判定。 */
   type?: string | null;
@@ -171,6 +173,7 @@ export async function fetchCoverForSong(song: CoverSongInput, force = false): Pr
       artist: song.artist || undefined,
       album: song.album || undefined,
       duration: song.duration ?? undefined,
+      ...(song.url ? { url: song.url } : {}),
     });
   } catch {
     url = null;

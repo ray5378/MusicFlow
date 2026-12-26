@@ -18,6 +18,7 @@ const H = vi.hoisted(() => ({
   hasProvider: true,
   searchThrows: false,
   searchUrl: null as string | null,
+  searchArgs: null as any,
   cacheReturns: null as string | null,
   resolveThrows: false,
   resolveOk: true,
@@ -29,8 +30,9 @@ vi.mock("../../src/plugins/providers.js", async (imp) => {
   return {
     ...real,
     hasCoverProvider: () => H.hasProvider,
-    searchCover: async () => {
+    searchCover: async (q: any) => {
       H.searchCalls += 1;
+      H.searchArgs = q;
       if (H.searchThrows) throw new Error("provider 502");
       return H.searchUrl;
     },
@@ -75,6 +77,7 @@ beforeEach(() => {
   H.hasProvider = true;
   H.searchThrows = false;
   H.searchUrl = null;
+  H.searchArgs = null;
   H.cacheReturns = null;
   H.resolveThrows = false;
   H.resolveOk = true;
@@ -105,6 +108,14 @@ describe("covers: 本地歌曲专辑封面兜底", () => {
     const ref = await fetchCoverForSong(song);
     expect(ref).toBe("cov-tail-2.jpg");
     expect(H.searchCalls).toBe(1);
+  });
+
+  it("在线搜索透传歌曲 url(供 go-music-dl 走 cover 快速路径)", async () => {
+    H.searchUrl = "https://example.com/remote.jpg";
+    H.cacheReturns = "cov-tail-2.jpg";
+    const song = { id: "cov-tail-2", title: "在线歌", artist: "A", album: "AL", type: "web", url: "http://192.168.10.240:18180/music/download?id=1&cover=http%3A%2F%2Fimg%2Fc.jpg" };
+    await fetchCoverForSong(song);
+    expect(H.searchArgs?.url).toBe(song.url);
   });
 });
 

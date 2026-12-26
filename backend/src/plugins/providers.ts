@@ -189,6 +189,29 @@ export interface LyricsWithEvidence {
 }
 
 /**
+ * 元数据（歌词/封面）provider 单源等待预算。
+ * 某些源（如在线标签聚合）可能 >1.5s 才返回甚至卡住；若不设单源预算，
+ * 会拖死整条按需请求，后面的快速源（如 go-music-dl 直连 URL）永远轮不到。
+ * 超时后跳过该源继续下一个；音频判官链路（注入 validate*）不受此预算影响。
+ */
+const METADATA_PROVIDER_TIMEOUT_MS = 800;
+const PROVIDER_TIMEOUT = Symbol("provider-timeout");
+
+async function awaitProviderWithTimeout<T>(p: Promise<T>, ms: number): Promise<T | typeof PROVIDER_TIMEOUT> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      p,
+      new Promise<typeof PROVIDER_TIMEOUT>((resolve) => {
+        timer = setTimeout(() => resolve(PROVIDER_TIMEOUT), ms);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+/**
  * Search lyrics across enabled lyric providers (first-match-wins), honoring the
  * user's `lyrics.providerPriority` order (falls back to legacy `lyrics.providerId`).
  * 返回文本 + 候选元数据证据；无证据的 provider 结果按未验证跳过。
@@ -206,7 +229,14 @@ export async function searchLyricsWithEvidence(
     }
     const host = hostFor(manifest, impl);
     try {
-      const r = await impl.searchLyrics(host, song);
+      const metadataMode = !opts?.validateLyrics;
+      const r = metadataMode
+        ? await awaitProviderWithTimeout(impl.searchLyrics(host, song), METADATA_PROVIDER_TIMEOUT_MS)
+        : await impl.searchLyrics(host, song);
+      if (r === PROVIDER_TIMEOUT) {
+        log.debug(`provider ${manifest.id} 元数据搜索超时(>${METADATA_PROVIDER_TIMEOUT_MS}ms),跳过继续下一个源`);
+        continue;
+      }
       const text = r ? r.lrc || r.text || "" : "";
       if (text) {
         const evidence = normalizeProviderEvidence(r?.match);
@@ -274,7 +304,14 @@ export async function searchCoverWithEvidence(
     }
     const host = hostFor(manifest, impl);
     try {
-      const r = await impl.searchCover(host, song);
+      const metadataMode = !opts?.validateCover;
+      const r = metadataMode
+        ? await awaitProviderWithTimeout(impl.searchCover(host, song), METADATA_PROVIDER_TIMEOUT_MS)
+        : await impl.searchCover(host, song);
+      if (r === PROVIDER_TIMEOUT) {
+        log.debug(`provider ${manifest.id} 封面搜索超时(>${METADATA_PROVIDER_TIMEOUT_MS}ms),跳过继续下一个源`);
+        continue;
+      }
       if (r && r.url) {
         const evidence = normalizeProviderEvidence(r.match);
         // 判官校验（音频下载/播放链路）：必须带证据并通过注入的校验器。
