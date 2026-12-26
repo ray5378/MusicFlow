@@ -1321,7 +1321,8 @@ describe("host.http 429 退避/告警与超时细分(F4)", () => {
       http("https://api.example.com/c", { method: "GET" }),
     ]);
     const elapsed = Date.now() - t0;
-    expect(elapsed).toBeGreaterThanOrEqual(240);
+    // 定时器与 Date.now 存在 1~2ms 抖动；留 10ms 容差仍能证明串行节流生效。
+    expect(elapsed).toBeGreaterThanOrEqual(230);
   });
 
   it("429 per-host 隔离:其它 host 不受冷却影响,A host 成功才清 A 的退避(2026-12-24)", async () => {

@@ -2,6 +2,14 @@
 
 本文件记录各版本的主要变更。版本号遵循语义化版本，仅在打 `vX.Y.Z` tag 时由 CI 构建并发布（产物：Docker 镜像）。
 
+## [5.4.7] - 2026-12-27
+
+### Fix 修复 CI 定时测试 1ms 抖动并补发主动补封面
+
+- `discoveryHost` 的 `httpMinIntervalMs` 串行节流测试增加 10ms 容差（240→230ms），避免 CI 上 `Date.now`/定时器 1ms 抖动导致发版回滚。
+- 功能与 `5.4.6` 相同：播放链路（歌词请求 / `QueueController.playCurrent`）后端主动补封面，不依赖客户端请求 `getCoverArt`。
+- 定向测试 109 项通过，全量守卫 39 个通过。
+
 ## [5.4.6] - 2026-12-27
 
 ### Fix 后端播放时主动补封面，不依赖客户端 getCoverArt
