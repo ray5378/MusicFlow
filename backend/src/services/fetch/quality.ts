@@ -225,7 +225,7 @@ const NON_STUDIO_PATTERN: RegExp = /(^|[^a-z])(live|remix|acoustic|cover)([^a-z]
  *      → 比特率下限（unknown / 有损档，与档位下限取严者）→ 标题关键词。
  *
  * 时长与目标曲目的确定性判定不在这里做：统一由内置插件「内容确定性判官」的
- * durationDeltaSec（默认 2 秒）在下载/洗版落盘前判定，避免质量门槛另设一套容差。
+ * durationDeltaSec（默认 3 秒）在下载/洗版落盘前判定，避免质量门槛另设一套容差。
  *
  * `opts.tolerateUnknown`：**预筛阶段**开关。信源（尤其聚合源 go-music-dl / lx-source）
  * 常常只给一个 URL，不声明容器/比特率/档位；此时若按「未知即一票否决」处理，会在

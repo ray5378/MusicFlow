@@ -10,17 +10,25 @@
 //   3. 无基准时长（expectedSec <= 0）且无期望标签 → 放行（没有任何可核实的基准）；
 //   4. metadata 解析失败 → dead: unverifiable（fail-closed：音频魔数只证明「像音频」，
 //      不能证明是完整正确的曲目；适配器会先按嗅探 MIME 重试解析，仍失败才判死）；
-//   5. 标签身份矛盾 → dead: identity（标题/歌手强校验；缺标签放行；专辑不强制）；
+//   5. 标签身份矛盾 → dead: identity（标题/歌手强校验；专辑不强制）；
+//      期望标题带版本标注而音频无标题标签 → 仍 dead: identity（版本无法确认，开关也不放行）；
+//      无标签音频（标题或歌手标签缺任一）默认 dead: tagless；仅当对应用途的开关
+//      allowTaglessPlayback（播放）/ allowTaglessDownload（下载/洗版）打开时放行；
 //   6. 能解析出时长且 |actual - expected| > durationDeltaSec → dead: preview；
 //   7. 解析不出时长但有码率 → 按 bytes*8/bitrate 推算，使用独立 bitrateDeltaSec；
 //   8. 有时长基准但既无时长也无码率 → dead: unverifiable（无法核实完整性）。
 
 import { createReadStream, statSync } from "node:fs";
 import { parseBuffer, parseFile, parseStream } from "music-metadata";
-import { checkAudioTagIdentity } from "../source/audioIdentity.js";
+import { checkAudioTagIdentity, fullTagArtist, recoverGbkMojibake } from "../source/audioIdentity.js";
 import { SNIFF_BYTES, readHead, sniffMagic, sniffMimeType } from "../fetch/sniff.js";
 import { getContentJudgeSettings } from "./config.js";
-import type { ContentJudgeExpectation, ContentJudgeSettings, ContentJudgeVerdict } from "./types.js";
+import type {
+  ContentJudgeExpectation,
+  ContentJudgePurpose,
+  ContentJudgeSettings,
+  ContentJudgeVerdict,
+} from "./types.js";
 
 /** 判官配置里的最小文件默认值（KB）与硬地板码率（bytes/sec，32kbps）。 */
 export const CONTENT_JUDGE_MIN_AUDIO_BYTES = 64 * 1024;
@@ -43,14 +51,41 @@ function unverifiable(expectedSec: number): ContentJudgeVerdict {
 }
 
 /**
+ * 无标签策略：音频标题或歌手标签缺任一（为空）即视为「无标签」。
+ * 默认播放/下载都拒绝（dead: tagless）；对应开关打开才放行。
+ * 版本标注无标题标签的 fail-closed 已在 checkAudioTagIdentity 内先判为 identity，不受本开关影响。
+ */
+function taglessPolicyVerdict(
+  actualTitle: string,
+  actualArtist: string,
+  cfg: ContentJudgeSettings,
+  purpose: ContentJudgePurpose,
+  base: ContentJudgeVerdict,
+): ContentJudgeVerdict | null {
+  const hasTitle = !!actualTitle;
+  const hasArtist = !!actualArtist;
+  if (hasTitle && hasArtist) return null;
+  const allow = purpose === "download" ? cfg.allowTaglessDownload : cfg.allowTaglessPlayback;
+  if (allow) return null;
+  const missing = !hasTitle && !hasArtist ? "标题与歌手" : !hasTitle ? "标题" : "歌手";
+  return {
+    ...base,
+    dead: true,
+    reason: "tagless",
+    detail: `音频缺少${missing}标签（无标签音频），当前配置不允许${purpose === "download" ? "下载/洗版" : "播放"}`,
+  };
+}
+
+/**
  * 对一份内容证据做判定（纯判定；Buffer/文件适配器共用）。
- * settings 缺省时读 core-content-judge 插件配置。
+ * settings 缺省时读 core-content-judge 插件配置；purpose 决定无标签策略读哪个开关（默认播放）。
  */
 export async function judgeContentEvidence(
   evidence: ContentJudgeEvidence,
   expectedSec: number,
   want?: ContentJudgeExpectation,
   settings?: ContentJudgeSettings,
+  purpose: ContentJudgePurpose = "play",
 ): Promise<ContentJudgeVerdict> {
   const cfg = settings ?? getContentJudgeSettings();
   const base = dead0(expectedSec);
@@ -74,22 +109,24 @@ export async function judgeContentEvidence(
   const tagExpected = !!(String(want?.title || "").trim() || String(want?.artist || "").trim());
   const tagVerdict = (m: any): ContentJudgeVerdict | null => {
     if (!m || !tagExpected) return null;
-    const r = checkAudioTagIdentity(want || {}, {
-      title: m?.common?.title,
-      artist: m?.common?.artist,
-    });
-    if (r.ok) return null;
-    return {
-      ...base,
-      dead: true,
-      reason: "identity",
-      identity: {
-        field: r.reason === "artist" ? "artist" : "title",
-        expected: r.expected || "",
-        actual: r.actual || "",
-      },
-      detail: r.detail,
-    };
+    const actualTitle = String(recoverGbkMojibake(m?.common?.title) || "").trim();
+    const actualArtist = String(fullTagArtist(m?.common) || "").trim();
+    const r = checkAudioTagIdentity(want || {}, { title: actualTitle, artist: actualArtist });
+    if (!r.ok) {
+      return {
+        ...base,
+        dead: true,
+        reason: "identity",
+        identity: {
+          field: r.reason === "artist" ? "artist" : "title",
+          expected: r.expected || "",
+          actual: r.actual || "",
+        },
+        detail: r.detail,
+      };
+    }
+    // 身份校验通过后再看无标签策略（缺任一身份标签即 tagless，按用途读对应开关）。
+    return taglessPolicyVerdict(actualTitle, actualArtist, cfg, purpose, base);
   };
   if (sizeBytes < minBytes) {
     // 硬算术下界：期望时长连 32kbps 地板都装不下 ⇒ 必然残缺，直接判死。
@@ -146,6 +183,7 @@ export async function judgeBuffer(
   expectedSec: number,
   want?: ContentJudgeExpectation,
   settings?: ContentJudgeSettings,
+  purpose: ContentJudgePurpose = "play",
 ): Promise<ContentJudgeVerdict> {
   const sniff = sniffMagic(buf);
   const mimeType = sniffMimeType(sniff.kind);
@@ -163,11 +201,12 @@ export async function judgeBuffer(
     expectedSec,
     want,
     settings,
+    purpose,
   );
 }
 
 /**
- * 对已落盘文件做内容判定（下载/洗版使用）。
+ * 对已落盘文件做内容判定（下载/洗版使用，默认 purpose=download）。
  * 只读文件头 + stat + metadata，不把整曲加载进内存。
  */
 export async function judgeFile(
@@ -175,6 +214,7 @@ export async function judgeFile(
   expectedSec: number,
   want?: ContentJudgeExpectation,
   settings?: ContentJudgeSettings,
+  purpose: ContentJudgePurpose = "download",
 ): Promise<ContentJudgeVerdict> {
   let sizeBytes = 0;
   let sniff = { kind: "unknown", audio: false };
@@ -211,5 +251,6 @@ export async function judgeFile(
     expectedSec,
     want,
     settings,
+    purpose,
   );
 }

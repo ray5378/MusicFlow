@@ -3593,8 +3593,18 @@ async function driveSongMemFill(fill: MemFill, opts?: FillSourceOpts): Promise<v
 
     // ---- 内容确定性判官(与预取/下载/洗版同一套判据;整首字节已在手里)----
     if (isContentJudgeEnabled()) {
-      const verdict = await judgeBuffer(r.buf, expectedSec > 0 ? expectedSec : 0, want);
+      const verdict = await judgeBuffer(r.buf, expectedSec > 0 ? expectedSec : 0, want, undefined, "play");
       if (verdict.dead) {
+        // 无标签按配置拒绝属于策略拒绝：只让本次播放显式失败，不记不可播负缓存、
+        // 不清库内持久化直链、不登记 URL 冷却（保存插件配置会清空播放侧缓存使开关立即生效）。
+        if (verdict.reason === "tagless") {
+          log.warn(
+            `[membuf] ${fill.songId} 整曲缓冲无标签按配置拒绝（软拒绝：不记不可播负缓存/不清直链/不登记 URL 冷却）` +
+              `${verdict.detail ? ` (${verdict.detail})` : ""} ⇒ 显式失败(客户端跳下一首)`,
+          );
+          bf.abortMemFill(fill, `judge:${verdict.reason}`);
+          return;
+        }
         const actual = verdict.actualSec !== undefined ? ` 实际${Math.round(verdict.actualSec)}s` : "";
         const expected = verdict.expectedSec !== undefined ? ` 期望${Math.round(verdict.expectedSec)}s` : "";
         // 2026-12-25 起按「宁愿拿不到，不允许错误通过」收紧：too-small / unverifiable 等

@@ -18,7 +18,7 @@
 //      地盘，把「慢」误判成「无源」会冤枉好歌）。
 //      ⚠ 唯一例外 = 下面的**完整性判官**：它依据是「整首歌的字节已经抓下来了」这个硬事实，比
 //      PreProbe 的在线探测结论更强 —— 文件头是 HTML/JSON 错误页（假成功）、或实际时长比曲库
-//      基准绝对差超过判死线（默认 2s）/标签身份矛盾（平台试听片段/截断/错歌）。这种歌登记进预取缓存只会害播放器，故判死后写
+//      基准绝对差超过判死线（默认 3s）/标签身份矛盾（平台试听片段/截断/错歌）。这种歌登记进预取缓存只会害播放器，故判死后写
 //      streamFallback 负缓存（复用「无可用源」语义，PreProbe 与播放路径都读它）。
 //
 // ### 内容确定性判官（2026-10-12 用户拍板：差值兜底判「试听/截断片段」）
@@ -30,7 +30,7 @@
 //     档 3 identity  ：`parseBuffer` 读出的标题/歌手标签与期望矛盾 ⇒ 判死（reason=identity；
 //                      缺标签放行，说明性括号宽松等价，版本关键词括号保留并必须一致）；
 //     档 4 duration  ：`parseBuffer` 拿实际时长，与曲库基准（`songs.duration`，队列 item 同源）
-//                      比，**绝对差超过 `durationDeltaSec`（默认 2s）⇒ 判死**；
+//                      比，**绝对差超过 `durationDeltaSec`（默认 3s）⇒ 判死**；
 //     档 5 bitrate   ：duration 缺失（ogg 等）时码率×字节推算实际时长，判死线单独放宽到
 //                      `bitrateDeltaSec`（默认 10s）
 //                      （推算是近似值，VBR/封面/tag 都会偏 —— 宁可漏杀不可误杀）。
@@ -898,12 +898,29 @@ async function doPrefetchInner(songId: string, bucketId: string = DEFAULT_PREFET
     // 依据是「整首字节已在手里」这个硬事实：判死 ⇒ 不登记 + 记无源负缓存 + 换下一个候选。
     if (icfg.enabled) {
       const expectedSec = candidateDurationSec(cand, row);
-      const verdict = await judgeBuffer(r.buf, expectedSec, {
-        title: cand.title ?? row.title ?? "",
-        artist: cand.artist ?? row.artist ?? "",
-        album: cand.album ?? row.album ?? "",
-      });
+      const verdict = await judgeBuffer(
+        r.buf,
+        expectedSec,
+        {
+          title: cand.title ?? row.title ?? "",
+          artist: cand.artist ?? row.artist ?? "",
+          album: cand.album ?? row.album ?? "",
+        },
+        undefined,
+        "play",
+      );
       if (verdict.dead) {
+        // 无标签按配置拒绝属于策略拒绝：只放弃本候选/换下一个源，不记歌曲级不可播负缓存、
+        // 不清库内持久化直链、不登记 URL 冷却（保存插件配置会清空播放侧缓存使开关立即生效）。
+        if (verdict.reason === "tagless") {
+          evaluatedIds.add(cand.id);
+          discardMemFill(fill, `judge:${verdict.reason}`);
+          log.info(
+            `[prefetch] ${songId} cand=${cand.id} 无标签按配置拒绝（软拒绝：不记不可播负缓存/不清直链/不登记 URL 冷却）` +
+              `${verdict.detail ? ` (${verdict.detail})` : ""} ⇒ 换下一个候选`,
+          );
+          return "dead";
+        }
         evaluatedIds.add(cand.id);
         const act = verdict.actualSec !== undefined ? ` 实际${Math.round(verdict.actualSec)}s` : "";
         const exp = verdict.expectedSec !== undefined ? ` 期望${Math.round(verdict.expectedSec)}s` : "";
@@ -1076,6 +1093,19 @@ function candidateDurationSec(cand: any, queueRow: any): number {
     if (d > 0) return d;
   }
   return 0;
+}
+
+/**
+ * 清空预取内存索引/桶队列（插件配置保存后让无标签开关立即生效用）。
+ * 不取消在途下载（其落地后若已无桶引用会被回收，不再被索引）；running 计数由在途任务
+ * 自己的 finally 递减，不能在这里清零。
+ */
+export function clearPrefetchCache(): void {
+  bySong.clear();
+  alias.clear();
+  pendingRelease.clear();
+  buckets.clear();
+  lastServedBucket = null;
 }
 
 // ---------------- 测试用 ----------------

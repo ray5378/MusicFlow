@@ -52,6 +52,7 @@ import { pruneUndeclaredPluginPlaylists } from "../../services/smartShuffle/user
 import { pruneOrphanSnapshots } from "../../services/smartShuffle/snapshots.js";
 import { SMART_SHUFFLE_PLUGIN_ID } from "../../services/smartShuffle/constants.js";
 import { toLogicalPlaylistId } from "../../services/smartShuffle/identity.js";
+import { CONTENT_JUDGE_PLUGIN_ID } from "../../services/plugin/core/contentJudge.js";
 import { createLogger } from "../../utils/logger.js";
 
 function isSmartShuffleRow(p: { id?: string | null; name?: string | null }): boolean {
@@ -77,6 +78,20 @@ function configDefaultsFromManifest(manifest: any): Record<string, any> {
   }
   if (!("baseUrl" in cfg)) cfg.baseUrl = "";
   return cfg;
+}
+
+/** 内容判官配置变更（如无标签允许播放/下载开关）后清空播放侧缓存，让新策略立即生效：
+ *  换源/可播负缓存与 URL 冷却（streamFallback）+ 预取内存索引/桶队列（prefetchCache）。
+ *  懒加载避免路由模块加载期拉起预取/换源依赖。 */
+async function clearPlaybackCachesForContentJudge(): Promise<void> {
+  try {
+    const sf = await import("../../services/source/online/streamFallback.js");
+    sf.clearStreamFallbackCache();
+  } catch { /* 清缓存失败不影响配置保存 */ }
+  try {
+    const pc = await import("../../services/source/prefetchCache.js");
+    pc.clearPrefetchCache();
+  } catch { /* 清缓存失败不影响配置保存 */ }
 }
 
 export function registerPlugins(app: Hono): void {
@@ -160,6 +175,13 @@ app.put("/v1/plugins/:id", adminMiddleware, async (c) => {
   // 插件配置变更(如 go-music-dl 勾选/取消「关闭首页推荐」、改首页平台或数量)后
   // 立即清空平台精选聚合缓存,避免首页继续命中旧的 5min 缓存/pending 占位。
   if (body.config !== undefined) clearRecommendCache();
+  // 内容判官配置变更（无标签允许播放/下载开关等）:清空播放侧缓存，避免旧的正/负缓存让开关不生效。
+  if (
+    body.config !== undefined &&
+    (p.id === CONTENT_JUDGE_PLUGIN_ID || p.name === CONTENT_JUDGE_PLUGIN_ID)
+  ) {
+    await clearPlaybackCachesForContentJudge();
+  }
   // 并行开关实时联动:该插件参与批量任务队列 && 「允许并行执行」切换
   // → 同步批量并发上限(register/unregisterBatchWorker 幂等,无需重启,重复保存不重复计)。
   // 内置与外置、声明与否 longRunning 一律按批量能力(isBatchCapable)纳入。
@@ -211,7 +233,7 @@ app.put("/v1/plugins/:id", adminMiddleware, async (c) => {
 // 内置默认值(如 lx-source 的内置音源列表)即时生效——升级只同步 manifest/version,
 // 不覆盖用户 config(见 syncPluginRowAfterInstall),旧实例因此一直停在旧默认。
 // 权限:adminMiddleware;无 configSchema 的插件返回 400;不改动 enabled/version。
-app.put("/v1/plugins/:id/reset-config", adminMiddleware, (c) => {
+app.put("/v1/plugins/:id/reset-config", adminMiddleware, async (c) => {
   const p = db.select().from(plugins).where(eq(plugins.id, c.req.param("id")!)).get();
   if (!p) return c.json(apiError(BusinessErrorCode.NOT_FOUND, "errors.plugin.notFound"), 404);
   let manifest: any = {};
@@ -232,6 +254,9 @@ app.put("/v1/plugins/:id/reset-config", adminMiddleware, (c) => {
     smartShuffleAdmin.recomputeRetentionAndCleanup();
   }
   clearRecommendCache();
+  if (p.id === CONTENT_JUDGE_PLUGIN_ID || p.name === CONTENT_JUDGE_PLUGIN_ID) {
+    await clearPlaybackCachesForContentJudge();
+  }
   return c.json({ success: true, config: fresh });
 });
 

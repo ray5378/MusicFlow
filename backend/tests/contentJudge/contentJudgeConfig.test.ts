@@ -49,14 +49,43 @@ afterEach(() => {
 });
 
 describe("contentJudgeConfig 读优先级与钳制(core-content-judge 插件配置)", () => {
-  it("① 无插件行:回落模块默认(判官开 / 8s / 15s / 64KB / 3000ms)", () => {
+  it("① 无插件行:回落模块默认(判官开 / 3s / 10s / 64KB / 3000ms)", () => {
     const s = getContentJudgeSettings();
     expect(s.enabled).toBe(true);
-    expect(s.durationDeltaSec).toBe(2);
+    expect(s.durationDeltaSec).toBe(3);
     expect(s.bitrateDeltaSec).toBe(10);
     expect(s.minAudioKB).toBe(64);
     expect(s.precheckWaitMs).toBe(3000);
+    expect(s.allowTaglessPlayback).toBe(false);
+    expect(s.allowTaglessDownload).toBe(false);
     expect(isContentJudgeEnabled()).toBe(true);
+  });
+
+  it("⑩ 无标签开关默认关闭；可独立保存/合并/重置；非布尔值忽略", () => {
+    const def = getContentJudgeSettings();
+    expect(def.allowTaglessPlayback).toBe(false);
+    expect(def.allowTaglessDownload).toBe(false);
+
+    const playOn = setContentJudgeSettings({ allowTaglessPlayback: true });
+    expect(playOn.allowTaglessPlayback).toBe(true);
+    expect(playOn.allowTaglessDownload).toBe(false);
+
+    const downloadOn = setContentJudgeSettings({ allowTaglessDownload: true });
+    expect(downloadOn.allowTaglessPlayback).toBe(true);
+    expect(downloadOn.allowTaglessDownload).toBe(true);
+
+    // 非布尔值不生效（保持现值）
+    const ignored = setContentJudgeSettings({ allowTaglessPlayback: "yes", allowTaglessDownload: 0 });
+    expect(ignored.allowTaglessPlayback).toBe(true);
+    expect(ignored.allowTaglessDownload).toBe(true);
+
+    const stored = JSON.parse(pluginRow()!.config);
+    expect(stored.allowTaglessPlayback).toBe(true);
+    expect(stored.allowTaglessDownload).toBe(true);
+
+    const reset = resetContentJudgeSettings();
+    expect(reset.allowTaglessPlayback).toBe(false);
+    expect(reset.allowTaglessDownload).toBe(false);
   });
 
   it("② 无配置时 env 兜底:判官三项 env 生效", () => {
@@ -109,16 +138,16 @@ describe("contentJudgeConfig 读优先级与钳制(core-content-judge 插件配�
     writePluginConfig({ integrityEnabled: false, integrityDeltaSec: 25, integrityBitrateDeltaSec: 70 });
     const s = getContentJudgeSettings();
     expect(s.enabled).toBe(true);
-    expect(s.durationDeltaSec).toBe(2);
+    expect(s.durationDeltaSec).toBe(3);
     expect(s.bitrateDeltaSec).toBe(10);
   });
 
   it("⑦ 坏 JSON / 非数值字段不坏包", () => {
     writePluginConfig("{not-json");
-    expect(getContentJudgeSettings().durationDeltaSec).toBe(2);
+    expect(getContentJudgeSettings().durationDeltaSec).toBe(3);
     writePluginConfig(JSON.stringify({ durationDeltaSec: "abc", minAudioKB: 128 }));
     const s = getContentJudgeSettings();
-    expect(s.durationDeltaSec).toBe(2);
+    expect(s.durationDeltaSec).toBe(3);
     expect(s.minAudioKB).toBe(128);
   });
 
@@ -130,12 +159,12 @@ describe("contentJudgeConfig 读优先级与钳制(core-content-judge 插件配�
     expect(JSON.parse(pluginRow()!.config)).toEqual({});
   });
 
-  it("⑨ 范围规格表自洽:min ≤ def ≤ max(新默认 8/15/64/3000)", () => {
+  it("⑨ 范围规格表自洽:min ≤ def ≤ max(新默认 3/10/64/3000)", () => {
     for (const [k, spec] of Object.entries(CONTENT_JUDGE_NUM_SPECS)) {
       expect(spec.min, k).toBeLessThanOrEqual(spec.def);
       expect(spec.def, k).toBeLessThanOrEqual(spec.max);
     }
-    expect(CONTENT_JUDGE_NUM_SPECS.durationDeltaSec.def).toBe(2);
+    expect(CONTENT_JUDGE_NUM_SPECS.durationDeltaSec.def).toBe(3);
     expect(CONTENT_JUDGE_NUM_SPECS.bitrateDeltaSec.def).toBe(10);
     expect(CONTENT_JUDGE_NUM_SPECS.minAudioKB.def).toBe(64);
     expect(CONTENT_JUDGE_NUM_SPECS.precheckWaitMs.def).toBe(3000);

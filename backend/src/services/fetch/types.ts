@@ -211,7 +211,7 @@ export const DEFAULT_QUALITY_CONFIG: QualityConfig = {
   minDurationSec: 30,
   maxDurationSec: 900,
   // 时长确定性不再由质量门槛单独设容差（原 durationToleranceSec 已清理）：
-  // 统一由内置插件「内容确定性判官」的 durationDeltaSec（默认 2 秒）判定。
+  // 统一由内置插件「内容确定性判官」的 durationDeltaSec（默认 3 秒）判定。
   excludeTitleKeywords: ["试听", "铃声", "片段", "DJ版", "串烧", "伴奏", "清唱", "广场舞"],
   preferStudioVersion: true,
   fakeLosslessEncoderHints: ["Lavc", "LAME", "Fraunhofer"],

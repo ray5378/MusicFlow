@@ -28,9 +28,9 @@ interface NumSpec {
 
 /** 数值字段取值范围/默认/env 兜底；与 manifest.configSchema 保持同值。 */
 export const CONTENT_JUDGE_NUM_SPECS: Record<string, NumSpec> = {
-  // 2026-12-25 用户拍板：判官时长绝对差默认值——元数据 8→2 秒，码率推算 15→10 秒。
+  // 2026-12-26 用户拍板：判官时长绝对差默认值——元数据 2→3 秒，码率推算保持 10 秒。
   durationDeltaSec: {
-    min: 1, max: 600, def: 2, int: true,
+    min: 1, max: 600, def: 3, int: true,
     env: "PREFETCH_INTEGRITY_DELTA_SEC",
   },
   bitrateDeltaSec: {
@@ -84,7 +84,15 @@ export function getContentJudgeSettings(): ContentJudgeSettings {
   const enabled = typeof saved.enabled === "boolean"
     ? saved.enabled
     : process.env.PREFETCH_INTEGRITY_OFF !== "1";
-  return { ...(out as unknown as ContentJudgeSettings), enabled };
+  // 无标签开关：老配置/未保存过该字段 ⇒ 默认关闭（false），缺任一身份标签即判死 tagless。
+  const allowTaglessPlayback = saved.allowTaglessPlayback === true;
+  const allowTaglessDownload = saved.allowTaglessDownload === true;
+  return {
+    ...(out as unknown as ContentJudgeSettings),
+    enabled,
+    allowTaglessPlayback,
+    allowTaglessDownload,
+  };
 }
 
 /** 判官总开关快捷读取（播放/下载/洗版热路径使用）。 */
@@ -128,21 +136,23 @@ function writeContentJudgePluginConfig(config: Record<string, unknown>): void {
  * 返回实际生效的全量配置。
  */
 export function setContentJudgeSettings(patch: unknown): ContentJudgeSettings {
-  const cur = getContentJudgeSettings();
   const p = (patch && typeof patch === "object" ? (patch as Record<string, unknown>) : {}) as Record<string, unknown>;
-  const next: ContentJudgeSettings = { ...cur };
-  if (typeof p.enabled === "boolean") next.enabled = p.enabled;
+  // 只落库本次显式提供的字段（未提供的字段继续走 env/默认兜底；插件页保存会带全量字段）。
+  const storedPatch: Record<string, unknown> = {};
+  if (typeof p.enabled === "boolean") storedPatch.enabled = p.enabled;
+  if (typeof p.allowTaglessPlayback === "boolean") storedPatch.allowTaglessPlayback = p.allowTaglessPlayback;
+  if (typeof p.allowTaglessDownload === "boolean") storedPatch.allowTaglessDownload = p.allowTaglessDownload;
   for (const [key, spec] of Object.entries(CONTENT_JUDGE_NUM_SPECS)) {
     if (!(key in p)) continue;
     const n = Number((p as Record<string, unknown>)[key]);
     if (!Number.isFinite(n)) continue;
-    (next as unknown as Record<string, unknown>)[key] = clamp(n, spec);
+    storedPatch[key] = clamp(n, spec);
   }
   // 保留插件 config 里可能存在的其它字段（未来字段向前兼容）。
   let stored: Record<string, unknown> = {};
   const rawCfg = getPluginConfig(CONTENT_JUDGE_PLUGIN_ID);
   if (rawCfg && typeof rawCfg === "object" && !Array.isArray(rawCfg)) stored = rawCfg;
-  writeContentJudgePluginConfig({ ...stored, ...next });
+  writeContentJudgePluginConfig({ ...stored, ...storedPatch });
   return getContentJudgeSettings();
 }
 

@@ -71,21 +71,29 @@ describe("core-prefetch manifest 与默认配置", () => {
 });
 
 describe("core-content-judge manifest 与默认配置", () => {
-  it("manifest:core 类型 / contentJudge 能力 / 5 个判官配置字段 / 默认 8s-15s", () => {
+  it("manifest:core 类型 / contentJudge 能力 / 7 个判官配置字段(含无标签开关默认关闭) / 默认 3s-10s", () => {
     expect(contentJudgeManifest.id).toBe("core-content-judge");
     expect(contentJudgeManifest.type).toBe("core");
     expect(contentJudgeManifest.capabilities).toContain("contentJudge");
     expect(contentJudgeManifest.defaultEnabled).toBe(true);
     const schema = contentJudgeManifest.configSchema;
-    expect(schema).toHaveLength(5);
+    expect(schema).toHaveLength(7);
     const byKey = Object.fromEntries(schema.map((f) => [f.key, f]));
     expect(byKey.enabled.type).toBe("switch");
     expect(byKey.enabled.default).toBe(true);
-    expect(byKey.durationDeltaSec.default).toBe(2);
+    expect(byKey.allowTaglessPlayback.type).toBe("switch");
+    expect(byKey.allowTaglessPlayback.default).toBe(false);
+    expect(byKey.allowTaglessPlayback.help).toContain("无标签");
+    expect(byKey.allowTaglessDownload.type).toBe("switch");
+    expect(byKey.allowTaglessDownload.default).toBe(false);
+    expect(byKey.allowTaglessDownload.help).toContain("无标签");
+    expect(byKey.durationDeltaSec.default).toBe(3);
     expect(byKey.bitrateDeltaSec.default).toBe(10);
     expect(byKey.minAudioKB.default).toBe(64);
     expect(byKey.precheckWaitMs.default).toBe(3000);
     expect(contentJudgeManifest.i18n?.en?.fields).toBeTruthy();
+    expect(contentJudgeManifest.i18n?.en?.fields?.allowTaglessPlayback).toBeTruthy();
+    expect(contentJudgeManifest.i18n?.en?.fields?.allowTaglessDownload).toBeTruthy();
   });
 
   it("seed 后插件行 enabled=1,config 为空,生效值为 manifest 默认", () => {
@@ -95,7 +103,9 @@ describe("core-content-judge manifest 与默认配置", () => {
     expect(JSON.parse(row.config)).toEqual({});
     const s = getContentJudgeSettings();
     expect(s.enabled).toBe(true);
-    expect(s.durationDeltaSec).toBe(2);
+    expect(s.allowTaglessPlayback).toBe(false);
+    expect(s.allowTaglessDownload).toBe(false);
+    expect(s.durationDeltaSec).toBe(3);
     expect(s.bitrateDeltaSec).toBe(10);
     expect(s.minAudioKB).toBe(64);
     expect(s.precheckWaitMs).toBe(3000);
@@ -200,11 +210,11 @@ describe("旧 settings 键 prefetch.settings 一次性迁移", () => {
     db.delete(plugins).where(eq(plugins.name, CONTENT_JUDGE_PLUGIN_ID)).run();
     seedPluginRows();
     const eff = getContentJudgeSettings();
-    expect(eff.durationDeltaSec).toBe(2);
+    expect(eff.durationDeltaSec).toBe(3);
     expect(eff.bitrateDeltaSec).toBe(10);
   });
 
-  it("旧 settings 坏 JSON ⇒ 忽略,保持插件默认(8/15),仍写迁移标记", () => {
+  it("旧 settings 坏 JSON ⇒ 忽略,保持插件默认(3/10),仍写迁移标记", () => {
     sqlite
       .prepare("INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES (?,?,?)")
       .run(LEGACY_KEY, "{bad-json", new Date().toISOString());
@@ -212,7 +222,7 @@ describe("旧 settings 键 prefetch.settings 一次性迁移", () => {
     invalidatePluginCatalog();
     seedPluginRows();
     const eff = getContentJudgeSettings();
-    expect(eff.durationDeltaSec).toBe(2);
+    expect(eff.durationDeltaSec).toBe(3);
     expect(eff.bitrateDeltaSec).toBe(10);
     expect((sqlite.prepare("SELECT value FROM settings WHERE key = ?").get(JUDGE_FLAG_KEY) as any)?.value).toBe("1");
   });

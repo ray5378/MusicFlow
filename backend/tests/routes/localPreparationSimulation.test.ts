@@ -1,7 +1,7 @@
 // 模拟验证：/v1/stream/probe prepare 走真实 prefetchCache 字节预取 + 完整性判官。
 import "../plugins/_env.js";
 
-import { describe, it, expect, beforeAll, beforeEach, vi } from "vitest";
+import { describe, it, expect, beforeAll, afterAll, beforeEach, vi } from "vitest";
 import { Hono } from "hono";
 
 const f = vi.hoisted(() => ({
@@ -30,6 +30,10 @@ import {
   releasePrefetchBucket,
   resetPrefetchForTest,
 } from "../../src/services/source/prefetchCache.js";
+import {
+  resetContentJudgeSettings,
+  setContentJudgeSettings,
+} from "../../src/services/contentJudge/config.js";
 
 const app = new Hono();
 app.use("/v1/*", authMiddleware);
@@ -78,6 +82,9 @@ async function waitFor(cond: () => boolean, ms = 3000): Promise<void> {
 beforeAll(() => {
   if (!process.env.APP_VERSION) process.env.APP_VERSION = "1.0.0";
   initDatabase();
+  // 本文件 mock 音频无标签；准备机制用例默认允许无标签播放（无标签默认拒绝在判官单测覆盖）。
+  resetContentJudgeSettings();
+  setContentJudgeSettings({ allowTaglessPlayback: true });
   bindLoopbackBase(() => "http://127.0.0.1:1");
   db.insert(users)
     .values({
@@ -91,6 +98,10 @@ beforeAll(() => {
       type: "web", url: "https://sim.local/a.flac", cachePath: null, duration: 200, suffix: "flac",
     })
     .run();
+});
+
+afterAll(() => {
+  resetContentJudgeSettings();
 });
 
 beforeEach(() => {

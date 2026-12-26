@@ -30,6 +30,10 @@ import {
 } from "../../../src/services/source/online/streamFallback.js";
 import { prefetchHit, resetPrefetchForTest } from "../../../src/services/source/prefetchCache.js";
 import { resetMemStreamsForTest } from "../../../src/services/source/bufferedFetch.js";
+import {
+  resetContentJudgeSettings,
+  setContentJudgeSettings,
+} from "../../../src/services/contentJudge/config.js";
 
 const PROVIDER = "cg-test-provider";
 
@@ -47,6 +51,9 @@ vi.mock("music-metadata", () => ({
     }
     if (buf.includes("TINYAUDIO")) {
       return { format: { duration: 275, bitrate: 128000, container: "flac" }, common: { title: "恋人", artist: "李荣浩", album: "黑马" } };
+    }
+    if (buf.includes("TAGLESSAUDIO")) {
+      return { format: { duration: 275, bitrate: 128000, container: "flac" }, common: {} };
     }
     throw new Error("not audio");
   },
@@ -114,6 +121,7 @@ afterEach(() => {
   clearStreamFallbackCache();
   resetPrefetchForTest();
   resetMemStreamsForTest();
+  resetContentJudgeSettings();
   fetchCalls.length = 0;
   sqlite.exec("DELETE FROM songs;");
 });
@@ -139,8 +147,29 @@ function stubFetchByMarker(): void {
 const CAND_WRONG = { id: "c-wrong", name: "恋人", artist: "李荣浩", album: "黑马", duration: 275, source: "kugou", marker: "WRONGAUDIO" };
 const CAND_WRONG_TAG = { id: "c-wrongtag", name: "恋人", artist: "李荣浩", album: "黑马", duration: 275, source: "kugou", marker: "WRONGTAG" };
 const CAND_GOOD = { id: "c-good", name: "恋人", artist: "李荣浩", album: "黑马", duration: 275, source: "netease", marker: "GOODAUDIO" };
+const CAND_TAGLESS = { id: "c-tagless", name: "恋人", artist: "李荣浩", album: "黑马", duration: 275, source: "netease", marker: "TAGLESSAUDIO" };
 
 describe("换源内容身份闸门", () => {
+  it("无标签候选默认拒绝(软拒绝：不记 URL 冷却/不清库直链/不标不可播)，打开播放开关后放行", async () => {
+    const u = "http://gm/TAGLESSAUDIO?id=c-tagless";
+    seedSong("cg-tagless", { url: u });
+    candidates = [CAND_TAGLESS];
+    stubFetchByMarker();
+    resetContentJudgeSettings(); // 默认两个无标签开关都关
+    const hit = await findFallbackStream("cg-tagless", "恋人", "李荣浩", "黑马", 275, PROVIDER, "qq");
+    expect(hit).toBeNull();
+    expect(isUrlInCooldown(u)).toBe(false); // 不登记 URL 冷却
+    expect(getCachedPlayability("cg-tagless")).not.toBe("unplayable"); // 不写 2h 不可播负缓存
+    const row = db.select().from(songs).where(eq(songs.id, "cg-tagless")).get() as any;
+    expect(row?.url).toBe(u); // 不清库内持久化直链
+
+    // 打开播放开关 + 清播放侧缓存（保存插件配置时的真实动作）⇒ 同一候选立即可用
+    setContentJudgeSettings({ allowTaglessPlayback: true });
+    clearStreamFallbackCache();
+    const hit2 = await findFallbackStream("cg-tagless", "恋人", "李荣浩", "黑马", 275, PROVIDER, "qq");
+    expect(hit2).toEqual({ url: u, source: "netease" });
+  });
+
   it("首个候选内容不符(时长/标签矛盾) ⇒ 拒绝并继续,命中下一个合格候选", async () => {
     seedSong("cg-1");
     candidates = [CAND_WRONG, CAND_GOOD];

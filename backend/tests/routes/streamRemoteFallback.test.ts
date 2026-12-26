@@ -31,6 +31,10 @@ import { generateToken } from "../../src/utils/auth.js";
 import { setRuntimePort } from "../../src/services/source/loopbackStream.js";
 import { clearStreamFallbackCache } from "../../src/services/source/online/streamFallback.js";
 import { resolveFfmpeg } from "../../src/services/transcode.js";
+import {
+  resetContentJudgeSettings,
+  setContentJudgeSettings,
+} from "../../src/services/contentJudge/config.js";
 
 // 带鉴权的 app 用于客户端请求；回环 token 是 ffmpeg 匿名来取的，另起一个不带鉴权的
 // app 做真实监听（与生产里 DLNA 路由不带鉴权一致）。
@@ -61,6 +65,7 @@ const upstreamHits: string[] = [];
 let upstreamServer: http.Server;
 let upstreamPort = 0;
 let mp3Body: Buffer;
+let mp3LiveBody: Buffer;
 
 const streamUrl = (_config: any, s: any) =>
   `http://127.0.0.1:${upstreamPort}/download?id=${s.id}&source=${s.source}&name=${encodeURIComponent(s.name)}`;
@@ -90,6 +95,9 @@ let authHeaders: Record<string, string> = {};
 
 beforeAll(async () => {
   initDatabase();
+  // 本文件 mp3 fixture 无内嵌标签；机制用例默认允许无标签播放（无标签默认拒绝在判官单测覆盖）。
+  resetContentJudgeSettings();
+  setContentJudgeSettings({ allowTaglessPlayback: true });
   if (!process.env.APP_VERSION) process.env.APP_VERSION = "1.0.0";
   if (!db.select().from(users).where(eq(users.username, "stream-fb-user")).get()) {
     db.insert(users).values({
@@ -118,6 +126,18 @@ beforeAll(async () => {
   if (r.status !== 0) throw new Error(`fixture 生成失败: ${r.stderr?.slice(0, 400)}`);
   mp3Body = fs.readFileSync(mp3Path);
 
+  // 带版本标注(Live)的用例：无标签音频会按版本标注 fail-closed 判死，故该候选使用带正确标签的 fixture。
+  const mp3LivePath = path.join(fixtureDir, "sine-live.mp3");
+  const rLive = spawnSync(resolveFfmpeg(), [
+    "-hide_banner", "-loglevel", "error", "-y",
+    "-f", "lavfi", "-i", "sine=frequency=440:duration=10:sample_rate=44100",
+    "-ac", "2", "-c:a", "libmp3lame", "-b:a", "192k",
+    "-metadata", "title=听妈妈的话(Live)", "-metadata", "artist=周杰伦",
+    "-id3v2_version", "3", mp3LivePath,
+  ], { encoding: "utf8" });
+  if (rLive.status !== 0) throw new Error(`live fixture 生成失败: ${rLive.stderr?.slice(0, 400)}`);
+  mp3LiveBody = fs.readFileSync(mp3LivePath);
+
   upstreamServer = http.createServer((req, res) => {
     const url = req.url || "";
     upstreamHits.push(url);
@@ -126,8 +146,9 @@ beforeAll(async () => {
       res.end("Failed to get URL");
       return;
     }
-    res.writeHead(200, { "content-type": "audio/mpeg", "content-length": String(mp3Body.length) });
-    res.end(mp3Body);
+    const body = url.includes("id=alt4") ? mp3LiveBody : mp3Body;
+    res.writeHead(200, { "content-type": "audio/mpeg", "content-length": String(body.length) });
+    res.end(body);
   });
   await new Promise<void>((resolve) => upstreamServer.listen(0, "127.0.0.1", () => resolve()));
   upstreamPort = (upstreamServer.address() as AddressInfo).port;
@@ -146,6 +167,7 @@ afterEach(() => {
 });
 
 afterAll(async () => {
+  resetContentJudgeSettings();
   await new Promise<void>((resolve) => appServer.close(() => resolve()));
   await new Promise<void>((resolve) => upstreamServer.close(() => resolve()));
   fs.rmSync(fixtureDir, { recursive: true, force: true });

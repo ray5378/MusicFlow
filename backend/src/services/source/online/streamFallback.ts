@@ -129,8 +129,19 @@ async function gateCandidateContent(
       r.buf,
       want.durationSec > 0 ? want.durationSec : 0,
       { title: want.title, artist: want.artist, album: want.album },
+      undefined,
+      "play",
     );
     if (verdict.dead) {
+      // 无标签按配置拒绝属于策略拒绝：只拒绝本候选/换下一个源，不登记 URL 冷却、
+      // 不清库内持久化直链（保存插件配置会清空播放侧缓存使开关立即生效）。
+      if (verdict.reason === "tagless") {
+        log.info(
+          `换源候选无标签按配置拒绝（软拒绝：不记 URL 冷却/不清直链） url=${url.slice(0, 96)}` +
+            `${verdict.detail ? ` (${verdict.detail})` : ""}`,
+        );
+        return { outcome: "rejected", reason: verdict.reason, detail: verdict.detail };
+      }
       // 所有死因（含 too-small / unverifiable）统一：URL 冷却 + 清掉库内同一条持久坏链
       // （仅当 songs.url === 该 URL）。2026-12-25 起按「宁愿拿不到，不允许错误通过」
       // 收紧：不再对 too-small 弱信号放行。
@@ -427,6 +438,8 @@ interface PriorityFlags {
   sawTransient: boolean;
   /** 任一 search 抛错 —— 属不可判定,最终按 transient 退避而非判死。 */
   searchFailed: boolean;
+  /** 出现过「无标签按配置拒绝」——策略拒绝不写 2h 不可播负缓存，只按 transient 短期退避。 */
+  sawPolicyReject: boolean;
 }
 
 /** 组装纯 stream 插件 resolveStream 的入参 songLike(含 songs.sourceData 原文)。 */
@@ -515,7 +528,10 @@ async function tryPrioritySearchProvider(
     const outcome = await probe(url, left);
     if (outcome === "ok") {
       const g = await gateCandidateContent(url, want, leftMs(ctx.deadline, ctx.timeoutMs), ctx.songId);
-      if (g.outcome === "rejected") continue;
+      if (g.outcome === "rejected") {
+        if (g.reason === "tagless") flags.sawPolicyReject = true;
+        continue;
+      }
       return { url, source: cand.source, verified: g.outcome === "verified" };
     }
     if (outcome === "gone") markUrlDead(url);
@@ -563,7 +579,10 @@ async function tryPriorityResolveStream(
   if (outcome === "ok") {
     const want = gateWant({ title: ctx.title, artist: ctx.artist, album: ctx.album, duration: ctx.duration });
     const g = await gateCandidateContent(url, want, leftMs(ctx.deadline, ctx.timeoutMs), ctx.songId);
-    if (g.outcome === "rejected") return null;
+    if (g.outcome === "rejected") {
+      if (g.reason === "tagless") flags.sawPolicyReject = true;
+      return null;
+    }
     return { url, source: manifest.id, verified: g.outcome === "verified" };
   }
   if (outcome === "gone") markUrlDead(url);
@@ -653,7 +672,7 @@ export async function findFallbackStream(
   // ---------- 用户配置的「播放来源优先级」:列表非空 → 严格按列表顺序取源 ----------
   const priority = getStreamSourcePriority();
   if (priority.length > 0) {
-    const flags: PriorityFlags = { sawTransient: false, searchFailed: false };
+    const flags: PriorityFlags = { sawTransient: false, searchFailed: false, sawPolicyReject: false };
     const ctx: PriorityContext = {
       songId, title, artist, album, duration, providerId, failingSource, timeoutMs,
       prepDeadline: deadline, deadline, query, gateCfg,
@@ -666,7 +685,9 @@ export async function findFallbackStream(
     }
     // 列表内全部候选都不可播:与默认路径同一把尺子 —— 只要出现过网络异常/search 抛错
     // 就只短期退避(网络抖动 ≠ 没有源),否则写负结果(45s 后重探,源恢复即复活)。
-    setFallback(songId, null, { transient: flags.sawTransient || flags.searchFailed || originalTransient });
+    setFallback(songId, null, {
+      transient: flags.sawTransient || flags.searchFailed || flags.sawPolicyReject || originalTransient,
+    });
     return null;
   }
 
@@ -726,6 +747,7 @@ export async function findFallbackStream(
     });
 
   let sawTransient = false;
+  let sawPolicyReject = false;
   const gateExpect = gateWant({ title, artist, album, duration });
   for (const cand of ranked) {
     const left = leftMs(deadline, timeoutMs);
@@ -743,7 +765,10 @@ export async function findFallbackStream(
     const outcome = await probe(url, left);
     if (outcome === "ok") {
       const g = await gateCandidateContent(url, gateExpect, leftMs(deadline, timeoutMs), songId);
-      if (g.outcome === "rejected") continue;
+      if (g.outcome === "rejected") {
+        if (g.reason === "tagless") sawPolicyReject = true;
+        continue;
+      }
       if (g.outcome === "verified") setFallback(songId, url);
       else setFallback(songId, url, { ttlMs: CANDIDATE_PROVISIONAL_TTL_MS, provisional: true });
       return { url, source: cand.source };
@@ -804,7 +829,10 @@ export async function findFallbackStream(
     const outcome = await probe(url, pLeft);
     if (outcome === "ok") {
       const g = await gateCandidateContent(url, gateExpect, leftMs(deadline, timeoutMs), songId);
-      if (g.outcome === "rejected") continue;
+      if (g.outcome === "rejected") {
+        if (g.reason === "tagless") sawPolicyReject = true;
+        continue;
+      }
       if (g.outcome === "verified") setFallback(songId, url);
       else setFallback(songId, url, { ttlMs: CANDIDATE_PROVISIONAL_TTL_MS, provisional: true });
       return { url, source: manifest.id };
@@ -815,7 +843,9 @@ export async function findFallbackStream(
 
   // 全候选都不可播:只要其中有「网络异常/超时」就不判定不可播(网络抖动 ≠ 没有源),
   // 只按短期退避记;只有全是明确的 403/404/410 才写负结果。
-  setFallback(songId, null, { transient: sawTransient || searchFailed || originalTransient || budgetHit });
+  setFallback(songId, null, {
+    transient: sawTransient || searchFailed || originalTransient || budgetHit || sawPolicyReject,
+  });
   return null;
 }
 

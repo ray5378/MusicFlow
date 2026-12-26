@@ -32,6 +32,10 @@ import {
   getCachedPlayability,
 } from "../../src/services/source/online/streamFallback.js";
 import {
+  resetContentJudgeSettings,
+  setContentJudgeSettings,
+} from "../../src/services/contentJudge/config.js";
+import {
   resolveTranscodeInput,
   STREAM_BUFFER_HEAD_WAIT_MS,
   STREAM_BUFFER_HEAD_WAIT_UNKNOWN_MS,
@@ -137,6 +141,9 @@ beforeEach(() => {
   htmlPayload = false;
   mm.duration = 200;
   clearStreamFallbackCache();
+  // 本文件假音频无标签；机制用例默认允许无标签播放，无标签默认拒绝在 (f2) 单独覆盖。
+  resetContentJudgeSettings();
+  setContentJudgeSettings({ allowTaglessPlayback: true });
   ph.probeOk.mockReset();
   ph.probeOk.mockImplementation(async () => true);
   ph.active = true;
@@ -148,6 +155,7 @@ afterEach(() => {
   vi.unstubAllGlobals();
   delete process.env.STREAM_BUFFER_HEAD_WAIT_MS;
   delete process.env.STREAM_BUFFER_BUDGET_MB;
+  resetContentJudgeSettings();
 });
 
 /** 轮询等待条件成立(不用 vi.waitUntil,避免版本差异;超时即失败)。 */
@@ -230,6 +238,15 @@ describe("batch44-R:整曲缓冲有界等待(首字节优先)", () => {
     expect(src).toBeNull();                       // 显式失败 ⇒ 客户端跳下一首
     expect(getCachedPlayability(ROW_W.id)).toBe("unplayable");
     expect(prefetchHit(ROW_W.id)).toBeNull();     // 判死的缓存不登记
+  });
+
+  it("(f2) 播放路径判官:无标签默认关闭 ⇒ 软拒绝(显式失败，不记不可播负缓存/不清直链)", async () => {
+    resetContentJudgeSettings(); // 无标签开关默认都关
+    const row = { ...ROW_W, title: "t-hw-w", artist: "a" };
+    const src = await resolveTranscodeInput({}, row, { buffering: true });
+    expect(src).toBeNull(); // 显式失败 ⇒ 客户端跳下一首
+    expect(getCachedPlayability(ROW_W.id)).toBe("unknown"); // 软拒绝：不写歌曲级不可播负缓存
+    expect(prefetchHit(ROW_W.id)).toBeNull();
   });
 
   it("(g) 播放路径判官:HTML 错误页当 200(>64KB)⇒ not-audio 判死 + 负缓存", async () => {

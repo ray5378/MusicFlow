@@ -199,6 +199,10 @@ beforeEach(() => {
   resetMemStreamsForTest();
   resetRetryLoopsForTest();
   clearStreamFallbackCache(); // 判官写的负缓存跨用例会污染
+  // 本文件多数用例的假音频没有标签、假曲目无歌手；预取机制用例默认打开「无标签允许播放」，
+  // 保持原行为；无标签默认拒绝/软拒绝/开关即时生效在 ⑦-I (c)(h) 单独覆盖。
+  resetContentJudgeSettings();
+  setContentJudgeSettings({ allowTaglessPlayback: true });
   installFetchStub();
   calls = [];
   mode = "ok";
@@ -224,7 +228,7 @@ beforeEach(() => {
   // 判死清坏链会改写 songs.url/source_data:每用例回到初始种子状态,避免跨用例污染。
   sqlite.prepare("UPDATE songs SET url = ?, source_data = NULL WHERE id = ?").run(ROW_G_WEB.url, ROW_G_WEB.id);
   sqlite.prepare("UPDATE songs SET url = ?, source_data = NULL WHERE id = ?").run(null, ROW_WEB.id);
-  sqlite.prepare("DELETE FROM songs WHERE id IN ('pf-dead-url','pf-keep-url')").run();
+  sqlite.prepare("DELETE FROM songs WHERE id IN ('pf-dead-url','pf-keep-url','pf-tagless')").run();
 });
 
 afterEach(() => {
@@ -614,29 +618,33 @@ describe("⑦ 完整性判官", () => {
   });
 });
 
-// ==================== ⑦-K 判官单元:两条判死线(metadata 8s / 码率推算 15s) ====================
+// ==================== ⑦-K 判官单元:两条判死线(metadata 3s / 码率推算 10s) ====================
 describe("⑦-K 判官单元:两条判死线", () => {
   // 与 fetch stub 的 ok 模式同款假数据(合法 flac 头 + 128KB);parseBuffer 被 mock,内容不参与判定。
   const buf = Buffer.concat([Buffer.from("fLaC", "latin1"), Buffer.alloc(128 * 1024, 0)]);
   const BYTES = buf.length; // 131076
 
-  it("metadata 真值路径:差 3s 判死 / 差 1s 放过(线=2s,双向)", async () => {
-    mm.duration = 197; mm.bitrate = 0; // |197-200|=3 > 2
+  it("metadata 真值路径:差 4s 判死 / 差 1s 放过(线=3s,双向)", async () => {
+    mm.duration = 196; mm.bitrate = 0; // |196-200|=4 > 3
     const dead = await judgeBuffer(buf, 200);
     expect(dead.dead).toBe(true);
     expect(dead.reason).toBe("preview");
     expect(dead.via).toBe("metadata");
-    mm.duration = 199; // 差 1 ≤ 2 ⇒ 放过
+    mm.duration = 197; // 差 3 = 线 ⇒ 放过
+    expect((await judgeBuffer(buf, 200)).dead).toBe(false);
+    mm.duration = 199; // 差 1 ≤ 3 ⇒ 放过
     const ok = await judgeBuffer(buf, 200);
     expect(ok.dead).toBe(false);
   });
 
-  it("metadata 真值路径双向:偏长差 3s 同样判死", async () => {
-    mm.duration = 203; mm.bitrate = 0;
+  it("metadata 真值路径双向:偏长差 4s 同样判死(差 3s 放过)", async () => {
+    mm.duration = 204; mm.bitrate = 0;
     const v = await judgeBuffer(buf, 200);
     expect(v.dead).toBe(true);
     expect(v.reason).toBe("preview");
     expect(v.via).toBe("metadata");
+    mm.duration = 203; // 偏长差 3 = 线 ⇒ 放过
+    expect((await judgeBuffer(buf, 200)).dead).toBe(false);
   });
 
   it("码率推算路径:差 9s 放过 / 差 11s 判死(线=10s,比 metadata 宽一档)", async () => {
@@ -661,7 +669,7 @@ describe("⑦-K 判官单元:两条判死线", () => {
   });
 
   it("同一条数据两条线互不干扰:差 5s 时 metadata 判死、码率推算放过", async () => {
-    mm.duration = 195; mm.bitrate = 0; // metadata:差 5s > 2s ⇒ 判死
+    mm.duration = 195; mm.bitrate = 0; // metadata:差 5s > 3s ⇒ 判死
     expect((await judgeBuffer(buf, 200)).dead).toBe(true);
     mm.duration = 0; mm.bitrate = Math.round((BYTES * 8) / 195); // 码率:actual≈195s,差 5s ≤ 10s ⇒ 放过
     expect((await judgeBuffer(buf, 200)).dead).toBe(false);
@@ -709,11 +717,22 @@ describe("⑦-I 标签身份判定 + 判死清坏链", () => {
     expect(v.reason).toBe("identity");
     expect(v.identity?.field).toBe("artist");
   });
-  it("(c) 缺标签放行(有期望但音频无标签)", async () => {
+  it("(c) 无标签默认判 tagless(标题/歌手缺任一)，打开「无标签允许播放」才放行", async () => {
+    resetContentJudgeSettings();
     mm.duration = 233; mm.bitrate = 0;
     mm.title = ""; mm.artist = "";
     const v = await judgeBuffer(BUF, 233, { title: "不潮不用花钱", artist: "林俊杰" });
-    expect(v.dead).toBe(false);
+    expect(v.dead).toBe(true);
+    expect(v.reason).toBe("tagless");
+    // 只有标题标签、缺歌手标签同样算无标签（口径 B）
+    mm.title = "不潮不用花钱"; mm.artist = "";
+    const vPartial = await judgeBuffer(BUF, 233, { title: "不潮不用花钱", artist: "林俊杰" });
+    expect(vPartial.dead).toBe(true);
+    expect(vPartial.reason).toBe("tagless");
+    // 打开播放开关 ⇒ 放行
+    setContentJudgeSettings({ allowTaglessPlayback: true });
+    const vAllowed = await judgeBuffer(BUF, 233, { title: "不潮不用花钱", artist: "林俊杰" });
+    expect(vAllowed.dead).toBe(false);
   });
   it("(d) 标题说明性括号放宽:库标题带电视剧插曲后缀,标签主标题 ⇒ 通过", async () => {
     mm.duration = 233; mm.bitrate = 0;
@@ -751,6 +770,29 @@ describe("⑦-I 标签身份判定 + 判死清坏链", () => {
     expect(sd.extra.streamSource).toBeUndefined();
     expect(sd.extra.content_id).toBe("x"); // 其它字段不动
   });
+  it("(h) 无标签默认关闭：预取软拒绝(不记不可播负缓存/不清直链/不登记 URL 冷却)，打开开关后立即可播", async () => {
+    const id = "pf-tagless";
+    sqlite.prepare("DELETE FROM songs WHERE id = ?").run(id);
+    sqlite.prepare(
+      "INSERT INTO songs (id, title, artist, path, type, size, duration, suffix, url) VALUES (?,?,?,?,?,?,?,?,?)",
+    ).run(id, "t", "a", "web:plugin:tagless", "web", 0, 200, "mp3", "http://up.example/tagless.mp3");
+    resetContentJudgeSettings(); // 两个无标签开关都关（默认）
+    mm.duration = 200; mm.bitrate = 0; mm.title = ""; mm.artist = "";
+    await prefetchSong(id);
+    await quiesce();
+    expect(prefetchHit(id)).toBeNull();
+    expect(getCachedPlayability(id)).toBe("unknown"); // 不写歌曲级不可播负缓存
+    expect(isUrlInCooldown("http://up.example/tagless.mp3")).toBe(false); // 不登记 URL 冷却
+    const row = sqlite.prepare("SELECT url FROM songs WHERE id = ?").get(id) as any;
+    expect(row.url).toBe("http://up.example/tagless.mp3"); // 不清库内持久化直链
+
+    // 打开播放开关后无需清缓存/重启，同一候选立即放行
+    setContentJudgeSettings({ allowTaglessPlayback: true });
+    await prefetchSong(id);
+    await quiesce();
+    expect(prefetchHit(id)).toContain("/rest/membuf/");
+  });
+
   it("(g) 判死但候选 URL 与持久化 songs.url 不同 ⇒ 不清库;相同才清", async () => {
     const id = "pf-keep-url";
     sqlite.prepare("DELETE FROM songs WHERE id = ?").run(id);
@@ -931,10 +973,10 @@ describe("⑦-M 判官真机场景固化(240 实测样例 + 精确边界)", () =
     expect(v.via).toBe("metadata"); // 走过了时长档,只是差值不够
   });
 
-  it("(n) metadata 判死线精确边界:差恰 2s 放过、差 2.1s 判死(> 是严格大于)", async () => {
-    mm.duration = 198; mm.bitrate = 0; // 200 - 198 = 2 ⇒ 不大于 2
+  it("(n) metadata 判死线精确边界:差恰 3s 放过、差 3.1s 判死(> 是严格大于)", async () => {
+    mm.duration = 197; mm.bitrate = 0; // 200 - 197 = 3 ⇒ 不大于 3
     expect((await judgeBuffer(FLAC_BUF, 200)).dead).toBe(false);
-    mm.duration = 197.9;               // 200 - 197.9 = 2.1 ⇒ 判死
+    mm.duration = 196.9;               // 200 - 196.9 = 3.1 ⇒ 判死
     const dead = await judgeBuffer(FLAC_BUF, 200);
     expect(dead.dead).toBe(true);
     expect(dead.reason).toBe("preview");

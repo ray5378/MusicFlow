@@ -192,11 +192,18 @@ export async function verifyIntegrity(
   }
   // ---- ①.5 内容确定性判官（core-content-judge 插件）：播放/下载/洗版共用同一套身份/时长判据 ----
   if (expect.contentJudge) {
-    const jv = await judgeFile(file, typeof expect.durationSec === "number" ? expect.durationSec : 0, {
-      title: expect.title,
-      artist: expect.artist,
-      album: expect.album,
-    });
+    // 下载/洗版落盘统一按 download 用途判定（无标签策略读 allowTaglessDownload 开关）。
+    const jv = await judgeFile(
+      file,
+      typeof expect.durationSec === "number" ? expect.durationSec : 0,
+      {
+        title: expect.title,
+        artist: expect.artist,
+        album: expect.album,
+      },
+      undefined,
+      "download",
+    );
     if (jv.dead) {
       const act = jv.actualSec !== undefined ? ` 实际${Math.round(jv.actualSec)}s` : "";
       const exp = jv.expectedSec !== undefined ? ` 期望${Math.round(jv.expectedSec)}s` : "";
