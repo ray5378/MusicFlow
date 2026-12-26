@@ -96,7 +96,7 @@ let authHeaders: Record<string, string> = {};
 
 beforeAll(async () => {
   initDatabase();
-  // 判官永久开启：主 fixture 带真实标签；无标签永久拒绝用例使用单独的 tagless fixture。
+  // 判官永久开启：主 fixture 带真实标签；无标签用例使用单独的 tagless fixture（默认仅内存放行，关闭开关后拒绝）。
   resetContentJudgeSettings();
   if (!process.env.APP_VERSION) process.env.APP_VERSION = "1.0.0";
   if (!db.select().from(users).where(eq(users.username, "stream-fb-user")).get()) {
@@ -128,7 +128,7 @@ beforeAll(async () => {
   if (r.status !== 0) throw new Error(`fixture 生成失败: ${r.stderr?.slice(0, 400)}`);
   mp3Body = fs.readFileSync(mp3Path);
 
-  // 无标签 fixture（验证判官永久拒绝无标签，不存在放行开关）
+  // 无标签 fixture（验证默认「无标签允许播放」仅内存放行，关闭开关后拒绝）
   const mp3TaglessPath = path.join(fixtureDir, "sine-tagless.mp3");
   const rTagless = spawnSync(resolveFfmpeg(), [
     "-hide_banner", "-loglevel", "error", "-y",
@@ -173,6 +173,7 @@ beforeAll(async () => {
 
 afterEach(() => {
   clearStreamFallbackCache();
+  resetContentJudgeSettings();
   upstreamHits.length = 0;
   sqlite.prepare("DELETE FROM plugins WHERE id = ?").run(PROVIDER);
   unregisterPlugin(PROVIDER);
@@ -248,11 +249,22 @@ describe("/rest/stream-remote 多源换源 + 管道出流（P2-7）", () => {
     expect(upstreamHits.some((u) => u.includes("id=alt4"))).toBe(true);
   }, 30000);
 
-  it("gmdl 直连 streamUrl 也必须过内容判官：无标签永久拒绝 → 404（不得绕过判官直出）", async () => {
+  it("gmdl 直连 streamUrl 也必须过内容判官：无标签默认仅内存放行 → 200；关闭开关后 404（不得绕过判官直出）", async () => {
     enableProvider([]);
+    resetContentJudgeSettings();
     const res = await app.request(remoteUrl("ok2", "听妈妈的话", "周杰伦"), { method: "GET", headers: authHeaders });
-    expect(res.status).toBe(404);
+    expect(res.status).toBe(200);
+    const buf = Buffer.from(await res.arrayBuffer());
+    expect(buf.length).toBeGreaterThan(0);
     // 判官必须实际拉取过整曲字节（证明不是仅 probe 后直通）
+    expect(upstreamHits.some((u) => u.includes("id=ok2"))).toBe(true);
+
+    // 关闭「无标签允许播放」⇒ 恢复拒绝 404，且判官仍实际拉取验证
+    clearStreamFallbackCache();
+    setContentJudgeSettings({ allowTaglessPlayback: false });
+    upstreamHits.length = 0;
+    const res2 = await app.request(remoteUrl("ok2", "听妈妈的话", "周杰伦"), { method: "GET", headers: authHeaders });
+    expect(res2.status).toBe(404);
     expect(upstreamHits.some((u) => u.includes("id=ok2"))).toBe(true);
   }, 30000);
 });

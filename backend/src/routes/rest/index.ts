@@ -3628,13 +3628,17 @@ async function driveSongMemFill(fill: MemFill, opts?: FillSourceOpts): Promise<v
     }
 
     // ---- 内容确定性判官（仅在线平台音源；本地/SMB/WebDAV 自有音源不判官）----
+    // 唯一例外「无标签允许播放」：默认打开时，无标签在线音频仍必须通过音频头/最小体积/
+    // 硬地板/时长或码率推算/（有标签时的）身份等全部其余限制，才允许本次内存播放；
+    // 因为缺少内嵌标题/歌手标签，无法保证播放内容与曲目 100% 一致，所以这里只放行
+    // 「不落盘」的播放：不写锚点、不写库、不缓存 URL；下载/洗版永远不认这个例外。
     if (online) {
       const verdict = await judgeBuffer(r.buf, expectedSec > 0 ? expectedSec : 0, want, undefined, "play");
       if (verdict.dead) {
         const actual = verdict.actualSec !== undefined ? ` 实际${Math.round(verdict.actualSec)}s` : "";
         const expected = verdict.expectedSec !== undefined ? ` 期望${Math.round(verdict.expectedSec)}s` : "";
-        // 所有死因（含无标签/too-small/unverifiable）一律普通硬拒绝：写不可播负缓存、
-        // 清库内持久化直链、登记 URL 冷却；不存在任何放行开关。
+        // 非例外死因（身份矛盾/试听片段/过小/无法核实/关闭开关后的无标签等）一律普通硬拒绝：
+        // 写不可播负缓存、清库内持久化直链、登记 URL 冷却，客户端跳下一首。
         markUnplayable(fill.songId);
         clearDeadPersistedUrl(fill.songId, url);
         markUrlDead(url);
@@ -3645,8 +3649,15 @@ async function driveSongMemFill(fill: MemFill, opts?: FillSourceOpts): Promise<v
         bf.abortMemFill(fill, `judge:${verdict.reason}`);
         return;
       }
-      // 判官通过：登记真实标签锚点（在线歌词/封面判定用）与 (songId,url) 内容已验。
-      if (verdict.realTags) {
+      if (verdict.taglessPlayback) {
+        // 无标签播放例外：不写真实标签锚点（在线歌词/封面/回写链路仍要求完全确定），
+        // 不落盘、不写库；仅允许本次内存出流与内存内 seek 复用。
+        log.warn(
+          `[membuf] ${fill.songId} 无标签播放例外：已过音频头/体积/时长/码率/身份等其余限制，` +
+            `缺少内嵌标签无法保证完全一致 ⇒ 仅内存播放，不落盘/不写锚点`,
+        );
+      } else if (verdict.realTags) {
+        // 完全确定性通过：登记真实标签锚点（在线歌词/封面判定用）。
         try { rememberRealTags(fill.songId, verdict.realTags, "play"); } catch { /* 锚点登记失败不影响出流 */ }
       }
       markPlayContentVerified(fill.songId, url);

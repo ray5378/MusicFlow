@@ -310,11 +310,13 @@ const CONTENT_JUDGE_LEGACY_KEY_MAP: Array<[string, string]> = [
   ["minAudioKB", "minAudioKB"],
   ["precheckWaitMs", "precheckWaitMs"],
 ];
-/** 已删除的旧字段：判官永久开启不可关闭、无标签开关已移除 ⇒ 迁移/清理时一律丢弃不写入。 */
+/**
+ * 已删除的旧字段：判官永久开启不可关闭、无标签允许下载已移除 ⇒ 迁移/清理时丢弃不写入。
+ * allowTaglessPlayback 是保留的唯一播放例外（默认 true），不再丢弃。
+ */
 const CONTENT_JUDGE_DROPPED_KEYS = [
   "integrityEnabled",
   "enabled",
-  "allowTaglessPlayback",
   "allowTaglessDownload",
 ];
 function migrateContentJudgeSettings(now: string): void {
@@ -324,7 +326,7 @@ function migrateContentJudgeSettings(now: string): void {
     let newCfg: Record<string, any> = {};
     try { newCfg = JSON.parse(newRow.config || "{}") || {}; } catch { newCfg = {}; }
     let newTouched = false;
-    // 即使迁移标记已完成，也持续清理旧配置里的已删除字段（enabled / 无标签开关）。
+    // 即使迁移标记已完成，也持续清理旧配置里的已删除字段（enabled / allowTaglessDownload）。
     for (const k of CONTENT_JUDGE_DROPPED_KEYS) {
       if (k in newCfg) {
         delete newCfg[k];

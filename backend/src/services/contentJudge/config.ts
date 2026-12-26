@@ -4,7 +4,9 @@
 // 配置真源 = plugins 表 core-content-judge 行的 config(JSON)，插件管理页由
 // manifest.configSchema 自动渲染，即存即生效。env 仅在配置缺该字段时兜底。
 // 旧 core-prefetch 里的判官字段由 builtins.ts 一次性迁移到本插件；旧字段
-// (enabled/allowTaglessPlayback/allowTaglessDownload) 一律忽略并在保存时清理。
+// (enabled/allowTaglessDownload) 一律忽略并在保存时清理。
+// 「无标签允许播放」(allowTaglessPlayback) 是唯一例外：默认 true（开），
+// 仅放行 purpose=play 的无标签在线音频且不落盘/不落库；下载/洗版仍永久拒绝无标签。
 
 import { eq } from "drizzle-orm";
 import { db } from "../../db/index.js";
@@ -44,7 +46,8 @@ export const CONTENT_JUDGE_NUM_SPECS: Record<string, NumSpec> = {
   },
 };
 
-const REMOVED_KEYS = ["enabled", "allowTaglessPlayback", "allowTaglessDownload"] as const;
+// 仅总开关与「无标签允许下载」永久移除；allowTaglessPlayback 是保留的播放侧唯一例外。
+const REMOVED_KEYS = ["enabled", "allowTaglessDownload"] as const;
 
 function clamp(n: number, spec: NumSpec): number {
   const v = Math.min(spec.max, Math.max(spec.min, n));
@@ -71,7 +74,8 @@ function resolveNum(key: string, saved: Record<string, unknown>): number {
 
 /**
  * 读当前生效配置。插件行不存在/配置为空（测试或未注册场景）⇒ 逐字段回落 env/默认。
- * 判官永远开启：旧配置里的 enabled/allowTagless* 一律忽略。
+ * 判官永远开启：旧配置里的 enabled/allowTaglessDownload 一律忽略；
+ * allowTaglessPlayback 缺省按 true（打开），只有显式 false 才关闭无标签播放例外。
  */
 export function getContentJudgeSettings(): ContentJudgeSettings {
   let saved: Record<string, unknown> = {};
@@ -81,10 +85,14 @@ export function getContentJudgeSettings(): ContentJudgeSettings {
   for (const key of Object.keys(CONTENT_JUDGE_NUM_SPECS)) {
     out[key] = resolveNum(key, saved);
   }
+  // 无标签允许播放：默认 true（用户 2026-12-26 要求默认打开，最大化网络歌曲可播）；
+  // 只有显式 false 才关闭。仅影响播放，不影响下载/洗版/落盘。
+  const allowTaglessPlayback = saved.allowTaglessPlayback !== false;
   // 歌手别名核对：默认 true；只有显式 false 才关闭（关闭只会更严格，不是放宽）。
   const allowArtistAlias = saved.allowArtistAlias !== false;
   return {
     ...(out as unknown as ContentJudgeSettings),
+    allowTaglessPlayback,
     allowArtistAlias,
   };
 }
@@ -127,11 +135,12 @@ function writeContentJudgePluginConfig(config: Record<string, unknown>): void {
 
 /**
  * 合并式保存：只改 patch 里带上来的字段（越界值 clamp 兜底），其余保持现值。
- * 忽略并清理旧字段 enabled/allowTagless*；判官不可关闭。
+ * 忽略并清理旧字段 enabled/allowTaglessDownload；判官不可关闭。
  */
 export function setContentJudgeSettings(patch: unknown): ContentJudgeSettings {
   const p = (patch && typeof patch === "object" ? (patch as Record<string, unknown>) : {}) as Record<string, unknown>;
   const storedPatch: Record<string, unknown> = {};
+  if (typeof p.allowTaglessPlayback === "boolean") storedPatch.allowTaglessPlayback = p.allowTaglessPlayback;
   if (typeof p.allowArtistAlias === "boolean") storedPatch.allowArtistAlias = p.allowArtistAlias;
   for (const [key, spec] of Object.entries(CONTENT_JUDGE_NUM_SPECS)) {
     if (!(key in p)) continue;

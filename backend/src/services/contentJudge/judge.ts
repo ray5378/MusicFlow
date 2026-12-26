@@ -3,7 +3,9 @@
 // 纯判定层：不碰缓存/索引/数据库；配置由调用方决定（默认读 core-content-judge 插件配置）。
 // 最高原则（2026-12-26 用户拍板）：**判官永久开启不可关闭；宁愿拿不到，不允许错误通过**。
 //   - 解析不出/信息不足/无锚点/别名确认失败 ⇒ 判死，不靠弱信号放行；
-//   - 无标签音频（标题或歌手标签缺任一）在播放/下载/洗版永久判死（dead:tagless，无开关）；
+//   - 唯一例外「无标签允许播放」(allowTaglessPlayback，默认开)：仅 purpose=play 且无标签时，
+//     在仍通过音频头/体积/时长/码率/（有标签时的）身份等其余限制后放行本次**内存播放**；
+//     不写锚点、不落盘、不落库；下载/洗版仍永久 dead:tagless（不受该开关影响）；
 //     仅标签修复用途 repair 允许无标签修复，但必须至少有有效时长或有效身份字段作为锚点；
 //   - 歌手比较可注入严格别名匹配器（只认 artist_alias.kind='alias'，受 allowArtistAlias 开关控制）。
 // 规则：
@@ -12,7 +14,9 @@
 //   3. metadata 解析失败 → dead: unverifiable（fail-closed）；
 //   4. 标签身份矛盾 → dead: identity（标题/歌手强校验；专辑不强制）；
 //      期望标题带版本标注而音频无标题标签 → 仍 dead: identity（版本无法确认）；
-//      无标签音频（标题或歌手标签缺任一）→ play/download 永久 dead: tagless；repair 需有锚点；
+//      无标签音频（标题或歌手标签缺任一）→ download 永久 dead: tagless；repair 需有锚点；
+//      play：默认允许播放例外（taglessPlayback=true，继续过其余限制、仅内存不落盘）；
+//      关闭「无标签允许播放」后仍 dead: tagless；
 //   5. 能解析出时长且 |actual - expected| > durationDeltaSec → dead: preview；
 //   6. 解析不出时长但有码率 → 按 bytes*8/bitrate 推算，使用独立 bitrateDeltaSec；
 //   7. 有时长基准但既无时长也无码率 → dead: unverifiable（无法核实完整性）；
@@ -26,6 +30,7 @@ import { getContentJudgeSettings } from "./config.js";
 import { makeArtistAliasMatcher } from "./alias.js";
 import type {
   ContentJudgeExpectation,
+  ContentJudgeJudgeOptions,
   ContentJudgePurpose,
   ContentJudgeRealTags,
   ContentJudgeSettings,
@@ -158,10 +163,15 @@ export function extractRealTags(meta: any): ContentJudgeRealTags {
 }
 
 /**
- * 无标签策略（2026-12-26 用户确认 D17）：
- *   - 播放/下载/洗版：标题或歌手标签缺任一即无标签 ⇒ 永久硬判死（无任何开关放行）；
+ * 无标签策略（2026-12-26 用户修正：恢复唯一例外「无标签允许播放」，默认打开）：
+ *   - 播放（purpose=play）：默认放行无标签音频，但**不是完全确定性内容** —— 只是已通过
+ *     音频头/体积/硬地板/时长或码率推算/（存在标签时的）身份等其余判官限制，缺少标题或
+ *     歌手内嵌标签时无法最终确认音频与曲库曲目完全一致；调用方必须按 taglessPlayback=true
+ *     只做内存播放，不写锚点、不落盘、不落库。关闭「无标签允许播放」后恢复 dead:tagless；
+ *   - 下载/洗版（purpose=download）：标题或歌手标签缺任一仍永久硬判死，不受播放开关影响；
  *   - repair（标签修复）：允许无标签，但必须有有效锚点（由调用方在解析后检查时长/身份字段）。
- * 版本标注无标题标签的 fail-closed 已在 checkAudioTagIdentity 内先判为 identity。
+ * 版本标注无标题标签的 fail-closed 已在 checkAudioTagIdentity 内先判为 identity（即使打开
+ * 无标签播放，带 Live/Remix 等版本标注的期望标题缺标题仍拒绝）。
  */
 function taglessPolicyVerdict(
   actualTitle: string,
@@ -169,18 +179,37 @@ function taglessPolicyVerdict(
   purpose: ContentJudgePurpose,
   base: ContentJudgeVerdict,
   realTags: ContentJudgeRealTags,
+  cfg: ContentJudgeSettings,
+  opts?: ContentJudgeJudgeOptions,
 ): ContentJudgeVerdict | null {
   const hasTitle = !!actualTitle;
   const hasArtist = !!actualArtist;
   if (hasTitle && hasArtist) return null;
   if (purpose === "repair") return null;
   const missing = !hasTitle && !hasArtist ? "标题与歌手" : !hasTitle ? "标题" : "歌手";
+  const allowTaglessPlay = purpose === "play" && (opts?.allowTaglessPlayback ?? cfg.allowTaglessPlayback);
+  if (allowTaglessPlay) {
+    return {
+      ...base,
+      dead: false,
+      taglessPlayback: true,
+      realTags,
+      detail:
+        `无标签播放例外（缺少${missing}标签）：已通过音频头/体积/时长/码率/身份等其余限制，` +
+        `但缺少内嵌标签无法保证与曲目完全一致；仅允许本次内存播放，不写锚点、不落盘、不写库`,
+    };
+  }
+  const scopeLabel = purpose === "download" ? "下载/洗版" : "播放";
+  const reasonHint =
+    purpose === "download"
+      ? "下载/洗版永久拒绝无标签（不受「无标签允许播放」开关影响）"
+      : "「无标签允许播放」已关闭";
   return {
     ...base,
     dead: true,
     reason: "tagless",
     realTags,
-    detail: `音频缺少${missing}标签（无标签音频），判官永久拒绝${purpose === "download" ? "下载/洗版" : "播放"}（不存在放行开关）`,
+    detail: `音频缺少${missing}标签（无标签音频），判官拒绝${scopeLabel}（${reasonHint}）`,
   };
 }
 
@@ -194,8 +223,21 @@ export async function judgeContentEvidence(
   want?: ContentJudgeExpectation,
   settings?: ContentJudgeSettings,
   purpose: ContentJudgePurpose = "play",
+  opts?: ContentJudgeJudgeOptions,
 ): Promise<ContentJudgeVerdict> {
   const cfg = settings ?? getContentJudgeSettings();
+  // 无标签播放例外仅本次判定内生效；调用方看到 taglessPlayback=true 必须只做内存播放、不落盘。
+  let taglessException = false;
+  const withTaglessFlag = (v: ContentJudgeVerdict): ContentJudgeVerdict =>
+    taglessException
+      ? {
+          ...v,
+          taglessPlayback: true,
+          detail:
+            "无标签播放例外（仅播放、不落盘）：已通过音频头/体积/时长/码率/身份等其余限制，" +
+            "但缺少内嵌标签无法保证与曲目完全一致",
+        }
+      : v;
   const base = dead0(expectedSec);
   const { sizeBytes, sniff } = evidence;
   if (!sniff.audio) {
@@ -241,8 +283,18 @@ export async function judgeContentEvidence(
         };
       }
     }
-    // 身份校验通过后看无标签策略（play/download 永久判死；repair 允许但需锚点）。
-    return taglessPolicyVerdict(actualTitle, actualArtist, purpose, base, realTags);
+    // 身份校验通过后看无标签策略：
+    //   play 且开关打开 ⇒ 标记例外但继续走时长/码率等其余限制（不在此提前放行）；
+    //   download ⇒ 永久 dead:tagless；repair 允许但需锚点。
+    const tv = taglessPolicyVerdict(actualTitle, actualArtist, purpose, base, realTags, cfg, opts);
+    if (tv) {
+      if (!tv.dead && tv.taglessPlayback) {
+        taglessException = true;
+        return null;
+      }
+      return tv;
+    }
+    return null;
   };
   /** repair 用途的无标签锚点校验：至少要有有效时长或有效身份字段，全无锚点按无法核实拒绝。 */
   const repairAnchorVerdict = (m: any): ContentJudgeVerdict | null => {
@@ -290,7 +342,7 @@ export async function judgeContentEvidence(
   if (tv) return tv;
   const rv = repairAnchorVerdict(m);
   if (rv) return rv;
-  if (!(expectedSec > 0)) return { ...base, realTags };
+  if (!(expectedSec > 0)) return withTaglessFlag({ ...base, realTags });
   const f: any = m?.format;
   let actualSec: number | undefined;
   let via: "metadata" | "bitrate" | undefined;
@@ -308,7 +360,7 @@ export async function judgeContentEvidence(
   if (Math.abs(actualSec - expectedSec) > deltaSec) {
     return { ...base, dead: true, reason: "preview", actualSec, via, realTags };
   }
-  return { ...base, ...(via ? { via } : {}), realTags };
+  return withTaglessFlag({ ...base, ...(via ? { via } : {}), realTags });
 }
 
 /** 对预取/播放拿到的完整 Buffer 做内容判定。 */
@@ -318,6 +370,7 @@ export async function judgeBuffer(
   want?: ContentJudgeExpectation,
   settings?: ContentJudgeSettings,
   purpose: ContentJudgePurpose = "play",
+  opts?: ContentJudgeJudgeOptions,
 ): Promise<ContentJudgeVerdict> {
   const sniff = sniffMagic(buf);
   const mimeType = sniffMimeType(sniff.kind);
@@ -336,6 +389,7 @@ export async function judgeBuffer(
     want,
     settings,
     purpose,
+    opts,
   );
 }
 
@@ -349,6 +403,7 @@ export async function judgeFile(
   want?: ContentJudgeExpectation,
   settings?: ContentJudgeSettings,
   purpose: ContentJudgePurpose = "download",
+  opts?: ContentJudgeJudgeOptions,
 ): Promise<ContentJudgeVerdict> {
   let sizeBytes = 0;
   let sniff = { kind: "unknown", audio: false };
@@ -385,5 +440,6 @@ export async function judgeFile(
     want,
     settings,
     purpose,
+    opts,
   );
 }

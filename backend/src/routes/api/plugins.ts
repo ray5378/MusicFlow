@@ -111,11 +111,13 @@ async function clearPlaybackCachesForContentJudge(): Promise<void> {
   } catch { /* 清缓存失败不影响配置保存 */ }
 }
 
-/** 内容判官旧配置清理：移除已删除的 enabled / allowTaglessPlayback / allowTaglessDownload。 */
+/**
+ * 内容判官旧配置清理：移除已删除的 enabled / allowTaglessDownload；
+ * allowTaglessPlayback 是保留的唯一播放例外（默认 true），保存时必须保留。
+ */
 function sanitizeContentJudgeConfig(cfg: unknown): Record<string, any> {
   const out: Record<string, any> = cfg && typeof cfg === "object" && !Array.isArray(cfg) ? { ...(cfg as any) } : {};
   delete out.enabled;
-  delete out.allowTaglessPlayback;
   delete out.allowTaglessDownload;
   delete out.baseUrl;
   return out;

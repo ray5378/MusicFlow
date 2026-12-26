@@ -35,6 +35,7 @@ import {
   resetContentJudgeSettings,
   setContentJudgeSettings,
 } from "../../src/services/contentJudge/config.js";
+import { getRealTagsAnchor } from "../../src/services/contentJudge/anchor.js";
 import {
   resolveTranscodeInput,
   STREAM_BUFFER_HEAD_WAIT_MS,
@@ -177,7 +178,7 @@ beforeEach(() => {
   mm.duration = 200;
   mm.tags = { title: "t-" + ROW_WEB.id, artist: "a" };
   clearStreamFallbackCache();
-  // 判官永久开启：机制用例默认假音频带真实标签；无标签永久拒绝在 (f2)/(j) 单独覆盖。
+  // 判官永久开启：机制用例默认假音频带真实标签；无标签播放例外/关闭后拒绝在 (f2)/(j) 单独覆盖。
   resetContentJudgeSettings();
   ph.probeOk.mockReset();
   ph.probeOk.mockImplementation(async () => true);
@@ -277,13 +278,25 @@ describe("batch44-R:整曲缓冲有界等待(首字节优先)", () => {
     expect(prefetchHit(row.id)).toBeNull();       // 判死的缓存不登记
   });
 
-  it("(f2) 播放路径判官:无标签永久硬拒绝(显式失败 + 不可播负缓存 + 不登记预取)", async () => {
+  it("(f2) 播放路径判官:无标签允许播放默认开 ⇒ 仅内存播放通过且不写锚点；关闭后恢复硬拒绝", async () => {
     mm.tags = {};
     const row = seedWebRow("hw-web-f2");
     const src = await resolveTranscodeInput({}, row, { buffering: true });
-    expect(src).toBeNull(); // 显式失败 ⇒ 客户端跳下一首
-    expect(getCachedPlayability(row.id)).toBe("unplayable"); // 普通硬拒绝：写不可播负缓存
+    // 默认打开：无标签在线音频仍过音频头/体积/时长等其余限制后放行本次内存播放
+    expect(src?.source).toContain("/rest/membuf/");
+    expect(getCachedPlayability(row.id)).toBe("unknown");
+    expect(getRealTagsAnchor(row.id)).toBeNull(); // 不写真实标签锚点（歌词/封面仍要求确定）
     expect(prefetchHit(row.id)).toBeNull();
+
+    // 关闭「无标签允许播放」⇒ 显式失败 + 不可播负缓存 + 不登记预取
+    resetContentJudgeSettings();
+    setContentJudgeSettings({ allowTaglessPlayback: false });
+    const row2 = seedWebRow("hw-web-f2b");
+    mm.tags = {};
+    const src2 = await resolveTranscodeInput({}, row2, { buffering: true });
+    expect(src2).toBeNull();
+    expect(getCachedPlayability(row2.id)).toBe("unplayable");
+    expect(prefetchHit(row2.id)).toBeNull();
   });
 
   it("(g) 播放路径判官:HTML 错误页当 200(>64KB)⇒ not-audio 判死 + 负缓存", async () => {
@@ -376,12 +389,21 @@ describe("batch44-R:整曲缓冲有界等待(首字节优先)", () => {
     expect(getCachedPlayability(row.id)).toBe("unplayable");
   });
 
-  it("(j) seek/flow(buffering:false) 在线未验证网络源不得绕过判官：无标签永久拒绝", async () => {
+  it("(j) seek/flow(buffering:false) 在线未验证源仍过判官：无标签默认仅内存放行，关闭后拒绝", async () => {
     mm.tags = {};
     const row = seedWebRow("hw-web-seek");
     const src = await resolveTranscodeInput({}, row, { buffering: false });
-    expect(src).toBeNull();
+    expect(src?.source).toContain("/rest/membuf/");
     expect(calls.length).toBe(1); // 判官实际整曲拉取验证
+    expect(getRealTagsAnchor(row.id)).toBeNull();
+
+    resetContentJudgeSettings();
+    setContentJudgeSettings({ allowTaglessPlayback: false });
+    const row2 = seedWebRow("hw-web-seek2");
+    mm.tags = {};
+    const src2 = await resolveTranscodeInput({}, row2, { buffering: false });
+    expect(src2).toBeNull();
+    expect(calls.length).toBe(2);
   });
 
   it("(n) 自有音源(WebDAV)不经过判官：无标签/试听片段/HTML 都正常返回 membuf，不写负缓存", async () => {

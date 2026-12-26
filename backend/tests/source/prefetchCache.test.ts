@@ -40,6 +40,7 @@ import {
   resetPrefetchForTest,
 } from "../../src/services/source/prefetchCache.js";
 import { judgeBuffer } from "../../src/services/contentJudge/judge.js";
+import { getRealTagsAnchor } from "../../src/services/contentJudge/anchor.js";
 import {
   bufferedInFlightBytes,
   fetchSongWithRetryWindow,
@@ -780,23 +781,33 @@ describe("⑦-I 标签身份判定 + 判死清坏链", () => {
     expect(v.reason).toBe("identity");
     expect(v.identity?.field).toBe("artist");
   });
-  it("(c) 无标签默认判 tagless(标题/歌手缺任一)，打开「无标签允许播放」才放行", async () => {
+  it("(c) 无标签默认允许播放(唯一例外，仅 play)；下载仍判 tagless；其余限制仍生效", async () => {
     resetContentJudgeSettings();
     mm.duration = 233; mm.bitrate = 0;
     mm.title = ""; mm.artist = "";
     const v = await judgeBuffer(BUF, 233, { title: "不潮不用花钱", artist: "林俊杰" });
-    expect(v.dead).toBe(true);
-    expect(v.reason).toBe("tagless");
+    expect(v.dead).toBe(false);
+    expect(v.taglessPlayback).toBe(true);
     // 只有标题标签、缺歌手标签同样算无标签（口径 B）
     mm.title = "不潮不用花钱"; mm.artist = "";
     const vPartial = await judgeBuffer(BUF, 233, { title: "不潮不用花钱", artist: "林俊杰" });
-    expect(vPartial.dead).toBe(true);
-    expect(vPartial.reason).toBe("tagless");
-    // 旧开关字段无法放行：无标签永久判 tagless
-    setContentJudgeSettings({ allowTaglessPlayback: true } as any);
-    const vAllowed = await judgeBuffer(BUF, 233, { title: "不潮不用花钱", artist: "林俊杰" });
-    expect(vAllowed.dead).toBe(true);
-    expect(vAllowed.reason).toBe("tagless");
+    expect(vPartial.dead).toBe(false);
+    expect(vPartial.taglessPlayback).toBe(true);
+    // 其余限制仍生效：试听片段(30s vs 233s)即使无标签也判死 preview
+    mm.duration = 30; mm.title = ""; mm.artist = "";
+    const vPreview = await judgeBuffer(BUF, 233, { title: "不潮不用花钱", artist: "林俊杰" });
+    expect(vPreview.dead).toBe(true);
+    expect(vPreview.reason).toBe("preview");
+    // 下载/洗版永远不认无标签播放例外
+    mm.duration = 233;
+    const vDl = await judgeBuffer(BUF, 233, { title: "不潮不用花钱", artist: "林俊杰" }, undefined, "download");
+    expect(vDl.dead).toBe(true);
+    expect(vDl.reason).toBe("tagless");
+    // 关闭「无标签允许播放」后播放恢复 dead:tagless
+    setContentJudgeSettings({ allowTaglessPlayback: false });
+    const vStrict = await judgeBuffer(BUF, 233, { title: "不潮不用花钱", artist: "林俊杰" });
+    expect(vStrict.dead).toBe(true);
+    expect(vStrict.reason).toBe("tagless");
   });
   it("(d) 标题说明性括号放宽:库标题带电视剧插曲后缀,标签主标题 ⇒ 通过", async () => {
     mm.duration = 233; mm.bitrate = 0;
@@ -834,28 +845,42 @@ describe("⑦-I 标签身份判定 + 判死清坏链", () => {
     expect(sd.extra.streamSource).toBeUndefined();
     expect(sd.extra.content_id).toBe("x"); // 其它字段不动
   });
-  it("(h) 无标签永久硬拒绝：不登记预取 + 写不可播负缓存 + 清直链 + 登记 URL 冷却；无任何开关可放行", async () => {
+  it("(h) 无标签允许播放默认开：登记内存预取、不写负缓存/锚点/不清直链；关闭后恢复硬拒绝", async () => {
     const id = "pf-tagless";
     sqlite.prepare("DELETE FROM songs WHERE id = ?").run(id);
     sqlite.prepare(
       "INSERT INTO songs (id, title, artist, path, type, size, duration, suffix, url) VALUES (?,?,?,?,?,?,?,?,?)",
     ).run(id, "t", "a", "web:plugin:tagless", "web", 0, 200, "mp3", "http://up.example/tagless.mp3");
+    resetPrefetchForTest();
     resetContentJudgeSettings();
     mm.duration = 200; mm.bitrate = 0; mm.title = ""; mm.artist = "";
     await prefetchSong(id);
     await quiesce();
-    expect(prefetchHit(id)).toBeNull();
-    expect(getCachedPlayability(id)).toBe("unplayable"); // 普通硬拒绝：写不可播负缓存
-    expect(isUrlInCooldown("http://up.example/tagless.mp3")).toBe(true); // 登记 URL 冷却
-    const row = sqlite.prepare("SELECT url FROM songs WHERE id = ?").get(id) as any;
-    expect(row.url).toBe(""); // 清库内持久化坏链
+    // 默认打开：无标签允许本次内存预取播放，不写负缓存、不清直链、不登记 URL 冷却、不写锚点
+    expect(prefetchHit(id)).not.toBeNull();
+    expect(getCachedPlayability(id)).toBe("unknown");
+    expect(isUrlInCooldown("http://up.example/tagless.mp3")).toBe(false);
+    expect((sqlite.prepare("SELECT url FROM songs WHERE id = ?").get(id) as any).url).toBe("http://up.example/tagless.mp3");
+    expect(getRealTagsAnchor(id)).toBeNull();
 
-    // 旧开关字段无法放行
-    setContentJudgeSettings({ allowTaglessPlayback: true } as any);
+    // 关闭「无标签允许播放」后恢复硬拒绝：不登记 + 负缓存 + 清直链 + URL 冷却
+    // 用新 id 隔离第一轮已完成的 memfill（同一首已完成内存字节会被预取直接复用）
+    const id2 = "pf-tagless-off";
+    sqlite.prepare("DELETE FROM songs WHERE id = ?").run(id2);
+    sqlite.prepare(
+      "INSERT INTO songs (id, title, artist, path, type, size, duration, suffix, url) VALUES (?,?,?,?,?,?,?,?,?)",
+    ).run(id2, "t", "a", "web:plugin:tagless-off", "web", 0, 200, "mp3", "http://up.example/tagless-off.mp3");
+    resetPrefetchForTest();
     clearStreamFallbackCache();
-    await prefetchSong(id);
+    setContentJudgeSettings({ allowTaglessPlayback: false });
+    await prefetchSong(id2);
     await quiesce();
-    expect(prefetchHit(id)).toBeNull();
+    expect(prefetchHit(id2)).toBeNull();
+    expect(getCachedPlayability(id2)).toBe("unplayable");
+    expect(isUrlInCooldown("http://up.example/tagless-off.mp3")).toBe(true);
+    expect((sqlite.prepare("SELECT url FROM songs WHERE id = ?").get(id2) as any).url).toBe("");
+    expect(getRealTagsAnchor(id2)).toBeNull();
+    resetContentJudgeSettings();
   });
 
   it("(g) 判死但候选 URL 与持久化 songs.url 不同 ⇒ 不清库;相同才清", async () => {

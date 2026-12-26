@@ -194,7 +194,8 @@
 
 ### 6.4 内容确定性判官与标签补全职责（2026-12-26）
 
-- **内容确定性判官永久开启、不可关闭，但作用域仅限在线平台（web）音源**：在线播放/预取/下载/洗版全链路 fail-closed，必须同时具备判官通过结果、真实标签锚点 `realTags` 与候选元数据证据；解析失败/异常/超时/无锚点/无证据一律拒绝或跳过。无标签在线音频在播放/下载/洗版永久判死（`repair` 允许无标签但需有效时长或身份锚点）。
+- **内容确定性判官永久开启、不可关闭，但作用域仅限在线平台（web）音源**：在线播放/预取/下载/洗版全链路 fail-closed，必须同时具备判官通过结果、真实标签锚点 `realTags` 与候选元数据证据；解析失败/异常/超时/无锚点/无证据一律拒绝或跳过。下载/洗版与在线歌词/封面锚点解析永久拒绝无标签（`repair` 允许无标签但需有效时长或身份锚点）。
+- **唯一例外「无标签允许播放」（`allowTaglessPlayback`，默认打开，仅播放不落盘）**：`core-content-judge` 插件配置项「无标签允许播放」默认 `true`（前端插件管理页自动渲染并默认打开）。无标签（内嵌标题或歌手标签缺任一）在线音频在播放/预取/换源/远程即播/seek 链路仍必须通过音频头、最小体积/硬地板、metadata 解析 fail-closed、时长/码率推算、已有部分标签身份核对、版本标注无标题拒绝等其余限制后才放行，且判官结果带 `taglessPlayback:true` 标记；调用方只允许**内存/临时缓冲播放**，跳过 `rememberRealTags` 锚点写库、不落盘、不写 `songs.url`/正负缓存（换源走 provisional 临时放行不落库）。**风险提示**：缺少内嵌标题/歌手标签时无法保证播放内容与曲目 100% 一致（可能错版、串歌或同名误播），此例外只为最大化更多网络歌曲可播放；下载/洗版、在线歌词/封面锚点解析（`anchorResolve` 显式传 `allowTaglessPlayback:false`）永久拒绝无标签，不受该开关影响；关闭该开关后播放恢复 `dead:tagless`。
 - **自有音源不经过判官**：本地磁盘（`local`/`l:`）、SMB（`smb`/`s:`）、WebDAV（`webdav`/`w:`）属于用户自有可信音源，播放/预取/seek/标签修复一律不调用 `judgeFile`/`judgeBuffer`，不写判官负缓存、不清直链、不因时长/无标签/容器识别被拒绝；其歌词/封面**完全跳过 L1 核对与判官凭证**（落库歌词、sidecar、provider 歌词、封面缓存直接采用/写入，不调用 `judgeLyricContent`/`judgeLyricAsset`/`judgeCoverAsset`），在线 web 仍强制锚点 + L1。
 - **`realTags` 与别名**：判官从音频实际 metadata 提取并清洗真实标签（标题、完整歌手、专辑、专辑艺术家、轨号/总轨数、年份、流派、歌词、是否有封面、实际时长）；歌手别名只认 `artist_alias.kind='alias'`（不用 `member_of`/近似字），由 `core-content-judge` 插件 `allowArtistAlias`（默认 true）控制，判官、`importGate` 与 `tag-provider` 共用。
 - **`tag-provider` 内置在线标签补全**：产出 `metadata`/`cover`/`lyrics` 时附带候选证据 `match`；外置 `lyricProvider`/`coverProvider` 不返回 `match` 时按未验证处理（不写盘/不落库/不展示）；详见 `PLUGIN_DEV.md` §4.5/§4.6。

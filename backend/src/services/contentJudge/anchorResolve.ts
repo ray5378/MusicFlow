@@ -1,9 +1,9 @@
 // ==================== 内容确定性判官：锚点获取（L2/L5/L8） ====================
 //
 // 作用域：判官只对在线平台（web）音频生效。本地磁盘 / SMB / WebDAV 是自有可信音源，
-// 不调用 judgeFile/judgeBuffer；它们的歌词/封面锚点直接由曲库元数据构造（不判音频）。
+// 不调用 judgeFile/judgeBuffer；它们的歌词/封面直接跳过 L1 与判官凭证。
 //
-// 在线 web 歌曲必须拿到「判官通过后的真实标签锚点」：
+// 在线 web 歌曲必须拿到「判官通过后的真实标签锚点」（无标签播放例外不产生锚点）：
 //   1) 已缓存锚点（web 播放/预取/换源/远程即播判过）；
 //   2) web 行已缓存到本地的文件（cachePath）：judgeFile 现判；
 //   3) web 在线歌曲：只认锚点缓存；播放按需请求可短暂等待在途判官，列表封面不触发音频下载。
@@ -95,7 +95,10 @@ export async function resolveSongRealTagsAnchor(
   try {
     const localPath = await resolveLocalFilePath(song as any);
     if (localPath && existsSync(localPath)) {
-      const v = await judgeFile(localPath, Number(song.duration) || 0, want, undefined, purpose);
+      // 锚点解析不属于「无标签允许播放」例外：无标签文件不得成为歌词/封面锚点或写库。
+      const v = await judgeFile(localPath, Number(song.duration) || 0, want, undefined, purpose, {
+        allowTaglessPlayback: false,
+      });
       if (!v.dead && v.realTags) {
         if (song.id) rememberRealTags(song.id, v.realTags, "file");
         return v.realTags;

@@ -154,8 +154,11 @@ async function gateCandidateContent(
   }
   const pc = await import("../prefetchCache.js");
   const { judgeBuffer } = await import("../../contentJudge/judge.js");
-  // 换源闸门与预取/下载/洗版共用同一套内容判据(身份/时长/假成功/无标签永久判死)。
+  // 换源闸门与预取/下载/洗版共用同一套内容判据（身份/时长/假成功/过小等）；
+  // 唯一例外「无标签允许播放」默认开：仍须过音频头/体积/时长/码率/身份等其余限制，
+  // 但只放行不落盘的本次播放——不写锚点、不写库/URL、不持久化缓存，下载仍拒绝无标签。
   let verifiedVia = "metadata";
+  let taglessPlayback = false;
   {
     const verdict = await judgeBuffer(
       r.buf,
@@ -165,8 +168,8 @@ async function gateCandidateContent(
       "play",
     );
     if (verdict.dead) {
-      // 所有死因（含无标签/too-small/unverifiable）统一硬拒绝：URL 冷却 + 清掉库内同一条
-      // 持久坏链（仅当 songs.url === 该 URL）。无标签不存在任何软拒绝/放行开关。
+      // 非例外死因（身份矛盾/试听片段/过小/无法核实/关闭开关后的无标签等）统一硬拒绝：
+      // URL 冷却 + 清掉库内同一条持久坏链（仅当 songs.url === 该 URL）。
       markUrlDead(url);
       if (songId && !songId.startsWith("remote:")) clearDeadPersistedUrl(songId, url);
       const detail = verdict.detail ? ` (${verdict.detail})` : "";
@@ -174,8 +177,9 @@ async function gateCandidateContent(
       return { outcome: "rejected", reason: verdict.reason, detail: verdict.detail };
     }
     verifiedVia = verdict.via || "metadata";
-    // 判官通过：登记真实标签锚点（web 在线歌曲的歌词/封面只认这个锚点）。
-    if (verdict.realTags && songId && !songId.startsWith("remote:")) {
+    taglessPlayback = verdict.taglessPlayback === true;
+    // 完全确定性通过才登记真实标签锚点；无标签播放例外不写锚点（歌词/封面/回写仍要确定）。
+    if (!taglessPlayback && verdict.realTags && songId && !songId.startsWith("remote:")) {
       try {
         const { rememberRealTags } = await import("../../contentJudge/anchor.js");
         rememberRealTags(songId, verdict.realTags, "fallback");
@@ -200,6 +204,15 @@ async function gateCandidateContent(
       // 登记失败不影响已验证结论(出流侧会回退常规整曲缓冲)，但必须留痕以便真机取证。
       log.warn(`换源候选字节登记异常 ⇒ 出流回退常规整曲缓冲 song=${songId} err=${String(e)}`);
     }
+  }
+  if (taglessPlayback) {
+    // 无标签播放例外：返回 unverified ⇒ 调用方只做本次内存/临时放行（provisional），
+    // 不写 1h 正缓存、不回写 songs.url（不落库/不落盘）；但字节已在内存可复用。
+    log.warn(
+      `换源候选无标签播放例外 ⇒ 仅本次内存播放不落库 song=${songId} url=${url.slice(0, 96)}` +
+        ` via=${verifiedVia}（已过音频头/体积/时长/码率/身份等其余限制，缺少标签无法保证完全一致）`,
+    );
+    return { outcome: "unverified", reason: "tagless-allowed" };
   }
   return { outcome: "verified" };
 }
@@ -1176,11 +1189,13 @@ export async function gateRemoteStreamContent(
     "play",
   );
   if (verdict.dead) {
-    // 所有死因统一硬拒绝：URL 冷却（无标签不再软拒绝/放行）。
+    // 非例外死因统一硬拒绝：URL 冷却（无标签例外关闭或下载/洗版仍 dead:tagless）。
     markUrlDead(url);
     return { outcome: "rejected", reason: verdict.reason, detail: verdict.detail };
   }
-  if (verdict.realTags && meta.cacheKey && !meta.cacheKey.startsWith("remote:")) {
+  const taglessPlayback = verdict.taglessPlayback === true;
+  // 完全确定性通过才登记真实标签锚点；无标签播放例外不写锚点/不写库。
+  if (!taglessPlayback && verdict.realTags && meta.cacheKey && !meta.cacheKey.startsWith("remote:")) {
     try {
       const { rememberRealTags } = await import("../../contentJudge/anchor.js");
       rememberRealTags(meta.cacheKey, verdict.realTags, "remote");
@@ -1196,6 +1211,14 @@ export async function gateRemoteStreamContent(
     } catch {
       /* 字节登记失败不影响已验证结论，回退原链出流 */
     }
+  }
+  if (taglessPlayback) {
+    // 无标签播放例外：仅内存播放（membuf 不落盘/不落库），不写锚点/不持久化。
+    log.warn(
+      `远程候选无标签播放例外 ⇒ 仅内存播放不落库 key=${meta.cacheKey}` +
+        `（已过音频头/体积/时长/码率/身份等其余限制，缺少标签无法保证完全一致）`,
+    );
+    return { outcome: "unverified", reason: "tagless-allowed", membufUrl };
   }
   return { outcome: "verified", membufUrl };
 }
@@ -1255,6 +1278,8 @@ export async function resolveRemotePlayableStream(
     return { url };
   }
   if (outcome === "ok") addPlayable(meta.cacheKey);
+  // 无标签播放例外会返回 unverified + membufUrl：优先用内存缓冲出流（仍不落盘/不落库）。
+  if (gate.membufUrl) return { url: gate.membufUrl, fromMembuf: true };
   return { url };
 }
 

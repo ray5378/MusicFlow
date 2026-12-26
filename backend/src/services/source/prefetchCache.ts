@@ -899,7 +899,8 @@ async function doPrefetchInner(songId: string, bucketId: string = DEFAULT_PREFET
     }
     // ---- 完整性判官（仅在线平台音源；本地/SMB/WebDAV 不判官）----
     // 依据是「整首字节已在手里」这个硬事实：判死 ⇒ 不登记 + 记无源负缓存 + 换下一个候选。
-    // 无标签属于普通硬拒绝（写不可播负缓存、清库内直链、登记 URL 冷却），无任何放行开关。
+    // 唯一例外「无标签允许播放」（默认开）：仍须过音频头/体积/时长/码率/身份等其余限制；
+    // 通过后仅登记内存预取用于本次播放，不写锚点、不落盘、不写库；下载/洗版仍永久拒绝无标签。
     if (needJudge) {
       const expectedSec = candidateDurationSec(cand, row);
       const verdict = await judgeBuffer(
@@ -946,8 +947,15 @@ async function doPrefetchInner(songId: string, bucketId: string = DEFAULT_PREFET
         return "dead";
       }
       evaluatedIds.add(cand.id);
-      // 判官通过：登记真实标签锚点（供该 web 歌曲在线歌词/封面判定使用）。
-      if (verdict.realTags) {
+      if (verdict.taglessPlayback) {
+        // 无标签播放例外：只放行内存预取/播放，不写真实标签锚点（歌词/封面/回写仍要完全确定），
+        // 不落盘、不写库；无法保证与曲目 100% 一致。
+        log.warn(
+          `[prefetch] ${songId} cand=${cand.id} 无标签播放例外：已过音频头/体积/时长/码率/身份等其余限制，` +
+            `缺少内嵌标签无法保证完全一致 ⇒ 仅内存预取，不落盘/不写锚点`,
+        );
+      } else if (verdict.realTags) {
+        // 完全确定性通过：登记真实标签锚点（供该 web 歌曲在线歌词/封面判定使用）。
         try {
           rememberRealTags(cand.id, verdict.realTags, "prefetch");
           if (resolvedId && resolvedId !== cand.id) rememberRealTags(resolvedId, verdict.realTags, "prefetch");

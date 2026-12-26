@@ -34,6 +34,7 @@ import {
   resetContentJudgeSettings,
   setContentJudgeSettings,
 } from "../../../src/services/contentJudge/config.js";
+import { getRealTagsAnchor } from "../../../src/services/contentJudge/anchor.js";
 
 const PROVIDER = "cg-test-provider";
 
@@ -150,24 +151,31 @@ const CAND_GOOD = { id: "c-good", name: "恋人", artist: "李荣浩", album: "�
 const CAND_TAGLESS = { id: "c-tagless", name: "恋人", artist: "李荣浩", album: "黑马", duration: 275, source: "netease", marker: "TAGLESSAUDIO" };
 
 describe("换源内容身份闸门", () => {
-  it("无标签候选永久硬拒绝(记 URL 冷却/清库直链/写不可播负缓存；无任何开关可放行)", async () => {
+  it("无标签候选默认允许播放(仅临时内存放行、不落库/不写锚点)；关闭开关后恢复硬拒绝", async () => {
     const u = "http://gm/TAGLESSAUDIO?id=c-tagless";
     seedSong("cg-tagless", { url: u });
     candidates = [CAND_TAGLESS];
     stubFetchByMarker();
     resetContentJudgeSettings();
     const hit = await findFallbackStream("cg-tagless", "恋人", "李荣浩", "黑马", 275, PROVIDER, "qq");
-    expect(hit).toBeNull();
-    expect(isUrlInCooldown(u)).toBe(true); // 普通硬拒绝：登记 URL 冷却
-    expect(getCachedPlayability("cg-tagless")).toBe("unplayable"); // 写不可播负缓存
+    expect(hit).toEqual({ url: u, source: "netease" });
+    expect(isFallbackProvisional("cg-tagless")).toBe(true); // 仅临时放行，不写 1h 正缓存/不落库
+    expect(isUrlInCooldown(u)).toBe(false); // 不登记 URL 冷却
+    // 仅 60s provisional 临时记录（非 1h 正缓存/非落库）；不写不可播负缓存
+    expect(getCachedPlayability("cg-tagless")).toBe("playable");
+    expect(getRealTagsAnchor("cg-tagless")).toBeNull(); // 不写真实标签锚点
     const row = db.select().from(songs).where(eq(songs.id, "cg-tagless")).get() as any;
-    expect(row?.url).not.toBe(u); // 清库内持久化坏链
+    expect(row?.url).toBe(u); // 不清库内直链（不落库改动）
 
-    // 旧开关字段无法放行；清播放侧缓存后仍拒绝
-    setContentJudgeSettings({ allowTaglessPlayback: true } as any);
+    // 关闭「无标签允许播放」⇒ 恢复硬拒绝：记 URL 冷却/清直链/写不可播负缓存
+    setContentJudgeSettings({ allowTaglessPlayback: false });
     clearStreamFallbackCache();
     const hit2 = await findFallbackStream("cg-tagless", "恋人", "李荣浩", "黑马", 275, PROVIDER, "qq");
     expect(hit2).toBeNull();
+    expect(isUrlInCooldown(u)).toBe(true);
+    expect(getCachedPlayability("cg-tagless")).toBe("unplayable");
+    const row2 = db.select().from(songs).where(eq(songs.id, "cg-tagless")).get() as any;
+    expect(row2?.url).not.toBe(u);
   });
 
   it("首个候选内容不符(时长/标签矛盾) ⇒ 拒绝并继续,命中下一个合格候选", async () => {

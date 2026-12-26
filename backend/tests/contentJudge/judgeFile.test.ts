@@ -10,6 +10,7 @@ import {
 import { getContentJudgeSettings } from "../../src/services/contentJudge/config.js";
 
 const SETTINGS = {
+  allowTaglessPlayback: true,
   allowArtistAlias: true,
   durationDeltaSec: 3,
   bitrateDeltaSec: 10,
@@ -36,7 +37,7 @@ describe("judgeContentEvidence：内容身份判定", () => {
     expect(v.reason).toBe("not-audio");
   });
 
-  it("标签身份矛盾 ⇒ identity；无标签在 play/download 永久判 tagless（无开关可放行）", async () => {
+  it("标签身份矛盾 ⇒ identity；无标签默认仅 play 例外放行(标记 taglessPlayback)，download 仍 tagless", async () => {
     const wrong = await judgeContentEvidence(
       {
         sizeBytes: 200 * 1024,
@@ -50,22 +51,33 @@ describe("judgeContentEvidence：内容身份判定", () => {
     expect(wrong.dead).toBe(true);
     expect(wrong.reason).toBe("identity");
 
-    for (const purpose of ["play", "download"] as const) {
-      const noTags = await judgeContentEvidence(
-        {
-          sizeBytes: 200 * 1024,
-          sniff: { kind: "mp3", audio: true },
-          readMeta: async () => ({ common: {}, format: { duration: 200 } }),
-        },
-        200,
-        { title: "目标歌", artist: "目标歌手" },
-        SETTINGS,
-        purpose,
-      );
-      expect(noTags.dead).toBe(true);
-      expect(noTags.reason).toBe("tagless");
-      expect(noTags.realTags?.title).toBe("");
-    }
+    const ev = () => ({
+      sizeBytes: 200 * 1024,
+      sniff: { kind: "mp3" as const, audio: true },
+      readMeta: async () => ({ common: {}, format: { duration: 200 } }),
+    });
+    // 默认打开「无标签允许播放」：play 放行且必须带 taglessPlayback 标记（调用方只做内存播放、不落盘）
+    const noTagsPlay = await judgeContentEvidence(ev(), 200, { title: "目标歌", artist: "目标歌手" }, SETTINGS, "play");
+    expect(noTagsPlay.dead).toBe(false);
+    expect(noTagsPlay.taglessPlayback).toBe(true);
+    expect(noTagsPlay.realTags?.title).toBe("");
+    // 下载/洗版永久拒绝无标签，不受播放开关影响
+    const noTagsDl = await judgeContentEvidence(ev(), 200, { title: "目标歌", artist: "目标歌手" }, SETTINGS, "download");
+    expect(noTagsDl.dead).toBe(true);
+    expect(noTagsDl.reason).toBe("tagless");
+    expect(noTagsDl.taglessPlayback).toBeUndefined();
+    expect(noTagsDl.realTags?.title).toBe("");
+    // 关闭开关（设置或调用 opts 显式禁用，如锚点解析）⇒ 恢复 dead:tagless
+    const noTagsSettingsOff = await judgeContentEvidence(
+      ev(), 200, { title: "目标歌", artist: "目标歌手" }, { ...SETTINGS, allowTaglessPlayback: false }, "play",
+    );
+    expect(noTagsSettingsOff.dead).toBe(true);
+    expect(noTagsSettingsOff.reason).toBe("tagless");
+    const noTagsOptsOff = await judgeContentEvidence(
+      ev(), 200, { title: "目标歌", artist: "目标歌手" }, SETTINGS, "play", { allowTaglessPlayback: false },
+    );
+    expect(noTagsOptsOff.dead).toBe(true);
+    expect(noTagsOptsOff.reason).toBe("tagless");
   });
 
   it("repair 用途：无标签但有时长锚点可修复；全无锚点按 unverifiable 拒绝；身份矛盾仍 identity", async () => {
@@ -388,7 +400,7 @@ describe("judgeContentEvidence：内容身份判定", () => {
     expect(urbanBeat.dead).toBe(true);
     expect(urbanBeat.reason).toBe("identity");
 
-    // 无标签音频 + 期望标题带版本标注 ⇒ identity 判死（无法确认版本，fail-closed；开关打开也不放行）
+    // 无标签音频 + 期望标题带版本标注 ⇒ identity 判死（无法确认版本，fail-closed；无标签播放例外也不放行）
     const taglessLive = await judgeContentEvidence(
       {
         sizeBytes: 200 * 1024,
@@ -429,22 +441,34 @@ describe("judgeContentEvidence：内容身份判定", () => {
     expect(taglessRemix.dead).toBe(true);
     expect(taglessRemix.reason).toBe("identity");
 
-    // 无标签 + 普通标题：播放/下载永久判 tagless（不存在任何放行开关）；仅 repair 允许带锚点修复
-    for (const purpose of ["play", "download"] as const) {
-      const taglessPlain = await judgeContentEvidence(
-        {
-          sizeBytes: 200 * 1024,
-          sniff: { kind: "mp3", audio: true },
-          readMeta: async () => ({ common: {}, format: { duration: 200 } }),
-        },
-        200,
-        { title: "Forever Love", artist: "王力宏" },
-        SETTINGS,
-        purpose,
-      );
-      expect(taglessPlain.dead).toBe(true);
-      expect(taglessPlain.reason).toBe("tagless");
-    }
+    // 无标签 + 普通标题：默认仅 play 例外放行（带 taglessPlayback 标记）；download 仍永久 tagless；repair 带锚点修复
+    const taglessPlainPlay = await judgeContentEvidence(
+      {
+        sizeBytes: 200 * 1024,
+        sniff: { kind: "mp3", audio: true },
+        readMeta: async () => ({ common: {}, format: { duration: 200 } }),
+      },
+      200,
+      { title: "Forever Love", artist: "王力宏" },
+      SETTINGS,
+      "play",
+    );
+    expect(taglessPlainPlay.dead).toBe(false);
+    expect(taglessPlainPlay.taglessPlayback).toBe(true);
+
+    const taglessPlainDownload = await judgeContentEvidence(
+      {
+        sizeBytes: 200 * 1024,
+        sniff: { kind: "mp3", audio: true },
+        readMeta: async () => ({ common: {}, format: { duration: 200 } }),
+      },
+      200,
+      { title: "Forever Love", artist: "王力宏" },
+      SETTINGS,
+      "download",
+    );
+    expect(taglessPlainDownload.dead).toBe(true);
+    expect(taglessPlainDownload.reason).toBe("tagless");
 
     const taglessRepair = await judgeContentEvidence(
       {
@@ -470,8 +494,8 @@ describe("judgeContentEvidence：内容身份判定", () => {
       { title: "Forever Love", artist: "王力宏" },
       SETTINGS,
     );
-    expect(titleOnly.dead).toBe(true);
-    expect(titleOnly.reason).toBe("tagless");
+    expect(titleOnly.dead).toBe(false);
+    expect(titleOnly.taglessPlayback).toBe(true);
 
     const artistOnly = await judgeContentEvidence(
       {
@@ -483,8 +507,8 @@ describe("judgeContentEvidence：内容身份判定", () => {
       { title: "Forever Love", artist: "王力宏" },
       SETTINGS,
     );
-    expect(artistOnly.dead).toBe(true);
-    expect(artistOnly.reason).toBe("tagless");
+    expect(artistOnly.dead).toBe(false);
+    expect(artistOnly.taglessPlayback).toBe(true);
 
     const bothTags = await judgeContentEvidence(
       {
@@ -497,6 +521,52 @@ describe("judgeContentEvidence：内容身份判定", () => {
       SETTINGS,
     );
     expect(bothTags.dead).toBe(false);
+  });
+
+  it("无标签播放例外仍受其余限制：试听片段/体积不足/硬地板/解析失败均判死", async () => {
+    const sniff = { kind: "mp3" as const, audio: true };
+    const preview = await judgeContentEvidence(
+      {
+        sizeBytes: 200 * 1024,
+        sniff,
+        readMeta: async () => ({ common: {}, format: { duration: 30 } }),
+      },
+      200,
+      { title: "目标歌", artist: "目标歌手" },
+      SETTINGS,
+      "play",
+    );
+    expect(preview.dead).toBe(true);
+    expect(preview.reason).toBe("preview");
+    expect(preview.taglessPlayback).toBeUndefined();
+
+    const tooSmall = await judgeContentEvidence(
+      {
+        sizeBytes: 10 * 1024,
+        sniff,
+        readMeta: async () => ({ common: {}, format: { duration: 200 } }),
+      },
+      200,
+      { title: "目标歌", artist: "目标歌手" },
+      SETTINGS,
+      "play",
+    );
+    expect(tooSmall.dead).toBe(true);
+    expect(tooSmall.reason).toBe("too-small-hard");
+
+    const unverifiable = await judgeContentEvidence(
+      {
+        sizeBytes: 200 * 1024,
+        sniff,
+        readMeta: async () => null,
+      },
+      200,
+      { title: "目标歌", artist: "目标歌手" },
+      SETTINGS,
+      "play",
+    );
+    expect(unverifiable.dead).toBe(true);
+    expect(unverifiable.reason).toBe("unverifiable");
   });
 
   it("配置即时影响判死线（durationDeltaSec 可放宽）", async () => {
