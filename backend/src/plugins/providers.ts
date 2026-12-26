@@ -194,7 +194,7 @@ export interface LyricsWithEvidence {
  * 会拖死整条按需请求，后面的快速源（如 go-music-dl 直连 URL）永远轮不到。
  * 超时后跳过该源继续下一个；音频判官链路（注入 validate*）不受此预算影响。
  */
-const METADATA_PROVIDER_TIMEOUT_MS = 800;
+const METADATA_PROVIDER_TIMEOUT_MS = 10_000;
 const PROVIDER_TIMEOUT = Symbol("provider-timeout");
 
 async function awaitProviderWithTimeout<T>(p: Promise<T>, ms: number): Promise<T | typeof PROVIDER_TIMEOUT> {

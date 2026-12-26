@@ -10,7 +10,7 @@
 import "../plugins/_env.js";
 // 2026-11-22:歌词内容闸门要求≥5 行，非空假歌词统一补足（空串保持为空）。
 const L5 = (s: string) => s + "\n[00:10.00]l2\n[00:20.00]l3\n[00:30.00]l4\n[00:40.00]l5";
-import { describe, it, expect, beforeAll, beforeEach } from "vitest";
+import { describe, it, expect, beforeAll, beforeEach, vi } from "vitest";
 import { Hono } from "hono";
 import md5 from "md5";
 import { eq } from "drizzle-orm";
@@ -184,26 +184,40 @@ describe("searchLyrics/searchCover 按优先级取源", () => {
   });
 
   it("searchLyrics:首源卡住超单源预算 → 跳过并命中后面的快源", async () => {
-    const calls: string[] = [];
-    enablePlugin("ly-slow", ["lyricProvider"], { searchLyrics: async () => { calls.push("slow"); return new Promise(() => {}); } });
-    enablePlugin("ly-fast", ["lyricProvider"], { searchLyrics: async () => { calls.push("fast"); return { lrc: L5("[00:00.00]FAST") }; } });
-    setSetting("lyrics.providerPriority", JSON.stringify(["ly-slow", "ly-fast"]));
+    vi.useFakeTimers();
+    try {
+      const calls: string[] = [];
+      enablePlugin("ly-slow", ["lyricProvider"], { searchLyrics: async () => { calls.push("slow"); return new Promise(() => {}); } });
+      enablePlugin("ly-fast", ["lyricProvider"], { searchLyrics: async () => { calls.push("fast"); return { lrc: L5("[00:00.00]FAST") }; } });
+      setSetting("lyrics.providerPriority", JSON.stringify(["ly-slow", "ly-fast"]));
 
-    const r = await searchLyrics({ title: "x", artist: "y" });
-    expect(r).toContain("FAST");
-    expect(calls).toEqual(["slow", "fast"]);
-  }, 5000);
+      const p = searchLyrics({ title: "x", artist: "y" });
+      await vi.advanceTimersByTimeAsync(10_001);
+      const r = await p;
+      expect(r).toContain("FAST");
+      expect(calls).toEqual(["slow", "fast"]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 
   it("searchCover:首源卡住超单源预算 → 跳过并命中后面的快源", async () => {
-    const calls: string[] = [];
-    enablePlugin("cv-slow", ["coverProvider"], { searchCover: async () => { calls.push("slow"); return new Promise(() => {}); } });
-    enablePlugin("cv-fast", ["coverProvider"], { searchCover: async () => { calls.push("fast"); return { url: "http://x/fast.jpg" }; } });
-    setSetting("cover.providerPriority", JSON.stringify(["cv-slow", "cv-fast"]));
+    vi.useFakeTimers();
+    try {
+      const calls: string[] = [];
+      enablePlugin("cv-slow", ["coverProvider"], { searchCover: async () => { calls.push("slow"); return new Promise(() => {}); } });
+      enablePlugin("cv-fast", ["coverProvider"], { searchCover: async () => { calls.push("fast"); return { url: "http://x/fast.jpg" }; } });
+      setSetting("cover.providerPriority", JSON.stringify(["cv-slow", "cv-fast"]));
 
-    const r = await searchCover({ title: "x", artist: "y" });
-    expect(r).toBe("http://x/fast.jpg");
-    expect(calls).toEqual(["slow", "fast"]);
-  }, 5000);
+      const p = searchCover({ title: "x", artist: "y" });
+      await vi.advanceTimersByTimeAsync(10_001);
+      const r = await p;
+      expect(r).toBe("http://x/fast.jpg");
+      expect(calls).toEqual(["slow", "fast"]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
 
 // ==================== 路由 GET/PUT 兼容 ====================
