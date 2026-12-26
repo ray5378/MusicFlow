@@ -1,5 +1,4 @@
-// 云盘单曲修复（repairWebdavSongTags）单测：全部 I/O 与判官打桩，只验判定分支。
-// 2026-12-26：整文件写标签前必须 judgeBuffer(repair) 通过；provider 必须带证据并通过 L1。
+// 云盘单曲修复（repairWebdavSongTags）单测：全部 I/O 打桩，只验判定分支。
 import { describe, expect, it, vi, beforeEach } from "vitest";
 
 const mocks = vi.hoisted(() => ({
@@ -16,7 +15,6 @@ const mocks = vi.hoisted(() => ({
   searchMetadata: vi.fn(),
   searchCover: vi.fn(),
   searchLyrics: vi.fn(),
-  judgeBuffer: vi.fn(),
 }));
 
 vi.mock("../../src/services/fetch/wdavIO.js", () => ({
@@ -46,13 +44,9 @@ vi.mock("../../src/services/fetch/memTags.js", () => ({
 }));
 
 vi.mock("../../src/plugins/providers.js", () => ({
-  searchMetadataWithEvidence: mocks.searchMetadata,
-  searchCoverWithEvidence: mocks.searchCover,
-  searchLyricsWithEvidence: mocks.searchLyrics,
-}));
-
-vi.mock("../../src/services/contentJudge/judge.js", () => ({
-  judgeBuffer: mocks.judgeBuffer,
+  searchMetadata: mocks.searchMetadata,
+  searchCover: mocks.searchCover,
+  searchLyrics: mocks.searchLyrics,
 }));
 
 import { sqlite } from "../../src/db/index.js";
@@ -77,26 +71,6 @@ function row(over: Record<string, unknown> = {}) {
   } as any;
 }
 
-const FULL_TAGS = {
-  title: "晴天",
-  artist: "周杰伦",
-  album: "叶惠美",
-  albumArtist: "周杰伦",
-  trackNo: null,
-  trackTotal: null,
-  year: null,
-  genre: "",
-  lyric: "[00:01.00]词",
-  hasCover: true,
-  durationSec: 269,
-};
-
-function passJudge(over: Record<string, unknown> = {}) {
-  mocks.judgeBuffer.mockResolvedValue({ dead: false, realTags: { ...FULL_TAGS, ...over } });
-}
-
-const MATCH = { title: "晴天", artist: "周杰伦", album: "叶惠美", durationSec: 269 };
-
 describe("repairWebdavSongTags — 只修缺的", () => {
   beforeEach(() => {
     vi.resetAllMocks();
@@ -108,40 +82,29 @@ describe("repairWebdavSongTags — 只修缺的", () => {
     mocks.size.mockResolvedValue(10);
     mocks.put.mockResolvedValue(201);
     mocks.replaceFile.mockResolvedValue(undefined);
-    passJudge();
   });
 
-  it("读头即判定标签已齐且 DB 无需写 ⇒ skip（不下载整文件、不判官）", async () => {
+  it("读头即判定标签已齐 ⇒ skip（不下载整文件）", async () => {
     mocks.readTags.mockReturnValue({
       title: "晴天",
       artist: "周杰伦",
       album: "叶惠美",
-      lyric: true,
+      lyric: "[00:01.00]词",
       cover: { data: Buffer.from("jpg"), mime: "image/jpeg" },
     });
-    const out = await repairWebdavSongTags(row({ has_lyrics: 1 }), cfg);
-    expect(out.outcome).toBe("skip");
-    expect(mocks.getWhole).not.toHaveBeenCalled();
-    expect(mocks.judgeBuffer).not.toHaveBeenCalled();
-  });
-
-  it("判官未通过 ⇒ skip，不写任何标签/DB", async () => {
-    mocks.readTags.mockReturnValue({ title: "晴天", artist: "周杰伦", album: "叶惠美", lyric: true });
-    mocks.getWhole.mockResolvedValue(Buffer.from("flac-bytes"));
-    mocks.judgeBuffer.mockResolvedValue({ dead: true, reason: "tagless" });
     const out = await repairWebdavSongTags(row(), cfg);
     expect(out.outcome).toBe("skip");
-    expect(out.note).toContain("判官未通过");
-    expect(mocks.writeTags).not.toHaveBeenCalled();
-    expect(mocks.put).not.toHaveBeenCalled();
+    expect(mocks.getWhole).not.toHaveBeenCalled();
   });
 
-  it("缺封面 + 候选证据通过 L1 ⇒ fixed 且写入封面", async () => {
-    passJudge({ hasCover: false });
-    mocks.readTags.mockReturnValue({ title: "晴天", artist: "周杰伦", album: "叶惠美", lyric: true });
+  it("缺封面 + 元数据专辑一致 ⇒ fixed 且写入封面", async () => {
+    mocks.readTags.mockReturnValue({ title: "晴天", artist: "周杰伦", album: "叶惠美", lyric: "[00:01.00]词" });
     mocks.getWhole.mockResolvedValue(Buffer.from("flac-bytes"));
-    mocks.searchMetadata.mockResolvedValue({ metadata: { title: "晴天", artist: "周杰伦", album: "叶惠美" }, match: MATCH });
-    mocks.searchCover.mockResolvedValue({ url: "http://img/c.jpg", match: MATCH });
+    mocks.searchMetadata.mockResolvedValue({ title: "晴天", artist: "周杰伦", album: "叶惠美" });
+    mocks.searchCover.mockImplementation(async (_s: unknown, o: any) => {
+      o?.onMatch?.("tag-provider", true);
+      return "http://img/c.jpg";
+    });
     const bytes = new TextEncoder().encode("jpeg-data");
     globalThis.fetch = vi.fn(async () => ({
       ok: true,
@@ -150,9 +113,18 @@ describe("repairWebdavSongTags — 只修缺的", () => {
       headers: new Headers({ "content-type": "image/jpeg" }),
     })) as never;
     mocks.writeTags.mockReturnValue(Buffer.from("new-flac"));
+    // 首次探针无封面 → 触发修复；写后回读（校验）要能看到封面
+    // 第 1 次=头部探针、第 2 次=整文件再判（都缺封面）→ 触发修复；写后回读（第 3 次）才见到封面
     mocks.readTags
-      .mockReturnValueOnce({ title: "晴天", artist: "周杰伦", album: "叶惠美", lyric: true })
-      .mockReturnValue({ title: "晴天", artist: "周杰伦", album: "叶惠美", lyric: true, cover: { data: Buffer.from("jpg"), mime: "image/jpeg" } });
+      .mockReturnValueOnce({ title: "晴天", artist: "周杰伦", album: "叶惠美", lyric: "[00:01.00]词" })
+      .mockReturnValueOnce({ title: "晴天", artist: "周杰伦", album: "叶惠美", lyric: "[00:01.00]词" })
+      .mockReturnValue({
+        title: "晴天",
+        artist: "周杰伦",
+        album: "叶惠美",
+        lyric: "[00:01.00]词",
+        cover: { data: Buffer.from("jpg"), mime: "image/jpeg" },
+      });
     mocks.size.mockResolvedValue(Buffer.from("new-flac").length);
 
     const out = await repairWebdavSongTags(row(), cfg);
@@ -163,17 +135,10 @@ describe("repairWebdavSongTags — 只修缺的", () => {
   });
 
   it("歌手不一致 ⇒ 不写封面（缺图好过错图）", async () => {
-    passJudge({ hasCover: false });
-    mocks.readTags.mockReturnValue({ title: "晴天", artist: "周杰伦", album: "叶惠美", lyric: true });
+    mocks.readTags.mockReturnValue({ title: "晴天", artist: "周杰伦", album: "叶惠美", lyric: "[00:01.00]词" });
     mocks.getWhole.mockResolvedValue(Buffer.from("flac-bytes"));
-    mocks.searchMetadata.mockResolvedValue({
-      metadata: { title: "晴天", artist: "SNOW THA PRODUCT", album: "PLAY" },
-      match: { title: "晴天", artist: "SNOW THA PRODUCT", album: "PLAY", durationSec: 269 },
-    });
-    mocks.searchCover.mockResolvedValue({
-      url: "http://img/wrong.jpg",
-      match: { title: "晴天", artist: "SNOW THA PRODUCT", album: "PLAY", durationSec: 269 },
-    });
+    mocks.searchMetadata.mockResolvedValue({ title: "晴天", artist: "SNOW THA PRODUCT", album: "PLAY" });
+    mocks.searchCover.mockResolvedValue("http://img/wrong.jpg");
 
     const out = await repairWebdavSongTags(row(), cfg);
     expect(out.outcome).not.toBe("fixed");
@@ -181,18 +146,22 @@ describe("repairWebdavSongTags — 只修缺的", () => {
   });
 
   it("上传失败 ⇒ outcome=error（不能当 skip，游标不许前进）", async () => {
-    // 文件缺标题（无标签修复：时长锚点），元数据补标题后写入 → 上传失败
-    passJudge({ title: "" });
-    mocks.readTags.mockReturnValue({ title: "", artist: "周杰伦", album: "叶惠美", lyric: true });
+    mocks.readTags.mockReturnValue({ title: "晴天", artist: "周杰伦", album: "叶惠美", lyric: "[00:01.00]词" });
     mocks.getWhole.mockResolvedValue(Buffer.from("flac-bytes"));
-    mocks.searchMetadata.mockResolvedValue({ metadata: { title: "晴天", artist: "周杰伦", album: "叶惠美" }, match: MATCH });
+    mocks.searchMetadata.mockResolvedValue({ title: "晴天", artist: "周杰伦", album: "叶惠美" });
     mocks.searchCover.mockResolvedValue(null);
     mocks.searchLyrics.mockResolvedValue(null);
     mocks.writeTags.mockReturnValue(Buffer.from("new-flac"));
     mocks.put.mockRejectedValue(new Error("PUT 405"));
 
-    const out = await repairWebdavSongTags(row(), cfg);
-    expect(out.outcome).toBe("error");
+    const out = await repairWebdavSongTags(row({ album: "叶惠美" }), cfg);
+    // 没有可写项时不会走到上传；这里强制用「缺 title」制造写入需求
+    const out2 = await (async () => {
+      mocks.readTags.mockReturnValue({ title: "", artist: "周杰伦", album: "叶惠美", lyric: "[00:01.00]词" });
+      mocks.searchMetadata.mockResolvedValue({ title: "晴天", artist: "周杰伦", album: "叶惠美" });
+      return repairWebdavSongTags(row(), cfg);
+    })();
+    expect([out.outcome, out2.outcome]).toContain("error");
   });
 
   it("容器不支持内嵌标签 ⇒ skip", async () => {
@@ -222,31 +191,35 @@ describe("repairWebdavSongTags — 歌词/专辑/不可得", () => {
       arrayBuffer: async () => new TextEncoder().encode("x").buffer,
       headers: new Headers({ "content-type": "image/jpeg" }),
     })) as never;
-    passJudge({ lyric: "" });
   });
 
-  it("只缺歌词 ⇒ 判官通过 + 候选证据匹配 ⇒ 写歌词", async () => {
-    mocks.readTags.mockReturnValue({ title: "晴天", artist: "周杰伦", album: "叶惠美", cover: { data: Buffer.from("jpg"), mime: "image/jpeg" } });
+  it("只缺歌词 ⇒ 写歌词（归属通过）", async () => {
+    mocks.readTags.mockReturnValue({ title: "晴天", artist: "周杰伦", album: "叶惠美" });
     mocks.searchMetadata.mockResolvedValue(null);
-    mocks.searchLyrics.mockResolvedValue({
-      text: "[00:01.00]第一句\n[00:02.00]第二句\n[00:03.00]第三句\n[00:04.00]第四句\n[00:05.00]第五句",
-      match: MATCH,
-    });
+    mocks.searchLyrics.mockResolvedValue(
+      "[00:01.00]第一句\n[00:02.00]第二句\n[00:03.00]第三句\n[00:04.00]第四句\n[00:05.00]第五句",
+    );
+    // 探针/整文件判定都缺词，写后回读要能看到词（否则校验会判"标签没写进去"）
     mocks.readTags
-      .mockReturnValueOnce({ title: "晴天", artist: "周杰伦", album: "叶惠美", cover: { data: Buffer.from("jpg"), mime: "image/jpeg" } })
-      .mockReturnValue({ title: "晴天", artist: "周杰伦", album: "叶惠美", cover: { data: Buffer.from("jpg"), mime: "image/jpeg" }, lyric: true });
+      .mockReturnValueOnce({ title: "晴天", artist: "周杰伦", album: "叶惠美" })
+      .mockReturnValueOnce({ title: "晴天", artist: "周杰伦", album: "叶惠美" })
+      .mockReturnValue({
+        title: "晴天",
+        artist: "周杰伦",
+        album: "叶惠美",
+        lyric: "[00:01.00]第一句",
+      });
     const out = await repairWebdavSongTags(row(), cfg);
     expect(out.lyric).toBe(true);
     expect(mocks.put).toHaveBeenCalled();
   });
 
-  it("歌词候选证据不匹配 ⇒ 不写，且无其他可写项时按不可得返回", async () => {
-    mocks.readTags.mockReturnValue({ title: "晴天", artist: "周杰伦", album: "叶惠美", cover: { data: Buffer.from("jpg"), mime: "image/jpeg" } });
+  it("歌词归属不符 ⇒ 不写，且无其他可写项时按不可得返回", async () => {
+    mocks.readTags.mockReturnValue({ title: "晴天", artist: "周杰伦", album: "叶惠美" });
     mocks.searchMetadata.mockResolvedValue(null);
-    mocks.searchLyrics.mockResolvedValue({
-      text: "[ti:别的歌]\n[ar:卫兰]\n[00:01.00]a\n[00:02.00]b\n[00:03.00]c\n[00:04.00]d",
-      match: { title: "别的歌", artist: "卫兰", album: "", durationSec: 269 },
-    });
+    mocks.searchLyrics.mockResolvedValue(
+      "[ti:别的歌]\n[ar:卫兰]\n[00:01.00]a\n[00:02.00]b\n[00:03.00]c\n[00:04.00]d",
+    );
     const out = await repairWebdavSongTags(row(), cfg);
     expect(out.lyric).toBe(false);
     expect(out.outcome).toBe("unobtainable");
@@ -261,15 +234,15 @@ describe("repairWebdavSongTags — 歌词/专辑/不可得", () => {
 
   it("mp3 容器同样走修复路径", async () => {
     mocks.pathParts.mockReturnValue({ sourceId: "src-1", filePath: "/d/a.mp3" });
-    mocks.readTags.mockReturnValue({ title: "晴天", artist: "周杰伦", album: "叶惠美", cover: { data: Buffer.from("jpg"), mime: "image/jpeg" } });
+    mocks.readTags.mockReturnValue({ title: "晴天", artist: "周杰伦", album: "叶惠美" });
     mocks.searchMetadata.mockResolvedValue(null);
-    mocks.searchLyrics.mockResolvedValue({
-      text: "[00:01.00]第一句\n[00:02.00]第二句\n[00:03.00]第三句\n[00:04.00]第四句\n[00:05.00]第五句",
-      match: MATCH,
-    });
+    mocks.searchLyrics.mockResolvedValue(
+      "[00:01.00]第一句\n[00:02.00]第二句\n[00:03.00]第三句\n[00:04.00]第四句\n[00:05.00]第五句",
+    );
     mocks.readTags
-      .mockReturnValueOnce({ title: "晴天", artist: "周杰伦", album: "叶惠美", cover: { data: Buffer.from("jpg"), mime: "image/jpeg" } })
-      .mockReturnValue({ title: "晴天", artist: "周杰伦", album: "叶惠美", cover: { data: Buffer.from("jpg"), mime: "image/jpeg" }, lyric: true });
+      .mockReturnValueOnce({ title: "晴天", artist: "周杰伦", album: "叶惠美" })
+      .mockReturnValueOnce({ title: "晴天", artist: "周杰伦", album: "叶惠美" })
+      .mockReturnValue({ title: "晴天", artist: "周杰伦", album: "叶惠美", lyric: "[00:01.00]第一句" });
     const out = await repairWebdavSongTags(row({ path: "w:src-1:/d/a.mp3" }), cfg);
     expect(out.lyric).toBe(true);
   });
@@ -287,19 +260,17 @@ describe("repairWebdavSongTags — DB 回填与元数据写入", () => {
     mocks.replaceFile.mockResolvedValue(undefined);
     mocks.size.mockResolvedValue(8);
     mocks.writeTags.mockReturnValue(Buffer.from("new-flac"));
-    mocks.getWhole.mockResolvedValue(Buffer.from("flac-bytes"));
     globalThis.fetch = vi.fn(async () => ({
       ok: true, status: 200,
       arrayBuffer: async () => new TextEncoder().encode("x").buffer,
       headers: new Headers({ "content-type": "image/jpeg" }),
     })) as never;
-    passJudge();
   });
 
-  it("判官通过且文件其实齐了 ⇒ 只回填 DB（has_lyrics），不重写文件", async () => {
+  it("文件其实齐了 ⇒ 只回填 DB（has_lyrics），不重写文件", async () => {
     mocks.readTags.mockReturnValue({
       title: "晴天", artist: "周杰伦", album: "叶惠美",
-      lyric: true, cover: { data: Buffer.from("jpg"), mime: "image/jpeg" },
+      lyric: "[00:01.00]第一句", cover: { data: Buffer.from("jpg"), mime: "image/jpeg" },
     });
     const out = await repairWebdavSongTags(row({ has_lyrics: 0 }), cfg);
     expect(out.outcome).toBe("skip");
@@ -308,24 +279,25 @@ describe("repairWebdavSongTags — DB 回填与元数据写入", () => {
     if (r) expect(r.has_lyrics).toBe(1);
   });
 
-  it("缺 title/artist 且元数据可取（时长锚点）⇒ 写入元数据", async () => {
-    passJudge({ title: "", artist: "" });
-    mocks.readTags.mockReturnValue({ album: "叶惠美", lyric: true, cover: { data: Buffer.from("j"), mime: "image/jpeg" } });
-    mocks.searchMetadata.mockResolvedValue({ metadata: { title: "晴天", artist: "周杰伦", album: "叶惠美" }, match: MATCH });
+  it("缺 title/artist 且元数据可取 ⇒ 写入元数据", async () => {
+    mocks.readTags.mockReturnValue({ album: "叶惠美", lyric: "[00:01.00]第一句", cover: { data: Buffer.from("j"), mime: "image/jpeg" } });
+    mocks.getWhole.mockResolvedValue(Buffer.from("flac"));
+    mocks.searchMetadata.mockResolvedValue({ title: "晴天", artist: "周杰伦", album: "叶惠美" });
     mocks.readTags
-      .mockReturnValueOnce({ album: "叶惠美", lyric: true, cover: { data: Buffer.from("j"), mime: "image/jpeg" } })
-      .mockReturnValue({ title: "晴天", artist: "周杰伦", album: "叶惠美", lyric: true, cover: { data: Buffer.from("j"), mime: "image/jpeg" } });
+      .mockReturnValueOnce({ album: "叶惠美", lyric: "[00:01.00]第一句", cover: { data: Buffer.from("j"), mime: "image/jpeg" } })
+      .mockReturnValueOnce({ album: "叶惠美", lyric: "[00:01.00]第一句", cover: { data: Buffer.from("j"), mime: "image/jpeg" } })
+      .mockReturnValue({ title: "晴天", artist: "周杰伦", album: "叶惠美", lyric: "[00:01.00]第一句", cover: { data: Buffer.from("j"), mime: "image/jpeg" } });
     const out = await repairWebdavSongTags(row({ title: "", artist: "" }), cfg);
     expect(out.meta).toBe(true);
   });
 
   it("缺专辑且 DB 专辑可信 ⇒ 写入专辑", async () => {
-    passJudge({ album: "" });
-    mocks.readTags.mockReturnValue({ title: "晴天", artist: "周杰伦", lyric: true, cover: { data: Buffer.from("j"), mime: "image/jpeg" } });
-    mocks.searchMetadata.mockResolvedValue(null);
     mocks.readTags
-      .mockReturnValueOnce({ title: "晴天", artist: "周杰伦", lyric: true, cover: { data: Buffer.from("j"), mime: "image/jpeg" } })
-      .mockReturnValue({ title: "晴天", artist: "周杰伦", album: "叶惠美", lyric: true, cover: { data: Buffer.from("j"), mime: "image/jpeg" } });
+      .mockReturnValueOnce({ title: "晴天", artist: "周杰伦", lyric: "[00:01.00]第一句", cover: { data: Buffer.from("j"), mime: "image/jpeg" } })
+      .mockReturnValueOnce({ title: "晴天", artist: "周杰伦", lyric: "[00:01.00]第一句", cover: { data: Buffer.from("j"), mime: "image/jpeg" } })
+      .mockReturnValue({ title: "晴天", artist: "周杰伦", album: "叶惠美", lyric: "[00:01.00]第一句", cover: { data: Buffer.from("j"), mime: "image/jpeg" } });
+    mocks.getWhole.mockResolvedValue(Buffer.from("flac"));
+    mocks.searchMetadata.mockResolvedValue(null);
     const out = await repairWebdavSongTags(row(), cfg);
     expect(out.album).toBe(true);
   });

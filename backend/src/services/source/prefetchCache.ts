@@ -64,6 +64,7 @@ import { runAsBackgroundTask } from "../../utils/backgroundTaskContext.js";
 import { isNetworkSong, resolveNetworkInput, isWebDAVSourceSong } from "./networkInput.js";
 import { judgeBuffer } from "../contentJudge/judge.js";
 import { rememberRealTags } from "../contentJudge/anchor.js";
+import { isOnlineJudgeSong } from "../contentJudge/scope.js";
 import {
   appendMemFill,
   bufferedInFlightBytes,
@@ -804,7 +805,9 @@ async function doPrefetchInner(songId: string, bucketId: string = DEFAULT_PREFET
       bySong.delete(cand.id);
       if (cand.id !== resolvedId) bySong.delete(resolvedId);
     }
-    if (sf0.isUrlInCooldown(net.url)) {
+    // 内容确定性判官只作用于在线平台音源（web）；本地/SMB/WebDAV 自有音源不判官。
+    const needJudge = isOnlineJudgeSong(cand);
+    if (needJudge && sf0.isUrlInCooldown(net.url)) {
       log.info(`[prefetch] ${songId} cand=${cand.id} URL 处于判死冷却期 ⇒ 跳过`);
       return "skip";
     }
@@ -894,10 +897,10 @@ async function doPrefetchInner(songId: string, bucketId: string = DEFAULT_PREFET
       log.debug(`[prefetch] ${songId} cand=${cand.id} 未成 kind=${r.kind}${r.err ? ` err=${r.err}` : ""}`);
       return "skip";
     }
-    // ---- 完整性判官（永久开启、无条件执行）----
+    // ---- 完整性判官（仅在线平台音源；本地/SMB/WebDAV 不判官）----
     // 依据是「整首字节已在手里」这个硬事实：判死 ⇒ 不登记 + 记无源负缓存 + 换下一个候选。
     // 无标签属于普通硬拒绝（写不可播负缓存、清库内直链、登记 URL 冷却），无任何放行开关。
-    {
+    if (needJudge) {
       const expectedSec = candidateDurationSec(cand, row);
       const verdict = await judgeBuffer(
         r.buf,

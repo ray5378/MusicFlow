@@ -54,6 +54,7 @@ import {
   sweepMemStreams,
 } from "../../src/services/source/bufferedFetch.js";
 import { resolveNetworkInput } from "../../src/services/source/networkInput.js";
+import { clearPreferredWebProbeCache } from "../../src/services/source/preferredSource.js";
 import { getCachedPlayability, markUnplayable, clearStreamFallbackCache, isUrlInCooldown } from "../../src/services/source/online/streamFallback.js";
 import { getPrefetchSettings, resetPrefetchSettings, setPrefetchSettings } from "../../src/services/source/prefetchConfig.js";
 import { resetContentJudgeSettings, setContentJudgeSettings } from "../../src/services/contentJudge/config.js";
@@ -115,7 +116,11 @@ const ROW_L = { id: "pf-l", type: "local", path: "l:localdisk:/MUSIC/a.flac", si
 // 2026-12-23:单文件上限由 100MB 放宽到 1GB(无损大文件),用 >1GB 的行验证 too-big 闸门。
 const ROW_BIG = { id: "pf-big", type: "local", path: "w:davsrc:/dav/big.flac", size: 1100 * MB, url: null, streamHeaders: null, cachePath: null };
 const ROW_WEB = { id: "pf-web", type: "web", path: "web:plugin:x", url: "http://up.example/1.mp3", streamHeaders: null, cachePath: null, size: 0 };
-/** 无时长基准行（曲库 duration=0）—— 判官应保守放过。 */
+/** 判官端到端专用在线行（web）：判官只对在线平台生效。 */
+const ROW_JUDGE_WEB = { id: "pf-jweb", type: "web", path: "web:plugin:j", url: "http://up.example/j.mp3", streamHeaders: null, cachePath: null, size: 0 };
+/** 无时长基准的在线行（duration=0）—— 判官应保守放过。 */
+const ROW_JUDGE_WEB_NODUR = { id: "pf-jweb-nodur", type: "web", path: "web:plugin:jn", url: "http://up.example/jn.mp3", streamHeaders: null, cachePath: null, size: 0 };
+/** 无时长基准行（曲库 duration=0，WebDAV）—— 自有音源不判官。 */
 const ROW_NODUR = { id: "pf-nodur", type: "local", path: "w:davsrc:/dav/nodur.flac", size: 5 * MB };
 
 // ---- 同曲多源组(队列 web 行 + 组内 WebDAV 兄弟行) ----
@@ -127,6 +132,20 @@ const ROW_G_WEB = { id: "pf-gweb", type: "web", path: "web:plugin:x", url: "http
 const ROW_G_DAV = { id: "pf-gdav", type: "local", path: "w:davsrc:/dav/g.flac", size: 5 * MB };
 /** 组内本地磁盘行(l:)—— 换源测试复刻「队列行是本地行、出流回退组内 web」的形态。 */
 const ROW_G_LOCAL = { id: "pf-gloc", type: "local", path: "l:localdisk:/MUSIC/g.flac", size: 5 * MB };
+
+// ---- 判官组内换源专用组（只含在线 web 候选，避免自有音源不判官后直接放行）----
+const GRP_W = "pf-grp-web";
+const ROW_GW_A = { id: "pf-gwa", type: "web", path: "web:plugin:gwa", url: "http://up.example/gwa.mp3", streamHeaders: null, cachePath: null, size: 0 };
+const ROW_GW_B = { id: "pf-gwb", type: "web", path: "web:plugin:gwb", url: "http://up.example/gwb.mp3", streamHeaders: null, cachePath: null, size: 0 };
+// 本地队列行 + 两条在线 web 候选（验证本地行不可用时回退在线判官）。
+const GRP_WL = "pf-grp-weblocal";
+const ROW_GWL_LOCAL = { id: "pf-gwloc", type: "local", path: "l:localdisk:/MUSIC/gwl.flac", size: 5 * MB };
+const ROW_GWL_A = { id: "pf-gwla", type: "web", path: "web:plugin:gwla", url: "http://up.example/gwla.mp3", streamHeaders: null, cachePath: null, size: 0 };
+const ROW_GWL_B = { id: "pf-gwlb", type: "web", path: "web:plugin:gwlb", url: "http://up.example/gwlb.mp3", streamHeaders: null, cachePath: null, size: 0 };
+// 本地队列行 + 单条在线 web 候选（回退时无探测开销）。
+const GRP_WL1 = "pf-grp-weblocal1";
+const ROW_GWL1_LOCAL = { id: "pf-gwloc1", type: "local", path: "l:localdisk:/MUSIC/gwl1.flac", size: 5 * MB };
+const ROW_GWL1_A = { id: "pf-gwla1", type: "web", path: "web:plugin:gwla1", url: "http://up.example/gwla1.mp3", streamHeaders: null, cachePath: null, size: 0 };
 
 // ---------------- 假上游 ----------------
 type Mode = "ok" | "500" | "html" | "tiny";
@@ -175,12 +194,16 @@ beforeAll(() => {
   sqlite
     .prepare("INSERT INTO media_sources (id, name, type, config) VALUES (?,?,?,?) ON CONFLICT(id) DO NOTHING")
     .run("davsrc", "dav", "webdav", JSON.stringify({ url: DAV_ORIGIN + "/dav", username: "u", password: "p" }));
-  for (const r of [ROW_W, ROW_L, ROW_BIG, ROW_WEB]) {
+  sqlite
+    .prepare("INSERT INTO media_sources (id, name, type, config) VALUES (?,?,?,?) ON CONFLICT(id) DO NOTHING")
+    .run("smbsrc", "smb", "smb", JSON.stringify({ host: "127.0.0.1", share: "music", username: "u", password: "p" }));
+  for (const r of [ROW_W, ROW_L, ROW_BIG, ROW_WEB, ROW_JUDGE_WEB, ROW_JUDGE_WEB_NODUR]) {
     sqlite
-      .prepare("INSERT INTO songs (id, title, path, type, size, duration, suffix) VALUES (?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING")
-      .run(r.id, "t", r.path, r.type, r.size, 200, "flac");
+      .prepare("INSERT INTO songs (id, title, path, type, size, duration, suffix, url) VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING")
+      .run(r.id, "t", r.path, r.type, r.size, 200, "flac", (r as any).url ?? null);
   }
-  // 无基准行：duration=0（其余同 ROW_W）。
+  sqlite.prepare("UPDATE songs SET duration = 0 WHERE id = ?").run(ROW_JUDGE_WEB_NODUR.id);
+  // 无基准行：duration=0（其余同 ROW_W，WebDAV 自有音源不判官）。
   sqlite
     .prepare("INSERT INTO songs (id, title, path, type, size, duration, suffix) VALUES (?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING")
     .run(ROW_NODUR.id, "t", ROW_NODUR.path, ROW_NODUR.type, ROW_NODUR.size, 0, "flac");
@@ -191,6 +214,14 @@ beforeAll(() => {
   seedGrouped.run(ROW_G_WEB.id, "t", ROW_G_WEB.path, ROW_G_WEB.type, 0, 200, "flac", GRP, ROW_G_WEB.url);
   seedGrouped.run(ROW_G_DAV.id, "t", ROW_G_DAV.path, ROW_G_DAV.type, ROW_G_DAV.size, 200, "flac", GRP, null);
   seedGrouped.run(ROW_G_LOCAL.id, "t", ROW_G_LOCAL.path, ROW_G_LOCAL.type, ROW_G_LOCAL.size, 200, "flac", GRP, null);
+  // 判官组内换源专用组：只含两条在线 web 候选；另一组额外带本地队列行验证回退。
+  seedGrouped.run(ROW_GW_A.id, "t", ROW_GW_A.path, ROW_GW_A.type, 0, 200, "flac", GRP_W, ROW_GW_A.url);
+  seedGrouped.run(ROW_GW_B.id, "t", ROW_GW_B.path, ROW_GW_B.type, 0, 200, "flac", GRP_W, ROW_GW_B.url);
+  seedGrouped.run(ROW_GWL_LOCAL.id, "t", ROW_GWL_LOCAL.path, ROW_GWL_LOCAL.type, ROW_GWL_LOCAL.size, 200, "flac", GRP_WL, null);
+  seedGrouped.run(ROW_GWL_A.id, "t", ROW_GWL_A.path, ROW_GWL_A.type, 0, 200, "flac", GRP_WL, ROW_GWL_A.url);
+  seedGrouped.run(ROW_GWL_B.id, "t", ROW_GWL_B.path, ROW_GWL_B.type, 0, 200, "flac", GRP_WL, ROW_GWL_B.url);
+  seedGrouped.run(ROW_GWL1_LOCAL.id, "t", ROW_GWL1_LOCAL.path, ROW_GWL1_LOCAL.type, ROW_GWL1_LOCAL.size, 200, "flac", GRP_WL1, null);
+  seedGrouped.run(ROW_GWL1_A.id, "t", ROW_GWL1_A.path, ROW_GWL1_A.type, 0, 200, "flac", GRP_WL1, ROW_GWL1_A.url);
 });
 
 beforeEach(() => {
@@ -198,6 +229,7 @@ beforeEach(() => {
   resetMemStreamsForTest();
   resetRetryLoopsForTest();
   clearStreamFallbackCache(); // 判官写的负缓存跨用例会污染
+  clearPreferredWebProbeCache(); // 组内 web 探测短记忆跨用例会污染
   // 判官永久开启：机制用例默认假音频带真实标签（title/artist = t/a，与种子行一致）；
   // 无标签永久拒绝在 ⑦-I (c)(h) 单独覆盖。
   resetContentJudgeSettings();
@@ -226,6 +258,13 @@ beforeEach(() => {
   // 判死清坏链会改写 songs.url/source_data:每用例回到初始种子状态,避免跨用例污染。
   sqlite.prepare("UPDATE songs SET url = ?, source_data = NULL WHERE id = ?").run(ROW_G_WEB.url, ROW_G_WEB.id);
   sqlite.prepare("UPDATE songs SET url = ?, source_data = NULL WHERE id = ?").run(null, ROW_WEB.id);
+  sqlite.prepare("UPDATE songs SET url = ?, source_data = NULL WHERE id = ?").run(ROW_JUDGE_WEB.url, ROW_JUDGE_WEB.id);
+  sqlite.prepare("UPDATE songs SET url = ?, source_data = NULL WHERE id = ?").run(ROW_JUDGE_WEB_NODUR.url, ROW_JUDGE_WEB_NODUR.id);
+  sqlite.prepare("UPDATE songs SET url = ?, source_data = NULL WHERE id = ?").run(ROW_GW_A.url, ROW_GW_A.id);
+  sqlite.prepare("UPDATE songs SET url = ?, source_data = NULL WHERE id = ?").run(ROW_GW_B.url, ROW_GW_B.id);
+  sqlite.prepare("UPDATE songs SET url = ?, source_data = NULL WHERE id = ?").run(ROW_GWL_A.url, ROW_GWL_A.id);
+  sqlite.prepare("UPDATE songs SET url = ?, source_data = NULL WHERE id = ?").run(ROW_GWL_B.url, ROW_GWL_B.id);
+  sqlite.prepare("UPDATE songs SET url = ?, source_data = NULL WHERE id = ?").run(ROW_GWL1_A.url, ROW_GWL1_A.id);
   sqlite.prepare("DELETE FROM songs WHERE id IN ('pf-dead-url','pf-keep-url','pf-tagless')").run();
 });
 
@@ -526,72 +565,72 @@ describe("⑦ 预取按解析后的优选源 id 登记(同曲多源组 id 错位
 describe("⑦ 完整性判官", () => {
   it("(a) 试听片段:实际 30s vs 曲库 200s ⇒ 判死:不登记预取 + 记无源负缓存", async () => {
     mm.duration = 30; // 平台只给 30 秒
-    await prefetchSong(ROW_W.id);
+    await prefetchSong(ROW_JUDGE_WEB.id);
     await quiesce();
     expect(calls.length).toBe(1); // 取流照常发生(判官在取流之后)
-    expect(prefetchHit(ROW_W.id)).toBeNull(); // 不登记
-    expect(getCachedPlayability(ROW_W.id)).toBe("unplayable"); // 负缓存已写
+    expect(prefetchHit(ROW_JUDGE_WEB.id)).toBeNull(); // 不登记
+    expect(getCachedPlayability(ROW_JUDGE_WEB.id)).toBe("unplayable"); // 负缓存已写
   });
 
   it("(b) 差值 ≤2s 放过(198 vs 200):正常登记", async () => {
     mm.duration = 198;
-    await prefetchSong(ROW_W.id);
+    await prefetchSong(ROW_JUDGE_WEB.id);
     await quiesce();
-    expect(prefetchHit(ROW_W.id)).not.toBeNull();
-    expect(getCachedPlayability(ROW_W.id)).toBe("unknown");
+    expect(prefetchHit(ROW_JUDGE_WEB.id)).not.toBeNull();
+    expect(getCachedPlayability(ROW_JUDGE_WEB.id)).toBe("unknown");
   });
 
   it("(c) 无基准(曲库 duration=0):再短也不杀", async () => {
     mm.duration = 30;
-    await prefetchSong(ROW_NODUR.id);
+    await prefetchSong(ROW_JUDGE_WEB_NODUR.id);
     await quiesce();
-    expect(prefetchHit(ROW_NODUR.id)).not.toBeNull();
-    expect(getCachedPlayability(ROW_NODUR.id)).toBe("unknown");
+    expect(prefetchHit(ROW_JUDGE_WEB_NODUR.id)).not.toBeNull();
+    expect(getCachedPlayability(ROW_JUDGE_WEB_NODUR.id)).toBe("unknown");
   });
 
   it("(d) 假成功:上游把 HTML 错误页当 200 ⇒ magic 档判死", async () => {
     mode = "html";
-    await prefetchSong(ROW_W.id);
+    await prefetchSong(ROW_JUDGE_WEB.id);
     await quiesce();
-    expect(prefetchHit(ROW_W.id)).toBeNull();
-    expect(getCachedPlayability(ROW_W.id)).toBe("unplayable");
+    expect(prefetchHit(ROW_JUDGE_WEB.id)).toBeNull();
+    expect(getCachedPlayability(ROW_JUDGE_WEB.id)).toBe("unplayable");
   });
 
   it("(e) 过小文件(1KB,期望 200s):硬算术下界判死 too-small-hard ⇒ 记负缓存、不重试(2026-10-27)", async () => {
     // 1KB 连 32kbps 地板都装不下 200s(需 800KB)⇒「残缺」是硬结论,不再走
     // 「重试一次、不记负缓存」的宽待 —— 那套宽待只配给「装得下、只是这次拿少了」。
     mode = "tiny";
-    await prefetchSong(ROW_W.id);
+    await prefetchSong(ROW_JUDGE_WEB.id);
     await quiesce();
     expect(calls.length).toBe(1); // 硬判死,不再有第二轮重试
-    expect(prefetchHit(ROW_W.id)).toBeNull();
-    expect(getCachedPlayability(ROW_W.id)).toBe("unplayable");
+    expect(prefetchHit(ROW_JUDGE_WEB.id)).toBeNull();
+    expect(getCachedPlayability(ROW_JUDGE_WEB.id)).toBe("unplayable");
   });
 
   it("(e2) 过小文件但装得下期望时长(无基准行):重试一次后仍 too-small ⇒ 按判死记负缓存(2026-12-25 fail-closed)", async () => {
     mode = "tiny";
-    await prefetchSong(ROW_NODUR.id);
+    await prefetchSong(ROW_JUDGE_WEB_NODUR.id);
     await quiesce();
     expect(calls.length).toBe(2); // 首抓 + 重试一次
-    expect(prefetchHit(ROW_NODUR.id)).toBeNull();
-    expect(getCachedPlayability(ROW_NODUR.id)).toBe("unplayable");
+    expect(prefetchHit(ROW_JUDGE_WEB_NODUR.id)).toBeNull();
+    expect(getCachedPlayability(ROW_JUDGE_WEB_NODUR.id)).toBe("unplayable");
   });
 
   it("(f) env PREFETCH_INTEGRITY_OFF=1 已失效:判官永久开启,试听片段仍判死并记不可播负缓存", async () => {
     process.env.PREFETCH_INTEGRITY_OFF = "1";
     mm.duration = 30;
-    await prefetchSong(ROW_W.id);
+    await prefetchSong(ROW_JUDGE_WEB.id);
     await quiesce();
-    expect(prefetchHit(ROW_W.id)).toBeNull();
-    expect(getCachedPlayability(ROW_W.id)).toBe("unplayable");
+    expect(prefetchHit(ROW_JUDGE_WEB.id)).toBeNull();
+    expect(getCachedPlayability(ROW_JUDGE_WEB.id)).toBe("unplayable");
   });
 
   it("(g) 判死线可调:delta=300 时 30s 片段不再判死", async () => {
     process.env.PREFETCH_INTEGRITY_DELTA_SEC = "300";
     mm.duration = 30;
-    await prefetchSong(ROW_W.id);
+    await prefetchSong(ROW_JUDGE_WEB.id);
     await quiesce();
-    expect(prefetchHit(ROW_W.id)).not.toBeNull();
+    expect(prefetchHit(ROW_JUDGE_WEB.id)).not.toBeNull();
   });
 
   it("(h) markUnplayable 负缓存带 TTL(统一 2h,2026-10-27):5min 后仍 unplayable,越过 2h 自动复活", async () => {
@@ -610,10 +649,35 @@ describe("⑦ 完整性判官", () => {
 
   it("(i) parseBuffer 解析失败(magic 是音频但 metadata 认不出):fail-closed 判死(unverifiable)", async () => {
     mm.fail = true;
+    await prefetchSong(ROW_JUDGE_WEB.id);
+    await quiesce();
+    expect(prefetchHit(ROW_JUDGE_WEB.id)).toBeNull();
+    expect(getCachedPlayability(ROW_JUDGE_WEB.id)).toBe("unplayable");
+  });
+
+  it("(j) WebDAV 自有音源不走判官：无标签/试听片段/HTML 都直接登记预取，不写负缓存", async () => {
+    mm.duration = 30;
+    mm.title = "";
+    mm.artist = "";
     await prefetchSong(ROW_W.id);
     await quiesce();
-    expect(prefetchHit(ROW_W.id)).toBeNull();
-    expect(getCachedPlayability(ROW_W.id)).toBe("unplayable");
+    expect(prefetchHit(ROW_W.id)).not.toBeNull();
+    expect(getCachedPlayability(ROW_W.id)).toBe("unknown");
+  });
+
+  it("(k) SMB 自有音源不走判官：无标签/试听片段直接登记预取", async () => {
+    const smbId = "pf-smb-judge-free";
+    sqlite.prepare("DELETE FROM songs WHERE id = ?").run(smbId);
+    sqlite.prepare(
+      "INSERT INTO songs (id, title, path, type, size, duration, suffix) VALUES (?,?,?,?,?,?,?)",
+    ).run(smbId, "t", "s:smbsrc:/dav/smb.flac", "smb", 5 * MB, 200, "flac");
+    mm.duration = 30;
+    mm.title = "";
+    mm.artist = "";
+    await prefetchSong(smbId);
+    await quiesce();
+    expect(prefetchHit(smbId)).not.toBeNull();
+    expect(getCachedPlayability(smbId)).toBe("unknown");
   });
 });
 
@@ -680,20 +744,20 @@ describe("⑦-L 码率推算路径端到端", () => {
   it("(j) duration 缺失 + 码率推算出 30s(差 170s > 10s):判死 + 负缓存", async () => {
     mm.duration = 0;
     mm.bitrate = Math.round((131076 * 8) / 30); // actual≈30s
-    await prefetchSong(ROW_W.id);
+    await prefetchSong(ROW_JUDGE_WEB.id);
     await quiesce();
     expect(calls.length).toBe(1);
-    expect(prefetchHit(ROW_W.id)).toBeNull();
-    expect(getCachedPlayability(ROW_W.id)).toBe("unplayable");
+    expect(prefetchHit(ROW_JUDGE_WEB.id)).toBeNull();
+    expect(getCachedPlayability(ROW_JUDGE_WEB.id)).toBe("unplayable");
   });
 
   it("(k) 码率推算差 8s(>2s 的 metadata 线但 ≤10s 码率线):不判死,正常登记(放宽档的核心回归)", async () => {
     mm.duration = 0;
     mm.bitrate = Math.round((131076 * 8) / 192); // actual≈192s,差 8s
-    await prefetchSong(ROW_W.id);
+    await prefetchSong(ROW_JUDGE_WEB.id);
     await quiesce();
-    expect(prefetchHit(ROW_W.id)).not.toBeNull();
-    expect(getCachedPlayability(ROW_W.id)).toBe("unknown");
+    expect(prefetchHit(ROW_JUDGE_WEB.id)).not.toBeNull();
+    expect(getCachedPlayability(ROW_JUDGE_WEB.id)).toBe("unknown");
   });
 });
 
@@ -816,68 +880,85 @@ describe("⑦-I 标签身份判定 + 判死清坏链", () => {
 // ==================== ⑧ 判官组内换源(先换源、全死才跳) ====================
 describe("⑧ 判官组内换源", () => {
   it("(a) 首选行判死 ⇒ 换组内候选源:第二个候选抓取+登记,双写索引", async () => {
-    mm.queue = [30, 200]; // 第 1 个候选(解析后 pf-gdav)判死;第 2 个(pf-gweb)放过
-    await prefetchSong(ROW_G_WEB.id);
+    // 本地队列行 probe 失败 ⇒ 回退组内在线候选；首候选判死、次候选放过。
+    ph.probeOk.mockImplementation(async (s: any) => s?.id !== ROW_GWL_LOCAL.id);
+    mm.queue = [30, 200];
+    await prefetchSong(ROW_GWL_LOCAL.id);
     await quiesce();
-    expect(calls.length).toBe(2);
-    expect(calls[0].url).toBe(DAV_ORIGIN + "/dav/g.flac"); // 首选(解析后)先试
-    expect(calls[1].url).toBe("http://up.example/g.mp3"); // 判死 ⇒ 换组内 web 兄弟
+    expect(calls.length).toBe(3); // 1 次 web 候选探测 + 2 次候选取流
+    expect(new Set(calls.map((c) => c.url))).toEqual(new Set([ROW_GWL_A.url, ROW_GWL_B.url]));
 
-    // 双写:出流侧解析到 pf-gdav 命中;候选 id 本身也可命中。
-    expect(prefetchHit(ROW_G_DAV.id)).toContain("/rest/membuf/");
-    expect(prefetchHit(ROW_G_WEB.id)).toContain("/rest/membuf/");
-    // 判死的候选逐个记负缓存;队列行/存活候选不标。
-    expect(getCachedPlayability(ROW_G_DAV.id)).toBe("unplayable");
-    expect(getCachedPlayability(ROW_G_WEB.id)).toBe("unknown");
+    // 双写:候选 id 与解析后 id 都能命中。
+    expect(prefetchHit(ROW_GWL_A.id)).toContain("/rest/membuf/");
+    expect(prefetchHit(ROW_GWL_B.id)).toContain("/rest/membuf/");
+    // 判死的候选记负缓存;存活候选/队列行不标。
+    expect(getCachedPlayability(ROW_GWL_A.id)).toBe("unplayable");
+    expect(getCachedPlayability(ROW_GWL_B.id)).toBe("unknown");
+    expect(getCachedPlayability(ROW_GWL_LOCAL.id)).toBe("unknown");
 
     // 出流真实入口(拿的是解析后的行)命中 ⇒ 零上游。
-    const src = await resolveTranscodeInput({}, { ...ROW_G_DAV }, { buffering: true });
-    expect(src?.source).toBe(prefetchHit(ROW_G_DAV.id));
-    expect(calls.length).toBe(2);
+    const src = await resolveTranscodeInput({}, { ...ROW_GWL_A }, { buffering: true });
+    expect(src?.source).toBe(prefetchHit(ROW_GWL_A.id));
+    expect(calls.length).toBe(3);
   });
 
   it("(b) 全部候选判死 ⇒ 逐个标负缓存,队列行也标(judgePlayable 才能跳)", async () => {
-    mm.queue = [30, 30]; // 两个网络候选都判死
-    await prefetchSong(ROW_G_WEB.id);
+    ph.active = false;
+    mm.queue = [30, 30]; // 两个在线候选都判死
+    await prefetchSong(ROW_GW_A.id);
     await quiesce();
     expect(calls.length).toBe(2);
-    expect(prefetchHit(ROW_G_DAV.id)).toBeNull();
-    expect(getCachedPlayability(ROW_G_DAV.id)).toBe("unplayable"); // 候选逐个标
-    expect(getCachedPlayability(ROW_G_WEB.id)).toBe("unplayable"); // 队列行=最后一个候选,同样被标
+    expect(prefetchHit(ROW_GW_A.id)).toBeNull();
+    expect(getCachedPlayability(ROW_GW_A.id)).toBe("unplayable");
+    expect(getCachedPlayability(ROW_GW_B.id)).toBe("unplayable");
   });
 
   it("(c) 队列行是本地行(非候选)时,全判死也要标队列行 —— 否则播 30s 试听而不是跳歌", async () => {
-    // 本地行 probe 失败 ⇒ resolvePreferredSong 方向 2 回退组内 web 行(pf-gweb)。
-    ph.probeOk.mockImplementation(async (s: any) => s?.id !== ROW_G_LOCAL.id);
-    mm.queue = [30, 30]; // pf-gweb、pf-gdav 两个网络候选都判死
-    await prefetchSong(ROW_G_LOCAL.id);
+    // 本地行 probe 失败 ⇒ resolvePreferredSong 方向 2 回退组内单条 web 行。
+    ph.probeOk.mockImplementation(async (s: any) => s?.id !== ROW_GWL1_LOCAL.id);
+    mm.queue = [30, 30];
+    await prefetchSong(ROW_GWL1_LOCAL.id);
     await quiesce();
-    expect(calls.length).toBe(2); // 本地行不抓,只抓两个网络候选
-    expect(getCachedPlayability(ROW_G_WEB.id)).toBe("unplayable");
-    expect(getCachedPlayability(ROW_G_DAV.id)).toBe("unplayable");
+    expect(calls.length).toBe(1); // 本地行不抓,只抓唯一在线候选
+    expect(getCachedPlayability(ROW_GWL1_A.id)).toBe("unplayable");
     // 关键:队列行(本地行,不在候选链里)也必须标 —— judgePlayable 按队列行 id 判跳。
-    expect(getCachedPlayability(ROW_G_LOCAL.id)).toBe("unplayable");
-    expect(prefetchHit(ROW_G_WEB.id)).toBeNull();
+    expect(getCachedPlayability(ROW_GWL1_LOCAL.id)).toBe("unplayable");
+    expect(prefetchHit(ROW_GWL1_A.id)).toBeNull();
   });
 
   it("(d) 有候选没被评估(次候选取流失败)⇒ 只标判死的候选,不标队列行(未知不当死)", async () => {
-    ph.probeOk.mockImplementation(async (s: any) => s?.id !== ROW_G_LOCAL.id);
+    ph.probeOk.mockImplementation(async (s: any) => s?.id !== ROW_GWL_LOCAL.id);
     mm.queue = [30]; // 只有第一个候选走得到判官
-    failCall = 2; // 第二个候选(pf-gdav)取流 500
-    await prefetchSong(ROW_G_LOCAL.id);
+    failCall = 3; // 调用1=web候选探测, 调用2=首候选判死, 调用3=次候选取流 500
+    await prefetchSong(ROW_GWL_LOCAL.id);
     await quiesce();
-    expect(calls.length).toBe(2);
-    expect(getCachedPlayability(ROW_G_WEB.id)).toBe("unplayable"); // 判死的候选照标
-    expect(getCachedPlayability(ROW_G_LOCAL.id)).toBe("unknown"); // 队列行不标:pf-gdav 还没评估
+    expect(calls.length).toBe(3);
+    const deadId = calls[1].url === ROW_GWL_A.url ? ROW_GWL_A.id : ROW_GWL_B.id;
+    const otherId = deadId === ROW_GWL_A.id ? ROW_GWL_B.id : ROW_GWL_A.id;
+    expect(getCachedPlayability(deadId)).toBe("unplayable"); // 判死的候选照标
+    expect(getCachedPlayability(otherId)).toBe("unknown");
+    expect(getCachedPlayability(ROW_GWL_LOCAL.id)).toBe("unknown"); // 队列行不标:第二候选还没评估
+  });
+
+  it("(f) 组内 WebDAV 自有音源不判官：首选 WebDAV 直接放行，不因时长/无标签判死", async () => {
+    mm.queue = [30, 30];
+    mm.title = "";
+    mm.artist = "";
+    await prefetchSong(ROW_G_WEB.id);
+    await quiesce();
+    expect(calls.length).toBe(1);
+    expect(calls[0].url).toBe(DAV_ORIGIN + "/dav/g.flac");
+    expect(prefetchHit(ROW_G_DAV.id)).toContain("/rest/membuf/");
+    expect(getCachedPlayability(ROW_G_DAV.id)).toBe("unknown");
   });
 
   it("(e) 无组单行:判死后直接负缓存,无换源行为(与旧版一致)", async () => {
     mm.duration = 30;
-    await prefetchSong(ROW_W.id);
+    await prefetchSong(ROW_JUDGE_WEB.id);
     await quiesce();
     expect(calls.length).toBe(1);
-    expect(prefetchHit(ROW_W.id)).toBeNull();
-    expect(getCachedPlayability(ROW_W.id)).toBe("unplayable");
+    expect(prefetchHit(ROW_JUDGE_WEB.id)).toBeNull();
+    expect(getCachedPlayability(ROW_JUDGE_WEB.id)).toBe("unplayable");
   });
 });
 
@@ -886,10 +967,10 @@ describe("⑨ 配置走 settings", () => {
   it("(a) 旧配置 enabled=false 无法关闭判官：试听片段仍判死", async () => {
     setContentJudgeSettings({ enabled: false } as any);
     mm.duration = 30;
-    await prefetchSong(ROW_W.id);
+    await prefetchSong(ROW_JUDGE_WEB.id);
     await quiesce();
-    expect(prefetchHit(ROW_W.id)).toBeNull();
-    expect(getCachedPlayability(ROW_W.id)).toBe("unplayable");
+    expect(prefetchHit(ROW_JUDGE_WEB.id)).toBeNull();
+    expect(getCachedPlayability(ROW_JUDGE_WEB.id)).toBe("unplayable");
     resetContentJudgeSettings();
   });
 
@@ -914,21 +995,23 @@ describe("⑨ 配置走 settings", () => {
 
   it("(c) settings maxAltSources=0 ⇒ 关闭换源:组内首个判死即停", async () => {
     setPrefetchSettings({ maxAltSources: 0 });
+    ph.active = false;
     mm.queue = [30, 200]; // 即使第二个候选能过,也不该去抓
-    await prefetchSong(ROW_G_WEB.id);
+    await prefetchSong(ROW_GW_A.id);
     await quiesce();
     expect(calls.length).toBe(1); // 不换源
-    expect(getCachedPlayability(ROW_G_DAV.id)).toBe("unplayable");
-    expect(prefetchHit(ROW_G_WEB.id)).toBeNull();
+    expect(getCachedPlayability(ROW_GW_A.id)).toBe("unplayable");
+    expect(prefetchHit(ROW_GW_A.id)).toBeNull();
+    expect(prefetchHit(ROW_GW_B.id)).toBeNull();
     resetPrefetchSettings();
   });
 
   it("(d) 判官配置即时生效:durationDeltaSec=300 ⇒ 30s 片段不判死", async () => {
     setContentJudgeSettings({ durationDeltaSec: 300 });
     mm.duration = 30;
-    await prefetchSong(ROW_W.id);
+    await prefetchSong(ROW_JUDGE_WEB.id);
     await quiesce();
-    expect(prefetchHit(ROW_W.id)).not.toBeNull();
+    expect(prefetchHit(ROW_JUDGE_WEB.id)).not.toBeNull();
     resetContentJudgeSettings();
   });
 });
@@ -1029,20 +1112,21 @@ describe("⑦-M 判官真机场景固化(240 实测样例 + 精确边界)", () =
 
 // ==================== ⑧-F 换源链路边界(候选上限截断 / 双写同一 token) ====================
 describe("⑧-F 换源链路边界", () => {
-  it("(f) 候选上限 3:组内 5 个网络兄弟只评估 4 个(首选+3),超限的从未评估也不标负缓存", async () => {
+  it("(f) 候选上限 3:组内 5 个在线兄弟只评估 4 个(首选+3),超限的从未评估也不标负缓存", async () => {
+    ph.active = false;
     const gid = "pf-grp3";
     const rows = [
-      { id: "pf-g3-q", path: "w:davsrc:/dav/q3.flac" },
-      { id: "pf-g3-a", path: "w:davsrc:/dav/a3.flac" },
-      { id: "pf-g3-b", path: "w:davsrc:/dav/b3.flac" },
-      { id: "pf-g3-c", path: "w:davsrc:/dav/c3.flac" },
-      { id: "pf-g3-d", path: "w:davsrc:/dav/d3.flac" },
-      { id: "pf-g3-e", path: "w:davsrc:/dav/e3.flac" },
+      { id: "pf-g3-q", path: "web:plugin:q3", url: "http://up.example/q3.mp3" },
+      { id: "pf-g3-a", path: "web:plugin:a3", url: "http://up.example/a3.mp3" },
+      { id: "pf-g3-b", path: "web:plugin:b3", url: "http://up.example/b3.mp3" },
+      { id: "pf-g3-c", path: "web:plugin:c3", url: "http://up.example/c3.mp3" },
+      { id: "pf-g3-d", path: "web:plugin:d3", url: "http://up.example/d3.mp3" },
+      { id: "pf-g3-e", path: "web:plugin:e3", url: "http://up.example/e3.mp3" },
     ];
     const ins = sqlite.prepare(
-      "INSERT INTO songs (id, title, path, type, size, duration, suffix, group_id) VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING",
+      "INSERT OR REPLACE INTO songs (id, title, path, type, size, duration, suffix, group_id, url) VALUES (?,?,?,?,?,?,?,?,?)",
     );
-    for (const r of rows) ins.run(r.id, "t", r.path, "local", 5 * MB, 200, "flac", gid);
+    for (const r of rows) ins.run(r.id, "t", r.path, "web", 0, 200, "mp3", gid, r.url);
 
     // 每个被评估的候选都判死 ⇒ 只应有 1(首选) + 3(换源上限) = 4 次取流。
     mm.queue = [30, 30, 30, 30, 30, 30];
@@ -1062,14 +1146,15 @@ describe("⑧-F 换源链路边界", () => {
   });
 
   it("(g) 换源成功时双写索引:cand.id 与 resolvedId 是同一条 token(内容只有一份)", async () => {
-    mm.queue = [30, 200]; // 首选(解析后 pf-gdav)判死,次候选 pf-gweb 放过
-    await prefetchSong(ROW_G_WEB.id);
+    ph.active = false;
+    mm.queue = [30, 200]; // 首选在线候选判死,次候选放过
+    await prefetchSong(ROW_GW_A.id);
     await quiesce();
-    const tokCand = prefetchToken(ROW_G_WEB.id);    // 候选 id(实际供源的那行)
-    const tokResolved = prefetchToken(ROW_G_DAV.id); // 解析后 id(出流侧查的那个 key)
-    expect(tokCand).toBeTruthy();
-    expect(tokResolved).toBe(tokCand); // 同一个 token,不是两份拷贝
-    expect(prefetchHit(ROW_G_WEB.id)).toBe(prefetchHit(ROW_G_DAV.id));
+    const tokA = prefetchToken(ROW_GW_A.id);
+    const tokB = prefetchToken(ROW_GW_B.id);
+    expect(tokA).toBeTruthy();
+    expect(tokB).toBe(tokA); // 同一个 token,不是两份拷贝
+    expect(prefetchHit(ROW_GW_A.id)).toBe(prefetchHit(ROW_GW_B.id));
   });
 });
 
@@ -1264,9 +1349,14 @@ describe("⑪ 按播放器分桶的预取调度", () => {
   // ---- 完整性判官必须覆盖**每一个桶**的预取（2026-12-01 用户补要求）----
   // 分桶只改调度层：字节落地前的完整性判官在 doPrefetch 内，与桶无关 ——
   // 两个播放器同时预取时，每一路都必须过判官，不能有任何一路绕过它直接进 membuf。
-  it("两个桶同时预取：每一路都过完整性判官（HTML 假成功全被判死、不登记）", async () => {
-    seedDav("bk-j1");
-    seedDav("bk-j2");
+  it("两个桶同时预取：在线 web 每一路都过完整性判官（HTML 假成功全被判死、不登记）", async () => {
+    function seedWeb(id: string): void {
+      sqlite
+        .prepare("INSERT OR REPLACE INTO songs (id, title, path, type, size, duration, suffix, url) VALUES (?,?,?,?,?,?,?,?)")
+        .run(id, "t", `web:plugin:${id}`, "web", 0, 200, "mp3", `http://up.example/${id}.mp3`);
+    }
+    seedWeb("bk-j1");
+    seedWeb("bk-j2");
     mode = "html"; // 上游把错误页当 200 返回：判官判 not-audio
     await Promise.all([
       prefetchSong("bk-j1", "judge-A"),

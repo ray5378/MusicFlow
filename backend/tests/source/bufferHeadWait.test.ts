@@ -77,6 +77,27 @@ const MB = 1024 * 1024;
 const DAV_ORIGIN = "http://127.0.0.1:18778";
 
 const ROW_W = { id: "hw-w", type: "local", path: "w:hwsrc:/dav/a.flac", size: 5 * MB, duration: 200, url: null, streamHeaders: null, cachePath: null };
+/** 在线平台行：判官只对在线 web 音源生效。 */
+const ROW_WEB = { id: "hw-web", type: "web", path: "web:plugin:hw", size: 0, duration: 200, url: "http://up.example/hw.mp3", streamHeaders: null, cachePath: null };
+
+function seedWebRow(id: string, duration = 200): any {
+  sqlite
+    .prepare("INSERT INTO songs (id, title, artist, path, type, size, duration, suffix, url) VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING")
+    .run(id, `t-${id}`, "a", `web:plugin:${id}`, "web", 0, duration, "mp3", `http://up.example/${id}.mp3`);
+  return {
+    id,
+    title: `t-${id}`,
+    artist: "a",
+    album: "",
+    type: "web",
+    path: `web:plugin:${id}`,
+    size: 0,
+    duration,
+    url: `http://up.example/${id}.mp3`,
+    streamHeaders: null,
+    cachePath: null,
+  };
+}
 
 // ---------------- 假上游 ----------------
 type Mode = "ok" | "500";
@@ -126,7 +147,21 @@ beforeAll(() => {
   sqlite
     .prepare("INSERT INTO songs (id, title, path, type, size, duration, suffix) VALUES (?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING")
     .run(ROW_W.id, "t-" + ROW_W.id, ROW_W.path, ROW_W.type, ROW_W.size, 200, "flac");
+  sqlite
+    .prepare("INSERT INTO songs (id, title, artist, path, type, size, duration, suffix, url) VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING")
+    .run(ROW_WEB.id, "t-" + ROW_WEB.id, "a", ROW_WEB.path, ROW_WEB.type, ROW_WEB.size, 200, "mp3", ROW_WEB.url);
+  sqlite
+    .prepare("INSERT INTO media_sources (id, name, type, config) VALUES (?,?,?,?) ON CONFLICT(id) DO NOTHING")
+    .run("smbsrc", "smb", "smb", JSON.stringify({ host: "127.0.0.1", share: "music", username: "u", password: "p" }));
 });
+
+function seedSmbRow(id: string, duration = 200): any {
+  const p = `s:smbsrc:/smb/${id}.flac`;
+  sqlite
+    .prepare("INSERT INTO songs (id, title, artist, path, type, size, duration, suffix) VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING")
+    .run(id, `t-${id}`, "a", p, "smb", 5 * MB, duration, "flac");
+  return { id, title: `t-${id}`, artist: "a", album: "", type: "smb", path: p, size: 5 * MB, duration, url: null, streamHeaders: null, cachePath: null };
+}
 
 beforeEach(() => {
   resetPrefetchForTest();
@@ -140,7 +175,7 @@ beforeEach(() => {
   payloadBytes = 128 * 1024;
   htmlPayload = false;
   mm.duration = 200;
-  mm.tags = { title: "t-" + ROW_W.id, artist: "a" };
+  mm.tags = { title: "t-" + ROW_WEB.id, artist: "a" };
   clearStreamFallbackCache();
   // 判官永久开启：机制用例默认假音频带真实标签；无标签永久拒绝在 (f2)/(j) 单独覆盖。
   resetContentJudgeSettings();
@@ -234,26 +269,30 @@ describe("batch44-R:整曲缓冲有界等待(首字节优先)", () => {
 
   it("(f) 播放路径判官:试听片段(实际 30s vs 期望 200s)⇒ 判死 + 负缓存 + 显式失败", async () => {
     mm.duration = 30;
-    const src = await resolveTranscodeInput({}, ROW_W, { buffering: true });
+    const row = seedWebRow("hw-web-f");
+    mm.tags = { title: row.title, artist: "a" };
+    const src = await resolveTranscodeInput({}, row, { buffering: true });
     expect(src).toBeNull();                       // 显式失败 ⇒ 客户端跳下一首
-    expect(getCachedPlayability(ROW_W.id)).toBe("unplayable");
-    expect(prefetchHit(ROW_W.id)).toBeNull();     // 判死的缓存不登记
+    expect(getCachedPlayability(row.id)).toBe("unplayable");
+    expect(prefetchHit(row.id)).toBeNull();       // 判死的缓存不登记
   });
 
   it("(f2) 播放路径判官:无标签永久硬拒绝(显式失败 + 不可播负缓存 + 不登记预取)", async () => {
     mm.tags = {};
-    const row = { ...ROW_W, title: "t-hw-w", artist: "a" };
+    const row = seedWebRow("hw-web-f2");
     const src = await resolveTranscodeInput({}, row, { buffering: true });
     expect(src).toBeNull(); // 显式失败 ⇒ 客户端跳下一首
-    expect(getCachedPlayability(ROW_W.id)).toBe("unplayable"); // 普通硬拒绝：写不可播负缓存
-    expect(prefetchHit(ROW_W.id)).toBeNull();
+    expect(getCachedPlayability(row.id)).toBe("unplayable"); // 普通硬拒绝：写不可播负缓存
+    expect(prefetchHit(row.id)).toBeNull();
   });
 
   it("(g) 播放路径判官:HTML 错误页当 200(>64KB)⇒ not-audio 判死 + 负缓存", async () => {
     htmlPayload = true;
-    const src = await resolveTranscodeInput({}, ROW_W, { buffering: true });
+    const row = seedWebRow("hw-web-g");
+    mm.tags = { title: row.title, artist: "a" };
+    const src = await resolveTranscodeInput({}, row, { buffering: true });
     expect(src).toBeNull();
-    expect(getCachedPlayability(ROW_W.id)).toBe("unplayable");
+    expect(getCachedPlayability(row.id)).toBe("unplayable");
   });
 
   it("(j) 预取请求(prefetch=1):宽限等整曲+判官,不走 8s/6s,不切渐进,单次上游", async () => {
@@ -275,10 +314,12 @@ describe("batch44-R:整曲缓冲有界等待(首字节优先)", () => {
 
   it("(k) 预取请求(prefetch=1)判官判死 ⇒ 显式失败,不切渐进、不登记缓存", async () => {
     htmlPayload = true;
-    const src = await resolveTranscodeInput({}, ROW_W, { buffering: true, prefetch: true });
+    const row = seedWebRow("hw-web-k");
+    mm.tags = { title: row.title, artist: "a" };
+    const src = await resolveTranscodeInput({}, row, { buffering: true, prefetch: true });
     expect(src).toBeNull();
-    expect(getCachedPlayability(ROW_W.id)).toBe("unplayable");
-    expect(prefetchHit(ROW_W.id)).toBeNull();
+    expect(getCachedPlayability(row.id)).toBe("unplayable");
+    expect(prefetchHit(row.id)).toBeNull();
     expect(calls.length).toBe(1);
   });
 
@@ -318,32 +359,48 @@ describe("batch44-R:整曲缓冲有界等待(首字节优先)", () => {
     // 「残缺」是硬结论 —— 记负缓存 + 显式失败(队列跳下一首),不再回退直通让用户
     // 听到播到一半断的歌(《纵身一跃》事故)。
     payloadBytes = 1024; // <64KB 且远小于 200s×32kbps
-    const src = await resolveTranscodeInput({}, ROW_W, { buffering: true });
+    const row = seedWebRow("hw-web-h");
+    mm.tags = { title: row.title, artist: "a" };
+    const src = await resolveTranscodeInput({}, row, { buffering: true });
     expect(src).toBeNull(); // 显式失败,不落直通(与 (f) 试听片段同语义)
-    expect(getCachedPlayability(ROW_W.id)).toBe("unplayable");
+    expect(getCachedPlayability(row.id)).toBe("unplayable");
   });
 
   it("(i) 播放路径判官:装得下期望时长但 <64KB 的 too-small 同样判死(2026-12-25 fail-closed)", async () => {
-    sqlite
-      .prepare("INSERT INTO songs (id, title, path, type, size, duration, suffix) VALUES (?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING")
-      .run("hw-tiny", "t-hw-tiny", ROW_W.path, ROW_W.type, ROW_W.size, 10, "flac");
     payloadBytes = 45 * 1000; // > 10s×32kbps 硬地板(40KB)，但 < 64KB ⇒ too-small
     mm.duration = 10; // 时长与基准一致，只触发体积档
-    const row = { ...ROW_W, id: "hw-tiny", duration: 10 };
+    const row = seedWebRow("hw-web-i", 10);
+    mm.tags = { title: row.title, artist: "a" };
     const src = await resolveTranscodeInput({}, row, { buffering: true });
     expect(src).toBeNull();
-    expect(getCachedPlayability("hw-tiny")).toBe("unplayable");
+    expect(getCachedPlayability(row.id)).toBe("unplayable");
   });
 
-  it("(j) seek/flow(buffering:false) 未验证网络源不得绕过判官：无标签永久拒绝", async () => {
+  it("(j) seek/flow(buffering:false) 在线未验证网络源不得绕过判官：无标签永久拒绝", async () => {
     mm.tags = {};
-    sqlite
-      .prepare("INSERT INTO songs (id, title, path, type, size, duration, suffix) VALUES (?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING")
-      .run("hw-seek-tagless", "t-seek", ROW_W.path, ROW_W.type, ROW_W.size, 200, "flac");
-    const row = { ...ROW_W, id: "hw-seek-tagless", title: "t-seek", artist: "a-seek" };
+    const row = seedWebRow("hw-web-seek");
     const src = await resolveTranscodeInput({}, row, { buffering: false });
     expect(src).toBeNull();
     expect(calls.length).toBe(1); // 判官实际整曲拉取验证
+  });
+
+  it("(n) 自有音源(WebDAV)不经过判官：无标签/试听片段/HTML 都正常返回 membuf，不写负缓存", async () => {
+    mm.duration = 30;
+    mm.tags = {};
+    htmlPayload = true;
+    const src = await resolveTranscodeInput({}, ROW_W, { buffering: true });
+    expect(src?.source).toContain("/rest/membuf/");
+    expect(getCachedPlayability(ROW_W.id)).toBe("unknown");
+  });
+
+  it("(o) 自有音源(SMB)不经过判官：无标签/试听片段/HTML 都正常返回 membuf，不写负缓存", async () => {
+    mm.duration = 30;
+    mm.tags = {};
+    htmlPayload = true;
+    const row = seedSmbRow("hw-smb");
+    const src = await resolveTranscodeInput({}, row, { buffering: true });
+    expect(src?.source).toContain("/rest/membuf/");
+    expect(getCachedPlayability(row.id)).toBe("unknown");
   });
 
   it("(k) seek/flow 已验证过的同源直链放行且不再二次整曲下载", async () => {

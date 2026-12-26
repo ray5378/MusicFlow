@@ -78,48 +78,11 @@ const searchCoverMock = vi.hoisted(() => vi.fn());
 const searchLyricsMock = vi.hoisted(() => vi.fn());
 const searchMetadataMock = vi.hoisted(() => vi.fn());
 const searchAlbumConsensusMock = vi.hoisted(() => vi.fn());
-const searchCoverWithEvidenceMock = vi.hoisted(() => vi.fn());
-const searchLyricsWithEvidenceMock = vi.hoisted(() => vi.fn());
-const searchMetadataWithEvidenceMock = vi.hoisted(() => vi.fn());
 vi.mock("../../src/plugins/providers.js", () => ({
   searchCover: searchCoverMock,
   searchLyrics: searchLyricsMock,
   searchMetadata: searchMetadataMock,
   searchAlbumConsensus: searchAlbumConsensusMock,
-  searchCoverWithEvidence: searchCoverWithEvidenceMock,
-  searchLyricsWithEvidence: searchLyricsWithEvidenceMock,
-  searchMetadataWithEvidence: searchMetadataWithEvidenceMock,
-}));
-// 判官 repair 用途替身：以 parseFileMock 的 metadata 组装 realTags（与真判官 extractRealTags 同口径）。
-vi.mock("../../src/services/contentJudge/judge.js", () => ({
-  judgeFile: async (filePath: string) => {
-    let mm: any;
-    try {
-      mm = await parseFileMock(filePath);
-    } catch {
-      return { dead: true, reason: "unverifiable" };
-    }
-    if (!mm) return { dead: true, reason: "unverifiable" };
-    const c = mm.common || {};
-    const lyricArr = Array.isArray(c.lyrics) ? c.lyrics.map((x: any) => String(x || "")).filter(Boolean) : [];
-    const genreArr = Array.isArray(c.genre) ? c.genre : c.genre ? [c.genre] : [];
-    return {
-      dead: false,
-      realTags: {
-        title: String(c.title || "").trim(),
-        artist: String(c.artist || "").trim(),
-        album: String(c.album || "").trim(),
-        albumArtist: String(c.albumartist || "").trim(),
-        trackNo: Number(c.track?.no) > 0 ? Number(c.track.no) : null,
-        trackTotal: Number(c.track?.of) > 0 ? Number(c.track.of) : null,
-        year: Number(c.year) > 0 ? Number(c.year) : null,
-        genre: String(genreArr[0] || "").trim(),
-        lyric: lyricArr.join("\n"),
-        hasCover: Array.isArray(c.picture) && c.picture.length > 0,
-        durationSec: Number(mm.format?.duration) > 0 ? Number(mm.format.duration) : 200,
-      },
-    };
-  },
 }));
 
 const writeTagsMock = vi.hoisted(() => vi.fn());
@@ -220,7 +183,7 @@ function probe(over: Partial<{ cover: boolean; lyric: boolean; album: boolean; m
   return {
     common: {
       picture: over.cover === false ? [] : [{}],
-      lyrics: over.lyric === false ? [] : ["[00:01.00]第一句", "[00:10.00]第二句", "[00:20.00]第三句", "[00:30.00]第四句", "[00:40.00]第五句"],
+      lyrics: over.lyric === false ? [] : ["[00:01]x"],
       album: over.album === false ? "" : "专辑",
       title: over.title === false ? "" : "测试歌",
       artist: over.artist === false ? "" : "测试歌手",
@@ -244,28 +207,6 @@ beforeEach(() => {
   searchLyricsMock.mockResolvedValue(null);
   searchMetadataMock.mockResolvedValue(null);
   searchAlbumConsensusMock.mockResolvedValue(null);
-  // WithEvidence 包装：自动补候选元数据证据（取修复锚点输入）+ 走判官 L1 校验回调
-  searchCoverWithEvidenceMock.mockImplementation(async (input: any, opts: any) => {
-    const url = await searchCoverMock(input, opts);
-    if (!url) return null;
-    const match = { title: input?.title, artist: input?.artist, album: input?.album, durationSec: input?.duration };
-    if (opts?.validateCover && !opts.validateCover(url, match)) return null;
-    return { url, match };
-  });
-  searchLyricsWithEvidenceMock.mockImplementation(async (input: any, opts: any) => {
-    const text = await searchLyricsMock(input, opts);
-    if (!text) return null;
-    const match = { title: input?.title, artist: input?.artist, album: input?.album, durationSec: input?.duration };
-    if (opts?.validateLyrics && !opts.validateLyrics(text, match)) return null;
-    return { text, match };
-  });
-  searchMetadataWithEvidenceMock.mockImplementation(async (input: any, opts: any) => {
-    const meta = await searchMetadataMock(input, opts);
-    if (!meta) return null;
-    const match = meta.match || { title: input?.title, artist: input?.artist, album: input?.album, durationSec: input?.duration };
-    if (opts?.validateMetadata && !opts.validateMetadata(meta, match)) return null;
-    return { metadata: { ...meta, match }, match };
-  });
   writeTagsMock.mockResolvedValue({ ok: true, file: "/x.flac", bytes: 1, mtimeMs: 1, warnings: [] });
   cacheRemoteCoverMock.mockResolvedValue(null);
   resolveCoverFileMock.mockReturnValue(null);
@@ -437,7 +378,7 @@ describe("repairSongTags", () => {
     parseFileMock.mockResolvedValue({
       common: {
         picture: [{ format: "image/jpeg", data: Buffer.from("fake-jpeg-bytes") }],
-        lyrics: ["[00:01.00]第一句", "[00:10.00]第二句", "[00:20.00]第三句", "[00:30.00]第四句", "[00:40.00]第五句"],
+        lyrics: ["[00:01]x"],
         album: "专辑",
         title: "测试歌",
         artist: "测试歌手",
@@ -1015,7 +956,7 @@ describe("repairSongTags 异常与补写缺口", () => {
     parseFileMock.mockResolvedValueOnce({
       common: {
         picture: [{}],
-        lyrics: ["[00:01.00]第一句", "[00:10.00]第二句", "[00:20.00]第三句", "[00:30.00]第四句", "[00:40.00]第五句"],
+        lyrics: ["[00:01]x"],
         album: "专辑",
         title: "",
         artist: "",
@@ -1116,7 +1057,7 @@ describe("syncAlbumCoverFromEmbedded 各早退分支", () => {
     parseFileMock.mockResolvedValue({
       common: {
         picture: [{ format: "image/png", data: Buffer.from("png-bytes") }],
-        lyrics: ["[00:01.00]第一句", "[00:10.00]第二句", "[00:20.00]第三句", "[00:30.00]第四句", "[00:40.00]第五句"],
+        lyrics: ["[00:01]x"],
         album: "专辑",
         title: "测试歌",
         artist: "测试歌手",
@@ -1141,7 +1082,7 @@ describe("syncAlbumCoverFromEmbedded 各早退分支", () => {
     parseFileMock.mockResolvedValue({
       common: {
         picture: [{ format: "image/gif", data: Buffer.from("gif-bytes") }],
-        lyrics: ["[00:01.00]第一句", "[00:10.00]第二句", "[00:20.00]第三句", "[00:30.00]第四句", "[00:40.00]第五句"],
+        lyrics: ["[00:01]x"],
         album: "专辑",
         title: "测试歌",
         artist: "测试歌手",

@@ -17,10 +17,7 @@ import { authMiddleware } from "../../src/middleware/auth.js";
 import { restRoutes } from "../../src/routes/rest/index.js";
 import { resolveFfmpeg } from "../../src/services/transcode.js";
 import { setRuntimePort } from "../../src/services/source/loopbackStream.js";
-import {
-  resetContentJudgeSettings,
-  setContentJudgeSettings,
-} from "../../src/services/contentJudge/config.js";
+import { resetContentJudgeSettings } from "../../src/services/contentJudge/config.js";
 import {
   fetchWholeSongBuffered,
   fetchSongWithRetryWindow,
@@ -84,7 +81,9 @@ beforeAll(async () => {
   const r = spawnSync(resolveFfmpeg(), [
     "-hide_banner", "-loglevel", "error", "-y",
     "-f", "lavfi", "-i", "sine=frequency=440:duration=2:sample_rate=44100",
-    "-ac", "2", "-c:a", "pcm_s16le", wavPath,
+    "-ac", "2", "-c:a", "pcm_s16le",
+    // 在线 web 行必须通过内容确定性判官：给假音频写入与曲库行一致的真实标签。
+    "-metadata", "title=T", "-metadata", "artist=A", wavPath,
   ], { encoding: "utf8" });
   if (r.status !== 0) throw new Error(`ffmpeg fixture 生成失败: ${r.stderr?.slice(0, 500)}`);
   wav = fs.readFileSync(wavPath);
@@ -142,10 +141,9 @@ beforeAll(async () => {
   upPort = (upServer.address() as any).port;
 
   initDatabase();
-  // 本文件假音频(WAV 无内嵌标签)只验证整曲缓冲/僵尸流语义；机制用例默认允许无标签播放
-  // （无标签默认拒绝在内容判官/预取/整曲缓冲专门用例覆盖）。
+  // 本文件假音频(WAV 带 title/artist 真实标签)只验证整曲缓冲/僵尸流语义；
+  // 在线 web 行仍走判官，标签与曲库行一致才放行（无标签拒绝另有专门用例覆盖）。
   resetContentJudgeSettings();
-  setContentJudgeSettings({ allowTaglessPlayback: true });
   db.insert(users).values({ id: "u1", username: "alice", password: "", salt: "salt", subsonicSalt: "subsalt", passEnc: encryptPassword(PLAIN), isAdmin: 1, isActive: 1, email: "a@b.c" }).run();
   db.insert(mediaSources).values({
     id: "wsrc", name: "WD", type: "webdav", enabled: 1,

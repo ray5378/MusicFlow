@@ -135,10 +135,10 @@ describe("第六闸 precheckIntegrity：保守触发（绝不误杀）", () => {
     expect(st.prefetched).toEqual([]);
   });
 
-  it("完整性判官关闭 ⇒ 放行且不触发预取", async () => {
+  it("env PREFETCH_INTEGRITY_OFF=1 已失效：判官永久开启 ⇒ 仍触发预取", async () => {
     setWait(500, true);
     await expect(mk().precheckIntegrity("pc-x", WEB_ROW)).resolves.toBe("play");
-    expect(st.prefetched).toEqual([]);
+    expect(st.prefetched).toEqual(["pc-x"]);
   });
 });
 

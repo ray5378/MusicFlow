@@ -65,6 +65,7 @@ import {
 } from "../../services/source/prefetchCache.js";
 import { judgeBuffer } from "../../services/contentJudge/judge.js";
 import { rememberRealTags } from "../../services/contentJudge/anchor.js";
+import { isOnlineJudgeSong } from "../../services/contentJudge/scope.js";
 import { getConfiguredProvider } from "../../services/source/online/index.js";
 import { permMiddleware } from "../../middleware/auth.js";
 import { PERM, hasPerm } from "../../services/access.js";
@@ -2537,14 +2538,15 @@ export async function resolveTranscodeInput(
       { title: song.title, artist: song.artist, album: song.album },
       isWebDAVSourceSong(song),
       opts?.prefetch === true,
+      isOnlineJudgeSong(song),
     );
     if (buffered === null) return null; // 显式失败 ⇒ 调用方 fail,客户端走既有跳歌/重试
     if (buffered) return buffered;      // membuf 回环 URL(整曲或渐进填充)
     // 仅 buffering===false(seek/flow 主动跳过)才会落到下面的 raw 直通。
-  } else if (!isPlayContentVerified(song?.id, net.url)) {
-    // seek(timeOffset>0)/flow 主动跳过整曲缓冲时，未通过判官的网络源不得 raw 直通：
+  } else if (isOnlineJudgeSong(song) && !isPlayContentVerified(song?.id, net.url)) {
+    // seek(timeOffset>0)/flow 主动跳过整曲缓冲时，未通过判官的在线 web 网络源不得 raw 直通：
     // 先走一次整曲缓冲 + judgeBuffer(play)（prefetch=true 等整曲判完才返回），
-    // 通过后由缓存标记放行后续 seek/flow；gmdl 持久直链与 lx-source 换源链同一口径。
+    // 通过后由缓存标记放行后续 seek/flow；本地/SMB/WebDAV 不判官，直接走下面的 raw 直通。
     log.info(`[membuf] ${song?.id} seek/flow 未验证网络源 ⇒ 先过内容判官`);
     const buffered = await bufferNetworkSource(
       song.id,
@@ -2554,6 +2556,7 @@ export async function resolveTranscodeInput(
       song.duration,
       { title: song.title, artist: song.artist, album: song.album },
       isWebDAVSourceSong(song),
+      true,
       true,
     );
     if (buffered === null) return null;
@@ -2629,6 +2632,7 @@ async function bufferNetworkSource(
   want?: { title?: string | null; artist?: string | null; album?: string | null },
   webdav: boolean = false,
   prefetch: boolean = false,
+  online: boolean = false,
 ): Promise<{ source: string } | null | undefined> {
   // D：换源闸门验证通过时已登记内存 buffer（含按 song.id 索引）⇒ 直接复用，不再二次下载。
   const preHit = prefetchHit(songId);
@@ -2662,10 +2666,10 @@ async function bufferNetworkSource(
       return null;
     }
     if (prefetch) fill.prefetched = true;
-    driveFillOnce(fill, { url, headers, webdav, expectedSec, want, prefetch });
+    driveFillOnce(fill, { url, headers, webdav, expectedSec, want, prefetch, online });
   } else if (claimFillDriver(fill)) {
     // 已有条目但没有驱动器(极端兜底):补一个驱动器,仍复用同一份填充。
-    void driveSongMemFill(fill, { url, headers, webdav, expectedSec, want, prefetch }).catch(() => {});
+    void driveSongMemFill(fill, { url, headers, webdav, expectedSec, want, prefetch, online }).catch(() => {});
   }
 
   if (fill.error) {
@@ -2687,7 +2691,7 @@ async function bufferNetworkSource(
     }
     if (pOutcome === "ended" || fill.ended) {
       const tok = fill.readyToken || fill.token;
-      log.info(`[membuf] ${songId} 预取整曲完成 ${fill.received}B → 内存回环供流(判官已通过)`);
+      log.info(`[membuf] ${songId} 预取整曲完成 ${fill.received}B → 内存回环供流(${online ? "判官已通过" : "自有音源免判官"})`);
       return { source: `${loopbackBase()}/rest/membuf/${tok}` };
     }
     log.info(
@@ -2709,7 +2713,7 @@ async function bufferNetworkSource(
   }
   if (fill.ended) {
     const tok = fill.readyToken || fill.token;
-    log.info(`[membuf] ${songId} 整曲缓冲 ${fill.received}B → 内存回环供流(判官已通过)`);
+    log.info(`[membuf] ${songId} 整曲缓冲 ${fill.received}B → 内存回环供流(${online ? "判官已通过" : "自有音源免判官"})`);
     return { source: `${loopbackBase()}/rest/membuf/${tok}` };
   }
   // 投影早退 / 有界等待到期:立即切渐进内存流(同一份填充,不再起第二份上游)。
@@ -3519,6 +3523,8 @@ interface FillSourceOpts {
   want?: { title?: string | null; artist?: string | null; album?: string | null };
   /** 预取链路(`prefetch=1`)填充:在线源用「预取候选」超时档;普通播放用播放档。 */
   prefetch?: boolean;
+  /** 是否在线平台音源（仅 web 走判官；本地/SMB/WebDAV 不判官）。 */
+  online?: boolean;
 }
 
 /** 记住 songId → 登记 token：填充完成后的 Range 重连直接命中内存表。 */
@@ -3537,7 +3543,8 @@ function rememberSongMemToken(fill: MemFill): void {
  * 冷路径 / `/rest/membuf` 稳定地址 / 预取(预取自行驱动同款 fill)共享同一份填充。
  *   - 网络源走 `fetchSongWithRetryWindow(singleFlight:false)`(单次超时/停摆/重试窗口/
  *     进度 sink 全复用),不再像旧实现那样裸 fetch 没有超时/重试/判官;
- *   - 判官通过才 finishMemFill 登记进 memStreams;判死/失败 abortMemFill(读者收尾);
+ *   - 在线 web 判官通过才 finishMemFill 登记进 memStreams;判死/失败 abortMemFill(读者收尾);
+ *     本地/SMB/WebDAV 自有音源不判官,抓完直接登记;
  *   - 不绑定请求 signal:客户端断开后填充继续(断开后继续填充)。
  */
 async function driveSongMemFill(fill: MemFill, opts?: FillSourceOpts): Promise<void> {
@@ -3549,6 +3556,7 @@ async function driveSongMemFill(fill: MemFill, opts?: FillSourceOpts): Promise<v
     let expectedSec = opts?.expectedSec ?? 0;
     let want = opts?.want;
     let mime = fill.mime;
+    let online = opts?.online === true;
 
     if (!url) {
       const { resolvePlayableRow, resolveRowInput } = await import("../../services/source/resolveAudio.js");
@@ -3566,6 +3574,7 @@ async function driveSongMemFill(fill: MemFill, opts?: FillSourceOpts): Promise<v
       }
       mime = MIME_MAP[row.suffix || ""] || "audio/flac";
       fill.mime = mime;
+      online = isOnlineJudgeSong(row);
       if (!/^https?:\/\//i.test(inp.input)) {
         // 本地文件：磁盘直读进填充(不走网络取流层),边读边发。
         const fs = await import("node:fs");
@@ -3618,8 +3627,8 @@ async function driveSongMemFill(fill: MemFill, opts?: FillSourceOpts): Promise<v
       return;
     }
 
-    // ---- 内容确定性判官（永久开启、无条件执行；与预取/下载/洗版同一套判据）----
-    {
+    // ---- 内容确定性判官（仅在线平台音源；本地/SMB/WebDAV 自有音源不判官）----
+    if (online) {
       const verdict = await judgeBuffer(r.buf, expectedSec > 0 ? expectedSec : 0, want, undefined, "play");
       if (verdict.dead) {
         const actual = verdict.actualSec !== undefined ? ` 实际${Math.round(verdict.actualSec)}s` : "";
