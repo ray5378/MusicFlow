@@ -16,7 +16,7 @@ import { getPlaylistCover, cacheRemoteCover, clearPlaylistCoverCache, resolveCov
 import { deletePlaylistCascade } from "../../services/playlistDelete.js";
 import { recordPlay } from "../../services/playHistory.js";
 import { notifyUserPlaylistRead, resolvePlaylistForActor } from "../../services/smartShuffle/userPlaylists.js";
-import { fetchCoverForSong } from "../../services/covers.js";
+import { fetchCoverForSong, prefetchCoverForSong } from "../../services/covers.js";
 import { isImportedPlaylist, isPluginSyncPlaylist } from "../../utils/playlist.js";
 import { songSourceInfo, attachGroupSources, resolveSongCover } from "../../utils/songSource.js";
 import { getSetting } from "../../services/settings.js";
@@ -1679,6 +1679,7 @@ restRoutes.get("/getLyrics", permMiddleware(PERM.LYRICS_VIEW), async (c) => {
       || db.select().from(songs).where(eq(songs.title, title)).get();
   }
   if (!song) return c.json(ok({ lyrics: { artist, title, value: "" } }));
+  prefetchCoverForSong(song as any);
   const lines = await getLyricsForSongId(song.id);
   const value = lines ? lines.map(l => `[${fmtLrcTime(l.time)}]${l.text}`).join("\n") : "";
   return c.json(ok({ lyrics: { artist, title, value } }));
@@ -1689,6 +1690,7 @@ restRoutes.get("/getLyricsBySongId", permMiddleware(PERM.LYRICS_VIEW), async (c)
   const song = db.select().from(songs).where(eq(songs.id, id)).get();
   let lines = null;
   if (song) {
+    prefetchCoverForSong(song as any);
     lines = await getLyricsForSong(song as any);
   } else if (id.startsWith("remote:")) {
     // 远程未入库歌曲(web 端 remote:<provider>:<source>:<rid> 直放,无 DB 行):用请求

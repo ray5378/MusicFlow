@@ -56,7 +56,7 @@ vi.mock("../../src/services/settings.js", async (imp) => {
   return { ...real, getSettingBool: (_k: string, def: boolean) => def };
 });
 
-import { fetchCoverForSong, runCoverBackfill, withCoverLimit, clearCoverAttempt } from "../../src/services/covers.js";
+import { fetchCoverForSong, runCoverBackfill, withCoverLimit, clearCoverAttempt, prefetchCoverForSong } from "../../src/services/covers.js";
 
 const ALBUM = "alb-tail-1";
 const ARTIST = "art-tail-1";
@@ -116,6 +116,34 @@ describe("covers: 本地歌曲专辑封面兜底", () => {
     const song = { id: "cov-tail-2", title: "在线歌", artist: "A", album: "AL", type: "web", url: "http://192.168.10.240:18180/music/download?id=1&cover=http%3A%2F%2Fimg%2Fc.jpg" };
     await fetchCoverForSong(song);
     expect(H.searchArgs?.url).toBe(song.url);
+  });
+
+  it("prefetchCoverForSong:播放触发后台补封面并落库(web)", async () => {
+    H.searchUrl = "https://example.com/remote.jpg";
+    H.cacheReturns = "cov-tail-prefetch.jpg";
+    H.searchCalls = 0;
+    const now = new Date().toISOString();
+    sqlite.prepare("INSERT OR REPLACE INTO songs (id,title,artist,album,duration,path,suffix,type,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?)")
+      .run("cov-tail-prefetch", "在线歌", "A", "AL", 180, "http://x/y", "mp3", "web", now, now);
+    const song = { id: "cov-tail-prefetch", title: "在线歌", artist: "A", album: "AL", type: "web", url: "http://x/cover=c.jpg" };
+    prefetchCoverForSong(song);
+    for (let i = 0; i < 30; i++) {
+      await new Promise((r) => setTimeout(r, 5));
+      const row = db.select().from(songs).where(eq(songs.id, song.id)).get();
+      if (row?.coverArt) break;
+    }
+    const row = db.select().from(songs).where(eq(songs.id, song.id)).get();
+    expect(row?.coverArt).toBe("cov-tail-prefetch.jpg");
+    expect(H.searchArgs?.url).toBe(song.url);
+  });
+
+  it("prefetchCoverForSong:local 歌曲不触发在线搜索", async () => {
+    H.searchUrl = "https://example.com/remote.jpg";
+    H.cacheReturns = "cov-tail-local.jpg";
+    H.searchCalls = 0;
+    prefetchCoverForSong({ id: "cov-tail-local", title: "本地歌", type: "local" });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(H.searchCalls).toBe(0);
   });
 });
 

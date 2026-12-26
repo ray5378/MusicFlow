@@ -36,6 +36,7 @@ import { markSeekIssued, withinSeekSettle, logSeekSettleSuppressed, clearSeekSet
 import { withinPauseStopSettle, clearPauseStop, markPauseStopIssued } from "./pauseStopSettle.js";
 import { getPlaybackSpeed, setPlaybackSpeed, normalizePlaybackSpeed } from "./playbackSpeed.js";
 import { noteStudyPlayback } from "../study/progress.js";
+import { prefetchCoverForSongById } from "../covers.js";
 
 const log = createLogger("QueueController");
 
@@ -2885,6 +2886,8 @@ export class QueueController extends EventEmitter {
     // PlayerController 的 key 取 player 自身完整 id(dlna:<id> 或 group:<gid>)。
     const playerId = player.playerId;
     log.info(`[QueueController][playCurrent] t=${Date.now()} ${playerId}: idx=${q.currentIndex} songId=${item.songId}`);
+    // 播放触发后台补封面（不阻塞起播，不依赖客户端是否请求 getCoverArt）。
+    prefetchCoverForSongById(item.songId);
     try {
       // 注入本曲已知时长(供结束判定)。必须在 cast 之前:castToDevice 期间的
       // GENA 瞬态也会喂给 tracker,那时就要有正确的时长;且 resetTracker 不清此值。

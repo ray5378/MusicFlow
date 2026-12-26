@@ -198,6 +198,37 @@ export async function fetchCoverForSong(song: CoverSongInput, force = false): Pr
   return ref;
 }
 
+const prefetchCoverInflight = new Set<string>();
+
+/**
+ * 播放触发时后台主动补封面：不阻塞起播/歌词响应，不依赖客户端是否请求 getCoverArt。
+ * 仅处理 web/webdav 缺封面歌曲；失败沿用 fetchCoverForSong 的 10 分钟重试门控。
+ */
+export function prefetchCoverForSong(song: CoverSongInput): void {
+  if (!song?.id || song.coverArt) return;
+  if (song.type !== "web" && song.type !== "webdav") return;
+  if (prefetchCoverInflight.has(song.id) || attempts.has(song.id)) return;
+  prefetchCoverInflight.add(song.id);
+  void fetchCoverForSong(song, false)
+    .then((ref) => {
+      if (ref) log.info(`[cover] 播放时主动补封面成功 song=${song.id} ref=${ref}`);
+    })
+    .catch((e: any) => log.warn(`[cover] 播放时主动补封面失败 song=${song.id}: ${e?.message || e}`))
+    .finally(() => prefetchCoverInflight.delete(song.id));
+}
+
+/** 按 songId 查库后触发主动补封面（供 QueueController 起播钩子使用）。 */
+export function prefetchCoverForSongById(songId: string): void {
+  if (!songId || prefetchCoverInflight.has(songId) || attempts.has(songId)) return;
+  try {
+    const row: any = db.select().from(songs).where(eq(songs.id, songId)).get();
+    if (!row || row.kind === "study") return;
+    prefetchCoverForSong(row as CoverSongInput);
+  } catch (e: any) {
+    log.warn(`[cover] 播放时查询歌曲失败 song=${songId}: ${e?.message || e}`);
+  }
+}
+
 /**
  * 后台封面回填:导入/链接的歌曲若缺封面,经 coverProvider 插件按歌名搜索
  * 补齐并落库。全局限流(≤2 并发,与导入共用 withCoverLimit),不阻塞导入。

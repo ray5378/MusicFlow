@@ -2,6 +2,15 @@
 
 本文件记录各版本的主要变更。版本号遵循语义化版本，仅在打 `vX.Y.Z` tag 时由 CI 构建并发布（产物：Docker 镜像）。
 
+## [5.4.6] - 2026-12-27
+
+### Fix 后端播放时主动补封面，不依赖客户端 getCoverArt
+
+- `covers.ts` 新增 `prefetchCoverForSong` / `prefetchCoverForSongById`：对缺封面的 web/webdav 歌曲后台调用 `fetchCoverForSong`，带 in-flight 去重与失败 10 分钟门控；local/SMB/学习音频跳过。
+- `getLyricsBySongId` / `getLyrics` 路由命中歌曲后立即触发主动补封面，不阻塞歌词响应；`QueueController.playCurrent` 起播时同样触发，覆盖不请求 getCoverArt 的 MA/app 客户端。
+- 新增测试覆盖 web 歌曲播放触发落库与 local 歌曲不触发在线搜索。
+- `tsc --noEmit`、定向测试 20 项、全量守卫 39 个通过。
+
 ## [5.4.5] - 2026-12-27
 
 ### Fix 在线播放按需补封面触发链路
