@@ -22,6 +22,7 @@ import type { RegisteredPlugin } from "./registry.js";
 import { createPluginHost, type PluginHost } from "./host.js";
 import { recordSuccess, recordFailure, isCircuitOpen } from "./health.js";
 import { getSetting } from "../services/settings.js";
+import { lrcBelongsToSong } from "../services/lyricsMatch.js";
 import type { LyricSongInput, ProviderMatchEvidence, SongMetadata } from "./types.js";
 import { createLogger } from "../utils/logger.js";
 
@@ -209,17 +210,25 @@ export async function searchLyricsWithEvidence(
       const text = r ? r.lrc || r.text || "" : "";
       if (text) {
         const evidence = normalizeProviderEvidence(r?.match);
-        if (!evidence) {
-          log.debug(`provider ${manifest.id} 返回歌词但未带候选元数据证据，按未验证跳过`);
-          continue;
-        }
-        if (opts?.validateLyrics && !opts.validateLyrics(text, evidence, manifest.id)) {
-          log.debug(`provider ${manifest.id} 歌词未通过判官校验，继续下一个源`);
+        // 判官校验（音频下载/播放链路）：必须带证据并通过注入的校验器。
+        // 未注入校验器时（歌词按需/批量/标签修复等元数据链路）恢复旧的归属闸门，
+        // 不要求 provider 返回证据，避免把无证据的合法歌词源整体跳过。
+        if (opts?.validateLyrics) {
+          if (!evidence) {
+            log.debug(`provider ${manifest.id} 返回歌词但未带候选元数据证据，按未验证跳过`);
+            continue;
+          }
+          if (!opts.validateLyrics(text, evidence, manifest.id)) {
+            log.debug(`provider ${manifest.id} 歌词未通过判官校验，继续下一个源`);
+            continue;
+          }
+        } else if (!lrcBelongsToSong(text, song)) {
+          log.debug(`provider ${manifest.id} 返回的歌词不可用(归属或内容不符),继续下一个源`);
           continue;
         }
         recordSuccess(manifest.id);
-        opts?.onMatch?.(manifest.id, manifest.builtinTagSource === true, evidence);
-        return { text, match: evidence, providerId: manifest.id, builtin: manifest.builtinTagSource === true };
+        opts?.onMatch?.(manifest.id, manifest.builtinTagSource === true, evidence ?? undefined);
+        return { text, match: evidence ?? {}, providerId: manifest.id, builtin: manifest.builtinTagSource === true };
       }
       // Provider responded but had nothing for this song — keep trying others.
     } catch (e: any) {
@@ -268,17 +277,22 @@ export async function searchCoverWithEvidence(
       const r = await impl.searchCover(host, song);
       if (r && r.url) {
         const evidence = normalizeProviderEvidence(r.match);
-        if (!evidence) {
-          log.debug(`provider ${manifest.id} 返回封面但未带候选元数据证据，按未验证跳过`);
-          continue;
-        }
-        if (opts?.validateCover && !opts.validateCover(r.url, evidence, manifest.id)) {
-          log.debug(`provider ${manifest.id} 封面未通过判官校验，继续下一个源`);
-          continue;
+        // 判官校验（音频下载/播放链路）：必须带证据并通过注入的校验器。
+        // 未注入校验器时（封面按需/批量/标签修复等元数据链路）恢复旧行为，
+        // 不要求 provider 返回证据，避免封面源被整体跳过。
+        if (opts?.validateCover) {
+          if (!evidence) {
+            log.debug(`provider ${manifest.id} 返回封面但未带候选元数据证据，按未验证跳过`);
+            continue;
+          }
+          if (!opts.validateCover(r.url, evidence, manifest.id)) {
+            log.debug(`provider ${manifest.id} 封面未通过判官校验，继续下一个源`);
+            continue;
+          }
         }
         recordSuccess(manifest.id);
-        opts?.onMatch?.(manifest.id, manifest.builtinTagSource === true, evidence);
-        return { url: r.url, match: evidence, providerId: manifest.id, builtin: manifest.builtinTagSource === true };
+        opts?.onMatch?.(manifest.id, manifest.builtinTagSource === true, evidence ?? undefined);
+        return { url: r.url, match: evidence ?? {}, providerId: manifest.id, builtin: manifest.builtinTagSource === true };
       }
     } catch (e: any) {
       recordFailure(manifest.id, e?.message || String(e));

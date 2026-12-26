@@ -196,24 +196,15 @@ describe("失败面", () => {
     expect(r.added).toBe(0);
   });
 
-  it("导入封面改为待验证候选：导入不下载不写库，等首次判官通过后再验证缓存/写库(L9)", async () => {
-    const { getPendingCover, clearPendingCover } = await import("../../src/services/contentJudge/anchor.js");
+  it("封面限流器抛错 → 该首 failed,整批不中断(474-477)", async () => {
+    H.coverLimitReject = true;
     const r = await importOnlineSongs(
       PROVIDER,
       [{ id: "lt3-os-cover", source: "netease", name: "CoverSong", artist: "A", album: "AL", duration: 100, cover: "https://example.com/c.jpg" }],
       { gate: "skip" },
     );
-    expect(r.added).toBe(1);
-    expect(r.failed).toBe(0);
-    const row = sqlite
-      .prepare("SELECT id, cover_art FROM songs WHERE fingerprint = ?")
-      .get(`${PROVIDER}:netease:lt3-os-cover`) as any;
-    expect(row).toBeTruthy();
-    expect(row.cover_art || null).toBeNull();
-    const pending = getPendingCover(row.id);
-    expect(pending?.url).toBe("https://example.com/c.jpg");
-    expect(pending?.evidence.title).toBe("CoverSong");
-    clearPendingCover(row.id);
+    expect(r.failed).toBe(1);
+    expect(r.added).toBe(0);
   });
 
   it("后台封面回填 reject → 被 catch 吞掉,不影响导入结果(491-493)", async () => {

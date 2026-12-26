@@ -24,13 +24,6 @@ vi.mock("../../src/services/lyricsStore.js", async (importOriginal) => ({
   ...(await importOriginal<any>()),
   resolveLyricContent: H.resolveLyricContent,
 }));
-// 判官锚点替身：本文件歌曲为不存在本地路径，直接用判官通过后的真实标签锚点。
-vi.mock("../../src/services/contentJudge/anchorResolve.js", () => ({
-  resolveSongRealTagsAnchor: async (song: any) => ({
-    title: String(song?.title || "T"), artist: "A", album: "AL", albumArtist: "A",
-    trackNo: null, trackTotal: null, year: null, genre: "", lyric: "", hasCover: false, durationSec: null,
-  }),
-}));
 
 const { fetchLrcForSong, getLyricsCacheEntries, clearLyricsCache } = await import(
   "../../src/services/lyrics.js"
@@ -73,9 +66,7 @@ async function putStaleEntry(id: string) {
     id, `T-${id}`, `l:src1/${id}.mp3`,
   );
   sqlite.prepare("UPDATE songs SET lyrics = ? WHERE id = ?").run(`online-lyrics/${id}.lrc`, id);
-  H.resolveLyricContent.mockImplementation(
-    () => `[00:01.00]x-${id}\n[00:02.00]二\n[00:03.00]三\n[00:04.00]四\n[00:05.00]五`,
-  );
+  H.resolveLyricContent.mockImplementation(() => `[00:01.00]x-${id}`);
   await fetchLrcForSong({ id, path: `l:src1/${id}.mp3`, title: `T-${id}` } as any);
   expect(getLyricsCacheEntries()).toBe(1);
 }

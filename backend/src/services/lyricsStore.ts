@@ -34,13 +34,13 @@ export function isValidContentJudgeProof(proof: unknown): proof is ContentJudgeW
   );
 }
 
-/** 落库歌词（受保护：必须携带判官通过凭证）：写入 <songId>.lrc 并返回文件引用，失败/无凭证返回 null。 */
+/** 落库歌词：写入 <songId>.lrc 并返回文件引用，失败返回 null。
+ *  歌词属于元数据，已退出内容确定性判官门禁（判官仅管音频）；保留可选 proof 参数兼容旧调用。 */
 export function saveLyricFile(
   songId: string,
   content: string,
-  proof?: ContentJudgeWriteProof | null,
+  _proof?: ContentJudgeWriteProof | null,
 ): string | null {
-  if (!isValidContentJudgeProof(proof)) return null;
   if (!songId || !content) return null;
   try {
     ensureDir();
@@ -52,20 +52,9 @@ export function saveLyricFile(
   }
 }
 
-/**
- * 自有音源（本地/SMB/WebDAV）歌词写入：完全跳过内容确定性判官与 L1 核对，
- * 不要求判官凭证；仍复用同一落盘目录与引用格式。
- */
+/** 自有音源歌词写入：与 saveLyricFile 同一落盘语义（保留导出兼容旧调用）。 */
 export function saveLyricFileForOwnedSource(songId: string, content: string): string | null {
-  if (!songId || !content) return null;
-  try {
-    ensureDir();
-    const ref = `${songId}.lrc`;
-    fs.writeFileSync(path.join(LYRICS_DIR, ref), content, "utf8");
-    return ref;
-  } catch {
-    return null;
-  }
+  return saveLyricFile(songId, content);
 }
 
 /** 按引用读取歌词文件内容,文件不存在返回 null。 */

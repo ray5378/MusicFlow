@@ -14,25 +14,7 @@ import "../plugins/_env.js";
 // 假歌词必须像真歌词一样是多行，否则会被正当拒绝。
 const L3 = (s: string) => s + "\n[00:01.00]second line\n[00:02.00]third line\n[00:03.00]fourth line\n[00:04.00]fifth line";
 
-import { describe, it, expect, beforeAll, afterAll, vi } from "vitest";
-
-// 判官锚点：本文件歌曲为不存在的本地路径/WebDAV，统一用判官通过后的真实标签锚点替身。
-vi.mock("../../src/services/contentJudge/anchorResolve.js", () => ({
-  resolveSongRealTagsAnchor: async (song: any) => ({
-    title: String(song?.title || "T"),
-    artist: String(song?.artist || "A"),
-    album: String(song?.album || "AL"),
-    albumArtist: String(song?.artist || "A"),
-    trackNo: null, trackTotal: null, year: null, genre: "", lyric: "", hasCover: false,
-    durationSec: typeof song?.duration === "number" && song.duration > 0 ? song.duration : null,
-  }),
-}));
-const ev = (s: any) => ({
-  title: s?.title,
-  artist: s?.artist,
-  album: s?.album,
-  durationSec: s?.duration,
-});
+import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import http from "http";
 import os from "os";
 import path from "path";
@@ -126,10 +108,10 @@ beforeAll(async () => {
   // describe 的用例执行,若 provider 只在 describe beforeAll 注册,backfill 等
   // 用例跑到前面会找不到插件(曾见 ok=0 / 拿到别的 provider 输出)。
   enablePlugin("fake-lyrics", ["lyricProvider"], {
-    searchLyrics: async (_h: any, s: any) => ({ lrc: L3("[00:00.00]hello from provider"), match: ev(s) }),
+    searchLyrics: async () => ({ lrc: L3("[00:00.00]hello from provider") }),
   });
   enablePlugin("fake-cover", ["coverProvider"], {
-    searchCover: async (_h: any, s: any) => ({ url: `http://127.0.0.1:${coverPort}/c.jpg`, match: ev(s) }),
+    searchCover: async () => ({ url: `http://127.0.0.1:${coverPort}/c.jpg` }),
   });
 });
 
@@ -225,7 +207,7 @@ describe("lyrics:本地歌曲缺歌词 → provider 回退 + persist 落库为�
   it("lrcCache 10min 缓存:同一首歌在 TTL 内重复调用不重新走 provider(改配置后需重启/换歌才生效)", async () => {
     let calls = 0;
     enablePlugin("fake-lyrics-cache", ["lyricProvider"], {
-      searchLyrics: async (_h: any, s: any) => { calls++; return { lrc: L3("[00:00.00]cached-v1"), match: ev(s) }; },
+      searchLyrics: async () => { calls++; return { lrc: L3("[00:00.00]cached-v1") }; },
     });
     setSetting("lyrics.onDemand", "true");
     setSetting("lyrics.persist", "false");
@@ -248,7 +230,7 @@ describe("lyrics:本地歌曲缺歌词 → provider 回退 + persist 落库为�
   it("本地 sidecar .lrc 优先于 provider(存在时不再访问插件)", async () => {
     let calls = 0;
     enablePlugin("fake-lyrics-2", ["lyricProvider"], {
-      searchLyrics: async (_h: any, s: any) => { calls++; return { lrc: "[00:00.00]provider", match: ev(s) }; },
+      searchLyrics: async () => { calls++; return { lrc: "[00:00.00]provider" }; },
     });
     setSetting("lyrics.providerId", "fake-lyrics-2");
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mf-lrc-"));
@@ -283,7 +265,7 @@ describe("lyrics:本地歌曲缺歌词 → provider 回退 + persist 落库为�
   it("只用 A(B 关):能拿到歌词但 DB 不写,再次请求仍实时查插件(不落库)", async () => {
     let calls = 0;
     enablePlugin("fake-lyrics-aonly", ["lyricProvider"], {
-      searchLyrics: async (_h: any, s: any) => { calls++; return { lrc: L3("[00:00.00]a-only lyric"), match: ev(s) }; },
+      searchLyrics: async () => { calls++; return { lrc: L3("[00:00.00]a-only lyric") }; },
     });
     setSetting("lyrics.onDemand", "true");
     setSetting("lyrics.persist", "false"); // B 关 = 只用 A
@@ -320,8 +302,8 @@ describe("lyrics:本地歌曲缺歌词 → provider 回退 + persist 落库为�
 
   it("searchLyrics 独立选源:设置 providerId 后只查选中插件", async () => {
     let callsA = 0, callsB = 0;
-    enablePlugin("fake-lyr-a", ["lyricProvider"], { searchLyrics: async (_h: any, s: any) => { callsA++; return { lrc: L3("[00:00.00]A"), match: ev(s) }; } });
-    enablePlugin("fake-lyr-b", ["lyricProvider"], { searchLyrics: async (_h: any, s: any) => { callsB++; return { lrc: L3("[00:00.00]B"), match: ev(s) }; } });
+    enablePlugin("fake-lyr-a", ["lyricProvider"], { searchLyrics: async () => { callsA++; return { lrc: L3("[00:00.00]A") }; } });
+    enablePlugin("fake-lyr-b", ["lyricProvider"], { searchLyrics: async () => { callsB++; return { lrc: L3("[00:00.00]B") }; } });
     setSetting("lyrics.providerId", "fake-lyr-b");
     const r = await searchLyrics({ title: "x", artist: "y" });
     expect(r).toContain("B");
@@ -336,14 +318,14 @@ describe("lyrics:WebDAV 歌曲(w: 路径)完整链路", () => {
   // 先跑先注册(shuffle 时顺序不定,曾见 fake-lyr-wd 未注册 → 拿不到 provider)。
   beforeAll(() => {
     enablePlugin("fake-lyr-wd", ["lyricProvider"], {
-      searchLyrics: async (_h: any, s: any) => ({ lrc: L3("[00:00.00]provider"), match: ev(s) }),
+      searchLyrics: async () => ({ lrc: L3("[00:00.00]provider") }),
     });
   });
 
   it("WebDAV sidecar .lrc 优先于 provider", async () => {
     let calls = 0;
     enablePlugin("fake-lyr-wd", ["lyricProvider"], {
-      searchLyrics: async (_h: any, s: any) => { calls++; return { lrc: "[00:00.00]provider", match: ev(s) }; },
+      searchLyrics: async () => { calls++; return { lrc: "[00:00.00]provider" }; },
     });
     setSetting("lyrics.providerId", "fake-lyr-wd");
     // path = w:<sourceId>:<绝对路径>,sidecar 与该文件同目录
@@ -361,7 +343,7 @@ describe("lyrics:WebDAV 歌曲(w: 路径)完整链路", () => {
     // 2026-11-22:前面的用例会 disableAllByCap(lyricProvider) 再逐个恢复,套件内的注册顺序
     // 不稳定。这里就地再注册一次(幂等),避免"单独跑绿、整套跑红"的顺序耦合。
     enablePlugin("fake-lyr-wd", ["lyricProvider"], {
-      searchLyrics: async (_h: any, s: any) => ({ lrc: L3("[00:00.00]provider"), match: ev(s) }),
+      searchLyrics: async () => ({ lrc: L3("[00:00.00]provider") }),
     });
     setSetting("lyrics.onDemand", "true");
     setSetting("lyrics.persist", "true");
@@ -389,7 +371,7 @@ describe("lyrics:WebDAV 歌曲(w: 路径)完整链路", () => {
 
   it("删除歌词文件(deleteSongLyric)配合删歌清理", () => {
     // 自包含:不依赖前序用例已写 wd2.lrc(shuffle 时该用例可能后置)。
-    saveLyricFile("wd2", "[00:00.00]x", { ok: true, anchor: { title: "t", artist: "a" } });
+    saveLyricFile("wd2", "[00:00.00]x");
     expect(readLyricFile("wd2.lrc")).not.toBeNull();
     expect(deleteSongLyric("wd2")).toBe(1);
     expect(readLyricFile("wd2.lrc")).toBeNull();
@@ -454,7 +436,7 @@ describe("covers:按需下载 + persist + 防风暴", () => {
 
   it("A(onDemand) 关闭时不访问 provider", async () => {
     let calls = 0;
-    enablePlugin("fake-cover-off", ["coverProvider"], { searchCover: async (_h: any, s: any) => { calls++; return { url: "http://x/c.jpg", match: ev(s) }; } });
+    enablePlugin("fake-cover-off", ["coverProvider"], { searchCover: async () => { calls++; return { url: "http://x/c.jpg" }; } });
     setSetting("cover.onDemand", "false");
     setSetting("cover.providerId", "fake-cover-off");
     clearCoverAttempt("cv4");

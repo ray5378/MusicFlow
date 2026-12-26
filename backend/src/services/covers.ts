@@ -1,23 +1,18 @@
-// 封面按需获取服务（内容确定性判官全生命周期收口 L5/L9/L10；作用域仅在线 web 音源）。
+// 封面按需获取服务。
 // 链路:歌曲无封面(cover_art 空)且 A(cover.onDemand,默认开)时,
-//   0) 自有音源（本地/SMB/WebDAV）完全跳过判官与 L1：直接用曲库元数据搜封面并 cacheRemoteCover 落盘；
-//   1) 在线 web 先拿判官真实标签锚点（web 用播放判官通过后的锚点缓存；无锚点跳过）；
-//   2) 若存在在线导入的待验证封面候选，用候选元数据过判官 L1 后再缓存/写库；
-//   3) 否则经 coverProvider 插件（带候选证据）搜索，候选必须通过 L1 才下载缓存；
-//   4) B(cover.persist,默认开)时把引用写回 songs.cover_art，一次落库永久命中。
+//   经 coverProvider 插件(searchCover,独立选源 cover.providerId)拿到封面 URL,
+//   用 cacheRemoteCover 下载缓存成本地文件,返回本地文件引用;
+//   B(cover.persist,默认开)时把引用写回 songs.cover_art,一次落库永久命中。
 // 防风暴(getCoverArt 是高频端点):每首歌在一次失败后,短 TTL 内不再重复触发;
 //   批量补全(C)用 force 绕过该门控,但自身节流。
-// 在线 web 写入统一走受保护函数 cacheVerifiedSongCover（必须携带判官通过凭证）。
 import { db, sqlite } from "../db/index.js";
 import { songs, albums } from "../db/schema.js";
 import { inArray, eq } from "drizzle-orm";
-import { hasCoverProvider, searchCoverWithEvidence } from "../plugins/providers.js";
+import { hasCoverProvider, searchCover } from "../plugins/providers.js";
 import { cacheRemoteCover, resolveCoverFile } from "./playlistCover.js";
 import { getSettingBool } from "./settings.js";
 import { createLogger } from "../utils/logger.js";
-import { resolveSongRealTagsAnchor } from "./contentJudge/anchorResolve.js";
 import { judgeCoverAsset } from "./contentJudge/assetJudge.js";
-import { isOnlineJudgeSong } from "./contentJudge/scope.js";
 import { clearPendingCover, getPendingCover, getRealTagsAnchor } from "./contentJudge/anchor.js";
 import type { ContentJudgeRealTags } from "./contentJudge/types.js";
 
@@ -34,10 +29,6 @@ export interface CoverSongInput {
   type?: string | null;
   /** 所属专辑 id。本地歌曲经专辑封面兜底时,据此判断它其实已有封面。 */
   albumId?: string | null;
-  path?: string | null;
-  url?: string | null;
-  cachePath?: string | null;
-  [k: string]: any;
 }
 
 const ATTEMPT_TTL = 10 * 60 * 1000; // 10 分钟内同一首歌失败后不再自动重试
@@ -82,12 +73,12 @@ export function clearCoverAttempt(songId: string): void {
   attempts.delete(songId);
 }
 
-/** 清空全部封面失败/尝试缓存（保存/重置判官配置时调用）。 */
+/** 清空全部封面失败/尝试缓存（保存/重置设置时调用）。 */
 export function clearAllCoverAttempts(): void {
   attempts.clear();
 }
 
-/** 判官通过凭证校验（L10）：无凭证/锚点不全一律拒绝写入。 */
+/** 判官通过凭证校验（保留导出兼容内容确定性判官的独立能力测试）。 */
 function coverWriteProofOk(proof: unknown): boolean {
   const p = proof as any;
   return (
@@ -101,7 +92,7 @@ function coverWriteProofOk(proof: unknown): boolean {
   );
 }
 
-/** 受保护的歌曲封面写入：必须携带判官通过凭证，否则拒绝执行。 */
+/** 受保护的封面写入（保留导出；歌词/封面按需与批量链路已不再经过判官）。 */
 export async function cacheVerifiedSongCover(
   url: string,
   songId: string,
@@ -111,11 +102,7 @@ export async function cacheVerifiedSongCover(
   return cacheRemoteCover(url, songId);
 }
 
-/**
- * 消费在线导入的待验证封面候选（L9）：
- * 只有该歌曲首次判官通过（已有锚点）后，用候选元数据过 L1 才缓存/写库；
- * 判官拒绝则丢弃候选；下载失败保留候选待下次重试。
- */
+/** 消费在线导入的待验证封面候选（保留导出；不再作为按需封面主链路）。 */
 export async function consumePendingCover(songId: string): Promise<string | null> {
   if (!songId) return null;
   const pending = getPendingCover(songId);
@@ -139,8 +126,8 @@ export async function consumePendingCover(songId: string): Promise<string | null
 
 /**
  * 按需获取一首歌的封面。返回可直接喂给 resolveCoverFile 的本地文件引用,
- * 或 null(无封面/未启用/获取失败/无锚点/未通过判官)。
- * @param force 批量补全(C)传 true:绕过"已尝试"门控,但仍按 A/persist 开关与判官执行。
+ * 或 null(无封面/未启用/获取失败)。
+ * @param force 批量补全(C)传 true:绕过"已尝试"门控,但仍按 A/persist 开关执行。
  */
 export async function fetchCoverForSong(song: CoverSongInput, force = false): Promise<string | null> {
   if (!song?.id || !song?.title) return null;
@@ -152,6 +139,10 @@ export async function fetchCoverForSong(song: CoverSongInput, force = false): Pr
   // 恒为空,显示时由 getCoverArt 的 al-/so- 分支回落到专辑封面)。若专辑已有可用
   // 封面文件,则这首歌其实"已经有封面",**不得**再用在线搜来的图覆盖 —— 只补齐
   // 真正没有任何封面的自持源歌。
+  // 必要性:批量补全(C)按 `cover_art IS NULL` 扫全库,本地歌全部命中;若无此守卫,
+  // 数万首本地歌会被写入在线搜来的 song 级封面,既覆盖原有专辑封面兜底(在线匹配
+  // 常命中翻唱/同名异版),又白白消耗大量外部搜索请求。
+  // 注意:命中时只返回引用、不写库,保持本地歌数据原样。
   // 口径是 `!== "web"`(含 webdav):WebDAV 行与本地行一样以专辑封面为准。
   if ((song.type || "local") !== "web" && song.albumId) {
     const album = db.select({ coverArt: albums.coverArt }).from(albums)
@@ -164,67 +155,34 @@ export async function fetchCoverForSong(song: CoverSongInput, force = false): Pr
   const last = attempts.get(song.id);
   if (!force && last && Date.now() - last < ATTEMPT_TTL) return null;
 
-  // 作用域：仅在线平台（web）走判官锚点与 L1 核对；本地/SMB/WebDAV 自有音源完全跳过 L1。
-  const online = isOnlineJudgeSong(song);
-  let anchor: Awaited<ReturnType<typeof resolveSongRealTagsAnchor>> = null;
-  if (online) {
-    // L2/L5：先拿判官真实标签锚点（列表封面请求不触发音频下载；无锚点跳过且不记失败）。
-    anchor = await resolveSongRealTagsAnchor(song as any, {
-      purpose: "play",
-      waitMs: 0,
-      allowWebdavFetch: false,
-    });
-    if (!anchor) return null;
-
-    // L9：在线导入的待验证封面候选（首次判官通过后过 L1 再缓存/写库）。
-    const pendingRef = await consumePendingCover(song.id);
-    if (pendingRef) return pendingRef;
-  }
-  const metaTitle = anchor?.title ?? song.title;
-  const metaArtist = anchor?.artist ?? song.artist ?? "";
-  const metaAlbum = anchor?.album || song.album || undefined;
-  const metaDuration = anchor?.durationSec ?? song.duration ?? undefined;
-
   // A 开关 + 存在启用的 coverProvider
   if (!getSettingBool("cover.onDemand", true) || !hasCoverProvider()) return null;
 
-  // L5：在线 web 候选必须带证据且通过 L1；自有音源跳过 L1（仍由 provider 返回证据）。
-  let hit: Awaited<ReturnType<typeof searchCoverWithEvidence>> = null;
+  let url: string | null = null;
+  // 说明（2026-11-23）：这里**不做归属闸门**。
+  // 在线按需封面走的是「封面 provider 插件」（如 Netease/QQ 封面源），本质是外置插件、
+  // 没有标题/歌手/专辑评分，只按关键词返回一张图 —— 以「是否内置来源」判可信度会把
+  // 整个封面功能判死（实测 mediaFetch 四个用例全红）。
+  // 归属闸门只作用于**写进文件**的路径（本地修复/云盘修复/下载洗版），那里有元数据可证；
+  // 显示层错图属于可接受风险（换图成本低，且不影响曲库数据）。
   try {
-    hit = await searchCoverWithEvidence(
-      {
-        url: song.url || undefined,
-        title: metaTitle,
-        artist: metaArtist,
-        album: metaAlbum,
-        duration: metaDuration,
-      },
-      online && anchor
-        ? {
-            validateCover: (_url, evidence) => judgeCoverAsset(anchor, evidence).ok,
-          }
-        : undefined,
-    );
+    url = await searchCover({
+      title: song.title,
+      artist: song.artist || undefined,
+      album: song.album || undefined,
+      duration: song.duration ?? undefined,
+    });
   } catch {
-    hit = null;
+    url = null;
   }
-  if (!hit) {
+
+  if (!url) {
     markAttempt(song.id, force);
     return null;
   }
-  if (online && anchor) {
-    const verdict = judgeCoverAsset(anchor, hit.match);
-    if (!verdict.ok) {
-      log.warn(`[cover] 在线封面未通过判官(${verdict.reason})，已拒绝 song=${song.id}`);
-      markAttempt(song.id, force);
-      return null;
-    }
-  }
 
   // 下载缓存成本地文件(引用形如 <songId>.jpg,与 deleteSongCover 约定一致)
-  const ref = online && anchor
-    ? await cacheVerifiedSongCover(hit.url, song.id, { ok: true, anchor })
-    : await cacheRemoteCover(hit.url, song.id);
+  const ref = await cacheRemoteCover(url, song.id);
   if (!ref) {
     markAttempt(song.id, force);
     return null;

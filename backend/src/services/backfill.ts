@@ -9,15 +9,12 @@
 // GET /v1/{lyrics,covers}/backfill/status 轮询进度。
 import { sqlite } from "../db/index.js";
 import fs from "fs";
-import { searchLyricsWithEvidence } from "../plugins/providers.js";
+import { searchLyrics } from "../plugins/providers.js";
 import { fetchCoverForSong, runCoverBackfill } from "./covers.js";
-import { saveLyricFile, saveLyricFileForOwnedSource } from "./lyricsStore.js";
+import { saveLyricFile } from "./lyricsStore.js";
 import { runBatchJob } from "../batch/runner.js";
 import { applyVariant } from "../utils/chineseConv.js";
 import { currentFetchConfig } from "./fetch/configStore.js";
-import { resolveSongRealTagsAnchor } from "./contentJudge/anchorResolve.js";
-import { judgeLyricAsset, judgeLyricContent } from "./contentJudge/assetJudge.js";
-import { isOnlineJudgeSong } from "./contentJudge/scope.js";
 
 export type BackfillKind = "lyrics" | "covers" | "covers-batch";
 
@@ -52,48 +49,20 @@ export function backfillStatus(kind: BackfillKind): BackfillJob {
 
 const delay = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-function localSidecarPath(path: string): string | null {
+function isLocalWithSidecar(path: string): boolean {
   try {
     const colon1 = path.indexOf(":");
-    if (colon1 < 0) return null;
+    if (colon1 < 0) return false;
     const prefix = path.slice(0, colon1);
-    if (prefix !== "l") return null;
+    if (prefix !== "l") return false;
     const rest = path.slice(colon1 + 1);
     const colon2 = rest.indexOf(":");
-    if (colon2 < 0) return null;
+    if (colon2 < 0) return false;
     const filePath = rest.slice(colon2 + 1);
-    return filePath.replace(/\.[^.]+$/, "") + ".lrc";
+    const lrcPath = filePath.replace(/\.[^.]+$/, "") + ".lrc";
+    return fs.existsSync(lrcPath);
   } catch {
-    return null;
-  }
-}
-
-function isLocalWithSidecar(path: string): boolean {
-  const p = localSidecarPath(path);
-  return !!p && fs.existsSync(p);
-}
-
-/** 读取本地旁挂 .lrc 文本（UTF-8 → GB18030 兜底），失败返回 null。 */
-function readLocalSidecarText(path: string): string | null {
-  const p = localSidecarPath(path);
-  if (!p) return null;
-  try {
-    if (!fs.existsSync(p)) return null;
-    const buf = fs.readFileSync(p);
-    if (buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf) {
-      return buf.subarray(3).toString("utf8");
-    }
-    try {
-      return new TextDecoder("utf-8", { fatal: true }).decode(buf);
-    } catch {
-      try {
-        return new TextDecoder("gb18030").decode(buf);
-      } catch {
-        return buf.toString("utf8");
-      }
-    }
-  } catch {
-    return null;
+    return false;
   }
 }
 
@@ -179,67 +148,33 @@ export async function runBackfillLoop(
     try {
       let found = false;
       if (kind === "lyrics") {
-        // 作用域：在线 web 走判官锚点与 L1；本地/SMB/WebDAV 自有音源完全跳过 L1。
-        const online = isOnlineJudgeSong(song);
-        let anchor: Awaited<ReturnType<typeof resolveSongRealTagsAnchor>> = null;
-        if (online) {
-          // L8：逐首先拿判官真实标签锚点（web 仅用已验锚点缓存，否则跳过）。
-          anchor = await resolveSongRealTagsAnchor(song, { purpose: "play", waitMs: 0 });
-          if (!anchor) {
-            skipped++;
-            done++;
-            onProgress?.({ done, ok, fail, skipped, currentId: song.id });
-            continue;
-          }
-        }
-        const proof = anchor ? { ok: true as const, anchor } : null;
-        const metaTitle = anchor?.title ?? song.title;
-        const metaArtist = anchor?.artist ?? song.artist ?? "";
-        const metaAlbum = anchor?.album || song.album || "";
-        const metaDuration = anchor?.durationSec ?? song.duration ?? 0;
-        // 本地歌曲已有 sidecar .lrc：在线 web 需锚点 + L1；自有音源直接标记。
+        // 本地歌曲已有 sidecar .lrc → 读时 sidecar 优先,无需拉取覆盖 DB。
+        // 顺带把 has_lyrics 标为 1,后续批量回填不再把这首算进候选。
         if (isLocalWithSidecar(song.path)) {
-          const sideText = readLocalSidecarText(song.path);
-          const sideOk = !!sideText && (!online || (!!anchor && judgeLyricContent(anchor, sideText).ok));
-          if (sideOk) {
-            try { sqlite.prepare("UPDATE songs SET has_lyrics = 1 WHERE id = ?").run(song.id); } catch { /* ignore */ }
-            skipped++; done++; onProgress?.({ done, ok, fail, skipped, currentId: song.id }); continue;
-          }
-          // 在线 web 旁挂未通过判官 → 不标 has_lyrics，继续在线补全。
+          try { sqlite.prepare("UPDATE songs SET has_lyrics = 1 WHERE id = ?").run(song.id); } catch { /* ignore */ }
+          skipped++; done++; onProgress?.({ done, ok, fail, skipped, currentId: song.id }); continue;
         }
         let sourceData: any = null;
         try { sourceData = JSON.parse(song.source_data || "{}"); } catch {}
-        const hit = await searchLyricsWithEvidence(
-          {
-            url: song.url,
-            duration: metaDuration,
-            title: metaTitle,
-            artist: metaArtist,
-            album: metaAlbum,
-            source: sourceData?.source || undefined,
-            extra: sourceData?.extra || null,
-          },
-          online && anchor
-            ? {
-                validateLyrics: (text, evidence) => judgeLyricAsset(anchor, evidence, text).ok,
-              }
-            : undefined,
-        );
-        const hitOk = !!hit && (!online || (!!anchor && judgeLyricAsset(anchor, hit.match, hit.text).ok));
-        if (hit && hitOk) {
+        const lrc = await searchLyrics({
+          url: song.url,
+          duration: song.duration,
+          title: song.title,
+          artist: song.artist,
+          album: song.album,
+          source: sourceData?.source || undefined,
+          extra: sourceData?.extra || null,
+        });
+        if (lrc) {
           // C 批量补全总是落库:写 online-lyrics/<id>.lrc 文件 + songs.lyrics 存引用
-          // (与封面同构;其目的就是建离线歌词库)。在线 web 必须携带判官通过凭证；
-          // 自有音源直接落盘，不经过判官/L1。
-          // 中文字形(产品定调 2026-10-16):落库前按用户所选字形转换(默认简体)。
-          const ref = online && proof
-            ? saveLyricFile(song.id, applyVariant(hit.text, currentFetchConfig().chineseVariant), proof)
-            : saveLyricFileForOwnedSource(song.id, applyVariant(hit.text, currentFetchConfig().chineseVariant));
+          // (与封面同构;其目的就是建离线歌词库)。
+          // 中文字形(产品定调 2026-10-16):落库前按用户所选字形转换(默认简体),
+          // 让离线歌词库本身即为目标字形(读侧 fetchLrcForSong 出口也会再转一次,幂等)。
+          const ref = saveLyricFile(song.id, applyVariant(lrc, currentFetchConfig().chineseVariant));
           // has_lyrics=1 与 lyrics 引用同步写入:此后再跑批量回填,该曲会被
           // whereClause 直接排除,不会重复在线搜索。
-          if (ref) {
-            sqlite.prepare("UPDATE songs SET lyrics = ?, has_lyrics = 1 WHERE id = ?").run(ref, song.id);
-            found = true;
-          }
+          if (ref) sqlite.prepare("UPDATE songs SET lyrics = ?, has_lyrics = 1 WHERE id = ?").run(ref, song.id);
+          found = true;
         }
       } else {
         // force=true:绕过"已尝试"门控,由本循环节流

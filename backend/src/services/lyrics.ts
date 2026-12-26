@@ -2,15 +2,12 @@ import { db, sqlite } from "../db/index.js";
 import { songs, mediaSources } from "../db/schema.js";
 import { eq } from "drizzle-orm";
 import { getPluginImpl, getPluginConfig } from "../plugins/registry.js";
-import { hasLyricProvider, searchLyricsWithEvidence } from "../plugins/providers.js";
+import { hasLyricProvider, searchLyrics } from "../plugins/providers.js";
 import { getSettingBool } from "./settings.js";
-import { saveLyricFile, saveLyricFileForOwnedSource, resolveLyricContent, deleteSongLyric } from "./lyricsStore.js";
+import { saveLyricFile, resolveLyricContent } from "./lyricsStore.js";
 import { createLogger } from "../utils/logger.js";
 import { applyVariant } from "../utils/chineseConv.js";
 import { lrcBelongsToSong, MIN_LYRIC_LINES } from "./lyricsMatch.js";
-import { resolveSongRealTagsAnchor } from "./contentJudge/anchorResolve.js";
-import { judgeLyricAsset, judgeLyricContent } from "./contentJudge/assetJudge.js";
-import { isOnlineJudgeSong } from "./contentJudge/scope.js";
 export { lrcBelongsToSong } from "./lyricsMatch.js";
 export { MIN_LYRIC_LINES };
 import { currentFetchConfig } from "./fetch/configStore.js";
@@ -291,141 +288,103 @@ async function fetchLrcForSongCore(song: SongRow): Promise<string | null> {
     return cached.content ? applyVariant(cached.content, variant) : cached.content;
   }
 
-  // 作用域：仅在线平台（web）走判官锚点与 L1 核对；本地/SMB/WebDAV 自有音源完全跳过 L1。
-  const online = isOnlineJudgeSong(song);
-  let anchor: Awaited<ReturnType<typeof resolveSongRealTagsAnchor>> = null;
-  if (online) {
-    // L2/L4：先拿判官真实标签锚点；无锚点 → 不取不写不返回（也不缓存 null，待判官通过后可重试）。
-    anchor = await resolveSongRealTagsAnchor(song as any, {
-      purpose: "play",
-      waitMs: song.type === "web" ? 800 : 0,
-    });
-    if (!anchor) {
-      log.debug(`[lyrics] 无判官真实标签锚点，跳过歌词 song=${song.id}`);
-      return null;
-    }
-  }
-  const proof = anchor ? { ok: true as const, anchor } : null;
-  const metaTitle = anchor?.title ?? song.title;
-  const metaArtist = anchor?.artist ?? song.artist ?? "";
-  const metaAlbum = anchor?.album || song.album || "";
-  const metaDuration = anchor?.durationSec ?? song.duration ?? 0;
-
   let content: string | null = null;
   // 学习音频:只能用同目录 sidecar .lrc。旧版本没有 SMB sidecar 分支,已把在线
   // 歌词(按课程名误匹配到的韩文歌)落库成 39 条脏缓存;在线 provider 对课程
   // 音频也只会继续误匹配。故学习行跳过 ①落库缓存 与 ③在线检索。
   const isStudy = (song as any).kind === "study";
 
-  // ① 已落库的歌词:在线 web 必须通过 L1；自有音源直接返回，不核对。
+  // ① 已落库的歌词:优先读 online-lyrics/<ref>.lrc 文件(新格式),文件缺失时
+  //    把列内旧文本当歌词(v1.7.4 兼容)。离线也能显示,不依赖 provider 常驻。
   if (!isStudy) {
     try {
       const row = sqlite.prepare("SELECT lyrics FROM songs WHERE id = ?").get(song.id) as any;
       if (row?.lyrics) {
-        const cachedText = resolveLyricContent(row.lyrics);
-        if (cachedText && !online) {
-          content = cachedText;
-        } else if (online && anchor) {
-          const verdict = cachedText ? judgeLyricContent(anchor, cachedText) : { ok: false, reason: "empty" };
-          if (cachedText && verdict.ok) {
-            content = cachedText;
-          } else {
-            // 错词/未验证缓存自愈:丢弃并清掉 DB 引用与缓存文件。
-            log.warn(
-              `[lyrics] 落库歌词未通过判官(${verdict.reason || "empty"})，已清理 song=${song.id} ` +
-                `title=${song.title ?? "-"} artist=${song.artist ?? "-"}`,
-            );
-            try { deleteSongLyric(song.id); } catch { /* ignore */ }
-            try { sqlite.prepare("UPDATE songs SET lyrics = NULL WHERE id = ?").run(song.id); } catch { /* ignore */ }
-          }
+        const cached = resolveLyricContent(row.lyrics);
+        if (cached && lrcBelongsToSong(cached, song as any)) {
+          content = cached;
+        } else if (cached) {
+          // 错词自愈:丢弃后继续走 ②③,命中正确歌词时由 persist 覆盖落库。
+          log.warn(
+            `[lyrics] 落库歌词与曲目不符,已忽略 song=${song.id} title=${song.title ?? "-"} ` +
+              `artist=${song.artist ?? "-"}`,
+          );
         }
       }
     } catch { /* ignore */ }
   }
 
-  // ② sidecar .lrc(离线优先、最准)：在线 web 过 L1；自有音源直接采用。
+  // ② sidecar .lrc(离线优先、最准)
   if (!content) {
     const side = await readSidecarLrc(song);
-    if (side) {
-      if (!online) content = side;
-      else if (anchor) {
-        const sv = judgeLyricContent(anchor, side);
-        if (sv.ok) content = side;
-        else {
-          log.warn(
-            `[lyrics] sidecar 歌词未通过判官(${sv.reason || "reject"})，已忽略 song=${song.id} title=${song.title ?? "-"}`,
-          );
-        }
-      }
+    if (side && lrcBelongsToSong(side, song as any)) content = side;
+    else if (side) {
+      log.warn(
+        `[lyrics] sidecar 歌词与曲目不符,已忽略 song=${song.id} title=${song.title ?? "-"}`,
+      );
     }
   }
 
-  // ③ 在线按需(A 开关):sidecar/落库都没有时,问 lyricProvider 插件（必须带候选证据 + 通过 L1）
+  // ③ 在线按需(A 开关):sidecar/落库都没有时,问 lyricProvider 插件
   if (!content && !isStudy && getSettingBool("lyrics.onDemand", true) && hasLyricProvider()) {
     // 把 source/album/extra 一并传给 lyric provider:插件据此优先同平台回退
     // (go-music-dl 的搜索回退需要 source 判断"本平台优先",否则只能盲目多平台搜索)。
     let sourceData: any = null;
     try { sourceData = JSON.parse((song as any).sourceData || "{}"); } catch {}
-    let providerHit: Awaited<ReturnType<typeof searchLyricsWithEvidence>> = null;
+    let fromProviders: string | null = null;
     try {
-      providerHit = await withTimeout(
-        searchLyricsWithEvidence(
-          {
-            url: song.url,
-            duration: metaDuration,
-            title: metaTitle,
-            artist: metaArtist,
-            album: metaAlbum,
-            source: sourceData?.source || undefined,
-            extra: sourceData?.extra || null,
-          },
-          online && anchor
-            ? {
-                // 判官 L1 统一判定：校验不通过则 provider 链继续尝试下一个源。
-                validateLyrics: (text, evidence) => judgeLyricAsset(anchor, evidence, text).ok,
-              }
-            : undefined,
-        ),
+      fromProviders = await withTimeout(
+        searchLyrics({
+          url: song.url,
+          duration: song.duration,
+          title: song.title,
+          artist: song.artist,
+          album: song.album,
+          source: sourceData?.source || undefined,
+          extra: sourceData?.extra || null,
+        }),
         ONDEMAND_LYRIC_TIMEOUT_MS,
       );
     } catch {
       // 超时按「无歌词」兜底，避免前端卡 6~9s；原搜索 promise 在后台自然结束。
       log.warn(`[lyrics] 在线歌词搜索超时(>${ONDEMAND_LYRIC_TIMEOUT_MS}ms),按无歌词处理 song=${song.id}`);
-      providerHit = null;
+      fromProviders = null;
     }
-    const providerAccepted =
-      !!providerHit && (!online || (!!anchor && judgeLyricAsset(anchor, providerHit.match, providerHit.text).ok));
-    if (providerHit && providerAccepted) {
+    if (fromProviders && !lrcBelongsToSong(fromProviders, song as any)) {
+      // provider 按 id 取回来的也可能是别的歌(服务端 id 串了)—— 不校验就会把错词写进库里。
+      log.warn(
+        `[lyrics] 在线歌词与曲目不符,已丢弃 song=${song.id} title=${song.title ?? "-"} ` +
+          `artist=${song.artist ?? "-"}`,
+      );
+    } else if (fromProviders) {
       // 生产侧先转一次：B 落库会把这个字符串写成 online-lyrics/<id>.lrc 文件，
       // 让**落盘产物**也随设置字形（否则文件里是繁体、界面显示简体，两处不一致）。
-      content = applyVariant(providerHit.text, variant);
-      // B 落库(默认关):在线 web 命中且判官通过才写；自有音源直接写，不走判官凭证。
+      content = applyVariant(fromProviders, variant);
+      // B 落库(默认关):命中即写 online-lyrics/<id>.lrc 文件 + songs.lyrics 存引用,
+      // 拉一次永存、离线也能显示(与封面 online-covers 同构,可单独挂卷/清空)。
       if (getSettingBool("lyrics.persist", false)) {
-        const ref = online && proof
-          ? saveLyricFile(song.id, content, proof)
-          : saveLyricFileForOwnedSource(song.id, content);
+        const ref = saveLyricFile(song.id, content);
         if (ref) {
           try { sqlite.prepare("UPDATE songs SET lyrics = ? WHERE id = ?").run(ref, song.id); } catch { /* ignore */ }
         }
       }
-    } else if (providerHit) {
-      log.warn(
-        `[lyrics] 在线歌词未通过判官，已丢弃 song=${song.id} title=${song.title ?? "-"} artist=${song.artist ?? "-"}`,
-      );
     }
   }
 
-  // ④ web 歌曲 legacy 源插件 lyricUrl(仅当上面都没有):必须有锚点 + 通过 L1 内容判定。
-  if (!content && online && song.type === "web" && song.pluginEntry && anchor) {
+  // ④ web 歌曲 legacy 源插件 lyricUrl(仅当上面都没有):provider 特定 URL 逻辑
+  //    (如 go-music-dl 的 /music/download_lrc)留在插件侧,核心不重复实现。
+  //    D22 修复:整段插件交互(取实现 / 构造 URL / 抓取)包进 try/catch,插件抛错或抓取
+  //    失败都当「无歌词」处理并记 warn,与 ①②③ 的兜底一致,异常不再冒给调用方(避免 500)。
+  if (!content && song.type === "web" && song.pluginEntry) {
     try {
       const impl = getPluginImpl(song.pluginEntry);
       if (impl?.lyricUrl) {
         const cfg = getPluginConfig(song.pluginEntry) || {};
         const lrcUrl = impl.lyricUrl(cfg, {
           url: song.url,
-          duration: metaDuration,
-          title: metaTitle,
-          artist: metaArtist,
+          duration: song.duration,
+          title: song.title,
+          artist: song.artist,
         });
         if (lrcUrl) {
           const controller = new AbortController();
@@ -434,11 +393,7 @@ async function fetchLrcForSongCore(song: SongRow): Promise<string | null> {
             const res = await fetch(lrcUrl, { signal: controller.signal });
             if (res.ok) {
               const text = await res.text();
-              if (text && !text.startsWith("Lyric not found")) {
-                const lv = judgeLyricContent(anchor, text);
-                if (lv.ok) content = text;
-                else log.warn(`[lyrics] legacy lyricUrl 歌词未通过判官(${lv.reason}) song=${song.id}`);
-              }
+              if (text && !text.startsWith("Lyric not found")) content = text;
             }
           } catch (e: any) {
             log.debug(`fetchLrcForSong: ④ 抓取 legacy 歌词失败,按无歌词处理: ${e?.message || e}`);

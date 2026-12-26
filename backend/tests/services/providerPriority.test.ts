@@ -10,8 +10,6 @@
 import "../plugins/_env.js";
 // 2026-11-22:歌词内容闸门要求≥5 行，非空假歌词统一补足（空串保持为空）。
 const L5 = (s: string) => s + "\n[00:10.00]l2\n[00:20.00]l3\n[00:30.00]l4\n[00:40.00]l5";
-// 2026-12-26：provider 命中必须携带候选元数据证据（match），否则按未验证跳过。
-const MATCH = { title: "x", artist: "y", album: "z", durationSec: 240 };
 import { describe, it, expect, beforeAll, beforeEach } from "vitest";
 import { Hono } from "hono";
 import md5 from "md5";
@@ -126,9 +124,9 @@ describe("filterProvidersByPreference", () => {
 describe("searchLyrics/searchCover 按优先级取源", () => {
   it("searchLyrics:优先级顺序;首个命中即止;未列出插件不被调用", async () => {
     const calls: string[] = [];
-    enablePlugin("ly-a", ["lyricProvider"], { searchLyrics: async () => { calls.push("a"); return { lrc: L5("[00:00.00]A"), match: MATCH }; } });
-    enablePlugin("ly-b", ["lyricProvider"], { searchLyrics: async () => { calls.push("b"); return { lrc: L5("[00:00.00]B"), match: MATCH }; } });
-    enablePlugin("ly-c", ["lyricProvider"], { searchLyrics: async () => { calls.push("c"); return { lrc: L5("[00:00.00]C"), match: MATCH }; } });
+    enablePlugin("ly-a", ["lyricProvider"], { searchLyrics: async () => { calls.push("a"); return { lrc: L5("[00:00.00]A") }; } });
+    enablePlugin("ly-b", ["lyricProvider"], { searchLyrics: async () => { calls.push("b"); return { lrc: L5("[00:00.00]B") }; } });
+    enablePlugin("ly-c", ["lyricProvider"], { searchLyrics: async () => { calls.push("c"); return { lrc: L5("[00:00.00]C") }; } });
     setSetting("lyrics.providerPriority", JSON.stringify(["ly-b", "ly-c"]));
     setSetting("lyrics.providerId", "ly-b");
 
@@ -140,7 +138,7 @@ describe("searchLyrics/searchCover 按优先级取源", () => {
   it("searchLyrics:首个返空 → 自动换下一个命中", async () => {
     const calls: string[] = [];
     enablePlugin("ly-a", ["lyricProvider"], { searchLyrics: async () => { calls.push("a"); return { lrc: "" }; } }); // 空
-    enablePlugin("ly-b", ["lyricProvider"], { searchLyrics: async () => { calls.push("b"); return { lrc: L5("[00:00.00]B"), match: MATCH }; } });
+    enablePlugin("ly-b", ["lyricProvider"], { searchLyrics: async () => { calls.push("b"); return { lrc: L5("[00:00.00]B") }; } });
     setSetting("lyrics.providerPriority", JSON.stringify(["ly-a", "ly-b"]));
 
     const r = await searchLyrics({ title: "x", artist: "y" });
@@ -151,7 +149,7 @@ describe("searchLyrics/searchCover 按优先级取源", () => {
   it("searchLyrics:列表为空 → 全部启用,注册序 first-match-wins", async () => {
     const seq: string[] = [];
     enablePlugin("ly-a", ["lyricProvider"], { searchLyrics: async () => { seq.push("a"); return { lrc: "" }; } }); // 空 → 继续
-    enablePlugin("ly-b", ["lyricProvider"], { searchLyrics: async () => { seq.push("b"); return { lrc: L5("[00:00.00]B"), match: MATCH }; } });
+    enablePlugin("ly-b", ["lyricProvider"], { searchLyrics: async () => { seq.push("b"); return { lrc: L5("[00:00.00]B") }; } });
     setSetting("lyrics.providerPriority", "");
     setSetting("lyrics.providerId", "");
 
@@ -162,8 +160,8 @@ describe("searchLyrics/searchCover 按优先级取源", () => {
 
   it("searchLyrics:兼容旧单源 providerId(无 priority)→ 只查它", async () => {
     const calls: string[] = [];
-    enablePlugin("ly-a", ["lyricProvider"], { searchLyrics: async () => { calls.push("a"); return { lrc: L5("[00:00.00]A"), match: MATCH }; } });
-    enablePlugin("ly-b", ["lyricProvider"], { searchLyrics: async () => { calls.push("b"); return { lrc: L5("[00:00.00]B"), match: MATCH }; } });
+    enablePlugin("ly-a", ["lyricProvider"], { searchLyrics: async () => { calls.push("a"); return { lrc: L5("[00:00.00]A") }; } });
+    enablePlugin("ly-b", ["lyricProvider"], { searchLyrics: async () => { calls.push("b"); return { lrc: L5("[00:00.00]B") }; } });
     setSetting("lyrics.providerPriority", "");
     setSetting("lyrics.providerId", "ly-b");
 
@@ -175,31 +173,14 @@ describe("searchLyrics/searchCover 按优先级取源", () => {
   it("searchCover:首个返空 → 下一个命中;未列出不参与", async () => {
     const calls: string[] = [];
     enablePlugin("cv-a", ["coverProvider"], { searchCover: async () => { calls.push("a"); return null; } });
-    enablePlugin("cv-b", ["coverProvider"], { searchCover: async () => { calls.push("b"); return { url: "http://x/b.jpg", match: MATCH }; } });
-    enablePlugin("cv-c", ["coverProvider"], { searchCover: async () => { calls.push("c"); return { url: "http://x/c.jpg", match: MATCH }; } });
+    enablePlugin("cv-b", ["coverProvider"], { searchCover: async () => { calls.push("b"); return { url: "http://x/b.jpg" }; } });
+    enablePlugin("cv-c", ["coverProvider"], { searchCover: async () => { calls.push("c"); return { url: "http://x/c.jpg" }; } });
     setSetting("cover.providerPriority", JSON.stringify(["cv-a", "cv-b"]));
     setSetting("cover.providerId", "cv-a");
 
     const r = await searchCover({ title: "x", artist: "y" });
     expect(r).toBe("http://x/b.jpg");
     expect(calls).toEqual(["a", "b"]); // cv-c 未列出
-  });
-
-  it("provider 返回歌词/封面但不带证据 → 按未验证跳过，继续下一个源", async () => {
-    const calls: string[] = [];
-    enablePlugin("ly-a", ["lyricProvider"], { searchLyrics: async () => { calls.push("a"); return { lrc: L5("[00:00.00]A") }; } });
-    enablePlugin("ly-b", ["lyricProvider"], { searchLyrics: async () => { calls.push("b"); return { lrc: L5("[00:00.00]B"), match: MATCH }; } });
-    setSetting("lyrics.providerPriority", JSON.stringify(["ly-a", "ly-b"]));
-    const r = await searchLyrics({ title: "x", artist: "y" });
-    expect(r).toContain("B");
-    expect(calls).toEqual(["a", "b"]);
-
-    const ccalls: string[] = [];
-    enablePlugin("cv-a", ["coverProvider"], { searchCover: async () => { ccalls.push("a"); return { url: "http://x/a.jpg" }; } });
-    enablePlugin("cv-b", ["coverProvider"], { searchCover: async () => { ccalls.push("b"); return { url: "http://x/b.jpg", match: MATCH }; } });
-    setSetting("cover.providerPriority", JSON.stringify(["cv-a", "cv-b"]));
-    expect(await searchCover({ title: "x", artist: "y" })).toBe("http://x/b.jpg");
-    expect(ccalls).toEqual(["a", "b"]);
   });
 });
 

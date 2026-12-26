@@ -104,16 +104,26 @@ describe("内容确定性判官作用域：仅在线平台", () => {
     expect(rest).toContain("if (online)");
   });
 
-  it("歌词/封面/回填对自有音源跳过 L1，并走无判官凭证的写入", () => {
+  it("歌词/封面/回填已退出内容确定性判官（判官只作用于音频）", () => {
+    // 元数据（歌词/封面）恢复旧归属校验/源证据逻辑，不再要求判官锚点与判官凭证；
+    // 音频播放/下载仍由内容确定性判官把关。
     const lyrics = codeLines("services/lyrics.ts").join("\n");
-    expect(lyrics).toContain("isOnlineJudgeSong(song)");
-    expect(lyrics).toContain("saveLyricFileForOwnedSource");
+    expect(lyrics).not.toContain("contentJudge");
+    expect(lyrics).not.toContain("isOnlineJudgeSong");
+    expect(lyrics).toContain("lrcBelongsToSong");
+    expect(lyrics).toContain("saveLyricFile(song.id, content)");
+
     const covers = codeLines("services/covers.ts").join("\n");
-    expect(covers).toContain("isOnlineJudgeSong(song)");
-    expect(covers).toContain("cacheRemoteCover(hit.url, song.id)");
+    expect(covers).not.toContain("isOnlineJudgeSong");
+    expect(covers).toContain("searchCover(");
+    expect(covers).toContain("cacheRemoteCover(url, song.id)");
+
     const backfill = codeLines("services/backfill.ts").join("\n");
-    expect(backfill).toContain("isOnlineJudgeSong(song)");
-    expect(backfill).toContain("saveLyricFileForOwnedSource");
+    expect(backfill).not.toContain("contentJudge");
+    expect(backfill).not.toContain("isOnlineJudgeSong");
+    expect(backfill).toContain("searchLyrics(");
+    expect(backfill).toContain("saveLyricFile(");
+
     const store = codeLines("services/lyricsStore.ts").join("\n");
     expect(store).toContain("export function saveLyricFileForOwnedSource");
   });

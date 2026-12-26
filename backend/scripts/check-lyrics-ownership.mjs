@@ -10,16 +10,16 @@
 // 改坏了不报错、不崩，只会让界面/文件里安静地显示别人的歌词。
 //
 //   L1 `lrcBelongsToSong` 存在且判据完整（标题分段 + 整行兜底 + 歌手同现否决）。
-//   L2 ①落库缓存：自有音源直接采用；在线 web 必须经判官 judgeLyricContent(anchor, cachedText)。
-//   L3 ②sidecar：自有音源直接采用；在线 web 必须经判官 judgeLyricContent(anchor, side)。
-//   L4 ③在线入口：候选歌词必须经 validateLyrics / providerAccepted 判官判定后才采纳。
-//   L5 落库(persist)：在线必须带判官 proof 调 saveLyricFile；自有音源走独立免判写入函数。
+//   L2 ①落库缓存入口过闸（错词被忽略，继续往下找）。
+//   L3 ②sidecar 入口过闸。
+//   L4 ③在线入口**先判不符**再采纳（不是先采纳再补判）。
+//   L5 落库(persist)只发生在校验通过的 else-if 分支里。
 //   L6 WebDAV sidecar 地址必须与服务端其它处对齐：filePath 已含 base 路径段时只用 origin，
 //      禁止回到 `base + lrcPath` 的裸拼（那会拼出 /dav/dav）。
 //   L7 标签修复写文件前必须过闸（写进文件比界面错更难修）。
 //   L8 下载分支 A（插件自带 search+streamUrl）必须按标题/歌手过滤命中。
 //   L9 该过滤器不得把「无标题命中」当通过（无标题=无法证明是本曲）。
-//   L10 在线/落库/sidecar 三处「未通过判官」告警文案仍在（排障需区分原因）。
+//   L10 两处「不符」告警文案仍在（排障时靠它区分「没取到」与「取到了但不是这首」）。
 //
 // 零依赖 node 脚本（与 check-playback-regression.mjs 同款），挂 ci.yml 守卫 job。
 import { readFileSync } from "node:fs";
@@ -99,34 +99,30 @@ check(
   "只按物理行数 ⇒ 一行到底的逐字/卡拉OK 歌词整片误杀（MELANCHOLY 实例）",
 );
 
-console.log("===== L2/L3/L4 三处入口全过闸（在线 web 过判官；自有音源免判） =====");
+console.log("===== L2/L3/L4 三处入口全过闸 =====");
 check(
-  "①落库缓存：自有音源直接采用；在线 web 经判官 judgeLyricContent 判定通过才采用",
-  ly.includes("const cachedText = resolveLyricContent(row.lyrics);") &&
-    ly.includes("if (cachedText && !online) {") &&
-    ly.includes("const verdict = cachedText ? judgeLyricContent(anchor, cachedText) : { ok: false, reason: \"empty\" };") &&
-    ly.includes("if (cachedText && verdict.ok) {"),
-  "在线错词必须被忽略并继续往 ②③ 找；自有音源按设计跳过 L1",
+  "①落库缓存过闸（错词忽略后继续往 ②③ 找）",
+  ly.includes("const cached = resolveLyricContent(row.lyrics);") &&
+    ly.includes("if (cached && lrcBelongsToSong(cached, song as any))"),
+  "不过闸 ⇒ 历史错词永远优先，provider 再也不会被问到",
 );
 check(
-  "②sidecar：自有音源直接采用；在线 web 经判官 judgeLyricContent 判定通过才采用",
-  ly.includes("if (!online) content = side;") &&
-    ly.includes("const sv = judgeLyricContent(anchor, side);") &&
-    ly.includes("if (sv.ok) content = side;"),
-  "sidecar 是 NAS 上的文件，在线 web 同样可能是别人那首的 .lrc",
+  "②sidecar 过闸",
+  ly.includes("if (side && lrcBelongsToSong(side, song as any)) content = side;"),
+  "sidecar 是 NAS 上的文件，同样可能是别人那首的 .lrc",
 );
 check(
-  "③在线：候选歌词经 validateLyrics 与 providerAccepted 双重判官判定后才采纳",
-  ly.includes("validateLyrics: (text, evidence) => judgeLyricAsset(anchor, evidence, text).ok") &&
-    ly.includes("!!providerHit && (!online || (!!anchor && judgeLyricAsset(anchor, providerHit.match, providerHit.text).ok))"),
-  "缺判官校验或顺序写反 ⇒ 错词照样落库，只是多打一条日志",
+  "③在线：**先判不符**再采纳（if (!belongsTo) … else if (fromProviders)）",
+  count(ly, "!lrcBelongsToSong(fromProviders, song as any)") === 1 &&
+    ly.indexOf("!lrcBelongsToSong(fromProviders, song as any)") <
+      ly.indexOf("} else if (fromProviders) {"),
+  "顺序写反 ⇒ 错词照样落库，只是多打一条日志",
 );
 
 console.log("===== L4b 不可用 ⇒ 自动换源 / 换候选 =====");
 check(
   "provider 层：拿到的歌词不可用 ⇒ 继续下一个源（不收口）",
-  pv.includes("if (opts?.validateLyrics && !opts.validateLyrics(text, evidence, manifest.id)) {") &&
-    pv.includes("继续下一个源"),
+  pv.includes("if (!lrcBelongsToSong(text, song)) {") && pv.includes("继续下一个源"),
   "首源返回占位文本就把整条链收口 ⇒ 永远取不到正确歌词",
 );
 check(
@@ -136,20 +132,14 @@ check(
   "在 lyricFor 里判内容会改变 candidate 轮换与请求计数语义（tagProvider 用例族依赖），已回退",
 );
 
-console.log("===== L5 落库(persist)仅在校验通过后：在线带 proof，自有音源独立免判写入 =====");
+console.log("===== L5 落库(persist)在校验通过的分支内 =====");
 {
-  const iAccepted = ly.indexOf("const providerAccepted =");
-  const iSaveOnline = ly.indexOf("saveLyricFile(song.id, content, proof)");
-  const iSaveOwned = ly.indexOf("saveLyricFileForOwnedSource(song.id, content)");
+  const iElse = ly.indexOf("} else if (fromProviders) {");
+  const iPersist = ly.indexOf("saveLyricFile(song.id, content)");
   check(
-    "在线 saveLyricFile 位于 providerAccepted 之后且必须携带判官 proof；自有音源走独立免判写入函数",
-    iAccepted > 0 &&
-      iSaveOnline > iAccepted &&
-      iSaveOwned > iAccepted &&
-      ly.includes("online && proof") &&
-      ly.includes("? saveLyricFile(song.id, content, proof)") &&
-      ly.includes(": saveLyricFileForOwnedSource(song.id, content)"),
-    "落到分支外 ⇒ 未校验文本被写进 online-lyrics；在线写入缺 proof ⇒ 判官凭证失效",
+    "saveLyricFile 位于校验通过的 else-if 分支之后",
+    iElse > 0 && iPersist > iElse,
+    "落到分支外 ⇒ 未校验的文本也会被写进 online-lyrics 与 songs.lyrics",
   );
 }
 
@@ -198,13 +188,11 @@ check(
   "放行无标题命中 = 把「不知道」当「是」",
 );
 
-console.log("===== L10 三处「未通过判官」告警文案 =====");
+console.log("===== L10 两处「不符」告警文案 =====");
 check(
-  "在线/落库/sidecar 侧有「未通过判官」告警（附具体 reason）",
-  ly.includes("在线歌词未通过判官") &&
-    ly.includes("落库歌词未通过判官") &&
-    ly.includes("sidecar 歌词未通过判官"),
-  "排障需要区分「没取到」与「取到了但未通过判官」及具体原因",
+  "在线/缓存/sidecar 侧有「与曲目不符」告警",
+  ly.includes("在线歌词与曲目不符") && ly.includes("落库歌词与曲目不符"),
+  "排障需要区分「没取到」与「取到了但不是这首」",
 );
 
 console.log("");
