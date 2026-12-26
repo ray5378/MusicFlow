@@ -335,22 +335,23 @@ describe("fetchLrcForSong ② sidecar .lrc", () => {
 });
 
 describe("fetchLrcForSong ③ 在线 provider", () => {
-  // [2026-12-15 性能体检] 超时由 8s 收紧到 1.5s:240 采样 8 条 3.3~6.6s 长尾全是在等
-  // 挂起的 provider;正常响应 ms 级。挂起时 1.5s 兜底为无歌词,坏源另由 health 熔断跳过。
-  it("在线 provider 挂起时 1.5s 超时兜底为无歌词(前端有硬上限,不无限等)", async () => {
+  // [2026-12-27] 240 实测 tag-provider 可用返回 0.4~7.0s，歌词总超时由 1.5s 调到 15s；
+  // 测试用假时钟推进，不真实等待 15s。
+  it("在线 provider 挂起时 15s 超时兜底为无歌词(前端有硬上限,不无限等)", async () => {
     H.providers.hasLyricProvider.mockReturnValue(true);
     // 永不 resolve 的 promise 模拟网络挂起
     H.providers.searchLyrics.mockImplementation(() => new Promise(() => {}));
     defaultSettings(true, false);
 
-    const t0 = Date.now();
-    const r = await fetchLrcForSong({ id: "timeout-1", path: "l:src1/a.mp3", title: "T" } as any);
-    const elapsed = Date.now() - t0;
-
-    expect(r).toBeNull();
-    // 1.5s 护栏 + 少量调度余量
-    expect(elapsed).toBeGreaterThanOrEqual(1300);
-    expect(elapsed).toBeLessThan(4000);
+    vi.useFakeTimers();
+    try {
+      const p = fetchLrcForSong({ id: "timeout-1", path: "l:src1/a.mp3", title: "T" } as any);
+      await vi.advanceTimersByTimeAsync(15_001);
+      const r = await p;
+      expect(r).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("onDemand 关 → 完全不问 provider", async () => {

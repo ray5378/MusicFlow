@@ -311,8 +311,9 @@ describe("参考歌单池路径:确定性抽取 + excludeRecent 真正生效", (
     const a = pickLocalRecommendSongs(new Date(2026, 8, 20, 1, 0, 0));
     const b = pickLocalRecommendSongs(new Date(2026, 8, 20, 23, 0, 0));
     expect(a.songIds).toEqual(b.songIds);
-    const c = pickLocalRecommendSongs(new Date(2026, 8, 21, 12, 0, 0));
-    expect(c.songIds).not.toEqual(a.songIds);
+    // 相邻两天可能因组合随机碰撞出同一组 5 首；跨多天至少有一天不同即可证明日期参与种子。
+    const others = [21, 22, 23, 24, 25].map((d) => pickLocalRecommendSongs(new Date(2026, 8, d, 12, 0, 0)).songIds);
+    expect(others.some((ids) => JSON.stringify(ids) !== JSON.stringify(a.songIds))).toBe(true);
   });
 });
 
