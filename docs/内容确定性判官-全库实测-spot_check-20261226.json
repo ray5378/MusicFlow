@@ -1,0 +1,368 @@
+{
+  "settings": {
+    "durationDeltaSec": 3,
+    "bitrateDeltaSec": 10,
+    "minAudioKB": 2048,
+    "precheckWaitMs": 3000,
+    "allowTaglessPlayback": true,
+    "allowArtistAlias": true
+  },
+  "categories": {
+    "taglessDefaultPass": {
+      "id": "0001d69e-c152-40ff-8f3a-979351a6daf6",
+      "dbT": "愿世界和平",
+      "dbA": "常石磊、王力宏、周深、单依纯、窦靖童、周笔畅、王嘉尔、檀健次、陈楚生、黄子弘凡、周兴哲、黄轩、范玮琪、刘雨昕XIN LIU、希林娜依高、关晓彤、孟子义、欧阳娜娜、欧阳娣娣（Didi Ouyang）、刘涛、吉克隽逸",
+      "dbD": 266,
+      "bytes": 10650285,
+      "tagless": true,
+      "checks": {
+        "playDefault": true,
+        "playStrict": true,
+        "download": true,
+        "downloadFileMatchesBuffer": true,
+        "repair": true,
+        "playNoAlias": true
+      },
+      "matched": true,
+      "actual": {
+        "playDefault": {
+          "dead": false,
+          "reason": null,
+          "taglessPlayback": true
+        },
+        "playStrict": {
+          "dead": true,
+          "reason": "tagless"
+        },
+        "download": {
+          "dead": true,
+          "reason": "tagless"
+        },
+        "downloadFile": {
+          "dead": true,
+          "reason": "tagless"
+        },
+        "repair": {
+          "dead": false,
+          "reason": null,
+          "taglessPlayback": false
+        },
+        "playNoAlias": {
+          "dead": false,
+          "reason": null
+        }
+      },
+      "recorded": {
+        "playDefault": {
+          "dead": false,
+          "reason": null,
+          "taglessPlayback": true,
+          "via": "metadata",
+          "actual": null
+        },
+        "playStrict": {
+          "dead": true,
+          "reason": "tagless"
+        },
+        "download": {
+          "dead": true,
+          "reason": "tagless"
+        },
+        "repair": {
+          "dead": false,
+          "reason": null,
+          "taglessPlayback": false
+        },
+        "playNoAlias": {
+          "dead": false,
+          "reason": null
+        }
+      }
+    },
+    "taglessPreviewDead": {
+      "id": "004c9cdf-42db-477f-a4e7-2b5c63c5750b",
+      "dbT": "眼泪绝对",
+      "dbA": "何润西Racey",
+      "dbD": 259,
+      "bytes": 1932625,
+      "tagless": true,
+      "checks": {
+        "playDefault": true,
+        "playStrict": true,
+        "download": true,
+        "downloadFileMatchesBuffer": true,
+        "repair": true,
+        "playNoAlias": true
+      },
+      "matched": true,
+      "actual": {
+        "playDefault": {
+          "dead": true,
+          "reason": "preview",
+          "taglessPlayback": false
+        },
+        "playStrict": {
+          "dead": true,
+          "reason": "tagless"
+        },
+        "download": {
+          "dead": true,
+          "reason": "tagless"
+        },
+        "downloadFile": {
+          "dead": true,
+          "reason": "tagless"
+        },
+        "repair": {
+          "dead": true,
+          "reason": "preview",
+          "taglessPlayback": false
+        },
+        "playNoAlias": {
+          "dead": true,
+          "reason": "preview"
+        }
+      },
+      "recorded": {
+        "playDefault": {
+          "dead": true,
+          "reason": "preview",
+          "taglessPlayback": false,
+          "via": "metadata",
+          "actual": 60
+        },
+        "playStrict": {
+          "dead": true,
+          "reason": "tagless"
+        },
+        "download": {
+          "dead": true,
+          "reason": "tagless"
+        },
+        "repair": {
+          "dead": true,
+          "reason": "preview",
+          "taglessPlayback": false
+        },
+        "playNoAlias": {
+          "dead": true,
+          "reason": "preview"
+        }
+      }
+    },
+    "taglessIdentityDead": {
+      "id": "001fef9e-8030-4eac-8aaf-a0d17bae4186",
+      "dbT": "Yesterday (Remastered 1993)",
+      "dbA": "Paul McCartney",
+      "dbD": 102,
+      "bytes": 481115,
+      "tagless": true,
+      "checks": {
+        "playDefault": true,
+        "playStrict": true,
+        "download": true,
+        "downloadFileMatchesBuffer": true,
+        "repair": true,
+        "playNoAlias": true
+      },
+      "matched": true,
+      "actual": {
+        "playDefault": {
+          "dead": true,
+          "reason": "identity",
+          "taglessPlayback": false
+        },
+        "playStrict": {
+          "dead": true,
+          "reason": "identity"
+        },
+        "download": {
+          "dead": true,
+          "reason": "identity"
+        },
+        "downloadFile": {
+          "dead": true,
+          "reason": "identity"
+        },
+        "repair": {
+          "dead": true,
+          "reason": "identity",
+          "taglessPlayback": false
+        },
+        "playNoAlias": {
+          "dead": true,
+          "reason": "identity"
+        }
+      },
+      "recorded": {
+        "playDefault": {
+          "dead": true,
+          "reason": "identity",
+          "taglessPlayback": false,
+          "via": null,
+          "actual": null
+        },
+        "playStrict": {
+          "dead": true,
+          "reason": "identity"
+        },
+        "download": {
+          "dead": true,
+          "reason": "identity"
+        },
+        "repair": {
+          "dead": true,
+          "reason": "identity",
+          "taglessPlayback": false
+        },
+        "playNoAlias": {
+          "dead": true,
+          "reason": "identity"
+        }
+      }
+    },
+    "aliasRescue": {
+      "id": "00477324-07ba-4624-9af8-c6a3913de3b5",
+      "dbT": "那年·年少",
+      "dbA": "宋瑀哲",
+      "dbD": 261,
+      "bytes": 4182719,
+      "tagless": false,
+      "checks": {
+        "playDefault": true,
+        "playStrict": true,
+        "download": true,
+        "downloadFileMatchesBuffer": true,
+        "repair": true,
+        "playNoAlias": true
+      },
+      "matched": true,
+      "actual": {
+        "playDefault": {
+          "dead": false,
+          "reason": null,
+          "taglessPlayback": false
+        },
+        "playStrict": {
+          "dead": false,
+          "reason": null
+        },
+        "download": {
+          "dead": false,
+          "reason": null
+        },
+        "downloadFile": {
+          "dead": false,
+          "reason": null
+        },
+        "repair": {
+          "dead": false,
+          "reason": null,
+          "taglessPlayback": false
+        },
+        "playNoAlias": {
+          "dead": true,
+          "reason": "identity"
+        }
+      },
+      "recorded": {
+        "playDefault": {
+          "dead": false,
+          "reason": null,
+          "taglessPlayback": false,
+          "via": "metadata",
+          "actual": null
+        },
+        "playStrict": {
+          "dead": false,
+          "reason": null
+        },
+        "download": {
+          "dead": false,
+          "reason": null
+        },
+        "repair": {
+          "dead": false,
+          "reason": null,
+          "taglessPlayback": false
+        },
+        "playNoAlias": {
+          "dead": true,
+          "reason": "identity"
+        }
+      }
+    },
+    "taggedNormalPass": {
+      "id": "0001b548-d982-43df-948f-8590653ae850",
+      "dbT": "城南的花开了",
+      "dbA": "莫邪",
+      "dbD": 138,
+      "bytes": 2219985,
+      "tagless": false,
+      "checks": {
+        "playDefault": true,
+        "playStrict": true,
+        "download": true,
+        "downloadFileMatchesBuffer": true,
+        "repair": true,
+        "playNoAlias": true
+      },
+      "matched": true,
+      "actual": {
+        "playDefault": {
+          "dead": false,
+          "reason": null,
+          "taglessPlayback": false
+        },
+        "playStrict": {
+          "dead": false,
+          "reason": null
+        },
+        "download": {
+          "dead": false,
+          "reason": null
+        },
+        "downloadFile": {
+          "dead": false,
+          "reason": null
+        },
+        "repair": {
+          "dead": false,
+          "reason": null,
+          "taglessPlayback": false
+        },
+        "playNoAlias": {
+          "dead": false,
+          "reason": null
+        }
+      },
+      "recorded": {
+        "playDefault": {
+          "dead": false,
+          "reason": null,
+          "taglessPlayback": false,
+          "via": "metadata",
+          "actual": null
+        },
+        "playStrict": {
+          "dead": false,
+          "reason": null
+        },
+        "download": {
+          "dead": false,
+          "reason": null
+        },
+        "repair": {
+          "dead": false,
+          "reason": null,
+          "taglessPlayback": false
+        },
+        "playNoAlias": {
+          "dead": false,
+          "reason": null
+        }
+      }
+    }
+  },
+  "allMatched": true
+}

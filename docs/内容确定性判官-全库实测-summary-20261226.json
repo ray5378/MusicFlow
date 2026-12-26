@@ -1,0 +1,1212 @@
+{
+ "startedAt": "2026-12-26T13:12:56.967Z",
+ "settings": {
+  "durationDeltaSec": 3,
+  "bitrateDeltaSec": 10,
+  "minAudioKB": 2048,
+  "precheckWaitMs": 3000,
+  "allowTaglessPlayback": true,
+  "allowArtistAlias": true
+ },
+ "db": {
+  "songsTotal": 148108,
+  "web": 95583,
+  "webdav": 52525,
+  "other": 0
+ },
+ "priorEvidence": {
+  "rows": 92918,
+  "audio": 49905,
+  "fail": 43013,
+  "failHttp": {
+   "qq:HTTP404:NONAUDIO": 8597,
+   "netease:HTTP404:NONAUDIO": 408,
+   "kugou:HTTP404:NONAUDIO": 33454,
+   "kugou:HTTP403:NONAUDIO": 94,
+   "soda:HTTP502:NONAUDIO": 92,
+   "qq:HTTP410:NONAUDIO": 28,
+   "migu:HTTP404:NONAUDIO": 89,
+   "kugou:HTTP410:NONAUDIO": 41,
+   "kugou:HTTP502:NONAUDIO": 5,
+   "kuwo:HTTP206:NONAUDIO": 17,
+   "kugou:ERR": 1,
+   "kuwo:HTTP404:NONAUDIO": 102,
+   "netease:HTTP403:NONAUDIO": 39,
+   "qq:HTTP403:NONAUDIO": 25,
+   "kugou:HTTP500:NONAUDIO": 5,
+   "qq:HTTP206:NONAUDIO": 1,
+   "kugou:HTTP206:NONAUDIO": 2,
+   "migu:HTTP410:NONAUDIO": 1,
+   "qianqian:HTTP404:NONAUDIO": 1,
+   "netease:HTTP410:NONAUDIO": 3,
+   "soda:ERR": 2,
+   "soda:HTTP410:NONAUDIO": 1,
+   "migu:HTTP403:NONAUDIO": 2,
+   "migu:ERR": 1,
+   "netease:HTTP206:NONAUDIO": 1,
+   "kuwo:HTTP403:NONAUDIO": 1
+  }
+ },
+ "web": {
+  "total": 95583,
+  "emptyUrl": 157,
+  "priorAudioUsed": 49905,
+  "priorFailUsed": 43013,
+  "priorFailHttp": {
+   "kugou:HTTP404:NONAUDIO": 33454,
+   "qq:HTTP404:NONAUDIO": 8597,
+   "netease:HTTP404:NONAUDIO": 408,
+   "kugou:HTTP403:NONAUDIO": 94,
+   "soda:HTTP502:NONAUDIO": 92,
+   "qq:HTTP410:NONAUDIO": 28,
+   "migu:HTTP404:NONAUDIO": 89,
+   "kugou:HTTP410:NONAUDIO": 41,
+   "kugou:HTTP502:NONAUDIO": 5,
+   "kugou:ERR": 1,
+   "kuwo:HTTP206:NONAUDIO": 17,
+   "kuwo:HTTP404:NONAUDIO": 102,
+   "netease:HTTP403:NONAUDIO": 39,
+   "qq:HTTP403:NONAUDIO": 25,
+   "kugou:HTTP500:NONAUDIO": 5,
+   "qq:HTTP206:NONAUDIO": 1,
+   "kugou:HTTP206:NONAUDIO": 2,
+   "migu:HTTP410:NONAUDIO": 1,
+   "qianqian:HTTP404:NONAUDIO": 1,
+   "netease:HTTP410:NONAUDIO": 3,
+   "soda:ERR": 2,
+   "soda:HTTP410:NONAUDIO": 1,
+   "migu:HTTP403:NONAUDIO": 2,
+   "migu:ERR": 1,
+   "netease:HTTP206:NONAUDIO": 1,
+   "kuwo:HTTP403:NONAUDIO": 1
+  },
+  "freshAttempted": 2508,
+  "freshAudio": 1686,
+  "freshFail": 822,
+  "freshBytes": 10700100128,
+  "freshFailHttp": {
+   "kugou:HTTP404:NONAUDIO": 567,
+   "qq:HTTP404:NONAUDIO": 39,
+   "qq:ERR": 207,
+   "kugou:ERR": 1,
+   "kuwo:HTTP404:NONAUDIO": 2,
+   "kuwo:ERR": 3,
+   "kuwo:HTTP200:NONAUDIO": 1,
+   "netease:ERR": 1,
+   "kugou:HTTP403:NONAUDIO": 1
+  },
+  "freshFailErr": 212,
+  "metaNull": 0,
+  "processed": 95583,
+  "audioJudged": 51591,
+  "processedTotal": 95583,
+  "coverageOk": true,
+  "unprocessed": 0
+ },
+ "webdav": {
+  "total": 52525,
+  "scopeSkipped": 52525,
+  "scopeViolations": 0,
+  "missingTitle": 0,
+  "missingArtist": 209,
+  "withLyrics": 2,
+  "anchors": 0,
+  "sampleSkipped": [
+   {
+    "id": "0000125f-a59d-413d-8a43-8bc34c24cc23",
+    "title": "周游",
+    "artist": "陈粒",
+    "path": "w:cd39dd32-7156-4faf-8c15-4f6f47f38b36:/dav/共享/天翼网盘/音乐/陈粒/周游/陈粒 - 周游.flac",
+    "online": false
+   },
+   {
+    "id": "0001720f-30be-4881-b56c-3f2d093632fa",
+    "title": "莫深念",
+    "artist": "蒋雪儿",
+    "path": "w:cd39dd32-7156-4faf-8c15-4f6f47f38b36:/dav/共享/天翼网盘/音乐/蒋雪儿/莫深念/蒋雪儿 - 莫深念.flac",
+    "online": false
+   },
+   {
+    "id": "0001e5be-2c09-4f3d-8b4a-85e2a845a39d",
+    "title": "少年维特的烦恼",
+    "artist": "杨丞琳",
+    "path": "w:cd39dd32-7156-4faf-8c15-4f6f47f38b36:/dav/共享/天翼网盘/音乐/杨丞琳/想幸福的人/杨丞琳 - 少年维特的烦恼.flac",
+    "online": false
+   },
+   {
+    "id": "0002d7e1-4c8a-4749-aabf-d85ac4580136",
+    "title": "站在高岗上",
+    "artist": "张惠妹",
+    "path": "w:cd39dd32-7156-4faf-8c15-4f6f47f38b36:/dav/共享/天翼网盘/音乐/1甄选经典/张惠妹/1997.张惠妹.妹力四射提前先听版 2CD/张惠妹.妹力四射提前先听版 英文歌/张惠妹 - 妹力四射提前先听版 英文歌.flac",
+    "online": false
+   },
+   {
+    "id": "0003a367-de4d-49bd-82e0-dd0714fa1a0d",
+    "title": "狠角色",
+    "artist": "张惠妹",
+    "path": "w:cd39dd32-7156-4faf-8c15-4f6f47f38b36:/dav/共享/天翼网盘/音乐/张惠妹/爱的力量 10年情歌最精选/张惠妹 - 狠角色.flac",
+    "online": false
+   }
+  ],
+  "processedTotal": 52525,
+  "coverageOk": true
+ },
+ "verdicts": {
+  "playDefault": {
+   "pass": 32347,
+   "dead": 19244,
+   "taglessPlaybackPass": 12040,
+   "reasons": {
+    "too-small-hard": 3840,
+    "identity": 11659,
+    "too-small": 2722,
+    "preview": 1023
+   }
+  },
+  "playStrict": {
+   "pass": 20307,
+   "dead": 31284,
+   "reasons": {
+    "tagless": 13462,
+    "too-small-hard": 3840,
+    "identity": 11659,
+    "too-small": 2306,
+    "preview": 17
+   }
+  },
+  "playOptsOff": {
+   "pass": 20307,
+   "dead": 31284,
+   "reasons": {
+    "tagless": 13462,
+    "too-small-hard": 3840,
+    "identity": 11659,
+    "too-small": 2306,
+    "preview": 17
+   }
+  },
+  "download": {
+   "pass": 20307,
+   "dead": 31284,
+   "reasons": {
+    "tagless": 13462,
+    "too-small-hard": 3840,
+    "identity": 11659,
+    "too-small": 2306,
+    "preview": 17
+   }
+  },
+  "repair": {
+   "pass": 32347,
+   "dead": 19244,
+   "reasons": {
+    "too-small-hard": 3840,
+    "identity": 11659,
+    "too-small": 2722,
+    "preview": 1023
+   }
+  },
+  "playNoAlias": {
+   "pass": 32325,
+   "dead": 19266,
+   "reasons": {
+    "too-small-hard": 3840,
+    "identity": 11685,
+    "too-small": 2718,
+    "preview": 1023
+   }
+  }
+ },
+ "tagless": {
+  "audioRows": 0,
+  "total": 19902,
+  "defaultPass": 12040,
+  "defaultDead": 7862,
+  "defaultDeadReasons": {
+   "too-small-hard": 3840,
+   "identity": 2600,
+   "preview": 1006,
+   "too-small": 416
+  },
+  "strictDead": 13462,
+  "strictPass": 0,
+  "strictReasons": {
+   "tagless": 13462,
+   "too-small-hard": 3840,
+   "identity": 2600
+  },
+  "downloadDead": 19902,
+  "downloadReasons": {
+   "tagless": 13462,
+   "too-small-hard": 3840,
+   "identity": 2600
+  },
+  "repairPass": 12040,
+  "repairDead": 7862,
+  "repairReasons": {
+   "pass": 12040,
+   "too-small-hard": 3840,
+   "identity": 2600,
+   "preview": 1006,
+   "too-small": 416
+  },
+  "repairTaglessFlag": 0,
+  "anchorEligible": 0,
+  "anchorViolations": 0,
+  "oldPass": 11365,
+  "oldDead": 7688,
+  "newlyAllowed": 0,
+  "newlyDead": 0,
+  "samples": {
+   "defaultPass": [
+    {
+     "id": "0001d69e-c152-40ff-8f3a-979351a6daf6",
+     "src": "netease",
+     "dbT": "愿世界和平",
+     "dbA": "常石磊、王力宏、周深、单依纯、窦靖童、周笔畅、王嘉尔、檀健次、陈楚生、黄子弘凡、周兴哲、黄轩、范玮琪、刘雨昕XIN LIU、希林娜依高、关晓彤、孟子义、欧阳娜娜、欧阳娣娣（Didi Ouyang）、刘涛、吉克隽逸",
+     "dbD": 266,
+     "bytes": 10650285,
+     "tagT": "",
+     "tagA": "",
+     "oldDead": false,
+     "oldReason": null,
+     "metaSource": "prior-audio"
+    },
+    {
+     "id": "000f04f8-b6be-494c-a23b-c20610c4a10c",
+     "src": "migu",
+     "dbT": "玫瑰少年",
+     "dbA": "五月天",
+     "dbD": 235,
+     "bytes": 9399069,
+     "tagT": "",
+     "tagA": "",
+     "oldDead": false,
+     "oldReason": null,
+     "metaSource": "prior-audio"
+    },
+    {
+     "id": "000ffa8c-b2f4-462f-a44a-8410e3f23d7d",
+     "src": "netease",
+     "dbT": "旁白",
+     "dbA": "夏夏爱吃饭、烫嘴吗娱乐工作室、肥安娜Fiana、踏虚镜、土土_Tutuuuuuu",
+     "dbD": 218,
+     "bytes": 8762558,
+     "tagT": "",
+     "tagA": "",
+     "oldDead": false,
+     "oldReason": null,
+     "metaSource": "prior-audio"
+    },
+    {
+     "id": "00118d95-0b4d-468a-8609-e5ded15f90e0",
+     "src": "kugou",
+     "dbT": "再回到从前",
+     "dbA": "张镐哲",
+     "dbD": 266,
+     "bytes": 4268198,
+     "tagT": "",
+     "tagA": "",
+     "oldDead": false,
+     "oldReason": null,
+     "metaSource": "prior-audio"
+    },
+    {
+     "id": "0023b87f-41d3-46ef-9ac4-6835409205ad",
+     "src": "kugou",
+     "dbT": "冷冰冰",
+     "dbA": "Double SR、一觉Ysleep",
+     "dbD": 178,
+     "bytes": 7137645,
+     "tagT": "",
+     "tagA": "",
+     "oldDead": false,
+     "oldReason": null,
+     "metaSource": "prior-audio"
+    },
+    {
+     "id": "0023d017-741b-47ce-bb07-406f761419f4",
+     "src": "kugou",
+     "dbT": "小胖鱼",
+     "dbA": "侯春蕾",
+     "dbD": 175,
+     "bytes": 2812491,
+     "tagT": "",
+     "tagA": "",
+     "oldDead": false,
+     "oldReason": null,
+     "metaSource": "prior-audio"
+    },
+    {
+     "id": "0024081e-17ff-46c7-9327-410a020689ab",
+     "src": "netease",
+     "dbT": "分裂人格",
+     "dbA": "大芳",
+     "dbD": 244,
+     "bytes": 9789693,
+     "tagT": "",
+     "tagA": "",
+     "oldDead": false,
+     "oldReason": null,
+     "metaSource": "prior-audio"
+    },
+    {
+     "id": "002d9f87-1b76-4b8f-add8-c1b41fef74cf",
+     "src": "soda",
+     "dbT": "Lies (feat. Lana Del Rey)",
+     "dbA": "Zach Bryan / Lana Del Rey",
+     "dbD": 220,
+     "bytes": 7099201,
+     "tagT": "",
+     "tagA": "",
+     "oldDead": false,
+     "oldReason": null,
+     "metaSource": "prior-audio"
+    },
+    {
+     "id": "002e1f51-7445-48df-aa59-b053c3fba439",
+     "src": "netease",
+     "dbT": "理想与爱情",
+     "dbA": "乐园里",
+     "dbD": 278,
+     "bytes": 11135521,
+     "tagT": "",
+     "tagA": "",
+     "oldDead": false,
+     "oldReason": null,
+     "metaSource": "prior-audio"
+    },
+    {
+     "id": "00326a9b-0103-4dcc-a5de-57c716062658",
+     "src": "netease",
+     "dbT": "双子 FT· PearBae小梨",
+     "dbA": "BOBBYNOPEACE、PearBae小梨",
+     "dbD": 183,
+     "bytes": 7348845,
+     "tagT": "",
+     "tagA": "",
+     "oldDead": false,
+     "oldReason": null,
+     "metaSource": "prior-audio"
+    },
+    {
+     "id": "00329d8e-b4ff-48cb-9324-bb4111921177",
+     "src": "migu",
+     "dbT": "恋爱达人",
+     "dbA": "罗志祥 / 徐熙娣",
+     "dbD": 209,
+     "bytes": 8360440,
+     "tagT": "",
+     "tagA": "",
+     "oldDead": false,
+     "oldReason": null,
+     "metaSource": "prior-audio"
+    },
+    {
+     "id": "0038e346-4630-4a20-a402-37a98118b7b3",
+     "src": "netease",
+     "dbT": "Close Your Eyes",
+     "dbA": "Bjarne Hendrik",
+     "dbD": 175,
+     "bytes": 7021758,
+     "tagT": "",
+     "tagA": "",
+     "oldDead": false,
+     "oldReason": null,
+     "metaSource": "prior-audio"
+    }
+   ],
+   "previewStillDead": [
+    {
+     "id": "004c9cdf-42db-477f-a4e7-2b5c63c5750b",
+     "dbT": "眼泪绝对",
+     "dbA": "何润西Racey",
+     "dbD": 259,
+     "tagT": "",
+     "tagA": "",
+     "tagD": 60,
+     "bytes": 1932625
+    },
+    {
+     "id": "00504bc1-b558-424c-a7c5-e97612eafa1e",
+     "dbT": "10,000 Hours",
+     "dbA": "Dan &#43; Shay / Justin Bieber",
+     "dbD": 167,
+     "tagT": "",
+     "tagA": "",
+     "tagD": 30,
+     "bytes": 967546
+    },
+    {
+     "id": "0065aaf7-9e31-4e26-9aaa-df4f08faf17c",
+     "dbT": "death bed (coffee for your head)",
+     "dbA": "Powfu / beabadoobee",
+     "dbD": 173,
+     "tagT": "",
+     "tagA": "",
+     "tagD": 30,
+     "bytes": 967410
+    },
+    {
+     "id": "0095865b-12c6-47a7-969e-43c52a21bc34",
+     "dbT": "偷偷(feat.阎韦伶)",
+     "dbA": "阎韦伶 / 蛋堡",
+     "dbD": 248,
+     "tagT": "",
+     "tagA": "",
+     "tagD": 60,
+     "bytes": 1932690
+    },
+    {
+     "id": "01679065-d27d-4bb5-a00a-7cba9f6ef977",
+     "dbT": "Joshua",
+     "dbA": "October",
+     "dbD": 188,
+     "tagT": "",
+     "tagA": "",
+     "tagD": 30,
+     "bytes": 967551
+    },
+    {
+     "id": "018d5766-8be1-4819-93a3-dfe2d8ac0cff",
+     "dbT": "启程",
+     "dbA": "深海鱼子酱",
+     "dbD": 265,
+     "tagT": "",
+     "tagA": "",
+     "tagD": 60,
+     "bytes": 1932654
+    },
+    {
+     "id": "0196054e-b754-4c7f-9cfc-c0932234a46d",
+     "dbT": "需要人陪",
+     "dbA": "王力宏",
+     "dbD": 251,
+     "tagT": "",
+     "tagA": "",
+     "tagD": 60,
+     "bytes": 1932600
+    },
+    {
+     "id": "0203fb43-c93f-4c38-8308-bca369e49d21",
+     "dbT": "天黑黑 - 我爱上让我奋不顾身的一个人",
+     "dbA": "joysaaaa",
+     "dbD": 227,
+     "tagT": "",
+     "tagA": "",
+     "tagD": 60,
+     "bytes": 972300
+    },
+    {
+     "id": "021a9f20-e6ae-405b-b9e9-4714d51f06aa",
+     "dbT": "The Water",
+     "dbA": "Hurts",
+     "dbD": 224,
+     "tagT": "",
+     "tagA": "",
+     "tagD": 30,
+     "bytes": 967544
+    },
+    {
+     "id": "022d21e7-9394-49cd-a63d-4850102f7c9d",
+     "dbT": "烫词",
+     "dbA": "谢帝",
+     "dbD": 195,
+     "tagT": "",
+     "tagA": "",
+     "tagD": 30,
+     "bytes": 967577
+    },
+    {
+     "id": "028fff02-eb02-422a-a64e-3d436ea75bba",
+     "dbT": "Throw Yo Body",
+     "dbA": "Trst.",
+     "dbD": 223,
+     "tagT": "",
+     "tagA": "",
+     "tagD": 30,
+     "bytes": 967507
+    },
+    {
+     "id": "02b0381f-3d8e-44c9-8e2d-36e1f4f1b316",
+     "dbT": "罚",
+     "dbA": "金渔",
+     "dbD": 230,
+     "tagT": "",
+     "tagA": "",
+     "tagD": 60,
+     "bytes": 1932717
+    }
+   ],
+   "identityStillDead": [
+    {
+     "id": "001fef9e-8030-4eac-8aaf-a0d17bae4186",
+     "dbT": "Yesterday (Remastered 1993)",
+     "dbA": "Paul McCartney",
+     "dbD": 102,
+     "tagT": "",
+     "tagA": "",
+     "detail": "期望标题带版本标注但音频缺少标题标签,无法确认版本 want=\"Yesterday (Remastered 1993)\""
+    },
+    {
+     "id": "002f5bef-3aba-4dbf-8a61-1702a0358dbc",
+     "dbT": "Heartlines - Cheat Codes Remix",
+     "dbA": "BROODS / Cheat Codes",
+     "dbD": 198,
+     "tagT": "",
+     "tagA": "",
+     "detail": "期望标题带版本标注但音频缺少标题标签,无法确认版本 want=\"Heartlines - Cheat Codes Remix\""
+    },
+    {
+     "id": "006cb7e5-16eb-4b6a-a9fb-308345e5cacb",
+     "dbT": "취향저격(COVER)",
+     "dbA": "Lovey、EXY",
+     "dbD": 126,
+     "tagT": "",
+     "tagA": "",
+     "detail": "期望标题带版本标注但音频缺少标题标签,无法确认版本 want=\"취향저격(COVER)\""
+    },
+    {
+     "id": "008c94e1-59ff-4c8e-8170-7b0b4628ea00",
+     "dbT": "岁月神偷（Live版）",
+     "dbA": "金玟岐",
+     "dbD": 241,
+     "tagT": "",
+     "tagA": "",
+     "detail": "期望标题带版本标注但音频缺少标题标签,无法确认版本 want=\"岁月神偷（Live版）\""
+    },
+    {
+     "id": "00beb486-336e-4f86-aeb6-31e21b576f28",
+     "dbT": "踏雪 (DJ阿卓版)",
+     "dbA": "邓寓君(等什么君)",
+     "dbD": 181,
+     "tagT": "",
+     "tagA": "",
+     "detail": "期望标题带版本标注但音频缺少标题标签,无法确认版本 want=\"踏雪 (DJ阿卓版)\""
+    },
+    {
+     "id": "01336c32-d80f-4c69-ae31-618fbe1a753d",
+     "dbT": "从前的我快乐过 (DJ版)",
+     "dbA": "蒋雪儿Snow.J",
+     "dbD": 208,
+     "tagT": "",
+     "tagA": "",
+     "detail": "期望标题带版本标注但音频缺少标题标签,无法确认版本 want=\"从前的我快乐过 (DJ版)\""
+    },
+    {
+     "id": "014b4a19-a472-46f5-afa9-96853290035b",
+     "dbT": "等DJ版",
+     "dbA": "朱添泽",
+     "dbD": 275,
+     "tagT": "",
+     "tagA": "",
+     "detail": "期望标题带版本标注但音频缺少标题标签,无法确认版本 want=\"等DJ版\""
+    },
+    {
+     "id": "014e2a42-c9a6-467d-833c-92436b064a75",
+     "dbT": "Beautiful 求婚版",
+     "dbA": "林东珉",
+     "dbD": 163,
+     "tagT": "",
+     "tagA": "",
+     "detail": "期望标题带版本标注但音频缺少标题标签,无法确认版本 want=\"Beautiful 求婚版\""
+    },
+    {
+     "id": "0159893d-55f2-4aba-9076-030f74d0f7f7",
+     "dbT": "Forever Love (Live)",
+     "dbA": "王祖蓝",
+     "dbD": 291,
+     "tagT": "",
+     "tagA": "",
+     "detail": "期望标题带版本标注但音频缺少标题标签,无法确认版本 want=\"Forever Love (Live)\""
+    },
+    {
+     "id": "016cb75e-865b-4d79-b2b0-0134bbea858f",
+     "dbT": "请你抱着我 (氛围卡点)",
+     "dbA": "快捷键c",
+     "dbD": 136,
+     "tagT": "",
+     "tagA": "",
+     "detail": "期望标题带版本标注但音频缺少标题标签,无法确认版本 want=\"请你抱着我 (氛围卡点)\""
+    },
+    {
+     "id": "01867575-3100-4967-a47b-05427a7fb83d",
+     "dbT": "你是我触碰不到的风(酒后释怀live对唱版)",
+     "dbA": "艾利（Ellie）、7paste",
+     "dbD": 232,
+     "tagT": "",
+     "tagA": "",
+     "detail": "期望标题带版本标注但音频缺少标题标签,无法确认版本 want=\"你是我触碰不到的风(酒后释怀live对唱版)\""
+    },
+    {
+     "id": "018914ac-6cc1-414f-bfb4-73cb8b91bcc4",
+     "dbT": "收敛DJ版",
+     "dbA": "DJ小乐哥",
+     "dbD": 42,
+     "tagT": "",
+     "tagA": "",
+     "detail": "期望标题带版本标注但音频缺少标题标签,无法确认版本 want=\"收敛DJ版\""
+    }
+   ],
+   "tooSmallDead": [
+    {
+     "id": "00070cc2-fd48-4a03-8e75-43bf6f42ff52",
+     "dbT": "情歌两三首",
+     "dbA": "郭顶",
+     "dbD": 270,
+     "bytes": 560945,
+     "reason": "too-small-hard"
+    },
+    {
+     "id": "003696fa-0737-4c0e-86cd-0847865ba4f8",
+     "dbT": "for him.",
+     "dbA": "Troye Sivan、Allday",
+     "dbD": 209,
+     "bytes": 321069,
+     "reason": "too-small-hard"
+    },
+    {
+     "id": "004d620c-fdc3-43e2-9915-09d092a2d234",
+     "dbT": "日落前私奔 (伴奏)",
+     "dbA": "千里狗",
+     "dbD": 210,
+     "bytes": 480813,
+     "reason": "too-small-hard"
+    },
+    {
+     "id": "00514ddb-a4d7-4a4e-8212-c900182d28d0",
+     "dbT": "遗忘的岁月",
+     "dbA": "雨作霖",
+     "dbD": 91,
+     "bytes": 1460393,
+     "reason": "too-small"
+    },
+    {
+     "id": "0054eda3-e42e-4cc6-ac5b-15615089d5cf",
+     "dbT": "Ágúst",
+     "dbA": "Ólafur Arnalds",
+     "dbD": 186,
+     "bytes": 481115,
+     "reason": "too-small-hard"
+    },
+    {
+     "id": "0065867e-a854-46a4-ba6c-ff2dcbd4dd7e",
+     "dbT": "小白",
+     "dbA": "周柏豪",
+     "dbD": 222,
+     "bytes": 487259,
+     "reason": "too-small-hard"
+    },
+    {
+     "id": "0073dda6-e014-4b8a-8773-664130c02da9",
+     "dbT": "Songs Without Words, Book I, Op. 19b: No. 1, Andante con moto, MWV U86",
+     "dbA": "Daniel Adni",
+     "dbD": 252,
+     "bytes": 967606,
+     "reason": "too-small-hard"
+    },
+    {
+     "id": "0074c92e-d59e-4692-af51-107b993c1136",
+     "dbT": "苦咖啡",
+     "dbA": "BGM",
+     "dbD": 10,
+     "bytes": 415913,
+     "reason": "too-small"
+    },
+    {
+     "id": "007f3195-1b45-472a-ba17-b27830912f44",
+     "dbT": "樱花草 (Live版)",
+     "dbA": "黄子弘凡、姚晓棠",
+     "dbD": 261,
+     "bytes": 321069,
+     "reason": "too-small-hard"
+    },
+    {
+     "id": "0087d1f9-bd7b-48c2-90c3-46f0568e2a74",
+     "dbT": "Wake Up",
+     "dbA": "2-DO",
+     "dbD": 171,
+     "bytes": 487332,
+     "reason": "too-small-hard"
+    },
+    {
+     "id": "0089ab9f-8400-44a1-a1ef-c949d8ea5bff",
+     "dbT": "心跳涟漪",
+     "dbA": "羽清弦",
+     "dbD": 84,
+     "bytes": 1345036,
+     "reason": "too-small"
+    },
+    {
+     "id": "0099c00e-2814-4466-b06c-28d4c9e67313",
+     "dbT": "予眠",
+     "dbA": "嘉昕Lydia",
+     "dbD": 113,
+     "bytes": 1811479,
+     "reason": "too-small"
+    }
+   ],
+   "downloadDead": [
+    {
+     "id": "0001d69e-c152-40ff-8f3a-979351a6daf6",
+     "dbT": "愿世界和平",
+     "dbA": "常石磊、王力宏、周深、单依纯、窦靖童、周笔畅、王嘉尔、檀健次、陈楚生、黄子弘凡、周兴哲、黄轩、范玮琪、刘雨昕XIN LIU、希林娜依高、关晓彤、孟子义、欧阳娜娜、欧阳娣娣（Didi Ouyang）、刘涛、吉克隽逸",
+     "reason": "tagless",
+     "detail": "音频缺少标题与歌手标签（无标签音频），判官拒绝下载/洗版（下载/洗版永久拒绝无标签（不受「无标签允许播放」开关影响））"
+    },
+    {
+     "id": "00070cc2-fd48-4a03-8e75-43bf6f42ff52",
+     "dbT": "情歌两三首",
+     "dbA": "郭顶",
+     "reason": "too-small-hard"
+    },
+    {
+     "id": "000f04f8-b6be-494c-a23b-c20610c4a10c",
+     "dbT": "玫瑰少年",
+     "dbA": "五月天",
+     "reason": "tagless",
+     "detail": "音频缺少标题与歌手标签（无标签音频），判官拒绝下载/洗版（下载/洗版永久拒绝无标签（不受「无标签允许播放」开关影响））"
+    },
+    {
+     "id": "000ffa8c-b2f4-462f-a44a-8410e3f23d7d",
+     "dbT": "旁白",
+     "dbA": "夏夏爱吃饭、烫嘴吗娱乐工作室、肥安娜Fiana、踏虚镜、土土_Tutuuuuuu",
+     "reason": "tagless",
+     "detail": "音频缺少标题与歌手标签（无标签音频），判官拒绝下载/洗版（下载/洗版永久拒绝无标签（不受「无标签允许播放」开关影响））"
+    },
+    {
+     "id": "00118d95-0b4d-468a-8609-e5ded15f90e0",
+     "dbT": "再回到从前",
+     "dbA": "张镐哲",
+     "reason": "tagless",
+     "detail": "音频缺少标题与歌手标签（无标签音频），判官拒绝下载/洗版（下载/洗版永久拒绝无标签（不受「无标签允许播放」开关影响））"
+    },
+    {
+     "id": "001fef9e-8030-4eac-8aaf-a0d17bae4186",
+     "dbT": "Yesterday (Remastered 1993)",
+     "dbA": "Paul McCartney",
+     "reason": "identity",
+     "detail": "期望标题带版本标注但音频缺少标题标签,无法确认版本 want=\"Yesterday (Remastered 1993)\""
+    },
+    {
+     "id": "0023b87f-41d3-46ef-9ac4-6835409205ad",
+     "dbT": "冷冰冰",
+     "dbA": "Double SR、一觉Ysleep",
+     "reason": "tagless",
+     "detail": "音频缺少标题与歌手标签（无标签音频），判官拒绝下载/洗版（下载/洗版永久拒绝无标签（不受「无标签允许播放」开关影响））"
+    },
+    {
+     "id": "0023d017-741b-47ce-bb07-406f761419f4",
+     "dbT": "小胖鱼",
+     "dbA": "侯春蕾",
+     "reason": "tagless",
+     "detail": "音频缺少标题与歌手标签（无标签音频），判官拒绝下载/洗版（下载/洗版永久拒绝无标签（不受「无标签允许播放」开关影响））"
+    },
+    {
+     "id": "0024081e-17ff-46c7-9327-410a020689ab",
+     "dbT": "分裂人格",
+     "dbA": "大芳",
+     "reason": "tagless",
+     "detail": "音频缺少标题与歌手标签（无标签音频），判官拒绝下载/洗版（下载/洗版永久拒绝无标签（不受「无标签允许播放」开关影响））"
+    },
+    {
+     "id": "002d9f87-1b76-4b8f-add8-c1b41fef74cf",
+     "dbT": "Lies (feat. Lana Del Rey)",
+     "dbA": "Zach Bryan / Lana Del Rey",
+     "reason": "tagless",
+     "detail": "音频缺少标题与歌手标签（无标签音频），判官拒绝下载/洗版（下载/洗版永久拒绝无标签（不受「无标签允许播放」开关影响））"
+    },
+    {
+     "id": "002e1f51-7445-48df-aa59-b053c3fba439",
+     "dbT": "理想与爱情",
+     "dbA": "乐园里",
+     "reason": "tagless",
+     "detail": "音频缺少标题与歌手标签（无标签音频），判官拒绝下载/洗版（下载/洗版永久拒绝无标签（不受「无标签允许播放」开关影响））"
+    },
+    {
+     "id": "002f5bef-3aba-4dbf-8a61-1702a0358dbc",
+     "dbT": "Heartlines - Cheat Codes Remix",
+     "dbA": "BROODS / Cheat Codes",
+     "reason": "identity",
+     "detail": "期望标题带版本标注但音频缺少标题标签,无法确认版本 want=\"Heartlines - Cheat Codes Remix\""
+    }
+   ],
+   "repairPass": [
+    {
+     "id": "0001d69e-c152-40ff-8f3a-979351a6daf6",
+     "dbT": "愿世界和平",
+     "dbA": "常石磊、王力宏、周深、单依纯、窦靖童、周笔畅、王嘉尔、檀健次、陈楚生、黄子弘凡、周兴哲、黄轩、范玮琪、刘雨昕XIN LIU、希林娜依高、关晓彤、孟子义、欧阳娜娜、欧阳娣娣（Didi Ouyang）、刘涛、吉克隽逸",
+     "dbD": 266,
+     "tagD": 266.2,
+     "repairReason": null
+    },
+    {
+     "id": "000f04f8-b6be-494c-a23b-c20610c4a10c",
+     "dbT": "玫瑰少年",
+     "dbA": "五月天",
+     "dbD": 235,
+     "tagD": 234.9,
+     "repairReason": null
+    },
+    {
+     "id": "000ffa8c-b2f4-462f-a44a-8410e3f23d7d",
+     "dbT": "旁白",
+     "dbA": "夏夏爱吃饭、烫嘴吗娱乐工作室、肥安娜Fiana、踏虚镜、土土_Tutuuuuuu",
+     "dbD": 218,
+     "tagD": 219,
+     "repairReason": null
+    },
+    {
+     "id": "00118d95-0b4d-468a-8609-e5ded15f90e0",
+     "dbT": "再回到从前",
+     "dbA": "张镐哲",
+     "dbD": 266,
+     "tagD": 266.7,
+     "repairReason": null
+    },
+    {
+     "id": "0023b87f-41d3-46ef-9ac4-6835409205ad",
+     "dbT": "冷冰冰",
+     "dbA": "Double SR、一觉Ysleep",
+     "dbD": 178,
+     "tagD": 178.4,
+     "repairReason": null
+    },
+    {
+     "id": "0023d017-741b-47ce-bb07-406f761419f4",
+     "dbT": "小胖鱼",
+     "dbA": "侯春蕾",
+     "dbD": 175,
+     "tagD": 175.8,
+     "repairReason": null
+    },
+    {
+     "id": "0024081e-17ff-46c7-9327-410a020689ab",
+     "dbT": "分裂人格",
+     "dbA": "大芳",
+     "dbD": 244,
+     "tagD": 244.7,
+     "repairReason": null
+    },
+    {
+     "id": "002d9f87-1b76-4b8f-add8-c1b41fef74cf",
+     "dbT": "Lies (feat. Lana Del Rey)",
+     "dbA": "Zach Bryan / Lana Del Rey",
+     "dbD": 220,
+     "tagD": 220.6,
+     "repairReason": null
+    },
+    {
+     "id": "002e1f51-7445-48df-aa59-b053c3fba439",
+     "dbT": "理想与爱情",
+     "dbA": "乐园里",
+     "dbD": 278,
+     "tagD": 278.4,
+     "repairReason": null
+    },
+    {
+     "id": "00326a9b-0103-4dcc-a5de-57c716062658",
+     "dbT": "双子 FT· PearBae小梨",
+     "dbA": "BOBBYNOPEACE、PearBae小梨",
+     "dbD": 183,
+     "tagD": 183.7,
+     "repairReason": null
+    },
+    {
+     "id": "00329d8e-b4ff-48cb-9324-bb4111921177",
+     "dbT": "恋爱达人",
+     "dbA": "罗志祥 / 徐熙娣",
+     "dbD": 209,
+     "tagD": 209,
+     "repairReason": null
+    },
+    {
+     "id": "0038e346-4630-4a20-a402-37a98118b7b3",
+     "dbT": "Close Your Eyes",
+     "dbA": "Bjarne Hendrik",
+     "dbD": 175,
+     "tagD": 175.5,
+     "repairReason": null
+    }
+   ]
+  }
+ },
+ "tagged": {
+  "audioRows": 31689,
+  "defaultPass": 20307,
+  "defaultDead": 11382,
+  "downloadMatchesStrict": 31689,
+  "downloadMismatch": 0,
+  "repairMatchesStrict": 31689,
+  "repairMismatch": 0,
+  "anchorEligible": 20307,
+  "taglessFlagOnTagged": 0
+ },
+ "alias": {
+  "rescues": 22,
+  "violations": 0,
+  "samples": [
+   {
+    "id": "00477324-07ba-4624-9af8-c6a3913de3b5",
+    "dbT": "那年·年少",
+    "dbA": "宋瑀哲",
+    "tagT": "那年·年少",
+    "tagA": "宋宇宁",
+    "noAliasReason": "identity"
+   },
+   {
+    "id": "1552ac64-a2f6-4e53-b24b-ef489e38d735",
+    "dbT": "我願意",
+    "dbA": "亿轩_Kingston、彭梓烨_Leo",
+    "tagT": "我願意",
+    "tagA": "彭梓烨 Leo、亿轩_Kingston",
+    "noAliasReason": "identity"
+   },
+   {
+    "id": "1a8b3de3-4561-42d1-b1e1-26906c8e4396",
+    "dbT": "The Sound of Billows",
+    "dbA": "毛宁",
+    "tagT": "The Sound of Billows",
+    "tagA": "Mao Ning",
+    "noAliasReason": "identity"
+   },
+   {
+    "id": "1c28c6a2-0d69-4320-9029-aac2cd9a9ca3",
+    "dbT": "我曾",
+    "dbA": "隔壁老樊_樊凯杰",
+    "tagT": "我曾",
+    "tagA": "隔壁老樊 樊凯杰",
+    "noAliasReason": "identity"
+   },
+   {
+    "id": "1d06bd23-7ad9-4f04-8d61-c446bf177cee",
+    "dbT": "气球",
+    "dbA": "许哲珮",
+    "tagT": "气球",
+    "tagA": "许哲佩",
+    "noAliasReason": "identity"
+   },
+   {
+    "id": "2388b6b7-31d6-4449-9016-7bd511650732",
+    "dbT": "白露",
+    "dbA": "宋瑀哲",
+    "tagT": "白露",
+    "tagA": "宋宇宁",
+    "noAliasReason": "identity"
+   },
+   {
+    "id": "43be2855-aea5-4e7a-be61-1e4195ffe1bc",
+    "dbT": "我願意",
+    "dbA": "亿轩_Kingston、彭梓烨_Leo",
+    "tagT": "我願意",
+    "tagA": "彭梓烨 Leo、亿轩_Kingston",
+    "noAliasReason": "identity"
+   },
+   {
+    "id": "4ba03daf-c8af-4809-9ffd-71930bd151bd",
+    "dbT": "失乐",
+    "dbA": "隔壁老樊_樊凯杰",
+    "tagT": "失乐",
+    "tagA": "隔壁老樊 樊凯杰",
+    "noAliasReason": "identity"
+   },
+   {
+    "id": "4c7594bd-0016-4d98-9239-6bebf675ab89",
+    "dbT": "今儿高兴",
+    "dbA": "解晓东",
+    "tagT": "今儿高兴",
+    "tagA": "解小东",
+    "noAliasReason": "identity"
+   },
+   {
+    "id": "5ff7a0c5-2519-49ee-b0d8-0b11805a19fb",
+    "dbT": "中国娃",
+    "dbA": "解晓东",
+    "tagT": "中国娃",
+    "tagA": "解小东",
+    "noAliasReason": "identity"
+   },
+   {
+    "id": "6fd608ba-6c23-4bc6-8fbb-27c09b1f4ee5",
+    "dbT": "你的姑娘",
+    "dbA": "隔壁老樊_樊凯杰",
+    "tagT": "你的姑娘",
+    "tagA": "隔壁老樊 樊凯杰",
+    "noAliasReason": "identity"
+   },
+   {
+    "id": "83eb20a1-95cd-46c0-992d-247f35758a25",
+    "dbT": "四块五",
+    "dbA": "隔壁老樊_樊凯杰",
+    "tagT": "四块五",
+    "tagA": "隔壁老樊 樊凯杰",
+    "noAliasReason": "identity"
+   }
+  ]
+ },
+ "opts": {
+  "matchesStrict": 51591,
+  "mismatch": 0
+ },
+ "invariants": {
+  "violations": 0,
+  "byCode": {},
+  "samples": []
+ },
+ "oldVsNew": {
+  "compared": 49905,
+  "transitions": {
+   "pass -> pass": 31079,
+   "dead:too-small-hard -> dead:too-small-hard": 3840,
+   "dead:identity -> dead:identity": 11315,
+   "dead:too-small -> dead:too-small": 2623,
+   "dead:identity -> pass": 22,
+   "dead:preview -> dead:preview": 1022,
+   "dead:identity -> dead:too-small": 4
+  }
+ },
+ "lyricsCoversAnchors": {
+  "songsWithLyricsOrCover": 7,
+  "lyricRows": [
+   {
+    "id": "241e53ff-10d4-4fc2-a8a3-038e080fe6aa",
+    "type": "webdav",
+    "title": "溯 (Reverse)",
+    "artist": "CORSAK胡梦周、马吟吟",
+    "duration": 192,
+    "lyricsLen": 40,
+    "has_lyrics": null,
+    "coverArtLen": 0,
+    "cache_path": "",
+    "hasAnchor": false
+   },
+   {
+    "id": "a63fa436-0193-44ef-81d3-03cc5b403e54",
+    "type": "webdav",
+    "title": "星光游乐园",
+    "artist": "Twins",
+    "duration": 241,
+    "lyricsLen": 40,
+    "has_lyrics": null,
+    "coverArtLen": 0,
+    "cache_path": "",
+    "hasAnchor": false
+   },
+   {
+    "id": "90c31363-1a11-47e6-824e-618c5b0699f0",
+    "type": "web",
+    "title": "秒针",
+    "artist": "阿梨粤",
+    "duration": 108,
+    "lyricsLen": 40,
+    "has_lyrics": null,
+    "coverArtLen": 0,
+    "cache_path": "",
+    "hasAnchor": true
+   },
+   {
+    "id": "04db1ed6-6295-475a-9bfc-2d1eb2829edc",
+    "type": "web",
+    "title": "Underneath the Tree",
+    "artist": "Kelly Clarkson",
+    "duration": 229,
+    "lyricsLen": 40,
+    "has_lyrics": null,
+    "coverArtLen": 0,
+    "cache_path": "",
+    "hasAnchor": true
+   },
+   {
+    "id": "0cce6aed-6f2a-4229-bc49-d33f0fe46a26",
+    "type": "web",
+    "title": "想和你结婚圣诞夜里",
+    "artist": "KWOK",
+    "duration": 189,
+    "lyricsLen": 40,
+    "has_lyrics": null,
+    "coverArtLen": 0,
+    "cache_path": "",
+    "hasAnchor": true
+   },
+   {
+    "id": "0146d801-3754-4388-a065-3f0f01bb95b5",
+    "type": "web",
+    "title": "怎么一晃眼",
+    "artist": "秦满堂",
+    "duration": 212,
+    "lyricsLen": 40,
+    "has_lyrics": null,
+    "coverArtLen": 0,
+    "cache_path": "",
+    "hasAnchor": true
+   },
+   {
+    "id": "8b215ea7-67cf-4c83-89a0-890bed8e5a0a",
+    "type": "web",
+    "title": "橙梦",
+    "artist": "张希、陈鸿宇",
+    "duration": 273,
+    "lyricsLen": 40,
+    "has_lyrics": null,
+    "coverArtLen": 0,
+    "cache_path": "",
+    "hasAnchor": true
+   }
+  ],
+  "anchorsTotal": 68,
+  "anchorsByType": {
+   "webdav": 20,
+   "web": 48
+  },
+  "anchorsTaggedWeb": 48,
+  "anchorsTaglessCount": 0,
+  "anchorsTaglessSamples": [],
+  "anchorsOrphans": 0,
+  "anchorsWebdavLegacy": 20,
+  "anchorsWebdavSamples": [
+   {
+    "song_id": "2820ed24-091c-4328-983f-6609a8a9ecfd",
+    "hasT": true,
+    "hasA": true,
+    "updated_at": 1798273000321
+   },
+   {
+    "song_id": "a44a25bb-941a-4342-bb0d-14065d4d173d",
+    "hasT": true,
+    "hasA": true,
+    "updated_at": 1798273616068
+   },
+   {
+    "song_id": "2cc1de3b-3c1b-4389-98b9-c1633f296da2",
+    "hasT": true,
+    "hasA": true,
+    "updated_at": 1798273912767
+   },
+   {
+    "song_id": "77130d6d-65cb-408d-abbe-fd378f48488f",
+    "hasT": true,
+    "hasA": true,
+    "updated_at": 1798274236186
+   },
+   {
+    "song_id": "91966f8f-85d3-4246-b710-d5a6fc619e5e",
+    "hasT": true,
+    "hasA": true,
+    "updated_at": 1798274238968
+   }
+  ],
+  "anchorUpdatedMin": 1798273000321,
+  "anchorUpdatedMax": 1798289429922,
+  "pendingCovers": 0,
+  "onlineLyricsFiles": 7,
+  "onlineCoversFiles": 0,
+  "coversFiles": 0,
+  "aliasTableRows": 10049
+ },
+ "timing": {
+  "elapsedSec": 767
+ },
+ "allSongsProcessed": 148108,
+ "allSongsCoverageOk": true,
+ "finishedAt": "2026-12-26T13:25:43.741Z"
+}
