@@ -11,7 +11,7 @@ import "../plugins/_env.js";
 // （2026-12-25 起解析失败 fail-closed，旧 70KB 假音频不再能靠「保守放过」通过）。
 vi.mock("../../src/services/contentJudge/judge.js", async (importOriginal) => {
   const actual = await importOriginal<any>();
-  return { ...actual, judgeBuffer: async () => ({ dead: false, via: "metadata" }) };
+  return { ...actual, judgeBuffer: vi.fn(async () => ({ dead: false, via: "metadata" })) };
 });
 
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
@@ -24,6 +24,7 @@ import {
   getCachedPlayability,
 } from "../../src/services/source/online/streamFallback.js";
 import { setStreamSourcePriority } from "../../src/services/source/online/streamSourcePriority.js";
+import { judgeBuffer } from "../../src/services/contentJudge/judge.js";
 
 initDatabase();
 
@@ -124,6 +125,19 @@ describe("findFallbackStream 纯 stream 插件跨插件兜底", () => {
     } finally {
       setStreamSourcePriority([]);
     }
+  });
+
+  it("①-c 纯 stream 插件(lx-source 型)候选也必须过内容判官：judgeBuffer 判死则拒绝换链", async () => {
+    insertSong("s-lx-bad", JSON.stringify({ source: "kuwo", remoteId: "314931169" }));
+    regPrimary();
+    reg("lx-pure", ["stream"], { resolveStream: async () => "http://lx.test/bad.mp3" });
+    vi.mocked(judgeBuffer).mockResolvedValueOnce({ dead: true, reason: "tagless", detail: "缺少标题与歌手标签" } as any);
+    vi.stubGlobal("fetch", vi.fn(async () => RESP_OK()));
+    const r = await findFallbackStream("s-lx-bad", "碎碎念", "队长", "", 240, "gmd-like", "kuwo");
+    expect(r).toBeNull();
+    expect(judgeBuffer).toHaveBeenCalled();
+    // 无标签属软拒绝：不写不可播负缓存，仅 transient 短期退避
+    expect(getCachedPlayability("s-lx-bad")).toBe("transient");
   });
 
   it("② resolveStream 返回空串 → 该跳跳过,整体失败(null)", async () => {

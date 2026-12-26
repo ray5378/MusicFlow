@@ -235,4 +235,17 @@ describe("/rest/stream-remote 多源换源 + 管道出流（P2-7）", () => {
     expect(res.status).toBe(200);
     expect(upstreamHits.some((u) => u.includes("id=alt4"))).toBe(true);
   }, 30000);
+
+  it("gmdl 直连 streamUrl 也必须过内容判官：无标签默认拒绝 → 404（不得绕过判官直出）", async () => {
+    setContentJudgeSettings({ allowTaglessPlayback: false });
+    try {
+      enableProvider([]);
+      const res = await app.request(remoteUrl("ok2", "听妈妈的话", "周杰伦"), { method: "GET", headers: authHeaders });
+      expect(res.status).toBe(404);
+      // 判官必须实际拉取过整曲字节（证明不是仅 probe 后直通）
+      expect(upstreamHits.some((u) => u.includes("id=ok2"))).toBe(true);
+    } finally {
+      setContentJudgeSettings({ allowTaglessPlayback: true });
+    }
+  }, 30000);
 });

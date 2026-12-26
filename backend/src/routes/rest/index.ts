@@ -35,7 +35,7 @@ import { getArtistListVersion } from "../../utils/artistListCache.js";
 import { resolveCastToken, resolveCastSession } from "../../services/castSession.js";
 import { resolveRawStreamToken, loopbackBase, loopbackRawStreamUrl } from "../../services/source/loopbackStream.js";
 import { isBlockedCoverProxyUrl } from "../../utils/ssrf.js";
-import { findFallbackStream, resolveRemoteStreamUrl, markUnplayable, clearDeadPersistedUrl, markUrlDead, getCachedPlayability } from "../../services/source/online/streamFallback.js";
+import { findFallbackStream, resolveRemotePlayableStream, markPlayContentVerified, isPlayContentVerified, markUnplayable, clearDeadPersistedUrl, markUrlDead, getCachedPlayability } from "../../services/source/online/streamFallback.js";
 import { resolvePreferredSong } from "../../services/source/preferredSource.js";
 // 出流与后台预取**共用同一份**源解析推导(见 services/source/networkInput.ts 文件头)。
 import { resolveLocalFilePath, resolveNetworkInput, getWebDAVUrl, isWebDAVSourceSong } from "../../services/source/networkInput.js";
@@ -2541,6 +2541,23 @@ export async function resolveTranscodeInput(
     if (buffered === null) return null; // 显式失败 ⇒ 调用方 fail,客户端走既有跳歌/重试
     if (buffered) return buffered;      // membuf 回环 URL(整曲或渐进填充)
     // 仅 buffering===false(seek/flow 主动跳过)才会落到下面的 raw 直通。
+  } else if (isContentJudgeEnabled() && !isPlayContentVerified(song?.id, net.url)) {
+    // seek(timeOffset>0)/flow 主动跳过整曲缓冲时，未通过判官的网络源不得 raw 直通：
+    // 先走一次整曲缓冲 + judgeBuffer(play)（prefetch=true 等整曲判完才返回），
+    // 通过后由缓存标记放行后续 seek/flow；gmdl 持久直链与 lx-source 换源链同一口径。
+    log.info(`[membuf] ${song?.id} seek/flow 未验证网络源 ⇒ 先过内容判官`);
+    const buffered = await bufferNetworkSource(
+      song.id,
+      net.url,
+      net.headers,
+      c,
+      song.duration,
+      { title: song.title, artist: song.artist, album: song.album },
+      isWebDAVSourceSong(song),
+      true,
+    );
+    if (buffered === null) return null;
+    if (buffered) return buffered;
   }
   return { source: loopbackRawStreamUrl(net.url, net.headers) };
 }
@@ -2948,19 +2965,43 @@ restRoutes.get("/stream-remote", permMiddleware(PERM.LIBRARY_STREAM), async (c) 
     // streamUrl 是可选能力:纯核实源(huawei-chart 等)无该方法,按元数据多源兜底
     // 解析可播地址(不落库,仅本次代理;findFallbackStream 内部会回退到有 stream
     // 能力的源插件,并按导入门禁过滤候选)。
+    const remoteKey = `remote:${providerId}:${source}:${id}`;
+    const streamHeaders: Record<string, string> = {};
+    if (source === "bilibili") streamHeaders["Referer"] = "https://www.bilibili.com/";
+
     let streamUrl: string | null = null;
+    let preGated = false;
     if (typeof cfg.provider.streamUrl === "function") {
       streamUrl = cfg.provider.streamUrl(cfg.config, song);
     } else {
+      // 无 streamUrl 能力的源：findFallbackStream 内部每个候选都已过 gateCandidateContent。
       const fb = await findFallbackStream(
-        `remote:${providerId}:${source}:${id}`, song.name, song.artist, song.album,
+        remoteKey, song.name, song.artist, song.album,
         Number(song.duration || 0), providerId, source,
       );
       streamUrl = fb?.url || null;
+      preGated = true;
     }
     if (!streamUrl) return c.json(fail(0, "No stream url"));
-    const streamHeaders: Record<string, string> = {};
-    if (source === "bilibili") streamHeaders["Referer"] = "https://www.bilibili.com/";
+
+    // 内容确定性判官：gmdl 同步 streamUrl 直链也必须整曲下载过 judgeBuffer(play)；
+    // 判死/不可播再走多源换源；通过则登记 membuf，转码与直管共用同一来源避免二次下载。
+    const play = await resolveRemotePlayableStream(
+      streamUrl,
+      {
+        cacheKey: remoteKey,
+        title: song.name,
+        artist: song.artist,
+        album: song.album,
+        duration: song.duration,
+        provider: providerId,
+        source,
+      },
+      20_000,
+      { preGated },
+    );
+    if (!play) return c.text("No playable stream", 404);
+    const playSource = play.fromMembuf ? play.url : loopbackRawStreamUrl(play.url, streamHeaders);
 
     // 与 /rest/stream 一致：format/maxBitRate/timeOffset 触发服务端实时转码（在线源默认按 mp3 判定）。
     const transcode = decideTranscode({
@@ -2970,7 +3011,7 @@ restRoutes.get("/stream-remote", permMiddleware(PERM.LIBRARY_STREAM), async (c) 
       sourceBitRate: parseInt(getParam(c, "bitRate") || "0") || null,
     });
     if (transcode.should && transcode.format) {
-      return serveTranscodedSong(c, { source: loopbackRawStreamUrl(streamUrl, streamHeaders) }, {
+      return serveTranscodedSong(c, { source: playSource }, {
         format: transcode.format,
         bitrateKbps: transcode.bitrateKbps,
         timeOffset: parseTimeOffset(c),
@@ -2982,24 +3023,10 @@ restRoutes.get("/stream-remote", permMiddleware(PERM.LIBRARY_STREAM), async (c) 
     // 输出格式**固定 mp3 320**:该路由的"源格式"只由插件的 `suffix` 提示给出(可缺省、
     // 且现无内置插件给出),不可靠;而前端 Howler 必须在起播前就知道 format,固定值让
     // 两侧无需格式协商(前端见 stores/player.ts 的 isRemoteSong 分支,勿再改成探测)。
-    const remoteKey = `remote:${providerId}:${source}:${id}`;
-    // 多源换源前移(旧 serveWebSongStream 的能力不能丢):URL 交给 ffmpeg 之后,上游
-    // 403/404 只会让子进程报错退出,主进程再无换源机会 —— 故在这里先轻量裁决一次。
-    // null = 明确不再可播(且换不到替代源) → 直接 404,别起注定失败的空管道。
-    const playUrl = await resolveRemoteStreamUrl(streamUrl, {
-      cacheKey: remoteKey,
-      title: song.name,
-      artist: song.artist,
-      album: song.album,
-      duration: song.duration,
-      provider: providerId,
-      source,
-    });
-    if (!playUrl) return c.text("No playable stream", 404);
     return servePipelinedSong(
       c,
       { suffix: "mp3" },
-      { source: loopbackRawStreamUrl(playUrl, streamHeaders) },
+      { source: playSource },
       { timeOffset: parseTimeOffset(c), af: await resolveRequestAf(null, dspPeerId) },
     );
   } catch (e: any) {
@@ -3621,6 +3648,8 @@ async function driveSongMemFill(fill: MemFill, opts?: FillSourceOpts): Promise<v
         bf.abortMemFill(fill, `judge:${verdict.reason}`);
         return;
       }
+      // 判官通过：登记 (songId,url) 内容已验，后续 seek/flow 的 buffering=false 可直通。
+      markPlayContentVerified(fill.songId, url);
     }
 
     if (fill.received === 0) {

@@ -18,6 +18,10 @@ import { restRoutes } from "../../src/routes/rest/index.js";
 import { resolveFfmpeg } from "../../src/services/transcode.js";
 import { setRuntimePort } from "../../src/services/source/loopbackStream.js";
 import {
+  resetContentJudgeSettings,
+  setContentJudgeSettings,
+} from "../../src/services/contentJudge/config.js";
+import {
   fetchWholeSongBuffered,
   fetchSongWithRetryWindow,
   registerMemStream,
@@ -138,6 +142,10 @@ beforeAll(async () => {
   upPort = (upServer.address() as any).port;
 
   initDatabase();
+  // 本文件假音频(WAV 无内嵌标签)只验证整曲缓冲/僵尸流语义；机制用例默认允许无标签播放
+  // （无标签默认拒绝在内容判官/预取/整曲缓冲专门用例覆盖）。
+  resetContentJudgeSettings();
+  setContentJudgeSettings({ allowTaglessPlayback: true });
   db.insert(users).values({ id: "u1", username: "alice", password: "", salt: "salt", subsonicSalt: "subsalt", passEnc: encryptPassword(PLAIN), isAdmin: 1, isActive: 1, email: "a@b.c" }).run();
   db.insert(mediaSources).values({
     id: "wsrc", name: "WD", type: "webdav", enabled: 1,
@@ -177,6 +185,7 @@ beforeAll(async () => {
 });
 
 afterAll(() => {
+  resetContentJudgeSettings();
   try { appServer?.closeAllConnections?.(); } catch { /* ignore */ }
   try { appServer?.close(); } catch { /* ignore */ }
   try { upServer?.closeAllConnections?.(); } catch { /* ignore */ }

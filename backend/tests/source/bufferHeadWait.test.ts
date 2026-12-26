@@ -334,6 +334,27 @@ describe("batch44-R:整曲缓冲有界等待(首字节优先)", () => {
     expect(src).toBeNull();
     expect(getCachedPlayability("hw-tiny")).toBe("unplayable");
   });
+
+  it("(j) seek/flow(buffering:false) 未验证网络源不得绕过判官：无标签默认拒绝", async () => {
+    resetContentJudgeSettings();
+    setContentJudgeSettings({ allowTaglessPlayback: false });
+    sqlite
+      .prepare("INSERT INTO songs (id, title, path, type, size, duration, suffix) VALUES (?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING")
+      .run("hw-seek-tagless", "t-seek", ROW_W.path, ROW_W.type, ROW_W.size, 200, "flac");
+    const row = { ...ROW_W, id: "hw-seek-tagless", title: "t-seek", artist: "a-seek" };
+    const src = await resolveTranscodeInput({}, row, { buffering: false });
+    expect(src).toBeNull();
+    expect(calls.length).toBe(1); // 判官实际整曲拉取验证
+  });
+
+  it("(k) seek/flow 已验证过的同源直链放行且不再二次整曲下载", async () => {
+    const first = await resolveTranscodeInput({}, ROW_W, { buffering: true });
+    expect(first?.source).toContain("/rest/membuf/");
+    expect(calls.length).toBe(1);
+    const src = await resolveTranscodeInput({}, ROW_W, { buffering: false });
+    expect(src?.source).toBeTruthy();
+    expect(calls.length).toBe(1); // 已验内容直接复用/放行，无第二次上游下载
+  });
 });
 
 // ==================== 跨仓契约:首字节等待 ↔ 客户端看门狗判死上界 ====================

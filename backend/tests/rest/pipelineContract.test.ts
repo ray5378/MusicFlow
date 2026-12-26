@@ -133,8 +133,8 @@ describe("P2-6 结构锁:两个路由都不再有原样直出路径（D9 回归�
   it("/rest/stream-remote handler 段内走管道且无原样直出手段", () => {
     const seg = sliceBetween(restSrc, 'restRoutes.get("/stream-remote"', 'restRoutes.get("/dlna/stream/:token"');
     expect(seg).toContain("servePipelinedSong(");
-    // 换源在交给 ffmpeg 之前做完（子进程报错就再没机会换源）
-    expect(seg).toContain("resolveRemoteStreamUrl(");
+    // 换源 + 内容确定性判官在交给 ffmpeg 之前做完（子进程报错就再没机会换源/判死）
+    expect(seg).toContain("resolveRemotePlayableStream(");
     expect(seg).not.toContain("createReadStream");
     expect(seg).not.toContain("Accept-Ranges");
     expect(seg).not.toContain("upstream");

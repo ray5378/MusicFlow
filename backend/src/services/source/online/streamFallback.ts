@@ -91,6 +91,43 @@ export function isUrlInCooldown(url: string): boolean {
   return true;
 }
 
+// ==================== 播放内容已验标记(seek/flow 直通不得绕过判官) ====================
+// 正常起播整曲缓冲、预取、换源闸门在 judgeBuffer 通过后登记 (songId,url)；
+// seek(timeOffset>0)/flow 等 buffering=false 的直通路径只有命中本标记才允许免缓冲，
+// 否则仍须走整曲缓冲 + 内容判官（gmdl 持久直链与 lx-source 换源链一视同仁）。
+const PLAY_CONTENT_VERIFIED_TTL_MS = 30 * 60 * 1000;
+const PLAY_CONTENT_VERIFIED_MAX = 5000;
+const playContentVerified = new Map<string, number>();
+
+function playVerifiedKey(songId: string, url: string): string {
+  return `${songId}\n${url}`;
+}
+
+export function markPlayContentVerified(songId: string, url: string): void {
+  if (!songId || !url) return;
+  playContentVerified.set(playVerifiedKey(songId, url), Date.now());
+  if (playContentVerified.size > PLAY_CONTENT_VERIFIED_MAX) {
+    const oldest = playContentVerified.keys().next().value;
+    if (oldest !== undefined) playContentVerified.delete(oldest);
+  }
+}
+
+export function isPlayContentVerified(songId: string, url: string): boolean {
+  if (!songId || !url) return false;
+  const k = playVerifiedKey(songId, url);
+  const at = playContentVerified.get(k);
+  if (at === undefined) return false;
+  if (Date.now() - at >= PLAY_CONTENT_VERIFIED_TTL_MS) {
+    playContentVerified.delete(k);
+    return false;
+  }
+  return true;
+}
+
+export function clearPlayContentVerified(): void {
+  playContentVerified.clear();
+}
+
 /** 换源候选内容闸门(整曲下载 → 内容确定性判官 → verified 登记 membuf 字节复用)。 */
 async function gateCandidateContent(
   url: string,
@@ -153,6 +190,8 @@ async function gateCandidateContent(
     }
     verifiedVia = verdict.via || "metadata";
   }
+  // 标记该 (songId,url) 内容已验，供 seek/flow 的 buffering=false 直通路径判定。
+  markPlayContentVerified(songId, url);
   // verified：这次下载的整曲字节直接进内存索引，后续出流 prefetchHit 命中，不再二次下载。
   if (songId && !songId.startsWith("remote:")) {
     try {
@@ -994,13 +1033,18 @@ export function markUnplayable(songId: string, opts?: { ttlMs?: number }): void 
 export function evictStreamFallbackCache(songId: string): void {
   fallbackCache.delete(songId);
   playableCache.delete(songId);
+  const prefix = `${songId}\n`;
+  for (const k of [...playContentVerified.keys()]) {
+    if (k.startsWith(prefix)) playContentVerified.delete(k);
+  }
 }
 
-/** 清空全部回退缓存(含可播记忆/URL 判死冷却;下次使用会重新探测)。 */
+/** 清空全部回退缓存(含可播记忆/URL 判死冷却/内容已验标记;下次使用会重新探测)。 */
 export function clearStreamFallbackCache(): void {
   fallbackCache.clear();
   playableCache.clear();
   urlDeadCooldown.clear();
+  playContentVerified.clear();
 }
 
 // songId -> 确认可播的时间戳（带 TTL,见文件头说明）。
@@ -1102,6 +1146,116 @@ export async function resolveRemoteStreamUrl(
     opts?.budgetMs ? { budgetMs: opts.budgetMs } : undefined,
   );
   return fb?.url || null;
+}
+
+/** 远程(未入库)候选内容闸门：整曲下载 + judgeBuffer(play)，通过则登记 membuf 复用字节。 */
+export async function gateRemoteStreamContent(
+  url: string,
+  meta: { cacheKey: string; title?: string; artist?: string; album?: string; duration?: number },
+  timeoutMs: number = PROBE_TIMEOUT_DEFAULT_MS,
+): Promise<CandidateGateResult & { membufUrl?: string }> {
+  const { getContentJudgeSettings } = await import("../../contentJudge/config.js");
+  if (!getContentJudgeSettings().enabled) return { outcome: "unverified", reason: "judge-disabled" };
+  if (meta.cacheKey && isPlayContentVerified(meta.cacheKey, url)) {
+    return { outcome: "verified", reason: "verified-cache" };
+  }
+  // 整曲下载需要覆盖普通歌曲；上限 25s 防远程播放请求无限等待。
+  const budget = Math.max(1000, Math.min(timeoutMs > 0 ? timeoutMs : PROBE_TIMEOUT_DEFAULT_MS, 25_000));
+  let r: Awaited<ReturnType<typeof fetchWholeSongBuffered>>;
+  try {
+    r = await fetchWholeSongBuffered(url, {}, {
+      retries: 0,
+      deadlineMs: budget,
+      stallMs: Math.min(4000, budget),
+    });
+  } catch {
+    return { outcome: "unverified", reason: "fetch-error" };
+  }
+  if (!r.ok) return { outcome: "unverified", reason: `fetch-${r.kind}` };
+  const want = gateWant({ title: meta.title, artist: meta.artist, album: meta.album, duration: meta.duration });
+  const { judgeBuffer } = await import("../../contentJudge/judge.js");
+  const verdict = await judgeBuffer(
+    r.buf,
+    want.durationSec,
+    { title: want.title, artist: want.artist, album: want.album },
+    undefined,
+    "play",
+  );
+  if (verdict.dead) {
+    // 无标签按配置拒绝属于软拒绝：不登记 URL 冷却；其它死因记 URL 冷却。
+    if (verdict.reason !== "tagless") markUrlDead(url);
+    return { outcome: "rejected", reason: verdict.reason, detail: verdict.detail };
+  }
+  if (meta.cacheKey) markPlayContentVerified(meta.cacheKey, url);
+  let membufUrl: string | undefined;
+  if (meta.cacheKey) {
+    try {
+      const pc = await import("../prefetchCache.js");
+      const registered = await pc.registerVerifiedMemBuffer(r.buf, r.bytes, { songId: meta.cacheKey });
+      if (registered) membufUrl = pc.prefetchHit(meta.cacheKey) || undefined;
+    } catch {
+      /* 字节登记失败不影响已验证结论，回退原链出流 */
+    }
+  }
+  return { outcome: "verified", membufUrl };
+}
+
+/**
+ * 远程(未入库)搜索即播出流前裁决：probe + 内容确定性判官 + 换源。
+ * 修复 gmdl 同步 streamUrl 直链绕过判官：不论首链来自 streamUrl 还是换源，
+ * 只要取到字节就必须先过 judgeBuffer(play)；通过后登记 membuf 供管道复用，避免二次下载。
+ */
+export async function resolveRemotePlayableStream(
+  url: string,
+  meta: { cacheKey: string; title?: string; artist?: string; album?: string; duration?: number; provider: string; source: string },
+  timeoutMs: number = PROBE_TIMEOUT_DEFAULT_MS,
+  opts?: { budgetMs?: number; preGated?: boolean },
+): Promise<{ url: string; fromMembuf?: boolean } | null> {
+  if (!url) return null;
+  const tryFallback = async (): Promise<{ url: string; fromMembuf?: boolean } | null> => {
+    const fb = await findFallbackStream(
+      meta.cacheKey, meta.title || "", meta.artist || "", meta.album || "",
+      Number(meta.duration || 0), meta.provider, meta.source, timeoutMs,
+      opts?.budgetMs ? { budgetMs: opts.budgetMs } : undefined,
+    );
+    if (!fb?.url) return null;
+    try {
+      const pc = await import("../prefetchCache.js");
+      const hit = pc.prefetchHit(meta.cacheKey);
+      if (hit) return { url: hit, fromMembuf: true };
+    } catch { /* 查询失败回退原链 */ }
+    return { url: fb.url };
+  };
+  if (opts?.preGated) {
+    // 无 streamUrl 的源已走 findFallbackStream（内部每个候选都过 gateCandidateContent）。
+    try {
+      const pc = await import("../prefetchCache.js");
+      const hit = pc.prefetchHit(meta.cacheKey);
+      if (hit) return { url: hit, fromMembuf: true };
+    } catch { /* ignore */ }
+    return { url };
+  }
+  const outcome: ProbeOutcome =
+    getCachedPlayability(meta.cacheKey) === "playable" ? "ok" : await probe(url, timeoutMs);
+  if (outcome === "gone") {
+    markUrlDead(url);
+    return await tryFallback();
+  }
+  const gate = await gateRemoteStreamContent(url, meta, timeoutMs);
+  if (gate.outcome === "rejected") {
+    log.info(
+      `远程候选内容不符 ⇒ 拒绝并换源 url=${url.slice(0, 96)} reason=${gate.reason}` +
+        `${gate.detail ? ` (${gate.detail})` : ""}`,
+    );
+    return await tryFallback();
+  }
+  if (gate.outcome === "verified") {
+    if (outcome === "ok") addPlayable(meta.cacheKey);
+    if (gate.membufUrl) return { url: gate.membufUrl, fromMembuf: true };
+    return { url };
+  }
+  if (outcome === "ok") addPlayable(meta.cacheKey);
+  return { url };
 }
 
 /**

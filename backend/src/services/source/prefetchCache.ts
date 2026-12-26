@@ -953,6 +953,13 @@ async function doPrefetchInner(songId: string, bucketId: string = DEFAULT_PREFET
         return "dead";
       }
       evaluatedIds.add(cand.id);
+      if (sf) {
+        try {
+          sf.markPlayContentVerified(cand.id, net.url);
+          if (resolvedId && resolvedId !== cand.id) sf.markPlayContentVerified(resolvedId, net.url);
+          if (row?.id && row.id !== cand.id && row.id !== resolvedId) sf.markPlayContentVerified(row.id, net.url);
+        } catch { /* 标记失败不影响预取登记 */ }
+      }
     }
     // 判官通过 → 合并整曲并登记进 memStreams(后续 Range/seek 走同一份内存字节)。
     finishMemFill(fill);
