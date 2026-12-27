@@ -134,8 +134,10 @@ export async function consumePendingCover(songId: string): Promise<string | null
 export async function fetchCoverForSong(song: CoverSongInput, force = false): Promise<string | null> {
   if (!song?.id || !song?.title) return null;
 
-  // 已有封面(本地内嵌/之前落库)→ 直接用
-  if (song.coverArt) return song.coverArt;
+  // 已有封面(本地内嵌/之前落库)且文件真实存在 → 直接用。
+  // 2026-12-27:DB 里有 cover_art 但对应文件已不存在(如缓存目录迁移后遗留的失效引用)
+  // 视为无封面,继续走下面的按需补全并覆盖写回,不再无条件信任非空字符串。
+  if (song.coverArt && resolveCoverFile(song.coverArt)) return song.coverArt;
 
   // 自持源(本地/WebDAV)歌曲守卫:本地歌的封面走「专辑封面兜底」(songs.cover_art
   // 恒为空,显示时由 getCoverArt 的 al-/so- 分支回落到专辑封面)。若专辑已有可用
@@ -205,7 +207,9 @@ const prefetchCoverInflight = new Set<string>();
  * 仅处理 web/webdav 缺封面歌曲；失败沿用 fetchCoverForSong 的 10 分钟重试门控。
  */
 export function prefetchCoverForSong(song: CoverSongInput): void {
-  if (!song?.id || song.coverArt) return;
+  if (!song?.id) return;
+  // 已有 cover_art 但文件失效时同样视为缺封面,重新走按需补全(见 fetchCoverForSong)。
+  if (song.coverArt && resolveCoverFile(song.coverArt)) return;
   if (song.type !== "web" && song.type !== "webdav") return;
   if (prefetchCoverInflight.has(song.id) || attempts.has(song.id)) return;
   prefetchCoverInflight.add(song.id);

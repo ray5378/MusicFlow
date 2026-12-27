@@ -132,3 +132,37 @@ describe("getCoverArt 按需补封面触发", () => {
     expect(song?.coverArt).toBe(`so-${WEB_ID}`);
   });
 });
+
+// 2026-12-27:封面失效引用自愈。DB 里 cover_art 非空但文件不存在(如缓存目录迁移遗留)
+// 时,getCoverArt 不能再被「cover_art 非空」挡住,应触发按需补封面并覆盖写回。
+describe("getCoverArt 失效封面引用自愈", () => {
+  const STALE_SONG = "00000000-0000-4000-8000-000000000546";
+  const STALE_ALBUM = "00000000-0000-4000-8000-000000000547";
+  const STALE_ARTIST = "00000000-0000-4000-8000-000000000548";
+  beforeAll(() => {
+    const now = new Date().toISOString();
+    sqlite.prepare("DELETE FROM songs WHERE id = ?").run(STALE_SONG);
+    sqlite.prepare("DELETE FROM albums WHERE id = ?").run(STALE_ALBUM);
+    sqlite.prepare("DELETE FROM artists WHERE id = ?").run(STALE_ARTIST);
+    sqlite.prepare("INSERT INTO artists (id,name,album_count,created_at,updated_at) VALUES (?,?,?,?,?)")
+      .run(STALE_ARTIST, "失效封面歌手", 1, now, now);
+    sqlite.prepare("INSERT INTO albums (id,name,artist_id,artist,year,genre,cover_art,song_count,duration,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)")
+      .run(STALE_ALBUM, "失效封面专辑", STALE_ARTIST, "失效封面歌手", 0, "", null, 1, 180, now, now);
+    sqlite.prepare("INSERT INTO songs (id,title,artist,album,album_id,artist_id,duration,path,suffix,type,cover_art,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)")
+      .run(STALE_SONG, "失效封面歌", "失效封面歌手", "失效封面专辑", STALE_ALBUM, STALE_ARTIST, 180, "w:s:/a.flac", "flac", "webdav", "stale-ref.jpg", now, now);
+  });
+
+  it("so- 请求:cover_art 非空但文件失效 → 仍触发按需补封面", async () => {
+    vi.mocked(fetchCoverForSong).mockClear();
+    const res = await app.request(`/rest/getCoverArt?id=so-${STALE_SONG}&size=300&` + authQS("root"));
+    expect(res.status).toBe(200);
+    expect(fetchCoverForSong).toHaveBeenCalledTimes(1);
+  });
+
+  it("al- 请求:专辑无封面且回退到失效 song 引用 → 触发按需补封面", async () => {
+    vi.mocked(fetchCoverForSong).mockClear();
+    const res = await app.request(`/rest/getCoverArt?id=al-${STALE_ALBUM}&size=300&` + authQS("root"));
+    expect(res.status).toBe(200);
+    expect(fetchCoverForSong).toHaveBeenCalledTimes(1);
+  });
+});

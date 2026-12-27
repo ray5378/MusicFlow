@@ -147,6 +147,50 @@ describe("covers: 本地歌曲专辑封面兜底", () => {
   });
 });
 
+describe("covers: 失效封面引用自愈", () => {
+  it("cover_art 非空但文件已失效 → 视为无封面,重新走在线搜索并返回新引用", async () => {
+    clearCoverAttempt("cov-tail-stale");
+    H.resolveOk = false; // DB 有值但磁盘文件不存在
+    H.searchUrl = "https://example.com/fresh.jpg";
+    H.cacheReturns = "cov-tail-stale.jpg";
+    const song = { id: "cov-tail-stale", title: "失效封面歌", artist: "A", album: "AL", type: "web", coverArt: "cov-tail-stale-old.jpg" };
+    const ref = await fetchCoverForSong(song);
+    expect(ref).toBe("cov-tail-stale.jpg");
+    expect(H.searchCalls).toBe(1);
+  });
+
+  it("cover_art 非空且文件有效 → 直接返回,不触发在线搜索", async () => {
+    clearCoverAttempt("cov-tail-valid");
+    H.resolveOk = true;
+    H.searchCalls = 0;
+    const song = { id: "cov-tail-valid", title: "有效封面歌", artist: "A", album: "AL", type: "web", coverArt: "cov-tail-valid.jpg" };
+    const ref = await fetchCoverForSong(song);
+    expect(ref).toBe("cov-tail-valid.jpg");
+    expect(H.searchCalls).toBe(0);
+  });
+
+  it("prefetchCoverForSong:cover_art 非空但文件失效 → 播放时仍触发补封面并落库", async () => {
+    clearCoverAttempt("cov-tail-prefetch-stale");
+    H.resolveOk = false;
+    H.searchUrl = "https://example.com/fresh.jpg";
+    H.cacheReturns = "cov-tail-prefetch-stale.jpg";
+    H.searchCalls = 0;
+    const now = new Date().toISOString();
+    sqlite.prepare("INSERT OR REPLACE INTO songs (id,title,artist,album,duration,path,suffix,type,cover_art,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)")
+      .run("cov-tail-prefetch-stale", "失效封面歌", "A", "AL", 180, "w:s:/a.mp3", "flac", "webdav", "stale-old.jpg", now, now);
+    const song = { id: "cov-tail-prefetch-stale", title: "失效封面歌", artist: "A", album: "AL", type: "webdav", coverArt: "stale-old.jpg" };
+    prefetchCoverForSong(song);
+    for (let i = 0; i < 30; i++) {
+      await new Promise((r) => setTimeout(r, 5));
+      const row = db.select().from(songs).where(eq(songs.id, song.id)).get();
+      if (row?.coverArt === "cov-tail-prefetch-stale.jpg") break;
+    }
+    const row = db.select().from(songs).where(eq(songs.id, song.id)).get();
+    expect(row?.coverArt).toBe("cov-tail-prefetch-stale.jpg");
+    expect(H.searchCalls).toBe(1);
+  });
+});
+
 describe("covers: 失败收口", () => {
   it("searchCover 抛错 → 记尝试并返回 null(不冒泡)", async () => {
     H.searchThrows = true;

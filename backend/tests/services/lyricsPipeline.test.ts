@@ -11,6 +11,8 @@ import { eq } from "drizzle-orm";
 import { parseLrc } from "../../src/services/lyrics.js";
 // 2026-11-22:歌词要过「内容可用性」闸门（<3 行视为占位文本），假歌词统一补足行数。
 const L3 = (s: string) => s + "\n[00:10.00]second\n[00:20.00]third\n[00:30.00]fourth\n[00:40.00]fifth";
+/** 模拟 WebDAV sidecar 响应:readSidecarLrc 现按字节读取再探测编码,不再直接 res.text()。 */
+const lrcRes = (text: string) => ({ ok: true, status: 200, arrayBuffer: async () => Buffer.from(text, "utf8") } as any);
 
 
 const H = vi.hoisted(() => {
@@ -257,7 +259,7 @@ describe("fetchLrcForSong ② sidecar .lrc", () => {
 
   it("webdav(w:) 走同目录 URL,尾斜杠被去掉、不带凭据时不带 Authorization 头", async () => {
     seedSource("wsrc", { url: "http://webdav.local/music///" });
-    const fetchMock = vi.fn().mockResolvedValue({ ok: true, text: async () => L3("[00:11.00]WebDAV sidecar") } as any);
+    const fetchMock = vi.fn().mockResolvedValue(lrcRes(L3("[00:11.00]WebDAV sidecar")));
     vi.stubGlobal("fetch", fetchMock);
 
     const r = await fetchLrcForSong({ id: "s7", path: "w:wsrc:album/track.mp3", title: "T" } as any);
@@ -273,7 +275,7 @@ describe("fetchLrcForSong ② sidecar .lrc", () => {
 
   it("webdav(w:) 配了用户名密码 → 带 Basic 头", async () => {
     seedSource("wsrc2", { url: "http://webdav.local/music", username: "u1", password: "p1" });
-    const fetchMock = vi.fn().mockResolvedValue({ ok: true, text: async () => L3("[00:12.00]带凭据") } as any);
+    const fetchMock = vi.fn().mockResolvedValue(lrcRes(L3("[00:12.00]带凭据")));
     vi.stubGlobal("fetch", fetchMock);
 
     const r = await fetchLrcForSong({ id: "s8", path: "w:wsrc2:album/track.mp3", title: "T" } as any);
@@ -287,7 +289,7 @@ describe("fetchLrcForSong ② sidecar .lrc", () => {
 
   it("webdav(w:) 只填了用户名没密码 → 不带 Authorization 头", async () => {
     seedSource("wsrc3", { url: "http://webdav.local/music", username: "u1" });
-    const fetchMock = vi.fn().mockResolvedValue({ ok: true, text: async () => L3("[00:13.00]半凭据") } as any);
+    const fetchMock = vi.fn().mockResolvedValue(lrcRes(L3("[00:13.00]半凭据")));
     vi.stubGlobal("fetch", fetchMock);
 
     await fetchLrcForSong({ id: "s9", path: "w:wsrc3:album/track.mp3", title: "T" } as any);
@@ -330,6 +332,29 @@ describe("fetchLrcForSong ② sidecar .lrc", () => {
 
     const r = await fetchLrcForSong({ id: "s12", path: "w:wsrc6:album/track.mp3", title: "T" } as any);
     expect(r).toBe(L3("[00:14.00]provider"));
+    fetchMock.mockRestore();
+  });
+
+  it("webdav(w:) GBK/GB18030 编码的 sidecar 按字节探测解码,不再返回乱码", async () => {
+    seedSource("wsrc7", { url: "http://webdav.local/music" });
+    // 「不要慌太阳下山有月光」侧车 lrc 的真实编码形态:GBK 字节,按 UTF-8 解必失败。
+    const gbkHex =
+      "5b30303a30312e30305db2bbd2aabbc5ccabd1f4cfc2c9bdd3d0d4c2b9e20a" +
+      "5b30303a31302e30305db5dad2bbd0d0b8e8b4ca0a" +
+      "5b30303a32302e30305db5dab6fed0d0b8e8b4ca0a" +
+      "5b30303a33302e30305db5dac8fdd0d0b8e8b4ca0a" +
+      "5b30303a34302e30305db5dacbc4d0d0b8e8b4ca";
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      arrayBuffer: async () => Buffer.from(gbkHex, "hex"),
+    } as any);
+    vi.stubGlobal("fetch", fetchMock);
+
+    const r = await fetchLrcForSong({ id: "s13", path: "w:wsrc7:album/track.mp3", title: "不要慌太阳下山有月光" } as any);
+    expect(r).toContain("[00:01.00]不要慌太阳下山有月光");
+    expect(r).toContain("[00:10.00]第一行歌词");
+    expect(r).not.toContain("�");
     fetchMock.mockRestore();
   });
 });

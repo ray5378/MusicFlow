@@ -225,7 +225,11 @@ async function readSidecarLrc(song: SongRow): Promise<string | null> {
       const timeout = setTimeout(() => controller.abort(), 8000);
       try {
         const res = await fetch(url, { headers, signal: controller.signal });
-        if (res.ok || res.status === 206) return await res.text();
+        if (res.ok || res.status === 206) {
+          // 2026-12-27: WebDAV 侧车 .lrc 与本地/SMB 一样可能是 GBK/GB18030(如酷我/天琴导出的 lrc),
+          // 必须按字节解码再探测编码;直接 res.text() 会按 UTF-8 解成乱码。
+          return decodeLrcBytes(Buffer.from(await res.arrayBuffer()));
+        }
         // D21 修复:非 2xx/206(如 404)→ 记一条 debug,方便区分「没配到源」与「源上没有文件」。
         log.debug(`readSidecarLrc: sidecar 抓取未命中(status=${res.status} url=${url})`);
       } finally { clearTimeout(timeout); }

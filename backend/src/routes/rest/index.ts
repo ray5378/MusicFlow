@@ -3790,18 +3790,33 @@ restRoutes.get("/getCoverArt", permMiddleware(PERM.COVER_VIEW), async (c) => {
   if (id.startsWith("al-")) {
     const album = db.select().from(albums).where(eq(albums.id, id.slice(3))).get();
     let coverRef = album?.coverArt || null;
+    let fallbackSongId: string | null = null;
     if (!coverRef && album) {
       // Web/online albums store artwork on their songs; fall back to the first
       // song-with-cover so direct al-<id> requests aren't blank.
       // 这里是全链路封面的**唯一解析终点**:所有只给出 al-<id> 的调用方(专辑详情
       // 头部、曲目行、歌单曲目、播放历史)最终都在此取图,因此任何回退策略只需改
       // 这一处即可全站生效。空串 cover_art 必须排除,否则会选中拿不到文件的行。
-      const song = db.select({ coverArt: songs.coverArt }).from(songs)
+      const song = db.select({ id: songs.id, coverArt: songs.coverArt }).from(songs)
         .where(and(eq(songs.albumId, album.id), isNotNull(songs.coverArt), ne(songs.coverArt, "")))
         .limit(1).get();
       coverRef = song?.coverArt || null;
+      fallbackSongId = song?.id || null;
     }
     filePath = resolveCandidates(coverRef);
+    // 2026-12-27:回退引用的封面文件已失效(DB 有值但磁盘不存在)时视为缺失,
+    // 按需补封面并覆盖写回,避免 al- 请求永久停在占位图。
+    if (!filePath && album && coverRef) {
+      const candidate = (fallbackSongId
+        ? db.select().from(songs).where(eq(songs.id, fallbackSongId)).get()
+        : db.select().from(songs).where(eq(songs.albumId, album.id)).limit(1).get());
+      if (candidate) {
+        try {
+          const ref = await fetchCoverForSong(candidate as any, false);
+          if (ref) filePath = resolveCandidates(ref);
+        } catch { /* ignore */ }
+      }
+    }
   } else if (id.startsWith("so-") || rawSongId) {
     const song = db.select().from(songs).where(eq(songs.id, id.startsWith("so-") ? id.slice(3) : rawSongId!)).get();
     let coverRef: string | null = null;
@@ -3812,10 +3827,10 @@ restRoutes.get("/getCoverArt", permMiddleware(PERM.COVER_VIEW), async (c) => {
       coverRef = album?.coverArt || song.coverArt || null;
     } else coverRef = song?.coverArt || null;
     filePath = resolveCandidates(coverRef);
-    // 按需补封面(A):so- 直接请求歌曲封面、本地无文件、且歌曲本身没有
-    // cover_art 时,经 coverProvider 插件拉取(独立选源 cover.providerId)。
+    // 按需补封面(A):so- 直接请求歌曲封面、本地无文件时(含 cover_art 非空但
+    // 文件已失效的脏引用),经 coverProvider 插件拉取(独立选源 cover.providerId)。
     // 防风暴在 fetchCoverForSong 内(每首歌失败后短 TTL 不再自动重试)。
-    if (!filePath && song && !song.coverArt) {
+    if (!filePath && song) {
       try {
         const ref = await fetchCoverForSong(song as any, false);
         if (ref) filePath = resolveCandidates(ref);

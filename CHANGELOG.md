@@ -2,6 +2,14 @@
 
 本文件记录各版本的主要变更。版本号遵循语义化版本，仅在打 `vX.Y.Z` tag 时由 CI 构建并发布（产物：Docker 镜像）。
 
+## [5.5.2] - 2026-12-27
+
+### Fix WebDAV 侧车歌词 GBK 乱码 & 失效封面引用自愈
+
+- WebDAV 同目录 sidecar `.lrc` 改为按字节读取后走 `decodeLrcBytes`（UTF-8 → GB18030 探测解码），与本地/SMB 分支一致；此前直接 `res.text()` 按 UTF-8 解码 GBK 歌词（如酷我/天琴导出的 lrc）导致整首乱码。
+- 封面「失效引用」自愈：`fetchCoverForSong` / `prefetchCoverForSong` / `getCoverArt`（so- 与 al- 分支）在 `cover_art` 非空但 `resolveCoverFile(ref)` 找不到文件时视为无封面，重新走按需补封面并覆盖写回 DB；此前无条件信任非空字符串导致缓存目录迁移后遗留的封面永久显示占位图。
+- 新增 6 项单测覆盖 WebDAV GBK sidecar 解码与失效封面引用自愈路径。
+
 ## [5.5.1] - 2026-12-27
 
 ### Fix 歌单封面修复兜底覆盖长歌单
