@@ -32,7 +32,7 @@ export const prefetchManifest: PluginManifest = {
       min: 2,
       max: 5,
       default: 2,
-      help: "切歌时向前预取几首(至少 2 首,禁止设为 1)。范围 2-5,默认 2;预取首数越高越稳定,但内存占用会更多。",
+      help: "向前预取的曲目数量（2-5，默认 2）。调高可扩大预取缓冲、减少连续失效音源的起播等待，但增加内存与后台取流开销；调低则相反。",
     },
     {
       key: "concurrency",
@@ -41,7 +41,7 @@ export const prefetchManifest: PluginManifest = {
       min: 2,
       max: 5,
       default: 2,
-      help: "同时进行的预取任务数(至少 2 个,禁止设为 1)。范围 2-5,默认 2;之前实测设为 1 会导致卡在死链上。",
+      help: "预取并发上限（2-5，默认 2）。调高可并行准备多首、缩短预取耗时，但增加上游压力、带宽竞争与内存占用；调低可降低上游压力，但并发不足会串行排队，单个失效音源可能阻塞后续预取。",
     },
     {
       key: "budgetRatio",
@@ -82,11 +82,11 @@ export const prefetchManifest: PluginManifest = {
       fields: {
         lookahead: {
           label: "Prefetch lookahead",
-          help: "How many upcoming songs to prefetch (at least 2; 1 is not allowed). Range 2-5, default 2. Higher is more stable but uses more memory.",
+          help: "Number of upcoming tracks to prefetch (2-5, default 2). Higher: larger prefetch buffer and fewer startup waits on consecutive unavailable sources, at the cost of more memory and background fetching; lower: the opposite.",
         },
         concurrency: {
           label: "Prefetch concurrency",
-          help: "Concurrent prefetch tasks (at least 2; 1 is not allowed). Range 2-5, default 2. Setting it to 1 previously caused playback to get stuck on dead links.",
+          help: "Maximum concurrent prefetch tasks (2-5, default 2). Higher: parallel prefetch with shorter total time, but more upstream load, bandwidth contention (shared-bandwidth sources may slow each other), and memory; lower: less upstream load, but serial queuing lets an unavailable source block later prefetches.",
         },
         budgetRatio: {
           label: "Budget ratio",

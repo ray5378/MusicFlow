@@ -62,8 +62,14 @@ describe("core-prefetch manifest 与默认配置", () => {
     expect(byKey.concurrency.max).toBe(5);
     expect(byKey.entryTtlSec.min).toBe(1800);
     expect(byKey.entryTtlSec.max).toBe(7200);
-    expect(byKey.lookahead.help).toContain("内存占用");
-    expect(byKey.concurrency.help).toContain("死链");
+    expect(byKey.lookahead.help).toContain("预取缓冲");
+    expect(byKey.lookahead.help).toContain("调高");
+    expect(byKey.lookahead.help).toContain("调低");
+    expect(byKey.concurrency.help).toContain("带宽竞争");
+    expect(byKey.concurrency.help).toContain("失效音源");
+    expect(byKey.lookahead.help).not.toContain("禁止");
+    expect(byKey.concurrency.help).not.toContain("禁止");
+    expect(byKey.concurrency.help).not.toContain("1/1");
     expect(prefetchManifest.i18n?.en?.fields).toBeTruthy();
   });
 

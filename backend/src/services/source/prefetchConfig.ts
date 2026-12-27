@@ -27,9 +27,9 @@ import {
 export const PREFETCH_SETTINGS_KEY = "prefetch.settings";
 
 export interface PrefetchSettings {
-  /** 向前预取几首(队列下一首起,范围 2-5;越高越稳定,但内存占用更多)。 */
+  /** 向前预取曲目数（2-5）：调高扩大缓冲、减少连续失效音源等待，但增加内存与取流开销；调低反之。 */
   lookahead: number;
-  /** 预取并发上限(范围 2-5;禁止设为 1——之前实测设为 1 会卡在死链上)。 */
+  /** 预取并发上限（2-5）：调高并行多首、缩短耗时，但增加上游压力、带宽竞争与内存占用；调低降低压力，但串行排队时失效音源会阻塞后续预取。 */
   concurrency: number;
   /** 预算闸门系数:在途 + 预估 > 全局预算 × 本系数 ⇒ 放弃(给正在播的那条留份额)。 */
   budgetRatio: number;
@@ -59,7 +59,9 @@ interface NumSpec {
 export const PREFETCH_NUM_SPECS: Record<string, NumSpec> = {
   // 2026-12-16 用户拍板 2→1；2026-12-27 实测 240 后用户拍板恢复为 2/2
   // （1/1 串行时坏曲独占单通道，连续 10 首出现 11'52"/6'08" 长等待；2/2 后 10/10 命中内存预取）。
-  // 2026-12-27 用户再次拍板:两项都禁止设为 1,可设置范围 2-5;预取首数越高越稳定但内存占用更多。
+  // 2026-12-27 用户拍板:两项可设置范围 2-5(下限由 clamp 约束)。
+  // lookahead 调高扩大预取缓冲、减少连续失效音源等待,但增加内存与取流开销;调低反之。
+  // concurrency 调高并行多首、缩短耗时,但增加上游压力、带宽竞争与内存;调低降低压力,但串行排队时失效音源会阻塞后续预取。
   lookahead: { min: 2, max: 5, def: 2, int: true },
   concurrency: { min: 2, max: 5, def: 2, int: true },
   budgetRatio: { min: 0.1, max: 1, def: 0.5 },
