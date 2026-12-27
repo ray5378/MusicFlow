@@ -121,6 +121,8 @@ describe("toCandidateQuality / probeLocalFile", () => {
     expect(q.sampleRateHz).toBe(44100);
     expect(q.bytes).toBe(1234); // 显式传入优先
     expect(q.encoder).toBe(m.encoder);
+    // 未显式传入 bytes 时回落探针自身大小
+    expect(toCandidateQuality(m).bytes).toBe(m.bytes);
   }, TIMEOUT.timeout);
 
   it("probeLocalFile 直接给 CandidateQuality(设计稿 §3.2 形态)", async () => {
@@ -165,5 +167,19 @@ describe("normalizeContainer", () => {
     // 无扩展名时回落 container / codec 推断
     expect(normalizeContainer("/x/noext", "MPEG", "")).toBe("mp3");
     expect(normalizeContainer("/x/noext", "", "FLAC")).toBe("flac");
+  });
+
+  it("非标准 container 字符串按包含关系兜底，再回落 codec 与原始值", () => {
+    expect(normalizeContainer("/x/unknown", "MPEG Layer 3", "")).toBe("mp3");
+    expect(normalizeContainer("/x/unknown", "FLAC-ish", "")).toBe("flac");
+    expect(normalizeContainer("/x/unknown", "Ogg Vorbis", "")).toBe("ogg");
+    expect(normalizeContainer("/x/unknown", "Opus stream", "")).toBe("opus");
+    expect(normalizeContainer("/x/unknown", "WAVE PCM", "")).toBe("wav");
+    expect(normalizeContainer("/x/unknown", "AIFF-C", "")).toBe("aiff");
+    expect(normalizeContainer("/x/unknown", "", "MPEG 1 Layer 3")).toBe("mp3");
+    expect(normalizeContainer("/x/unknown", "", "FLAC")).toBe("flac");
+    expect(normalizeContainer("/x/unknown", "weird-container", "")).toBe("weird-container");
+    expect(normalizeContainer("/x/unknown", "", "")).toBeUndefined();
+    expect(normalizeContainer("", "", "")).toBeUndefined();
   });
 });

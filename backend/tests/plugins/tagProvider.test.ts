@@ -20,8 +20,10 @@
 //      时，用「去尾部 ` - xxx`」的变体参与**精确相等**判定（非模糊匹配）。
 //   8. **简繁字形归一**（同上）：匹配比较侧统一折算到简体，避免「平台繁体登记 vs DB 简体」
 //      造成的恒不匹配；写入侧字形不受影响（仍由 tagWriter 的 applyTagsVariant 决定）。
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { __resetTagProviderMemo, __resetTagProviderQueue, scoreTagCandidate, tagProviderPlugin } from "../../src/services/plugin/tagProvider.js";
+import { sqlite } from "../../src/db/index.js";
+import { aliasNorm } from "../../src/services/artistAlias.js";
 import { needsAlbumConsensus } from "../../src/services/source/tagRecovery.js";
 import type { LyricSongInput } from "../../src/plugins/types.js";
 
@@ -2066,5 +2068,151 @@ describe("tag-provider — 专辑共识复用全平台候选(F5)", () => {
     const cons = await tagProviderPlugin.searchAlbumConsensus!(host, SONG);
     expect(cons?.album).toBe("周杰伦的床边故事");
     expect(searchCalls()).toBe(before); // 复用 all: 缓存,无新增搜索请求
+  });
+});
+
+// ==================== D6：歌手别名关键词兜底（artist_alias 表） ====================
+describe("tag-provider — 歌手别名关键词兜底(D6)", () => {
+  const ALIAS = "Jay Chou";
+  const ALIAS_NORM = aliasNorm(ALIAS);
+  const CANON = "周杰伦";
+  const CANON_NORM = aliasNorm(CANON);
+
+  const WEAK_QQ = {
+    code: 0,
+    data: {
+      song: {
+        list: [
+          {
+            mid: "003weak000001",
+            title: "告白气球",
+            singer: [{ mid: "000other00001", name: "群星" }],
+            album: { mid: "000otheralbum1", name: "大合辑" },
+            interval: 215,
+          },
+        ],
+      },
+    },
+  };
+  const RELAXED_QQ = {
+    code: 0,
+    data: {
+      song: {
+        list: [
+          {
+            mid: "003OUlho2HcRHC",
+            title: "告白气球",
+            singer: [{ mid: "0025NhlN2yWrP4", name: "周杰伦" }],
+            album: { mid: "000MkMni19ClKG", name: "周杰伦的床边故事" },
+            interval: 225, // 与本地 215s 差 10s：超严格 5s，落在放宽 15s 内
+          },
+        ],
+      },
+    },
+  };
+
+  beforeAll(() => {
+    sqlite
+      .prepare(
+        "INSERT OR REPLACE INTO artist_alias (alias, alias_norm, canonical, canonical_norm, kind, source, updated_at) VALUES (?,?,?,?,?,?,?)",
+      )
+      .run(ALIAS, ALIAS_NORM, CANON, CANON_NORM, "alias", "test", "");
+  });
+  afterAll(() => {
+    sqlite
+      .prepare("DELETE FROM artist_alias WHERE alias_norm=? AND canonical_norm=?")
+      .run(ALIAS_NORM, CANON_NORM);
+  });
+
+  /** 按「解码后的 URL 是否含别名关键词」分派主/别名两轮响应。 */
+  function aliasHost(opts: {
+    alias?: Record<string, unknown>;
+    statusFor?: (url: string) => number | undefined;
+  }): any {
+    const calls: string[] = [];
+    return {
+      calls,
+      http: async (url: string, init: any = {}) => {
+        calls.push(url);
+        const status = opts.statusFor?.(url);
+        if (status !== undefined) return { ok: status >= 200 && status < 300, status, text: async () => "" };
+        // 网易云的关键词在 POST body（s=...），QQ/酷狗/酷我在 URL；两处都要解码判定。
+        let decoded = url + " " + String(init?.body || "");
+        try { decoded = decodeURIComponent(decoded); } catch { /* 保留原串 */ }
+        const bucket = decoded.includes(ALIAS) ? (opts.alias ?? {}) : {};
+        let body: unknown = {};
+        if (url.includes(F_QQ_SEARCH)) body = bucket.qq ?? SEARCH_EMPTY;
+        else if (url.includes(F_NS_SEARCH)) body = bucket.ns ?? { code: 200, result: { songs: [] } };
+        else if (url.includes(F_KG_SEARCH)) body = bucket.kg ?? { data: { lists: [] } };
+        else if (url.includes(F_KW_SEARCH)) body = bucket.kw ?? { abslist: [] };
+        else if (url.includes(F_QQ_DETAIL)) body = detailJson({ withInfoGenre: true });
+        else if (url.includes(F_NS_DETAIL)) body = NS_DETAIL;
+        else if (url.includes(F_NS_LYRIC)) body = NS_LYRIC;
+        return { ok: true, status: 200, text: async () => JSON.stringify(body) };
+      },
+    };
+  }
+
+  it("主关键词全平台无候选 → 用别名关键词补搜 QQ 强命中", async () => {
+    const host = aliasHost({ alias: { qq: SEARCH } });
+    const meta = await tagProviderPlugin.searchMetadata(host, SONG);
+    expect(meta?.platform).toBe("qq");
+    expect(meta?.album).toBe("周杰伦的床边故事");
+    expect(host.calls).toContain(qqKwUrl("告白气球 Jay Chou"));
+  });
+
+  it("别名强命中但 QQ 详情失败 → resolveAll 走别名全平台候选兜底", async () => {
+    const host = aliasHost({
+      alias: { qq: SEARCH, ns: NS_SEARCH },
+      statusFor: (u) => (u.includes(F_QQ_DETAIL) ? 503 : undefined),
+    });
+    const meta = await tagProviderPlugin.searchMetadata(host, SONG);
+    expect(meta?.platform).toBe("netease");
+    expect(host.calls).toContain(qqKwUrl("告白气球 Jay Chou"));
+  });
+
+  it("别名关键词仅得弱候选 → 全平台候选补齐", async () => {
+    const host = aliasHost({ alias: { qq: WEAK_QQ, ns: NS_SEARCH } });
+    const meta = await tagProviderPlugin.searchMetadata(host, SONG);
+    expect(meta).toBeTruthy();
+    expect(host.calls).toContain(qqKwUrl("告白气球 Jay Chou"));
+  });
+
+  it("别名关键词严格层时长不通过 → 放宽层精确标题+歌手命中", async () => {
+    const host = aliasHost({ alias: { qq: RELAXED_QQ } });
+    const meta = await tagProviderPlugin.searchMetadata(host, SONG);
+    expect(meta?.platform).toBe("qq");
+    expect(host.calls).toContain(qqKwUrl("告白气球 Jay Chou"));
+  });
+
+  it("专辑共识：主关键词无共识 → 别名四平台补搜；宽松层候选也能贡献专辑", async () => {
+    const kgRelaxed = {
+      data: {
+        lists: [
+          {
+            FileHash: "HASH_RELAXED",
+            SongName: "告白气球",
+            SingerName: "周杰伦",
+            AlbumName: "周杰伦的床边故事",
+            Duration: 225,
+          },
+        ],
+      },
+    };
+    const host = aliasHost({
+      alias: { qq: SEARCH, ns: NS_SEARCH, kg: kgRelaxed, kw: KW_TEXT },
+    });
+    const cons = await tagProviderPlugin.searchAlbumConsensus!(host, SONG);
+    expect(cons?.album).toBe("周杰伦的床边故事");
+    expect(host.calls).toContain(qqKwUrl("告白气球 Jay Chou"));
+  });
+
+  it("酷我搜索 HTTP 404/500 → requestText 软失败且不把瞬时错误当干净空结果", async () => {
+    for (const status of [404, 500]) {
+      __resetTagProviderMemo();
+      const host = aliasHost({ statusFor: (u) => (u.includes(F_KW_SEARCH) ? status : undefined) });
+      expect(await tagProviderPlugin.searchMetadata(host, SONG)).toBeNull();
+      expect(host.calls.some((u: string) => u.includes(F_KW_SEARCH))).toBe(true);
+    }
   });
 });

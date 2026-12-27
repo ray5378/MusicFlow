@@ -320,3 +320,35 @@ describe("fetchCandidates 粗筛 LIMIT 截断排序", () => {
     }
   });
 });
+
+describe("fetchCandidates 粗筛空标题与标点归一化分支", () => {
+  it("空标题 query 跳过；带标点标题额外用归一化形式粗筛", () => {
+    insertSong({
+      id: "exs-norm1",
+      title: "夜曲 (Live)",
+      path: "l:exs-src:/n1.mp3",
+      artist: "周杰伦",
+      duration: 226,
+      bitRate: 320,
+    });
+    try {
+      const m = findExistingPlayableBatch(
+        [{ id: "empty", title: "   " }, { id: "q", title: "夜曲 (Live)" }],
+        10,
+      );
+      expect(m.get("empty")).toBeNull();
+      expect(m.get("q")?.songId).toBe("exs-norm1");
+    } finally {
+      sqlite.prepare("DELETE FROM songs WHERE id = 'exs-norm1'").run();
+    }
+  });
+
+  it("非字符串 path 忽略；s: 前缀行识别为 smb", () => {
+    const rows = [
+      R({ id: "exs-nopath", title: "无路径曲", path: undefined as any }),
+      R({ id: "exs-smb", title: "SMB曲", path: "s:src:/x.mp3" }),
+    ];
+    expect(findExistingPlayable({ title: "无路径曲" }, 3, rows)).toBeNull();
+    expect(findExistingPlayable({ title: "SMB曲" }, 3, rows)?.kind).toBe("smb");
+  });
+});

@@ -4,6 +4,7 @@ import {
   classifyTier,
   effectiveBitrateKbps,
   isFakeLossless,
+  losslessMinEffBitrate,
   meetsFloor,
   rankCandidates,
   scoreCandidate,
@@ -724,5 +725,30 @@ describe("DEFAULT_QUALITY_CONFIG — 兜底门槛（2026-10-10 默认调整）",
     });
     expect(classifyTier(c.probed!)).toBe("320");
     expect(meetsFloor(c, cfgOf())).toEqual({ ok: true });
+  });
+});
+
+describe("quality — 空值与边界分支", () => {
+  it("losslessMinEffBitrate 容器缺省走压缩无损下限", () => {
+    expect(losslessMinEffBitrate(undefined as any)).toBe(
+      DEFAULT_QUALITY_CONFIG.fakeLosslessMinEffBitrate,
+    );
+  });
+
+  it("isFakeLossless：无质量信息 / 非无损容器 / 无有效比特率", () => {
+    expect(isFakeLossless(mk(), cfgOf()).reason).toContain("无质量信息");
+    expect(isFakeLossless(mk({ declared: { container: "mp3", bitrateKbps: 320 } }), cfgOf()).reason).toContain("非无损容器");
+    expect(isFakeLossless(mk({ declared: { container: "flac" } }), cfgOf()).reason).toContain("无有效比特率");
+  });
+
+  it("scoreCandidate / meetsFloor / rankCandidates：sourceRank 与标题版本边界", () => {
+    const noRank = { ...mk({ title: "Song (Live)" }), sourceRank: undefined } as any;
+    expect(scoreCandidate(noRank, cfgOf({ preferStudioVersion: true }))).toBeLessThan(
+      scoreCandidate({ ...noRank, title: "Song" }, cfgOf({ preferStudioVersion: true })),
+    );
+    expect(
+      meetsFloor(mk({ declared: { container: "flac", bitrateKbps: 900, sampleRateHz: 44100, durationSec: 240 } }), cfgOf({ qualityFloor: "lossless" })).ok,
+    ).toBe(true);
+    expect(rankCandidates([noRank], cfgOf())).toHaveLength(1);
   });
 });

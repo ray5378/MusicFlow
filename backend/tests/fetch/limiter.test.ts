@@ -223,4 +223,12 @@ describe("HostLimiter", () => {
     held();
     await expect(p2).resolves.toBe("next");
   });
+
+  it("进入 run 时 signal 已 abort → 直接 reject(AbortError)，不创建泳道", async () => {
+    const hl = new HostLimiter(1, 0);
+    await expect(
+      hl.run("h", async () => "never", AbortSignal.abort()),
+    ).rejects.toBeInstanceOf(AbortError);
+    expect(hl.hostCount).toBe(0);
+  });
 });

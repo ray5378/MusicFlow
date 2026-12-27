@@ -146,3 +146,14 @@ describe("readHead 头部读取", () => {
     expect(head.equals(Buffer.alloc(4, 7))).toBe(true);
   });
 });
+
+describe("sniffMagic — MPEG 帧头保留值严格拒绝", () => {
+  it("合法裸帧头认作 mp3；同步/码率保留值一律判 unknown（fail-closed）", () => {
+    expect(sniffMagic(Buffer.from([0xff, 0xfb, 0x90, 0x00]))).toEqual({ kind: "mp3", audio: true });
+    expect(sniffMagic(Buffer.from([0xff, 0x1b, 0x90, 0x00])).kind).toBe("unknown"); // 同步位不全
+    expect(sniffMagic(Buffer.from([0xff, 0xfb, 0x00, 0x00])).kind).toBe("unknown"); // free format 码率索引 0
+    expect(sniffMagic(Buffer.from([0xff, 0xfb, 0xf0, 0x00])).kind).toBe("unknown"); // 非法码率索引 15
+    expect(sniffMagic(Buffer.from([0xff, 0xea, 0x90, 0x00])).kind).toBe("unknown"); // version 保留值 1
+    expect(sniffMagic(Buffer.from([0xff, 0xf9, 0x90, 0x00])).kind).toBe("unknown"); // layer 保留值 0
+  });
+});

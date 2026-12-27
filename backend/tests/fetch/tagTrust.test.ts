@@ -1,5 +1,6 @@
 import { describe, it, expect } from "vitest";
 import {
+  artistTokens,
   albumIsPlaceholder,
   containsClose,
   isPlaceholderAlbum,
@@ -185,5 +186,39 @@ describe("tagTrust — 封面 selfMeta 与同源分支", () => {
     expect(isPlaceholderAlbum("")).toBe(true);
     expect(writableAlbum({ dbAlbum: "  ", metaAlbum: "  ", title: "t" })).toBeNull();
     expect(writableAlbum({ dbAlbum: "专辑", metaAlbum: "", title: "t" })).toBe("专辑");
+  });
+});
+
+describe("tagTrust — 空值与拒绝分支", () => {
+  it("纯函数对 null/undefined 输入安全返回，不抛错", () => {
+    expect(normKey(undefined)).toBe("");
+    expect(artistTokens(undefined)).toEqual([]);
+    expect(nameCloseMatch(undefined, "叶倩文")).toBe(false);
+    expect(nameCloseMatch("叶倩文", undefined)).toBe(false);
+    expect(containsClose(undefined, "叶倩文")).toBe(false);
+    expect(containsClose("叶倩文 Sally Yeh", undefined)).toBe(false);
+    expect(containsClose("叶倩文(Sally Yeh)", "叶蒨文")).toBe(true); // 异体字近似包含
+    expect(containsClose("叶倩文", "ab")).toBe(false); // needle 过短不做窗口近似
+    expect(isPlaceholderAlbum(undefined)).toBe(true);
+    expect(albumIsPlaceholder(undefined, "歌")).toBe(true);
+    expect(albumIsPlaceholder("专辑", undefined)).toBe(false);
+    expect(writableAlbum({})).toBeNull();
+  });
+
+  it("selfMeta 外置来源拒图；歌手/专辑不一致与本曲专辑未知均拒，单曲名放行", () => {
+    expect(coverAllowed({ selfMeta: true, builtinCover: false, coverProvider: "ext" }).allowed).toBe(false);
+    expect(coverAllowed({ selfMeta: true, builtinCover: true }).allowed).toBe(true);
+    expect(
+      coverAllowed({ title: "歌", artist: "周杰伦", metaArtist: "其他歌手", dbAlbum: "专辑A", metaAlbum: "专辑A" }).allowed,
+    ).toBe(false);
+    expect(
+      coverAllowed({ title: "歌", artist: "周杰伦", metaArtist: "周杰伦", dbAlbum: "专辑A", metaAlbum: "专辑B" }).allowed,
+    ).toBe(false);
+    expect(
+      coverAllowed({ title: "歌", artist: "周杰伦", metaArtist: "周杰伦", dbAlbum: "", metaAlbum: "歌" }).allowed,
+    ).toBe(true);
+    expect(
+      coverAllowed({ title: "歌", artist: "周杰伦", metaArtist: "周杰伦", dbAlbum: "", metaAlbum: "别的专辑" }).allowed,
+    ).toBe(false);
   });
 });
