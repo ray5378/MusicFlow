@@ -200,6 +200,9 @@ function qqRequestJson(host: PluginHost, url: string, init: any = {}): Promise<a
 const MEMO_TTL_MS = 180_000;
 const MEMO_MAX = 2000;
 const memo = new Map<string, { at: number; val: unknown }>();
+// 同曲在途 resolveBest 去重：封面/歌词/元数据并发调用时共享同一次搜索，
+// 避免重复占用 QQ 串行节流队列（并发抢队列会把歌词请求顶到 10s 单源预算）。
+const inflightBest = new Map<string, Promise<MatchResult | null>>();
 
 function memoGet<T>(key: string): T | undefined {
   const hit = memo.get(key);
@@ -250,6 +253,7 @@ function negSet(key: string, transient: boolean): void {
 export function __resetTagProviderMemo(): void {
   memo.clear();
   negMemo.clear();
+  inflightBest.clear();
   netFailureSeq = 0;
 }
 
@@ -1118,16 +1122,33 @@ function resolveKey(song: LyricSongInput): string {
   return `${normalizeText(song?.title)}|${normalizeText(song?.artist)}|${Number(song?.duration) || 0}`;
 }
 
-/** 最优匹配(缓存):QQ 强命中即收口;否则四平台并搜索后按评分取最优。 */
+/** 最优匹配(缓存 + 在途去重):QQ 强命中即收口;否则四平台并搜索后按评分取最优。 */
 async function resolveBest(host: PluginHost, song: LyricSongInput): Promise<MatchResult | null> {
   const title = cleanPlatformText(song?.title);
   if (!title) return null;
-  const artist = isArtistPlaceholder(song?.artist) ? "" : cleanPlatformText(song?.artist);
 
   const key = `best:${resolveKey(song)}`;
   if (negGet(key)) return null; // F3:短 TTL 负缓存命中(避免三能力/重复调用反复搜上游)
   const cached = memoGet<MatchResult>(key);
   if (cached) return cached;
+  // 在途去重：并发调用（如封面+歌词）共享同一次搜索，不再各自入 QQ 串行队列。
+  const pending = inflightBest.get(key);
+  if (pending) return pending;
+
+  const p = resolveBestUncached(host, song, title, key).finally(() => {
+    if (inflightBest.get(key) === p) inflightBest.delete(key);
+  });
+  inflightBest.set(key, p);
+  return p;
+}
+
+async function resolveBestUncached(
+  host: PluginHost,
+  song: LyricSongInput,
+  title: string,
+  key: string,
+): Promise<MatchResult | null> {
+  const artist = isArtistPlaceholder(song?.artist) ? "" : cleanPlatformText(song?.artist);
   const failSeq0 = netFailureSeq;
 
   const qq = await qqSearch(host, title, artist);

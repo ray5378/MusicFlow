@@ -1679,8 +1679,10 @@ restRoutes.get("/getLyrics", permMiddleware(PERM.LYRICS_VIEW), async (c) => {
       || db.select().from(songs).where(eq(songs.title, title)).get();
   }
   if (!song) return c.json(ok({ lyrics: { artist, title, value: "" } }));
-  prefetchCoverForSong(song as any);
   const lines = await getLyricsForSongId(song.id);
+  // 歌词取完后再触发封面预取：避免封面搜索与歌词搜索并发抢占 tag-provider 的 QQ 串行队列，
+  // 且封面搜索可复用歌词刚写入的搜索 memo（不再重复打上游）。
+  prefetchCoverForSong(song as any);
   const value = lines ? lines.map(l => `[${fmtLrcTime(l.time)}]${l.text}`).join("\n") : "";
   return c.json(ok({ lyrics: { artist, title, value } }));
 });
@@ -1690,8 +1692,10 @@ restRoutes.get("/getLyricsBySongId", permMiddleware(PERM.LYRICS_VIEW), async (c)
   const song = db.select().from(songs).where(eq(songs.id, id)).get();
   let lines = null;
   if (song) {
-    prefetchCoverForSong(song as any);
     lines = await getLyricsForSong(song as any);
+    // 歌词取完后再触发封面预取：避免封面搜索与歌词搜索并发抢占 tag-provider 的 QQ 串行队列，
+    // 且封面搜索可复用歌词刚写入的搜索 memo（不再重复打上游）。
+    prefetchCoverForSong(song as any);
   } else if (id.startsWith("remote:")) {
     // 远程未入库歌曲(web 端 remote:<provider>:<source>:<rid> 直放,无 DB 行):用请求
     // 里的曲目字段现场构造虚拟 web 歌曲,复用同一条在线歌词管线(lyricProvider 搜索 /

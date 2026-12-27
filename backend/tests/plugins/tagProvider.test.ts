@@ -409,6 +409,20 @@ describe("tag-provider — 同曲多能力往返去重", () => {
     await tagProviderPlugin.searchMetadata(host, { title: "告白气球", duration: 215 }); // 关键词「告白气球」
     expect(host.calls.filter((u: string) => u.includes("search_for_qq_cp")).length).toBe(2);
   });
+
+  it("同曲并发调用（歌词 + 封面）共享在途 resolveBest：QQ 搜索只打一次", async () => {
+    const host = makeHost();
+    const [lyric, cover] = await Promise.all([
+      tagProviderPlugin.searchLyrics(host, SONG),
+      tagProviderPlugin.searchCover(host, SONG),
+    ]);
+    expect(lyric?.lrc).toContain("[ti:告白气球]");
+    expect(cover?.url).toContain("000MkMni19ClKG");
+    // 并发时两能力共享同一次 resolveBest（1 次搜索），之后各自取歌词/详情（各 1 次）。
+    expect(host.calls.filter((u: string) => u.includes("search_for_qq_cp")).length).toBe(1);
+    expect(detailCalls(host)).toBe(1);
+    expect(host.calls.filter((u: string) => u.includes("lyric/fcgi-bin")).length).toBe(1);
+  });
 });
 
 // ---------- QQ 侧请求限流（防封 IP，2026-10-17 产品要求）----------
