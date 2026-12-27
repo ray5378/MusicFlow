@@ -309,6 +309,14 @@
             <span v-if="pluginRefreshResult" class="test-result" :class="{ ok: pluginRefreshResult.success }">{{ pluginRefreshResult.message }}</span>
             <span class="field-hint">{{ t('admin.plugins.cleanupHint') }}</span>
           </el-form-item>
+
+          <el-form-item v-if="isCoverRepairPlugin(editing)">
+            <el-button type="primary" plain :loading="refreshingPlugin" @click="refreshPlugin">
+              {{ t('admin.plugins.coverRepairNow') }}
+            </el-button>
+            <span v-if="pluginRefreshResult" class="test-result" :class="{ ok: pluginRefreshResult.success }">{{ pluginRefreshResult.message }}</span>
+            <span class="field-hint">{{ t('admin.plugins.coverRepairHint') }}</span>
+          </el-form-item>
         </el-form>
       </div>
 
@@ -648,7 +656,8 @@ const showOperationSection = computed<boolean>(() =>
     isSourcePlugin(editing.value) ||
     hasWebRotation.value ||
     isRecommenderPlugin(editing.value) ||
-    isCleanupPlugin(editing.value)
+    isCleanupPlugin(editing.value) ||
+    isCoverRepairPlugin(editing.value)
   ),
 );
 
@@ -685,6 +694,11 @@ function isRecommenderPlugin(plugin: any): boolean {
 /** 歌单清理类插件:支持手动触发清理。 */
 function isCleanupPlugin(plugin: any): boolean {
   return (parseManifest(plugin).capabilities || []).includes("playlistCleanup");
+}
+
+/** 歌单封面修复类插件:支持手动触发修复。 */
+function isCoverRepairPlugin(plugin: any): boolean {
+  return (parseManifest(plugin).capabilities || []).includes("playlistCoverRepair");
 }
 
 /** 插件是否配置了 keywords 字段(关键词搜索导入)。 */
@@ -753,6 +767,16 @@ async function refreshPlugin() {
       });
     } catch { return; }
   }
+  // 歌单封面修复会批量改歌单封面,先二次确认(说明会先原来源重取、取不到随机兜底)。
+  if (isCoverRepairPlugin(editing.value)) {
+    try {
+      await ElMessageBox.confirm(t("admin.plugins.coverRepairConfirm"), t("admin.plugins.coverRepairNow"), {
+        type: "warning",
+        confirmButtonText: t("common.confirm"),
+        cancelButtonText: t("common.cancel"),
+      });
+    } catch { return; }
+  }
   const pluginId = editing.value.id;
   refreshingPlugin.value = true;
   pluginRefreshResult.value = null;
@@ -773,7 +797,8 @@ async function refreshPlugin() {
     // 轮询任务状态(每 2s,上限 6 分钟;超过则提示仍在后台运行)
     let elapsed = 0;
     const POLL_MS = 2000;
-    const MAX_POLL_MS = 360000;
+    // 歌单封面修复需逐个查原来源(数千个歌单),轮询上限放宽到 30 分钟;其余插件维持 6 分钟。
+    const MAX_POLL_MS = isCoverRepairPlugin(editing.value) ? 1800000 : 360000;
     const poll = async () => {
       try {
         const st = await api.get(`/rest/api/v1/plugins/${pluginId}/job`, { timeout: 10000 });
@@ -873,6 +898,7 @@ const CAP_LABELS: Record<string, string> = {
   playlistSync: t('admin.plugins.cap.playlistSync'),
   autoMatch: t('admin.plugins.cap.autoMatch'),
   playlistCleanup: t('admin.plugins.cap.playlistCleanup'),
+  playlistCoverRepair: t('admin.plugins.cap.playlistCoverRepair'),
   lyricProvider: t('admin.plugins.cap.lyricProvider'),
   coverProvider: t('admin.plugins.cap.coverProvider'),
   metadataProvider: t('admin.plugins.cap.metadataProvider'),
@@ -924,6 +950,7 @@ const CAP_DOCS: Record<string, string> = {
   playlistSync: t('admin.plugins.capDoc.playlistSync'),
   autoMatch: t('admin.plugins.capDoc.autoMatch'),
   playlistCleanup: t('admin.plugins.capDoc.playlistCleanup'),
+  playlistCoverRepair: t('admin.plugins.capDoc.playlistCoverRepair'),
   lyricProvider: t('admin.plugins.capDoc.lyricProvider'),
   coverProvider: t('admin.plugins.capDoc.coverProvider'),
   metadataProvider: t('admin.plugins.capDoc.metadataProvider'),

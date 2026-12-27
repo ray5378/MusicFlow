@@ -93,6 +93,35 @@ export async function fetchQQToplist(id: string): Promise<ImportedPlaylistShape>
 
 // ---------- Plugin ----------
 
+function normalizeCoverUrl(raw: unknown): string | null {
+  if (typeof raw !== "string" || !raw.trim()) return null;
+  const s = raw.trim();
+  if (/^https?:\/\//i.test(s)) return s;
+  if (s.startsWith("//")) return "https:" + s;
+  return null;
+}
+
+/** 轻量只取 QQ 歌单封面(单次接口请求,不拉整份曲目)。供歌单封面修复复用。 */
+export async function fetchQQPlaylistCover(id: string): Promise<string | null> {
+  const api = "https://c.y.qq.com/qzone/fcg-bin/fcg_ucc_getcdinfo_byids_cp.fcg";
+  const params = new URLSearchParams({
+    type: "1", json: "1", utf8: "1", onlysong: "1", disstid: id, format: "json",
+    g_tk: "5381", loginUin: "0", hostUin: "0", inCharset: "utf8", outCharset: "utf-8",
+    notice: "0", platform: "yqq.json", needNewCode: "0",
+  });
+  const data = await fetchJson(`${api}?${params}`, { Referer: "https://y.qq.com/" });
+  return normalizeCoverUrl(data?.cdlist?.[0]?.logo);
+}
+
+/** 轻量只取 QQ 官方榜单封面(单次接口请求)。供歌单封面修复复用。 */
+export async function fetchQQToplistCover(id: string): Promise<string | null> {
+  const api = "https://c.y.qq.com/v8/fcg-bin/fcg_v8_toplist_cp.fcg";
+  const params = new URLSearchParams({ tpl: "3", page: "detail", type: "top", topid: id, format: "json" });
+  const data = await fetchJson(`${api}?${params}`, { Referer: "https://y.qq.com/" });
+  const info = data?.topinfo;
+  return normalizeCoverUrl(info?.pic_v12 || info?.pic);
+}
+
 const QQ_URL_RE = /y\.qq\.com|i2\.y\.qq\.com|c\.y\.qq\.com|qq\.com.*playlist/i;
 
 export const qqImporterManifest: PluginManifest = {
@@ -168,5 +197,17 @@ export const qqImporter: ImporterPlugin = {
     const id = extractQQPlaylistId(resolved);
     if (!id) throw new Error("无法从链接中识别 QQ 歌单 ID");
     return fetchQQPlaylist(id);
+  },
+  async fetchCover(url: string): Promise<string | null> {
+    try {
+      const resolved = await resolveQQShortLink(url.trim());
+      const topid = extractQQToplistId(resolved);
+      if (topid) return await fetchQQToplistCover(topid);
+      const id = extractQQPlaylistId(resolved);
+      if (!id) return null;
+      return await fetchQQPlaylistCover(id);
+    } catch {
+      return null;
+    }
   },
 };

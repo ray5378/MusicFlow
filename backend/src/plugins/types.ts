@@ -62,6 +62,8 @@ export const PLUGIN_CAPABILITIES = [
   "autoMatch", // match unmatched playlist entries against an online source
   // ---- cleanup plugins ----
   "playlistCleanup", // 歌单清理:删除低歌曲数的歌单
+  // ---- playlist cover repair (built-in) ----
+  "playlistCoverRepair", // 歌单封面修复:按原导入来源重新获取封面,取不到时随机抽取歌单内歌曲封面兜底
   // ---- provider plugins ----
   "lyricProvider", // supplies lyrics via searchLyrics()
   "coverProvider", // supplies cover art via searchCover()
@@ -102,6 +104,7 @@ export const BUILTIN_ONLY_CAPABILITIES: readonly PluginCapability[] = [
   "smartShuffle",
   "playPreference",
   "playerPage",
+  "playlistCoverRepair",
 ];
 
 /** 允许外置插件声明但沙箱不暴露方法的标记/遗留能力(核心据此做轮换/兼容;
@@ -382,6 +385,9 @@ export interface ImporterPlugin {
   canHandle(url: string): boolean;
   /** Fetch and parse the remote playlist. */
   fetchPlaylist(url: string): Promise<ImportedPlaylistShape>;
+  /** 可选:轻量只取封面 URL(供歌单封面修复复用,避免为拿封面拉整份曲目)。
+   *  返回 null 表示取不到(调用方会走兜底)。 */
+  fetchCover?(url: string): Promise<string | null>;
 }
 
 /** A remote playlist found via a source plugin's "playlistSearch" capability.

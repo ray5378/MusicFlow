@@ -141,7 +141,7 @@ describe("plugin registry", () => {
   it("getEnabledPlugins filters by type", () => {
     expect(getEnabledPlugins("source")).toEqual([]); // 无内置 source,需外置安装
     expect(getEnabledPlugins("importer").length).toBe(3);
-    expect(getEnabledPlugins("sync").map((p) => p.manifest.id)).toEqual(["playlist-sync"]);
+    expect(getEnabledPlugins("sync").map((p) => p.manifest.id)).toEqual(["playlist-sync", "playlist-cover-repair"]);
   });
 
   it("getPluginConfig returns null for a disabled plugin", () => {

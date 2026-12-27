@@ -83,6 +83,17 @@ export async function fetchNeteasePlaylist(id: string): Promise<ImportedPlaylist
   };
 }
 
+/** 轻量只取歌单封面(单次歌单详情请求,不拉曲目详情)。供歌单封面修复复用。 */
+export async function fetchNeteasePlaylistCover(id: string): Promise<string | null> {
+  const data = await fetchJson(`https://music.163.com/api/v6/playlist/detail?id=${encodeURIComponent(id)}`, { Referer: "https://music.163.com/" });
+  const cover = data?.playlist?.coverImgUrl;
+  if (typeof cover !== "string") return null;
+  const s = cover.trim();
+  if (/^https?:\/\//i.test(s)) return s;
+  if (s.startsWith("//")) return "https:" + s;
+  return null;
+}
+
 const NETEASE_URL_RE = /163\.com|music\.163\.com|y\.music\.163\.com/i;
 
 export const neteaseImporterManifest: PluginManifest = {
@@ -155,5 +166,14 @@ export const neteaseImporter: ImporterPlugin = {
     const id = extractNeteasePlaylistId(url.trim());
     if (!id) throw new Error("无法从链接中识别网易云歌单 ID");
     return fetchNeteasePlaylist(id);
+  },
+  async fetchCover(url: string): Promise<string | null> {
+    const id = extractNeteasePlaylistId(url.trim());
+    if (!id) return null;
+    try {
+      return await fetchNeteasePlaylistCover(id);
+    } catch {
+      return null;
+    }
   },
 };

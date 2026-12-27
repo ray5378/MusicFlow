@@ -40,6 +40,7 @@ import { localPlatformRecommendManifest, localPlatformRecommendPlugin } from "..
 import { keywordRoamManifest, keywordRoamPlugin } from "../services/plugin/keywordRoam.js";
 // ---- sync ----
 import { playlistSyncManifest, playlistSyncPlugin } from "../services/plugin/playlistSync.js";
+import { playlistCoverRepairManifest, playlistCoverRepairPlugin } from "../services/plugin/playlistCoverRepair.js";
 // ---- lyrics / cover providers ----
 // NOTE: go-music-dl 的歌词 / 封面能力随该外置 source 插件分发(capabilities 含
 // lyricProvider/coverProvider),由核心按能力遍历调用,不再单独内置。
@@ -103,6 +104,8 @@ export const BUILTIN_RECOMMENDER_PLUGINS: BuiltinPlugin[] = [
 
 export const BUILTIN_SYNC_PLUGINS: BuiltinPlugin[] = [
   { manifest: playlistSyncManifest, impl: playlistSyncPlugin },
+  // 「歌单封面修复」:手动触发,按原导入来源重新获取封面,取不到随机兜底。
+  { manifest: playlistCoverRepairManifest, impl: playlistCoverRepairPlugin },
 ];
 
 export const BUILTIN_LYRIC_PLUGINS: BuiltinPlugin[] = [];
