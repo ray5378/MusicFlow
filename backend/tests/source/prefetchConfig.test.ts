@@ -47,8 +47,8 @@ afterEach(() => {
 describe("prefetchConfig 读优先级与钳制(core-prefetch 插件配置)", () => {
   it("① 无插件行:全部回落模块默认", () => {
     const s = getPrefetchSettings();
-    expect(s.lookahead).toBe(1);
-    expect(s.concurrency).toBe(1);
+    expect(s.lookahead).toBe(2);
+    expect(s.concurrency).toBe(2);
     expect(s.budgetRatio).toBe(0.5);
     expect(s.deadlineSec).toBe(120);
     expect(s.stallSec).toBe(30);
@@ -89,9 +89,9 @@ describe("prefetchConfig 读优先级与钳制(core-prefetch 插件配置)", () 
   });
 
   it("④ 插件 config 坏 JSON 回落默认(不抛、不坏包)", () => {
-    setPrefetchSettings({ lookahead: 2 });
+    setPrefetchSettings({ lookahead: 3 });
     writePluginConfig("{not-json");
-    expect(getPrefetchSettings().lookahead).toBe(1);
+    expect(getPrefetchSettings().lookahead).toBe(2);
   });
 
   it("⑤ 非数值字段被忽略(不写进 next,不污染别的字段)", () => {
@@ -103,7 +103,8 @@ describe("prefetchConfig 读优先级与钳制(core-prefetch 插件配置)", () 
   it("⑥ 恢复默认:清空插件 config ⇒ 回落默认", () => {
     setPrefetchSettings({ lookahead: 4 });
     const s = resetPrefetchSettings();
-    expect(s.lookahead).toBe(1);
+    expect(s.lookahead).toBe(2);
+    expect(s.concurrency).toBe(2);
     expect(JSON.parse(pluginRow()!.config)).toEqual({});
   });
 
@@ -117,7 +118,7 @@ describe("prefetchConfig 读优先级与钳制(core-prefetch 插件配置)", () 
   it("⑧ 插件配置值为非有限数/空字符串 ⇒ 回落默认", () => {
     writePluginConfig(JSON.stringify({ lookahead: "abc", stallSec: "" }));
     const s = getPrefetchSettings();
-    expect(s.lookahead).toBe(1);
+    expect(s.lookahead).toBe(2);
     expect(s.stallSec).toBe(30);
   });
 

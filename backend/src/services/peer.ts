@@ -1056,7 +1056,43 @@ export class PeerManager extends EventEmitter {
     };
     this.localReports.set(peerId, report);
     this.maybeLocalDrainPreheat(peerId, report, prev);
+    // 客户端上报当前曲时，若它已被 PreProbe/内容判官判死，立刻指挥跳下一首，
+    // 不等它在 /rest/stream 上撞 60s+ 超时（见 deadPositionSkip.ts）。
+    if (report.songId && report.state !== "STOPPED") {
+      void import("./player/deadPositionSkip.js")
+        .then((m) => m.notifyDeadSong(report.songId!, "local-status-dead"))
+        .catch(() => {});
+    }
     return report;
+  }
+
+  /** 只读枚举近期活跃的本机状态上报（供判死队列位置跳过用；不修改任何状态）。 */
+  listActiveLocalReports(maxAgeMs = 20_000): Array<{ peerId: string; songId?: string; state: string; reportedAt: number }> {
+    const out: Array<{ peerId: string; songId?: string; state: string; reportedAt: number }> = [];
+    const now = Date.now();
+    for (const [peerId, r] of this.localReports) {
+      if (now - r.reportedAt > maxAgeMs) continue;
+      out.push({ peerId, songId: r.songId, state: r.state, reportedAt: r.reportedAt });
+    }
+    return out;
+  }
+
+  /** 本机端当前曲（实时上报优先，回落 local_queues.currentIndex）。 */
+  currentLocalSongId(peerId: string): string | undefined {
+    const rep = this.localReports.get(peerId);
+    if (rep?.songId && rep.state !== "STOPPED") return rep.songId;
+    const row = db
+      .select({ itemsJson: localQueues.itemsJson, currentIndex: localQueues.currentIndex })
+      .from(localQueues)
+      .where(eq(localQueues.peerId, peerId))
+      .get();
+    if (!row) return undefined;
+    try {
+      const items = JSON.parse(row.itemsJson || "[]") as QueueItem[];
+      return items[row.currentIndex]?.songId;
+    } catch {
+      return undefined;
+    }
   }
 
   /** 本机曲末预热：与投流 QueueController 共用 drainPreheat 的解析/字节预取。 */
@@ -1668,6 +1704,16 @@ export class PeerManager extends EventEmitter {
     resetDrainPreheat(peerId);
     // ★ 切歌事件 = 最准的预取时机:游标刚动,立刻把下一首取进内存。
     void prefetchUpcoming(this.localPeekSource(peerId), undefined, peerId);
+    // 落到已判死歌（PreProbe/内容判官提前算好的结论）⇒ 稍等客户端完成本次切歌后立刻指挥跳下一首。
+    const landedSong = items[index]?.songId;
+    if (landedSong) {
+      const timer = setTimeout(() => {
+        void import("./player/deadPositionSkip.js")
+          .then((m) => m.notifyDeadSong(landedSong, "queue-landed-on-dead"))
+          .catch(() => {});
+      }, 500);
+      (timer as any).unref?.();
+    }
     this.emit("peer_queue_changed", peerId, this.getQueueSnapshot(peerId));
   }
 

@@ -354,6 +354,13 @@ function setFallback(key: string, url: string | null, opts?: { transient?: boole
       `负缓存写入 song=${key} 档=${transient ? "transient" : "definitive"}` +
         ` ttlMs=${e?.ttlMs ?? -1}`,
     );
+    // definitive 负缓存 = identity/内容判死或换源穷尽。若本机客户端队列正停在这首歌上，
+    // 立刻定向发 next 跳过该队列位置，避免客户端再空等 60s+ 超时（见 deadPositionSkip.ts）。
+    if (!transient) {
+      void import("../../player/deadPositionSkip.js")
+        .then((m) => m.notifyDeadSong(key, "definitive-negative-cache"))
+        .catch(() => {});
+    }
   }
   if (fallbackCache.size > FALLBACK_CACHE_MAX) {
     const oldest = fallbackCache.keys().next().value;

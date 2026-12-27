@@ -2842,6 +2842,14 @@ restRoutes.get("/stream", permMiddleware(PERM.LIBRARY_STREAM), async (c) => {
     if (streamUser?.id) recordPlay(streamUser.id, song.id, { trigger: "stream" });
   };
 
+  // 出流显式失败（identity/内容判死/换源穷尽）⇒ 若本机客户端队列正停在这首歌上，
+  // 立刻指挥跳过该队列位置，不等客户端自身 60s+ 超时（内部只认 definitive unplayable）。
+  const notifyStreamFailure = () => {
+    void import("../../services/player/deadPositionSkip.js")
+      .then((m) => m.notifyDeadSong(song.id, "stream-explicit-failure", dspPeerId))
+      .catch(() => {});
+  };
+
   // debug:seek 重拉流的服务端入口。客户端(Web / 安卓 / Windows)拖动进度条后
   // 不是改播放位置,而是带 timeOffset 重新拉一次流 —— 想确认「拖动到底有没有
   // 传到服务端」「传的是多少秒」,只有这一行能看到。timeOffset=0 是常规起播,不打。
@@ -2863,7 +2871,10 @@ restRoutes.get("/stream", permMiddleware(PERM.LIBRARY_STREAM), async (c) => {
     try {
       // buffering 保持默认开:在线源先落 membuf 再出(抗上游抖动),本地源走直读分支。
       const input = await resolveTranscodeInput(c, song, { buffering: true, prefetch });
-      if (!input) return c.json(fail(0, "No playable stream"));
+      if (!input) {
+        notifyStreamFailure();
+        return c.json(fail(0, "No playable stream"));
+      }
       noteStreamPlay();
       return await serveRawSong(c, song, input);
     } catch (e: any) {
@@ -2899,7 +2910,10 @@ restRoutes.get("/stream", permMiddleware(PERM.LIBRARY_STREAM), async (c) => {
   // 本地缺文件仍 404(与旧行为一致,避免 ffmpeg 空跑后才断流)。
   try {
     const input = await resolveTranscodeInput(c, song, { buffering: timeOffset === 0, prefetch });
-    if (!input) return c.json(fail(0, "No playable stream"));
+    if (!input) {
+      notifyStreamFailure();
+      return c.json(fail(0, "No playable stream"));
+    }
     if ((song.type || "local") !== "web") {
       const parsedLocal = parseSongPath(song.path);
       if (!parsedLocal) return c.json(fail(0, "Invalid song path"));

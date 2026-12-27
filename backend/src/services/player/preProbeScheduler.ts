@@ -320,6 +320,10 @@ export class PreProbeScheduler {
           deadRun = 0;
         } else if (v === "unplayable") {
           deadRun++;
+          // PreProbe 提前判死 ⇒ 若本机端已经落在这首歌上，立即指挥跳过队列位置。
+          void import("./deadPositionSkip.js")
+            .then((m) => m.notifyDeadSong(item?.songId || "", "preprobe-unplayable"))
+            .catch(() => {});
         }
         // "unknown"(网络异常/冷却沿用不明)→ 既不算命中也不算无源,
         // 单次网络抖动不该让扫描提前判枯竭。

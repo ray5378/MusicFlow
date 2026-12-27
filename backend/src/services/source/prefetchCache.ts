@@ -96,8 +96,8 @@ const MB = 1024 * 1024;
 // prefetchConfig.ts）。旧 settings 表键 `prefetch.settings` 只在升级时一次性迁移。
 // 下面的常量只作默认值与文档，热路径读 getPrefetchSettings()（插件配置缓存，成本可忽略）。
 
-/** 向前预取几首。1 = 只预取下一首（2026-12-16 用户拍板默认改 1）。 */
-export const PREFETCH_LOOKAHEAD = 1;
+/** 向前预取几首。1 = 只预取下一首（2026-12-27 用户拍板默认改回 2）。 */
+export const PREFETCH_LOOKAHEAD = 2;
 /** 预取宽限等待默认值（ms，文档默认；运行时真源为 Web「媒体获取」页 prefetchGraceSec，默认 120s）。 */
 export const PREFETCH_DEADLINE_MS = 120_000;
 /** 单次预取的停摆判据（ms）。天翼是「慢但不停」，10s 太激进 —— 它不是停摆，只是慢。 */

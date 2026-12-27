@@ -57,9 +57,10 @@ interface NumSpec {
 
 /** 数值字段的取值范围/默认/env 兜底。插件 manifest 的字段说明与本表保持同值。 */
 export const PREFETCH_NUM_SPECS: Record<string, NumSpec> = {
-  // 2026-12-16 用户拍板：默认预取首数 2→1（只预取下一首）、默认并发 2→1（串行）。
-  lookahead: { min: 1, max: 5, def: 1, int: true },
-  concurrency: { min: 1, max: 4, def: 1, int: true },
+  // 2026-12-16 用户拍板 2→1；2026-12-27 实测 240 后用户拍板恢复为 2/2
+  // （1/1 串行时坏曲独占单通道，连续 10 首出现 11'52"/6'08" 长等待；2/2 后 10/10 命中内存预取）。
+  lookahead: { min: 1, max: 5, def: 2, int: true },
+  concurrency: { min: 1, max: 4, def: 2, int: true },
   budgetRatio: { min: 0.1, max: 1, def: 0.5 },
   // 兼容保留:新口径是 streamBufferConfig.prefetchGraceSec(媒体获取页,默认 120s)。
   deadlineSec: { min: 10, max: 600, def: 120, int: true },

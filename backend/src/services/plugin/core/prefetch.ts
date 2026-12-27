@@ -29,15 +29,15 @@ export const prefetchManifest: PluginManifest = {
       key: "lookahead",
       label: "预取首数",
       type: "number",
-      default: 1,
-      help: "切歌时向前预取几首;1 = 只预取下一首。范围 1-5,默认 1",
+      default: 2,
+      help: "切歌时向前预取几首;1 = 只预取下一首。范围 1-5,默认 2",
     },
     {
       key: "concurrency",
       label: "预取并发数",
       type: "number",
-      default: 1,
-      help: "同时进行的预取任务数;1 = 串行(天翼等共享带宽的网盘源建议保持 1,并发只会一起变慢)。范围 1-4,默认 1",
+      default: 2,
+      help: "同时进行的预取任务数;1 = 串行(天翼等共享带宽的网盘源建议保持 1,并发只会一起变慢)。范围 1-4,默认 2",
     },
     {
       key: "budgetRatio",
@@ -76,11 +76,11 @@ export const prefetchManifest: PluginManifest = {
       fields: {
         lookahead: {
           label: "Prefetch lookahead",
-          help: "How many upcoming songs to prefetch; 1 = next song only. Range 1-5, default 1.",
+          help: "How many upcoming songs to prefetch; 1 = next song only. Range 1-5, default 2.",
         },
         concurrency: {
           label: "Prefetch concurrency",
-          help: "Concurrent prefetch tasks; 1 = serial (recommended for shared-bandwidth sources). Range 1-4, default 1.",
+          help: "Concurrent prefetch tasks; 1 = serial (recommended for shared-bandwidth sources). Range 1-4, default 2.",
         },
         budgetRatio: {
           label: "Budget ratio",
