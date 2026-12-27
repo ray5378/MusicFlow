@@ -16,6 +16,9 @@ const h = vi.hoisted(() => ({
   info: null as null | { name: string; platform: string; coverArtUrl?: string; bio?: string },
   calls: 0,
   failDownload: false,
+  inFlight: 0,
+  maxInFlight: 0,
+  delayMs: 0,
 }));
 
 vi.mock("../../src/plugins/registry.js", async (imp) => {
@@ -30,7 +33,14 @@ vi.mock("../../src/plugins/registry.js", async (imp) => {
               impl: {
                 fetchArtistInfo: async (_name: string) => {
                   h.calls += 1;
-                  return h.info;
+                  h.inFlight += 1;
+                  h.maxInFlight = Math.max(h.maxInFlight, h.inFlight);
+                  try {
+                    if (h.delayMs) await new Promise((r) => setTimeout(r, h.delayMs));
+                    return h.info;
+                  } finally {
+                    h.inFlight -= 1;
+                  }
                 },
               },
             },
@@ -64,13 +74,19 @@ function rowOf(id: string) {
 beforeEach(() => {
   h.info = null;
   h.calls = 0;
+  h.inFlight = 0;
+  h.maxInFlight = 0;
+  h.delayMs = 0;
   stubFetch();
 });
 
 afterAll(() => {
   vi.unstubAllGlobals();
   db.delete(artists).where(inArray(artists.id, IDS)).run();
+  db.delete(artists).where(inArray(artists.id, POOL_IDS)).run();
 });
+
+const POOL_IDS = Array.from({ length: 10 }, (_, i) => `ar-pool-${i}`);
 
 describe("补刮名单口径", () => {
   it("artistsMissingCovers: 只列没有封面的歌手", () => {
@@ -169,5 +185,23 @@ describe("scrapeArtistList 批量刮削", () => {
     expect(p.errors).toEqual([]);
     expect(seen.length).toBeGreaterThan(0);
     expect(seen[seen.length - 1].status).toBe("done");
+  });
+
+  it("并发上限 4：多歌手同时刮削、进度计数准确、不存在的 id 只计数", async () => {
+    db.delete(artists).where(inArray(artists.id, POOL_IDS)).run();
+    db.insert(artists).values(POOL_IDS.map((id, i) => ({ id, name: `pool-${i}`, scrapeMissing: 0 }))).run();
+    h.info = { name: "pool", platform: "stub", coverArtUrl: "https://example.com/pool.jpg" };
+    h.delayMs = 80;
+
+    const seen: any[] = [];
+    const p = await scrapeArtistList([...POOL_IDS, "ar-not-exist"], (s) => seen.push({ ...s }));
+    expect(p.status).toBe("done");
+    expect(p.total).toBe(11);
+    expect(p.processed).toBe(11);
+    expect(p.scraped).toBe(10);
+    expect(p.errors).toEqual([]);
+    expect(h.maxInFlight).toBeLessThanOrEqual(4);
+    expect(h.maxInFlight).toBeGreaterThan(1);
+    expect(seen[seen.length - 1]).toMatchObject({ status: "done", processed: 11, total: 11 });
   });
 });
