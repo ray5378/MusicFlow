@@ -341,61 +341,6 @@ mustMatch(
   "外壳卸载时必须置位 playerPeersDisposed 并清掉延迟定时器（登出后 <1s 卸载,悬挂回调仍会打 /v1/peers）",
 );
 
-// ---------- R6 聚合缓存预热提速 + 指数退避 + 冷启动分档（recommend.ts，2026-10-19/20） ----------
-//
-// 首轮预热原为 TTL/2 = 150s：进程刚启动的那段时间里，首页首开只能走请求路径冷拉，
-// 用户恰好在这段窗口打开首页就是「慢」。改为启动后 ~4s 就预热一轮，之后仍按 TTL/2
-// 周期续命。失败退避同步从固定 60s 改为指数（3s 起、封顶 60s）：上游故障时既不
-// 死等 60s，也不会被前端轮询瞬间打爆。
-//
-// 2026-10-20 追加「冷启动也预热」并**分档 re-arm**：无缓存时，推荐类插件已就绪 → 直接
-// kick 一轮后台聚合（把实测 1.6~16.6s 的沙箱冷启动挪到无人等待窗口）；插件未注册 →
-// 绝不预热（否则会把「空频道」当成真值写进缓存并保留整个 TTL=5min，首页空 5 分钟），
-// 降到冷档短周期重试。破坏全是静默的（首轮又变回 150s / 退避退回固定 60s / 丢掉冷档
-// 判定 都不报错、不红任何动态用例），故一并钉死。
-mustMatch(
-  RECOMMEND,
-  /export const RECOMMEND_WARMER_INITIAL_MS = 4 \* 1000;/,
-  "聚合缓存预热首轮必须在启动后数秒内触发（export RECOMMEND_WARMER_INITIAL_MS = 4*1000）：退回 TTL/2(150s) 会让进程启动窗口内的首页首开长期靠冷拉",
-);
-mustMatch(
-  RECOMMEND,
-  /let nextDelayMs = RECOMMEND_CACHE_TTL_MS \/ 2;/,
-  "首轮之后必须按 TTL/2 周期重新 re-arm 为稳态档（只热一次 = 缓存随后又过期，用户请求命中不到未过期缓存）",
-);
-mustMatch(
-  RECOMMEND,
-  /export const RECOMMEND_WARMER_COLD_RETRY_MS = 15 \* 1000;/,
-  "冷档重试常量 RECOMMEND_WARMER_COLD_RETRY_MS 必须存在且为秒级（插件就绪前必须短周期重试）",
-);
-mustMatch(
-  RECOMMEND,
-  /if \(!warmRecommendCacheOnce\(\)\) nextDelayMs = RECOMMEND_WARMER_COLD_RETRY_MS;/,
-  "分档必须由 warmRecommendCacheOnce 的返回值驱动：丢掉它 = 冷启动空频道落库缺陷回归（首页空 5 分钟）",
-);
-mustMatch(
-  RECOMMEND,
-  /export function warmRecommendCacheOnce\(/,
-  "warmRecommendCacheOnce 必须导出（否则冷启动预热无法被单测/守卫确定性驱动）",
-);
-mustNotMatch(
-  RECOMMEND,
-  /\}, RECOMMEND_CACHE_TTL_MS \/ 2\);$/,
-  "首轮延迟不得再等于 TTL/2（150s）—— 首轮必须走 RECOMMEND_WARMER_INITIAL_MS 这档短延迟",
-);
-mustMatch(
-  RECOMMEND,
-  /export function recommendRefreshBackoffMs\(/,
-  "缺少指数退避纯函数 recommendRefreshBackoffMs（退避策略将无法被确定性单测覆盖）",
-);
-mustMatch(RECOMMEND, /RECOMMEND_REFRESH_BACKOFF_BASE_MS = 3_000;/, "指数退避基准必须为 3s");
-mustMatch(RECOMMEND, /RECOMMEND_REFRESH_BACKOFF_MAX_MS = 60_000;/, "指数退避上限必须封顶 60s");
-mustNotMatch(
-  RECOMMEND,
-  /RECOMMEND_REFRESH_BACKOFF_MS\b/,
-  "旧的固定 60s 退避常量 RECOMMEND_REFRESH_BACKOFF_MS 必须删除（防止两套退避逻辑并存/误用）",
-);
-
 // ---------- R7 首页全量歌单池索引（playlists.ts，2026-10-20） ----------
 //
 // 首页「并排随机」此前调 /v1/playlists?pageSize=200 拉「全量」，而生产库有 873 个歌单、
@@ -551,4 +496,4 @@ if (errors.length) {
   for (const e of errors) console.error("  ✗ " + e);
   process.exit(1);
 }
-console.log(`✅ 首页性能优化链路守卫通过：${checks} 条断言全部成立（冷启动预热 / 聚合预热接口 / 封面懒加载+首屏 eager / 收藏在途去重 / 首屏外呼分层 / 聚合缓存预热提速+指数退避+冷启动分档+冷档不落空缓存 / 全量歌单池索引(单发预热+exact 可见性口径)+轻量接口+?refresh=1 强制重建）。`);
+console.log(`✅ 首页性能优化链路守卫通过：${checks} 条断言全部成立（冷启动预热 / 聚合预热接口 / 封面懒加载+首屏 eager / 收藏在途去重 / 首屏外呼分层 / 全量歌单池索引(单发预热+exact 可见性口径)+轻量接口+?refresh=1 强制重建）。`);

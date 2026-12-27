@@ -79,4 +79,4 @@ registerNotify(apiRoutes);
 registerSystem(apiRoutes);
 
 // 对外契约保持与拆分前一致
-export { clearRecommendCache, deleteSongDb, getDlnaBaseUrl } from "./shared.js";
+export { deleteSongDb, getDlnaBaseUrl } from "./shared.js";

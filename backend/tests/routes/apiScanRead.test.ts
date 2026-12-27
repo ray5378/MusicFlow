@@ -56,7 +56,6 @@ async function call(method: string, path: string, body?: any) {
 }
 
 const GETS: string[] = [
-  "/v1/recommend",
   "/v1/local-recommend",
   "/v1/home/playlist-count",
   "/v1/recommend/home-cards",

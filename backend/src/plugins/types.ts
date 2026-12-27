@@ -222,12 +222,9 @@ export interface PluginManifest {
   homePlaylistIds?: Array<{ id: string; name: string; showOnHomeKey: string; positionKey: string }>;
   /** Source plugins only: prefix used to tag daily-recommend imported playlists. */
   recommendPrefix?: string;
-  /** 推荐插件专用(可选):「首页推荐被配置关闭」的判定规则 —— 配置项 `key` 的值为
-   *  数组时包含 `values` 任一项(或标量等于其中一项)即视为关闭。核心据此在
-   *  GET /v1/recommend 同步返回 { channels: [], disabled: true }(不再走冷启动
-   *  pending 轮询与后台失败退避),首页不显示「平台精选后台准备中」占位。
-   *  插件也可在 recommend() 运行时返回 { channels: [], disabled: true } 表达同一语义。
-   *  核心只读该声明,不写死插件名或配置键。 */
+  /** 推荐插件专用(可选，兼容保留字段):「首页推荐被配置关闭」的判定规则 —— 配置项 `key` 的值为
+   *  数组时包含 `values` 任一项(或标量等于其中一项)即视为关闭。
+   *  旧聚合接口已下线，核心不再读取该字段；保留声明以兼容既有插件 manifest。 */
   recommendDisabledWhen?: { key: string; values: string[] };
   minAppVersion?: string;
   /** 插件歌单写入策略(合法值仅两值;缺失则宿主桥写歌单被拒绝 fail-closed):

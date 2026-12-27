@@ -8,7 +8,6 @@ import {
   adminMiddleware,
   apiError,
   apiErrorStatus,
-  clearRecommendCache,
   collectRegistryGroups,
   db,
   discoverRenderers,
@@ -206,9 +205,6 @@ app.put("/v1/plugins/:id", adminMiddleware, async (c) => {
     // 保存设置后立即按新保留期清理播放历史。
     smartShuffleAdmin.recomputeRetentionAndCleanup();
   }
-  // 插件配置变更(如 go-music-dl 勾选/取消「关闭首页推荐」、改首页平台或数量)后
-  // 立即清空平台精选聚合缓存,避免首页继续命中旧的 5min 缓存/pending 占位。
-  if (body.config !== undefined) clearRecommendCache();
   // 内容判官配置变更（无标签允许播放/下载开关等）:清空播放侧缓存，避免旧的正/负缓存让开关不生效。
   if (
     body.config !== undefined &&
@@ -295,7 +291,6 @@ app.put("/v1/plugins/:id/reset-config", adminMiddleware, async (c) => {
   if (isSmartShuffleRow(p)) {
     smartShuffleAdmin.recomputeRetentionAndCleanup();
   }
-  clearRecommendCache();
   if (p.id === CONTENT_JUDGE_PLUGIN_ID || p.name === CONTENT_JUDGE_PLUGIN_ID) {
     await clearPlaybackCachesForContentJudge();
   }
@@ -327,7 +322,6 @@ app.put("/v1/plugins/:id/toggle", adminMiddleware, (c) => {
   const forcedOn = isBuiltinForcedEnabled(p.id) || isBuiltinForcedEnabled(p.name);
   const nextEnabled = forcedOn ? 1 : (p.enabled ? 0 : 1);
   db.update(plugins).set({ enabled: nextEnabled }).where(eq(plugins.id, p.id)).run();
-  clearRecommendCache();
   return c.json({ success: true });
 });
 // 删除插件(仅外置插件;内置核心插件不可删除)。删除目录 + 释放沙箱 + 反注册 + 删 DB 行。

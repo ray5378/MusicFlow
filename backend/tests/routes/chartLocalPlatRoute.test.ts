@@ -12,19 +12,15 @@ import { db, sqlite, initDatabase, encryptPassword } from "../../src/db/index.js
 import { users, plugins } from "../../src/db/schema.js";
 import { eq } from "drizzle-orm";
 import { authMiddleware } from "../../src/middleware/auth.js";
-import { apiRoutes, clearRecommendCache } from "../../src/routes/api/index.js";
+import { apiRoutes } from "../../src/routes/api/index.js";
 import { __resetRecommendRefreshStateForTest } from "../../src/routes/api/recommend.js";
 import {
   discoverExternalPlugins,
 } from "../../src/plugins/discovery.js";
-import {
-  getPlugin, getPluginImpl, getEnabledByCapability,
-  registerPlugin, unregisterPlugin,
-} from "../../src/plugins/registry.js";
+import { getPlugin, getPluginImpl } from "../../src/plugins/registry.js";
 
 // 端到端验证「首页接口分流」:
-//   三个榜单插件(经改动后)声明 localPlatformRecommend → 已入库歌单走 /v1/local-recommend
-//   (不再被当作 recommendPlaylist 走 /v1/recommend 的导入路线)。
+//   三个榜单插件(经改动后)声明 localPlatformRecommend → 已入库歌单走 /v1/local-recommend。
 //   插件源码为真实 index.js/plugin.json(sibling 仓库 MusicFlow-plugins),沙箱加载后
 //   用 discovery 的真实 host(playlists.get 读真实 DB)驱动 recommendLocal(),再打真实接口。
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -95,9 +91,6 @@ beforeAll(async () => {
 }, 30000);
 
 beforeEach(() => {
-  clearRecommendCache();
-  // /v1/recommend 聚合缓存 write-through 的 settings 行跨用例残留会被 DB 回灌命中 → 一并清
-  sqlite.prepare("DELETE FROM settings WHERE key LIKE 'recommend.aggCache.%'").run();
   __resetRecommendRefreshStateForTest(); // 清失败退避/在途刷新表,用例间隔离
   clearPlaylists();
   disableAll();
@@ -169,39 +162,6 @@ describe("三个榜单插件(改动后)声明 localPlatformRecommend 并走本�
     expect(ne.playlists[0].songCount).toBe(300);
     expect(ne.playlists[0].coverArt).toBe("pl-pl-netease-chart-3778678");
   });
-
-  it("分流:榜单插件不再出现在 /v1/recommend(recommendPlaylist 分支),go-music-dl 仍在", async () => {
-    if (!hasPluginRepo) return;
-    // 榜单插件启用 + go-music-dl stub(仍 recommend + recommendPlaylist)+ 相关歌单入库
-    enablePlugin("qq-chart", { chartIds: ["26"], homeCount: 6, sortOrder: 30 });
-    enablePlugin("kugou-chart", { rankIds: ["8888"], homeCount: 6, sortOrder: 31 });
-    enablePlugin("netease-chart", { chartIds: ["3778678"], homeCount: 6, sortOrder: 32 });
-    registerPlugin(
-      { id: "go-music-dl", name: "go-music-dl", version: "1.0.0", type: "source", capabilities: ["recommend", "recommendPlaylist"], platforms: ["qq"] } as any,
-      { manifest: { id: "go-music-dl" }, recommend: async () => ({ channels: [{ source: "qq", name: "go-music-dl 精选", count: 1, sortOrder: 10, playlists: [{ id: "gm-1", source: "qq", name: "GM", cover: "" }] }] }) },
-    );
-    db.insert(plugins).values({ name: "go-music-dl", enabled: 1, config: JSON.stringify({ baseUrl: "http://gm:8080", sortOrder: 10 }) }).run();
-    for (const s of SEEDED) seedPlaylist(s.pid, s.name, s.songCount, s.cover);
-
-    // 冷启动:先回 pending 空频道,后台首拉后二次 GET 才有聚合结果
-    const first = await get("v1/recommend");
-    expect(first.body).toMatchObject({ success: true, pending: true, channels: [] });
-    await new Promise((r) => setTimeout(r, 0)); // flush 后台首拉
-    const { body } = await get("v1/recommend");
-    expect(body.success).toBe(true);
-    // go-music-dl 频道仍在
-    const gmCh = (body.channels as any[]).find((c: any) => c._pluginId === "go-music-dl");
-    expect(gmCh).toBeTruthy();
-    // 榜单卡片绝不该出现在 /v1/recommend
-    const allIds = (body.channels as any[]).flatMap((c: any) => (c.playlists || []).map((p: any) => p.id));
-    for (const s of SEEDED) expect(allIds).not.toContain(s.pid);
-    expect(allIds).not.toContain("pl-qq-chart-27");
-    // 三个榜单插件都不是 recommendPlaylist
-    expect(getEnabledByCapability("recommendPlaylist").map((p: any) => p.manifest.id)).not.toContain("qq-chart");
-
-    unregisterPlugin("go-music-dl");
-  });
-
 
   it("/v1/local-recommend/channel:返回该榜单插件已入库的全部榜单(不受 homeCount 截断)", async () => {
     if (!hasPluginRepo) return;

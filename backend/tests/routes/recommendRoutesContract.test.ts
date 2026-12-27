@@ -1,4 +1,4 @@
-// recommend 域路由层契约测试 —— src/routes/api/recommend.ts(8 条路由)。
+// recommend 域路由层契约测试 —— src/routes/api/recommend.ts(7 条路由)。
 //
 // 这一域的核心契约是「能力驱动、不写死插件名」:核心只按 capabilities 遍历插件、
 // 合并频道、按 sortOrder 排序,并做缓存。测试锁定的是这些聚合与兜底规则,
@@ -31,7 +31,7 @@ vi.mock("../../src/routes/api/shared.js", async (importOriginal) => {
   return { ...actual, ...overrides, ...f };
 });
 
-import { recommendCache, clearProviderRecommendCache } from "../../src/routes/api/shared.js";
+import { clearProviderRecommendCache } from "../../src/routes/api/shared.js";
 import { registerRecommend, __resetRecommendRefreshStateForTest } from "../../src/routes/api/recommend.js";
 
 type Any = any;
@@ -51,8 +51,6 @@ const post = (p: string, body?: Any) =>
     body: body === undefined ? undefined : JSON.stringify(body),
   });
 const json = async (r: Response) => (await r.json()) as Any;
-/** 让后台首拉/后台刷新(纯微任务链)跑完:setTimeout 宏任务前微任务队列必清空。 */
-const settle = () => new Promise((r) => setTimeout(r, 0));
 
 /** 造一个「能力插件」形状。 */
 const cap = (id: string, impl?: Any, capabilities: string[] = []) => ({
@@ -60,7 +58,6 @@ const cap = (id: string, impl?: Any, capabilities: string[] = []) => ({
 });
 
 beforeEach(() => {
-  recommendCache.clear();
   clearProviderRecommendCache();
   __resetRecommendRefreshStateForTest(); // 清失败退避/在途刷新表,用例间隔离
   f.firstEnabledByCapability.mockReset().mockReturnValue(undefined);
@@ -76,226 +73,6 @@ beforeEach(() => {
   f.runPluginJob.mockReset().mockReturnValue({ started: true, alreadyRunning: false });
   f.startAsyncTask.mockReset().mockReturnValue({ started: true, taskId: "task-1" });
   f.sqlite.prepare.mockReset().mockReturnValue({ get: () => undefined, run: () => undefined });
-});
-
-// ==================== GET /v1/recommend ====================
-
-describe("GET /v1/recommend", () => {
-  it("无任何推荐插件 → 冷启动返回 pending 空频道,providerId 为空串", async () => {
-    const b = await json(await get("/v1/recommend"));
-    expect(b).toEqual({ success: true, channels: [], providerId: "", pending: true });
-  });
-
-  it("主插件频道映射:字段兜底、sortOrder 缺省 99、imported 由已入库歌单决定", async () => {
-    f.firstEnabledByCapability.mockReturnValue(cap("gmdl", {
-      recommend: async () => ({ channels: [{ source: "qq", playlists: [{ id: "p1" }, { id: "p2", name: "榜单" }] }] }),
-    }));
-    // p1 已入库(带曲目数),p2 未入库
-    f.findLocalRemotePlaylist.mockImplementation((id: string) =>
-      id === "p1" ? { songCount: 42 } : undefined);
-
-    // 冷启动:第一次 GET 立即返回 pending 空频道(不等外网插件)
-    const first = await json(await get("/v1/recommend"));
-    expect(first.pending).toBe(true);
-    expect(first.channels).toEqual([]);
-    await settle(); // 后台首拉 settle 后缓存就位
-    const b = await json(await get("/v1/recommend"));
-    const ch = b.channels[0];
-    expect(ch.source).toBe("qq");
-    expect(ch.name).toBe("qq"); // name 缺省回落到 source
-    expect(ch.count).toBe(0);
-    expect(ch.sortOrder).toBe(99);
-    expect(ch._pluginId).toBe("gmdl");
-    expect(ch.playlists[0]).toMatchObject({ id: "p1", trackCount: "42", imported: true, source: "qq" });
-    expect(ch.playlists[1]).toMatchObject({ id: "p2", name: "榜单", trackCount: "", imported: false });
-  });
-
-  it("相对封面按插件 baseUrl 拼绝对地址;尾斜杠被去掉,以 / 开头不重复加斜杠", async () => {
-    f.firstEnabledByCapability.mockReturnValue(cap("gmdl", {
-      recommend: async () => ({
-        channels: [{
-          source: "qq",
-          playlists: [{ id: "a", cover: "img/a.jpg" }, { id: "b", cover: "/img/b.jpg" }, { id: "c", cover: "https://cdn/c.jpg" }],
-        }],
-      }),
-    }));
-    f.getPluginConfig.mockReturnValue({ baseUrl: "http://127.0.0.1:8080/" });
-
-    const first = await json(await get("/v1/recommend"));
-    expect(first.pending).toBe(true); // 冷启动先回 pending
-    await settle();
-    const b = await json(await get("/v1/recommend"));
-    const pls = b.channels[0].playlists;
-    expect(pls[0].cover).toBe("http://127.0.0.1:8080/img/a.jpg");
-    expect(pls[1].cover).toBe("http://127.0.0.1:8080/img/b.jpg");
-    // 已是绝对 http(s) 的不动
-    expect(pls[2].cover).toBe("https://cdn/c.jpg");
-  });
-
-  it("主插件抛错:不阻断其它插件(错误不再回传响应,后台聚合后其它插件频道照常返回)", async () => {
-    f.firstEnabledByCapability.mockReturnValue(cap("gmdl", {
-      recommend: async () => { throw new Error("上游 502"); },
-    }));
-    f.getEnabledByCapability.mockReturnValue([
-      cap("bili", { recommend: async () => ({ channels: [{ source: "bili", playlists: [] }] }) }),
-    ]);
-    const first = await json(await get("/v1/recommend"));
-    expect(first.pending).toBe(true); // 冷启动先回 pending 空频道
-    expect(first.channels).toEqual([]);
-    await settle();
-    const b = await json(await get("/v1/recommend"));
-    // 主插件失败只记日志(响应不再携带 error 字段);其它插件频道不受影响
-    expect(b.error).toBeUndefined();
-    expect(b.channels.map((c: Any) => c.source)).toEqual(["bili"]);
-  });
-
-  it("无 recommend 实现的主插件被跳过(不调用、不留错误)", async () => {
-    f.firstEnabledByCapability.mockReturnValue(cap("gmdl", {}));
-    const b = await json(await get("/v1/recommend"));
-    expect(b.channels).toEqual([]);
-    expect(b.error).toBeUndefined();
-  });
-
-  it("recommendPlaylist 插件并行聚合:排除与主插件同 id 的那个;单个失败只吞自己", async () => {
-    f.firstEnabledByCapability.mockReturnValue(cap("gmdl", { recommend: async () => ({ channels: [] }) }));
-    f.getEnabledByCapability.mockReturnValue([
-      cap("gmdl", { recommend: async () => ({ channels: [{ source: "self", playlists: [] }] }) }),
-      cap("qq", { recommend: async () => ({ channels: [{ source: "qq-rank", playlists: [{ id: "x" }] }] }) }),
-      cap("kugou", { recommend: async () => { throw new Error("酷狗挂了"); } }),
-    ]);
-    expect((await json(await get("/v1/recommend"))).pending).toBe(true); // 冷启动
-    await settle();
-    const b = await json(await get("/v1/recommend"));
-    expect(b.channels.map((c: Any) => c.source)).toEqual(["qq-rank"]);
-    expect(b.channels[0]._pluginId).toBe("qq");
-  });
-
-  it("非 recommend 实现的能力插件被过滤掉", async () => {
-    f.getEnabledByCapability.mockReturnValue([cap("noimpl", {})]);
-    const b = await json(await get("/v1/recommend"));
-    expect(b.channels).toEqual([]);
-  });
-
-  it("合并后按 sortOrder 升序(缺省视为 99 排后)", async () => {
-    f.firstEnabledByCapability.mockReturnValue(cap("gmdl", {
-      recommend: async () => ({ channels: [{ source: "late", sortOrder: 50, playlists: [] }] }),
-    }));
-    f.getEnabledByCapability.mockReturnValue([
-      cap("a", { recommend: async () => ({ channels: [{ source: "first", sortOrder: 1, playlists: [] }] }) }),
-      cap("b", { recommend: async () => ({ channels: [{ source: "default", playlists: [] }] }) }),
-    ]);
-    expect((await json(await get("/v1/recommend"))).pending).toBe(true); // 冷启动
-    await settle();
-    const b = await json(await get("/v1/recommend"));
-    expect(b.channels.map((c: Any) => c.source)).toEqual(["first", "late", "default"]);
-  });
-
-  it("冷启动首拉写缓存:第一次 pending 空频道,后台拉取后第二次直接命中(不再调用插件)", async () => {
-    const recommend = vi.fn(async () => ({ channels: [{ source: "cached", playlists: [] }] }));
-    f.firstEnabledByCapability.mockReturnValue(cap("gmdl", { recommend }));
-
-    const b1 = await json(await get("/v1/recommend"));
-    expect(b1.pending).toBe(true);
-    expect(b1.channels).toEqual([]);
-    await settle(); // 后台首拉完成并写缓存
-    expect(recommend).toHaveBeenCalledTimes(1);
-
-    const b2 = await json(await get("/v1/recommend"));
-    expect(b2.channels[0].source).toBe("cached");
-    expect(recommend).toHaveBeenCalledTimes(1);
-  });
-
-  it("缓存 key 含 recommendPlaylist 插件签名:插件集合变化即不复用旧缓存", async () => {
-    const recommend = vi.fn(async () => ({ channels: [{ source: "x", playlists: [] }] }));
-    f.firstEnabledByCapability.mockReturnValue(cap("gmdl", { recommend }));
-
-    f.getEnabledByCapability.mockReturnValue([]);
-    await get("/v1/recommend");
-    // 新增一个 recommendPlaylist 插件 → 签名变化 → 应重新聚合
-    f.getEnabledByCapability.mockReturnValue([cap("qq", { recommend: async () => ({ channels: [] }) })]);
-    await get("/v1/recommend");
-    expect(recommend).toHaveBeenCalledTimes(2);
-  });
-
-  it("缓存已过期:立即返回 stale,后台重新聚合后更新缓存(SWR)", async () => {
-    const recommend = vi.fn(async () => ({ channels: [{ source: "x", playlists: [] }] }));
-    f.firstEnabledByCapability.mockReturnValue(cap("gmdl", { recommend }));
-    recommendCache.set("gmdl|", { ts: 0, channels: [{ stale: true }] });
-    const b = await json(await get("/v1/recommend"));
-    // 过期缓存立即返回(不等外网插件),后台刷新已在途(single-flight)
-    expect(b.channels[0].stale).toBe(true);
-    expect(recommend).toHaveBeenCalledTimes(1);
-    // 后台刷新完成后缓存被更新为聚合结果
-    await vi.waitFor(() => {
-      expect(recommendCache.get("gmdl|")!.ts).toBeGreaterThan(0);
-    }, { timeout: 2000, interval: 20 });
-    expect(recommendCache.get("gmdl|")!.channels[0].source).toBe("x");
-  });
-
-  it("channels / playlists 非数组时兜底为空数组", async () => {
-    f.firstEnabledByCapability.mockReturnValue(cap("gmdl", {
-      recommend: async () => ({ channels: [{ source: "s", playlists: "nope" }] }),
-    }));
-    expect((await json(await get("/v1/recommend"))).pending).toBe(true); // 冷启动
-    await settle();
-    const b = await json(await get("/v1/recommend"));
-    expect(b.channels[0].playlists).toEqual([]);
-  });
-
-  it("冷启动首拉 write-through 落 settings 表;内存被清后从 DB 回灌(不再冷)", async () => {
-    // 有状态的假 settings 表:INSERT 记入 store,SELECT 从 store 读
-    const store = new Map<string, string>();
-    f.sqlite.prepare.mockImplementation((sql: string) => {
-      const isUpsert = /INSERT INTO settings/i.test(sql);
-      return {
-        get: (key: string) => (isUpsert ? undefined : { value: store.get(String(key)) }),
-        run: (...args: any[]) => {
-          if (isUpsert) store.set(String(args[0]), String(args[1]));
-          return { changes: 1 };
-        },
-      };
-    });
-    const recommend = vi.fn(async () => ({ channels: [{ source: "db", playlists: [] }] }));
-    f.firstEnabledByCapability.mockReturnValue(cap("gmdl", { recommend }));
-
-    const b1 = await json(await get("/v1/recommend"));
-    expect(b1.pending).toBe(true);
-    await settle(); // 后台首拉 write-through
-    expect(recommend).toHaveBeenCalledTimes(1);
-    // settings 表存在 recommend.aggCache.<cacheKey> 行(cacheKey = "gmdl|")
-    const row = store.get("recommend.aggCache.gmdl|");
-    expect(row).toBeTruthy();
-    expect(JSON.parse(row!).channels[0].source).toBe("db");
-
-    // 模拟内存被清(reclaim cleaner / 进程重启):再次 GET 从 DB 回灌,TTL 内不再冷
-    recommendCache.clear();
-    const b2 = await json(await get("/v1/recommend"));
-    expect(b2.success).toBe(true);
-    expect(b2.pending).toBeUndefined();
-    expect(b2.channels[0].source).toBe("db");
-    expect(recommend).toHaveBeenCalledTimes(1); // 未再外呼
-  });
-
-  it("冷启动首拉失败 → 60s 退避:后续请求仍 pending 且不再 kick;清退避后恢复", async () => {
-    const recommend = vi.fn(async () => { throw new Error("上游 502"); });
-    f.firstEnabledByCapability.mockReturnValue(cap("gmdl", { recommend }));
-
-    const b1 = await json(await get("/v1/recommend"));
-    expect(b1.pending).toBe(true);
-    await settle(); // 后台首拉失败 → 记入退避表
-    expect(recommend).toHaveBeenCalledTimes(1);
-
-    // 60s 退避内:下一个请求不再重 kick(防前端轮询打爆故障上游)
-    const b2 = await json(await get("/v1/recommend"));
-    expect(b2.pending).toBe(true);
-    expect(b2.channels).toEqual([]);
-    expect(recommend).toHaveBeenCalledTimes(1);
-
-    // 测试钩子清退避表 → 下一个请求恢复 kick
-    __resetRecommendRefreshStateForTest();
-    await json(await get("/v1/recommend"));
-    expect(recommend).toHaveBeenCalledTimes(2);
-  });
 });
 
 // ==================== GET /v1/local-recommend ====================
