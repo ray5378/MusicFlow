@@ -173,7 +173,8 @@
                 <el-input-number
                   v-else-if="f.type === 'number'"
                   v-model="editConfig[f.key]"
-                  :min="0"
+                  :min="typeof f.min === 'number' ? f.min : 0"
+                  :max="typeof f.max === 'number' ? f.max : undefined"
                   controls-position="right"
                   style="width: 180px"
                 />
@@ -1191,6 +1192,11 @@ function editPlugin(plugin: any) {
     }
     // 数组型默认值(如 candidate-list 的预填榜单)深拷贝,避免编辑行时污染 manifest 默认对象。
     if (Array.isArray(v)) v = JSON.parse(JSON.stringify(v));
+    // number 字段按 manifest 声明的 min/max 归一(兼容旧库已存的越界值,如历史 concurrency=1)。
+    if (f.type === "number" && typeof v === "number" && Number.isFinite(v)) {
+      if (typeof f.min === "number" && v < f.min) v = f.min;
+      if (typeof f.max === "number" && v > f.max) v = f.max;
+    }
     editConfig[f.key] = v;
   }
   // 有 playlist-multi 字段时懒加载歌单选项(本地 + 平台导入)

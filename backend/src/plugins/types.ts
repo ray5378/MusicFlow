@@ -140,6 +140,9 @@ export interface ConfigField {
   type: "text" | "url" | "password" | "number" | "select" | "multiselect" | "multi-select" | "radio" | "switch" | "playlist-multi" | "candidate-list" | "text-list" | "action";
   required?: boolean;
   default?: unknown;
+  /** number 字段可选取值范围(前端表单 min/max 约束;越界由各配置门面 clamp 兜底)。 */
+  min?: number;
+  max?: number;
   options?: { label: string; value: string }[];
   help?: string;
   /** action 字段专用:点击按钮 → POST /v1/plugins/:id/action 调用本方法名(如 startBind),

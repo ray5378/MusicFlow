@@ -55,6 +55,15 @@ describe("core-prefetch manifest 与默认配置", () => {
     expect(byKey.integrityBitrateDeltaSec).toBeUndefined();
     expect(byKey.minAudioKB).toBeUndefined();
     expect(byKey.precheckWaitMs).toBeUndefined();
+    // 2026-12-27:预取首数/并发数范围 2-5(禁止 1),缓存有效期 1800-7200 秒
+    expect(byKey.lookahead.min).toBe(2);
+    expect(byKey.lookahead.max).toBe(5);
+    expect(byKey.concurrency.min).toBe(2);
+    expect(byKey.concurrency.max).toBe(5);
+    expect(byKey.entryTtlSec.min).toBe(1800);
+    expect(byKey.entryTtlSec.max).toBe(7200);
+    expect(byKey.lookahead.help).toContain("内存占用");
+    expect(byKey.concurrency.help).toContain("死链");
     expect(prefetchManifest.i18n?.en?.fields).toBeTruthy();
   });
 

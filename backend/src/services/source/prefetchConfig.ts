@@ -27,9 +27,9 @@ import {
 export const PREFETCH_SETTINGS_KEY = "prefetch.settings";
 
 export interface PrefetchSettings {
-  /** 向前预取几首(队列下一首起)。 */
+  /** 向前预取几首(队列下一首起,范围 2-5;越高越稳定,但内存占用更多)。 */
   lookahead: number;
-  /** 预取并发上限(1 = 串行;天翼等共享带宽的源并发只会一起变慢)。 */
+  /** 预取并发上限(范围 2-5;禁止设为 1——之前实测设为 1 会卡在死链上)。 */
   concurrency: number;
   /** 预算闸门系数:在途 + 预估 > 全局预算 × 本系数 ⇒ 放弃(给正在播的那条留份额)。 */
   budgetRatio: number;
@@ -59,13 +59,15 @@ interface NumSpec {
 export const PREFETCH_NUM_SPECS: Record<string, NumSpec> = {
   // 2026-12-16 用户拍板 2→1；2026-12-27 实测 240 后用户拍板恢复为 2/2
   // （1/1 串行时坏曲独占单通道，连续 10 首出现 11'52"/6'08" 长等待；2/2 后 10/10 命中内存预取）。
-  lookahead: { min: 1, max: 5, def: 2, int: true },
-  concurrency: { min: 1, max: 4, def: 2, int: true },
+  // 2026-12-27 用户再次拍板:两项都禁止设为 1,可设置范围 2-5;预取首数越高越稳定但内存占用更多。
+  lookahead: { min: 2, max: 5, def: 2, int: true },
+  concurrency: { min: 2, max: 5, def: 2, int: true },
   budgetRatio: { min: 0.1, max: 1, def: 0.5 },
   // 兼容保留:新口径是 streamBufferConfig.prefetchGraceSec(媒体获取页,默认 120s)。
   deadlineSec: { min: 10, max: 600, def: 120, int: true },
   stallSec: { min: 5, max: 300, def: 30, int: true },
-  entryTtlSec: { min: 60, max: 3600, def: 1800, int: true },
+  // 2026-12-27 用户拍板:最低 1800 秒(默认值),最高 7200 秒。
+  entryTtlSec: { min: 1800, max: 7200, def: 1800, int: true },
   maxAltSources: { min: 0, max: 8, def: 3, int: true },
 };
 

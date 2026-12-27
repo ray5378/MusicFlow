@@ -67,12 +67,28 @@ describe("prefetchConfig 读优先级与钳制(core-prefetch 插件配置)", () 
       maxAltSources: 100,
     });
     expect(s.lookahead).toBe(5);
-    expect(s.concurrency).toBe(1);
+    expect(s.concurrency).toBe(2);
     expect(s.budgetRatio).toBe(1);
     expect(s.deadlineSec).toBe(10);
     expect(s.stallSec).toBe(300);
-    expect(s.entryTtlSec).toBe(60);
+    expect(s.entryTtlSec).toBe(1800);
     expect(s.maxAltSources).toBe(8);
+  });
+
+  it("②b 预取首数/并发数禁止设为 1(下限 2),预取缓存有效期范围 1800-7200", () => {
+    const low = setPrefetchSettings({ lookahead: 1, concurrency: 1, entryTtlSec: 60 });
+    expect(low.lookahead).toBe(2);
+    expect(low.concurrency).toBe(2);
+    expect(low.entryTtlSec).toBe(1800);
+    const high = setPrefetchSettings({ lookahead: 6, concurrency: 6, entryTtlSec: 7201 });
+    expect(high.lookahead).toBe(5);
+    expect(high.concurrency).toBe(5);
+    expect(high.entryTtlSec).toBe(7200);
+    // 边界值原样保留
+    const mid = setPrefetchSettings({ lookahead: 3, concurrency: 4, entryTtlSec: 3600 });
+    expect(mid.lookahead).toBe(3);
+    expect(mid.concurrency).toBe(4);
+    expect(mid.entryTtlSec).toBe(3600);
   });
 
   it("③ 合并语义:只改带上来的字段,其余保持现值,且落库 plugins 表即时生效", () => {

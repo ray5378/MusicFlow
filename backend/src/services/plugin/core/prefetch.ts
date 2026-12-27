@@ -29,15 +29,19 @@ export const prefetchManifest: PluginManifest = {
       key: "lookahead",
       label: "预取首数",
       type: "number",
+      min: 2,
+      max: 5,
       default: 2,
-      help: "切歌时向前预取几首;1 = 只预取下一首。范围 1-5,默认 2",
+      help: "切歌时向前预取几首(至少 2 首,禁止设为 1)。范围 2-5,默认 2;预取首数越高越稳定,但内存占用会更多。",
     },
     {
       key: "concurrency",
       label: "预取并发数",
       type: "number",
+      min: 2,
+      max: 5,
       default: 2,
-      help: "同时进行的预取任务数;1 = 串行(天翼等共享带宽的网盘源建议保持 1,并发只会一起变慢)。范围 1-4,默认 2",
+      help: "同时进行的预取任务数(至少 2 个,禁止设为 1)。范围 2-5,默认 2;之前实测设为 1 会导致卡在死链上。",
     },
     {
       key: "budgetRatio",
@@ -57,8 +61,10 @@ export const prefetchManifest: PluginManifest = {
       key: "entryTtlSec",
       label: "预取缓存有效期(秒)",
       type: "number",
+      min: 1800,
+      max: 7200,
       default: 1800,
-      help: "预取条目在内存中的保留时长(60-3600 秒);到期仍未播放则自动清除。默认 1800",
+      help: "预取条目在内存中的保留时长(1800-7200 秒);到期仍未播放则自动清除。默认 1800",
     },
     {
       key: "maxAltSources",
@@ -76,11 +82,11 @@ export const prefetchManifest: PluginManifest = {
       fields: {
         lookahead: {
           label: "Prefetch lookahead",
-          help: "How many upcoming songs to prefetch; 1 = next song only. Range 1-5, default 2.",
+          help: "How many upcoming songs to prefetch (at least 2; 1 is not allowed). Range 2-5, default 2. Higher is more stable but uses more memory.",
         },
         concurrency: {
           label: "Prefetch concurrency",
-          help: "Concurrent prefetch tasks; 1 = serial (recommended for shared-bandwidth sources). Range 1-4, default 2.",
+          help: "Concurrent prefetch tasks (at least 2; 1 is not allowed). Range 2-5, default 2. Setting it to 1 previously caused playback to get stuck on dead links.",
         },
         budgetRatio: {
           label: "Budget ratio",
@@ -92,7 +98,7 @@ export const prefetchManifest: PluginManifest = {
         },
         entryTtlSec: {
           label: "Prefetch entry TTL (seconds)",
-          help: "How long a prefetched entry stays in memory if unused (60-3600s). Default 1800.",
+          help: "How long a prefetched entry stays in memory if unused (1800-7200s). Default 1800.",
         },
         maxAltSources: {
           label: "Alternate sources",
