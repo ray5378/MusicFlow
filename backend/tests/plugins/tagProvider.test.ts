@@ -425,6 +425,122 @@ describe("tag-provider — 同曲多能力往返去重", () => {
   });
 });
 
+// ---------- 全平台候选级请求在途去重（v5.4.9）----------
+// v5.4.8 的 resolveBest 在途去重已覆盖四平台「搜索阶段」；但搜索之后的候选级请求
+// （QQ 详情/歌词、网易云封面/歌词、酷狗歌词、酷我 songinfoandlrc）此前只有完成后
+// memo，没有在途去重，并发调用仍会重复打上游（QQ 还会多占串行队列）。
+describe("tag-provider — 全平台候选级请求在途去重", () => {
+  it("QQ 详情：封面 + 元数据并发共享在途请求，musicu.fcg 只打一次", async () => {
+    const host = makeHost();
+    const [cover, meta] = await Promise.all([
+      tagProviderPlugin.searchCover(host, SONG),
+      tagProviderPlugin.searchMetadata(host, SONG),
+    ]);
+    expect(cover?.url).toContain("000MkMni19ClKG");
+    expect(meta?.genre).toBe("R&B");
+    expect(detailCalls(host)).toBe(1);
+  });
+
+  it("QQ 歌词：同曲并发两次 searchLyrics，歌词接口只打一次", async () => {
+    const host = makeHost();
+    const [a, b] = await Promise.all([
+      tagProviderPlugin.searchLyrics(host, SONG),
+      tagProviderPlugin.searchLyrics(host, SONG),
+    ]);
+    expect(a?.lrc).toContain("[ti:告白气球]");
+    expect(b?.lrc).toContain("[ti:告白气球]");
+    expect(host.calls.filter((u: string) => u.includes("lyric/fcgi-bin")).length).toBe(1);
+  });
+
+  it("网易云歌词：同曲并发两次 searchLyrics，歌词接口只打一次", async () => {
+    const host = routeHost({
+      map: { [F_QQ_SEARCH]: SEARCH_EMPTY, [F_NS_SEARCH]: NS_SEARCH, [F_NS_LYRIC]: NS_LYRIC },
+    });
+    const [a, b] = await Promise.all([
+      tagProviderPlugin.searchLyrics(host, SONG),
+      tagProviderPlugin.searchLyrics(host, SONG),
+    ]);
+    expect(a?.lrc).toContain("告白气球");
+    expect(b?.lrc).toContain("告白气球");
+    expect(host.calls.filter((u: string) => u.includes(F_NS_LYRIC)).length).toBe(1);
+  });
+
+  it("网易云封面：搜索无 picUrl 时并发取封面，详情接口只打一次", async () => {
+    const noPic = {
+      code: 200,
+      result: {
+        songs: [
+          {
+            id: 2716020167,
+            name: "告白气球",
+            artists: [{ id: 6452, name: "周杰伦" }],
+            album: { id: 275301855, name: "周杰伦的床边故事" },
+            duration: 215666,
+          },
+        ],
+      },
+    };
+    const host = routeHost({
+      map: { [F_QQ_SEARCH]: SEARCH_EMPTY, [F_NS_SEARCH]: noPic, [F_NS_DETAIL]: NS_DETAIL },
+    });
+    const [a, b] = await Promise.all([
+      tagProviderPlugin.searchCover(host, SONG),
+      tagProviderPlugin.searchCover(host, SONG),
+    ]);
+    expect(a?.url).toContain("music.126.net");
+    expect(b?.url).toContain("music.126.net");
+    expect(host.calls.filter((u: string) => u.includes(F_NS_DETAIL)).length).toBe(1);
+  });
+
+  it("酷狗歌词：同曲并发两次 searchLyrics，歌词搜索与下载各只打一次", async () => {
+    const lrc = "[ti:告白气球]\n[00:01.00]塞纳河畔\n[00:10.00]第二句\n[00:20.00]第三句\n[00:30.00]第四句";
+    const host = routeHost({
+      map: {
+        [F_QQ_SEARCH]: SEARCH_EMPTY,
+        [F_KG_SEARCH]: KG_SEARCH,
+        [F_KG_LYRIC_SEARCH]: { candidates: [{ id: "ly1", accesskey: "ak", duration: 215000 }] },
+        [F_KG_LYRIC_DL]: { fmt: "lrc", content: Buffer.from(lrc, "utf8").toString("base64") },
+      },
+    });
+    const [a, b] = await Promise.all([
+      tagProviderPlugin.searchLyrics(host, SONG),
+      tagProviderPlugin.searchLyrics(host, SONG),
+    ]);
+    expect(a?.lrc).toBe(lrc);
+    expect(b?.lrc).toBe(lrc);
+    expect(host.calls.filter((u: string) => u.includes(F_KG_LYRIC_SEARCH)).length).toBe(1);
+    expect(host.calls.filter((u: string) => u.includes(F_KG_LYRIC_DL)).length).toBe(1);
+  });
+
+  it("酷我 songinfoandlrc：元数据 + 歌词并发共享在途请求，接口只打一次", async () => {
+    const kwNoAlbum =
+      "{'abslist':[{'MUSICRID':'MUSIC_118980','NAME':'告白气球','ARTIST':'周杰伦','ALBUM':'','DURATION':'215'}]}";
+    const songInfo = {
+      data: {
+        songinfo: { album: "周杰伦的床边故事", duration: 215 },
+        lrclist: [
+          { time: "1.5", lineLyric: "第一句" },
+          { time: "61.25", lineLyric: "第二句" },
+          { time: "90.0", lineLyric: "第三句" },
+          { time: "120.0", lineLyric: "第四句" },
+          { time: "150.0", lineLyric: "第五句" },
+        ],
+      },
+    };
+    const host = routeHost({
+      rawFor: { [F_KW_SEARCH]: kwNoAlbum },
+      map: { [F_QQ_SEARCH]: SEARCH_EMPTY, [F_KW_INFO]: songInfo },
+    });
+    const [meta, lyr] = await Promise.all([
+      tagProviderPlugin.searchMetadata(host, SONG),
+      tagProviderPlugin.searchLyrics(host, SONG),
+    ]);
+    expect(meta?.album).toBe("周杰伦的床边故事");
+    expect(lyr?.lrc).toContain("第一句");
+    expect(host.calls.filter((u: string) => u.includes(F_KW_INFO)).length).toBe(1);
+  });
+});
+
 // ---------- QQ 侧请求限流（防封 IP，2026-10-17 产品要求）----------
 describe("tag-provider — QQ 侧请求限流", () => {
   it("相邻两次 QQ 请求间隔 ≥1.2s（+300~800ms 抖动），跨调用（全局队列）同样生效", async () => {

@@ -200,9 +200,19 @@ function qqRequestJson(host: PluginHost, url: string, init: any = {}): Promise<a
 const MEMO_TTL_MS = 180_000;
 const MEMO_MAX = 2000;
 const memo = new Map<string, { at: number; val: unknown }>();
-// 同曲在途 resolveBest 去重：封面/歌词/元数据并发调用时共享同一次搜索，
-// 避免重复占用 QQ 串行节流队列（并发抢队列会把歌词请求顶到 10s 单源预算）。
-const inflightBest = new Map<string, Promise<MatchResult | null>>();
+// 全平台在途去重：同一 key 的并发请求共享同一个 promise（与 memo 互补——memo 只覆盖
+// 已完成的结果）。resolveBest 与各平台候选级请求（详情/歌词/封面）都经此合并，
+// 避免封面/歌词/元数据并发调用重复打上游；QQ 侧重复请求还会额外占用串行节流队列。
+const inflightCalls = new Map<string, Promise<unknown>>();
+function dedupeInFlight<T>(key: string, fn: () => Promise<T>): Promise<T> {
+  const pending = inflightCalls.get(key);
+  if (pending) return pending as Promise<T>;
+  const p = fn().finally(() => {
+    if (inflightCalls.get(key) === p) inflightCalls.delete(key);
+  });
+  inflightCalls.set(key, p);
+  return p;
+}
 
 function memoGet<T>(key: string): T | undefined {
   const hit = memo.get(key);
@@ -253,7 +263,7 @@ function negSet(key: string, transient: boolean): void {
 export function __resetTagProviderMemo(): void {
   memo.clear();
   negMemo.clear();
-  inflightBest.clear();
+  inflightCalls.clear();
   netFailureSeq = 0;
 }
 
@@ -616,30 +626,32 @@ async function qqSearch(host: PluginHost, title: string, artist: string): Promis
   const cached = memoGet<QqCandidate[]>(memoKey);
   if (cached) return cached;
 
-  // 端点固定 search_for_qq_cp:client_search_cp 生产恒 500(见文件头)。
-  const url = "https://c.y.qq.com/soso/fcgi-bin/search_for_qq_cp?w=" + encodeURIComponent(kw)
-    + "&format=json&p=1&n=10&cr=1&new_json=1";
-  const data = await qqRequestJson(host, url, { headers: { Referer: "https://y.qq.com/" } });
-  if (data === null) return []; // 请求失败不写缓存
-  const list = data?.data?.song?.list;
-  const out: QqCandidate[] = [];
-  if (Array.isArray(list)) {
-    for (const s of list) {
-      const mid = String(s?.mid ?? s?.songmid ?? "");
-      const name = cleanPlatformText(s?.title ?? s?.songname ?? "");
-      if (!mid || !name) continue;
-      out.push({
-        platform: "qq",
-        id: mid,
-        name,
-        singerName: pickSingerName(s),
-        albumName: cleanPlatformText(s?.album?.name ?? ""),
-        durationSec: Number(s?.interval) || 0,
-      });
+  return dedupeInFlight(memoKey, async () => {
+    // 端点固定 search_for_qq_cp:client_search_cp 生产恒 500(见文件头)。
+    const url = "https://c.y.qq.com/soso/fcgi-bin/search_for_qq_cp?w=" + encodeURIComponent(kw)
+      + "&format=json&p=1&n=10&cr=1&new_json=1";
+    const data = await qqRequestJson(host, url, { headers: { Referer: "https://y.qq.com/" } });
+    if (data === null) return []; // 请求失败不写缓存
+    const list = data?.data?.song?.list;
+    const out: QqCandidate[] = [];
+    if (Array.isArray(list)) {
+      for (const s of list) {
+        const mid = String(s?.mid ?? s?.songmid ?? "");
+        const name = cleanPlatformText(s?.title ?? s?.songname ?? "");
+        if (!mid || !name) continue;
+        out.push({
+          platform: "qq",
+          id: mid,
+          name,
+          singerName: pickSingerName(s),
+          albumName: cleanPlatformText(s?.album?.name ?? ""),
+          durationSec: Number(s?.interval) || 0,
+        });
+      }
     }
-  }
-  memoSet(memoKey, out);
-  return out;
+    memoSet(memoKey, out);
+    return out;
+  });
 }
 
 /** 歌手名串:new_json=1 时 `singer` 是对象数组,旧结构是 `singername` 字符串。 */
@@ -658,24 +670,26 @@ async function qqSongDetail(host: PluginHost, mid: string): Promise<{ track: any
   const cached = memoGet<{ track: any; info: any }>(memoKey);
   if (cached) return cached;
 
-  const body = JSON.stringify({
-    comm: { ct: 24, cv: 0 },
-    req: {
-      module: "music.pf_song_detail_svr",
-      method: "get_song_detail_yqq",
-      param: { song_type: 0, song_mid: mid },
-    },
+  return dedupeInFlight(memoKey, async () => {
+    const body = JSON.stringify({
+      comm: { ct: 24, cv: 0 },
+      req: {
+        module: "music.pf_song_detail_svr",
+        method: "get_song_detail_yqq",
+        param: { song_type: 0, song_mid: mid },
+      },
+    });
+    const data = await qqRequestJson(host, "https://u.y.qq.com/cgi-bin/musicu.fcg?format=json", {
+      method: "POST",
+      headers: { Referer: "https://y.qq.com/", "Content-Type": "application/json" },
+      body,
+    });
+    const d = data?.req?.data;
+    if (!d?.track_info) return null; // 未命中/失败:不写缓存
+    const out = { track: d.track_info, info: d.info || {} };
+    memoSet(memoKey, out);
+    return out;
   });
-  const data = await qqRequestJson(host, "https://u.y.qq.com/cgi-bin/musicu.fcg?format=json", {
-    method: "POST",
-    headers: { Referer: "https://y.qq.com/", "Content-Type": "application/json" },
-    body,
-  });
-  const d = data?.req?.data;
-  if (!d?.track_info) return null; // 未命中/失败:不写缓存
-  const out = { track: d.track_info, info: d.info || {} };
-  memoSet(memoKey, out);
-  return out;
 }
 
 /** 从 `req.data.info.genre.content[].value` 取**可读**风格名;取不到返回 undefined。 */
@@ -689,14 +703,16 @@ function pickGenre(info: any): string | undefined {
 }
 
 async function qqLyric(host: PluginHost, mid: string): Promise<string | null> {
-  const url = "https://c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg?songmid="
-    + encodeURIComponent(mid) + "&format=json&nobase64=1";
-  const data = await qqRequestJson(host, url, {
-    headers: { Referer: "https://y.qq.com/portal/player.html" },
+  return dedupeInFlight(`qq:ly:${mid}`, async () => {
+    const url = "https://c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg?songmid="
+      + encodeURIComponent(mid) + "&format=json&nobase64=1";
+    const data = await qqRequestJson(host, url, {
+      headers: { Referer: "https://y.qq.com/portal/player.html" },
+    });
+    const raw = data?.lyric;
+    if (!raw || typeof raw !== "string") return null;
+    return maybeDecodeLyric(raw);
   });
-  const raw = data?.lyric;
-  if (!raw || typeof raw !== "string") return null;
-  return maybeDecodeLyric(raw);
 }
 
 /** 有的响应即使带 nobase64=1 仍是 base64,在「看起来不像 LRC」时尝试解码。 */
@@ -732,47 +748,49 @@ async function nsSearch(host: PluginHost, title: string, artist: string): Promis
   const cached = memoGet<NsCandidate[]>(memoKey);
   if (cached) return cached;
 
-  const data = await requestJson(host, "https://music.163.com/api/cloudsearch/pc", {
-    method: "POST",
-    headers: { Referer: "https://music.163.com/", "Content-Type": "application/x-www-form-urlencoded" },
-    body: "s=" + encodeURIComponent(kw) + "&type=1&limit=10&offset=0",
-  });
-  if (data === null) return [];
-  const list = data?.result?.songs;
-  const out: NsCandidate[] = [];
-  if (Array.isArray(list)) {
-    for (const s of list) {
-      const id = String(s?.id ?? "");
-      const name = cleanPlatformText(s?.name ?? "");
-      if (!id || !name) continue;
-      // 新结构 ar[]/al{};旧结构 artists[]/album{}。两者都兼容。
-      const ar = Array.isArray(s?.ar) ? s.ar : (Array.isArray(s?.artists) ? s.artists : []);
-      const al = s?.al ?? s?.album ?? {};
-      const publishTimeMs = Number(s?.publishTime ?? al?.publishTime) || 0;
-      const dtMs = Number(s?.dt ?? s?.duration) || 0;
-      const pic = typeof al?.picUrl === "string" ? al.picUrl : "";
-      const track = Number(s?.no);
-      out.push({
-        platform: "netease",
-        id,
-        name,
-        singerName: ar
-          .map((x: any) => (typeof x?.name === "string" ? x.name.trim() : ""))
-          .filter(Boolean)
-          .join("/"),
-        albumName: cleanPlatformText(al?.name ?? ""),
-        // 单位纪律:网易云给**毫秒**,换算成秒与核心契约(秒)对齐。
-        durationSec: Math.round(dtMs / 1000),
-        year: yearFromMs(publishTimeMs),
-        publishTimeMs,
-        // 封面直链(已带);http 升级为 https,避免下游下载/展示被降级。
-        coverUrl: pic ? pic.replace(/^http:/, "https:") : undefined,
-        track: Number.isFinite(track) && track > 0 ? track : undefined,
-      });
+  return dedupeInFlight(memoKey, async () => {
+    const data = await requestJson(host, "https://music.163.com/api/cloudsearch/pc", {
+      method: "POST",
+      headers: { Referer: "https://music.163.com/", "Content-Type": "application/x-www-form-urlencoded" },
+      body: "s=" + encodeURIComponent(kw) + "&type=1&limit=10&offset=0",
+    });
+    if (data === null) return [];
+    const list = data?.result?.songs;
+    const out: NsCandidate[] = [];
+    if (Array.isArray(list)) {
+      for (const s of list) {
+        const id = String(s?.id ?? "");
+        const name = cleanPlatformText(s?.name ?? "");
+        if (!id || !name) continue;
+        // 新结构 ar[]/al{};旧结构 artists[]/album{}。两者都兼容。
+        const ar = Array.isArray(s?.ar) ? s.ar : (Array.isArray(s?.artists) ? s.artists : []);
+        const al = s?.al ?? s?.album ?? {};
+        const publishTimeMs = Number(s?.publishTime ?? al?.publishTime) || 0;
+        const dtMs = Number(s?.dt ?? s?.duration) || 0;
+        const pic = typeof al?.picUrl === "string" ? al.picUrl : "";
+        const track = Number(s?.no);
+        out.push({
+          platform: "netease",
+          id,
+          name,
+          singerName: ar
+            .map((x: any) => (typeof x?.name === "string" ? x.name.trim() : ""))
+            .filter(Boolean)
+            .join("/"),
+          albumName: cleanPlatformText(al?.name ?? ""),
+          // 单位纪律:网易云给**毫秒**,换算成秒与核心契约(秒)对齐。
+          durationSec: Math.round(dtMs / 1000),
+          year: yearFromMs(publishTimeMs),
+          publishTimeMs,
+          // 封面直链(已带);http 升级为 https,避免下游下载/展示被降级。
+          coverUrl: pic ? pic.replace(/^http:/, "https:") : undefined,
+          track: Number.isFinite(track) && track > 0 ? track : undefined,
+        });
+      }
     }
-  }
-  memoSet(memoKey, out);
-  return out;
+    memoSet(memoKey, out);
+    return out;
+  });
 }
 
 /** 封面直链:搜索响应只有 picId,故二次调详情接口取 album.picUrl。 */
@@ -781,25 +799,29 @@ async function nsCoverUrl(host: PluginHost, id: string): Promise<string | null> 
   const cached = memoGet<string>(memoKey);
   if (cached) return cached;
 
-  const data = await requestJson(
-    host,
-    "https://music.163.com/api/song/detail/?ids=[" + encodeURIComponent(id) + "]",
-    { headers: { Referer: "https://music.163.com/" } },
-  );
-  const pic = data?.songs?.[0]?.album?.picUrl;
-  if (!(typeof pic === "string" && pic)) return null;
-  memoSet(memoKey, pic);
-  return pic;
+  return dedupeInFlight(memoKey, async () => {
+    const data = await requestJson(
+      host,
+      "https://music.163.com/api/song/detail/?ids=[" + encodeURIComponent(id) + "]",
+      { headers: { Referer: "https://music.163.com/" } },
+    );
+    const pic = data?.songs?.[0]?.album?.picUrl;
+    if (!(typeof pic === "string" && pic)) return null;
+    memoSet(memoKey, pic);
+    return pic;
+  });
 }
 
 async function nsLyric(host: PluginHost, id: string): Promise<string | null> {
-  const data = await requestJson(
-    host,
-    "https://music.163.com/api/song/lyric?os=pc&id=" + encodeURIComponent(id) + "&lv=-1&kv=-1&tv=-1",
-    { headers: { Referer: "https://music.163.com/" } },
-  );
-  const raw = data?.lrc?.lyric;
-  return typeof raw === "string" && raw.trim() ? raw : null;
+  return dedupeInFlight(`ns:ly:${id}`, async () => {
+    const data = await requestJson(
+      host,
+      "https://music.163.com/api/song/lyric?os=pc&id=" + encodeURIComponent(id) + "&lv=-1&kv=-1&tv=-1",
+      { headers: { Referer: "https://music.163.com/" } },
+    );
+    const raw = data?.lrc?.lyric;
+    return typeof raw === "string" && raw.trim() ? raw : null;
+  });
 }
 
 // ==================== 酷狗音乐 ====================
@@ -820,36 +842,38 @@ async function kugouSearch(host: PluginHost, title: string, artist: string): Pro
   const cached = memoGet<PlatformCandidate[]>(memoKey);
   if (cached) return cached;
 
-  const t = String(Date.now());
-  const sig = kugouSignature(kw, t);
-  const url = "https://complexsearch.kugou.com/v2/search/song?keyword=" + encodeURIComponent(kw)
-    + `&page=1&pagesize=10&bitrate=0&isfuzzy=0&tag=em&inputtype=0&platform=WebFilter&userid=-1`
-    + `&clientver=2000&iscorrection=1&privilege_filter=0&srcappid=2919&clienttime=${t}&mid=${t}`
-    + `&uuid=${t}&dfid=-&signature=${sig}`;
-  const data = await requestJson(host, url, { headers: { Referer: "https://www.kugou.com/" } });
-  if (data === null) return [];
-  const list = data?.data?.lists;
-  const out: PlatformCandidate[] = [];
-  if (Array.isArray(list)) {
-    for (const s of list) {
-      const id = String(s?.FileHash ?? "");
-      const name = cleanPlatformText(s?.SongName ?? "");
-      if (!id || !name) continue;
-      out.push({
-        platform: "kugou",
-        id,
-        name,
-        // 酷狗多歌手以「、」分隔,统一成 `/` 与其它平台同形。
-        singerName: cleanPlatformText(s?.SingerName ?? "").split("、").join("/"),
-        albumName: cleanPlatformText(s?.AlbumName ?? ""),
-        durationSec: Number(s?.Duration) || 0,
-        year: parseYear(s?.PublishDate),
-        coverUrl: kugouCoverUrl(s?.Image),
-      });
+  return dedupeInFlight(memoKey, async () => {
+    const t = String(Date.now());
+    const sig = kugouSignature(kw, t);
+    const url = "https://complexsearch.kugou.com/v2/search/song?keyword=" + encodeURIComponent(kw)
+      + `&page=1&pagesize=10&bitrate=0&isfuzzy=0&tag=em&inputtype=0&platform=WebFilter&userid=-1`
+      + `&clientver=2000&iscorrection=1&privilege_filter=0&srcappid=2919&clienttime=${t}&mid=${t}`
+      + `&uuid=${t}&dfid=-&signature=${sig}`;
+    const data = await requestJson(host, url, { headers: { Referer: "https://www.kugou.com/" } });
+    if (data === null) return [];
+    const list = data?.data?.lists;
+    const out: PlatformCandidate[] = [];
+    if (Array.isArray(list)) {
+      for (const s of list) {
+        const id = String(s?.FileHash ?? "");
+        const name = cleanPlatformText(s?.SongName ?? "");
+        if (!id || !name) continue;
+        out.push({
+          platform: "kugou",
+          id,
+          name,
+          // 酷狗多歌手以「、」分隔,统一成 `/` 与其它平台同形。
+          singerName: cleanPlatformText(s?.SingerName ?? "").split("、").join("/"),
+          albumName: cleanPlatformText(s?.AlbumName ?? ""),
+          durationSec: Number(s?.Duration) || 0,
+          year: parseYear(s?.PublishDate),
+          coverUrl: kugouCoverUrl(s?.Image),
+        });
+      }
     }
-  }
-  memoSet(memoKey, out);
-  return out;
+    memoSet(memoKey, out);
+    return out;
+  });
 }
 
 /** 酷狗封面:`http://imge.kugou.com/stdmusic/{size}/...`;歌手头像(singerimg)不是专辑封面,视为无。 */
@@ -869,42 +893,44 @@ async function kugouLyric(host: PluginHost, c: PlatformCandidate): Promise<strin
   const cached = memoGet<string>(memoKey);
   if (cached !== undefined) return cached;
 
-  const kw = [c.name, isArtistPlaceholder(c.singerName) ? "" : c.singerName].filter(Boolean).join(" ");
-  const durMs = Math.max(0, Math.round((Number(c.durationSec) || 0) * 1000));
-  const queryKugouLyric = (keyword: string) =>
-    requestJson(
+  return dedupeInFlight(memoKey, async () => {
+    const kw = [c.name, isArtistPlaceholder(c.singerName) ? "" : c.singerName].filter(Boolean).join(" ");
+    const durMs = Math.max(0, Math.round((Number(c.durationSec) || 0) * 1000));
+    const queryKugouLyric = (keyword: string) =>
+      requestJson(
+        host,
+        "https://lyrics.kugou.com/search?ver=1&man=yes&client=pc&keyword=" + encodeURIComponent(keyword)
+          + `&duration=${durMs}&hash=${encodeURIComponent(c.id)}`,
+        { headers: { Referer: "https://www.kugou.com/" } },
+      );
+    const search = await queryKugouLyric(kw);
+    let list = search?.candidates;
+    if ((!Array.isArray(list) || list.length === 0) && !isArtistPlaceholder(c.singerName)) {
+      // 别名关键词兜底：主关键词未命中时用别名展示名补搜一次（沿用原 memo 键）。
+      const aliasName = aliasDisplayNames(c.singerName, 1)[0];
+      if (aliasName) {
+        const altKw = [c.name, aliasName].filter(Boolean).join(" ");
+        const alt = await queryKugouLyric(altKw);
+        if (Array.isArray(alt?.candidates) && alt.candidates.length > 0) list = alt.candidates;
+      }
+    }
+    if (!Array.isArray(list) || list.length === 0) return null;
+    const pick = pickKugouLyricCandidate(list, durMs);
+    if (!pick?.id) return null;
+    const dl = await requestJson(
       host,
-      "https://lyrics.kugou.com/search?ver=1&man=yes&client=pc&keyword=" + encodeURIComponent(keyword)
-        + `&duration=${durMs}&hash=${encodeURIComponent(c.id)}`,
+      "https://lyrics.kugou.com/download?ver=1&client=pc&id=" + encodeURIComponent(String(pick.id))
+        + "&accesskey=" + encodeURIComponent(String(pick?.accesskey ?? "")) + "&fmt=lrc&charset=utf8",
       { headers: { Referer: "https://www.kugou.com/" } },
     );
-  const search = await queryKugouLyric(kw);
-  let list = search?.candidates;
-  if ((!Array.isArray(list) || list.length === 0) && !isArtistPlaceholder(c.singerName)) {
-    // 别名关键词兜底：主关键词未命中时用别名展示名补搜一次（沿用原 memo 键）。
-    const aliasName = aliasDisplayNames(c.singerName, 1)[0];
-    if (aliasName) {
-      const altKw = [c.name, aliasName].filter(Boolean).join(" ");
-      const alt = await queryKugouLyric(altKw);
-      if (Array.isArray(alt?.candidates) && alt.candidates.length > 0) list = alt.candidates;
-    }
-  }
-  if (!Array.isArray(list) || list.length === 0) return null;
-  const pick = pickKugouLyricCandidate(list, durMs);
-  if (!pick?.id) return null;
-  const dl = await requestJson(
-    host,
-    "https://lyrics.kugou.com/download?ver=1&client=pc&id=" + encodeURIComponent(String(pick.id))
-      + "&accesskey=" + encodeURIComponent(String(pick?.accesskey ?? "")) + "&fmt=lrc&charset=utf8",
-    { headers: { Referer: "https://www.kugou.com/" } },
-  );
-  const content = dl?.content;
-  if (typeof content !== "string" || !content) return null;
-  const lrc = normalizeLrc(Buffer.from(content, "base64").toString("utf8"));
-  // 只认带时间戳/标签的 LRC;解出来不是歌词(如 KRC 密文乱码)一律当没有。
-  if (!lrc || !lrc.includes("[")) return null;
-  memoSet(memoKey, lrc);
-  return lrc;
+    const content = dl?.content;
+    if (typeof content !== "string" || !content) return null;
+    const lrc = normalizeLrc(Buffer.from(content, "base64").toString("utf8"));
+    // 只认带时间戳/标签的 LRC;解出来不是歌词(如 KRC 密文乱码)一律当没有。
+    if (!lrc || !lrc.includes("[")) return null;
+    memoSet(memoKey, lrc);
+    return lrc;
+  });
 }
 
 /** 歌词候选挑选:时长与候选曲目接近(±5s)的优先,否则第一个。 */
@@ -986,39 +1012,41 @@ async function kuwoSearch(host: PluginHost, title: string, artist: string): Prom
   const cached = memoGet<PlatformCandidate[]>(memoKey);
   if (cached) return cached;
 
-  // web 版 /api/www/* 在本网络恒 "request is illegal";r.s 稳定可用(240 实测 200,~0.17s)。
-  const url = "http://search.kuwo.cn/r.s?all=" + encodeURIComponent(kw)
-    + "&ft=music&itemset=web_2013&client=kt&pn=0&rn=10&rformat=json&encoding=utf8"
-    + "&vipver=1&show_copyright_off=1&pcmp4=1&mobi=1";
-  const text = await requestText(host, url, { headers: { Referer: "http://www.kuwo.cn/" } });
-  if (!text) return [];
-  let data: any = null;
-  try {
-    data = JSON.parse(singleQuoteToJson(text));
-  } catch {
-    data = null; // 结构异常 → 当作无候选(不抛)
-  }
-  if (data === null) return [];
-  const list = data?.abslist;
-  const out: PlatformCandidate[] = [];
-  if (Array.isArray(list)) {
-    for (const s of list) {
-      const rid = cleanPlatformText(s?.MUSICRID).replace(/^MUSIC_/, "");
-      const name = cleanPlatformText(s?.NAME);
-      if (!rid || !name) continue;
-      out.push({
-        platform: "kuwo",
-        id: rid,
-        name,
-        singerName: cleanPlatformText(s?.ARTIST),
-        albumName: cleanPlatformText(s?.ALBUM),
-        durationSec: Number(s?.DURATION) || 0,
-        coverUrl: kuwoCoverUrl(s?.web_albumpic_short),
-      });
+  return dedupeInFlight(memoKey, async () => {
+    // web 版 /api/www/* 在本网络恒 "request is illegal";r.s 稳定可用(240 实测 200,~0.17s)。
+    const url = "http://search.kuwo.cn/r.s?all=" + encodeURIComponent(kw)
+      + "&ft=music&itemset=web_2013&client=kt&pn=0&rn=10&rformat=json&encoding=utf8"
+      + "&vipver=1&show_copyright_off=1&pcmp4=1&mobi=1";
+    const text = await requestText(host, url, { headers: { Referer: "http://www.kuwo.cn/" } });
+    if (!text) return [];
+    let data: any = null;
+    try {
+      data = JSON.parse(singleQuoteToJson(text));
+    } catch {
+      data = null; // 结构异常 → 当作无候选(不抛)
     }
-  }
-  memoSet(memoKey, out);
-  return out;
+    if (data === null) return [];
+    const list = data?.abslist;
+    const out: PlatformCandidate[] = [];
+    if (Array.isArray(list)) {
+      for (const s of list) {
+        const rid = cleanPlatformText(s?.MUSICRID).replace(/^MUSIC_/, "");
+        const name = cleanPlatformText(s?.NAME);
+        if (!rid || !name) continue;
+        out.push({
+          platform: "kuwo",
+          id: rid,
+          name,
+          singerName: cleanPlatformText(s?.ARTIST),
+          albumName: cleanPlatformText(s?.ALBUM),
+          durationSec: Number(s?.DURATION) || 0,
+          coverUrl: kuwoCoverUrl(s?.web_albumpic_short),
+        });
+      }
+    }
+    memoSet(memoKey, out);
+    return out;
+  });
 }
 
 /** 酷我封面:`http://img1.kuwo.cn/star/albumcover/<web_albumpic_short>`(240 实测 200 image/jpeg)。 */
@@ -1033,13 +1061,15 @@ async function kuwoSongRaw(host: PluginHost, rid: string): Promise<any> {
   const memoKey = `kw:raw:${rid}`;
   const cached = memoGet<any>(memoKey);
   if (cached) return cached;
-  const data = await requestJson(
-    host,
-    "https://m.kuwo.cn/newh5/singles/songinfoandlrc?musicId=" + encodeURIComponent(rid),
-    { headers: { Referer: "https://www.kuwo.cn/" } },
-  );
-  if (data?.data) memoSet(memoKey, data);
-  return data;
+  return dedupeInFlight(memoKey, async () => {
+    const data = await requestJson(
+      host,
+      "https://m.kuwo.cn/newh5/singles/songinfoandlrc?musicId=" + encodeURIComponent(rid),
+      { headers: { Referer: "https://www.kuwo.cn/" } },
+    );
+    if (data?.data) memoSet(memoKey, data);
+    return data;
+  });
 }
 
 /** 酷我歌曲信息(专辑 / 时长缺失时补全):songinfo 里 artist 可能为空,只取 album/duration。 */
@@ -1132,14 +1162,7 @@ async function resolveBest(host: PluginHost, song: LyricSongInput): Promise<Matc
   const cached = memoGet<MatchResult>(key);
   if (cached) return cached;
   // 在途去重：并发调用（如封面+歌词）共享同一次搜索，不再各自入 QQ 串行队列。
-  const pending = inflightBest.get(key);
-  if (pending) return pending;
-
-  const p = resolveBestUncached(host, song, title, key).finally(() => {
-    if (inflightBest.get(key) === p) inflightBest.delete(key);
-  });
-  inflightBest.set(key, p);
-  return p;
+  return dedupeInFlight(key, () => resolveBestUncached(host, song, title, key));
 }
 
 async function resolveBestUncached(
@@ -1218,24 +1241,26 @@ async function resolveAll(host: PluginHost, song: LyricSongInput): Promise<Array
   if (negGet(key)) return []; // F3:负缓存命中(同曲刚失败过)
   const cached = memoGet<Array<PlatformCandidate & { score: CandidateScore }>>(key);
   if (cached) return cached;
-  const failSeq0 = netFailureSeq;
-  let ranked = await searchAllRanked(host, song, title, artist);
-  // 别名关键词兜底：主关键词全平台无候选时补一次（沿用原缓存键）。
-  if (ranked.length === 0) {
-    const aliasArtist = aliasFallbackArtist(song);
-    if (aliasArtist) ranked = await searchAllRanked(host, song, title, aliasArtist);
-  }
-  if (ranked.length > 0) {
-    memoSet(key, ranked);
-    // F3:全平台候选已就绪 → 同步回填 resolveBest,后续 firstAvailable 不再重复搜索。
-    const bestKey = `best:${resolveKey(song)}`;
-    if (!memoGet<MatchResult>(bestKey)) {
-      memoSet(bestKey, { ranked: ranked.slice(0, MAX_MATCH_TRIES), earlyExit: false } as MatchResult);
+  return dedupeInFlight(key, async () => {
+    const failSeq0 = netFailureSeq;
+    let ranked = await searchAllRanked(host, song, title, artist);
+    // 别名关键词兜底：主关键词全平台无候选时补一次（沿用原缓存键）。
+    if (ranked.length === 0) {
+      const aliasArtist = aliasFallbackArtist(song);
+      if (aliasArtist) ranked = await searchAllRanked(host, song, title, aliasArtist);
     }
-  } else {
-    negSet(key, netFailureSeq !== failSeq0);
-  }
-  return ranked;
+    if (ranked.length > 0) {
+      memoSet(key, ranked);
+      // F3:全平台候选已就绪 → 同步回填 resolveBest,后续 firstAvailable 不再重复搜索。
+      const bestKey = `best:${resolveKey(song)}`;
+      if (!memoGet<MatchResult>(bestKey)) {
+        memoSet(bestKey, { ranked: ranked.slice(0, MAX_MATCH_TRIES), earlyExit: false } as MatchResult);
+      }
+    } else {
+      negSet(key, netFailureSeq !== failSeq0);
+    }
+    return ranked;
+  });
 }
 
 // ==================== 专辑多平台一致判定 ====================
