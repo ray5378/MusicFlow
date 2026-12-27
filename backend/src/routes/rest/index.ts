@@ -287,6 +287,15 @@ function fail(code: number, message: string) {
   return { "subsonic-response": { status: "failed", version: API_VERSION, serverVersion: SERVER_VERSION, type: "MusicFlow", openSubsonic: true, error: { code, message } } };
 }
 
+// /rest/stream 在回响应头前的显式失败一律 HTTP 404 + Subsonic failed 信封。
+// 不能只回 HTTP 200 + JSON：Windows(media_kit/libmpv) 把 200 当音源托管后，拿到
+// 非音频 JSON 会停在 idle 且 setUrl Future 永不终态 → 音频引擎死锁（歌名在走、
+// 位置恒 0、不再发起新的 /rest/stream）。404 让 libmpv 明确报错、走客户端既有
+// setUrl reject → 自动跳歌链，同时保留 Subsonic 客户端可读的 failed body。
+function streamFail(c: any, code: number, message: string, status = 404) {
+  return c.json(fail(code, message), status);
+}
+
 const ERR_NOT_FOUND = (what: string) => err(70, `${what} not found`);
 
 function getStarredSet(userId?: string): Set<string> {
@@ -2816,7 +2825,7 @@ type SongRow = typeof songs.$inferSelect;
 restRoutes.get("/stream", permMiddleware(PERM.LIBRARY_STREAM), async (c) => {
   const id = getParam(c, "id") || "";
   let song = db.select().from(songs).where(eq(songs.id, id)).get();
-  if (!song) return c.json(fail(70, "Song not found"));
+  if (!song) return streamFail(c, 70, "Song not found");
   song = await resolvePreferredSong(song);
 
   // P2-1:Range 在实时管道流上无意义(无字节总量可供续传),一律忽略走全流 200;
@@ -2873,12 +2882,12 @@ restRoutes.get("/stream", permMiddleware(PERM.LIBRARY_STREAM), async (c) => {
       const input = await resolveTranscodeInput(c, song, { buffering: true, prefetch });
       if (!input) {
         notifyStreamFailure();
-        return c.json(fail(0, "No playable stream"));
+        return streamFail(c, 0, "No playable stream");
       }
       noteStreamPlay();
       return await serveRawSong(c, song, input);
     } catch (e: any) {
-      return c.json(fail(0, e.message || "Stream failed"));
+      return streamFail(c, 0, e.message || "Stream failed");
     }
   }
 
@@ -2912,16 +2921,16 @@ restRoutes.get("/stream", permMiddleware(PERM.LIBRARY_STREAM), async (c) => {
     const input = await resolveTranscodeInput(c, song, { buffering: timeOffset === 0, prefetch });
     if (!input) {
       notifyStreamFailure();
-      return c.json(fail(0, "No playable stream"));
+      return streamFail(c, 0, "No playable stream");
     }
     if ((song.type || "local") !== "web") {
       const parsedLocal = parseSongPath(song.path);
-      if (!parsedLocal) return c.json(fail(0, "Invalid song path"));
+      if (!parsedLocal) return streamFail(c, 0, "Invalid song path");
       // 只有本地 l: 行才做 fs 探测；WebDAV(w:)/SMB(s:) 是网络源，本地文件系统
       // 上当然不存在，误判会导致 SMB 行直接 404。
       if (parsedLocal.type === "l") {
         const fs = await import("fs");
-        if (!fs.existsSync(parsedLocal.filePath)) return c.json(fail(70, "File not found"));
+        if (!fs.existsSync(parsedLocal.filePath)) return streamFail(c, 70, "File not found");
       }
     }
     noteStreamPlay();
@@ -2958,7 +2967,7 @@ restRoutes.get("/stream", permMiddleware(PERM.LIBRARY_STREAM), async (c) => {
       prefetch,
     });
   } catch (e: any) {
-    return c.json(fail(0, e.message || "Stream failed"));
+    return streamFail(c, 0, e.message || "Stream failed");
   }
 });
 

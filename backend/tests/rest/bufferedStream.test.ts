@@ -226,6 +226,10 @@ function hasFlacMagic(buf: Buffer): boolean {
 
 // ---------------- 路由级:WEBDAV 路径 ----------------
 
+// 契约：/rest/stream 在回响应头前的显式失败一律 HTTP 404 + Subsonic failed 信封。
+// 不能回 HTTP 200 + JSON：Windows(media_kit/libmpv) 把 200 当音频响应托管后，
+// 收到非音频 JSON 会停到 idle 且 setUrl Future 永不终态 → 音频引擎死锁、永久 0 秒。
+// 404 既让 libmpv 明确报错走正常失败跳歌，又保留 Subsonic 客户端可读的 failed body。
 describe("整曲内存缓冲(/rest/stream 端到端,假上游 + 真 ffmpeg)", () => {
   it("WEBDAV 行:整曲缓冲后经内存回环供流,上游只被打一次", async () => {
     const b = behaviors.get("/wd-sine.wav")!;
@@ -260,6 +264,7 @@ describe("整曲内存缓冲(/rest/stream 端到端,假上游 + 真 ffmpeg)", ()
     const b = behaviors.get("/wd-missing.wav")!;
     const res = await stream("swd404");
     const text = await res.text();
+    expect(res.status).toBe(404);
     expect(text).toContain("No playable stream");
     expect(b.hits).toBe(1);
   }, 30000);
@@ -275,6 +280,7 @@ describe("整曲内存缓冲(/rest/stream 端到端,假上游 + 真 ffmpeg)", ()
     const res = await stream("swdhang");
     const text = await res.text();
     const ms = Date.now() - t0;
+    expect(res.status).toBe(404);
     expect(text).toContain("No playable stream");
     expect(ms).toBeLessThan(12000);
     expect(b.hits).toBeGreaterThanOrEqual(1);
@@ -289,6 +295,7 @@ describe("整曲内存缓冲(/rest/stream 端到端,假上游 + 真 ffmpeg)", ()
     const res = await stream("swdopen");
     // 修复前:这条请求要么挂死要么给 0 字节干净 200。修复后:显式 Subsonic failed。
     const text = await res.text();
+    expect(res.status).toBe(404);
     expect(JSON.parse(text)["subsonic-response"].status).toBe("failed");
   }, 30000);
 
@@ -297,6 +304,7 @@ describe("整曲内存缓冲(/rest/stream 端到端,假上游 + 真 ffmpeg)", ()
     const b = behaviors.get("/wd-big.wav")!;
     const res = await stream("swdbig");
     const text = await res.text();
+    expect(res.status).toBe(404);
     expect(text).toContain("No playable stream");
     expect(b.hits).toBeGreaterThanOrEqual(1);
   }, 30000);
@@ -304,6 +312,7 @@ describe("整曲内存缓冲(/rest/stream 端到端,假上游 + 真 ffmpeg)", ()
   it("ffmpeg 吃到垃圾字节零输出失败 → 显式 failed(不再发 0 字节干净 200)", async () => {
     const res = await stream("swebgarbage");
     const text = await res.text();
+    expect(res.status).toBe(404);
     expect(JSON.parse(text)["subsonic-response"].status).toBe("failed");
   }, 30000);
 });
@@ -542,6 +551,7 @@ describe("C1/C2/C4:缓冲完成后上游死亡 → 内存供流完整;下一首�
     const res = await stream("swd2");
     const text = await res.text();
     const ms = Date.now() - t0;
+    expect(res.status).toBe(404);
     expect(text).toContain("No playable stream"); // 显式失败,绝不发僵尸 200
     expect(ms).toBeGreaterThanOrEqual(500); // 确实经历了窗口内挂起重试
     expect(fetchMock.mock.calls.length).toBeGreaterThanOrEqual(4); // 窗口内多次完整取流尝试
@@ -561,6 +571,7 @@ describe("C1/C2/C4:缓冲完成后上游死亡 → 内存供流完整;下一首�
     vi.stubGlobal("fetch", fetchMock);
     const res = await stream("sweb2");
     const text = await res.text();
+    expect(res.status).toBe(404);
     expect(text).toContain("No playable stream");
     expect(fetchMock.mock.calls.length).toBeGreaterThanOrEqual(4);
   }, 30000);
