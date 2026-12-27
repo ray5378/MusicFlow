@@ -3,19 +3,6 @@
     <div class="page-header">
       <h2>{{ t('artists.title') }}<span class="song-count">{{ t('artists.count', { count: total }) }}</span></h2>
       <div class="header-actions">
-        <div class="scrape-status" v-if="scrapeProgress">
-          <el-tag :type="scrapeRunning ? 'warning' : 'success'" size="small" class="scrape-tag">
-            <template v-if="scrapeRunning">
-              <span class="scrape-spin"><MfIcon name="Loader2" class="is-loading"  spin /></span>
-              {{ t('artists.scraping', { processed: scrapeProgress.processed, total: scrapeProgress.total }) }}
-              <span v-if="scrapeProgress.current">({{ scrapeProgress.current }})</span>
-              · {{ t('artists.scrapeSuccess', { count: scrapeProgress.scraped }) }} · {{ t('artists.scrapeFallback', { count: scrapeProgress.fallback }) }} · {{ t('artists.scrapeSkipped', { count: scrapeProgress.skipped }) }}
-            </template>
-            <template v-else>
-              {{ t('artists.scrapeDone', { scraped: scrapeProgress.scraped, fallback: scrapeProgress.fallback, skipped: scrapeProgress.skipped }) }}
-            </template>
-          </el-tag>
-        </div>
         <el-tooltip :content="t('artists.scrapeTooltip')" placement="top">
           <el-button :loading="scraping" @click="scrapeArtists"><MfIcon name="Wand2" />{{ t('artists.scrapeBtn') }}</el-button>
         </el-tooltip>
@@ -39,6 +26,31 @@
           </template>
         </el-dropdown>
         <el-input v-model="searchQuery" :placeholder="searchPlaceholder" prefix-icon="Search" clearable style="width: 300px" @input="onSearchInput" @clear="onSearchClear" />
+      </div>
+    </div>
+    <!-- 歌手头像刮削:实时进度/当前歌手/成功·兜底·跳过/最近完成 -->
+    <div class="scrape-live" v-if="scrapeProgress">
+      <div class="scrape-live-row">
+        <el-tag :type="scrapeRunning ? 'warning' : 'success'" size="small" class="scrape-tag">
+          <template v-if="scrapeRunning">
+            <span class="scrape-spin"><MfIcon name="Loader2" class="is-loading" spin /></span>
+            {{ t('artists.scraping', { processed: scrapeProgress.processed, total: scrapeProgress.total }) }}
+            <span v-if="scrapeProgress.current" class="scrape-current">({{ t('artists.scrapeCurrent', { name: scrapeProgress.current }) }})</span>
+            · {{ t('artists.scrapeSuccess', { count: scrapeProgress.scraped }) }} · {{ t('artists.scrapeFallback', { count: scrapeProgress.fallback }) }} · {{ t('artists.scrapeSkipped', { count: scrapeProgress.skipped }) }}
+          </template>
+          <template v-else>
+            {{ t('artists.scrapeDone', { scraped: scrapeProgress.scraped, fallback: scrapeProgress.fallback, skipped: scrapeProgress.skipped }) }}
+          </template>
+        </el-tag>
+        <span class="scrape-pct" v-if="scrapeRunning">{{ scrapePercent }}%</span>
+        <el-button v-if="!scrapeRunning" link size="small" class="scrape-dismiss" @click="scrapeProgress = null; recentScrapes = []">{{ t('artists.scrapeDismiss') }}</el-button>
+      </div>
+      <el-progress v-if="scrapeRunning" :percentage="scrapePercent" :stroke-width="6" :show-text="false" class="scrape-progress" />
+      <div class="scrape-recent" v-if="recentScrapes.length">
+        <span class="scrape-recent-label">{{ t('artists.scrapeRecent') }}</span>
+        <span v-for="(r, i) in recentScrapes" :key="i" class="scrape-recent-item" :class="'is-' + r.result">
+          {{ r.name }} <b>· {{ t('artists.scrapeResult_' + r.result) }}</b>
+        </span>
       </div>
     </div>
     <div class="artist-grid virt-grid" v-if="isLocalMode" ref="gridEl" v-loading="loading" :style="{ height: frameHeight }">
@@ -259,10 +271,20 @@ const gridViews = computed(() => {
 const scraping = ref(false);
 const searchQuery = ref("");
 
-// Scrape progress polling
+// Scrape progress polling (后端 /scrape-status 返回 {status, progress:{...}}, 进度字段在 progress 层)
+const scrapeJobStatus = ref("idle");
 const scrapeProgress = ref<any>(null);
-const scrapeRunning = computed(() => scrapeProgress.value?.status === "running");
+const recentScrapes = ref<{ name: string; result: "success" | "fallback" | "skipped"; at: number }[]>([]);
+const scrapeRunning = computed(() => scrapeJobStatus.value === "running");
+const scrapePercent = computed(() => {
+  const p = scrapeProgress.value;
+  if (!p || !Number(p.total)) return 0;
+  return Math.min(100, Math.round((Number(p.processed) || 0) / Number(p.total) * 100));
+});
 let scrapeTimer: ReturnType<typeof setInterval> | null = null;
+let seenCurrent = "";
+let lastCounts = { scraped: 0, fallback: 0, skipped: 0 };
+let finishedNotified = false;
 const scrapingMissing = ref(false);
 const missingCount = ref(0);
 
@@ -283,24 +305,57 @@ async function loadMissingCount() {
 async function checkScrapeStatus() {
   try {
     const res = await api.get("/rest/api/v1/artists/scrape-status");
-    const data = res.data;
-    scrapeProgress.value = data;
-    if (data.status === "running") {
+    const data = res.data || {};
+    const p = data.progress || null;
+    scrapeJobStatus.value = data.status || "idle";
+    scrapeProgress.value = p;
+    if (p) {
+      if (Array.isArray(p.recent) && p.recent.length) {
+        recentScrapes.value = p.recent.slice(0, 8);
+      } else {
+        const ds = (Number(p.scraped) || 0) - lastCounts.scraped;
+        const df = (Number(p.fallback) || 0) - lastCounts.fallback;
+        const dk = (Number(p.skipped) || 0) - lastCounts.skipped;
+        if (ds + df + dk > 0) {
+          const result: "success" | "fallback" | "skipped" = ds > 0 ? "success" : df > 0 ? "fallback" : "skipped";
+          const name = seenCurrent || p.current || "";
+          if (name) {
+            recentScrapes.value = [{ name, result, at: Date.now() }, ...recentScrapes.value].slice(0, 8);
+          }
+        }
+        if (p.current) seenCurrent = p.current;
+        lastCounts = {
+          scraped: Number(p.scraped) || 0,
+          fallback: Number(p.fallback) || 0,
+          skipped: Number(p.skipped) || 0,
+        };
+      }
+    }
+    if (scrapeJobStatus.value === "running") {
       if (!scrapeTimer) {
-        scrapeTimer = setInterval(checkScrapeStatus, 1500);
+        scrapeTimer = setInterval(checkScrapeStatus, 1000);
       }
     } else {
       if (scrapeTimer) { clearInterval(scrapeTimer); scrapeTimer = null; }
-      if (data.status === "done" && data.progress) {
-        const p = data.progress;
-        if (p.status === "done" && p.total > 0) {
-          ElMessage.success(t('artists.scrapeDone', { scraped: p.scraped, fallback: p.fallback, skipped: p.skipped }));
-          loadArtists();
-          loadMissingCount();
-        }
+      if (scrapeJobStatus.value === "done" && p && p.status === "done" && p.total > 0 && !finishedNotified) {
+        finishedNotified = true;
+        ElMessage.success(t('artists.scrapeDone', { scraped: p.scraped, fallback: p.fallback, skipped: p.skipped }));
+        loadArtists();
+        loadMissingCount();
       }
     }
   } catch { /* ignore */ }
+}
+
+function resetScrapeLive(total: number) {
+  scrapeJobStatus.value = "running";
+  recentScrapes.value = [];
+  seenCurrent = "";
+  lastCounts = { scraped: 0, fallback: 0, skipped: 0 };
+  finishedNotified = false;
+  scrapeProgress.value = {
+    status: "running", total, processed: 0, scraped: 0, fallback: 0, skipped: 0, current: "",
+  };
 }
 
 // Manually trigger full scrape for all artists missing avatars (QQ first, NetEase fallback)
@@ -314,7 +369,7 @@ async function scrapeArtists() {
         scrapeProgress.value = { status: "done", progress: { status: "done", total: 0, scraped: 0, fallback: 0, skipped: 0 } };
       } else {
         ElMessage.info(t('artists.scrapeStart', { count: res.data.total }));
-        scrapeProgress.value = { status: "running", progress: { status: "running", total: res.data.total, processed: 0, scraped: 0, fallback: 0, skipped: 0 } };
+        resetScrapeLive(res.data.total);
         checkScrapeStatus();
       }
     } else {
@@ -337,7 +392,7 @@ async function scrapeMissingArtists() {
         ElMessage.info(t('artists.scrapeNoMissing'));
       } else {
         ElMessage.info(t('artists.scrapeMissingStart', { count: res.data.total }));
-        scrapeProgress.value = { status: "running", progress: { status: "running", total: res.data.total, processed: 0, scraped: 0, fallback: 0, skipped: 0 } };
+        resetScrapeLive(res.data.total);
         checkScrapeStatus();
       }
     } else {
@@ -411,6 +466,30 @@ onUnmounted(() => {
 .artist-grid.virt-grid { display: block; position: relative; width: 100%; }
 .artist-grid.virt-grid .artist-card { box-sizing: border-box; }
 .missing-tag { position: absolute; top: 4px; right: 4px; z-index: 2; }
+.scrape-live {
+  margin: -8px 0 20px; padding: 10px 14px; border-radius: 10px;
+  border: 1px solid var(--mf-border-2); background: var(--mf-surface-1);
+  font-size: 12px; color: var(--fnos-text-secondary);
+  .scrape-live-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .scrape-tag { font-size: 12px; white-space: normal; }
+  .scrape-spin { display: inline-flex; vertical-align: -2px; margin-right: 4px; }
+  .scrape-current { color: var(--fnos-text-primary); font-weight: 600; }
+  .scrape-pct { font-weight: 700; color: var(--fnos-text-primary); font-variant-numeric: tabular-nums; }
+  .scrape-dismiss { margin-left: auto; }
+  .scrape-progress { margin-top: 8px; }
+  .scrape-recent {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 8px;
+    .scrape-recent-label { color: var(--fnos-text-tertiary); font-weight: 600; }
+    .scrape-recent-item {
+      padding: 2px 8px; border-radius: 6px; background: var(--mf-surface-2);
+      border: 1px solid var(--mf-border-2); font-variant-numeric: tabular-nums;
+      b { font-weight: 600; }
+      &.is-success b { color: var(--el-color-success); }
+      &.is-fallback b { color: var(--el-color-warning); }
+      &.is-skipped b { color: var(--fnos-text-tertiary); }
+    }
+  }
+}
 .search-label { font-size: 14px; color: var(--fnos-text-secondary); margin-right: 2px; white-space: nowrap; }
 .remote-results {
   .remote-empty { display: flex; flex-direction: column; align-items: center; gap: 8px; padding: 60px 0; color: var(--fnos-text-tertiary); font-size: 13px; }
