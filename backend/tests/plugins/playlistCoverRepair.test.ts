@@ -419,6 +419,28 @@ describe("repairPlaylistCovers:随机兜底", () => {
     expect(coverOf("pl-fb-4")).toBe("pl-pl-fb-4.jpg");
   });
 
+  it("前 50 首都没封面、第 55 首才有封面 → 全量扫描后随机兜底成功", async () => {
+    registerFakeSearchProvider(async () => ({ playlists: [] }));
+    write(ONLINE(), "late-cover.jpg", BYTES);
+    seedSong("late-song", "late-cover.jpg");
+    seedPlaylist("pl-late-1", {
+      name: "长歌单",
+      sourceUrl: "gmdl://keyword/kugou/999",
+      sourcePlatform: "kugou",
+      externalId: "999",
+    });
+    for (let i = 1; i <= 54; i++) {
+      const sid = `late-none-${i}`;
+      seedSong(sid, null);
+      addPlaylistSong("pl-late-1", sid, i, 1);
+    }
+    addPlaylistSong("pl-late-1", "late-song", 55, 1);
+
+    const stats = await repairPlaylistCovers({ concurrency: 1 });
+    expect(stats).toMatchObject({ sourceRestored: 0, randomFallback: 1, failed: 0 });
+    expect(coverOf("pl-late-1")).toBe("pl-pl-late-1.jpg");
+  });
+
   it("歌单内没有任何带封面的可播歌曲 → 计入 failed 且不写库", async () => {
     registerFakeSearchProvider(async () => ({ playlists: [] }));
     seedSong("s5", null);

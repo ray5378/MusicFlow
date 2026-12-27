@@ -13,7 +13,7 @@
 // (默认只修缺失/文件失效的封面)、并发可配(默认 3)、逐条容错不中断整批、
 // 每 50 条打进度日志;不删歌单、不动曲目,只写 playlists.cover_art 与 pl-* 文件。
 
-import { db } from "../../db/index.js";
+import { db, sqlite } from "../../db/index.js";
 import { playlists } from "../../db/schema.js";
 import { eq } from "drizzle-orm";
 import { createLogger } from "../../utils/logger.js";
@@ -175,6 +175,37 @@ function writePlaylistCover(playlistId: string, coverRef: string): boolean {
   }
 }
 
+/**
+ * 随机兜底候选:先用 listPlayableCoverRefs(快速,仅扫前 50 条可播曲目);
+ * 若前 50 条都没有可用封面,再全量扫描整张歌单的带封面字段条目(避免长歌单的封面
+ * 落在第 50 条之后被漏掉,如部分 90+ 首歌单只有后段曲目有封面)。
+ */
+function collectRandomCoverCandidates(playlistId: string): string[] {
+  const fast = listPlayableCoverRefs(playlistId);
+  if (fast.length > 0) return fast;
+  const rows = sqlite
+    .prepare(
+      `SELECT s.cover_art AS songCover, a.cover_art AS albumCover
+       FROM playlist_songs ps
+       JOIN songs s ON ps.song_id = s.id
+       LEFT JOIN albums a ON a.id = s.album_id
+       WHERE ps.playlist_id = ? AND ps.playable = 1 AND ps.song_id IS NOT NULL
+         AND ((s.cover_art IS NOT NULL AND s.cover_art <> '')
+           OR (a.cover_art IS NOT NULL AND a.cover_art <> ''))
+       ORDER BY ps.position ASC`,
+    )
+    .all(playlistId) as { songCover: string | null; albumCover: string | null }[];
+  const refs: string[] = [];
+  const seen = new Set<string>();
+  for (const r of rows) {
+    const c = r.songCover && r.songCover.trim() ? r.songCover : r.albumCover || null;
+    if (!c || seen.has(c)) continue;
+    seen.add(c);
+    if (resolveCoverFile(c)) refs.push(c);
+  }
+  return refs;
+}
+
 /** 修复单个歌单:先原来源,取不到再随机抽歌单内一张可用歌曲封面(复制为 pl-<id>.<ext>)。 */
 export async function repairOnePlaylist(playlist: {
   id: string;
@@ -199,7 +230,7 @@ export async function repairOnePlaylist(playlist: {
 
   // 兜底:从歌单内可播且有真实封面文件的歌曲/专辑里随机抽一张,复制为歌单专属文件。
   try {
-    const refs = listPlayableCoverRefs(pid);
+    const refs = collectRandomCoverCandidates(pid);
     if (refs.length > 0) {
       const pick = refs[Math.floor(Math.random() * refs.length)];
       const copied = copyOnlineCoverToRef(pick, `pl-${pid}`);
