@@ -38,7 +38,13 @@ const VALID_CAPS = [
 
 // ---- 白名单：全部存量已收口(Phase2),新增越界零容忍 ----
 const KNOWN_COUPLINGS: Array<{ file: string; importFrom: string; todo: string }> = [];
-const PLATFORM_TOKEN_ALLOW: Array<{ file: string; token: string; reason: string }> = [];
+const PLATFORM_TOKEN_ALLOW: Array<{ file: string; token: string; reason: string }> = [
+  // 通知监控的凭据对象协议:订阅 ID 为 cookie:<platform>,与 daily-rec-platform 经
+  // host.notify 写出的 cookie-expired:<platform> 对应;此处仅作对象名显示映射,
+  // 不构成对插件实现的直接耦合或平台能力分发。
+  { file: "services/monitor/checkers/platformCredential.ts", token: "netease", reason: "cookie:<platform> 监控对象显示名映射" },
+  { file: "services/monitor/checkers/platformCredential.ts", token: "kugou", reason: "cookie:<platform> 监控对象显示名映射" },
+];
 
 // 去掉注释(块注释 + 行注释)后的有效代码
 function stripComments(code: string): string {
