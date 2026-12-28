@@ -41,6 +41,7 @@ import { keywordRoamManifest, keywordRoamPlugin } from "../services/plugin/keywo
 // ---- sync ----
 import { playlistSyncManifest, playlistSyncPlugin } from "../services/plugin/playlistSync.js";
 import { playlistCoverRepairManifest, playlistCoverRepairPlugin } from "../services/plugin/playlistCoverRepair.js";
+import { playlistCleanerManifest, playlistCleanerPlugin } from "../services/plugin/playlistCleaner.js";
 // ---- lyrics / cover providers ----
 // NOTE: go-music-dl 的歌词 / 封面能力随该外置 source 插件分发(capabilities 含
 // lyricProvider/coverProvider),由核心按能力遍历调用,不再单独内置。
@@ -107,6 +108,8 @@ export const BUILTIN_SYNC_PLUGINS: BuiltinPlugin[] = [
   { manifest: playlistSyncManifest, impl: playlistSyncPlugin },
   // 「歌单封面修复」:手动触发,按原导入来源重新获取封面,取不到随机兜底。
   { manifest: playlistCoverRepairManifest, impl: playlistCoverRepairPlugin },
+  // 「歌单清理」:原外置 playlist-cleaner 收编为内置(沿用同 id,历史配置与启停状态原样保留)。
+  { manifest: playlistCleanerManifest, impl: playlistCleanerPlugin },
 ];
 
 export const BUILTIN_LYRIC_PLUGINS: BuiltinPlugin[] = [];

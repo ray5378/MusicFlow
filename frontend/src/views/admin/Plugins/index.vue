@@ -121,6 +121,7 @@
         <template v-for="g in groupedConfigFields" :key="g.key">
           <div class="pd-section">
             <h4>{{ g.label }}</h4>
+            <p v-if="g.hint" class="pd-section-hint">{{ g.hint }}</p>
             <el-form label-width="120px">
               <!-- Config form is driven entirely by the plugin manifest's configSchema.
                    No field is hardcoded to go-music-dl. -->
@@ -548,7 +549,9 @@ const groupedConfigFields = computed(() => {
     keyword: t('admin.plugins.group.keyword'),
     frontend: t('admin.plugins.group.frontend'),
   };
-  const dictGroups = resolvePluginI18n(parseManifest(editing.value)).groupLabels;
+  const resolvedI18n = resolvePluginI18n(parseManifest(editing.value));
+  const dictGroups = resolvedI18n.groupLabels;
+  const dictGroupHints = resolvedI18n.groupHints;
   for (const f of configFields.value) {
     const g = f.group || '_ungrouped';
     if (!groups[g]) groups[g] = [];
@@ -557,13 +560,13 @@ const groupedConfigFields = computed(() => {
   const result: any[] = [];
   for (const k of groupOrder) {
     if (groups[k]) {
-      result.push({ key: k, label: dictGroups[k] || groupLabels[k] || k, fields: groups[k] });
+      result.push({ key: k, label: dictGroups[k] || groupLabels[k] || k, hint: dictGroupHints[k] || "", fields: groups[k] });
       delete groups[k];
     }
   }
   // 剩余未识别的 group 和未分组字段
   for (const k of Object.keys(groups).sort()) {
-    result.push({ key: k, label: k === '_ungrouped' ? t('admin.plugins.group.other') : dictGroups[k] || k, fields: groups[k] });
+    result.push({ key: k, label: k === '_ungrouped' ? t('admin.plugins.group.other') : dictGroups[k] || k, hint: dictGroupHints[k] || "", fields: groups[k] });
   }
   return result;
 });
@@ -1948,6 +1951,7 @@ onMounted(() => {
 .pd-id { font-family: var(--font-mono, monospace); font-size: 12px; color: var(--el-text-color-secondary); }
 .pd-section { margin-bottom: 18px; border: 1px solid var(--el-border-color-light); border-radius: 8px; padding: 14px 16px; background: var(--el-fill-color-blank); }
 .pd-section h4 { margin: 0 0 8px; font-size: 14px; font-weight: 600; color: var(--el-text-color-primary); }
+.pd-section-hint { margin: -2px 0 10px; font-size: 12px; line-height: 1.6; color: var(--el-text-color-secondary); }
 .pd-desc { margin: 0; font-size: 13px; line-height: 1.7; color: var(--el-text-color-regular); }
 .pd-md { font-size: 13px; line-height: 1.75; color: var(--el-text-color-regular); }
 .pd-md h2 { font-size: 15px; margin: 14px 0 6px; }

@@ -113,6 +113,7 @@ const BUILTINS: Array<{ id: string; file: string; exportName: string }> = [
   { id: "daily-recommend", file: "../src/services/plugin/dailyRecommend.js", exportName: "dailyRecommendManifest" },
   { id: "local-recommend", file: "../src/services/plugin/localRecommend.js", exportName: "localRecommendManifest" },
   { id: "playlist-sync", file: "../src/services/plugin/playlistSync.js", exportName: "playlistSyncManifest" },
+  { id: "playlist-cleaner", file: "../src/services/plugin/playlistCleaner.js", exportName: "playlistCleanerManifest" },
   { id: "daily-roam", file: "../src/services/plugin/dailyRoam.js", exportName: "dailyRoamManifest" },
   { id: "random-songs", file: "../src/services/plugin/randomSongs.js", exportName: "randomSongsManifest" },
   { id: "local-random-recommend", file: "../src/services/plugin/localPlatformRecommend.js", exportName: "localPlatformRecommendManifest" },

@@ -24,6 +24,8 @@ export interface ResolvedPluginText {
   platformLabels?: Record<string, string>;
   /** 配置分组 key → 标题(未被字典覆盖时前端回退核心分组翻译/分组名)。 */
   groupLabels: Record<string, string>;
+  /** 配置分组 key → 标题下方提示文案(可选)。 */
+  groupHints: Record<string, string>;
   /** 取某配置字段的本地化文案(未覆盖字段返回 ,前端先用默认值再补)。 */
   fieldText(key: string): ResolvedFieldText;
 }
@@ -44,6 +46,7 @@ export function resolvePluginI18n(manifest: any): ResolvedPluginText {
     documentation: text.documentation,
     platformLabels: text.platformLabels,
     groupLabels: text.groups || {},
+    groupHints: text.groupHints || {},
     fieldText: (key) => fields[key] || {},
   };
 }

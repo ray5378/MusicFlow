@@ -178,6 +178,8 @@ export interface PluginI18nText {
   platformLabels?: Record<string, string>;
   /** 配置分组 key → 标题(优先级高于核心内置分组文案;缺词时回退核心翻译/分组名)。 */
   groups?: Record<string, string>;
+  /** 配置分组 key → 标题下方提示文案(可选;未声明的分组不显示)。 */
+  groupHints?: Record<string, string>;
   /** 配置项 key → 文案。 */
   fields?: Record<string, PluginConfigFieldI18n>;
 }

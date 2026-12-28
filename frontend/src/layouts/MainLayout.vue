@@ -36,11 +36,11 @@
         <el-menu-item v-if="authStore.isAdmin || authStore.hasPerm(PERM.FLOW_MANAGE)" index="/flows" @mouseenter="prefetchRoute('/flows')"><MfIcon name="Workflow" /><template #title>{{ t('layout.flows') }}</template></el-menu-item>
         <el-menu-item v-if="authStore.hasPerm(PERM.HISTORY_MANAGE)" index="/history" @mouseenter="prefetchRoute('/history')"><MfIcon name="Clock" /><template #title>{{ t('layout.playHistory') }}</template></el-menu-item>
         <el-menu-item v-if="authStore.hasPerm(PERM.STUDY_BROWSE)" index="/study" @mouseenter="prefetchRoute('/study')"><MfIcon name="BookOpen" /><template #title>{{ t('layout.study') }}</template></el-menu-item>
-        <el-menu-item v-if="authStore.hasPerm(PERM.RENDERER_USE)" index="/audio" @mouseenter="prefetchRoute('/audio')"><MfIcon name="SlidersHorizontal" /><template #title>{{ t('layout.audio') }}</template></el-menu-item>
         <el-divider v-if="authStore.isAdmin" />
         <el-menu-item v-if="authStore.isAdmin" index="/admin/plugins" @mouseenter="prefetchRoute('/admin/plugins')"><MfIcon name="Cable" /><template #title>{{ t('layout.pluginManage') }}</template></el-menu-item>
         <el-menu-item v-if="authStore.isAdmin" index="/admin/sources" @mouseenter="prefetchRoute('/admin/sources')"><MfIcon name="FolderOpen" /><template #title>{{ t('layout.mediaSources') }}</template></el-menu-item>
         <el-menu-item v-if="authStore.isAdmin" index="/admin/fetch" @mouseenter="prefetchRoute('/admin/fetch')"><MfIcon name="Download" /><template #title>{{ t('layout.fetchManage') }}</template></el-menu-item>
+        <el-menu-item v-if="authStore.hasPerm(PERM.RENDERER_USE)" index="/audio" @mouseenter="prefetchRoute('/audio')"><MfIcon name="SlidersHorizontal" /><template #title>{{ t('layout.audio') }}</template></el-menu-item>
         <el-menu-item v-if="authStore.isAdmin" index="/admin/notify" @mouseenter="prefetchRoute('/admin/notify')"><MfIcon name="Bell" /><template #title>{{ t('layout.notifyManage') }}</template></el-menu-item>
         <el-menu-item v-if="authStore.isAdmin" index="/admin/users" @mouseenter="prefetchRoute('/admin/users')"><MfIcon name="User" /><template #title>{{ t('layout.userManage') }}</template></el-menu-item>
         <el-menu-item index="/settings" @mouseenter="prefetchRoute('/settings')"><MfIcon name="Settings" /><template #title>{{ t('layout.systemSettings') }}</template></el-menu-item>

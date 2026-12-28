@@ -130,8 +130,14 @@ export const maRendererManifest: PluginManifest = {
     },
   ],
   i18n: {
-    zh: { groups: { "ma-library-sync": "同步到 MA 的库" } },
-    en: { groups: { "ma-library-sync": "Sync to MA library" } },
+    zh: {
+      groups: { "ma-library-sync": "同步到 MA 的库" },
+      groupHints: { "ma-library-sync": "不建议同步到MA，会导致两个容器都占用硬盘来存储封面" },
+    },
+    en: {
+      groups: { "ma-library-sync": "Sync to MA library" },
+      groupHints: { "ma-library-sync": "Not recommended: syncing to MA stores cover art on disk in both containers." },
+    },
   },
 };
 
