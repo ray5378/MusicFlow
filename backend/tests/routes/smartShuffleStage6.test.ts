@@ -284,18 +284,4 @@ describe("推荐池/管理员可见性/旧设置兼容", () => {
     const cross = await req("GET", `/v1/playlists/${encodeURIComponent(physicalId)}/tracks`, "bob");
     expect(cross.status).toBe(404);
   });
-
-  it("旧设置 app.playHistoryRetentionDays 兼容:PUT 接受但忽略,保留期由智能随机配置推导", async () => {
-    const before = await req("GET", "/v1/smart-shuffle/settings", "alice");
-    expect(before.status, before.text).toBe(200);
-    expect(before.body.retentionDays).toBe(7);
-    const put = await req("PUT", "/v1/admin/app-settings", "alice", { corsOrigins: [], playHistoryRetentionDays: 99 });
-    expect(put.status, put.text).toBe(200);
-    const after = await req("GET", "/v1/smart-shuffle/settings", "alice");
-    expect(after.body.retentionDays).toBe(7);
-    // 旧字段不再出现在 admin settings 契约中
-    const get = await req("GET", "/v1/admin/app-settings", "alice");
-    expect(get.status, get.text).toBe(200);
-    expect(get.body.playHistoryRetentionDays).toBeUndefined();
-  });
 });

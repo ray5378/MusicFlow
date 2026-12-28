@@ -205,7 +205,6 @@ frontend/src/
 | `PORT` | HTTP 监听端口（生产 `46400`） |
 | `STATIC_DIR` | 前端构建产物目录（生产由后端 `serveStatic` 托管） |
 | `JWT_SECRET` | 留空则首次启动自动生成并落盘 `.jwt-secret`（重启后稳定） |
-| `CORS_ORIGINS` | 允许的跨域来源 |
 | `LOG_LEVEL` | 日志级别初值（`debug`/`info`/`warn`/`error`，默认 `info`）。优先级低于「设置 → 日志等级」里保存的运行期值（存 `settings.log.level`）：容器带了它、而设置项为空时以 env 为准；在设置页保存过则以设置为准。排障请优先用设置页（即时生效、无需重启）。 |
 | `PLAY_HISTORY_RETENTION_DAYS` | 播放历史保留天数 |
 | `MUSICFLOW_OFFICIAL_REGISTRY` | 插件市场注册表地址覆写（留空关闭官方注册表种子） |

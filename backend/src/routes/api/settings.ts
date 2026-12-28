@@ -1,6 +1,5 @@
-// 自动生成 —— 由 index.ts 物理拆分而来（settings 域，19 条路由）。零逻辑改动。
+// 自动生成 —— 由 index.ts 物理拆分而来（settings 域，17 条路由）。零逻辑改动。
 import type { Hono } from "hono";
-import { corsOrigins, saveAppConfig } from "../../services/appConfig.js";
 import {
   HEAP_LIMIT_DEFAULT_MB,
   HEAP_LIMIT_MAX_MB,
@@ -59,19 +58,6 @@ import {
 
 export function registerSettings(app: Hono): void {
 app.get("/v1/settings", adminMiddleware, (c) => c.json({ writeBackTags: false, fingerprintEnabled: false }));
-
-// 服务配置(原 compose 的 CORS_ORIGINS):前端设置页读写。
-// 播放历史保留天数已改为由 core-smart-shuffle 插件配置推导(GET/PUT /v1/smart-shuffle/*),
-// 旧字段 playHistoryRetentionDays 不再读写(仍接受旧客户端提交但忽略)。
-app.get("/v1/admin/app-settings", adminMiddleware, (c) =>
-  c.json({ corsOrigins: corsOrigins() }),
-);
-
-app.put("/v1/admin/app-settings", adminMiddleware, async (c) => {
-  const body = await c.req.json().catch(() => ({}));
-  const input = body && typeof body === "object" && !Array.isArray(body) ? body : {};
-  return c.json({ success: true, ...saveAppConfig(input) });
-});
 
 // 手动触发一轮空闲内存回收(系统设置页「立即回收」按钮)。返回各层回收结果 + 回收前后内存。
 

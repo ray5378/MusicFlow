@@ -47,12 +47,6 @@ export function getJwtSecret(): string {
 
 export const JWT_SECRET = getJwtSecret();
 
-export function getCorsOrigins(): string[] {
-  loadDotEnv();
-  const raw = process.env.CORS_ORIGINS || "";
-  return raw.split(",").map(s => s.trim()).filter(Boolean);
-}
-
 export function getPlayHistoryRetentionDays(): number {
   loadDotEnv();
   const raw = process.env.PLAY_HISTORY_RETENTION_DAYS;

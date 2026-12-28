@@ -44,7 +44,6 @@ import { runBatchJob } from "./batch/runner.js";
 import {
   setDailyRunner, startDailyScheduler, getDailyMasterEnabled, formatDailyTime,
 } from "./services/dailyScheduler.js";
-import { corsOrigins } from "./services/appConfig.js";
 import { smartShuffleAdmin } from "./services/pluginAccess.js";
 import { syncHeapLimitFileOnBoot } from "./services/system/heapLimit.js";
 import { purgeTransientPluginNotices } from "./plugins/notices.js";
@@ -84,21 +83,11 @@ app.use("*", async (c, next) => {
   }
 });
 
-// Same-origin requests (the frontend proxies /api and /rest through Vite) never
-// trigger CORS, so the default allowlist only needs to cover localhost. Direct
-// cross-origin callers must be whitelisted via CORS_ORIGINS (comma separated),
-// or set CORS_ORIGINS=* to allow all origins (previous behavior).
-// 白名单每次请求现读设置表(前端「系统设置 → 服务配置」改完即时生效,不必重启容器)。
-// 默认(白名单为空)即"反射请求方 Origin",让浏览器侧的跨域客户端(如 Home Assistant
-// Lovelace 卡片)能直接调用 REST/WS。鉴权是 token-in-URL 而非 cookie,因此 CORS 在此
-// 并非安全边界;需要锁死来源时在前端填具体地址即可。
+// 跨域固定「反射请求方 Origin」:同源页面(Web 管理端)不触发 CORS,跨域浏览器客户端
+// (如 Home Assistant Lovelace 卡片)需要把请求方 Origin 原样回写才能直接调用 REST/WS。
+// 鉴权是 token-in-URL 而非 cookie,因此 CORS 在此并非安全边界。
 app.use("*", cors({
-  origin: (origin) => {
-    if (!origin) return origin;
-    const allowed = corsOrigins();
-    if (allowed.length === 0 || allowed.includes("*")) return origin;
-    return allowed.includes(origin) ? origin : undefined;
-  },
+  origin: (origin) => origin,
 }));
 
 // Compress JSON/HTML responses (gzip) so list payloads over a phone's mobile

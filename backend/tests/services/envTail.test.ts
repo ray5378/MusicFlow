@@ -1,6 +1,5 @@
 // 覆盖率长尾补充:utils/env.ts 的配置读取分支。
 //   - loadDotEnv():惰性读取 backend/.env(真实环境变量优先、已有变量不覆盖、去掉引号)
-//   - getCorsOrigins():逗号分隔 + trim + 去空
 //   - getPlayHistoryRetentionDays():非法/负数回落 3,0 合法
 // loadDotEnv 用 process.cwd() 定位 .env;这里用 spy 把 cwd 指向临时目录,
 // 避免在仓库里创建/污染真实 .env。
@@ -8,16 +7,16 @@ import { describe, it, expect, afterEach, vi } from "vitest";
 import fs from "fs";
 import os from "os";
 import path from "path";
-import { getCorsOrigins, getPlayHistoryRetentionDays } from "../../src/utils/env.js";
+import { getPlayHistoryRetentionDays } from "../../src/utils/env.js";
 
-const TOUCHED = ["TAIL_DOTENV_A", "TAIL_DOTENV_QUOTED", "TAIL_DOTENV_EXISTING", "CORS_ORIGINS", "PLAY_HISTORY_RETENTION_DAYS"];
+const TOUCHED = ["TAIL_DOTENV_A", "TAIL_DOTENV_QUOTED", "TAIL_DOTENV_EXISTING", "PLAY_HISTORY_RETENTION_DAYS"];
 
 afterEach(() => {
   for (const k of TOUCHED) delete process.env[k];
   vi.restoreAllMocks();
 });
 
-describe("loadDotEnv(经 getCorsOrigins 触达)", () => {
+describe("loadDotEnv(经 getPlayHistoryRetentionDays 触达)", () => {
   it("读取 cwd/.env:新增变量生效、已有变量不被覆盖、引号被剥掉", () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "env-tail-"));
     fs.writeFileSync(
@@ -28,7 +27,7 @@ describe("loadDotEnv(经 getCorsOrigins 触达)", () => {
         "TAIL_DOTENV_EXISTING=from-file",
         "# 注释行",
         "不是合法行",
-        "CORS_ORIGINS=http://a.test, http://b.test ,",
+        "PLAY_HISTORY_RETENTION_DAYS=9",
         "",
       ].join("\n"),
     );
@@ -37,8 +36,8 @@ describe("loadDotEnv(经 getCorsOrigins 触达)", () => {
 
     const cwdSpy = vi.spyOn(process, "cwd").mockReturnValue(dir);
     try {
-      const origins = getCorsOrigins(); // 触发 loadDotEnv()
-      expect(origins).toEqual(["http://a.test", "http://b.test"]);
+      const days = getPlayHistoryRetentionDays(); // 触发 loadDotEnv()
+      expect(days).toBe(9);
       expect(process.env.TAIL_DOTENV_A).toBe("plain-value");
       expect(process.env.TAIL_DOTENV_QUOTED).toBe("quoted-value"); // 首尾引号被剥掉
       expect(process.env.TAIL_DOTENV_EXISTING).toBe("from-real-env"); // 未被 .env 覆盖
@@ -52,19 +51,12 @@ describe("loadDotEnv(经 getCorsOrigins 触达)", () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "env-tail-none-"));
     const cwdSpy = vi.spyOn(process, "cwd").mockReturnValue(dir);
     try {
-      process.env.CORS_ORIGINS = " http://only.test ";
-      expect(getCorsOrigins()).toEqual(["http://only.test"]);
+      process.env.PLAY_HISTORY_RETENTION_DAYS = "0";
+      expect(getPlayHistoryRetentionDays()).toBe(0);
     } finally {
       cwdSpy.mockRestore();
       fs.rmSync(dir, { recursive: true, force: true });
     }
-  });
-});
-
-describe("getCorsOrigins", () => {
-  it("未配置 → 空数组", () => {
-    delete process.env.CORS_ORIGINS;
-    expect(getCorsOrigins()).toEqual([]);
   });
 });
 
