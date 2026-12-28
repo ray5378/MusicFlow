@@ -7,7 +7,6 @@
 // 出流 URL 的铸造（AirPlay/DLNA token、Sendspin membuf）属于协议目录的实现细节，
 // 由插件层通过 `MaPlaybackSource` 注入 —— 本文件不得 import 协议目录（守卫 B1）。
 import { createLogger } from "../../utils/logger.js";
-import { loadMaConfig } from "./config.js";
 import { MaApiError, type MaApiClient } from "./client.js";
 import { listDiscoveredDevices, type MaDeviceKind, type MaDiscoveredDevice } from "./devices.js";
 import { getMaClient, getMaDeviceSync } from "./runtime.js";
@@ -269,10 +268,6 @@ async function ensurePrefetchedForMa(
 }
 
 function assertControl(): MaApiClient {
-  const cfg = loadMaConfig();
-  if (cfg.control !== "on") {
-    throw new Error("MA 当前为只读模式（observe），拒绝控制设备；请在插件页把控制模式改为「启用」");
-  }
   const client = getMaClient();
   if (!client) throw new Error("MA 未连接，无法控制设备");
   return client;
@@ -289,7 +284,7 @@ export async function resolvePlayerId(kind: MaDeviceKind, deviceId: string): Pro
 
   if (fallbackDevices.length === 0 || Date.now() - fallbackAt > FALLBACK_CACHE_MS) {
     const result = await client.command("players/all");
-    fallbackDevices = listDiscoveredDevices(result, loadMaConfig().allowlist);
+    fallbackDevices = listDiscoveredDevices(result);
     fallbackAt = Date.now();
   }
   const found = fallbackDevices.find((d) => d.kind === kind && d.deviceId === deviceId);
@@ -441,7 +436,7 @@ async function seekViaQueueFirst(
  * 创建一个 MA 后端的 ProtocolPlayer。
  *
  * `kind` + `deviceId` 是旧栈口径；每次操作现查 MA player id（设备重新配对后
- * id 可能变化）。控制类操作在 `observe` 模式下直接拒绝（与 Python 后端一致）。
+ * id 可能变化）。
  */
 export function createMaProtocolPlayer(
   kind: MaDeviceKind,

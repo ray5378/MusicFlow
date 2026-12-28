@@ -9,7 +9,7 @@ const maState = vi.hoisted(() => ({
 
 vi.mock("../../src/services/ma/config.js", () => ({
   isMaBackend: () => maState.isMa,
-  loadMaConfig: () => ({ backend: "ma", allowlist: [] }),
+  loadMaConfig: () => ({ backend: "ma" }),
 }));
 vi.mock("../../src/services/ma/player.js", () => ({
   resolvePlayerId: (kind: string, id: string) => maState.resolve!(kind, id),

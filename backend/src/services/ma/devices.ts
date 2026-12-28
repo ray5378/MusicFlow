@@ -10,7 +10,6 @@
 //   - Sendspin：保留 `spb_...` 原样。
 // 不归一会出现「同一台设备两行」：MA 新增一行、旧栈的别名/禁用状态留在另一行。
 import type { MaApiClient, MaEvent } from "./client.js";
-import type { MaConfig } from "./types.js";
 import { createLogger } from "../../utils/logger.js";
 
 const log = createLogger("MA-Devices");
@@ -109,29 +108,8 @@ function playersList(result: unknown): Rec[] {
   return [obj];
 }
 
-function allowlisted(item: MaDiscoveredDevice, allowlist: readonly string[]): boolean {
-  if (allowlist.length === 0) return true;
-  const candidates = new Set([
-    item.maPlayerId,
-    item.protocolId,
-    item.deviceId,
-  ]);
-  for (const raw of allowlist) {
-    const want = raw.trim();
-    if (!want) continue;
-    if (candidates.has(want)) return true;
-    for (const candidate of candidates) {
-      if (candidate.toLowerCase() === want.toLowerCase()) return true;
-    }
-  }
-  return false;
-}
-
 /** MA `players/all` 结果 → 设备列表（已按 kind+deviceId 去重并稳定排序）。 */
-export function listDiscoveredDevices(
-  result: unknown,
-  allowlist: readonly string[] = [],
-): MaDiscoveredDevice[] {
+export function listDiscoveredDevices(result: unknown): MaDiscoveredDevice[] {
   const byKey = new Map<string, MaDiscoveredDevice>();
   for (const player of playersList(result)) {
     const ptype = String(player.type ?? "").toLowerCase();
@@ -173,7 +151,7 @@ export function listDiscoveredDevices(
     }
   }
 
-  const list = Array.from(byKey.values()).filter((item) => allowlisted(item, allowlist));
+  const list = Array.from(byKey.values());
   list.sort((a, b) => (a.kind === b.kind ? (a.deviceId < b.deviceId ? -1 : a.deviceId > b.deviceId ? 1 : 0) : a.kind < b.kind ? -1 : 1));
   return list;
 }
@@ -215,7 +193,6 @@ export class MaDeviceSync {
 
   constructor(
     private readonly client: MaApiClient,
-    private readonly cfg: MaConfig,
     private readonly sinks: MaDeviceSinks,
   ) {}
 
@@ -230,15 +207,9 @@ export class MaDeviceSync {
     try {
       await this.client.connect();
     } catch (err) {
-      // `on` 模式：MA 是硬依赖，交给调用方失败退出；`observe` 只读验证允许先空列表，
-      // 客户端自身的重连 + 周期同步会继续补。
-      if (this.cfg.control === "on") {
-        this.stop();
-        throw err;
-      }
-      log.warn("MA 连接失败，observe 模式等待重连", {
-        err: err instanceof Error ? err.message : String(err),
-      });
+      // MA 是硬依赖：首连失败直接失败退出，交给调用方重试/回滚。
+      this.stop();
+      throw err;
     }
     await this.safeSync("start");
   }
@@ -283,7 +254,7 @@ export class MaDeviceSync {
 
   private async doSync(): Promise<void> {
     const result = await this.client.command("players/all");
-    const devices = listDiscoveredDevices(result, this.cfg.allowlist);
+    const devices = listDiscoveredDevices(result);
     this.lastSyncAt = Date.now();
     // 唤醒窗口对账放在签名判定之前：设备重新上线会改签名走上面那条，但「窗口到期
     // 清理」这类空转也要发生，否则登记表会一直挂着过期条目。

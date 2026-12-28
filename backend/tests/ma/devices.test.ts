@@ -1,10 +1,9 @@
 // ==================== MA 设备发现:映射 + 同步触发 ====================
 //
-// 纯内存:用假客户端返回 players/all，断言旧栈 id 归一、专用组过滤、allowlist、
+// 纯内存:用假客户端返回 players/all，断言旧栈 id 归一、专用组过滤、
 // 事件去抖与「结果不变不重复下发」。
 import { afterEach, describe, expect, it } from "vitest";
 import type { MaApiClient, MaEvent } from "../../src/services/ma/client.js";
-import { normalizeMaConfig } from "../../src/services/ma/config.js";
 import {
   canonicalDeviceId,
   listDiscoveredDevices,
@@ -114,12 +113,6 @@ describe("players/all 映射", () => {
     expect(devices.find((d) => d.kind === "sendspin")?.available).toBe(true);
   });
 
-  it("allowlist 匹配 MA player / 协议 id / 归一 id（大小写宽容）", () => {
-    expect(listDiscoveredDevices(players, ["up-airplay"]).map((d) => d.kind)).toEqual(["airplay"]);
-    expect(listDiscoveredDevices(players, ["00226cffa0c0"]).map((d) => d.kind)).toEqual(["airplay"]);
-    expect(listDiscoveredDevices(players, ["uuid:hivi-1"]).map((d) => d.kind)).toEqual(["dlna"]);
-  });
-
   it("无 output_protocols 的旧版 MA 按 provider 兜底", () => {
     const devices = listDiscoveredDevices([
       { player_id: "legacy-dlna", display_name: "旧设备", provider: "dlna" },
@@ -142,8 +135,7 @@ describe("MaDeviceSync", () => {
     ];
     const fake = fakeClient(() => ({ players }));
     const { calls, sinks: sink } = sinks();
-    const cfg = normalizeMaConfig({ baseUrl: "http://127.0.0.1:8095", token: "t" });
-    const sync = new MaDeviceSync(fake.client, cfg, sink);
+    const sync = new MaDeviceSync(fake.client, sink);
     active.push(sync);
 
     await sync.start();
@@ -180,20 +172,15 @@ describe("MaDeviceSync", () => {
     expect(calls.dlna.at(-1)).toEqual([]);
   });
 
-  it("observe 模式连接失败不抛出，交给重连/周期同步兜底", async () => {
+  it("连接失败直接抛出（MA 是硬依赖，不再有只读模式兜底）", async () => {
     const fake = fakeClient(() => ({ players: [] }));
     const client = fake.client as unknown as { connect: () => Promise<void> };
     client.connect = async () => {
       throw new Error("MA down");
     };
     const { sinks: sink } = sinks();
-    const cfg = normalizeMaConfig({
-      baseUrl: "http://127.0.0.1:8095",
-      token: "t",
-      control: "observe",
-    });
-    const sync = new MaDeviceSync(fake.client, cfg, sink);
+    const sync = new MaDeviceSync(fake.client, sink);
     active.push(sync);
-    await expect(sync.start()).resolves.toBeUndefined();
+    await expect(sync.start()).rejects.toThrow("MA down");
   });
 });

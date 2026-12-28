@@ -1,9 +1,8 @@
 // MA 未消费投放清理定时器接线:startMaRuntime 起 60s 周期对账,stopMaRuntime 停掉;
-// control!=on 时不删队列(只读/关闭模式不碰队列)。
+// 未配置 MA 时运行时不会启动,定时器也不会创建。
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const env = vi.hoisted(() => ({
-  control: "on",
   sweepCalls: 0,
   client: { command: vi.fn(async () => undefined), onConnect: vi.fn() } | null,
 }));
@@ -16,7 +15,7 @@ vi.mock("../../src/services/ma/runtime.js", () => ({
 }));
 vi.mock("../../src/services/ma/config.js", () => ({
   isMaBackend: () => true,
-  loadMaConfig: () => ({ url: "ws://127.0.0.1:8095/ws", control: env.control }),
+  loadMaConfig: () => ({ url: "ws://127.0.0.1:8095/ws" }),
 }));
 vi.mock("../../src/services/ma/configStore.js", () => ({
   refreshMaConfig: () => {},
@@ -45,7 +44,6 @@ async function loadLifecycle() {
 }
 
 beforeEach(() => {
-  env.control = "on";
   env.sweepCalls = 0;
   env.client = { command: vi.fn(async () => undefined), onConnect: vi.fn() };
   delete process.env.MF_MA_DELIVERY_JANITOR;
@@ -75,16 +73,6 @@ describe("MA 投放清理定时器", () => {
     await stopMaRuntime();
     await vi.advanceTimersByTimeAsync(180_000);
     expect(env.sweepCalls).toBe(2);
-  });
-
-  it("control=observe(非 on) ⇒ 周期到点也不删队列", async () => {
-    env.control = "observe";
-    const { setMaDeviceSinks, startMaRuntimeWithRetry } = await loadLifecycle();
-    setMaDeviceSinks({} as never);
-    await startMaRuntimeWithRetry();
-
-    await vi.advanceTimersByTimeAsync(120_000);
-    expect(env.sweepCalls).toBe(0);
   });
 
   it("MF_MA_DELIVERY_JANITOR=0 ⇒ 完全不启动定时器", async () => {

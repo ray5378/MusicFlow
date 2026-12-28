@@ -223,8 +223,8 @@ app.put("/v1/plugins/:id", adminMiddleware, async (c) => {
     if (!oldOn && newOn) registerBatchWorker(p.id);
     else if (oldOn && !newOn) unregisterBatchWorker(p.id);
   }
-  // MA 渲染后端热重连:保存地址/Token/控制模式后立即按新配置重连,无需重启容器。
-  // 校验即连接:control=on 时连不上则回滚到保存前的配置并把错误返回页面。
+  // MA 渲染后端热重连:保存地址/Token 等配置后立即按新配置重连,无需重启容器。
+  // 校验即连接:已配置 MA 时连不上则回滚到保存前的配置并把错误返回页面。
   if (body.config !== undefined && (p.id === MA_RENDERER_ID || p.name === MA_RENDERER_ID)) {
     const previous = p.config;
     const { refreshMaConfig } = await import("../../services/ma/configStore.js");

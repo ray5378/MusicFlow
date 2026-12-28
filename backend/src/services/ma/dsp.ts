@@ -31,7 +31,6 @@
 //     GainFilter{ gain } · BalanceFilter{ balance }
 //     HighLowPassFilter{ mode, frequency, slope(12|24|48) }
 import { createLogger } from "../../utils/logger.js";
-import { loadMaConfig } from "./config.js";
 import { getMaClient } from "./runtime.js";
 import { resolvePlayerId } from "./player.js";
 import type { MaDeviceKind } from "./devices.js";
@@ -194,8 +193,6 @@ export async function resolveMaPlayerIdForPeer(peerId: string): Promise<string |
  * 那种情况由插件页配置状态去表达，不是这里。
  */
 export async function pushDspToMa(peerId: string, cfg: DspConfig | null): Promise<boolean> {
-  // observe 模式下 MA 只是只读对账，写它的配置会被 MA 拒（Scope.CONFIG_PLAYERS_WRITE）。
-  if (loadMaConfig().control !== "on") return false;
   const client = getMaClient();
   if (!client) return false;
   let playerId: string | null = null;
@@ -238,7 +235,6 @@ export async function pushDspToMa(peerId: string, cfg: DspConfig | null): Promis
 let dspSyncing = false;
 
 export async function syncAllDspToMa(): Promise<number> {
-  if (loadMaConfig().control !== "on") return 0;
   // 台账事件是突发式的（上线/下线一波会连着来几条），串行单飞即可，
   // 并发打同一条 `config/players/dsp/save` 只会互相顶掉。
   if (dspSyncing) return 0;

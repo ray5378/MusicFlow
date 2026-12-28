@@ -13,7 +13,7 @@ const maState = vi.hoisted(() => ({
 }));
 
 vi.mock("../../src/services/ma/config.js", () => ({
-  loadMaConfig: () => ({ backend: "ma", control: "on", allowlist: [] }),
+  loadMaConfig: () => ({ backend: "ma" }),
   isMaBackend: () => true,
 }));
 vi.mock("../../src/services/ma/runtime.js", () => ({

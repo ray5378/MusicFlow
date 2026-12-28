@@ -7,7 +7,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("../../src/services/ma/config.js", () => ({
   isMaBackend: () => true,
-  loadMaConfig: () => ({ backend: "ma", control: "on", allowlist: [] }),
+  loadMaConfig: () => ({ backend: "ma" }),
 }));
 
 import { QueueController } from "../../src/services/player/QueueController.js";

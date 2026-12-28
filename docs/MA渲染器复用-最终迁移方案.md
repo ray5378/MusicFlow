@@ -37,12 +37,12 @@ MA 镜像统一使用 `ghcr.io/ray5378/mf-ma:latest`（官方 MA + `ma_host.py` 
 |---|---|---|---|
 | `baseUrl` | url | 空 | MA 地址，例如 `http://192.168.10.240:8095`；与 MF 同机可用 `http://127.0.0.1:8095` |
 | `token` | text | 空 | MA WebSocket Token；明文保存、页面直接回显 |
-| `control` | select | `on` | `on` = 可控制设备；`observe` = 只读对账；`off` = 不连接 MA |
-| `allowlist` | text | 空=全部 | 逗号分隔的 MA player id |
 
-未配置（`baseUrl` 或 `token` 为空、或 `control=off`）：不启动 MA 运行时，也不启动本进程原生发现；播放器页为空，三模块下发 `groups.maNotConfigured` 提示去插件页配置。
+> 2026-12-29 起「控制模式」（`control`）与「设备白名单」（`allowlist`）已删除：只要 `baseUrl` 与 `token` 非空，MA 就接管全部播放器控制；旧配置里残留的 `control` / `allowlist` 键会被忽略，下次保存自动丢弃。
 
-保存即热重连：写库后 `refreshMaConfig()` + `reloadMaRuntime()`（无需重启容器）；`control=on` 连接失败会回滚旧配置并在页面报错。其余参数使用代码内默认值：`connectTimeoutMs=10000`、`commandTimeoutMs=30000`、`reconnectMs=2000`、`apiMin/apiMax` 空。
+未配置（`baseUrl` 或 `token` 为空）：不启动 MA 运行时，也不启动本进程原生发现；播放器页为空，三模块下发 `groups.maNotConfigured` 提示去插件页配置。
+
+保存即热重连：写库后 `refreshMaConfig()` + `reloadMaRuntime()`（无需重启容器）；已配置 MA 时连接失败会回滚旧配置并在页面报错。其余参数使用代码内默认值：`connectTimeoutMs=10000`、`commandTimeoutMs=30000`、`reconnectMs=2000`、`apiMin/apiMax` 空。
 
 ---
 
@@ -119,11 +119,11 @@ MA 镜像统一使用 `ghcr.io/ray5378/mf-ma:latest`（官方 MA + `ma_host.py` 
 ## 4. 风险与回滚
 
 1. **两套播放引擎不能同时跑**：`ma` 模式下必须停用 Node 群组泵、AirPlay bridge、Sendspin server/encoder、DLNA AVTransport/GENA；否则双份音频与时钟打架。
-2. **MA 连接失败不再进程退出**（T10 修正）：`control=on` 连不上 MA 只记日志、播放器页留空，修好配置保存即热重连；不再启动失败退出（旧策略见 §5 T6 历史记录，已废弃）。
+2. **MA 连接失败不再进程退出**（T10 修正）：连不上 MA 只记日志、播放器页留空，修好配置保存即热重连；不再启动失败退出（旧策略见 §5 T6 历史记录，已废弃）。
 3. **包一层 `builtin://track/`**：裸 URL 会被 MA 当成 sound_effect，必须包装。
 4. **群组音量**：MA 2.10 组播放器 `volume_level` 恒为 None，必须用 `group_volume`。
 5. **混合组 leader**：反选 AirPlay 会把 AirPlay 专用转码流喂给 Sendspin 成员，几秒后整组 IDLE。
-6. **回滚**：插件页把控制模式改为「关闭」或清空 MA 地址/Token 即可停止 MA 运行时并让播放器页回到空态（保存即热重连，无需重启容器）；原生实现仍保留在代码中，阶段二删除。
+6. **回滚**：清空 MA 地址或 Token 保存即可停止 MA 运行时并让播放器页回到空态（保存即热重连，无需重启容器）；原生实现仍保留在代码中，阶段二删除。
 7. **已知限制**：MA `set_members` 在播放中移除成员可能不生效；Sendspin 音量回读可能缺失。先记录，不在本期硬修。
 
 ---
@@ -218,7 +218,7 @@ MA 镜像统一使用 `ghcr.io/ray5378/mf-ma:latest`（官方 MA + `ma_host.py` 
 
 ## 6. 上线验证清单（T6）
 
-> 顺序执行；每步记录实际结果。任何一步失败都先在插件页把 MA 控制模式改为 `off`（或清空地址）再定位，不再通过环境变量回滚。
+> 顺序执行；每步记录实际结果。任何一步失败都先在插件页清空 MA 地址或 Token 保存以停用 MA 运行时再定位，不再通过环境变量回滚。
 
 ### 6.1 预检
 
@@ -718,3 +718,13 @@ rest/index.ts serveRawSong →  resolveTranscodeInput ①
 `-1` = kill switch，A 方案下同样完全不碰预取。守卫用例见
 `backend/tests/ma/maPreloadWarm.test.ts`（新增 3 条：起播登记 + 只推 URI、滚动补灌登记、
 kill switch）。
+
+---
+
+## 9. 变更记录（2026-12-29）：移除控制模式与设备白名单
+
+- 插件 `ma-renderer` 的 `configSchema` 删除 `control`（控制模式 on/observe/off）与 `allowlist`（设备白名单）两项，配置项固定为 10 项（MA 地址、Token、MF 音乐源地址、7 个库同步开关）；插件页不再显示这两项，「运行时信息」面板不再输出「控制模式」。
+- 语义收敛为「配置即接管」：`baseUrl` 与 `token` 均非空即视为已配置并启动 MA 运行时，始终允许控制设备；删除 `MaConfig.control/allowlist`、`MaControlMode` 类型，以及 `observe` 只读门禁（`player.ts`）、连接失败放行（`devices.ts`）、投放清理/ DSP 推送的模式判断（`lifecycle.ts` / `dsp.ts`）、`listDiscoveredDevices` 的白名单过滤与 `resolvePlayerId` 回退过滤。
+- 停用 MA 的唯一方式改为清空 MA 地址或 Token 保存（与旧 `control=off` 等价，保存即热重连，运行时停止、播放器页为空）。
+- 兼容性：旧 DB 配置行里的 `control` / `allowlist` 键不做迁移、读取时忽略，下次保存配置自动丢弃；240 当前配置为 `control=on`、`allowlist=""`，升级后行为无变化。旧 `control=off/observe` 配置升级后会按「已配置即接管」处理（无其他已知实例）。
+- 历史 §5 T10 记录保留原样，其中的字段说明对应 2026-12-08 当时形态。

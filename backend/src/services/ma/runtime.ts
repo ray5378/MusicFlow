@@ -4,7 +4,7 @@
 // （启动装配层 index.ts）—— 核心服务不得直接 import 协议实现目录
 // （守卫 B1，见 docs/renderer-plugin-migration-plan.md §4.2b）。
 //
-// 配置来自插件页（services/ma/configStore.ts）；未配置或 control=off 时完全不构造。
+// 配置来自插件页（services/ma/configStore.ts）；未配置（地址或 Token 为空）时完全不构造。
 import { createLogger } from "../../utils/logger.js";
 import { MaApiClient } from "./client.js";
 import { isMaBackend, loadMaConfig } from "./config.js";
@@ -15,13 +15,12 @@ const log = createLogger("MA");
 let client: MaApiClient | null = null;
 let sync: MaDeviceSync | null = null;
 
-/** MA 模式是否启用设备同步（已配置且 control≠off）。 */
+/** MA 模式是否启用设备同步（已配置 MA 地址与 Token）。 */
 export function isMaDeviceSyncEnabled(): boolean {
-  return isMaBackend() && loadMaConfig().control !== "off";
+  return isMaBackend();
 }
 
-/** 启动 MA 设备同步。`on` 模式下首次连接失败会抛出（MA 是硬依赖）；
- *  `observe` 模式只记日志，由客户端重连 + 60s 周期同步兜底。
+/** 启动 MA 设备同步。首次连接失败会抛出（MA 是硬依赖）。
  *
  *  `sinks` 由启动装配层提供（AirPlay/DLNA/Sendspin 三张表的写入函数）。 */
 export async function startMaDeviceSync(sinks: MaDeviceSinks): Promise<boolean> {
@@ -30,7 +29,7 @@ export async function startMaDeviceSync(sinks: MaDeviceSinks): Promise<boolean> 
 
   const cfg = loadMaConfig();
   const api = new MaApiClient(cfg);
-  const deviceSync = new MaDeviceSync(api, cfg, sinks);
+  const deviceSync = new MaDeviceSync(api, sinks);
 
   // 先对外暴露实例再启动：`start()` 的首轮同步会立刻回调 sinks，而 sink 里
   // 需要 `getMaDeviceSync()` 读设备台账做归属校验（如 Sendspin 播放器注册）。
@@ -50,7 +49,7 @@ export async function startMaDeviceSync(sinks: MaDeviceSinks): Promise<boolean> 
     });
     throw err;
   }
-  log.info("MA 设备同步已启动", { url: cfg.url, control: cfg.control });
+  log.info("MA 设备同步已启动", { url: cfg.url });
   return true;
 }
 

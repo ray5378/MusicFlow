@@ -20,7 +20,7 @@ let reloading: Promise<boolean> | null = null;
 
 // ── MA 未消费投放清理定时器（2026-12-18）───────────────────────────────
 // 每 60s 对账一次投放账本：推给 MA 却一直没被消费、仍留在队尾的曲目，超时（默认 30 分钟）
-// 逐项 delete_item。只在 control=on 时删；纯读/关闭模式不碰队列。
+// 逐项 delete_item。未配置 MA 时运行时不会启动，定时器也不会创建。
 const DELIVERY_SWEEP_INTERVAL_MS = 60_000;
 let deliveryTimer: NodeJS.Timeout | null = null;
 
@@ -31,7 +31,6 @@ function startDeliveryJanitor(): void {
   deliveryTimer = setInterval(() => {
     const client = getMaClient();
     if (!client) return;
-    if (loadMaConfig().control !== "on") return;
     void sweepMaUnconsumedDeliveries(client).catch((err) => {
       log.debug("MA 未消费投放清理失败", {
         err: err instanceof Error ? err.message : String(err),
@@ -96,7 +95,7 @@ export async function startMaRuntime(): Promise<boolean> {
   startMaGroupSync();
   startDeliveryJanitor();
   const cfg = loadMaConfig();
-  log.info("MA 运行时已启动", { url: cfg.url, control: cfg.control });
+  log.info("MA 运行时已启动", { url: cfg.url });
   return true;
 }
 

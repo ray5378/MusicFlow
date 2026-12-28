@@ -24,8 +24,6 @@ vi.mock("../../src/services/ma/config.js", () => ({
     backend: flags.ma ? "ma" : "none",
     url: "http://127.0.0.1:8095",
     token: "t",
-    control: "on",
-    allowlist: [],
     apiMin: "",
     apiMax: "",
     connectTimeoutMs: 1000,

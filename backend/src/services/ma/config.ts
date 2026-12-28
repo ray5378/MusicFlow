@@ -6,12 +6,11 @@
 // 本文件**不读环境变量、不读数据库、不连网络**：`loadMaConfig()` / `isMaBackend()`
 // 是同步热路径（组、看门狗、播放器工厂等约 20 处调用），每次查库会把热路径拖垮，
 // 因此只返回内存缓存；缓存由启动装配层与插件保存路由显式刷新。
-import type { MaConfig, MaControlMode, TransportBackendMode } from "./types.js";
+import type { MaConfig, TransportBackendMode } from "./types.js";
 
 const DEFAULTS = {
   url: "http://127.0.0.1:8095",
   token: "",
-  control: "on" as MaControlMode,
   apiMin: "",
   apiMax: "",
   connectTimeoutMs: 10_000,
@@ -21,15 +20,6 @@ const DEFAULTS = {
 
 function readString(raw: unknown): string {
   return typeof raw === "string" ? raw.trim() : "";
-}
-
-function readEnum<T extends string>(
-  raw: unknown,
-  allowed: readonly T[],
-  fallback: T,
-): T {
-  const v = readString(raw).toLowerCase();
-  return (allowed as readonly string[]).includes(v) ? (v as T) : fallback;
 }
 
 function readPositiveInt(raw: unknown, fallback: number): number {
@@ -47,35 +37,22 @@ function readBool(raw: unknown, fallback = false): boolean {
   return fallback;
 }
 
-function readAllowlist(raw: unknown): readonly string[] {
-  if (Array.isArray(raw)) {
-    return raw.map((v) => String(v).trim()).filter(Boolean);
-  }
-  if (typeof raw !== "string" || !raw) return [];
-  return raw
-    .split(",")
-    .map((s) => s.trim())
-    .filter(Boolean);
-}
-
 /** 把插件页保存的 config（任意 JSON）归一成稳定的 MaConfig。
  *
- *  判定口径：baseUrl 与 token 都非空、且控制模式不是 off，才算「已配置 MA」；
- *  此时 backend = "ma"，否则为 "none"（没有渲染后端：不启动任何 MA 运行时，
- *  播放器页保持为空，由插件页提示用户去配置）。v5.1.1 起 native 已整树删除，
- *  "none" 是终点态而不是降级态 —— 不得在此分支恢复 MF 自建出流。 */
+ *  判定口径：baseUrl 与 token 都非空，才算「已配置 MA」；此时 backend = "ma"，
+ *  否则为 "none"（没有渲染后端：不启动任何 MA 运行时，播放器页保持为空，由插件
+ *  页提示用户去配置）。只要已配置就由 MA 全权接管全部播放器（控制模式与设备白名单
+ *  已移除；旧配置里残留的 control/allowlist 键会被忽略）。v5.1.1 起 native 已整树
+ *  删除，"none" 是终点态而不是降级态 —— 不得在此分支恢复 MF 自建出流。 */
 export function normalizeMaConfig(raw: unknown): MaConfig {
   const source = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
   const baseUrl = readString(source.baseUrl);
   const token = readString(source.token);
-  const control = readEnum(source.control, ["off", "observe", "on"], DEFAULTS.control);
-  const configured = baseUrl.length > 0 && token.length > 0 && control !== "off";
+  const configured = baseUrl.length > 0 && token.length > 0;
   return {
     backend: (configured ? "ma" : "none") as TransportBackendMode,
     url: baseUrl || DEFAULTS.url,
     token,
-    control,
-    allowlist: readAllowlist(source.allowlist),
     apiMin: DEFAULTS.apiMin,
     apiMax: DEFAULTS.apiMax,
     connectTimeoutMs: readPositiveInt(source.connectTimeoutMs, DEFAULTS.connectTimeoutMs),
@@ -111,7 +88,7 @@ export function loadMaConfig(): MaConfig {
   return current;
 }
 
-/** 是否启用 MA 后端（已配置且控制模式非 off）。 */
+/** 是否启用 MA 后端（MA 地址与 Token 均已配置）。 */
 export function isMaBackend(): boolean {
   return current.backend === "ma";
 }

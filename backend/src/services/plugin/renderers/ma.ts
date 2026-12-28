@@ -1,10 +1,10 @@
 // ==================== Music Assistant（MA）渲染后端插件 ====================
 //
-// 把「MA 地址 / Token / 控制模式」从环境变量搬到 Web 插件页，并随发版内置。
+// 把「MA 地址 / Token」从环境变量搬到 Web 插件页，并随发版内置。
 //
 // 本插件只承载配置，不提供设备：AirPlay / DLNA / Sendspin 的设备发现、推流与
 // 控制全部由 MA 完成，三个协议渲染器插件按 MA 设备台账输出播放器。
-// 未配置（baseUrl 或 token 为空、或控制模式为 off）时运行时不会启动，
+// 未配置（baseUrl 或 token 为空）时运行时不会启动，
 // 三个播放器页模块保持为空，页面提示用户到本插件配置。
 import type { PluginManifest, RendererPlugin } from "../../../plugins/types.js";
 
@@ -109,25 +109,6 @@ export const maRendererManifest: PluginManifest = {
       group: "ma-library-sync",
       help: "勾选后，在 MA 库内新增/删除的内容会回写到该音源（2-way sync）。",
     },
-    {
-      key: "control",
-      label: "控制模式",
-      type: "select",
-      default: "on",
-      options: [
-        { label: "启用（可控制设备）", value: "on" },
-        { label: "只读对账（不控制设备）", value: "observe" },
-        { label: "关闭", value: "off" },
-      ],
-      help: "on = 正常播放与控制；observe = 只同步设备台账；off = 完全不连接 MA。",
-    },
-    {
-      key: "allowlist",
-      label: "设备白名单（可选）",
-      type: "text",
-      default: "",
-      help: "限制可操作的 MA player id，逗号分隔；留空 = 全部设备。",
-    },
   ],
   i18n: {
     zh: {
@@ -170,7 +151,6 @@ export const maRendererPlugin: RendererPlugin = {
       const cfg = loadMaConfig();
       info["配置状态"] = isMaBackend() ? "已配置" : "未配置（请填写地址与 Token）";
       info["MA 地址"] = cfg.url || "—";
-      info["控制模式"] = cfg.control;
 
       const client = getMaClient();
       const sync = getMaDeviceSync();

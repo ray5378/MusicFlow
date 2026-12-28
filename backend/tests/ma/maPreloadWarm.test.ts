@@ -33,8 +33,6 @@ const maState = vi.hoisted(() => ({
 vi.mock("../../src/services/ma/config.js", () => ({
   loadMaConfig: () => ({
     backend: "ma",
-    control: "on",
-    allowlist: [],
     opensubsonicProvider: "",
   }),
   isMaBackend: () => true,

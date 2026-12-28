@@ -89,21 +89,24 @@ function mkClient(overrides: Record<string, unknown> = {}): MaApiClient {
 }
 
 describe("配置与地址", () => {
-  it("默认无渲染后端;已配置时归一 token/allowlist/超时", () => {
+  it("默认无渲染后端;已配置时归一 token/超时,旧 control/allowlist 键被忽略", () => {
     expect(normalizeMaConfig({}).backend).toBe("none");
     // 只填地址、没填 token → 仍未配置（播放器页保持为空）。
     expect(normalizeMaConfig({ baseUrl: "http://10.0.0.2:8095" }).backend).toBe("none");
+    // 只填 token、没填地址 → 同样未配置。
+    expect(normalizeMaConfig({ token: "abc" }).backend).toBe("none");
     const c = normalizeMaConfig({
       baseUrl: "http://10.0.0.2:8095",
       token: "abc",
-      control: "observe",
+      // 旧版本残留字段:不再参与判定,也不会出现在归一结果里。
+      control: "off",
       allowlist: " p1, p2 ,, ",
       commandTimeoutMs: 1234,
     });
     expect(c.backend).toBe("ma");
-    expect(c.control).toBe("observe");
-    expect(c.allowlist).toEqual(["p1", "p2"]);
     expect(c.commandTimeoutMs).toBe(1234);
+    expect("control" in c).toBe(false);
+    expect("allowlist" in c).toBe(false);
   });
 
   it("websocketUrl:http→ws、补 /ws、token 进 query", () => {

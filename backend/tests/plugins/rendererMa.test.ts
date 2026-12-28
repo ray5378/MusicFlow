@@ -1,6 +1,6 @@
 // ==================== MA 渲染后端插件(只承载配置) ====================
 // 三个协议渲染器(airplay / dlna / sendspin)负责把 MA 台账投影成播放器页;
-// 本插件只提供「MA 地址 / Token / 控制模式」等配置,discover 恒为空。这里钉住
+// 本插件只提供「MA 地址 / Token」等配置,discover 恒为空。这里钉住
 // manifest 契约,防止有人往 ma.ts 里塞设备发现(会与协议渲染器重复输出)。
 import { describe, expect, it } from "vitest";
 import {
@@ -19,7 +19,7 @@ describe("MA 渲染后端插件", () => {
     expect(maRendererManifest.defaultEnabled).toBe(true);
   });
 
-  it("manifest:配置项固定十二项(前端表单完全由 configSchema 驱动)", () => {
+  it("manifest:配置项固定十项(前端表单完全由 configSchema 驱动)", () => {
     expect((maRendererManifest.configSchema ?? []).map((f) => f.key)).toEqual([
       "baseUrl",
       "token",
@@ -31,8 +31,6 @@ describe("MA 渲染后端插件", () => {
       "library_sync_podcasts",
       "library_sync_radios",
       "library_sync_back",
-      "control",
-      "allowlist",
     ]);
     expect(
       (maRendererManifest.configSchema ?? []).find((f) => f.key === "mfSourceUrl"),

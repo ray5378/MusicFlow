@@ -572,7 +572,7 @@ import { listRegistered } from "./plugins/registry.js";
 import { mediaSources } from "./db/schema.js";
 import { db } from "./db/index.js";
 import { readExpiredCredentialPlatforms } from "./services/monitor/checkers/platformCredential.js";
-import { isMaBackend, loadMaConfig } from "./services/ma/config.js";
+import { isMaBackend } from "./services/ma/config.js";
 // AirPlay 设备统一由 MA 发现并写入同一份设备表：本进程不再启动 mDNS 服务。
 // 持久化/恢复保留(别名/禁用跨重启)；原生分支保留实现待阶段二删除。
 if (isMaBackend()) {
@@ -800,8 +800,6 @@ server.listen(port, "0.0.0.0", () => {
   // cast 失败,5s 再补投一次 —— 只补**仍未起播的组队列**,避免二次 cast。
   // Best-effort: if the device is offline, the resume silently no-ops.
   const resumeBootQueues = async (onlyNotPlaying: boolean): Promise<void> => {
-    // MA 只读/关闭模式：不得自动起播（控制命令会被拒绝，重投只会刷错误日志）。
-    if (isMaBackend() && loadMaConfig().control !== "on") return;
     const baseUrl = getEffectiveBaseUrl();
     // Register any devices already in the cache (discovery may have run
     // before this callback fires) so resumeActive can find their player.

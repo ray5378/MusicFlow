@@ -16,7 +16,7 @@ const st = vi.hoisted(() => ({
 
 vi.mock("../../src/services/ma/config.js", () => ({
   isMaBackend: () => st.isMa,
-  loadMaConfig: () => ({ backend: "ma", allowlist: [] }),
+  loadMaConfig: () => ({ backend: "ma" }),
 }));
 vi.mock("../../src/services/ma/runtime.js", () => ({
   getMaClient: () => (st.clientCommand ? { command: st.clientCommand } : null),

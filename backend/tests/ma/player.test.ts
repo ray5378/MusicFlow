@@ -1,31 +1,14 @@
-// ==================== MA 协议播放器:命令映射 / 状态映射 / observe 门禁 ====================
+// ==================== MA 协议播放器:命令映射 / 状态映射 ====================
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const runtime = vi.hoisted(() => ({
   client: null as unknown as { command: ReturnType<typeof vi.fn> } | null,
   sync: null as unknown as { currentDevices: unknown[] } | null,
 }));
-const cfgState = vi.hoisted(() => ({ control: "on" as "on" | "observe" | "off" }));
 
 vi.mock("../../src/services/ma/runtime.js", () => ({
   getMaClient: () => runtime.client,
   getMaDeviceSync: () => runtime.sync,
-}));
-// 配置现在来自插件页（DB），单测直接用可变状态替身：只关心 control 门禁。
-vi.mock("../../src/services/ma/config.js", () => ({
-  loadMaConfig: () => ({
-    backend: "ma",
-    url: "http://127.0.0.1:8095",
-    token: "t",
-    control: cfgState.control,
-    allowlist: [],
-    apiMin: "",
-    apiMax: "",
-    connectTimeoutMs: 1000,
-    commandTimeoutMs: 1000,
-    reconnectMs: 100,
-  }),
-  isMaBackend: () => true,
 }));
 
 import { MaApiError } from "../../src/services/ma/client.js";
@@ -60,7 +43,6 @@ function fakeClient(handler: (name: string, args: Record<string, unknown>) => un
 }
 
 beforeEach(() => {
-  cfgState.control = "on";
   runtime.sync = { currentDevices: [dlnaDevice] };
   // provider 列表是模块级缓存（60s），跨用例共享会串味 ⇒ 每例清一次。
   resetMaProviderCacheForTest();
@@ -422,29 +404,6 @@ describe("createMaProtocolPlayer", () => {
 
     const fallback = runtime.client!.command.mock.calls.find(([name]) => name === "players/play_media");
     expect(fallback?.[1]).toMatchObject({ player_id: "up-study" });
-  });
-
-  it("observe 模式拒绝控制，但允许只读轮询", async () => {
-    cfgState.control = "observe";
-    runtime.client = fakeClient((name) => {
-      if (name === "players/get") return { state: "playing", elapsed_time: 5, available: true };
-      if (name === "player_queues/get") {
-        return { state: "playing", elapsed_time: 12, current_item: { duration: 180, streamdetails: { item_id: "u" } } };
-      }
-      return undefined;
-    });
-    const player = createMaProtocolPlayer("dlna", "study", { mint: () => "http://x/y" });
-
-    await expect(player.playMedia({ songId: "s1", title: "t", mime: "audio/flac" }, "http://x")).rejects.toThrow(
-      /observe/,
-    );
-    const state = await player.pollState();
-    expect(state).toMatchObject({
-      playbackState: PlaybackState.PLAYING,
-      position: 12,
-      duration: 180,
-      mediaUri: "u",
-    });
   });
 
   it("读取失败返回 unavailable，不冒充 IDLE", async () => {
