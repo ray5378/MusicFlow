@@ -220,3 +220,82 @@ test("首页滚动后:下半屏分区按需挂载,封面 low 且懒加载", asyn
     )
     .toBeGreaterThanOrEqual(2);
 });
+
+// 2026-12-28 首页加载提速:下半屏(本地随机/榜单分区)也走「上次结果先上屏,后台再刷新」。
+// 守住的契约:
+//   1) 接口尚未返回时,页面已用 localStorage 里的上次结果把分区渲染出来;
+//   2) 接口返回新内容后,后台替换成新内容,并回写缓存供下次使用;
+//   3) 替换前不把缓存内容清空(不出现空白闪断)。
+test("首页下半屏缓存优先:接口未返回先显示上次结果,返回后后台换新并回写缓存", async ({
+  page,
+}) => {
+  const CACHED_CHANNELS = [
+    {
+      source: "cached-src",
+      name: "缓存分区",
+      sortOrder: 2,
+      playlists: [
+        { id: "CACHED-1", name: "缓存歌单 1", coverArt: "pl-cached-1" },
+      ],
+    },
+  ];
+  const FRESH_CHANNELS = [
+    {
+      source: "fresh-src",
+      name: "新分区",
+      sortOrder: 2,
+      playlists: [{ id: "FRESH-1", name: "新分区歌单 1", coverArt: "pl-fresh-1" }],
+    },
+  ];
+
+  // 模拟上次打开首页留下的本地缓存(在应用脚本执行前写入)。
+  await page.addInitScript((channels) => {
+    localStorage.setItem(
+      "mf.home.localRecommend.v1",
+      JSON.stringify({ ts: Date.now(), channels }),
+    );
+  }, CACHED_CHANNELS);
+
+  await mockHomeData(page);
+  // 扣住 /local-recommend 响应:先验证缓存先上屏,再手动放行验证后台替换。
+  let releaseFresh!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    releaseFresh = resolve;
+  });
+  await page.route(/\/rest\/api\/v1\/local-recommend$/, async (r) => {
+    await gate;
+    await r.fulfill({ json: { pending: false, channels: FRESH_CHANNELS } });
+  });
+
+  await page.goto("/", { waitUntil: "load" });
+  await scrollDownSteps(page, 6);
+
+  const cachedTitle = page.locator(".home-page .section-title", { hasText: "缓存分区" });
+  await expect(cachedTitle.first(), "接口未返回时应先显示本地缓存的分区").toBeVisible({
+    timeout: 8_000,
+  });
+  expect(
+    await page.locator(".home-page .section-title", { hasText: "新分区" }).count(),
+    "新数据尚未返回时不应提前出现",
+  ).toBe(0);
+
+  releaseFresh();
+  const freshTitle = page.locator(".home-page .section-title", { hasText: "新分区" });
+  await expect(freshTitle.first(), "接口返回后应后台替换为新分区").toBeVisible({
+    timeout: 10_000,
+  });
+  await expect
+    .poll(
+      async () =>
+        await page.evaluate(() => {
+          try {
+            const raw = localStorage.getItem("mf.home.localRecommend.v1");
+            return raw ? JSON.parse(raw).channels?.[0]?.name : null;
+          } catch {
+            return null;
+          }
+        }),
+      { timeout: 5_000, message: "新结果应回写 localStorage 缓存供下次先显" },
+    )
+    .toBe("新分区");
+});

@@ -25,7 +25,10 @@
 // caller falls back to serving the raw bytes, so the backend never crashes.
 import crypto from "crypto";
 import fs from "fs";
+import path from "path";
 import { readCoverFile } from "./coverCache.js";
+import { RenderedCoverDiskCache } from "./coverRenderDiskCache.js";
+import { getDataDir } from "../utils/env.js";
 
 // sharp is a CJS module; its dynamic import yields a namespace whose `.default`
 // is the callable factory. Type it loosely to avoid CJS/ESM interop friction,
@@ -50,6 +53,14 @@ function envInt(name: string, def: number): number {
   return Number.isFinite(v) && v > 0 ? v : def;
 }
 
+/** 与 envInt 同义,但允许 0(0 = 关闭落盘缓存);缺失/非法仍回落默认值。 */
+function envNonNegativeInt(name: string, def: number): number {
+  const raw = process.env[name];
+  if (raw === undefined || raw.trim() === "") return def;
+  const v = parseInt(raw, 10);
+  return Number.isFinite(v) && v >= 0 ? v : def;
+}
+
 interface Rendered {
   buf: Uint8Array;
   contentType: string;
@@ -64,6 +75,18 @@ interface Rendered {
 // for big sizes (a 1200px jpeg is ~150KB).
 const RENDER_BUDGET = envInt("COVER_RENDER_CACHE_MB", 48) * 1024 * 1024;
 const RENDER_MAX_ENTRIES = envInt("COVER_RENDER_MAX_ENTRIES", 1500);
+
+// 落盘缓存:渲染好的缩略图按 etag 指纹存到 DATA_DIR/cache/cover-render,重启后
+// 直接读盘回填内存,不再用 sharp 重渲染(COVER_RENDER_DISK_CACHE_MB 默认 200MB,
+// 0 = 关闭)。目录与上限在模块加载时确定,与 getDataDir()/其它缓存同根。
+const RENDER_DISK_BUDGET = envNonNegativeInt("COVER_RENDER_DISK_CACHE_MB", 200) * 1024 * 1024;
+const RENDER_DISK_DIR = path.join(getDataDir(), "cache", "cover-render");
+const diskCache = new RenderedCoverDiskCache(RENDER_DISK_DIR, RENDER_DISK_BUDGET);
+
+/** etag 形如 "<md5>":落盘文件名用去掉引号的 md5。 */
+function diskKeyOf(etag: string): string {
+  return etag.slice(1, -1);
+}
 
 /**
  * 同时在途的 sharp 渲染数上限(env COVER_RENDER_CONCURRENCY)。
@@ -171,7 +194,17 @@ export async function loadAndRenderCover(
   const pending = inflight.get(etag);
   if (pending) return pending;
 
-  const task = renderAndCache(etag, filePath, reqSize, wantWebp).finally(() => {
+  const task = (async () => {
+    // 落盘缓存优先:渲染过的缩略图按 etag 指纹持久化,重启后命中即回填内存,
+    // 绕过 sharp(2026-12-28 首页冷启封面提速)。读盘失败/未命中回落渲染路径。
+    const disk = await diskCache.get(diskKeyOf(etag));
+    if (disk) {
+      const out: Rendered = { buf: disk.buf, contentType: disk.contentType, at: Date.now() };
+      put(etag, out);
+      return { data: out.buf, contentType: out.contentType, etag };
+    }
+    return renderAndCache(etag, filePath, reqSize, wantWebp);
+  })().finally(() => {
     inflight.delete(etag);
   });
   inflight.set(etag, task);
@@ -205,6 +238,7 @@ async function renderAndCache(
   }
 
   let out: Rendered;
+  let rendered = false;
   await acquireRenderSlot();
   try {
     const img = sharp(Buffer.from(raw));
@@ -231,6 +265,7 @@ async function renderAndCache(
       const buf = await pipeline.jpeg({ quality: 82 }).toBuffer();
       out = { buf, contentType: "image/jpeg", at: Date.now() };
     }
+    rendered = true;
   } catch {
     // Decode/encode failed (corrupt or unsupported) — serve the original bytes.
     out = { buf: raw, contentType: guessMime(filePath), at: Date.now() };
@@ -239,13 +274,30 @@ async function renderAndCache(
   }
 
   put(etag, out);
+  // 仅落盘真正渲染成功的缩略图:降级原始字节 / sharp 缺失不写(避免把未缩放
+  // 原图当缓存命中,也避免无效占盘)。
+  if (rendered) await diskCache.put(diskKeyOf(etag), out.contentType, out.buf);
   return { data: out.buf, contentType: out.contentType, etag };
 }
 
-/** Drop the rendered-cover cache (used by maintenance hooks if needed). */
+/** Drop the in-RAM rendered-cover cache (memory reclaim / tests). Disk cache survives. */
 export function clearRenderedCovers(): void {
   cache.clear();
   heldBytes = 0;
+}
+
+/** Drop the on-disk rendered-cover cache (tests / maintenance); RAM cache is separate. */
+export async function clearRenderedCoverDisk(): Promise<void> {
+  await diskCache.clear();
+}
+
+/** 落盘缓存命中/写入计数(observability / 回归测试断言用)。 */
+export function getRenderedDiskCacheStats(): {
+  hits: number;
+  misses: number;
+  writes: number;
+} {
+  return diskCache.stats;
 }
 
 /** Bytes of rendered (resized/webp) cover bytes held in RAM (observability). */

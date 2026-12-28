@@ -3783,14 +3783,13 @@ restRoutes.get("/getCoverArt", permMiddleware(PERM.COVER_VIEW), async (c) => {
   const size = Number(getParam(c, "size") || "300") || 300;
   const accept = c.req.header("Accept") || "";
   const wantWebp = accept.toLowerCase().includes("image/webp");
-  // 封面缓存策略(2026-11-09 首页提速):pl- 歌单封面此前用 no-cache,导致每次进
-  // 首页都要对第一排 12 张封面逐个 revalidate(实测二次进入产生 10+ 个 304,还占着
-  // 6 条同源连接)。歌单封面不是高频变更,改为 5 分钟强缓存 + 1 天
-  // stale-while-revalidate:5 分钟内重复进入直接命中浏览器缓存(零请求),过期先回
-  // 旧图再后台刷新。私有部署一律 private,避免共享缓存把 A 用户的封面给 B。
-  const coverCacheControl = id.startsWith("pl-")
-    ? "private, max-age=300, stale-while-revalidate=86400"
-    : "private, max-age=86400, stale-while-revalidate=604800";
+  // 封面缓存策略(2026-11-09 首页提速;2026-12-28 再次放宽):
+  // pl- 歌单封面最早是 no-cache(每次首页都要 10+ 个 304 revalidate),后来改为
+  // 5 分钟强缓存;实测 5 分钟后重开首页,约 200 张歌单封面又要全部重新请求。歌单
+  // 封面不是高频变更,现与专辑/艺术家封面统一为 1 天强缓存 + 7 天
+  // stale-while-revalidate:过期先回旧图再后台刷新,重复进首页的图片请求几乎归零。
+  // 私有部署一律 private,避免共享缓存把 A 用户的封面给 B。
+  const coverCacheControl = "private, max-age=86400, stale-while-revalidate=604800";
 
   // Resolve a cover ref to an on-disk file, trying the same extension
   // fallbacks the old handler used (jpg<->png, plus a webp variant).

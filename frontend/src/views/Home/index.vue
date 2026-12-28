@@ -105,6 +105,10 @@ import { useItemActions } from "@/composables/useItemActions";
 import { usePlayContent } from "@/composables/usePlayContent";
 import { coverUrl } from "@/utils/cover";
 import { dedupGet } from "@/api/prefetch";
+import {
+  loadLowerRecommendCache,
+  saveLowerRecommendCache,
+} from "@/utils/homeLowerRecommendCache";
 
 const { t } = useI18n();
 const router = useRouter();
@@ -262,6 +266,25 @@ async function refreshRoam() {
 // 入库，可直接打开/播放（playPl 按本地 id 播放），无需走导入。数据由后端提供，
 // 前端不做平台硬编码。
 const localRandomChannels = ref<any[]>([]);
+// 当前已应用的下半屏内容签名:接口返回与本地缓存内容一致时不重复赋值,
+// 避免每轮刷新(SWR 命中/8s 轮询)都把整片分区与封面重建一次导致闪动。
+let localRandomSignature = "";
+
+/** 应用一份 channels(来自本地缓存或接口);内容未变时不动响应式数据。 */
+function applyLocalRandomChannels(channels: any[]): void {
+  const next = Array.isArray(channels) ? channels : [];
+  const sig = JSON.stringify(next);
+  if (sig === localRandomSignature) return;
+  localRandomSignature = sig;
+  localRandomChannels.value = next;
+}
+
+/** 下半屏陈旧兜底(2026-12-28):上次完整结果同步先上屏,接口返回后再比较替换。 */
+function hydrateLocalRecommendCache(): void {
+  const cached = loadLowerRecommendCache();
+  if (cached) applyLocalRandomChannels(cached);
+}
+
 const localRandomGroups = computed(() =>
   localRandomChannels.value
     .map((ch: any) => ({
@@ -304,10 +327,15 @@ async function loadLocalRandom() {
   localRecommendInFlight = true;
   try {
     const res = await api.get("/rest/api/v1/local-recommend");
-    localRandomChannels.value = res.data.channels || [];
+    const channels = Array.isArray(res.data?.channels) ? res.data.channels : [];
+    const pending = !!res.data?.pending;
+    applyLocalRandomChannels(channels);
+    // 只缓存完整结果:冷启动 pending 的部分结果不落盘(保留上次完整缓存供下次先显),
+    // 非 pending 的空结果会清掉旧缓存,避免继续展示服务端已明确不存在的分区。
+    if (!pending) saveLowerRecommendCache(channels);
     // pending 可与「部分 provider 已返回」并存,故只看 pending 标志本身:只要后端本轮
     // 有 provider 未产出(冷启动),就继续轮询让其自愈。
-    scheduleLocalRecommendRetry(!!res.data?.pending);
+    scheduleLocalRecommendRetry(pending);
   } catch {
     // 请求失败(最典型:服务端偶发阻塞 > axios 15s 超时)。**必须继续轮询自愈**,否则
     // 该分区会永久空白直到整页刷新 —— 这正是 2026-10-15「首页偶发卡死」的形态:
@@ -555,6 +583,7 @@ onMounted(async () => {
   // 任一接口慢(冷启动索引重建 / 空闲回收后 provider 冷调)都不再拖住整屏骨架,
   // 在途请求照常落地并覆盖。
   hydrateSectionCache();
+  hydrateLocalRecommendCache(); // 下半屏同样先铺上次结果,不阻塞首屏关键路径
   loading.value = true;
   // 首屏关键路径从 3 路降到 2 路:section 由启动期预取(dedupGet 复用)+ 首页配置回落。
   // /v1/home/playlist-pool 不再由首页调用(端点与 loadPlaylists 函数都保留给其它消费方)。

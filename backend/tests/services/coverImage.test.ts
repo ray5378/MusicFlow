@@ -12,6 +12,8 @@ import sharp from "sharp";
 import {
   loadAndRenderCover,
   clearRenderedCovers,
+  clearRenderedCoverDisk,
+  getRenderedDiskCacheStats,
   getRenderedCoverBytes,
   getActiveRenderCount,
   getQueuedRenderCount,
@@ -280,5 +282,55 @@ describe("封面端到端背压:压力快照与响应头映射", () => {
       saturated: true,
     });
     expect(h["Retry-After"]).toBe("1");
+  });
+});
+
+// 2026-12-28 首页加载优化:渲染结果落盘缓存(容器重启后不再 sharp 重渲染)。
+describe("loadAndRenderCover: 渲染结果落盘缓存", () => {
+  const diskDir = () => path.join(process.env.DATA_DIR!, "cache", "cover-render");
+
+  it("渲染成功写盘;清空内存(模拟重启)后同参数直接从盘命中且内容一致", async () => {
+    await clearRenderedCoverDisk();
+    clearRenderedCovers();
+    const first = await loadAndRenderCover(pngPath, 333, true);
+    expect(first).not.toBeNull();
+    expect(first!.contentType).toBe("image/webp");
+    expect(getRenderedDiskCacheStats()).toEqual({ hits: 0, misses: 1, writes: 1 });
+    expect(fs.readdirSync(diskDir())).toEqual([`${first!.etag.slice(1, -1)}.webp`]);
+
+    // 模拟容器重启:内存清空、磁盘保留。
+    clearRenderedCovers();
+    const second = await loadAndRenderCover(pngPath, 333, true);
+    expect(second!.etag).toBe(first!.etag);
+    expect(second!.contentType).toBe("image/webp");
+    expect(Buffer.from(second!.data).equals(Buffer.from(first!.data))).toBe(true);
+    // 命中来自落盘缓存:没有再写盘、也没有新增 miss。
+    expect(getRenderedDiskCacheStats()).toEqual({ hits: 1, misses: 1, writes: 1 });
+  });
+
+  it("尺寸/格式不同 → etag 不同 → 分文件存放,不串图", async () => {
+    await clearRenderedCoverDisk();
+    clearRenderedCovers();
+    const webp = await loadAndRenderCover(pngPath, 334, true);
+    const png = await loadAndRenderCover(pngPath, 334, false);
+    const jpeg = await loadAndRenderCover(jpegPath, 334, false);
+    const names = fs.readdirSync(diskDir()).sort();
+    expect(names).toEqual(
+      [
+        `${jpeg!.etag.slice(1, -1)}.jpg`,
+        `${png!.etag.slice(1, -1)}.png`,
+        `${webp!.etag.slice(1, -1)}.webp`,
+      ].sort(),
+    );
+    expect(getRenderedDiskCacheStats().writes).toBe(3);
+  });
+
+  it("损坏图降级原始字节不落盘(避免把未渲染原图当缓存命中)", async () => {
+    await clearRenderedCoverDisk();
+    clearRenderedCovers();
+    const bad = await loadAndRenderCover(corruptPath, 335, true);
+    expect(bad).not.toBeNull();
+    expect(fs.existsSync(diskDir()) ? fs.readdirSync(diskDir()) : []).toEqual([]);
+    expect(getRenderedDiskCacheStats().writes).toBe(0);
   });
 });

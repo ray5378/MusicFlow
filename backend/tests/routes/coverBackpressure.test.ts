@@ -9,7 +9,7 @@ import sharp from "sharp";
 import { Hono } from "hono";
 import md5 from "md5";
 import { db, initDatabase, encryptPassword } from "../../src/db/index.js";
-import { users } from "../../src/db/schema.js";
+import { users, playlists } from "../../src/db/schema.js";
 import { eq } from "drizzle-orm";
 import { authMiddleware } from "../../src/middleware/auth.js";
 import { restRoutes } from "../../src/routes/rest/index.js";
@@ -60,6 +60,13 @@ beforeAll(async () => {
     .jpeg()
     .toBuffer();
   fs.writeFileSync(path.join(dir, "bp-cover.jpg"), buf);
+  // 另造一张 pl- 歌单封面:用于断言歌单封面的浏览器缓存头(2026-12-28 放宽到 1 天)。
+  fs.writeFileSync(path.join(dir, "bp-pl-cover.jpg"), buf);
+  if (!db.select().from(playlists).where(eq(playlists.id, "bp-pl-cache")).get()) {
+    db.insert(playlists)
+      .values({ id: "bp-pl-cache", name: "bp-pl-cache", ownerId: "u-root-bp", coverArt: "bp-pl-cover.jpg" })
+      .run();
+  }
 });
 
 describe("getCoverArt 端到端背压:响应头回传渲染并发上限", () => {
@@ -74,5 +81,18 @@ describe("getCoverArt 端到端背压:响应头回传渲染并发上限", () => 
     );
     // 单次串行请求:渲染已结束,不应处于饱和态。
     expect(res.headers.get("retry-after")).toBeNull();
+  });
+});
+
+describe("getCoverArt pl- 歌单封面缓存头", () => {
+  it("改为 1 天强缓存 + 7 天 stale-while-revalidate(不再 5 分钟过期)", async () => {
+    const res = await app.request(
+      `/rest/getCoverArt?id=pl-bp-pl-cache&size=64&${authQS()}`,
+    );
+    expect(res.status).toBe(200);
+    expect((res.headers.get("content-type") || "").toLowerCase()).toContain("image/");
+    expect(res.headers.get("cache-control")).toBe(
+      "private, max-age=86400, stale-while-revalidate=604800",
+    );
   });
 });
