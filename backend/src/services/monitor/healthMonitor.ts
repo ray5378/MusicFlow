@@ -67,7 +67,7 @@ export interface MonitorDeps {
 }
 
 interface ObjectState { fails: number; oks: number }
-interface SendState { alerted: boolean; lastIssueAt: number }
+interface SendState { alerted: boolean; lastIssueAt: number; issueCount: number }
 interface DeviceEvent extends DeviceAlertEvent {
   fromAll: boolean;
 }
@@ -280,7 +280,7 @@ export class MonitorEngine {
   private evaluate(hook: MonitorHookView, result: CheckResult, cfg: MonitorConfig): "issue" | "recovered" | null {
     const key = this.sendStateKey(hook.id, result.id);
     const st = this.objectState.get(result.id) || { fails: 0, oks: 0 };
-    const snd = this.sendState.get(key) || { alerted: false, lastIssueAt: 0 };
+    const snd = this.sendState.get(key) || { alerted: false, lastIssueAt: 0, issueCount: 0 };
     let event: "issue" | "recovered" | null = null;
     const now = this.now();
 
@@ -291,18 +291,28 @@ export class MonitorEngine {
       if (
         st.fails >= cfg.failThreshold &&
         now >= this.graceUntil &&
-        (!snd.alerted || now - snd.lastIssueAt >= cooldownMs)
+        (!snd.alerted || now - snd.lastIssueAt >= cooldownMs) &&
+        snd.issueCount < cfg.maxAlerts
       ) {
         snd.alerted = true;
         snd.lastIssueAt = now;
+        snd.issueCount += 1;
         event = "issue";
+        if (snd.issueCount >= cfg.maxAlerts) {
+          log.info("[monitor] 同项告警达到次数上限", {
+            notification: hook.id,
+            object: result.id,
+            limit: cfg.maxAlerts,
+          });
+        }
       }
     } else if (result.health === "ok") {
       st.oks += 1;
       st.fails = 0;
-      // 从未发过异常的对象不发恢复;恢复不受冷却阻塞。
+      // 从未发过异常的对象不发恢复;恢复不受冷却与次数上限阻塞,恢复后计数清零。
       if (snd.alerted && st.oks >= cfg.recoverThreshold) {
         snd.alerted = false;
+        snd.issueCount = 0;
         event = "recovered";
       }
     }

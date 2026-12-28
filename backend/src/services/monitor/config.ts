@@ -13,6 +13,7 @@ export interface MonitorConfig {
   failThreshold: number;
   recoverThreshold: number;
   cooldownSec: number;
+  maxAlerts: number;
   monitorDevices: boolean;
   monitorSourcePlugins: boolean;
   monitorMediaSources: boolean;
@@ -29,7 +30,8 @@ export const MONITOR_NUM_SPECS: Record<string, NumSpec> = {
   probeTimeoutSec: { min: 2, max: 30, def: 5 },
   failThreshold: { min: 1, max: 10, def: 2 },
   recoverThreshold: { min: 1, max: 10, def: 2 },
-  cooldownSec: { min: 0, max: 3600, def: 300 },
+  cooldownSec: { min: 0, max: 86400, def: 300 },
+  maxAlerts: { min: 1, max: 999999, def: 5 },
 };
 
 const BOOL_DEFAULTS: Record<string, boolean> = {

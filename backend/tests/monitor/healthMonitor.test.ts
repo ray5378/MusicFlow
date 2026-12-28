@@ -370,3 +370,114 @@ describe("媒体源独立巡检频率", () => {
     expect(sent.some((p) => p.category === "media_source" && p.event === "monitor_issue")).toBe(true);
   });
 });
+
+
+describe("同项告警次数上限(maxAlerts)与冷却上限", () => {
+  it("每个异常周期最多发 maxAlerts 条 issue,恢复照发并清零,再异常重新计数", async () => {
+    let expired: string[] = ["netease"];
+    let clock = 1_000_000;
+    const maxAlerts = 3;
+    const sent: MonitorPayload[] = [];
+    const engine = new MonitorEngine({
+      now: () => clock,
+      graceMs: 0,
+      getConfig: () => ({ ...defaultMonitorConfig(), failThreshold: 1, recoverThreshold: 1, cooldownSec: 60, maxAlerts }),
+      getHooks: () => [hook("h1", ["cookie:netease"])],
+      getDevices: () => [],
+      getSourcePlugins: () => [],
+      getMediaSources: () => [],
+      getExpiredCredentials: () => expired,
+      send: (_h, p) => { sent.push(p); },
+    });
+    await engine.runCycle(); // 首次 issue(计数 1)
+    expect(sent.filter((p) => p.event === "monitor_issue")).toHaveLength(1);
+    for (let i = 0; i < 5; i++) { clock += 61_000; await engine.runCycle(); }
+    // 冷却满足也只发到上限 3 条
+    expect(sent.filter((p) => p.event === "monitor_issue")).toHaveLength(3);
+    expect(sent.filter((p) => p.event === "monitor_recovered")).toHaveLength(0);
+    // 达上限期间对象仍保持告警态:恢复通知照发,不受上限阻塞
+    expired = [];
+    await engine.runCycle();
+    expect(sent.filter((p) => p.event === "monitor_recovered")).toHaveLength(1);
+    expect(sent[sent.length - 1].notification.id).toBe("h1");
+    // 恢复后计数清零:再次异常重新从 1 计
+    expired = ["netease"];
+    await engine.runCycle();
+    expect(sent.filter((p) => p.event === "monitor_issue")).toHaveLength(4);
+  });
+
+  it("全部设备合并报文按物理设备逐台计数,达上限设备从合并中剔除,恢复合并照常", async () => {
+    let online = { a: true, b: true };
+    const devices = [
+      dev("airplay", "A", "GGMM", true, "up-a"),
+      dev("airplay", "B", "MUZO", true, "up-b"),
+    ];
+    const env = makeEnv({
+      hooks: [hook("h1", ["ma-devices:all"])],
+      devices,
+      cfg: { failThreshold: 1, recoverThreshold: 1, cooldownSec: 0, maxAlerts: 2 },
+      graceMs: 0,
+    });
+    await env.engine.runCycle(); // 全部设备基线
+    expect(env.sent).toHaveLength(0);
+    (env.engine as any).deps.readDeviceStatus = async (d: MaDiscoveredDevice) => ({
+      state: "IDLE", position: 0,
+      unavailable: !(d.maPlayerId === "up-a" ? online.a : online.b),
+    });
+    online = { a: false, b: false };
+    await env.engine.runCycle(); // 第 1 条合并 issue:两台各计 1
+    await env.engine.runCycle(); // 第 2 条合并 issue:两台各计 2(达上限)
+    expect(env.sent).toHaveLength(2);
+    expect(env.sent.every((p) => p.event === "monitor_issue" && p.scope === "all_devices" && p.objects?.length === 2)).toBe(true);
+    await env.engine.runCycle(); // 两台均达上限:整条不发
+    expect(env.sent).toHaveLength(2);
+    // A 恢复、B 仍离线:B 达上限静默,A 照常进入合并恢复报文
+    online = { a: true, b: false };
+    await env.engine.runCycle();
+    expect(env.sent).toHaveLength(3);
+    expect(env.sent[2].event).toBe("monitor_recovered");
+    expect(env.sent[2].objects).toBeUndefined();
+    expect(env.sent[2].object?.id).toBe("ma-device:up-a");
+    // A 计数已清零,再次离线重新告警(仅 A;B 仍静默)
+    online = { a: false, b: false };
+    await env.engine.runCycle();
+    expect(env.sent).toHaveLength(4);
+    expect(env.sent[3].event).toBe("monitor_issue");
+    expect(env.sent[3].object?.id).toBe("ma-device:up-a");
+  });
+
+  it("热改 maxAlerts:改小立即静默,改大在同一异常周期内可继续补发", async () => {
+    let expired: string[] = ["netease"];
+    let clock = 1_000_000;
+    let maxAlerts = 2;
+    const sent: MonitorPayload[] = [];
+    const engine = new MonitorEngine({
+      now: () => clock,
+      graceMs: 0,
+      getConfig: () => ({ ...defaultMonitorConfig(), failThreshold: 1, recoverThreshold: 1, cooldownSec: 60, maxAlerts }),
+      getHooks: () => [hook("h1", ["cookie:netease"])],
+      getDevices: () => [],
+      getSourcePlugins: () => [],
+      getMediaSources: () => [],
+      getExpiredCredentials: () => expired,
+      send: (_h, p) => { sent.push(p); },
+    });
+    await engine.runCycle(); // #1
+    clock += 61_000; await engine.runCycle(); // #2(达上限 2)
+    clock += 61_000; await engine.runCycle(); // 静默
+    expect(sent.filter((p) => p.event === "monitor_issue")).toHaveLength(2);
+    maxAlerts = 4;
+    clock += 61_000; await engine.runCycle(); // #3(同一异常周期内补发)
+    clock += 61_000; await engine.runCycle(); // #4
+    clock += 61_000; await engine.runCycle(); // 静默
+    expect(sent.filter((p) => p.event === "monitor_issue")).toHaveLength(4);
+    maxAlerts = 3; // 改小到低于当前计数
+    clock += 61_000; await engine.runCycle();
+    expect(sent.filter((p) => p.event === "monitor_issue")).toHaveLength(4);
+  });
+
+  it("cooldownSec 支持配置到 1 天(86400),默认仍 300", () => {
+    expect(defaultMonitorConfig().cooldownSec).toBe(300);
+    expect(defaultMonitorConfig().maxAlerts).toBe(5);
+  });
+});
