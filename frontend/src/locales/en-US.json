@@ -284,16 +284,6 @@
       "saved": "Sample rate saved",
       "saveFailed": "Failed to save sample rate"
     },
-    "general": "General",
-    "clearCache": {
-      "title": "Clear cache",
-      "desc": "Reset local settings and reload the page",
-      "done": "Local cache cleared, reloading"
-    },
-    "about": {
-      "title": "About MusicFlow",
-      "desc": "Self-hosted music library player · FnOS-style rebuild (version in \"System Info\")"
-    },
     "sendspin": {},
     "smartShuffle": {
       "title": "Smart Shuffle",

@@ -2,6 +2,18 @@
   <div class="settings-page" ref="pageEl">
     <div class="page-header"><h2>{{ t('settings.title') }}</h2></div>
 
+    <!-- ===== 系统信息（仅管理员，置顶） ===== -->
+    <el-card v-if="authStore.isAdmin" data-settings-load="version">
+      <h3>{{ t('settings.systemInfo') }}</h3>
+      <el-descriptions :column="1" border size="small">
+        <el-descriptions-item :label="t('settings.serverVersion')">{{ serverVersion }}</el-descriptions-item>
+        <el-descriptions-item :label="t('settings.gitHash')">{{ gitCommit }}</el-descriptions-item>
+        <el-descriptions-item :label="t('settings.projectUrl')">
+          <a href="https://github.com/ray5378/MusicFlow" target="_blank" rel="noopener" class="gh-link">{{ t('settings.githubRepo') }} ↗</a>
+        </el-descriptions-item>
+      </el-descriptions>
+    </el-card>
+
     <!-- ===== 外观 ===== -->
     <el-card>
       <h3>{{ t('settings.appearance') }}</h3>
@@ -62,17 +74,6 @@
 
     <!-- ===== 系统（仅管理员） ===== -->
     <template v-if="authStore.isAdmin">
-      <el-card class="mt-card" data-settings-load="version">
-        <h3>{{ t('settings.systemInfo') }}</h3>
-        <el-descriptions :column="1" border size="small">
-          <el-descriptions-item :label="t('settings.serverVersion')">{{ serverVersion }}</el-descriptions-item>
-          <el-descriptions-item :label="t('settings.gitHash')">{{ gitCommit }}</el-descriptions-item>
-          <el-descriptions-item :label="t('settings.projectUrl')">
-            <a href="https://github.com/ray5378/MusicFlow" target="_blank" rel="noopener" class="gh-link">{{ t('settings.githubRepo') }} ↗</a>
-          </el-descriptions-item>
-        </el-descriptions>
-      </el-card>
-
       <el-card class="mt-card" data-settings-load="proxy">
         <h3>{{ t('settings.proxy') }}</h3>
         <div class="setting-item">
@@ -223,21 +224,6 @@
       <div class="setting-item">
         <div class="setting-label"><div class="title">{{ t('settings.smartShuffle.retention') }}</div><div class="desc">{{ t('settings.smartShuffle.retentionDesc') }}</div></div>
         <div class="setting-value"><span class="pace-hint">{{ t('settings.smartShuffle.retentionValue', { days: smartRetentionDays }) }}</span></div>
-      </div>
-    </el-card>
-
-    <!-- ===== 通用 ===== -->
-    <el-card class="mt-card">
-      <h3>{{ t('settings.general') }}</h3>
-      <div class="setting-item">
-        <div class="setting-label"><div class="title">{{ t('settings.clearCache.title') }}</div><div class="desc">{{ t('settings.clearCache.desc') }}</div></div>
-        <div class="setting-value"><el-button @click="clearCache">{{ t('settings.clearCache.title') }}</el-button></div>
-      </div>
-      <div class="setting-item">
-        <div class="setting-label"><div class="title">{{ t('settings.about.title') }}</div><div class="desc">{{ t('settings.about.desc') }}</div></div>
-        <div class="setting-value">
-          <a href="https://github.com/ray5378/MusicFlow" target="_blank" rel="noopener" class="gh-link">{{ t('settings.githubRepo') }} ↗</a>
-        </div>
       </div>
     </el-card>
 
@@ -525,13 +511,6 @@ async function saveLogLevel(lv: LogLevelValue) {
   } catch (e: any) {
     ElMessage.error(apiErrorText(e, t("settings.saveFailed")));
   }
-}
-
-// ---------- 外观 / 通用 ----------
-function clearCache() {
-  localStorage.clear();
-  ElMessage.success(t('settings.clearCache.done'));
-  setTimeout(() => location.reload(), 800);
 }
 
 // ---------- 服务配置(跨域白名单 / 播放记录保留天数) ----------

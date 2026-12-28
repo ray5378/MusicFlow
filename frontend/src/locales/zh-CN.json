@@ -284,16 +284,6 @@
       "saved": "采样率已保存",
       "saveFailed": "保存采样率失败"
     },
-    "general": "通用",
-    "clearCache": {
-      "title": "清除缓存",
-      "desc": "重置本地设置并重新加载页面",
-      "done": "本地缓存已清除，即将刷新"
-    },
-    "about": {
-      "title": "关于 MusicFlow",
-      "desc": "自托管音乐库播放器 · 飞牛风格重构版（版本号见「系统信息」）"
-    },
     "sendspin": {},
     "smartShuffle": {
       "title": "智能随机播放",
