@@ -81,23 +81,44 @@ function categoryOf(id: string): MonitorCategory | null {
   return null;
 }
 
-function messageOf(event: MonitorEvent, result: Pick<CheckResult, "id" | "name" | "category" | "reason">, status: "ok" | "error" | "unknown"): string {
+/** 统一短句文案：<类别> <名> <状态>（对外只发这一句纯文本）。 */
+export function monitorMessage(
+  event: MonitorEvent,
+  result: Pick<CheckResult, "id" | "name" | "category" | "reason">,
+  _status: "ok" | "error" | "unknown",
+): string {
   const recovered = event === "monitor_recovered";
   const issue = event === "monitor_issue";
+  const suffix = recovered ? "已恢复" : issue ? "" : "测试";
   if (result.category === "ma_backend") {
-    return recovered ? "MA 后端已恢复" : issue ? "MA 后端断开" : "MA 后端测试";
+    return recovered ? "MA 后端 已恢复" : issue ? "MA 后端 断开" : "MA 后端 测试";
   }
   if (result.category === "platform_credential") {
-    return recovered ? `${result.name}已恢复` : issue ? `${result.name}已过期` : `${result.name}测试`;
+    return `${result.name} ${recovered ? "已恢复" : issue ? "已过期" : "测试"}`;
   }
   if (result.category === "source_plugin") {
     const n = result.name || result.id.slice("source:".length);
-    return recovered ? `音源插件 ${n} 已恢复` : issue ? `音源插件 ${n} 异常` : `音源插件 ${n} 测试`;
+    return `音源插件 ${n} ${recovered ? "已恢复" : issue ? "异常" : "测试"}`;
   }
   if (result.category === "media_source") {
-    return recovered ? `媒体源 ${result.name} 已恢复` : issue ? `媒体源 ${result.name} 连接失败` : `媒体源 ${result.name} 测试`;
+    return `媒体源 ${result.name} ${recovered ? "已恢复" : issue ? "连接失败" : "测试"}`;
   }
-  return recovered ? `${result.name} 恢复` : issue ? `${result.name} 掉线` : `${result.name} 测试`;
+  // ma_device：全部 MA 设备兜底对象不带重复名称
+  if (result.id === "ma-devices:all" || result.name === "全部 MA 设备") {
+    return `MA 设备 ${recovered ? "已恢复" : issue ? "掉线" : (suffix || "测试")}`;
+  }
+  return `MA 设备 ${result.name} ${recovered ? "已恢复" : issue ? "掉线" : "测试"}`;
+}
+
+/** 多设备合并文案：同状态合并名称（MA 设备 A、B 掉线），混合状态逐台以「；」分隔。 */
+export function deviceAlertMessage(events: readonly DeviceAlertEvent[]): string {
+  const down = events.filter((e) => e.status === "error");
+  const ok = events.filter((e) => e.status === "ok");
+  if (down.length > 0 && ok.length > 0) {
+    return events.map((e) => `MA 设备 ${e.name} ${e.status === "error" ? "掉线" : "已恢复"}`).join("；");
+  }
+  if (down.length > 0) return `MA 设备 ${down.map((e) => e.name).join("、")} 掉线`;
+  return `MA 设备 ${ok.map((e) => e.name).join("、")} 已恢复`;
 }
 
 export interface DeviceAlertEvent {
@@ -131,7 +152,7 @@ export function buildSingleAlertPayload(
     },
     status,
     reason: result.reason || undefined,
-    message: messageOf(event, result, status),
+    message: monitorMessage(event, result, status),
     notification: { id: hook.id, name: hook.name },
     at: extra.at || new Date().toISOString(),
   };
@@ -151,7 +172,7 @@ export function buildDeviceAlertPayload(
     ...(extra.simulated ? { simulated: true as const } : {}),
     category: "ma_device",
     status: isIssue ? "error" : "ok",
-    message: events.map((e) => `${e.name} ${e.status === "error" ? "掉线" : "恢复"}`).join("；"),
+    message: deviceAlertMessage(events),
     notification: { id: hook.id, name: hook.name },
     at: extra.at || new Date().toISOString(),
   };

@@ -131,7 +131,7 @@ describe("设备基线、去重、合并与 MA 断线抑制", () => {
     await env.engine.runCycle(); // 全部设备基线,单台报错
     expect(env.sent).toHaveLength(1);
     expect(env.sent[0].object?.id).toBe("ma-device:up-ggmm");
-    expect(env.sent[0].message).toBe("GGMM MUSIC 掉线");
+    expect(env.sent[0].message).toBe("MA 设备 GGMM MUSIC 掉线");
     await env.engine.runCycle(); // all 展开与单台去重 + 冷却内不重复
     expect(env.sent).toHaveLength(1);
     env.advance(301_000);
@@ -160,8 +160,7 @@ describe("设备基线、去重、合并与 MA 断线抑制", () => {
     expect(env.sent).toHaveLength(1);
     expect(env.sent[0].scope).toBe("all_devices");
     expect(env.sent[0].objects).toHaveLength(2);
-    expect(env.sent[0].message).toContain("GGMM 掉线");
-    expect(env.sent[0].message).toContain("MUZO 掉线");
+    expect(env.sent[0].message).toBe("MA 设备 GGMM、MUZO 掉线");
   });
 
   it("MA 断开抑制设备级告警,只发 MA 后端断开", async () => {
@@ -190,7 +189,7 @@ describe("设备基线、去重、合并与 MA 断线抑制", () => {
     await engine.runCycle(); // 只发 MA 后端断开
     expect(sent).toHaveLength(1);
     expect(sent[0].category).toBe("ma_backend");
-    expect(sent[0].message).toBe("MA 后端断开");
+    expect(sent[0].message).toBe("MA 后端 断开");
   });
 
   it("宽限期内不判异常、不发恢复", async () => {

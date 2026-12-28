@@ -11,6 +11,16 @@ export function ensureNotifyMonitorColumns(sqlite: Database.Database): void {
   if (!hookCols.has("monitor_targets_json")) {
     sqlite.exec("ALTER TABLE notify_hooks ADD COLUMN monitor_targets_json TEXT NOT NULL DEFAULT '[]'");
   }
+  if (!hookCols.has("urls_json")) {
+    sqlite.exec("ALTER TABLE notify_hooks ADD COLUMN urls_json TEXT NOT NULL DEFAULT '[]'");
+  }
+  // 旧库回填：url 列迁入 urls_json（数组 JSON），url 列保留并继续同步首地址。
+  const legacyRows = sqlite.prepare(
+    "SELECT id, url FROM notify_hooks WHERE (urls_json IS NULL OR urls_json = '' OR urls_json = '[]') AND url <> ''",
+  ).all() as Array<{ id: string; url: string }>;
+  const upd = sqlite.prepare("UPDATE notify_hooks SET urls_json = ? WHERE id = ?");
+  for (const row of legacyRows) upd.run(JSON.stringify([row.url]), row.id);
+
   const deliveryCols = new Set(
     (sqlite.prepare("PRAGMA table_info(notify_deliveries)").all() as Array<{ name: string }>).map((c) => c.name),
   );
@@ -22,5 +32,8 @@ export function ensureNotifyMonitorColumns(sqlite: Database.Database): void {
   }
   if (!deliveryCols.has("object_name")) {
     sqlite.exec("ALTER TABLE notify_deliveries ADD COLUMN object_name TEXT NOT NULL DEFAULT ''");
+  }
+  if (!deliveryCols.has("url")) {
+    sqlite.exec("ALTER TABLE notify_deliveries ADD COLUMN url TEXT NOT NULL DEFAULT ''");
   }
 }

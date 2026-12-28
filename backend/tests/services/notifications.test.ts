@@ -14,7 +14,8 @@ import {
   listNotifyDeliveries,
   listNotifyHooks,
   normalizeNotifyUrl,
-  postNotifyJson,
+  normalizeNotifyUrls,
+  postNotifyText,
   updateNotifyHook,
   enqueueMonitorPayload,
   testMonitorTarget,
@@ -27,7 +28,8 @@ import { PLATFORM_NAMES } from "../../src/services/monitor/checkers/platformCred
 
 interface TestServer {
   url: string;
-  bodies: any[];
+  bodies: string[];
+  contentTypes: string[];
   readonly count: number;
   close: () => Promise<void>;
 }
@@ -35,14 +37,15 @@ interface TestServer {
 const servers: TestServer[] = [];
 
 async function startServer(opts: { status?: number; hang?: boolean } = {}): Promise<TestServer> {
-  const bodies: any[] = [];
+  const bodies: string[] = [];
+  const contentTypes: string[] = [];
   const sockets = new Set<Socket>();
   const server = http.createServer((req, res) => {
     const chunks: Buffer[] = [];
     req.on("data", (c: Buffer) => chunks.push(c));
     req.on("end", () => {
-      const raw = Buffer.concat(chunks).toString("utf8");
-      try { bodies.push(JSON.parse(raw)); } catch { /* ignore */ }
+      bodies.push(Buffer.concat(chunks).toString("utf8"));
+      contentTypes.push(String(req.headers["content-type"] || ""));
       if (opts.hang) return;
       res.statusCode = opts.status ?? 200;
       res.setHeader("content-type", "application/json");
@@ -55,6 +58,7 @@ async function startServer(opts: { status?: number; hang?: boolean } = {}): Prom
   const srv: TestServer = {
     url: `http://127.0.0.1:${port}/api/webhook/test`,
     bodies,
+    contentTypes,
     get count() { return bodies.length; },
     close: async () => {
       for (const s of sockets) s.destroy();
@@ -80,6 +84,11 @@ describe("地址规范化", () => {
     expect(isHomeAssistantWebhook("http://127.0.0.1:8080/hook")).toBe(false);
     expect(() => normalizeNotifyUrl("")).toThrow();
     expect(() => normalizeNotifyUrl("ftp://host/x")).toThrow();
+    expect(normalizeNotifyUrls(["192.168.10.1:8123/hook", " ", "http://192.168.10.1:8123/hook", "https://b.test/h"])).toEqual([
+      "http://192.168.10.1:8123/hook",
+      "https://b.test/h",
+    ]);
+    expect(() => normalizeNotifyUrls([])).toThrow("至少填写一个通知地址");
   });
 });
 
@@ -126,10 +135,18 @@ describe("监控报文契约", () => {
 });
 
 describe("通知 CRUD 与监控列", () => {
-  it("monitorEnabled 默认 0,订阅目标仅校验格式", () => {
+  it("monitorEnabled 默认 0,订阅目标仅校验格式;多地址 url/urls 同步", () => {
     const hook = createNotifyHook("u1", { name: "HA", url: "http://127.0.0.1:9999/hook" });
     expect(hook.monitorEnabled).toBe(false);
     expect(hook.monitorTargets).toEqual([]);
+    expect(hook.urls).toEqual(["http://127.0.0.1:9999/hook"]);
+    const multi = updateNotifyHook(hook.id, { urls: ["http://127.0.0.1:9999/a", "http://127.0.0.1:9999/b", ""] });
+    expect(multi?.urls).toEqual(["http://127.0.0.1:9999/a", "http://127.0.0.1:9999/b"]);
+    expect(multi?.url).toBe("http://127.0.0.1:9999/a");
+    expect(getNotifyHook(hook.id)?.urls).toHaveLength(2);
+    // 兼容旧 url 入参：单地址更新仍生效
+    const legacy = updateNotifyHook(hook.id, { url: "http://127.0.0.1:9999/legacy" });
+    expect(legacy?.urls).toEqual(["http://127.0.0.1:9999/legacy"]);
     const upd = updateNotifyHook(hook.id, {
       monitorEnabled: true,
       monitorTargets: ["ma-devices:all", "ma-device:missing-device", "source:go-music-dl", "invalid:1"],
@@ -141,7 +158,7 @@ describe("通知 CRUD 与监控列", () => {
 });
 
 describe("HTTP 发送与投递记录", () => {
-  it("成功发送写入新列", async () => {
+  it("纯文本单行短句发送并写入投递新列", async () => {
     const srv = await startServer();
     const hook = createNotifyHook("u1", { name: "HA", url: srv.url });
     const payload = buildMonitorPayload(hook, "monitor_issue", "source_plugin", "error", "音源插件 go-music-dl 异常", {
@@ -151,19 +168,44 @@ describe("HTTP 发送与投递记录", () => {
     enqueueMonitorPayload(hook, payload);
     for (let i = 0; i < 200 && listNotifyDeliveries(hook.id).length < 1; i++) await new Promise<void>((r) => setImmediate(r));
     expect(srv.count).toBe(1);
-    expect(srv.bodies[0].event).toBe("monitor_issue");
+    expect(srv.bodies[0]).toBe("音源插件 go-music-dl 异常");
+    expect(srv.contentTypes[0]).toContain("text/plain");
     const d = listNotifyDeliveries(hook.id, 20);
     expect(d[0].category).toBe("source_plugin");
     expect(d[0].objectId).toBe("source:go-music-dl");
     expect(d[0].objectName).toBe("go-music-dl");
+    expect(d[0].url).toBe(srv.url);
     expect(d[0].ok).toBe(true);
   });
 
-  it("postNotifyJson 处理 HTTP 错误", async () => {
+  it("多地址逐地址独立发送与记录,单地址失败不影响其它地址", async () => {
+    const okSrv = await startServer();
+    const badSrv = await startServer({ status: 503 });
+    const hook = createNotifyHook("u1", { name: "HA", urls: [badSrv.url, okSrv.url] });
+    const payload = buildMonitorPayload(hook, "monitor_issue", "media_source", "error", "媒体源 天翼云盘 连接失败", {
+      object: { id: "media:m1", name: "天翼云盘", status: "error" },
+    });
+    enqueueMonitorPayload(hook, payload);
+    for (let i = 0; i < 400 && listNotifyDeliveries(hook.id).length < 2; i++) await new Promise<void>((r) => setImmediate(r));
+    expect(badSrv.count).toBe(1);
+    expect(okSrv.count).toBe(1);
+    expect(okSrv.bodies[0]).toBe("媒体源 天翼云盘 连接失败");
+    expect(badSrv.bodies[0]).toBe("媒体源 天翼云盘 连接失败");
+    const ds = listNotifyDeliveries(hook.id, 20);
+    expect(ds).toHaveLength(2);
+    const okDelivery = ds.find((d) => d.url === okSrv.url);
+    const badDelivery = ds.find((d) => d.url === badSrv.url);
+    expect(okDelivery?.ok).toBe(true);
+    expect(badDelivery?.ok).toBe(false);
+    expect(badDelivery?.statusCode).toBe(503);
+  });
+
+  it("postNotifyText 处理 HTTP 错误", async () => {
     const srv = await startServer({ status: 503 });
-    const r = await postNotifyJson(srv.url, {}, { event: "monitor_test" }, false);
+    const r = await postNotifyText(srv.url, {}, "测试通知", false);
     expect(r.ok).toBe(false);
     expect(r.statusCode).toBe(503);
+    expect(r.request.headers["Content-Type"]).toContain("text/plain");
   });
 });
 
@@ -182,8 +224,29 @@ describe("逐对象测试连接两种传参", () => {
     expect(byUrl.ok).toBe(true);
     expect(byUrl.payload?.notification.id).toBe("test");
     expect(byUrl.payload?.category).toBe("source_plugin");
+    expect(byUrl.payload?.message).toBe("音源插件 not-installed 测试");
     expect(byUrl.details?.[0].status).toBe("unconfigured");
     expect(srv.count).toBe(2);
+  });
+
+  it("测试/模拟发往通知全部地址并逐地址返回结果", async () => {
+    const a = await startServer();
+    const b = await startServer({ status: 500 });
+    const hook = createNotifyHook("u1", { name: "HA", urls: [a.url, b.url] });
+    const r = await testMonitorTarget({ hookId: hook.id, targetId: "ma:backend" });
+    expect(r.ok).toBe(false);
+    expect(r.results).toHaveLength(2);
+    expect(r.results?.[0].ok).toBe(true);
+    expect(r.results?.[1].ok).toBe(false);
+    expect(r.results?.[1].statusCode).toBe(500);
+    expect(a.bodies[0]).toBe("MA 后端 测试");
+    expect(b.bodies[0]).toBe("MA 后端 测试");
+    expect(a.count).toBe(1);
+    expect(b.count).toBe(1);
+    const sim = await testMonitorTarget({ hookId: hook.id, targetId: "ma:backend", simulate: "error" });
+    expect(sim.results).toHaveLength(2);
+    expect(sim.payload?.message).toBe("MA 后端 断开");
+    expect(a.bodies[1]).toBe("MA 后端 断开");
   });
 });
 
@@ -224,7 +287,7 @@ describe("模拟成功/失败信号", () => {
     const r = await testMonitorTarget({ hookId: hook.id, targetId: "ma-device:missing-device", simulate: "error" });
     expect(r.ok).toBe(true);
     expect(r.payload?.event).toBe("monitor_issue");
-    expect(r.payload?.message).toBe("missing-device 掉线");
+    expect(r.payload?.message).toBe("MA 设备 missing-device 掉线");
     expect(r.payload?.object?.id).toBe("ma-device:missing-device");
     expect(r.payload?.object?.scope).toBe("device");
     const all = await testMonitorTarget({ hookId: hook.id, targetId: "ma-devices:all", simulate: "ok" });
@@ -234,7 +297,7 @@ describe("模拟成功/失败信号", () => {
         id: "ma-devices:all", name: "全部 MA 设备", category: "ma_device", health: "ok", reason: "",
       }, "monitor_recovered", { simulated: true, at: all.payload!.at }),
     });
-    expect(all.payload?.message).toBe("全部 MA 设备 恢复");
+    expect(all.payload?.message).toBe("MA 设备 已恢复");
     expect(all.payload?.devices).toBeUndefined();
     expect(srv.count).toBe(2);
     expect(listNotifyDeliveries(hook.id)).toHaveLength(0);
@@ -249,7 +312,7 @@ describe("模拟成功/失败信号", () => {
     const real = buildDeviceAlertPayload(hook, events, { at: "2026-12-28T00:00:00.000Z" });
     const sim = buildDeviceAlertPayload(hook, events, { simulated: true, at: "2026-12-28T00:00:00.000Z" });
     expect(sim).toEqual({ ...real, simulated: true });
-    expect(sim.message).toBe("GGMM 掉线；MUZO 掉线");
+    expect(sim.message).toBe("MA 设备 GGMM、MUZO 掉线");
     expect(sim.scope).toBe("all_devices");
     expect(sim.objects).toHaveLength(2);
     expect(sim.devices).toBeUndefined();
@@ -263,6 +326,15 @@ describe("模拟成功/失败信号", () => {
     expect(r.ok).toBe(false);
     expect(r.result?.statusCode).toBe(503);
     expect(r.payload?.simulated).toBe(true);
-    expect(r.payload?.message).toBe("MA 后端断开");
+    expect(r.payload?.message).toBe("MA 后端 断开");
+  });
+
+  it("多设备混合状态逐台分隔短句", () => {
+    const hook = { id: "h1", name: "HA" };
+    const p = buildDeviceAlertPayload(hook, [
+      { id: "ma-device:a", name: "GGMM", status: "error", reason: "" },
+      { id: "ma-device:b", name: "MUZO", status: "ok", reason: "" },
+    ], { at: "2026-12-28T00:00:00.000Z" });
+    expect(p.message).toBe("MA 设备 GGMM 掉线；MA 设备 MUZO 已恢复");
   });
 });

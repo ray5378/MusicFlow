@@ -47,7 +47,9 @@
             <el-switch :model-value="!!n.enabled" @change="(v: any) => toggleEnabled(n, v)" />
           </div>
         </div>
-        <div class="hook-url" :title="n.url">{{ n.url }}</div>
+        <div class="hook-urls">
+          <div v-for="u in hookUrls(n)" :key="u" class="hook-url" :title="u">{{ u }}</div>
+        </div>
         <div class="hook-targets" v-if="n.monitorEnabled">
           <div class="targets-label">{{ t('monitor.subscribedTargets') }}</div>
           <div v-for="tgt in n.monitorTargets" :key="tgt" class="target-row">
@@ -88,6 +90,7 @@
           <div class="deliveries-title">{{ t('notify.deliveries') }}</div>
           <div v-for="d in n.deliveries.slice(0, 5)" :key="d.id" class="delivery-row">
             <span class="delivery-tag" :class="d.ok ? 'ok' : 'fail'">{{ d.ok ? t('notify.ok') : t('notify.fail') }}</span>
+            <span v-if="d.url" class="delivery-url" :title="d.url">{{ urlHost(d.url) }}</span>
             <span>{{ d.event }}</span>
             <span>{{ d.objectName || d.objectId || '-' }}</span>
             <span class="delivery-time">{{ formatTime(d.at) }}</span>
@@ -106,8 +109,23 @@
           <el-input v-model="form.name" :placeholder="t('notify.namePlaceholder')" maxlength="60" />
         </el-form-item>
         <el-form-item :label="t('notify.url')">
-          <el-input v-model="form.url" placeholder="http://192.168.10.x:8123/api/webhook/..." @blur="normalizeFormUrl" />
-          <div class="form-hint">{{ urlHint }}</div>
+          <div class="url-list">
+            <div v-for="(u, idx) in form.urls" :key="idx" class="url-row">
+              <el-input
+                v-model="form.urls[idx]"
+                placeholder="http://192.168.10.x:8123/api/webhook/..."
+                @blur="normalizeFormUrl(idx)"
+              />
+              <el-button
+                class="url-btn"
+                :title="t('notify.removeUrl')"
+                :disabled="form.urls.length <= 1"
+                @click="removeUrl(idx)"
+              >−</el-button>
+              <el-button class="url-btn" :title="t('notify.addUrl')" @click="addUrl(idx)">+</el-button>
+            </div>
+            <div class="form-hint">{{ urlHint }}</div>
+          </div>
         </el-form-item>
         <el-form-item :label="t('notify.headers')">
           <el-input v-model="form.headersText" type="textarea" :rows="3" :placeholder="t('notify.headersPlaceholder')" />
@@ -157,6 +175,20 @@
     <!-- 测试结果弹窗 -->
     <el-dialog v-model="testDialog" :title="testMode ? t('monitor.simulateResult', { mode: testMode }) : t('monitor.testResult')" width="680px" destroy-on-close :append-to-body="true">
       <div v-if="testError" class="test-error">{{ testError }}</div>
+      <div v-if="testMessage" class="test-message">
+        <div class="deliveries-title">{{ t('monitor.messageSent') }}</div>
+        <div class="test-message-text">{{ testMessage }}</div>
+      </div>
+      <div v-if="testResults.length" class="test-details">
+        <div class="deliveries-title">{{ t('monitor.sendResults') }}</div>
+        <div v-for="(r, idx) in testResults" :key="idx" class="delivery-row">
+          <span class="delivery-tag" :class="r.ok ? 'ok' : 'fail'">{{ r.ok ? t('notify.ok') : t('notify.fail') }}</span>
+          <span class="delivery-url" :title="r.url">{{ r.url }}</span>
+          <span class="status-reason" :title="r.errorMessage">
+            {{ r.ok ? `${r.statusCode} · ${r.elapsedMs}ms` : `${r.statusCode || r.errorCode || ''} ${r.errorMessage || ''}`.trim() }}
+          </span>
+        </div>
+      </div>
       <div v-if="testDetails.length" class="test-details">
         <div class="deliveries-title">{{ t('monitor.testDetails') }}</div>
         <div v-for="d in testDetails" :key="d.id" class="delivery-row">
@@ -165,7 +197,6 @@
           <span class="status-reason" :title="d.reason">{{ d.reason }}</span>
         </div>
       </div>
-      <pre v-if="testOutput" class="test-result">{{ testOutput }}</pre>
       <template #footer>
         <el-button type="primary" @click="testDialog = false">{{ t('common.close') }}</el-button>
       </template>
@@ -190,17 +221,18 @@ const dialog = ref(false);
 const saving = ref(false);
 const testingId = ref("");
 const testDialog = ref(false);
-const testOutput = ref("");
+const testMessage = ref("");
+const testResults = ref<any[]>([]);
 const testError = ref("");
 const testMode = ref("");
 const testDetails = ref<any[]>([]);
 const form = ref<any>(emptyForm());
 
 function emptyForm() {
-  return { id: "", name: "", url: "", headersText: "", ignoreTls: false, enabled: true, monitorEnabled: false, monitorTargets: [] as string[] };
+  return { id: "", name: "", urls: [""] as string[], headersText: "", ignoreTls: false, enabled: true, monitorEnabled: false, monitorTargets: [] as string[] };
 }
 const urlHint = computed(() => {
-  const url = String(form.value.url || "").trim();
+  const url = String((form.value.urls || []).find((u: string) => String(u || "").trim()) || "").trim();
   if (!url) return t("notify.urlHint");
   const withScheme = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(url) ? url : `http://${url}`;
   try {
@@ -230,9 +262,30 @@ function textToHeaders(s: string): Record<string, string> {
   }
   return out;
 }
-function normalizeFormUrl() {
-  const url = String(form.value.url || "").trim();
-  if (url && !/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(url)) form.value.url = `http://${url}`;
+function normalizeFormUrl(idx = 0) {
+  const cur = String(form.value.urls?.[idx] || "").trim();
+  if (cur && !/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(cur)) form.value.urls[idx] = `http://${cur}`;
+}
+function normalizeFormUrls() {
+  for (let i = 0; i < (form.value.urls || []).length; i++) normalizeFormUrl(i);
+}
+function addUrl(idx: number) {
+  form.value.urls.splice(idx + 1, 0, "");
+}
+function removeUrl(idx: number) {
+  if (form.value.urls.length <= 1) return;
+  form.value.urls.splice(idx, 1);
+}
+function formUrls(): string[] {
+  return (form.value.urls || []).map((u: string) => String(u || "").trim()).filter(Boolean);
+}
+function hookUrls(n: any): string[] {
+  const arr = Array.isArray(n?.urls) ? n.urls.filter((u: string) => String(u || "").trim()) : [];
+  if (arr.length) return arr;
+  return n?.url ? [n.url] : [];
+}
+function urlHost(u: string): string {
+  try { return new URL(String(u)).host || String(u); } catch { return String(u || ""); }
 }
 function targetName(id: string): string {
   for (const g of targetGroups.value) {
@@ -287,8 +340,9 @@ function openCreate() {
   dialog.value = true;
 }
 function openEdit(n: any) {
+  const urls = hookUrls(n);
   form.value = {
-    id: n.id, name: n.name || "", url: n.url || "", headersText: headersToText(n.headers),
+    id: n.id, name: n.name || "", urls: urls.length ? [...urls] : [""], headersText: headersToText(n.headers),
     ignoreTls: !!n.ignoreTls, enabled: !!n.enabled, monitorEnabled: !!n.monitorEnabled,
     monitorTargets: [...(n.monitorTargets || [])],
   };
@@ -301,9 +355,9 @@ function toggleTarget(id: string, checked: any) {
 }
 async function saveHook() {
   if (saving.value) return;
-  normalizeFormUrl();
+  normalizeFormUrls();
   const body = {
-    name: form.value.name, url: form.value.url, headers: textToHeaders(form.value.headersText),
+    name: form.value.name, urls: formUrls(), headers: textToHeaders(form.value.headersText),
     ignoreTls: !!form.value.ignoreTls, enabled: !!form.value.enabled,
     monitorEnabled: !!form.value.monitorEnabled, monitorTargets: form.value.monitorTargets,
   };
@@ -335,10 +389,16 @@ function showTestResponse(data: any, mode = "") {
   testMode.value = mode;
   testError.value = data?.error || (data?.ok === false ? t("notify.fail") : "");
   testDetails.value = data?.details || [];
-  testOutput.value = JSON.stringify({ payload: data?.payload, result: data?.result ? {
-    ok: data.result.ok, statusCode: data.result.statusCode, elapsedMs: data.result.elapsedMs,
-    errorCode: data.result.errorCode, errorMessage: data.result.errorMessage, body: data.result.body,
-  } : undefined, detected: data?.detected }, null, 2);
+  testMessage.value = data?.payload?.message || "";
+  const rs = Array.isArray(data?.results) ? data.results : (data?.result ? [data.result] : []);
+  testResults.value = rs.map((r: any) => ({
+    url: r?.request?.url || r?.url || "",
+    ok: !!r?.ok,
+    statusCode: r?.statusCode || 0,
+    elapsedMs: r?.elapsedMs || 0,
+    errorCode: r?.errorCode || "",
+    errorMessage: r?.errorMessage || "",
+  }));
   testDialog.value = true;
 }
 async function testTarget(n: any, targetId: string) {
@@ -351,13 +411,13 @@ async function testTarget(n: any, targetId: string) {
   } finally { testingId.value = ""; }
 }
 async function testTargetInDialog(targetId: string) {
-  normalizeFormUrl();
+  normalizeFormUrls();
   testingId.value = `${targetId}|dialog`;
   try {
     const r = await api.post("/rest/api/v1/notify-hooks/test", {
       hookId: form.value.id || undefined,
       name: form.value.name,
-      url: form.value.url,
+      urls: formUrls(),
       headers: textToHeaders(form.value.headersText),
       ignoreTls: !!form.value.ignoreTls,
       targetId,
@@ -382,11 +442,11 @@ async function simulateTarget(n: any, targetId: string, mode: "ok" | "error") {
   await postSimulate({ hookId: n.id, targetId }, `${targetId}|${n.id}|${mode}`, mode);
 }
 async function simulateTargetInDialog(targetId: string, mode: "ok" | "error") {
-  normalizeFormUrl();
+  normalizeFormUrls();
   await postSimulate({
     hookId: form.value.id || undefined,
     name: form.value.name,
-    url: form.value.url,
+    urls: formUrls(),
     headers: textToHeaders(form.value.headersText),
     ignoreTls: !!form.value.ignoreTls,
     targetId,
@@ -434,7 +494,8 @@ onMounted(load);
   .hook-flags { display: flex; align-items: center; gap: 6px; }
   .switch-label { font-size: 11px; color: var(--fnos-text-tertiary); }
 }
-.hook-url { font-size: 12px; color: var(--fnos-text-secondary); word-break: break-all; margin-bottom: 10px; }
+.hook-urls { margin-bottom: 10px; }
+.hook-url { font-size: 12px; color: var(--fnos-text-secondary); word-break: break-all; line-height: 1.5; }
 .hook-targets { margin-bottom: 10px; }
 .targets-label { font-size: 11px; color: var(--fnos-text-tertiary); margin-bottom: 6px; }
 .target-row { display: flex; align-items: center; gap: 8px; padding: 4px 0; font-size: 12px; min-width: 0; flex-wrap: wrap;
@@ -454,6 +515,11 @@ onMounted(load);
   &.ok { color: var(--fnos-green); } &.fail { color: var(--mf-red-text); }
 }
 .delivery-time { margin-left: auto; color: var(--fnos-text-tertiary); white-space: nowrap; }
+.delivery-url { color: var(--fnos-text-tertiary); max-width: 200px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.url-list { width: 100%; }
+.url-row { display: flex; align-items: center; gap: 6px; margin-bottom: 6px; }
+.url-row .el-input { flex: 1; }
+.url-row .url-btn { width: 32px; padding: 0; margin-left: 0; flex-shrink: 0; }
 .target-groups { width: 100%; max-height: 320px; overflow: auto; }
 .target-group { border: 1px solid var(--mf-border-2); border-radius: 8px; padding: 8px 12px; margin-bottom: 8px; }
 .group-title { font-size: 12px; font-weight: 600; margin-bottom: 4px; }
@@ -462,6 +528,8 @@ onMounted(load);
 .group-hint { font-size: 11px; color: var(--fnos-text-tertiary); margin-left: 6px; }
 .form-hint { font-size: 11px; color: var(--fnos-text-tertiary); line-height: 1.5; margin-top: 4px; &.inline { margin-top: 0; margin-left: 10px; } }
 .test-error { font-size: 13px; color: var(--mf-red-text); margin-bottom: 10px; }
+.test-message { margin-bottom: 10px; }
+.test-message-text { font-size: 13px; font-weight: 600; padding: 8px 10px; border-radius: 8px; background: var(--mf-fill-2); word-break: break-all; }
 .test-details { margin-bottom: 10px; }
 .target-disabled-tag { font-size: 11px; padding: 1px 6px; border-radius: 999px; background: var(--mf-fill-2); color: var(--fnos-text-tertiary); }
 .test-result { max-height: 360px; overflow: auto; background: var(--mf-input-bg); border: 1px solid var(--mf-border-2);

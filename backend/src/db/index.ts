@@ -720,6 +720,7 @@ export function initDatabase() {
       owner_user_id TEXT NOT NULL DEFAULT '',
       name TEXT NOT NULL DEFAULT '',
       url TEXT NOT NULL,
+      urls_json TEXT NOT NULL DEFAULT '[]',
       headers_json TEXT NOT NULL DEFAULT '{}',
       ignore_tls INTEGER NOT NULL DEFAULT 0,
       device_ids_json TEXT NOT NULL DEFAULT '[]',
@@ -733,6 +734,7 @@ export function initDatabase() {
     CREATE TABLE IF NOT EXISTS notify_deliveries (
       id TEXT PRIMARY KEY,
       hook_id TEXT NOT NULL,
+      url TEXT NOT NULL DEFAULT '',
       device_id TEXT NOT NULL DEFAULT '',
       device_name TEXT NOT NULL DEFAULT '',
       event TEXT NOT NULL DEFAULT '',

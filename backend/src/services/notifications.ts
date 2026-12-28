@@ -2,10 +2,12 @@
 // 2026-12-28 按「通知与监控」任务文档重写:MA-Only 设备监控,不再 ping 设备 IP,
 // 不再使用旧 device_unavailable / device_recovered 口径。
 //   - 每条通知可开启「接收运行监控告警」(默认关闭)并订阅若干监控对象;
-//   - 监控报文按 event / category / object(s) / status / message / at 区分;
-//   - 测试连接逐对象独立,全部 MA 设备合并为一次请求;
-//   - 每条通知串行发送队列(上限 50,超出丢最旧),失败沿用 30s×5 重试;
-//   - 最近 20 条投递记录持久化到 notify_deliveries(含 category/object_id/object_name)。
+//   - 每条通知支持多个通知地址(urls_json),名称/请求头/忽略证书/开关/订阅对象共用;
+//   - 监控报文发纯文本单行短句(Content-Type: text/plain),不再发送 JSON 外壳;
+//   - 测试连接逐对象独立,全部 MA 设备合并为一次请求,多地址逐地址发送并返回逐条结果;
+//   - 每条通知的每个地址独立重试(30s×5)互不影响,队列上限 50(按地址条目计),
+//     投递记录逐地址各记一条(含 url 列)。
+//   - 最近 20 条投递记录持久化到 notify_deliveries(含 category/object_id/object_name/url)。
 import { randomUUID as uuidv4 } from "crypto";
 import * as http from "node:http";
 import * as https from "node:https";
@@ -22,6 +24,7 @@ import { aggregateMonitorDevices } from "./monitor/deviceAggregation.js";
 import {
   buildDeviceAlertPayload,
   buildSingleAlertPayload,
+  monitorMessage,
   type DeviceAlertEvent,
 } from "./monitor/healthMonitor.js";
 import { checkMaBackend } from "./monitor/checkers/maBackend.js";
@@ -49,12 +52,16 @@ const RETRY_INTERVAL_MS = 30 * 1000;
 const MAX_ATTEMPTS = 5;
 const SEND_TIMEOUT_MS = 10 * 1000;
 const QUEUE_LIMIT = 50;
+const MAX_URLS = 20;
 
 export interface NotifyHook {
   id: string;
   ownerUserId: string;
   name: string;
+  /** 兼容列/首地址:始终等于 urls[0]。 */
   url: string;
+  /** 全部通知地址(至少 1 个)。 */
+  urls: string[];
   headers: Record<string, string>;
   ignoreTls: boolean;
   /** @deprecated 旧 AirPlay 设备筛选字段,保留列兼容。 */
@@ -71,6 +78,8 @@ export interface NotifyHook {
 export interface NotifyDelivery {
   id: string;
   hookId: string;
+  /** 本次投递使用的通知地址。 */
+  url: string;
   deviceId: string;
   deviceName: string;
   event: string;
@@ -99,6 +108,7 @@ export interface SendResult {
 export interface HookInput {
   name?: unknown;
   url?: unknown;
+  urls?: unknown;
   headers?: unknown;
   ignoreTls?: unknown;
   deviceIds?: unknown;
@@ -116,11 +126,21 @@ function rowToHook(r: any): NotifyHook {
   const headers = parseJson<Record<string, string>>(String(r.headers_json || "{}"), {});
   const deviceIds = parseJson<string[]>(String(r.device_ids_json || "[]"), []);
   const monitorTargets = parseJson<string[]>(String(r.monitor_targets_json || "[]"), []);
+  const rawUrls = parseJson<unknown>(String(r.urls_json || "[]"), []);
+  const urls: string[] = [];
+  if (Array.isArray(rawUrls)) {
+    for (const x of rawUrls) {
+      if (typeof x === "string" && x.trim() && !urls.includes(x)) urls.push(x);
+    }
+  }
+  const legacyUrl = String(r.url || "");
+  if (urls.length === 0 && legacyUrl) urls.push(legacyUrl);
   return {
     id: String(r.id),
     ownerUserId: String(r.owner_user_id || ""),
     name: String(r.name || ""),
-    url: String(r.url || ""),
+    url: urls[0] || legacyUrl,
+    urls,
     headers: headers && typeof headers === "object" && !Array.isArray(headers) ? headers : {},
     ignoreTls: r.ignore_tls === 1,
     deviceIds: Array.isArray(deviceIds) ? deviceIds.filter((x) => typeof x === "string") : [],
@@ -144,6 +164,22 @@ export function normalizeNotifyUrl(raw: unknown): string {
     throw new Error("只支持 http/https 通知地址");
   }
   return u.toString();
+}
+
+/** 规范化地址数组:跳过空行、去重,至少 1 个、最多 20 个。 */
+export function normalizeNotifyUrls(raw: unknown): string[] {
+  const arr = Array.isArray(raw) ? raw : (typeof raw === "string" ? [raw] : []);
+  const out: string[] = [];
+  for (const item of arr) {
+    if (item === null || item === undefined) continue;
+    const s = String(item).trim();
+    if (!s) continue;
+    const u = normalizeNotifyUrl(s);
+    if (!out.includes(u)) out.push(u);
+    if (out.length >= MAX_URLS) break;
+  }
+  if (out.length === 0) throw new Error("至少填写一个通知地址");
+  return out;
 }
 
 export function isHomeAssistantWebhook(url: string): boolean {
@@ -197,11 +233,13 @@ export function getNotifyHook(id: string): NotifyHook | undefined {
 
 export function createNotifyHook(ownerUserId: string, input: HookInput): NotifyHook {
   const now = new Date().toISOString();
+  const urls = normalizeNotifyUrls(input.urls !== undefined ? input.urls : input.url);
   const hook: NotifyHook = {
     id: uuidv4(),
     ownerUserId: ownerUserId || "",
     name: String(input.name ?? "").trim() || "通知 " + (listNotifyHooks().length + 1),
-    url: normalizeNotifyUrl(input.url),
+    url: urls[0],
+    urls,
     headers: sanitizeHeaders(input.headers),
     ignoreTls: flag(input.ignoreTls),
     deviceIds: sanitizeDeviceIds(input.deviceIds),
@@ -214,26 +252,30 @@ export function createNotifyHook(ownerUserId: string, input: HookInput): NotifyH
   };
   sqlite.prepare(
     `INSERT INTO notify_hooks
-     (id, owner_user_id, name, url, headers_json, ignore_tls, device_ids_json, repeat_max,
+     (id, owner_user_id, name, url, urls_json, headers_json, ignore_tls, device_ids_json, repeat_max,
       monitor_enabled, monitor_targets_json, enabled, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   ).run(
-    hook.id, hook.ownerUserId, hook.name, hook.url, JSON.stringify(hook.headers),
+    hook.id, hook.ownerUserId, hook.name, hook.url, JSON.stringify(hook.urls), JSON.stringify(hook.headers),
     hook.ignoreTls ? 1 : 0, JSON.stringify(hook.deviceIds), hook.repeatMax,
     hook.monitorEnabled ? 1 : 0, JSON.stringify(hook.monitorTargets), hook.enabled ? 1 : 0,
     hook.createdAt, hook.updatedAt,
   );
-  log.info(`[notify] 新建通知: id=${hook.id} name=${hook.name} monitor=${hook.monitorEnabled} targets=${hook.monitorTargets.length}`);
+  log.info(`[notify] 新建通知: id=${hook.id} name=${hook.name} urls=${hook.urls.length} monitor=${hook.monitorEnabled} targets=${hook.monitorTargets.length}`);
   return hook;
 }
 
 export function updateNotifyHook(id: string, input: HookInput): NotifyHook | undefined {
   const cur = getNotifyHook(id);
   if (!cur) return undefined;
+  let urls = cur.urls.length ? cur.urls : [cur.url];
+  if (input.urls !== undefined) urls = normalizeNotifyUrls(input.urls);
+  else if (input.url !== undefined) urls = [normalizeNotifyUrl(input.url)];
   const next: NotifyHook = {
     ...cur,
     name: input.name === undefined ? cur.name : (String(input.name).trim() || cur.name),
-    url: input.url === undefined ? cur.url : normalizeNotifyUrl(input.url),
+    url: urls[0],
+    urls,
     headers: input.headers === undefined ? cur.headers : sanitizeHeaders(input.headers),
     ignoreTls: input.ignoreTls === undefined ? cur.ignoreTls : flag(input.ignoreTls),
     deviceIds: input.deviceIds === undefined ? cur.deviceIds : sanitizeDeviceIds(input.deviceIds),
@@ -244,10 +286,10 @@ export function updateNotifyHook(id: string, input: HookInput): NotifyHook | und
     updatedAt: new Date().toISOString(),
   };
   sqlite.prepare(
-    `UPDATE notify_hooks SET name=?, url=?, headers_json=?, ignore_tls=?, device_ids_json=?,
+    `UPDATE notify_hooks SET name=?, url=?, urls_json=?, headers_json=?, ignore_tls=?, device_ids_json=?,
        repeat_max=?, monitor_enabled=?, monitor_targets_json=?, enabled=?, updated_at=? WHERE id=?`,
   ).run(
-    next.name, next.url, JSON.stringify(next.headers), next.ignoreTls ? 1 : 0,
+    next.name, next.url, JSON.stringify(next.urls), JSON.stringify(next.headers), next.ignoreTls ? 1 : 0,
     JSON.stringify(next.deviceIds), next.repeatMax, next.monitorEnabled ? 1 : 0,
     JSON.stringify(next.monitorTargets), next.enabled ? 1 : 0, next.updatedAt, id,
   );
@@ -268,6 +310,7 @@ export function listNotifyDeliveries(hookId: string, limit = 20): NotifyDelivery
   return (rows as any[]).map((r) => ({
     id: String(r.id),
     hookId: String(r.hook_id),
+    url: String(r.url || ""),
     deviceId: String(r.device_id || ""),
     deviceName: String(r.device_name || ""),
     event: String(r.event || ""),
@@ -282,18 +325,23 @@ export function listNotifyDeliveries(hookId: string, limit = 20): NotifyDelivery
   }));
 }
 
-function recordDelivery(hookId: string, payload: MonitorPayload, res: Pick<SendResult, "ok" | "statusCode" | "errorCode" | "errorMessage" | "body">): void {
+function recordDelivery(
+  hookId: string,
+  payload: MonitorPayload,
+  url: string,
+  res: Pick<SendResult, "ok" | "statusCode" | "errorCode" | "errorMessage" | "body">,
+): void {
   const error = res.ok ? "" : [res.errorCode, res.errorMessage].filter(Boolean).join(": ");
   const obj = payload.object || payload.objects?.[0] || payload.devices?.[0];
   const objectId = obj?.id || (payload.scope === "all_devices" ? "ma-devices:all" : "");
   const objectName = obj?.name || (payload.scope === "all_devices" ? "全部 MA 设备" : "");
   sqlite.prepare(
     `INSERT INTO notify_deliveries
-     (id, hook_id, device_id, device_name, event, ok, status_code, error, response_body,
+     (id, hook_id, url, device_id, device_name, event, ok, status_code, error, response_body,
       category, object_id, object_name, at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   ).run(
-    uuidv4(), hookId, objectId, objectName, payload.event, res.ok ? 1 : 0,
+    uuidv4(), hookId, url, objectId, objectName, payload.event, res.ok ? 1 : 0,
     res.statusCode || 0, redactText(error, 1000), String(res.body || "").slice(0, 4000),
     payload.category, objectId, objectName, new Date().toISOString(),
   );
@@ -303,7 +351,7 @@ function recordDelivery(hookId: string, payload: MonitorPayload, res: Pick<SendR
   ).run(hookId, hookId);
 }
 
-/** 构造监控报文(单对象与多设备合并两种形态)。 */
+/** 构造监控报文(单对象与多设备合并两种形态;仅内部状态/测试展示用,对外只发 message 纯文本)。 */
 export function buildMonitorPayload(
   hook: Pick<NotifyHook, "id" | "name">,
   event: MonitorEvent,
@@ -338,20 +386,20 @@ export function buildMonitorPayload(
   };
 }
 
-/** POST JSON,返回完整请求/响应/错误信息(测试弹窗直接展示)。 */
-export function postNotifyJson(
+/** POST 纯文本单行短句(Content-Type: text/plain),返回完整请求/响应/错误信息。 */
+export function postNotifyText(
   url: string,
   headers: Record<string, string>,
-  payload: unknown,
+  message: string,
   ignoreTls: boolean,
   timeoutMs = SEND_TIMEOUT_MS,
 ): Promise<SendResult> {
-  const body = JSON.stringify(payload);
+  const body = String(message ?? "").replace(/[\r\n]+/g, " ").trim();
   const u = new URL(url);
   const reqHeaders: Record<string, string> = {
-    "Content-Type": "application/json",
+    "Content-Type": "text/plain; charset=utf-8",
     "Content-Length": String(Buffer.byteLength(body)),
-    "User-Agent": "MusicFlow-Notify/1",
+    "User-Agent": "MusicFlow-Notify/2",
     ...headers,
   };
   const started = Date.now();
@@ -422,8 +470,8 @@ export function postNotifyJson(
   });
 }
 
-// ==================== 每通知串行发送队列 ====================
-interface QueuedItem { payload: MonitorPayload; attempt: number }
+// ==================== 每通知按地址独立重试的发送队列 ====================
+interface QueuedItem { payload: MonitorPayload; url: string; attempt: number; nextAt: number }
 const queues = new Map<string, QueuedItem[]>();
 const pumping = new Set<string>();
 
@@ -431,39 +479,62 @@ function dropQueue(hookId: string): void {
   queues.delete(hookId);
 }
 
-/** 入队监控告警;每条通知串行发送,失败 30s×5 重试不阻塞巡检,队列上限 50 丢最旧。 */
-export function enqueueMonitorPayload(hook: Pick<NotifyHook, "id" | "name" | "url" | "headers" | "ignoreTls">, payload: MonitorPayload): void {
+function hookUrls(hook: Pick<NotifyHook, "url" | "urls">): string[] {
+  if (Array.isArray(hook.urls) && hook.urls.length) return hook.urls;
+  return hook.url ? [hook.url] : [];
+}
+
+/** 入队监控告警;每条通知的每个地址独立发送/重试(30s×5),互不影响,队列上限 50 丢最旧。 */
+export function enqueueMonitorPayload(
+  hook: Pick<NotifyHook, "id" | "name" | "url" | "urls" | "headers" | "ignoreTls">,
+  payload: MonitorPayload,
+): void {
+  const urls = hookUrls(hook);
+  if (urls.length === 0) return;
   const q = queues.get(hook.id) || [];
-  if (q.length >= QUEUE_LIMIT) {
-    const dropped = q.shift();
-    log.warn(`[notify] 队列已满(${QUEUE_LIMIT}),丢弃最旧告警: hook=${hook.name} event=${dropped?.payload.event}`);
+  for (const url of urls) {
+    if (q.length >= QUEUE_LIMIT) {
+      const dropped = q.shift();
+      log.warn(`[notify] 队列已满(${QUEUE_LIMIT}),丢弃最旧告警: hook=${hook.name} url=${dropped?.url} event=${dropped?.payload.event}`);
+    }
+    q.push({ payload, url, attempt: 0, nextAt: 0 });
   }
-  q.push({ payload, attempt: 0 });
   queues.set(hook.id, q);
   void pumpQueue(hook);
 }
 
-function pumpQueue(hook: Pick<NotifyHook, "id" | "name" | "url" | "headers" | "ignoreTls">): void {
+function pumpQueue(
+  hook: Pick<NotifyHook, "id" | "name" | "url" | "urls" | "headers" | "ignoreTls">,
+): void {
   if (pumping.has(hook.id)) return;
   pumping.add(hook.id);
   const step = async () => {
     const q = queues.get(hook.id);
-    const item = q?.shift();
-    if (!item) { pumping.delete(hook.id); return; }
-    item.attempt += 1;
-    const res = await postNotifyJson(hook.url, hook.headers, item.payload, hook.ignoreTls);
-    recordDelivery(hook.id, item.payload, res);
-    if (res.ok) {
-      log.info(`[notify] 发送成功: hook=${hook.name} event=${item.payload.event} category=${item.payload.category} status=${res.statusCode}`);
-    } else {
-      log.warn(`[notify] 发送失败: hook=${hook.name} event=${item.payload.event} attempt=${item.attempt}/${MAX_ATTEMPTS} err=${res.errorCode || res.statusCode}: ${redactText(res.errorMessage)}`);
-    }
-    if (!res.ok && item.attempt < MAX_ATTEMPTS) {
-      q?.unshift(item);
-      const t = setTimeout(() => { void pumpQueue(hook); }, RETRY_INTERVAL_MS);
+    if (!q || q.length === 0) { pumping.delete(hook.id); return; }
+    const now = Date.now();
+    const idx = q.findIndex((it) => it.nextAt <= now);
+    if (idx < 0) {
+      const nextAt = Math.min(...q.map((it) => it.nextAt));
+      const t = setTimeout(() => {
+        pumping.delete(hook.id);
+        void pumpQueue(hook);
+      }, Math.max(50, nextAt - now));
       t.unref?.();
       pumping.delete(hook.id);
       return;
+    }
+    const item = q.splice(idx, 1)[0];
+    item.attempt += 1;
+    const res = await postNotifyText(item.url, hook.headers, item.payload.message, hook.ignoreTls);
+    recordDelivery(hook.id, item.payload, item.url, res);
+    if (res.ok) {
+      log.info(`[notify] 发送成功: hook=${hook.name} url=${item.url} event=${item.payload.event} category=${item.payload.category} status=${res.statusCode}`);
+    } else {
+      log.warn(`[notify] 发送失败: hook=${hook.name} url=${item.url} event=${item.payload.event} attempt=${item.attempt}/${MAX_ATTEMPTS} err=${res.errorCode || res.statusCode}: ${redactText(res.errorMessage)}`);
+    }
+    if (!res.ok && item.attempt < MAX_ATTEMPTS) {
+      item.nextAt = Date.now() + RETRY_INTERVAL_MS;
+      q.push(item);
     }
     void step();
   };
@@ -474,6 +545,7 @@ function pumpQueue(hook: Pick<NotifyHook, "id" | "name" | "url" | "headers" | "i
 export interface MonitorTestRequest {
   hookId?: unknown;
   url?: unknown;
+  urls?: unknown;
   headers?: unknown;
   ignoreTls?: unknown;
   name?: unknown;
@@ -485,6 +557,9 @@ export interface MonitorTestRequest {
 export interface MonitorTestResponse {
   ok: boolean;
   payload?: MonitorPayload;
+  /** 逐地址发送结果(与请求 urls 顺序一致)。 */
+  results?: SendResult[];
+  /** 首个地址的发送结果(兼容字段)。 */
   result?: SendResult;
   details?: Array<{ id: string; name: string; status: string; reason: string }>;
   detected?: { homeAssistant: boolean; normalizedUrl: string };
@@ -493,7 +568,7 @@ export interface MonitorTestResponse {
 
 function resolveTestHook(input: MonitorTestRequest): {
   notification: { id: string; name: string };
-  url: string;
+  urls: string[];
   headers: Record<string, string>;
   ignoreTls: boolean;
 } {
@@ -502,13 +577,30 @@ function resolveTestHook(input: MonitorTestRequest): {
     saved = getNotifyHook(String(input.hookId));
     if (!saved) throw new Error("通知通道不存在");
   }
-  const url = normalizeNotifyUrl(input.url !== undefined ? input.url : saved?.url);
+  let urls: string[];
+  if (input.urls !== undefined) {
+    urls = normalizeNotifyUrls(input.urls);
+  } else if (input.url !== undefined) {
+    urls = [normalizeNotifyUrl(input.url)];
+  } else if (saved) {
+    urls = hookUrls(saved);
+    if (urls.length === 0) throw new Error("通知地址不能为空");
+  } else {
+    throw new Error("通知地址不能为空");
+  }
   const headers = input.headers !== undefined ? sanitizeHeaders(input.headers) : (saved?.headers || {});
   const ignoreTls = input.ignoreTls !== undefined ? flag(input.ignoreTls) : !!saved?.ignoreTls;
   return {
     notification: { id: saved?.id || "test", name: String(input.name || saved?.name || "测试通知") },
-    url, headers, ignoreTls,
+    urls, headers, ignoreTls,
   };
+}
+
+async function sendPayloadToUrls(
+  hook: { urls: string[]; headers: Record<string, string>; ignoreTls: boolean },
+  payload: MonitorPayload,
+): Promise<SendResult[]> {
+  return Promise.all(hook.urls.map((url) => postNotifyText(url, hook.headers, payload.message, hook.ignoreTls)));
 }
 
 function maDeviceDisabled(d: MaDiscoveredDevice): boolean {
@@ -530,7 +622,7 @@ function categoryOfTarget(targetId: string): MonitorCategory | null {
   return null;
 }
 
-/** 逐对象独立测试连接:真实检查一次 + 发一条 monitor_test 报文(不进状态机/冷却/投递记录)。 */
+/** 逐对象独立测试连接:真实检查一次 + 向通知全部地址各发一条 monitor_test 短句(不进状态机/冷却/投递记录)。 */
 export async function testMonitorTarget(input: MonitorTestRequest): Promise<MonitorTestResponse> {
   const simulate = input.simulate === "ok" || input.simulate === "error" ? input.simulate : null;
   if (input.simulate !== undefined && !simulate) throw new Error("模拟信号类型必须为 ok 或 error");
@@ -538,7 +630,7 @@ export async function testMonitorTarget(input: MonitorTestRequest): Promise<Moni
   const targetId = String(input.targetId ?? "").trim();
   if (!targetId) throw new Error("请选择要测试的监控对象");
   const hook = resolveTestHook(input);
-  const detected = { homeAssistant: isHomeAssistantWebhook(hook.url), normalizedUrl: hook.url };
+  const detected = { homeAssistant: isHomeAssistantWebhook(hook.urls[0]), normalizedUrl: hook.urls[0] };
   const category = categoryOfTarget(targetId);
   if (!category) throw new Error("无效的监控对象 ID");
 
@@ -579,7 +671,7 @@ export async function testMonitorTarget(input: MonitorTestRequest): Promise<Moni
     const online = results.filter((r) => r.status === "ok").length;
     const offline = results.length - online;
     payload = buildMonitorPayload(hook.notification, "monitor_test", "ma_device", offline ? "error" : "ok",
-      `全部 MA 设备测试：共 ${results.length} 台，在线 ${online}，离线 ${offline}`,
+      `MA 设备 测试：共 ${results.length} 台，在线 ${online}，离线 ${offline}`,
       { test: true, scope: "all_devices", devices: results, objects: results,
         reason: offline ? `${offline} 台设备离线` : undefined });
   } else {
@@ -614,15 +706,14 @@ export async function testMonitorTarget(input: MonitorTestRequest): Promise<Moni
       ...(category === "ma_device" ? { scope: "device" } : {}),
     };
     payload = buildMonitorPayload(hook.notification, "monitor_test", category, status,
-      category === "ma_device"
-        ? (status === "error" ? `${r.name} 掉线` : `${r.name} 测试`)
-        : `${r.name} 测试`,
+      monitorMessage("monitor_test", r, status),
       { test: true, object: obj, reason: r.reason });
   }
 
-  const result = await postNotifyJson(hook.url, hook.headers, payload, hook.ignoreTls);
-  log.info(`[notify] 测试发送: target=${targetId} ok=${result.ok} status=${result.statusCode} err=${result.errorCode || "-"}`);
-  return { ok: result.ok, payload, result, details, detected };
+  const results = await sendPayloadToUrls(hook, payload);
+  const ok = results.every((r) => r.ok);
+  log.info(`[notify] 测试发送: target=${targetId} urls=${results.length} ok=${ok} results=${results.map((r) => `${r.request.url}:${r.ok ? "ok" : (r.errorCode || r.statusCode)}`).join(",")}`);
+  return { ok, payload, results, result: results[0], details, detected };
 }
 
 function simulatedNameOf(targetId: string, category: MonitorCategory): string {
@@ -655,7 +746,7 @@ async function simulateMonitorTarget(
   if (!targetId) throw new Error("请选择要测试的监控对象");
   if (!isValidMonitorTargetId(targetId)) throw new Error("无效的监控对象 ID");
   const hook = resolveTestHook(input);
-  const detected = { homeAssistant: isHomeAssistantWebhook(hook.url), normalizedUrl: hook.url };
+  const detected = { homeAssistant: isHomeAssistantWebhook(hook.urls[0]), normalizedUrl: hook.urls[0] };
   const category = categoryOfTarget(targetId);
   if (!category) throw new Error("无效的监控对象 ID");
 
@@ -673,7 +764,7 @@ async function simulateMonitorTarget(
       payload = buildDeviceAlertPayload(hook.notification, events, { simulated: true });
       for (const e of events) details.push({ id: e.id, name: e.name, status: e.status, reason: "" });
     } else {
-      // 无设备清单时按单对象口径发一条,文案仍沿用真实设备告警的「名称 掉线/恢复」。
+      // 无设备清单时按单对象口径发一条,文案仍沿用真实设备告警的「MA 设备 掉线/已恢复」。
       payload = buildSingleAlertPayload(hook.notification, {
         id: "ma-devices:all", name: "全部 MA 设备", category: "ma_device", health: status, reason: "",
       }, event, { simulated: true });
@@ -687,7 +778,8 @@ async function simulateMonitorTarget(
     details.push({ id: targetId, name, status, reason: "" });
   }
 
-  const result = await postNotifyJson(hook.url, hook.headers, payload, hook.ignoreTls);
-  log.info(`[notify] 模拟信号发送: target=${targetId} simulate=${simulate} ok=${result.ok} status=${result.statusCode} err=${result.errorCode || "-"}`);
-  return { ok: result.ok, payload, result, details, detected };
+  const results = await sendPayloadToUrls(hook, payload);
+  const ok = results.every((r) => r.ok);
+  log.info(`[notify] 模拟信号发送: target=${targetId} simulate=${simulate} urls=${results.length} ok=${ok} results=${results.map((r) => `${r.request.url}:${r.ok ? "ok" : (r.errorCode || r.statusCode)}`).join(",")}`);
+  return { ok, payload, results, result: results[0], details, detected };
 }
