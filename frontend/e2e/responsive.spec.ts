@@ -197,8 +197,13 @@ test("通知与监控页提供模拟成功/失败按钮且手机端不横向溢�
     const dlg = page.locator(".el-dialog:visible").last();
     await expect(dlg).toBeVisible();
     await expect(dlg.getByText("模拟信号结果（模拟失败）")).toBeVisible();
-    await expect(dlg.locator(".test-result")).toContainText('"event": "monitor_issue"');
-    await expect(dlg.locator(".test-result")).toContainText('"simulated": true');
+    // 对外报文已精简为纯文本短句,弹窗「通知内容」直接展示该 message。
+    await expect(dlg.locator(".test-message-text")).toHaveText("MA 后端 断开");
+    // 逐地址发送结果:临时通知指向不可达地址,应显示 1 条失败记录。
+    const sendBlock = dlg.locator(".test-details").filter({ hasText: "逐地址发送结果" });
+    await expect(sendBlock.locator(".delivery-row")).toHaveCount(1);
+    await expect(sendBlock.locator(".delivery-row .delivery-tag")).toHaveText("失败");
+    await expect(sendBlock.locator(".delivery-row")).toContainText("127.0.0.1:1");
   } finally {
     if (id) await page.request.delete(`/rest/api/v1/notify-hooks/${id}`, { headers: authHeaders });
   }
