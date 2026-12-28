@@ -75,7 +75,7 @@ globalThis.__mfPlugin = {
 | `schedules`                                              | ⬜  | **定时能力声明**。指示本插件是否参与「每日定时同步 / 容器启动补拉」两条自动调度管线（见 §3.2）。取值 `true` / `false` / 对象 / 缺省（缺省按能力自动推断）。**涉及歌单能力的插件应显式声明它**。                                                                                                                                                                                                |
 | `documentation`                                          | ⬜  | **Markdown 字符串**，插件详情页的「功能介绍 + 处理逻辑」说明（用户点「详情」看到的内容）。建议每个插件都写：功能一句话 + 处理逻辑（数据来源 / 触发时机 / 边界）。未提供时前端按能力自动生成通用说明。                                                                                                                                                                                                    |
 | `author` / `homepage` / `icon` / `license` / `updateUrl` | ⬜  | 元数据，市场页展示。                                                                                                                                                                                                                                                                                                         |
-| `defaultEnabled`                                         | ⬜  | 插件首次播种时的默认启用状态。外置插件**缺省为 `false`**（装入后需用户手动开启）；manifest 可显式声明 `true`（如官方榜单/图表类插件）；内置插件在 `builtins.ts` 中统一声明为 `true`。 |
+| `defaultEnabled`                                         | ⬜  | 插件首次播种时的默认启用状态，**仅外置插件有效**：外置插件**缺省为 `false`**（装入后需用户手动开启）；manifest 可显式声明 `true`（如官方榜单/图表类插件）。内置插件永久启用（2026-12-29 起无插件级开关，播种恒为 `enabled=1`，忽略本字段）。 |
 | `protocols`                                              | ⬜  | renderer 插件专用：本插件负责的协议标识（开放字符串数组，如 `["dlna"]`）；缺省不过滤（保持旧行为）。 |
 | `playerCapabilities`                                     | ⬜  | renderer 插件专用：播放器能力位声明（`RendererCapability` 开放集合，如切换曲目/暂停/音量/进度）；缺省 = 按现状全支持。 |
 | `builtinTagSource`                                       | ⬜  | 元数据/封面/歌词 provider 专用：声明自身为「内置标签来源」。核心只认本字段（不写死插件名）：由它下载期写入的标签会在落盘后记入「标签修复完成标记」，后续标签修复命中标记即跳过。外置插件默认不声明。 |
@@ -585,7 +585,7 @@ cp -r my-plugin backend/data/plugins/
 | `netease-chart` | 1.7.1 | recommender | `localPlatformRecommend` | 网易云榜单（`defaultEnabled: true`） |
 | `kugou-chart` | 1.7.1 | recommender | `localPlatformRecommend` | 酷狗榜单（`defaultEnabled: true`） |
 | `huawei-chart` | 1.2.1 | recommender | `localPlatformRecommend` / `playlistSearch` / `playlistSongs` / `search` / `songSearch` | 华为音乐榜单（`defaultEnabled: true`） |
-| `playlist-cleaner` | 1.0.4 | sync | `playlistCleanup` | 低歌曲数歌单清理（默认关闭；v5.1.27 一次性迁移 `plugin.default_off_cleanup_v1` 置为关闭） |
+| `playlist-cleaner` | 1.0.6 | sync | `playlistCleanup` | 低歌曲数歌单清理（内置永久启用；默认跳过平台同步/推荐歌单，默认配置下基本为空操作） |
 
 > `go-music-dl` 的歌词/封面能力随该外置 source 插件分发（`lyricProvider` / `coverProvider`），核心按能力遍历调用，不再内置独立的歌词/封面插件。内置 `tag-provider` 插件提供 metadata / cover / lyrics 三能力。
 > 各插件要求的最低后端版本以各自 `plugin.json` 的 `minAppVersion` 为准（多数当前为 `1.7.39` 及以上）。

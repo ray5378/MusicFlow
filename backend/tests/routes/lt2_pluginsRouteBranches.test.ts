@@ -3,7 +3,7 @@ import "../plugins/_env.js";
 
 // `routes/api/plugins.ts` 残余未覆盖行补测(全部是**服务编排 / 外部依赖失败**分支):
 //   113-118 sendspin 端口热更新(仅当新端口合法且与现值不同 → 停旧起新)
-//   146-153 toggle 内置渲染器:幂等置 1(不可停用)、不联动服务启停
+//   146-153 toggle 内置插件(永久启用):一律 400 拒绝、不联动服务启停
 //   164-167 删除外置插件:处置沙箱
 //   188     renderer 设备发现失败 → 502
 //   212-213 / 217-218 插件市场:已安装态合并 + 拉市场失败 → 502
@@ -129,48 +129,52 @@ beforeEach(() => {
   pluginSandboxes.clear();
 });
 
-describe("PUT /v1/plugins/:id/toggle (内置渲染器不可停用)", () => {
-  it("airplay-renderer:一律置 1,不调 stop/start 服务", async () => {
+describe("PUT /v1/plugins/:id/toggle (内置插件永久启用,一律 400 拒绝)", () => {
+  it("airplay-renderer:内置不可关,返回 400、不改 DB、不调服务启停", async () => {
     putPlugin("airplay-renderer", "airplay-renderer", 1, "{}");
-    const off = await call("PUT", "/v1/plugins/airplay-renderer/toggle");
-    expect(off.body.success).toBe(true);
-    // 关不掉:DB 仍是 1,且服务启停零调用
+    const res = await call("PUT", "/v1/plugins/airplay-renderer/toggle");
+    expect(res.status).toBe(400);
+    expect(res.body).toMatchObject({ success: false, code: "INVALID_PARAM" });
     const row = db.select().from(plugins).where(eq(plugins.id, "airplay-renderer")).get() as any;
     expect(row.enabled).toBe(1);
     expect(leaf.stopAirPlayService).not.toHaveBeenCalled();
     expect(leaf.startAirPlayService).not.toHaveBeenCalled();
-
-    // DB 被外部改成 0 后再点一次 → 幂等拉回 1,仍不重启服务
-    db.update(plugins).set({ enabled: 0 }).where(eq(plugins.id, "airplay-renderer")).run();
-    const again = await call("PUT", "/v1/plugins/airplay-renderer/toggle");
-    expect(again.body.success).toBe(true);
-    const row2 = db.select().from(plugins).where(eq(plugins.id, "airplay-renderer")).get() as any;
-    expect(row2.enabled).toBe(1);
-    expect(leaf.startAirPlayService).not.toHaveBeenCalled();
-    expect(leaf.stopAirPlayService).not.toHaveBeenCalled();
   });
 
-  it("sendspin-renderer:同样关不掉,服务启停零调用", async () => {
+  it("sendspin-renderer:同样返回 400,服务启停零调用", async () => {
     putPlugin("sendspin-renderer", "sendspin-renderer", 1, "{}");
-    await call("PUT", "/v1/plugins/sendspin-renderer/toggle");
+    const res = await call("PUT", "/v1/plugins/sendspin-renderer/toggle");
+    expect(res.status).toBe(400);
+    expect(res.body).toMatchObject({ success: false, code: "INVALID_PARAM" });
     const row = db.select().from(plugins).where(eq(plugins.id, "sendspin-renderer")).get() as any;
     expect(row.enabled).toBe(1);
     expect(leaf.stopSendspinService).not.toHaveBeenCalled();
     expect(leaf.startSendspinService).not.toHaveBeenCalled();
   });
 
-  it("core-prefetch(预取与判官):强制启用不可停用,toggle 幂等置 1", async () => {
+  it("core-prefetch(预取与判官):永久启用,toggle 返回 400", async () => {
     putPlugin("core-prefetch", "core-prefetch", 1, "{}");
-    const off = await call("PUT", "/v1/plugins/core-prefetch/toggle");
-    expect(off.status).toBe(200);
-    expect(off.body.success).toBe(true);
+    const res = await call("PUT", "/v1/plugins/core-prefetch/toggle");
+    expect(res.status).toBe(400);
+    expect(res.body).toMatchObject({ success: false, code: "INVALID_PARAM" });
     const row = db.select().from(plugins).where(eq(plugins.id, "core-prefetch")).get() as any;
     expect(row.enabled).toBe(1);
-    // DB 被外部改成 0 后再点一次 → 幂等拉回 1
-    db.update(plugins).set({ enabled: 0 }).where(eq(plugins.id, "core-prefetch")).run();
-    await call("PUT", "/v1/plugins/core-prefetch/toggle");
-    const row2 = db.select().from(plugins).where(eq(plugins.id, "core-prefetch")).get() as any;
-    expect(row2.enabled).toBe(1);
+  });
+});
+
+describe("PUT /v1/plugins/:id (内置插件 enabled=false 返回 400)", () => {
+  it("内置插件传 enabled:false 返回 400 且 DB 仍为 1;不传 enabled 保存配置保持 1", async () => {
+    putPlugin("core-prefetch", "core-prefetch", 1, "{}");
+    const off = await call("PUT", "/v1/plugins/core-prefetch", { enabled: false });
+    expect(off.status).toBe(400);
+    expect(off.body).toMatchObject({ success: false, code: "INVALID_PARAM" });
+    expect((db.select().from(plugins).where(eq(plugins.id, "core-prefetch")).get() as any).enabled).toBe(1);
+
+    const ok = await call("PUT", "/v1/plugins/core-prefetch", { config: { x: 1 } });
+    expect(ok.status).toBe(200);
+    expect(ok.body).toMatchObject({ success: true });
+    const row = db.select().from(plugins).where(eq(plugins.id, "core-prefetch")).get() as any;
+    expect(row.enabled).toBe(1);
   });
 });
 

@@ -25,7 +25,6 @@ import {
   installPlugin,
   isBatchCapable,
   isBuiltinRow,
-  isCoreRow,
   listMarketplace,
   listRegistries,
   marketplaceCacheState,
@@ -42,7 +41,6 @@ import {
 } from "./shared.js";
 import { isQrActionMethod, withImageDataUrl } from "../../plugins/qrAction.js";
 import { getPluginImpl } from "../../plugins/registry.js";
-import { isBuiltinForcedEnabled } from "../../plugins/forcedEnabled.js";
 // MA id 常量取 MA 配置层(非插件实现),避免核心直 import renderers/ 违反 check-core 规则B。
 import { MA_RENDERER_ID } from "../../services/ma/configStore.js";
 import { clearPluginNotices } from "../../plugins/notices.js";
@@ -168,6 +166,11 @@ app.put("/v1/plugins/:id", adminMiddleware, async (c) => {
   let previousMaCfg: Record<string, unknown> = {};
   try { previousMaCfg = p.config ? JSON.parse(p.config) : {}; } catch { /* ignore */ }
   const builtin = isBuiltinRow(p);
+  // 内置插件永久启用(2026-12-29):显式传 enabled=false/0 试图关闭一律 400 拒绝,
+  // 不静默吞掉;不传或传 true 时正常保存配置并保持 enabled=1。
+  if (builtin && body.enabled !== undefined && !body.enabled) {
+    return c.json(apiError(BusinessErrorCode.INVALID_PARAM, "errors.common.builtinPluginAlwaysEnabled"), 400);
+  }
   // 首页位次冲突预检:推荐插件保存 showOnHome/homePosition 时,与其它「显示在首页」
   // 的插件位次重复则拒绝保存(自己占自己位次不算冲突)。
   if (body.config !== undefined) {
@@ -189,13 +192,11 @@ app.put("/v1/plugins/:id", adminMiddleware, async (c) => {
   if (isContentJudgeRow && body.config !== undefined) {
     nextConfig = sanitizeContentJudgeConfig(body.config);
   }
-  // 内置强制启用插件(渲染器/播放器页/预取判官)保持 enabled=1;其余内置插件(如
-  // core-smart-shuffle 等 core 行为开关)保存配置时**必须保留原启停状态**,不能借
-  // 保存配置把已停用插件重新启用(四轮审计修正)。
-  const builtinForcedOn = isBuiltinForcedEnabled(p.id) || isBuiltinForcedEnabled(p.name);
+  // 内置插件永久启用(2026-12-29):保存配置等 PUT 一律保持 enabled=1;外置插件
+  // 按传入 enabled 更新,不传则保留原启停状态。
   db.update(plugins).set({
     config: nextConfig !== undefined ? JSON.stringify(nextConfig) : p.config,
-    enabled: builtinForcedOn ? 1 : (body.enabled !== undefined ? (body.enabled ? 1 : 0) : p.enabled),
+    enabled: builtin ? 1 : (body.enabled !== undefined ? (body.enabled ? 1 : 0) : p.enabled),
     description: typeof body.description === "string" ? body.description : p.description,
     version: typeof body.version === "string" ? body.version : p.version,
     name: typeof body.name === "string" ? body.name : p.name,
@@ -300,27 +301,19 @@ app.put("/v1/plugins/:id/reset-config", adminMiddleware, async (c) => {
 app.put("/v1/plugins/:id/toggle", adminMiddleware, (c) => {
   const p = db.select().from(plugins).where(eq(plugins.id, c.req.param("id")!)).get();
   if (!p) return c.json(apiError(BusinessErrorCode.NOT_FOUND, "errors.plugin.notFound"), 404);
-  // core 内置行为插件(同曲多源组 / 播放优选)也可通过状态开关整体停用:
-  // 总开关(列表)关 = 整个功能关闭(能力查询 isCapabilityEnabled 返回 false,
-  // 不再归组 / 不再优选,恢复按原源播放);配置弹窗中的功能子开关(多源组匹配
-  // 规则 / preferLocal、fallbackToWeb)保留,形成「总开关 + 子开关」两层控制。
-  // 注意:core 插件无首页位次,跳过下面的启用冲突检查。
-  if (!isCoreRow(p)) {
-    // 启用插件时若其已配置首页显示位次,与其它插件位次冲突则拒绝启用。
-    if (!p.enabled) {
-      let cfg: any = {};
-      try { cfg = p.config ? JSON.parse(p.config) : {}; } catch {}
-      const conflict = homePositionConflictForSave(p.id, cfg);
-      if (conflict) return c.json(apiError(BusinessErrorCode.INVALID_PARAM, conflict), apiErrorStatus(BusinessErrorCode.INVALID_PARAM));
-    }
+  // 内置插件永久启用(2026-12-29 用户裁决):无插件级开关,toggle 一律 400 拒绝,
+  // 不改 DB、不联动任何服务启停。启停开关只保留给外置插件。
+  if (isBuiltinRow(p)) {
+    return c.json(apiError(BusinessErrorCode.INVALID_PARAM, "errors.common.builtinPluginAlwaysEnabled"), 400);
   }
-  // 内置渲染器一律不可停用(2026-11-27 用户裁决):toggle 幂等置 1 后立即返回,
-  // 不联动任何服务启停。停用语义整体移除 —— 此前关掉 airplay/sendspin 会真的停
-  // 服务,且 DB 与运行时状态容易失配(改配置的 PUT 会把 enabled 写回 1 却不重启)。
-  // 服务启动只由 index.ts 启动门控掌握;core 行为插件(同曲多源组/播放优选)的
-  // 状态开关不受影响,仍可整体停用。
-  const forcedOn = isBuiltinForcedEnabled(p.id) || isBuiltinForcedEnabled(p.name);
-  const nextEnabled = forcedOn ? 1 : (p.enabled ? 0 : 1);
+  // 启用外置插件时若其已配置首页显示位次,与其它插件位次冲突则拒绝启用。
+  if (!p.enabled) {
+    let cfg: any = {};
+    try { cfg = p.config ? JSON.parse(p.config) : {}; } catch {}
+    const conflict = homePositionConflictForSave(p.id, cfg);
+    if (conflict) return c.json(apiError(BusinessErrorCode.INVALID_PARAM, conflict), apiErrorStatus(BusinessErrorCode.INVALID_PARAM));
+  }
+  const nextEnabled = p.enabled ? 0 : 1;
   db.update(plugins).set({ enabled: nextEnabled }).where(eq(plugins.id, p.id)).run();
   return c.json({ success: true });
 });

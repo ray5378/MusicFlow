@@ -148,25 +148,24 @@
 - **现行约束**：MA 统一编排协议会话互斥（同设备多协议归属由 MA player 对象承担）；**MF 侧任何新增协议路径不得自行维护 native 互斥逻辑**，也不得与 MA 的会话归属判定冲突。跨设备流转（`/v1/peers`）仍按同 host 判同一物理设备，在互斥前定格源端落点。
 - **历史实现（已删除，勿引用）**：DLNA cast 前 `stopAirPlaySessionsForHost(host)`、AirPlay cast 前 `dlnaPeerOfAirPlay` → `stopDevicePlayback` 等钩子，以及音量/静音跨协议转发，均在已删除的 `services/dlna/control.ts`、`services/airplay/control.ts` 内。
 
-### 1.5 渲染器插件开关契约（v4.15.15 校正）
+### 1.5 内置插件永久启用契约（2026-12-29 校正）
 
-> 历史注记：v1.13.42+ 曾规定「内置插件均可停用」，但 `routes/api/plugins.ts` 的
-> `PUT /v1/plugins/:id` 对内置行恒写 `enabled=1`；`PUT /v1/plugins/:id/toggle` 却未做
-> 内置判定，于是形成「保存配置掰回 1、点开关真停用」两套语义。v4.15.15 按用户裁决
-> 统一为「内置渲染器一律不可停用」。
+> 历史注记：v1.13.42+ 曾规定「内置插件均可停用」，v4.15.15 曾统一为「渲染器/播放器页/
+> 预取判官/监控不可停用，core 行为插件仍可停用」；2026-12-29 用户裁决：**内置插件全部
+> 去掉插件开关，永久启用禁止关闭**。
 
-- **内置渲染器（`ma-renderer` / `dlna-renderer` / `airplay-renderer` / `sendspin-renderer`）一律不可停用**：
-  - `PUT /v1/plugins/:id/toggle` 按 `BUILTIN_RENDERER_IDS`（`plugins/builtins.ts`，由
-    `BUILTIN_RENDERER_PLUGINS` 派生）与 `BUILTIN_PLAYER_PAGE_IDS` 判定：对命中者**幂等写 `enabled=1`** 并返回
-    `{ success: true }`，**不联动任何服务启停**（管理页开关点击后回弹）。
-  - `PUT /v1/plugins/:id`（保存配置）对内置行同样恒写 `enabled=1`；seed 对 `playerPage` 行强制执行 `enabled=1`。
-  - 渲染器插件 `defaultEnabled: true`；`ma-renderer` 只承载 MA 连接配置（地址 / Token / 控制模式），
-    `dlna/airplay/sendspin-renderer` 提供设备视图与协议兼容端点，实际推流由 MA sidecar 执行（见 §1.9）。
-  - 内置 playerPage 插件（`client-page` / `group-page`）同样只读强制启用，不可删除。
-- **core 行为插件仍可停用**：`manifest.type === "core"`（同曲多源组 / 播放优选 / 导入命中门禁 / 换源兜底 / 预探测 / 搜索兜底 6 个）
-  的状态开关不受本契约约束；总开关之外的功能子开关仍在插件「配置」弹窗。
-- **插件身份保留**：渲染器与 playerPage 继续住在插件契约侧（manifest / 配置 / `/v1/plugins/renderers` 等发现接口），
-  仅不可停用（`renderer-plugin-migration-plan.md` 等旧迁移文档已清理）。
+- **全部 30 个内置插件永久启用、无插件级开关**（含渲染器、playerPage、core 行为插件、
+  推荐/导入/同步/标签/艺人插件；`playlist-cleaner` 无例外）：
+  - `PUT /v1/plugins/:id/toggle` 对内置行一律返回 400（`errors.common.builtinPluginAlwaysEnabled`），
+    不改 DB、不联动任何服务启停。
+  - `PUT /v1/plugins/:id` 对内置行传 `enabled=false/0` 返回 400；不传或传 `true` 时正常保存配置并保持 `enabled=1`。
+  - `seedPluginRows` 每次启动把所有内置行 `enabled` 拉回 1；缺失内置行一律以 `enabled=1` 插入。
+    外置插件仍按 manifest `defaultEnabled` 初始化、保留启停开关。
+  - 管理页内置分区的状态列只显示只读「已启用」标签（已安装列表 + 市场页已安装行），
+    外置插件保留开关。
+- **配置子开关保留**：插件「配置」弹窗中的功能子开关（如换源兜底、预探测、搜索兜底、
+  运行监控开关，以及阈值/算法参数与定时开关）不受影响，仍可单独关闭对应功能。
+- **插件身份保留**：渲染器与 playerPage 继续住在插件契约侧（manifest / 配置 / `/v1/plugins/renderers` 等发现接口）。
 - **禁止**：停用状态下任何代码路径注册设备或启停服务（MA 模式下设备发现 / 会话由 MA 负责，MF 侧端点只读视图）。
 
 ### 1.6 首页推荐展示与歌曲处理解耦契约（v1.13.42+，根治方案）
@@ -628,7 +627,7 @@ Then  getAsyncTask 返回 null（FIFO 修剪生效）；最近 50 条仍可查
 | `routes/navidrome/` | Navidrome 兼容路由                                                                                                                                                |
 | `services/ma/`      | MA sidecar 客户端与设备/组/音量台账（`client` `devices` `groups` `player` `dsp` `airplayDeviceView` `dlnaDeviceView` `subsonicProvider` 等；设备发现/推流由 mf-ma 承担，§1.9） |
 | `services/deviceRegistry/` | 设备记录与状态台账（airplay/dlna/sendspin 记录、音量状态）                                                                                              |
-| `services/plugin/`  | 插件编排与内置插件实现：`core/*`（6 个 core 插件）、`renderers/{ma,dlna,airplay,sendspin}.ts`、`importers/*`、`jobRunner`、`asyncTasks`、`batchPacer`、`scheduleFields`、`tagProvider` 等 |
+| `services/plugin/`  | 插件编排与内置插件实现：`core/*`（10 个 core 插件）、`renderers/{ma,dlna,airplay,sendspin}.ts`、`importers/*`、`jobRunner`、`asyncTasks`、`batchPacer`、`scheduleFields`、`tagProvider` 等 |
 | `services/player/`  | PlayerController（去抖决策）、QueueController（队列/切歌）、UniversalPlayer、PlaybackTracker、preProbeScheduler、types                                                                            |
 | `services/group/`   | 播放器组（SyncGroup）、watchdog                                                                                                                       |
 | `services/memory/`  | reclaim（空闲回收）、pruneOrphans（孤儿清理）                                                                                                                              |

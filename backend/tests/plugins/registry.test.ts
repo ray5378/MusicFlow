@@ -100,11 +100,12 @@ describe("plugin registry", () => {
     expect(enabledFlag("core-play-preference")).toBe(1);
   });
 
-  it("re-seeding never duplicates or resets existing rows", () => {
+  it("re-seeding re-enables built-in rows without duplicating them", () => {
     setEnabled("qq-playlist-importer", 0);
     const inserted = seedPluginRows();
     expect(inserted).toBe(0);
-    expect(enabledFlag("qq-playlist-importer")).toBe(0); // user state survives
+    // 内置插件永久启用（2026-12-29）：播种把历史被关的内置行拉回 1，且不产生重复行
+    expect(enabledFlag("qq-playlist-importer")).toBe(1);
     const rows = sqlite.prepare("SELECT COUNT(*) AS n FROM plugins WHERE name = ?")
       .get("qq-playlist-importer") as any;
     expect(rows.n).toBe(1);
@@ -141,7 +142,7 @@ describe("plugin registry", () => {
   it("getEnabledPlugins filters by type", () => {
     expect(getEnabledPlugins("source")).toEqual([]); // 无内置 source,需外置安装
     expect(getEnabledPlugins("importer").length).toBe(3);
-    expect(getEnabledPlugins("sync").map((p) => p.manifest.id)).toEqual(["playlist-sync", "playlist-cover-repair"]);
+    expect(getEnabledPlugins("sync").map((p) => p.manifest.id)).toEqual(["playlist-sync", "playlist-cover-repair", "playlist-cleaner"]);
   });
 
   it("getPluginConfig returns null for a disabled plugin", () => {

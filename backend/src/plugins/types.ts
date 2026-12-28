@@ -284,10 +284,8 @@ export interface PluginManifest {
   builtinTagSource?: boolean;
   /** Whether the plugin is enabled the first time its row is seeded.
    *
-   *  Source plugins default to OFF (they need a baseUrl before they do anything
-   *  useful). Built-in importer/recommender/sync plugins default to ON, because
-   *  they are the code paths that used to be hardcoded in the core — seeding
-   *  them disabled would silently turn off playlist import / daily recommend. */
+   *  外置插件专用:source 等外置插件缺省关闭(需要 baseUrl 才可用),manifest 可显式
+   *  声明默认开启。内置插件永久启用(2026-12-29),播种始终写 enabled=1,忽略本字段。 */
   defaultEnabled?: boolean;
   /** 仅提供播放器页模块、不参与任何播放解析(客户端 / 群组内置插件)。
    *  `getEnabledRendererPlugins` 与播放目标解析必须过滤掉这类插件(§20.6.2)。 */

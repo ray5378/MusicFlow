@@ -59,7 +59,7 @@
 | 文件 | 职责 |
 |---|---|
 | `plugins/types.ts` | `PluginType` / `PluginCapability` / `CONFIG_FIELD_TYPES` / `PluginManifest` / 各类型插件接口（`ImporterPlugin` `RecommenderPlugin` `SyncPlugin` `PlaylistSearchPlugin` `SongSearchPlugin` `ArtistSearchPlugin` `AlbumSearchPlugin` `MetadataProviderPlugin` 等）；内置专用/遗留能力常量 |
-| `plugins/builtins.ts` | 内置插件清单 `BUILTIN_PLUGINS`（23 个）与 `seedPluginRows()` 种子；`migrateDefaultOffCleanupPlugins`（一次性迁移 `plugin.default_off_cleanup_v1`，**必须在 `discoverExternalPlugins` 之后调用**） |
+| `plugins/builtins.ts` | 内置插件清单 `BUILTIN_PLUGINS`（30 个，全部永久启用）与 `seedPluginRows()` 种子（内置行每次启动拉回 `enabled=1`；外置行按 `defaultEnabled` 初始化） |
 | `plugins/registry.ts` | 运行时注册表 + 目录快照缓存 + 配置缓存：`registerPlugin/unregisterPlugin`、`getEnabledPlugins(type?)`、`getEnabledByCapability(cap)`、`firstEnabledByCapability`、`isCapabilityEnabled`、`getCatalogSnapshot`、`invalidatePluginCatalog`、`pluginCatalogToken`、`getPluginConfig/getPluginConfigRaw`；兼容导出 `getPluginImpl/getPluginManifest/getCapabilities/registerOnlineProvider/getOnlineProvider/listOnlineProviders/listRegistered` |
 | `plugins/discovery.ts` | 外置插件发现与懒加载、`validateManifest`、`compareVersion/isAppVersionCompatible`、`safeResolve`、`derivePermissions`（`CAP_PERMISSIONS`）、空闲驱逐、`makeFsApi/makeCommandApi/makeNetApi/makeWsApi/makeJsenvApi/makeHttpApi` 等 `host.*` 实现 + `pluginSandboxes`、`ensurePluginLoaded/forgetExternalPlugin` |
 | `plugins/sandbox.ts` | QuickJS/WASM 沙箱：`CAP_METHODS` 白名单、`makeImpl`、`invoke/invokeSync`、参数槽、`refreshConfig` raw 比较、`dispose` 联动资源释放、内存/栈/超时/并发限制、`sandboxError(code,message,hint)` |
@@ -94,28 +94,27 @@
 | `plugin_notices` | 用户可见提醒（PK `(plugin_id,key)`，level `info/warning/error`） |
 | `plugin_catalog_meta` | 目录版本元数据（`key/value`，含 `plugins_version`） |
 
-### 3.2 内置插件（23 个，全部 `defaultEnabled: true`）
+### 3.2 内置插件（30 个，全部永久启用不可关闭）
 
 | 类型 | 数量 | 插件（id → 能力） |
 |---|---|---|
 | `importer` | 3 | `qq-playlist-importer`（playlistImport）、`netease-playlist-importer`（playlistImport）、`musicflow-file-importer`（playlistFile） |
-| `recommender` | 5 | `daily-recommend`（dailyPlaylist）、`local-recommend`（localPlaylist）、`daily-roam`（comboPlaylist）、`random-songs`（recommendPlaylist）、`local-random-recommend`（localPlatformRecommend） |
-| `sync` | 1 | `playlist-sync`（playlistSync） |
+| `recommender` | 6 | `daily-recommend`（dailyPlaylist）、`local-recommend`（localPlaylist）、`daily-roam`（comboPlaylist）、`random-songs`（recommendPlaylist）、`local-random-recommend`（localPlatformRecommend）、`keyword-roam`（localPlatformRecommend） |
+| `sync` | 3 | `playlist-sync`（playlistSync）、`playlist-cover-repair`、`playlist-cleaner`（playlistCleanup） |
 | `metadata` | 1 | `tag-provider`（metadataProvider + coverProvider + lyricProvider） |
 | `renderer` | 4 | `ma-renderer`、`dlna-renderer`、`airplay-renderer`、`sendspin-renderer`（均 renderer） |
 | `artist` | 1 | `artist-info`（artistInfo） |
 | `playerPage` | 2 | `client-page`、`group-page`（playerPage） |
-| `core` | 6 | `core-song-group`（songGroup）、`core-play-preference`（playPreference）、`core-import-gate`（importGate）、`core-stream-fallback`（streamFallback）、`core-pre-probe`（preProbe）、`core-search-fallback`（searchFallback） |
+| `core` | 10 | `core-song-group`（songGroup）、`core-play-preference`（playPreference）、`core-import-gate`（importGate）、`core-stream-fallback`（streamFallback）、`core-pre-probe`（preProbe）、`core-search-fallback`（searchFallback）、`core-prefetch`、`core-content-judge`、`core-smart-shuffle`、`core-monitor` |
 
 - `BUILTIN_SOURCE_PLUGINS` **为空**：`go-music-dl` / `lx-source` 等 source 插件均以外置插件分发（官方市场）。
-- `BUILTIN_RENDERER_IDS`（4 个：ma/dlna/airplay/sendspin）与 `BUILTIN_PLAYER_PAGE_IDS`（`client-page`、`group-page`）**强制启用**；`core` 等其余内置插件可通过 `PUT /v1/plugins/:id/toggle` 停用（见 `SPEC.md` §1.5）。
+- **2026-12-29 用户裁决：内置插件一律永久启用、无插件级开关**。UI 内置分区只显示只读「已启用」标签；`PUT /v1/plugins/:id/toggle` 与 `PUT /v1/plugins/:id` 传 `enabled=false/0` 对内置插件返回 400（`errors.common.builtinPluginAlwaysEnabled`）；仅外置插件保留启停开关。配置弹窗内的功能子开关（如换源兜底、预探测等）不受影响。
 - `core-*` 是「配置面在插件、逻辑在核心」的 config-only 插件：统一开关、配置、健康与定时字段注入走同一套插件机制。
 
 ### 3.3 种子（`seedPluginRows`）
 
-- 启动时一次 `select` 全部 `plugins` 行建 Map；内置行**刷新 manifest + version**（旧库 manifest 快照自动升级），**保留用户 `enabled` 与 `config`**；缺失行按 `defaultEnabled` 插入。
-- `playerPage` 内置行强制 `enabled=1`。
-- `migrateDefaultOffCleanupPlugins`：一次性迁移（settings 键 `plugin.default_off_cleanup_v1`，在 `discoverExternalPlugins` 之后执行），把旧版默认启用的清理类外置插件（如 `playlist-cleaner`）置为默认关闭。
+- 启动时一次 `select` 全部 `plugins` 行建 Map；内置行**刷新 manifest + version**（旧库 manifest 快照自动升级）、**保留用户 `config`**，并把 `enabled` 拉回 1（旧的关闭状态自动恢复）；缺失的内置行一律以 `enabled=1` 插入。
+- 外置插件行播种仍按 manifest `defaultEnabled` 决定初始启用状态，已存在行的启停状态不受播种影响。
 
 ### 3.4 目录缓存（`registry.ts`）
 

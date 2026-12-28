@@ -19,7 +19,6 @@ import {
   detachFromActiveGroups,
   alignGroupMembers,
   isBuiltinRow,
-  isCoreRow,
   deleteSongDb,
   idToCoverArt,
   albumCoverRef,
@@ -50,11 +49,11 @@ describe("shared: 基础工具", () => {
     expect(assertKeyAccess(mk({ id: "u9", isAdmin: 1 }), "u1")).toBeTruthy();
   });
 
-  it("isBuiltinRow / isCoreRow 按 manifest 判定", () => {
+  it("isBuiltinRow 按 id / name 命中内置插件集合(内置永久启用判定)", () => {
     expect(isBuiltinRow({ id: "definitely-not-builtin" })).toBe(false);
-    expect(isCoreRow({ name: "definitely-not-a-plugin" })).toBe(false);
-    // manifest 非法 JSON 走 catch 分支 → 空对象 → 非 core
-    expect(isCoreRow({ name: "x", manifest: "{not json" })).toBe(false);
+    expect(isBuiltinRow({ id: "airplay-renderer" })).toBe(true);
+    expect(isBuiltinRow({ name: "core-smart-shuffle" })).toBe(true);
+    expect(isBuiltinRow({ name: "playlist-cleaner" })).toBe(true);
   });
 });
 

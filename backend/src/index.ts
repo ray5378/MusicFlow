@@ -26,7 +26,7 @@ import { applyLogLevelFromSettings } from "./services/logSettings.js";
 import { authMiddleware } from "./middleware/auth.js";
 import { subsonicCompat } from "./middleware/subsonicCompat.js";
 import { isRestAuthExemptPath } from "./middleware/restExempt.js";
-import { registerBuiltinPlugins, runDefaultOffCleanupPluginMigration } from "./plugins/builtins.js";
+import { registerBuiltinPlugins } from "./plugins/builtins.js";
 import { discoverExternalPlugins, startPluginIdleSweeper } from "./plugins/discovery.js";
 import { runChartRecommenderSourceCleanup } from "./services/plugin/chartSourceCleanup.js";
 import { startPluginHotReload } from "./plugins/hotReload.js";
@@ -294,10 +294,6 @@ seedDefaultRegistry();
 // Phase 3: scan data/plugins for drop-in plugins, validate + register them, and
 // seed their rows (DB is already ready, so the re-seed only adds the new ids).
 await discoverExternalPlugins(APP_VERSION, undefined, { lazy: true });
-// A4 一次性迁移：外置插件清单此时已注册并入库（内置行播种早于外置发现）。
-// 把 manifest 声明 defaultEnabled=false 且带 playlistCleanup 能力的已启用插件关闭一次
-// （240 实测 playlist-cleaner enabled=1 反复报 FOREIGN KEY constraint failed）。
-runDefaultOffCleanupPluginMigration();
 // 一次性清理:历史导入/同步把榜单平台自身(Apple Music/华为音乐/各榜单插件)当成可播源
 // 入库的 web 歌曲 → 歌单条目转「未命中」占位(与 gmdl 导入歌单一致),后续可自动/手动匹配补回。
 const chartSourceCleanup = runChartRecommenderSourceCleanup();

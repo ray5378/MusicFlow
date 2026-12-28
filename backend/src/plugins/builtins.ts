@@ -71,8 +71,8 @@ import {
   CONTENT_JUDGE_PLUGIN_ID,
 } from "../services/plugin/core/contentJudge.js";
 import { smartShuffleManifest, smartShufflePlugin } from "../services/plugin/core/smartShuffle.js";
-import { monitorManifest, monitorPlugin, MONITOR_PLUGIN_ID } from "../services/plugin/core/monitor.js";
-// ---- playerPage(播放器页模块:客户端 / 群组,只读强制启用,不参与播放解析) ----
+import { monitorManifest, monitorPlugin } from "../services/plugin/core/monitor.js";
+// ---- playerPage(播放器页模块:客户端 / 群组,永久启用,不参与播放解析) ----
 import { clientPageManifest, clientPagePlugin } from "../services/plugin/playerPage/client.js";
 import { groupPageManifest, groupPagePlugin } from "../services/plugin/playerPage/group.js";
 
@@ -127,25 +127,17 @@ export const BUILTIN_RENDERER_PLUGINS: BuiltinPlugin[] = [
   { manifest: sendspinRendererManifest, impl: sendspinRendererPlugin },
 ];
 
-/** 内置渲染器 id 集合(airplay / sendspin / dlna)。
- *  用户裁决 2026-11-27:渲染器一律不可停用,toggle 路由按此集合幂等置 1。 */
-export const BUILTIN_RENDERER_IDS = new Set(BUILTIN_RENDERER_PLUGINS.map((b) => b.manifest.id));
-
 export const BUILTIN_ARTIST_PLUGINS: BuiltinPlugin[] = [
   { manifest: artistInfoManifest, impl: artistInfoPlugin },
 ];
 
-// ---- playerPage:播放器页模块提供者(显式内置,只读强制启用,§20.6.2) ----
+// ---- playerPage:播放器页模块提供者(显式内置,永久启用,§20.6.2) ----
 export const BUILTIN_PLAYER_PAGE_PLUGINS: BuiltinPlugin[] = [
   { manifest: clientPageManifest, impl: clientPagePlugin },
   { manifest: groupPageManifest, impl: groupPagePlugin },
 ];
 
-/** 内置 playerPage 插件 id 集合:toggle 幂等置 1、不可删除、不参与播放解析。
- *  用字面量而非 manifest 派生,避免 builtins ↔ 插件实现的循环初始化顺序问题。 */
-export const BUILTIN_PLAYER_PAGE_IDS = new Set(["client-page", "group-page"]);
-
-// ---- core (服务端内置行为插件:多源组 / 播放优选,端侧零改动,可随时开关) ----
+// ---- core (服务端内置行为插件:多源组 / 播放优选等,永久启用,端侧零改动) ----
 export const BUILTIN_CORE_PLUGINS: BuiltinPlugin[] = [
   { manifest: songGroupManifest, impl: songGroupPlugin },
   { manifest: playPreferenceManifest, impl: playPreferencePlugin },
@@ -157,21 +149,17 @@ export const BUILTIN_CORE_PLUGINS: BuiltinPlugin[] = [
   { manifest: preProbeManifest, impl: preProbePlugin },
   // 搜索兜底:某源插件搜索空/报错时自动改用其它已启用源插件再试(config-only,逻辑在核心)。
   { manifest: searchFallbackManifest, impl: searchFallbackPlugin },
-  // 预取调度(2026-12-20):预取配置卡片搬进插件,强制启用不可停用。
+  // 预取调度(2026-12-20):预取配置卡片搬进插件。
   { manifest: prefetchManifest, impl: prefetchPlugin },
-  // 内容确定性判官:播放/下载/洗版统一内容判定,配置独立在本插件,强制启用不可停用。
+  // 内容确定性判官:播放/下载/洗版统一内容判定,配置独立在本插件。
   { manifest: contentJudgeManifest, impl: contentJudgePlugin },
-  // 智能随机播放(2026-12-21):独立内置插件,可单独启停;算法/配置在 services/smartShuffle。
+  // 智能随机播放(2026-12-21):独立内置插件;算法/配置在 services/smartShuffle。
   { manifest: smartShuffleManifest, impl: smartShufflePlugin },
-  // 运行监控(2026-12-28):全局巡检参数与五类总开关,强制启用不可停用。
+  // 运行监控(2026-12-28):全局巡检参数与五类总开关。
   { manifest: monitorManifest, impl: monitorPlugin },
 ];
 
-/** 只读强制启用、不可停用的内置插件 id 集合(toggle 幂等置 1、种子行拉回 1)。
- *  DLNA 等渲染器/播放器页模块另有专门集合;含预取调度与内容确定性判官。 */
-export const BUILTIN_FORCE_ENABLED_IDS = new Set([PREFETCH_PLUGIN_ID, CONTENT_JUDGE_PLUGIN_ID, MONITOR_PLUGIN_ID]);
-
-/** All built-in plugins (any type). */
+/** All built-in plugins (any type). 全部内置插件永久启用，无插件级开关。 */
 export const BUILTIN_PLUGINS: BuiltinPlugin[] = [
   ...BUILTIN_SOURCE_PLUGINS,
   ...BUILTIN_IMPORTER_PLUGINS,
@@ -218,56 +206,15 @@ function defaultConfigFor(manifest: PluginManifest): Record<string, any> {
  *
  *  MUST run after the schema exists (i.e. after `initDatabase()`).
  *  Manifest-driven: adding a built-in plugin needs no core change and no
- *  hardcoded plugin name. Idempotent — existing rows are left untouched so user
- *  config/enabled state survives restarts.
+ *  hardcoded plugin name. Idempotent: existing non-builtin rows are left
+ *  untouched so user config/enabled state survives restarts.
  *
  *  升级同步：已存在的**内置**插件行若 DB manifest 是旧快照（例如升级前播种的
  *  configSchema 为空、新增了配置项），刷新 manifest + version 列，让升级部署
- *  对新增配置项立即可见；用户 enabled / config / description 一律保留。
+ *  对新增配置项立即可见；用户 config / description 一律保留。
+ *  内置插件永久启用（2026-12-29）：每次启动都把内置行的 enabled 拉回 1，
+ *  UI 无插件级开关，toggle/PUT 关开关接口返回 400；外置插件的启停状态保持不变。
  *  外置插件的行不在此刷新（其 manifest 以安装包为准）。 */
-/**
- * A4 一次性迁移：**破坏性清理类插件**（capability=playlistCleanup）manifest 默认
- * defaultEnabled=false 时，历史版本可能已把它们以 enabled=1 写进库（240 实测
- * playlist-cleaner enabled=1，每日任务反复报 FOREIGN KEY constraint failed）。
- * 首次启动时把它们关掉一次；之后管理员再手动启用不再覆盖（用 settings 标记只跑一次）。
- */
-const DEFAULT_OFF_CLEANUP_MIGRATION_KEY = "plugin.default_off_cleanup_v1";
-function migrateDefaultOffCleanupPlugins(now: string): void {
-  try {
-    const done = sqlite
-      .prepare(`SELECT value FROM settings WHERE key = ?`)
-      .get(DEFAULT_OFF_CLEANUP_MIGRATION_KEY) as { value?: string } | undefined;
-    if (done?.value === "1") return;
-    for (const { manifest } of listRegistered()) {
-      const caps = Array.isArray(manifest.capabilities) ? manifest.capabilities : [];
-      if (manifest.defaultEnabled !== false || !caps.includes("playlistCleanup")) continue;
-      const r = db
-        .update(plugins)
-        .set({ enabled: 0, updatedAt: now })
-        .where(eq(plugins.name, manifest.id))
-        .run();
-      if (Number((r as any)?.changes ?? 0) > 0) {
-        log.warn(`[PLUGIN] 清理插件 ${manifest.id} 声明 defaultEnabled=false，已按默认关闭（一次性迁移）`);
-      }
-    }
-    sqlite
-      .prepare(
-        `INSERT INTO settings (key, value, updated_at) VALUES (?, '1', ?)
-         ON CONFLICT(key) DO UPDATE SET value = '1', updated_at = excluded.updated_at`,
-      )
-      .run(DEFAULT_OFF_CLEANUP_MIGRATION_KEY, now);
-  } catch (e) {
-    log.warn(`默认关闭清理插件迁移失败(忽略): ${String((e as any)?.message || e)}`);
-  }
-}
-
-/** 一次性迁移入口：必须在**外置插件登记入库之后**调用（见 index.ts 启动流程）。
- *  内置行播种发生在 initDatabase 的 db-ready 钩子里，早于外置插件发现；若在那里跑，
- *  会漏掉 playlist-cleaner 等外置清理插件并把标记写成已完成（240 热补丁实测踩中）。 */
-export function runDefaultOffCleanupPluginMigration(now?: string): void {
-  migrateDefaultOffCleanupPlugins(now ?? new Date().toISOString());
-}
-
 /** 旧 settings 键 prefetch.settings → core-prefetch 插件配置的一次性迁移(幂等)。
  *  2026-12-20 整张「预取 + 判官」卡片搬进 core-prefetch 插件:升级部署若曾存过旧配置,
  *  原样保留旧值搬进插件 config(不悄悄回默认);新部署直接用 manifest 默认值(8s/15s)。 */
@@ -430,11 +377,12 @@ export function seedPluginRows(): number {
   const existing = new Set(rowByName.keys());
   const builtinIds = new Set(BUILTIN_PLUGINS.map((b) => b.manifest.id));
   for (const { manifest } of listRegistered()) {
+    const builtin = builtinIds.has(manifest.id);
     if (existing.has(manifest.id)) {
-      if (builtinIds.has(manifest.id)) {
+      if (builtin) {
         const row = rowByName.get(manifest.id);
-        // 内置 playerPage / 预取判官插件只读强制启用:升级时即使历史行被关过也拉回 1。
-        if (row && (manifest.type === "playerPage" || BUILTIN_FORCE_ENABLED_IDS.has(manifest.id)) && !row.enabled) {
+        // 内置插件永久启用:历史行被关过也每次启动拉回 1。
+        if (row && !row.enabled) {
           db.update(plugins).set({ enabled: 1, updatedAt: now }).where(eq(plugins.name, manifest.id)).run();
         }
         if (row && row.manifest !== JSON.stringify(manifest)) {
@@ -453,11 +401,9 @@ export function seedPluginRows(): number {
         version: manifest.version,
         description: manifest.description || "",
         manifest: JSON.stringify(manifest),
-        // Source plugins stay off until configured (they need a baseUrl);
-        // built-in importer/recommender/sync plugins replace previously-
-        // hardcoded core paths and must be on by default, or importing a
-        // playlist / daily recommend would silently stop working.
-        enabled: manifest.defaultEnabled ? 1 : 0,
+        // 内置插件永久启用,恒为 1;外置插件按 manifest 的默认启用标记决定
+        // 首次播种状态(外置缺省关闭,manifest 可显式声明默认开)。
+        enabled: builtin ? 1 : (manifest.defaultEnabled ? 1 : 0),
         // core-prefetch / core-content-judge 播种空配置:字段缺省由配置门面逐字段回落
         // env/默认,保留部署期 env 覆盖能力(旧配置迁移会按需合并进显式字段);UI 配置
         // 弹窗打开时按 manifest 默认值回填。

@@ -88,15 +88,14 @@ beforeEach(() => {
 
 afterAll(() => {
   sqlite.prepare("DELETE FROM playlists").run();
-  sqlite.prepare("UPDATE plugins SET enabled = 0 WHERE name = ?").run(PLAYLIST_CLEANER_PLUGIN_ID);
 });
 
 describe("内置歌单清理插件 manifest", () => {
-  it("沿用外置插件 id 与契约(默认关闭、可定时、配置项齐全)", () => {
+  it("沿用外置插件 id 与契约(内置永久启用、可定时、配置项齐全)", () => {
     expect(playlistCleanerManifest.id).toBe("playlist-cleaner");
     expect(playlistCleanerManifest.type).toBe("sync");
     expect(playlistCleanerManifest.capabilities).toEqual(["playlistCleanup"]);
-    expect(playlistCleanerManifest.defaultEnabled).toBe(false);
+    expect(playlistCleanerManifest.defaultEnabled).toBe(true);
     expect(playlistCleanerManifest.schedules).toBe(true);
     expect((playlistCleanerManifest.configSchema || []).map((f) => f.key)).toEqual(
       expect.arrayContaining(["minSongs", "skipSourcePlaylists", "skipRecommendPlaylists"]),

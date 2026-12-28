@@ -98,7 +98,8 @@
           <el-table-column prop="description" :label="t('admin.plugins.colDesc')" min-width="200" show-overflow-tooltip />
           <el-table-column :label="t('common.status')" width="104">
             <template #default="{ row }">
-              <el-switch v-if="row.installed" v-model="row.enabled" :active-value="1" :inactive-value="0" @change="togglePlugin(row)" />
+              <el-tag v-if="row.builtin && row.installed" size="small" type="success" effect="plain">{{ t('common.enabled') }}</el-tag>
+              <el-switch v-else-if="row.installed" v-model="row.enabled" :active-value="1" :inactive-value="0" @change="togglePlugin(row)" />
               <el-tag v-else size="small" type="info" effect="light">{{ t('admin.plugins.notInstalled') }}</el-tag>
             </template>
           </el-table-column>
@@ -132,7 +133,8 @@
             <div class="pc-desc m-sub">{{ displayDesc(row) || "—" }}</div>
             <div class="pc-meta">
               <span class="pc-ver">v{{ row.version }}</span>
-              <el-switch v-if="row.installed" v-model="row.enabled" :active-value="1" :inactive-value="0" @change="togglePlugin(row)" />
+              <el-tag v-if="row.builtin && row.installed" size="small" type="success" effect="plain">{{ t('common.enabled') }}</el-tag>
+              <el-switch v-else-if="row.installed" v-model="row.enabled" :active-value="1" :inactive-value="0" @change="togglePlugin(row)" />
               <el-tag v-else size="small" type="info" effect="light">{{ t('admin.plugins.notInstalled') }}</el-tag>
             </div>
             <div class="pc-actions">

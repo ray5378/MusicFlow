@@ -1271,7 +1271,7 @@
       "builtin": "内置",
       "external": "外置",
       "sectionBuiltin": "内置插件",
-      "sectionBuiltinHint": "随核心版本发布，不可卸载",
+      "sectionBuiltinHint": "随核心版本发布，永久启用不可关闭",
       "sectionExternal": "外置插件",
       "sectionExternalHint": "从插件市场或手动添加，可卸载",
       "sectionExternalEmpty": "尚未安装外置插件",

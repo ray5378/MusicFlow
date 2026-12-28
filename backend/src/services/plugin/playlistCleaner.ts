@@ -132,7 +132,7 @@ export const playlistCleanerManifest: PluginManifest = {
   description:
     "清理插件残留的共享歌单：仅删除插件生成的共享歌单中歌曲数低于阈值的条目（owner=system、非用户级副本、非固定保护），不会删除任何用户自建或用户拥有的歌单，也不会删除固定推荐/用户级歌单副本。支持每日定时自动清理和手动触发。",
   capabilities: ["playlistCleanup"],
-  defaultEnabled: false,
+  defaultEnabled: true,
   schedules: true,
   configSchema: [
     {
@@ -202,7 +202,7 @@ export const playlistCleanerManifest: PluginManifest = {
 4. 删除走统一级联清理（歌单条目 / 收藏 / 学习进度等引用行），事务内完成；单条失败不影响其余。
 
 ### 使用方式
-在插件详情页点击「立即执行」（手动触发），或开启每日定时任务自动清理。默认关闭（defaultEnabled=false），且默认跳过平台同步歌单，开启后基本为空操作，确认需要清理残留歌单时再调整阈值与开关。`,
+在插件详情页点击「立即执行」（手动触发），或通过每日定时任务自动清理。内置插件永久启用（无插件级开关）；默认跳过平台同步歌单与推荐歌单，默认配置下清理基本为空操作，确认需要清理残留歌单时再调整阈值与子开关。`,
 };
 
 export const playlistCleanerPlugin = {
