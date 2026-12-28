@@ -12,6 +12,7 @@ import { createLogger, isBatchChildProcess } from "../utils/logger.js";
 import { ensureSongCountColumn } from "./songCountColumn.js";
 import { ensureStudyColumns } from "./studyColumns.js";
 import { ensureSmartShuffleColumns } from "./smartShuffleColumns.js";
+import { ensureNotifyMonitorColumns } from "./notifyMonitorColumns.js";
 import { ensureSongsFts } from "./songsFts.js";
 import { ensureSongSearchText } from "./songSearchText.js";
 import { TAG_MISSING_PREDICATE_SQL } from "./tagMissingSql.js";
@@ -723,6 +724,8 @@ export function initDatabase() {
       ignore_tls INTEGER NOT NULL DEFAULT 0,
       device_ids_json TEXT NOT NULL DEFAULT '[]',
       repeat_max INTEGER NOT NULL DEFAULT 6,
+      monitor_enabled INTEGER NOT NULL DEFAULT 0,
+      monitor_targets_json TEXT NOT NULL DEFAULT '[]',
       enabled INTEGER NOT NULL DEFAULT 1,
       created_at TEXT DEFAULT '',
       updated_at TEXT DEFAULT ''
@@ -737,6 +740,9 @@ export function initDatabase() {
       status_code INTEGER NOT NULL DEFAULT 0,
       error TEXT NOT NULL DEFAULT '',
       response_body TEXT NOT NULL DEFAULT '',
+      category TEXT NOT NULL DEFAULT '',
+      object_id TEXT NOT NULL DEFAULT '',
+      object_name TEXT NOT NULL DEFAULT '',
       at TEXT NOT NULL DEFAULT ''
     );
     CREATE INDEX IF NOT EXISTS idx_notify_deliveries_hook ON notify_deliveries(hook_id, at DESC);
@@ -936,6 +942,8 @@ export function initDatabase() {
   // 智能随机 / 用户级插件歌单(2026-12-21):老库补列/补表/回填 last_active_at、
   // 推荐池唯一键迁移、补索引;逻辑与 studyColumns 同模式(本文件不放 ad-hoc 迁移)。
   ensureSmartShuffleColumns(sqlite);
+  // 通知与监控扩展列(老库补列,幂等)
+  ensureNotifyMonitorColumns(sqlite);
   // 学习相关索引必须在 ensureStudyColumns 补完 kind/source_id/rel_dir 之后创建:
   // 老库升级时上面 CREATE TABLE 不会新增列,提前建索引会直接 SQLITE_ERROR 启动崩溃。
   sqlite.exec(`

@@ -41,6 +41,7 @@
         <el-menu-item v-if="authStore.isAdmin" index="/admin/plugins" @mouseenter="prefetchRoute('/admin/plugins')"><MfIcon name="Cable" /><template #title>{{ t('layout.pluginManage') }}</template></el-menu-item>
         <el-menu-item v-if="authStore.isAdmin" index="/admin/sources" @mouseenter="prefetchRoute('/admin/sources')"><MfIcon name="FolderOpen" /><template #title>{{ t('layout.mediaSources') }}</template></el-menu-item>
         <el-menu-item v-if="authStore.isAdmin" index="/admin/fetch" @mouseenter="prefetchRoute('/admin/fetch')"><MfIcon name="Download" /><template #title>{{ t('layout.fetchManage') }}</template></el-menu-item>
+        <el-menu-item v-if="authStore.isAdmin" index="/admin/notify" @mouseenter="prefetchRoute('/admin/notify')"><MfIcon name="Bell" /><template #title>{{ t('layout.notifyManage') }}</template></el-menu-item>
         <el-menu-item v-if="authStore.isAdmin" index="/admin/users" @mouseenter="prefetchRoute('/admin/users')"><MfIcon name="User" /><template #title>{{ t('layout.userManage') }}</template></el-menu-item>
         <el-menu-item index="/settings" @mouseenter="prefetchRoute('/settings')"><MfIcon name="Settings" /><template #title>{{ t('layout.systemSettings') }}</template></el-menu-item>
       </el-menu>
@@ -532,6 +533,7 @@ const routePrefetchers: Record<string, () => Promise<unknown>> = {
   "/admin/plugins": () => import("@/views/admin/Plugins/index.vue"),
   "/admin/sources": () => import("@/views/admin/Sources/index.vue"),
   "/admin/fetch": () => import("@/views/admin/Fetch/index.vue"),
+  "/admin/notify": () => import("@/views/admin/Notify/index.vue"),
   "/admin/users": () => import("@/views/admin/Users/index.vue"),
 };
 const prefetchedRoutes = new Set<string>();

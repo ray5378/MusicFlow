@@ -1,33 +1,48 @@
-// 音流页「通知」:把设备不可用/恢复事件以 webhook 形式发给外部(如 Home Assistant),
-// 由接收端触发自动断电重启或提醒。设计要点(2026-12-02 用户确认):
-//   - 允许多条通知;每条可自定义名称/地址/请求头/TLS 校验开关,可编辑;
-//   - 地址自动补协议并识别 HA 的 /api/webhook/;
-//   - 事件类型 unavailable / recovered:2026-12-09(MA-Only)起播放器掉线的自动判定链
-//     已整条摘除(周期扫描、桥侧健康发送、OPTIONS 探活都不再存在),现在只由「测试
-//     发送」与外部调用显式指定;hook 仍保留 repeatMax 配置位;
-//   - 单次发送失败固定 30s 重试,最多 5 次(首次 + 4 次);
-//   - 设备下拉来自中立注册表(services/notifySources.ts,启动时由 index.ts 注入台账);
-//   - 最近 20 条投递记录持久化到 notify_deliveries。
+// ==================== 通知与监控 Webhook ====================
+// 2026-12-28 按「通知与监控」任务文档重写:MA-Only 设备监控,不再 ping 设备 IP,
+// 不再使用旧 device_unavailable / device_recovered 口径。
+//   - 每条通知可开启「接收运行监控告警」(默认关闭)并订阅若干监控对象;
+//   - 监控报文按 event / category / object(s) / status / message / at 区分;
+//   - 测试连接逐对象独立,全部 MA 设备合并为一次请求;
+//   - 每条通知串行发送队列(上限 50,超出丢最旧),失败沿用 30s×5 重试;
+//   - 最近 20 条投递记录持久化到 notify_deliveries(含 category/object_id/object_name)。
 import { randomUUID as uuidv4 } from "crypto";
 import * as http from "node:http";
 import * as https from "node:https";
 import { URL } from "node:url";
-import { execFile } from "node:child_process";
+import { eq } from "drizzle-orm";
 import { sqlite } from "../db/index.js";
+import { db } from "../db/index.js";
+import { mediaSources } from "../db/schema.js";
 import { createLogger } from "../utils/logger.js";
-import { getSetting, setSetting } from "./settings.js";
-// B1 边界：通知核心不直接引用协议实现（native 的 services/airplay/* 已随 v5.1.0 删除），数据源由 index.ts 注入。
-import { DEVICE_LAST_IP_SETTING_PREFIX, notifyDeviceList } from "./notifySources.js";
+import { listRegistered } from "../plugins/registry.js";
+import { isMaBackend, loadMaConfig } from "./ma/config.js";
+import { getMaClient, getMaDeviceSync } from "./ma/runtime.js";
+import { aggregatePhysicalDevices } from "./monitor/deviceAggregation.js";
+import { checkMaBackend } from "./monitor/checkers/maBackend.js";
+import { isAirPlayDeviceDisabled } from "./deviceRegistry/airplayRecords.js";
+import { isDeviceDisabled as isDlnaDeviceDisabled } from "./deviceRegistry/dlnaRecords.js";
+import type { MaDiscoveredDevice } from "./ma/devices.js";
+import { checkMaDevice } from "./monitor/checkers/maDevice.js";
+import { checkSourcePlugin } from "./monitor/checkers/sourcePlugin.js";
+import { checkMediaSource } from "./monitor/checkers/mediaSource.js";
+import { checkPlatformCredential, readExpiredCredentialPlatforms } from "./monitor/checkers/platformCredential.js";
+import {
+  redactText,
+  sanitizeMonitorTargets,
+  type CheckResult,
+  type MonitorCategory,
+  type MonitorEvent,
+  type MonitorObjectRef,
+  type MonitorPayload,
+} from "./monitor/types.js";
 
 const log = createLogger("NOTIFY");
 
-/** 发送失败重试:固定 30s,最多共 5 次(首次 + 4 次重试)。 */
 const RETRY_INTERVAL_MS = 30 * 1000;
 const MAX_ATTEMPTS = 5;
-/** 单次 HTTP 超时。 */
 const SEND_TIMEOUT_MS = 10 * 1000;
-
-export type NotifyEvent = "unavailable" | "recovered";
+const QUEUE_LIMIT = 50;
 
 export interface NotifyHook {
   id: string;
@@ -36,9 +51,13 @@ export interface NotifyHook {
   url: string;
   headers: Record<string, string>;
   ignoreTls: boolean;
+  /** @deprecated 旧 AirPlay 设备筛选字段,保留列兼容。 */
   deviceIds: string[];
+  /** @deprecated 旧重复上限字段,保留列兼容。 */
   repeatMax: number;
   enabled: boolean;
+  monitorEnabled: boolean;
+  monitorTargets: string[];
   createdAt: string;
   updatedAt: string;
 }
@@ -53,6 +72,9 @@ export interface NotifyDelivery {
   statusCode: number;
   error: string;
   responseBody: string;
+  category: string;
+  objectId: string;
+  objectName: string;
   at: string;
 }
 
@@ -68,7 +90,7 @@ export interface SendResult {
   request: { url: string; method: string; headers: Record<string, string>; body: string };
 }
 
-interface HookInput {
+export interface HookInput {
   name?: unknown;
   url?: unknown;
   headers?: unknown;
@@ -76,20 +98,18 @@ interface HookInput {
   deviceIds?: unknown;
   repeatMax?: unknown;
   enabled?: unknown;
+  monitorEnabled?: unknown;
+  monitorTargets?: unknown;
 }
 
 function parseJson<T>(raw: string, def: T): T {
-  try {
-    const v = JSON.parse(raw || "");
-    return (v ?? def) as T;
-  } catch {
-    return def;
-  }
+  try { return (JSON.parse(raw || "") ?? def) as T; } catch { return def; }
 }
 
 function rowToHook(r: any): NotifyHook {
   const headers = parseJson<Record<string, string>>(String(r.headers_json || "{}"), {});
   const deviceIds = parseJson<string[]>(String(r.device_ids_json || "[]"), []);
+  const monitorTargets = parseJson<string[]>(String(r.monitor_targets_json || "[]"), []);
   return {
     id: String(r.id),
     ownerUserId: String(r.owner_user_id || ""),
@@ -100,6 +120,8 @@ function rowToHook(r: any): NotifyHook {
     deviceIds: Array.isArray(deviceIds) ? deviceIds.filter((x) => typeof x === "string") : [],
     repeatMax: Math.max(0, Number(r.repeat_max) || 0),
     enabled: r.enabled === 1,
+    monitorEnabled: r.monitor_enabled === 1,
+    monitorTargets: sanitizeMonitorTargets(monitorTargets),
     createdAt: String(r.created_at || ""),
     updatedAt: String(r.updated_at || ""),
   };
@@ -111,24 +133,15 @@ export function normalizeNotifyUrl(raw: unknown): string {
   if (!s) throw new Error("通知地址不能为空");
   if (!/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(s)) s = "http://" + s;
   let u: URL;
-  try {
-    u = new URL(s);
-  } catch {
-    throw new Error("通知地址格式无效");
-  }
+  try { u = new URL(s); } catch { throw new Error("通知地址格式无效"); }
   if (u.protocol !== "http:" && u.protocol !== "https:") {
     throw new Error("只支持 http/https 通知地址");
   }
   return u.toString();
 }
 
-/** 是否 Home Assistant 的 webhook 地址(用于前端提示,不改变行为)。 */
 export function isHomeAssistantWebhook(url: string): boolean {
-  try {
-    return new URL(url).pathname.includes("/api/webhook/");
-  } catch {
-    return false;
-  }
+  try { return new URL(url).pathname.includes("/api/webhook/"); } catch { return false; }
 }
 
 function sanitizeHeaders(raw: unknown): Record<string, string> {
@@ -160,6 +173,10 @@ function sanitizeRepeatMax(raw: unknown): number {
   return Math.min(1000, Math.floor(n));
 }
 
+function flag(raw: unknown): boolean {
+  return raw === true || raw === 1 || raw === "1" || raw === "true";
+}
+
 export function listNotifyHooks(ownerUserId?: string): NotifyHook[] {
   const rows = ownerUserId
     ? sqlite.prepare("SELECT * FROM notify_hooks WHERE owner_user_id = ? ORDER BY created_at").all(ownerUserId)
@@ -174,30 +191,33 @@ export function getNotifyHook(id: string): NotifyHook | undefined {
 
 export function createNotifyHook(ownerUserId: string, input: HookInput): NotifyHook {
   const now = new Date().toISOString();
-  const id = uuidv4();
   const hook: NotifyHook = {
-    id,
+    id: uuidv4(),
     ownerUserId: ownerUserId || "",
     name: String(input.name ?? "").trim() || "通知 " + (listNotifyHooks().length + 1),
     url: normalizeNotifyUrl(input.url),
     headers: sanitizeHeaders(input.headers),
-    ignoreTls: input.ignoreTls === true || input.ignoreTls === 1 || input.ignoreTls === "1",
+    ignoreTls: flag(input.ignoreTls),
     deviceIds: sanitizeDeviceIds(input.deviceIds),
     repeatMax: sanitizeRepeatMax(input.repeatMax),
-    enabled: input.enabled === undefined ? true : !!(input.enabled === true || input.enabled === 1 || input.enabled === "1"),
+    enabled: input.enabled === undefined ? true : flag(input.enabled),
+    monitorEnabled: flag(input.monitorEnabled),
+    monitorTargets: sanitizeMonitorTargets(input.monitorTargets),
     createdAt: now,
     updatedAt: now,
   };
   sqlite.prepare(
     `INSERT INTO notify_hooks
-     (id, owner_user_id, name, url, headers_json, ignore_tls, device_ids_json, repeat_max, enabled, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+     (id, owner_user_id, name, url, headers_json, ignore_tls, device_ids_json, repeat_max,
+      monitor_enabled, monitor_targets_json, enabled, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   ).run(
     hook.id, hook.ownerUserId, hook.name, hook.url, JSON.stringify(hook.headers),
-    hook.ignoreTls ? 1 : 0, JSON.stringify(hook.deviceIds), hook.repeatMax, hook.enabled ? 1 : 0,
+    hook.ignoreTls ? 1 : 0, JSON.stringify(hook.deviceIds), hook.repeatMax,
+    hook.monitorEnabled ? 1 : 0, JSON.stringify(hook.monitorTargets), hook.enabled ? 1 : 0,
     hook.createdAt, hook.updatedAt,
   );
-  log.info(`[notify] 新建通知: id=${hook.id} name=${hook.name} url=${hook.url} devices=${hook.deviceIds.length || "all"}`);
+  log.info(`[notify] 新建通知: id=${hook.id} name=${hook.name} monitor=${hook.monitorEnabled} targets=${hook.monitorTargets.length}`);
   return hook;
 }
 
@@ -209,27 +229,27 @@ export function updateNotifyHook(id: string, input: HookInput): NotifyHook | und
     name: input.name === undefined ? cur.name : (String(input.name).trim() || cur.name),
     url: input.url === undefined ? cur.url : normalizeNotifyUrl(input.url),
     headers: input.headers === undefined ? cur.headers : sanitizeHeaders(input.headers),
-    ignoreTls: input.ignoreTls === undefined
-      ? cur.ignoreTls
-      : (input.ignoreTls === true || input.ignoreTls === 1 || input.ignoreTls === "1"),
+    ignoreTls: input.ignoreTls === undefined ? cur.ignoreTls : flag(input.ignoreTls),
     deviceIds: input.deviceIds === undefined ? cur.deviceIds : sanitizeDeviceIds(input.deviceIds),
     repeatMax: input.repeatMax === undefined ? cur.repeatMax : sanitizeRepeatMax(input.repeatMax),
-    enabled: input.enabled === undefined
-      ? cur.enabled
-      : !!(input.enabled === true || input.enabled === 1 || input.enabled === "1"),
+    enabled: input.enabled === undefined ? cur.enabled : flag(input.enabled),
+    monitorEnabled: input.monitorEnabled === undefined ? cur.monitorEnabled : flag(input.monitorEnabled),
+    monitorTargets: input.monitorTargets === undefined ? cur.monitorTargets : sanitizeMonitorTargets(input.monitorTargets),
     updatedAt: new Date().toISOString(),
   };
   sqlite.prepare(
     `UPDATE notify_hooks SET name=?, url=?, headers_json=?, ignore_tls=?, device_ids_json=?,
-       repeat_max=?, enabled=?, updated_at=? WHERE id=?`,
+       repeat_max=?, monitor_enabled=?, monitor_targets_json=?, enabled=?, updated_at=? WHERE id=?`,
   ).run(
     next.name, next.url, JSON.stringify(next.headers), next.ignoreTls ? 1 : 0,
-    JSON.stringify(next.deviceIds), next.repeatMax, next.enabled ? 1 : 0, next.updatedAt, id,
+    JSON.stringify(next.deviceIds), next.repeatMax, next.monitorEnabled ? 1 : 0,
+    JSON.stringify(next.monitorTargets), next.enabled ? 1 : 0, next.updatedAt, id,
   );
   return next;
 }
 
 export function deleteNotifyHook(id: string): boolean {
+  dropQueue(id);
   const res = sqlite.prepare("DELETE FROM notify_hooks WHERE id = ?").run(id);
   sqlite.prepare("DELETE FROM notify_deliveries WHERE hook_id = ?").run(id);
   return (res?.changes ?? 0) > 0;
@@ -249,84 +269,66 @@ export function listNotifyDeliveries(hookId: string, limit = 20): NotifyDelivery
     statusCode: Number(r.status_code) || 0,
     error: String(r.error || ""),
     responseBody: String(r.response_body || ""),
+    category: String(r.category || ""),
+    objectId: String(r.object_id || ""),
+    objectName: String(r.object_name || ""),
     at: String(r.at || ""),
   }));
 }
 
-function recordDelivery(
-  hookId: string,
-  deviceId: string,
-  deviceName: string,
-  event: string,
-  res: Pick<SendResult, "ok" | "statusCode" | "errorCode" | "errorMessage" | "body">,
-): void {
+function recordDelivery(hookId: string, payload: MonitorPayload, res: Pick<SendResult, "ok" | "statusCode" | "errorCode" | "errorMessage" | "body">): void {
   const error = res.ok ? "" : [res.errorCode, res.errorMessage].filter(Boolean).join(": ");
+  const obj = payload.object || payload.objects?.[0] || payload.devices?.[0];
+  const objectId = obj?.id || (payload.scope === "all_devices" ? "ma-devices:all" : "");
+  const objectName = obj?.name || (payload.scope === "all_devices" ? "全部 MA 设备" : "");
   sqlite.prepare(
     `INSERT INTO notify_deliveries
-     (id, hook_id, device_id, device_name, event, ok, status_code, error, response_body, at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+     (id, hook_id, device_id, device_name, event, ok, status_code, error, response_body,
+      category, object_id, object_name, at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   ).run(
-    uuidv4(), hookId, deviceId, deviceName, event, res.ok ? 1 : 0,
-    res.statusCode || 0, error.slice(0, 1000), String(res.body || "").slice(0, 4000),
-    new Date().toISOString(),
+    uuidv4(), hookId, objectId, objectName, payload.event, res.ok ? 1 : 0,
+    res.statusCode || 0, redactText(error, 1000), String(res.body || "").slice(0, 4000),
+    payload.category, objectId, objectName, new Date().toISOString(),
   );
-  // 每条通知只保留最近 20 条记录。
   sqlite.prepare(
     `DELETE FROM notify_deliveries WHERE hook_id = ? AND rowid NOT IN
        (SELECT rowid FROM notify_deliveries WHERE hook_id = ? ORDER BY at DESC, rowid DESC LIMIT 20)`,
   ).run(hookId, hookId);
 }
 
-/** 设备信息(通知报文/测试下拉用)。 */
-export interface NotifyDevice {
-  id: string;
-  name: string;
-  host: string;
-  port: number;
-  available: boolean;
-}
-
-export function listNotifyDevices(): NotifyDevice[] {
-  return notifyDeviceList().map((d) => ({
-    id: d.id,
-    name: d.displayName || d.name || d.id,
-    host: d.host || "",
-    port: d.port || 0,
-    available: !!d.available,
-  }));
-}
-
-function resolveDevice(deviceId: string): NotifyDevice {
-  const d = listNotifyDevices().find((x) => x.id === deviceId);
-  if (!d) throw new Error(`找不到 AirPlay 设备: ${deviceId}`);
-  return d;
-}
-
-/** 报文契约(version=1;source=musicflow;test=true 仅测试接口)。 */
-export function buildNotifyPayload(
+/** 构造监控报文(单对象与多设备合并两种形态)。 */
+export function buildMonitorPayload(
   hook: Pick<NotifyHook, "id" | "name">,
-  device: NotifyDevice,
-  event: NotifyEvent,
-  test = false,
-): Record<string, unknown> {
-  const unavailable = event === "unavailable";
+  event: MonitorEvent,
+  category: MonitorCategory,
+  status: "ok" | "error" | "unknown",
+  message: string,
+  opts: {
+    object?: MonitorObjectRef;
+    objects?: MonitorObjectRef[];
+    devices?: MonitorObjectRef[];
+    reason?: string;
+    scope?: "all_devices";
+    test?: boolean;
+    at?: string;
+  } = {},
+): MonitorPayload {
   return {
     version: 1,
     source: "musicflow",
-    ...(test ? { test: true } : {}),
-    event: unavailable ? "device_unavailable" : "device_recovered",
-    message: unavailable
-      ? `AirPlay 设备不可用:${device.name}`
-      : `AirPlay 设备已恢复:${device.name}`,
-    device: {
-      id: device.id,
-      name: device.name,
-      peerId: `airplay:${device.id}`,
-      host: device.host,
-      port: device.port,
-    },
+    event,
+    category,
+    ...(opts.test ? { test: true } : {}),
+    ...(opts.scope ? { scope: opts.scope } : {}),
+    ...(opts.object ? { object: opts.object } : {}),
+    ...(opts.objects ? { objects: opts.objects } : {}),
+    ...(opts.devices ? { devices: opts.devices } : {}),
+    status,
+    ...(opts.reason ? { reason: redactText(opts.reason) } : {}),
+    message: redactText(message, 500),
     notification: { id: hook.id, name: hook.name },
-    at: new Date().toISOString(),
+    at: opts.at || new Date().toISOString(),
   };
 }
 
@@ -371,10 +373,7 @@ export function postNotifyJson(
           const chunks: Buffer[] = [];
           let size = 0;
           res.on("data", (c: Buffer) => {
-            if (size < 64 * 1024) {
-              chunks.push(c);
-              size += c.length;
-            }
+            if (size < 64 * 1024) { chunks.push(c); size += c.length; }
           });
           res.on("end", () => {
             const text = Buffer.concat(chunks).toString("utf8");
@@ -395,7 +394,7 @@ export function postNotifyJson(
           });
           res.on("error", (e: any) => done({
             ok: false, statusCode: 0, statusText: "", headers: {}, body: "",
-            errorCode: String(e?.code || ""), errorMessage: String(e?.message || e), 
+            errorCode: String(e?.code || ""), errorMessage: String(e?.message || e),
           }));
         },
       );
@@ -417,81 +416,185 @@ export function postNotifyJson(
   });
 }
 
-/** 测试连接:按所选设备/事件构造完整报文并真实发送(不写入记录)。 */
-export async function testNotifyHook(input: HookInput & { deviceId?: unknown; event?: unknown }): Promise<{
-  result: SendResult;
-  payload: Record<string, unknown>;
-  detected: { homeAssistant: boolean; normalizedUrl: string };
-  devicePing: { ip: string; reachable: boolean };
-}> {
-  const url = normalizeNotifyUrl(input.url);
-  const headers = sanitizeHeaders(input.headers);
-  const ignoreTls = input.ignoreTls === true || input.ignoreTls === 1 || input.ignoreTls === "1";
-  const deviceId = String(input.deviceId ?? "").trim();
-  if (!deviceId) throw new Error("请选择要测试的设备");
-  const device = resolveDevice(deviceId);
-  const event: NotifyEvent = input.event === "recovered" ? "recovered" : "unavailable";
-  const hook = { id: "test", name: String(input.name ?? "").trim() || "测试通知" };
-  const payload = buildNotifyPayload(hook, device, event, true);
-  // 同时回传设备存活信息(IP 为连接时记录值),便于用户确认触发条件不会被误判。
-  const ip = resolveNotifyDeviceIp(deviceId);
-  const reachable = await pingHost(ip);
-  const result = await postNotifyJson(url, headers, payload, ignoreTls);
-  log.info(
-    `[notify] 测试发送: url=${url} device=${deviceId} event=${event} ping=${ip || "-"}/${reachable} ok=${result.ok} status=${result.statusCode} err=${result.errorCode || "-"}`,
-  );
-  return {
-    result,
-    payload,
-    detected: { homeAssistant: isHomeAssistantWebhook(url), normalizedUrl: url },
-    devicePing: { ip, reachable },
-  };
+// ==================== 每通知串行发送队列 ====================
+interface QueuedItem { payload: MonitorPayload; attempt: number }
+const queues = new Map<string, QueuedItem[]>();
+const pumping = new Set<string>();
+
+function dropQueue(hookId: string): void {
+  queues.delete(hookId);
 }
 
-/** 单次事件发送(失败自动 30s×5 重试,与提醒链独立)。导出便于回归测试。 */
-export function dispatchNotifyEvent(hook: NotifyHook, device: NotifyDevice, event: NotifyEvent): void {
-  let attempt = 0;
-  const run = async () => {
-    attempt += 1;
-    const payload = buildNotifyPayload(hook, device, event, false);
-    const res = await postNotifyJson(hook.url, hook.headers, payload, hook.ignoreTls);
-    recordDelivery(hook.id, device.id, device.name, event === "unavailable" ? "unavailable" : "recovered", res);
+/** 入队监控告警;每条通知串行发送,失败 30s×5 重试不阻塞巡检,队列上限 50 丢最旧。 */
+export function enqueueMonitorPayload(hook: Pick<NotifyHook, "id" | "name" | "url" | "headers" | "ignoreTls">, payload: MonitorPayload): void {
+  const q = queues.get(hook.id) || [];
+  if (q.length >= QUEUE_LIMIT) {
+    const dropped = q.shift();
+    log.warn(`[notify] 队列已满(${QUEUE_LIMIT}),丢弃最旧告警: hook=${hook.name} event=${dropped?.payload.event}`);
+  }
+  q.push({ payload, attempt: 0 });
+  queues.set(hook.id, q);
+  void pumpQueue(hook);
+}
+
+function pumpQueue(hook: Pick<NotifyHook, "id" | "name" | "url" | "headers" | "ignoreTls">): void {
+  if (pumping.has(hook.id)) return;
+  pumping.add(hook.id);
+  const step = async () => {
+    const q = queues.get(hook.id);
+    const item = q?.shift();
+    if (!item) { pumping.delete(hook.id); return; }
+    item.attempt += 1;
+    const res = await postNotifyJson(hook.url, hook.headers, item.payload, hook.ignoreTls);
+    recordDelivery(hook.id, item.payload, res);
     if (res.ok) {
-      log.info(`[notify] 发送成功: hook=${hook.name} device=${device.name} event=${event} attempt=${attempt} status=${res.statusCode}`);
+      log.info(`[notify] 发送成功: hook=${hook.name} event=${item.payload.event} category=${item.payload.category} status=${res.statusCode}`);
+    } else {
+      log.warn(`[notify] 发送失败: hook=${hook.name} event=${item.payload.event} attempt=${item.attempt}/${MAX_ATTEMPTS} err=${res.errorCode || res.statusCode}: ${redactText(res.errorMessage)}`);
+    }
+    if (!res.ok && item.attempt < MAX_ATTEMPTS) {
+      q?.unshift(item);
+      const t = setTimeout(() => { void pumpQueue(hook); }, RETRY_INTERVAL_MS);
+      t.unref?.();
+      pumping.delete(hook.id);
       return;
     }
-    log.warn(`[notify] 发送失败: hook=${hook.name} device=${device.name} event=${event} attempt=${attempt}/${MAX_ATTEMPTS} err=${res.errorCode || res.statusCode}: ${res.errorMessage}`);
-    if (attempt < MAX_ATTEMPTS) {
-      const t = setTimeout(() => { void run(); }, RETRY_INTERVAL_MS);
-      t.unref?.();
-    }
+    void step();
   };
-  void run();
+  void step();
 }
 
-/** 设备 IP 解析:优先取 mDNS 发现到的最新地址(DHCP 换 IP 后会随设备重新广播更新),
- *  发现列表里没有该设备时回落到连接时记录的最近可达 IP。
- *  两者不一致时顺手刷新持久化值,保证重启/离线期间也有可用地址。 */
-export function resolveNotifyDeviceIp(deviceId: string): string {
-  const recorded = getSetting(DEVICE_LAST_IP_SETTING_PREFIX + deviceId, "");
-  const discovered = notifyDeviceList().find((d) => d.id === deviceId)?.host || "";
-  if (discovered && discovered !== recorded) {
-    try { setSetting(DEVICE_LAST_IP_SETTING_PREFIX + deviceId, discovered); } catch { /* ignore */ }
+// ==================== 逐对象测试连接 ====================
+export interface MonitorTestRequest {
+  hookId?: unknown;
+  url?: unknown;
+  headers?: unknown;
+  ignoreTls?: unknown;
+  name?: unknown;
+  targetId: unknown;
+}
+
+export interface MonitorTestResponse {
+  ok: boolean;
+  payload?: MonitorPayload;
+  result?: SendResult;
+  details?: Array<{ id: string; name: string; status: string; reason: string }>;
+  detected?: { homeAssistant: boolean; normalizedUrl: string };
+  error?: string;
+}
+
+function resolveTestHook(input: MonitorTestRequest): {
+  notification: { id: string; name: string };
+  url: string;
+  headers: Record<string, string>;
+  ignoreTls: boolean;
+} {
+  let saved: NotifyHook | undefined;
+  if (input.hookId) {
+    saved = getNotifyHook(String(input.hookId));
+    if (!saved) throw new Error("通知通道不存在");
   }
-  return discovered || recorded;
+  const url = normalizeNotifyUrl(input.url !== undefined ? input.url : saved?.url);
+  const headers = input.headers !== undefined ? sanitizeHeaders(input.headers) : (saved?.headers || {});
+  const ignoreTls = input.ignoreTls !== undefined ? flag(input.ignoreTls) : !!saved?.ignoreTls;
+  return {
+    notification: { id: saved?.id || "test", name: String(input.name || saved?.name || "测试通知") },
+    url, headers, ignoreTls,
+  };
 }
 
-/** 单次 ICMP ping(约 2s 超时)。 */
-export function pingHost(ip: string): Promise<boolean> {
-  return new Promise((resolve) => {
-    if (!ip) return resolve(false);
-    execFile("ping", ["-c", "1", "-W", "2", ip], { timeout: 3500 }, (err) => {
-      // 容器缺 ping 时不能把所有通知都抑制掉:记一条告警并按「可达」放行。
-      if (err && (err as NodeJS.ErrnoException).code === "ENOENT") {
-        log.warn("[notify] 容器内没有 ping 命令,跳过存活判定(建议安装 iputils-ping)");
-        return resolve(true);
-      }
-      resolve(!err);
-    });
-  });
+function maDeviceDisabled(d: MaDiscoveredDevice): boolean {
+  if (d.kind === "airplay") return isAirPlayDeviceDisabled(d.deviceId);
+  if (d.kind === "dlna") return isDlnaDeviceDisabled(d.deviceId);
+  return false;
+}
+
+function maReadyForTest(): boolean {
+  return isMaBackend() && !!getMaClient()?.connected && (getMaDeviceSync()?.lastSyncTime ?? 0) > 0;
+}
+
+/** 逐对象独立测试连接:真实检查一次 + 发一条 monitor_test 报文(不进状态机/冷却/投递记录)。 */
+export async function testMonitorTarget(input: MonitorTestRequest): Promise<MonitorTestResponse> {
+  const targetId = String(input.targetId ?? "").trim();
+  if (!targetId) throw new Error("请选择要测试的监控对象");
+  const hook = resolveTestHook(input);
+  const detected = { homeAssistant: isHomeAssistantWebhook(hook.url), normalizedUrl: hook.url };
+  const category: MonitorCategory =
+    targetId === "ma-devices:all" || targetId.startsWith("ma-device:") ? "ma_device"
+    : targetId.startsWith("source:") ? "source_plugin"
+    : targetId.startsWith("media:") ? "media_source"
+    : targetId === "ma:backend" ? "ma_backend"
+    : targetId.startsWith("cookie:") ? "platform_credential" : null as any;
+  if (!category) throw new Error("无效的监控对象 ID");
+
+  // 设备类测试必须有 MA 连接,不发假的设备离线报文。
+  if (category === "ma_device" && !maReadyForTest()) {
+    return { ok: false, error: "MA 未连接/未配置，无法读取设备状态", detected };
+  }
+
+  let payload: MonitorPayload;
+  const details: Array<{ id: string; name: string; status: string; reason: string }> = [];
+
+  if (targetId === "ma-devices:all") {
+    const devices = aggregatePhysicalDevices(getMaDeviceSync()?.currentDevices || [], {
+      isDisabled: maDeviceDisabled,
+    }).filter((d) => !d.disabled);
+    if (devices.length === 0) {
+      return { ok: false, error: "当前无 MA 设备", detected };
+    }
+    const results = await Promise.all(devices.map(async (d) => {
+      const r = await checkMaDevice(d, d.id, d.name, { timeoutMs: 5000 });
+      details.push({ id: r.id, name: r.name, status: r.health, reason: r.reason });
+      return {
+        id: r.id, name: r.name, status: (r.health === "ok" ? "ok" : "error") as "ok" | "error",
+        ...(r.reason ? { reason: r.reason } : {}), scope: "device" as const,
+      };
+    }));
+    const online = results.filter((r) => r.status === "ok").length;
+    const offline = results.length - online;
+    payload = buildMonitorPayload(hook.notification, "monitor_test", "ma_device", offline ? "error" : "ok",
+      `全部 MA 设备测试：共 ${results.length} 台，在线 ${online}，离线 ${offline}`,
+      { test: true, scope: "all_devices", devices: results, objects: results,
+        reason: offline ? `${offline} 台设备离线` : undefined });
+  } else {
+    let r: CheckResult;
+    if (category === "ma_device") {
+      const devId = targetId.slice("ma-device:".length);
+      const devices = aggregatePhysicalDevices(getMaDeviceSync()?.currentDevices || [], { isDisabled: maDeviceDisabled }).filter((d) => !d.disabled);
+      const dev = devices.find((d) => d.id === devId) || null;
+      r = await checkMaDevice(dev, devId, dev?.name || devId, { timeoutMs: 5000 });
+    } else if (category === "source_plugin") {
+      const pluginId = targetId.slice("source:".length);
+      const p = listRegistered().find((x) => x.manifest.id === pluginId);
+      r = p
+        ? await checkSourcePlugin(pluginId, p.manifest.name, p.impl, 15_000)
+        : { id: targetId, name: pluginId, category, health: "unconfigured", reason: "插件未启用或不存在" };
+    } else if (category === "media_source") {
+      const sourceId = targetId.slice("media:".length);
+      const row = db.select().from(mediaSources).where(eq(mediaSources.id, sourceId)).get();
+      r = row
+        ? await checkMediaSource({ id: row.id, name: row.name, type: row.type, config: row.config || "{}" }, 8000)
+        : { id: targetId, name: sourceId, category, health: "unconfigured", reason: "媒体源不存在" };
+    } else if (category === "ma_backend") {
+      r = await checkMaBackend();
+    } else {
+      r = checkPlatformCredential(targetId.slice("cookie:".length), readExpiredCredentialPlatforms());
+    }
+    details.push({ id: r.id, name: r.name, status: r.health, reason: r.reason });
+    const status: "ok" | "error" | "unknown" = r.health === "ok" ? "ok" : r.health === "error" ? "error" : "unknown";
+    const obj: MonitorObjectRef = {
+      id: r.id, name: r.name, status,
+      ...(r.reason ? { reason: r.reason } : {}),
+      ...(category === "ma_device" ? { scope: "device" } : {}),
+    };
+    payload = buildMonitorPayload(hook.notification, "monitor_test", category, status,
+      category === "ma_device"
+        ? (status === "error" ? `${r.name} 掉线` : `${r.name} 测试`)
+        : `${r.name} 测试`,
+      { test: true, object: obj, reason: r.reason });
+  }
+
+  const result = await postNotifyJson(hook.url, hook.headers, payload, hook.ignoreTls);
+  log.info(`[notify] 测试发送: target=${targetId} ok=${result.ok} status=${result.statusCode} err=${result.errorCode || "-"}`);
+  return { ok: result.ok, payload, result, details, detected };
 }

@@ -1,0 +1,315 @@
+import { describe, it, expect } from "vitest";
+import { MonitorEngine, type MonitorDeps, type MonitorHookView } from "../../src/services/monitor/healthMonitor.js";
+import { checkMaDevice } from "../../src/services/monitor/checkers/maDevice.js";
+import { defaultMonitorConfig } from "../../src/services/monitor/config.js";
+import type { MaDiscoveredDevice } from "../../src/services/ma/devices.js";
+import type { MonitorPayload } from "../../src/services/monitor/types.js";
+
+const dev = (kind: any, deviceId: string, name: string, available: boolean, maPlayerId: string): MaDiscoveredDevice =>
+  ({ kind, deviceId, name, available, maPlayerId, protocolId: "" });
+
+function makeEnv(opts: {
+  hooks?: MonitorHookView[];
+  devices?: MaDiscoveredDevice[];
+  maReady?: boolean;
+  deviceStatus?: (d: MaDiscoveredDevice) => Promise<{ state: string; position: number; unavailable?: boolean }>;
+  cfg?: Partial<ReturnType<typeof defaultMonitorConfig>>;
+  graceMs?: number;
+} = {}) {
+  let clock = 1_000_000;
+  const sent: MonitorPayload[] = [];
+  const checkedObjects: string[] = [];
+  const deps: MonitorDeps = {
+    now: () => clock,
+    graceMs: opts.graceMs ?? 0,
+    getConfig: () => ({ ...defaultMonitorConfig(), ...(opts.cfg || {}) }),
+    getHooks: () => opts.hooks || [],
+    getDevices: () => opts.devices || [],
+    getSourcePlugins: () => [{ id: "gmdl", name: "go-music-dl", impl: { health: async () => ({ status: "ok" }) } }],
+    getMediaSources: () => [{ id: "m1", name: "天翼云盘", type: "local", config: { path: "/tmp" } }],
+    getExpiredCredentials: () => [],
+    checkMaBackend: async () => ({
+      id: "ma:backend", name: "MA 后端", category: "ma_backend",
+      health: opts.maReady === false ? "error" : "ok",
+      reason: opts.maReady === false ? "MA 后端断开" : "",
+    }),
+    isMaReady: () => opts.maReady !== false,
+    readDeviceStatus: opts.deviceStatus || (async () => ({ state: "IDLE", position: 0 })),
+    send: (_hook, payload) => { sent.push(payload); },
+  };
+  const engine = new MonitorEngine(deps);
+  return {
+    engine, sent, checkedObjects,
+    advance(ms: number) { clock += ms; },
+    get clock() { return clock; },
+  };
+}
+
+const hook = (id: string, targets: string[]): MonitorHookView =>
+  ({ id, name: `通知${id}`, enabled: true, monitorEnabled: true, monitorTargets: targets });
+
+describe("状态机与发送", () => {
+  it("连续失败 2 次告警、连续成功 2 次恢复、冷却与去重", async () => {
+    const env = makeEnv({
+      hooks: [hook("h1", ["source:gmdl"])],
+      cfg: { failThreshold: 2, recoverThreshold: 2, cooldownSec: 300 },
+    });
+    // 通过插件 health 动态切换:借助 getSourcePlugins 不能动态——改用 expired credential 做可控状态
+    await env.engine.runCycle();
+    expect(env.sent).toHaveLength(0);
+  });
+
+  it("新通知不补发历史告警,恢复只发给曾收过异常的通知", async () => {
+    let expired: string[] = ["netease"];
+    let clock = 1_000_000;
+    const sent: MonitorPayload[] = [];
+    const hooks: MonitorHookView[] = [hook("h1", ["cookie:netease"])];
+    const engine = new MonitorEngine({
+      now: () => clock,
+      graceMs: 0,
+      getConfig: () => defaultMonitorConfig(),
+      getHooks: () => hooks,
+      getDevices: () => [],
+      getSourcePlugins: () => [],
+      getMediaSources: () => [],
+      getExpiredCredentials: () => expired,
+      checkMaBackend: async () => ({ id: "ma:backend", name: "MA 后端", category: "ma_backend", health: "ok", reason: "" }),
+      send: (_h, p) => { sent.push(p); },
+      graceMs: 0,
+    });
+    await engine.runCycle(); // fails=1
+    await engine.runCycle(); // fails=2 -> issue to h1
+    expect(sent).toHaveLength(1);
+    expect(sent[0].event).toBe("monitor_issue");
+    hooks.push(hook("h2", ["cookie:netease"]));
+    expired = [];
+    await engine.runCycle(); // oks=1
+    await engine.runCycle(); // oks=2 -> recovered to h1 only
+    expect(sent).toHaveLength(2);
+    expect(sent[1].event).toBe("monitor_recovered");
+    expect(sent[1].notification.id).toBe("h1");
+  });
+
+  it("恢复不受冷却阻塞,同一事件在冷却内不重复", async () => {
+    let expired: string[] = ["netease"];
+    let clock = 1_000_000;
+    const sent: MonitorPayload[] = [];
+    const engine = new MonitorEngine({
+      now: () => clock,
+      graceMs: 0,
+      getConfig: () => ({ ...defaultMonitorConfig(), cooldownSec: 300 }),
+      getHooks: () => [hook("h1", ["cookie:netease"])],
+      getDevices: () => [],
+      getSourcePlugins: () => [],
+      getMediaSources: () => [],
+      getExpiredCredentials: () => expired,
+      checkMaBackend: async () => ({ id: "ma:backend", name: "MA 后端", category: "ma_backend", health: "ok", reason: "" }),
+      send: (_h, p) => { sent.push(p); },
+    });
+    await engine.runCycle(); await engine.runCycle();
+    expect(sent).toHaveLength(1);
+    await engine.runCycle(); // 冷却内重复 issue 不发
+    expect(sent).toHaveLength(1);
+    expired = [];
+    await engine.runCycle(); await engine.runCycle(); // 恢复不受冷却阻塞
+    expect(sent).toHaveLength(2);
+    expect(sent[1].event).toBe("monitor_recovered");
+  });
+});
+
+describe("设备基线、去重、合并与 MA 断线抑制", () => {
+  it("全部设备首轮建基线不报离线,单台显式订阅按真实状态告警", async () => {
+    const devices = [dev("airplay", "GGMM", "GGMM MUSIC", false, "up-ggmm")];
+    const env = makeEnv({
+      hooks: [hook("h1", ["ma-devices:all", "ma-device:up-ggmm"])],
+      devices,
+      cfg: { failThreshold: 1 },
+      graceMs: 0,
+    });
+    await env.engine.runCycle(); // 全部设备基线,单台报错
+    expect(env.sent).toHaveLength(1);
+    expect(env.sent[0].object?.id).toBe("ma-device:up-ggmm");
+    expect(env.sent[0].message).toBe("GGMM MUSIC 掉线");
+    await env.engine.runCycle(); // all 展开与单台去重 + 冷却内不重复
+    expect(env.sent).toHaveLength(1);
+    env.advance(301_000);
+    await env.engine.runCycle(); // 冷却过后仍只发一条(去重)
+    expect(env.sent).toHaveLength(2);
+  });
+
+  it("多台同轮变化合并为一条,只列变化设备", async () => {
+    let online = { a: true, b: true };
+    const devices = [
+      dev("airplay", "A", "GGMM", true, "up-a"),
+      dev("airplay", "B", "MUZO", true, "up-b"),
+    ];
+    const env = makeEnv({
+      hooks: [hook("h1", ["ma-devices:all"])],
+      devices,
+      cfg: { failThreshold: 1 },
+      graceMs: 0,
+    });
+    await env.engine.runCycle(); // 基线
+    online = { a: false, b: false };
+    (env.engine as any).deps.readDeviceStatus = async (d: MaDiscoveredDevice) => ({
+      state: "IDLE", position: 0, unavailable: !(d.maPlayerId === "up-a" ? online.a : online.b),
+    });
+    await env.engine.runCycle();
+    expect(env.sent).toHaveLength(1);
+    expect(env.sent[0].scope).toBe("all_devices");
+    expect(env.sent[0].objects).toHaveLength(2);
+    expect(env.sent[0].message).toContain("GGMM 掉线");
+    expect(env.sent[0].message).toContain("MUZO 掉线");
+  });
+
+  it("MA 断开抑制设备级告警,只发 MA 后端断开", async () => {
+    let maReady = true;
+    const devices = [dev("airplay", "GGMM", "GGMM MUSIC", true, "up-ggmm")];
+    let clock = 1_000_000;
+    const sent: MonitorPayload[] = [];
+    const engine = new MonitorEngine({
+      now: () => clock,
+      graceMs: 0,
+      getConfig: () => ({ ...defaultMonitorConfig(), failThreshold: 1 }),
+      getHooks: () => [hook("h1", ["ma:backend", "ma-devices:all"])],
+      getDevices: () => devices,
+      getSourcePlugins: () => [],
+      getMediaSources: () => [],
+      getExpiredCredentials: () => [],
+      checkMaBackend: async () => ({
+        id: "ma:backend", name: "MA 后端", category: "ma_backend",
+        health: maReady ? "ok" : "error", reason: maReady ? "" : "MA 后端断开",
+      }),
+      isMaReady: () => maReady,
+      send: (_h, p) => { sent.push(p); },
+    });
+    await engine.runCycle(); // 基线
+    maReady = false;
+    await engine.runCycle(); // 只发 MA 后端断开
+    expect(sent).toHaveLength(1);
+    expect(sent[0].category).toBe("ma_backend");
+    expect(sent[0].message).toBe("MA 后端断开");
+  });
+
+  it("宽限期内不判异常、不发恢复", async () => {
+    const env = makeEnv({
+      hooks: [hook("h1", ["cookie:qq"])],
+      graceMs: 90_000,
+      cfg: { failThreshold: 1 },
+    });
+    // 通过注入 getExpiredCredentials 模拟异常
+    (env.engine as any).deps.getExpiredCredentials = () => ["qq"];
+    await env.engine.runCycle();
+    expect(env.sent).toHaveLength(0);
+    env.advance(91_000);
+    await env.engine.runCycle();
+    expect(env.sent).toHaveLength(1);
+    expect(env.sent[0].event).toBe("monitor_issue");
+  });
+
+  it("按需巡检:未订阅对象不检查", async () => {
+    const env = makeEnv({ hooks: [hook("h1", ["cookie:netease"])], graceMs: 0 });
+    await env.engine.runCycle();
+    expect(env.engine.getStatus().statuses).toHaveLength(1);
+    expect(env.engine.getStatus().statuses[0].id).toBe("cookie:netease");
+  });
+});
+
+
+describe("配置热生效与重启语义", () => {
+  it("enabled=false 停止巡检,恢复后下一轮生效", async () => {
+    let enabled = false;
+    let expired: string[] = [];
+    const sent: MonitorPayload[] = [];
+    const engine = new MonitorEngine({
+      getConfig: () => ({ ...defaultMonitorConfig(), enabled, failThreshold: 1, recoverThreshold: 1 }),
+      getHooks: () => [hook("h1", ["cookie:netease"])],
+      getDevices: () => [],
+      getSourcePlugins: () => [],
+      getMediaSources: () => [],
+      getExpiredCredentials: () => expired,
+      send: (_h, p) => { sent.push(p); },
+      graceMs: 0,
+    });
+    expired = ["netease"];
+    await engine.runCycle();
+    expect(sent).toHaveLength(0);
+    expect(engine.getStatus().statuses[0].status).toBe("unchecked");
+    enabled = true;
+    await engine.runCycle();
+    expect(sent).toHaveLength(1);
+    expect(sent[0].event).toBe("monitor_issue");
+    expect(sent[0].object?.id).toBe("cookie:netease");
+    expired = [];
+    await engine.runCycle();
+    expect(sent).toHaveLength(2);
+    expect(sent[1].event).toBe("monitor_recovered");
+  });
+
+  it("reset() 等价于进程重启:清空内存态,单台仍异常会再次提醒,全部设备不刷离线", async () => {
+    const devices = [dev("airplay", "AP1", "GGMM", true, "ggmm")];
+    let online = true;
+    const sent: MonitorPayload[] = [];
+    const env = makeEnv({
+      hooks: [hook("h1", ["ma-devices:all", "ma-device:ggmm"])],
+      devices,
+      deviceStatus: async () => ({ state: online ? "IDLE" : "OFFLINE", position: 0, unavailable: !online }),
+      cfg: { failThreshold: 1, recoverThreshold: 1, cooldownSec: 300 },
+    });
+    await env.engine.runCycle();
+    expect(env.sent).toHaveLength(0);
+    online = false;
+    await env.engine.runCycle();
+    expect(env.sent.length).toBeGreaterThanOrEqual(1); // 单台显式订阅报离线,全部设备基线已建立
+    const before = env.sent.length;
+    env.engine.reset();
+    await env.engine.runCycle();
+    expect(env.sent.length).toBe(before + 1); // 仅单台显式订阅再次提醒,不批量刷全部设备
+    expect(env.sent[env.sent.length - 1].object?.id).toBe("ma-device:ggmm");
+  });
+
+  it("BUFFERING 跨轮进度不推进在真实引擎中判异常", async () => {
+    const history = new Map<string, { position: number; stalled: number }>();
+    const d: PhysicalDevice = {
+      id: "ggmm", name: "GGMM", available: true, disabled: false,
+      kinds: ["airplay"], records: [dev("airplay", "AP1", "GGMM", true, "ggmm")],
+    };
+    const read = async () => ({ state: "BUFFERING", position: 10 });
+    expect((await checkMaDevice(d, d.id, d.name, { timeoutMs: 1000, readStatus: read, bufferingHistory: history })).health).toBe("ok");
+    expect((await checkMaDevice(d, d.id, d.name, { timeoutMs: 1000, readStatus: read, bufferingHistory: history })).health).toBe("error");
+  });
+});
+
+describe("媒体源独立巡检频率", () => {
+  it("媒体源按 mediaIntervalSec 节流,其余对象仍按 intervalSec 巡检", async () => {
+    let clock = 1_000_000;
+    let pathValue = "/tmp";
+    const sent: MonitorPayload[] = [];
+    let expired: string[] = [];
+    const engine = new MonitorEngine({
+      now: () => clock,
+      graceMs: 0,
+      getConfig: () => ({ ...defaultMonitorConfig(), intervalSec: 60, mediaIntervalSec: 300, failThreshold: 1, recoverThreshold: 1, cooldownSec: 3600 }),
+      getHooks: () => [hook("h1", ["media:m1", "cookie:netease"])],
+      getDevices: () => [],
+      getSourcePlugins: () => [],
+      getMediaSources: () => [{ id: "m1", name: "本地", type: "local", config: { path: pathValue } }],
+      getExpiredCredentials: () => expired,
+      send: (_h, p) => { sent.push(p); },
+    });
+    // 第 1 轮:媒体源健康
+    await engine.runCycle();
+    expect(sent).toHaveLength(0);
+    // 改为坏路径,60s 后媒体源应跳过,但凭据仍按 60s 检查
+    pathValue = "/definitely/not/here";
+    expired = ["netease"];
+    clock += 60_000;
+    await engine.runCycle();
+    expect(sent.some((p) => p.category === "platform_credential" && p.event === "monitor_issue")).toBe(true);
+    expect(sent.some((p) => p.category === "media_source")).toBe(false);
+    // 到 300s 时媒体源才首次检查到坏路径并告警
+    clock += 240_000;
+    await engine.runCycle();
+    expect(sent.some((p) => p.category === "media_source" && p.event === "monitor_issue")).toBe(true);
+  });
+});

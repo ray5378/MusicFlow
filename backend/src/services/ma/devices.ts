@@ -201,6 +201,8 @@ export class MaDeviceSync {
   private timer: NodeJS.Timeout | null = null;
   private debounce: NodeJS.Timeout | null = null;
   private lastSignature = "";
+  /** 最近一次成功 players/all 对账的毫秒时间戳(运行监控判同步新鲜度)。 */
+  private lastSyncAt = 0;
   private stopped = false;
   private syncing: Promise<void> | null = null;
   /** 最近一次成功对账的设备快照：播放器工厂用它把旧栈设备 id 反查成 MA player id。 */
@@ -246,6 +248,11 @@ export class MaDeviceSync {
     return this.devices;
   }
 
+  /** 最近一次成功同步时间(ms);0 = 尚未成功同步。 */
+  get lastSyncTime(): number {
+    return this.lastSyncAt;
+  }
+
   /** 立即拉一次 `players/all`；并发调用共享同一轮结果。 */
   async syncNow(): Promise<void> {
     if (this.stopped) return;
@@ -277,6 +284,7 @@ export class MaDeviceSync {
   private async doSync(): Promise<void> {
     const result = await this.client.command("players/all");
     const devices = listDiscoveredDevices(result, this.cfg.allowlist);
+    this.lastSyncAt = Date.now();
     // 唤醒窗口对账放在签名判定之前：设备重新上线会改签名走上面那条，但「窗口到期
     // 清理」这类空转也要发生，否则登记表会一直挂着过期条目。
     this.sinks.synced?.(devices);

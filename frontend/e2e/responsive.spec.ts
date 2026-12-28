@@ -19,6 +19,7 @@ const ROUTES = [
   "/admin/plugins",
   "/admin/settings",
   "/admin/sources",
+  "/admin/notify",
   "/admin/users",
   "/admin/wish",
 ];

@@ -169,39 +169,23 @@ app.post("/v1/sources/:id/test", adminMiddleware, async (c) => {
   if (!source) return c.json(apiError(BusinessErrorCode.NOT_FOUND, "errors.source.notFound"), apiErrorStatus(BusinessErrorCode.NOT_FOUND));
 
   const config = JSON.parse(source.config || "{}");
-
-  if (source.type === "webdav") {
-    try {
-      log.debug("[source-test] WebDAV 探测", { url: config.url, rootPath: config.root_path });
-      const result = await testWebDAVConnection(config.url, config.username, config.password, config.root_path);
-      log.debug("[source-test] WebDAV 探测结果", { result });
-      return c.json(result);
-    } catch (e: any) {
-      log.warn("[source-test] WebDAV 探测失败", { sourceId: id, err: e.message });
-      return c.json(apiError(BusinessErrorCode.UPSTREAM_ERROR, e.message || "errors.source.connectFailed"), apiErrorStatus(BusinessErrorCode.UPSTREAM_ERROR));
-    }
-  } else if (source.type === "smb") {
-    try {
-      log.debug("[source-test] SMB 探测", { host: config.host, share: config.share, rootPath: config.root_path });
-      const result = await testSmbConnection(config);
-      log.debug("[source-test] SMB 探测结果", { result });
-      if (!result.success) {
-        return c.json(apiError(BusinessErrorCode.UPSTREAM_ERROR, result.error || "errors.source.connectFailed"), apiErrorStatus(BusinessErrorCode.UPSTREAM_ERROR));
-      }
-      return c.json(result);
-    } catch (e: any) {
-      log.warn("[source-test] SMB 探测失败", { sourceId: id, err: e.message });
-      return c.json(apiError(BusinessErrorCode.UPSTREAM_ERROR, e.message || "errors.source.connectFailed"), apiErrorStatus(BusinessErrorCode.UPSTREAM_ERROR));
-    }
-  } else if (source.type === "local") {
-    const fs = await import("fs");
-    if (fs.existsSync(config.path)) {
-      return c.json({ success: true, message: `路径 ${config.path} 存在` });
-    } else {
-      return c.json(apiError(BusinessErrorCode.INVALID_PARAM, "errors.source.pathMissing", { path: config.path }), apiErrorStatus(BusinessErrorCode.INVALID_PARAM));
-    }
-  }
-  return c.json(apiError(BusinessErrorCode.INVALID_PARAM, "errors.source.unsupportedType"), apiErrorStatus(BusinessErrorCode.INVALID_PARAM));
+  if (source.type === "webdav") log.debug("[source-test] WebDAV 探测", { url: config.url, rootPath: config.root_path });
+  else if (source.type === "smb") log.debug("[source-test] SMB 探测", { host: config.host, share: config.share, rootPath: config.root_path });
+  const { probeMediaSource } = await import("../../services/source/mediaProbe.js");
+  const result = await probeMediaSource({
+    id: source.id,
+    name: source.name,
+    type: source.type,
+    config: source.config || "{}",
+  });
+  if (result.success) return c.json(result);
+  const knownType = ["webdav", "smb", "local"].includes(source.type);
+  // 沿用既有契约:本地路径缺失 / 未知类型归 INVALID_PARAM,WebDAV / SMB 上游失败归 UPSTREAM_ERROR。
+  const code = !knownType || source.type === "local"
+    ? BusinessErrorCode.INVALID_PARAM
+    : BusinessErrorCode.UPSTREAM_ERROR;
+  log.warn("[source-test] 探测失败", { sourceId: id, err: result.error });
+  return c.json(apiError(code, result.error || "errors.source.connectFailed"));
 });
 
 // Scan source

@@ -3,7 +3,6 @@
     <div class="page-header">
       <h2>{{ t('flows.title') }}</h2>
       <div class="header-actions">
-        <el-button @click="openNotifyCreate"><MfIcon name="Bell" />{{ t('notify.new') }}</el-button>
         <el-button type="primary" @click="createFlow"><MfIcon name="Plus" />{{ t('flows.new') }}</el-button>
       </div>
     </div>
@@ -78,109 +77,11 @@
       </el-empty>
     </div>
 
-    <!-- 通知:对外 webhook 目标配置(如 Home Assistant)。
-         2026-12-09 MA-Only:播放器掉线自动判定已整条摘除,本区块只保留目标配置/测试/投递记录。 -->
-    <div class="notify-section">
-      <div class="section-head">
-        <h3>{{ t('notify.title') }}</h3>
-        <span class="section-tip">{{ t('notify.tip') }}</span>
-      </div>
-      <div class="flows-list" v-loading="notifyLoading">
-        <div v-for="n in notifications" :key="n.id" class="flow-card notify-card">
-          <div class="flow-card-head">
-            <div class="flow-name">
-              <span class="flow-flag" :class="{ disabled: !n.enabled }"></span>
-              <span class="flow-name-text">{{ n.name }}</span>
-            </div>
-            <div class="flow-status" :class="n.lastDelivery ? (n.lastDelivery.ok ? 'success' : 'error') : 'idle'">
-              {{ notifyStatusText(n) }}
-            </div>
-          </div>
-          <div class="notify-url" :title="n.url">{{ n.url }}</div>
-          <div class="notify-meta">
-            <span>{{ notifyScopeText(n) }}</span>
-          </div>
-          <div class="notify-last" v-if="n.lastDelivery">
-            {{ t('notify.lastDelivery', { time: formatTime(n.lastDelivery.at), result: n.lastDelivery.ok ? t('notify.ok') : t('notify.fail') }) }}
-            <span v-if="n.lastDelivery.error" class="meta-error" :title="n.lastDelivery.error">{{ n.lastDelivery.error }}</span>
-          </div>
-          <div class="flow-actions">
-            <el-button size="small" type="primary" @click="openNotifyEdit(n)"><MfIcon name="Pencil" />{{ t('notify.edit') }}</el-button>
-            <el-button size="small" @click="toggleNotify(n)">
-              <MfIcon :name="n.enabled ? 'CircleSlash' : 'CircleCheck'" />
-              {{ n.enabled ? t('flows.disable') : t('flows.enable') }}
-            </el-button>
-            <el-popconfirm
-              :title="t('notify.deleteConfirm')"
-              :confirm-button-text="t('common.delete')"
-              :cancel-button-text="t('common.cancel')"
-              width="240"
-              @confirm="removeNotify(n)"
-            >
-              <template #reference>
-                <el-button size="small" type="danger" plain><MfIcon name="Trash2" />{{ t('common.delete') }}</el-button>
-              </template>
-            </el-popconfirm>
-          </div>
-        </div>
-        <el-empty v-if="!notifyLoading && notifications.length === 0" :description="t('notify.empty')">
-          <el-button @click="openNotifyCreate"><MfIcon name="Bell" />{{ t('notify.new') }}</el-button>
-        </el-empty>
-      </div>
-    </div>
-
-    <el-dialog v-model="notifyDialog" :title="notifyForm.id ? t('notify.editTitle') : t('notify.createTitle')" width="600px" destroy-on-close :append-to-body="true">
-      <el-form label-width="96px">
-        <el-form-item :label="t('notify.name')">
-          <el-input v-model="notifyForm.name" :placeholder="t('notify.namePlaceholder')" maxlength="60" />
-        </el-form-item>
-        <el-form-item :label="t('notify.url')">
-          <el-input v-model="notifyForm.url" placeholder="http://192.168.10.x:8123/api/webhook/..." @blur="normalizeFormUrl" />
-          <div class="form-hint">{{ notifyUrlHint }}</div>
-        </el-form-item>
-        <el-form-item :label="t('notify.headers')">
-          <el-input v-model="notifyForm.headersText" type="textarea" :rows="3" :placeholder="t('notify.headersPlaceholder')" />
-        </el-form-item>
-        <el-form-item :label="t('notify.ignoreTls')">
-          <el-switch v-model="notifyForm.ignoreTls" />
-          <span class="form-hint inline">{{ t('notify.ignoreTlsHint') }}</span>
-        </el-form-item>
-        <el-form-item :label="t('notify.devices')">
-          <el-select v-model="notifyForm.deviceIds" multiple collapse-tags :placeholder="t('notify.devicesPlaceholder')" style="width: 100%">
-            <el-option v-for="d in notifyDevices" :key="d.id" :value="d.id" :label="`${d.name} (${d.host || d.id})`" />
-          </el-select>
-          <div class="form-hint">{{ t('notify.devicesHint') }}</div>
-        </el-form-item>
-        <el-form-item :label="t('notify.enabled')">
-          <el-switch v-model="notifyForm.enabled" />
-        </el-form-item>
-      </el-form>
-
-      <div class="notify-test">
-        <div class="test-head">{{ t('notify.testTitle') }}</div>
-        <div class="test-row">
-          <el-select v-model="testForm.deviceId" :placeholder="t('notify.testDevicePlaceholder')" style="flex: 1">
-            <el-option v-for="d in notifyDevices" :key="d.id" :value="d.id" :label="`${d.name} (${d.host || d.id})`" />
-          </el-select>
-          <el-select v-model="testForm.event" style="width: 150px">
-            <el-option value="unavailable" :label="t('notify.eventUnavailable')" />
-            <el-option value="recovered" :label="t('notify.eventRecovered')" />
-          </el-select>
-          <el-button :loading="testing" @click="runNotifyTest"><MfIcon name="Zap" />{{ t('notify.testSend') }}</el-button>
-        </div>
-        <pre v-if="testResult" class="test-result">{{ testResult }}</pre>
-      </div>
-
-      <template #footer>
-        <el-button @click="notifyDialog = false">{{ t('common.cancel') }}</el-button>
-        <el-button type="primary" :loading="notifySaving" @click="saveNotify">{{ t('common.save') }}</el-button>
-      </template>
-    </el-dialog>
   </div>
 </template>
 
 <script setup lang="ts">
-import { ref, computed, onMounted, onActivated } from "vue";
+import { ref, onMounted, onActivated } from "vue";
 import { useRouter } from "vue-router";
 import { useI18n } from "vue-i18n";
 import { ElMessage } from "element-plus";
@@ -300,170 +201,10 @@ async function removeFlow(f: any) {
   } catch { ElMessage.error(t('flows.deleteFailed')); }
 }
 
-// ==================== 通知(对外 webhook 目标;掉线自动判定已随 MA-Only 摘除) ====================
-const notifications = ref<any[]>([]);
-const notifyDevices = ref<any[]>([]);
-const notifyLoading = ref(false);
-const notifyDialog = ref(false);
-const notifySaving = ref(false);
-const notifyForm = ref<any>({ id: "", name: "", url: "", headersText: "", ignoreTls: false, deviceIds: [], enabled: true });
-const testing = ref(false);
-const testResult = ref("");
-const testForm = ref<{ deviceId: string; event: "unavailable" | "recovered" }>({ deviceId: "", event: "unavailable" });
-
-const notifyUrlHint = computed(() => {
-  const url = String(notifyForm.value.url || "").trim();
-  if (!url) return t('notify.urlHint');
-  const withScheme = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(url) ? url : `http://${url}`;
-  try {
-    const u = new URL(withScheme);
-    if (u.pathname.includes("/api/webhook/")) return t('notify.haDetected');
-    return withScheme;
-  } catch {
-    return t('notify.urlInvalid');
-  }
-});
-
-const headersToText = (h: Record<string, string> | undefined) =>
-  Object.entries(h || {}).map(([k, v]) => `${k}: ${v}`).join("\n");
-
-function textToHeaders(s: string): Record<string, string> {
-  const out: Record<string, string> = {};
-  for (const line of String(s || "").split(/\r?\n/)) {
-    const idx = line.indexOf(":");
-    if (idx <= 0) continue;
-    const k = line.slice(0, idx).trim();
-    if (!k) continue;
-    out[k] = line.slice(idx + 1).trim();
-  }
-  return out;
-}
-
-function normalizeFormUrl() {
-  const url = String(notifyForm.value.url || "").trim();
-  if (!url) return;
-  notifyForm.value.url = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(url) ? url : `http://${url}`;
-}
-
-function notifyScopeText(n: any): string {
-  const ids: string[] = n.deviceIds || [];
-  if (!ids.length) return t('notify.scopeAll');
-  const names = ids.map((id) => notifyDevices.value.find((d) => d.id === id)?.name || id);
-  return names.join("、");
-}
-
-function notifyStatusText(n: any): string {
-  if (!n.enabled) return t('flows.statusDisabled');
-  const d = n.lastDelivery;
-  if (!d) return t('notify.neverSent');
-  return d.ok ? t('notify.ok') : t('notify.fail');
-}
-
-async function loadNotify() {
-  notifyLoading.value = true;
-  try {
-    const [res, dev] = await Promise.all([
-      api.get("/rest/api/v1/notify-hooks"),
-      api.get("/rest/api/v1/notify-hooks/devices"),
-    ]);
-    notifications.value = res.data?.items || [];
-    notifyDevices.value = dev.data?.items || [];
-  } catch {
-    notifications.value = [];
-  } finally {
-    notifyLoading.value = false;
-  }
-}
-
-function openNotifyCreate() {
-  notifyForm.value = { id: "", name: "", url: "", headersText: "", ignoreTls: false, deviceIds: [], enabled: true };
-  testResult.value = "";
-  testForm.value = { deviceId: notifyDevices.value[0]?.id || "", event: "unavailable" };
-  notifyDialog.value = true;
-}
-
-function openNotifyEdit(n: any) {
-  notifyForm.value = {
-    id: n.id,
-    name: n.name || "",
-    url: n.url || "",
-    headersText: headersToText(n.headers),
-    ignoreTls: !!n.ignoreTls,
-    deviceIds: [...(n.deviceIds || [])],
-    enabled: !!n.enabled,
-  };
-  testResult.value = "";
-  testForm.value = { deviceId: notifyForm.value.deviceIds[0] || notifyDevices.value[0]?.id || "", event: "unavailable" };
-  notifyDialog.value = true;
-}
-
-async function saveNotify() {
-  if (notifySaving.value) return;
-  normalizeFormUrl();
-  const body = {
-    name: notifyForm.value.name,
-    url: notifyForm.value.url,
-    headers: textToHeaders(notifyForm.value.headersText),
-    ignoreTls: !!notifyForm.value.ignoreTls,
-    deviceIds: notifyForm.value.deviceIds || [],
-    enabled: !!notifyForm.value.enabled,
-  };
-  notifySaving.value = true;
-  try {
-    if (notifyForm.value.id) await api.put(`/rest/api/v1/notify-hooks/${notifyForm.value.id}`, body);
-    else await api.post("/rest/api/v1/notify-hooks", body);
-    ElMessage.success(t('notify.saved'));
-    notifyDialog.value = false;
-    await loadNotify();
-  } catch (e: any) {
-    ElMessage.error(e.response?.data?.error || t('common.operationFailed'));
-  } finally {
-    notifySaving.value = false;
-  }
-}
-
-async function toggleNotify(n: any) {
-  try {
-    await api.put(`/rest/api/v1/notify-hooks/${n.id}`, { enabled: !n.enabled });
-    await loadNotify();
-  } catch { ElMessage.error(t('common.operationFailed')); }
-}
-
-async function removeNotify(n: any) {
-  try {
-    await api.delete(`/rest/api/v1/notify-hooks/${n.id}`);
-    ElMessage.success(t('notify.deleted', { name: n.name }));
-    await loadNotify();
-  } catch { ElMessage.error(t('common.operationFailed')); }
-}
-
-async function runNotifyTest() {
-  if (testing.value) return;
-  if (!testForm.value.deviceId) { ElMessage.warning(t('notify.testDevicePlaceholder')); return; }
-  normalizeFormUrl();
-  testing.value = true;
-  testResult.value = t('notify.testSending');
-  try {
-    const res = await api.post("/rest/api/v1/notify-hooks/test", {
-      name: notifyForm.value.name,
-      url: notifyForm.value.url,
-      headers: textToHeaders(notifyForm.value.headersText),
-      ignoreTls: !!notifyForm.value.ignoreTls,
-      deviceId: testForm.value.deviceId,
-      event: testForm.value.event,
-    });
-    testResult.value = JSON.stringify(res.data, null, 2);
-  } catch (e: any) {
-    testResult.value = JSON.stringify(e.response?.data || { error: e?.message || String(e) }, null, 2);
-  } finally {
-    testing.value = false;
-  }
-}
-
-onMounted(() => { load(); loadPeers(); loadNotify(); });
+onMounted(() => { load(); loadPeers(); });
 // keep-alive 下组件复用,onMounted 不重跑;从编辑器保存返回时激活即刷新列表,
 // 无需手动刷新(参考 Playlists/index.vue 同模式)。
-onActivated(() => { load(); loadNotify(); });
+onActivated(() => { load(); });
 </script>
 
 <style lang="scss" scoped>
@@ -523,34 +264,6 @@ onActivated(() => { load(); loadNotify(); });
   .flow-actions { display: flex; gap: 8px; flex-wrap: wrap; }
 }
 .header-actions { display: flex; gap: 8px; flex-wrap: wrap; }
-.notify-section { margin-top: 28px; }
-.section-head {
-  display: flex; align-items: baseline; gap: 12px; flex-wrap: wrap; margin-bottom: 12px;
-  h3 { font-size: 20px; font-weight: 700; margin: 0; }
-  .section-tip { font-size: 12px; color: var(--fnos-text-tertiary); }
-}
-.notify-card {
-  .notify-url { font-size: 12px; color: var(--fnos-text-secondary); word-break: break-all; margin-bottom: 8px; }
-  .notify-meta { font-size: 12px; color: var(--fnos-text-tertiary); margin-bottom: 8px;
-    .dot { margin: 0 6px; opacity: 0.6; }
-  }
-  .notify-last { font-size: 11px; color: var(--fnos-text-tertiary); margin-bottom: 12px;
-    .meta-error { color: var(--mf-red-text); margin-left: 8px; }
-  }
-}
-.form-hint { font-size: 11px; color: var(--fnos-text-tertiary); line-height: 1.5; margin-top: 4px;
-  &.inline { margin-top: 0; margin-left: 10px; }
-}
-.notify-test {
-  border-top: 1px solid var(--mf-border-2); padding-top: 12px; margin-top: 4px;
-  .test-head { font-size: 13px; font-weight: 600; margin-bottom: 8px; }
-  .test-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
-  .test-result {
-    margin-top: 10px; max-height: 260px; overflow: auto; background: var(--mf-input-bg);
-    border: 1px solid var(--mf-border-2); border-radius: 8px; padding: 10px;
-    font-size: 11px; line-height: 1.5; white-space: pre-wrap; word-break: break-all;
-  }
-}
 @media (max-width: 768px) {
   .flows-page { padding: 20px 16px; }
   .flows-list { grid-template-columns: 1fr; }

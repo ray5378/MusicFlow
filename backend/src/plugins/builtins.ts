@@ -70,6 +70,7 @@ import {
   CONTENT_JUDGE_PLUGIN_ID,
 } from "../services/plugin/core/contentJudge.js";
 import { smartShuffleManifest, smartShufflePlugin } from "../services/plugin/core/smartShuffle.js";
+import { monitorManifest, monitorPlugin, MONITOR_PLUGIN_ID } from "../services/plugin/core/monitor.js";
 // ---- playerPage(播放器页模块:客户端 / 群组,只读强制启用,不参与播放解析) ----
 import { clientPageManifest, clientPagePlugin } from "../services/plugin/playerPage/client.js";
 import { groupPageManifest, groupPagePlugin } from "../services/plugin/playerPage/group.js";
@@ -159,11 +160,13 @@ export const BUILTIN_CORE_PLUGINS: BuiltinPlugin[] = [
   { manifest: contentJudgeManifest, impl: contentJudgePlugin },
   // 智能随机播放(2026-12-21):独立内置插件,可单独启停;算法/配置在 services/smartShuffle。
   { manifest: smartShuffleManifest, impl: smartShufflePlugin },
+  // 运行监控(2026-12-28):全局巡检参数与五类总开关,强制启用不可停用。
+  { manifest: monitorManifest, impl: monitorPlugin },
 ];
 
 /** 只读强制启用、不可停用的内置插件 id 集合(toggle 幂等置 1、种子行拉回 1)。
  *  DLNA 等渲染器/播放器页模块另有专门集合;含预取调度与内容确定性判官。 */
-export const BUILTIN_FORCE_ENABLED_IDS = new Set([PREFETCH_PLUGIN_ID, CONTENT_JUDGE_PLUGIN_ID]);
+export const BUILTIN_FORCE_ENABLED_IDS = new Set([PREFETCH_PLUGIN_ID, CONTENT_JUDGE_PLUGIN_ID, MONITOR_PLUGIN_ID]);
 
 /** All built-in plugins (any type). */
 export const BUILTIN_PLUGINS: BuiltinPlugin[] = [

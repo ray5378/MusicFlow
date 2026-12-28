@@ -568,7 +568,6 @@ getEventManager().on("device_list_changed", () => {
 // createCastSession for stream URLs).
 import { listAirPlayDevices } from "./services/ma/airplayDeviceView.js";
 import { wireAirPlayPersistence, loadPersistedAirPlayDevices, isAirPlayDeviceDisabled } from "./services/deviceRegistry/airplayRecords.js";
-import { isMaBackend, loadMaConfig } from "./services/ma/config.js";
 import { refreshMaConfig } from "./services/ma/configStore.js";
 import { resyncMaGroups } from "./services/ma/groups.js";
 import { syncMaWakes } from "./services/ma/wake.js";
@@ -578,8 +577,18 @@ import {
   stopMaRuntime,
 } from "./services/ma/lifecycle.js";
 import { getAirPlayDevice, onAirPlayEvent, syncAirPlayDevicesFromMa } from "./services/deviceRegistry/airplayDevices.js";
+import { getDlnaDevice } from "./services/ma/dlnaDeviceView.js";
+import { isDeviceDisabled as isDlnaDeviceDisabled } from "./services/deviceRegistry/dlnaRecords.js";
 import { splitGroupMembers, getGroupStatus } from "./services/group/protocolPlayer.js";
-import { registerNotifySources } from "./services/notifySources.js";
+import { enqueueMonitorPayload, listNotifyHooks } from "./services/notifications.js";
+import { startHealthMonitor } from "./services/monitor/healthMonitor.js";
+import { getMaDeviceSync } from "./services/ma/runtime.js";
+import type { MaDiscoveredDevice } from "./services/ma/devices.js";
+import { listRegistered } from "./plugins/registry.js";
+import { mediaSources } from "./db/schema.js";
+import { db } from "./db/index.js";
+import { readExpiredCredentialPlatforms } from "./services/monitor/checkers/platformCredential.js";
+import { isMaBackend, loadMaConfig } from "./services/ma/config.js";
 // AirPlay 设备统一由 MA 发现并写入同一份设备表：本进程不再启动 mDNS 服务。
 // 持久化/恢复保留(别名/禁用跨重启)；原生分支保留实现待阶段二删除。
 if (isMaBackend()) {
@@ -726,9 +735,33 @@ startOrphanPruner();
 
 startFfmpegReconciler();
 
-// 设备通知(音流页「通知」):设备列表由装配层注入(B1 边界)。
-// 掉线自动判定已随 MA-Only 摘除(2026-12-09):不再有周期扫描/链路探活/可用性快照。
-registerNotifySources({ listDevices: listAirPlayDevices });
+// 运行监控(2026-12-28):只读巡检五类对象,告警经启用监控的通知通道串行发出。
+startHealthMonitor({
+  getHooks: () => listNotifyHooks().map((h) => ({
+    id: h.id, name: h.name, enabled: h.enabled,
+    monitorEnabled: h.monitorEnabled, monitorTargets: h.monitorTargets,
+  })),
+  getDevices: () => getMaDeviceSync()?.currentDevices || [],
+  isDeviceDisabled: (d: MaDiscoveredDevice) =>
+    d.kind === "airplay" ? isAirPlayDeviceDisabled(d.deviceId)
+    : d.kind === "dlna" ? isDlnaDeviceDisabled(d.deviceId)
+    : false,
+  getDeviceAlias: (d: MaDiscoveredDevice) =>
+    d.kind === "airplay" ? (getAirPlayDevice(d.deviceId)?.alias || "")
+    : d.kind === "dlna" ? (getDlnaDevice(d.deviceId)?.alias || "")
+    : "",
+  getSourcePlugins: () => listRegistered()
+    .filter(({ manifest, impl }) => manifest.type === "source" && typeof impl?.health === "function")
+    .map(({ manifest, impl }) => ({ id: manifest.id, name: manifest.name, impl })),
+  getMediaSources: () => db.select().from(mediaSources).all().map((s) => ({
+    id: s.id, name: s.name, type: s.type, config: s.config || "{}", enabled: s.enabled ?? 1,
+  })),
+  getExpiredCredentials: () => readExpiredCredentialPlatforms(),
+  send: (hook, payload) => {
+    const saved = listNotifyHooks().find((h) => h.id === hook.id);
+    if (saved && saved.enabled && saved.monitorEnabled) enqueueMonitorPayload(saved, payload);
+  },
+});
 
 /** 解析队列 key(裸设备 id 或裸组 id)所落物理接收端的 host(IP/主机名)。
  *  仅供重启恢复的 per-host 互斥使用。

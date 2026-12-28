@@ -1,62 +1,28 @@
-// 2026-12-02 音流页「通知」全链路回归:
-//   ① 地址规范化/HA 识别;② 报文契约;③ CRUD;④ 真实 HTTP 发送(成功/5xx/拒绝/超时);
-//   ⑤ 测试连接;⑥ 设备 IP 解析;⑦ 发送失败 30s×5 重试与投递记录。
-// 2026-12-09（MA-Only）:⑦ 监控状态机（周期扫描/掉线判定）已整条摘除,对应断言随之删除。
+// 2026-12-28「通知与监控」重写回归:
+//   ① 地址规范化/HA 识别;② 监控报文契约(单对象/合并/测试);③ CRUD 与监控列;
+//   ④ 真实 HTTP 发送(成功/5xx/拒绝/超时);⑤ 逐对象测试连接;⑥ 投递记录新列。
 import "../plugins/_env.js";
-
 import http from "node:http";
-import type { AddressInfo } from "node:net";
-import type { Socket } from "node:net";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-
-const pingState = vi.hoisted(() => ({ fail: false }));
-vi.mock("node:child_process", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("node:child_process")>();
-  return {
-    ...actual,
-    execFile: (
-      _file: string,
-      _args: readonly string[],
-      _opts: unknown,
-      cb: (err: Error | null, stdout: string, stderr: string) => void,
-    ) => {
-      cb(pingState.fail ? new Error("ping: unreachable") : null, "", "");
-      return undefined as any;
-    },
-  };
-});
-
+import type { AddressInfo, Socket } from "node:net";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
-  buildNotifyPayload,
+  buildMonitorPayload,
   createNotifyHook,
   deleteNotifyHook,
-  dispatchNotifyEvent,
   getNotifyHook,
   isHomeAssistantWebhook,
   listNotifyDeliveries,
   listNotifyHooks,
   normalizeNotifyUrl,
-  pingHost,
   postNotifyJson,
-  resolveNotifyDeviceIp,
-  testNotifyHook,
   updateNotifyHook,
-  type NotifyDevice,
+  enqueueMonitorPayload,
+  testMonitorTarget,
 } from "../../src/services/notifications.js";
-import {
-  addPersistedAirPlayDevice,
-  getAirPlayDevices,
-  removeAirPlayDevice,
-} from "../../src/services/deviceRegistry/airplayDevices.js";
-import { setSetting } from "../../src/services/settings.js";
-import { DEVICE_LAST_IP_SETTING_PREFIX, registerNotifySources } from "../../src/services/notifySources.js";
-import { listAirPlayDevices } from "../../src/services/ma/airplayDeviceView.js";
-
-// B1:生产由 index.ts 注入数据源;测试等价接线(仅设备列表 —— 可用性快照已随掉线判定摘除)。
-registerNotifySources({ listDevices: listAirPlayDevices });
 
 interface TestServer {
   url: string;
+  bodies: any[];
   readonly count: number;
   close: () => Promise<void>;
 }
@@ -64,29 +30,27 @@ interface TestServer {
 const servers: TestServer[] = [];
 
 async function startServer(opts: { status?: number; hang?: boolean } = {}): Promise<TestServer> {
-  let count = 0;
+  const bodies: any[] = [];
   const sockets = new Set<Socket>();
   const server = http.createServer((req, res) => {
-    count += 1;
-    req.resume();
+    const chunks: Buffer[] = [];
+    req.on("data", (c: Buffer) => chunks.push(c));
     req.on("end", () => {
+      const raw = Buffer.concat(chunks).toString("utf8");
+      try { bodies.push(JSON.parse(raw)); } catch { /* ignore */ }
       if (opts.hang) return;
       res.statusCode = opts.status ?? 200;
       res.setHeader("content-type", "application/json");
       res.end(JSON.stringify({ ok: true }));
     });
   });
-  server.on("connection", (s) => {
-    sockets.add(s);
-    s.on("close", () => sockets.delete(s));
-  });
+  server.on("connection", (s) => { sockets.add(s); s.on("close", () => sockets.delete(s)); });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const port = (server.address() as AddressInfo).port;
   const srv: TestServer = {
     url: `http://127.0.0.1:${port}/api/webhook/test`,
-    get count() {
-      return count;
-    },
+    bodies,
+    get count() { return bodies.length; },
     close: async () => {
       for (const s of sockets) s.destroy();
       await new Promise<void>((resolve) => server.close(() => resolve()));
@@ -96,243 +60,124 @@ async function startServer(opts: { status?: number; hang?: boolean } = {}): Prom
   return srv;
 }
 
-async function waitUntil(pred: () => boolean, label: string): Promise<void> {
-  for (let i = 0; i < 20_000; i++) {
-    if (pred()) return;
-    await new Promise<void>((r) => setImmediate(r));
-  }
-  throw new Error(`等待超时: ${label}`);
-}
-
-function addDev(id = "dev-1", host = "127.0.0.1"): void {
-  addPersistedAirPlayDevice({
-    id,
-    name: "客厅音箱",
-    host,
-    port: 5000,
-    supportsRsa: true,
-    lastSeen: Date.now(),
-    available: true,
-  });
-}
-
 beforeEach(() => {
   for (const h of listNotifyHooks()) deleteNotifyHook(h.id);
-  for (const d of getAirPlayDevices()) removeAirPlayDevice(d.id);
-  pingState.fail = false;
-  vi.useRealTimers();
-  vi.restoreAllMocks();
 });
 
 afterEach(async () => {
-  vi.useRealTimers();
-  vi.restoreAllMocks();
-  while (servers.length) await servers.pop()!.close();
-  for (const h of listNotifyHooks()) deleteNotifyHook(h.id);
-  for (const d of getAirPlayDevices()) removeAirPlayDevice(d.id);
+  for (const s of servers.splice(0)) await s.close();
 });
 
-describe("地址规范化与 HA 识别", () => {
-  it("缺协议自动补 http://,保留 https", () => {
-    expect(normalizeNotifyUrl("192.168.1.2:8123/api/webhook/x"))
-      .toBe("http://192.168.1.2:8123/api/webhook/x");
-    expect(normalizeNotifyUrl("https://ha.local/api/webhook/x"))
-      .toBe("https://ha.local/api/webhook/x");
-  });
-
-  it("空地址 / 非 http(s) 拒绝", () => {
-    expect(() => normalizeNotifyUrl("   ")).toThrow("不能为空");
-    expect(() => normalizeNotifyUrl("ftp://x/y")).toThrow("只支持 http/https");
-    expect(() => normalizeNotifyUrl("http://")).toThrow("格式无效");
-  });
-
-  it("识别 HA webhook 路径", () => {
-    expect(isHomeAssistantWebhook("http://ha:8123/api/webhook/abc")).toBe(true);
-    expect(isHomeAssistantWebhook("http://ha:8123/api/other")).toBe(false);
-    expect(isHomeAssistantWebhook("not-a-url")).toBe(false);
+describe("地址规范化", () => {
+  it("自动补协议并识别 HA webhook", () => {
+    expect(normalizeNotifyUrl("192.168.10.249:8123/api/webhook/abc")).toBe("http://192.168.10.249:8123/api/webhook/abc");
+    expect(isHomeAssistantWebhook("http://192.168.10.249:8123/api/webhook/abc")).toBe(true);
+    expect(isHomeAssistantWebhook("http://127.0.0.1:8080/hook")).toBe(false);
+    expect(() => normalizeNotifyUrl("")).toThrow();
+    expect(() => normalizeNotifyUrl("ftp://host/x")).toThrow();
   });
 });
 
-describe("报文契约", () => {
-  const dev: NotifyDevice = { id: "d1", name: "客厅", host: "10.0.0.5", port: 5000, available: true };
-
-  it("version/source/event/device/notification 字段固定", () => {
-    const p = buildNotifyPayload({ id: "h1", name: "通知A" }, dev, "unavailable") as any;
+describe("监控报文契约", () => {
+  it("单对象 issue 报文含全部关键字段", () => {
+    const p = buildMonitorPayload({ id: "h1", name: "HA 通知" }, "monitor_issue", "ma_device", "error", "GGMM MUSIC 掉线", {
+      object: { id: "ma-device:upa5b26934", name: "GGMM MUSIC", status: "error", reason: "设备离线", scope: "device" },
+      reason: "设备离线",
+    });
     expect(p.version).toBe(1);
     expect(p.source).toBe("musicflow");
-    expect(p.event).toBe("device_unavailable");
-    expect(p.message).toBe("AirPlay 设备不可用:客厅");
-    expect(p.device).toEqual({ id: "d1", name: "客厅", peerId: "airplay:d1", host: "10.0.0.5", port: 5000 });
-    expect(p.notification).toEqual({ id: "h1", name: "通知A" });
-    expect("test" in p).toBe(false);
+    expect(p.event).toBe("monitor_issue");
+    expect(p.category).toBe("ma_device");
+    expect(p.object?.id).toBe("ma-device:upa5b26934");
+    expect(p.status).toBe("error");
+    expect(p.message).toBe("GGMM MUSIC 掉线");
+    expect(p.notification).toEqual({ id: "h1", name: "HA 通知" });
+    expect(p.at).toBeTruthy();
   });
 
-  it("恢复事件 + test 标记", () => {
-    const p = buildNotifyPayload({ id: "h1", name: "通知A" }, dev, "recovered", true) as any;
-    expect(p.event).toBe("device_recovered");
+  it("多设备合并报文带 objects 与 scope", () => {
+    const p = buildMonitorPayload({ id: "h1", name: "HA 通知" }, "monitor_issue", "ma_device", "error", "GGMM 掉线；MUZO 掉线", {
+      scope: "all_devices",
+      objects: [
+        { id: "ma-device:a", name: "GGMM", status: "error" },
+        { id: "ma-device:b", name: "MUZO", status: "error" },
+      ],
+    });
+    expect(p.scope).toBe("all_devices");
+    expect(p.objects).toHaveLength(2);
+    expect(p.object).toBeUndefined();
+  });
+
+  it("测试报文 test=true 且脱敏", () => {
+    const p = buildMonitorPayload({ id: "test", name: "测试通知" }, "monitor_test", "media_source", "error", "连接失败", {
+      test: true,
+      reason: "http://user:secret@192.168.10.240:18180/api?token=abc",
+    });
     expect(p.test).toBe(true);
-    expect(p.message).toBe("AirPlay 设备已恢复:客厅");
+    expect(p.event).toBe("monitor_test");
+    expect(p.reason).not.toContain("secret");
+    expect(p.reason).not.toContain("abc");
   });
 });
 
-describe("CRUD", () => {
-  it("创建/更新/删除,以及默认值与清洗", () => {
-    const h = createNotifyHook("u1", {
-      name: "   ",
-      url: "192.168.1.9:8123/api/webhook/abc",
-      headers: { "X-A": "1", "bad header": "x" },
-      deviceIds: ["d1", "d1", 2 as unknown as string],
-      repeatMax: -1,
-      enabled: false,
-      ignoreTls: 1,
+describe("通知 CRUD 与监控列", () => {
+  it("monitorEnabled 默认 0,订阅目标仅校验格式", () => {
+    const hook = createNotifyHook("u1", { name: "HA", url: "http://127.0.0.1:9999/hook" });
+    expect(hook.monitorEnabled).toBe(false);
+    expect(hook.monitorTargets).toEqual([]);
+    const upd = updateNotifyHook(hook.id, {
+      monitorEnabled: true,
+      monitorTargets: ["ma-devices:all", "ma-device:missing-device", "source:go-music-dl", "invalid:1"],
     });
-    expect(h.name).toBe("通知 1");
-    expect(h.url).toBe("http://192.168.1.9:8123/api/webhook/abc");
-    expect(h.headers).toEqual({ "X-A": "1" });
-    expect(h.deviceIds).toEqual(["d1"]);
-    expect(h.repeatMax).toBe(6);
-    expect(h.enabled).toBe(false);
-    expect(h.ignoreTls).toBe(true);
-
-    const up = updateNotifyHook(h.id, { name: "改名", enabled: true, repeatMax: 1 })!;
-    expect(up.name).toBe("改名");
-    expect(up.enabled).toBe(true);
-    expect(up.repeatMax).toBe(1);
-    expect(up.url).toBe(h.url);
-
-    expect(getNotifyHook(h.id)?.name).toBe("改名");
-    expect(listNotifyHooks("u1").some((x) => x.id === h.id)).toBe(true);
-    expect(deleteNotifyHook(h.id)).toBe(true);
-    expect(getNotifyHook(h.id)).toBeUndefined();
-  });
-
-  it("非法地址创建失败", () => {
-    expect(() => createNotifyHook("u1", { url: "ftp://x/y" })).toThrow("只支持 http/https");
+    expect(upd?.monitorEnabled).toBe(true);
+    expect(upd?.monitorTargets).toEqual(["ma-devices:all", "ma-device:missing-device", "source:go-music-dl"]);
+    expect(getNotifyHook(hook.id)?.monitorTargets).toHaveLength(3);
   });
 });
 
-describe("postNotifyJson:真实 HTTP 发送", () => {
-  it("2xx:返回完整请求与响应", async () => {
-    const srv = await startServer({ status: 200 });
-    const r = await postNotifyJson(srv.url, { "X-Token": "t" }, { hello: "world" }, false);
-    expect(r.ok).toBe(true);
-    expect(r.statusCode).toBe(200);
-    expect(JSON.parse(r.request.body)).toEqual({ hello: "world" });
-    expect(r.request.method).toBe("POST");
-    expect(r.request.headers["Content-Type"]).toBe("application/json");
-    expect(r.request.headers["X-Token"]).toBe("t");
-    expect(r.body).toContain("\"ok\":true");
-    expect(r.errorCode).toBe("");
-  });
-
-  it("5xx:ok=false 且带 HTTP_500", async () => {
-    const srv = await startServer({ status: 500 });
-    const r = await postNotifyJson(srv.url, {}, {}, false);
-    expect(r.ok).toBe(false);
-    expect(r.statusCode).toBe(500);
-    expect(r.errorCode).toBe("HTTP_500");
-    expect(r.errorMessage).toContain("HTTP 500");
-  });
-
-  it("连接拒绝:ok=false 且 errorCode/errorMessage 有原因", async () => {
-    const srv = await startServer({ status: 200 });
-    await srv.close();
-    servers.splice(servers.indexOf(srv), 1);
-    const r = await postNotifyJson(srv.url, {}, {}, false);
-    expect(r.ok).toBe(false);
-    expect(r.statusCode).toBe(0);
-    expect(`${r.errorCode} ${r.errorMessage}`).toMatch(/ECONNREFUSED|connect/i);
-  });
-
-  it("超时:destroy 请求并报「请求超时」", async () => {
-    const srv = await startServer({ hang: true });
-    const r = await postNotifyJson(srv.url, {}, {}, false, 150);
-    expect(r.ok).toBe(false);
-    expect(r.errorMessage).toContain("请求超时");
-    expect(r.elapsedMs).toBeGreaterThanOrEqual(100);
-  });
-});
-
-describe("测试连接 testNotifyHook", () => {
-  it("构造 test:true 报文并回传 ping 结果", async () => {
-    const srv = await startServer({ status: 200 });
-    addDev("d-test", "127.0.0.1");
-    const r = await testNotifyHook({
-      url: srv.url,
-      name: "测试通知",
-      deviceId: "d-test",
-      event: "unavailable",
+describe("HTTP 发送与投递记录", () => {
+  it("成功发送写入新列", async () => {
+    const srv = await startServer();
+    const hook = createNotifyHook("u1", { name: "HA", url: srv.url });
+    const payload = buildMonitorPayload(hook, "monitor_issue", "source_plugin", "error", "音源插件 go-music-dl 异常", {
+      object: { id: "source:go-music-dl", name: "go-music-dl", status: "error" },
+      reason: "源不可达",
     });
-    expect((r.payload as any).test).toBe(true);
-    expect((r.payload as any).device.id).toBe("d-test");
-    expect(r.detected.normalizedUrl).toBe(srv.url);
-    expect(r.devicePing).toEqual({ ip: "127.0.0.1", reachable: true });
-    expect(r.result.ok).toBe(true);
+    enqueueMonitorPayload(hook, payload);
+    for (let i = 0; i < 200 && listNotifyDeliveries(hook.id).length < 1; i++) await new Promise<void>((r) => setImmediate(r));
     expect(srv.count).toBe(1);
+    expect(srv.bodies[0].event).toBe("monitor_issue");
+    const d = listNotifyDeliveries(hook.id, 20);
+    expect(d[0].category).toBe("source_plugin");
+    expect(d[0].objectId).toBe("source:go-music-dl");
+    expect(d[0].objectName).toBe("go-music-dl");
+    expect(d[0].ok).toBe(true);
   });
 
-  it("ping 不通时 devicePing.reachable=false", async () => {
-    const srv = await startServer({ status: 200 });
-    addDev("d-test2", "127.0.0.1");
-    pingState.fail = true;
-    const r = await testNotifyHook({ url: srv.url, deviceId: "d-test2", event: "recovered" });
-    expect(r.devicePing.reachable).toBe(false);
-    expect((r.payload as any).event).toBe("device_recovered");
-  });
-
-  it("未选设备直接报错", async () => {
-    await expect(testNotifyHook({ url: "http://127.0.0.1:1/x" })).rejects.toThrow("请选择要测试的设备");
-  });
-});
-
-describe("设备 IP 解析(DHCP)", () => {
-  it("优先 mDNS 最新地址,并回写连接时记录值", async () => {
-    setSetting(DEVICE_LAST_IP_SETTING_PREFIX + "d-ip", "10.0.0.9");
-    expect(resolveNotifyDeviceIp("d-ip")).toBe("10.0.0.9");
-    addDev("d-ip", "10.0.0.10");
-    expect(resolveNotifyDeviceIp("d-ip")).toBe("10.0.0.10");
-    expect(resolveNotifyDeviceIp("d-ip")).toBe("10.0.0.10");
-  });
-
-  it("发现列表没有该设备 ⇒ 回落到记录值;两者都没有 ⇒ 空串", () => {
-    expect(resolveNotifyDeviceIp("nope")).toBe("");
-    setSetting(DEVICE_LAST_IP_SETTING_PREFIX + "recorded-only", "10.0.0.11");
-    expect(resolveNotifyDeviceIp("recorded-only")).toBe("10.0.0.11");
+  it("postNotifyJson 处理 HTTP 错误", async () => {
+    const srv = await startServer({ status: 503 });
+    const r = await postNotifyJson(srv.url, {}, { event: "monitor_test" }, false);
+    expect(r.ok).toBe(false);
+    expect(r.statusCode).toBe(503);
   });
 });
 
-describe("pingHost", () => {
-  it("空 IP 直接 false;命令成功 true;命令失败 false", async () => {
-    expect(await pingHost("")).toBe(false);
-    pingState.fail = false;
-    expect(await pingHost("127.0.0.1")).toBe(true);
-    pingState.fail = true;
-    expect(await pingHost("127.0.0.1")).toBe(false);
-  });
-});
 
-describe("发送失败重试:30s,最多 5 次", () => {
-  it("★ 500 连续失败 ⇒ 共尝试 5 次后停止,并留下 5 条失败投递记录", async () => {
-    const srv = await startServer({ status: 500 });
-    const hook = createNotifyHook("u1", { name: "重试", url: srv.url });
-    const dev: NotifyDevice = { id: "dev-r", name: "重试设备", host: "127.0.0.1", port: 5000, available: true };
-
-    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
-    dispatchNotifyEvent(hook, dev, "unavailable");
-    await waitUntil(() => srv.count === 1, "第 1 次");
-
-    for (let attempt = 2; attempt <= 5; attempt++) {
-      await vi.advanceTimersByTimeAsync(30_000);
-      await waitUntil(() => srv.count === attempt, `第 ${attempt} 次`);
-    }
-
-    await vi.advanceTimersByTimeAsync(30_000);
-    for (let i = 0; i < 50; i++) await new Promise<void>((r) => setImmediate(r));
-    expect(srv.count).toBe(5);
-
-    const rows = listNotifyDeliveries(hook.id);
-    expect(rows.length).toBe(5);
-    expect(rows.every((r) => r.ok === false && r.statusCode === 500)).toBe(true);
-    vi.useRealTimers();
+describe("逐对象测试连接两种传参", () => {
+  it("hookId 传参复用已存地址,显式 url 传参独立发送", async () => {
+    const srv = await startServer();
+    const hook = createNotifyHook("u1", { name: "HA", url: srv.url });
+    const byHook = await testMonitorTarget({ hookId: hook.id, targetId: "cookie:netease" });
+    expect(byHook.ok).toBe(true);
+    expect(byHook.detected?.normalizedUrl).toBe(srv.url);
+    expect(byHook.payload?.event).toBe("monitor_test");
+    expect(byHook.payload?.category).toBe("platform_credential");
+    expect(byHook.payload?.notification.id).toBe(hook.id);
+    const byUrl = await testMonitorTarget({ url: srv.url, name: "临时", targetId: "source:not-installed" });
+    expect(byUrl.ok).toBe(true);
+    expect(byUrl.payload?.notification.id).toBe("test");
+    expect(byUrl.payload?.category).toBe("source_plugin");
+    expect(byUrl.details?.[0].status).toBe("unconfigured");
+    expect(srv.count).toBe(2);
   });
 });
