@@ -150,7 +150,7 @@
     },
     "dailyTime": {
       "title": "Execution time",
-      "desc": "Runs once at this time every day (originally fixed 03:00; now configurable to the minute). Takes effect immediately.",
+      "desc": "Runs once at this time every day. Takes effect immediately.",
       "placeholder": "Pick a time",
       "saved": "Schedule saved"
     },
