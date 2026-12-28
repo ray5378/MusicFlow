@@ -4,7 +4,7 @@
 // MUST be the first import: re-exports the isolated DATA_DIR env for this file.
 import "../plugins/_env.js";
 
-import { describe, it, expect, beforeAll, afterAll } from "vitest";
+import { describe, it, expect, beforeAll, afterAll, beforeEach } from "vitest";
 import fs from "fs";
 import os from "os";
 import path from "path";
@@ -148,7 +148,9 @@ describe("loadAndRenderCover: 缓存与内存预算", () => {
       expect(held).toBeLessThanOrEqual(48 * 1024 * 1024);
       // 若没有 evict,520 张 300px 级 png 会远超一条 512KB 的中位大小 × 520。
       expect(held).toBeLessThan(520 * 512 * 1024);
+      // 落盘缓存一并清掉,避免后续用例盘命中绕过渲染路径。
       clearRenderedCovers();
+      await clearRenderedCoverDisk();
     },
     120_000,
   );
@@ -159,6 +161,13 @@ describe("loadAndRenderCover: 缓存与内存预算", () => {
 //   - 单飞失效 → 同一张图被渲染多次,白占 sharp 吞吐(约 130 张/秒的天花板);
 //   - 并发护栏失效 → 上百个 sharp 渲染同时在途,瞬时 native 内存可达数百 MB。
 describe("loadAndRenderCover: 单飞与并发护栏", () => {
+  // 前面的测试(如 520 尺寸循环)会把缩略图写进落盘缓存;这里测的是 sharp 渲染
+  // 槽位护栏,必须每例从空盘+空内存起步,否则会直接盘命中绕过渲染槽(peak=0)。
+  beforeEach(async () => {
+    await clearRenderedCoverDisk();
+    clearRenderedCovers();
+  });
+
   it("同参数并发请求单飞:共享同一次渲染(同一对象、字节只登记一次)", async () => {
     clearRenderedCovers();
     const [a, b, c, d] = await Promise.all([
