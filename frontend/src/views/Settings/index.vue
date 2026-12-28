@@ -14,7 +14,7 @@
       </el-descriptions>
     </el-card>
 
-    <!-- ===== 外观 ===== -->
+    <!-- ===== 外观与语言（界面语言 + 外观皮肤，合并为一个模块） ===== -->
     <el-card>
       <h3>{{ t('settings.appearance') }}</h3>
       <div class="setting-item">
@@ -26,13 +26,10 @@
           </el-select>
         </div>
       </div>
-    </el-card>
-
-    <!-- ===== 外观皮肤（日间 × 夜间，两套风格） ===== -->
-    <el-card>
-      <h3>{{ t('settings.theme.title') }}</h3>
-      <p class="theme-desc">{{ t('settings.theme.desc') }}</p>
-      <div class="theme-grid" role="radiogroup" :aria-label="t('settings.theme.title')">
+      <div class="theme-block">
+        <div class="theme-title">{{ t('settings.theme.title') }}</div>
+        <p class="theme-desc">{{ t('settings.theme.desc') }}</p>
+        <div class="theme-grid" role="radiogroup" :aria-label="t('settings.theme.title')">
         <button
           v-for="opt in themeOptions"
           :key="opt.value"
@@ -69,6 +66,7 @@
           </span>
           <span class="theme-tip">{{ t(opt.descKey) }}</span>
         </button>
+      </div>
       </div>
     </el-card>
 
@@ -667,6 +665,8 @@ h3 { font-size: 15px; font-weight: 600; margin: 0 0 2px; color: var(--fnos-text-
 .pace-hint { font-size: 12px; color: var(--fnos-text-tertiary); }
 
 /* ===== 外观皮肤选择（2×2 卡片，纯 CSS 迷你预览） ===== */
+.theme-block { padding-top: 14px; }
+.theme-title { font-weight: 600; color: var(--fnos-text-primary); }
 .theme-desc { margin: 6px 0 0; font-size: 12px; line-height: 1.6; color: var(--fnos-text-tertiary); }
 .theme-grid {
   display: grid;

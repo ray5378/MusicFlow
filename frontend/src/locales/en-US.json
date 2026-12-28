@@ -85,7 +85,7 @@
       "groupTip": "Applies to the whole group: saving writes to every member device so all of them use the same format."
     },
     "title": "System Settings",
-    "appearance": "Appearance",
+    "appearance": "Appearance & Language",
     "theme": {
       "title": "Appearance skin",
       "desc": "Choose how the interface looks. Applies immediately and is saved in this browser (defaults to Dark Glass on first visit).",
