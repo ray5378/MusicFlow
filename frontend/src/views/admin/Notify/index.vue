@@ -18,11 +18,11 @@
       </div>
       <div class="status-list" v-if="monitorStatus.statuses.length">
         <div v-for="s in monitorStatus.statuses" :key="s.id" class="status-item">
-          <span class="status-dot" :class="s.status"></span>
+          <span class="status-dot" :class="s.disabled ? 'disabled' : s.status"></span>
           <span class="status-name">{{ s.name }}</span>
           <span class="status-id">{{ s.id }}</span>
-          <span class="status-state" :class="s.status">{{ statusText(s.status) }}</span>
-          <span v-if="s.reason" class="status-reason" :title="s.reason">{{ s.reason }}</span>
+          <span class="status-state" :class="s.disabled ? 'disabled' : s.status">{{ statusText(s.disabled ? 'disabled' : s.status) }}</span>
+          <span v-if="s.reason && !s.disabled" class="status-reason" :title="s.reason">{{ s.reason }}</span>
         </div>
       </div>
       <el-empty v-else :description="t('monitor.noTargets')" :image-size="48" />
@@ -52,9 +52,16 @@
           <div class="targets-label">{{ t('monitor.subscribedTargets') }}</div>
           <div v-for="tgt in n.monitorTargets" :key="tgt" class="target-row">
             <span class="target-chip">{{ targetName(tgt) }}</span>
+            <span v-if="isTargetDisabled(tgt)" class="target-disabled-tag">{{ t('monitor.status.disabled') }}</span>
             <span class="target-id">{{ tgt }}</span>
             <el-button size="small" link type="primary" :loading="testingId === tgt + '|' + n.id" @click="testTarget(n, tgt)">
               <MfIcon name="Zap" />{{ t('monitor.testConnection') }}
+            </el-button>
+            <el-button size="small" link type="success" :loading="testingId === tgt + '|' + n.id + '|ok'" @click="simulateTarget(n, tgt, 'ok')">
+              <MfIcon name="CircleCheck" />{{ t('monitor.simulateOk') }}
+            </el-button>
+            <el-button size="small" link type="danger" :loading="testingId === tgt + '|' + n.id + '|error'" @click="simulateTarget(n, tgt, 'error')">
+              <MfIcon name="TriangleAlert" />{{ t('monitor.simulateFail') }}
             </el-button>
           </div>
           <div v-if="!n.monitorTargets.length" class="targets-empty">{{ t('monitor.noTargets') }}</div>
@@ -125,9 +132,17 @@
                   {{ item.name }}
                   <span class="group-hint" v-if="item.hint">{{ item.hint }}</span>
                 </el-checkbox>
-                <el-button size="small" link type="primary" :loading="testingId === item.id + '|dialog'" @click="testTargetInDialog(item.id)">
-                  <MfIcon name="Zap" />{{ t('monitor.testConnection') }}
-                </el-button>
+                <div class="group-actions">
+                  <el-button size="small" link type="primary" :loading="testingId === item.id + '|dialog'" @click="testTargetInDialog(item.id)">
+                    <MfIcon name="Zap" />{{ t('monitor.testConnection') }}
+                  </el-button>
+                  <el-button size="small" link type="success" :loading="testingId === item.id + '|dialog|ok'" @click="simulateTargetInDialog(item.id, 'ok')">
+                    <MfIcon name="CircleCheck" />{{ t('monitor.simulateOk') }}
+                  </el-button>
+                  <el-button size="small" link type="danger" :loading="testingId === item.id + '|dialog|error'" @click="simulateTargetInDialog(item.id, 'error')">
+                    <MfIcon name="TriangleAlert" />{{ t('monitor.simulateFail') }}
+                  </el-button>
+                </div>
               </div>
             </div>
           </div>
@@ -140,7 +155,7 @@
     </el-dialog>
 
     <!-- 测试结果弹窗 -->
-    <el-dialog v-model="testDialog" :title="t('monitor.testResult')" width="680px" destroy-on-close :append-to-body="true">
+    <el-dialog v-model="testDialog" :title="testMode ? t('monitor.simulateResult', { mode: testMode }) : t('monitor.testResult')" width="680px" destroy-on-close :append-to-body="true">
       <div v-if="testError" class="test-error">{{ testError }}</div>
       <div v-if="testDetails.length" class="test-details">
         <div class="deliveries-title">{{ t('monitor.testDetails') }}</div>
@@ -177,6 +192,7 @@ const testingId = ref("");
 const testDialog = ref(false);
 const testOutput = ref("");
 const testError = ref("");
+const testMode = ref("");
 const testDetails = ref<any[]>([]);
 const form = ref<any>(emptyForm());
 
@@ -223,7 +239,11 @@ function targetName(id: string): string {
     const hit = g.items.find((x: any) => x.id === id);
     if (hit) return hit.name;
   }
-  return id;
+  const st = (monitorStatus.value.statuses || []).find((s: any) => s.id === id);
+  return st?.name || id;
+}
+function isTargetDisabled(id: string): boolean {
+  return !!(monitorStatus.value.statuses || []).find((s: any) => s.id === id)?.disabled;
 }
 
 async function load() {
@@ -311,7 +331,8 @@ async function removeHook(n: any) {
   catch { ElMessage.error(t("common.operationFailed")); }
 }
 
-function showTestResponse(data: any) {
+function showTestResponse(data: any, mode = "") {
+  testMode.value = mode;
   testError.value = data?.error || (data?.ok === false ? t("notify.fail") : "");
   testDetails.value = data?.details || [];
   testOutput.value = JSON.stringify({ payload: data?.payload, result: data?.result ? {
@@ -347,6 +368,31 @@ async function testTargetInDialog(targetId: string) {
   } finally { testingId.value = ""; }
 }
 
+async function postSimulate(body: Record<string, any>, key: string, mode: "ok" | "error") {
+  testingId.value = key;
+  const label = mode === "ok" ? t("monitor.simulateOk") : t("monitor.simulateFail");
+  try {
+    const r = await api.post("/rest/api/v1/notify-hooks/test", { ...body, simulate: mode });
+    showTestResponse(r.data, label);
+  } catch (e: any) {
+    showTestResponse({ error: e.response?.data?.error || e?.message || String(e) }, label);
+  } finally { testingId.value = ""; }
+}
+async function simulateTarget(n: any, targetId: string, mode: "ok" | "error") {
+  await postSimulate({ hookId: n.id, targetId }, `${targetId}|${n.id}|${mode}`, mode);
+}
+async function simulateTargetInDialog(targetId: string, mode: "ok" | "error") {
+  normalizeFormUrl();
+  await postSimulate({
+    hookId: form.value.id || undefined,
+    name: form.value.name,
+    url: form.value.url,
+    headers: textToHeaders(form.value.headersText),
+    ignoreTls: !!form.value.ignoreTls,
+    targetId,
+  }, `${targetId}|dialog|${mode}`, mode);
+}
+
 onMounted(load);
 </script>
 
@@ -371,10 +417,12 @@ onMounted(load);
     &.ok, &.green { background: var(--fnos-green); }
     &.error, &.red, &.down { background: var(--mf-red-text); }
     &.unknown, &.unconfigured { background: var(--fnos-orange); }
+    &.disabled { background: var(--fnos-text-muted); }
   }
   .status-name { font-weight: 600; white-space: nowrap; }
   .status-id { color: var(--fnos-text-tertiary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .status-state { margin-left: auto; white-space: nowrap; color: var(--fnos-text-tertiary); }
+  .status-state.disabled { opacity: 0.75; }
   .status-reason { width: 100%; font-size: 11px; color: var(--mf-red-text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 }
 .hooks-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(420px, 1fr)); gap: 16px; }
@@ -389,9 +437,10 @@ onMounted(load);
 .hook-url { font-size: 12px; color: var(--fnos-text-secondary); word-break: break-all; margin-bottom: 10px; }
 .hook-targets { margin-bottom: 10px; }
 .targets-label { font-size: 11px; color: var(--fnos-text-tertiary); margin-bottom: 6px; }
-.target-row { display: flex; align-items: center; gap: 8px; padding: 4px 0; font-size: 12px; min-width: 0;
+.target-row { display: flex; align-items: center; gap: 8px; padding: 4px 0; font-size: 12px; min-width: 0; flex-wrap: wrap;
   .target-chip { font-weight: 600; white-space: nowrap; }
   .target-id { color: var(--fnos-text-tertiary); font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }
+  .el-button { white-space: nowrap; flex-shrink: 0; margin-left: 0; }
 }
 .targets-empty { font-size: 12px; color: var(--fnos-text-tertiary); }
 .hook-last { font-size: 11px; color: var(--fnos-text-tertiary); margin-bottom: 10px;
@@ -408,11 +457,13 @@ onMounted(load);
 .target-groups { width: 100%; max-height: 320px; overflow: auto; }
 .target-group { border: 1px solid var(--mf-border-2); border-radius: 8px; padding: 8px 12px; margin-bottom: 8px; }
 .group-title { font-size: 12px; font-weight: 600; margin-bottom: 4px; }
-.group-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 12px; }
+.group-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 12px; flex-wrap: wrap; }
+.group-actions { display: flex; align-items: center; gap: 4px; justify-content: flex-end; flex-wrap: wrap; }
 .group-hint { font-size: 11px; color: var(--fnos-text-tertiary); margin-left: 6px; }
 .form-hint { font-size: 11px; color: var(--fnos-text-tertiary); line-height: 1.5; margin-top: 4px; &.inline { margin-top: 0; margin-left: 10px; } }
 .test-error { font-size: 13px; color: var(--mf-red-text); margin-bottom: 10px; }
 .test-details { margin-bottom: 10px; }
+.target-disabled-tag { font-size: 11px; padding: 1px 6px; border-radius: 999px; background: var(--mf-fill-2); color: var(--fnos-text-tertiary); }
 .test-result { max-height: 360px; overflow: auto; background: var(--mf-input-bg); border: 1px solid var(--mf-border-2);
   border-radius: 8px; padding: 10px; font-size: 11px; line-height: 1.5; white-space: pre-wrap; word-break: break-all; }
 @media (max-width: 768px) {

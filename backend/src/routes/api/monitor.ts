@@ -7,7 +7,7 @@ import { db } from "../../db/index.js";
 import { mediaSources } from "../../db/schema.js";
 import { listRegistered } from "../../plugins/registry.js";
 import { getMaDeviceSync } from "../../services/ma/runtime.js";
-import { aggregatePhysicalDevices } from "../../services/monitor/deviceAggregation.js";
+import { aggregateMonitorDevices } from "../../services/monitor/deviceAggregation.js";
 import { getHealthMonitor } from "../../services/monitor/healthMonitor.js";
 import { PLATFORM_NAMES, readExpiredCredentialPlatforms } from "../../services/monitor/checkers/platformCredential.js";
 import { getMonitorConfig } from "../../services/monitor/config.js";
@@ -18,12 +18,12 @@ import type { MonitorTargetInfo } from "../../services/monitor/types.js";
 
 export function registerMonitor(app: Hono): void {
   app.get("/v1/monitor/targets", adminMiddleware, (c) => {
-    const devices = aggregatePhysicalDevices(getMaDeviceSync()?.currentDevices || [], {
+    const devices = aggregateMonitorDevices(getMaDeviceSync()?.currentDevices || [], {
       isDisabled: (d) =>
         d.kind === "airplay" ? isAirPlayDeviceDisabled(d.deviceId)
         : d.kind === "dlna" ? isDlnaDeviceDisabled(d.deviceId)
         : false,
-    }).filter((d) => !d.disabled);
+    }).active;
     const mon = getHealthMonitor();
     const statusOf = (id: string): Pick<MonitorTargetInfo, "status" | "reason" | "checkedAt"> => {
       const info = mon?.getStatus().statuses.find((s) => s.id === id);

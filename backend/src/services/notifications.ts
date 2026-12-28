@@ -18,7 +18,12 @@ import { createLogger } from "../utils/logger.js";
 import { listRegistered } from "../plugins/registry.js";
 import { isMaBackend, loadMaConfig } from "./ma/config.js";
 import { getMaClient, getMaDeviceSync } from "./ma/runtime.js";
-import { aggregatePhysicalDevices } from "./monitor/deviceAggregation.js";
+import { aggregateMonitorDevices } from "./monitor/deviceAggregation.js";
+import {
+  buildDeviceAlertPayload,
+  buildSingleAlertPayload,
+  type DeviceAlertEvent,
+} from "./monitor/healthMonitor.js";
 import { checkMaBackend } from "./monitor/checkers/maBackend.js";
 import { isAirPlayDeviceDisabled } from "./deviceRegistry/airplayRecords.js";
 import { isDeviceDisabled as isDlnaDeviceDisabled } from "./deviceRegistry/dlnaRecords.js";
@@ -26,8 +31,9 @@ import type { MaDiscoveredDevice } from "./ma/devices.js";
 import { checkMaDevice } from "./monitor/checkers/maDevice.js";
 import { checkSourcePlugin } from "./monitor/checkers/sourcePlugin.js";
 import { checkMediaSource } from "./monitor/checkers/mediaSource.js";
-import { checkPlatformCredential, readExpiredCredentialPlatforms } from "./monitor/checkers/platformCredential.js";
+import { PLATFORM_NAMES, checkPlatformCredential, readExpiredCredentialPlatforms } from "./monitor/checkers/platformCredential.js";
 import {
+  isValidMonitorTargetId,
   redactText,
   sanitizeMonitorTargets,
   type CheckResult,
@@ -472,6 +478,8 @@ export interface MonitorTestRequest {
   ignoreTls?: unknown;
   name?: unknown;
   targetId: unknown;
+  /** 传 "ok" / "error" 时发送手动模拟成功/失败信号,不执行真实探测。 */
+  simulate?: unknown;
 }
 
 export interface MonitorTestResponse {
@@ -513,19 +521,37 @@ function maReadyForTest(): boolean {
   return isMaBackend() && !!getMaClient()?.connected && (getMaDeviceSync()?.lastSyncTime ?? 0) > 0;
 }
 
+function categoryOfTarget(targetId: string): MonitorCategory | null {
+  if (targetId === "ma-devices:all" || targetId.startsWith("ma-device:")) return "ma_device";
+  if (targetId.startsWith("source:")) return "source_plugin";
+  if (targetId.startsWith("media:")) return "media_source";
+  if (targetId === "ma:backend") return "ma_backend";
+  if (targetId.startsWith("cookie:")) return "platform_credential";
+  return null;
+}
+
 /** 逐对象独立测试连接:真实检查一次 + 发一条 monitor_test 报文(不进状态机/冷却/投递记录)。 */
 export async function testMonitorTarget(input: MonitorTestRequest): Promise<MonitorTestResponse> {
+  const simulate = input.simulate === "ok" || input.simulate === "error" ? input.simulate : null;
+  if (input.simulate !== undefined && !simulate) throw new Error("模拟信号类型必须为 ok 或 error");
+  if (simulate) return simulateMonitorTarget(input, simulate);
   const targetId = String(input.targetId ?? "").trim();
   if (!targetId) throw new Error("请选择要测试的监控对象");
   const hook = resolveTestHook(input);
   const detected = { homeAssistant: isHomeAssistantWebhook(hook.url), normalizedUrl: hook.url };
-  const category: MonitorCategory =
-    targetId === "ma-devices:all" || targetId.startsWith("ma-device:") ? "ma_device"
-    : targetId.startsWith("source:") ? "source_plugin"
-    : targetId.startsWith("media:") ? "media_source"
-    : targetId === "ma:backend" ? "ma_backend"
-    : targetId.startsWith("cookie:") ? "platform_credential" : null as any;
+  const category = categoryOfTarget(targetId);
   if (!category) throw new Error("无效的监控对象 ID");
+
+  // 完全禁用的单台设备:直接回「已禁用」,不投递假离线报文(与真实巡检同源)。
+  if (targetId.startsWith("ma-device:")) {
+    const devId = targetId.slice("ma-device:".length);
+    const { disabledIds } = aggregateMonitorDevices(getMaDeviceSync()?.currentDevices || [], {
+      isDisabled: maDeviceDisabled,
+    });
+    if (disabledIds.has(devId)) {
+      return { ok: false, error: "设备已禁用，未发送测试报文", detected };
+    }
+  }
 
   // 设备类测试必须有 MA 连接,不发假的设备离线报文。
   if (category === "ma_device" && !maReadyForTest()) {
@@ -536,9 +562,9 @@ export async function testMonitorTarget(input: MonitorTestRequest): Promise<Moni
   const details: Array<{ id: string; name: string; status: string; reason: string }> = [];
 
   if (targetId === "ma-devices:all") {
-    const devices = aggregatePhysicalDevices(getMaDeviceSync()?.currentDevices || [], {
+    const devices = aggregateMonitorDevices(getMaDeviceSync()?.currentDevices || [], {
       isDisabled: maDeviceDisabled,
-    }).filter((d) => !d.disabled);
+    }).active;
     if (devices.length === 0) {
       return { ok: false, error: "当前无 MA 设备", detected };
     }
@@ -560,7 +586,7 @@ export async function testMonitorTarget(input: MonitorTestRequest): Promise<Moni
     let r: CheckResult;
     if (category === "ma_device") {
       const devId = targetId.slice("ma-device:".length);
-      const devices = aggregatePhysicalDevices(getMaDeviceSync()?.currentDevices || [], { isDisabled: maDeviceDisabled }).filter((d) => !d.disabled);
+      const devices = aggregateMonitorDevices(getMaDeviceSync()?.currentDevices || [], { isDisabled: maDeviceDisabled }).active;
       const dev = devices.find((d) => d.id === devId) || null;
       r = await checkMaDevice(dev, devId, dev?.name || devId, { timeoutMs: 5000 });
     } else if (category === "source_plugin") {
@@ -596,5 +622,72 @@ export async function testMonitorTarget(input: MonitorTestRequest): Promise<Moni
 
   const result = await postNotifyJson(hook.url, hook.headers, payload, hook.ignoreTls);
   log.info(`[notify] 测试发送: target=${targetId} ok=${result.ok} status=${result.statusCode} err=${result.errorCode || "-"}`);
+  return { ok: result.ok, payload, result, details, detected };
+}
+
+function simulatedNameOf(targetId: string, category: MonitorCategory): string {
+  if (targetId === "ma-devices:all") return "全部 MA 设备";
+  if (category === "ma_device") {
+    const devId = targetId.slice("ma-device:".length);
+    const devices = aggregateMonitorDevices(getMaDeviceSync()?.currentDevices || [], { isDisabled: maDeviceDisabled }).all;
+    return devices.find((d) => d.id === devId)?.name || devId;
+  }
+  if (category === "source_plugin") {
+    const pluginId = targetId.slice("source:".length);
+    return listRegistered().find((x) => x.manifest.id === pluginId)?.manifest.name || pluginId;
+  }
+  if (category === "media_source") {
+    const sourceId = targetId.slice("media:".length);
+    return db.select().from(mediaSources).where(eq(mediaSources.id, sourceId)).get()?.name || sourceId;
+  }
+  if (category === "ma_backend") return "MA 后端";
+  const platform = targetId.slice("cookie:".length);
+  const label = PLATFORM_NAMES[platform];
+  return label ? `${label}凭据` : platform;
+}
+
+/** 手动模拟成功/失败信号:与真实告警共用报文构造器(仅多 simulated=true 标记),不探测、不写投递记录/状态机。 */
+async function simulateMonitorTarget(
+  input: MonitorTestRequest,
+  simulate: "ok" | "error",
+): Promise<MonitorTestResponse> {
+  const targetId = String(input.targetId ?? "").trim();
+  if (!targetId) throw new Error("请选择要测试的监控对象");
+  if (!isValidMonitorTargetId(targetId)) throw new Error("无效的监控对象 ID");
+  const hook = resolveTestHook(input);
+  const detected = { homeAssistant: isHomeAssistantWebhook(hook.url), normalizedUrl: hook.url };
+  const category = categoryOfTarget(targetId);
+  if (!category) throw new Error("无效的监控对象 ID");
+
+  const event: "monitor_issue" | "monitor_recovered" = simulate === "ok" ? "monitor_recovered" : "monitor_issue";
+  const status: "ok" | "error" = simulate;
+  const details: Array<{ id: string; name: string; status: string; reason: string }> = [];
+  let payload: MonitorPayload;
+
+  if (targetId === "ma-devices:all") {
+    const devices = aggregateMonitorDevices(getMaDeviceSync()?.currentDevices || [], { isDisabled: maDeviceDisabled }).active;
+    const events: DeviceAlertEvent[] = devices.map((d) => ({
+      id: `ma-device:${d.id}`, name: d.name, status, reason: "",
+    }));
+    if (events.length > 0) {
+      payload = buildDeviceAlertPayload(hook.notification, events, { simulated: true });
+      for (const e of events) details.push({ id: e.id, name: e.name, status: e.status, reason: "" });
+    } else {
+      // 无设备清单时按单对象口径发一条,文案仍沿用真实设备告警的「名称 掉线/恢复」。
+      payload = buildSingleAlertPayload(hook.notification, {
+        id: "ma-devices:all", name: "全部 MA 设备", category: "ma_device", health: status, reason: "",
+      }, event, { simulated: true });
+      details.push({ id: "ma-devices:all", name: "全部 MA 设备", status, reason: "" });
+    }
+  } else {
+    const name = simulatedNameOf(targetId, category);
+    payload = buildSingleAlertPayload(hook.notification, {
+      id: targetId, name, category, health: status, reason: "",
+    }, event, { simulated: true });
+    details.push({ id: targetId, name, status, reason: "" });
+  }
+
+  const result = await postNotifyJson(hook.url, hook.headers, payload, hook.ignoreTls);
+  log.info(`[notify] 模拟信号发送: target=${targetId} simulate=${simulate} ok=${result.ok} status=${result.statusCode} err=${result.errorCode || "-"}`);
   return { ok: result.ok, payload, result, details, detected };
 }

@@ -19,6 +19,11 @@ import {
   enqueueMonitorPayload,
   testMonitorTarget,
 } from "../../src/services/notifications.js";
+import {
+  buildDeviceAlertPayload,
+  buildSingleAlertPayload,
+} from "../../src/services/monitor/healthMonitor.js";
+import { PLATFORM_NAMES } from "../../src/services/monitor/checkers/platformCredential.js";
 
 interface TestServer {
   url: string;
@@ -179,5 +184,85 @@ describe("逐对象测试连接两种传参", () => {
     expect(byUrl.payload?.category).toBe("source_plugin");
     expect(byUrl.details?.[0].status).toBe("unconfigured");
     expect(srv.count).toBe(2);
+  });
+});
+
+describe("模拟成功/失败信号", () => {
+  it("五类对象的模拟报文与真实告警逐字一致,仅多 simulated 标记且不写投递记录", async () => {
+    const srv = await startServer();
+    const hook = createNotifyHook("u1", { name: "HA", url: srv.url });
+    const cases: Array<{ targetId: string; name: string; category: any }> = [
+      { targetId: "ma:backend", name: "MA 后端", category: "ma_backend" },
+      { targetId: "cookie:netease", name: `${PLATFORM_NAMES.netease}凭据`, category: "platform_credential" },
+      { targetId: "source:not-installed", name: "not-installed", category: "source_plugin" },
+      { targetId: "media:missing", name: "missing", category: "media_source" },
+      { targetId: "ma-device:missing-device", name: "missing-device", category: "ma_device" },
+    ];
+    for (const c of cases) {
+      for (const mode of ["error", "ok"] as const) {
+        const r = await testMonitorTarget({ hookId: hook.id, targetId: c.targetId, simulate: mode });
+        const event = mode === "ok" ? "monitor_recovered" : "monitor_issue";
+        const status = mode === "ok" ? "ok" : "error";
+        const real = buildSingleAlertPayload(hook, {
+          id: c.targetId, name: c.name, category: c.category, health: status, reason: "",
+        }, event, { at: r.payload!.at });
+        expect(r.ok, `${c.targetId}/${mode}`).toBe(true);
+        expect(r.payload, `${c.targetId}/${mode}`).toEqual({ ...real, simulated: true });
+        expect(r.payload?.simulated).toBe(true);
+        expect(r.payload?.test).toBeUndefined();
+        expect(r.payload?.reason).toBeUndefined();
+        expect(r.details?.[0]).toEqual({ id: c.targetId, name: c.name, status, reason: "" });
+      }
+    }
+    expect(srv.count).toBe(10);
+    expect(listNotifyDeliveries(hook.id)).toHaveLength(0);
+  });
+
+  it("MA 未连接/设备不存在仍可模拟,全部设备走同一合并构造器且不执行真实探测", async () => {
+    const srv = await startServer();
+    const hook = createNotifyHook("u1", { name: "HA", url: srv.url });
+    const r = await testMonitorTarget({ hookId: hook.id, targetId: "ma-device:missing-device", simulate: "error" });
+    expect(r.ok).toBe(true);
+    expect(r.payload?.event).toBe("monitor_issue");
+    expect(r.payload?.message).toBe("missing-device 掉线");
+    expect(r.payload?.object?.id).toBe("ma-device:missing-device");
+    expect(r.payload?.object?.scope).toBe("device");
+    const all = await testMonitorTarget({ hookId: hook.id, targetId: "ma-devices:all", simulate: "ok" });
+    expect(all.ok).toBe(true);
+    expect(all.payload).toEqual({
+      ...buildSingleAlertPayload(hook, {
+        id: "ma-devices:all", name: "全部 MA 设备", category: "ma_device", health: "ok", reason: "",
+      }, "monitor_recovered", { simulated: true, at: all.payload!.at }),
+    });
+    expect(all.payload?.message).toBe("全部 MA 设备 恢复");
+    expect(all.payload?.devices).toBeUndefined();
+    expect(srv.count).toBe(2);
+    expect(listNotifyDeliveries(hook.id)).toHaveLength(0);
+  });
+
+  it("多设备合并报文与真实多设备告警逐字一致", () => {
+    const hook = { id: "h1", name: "HA" };
+    const events = [
+      { id: "ma-device:a", name: "GGMM", status: "error" as const, reason: "" },
+      { id: "ma-device:b", name: "MUZO", status: "error" as const, reason: "" },
+    ];
+    const real = buildDeviceAlertPayload(hook, events, { at: "2026-12-28T00:00:00.000Z" });
+    const sim = buildDeviceAlertPayload(hook, events, { simulated: true, at: "2026-12-28T00:00:00.000Z" });
+    expect(sim).toEqual({ ...real, simulated: true });
+    expect(sim.message).toBe("GGMM 掉线；MUZO 掉线");
+    expect(sim.scope).toBe("all_devices");
+    expect(sim.objects).toHaveLength(2);
+    expect(sim.devices).toBeUndefined();
+    expect(sim.reason).toBeUndefined();
+  });
+
+  it("非法模拟类型拒绝,HTTP 失败照常返回失败", async () => {
+    const srv = await startServer({ status: 503 });
+    await expect(testMonitorTarget({ url: srv.url, targetId: "ma:backend", simulate: "maybe" })).rejects.toThrow("模拟信号类型");
+    const r = await testMonitorTarget({ url: srv.url, targetId: "ma:backend", simulate: "error" });
+    expect(r.ok).toBe(false);
+    expect(r.result?.statusCode).toBe(503);
+    expect(r.payload?.simulated).toBe(true);
+    expect(r.payload?.message).toBe("MA 后端断开");
   });
 });

@@ -8,7 +8,7 @@
 //   - 告警状态不跨重启保留(全部内存态)。
 import { createLogger } from "../../utils/logger.js";
 import type { MaDiscoveredDevice } from "../ma/devices.js";
-import { aggregatePhysicalDevices, type PhysicalDevice } from "./deviceAggregation.js";
+import { aggregateMonitorDevices, type PhysicalDevice } from "./deviceAggregation.js";
 import { getMonitorConfig, type MonitorConfig } from "./config.js";
 import { checkMaBackend, isMaBackendReady } from "./checkers/maBackend.js";
 import { checkMaDevice, type DeviceStatusReader } from "./checkers/maDevice.js";
@@ -68,11 +68,7 @@ export interface MonitorDeps {
 
 interface ObjectState { fails: number; oks: number }
 interface SendState { alerted: boolean; lastIssueAt: number }
-interface DeviceEvent {
-  id: string;
-  name: string;
-  status: "ok" | "error";
-  reason: string;
+interface DeviceEvent extends DeviceAlertEvent {
   fromAll: boolean;
 }
 
@@ -102,6 +98,74 @@ function messageOf(event: MonitorEvent, result: Pick<CheckResult, "id" | "name" 
     return recovered ? `媒体源 ${result.name} 已恢复` : issue ? `媒体源 ${result.name} 连接失败` : `媒体源 ${result.name} 测试`;
   }
   return recovered ? `${result.name} 恢复` : issue ? `${result.name} 掉线` : `${result.name} 测试`;
+}
+
+export interface DeviceAlertEvent {
+  id: string;
+  name: string;
+  status: "ok" | "error";
+  reason: string;
+}
+
+/** 单对象真实告警报文(手动模拟信号复用同一构造器,字段与文案完全一致)。 */
+export function buildSingleAlertPayload(
+  hook: Pick<MonitorHookView, "id" | "name">,
+  result: CheckResult,
+  event: "monitor_issue" | "monitor_recovered",
+  extra: { simulated?: true; at?: string } = {},
+): MonitorPayload {
+  const status: "ok" | "error" = event === "monitor_issue" ? "error" : "ok";
+  return {
+    version: 1,
+    source: "musicflow",
+    event,
+    ...(extra.simulated ? { simulated: true as const } : {}),
+    category: result.category,
+    object: {
+      id: result.id,
+      name: result.name,
+      status,
+      reason: result.reason || undefined,
+      scope: result.category === "ma_device" ? "device" : undefined,
+      kind: typeof result.meta?.kind === "string" ? result.meta.kind : undefined,
+    },
+    status,
+    reason: result.reason || undefined,
+    message: messageOf(event, result, status),
+    notification: { id: hook.id, name: hook.name },
+    at: extra.at || new Date().toISOString(),
+  };
+}
+
+/** 按物理设备合并的真实告警报文(手动模拟信号复用同一构造器,字段与文案完全一致)。 */
+export function buildDeviceAlertPayload(
+  hook: Pick<MonitorHookView, "id" | "name">,
+  events: readonly DeviceAlertEvent[],
+  extra: { simulated?: true; at?: string } = {},
+): MonitorPayload {
+  const isIssue = events.some((e) => e.status === "error");
+  const base: MonitorPayload = {
+    version: 1,
+    source: "musicflow",
+    event: isIssue ? "monitor_issue" : "monitor_recovered",
+    ...(extra.simulated ? { simulated: true as const } : {}),
+    category: "ma_device",
+    status: isIssue ? "error" : "ok",
+    message: events.map((e) => `${e.name} ${e.status === "error" ? "掉线" : "恢复"}`).join("；"),
+    notification: { id: hook.id, name: hook.name },
+    at: extra.at || new Date().toISOString(),
+  };
+  if (events.length === 1) {
+    const e = events[0];
+    return {
+      ...base,
+      object: { id: e.id, name: e.name, status: e.status, reason: e.reason || undefined, scope: "device" },
+    };
+  }
+  const objects: MonitorObjectRef[] = events.map((e) => ({
+    id: e.id, name: e.name, status: e.status, reason: e.reason || undefined, scope: "device",
+  }));
+  return { ...base, scope: "all_devices", objects };
 }
 
 export class MonitorEngine {
@@ -165,21 +229,32 @@ export class MonitorEngine {
     return this.deps.getConfig ? this.deps.getConfig() : getMonitorConfig();
   }
 
+  private deviceView() {
+    return aggregateMonitorDevices(this.deps.getDevices(), {
+      isDisabled: this.deps.isDeviceDisabled,
+      aliasOf: this.deps.getDeviceAlias,
+    });
+  }
+
   /** 供 /v1/monitor/status 与页面展示的当前状态。 */
   getStatus(): { statuses: MonitorTargetInfo[]; activeHooks: number; inGrace: boolean } {
     const hooks = this.deps.getHooks().filter((h) => h.enabled && h.monitorEnabled);
     const subscribed = new Set<string>();
     for (const h of hooks) for (const t of h.monitorTargets) if (isValidMonitorTargetId(t)) subscribed.add(t);
+    const view = this.deviceView();
+    const deviceNameById = new Map(view.all.map((d) => [`ma-device:${d.id}`, d.name]));
     return {
       statuses: [...subscribed].map((id) => {
         const r = this.statuses.get(id);
+        const disabled = id.startsWith("ma-device:") && view.disabledIds.has(id.slice("ma-device:".length));
         return {
           id,
-          name: r?.name || this.fallbackName(id),
+          name: r?.name || deviceNameById.get(id) || this.fallbackName(id),
           category: categoryOf(id) || "ma_device",
           status: r ? r.health : "unchecked",
-          reason: r?.reason || undefined,
+          reason: disabled ? "设备已禁用" : (r?.reason || undefined),
           checkedAt: r ? new Date(this.now()).toISOString() : undefined,
+          ...(disabled ? { disabled: true } : {}),
         };
       }),
       activeHooks: hooks.length,
@@ -241,27 +316,7 @@ export class MonitorEngine {
     result: CheckResult,
     event: "monitor_issue" | "monitor_recovered",
   ): Promise<void> {
-    const status: "ok" | "error" = event === "monitor_issue" ? "error" : "ok";
-    const payload: MonitorPayload = {
-      version: 1,
-      source: "musicflow",
-      event,
-      category: result.category,
-      object: {
-        id: result.id,
-        name: result.name,
-        status,
-        reason: result.reason || undefined,
-        scope: result.category === "ma_device" ? "device" : undefined,
-        kind: typeof result.meta?.kind === "string" ? result.meta.kind : undefined,
-      },
-      status,
-      reason: result.reason || undefined,
-      message: messageOf(event, result, status),
-      notification: { id: hook.id, name: hook.name },
-      at: new Date(this.now()).toISOString(),
-    };
-    await this.deps.send(hook, payload);
+    await this.deps.send(hook, buildSingleAlertPayload(hook, result, event, { at: new Date(this.now()).toISOString() }));
   }
 
   /** 执行一轮完整巡检。异常全部捕获,不影响播放。 */
@@ -321,9 +376,11 @@ export class MonitorEngine {
       // ---- 2. 设备检查(MA 断开时抑制) ----
       if (categoryEnabled.ma_device && hasDeviceTarget) {
         if (!maReady) {
-          // 不累计失败、不发离线;状态标记为未知
+          // 不累计失败、不发离线;状态标记为未知(完全禁用设备由 getStatus 标「已禁用」)
+          const disabledIds = this.deviceView().disabledIds;
           for (const id of subscribed) {
             if (categoryOf(id) !== "ma_device") continue;
+            if (id.startsWith("ma-device:") && disabledIds.has(id.slice("ma-device:".length))) continue;
             this.statuses.set(id, {
               id, name: id === "ma-devices:all" ? "全部 MA 设备" : this.fallbackName(id),
               category: "ma_device", health: "unknown", reason: "MA 后端未连接，设备检查已暂停",
@@ -408,20 +465,30 @@ export class MonitorEngine {
     subscribed: Set<string>,
     cfg: MonitorConfig,
   ): Promise<void> {
-    const devices = aggregatePhysicalDevices(this.deps.getDevices(), {
-      isDisabled: this.deps.isDeviceDisabled,
-      aliasOf: this.deps.getDeviceAlias,
-    });
+    const view = this.deviceView();
     const byId = new Map<string, PhysicalDevice>();
-    for (const d of devices) if (!d.disabled) byId.set(d.id, d);
+    for (const d of view.active) byId.set(d.id, d);
+    const disabledIds = view.disabledIds;
     const hasAll = subscribed.has("ma-devices:all");
     const results = new Map<string, CheckResult>();
+
+    // 完全禁用的历史订阅:不巡检、不告警、清空旧状态机记录,保留订阅以便重新启用后自动恢复。
+    for (const id of subscribed) {
+      if (!id.startsWith("ma-device:")) continue;
+      const devId = id.slice("ma-device:".length);
+      if (!disabledIds.has(devId)) continue;
+      this.statuses.delete(id);
+      this.objectState.delete(id);
+      for (const hook of hooks) this.sendState.delete(this.sendStateKey(hook.id, id));
+      this.bufferingHistory.delete(devId);
+      this.allDevicesBaseline.delete(devId);
+    }
 
     // 检查 all 范围展开后的每台物理设备 + 每个显式订阅的单台设备(去重)。
     const targets = new Set<string>();
     if (hasAll) for (const d of byId.values()) targets.add(`ma-device:${d.id}`);
     for (const id of subscribed) {
-      if (id.startsWith("ma-device:")) targets.add(id);
+      if (id.startsWith("ma-device:") && !disabledIds.has(id.slice("ma-device:".length))) targets.add(id);
     }
     await Promise.all([...targets].map(async (id) => {
       const devId = id.slice("ma-device:".length);
@@ -481,41 +548,7 @@ export class MonitorEngine {
       if (allSubscribed && !baselineCycle) for (const id of results.keys()) consider(id, true);
       for (const id of singleSet) consider(id, false);
       if (events.length === 0) continue;
-      if (events.length === 1) {
-        const e = events[0];
-        const payload: MonitorPayload = {
-          version: 1,
-          source: "musicflow",
-          event: e.status === "error" ? "monitor_issue" : "monitor_recovered",
-          category: "ma_device",
-          object: { id: e.id, name: e.name, status: e.status, reason: e.reason || undefined, scope: "device" },
-          status: e.status,
-          reason: e.reason || undefined,
-          message: `${e.name} ${e.status === "error" ? "掉线" : "恢复"}`,
-          notification: { id: hook.id, name: hook.name },
-          at: new Date(this.now()).toISOString(),
-        };
-        await this.deps.send(hook, payload);
-      } else {
-        const isIssue = events.some((e) => e.status === "error");
-        const status = isIssue ? "error" : "ok";
-        const objects: MonitorObjectRef[] = events.map((e) => ({
-          id: e.id, name: e.name, status: e.status, reason: e.reason || undefined, scope: "device",
-        }));
-        const payload: MonitorPayload = {
-          version: 1,
-          source: "musicflow",
-          event: isIssue ? "monitor_issue" : "monitor_recovered",
-          category: "ma_device",
-          scope: "all_devices",
-          objects,
-          status,
-          message: events.map((e) => `${e.name} ${e.status === "error" ? "掉线" : "恢复"}`).join("；"),
-          notification: { id: hook.id, name: hook.name },
-          at: new Date(this.now()).toISOString(),
-        };
-        await this.deps.send(hook, payload);
-      }
+      await this.deps.send(hook, buildDeviceAlertPayload(hook, events, { at: new Date(this.now()).toISOString() }));
     }
   }
 }

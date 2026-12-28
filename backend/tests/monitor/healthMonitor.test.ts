@@ -15,6 +15,7 @@ function makeEnv(opts: {
   deviceStatus?: (d: MaDiscoveredDevice) => Promise<{ state: string; position: number; unavailable?: boolean }>;
   cfg?: Partial<ReturnType<typeof defaultMonitorConfig>>;
   graceMs?: number;
+  isDeviceDisabled?: (d: MaDiscoveredDevice) => boolean;
 } = {}) {
   let clock = 1_000_000;
   const sent: MonitorPayload[] = [];
@@ -25,6 +26,7 @@ function makeEnv(opts: {
     getConfig: () => ({ ...defaultMonitorConfig(), ...(opts.cfg || {}) }),
     getHooks: () => opts.hooks || [],
     getDevices: () => opts.devices || [],
+    isDeviceDisabled: opts.isDeviceDisabled,
     getSourcePlugins: () => [{ id: "gmdl", name: "go-music-dl", impl: { health: async () => ({ status: "ok" }) } }],
     getMediaSources: () => [{ id: "m1", name: "天翼云盘", type: "local", config: { path: "/tmp" } }],
     getExpiredCredentials: () => [],
@@ -277,6 +279,61 @@ describe("配置热生效与重启语义", () => {
     const read = async () => ({ state: "BUFFERING", position: 10 });
     expect((await checkMaDevice(d, d.id, d.name, { timeoutMs: 1000, readStatus: read, bufferingHistory: history })).health).toBe("ok");
     expect((await checkMaDevice(d, d.id, d.name, { timeoutMs: 1000, readStatus: read, bufferingHistory: history })).health).toBe("error");
+  });
+});
+
+describe("按协议禁用与已禁用订阅", () => {
+  it("部分协议禁用后剩余在线协议仍判正常", async () => {
+    const devices = [
+      dev("airplay", "AP1", "HiVi H5MKII", true, "up-hivi"),
+      dev("dlna", "DL1", "主卧", true, "up-hivi"),
+    ];
+    const readCalls: string[] = [];
+    const env = makeEnv({
+      hooks: [hook("h1", ["ma-devices:all", "ma-device:up-hivi"])],
+      devices,
+      isDeviceDisabled: (d) => d.kind === "dlna",
+      deviceStatus: async (d) => { readCalls.push(d.kind); return { state: "IDLE", position: 0 }; },
+      cfg: { failThreshold: 1, recoverThreshold: 1, cooldownSec: 300 },
+    });
+    await env.engine.runCycle();
+    expect(env.sent).toHaveLength(0);
+    expect(readCalls).toEqual(["airplay"]);
+    expect(env.engine.getStatus().statuses.find((s) => s.id === "ma-device:up-hivi")?.status).toBe("ok");
+  });
+
+  it("已订阅设备被完全禁用:标已禁用不告警,重新启用后自动恢复监控", async () => {
+    let disabled = false;
+    let online = true;
+    const devices = [dev("dlna", "DL1", "小电视", true, "up-tv")];
+    const env = makeEnv({
+      hooks: [hook("h1", ["ma-device:up-tv"])],
+      devices,
+      isDeviceDisabled: () => disabled,
+      deviceStatus: async () => ({ state: online ? "IDLE" : "OFFLINE", position: 0, unavailable: !online }),
+      cfg: { failThreshold: 1, recoverThreshold: 1, cooldownSec: 300 },
+    });
+    await env.engine.runCycle();
+    expect(env.sent).toHaveLength(0);
+    expect(env.engine.getStatus().statuses[0]?.status).toBe("ok");
+
+    // 用户禁用该设备(仍保留订阅):不巡检、不告警、状态显示已禁用
+    disabled = true;
+    env.advance(301_000);
+    await env.engine.runCycle();
+    expect(env.sent).toHaveLength(0);
+    const st = env.engine.getStatus().statuses[0];
+    expect(st.disabled).toBe(true);
+    expect(st.reason).toContain("已禁用");
+    expect(st.name).toBe("小电视");
+
+    // 重新启用且设备仍离线:自动恢复监控并按真实状态告警
+    disabled = false;
+    online = false;
+    env.advance(301_000);
+    await env.engine.runCycle();
+    expect(env.sent.some((p) => p.event === "monitor_issue" && p.object?.id === "ma-device:up-tv")).toBe(true);
+    expect(env.engine.getStatus().statuses[0]?.disabled).toBeUndefined();
   });
 });
 

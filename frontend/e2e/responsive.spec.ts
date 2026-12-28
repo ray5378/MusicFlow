@@ -28,6 +28,7 @@ async function loginAsAdmin(page: Page) {
   const resp = await page.request.post("/rest/api/v1/auth/login", { data: ADMIN });
   expect(resp.ok(), "登录接口应成功(admin/admin)").toBeTruthy();
   const data = await resp.json();
+  const authHeaders = { Authorization: `Bearer ${data.token}` };
   // 每次导航前写入 localStorage,使 app 以 admin 身份启动且不跳改密页。
   await page.addInitScript((d) => {
     localStorage.setItem("token", d.token);
@@ -37,6 +38,7 @@ async function loginAsAdmin(page: Page) {
     localStorage.setItem("userId", String(d.id));
     localStorage.setItem("mustChangePassword", "false");
   }, data);
+  return { data, authHeaders };
 }
 
 // 返回页面级 + 各 el-table 内部横向溢出的像素(>1 即视为非自适应)。
@@ -166,4 +168,38 @@ test("歌单详情页在手机端不应横向溢出", async ({ page }) => {
   tables.forEach((t, i) =>
     expect(t, `/playlists/${id} 详情页表格#${i} 横向滚动 ${t}px`).toBeLessThanOrEqual(1)
   );
+});
+
+test("通知与监控页提供模拟成功/失败按钮且手机端不横向溢出", async ({ page }) => {
+  const { authHeaders } = await loginAsAdmin(page);
+  const created = await page.request.post("/rest/api/v1/notify-hooks", {
+    headers: authHeaders,
+    data: {
+      name: "E2E 模拟按钮检查",
+      url: "http://127.0.0.1:1/hook",
+      monitorEnabled: true,
+      monitorTargets: ["ma:backend"],
+    },
+  });
+  expect(created.ok()).toBeTruthy();
+  const id = (await created.json()).hook?.id;
+  try {
+    await page.goto("/admin/notify", { waitUntil: "load" });
+    await page.waitForTimeout(400);
+    // 只检查控件渲染与布局,不点击(避免向既有 Webhook 发送模拟报文)。
+    await expect(page.getByRole("button", { name: "模拟成功" }).first()).toBeVisible();
+    await expect(page.getByRole("button", { name: "模拟失败" }).first()).toBeVisible();
+    const { pageOverflow } = await measureOverflow(page);
+    expect(pageOverflow).toBeLessThanOrEqual(1);
+    // 真实点击模拟失败按钮:临时通知指向不可达地址,不污染任何真实 Webhook,
+    // 但能验证按钮→后端 simulate 分支→结果弹窗展示的完整 UI 链路。
+    await page.getByRole("button", { name: "模拟失败" }).first().click();
+    const dlg = page.locator(".el-dialog:visible").last();
+    await expect(dlg).toBeVisible();
+    await expect(dlg.getByText("模拟信号结果（模拟失败）")).toBeVisible();
+    await expect(dlg.locator(".test-result")).toContainText('"event": "monitor_issue"');
+    await expect(dlg.locator(".test-result")).toContainText('"simulated": true');
+  } finally {
+    if (id) await page.request.delete(`/rest/api/v1/notify-hooks/${id}`, { headers: authHeaders });
+  }
 });

@@ -2140,7 +2140,7 @@
   },
   "notify": {
     "title": "Notifications & Monitoring",
-    "tip": "Manage outbound Webhooks and runtime monitoring subscriptions. Each notification can enable monitoring alerts, subscribe to any objects, and test each object independently. Global check parameters live in the Runtime Monitor plugin.",
+    "tip": "Manage outbound Webhooks and runtime monitoring subscriptions. Each notification can enable monitoring alerts, subscribe to any objects, and test each object independently. Use Simulate OK / Simulate failure to manually trigger success or failure signals for automation setup. Global check parameters live in the Runtime Monitor plugin.",
     "hooksTitle": "Notification channels",
     "hooksTip": "Admin only; monitoring alerts are off by default",
     "new": "New notification",
@@ -2179,9 +2179,12 @@
     "runDone": "Check cycle completed",
     "subscribedTargets": "Subscribed objects",
     "testConnection": "Test connection",
+    "simulateOk": "Simulate OK",
+    "simulateFail": "Simulate failure",
     "testResult": "Test connection result",
+    "simulateResult": "Simulation signal result ({mode})",
     "testDetails": "Object check details",
-    "status": { "ok": "OK", "error": "Issue", "unknown": "Unknown/Timeout", "unconfigured": "Unconfigured", "unchecked": "Unchecked" },
+    "status": { "ok": "OK", "error": "Issue", "unknown": "Unknown/Timeout", "unconfigured": "Unconfigured", "unchecked": "Unchecked", "disabled": "Disabled" },
     "groups": {
       "maDevices": "MA playback devices",
       "sourcePlugins": "Source plugins",

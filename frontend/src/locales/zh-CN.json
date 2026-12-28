@@ -2140,7 +2140,7 @@
   },
   "notify": {
     "title": "通知与监控",
-    "tip": "管理对外 Webhook 目标与运行监控订阅。每条通知可开启监控告警、订阅任意对象，并对每个对象独立测试连接；全局巡检参数在插件管理的「运行监控」中设置。",
+    "tip": "管理对外 Webhook 目标与运行监控订阅。每条通知可开启监控告警、订阅任意对象，并对每个对象独立测试连接；可用「模拟成功 / 模拟失败」手动触发成功/失败信号，便于配置自动化；全局巡检参数在插件管理的「运行监控」中设置。",
     "hooksTitle": "通知通道",
     "hooksTip": "仅管理员可见；监控告警开关默认关闭",
     "new": "新建通知",
@@ -2179,9 +2179,12 @@
     "runDone": "已完成一轮巡检",
     "subscribedTargets": "订阅的监控对象",
     "testConnection": "测试连接",
+    "simulateOk": "模拟成功",
+    "simulateFail": "模拟失败",
     "testResult": "测试连接结果",
+    "simulateResult": "模拟信号结果（{mode}）",
     "testDetails": "对象检查结果",
-    "status": { "ok": "正常", "error": "异常", "unknown": "未知/超时", "unconfigured": "未配置", "unchecked": "未检查" },
+    "status": { "ok": "正常", "error": "异常", "unknown": "未知/超时", "unconfigured": "未配置", "unchecked": "未检查", "disabled": "已禁用" },
     "groups": {
       "maDevices": "MA 播放设备",
       "sourcePlugins": "音源插件",

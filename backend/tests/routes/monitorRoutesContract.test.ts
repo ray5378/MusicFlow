@@ -40,6 +40,7 @@ describe("管理员权限", () => {
     expect((await req(userApp, "/v1/monitor/run", "POST")).status).toBe(403);
     expect((await req(userApp, "/v1/notify-hooks", "POST", { url: "http://127.0.0.1:1/h" })).status).toBe(403);
     expect((await req(userApp, "/v1/notify-hooks/test", "POST", { url: "http://127.0.0.1:1/h", targetId: "ma:backend" })).status).toBe(403);
+    expect((await req(userApp, "/v1/notify-hooks/test", "POST", { url: "http://127.0.0.1:1/h", targetId: "ma:backend", simulate: "ok" })).status).toBe(403);
   });
 
   it("旧 /v1/notify-hooks/devices 已下线返回 404", async () => {
@@ -93,5 +94,18 @@ describe("通知通道与测试连接", () => {
     expect(d.ok).toBe(false);
     expect(d.error).toContain("MA 未连接");
     expect(d.payload).toBeUndefined();
+  });
+
+  it("模拟信号参数非法时返回 400/INVALID_PARAM", async () => {
+    const badMode = await req(adminApp, "/v1/notify-hooks/test", "POST", {
+      url: "http://127.0.0.1:9999/hook", targetId: "ma:backend", simulate: "bad",
+    });
+    expect(badMode.status).toBe(400);
+    expect((await badMode.json()).code).toBe("INVALID_PARAM");
+    const badTarget = await req(adminApp, "/v1/notify-hooks/test", "POST", {
+      url: "http://127.0.0.1:9999/hook", targetId: "bad:1", simulate: "ok",
+    });
+    expect(badTarget.status).toBe(400);
+    expect((await badTarget.json()).code).toBe("INVALID_PARAM");
   });
 });

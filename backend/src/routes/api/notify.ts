@@ -18,7 +18,7 @@ export function registerNotify(app: Hono): void {
   const missing = (c: any) =>
     c.json(apiError(BusinessErrorCode.NOT_FOUND, "通知不存在"), apiErrorStatus(BusinessErrorCode.NOT_FOUND));
 
-  // 逐对象独立测试连接:body = { hookId?, url?, headers?, ignoreTls?, name?, targetId }
+  // 逐对象独立测试连接 / 模拟成功失败信号:body = { hookId?, url?, headers?, ignoreTls?, name?, targetId, simulate? }
   app.post("/v1/notify-hooks/test", adminMiddleware, async (c) => {
     const body = await c.req.json().catch(() => ({} as any));
     try {

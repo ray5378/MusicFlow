@@ -41,6 +41,8 @@ export interface MonitorTargetInfo {
   checkedAt?: string;
   /** 设备/凭据等附加说明。 */
   hint?: string;
+  /** 该物理设备全部协议已禁用:不巡检、不告警,但保留订阅。 */
+  disabled?: boolean;
 }
 
 export interface MonitorObjectRef {
@@ -59,6 +61,8 @@ export interface MonitorPayload {
   event: MonitorEvent;
   category: MonitorCategory;
   test?: true;
+  /** 手动模拟成功/失败信号:复用真实告警 event 结构,仅标记来源以便接收端区分。 */
+  simulated?: true;
   scope?: "all_devices";
   object?: MonitorObjectRef;
   objects?: MonitorObjectRef[];
