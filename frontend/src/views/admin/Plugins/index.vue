@@ -375,21 +375,6 @@
       @success="() => { loadPlugins(); loadQrStatus(); loadRuntimeInfo(); }"
     />
 
-    <!-- 探测歌曲选择:搜索 + 分页(库有多大都不必一次拉全) -->
-    <el-dialog v-model="probeSongDialog" :title="t('admin.plugins.probePickSong')" width="640px" destroy-on-close :append-to-body="true">
-      <div class="mf-media-row">
-        <el-input v-model="probeSongQuery" :placeholder="t('admin.plugins.probeSearchHint')" clearable size="small" style="max-width: 300px" @keyup.enter="loadProbeSongs" />
-        <el-button size="small" @click="loadProbeSongs">{{ t('admin.plugins.probeSearch') }}</el-button>
-      </div>
-      <el-table :data="probeSongs" size="small" stripe highlight-current-row @row-click="onPickProbeSong">
-        <el-table-column prop="title" :label="t('admin.plugins.colName')" min-width="180" show-overflow-tooltip />
-        <el-table-column prop="artist" :label="t('admin.plugins.probeColArtist')" min-width="120" show-overflow-tooltip />
-        <el-table-column prop="album" :label="t('admin.plugins.probeColAlbum')" min-width="140" show-overflow-tooltip />
-      </el-table>
-      <div class="mf-media-row" style="margin-top: 8px; justify-content: flex-end">
-        <el-pagination layout="prev, pager, next" :total="probeSongsTotal" :page-size="20" :current-page="probeSongPage" small background @current-change="onProbeSongPage" />
-      </div>
-    </el-dialog>
   </div>
 </template>
 
@@ -488,42 +473,6 @@ const bufferSettings = reactive({
   prefetchStallSec: 10,
   prefetchDeadlineSec: 25,
   prefetchGraceSec: 120,
-});
-
-// ---- 起播 TTFB 金丝雀探针(默认关;settings 存储,即存即切;开启需先钉死一首网络源歌曲) ----
-const probeSettings = reactive({ enabled: false, songId: "" });
-const probeSnapshot = ref<any>(null);
-const savingProbe = ref(false);
-const probeSongDialog = ref(false);
-const probeSongQuery = ref("");
-const probeSongs = ref<any[]>([]);
-const probeSongsTotal = ref(0);
-const probeSongPage = ref(1);
-
-/** 探测歌曲行文本:库内在 → 标题·艺人;id 在行不在 → 提示换歌;都没选 → 提示必选。 */
-const probeSongText = computed(() => {
-  const s = probeSnapshot.value?.song;
-  if (s?.title) return `${s.title}${s.artist ? " · " + s.artist : ""}`;
-  if (probeSettings.songId) return t('admin.plugins.probeSongMissing');
-  return t('admin.plugins.probeNoSong');
-});
-
-const probeHealthType = computed(() => {
-  const h = probeSnapshot.value?.health;
-  return h === "healthy" ? "success" : h === "failing" ? "danger" : "info";
-});
-
-/** 状态行补充说明:关闭/上次错误/上次 TTFB(超告警线加警示)/暂无数据。 */
-const probeStatusText = computed(() => {
-  const s = probeSnapshot.value;
-  if (!s) return "";
-  if (!s.enabled) return t('admin.plugins.probeStatusOff');
-  if (s.lastError) return `${t('admin.plugins.probeLastError')}: ${s.lastError}`;
-  if (s.lastTtfbMs != null) {
-    const slow = s.lastTtfbMs > s.ttfbWarnMs;
-    return `${t('admin.plugins.probeLastTtfb')}: ${s.lastTtfbMs}ms${slow ? " ⚠ " + t('admin.plugins.probeOverWarn') : ""}`;
-  }
-  return t('admin.plugins.probeNoData');
 });
 
 // ---- health ----
@@ -1545,8 +1494,6 @@ async function loadMediaSettings() {
     if (Array.isArray(p.data?.available)) availableStreamSources.value = p.data.available;
     // 整曲缓冲/预取候选超时(2026-12-23):与媒体获取设置同批次加载。
     await loadBufferSettings();
-    // 起播 TTFB 探针开关(默认关):与预取参数同一批次加载,附带运行快照。
-    await loadProbeSettings();
   } catch { /* 后端旧版本无此端点时保持默认 */ }
 }
 
@@ -1598,81 +1545,6 @@ async function saveBufferSettings(): Promise<boolean> {
     ElMessage.error(e?.response?.data?.error || t('admin.plugins.mediaSaveFailed'));
     return false;
   }
-}
-
-/** 探针设置加载(自带 try/catch:后端旧版本无此端点时保持默认「关」)。 */
-async function loadProbeSettings(): Promise<void> {
-  try {
-    const r = await api.get("/rest/api/v1/playback-sources/probe-settings");
-    if (r.data) {
-      probeSettings.enabled = !!r.data.enabled;
-      probeSettings.songId = r.data.songId || "";
-      probeSnapshot.value = r.data.snapshot || null;
-    }
-  } catch { /* 旧版本无此端点:保持默认(关、无歌) */ }
-}
-
-/** 探针设置保存(PUT 合并语义;返回体带最新快照,直接刷新状态行)。 */
-async function saveProbeSettings(): Promise<boolean> {
-  savingProbe.value = true;
-  try {
-    const r = await api.put("/rest/api/v1/playback-sources/probe-settings", { ...probeSettings });
-    if (r.data) {
-      probeSettings.enabled = !!r.data.enabled;
-      probeSettings.songId = r.data.songId || "";
-      probeSnapshot.value = r.data.snapshot || null;
-    }
-    return true;
-  } catch (e: any) {
-    ElMessage.error(formatApiError(e, t('admin.plugins.probeSaveFailed')));
-    return false;
-  } finally {
-    savingProbe.value = false;
-  }
-}
-
-/** 开关切换:开启前必须已钉死歌曲(后端同样拒绝,双保险;失败回弹开关)。 */
-async function onProbeToggle(val: boolean | string | number): Promise<void> {
-  const on = val === true; // el-switch 的 change 入参类型是 string|number|boolean
-  if (on && !probeSettings.songId) {
-    ElMessage.warning(t('admin.plugins.probeSongRequired'));
-    probeSettings.enabled = false;
-    return;
-  }
-  const ok = await saveProbeSettings();
-  if (!ok) probeSettings.enabled = !on; // 保存失败 ⇒ 回弹,UI 与后端一致
-}
-
-function openProbeSongPicker(): void {
-  probeSongDialog.value = true;
-  probeSongPage.value = 1;
-  void loadProbeSongs();
-}
-
-async function loadProbeSongs(): Promise<void> {
-  try {
-    const r = await api.get("/rest/api/v1/songs", {
-      params: { page: probeSongPage.value, pageSize: 20, query: probeSongQuery.value },
-    });
-    probeSongs.value = r.data?.items || [];
-    probeSongsTotal.value = r.data?.total || 0;
-  } catch {
-    probeSongs.value = [];
-    probeSongsTotal.value = 0;
-  }
-}
-
-function onProbeSongPage(p: number): void {
-  probeSongPage.value = p;
-  void loadProbeSongs();
-}
-
-/** 点行即选:带歌保存。开启态下后端会立即探一次(不必等下一个整点 tick)。 */
-async function onPickProbeSong(row: any): Promise<void> {
-  if (!row?.id) return;
-  probeSettings.songId = row.id;
-  probeSongDialog.value = false;
-  await saveProbeSettings();
 }
 
 /** 一次性保存「歌词获取」+「封面获取」+「播放来源优先级」+「整曲缓冲/预取候选超时」。 */
@@ -1895,14 +1767,6 @@ const mediaCtx = computed(() => ({
   availableStreamSources: availableStreamSources.value,
   onStreamPriorityChange,
   bufferSettings,
-  probeSettings,
-  savingProbe: savingProbe.value,
-  onProbeToggle,
-  openProbeSongPicker,
-  probeSongText: probeSongText.value,
-  probeSnapshot: probeSnapshot.value,
-  probeHealthType: probeHealthType.value,
-  probeStatusText: probeStatusText.value,
   savingMedia: savingMedia.value,
   saveAllMedia,
 }));

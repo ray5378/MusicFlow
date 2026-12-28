@@ -19,7 +19,7 @@
 // 纪律:未列出的路由一律用全局默认 —— 分级是"豁免已知的慢",不是"抬高全局底线"。
 import { createMiddleware } from "hono/factory";
 import { createLogger } from "../utils/logger.js";
-import { noteStreamActivity, percentileOf } from "../services/source/streamProbe.js";
+import { percentileOf } from "../utils/percentile.js";
 
 const log = createLogger("HTTP");
 
@@ -37,8 +37,7 @@ export const SLOW_MS_COVER = envMs("HTTP_SLOW_MS_COVER", 5000);
 export const SLOW_MS_STREAM = envMs("HTTP_SLOW_MS_STREAM", 7000);
 
 // ==================== 首字节时延(TTFB)真实流量采样与 p95 告警(T03 / T21) ====================
-// 补的空白:此前只有**上游金丝雀探针**(streamProbe)在量「上游→服务端」一段,且它默认
-// 关闭、只在空闲时段跑;真实流量的服务端侧首字节分位一直没有落点。
+// 量的是真实播放/封面请求在服务端侧的首字节分位(原上游金丝雀探针已移除):
 //   · 出流族(/rest/stream,T03):本中间件测的是「请求进入到响应可发」这段。出流路径
 //     的 serveFfmpegPipe 在回话前会**等 ffmpeg 首个输出字节**(启动裁决),故该值即
 //     「服务端侧端到端首字节」—— 客户端网络那段服务端量不到,只能到此为止。
@@ -136,19 +135,14 @@ const SLOW_MS_BY_ROUTE: Record<string, number> = {
 
 /**
  * 出流族请求判定(**URL 路径级**,中间件入口即判,不等路由模板):
- * 起播/切歌的真正入口一被调用,金丝雀探针就安静 QUIET_MS(默认 60s,让开起播/切歌
- * 这段最敏感的上行窗口)。窗口按「最近一次出流请求进入时刻」算,故长于 60s 的曲目
- * 在播放中仍可能被探一次(单次代价 ≤ 一个 chunk),此处只保证「起播前后不抢」。
- * 封面渲染不算——它不是「播放活动」。
- * 为什么不能像慢请求预算那样用 routePath 模板:模板要等 next() 跑完路由才定型,
- * 而避让登记必须在请求**进入时**就生效(出流请求会挂住整个播放时长)。
+ * 出流族请求的真实流量 TTFB 采样必须在请求进入时就有标志——不能像慢请求预算
+ * 那样用 routePath 模板(模板要等 next() 跑完路由才定型,出流请求会挂住整个
+ * 播放时长)。封面渲染不算——它走自己的封面族采样,不是出流。
  */
 export function isStreamRequest(url: string): boolean {
   const p = new URL(url).pathname;
   if (p === "/rest/stream" || p === "/rest/stream.view") return true;
   if (p.startsWith("/rest/dlna/stream/")) return true;
-  // AirPlay 自铸 token 的取流端同样是「播放活动」:起播/切歌时它一被 ffmpeg 拉取,
-  // 探针就该让开。此前只认 dlna → AirPlay 起播窗口内探针仍在抢带宽/上游连接。
   return false;
 }
 
@@ -195,10 +189,9 @@ export interface RequestMetrics {
 /** 慢请求 + 端点计数中间件。在 index.ts 挂 app.use("*")。 */
 export const metricsMiddleware = createMiddleware(async (c, next) => {
   const start = Date.now();
-  // 出流族请求 = 用户正在起播/切歌:进请求就登记给探针避让闸(让它安静 QUIET_MS)。
+  // 出流族请求:入口级标志用于下方真实流量 TTFB 采样。
   // 必须用 URL 路径判(路由模板此刻还没定型),且不能动下方计数用的 route。
   const streamReq = isStreamRequest(c.req.url);
-  if (streamReq) noteStreamActivity();
   await next();
   const ms = Date.now() - start;
   total++;

@@ -127,55 +127,6 @@
     </div>
   </el-card>
 
-  <!-- 起播 TTFB 金丝雀探针(默认关;开不开用户定,开启需先钉死一首网络源歌曲) -->
-  <el-card class="mf-card" shadow="never">
-    <template #header>
-      <div class="card-head">
-        <span class="card-title">{{ t('admin.plugins.probeSettings') }}</span>
-      </div>
-    </template>
-    <div class="mf-media">
-      <div class="mf-media-row">
-        <span class="field-hint">{{ t('admin.plugins.probeSettingsHint') }}</span>
-      </div>
-      <div class="mf-media-row">
-        <span class="mf-media-label">{{ t('admin.plugins.probeEnabled') }}</span>
-        <el-switch v-model="probeSettings.enabled" :loading="savingProbe" @change="onProbeToggle" />
-        <span class="field-hint">{{ t('admin.plugins.probeEnabledHint') }}</span>
-      </div>
-      <div class="mf-media-row">
-        <span class="mf-media-label">{{ t('admin.plugins.probeSong') }}</span>
-        <el-button size="small" @click="openProbeSongPicker">{{ t('admin.plugins.probePickSong') }}</el-button>
-        <span class="field-hint">{{ probeSongText }}</span>
-      </div>
-      <div class="mf-media-row" v-if="probeSnapshot">
-        <span class="mf-media-label">{{ t('admin.plugins.probeStatus') }}</span>
-        <el-tag size="small" :type="probeHealthType" effect="dark">{{ t('admin.plugins.probeHealth.' + (probeSnapshot.health || 'unknown')) }}</el-tag>
-        <span class="field-hint">{{ probeStatusText }}</span>
-      </div>
-      <div class="mf-media-row" v-if="probeSnapshot && (probeSnapshot.lastTtfbMs != null || probeSnapshot.samples)">
-        <span class="mf-media-label">{{ t('admin.plugins.probeTtfb') }}</span>
-        <span class="field-hint">
-          {{ t('admin.plugins.probeTtfbRecent') }} {{ probeSnapshot.lastTtfbMs == null ? '-' : probeSnapshot.lastTtfbMs + 'ms' }}
-          · p50 {{ probeSnapshot.p50Ms == null ? '-' : probeSnapshot.p50Ms + 'ms' }}
-          · p95 {{ probeSnapshot.p95Ms == null ? '-' : probeSnapshot.p95Ms + 'ms' }}
-          · {{ t('admin.plugins.probeSamples') }} {{ probeSnapshot.samples }}
-        </span>
-      </div>
-      <div class="mf-media-row" v-if="probeSnapshot && probeSnapshot.lastSkipReason">
-        <span class="mf-media-label">{{ t('admin.plugins.probeSkip') }}</span>
-        <span class="field-hint">{{ t('admin.plugins.probeSkipReason.' + probeSnapshot.lastSkipReason) }}</span>
-      </div>
-      <div class="mf-media-row" v-if="probeSnapshot && probeSnapshot.enabled">
-        <span class="mf-media-label">{{ t('admin.plugins.probeCounts') }}</span>
-        <span class="field-hint">
-          ok {{ probeSnapshot.counts.ok }} · fail {{ probeSnapshot.counts.fail }} · skip {{ probeSnapshot.counts.skip }}
-          · {{ t('admin.plugins.probeInterval') }} {{ Math.round(probeSnapshot.intervalMs / 60000) }}min
-        </span>
-      </div>
-    </div>
-  </el-card>
-
   <div class="mf-actions">
     <el-button type="primary" :loading="savingMedia" @click="saveAllMedia">{{ t('admin.plugins.saveSettings') }}</el-button>
     <span class="field-hint">{{ t('admin.plugins.saveSettingsHint') }}</span>
@@ -207,14 +158,6 @@ defineProps<{
   availableStreamSources: any[];
   onStreamPriorityChange: (v: string[]) => void;
   bufferSettings: any;
-  probeSettings: any;
-  savingProbe: boolean;
-  onProbeToggle: (val: any) => void;
-  openProbeSongPicker: () => void;
-  probeSongText: string;
-  probeSnapshot: any;
-  probeHealthType: any;
-  probeStatusText: string;
   savingMedia: boolean;
   saveAllMedia: () => void;
 }>();

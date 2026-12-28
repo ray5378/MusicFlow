@@ -361,10 +361,10 @@ describe("真实流量首字节采样与 p95 告警(T03 出流 / T21 封面)", (
   });
 });
 
-// 出流族判定(**入口级**标志):它在「请求进入时」就要生效 —— 探针避让闸据此让开
-// 起播/切歌窗口。漏认一条出流端 = 该协议起播时探针仍在上游抢带宽/连接,而现场表现只是
-// 「偶尔卡一下」,不会让任何既有用例变红(2026-10-20 AirPlay 端就漏了)。
-describe("出流族判定 isStreamRequest(探针避让闸的入口级标志)", () => {
+// 出流族判定(**入口级**标志):它在「请求进入时」就要生效 —— 真实流量 TTFB 采样据此
+// 区分出流族与封面族。漏认一条出流端 = 该协议出流请求不被采进 stream 快照,现场表现
+// 只是 TTFB 指标缩水,不会让任何既有用例变红(2026-10-20 AirPlay 端就漏了)。
+describe("出流族判定 isStreamRequest(出流族 TTFB 采样的入口级标志)", () => {
   it("出流端全部命中:单曲流 / DLNA token 流", () => {
     expect(isStreamRequest("http://127.0.0.1:4533/rest/stream?id=x")).toBe(true);
     expect(isStreamRequest("http://127.0.0.1:4533/rest/stream.view?id=x")).toBe(true);
@@ -375,7 +375,7 @@ describe("出流族判定 isStreamRequest(探针避让闸的入口级标志)", (
     expect(isStreamRequest("http://127.0.0.1:4533/rest/airplay/stream/deadbeef")).toBe(false);
   });
 
-  it("非出流请求一律不命中(误判会静默让探针一直让开,等于关掉金丝雀)", () => {
+  it("非出流请求一律不命中(误判会把非出流请求错采进出流 TTFB)", () => {
     const mustMiss = [
       "http://127.0.0.1:4533/rest/getCoverArt?id=x",
       "http://127.0.0.1:4533/rest/ping",
@@ -391,7 +391,7 @@ describe("出流族判定 isStreamRequest(探针避让闸的入口级标志)", (
     }
   });
 
-  it("命中即登记避让(进入时判定,不等路由模板):DLNA 出流请求会让探针安静", async () => {
+  it("进入时即识别 DLNA 出流(不等路由模板):按出流档预算,2000ms 不告警", async () => {
     let t = 1_700_000_000_000;
     vi.spyOn(Date, "now").mockImplementation(() => t);
     const app = new Hono();
