@@ -133,7 +133,9 @@ const allNames = computed(() => {
   void haosIconsLoaded.value;
   return getAllMdiNames();
 });
-const results = computed(() => searchIconNames(allNames.value, query.value, 180));
+const results = computed(() =>
+  searchIconNames(allNames.value, query.value, 180).map((n) => (n.startsWith("mdi:") ? n : `mdi:${n}`)),
+);
 const recommended = computed(() => {
   void haosIconsLoaded.value;
   return recommendIconsFor(props.entity, props.domain).filter((icon) => hasMdiIcon(icon));
@@ -157,8 +159,10 @@ function close(): void {
 }
 
 function choose(icon: string): void {
-  pushRecentIcon(icon);
-  emit("select", icon);
+  // 搜索结果来自 MDI 名称表(不带 mdi: 前缀),统一规范化为 mdi:xxx 再写入仪表板
+  const full = icon.startsWith("mdi:") ? icon : `mdi:${icon}`;
+  pushRecentIcon(full);
+  emit("select", full);
   emit("update:modelValue", false);
 }
 

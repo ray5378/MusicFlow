@@ -151,7 +151,7 @@
         <el-button size="small" circle :disabled="disabled || busy" :aria-label="t('haos.control.next')" @click="run('media_next_track', undefined, 'media')">
           <MfIcon name="SkipForward" :size="14" />
         </el-button>
-        <el-button v-if="cap.mute" size="small" circle :disabled="disabled || busy" :aria-label="t('haos.control.mute')" @click="run('volume_mute', !isMuted, 'media')">
+        <el-button v-if="cap.mute" size="small" circle :disabled="disabled || busy" :aria-label="t('haos.control.mute')" @click="onToggleMute">
           <MfIcon :name="isMuted ? 'VolumeX' : 'Volume2'" :size="14" />
         </el-button>
       </div>
@@ -184,12 +184,12 @@
     <div v-if="cap.lock" class="haos-ctl-row">
       <el-button
         size="small"
-        :type="entity.state === 'locked' ? 'default' : 'primary'"
+        :type="lockState === 'locked' ? 'default' : 'primary'"
         plain
         :disabled="disabled || busy"
-        @click="run(entity.state === 'locked' ? 'unlock' : 'lock', undefined, 'lock')"
+        @click="onToggleLock"
       >
-        {{ entity.state === "locked" ? t("haos.control.unlock") : t("haos.control.lock") }}
+        {{ lockState === "locked" ? t("haos.control.unlock") : t("haos.control.lock") }}
       </el-button>
     </div>
 
@@ -273,7 +273,35 @@ function clearOptimisticOn(): void {
 watch(() => props.entity.state, clearOptimisticOn);
 onBeforeUnmount(clearOptimisticOn);
 const isMediaPlaying = computed(() => props.entity.state === "playing");
-const isMuted = computed(() => !!attrs.value.is_volume_muted);
+
+// 静音 / 门锁的乐观状态:避免 WS 回推前快速二次点击基于旧状态发错动作;超时回退真实状态。
+const mutedOptimistic = ref<boolean | null>(null);
+let mutedTimer: ReturnType<typeof setTimeout> | null = null;
+const isMuted = computed(() => (mutedOptimistic.value !== null ? mutedOptimistic.value : !!attrs.value.is_volume_muted));
+function clearMutedOptimistic(): void {
+  if (mutedTimer) {
+    clearTimeout(mutedTimer);
+    mutedTimer = null;
+  }
+  mutedOptimistic.value = null;
+}
+watch(() => attrs.value.is_volume_muted, clearMutedOptimistic);
+
+const lockOptimistic = ref<string | null>(null);
+let lockTimer: ReturnType<typeof setTimeout> | null = null;
+const lockState = computed(() => lockOptimistic.value ?? props.entity.state);
+function clearLockOptimistic(): void {
+  if (lockTimer) {
+    clearTimeout(lockTimer);
+    lockTimer = null;
+  }
+  lockOptimistic.value = null;
+}
+watch(() => props.entity.state, clearLockOptimistic);
+onBeforeUnmount(() => {
+  clearMutedOptimistic();
+  clearLockOptimistic();
+});
 const tempUnit = computed(() => (typeof attrs.value.unit_of_measurement === "string" ? attrs.value.unit_of_measurement : "°C"));
 
 const showControls = computed(() => {
@@ -361,6 +389,26 @@ async function run(action: string, value?: unknown, kind = "act"): Promise<boole
     busy.value = false;
     pendingKind.value = "";
   }
+}
+
+async function onToggleMute(): Promise<void> {
+  if (disabled.value || busy.value) return;
+  const want = !isMuted.value;
+  if (mutedTimer) clearTimeout(mutedTimer);
+  mutedOptimistic.value = want;
+  mutedTimer = setTimeout(clearMutedOptimistic, 3000);
+  const ok = await run("volume_mute", want, "media");
+  if (!ok) clearMutedOptimistic();
+}
+
+async function onToggleLock(): Promise<void> {
+  if (disabled.value || busy.value) return;
+  const action = lockState.value === "locked" ? "unlock" : "lock";
+  if (lockTimer) clearTimeout(lockTimer);
+  lockOptimistic.value = action === "unlock" ? "unlocked" : "locked";
+  lockTimer = setTimeout(clearLockOptimistic, 3000);
+  const ok = await run(action, undefined, "lock");
+  if (!ok) clearLockOptimistic();
 }
 
 async function onToggle(next: unknown): Promise<void> {
