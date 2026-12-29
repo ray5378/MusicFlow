@@ -1,0 +1,277 @@
+// ==================== HAOS 摄像头 HLS 代理 ====================
+// 仅支持 HLS 实时流(不做快照轮询/WebRTC/PTZ):
+//   1. 通过 HA WebSocket `camera.stream (format=hls, return_response=true)` 取流地址;
+//   2. 只允许代理 HA 同源、路径以 `/api/hls/` 开头的资源(防 SSRF / 越权代理);
+//   3. 前端统一请求 `<代理前缀>/hls/master.m3u8`(映射到真实流地址),m3u8 内的
+//      相对/绝对 URI(含 `URI="..."` 属性)重写为 `<代理前缀>/hls/<path under /api/hls/>`;
+//   4. 分片流式转发,带 `Cache-Control: no-store`;上游 404/410 清缓存重取一次;
+//   5. 同一实体 60 秒无访问清掉流地址缓存;不持久化任何录像。
+import http from "node:http";
+import https from "node:https";
+import type { Readable } from "node:stream";
+import { createLogger } from "../../utils/logger.js";
+import type { HaosConfig } from "./types.js";
+
+const log = createLogger("HAOS");
+
+export const CAMERA_STREAM_CACHE_TTL_MS = 30_000;
+export const CAMERA_IDLE_TIMEOUT_MS = 60_000;
+const MAX_M3U8_BYTES = 1024 * 1024;
+
+export class HaosCameraNoStreamError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "HaosCameraNoStreamError";
+  }
+}
+
+export interface UpstreamResponse {
+  status: number;
+  headers: http.IncomingHttpHeaders;
+  stream: Readable;
+}
+
+export interface CameraProxyResult {
+  status: number;
+  headers: Record<string, string>;
+  body: Buffer | Readable;
+}
+
+interface StreamInfo {
+  streamUrl: URL;
+  fetchedAt: number;
+  lastAccess: number;
+}
+
+export interface HaosCameraProxyOptions {
+  getStreamUrl: (entityId: string) => Promise<string>;
+  getConfig: () => HaosConfig;
+  cacheTtlMs?: number;
+  idleMs?: number;
+  /** 测试可注入自定义 HTTP 请求实现;默认走 node http/https。 */
+  requestImpl?: (url: URL, headers: Record<string, string>, allowSelfSigned: boolean) => Promise<UpstreamResponse>;
+}
+
+/** 按 HA 同源 + `/api/hls/` 前缀白名单解析并校验流地址。 */
+export function resolveStreamUrl(raw: string, cfg: HaosConfig): URL {
+  if (!cfg.url) throw new HaosCameraNoStreamError("HA 未配置");
+  let base: URL;
+  try { base = new URL(cfg.url); } catch { throw new HaosCameraNoStreamError("HA 地址非法"); }
+  let resolved: URL;
+  try {
+    resolved = new URL(raw, base.href.endsWith("/") ? base.href : base.href + "/");
+  } catch {
+    throw new HaosCameraNoStreamError("摄像头流地址非法");
+  }
+  if (resolved.origin !== base.origin) throw new HaosCameraNoStreamError("摄像头流地址不在 HA 同源下,已拒绝代理");
+  if (!resolved.pathname.startsWith("/api/hls/")) throw new HaosCameraNoStreamError("摄像头流地址不在 HA HLS 路径下,已拒绝代理");
+  return resolved;
+}
+
+/** 校验代理相对路径(允许字母数字/._-/ 且不含 ..)。 */
+export function isSafeHlsRelPath(rel: string): boolean {
+  if (!rel) return false;
+  if (rel.length > 512) return false;
+  if (rel.startsWith("/") || rel.includes("\\") || rel.includes("..") || rel.includes("//")) return false;
+  return /^[A-Za-z0-9._\-/]+$/.test(rel);
+}
+
+/** 把 m3u8 文本中的 URI 重写为代理前缀下的相对路径(保留 query)。 */
+export function rewriteM3u8(text: string, upstreamUrl: URL, proxyPrefix: string): string {
+  const origin = upstreamUrl.origin;
+  const toProxy = (uri: string): string => {
+    const trimmed = uri.trim();
+    if (!trimmed || trimmed.startsWith("data:") || trimmed.startsWith("skd:")) return uri;
+    let resolved: URL;
+    try { resolved = new URL(trimmed, upstreamUrl); } catch { return uri; }
+    if (resolved.origin !== origin) return uri;
+    if (!resolved.pathname.startsWith("/api/hls/")) return uri;
+    const rel = resolved.pathname.slice("/api/hls/".length);
+    if (!rel || rel.includes("..")) return uri;
+    const prefix = proxyPrefix.endsWith("/") ? proxyPrefix : proxyPrefix + "/";
+    return `${prefix}${rel}${resolved.search || ""}`;
+  };
+  return text
+    .split(/\r?\n/)
+    .map((line) => {
+      const trimmed = line.trim();
+      if (!trimmed) return line;
+      if (trimmed.startsWith("#")) {
+        // 标签内的 URI="..." 属性(EXT-X-KEY / EXT-X-MAP / EXT-X-MEDIA 等)
+        return line.replace(/URI="([^"]*)"/g, (_m, uri: string) => `URI="${toProxy(uri)}"`);
+      }
+      return toProxy(trimmed);
+    })
+    .join("\n");
+}
+
+function defaultRequest(url: URL, headers: Record<string, string>, allowSelfSigned: boolean): Promise<UpstreamResponse> {
+  return new Promise((resolve, reject) => {
+    const mod = url.protocol === "https:" ? https : http;
+    const req = mod.request(
+      {
+        protocol: url.protocol,
+        hostname: url.hostname,
+        port: url.port || (url.protocol === "https:" ? 443 : 80),
+        path: url.pathname + url.search,
+        method: "GET",
+        headers,
+        ...(url.protocol === "https:" ? { rejectUnauthorized: !allowSelfSigned } : {}),
+      },
+      (res) => resolve({ status: res.statusCode || 0, headers: res.headers, stream: res }),
+    );
+    req.on("error", (err) => reject(err));
+    req.setTimeout(15_000, () => {
+      req.destroy(new Error("请求 HA 摄像头流超时"));
+    });
+    req.end();
+  });
+}
+
+function collectStream(stream: Readable, limit: number): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let size = 0;
+    stream.on("data", (c: Buffer) => {
+      size += c.length;
+      if (size > limit) {
+        stream.destroy();
+        reject(new HaosCameraNoStreamError("m3u8 文件过大"));
+        return;
+      }
+      chunks.push(c);
+    });
+    stream.on("end", () => resolve(Buffer.concat(chunks)));
+    stream.on("error", (e) => reject(e));
+  });
+}
+
+export class HaosCameraProxy {
+  private streams = new Map<string, StreamInfo>();
+  private cleanupTimer: ReturnType<typeof setInterval> | null = null;
+  private cacheTtlMs: number;
+  private idleMs: number;
+  private requestImpl: NonNullable<HaosCameraProxyOptions["requestImpl"]>;
+
+  constructor(private opts: HaosCameraProxyOptions) {
+    this.cacheTtlMs = opts.cacheTtlMs ?? CAMERA_STREAM_CACHE_TTL_MS;
+    this.idleMs = opts.idleMs ?? CAMERA_IDLE_TIMEOUT_MS;
+    this.requestImpl = opts.requestImpl ?? defaultRequest;
+    this.cleanupTimer = setInterval(() => this.pruneIdle(), Math.max(1000, Math.floor(this.idleMs / 2)));
+    this.cleanupTimer.unref?.();
+  }
+
+  dispose(): void {
+    if (this.cleanupTimer) { clearInterval(this.cleanupTimer); this.cleanupTimer = null; }
+    this.streams.clear();
+  }
+
+  /** 清掉某实体的流地址缓存(外部强制刷新/测试用)。 */
+  clearEntity(entityId: string): void {
+    this.streams.delete(entityId);
+  }
+
+  private pruneIdle(): void {
+    const now = Date.now();
+    for (const [entityId, info] of this.streams) {
+      if (now - info.lastAccess > this.idleMs) this.streams.delete(entityId);
+    }
+  }
+
+  private async getStreamInfo(entityId: string, force: boolean): Promise<StreamInfo> {
+    const now = Date.now();
+    const cached = this.streams.get(entityId);
+    if (!force && cached && now - cached.fetchedAt < this.cacheTtlMs && now - cached.lastAccess <= this.idleMs) {
+      cached.lastAccess = now;
+      return cached;
+    }
+    if (force) this.streams.delete(entityId);
+    const cfg = this.opts.getConfig();
+    let raw: string;
+    try {
+      raw = await this.opts.getStreamUrl(entityId);
+    } catch (e: any) {
+      if (e?.name === "HaosCameraNoStreamError") throw e;
+      if (e?.code === "HAOS_HA_UNAVAILABLE") throw new HaosCameraNoStreamError("HA 未连接,无法获取摄像头实时流");
+      throw new HaosCameraNoStreamError(e?.message || "该摄像头不支持实时流");
+    }
+    const streamUrl = resolveStreamUrl(raw, cfg);
+    const info: StreamInfo = { streamUrl, fetchedAt: now, lastAccess: now };
+    this.streams.set(entityId, info);
+    return info;
+  }
+
+  /**
+   * 代理一次 HLS 请求。rel 为 `master.m3u8` 或 `/api/hls/` 下的相对路径;
+   * search 为原始 query(如 `?token=...`,原样拼回上游)。
+   */
+  async proxy(entityId: string, rel: string, search = ""): Promise<CameraProxyResult> {
+    if (rel !== "master.m3u8" && !isSafeHlsRelPath(rel)) {
+      throw new HaosCameraNoStreamError("非法的 HLS 路径");
+    }
+    const cfg = this.opts.getConfig();
+    if (!cfg.url) throw new HaosCameraNoStreamError("HA 未配置");
+    let origin: string;
+    try { origin = new URL(cfg.url).origin; } catch { throw new HaosCameraNoStreamError("HA 地址非法"); }
+
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const info = await this.getStreamInfo(entityId, attempt === 1);
+      const target = rel === "master.m3u8"
+        ? new URL(info.streamUrl.href)
+        : new URL(`/api/hls/${rel}${search || ""}`, origin);
+      if (!target.pathname.startsWith("/api/hls/")) throw new HaosCameraNoStreamError("摄像头流地址不在 HA HLS 路径下,已拒绝代理");
+
+      let upstream: UpstreamResponse;
+      try {
+        upstream = await this.requestImpl(
+          target,
+          { Authorization: `Bearer ${cfg.token}`, Accept: "*/*", "User-Agent": "MusicFlow-HAOS" },
+          cfg.allowSelfSigned,
+        );
+      } catch (e: any) {
+        throw new HaosCameraNoStreamError(`取流失败: ${e?.message || e}`);
+      }
+
+      // 上游 404/410:清缓存重取一次流地址(HA 每次开流地址会变化)。
+      if ((upstream.status === 404 || upstream.status === 410) && attempt === 0) {
+        upstream.stream.resume();
+        this.streams.delete(entityId);
+        continue;
+      }
+
+      if (upstream.status < 200 || upstream.status >= 300) {
+        upstream.stream.resume();
+        if (rel === "master.m3u8") {
+          throw new HaosCameraNoStreamError(`摄像头取流失败(HA 返回 HTTP ${upstream.status})`);
+        }
+        // 非 m3u8 资源:透传上游状态码。
+        return { status: upstream.status, headers: { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" }, body: Buffer.from("") };
+      }
+
+      const contentType = String(upstream.headers["content-type"] || "");
+      const isM3u8 = rel === "master.m3u8" || target.pathname.endsWith(".m3u8") || /mpegurl/i.test(contentType);
+      if (isM3u8) {
+        const buf = await collectStream(upstream.stream, MAX_M3U8_BYTES);
+        const text = buf.toString("utf8");
+        // 代理前缀 = 当前请求的 `.../hls/` 目录(相对当前页面 URL 解析)
+        const rewritten = rewriteM3u8(text, target, "hls/");
+        return {
+          status: 200,
+          headers: { "content-type": "application/vnd.apple.mpegurl", "cache-control": "no-store" },
+          body: Buffer.from(rewritten, "utf8"),
+        };
+      }
+      return {
+        status: upstream.status,
+        headers: {
+          "content-type": contentType || "application/octet-stream",
+          "cache-control": "no-store",
+        },
+        body: upstream.stream,
+      };
+    }
+    throw new HaosCameraNoStreamError("摄像头取流失败");
+  }
+}
+
+export { log as cameraProxyLog };

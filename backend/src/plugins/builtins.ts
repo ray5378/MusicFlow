@@ -69,6 +69,8 @@ import {
 } from "../services/plugin/core/contentJudge.js";
 import { smartShuffleManifest, smartShufflePlugin } from "../services/plugin/core/smartShuffle.js";
 import { monitorManifest, monitorPlugin } from "../services/plugin/core/monitor.js";
+// HAOS 内置智能家居控制台(2026-12-30):配置面在插件(HA 地址/令牌),连接与仪表板逻辑在 services/haos。
+import { haosManifest, haosPlugin } from "../services/plugin/core/haos.js";
 // ---- playerPage(播放器页模块:客户端 / 群组,永久启用,不参与播放解析) ----
 import { clientPageManifest, clientPagePlugin } from "../services/plugin/playerPage/client.js";
 import { groupPageManifest, groupPagePlugin } from "../services/plugin/playerPage/group.js";
@@ -154,6 +156,8 @@ export const BUILTIN_CORE_PLUGINS: BuiltinPlugin[] = [
   { manifest: smartShuffleManifest, impl: smartShufflePlugin },
   // 运行监控(2026-12-28):全局巡检参数与五类总开关。
   { manifest: monitorManifest, impl: monitorPlugin },
+  // HAOS 内置智能家居控制台(2026-12-30):HA 地址/令牌 + Lovelace 风格仪表板(权限 haos.use / haos.manage)。
+  { manifest: haosManifest, impl: haosPlugin },
 ];
 
 /** All built-in plugins (any type). 全部内置插件永久启用，无插件级开关。 */

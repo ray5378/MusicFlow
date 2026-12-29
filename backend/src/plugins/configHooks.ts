@@ -171,6 +171,16 @@ const HOOKS: PluginConfigSaveHook[] = [
     },
   },
   {
+    // HAOS 内置智能家居控制台:保存 haUrl/haToken/haAllowSelfSigned 后立即按新配置
+    // 重连 HA(未配置时停止连接),无需重启容器。动态 import 避免插件钩子模块加载期
+    // 就把 HA 运行时依赖拉进测试/子进程。
+    id: "haos",
+    async afterSave() {
+      const { reloadHaosRuntime } = await import("../services/haos/runtime.js");
+      reloadHaosRuntime();
+    },
+  },
+  {
     // 通用钩子(不绑定插件 id):任何保存了 syncCronEnabled / syncCronExpr 的插件
     // 保存前校验 cron 表达式;与全局每日定时任务无关,只校验插件自身配置。
     id: "*",

@@ -1,0 +1,767 @@
+<template>
+  <div class="haos-page">
+    <!-- ===== 页头:大标题 + 连接状态 + 编辑/完成(不改浏览器标签标题) ===== -->
+    <div class="page-header haos-header">
+      <div class="page-title">
+        <h2>{{ t("haos.title") }}</h2>
+      </div>
+      <div class="haos-header__actions">
+        <span class="haos-status" :class="'is-' + statusClass">
+          <span class="haos-status__dot" />
+          <span class="haos-status__text">{{ statusText }}</span>
+        </span>
+        <el-button
+          v-if="store.status.configured && !store.status.connected"
+          size="small"
+          :loading="store.reconnecting"
+          @click="store.reconnect()"
+        >
+          {{ t("haos.connection.retry") }}
+        </el-button>
+        <el-button
+          v-if="canManage"
+          size="small"
+          :type="store.editing ? 'primary' : 'default'"
+          :loading="finishing"
+          @click="toggleEditing"
+        >
+          <MfIcon :name="store.editing ? 'Check' : 'Pencil'" :size="13" />
+          {{ store.editing ? t("haos.header.done") : t("haos.header.edit") }}
+        </el-button>
+      </div>
+    </div>
+
+    <!-- ===== 未配置引导 ===== -->
+    <div v-if="store.loaded && !store.status.configured" class="haos-banner haos-banner--info">
+      <MfIcon name="Info" :size="16" />
+      <span class="haos-banner__text">{{ t("haos.connection.notConfiguredHint") }}</span>
+      <el-button v-if="auth.isAdmin" size="small" type="primary" @click="goPlugins">
+        {{ t("haos.connection.goPlugins") }}
+      </el-button>
+    </div>
+
+    <!-- ===== 版本冲突提示(暂停自动保存,重新加载会丢弃本地修改) ===== -->
+    <div v-if="store.conflict" class="haos-banner haos-banner--error">
+      <MfIcon name="TriangleAlert" :size="16" />
+      <span class="haos-banner__text">{{ t("haos.conflict.message") }}</span>
+      <el-button size="small" type="primary" @click="onReloadDashboard">{{ t("haos.conflict.reload") }}</el-button>
+    </div>
+
+    <!-- ===== 加载/加载失败 ===== -->
+    <div v-if="store.loading && !store.loaded" class="haos-state">
+      <MfIcon name="Loader2" spin :size="24" />
+      <span>{{ t("haos.loading") }}</span>
+    </div>
+    <div v-else-if="store.loadError && !store.loaded" class="haos-state haos-state--error">
+      <MfIcon name="TriangleAlert" :size="26" />
+      <span>{{ store.loadError }}</span>
+      <el-button size="small" @click="reloadPage">{{ t("haos.retry") }}</el-button>
+    </div>
+
+    <template v-else>
+      <!-- ===== 工具栏:视图页签 + 保存状态 + 编辑操作 ===== -->
+      <div class="haos-toolbar">
+        <div class="haos-tabs" role="tablist">
+          <button
+            v-for="v in views"
+            :key="v.id"
+            type="button"
+            role="tab"
+            class="haos-tab"
+            :class="{ 'is-active': v.id === activeView?.id }"
+            :aria-selected="v.id === activeView?.id"
+            @click="store.activeViewId = v.id"
+          >
+            <span class="haos-tab__title">{{ v.title || t("haos.toolbar.untitledView") }}</span>
+          </button>
+          <button
+            v-if="store.editing"
+            type="button"
+            class="haos-tab haos-tab--add"
+            :aria-label="t('haos.views.add')"
+            :title="t('haos.views.add')"
+            @click="addView"
+          >
+            <MfIcon name="Plus" :size="14" />
+          </button>
+        </div>
+
+        <div class="haos-toolbar__right">
+          <button
+            v-if="store.saveState !== 'idle'"
+            type="button"
+            class="haos-save"
+            :class="'is-' + store.saveState"
+            :disabled="store.saveState === 'saving' || store.conflict"
+            @click="onSaveClick"
+          >
+            <MfIcon v-if="store.saveState === 'saving'" name="Loader2" spin :size="13" />
+            <MfIcon v-else-if="store.saveState === 'error'" name="TriangleAlert" :size="13" />
+            <MfIcon v-else name="Check" :size="13" />
+            <span>{{ saveLabel }}</span>
+          </button>
+
+          <el-button v-if="store.editing && activeView" size="small" @click="openViewSettings">
+            <MfIcon name="Settings" :size="13" />
+            {{ t("haos.toolbar.viewSettings") }}
+          </el-button>
+
+          <el-dropdown v-if="store.editing" trigger="click" @command="onAddCardCommand">
+            <el-button size="small" type="primary">
+              <MfIcon name="Plus" :size="13" />
+              {{ t("haos.toolbar.addCard") }}
+            </el-button>
+            <template #dropdown>
+              <el-dropdown-menu>
+                <el-dropdown-item v-for="ct in CARD_TYPES" :key="ct" :command="ct">
+                  {{ t("haos.cards." + ct) }}
+                </el-dropdown-item>
+              </el-dropdown-menu>
+            </template>
+          </el-dropdown>
+        </div>
+      </div>
+
+      <!-- ===== 桌面 12 列栅格 ===== -->
+      <div v-if="!isMobile" class="haos-content">
+        <div v-if="cards.length === 0" class="haos-empty">
+          <HaosIcon name="mdi:view-dashboard-outline" :size="42" />
+          <span>{{ t("haos.toolbar.emptyHint") }}</span>
+        </div>
+        <GridCanvas
+          v-else
+          :cards="cards"
+          :editing="store.editing"
+          @commit="onGridCommit"
+          @edit="openEditCard"
+          @delete="confirmDeleteCard"
+        />
+      </div>
+
+      <!-- ===== 移动端单列 + 基本编辑(无拖拽/缩放) ===== -->
+      <div v-else class="haos-mobile">
+        <div v-if="sortedCards.length === 0" class="haos-empty">
+          <HaosIcon name="mdi:view-dashboard-outline" :size="42" />
+          <span>{{ t("haos.toolbar.emptyHint") }}</span>
+        </div>
+        <div
+          v-for="card in sortedCards"
+          :key="card.id"
+          class="haos-mobile__item"
+          :class="{ 'is-editing': store.editing }"
+        >
+          <div class="haos-mobile__card">
+            <CardHost :card="card" :editing="store.editing" />
+          </div>
+          <div v-if="store.editing" class="haos-mobile__actions">
+            <el-button size="small" :disabled="isFirstCard(card)" @click="onMoveCard(card, -1)">
+              <MfIcon name="ChevronUp" :size="13" />{{ t("haos.editor.moveUp") }}
+            </el-button>
+            <el-button size="small" :disabled="isLastCard(card)" @click="onMoveCard(card, 1)">
+              <MfIcon name="ChevronDown" :size="13" />{{ t("haos.editor.moveDown") }}
+            </el-button>
+            <el-button size="small" @click="openEditCard(card)">
+              <MfIcon name="Pencil" :size="13" />{{ t("haos.editor.editCard") }}
+            </el-button>
+            <el-button size="small" type="danger" plain @click="confirmDeleteCard(card)">
+              <MfIcon name="Trash2" :size="13" />{{ t("haos.editor.deleteCard") }}
+            </el-button>
+          </div>
+        </div>
+      </div>
+    </template>
+
+    <!-- ===== 卡片编辑弹窗(新增/编辑共用) ===== -->
+    <CardEditorDialog
+      v-model="editorOpen"
+      :mode="editorMode"
+      :card-type="editorType"
+      :card="editorCard"
+      :mobile="isMobile"
+      @submit="onCardSubmit"
+    />
+
+    <!-- ===== 视图设置弹窗(改名/排序/删除) ===== -->
+    <el-dialog
+      v-model="viewDialogOpen"
+      :append-to-body="true"
+      :title="t('haos.views.settings')"
+      width="420px"
+      class="haos-dialog"
+    >
+      <div class="haos-viewdlg">
+        <span class="haos-viewdlg__label">{{ t("haos.views.name") }}</span>
+        <el-input v-model="viewDraftName" maxlength="100" @keyup.enter="saveViewName" />
+        <div class="haos-viewdlg__actions">
+          <el-button size="small" :disabled="activeViewIndex <= 0" @click="moveView(-1)">
+            {{ t("haos.views.moveLeft") }}
+          </el-button>
+          <el-button size="small" :disabled="activeViewIndex >= views.length - 1" @click="moveView(1)">
+            {{ t("haos.views.moveRight") }}
+          </el-button>
+          <el-button size="small" type="danger" plain :disabled="views.length <= 1" @click="deleteView">
+            {{ t("haos.views.delete") }}
+          </el-button>
+        </div>
+      </div>
+      <template #footer>
+        <el-button @click="viewDialogOpen = false">{{ t("haos.editor.cancel") }}</el-button>
+        <el-button type="primary" @click="saveViewName">{{ t("haos.editor.save") }}</el-button>
+      </template>
+    </el-dialog>
+  </div>
+</template>
+
+<script setup lang="ts">
+import { computed, onBeforeUnmount, onMounted, ref } from "vue";
+import { onBeforeRouteLeave, useRouter } from "vue-router";
+import { ElMessage, ElMessageBox } from "element-plus";
+import { useI18n } from "vue-i18n";
+import HaosIcon from "./components/HaosIcon.vue";
+import CardHost from "./components/CardHost.vue";
+import GridCanvas from "./components/GridCanvas.vue";
+import CardEditorDialog from "./components/CardEditorDialog.vue";
+import { useHaosStore } from "./store";
+import { useAuthStore } from "@/stores/auth";
+import { useIsMobile } from "@/composables/useIsMobile";
+import { PERM } from "@/utils/perms";
+import {
+  layoutBottom,
+  moveCardOrder,
+  nextViewId,
+  sortCardsForMobile,
+} from "./grid";
+import type { HaosCard, HaosCardType } from "./types";
+
+const CARD_TYPES: HaosCardType[] = ["tile", "entities", "heading", "button", "camera"];
+
+const { t } = useI18n();
+const router = useRouter();
+const store = useHaosStore();
+const auth = useAuthStore();
+const isMobile = useIsMobile();
+
+const canUse = computed(() => auth.isAdmin || auth.permissions?.[PERM.HAOS_USE] === true);
+const canManage = computed(() => auth.isAdmin || auth.permissions?.[PERM.HAOS_MANAGE] === true);
+
+const finishing = ref(false);
+const editorOpen = ref(false);
+const editorMode = ref<"add" | "edit">("add");
+const editorType = ref<HaosCardType>("tile");
+const editorCard = ref<HaosCard | null>(null);
+const viewDialogOpen = ref(false);
+const viewDraftName = ref("");
+
+const views = computed(() => store.dashboard.views);
+const activeView = computed(() => store.activeView);
+const cards = computed(() => activeView.value?.cards ?? []);
+const sortedCards = computed(() => sortCardsForMobile(cards.value));
+const activeViewIndex = computed(() => views.value.findIndex((v) => v.id === activeView.value?.id));
+
+const statusClass = computed(() => {
+  const st = store.status;
+  if (!st.configured) return "unconfigured";
+  if (st.connected) return "connected";
+  if (st.state === "connecting") return "connecting";
+  return "disconnected";
+});
+
+const statusText = computed(() => {
+  const st = store.status;
+  if (!st.configured) return t("haos.connection.unconfigured");
+  if (st.connected) {
+    return st.haVersion
+      ? t("haos.connection.connectedVersion", { version: st.haVersion })
+      : t("haos.connection.connected");
+  }
+  if (st.state === "connecting") return t("haos.connection.connecting");
+  if (st.reconnectAttempt > 0) return t("haos.connection.disconnectedAttempt", { count: st.reconnectAttempt });
+  return t("haos.connection.disconnected");
+});
+
+const saveLabel = computed(() => {
+  if (store.saveState === "saving") return t("haos.save.saving");
+  if (store.saveState === "saved") return t("haos.save.saved");
+  if (store.saveState === "error") return t("haos.save.error");
+  return "";
+});
+
+function goPlugins(): void {
+  void router.push("/admin/plugins");
+}
+
+async function reloadPage(): Promise<void> {
+  await store.load();
+  if (!store.loadError) store.connectSocket();
+}
+
+async function toggleEditing(): Promise<void> {
+  if (!store.editing) {
+    store.setEditing(true);
+    return;
+  }
+  finishing.value = true;
+  try {
+    store.setEditing(false);
+    await store.flushSave();
+  } finally {
+    finishing.value = false;
+  }
+}
+
+function onSaveClick(): void {
+  if (store.saveState === "error" && !store.conflict) void store.retrySave();
+}
+
+async function onReloadDashboard(): Promise<void> {
+  try {
+    await ElMessageBox.confirm(t("haos.conflict.reloadConfirm"), t("haos.conflict.confirmTitle"), {
+      type: "warning",
+      confirmButtonText: t("haos.conflict.reload"),
+      cancelButtonText: t("haos.editor.cancel"),
+    });
+  } catch {
+    return;
+  }
+  await store.reloadDashboard();
+}
+
+function onAddCardCommand(type: string): void {
+  editorMode.value = "add";
+  editorType.value = type as HaosCardType;
+  editorCard.value = null;
+  editorOpen.value = true;
+}
+
+function openEditCard(card: HaosCard): void {
+  editorMode.value = "edit";
+  editorType.value = card.type;
+  editorCard.value = JSON.parse(JSON.stringify(card)) as HaosCard;
+  editorOpen.value = true;
+}
+
+function onCardSubmit(card: HaosCard): void {
+  const viewId = store.activeViewId;
+  const isAdd = editorMode.value === "add";
+  store.updateDashboard((draft) => {
+    const view = draft.views.find((v) => v.id === viewId) ?? draft.views[0];
+    if (!view) return;
+    if (isAdd) {
+      const placed: HaosCard = {
+        ...card,
+        x: 0,
+        y: layoutBottom(view.cards),
+        ...(isMobile.value ? { w: 12 } : {}),
+      };
+      view.cards.push(placed);
+    } else {
+      const idx = view.cards.findIndex((c) => c.id === card.id);
+      if (idx >= 0) view.cards.splice(idx, 1, card);
+    }
+  });
+}
+
+async function confirmDeleteCard(card: HaosCard): Promise<void> {
+  try {
+    await ElMessageBox.confirm(t("haos.editor.deleteConfirm"), t("haos.editor.deleteCard"), {
+      type: "warning",
+      confirmButtonText: t("haos.editor.delete"),
+      cancelButtonText: t("haos.editor.cancel"),
+    });
+  } catch {
+    return;
+  }
+  const viewId = store.activeViewId;
+  store.updateDashboard((draft) => {
+    const view = draft.views.find((v) => v.id === viewId);
+    if (view) view.cards = view.cards.filter((c) => c.id !== card.id);
+  });
+}
+
+function onGridCommit(nextCards: HaosCard[]): void {
+  const viewId = store.activeViewId;
+  store.updateDashboard((draft) => {
+    const view = draft.views.find((v) => v.id === viewId);
+    if (view) view.cards = nextCards.map((c) => ({ ...c }));
+  });
+}
+
+function onMoveCard(card: HaosCard, dir: -1 | 1): void {
+  const viewId = store.activeViewId;
+  store.updateDashboard((draft) => {
+    const view = draft.views.find((v) => v.id === viewId);
+    if (view) view.cards = moveCardOrder(view.cards, card.id, dir);
+  });
+}
+
+function isFirstCard(card: HaosCard): boolean {
+  return sortedCards.value[0]?.id === card.id;
+}
+
+function isLastCard(card: HaosCard): boolean {
+  const list = sortedCards.value;
+  return list[list.length - 1]?.id === card.id;
+}
+
+function addView(): void {
+  const id = nextViewId(views.value);
+  store.updateDashboard((draft) => {
+    draft.views.push({
+      id,
+      title: t("haos.views.defaultName", { index: draft.views.length + 1 }),
+      cards: [],
+    });
+  });
+  store.activeViewId = id;
+}
+
+function openViewSettings(): void {
+  viewDraftName.value = activeView.value?.title ?? "";
+  viewDialogOpen.value = true;
+}
+
+function saveViewName(): void {
+  const name = viewDraftName.value.trim();
+  if (!name) {
+    ElMessage.warning(t("haos.views.emptyName"));
+    return;
+  }
+  const viewId = store.activeViewId;
+  store.updateDashboard((draft) => {
+    const view = draft.views.find((v) => v.id === viewId);
+    if (view) view.title = name;
+  });
+  viewDialogOpen.value = false;
+}
+
+function moveView(dir: -1 | 1): void {
+  const viewId = store.activeViewId;
+  store.updateDashboard((draft) => {
+    const idx = draft.views.findIndex((v) => v.id === viewId);
+    const target = idx + dir;
+    if (idx < 0 || target < 0 || target >= draft.views.length) return;
+    const tmp = draft.views[idx];
+    draft.views[idx] = draft.views[target];
+    draft.views[target] = tmp;
+  });
+}
+
+async function deleteView(): Promise<void> {
+  if (views.value.length <= 1) {
+    ElMessage.warning(t("haos.views.lastViewCannotDelete"));
+    return;
+  }
+  const viewId = store.activeViewId;
+  const current = views.value.find((v) => v.id === viewId);
+  try {
+    await ElMessageBox.confirm(
+      t("haos.views.deleteConfirm", { name: current?.title || t("haos.toolbar.untitledView") }),
+      t("haos.views.deleteTitle"),
+      {
+        type: "warning",
+        confirmButtonText: t("haos.views.delete"),
+        cancelButtonText: t("haos.editor.cancel"),
+      },
+    );
+  } catch {
+    return;
+  }
+  store.updateDashboard((draft) => {
+    draft.views = draft.views.filter((v) => v.id !== viewId);
+  });
+  viewDialogOpen.value = false;
+  store.activeViewId = store.dashboard.views[0]?.id ?? "";
+}
+
+onMounted(async () => {
+  if (!canUse.value) {
+    void router.replace("/");
+    return;
+  }
+  await store.load();
+  if (!store.loadError) store.connectSocket();
+  else ElMessage.error(store.loadError);
+});
+
+onBeforeRouteLeave(async () => {
+  await store.flushSave();
+  store.teardown();
+});
+
+onBeforeUnmount(() => {
+  store.disconnectSocket();
+});
+</script>
+
+<style lang="scss" scoped>
+.haos-page {
+  padding: 22px 28px 120px;
+  max-width: 1440px;
+  margin: 0 auto;
+  min-width: 0;
+}
+.haos-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-bottom: 14px;
+}
+.haos-header .page-title h2 {
+  font-size: 28px;
+  font-weight: 700;
+  margin: 0;
+}
+.haos-header__actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.haos-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--fnos-text-secondary);
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: var(--mf-fill-1);
+  border: 1px solid var(--mf-border-1);
+  max-width: 100%;
+}
+.haos-status__dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--fnos-text-muted);
+  flex: 0 0 auto;
+}
+.haos-status.is-connected {
+  color: var(--fnos-text-primary);
+}
+.haos-status.is-connected .haos-status__dot {
+  background: var(--fnos-green);
+  box-shadow: 0 0 0 3px var(--mf-green-soft);
+}
+.haos-status.is-connecting .haos-status__dot {
+  background: var(--fnos-yellow);
+}
+.haos-status.is-disconnected .haos-status__dot {
+  background: var(--fnos-red);
+}
+.haos-status.is-unconfigured .haos-status__dot {
+  background: var(--fnos-text-muted);
+}
+.haos-status__text {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.haos-banner {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 10px 14px;
+  border-radius: var(--fnos-radius);
+  margin-bottom: 12px;
+  font-size: 13px;
+  border: 1px solid var(--mf-border-2);
+  background: var(--mf-surface-1);
+  color: var(--fnos-text-primary);
+}
+.haos-banner__text {
+  flex: 1 1 220px;
+  min-width: 0;
+  line-height: 1.5;
+}
+.haos-banner--info {
+  border-color: var(--mf-blue-border);
+  background: var(--mf-blue-soft);
+}
+.haos-banner--error {
+  border-color: var(--mf-danger-border);
+  background: var(--mf-danger-soft);
+  color: var(--mf-danger-text);
+}
+.haos-state {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 64px 16px;
+  color: var(--fnos-text-secondary);
+  font-size: 13px;
+}
+.haos-state--error {
+  color: var(--mf-danger-text);
+}
+.haos-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-bottom: 14px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--mf-border-1);
+}
+.haos-tabs {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1 1 240px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  padding-bottom: 2px;
+  scrollbar-width: thin;
+}
+.haos-tab {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 6px 14px;
+  border-radius: 999px;
+  border: 1px solid var(--mf-border-2);
+  background: var(--mf-fill-1);
+  color: var(--fnos-text-secondary);
+  font-size: 13px;
+  cursor: pointer;
+  font-family: inherit;
+  white-space: nowrap;
+  max-width: 200px;
+}
+.haos-tab:hover {
+  background: var(--mf-fill-3);
+  color: var(--fnos-text-primary);
+}
+.haos-tab.is-active {
+  background: var(--mf-blue-soft-strong);
+  border-color: var(--mf-blue-border);
+  color: var(--fnos-text-primary);
+  font-weight: 600;
+}
+.haos-tab--add {
+  padding: 6px 10px;
+  color: var(--fnos-blue);
+}
+.haos-tab__title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.haos-toolbar__right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.haos-save {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  padding: 4px 8px;
+  border-radius: var(--fnos-radius-sm);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--fnos-text-secondary);
+  cursor: pointer;
+  font-family: inherit;
+}
+.haos-save:disabled {
+  cursor: default;
+}
+.haos-save.is-saved {
+  color: var(--fnos-green);
+}
+.haos-save.is-error {
+  color: var(--mf-danger-text);
+  border-color: var(--mf-danger-border);
+  background: var(--mf-danger-soft);
+}
+.haos-content {
+  min-height: 240px;
+}
+.haos-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  padding: 72px 16px;
+  text-align: center;
+  color: var(--fnos-text-tertiary);
+  font-size: 13px;
+  border: 1px dashed var(--mf-border-2);
+  border-radius: var(--fnos-radius-lg);
+  background: var(--mf-fill-1);
+}
+.haos-mobile {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.haos-mobile__item {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+.haos-mobile__card {
+  background: var(--mf-surface-2);
+  border: 1px solid var(--mf-border-1);
+  border-radius: var(--fnos-radius-lg);
+  overflow: hidden;
+  box-shadow: var(--mf-shadow-card);
+  min-height: 76px;
+}
+.haos-mobile__item.is-editing .haos-mobile__card {
+  pointer-events: none;
+  border-color: var(--mf-blue-border);
+}
+.haos-mobile__actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.haos-viewdlg {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.haos-viewdlg__label {
+  font-size: 12px;
+  color: var(--fnos-text-secondary);
+}
+.haos-viewdlg__actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 6px;
+}
+@media (max-width: 768px) {
+  .haos-page {
+    padding: 14px 12px 140px;
+  }
+  .haos-header .page-title h2 {
+    font-size: 24px;
+  }
+  .haos-toolbar {
+    align-items: flex-start;
+  }
+  .haos-tabs {
+    flex: 1 1 100%;
+  }
+  .haos-toolbar__right {
+    width: 100%;
+    justify-content: flex-start;
+  }
+}
+</style>

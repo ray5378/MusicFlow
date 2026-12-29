@@ -42,6 +42,7 @@ import {
   setDailyRunner, startDailyScheduler, getDailyMasterEnabled, formatDailyTime,
 } from "./services/dailyScheduler.js";
 import { startPluginJobScheduler } from "./services/plugin/jobScheduler.js";
+import { startHaosRuntime, stopHaosRuntime } from "./services/haos/runtime.js";
 import { smartShuffleAdmin } from "./services/pluginAccess.js";
 import { seedPreloadedPlugins } from "./services/system/preloadedPlugins.js";
 import { runWithLocale, parseLocale, translate } from "./i18n.js";
@@ -329,6 +330,9 @@ log.info(`[DAILY-SCHEDULER] 每日同步时刻: ${formatDailyTime()}`);
 // 插件自定义 cron 定时(P2-1,manifest.jobs):每 60s tick,游标落库 plugin_job_state,
 // 到点复用 runPluginJob(串行锁/落库/WS 进度/重试/全局批量子进程)。
 startPluginJobScheduler();
+// HAOS 智能家居控制台:按插件配置连接 Home Assistant(get_states + state_changed 实时推送);
+// 未配置时保持空闲,不阻断启动;配置保存后由 configHooks 触发重连。
+startHaosRuntime();
 
 // 启动补拉:原先「只要总开关开就无条件全量跑一次」,改为 boot-sync——
 // 只跑把「容器启动时拉取一次」(runOnBoot)显式打开的插件,**默认一个都不跑**。
@@ -558,6 +562,7 @@ const port = parseInt(process.env.PORT || "46400", 10);
 // accepts an `override.fetch` hook — here we just bypass it and use the
 // adaptor's request handler directly.
 import { initWebSocketServer } from "./services/ws/index.js";
+import { initHaosWs } from "./services/haos/ws.js";
 import { startMdnsBroadcast, stopMdnsBroadcast } from "./services/discovery/mdns.js";
 import { getPlayerController, getQueueController, wirePlayerQueueControllers } from "./services/player/index.js";
 import { getCachedDevices } from "./services/deviceRegistry/index.js";
@@ -570,6 +575,7 @@ import { startOrphanPruner } from "./services/memory/pruneOrphans.js";
 const server = createServer(getRequestListener(app.fetch));
 
 initWebSocketServer(server);
+initHaosWs(server);
 
 // Load persisted device queues from DB so cast state survives backend restart.
 getQueueController().loadFromDb();
@@ -863,6 +869,7 @@ async function gracefulShutdown(sig: string): Promise<void> {
     ]);
     qc.retainActiveQueues(activeBefore); // 关停尾声:恢复活跃标记,保住下次启动的自动续播
   } catch { /* 停传输失败也要继续退出 */ }
+  try { stopHaosRuntime(); } catch { /* 关闭 HA 连接失败不阻塞退出 */ }
   // MA 客户端放在最后关：上面的 stop 命令还需要它下发。
   try { await stopMaRuntime(); } catch { /* MA 断开失败不阻塞退出 */ }
   try { server.close(); } catch { /* ignore */ }

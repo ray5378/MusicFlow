@@ -40,6 +40,8 @@ const VALID_CAPS = [
   "artistInfo",
   // core 内置行为插件(配置面在插件、逻辑在核心)
   "songGroup", "importGate", "streamFallback", "playPreference", "preProbe",
+  // HAOS 内置智能家居控制台(配置面仅 HA 地址/令牌,连接与仪表板逻辑在核心 services/haos/*)
+  "haos",
 ];
 // 纯配置型 core 能力:无 impl 方法(逻辑在核心),故豁免 CAP_METHODS 映射要求。
 // 每项必须写明「核心消费点」,便于人工核对"声明不会静默失效"。
@@ -49,6 +51,7 @@ const CONFIG_ONLY_CAPS: Record<string, string> = {
   streamFallback: "services/source/online/streamFallback.ts(ensurePlayableStream/findFallbackStream)",
   playPreference: "routes/rest/index.ts(resolvePreferredSong)读 shouldPreferLocal/shouldFallbackToWeb",
   preProbe: "services/player/QueueController.ts 预探测调度器读 readPreProbeConfig()",
+  haos: "services/haos/config.ts(readHaosConfig) + runtime.ts(startHaosRuntime/reloadHaosRuntime) + routes/api/haos.ts(/rest/api/v1/haos/*) + /ws/haos",
 };
 // 能力 → 方法映射:与 sandbox.ts CAP_METHODS 基本一致,但以核心真实消费点为准
 // （renderer 经 rendererHost/discover,sandbox.ts 未列;comboPlaylist 经
@@ -130,6 +133,8 @@ const BUILTINS: Array<{ id: string; file: string; exportName: string }> = [
   { id: "core-import-gate", file: "../src/services/plugin/core/importGate.js", exportName: "importGateManifest" },
   { id: "core-stream-fallback", file: "../src/services/plugin/core/streamFallbackPlugin.js", exportName: "streamFallbackManifest" },
   { id: "core-pre-probe", file: "../src/services/plugin/core/preProbe.js", exportName: "preProbeManifest" },
+  // HAOS 内置智能家居控制台(2026-12-30;配置面只有 HA 地址/长期令牌,连接与仪表板逻辑在 core 服务)
+  { id: "haos", file: "../src/services/plugin/core/haos.js", exportName: "haosManifest" },
 ];
 
 const errors: string[] = [];

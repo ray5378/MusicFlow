@@ -86,6 +86,7 @@ export const PLUGIN_CAPABILITIES = [
   "playPreference", // 播放优选:首选 Local + local 失败回退平台
   "playerPage",     // 播放器页模块声明(模块 schema + 归一化行;不参与播放解析)
   "runtimeMonitor",  // 运行监控(配置卡片是全局巡检参数;监控逻辑在核心;强制启用)
+  "haos",            // HAOS 内置智能家居控制台(配置卡片是 HA 地址/令牌;连接与仪表板逻辑在核心服务)
 ] as const;
 export type PluginCapability = (typeof PLUGIN_CAPABILITIES)[number];
 
@@ -107,6 +108,7 @@ export const BUILTIN_ONLY_CAPABILITIES: readonly PluginCapability[] = [
   "playerPage",
   "playlistCoverRepair",
   "runtimeMonitor",
+  "haos",
 ];
 
 /** 允许外置插件声明但沙箱不暴露方法的标记/遗留能力(核心据此做轮换/兼容;

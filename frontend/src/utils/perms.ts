@@ -20,6 +20,8 @@ export const PERM = {
   STUDY_STREAM: "study.stream", // 学习模块:点播入库与学习进度上报
   SETTINGS_MANAGE: "settings.manage", // 系统设置
   USER_MANAGE: "user.manage", // 用户管理
+  HAOS_USE: "haos.use", // HAOS:查看与控制智能家居实体
+  HAOS_MANAGE: "haos.manage", // HAOS:编辑仪表板
 } as const;
 
 export type PermKey = (typeof PERM)[keyof typeof PERM];
@@ -38,4 +40,5 @@ export const ROUTE_PERM: Record<string, PermKey | undefined> = {
   "/groups": undefined, // 管理页仍按 requiresAdmin
   "/flows": PERM.FLOW_MANAGE,
   "/study": PERM.STUDY_BROWSE,
+  "/haos": PERM.HAOS_USE,
 };

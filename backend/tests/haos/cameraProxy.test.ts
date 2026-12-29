@@ -1,0 +1,207 @@
+// HAOS 摄像头 HLS 代理单测:mock HA HTTP 服务 + rewrite/白名单/失败路径。
+import "../plugins/_env.js";
+import { describe, it, expect, beforeAll, afterAll } from "vitest";
+import http from "node:http";
+import { Readable } from "node:stream";
+import {
+  HaosCameraProxy,
+  HaosCameraNoStreamError,
+  isSafeHlsRelPath,
+  resolveStreamUrl,
+  rewriteM3u8,
+} from "../../src/services/haos/cameraProxy.js";
+import type { HaosConfig } from "../../src/services/haos/types.js";
+
+function cfg(url: string, token = "secret-token"): HaosConfig {
+  return { configured: true, url, wsUrl: url.replace(/^http/, "ws"), token, allowSelfSigned: false };
+}
+
+async function bodyToBuffer(body: Buffer | Readable): Promise<Buffer> {
+  if (Buffer.isBuffer(body)) return body;
+  const chunks: Buffer[] = [];
+  for await (const c of body) chunks.push(Buffer.from(c));
+  return Buffer.concat(chunks);
+}
+
+describe("HAOS 摄像头代理(纯函数)", () => {
+  it("resolveStreamUrl 仅接受 HA 同源且 /api/hls/ 前缀", () => {
+    const c = cfg("http://192.168.1.5:8123");
+    expect(resolveStreamUrl("/api/hls/abc/master_playlist.m3u8", c).pathname).toBe("/api/hls/abc/master_playlist.m3u8");
+    expect(() => resolveStreamUrl("http://evil.com/api/hls/x.m3u8", c)).toThrow(HaosCameraNoStreamError);
+    expect(() => resolveStreamUrl("http://192.168.1.5:8123/api/states", c)).toThrow(HaosCameraNoStreamError);
+    expect(() => resolveStreamUrl("http://192.168.1.5:8123/api/hls/../config", c)).toThrow(HaosCameraNoStreamError);
+  });
+
+  it("isSafeHlsRelPath 拒绝越权路径", () => {
+    expect(isSafeHlsRelPath("abc/playlist.m3u8")).toBe(true);
+    expect(isSafeHlsRelPath("seg.ts")).toBe(true);
+    expect(isSafeHlsRelPath("../etc/passwd")).toBe(false);
+    expect(isSafeHlsRelPath("/api/hls/x")).toBe(false);
+    expect(isSafeHlsRelPath("a\\b")).toBe(false);
+    expect(isSafeHlsRelPath("")).toBe(false);
+  });
+
+  it("rewriteM3u8 重写 URI 行与 URI= 属性,保留外部/data URI", () => {
+    const upstream = new URL("http://ha.local:8123/api/hls/abc/master_playlist.m3u8");
+    const text = [
+      "#EXTM3U",
+      "#EXT-X-KEY:METHOD=AES-128,URI=\"key.bin\"",
+      "#EXT-X-MAP:URI=\"/api/hls/abc/init.mp4\"",
+      "playlist.m3u8?token=1",
+      "http://other.com/x.ts",
+      "data:text/plain,abc",
+    ].join("\n");
+    const out = rewriteM3u8(text, upstream, "hls/");
+    expect(out).toContain('URI="hls/abc/key.bin"');
+    expect(out).toContain('URI="hls/abc/init.mp4"');
+    expect(out).toContain("\nhls/abc/playlist.m3u8?token=1\n");
+    expect(out).toContain("http://other.com/x.ts");
+    expect(out).toContain("data:text/plain,abc");
+  });
+});
+
+describe("HAOS 摄像头代理(本地 mock HA)", () => {
+  let server: http.Server;
+  let baseUrl = "";
+  let streamVersion = 1;
+  let masterHits = 0;
+  let lastAuth = "";
+  let segBytes = Buffer.from([1, 2, 3, 4, 5]);
+  let handler: (req: http.IncomingMessage, res: http.ServerResponse) => void;
+
+  beforeAll(async () => {
+    handler = (req, res) => {
+      lastAuth = String(req.headers.authorization || "");
+      const u = new URL(req.url || "/", "http://127.0.0.1");
+      if (u.pathname === `/api/hls/v${streamVersion}/master_playlist.m3u8`) {
+        masterHits++;
+        res.writeHead(200, { "content-type": "application/vnd.apple.mpegurl" });
+        res.end([
+          "#EXTM3U",
+          "#EXT-X-VERSION:6",
+          "#EXT-X-STREAM-INF:BANDWIDTH=800000",
+          "playlist.m3u8",
+          "",
+        ].join("\n"));
+        return;
+      }
+      if (u.pathname === "/api/hls/v2/master_playlist.m3u8") {
+        masterHits++;
+        res.writeHead(200, { "content-type": "application/vnd.apple.mpegurl" });
+        res.end("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=800000\nplaylist.m3u8\n");
+        return;
+      }
+      if (u.pathname === "/api/hls/v1/playlist.m3u8") {
+        res.writeHead(200, { "content-type": "application/vnd.apple.mpegurl" });
+        res.end("#EXTM3U\n#EXTINF:2.0,\nseg1.ts\n");
+        return;
+      }
+      if (u.pathname === "/api/hls/v1/seg1.ts") {
+        res.writeHead(200, { "content-type": "video/mp2t" });
+        res.end(segBytes);
+        return;
+      }
+      if (u.pathname === "/api/hls/v1/gone.ts") {
+        res.writeHead(410, { "content-type": "text/plain" });
+        res.end("gone");
+        return;
+      }
+      res.writeHead(404, { "content-type": "text/plain" });
+      res.end("not found");
+    };
+    server = http.createServer((req, res) => handler(req, res));
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const addr = server.address() as any;
+    baseUrl = `http://127.0.0.1:${addr.port}`;
+  });
+
+  afterAll(async () => {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  });
+
+  it("master.m3u8 取流 → 重写 → 分片流式转发,带 Bearer 令牌", async () => {
+    streamVersion = 1;
+    masterHits = 0;
+    const proxy = new HaosCameraProxy({
+      getStreamUrl: async () => `/api/hls/v${streamVersion}/master_playlist.m3u8`,
+      getConfig: () => cfg(baseUrl),
+    });
+    try {
+      const r1 = await proxy.proxy("camera.front", "master.m3u8");
+      expect(r1.status).toBe(200);
+      expect(String(r1.headers["content-type"])).toContain("mpegurl");
+      const text = (await bodyToBuffer(r1.body)).toString("utf8");
+      expect(text).toContain("hls/v1/playlist.m3u8");
+      expect(lastAuth).toBe("Bearer secret-token");
+
+      const r2 = await proxy.proxy("camera.front", "v1/playlist.m3u8");
+      const text2 = (await bodyToBuffer(r2.body)).toString("utf8");
+      expect(text2).toContain("hls/v1/seg1.ts");
+
+      const r3 = await proxy.proxy("camera.front", "v1/seg1.ts");
+      expect(r3.status).toBe(200);
+      expect(String(r3.headers["content-type"])).toBe("video/mp2t");
+      expect(await bodyToBuffer(r3.body)).toEqual(segBytes);
+      // 同一实体的流地址应命中缓存
+      expect(masterHits).toBe(1);
+    } finally {
+      proxy.dispose();
+    }
+  });
+
+  it("上游 404 时清缓存重取一次流地址并成功", async () => {
+    streamVersion = 1;
+    let calls = 0;
+    const proxy = new HaosCameraProxy({
+      getStreamUrl: async () => { calls++; return `/api/hls/v${calls === 1 ? 1 : 2}/master_playlist.m3u8`; },
+      getConfig: () => cfg(baseUrl),
+    });
+    const prev = handler;
+    try {
+      // v1 路径在服务器上 404 → 触发强制重取 → v2 成功
+      handler = (req, res) => {
+        const u = new URL(req.url || "/", "http://127.0.0.1");
+        if (u.pathname === "/api/hls/v2/master_playlist.m3u8") {
+          res.writeHead(200, { "content-type": "application/vnd.apple.mpegurl" });
+          res.end("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=800000\nplaylist.m3u8\n");
+        } else {
+          res.writeHead(404);
+          res.end("not found");
+        }
+      };
+      const r = await proxy.proxy("camera.front", "master.m3u8");
+      expect(r.status).toBe(200);
+      expect(calls).toBe(2);
+    } finally {
+      handler = prev;
+      proxy.dispose();
+    }
+  });
+
+  it("master 上游失败抛 HAOS_CAMERA_NO_STREAM;分片非 2xx 透传状态", async () => {
+    const proxy = new HaosCameraProxy({
+      getStreamUrl: async () => "/api/hls/missing/master_playlist.m3u8",
+      getConfig: () => cfg(baseUrl),
+    });
+    try {
+      await expect(proxy.proxy("camera.front", "master.m3u8")).rejects.toBeInstanceOf(HaosCameraNoStreamError);
+      const r = await proxy.proxy("camera.front", "v1/gone.ts");
+      expect(r.status).toBe(410);
+      await expect(proxy.proxy("camera.front", "../etc/passwd")).rejects.toBeInstanceOf(HaosCameraNoStreamError);
+    } finally {
+      proxy.dispose();
+    }
+  });
+
+  it("流地址不在 /api/hls/ 或跨源时拒绝", async () => {
+    const proxy = new HaosCameraProxy({
+      getStreamUrl: async () => "http://evil.example/api/hls/x.m3u8",
+      getConfig: () => cfg(baseUrl),
+    });
+    try {
+      await expect(proxy.proxy("camera.front", "master.m3u8")).rejects.toBeInstanceOf(HaosCameraNoStreamError);
+    } finally {
+      proxy.dispose();
+    }
+  });
+});

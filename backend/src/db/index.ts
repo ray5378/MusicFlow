@@ -977,6 +977,13 @@ export function initDatabase() {
       created_at TEXT NOT NULL DEFAULT '',
       PRIMARY KEY (logical_id, user_id, event_type)
     );
+    CREATE TABLE IF NOT EXISTS haos_dashboard (
+      id INTEGER PRIMARY KEY CHECK (id = 1),
+      layout TEXT NOT NULL,
+      version INTEGER NOT NULL DEFAULT 0,
+      updated_at INTEGER NOT NULL,
+      updated_by TEXT
+    );
     CREATE INDEX IF NOT EXISTS idx_playlists_plugin_logical ON playlists(plugin_logical_id);
     CREATE INDEX IF NOT EXISTS idx_play_history_user_played ON play_history(user_id, played_at);
     CREATE INDEX IF NOT EXISTS idx_plugin_auto_match_jobs_status ON plugin_auto_match_jobs(status, priority, requested_at);

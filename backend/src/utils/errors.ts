@@ -38,6 +38,16 @@ export enum BusinessErrorCode {
   UPSTREAM_ERROR = "UPSTREAM_ERROR",
   /** 未预期异常(兜底,通常伴随 Error 日志) */
   INTERNAL = "INTERNAL",
+  /** HAOS:仪表板并发保存冲突(baseVersion 落后于当前版本) */
+  HAOS_DASHBOARD_CONFLICT = "HAOS_DASHBOARD_CONFLICT",
+  /** HAOS:实体域/动作不支持或参数非法 */
+  HAOS_ACTION_UNSUPPORTED = "HAOS_ACTION_UNSUPPORTED",
+  /** HAOS:HA 未连接/未配置 */
+  HAOS_HA_UNAVAILABLE = "HAOS_HA_UNAVAILABLE",
+  /** HAOS:HA 返回错误 */
+  HAOS_HA_ERROR = "HAOS_HA_ERROR",
+  /** HAOS:摄像头不支持实时流或取流失败 */
+  HAOS_CAMERA_NO_STREAM = "HAOS_CAMERA_NO_STREAM",
 }
 
 /** 业务 API 错误响应体(与既有 { success:false, error } 兼容,新增 code 字段)。 */
@@ -57,7 +67,7 @@ export function apiError(code: BusinessErrorCode, message: string, params?: Reco
  *  避免各调用点各写各的(历史上 25 处漏传,导致错误响应返回 200)。 */
 /** 业务错误码能映射到的 HTTP 状态码集合(窄字面量联合:Hono 的 c.json() 第二参数
  *  只接受 ContentfulStatusCode,plain number 不可赋值)。 */
-export type ApiErrorStatus = 400 | 401 | 403 | 404 | 409 | 500 | 502 | 503;
+export type ApiErrorStatus = 400 | 401 | 403 | 404 | 409 | 422 | 500 | 502 | 503;
 
 export const ERROR_STATUS: Record<BusinessErrorCode, ApiErrorStatus> = {
   [BusinessErrorCode.INVALID_PARAM]: 400,
@@ -69,6 +79,11 @@ export const ERROR_STATUS: Record<BusinessErrorCode, ApiErrorStatus> = {
   [BusinessErrorCode.UPSTREAM_ERROR]: 502,
   [BusinessErrorCode.UNAVAILABLE]: 503,
   [BusinessErrorCode.INTERNAL]: 500,
+  [BusinessErrorCode.HAOS_DASHBOARD_CONFLICT]: 409,
+  [BusinessErrorCode.HAOS_ACTION_UNSUPPORTED]: 400,
+  [BusinessErrorCode.HAOS_HA_UNAVAILABLE]: 503,
+  [BusinessErrorCode.HAOS_HA_ERROR]: 502,
+  [BusinessErrorCode.HAOS_CAMERA_NO_STREAM]: 422,
 };
 
 /** 取业务错误码对应的 HTTP 状态码(未知码回落 500 —— 不能静默降级成 200)。 */

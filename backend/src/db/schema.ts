@@ -748,6 +748,15 @@ export const pluginAutoMatchJobs = sqliteTable("plugin_auto_match_jobs", {
   updatedAt: text("updated_at").default(""),
 });
 
+/** HAOS 全局仪表板(单行 id=1):layout 为仪表板 JSON,version 用于并发保存保护。 */
+export const haosDashboard = sqliteTable("haos_dashboard", {
+  id: integer("id").primaryKey(),
+  layout: text("layout").notNull(),
+  version: integer("version").notNull().default(0),
+  updatedAt: integer("updated_at").notNull(),
+  updatedBy: text("updated_by"),
+});
+
 /** 插件歌单内部快照:按逻辑 id 保存最新生成期状态(不按天删有效逻辑 id)。 */
 export const pluginPlaylistSnapshots = sqliteTable("plugin_playlist_snapshots", {
   logicalId: text("logical_id").primaryKey(),
