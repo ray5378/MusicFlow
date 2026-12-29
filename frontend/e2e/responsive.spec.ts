@@ -197,8 +197,8 @@ test("通知与监控页提供模拟成功/失败按钮且手机端不横向溢�
     const dlg = page.locator(".el-dialog:visible").last();
     await expect(dlg).toBeVisible();
     await expect(dlg.getByText("模拟信号结果（模拟失败）")).toBeVisible();
-    // 对外报文已精简为纯文本短句,弹窗「通知内容」直接展示该 message。
-    await expect(dlg.locator(".test-message-text")).toHaveText("MA 后端 断开");
+    // 对外报文统一为带应用身份前缀的纯文本短句,弹窗「通知内容」直接展示真正发出的文本。
+    await expect(dlg.locator(".test-message-text")).toHaveText("MusicFlow通知：MA 后端 断开");
     // 逐地址发送结果:临时通知指向不可达地址,应显示 1 条失败记录。
     const sendBlock = dlg.locator(".test-details").filter({ hasText: "逐地址发送结果" });
     await expect(sendBlock.locator(".delivery-row")).toHaveCount(1);
