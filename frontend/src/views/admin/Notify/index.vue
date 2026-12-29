@@ -39,6 +39,7 @@
           <div class="hook-name">
             <span class="flow-flag" :class="{ disabled: !n.enabled }"></span>
             <span class="hook-name-text">{{ n.name }}</span>
+            <span class="type-tag">{{ typeLabel(n.type) }}</span>
           </div>
           <div class="hook-flags">
             <span class="switch-label">{{ t('notify.monitorEnabled') }}</span>
@@ -108,12 +109,19 @@
         <el-form-item :label="t('notify.name')">
           <el-input v-model="form.name" :placeholder="t('notify.namePlaceholder')" maxlength="60" />
         </el-form-item>
+        <el-form-item :label="t('notify.type')">
+          <el-select v-model="form.type" style="width: 260px">
+            <el-option :label="t('notify.typeWebhook')" value="webhook" />
+            <el-option :label="t('notify.typeWecomBot')" value="wecom_bot" />
+          </el-select>
+          <span class="form-hint inline">{{ t('notify.typeHint') }}</span>
+        </el-form-item>
         <el-form-item :label="t('notify.url')">
           <div class="url-list">
             <div v-for="(u, idx) in form.urls" :key="idx" class="url-row">
               <el-input
                 v-model="form.urls[idx]"
-                placeholder="http://192.168.10.x:8123/api/webhook/..."
+                :placeholder="form.type === 'wecom_bot' ? t('notify.wecomUrlPlaceholder') : t('notify.urlPlaceholder')"
                 @blur="normalizeFormUrl(idx)"
               />
               <el-button
@@ -127,10 +135,10 @@
             <div class="form-hint">{{ urlHint }}</div>
           </div>
         </el-form-item>
-        <el-form-item :label="t('notify.headers')">
+        <el-form-item v-if="form.type === 'webhook'" :label="t('notify.headers')">
           <el-input v-model="form.headersText" type="textarea" :rows="3" :placeholder="t('notify.headersPlaceholder')" />
         </el-form-item>
-        <el-form-item :label="t('notify.ignoreTls')">
+        <el-form-item v-if="form.type === 'webhook'" :label="t('notify.ignoreTls')">
           <el-switch v-model="form.ignoreTls" />
           <span class="form-hint inline">{{ t('notify.ignoreTlsHint') }}</span>
         </el-form-item>
@@ -229,10 +237,24 @@ const testDetails = ref<any[]>([]);
 const form = ref<any>(emptyForm());
 
 function emptyForm() {
-  return { id: "", name: "", urls: [""] as string[], headersText: "", ignoreTls: false, enabled: true, monitorEnabled: false, monitorTargets: [] as string[] };
+  return { id: "", name: "", type: "webhook", urls: [""] as string[], headersText: "", ignoreTls: false, enabled: true, monitorEnabled: false, monitorTargets: [] as string[] };
+}
+function typeLabel(type: any): string {
+  return type === "wecom_bot" ? t("notify.typeWecomBot") : t("notify.typeWebhook");
 }
 const urlHint = computed(() => {
   const url = String((form.value.urls || []).find((u: string) => String(u || "").trim()) || "").trim();
+  if (form.value.type === "wecom_bot") {
+    if (!url) return t("notify.wecomUrlHint");
+    const withScheme = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(url) ? url : `https://${url}`;
+    try {
+      const u = new URL(withScheme);
+      if (u.hostname.toLowerCase() === "qyapi.weixin.qq.com" && u.pathname.includes("/cgi-bin/webhook/send")) {
+        return t("notify.wecomDetected");
+      }
+      return withScheme;
+    } catch { return t("notify.urlInvalid"); }
+  }
   if (!url) return t("notify.urlHint");
   const withScheme = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(url) ? url : `http://${url}`;
   try {
@@ -342,7 +364,8 @@ function openCreate() {
 function openEdit(n: any) {
   const urls = hookUrls(n);
   form.value = {
-    id: n.id, name: n.name || "", urls: urls.length ? [...urls] : [""], headersText: headersToText(n.headers),
+    id: n.id, name: n.name || "", type: n.type === "wecom_bot" ? "wecom_bot" : "webhook",
+    urls: urls.length ? [...urls] : [""], headersText: headersToText(n.headers),
     ignoreTls: !!n.ignoreTls, enabled: !!n.enabled, monitorEnabled: !!n.monitorEnabled,
     monitorTargets: [...(n.monitorTargets || [])],
   };
@@ -356,9 +379,12 @@ function toggleTarget(id: string, checked: any) {
 async function saveHook() {
   if (saving.value) return;
   normalizeFormUrls();
+  const isWecom = form.value.type === "wecom_bot";
   const body = {
-    name: form.value.name, urls: formUrls(), headers: textToHeaders(form.value.headersText),
-    ignoreTls: !!form.value.ignoreTls, enabled: !!form.value.enabled,
+    name: form.value.name, type: form.value.type, urls: formUrls(),
+    headers: isWecom ? {} : textToHeaders(form.value.headersText),
+    ignoreTls: isWecom ? false : !!form.value.ignoreTls,
+    enabled: !!form.value.enabled,
     monitorEnabled: !!form.value.monitorEnabled, monitorTargets: form.value.monitorTargets,
   };
   saving.value = true;
@@ -410,16 +436,23 @@ async function testTarget(n: any, targetId: string) {
     showTestResponse({ error: e.response?.data?.error || e?.message || String(e) });
   } finally { testingId.value = ""; }
 }
+function dialogTestBody() {
+  const isWecom = form.value.type === "wecom_bot";
+  return {
+    hookId: form.value.id || undefined,
+    name: form.value.name,
+    type: form.value.type,
+    urls: formUrls(),
+    headers: isWecom ? {} : textToHeaders(form.value.headersText),
+    ignoreTls: isWecom ? false : !!form.value.ignoreTls,
+  };
+}
 async function testTargetInDialog(targetId: string) {
   normalizeFormUrls();
   testingId.value = `${targetId}|dialog`;
   try {
     const r = await api.post("/rest/api/v1/notify-hooks/test", {
-      hookId: form.value.id || undefined,
-      name: form.value.name,
-      urls: formUrls(),
-      headers: textToHeaders(form.value.headersText),
-      ignoreTls: !!form.value.ignoreTls,
+      ...dialogTestBody(),
       targetId,
     });
     showTestResponse(r.data);
@@ -444,11 +477,7 @@ async function simulateTarget(n: any, targetId: string, mode: "ok" | "error") {
 async function simulateTargetInDialog(targetId: string, mode: "ok" | "error") {
   normalizeFormUrls();
   await postSimulate({
-    hookId: form.value.id || undefined,
-    name: form.value.name,
-    urls: formUrls(),
-    headers: textToHeaders(form.value.headersText),
-    ignoreTls: !!form.value.ignoreTls,
+    ...dialogTestBody(),
     targetId,
   }, `${targetId}|dialog|${mode}`, mode);
 }
@@ -491,6 +520,7 @@ onMounted(load);
   .hook-name { display: flex; align-items: center; gap: 8px; min-width: 0; }
   .flow-flag { width: 8px; height: 8px; border-radius: 50%; background: var(--fnos-red); flex-shrink: 0; &.disabled { background: var(--fnos-text-muted); } }
   .hook-name-text { font-size: 16px; font-weight: 600; }
+  .type-tag { font-size: 11px; padding: 2px 8px; border-radius: 999px; background: var(--mf-fill-2); color: var(--fnos-text-secondary); white-space: nowrap; }
   .hook-flags { display: flex; align-items: center; gap: 6px; }
   .switch-label { font-size: 11px; color: var(--fnos-text-tertiary); }
 }

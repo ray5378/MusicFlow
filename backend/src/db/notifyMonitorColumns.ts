@@ -14,6 +14,15 @@ export function ensureNotifyMonitorColumns(sqlite: Database.Database): void {
   if (!hookCols.has("urls_json")) {
     sqlite.exec("ALTER TABLE notify_hooks ADD COLUMN urls_json TEXT NOT NULL DEFAULT '[]'");
   }
+  // 通知类型列（webhook / wecom_bot）：仅在首次加列时按企业微信群机器人地址回填一次，
+  // 幂等且不覆盖用户后续手动选择的 type。
+  if (!hookCols.has("type")) {
+    sqlite.exec("ALTER TABLE notify_hooks ADD COLUMN type TEXT NOT NULL DEFAULT 'webhook'");
+    sqlite.exec(
+      "UPDATE notify_hooks SET type = 'wecom_bot' WHERE url LIKE '%qyapi.weixin.qq.com/cgi-bin/webhook/send%' " +
+      "OR urls_json LIKE '%qyapi.weixin.qq.com/cgi-bin/webhook/send%'",
+    );
+  }
   // 旧库回填：url 列迁入 urls_json（数组 JSON），url 列保留并继续同步首地址。
   const legacyRows = sqlite.prepare(
     "SELECT id, url FROM notify_hooks WHERE (urls_json IS NULL OR urls_json = '' OR urls_json = '[]') AND url <> ''",

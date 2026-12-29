@@ -1,9 +1,12 @@
-// ==================== 通知与监控 Webhook ====================
+// ==================== 通知与监控 ====================
 // 2026-12-28 按「通知与监控」任务文档重写:MA-Only 设备监控,不再 ping 设备 IP,
 // 不再使用旧 device_unavailable / device_recovered 口径。
+// 2026-12-29 增加通知类型(type: webhook / wecom_bot):所有类型共用同一句纯文本
+//   payload.message,由 sendToHook 按类型分派报文格式,保证在不同接收端一样可读。
 //   - 每条通知可开启「接收运行监控告警」(默认关闭)并订阅若干监控对象;
 //   - 每条通知支持多个通知地址(urls_json),名称/请求头/忽略证书/开关/订阅对象共用;
-//   - 监控报文发纯文本单行短句(Content-Type: text/plain),不再发送 JSON 外壳;
+//   - webhook 发纯文本单行短句(text/plain);wecom_bot 发 JSON msgtype:text,
+//     并严格校验 errcode===0(HTTP 200 但 errcode!=0 同样判失败并重试);
 //   - 测试连接逐对象独立,全部 MA 设备合并为一次请求,多地址逐地址发送并返回逐条结果;
 //   - 每条通知的每个地址独立重试(30s×5)互不影响,队列上限 50(按地址条目计),
 //     投递记录逐地址各记一条(含 url 列)。
@@ -54,10 +57,14 @@ const SEND_TIMEOUT_MS = 10 * 1000;
 const QUEUE_LIMIT = 50;
 const MAX_URLS = 20;
 
+export type NotifyType = "webhook" | "wecom_bot";
+
 export interface NotifyHook {
   id: string;
   ownerUserId: string;
   name: string;
+  /** 通知类型:webhook(通用纯文本) / wecom_bot(企业微信群机器人 JSON)。 */
+  type: NotifyType;
   /** 兼容列/首地址:始终等于 urls[0]。 */
   url: string;
   /** 全部通知地址(至少 1 个)。 */
@@ -107,6 +114,7 @@ export interface SendResult {
 
 export interface HookInput {
   name?: unknown;
+  type?: unknown;
   url?: unknown;
   urls?: unknown;
   headers?: unknown;
@@ -120,6 +128,28 @@ export interface HookInput {
 
 function parseJson<T>(raw: string, def: T): T {
   try { return (JSON.parse(raw || "") ?? def) as T; } catch { return def; }
+}
+
+/** 企业微信群机器人 Webhook 地址（qyapi.weixin.qq.com/cgi-bin/webhook/send?key=...）。 */
+export function isWecomBotUrl(url: string): boolean {
+  try {
+    const u = new URL(url);
+    return u.hostname.toLowerCase() === "qyapi.weixin.qq.com" && u.pathname.includes("/cgi-bin/webhook/send");
+  } catch {
+    return false;
+  }
+}
+
+export function sanitizeNotifyType(raw: unknown): NotifyType {
+  if (raw === undefined || raw === null || raw === "") return "webhook";
+  if (raw === "webhook" || raw === "wecom_bot") return raw;
+  throw new Error("通知类型只支持 webhook 或 wecom_bot");
+}
+
+/** 显式类型优先；未指定时按地址自动识别企业微信机器人，否则默认 webhook。 */
+export function detectNotifyType(urls: string[], explicit?: unknown): NotifyType {
+  if (explicit !== undefined && explicit !== null && explicit !== "") return sanitizeNotifyType(explicit);
+  return urls.some(isWecomBotUrl) ? "wecom_bot" : "webhook";
 }
 
 function rowToHook(r: any): NotifyHook {
@@ -139,6 +169,7 @@ function rowToHook(r: any): NotifyHook {
     id: String(r.id),
     ownerUserId: String(r.owner_user_id || ""),
     name: String(r.name || ""),
+    type: r.type === "wecom_bot" ? "wecom_bot" : "webhook",
     url: urls[0] || legacyUrl,
     urls,
     headers: headers && typeof headers === "object" && !Array.isArray(headers) ? headers : {},
@@ -238,6 +269,7 @@ export function createNotifyHook(ownerUserId: string, input: HookInput): NotifyH
     id: uuidv4(),
     ownerUserId: ownerUserId || "",
     name: String(input.name ?? "").trim() || "通知 " + (listNotifyHooks().length + 1),
+    type: detectNotifyType(urls, input.type),
     url: urls[0],
     urls,
     headers: sanitizeHeaders(input.headers),
@@ -252,16 +284,16 @@ export function createNotifyHook(ownerUserId: string, input: HookInput): NotifyH
   };
   sqlite.prepare(
     `INSERT INTO notify_hooks
-     (id, owner_user_id, name, url, urls_json, headers_json, ignore_tls, device_ids_json, repeat_max,
+     (id, owner_user_id, name, type, url, urls_json, headers_json, ignore_tls, device_ids_json, repeat_max,
       monitor_enabled, monitor_targets_json, enabled, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   ).run(
-    hook.id, hook.ownerUserId, hook.name, hook.url, JSON.stringify(hook.urls), JSON.stringify(hook.headers),
+    hook.id, hook.ownerUserId, hook.name, hook.type, hook.url, JSON.stringify(hook.urls), JSON.stringify(hook.headers),
     hook.ignoreTls ? 1 : 0, JSON.stringify(hook.deviceIds), hook.repeatMax,
     hook.monitorEnabled ? 1 : 0, JSON.stringify(hook.monitorTargets), hook.enabled ? 1 : 0,
     hook.createdAt, hook.updatedAt,
   );
-  log.info(`[notify] 新建通知: id=${hook.id} name=${hook.name} urls=${hook.urls.length} monitor=${hook.monitorEnabled} targets=${hook.monitorTargets.length}`);
+  log.info(`[notify] 新建通知: id=${hook.id} name=${hook.name} type=${hook.type} urls=${hook.urls.length} monitor=${hook.monitorEnabled} targets=${hook.monitorTargets.length}`);
   return hook;
 }
 
@@ -274,6 +306,7 @@ export function updateNotifyHook(id: string, input: HookInput): NotifyHook | und
   const next: NotifyHook = {
     ...cur,
     name: input.name === undefined ? cur.name : (String(input.name).trim() || cur.name),
+    type: input.type === undefined ? cur.type : sanitizeNotifyType(input.type),
     url: urls[0],
     urls,
     headers: input.headers === undefined ? cur.headers : sanitizeHeaders(input.headers),
@@ -286,10 +319,10 @@ export function updateNotifyHook(id: string, input: HookInput): NotifyHook | und
     updatedAt: new Date().toISOString(),
   };
   sqlite.prepare(
-    `UPDATE notify_hooks SET name=?, url=?, urls_json=?, headers_json=?, ignore_tls=?, device_ids_json=?,
+    `UPDATE notify_hooks SET name=?, type=?, url=?, urls_json=?, headers_json=?, ignore_tls=?, device_ids_json=?,
        repeat_max=?, monitor_enabled=?, monitor_targets_json=?, enabled=?, updated_at=? WHERE id=?`,
   ).run(
-    next.name, next.url, JSON.stringify(next.urls), JSON.stringify(next.headers), next.ignoreTls ? 1 : 0,
+    next.name, next.type, next.url, JSON.stringify(next.urls), JSON.stringify(next.headers), next.ignoreTls ? 1 : 0,
     JSON.stringify(next.deviceIds), next.repeatMax, next.monitorEnabled ? 1 : 0,
     JSON.stringify(next.monitorTargets), next.enabled ? 1 : 0, next.updatedAt, id,
   );
@@ -386,15 +419,14 @@ export function buildMonitorPayload(
   };
 }
 
-/** POST 纯文本单行短句(Content-Type: text/plain),返回完整请求/响应/错误信息。 */
-export function postNotifyText(
+/** 统一 POST 发送原始报文，返回完整请求/响应/错误信息。 */
+function postNotifyRaw(
   url: string,
   headers: Record<string, string>,
-  message: string,
+  body: string,
   ignoreTls: boolean,
-  timeoutMs = SEND_TIMEOUT_MS,
+  timeoutMs: number,
 ): Promise<SendResult> {
-  const body = String(message ?? "").replace(/[\r\n]+/g, " ").trim();
   const u = new URL(url);
   const reqHeaders: Record<string, string> = {
     "Content-Type": "text/plain; charset=utf-8",
@@ -470,6 +502,56 @@ export function postNotifyText(
   });
 }
 
+/** POST 纯文本单行短句(Content-Type: text/plain),返回完整请求/响应/错误信息。 */
+export function postNotifyText(
+  url: string,
+  headers: Record<string, string>,
+  message: string,
+  ignoreTls: boolean,
+  timeoutMs = SEND_TIMEOUT_MS,
+): Promise<SendResult> {
+  const body = String(message ?? "").replace(/[\r\n]+/g, " ").trim();
+  return postNotifyRaw(url, headers, body, ignoreTls, timeoutMs);
+}
+
+/** POST 企业微信群机器人 JSON 报文(msgtype:text),严格校验 errcode===0。 */
+export async function postWecomBotText(
+  url: string,
+  message: string,
+  ignoreTls = false,
+  timeoutMs = SEND_TIMEOUT_MS,
+): Promise<SendResult> {
+  const content = String(message ?? "").replace(/[\r\n]+/g, " ").trim();
+  const body = JSON.stringify({ msgtype: "text", text: { content } });
+  const r = await postNotifyRaw(url, { "Content-Type": "application/json; charset=utf-8" }, body, ignoreTls, timeoutMs);
+  if (!r.ok) return r;
+  let parsed: any = null;
+  try { parsed = JSON.parse(r.body); } catch { /* ignore */ }
+  const code = parsed && typeof parsed === "object" ? Number(parsed.errcode) : NaN;
+  if (!Number.isFinite(code) || code !== 0) {
+    const invalid = !Number.isFinite(code);
+    return {
+      ...r,
+      ok: false,
+      errorCode: invalid ? "WECOM_INVALID_RESPONSE" : `WECOM_${code}`,
+      errorMessage: invalid ? "企业微信响应格式无效" : String(parsed.errmsg || `企业微信返回错误 ${code}`),
+    };
+  }
+  return r;
+}
+
+/** 按通知类型统一分派发送:所有类型共用同一句 message 纯文本。 */
+export function sendToHook(
+  hook: Pick<NotifyHook, "type" | "headers" | "ignoreTls">,
+  url: string,
+  message: string,
+  timeoutMs = SEND_TIMEOUT_MS,
+): Promise<SendResult> {
+  return hook.type === "wecom_bot"
+    ? postWecomBotText(url, message, hook.ignoreTls, timeoutMs)
+    : postNotifyText(url, hook.headers, message, hook.ignoreTls, timeoutMs);
+}
+
 // ==================== 每通知按地址独立重试的发送队列 ====================
 interface QueuedItem { payload: MonitorPayload; url: string; attempt: number; nextAt: number }
 const queues = new Map<string, QueuedItem[]>();
@@ -486,7 +568,7 @@ function hookUrls(hook: Pick<NotifyHook, "url" | "urls">): string[] {
 
 /** 入队监控告警;每条通知的每个地址独立发送/重试(30s×5),互不影响,队列上限 50 丢最旧。 */
 export function enqueueMonitorPayload(
-  hook: Pick<NotifyHook, "id" | "name" | "url" | "urls" | "headers" | "ignoreTls">,
+  hook: Pick<NotifyHook, "id" | "name" | "type" | "url" | "urls" | "headers" | "ignoreTls">,
   payload: MonitorPayload,
 ): void {
   const urls = hookUrls(hook);
@@ -504,7 +586,7 @@ export function enqueueMonitorPayload(
 }
 
 function pumpQueue(
-  hook: Pick<NotifyHook, "id" | "name" | "url" | "urls" | "headers" | "ignoreTls">,
+  hook: Pick<NotifyHook, "id" | "name" | "type" | "url" | "urls" | "headers" | "ignoreTls">,
 ): void {
   if (pumping.has(hook.id)) return;
   pumping.add(hook.id);
@@ -525,7 +607,7 @@ function pumpQueue(
     }
     const item = q.splice(idx, 1)[0];
     item.attempt += 1;
-    const res = await postNotifyText(item.url, hook.headers, item.payload.message, hook.ignoreTls);
+    const res = await sendToHook(hook, item.url, item.payload.message);
     recordDelivery(hook.id, item.payload, item.url, res);
     if (res.ok) {
       log.info(`[notify] 发送成功: hook=${hook.name} url=${item.url} event=${item.payload.event} category=${item.payload.category} status=${res.statusCode}`);
@@ -544,6 +626,7 @@ function pumpQueue(
 // ==================== 逐对象测试连接 ====================
 export interface MonitorTestRequest {
   hookId?: unknown;
+  type?: unknown;
   url?: unknown;
   urls?: unknown;
   headers?: unknown;
@@ -562,12 +645,13 @@ export interface MonitorTestResponse {
   /** 首个地址的发送结果(兼容字段)。 */
   result?: SendResult;
   details?: Array<{ id: string; name: string; status: string; reason: string }>;
-  detected?: { homeAssistant: boolean; normalizedUrl: string };
+  detected?: { homeAssistant: boolean; normalizedUrl: string; type?: NotifyType };
   error?: string;
 }
 
 function resolveTestHook(input: MonitorTestRequest): {
   notification: { id: string; name: string };
+  type: NotifyType;
   urls: string[];
   headers: Record<string, string>;
   ignoreTls: boolean;
@@ -592,15 +676,16 @@ function resolveTestHook(input: MonitorTestRequest): {
   const ignoreTls = input.ignoreTls !== undefined ? flag(input.ignoreTls) : !!saved?.ignoreTls;
   return {
     notification: { id: saved?.id || "test", name: String(input.name || saved?.name || "测试通知") },
+    type: input.type !== undefined ? sanitizeNotifyType(input.type) : (saved?.type ?? detectNotifyType(urls, undefined)),
     urls, headers, ignoreTls,
   };
 }
 
 async function sendPayloadToUrls(
-  hook: { urls: string[]; headers: Record<string, string>; ignoreTls: boolean },
+  hook: { type: NotifyType; urls: string[]; headers: Record<string, string>; ignoreTls: boolean },
   payload: MonitorPayload,
 ): Promise<SendResult[]> {
-  return Promise.all(hook.urls.map((url) => postNotifyText(url, hook.headers, payload.message, hook.ignoreTls)));
+  return Promise.all(hook.urls.map((url) => sendToHook(hook, url, payload.message)));
 }
 
 function maDeviceDisabled(d: MaDiscoveredDevice): boolean {
@@ -630,7 +715,11 @@ export async function testMonitorTarget(input: MonitorTestRequest): Promise<Moni
   const targetId = String(input.targetId ?? "").trim();
   if (!targetId) throw new Error("请选择要测试的监控对象");
   const hook = resolveTestHook(input);
-  const detected = { homeAssistant: isHomeAssistantWebhook(hook.urls[0]), normalizedUrl: hook.urls[0] };
+  const detected = {
+    homeAssistant: hook.type === "webhook" && isHomeAssistantWebhook(hook.urls[0]),
+    normalizedUrl: hook.urls[0],
+    type: hook.type,
+  };
   const category = categoryOfTarget(targetId);
   if (!category) throw new Error("无效的监控对象 ID");
 
@@ -746,7 +835,11 @@ async function simulateMonitorTarget(
   if (!targetId) throw new Error("请选择要测试的监控对象");
   if (!isValidMonitorTargetId(targetId)) throw new Error("无效的监控对象 ID");
   const hook = resolveTestHook(input);
-  const detected = { homeAssistant: isHomeAssistantWebhook(hook.urls[0]), normalizedUrl: hook.urls[0] };
+  const detected = {
+    homeAssistant: hook.type === "webhook" && isHomeAssistantWebhook(hook.urls[0]),
+    normalizedUrl: hook.urls[0],
+    type: hook.type,
+  };
   const category = categoryOfTarget(targetId);
   if (!category) throw new Error("无效的监控对象 ID");
 

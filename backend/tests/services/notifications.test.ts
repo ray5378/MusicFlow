@@ -3,23 +3,31 @@
 //   ④ 真实 HTTP 发送(成功/5xx/拒绝/超时);⑤ 逐对象测试连接;⑥ 投递记录新列。
 import "../plugins/_env.js";
 import http from "node:http";
+import Database from "better-sqlite3";
 import type { AddressInfo, Socket } from "node:net";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   buildMonitorPayload,
   createNotifyHook,
   deleteNotifyHook,
+  detectNotifyType,
   getNotifyHook,
   isHomeAssistantWebhook,
+  isWecomBotUrl,
   listNotifyDeliveries,
   listNotifyHooks,
   normalizeNotifyUrl,
   normalizeNotifyUrls,
   postNotifyText,
+  postWecomBotText,
+  sanitizeNotifyType,
+  sendToHook,
   updateNotifyHook,
   enqueueMonitorPayload,
   testMonitorTarget,
 } from "../../src/services/notifications.js";
+import { sqlite } from "../../src/db/index.js";
+import { ensureNotifyMonitorColumns } from "../../src/db/notifyMonitorColumns.js";
 import {
   buildDeviceAlertPayload,
   buildSingleAlertPayload,
@@ -36,7 +44,7 @@ interface TestServer {
 
 const servers: TestServer[] = [];
 
-async function startServer(opts: { status?: number; hang?: boolean } = {}): Promise<TestServer> {
+async function startServer(opts: { status?: number; hang?: boolean; responseBody?: string } = {}): Promise<TestServer> {
   const bodies: string[] = [];
   const contentTypes: string[] = [];
   const sockets = new Set<Socket>();
@@ -49,7 +57,7 @@ async function startServer(opts: { status?: number; hang?: boolean } = {}): Prom
       if (opts.hang) return;
       res.statusCode = opts.status ?? 200;
       res.setHeader("content-type", "application/json");
-      res.end(JSON.stringify({ ok: true }));
+      res.end(opts.responseBody ?? JSON.stringify({ ok: true }));
     });
   });
   server.on("connection", (s) => { sockets.add(s); s.on("close", () => sockets.delete(s)); });
@@ -336,5 +344,122 @@ describe("模拟成功/失败信号", () => {
       { id: "ma-device:b", name: "MUZO", status: "ok", reason: "" },
     ], { at: "2026-12-28T00:00:00.000Z" });
     expect(p.message).toBe("MA 设备 GGMM 掉线；MA 设备 MUZO 已恢复");
+  });
+});
+
+describe("通知类型与企业微信群机器人", () => {
+  const WECOM_OK = JSON.stringify({ errcode: 0, errmsg: "ok" });
+  const WECOM_ERR = JSON.stringify({ errcode: 40008, errmsg: "invalid msgtype" });
+  const WECOM_URL = "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=0f3832d4-1bb9-4472-aa42-42850eaa9f54";
+
+  it("类型识别与校验", () => {
+    expect(isWecomBotUrl(WECOM_URL)).toBe(true);
+    expect(isWecomBotUrl("http://192.168.10.249:8123/api/webhook/abc")).toBe(false);
+    expect(detectNotifyType([WECOM_URL])).toBe("wecom_bot");
+    expect(detectNotifyType(["http://h/api/webhook/abc"])).toBe("webhook");
+    expect(detectNotifyType([WECOM_URL], "webhook")).toBe("webhook");
+    expect(sanitizeNotifyType("wecom_bot")).toBe("wecom_bot");
+    expect(sanitizeNotifyType(undefined)).toBe("webhook");
+    expect(() => sanitizeNotifyType("wecom_app")).toThrow("通知类型只支持");
+  });
+
+  it("CRUD:默认 webhook、qyapi 地址自动识别、显式切换与持久化", () => {
+    const h1 = createNotifyHook("u1", { url: "http://127.0.0.1:9999/hook" });
+    expect(h1.type).toBe("webhook");
+    const h2 = createNotifyHook("u1", { url: WECOM_URL });
+    expect(h2.type).toBe("wecom_bot");
+    expect(getNotifyHook(h2.id)?.type).toBe("wecom_bot");
+    const h3 = createNotifyHook("u1", { url: WECOM_URL, type: "webhook" });
+    expect(h3.type).toBe("webhook");
+    expect(updateNotifyHook(h3.id, { type: "wecom_bot" })?.type).toBe("wecom_bot");
+    expect(getNotifyHook(h3.id)?.type).toBe("wecom_bot");
+  });
+
+  it("旧库迁移:首次加列回填 qyapi 地址为 wecom_bot,重跑幂等不覆盖", () => {
+    const tmp = new Database(":memory:");
+    try {
+      tmp.exec(`CREATE TABLE notify_hooks (
+        id TEXT PRIMARY KEY, owner_user_id TEXT NOT NULL DEFAULT '', name TEXT NOT NULL DEFAULT '',
+        url TEXT NOT NULL, urls_json TEXT NOT NULL DEFAULT '[]', headers_json TEXT NOT NULL DEFAULT '{}',
+        ignore_tls INTEGER NOT NULL DEFAULT 0, device_ids_json TEXT NOT NULL DEFAULT '[]',
+        repeat_max INTEGER NOT NULL DEFAULT 6, monitor_enabled INTEGER NOT NULL DEFAULT 0,
+        monitor_targets_json TEXT NOT NULL DEFAULT '[]', enabled INTEGER NOT NULL DEFAULT 1,
+        created_at TEXT DEFAULT '', updated_at TEXT DEFAULT '')`);
+      tmp.exec("CREATE TABLE notify_deliveries (id TEXT PRIMARY KEY)");
+      tmp.prepare("INSERT INTO notify_hooks (id, name, url, urls_json) VALUES (?, ?, ?, ?)")
+        .run("old1", "企业微信", WECOM_URL, JSON.stringify([WECOM_URL]));
+      tmp.prepare("INSERT INTO notify_hooks (id, name, url, urls_json) VALUES (?, ?, ?, ?)")
+        .run("old2", "HA", "http://192.168.10.249:8123/api/webhook/abc", JSON.stringify(["http://192.168.10.249:8123/api/webhook/abc"]));
+      ensureNotifyMonitorColumns(tmp);
+      expect((tmp.prepare("SELECT type FROM notify_hooks WHERE id = 'old1'").get() as any).type).toBe("wecom_bot");
+      expect((tmp.prepare("SELECT type FROM notify_hooks WHERE id = 'old2'").get() as any).type).toBe("webhook");
+      tmp.prepare("UPDATE notify_hooks SET type = 'webhook' WHERE id = 'old1'").run();
+      ensureNotifyMonitorColumns(tmp);
+      expect((tmp.prepare("SELECT type FROM notify_hooks WHERE id = 'old1'").get() as any).type).toBe("webhook");
+    } finally { tmp.close(); }
+  });
+
+  it("postWecomBotText 发 JSON msgtype:text 且严格判 errcode", async () => {
+    const okSrv = await startServer({ responseBody: WECOM_OK });
+    const r = await postWecomBotText(okSrv.url, "MA 后端 断开\n第二行");
+    expect(r.ok).toBe(true);
+    expect(r.request.headers["Content-Type"]).toContain("application/json");
+    expect(JSON.parse(okSrv.bodies[0])).toEqual({ msgtype: "text", text: { content: "MA 后端 断开 第二行" } });
+
+    const errSrv = await startServer({ responseBody: WECOM_ERR });
+    const bad = await postWecomBotText(errSrv.url, "MA 后端 断开");
+    expect(bad.ok).toBe(false);
+    expect(bad.errorCode).toBe("WECOM_40008");
+    expect(bad.errorMessage).toBe("invalid msgtype");
+
+    const plain = await startServer({ responseBody: "not json" });
+    const invalid = await postWecomBotText(plain.url, "MA 后端 断开");
+    expect(invalid.ok).toBe(false);
+    expect(invalid.errorCode).toBe("WECOM_INVALID_RESPONSE");
+  });
+
+  it("同一句纯文本在 webhook 与 wecom_bot 均可读,队列与投递记录按类型分派", async () => {
+    const wh = await startServer();
+    const wc = await startServer({ responseBody: WECOM_OK });
+    const whHook = createNotifyHook("u1", { name: "HA", url: wh.url, type: "webhook" });
+    const wcHook = createNotifyHook("u1", { name: "企微", url: wc.url, type: "wecom_bot" });
+    const msg = "MA 设备 GGMM 掉线";
+    const payload = buildMonitorPayload(wcHook, "monitor_issue", "ma_device", "error", msg);
+    enqueueMonitorPayload(whHook, payload);
+    enqueueMonitorPayload(wcHook, payload);
+    for (let i = 0; i < 300 && (listNotifyDeliveries(whHook.id).length < 1 || listNotifyDeliveries(wcHook.id).length < 1); i++) {
+      await new Promise<void>((r) => setImmediate(r));
+    }
+    expect(wh.bodies[0]).toBe(msg);
+    expect(wh.contentTypes[0]).toContain("text/plain");
+    expect(JSON.parse(wc.bodies[0])).toEqual({ msgtype: "text", text: { content: msg } });
+    expect(wc.contentTypes[0]).toContain("application/json");
+    expect(listNotifyDeliveries(wcHook.id)[0].ok).toBe(true);
+    expect(listNotifyDeliveries(wcHook.id)[0].url).toBe(wc.url);
+  });
+
+  it("wecom_bot 的 errcode 失败写入投递记录;测试连接与模拟信号共用适配器", async () => {
+    const errSrv = await startServer({ responseBody: WECOM_ERR });
+    const hook = createNotifyHook("u1", { name: "企微", url: errSrv.url, type: "wecom_bot" });
+    const payload = buildMonitorPayload(hook, "monitor_issue", "ma_backend", "error", "MA 后端 断开");
+    enqueueMonitorPayload(hook, payload);
+    for (let i = 0; i < 200 && listNotifyDeliveries(hook.id).length < 1; i++) await new Promise<void>((r) => setImmediate(r));
+    const d = listNotifyDeliveries(hook.id)[0];
+    expect(d.ok).toBe(false);
+    expect(d.error).toContain("WECOM_40008");
+    expect(d.error).toContain("invalid msgtype");
+
+    const okSrv = await startServer({ responseBody: WECOM_OK });
+    const temp = await testMonitorTarget({ type: "wecom_bot", urls: [okSrv.url], targetId: "ma:backend" });
+    expect(temp.ok).toBe(true);
+    expect(temp.detected?.type).toBe("wecom_bot");
+    expect(temp.detected?.homeAssistant).toBe(false);
+    expect(JSON.parse(okSrv.bodies[0])).toEqual({ msgtype: "text", text: { content: "MA 后端 测试" } });
+    const sim = await testMonitorTarget({ hookId: hook.id, targetId: "ma:backend", simulate: "error" });
+    expect(sim.ok).toBe(false);
+    expect(JSON.parse(errSrv.bodies[1])).toEqual({ msgtype: "text", text: { content: "MA 后端 断开" } });
+    const wr = await sendToHook({ type: "webhook", headers: {}, ignoreTls: false }, okSrv.url, "同一句");
+    expect(wr.ok).toBe(true);
+    expect(okSrv.bodies[1]).toBe("同一句");
   });
 });
