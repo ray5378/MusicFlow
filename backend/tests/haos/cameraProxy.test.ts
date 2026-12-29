@@ -2,6 +2,7 @@
 import "../plugins/_env.js";
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import http from "node:http";
+import { gzipSync } from "node:zlib";
 import { Readable } from "node:stream";
 import {
   HaosCameraProxy,
@@ -89,6 +90,11 @@ describe("HAOS 摄像头代理(本地 mock HA)", () => {
     handler = (req, res) => {
       lastAuth = String(req.headers.authorization || "");
       const u = new URL(req.url || "/", "http://127.0.0.1");
+      if (u.pathname === "/api/hls/gz/master_playlist.m3u8") {
+        res.writeHead(200, { "content-type": "application/vnd.apple.mpegurl", "content-encoding": "gzip" });
+        res.end(gzipSync(Buffer.from("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=800000\nplaylist.m3u8\n")));
+        return;
+      }
       if (u.pathname === `/api/hls/v${streamVersion}/master_playlist.m3u8`) {
         masterHits++;
         res.writeHead(200, { "content-type": "application/vnd.apple.mpegurl" });
@@ -206,6 +212,22 @@ describe("HAOS 摄像头代理(本地 mock HA)", () => {
       const r = await proxy.proxy("camera.front", "v1/gone.ts");
       expect(r.status).toBe(410);
       await expect(proxy.proxy("camera.front", "../etc/passwd")).rejects.toBeInstanceOf(HaosCameraNoStreamError);
+    } finally {
+      proxy.dispose();
+    }
+  });
+
+  it("上游 m3u8 带 gzip Content-Encoding 时先解压再重写", async () => {
+    const proxy = new HaosCameraProxy({
+      getStreamUrl: async () => "/api/hls/gz/master_playlist.m3u8",
+      getConfig: () => cfg(baseUrl),
+    });
+    try {
+      const r = await proxy.proxy("camera.front", "master.m3u8");
+      expect(r.status).toBe(200);
+      const text = (await bodyToBuffer(r.body)).toString("utf8");
+      expect(text).toContain("#EXTM3U");
+      expect(text).toContain("gz/playlist.m3u8");
     } finally {
       proxy.dispose();
     }

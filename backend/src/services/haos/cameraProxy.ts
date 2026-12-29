@@ -9,6 +9,7 @@
 import http from "node:http";
 import https from "node:https";
 import path from "node:path";
+import { brotliDecompressSync, gunzipSync, inflateSync } from "node:zlib";
 import type { Readable } from "node:stream";
 import { createLogger } from "../../utils/logger.js";
 import type { HaosConfig } from "./types.js";
@@ -263,7 +264,21 @@ export class HaosCameraProxy {
       const contentType = String(upstream.headers["content-type"] || "");
       const isM3u8 = rel === "master.m3u8" || target.pathname.endsWith(".m3u8") || /mpegurl/i.test(contentType);
       if (isM3u8) {
-        const buf = await collectStream(upstream.stream, MAX_M3U8_BYTES);
+        const raw = await collectStream(upstream.stream, MAX_M3U8_BYTES);
+        // HA 的 HLS 播放列表可能带 Content-Encoding: gzip(即使请求 identity),先解压再重写。
+        const enc = String(upstream.headers["content-encoding"] || "").toLowerCase().trim();
+        let buf = raw;
+        if (enc && enc !== "identity") {
+          try {
+            const limit = { maxOutputLength: MAX_M3U8_BYTES * 2 };
+            if (enc === "gzip" || enc === "x-gzip") buf = gunzipSync(raw, limit);
+            else if (enc === "deflate") buf = inflateSync(raw, limit);
+            else if (enc === "br") buf = brotliDecompressSync(raw, limit);
+            else throw new Error(`不支持的编码 ${enc}`);
+          } catch (e: any) {
+            throw new HaosCameraNoStreamError(`解析 m3u8 失败: ${e?.message || e}`);
+          }
+        }
         const text = buf.toString("utf8");
         // 按当前代理 URL(`<实体 hls 前缀>/<rel>`)相对重写子列表/分片 URI
         const rewritten = rewriteM3u8(text, target, "hls/", rel);
