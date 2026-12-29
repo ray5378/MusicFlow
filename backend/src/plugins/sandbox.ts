@@ -435,7 +435,7 @@ const EXTRA_METHODS = new Set(["test"]);
 /** 供 discovery 的「懒加载登记」推导门面会暴露的方法名(与 makeImpl 同一份白名单)。
  *  必须在没有 QuickJS 实例的情况下也能回答,否则懒加载无从知道该挂哪些方法。 */
 export function pluginMethodNames(
-  manifest: Pick<PluginManifest, "capabilities" | "type" | "runtimeInfo">,
+  manifest: Pick<PluginManifest, "capabilities" | "type" | "runtimeInfo" | "jobs">,
 ): string[] {
   const out = new Set<string>();
   for (const cap of manifest.capabilities || []) {
@@ -446,6 +446,12 @@ export function pluginMethodNames(
   // 插件才挂 —— 配置页读运行时信息用。必须在这里登记,否则懒加载门面不会暴露它,
   // 「插件声明了也调不到」(与 stream 当年漏登记同一类坑)。
   if (manifest.runtimeInfo) out.add("runtimeInfo");
+  // manifest.jobs[].method(P2-1,2026-12-29):自定义 cron 定时方法不是能力方法,但调度器
+  // 经 runPluginJob → 批量子进程 reg.impl[method] 调用,不登记则「声明了也调不到」。
+  for (const j of Array.isArray(manifest.jobs) ? manifest.jobs : []) {
+    const m = typeof j?.method === "string" ? j.method.trim() : "";
+    if (m) out.add(m);
+  }
   return [...out];
 }
 
@@ -1822,6 +1828,14 @@ export class SandboxedPlugin {
     // 配置页 GET /v1/plugins/:id/runtime 调它读只读运行时信息。
     if (this.manifest.runtimeInfo && present.has("runtimeInfo")) {
       impl.runtimeInfo = (...args: any[]) => this.invoke("runtimeInfo", args);
+    }
+    // 插件自定义 cron 定时方法(manifest.jobs[].method,P2-1):非能力方法,但调度器经
+    // runPluginJob → 批量子进程 reg.impl[method] 调用,必须暴露;未实现的方法由 discovery
+    // 一致性校验拦截(此处再按 present 兜底,不暴露 undefined)。
+    for (const j of Array.isArray((this.manifest as any).jobs) ? ((this.manifest as any).jobs as any[]) : []) {
+      const m = typeof j?.method === "string" ? j.method.trim() : "";
+      if (!m || !present.has(m)) continue;
+      impl[m] = (...args: any[]) => this.invoke(m, args);
     }
     // longRunningInMain 里列出的方法:即便上面走了 worker 分支,这里再兜一次,
     // 确保它们永远在主线程(this.invoke 会读 timeoutForMethod 拿到 longRunning 预算)。

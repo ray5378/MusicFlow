@@ -1257,6 +1257,8 @@
       "installFailed": "Install failed",
       "notInstalled": "Not installed",
       "builtin": "Built-in",
+      "longRunningBadge": "Long-running",
+      "longRunningTip": "Long-running methods (time budget):",
       "external": "External",
       "sectionBuiltin": "Built-in Plugins",
       "sectionBuiltinHint": "Shipped with the core, always enabled and cannot be disabled",

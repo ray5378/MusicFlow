@@ -255,6 +255,16 @@ export interface PluginManifest {
    *  用于拉取平台/外网歌单等慢网络操作(如 go-music-dl 的 runDailyJob/playlistSongs)。
    *  上限 600000(10 分钟),未声明的方法一律维持 INVOKE_TIMEOUT_MS 看门狗。 */
   longRunning?: Record<string, number>;
+  /** 插件自定义 cron 定时任务(P2-1,2026-12-29):每条声明一个导出方法 + 5 段 cron
+   *  (分 时 日 月 周,服务器本地时区,分钟粒度,零依赖解析见 utils/cron.ts)。
+   *  到点由主进程 jobScheduler 调 runPluginJob(method, {}) 入批量子进程执行,复用
+   *  同插件串行锁/任务落库(plugin_task_runs)/WS 进度/失败自动重试/熔断。
+   *  约束:method 必须是插件导出方法(加载期一致性校验);禁止 runDailyJob(它由每日
+   *  定时同步 schedules 通道统一调度,避免同一天重复跑);同插件 jobs[].method 不得重复。
+   *  语义:cron 匹配点跨过(含停机/重启跨多个匹配点)只补跑一次;同插件已有任务在跑
+   *  时跳过本次(不排队堆积);重启/新装首次观察只登记游标基线不补跑历史匹配点。
+   *  例:"jobs": [{ "method": "refreshHotList", "cron": "30 4 * * 1" }] */
+  jobs?: Array<{ method: string; cron: string }>;
 
   /** 资源上限(2026-12-29):默认硬上限见 plugins/sandbox.ts;可在此按插件在绝对范围内
    *  放宽/收紧(memoryMb 内存MB / stackKb 栈KB / invokeTimeoutMs 交互超时ms /

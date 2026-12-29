@@ -1257,6 +1257,8 @@
       "installFailed": "安装失败",
       "notInstalled": "未安装",
       "builtin": "内置",
+      "longRunningBadge": "含长任务",
+      "longRunningTip": "含长耗时方法（超时预算）：",
       "external": "外置",
       "sectionBuiltin": "内置插件",
       "sectionBuiltinHint": "随核心版本发布，永久启用不可关闭",

@@ -155,5 +155,16 @@ export function checkCapabilityConsistency(
       }
     }
   }
+  // 4. manifest.jobs[].method 必须实际实现(否则到点才报「未实现」,问题难定位)
+  const jobs = Array.isArray((manifest as any).jobs) ? ((manifest as any).jobs as any[]) : [];
+  for (const j of jobs) {
+    const m = typeof j?.method === "string" ? j.method.trim() : "";
+    if (!m) continue; // 结构缺失由 validateManifest 拦截
+    if (!present.has(m)) {
+      errors.push(
+        `manifest.jobs 声明的方法 ${m} 未实现(create(host) 返回对象上没有该方法),定时触发必然失败;请实现该方法或从 jobs 移除`,
+      );
+    }
+  }
   return { errors, warnings };
 }

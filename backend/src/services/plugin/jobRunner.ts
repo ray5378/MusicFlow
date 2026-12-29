@@ -91,7 +91,8 @@ export function isRetryableJobError(e: any): boolean {
  *           { started:false, alreadyRunning:false } 插件不存在/未实现该方法。 */
 export function runPluginJob(
   pluginId: string,
-  method: "runDailyJob" | "runSyncJob",
+  /** 插件方法名:既有 runDailyJob/runSyncJob,以及 manifest.jobs 声明的自定义定时方法(P2-1) */
+  method: string,
   opts?: { force?: boolean; keywordOnly?: boolean },
 ): { started: boolean; alreadyRunning: boolean } {
   const reg = getPlugin(pluginId);

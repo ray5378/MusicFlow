@@ -82,6 +82,15 @@
               <div class="plugin-name">
                 {{ row.name }}
                 <el-tag v-if="row.builtin" size="small" type="warning" effect="light">{{ t('admin.plugins.builtin') }}</el-tag>
+                <el-tooltip v-if="longRunningEntries(row).length" placement="top" effect="dark">
+                  <template #content>
+                    <div class="lr-tip">
+                      <div>{{ t('admin.plugins.longRunningTip') }}</div>
+                      <div v-for="x in longRunningEntries(row)" :key="x.method">{{ x.method }} ≤ {{ x.seconds }}s</div>
+                    </div>
+                  </template>
+                  <el-tag size="small" type="warning" effect="plain" class="lr-tag">{{ t('admin.plugins.longRunningBadge') }}</el-tag>
+                </el-tooltip>
               </div>
               <div class="plugin-id">{{ row.id }}</div>
             </template>
@@ -122,6 +131,15 @@
                 <div class="plugin-name">
                   {{ displayName(row) }}
                   <el-tag v-if="row.builtin" size="small" type="warning" effect="light">{{ t('admin.plugins.builtin') }}</el-tag>
+                  <el-tooltip v-if="longRunningEntries(row).length" placement="top" effect="dark">
+                    <template #content>
+                      <div class="lr-tip">
+                        <div>{{ t('admin.plugins.longRunningTip') }}</div>
+                        <div v-for="x in longRunningEntries(row)" :key="x.method">{{ x.method }} ≤ {{ x.seconds }}s</div>
+                      </div>
+                    </template>
+                    <el-tag size="small" type="warning" effect="plain" class="lr-tag">{{ t('admin.plugins.longRunningBadge') }}</el-tag>
+                  </el-tooltip>
                 </div>
                 <div class="plugin-id">{{ row.id }}</div>
               </div>
@@ -186,12 +204,25 @@ defineProps<{
   displayName: (plugin: any) => string;
   displayDesc: (plugin: any) => string;
 }>();
+
+/** 市场条目 longRunning(方法名 → 预算毫秒)归一化:过滤非法值、按预算从大到小排序。
+ *  后端 registryCatalog.toEntry 已透传 row.longRunning(见 toEntry/normalizeLongRunning)。 */
+function longRunningEntries(plugin: any): Array<{ method: string; seconds: number }> {
+  const lr = plugin?.longRunning;
+  if (!lr || typeof lr !== "object" || Array.isArray(lr)) return [];
+  return Object.entries(lr)
+    .filter(([, v]) => typeof v === "number" && Number.isFinite(v) && (v as number) > 0)
+    .map(([method, v]) => ({ method, seconds: Math.max(1, Math.round((v as number) / 1000)) }))
+    .sort((a, b) => b.seconds - a.seconds);
+}
 </script>
 
 <style lang="scss" scoped>
 .page-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 24px; flex-wrap: wrap; gap: 12px; h2 { font-size: 28px; font-weight: 700; margin: 0; } }
 .plugin-name { font-weight: 600; line-height: 1.35; }
 .plugin-id { font-size: 12px; color: var(--el-text-color-secondary); line-height: 1.35; }
+.lr-tag { margin-left: 4px; }
+.lr-tip { line-height: 1.6; font-size: 12px; }
 .cap-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 12px; }
 .market-card { margin-bottom: 20px; }
 .market-card .card-head { display: flex; justify-content: space-between; align-items: center; }

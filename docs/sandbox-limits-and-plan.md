@@ -38,6 +38,7 @@
 | `qrLogin` | `startBind`, `pollBind`, `cancelBind`, `status` |
 
 - `source` 类型额外自动纳入 `test`（`EXTRA_METHODS = new Set(["test"])`）；可选 `health()` 供健康探测。
+- `manifest.jobs[].method`（插件自定义 cron 定时，见 E1）也纳入 impl 门面：非能力方法，`create(host)` 必须实际返回该方法（加载期 `checkCapabilityConsistency` fail-fast），否则到点调用必然失败。
 - 同步契约方法（`streamUrl` / `canHandle` / `canHandleFile` 等）严格同步，不得发起网络。
 - `STRIP_HOST_FIRST = { searchLyrics, searchCover, onPlay, onScrobble }`：这四个方法核心调用时第一个参数是 `host`，沙箱门面会剥掉，插件用 `create(host)` 闭包即可。
 - 内置专用能力（`comboPlaylist` `metadataProvider` `renderer` `songGroup` `importGate` `streamFallback` `searchFallback` `preProbe` `playPreference` `playerPage`）外置不可声明（`validateManifest` 拒绝），其方法也不在 `CAP_METHODS` 里。
@@ -89,7 +90,7 @@
 | C2 | `host.songs.search` | limit 上限 **200** | — |
 | C3 | `host.storage` | JSON KV 无大小配额（落 `plugin_storage`，按 `plugin_id` 隔离） | 大对象应自控容量，避免膨胀 DB |
 | C4 | `host.command.exec` | 默认 30s / 16MB（见 B7） | — |
-| C5 | `host.playlists.upsert` / `replaceEntries` | 单次 `entries` 上限 2000；全量替换写库 | 大批量写入建议分块 |
+| C5 | `host.playlists.upsert` / `replaceEntries` | **无硬上限**（受沙箱内存/预算约束）；超出阈值（默认 500，`MF_PLUGIN_UPSERT_CHUNK` 钳制 100~2000）自动走分块路径：块间写影子暂存表 `playlist_songs_stage`（每块独立短事务 + `setImmediate` 让出事件循环），最后单短事务原子切换（删落选旧行→`UPDATE` 匹配行保留原 id→`INSERT` 新行→清本 token 暂存）；**不设硬上限**，超阈值只 warn | 每次 upsert 开头清理本歌单遗留暂存行与 >1h 僵尸暂存行；≤阈值仍走原单事务路径（行为不变）；`replaceEntries` 经同一路径自动受益并保留既有歌单名/描述/来源元数据 |
 | C6 | `host.songs.match` | 数组 ≤2000；走 `matchSongsToLibrary` 统一库内匹配 | 三通道同步（直连/沙箱/worker） |
 
 ### D. 网络与代理
@@ -103,7 +104,7 @@
 
 | # | 项 | 现状 |
 |---|---|---|
-| E1 | 调度节律 | 两档：每日 `daily-jobs`（每日定点，可由插件注入的 `scheduleEnabled` / `runOnBoot` 门控）+ 6h `maintenance`（`playlistSync` / `artistInfo` 等维护类）；`longRunning` 仅决定方法预算与是否路由 worker |
+| E1 | 调度节律 | 宿主管线三档：每日 `daily-jobs`（每日定点，可由插件注入的 `scheduleEnabled` / `runOnBoot` 门控）+ 6h `maintenance`（`playlistSync` / `artistInfo` 等维护类）+ **插件自定义 cron**（`manifest.jobs?: [{ method, cron }]`，标准 5 段 cron、服务器本地时区、分钟粒度；自研零依赖解析器 `utils/cron.ts`）。调度器 `services/plugin/jobScheduler.ts` 每 60s tick（启动后延迟 15s 首轮），每 `(pluginId, method)` 在 `plugin_job_state` 持久化 `last_fired_at` 游标：`(last, now]` 跨过匹配分钟点触发一次 `runPluginJob`（**停机跨多个匹配点只补跑一次**），**首次观察只登记基线不触发**；同插件已有任务在跑则跳过（warn，不排队不堆积）；DOM 与 DOW 同时受限取「或」；`jobs[].method` 禁止 `runDailyJob`（由每日定时同步 `schedules` 通道统一调度）；只调度已启用插件。`longRunning` 仅决定方法预算与是否路由 worker |
 | E2 | 批量任务并发 | 全局批量子进程默认串行（FIFO，并发 1）；插件配置注入 `batchParallel` 开关（默认关），开启的插件计入全局并发上限（`batchPacer`） |
 | E3 | 异步任务通道 | `POST /v1/recommend/refresh`（默认路径）与 `POST /v1/{lyrics,covers}/backfill` 返回 202 + taskId，轮询 `GET /v1/tasks/:id`；单插件后台方法 `GET /v1/plugins/:id/job`（`jobRunner` per-plugin 串行锁 + 最近结果）；批量补全轮询 `GET /v1/{lyrics,covers}/backfill/status`。2026-12-29：运行记录落库 `plugin_task_runs`（`GET /v1/tasks`、`GET /v1/tasks/:id` 内存未命中回退落库、`GET /v1/plugins/:id/task-runs`）；进度/终态经 `/ws` 推送 `task_progress`/`task_finished`；`jobRunner` 瞬时失败指数退避自动重试（默认 1 次，`MF_PLUGIN_JOB_MAX_ATTEMPTS`/`MF_PLUGIN_JOB_RETRY_BASE_MS`） |
 | E4 | 单插件单例 | `jobRunner` 保证同一插件同时只跑一个后台方法；`matchJobs` 等有 per-playlist 锁 |
@@ -162,16 +163,16 @@
 
 | 项 | 状态 |
 |---|---|
-| P2-1 manifest 声明任务节律（`jobs:[{method,intervalMs}]`） | ❌ 未做（仍为每日 + 6h 两档 + `schedules` 注入开关） |
-| P2-2 大 upsert 分块/流式 | ⚠️ `playlists.upsert` 单次上限 2000，存量未做自动分块（由插件分批调用） |
-| P2-3 job 进度事件（WS 推送） | ❌ 未做（仍为轮询 `GET /v1/tasks/:id` / `GET /v1/plugins/:id/job`） |
+| P2-1 manifest 声明任务节律（`jobs:[{method,cron}]`） | ✅ 已落地（2026-12-29：标准 5 段 cron + 每 60s tick 调度 + 游标持久化 `plugin_job_state`；不做 `intervalMs` 简写；详细语义见 E1） |
+| P2-2 大 upsert 分块/流式 | ✅ 已落地（2026-12-29：超阈值自动分块 → 影子暂存表 `playlist_songs_stage` + 最终单事务原子切换；阈值默认 500，`MF_PLUGIN_UPSERT_CHUNK` 钳制 100~2000；无硬上限；详见 C5） |
+| P2-3 job 进度事件（WS 推送） | ✅ 已落地（2026-12-29：`plugin_task_runs` 落库 + `/ws` 推送 `task_progress`/`task_finished`，见 E3） |
 
 ### P3 — 长期（部分落地）
 
 | 项 | 状态 |
 |---|---|
-| 市场 UI `longRunning` 徽标 | ❌ 未做 |
-| 任务失败自动重试（指数退避） | ⚠️ 2026-12 新增：`plugin_health` 落库失败退避重试、`host.http` 429 退避；业务任务级自动重试未做 |
+| 市场 UI `longRunning` 徽标 | ✅ 已落地（2026-12-29：`RegistryEntry.longRunning` 顶层字段 + 市场页桌面表格/移动卡片徽标与 tooltip） |
+| 任务失败自动重试（指数退避） | ✅ 已落地（2026-12-29：`jobRunner` 瞬时失败指数退避自动重试，默认 1 次，`MF_PLUGIN_JOB_MAX_ATTEMPTS`/`MF_PLUGIN_JOB_RETRY_BASE_MS`；沙箱限制/权限类不重试，熔断打开时跳过） |
 | 可长驻的 worker **进程**替代线程 | ❌ 未做（`longRunning` 方法已挪入 **worker 线程**；批量子进程为一次性 fork；「常驻 worker 进程」仍未落地） |
 
 ---
@@ -198,12 +199,12 @@
 
 ## 6. 现行待办（按需排期）
 
-> 2026-12-29 复核：P2-3（任务进度 WS 推送）、任务级失败自动重试、常驻 worker 进程化沙箱并入「沙箱插件后续治理（主线2）」实施；P2-1、P2-2、市场 UI 长任务徽标暂挂起，按需再排。
+> 2026-12-29 复核：P2-3（任务进度 WS 推送）、任务级失败自动重试、常驻 worker 进程化沙箱并入「沙箱插件后续治理（主线2）」实施；P2-1、P2-2、市场 UI 长任务徽标已落地（同日）。
 
-- [ ] P2-1 manifest 声明任务节律（`jobs` 定时）——挂起
-- [ ] P2-2 大 upsert 自动分块/流式——挂起
+- [x] P2-1 manifest 声明任务节律（`jobs` 定时）——已完成（2026-12-29：`utils/cron.ts` 5 段 cron 解析 + `services/plugin/jobScheduler.ts` 60s tick + `plugin_job_state` 游标）
+- [x] P2-2 大 upsert 自动分块/流式——已完成（2026-12-29：超阈值自动分块写入 `playlist_songs_stage` + 单事务原子切换）
 - [x] P2-3 任务进度 WS 事件推送——已完成（2026-12-29：`plugin_task_runs` 落库 + `/ws` 推送 `task_progress`/`task_finished` + `GET /v1/tasks` 历史）
-- [ ] P3 市场 UI 长任务徽标——挂起
+- [x] P3 市场 UI 长任务徽标——已完成（2026-12-29：`RegistryEntry.longRunning` + 市场页桌面/移动徽标与 tooltip）
 - [x] 任务级失败自动重试——已完成（2026-12-29：`jobRunner` 瞬时错误指数退避重试,默认 1 次重试;沙箱限制/权限类错误不重试;熔断打开时跳过重试）
 - [x] 常驻 worker 进程化沙箱——已完成（2026-12-22 已由 `SandboxedPluginRemote` fork 子进程承载 `longRunning` 方法,空闲释放、崩溃自动重建;2026-12-29 复核确认并补回归说明）
 
@@ -219,3 +220,6 @@
 | 4 | 插件级日志/指标/单方法试运行 | 每插件日志环形缓冲(200 条)+ 调用指标(次数/失败/耗时/OOM/超时/分方法);`GET /v1/plugins/:id/logs`、`/metrics`、`POST /v1/plugins/:id/dry-run` | `plugins/sandbox.ts`（日志环形缓冲/调用指标内联）、`routes/api/plugins.ts` |
 | 5 | 能力↔方法↔权限一致性 fail-fast + 配置钩子收敛 | `checkCapabilityConsistency`(声明能力无实现/能力权限未覆盖 → 拒绝加载;方法未声明能力 → 告警);智能随机/内容判官配置预处理与保存后副作用收敛到钩子表,路由不再写死插件 id | `plugins/manifestConsistency.ts`、`plugins/discovery.ts`、`plugins/configHooks.ts`、`routes/api/plugins.ts` |
 | 6 | 市场安装 sha256(有则校验) | `RegistryEntry.sha256` 取自 plugin.json `sha256`;`installPlugin(url, { expectedSha256 })` 不一致拒绝、格式非法拒绝、不带不拦;前端安装透传 | `plugins/registryCatalog.ts`、`routes/api/plugins.ts`、前端插件页 |
+| 7 | 插件自定义 cron 定时(P2-1) | `manifest.jobs?: [{method,cron}]` 标准 5 段 cron;`utils/cron.ts` 自研零依赖解析/匹配;`jobScheduler.ts` 每 60s tick、`plugin_job_state` 游标、停机只补跑一次、首次只登记基线、同插件在跑则跳过;`runDailyJob` 禁止入 jobs;jobs 方法由 `makeImpl` 暴露且加载期一致性 fail-fast | `utils/cron.ts`、`services/plugin/jobStateStore.ts`、`services/plugin/jobScheduler.ts`、`plugins/discovery.ts`、`plugins/sandbox.ts`、`plugins/manifestConsistency.ts`、`plugins/types.ts`、`services/plugin/jobRunner.ts` |
+| 8 | 大 upsert 自动分块(P2-2) | 超阈值(默认 500,`MF_PLUGIN_UPSERT_CHUNK` 钳制 100~2000)走影子暂存表 `playlist_songs_stage`:块间独立短事务+`setImmediate`,最终单事务原子切换(删旧行/UPDATE 匹配行保留 id/INSERT 新行/清暂存);无硬上限只 warn;每次 upsert 开头清理本歌单与 >1h 僵尸暂存 | `plugins/discovery.ts`、`db/index.ts` |
+| 9 | 市场 `longRunning` 徽标(P2-3) | `RegistryEntry.longRunning` 顶层字段(`normalizeLongRunning`);市场页桌面表格/移动卡片 `el-tag` + tooltip 列出方法预算;新增 i18n `longRunningBadge`/`longRunningTip` | `plugins/registryCatalog.ts`、前端 `MarketTab.vue` 与 locales |

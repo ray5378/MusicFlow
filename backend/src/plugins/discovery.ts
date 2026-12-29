@@ -64,6 +64,7 @@ import { checkOutboundUrlAllowed, checkOutboundHostAllowed, guardedFetch } from 
 import { currentFetchConfig } from "../services/fetch/configStore.js";
 import { derivePermissions } from "./permissionDerivation.js";
 import { checkManifestContract, effectivePermissions, checkCapabilityConsistency } from "./manifestConsistency.js";
+import { validateCron } from "../utils/cron.js";
 import { validatePluginLimits } from "./sandbox.js";
 
 // 能力→权限推导表已下沉到 permissionDerivation.ts(与 manifestConsistency.ts 共用);
@@ -342,6 +343,11 @@ async function finishExternalLoad(
     // 就能在 plugin.json 里声明定时开关能力)。index.js 未声明时用 plugin.json 的。
     if (manifest.schedules === undefined && expectedManifest?.schedules !== undefined) {
       manifest.schedules = expectedManifest.schedules;
+    }
+    // plugin.json 的 jobs 声明优先于 index.js(同 schedules 口径:外置插件无需改
+    // index.js 就能在 plugin.json 里声明 cron 定时任务);index.js 未声明时用 plugin.json 的。
+    if (manifest.jobs === undefined && expectedManifest?.jobs !== undefined) {
+      manifest.jobs = expectedManifest.jobs;
     }
     // 生效权限 = 权威声明 ∪ 能力推导(plugin.json 为唯一权威;裸目录以 index.js 为权威)。
     // 展示清单(manifest.permissions)与沙箱实际 env.permissions 保持同一份值,
@@ -1128,6 +1134,28 @@ export function validateManifest(manifest: any): string | null {
     }
   }
 
+  // jobs(可选,P2-1):插件自定义 cron 定时任务数组。
+  // cron 为 5 段标准表达式(分 时 日 月 周,服务器本地时区,分钟粒度);
+  // 禁止 method=runDailyJob(由每日定时同步 schedules 通道统一调度,避免重复跑);
+  // 同插件 jobs[].method 不得重复(语义二义)。
+  if (manifest.jobs != null) {
+    if (!Array.isArray(manifest.jobs)) return "manifest.jobs 必须是数组";
+    const seenJobMethods = new Set<string>();
+    for (let i = 0; i < manifest.jobs.length; i++) {
+      const j = manifest.jobs[i];
+      if (!j || typeof j !== "object" || Array.isArray(j)) return `manifest.jobs[${i}] 必须是对象`;
+      if (typeof j.method !== "string" || !j.method.trim()) return `manifest.jobs[${i}].method 缺失或为空`;
+      if (j.method === "runDailyJob") {
+        return `manifest.jobs[${i}].method 不能是 runDailyJob:它由每日定时同步统一调度(schedules + 每日时刻设置),如需自定义节律请改用其他方法名`;
+      }
+      if (seenJobMethods.has(j.method)) return `manifest.jobs 含重复 method: ${j.method}`;
+      seenJobMethods.add(j.method);
+      if (typeof j.cron !== "string" || !j.cron.trim()) return `manifest.jobs[${i}].cron 缺失或为空`;
+      const cerr = validateCron(j.cron);
+      if (cerr) return `manifest.jobs[${i}].cron 非法(${j.cron}): ${cerr}`;
+    }
+  }
+
   // limits(可选):按插件资源上限,必须在绝对范围内(见 plugins/sandbox.ts)。
   if (manifest.limits !== undefined) {
     const lerr = validatePluginLimits(manifest.limits);
@@ -1736,6 +1764,109 @@ function refreshPluginPlaylistCounts(playlistId: string): void {
  *   - 占位条目本轮未命中但上轮已被 auto-match 绑定到库里仍存在的 song_id 时,保留该绑定
  *     (不覆盖回不可播占位),下一轮无需再在线搜索;
  *   - opts.skipAutoMatch=true 时跳过同轮后台 auto-match(插件自己已做过在线补全)。 */
+/** 大 upsert 分块阈值默认值(条/块):超过即走影子暂存表分块路径(P2-2,2026-12-29)。 */
+export const PLAYLIST_UPSERT_CHUNK_DEFAULT = 500;
+
+/** 分块大小(条/块):MF_PLUGIN_UPSERT_CHUNK 可调,钳制在 100~2000;非法/未设回落默认 500。 */
+export function playlistUpsertChunkSize(): number {
+  const v = Number(process.env.MF_PLUGIN_UPSERT_CHUNK);
+  if (Number.isFinite(v) && v > 0) return Math.min(2000, Math.max(100, Math.floor(v)));
+  return PLAYLIST_UPSERT_CHUNK_DEFAULT;
+}
+
+/** 单条 upsert 计划(prevId=命中的旧行 id;null=新增行)。 */
+interface PlaylistUpsertPlanRow {
+  prevId: number | null;
+  songId: string | null;
+  position: number;
+  playable: number;
+  externalSongId: string | null;
+  externalTitle: string | null;
+  externalArtist: string | null;
+  externalAlbum: string | null;
+  externalDuration: number | null;
+  unavailableReason: string | null;
+}
+
+/** 清理本歌单遗留的影子暂存行 + 超过 1 小时的僵尸暂存行(崩溃残留)。 */
+function purgePlaylistStage(playlistId: string): void {
+  try {
+    const cutoff = new Date(Date.now() - 3600_000).toISOString();
+    sqlite.prepare("DELETE FROM playlist_songs_stage WHERE playlist_id = ? OR created_at < ?").run(playlistId, cutoff);
+  } catch {
+    /* 清理失败不影响写入(下次 upsert 再清) */
+  }
+}
+
+/**
+ * 影子暂存表分块写入 + 单事务原子切换(P2-2,2026-12-29)。
+ *  1) 每块独立短事务写入 playlist_songs_stage,块间 setImmediate 让出事件循环,
+ *     期间 playlist_songs 旧行保持原样可读(不出现「半新半旧」);
+ *  2) 最后一个短事务把暂存行原子切换进正式表(删落选旧行 → 更新匹配行 → 插入新行 →
+ *     清本 token 暂存),任一步失败整事务回滚、旧数据不受影响。
+ */
+async function applyPlaylistUpsertChunked(
+  playlistId: string,
+  plan: PlaylistUpsertPlanRow[],
+  chunkSize: number,
+): Promise<void> {
+  const token = `stg-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+  const insStage = sqlite.prepare(
+    `INSERT INTO playlist_songs_stage
+       (token, playlist_id, prev_row_id, song_id, position, playable, external_song_id,
+        external_title, external_artist, external_album, external_duration, unavailable_reason)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+  );
+  const insertChunk = sqlite.transaction((rows: PlaylistUpsertPlanRow[]) => {
+    for (const r of rows) {
+      insStage.run(
+        token, playlistId, r.prevId, r.songId, r.position, r.playable, r.externalSongId,
+        r.externalTitle, r.externalArtist, r.externalAlbum, r.externalDuration, r.unavailableReason,
+      );
+    }
+  });
+  for (let i = 0; i < plan.length; i += chunkSize) {
+    insertChunk(plan.slice(i, i + chunkSize));
+    // 块间让出事件循环:主线程路径下其它请求/定时器不被单张大歌单写死
+    await new Promise<void>((resolve) => setImmediate(resolve));
+  }
+  const switchTx = sqlite.transaction(() => {
+    // 1) 删掉本轮未匹配上的旧行(全量替换语义)
+    sqlite.prepare(
+      `DELETE FROM playlist_songs
+        WHERE playlist_id = ?
+          AND id NOT IN (
+            SELECT prev_row_id FROM playlist_songs_stage
+             WHERE token = ? AND playlist_id = ? AND prev_row_id IS NOT NULL
+          )`,
+    ).run(playlistId, token, playlistId);
+    // 2) 匹配行就地更新(保留原行 id)
+    sqlite.prepare(
+      `UPDATE playlist_songs AS p
+          SET song_id = s.song_id, position = s.position, playable = s.playable,
+              external_song_id = s.external_song_id, external_title = s.external_title,
+              external_artist = s.external_artist, external_album = s.external_album,
+              external_duration = s.external_duration, unavailable_reason = s.unavailable_reason
+         FROM playlist_songs_stage AS s
+        WHERE s.token = ? AND s.playlist_id = ? AND s.prev_row_id IS NOT NULL AND p.id = s.prev_row_id`,
+    ).run(token, playlistId);
+    // 3) 新行按 position 顺序插入
+    sqlite.prepare(
+      `INSERT INTO playlist_songs
+         (playlist_id, song_id, position, playable, external_song_id, external_title,
+          external_artist, external_album, external_duration, unavailable_reason)
+       SELECT playlist_id, song_id, position, playable, external_song_id, external_title,
+              external_artist, external_album, external_duration, unavailable_reason
+         FROM playlist_songs_stage
+        WHERE token = ? AND playlist_id = ? AND prev_row_id IS NULL
+        ORDER BY position, seq`,
+    ).run(token, playlistId);
+    // 4) 清掉本 token 暂存行
+    sqlite.prepare("DELETE FROM playlist_songs_stage WHERE token = ?").run(token);
+  });
+  switchTx();
+}
+
 async function upsertPluginPlaylist(playlistId: string, opts: any, sourcePlugin?: string): Promise<any> {
   const now = new Date().toISOString();
   // 缺省名中性化(遗留 "ListenBrainz 推荐" 会把其他插件 replaceEntries 新建的歌单误标成 LB);
@@ -1800,56 +1931,90 @@ async function upsertPluginPlaylist(playlistId: string, opts: any, sourcePlugin?
     songExistsCache.set(id, ok);
     return ok;
   };
-  const updStmt = sqlite.prepare(
-    `UPDATE playlist_songs
-        SET song_id = ?, position = ?, playable = ?, external_song_id = ?, external_title = ?,
-            external_artist = ?, external_album = ?, external_duration = ?, unavailable_reason = ?
-      WHERE id = ?`,
-  );
-  const insStmt = sqlite.prepare(
-    `INSERT INTO playlist_songs
-       (playlist_id, song_id, position, playable, external_song_id, external_title, external_artist, external_album, external_duration, unavailable_reason)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-  );
-  const delStmt = sqlite.prepare("DELETE FROM playlist_songs WHERE id = ?");
 
-  sqlite.transaction(() => {
-    entries.forEach((e: any, i: number) => {
-      if (!e) return;
-      let sid: string | null = e.songId != null && String(e.songId).trim() ? String(e.songId) : null;
-      let extId: string | null = e.externalSongId != null && String(e.externalSongId).trim() ? String(e.externalSongId) : null;
-      const extTitleRaw = e.externalTitle != null ? String(e.externalTitle) : "";
-      const extTitle: string | null = extTitleRaw !== "" ? extTitleRaw : null;
-      const extArtist: string | null = e.externalArtist != null ? String(e.externalArtist) : null;
-      const extAlbum: string | null = e.externalAlbum != null ? String(e.externalAlbum) : null;
-      const extDurationNum = e.externalDuration != null ? Number(e.externalDuration) : NaN;
-      const extDuration: number | null = Number.isFinite(extDurationNum) ? extDurationNum : null;
-      // 旧契约:既无本地 songId 也无外部占位键的条目跳过(保持原有行为)
-      if (!sid && !extId && !extTitle) return;
+  // P2-2(2026-12-29):先纯内存算出「每条条目 → 更新哪行(prevId) / 新增行」计划,
+  // 再按规模选写库路径:小批量走原单事务路径(行为零变化);超阈值走影子暂存表分块
+  //(applyPlaylistUpsertChunked:块间让出事件循环,最后单事务原子切换,不出现半新半旧)。
+  const plan: PlaylistUpsertPlanRow[] = [];
+  entries.forEach((e: any, i: number) => {
+    if (!e) return;
+    let sid: string | null = e.songId != null && String(e.songId).trim() ? String(e.songId) : null;
+    let extId: string | null = e.externalSongId != null && String(e.externalSongId).trim() ? String(e.externalSongId) : null;
+    const extTitleRaw = e.externalTitle != null ? String(e.externalTitle) : "";
+    const extTitle: string | null = extTitleRaw !== "" ? extTitleRaw : null;
+    const extArtist: string | null = e.externalArtist != null ? String(e.externalArtist) : null;
+    const extAlbum: string | null = e.externalAlbum != null ? String(e.externalAlbum) : null;
+    const extDurationNum = e.externalDuration != null ? Number(e.externalDuration) : NaN;
+    const extDuration: number | null = Number.isFinite(extDurationNum) ? extDurationNum : null;
+    // 旧契约:既无本地 songId 也无外部占位键的条目跳过(保持原有行为)
+    if (!sid && !extId && !extTitle) return;
 
-      let prev: any = null;
-      if (extId) prev = take(byExt, extId);
-      if (!prev && sid) prev = take(bySong, sid);
+    let prev: any = null;
+    if (extId) prev = take(byExt, extId);
+    if (!prev && sid) prev = take(bySong, sid);
 
-      if (prev) {
-        // 占位条目本轮没有显式 songId:若上一轮已绑定到仍存在的歌曲,保留绑定
-        if (!sid && prev.song_id && Number(prev.playable) === 1) {
-          const prevSid = String(prev.song_id);
-          if (songExists(prevSid)) sid = prevSid;
-        }
-        // 新条目未带外部键时保留旧外部键(旧插件 {songId} 升级后逐步补齐)
-        if (!extId && prev.external_song_id) extId = String(prev.external_song_id);
-        const unavailableReason: string | null = sid ? null : (typeof e.unavailableReason === "string" && e.unavailableReason ? e.unavailableReason : "曲库中未找到");
-        updStmt.run(sid, i, sid ? 1 : 0, extId, extTitle, extArtist, extAlbum, extDuration, unavailableReason, prev.id);
-      } else {
-        const unavailableReason: string | null = sid ? null : (typeof e.unavailableReason === "string" && e.unavailableReason ? e.unavailableReason : "曲库中未找到");
-        insStmt.run(playlistId, sid, i, sid ? 1 : 0, extId, extTitle, extArtist, extAlbum, extDuration, unavailableReason);
+    if (prev) {
+      // 占位条目本轮没有显式 songId:若上一轮已绑定到仍存在的歌曲,保留绑定
+      if (!sid && prev.song_id && Number(prev.playable) === 1) {
+        const prevSid = String(prev.song_id);
+        if (songExists(prevSid)) sid = prevSid;
       }
-    });
-    for (const r of prevRows) {
-      if (!used.has(Number(r.id))) delStmt.run(r.id);
+      // 新条目未带外部键时保留旧外部键(旧插件 {songId} 升级后逐步补齐)
+      if (!extId && prev.external_song_id) extId = String(prev.external_song_id);
     }
-  })();
+    const unavailableReason: string | null = sid ? null : (typeof e.unavailableReason === "string" && e.unavailableReason ? e.unavailableReason : "曲库中未找到");
+    plan.push({
+      prevId: prev ? Number(prev.id) : null,
+      songId: sid,
+      position: i,
+      playable: sid ? 1 : 0,
+      externalSongId: extId,
+      externalTitle: extTitle,
+      externalArtist: extArtist,
+      externalAlbum: extAlbum,
+      externalDuration: extDuration,
+      unavailableReason,
+    });
+  });
+
+  // 惰性清理遗留暂存行(历史崩溃残留 / 超过 1 小时的僵尸行),避免污染本次判定
+  purgePlaylistStage(playlistId);
+
+  const chunkSize = playlistUpsertChunkSize();
+  const useChunked = plan.length > chunkSize || prevRows.length > chunkSize;
+  if (useChunked) {
+    const t0 = Date.now();
+    log.warn(
+      `[PLUGIN] 歌单 ${playlistId} 条目 ${entries.length} 条(有效 ${plan.length},旧行 ${prevRows.length})超过分块阈值 ${chunkSize},启用分块写入(影子暂存表 + 原子切换)`,
+    );
+    await applyPlaylistUpsertChunked(playlistId, plan, chunkSize);
+    log.warn(`[PLUGIN] 歌单 ${playlistId} 分块写入完成,耗时 ${Date.now() - t0}ms`);
+  } else {
+    const updStmt = sqlite.prepare(
+      `UPDATE playlist_songs
+          SET song_id = ?, position = ?, playable = ?, external_song_id = ?, external_title = ?,
+              external_artist = ?, external_album = ?, external_duration = ?, unavailable_reason = ?
+        WHERE id = ?`,
+    );
+    const insStmt = sqlite.prepare(
+      `INSERT INTO playlist_songs
+         (playlist_id, song_id, position, playable, external_song_id, external_title, external_artist, external_album, external_duration, unavailable_reason)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+    const delStmt = sqlite.prepare("DELETE FROM playlist_songs WHERE id = ?");
+    sqlite.transaction(() => {
+      for (const r of plan) {
+        if (r.prevId != null) {
+          updStmt.run(r.songId, r.position, r.playable, r.externalSongId, r.externalTitle, r.externalArtist, r.externalAlbum, r.externalDuration, r.unavailableReason, r.prevId);
+        } else {
+          insStmt.run(playlistId, r.songId, r.position, r.playable, r.externalSongId, r.externalTitle, r.externalArtist, r.externalAlbum, r.externalDuration, r.unavailableReason);
+        }
+      }
+      for (const prev of prevRows) {
+        if (!used.has(Number(prev.id))) delStmt.run(prev.id);
+      }
+    })();
+  }
 
   refreshPluginPlaylistCounts(playlistId);
   // 封面:插件可传 coverUrl(官方榜单/歌单封面直链),优先下载缓存为歌单封面

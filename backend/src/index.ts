@@ -41,6 +41,7 @@ import { runBatchJob } from "./batch/runner.js";
 import {
   setDailyRunner, startDailyScheduler, getDailyMasterEnabled, formatDailyTime,
 } from "./services/dailyScheduler.js";
+import { startPluginJobScheduler } from "./services/plugin/jobScheduler.js";
 import { smartShuffleAdmin } from "./services/pluginAccess.js";
 import { seedPreloadedPlugins } from "./services/system/preloadedPlugins.js";
 import { runWithLocale, parseLocale, translate } from "./i18n.js";
@@ -325,6 +326,9 @@ setDailyRunner(async () => {
 });
 startDailyScheduler();
 log.info(`[DAILY-SCHEDULER] 每日同步时刻: ${formatDailyTime()}`);
+// 插件自定义 cron 定时(P2-1,manifest.jobs):每 60s tick,游标落库 plugin_job_state,
+// 到点复用 runPluginJob(串行锁/落库/WS 进度/重试/全局批量子进程)。
+startPluginJobScheduler();
 
 // 启动补拉:原先「只要总开关开就无条件全量跑一次」,改为 boot-sync——
 // 只跑把「容器启动时拉取一次」(runOnBoot)显式打开的插件,**默认一个都不跑**。

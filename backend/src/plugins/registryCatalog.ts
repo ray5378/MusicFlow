@@ -64,6 +64,9 @@ interface RegistryEntry {
   type?: string;              // 插件类型标签(source/importer/recommender/sync/...)
   capabilities?: string[];    // 能力清单(便于市场页展示"能干什么")
   platforms?: string[];       // source/importer 支持的平台 slug
+  /** 长任务声明(方法名 → 预算毫秒,来自 plugin.json 的 longRunning):市场页据此显示
+   *  「含长任务」徽标与悬停预算;非法/非正数项归一化时丢弃。 */
+  longRunning?: Record<string, number>;
   manifest?: string;          // 完整 manifest(JSON 字符串),前端配置表单/能力渲染复用
   builtin?: boolean;          // 官方内置插件(随服务端发行,无需安装)
   installed?: boolean;        // 本地已安装(plugins 表有行)
@@ -366,6 +369,20 @@ function registryKey(): string {
     .join("|");
 }
 
+/** 归一化 manifest.longRunning(方法名 → 预算毫秒):仅保留有限正数项;无有效项返回 undefined。 */
+export function normalizeLongRunning(v: unknown): Record<string, number> | undefined {
+  if (!v || typeof v !== "object" || Array.isArray(v)) return undefined;
+  const out: Record<string, number> = {};
+  let n = 0;
+  for (const [k, val] of Object.entries(v as Record<string, unknown>)) {
+    if (!k) continue;
+    if (typeof val !== "number" || !Number.isFinite(val) || val <= 0) continue;
+    out[k] = val;
+    n++;
+  }
+  return n > 0 ? out : undefined;
+}
+
 function toEntry(m: any, url: string, registryUrl: string): RegistryEntry {
   return {
     id: m.id,
@@ -382,6 +399,7 @@ function toEntry(m: any, url: string, registryUrl: string): RegistryEntry {
     type: m.type,
     capabilities: Array.isArray(m.capabilities) ? m.capabilities : undefined,
     platforms: Array.isArray(m.platforms) ? m.platforms : undefined,
+    longRunning: normalizeLongRunning(m.longRunning),
     manifest: JSON.stringify(m),
   };
 }

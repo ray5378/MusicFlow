@@ -254,3 +254,43 @@ describe("plugin limits(默认硬上限 + 按插件放宽/收紧)", () => {
     expect(validateManifest({ ...base, limits: { bogus: 1 } })).toMatch(/limits/);
   });
 });
+
+// ==================== E. 插件自定义 cron 定时(manifest.jobs,P2-1) ====================
+describe("manifest.jobs 校验与一致性", () => {
+  const base = {
+    id: "jobp", name: "JobP", version: "1.0.0", type: "recommender",
+    capabilities: ["dailyPlaylist"], configSchema: [],
+  };
+  it("validateManifest:合法 jobs 通过(数组/方法名+cron);缺省放行", () => {
+    expect(validateManifest({ ...base })).toBeNull();
+    expect(validateManifest({ ...base, jobs: [] })).toBeNull();
+    expect(validateManifest({ ...base, jobs: [{ method: "refreshHot", cron: "*/30 * * * *" }] })).toBeNull();
+    expect(validateManifest({ ...base, jobs: [{ method: "digest", cron: "30 4 * * 1-5" }] })).toBeNull();
+  });
+  it("validateManifest:非数组/字段缺失/重复 method/cron 非法被拒", () => {
+    expect(validateManifest({ ...base, jobs: "x" })).toMatch(/jobs 必须是数组/);
+    expect(validateManifest({ ...base, jobs: [null] })).toMatch(/必须是对象/);
+    expect(validateManifest({ ...base, jobs: [{ cron: "* * * * *" }] })).toMatch(/method/);
+    expect(validateManifest({ ...base, jobs: [{ method: "digest" }] })).toMatch(/cron/);
+    expect(validateManifest({ ...base, jobs: [{ method: "digest", cron: "bad cron" }] })).toMatch(/cron 非法/);
+    expect(
+      validateManifest({ ...base, jobs: [{ method: "a", cron: "0 4 * * *" }, { method: "a", cron: "0 5 * * *" }] }),
+    ).toMatch(/重复 method/);
+  });
+  it("validateManifest:禁止 jobs 声明 runDailyJob(与每日定时同步通道冲突)", () => {
+    const err = validateManifest({ ...base, jobs: [{ method: "runDailyJob", cron: "0 4 * * *" }] });
+    expect(err).toMatch(/runDailyJob/);
+    expect(err).toMatch(/每日定时同步/);
+  });
+  it("checkCapabilityConsistency:jobs[].method 未实现 → 拒绝加载;已实现 → 无错", () => {
+    const capMethods = { dailyPlaylist: ["runDailyJob"] };
+    const withJob = mkManifest({
+      capabilities: ["dailyPlaylist"],
+      jobs: [{ method: "refreshHot", cron: "*/30 * * * *" }],
+    });
+    const bad = checkCapabilityConsistency(withJob, ["runDailyJob"], capMethods);
+    expect(bad.errors.some((e) => /refreshHot/.test(e) && /未实现/.test(e))).toBe(true);
+    const good = checkCapabilityConsistency(withJob, ["runDailyJob", "refreshHot"], capMethods);
+    expect(good.errors).toEqual([]);
+  });
+});

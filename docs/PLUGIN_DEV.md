@@ -73,6 +73,7 @@ globalThis.__mfPlugin = {
 | `longRunning`                                            | ⬜  | 方法级长耗时预算（毫秒）：`{ methodName: ms }`。声明的方法在沙箱调用时使用该预算（**上限 600000 = 10 分钟**），否则维持默认 **20s** 看门狗（`INVOKE_TIMEOUT_MS`）。用于拉取平台/外网歌单等慢网络操作（如 `go-music-dl` 的 `runDailyJob`/`playlistSongs`）。需后端 **≥ 1.7.39** 才生效，老后端会静默退化到其默认预算（旧版 15s）并可能超时。**同时自动**在配置页注入「允许并行执行」开关（`batchParallel`，默认关，见 §3.3）：关 → 本插件的批量任务始终参与全局队列串行执行；开 → 被计入全局并发上限，可与其它开启该开关的插件并行执行。 |
 | `longRunningInMain`                                      | ⬜  | **已声明在 `longRunning` 里、但必须留在主线程执行**的方法名数组。`longRunning` 一个字段同时承担「放宽预算 + 软看门狗（await 网络不计时）」与「路由到 worker 线程」两个语义，而 worker 下 `host.jsenv` 子环境不可用（一律 UNSUPPORTED）——依赖 jsenv 的插件（如需要嵌套执行第三方脚本的音源插件）因此死结：声明 `longRunning` 就跑不了 jsenv，不声明就只有默认墙钟预算且 await 网络也计时。本字段把两个语义解开：列出的方法照常拿到 `longRunning` 的预算与软看门狗，但强制走主线程 `this.invoke`；未列入 `longRunning` 的方法名填在这里**无效**（仍走默认预算，不会凭空放宽）。当它覆盖了全部 `longRunning` 键时，该插件**不再创建 worker 线程**。需后端 **≥ 4.0.76**，老后端忽略该字段（行为同未声明，longRunning 照旧路由 worker）。 |
 | `schedules`                                              | ⬜  | **定时能力声明**。指示本插件是否参与「每日定时同步 / 容器启动补拉」两条自动调度管线（见 §3.2）。取值 `true` / `false` / 对象 / 缺省（缺省按能力自动推断）。**涉及歌单能力的插件应显式声明它**。                                                                                                                                                                                                |
+| `jobs`                                                   | ⬜  | **插件自定义 cron 定时**：`[{ method, cron }]`，`cron` 为标准 5 段（分 时 日 月 周，服务器本地时区，分钟粒度，自研零依赖解析器，不支持 `?` `L` `W` `#` 与名称别名，列表/区间/步长 `*` `*/n` `a-b` `a-b/n` `a/n` 均支持）。调度器每 60s tick：同一 `(pluginId, method)` 在两个 tick 之间跨过至少一个匹配分钟点触发一次 `runPluginJob`，停机跨多个匹配点只补跑一次，首次观察只登记基线不触发；同插件已有任务在跑则跳过；只调度已启用插件。`method` 必须由 `create(host)` 实际返回（加载期 fail-fast），且**禁止 `runDailyJob`**（由 `schedules` 每日管线统一调度）；同一 jobs 数组内 `method` 不得重复。见 §12.6。 |
 | `documentation`                                          | ⬜  | **Markdown 字符串**，插件详情页的「功能介绍 + 处理逻辑」说明（用户点「详情」看到的内容）。建议每个插件都写：功能一句话 + 处理逻辑（数据来源 / 触发时机 / 边界）。未提供时前端按能力自动生成通用说明。                                                                                                                                                                                                    |
 | `author` / `homepage` / `icon` / `license` / `updateUrl` | ⬜  | 元数据，市场页展示。                                                                                                                                                                                                                                                                                                         |
 | `defaultEnabled`                                         | ⬜  | 插件首次播种时的默认启用状态，**仅外置插件有效**：外置插件**缺省为 `false`**（装入后需用户手动开启）；manifest 可显式声明 `true`（如官方榜单/图表类插件）。内置插件永久启用（2026-12-29 起无插件级开关，播种恒为 `enabled=1`，忽略本字段）。 |
@@ -206,6 +207,8 @@ globalThis.__mfPlugin = {
 > - **测试桩也受此约束**：任何要验证播放（`stream-remote` / 在线源「搜索即播」）的桩插件，`manifest.capabilities` 必须包含 `stream`，且 `create(host)` 必须返回 `streamUrl`。忘记声明会得到「is not a function」这种令人困惑的报错，而不是「插件未实现」。
 >
 > 校验脚本 `scripts/check.mjs` 会反向检查「有方法但没声明能力」并警告，但**不会**拦截「声明了能力但方法因 capability 缺失而没暴露」——那只在运行时表现为调用失败。所以：能力与方法必须成对声明。
+>
+> 另有三个**非能力**入口同样会被 `makeImpl` 暴露（无需声明 capability）：`health`（可选自检）、`runtimeInfo`（`manifest.runtimeInfo=true` 时）、以及 **`manifest.jobs[].method`**（插件自定义 cron 定时，见 §12.6；方法必须实际实现，否则加载期直接拒绝）。
 >
 > **内置专用能力**（`BUILTIN_ONLY_CAPABILITIES`）：`comboPlaylist` `metadataProvider` `renderer` `songGroup` `importGate` `streamFallback` `searchFallback` `preProbe` `playPreference` `playerPage` —— 外置插件声明即被 `validateManifest` 拒绝（这些能力的实现由内置插件 + 核心提供）。**遗留标记能力**：`lyrics` / `webRotation`（`LEGACY_MARKER_CAPABILITIES`）不在 `CAP_METHODS` 中，声明不会暴露任何方法（歌词请改用 `lyricProvider`）。
 
@@ -437,7 +440,7 @@ globalThis.__mfPlugin = {
 | `host.net`               | 原始网络 socket：`udpBind({port,address,reuseAddr})` / `udpSend(id, data, {address,port})` / `udpClose` / `onData(id, handler)`；`tcpConnect(host, port, {timeout})` 返回 `{ send, onData, onClose, close }`。**收/发数据均为 base64 字符串**（二进制安全：发送前用 `btoa`/`host.crypto.base64Encode` 编码，回调拿到的 `data` 同样是 base64，用 `atob`/`base64Decode` 还原），事件经回调推回 VM | `net` |
 | `host.ws`                | WebSocket 客户端：`connect(url, {headers, protocols, timeout})` 返回 `{ send, onMessage, onClose, close }`（文本直传、二进制 base64）                                                                                                                               | `websocket`       |
 | `host.jsenv`             | 嵌套 QuickJS 子环境跑隔离脚本：`create(name, initCode)` / `execute(name, code)` / `destroy(name)`——子环境只有标准 JS，**没有 host.**\*，无法触达宿主                                                                                                                            | `jsenv`           |
-| `host.playlists`         | 受控歌单访问：只读 `list()` / `findBySource(sourcePlatform, externalId)`（需 `playlists:read`）；写 `upsert/get/getMeta/replaceEntries/updateCover/delete`（需 `playlists:write`）。`opts.sourcePlatform` / `opts.sourceUrl` 写入歌单的平台标签/来源，前端据此显示平台徽标；`upsert` 按 `external_song_id`（回退 `song_id`）增量更新，保留已有行的 `song_id` 绑定与行 id；`opts.skipAutoMatch: true` 跳过同轮后台 auto-match                                                                                                               | `playlists:read` / `playlists:write` |
+| `host.playlists`         | 受控歌单访问：只读 `list()` / `findBySource(sourcePlatform, externalId)`（需 `playlists:read`）；写 `upsert/get/getMeta/replaceEntries/updateCover/delete`（需 `playlists:write`）。`opts.sourcePlatform` / `opts.sourceUrl` 写入歌单的平台标签/来源，前端据此显示平台徽标；`upsert` 按 `external_song_id`（回退 `song_id`）增量更新，保留已有行的 `song_id` 绑定与行 id；`opts.skipAutoMatch: true` 跳过同轮后台 auto-match；条目数**无硬上限**，超过阈值（默认 500，`MF_PLUGIN_UPSERT_CHUNK` 钳制 100~2000）宿主自动分块写入（见 §12.7）                                                                                                               | `playlists:read` / `playlists:write` |
 | `host.fallback`          | 软失败空结果 helper（无需权限）：`makeEmptyResult(message, trace)` 构造显式空结果 `{ empty:true, message, trace }`，供核心自动 fallback 到其它启用源                                                                                                                                                                              | —                 |
 | `host.notify`            | 用户可见提醒：`upsert({ key, level?, title?, message?, ... })` 同 key 幂等更新、`clear(key)` 删除（落 `plugin_notices`）                                                                                                                                                                                                    | `notify`          |
 | `host.sources`           | 在线源补全（需 `songs:write`）：`complete({artist,title,album?,duration?,source?,remoteId?,force?})` 把匹配不到本地的曲目交给已启用的 source 插件搜索并导入为可播本地 song，返回 `{ songId }`（未命中为 `null`）。传 `source+remoteId` 时先按 `fingerprint=providerId:source:remoteId` 直查曲库，命中直接返回不触发搜索；持续无结果会被进程级负缓存短路（`force:true` 可强制重搜）。另提供 `completeBatch(list)` 批量版：入参/返回等长数组，搜索串行、命中候选合并为一次批量入库（减少逐首事务/预载/计数刷新，适合榜单刷新等大批量补全）                                                                                                                                         | `songs:write`     |
@@ -882,3 +885,25 @@ globalThis.__mfPlugin = {
 - 未声明 → 不校验（不设签名门槛）。
 
 安装接口：`POST /v1/plugins/registry/install` body `{ downloadUrl, sha256? }`，成功返回 `{ success, id, name, sha256, sha256Verified }`。
+
+### 12.6 插件自定义 cron 定时（`manifest.jobs`，2026-12-29 新增）
+
+```jsonc
+// plugin.json / manifest 二选一或同时写(plugin.json 优先;缺省时发现流程回填 index.js 的 jobs)
+{
+  "jobs": [
+    { "method": "refreshHot", "cron": "30 4 * * 1" }   // 每周一 04:30
+  ]
+}
+```
+
+- **写法**：标准 5 段 cron（`分 时 日 月 周`），服务器**本地时区**，**分钟粒度**；支持 `*`、`*/n`、`a`、`a-b`、`a-b/n`、`a/n` 与逗号列表；**不支持** `?` `L` `W` `#`、月份/星期名称别名。DOM 与 DOW 同时受限时按 Vixie 语义取「或」。
+- **触发语义**：调度器每 60s tick（启动后延迟 15s 首轮），按 `(pluginId, method)` 持久化 `last_fired_at` 游标（表 `plugin_job_state`）；区间 `(last, now]` 跨过至少一个匹配分钟点即调用一次 `runPluginJob(pluginId, method, {})`（复用同插件串行锁/落库/WS 进度/重试/熔断/全局 FIFO 批量队列）。**停机跨多个匹配点只补跑一次**；**首次观察只登记基线不触发**；同插件已有任务在跑则**跳过**（warn，不排队）；时钟回拨重置基线。
+- **约束**：`method` 必须由 `create(host)` 返回，否则加载期 `checkCapabilityConsistency` 拒绝；**禁止 `runDailyJob`**（由每日定时同步 `schedules` 管线统一调度）；同一 jobs 内 `method` 不得重复；只调度已启用插件。
+- **注意**：`jobs[].method` 会由沙箱 `makeImpl` 暴露到 impl 门面，无需把它当 capability 声明；但方法内若走网络等慢操作，仍建议在 `manifest.longRunning` 声明预算。
+
+### 12.7 大歌单写入自动分块（`host.playlists.upsert` / `replaceEntries`，2026-12-29 新增）
+
+- 条目数**无硬上限**。`entries` 超过阈值（默认 **500**，环境变量 `MF_PLUGIN_UPSERT_CHUNK` 钳制 100~2000）时，宿主自动改走分块路径：先纯内存算 plan（`prevId` 匹配旧行 / 新增），逐块写入影子暂存表 `playlist_songs_stage`（每块独立短事务 + `setImmediate` 让出事件循环，期间旧数据原样可读），全部就绪后用**单个短事务原子切换**：删落选旧行 → 更新匹配行（保留原行 id）→ 按 `position` 插入新行 → 清本批暂存。
+- ≤ 阈值仍走原单事务路径，行为零变化。切换阶段失败（如外键约束）整事务回滚、旧数据原样；残留暂存行会在下一次任意 `upsert` 开头被清理（同时清理超过 1 小时的僵尸暂存行）。
+- `replaceEntries` 经同一路径自动受益，并保留既有歌单 `name`/`comment`/来源元数据。超阈值只记 warn 日志，不拦截写入。

@@ -284,6 +284,26 @@ export function initDatabase() {
       FOREIGN KEY (song_id) REFERENCES songs(id)
     );
 
+    -- 2026-12-29(P2-2):插件大 upsert 的影子暂存表。分块短事务先把新行写这里,
+    -- 最后单事务原子切换进 playlist_songs(删落选旧行 / 更新匹配行 / 插入新行 / 清暂存),
+    -- 刷歌单过程中不出现「半新半旧」,中途失败旧数据完好;token 区分单次写入批次。
+    CREATE TABLE IF NOT EXISTS playlist_songs_stage (
+      seq INTEGER PRIMARY KEY AUTOINCREMENT,
+      token TEXT NOT NULL,
+      playlist_id TEXT NOT NULL,
+      prev_row_id INTEGER,
+      song_id TEXT,
+      position INTEGER DEFAULT 0,
+      playable INTEGER DEFAULT 1,
+      external_song_id TEXT,
+      external_title TEXT,
+      external_artist TEXT,
+      external_album TEXT,
+      external_duration INTEGER,
+      unavailable_reason TEXT,
+      created_at TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+    );
+
     CREATE TABLE IF NOT EXISTS user_favorite_songs (
       user_id TEXT NOT NULL,
       song_id TEXT NOT NULL,
@@ -526,6 +546,8 @@ export function initDatabase() {
     -- (隔离实测 migrateUpgradedSong 16.8ms/首 几乎全耗在此)。补索引后删除走索引查找,
     -- 兼得按歌曲反查歌单。play_history(song_id) 同理(播放历史清理/删除歌曲)。
     CREATE INDEX IF NOT EXISTS idx_playlist_songs_song ON playlist_songs(song_id);
+    CREATE INDEX IF NOT EXISTS idx_playlist_songs_stage_token ON playlist_songs_stage(token);
+    CREATE INDEX IF NOT EXISTS idx_playlist_songs_stage_pl ON playlist_songs_stage(playlist_id);
     CREATE INDEX IF NOT EXISTS idx_play_history_song ON play_history(song_id);
 
     CREATE TABLE IF NOT EXISTS dlna_devices (
