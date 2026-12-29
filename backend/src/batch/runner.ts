@@ -37,7 +37,7 @@ const CHILD_ENTRY = fs.existsSync(path.join(here, "child.js"))
 /** 批量子进程的独立堆上限（MB，2026-12-02；2026-12-22 注释对齐主进程新默认）。
  *
  *  容器 `NODE_OPTIONS=--max-old-space-size=<N>` 是给**主进程**定的（默认 256MB，
- *  可在「设置 → 内存回收 → 主进程堆上限」配置并由 entrypoint 读取 heap-limit.txt 注入）；
+ *  可在「设置 → 内存回收 → 主进程堆上限」配置并由 entrypoint 直读数据库设置注入）；
  *  fork 默认继承 ⇒ 批量子进程也会被压到主进程的值。批量任务要一次性建大
  *  索引/歌曲表（实测 maintenance 峰值 175MB、scan 188~191MB），于是「跑一半
  *  `Reached heap limit` → SIGABRT」：

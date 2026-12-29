@@ -4,7 +4,7 @@
 // Mirrors MA's `_music_assistant._tcp.local.` broadcast. Uses `bonjour-service`
 // (pure JS, no native deps — friendly to HA OS amd64/arm64 add-ons).
 //
-// A stable server UUID is persisted under ./data/.server-uuid so the same
+// A stable server UUID is stored in settings (server.uuid) so the same
 // instance keeps the same UUID across restarts (HA's config flow uses it for
 // unique_id deduplication).
 import fs from "fs";
@@ -12,8 +12,8 @@ import path from "path";
 import os from "os";
 import crypto from "crypto";
 import { Bonjour } from "bonjour-service";
-import { getDataDir } from "../../utils/env.js";
 import { createLogger } from "../../utils/logger.js";
+import { getSetting, setSetting } from "../settings.js";
 
 let bonjour: Bonjour | null = null;
 let service: any = null;
@@ -55,17 +55,14 @@ export function stopMdnsBroadcast(): void {
   service = null;
 }
 
+const SERVER_UUID_SETTING_KEY = "server.uuid";
+
 function getServerUuid(): string {
-  const dataDir = getDataDir();
-  const file = path.join(dataDir, ".server-uuid");
   try {
-    if (fs.existsSync(file)) {
-      const stored = fs.readFileSync(file, "utf8").trim();
-      if (/^[0-9a-f-]{36}$/i.test(stored)) return stored;
-    }
-    fs.mkdirSync(dataDir, { recursive: true });
+    const stored = getSetting(SERVER_UUID_SETTING_KEY, "").trim();
+    if (/^[0-9a-f-]{36}$/i.test(stored)) return stored;
     const generated = crypto.randomUUID();
-    fs.writeFileSync(file, generated, { mode: 0o600 });
+    setSetting(SERVER_UUID_SETTING_KEY, generated);
     return generated;
   } catch {
     // Fallback to a transient UUID if persistence fails (worse for HA dedup,

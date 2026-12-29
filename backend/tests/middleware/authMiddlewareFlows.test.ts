@@ -19,7 +19,7 @@ import { users } from "../../src/db/schema.js";
 import { eq } from "drizzle-orm";
 import { authMiddleware, adminMiddleware, invalidateAuthCaches, credentialsProfile } from "../../src/middleware/auth.js";
 import { generateToken } from "../../src/utils/auth.js";
-import { JWT_SECRET } from "../../src/utils/env.js";
+import { getJwtSecret } from "../../src/utils/env.js";
 
 type Any = any;
 
@@ -80,7 +80,7 @@ describe("?token= 查询参数", () => {
 
   it("JWT 只带 sub(无 uid)→ 也能定位用户", async () => {
     const id = insertUser({ username: "subonly" });
-    const token = jwt.sign({ sub: id }, JWT_SECRET);
+    const token = jwt.sign({ sub: id }, getJwtSecret());
     const res = await makeApp().request(`/ping?token=${token}`);
     expect(res.status).toBe(200);
     expect((await body(res)).user.id).toBe(id);
@@ -96,7 +96,7 @@ describe("?token= 查询参数", () => {
   });
 
   it("JWT 合法但 uid 指向已删除用户 → 401(不回落成任何人)", async () => {
-    const token = jwt.sign({ uid: "ghost-user" }, JWT_SECRET);
+    const token = jwt.sign({ uid: "ghost-user" }, getJwtSecret());
     const res = await makeApp().request(`/ping?token=${token}`);
     expect(res.status).toBe(401);
   });
@@ -296,7 +296,7 @@ describe("mf_token cookie", () => {
     insertUser();
     const app = makeApp();
     expect((await app.request("/ping", { headers: { cookie: "mf_token=garbage" } })).status).toBe(401);
-    const ghost = jwt.sign({ uid: "ghost-user" }, JWT_SECRET);
+    const ghost = jwt.sign({ uid: "ghost-user" }, getJwtSecret());
     expect((await app.request("/ping", { headers: { cookie: `mf_token=${ghost}` } })).status).toBe(401);
   });
 

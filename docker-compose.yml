@@ -7,12 +7,12 @@ services:
     # host 网络仅 Linux 支持;Docker Desktop(macOS/Windows)上多播不可用,DLNA 需原生运行。
     network_mode: host
     environment:
-      # 可选:JWT 签名密钥。留空则首次启动自动生成并保存到数据目录 .jwt-secret(重启稳定)。
+      # 可选:JWT 签名密钥。留空则首次启动自动生成并保存到数据库 settings.security.jwt_secret(重启稳定)。
       - JWT_SECRET=${JWT_SECRET:-}
       - TZ=Asia/Shanghai
       - UV_USE_IO_URING=0
       # 主进程 V8 堆上限不再在 compose 配置:请在「设置 → 内存回收 → 主进程堆上限」调整
-      # (后端写 data/heap-limit.txt,entrypoint 启动时读取;默认 256MB,保存后重启生效)。
+      # (后端写入 settings 表,entrypoint 启动时直读数据库;默认 256MB,保存后重启生效)。
       # 可选:覆盖 DLNA 渲染器回拉流地址的基地址。默认从请求 Host 头自动探测;
       # 反代/多网卡导致探测错误时设置此项。
       # - DLNA_BASE_URL=http://192.168.1.100:46400
@@ -23,7 +23,6 @@ services:
       #   online-covers/    —— 平台/在线封面缓存(web 歌曲、歌单导入、按需获取 A/B)
       #   online-lyrics/    —— 插件获取并落库的歌词文件(按需获取 A/B、批量补全 C)
       #   plugins/          —— 外置插件
-      #   .jwt-secret       —— 自动生成的 JWT 密钥
       - ./data:/app/backend/data
       # 容器时区:镜像无 tzdata,需挂载宿主机时区文件(TZ 环境变量仅对应用层生效)
       - /etc/localtime:/etc/localtime:ro

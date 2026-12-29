@@ -42,7 +42,7 @@ import {
   setDailyRunner, startDailyScheduler, getDailyMasterEnabled, formatDailyTime,
 } from "./services/dailyScheduler.js";
 import { smartShuffleAdmin } from "./services/pluginAccess.js";
-import { syncHeapLimitFileOnBoot } from "./services/system/heapLimit.js";
+import { seedPreloadedPlugins } from "./services/system/preloadedPlugins.js";
 import { runWithLocale, parseLocale, translate } from "./i18n.js";
 
 const app = new Hono();
@@ -287,6 +287,10 @@ backfillGenres();
 // the cycle builtins -> registryCatalog -> discovery -> builtins.
 seedDefaultRegistry();
 
+// 镜像预装外置插件首次播种:必须在 discoverExternalPlugins 之前落盘;
+// 是否已播种由 settings.plugins.preloaded_seeded_v1 记录(不再使用哨兵文件)。
+seedPreloadedPlugins();
+
 // Phase 3: scan data/plugins for drop-in plugins, validate + register them, and
 // seed their rows (DB is already ready, so the re-seed only adds the new ids).
 await discoverExternalPlugins(APP_VERSION, undefined, { lazy: true });
@@ -301,8 +305,6 @@ startPluginHotReload();
 // 播放历史保留期 = core-smart-shuffle 全局默认窗口(默认 7 天,不再支持逐歌单覆盖),
 // 启动时按当前窗口清理一次旧历史。
 smartShuffleAdmin.recomputeRetentionAndCleanup();
-// 启动同步:主进程堆上限(settings 真源 → data/heap-limit.txt,供 entrypoint 下次重启读取)。
-syncHeapLimitFileOnBoot();
 
 // ==================== Daily sync scheduler ====================
 // 每天在**可配置的具体时刻**触发一次全量同步管线(settings.daily_recommend_time

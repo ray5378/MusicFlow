@@ -157,7 +157,7 @@
       "reclaimFailed": "回收失败",
       "saved": "内存回收设置已保存",
       "heapLimitTitle": "主进程堆上限",
-      "heapLimitDesc": "Node 主进程 V8 堆上限（MB），默认 256，范围 128–1024。保存到设置表并写入 data/heap-limit.txt，容器重启时由 entrypoint 读取生效，不需要改 docker-compose；调太低容易 OOM 重启，调太高会占用更多内存。",
+      "heapLimitDesc": "Node 主进程 V8 堆上限（MB），默认 256，范围 128–1024。保存到设置表，容器重启时由 entrypoint 读取数据库中的设置生效，不需要改 docker-compose；调太低容易 OOM 重启，调太高会占用更多内存。",
       "heapLimitCurrent": "当前进程生效约 {mb} MB（重启后应用新值）",
       "saveAndRestart": "保存并重启服务",
       "restartConfirm": "保存后将立即重启 MusicFlow 服务（约 3 秒不可用，正在播放会自动续播）。确认继续？",

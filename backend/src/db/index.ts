@@ -7,7 +7,7 @@ import path from "path";
 import crypto from "crypto";
 import { v4 as uuidv4 } from "uuid";
 import md5 from "md5";
-import { JWT_SECRET, getDataDir } from "../utils/env.js";
+import { getJwtSecret, registerJwtSecretStore, getDataDir } from "../utils/env.js";
 import { createLogger, isBatchChildProcess } from "../utils/logger.js";
 import { ensureSongsFts } from "./songsFts.js";
 import { ensureSongSearchText } from "./songSearchText.js";
@@ -24,6 +24,24 @@ sqlite.pragma("foreign_keys = ON");
 sqlite.pragma("busy_timeout = 5000");
 sqlite.pragma("synchronous = NORMAL");
 sqlite.pragma("cache_size = -10000");
+
+// JWT 密钥等系统级密钥统一存 settings 表；env.ts 通过此适配器懒读/写库，
+// 避免 env <-> db 模块循环依赖（也复用同一 SQLite 连接）。
+registerJwtSecretStore({
+  get: (key) => {
+    try {
+      const row = sqlite.prepare("SELECT value FROM settings WHERE key = ?").get(key) as { value?: string } | undefined;
+      return row?.value === undefined || row?.value === null ? undefined : String(row.value);
+    } catch {
+      return undefined;
+    }
+  },
+  set: (key, value) => {
+    sqlite
+      .prepare("INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES (?, ?, ?)")
+      .run(key, value, new Date().toISOString());
+  },
+});
 
 const log = createLogger("db");
 export const db = drizzle(sqlite, { schema });
@@ -61,13 +79,17 @@ function seedRegisteredPlugins(): void {
   for (const hook of dbReadyHooks) runHook(hook);
 }
 
-const ENC_KEY = crypto.createHash("sha256").update(JWT_SECRET).digest();
+let cachedEncKey: Buffer | null = null;
+function getEncKey(): Buffer {
+  if (!cachedEncKey) cachedEncKey = crypto.createHash("sha256").update(getJwtSecret()).digest();
+  return cachedEncKey;
+}
 
 // AES-256-GCM encrypt the plaintext password (needed to verify OpenSubsonic token auth:
 // token = md5(password + clientSalt) with a client-generated random salt)
 export function encryptPassword(plain: string): string {
   const iv = crypto.randomBytes(12);
-  const cipher = crypto.createCipheriv("aes-256-gcm", ENC_KEY, iv);
+  const cipher = crypto.createCipheriv("aes-256-gcm", getEncKey(), iv);
   const enc = Buffer.concat([cipher.update(plain, "utf8"), cipher.final()]);
   const tag = cipher.getAuthTag();
   return Buffer.concat([iv, tag, enc]).toString("base64");
@@ -80,7 +102,7 @@ export function decryptPassword(enc: string | null | undefined): string | null {
     const iv = buf.subarray(0, 12);
     const tag = buf.subarray(12, 28);
     const data = buf.subarray(28);
-    const decipher = crypto.createDecipheriv("aes-256-gcm", ENC_KEY, iv);
+    const decipher = crypto.createDecipheriv("aes-256-gcm", getEncKey(), iv);
     decipher.setAuthTag(tag);
     return Buffer.concat([decipher.update(data), decipher.final()]).toString("utf8");
   } catch { return null; }

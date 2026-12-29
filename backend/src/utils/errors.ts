@@ -90,9 +90,8 @@ export function apiErrorStatus(code: BusinessErrorCode): ApiErrorStatus {
  * SQL / 文件路径 / 插件 id 等内部细节。开发与测试默认保留原文(排障更方便)。
  * 需要显式指定时用环境变量 `MF_EXPOSE_ERROR_DETAIL=1` / `=0` 覆盖。
  *
- * 为什么不放进 utils/env.ts:该模块在 import 期就执行 getJwtSecret()(生成/读取
- * data/.jwt-secret),而 errors.ts 被几乎所有模块引用 —— 放过去会把这个副作用扩散到
- * 纯逻辑单测里。此处只读一个环境变量,保持 errors.ts 无副作用。
+ * 为什么不放进 utils/env.ts:该模块负责 JWT 密钥懒读取(env 或数据库 settings),而 errors.ts 被几乎所有模块引用 ——
+ * 放过去会把读取/初始化副作用扩散到纯逻辑单测里。此处只读一个环境变量,保持 errors.ts 无副作用。
  */
 function errorDetailExposed(): boolean {
   const raw = (process.env.MF_EXPOSE_ERROR_DETAIL || "").trim().toLowerCase();

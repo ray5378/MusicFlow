@@ -45,58 +45,26 @@ if [ "$(id -u)" = "0" ] && [ "$PUID" != "0" ] && [ -d /app/backend/data ]; then
   fi
 fi
 
-# ---------- 预装外置插件(镜像内置种子) ----------
-# 镜像 runtime 内含 /app/backend/preloaded-plugins/<id>/ 种子(构建期从插件仓库
-# 拉固定版本,见 Dockerfile stage: preload)。首次启动(哨兵 data/.preloaded-plugins
-# 不存在)时,把 data/plugins 里缺失的预装插件复制过去,使插件开箱可用(启用+配置
-# 后即可用,默认禁用状态由插件 manifest.defaultEnabled 决定)。
-#
-# 设计要点:
-#   - 用户市场更新:installPlugin 先删 data/plugins/<id> 再解压新版并热重载;
-#     哨兵已置位 → 重启不覆盖,预装版本不会"复活"压掉用户升级的版本。
-#   - 用户卸载插件后重启:哨兵已置位 → 不重新预装(删除即永久删除)。
-#   - 更新预装插件版本:改 Dockerfile 的 GMDL_VERSION 等 ARG 后重新发版。
-PRELOAD_FLAG=/app/backend/data/.preloaded-plugins
-if [ -d /app/backend/preloaded-plugins ] && [ ! -f "$PRELOAD_FLAG" ]; then
-  mkdir -p /app/backend/data/plugins
-  for src in /app/backend/preloaded-plugins/*; do
-    [ -d "$src" ] || continue
-    id=$(basename "$src")
-    dest=/app/backend/data/plugins/$id
-    if [ ! -e "$dest" ]; then
-      cp -a "$src" "$dest"
-      echo "预装插件 $id 已初始化"
-    fi
-  done
-  touch "$PRELOAD_FLAG"
-  if [ "$(id -u)" = "0" ] && [ "$PUID" != "0" ]; then
-    chown -R "$PUID:$PGID" /app/backend/data/plugins
-  fi
-fi
-
 # ---------- 主进程 V8 堆上限（设置页可配，不写死在 compose）----------
-# 设置页「内存回收 → 主进程堆上限」保存时由后端写 data/heap-limit.txt（纯数字，单位 MB），
-# 这里在启动 Node 前读取并注入 NODE_OPTIONS=--max-old-space-size=<N>：
-#   - 文件缺失 / 非纯数字 / 超出 [128,1024] → 回退默认 256MB（与 Dockerfile 默认一致）；
+# 设置页「内存回收 → 主进程堆上限」保存时写入 settings 表(memory.max_old_space_mb)。
+# 这里在启动 Node 前调用只读小脚本直查数据库并注入 NODE_OPTIONS=--max-old-space-size=<N>：
+#   - 读不到 / 非纯数字 / 超出 [128,1024] → 回退默认 256MB（与 Dockerfile 默认一致）；
 #   - 只替换 NODE_OPTIONS 中的 --max-old-space-size，保留其它已有 flag；
 #   - V8 堆上限无法热改，设置页保存后需重启容器/服务才生效。
-HEAP_LIMIT_FILE="${DATA_DIR:-/app/backend/data}/heap-limit.txt"
 HEAP_LIMIT_MB=256
-if [ -f "$HEAP_LIMIT_FILE" ]; then
-  raw=$(tr -d '[:space:]' < "$HEAP_LIMIT_FILE" 2>/dev/null || true)
-  case "$raw" in
-    ''|*[!0-9]*)
-      echo "[heap] heap-limit.txt 非法('$raw'),回退默认 ${HEAP_LIMIT_MB}MB" >&2
-      ;;
-    *)
-      if [ "$raw" -ge 128 ] && [ "$raw" -le 1024 ]; then
-        HEAP_LIMIT_MB="$raw"
-      else
-        echo "[heap] heap-limit.txt 超出范围($raw),回退默认 ${HEAP_LIMIT_MB}MB" >&2
-      fi
-      ;;
-  esac
-fi
+raw=$(node /app/backend/read-heap-limit.cjs 2>/dev/null || true)
+case "$raw" in
+  ''|*[!0-9]*)
+    echo "[heap] 读取堆上限失败('$raw'),回退默认 ${HEAP_LIMIT_MB}MB" >&2
+    ;;
+  *)
+    if [ "$raw" -ge 128 ] && [ "$raw" -le 1024 ]; then
+      HEAP_LIMIT_MB="$raw"
+    else
+      echo "[heap] 堆上限超出范围($raw),回退默认 ${HEAP_LIMIT_MB}MB" >&2
+    fi
+    ;;
+esac
 case " ${NODE_OPTIONS:-} " in
   *" --max-old-space-size="*)
     NODE_OPTIONS=$(printf '%s' "${NODE_OPTIONS:-}" | sed -E "s/--max-old-space-size=[0-9]+/--max-old-space-size=${HEAP_LIMIT_MB}/g")

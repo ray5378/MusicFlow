@@ -471,7 +471,7 @@ async function saveMemorySettings() {
     ElMessage.error(apiErrorText(e, t("settings.saveFailed")));
   }
 }
-// 主进程堆上限:落 settings 表 + 写 data/heap-limit.txt,容器重启时由 entrypoint 读取并
+// 主进程堆上限:落 settings 表,容器重启时由 entrypoint 直读数据库并
 // 注入 NODE_OPTIONS=--max-old-space-size=...;运行中无法改 V8 堆上限,必须重启才生效。
 async function saveHeapLimit(restart: boolean) {
   memoryHeapSaving.value = true;

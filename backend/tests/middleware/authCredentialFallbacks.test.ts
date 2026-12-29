@@ -19,7 +19,7 @@ import { users } from "../../src/db/schema.js";
 import { eq } from "drizzle-orm";
 import { authMiddleware, invalidateAuthCaches } from "../../src/middleware/auth.js";
 import { generateToken } from "../../src/utils/auth.js";
-import { JWT_SECRET } from "../../src/utils/env.js";
+import { getJwtSecret } from "../../src/utils/env.js";
 
 type Any = any;
 
@@ -89,7 +89,7 @@ describe("Bearer 头里装 apiKey(不是 JWT)", () => {
 describe("JWT 载荷只有 sub", () => {
   it("Authorization: Bearer 的 sub-only token → 通过", async () => {
     const id = insertUser();
-    const token = jwt.sign({ sub: id, username: "sub-only" }, JWT_SECRET);
+    const token = jwt.sign({ sub: id, username: "sub-only" }, getJwtSecret());
     const res = await makeApp().request("/ping", { headers: { Authorization: `Bearer ${token}` } });
     expect(res.status).toBe(200);
     expect((await body(res)).user.id).toBe(id);
@@ -97,7 +97,7 @@ describe("JWT 载荷只有 sub", () => {
 
   it("X-ND-Authorization 的 sub-only token → 通过(与 Bearer 头同一口径)", async () => {
     const id = insertUser();
-    const token = jwt.sign({ sub: id, username: "nd-sub-only" }, JWT_SECRET);
+    const token = jwt.sign({ sub: id, username: "nd-sub-only" }, getJwtSecret());
     const res = await makeApp().request("/ping", { headers: { "X-ND-Authorization": `Bearer ${token}` } });
     expect(res.status).toBe(200);
     expect((await body(res)).user.id).toBe(id);
@@ -106,7 +106,7 @@ describe("JWT 载荷只有 sub", () => {
   it("uid 与 sub 同时存在时以 uid 为准(sub 指向另一个用户也不认)", async () => {
     const real = insertUser();
     const other = insertUser();
-    const token = jwt.sign({ uid: real, sub: other }, JWT_SECRET);
+    const token = jwt.sign({ uid: real, sub: other }, getJwtSecret());
     const res = await makeApp().request("/ping", { headers: { Authorization: `Bearer ${token}` } });
     expect(res.status).toBe(200);
     expect((await body(res)).user.id).toBe(real);

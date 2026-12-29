@@ -8,7 +8,7 @@ import jwt from "jsonwebtoken";
 import { db } from "../../db/index.js";
 import { users } from "../../db/schema.js";
 import { eq } from "drizzle-orm";
-import { JWT_SECRET } from "../../utils/env.js";
+import { getJwtSecret } from "../../utils/env.js";
 
 export interface WsUser {
   id: string;
@@ -21,7 +21,7 @@ export function authenticateWsToken(token: string): WsUser | null {
   if (!token) return null;
   // 1. Try JWT.
   try {
-    const payload = jwt.verify(token, JWT_SECRET) as any;
+    const payload = jwt.verify(token, getJwtSecret()) as any;
     const user = getUserById(payload.uid || payload.sub);
     if (user) return user;
   } catch {

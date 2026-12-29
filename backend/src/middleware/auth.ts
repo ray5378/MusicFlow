@@ -6,7 +6,7 @@ import { users } from "../db/schema.js";
 import { eq } from "drizzle-orm";
 import { decryptPassword } from "../db/index.js";
 import { hashApiKey } from "../utils/auth.js";
-import { JWT_SECRET } from "../utils/env.js";
+import { getJwtSecret } from "../utils/env.js";
 import { createLogger } from "../utils/logger.js";
 
 export const log = createLogger("auth");
@@ -98,7 +98,7 @@ export async function authMiddleware(c: Context, next: Next) {
     const token = authHeader.substring(7);
     let user: AuthUser | null = null;
     try {
-      const payload = jwt.verify(token, JWT_SECRET) as any;
+      const payload = jwt.verify(token, getJwtSecret()) as any;
       user = await getUserById(payload.uid || payload.sub);
     } catch {
       // Not a valid JWT — fall through to API-key check below.
@@ -114,7 +114,7 @@ export async function authMiddleware(c: Context, next: Next) {
   if (cookieToken) {
     let user: AuthUser | null = null;
     try {
-      const payload = jwt.verify(decodeURIComponent(cookieToken), JWT_SECRET) as any;
+      const payload = jwt.verify(decodeURIComponent(cookieToken), getJwtSecret()) as any;
       user = await getUserById(payload.uid || payload.sub);
     } catch {}
     if (user) { return authSuccess(c, user, next); }
@@ -125,7 +125,7 @@ export async function authMiddleware(c: Context, next: Next) {
     const token = ndAuth.substring(7);
     let user: AuthUser | null = null;
     try {
-      const payload = jwt.verify(token, JWT_SECRET) as any;
+      const payload = jwt.verify(token, getJwtSecret()) as any;
       user = await getUserById(payload.uid || payload.sub);
     } catch {}
     if (!user) user = await authenticateApiKey(token);
@@ -179,7 +179,7 @@ export async function authMiddleware(c: Context, next: Next) {
   const tokenParam = getParam("token");
   if (tokenParam) {
     try {
-      const payload = jwt.verify(tokenParam, JWT_SECRET) as any;
+      const payload = jwt.verify(tokenParam, getJwtSecret()) as any;
       const user = await getUserById(payload.uid || payload.sub);
       if (user) { return authSuccess(c, user, next); }
     } catch {}

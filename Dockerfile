@@ -5,7 +5,7 @@
 #   stage 1 backend-build : tsc compile (+ toolchain to build better-sqlite3
 #                           if no musl prebuilt binary is available)
 #   stage 2 frontend-build: vite build
-#   stage 3 preload       : 预装外置插件种子
+#   stage 3 preload       : 预装外置插件种子（由后端启动时按 DB 标记首次复制到 data/plugins）
 #   stage 4 airplay-cli   : 拉取统一 AirPlay 发送端二进制(AP1 + AP2)
 #   stage 5 runtime       : node:22-alpine, prod deps only, non-root
 
@@ -37,9 +37,9 @@ RUN npm run build && npm cache clean --force
 
 # ---------- stage 3: preload external plugins ----------
 # 镜像内置「预装外置插件」种子(go-music-dl 等):构建期从插件仓库拉取**固定版本**,
-# 插件代码不进主仓库(核心/插件代码隔离);entrypoint.sh 在容器首次启动时落盘到
-# data/plugins/。市场更新 installPlugin 会覆盖 data/plugins 里的预装版本——预装
-# 只保证「开箱可用」,不阻止用户升级到市场新版本。
+# 插件代码不进主仓库(核心/插件代码隔离);后端启动时在首次播种(settings 标记未置位)
+# 把种子复制到 data/plugins/。市场更新 installPlugin 会覆盖 data/plugins 里的预装版本——
+# 预装只保证「开箱可用」,不阻止用户升级到市场新版本。
 # 升级预装插件版本:改下方 ARG GMDL_VERSION 后重新发版。
 FROM node:22-alpine AS preload
 ARG GMDL_VERSION=1.2.40
@@ -94,8 +94,8 @@ ARG GIT_COMMIT=unknown
 # V8 旧生代上限默认 256MB:240 实测主进程 heapUsed 峰值约 125MB,160/180MB 上限余量
 # 过小会触顶 OOM 自动重启,256MB 约 2 倍余量且远小于整机内存。
 # 该值只是镜像默认/回退值:运行中可在「设置 → 内存回收 → 主进程堆上限」修改,
-# 后端保存到 settings 表并写 data/heap-limit.txt,entrypoint.sh 在 exec node 前读取覆盖
-# (缺失/非法时回退本默认 256MB),不需要写进 docker-compose。
+# 后端保存到 settings 表,entrypoint.sh 在 exec node 前用只读脚本直查数据库读取覆盖
+# (读不到/非法时回退本默认 256MB),不需要写进 docker-compose。
 # 批量子进程由 batch/runner.ts 单独改写为 384MB,不受此默认值影响。
 ENV NODE_ENV=production \
     PORT=46400 \
@@ -123,6 +123,7 @@ COPY --from=frontend-build /app/frontend/dist ./public
 COPY --from=preload /preloaded /app/backend/preloaded-plugins
 COPY --from=airplay-cli /out/cliairplay ./bin/cliairplay
 COPY backend/entrypoint.sh ./entrypoint.sh
+COPY backend/scripts/read-heap-limit.cjs ./read-heap-limit.cjs
 # bin/cliairplay 在这里立刻自检:gcompat 一旦撑不住 glibc ABI,构建当场红掉,
 # 而不是发出去之后才在用户机器上表现为「AirPlay 设备列表是空的」。
 RUN chmod +x entrypoint.sh \

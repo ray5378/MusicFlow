@@ -7,7 +7,7 @@
 import { describe, it, expect, beforeAll, beforeEach } from "vitest";
 import { initDatabase, sqlite } from "../../src/db/index.js";
 import jwt from "jsonwebtoken";
-import { JWT_SECRET } from "../../src/utils/env.js";
+import { getJwtSecret } from "../../src/utils/env.js";
 import { authenticateWsToken } from "../../src/services/ws/auth.js";
 
 function makeUser(o: {
@@ -37,8 +37,8 @@ function makeUser(o: {
   );
 }
 
-const tokenFor = (uid: string) => jwt.sign({ uid }, JWT_SECRET, { expiresIn: "1h" });
-const subTokenFor = (sub: string) => jwt.sign({ sub }, JWT_SECRET, { expiresIn: "1h" });
+const tokenFor = (uid: string) => jwt.sign({ uid }, getJwtSecret(), { expiresIn: "1h" });
+const subTokenFor = (sub: string) => jwt.sign({ sub }, getJwtSecret(), { expiresIn: "1h" });
 
 beforeAll(() => {
   initDatabase();
@@ -88,7 +88,7 @@ describe("authenticateWsToken: JWT 分支", () => {
 
   it("JWT 过期 ⇒ 同样落到 API key 分支,但过期的 key 依然过期", () => {
     makeUser({ id: "u-wsa-6", apiKey: "k6" });
-    const expired = jwt.sign({ uid: "u-wsa-6" }, JWT_SECRET, { expiresIn: "-10s" });
+    const expired = jwt.sign({ uid: "u-wsa-6" }, getJwtSecret(), { expiresIn: "-10s" });
     expect(authenticateWsToken(expired)).toBeNull();
   });
 });
