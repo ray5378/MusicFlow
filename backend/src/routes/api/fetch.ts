@@ -143,6 +143,8 @@ export function registerFetch(app: Hono): void {
     // 旧质量门槛时长容差已清理（统一由内容确定性判官 durationDeltaSec 判定）：丢弃旧覆盖项。
     if (override && typeof override === "object") {
       delete (override as Record<string, unknown>).durationToleranceSec;
+      // 「保留原始文件」开关已移除：转码成功强制删除源文件，旧键保存即丢弃。
+      delete (override as Record<string, unknown>).transcodeKeepOriginal;
       const q = (override as Record<string, unknown>).quality;
       if (q && typeof q === "object" && !Array.isArray(q)) {
         delete (q as Record<string, unknown>).durationToleranceSec;

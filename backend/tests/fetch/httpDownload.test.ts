@@ -263,6 +263,133 @@ describe("SSRF 白名单 CIDR（2026-10-11：整段内网一次性授权）", ()
   });
 });
 
+describe("SSRF 白名单精确端口（host:port，2026-12-29）", () => {
+  it("trustedHosts 写 127.0.0.1:<port> 仅放行该端口", async () => {
+    const body = Buffer.from("port-ok");
+    const base = await start((_req, res) => {
+      res.writeHead(200);
+      res.end(body);
+    });
+    const port = new URL(base).port;
+    const r = await downloadToFile({
+      url: `${base}/a.mp3`,
+      destPath: dest("port-ok.part"),
+      ssrfGuard: true,
+      trustedHosts: [`127.0.0.1:${port}`],
+    });
+    expect(r.httpStatus).toBe(200);
+    expect(r.bytes).toBe(body.length);
+  });
+
+  it("容错 http:// 前缀与尾路径：http://127.0.0.1:<port>/ 同样命中", async () => {
+    const body = Buffer.from("scheme-ok");
+    const base = await start((_req, res) => {
+      res.writeHead(200);
+      res.end(body);
+    });
+    const port = new URL(base).port;
+    const r = await downloadToFile({
+      url: `${base}/a.mp3`,
+      destPath: dest("port-scheme.part"),
+      ssrfGuard: true,
+      trustedHosts: [`http://127.0.0.1:${port}/`],
+    });
+    expect(r.bytes).toBe(body.length);
+  });
+
+  it("端口不一致 → SSRF_BLOCKED（同一主机其他端口不放行）", async () => {
+    const base = await start((_req, res) => {
+      res.writeHead(200);
+      res.end("x");
+    });
+    const wrongPort = new URL(base).port === "1" ? "2" : "1";
+    await expectCode(
+      downloadToFile({
+        url: `${base}/a.mp3`,
+        destPath: dest("port-miss.part"),
+        ssrfGuard: true,
+        trustedHosts: [`127.0.0.1:${wrongPort}`],
+      }),
+      "SSRF_BLOCKED",
+    );
+  });
+
+  it("不带端口的旧条目仍放行任意端口（向后兼容）", async () => {
+    const body = Buffer.from("legacy-ok");
+    const base = await start((_req, res) => {
+      res.writeHead(200);
+      res.end(body);
+    });
+    const r = await downloadToFile({
+      url: `${base}/a.mp3`,
+      destPath: dest("port-legacy.part"),
+      ssrfGuard: true,
+      trustedHosts: ["127.0.0.1"],
+    });
+    expect(r.bytes).toBe(body.length);
+  });
+
+  it("302 重定向逐跳校验：跳到未授权端口 → SSRF_BLOCKED", async () => {
+    const wrongPort = "1";
+    const base = await start((_req, res) => {
+      res.writeHead(302, { location: `http://127.0.0.1:${wrongPort}/b.mp3` });
+      res.end();
+    });
+    const port = new URL(base).port;
+    await expectCode(
+      downloadToFile({
+        url: `${base}/a.mp3`,
+        destPath: dest("port-redir.part"),
+        ssrfGuard: true,
+        trustedHosts: [`127.0.0.1:${port}`],
+      }),
+      "SSRF_BLOCKED",
+    );
+  });
+
+  it("通配域 / CIDR 带端口的条目非法，保守不匹配", async () => {
+    const base = await start((_req, res) => {
+      res.writeHead(200);
+      res.end("x");
+    });
+    const port = new URL(base).port;
+    await expectCode(
+      downloadToFile({
+        url: `${base}/a.mp3`,
+        destPath: dest("port-wild.part"),
+        ssrfGuard: true,
+        trustedHosts: [`*.local:${port}`, `127.0.0.0/8:${port}`],
+      }),
+      "SSRF_BLOCKED",
+    );
+  });
+
+  it("hostAllowlist 同样支持精确端口", async () => {
+    const body = Buffer.from("allow-port");
+    const base = await start((_req, res) => {
+      res.writeHead(200);
+      res.end(body);
+    });
+    const port = new URL(base).port;
+    const r = await downloadToFile({
+      url: `${base}/a.mp3`,
+      destPath: dest("allow-port-ok.part"),
+      ssrfGuard: false,
+      hostAllowlist: [`127.0.0.1:${port}`],
+    });
+    expect(r.bytes).toBe(body.length);
+    await expectCode(
+      downloadToFile({
+        url: `${base}/a.mp3`,
+        destPath: dest("allow-port-miss.part"),
+        ssrfGuard: false,
+        hostAllowlist: ["127.0.0.1:1"],
+      }),
+      "SSRF_BLOCKED",
+    );
+  });
+});
+
 describe("downloadToFile 体积上限", () => {
   it("超过 maxBytes → TOO_LARGE", async () => {
     const body = Buffer.alloc(1000, 7);

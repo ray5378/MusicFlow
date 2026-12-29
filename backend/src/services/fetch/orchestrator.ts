@@ -1424,7 +1424,7 @@ export async function runFetchPipeline(opts: RunFetchPipelineOptions): Promise<F
     let cachePath = path.join(dir, `${safeSegment(t.title, "track")}-${shortHash(cand.id)}.${ext}`);
     const partPath = `${cachePath}.part`;
     /** 兜底 rmdir 本候选专属缓存目录（仅当已空）：避免在 cacheRoot 留下成千上万个空目录
-     *  （240 实测 7319 个目录中 4238 个空）。目录非空（如 transcodeKeepOriginal 保留源）或
+     *  （240 实测 7319 个目录中 4238 个空）。目录非空（如异常残留）或
      *  已不存在时 rmdir 抛错，忽略即可。 */
     const pruneCacheDir = (): void => {
       try {
@@ -1789,12 +1789,11 @@ export async function runFetchPipeline(opts: RunFetchPipelineOptions): Promise<F
           loudnessTwoPass: cfg.transcodeLoudnessTwoPass,
         });
         if (tr.dstPath && tr.dstPath !== cachePath) cachePath = tr.dstPath;
-        // 转码成功 → 清理缓存中的源文件：产物已替代源（dstPath ≠ 源路径 = 真发生了换封装），
+        // 转码成功 → 强制清理缓存中的源文件：产物已替代源（dstPath ≠ 源路径 = 真发生了换封装），
         // 源若留在 cacheRoot 将永久泄漏（每首一个残留，240 实测 13.9G / 3002 个 mp3）。
-        // 两种情形**不得删**：① skipped 或原地转码 —— 此时 dstPath 恒等于源路径（见
-        // transcode.ts 的 skip 分支），那 dstPath 就是产物本身；② transcodeKeepOriginal
-        // —— 该开关语义即「保留源文件在缓存目录」（不删除、也不进入音乐库）。
-        if (tr.dstPath !== srcPreTranscode && !cfg.transcodeKeepOriginal) {
+        // 唯一**不得删**的情形：skipped 或原地转码 —— 此时 dstPath 恒等于源路径（见
+        // transcode.ts 的 skip 分支），那 dstPath 就是产物本身，由后续 finalize 搬入音乐库。
+        if (tr.dstPath !== srcPreTranscode) {
           try {
             rmSync(srcPreTranscode, { force: true });
           } catch {

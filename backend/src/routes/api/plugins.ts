@@ -50,7 +50,37 @@ import { pruneOrphanSnapshots } from "../../services/smartShuffle/snapshots.js";
 import { SMART_SHUFFLE_PLUGIN_ID } from "../../services/smartShuffle/constants.js";
 import { toLogicalPlaylistId } from "../../services/smartShuffle/identity.js";
 import { CONTENT_JUDGE_PLUGIN_ID } from "../../services/plugin/core/contentJudge.js";
+import { readFetchConfigOverride, saveFetchConfigOverride } from "../../services/fetch/configStore.js";
 import { createLogger } from "../../utils/logger.js";
+
+const GMDL_PLUGIN_ID = "go-music-dl";
+
+/** 从 gmdl 的 baseUrl 提取「IP/主机名:端口」，供可信内网主机自动追加（精确端口）。 */
+function trustedHostPortFromBaseUrl(raw: unknown): string | null {
+  if (typeof raw !== "string" || !raw.trim()) return null;
+  try {
+    const u = new URL(raw.trim());
+    if (u.protocol !== "http:" && u.protocol !== "https:") return null;
+    const host = u.hostname.replace(/^\[/, "").replace(/\]$/, "");
+    if (!host) return null;
+    // URL 会省略默认端口，显式补齐 80/443 以保持「ip+端口」精确语义。
+    const port = u.port || (u.protocol === "https:" ? "443" : "80");
+    return host.includes(":") ? `[${host}]:${port}` : `${host}:${port}`;
+  } catch {
+    return null;
+  }
+}
+
+/** gmdl 保存地址后自动把对应 IP:端口追加到 fetch.config.ssrfTrustedHosts（去重，保留原有条目）。 */
+function appendTrustedHostFromGmdl(baseUrl: unknown): void {
+  const hostPort = trustedHostPortFromBaseUrl(baseUrl);
+  if (!hostPort) return;
+  const override = readFetchConfigOverride();
+  const existing = Array.isArray(override.ssrfTrustedHosts) ? override.ssrfTrustedHosts : [];
+  if (existing.includes(hostPort)) return;
+  // 覆盖项整体替换语义：必须带上原 override 其余字段，避免清空别的下载设置。
+  saveFetchConfigOverride({ ...override, ssrfTrustedHosts: [...existing, hostPort] });
+}
 
 function isSmartShuffleRow(p: { id?: string | null; name?: string | null }): boolean {
   return p.name === SMART_SHUFFLE_PLUGIN_ID || p.id === SMART_SHUFFLE_PLUGIN_ID;
@@ -224,6 +254,10 @@ app.put("/v1/plugins/:id", adminMiddleware, async (c) => {
     name: typeof body.name === "string" ? body.name : p.name,
     updatedAt: new Date().toISOString(),
   }).where(eq(plugins.id, p.id)).run();
+  // go-music-dl 填入/修改地址后，自动把对应 IP:端口加入可信内网主机（去重追加，不删旧条目）。
+  if ((p.id === GMDL_PLUGIN_ID || p.name === GMDL_PLUGIN_ID) && body.config !== undefined) {
+    appendTrustedHostFromGmdl((body.config as Record<string, unknown> | undefined)?.baseUrl);
+  }
   if (isSmartShuffleRow(p) && nextConfig !== undefined) {
     // 保存设置后立即按新保留期清理播放历史。
     smartShuffleAdmin.recomputeRetentionAndCleanup();

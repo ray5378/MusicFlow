@@ -30,6 +30,12 @@ describe("resolveFetchConfig — 默认与深合并", () => {
     expect(c.quality).not.toBe(DEFAULT_FETCH_CONFIG.quality);
   });
 
+  it("已移除的旧键 transcodeKeepOriginal：读取即丢弃，GET/合并结果不再返回", () => {
+    const c = resolveFetchConfig({ transcodeKeepOriginal: true } as any);
+    expect("transcodeKeepOriginal" in c).toBe(false);
+    expect("transcodeKeepOriginal" in DEFAULT_FETCH_CONFIG).toBe(false);
+  });
+
   it("naming 一层深合并：只覆盖显式给的子字段", () => {
     const c = resolveFetchConfig({ naming: { fileTemplate: "{title}" } });
     expect(c.naming.fileTemplate).toBe("{title}");

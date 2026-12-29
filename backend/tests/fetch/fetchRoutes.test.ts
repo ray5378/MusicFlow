@@ -116,6 +116,15 @@ describe("fetch 域：配置 / 音源 / 任务", () => {
     expect(r.body.config.downloadRoot).toBe("/MUSIC/DOWNLOAD");
     expect(r.body.config.cacheRoot).toBe("/MUSIC/DOWNLOADCACHE");
     expect(r.body.config.chunkSize).toBe(20);
+    expect("transcodeKeepOriginal" in r.body.config).toBe(false);
+  });
+
+  it("PUT /v1/fetch/config：旧键 transcodeKeepOriginal 保存即丢弃，不落库", async () => {
+    const r = await call("PUT", "/v1/fetch/config", { transcodeKeepOriginal: true });
+    expect(r.status).toBe(200);
+    expect("transcodeKeepOriginal" in r.body.config).toBe(false);
+    const after = await call("GET", "/v1/fetch/config");
+    expect("transcodeKeepOriginal" in after.body.config).toBe(false);
   });
 
   it("PUT /v1/fetch/config：cacheRoot 落在 downloadRoot 之内 → 400 且 errors 非空，不落库", async () => {

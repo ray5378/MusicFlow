@@ -151,10 +151,6 @@
                       {{ t("admin.fetch.config.transcodeBitDepth24Hint") }}
                     </div>
                   </el-form-item>
-                  <el-form-item :label="t('admin.fetch.config.transcodeKeepOriginal')">
-                    <el-switch v-model="config.transcodeKeepOriginal" />
-                    <div class="hint">{{ t("admin.fetch.config.transcodeKeepOriginalHint") }}</div>
-                  </el-form-item>
                 </div>
               </section>
             </template>
@@ -255,14 +251,6 @@
                   <el-form-item :label="t('admin.fetch.config.rateLimitKBps')">
                     <el-input-number v-model="config.rateLimitKBps" :min="0" :step="128" controls-position="right" />
                     <div class="hint">{{ t("admin.fetch.config.rateLimitHint") }}</div>
-                  </el-form-item>
-                  <el-form-item class="span-all" :label="t('admin.fetch.config.ssrfTrustedHosts')">
-                    <el-input
-                      :model-value="ssrfHostsText"
-                      :placeholder="t('admin.fetch.config.ssrfTrustedHostsPlaceholder')"
-                      @update:model-value="onSsrfInput"
-                    />
-                    <div class="hint">{{ t("admin.fetch.config.ssrfTrustedHostsHint") }}</div>
                   </el-form-item>
                 </div>
               </section>
@@ -468,7 +456,6 @@ function defaultConfig(): ConfigForm {
     transcodeTarget: "flac",
     transcodeSampleRateHz: "follow",
     transcodeBitDepth: "follow",
-    transcodeKeepOriginal: false,
     maxConcurrentDownloads: 2,
     maxConcurrentJobs: 2,
     maxConcurrentTargets: 3,
@@ -514,22 +501,16 @@ function conflictLabel(v: string): string {
   return t(`admin.fetch.conflictOption.${v}`);
 }
 
-// 可信内网主机：输入框保留用户原文（避免每敲一个逗号就被重写成去空格短串），
-// 真正提交/判脏时再解析成去空、去重数组。
-const ssrfHostsText = ref("");
-function parseSsrfHosts(text: string): string[] {
-  return Array.from(new Set(text.split(/[,，\s]+/).map((x) => x.trim()).filter(Boolean)));
-}
-function onSsrfInput(v: string): void {
-  ssrfHostsText.value = v;
-  config.ssrfTrustedHosts = parseSsrfHosts(v);
-}
+// 可信内网主机入口已迁至「系统设置」页；本页仅原样透传 config.ssrfTrustedHosts，
+// 避免 PUT /v1/fetch/config 整体替换时把系统设置页保存的可信主机清空。
 
 // 转码采样率/位深为「可选」字段：UI 用 "follow" 表示「跟随源」，提交时省略该键。
 function buildConfigPayload(): Record<string, unknown> {
   const payload: Record<string, unknown> = { ...config };
   // 旧质量门槛时长容差已清理（统一由内容确定性判官的 durationDeltaSec 判定）：不再回传。
   delete payload.durationToleranceSec;
+  // 「保留原始文件」开关已移除：转码成功强制删除源文件，旧键不再回传。
+  delete payload.transcodeKeepOriginal;
   if (payload.quality && typeof payload.quality === "object" && !Array.isArray(payload.quality)) {
     payload.quality = { ...(payload.quality as Record<string, unknown>) };
     delete (payload.quality as Record<string, unknown>).durationToleranceSec;
@@ -604,7 +585,6 @@ async function loadConfig(): Promise<void> {
       Math.max(64, Math.floor(Number(merged.upgradeUncompressedMinKbps) || 1400)),
     );
     Object.assign(config, merged);
-    ssrfHostsText.value = (config.ssrfTrustedHosts ?? []).join(", ");
     configLoaded.value = true;
     configLoadFailed.value = false;
     configBaseline.value = JSON.stringify(buildConfigPayload());
@@ -632,7 +612,6 @@ async function saveConfig(): Promise<void> {
   if (!validateConfigTimes()) return;
   configSaving.value = true;
   try {
-    config.ssrfTrustedHosts = parseSsrfHosts(ssrfHostsText.value);
     await updateFetchConfig(buildConfigPayload());
     configBaseline.value = JSON.stringify(buildConfigPayload());
     ElMessage.success(t("admin.fetch.config.saved"));
@@ -655,7 +634,6 @@ async function saveTagRepairSettings(): Promise<void> {
   if (!validateConfigTimes()) return;
   tagRepairSaving.value = true;
   try {
-    config.ssrfTrustedHosts = parseSsrfHosts(ssrfHostsText.value);
     await updateFetchConfig(buildConfigPayload());
     configBaseline.value = JSON.stringify(buildConfigPayload());
     ElMessage.success(t("admin.fetch.tagRepair.saved"));

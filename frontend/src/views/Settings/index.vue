@@ -91,6 +91,25 @@
         </div>
       </el-card>
 
+      <el-card class="mt-card" data-settings-load="ssrfHosts">
+        <h3>{{ t('admin.fetch.config.ssrfTrustedHosts') }}</h3>
+        <div class="setting-item">
+          <div class="setting-label">
+            <div class="title">{{ t('admin.fetch.config.ssrfTrustedHosts') }}</div>
+            <div class="desc">{{ t('admin.fetch.config.ssrfTrustedHostsHint') }}</div>
+          </div>
+          <div class="setting-value proxy-actions">
+            <el-input
+              v-model="ssrfTrustedHostsText"
+              :placeholder="t('admin.fetch.config.ssrfTrustedHostsPlaceholder')"
+              class="proxy-input"
+              clearable
+            />
+            <el-button type="primary" :loading="ssrfHostsSaving" @click="saveSsrfTrustedHosts">{{ t('common.save') }}</el-button>
+          </div>
+        </div>
+      </el-card>
+
       <el-card class="mt-card" data-settings-load="batchPace">
         <h3>{{ t('settings.batchPace.title') }}</h3>
         <div class="setting-item">
@@ -203,6 +222,7 @@ import { ref, computed, onMounted, onUnmounted } from "vue";
 import { useI18n } from "vue-i18n";
 import { ElMessage, ElMessageBox } from "element-plus";
 import api from "@/api";
+import { getFetchConfig, updateFetchConfig } from "@/api/fetch";
 import { useAuthStore } from "@/stores/auth";
 import { useLocaleStore } from "@/stores/locale";
 import { useThemeStore, type ThemeSkin } from "@/stores/theme";
@@ -238,6 +258,38 @@ async function loadVersion() {
   } catch {
     serverVersion.value = t("common.unknown");
     gitCommit.value = t("common.unknown");
+  }
+}
+
+// ---------- 可信内网主机（英文逗号 "," 分隔多个地址；gmdl 保存地址时会自动追加对应 IP:端口） ----------
+const ssrfTrustedHostsText = ref("");
+const ssrfHostsSaving = ref(false);
+
+/** 多个可信内网主机地址以英文逗号 "," 分隔；逐项去空、去重后提交。 */
+function parseSsrfTrustedHosts(text: string): string[] {
+  return Array.from(new Set(text.split(",").map((x) => x.trim()).filter(Boolean)));
+}
+
+async function loadSsrfTrustedHosts() {
+  try {
+    const cfg = await getFetchConfig();
+    ssrfTrustedHostsText.value = (Array.isArray(cfg.ssrfTrustedHosts) ? cfg.ssrfTrustedHosts : []).join(", ");
+  } catch { /* 静默 */ }
+}
+
+async function saveSsrfTrustedHosts() {
+  ssrfHostsSaving.value = true;
+  try {
+    // PUT /v1/fetch/config 是整体替换语义：先取完整配置，只覆盖可信内网主机字段。
+    const cfg = await getFetchConfig();
+    const hosts = parseSsrfTrustedHosts(ssrfTrustedHostsText.value);
+    await updateFetchConfig({ ...cfg, ssrfTrustedHosts: hosts });
+    ssrfTrustedHostsText.value = hosts.join(", ");
+    ElMessage.success(t("admin.fetch.config.saved"));
+  } catch (e: any) {
+    ElMessage.error(apiErrorText(e, t("admin.fetch.config.saveFailed")));
+  } finally {
+    ssrfHostsSaving.value = false;
   }
 }
 
@@ -488,6 +540,7 @@ const pageEl = ref<HTMLElement | null>(null);
 const settingCardLoaders: Record<string, () => void> = {
   version: () => { void loadVersion(); },
   proxy: () => { void loadProxy(); },
+  ssrfHosts: () => { void loadSsrfTrustedHosts(); },
   batchPace: () => { void loadBatchPace(); },
   daily: () => { void loadDailyConfig(); },
   memory: () => { void loadMemorySettings(); },

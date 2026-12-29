@@ -93,11 +93,6 @@ export interface FetchConfig {
   transcodeSampleRateHz?: number;
   /** 目标位深；**缺省 "auto" = 跟随源位深**（16bit 源→16、24bit 源→24；16/24 = 强制）。 */
   transcodeBitDepth?: 16 | 24 | "auto";
-  /**
-   * 转码成功后是否**保留缓存目录里的源文件**。true = 源文件留在 cacheRoot（不删除、
-   * 也不进入最终音乐库）；false（默认）= 转码产物替代源，源文件即刻清理，避免缓存残留。
-   */
-  transcodeKeepOriginal: boolean;
   /** 转码时是否把响度归一化到目标 LUFS（-14）。默认开。 */
   /**
    * 响度归一化（-14 LUFS）：**强制的标准化处理**，不是可选增值 —— 所有入库音频统一电平
@@ -211,7 +206,6 @@ export const DEFAULT_FETCH_CONFIG: FetchConfig = {
   transcodeEnabled: true,
   transcodeTarget: "flac",
   transcodeBitDepth: "auto", // 跟随源位深（产品定调 2026-10-10）
-  transcodeKeepOriginal: false,
   // 响度归一化（-14 LUFS）：强制的标准化处理 —— 所有入库音频统一电平，非可选增值（产品定调 2026-10-10）。
   transcodeLoudnessNormalize: true,
   transcodeLoudnessTargetLufs: -14,
@@ -265,10 +259,15 @@ export const DEFAULT_FETCH_CONFIG: FetchConfig = {
  * 避免调用方改到 DEFAULT_FETCH_CONFIG 里的常量对象。
  */
 export function resolveFetchConfig(partial?: Partial<FetchConfig>): FetchConfig {
-  const p = { ...(partial ?? {}) } as Partial<FetchConfig> & { durationToleranceSec?: unknown };
+  const p = { ...(partial ?? {}) } as Partial<FetchConfig> & {
+    durationToleranceSec?: unknown;
+    transcodeKeepOriginal?: unknown;
+  };
   // 旧质量门槛时长容差已清理（统一由内容确定性判官 durationDeltaSec 判定）：
   // 旧覆盖项里可能残留顶层或 quality 内的 durationToleranceSec，合并时一律剔除。
   delete p.durationToleranceSec;
+  // 「保留原始文件」开关已移除：转码成功强制删除源文件；旧 DB JSON 残留键读取即丢弃。
+  delete p.transcodeKeepOriginal;
   const qualityIn = { ...(p.quality ?? {}) } as QualityConfig & { durationToleranceSec?: unknown };
   delete qualityIn.durationToleranceSec;
   return {

@@ -69,7 +69,9 @@ export interface DownloadOptions {
   hostAllowlist?: string[];
   /**
    * 可信内网主机（管理员显式授权，如自建 go-music-dl）：命中即放行，不做内网段拦截。
-   * 支持「主机名 / `*.子域` / IPv4 CIDR（如 `192.168.10.0/24`，整段内网一次性授权）」。
+   * 支持「主机名 / `*.子域` / IPv4 CIDR（如 `192.168.10.0/24`） /
+   * 精确主机+端口（如 `192.168.10.240:18180` 或 `http://192.168.10.240:18180`）」。
+   * 带端口条目只放行该端口；不带端口的条目保持任意端口。
    */
   trustedHosts?: string[];
   signal?: AbortSignal;
@@ -189,35 +191,107 @@ function ipInAnyCidr(ip: string, cidrs: string[]): boolean {
   return false;
 }
 
-/** 从白名单里挑出 CIDR 形式的条目（其余是主机名 / 通配域名）。 */
-function cidrEntries(list: string[]): string[] {
-  return list.filter((x) => String(x ?? "").includes("/"));
+/** 白名单条目解析结果：host 为精确主机/通配/CIDR 基址，port 为空表示不限端口。 */
+interface AllowlistEntry {
+  host: string;
+  port: string | null;
+  /** CIDR 条目原样（如 `192.168.10.0/24`）；非 CIDR 为 null。 */
+  cidr: string | null;
 }
 
 /**
- * hostname 是否命中白名单。支持三种写法：
- *   - 精确主机名：`nas.local`
+ * 解析一条白名单条目。支持写法：
+ *   - 精确主机名 / IP：`nas.local`、`192.168.10.240`
+ *   - 精确主机 + 端口：`192.168.10.240:18180`、`http://192.168.10.240:18180`（容错剥 scheme/尾路径）
+ *   - 通配子域：`*.example.com`（不支持带端口）
+ *   - IPv4 CIDR：`192.168.10.0/24`（整段授权，不支持带端口）
+ *
+ * 解析失败一律返回 null（保守不匹配）。端口范围按数字校验 1..65535。
+ */
+function parseAllowlistEntry(raw: string): AllowlistEntry | null {
+  let p = String(raw ?? "").trim().toLowerCase();
+  if (!p) return null;
+  const hadScheme = /^https?:\/\//.test(p);
+  if (hadScheme) p = p.slice(p.indexOf("://") + 3);
+
+  // CIDR 形态（`192.168.10.0/24`）：不允许带端口，掩码须为纯数字。
+  const cidrMatch = /^([^/:\s]+)\/(\d{1,2})$/.exec(p);
+  if (cidrMatch) {
+    if (parseCidr(p) === null) return null;
+    return { host: cidrMatch[1], port: null, cidr: p };
+  }
+  if (p.includes("/")) {
+    // 带 scheme 的 URL 允许尾部路径；裸条目含 "/" 且非 CIDR 视为非法。
+    if (!hadScheme) return null;
+    p = p.slice(0, p.indexOf("/"));
+  }
+  if (!p) return null;
+
+  let host = p;
+  let port: string | null = null;
+  if (p.startsWith("[")) {
+    // IPv6 字面量：`[::1]` 或 `[::1]:18180`
+    const end = p.indexOf("]");
+    if (end < 0) return null;
+    host = p.slice(1, end);
+    const rest = p.slice(end + 1);
+    if (rest) {
+      if (!rest.startsWith(":")) return null;
+      port = rest.slice(1);
+    }
+  } else {
+    const idx = p.lastIndexOf(":");
+    // 仅一个冒号时按 host:port 解析；裸 IPv6 含多个冒号，保持原样当主机名。
+    if (idx >= 0 && p.indexOf(":") === idx) {
+      host = p.slice(0, idx);
+      port = p.slice(idx + 1);
+    }
+  }
+  if (!host) return null;
+  if (port !== null) {
+    if (!/^\d{1,5}$/.test(port)) return null;
+    const n = Number(port);
+    if (n < 1 || n > 65535) return null;
+    port = String(n); // 归一化前导零
+    // 通配域不支持端口（语义限制，避免半吊子网段+端口式授权）
+    if (host.startsWith("*.")) return null;
+  }
+  return { host, port, cidr: null };
+}
+
+/** 从白名单里挑出 CIDR 形式的条目（其余是主机名 / 通配域名）。 */
+function cidrEntries(list: string[]): string[] {
+  return list
+    .map((x) => parseAllowlistEntry(x))
+    .filter((e): e is AllowlistEntry => e !== null && e.cidr !== null)
+    .map((e) => e.cidr as string);
+}
+
+/**
+ * hostname[:port] 是否命中白名单。支持写法：
+ *   - 精确主机名 / IP：`nas.local`、`192.168.10.240`
+ *   - 精确主机 + 端口：`192.168.10.240:18180`（仅放行该端口；不带端口仍不限端口）
  *   - 通配子域：`*.example.com`
- *   - **IPv4 CIDR**：`192.168.10.0/24`（整段内网一次性授权，2026-10-11）
+ *   - IPv4 CIDR：`192.168.10.0/24`（整段内网一次性授权，2026-10-11）
  *
  * CIDR 在**此处**只能命中「主机名本身就是 IP」的情况；主机名要先解析才能比对时，
  * 由调用方在 DNS 解析后用 `ipInAnyCidr` 再判一次（见 assertUrlAllowed）。
  */
-function matchHostAllowlist(hostname: string, allowlist: string[]): boolean {
+function matchHostAllowlist(hostname: string, allowlist: string[], urlPort?: string): boolean {
   const h = hostname.toLowerCase();
   for (const raw of allowlist) {
-    const p = String(raw ?? "").trim().toLowerCase();
-    if (!p) continue;
-    if (p.includes("/")) {
-      if (ipInAnyCidr(h, [p])) return true; // h 必须是字面 IP 才可能命中
+    const e = parseAllowlistEntry(raw);
+    if (!e) continue;
+    if (e.cidr) {
+      if (ipInAnyCidr(h, [e.cidr])) return true; // h 必须是字面 IP 才可能命中
       continue;
     }
-    if (p.startsWith("*.")) {
-      const suffix = p.slice(2);
-      if (h === suffix || h.endsWith(`.${suffix}`)) return true;
-    } else if (h === p) {
-      return true;
-    }
+    const hostHit = e.host.startsWith("*.")
+      ? h === e.host.slice(2) || h.endsWith(`.${e.host.slice(2)}`)
+      : h === e.host;
+    if (!hostHit) continue;
+    // 条目限定端口时必须与 URL 端口一致；未限定端口则放行该主机任意端口。
+    if (e.port === null || urlPort === undefined || e.port === urlPort) return true;
   }
   return false;
 }
@@ -259,16 +333,18 @@ async function assertUrlAllowed(
   // new URL("http://[::1]/").hostname === "[::1]"
   const hostname = url.hostname.replace(/^\[/, "").replace(/\]$/, "");
   if (!hostname) throw new DownloadError("SSRF_BLOCKED", "URL 缺少主机名");
+  // URL 会规范化省略默认端口（http→80、https→443），统一补齐便于精确端口比对。
+  const urlPort = url.port || (url.protocol === "https:" ? "443" : "80");
 
   // 可信内网主机（管理员显式授权的自建信源，如 go-music-dl）：命中即放行，
   // 不做白名单/内网段拦截；其余主机照常走既有守卫。
   const trusted = trustedHosts ?? [];
-  if (trusted.length > 0 && matchHostAllowlist(hostname, trusted)) return;
+  if (trusted.length > 0 && matchHostAllowlist(hostname, trusted, urlPort)) return;
 
   const allowlist = hostAllowlist ?? [];
   if (allowlist.length > 0) {
-    if (!matchHostAllowlist(hostname, allowlist)) {
-      throw new DownloadError("SSRF_BLOCKED", `主机 ${hostname} 不在允许列表内`);
+    if (!matchHostAllowlist(hostname, allowlist, urlPort)) {
+      throw new DownloadError("SSRF_BLOCKED", `主机 ${hostname}:${urlPort} 不在允许列表内`);
     }
     return;
   }

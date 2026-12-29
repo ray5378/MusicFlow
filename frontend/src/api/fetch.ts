@@ -84,7 +84,6 @@ export interface FetchConfig {
   transcodeTarget?: string;
   transcodeSampleRateHz?: number;
   transcodeBitDepth?: 16 | 24 | "auto";
-  transcodeKeepOriginal?: boolean;
   maxConcurrentDownloads?: number;
   maxConcurrentJobs?: number;
   /** 单任务内同时推进的歌曲数（目标级并行）。全库下载/洗版都是单任务，此值就是它们真正的并发上限。 */

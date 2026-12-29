@@ -4,7 +4,7 @@
 // 「转码成功后原始源文件不删」（+ finalize keep 不清产物 + cleanup 不删空目录）。本文件锁定
 // orchestrator.tryCandidate / cleanup 的清理语义，防止回归：
 //   R1 下载转码成功 → 缓存源被删且候选目录被清（cacheRoot 无残留）；
-//   R2 transcodeKeepOriginal = true → 源文件保留在缓存目录（不删）；
+//   R2 旧配置残留 transcodeKeepOriginal = true → 开关已移除，仍强制删源；
 //   R3 转码 skipped（dstPath === 源）→ 源文件不得被误删（防过度修复）；
 //   R4 finalize 返回 keep → 本次缓存产物被清理；
 //   R5 洗版原地替换（inPlace）转码成功 → 缓存清空；
@@ -236,7 +236,7 @@ describe("缓存残留回归守卫（v4.6.22）", () => {
     expect(cacheEntries()).toEqual([]);
   });
 
-  it("R2. transcodeKeepOriginal = true → 源文件保留在缓存目录（不删）", async () => {
+  it("R2. 旧配置残留 transcodeKeepOriginal = true → 开关已移除，仍强制删源", async () => {
     const seen: string[] = [];
     const deps = makeDeps({
       collectCandidates: oneMp3,
@@ -247,12 +247,13 @@ describe("缓存残留回归守卫（v4.6.22）", () => {
       targets: [tgt({ id: "t2", title: "Song", artist: "A", durationSec: 200 })],
       sourceId: "src-1",
       deps,
-      config: { transcodeKeepOriginal: true },
+      config: { transcodeKeepOriginal: true } as any,
     });
     expect(r.items[0].status).toBe("done");
     expect(seen).toHaveLength(1);
-    // 源文件按开关语义保留（留在 cacheRoot，不进音乐库）
-    expect(existsSync(seen[0])).toBe(true);
+    // 强制删源：旧键已失效，缓存目录无残留
+    expect(existsSync(seen[0])).toBe(false);
+    expect(cacheEntries()).toEqual([]);
   });
 
   it("R3. 转码 skipped（dstPath === 源）→ 源文件不得被误删（防过度修复）", async () => {
