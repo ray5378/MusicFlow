@@ -7,6 +7,7 @@ import {
   isContentJudgeRow,
   sanitizeContentJudgeConfig,
   retentionDecreaseReject,
+  validateSyncCronConfig,
   runConfigPrepareHooks,
   runConfigAfterSaveHooks,
   listConfigHooks,
@@ -83,5 +84,43 @@ describe("configHooks 收敛", () => {
     // 取决于当前保留期与 normalize 结果:要么二次确认 409,要么配置校验 400,都必须被拦截
     expect(rej).toBeTruthy();
     expect([400, 409]).toContain(rej!.status);
+  });
+
+  it("自定义 cron 配置校验:开关开必填;表达式非空必须合法;无两个键不干预", () => {
+    expect(validateSyncCronConfig({ a: 1 })).toBeNull();
+    expect(validateSyncCronConfig(null)).toBeNull();
+    expect(validateSyncCronConfig({ syncCronEnabled: false, syncCronExpr: "" })).toBeNull();
+    expect(validateSyncCronConfig({ syncCronEnabled: false })).toBeNull();
+    expect(validateSyncCronConfig({ syncCronEnabled: true })).toMatch(/必须填写/);
+    expect(validateSyncCronConfig({ syncCronEnabled: true, syncCronExpr: "   " })).toMatch(/必须填写/);
+    expect(validateSyncCronConfig({ syncCronEnabled: true, syncCronExpr: "not a cron" })).toMatch(/cron 表达式非法/);
+    expect(validateSyncCronConfig({ syncCronEnabled: false, syncCronExpr: "61 * * * *" })).toMatch(/cron 表达式非法/);
+    expect(validateSyncCronConfig({ syncCronEnabled: true, syncCronExpr: "0 4 * * *" })).toBeNull();
+    expect(validateSyncCronConfig({ syncCronEnabled: true, syncCronExpr: "* * * * *" })).toBeNull();
+  });
+
+  it("通用保存钩子:非法 cron 返回 400 拒绝保存;合法/无关键放行", () => {
+    const bad = ctx({
+      row: { id: "chart", name: "chart", config: "{}" },
+      body: { config: { syncCronEnabled: true, syncCronExpr: "bad" } },
+      nextConfig: { syncCronEnabled: true, syncCronExpr: "bad" },
+    });
+    const rej = runConfigPrepareHooks(bad);
+    expect(rej?.status).toBe(400);
+    expect(JSON.stringify(rej?.body)).toMatch(/cron 表达式非法/);
+
+    const bad2 = ctx({
+      row: { id: "chart", name: "chart", config: "{}" },
+      body: { config: { syncCronEnabled: true, syncCronExpr: "" } },
+      nextConfig: { syncCronEnabled: true, syncCronExpr: "" },
+    });
+    expect(runConfigPrepareHooks(bad2)?.status).toBe(400);
+
+    const ok = ctx({
+      row: { id: "chart", name: "chart", config: "{}" },
+      body: { config: { syncCronEnabled: true, syncCronExpr: "0 4 * * *" } },
+      nextConfig: { syncCronEnabled: true, syncCronExpr: "0 4 * * *" },
+    });
+    expect(runConfigPrepareHooks(ok)).toBeNull();
   });
 });

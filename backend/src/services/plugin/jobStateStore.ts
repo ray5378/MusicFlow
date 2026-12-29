@@ -57,6 +57,17 @@ export function setJobCursor(pluginId: string, method: string, atMs: number): vo
   }
 }
 
+/** 删除某 job 的调度游标。用于插件关闭自定义 cron 开关/表达式非法时重置基线:
+ *  重新开启后首轮只登记基线,不补跑关闭期间的匹配点。 */
+export function clearJobCursor(pluginId: string, method: string): void {
+  try {
+    ensureTable();
+    sqlite.prepare("DELETE FROM plugin_job_state WHERE plugin_id = ? AND method = ?").run(pluginId, method);
+  } catch {
+    /* 清理失败不阻断调度(最坏下轮重新判定) */
+  }
+}
+
 /** 测试专用:重置惰性建表标记(便于隔离库重跑)。 */
 export function _resetJobStateStoreForTest(): void {
   ensured = false;

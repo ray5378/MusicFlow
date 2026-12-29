@@ -16,6 +16,7 @@
 import { smartShuffleAdmin } from "../services/pluginAccess.js";
 import { SMART_SHUFFLE_PLUGIN_ID } from "../services/smartShuffle/constants.js";
 import { CONTENT_JUDGE_PLUGIN_ID } from "../services/plugin/core/contentJudge.js";
+import { validateCron } from "../utils/cron.js";
 import { apiError, apiErrorStatus, BusinessErrorCode } from "../utils/errors.js";
 
 export interface PluginRowLike {
@@ -108,6 +109,36 @@ export async function clearPlaybackCachesForContentJudge(): Promise<void> {
   } catch { /* 清缓存失败不影响配置保存 */ }
 }
 
+// 插件自定义 cron 定时同步配置键(与 services/plugin/jobScheduler.ts 的
+// CONFIG_CRON_ENABLED_KEY / CONFIG_CRON_EXPR_KEY 保持一致)。
+const SYNC_CRON_ENABLED_KEY = "syncCronEnabled";
+const SYNC_CRON_EXPR_KEY = "syncCronExpr";
+
+/**
+ * 校验插件自定义 cron 定时同步配置(通用约定,不绑定具体插件 id):
+ *   - 配置里不含这两个键 → 不干预(普通插件零影响);
+ *   - syncCronEnabled=true 时 syncCronExpr 必填;
+ *   - syncCronExpr 非空时必须能通过 5 段 cron 解析(与调度器同一套 utils/cron.ts)。
+ * 注意:这是插件自身的定时,与全局设置的「每日定时任务」
+ * (daily_recommend_enabled / daily_recommend_time)无关,这里只校验插件配置本身。
+ * 返回 null 表示通过,否则返回中文错误原因。
+ */
+export function validateSyncCronConfig(cfg: unknown): string | null {
+  if (!cfg || typeof cfg !== "object" || Array.isArray(cfg)) return null;
+  const c = cfg as Record<string, unknown>;
+  if (!(SYNC_CRON_ENABLED_KEY in c) && !(SYNC_CRON_EXPR_KEY in c)) return null;
+  const enabled = c[SYNC_CRON_ENABLED_KEY] === true;
+  const raw = c[SYNC_CRON_EXPR_KEY];
+  if (raw !== undefined && raw !== null && typeof raw !== "string") return "cron 表达式必须为文本";
+  const expr = typeof raw === "string" ? raw.trim() : "";
+  if (enabled && !expr) return "启用自定义 cron 定时同步时必须填写 cron 表达式(例:0 4 * * *)";
+  if (expr) {
+    const err = validateCron(expr);
+    if (err) return `cron 表达式非法: ${err}`;
+  }
+  return null;
+}
+
 const HOOKS: PluginConfigSaveHook[] = [
   {
     id: SMART_SHUFFLE_PLUGIN_ID,
@@ -137,6 +168,20 @@ const HOOKS: PluginConfigSaveHook[] = [
     },
     async afterSave(ctx) {
       if (ctx.body.config !== undefined) await clearPlaybackCachesForContentJudge();
+    },
+  },
+  {
+    // 通用钩子(不绑定插件 id):任何保存了 syncCronEnabled / syncCronExpr 的插件
+    // 保存前校验 cron 表达式;与全局每日定时任务无关,只校验插件自身配置。
+    id: "*",
+    prepare(ctx) {
+      if (ctx.body.config === undefined) return;
+      const err = validateSyncCronConfig(ctx.nextConfig);
+      if (!err) return;
+      return {
+        status: 400,
+        body: apiError(BusinessErrorCode.INVALID_PARAM, err) as unknown as Record<string, unknown>,
+      };
     },
   },
 ];

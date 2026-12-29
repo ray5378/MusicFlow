@@ -146,6 +146,48 @@ globalThis.__mfPlugin = {
 
 > `schedules` 只影响**配置页是否出现开关 + 调度器是否门控**；它不会替你决定歌单能力的有无——该跑的业务方法（`runDailyJob` / `runSyncJob` 等）仍然由 `capabilities` 决定是否暴露。**能力与方法成对声明、能力 +** **`schedules`** **成对声明**，两者都是让插件按预期工作的前提。
 
+#### 3.2.1 插件自定义 cron 定时同步（`syncCronEnabled` / `syncCronExpr`）—— 与全局每日定时任务**不是一回事**
+
+> 宿主还支持**插件自己的 cron 定时**：插件在 `configSchema` 里声明下面两个配置键后，用户在插件配置页填表达式并打开开关，宿主调度器到点调用该插件的 `runDailyJob()`。
+>
+> **它与 §3.2 的全局「每日定时同步」完全独立**：不是同一个调度器，不受系统设置里的全局时刻 / 总开关（`daily_recommend_enabled` / `daily_recommend_time`）控制，也不替代、不联动插件的 `scheduleEnabled` / `runOnBoot`；同一分钟撞车时由 `runPluginJob` 的同插件串行锁跳过第二次（warn 日志，不排队）。
+
+| 配置键 | 类型 | 默认 | 说明 |
+| ------ | ---- | ---- | ---- |
+| `syncCronEnabled` | `switch` | `false` | 是否开启本插件自己的 cron 定时；关闭时该路调度完全不生效 |
+| `syncCronExpr` | `text` | 无（初始为空） | 标准 5 段 cron（分 时 日 月 周，服务器本地时区，分钟粒度）；仅在 `syncCronEnabled=true` 时生效 |
+
+- **表达式规范**：复用 `backend/src/utils/cron.ts`，支持 `*`、`*/n`、`a`、`a-b`、`a-b/n`、`a/n`、逗号列表、周 `7`→`0`；**不支持** `?` `L` `W` `#` 与英文别名；日（DOM）与周（DOW）同时受限时取「或」语义（Vixie）。
+- **调度语义**：复用 P2-1 `jobScheduler`（每 60s tick、`plugin_job_state` 游标、`runPluginJob` 通道）：
+  - 游标键为 `(pluginId, "runDailyJob")`；`manifest.jobs` 禁止 `runDailyJob`，两路互不冲突；
+  - 首次开启（无游标）只登记基线，不立即触发；到点调用 `runPluginJob(pluginId, "runDailyJob", {})`，复用串行锁、任务落库（`plugin_task_runs`）、失败自动重试、熔断与全局 FIFO 批量子进程；
+  - **关闭开关**：清掉游标，重新打开后首轮只登记基线，**不补跑**关闭期间的匹配点；
+  - **服务器停机**：重启后 `(last_fired_at, now]` 内跨过匹配点只补跑一次（与 P2-1 一致）；
+  - **同插件在跑**：跳过本次（warn），不排队；表达式为空/非法：warn 跳过并清游标（保存时也会被拦截，见下）；
+  - 只调度已启用插件；未声明这两个配置键的插件零开销跳过。
+- **保存校验**（`backend/src/plugins/configHooks.ts` 通用前置钩子，不绑定插件 id）：`syncCronEnabled=true` 但表达式为空 → 400；表达式非空但非法 → 400 并返回具体原因；开关关闭且未填 → 正常保存。
+- **旧后端兼容**：新字段在旧后端只是普通配置项（不会触发），因此声明它们不需要提升 `minAppVersion`。
+- **i18n**：`label` / `help` 的英文文案放 `i18n.en.fields.<key>`；`group: "schedule"` 中文由核心映射为「定时同步」，英文可在 `i18n.en.groups.schedule` 声明 `Scheduling`。
+
+```jsonc
+// plugins/<id>/plugin.json（index.js manifest 同步一份）
+{
+  "key": "syncCronEnabled",
+  "label": "启用自定义 cron 定时同步",
+  "type": "switch",
+  "group": "schedule",
+  "default": false,
+  "help": "打开后按下方 cron 表达式定时执行本插件的同步。这是本插件自己的定时，与系统设置里的「每日定时同步」全局任务相互独立：不受其执行时刻和总开关影响，也不替代原来的「参与每日定时同步」开关。默认关闭。"
+},
+{
+  "key": "syncCronExpr",
+  "label": "cron 表达式（自定义定时）",
+  "type": "text",
+  "group": "schedule",
+  "help": "标准 5 段 cron：分 时 日 月 周（服务器本地时区，分钟粒度）。例：0 4 * * *（每天 04:00）。支持 *、*/n、a、a-b、a-b/n 和逗号列表；不支持 ? L W # 与英文别名。仅在上方开关打开后生效；保存时会校验，非法表达式无法保存。"
+}
+```
+
 ### 3.3 并行执行声明 —— 批量任务并发
 
 > 宿主把所有批量任务（同步/导入/推荐/匹配/清理/刮削）收进**全局队列**，默认并发上限 = 1（FIFO 串行，全部任务排队）。**只要插件参与批量任务队列**（声明了 `SCHEDULED_CAPS` 中的任一能力（见 §3.2 清单），或声明了 `longRunning`），宿主就在配置页自动注入「允许并行执行」开关（键 `batchParallel`，默认**关**）：

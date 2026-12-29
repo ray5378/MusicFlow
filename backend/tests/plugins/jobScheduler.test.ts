@@ -45,10 +45,11 @@ function mkManifest(id: string, jobs: Array<{ method: string; cron: string }>) {
   } as any;
 }
 
-function insertPluginRow(id: string, enabled = 1) {
+function insertPluginRow(id: string, enabled = 1, config: Record<string, any> | string = {}) {
+  const cfg = typeof config === "string" ? config : JSON.stringify(config);
   sqlite
     .prepare("INSERT OR REPLACE INTO plugins (id, name, version, description, manifest, enabled, config) VALUES (?,?,?,?,?,?,?)")
-    .run(id, id, "1.0.0", "", "{}", enabled, "{}");
+    .run(id, id, "1.0.0", "", "{}", enabled, cfg);
 }
 
 async function waitSettled(id: string, ms = 2000) {
@@ -218,6 +219,127 @@ describe("jobScheduler tick 判定", () => {
       expect(hit.length).toBeGreaterThanOrEqual(1);
       stopPluginJobScheduler();
       await waitSettled(id);
+    } finally {
+      unregisterPlugin(id);
+    }
+  });
+});
+
+// ==================== 配置驱动 cron(syncCronEnabled / syncCronExpr) ====================
+// 与全局每日定时任务完全独立:读插件 config 的开关+表达式,到点触发 runDailyJob;
+// 首次开启只登记基线;关闭/重开不补跑;表达式非法/为空跳过并清游标;同插件忙跳过。
+function mkConfigManifest(id: string) {
+  return {
+    id,
+    name: id,
+    version: "1.0.0",
+    type: "recommender",
+    capabilities: ["dailyPlaylist"],
+    configSchema: [],
+  } as any;
+}
+
+describe("jobScheduler 配置驱动 cron", () => {
+  it("开关打开 → 首次只登记基线,跨过匹配点触发 runDailyJob(游标键为 runDailyJob)", async () => {
+    const id = pid("cfg");
+    registerPlugin(mkConfigManifest(id), { runDailyJob: async () => "synced" });
+    insertPluginRow(id, 1, { syncCronEnabled: true, syncCronExpr: "*/5 * * * *" });
+    try {
+      const r0 = runPluginJobSchedulerTick(T0 + 10_000);
+      expect(r0.fired).toBe(0);
+      expect(r0.evaluated).toBe(1);
+      expect(getJobCursor(id, "runDailyJob")).toBe(T0 + 10_000);
+      expect(h.runBatchJob).not.toHaveBeenCalled();
+
+      const r1 = runPluginJobSchedulerTick(T0 + 5 * MIN + 10_000);
+      expect(r1.fired).toBe(1);
+      expect(h.runBatchJob).toHaveBeenCalledTimes(1);
+      expect(h.runBatchJob).toHaveBeenCalledWith("plugin-job", {
+        pluginId: id,
+        method: "runDailyJob",
+        opts: {},
+      });
+      expect(getJobCursor(id, "runDailyJob")).toBe(T0 + 5 * MIN + 10_000);
+      const s = await waitSettled(id);
+      expect(s?.status).toBe("ok");
+
+      const r2 = runPluginJobSchedulerTick(T0 + 6 * MIN + 10_000);
+      expect(r2.fired).toBe(0);
+      expect(h.runBatchJob).toHaveBeenCalledTimes(1);
+    } finally {
+      unregisterPlugin(id);
+    }
+  });
+
+  it("关闭开关清掉游标 → 重新打开只登记新基线,不补跑关闭期间的匹配点", () => {
+    const id = pid("cfgoff");
+    registerPlugin(mkConfigManifest(id), { runDailyJob: async () => "ok" });
+    insertPluginRow(id, 1, { syncCronEnabled: true, syncCronExpr: "*/5 * * * *" });
+    try {
+      setJobCursor(id, "runDailyJob", T0);
+      // 关闭开关:游标被清掉、不触发
+      insertPluginRow(id, 1, { syncCronEnabled: false, syncCronExpr: "*/5 * * * *" });
+      const rOff = runPluginJobSchedulerTick(T0 + 60 * MIN);
+      expect(rOff.fired).toBe(0);
+      expect(getJobCursor(id, "runDailyJob")).toBe(0);
+      expect(h.runBatchJob).not.toHaveBeenCalled();
+
+      // 间隔 3 天后重新打开:首轮只登记基线,不因旧表达式补跑
+      insertPluginRow(id, 1, { syncCronEnabled: true, syncCronExpr: "*/5 * * * *" });
+      const t3d = T0 + 3 * 24 * 60 * MIN + 7 * MIN;
+      const rOn = runPluginJobSchedulerTick(t3d);
+      expect(rOn.fired).toBe(0);
+      expect(getJobCursor(id, "runDailyJob")).toBe(t3d);
+      expect(h.runBatchJob).not.toHaveBeenCalled();
+    } finally {
+      unregisterPlugin(id);
+    }
+  });
+
+  it("表达式为空/非法时跳过并清游标;修复后重新登记基线", () => {
+    const id = pid("cfgbad");
+    registerPlugin(mkConfigManifest(id), { runDailyJob: async () => "ok" });
+    insertPluginRow(id, 1, { syncCronEnabled: true, syncCronExpr: "not a cron" });
+    try {
+      setJobCursor(id, "runDailyJob", T0);
+      const r = runPluginJobSchedulerTick(T0 + MIN);
+      expect(r.fired).toBe(0);
+      expect(r.evaluated).toBe(0);
+      expect(getJobCursor(id, "runDailyJob")).toBe(0);
+
+      insertPluginRow(id, 1, { syncCronEnabled: true, syncCronExpr: "   " });
+      setJobCursor(id, "runDailyJob", T0);
+      const r2 = runPluginJobSchedulerTick(T0 + 2 * MIN);
+      expect(r2.fired).toBe(0);
+      expect(getJobCursor(id, "runDailyJob")).toBe(0);
+      expect(h.runBatchJob).not.toHaveBeenCalled();
+    } finally {
+      unregisterPlugin(id);
+    }
+  });
+
+  it("与 scheduleEnabled 独立:scheduleEnabled=false 仍按自定义 cron 触发;同插件在跑跳过", async () => {
+    const id = pid("cfgind");
+    registerPlugin(mkConfigManifest(id), { runDailyJob: async () => "ok" });
+    insertPluginRow(id, 1, {
+      scheduleEnabled: false,
+      runOnBoot: false,
+      syncCronEnabled: true,
+      syncCronExpr: "* * * * *",
+    });
+    let release!: (v: any) => void;
+    _setPluginJobExecForTest(() => new Promise((r) => { release = r; }));
+    try {
+      setJobCursor(id, "runDailyJob", T0);
+      const r1 = runPluginJobSchedulerTick(T0 + MIN);
+      expect(r1.fired).toBe(1);
+      const r2 = runPluginJobSchedulerTick(T0 + 2 * MIN); // 在跑 → 跳过
+      expect(r2.fired).toBe(0);
+      expect(r2.skipped).toBe(1);
+      expect(getJobCursor(id, "runDailyJob")).toBe(T0 + 2 * MIN);
+      release("done");
+      const s = await waitSettled(id);
+      expect(s?.status).toBe("ok");
     } finally {
       unregisterPlugin(id);
     }
