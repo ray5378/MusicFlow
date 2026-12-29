@@ -57,10 +57,10 @@ describe("每日调度配置读取", () => {
     expect(formatDailyTime()).toBe("07:35");
   });
 
-  it("非法时刻(25:99)→ 回退整点设置", () => {
+  it("非法时刻(25:99)→ 回退默认 3 点（不再读取旧整点设置）", () => {
     setSetting("daily_recommend_time", "25:99");
     setSetting("daily_recommend_hour", "5");
-    expect(getDailyTime()).toEqual({ hour: 5, minute: 0 });
+    expect(getDailyTime()).toEqual({ hour: 3, minute: 0 });
   });
 
   it("时刻格式不对('0730')→ 回退默认 3 点", () => {
@@ -68,15 +68,10 @@ describe("每日调度配置读取", () => {
     expect(getDailyTime()).toEqual({ hour: 3, minute: 0 });
   });
 
-  it("旧版整点设置兼容:daily_recommend_hour", () => {
+  it("旧版整点设置已被移除：只设 daily_recommend_hour 仍按默认 03:00", () => {
     setSetting("daily_recommend_hour", "22");
-    expect(getDailyTime()).toEqual({ hour: 22, minute: 0 });
-    expect(formatDailyTime()).toBe("22:00");
-  });
-
-  it("旧版整点值非法 → 回退 3 点", () => {
-    setSetting("daily_recommend_hour", "abc");
     expect(getDailyTime()).toEqual({ hour: 3, minute: 0 });
+    expect(formatDailyTime()).toBe("03:00");
   });
 
   it("总开关:默认开,显式 'false' 才关", () => {

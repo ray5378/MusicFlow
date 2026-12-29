@@ -14,14 +14,11 @@
 //
 // Adding a built-in plugin = one line in the arrays below. No core change.
 
-import { db, sqlite, onDatabaseReady } from "../db/index.js";
+import { db, onDatabaseReady } from "../db/index.js";
 import { plugins } from "../db/schema.js";
 import { eq } from "drizzle-orm";
 import type { PluginManifest } from "./types.js";
-import { registerPlugin, listRegistered, invalidatePluginCatalog } from "./registry.js";
-import { createLogger } from "../utils/logger.js";
-
-const log = createLogger("PLUGIN");
+import { registerPlugin, listRegistered } from "./registry.js";
 
 // ---- source ----
 // NOTE: go-music-dl 三合一(源/歌词/封面)改回**外置**插件(MusicFlow-plugins
@@ -215,157 +212,6 @@ function defaultConfigFor(manifest: PluginManifest): Record<string, any> {
  *  内置插件永久启用（2026-12-29）：每次启动都把内置行的 enabled 拉回 1，
  *  UI 无插件级开关，toggle/PUT 关开关接口返回 400；外置插件的启停状态保持不变。
  *  外置插件的行不在此刷新（其 manifest 以安装包为准）。 */
-/** 旧 settings 键 prefetch.settings → core-prefetch 插件配置的一次性迁移(幂等)。
- *  2026-12-20 整张「预取 + 判官」卡片搬进 core-prefetch 插件:升级部署若曾存过旧配置,
- *  原样保留旧值搬进插件 config(不悄悄回默认);新部署直接用 manifest 默认值(8s/15s)。 */
-const PREFETCH_MIGRATION_FLAG = "plugin.prefetch.migrated.v1";
-const PREFETCH_LEGACY_KEYS = [
-  "lookahead", "concurrency", "budgetRatio", "deadlineSec", "stallSec", "entryTtlSec",
-  "maxAltSources", "integrityEnabled", "integrityDeltaSec", "integrityBitrateDeltaSec",
-  "minAudioKB", "precheckWaitMs",
-];
-function migrateLegacyPrefetchSettings(now: string): void {
-  try {
-    const done = sqlite.prepare(`SELECT value FROM settings WHERE key = ?`).get(PREFETCH_MIGRATION_FLAG) as any;
-    if (done?.value === "1") return;
-    const row = db.select().from(plugins).where(eq(plugins.name, PREFETCH_PLUGIN_ID)).get() as any;
-    if (!row) return;
-    const legacyRaw = sqlite.prepare(`SELECT value FROM settings WHERE key = ?`).get("prefetch.settings") as any;
-    if (legacyRaw?.value) {
-      try {
-        const legacy = JSON.parse(String(legacyRaw.value));
-        if (legacy && typeof legacy === "object" && !Array.isArray(legacy)) {
-          let cfg: Record<string, any> = {};
-          try { cfg = JSON.parse(row.config || "{}") || {}; } catch { cfg = {}; }
-          let touched = false;
-          for (const k of PREFETCH_LEGACY_KEYS) {
-            if (legacy[k] !== undefined && legacy[k] !== null) { cfg[k] = legacy[k]; touched = true; }
-          }
-          if (touched) {
-            db.update(plugins).set({ config: JSON.stringify(cfg), updatedAt: now }).where(eq(plugins.name, PREFETCH_PLUGIN_ID)).run();
-            invalidatePluginCatalog();
-            log.info("旧配置 prefetch.settings 已迁移进 core-prefetch 插件配置(保留旧值)");
-          }
-        }
-      } catch { /* 坏 JSON ⇒ 忽略,保持插件默认 */ }
-    }
-    sqlite.prepare(`INSERT INTO settings (key, value, updated_at) VALUES (?, '1', ?)
-      ON CONFLICT(key) DO UPDATE SET value = '1', updated_at = excluded.updated_at`).run(PREFETCH_MIGRATION_FLAG, now);
-  } catch (e: any) {
-    log.warn(`prefetch.settings 迁移失败(忽略): ${String(e?.message || e)}`);
-  }
-}
-
-/** core-prefetch 中历史判官字段 → core-content-judge 的一次性迁移(幂等)。
- *  判官已拆成独立内置插件；升级部署若在旧 core-prefetch 里存过判官开关/阈值/预检等待，
- *  原样搬到新插件 config，并从旧插件配置移除，避免两处配置漂移。 */
-const CONTENT_JUDGE_MIGRATION_FLAG = "plugin.contentJudge.migrated.v1";
-const CONTENT_JUDGE_LEGACY_KEY_MAP: Array<[string, string]> = [
-  ["integrityDeltaSec", "durationDeltaSec"],
-  ["integrityBitrateDeltaSec", "bitrateDeltaSec"],
-  ["minAudioKB", "minAudioKB"],
-  ["precheckWaitMs", "precheckWaitMs"],
-];
-/**
- * 已删除的旧字段：判官永久开启不可关闭、无标签允许下载已移除 ⇒ 迁移/清理时丢弃不写入。
- * allowTaglessPlayback 是保留的唯一播放例外（默认 true），不再丢弃。
- */
-const CONTENT_JUDGE_DROPPED_KEYS = [
-  "integrityEnabled",
-  "enabled",
-  "allowTaglessDownload",
-];
-function migrateContentJudgeSettings(now: string): void {
-  try {
-    const newRow = db.select().from(plugins).where(eq(plugins.name, CONTENT_JUDGE_PLUGIN_ID)).get() as any;
-    if (!newRow) return;
-    let newCfg: Record<string, any> = {};
-    try { newCfg = JSON.parse(newRow.config || "{}") || {}; } catch { newCfg = {}; }
-    let newTouched = false;
-    // 即使迁移标记已完成，也持续清理旧配置里的已删除字段（enabled / allowTaglessDownload）。
-    for (const k of CONTENT_JUDGE_DROPPED_KEYS) {
-      if (k in newCfg) {
-        delete newCfg[k];
-        newTouched = true;
-      }
-    }
-    const oldRow = db.select().from(plugins).where(eq(plugins.name, PREFETCH_PLUGIN_ID)).get() as any;
-    let oldTouched = false;
-    let oldCfg: Record<string, any> = {};
-    if (oldRow) {
-      try { oldCfg = JSON.parse(oldRow.config || "{}") || {}; } catch { oldCfg = {}; }
-      for (const k of CONTENT_JUDGE_DROPPED_KEYS) {
-        if (k in oldCfg) {
-          delete oldCfg[k];
-          oldTouched = true;
-        }
-      }
-    }
-    const done = sqlite.prepare(`SELECT value FROM settings WHERE key = ?`).get(CONTENT_JUDGE_MIGRATION_FLAG) as any;
-    if (done?.value === "1") {
-      if (newTouched) {
-        db.update(plugins).set({ config: JSON.stringify(newCfg), updatedAt: now }).where(eq(plugins.name, CONTENT_JUDGE_PLUGIN_ID)).run();
-      }
-      if (oldTouched) {
-        db.update(plugins).set({ config: JSON.stringify(oldCfg), updatedAt: now }).where(eq(plugins.name, PREFETCH_PLUGIN_ID)).run();
-      }
-      if (newTouched || oldTouched) invalidatePluginCatalog();
-      return;
-    }
-    if (oldRow) {
-      for (const [oldKey, newKey] of CONTENT_JUDGE_LEGACY_KEY_MAP) {
-        const oldVal = oldCfg[oldKey];
-        if (oldVal !== undefined && oldVal !== null) {
-          if (newCfg[newKey] === undefined || newCfg[newKey] === null) {
-            newCfg[newKey] = oldVal;
-            newTouched = true;
-          }
-          delete oldCfg[oldKey];
-          oldTouched = true;
-        }
-      }
-      if (oldTouched) {
-        db.update(plugins).set({ config: JSON.stringify(oldCfg), updatedAt: now }).where(eq(plugins.name, PREFETCH_PLUGIN_ID)).run();
-      }
-    }
-    if (newTouched) {
-      db.update(plugins).set({ config: JSON.stringify(newCfg), updatedAt: now }).where(eq(plugins.name, CONTENT_JUDGE_PLUGIN_ID)).run();
-      log.info("旧 core-prefetch 判官配置已迁移进 core-content-judge 插件配置");
-    }
-    // 旧 settings 键 prefetch.settings 里的判官字段一并清掉（配置已统一到本插件）。
-    try {
-      const legacyRow = sqlite.prepare(`SELECT value FROM settings WHERE key = ?`).get("prefetch.settings") as any;
-      if (legacyRow?.value) {
-        const legacy = JSON.parse(String(legacyRow.value));
-        if (legacy && typeof legacy === "object" && !Array.isArray(legacy)) {
-          let legacyTouched = false;
-          for (const [oldKey] of CONTENT_JUDGE_LEGACY_KEY_MAP) {
-            if (oldKey in legacy) {
-              delete legacy[oldKey];
-              legacyTouched = true;
-            }
-          }
-          for (const k of CONTENT_JUDGE_DROPPED_KEYS) {
-            if (k in legacy) {
-              delete legacy[k];
-              legacyTouched = true;
-            }
-          }
-          if (legacyTouched) {
-            sqlite.prepare(`UPDATE settings SET value = ?, updated_at = ? WHERE key = ?`)
-              .run(JSON.stringify(legacy), now, "prefetch.settings");
-          }
-        }
-      }
-    } catch { /* 坏 JSON ⇒ 忽略 */ }
-    if (newTouched || oldTouched) invalidatePluginCatalog();
-    sqlite.prepare(`INSERT INTO settings (key, value, updated_at) VALUES (?, '1', ?)
-      ON CONFLICT(key) DO UPDATE SET value = '1', updated_at = excluded.updated_at`).run(CONTENT_JUDGE_MIGRATION_FLAG, now);
-  } catch (e: any) {
-    log.warn(`core-prefetch 判官配置迁移失败(忽略): ${String(e?.message || e)}`);
-  }
-}
-
 export function seedPluginRows(): number {
   const now = new Date().toISOString();
   let inserted = 0;
@@ -405,8 +251,7 @@ export function seedPluginRows(): number {
         // 首次播种状态(外置缺省关闭,manifest 可显式声明默认开)。
         enabled: builtin ? 1 : (manifest.defaultEnabled ? 1 : 0),
         // core-prefetch / core-content-judge 播种空配置:字段缺省由配置门面逐字段回落
-        // env/默认,保留部署期 env 覆盖能力(旧配置迁移会按需合并进显式字段);UI 配置
-        // 弹窗打开时按 manifest 默认值回填。
+        // env/默认,保留部署期 env 覆盖能力;UI 配置弹窗打开时按 manifest 默认值回填。
         config: JSON.stringify(
           manifest.id === PREFETCH_PLUGIN_ID || manifest.id === CONTENT_JUDGE_PLUGIN_ID
             ? {}
@@ -418,7 +263,5 @@ export function seedPluginRows(): number {
       .run();
     inserted++;
   }
-  migrateLegacyPrefetchSettings(now);
-  migrateContentJudgeSettings(now);
   return inserted;
 }

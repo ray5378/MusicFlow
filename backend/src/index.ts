@@ -28,7 +28,6 @@ import { subsonicCompat } from "./middleware/subsonicCompat.js";
 import { isRestAuthExemptPath } from "./middleware/restExempt.js";
 import { registerBuiltinPlugins } from "./plugins/builtins.js";
 import { discoverExternalPlugins, startPluginIdleSweeper } from "./plugins/discovery.js";
-import { runChartRecommenderSourceCleanup } from "./services/plugin/chartSourceCleanup.js";
 import { startPluginHotReload } from "./plugins/hotReload.js";
 import { seedDefaultRegistry } from "./plugins/registryCatalog.js";
 import { getEffectiveBaseUrl } from "./services/baseUrl.js";
@@ -38,15 +37,12 @@ import { refreshDlnaDevices, syncDlnaDevicesFromMa } from "./services/ma/dlnaDev
 import { startRandomSongsAutoRefresh } from "./services/plugin/randomSongs.js";
 import { startAutoMatchWorker } from "./services/smartShuffle/autoMatchQueue.js";
 import { startNotificationWorker } from "./services/ws/notificationQueue.js";
-import { migrateLegacySharedFixedRows } from "./services/smartShuffle/legacyMigration.js";
-import { migrateLegacySharedRoam } from "./services/plugin/dailyRoam.js";
 import { runBatchJob } from "./batch/runner.js";
 import {
   setDailyRunner, startDailyScheduler, getDailyMasterEnabled, formatDailyTime,
 } from "./services/dailyScheduler.js";
 import { smartShuffleAdmin } from "./services/pluginAccess.js";
 import { syncHeapLimitFileOnBoot } from "./services/system/heapLimit.js";
-import { purgeTransientPluginNotices } from "./plugins/notices.js";
 import { runWithLocale, parseLocale, translate } from "./i18n.js";
 
 const app = new Hono();
@@ -294,15 +290,6 @@ seedDefaultRegistry();
 // Phase 3: scan data/plugins for drop-in plugins, validate + register them, and
 // seed their rows (DB is already ready, so the re-seed only adds the new ids).
 await discoverExternalPlugins(APP_VERSION, undefined, { lazy: true });
-// 一次性清理:历史导入/同步把榜单平台自身(Apple Music/华为音乐/各榜单插件)当成可播源
-// 入库的 web 歌曲 → 歌单条目转「未命中」占位(与 gmdl 导入歌单一致),后续可自动/手动匹配补回。
-const chartSourceCleanup = runChartRecommenderSourceCleanup();
-if (chartSourceCleanup.cleanedSongs > 0) {
-  log.info(
-    `[CHART-CLEANUP] 已清理榜单平台自身来源 web 歌曲 ${chartSourceCleanup.cleanedSongs} 首,` +
-      `歌单条目转未匹配 ${chartSourceCleanup.convertedEntries} 条`,
-  );
-}
 // 空闲驱逐:懒加载插件闲置 10 分钟且无在途调用时释放沙箱(同步契约插件不受影响),
 // 下次调用由门面自动重建。只在主进程启动,子进程生命周期短/无需回收。
 startPluginIdleSweeper();
@@ -311,40 +298,15 @@ startPluginIdleSweeper();
 // (no restart needed when an admin edits a drop-in plugin).
 startPluginHotReload();
 
-// 播放历史保留期 = core-smart-shuffle 全局默认窗口(默认 7 天,不再支持逐歌单覆盖);
-// 升级时清理旧 app.playHistoryRetentionDays 键与遗留 playlistOverrides,并按新窗口立即清理旧历史。
-smartShuffleAdmin.purgeLegacyRetentionSetting();
+// 播放历史保留期 = core-smart-shuffle 全局默认窗口(默认 7 天,不再支持逐歌单覆盖),
+// 启动时按当前窗口清理一次旧历史。
 smartShuffleAdmin.recomputeRetentionAndCleanup();
 // 启动同步:主进程堆上限(settings 真源 → data/heap-limit.txt,供 entrypoint 下次重启读取)。
 syncHeapLimitFileOnBoot();
-// 清理历史遗留的限流/获取失败提醒(只写日志,不在打开 MF 时弹窗;Cookie 过期提醒保留)。
-const purgedNotices = purgeTransientPluginNotices();
-if (purgedNotices > 0) {
-  log.info(`[BOOT-NOTICE] 已清理 ${purgedNotices} 条历史限流/获取失败提醒(只写日志,不再弹窗)`);
-}
-// 旧全局共享固定推荐行迁移:保留当天内容作复制源(播种快照+活跃用户副本)后删除旧行。
-try {
-  const legacyMigrated = migrateLegacySharedFixedRows();
-  if (legacyMigrated.length) {
-    log.info(`[LEGACY-MIGRATE] 旧共享固定推荐行已迁移: ${legacyMigrated.map((r) => `${r.logicalId}(${r.migrated})`).join(", ")}`);
-  }
-} catch (e: any) {
-  log.warn(`[LEGACY-MIGRATE] 旧共享固定推荐行迁移失败: ${e?.message || e}`);
-}
-// 旧共享 pl-daily-roam 行迁移:不能只等下一次每日任务(否则部署后旧行长期残留,
-// 列表/REST 会同时暴露管理员旧共享行和用户副本,逻辑 id 重复)。
-// 启动时后台跑一次:已有当天副本的活跃用户会跳过,不会重复生成;随后删除旧共享行。
-void migrateLegacySharedRoam()
-  .then((r) => {
-    if (r.removed) {
-      log.info(`[LEGACY-MIGRATE] 旧共享今日漫游已迁移: ${r.migrated} 份,旧行已删除`);
-    }
-  })
-  .catch((e: any) => log.warn(`[LEGACY-MIGRATE] 旧共享今日漫游迁移失败: ${e?.message || e}`));
 
 // ==================== Daily sync scheduler ====================
 // 每天在**可配置的具体时刻**触发一次全量同步管线(settings.daily_recommend_time
-// = "HH:MM",默认 03:00;旧版整点配置 daily_recommend_hour 仍兼容)。
+// = "HH:MM",默认 03:00)。
 // 调度实现(setTimeout 递归 + 改配置即时 re-arm)见 services/dailyScheduler.ts。
 //
 // 到点跑什么:runBatchJob("daily-jobs")——内置/外置推荐插件的 runDailyJob +

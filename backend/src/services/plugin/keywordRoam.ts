@@ -867,36 +867,6 @@ function pickDailyCover(matched: PlaylistLiteRow[]): PickedCover {
   return { ref: null, file: null, playlistId: null };
 }
 
-/**
- * 旧全局共享 pl-kw-* 行迁移:直接删除(不做只读兜底),之后按用户懒生成/每日生成衔接。
- * 仅删除真正的 keyword-roam 旧共享行:
- *   - source_plugin = 'keyword-roam';或
- *   - 无来源插件/无 source_url 且 id 以 pl-kw- 开头(极老版本遗留)。
- * 绝不能只按 id 前缀删:外置插件(如 go-music-dl 关键词入库)也使用 pl-kw-<平台>-<id>
- * 作为普通歌单 id,误删会导致这些歌单及其被类合抽中的封面一起消失。
- */
-export function migrateLegacySharedKeywordRoam(): number {
-  try {
-    const rows = sqlite
-      .prepare(
-        `SELECT id FROM playlists
-         WHERE COALESCE(plugin_logical_id, '') = ''
-           AND (
-             COALESCE(source_plugin, '') = ?
-             OR (id LIKE ? AND COALESCE(source_plugin, '') = '' AND COALESCE(source_url, '') = '')
-           )`,
-      )
-      .all(KEYWORD_ROAM_SOURCE_PLUGIN, `${KEYWORD_ROAM_PLAYLIST_PREFIX}%`) as { id: string }[];
-    if (rows.length === 0) return 0;
-    sqlite.transaction(() => {
-      for (const r of rows) purgePlaylistRow(r.id);
-    })();
-    return rows.length;
-  } catch {
-    return 0;
-  }
-}
-
 export interface KeywordSharedMeta {
   row: KeywordRow;
   matched: PlaylistLiteRow[];
@@ -1017,9 +987,6 @@ export function ensureKeywordRoam(
   const logicalId = roamPlaylistIdFor(row0.id);
   const physicalId = roamPhysicalPlaylistIdFor(row0.id, uid);
 
-  // 旧全局共享行删除(无兜底)
-  migrateLegacySharedKeywordRoam();
-
   // 共享元数据按天刷新(不强制改写同日封面,保证多用户看到同一封面)
   const shared = refreshKeywordSharedMeta(row0.id, { dateStr, force: false });
   const cur = shared?.row || getKeywordRow(row0.id) || row0;
@@ -1118,9 +1085,9 @@ export function ensureKeywordRoam(
         sqlite
           .prepare(
             `INSERT INTO playlists (id, name, owner_id, is_public, comment, cover_art,
-               source_url, source_platform, source_plugin, external_id, sync_enabled, favorite,
+               source_url, source_platform, source_plugin, external_id, sync_enabled,
                plugin_logical_id, kind, created_at, updated_at)
-             VALUES (?, ?, ?, 0, ?, ?, NULL, '', ?, NULL, 0, 0, ?, 'music', ?, ?)`,
+             VALUES (?, ?, ?, 0, ?, ?, NULL, '', ?, NULL, 0, ?, 'music', ?, ?)`,
           )
           .run(physicalId, name, uid, comment, coverFile, KEYWORD_ROAM_SOURCE_PLUGIN, logicalId, now, now);
       } else {
@@ -1128,7 +1095,7 @@ export function ensureKeywordRoam(
           .prepare(
             `UPDATE playlists SET name = ?, owner_id = ?, is_public = 0, comment = ?, cover_art = ?,
                source_url = NULL, source_platform = '', source_plugin = ?, external_id = NULL,
-               sync_enabled = 0, favorite = 0, plugin_logical_id = ?, kind = 'music', updated_at = ?
+               sync_enabled = 0, plugin_logical_id = ?, kind = 'music', updated_at = ?
              WHERE id = ?`,
           )
           .run(name, uid, comment, coverFile, KEYWORD_ROAM_SOURCE_PLUGIN, logicalId, now, physicalId);
@@ -1457,7 +1424,6 @@ export function runKeywordRoamDailyJob(opts?: { force?: boolean }): string | nul
     refreshAllKeywordCounts();
     const dateStr = todayStr();
     const rows = listKeywordRows();
-    migrateLegacySharedKeywordRoam();
     const users = listActiveUserIds();
     let totalSongs = 0;
     for (const row of rows) {

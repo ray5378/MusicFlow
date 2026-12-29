@@ -66,16 +66,10 @@ export interface NotifyHook {
   name: string;
   /** 通知类型:webhook(通用纯文本) / wecom_bot(企业微信群机器人 JSON)。 */
   type: NotifyType;
-  /** 兼容列/首地址:始终等于 urls[0]。 */
-  url: string;
   /** 全部通知地址(至少 1 个)。 */
   urls: string[];
   headers: Record<string, string>;
   ignoreTls: boolean;
-  /** @deprecated 旧 AirPlay 设备筛选字段,保留列兼容。 */
-  deviceIds: string[];
-  /** @deprecated 旧重复上限字段,保留列兼容。 */
-  repeatMax: number;
   enabled: boolean;
   monitorEnabled: boolean;
   monitorTargets: string[];
@@ -88,8 +82,6 @@ export interface NotifyDelivery {
   hookId: string;
   /** 本次投递使用的通知地址。 */
   url: string;
-  deviceId: string;
-  deviceName: string;
   event: string;
   ok: boolean;
   statusCode: number;
@@ -116,12 +108,9 @@ export interface SendResult {
 export interface HookInput {
   name?: unknown;
   type?: unknown;
-  url?: unknown;
   urls?: unknown;
   headers?: unknown;
   ignoreTls?: unknown;
-  deviceIds?: unknown;
-  repeatMax?: unknown;
   enabled?: unknown;
   monitorEnabled?: unknown;
   monitorTargets?: unknown;
@@ -147,15 +136,8 @@ export function sanitizeNotifyType(raw: unknown): NotifyType {
   throw new Error("通知类型只支持 webhook 或 wecom_bot");
 }
 
-/** 显式类型优先；未指定时按地址自动识别企业微信机器人，否则默认 webhook。 */
-export function detectNotifyType(urls: string[], explicit?: unknown): NotifyType {
-  if (explicit !== undefined && explicit !== null && explicit !== "") return sanitizeNotifyType(explicit);
-  return urls.some(isWecomBotUrl) ? "wecom_bot" : "webhook";
-}
-
 function rowToHook(r: any): NotifyHook {
   const headers = parseJson<Record<string, string>>(String(r.headers_json || "{}"), {});
-  const deviceIds = parseJson<string[]>(String(r.device_ids_json || "[]"), []);
   const monitorTargets = parseJson<string[]>(String(r.monitor_targets_json || "[]"), []);
   const rawUrls = parseJson<unknown>(String(r.urls_json || "[]"), []);
   const urls: string[] = [];
@@ -164,19 +146,14 @@ function rowToHook(r: any): NotifyHook {
       if (typeof x === "string" && x.trim() && !urls.includes(x)) urls.push(x);
     }
   }
-  const legacyUrl = String(r.url || "");
-  if (urls.length === 0 && legacyUrl) urls.push(legacyUrl);
   return {
     id: String(r.id),
     ownerUserId: String(r.owner_user_id || ""),
     name: String(r.name || ""),
     type: r.type === "wecom_bot" ? "wecom_bot" : "webhook",
-    url: urls[0] || legacyUrl,
     urls,
     headers: headers && typeof headers === "object" && !Array.isArray(headers) ? headers : {},
     ignoreTls: r.ignore_tls === 1,
-    deviceIds: Array.isArray(deviceIds) ? deviceIds.filter((x) => typeof x === "string") : [],
-    repeatMax: Math.max(0, Number(r.repeat_max) || 0),
     enabled: r.enabled === 1,
     monitorEnabled: r.monitor_enabled === 1,
     monitorTargets: sanitizeMonitorTargets(monitorTargets),
@@ -232,21 +209,6 @@ function sanitizeHeaders(raw: unknown): Record<string, string> {
   return out;
 }
 
-function sanitizeDeviceIds(raw: unknown): string[] {
-  if (!Array.isArray(raw)) return [];
-  const ids: string[] = [];
-  for (const x of raw) {
-    if (typeof x === "string" && x.trim() && !ids.includes(x.trim())) ids.push(x.trim());
-  }
-  return ids.slice(0, 100);
-}
-
-function sanitizeRepeatMax(raw: unknown): number {
-  const n = Number(raw);
-  if (!Number.isFinite(n) || n < 0) return 6;
-  return Math.min(1000, Math.floor(n));
-}
-
 function flag(raw: unknown): boolean {
   return raw === true || raw === 1 || raw === "1" || raw === "true";
 }
@@ -265,18 +227,15 @@ export function getNotifyHook(id: string): NotifyHook | undefined {
 
 export function createNotifyHook(ownerUserId: string, input: HookInput): NotifyHook {
   const now = new Date().toISOString();
-  const urls = normalizeNotifyUrls(input.urls !== undefined ? input.urls : input.url);
+  const urls = normalizeNotifyUrls(input.urls);
   const hook: NotifyHook = {
     id: uuidv4(),
     ownerUserId: ownerUserId || "",
     name: String(input.name ?? "").trim() || "通知 " + (listNotifyHooks().length + 1),
-    type: detectNotifyType(urls, input.type),
-    url: urls[0],
+    type: sanitizeNotifyType(input.type),
     urls,
     headers: sanitizeHeaders(input.headers),
     ignoreTls: flag(input.ignoreTls),
-    deviceIds: sanitizeDeviceIds(input.deviceIds),
-    repeatMax: sanitizeRepeatMax(input.repeatMax),
     enabled: input.enabled === undefined ? true : flag(input.enabled),
     monitorEnabled: flag(input.monitorEnabled),
     monitorTargets: sanitizeMonitorTargets(input.monitorTargets),
@@ -285,14 +244,13 @@ export function createNotifyHook(ownerUserId: string, input: HookInput): NotifyH
   };
   sqlite.prepare(
     `INSERT INTO notify_hooks
-     (id, owner_user_id, name, type, url, urls_json, headers_json, ignore_tls, device_ids_json, repeat_max,
+     (id, owner_user_id, name, type, urls_json, headers_json, ignore_tls,
       monitor_enabled, monitor_targets_json, enabled, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   ).run(
-    hook.id, hook.ownerUserId, hook.name, hook.type, hook.url, JSON.stringify(hook.urls), JSON.stringify(hook.headers),
-    hook.ignoreTls ? 1 : 0, JSON.stringify(hook.deviceIds), hook.repeatMax,
-    hook.monitorEnabled ? 1 : 0, JSON.stringify(hook.monitorTargets), hook.enabled ? 1 : 0,
-    hook.createdAt, hook.updatedAt,
+    hook.id, hook.ownerUserId, hook.name, hook.type, JSON.stringify(hook.urls), JSON.stringify(hook.headers),
+    hook.ignoreTls ? 1 : 0, hook.monitorEnabled ? 1 : 0, JSON.stringify(hook.monitorTargets),
+    hook.enabled ? 1 : 0, hook.createdAt, hook.updatedAt,
   );
   log.info(`[notify] 新建通知: id=${hook.id} name=${hook.name} type=${hook.type} urls=${hook.urls.length} monitor=${hook.monitorEnabled} targets=${hook.monitorTargets.length}`);
   return hook;
@@ -301,31 +259,25 @@ export function createNotifyHook(ownerUserId: string, input: HookInput): NotifyH
 export function updateNotifyHook(id: string, input: HookInput): NotifyHook | undefined {
   const cur = getNotifyHook(id);
   if (!cur) return undefined;
-  let urls = cur.urls.length ? cur.urls : [cur.url];
-  if (input.urls !== undefined) urls = normalizeNotifyUrls(input.urls);
-  else if (input.url !== undefined) urls = [normalizeNotifyUrl(input.url)];
+  const urls = input.urls !== undefined ? normalizeNotifyUrls(input.urls) : cur.urls;
   const next: NotifyHook = {
     ...cur,
     name: input.name === undefined ? cur.name : (String(input.name).trim() || cur.name),
     type: input.type === undefined ? cur.type : sanitizeNotifyType(input.type),
-    url: urls[0],
     urls,
     headers: input.headers === undefined ? cur.headers : sanitizeHeaders(input.headers),
     ignoreTls: input.ignoreTls === undefined ? cur.ignoreTls : flag(input.ignoreTls),
-    deviceIds: input.deviceIds === undefined ? cur.deviceIds : sanitizeDeviceIds(input.deviceIds),
-    repeatMax: input.repeatMax === undefined ? cur.repeatMax : sanitizeRepeatMax(input.repeatMax),
     enabled: input.enabled === undefined ? cur.enabled : flag(input.enabled),
     monitorEnabled: input.monitorEnabled === undefined ? cur.monitorEnabled : flag(input.monitorEnabled),
     monitorTargets: input.monitorTargets === undefined ? cur.monitorTargets : sanitizeMonitorTargets(input.monitorTargets),
     updatedAt: new Date().toISOString(),
   };
   sqlite.prepare(
-    `UPDATE notify_hooks SET name=?, type=?, url=?, urls_json=?, headers_json=?, ignore_tls=?, device_ids_json=?,
-       repeat_max=?, monitor_enabled=?, monitor_targets_json=?, enabled=?, updated_at=? WHERE id=?`,
+    `UPDATE notify_hooks SET name=?, type=?, urls_json=?, headers_json=?, ignore_tls=?,
+       monitor_enabled=?, monitor_targets_json=?, enabled=?, updated_at=? WHERE id=?`,
   ).run(
-    next.name, next.type, next.url, JSON.stringify(next.urls), JSON.stringify(next.headers), next.ignoreTls ? 1 : 0,
-    JSON.stringify(next.deviceIds), next.repeatMax, next.monitorEnabled ? 1 : 0,
-    JSON.stringify(next.monitorTargets), next.enabled ? 1 : 0, next.updatedAt, id,
+    next.name, next.type, JSON.stringify(next.urls), JSON.stringify(next.headers), next.ignoreTls ? 1 : 0,
+    next.monitorEnabled ? 1 : 0, JSON.stringify(next.monitorTargets), next.enabled ? 1 : 0, next.updatedAt, id,
   );
   return next;
 }
@@ -345,8 +297,6 @@ export function listNotifyDeliveries(hookId: string, limit = 20): NotifyDelivery
     id: String(r.id),
     hookId: String(r.hook_id),
     url: String(r.url || ""),
-    deviceId: String(r.device_id || ""),
-    deviceName: String(r.device_name || ""),
     event: String(r.event || ""),
     ok: r.ok === 1,
     statusCode: Number(r.status_code) || 0,
@@ -371,11 +321,11 @@ function recordDelivery(
   const objectName = obj?.name || (payload.scope === "all_devices" ? "全部 MA 设备" : "");
   sqlite.prepare(
     `INSERT INTO notify_deliveries
-     (id, hook_id, url, device_id, device_name, event, ok, status_code, error, response_body,
+     (id, hook_id, url, event, ok, status_code, error, response_body,
       category, object_id, object_name, at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   ).run(
-    uuidv4(), hookId, url, objectId, objectName, payload.event, res.ok ? 1 : 0,
+    uuidv4(), hookId, url, payload.event, res.ok ? 1 : 0,
     res.statusCode || 0, redactText(error, 1000), String(res.body || "").slice(0, 4000),
     payload.category, objectId, objectName, new Date().toISOString(),
   );
@@ -570,14 +520,13 @@ function dropQueue(hookId: string): void {
   queues.delete(hookId);
 }
 
-function hookUrls(hook: Pick<NotifyHook, "url" | "urls">): string[] {
-  if (Array.isArray(hook.urls) && hook.urls.length) return hook.urls;
-  return hook.url ? [hook.url] : [];
+function hookUrls(hook: Pick<NotifyHook, "urls">): string[] {
+  return Array.isArray(hook.urls) ? hook.urls : [];
 }
 
 /** 入队监控告警;每条通知的每个地址独立发送/重试(30s×5),互不影响,队列上限 50 丢最旧。 */
 export function enqueueMonitorPayload(
-  hook: Pick<NotifyHook, "id" | "name" | "type" | "url" | "urls" | "headers" | "ignoreTls">,
+  hook: Pick<NotifyHook, "id" | "name" | "type" | "urls" | "headers" | "ignoreTls">,
   payload: MonitorPayload,
 ): void {
   const urls = hookUrls(hook);
@@ -595,7 +544,7 @@ export function enqueueMonitorPayload(
 }
 
 function pumpQueue(
-  hook: Pick<NotifyHook, "id" | "name" | "type" | "url" | "urls" | "headers" | "ignoreTls">,
+  hook: Pick<NotifyHook, "id" | "name" | "type" | "urls" | "headers" | "ignoreTls">,
 ): void {
   if (pumping.has(hook.id)) return;
   pumping.add(hook.id);
@@ -636,7 +585,6 @@ function pumpQueue(
 export interface MonitorTestRequest {
   hookId?: unknown;
   type?: unknown;
-  url?: unknown;
   urls?: unknown;
   headers?: unknown;
   ignoreTls?: unknown;
@@ -675,8 +623,6 @@ function resolveTestHook(input: MonitorTestRequest): {
   let urls: string[];
   if (input.urls !== undefined) {
     urls = normalizeNotifyUrls(input.urls);
-  } else if (input.url !== undefined) {
-    urls = [normalizeNotifyUrl(input.url)];
   } else if (saved) {
     urls = hookUrls(saved);
     if (urls.length === 0) throw new Error("通知地址不能为空");
@@ -687,7 +633,7 @@ function resolveTestHook(input: MonitorTestRequest): {
   const ignoreTls = input.ignoreTls !== undefined ? flag(input.ignoreTls) : !!saved?.ignoreTls;
   return {
     notification: { id: saved?.id || "test", name: String(input.name || saved?.name || "测试通知") },
-    type: input.type !== undefined ? sanitizeNotifyType(input.type) : (saved?.type ?? detectNotifyType(urls, undefined)),
+    type: input.type !== undefined ? sanitizeNotifyType(input.type) : (saved?.type ?? "webhook"),
     urls, headers, ignoreTls,
   };
 }

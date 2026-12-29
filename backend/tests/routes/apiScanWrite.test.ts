@@ -72,7 +72,6 @@ const WRITES: Array<[string, string, any]> = [
   ["POST", "/v1/songs/delete", {}],
   ["PUT", "/v1/admin/memory-settings", {}],
   ["PUT", "/v1/admin/log-settings", {}],
-  ["PUT", "/v1/playback/settings", {}],
   ["PUT", "/v1/lyrics/settings", {}],
   ["PUT", "/v1/covers/settings", {}],
   ["PUT", "/v1/daily-recommend/config", {}],
@@ -169,7 +168,6 @@ describe("API 契约扫描 - 空/非法参数写端点不得抛未捕获异常(5
 describe("API 契约扫描 - 错误分支返回体带错误信息", () => {
   it("关键写端点对缺参返回 4xx 且 body 含 error/message 之一", async () => {
     for (const [m, p] of [
-      ["PUT", "/v1/playback/settings"],
       ["PUT", "/v1/pipeline/switches"],
       ["PUT", "/v1/player-prefs/hidden"],
       ["POST", "/v1/groups"],

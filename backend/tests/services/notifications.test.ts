@@ -10,7 +10,6 @@ import {
   buildMonitorPayload,
   createNotifyHook,
   deleteNotifyHook,
-  detectNotifyType,
   formatNotifyMessage,
   getNotifyHook,
   isHomeAssistantWebhook,
@@ -28,7 +27,6 @@ import {
   testMonitorTarget,
 } from "../../src/services/notifications.js";
 import { sqlite } from "../../src/db/index.js";
-import { ensureNotifyMonitorColumns } from "../../src/db/notifyMonitorColumns.js";
 import {
   buildDeviceAlertPayload,
   buildSingleAlertPayload,
@@ -145,18 +143,16 @@ describe("监控报文契约", () => {
 });
 
 describe("通知 CRUD 与监控列", () => {
-  it("monitorEnabled 默认 0,订阅目标仅校验格式;多地址 url/urls 同步", () => {
-    const hook = createNotifyHook("u1", { name: "HA", url: "http://127.0.0.1:9999/hook" });
+  it("monitorEnabled 默认 0,订阅目标仅校验格式;多地址 urls", () => {
+    const hook = createNotifyHook("u1", { name: "HA", urls: ["http://127.0.0.1:9999/hook"] });
     expect(hook.monitorEnabled).toBe(false);
     expect(hook.monitorTargets).toEqual([]);
     expect(hook.urls).toEqual(["http://127.0.0.1:9999/hook"]);
     const multi = updateNotifyHook(hook.id, { urls: ["http://127.0.0.1:9999/a", "http://127.0.0.1:9999/b", ""] });
     expect(multi?.urls).toEqual(["http://127.0.0.1:9999/a", "http://127.0.0.1:9999/b"]);
-    expect(multi?.url).toBe("http://127.0.0.1:9999/a");
     expect(getNotifyHook(hook.id)?.urls).toHaveLength(2);
     // 兼容旧 url 入参：单地址更新仍生效
-    const legacy = updateNotifyHook(hook.id, { url: "http://127.0.0.1:9999/legacy" });
-    expect(legacy?.urls).toEqual(["http://127.0.0.1:9999/legacy"]);
+
     const upd = updateNotifyHook(hook.id, {
       monitorEnabled: true,
       monitorTargets: ["ma-devices:all", "ma-device:missing-device", "source:go-music-dl", "invalid:1"],
@@ -170,7 +166,7 @@ describe("通知 CRUD 与监控列", () => {
 describe("HTTP 发送与投递记录", () => {
   it("纯文本单行短句发送并写入投递新列", async () => {
     const srv = await startServer();
-    const hook = createNotifyHook("u1", { name: "HA", url: srv.url });
+    const hook = createNotifyHook("u1", { name: "HA", urls: [srv.url] });
     const payload = buildMonitorPayload(hook, "monitor_issue", "source_plugin", "error", "音源插件 go-music-dl 异常", {
       object: { id: "source:go-music-dl", name: "go-music-dl", status: "error" },
       reason: "源不可达",
@@ -223,14 +219,14 @@ describe("HTTP 发送与投递记录", () => {
 describe("逐对象测试连接两种传参", () => {
   it("hookId 传参复用已存地址,显式 url 传参独立发送", async () => {
     const srv = await startServer();
-    const hook = createNotifyHook("u1", { name: "HA", url: srv.url });
+    const hook = createNotifyHook("u1", { name: "HA", urls: [srv.url] });
     const byHook = await testMonitorTarget({ hookId: hook.id, targetId: "cookie:netease" });
     expect(byHook.ok).toBe(true);
     expect(byHook.detected?.normalizedUrl).toBe(srv.url);
     expect(byHook.payload?.event).toBe("monitor_test");
     expect(byHook.payload?.category).toBe("platform_credential");
     expect(byHook.payload?.notification.id).toBe(hook.id);
-    const byUrl = await testMonitorTarget({ url: srv.url, name: "临时", targetId: "source:not-installed" });
+    const byUrl = await testMonitorTarget({ urls: [srv.url], name: "临时", targetId: "source:not-installed" });
     expect(byUrl.ok).toBe(true);
     expect(byUrl.payload?.notification.id).toBe("test");
     expect(byUrl.payload?.category).toBe("source_plugin");
@@ -263,7 +259,7 @@ describe("逐对象测试连接两种传参", () => {
 describe("模拟成功/失败信号", () => {
   it("五类对象的模拟报文与真实告警逐字一致,仅多 simulated 标记且不写投递记录", async () => {
     const srv = await startServer();
-    const hook = createNotifyHook("u1", { name: "HA", url: srv.url });
+    const hook = createNotifyHook("u1", { name: "HA", urls: [srv.url] });
     const cases: Array<{ targetId: string; name: string; category: any }> = [
       { targetId: "ma:backend", name: "MA 后端", category: "ma_backend" },
       { targetId: "cookie:netease", name: `${PLATFORM_NAMES.netease}凭据`, category: "platform_credential" },
@@ -293,7 +289,7 @@ describe("模拟成功/失败信号", () => {
 
   it("MA 未连接/设备不存在仍可模拟,全部设备走同一合并构造器且不执行真实探测", async () => {
     const srv = await startServer();
-    const hook = createNotifyHook("u1", { name: "HA", url: srv.url });
+    const hook = createNotifyHook("u1", { name: "HA", urls: [srv.url] });
     const r = await testMonitorTarget({ hookId: hook.id, targetId: "ma-device:missing-device", simulate: "error" });
     expect(r.ok).toBe(true);
     expect(r.payload?.event).toBe("monitor_issue");
@@ -331,8 +327,8 @@ describe("模拟成功/失败信号", () => {
 
   it("非法模拟类型拒绝,HTTP 失败照常返回失败", async () => {
     const srv = await startServer({ status: 503 });
-    await expect(testMonitorTarget({ url: srv.url, targetId: "ma:backend", simulate: "maybe" })).rejects.toThrow("模拟信号类型");
-    const r = await testMonitorTarget({ url: srv.url, targetId: "ma:backend", simulate: "error" });
+    await expect(testMonitorTarget({ urls: [srv.url], targetId: "ma:backend", simulate: "maybe" })).rejects.toThrow("模拟信号类型");
+    const r = await testMonitorTarget({ urls: [srv.url], targetId: "ma:backend", simulate: "error" });
     expect(r.ok).toBe(false);
     expect(r.result?.statusCode).toBe(503);
     expect(r.payload?.simulated).toBe(true);
@@ -357,48 +353,21 @@ describe("通知类型与企业微信群机器人", () => {
   it("类型识别与校验", () => {
     expect(isWecomBotUrl(WECOM_URL)).toBe(true);
     expect(isWecomBotUrl("http://192.168.10.249:8123/api/webhook/abc")).toBe(false);
-    expect(detectNotifyType([WECOM_URL])).toBe("wecom_bot");
-    expect(detectNotifyType(["http://h/api/webhook/abc"])).toBe("webhook");
-    expect(detectNotifyType([WECOM_URL], "webhook")).toBe("webhook");
     expect(sanitizeNotifyType("wecom_bot")).toBe("wecom_bot");
     expect(sanitizeNotifyType(undefined)).toBe("webhook");
     expect(() => sanitizeNotifyType("wecom_app")).toThrow("通知类型只支持");
   });
 
-  it("CRUD:默认 webhook、qyapi 地址自动识别、显式切换与持久化", () => {
-    const h1 = createNotifyHook("u1", { url: "http://127.0.0.1:9999/hook" });
+  it("CRUD:默认 webhook、显式类型持久化与切换", () => {
+    const h1 = createNotifyHook("u1", { urls: ["http://127.0.0.1:9999/hook"] });
     expect(h1.type).toBe("webhook");
-    const h2 = createNotifyHook("u1", { url: WECOM_URL });
+    const h2 = createNotifyHook("u1", { urls: [WECOM_URL], type: "wecom_bot" });
     expect(h2.type).toBe("wecom_bot");
     expect(getNotifyHook(h2.id)?.type).toBe("wecom_bot");
-    const h3 = createNotifyHook("u1", { url: WECOM_URL, type: "webhook" });
+    const h3 = createNotifyHook("u1", { urls: [WECOM_URL], type: "webhook" });
     expect(h3.type).toBe("webhook");
     expect(updateNotifyHook(h3.id, { type: "wecom_bot" })?.type).toBe("wecom_bot");
     expect(getNotifyHook(h3.id)?.type).toBe("wecom_bot");
-  });
-
-  it("旧库迁移:首次加列回填 qyapi 地址为 wecom_bot,重跑幂等不覆盖", () => {
-    const tmp = new Database(":memory:");
-    try {
-      tmp.exec(`CREATE TABLE notify_hooks (
-        id TEXT PRIMARY KEY, owner_user_id TEXT NOT NULL DEFAULT '', name TEXT NOT NULL DEFAULT '',
-        url TEXT NOT NULL, urls_json TEXT NOT NULL DEFAULT '[]', headers_json TEXT NOT NULL DEFAULT '{}',
-        ignore_tls INTEGER NOT NULL DEFAULT 0, device_ids_json TEXT NOT NULL DEFAULT '[]',
-        repeat_max INTEGER NOT NULL DEFAULT 6, monitor_enabled INTEGER NOT NULL DEFAULT 0,
-        monitor_targets_json TEXT NOT NULL DEFAULT '[]', enabled INTEGER NOT NULL DEFAULT 1,
-        created_at TEXT DEFAULT '', updated_at TEXT DEFAULT '')`);
-      tmp.exec("CREATE TABLE notify_deliveries (id TEXT PRIMARY KEY)");
-      tmp.prepare("INSERT INTO notify_hooks (id, name, url, urls_json) VALUES (?, ?, ?, ?)")
-        .run("old1", "企业微信", WECOM_URL, JSON.stringify([WECOM_URL]));
-      tmp.prepare("INSERT INTO notify_hooks (id, name, url, urls_json) VALUES (?, ?, ?, ?)")
-        .run("old2", "HA", "http://192.168.10.249:8123/api/webhook/abc", JSON.stringify(["http://192.168.10.249:8123/api/webhook/abc"]));
-      ensureNotifyMonitorColumns(tmp);
-      expect((tmp.prepare("SELECT type FROM notify_hooks WHERE id = 'old1'").get() as any).type).toBe("wecom_bot");
-      expect((tmp.prepare("SELECT type FROM notify_hooks WHERE id = 'old2'").get() as any).type).toBe("webhook");
-      tmp.prepare("UPDATE notify_hooks SET type = 'webhook' WHERE id = 'old1'").run();
-      ensureNotifyMonitorColumns(tmp);
-      expect((tmp.prepare("SELECT type FROM notify_hooks WHERE id = 'old1'").get() as any).type).toBe("webhook");
-    } finally { tmp.close(); }
   });
 
   it("postWecomBotText 发 JSON msgtype:text 且严格判 errcode", async () => {
@@ -423,8 +392,8 @@ describe("通知类型与企业微信群机器人", () => {
   it("同一句纯文本在 webhook 与 wecom_bot 均可读,队列与投递记录按类型分派", async () => {
     const wh = await startServer();
     const wc = await startServer({ responseBody: WECOM_OK });
-    const whHook = createNotifyHook("u1", { name: "HA", url: wh.url, type: "webhook" });
-    const wcHook = createNotifyHook("u1", { name: "企微", url: wc.url, type: "wecom_bot" });
+    const whHook = createNotifyHook("u1", { name: "HA", urls: [wh.url], type: "webhook" });
+    const wcHook = createNotifyHook("u1", { name: "企微", urls: [wc.url], type: "wecom_bot" });
     const msg = "MA 设备 GGMM 掉线";
     const payload = buildMonitorPayload(wcHook, "monitor_issue", "ma_device", "error", msg);
     enqueueMonitorPayload(whHook, payload);
@@ -442,7 +411,7 @@ describe("通知类型与企业微信群机器人", () => {
 
   it("wecom_bot 的 errcode 失败写入投递记录;测试连接与模拟信号共用适配器", async () => {
     const errSrv = await startServer({ responseBody: WECOM_ERR });
-    const hook = createNotifyHook("u1", { name: "企微", url: errSrv.url, type: "wecom_bot" });
+    const hook = createNotifyHook("u1", { name: "企微", urls: [errSrv.url], type: "wecom_bot" });
     const payload = buildMonitorPayload(hook, "monitor_issue", "ma_backend", "error", "MA 后端 断开");
     enqueueMonitorPayload(hook, payload);
     for (let i = 0; i < 200 && listNotifyDeliveries(hook.id).length < 1; i++) await new Promise<void>((r) => setImmediate(r));

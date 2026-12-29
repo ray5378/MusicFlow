@@ -31,7 +31,6 @@ import {
   parsePhysicalPlaylistId,
   readUserPlaylistState,
 } from "../smartShuffle/userPlaylists.js";
-import { migrateLegacySharedFixedRows } from "../smartShuffle/legacyMigration.js";
 
 export const DAILY_ROAM_PLUGIN_ID = "daily-roam";
 export const ROAM_PLAYLIST_ID = "pl-daily-roam";
@@ -108,8 +107,8 @@ function ensureRoamPlaylistRow(userId: string): any {
   const now = new Date().toISOString();
   if (!row) {
     sqlite.prepare(`
-      INSERT INTO playlists (id, name, owner_id, is_public, comment, cover_art, source_url, source_plugin, source_platform, external_id, sync_enabled, favorite, plugin_logical_id, kind, created_at, updated_at)
-      VALUES (?, ?, ?, 0, ?, NULL, NULL, ?, NULL, NULL, 0, 0, ?, 'music', ?, ?)
+      INSERT INTO playlists (id, name, owner_id, is_public, comment, cover_art, source_url, source_plugin, source_platform, external_id, sync_enabled, plugin_logical_id, kind, created_at, updated_at)
+      VALUES (?, ?, ?, 0, ?, NULL, NULL, ?, NULL, NULL, 0, ?, 'music', ?, ?)
     `).run(physicalId, NAME_ROAM, userId, ROAM_TAG, DAILY_ROAM_PLUGIN_ID, ROAM_PLAYLIST_ID, now, now);
     row = sqlite.prepare("SELECT * FROM playlists WHERE id = ?").get(physicalId) as any;
   } else if (row.name !== NAME_ROAM || row.owner_id !== userId || row.plugin_logical_id !== ROAM_PLAYLIST_ID) {
@@ -430,37 +429,6 @@ export async function generateRoamPlaylistForUser(userId: string, opts: RoamGene
   };
 }
 
-/** 旧共享 pl-daily-roam 行迁移:为活跃用户生成物理副本后删除旧共享行。 */
-export async function migrateLegacySharedRoam(): Promise<{ migrated: number; removed: boolean }> {
-  const legacy = sqlite.prepare("SELECT * FROM playlists WHERE id = ? AND plugin_logical_id IS NULL").get(ROAM_PLAYLIST_ID) as any;
-  if (!legacy) return { migrated: 0, removed: false };
-  let migrated = 0;
-  for (const uid of listActiveUserIds()) {
-    const r = await generateRoamPlaylistForUser(uid, { force: false });
-    if (!r.skipped && r.total > 0) migrated++;
-  }
-  const tx = sqlite.transaction(() => {
-    sqlite.prepare("DELETE FROM playlist_songs WHERE playlist_id = ?").run(ROAM_PLAYLIST_ID);
-    // 旧共享行可能被收藏/有学习进度/封面认领/待匹配/推荐池引用:删主行前先清引用(FK 安全)。
-    for (const pSql of [
-      "DELETE FROM playlist_favorites WHERE playlist_id = ?",
-      "DELETE FROM study_playlist_progress WHERE playlist_id = ?",
-      "DELETE FROM playlist_cover_claims WHERE playlist_id = ?",
-      "DELETE FROM plugin_auto_match_jobs WHERE playlist_id = ?",
-      "DELETE FROM recommend_pool WHERE source_type = 'playlist' AND source_id = ?",
-    ]) {
-      try {
-        sqlite.prepare(pSql).run(ROAM_PLAYLIST_ID);
-      } catch {
-        /* 老库/极简单测可能缺表:忽略 */
-      }
-    }
-    sqlite.prepare("DELETE FROM playlists WHERE id = ? AND plugin_logical_id IS NULL").run(ROAM_PLAYLIST_ID);
-  });
-  tx();
-  return { migrated, removed: true };
-}
-
 // ==================== Plugin (recommender, comboPlaylist) ====================
 
 export const dailyRoamManifest: PluginManifest = {
@@ -552,12 +520,6 @@ Merges other recommended playlists into the "Today's Roam" combined playlist (fi
 };
 
 async function runRoamDailyJob(opts?: { force?: boolean }): Promise<string | null> {
-  try {
-    migrateLegacySharedFixedRows();
-  } catch {
-    /* 忽略 */
-  }
-  await migrateLegacySharedRoam();
   const users = listActiveUserIds();
   let totalUsers = 0;
   let totalSongs = 0;

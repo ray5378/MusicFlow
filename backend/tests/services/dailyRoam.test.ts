@@ -7,7 +7,6 @@ import { initDatabase, sqlite } from "../../src/db/index.js";
 import { registerBuiltinPlugins } from "../../src/plugins/builtins.js";
 import {
   generateRoamPlaylistForUser,
-  migrateLegacySharedRoam,
   dailyRoamPlugin,
   ROAM_PLAYLIST_ID,
   ROAM_TAG,
@@ -356,23 +355,4 @@ describe("今日漫游每用户物理副本生成", () => {
     }
   });
 
-  it("启动迁移旧共享 pl-daily-roam:已有当天副本的用户跳过,其余活跃用户补建,最后删除旧行", async () => {
-    onlySongs(["s0", "s1"]);
-    seedUserCopy(TODAY_PHYS, "每日推荐", "pl-daily-today", 0, 2);
-    await generateRoamPlaylistForUser(UID, { force: true });
-    const now = new Date().toISOString();
-    sqlite
-      .prepare("INSERT INTO playlists (id, name, owner_id, is_public, comment, created_at, updated_at) VALUES (?,?,?,1,?,?,?)")
-      .run(ROAM_PLAYLIST_ID, "今日漫游", UID, "", now, now);
-    sqlite
-      .prepare("INSERT INTO playlist_songs (playlist_id, song_id, position, playable, created_at) VALUES (?,?,?,1,?)")
-      .run(ROAM_PLAYLIST_ID, "s0", 0, now);
-    const r = await migrateLegacySharedRoam();
-    expect(r.removed).toBe(true);
-    expect(sqlite.prepare("SELECT id FROM playlists WHERE id = ?").get(ROAM_PLAYLIST_ID)).toBeUndefined();
-    expect(sqlite.prepare("SELECT id FROM playlists WHERE id = ?").get(ROAM_PHYS)).toBeTruthy();
-    expect(sqlite.prepare("SELECT id FROM playlists WHERE id = ?").get(physicalPlaylistId(ROAM_PLAYLIST_ID, "u2"))).toBeTruthy();
-    // 再跑一次幂等：无旧行直接返回
-    await expect(migrateLegacySharedRoam()).resolves.toEqual({ migrated: 0, removed: false });
-  });
 });

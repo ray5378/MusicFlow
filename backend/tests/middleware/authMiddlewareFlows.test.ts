@@ -18,7 +18,7 @@ import { db, encryptPassword } from "../../src/db/index.js";
 import { users } from "../../src/db/schema.js";
 import { eq } from "drizzle-orm";
 import { authMiddleware, adminMiddleware, invalidateAuthCaches, credentialsProfile } from "../../src/middleware/auth.js";
-import { generateToken, hashApiKey } from "../../src/utils/auth.js";
+import { generateToken } from "../../src/utils/auth.js";
 import { JWT_SECRET } from "../../src/utils/env.js";
 
 type Any = any;
@@ -88,7 +88,7 @@ describe("?token= 查询参数", () => {
 
   it("有效 apiKey → JWT 解析失败后回落 apiKey,通过", async () => {
     const apiKey = `mf_${uuidv4().replace(/-/g, "")}`;
-    const id = insertUser({ apiKey, apiKeyHash: hashApiKey(apiKey), apiKeyExpiresAt: null });
+    const id = insertUser({ apiKey, apiKeyExpiresAt: null });
     invalidateAuthCaches();
     const res = await makeApp().request(`/ping?token=${apiKey}`);
     expect(res.status).toBe(200);
@@ -317,26 +317,25 @@ describe("mf_token cookie", () => {
 // ==================== apiKey 索引:存量自愈 / 过期 / 禁用 ====================
 
 describe("apiKey 索引", () => {
-  it("存量行只有明文 apiKey(无 hash)→ 建索引时即时回填 hash 并认证成功", async () => {
+  it("明文 apiKey 即可认证成功（索引内存现算 hash，不落库）", async () => {
     const apiKey = `mf_${uuidv4().replace(/-/g, "")}`;
-    const id = insertUser({ apiKey, apiKeyHash: null, apiKeyExpiresAt: null });
+    const id = insertUser({ apiKey, apiKeyExpiresAt: null });
 
     const res = await makeApp().request("/ping", { headers: { "X-API-Key": apiKey } });
     expect(res.status).toBe(200);
-    // 自愈:回填后的 hash 已落库,下次无需再算
-    expect(userRow(id).apiKeyHash).toBe(hashApiKey(apiKey));
+    expect((await body(res)).user.id).toBe(id);
   });
 
   it("已过期的 apiKey → 401", async () => {
     const apiKey = `mf_${uuidv4().replace(/-/g, "")}`;
-    insertUser({ apiKey, apiKeyHash: hashApiKey(apiKey), apiKeyExpiresAt: "2000-01-01T00:00:00.000Z" });
+    insertUser({ apiKey, apiKeyExpiresAt: "2000-01-01T00:00:00.000Z" });
     const res = await makeApp().request("/ping", { headers: { "X-API-Key": apiKey } });
     expect(res.status).toBe(401);
   });
 
   it("凭据有效但用户被禁用 → 401", async () => {
     const apiKey = `mf_${uuidv4().replace(/-/g, "")}`;
-    insertUser({ apiKey, apiKeyHash: hashApiKey(apiKey), apiKeyExpiresAt: null, isActive: 0 });
+    insertUser({ apiKey, apiKeyExpiresAt: null, isActive: 0 });
     const res = await makeApp().request("/ping", { headers: { "X-API-Key": apiKey } });
     expect(res.status).toBe(401);
   });
@@ -422,7 +421,7 @@ describe("adminMiddleware", () => {
 function apiKeyFor(id: string): string {
   const apiKey = `mf_${uuidv4().replace(/-/g, "")}`;
   db.update(users)
-    .set({ apiKey, apiKeyHash: hashApiKey(apiKey), apiKeyExpiresAt: null })
+    .set({ apiKey, apiKeyExpiresAt: null })
     .where(eq(users.id, id))
     .run();
   invalidateAuthCaches();

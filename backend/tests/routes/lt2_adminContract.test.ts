@@ -2,7 +2,7 @@
 import "../plugins/_env.js";
 
 // 管理端三类路由的残余未覆盖行补测(全部走真实路由 + 真实设置层):
-//   routes/api/settings.ts 42-43(手动内存回收)/ 82-83(idleMinutes 落库)/ 128-138(playback 优选写入)
+//   routes/api/settings.ts 手动内存回收 / idleMinutes 落库
 //   routes/api/pipeline.ts 36-38(设备回退列表)/ 51-53、56-59、62-63(PUT switches 的 flow + normalization)
 //   routes/api/users.ts   161-165、168-172、175-179(/v1/access/renderers 三种设备映射)
 //
@@ -38,7 +38,7 @@ vi.mock("../../src/services/ma/airplayDeviceView.js", async (io) => ({
 
 
 import { db, initDatabase, encryptPassword } from "../../src/db/index.js";
-import { users, plugins } from "../../src/db/schema.js";
+import { users } from "../../src/db/schema.js";
 import { eq } from "drizzle-orm";
 import { authMiddleware } from "../../src/middleware/auth.js";
 import { apiRoutes } from "../../src/routes/api/index.js";
@@ -144,38 +144,6 @@ describe("admin 内存设置", () => {
 
     // 恢复默认,避免影响同库后续用例
     await call("PUT", "/v1/admin/memory-settings", { heapLimitMB: 256 });
-  });
-});
-
-describe("playback 偏好写入(插件配置真源)", () => {
-  const ID = "core-play-preference";
-
-  it("PUT /v1/playback/settings:preferLocal 写进插件行 config,GET 回显", async () => {
-    // 契约:该端点仅为兼容旧调用方保留,真源是「播放优选」插件的 config.preferLocal。
-    // 所以断言要打在**插件行**上,而不是回应体 —— 回应体只是 success。
-    db.delete(plugins).where(eq(plugins.id, ID)).run();
-    db.insert(plugins).values({ id: ID, name: ID, enabled: 1, config: JSON.stringify({ preferLocal: false }) }).run();
-
-    const put = await call("PUT", "/v1/playback/settings", { preferLocal: true });
-    expect(put.status).toBe(200);
-    expect(put.body.success).toBe(true);
-
-    const row = db.select().from(plugins).where(eq(plugins.id, ID)).get() as any;
-    expect(JSON.parse(row.config).preferLocal).toBe(true);
-    // 合并写入:原有字段不能被整体覆盖丢失
-    expect(JSON.parse(row.config)).toMatchObject({ preferLocal: true });
-
-    const get = await call("GET", "/v1/playback/settings");
-    expect(get.body.preferLocal).toBe(true);
-  });
-
-  it("PUT /v1/playback/settings:插件行不存在时仍返回 success(不报错、不落库)", async () => {
-    // 契约:设置端点不能在插件被卸载后变成 500 —— 旧调用方会立刻炸。
-    db.delete(plugins).where(eq(plugins.id, ID)).run();
-    const put = await call("PUT", "/v1/playback/settings", { preferLocal: true });
-    expect(put.status).toBe(200);
-    expect(put.body.success).toBe(true);
-    expect(db.select().from(plugins).where(eq(plugins.id, ID)).get()).toBeUndefined();
   });
 });
 

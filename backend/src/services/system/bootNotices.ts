@@ -48,7 +48,7 @@ export function takeBootNotices(): BootNotice[] {
   }
   const out: BootNotice[] = [];
   for (const n of notices) {
-    // 限流/获取失败等临时上游状态只写日志,不在打开 MF 时弹窗(即使库里有遗留行也跳过)。
+    // 限流/获取失败等临时上游状态只写日志,不在打开 MF 时弹窗。
     if (isTransientPluginNoticeKey(n.key)) continue;
     const id = `${n.pluginId}:${n.key}`;
     if (delivered.has(id)) continue;

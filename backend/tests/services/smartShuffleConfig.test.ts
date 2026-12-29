@@ -18,7 +18,6 @@ import {
   onPluginDeclarationsChanged,
   normalizeSmartShufflePluginConfigForSave,
   smartShuffleResetConfig,
-  purgeLegacyRetentionSetting,
 } from "../../src/services/smartShuffle/config.js";
 import { smartShuffleApi } from "../../src/services/pluginAccess.js";
 
@@ -92,19 +91,6 @@ describe("全局窗口与保留期语义", () => {
     expect(smartShuffleApi().isEnabled()).toBe(false);
   });
 
-  it("purgeLegacyRetentionSetting 清理旧设置键并剔除 playlistOverrides 字段", () => {
-    setRawConfig({ defaultDays: 8, playlistOverrides: { "pl-daily-local": 30 }, baseUrl: "" });
-    sqlite.prepare("INSERT INTO settings (key, value, updated_at) VALUES ('app.playHistoryRetentionDays', '30', 'x')").run();
-    purgeLegacyRetentionSetting();
-    const legacy = sqlite.prepare("SELECT value FROM settings WHERE key = 'app.playHistoryRetentionDays'").get();
-    expect(legacy).toBeUndefined();
-    const row = sqlite.prepare("SELECT config FROM plugins WHERE name = ?").get(SMART_SHUFFLE_PLUGIN_ID) as any;
-    const cfg = JSON.parse(row.config);
-    expect(cfg.defaultDays).toBe(8);
-    expect(cfg.playlistOverrides).toBeUndefined();
-    expect(cfg.baseUrl).toBe("");
-  });
-
   it("歌单删除/插件声明变化不再影响窗口与保留期,只重算清理", () => {
     const r1 = onPlaylistRemoved("pl-ordinary-1");
     expect(r1.removedOverride).toBe(false);
@@ -116,25 +102,20 @@ describe("全局窗口与保留期语义", () => {
 });
 
 describe("管理员写配置校验", () => {
-  it("通用插件配置保存:校验 defaultDays、剔除 playlistOverrides、保留其它键", () => {
-    const existing = JSON.stringify({ defaultDays: 7, playlistOverrides: { "pl-daily-today": 12 }, baseUrl: "" });
+  it("通用插件配置保存:校验 defaultDays、保留其它键", () => {
+    const existing = JSON.stringify({ defaultDays: 7, baseUrl: "" });
     const keep = normalizeSmartShufflePluginConfigForSave(existing, { defaultDays: 5, baseUrl: "http://x" });
     expect(keep.ok).toBe(true);
     if (keep.ok) {
       expect(keep.config.defaultDays).toBe(5);
       expect(keep.config.baseUrl).toBe("http://x");
-      expect(keep.config.playlistOverrides).toBeUndefined();
     }
     const bad = normalizeSmartShufflePluginConfigForSave(existing, { defaultDays: 0 });
     expect(bad.ok).toBe(false);
-    // 旧客户端仍提交 playlistOverrides:忽略并从结果剔除
-    const legacy = normalizeSmartShufflePluginConfigForSave(existing, { playlistOverrides: { "pl-daily-roam": 9 } });
-    expect(legacy.ok).toBe(true);
-    if (legacy.ok) expect(legacy.config.playlistOverrides).toBeUndefined();
   });
 
-  it("reset-config 恢复默认 defaultDays=7 且不带覆盖表", () => {
-    const fresh = smartShuffleResetConfig(JSON.stringify({ defaultDays: 15, playlistOverrides: { "pl-daily-today": 10 } }));
+  it("reset-config 恢复默认 defaultDays=7", () => {
+    const fresh = smartShuffleResetConfig(JSON.stringify({ defaultDays: 15 }));
     expect(fresh).toEqual({ defaultDays: 7 });
   });
 });

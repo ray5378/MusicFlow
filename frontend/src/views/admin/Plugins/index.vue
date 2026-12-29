@@ -455,8 +455,8 @@ const purging = ref(false);
 const testResult = ref<any>(null);
 
 // ---- 歌词/封面按需获取(全局设置 + 批量补全) ----
-const lyricsSettings = reactive({ providerId: "", providerPriority: [] as string[], onDemand: true, persist: false });
-const coversSettings = reactive({ providerId: "", providerPriority: [] as string[], onDemand: true, persist: true });
+const lyricsSettings = reactive({ providerPriority: [] as string[], onDemand: true, persist: false });
+const coversSettings = reactive({ providerPriority: [] as string[], onDemand: true, persist: true });
 const lyricsBackfill = reactive({ running: false, total: 0, done: 0, ok: 0, fail: 0, skipped: 0 });
 const coversBackfill = reactive({ running: false, total: 0, done: 0, ok: 0, fail: 0, skipped: 0 });
 const savingMedia = ref(false);
@@ -1498,20 +1498,9 @@ async function purgeWebSongs() {
 async function loadMediaSettings() {
   try {
     const l = await api.get("/rest/api/v1/lyrics/settings");
-    if (l.data) {
-      Object.assign(lyricsSettings, l.data);
-      // 兼容旧后端(无 providerPriority 字段):旧 providerId 视作列表首项。
-      if (!Array.isArray(lyricsSettings.providerPriority)) {
-        lyricsSettings.providerPriority = l.data.providerId ? [l.data.providerId] : [];
-      }
-    }
+    if (l.data) Object.assign(lyricsSettings, l.data);
     const c = await api.get("/rest/api/v1/covers/settings");
-    if (c.data) {
-      Object.assign(coversSettings, c.data);
-      if (!Array.isArray(coversSettings.providerPriority)) {
-        coversSettings.providerPriority = c.data.providerId ? [c.data.providerId] : [];
-      }
-    }
+    if (c.data) Object.assign(coversSettings, c.data);
     // 播放来源优先级:与歌词/封面同一批次加载。
     const p = await api.get("/rest/api/v1/playback-sources/settings");
     if (Array.isArray(p.data?.priority)) streamSourcePriority.value = p.data.priority;
@@ -1524,10 +1513,8 @@ async function loadMediaSettings() {
 async function saveMediaSettings(kind: "lyrics" | "covers"): Promise<boolean> {
   const s = kind === "lyrics" ? lyricsSettings : coversSettings;
   try {
-    // providerPriority 为真源;providerId 同步为列表首项(后端也会据此覆写),兼容旧消费方。
     await api.put(`/rest/api/v1/${kind}/settings`, {
       providerPriority: s.providerPriority,
-      providerId: s.providerPriority[0] ?? "",
       onDemand: s.onDemand,
       persist: s.persist,
     });

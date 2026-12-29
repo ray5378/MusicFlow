@@ -44,8 +44,6 @@ beforeAll(() => {
   expect(ready).toBeTruthy();
   const shortReady = sqlite.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type='table' AND name='song_search_text'").get();
   expect(shortReady).toBeTruthy();
-  const marker = sqlite.prepare("SELECT value FROM settings WHERE key='db.song_search_text_v1'").get() as { value?: string } | undefined;
-  expect(marker?.value).toBe("1");
   const ins = sqlite.prepare(
     "INSERT INTO songs (id, title, artist, album, path, kind, created_at) VALUES (?, ?, ?, ?, ?, 'music', ?)",
   );

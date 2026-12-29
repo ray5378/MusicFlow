@@ -371,7 +371,6 @@ export async function importRecommendPlaylist(
     songCount: 0,
     duration: 0,
     syncEnabled: 0,
-    favorite: 0,
     sourcePlugin: null,
     pluginLogicalId: null,
     sourceUrl: recommendSourceUrl(providerId, info.id),
@@ -524,9 +523,14 @@ async function doSyncAllRecommendPlaylists(
   const importedForChannel = (source: string) => new Set(
     [...importedKeys].filter((k) => k.source === source).map((k) => k.id),
   );
+  const favoritedIds = new Set(
+    (sqlite.prepare("SELECT DISTINCT playlist_id FROM playlist_favorites").all() as Array<{ playlist_id?: string }>)
+      .map((r) => String(r.playlist_id || ""))
+      .filter(Boolean),
+  );
   for (const pl of old) {
     // 用户收藏的歌单不参与轮换删除:内容每天仍随同步更新,但不会被清理。
-    if (pl.favorite) continue;
+    if (favoritedIds.has(String(pl.id))) continue;
     const src = pl.sourcePlatform || "";
     if (emptyChannels.has(src)) continue; // couldn't refresh this channel → keep old
     if (failedChannels.has(src)) continue; // D29:该渠道本轮有导入失败 → 不清理其旧单

@@ -148,14 +148,17 @@ function seedOldPlaylist(id: string, opts: { favorite?: 0 | 1; platform?: string
   const platform = opts.platform ?? NETEASE;
   sqlite.prepare(
     `INSERT INTO playlists (id, name, owner_id, source_url, source_platform, external_id,
-       comment, favorite, song_count, created_at, updated_at)
-     VALUES (?,?,?,?,?,?,?,?,0,?,?)
-     ON CONFLICT(id) DO UPDATE SET source_url=excluded.source_url, favorite=excluded.favorite`,
+       comment, song_count, created_at, updated_at)
+     VALUES (?,?,?,?,?,?,?,0,?,?)
+     ON CONFLICT(id) DO UPDATE SET source_url=excluded.source_url`,
   ).run(
     id, `旧歌单 ${id}`, "u1", `${PREFIX}${id}`, platform, id,
-    "每日推荐歌单·" + platform, opts.favorite ?? 0,
+    "每日推荐歌单·" + platform,
     new Date().toISOString(), new Date().toISOString(),
   );
+  if (opts.favorite) {
+    sqlite.prepare("INSERT OR IGNORE INTO playlist_favorites (user_id, playlist_id) VALUES (?, ?)").run("u1", id);
+  }
 }
 
 beforeAll(() => {
@@ -171,6 +174,7 @@ beforeEach(() => {
   f.sleepBetweenBatch.mockImplementation(async () => {});
   f.cacheRemoteCover.mockResolvedValue(null);
   sqlite.prepare("DELETE FROM playlist_songs").run();
+  sqlite.prepare("DELETE FROM playlist_favorites").run();
   sqlite.prepare("DELETE FROM playlists").run();
 });
 

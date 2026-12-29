@@ -302,9 +302,7 @@ function formUrls(): string[] {
   return (form.value.urls || []).map((u: string) => String(u || "").trim()).filter(Boolean);
 }
 function hookUrls(n: any): string[] {
-  const arr = Array.isArray(n?.urls) ? n.urls.filter((u: string) => String(u || "").trim()) : [];
-  if (arr.length) return arr;
-  return n?.url ? [n.url] : [];
+  return Array.isArray(n?.urls) ? n.urls.filter((u: string) => String(u || "").trim()) : [];
 }
 function urlHost(u: string): string {
   try { return new URL(String(u)).host || String(u); } catch { return String(u || ""); }

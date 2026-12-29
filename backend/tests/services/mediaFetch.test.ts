@@ -1,7 +1,7 @@
 // 歌词/封面按需获取(媒体获取)端到端测试:
 //   - 全局设置读写(settings.ts)
 //   - 来源优先级 filterProvidersByPreference:列表非空严格按列表序;为空=全部启用;
-//     兼容旧单源 providerId(未命中回退全部)
+//     priority 为空 = 全部启用
 //   - fetchLrcForSong:本地/WebDAV 歌曲缺歌词 → lyricProvider 回退 + persist 落库为文件
 //   - 歌词落库新格式:songs.lyrics 存文件引用(online-lyrics/<id>.lrc),旧文本兼容
 //   - sidecar .lrc 优先(本地文件 / WebDAV URL)
@@ -130,43 +130,31 @@ describe("settings 全局键值读写", () => {
 describe("filterProvidersByPreference 来源优先级", () => {
   const list = [{ manifest: { id: "a" } }, { manifest: { id: "b" } }] as any;
 
-  it("列表与 providerId 皆空 → 返回全部(现状 first-match)", () => {
+  it("优先级列表为空 → 返回全部(现状 first-match)", () => {
     setSetting("lyrics.providerPriority", "");
-    setSetting("lyrics.providerId", "");
     expect(filterProvidersByPreference(list, "lyrics").length).toBe(2);
   });
 
   it("优先级列表非空 → 严格按列表顺序,未列出的不参与", () => {
     setSetting("lyrics.providerPriority", JSON.stringify(["b", "a"]));
-    setSetting("lyrics.providerId", "b");
     const r = filterProvidersByPreference(list, "lyrics");
     expect(r.map((p: any) => p.manifest.id)).toEqual(["b", "a"]);
     setSetting("lyrics.providerPriority", "");
-    setSetting("lyrics.providerId", "");
   });
 
-  it("兼容旧 providerId(无 priority)→ 视作单源首项(旧行为不丢)", () => {
+  it("旧 providerId 已移除：priority 为空时忽略它，返回全部", () => {
     setSetting("lyrics.providerPriority", "");
     setSetting("lyrics.providerId", "b");
     const r = filterProvidersByPreference(list, "lyrics");
-    expect(r.map((p: any) => p.manifest.id)).toEqual(["b"]);
-    setSetting("lyrics.providerId", "");
-  });
-
-  it("旧 providerId 指向已禁用/卸载插件 → 回退全部(旧行为,不因插件消失就没歌词)", () => {
-    setSetting("lyrics.providerPriority", "");
-    setSetting("lyrics.providerId", "not-installed");
-    expect(filterProvidersByPreference(list, "lyrics").length).toBe(2);
+    expect(r.map((p: any) => p.manifest.id)).toEqual(["a", "b"]);
     setSetting("lyrics.providerId", "");
   });
 
   it("优先级列表指向不存在/未启用插件 → 安全跳过该条,保留其余", () => {
     setSetting("lyrics.providerPriority", JSON.stringify(["ghost", "a"]));
-    setSetting("lyrics.providerId", "ghost");
     const r = filterProvidersByPreference(list, "lyrics");
     expect(r.map((p: any) => p.manifest.id)).toEqual(["a"]);
     setSetting("lyrics.providerPriority", "");
-    setSetting("lyrics.providerId", "");
   });
 });
 
@@ -176,7 +164,7 @@ describe("lyrics:本地歌曲缺歌词 → provider 回退 + persist 落库为�
     setSetting("lyrics.persist", "true");
     // 显式选 fake-lyrics:shuffle 时其他 provider(fake-lyr-wd 等)可能已先注册,
     // first-match 模式下不指定会拿到它们(曾见 [00:00.00]provider)。
-    setSetting("lyrics.providerId", "fake-lyrics");
+    setSetting("lyrics.providerPriority", JSON.stringify(["fake-lyrics"]));
     db.insert(songs).values({
       id: "lg1", title: "Song One", artist: "Artist", path: "l:src:/tmp/nonexist-1.mp3",
       type: "local", suffix: "mp3", duration: 100,
@@ -211,7 +199,7 @@ describe("lyrics:本地歌曲缺歌词 → provider 回退 + persist 落库为�
     });
     setSetting("lyrics.onDemand", "true");
     setSetting("lyrics.persist", "false");
-    setSetting("lyrics.providerId", "fake-lyrics-cache");
+    setSetting("lyrics.providerPriority", JSON.stringify(["fake-lyrics-cache"]));
     db.insert(songs).values({
       id: "lg-cache", title: "Cache", artist: "A", path: "l:src:/tmp/cache.mp3",
       type: "local", suffix: "mp3",
@@ -224,7 +212,7 @@ describe("lyrics:本地歌曲缺歌词 → provider 回退 + persist 落库为�
     const second = await fetchLrcForSong({ id: "lg-cache", path: "l:src:/tmp/cache.mp3", title: "Cache", artist: "A", type: "local" });
     expect(second).toContain("cached-v1");
     expect(calls).toBe(1); // provider 只被调一次,第二次纯缓存
-    setSetting("lyrics.providerId", "");
+    setSetting("lyrics.providerPriority", "");
   });
 
   it("本地 sidecar .lrc 优先于 provider(存在时不再访问插件)", async () => {
@@ -232,7 +220,7 @@ describe("lyrics:本地歌曲缺歌词 → provider 回退 + persist 落库为�
     enablePlugin("fake-lyrics-2", ["lyricProvider"], {
       searchLyrics: async () => { calls++; return { lrc: "[00:00.00]provider" }; },
     });
-    setSetting("lyrics.providerId", "fake-lyrics-2");
+    setSetting("lyrics.providerPriority", JSON.stringify(["fake-lyrics-2"]));
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mf-lrc-"));
     const audio = path.join(dir, "side.mp3");
     fs.writeFileSync(audio, "x");
@@ -244,7 +232,7 @@ describe("lyrics:本地歌曲缺歌词 → provider 回退 + persist 落库为�
     const lrc = await fetchLrcForSong({ id: "lg3", path: `l:src:${audio}`, title: "Sidecar", artist: "A", type: "local" });
     expect(lrc).toBe(L3("[00:00.00]local sidecar"));
     expect(calls).toBe(0); // sidecar 命中,不访问 provider
-    setSetting("lyrics.providerId", "");
+    setSetting("lyrics.providerPriority", "");
     fs.rmSync(dir, { recursive: true, force: true });
   });
 
@@ -269,7 +257,7 @@ describe("lyrics:本地歌曲缺歌词 → provider 回退 + persist 落库为�
     });
     setSetting("lyrics.onDemand", "true");
     setSetting("lyrics.persist", "false"); // B 关 = 只用 A
-    setSetting("lyrics.providerId", "fake-lyrics-aonly");
+    setSetting("lyrics.providerPriority", JSON.stringify(["fake-lyrics-aonly"]));
     db.insert(songs).values({
       id: "lg-aonly", title: "A Only", artist: "A", path: "l:src:/tmp/aonly.mp3",
       type: "local", suffix: "mp3",
@@ -280,7 +268,7 @@ describe("lyrics:本地歌曲缺歌词 → provider 回退 + persist 落库为�
     const row = sqlite.prepare("SELECT lyrics FROM songs WHERE id = ?").get("lg-aonly") as any;
     expect(row.lyrics).toBeNull();
     expect(readLyricFile("lg-aonly.lrc")).toBeNull();
-    setSetting("lyrics.providerId", "");
+    setSetting("lyrics.providerPriority", "");
   });
 
   it("插件未启用(hasLyricProvider=false)时不获取 —— 1.7.4 用户失败根因场景", async () => {
@@ -300,16 +288,16 @@ describe("lyrics:本地歌曲缺歌词 → provider 回退 + persist 落库为�
     enableAllByCap("lyricProvider");
   });
 
-  it("searchLyrics 独立选源:设置 providerId 后只查选中插件", async () => {
+  it("searchLyrics 独立选源:设置 providerPriority 后只查选中插件", async () => {
     let callsA = 0, callsB = 0;
     enablePlugin("fake-lyr-a", ["lyricProvider"], { searchLyrics: async () => { callsA++; return { lrc: L3("[00:00.00]A") }; } });
     enablePlugin("fake-lyr-b", ["lyricProvider"], { searchLyrics: async () => { callsB++; return { lrc: L3("[00:00.00]B") }; } });
-    setSetting("lyrics.providerId", "fake-lyr-b");
+    setSetting("lyrics.providerPriority", JSON.stringify(["fake-lyr-b"]));
     const r = await searchLyrics({ title: "x", artist: "y" });
     expect(r).toContain("B");
     expect(callsA).toBe(0);
     expect(callsB).toBe(1);
-    setSetting("lyrics.providerId", "");
+    setSetting("lyrics.providerPriority", "");
   });
 });
 
@@ -327,7 +315,7 @@ describe("lyrics:WebDAV 歌曲(w: 路径)完整链路", () => {
     enablePlugin("fake-lyr-wd", ["lyricProvider"], {
       searchLyrics: async () => { calls++; return { lrc: "[00:00.00]provider" }; },
     });
-    setSetting("lyrics.providerId", "fake-lyr-wd");
+    setSetting("lyrics.providerPriority", JSON.stringify(["fake-lyr-wd"]));
     // path = w:<sourceId>:<绝对路径>,sidecar 与该文件同目录
     db.insert(songs).values({
       id: "wd1", title: "WebDAV OK", artist: "A",
@@ -336,7 +324,7 @@ describe("lyrics:WebDAV 歌曲(w: 路径)完整链路", () => {
     const lrc = await fetchLrcForSong({ id: "wd1", path: "w:wdav:/dav/ok.mp3", title: "WebDAV OK", artist: "A", type: "local" });
     expect(lrc).toBe(L3("[00:00.00]webdav sidecar lyric"));
     expect(calls).toBe(0);
-    setSetting("lyrics.providerId", "");
+    setSetting("lyrics.providerPriority", "");
   });
 
   it("WebDAV 无 sidecar(404) → provider 获取 + persist 落库为文件", async () => {
@@ -347,7 +335,7 @@ describe("lyrics:WebDAV 歌曲(w: 路径)完整链路", () => {
     });
     setSetting("lyrics.onDemand", "true");
     setSetting("lyrics.persist", "true");
-    setSetting("lyrics.providerId", "fake-lyr-wd");
+    setSetting("lyrics.providerPriority", JSON.stringify(["fake-lyr-wd"]));
     db.insert(songs).values({
       id: "wd2", title: "WebDAV No Sidecar", artist: "A",
       path: "w:wdav:/dav/nosidecar.mp3", type: "local", suffix: "mp3",
@@ -357,7 +345,7 @@ describe("lyrics:WebDAV 歌曲(w: 路径)完整链路", () => {
     const row = sqlite.prepare("SELECT lyrics FROM songs WHERE id = ?").get("wd2") as any;
     expect(row.lyrics).toBe("wd2.lrc");
     expect(readLyricFile("wd2.lrc")).toContain("provider");
-    setSetting("lyrics.providerId", "");
+    setSetting("lyrics.providerPriority", "");
   });
 
   it("WebDAV 其他目录 sidecar 也能命中(路径正确拼接)", async () => {
@@ -392,7 +380,7 @@ describe("covers:按需下载 + persist + 防风暴", () => {
   it("本地歌曲无封面 → 下载缓存成本地文件并写回 cover_art(B 默认开)", async () => {
     setSetting("cover.onDemand", "true");
     setSetting("cover.persist", "true");
-    setSetting("cover.providerId", "fake-cover");
+    setSetting("cover.providerPriority", JSON.stringify(["fake-cover"]));
     db.insert(songs).values({
       id: "cv1", title: "No Cover", artist: "A", path: "l:src:/tmp/nc.mp3",
       type: "local", suffix: "mp3",
@@ -405,7 +393,7 @@ describe("covers:按需下载 + persist + 防风暴", () => {
   });
 
   it("WebDAV 歌曲无封面 → 同样经 provider 获取并落库", async () => {
-    setSetting("cover.providerId", "fake-cover");
+    setSetting("cover.providerPriority", JSON.stringify(["fake-cover"]));
     clearCoverAttempt("cv5");
     db.insert(songs).values({
       id: "cv5", title: "WebDAV Cover", artist: "A", path: "w:wdav:/dav/cv5.mp3",
@@ -415,13 +403,13 @@ describe("covers:按需下载 + persist + 防风暴", () => {
     expect(ref).toBe("cv5.jpg");
     const row = sqlite.prepare("SELECT cover_art FROM songs WHERE id = ?").get("cv5") as any;
     expect(row.cover_art).toBe("cv5.jpg");
-    setSetting("cover.providerId", "");
+    setSetting("cover.providerPriority", "");
   });
 
   it("防风暴:失败后 TTL 内不重复触发 provider", async () => {
     let calls = 0;
     enablePlugin("fake-cover-fail", ["coverProvider"], { searchCover: async () => { calls++; return null; } });
-    setSetting("cover.providerId", "fake-cover-fail");
+    setSetting("cover.providerPriority", JSON.stringify(["fake-cover-fail"]));
     clearCoverAttempt("cv2");
     db.insert(songs).values({
       id: "cv2", title: "Fail Cover", artist: "A", path: "l:src:/tmp/fc.mp3",
@@ -430,7 +418,7 @@ describe("covers:按需下载 + persist + 防风暴", () => {
     await fetchCoverForSong({ id: "cv2", title: "Fail Cover", artist: "A" });
     await fetchCoverForSong({ id: "cv2", title: "Fail Cover", artist: "A" });
     expect(calls).toBe(1);
-    setSetting("cover.providerId", "");
+    setSetting("cover.providerPriority", "");
     clearCoverAttempt("cv2");
   });
 
@@ -438,7 +426,7 @@ describe("covers:按需下载 + persist + 防风暴", () => {
     let calls = 0;
     enablePlugin("fake-cover-off", ["coverProvider"], { searchCover: async () => { calls++; return { url: "http://x/c.jpg" }; } });
     setSetting("cover.onDemand", "false");
-    setSetting("cover.providerId", "fake-cover-off");
+    setSetting("cover.providerPriority", JSON.stringify(["fake-cover-off"]));
     clearCoverAttempt("cv4");
     db.insert(songs).values({
       id: "cv4", title: "Off Cover", artist: "A", path: "l:src:/tmp/oc.mp3",
@@ -448,13 +436,13 @@ describe("covers:按需下载 + persist + 防风暴", () => {
     expect(ref).toBeNull();
     expect(calls).toBe(0);
     setSetting("cover.onDemand", "true");
-    setSetting("cover.providerId", "");
+    setSetting("cover.providerPriority", "");
   });
 
   it("只用 A(B 关):能下载封面文件返回 ref,但 cover_art 不落库", async () => {
     setSetting("cover.onDemand", "true");
     setSetting("cover.persist", "false"); // B 关 = 只用 A
-    setSetting("cover.providerId", "fake-cover");
+    setSetting("cover.providerPriority", JSON.stringify(["fake-cover"]));
     clearCoverAttempt("cv6");
     db.insert(songs).values({
       id: "cv6", title: "Cover A Only", artist: "A", path: "l:src:/tmp/ao.mp3",
@@ -467,7 +455,7 @@ describe("covers:按需下载 + persist + 防风暴", () => {
     const row = sqlite.prepare("SELECT cover_art FROM songs WHERE id = ?").get("cv6") as any;
     expect(row.cover_art).toBeNull();
     setSetting("cover.persist", "true");
-    setSetting("cover.providerId", "");
+    setSetting("cover.providerPriority", "");
   });
 });
 
@@ -485,7 +473,7 @@ describe("backfill:歌词/封面批量补全", () => {
   it("缺歌词的本地歌曲经 provider 补全并落库为文件引用", async () => {
     setSetting("lyrics.onDemand", "true");
     setSetting("lyrics.persist", "true");
-    setSetting("lyrics.providerId", "fake-lyrics");
+    setSetting("lyrics.providerPriority", JSON.stringify(["fake-lyrics"]));
     db.insert(songs).values({
       id: "bf1", title: "Backfill", artist: "A", path: "l:src:/tmp/bf.mp3",
       type: "local", suffix: "mp3",
@@ -501,13 +489,13 @@ describe("backfill:歌词/封面批量补全", () => {
     const row = sqlite.prepare("SELECT lyrics FROM songs WHERE id = ?").get("bf1") as any;
     expect(row.lyrics).toBe("bf1.lrc");
     expect(readLyricFile("bf1.lrc")).toContain("hello from provider");
-    setSetting("lyrics.providerId", "");
+    setSetting("lyrics.providerPriority", "");
   });
 
   it("缺封面的 WebDAV 歌曲批量补全", async () => {
     setSetting("cover.onDemand", "true");
     setSetting("cover.persist", "true");
-    setSetting("cover.providerId", "fake-cover");
+    setSetting("cover.providerPriority", JSON.stringify(["fake-cover"]));
     db.insert(songs).values({
       id: "bf2", title: "Backfill Cover", artist: "A", path: "w:wdav:/dav/bf2.mp3",
       type: "local", suffix: "mp3",
@@ -521,6 +509,6 @@ describe("backfill:歌词/封面批量补全", () => {
     expect(job.ok).toBeGreaterThanOrEqual(1);
     const row = sqlite.prepare("SELECT cover_art FROM songs WHERE id = ?").get("bf2") as any;
     expect(row.cover_art).toBe("bf2.jpg");
-    setSetting("cover.providerId", "");
+    setSetting("cover.providerPriority", "");
   });
 });

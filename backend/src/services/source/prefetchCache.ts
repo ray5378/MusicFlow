@@ -93,7 +93,7 @@ const MB = 1024 * 1024;
 
 // ---------------- 配置（模块常量 = **文档默认值**；运行时一律读内置插件 core-prefetch 配置） ----------------
 // 全部可调项归口内置插件 `core-prefetch`（configSchema 即 UI 表单，即存即生效，见
-// prefetchConfig.ts）。旧 settings 表键 `prefetch.settings` 只在升级时一次性迁移。
+// prefetchConfig.ts）。
 // 下面的常量只作默认值与文档，热路径读 getPrefetchSettings()（插件配置缓存，成本可忽略）。
 
 /** 向前预取几首。1 = 只预取下一首（2026-12-27 用户拍板默认改回 2）。 */
@@ -149,8 +149,7 @@ function prefetchMaxFileBytes(): number {
 // 配置在 services/contentJudge/config.ts(getPluginConfig("core-content-judge"))。
 // 下面的 getter 只是把秒换算成本模块使用的毫秒。模块常量降级为**文档默认值**。
 
-// 2026-12-23:预取任务总宽限改读 Web「媒体获取」页新设置 prefetchGraceSec(默认 120s);
-// 旧 core-prefetch.deadlineSec 不再作为独立等待口径(仅保留兼容字段,不参与本模块等待)。
+// 2026-12-23:预取任务总宽限读 Web「媒体获取」页设置 prefetchGraceSec(默认 120s)。
 function prefetchGraceMs(): number {
   return getPrefetchGraceMs();
 }

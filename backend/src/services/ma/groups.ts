@@ -40,8 +40,8 @@ interface MaGroupMapping {
   name: string;
   members: string[];
   /** 与 members 一一对应的 MusicFlow 成员 id：删除只认「用户改组」，
-   *  设备离线/MA 暂时不可见绝不自动删（旧映射没有该字段）。 */
-  pairs?: { memberId: string; maPlayerId: string }[];
+   *  设备离线/MA 暂时不可见绝不自动删。 */
+  pairs: { memberId: string; maPlayerId: string }[];
   volume: number;
 }
 
@@ -60,7 +60,7 @@ function loadMapping(groupId: string): MaGroupMapping | null {
           .filter((p): p is { memberId: string; maPlayerId: string } =>
             !!p && typeof p.memberId === "string" && typeof p.maPlayerId === "string")
           .map((p) => ({ memberId: p.memberId, maPlayerId: p.maPlayerId }))
-      : undefined;
+      : [];
     return {
       playerId: parsed.playerId,
       name: typeof parsed.name === "string" ? parsed.name : "",
@@ -283,9 +283,8 @@ async function ensureMaGroupPlayerInner(groupId: string): Promise<string> {
     // 都属于设备状态变化，**不能**动 MA 组的成员（否则组会在成员掉线/回归时反复变更）。
     const wantedMemberIds = new Set(group.memberIds);
     const remove = saved.pairs
-      ? saved.pairs.filter((p) => !wantedMemberIds.has(p.memberId)).map((p) => p.maPlayerId)
-      : // 旧映射没有 pairs：按老口径对一次账，本次保存后即写入 pairs（一次性迁移）。
-        saved.members.filter((id) => !desired.includes(id));
+      .filter((p) => !wantedMemberIds.has(p.memberId))
+      .map((p) => p.maPlayerId);
     if (add.length > 0 || remove.length > 0) {
       await client.command("players/cmd/set_members", {
         target_player: saved.playerId,

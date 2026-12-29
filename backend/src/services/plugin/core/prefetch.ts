@@ -6,11 +6,9 @@
 //
 // 内容确定性判官已抽离为独立内置插件 core-content-judge（见 core/contentJudge.ts）：
 // 判官开关、时长/码率阈值、最小文件、起播前预检等待全部归该插件配置；
-// 旧 core-prefetch 里的判官字段由 builtins.ts 一次性迁移过去。
 //
 // 2026-12-20 用户拍板:原「插件管理 → 媒体获取」页手写的预取/判官卡片整张搬进
-// 本插件，旧 settings 表键 prefetch.settings 升级时一次性迁移进本插件配置
-// (见 builtins.ts migrateLegacyPrefetchSettings);之后配置真源只有 plugins 表本行 config。
+// 本插件，配置真源只有 plugins 表本行 config。
 import type { PluginManifest } from "../../../plugins/types.js";
 
 export const PREFETCH_PLUGIN_ID = "core-prefetch";

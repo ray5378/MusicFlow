@@ -5,8 +5,7 @@ import "../plugins/_env.js";
 //
 // 既有 dailyRecommendRoutesContract.test.ts 用的是**假 sqlite**,它只能证明「这一次
 // PUT 写了什么值」;本文件改用**真实 sqlite**(每个测试文件独立 DATA_DIR),因此能
-// 证明 PUT 写进去的东西,GET 真能读回来 —— 也就是新旧两套口径(hour 整点 / time
-// HH:MM)在**同一次请求-响应闭环**里是否自洽。
+// 证明 PUT 写进去的东西,GET 真能读回来 —— 在**同一次请求-响应闭环**里自洽。
 //
 // 为什么值得单独钉:每日推荐的开关与时刻是三端(Web / 客户端 / HA)都会展示的
 // 「系统设置」项。用户改完设置回头看,看到的值必须就是他刚设的值;否则「我明明
@@ -72,12 +71,12 @@ describe("每日推荐配置:PUT 写入 ↔ GET 回读同源", () => {
     expect((await json(await send("GET", "/v1/daily-recommend"))).enabled).toBe(false);
   });
 
-  it("旧客户端口径:PUT hour=7 → GET 的 hour 与 time 同时是 07:00(两个字段不自相矛盾)", async () => {
-    await send("PUT", "/v1/daily-recommend/config", { hour: 7 });
+  it("PUT time=07:00 → GET 回读 time 为 07:00（hour 字段已移除，不再返回）", async () => {
+    await send("PUT", "/v1/daily-recommend/config", { time: "07:00" });
 
     const b = await json(await send("GET", "/v1/daily-recommend"));
-    expect(b.hour).toBe(7);
     expect(b.time).toBe("07:00");
+    expect("hour" in b).toBe(false);
   });
 
   it("新客户端口径:PUT time=09:30 → GET 的 time 回读为 09:30(分钟级生效,不再被整点吞掉)", async () => {

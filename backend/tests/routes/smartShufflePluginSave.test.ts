@@ -96,10 +96,9 @@ describe("智能随机配置唯一入口:插件配置保存/恢复默认", () =>
   });
 
   it("管理员保存配置:调大直接成功;调小未确认 409 不落库,confirm:true 后落库并立即清理历史", async () => {
-    const up = await req("PUT", PLUGIN_PATH, "alice", { config: { defaultDays: 30, playlistOverrides: { "pl-daily-local": 3 } } });
+    const up = await req("PUT", PLUGIN_PATH, "alice", { config: { defaultDays: 30 } });
     expect(up.status, up.text).toBe(200);
     expect(readConfig().defaultDays).toBe(30);
-    expect(readConfig().playlistOverrides).toBeUndefined();
 
     seedHistoryWithOld();
     expect(historyCount("u-admin")).toBe(2);

@@ -376,16 +376,9 @@ export const SCRAPE_JOB_ID = "default";
 export const setLyricsCoversSettings = async (c: Context, prefix: "lyrics" | "cover") => {
   const body = await c.req.json().catch(() => ({}));
   if (Array.isArray(body.providerPriority)) {
-    // 新协议:写入有序优先级列表,并把 providerId 同步成列表首项(兼容仍在读
-    // providerId 的旧消费方);列表为空 → providerId 写空串(= 自动)。
+    // 有序优先级列表;列表为空 = 自动(全部启用 provider,注册顺序)。
     const priority = normalizeProviderPriority(body.providerPriority);
     setSetting(`${prefix}.providerPriority`, JSON.stringify(priority));
-    setSetting(`${prefix}.providerId`, priority[0] ?? "");
-  } else {
-    // 旧协议(不带 providerPriority):保持原行为 —— 字符串直接存;
-    // 清空(el-select clearable → undefined/null)→ 存空串(=自动)。
-    if (typeof body.providerId === "string") setSetting(`${prefix}.providerId`, body.providerId);
-    else if (body.providerId === undefined || body.providerId === null) setSetting(`${prefix}.providerId`, "");
   }
   if (typeof body.onDemand === "boolean") setSetting(`${prefix}.onDemand`, body.onDemand ? "true" : "false");
   if (typeof body.persist === "boolean") setSetting(`${prefix}.persist`, body.persist ? "true" : "false");

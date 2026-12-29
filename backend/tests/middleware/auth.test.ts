@@ -8,7 +8,7 @@ import { db } from "../../src/db/index.js";
 import { users } from "../../src/db/schema.js";
 import { eq } from "drizzle-orm";
 import { authMiddleware, invalidateAuthCaches } from "../../src/middleware/auth.js";
-import { generateToken, hashApiKey } from "../../src/utils/auth.js";
+import { generateToken } from "../../src/utils/auth.js";
 
 function makeApp() {
   const app = new Hono();
@@ -52,7 +52,7 @@ function sqliteClean() {
 describe("鉴权缓存: apiKey 索引", () => {
   it("X-API-Key 命中索引并返回用户", async () => {
     const apiKey = `mf_${uuidv4().replace(/-/g, "")}`;
-    insertUser({ apiKey, apiKeyHash: hashApiKey(apiKey), apiKeyExpiresAt: null });
+    insertUser({ apiKey, apiKeyExpiresAt: null });
     invalidateAuthCaches(); // 确保索引重建看到新行
 
     const app = makeApp();
@@ -71,38 +71,27 @@ describe("鉴权缓存: apiKey 索引", () => {
 
   it("撤销(删 apiKey + invalidate)后立即失效 → 401", async () => {
     const apiKey = `mf_${uuidv4().replace(/-/g, "")}`;
-    const id = insertUser({ apiKey, apiKeyHash: hashApiKey(apiKey), apiKeyExpiresAt: null });
+    const id = insertUser({ apiKey, apiKeyExpiresAt: null });
     invalidateAuthCaches();
 
     const app = makeApp();
     expect((await app.request("/ping", { headers: { "X-API-Key": apiKey } })).status).toBe(200);
 
     // 撤销:清 apiKey + hash,并失效缓存(与 api/index.ts 写侧一致)
-    db.update(users).set({ apiKey: null, apiKeyHash: null, apiKeyExpiresAt: null }).where(eq(users.id, id)).run();
+    db.update(users).set({ apiKey: null, apiKeyExpiresAt: null }).where(eq(users.id, id)).run();
     invalidateAuthCaches();
     expect((await app.request("/ping", { headers: { "X-API-Key": apiKey } })).status).toBe(401);
   });
 
   it("过期 apiKey → 401", async () => {
     const apiKey = `mf_${uuidv4().replace(/-/g, "")}`;
-    insertUser({ apiKey, apiKeyHash: hashApiKey(apiKey), apiKeyExpiresAt: new Date(Date.now() - 1000).toISOString() });
+    insertUser({ apiKey, apiKeyExpiresAt: new Date(Date.now() - 1000).toISOString() });
     invalidateAuthCaches();
 
     const app = makeApp();
     expect((await app.request("/ping", { headers: { "X-API-Key": apiKey } })).status).toBe(401);
   });
 
-  it("存量用户(有明文无 hash)构建索引时自愈回填 apiKeyHash", async () => {
-    const apiKey = `mf_${uuidv4().replace(/-/g, "")}`;
-    insertUser({ apiKey, apiKeyHash: null, apiKeyExpiresAt: null }); // 模拟存量
-    invalidateAuthCaches();
-
-    const app = makeApp();
-    expect((await app.request("/ping", { headers: { "X-API-Key": apiKey } })).status).toBe(200);
-    // 回填已写库
-    const row = db.select().from(users).where(eq(users.apiKey, apiKey)).get();
-    expect(row?.apiKeyHash).toBe(hashApiKey(apiKey));
-  });
 });
 
 describe("鉴权缓存: JWT Bearer", () => {

@@ -18,7 +18,6 @@ import { SCHEDULE_FIELDS } from "./scheduleFields.js";
 import { smartShuffleApi } from "../pluginAccess.js";
 import { getEffectiveWindowDays } from "../smartShuffle/config.js";
 import { toLogicalPlaylistId } from "../smartShuffle/identity.js";
-import { migrateLegacySharedFixedRows } from "../smartShuffle/legacyMigration.js";
 import {
   listActiveUserIds,
   localDateStr,
@@ -565,9 +564,9 @@ export async function generateLocalForUser(
         sqlite
           .prepare(
             `INSERT INTO playlists (id, name, owner_id, is_public, comment, cover_art,
-               source_url, source_platform, source_plugin, external_id, sync_enabled, favorite,
+               source_url, source_platform, source_plugin, external_id, sync_enabled,
                plugin_logical_id, kind, created_at, updated_at)
-             VALUES (?, ?, ?, 0, ?, ?, NULL, '', NULL, NULL, 0, 0, ?, 'music', ?, ?)`,
+             VALUES (?, ?, ?, 0, ?, ?, NULL, '', NULL, NULL, 0, ?, 'music', ?, ?)`,
           )
           .run(physicalId, NAME_LOCAL, uid, comment, null, logicalId, now, now);
       } else {
@@ -575,7 +574,7 @@ export async function generateLocalForUser(
           .prepare(
             `UPDATE playlists SET name = ?, owner_id = ?, is_public = 0, comment = ?, cover_art = ?,
                source_url = NULL, source_platform = '', source_plugin = NULL, external_id = NULL,
-               sync_enabled = 0, favorite = 0, plugin_logical_id = ?, kind = 'music', updated_at = ?
+               sync_enabled = 0, plugin_logical_id = ?, kind = 'music', updated_at = ?
              WHERE id = ?`,
           )
           .run(NAME_LOCAL, uid, comment, null, logicalId, now, physicalId);
@@ -668,7 +667,6 @@ export async function generateLocalDailyPlaylist(
 // Top-level entry for the scheduler. Never throws.
 export async function runLocalDailyRecommendJob(opts?: { force?: boolean; seedSalt?: number }): Promise<LocalRecommendResult | null> {
   try {
-    migrateLegacySharedFixedRows();
     return await generateLocalDailyPlaylist(new Date(), opts);
   } catch (e: any) {
     log.error("error", { err: e?.message || e });

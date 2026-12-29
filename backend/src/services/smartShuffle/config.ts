@@ -9,11 +9,9 @@
 //   - 唯一入口为插件配置保存/恢复默认(通用插件路由),不再有独立设置接口;
 //   - 调小 defaultDays 会立即清理更早历史(未带 confirm:true 时路由层返回 409);
 //   - 读配置/推导保留期不受插件停用影响(直接读 plugins 行,不走 getPluginConfig,
-//     因为后者在停用时返回 null);
-//   - 历史遗留的 playlistOverrides 字段读时忽略,写配置时自动剔除。
+//     因为后者在停用时返回 null)。
 
 import { sqlite, cleanupPlayHistory } from "../../db/index.js";
-import { invalidatePluginCatalog } from "../../plugins/registry.js";
 import {
   SMART_SHUFFLE_PLUGIN_ID,
   SMART_SHUFFLE_DEFAULT_DAYS,
@@ -67,46 +65,6 @@ export function getEffectiveWindowDays(_playlistId: string): number {
   return getSmartShuffleConfigState().defaultDays;
 }
 
-/** 升级一次性清理旧设置键 app.playHistoryRetentionDays,并剔除已废弃的 playlistOverrides。 */
-export function purgeLegacyRetentionSetting(): void {
-  try {
-    const done = sqlite
-      .prepare("SELECT value FROM settings WHERE key = ?")
-      .get("db.smart_shuffle_legacy_retention_v1") as { value?: string } | undefined;
-    if (done?.value !== "1") {
-      sqlite.prepare("DELETE FROM settings WHERE key = ?").run("app.playHistoryRetentionDays");
-      sqlite
-        .prepare(
-          "INSERT INTO settings (key, value, updated_at) VALUES (?, '1', ?) ON CONFLICT(key) DO UPDATE SET value = '1', updated_at = excluded.updated_at",
-        )
-        .run("db.smart_shuffle_legacy_retention_v1", new Date().toISOString());
-    }
-  } catch {
-    /* 无 settings 表(极简单测):忽略 */
-  }
-  try {
-    const row = sqlite
-      .prepare("SELECT config FROM plugins WHERE name = ?")
-      .get(SMART_SHUFFLE_PLUGIN_ID) as { config: string | null } | undefined;
-    if (!row?.config) return;
-    let cfg: any = null;
-    try {
-      cfg = JSON.parse(row.config);
-    } catch {
-      cfg = null;
-    }
-    if (!cfg || typeof cfg !== "object" || Array.isArray(cfg)) return;
-    if (!Object.prototype.hasOwnProperty.call(cfg, "playlistOverrides")) return;
-    delete cfg.playlistOverrides;
-    sqlite
-      .prepare("UPDATE plugins SET config = ?, updated_at = ? WHERE name = ?")
-      .run(JSON.stringify(cfg), new Date().toISOString(), SMART_SHUFFLE_PLUGIN_ID);
-    invalidatePluginCatalog();
-  } catch {
-    /* 无 plugins 表(极简单测):忽略 */
-  }
-}
-
 /** 播放历史保留期 = 全局默认窗口天数。 */
 export function getRetentionDays(): number {
   return clampDays(getSmartShuffleConfigState().defaultDays);
@@ -115,7 +73,6 @@ export function getRetentionDays(): number {
 /**
  * 通用 PUT /v1/plugins/:id 与 reset-config 的配置合并:
  *  - defaultDays 严格校验 ≥1(否则报错);
- *  - 历史遗留的 playlistOverrides 一律忽略并从保存结果中剔除;
  *  - 保留其它已知/未知子键(如未来扩展)。
  */
 export function normalizeSmartShufflePluginConfigForSave(
@@ -130,7 +87,6 @@ export function normalizeSmartShufflePluginConfigForSave(
     base = {};
   }
   const next: Record<string, any> = { ...base };
-  delete next.playlistOverrides;
   if (incoming && typeof incoming === "object" && !Array.isArray(incoming)) {
     if (incoming.defaultDays !== undefined) {
       const d = parseDaysValue(incoming.defaultDays);
@@ -140,7 +96,7 @@ export function normalizeSmartShufflePluginConfigForSave(
       next.defaultDays = SMART_SHUFFLE_DEFAULT_DAYS;
     }
     for (const [k, v] of Object.entries(incoming)) {
-      if (k === "defaultDays" || k === "playlistOverrides") continue;
+      if (k === "defaultDays") continue;
       next[k] = v;
     }
   } else if (next.defaultDays === undefined) {

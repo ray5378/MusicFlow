@@ -13,7 +13,6 @@
 //   · 索引表不存在或未就绪（例如极简测试未走 initDatabase）—— 回退不影响正确性。
 import { sql, type SQL } from "drizzle-orm";
 import { sqlite } from "../db/index.js";
-import { SONG_SEARCH_TEXT_MARKER } from "../db/songSearchText.js";
 
 let ftsAvailable: boolean | null = null;
 let searchTextAvailable: boolean | null = null;
@@ -33,8 +32,7 @@ function songSearchTextAvailable(): boolean {
   if (searchTextAvailable !== null) return searchTextAvailable;
   try {
     const table = sqlite.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'song_search_text'").get() as { ok?: number } | undefined;
-    const marker = sqlite.prepare("SELECT value FROM settings WHERE key = ?").get(SONG_SEARCH_TEXT_MARKER) as { value?: string } | undefined;
-    searchTextAvailable = !!table?.ok && marker?.value === "1";
+    searchTextAvailable = !!table?.ok;
   } catch {
     searchTextAvailable = false;
   }

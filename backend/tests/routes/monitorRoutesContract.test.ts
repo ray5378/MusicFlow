@@ -38,9 +38,9 @@ describe("管理员权限", () => {
       expect((await req(userApp, p)).status).toBe(403);
     }
     expect((await req(userApp, "/v1/monitor/run", "POST")).status).toBe(403);
-    expect((await req(userApp, "/v1/notify-hooks", "POST", { url: "http://127.0.0.1:1/h" })).status).toBe(403);
-    expect((await req(userApp, "/v1/notify-hooks/test", "POST", { url: "http://127.0.0.1:1/h", targetId: "ma:backend" })).status).toBe(403);
-    expect((await req(userApp, "/v1/notify-hooks/test", "POST", { url: "http://127.0.0.1:1/h", targetId: "ma:backend", simulate: "ok" })).status).toBe(403);
+    expect((await req(userApp, "/v1/notify-hooks", "POST", { urls: ["http://127.0.0.1:1/h"] })).status).toBe(403);
+    expect((await req(userApp, "/v1/notify-hooks/test", "POST", { urls: ["http://127.0.0.1:1/h"], targetId: "ma:backend" })).status).toBe(403);
+    expect((await req(userApp, "/v1/notify-hooks/test", "POST", { urls: ["http://127.0.0.1:1/h"], targetId: "ma:backend", simulate: "ok" })).status).toBe(403);
   });
 
   it("旧 /v1/notify-hooks/devices 已下线返回 404", async () => {
@@ -76,7 +76,7 @@ describe("监控对象与状态接口", () => {
 describe("通知通道与测试连接", () => {
   it("订阅目标只校验格式,不做存在性校验;monitorEnabled 默认 0", async () => {
     const created = await req(adminApp, "/v1/notify-hooks", "POST", {
-      name: "HA", url: "http://127.0.0.1:9999/hook",
+      name: "HA", urls: ["http://127.0.0.1:9999/hook"],
       monitorTargets: ["ma-device:missing", "source:go-music-dl", "bad:1"],
     });
     expect(created.status).toBe(200);
@@ -87,7 +87,7 @@ describe("通知通道与测试连接", () => {
 
   it("MA 未连接时设备类测试不发假离线报文", async () => {
     const r = await req(adminApp, "/v1/notify-hooks/test", "POST", {
-      url: "http://127.0.0.1:9999/hook", targetId: "ma-devices:all",
+      urls: ["http://127.0.0.1:9999/hook"], targetId: "ma-devices:all",
     });
     expect(r.status).toBe(200);
     const d: any = await r.json();
@@ -98,12 +98,12 @@ describe("通知通道与测试连接", () => {
 
   it("模拟信号参数非法时返回 400/INVALID_PARAM", async () => {
     const badMode = await req(adminApp, "/v1/notify-hooks/test", "POST", {
-      url: "http://127.0.0.1:9999/hook", targetId: "ma:backend", simulate: "bad",
+      urls: ["http://127.0.0.1:9999/hook"], targetId: "ma:backend", simulate: "bad",
     });
     expect(badMode.status).toBe(400);
     expect((await badMode.json()).code).toBe("INVALID_PARAM");
     const badTarget = await req(adminApp, "/v1/notify-hooks/test", "POST", {
-      url: "http://127.0.0.1:9999/hook", targetId: "bad:1", simulate: "ok",
+      urls: ["http://127.0.0.1:9999/hook"], targetId: "bad:1", simulate: "ok",
     });
     expect(badTarget.status).toBe(400);
     expect((await badTarget.json()).code).toBe("INVALID_PARAM");

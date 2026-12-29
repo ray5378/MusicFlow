@@ -9,10 +9,6 @@ import { v4 as uuidv4 } from "uuid";
 import md5 from "md5";
 import { JWT_SECRET, getDataDir } from "../utils/env.js";
 import { createLogger, isBatchChildProcess } from "../utils/logger.js";
-import { ensureSongCountColumn } from "./songCountColumn.js";
-import { ensureStudyColumns } from "./studyColumns.js";
-import { ensureSmartShuffleColumns } from "./smartShuffleColumns.js";
-import { ensureNotifyMonitorColumns } from "./notifyMonitorColumns.js";
 import { ensureSongsFts } from "./songsFts.js";
 import { ensureSongSearchText } from "./songSearchText.js";
 import { TAG_MISSING_PREDICATE_SQL } from "./tagMissingSql.js";
@@ -111,7 +107,6 @@ export function initDatabase() {
       is_active INTEGER DEFAULT 1,
       email TEXT DEFAULT '',
       api_key TEXT,
-      api_key_hash TEXT,
       api_key_expires_at TEXT,
       must_change_password INTEGER DEFAULT 0,
       last_active_at TEXT,
@@ -225,7 +220,6 @@ export function initDatabase() {
       song_count INTEGER DEFAULT 0,
       duration INTEGER DEFAULT 0,
       sync_enabled INTEGER DEFAULT 0,
-      favorite INTEGER DEFAULT 0,
       source_plugin TEXT,
       -- 插件托管用户级副本的逻辑 id(非空即副本标记;普通歌单/旧共享行为 NULL)。
       plugin_logical_id TEXT,
@@ -298,8 +292,7 @@ export function initDatabase() {
     );
     CREATE INDEX IF NOT EXISTS idx_user_fav_artists_artist ON user_favorite_artists(artist_id);
 
-    -- 歌单收藏按用户隔离:谁收藏归谁。旧的 playlists.favorite 全局布尔列仅作
-    -- 迁移前的兼容快照,新收藏一律写这张表;列表接口按当前用户过滤。
+    -- 歌单收藏按用户隔离:谁收藏归谁;列表接口按当前用户过滤。
     CREATE TABLE IF NOT EXISTS playlist_favorites (
       user_id TEXT NOT NULL,
       playlist_id TEXT NOT NULL,
@@ -483,11 +476,8 @@ export function initDatabase() {
     CREATE INDEX IF NOT EXISTS idx_songs_title ON songs(title);
     -- 分区隔离引入 kind='music' 之后,单列 idx_songs_title 不再被优化器选用
     -- ("where kind=? order by title" 会退化成整表排序 + TEMP B-TREE)。
-    -- (kind,*) 复合索引统一放在下方 ensureStudyColumns 之后创建 —— songs.kind
-    -- 在老库由该步补列,提前建索引会 no such column 启动崩溃。
+    -- (kind,*) 复合索引统一放在下方索引段创建。
     -- 分区索引:音乐面列表/搜索恒带 kind='music';学习目录按 (源, 目录) 实时聚合。
-    -- 注意:kind/source_id/rel_dir 由 ensureStudyColumns 在老库启动时补列,
-    -- 索引必须在补列之后建(见下方 ensureStudyColumns 之后),否则老库启动即报 no such column。
     CREATE INDEX IF NOT EXISTS idx_albums_artist ON albums(artist_id);
     CREATE INDEX IF NOT EXISTS idx_artists_name ON artists(name);
     CREATE INDEX IF NOT EXISTS idx_albums_name ON albums(name);
@@ -719,14 +709,12 @@ export function initDatabase() {
       id TEXT PRIMARY KEY,
       owner_user_id TEXT NOT NULL DEFAULT '',
       name TEXT NOT NULL DEFAULT '',
-      url TEXT NOT NULL,
       urls_json TEXT NOT NULL DEFAULT '[]',
       headers_json TEXT NOT NULL DEFAULT '{}',
       ignore_tls INTEGER NOT NULL DEFAULT 0,
-      device_ids_json TEXT NOT NULL DEFAULT '[]',
-      repeat_max INTEGER NOT NULL DEFAULT 6,
       monitor_enabled INTEGER NOT NULL DEFAULT 0,
       monitor_targets_json TEXT NOT NULL DEFAULT '[]',
+      type TEXT NOT NULL DEFAULT 'webhook',
       enabled INTEGER NOT NULL DEFAULT 1,
       created_at TEXT DEFAULT '',
       updated_at TEXT DEFAULT ''
@@ -735,8 +723,6 @@ export function initDatabase() {
       id TEXT PRIMARY KEY,
       hook_id TEXT NOT NULL,
       url TEXT NOT NULL DEFAULT '',
-      device_id TEXT NOT NULL DEFAULT '',
-      device_name TEXT NOT NULL DEFAULT '',
       event TEXT NOT NULL DEFAULT '',
       ok INTEGER NOT NULL DEFAULT 0,
       status_code INTEGER NOT NULL DEFAULT 0,
@@ -933,26 +919,25 @@ export function initDatabase() {
     CREATE INDEX IF NOT EXISTS idx_artist_alias_sync_norm ON artist_alias_sync(norm);
   `);
 
-  // media_sources.song_count（每源已入库曲目数）：新库由上面的 CREATE TABLE 建好，
-  // 老库补列见 db/songCountColumn.ts。NULL = 尚未统计（老库升级 / 新建源），
-  // 列表接口会惰性算一次并回填，不需要启动时全量算。
-  ensureSongCountColumn(sqlite);
-  // 学习模块(songs/media_sources/playlists.kind + songs.source_id/rel_dir +
-  // study_progress)。新库由上面的 CREATE TABLE 建好,老库补列/补表逻辑在
-  // db/studyColumns.ts —— 与 song_count 同模式,本文件不放 ad-hoc 迁移语句。
-  ensureStudyColumns(sqlite);
-  // 智能随机 / 用户级插件歌单(2026-12-21):老库补列/补表/回填 last_active_at、
-  // 推荐池唯一键迁移、补索引;逻辑与 studyColumns 同模式(本文件不放 ad-hoc 迁移)。
-  ensureSmartShuffleColumns(sqlite);
-  // 通知与监控扩展列(老库补列,幂等)
-  ensureNotifyMonitorColumns(sqlite);
-  // 学习相关索引必须在 ensureStudyColumns 补完 kind/source_id/rel_dir 之后创建:
-  // 老库升级时上面 CREATE TABLE 不会新增列,提前建索引会直接 SQLITE_ERROR 启动崩溃。
   sqlite.exec(`
     CREATE INDEX IF NOT EXISTS idx_songs_kind_created ON songs(kind, created_at);
     CREATE INDEX IF NOT EXISTS idx_songs_kind_source_dir ON songs(kind, source_id, rel_dir);
     CREATE INDEX IF NOT EXISTS idx_playlists_kind ON playlists(kind);
     CREATE INDEX IF NOT EXISTS idx_media_sources_kind ON media_sources(kind);
+
+    -- 插件托管用户级歌单待通知标记(跨进程/子进程消费,主进程 worker 推送 WS)。
+    CREATE TABLE IF NOT EXISTS plugin_pending_notifications (
+      logical_id TEXT NOT NULL,
+      user_id TEXT NOT NULL,
+      event_type TEXT NOT NULL DEFAULT 'random-songs-changed',
+      created_at TEXT NOT NULL DEFAULT '',
+      PRIMARY KEY (logical_id, user_id, event_type)
+    );
+    CREATE INDEX IF NOT EXISTS idx_playlists_plugin_logical ON playlists(plugin_logical_id);
+    CREATE INDEX IF NOT EXISTS idx_play_history_user_played ON play_history(user_id, played_at);
+    CREATE INDEX IF NOT EXISTS idx_plugin_auto_match_jobs_status ON plugin_auto_match_jobs(status, priority, requested_at);
+    CREATE INDEX IF NOT EXISTS idx_plugin_playlist_user_state_user ON plugin_playlist_user_state(user_id, logical_id);
+    CREATE INDEX IF NOT EXISTS idx_keyword_roam_user_state_user ON keyword_roam_user_state(user_id, keyword_id);
 
     -- 列表页排序索引(首页默认序 / 表头点击排序)。缺这些索引时 ORDER BY 会退化
     -- 成「kind 索引 + TEMP B-TREE 全排序」:15 万行生产库实测 title 4049ms、
@@ -1010,24 +995,13 @@ export function initDatabase() {
   }
   // Daily-recommend default config (idempotent — only fills keys that don't exist)
   // daily_recommend_enabled: master switch ("true"/"false")
-  // daily_recommend_hour:    local hour (0-23) to run, default 3 (off-peak)
+  // daily_recommend_time:    local "HH:MM" to run, default "03:00"
   // daily_recommend_local_enabled: also build a local-history-based playlist ("true"/"false")
   sqlite.prepare("INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)").run("daily_recommend_enabled", "true");
-  sqlite.prepare("INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)").run("daily_recommend_hour", "3");
+  sqlite.prepare("INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)").run("daily_recommend_time", "03:00");
   sqlite.prepare("INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)").run("daily_recommend_local_enabled", "true");
 
-  // 修正历史歌曲行类型(幂等):WebDAV 扫描入库的行走 path `w:<sourceId>:`
-  // 前缀,但旧扫描器不写 type,全部落在建表默认 'local'。首次启动改正 5 万行;
-  // 之后用 settings 标记跳过 —— 每次启动都跑两条带 LIKE 的 UPDATE 实测 ~0.7s
-  // (fast-anything profile:backfillSongTypes self 0.718s),而新写入路径都已带 type。
-  const typeBackfillMarker = sqlite.prepare("SELECT value FROM settings WHERE key = ?").get("db.song_types_backfill_v1") as { value?: string } | undefined;
-  if (typeBackfillMarker?.value !== "1") {
-    backfillSongTypes();
-    sqlite.prepare("INSERT INTO settings (key, value, updated_at) VALUES (?, '1', ?) ON CONFLICT(key) DO UPDATE SET value = '1', updated_at = excluded.updated_at")
-      .run("db.song_types_backfill_v1", new Date().toISOString());
-  }
-
-  // 歌曲搜索 FTS5 索引(trigram):建表/建触发器,旧库首次升级时一次性 rebuild。
+  // 歌曲搜索 FTS5 索引(trigram):建表/建触发器。
   ensureSongsFts(sqlite);
   // 短查询(1~2 字)窄表索引:trigram 不支持 2 字,用 song_search_text 预筛避免宽表全扫。
   ensureSongSearchText(sqlite);
@@ -1041,22 +1015,6 @@ export function initDatabase() {
   // 批量任务子进程每次 bootstrap 都会走到这里;默认 info 会在分片任务中刷屏,
   // 子进程降级 debug(排障时把日志等级切到 debug 仍可见),主进程保持 info。
   (isBatchChildProcess() ? log.debug : log.info)("Database initialized successfully");
-}
-
-// 歌曲行类型回填(幂等,启动时调用):2026-11 之前扫描器入库不写 type,WebDAV 行
-// 全落默认 'local'。按路径前缀一次性纠正 —— 来源列显示(本地/SMB/WebDAV)与播放优选
-// 的 local > smb > webdav 排序都以此为准。返回本次修正行数(0 = 已是最新)。
-export function backfillSongTypes(): number {
-  const webdav = sqlite
-    .prepare("UPDATE songs SET type = 'webdav' WHERE type = 'local' AND path LIKE 'w:%'")
-    .run();
-  const smb = sqlite
-    .prepare("UPDATE songs SET type = 'smb' WHERE type = 'local' AND path LIKE 's:%'")
-    .run();
-  const changes = webdav.changes + smb.changes;
-  if (webdav.changes > 0) log.info(`songs.type 回填:${webdav.changes} 行 WebDAV 歌曲标记为 webdav`);
-  if (smb.changes > 0) log.info(`songs.type 回填:${smb.changes} 行 SMB 歌曲标记为 smb`);
-  return changes;
 }
 
 const GENRES_CACHE_TTL_MS = 30_000;

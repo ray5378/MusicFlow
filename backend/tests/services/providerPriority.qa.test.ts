@@ -85,15 +85,9 @@ const P = (id: string) => ({ manifest: { id } }) as any;
 describe("QA:filterProvidersByPreference 边界", () => {
   const all = [P("a"), P("b"), P("c")];
 
-  it("A1 旧单源 providerId 命中 → 只返回它", () => {
+  it("A1 priority 为空时忽略旧 providerId → 返回全部", () => {
     setSetting("cover.providerPriority", "");
     setSetting("cover.providerId", "b");
-    expect(filterProvidersByPreference(all, "cover").map((p) => p.manifest.id)).toEqual(["b"]);
-  });
-
-  it("A2 旧单源 providerId **未命中**(禁用/卸载)→ 回退全部(旧行为不丢)", () => {
-    setSetting("cover.providerPriority", "");
-    setSetting("cover.providerId", "ghost");
     expect(filterProvidersByPreference(all, "cover").map((p) => p.manifest.id)).toEqual(["a", "b", "c"]);
   });
 
@@ -114,10 +108,10 @@ describe("QA:filterProvidersByPreference 边界", () => {
     expect(filterProvidersByPreference([], "cover")).toEqual([]);
   });
 
-  it("A6 priority 库里为非法 JSON → 回退旧 providerId 逻辑", () => {
+  it("A6 priority 库里为非法 JSON → 按空列表处理（返回全部，不读旧 providerId）", () => {
     setSetting("cover.providerPriority", "{not json");
     setSetting("cover.providerId", "c");
-    expect(filterProvidersByPreference(all, "cover").map((p) => p.manifest.id)).toEqual(["c"]);
+    expect(filterProvidersByPreference(all, "cover").map((p) => p.manifest.id)).toEqual(["a", "b", "c"]);
   });
 
   it("A7 normalizeProviderPriority:trim/去空/去重/丢非字符串/非数组→[]", () => {
@@ -204,58 +198,50 @@ async function get(path: string) {
 }
 
 describe("QA:lyrics/covers 优先级 PUT/GET 契约", () => {
-  it("C1 PUT providerPriority → providerId 同步首项;GET 双字段一致", async () => {
+  it("C1 PUT providerPriority → 规范化落库;GET 回读（不再维护 providerId）", async () => {
     const p = await put("/lyrics/settings", { providerPriority: ["pp-a", "pp-b", "pp-a"] });
     expect(p.status).toBe(200);
     expect(getSetting("lyrics.providerPriority", "")).toBe(JSON.stringify(["pp-a", "pp-b"]));
-    expect(getSetting("lyrics.providerId", "")).toBe("pp-a");
+    expect(getSetting("lyrics.providerId", "")).toBe("");
 
     const g = await get("/lyrics/settings");
-    expect(g.body.providerId).toBe("pp-a");
     expect(g.body.providerPriority).toEqual(["pp-a", "pp-b"]);
+    expect("providerId" in g.body).toBe(false);
   });
 
   it("C2 covers 用 cover.* 前缀(不写错成 covers.*)", async () => {
     await put("/covers/settings", { providerPriority: ["cv-a", "cv-b"] });
     expect(getSetting("cover.providerPriority", "")).toBe(JSON.stringify(["cv-a", "cv-b"]));
-    expect(getSetting("cover.providerId", "")).toBe("cv-a");
+    expect(getSetting("cover.providerId", "")).toBe("");
     expect(getSetting("covers.providerPriority", "SHOULD_NOT_EXIST")).toBe("SHOULD_NOT_EXIST");
     expect(getSetting("covers.providerId", "SHOULD_NOT_EXIST")).toBe("SHOULD_NOT_EXIST");
   });
 
-  it("C3 旧协议 PUT(只带 providerId)→ 只动 providerId,不覆盖已有 providerPriority", async () => {
+  it("C3 只带 providerId 的 PUT 不再生效(旧协议已移除),已有 providerPriority 不变", async () => {
     await put("/lyrics/settings", { providerPriority: ["keep-a", "keep-b"] });
     await put("/lyrics/settings", { providerId: "legacy-only" });
-    expect(getSetting("lyrics.providerId", "")).toBe("legacy-only");
-    expect(getSetting("lyrics.providerPriority", "")).toBe(JSON.stringify(["keep-a", "keep-b"])); // 未被旧协议清掉
-    // 但取源以 priority 为准 → providerId 的 legacy-only 被忽略
+    expect(getSetting("lyrics.providerId", "")).toBe("");
+    expect(getSetting("lyrics.providerPriority", "")).toBe(JSON.stringify(["keep-a", "keep-b"]));
     expect(getProviderPriority("lyrics")).toEqual(["keep-a", "keep-b"]);
   });
 
-  it("C4 清空列表 PUT [] → providerId 置空,priority 落 []", async () => {
+  it("C4 清空列表 PUT [] → priority 落 []", async () => {
     await put("/lyrics/settings", { providerPriority: ["x"] });
     await put("/lyrics/settings", { providerPriority: [] });
-    expect(getSetting("lyrics.providerId", "")).toBe("");
     expect(getSetting("lyrics.providerPriority", "")).toBe("[]");
   });
 
-  it("C5 畸形入参 providerPriority 传字符串(非数组)→ 实测行为记录", async () => {
+  it("C5 畸形入参 providerPriority 传字符串(非数组)→ 原值保留", async () => {
     await put("/lyrics/settings", { providerPriority: ["before"] });
     const res = await put("/lyrics/settings", { providerPriority: "not-an-array" });
-    expect(res.status).toBe(200); // 未做 400 校验
-    // 落到旧协议分支:无 providerId 字段 → providerId 被置空;providerPriority 保留
-    const pid = getSetting("lyrics.providerId", "MISSING");
-    const pp = getSetting("lyrics.providerPriority", "MISSING");
-    // 断言实测(记录用):providerId 被清空、providerPriority 原样保留
-    expect(pid).toBe("");
-    expect(pp).toBe(JSON.stringify(["before"]));
+    expect(res.status).toBe(200);
+    expect(getSetting("lyrics.providerPriority", "")).toBe(JSON.stringify(["before"]));
   });
 
-  it("C6 GET 兼容:priority 空 + 旧 providerId → providerPriority=[providerId]", async () => {
+  it("C6 GET 忽略旧 providerId:priority 空 + 旧 providerId → providerPriority=[]", async () => {
     setSetting("cover.providerPriority", "");
     setSetting("cover.providerId", "legacy-cov");
     const g = await get("/covers/settings");
-    expect(g.body.providerPriority).toEqual(["legacy-cov"]);
-    expect(g.body.providerId).toBe("legacy-cov");
+    expect(g.body.providerPriority).toEqual([]);
   });
 });

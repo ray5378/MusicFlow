@@ -19,6 +19,7 @@ import {
   apiErrorStatus,
   log,
 } from "./shared.js";
+import { isValidTrustedHostEntry } from "../../utils/ssrf.js";
 import { startFetchJob, abortFetchJob, drainFetchJob } from "../../services/fetch/jobRunner.js";
 import { setSetting } from "../../services/settings.js";
 import {
@@ -140,22 +141,22 @@ export function registerFetch(app: Hono): void {
   app.put("/v1/fetch/config", adminMiddleware, async (c) => {
     const body = await c.req.json().catch(() => ({}));
     const override = body && typeof body === "object" && !Array.isArray(body) ? body : {};
-    // 旧质量门槛时长容差已清理（统一由内容确定性判官 durationDeltaSec 判定）：丢弃旧覆盖项。
-    if (override && typeof override === "object") {
-      delete (override as Record<string, unknown>).durationToleranceSec;
-      // 「保留原始文件」开关已移除：转码成功强制删除源文件，旧键保存即丢弃。
-      delete (override as Record<string, unknown>).transcodeKeepOriginal;
-      const q = (override as Record<string, unknown>).quality;
-      if (q && typeof q === "object" && !Array.isArray(q)) {
-        delete (q as Record<string, unknown>).durationToleranceSec;
-      }
-    }
-    // ssrfTrustedHosts：字符串数组（trim + 去空 + 去重）；坏类型一律置空数组。
+    // ssrfTrustedHosts：仅接受「IP:端口」条目（拒绝 CIDR/域名/通配符/不带端口）；
+    // trim + 去空 + 去重；坏类型置空数组，含非法条目整单 400 拒绝。
     if ("ssrfTrustedHosts" in override) {
       const raw = (override as Record<string, unknown>).ssrfTrustedHosts;
-      (override as Record<string, unknown>).ssrfTrustedHosts = Array.isArray(raw)
+      const list = Array.isArray(raw)
         ? Array.from(new Set(raw.map((x) => String(x).trim()).filter(Boolean)))
         : [];
+      const invalid = list.filter((x) => !isValidTrustedHostEntry(x));
+      if (invalid.length > 0) {
+        const code = BusinessErrorCode.INVALID_PARAM;
+        return c.json(
+          apiError(code, `内网服务条目格式无效（仅支持 IP:端口，例如 192.168.10.240:18180）：${invalid.join(", ")}`),
+          apiErrorStatus(code),
+        );
+      }
+      (override as Record<string, unknown>).ssrfTrustedHosts = list;
     }
     // 洗版目标门槛（kbps）：64-8192 钳制（与 PUT /upgrade/config 同口径）。
     if ("upgradeCompressedMinKbps" in override) {

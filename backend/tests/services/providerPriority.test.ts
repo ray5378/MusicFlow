@@ -81,23 +81,19 @@ beforeEach(() => {
 // ==================== getProviderPriority 兼容 ====================
 
 describe("getProviderPriority", () => {
-  it("priority 优先;为空回退旧 providerId;都空 → []", () => {
+  it("priority 非空 → 按列表；为空 → []（不再读取旧 providerId）", () => {
     setSetting("lyrics.providerPriority", "");
     setSetting("lyrics.providerId", "p1");
-    expect(getProviderPriority("lyrics")).toEqual(["p1"]);
+    expect(getProviderPriority("lyrics")).toEqual([]);
 
     setSetting("lyrics.providerPriority", JSON.stringify(["p2", "p3"]));
     expect(getProviderPriority("lyrics")).toEqual(["p2", "p3"]);
-
-    setSetting("lyrics.providerPriority", "");
-    setSetting("lyrics.providerId", "");
-    expect(getProviderPriority("lyrics")).toEqual([]);
   });
 
-  it("库里存非法 JSON → 回退 providerId", () => {
+  it("库里存非法 JSON → []", () => {
     setSetting("lyrics.providerPriority", "{not json");
     setSetting("lyrics.providerId", "pX");
-    expect(getProviderPriority("lyrics")).toEqual(["pX"]);
+    expect(getProviderPriority("lyrics")).toEqual([]);
   });
 });
 
@@ -158,7 +154,7 @@ describe("searchLyrics/searchCover 按优先级取源", () => {
     expect(seq).toEqual(["a", "b"]);
   });
 
-  it("searchLyrics:兼容旧单源 providerId(无 priority)→ 只查它", async () => {
+  it("searchLyrics:priority 为空时忽略旧 providerId，按注册序取源", async () => {
     const calls: string[] = [];
     enablePlugin("ly-a", ["lyricProvider"], { searchLyrics: async () => { calls.push("a"); return { lrc: L5("[00:00.00]A") }; } });
     enablePlugin("ly-b", ["lyricProvider"], { searchLyrics: async () => { calls.push("b"); return { lrc: L5("[00:00.00]B") }; } });
@@ -166,8 +162,8 @@ describe("searchLyrics/searchCover 按优先级取源", () => {
     setSetting("lyrics.providerId", "ly-b");
 
     const r = await searchLyrics({ title: "x", artist: "y" });
-    expect(r).toContain("B");
-    expect(calls).toEqual(["b"]); // 旧行为:只用选中的
+    expect(r).toContain("A");
+    expect(calls).toEqual(["a"]);
   });
 
   it("searchCover:首个返空 → 下一个命中;未列出不参与", async () => {
@@ -223,7 +219,7 @@ describe("searchLyrics/searchCover 按优先级取源", () => {
 // ==================== 路由 GET/PUT 兼容 ====================
 
 describe("路由 /v1/{lyrics,covers}/settings providerPriority", () => {
-  it("PUT providerPriority → 规范化落库,providerId 同步为列表首项;GET 回读", async () => {
+  it("PUT providerPriority → 规范化落库；GET 回读（不再维护 providerId）", async () => {
     const put = await app.request(`/rest/api/v1/lyrics/settings?${qs}`, {
       method: "PUT",
       headers: { "content-type": "application/json" },
@@ -232,24 +228,23 @@ describe("路由 /v1/{lyrics,covers}/settings providerPriority", () => {
     expect(put.status).toBe(200);
 
     expect(getSetting("lyrics.providerPriority", "")).toBe(JSON.stringify(["pp-a", "pp-b"]));
-    expect(getSetting("lyrics.providerId", "")).toBe("pp-a"); // 首项同步
+    expect(getSetting("lyrics.providerId", "")).toBe("");
 
     const get = await app.request(`/rest/api/v1/lyrics/settings?${qs}`);
     const body = (await get.json()) as any;
     expect(body.providerPriority).toEqual(["pp-a", "pp-b"]);
-    expect(body.providerId).toBe("pp-a");
+    expect("providerId" in body).toBe(false);
   });
 
-  it("GET 兼容:priority 空 + 旧 providerId → providerPriority=[providerId]", async () => {
+  it("GET 忽略旧 providerId：priority 为空 + 旧 providerId → providerPriority=[]", async () => {
     setSetting("lyrics.providerPriority", "");
     setSetting("lyrics.providerId", "legacy-p");
     const get = await app.request(`/rest/api/v1/lyrics/settings?${qs}`);
     const body = (await get.json()) as any;
-    expect(body.providerPriority).toEqual(["legacy-p"]);
-    expect(body.providerId).toBe("legacy-p");
+    expect(body.providerPriority).toEqual([]);
   });
 
-  it("covers 路径:PUT providerPriority → providerId=首项(cover.* 前缀)", async () => {
+  it("covers 路径:PUT providerPriority 写入 cover.* 前缀", async () => {
     const put = await app.request(`/rest/api/v1/covers/settings?${qs}`, {
       method: "PUT",
       headers: { "content-type": "application/json" },
@@ -257,32 +252,28 @@ describe("路由 /v1/{lyrics,covers}/settings providerPriority", () => {
     });
     expect(put.status).toBe(200);
     expect(getSetting("cover.providerPriority", "")).toBe(JSON.stringify(["cv-a", "cv-b"]));
-    expect(getSetting("cover.providerId", "")).toBe("cv-a");
     const get = await app.request(`/rest/api/v1/covers/settings?${qs}`);
     const body = (await get.json()) as any;
     expect(body.providerPriority).toEqual(["cv-a", "cv-b"]);
   });
 
-  it("清空列表(PUT providerPriority=[])→ providerId 置空(= 自动)", async () => {
+  it("清空列表(PUT providerPriority=[])→ 持久化为 []（= 自动）", async () => {
     setSetting("lyrics.providerPriority", JSON.stringify(["old"]));
-    setSetting("lyrics.providerId", "old");
     await app.request(`/rest/api/v1/lyrics/settings?${qs}`, {
       method: "PUT",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ providerPriority: [] }),
     });
-    expect(getSetting("lyrics.providerId", "")).toBe("");
     expect(getSetting("lyrics.providerPriority", "")).toBe("[]");
   });
 
-  it("旧协议(PUT 不带 providerPriority,只带 providerId)→ 原行为", async () => {
+  it("只带 providerId 的 PUT 不再生效（旧协议已移除）", async () => {
     await app.request(`/rest/api/v1/lyrics/settings?${qs}`, {
       method: "PUT",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ providerId: "legacy-only" }),
     });
-    expect(getSetting("lyrics.providerId", "")).toBe("legacy-only");
-    // 旧协议不动 providerPriority
+    expect(getSetting("lyrics.providerId", "")).toBe("");
     expect(getSetting("lyrics.providerPriority", "")).toBe("");
   });
 });

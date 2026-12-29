@@ -28,11 +28,10 @@ declare module "hono" {
 }
 
 // ==================== 鉴权缓存(避免每请求全表扫描 / 每请求查库) ====================
-// 1) apiKey 索引: apiKeyHash(sha256) → { userId, expiresAt },O(1) 命中,
+// 1) apiKey 索引: sha256(apiKey) → { userId, expiresAt },O(1) 命中,
 //    替代原 authenticateApiKey 的 db.select().from(users).all() 逐行明文比对。
 // 2) 用户缓存: userId → AuthUser + isActive,短 TTL(60s),替代 JWT 每请求查库。
 // 失效: 用户管理/apiKey 写操作后调用 invalidateAuthCaches()(见 api/index.ts 各端点)。
-// 存量兼容: 有明文 apiKey 无 apiKeyHash 的行,构建索引时即时计算 hash 并回填(自愈迁移)。
 const USER_CACHE_TTL_MS = 60_000;
 const userCache = new Map<string, { user: AuthUser; isActive: boolean; at: number }>();
 let apiKeyIndex: Map<string, { userId: string; expiresAt: string | null }> | null = null;
@@ -51,15 +50,7 @@ function buildApiKeyIndex(): void {
   const idx = new Map<string, { userId: string; expiresAt: string | null }>();
   const rows = db.select().from(users).all();
   for (const u of rows) {
-    let h: string | null = u.apiKeyHash || null;
-    if (!h && u.apiKey) {
-      // 存量行(apiKeyHash 列此前从未写入):用明文即时计算并回填。
-      h = hashApiKey(u.apiKey);
-      try {
-        db.update(users).set({ apiKeyHash: h, updatedAt: new Date().toISOString() }).where(eq(users.id, u.id)).run();
-      } catch { /* 回填失败不阻断(下次重建再试) */ }
-    }
-    if (h) idx.set(h, { userId: u.id, expiresAt: u.apiKeyExpiresAt || null });
+    if (u.apiKey) idx.set(hashApiKey(u.apiKey), { userId: u.id, expiresAt: u.apiKeyExpiresAt || null });
   }
   apiKeyIndex = idx;
 }

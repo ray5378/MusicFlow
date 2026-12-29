@@ -95,7 +95,6 @@
         <h3>{{ t('admin.fetch.config.ssrfTrustedHosts') }}</h3>
         <div class="setting-item">
           <div class="setting-label">
-            <div class="title">{{ t('admin.fetch.config.ssrfTrustedHosts') }}</div>
             <div class="desc">{{ t('admin.fetch.config.ssrfTrustedHostsHint') }}</div>
           </div>
           <div class="setting-value proxy-actions">
@@ -261,13 +260,33 @@ async function loadVersion() {
   }
 }
 
-// ---------- 可信内网主机（英文逗号 "," 分隔多个地址；gmdl 保存地址时会自动追加对应 IP:端口） ----------
+// ---------- 允许本项目访问的内网服务（仅 IP:端口；英文逗号 "," 分隔；自建信源插件保存地址时自动追加） ----------
 const ssrfTrustedHostsText = ref("");
 const ssrfHostsSaving = ref(false);
 
-/** 多个可信内网主机地址以英文逗号 "," 分隔；逐项去空、去重后提交。 */
+/** 多个条目以英文逗号 "," 分隔；逐项去空、去重后提交。 */
 function parseSsrfTrustedHosts(text: string): string[] {
   return Array.from(new Set(text.split(",").map((x) => x.trim()).filter(Boolean)));
+}
+
+/** 仅接受「IP:端口」：IPv4:port 或 [IPv6]:port。 */
+function isValidSsrfEntry(entry: string): boolean {
+  let port: string;
+  if (entry.startsWith("[")) {
+    const m = /^\[([^\]]+)\]:(\d{1,5})$/.exec(entry);
+    if (!m) return false;
+    const host = m[1];
+    if (!host.includes(":") || !/^[0-9a-fA-F:.]+$/.test(host)) return false;
+    port = m[2];
+  } else {
+    const m = /^([^:\s/]+):(\d{1,5})$/.exec(entry);
+    if (!m) return false;
+    const octets = m[1].split(".");
+    if (octets.length !== 4 || octets.some((o) => !/^\d{1,3}$/.test(o) || Number(o) > 255 || String(Number(o)) !== o)) return false;
+    port = m[2];
+  }
+  const n = Number(port);
+  return n >= 1 && n <= 65535;
 }
 
 async function loadSsrfTrustedHosts() {
@@ -278,11 +297,16 @@ async function loadSsrfTrustedHosts() {
 }
 
 async function saveSsrfTrustedHosts() {
+  const hosts = parseSsrfTrustedHosts(ssrfTrustedHostsText.value);
+  const invalid = hosts.filter((h) => !isValidSsrfEntry(h));
+  if (invalid.length > 0) {
+    ElMessage.error(`${t("admin.fetch.config.ssrfTrustedHostsInvalid")} ${invalid.join(", ")}`);
+    return;
+  }
   ssrfHostsSaving.value = true;
   try {
-    // PUT /v1/fetch/config 是整体替换语义：先取完整配置，只覆盖可信内网主机字段。
+    // PUT /v1/fetch/config 是整体替换语义：先取完整配置，只覆盖允许访问的内网服务字段。
     const cfg = await getFetchConfig();
-    const hosts = parseSsrfTrustedHosts(ssrfTrustedHostsText.value);
     await updateFetchConfig({ ...cfg, ssrfTrustedHosts: hosts });
     ssrfTrustedHostsText.value = hosts.join(", ");
     ElMessage.success(t("admin.fetch.config.saved"));

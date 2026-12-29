@@ -48,7 +48,6 @@ import {
   readUserPlaylistState,
 } from "../smartShuffle/userPlaylists.js";
 import { readSnapshot, saveSnapshot, materializeUserCopy } from "../smartShuffle/snapshots.js";
-import { migrateLegacySharedFixedRows } from "../smartShuffle/legacyMigration.js";
 import { isDeclaredLogicalPlaylist } from "../smartShuffle/identity.js";
 
 const log = createLogger("DAILY-RECOMMEND");
@@ -700,11 +699,6 @@ export async function generateDailyPlaylist(
 
 export async function runDailyRecommendJob(opts?: { force?: boolean; seedSalt?: number }): Promise<DailyRecommendResult | null> {
   if (!getSettingBool("daily_recommend_enabled", true)) return null;
-  try {
-    migrateLegacySharedFixedRows();
-  } catch {
-    /* 迁移失败不阻塞当天生成 */
-  }
   // Fresh installs have no local library yet; generating "今日推荐" from empty
   // would only create a playlist full of non-playable remote stubs. Skip until
   // the user actually has songs.

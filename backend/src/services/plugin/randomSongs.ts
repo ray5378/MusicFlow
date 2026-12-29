@@ -20,7 +20,6 @@ import { isBatchBusy, waitForBatchIdle } from "./batchPacer.js";
 import type { PluginManifest } from "../../plugins/types.js";
 import { SCHEDULE_FIELDS } from "./scheduleFields.js";
 import { smartShuffleApi } from "../pluginAccess.js";
-import { migrateLegacySharedFixedRows } from "../smartShuffle/legacyMigration.js";
 import { enqueuePendingNotification } from "../ws/notificationQueue.js";
 import {
   listActiveUserIds,
@@ -336,9 +335,9 @@ export function generateRandomSongsForUser(
         sqlite
           .prepare(
             `INSERT INTO playlists (id, name, owner_id, is_public, comment, cover_art,
-               source_url, source_platform, source_plugin, external_id, sync_enabled, favorite,
+               source_url, source_platform, source_plugin, external_id, sync_enabled,
                plugin_logical_id, kind, created_at, updated_at)
-             VALUES (?, ?, ?, 0, ?, ?, NULL, '', NULL, NULL, 0, 0, ?, 'music', ?, ?)`,
+             VALUES (?, ?, ?, 0, ?, ?, NULL, '', NULL, NULL, 0, ?, 'music', ?, ?)`,
           )
           .run(physicalId, PLAYLIST_NAME, uid, comment, null, RANDOM_PLAYLIST_ID, now, now);
       } else {
@@ -346,7 +345,7 @@ export function generateRandomSongsForUser(
           .prepare(
             `UPDATE playlists SET name = ?, owner_id = ?, is_public = 0, comment = ?, cover_art = ?,
                source_url = NULL, source_platform = '', source_plugin = NULL, external_id = NULL,
-               sync_enabled = 0, favorite = 0, plugin_logical_id = ?, kind = 'music', updated_at = ?
+               sync_enabled = 0, plugin_logical_id = ?, kind = 'music', updated_at = ?
              WHERE id = ?`,
           )
           .run(PLAYLIST_NAME, uid, comment, null, RANDOM_PLAYLIST_ID, now, physicalId);
@@ -483,7 +482,6 @@ export function runRandomSongsJob(opts?: { force?: boolean; count?: number }): s
       scheduleRandomRefreshRetry();
       return null;
     }
-    migrateLegacySharedFixedRows();
     const users = listActiveUserIds();
     if (users.length === 0) return null;
     let okUsers = 0;

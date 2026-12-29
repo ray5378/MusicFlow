@@ -289,11 +289,10 @@ describe("设置类端点 PUT→GET 回读", () => {
     expect(msGet.status).toBe(200);
   });
 
-  it("playback / lyrics / covers 设置 PUT 后 GET 不报错", async () => {
+  it("lyrics / covers 设置 PUT 后 GET 不报错", async () => {
     for (const [p, body] of [
-      ["/v1/playback/settings", { crossfadeMs: 0, gapless: true }],
-      ["/v1/lyrics/settings", { providerId: "", onDemand: true, persist: true }],
-      ["/v1/covers/settings", { providerId: "", onDemand: true, persist: true }],
+      ["/v1/lyrics/settings", { providerPriority: [], onDemand: true, persist: true }],
+      ["/v1/covers/settings", { providerPriority: [], onDemand: true, persist: true }],
     ] as Array<[string, any]>) {
       const put = await call("PUT", p, body);
       expect(put.status, p + " " + put.text.slice(0, 160)).toBe(200);

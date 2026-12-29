@@ -48,6 +48,30 @@ export function isBlockedIp(ip: string): boolean {
   return true;
 }
 
+/** 校验「允许本项目访问的内网服务」条目：只接受「IP:端口」（IPv4:port 或 [IPv6]:port）。
+ *  CIDR、通配域、域名、不带端口条目一律视为非法。 */
+export function isValidTrustedHostEntry(raw: unknown): boolean {
+  const s = String(raw ?? "").trim();
+  if (!s) return false;
+  let host: string;
+  let port: string;
+  if (s.startsWith("[")) {
+    const m = /^\[([^\]]+)\]:(\d{1,5})$/.exec(s);
+    if (!m) return false;
+    host = m[1];
+    port = m[2];
+    if (!net.isIPv6(host)) return false;
+  } else {
+    const m = /^([^:\s/]+):(\d{1,5})$/.exec(s);
+    if (!m) return false;
+    host = m[1];
+    port = m[2];
+    if (!net.isIPv4(host)) return false;
+  }
+  const n = Number(port);
+  return n >= 1 && n <= 65535;
+}
+
 /** hostname 是否命中精确白名单(COVER_PROXY_ALLOW_HOSTS,逗号分隔,大小写不敏感)。 */
 export function isAllowedCoverProxyHost(hostname: string): boolean {
   const allow = (process.env.COVER_PROXY_ALLOW_HOSTS || "")

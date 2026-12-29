@@ -25,7 +25,6 @@ import {
   recomputeRetentionAndCleanup,
   onPlaylistRemoved,
   onPluginDeclarationsChanged,
-  purgeLegacyRetentionSetting,
 } from "./smartShuffle/config.js";
 import {
   isDeclaredLogicalPlaylist,
@@ -336,7 +335,6 @@ export const smartShuffleAdmin = {
   recomputeRetentionAndCleanup,
   onPlaylistRemoved,
   onPluginDeclarationsChanged,
-  purgeLegacyRetentionSetting,
   isDeclaredLogicalPlaylist,
   toLogicalPlaylistId,
   findPlaylistDeclaration,

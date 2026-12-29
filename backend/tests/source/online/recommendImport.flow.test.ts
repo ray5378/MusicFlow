@@ -163,8 +163,8 @@ function seedPlaylist(id: string, over: Record<string, any> = {}) {
   sqlite
     .prepare(
       `INSERT INTO playlists (id,name,owner_id,is_public,comment,cover_art,song_count,duration,
-        sync_enabled,favorite,source_url,source_platform,external_id,created_at,updated_at)
-       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+        sync_enabled,source_url,source_platform,external_id,created_at,updated_at)
+       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
     )
     .run(
       id,
@@ -176,13 +176,15 @@ function seedPlaylist(id: string, over: Record<string, any> = {}) {
       0,
       0,
       0,
-      over.favorite ?? 0,
       over.sourceUrl ?? null,
       over.sourcePlatform ?? null,
       over.externalId ?? null,
       now,
       now,
     );
+  if (over.favorite) {
+    sqlite.prepare("INSERT OR IGNORE INTO playlist_favorites (user_id, playlist_id) VALUES (?, ?)").run(over.ownerId ?? "u1", id);
+  }
 }
 
 const allPlaylists = () => db.select().from(playlists).all();
@@ -211,6 +213,7 @@ beforeAll(() => {
 beforeEach(() => {
   // 每个用例从一个干净的世界出发(全量套件是 shuffle 的,用例必须互不依赖)。
   sqlite.prepare("DELETE FROM playlist_songs").run();
+  sqlite.prepare("DELETE FROM playlist_favorites").run();
   sqlite.prepare("DELETE FROM playlists").run();
   sqlite.prepare("DELETE FROM songs").run();
   seedUsers();

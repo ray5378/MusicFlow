@@ -4,8 +4,6 @@
 // 内置核心插件 core-prefetch(config-only)。本模块是唯一读取门面:
 //   - 配置真源 = plugins 表 core-prefetch 行的 config(JSON),插件管理页由
 //     manifest.configSchema 自动渲染表单,即存即生效;
-//   - 原 settings 表键 `prefetch.settings` 只在升级时一次性迁移(见 builtins.ts
-//     migrateLegacyPrefetchSettings),之后不再读写(常量保留供迁移/测试引用);
 //   - env 只在配置里缺该字段时兜底(兼容部署期注入)。
 //
 // 内容确定性判官（判官开关/阈值/起播前预检等待）已拆到独立内置插件
@@ -23,9 +21,6 @@ import {
   prefetchManifest,
 } from "../plugin/core/prefetch.js";
 
-/** 旧设置键(仅升级迁移读取;运行时配置真源见 core-prefetch 插件 config)。 */
-export const PREFETCH_SETTINGS_KEY = "prefetch.settings";
-
 export interface PrefetchSettings {
   /** 向前预取曲目数（2-5）：调高扩大缓冲、减少连续失效音源等待，但增加内存与取流开销；调低反之。 */
   lookahead: number;
@@ -33,11 +28,6 @@ export interface PrefetchSettings {
   concurrency: number;
   /** 预算闸门系数:在途 + 预估 > 全局预算 × 本系数 ⇒ 放弃(给正在播的那条留份额)。 */
   budgetRatio: number;
-  /**
-   * @deprecated 2026-12-23 起预取总宽限改读 Web「媒体获取」页 `stream.buffer.settings.prefetchGraceSec`
-   * (默认 120s);本字段仅保留兼容旧配置/迁移测试,不再参与预取等待口径,也不再出现在插件表单。
-   */
-  deadlineSec: number;
   /** 单次预取停摆判据(秒)。 */
   stallSec: number;
   /** 预取索引条目有效期(秒)。 */
@@ -65,8 +55,6 @@ export const PREFETCH_NUM_SPECS: Record<string, NumSpec> = {
   lookahead: { min: 2, max: 5, def: 2, int: true },
   concurrency: { min: 2, max: 5, def: 2, int: true },
   budgetRatio: { min: 0.1, max: 1, def: 0.5 },
-  // 兼容保留:新口径是 streamBufferConfig.prefetchGraceSec(媒体获取页,默认 120s)。
-  deadlineSec: { min: 10, max: 600, def: 120, int: true },
   stallSec: { min: 5, max: 300, def: 30, int: true },
   // 2026-12-27 用户拍板:最低 1800 秒(默认值),最高 7200 秒。
   entryTtlSec: { min: 1800, max: 7200, def: 1800, int: true },

@@ -1,10 +1,8 @@
 // ==================== 每日定时任务调度器 ====================
 //
-// 每天在**可配置的具体时刻**(HH:MM)触发一次全量同步管线。相比原先写死的
-// 「整点 hour」三点改进:
+// 每天在**可配置的具体时刻**(HH:MM)触发一次全量同步管线:
 //   1. 时间粒度到分钟:`daily_recommend_time` = "HH:MM"(默认 "03:00");
-//   2. 兼容旧设置:没有 time 时回退读 `daily_recommend_hour`(整点);
-//   3. 配置改动可立即生效:对外暴露 rearmDailyScheduler(),设置接口保存后调用,
+//   2. 配置改动可立即生效:对外暴露 rearmDailyScheduler(),设置接口保存后调用,
 //      清掉旧的 setTimeout 重排下一次(原来改完要等下一次循环才生效)。
 //
 // 用 setTimeout 递归而非 setInterval:重启/改时间都能重算目标时刻,不累积漂移。
@@ -37,7 +35,7 @@ export function getDailyMasterEnabled(): boolean {
 
 /**
  * 读取配置的每日执行时刻,返回 { hour, minute }。
- * 优先 `daily_recommend_time`("HH:MM"),缺失/非法时回退 `daily_recommend_hour`(整点)。
+ * 读 `daily_recommend_time`("HH:MM");缺失/非法时回退默认 03:00。
  */
 export function getDailyTime(): { hour: number; minute: number } {
   const row = sqlite.prepare("SELECT value FROM settings WHERE key = ?").get("daily_recommend_time") as any;
@@ -48,10 +46,7 @@ export function getDailyTime(): { hour: number; minute: number } {
     const minute = parseInt(m[2], 10);
     if (hour >= 0 && hour <= 23 && minute >= 0 && minute <= 59) return { hour, minute };
   }
-  // 回退:旧版只支持整点
-  const hourRow = sqlite.prepare("SELECT value FROM settings WHERE key = ?").get("daily_recommend_hour") as any;
-  const hour = parseInt(hourRow?.value ?? "3", 10);
-  return { hour: Number.isFinite(hour) && hour >= 0 && hour <= 23 ? hour : 3, minute: 0 };
+  return { hour: 3, minute: 0 };
 }
 
 /** 格式化成 "HH:MM"(供日志与接口回显)。 */

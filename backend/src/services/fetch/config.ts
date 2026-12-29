@@ -259,17 +259,8 @@ export const DEFAULT_FETCH_CONFIG: FetchConfig = {
  * 避免调用方改到 DEFAULT_FETCH_CONFIG 里的常量对象。
  */
 export function resolveFetchConfig(partial?: Partial<FetchConfig>): FetchConfig {
-  const p = { ...(partial ?? {}) } as Partial<FetchConfig> & {
-    durationToleranceSec?: unknown;
-    transcodeKeepOriginal?: unknown;
-  };
-  // 旧质量门槛时长容差已清理（统一由内容确定性判官 durationDeltaSec 判定）：
-  // 旧覆盖项里可能残留顶层或 quality 内的 durationToleranceSec，合并时一律剔除。
-  delete p.durationToleranceSec;
-  // 「保留原始文件」开关已移除：转码成功强制删除源文件；旧 DB JSON 残留键读取即丢弃。
-  delete p.transcodeKeepOriginal;
-  const qualityIn = { ...(p.quality ?? {}) } as QualityConfig & { durationToleranceSec?: unknown };
-  delete qualityIn.durationToleranceSec;
+  const p = { ...(partial ?? {}) } as Partial<FetchConfig>;
+  const qualityIn = { ...(p.quality ?? {}) } as Partial<QualityConfig>;
   return {
     ...DEFAULT_FETCH_CONFIG,
     ...p,

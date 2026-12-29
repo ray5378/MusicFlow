@@ -51,7 +51,8 @@ import { SMART_SHUFFLE_PLUGIN_ID } from "../../services/smartShuffle/constants.j
 import { toLogicalPlaylistId } from "../../services/smartShuffle/identity.js";
 import { CONTENT_JUDGE_PLUGIN_ID } from "../../services/plugin/core/contentJudge.js";
 import { readFetchConfigOverride, saveFetchConfigOverride } from "../../services/fetch/configStore.js";
-import { isBlockedIp } from "../../utils/ssrf.js";
+import { isValidTrustedHostEntry, isBlockedIp } from "../../utils/ssrf.js";
+import net from "node:net";
 import { createLogger } from "../../utils/logger.js";
 
 /** 需要自动放行 baseUrl 主机端口的插件类型：source / recommender 的自建媒体服务
@@ -59,17 +60,18 @@ import { createLogger } from "../../utils/logger.js";
  *  只按 manifest 声明的类型与配置字段判定，不写死任何具体插件 id（check-core 规则 A）。 */
 const BASE_URL_TRUSTED_PLUGIN_TYPES = new Set(["source", "recommender"]);
 
-/** 从插件配置的 baseUrl 解析「主机 + 可信内网主机条目（主机:端口）」；
- *  URL 会省略默认端口，显式补齐 80/443 以保持精确端口语义。 */
+/** 从插件配置的 baseUrl 解析「主机 + 可信内网主机条目（IP:端口）」；
+ *  仅接受 IP 字面量（域名不写入），URL 会省略默认端口，显式补齐 80/443。 */
 function parseBaseUrlHostPort(raw: unknown): { host: string; entry: string } | null {
   if (typeof raw !== "string" || !raw.trim()) return null;
   try {
     const u = new URL(raw.trim());
     if (u.protocol !== "http:" && u.protocol !== "https:") return null;
     const host = u.hostname.replace(/^\[/, "").replace(/\]$/, "");
-    if (!host) return null;
+    if (!host || !net.isIP(host)) return null;
     const port = u.port || (u.protocol === "https:" ? "443" : "80");
-    return { host, entry: host.includes(":") ? `[${host}]:${port}` : `${host}:${port}` };
+    const entry = host.includes(":") ? `[${host}]:${port}` : `${host}:${port}`;
+    return isValidTrustedHostEntry(entry) ? { host, entry } : null;
   } catch {
     return null;
   }
@@ -87,13 +89,13 @@ function resolvePluginManifest(p: { id?: string | null; name?: string | null; ma
   }
 }
 
-/** 插件保存 baseUrl 后自动把对应「主机:端口」追加到 fetch.config.ssrfTrustedHosts
- *  （去重追加、保留原有条目与其它下载设置；仅非公网 IP 字面量写入——公网本来就被
- *  SSRF 守卫放行，无需扩大信任面）。 */
+/** 插件保存 baseUrl 后自动把对应「IP:端口」追加到 fetch.config.ssrfTrustedHosts
+ *  （去重追加、保留原有条目与其它下载设置；仅内网/回环/保留 IP 字面量写入——
+ *  公网 IP 本来就被 SSRF 守卫放行，域名不写入，无需扩大信任面）。 */
 function appendTrustedHostFromBaseUrl(baseUrl: unknown): void {
   const parsed = parseBaseUrlHostPort(baseUrl);
   if (!parsed) return;
-  // 公网 IP 字面量（isBlockedIp=false）无需写入；内网/回环 IP 与域名（无法预判解析结果）照常追加。
+  // 公网 IP 字面量（isBlockedIp=false）无需写入。
   if (!isBlockedIp(parsed.host)) return;
   const override = readFetchConfigOverride();
   const existing = Array.isArray(override.ssrfTrustedHosts) ? override.ssrfTrustedHosts : [];

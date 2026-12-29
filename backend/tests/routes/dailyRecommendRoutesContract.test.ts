@@ -88,7 +88,6 @@ describe("GET /v1/daily-recommend", () => {
     const b = await json(await get("/v1/daily-recommend"));
     expect(b).toEqual({
       enabled: true,
-      hour: 3,
       time: "03:00",
       candidates: [],
       pickedToday: null,
@@ -103,11 +102,6 @@ describe("GET /v1/daily-recommend", () => {
       f.state.settings.set("daily_recommend_enabled", raw);
       expect((await json(await get("/v1/daily-recommend"))).enabled).toBe(expected);
     }
-  });
-
-  it("hour 存了非数字 → 回落 3(不返回 NaN)", async () => {
-    f.state.settings.set("daily_recommend_hour", "abc");
-    expect((await json(await get("/v1/daily-recommend"))).hour).toBe(3);
   });
 
   it("dailyApi 就绪 → 透传候选池与当日选中", async () => {
@@ -174,24 +168,12 @@ describe("PUT /v1/daily-recommend/config", () => {
     }
   });
 
-  it("旧客户端只发 hour → 同时写 hour 与 time(新旧配置同源)", async () => {
-    await send("PUT", "/v1/daily-recommend/config", { hour: 7 });
-    expect(f.state.settings.get("daily_recommend_hour")).toBe("7");
-    expect(f.state.settings.get("daily_recommend_time")).toBe("07:00");
-    expect(f.rearmDailyScheduler).toHaveBeenCalled();
-  });
-
-  it("hour 越界或非数字 → 400 hourRange", async () => {
-    for (const bad of [24, -1, "abc", null]) {
-      const r = await send("PUT", "/v1/daily-recommend/config", { hour: bad });
-      expect(r.status).toBe(400);
-    }
-  });
-
-  it("time 优先于 hour(同时给时按 time 处理)", async () => {
-    await send("PUT", "/v1/daily-recommend/config", { time: "09:30", hour: 7 });
-    expect(f.state.settings.get("daily_recommend_time")).toBe("09:30");
+  it("旧字段 hour 已移除：只发 hour 不写库也不 rearm", async () => {
+    const r = await send("PUT", "/v1/daily-recommend/config", { hour: 7 });
+    expect(r.status).toBe(200);
+    expect(f.state.settings.has("daily_recommend_time")).toBe(false);
     expect(f.state.settings.has("daily_recommend_hour")).toBe(false);
+    expect(f.rearmDailyScheduler).not.toHaveBeenCalled();
   });
 
   it("无任何可识别字段 → 200 但不 rearm", async () => {

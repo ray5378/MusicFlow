@@ -300,7 +300,7 @@ export interface MaterializeResult {
 /**
  * 把一组条目(快照/快照+本人池)materialize 成某用户的物理副本:
  *  - 逻辑 id 物理化 <logical>:<userId>,owner=userId,is_public=0,plugin_logical_id=logical,
- *    副本字段归零(source_platform/external_id/sync_enabled/favorite/source_url);
+ *    副本字段归零(source_platform/external_id/sync_enabled/source_url);
  *  - 生成时 buildOrder(按用户历史)重排;插件停用/异常回退原序;
  *  - 写条目(stub 保持 playable=0 供待匹配),刷新计数/封面,写待匹配标记。
  */
@@ -369,9 +369,9 @@ export function materializeUserCopy(opts: MaterializeUserCopyOpts): MaterializeR
       sqlite
         .prepare(
           `INSERT INTO playlists (id, name, owner_id, is_public, comment, cover_art,
-             source_url, source_platform, source_plugin, external_id, sync_enabled, favorite,
+             source_url, source_platform, source_plugin, external_id, sync_enabled,
              plugin_logical_id, kind, created_at, updated_at)
-           VALUES (?, ?, ?, 0, ?, NULL, NULL, '', ?, NULL, 0, 0, ?, 'music', ?, ?)`,
+           VALUES (?, ?, ?, 0, ?, NULL, NULL, '', ?, NULL, 0, ?, 'music', ?, ?)`,
         )
         .run(physicalId, String(opts.name || "插件歌单"), uid, String(opts.comment ?? ""), opts.pluginId ?? null, logicalId, now, now);
     } else {
@@ -379,7 +379,7 @@ export function materializeUserCopy(opts: MaterializeUserCopyOpts): MaterializeR
         .prepare(
           `UPDATE playlists SET name = ?, owner_id = ?, is_public = 0, comment = ?,
              source_url = NULL, source_platform = '', source_plugin = ?, external_id = NULL,
-             sync_enabled = 0, favorite = 0, plugin_logical_id = ?, kind = 'music', updated_at = ?
+             sync_enabled = 0, plugin_logical_id = ?, kind = 'music', updated_at = ?
            WHERE id = ?`,
         )
         .run(String(opts.name || "插件歌单"), uid, String(opts.comment ?? ""), opts.pluginId ?? null, logicalId, now, physicalId);

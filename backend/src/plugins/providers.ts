@@ -80,30 +80,25 @@ export function normalizeProviderPriority(list: unknown): string[] {
 
 /**
  * 读取某个能力的**有效**来源优先级(有序数组):
- *   - 新键 `<prefix>.providerPriority` 非空 → 直接用它;
- *   - 否则**兼容旧单源设置** `<prefix>.providerId`:有值则视作单源 [providerId](旧行为不丢);
- *   - 两者都空 → [](= 自动:全部启用 provider,注册顺序)。
+ *   - `<prefix>.providerPriority` 非空 → 直接用它;
+ *   - 空 → [](= 自动:全部启用 provider,注册顺序)。
  * @param prefix "lyrics" | "cover"
  */
 export function getProviderPriority(prefix: ProviderPrefPrefix): string[] {
   const raw = getSetting(`${prefix}.providerPriority`, "");
-  if (raw) {
-    try {
-      const list = normalizeProviderPriority(JSON.parse(raw));
-      if (list.length > 0) return list;
-    } catch { /* 非法 JSON → 回退 providerId */ }
+  if (!raw) return [];
+  try {
+    return normalizeProviderPriority(JSON.parse(raw));
+  } catch {
+    return [];
   }
-  const legacy = getSetting(`${prefix}.providerId`, "");
-  return legacy ? [legacy] : [];
 }
 
 /**
  * 按来源优先级排序/筛选(播放来源优先级同款语义):
- *   - 新键 `<prefix>.providerPriority` 非空 → **严格按列表顺序**返回其中「存在于 all」
+ *   - `<prefix>.providerPriority` 非空 → **严格按列表顺序**返回其中「存在于 all」
  *     的插件;未列出的不参与;指向不存在/未启用的插件 → 安全跳过。
- *   - 该键为空时**兼容旧单源** `<prefix>.providerId`:命中则只返回它(旧行为),
- *     未命中(插件被禁用/卸载)→ 回退全部启用项(旧行为:不因插件消失就没歌词)。
- *   - 两者都空 → 全部启用(注册顺序 first-match-wins)。
+ *   - 该键为空 → 全部启用(注册顺序 first-match-wins)。
  * 核心始终只按 capability + 用户配置排序,绝不写死插件名。
  * @param all 已按 capability 过滤并启用排序的插件列表
  * @param prefix "lyrics" | "cover"
@@ -114,7 +109,7 @@ export function filterProvidersByPreference(
 ): RegisteredPlugin[] {
   if (all.length === 0) return all;
 
-  // 新协议:有序优先级列表(严格)。
+  // 有序优先级列表(严格)。
   const raw = getSetting(`${prefix}.providerPriority`, "");
   if (raw) {
     let priority: string[] = [];
@@ -132,11 +127,7 @@ export function filterProvidersByPreference(
     }
   }
 
-  // 兼容旧单源 providerId(未迁移的安装):命中只用它;未命中回退全部。
-  const legacy = getSetting(`${prefix}.providerId`, "");
-  if (!legacy) return all;
-  const picked = all.filter((p) => p.manifest.id === legacy);
-  return picked.length > 0 ? picked : all;
+  return all;
 }
 
 /**

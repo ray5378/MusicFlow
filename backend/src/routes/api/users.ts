@@ -107,27 +107,19 @@ app.delete("/v1/users/:id", adminMiddleware, (c) => {
   }
   // 队列归属清理:该用户名下的投屏/群组队列清空归属(队列本身是共享资源,保留);
   // 本机队列行在下方按 userId 删除。
-  try {
-    sqlite.prepare("UPDATE device_queues SET owner_user_id = NULL WHERE owner_user_id = ?").run(id);
-    sqlite.prepare("UPDATE group_queues SET owner_user_id = NULL WHERE owner_user_id = ?").run(id);
-  } catch {
-    /* 旧库无表/列忽略 */
-  }
+  sqlite.prepare("UPDATE device_queues SET owner_user_id = NULL WHERE owner_user_id = ?").run(id);
+  sqlite.prepare("UPDATE group_queues SET owner_user_id = NULL WHERE owner_user_id = ?").run(id);
   const owned = db.select().from(playlists).where(eq(playlists.ownerId, id)).all();
   if (owned.length > 0) {
     const ownedIds = owned.map(p => p.id);
     // 外键引用行必须先清(任一用户对该歌单的收藏/学习进度都可能引用它,否则 FK
     // 约束失败),并顺带清插件歌单相关引用(待匹配任务/推荐池来源/封面认领)。
     db.delete(playlistFavorites).where(inArray(playlistFavorites.playlistId, ownedIds)).run();
-    try {
-      const ph = ownedIds.map(() => "?").join(",");
-      sqlite.prepare(`DELETE FROM study_playlist_progress WHERE playlist_id IN (${ph})`).run(...ownedIds);
-      sqlite.prepare(`DELETE FROM plugin_auto_match_jobs WHERE playlist_id IN (${ph})`).run(...ownedIds);
-      sqlite.prepare(`DELETE FROM recommend_pool WHERE source_type = 'playlist' AND source_id IN (${ph})`).run(...ownedIds);
-      sqlite.prepare(`DELETE FROM playlist_cover_claims WHERE playlist_id IN (${ph})`).run(...ownedIds);
-    } catch {
-      /* 旧库无表忽略 */
-    }
+    const ph = ownedIds.map(() => "?").join(",");
+    sqlite.prepare(`DELETE FROM study_playlist_progress WHERE playlist_id IN (${ph})`).run(...ownedIds);
+    sqlite.prepare(`DELETE FROM plugin_auto_match_jobs WHERE playlist_id IN (${ph})`).run(...ownedIds);
+    sqlite.prepare(`DELETE FROM recommend_pool WHERE source_type = 'playlist' AND source_id IN (${ph})`).run(...ownedIds);
+    sqlite.prepare(`DELETE FROM playlist_cover_claims WHERE playlist_id IN (${ph})`).run(...ownedIds);
     db.delete(playlistSongs).where(inArray(playlistSongs.playlistId, ownedIds)).run();
     owned.forEach(p => clearPlaylistCoverCache(p.id));
     db.delete(playlists).where(inArray(playlists.id, ownedIds)).run();

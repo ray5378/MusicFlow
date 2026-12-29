@@ -38,35 +38,28 @@ async function req(method: string, path: string, body?: any) {
 }
 
 describe("媒体获取(歌词/封面)设置落库", () => {
-  it("封面设置:PUT 后 GET 应回读一致,且写入 cover.* 键(非 covers.*)", async () => {
-    await req("PUT", "/covers/settings", { providerId: "go-cover", onDemand: false, persist: false });
+  it("封面设置:PUT providerPriority 后 GET 回读一致,写入 cover.* 键(非 covers.*),不写旧 providerId", async () => {
+    await req("PUT", "/covers/settings", { providerPriority: ["go-cover"], onDemand: false, persist: false });
     const { body } = await req("GET", "/covers/settings");
-    expect(body).toMatchObject({ providerId: "go-cover", onDemand: false, persist: false });
+    expect(body).toMatchObject({ providerPriority: ["go-cover"], onDemand: false, persist: false });
     // 必须是 cover.* 前缀,与 providers.ts / covers.ts / GET 一致
-    expect(getSetting("cover.providerId", "")).toBe("go-cover");
-    expect(getSetting("covers.providerId", "SHOULD_NOT_EXIST")).toBe("SHOULD_NOT_EXIST");
+    expect(getSetting("cover.providerPriority", "")).toBe(JSON.stringify(["go-cover"]));
+    expect(getSetting("cover.providerId", "UNSET")).toBe("UNSET");
+    expect(getSetting("covers.providerPriority", "SHOULD_NOT_EXIST")).toBe("SHOULD_NOT_EXIST");
     // 复位
-    await req("PUT", "/covers/settings", { providerId: "", onDemand: true, persist: true });
+    await req("PUT", "/covers/settings", { providerPriority: [], onDemand: true, persist: true });
     const reset = await req("GET", "/covers/settings");
-    expect(reset.body).toMatchObject({ providerId: "", onDemand: true, persist: true });
+    expect(reset.body).toMatchObject({ providerPriority: [], onDemand: true, persist: true });
   });
 
-  it("封面设置:清空 providerId(undefined)应落库为空串(=自动)", async () => {
-    await req("PUT", "/covers/settings", { providerId: "go-cover", onDemand: true, persist: true });
-    await req("PUT", "/covers/settings", { providerId: undefined, onDemand: true, persist: true });
-    const { body } = await req("GET", "/covers/settings");
-    expect(body.providerId).toBe("");
-    expect(getSetting("cover.providerId", "X")).toBe("");
-  });
-
-  it("歌词设置:PUT 后 GET 应回读一致", async () => {
-    await req("PUT", "/lyrics/settings", { providerId: "go-lyrics", onDemand: false, persist: true });
+  it("歌词设置:PUT providerPriority 后 GET 回读一致", async () => {
+    await req("PUT", "/lyrics/settings", { providerPriority: ["go-lyrics"], onDemand: false, persist: true });
     const { body } = await req("GET", "/lyrics/settings");
-    expect(body).toMatchObject({ providerId: "go-lyrics", onDemand: false, persist: true });
-    expect(getSetting("lyrics.providerId", "")).toBe("go-lyrics");
+    expect(body).toMatchObject({ providerPriority: ["go-lyrics"], onDemand: false, persist: true });
+    expect(getSetting("lyrics.providerPriority", "")).toBe(JSON.stringify(["go-lyrics"]));
     // 复位
-    await req("PUT", "/lyrics/settings", { providerId: "", onDemand: true, persist: false });
+    await req("PUT", "/lyrics/settings", { providerPriority: [], onDemand: true, persist: false });
     const reset = await req("GET", "/lyrics/settings");
-    expect(reset.body).toMatchObject({ providerId: "", onDemand: true, persist: false });
+    expect(reset.body).toMatchObject({ providerPriority: [], onDemand: true, persist: false });
   });
 });

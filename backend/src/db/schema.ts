@@ -11,7 +11,6 @@ export const users = sqliteTable("users", {
   isActive: integer("is_active").default(1),
   email: text("email").default(""),
   apiKey: text("api_key"),
-  apiKeyHash: text("api_key_hash"),
   apiKeyExpiresAt: text("api_key_expires_at"),
   mustChangePassword: integer("must_change_password").default(0),
   /** 最近活跃时间(任意认证请求节流更新;每日任务按 >= now-7d 选活跃用户)。 */
@@ -118,7 +117,6 @@ export const playlists = sqliteTable("playlists", {
   songCount: integer("song_count").default(0),
   duration: integer("duration").default(0),
   syncEnabled: integer("sync_enabled").default(0),
-  favorite: integer("favorite").default(0), // 用户收藏标记;平台歌单收藏后脱离每日推荐轮换并保留每天同步
   sourceUrl: text("source_url"),
   sourcePlatform: text("source_platform"),
   sourcePlugin: text("source_plugin"), // 插件同步歌单的归属插件 id(如 go-music-dl 私人歌单);导入歌单为空
@@ -186,7 +184,6 @@ export const userFavoriteArtists = sqliteTable("user_favorite_artists", {
 }));
 
 // 歌单收藏按用户隔离:谁收藏归谁(user_id + playlist_id 联合主键)。
-// 旧 playlists.favorite 全局列仅作迁移快照,新收藏一律写这张表。
 export const playlistFavorites = sqliteTable("playlist_favorites", {
   userId: text("user_id").notNull(),
   playlistId: text("playlist_id").notNull(),

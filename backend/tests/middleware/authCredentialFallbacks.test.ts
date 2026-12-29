@@ -4,14 +4,12 @@ import "../plugins/_env.js";
 // middleware/auth.ts 的「凭据入口兜底」补测。
 //
 // 既有 authMiddlewareFlows.test.ts 已把六条凭据分支逐条走过一遍;这里补的是它没
-// 覆盖的三处**真实线上形态**:
+// 覆盖的两处**真实线上形态**:
 //   ① `Authorization: Bearer <apiKey>` —— HA 集成与 /rest/* 客户端按惯例只发 Bearer,
 //      里面装的却是长期 apiKey(而不是 JWT)。这条链路必须靠 jwt.verify 抛错后回落
 //      apiKey 索引才能通;一旦回落被砍掉,HA 集成会集体 401。
 //   ② JWT 载荷只有 `sub` 没有 `uid`(外部签发 / 老版本 token)—— Bearer 与
 //      X-ND-Authorization 两个头都必须认,不能只认 ?token= 那一条。
-//   ③ 存量行 apiKeyHash 回填**写库失败**(磁盘只读 / 锁冲突)—— 索引仍要建起来,
-//      认证照常通过;回填只是「下次不用再算」的优化,不是通过的前提。
 import { describe, it, expect, beforeEach, beforeAll, afterEach, vi } from "vitest";
 import { Hono } from "hono";
 import { v4 as uuidv4 } from "uuid";
@@ -20,7 +18,7 @@ import { db } from "../../src/db/index.js";
 import { users } from "../../src/db/schema.js";
 import { eq } from "drizzle-orm";
 import { authMiddleware, invalidateAuthCaches } from "../../src/middleware/auth.js";
-import { generateToken, hashApiKey } from "../../src/utils/auth.js";
+import { generateToken } from "../../src/utils/auth.js";
 import { JWT_SECRET } from "../../src/utils/env.js";
 
 type Any = any;
@@ -72,7 +70,7 @@ afterEach(() => {
 describe("Bearer 头里装 apiKey(不是 JWT)", () => {
   it("jwt.verify 抛错后回落 apiKey 索引 → 通过(HA 集成的常规形态)", async () => {
     const apiKey = `mf_${uuidv4().replace(/-/g, "")}`;
-    const id = insertUser({ apiKey, apiKeyHash: hashApiKey(apiKey), apiKeyExpiresAt: null });
+    const id = insertUser({ apiKey, apiKeyExpiresAt: null });
 
     const res = await makeApp().request("/ping", { headers: { Authorization: `Bearer ${apiKey}` } });
     expect(res.status).toBe(200);
@@ -112,38 +110,6 @@ describe("JWT 载荷只有 sub", () => {
     const res = await makeApp().request("/ping", { headers: { Authorization: `Bearer ${token}` } });
     expect(res.status).toBe(200);
     expect((await body(res)).user.id).toBe(real);
-  });
-});
-
-// ==================== apiKeyHash 回填失败 ====================
-
-describe("存量行 apiKeyHash 回填失败", () => {
-  it("写库抛错 → 不阻断:索引照样建起来,本次认证通过", async () => {
-    const apiKey = `mf_${uuidv4().replace(/-/g, "")}`;
-    const id = insertUser({ apiKey, apiKeyHash: null, apiKeyExpiresAt: null });
-
-    // 模拟回填目标不可写(只读盘 / 锁冲突)。回填只是缓存优化,绝不是认证的前提。
-    vi.spyOn(db as Any, "update").mockImplementation(() => {
-      throw new Error("database is locked");
-    });
-
-    const res = await makeApp().request("/ping", { headers: { "X-API-Key": apiKey } });
-    expect(res.status).toBe(200);
-    expect((await body(res)).user.id).toBe(id);
-    // 回填确实没成功(不伪造「已自愈」的假象),下次建索引会再算一次
-    expect(userRow(id).apiKeyHash).toBeNull();
-  });
-
-  it("回填失败后索引仍可用:同一个 apiKey 连续两次都能通过", async () => {
-    const apiKey = `mf_${uuidv4().replace(/-/g, "")}`;
-    insertUser({ apiKey, apiKeyHash: null, apiKeyExpiresAt: null });
-    vi.spyOn(db as Any, "update").mockImplementation(() => {
-      throw new Error("database is locked");
-    });
-
-    const app = makeApp();
-    expect((await app.request("/ping", { headers: { "X-API-Key": apiKey } })).status).toBe(200);
-    expect((await app.request("/ping", { headers: { "X-API-Key": apiKey } })).status).toBe(200);
   });
 });
 

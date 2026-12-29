@@ -50,7 +50,6 @@ describe("prefetchConfig 读优先级与钳制(core-prefetch 插件配置)", () 
     expect(s.lookahead).toBe(2);
     expect(s.concurrency).toBe(2);
     expect(s.budgetRatio).toBe(0.5);
-    expect(s.deadlineSec).toBe(120);
     expect(s.stallSec).toBe(30);
     expect(s.entryTtlSec).toBe(1800);
     expect(s.maxAltSources).toBe(3);
@@ -61,7 +60,6 @@ describe("prefetchConfig 读优先级与钳制(core-prefetch 插件配置)", () 
       lookahead: 99,
       concurrency: 0,
       budgetRatio: 2,
-      deadlineSec: -5,
       stallSec: 9999,
       entryTtlSec: 1,
       maxAltSources: 100,
@@ -69,7 +67,6 @@ describe("prefetchConfig 读优先级与钳制(core-prefetch 插件配置)", () 
     expect(s.lookahead).toBe(5);
     expect(s.concurrency).toBe(2);
     expect(s.budgetRatio).toBe(1);
-    expect(s.deadlineSec).toBe(10);
     expect(s.stallSec).toBe(300);
     expect(s.entryTtlSec).toBe(1800);
     expect(s.maxAltSources).toBe(8);

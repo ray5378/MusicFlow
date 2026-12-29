@@ -32,7 +32,6 @@ import {
   roamPhysicalPlaylistIdFor,
   keywordIdFromRoamId,
   getKeywordRoamUserState,
-  migrateLegacySharedKeywordRoam,
   refreshKeywordSharedMeta,
 } from "../../src/services/plugin/keywordRoam.js";
 import { cleanupUserPluginCopies } from "../../src/services/smartShuffle/userPlaylists.js";
@@ -312,7 +311,6 @@ describe("动态漫游歌单(每用户物理副本)", () => {
     expect(pl.source_platform).toBe("");
     expect(pl.external_id).toBeNull();
     expect(pl.sync_enabled).toBe(0);
-    expect(pl.favorite).toBe(0);
     expect(pl.plugin_logical_id).toBe(logicalId);
     expect(pl.song_count).toBe(3);
     expect(pl.comment).toContain("2026-12-20");
@@ -460,53 +458,6 @@ describe("动态漫游歌单(每用户物理副本)", () => {
     const row = sqlite.prepare("SELECT * FROM keywords WHERE id = ?").get(kwId) as any;
     expect(row.cover_ref).toBeNull();
     expect(row.cover_playlist_id).toBeNull();
-  });
-
-  it("旧全局共享 pl-kw-* 行迁移删除(无只读兜底),随后按用户懒生成", () => {
-    setConfig({ keywords: ["抖音"] }, 1);
-    syncKeywordsFromConfig();
-    seedSong("s1");
-    seedPlaylist({ id: "p1", name: "抖音一", isPublic: 1 });
-    addPlaylistSongs("p1", ["s1"]);
-    const kwId = keywordIdFor("抖音");
-    const logicalId = roamPlaylistIdFor(kwId);
-    // 旧共享行(source_plugin='keyword-roam', plugin_logical_id 为空)
-    seedPlaylist({ id: logicalId, name: "抖音·漫游", isPublic: 1, sourcePlugin: KEYWORD_ROAM_SOURCE_PLUGIN });
-    addPlaylistSongs(logicalId, ["s1"]);
-    expect(sqlite.prepare("SELECT id FROM playlists WHERE id = ?").get(logicalId)).toBeTruthy();
-
-    expect(migrateLegacySharedKeywordRoam()).toBe(1);
-    expect(sqlite.prepare("SELECT id FROM playlists WHERE id = ?").get(logicalId)).toBeUndefined();
-    expect(
-      (sqlite.prepare("SELECT COUNT(*) AS n FROM playlist_songs WHERE playlist_id = ?").get(logicalId) as any).n,
-    ).toBe(0);
-
-    const r = ensureKeywordRoam(kwId, USER_A, { force: true, dateStr: "2026-12-20" })!;
-    expect(r.total).toBe(1);
-    expect(r.physicalId).toBe(roamPhysicalPlaylistIdFor(kwId, USER_A));
-  });
-
-  it("旧共享迁移不误删外置插件 pl-kw-* 歌单(go-music-dl 关键词入库)", () => {
-    setConfig({ keywords: ["抖音"] }, 1);
-    syncKeywordsFromConfig();
-    seedSong("s1");
-    seedPlaylist({
-      id: "pl-kw-kugou-7690288",
-      name: "抖音热歌",
-      isPublic: 1,
-      sourcePlugin: "go-music-dl",
-      sourceUrl: "gmdl://keyword/kugou/7690288",
-      coverArt: "cover.jpg",
-    });
-    addPlaylistSongs("pl-kw-kugou-7690288", ["s1"]);
-    const kwId = keywordIdFor("抖音");
-    const logicalId = roamPlaylistIdFor(kwId);
-    seedPlaylist({ id: logicalId, name: "抖音·漫游", isPublic: 1, sourcePlugin: KEYWORD_ROAM_SOURCE_PLUGIN });
-    addPlaylistSongs(logicalId, ["s1"]);
-
-    expect(migrateLegacySharedKeywordRoam()).toBe(1);
-    expect(sqlite.prepare("SELECT id FROM playlists WHERE id = ?").get("pl-kw-kugou-7690288")).toBeTruthy();
-    expect(sqlite.prepare("SELECT id FROM playlists WHERE id = ?").get(logicalId)).toBeUndefined();
   });
 
   it("同日封面指向的命中歌单被删:refresh 立即重抽可用封面", () => {

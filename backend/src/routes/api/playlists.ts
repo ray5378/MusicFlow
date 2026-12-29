@@ -653,11 +653,9 @@ app.post("/v1/playlists/:id/convert-to-local", permMiddleware(PERM.PLAYLIST_MANA
 });
 
 // 收藏 / 取消收藏歌单。Body: { favorite: boolean }。
-// 收藏平台歌单(sourceUrl 非空):保留来源信息供每天自动同步,置 favorite + syncEnabled=1
-// 收藏歌单按用户隔离:任意登录用户都能收藏/取消(不再限 owner/admin),
-// 写入 playlist_favorites(user_id × playlist_id)。收藏后的副作用与原先一致:
-// 平台歌单收藏后转本地并开启每天自动同步(每天同步默认打开),并脱离每日推荐轮换。
-// 取消收藏平台歌单:仅移除当前用户的收藏标记,恢复每日推荐轮换身份(syncAll 重新管理)。
+// 收藏平台歌单(sourceUrl 非空):保留来源信息供每天自动同步,置 syncEnabled=1。
+// 收藏歌单按用户隔离:任意登录用户都能收藏/取消,写入 playlist_favorites(user_id × playlist_id)。
+// 平台歌单收藏后开启每天自动同步(每天同步默认打开);取消收藏仅移除当前用户的收藏标记。
 
 app.post("/v1/playlists/:id/favorite", permMiddleware(PERM.FAVORITES_MANAGE), async (c) => {
   const user = c.get("user");
@@ -688,8 +686,6 @@ app.post("/v1/playlists/:id/favorite", permMiddleware(PERM.FAVORITES_MANAGE), as
     const isCopy = !!playlist.pluginLogicalId;
     if (!isCopy) {
       db.update(playlists).set({
-        // 兼容旧全局字段:仍置 1(有用户收藏),供每日推荐轮换保护等旧逻辑判断。
-        favorite: 1,
         // 平台歌单收藏后每天自动同步(默认打开);本地歌单保持原 syncEnabled 不变。
         syncEnabled: isPlatform ? 1 : playlist.syncEnabled || 0,
         updatedAt: now,
@@ -701,11 +697,6 @@ app.post("/v1/playlists/:id/favorite", permMiddleware(PERM.FAVORITES_MANAGE), as
       eq(playlistFavorites.userId, user.id),
       eq(playlistFavorites.playlistId, physicalId),
     )).run();
-    // 若无任何用户收藏该歌单,清除全局收藏标记(恢复可被每日推荐轮换的资格)。
-    const others = db.select({ c: count() }).from(playlistFavorites).where(eq(playlistFavorites.playlistId, physicalId)).get()?.c ?? 0;
-    if (others === 0 && !playlist.pluginLogicalId) {
-      db.update(playlists).set({ favorite: 0, updatedAt: now }).where(eq(playlists.id, physicalId)).run();
-    }
   }
   return c.json({ success: true, favorite });
 });
@@ -927,7 +918,6 @@ app.post("/v1/playlists/:id/save-as", permMiddleware(PERM.PLAYLIST_MANAGE), asyn
       songCount: playable.length,
       duration: Math.round(duration),
       syncEnabled: 0,
-      favorite: 0,
       sourceUrl: null,
       sourcePlatform: "",
       sourcePlugin: null,

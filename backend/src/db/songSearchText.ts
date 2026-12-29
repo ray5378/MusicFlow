@@ -9,18 +9,12 @@
 //   · 短查询先在窄表上做 LIKE 预筛，再回原表用原 LIKE 条件做最终语义校验，
 //     结果与纯 LIKE 完全一致；
 //   · 触发器随 songs INSERT/UPDATE/DELETE 同步，覆盖所有写入路径；
-//   · 首次升级一次性回填，由 settings 标记 db.song_search_text_v1 保证只跑一次。
 //   · 窄表 15.3 万行顺序扫描约 25ms，预筛后查询合计 ~30ms。
 //
 // 注意：宽表/窄表都存原始文本、查询沿用 LIKE（SQLite ASCII 大小写不敏感），
-// 与旧行为一致；含 `%`/`_` 通配符的查询不走预筛（见 utils/searchFts.ts）。
+// 含 `%`/`_` 通配符的查询不走预筛（见 utils/searchFts.ts）。
 
 import type { Database as DatabaseType } from "better-sqlite3";
-import { createLogger } from "../utils/logger.js";
-
-const log = createLogger("db");
-
-export const SONG_SEARCH_TEXT_MARKER = "db.song_search_text_v1";
 
 export function ensureSongSearchText(sqlite: DatabaseType): void {
   sqlite.exec(`
@@ -47,28 +41,4 @@ export function ensureSongSearchText(sqlite: DatabaseType): void {
       );
     END;
   `);
-
-  try {
-    const marker = sqlite.prepare("SELECT value FROM settings WHERE key = ?").get(SONG_SEARCH_TEXT_MARKER) as { value?: string } | undefined;
-    if (marker?.value === "1") return;
-    const songCount = (sqlite.prepare("SELECT COUNT(*) AS n FROM songs").get() as { n: number }).n;
-    if (songCount > 0) {
-      const t0 = Date.now();
-      sqlite.transaction(() => {
-        sqlite.exec("DELETE FROM song_search_text");
-        sqlite.exec(`
-          INSERT INTO song_search_text(song_id, text)
-          SELECT id,
-            coalesce(title, '') || char(10) || coalesce(artist, '') || char(10) || coalesce(album, '')
-          FROM songs
-        `);
-      })();
-      log.info(`song_search_text 首次回填完成:${songCount} 行,${Date.now() - t0}ms`);
-    }
-    sqlite.prepare("INSERT INTO settings (key, value, updated_at) VALUES (?, '1', ?) ON CONFLICT(key) DO UPDATE SET value = '1', updated_at = excluded.updated_at")
-      .run(SONG_SEARCH_TEXT_MARKER, new Date().toISOString());
-  } catch (e) {
-    // 回填失败不应阻断启动；标记未写入时短查询会自动回退 LIKE（见 utils/searchFts.ts）。
-    log.warn(`song_search_text 初始化失败,短查询回退 LIKE:${(e as Error)?.message || e}`);
-  }
 }

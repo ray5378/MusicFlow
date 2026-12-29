@@ -16,14 +16,11 @@ import {
 } from "../../services/source/streamBufferConfig.js";
 import {
   BusinessErrorCode,
-  PLAY_PREFERENCE_PLUGIN_ID,
   adminMiddleware,
   apiError,
   backfillStatus,
   clearStreamFallbackCache,
   createLogger,
-  db,
-  eq,
   getCoverCacheBytes,
   getLibraryIndexStats,
   getLyricsCacheEntries,
@@ -41,8 +38,6 @@ import {
   listAvailableStreamSources,
   log,
   logLevelSnapshot,
-  plugins,
-  preferLocalEnabled,
   reclaimManual,
   saveLogLevel,
   setLyricsCoversSettings,
@@ -150,41 +145,15 @@ app.put("/v1/admin/log-settings", adminMiddleware, async (c) => {
 });
 
 // ==================== Playback settings ====================
-// 播放优选(首选 Local)已并入「播放优选」内置插件(core-play-preference):
-// 该端点保留仅为兼容旧调用方,读写直接落到插件配置——
-// 关闭插件 = preferLocal 失效(按原源播放);插件的 preferLocal 子开关 = 旧版
-// 全局设置 playback.preferLocal 的唯一真源。UI 入口在「插件管理」页开关/配置。
-
-app.get("/v1/playback/settings", adminMiddleware, (c) => c.json({
-  preferLocal: preferLocalEnabled(),
-}));
-
-app.put("/v1/playback/settings", adminMiddleware, async (c) => {
-  const body = await c.req.json().catch(() => ({}));
-  if (typeof body.preferLocal === "boolean") {
-    const p = db.select().from(plugins).where(eq(plugins.id, PLAY_PREFERENCE_PLUGIN_ID)).get();
-    if (p) {
-      let cfg: any = {};
-      try { cfg = p.config ? JSON.parse(p.config) : {}; } catch { /* keep {} */ }
-      cfg.preferLocal = body.preferLocal;
-      db.update(plugins)
-        .set({ config: JSON.stringify(cfg), updatedAt: new Date().toISOString() })
-        .where(eq(plugins.id, p.id))
-        .run();
-    }
-  }
-  return c.json({ success: true });
-});
+// 播放优选(首选 Local)已并入「播放优选」内置插件(core-play-preference),
+// 配置入口在「插件管理」页。
 
 // ==================== Lyrics / covers media-fetch settings + backfill ====================
-// A(按需)/B(落库)/C(批量补全) + 独立选源(providerId)。设置存全局 settings 表:
+// A(按需)/B(落库)/C(批量补全) + 独立选源(providerPriority)。设置存全局 settings 表:
 // 行为归核心、UI 按能力挂载(lyricProvider/coverProvider 插件配置页),与具体
 // 插件解耦——换插件设置不变,选中插件被禁用/卸载自动回退全部启用 provider。
 
 app.get("/v1/lyrics/settings", adminMiddleware, (c) => c.json({
-  providerId: getSetting("lyrics.providerId", ""),
-  // 兼容:providerPriority 为空且旧 providerId 有值时按 [providerId] 返回(旧值视作首项,
-  // 前端自动迁移为列表首项);providerId 字段继续返回,不破坏别的消费方。
   providerPriority: getProviderPriority("lyrics"),
   onDemand: getSettingBool("lyrics.onDemand", true),
   persist: getSettingBool("lyrics.persist", false),
@@ -193,7 +162,6 @@ app.get("/v1/lyrics/settings", adminMiddleware, (c) => c.json({
 app.put("/v1/lyrics/settings", adminMiddleware, (c) => setLyricsCoversSettings(c, "lyrics"));
 
 app.get("/v1/covers/settings", adminMiddleware, (c) => c.json({
-  providerId: getSetting("cover.providerId", ""),
   providerPriority: getProviderPriority("cover"),
   onDemand: getSettingBool("cover.onDemand", true),
   persist: getSettingBool("cover.persist", true),
@@ -257,7 +225,7 @@ app.put("/v1/playback-sources/buffer-settings", adminMiddleware, async (c) => {
 
 // 2026-12-20:预取/判官参数已整张搬进内置插件 core-prefetch(plugins 表 config),
 // 原 /v1/playback-sources/prefetch-settings 端点随 UI 卡片一并移除;配置读写走
-// 插件管理页的插件配置表单(PUT /v1/plugins/core-prefetch),兼容旧值由升级迁移完成。
+// 插件管理页的插件配置表单(PUT /v1/plugins/core-prefetch)。
 
 // 手动批量补全(节流执行,后台运行;同种任务在跑则返回 running=true)
 

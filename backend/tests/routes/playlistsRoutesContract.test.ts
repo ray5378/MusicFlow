@@ -409,13 +409,12 @@ describe("POST /v1/playlists/:id/favorite", () => {
     expect((await post("/v1/playlists/nope/favorite", { favorite: true })).status).toBe(404);
   });
 
-  it("收藏本地歌单:写多对多关系 + 置全局标记,保持原 syncEnabled", async () => {
+  it("收藏本地歌单:写多对多关系,保持原 syncEnabled", async () => {
     const id = seedPlaylist({ sourceUrl: null, syncEnabled: 0 });
     const r = await post(`/v1/playlists/${id}/favorite`, { favorite: true });
     expect(r.status).toBe(200);
     expect(await r.json()).toEqual({ success: true, favorite: true });
     expect(db.select().from(playlistFavorites).where(eq(playlistFavorites.playlistId, id)).all()).toHaveLength(1);
-    expect(rowOf(id)?.favorite).toBe(1);
     expect(rowOf(id)?.syncEnabled).toBe(0);
   });
 
@@ -451,16 +450,15 @@ describe("POST /v1/playlists/:id/favorite", () => {
     expect(ownerView.items.find((i: Any) => i.id === id).favorite).toBe(false);
   });
 
-  it("取消收藏:仅删自己的记录;无人收藏时清掉全局标记", async () => {
+  it("取消收藏:仅删自己的记录", async () => {
     const id = seedPlaylist();
     await post(`/v1/playlists/${id}/favorite`, { favorite: true });
     const r = await post(`/v1/playlists/${id}/favorite`, { favorite: false });
     expect(await r.json()).toEqual({ success: true, favorite: false });
     expect(db.select().from(playlistFavorites).where(eq(playlistFavorites.playlistId, id)).all()).toHaveLength(0);
-    expect(rowOf(id)?.favorite).toBe(0);
   });
 
-  it("取消收藏:仍有别人收藏 → 全局标记保留", async () => {
+  it("取消收藏:仍有别人收藏 → 对方收藏记录保留", async () => {
     // 收藏已按可见性校验(规格:不得对他人私有歌单写收藏),用公开歌单让两个用户都可收藏。
     const id = seedPlaylist({ isPublic: 1 });
     currentUser = { id: OTHER, isAdmin: false };
@@ -468,14 +466,16 @@ describe("POST /v1/playlists/:id/favorite", () => {
     currentUser = { id: OWNER, isAdmin: false };
     await post(`/v1/playlists/${id}/favorite`, { favorite: true });
     await post(`/v1/playlists/${id}/favorite`, { favorite: false });
-    expect(rowOf(id)?.favorite).toBe(1);
+    const remain = db.select().from(playlistFavorites).where(eq(playlistFavorites.playlistId, id)).all();
+    expect(remain).toHaveLength(1);
+    expect(remain[0].userId).toBe(OTHER);
   });
 
   it("favorite 非 true 一律按取消处理(false 才是取消,别的值也不该当收藏)", async () => {
     const id = seedPlaylist();
     await post(`/v1/playlists/${id}/favorite`, { favorite: true });
     await post(`/v1/playlists/${id}/favorite`, { favorite: "yes" });
-    expect(rowOf(id)?.favorite).toBe(0);
+    expect(db.select().from(playlistFavorites).where(eq(playlistFavorites.playlistId, id)).all()).toHaveLength(0);
   });
 });
 

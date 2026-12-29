@@ -53,7 +53,6 @@ app.get("/v1/daily-recommend", adminMiddleware, (c) => {
 
   return c.json({
     enabled: getBool("daily_recommend_enabled", true),
-    hour: parseInt(get("daily_recommend_hour", "3"), 10) || 3,
     time: formatDailyTime(),
     candidates,
     pickedToday: picked,
@@ -65,8 +64,7 @@ app.get("/v1/daily-recommend", adminMiddleware, (c) => {
 });
 
 // Update daily-recommend config (master switch + schedule time).
-// - `time`: "HH:MM"(新,可到分钟),写入 daily_recommend_time;
-// - `hour`: 0-23 整点(旧客户端兼容),等价于把 time 设为 "HH:00";
+// - `time`: "HH:MM"(可到分钟),写入 daily_recommend_time;
 // - 任一变更成功后立即 rearm,让下一次执行按新时刻重排(不必等 24h)。
 // Note: retention is no longer used — only one "每日推荐" playlist exists and
 // each run rebuilds it in place.
@@ -87,15 +85,6 @@ app.put("/v1/daily-recommend/config", adminMiddleware, async (c) => {
     changed = true;
   } else if (body.time !== undefined) {
     return c.json(apiError(BusinessErrorCode.INVALID_PARAM, "errors.common.timeHHMM"), 400);
-  } else if (body.hour !== undefined) {
-    // 旧客户端只发整点:等价于把 time 设为整点,保证新老配置同源生效。
-    const h = parseInt(body.hour, 10);
-    if (!(Number.isFinite(h) && h >= 0 && h <= 23)) {
-      return c.json(apiError(BusinessErrorCode.INVALID_PARAM, "errors.common.hourRange"), 400);
-    }
-    set("daily_recommend_hour", String(h));
-    set("daily_recommend_time", `${String(h).padStart(2, "0")}:00`);
-    changed = true;
   }
   if (changed) rearmDailyScheduler();
   return c.json({ success: true, time: formatDailyTime() });
