@@ -176,7 +176,7 @@ test("通知与监控页提供模拟成功/失败按钮且手机端不横向溢�
     headers: authHeaders,
     data: {
       name: "E2E 模拟按钮检查",
-      url: "http://127.0.0.1:1/hook",
+      urls: ["http://127.0.0.1:1/hook"],
       monitorEnabled: true,
       monitorTargets: ["ma:backend"],
     },
