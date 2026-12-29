@@ -14,9 +14,6 @@ import {
   getSmartShuffleConfigState,
   getEffectiveWindowDays,
   getRetentionDays,
-  getRetentionSource,
-  getSmartShuffleSettings,
-  setDefaultDays,
   onPlaylistRemoved,
   onPluginDeclarationsChanged,
   normalizeSmartShufflePluginConfigForSave,
@@ -65,6 +62,8 @@ describe("core-smart-shuffle 插件 manifest 与注册", () => {
     const f = smartShuffleManifest.configSchema.find((x) => x.key === "defaultDays");
     expect(f?.type).toBe("number");
     expect(f?.default).toBe(7);
+    expect(f?.help).toContain("播放历史保留");
+    expect(f?.help).toContain("二次确认");
     expect(smartShuffleManifest.configSchema.find((x) => x.key === "playlistOverrides")).toBeUndefined();
   });
 
@@ -84,18 +83,12 @@ describe("全局窗口与保留期语义", () => {
     expect(getEffectiveWindowDays("pl-daily-local:u1")).toBe(7);
     expect(getEffectiveWindowDays("pl-daily-today")).toBe(7);
     expect(getRetentionDays()).toBe(7);
-    expect(getRetentionSource()).toEqual({ type: "default", days: 7 });
   });
 
-  it("停用插件后仍按已保存配置读取窗口/保留期与设置", () => {
+  it("停用插件后仍按已保存配置读取窗口/保留期", () => {
     setRawConfig({ defaultDays: 9, playlistOverrides: { "pl-daily-today": 21 } }, 0);
     expect(getEffectiveWindowDays("pl-daily-today")).toBe(9);
     expect(getRetentionDays()).toBe(9);
-    const s = getSmartShuffleSettings();
-    expect(s.enabled).toBe(false);
-    expect(s.defaultDays).toBe(9);
-    expect(s.retentionDays).toBe(9);
-    expect((s as any).windows).toBeUndefined();
     expect(smartShuffleApi().isEnabled()).toBe(false);
   });
 
@@ -123,19 +116,6 @@ describe("全局窗口与保留期语义", () => {
 });
 
 describe("管理员写配置校验", () => {
-  it("setDefaultDays 拒绝 <1 与非数字;合法值保存后立即生效并剔除旧覆盖表", () => {
-    setRawConfig({ defaultDays: 7, playlistOverrides: { "pl-daily-local": 30 } });
-    expect(setDefaultDays(0).ok).toBe(false);
-    expect(setDefaultDays("abc").ok).toBe(false);
-    expect(setDefaultDays(14).ok).toBe(true);
-    expect(getEffectiveWindowDays("pl-daily-today")).toBe(14);
-    expect(getRetentionDays()).toBe(14);
-    const row = sqlite.prepare("SELECT config FROM plugins WHERE name = ?").get(SMART_SHUFFLE_PLUGIN_ID) as any;
-    const cfg = JSON.parse(row.config);
-    expect(cfg.defaultDays).toBe(14);
-    expect(cfg.playlistOverrides).toBeUndefined();
-  });
-
   it("通用插件配置保存:校验 defaultDays、剔除 playlistOverrides、保留其它键", () => {
     const existing = JSON.stringify({ defaultDays: 7, playlistOverrides: { "pl-daily-today": 12 }, baseUrl: "" });
     const keep = normalizeSmartShufflePluginConfigForSave(existing, { defaultDays: 5, baseUrl: "http://x" });
@@ -187,13 +167,5 @@ describe("smartShuffleApi 门面", () => {
       items: [{ entryKey: "dup", songId: "s1" }, { entryKey: "dup", songId: "s2" }],
     });
     expect(out).toBeNull();
-  });
-
-  it("getSettings 返回全局默认窗口与保留期", () => {
-    setRawConfig({ defaultDays: 7, playlistOverrides: { "pl-daily-local": 4 } });
-    const s = smartShuffleApi().getSettings();
-    expect(s.defaultDays).toBe(7);
-    expect(s.retentionDays).toBe(7);
-    expect(s.retentionSource).toEqual({ type: "default", days: 7 });
   });
 });

@@ -20,11 +20,8 @@ import type {
 import {
   getEffectiveWindowDays,
   getRetentionDays,
-  getSmartShuffleSettings,
   normalizeSmartShufflePluginConfigForSave,
   smartShuffleResetConfig,
-  setDefaultDays,
-  parseDaysValue,
   recomputeRetentionAndCleanup,
   onPlaylistRemoved,
   onPluginDeclarationsChanged,
@@ -295,8 +292,6 @@ export interface SmartShuffleApi {
   getEffectiveWindowDays(playlistId: string): number;
   /** 播放历史保留期 = 全局默认窗口天数,只决定历史存多久。 */
   getRetentionDays(): number;
-  /** 设置页只读视图(全局默认窗口/保留期)。 */
-  getSettings(): ReturnType<typeof getSmartShuffleSettings>;
   /** 生成智能顺序;停用/异常/自校验失败返回 null(消费方降级普通随机)。 */
   buildOrder(input: BuildOrderInput): BuildOrderResult | null;
   /** 按 entryKey 的增量映射(纯函数)。 */
@@ -311,7 +306,6 @@ export function smartShuffleApi(): SmartShuffleApi {
     },
     getEffectiveWindowDays,
     getRetentionDays,
-    getSettings: getSmartShuffleSettings,
     buildOrder(input: BuildOrderInput): BuildOrderResult | null {
       const reg = getEnabledByCapability("smartShuffle")[0];
       const fn = reg?.impl?.buildOrder;
@@ -338,8 +332,7 @@ export function smartShuffleApi(): SmartShuffleApi {
 export const smartShuffleAdmin = {
   normalizePluginConfigForSave: normalizeSmartShufflePluginConfigForSave,
   resetConfig: smartShuffleResetConfig,
-  setDefaultDays,
-  parseDaysValue,
+  getRetentionDays,
   recomputeRetentionAndCleanup,
   onPlaylistRemoved,
   onPluginDeclarationsChanged,

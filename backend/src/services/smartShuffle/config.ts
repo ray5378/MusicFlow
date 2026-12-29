@@ -6,7 +6,8 @@
 // 重要语义(2026-12-22 定稿):
 //   - 不再支持逐歌单覆盖窗口:所有歌单窗口一律 = defaultDays;
 //   - getRetentionDays() = defaultDays,只决定 play_history 保留多久;
-//   - 调小 defaultDays 会立即清理更早历史(路由层负责二次确认);
+//   - 唯一入口为插件配置保存/恢复默认(通用插件路由),不再有独立设置接口;
+//   - 调小 defaultDays 会立即清理更早历史(未带 confirm:true 时路由层返回 409);
 //   - 读配置/推导保留期不受插件停用影响(直接读 plugins 行,不走 getPluginConfig,
 //     因为后者在停用时返回 null);
 //   - 历史遗留的 playlistOverrides 字段读时忽略,写配置时自动剔除。
@@ -23,11 +24,6 @@ import {
 export interface SmartShuffleConfigState {
   enabled: boolean;
   defaultDays: number;
-}
-
-export interface RetentionSource {
-  type: "default";
-  days: number;
 }
 
 function clampDays(n: number): number {
@@ -116,47 +112,6 @@ export function getRetentionDays(): number {
   return clampDays(getSmartShuffleConfigState().defaultDays);
 }
 
-/** 保留期来源(恒为全局默认窗口),供设置页展示/接口兼容。 */
-export function getRetentionSource(): RetentionSource {
-  return { type: "default", days: getRetentionDays() };
-}
-
-/** 设置页展示:全局默认窗口 + 保留期。 */
-export function getSmartShuffleSettings() {
-  const state = getSmartShuffleConfigState();
-  return {
-    pluginId: SMART_SHUFFLE_PLUGIN_ID,
-    enabled: state.enabled,
-    defaultDays: state.defaultDays,
-    retentionDays: getRetentionDays(),
-    retentionSource: getRetentionSource(),
-  };
-}
-
-function persistConfig(state: SmartShuffleConfigState): boolean {
-  try {
-    const prev = sqlite
-      .prepare("SELECT config FROM plugins WHERE name = ?")
-      .get(SMART_SHUFFLE_PLUGIN_ID) as { config: string | null } | undefined;
-    if (!prev) return false;
-    let old: Record<string, any> = {};
-    try {
-      old = prev.config ? JSON.parse(prev.config) : {};
-    } catch {
-      old = {};
-    }
-    const next: Record<string, any> = { ...old, defaultDays: state.defaultDays };
-    delete next.playlistOverrides;
-    sqlite
-      .prepare("UPDATE plugins SET config = ?, updated_at = ? WHERE name = ?")
-      .run(JSON.stringify(next), new Date().toISOString(), SMART_SHUFFLE_PLUGIN_ID);
-    invalidatePluginCatalog();
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 /**
  * 通用 PUT /v1/plugins/:id 与 reset-config 的配置合并:
  *  - defaultDays 严格校验 ≥1(否则报错);
@@ -200,16 +155,6 @@ export function normalizeSmartShufflePluginConfigForSave(
 /** reset-config 用:全局默认窗口恢复 7 天。 */
 export function smartShuffleResetConfig(_existingRaw: string | null | undefined): Record<string, any> {
   return { defaultDays: SMART_SHUFFLE_DEFAULT_DAYS };
-}
-
-/** 管理员写默认窗口(严格校验)。不触发清理;由调用方决定是否清理。 */
-export function setDefaultDays(input: unknown): { ok: true; config: SmartShuffleConfigState } | { ok: false; error: string } {
-  const days = parseDaysValue(input);
-  if (days === null) return { ok: false, error: "defaultDays 必须为 ≥1 的整数天数" };
-  const state = getSmartShuffleConfigState();
-  const next = { ...state, defaultDays: days };
-  const ok = persistConfig(next);
-  return ok ? { ok: true, config: next } : { ok: false, error: "保存配置失败" };
 }
 
 /** 重算保留期并立即清理播放历史(返回本次删除行数)。 */

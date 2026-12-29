@@ -56,6 +56,17 @@ function isSmartShuffleRow(p: { id?: string | null; name?: string | null }): boo
   return p.name === SMART_SHUFFLE_PLUGIN_ID || p.id === SMART_SHUFFLE_PLUGIN_ID;
 }
 
+/** 调小智能随机保留期(会立即不可逆清理更早播放历史)的二次确认错误。
+ *  唯一入口已收敛到插件配置保存/恢复默认,前端捕获 409 后带 confirm:true 重提。 */
+function retentionDecreaseConflict(oldRetentionDays: number, newRetentionDays: number) {
+  return {
+    ...apiError(BusinessErrorCode.CONFLICT, "调小保留期会立即删除更早的播放历史,请确认(confirm: true)"),
+    code: "RETENTION_DECREASE_CONFIRM_REQUIRED",
+    oldRetentionDays,
+    newRetentionDays,
+  };
+}
+
 /** Derive a fresh default config from a plugin manifest's configSchema.
  *  Generic "restore defaults" for any plugin: only fields that declare a
  *  `default` are emitted; `baseUrl` is always present for source plugins'
@@ -186,6 +197,17 @@ app.put("/v1/plugins/:id", adminMiddleware, async (c) => {
       return c.json(apiError(BusinessErrorCode.INVALID_PARAM, merged.error), 400);
     }
     nextConfig = merged.config;
+    if (body.config !== undefined) {
+      const currentRetention = smartShuffleAdmin.getRetentionDays();
+      const nextRetention = Number(nextConfig?.defaultDays);
+      // 调小保留期会立即不可逆清理更早播放历史 → 未带 confirm:true 一律 409,不落库不清理。
+      if (Number.isFinite(nextRetention) && nextRetention < currentRetention && body.confirm !== true) {
+        return c.json(
+          retentionDecreaseConflict(currentRetention, nextRetention),
+          apiErrorStatus(BusinessErrorCode.CONFLICT),
+        );
+      }
+    }
   }
   // 内容判官永久启用不可关闭：保存时忽略 enabled 并清理旧的无标签/总开关字段。
   const isContentJudgeRow = p.id === CONTENT_JUDGE_PLUGIN_ID || p.name === CONTENT_JUDGE_PLUGIN_ID;
@@ -267,6 +289,7 @@ app.put("/v1/plugins/:id", adminMiddleware, async (c) => {
 app.put("/v1/plugins/:id/reset-config", adminMiddleware, async (c) => {
   const p = db.select().from(plugins).where(eq(plugins.id, c.req.param("id")!)).get();
   if (!p) return c.json(apiError(BusinessErrorCode.NOT_FOUND, "errors.plugin.notFound"), 404);
+  const body = await c.req.json().catch(() => ({} as any));
   let manifest: any = {};
   try { manifest = p.manifest ? JSON.parse(p.manifest) : {}; } catch { /* keep {} */ }
   const isContentJudgeRow = p.id === CONTENT_JUDGE_PLUGIN_ID || p.name === CONTENT_JUDGE_PLUGIN_ID;
@@ -285,6 +308,17 @@ app.put("/v1/plugins/:id/reset-config", adminMiddleware, async (c) => {
     : isContentJudgeRow
       ? sanitizeContentJudgeConfig(configDefaultsFromManifest(manifest))
       : configDefaultsFromManifest(manifest);
+  if (isSmartShuffleRow(p)) {
+    const currentRetention = smartShuffleAdmin.getRetentionDays();
+    const nextRetention = Number(fresh?.defaultDays);
+    // 恢复默认(7 天)若小于当前保留期同样会立即清理更早历史 → 未确认返回 409。
+    if (Number.isFinite(nextRetention) && nextRetention < currentRetention && body?.confirm !== true) {
+      return c.json(
+        retentionDecreaseConflict(currentRetention, nextRetention),
+        apiErrorStatus(BusinessErrorCode.CONFLICT),
+      );
+    }
+  }
   db.update(plugins)
     .set({ config: JSON.stringify(fresh), updatedAt: new Date().toISOString() })
     .where(eq(plugins.id, p.id))

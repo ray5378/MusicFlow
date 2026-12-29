@@ -195,23 +195,6 @@
       </el-card>
     </template>
 
-    <!-- ===== 智能随机播放(全局默认窗口 / 保留期;普通用户只读) ===== -->
-    <el-card class="mt-card" data-settings-load="smartShuffle">
-      <h3>{{ t('settings.smartShuffle.title') }}</h3>
-      <p class="theme-desc">{{ t('settings.smartShuffle.desc') }}</p>
-      <div class="setting-item">
-        <div class="setting-label"><div class="title">{{ t('settings.smartShuffle.defaultDays') }}</div><div class="desc">{{ t('settings.smartShuffle.defaultDaysDesc') }}</div></div>
-        <div class="setting-value">
-          <el-input-number v-model="smartDefaultDays" :min="1" :max="3650" :disabled="!smartCanEdit" />
-          <el-button v-if="smartCanEdit" type="primary" :loading="smartSaving" @click="saveSmartDefaultDays">{{ t('common.save') }}</el-button>
-        </div>
-      </div>
-      <div class="setting-item">
-        <div class="setting-label"><div class="title">{{ t('settings.smartShuffle.retention') }}</div><div class="desc">{{ t('settings.smartShuffle.retentionDesc') }}</div></div>
-        <div class="setting-value"><span class="pace-hint">{{ t('settings.smartShuffle.retentionValue', { days: smartRetentionDays }) }}</span></div>
-      </div>
-    </el-card>
-
   </div>
 </template>
 
@@ -219,7 +202,6 @@
 import { ref, computed, onMounted, onUnmounted } from "vue";
 import { useI18n } from "vue-i18n";
 import { ElMessage, ElMessageBox } from "element-plus";
-import { isRetentionDecreaseConfirmError } from "../../utils/smartShuffleUi";
 import api from "@/api";
 import { useAuthStore } from "@/stores/auth";
 import { useLocaleStore } from "@/stores/locale";
@@ -498,56 +480,6 @@ async function saveLogLevel(lv: LogLevelValue) {
   }
 }
 
-// ---------- 智能随机播放(配置归 core-smart-shuffle 插件;全局默认窗口,普通用户只读) ----------
-const smartDefaultDays = ref(7);
-const smartRetentionDays = ref(7);
-const smartCanEdit = ref(false);
-const smartSaving = ref(false);
-
-function applySmartSettings(data: any) {
-  if (!data || typeof data !== "object") return;
-  if (Number.isFinite(data.defaultDays)) smartDefaultDays.value = data.defaultDays;
-  if (Number.isFinite(data.retentionDays)) smartRetentionDays.value = data.retentionDays;
-  smartCanEdit.value = !!data.canEdit;
-}
-
-async function loadSmartShuffle() {
-  try {
-    const res = await api.get("/rest/api/v1/smart-shuffle/settings");
-    applySmartSettings(res.data);
-  } catch { /* 静默 */ }
-}
-
-async function putSmartWithConfirm(url: string, payload: Record<string, any>) {
-  try {
-    return await api.put(url, payload);
-  } catch (e: any) {
-    const data = e?.response?.data;
-    if (isRetentionDecreaseConfirmError(e)) {
-      await ElMessageBox.confirm(
-        t("settings.smartShuffle.confirmDecrease", { oldDays: data.oldRetentionDays, newDays: data.newRetentionDays }),
-        t("settings.smartShuffle.confirmTitle"),
-        { type: "warning", confirmButtonText: t("common.confirm"), cancelButtonText: t("common.cancel") },
-      );
-      return await api.put(url, { ...payload, confirm: true });
-    }
-    throw e;
-  }
-}
-
-async function saveSmartDefaultDays() {
-  smartSaving.value = true;
-  try {
-    const res = await putSmartWithConfirm("/rest/api/v1/smart-shuffle/default-days", { defaultDays: smartDefaultDays.value });
-    applySmartSettings(res.data);
-    ElMessage.success(t("settings.smartShuffle.saved"));
-  } catch (e: any) {
-    if (e !== "cancel" && e !== "close") ElMessage.error(apiErrorText(e, t("settings.saveFailed")));
-  } finally {
-    smartSaving.value = false;
-  }
-}
-
 // ---- 打开速度:配置卡「进视口才拉」(2026-10-14) ----
 // 原先一进页面并发 6 个 GET(版本 / 代理 / 档位 / 内存 / 定时 + 管理员日志等级)。
 // 这些卡纵向排列,屏幕外的卡没必要在首屏就请求 → 按卡片进视口(rootMargin 200px)才拉,
@@ -559,7 +491,6 @@ const settingCardLoaders: Record<string, () => void> = {
   batchPace: () => { void loadBatchPace(); },
   daily: () => { void loadDailyConfig(); },
   memory: () => { void loadMemorySettings(); },
-  smartShuffle: () => { void loadSmartShuffle(); },
   // 日志等级卡只在管理员可见(模板里 v-if="authStore.isAdmin"):非管理员没有这张卡,
   // 也就没有元素被观察 → 天然不发请求(与原先 if (authStore.isAdmin) 等效)。
   logLevel: () => { void loadLogLevel(); },

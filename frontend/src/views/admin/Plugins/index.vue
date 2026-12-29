@@ -390,6 +390,7 @@ import api, { formatApiError } from "@/api";
 import { useIsMobile } from "@/composables/useIsMobile";
 import { invalidateProvidersCache } from "@/composables/useEntitySearch";
 import { parseManifest, parseConfig } from "@/utils/plugin";
+import { isRetentionDecreaseConfirmError } from "@/utils/smartShuffleUi";
 import { resolveField, localName, localDesc, localDoc, resolvePluginI18n } from "@/utils/pluginI18n";
 
 const { t } = useI18n();
@@ -1368,6 +1369,25 @@ async function testSource() {
   }
 }
 
+/** 保存/恢复默认时调小智能随机保留期(会立即清理更早播放历史):后端返回 409,
+ *  用户确认后带 confirm:true 重提。用户点取消时把 cancel 继续抛出由调用方忽略。 */
+async function putPluginWithRetentionConfirm(url: string, payload: Record<string, any>) {
+  try {
+    return await api.put(url, payload);
+  } catch (e: any) {
+    const data = e?.response?.data;
+    if (isRetentionDecreaseConfirmError(e)) {
+      await ElMessageBox.confirm(
+        t('admin.plugins.retentionDecreaseConfirm', { oldDays: data.oldRetentionDays, newDays: data.newRetentionDays }),
+        t('admin.plugins.retentionDecreaseTitle'),
+        { type: 'warning', confirmButtonText: t('common.confirm'), cancelButtonText: t('common.cancel') },
+      );
+      return await api.put(url, { ...payload, confirm: true });
+    }
+    throw e;
+  }
+}
+
 /** 恢复默认配置:从插件 manifest.configSchema.default 重建,让新版内置默认值生效
  *  (外置插件升级只同步 manifest/version,不覆盖用户 config)。破坏性操作先确认。 */
 async function resetConfig() {
@@ -1381,12 +1401,14 @@ async function resetConfig() {
   } catch { return; }
   resetting.value = true;
   try {
-    await api.put(`/rest/api/v1/plugins/${editing.value.id}/reset-config`);
+    await putPluginWithRetentionConfirm(`/rest/api/v1/plugins/${editing.value.id}/reset-config`, {});
     ElMessage.success(t('admin.plugins.resetConfigDone'));
     showConfigDialog.value = false;
     loadPlugins();
   } catch (e: any) {
-    ElMessage.error(e?.response?.data?.error || t('admin.plugins.resetConfigFailed'));
+    if (e !== 'cancel' && e !== 'close') {
+      ElMessage.error(e?.response?.data?.error || t('admin.plugins.resetConfigFailed'));
+    }
   } finally {
     resetting.value = false;
   }
@@ -1422,14 +1444,16 @@ async function saveConfig(opts?: { silent?: boolean }) {
       }
       cfg[f.key] = v;
     }
-    await api.put(`/rest/api/v1/plugins/${editing.value.id}`, { config: cfg });
+    await putPluginWithRetentionConfirm(`/rest/api/v1/plugins/${editing.value.id}`, { config: cfg });
     if (!opts?.silent) {
       ElMessage.success(t('common.saveSuccess'));
       showConfigDialog.value = false;
       loadPlugins();
     }
   } catch (e: any) {
-    ElMessage.error(e?.response?.data?.error || t('common.saveFailed'));
+    if (e !== 'cancel' && e !== 'close') {
+      ElMessage.error(e?.response?.data?.error || t('common.saveFailed'));
+    }
   } finally {
     saving.value = false;
   }

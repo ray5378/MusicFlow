@@ -272,19 +272,7 @@
       "saved": "采样率已保存",
       "saveFailed": "保存采样率失败"
     },
-    "sendspin": {},
-    "smartShuffle": {
-      "title": "智能随机播放",
-      "desc": "由内置 core-smart-shuffle 插件提供:随机播放/今日漫游/类合歌单按全局默认窗口避开近期听过的歌,同歌手间隔分布。普通用户可查看生效窗口,仅管理员可修改配置。",
-      "defaultDays": "默认窗口(天)",
-      "defaultDaysDesc": "所有歌单统一使用此窗口排除近期播放;最小 1 天,默认 7 天。",
-      "retention": "播放历史保留期",
-      "retentionDesc": "与全局默认窗口一致,仅决定播放历史保留多久;调小会立即清理更早历史。",
-      "retentionValue": "当前保留 {days} 天",
-      "saved": "智能随机配置已保存",
-      "confirmTitle": "确认调小保留期",
-      "confirmDecrease": "保留期将从 {oldDays} 天降为 {newDays} 天,并立即不可逆删除更早的播放历史。确认继续?"
-    }
+    "sendspin": {}
   },
   "layout": {
     "menu": "菜单",
@@ -1327,6 +1315,8 @@
       "resetConfigConfirm": "确定恢复该插件的默认配置吗？当前配置将被覆盖，且不可撤销。",
       "resetConfigDone": "已恢复默认配置",
       "resetConfigFailed": "恢复默认失败",
+      "retentionDecreaseTitle": "确认调小保留期",
+      "retentionDecreaseConfirm": "保留期将从 {oldDays} 天降为 {newDays} 天,并立即不可逆删除更早的播放历史。确认继续?",
       "tagPlaceholder": "输入关键词后回车",
       "keywordSearchImport": "搜索入库",
       "playlistPlaceholder": "选择参考歌单",

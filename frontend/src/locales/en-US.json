@@ -272,19 +272,7 @@
       "saved": "Sample rate saved",
       "saveFailed": "Failed to save sample rate"
     },
-    "sendspin": {},
-    "smartShuffle": {
-      "title": "Smart Shuffle",
-      "desc": "Provided by the built-in core-smart-shuffle plugin: shuffle, daily roam and keyword playlists avoid recently played songs within one global default window and space out the same artist. All users can view the effective window; only admins can edit settings.",
-      "defaultDays": "Default window (days)",
-      "defaultDaysDesc": "Applied to all playlists to exclude recent plays; minimum 1 day, default 7 days.",
-      "retention": "Play history retention",
-      "retentionDesc": "Equals the global default window; it only controls how long play history is kept. Lowering it immediately deletes older history.",
-      "retentionValue": "Currently keeping {days} days",
-      "saved": "Smart shuffle settings saved",
-      "confirmTitle": "Confirm shorter retention",
-      "confirmDecrease": "Retention will drop from {oldDays} to {newDays} days and older play history will be deleted immediately and irreversibly. Continue?"
-    }
+    "sendspin": {}
   },
   "layout": {
     "menu": "Menu",
@@ -1327,6 +1315,8 @@
       "resetConfigConfirm": "Reset this plugin to its default config? Current settings will be overwritten and cannot be undone.",
       "resetConfigDone": "Config reset to defaults",
       "resetConfigFailed": "Failed to reset config",
+      "retentionDecreaseTitle": "Confirm shorter retention",
+      "retentionDecreaseConfirm": "Retention will drop from {oldDays} to {newDays} days and older play history will be deleted immediately and irreversibly. Continue?",
       "tagPlaceholder": "Type a keyword and press Enter",
       "keywordSearchImport": "Search & Import",
       "playlistPlaceholder": "Select playlists",

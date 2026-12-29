@@ -18,9 +18,6 @@ import { buildOrder, applyIncremental } from "../../smartShuffle/algorithm.js";
 import {
   getEffectiveWindowDays,
   getRetentionDays,
-  getSmartShuffleSettings,
-  getRetentionSource,
-  setDefaultDays,
 } from "../../smartShuffle/config.js";
 
 export const smartShuffleManifest: PluginManifest = {
@@ -38,7 +35,7 @@ export const smartShuffleManifest: PluginManifest = {
       label: "默认不重听天数",
       type: "number",
       default: SMART_SHUFFLE_DEFAULT_DAYS,
-      help: "全局窗口天数(最小 1,默认 7):所有歌单统一使用该窗口,窗口内听过的歌排到未听过的歌之后。播放历史保留天数 = 本值;调小会立即清理更早的播放历史。",
+      help: "全局窗口天数(最小 1,默认 7):所有歌单统一使用该窗口,窗口内听过的歌排到未听过的歌之后。当前值同时是播放历史保留天数;调小会立即清理更早的播放历史,保存时需二次确认。",
     },
   ],
   i18n: {
@@ -49,7 +46,7 @@ export const smartShuffleManifest: PluginManifest = {
       fields: {
         defaultDays: {
           label: "Default no-repeat window (days)",
-          help: "Global window in days (minimum 1, default 7) applied to all playlists. Songs played within the window are placed after unheard songs. Play history retention equals this value; lowering it immediately deletes older play history.",
+          help: "Global window in days (minimum 1, default 7) applied to all playlists. Songs played within the window are placed after unheard songs. This value is also the play history retention window; lowering it immediately deletes older play history and requires confirmation on save.",
         },
       },
     },
@@ -80,7 +77,4 @@ export const smartShufflePlugin = {
   applyIncremental,
   getEffectiveWindowDays,
   getRetentionDays,
-  getSmartShuffleSettings,
-  getRetentionSource,
-  setDefaultDays,
 };

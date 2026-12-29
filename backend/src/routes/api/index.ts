@@ -34,7 +34,6 @@ import { registerMonitor } from "./monitor.js";
 import { registerSystem } from "./system.js";
 import { registerStudy } from "./study.js";
 import { registerKeywords } from "./keywords.js";
-import { registerSmartShuffle } from "./smartShuffle.js";
 
 export const apiRoutes = new Hono();
 
@@ -61,7 +60,6 @@ registerFetch(apiRoutes);
 registerPlugins(apiRoutes);
 registerWish(apiRoutes);
 registerSettings(apiRoutes);
-registerSmartShuffle(apiRoutes);
 registerDailyRecommend(apiRoutes);
 registerTasks(apiRoutes);
 registerHistory(apiRoutes);
