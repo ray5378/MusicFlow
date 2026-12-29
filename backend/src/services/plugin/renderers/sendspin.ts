@@ -89,13 +89,15 @@ export const sendspinRendererPlugin: RendererPlugin = {
     // 设备连接 / 推流 / 控制都由 MA 的 provider 执行，本进程只出流。
     if (!isMaDeviceKnown("sendspin", deviceId)) return null;
     return createMaProtocolPlayer("sendspin", deviceId, {
-      // 默认走无状态签名地址 → `/rest/membuf/<token>`（MA shim 按原样拉流，不做改写）。
-      // mint 阶段只签名、不下载字节；音频在请求时现取（预取命中 → 内存；miss → 回源整曲，
-      // 单飞去重），URL 只由 songId 决定 ⇒ 跨重启、跨进程恒定，MA 随时可重新拉流。
-      // ⚠️ source 模块必须动态导入：它们会经 online/index → plugins/builtins，
-      // 与插件层初始化形成循环（TDZ: Cannot access 'registered' before initialization，
-      // 子进程 ensureChildPluginLayer 会直接失败）。
-      mint: (item, baseUrl) => mintStableMemStreamUrl(baseUrl, item.songId),
+      mint: (item, baseUrl) => {
+        // 默认走无状态签名地址 → `/rest/membuf/<token>`（MA shim 按原样拉流，不做改写）。
+        // mint 阶段只签名、不下载字节；音频在请求时现取（预取命中 → 内存；miss → 回源整曲，
+        // 单飞去重），URL 只由 songId 决定 ⇒ 跨重启、跨进程恒定，MA 随时可重新拉流。
+        // ⚠️ source 模块必须动态导入：它们会经 online/index → plugins/builtins，
+        // 与插件层初始化形成循环（TDZ: Cannot access 'registered' before initialization，
+        // 子进程 ensureChildPluginLayer 会直接失败）。
+        return mintStableMemStreamUrl(baseUrl, item.songId);
+      },
     });
   },
   /** 设备健康（只读 MA 台账，不探测）：未配置 MA → ma-not-configured；不在台账/离线 → offline。 */
