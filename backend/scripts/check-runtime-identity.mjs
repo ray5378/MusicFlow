@@ -7,9 +7,9 @@
 //      即默认 root。若把默认值改回镜像内 musicflow(100/101),容器改以非 root 启动 →
 //      标签修复又退回 `ffmpeg 写标签失败(exit=243) ... Permission denied`,而这正是本改动
 //      要根治的生产事故。
-//   R2 chown 前置:绑定挂载错属主探测与预装插件的两处 chown -R 必须带「当前身份为 root」
-//      条件 —— 非 root 启动时目标身份即当前身份、既无必要、权限也不足,chown 失败会配合
-//      set -e 直接终止容器。
+//   R2 chown 前置:绑定挂载错属主探测的 chown -R 必须带「当前身份为 root」条件 ——
+//      非 root 启动时目标身份即当前身份、既无必要、权限也不足,chown 失败会配合
+//      set -e 直接终止容器。(预装插件播种已迁到 Node 启动流程,以目标身份运行,无需 chown)
 //   R3 降权段:必须有「目标身份 == 当前身份则直接 exec」分支,否则非 root 启动下 su-exec
 //      报 `setgroups: Operation not permitted`(music-dl 同款问题的成因)。
 //   R4 模板洁净:docker-compose.yml / README.md 的模板不得再出现 PUID / PGID 环境变量行
@@ -88,22 +88,17 @@ mustMatch(
 mustNotMatch(ENTRYPOINT, /echo 100/, "PUID 不得退回「查不到 musicflow 用户就取值 100」的旧回退（否则默认又变成非 root）");
 mustNotMatch(ENTRYPOINT, /echo 101/, "PGID 不得退回旧回退 101（同上）");
 
-// ---------- R2 两处 chown 必须带「当前身份为 root」前置 ----------
+// ---------- R2 绑定挂载 chown 必须带「当前身份为 root」前置 ----------
 mustMatch(
   ENTRYPOINT,
   /if \[ "\$\(id -u\)" = "0" \] && \[ "\$PUID" != "0" \] && \[ -d \/app\/backend\/data \]; then/,
   "绑定挂载错属主探测的 chown 必须带「当前身份为 root」前置（非 root 启动时 chown 因权限不足失败，会被 set -e 打死）",
 );
-mustMatch(
-  ENTRYPOINT,
-  /if \[ "\$\(id -u\)" = "0" \] && \[ "\$PUID" != "0" \]; then/,
-  "预装插件的 chown 同样必须带「当前身份为 root」前置",
-);
 mustCount(
   ENTRYPOINT,
   /\[ "\$\(id -u\)" = "0" \] && \[ "\$PUID" != "0" \]/,
-  2,
-  "两处 chown -R 都必须带「当前身份为 root」前置，缺一处即非 root 启动会崩",
+  1,
+  "entrypoint 仅保留绑定挂载探测这一处 chown -R，且必须带「当前身份为 root」前置",
 );
 
 // ---------- R3 降权段：身份一致直接 exec ----------
@@ -137,5 +132,5 @@ if (errors.length) {
   process.exit(1);
 }
 console.log(
-  `✅ 运行身份守卫通过：${checks} 条断言全部成立（默认身份 = 当前进程身份 / 两处 chown 需 root / 身份一致不降权 / 模板无 PUID-PGID）。`,
+  `✅ 运行身份守卫通过：${checks} 条断言全部成立（默认身份 = 当前进程身份 / chown -R 需 root / 身份一致不降权 / 模板无 PUID-PGID）。`,
 );
