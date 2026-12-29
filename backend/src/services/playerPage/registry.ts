@@ -1,8 +1,8 @@
-// 播放器页模块注册中心(§20.6.4)。
+// 播放器页模块注册中心。
 //
-// 核心只认这份聚合结果:模块清单、行、动态选项、扫描。协议差异全部留在各插件实现里
-// (renderer 插件实现 `playerPageModules/playerPageRows/playerPageScan`,`playerPage`
-// 类型插件实现 `modules/rows/options/scan`),本文件不 import 任何协议服务。
+// 核心只认这份聚合结果：模块清单、行、动态选项、扫描。协议差异全部留在各插件实现里
+// （renderer 插件实现 playerPageModules/playerPageRows/playerPageScan；playerPage
+// 类型插件实现 modules/rows/options/scan），本文件不 import 任何协议服务。
 import { getEnabledPlugins, getPlugin } from "../../plugins/registry.js";
 import type {
   PlayerPageContext,

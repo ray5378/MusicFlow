@@ -1,7 +1,7 @@
-// 播放器页统一接口(§20.6.4)。
+// 播放器页统一接口。
 //
-// 模块清单 / 行 / 动态选项 / 统一扫描全部挂在这里,避免每新增协议就加一条路由。
-// 本文件不出现任何协议字面量:模块 id 与动作 URL 都由插件下发。
+// 模块清单 / 行 / 动态选项 / 统一扫描全部挂在这里，避免每新增协议就加一条路由。
+// 本文件不出现任何协议字面量：模块 id 与动作 URL 都由插件下发。
 import type { Hono } from "hono";
 import { PERM, permMiddleware } from "./shared.js";
 import { apiError, BusinessErrorCode } from "../../utils/errors.js";
@@ -53,7 +53,7 @@ export function registerPlayerPage(app: Hono): void {
     }
   });
 
-  // 触发所有可扫描模块;需 renderer.use(与原 /v1/dlna/scan、/v1/airplay/scan 一致)。
+  // 触发所有可扫描模块；需 renderer.use 权限。
   app.post("/v1/player-page/scan", permMiddleware(PERM.RENDERER_USE), async (c) => {
     try {
       return c.json(await scanPlayerPageModules(playerPageContext(c)));

@@ -1,7 +1,12 @@
-// 播放器页「群组」模块(显式内置 playerPage 插件,见 §20.6.2 / §20.6.3)。
+// 播放器页「群组」模块：内置 playerPage 插件。
 //
-// 数据 = 群组服务(listWithMembersForOwner / listWithMembers)。成员候选 = 可入组的
-// AirPlay(已配对/AP1)与在线 Sendspin 客户端 —— 选择逻辑留在本插件,壳零协议字面量。
+// 展示当前账号可见的播放器群组（成员与在线数），支持创建 / 编辑成员 / 切换到群组 /
+// 复制群组 ID / 删除。成员候选 = 可入组的 AirPlay 设备与 Sendspin 客户端
+// （已知但离线的 Sendspin 也作为候选并标「离线」）。组内同步与音频输出由 Music Assistant 负责。
+// 数据来自群组服务（listWithMembers / listWithMembersForOwner）；候选筛选留在本插件，
+// 壳不出现协议字面量。
+// 本插件只提供播放器页模块，不参与播放解析：manifest 标 playerPageOnly，
+// 不会被渲染器能力枚举或播放目标解析选中。
 import type {
   PluginManifest,
   PlayerPageContext,
@@ -10,7 +15,7 @@ import type {
   PlayerPageRow,
 } from "../../../plugins/types.js";
 
-// 同 client.ts:运行期依赖动态 import,避免 builtins → 插件 → access → online → builtins
+// 同 client.ts：运行期依赖动态 import，避免 builtins → 插件 → access → online → builtins
 // 的循环初始化在注册阶段读到未完成的 manifest。
 
 export const GROUP_PAGE_PLUGIN_ID = "group-page";
@@ -20,7 +25,7 @@ export const groupPageManifest: PluginManifest = {
   name: "群组",
   version: "1.0.0",
   type: "playerPage",
-  description: "播放器页「群组」模块：创建/编辑 AirPlay / Sendspin 播放器群组、一键切换；组内同步与音频输出由 Music Assistant 负责。",
+  description: "播放器页「群组」分区：创建/编辑 AirPlay / Sendspin 播放器群组、一键切换；组内同步与音频输出由 Music Assistant 负责。",
   capabilities: ["playerPage"],
   configSchema: [],
   defaultEnabled: true,
@@ -61,9 +66,9 @@ async function memberCandidates(key: string, ctx: PlayerPageContext): Promise<Me
     });
   }
   const onlineIds = new Set<string>();
-  // MA 渲染器模式（P4-c ④类切换，2026-12-09）：本进程无 Sendspin front，在线名单
-  // 改读 MA 设备同步快照（kind=sendspin）。`spb_` 前缀是 MA 给 AirPlay 设备挂的
-  // 桥协议 id（index.ts sendspin sink 同款过滤），不是独立设备，不进候选。
+  // MA 渲染器模式下本进程没有 Sendspin 客户端连接表，在线名单改读 MA 设备同步
+  // 快照（kind=sendspin）。`spb_` 前缀是 MA 给 AirPlay 设备挂的桥协议 id，
+  // 不是独立设备，不进候选。
   const { isMaBackend } = await import("../../ma/config.js");
   if (isMaBackend()) {
     const { getMaDeviceSync } = await import("../../ma/runtime.js");
@@ -79,7 +84,7 @@ async function memberCandidates(key: string, ctx: PlayerPageContext): Promise<Me
       });
     }
   }
-  // 已知但离线的 Sendspin(后端允许离线成员):旧页候选里可见并标「离线」。
+  // 已知但离线的 Sendspin 也进候选并标「离线」（后端允许离线成员）。
   const known = new Set<string>(deviceState.listKnownDeviceIds());
   for (const clientId of known) {
     if (onlineIds.has(clientId)) continue;
@@ -179,7 +184,7 @@ export const groupPagePlugin: PlayerPagePlugin = {
       }
       return {
         key: g.id,
-        // 群组行也带 peerId:壳据此渲染「隐藏」开关(与旧页 group:<id> 同键)。
+        // 群组行也带 peerId：壳据此渲染「隐藏」开关（切换与隐藏使用统一键 `group:<id>`）。
         peerId: `group:${g.id}`,
         title: g.name,
         subtitleKey: "groups.deviceCount",

@@ -25,7 +25,7 @@ export const PLUGIN_TYPES = [
   "scrobbler",   // reports plays to an external service (Last.fm / ListenBrainz)
   "artist",      // fetches artist info (bio / avatar) from a data source
   "core",        // 服务端内置行为插件(多源组 / 播放优选等,端侧零改动,可开关)
-  "playerPage",  // 播放器页模块提供者(客户端 / 群组;不参与播放解析,见 §20.6.2)
+  "playerPage",  // 播放器页模块提供者（客户端 / 群组；不参与播放解析）
 ] as const;
 export type PluginType = (typeof PLUGIN_TYPES)[number];
 
@@ -287,8 +287,8 @@ export interface PluginManifest {
    *  外置插件专用:source 等外置插件缺省关闭(需要 baseUrl 才可用),manifest 可显式
    *  声明默认开启。内置插件永久启用(2026-12-29),播种始终写 enabled=1,忽略本字段。 */
   defaultEnabled?: boolean;
-  /** 仅提供播放器页模块、不参与任何播放解析(客户端 / 群组内置插件)。
-   *  `getEnabledRendererPlugins` 与播放目标解析必须过滤掉这类插件(§20.6.2)。 */
+  /** 仅提供播放器页模块、不参与任何播放解析（客户端 / 群组内置插件）。
+   *  `getEnabledRendererPlugins` 与播放目标解析必须过滤掉这类插件。 */
   playerPageOnly?: boolean;
   /** Importer plugins only: URL patterns this importer claims (documentation +
    *  admin UI hint; actual routing uses the impl's canHandle()). */
@@ -784,7 +784,7 @@ export interface RendererPlugin {
   /** 配置保存后即时生效(成功路径恰好调用一次;异常不阻断保存)。 */
   onConfigChanged?(deviceId: string, cfg: Record<string, unknown>): void | Promise<void>;
 
-  // ---- 播放器页模块(§20.6.2):协议实现留在插件里,核心只做编排 ----
+  // ---- 播放器页模块：协议实现留在插件里，核心只做编排 ----
   /** 该渲染器提供的播放器页模块(标题/权限/动作 schema)。 */
   playerPageModules?(ctx: PlayerPageContext): PlayerPageModuleSchema[];
   /** 按模块返回已归一化的行(动作 URL 已解析)。 */
@@ -824,7 +824,7 @@ export interface ScrobbleEvent {
   playedAt: string; // ISO timestamp
 }
 
-// ==================== 播放器页模块契约(§20.6.2 / §20.6.3) ====================
+// ==================== 播放器页模块契约 ====================
 
 /** 播放器页请求上下文:权限在服务端算好,插件不查询权限表。 */
 export interface PlayerPageContext {
@@ -856,7 +856,7 @@ export interface PlayerPageFieldSchema {
   pattern?: string;
   placeholderKey?: string;
   helpKey?: string;
-  /** 数字字段专用:弹窗内显示「归零」按钮的 i18n key(如成员延迟 reset)。 */
+  /** 数字字段专用：弹窗内显示「归零」按钮的 i18n key。 */
   resetKey?: string;
 }
 
@@ -875,7 +875,7 @@ export interface PlayerPageActionSchema {
   componentProps?: Record<string, unknown>;
   /** 行级客户端动作:壳调用既有 store 方法,不发请求。 */
   clientAction?: "switch-peer" | "rename-peer" | "copy-text";
-  /** 按钮置灰(如群组无在线成员时禁用「控制」/「测试延迟」)。 */
+  /** 按钮置灰（如群组无在线成员时禁用「切换到群组」）。 */
   disabled?: boolean;
   /** 动作请求;clientAction 存在时可省略。 */
   request?: {

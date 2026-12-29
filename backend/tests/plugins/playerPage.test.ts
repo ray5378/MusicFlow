@@ -25,9 +25,8 @@ const { groupMock, airplayMock, sendspinMock } = vi.hoisted(() => ({
         : []),
   },
 }));
-// [MA 迁移适配] 这些用例测的是 MA 模式下的渲染器行为;生产 240 已配置 MA,
-// 未 mock 时 isMaBackend()=false 会让 discover/createPlayer/playerPageRows 全部
-// 提前返回空,测试用例失去意义。显式声明 MA 已配置。
+// 本组用例覆盖 MA 模式下的渲染器行为：显式声明 MA 已配置，避免 isMaBackend()=false
+// 让 discover / createPlayer / playerPageRows 提前返回空。
 vi.mock("../../src/services/ma/config.js", () => ({
   isMaBackend: () => true,
 }));
@@ -36,7 +35,7 @@ vi.mock("../../src/services/group/index.js", async (io) => ({
   ...(await io<any>()), getGroupManager: () => groupMock,
 }));
 
-// 2026-12-10 A3：airplay 设备清单改由 ma/airplayDeviceView 提供（native 树已删）。
+// AirPlay 设备清单由 ma/airplayDeviceView 提供。
 vi.mock("../../src/services/ma/airplayDeviceView.js", () => ({
   listAirPlayDevices: airplayMock.listAirPlayDevices,
   hasAirPlayDevice: (id: string) => airplayMock.listAirPlayDevices().some((d: any) => d.id === id),
@@ -64,10 +63,10 @@ describe("内置 playerPage 插件(客户端 / 群组)", () => {
     }
   });
 
-  // 2026-12-13:播放器页面由 client/group/airplay/dlna/sendspin 插件提供,
-  // 描述曾是 native 时代口径(成员延迟补偿 / 本进程 RAOP / 每设备操作 / DLNA-only)。
-  // MA-Only 后这些能力都已移交给 MA,描述不得再声称本进程具备。
-  it("插件描述与 MA-Only 现状一致(不得回退到延迟补偿 / 本进程协议实现)", () => {
+  // 播放器页面内容由 client / group / airplay / dlna / sendspin 五个插件提供。
+  // 协议实现与群组同步都归 Music Assistant，描述只陈述当前职责，不得声称本进程做
+  // 成员延迟补偿或自建协议传输。
+  it("插件描述与当前职责一致（不得声称延迟补偿 / 本进程协议实现）", () => {
     const zh = [clientPageManifest, groupPageManifest, airplayRendererManifest,
                 dlnaRendererManifest, sendspinRendererManifest].map((m) => m.description);
     const en = [airplayRendererManifest, dlnaRendererManifest, sendspinRendererManifest]
@@ -104,8 +103,8 @@ describe("内置 playerPage 插件(客户端 / 群组)", () => {
   });
 });
 
-describe("AirPlay 播放器页：native 偏好退役后的收窄动作（A4）", () => {
-  it("只留改名 / 禁用 / 删除（音频输出已下线），台账动作走统一端点", () => {
+describe("AirPlay 播放器页：只下发改名 / 禁用 / 删除，台账动作走统一端点", () => {
+  it("仅下发协议无关动作，禁用与删除走 /v1/peers 统一端点", () => {
     airplayMock.listAirPlayDevices.mockReturnValue([
       { id: "on", displayName: "书房", host: "10.0.0.8", port: 7000, available: true, alias: "主卧" },
       { id: "off", displayName: "客厅", host: "10.0.0.9", port: 5000, available: false },
@@ -116,14 +115,14 @@ describe("AirPlay 播放器页：native 偏好退役后的收窄动作（A4）",
     const on = byId("on");
     const off = byId("off");
 
-    // 随 native 传输退役的旋钮/入口一律不再下发
+    // 设备偏好类入口不在播放器页下发（配对 / 缓冲 / 编码等归 MA）
     for (const gone of ["pair", "latency", "hires", "streaming-mode", "encryption", "raop-password"]) {
       expect(on.actions.some((a) => a.key === gone)).toBe(false);
     }
-    // 保留项：音频输出已全站下线（由 MA 统一处理），仅保留改名。
+    // 音频输出不在播放器页下发，仅保留改名。
     expect(on.actions.some((a) => a.key === "output")).toBe(false);
     expect(on.actions.find((a) => a.key === "rename")?.clientAction).toBe("rename-peer");
-    // 禁用：统一台账端点（原 /v1/airplay/devices/:id/disabled 已删）
+    // 禁用：统一台账端点
     expect(on.actions.find((a) => a.key === "disabled")?.request).toMatchObject({
       method: "PUT",
       url: "/v1/peers/airplay:on/disabled",
@@ -136,10 +135,10 @@ describe("AirPlay 播放器页：native 偏好退役后的收窄动作（A4）",
       url: "/v1/peers/airplay:off",
     });
 
-    // AP2 未配对不再是「需要准备」：配对归 MA，MF 只镜像台账
+    // 配对 / 加密归 MA，MF 只镜像台账：未配对设备仍按台账报可用
     const unpaired = byId("unpaired");
     expect(unpaired.available).toBe(true);
-    // 旧的能力/路由标签全部退场
+    // 不下发路由 / 编码 / 位深类标签，只给协议无关的在线标签
     for (const tag of ["groups.airplayRouteAp2", "groups.airplayRouteRaop", "groups.airplayRouteCompat",
                        "groups.airplayEncAuto", "groups.airplayEncOn", "groups.airplayEncOff",
                        "groups.airplayHiresOn", "groups.airplayHiresOff"]) {
@@ -149,13 +148,13 @@ describe("AirPlay 播放器页：native 偏好退役后的收窄动作（A4）",
   });
 });
 
-describe("Sendspin 播放器页模块(旧页管理入口对齐)", () => {
+describe("Sendspin 播放器页模块", () => {
   const modulesOf = (c: PlayerPageContext) => {
     expect(sendspinRendererPlugin.playerPageModules).toBeTypeOf("function");
     return validatePlayerPageModules(sendspinRendererPlugin.playerPageModules!(c));
   };
 
-  it("native sendspin server 退役后不再下发「添加播放器」入口（A4）", () => {
+  it("不下发「添加播放器」模块动作（设备发现与配对归 MA）", () => {
     const [mod] = modulesOf(ctx);
     expect(mod.id).toBe("sendspin");
     expect(mod.moduleActions).toEqual([]);

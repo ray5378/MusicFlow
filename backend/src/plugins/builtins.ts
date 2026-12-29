@@ -117,7 +117,7 @@ export const BUILTIN_METADATA_PLUGINS: BuiltinPlugin[] = [
 ];
 
 export const BUILTIN_RENDERER_PLUGINS: BuiltinPlugin[] = [
-  // MA 渲染后端:只承载 Web 插件页配置(地址/Token),不提供设备。
+  // MA 渲染后端：只承载 Web 插件页配置（地址 / Token），不提供设备。
   { manifest: maRendererManifest, impl: maRendererPlugin },
   { manifest: dlnaRendererManifest, impl: dlnaRendererPlugin },
   { manifest: airplayRendererManifest, impl: airplayRendererPlugin },
@@ -128,7 +128,7 @@ export const BUILTIN_ARTIST_PLUGINS: BuiltinPlugin[] = [
   { manifest: artistInfoManifest, impl: artistInfoPlugin },
 ];
 
-// ---- playerPage:播放器页模块提供者(显式内置,永久启用,§20.6.2) ----
+// ---- playerPage:播放器页模块提供者(显式内置,永久启用) ----
 export const BUILTIN_PLAYER_PAGE_PLUGINS: BuiltinPlugin[] = [
   { manifest: clientPageManifest, impl: clientPagePlugin },
   { manifest: groupPageManifest, impl: groupPagePlugin },

@@ -431,7 +431,7 @@ async function loadLayout(): Promise<PlayerPageLayout> {
     const res = await api.get("/rest/api/v1/player-prefs/player-page-order");
     return normalizeLayout(res.data?.layout);
   } catch {
-    // 没权限 / 旧服务端 / 接口异常：当作没排过，页面回默认顺序，不阻断加载。
+    // 没权限 / 接口异常：当作没排过，页面回默认顺序，不阻断加载。
     return { modules: [], rows: {} };
   }
 }
@@ -577,7 +577,7 @@ async function loadModules(): Promise<void> {
     startPolling();
   } catch (e: unknown) {
     if (isNotFound(e)) {
-      // 旧服务端没有统一播放器页接口:旧页已删除,这里明确报错而不是留白。
+      // 统一播放器页接口返回 404 时明确报错，不留白。
       modulesError.value = t("groups.moduleLoadFailed");
       return;
     }
@@ -606,7 +606,7 @@ function tagLabel(tag: PlayerPageTagSchema): string {
   return tag.textKey ? t(tag.textKey, tag.textParams ?? {}) : (tag.text ?? "");
 }
 
-/** 行标题:每用户改名覆盖优先(与旧页一致);无覆盖时用插件下发的 title。 */
+/** 行标题：每用户改名覆盖优先；无覆盖时用插件下发的 title。 */
 function rowTitle(row: PlayerPageRow): string {
   const override = row.peerId ? playerStore.getPeerName(row.peerId) : "";
   return override || row.title;
@@ -945,8 +945,8 @@ onMounted(() => {
   void loadModules();
 });
 
-// 群组在其他端(手机/HA/另一管理员)变更时,WS 会 bump groupVersion —— 只刷新群组模块,
-// 不必整页重拉(旧页行为)。模块尚未加载完则跳过,onMounted 的那次拉取已是最新。
+// 群组在其他端（手机 / HA / 另一管理员）变更时，WS 会 bump groupVersion —— 只刷新群组模块，
+// 不必整页重拉。模块尚未加载完则跳过，onMounted 的那次拉取已是最新。
 watch(() => playerStore.groupVersion, () => {
   const groupModule = modules.value.find((m) => m.schema.id === "group");
   if (groupModule) void loadRows(groupModule);

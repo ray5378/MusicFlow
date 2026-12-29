@@ -5,10 +5,9 @@ import "./_env.js";
 import { describe, it, expect, beforeEach, beforeAll, vi } from "vitest";
 import { initDatabase, sqlite } from "../../src/db/index.js";
 
-// ---- 被 mock 的依赖:dlna/airplay 的传输层 + 音频管线 + 过期标记 ----
-// 这两个 renderer 插件本身是「薄适配器」:把 services/dlna|airplay 的既有能力
-// 包装成 RendererPlugin 契约。真正的 SSDP/mDNS/RTSP 都在被 mock 的模块里,
-// 所以这里只验「适配层的映射与错误语义」。
+// ---- 被 mock 的依赖：设备视图 / 出流基础能力 ----
+// DLNA / AirPlay 渲染器插件是「薄适配器」：把 MA 设备台账投影为 discover 结果与
+// 播放器页行，播放统一交给 MA 协议播放器；这里只验适配层的映射与错误语义。
 const h = vi.hoisted(() => ({
   // dlna/control
   cachedDevices: [] as any[],
@@ -34,14 +33,12 @@ const h = vi.hoisted(() => ({
   resolveDlnaOutput: vi.fn((suffix: string | null) => ({ mime: `mime:${suffix}` })),
 }));
 
-// [MA 迁移适配] 这些用例测的是 MA 模式下的渲染器行为;生产 240 已配置 MA,
-// 未 mock 时 isMaBackend()=false 会让 discover/createPlayer/playerPageRows 全部
-// 提前返回空,测试用例失去意义。显式声明 MA 已配置。
+// 本组用例覆盖 MA 模式下的渲染器行为；显式声明 MA 已配置，避免 isMaBackend()=false
+// 让 discover / createPlayer / playerPageRows 提前返回空。
 vi.mock("../../src/services/ma/config.js", () => ({
   isMaBackend: () => true,
 }));
 
-  // [A3 2026-12-10] 原 services/dlna/control.js 的 mock 已按新归属拆分；以下导出随 native DLNA 子树删除，mock 一并移除：castToDevice, pauseDevice, playDevice, seekDevice, stopDevice
 vi.mock("../../src/services/deviceRegistry/index.js", () => ({
   getCachedDevices: () => h.cachedDevices,
 }));
@@ -52,16 +49,13 @@ vi.mock("../../src/services/baseUrl.js", () => ({
   getEffectiveBaseUrl: () => h.effectiveBaseUrl,
 }));
 vi.mock("../../src/services/ma/dlnaDeviceView.js", () => ({
-  // [A3 2026-12-10] 设备视图统一由 ma/dlnaDeviceView 提供（内置陈旧标记），
-  // 渲染器的 discover/getDevices 都读它；底层仍是 deviceRegistry 台账。
+  // DLNA 设备视图统一由 ma/dlnaDeviceView 提供（内置陈旧标记）；
+  // 渲染器的 discover / playerPageRows 都读它，底层仍是 deviceRegistry 台账。
   listDlnaDevices: () => h.cachedDevices,
   setDlnaVolume: h.setDeviceVolume,
 }));
 
-// [A3 2026-12-10] 已删除模块 services/dlna/discovery.js 的 mock 一并移除。
-
-// 2026-12-10 A3：airplay 设备视图已从 services/airplay/* 移到 ma/airplayDeviceView
-// （native 发现/会话层整树删除，台账由 MA 同步写回）。
+// AirPlay 设备视图由 ma/airplayDeviceView 提供（台账由 MA 同步写回）。
 vi.mock("../../src/services/ma/airplayDeviceView.js", () => ({
   listAirPlayDevices: () => h.airplayDevices,
   hasAirPlayDevice: (id: string) => h.airplayDevices.some((d: any) => d.id === id),
@@ -120,8 +114,7 @@ describe("DLNA 渲染器插件 manifest(适配层契约,不是设备实现)", ()
     expect(dlnaRendererManifest.type).toBe("renderer");
     expect(dlnaRendererManifest.capabilities).toEqual(["renderer"]);
     expect(dlnaRendererManifest.defaultEnabled).toBe(true);
-    // 2026-12-23:移除「大文件直通」配置项,所有链路统一走内存先缓存;
-    // configSchema 为空 ⇒ 前端插件列表不再出现「配置」按钮。
+    // 无配置项：所有链路统一先走内存缓存 ⇒ 前端不出现「配置」按钮。
     expect(dlnaRendererManifest.configSchema ?? []).toHaveLength(0);
     expect(dlnaRendererManifest.documentation).not.toContain("唯一选项是");
     expect((dlnaRendererManifest.i18n as any)?.en?.documentation).not.toContain("The only option is");
@@ -133,9 +126,9 @@ describe("DLNA 渲染器插件 manifest(适配层契约,不是设备实现)", ()
     const en = (dlnaRendererManifest.i18n as any).en;
     expect(en.name).toBe("DLNA Renderer");
     expect(typeof en.description).toBe("string");
-    expect(en.documentation).toContain("### What this plugin does now");
-    // MA-Only 收尾(v5.1.5):文档只说「MA 干活、本插件适配」,不得再声称本进程
-    // 自己做 SSDP/SOAP/device_queues(原 services/dlna/* 已整树删除)。
+    expect(en.documentation).toContain("### What this plugin does");
+    // 文档只描述「MA 负责发现 / 控制 / 推流、本插件适配设备清单与出流地址」，
+    // 不得声称本进程自行执行 SSDP 多播发现、SOAP 控制指令或读写 device_queues。
     for (const gone of ["SOAP 控制指令发给设备", "device_queues", "SSDP 多播在局域网发现"]) {
       expect(en.documentation).not.toContain(gone);
       expect(dlnaRendererManifest.documentation).not.toContain(gone);
@@ -175,26 +168,22 @@ describe("DLNA 渲染器 discover:设备投影", () => {
   });
 });
 
-describe("AirPlay 渲染器插件 manifest(默认开启:零配置;仍可手动关闭)", () => {
-  it("id/type/capabilities 与「默认开启、零配置、可手动关闭」约定", () => {
+describe("AirPlay 渲染器插件 manifest（内置、默认开启、无配置项）", () => {
+  it("id/type/capabilities 与「默认开启、零配置」约定", () => {
     expect(AIRPLAY_RENDERER_ID).toBe("airplay-renderer");
     expect(airplayRendererManifest.id).toBe("airplay-renderer");
     expect(airplayRendererManifest.type).toBe("renderer");
     expect(airplayRendererManifest.capabilities).toEqual(["renderer"]);
-    // 2026-10-21 用户拍板:AirPlay 是内建投屏主链路,新装默认开启(与 DLNA 渲染器对齐)。
-    // 「默认开启」只改初始值:插件管理页的开关仍在,toggle 关 → 停会话/停 mDNS/注销
-    // player,开 → 起发现,故这里同时断言**没有**任何「不可关闭」的标记位。
+    // 内置渲染器随进程常驻、不可停用；defaultEnabled=true 表示新装默认开启。
     expect(airplayRendererManifest.defaultEnabled).toBe(true);
     expect((airplayRendererManifest as any).toggleable).toBeUndefined();
     expect(airplayRendererManifest.configSchema).toEqual([]);
     expect(airplayRendererPlugin.manifest).toBe(airplayRendererManifest);
   });
 
-  // 2026-12-11(MA-Only 收尾):文档此前整篇描述本进程的 RAOP/AP2 实现(RTSP 信令、
-  // RSA 交换、ALAC 编码、AirPlay 桥、配对 PIN、成员延迟补偿),这些都随
-  // services/airplay/* 在 v5.1.0 删除。现在钉的是「文档必须说明走 MA」+「已删能力的
-  // 描述不得回归」——否则插件页会继续误导用户本进程在讲 RAOP。
-  it("插件侧 i18n 只补 en,且文档说明走 MA(不得再声称本进程实现 RAOP/AP2)", () => {
+  // 文档只描述「MA 负责发现 / 配对 / 推流、本插件适配设备清单与出流地址」，
+  // 不得声称本进程自行实现 RAOP/AP2 信令、加密、编码、配对或延迟补偿。
+  it("插件侧 i18n 只补 en，且文档说明走 MA（不得声称本进程实现 RAOP/AP2）", () => {
     expect(Object.keys(airplayRendererManifest.i18n || {})).toEqual(["en"]);
     const en = (airplayRendererManifest.i18n as any).en;
     expect(en.name).toBe("AirPlay Renderer");
@@ -242,7 +231,3 @@ describe("AirPlay 渲染器 discover:am 字段双用 + RSA 能力透传", () => 
     await expect(airplayRendererPlugin.discover()).resolves.toEqual([]);
   });
 });
-
-// R6/D8:音乐投放一律走 AirPlay 桥(airplay/protocolPlayer.ts + 组泵),插件不再自建
-// RAOP 会话 —— `cast()` 是**抛错桩**(RendererPlugin 契约必填),任何入参都必须抛,
-// 且绝不触达底层 `castToAirPlayDevice`。durationSec 映射随直连分支一并删除。
