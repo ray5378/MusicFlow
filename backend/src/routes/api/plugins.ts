@@ -51,35 +51,55 @@ import { SMART_SHUFFLE_PLUGIN_ID } from "../../services/smartShuffle/constants.j
 import { toLogicalPlaylistId } from "../../services/smartShuffle/identity.js";
 import { CONTENT_JUDGE_PLUGIN_ID } from "../../services/plugin/core/contentJudge.js";
 import { readFetchConfigOverride, saveFetchConfigOverride } from "../../services/fetch/configStore.js";
+import { isBlockedIp } from "../../utils/ssrf.js";
 import { createLogger } from "../../utils/logger.js";
 
-const GMDL_PLUGIN_ID = "go-music-dl";
+/** 需要自动放行 baseUrl 主机端口的插件类型：source / recommender 的自建媒体服务
+ *  （如 go-music-dl 及其榜单插件）返回的音频/封面直链会进入下载器并受 SSRF 守卫拦截。
+ *  只按 manifest 声明的类型与配置字段判定，不写死任何具体插件 id（check-core 规则 A）。 */
+const BASE_URL_TRUSTED_PLUGIN_TYPES = new Set(["source", "recommender"]);
 
-/** 从 gmdl 的 baseUrl 提取「IP/主机名:端口」，供可信内网主机自动追加（精确端口）。 */
-function trustedHostPortFromBaseUrl(raw: unknown): string | null {
+/** 从插件配置的 baseUrl 解析「主机 + 可信内网主机条目（主机:端口）」；
+ *  URL 会省略默认端口，显式补齐 80/443 以保持精确端口语义。 */
+function parseBaseUrlHostPort(raw: unknown): { host: string; entry: string } | null {
   if (typeof raw !== "string" || !raw.trim()) return null;
   try {
     const u = new URL(raw.trim());
     if (u.protocol !== "http:" && u.protocol !== "https:") return null;
     const host = u.hostname.replace(/^\[/, "").replace(/\]$/, "");
     if (!host) return null;
-    // URL 会省略默认端口，显式补齐 80/443 以保持「ip+端口」精确语义。
     const port = u.port || (u.protocol === "https:" ? "443" : "80");
-    return host.includes(":") ? `[${host}]:${port}` : `${host}:${port}`;
+    return { host, entry: host.includes(":") ? `[${host}]:${port}` : `${host}:${port}` };
   } catch {
     return null;
   }
 }
 
-/** gmdl 保存地址后自动把对应 IP:端口追加到 fetch.config.ssrfTrustedHosts（去重，保留原有条目）。 */
-function appendTrustedHostFromGmdl(baseUrl: unknown): void {
-  const hostPort = trustedHostPortFromBaseUrl(baseUrl);
-  if (!hostPort) return;
+/** 插件 manifest 取最新值：优先注册表内存（升级后最新），无注册时回退 DB 快照。 */
+function resolvePluginManifest(p: { id?: string | null; name?: string | null; manifest?: unknown }): any {
+  const live = (p.name ? getPluginManifest(p.name) : undefined) ?? (p.id ? getPluginManifest(p.id) : undefined);
+  if (live) return live;
+  try {
+    const m = typeof p.manifest === "string" && p.manifest ? JSON.parse(p.manifest) : {};
+    return m && typeof m === "object" ? m : {};
+  } catch {
+    return {};
+  }
+}
+
+/** 插件保存 baseUrl 后自动把对应「主机:端口」追加到 fetch.config.ssrfTrustedHosts
+ *  （去重追加、保留原有条目与其它下载设置；仅非公网 IP 字面量写入——公网本来就被
+ *  SSRF 守卫放行，无需扩大信任面）。 */
+function appendTrustedHostFromBaseUrl(baseUrl: unknown): void {
+  const parsed = parseBaseUrlHostPort(baseUrl);
+  if (!parsed) return;
+  // 公网 IP 字面量（isBlockedIp=false）无需写入；内网/回环 IP 与域名（无法预判解析结果）照常追加。
+  if (!isBlockedIp(parsed.host)) return;
   const override = readFetchConfigOverride();
   const existing = Array.isArray(override.ssrfTrustedHosts) ? override.ssrfTrustedHosts : [];
-  if (existing.includes(hostPort)) return;
+  if (existing.includes(parsed.entry)) return;
   // 覆盖项整体替换语义：必须带上原 override 其余字段，避免清空别的下载设置。
-  saveFetchConfigOverride({ ...override, ssrfTrustedHosts: [...existing, hostPort] });
+  saveFetchConfigOverride({ ...override, ssrfTrustedHosts: [...existing, parsed.entry] });
 }
 
 function isSmartShuffleRow(p: { id?: string | null; name?: string | null }): boolean {
@@ -254,9 +274,13 @@ app.put("/v1/plugins/:id", adminMiddleware, async (c) => {
     name: typeof body.name === "string" ? body.name : p.name,
     updatedAt: new Date().toISOString(),
   }).where(eq(plugins.id, p.id)).run();
-  // go-music-dl 填入/修改地址后，自动把对应 IP:端口加入可信内网主机（去重追加，不删旧条目）。
-  if ((p.id === GMDL_PLUGIN_ID || p.name === GMDL_PLUGIN_ID) && body.config !== undefined) {
-    appendTrustedHostFromGmdl((body.config as Record<string, unknown> | undefined)?.baseUrl);
+  // 自建信源/推荐类插件（manifest.type = source | recommender）保存地址后，自动把对应
+  // 「主机:端口」加入可信内网主机（去重追加，不删旧条目；不写死具体插件 id）。
+  if (
+    body.config !== undefined &&
+    BASE_URL_TRUSTED_PLUGIN_TYPES.has(String(resolvePluginManifest(p)?.type || ""))
+  ) {
+    appendTrustedHostFromBaseUrl((nextConfig as Record<string, unknown> | undefined)?.baseUrl);
   }
   if (isSmartShuffleRow(p) && nextConfig !== undefined) {
     // 保存设置后立即按新保留期清理播放历史。
