@@ -136,7 +136,7 @@ beforeAll(() => {
         id: "perm-derived", name: "Derived", version: "1.0.0", type: "source",
         capabilities: ["search", "recommend", "stream", "lyricProvider"], configSchema: [],
       },
-      create() { return { streamUrl: () => "http://x", search: async () => ({ songs: [] }) }; },
+      create() { return { streamUrl: () => "http://x", search: async () => ({ songs: [] }), recommend: async () => ({}), searchLyrics: async () => ({}) }; },
     };`,
     "utf8",
   );
@@ -156,7 +156,7 @@ beforeAll(() => {
     path.join(srcNopermDir, "index.js"),
     `globalThis.__mfPlugin = {
       manifest: { id: "src-noperm", name: "SrcNoPerm", version: "1.0.0", type: "source", capabilities: ["playlistFile"], configSchema: [] },
-      create() { return { streamUrl: () => "http://x", test: async () => ({ success: true }) }; },
+      create() { return { streamUrl: () => "http://x", test: async () => ({ success: true }), canHandleFile: () => false, parseFile: async () => ({}) }; },
     };`,
     "utf8",
   );

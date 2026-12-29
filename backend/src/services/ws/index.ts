@@ -57,6 +57,7 @@ import {
   RANDOM_SONGS_CHANGED_EVENT,
 } from "../plugin/randomSongs.js";
 import { pendingNotifEvents, PENDING_NOTIF_EVENT } from "./notificationQueue.js";
+import { onTaskEvent } from "../plugin/taskEvents.js";
 
 // 模块级 logger:WS 事件的转发回调(subscribeAndForward)在顶层函数里,
 // 拿不到 initWebSocketServer 内部的局部 logger,故统一提到模块级。
@@ -110,6 +111,14 @@ export function initWebSocketServer(server: import("http").Server): void {
     const msg = { type: String(eventType || ""), playlistId };
     if (typeof userId === "string" && userId) sendToUser(userId, msg);
     else broadcastToClients(msg);
+  });
+
+  // 插件任务/异步任务进度与终态(2026-12-29,原 P2-3):
+  //   { type: "task_progress" | "task_finished", taskId, kind, pluginId?, method?, status,
+  //     progress?, summary?, error?, sandboxCode?, hint?, attempts?, startedAt?, finishedAt? }
+  // 前端/HA 可据此实时刷新进度条,不再高频轮询 GET /v1/tasks/:id 或 /v1/plugins/:id/job。
+  onTaskEvent((ev) => {
+    broadcastToClients(ev);
   });
 
   server.on("upgrade", (req, socket, head) => {

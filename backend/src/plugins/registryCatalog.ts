@@ -21,6 +21,7 @@
 
 import fs from "fs";
 import path from "path";
+import { createHash } from "crypto";
 import { execFile } from "child_process";
 import { eq } from "drizzle-orm";
 import { promisify } from "util";
@@ -54,6 +55,9 @@ interface RegistryEntry {
   author?: string;
   homepage?: string;
   downloadUrl: string; // archive (zip / tgz) containing index.js + manifest
+  /** 安装包 sha256(可选,来自 plugin.json 的 `sha256` 字段):带则安装时强制校验,
+   *  不带不拦(仅绑定本地包的完整性校验,不设签名门槛)。 */
+  sha256?: string;
   sourceUrl: string;   // 该条目来自哪个 plugin.json 地址(同一插件不同来源据此区分)
   registryUrl: string; // 该条目归属于哪个注册表(前端按注册表分组展示)
   minAppVersion?: string;
@@ -371,6 +375,7 @@ function toEntry(m: any, url: string, registryUrl: string): RegistryEntry {
     author: m.author,
     homepage: m.homepage,
     downloadUrl: m.downloadUrl || (m as any).url || url,
+    sha256: normalizeSha256(m.sha256) || undefined,
     sourceUrl: url,
     registryUrl,
     minAppVersion: m.minAppVersion,
@@ -484,6 +489,18 @@ export function syncPluginRowAfterInstall(manifest: PluginManifest): void {
     .run();
 }
 
+/** 归一化 sha256 字符串(去掉 `sha256:` 前缀/空白、转小写);格式非法返回 null。 */
+export function normalizeSha256(v: unknown): string | null {
+  if (typeof v !== "string") return null;
+  const s = v.trim().toLowerCase().replace(/^sha256:?/, "");
+  return /^[0-9a-f]{64}$/.test(s) ? s : null;
+}
+
+/** 计算 Buffer 的 sha256 十六进制摘要(安装校验用)。 */
+export function sha256Hex(buf: Buffer): string {
+  return createHash("sha256").update(buf).digest("hex");
+}
+
 /** 插件包下载/解包上限:防止异常/恶意压缩包耗尽内存或磁盘(正常插件 < 2MB)。 */
 export const MAX_PLUGIN_ARCHIVE_BYTES = 50 * 1024 * 1024;
 
@@ -574,8 +591,19 @@ export async function listTarEntries(archivePath: string): Promise<string> {
 }
 
 /** Download + extract a plugin archive into data/plugins/<id>/ and (re)discover
- *  it. Uses the OS `tar` (handles both .zip and .tgz on modern systems). */
-export async function installPlugin(downloadUrl: string): Promise<{ id: string; name: string }> {
+ *  it. Uses the OS `tar` (handles both .zip and .tgz on modern systems).
+ *  expectedSha256 可选:传了就必须与下载包实际摘要一致(不一致拒绝安装);
+ *  未传则不校验(条目带 sha256 才校验、不带不拦)。 */
+export async function installPlugin(
+  downloadUrl: string,
+  opts: { expectedSha256?: string | null } = {},
+): Promise<{ id: string; name: string; sha256: string; sha256Verified: boolean }> {
+  // 声明了 sha256 却格式非法 → 直接拒绝(不静默降级为不校验)。
+  let expected: string | null = null;
+  if (opts.expectedSha256 !== undefined && opts.expectedSha256 !== null && opts.expectedSha256 !== "") {
+    expected = normalizeSha256(opts.expectedSha256);
+    if (!expected) throw new Error(`插件 sha256 格式非法(需 64 位十六进制): ${String(opts.expectedSha256).slice(0, 80)}`);
+  }
   const tmp = path.join(getDataDir(), "plugins", `.install-${Date.now().toString(36)}`);
   const archive = path.join(tmp, "plugin.archive");
   fs.mkdirSync(tmp, { recursive: true });
@@ -583,6 +611,10 @@ export async function installPlugin(downloadUrl: string): Promise<{ id: string; 
     // 直连下载(无镜像回退),失败抛错由上层转成可读错误。
     const res = await fetchWithTimeout(downloadUrl, 25000);
     const buf = await readBodyLimited(res);
+    const actualSha = sha256Hex(buf);
+    if (expected && expected !== actualSha) {
+      throw new Error(`插件包 sha256 校验失败:期望 ${expected},实际 ${actualSha}(下载包可能被篡改或损坏,已拒绝安装)`);
+    }
     fs.writeFileSync(archive, buf);
 
     // Extract into a staging dir, then read the manifest to learn the id.
@@ -633,7 +665,7 @@ export async function installPlugin(downloadUrl: string): Promise<{ id: string; 
     // 否则内存/DB 都停留在旧版本（此前"升级成功但插件页仍显示旧版本"的根因）。
     syncPluginRowAfterInstall(manifest);
     await discoverExternalPlugins(APP_VERSION, undefined, { reload: true, lazy: true });
-    return { id: manifest.id, name: manifest.name };
+    return { id: manifest.id, name: manifest.name, sha256: actualSha, sha256Verified: !!expected };
   } catch (e) {
     // 把真实失败原因打进服务端日志(响应体只有 error message,容器日志此前看不到原因)。
     log.error(`安装失败(downloadUrl=${downloadUrl})`, { err: e });

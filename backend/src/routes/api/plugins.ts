@@ -41,15 +41,27 @@ import {
 } from "./shared.js";
 import { isQrActionMethod, withImageDataUrl } from "../../plugins/qrAction.js";
 import { getPluginImpl } from "../../plugins/registry.js";
+import { getSandboxLogs, getPluginMetrics } from "../../plugins/sandbox.js";
+import { listTaskRuns } from "../../services/plugin/taskStore.js";
 // MA id 常量取 MA 配置层(非插件实现),避免核心直 import renderers/ 违反 check-core 规则B。
 import { MA_RENDERER_ID } from "../../services/ma/configStore.js";
 import { clearPluginNotices } from "../../plugins/notices.js";
 import { smartShuffleAdmin } from "../../services/pluginAccess.js";
 import { pruneUndeclaredPluginPlaylists } from "../../services/smartShuffle/userPlaylists.js";
 import { pruneOrphanSnapshots } from "../../services/smartShuffle/snapshots.js";
-import { SMART_SHUFFLE_PLUGIN_ID } from "../../services/smartShuffle/constants.js";
 import { toLogicalPlaylistId } from "../../services/smartShuffle/identity.js";
-import { CONTENT_JUDGE_PLUGIN_ID } from "../../services/plugin/core/contentJudge.js";
+// 2026-12-29 配置钩子收敛:插件专属配置预处理/保存后副作用(智能随机/内容判官)统一登记在
+// plugins/configHooks.ts,路由不再出现具体插件 id 的 if 分支。
+import {
+  isSmartShuffleRow,
+  isContentJudgeRow,
+  retentionDecreaseReject,
+  sanitizeContentJudgeConfig,
+  clearPlaybackCachesForContentJudge,
+  runConfigPrepareHooks,
+  runConfigAfterSaveHooks,
+  type PluginConfigSaveContext,
+} from "../../plugins/configHooks.js";
 import { readFetchConfigOverride, saveFetchConfigOverride } from "../../services/fetch/configStore.js";
 import { isValidTrustedHostEntry, isBlockedIp } from "../../utils/ssrf.js";
 import net from "node:net";
@@ -104,21 +116,6 @@ function appendTrustedHostFromBaseUrl(baseUrl: unknown): void {
   saveFetchConfigOverride({ ...override, ssrfTrustedHosts: [...existing, parsed.entry] });
 }
 
-function isSmartShuffleRow(p: { id?: string | null; name?: string | null }): boolean {
-  return p.name === SMART_SHUFFLE_PLUGIN_ID || p.id === SMART_SHUFFLE_PLUGIN_ID;
-}
-
-/** 调小智能随机保留期(会立即不可逆清理更早播放历史)的二次确认错误。
- *  唯一入口已收敛到插件配置保存/恢复默认,前端捕获 409 后带 confirm:true 重提。 */
-function retentionDecreaseConflict(oldRetentionDays: number, newRetentionDays: number) {
-  return {
-    ...apiError(BusinessErrorCode.CONFLICT, "调小保留期会立即删除更早的播放历史,请确认(confirm: true)"),
-    code: "RETENTION_DECREASE_CONFIRM_REQUIRED",
-    oldRetentionDays,
-    newRetentionDays,
-  };
-}
-
 /** Derive a fresh default config from a plugin manifest's configSchema.
  *  Generic "restore defaults" for any plugin: only fields that declare a
  *  `default` are emitted; `baseUrl` is always present for source plugins'
@@ -138,49 +135,6 @@ function configDefaultsFromManifest(manifest: any): Record<string, any> {
   }
   if (!("baseUrl" in cfg)) cfg.baseUrl = "";
   return cfg;
-}
-
-/** 内容判官配置变更（如歌手别名核对开关）后清空播放侧/内容缓存，让新策略立即生效：
- *  换源/可播负缓存与 URL 冷却（streamFallback）+ 预取内存索引/桶队列（prefetchCache）
- *  + 判官真实标签锚点缓存 + 歌词内存缓存 + 封面失败/判定缓存（L11）。
- *  不删除已落盘的已验证歌词/封面文件。懒加载避免路由模块加载期拉起预取/换源依赖。 */
-async function clearPlaybackCachesForContentJudge(): Promise<void> {
-  try {
-    const sf = await import("../../services/source/online/streamFallback.js");
-    sf.clearStreamFallbackCache();
-  } catch { /* 清缓存失败不影响配置保存 */ }
-  try {
-    const pc = await import("../../services/source/prefetchCache.js");
-    pc.clearPrefetchCache();
-  } catch { /* 清缓存失败不影响配置保存 */ }
-  try {
-    const anchor = await import("../../services/contentJudge/anchor.js");
-    anchor.clearContentJudgeAnchorCache();
-  } catch { /* 清缓存失败不影响配置保存 */ }
-  try {
-    const lyrics = await import("../../services/lyrics.js");
-    lyrics.clearLyricsCache();
-  } catch { /* 清缓存失败不影响配置保存 */ }
-  try {
-    const coversMod = await import("../../services/covers.js");
-    coversMod.clearAllCoverAttempts();
-  } catch { /* 清缓存失败不影响配置保存 */ }
-  try {
-    const pcov = await import("../../services/playlistCover.js");
-    pcov.clearCoverResolveCache();
-  } catch { /* 清缓存失败不影响配置保存 */ }
-}
-
-/**
- * 内容判官旧配置清理：移除已删除的 enabled / allowTaglessDownload；
- * allowTaglessPlayback 是保留的唯一播放例外（默认 true），保存时必须保留。
- */
-function sanitizeContentJudgeConfig(cfg: unknown): Record<string, any> {
-  const out: Record<string, any> = cfg && typeof cfg === "object" && !Array.isArray(cfg) ? { ...(cfg as any) } : {};
-  delete out.enabled;
-  delete out.allowTaglessDownload;
-  delete out.baseUrl;
-  return out;
 }
 
 export function registerPlugins(app: Hono): void {
@@ -240,32 +194,20 @@ app.put("/v1/plugins/:id", adminMiddleware, async (c) => {
     const conflict = homePositionConflictForSave(p.id, body.config);
     if (conflict) return c.json(apiError(BusinessErrorCode.INVALID_PARAM, conflict), apiErrorStatus(BusinessErrorCode.INVALID_PARAM));
   }
-  // 智能随机配置:严格校验 defaultDays ≥1;历史遗留 playlistOverrides 会被忽略并剔除
-  // (现在只有全局默认窗口,不再支持逐歌单覆盖)。
+  // 插件专属配置保存预处理(由 plugins/configHooks.ts 按插件登记,路由不写死插件 id):
+  //  - 智能随机:校验 defaultDays≥1、清理遗留 playlistOverrides;调小保留期未带 confirm → 409;
+  //  - 内容判官:保存时清理已删除的 enabled/allowTaglessDownload/baseUrl 旧字段。
   let nextConfig: any = body.config;
-  if (isSmartShuffleRow(p)) {
-    const merged = smartShuffleAdmin.normalizePluginConfigForSave(p.config, body.config ?? {});
-    if (!merged.ok) {
-      return c.json(apiError(BusinessErrorCode.INVALID_PARAM, merged.error), 400);
-    }
-    nextConfig = merged.config;
-    if (body.config !== undefined) {
-      const currentRetention = smartShuffleAdmin.getRetentionDays();
-      const nextRetention = Number(nextConfig?.defaultDays);
-      // 调小保留期会立即不可逆清理更早播放历史 → 未带 confirm:true 一律 409,不落库不清理。
-      if (Number.isFinite(nextRetention) && nextRetention < currentRetention && body.confirm !== true) {
-        return c.json(
-          retentionDecreaseConflict(currentRetention, nextRetention),
-          apiErrorStatus(BusinessErrorCode.CONFLICT),
-        );
-      }
-    }
-  }
-  // 内容判官永久启用不可关闭：保存时忽略 enabled 并清理旧的无标签/总开关字段。
-  const isContentJudgeRow = p.id === CONTENT_JUDGE_PLUGIN_ID || p.name === CONTENT_JUDGE_PLUGIN_ID;
-  if (isContentJudgeRow && body.config !== undefined) {
-    nextConfig = sanitizeContentJudgeConfig(body.config);
-  }
+  const hookCtx: PluginConfigSaveContext = {
+    row: p,
+    manifest: resolvePluginManifest(p),
+    prevConfig: previousMaCfg,
+    body: body ?? {},
+    nextConfig,
+  };
+  const hookReject = runConfigPrepareHooks(hookCtx);
+  if (hookReject) return c.json(hookReject.body, hookReject.status as any);
+  nextConfig = hookCtx.nextConfig;
   // 内置插件永久启用(2026-12-29):保存配置等 PUT 一律保持 enabled=1;外置插件
   // 按传入 enabled 更新,不传则保留原启停状态。
   db.update(plugins).set({
@@ -284,17 +226,10 @@ app.put("/v1/plugins/:id", adminMiddleware, async (c) => {
   ) {
     appendTrustedHostFromBaseUrl((nextConfig as Record<string, unknown> | undefined)?.baseUrl);
   }
-  if (isSmartShuffleRow(p) && nextConfig !== undefined) {
-    // 保存设置后立即按新保留期清理播放历史。
-    smartShuffleAdmin.recomputeRetentionAndCleanup();
-  }
-  // 内容判官配置变更（无标签允许播放/下载开关等）:清空播放侧缓存，避免旧的正/负缓存让开关不生效。
-  if (
-    body.config !== undefined &&
-    (p.id === CONTENT_JUDGE_PLUGIN_ID || p.name === CONTENT_JUDGE_PLUGIN_ID)
-  ) {
-    await clearPlaybackCachesForContentJudge();
-  }
+  // 保存后副作用(钩子登记在 plugins/configHooks.ts):
+  //  - 智能随机:按新保留期立即清理播放历史;
+  //  - 内容判官:清空播放侧缓存,避免旧的正/负缓存让开关不生效。
+  await runConfigAfterSaveHooks({ ...hookCtx, nextConfig });
   // 并行开关实时联动:该插件参与批量任务队列 && 「允许并行执行」切换
   // → 同步批量并发上限(register/unregisterBatchWorker 幂等,无需重启,重复保存不重复计)。
   // 内置与外置、声明与否 longRunning 一律按批量能力(isBatchCapable)纳入。
@@ -352,8 +287,8 @@ app.put("/v1/plugins/:id/reset-config", adminMiddleware, async (c) => {
   const body = await c.req.json().catch(() => ({} as any));
   let manifest: any = {};
   try { manifest = p.manifest ? JSON.parse(p.manifest) : {}; } catch { /* keep {} */ }
-  const isContentJudgeRow = p.id === CONTENT_JUDGE_PLUGIN_ID || p.name === CONTENT_JUDGE_PLUGIN_ID;
-  if (isContentJudgeRow) {
+  const contentJudge = isContentJudgeRow(p);
+  if (contentJudge) {
     // 旧 DB manifest 可能还带已删除字段；内容判官重置时以注册表最新 manifest 为准。
     const live = getPluginManifest(p.name);
     if (live) manifest = live;
@@ -365,7 +300,7 @@ app.put("/v1/plugins/:id/reset-config", adminMiddleware, async (c) => {
   // 智能随机:恢复默认全局窗口 defaultDays=7。
   const fresh = isSmartShuffleRow(p)
     ? smartShuffleAdmin.resetConfig(p.config)
-    : isContentJudgeRow
+    : contentJudge
       ? sanitizeContentJudgeConfig(configDefaultsFromManifest(manifest))
       : configDefaultsFromManifest(manifest);
   if (isSmartShuffleRow(p)) {
@@ -373,10 +308,8 @@ app.put("/v1/plugins/:id/reset-config", adminMiddleware, async (c) => {
     const nextRetention = Number(fresh?.defaultDays);
     // 恢复默认(7 天)若小于当前保留期同样会立即清理更早历史 → 未确认返回 409。
     if (Number.isFinite(nextRetention) && nextRetention < currentRetention && body?.confirm !== true) {
-      return c.json(
-        retentionDecreaseConflict(currentRetention, nextRetention),
-        apiErrorStatus(BusinessErrorCode.CONFLICT),
-      );
+      const rej = retentionDecreaseReject(currentRetention, nextRetention);
+      return c.json(rej.body, rej.status as any);
     }
   }
   db.update(plugins)
@@ -386,7 +319,7 @@ app.put("/v1/plugins/:id/reset-config", adminMiddleware, async (c) => {
   if (isSmartShuffleRow(p)) {
     smartShuffleAdmin.recomputeRetentionAndCleanup();
   }
-  if (p.id === CONTENT_JUDGE_PLUGIN_ID || p.name === CONTENT_JUDGE_PLUGIN_ID) {
+  if (contentJudge) {
     await clearPlaybackCachesForContentJudge();
   }
   return c.json({ success: true, config: fresh });
@@ -513,7 +446,11 @@ app.post("/v1/plugins/registry/install", adminMiddleware, async (c) => {
   const body = await c.req.json().catch(() => ({}));
   if (!body?.downloadUrl) return c.json(apiError(BusinessErrorCode.INVALID_PARAM, "errors.common.downloadUrlRequired"), 400);
   try {
-    const r = await installPlugin(body.downloadUrl);
+    // sha256 可选:市场条目(plugin.json)带 sha256 时前端透传,后端校验不一致拒绝安装;
+    // 不带则不校验(仅绑定本地包的完整性校验,不设签名门槛)。
+    const r = body.sha256
+      ? await installPlugin(body.downloadUrl, { expectedSha256: body.sha256 })
+      : await installPlugin(body.downloadUrl);
     return c.json({ success: true, ...r });
   } catch (e: any) {
     return c.json(apiError(BusinessErrorCode.UPSTREAM_ERROR, e.message || "errors.plugin.installFailed"), apiErrorStatus(BusinessErrorCode.UPSTREAM_ERROR));
@@ -529,6 +466,68 @@ app.get("/v1/plugins/:id/job", adminMiddleware, (c) => {
   const state = getPluginJobState(id);
   if (!state) return c.json(apiError(BusinessErrorCode.NOT_FOUND, "errors.plugin.noTask"), 404);
   return c.json({ success: true, pluginId: id, running: state.running, job: state });
+});
+
+// GET /v1/plugins/:id/task-runs —— 该插件历史任务运行记录(落库 plugin_task_runs,最新在前)
+app.get("/v1/plugins/:id/task-runs", adminMiddleware, (c) => {
+  const id = c.req.param("id")!;
+  const limit = Number(c.req.query("limit") || 20);
+  return c.json({ success: true, pluginId: id, runs: listTaskRuns(limit, { pluginId: id }) });
+});
+
+// GET /v1/plugins/:id/logs —— 沙箱日志环形缓冲(最近 200 条,内存;重启清零)
+app.get("/v1/plugins/:id/logs", adminMiddleware, (c) => {
+  const id = c.req.param("id")!;
+  const limit = Number(c.req.query("limit") || 100);
+  return c.json({ success: true, pluginId: id, logs: getSandboxLogs(id, limit) });
+});
+
+// GET /v1/plugins/:id/metrics —— 插件调用指标(调用/失败/耗时/OOM/超时)
+app.get("/v1/plugins/:id/metrics", adminMiddleware, (c) => {
+  const id = c.req.param("id")!;
+  return c.json({ success: true, pluginId: id, metrics: getPluginMetrics(id) });
+});
+
+// POST /v1/plugins/:id/dry-run —— 单方法试运行(管理员调试):body { method, args?, timeoutMs? }
+// 在已加载的插件门面上直接调用指定方法并返回结果/耗时/沙箱错误码(不落库、不走任务通道)。
+// 仅管理员;method 必须存在于 impl;args 必须是数组;timeoutMs 钳制 1s~120s。
+app.post("/v1/plugins/:id/dry-run", adminMiddleware, async (c) => {
+  const id = c.req.param("id")!;
+  const body = await c.req.json().catch(() => ({}));
+  const method = typeof body?.method === "string" ? body.method : "";
+  if (!method) return c.json(apiError(BusinessErrorCode.INVALID_PARAM, "errors.plugin.badActionMethod", { method: "" }), 400);
+  const impl = getPluginImpl(id);
+  const fn = impl?.[method];
+  if (typeof fn !== "function") {
+    return c.json(apiError(BusinessErrorCode.NOT_FOUND, `插件 ${id} 未暴露方法 ${method}`), 404);
+  }
+  const args = Array.isArray(body?.args) ? body.args : [];
+  const timeoutMs = Math.min(120000, Math.max(1000, Number(body?.timeoutMs) || 20000));
+  const t0 = Date.now();
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  try {
+    const result = await Promise.race([
+      Promise.resolve().then(() => fn.apply(impl, args)),
+      new Promise((_, rej) => {
+        timer = setTimeout(() => {
+          const err: any = new Error(`试运行超时(${timeoutMs}ms)`);
+          err.sandboxCode = "SANDBOX_TIMEOUT";
+          err.hint = "可调大 timeoutMs(上限 120000)或改用插件任务通道";
+          rej(err);
+        }, timeoutMs);
+        timer.unref?.();
+      }),
+    ]);
+    return c.json({ success: true, method, ms: Date.now() - t0, result });
+  } catch (e: any) {
+    log.warn(`[PLUGIN] ${id} dry-run ${method} 失败: ${e?.message || e}`);
+    return c.json({
+      success: false, method, ms: Date.now() - t0,
+      error: String(e?.message || e), sandboxCode: e?.sandboxCode, hint: e?.hint,
+    });
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 });
 
 // ==================== 插件 action(扫码登录等交互) ====================

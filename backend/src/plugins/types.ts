@@ -191,6 +191,22 @@ export interface PluginI18n {
   en?: PluginI18nText;
 }
 
+/** 单插件资源上限(2026-12-29,manifest.limits;默认值与绝对上下界见 plugins/sandbox.ts)。 */
+export interface PluginLimits {
+  /** 单插件 QuickJS 堆上限(MB) */
+  memoryMb: number;
+  /** 单插件栈上限(KB) */
+  stackKb: number;
+  /** 交互型调用(非 longRunning)默认墙钟超时(ms) */
+  invokeTimeoutMs: number;
+  /** manifest.longRunning 声明预算的封顶值(ms) */
+  longRunningCapMs: number;
+  /** 单次调用内未结算 deferred(在途 host 调用)上限 */
+  maxDefers: number;
+  /** longRunning 软看门狗:连续无 host 调用完成的判定时长(ms) */
+  cpuIdleMs: number;
+}
+
 export interface PluginManifest {
   id: string; // unique, e.g. "go-music-dl"
   name: string; // display name
@@ -239,6 +255,12 @@ export interface PluginManifest {
    *  用于拉取平台/外网歌单等慢网络操作(如 go-music-dl 的 runDailyJob/playlistSongs)。
    *  上限 600000(10 分钟),未声明的方法一律维持 INVOKE_TIMEOUT_MS 看门狗。 */
   longRunning?: Record<string, number>;
+
+  /** 资源上限(2026-12-29):默认硬上限见 plugins/sandbox.ts;可在此按插件在绝对范围内
+   *  放宽/收紧(memoryMb 内存MB / stackKb 栈KB / invokeTimeoutMs 交互超时ms /
+   *  longRunningCapMs 长任务预算封顶ms / maxDefers 在途host调用上限 / cpuIdleMs CPU空闲看门狗ms)。
+   *  越界或非法值被 validatePluginLimits 拒绝;SANDBOX_MEMORY_LIMIT 环境变量仍优先于 manifest。 */
+  limits?: PluginLimits;
   /** 是否允许参与后台自动匹配/补齐的在线搜索候选(默认 true)。
    *  recommender 类榜单/推荐插件(apple-music / huawei-chart 等)只应服务自己的
    *  榜单/歌单同步与手动搜索,不能当后台每首歌的搜索源:声明 false 或 type=recommender

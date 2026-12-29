@@ -777,11 +777,10 @@ describe("discoverExternalPlugins 跳过路径", () => {
     expect(getPlugin(id)).toBeUndefined();
   });
 
-  // discovery.ts:633 的 `if (!impl || typeof impl !== "object") { ... }` 分支**不可达**,
-  // 故不写用例(写了也只能是现状断言):loadSandboxedPlugin 的 impl 来自
-  // `sandbox.makeImpl(worker)`(sandbox.ts:1454),它恒定返回对象 —— 插件 create()
-  // 就算返回字符串/null,拿到的也是被归一化的 impl。留档备查。
-  it("create() 返回非对象时沙箱仍给出可用的 impl 对象(633 的防御分支实际不可达)", async () => {
+  // 2026-12-29:能力↔方法一致性 fail-fast 上线后,create() 返回非对象 → 插件没有任何
+  // 方法实现,声明了 dailyPlaylist 却无 runDailyJob/health → 直接拒绝加载(不再注册空壳)。
+  // 故原「633 防御分支不可达」用例改为断言拒绝加载且不残留沙箱。
+  it("create() 返回非对象(无任何方法实现) → 能力一致性 fail-fast 拒绝加载", async () => {
     const root = freshRoot("noimpl");
     const id = "no-impl";
     const json = { ...MANIFEST, id, name: "No Impl" };
@@ -790,8 +789,9 @@ describe("discoverExternalPlugins 跳过路径", () => {
       create() { return "not-an-object"; },
     };`;
     writePlugin(path.join(root, id), js, json);
-    expect(await discoverExternalPlugins(APP, root)).toBe(1);
-    expect((getPlugin(id) as any)?.impl).toBeTruthy();
+    expect(await discoverExternalPlugins(APP, root)).toBe(0);
+    expect(getPlugin(id)).toBeUndefined();
+    expect(pluginSandboxes.get(id)).toBeUndefined();
   });
 
   it("manifest.id 必须与目录名一致,不一致时在加载前就拒(防目录/id 错配串台)", async () => {

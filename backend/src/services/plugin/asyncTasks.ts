@@ -13,6 +13,8 @@
 
 import { runBatchJob } from "../../batch/runner.js";
 import type { BatchJobKind } from "../../batch/types.js";
+import { recordTaskStart, recordTaskProgress, recordTaskFinish } from "./taskStore.js";
+import { emitTaskEvent } from "./taskEvents.js";
 
 export type AsyncTaskKind = "playlist-import" | "study-playlist-import" | "playlist-search-import" | "song-search-import" | "album-search-import" | "playlist-sync" | "recommend-refresh";
 
@@ -71,22 +73,37 @@ export function startAsyncTask(
     return { started: false, alreadyRunning: true, taskId: runningKeys.get(rk) };
   }
   const id = `t-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-  const state: AsyncTaskState = { id, kind, key, status: "running", startedAt: new Date().toISOString() };
+  const startedAt = new Date().toISOString();
+  const state: AsyncTaskState = { id, kind, key, status: "running", startedAt };
   tasks.set(id, state);
   if (rk) runningKeys.set(rk, id);
+  // 落库 + WS 事件:任务开始/进度/终态(2026-12-29)。DB 异常内部吞掉,不影响任务执行。
+  recordTaskStart({ id, kind, method: job.kind, startedAt });
+  emitTaskEvent({ type: "task_progress", taskId: id, kind, method: job.kind, status: "running", startedAt });
   (async () => {
     try {
       // 实际执行在一次性批量子进程里;子进程进度经 IPC 转发回 task 状态。
       const { result } = await runBatch(job.kind, job.args, {
-        onProgress: (p) => { state.progress = p; },
+        onProgress: (p) => {
+          state.progress = p;
+          recordTaskProgress(id, p);
+          emitTaskEvent({ type: "task_progress", taskId: id, kind, method: job.kind, status: "running", progress: p, startedAt });
+        },
       });
-      Object.assign(state, { status: "ok", result, finishedAt: new Date().toISOString() });
+      const finishedAt = new Date().toISOString();
+      Object.assign(state, { status: "ok", result, finishedAt });
+      recordTaskFinish(id, { status: "ok", summary: result, finishedAt });
+      emitTaskEvent({ type: "task_finished", taskId: id, kind, method: job.kind, status: "ok", startedAt, finishedAt });
     } catch (e: any) {
+      const finishedAt = new Date().toISOString();
+      const errMsg = String((e && e.message) || e);
       Object.assign(state, {
         status: "error",
-        error: String((e && e.message) || e),
-        finishedAt: new Date().toISOString(),
+        error: errMsg,
+        finishedAt,
       });
+      recordTaskFinish(id, { status: "error", error: errMsg, finishedAt });
+      emitTaskEvent({ type: "task_finished", taskId: id, kind, method: job.kind, status: "error", error: errMsg, startedAt, finishedAt });
     } finally {
       if (rk) runningKeys.delete(rk);
       pruneFinishedTasks();

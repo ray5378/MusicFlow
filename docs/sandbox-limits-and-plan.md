@@ -59,7 +59,7 @@
 
 | # | 项 | 现状 | 说明 |
 |---|---|---|---|
-| A1 | 单次调用超时 | `INVOKE_TIMEOUT_MS = 20000`（20s） | 方法可在 `manifest.longRunning` 声明更长预算（1000–600000ms，上限 `JOB_TIMEOUT_CAP_MS = 600000`），否则 20s；`invokeSync` 同样在预算内 |
+| A1 | 单次调用超时 | `INVOKE_TIMEOUT_MS = 20000`（20s） | 方法可在 `manifest.longRunning` 声明更长预算（1000–600000ms；封顶默认 `JOB_TIMEOUT_CAP_MS = 600000`，可经 `manifest.limits.longRunningCapMs` 放宽到 1800000），否则 20s；`invokeSync` 同样在预算内。2026-12-29 起交互超时/长任务封顶/CPU 空闲看门狗/在途上限均可按插件以 `manifest.limits` 调整 |
 | A2 | 超时/看门狗模型 | 墙钟 + `longRunning` 方法走**软看门狗**：连续 `SANDBOX_CPU_IDLE_MS`（默认 60000ms）无任何 host 调用完成才判 CPU 空转/死循环中断 | 等网络期间不误杀；CPU 空转仍会被切断 |
 | A3 | 同步方法 | `invokeSync`（`streamUrl`/`canHandle`/`canHandleFile` 等）必须纯同步 | 契约合理 |
 | A4 | 定时器 | 沙箱**未注入** `setTimeout` / `fetch` / `AbortController`（仅有标准 JS + 注入 `URL`/`URLSearchParams`/`btoa`/`atob`） | 轮询/退避需在 host 调用或调度侧完成；插件内忙等会占 CPU 预算 |
@@ -68,7 +68,7 @@
 
 | # | 项 | 现状 | 说明 |
 |---|---|---|---|
-| B1 | 内存 | `MEMORY_LIMIT = 256MB` / 插件 VM | `SANDBOX_MEMORY_LIMIT` 可覆盖；触顶 OOM 自动重建沙箱 |
+| B1 | 内存 | `MEMORY_LIMIT = 256MB` / 插件 VM | `SANDBOX_MEMORY_LIMIT` 可覆盖；触顶 OOM 自动重建沙箱。2026-12-29 起可按插件以 `manifest.limits.memoryMb`（16~1024）调整,默认仍 256MB |
 | B2 | 栈 | `STACK_LIMIT = 1MB` | — |
 | B3 | 在途 host 调用 | `MAX_DEFERS = 256`（每波最多泵 `MAX_JOBS_PER_PUMP = 64`） | 超过即拒「并发 host 调用过多」 |
 | B4 | HTTP 响应体积 | `MAX_BODY = 20MB`，超限取消读取 | 防大响应打爆 VM 内存 |
@@ -77,7 +77,9 @@
 | B7 | 命令进程 | `host.command` 并发上限默认 8（`MF_MAX_PLUGIN_PROCS`）；`exec` 默认 30s、maxBuffer 16MB、`execFile` 不经 shell；`start` 的 `spawn` 用 `stdio:"ignore"`；`stop`/`dispose` SIGKILL 全部 | 进程随插件 dispose 回收 |
 | B8 | 网络 socket | `host.net` 与 `host.ws` 共用并发上限 32（`MF_MAX_PLUGIN_SOCKETS`）；TCP 连接默认 10s 超时；`dispose` 关闭全部 | — |
 | B9 | jsenv 子环境 | 每插件最多 32 个（`MF_MAX_JSENV_ENVS`，2026-12-17 由 16 上调）；每个子环境内存 64MB；`disposeAll` 随插件 dispose 联动 | 子环境只有标准 JS，无 `host.*` |
-| B10 | 线程/驱逐 | 每插件最多 1 条 worker 线程（空闲默认 5min 释放，`SANDBOX_WORKER_IDLE_MS`；`SANDBOX_WORKER_DISABLE=1` 整体关闭并回退主线程）；外置插件空闲驱逐默认 10min（`MF_PLUGIN_IDLE_EVICT_MS`，下限 60s） | 控制常驻资源 |
+| B10 | 长任务子进程/驱逐 | 每插件最多 1 条批量 worker（2026-12-22 起为 **fork 子进程**，独立堆、空闲默认 5min 释放，`SANDBOX_WORKER_IDLE_MS`；`SANDBOX_WORKER_DISABLE=1` 整体关闭并回退主线程）；外置插件空闲驱逐默认 10min（`MF_PLUGIN_IDLE_EVICT_MS`，下限 60s） | 控制常驻资源 |
+| B11 | 按插件资源上限 | `manifest.limits`（`memoryMb`/`stackKb`/`invokeTimeoutMs`/`longRunningCapMs`/`maxDefers`/`cpuIdleMs`） | 2026-12-29 新增（内联于 `plugins/sandbox.ts`）：默认值=历史硬上限，可在绝对范围内按插件放宽/收紧；越界/非法由 `validatePluginLimits` 拒绝；`SANDBOX_MEMORY_LIMIT`/`SANDBOX_CPU_IDLE_MS` 仍优先 |
+| B12 | 交互调用串行 | 同插件非 `longRunning` 调用排队执行（一次一个） | 2026-12-29 新增：避免多个交互调用在单线程 VM 内交错推进；`longRunning` 方法不进队列（默认已路由独立子进程） |
 
 ### C. 数据接口限额类
 
@@ -103,7 +105,7 @@
 |---|---|---|
 | E1 | 调度节律 | 两档：每日 `daily-jobs`（每日定点，可由插件注入的 `scheduleEnabled` / `runOnBoot` 门控）+ 6h `maintenance`（`playlistSync` / `artistInfo` 等维护类）；`longRunning` 仅决定方法预算与是否路由 worker |
 | E2 | 批量任务并发 | 全局批量子进程默认串行（FIFO，并发 1）；插件配置注入 `batchParallel` 开关（默认关），开启的插件计入全局并发上限（`batchPacer`） |
-| E3 | 异步任务通道 | `POST /v1/recommend/refresh`（默认路径）与 `POST /v1/{lyrics,covers}/backfill` 返回 202 + taskId，轮询 `GET /v1/tasks/:id`；单插件后台方法 `GET /v1/plugins/:id/job`（`jobRunner` per-plugin 串行锁 + 最近结果）；批量补全轮询 `GET /v1/{lyrics,covers}/backfill/status` |
+| E3 | 异步任务通道 | `POST /v1/recommend/refresh`（默认路径）与 `POST /v1/{lyrics,covers}/backfill` 返回 202 + taskId，轮询 `GET /v1/tasks/:id`；单插件后台方法 `GET /v1/plugins/:id/job`（`jobRunner` per-plugin 串行锁 + 最近结果）；批量补全轮询 `GET /v1/{lyrics,covers}/backfill/status`。2026-12-29：运行记录落库 `plugin_task_runs`（`GET /v1/tasks`、`GET /v1/tasks/:id` 内存未命中回退落库、`GET /v1/plugins/:id/task-runs`）；进度/终态经 `/ws` 推送 `task_progress`/`task_finished`；`jobRunner` 瞬时失败指数退避自动重试（默认 1 次，`MF_PLUGIN_JOB_MAX_ATTEMPTS`/`MF_PLUGIN_JOB_RETRY_BASE_MS`） |
 | E4 | 单插件单例 | `jobRunner` 保证同一插件同时只跑一个后台方法；`matchJobs` 等有 per-playlist 锁 |
 | E5 | 插件自调度 | 插件不能自建定时器，只能被调度器/路由触发（设计如此） |
 
@@ -200,5 +202,20 @@
 
 - [ ] P2-1 manifest 声明任务节律（`jobs` 定时）——挂起
 - [ ] P2-2 大 upsert 自动分块/流式——挂起
-- [ ] P2-3 任务进度 WS 事件推送——并入主线2（任务落库 + WS 进度 + 熔断退避）
-- [ ] P3 市场 UI 长任务徽标——挂起；任务级失败自动重试——并入主线2（熔断退避）；常驻 worker 进程化沙箱——并入主线2（长任务子进程）
+- [x] P2-3 任务进度 WS 事件推送——已完成（2026-12-29：`plugin_task_runs` 落库 + `/ws` 推送 `task_progress`/`task_finished` + `GET /v1/tasks` 历史）
+- [ ] P3 市场 UI 长任务徽标——挂起
+- [x] 任务级失败自动重试——已完成（2026-12-29：`jobRunner` 瞬时错误指数退避重试,默认 1 次重试;沙箱限制/权限类错误不重试;熔断打开时跳过重试）
+- [x] 常驻 worker 进程化沙箱——已完成（2026-12-22 已由 `SandboxedPluginRemote` fork 子进程承载 `longRunning` 方法,空闲释放、崩溃自动重建;2026-12-29 复核确认并补回归说明）
+
+---
+
+## 7. 沙箱插件后续治理（主线 2,2026-12-29 落地）
+
+| # | 项 | 落地内容 | 主要文件 |
+|---|---|---|---|
+| 1 | 资源默认硬上限 + 按插件放宽 | `manifest.limits` 6 项上限 + `validatePluginLimits`/`resolvePluginLimits`;沙箱运行期内存/栈/超时/看门狗/在途上限全部读实例 limits | `plugins/sandbox.ts`（资源上限/指标实现内联）、`plugins/discovery.ts`、`plugins/types.ts` |
+| 2 | 同插件交互调用串行 + 长任务子进程 | `SandboxedPlugin.invoke` 对非 `longRunning` 调用加插件级串行队列;`longRunning` 仍走 fork 子进程(`SandboxedPluginRemote`)不进队列 | `plugins/sandbox.ts` |
+| 3 | 任务结果落库 + WS 进度 + 失败重试 | 新增表 `plugin_task_runs`(落库/查询/裁剪);`taskEvents` 事件总线 → `/ws` 广播;`jobRunner` 瞬时错误指数退避重试(consult `isCircuitOpen`) | `services/plugin/taskStore.ts`、`services/plugin/taskEvents.ts`、`services/plugin/jobRunner.ts`、`services/plugin/asyncTasks.ts`、`services/ws/index.ts` |
+| 4 | 插件级日志/指标/单方法试运行 | 每插件日志环形缓冲(200 条)+ 调用指标(次数/失败/耗时/OOM/超时/分方法);`GET /v1/plugins/:id/logs`、`/metrics`、`POST /v1/plugins/:id/dry-run` | `plugins/sandbox.ts`（日志环形缓冲/调用指标内联）、`routes/api/plugins.ts` |
+| 5 | 能力↔方法↔权限一致性 fail-fast + 配置钩子收敛 | `checkCapabilityConsistency`(声明能力无实现/能力权限未覆盖 → 拒绝加载;方法未声明能力 → 告警);智能随机/内容判官配置预处理与保存后副作用收敛到钩子表,路由不再写死插件 id | `plugins/manifestConsistency.ts`、`plugins/discovery.ts`、`plugins/configHooks.ts`、`routes/api/plugins.ts` |
+| 6 | 市场安装 sha256(有则校验) | `RegistryEntry.sha256` 取自 plugin.json `sha256`;`installPlugin(url, { expectedSha256 })` 不一致拒绝、格式非法拒绝、不带不拦;前端安装透传 | `plugins/registryCatalog.ts`、`routes/api/plugins.ts`、前端插件页 |

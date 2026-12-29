@@ -826,3 +826,59 @@ globalThis.__mfPlugin = {
 
 - **外部插件安全吗？** 代码运行在 QuickJS 沙箱（内存/栈/超时受限、权限执行点强制、无 Node 能力）；但 `fs` / `command` / `net` / `websocket` / `jsenv` 是**高风险权限**——尤其 `command` 跑出的进程是宿主级的，只对可信插件开放。安装前请确认插件来源与其 `plugin.json` 声明的权限。
 
+---
+
+## 12. 资源上限与安装校验（2026-12-29 新增）
+
+### 12.1 `manifest.limits` —— 按插件调整沙箱资源上限（可选）
+
+默认值就是历史硬上限，只有个别插件需要时再声明；越界或非法值会在 `validateManifest` 阶段直接拒绝。
+
+| 字段 | 默认 | 允许范围 | 含义 |
+|---|---|---|---|
+| `memoryMb` | 256 | 16 ~ 1024 | 单插件 QuickJS 堆上限（MB） |
+| `stackKb` | 1024 | 256 ~ 4096 | 单插件栈上限（KB） |
+| `invokeTimeoutMs` | 20000 | 1000 ~ 60000 | 交互型调用默认墙钟超时（ms） |
+| `longRunningCapMs` | 600000 | 10000 ~ 1800000 | `longRunning` 声明预算的封顶值（ms） |
+| `maxDefers` | 256 | 16 ~ 1024 | 单次调用内未结算的 host 调用上限 |
+| `cpuIdleMs` | 60000 | 5000 ~ 300000 | `longRunning` 软看门狗：连续多久无 host 调用完成判 CPU 空转 |
+
+> 环境变量 `SANDBOX_MEMORY_LIMIT` / `SANDBOX_CPU_IDLE_MS` 仍优先于 `manifest.limits`（测试/运维全局覆盖用）。
+
+示例：
+```json
+{ "id": "go-music-dl", "limits": { "memoryMb": 384, "longRunningCapMs": 900000 } }
+```
+
+### 12.2 插件配置保存钩子（仅智能随机 / 内容判官）
+
+这两个内置插件的配置预处理（归一/字段清理）与保存后副作用（重算清理/清播放缓存）收敛在 `backend/src/plugins/configHooks.ts` 的钩子表里；新增类似插件专属逻辑请在该文件登记 `prepare` / `afterSave`，不要在路由里写死插件 id。
+
+### 12.3 能力↔方法一致性 fail-fast
+
+- 声明了某个能力（且在 `CAP_METHODS` 有映射）却没有任何对应方法实现 → **拒绝加载**（错误信息指出缺失方法与能力）；
+- 实现了方法但未声明任何可归属的能力 → 仅告警（运行时不会暴露）；
+- 能力所需权限必须被生效权限覆盖（由推导自动并集保证）。
+
+### 12.4 调试与可观测接口（管理员）
+
+| 接口 | 说明 |
+|---|---|
+| `GET /v1/plugins/:id/logs?limit=100` | 该插件最近沙箱日志（内存环形缓冲，最多 200 条，重启清零） |
+| `GET /v1/plugins/:id/metrics` | 调用次数/失败/OOM/超时/耗时（总/最大/最近/平均、分方法） |
+| `POST /v1/plugins/:id/dry-run` | 单方法试运行：body `{ method, args?: any[], timeoutMs?: 1000~120000 }`，返回 `{ success, method, ms, result | error, sandboxCode?, hint? }` |
+| `GET /v1/plugins/:id/task-runs` | 该插件历史任务运行记录（落库 `plugin_task_runs`） |
+| `GET /v1/tasks` | 最近任务运行记录（插件任务 + 异步任务，支持 `?pluginId=&kind=&limit=`） |
+
+任务进度/终态还会经现有 `/ws` 通道推送：`{ type: "task_progress" | "task_finished", taskId, kind, pluginId?, method?, status, progress?, summary?, error?, attempts?, startedAt?, finishedAt? }`。
+
+### 12.5 插件包 `sha256`（可选，带则校验）
+
+`plugin.json` 可声明 `sha256`（插件安装包 `.tar.gz` 的 SHA-256 十六进制摘要，可带 `sha256:` 前缀）。市场条目会透传该字段，安装时后端比对下载包摘要：
+
+- 声明且一致 → 正常安装；
+- 声明但不一致 → **拒绝安装**（下载包可能被篡改/损坏）；
+- 声明但格式非法 → 拒绝安装；
+- 未声明 → 不校验（不设签名门槛）。
+
+安装接口：`POST /v1/plugins/registry/install` body `{ downloadUrl, sha256? }`，成功返回 `{ success, id, name, sha256, sha256Verified }`。

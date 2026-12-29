@@ -35,6 +35,7 @@ import { enqueueAutoMatchJob } from "../services/smartShuffle/autoMatchQueue.js"
 import { cacheRemoteCover, firstPlayableCoverFile } from "../services/playlistCover.js";
 import {
   loadSandboxedPlugin, type SandboxedPlugin, getSandboxModule, markSandboxModulePoisoned,
+  CAP_METHODS,
   pluginMethodNames, isSyncPluginMethod,
 } from "./sandbox.js";
 import { makeScopedStorage } from "./storage.js";
@@ -62,7 +63,8 @@ import { isBackgroundTask } from "../utils/backgroundTaskContext.js";
 import { checkOutboundUrlAllowed, checkOutboundHostAllowed, guardedFetch } from "../utils/ssrf.js";
 import { currentFetchConfig } from "../services/fetch/configStore.js";
 import { derivePermissions } from "./permissionDerivation.js";
-import { checkManifestContract, effectivePermissions } from "./manifestConsistency.js";
+import { checkManifestContract, effectivePermissions, checkCapabilityConsistency } from "./manifestConsistency.js";
+import { validatePluginLimits } from "./sandbox.js";
 
 // 能力→权限推导表已下沉到 permissionDerivation.ts(与 manifestConsistency.ts 共用);
 // discovery 仍导出 derivePermissions 保持既有引用不变。
@@ -361,7 +363,18 @@ async function finishExternalLoad(
       log.warn(`[PLUGIN] 跳过外置插件 ${rec.id}: create() 未返回 impl 对象`);
       return false;
     }
-    if (getPlugin(manifest.id) && !reload && !replaceSelf) {
+
+    // 能力↔方法↔权限一致性 fail-fast(2026-12-29):声明能力却无对应实现、或能力所需
+    // 权限未被生效权限覆盖 → 拒绝加载(调用时必然失败);方法未声明对应能力 → 仅告警。
+    try {
+      const capCheck = checkCapabilityConsistency(manifest, sandbox.presentMethods(), CAP_METHODS);
+      for (const w of capCheck.warnings) log.warn(`[PLUGIN] ${rec.id}: ${w}`);
+      if (capCheck.errors.length > 0) {
+        sandbox.dispose();
+        log.warn(`[PLUGIN] 跳过外置插件 ${rec.id}: ${capCheck.errors.join("; ")}`);
+        return false;
+      }
+    } catch { /* 静态核对异常不阻塞加载 */ }    if (getPlugin(manifest.id) && !reload && !replaceSelf) {
       sandbox.dispose();
       log.warn(`[PLUGIN] 跳过外置插件 ${rec.id}: 与已注册插件 id 冲突`);
       return false;
@@ -1113,6 +1126,12 @@ export function validateManifest(manifest: any): string | null {
         return `manifest.longRunning[${m}] 必须是 1000~600000 之间的毫秒数`;
       }
     }
+  }
+
+  // limits(可选):按插件资源上限,必须在绝对范围内(见 plugins/sandbox.ts)。
+  if (manifest.limits !== undefined) {
+    const lerr = validatePluginLimits(manifest.limits);
+    if (lerr) return lerr;
   }
   return null;
 }

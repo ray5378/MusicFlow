@@ -1689,7 +1689,11 @@ async function installPlugin(row: any) {
   const key = installKey(row);
   installing.value = key;
   try {
-    await api.post("/rest/api/v1/plugins/registry/install", { downloadUrl: row.downloadUrl || row.url });
+    // 市场条目带 sha256(来自 plugin.json)时透传后端校验;不带则由后端按「不校验」放行。
+    await api.post("/rest/api/v1/plugins/registry/install", {
+      downloadUrl: row.downloadUrl || row.url,
+      ...(row.sha256 ? { sha256: row.sha256 } : {}),
+    });
     ElMessage.success(t('admin.plugins.installed', { name: row.name }));
     loadMarketplace();
     loadPlugins();

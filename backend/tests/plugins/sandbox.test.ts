@@ -758,3 +758,137 @@ describe("并发 OOM 自愈:SIGABRT 防线", () => {
     }
   }, 90000);
 });
+
+describe("manifest.limits 资源上限 + 同插件交互调用串行(2026-12-29)", () => {
+  it("manifest.limits 按插件生效:未声明项回落默认硬上限", async () => {
+    const CODE = `
+      globalThis.__mfPlugin = {
+        manifest: {
+          id: "demo-limits", name: "Limits", version: "1.0.0", type: "source",
+          capabilities: ["search"], configSchema: [], permissions: ["net"],
+          limits: { memoryMb: 64, invokeTimeoutMs: 3000, maxDefers: 32, cpuIdleMs: 9000 },
+        },
+        create(host) { return { async search() { return "ok"; } }; }
+      };`;
+    const { sandbox } = await loadSandboxedPlugin("demo-limits", CODE, makeEnv());
+    try {
+      const limits = (sandbox as any).limits;
+      expect(limits.memoryMb).toBe(64);
+      expect(limits.invokeTimeoutMs).toBe(3000);
+      expect(limits.maxDefers).toBe(32);
+      expect(limits.cpuIdleMs).toBe(9000);
+      expect(limits.stackKb).toBe(1024);
+      expect(limits.longRunningCapMs).toBe(600000);
+      expect((sandbox as any).timeoutForMethod("search")).toBe(3000);
+      await expect(sandbox.invoke("search", [])).resolves.toBe("ok");
+    } finally {
+      try { sandbox.dispose(); } catch { /* ignore */ }
+    }
+  });
+
+  it("同插件交互调用串行:两个并发 search 不同时在 host.http 里重叠", async () => {
+    const CODE = `
+      globalThis.__mfPlugin = {
+        manifest: { id: "demo-serial", name: "Serial", version: "1.0.0", type: "source", capabilities: ["search"], configSchema: [], permissions: ["net"] },
+        create(host) {
+          return { async search(config, p) { const r = await host.http("https://demo/q?x=" + p.x, {}); return r.body; } };
+        }
+      };`;
+    let active = 0;
+    let maxActive = 0;
+    const env = makeEnv({
+      http: async () => {
+        active++;
+        if (active > maxActive) maxActive = active;
+        await new Promise((r) => setTimeout(r, 25));
+        active--;
+        return { ok: true, status: 200, headers: { "content-type": "application/json" }, body: "{}" };
+      },
+    });
+    const { impl } = await loadSandboxedPlugin("demo-serial", CODE, env);
+    const rs = await Promise.all([impl.search({}, { x: 1 }), impl.search({}, { x: 2 }), impl.search({}, { x: 3 })]);
+    expect(rs.length).toBe(3);
+    expect(maxActive).toBe(1);
+  });
+
+  it("longRunning 方法不进交互串行队列:与交互调用可并行", async () => {
+    const CODE = `
+      globalThis.__mfPlugin = {
+        manifest: { id: "demo-long-par", name: "LongPar", version: "1.0.0", type: "source", capabilities: ["search", "dailyPlaylist"], configSchema: [], permissions: ["net"], longRunning: { runDailyJob: 60000 }, longRunningInMain: ["runDailyJob"] },
+        create(host) {
+          return {
+            async search(config, p) { const r = await host.http("https://demo/s" + p.x, {}); return r.body; },
+            async runDailyJob() { const r = await host.http("https://demo/long", {}); return r.body; },
+          };
+        }
+      };`;
+    let active = 0;
+    let maxActive = 0;
+    const env = makeEnv({
+      http: async () => {
+        active++;
+        if (active > maxActive) maxActive = active;
+        await new Promise((r) => setTimeout(r, 40));
+        active--;
+        return { ok: true, status: 200, headers: { "content-type": "application/json" }, body: "{}" };
+      },
+    });
+    const { impl } = await loadSandboxedPlugin("demo-long-par", CODE, env);
+    await Promise.all([impl.search({}, { x: 1 }), impl.runDailyJob({})]);
+    expect(maxActive).toBe(2);
+  });
+});
+
+describe("插件日志环形缓冲 + 调用指标(item 4)", () => {
+  it("invoke 成功/失败计数、错误记录与日志环形缓冲可读", async () => {
+    const { getPluginMetrics, _resetPluginMetricsForTest, getSandboxLogs, _resetSandboxLogsForTest } = await import("../../src/plugins/sandbox.js");
+    const id = "demo-obs-" + Math.random().toString(36).slice(2, 6);
+    const CODE = `
+      globalThis.__mfPlugin = {
+        manifest: { id: "${id}", name: "Obs", version: "1.0.0", type: "source", capabilities: ["search"], configSchema: [], permissions: [] },
+        create(host) {
+          return { async search(config, p) { if (p.fail) throw new Error("boom"); return "ok"; } };
+        }
+      };`;
+    _resetPluginMetricsForTest();
+    _resetSandboxLogsForTest();
+    const { sandbox } = await loadSandboxedPlugin(id, CODE, makeEnv());
+    try {
+      await expect(sandbox.invoke("search", [{}, {}])).resolves.toBe("ok");
+      await expect(sandbox.invoke("search", [{}, {}])).resolves.toBe("ok");
+      await expect(sandbox.invoke("search", [{}, { fail: true }])).rejects.toThrow(/boom/);
+      const m = getPluginMetrics(id);
+      expect(m.invocations).toBe(3);
+      expect(m.errors).toBe(1);
+      expect(m.lastMethod).toBe("search");
+      expect(m.lastError).toContain("boom");
+      expect(m.methods.search.invocations).toBe(3);
+      expect(m.methods.search.errors).toBe(1);
+      expect(m.avgMs).toBeGreaterThanOrEqual(0);
+      // 失败路径会写 ERROR 日志 → 环形缓冲可读
+      const logs = getSandboxLogs(id, 50);
+      expect(logs.length).toBeGreaterThan(0);
+      expect(logs.some((e) => e.level === "ERROR")).toBe(true);
+    } finally {
+      try { sandbox.dispose(); } catch { /* ignore */ }
+      _resetPluginMetricsForTest();
+      _resetSandboxLogsForTest();
+    }
+  });
+});
+
+describe("sandbox 模块自包含(worker 子进程原生 ESM 可直载)", () => {
+  it("sandbox.ts 不得含相对值导入(限类型导入;子进程不映射 .js→.ts)", () => {
+    const src = fs.readFileSync(new URL("../../src/plugins/sandbox.ts", import.meta.url), "utf8");
+    const cleaned = src
+      .replace(/\/\*[\s\S]*?\*\//g, "")
+      .replace(/^\s*\/\/.*$/gm, "")
+      // 类型导入/导出会被类型剥离,不产生运行时依赖
+      .replace(/^\s*(?:import|export)\s+type\b[\s\S]*?from\s*["'][^"']+["'];?/gm, "");
+    const offenders = [
+      ...cleaned.matchAll(/\bfrom\s+["'](\.\.?\/[^"']+)["']/g),
+      ...cleaned.matchAll(/^\s*import\s+["'](\.\.?\/[^"']+)["']/gm),
+    ].map((m) => m[1]);
+    expect(offenders).toEqual([]);
+  });
+});

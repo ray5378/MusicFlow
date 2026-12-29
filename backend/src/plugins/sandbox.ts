@@ -19,11 +19,82 @@
 
 import { newQuickJSWASMModule, type QuickJSWASMModule } from "quickjs-emscripten";
 import type { QuickJSRuntime, QuickJSContext, QuickJSHandle, QuickJSDeferredPromise } from "quickjs-emscripten";
-import type { PluginManifest, PluginSoftEmptyResult } from "./types.js";
+import type { PluginManifest, PluginSoftEmptyResult, PluginLimits } from "./types.js";
 import { fork, type ChildProcess } from "node:child_process";
 import { fileURLToPath } from "url";
 import { existsSync } from "fs";
 import { dirname, join } from "path";
+
+// ==================== 资源上限(默认硬上限 + 按插件可放宽) ====================
+// 2026-12-29:原上限全部是模块级常量;现统一收口为「默认值 + 绝对上下界 + manifest.limits
+// 按插件覆盖」,运行期内存/栈/超时/看门狗/在途上限全部读 SandboxedPlugin.limits。
+// 注意:本文件由 sandboxWorker.ts 在 fork 子进程里以 Node 原生 ESM(类型剥离)加载,
+// src/plugins 下的相对值导入(.js→.ts 不重映射)在子进程里不可用 —— 资源上限与调用指标
+// 实现因此内联在本文件,不拆独立模块(tests/plugins/sandbox.test.ts 有自包含守护用例)。
+
+export type PluginLimitsInput = Partial<Record<keyof PluginLimits, number>> | null | undefined;
+
+/** 默认值 = 历史硬上限(保持现状行为不变)。 */
+export const DEFAULT_PLUGIN_LIMITS: PluginLimits = {
+  memoryMb: 256,
+  stackKb: 1024,
+  invokeTimeoutMs: 20000,
+  longRunningCapMs: 600000,
+  maxDefers: 256,
+  cpuIdleMs: 60000,
+};
+
+/** 绝对上下界:manifest.limits 只能在此区间内取值,越界按区间端点钳制。 */
+export const PLUGIN_LIMIT_BOUNDS: Record<keyof PluginLimits, { min: number; max: number }> = {
+  memoryMb: { min: 16, max: 1024 },
+  stackKb: { min: 256, max: 4096 },
+  invokeTimeoutMs: { min: 1000, max: 60000 },
+  longRunningCapMs: { min: 10000, max: 1800000 },
+  maxDefers: { min: 16, max: 1024 },
+  cpuIdleMs: { min: 5000, max: 300000 },
+};
+
+export const PLUGIN_LIMIT_KEYS = Object.keys(DEFAULT_PLUGIN_LIMITS) as (keyof PluginLimits)[];
+
+function clampLimit(key: keyof PluginLimits, raw: unknown): number | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  const v = Number(raw);
+  if (!Number.isFinite(v)) return undefined;
+  const { min, max } = PLUGIN_LIMIT_BOUNDS[key];
+  return Math.min(max, Math.max(min, Math.round(v)));
+}
+
+/** 把 manifest.limits(任意形态)解析为生效上限:缺省回落默认值,非法/越界钳制。 */
+export function resolvePluginLimits(input: PluginLimitsInput | unknown): PluginLimits {
+  const src = input && typeof input === "object" && !Array.isArray(input)
+    ? (input as Record<string, unknown>)
+    : {};
+  const out: PluginLimits = { ...DEFAULT_PLUGIN_LIMITS };
+  for (const k of PLUGIN_LIMIT_KEYS) {
+    const v = clampLimit(k, src[k]);
+    if (v !== undefined) out[k] = v;
+  }
+  return out;
+}
+
+/** manifest.limits 校验:返回错误信息或 null。非对象/含未知键/含非法数值一律拒绝(fail-closed)。 */
+export function validatePluginLimits(limits: unknown): string | null {
+  if (limits === undefined || limits === null) return null;
+  if (typeof limits !== "object" || Array.isArray(limits)) return "manifest.limits 必须是对象";
+  for (const [k, v] of Object.entries(limits as Record<string, unknown>)) {
+    if (!(PLUGIN_LIMIT_KEYS as string[]).includes(k)) {
+      return `manifest.limits 含未知字段: ${k}(允许: ${PLUGIN_LIMIT_KEYS.join("/")})`;
+    }
+    if (typeof v !== "number" || !Number.isFinite(v) || v <= 0) {
+      return `manifest.limits.${k} 必须是正数`;
+    }
+    const { min, max } = PLUGIN_LIMIT_BOUNDS[k as keyof PluginLimits];
+    if (v < min || v > max) {
+      return `manifest.limits.${k} 超出范围(${min}~${max}): ${v}`;
+    }
+  }
+  return null;
+}
 
 const MEMORY_LIMIT = 256 * 1024 * 1024; // 单插件内存上限 256MB
 const STACK_LIMIT = 1024 * 1024;        // 单插件栈上限 1MB
@@ -44,6 +115,29 @@ type SandboxLogLevel = "DEBUG" | "INFO" | "WARN" | "ERROR";
 const SANDBOX_LEVEL_RANK: Record<SandboxLogLevel, number> = { DEBUG: 10, INFO: 20, WARN: 30, ERROR: 40 };
 type SandboxLog = (level: SandboxLogLevel, msg: string, fields?: Record<string, unknown>) => void;
 const sandboxLogs = new Map<string, SandboxLog>();
+/** 每插件日志环形缓冲(最近 200 条,内存):供 GET /v1/plugins/:id/logs 展示。 */
+export interface SandboxLogEntry {
+  at: string;
+  level: SandboxLogLevel;
+  msg: string;
+  fields?: Record<string, unknown>;
+}
+const SANDBOX_LOG_KEEP_MAX = 200;
+const sandboxLogRing = new Map<string, SandboxLogEntry[]>();
+
+/** 读取某插件最近的沙箱日志(旧→新)。 */
+export function getSandboxLogs(id: string, limit = 100): SandboxLogEntry[] {
+  const ring = sandboxLogRing.get(id);
+  if (!ring) return [];
+  const n = Math.max(1, Math.min(SANDBOX_LOG_KEEP_MAX, Number(limit) || 100));
+  return ring.slice(-n).map((e) => ({ ...e }));
+}
+
+/** 测试专用:清空日志环形缓冲。 */
+export function _resetSandboxLogsForTest(): void {
+  sandboxLogRing.clear();
+}
+
 function sandboxLog(id: string): SandboxLog {
   let l = sandboxLogs.get(id);
   if (!l) {
@@ -60,26 +154,140 @@ function sandboxLog(id: string): SandboxLog {
       if (level === "ERROR") console.error(line);
       else if (level === "WARN") console.warn(line);
       else console.log(line);
+      // 环形缓冲(日志/指标可观测性,item 4):失败不影响主流程。
+      try {
+        let ring = sandboxLogRing.get(id);
+        if (!ring) { ring = []; sandboxLogRing.set(id, ring); }
+        ring.push({ at: new Date().toISOString(), level, msg, ...(fields ? { fields } : {}) });
+        if (ring.length > SANDBOX_LOG_KEEP_MAX) ring.splice(0, ring.length - SANDBOX_LOG_KEEP_MAX);
+      } catch { /* ignore */ }
     };
     sandboxLogs.set(id, l);
   }
   return l;
 }
+// ==================== 插件调用指标(内存计数) ====================
+//
+// 2026-12-29:插件级可观测性 —— 每个插件方法的调用次数/失败次数/耗时(总计/最大/最近)
+// 与 OOM/超时计数,供 GET /v1/plugins/:id/metrics 展示。纯内存(重启清零),不依赖
+// db/logger,内联在 sandbox.ts(子进程同样可安全引用;见上方资源上限块说明)。
+
+export interface PluginMethodMetrics {
+  invocations: number;
+  errors: number;
+  totalMs: number;
+  maxMs: number;
+}
+
+export interface PluginMetrics {
+  invocations: number;
+  errors: number;
+  oom: number;
+  timeouts: number;
+  totalMs: number;
+  maxMs: number;
+  lastMs: number;
+  lastMethod: string | null;
+  lastError: string | null;
+  lastErrorAt: string | null;
+  lastInvokeAt: string | null;
+  avgMs: number;
+  methods: Record<string, PluginMethodMetrics>;
+}
+
+interface InternalMetrics {
+  invocations: number;
+  errors: number;
+  oom: number;
+  timeouts: number;
+  totalMs: number;
+  maxMs: number;
+  lastMs: number;
+  lastMethod: string | null;
+  lastError: string | null;
+  lastErrorAt: string | null;
+  lastInvokeAt: string | null;
+  methods: Record<string, PluginMethodMetrics>;
+}
+
+const pluginMetricsMap = new Map<string, InternalMetrics>();
+
+function emptyMetrics(): InternalMetrics {
+  return {
+    invocations: 0, errors: 0, oom: 0, timeouts: 0,
+    totalMs: 0, maxMs: 0, lastMs: 0, lastMethod: null,
+    lastError: null, lastErrorAt: null, lastInvokeAt: null, methods: {},
+  };
+}
+
+/** 记录一次插件方法调用结果(失败时传 err;由 sandbox invoke 调用)。 */
+export function recordPluginInvoke(pluginId: string, method: string, ms: number, err: unknown): void {
+  try {
+    let m = pluginMetricsMap.get(pluginId);
+    if (!m) { m = emptyMetrics(); pluginMetricsMap.set(pluginId, m); }
+    const cost = Math.max(0, Math.round(Number(ms) || 0));
+    m.invocations++;
+    m.totalMs += cost;
+    if (cost > m.maxMs) m.maxMs = cost;
+    m.lastMs = cost;
+    m.lastMethod = method;
+    m.lastInvokeAt = new Date().toISOString();
+    let mm = m.methods[method];
+    if (!mm) { mm = { invocations: 0, errors: 0, totalMs: 0, maxMs: 0 }; m.methods[method] = mm; }
+    mm.invocations++;
+    mm.totalMs += cost;
+    if (cost > mm.maxMs) mm.maxMs = cost;
+    if (err) {
+      m.errors++;
+      mm.errors++;
+      m.lastError = String((err as any)?.message ?? err).slice(0, 500);
+      m.lastErrorAt = new Date().toISOString();
+      const code = (err as any)?.sandboxCode;
+      if (code === "SANDBOX_MEMORY") m.oom++;
+      else if (code === "SANDBOX_TIMEOUT") m.timeouts++;
+    }
+  } catch { /* 指标记录不得影响调用 */ }
+}
+
+/** 取单个插件指标(无记录返回全 0 结构)。 */
+export function getPluginMetrics(pluginId: string): PluginMetrics {
+  const m = pluginMetricsMap.get(pluginId) ?? emptyMetrics();
+  return {
+    ...m,
+    methods: Object.fromEntries(Object.entries(m.methods).map(([k, v]) => [k, { ...v }])),
+    avgMs: m.invocations > 0 ? Math.round((m.totalMs / m.invocations) * 100) / 100 : 0,
+  };
+}
+
+/** 全部有记录的插件指标。 */
+export function allPluginMetrics(): Array<{ pluginId: string } & PluginMetrics> {
+  return [...pluginMetricsMap.keys()].map((id) => ({ pluginId: id, ...getPluginMetrics(id) }));
+}
+
+/** 测试专用:清空计数。 */
+export function _resetPluginMetricsForTest(): void {
+  pluginMetricsMap.clear();
+}
+
 // longRunning 批量任务采用「软看门狗」:无墙钟硬超时(歌单/封面/歌词数量无限,只要每步
 // 都在等网络/DB 就永不超时);仅在「连续该时长无任何 host 调用完成」时判定 CPU 空转/
 // 死循环并中断(QuickJS interrupt 只在 guest 真正执行 JS 时触发,await 挂起不计时)。
 // 支持 SANDBOX_CPU_IDLE_MS 环境变量覆盖(测试用短值,运行时读取便于用例控制)。
-function cpuIdleLimitMs(): number {
+function cpuIdleLimitMs(fallback = 60000): number {
   const v = Number(process.env.SANDBOX_CPU_IDLE_MS);
-  return Number.isFinite(v) && v > 0 ? v : 60000;
+  return Number.isFinite(v) && v > 0 ? v : fallback;
 }
 // 单插件内存上限(QuickJS setMemoryLimit 硬上限,触顶即 OOM):支持 SANDBOX_MEMORY_LIMIT
 // 环境变量覆盖(测试用短值便于触发触顶自愈,运行时读取同 cpuIdleLimitMs 模式)。
-function memoryLimitBytes(): number {
+function memoryLimitBytes(fallback = MEMORY_LIMIT): number {
   const v = Number(process.env.SANDBOX_MEMORY_LIMIT);
-  return Number.isFinite(v) && v > 0 ? v : MEMORY_LIMIT;
+  return Number.isFinite(v) && v > 0 ? v : fallback;
 }
-const MEMORY_LIMIT_MB = MEMORY_LIMIT / 1024 / 1024;
+/** 当前生效内存上限(MB):环境变量(测试/运维覆盖)优先,其次 manifest.limits。 */
+function memoryLimitMb(limits: PluginLimits): number {
+  const v = Number(process.env.SANDBOX_MEMORY_LIMIT);
+  return Number.isFinite(v) && v > 0 ? v / 1024 / 1024 : limits.memoryMb;
+}
 /** 内存超限(OOM)的修复提示:识别后自动重建沙箱,频繁出现指向插件侧 guest 累积。 */
 const OOM_HINT = `插件疑似内存泄漏(guest 全局数据跨调用累积,如把搜索结果缓存在模块级变量)。已自动重建沙箱,本次调用失败;若频繁出现请检查插件的全局缓存/累积逻辑`;
 
@@ -490,6 +698,11 @@ export class SandboxedPlugin {
   /** 上次注入 VM 的配置原始 JSON(undefined=未注入/已销毁)。配置串未变化时 refreshConfig
    *  跳过重建 host.config;插件不应修改 host.config(它是宿主配置的只读投影)。 */
   private lastConfigRaw: string | undefined;
+  /** 资源上限:默认硬上限,manifest.limits 可在绝对范围内按插件放宽/收紧(见本文件「资源上限」块)。 */
+  private limits: PluginLimits = resolvePluginLimits(undefined);
+  /** 交互型调用串行队列尾:同插件交互调用一次只跑一个(保护单 VM 不被并发交错),
+   *  longRunning 方法不进此队列(批量长任务仍可并发/走子进程)。 */
+  private interactiveTail: Promise<unknown> = Promise.resolve();
 
   constructor(id: string, env: SandboxHostEnv) {
     this.id = id;
@@ -505,10 +718,11 @@ export class SandboxedPlugin {
     this.initCode = code;
     this.initManifest = expectedManifest;
     this.lastConfigRaw = undefined;
+    this.limits = resolvePluginLimits((expectedManifest as any)?.limits);
     const module = await getQuickJS();
     this.runtime = module.newRuntime();
-    this.runtime.setMemoryLimit(memoryLimitBytes());
-    this.runtime.setMaxStackSize(STACK_LIMIT);
+    this.runtime.setMemoryLimit(memoryLimitBytes(this.limits.memoryMb * 1024 * 1024));
+    this.runtime.setMaxStackSize(this.limits.stackKb * 1024);
     this.runtime.setInterruptHandler(() => {
       // init/重建代码执行(无在途调用):墙钟看门狗,budget 见 REBUILD_TIMEOUT_MS。
       if (this.rebuilding || this.activeCalls.size === 0) {
@@ -522,7 +736,7 @@ export class SandboxedPlugin {
         if (!call.isLong) {
           // 交互型:墙钟 20s 配额(用户等一个搜索/歌词不该无限等待)。
           if (now > call.deadline) return true;
-        } else if (now - call.lastProgressAt > cpuIdleLimitMs()) {
+        } else if (now - call.lastProgressAt > cpuIdleLimitMs(this.limits.cpuIdleMs)) {
           // 长耗时批量任务:软看门狗——连续 cpuIdleLimitMs 无任何 host 调用完成
           // = 死循环/超重计算;等网络/DB(await 挂起)期间 guest 不执行 JS,
           // interrupt 不触发,不计时 → 无限等待合法(歌单/封面/歌词数量不限)。
@@ -586,6 +800,19 @@ export class SandboxedPlugin {
       throw new Error(`插件 ${this.id} 的 index.js manifest 与 plugin.json 不一致(js=${vmManifest.version}, json=${expectedManifest.version})`);
     }
     this.manifest = vmManifest;
+    // manifest 权威值确定后再解析一次(裸目录插件没有 plugin.json,limits 只能来自 index.js)。
+    if (!expectedManifest) {
+      const resolved = resolvePluginLimits((vmManifest as any).limits);
+      const memChanged = resolved.memoryMb !== this.limits.memoryMb;
+      const stackChanged = resolved.stackKb !== this.limits.stackKb;
+      this.limits = resolved;
+      if (memChanged) {
+        try { this.runtime.setMemoryLimit(memoryLimitBytes(this.limits.memoryMb * 1024 * 1024)); } catch { /* ignore */ }
+      }
+      if (stackChanged) {
+        try { this.runtime.setMaxStackSize(this.limits.stackKb * 1024); } catch { /* ignore */ }
+      }
+    }
 
     // 3. 注入 host.* 对象并调用 create(host)
     this.injectHost();
@@ -744,7 +971,7 @@ export class SandboxedPlugin {
   /** 异步上下文 OOM 处理:打日志 → 自愈重建(await 完成后再抛)→ 抛 SANDBOX_MEMORY。
    *   rebuild 失败(如插件 create() 依赖异常状态)时沙箱保持已销毁,后续调用被 assertUsable 拦截。 */
   private async handleOom(method?: string): Promise<never> {
-    sandboxLog(this.id)("WARN",`内存超限(> ${MEMORY_LIMIT_MB}MB)，自动重建沙箱${method ? `（${method}()）` : ""}`);
+    sandboxLog(this.id)("WARN",`内存超限(> ${memoryLimitMb(this.limits)}MB)，自动重建沙箱${method ? `（${method}()）` : ""}`);
     this.oomFaulty = true;
     try {
       await this.rebuild();
@@ -752,16 +979,16 @@ export class SandboxedPlugin {
     } catch (e: any) {
       sandboxLog(this.id)("ERROR","沙箱重建失败，插件暂不可用", { err: e?.message || e });
     }
-    throw new SandboxLimitError("SANDBOX_MEMORY", `沙箱限制:插件 ${this.id} 内存超限(${MEMORY_LIMIT_MB}MB),已自动重建沙箱`, OOM_HINT);
+    throw new SandboxLimitError("SANDBOX_MEMORY", `沙箱限制:插件 ${this.id} 内存超限(${memoryLimitMb(this.limits)}MB),已自动重建沙箱`, OOM_HINT);
   }
 
   /** 同步上下文 OOM 处理(invokeSync 是同步方法,rebuild 为异步 → fire-and-forget;
    *   重建期间并发调用被 assertUsable 的 rebuilding 标志拦截)。 */
   private handleOomSync(method?: string): never {
-    sandboxLog(this.id)("WARN",`内存超限(> ${MEMORY_LIMIT_MB}MB)，自动重建沙箱${method ? `（${method}()）` : ""}`);
+    sandboxLog(this.id)("WARN",`内存超限(> ${memoryLimitMb(this.limits)}MB)，自动重建沙箱${method ? `（${method}()）` : ""}`);
     this.oomFaulty = true;
     void this.rebuild();
-    throw new SandboxLimitError("SANDBOX_MEMORY", `沙箱限制:插件 ${this.id} 内存超限(${MEMORY_LIMIT_MB}MB),已自动重建沙箱`, OOM_HINT);
+    throw new SandboxLimitError("SANDBOX_MEMORY", `沙箱限制:插件 ${this.id} 内存超限(${memoryLimitMb(this.limits)}MB),已自动重建沙箱`, OOM_HINT);
   }
 
   // ---------- 宿主 host.* 注入 ----------
@@ -839,9 +1066,9 @@ export class SandboxedPlugin {
       // 关键:defers 必须只统计在途请求——每次结算后由 finally 移除(见 removeDefer),
       // 否则它会随插件整个生命周期只增不减;累计约 MAX_DEFERS 次调用后就永久误报
       // "调用过于密集,拒绝新请求",使搜索/歌词/封面等长跑功能间歇性全部失败。
-      if (this.defers.length > MAX_DEFERS) {
+      if (this.defers.length > this.limits.maxDefers) {
         this.removeDefer(deferred);
-        const msg = `[SANDBOX_CONCURRENCY] 沙箱限制:并发宿主调用过多(在途 ${this.defers.length} > 上限 ${MAX_DEFERS})。插件应降低并行度或分批串行`;
+        const msg = `[SANDBOX_CONCURRENCY] 沙箱限制:并发宿主调用过多(在途 ${this.defers.length} > 上限 ${this.limits.maxDefers})。插件应降低并行度或分批串行`;
         // [A] resolve 不消费句柄:必须显式释放,否则每次拒绝泄漏一个宿主句柄
         // (QuickJS 引用计数钉住对象 → GC 永不回收 → 堆单调增长 + teardown 断言)。
         const rejectHandle = this.jsToHandle({ ok: false, error: { message: msg } });
@@ -1329,11 +1556,42 @@ export class SandboxedPlugin {
   /** 异步方法调用(搜索/推荐/上报等)。guest 永远 resolve 信封,宿主不面对 rejection。 */
   async invoke(method: string, args: any[]): Promise<any> {
     this.assertUsable();
-    this.refreshConfig();
+    const t0 = Date.now();
+    try {
+      const r = await this.invokeTimed(method, args);
+      recordPluginInvoke(this.id, method, Date.now() - t0, null);
+      return r;
+    } catch (e) {
+      recordPluginInvoke(this.id, method, Date.now() - t0, e);
+      throw e;
+    }
+  }
+
+  private invokeTimed(method: string, args: any[]): Promise<any> {
     const tmo = this.timeoutForMethod(method);
+    // 同插件交互调用串行(2026-12-29):非 longRunning 调用排队,一次只跑一个,
+    // 避免多个交互调用在同一单线程 VM 内交错推进(共享 guest 全局状态/看门狗条目)。
+    // longRunning 方法不进队列:默认已路由到独立子进程;即使 longRunningInMain 留在
+    // 主线程,它也按调用各自登记看门狗,不与交互队列互相阻塞(防任务互相等锁)。
+    if (tmo === this.limits.invokeTimeoutMs) {
+      return this.runInteractive(() => this.invokeOnce(method, args, tmo));
+    }
+    return this.invokeOnce(method, args, tmo);
+  }
+
+  /** 交互调用串行队列(链式 promise):前一个失败不阻塞后一个。 */
+  private runInteractive<T>(fn: () => Promise<T>): Promise<T> {
+    const run = this.interactiveTail.then(fn, fn);
+    this.interactiveTail = run.then(() => undefined, () => undefined);
+    return run;
+  }
+
+  private async invokeOnce(method: string, args: any[], tmo: number): Promise<any> {
+    this.assertUsable();
+    this.refreshConfig();
     // 按调用登记看门狗:并发 invoke 各自持有配额/进度,互不覆盖(见 activeCalls 注释)。
     const callId = ++this.callSeq;
-    this.activeCalls.set(callId, { isLong: tmo !== INVOKE_TIMEOUT_MS, deadline: Date.now() + tmo, lastProgressAt: Date.now(), killed: false });
+    this.activeCalls.set(callId, { isLong: tmo !== this.limits.invokeTimeoutMs, deadline: Date.now() + tmo, lastProgressAt: Date.now(), killed: false });
     // 参数传递:小参数(<1KB)沿用「字面量拼进源码」快路径(编译成本低);大参数走
     // VM 全局字符串槽(guest 侧 JSON.parse),避免把整个大 JSON 拼进源码再编译
     // ——20KB 参数实测 ~1.37ms → ~0.99ms。槽设置在同步段内完成(guest 在首个
@@ -1380,19 +1638,31 @@ export class SandboxedPlugin {
     try {
       const lr = this.manifest?.longRunning;
       const t = lr && lr[method];
-      if (typeof t === "number" && Number.isFinite(t) && t > 0) return Math.min(t, JOB_TIMEOUT_CAP_MS);
+      if (typeof t === "number" && Number.isFinite(t) && t > 0) return Math.min(t, this.limits.longRunningCapMs);
     } catch { /* ignore */ }
-    return INVOKE_TIMEOUT_MS;
+    return this.limits.invokeTimeoutMs;
   }
 
   /** 同步方法调用(streamUrl/lyricUrl/canHandle/canHandleFile)。插件契约:这些方法必须纯同步。 */
   invokeSync(method: string, args: any[]): any {
     this.assertUsable();
     this.refreshConfig();
+    const t0 = Date.now();
+    try {
+      const r = this.invokeSyncOnce(method, args);
+      recordPluginInvoke(this.id, method, Date.now() - t0, null);
+      return r;
+    } catch (e) {
+      recordPluginInvoke(this.id, method, Date.now() - t0, e);
+      throw e;
+    }
+  }
+
+  private invokeSyncOnce(method: string, args: any[]): any {
     // 同步调用同样登记看门狗:否则并发 async invoke 期间,同步 evalCode 的执行
     // 归不进任何在途条目,且旧实现会覆盖共享 deadline(已废除)。
     const callId = ++this.callSeq;
-    this.activeCalls.set(callId, { isLong: false, deadline: Date.now() + INVOKE_TIMEOUT_MS, lastProgressAt: Date.now(), killed: false });
+    this.activeCalls.set(callId, { isLong: false, deadline: Date.now() + this.limits.invokeTimeoutMs, lastProgressAt: Date.now(), killed: false });
     let argsHandle: QuickJSHandle | undefined;
     try {
       const list = (args || []).map((a) => {
@@ -1447,7 +1717,7 @@ export class SandboxedPlugin {
     // 支持任意规模歌单/封面/歌词;交互型调用维持 20s 墙钟。
     // 看门狗状态读自己的在途条目(callId);条目缺失(重建清场/上层未登记)时
     // 该调用视为已失效,不再参与空转判定,循环仅靠 done/墙钟退出。
-    const isLong = timeoutMs !== INVOKE_TIMEOUT_MS;
+    const isLong = timeoutMs !== this.limits.invokeTimeoutMs;
     const call = callId !== undefined ? this.activeCalls.get(callId) : undefined;
     const t0 = Date.now();
     while (!done) {
@@ -1455,7 +1725,7 @@ export class SandboxedPlugin {
       // 旧 runtime 的 GC 对象,继续持有会让随后的 JS_FreeRuntime 断言 abort
       //(并发 leak 实测)。交给 finally 释放句柄,错误以沙箱限制抛给上层重试。
       if (this.rebuilding || this.disposed) break;
-      if (call && isLong && !call.killed && Date.now() - call.lastProgressAt > cpuIdleLimitMs()) {
+      if (call && isLong && !call.killed && Date.now() - call.lastProgressAt > cpuIdleLimitMs(this.limits.cpuIdleMs)) {
         // 兜底:guest 挂起后 CPU 空转(理论上 interrupt 已杀,此处双保险)
         call.killed = true;
       }
@@ -1475,10 +1745,10 @@ export class SandboxedPlugin {
         }
         if (isLong) {
           const hint = "批量任务 CPU 空转超限:若插件确在拉取平台/外网数据(网络/DB 调用有进展)则属正常,不应被杀;若为死循环请修复插件";
-          sandboxLog(this.id)("ERROR",`调用${method ? ` ${method}()` : ""} CPU 空转超限，已中断`, { idleMs: cpuIdleLimitMs() });
-          throw new SandboxLimitError("SANDBOX_TIMEOUT", `沙箱限制:批量任务 CPU 空转超限(连续 ${(cpuIdleLimitMs() / 1000).toFixed(0)}s 无网络/DB 进展,疑似死循环)`, hint);
+          sandboxLog(this.id)("ERROR",`调用${method ? ` ${method}()` : ""} CPU 空转超限，已中断`, { idleMs: cpuIdleLimitMs(this.limits.cpuIdleMs) });
+          throw new SandboxLimitError("SANDBOX_TIMEOUT", `沙箱限制:批量任务 CPU 空转超限(连续 ${(cpuIdleLimitMs(this.limits.cpuIdleMs) / 1000).toFixed(0)}s 无网络/DB 进展,疑似死循环)`, hint);
         }
-        const hint = `该操作可能需拉取平台/外网数据。可在插件 manifest 的 longRunning 中为${method ? ` ${method}()` : "该方法"}声明更长预算(默认 ${INVOKE_TIMEOUT_MS}ms,上限 ${JOB_TIMEOUT_CAP_MS}ms)后更新插件`;
+        const hint = `该操作可能需拉取平台/外网数据。可在插件 manifest 的 longRunning 中为${method ? ` ${method}()` : "该方法"}声明更长预算(默认 ${this.limits.invokeTimeoutMs}ms,上限 ${this.limits.longRunningCapMs}ms)后更新插件`;
         sandboxLog(this.id)("ERROR",`调用${method ? ` ${method}()` : ""} 执行超时，已中断`, { timeoutMs });
         throw new SandboxLimitError("SANDBOX_TIMEOUT", `沙箱限制:单次调用超时(配额 ${timeoutMs}ms)`, hint);
       }
@@ -1491,7 +1761,7 @@ export class SandboxedPlugin {
         if (isLong && call?.killed) {
           const hint = "批量任务 CPU 空转超限:若插件确在拉取平台/外网数据则属正常,不应被杀;若为死循环请修复插件";
           sandboxLog(this.id)("ERROR",`调用${method ? ` ${method}()` : ""} CPU 空转超限，已中断`);
-          throw new SandboxLimitError("SANDBOX_TIMEOUT", `沙箱限制:批量任务 CPU 空转超限(连续 ${(cpuIdleLimitMs() / 1000).toFixed(0)}s 无网络/DB 进展,疑似死循环)`, hint);
+          throw new SandboxLimitError("SANDBOX_TIMEOUT", `沙箱限制:批量任务 CPU 空转超限(连续 ${(cpuIdleLimitMs(this.limits.cpuIdleMs) / 1000).toFixed(0)}s 无网络/DB 进展,疑似死循环)`, hint);
         }
         sandboxLog(this.id)("ERROR",`${method ? `${method}() ` : ""}内部异常`, { err: msg });
         throw new Error(`插件 ${this.id} 内部错误: ${msg}`);
@@ -1505,7 +1775,7 @@ export class SandboxedPlugin {
       if (isLong && call?.killed) {
         const hint = "批量任务 CPU 空转超限:若插件确在拉取平台/外网数据则属正常,不应被杀;若为死循环请修复插件";
         sandboxLog(this.id)("ERROR",`调用${method ? ` ${method}()` : ""} CPU 空转超限，已中断`);
-        throw new SandboxLimitError("SANDBOX_TIMEOUT", `沙箱限制:批量任务 CPU 空转超限(连续 ${(cpuIdleLimitMs() / 1000).toFixed(0)}s 无网络/DB 进展,疑似死循环)`, hint);
+        throw new SandboxLimitError("SANDBOX_TIMEOUT", `沙箱限制:批量任务 CPU 空转超限(连续 ${(cpuIdleLimitMs(this.limits.cpuIdleMs) / 1000).toFixed(0)}s 无网络/DB 进展,疑似死循环)`, hint);
       }
       // 插件侧抛错:服务端记录完整 message + stack,便于定位真因;前端只收到精简文案。
       const errMsg = (v && v.error && (v.error.message || v.error.name)) || "执行失败";

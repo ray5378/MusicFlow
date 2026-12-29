@@ -72,3 +72,88 @@ export function checkManifestContract(
   }
   return null;
 }
+
+// ==================== 能力 ↔ 方法 ↔ 权限 一致性(运行时 fail-fast) ====================
+//
+// 2026-12-29:此前「声明了能力但 create(host) 没返回对应方法」只在调用那一刻
+// 才暴 `xxx is not a function`(用户侧看到 500),「实现了方法但没声明能力」则
+// 静默不暴露(调用等于不存在)。这里在加载期做一次性静态核对:
+//   - 声明的每个能力(在 CAP_METHODS 有映射的)必须至少实现一个对应方法 → 否则拒绝加载;
+//   - 实现了某方法却没有声明它能归属的任一能力 → 仅告警(运行时确实不暴露);
+//   - 能力推导出的必需权限必须被生效权限覆盖 → 否则拒绝加载(防御性不变量)。
+
+/** 非能力方法:可选钩子/扩展入口,不参与「方法→能力」反向核对。 */
+const NON_CAPABILITY_HOOKS = new Set([
+  "health",
+  "runtimeInfo",
+  "test",
+  "subscription",
+  "configure",
+  "create",
+]);
+
+export interface CapabilityConsistencyResult {
+  /** 必须拒绝加载的硬错误 */
+  errors: string[];
+  /** 仅告警(不影响加载) */
+  warnings: string[];
+}
+
+/**
+ * 校验 manifest.capabilities 与插件实际实现的方法/生效权限是否自洽。
+ * @param presentMethods 插件 VM 内 create(host) 返回对象上的方法名(沙箱 sandbox.presentMethods())
+ * @param capMethods     能力→方法映射(传 sandbox.CAP_METHODS;测试可传最小表)
+ */
+export function checkCapabilityConsistency(
+  manifest: PluginManifest,
+  presentMethods: Iterable<string>,
+  capMethods: Record<string, string[]>,
+): CapabilityConsistencyResult {
+  const present = new Set<string>();
+  for (const m of presentMethods) present.add(String(m));
+  const caps = toStringList(manifest.capabilities);
+  const errors: string[] = [];
+  const warnings: string[] = [];
+
+  // 1. 声明能力 → 至少实现一个方法
+  for (const cap of caps) {
+    const methods = capMethods[cap];
+    if (!methods || methods.length === 0) continue; // 遗留能力(lyrics/webRotation)本就不暴露方法
+    if (!methods.some((m) => present.has(m))) {
+      errors.push(
+        `能力 ${cap} 未实现任何方法(${methods.join("/")}):声明了能力却没有对应实现,调用必然失败;请补齐方法或从 capabilities 移除该能力`,
+      );
+    }
+  }
+
+  // 2. 方法 → 必须有声明它的能力(否则暴露不出来)
+  const owners = new Map<string, string[]>();
+  for (const [cap, methods] of Object.entries(capMethods)) {
+    for (const m of methods) {
+      const arr = owners.get(m) || [];
+      if (!arr.includes(cap)) arr.push(cap);
+      owners.set(m, arr);
+    }
+  }
+  for (const m of present) {
+    if (NON_CAPABILITY_HOOKS.has(m)) continue;
+    const cs = owners.get(m);
+    if (!cs || cs.length === 0) continue; // 未知方法:不在此处裁决(仓库守卫负责)
+    if (!cs.some((c) => caps.includes(c))) {
+      warnings.push(
+        `方法 ${m} 已实现但未声明对应能力(${cs.join("/")}),运行时不会暴露给核心;如需生效请声明该能力`,
+      );
+    }
+  }
+
+  // 3. 能力所需权限 ⊆ 生效权限(由 effectivePermissions 自动并集保证,此处作为不变量防御)
+  const eff = effectivePermissions(manifest);
+  for (const cap of caps) {
+    for (const perm of derivePermissions([cap])) {
+      if (!permissionCoveredBy(perm, eff)) {
+        errors.push(`能力 ${cap} 需要权限 ${perm},但生效权限未覆盖(${eff.join(",") || "空"})`);
+      }
+    }
+  }
+  return { errors, warnings };
+}
