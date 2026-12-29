@@ -21,6 +21,7 @@
 | 写插件 / 沙箱能力 / 能力白名单 | `PLUGIN_DEV.md` | `PLUGIN_ARCHITECTURE.md`、`sandbox-limits-and-plan.md` |
 | 插件系统整改 / 性能优化台账 | `插件系统优化整改-任务文档-20261216.md` | `性能优化方案-下游链路与插件-20261216.md` |
 | 发版（全系列仓库） | `RELEASE_POLICY.md` | 根 `CHANGELOG.md`、各仓 CHANGELOG |
+| 通知与监控（运行监控 / 企业微信机器人 / 模拟信号 / 告警上限） | `通知与监控-任务文档-20261228.md` | `PLUGIN_ARCHITECTURE.md`、`PLUGIN_DEV.md` |
 | 已知工程缺陷台账 | `KNOWN_ISSUES.md` | 根 `AUDIT.md`（UI/UX 类） |
 | 看 AI 会话记录 | `OPENCODE_SESSION_HOWTO.md` | — |
 
@@ -70,6 +71,7 @@
 |---|---|
 | `MusicFlow客户端与服务端架构与优化分析报告-2026-10-13.md` | 客户端 v5.8.1 基线架构分析报告：双端分析、链路对照优化、ADR、适应度函数、风险登记。 |
 | `memory-optimization-plan.md` | 内存三轮分析收敛结论：前端 RemoteState 离线回收必做、matchJobs 清理与 SongTable 虚拟滚动可选。 |
+| `通知与监控-任务文档-20261228.md` | 内置通知与监控插件 + 独立管理页任务台账：五类监控、MA-only 设备聚合、企业微信机器人、模拟成功/失败信号、同项告警次数上限与冷却上限、投递留存口径。 |
 
 ## 七、插件 / 沙箱
 
