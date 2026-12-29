@@ -18,6 +18,8 @@ interface MockHaOptions {
   areas?: any[];
   devices?: any[];
   entityRegistry?: any[];
+  /** camera/stream 命令返回的 HLS 地址;不设置则按"无流"返回错误。 */
+  cameraStreamUrl?: string;
 }
 
 class MockHa {
@@ -66,6 +68,9 @@ class MockHa {
             return result(null);
           case "call_service":
             return result(null);
+          case "camera/stream":
+            if (this.options.cameraStreamUrl) return result({ url: this.options.cameraStreamUrl });
+            return ws.send(JSON.stringify({ id: msg.id, type: "result", success: false, error: { code: "not_supported", message: "Camera does not support stream" } }));
           default:
             return ws.send(JSON.stringify({ id: msg.id, type: "result", success: false, error: { code: "unknown_command", message: "unknown" } }));
         }
@@ -245,6 +250,42 @@ describe("HaClient 连接与同步", () => {
     client.reload();
     await waitFor(() => snapshots.length >= 3, 4000);
     expect(mock.authTokens.length).toBeGreaterThanOrEqual(3);
+  });
+
+  it("getCameraStreamUrl 走 camera/stream 命令;不支持流时抛 HAOS_CAMERA_NO_STREAM", async () => {
+    mock = new MockHa({ cameraStreamUrl: "/api/hls/abc/master_playlist.m3u8" });
+    await mock.ready;
+    const snapshots: HaosSnapshot[] = [];
+    client = new HaClient({
+      getConfig: () => cfgFor(mock!),
+      onStatus: () => {},
+      onSnapshot: (s) => snapshots.push(s),
+      onStateChanged: () => {},
+    });
+    client.start();
+    await waitFor(() => snapshots.length >= 1);
+    const url = await client.getCameraStreamUrl("camera.front");
+    expect(url).toBe("/api/hls/abc/master_playlist.m3u8");
+    const req = mock.requests.find((r) => r.type === "camera/stream");
+    expect(req).toMatchObject({ type: "camera/stream", entity_id: "camera.front", format: "hls" });
+    // 不能用 call_service camera.stream(真实 HA 无此服务)
+    expect(mock.requests.some((r) => r.type === "call_service" && r.service === "stream")).toBe(false);
+
+    // 无流响应 → HAOS_CAMERA_NO_STREAM
+    await mock.dispose();
+    mock = new MockHa({});
+    await mock.ready;
+    const snapshots2: HaosSnapshot[] = [];
+    client.stop();
+    client = new HaClient({
+      getConfig: () => cfgFor(mock!),
+      onStatus: () => {},
+      onSnapshot: (s) => snapshots2.push(s),
+      onStateChanged: () => {},
+    });
+    client.start();
+    await waitFor(() => snapshots2.length >= 1);
+    await expect(client.getCameraStreamUrl("camera.unsupported")).rejects.toMatchObject({ code: "HAOS_CAMERA_NO_STREAM" });
   });
 
   it("未配置时不发起连接,状态保持 unconfigured", async () => {

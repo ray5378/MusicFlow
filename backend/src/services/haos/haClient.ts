@@ -135,11 +135,16 @@ export class HaClient {
     return this.request("call_service", payload);
   }
 
-  /** 取摄像头 HLS 流地址(HA camera.stream,return_response=true)。 */
+  /** 取摄像头 HLS 流地址(HA WebSocket 命令 camera/stream,format=hls)。 */
   async getCameraStreamUrl(entityId: string): Promise<string> {
-    const res = await this.callService("camera", "stream", { entity_id: entityId, format: "hls" }, { returnResponse: true });
-    const response = res && typeof res === "object" && "response" in res ? (res as any).response : res;
-    const url = response?.url;
+    let res: any;
+    try {
+      res = await this.request("camera/stream", { entity_id: entityId, format: "hls" });
+    } catch (e: any) {
+      if (e?.code === "HAOS_HA_UNAVAILABLE") throw e;
+      throw new HaosWsError("该摄像头不支持实时流", "HAOS_CAMERA_NO_STREAM");
+    }
+    const url = res && typeof res === "object" ? res.url : undefined;
     if (typeof url !== "string" || !url.trim()) {
       throw new HaosWsError("该摄像头不支持实时流", "HAOS_CAMERA_NO_STREAM");
     }

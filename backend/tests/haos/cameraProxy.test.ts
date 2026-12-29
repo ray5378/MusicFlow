@@ -58,6 +58,22 @@ describe("HAOS 摄像头代理(纯函数)", () => {
     expect(out).toContain("http://other.com/x.ts");
     expect(out).toContain("data:text/plain,abc");
   });
+
+  it("rewriteM3u8 传入 currentRel 时按代理目录生成相对引用", () => {
+    const masterUp = new URL("http://ha.local:8123/api/hls/abc/master_playlist.m3u8");
+    const masterOut = rewriteM3u8("#EXTM3U\nplaylist.m3u8\n", masterUp, "hls/", "master.m3u8");
+    expect(masterOut).toContain("\nabc/playlist.m3u8\n");
+    const playlistUp = new URL("http://ha.local:8123/api/hls/abc/playlist.m3u8");
+    const playlistOut = rewriteM3u8(
+      "#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"key.bin\"\n#EXTINF:2,\nseg.ts\n",
+      playlistUp,
+      "hls/",
+      "abc/playlist.m3u8",
+    );
+    expect(playlistOut).toContain('URI="key.bin"');
+    expect(playlistOut).toContain("\nseg.ts\n");
+    expect(playlistOut).not.toContain("hls/");
+  });
 });
 
 describe("HAOS 摄像头代理(本地 mock HA)", () => {
@@ -131,12 +147,14 @@ describe("HAOS 摄像头代理(本地 mock HA)", () => {
       expect(r1.status).toBe(200);
       expect(String(r1.headers["content-type"])).toContain("mpegurl");
       const text = (await bodyToBuffer(r1.body)).toString("utf8");
-      expect(text).toContain("hls/v1/playlist.m3u8");
+      expect(text).toContain("v1/playlist.m3u8");
+      expect(text).not.toContain("hls/v1/playlist.m3u8");
       expect(lastAuth).toBe("Bearer secret-token");
 
       const r2 = await proxy.proxy("camera.front", "v1/playlist.m3u8");
       const text2 = (await bodyToBuffer(r2.body)).toString("utf8");
-      expect(text2).toContain("hls/v1/seg1.ts");
+      expect(text2).toContain("seg1.ts");
+      expect(text2).not.toContain("hls/v1/seg1.ts");
 
       const r3 = await proxy.proxy("camera.front", "v1/seg1.ts");
       expect(r3.status).toBe(200);

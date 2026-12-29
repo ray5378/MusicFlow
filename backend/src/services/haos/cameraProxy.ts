@@ -8,6 +8,7 @@
 //   5. 同一实体 60 秒无访问清掉流地址缓存;不持久化任何录像。
 import http from "node:http";
 import https from "node:https";
+import path from "node:path";
 import type { Readable } from "node:stream";
 import { createLogger } from "../../utils/logger.js";
 import type { HaosConfig } from "./types.js";
@@ -76,9 +77,16 @@ export function isSafeHlsRelPath(rel: string): boolean {
   return /^[A-Za-z0-9._\-/]+$/.test(rel);
 }
 
-/** 把 m3u8 文本中的 URI 重写为代理前缀下的相对路径(保留 query)。 */
-export function rewriteM3u8(text: string, upstreamUrl: URL, proxyPrefix: string): string {
+/**
+ * 把 m3u8 文本中的 URI 重写为代理前缀下的路径(保留 query)。
+ * currentRel 为当前正在代理的播放列表相对路径(如 `master.m3u8` / `v1/playlist.m3u8`):
+ * 传入时按「当前代理 URL 的相对目录」生成相对引用(子列表/分片落在同级或子目录),
+ * 保证浏览器解析后的地址仍是 `<实体 hls 前缀>/<rel>`;不传时退化为 `proxyPrefix + rel`(单测用)。
+ */
+export function rewriteM3u8(text: string, upstreamUrl: URL, proxyPrefix: string, currentRel = ""): string {
   const origin = upstreamUrl.origin;
+  const baseDir = currentRel ? path.posix.dirname(currentRel) : "";
+  const fromDir = !currentRel || baseDir === "." || baseDir === "" ? "/" : "/" + baseDir;
   const toProxy = (uri: string): string => {
     const trimmed = uri.trim();
     if (!trimmed || trimmed.startsWith("data:") || trimmed.startsWith("skd:")) return uri;
@@ -88,6 +96,10 @@ export function rewriteM3u8(text: string, upstreamUrl: URL, proxyPrefix: string)
     if (!resolved.pathname.startsWith("/api/hls/")) return uri;
     const rel = resolved.pathname.slice("/api/hls/".length);
     if (!rel || rel.includes("..")) return uri;
+    if (currentRel) {
+      const ref = path.posix.relative(fromDir, "/" + rel);
+      return `${ref || rel}${resolved.search || ""}`;
+    }
     const prefix = proxyPrefix.endsWith("/") ? proxyPrefix : proxyPrefix + "/";
     return `${prefix}${rel}${resolved.search || ""}`;
   };
@@ -253,8 +265,8 @@ export class HaosCameraProxy {
       if (isM3u8) {
         const buf = await collectStream(upstream.stream, MAX_M3U8_BYTES);
         const text = buf.toString("utf8");
-        // 代理前缀 = 当前请求的 `.../hls/` 目录(相对当前页面 URL 解析)
-        const rewritten = rewriteM3u8(text, target, "hls/");
+        // 按当前代理 URL(`<实体 hls 前缀>/<rel>`)相对重写子列表/分片 URI
+        const rewritten = rewriteM3u8(text, target, "hls/", rel);
         return {
           status: 200,
           headers: { "content-type": "application/vnd.apple.mpegurl", "cache-control": "no-store" },
