@@ -27,6 +27,7 @@ import { deleteAnalysis } from "../audio/analysisStore.js";
 import { deleteSongCover } from "../playlistCover.js";
 import { deleteSongLyric } from "../lyricsStore.js";
 import { cleanupOrphans } from "../source/scanner.js";
+import { reassignPlayHistoryBeforeDelete } from "../playHistory.js";
 import type { FetchConfig } from "./config.js";
 import {
   clearDownloadAttempt,
@@ -131,7 +132,6 @@ export function purgeDeadSongs(cfg: FetchConfig): DeadSongPurgeResult {
     `SELECT id, title, type FROM songs WHERE id = ?`,
   );
   const delFavorites = sqlite.prepare(`DELETE FROM user_favorite_songs WHERE song_id = ?`);
-  const delHistory = sqlite.prepare(`DELETE FROM play_history WHERE song_id = ?`);
   const delSong = sqlite.prepare(`DELETE FROM songs WHERE id = ?`);
 
   for (const { songKey, errorCode, failCount } of keys) {
@@ -177,7 +177,7 @@ export function purgeDeadSongs(cfg: FetchConfig): DeadSongPurgeResult {
           .run(reason, songId, songId, songId, songId, songId);
         const playlistEntries = Number(upd.changes ?? 0);
         delFavorites.run(songId);
-        delHistory.run(songId);
+        reassignPlayHistoryBeforeDelete(sqlite, [songId]);
         const del = delSong.run(songId);
         sqlite.prepare(`DELETE FROM fetch_download_attempts WHERE song_key = ?`).run(songId);
         return { playlistEntries, removed: Number(del.changes ?? 0) };

@@ -379,7 +379,7 @@ export async function generateRoamPlaylistForUser(userId: string, opts: RoamGene
       mode: "shuffle",
       now: Date.now(),
     });
-    if (built && Array.isArray(built.order) && built.order.length === items.length) {
+    if (built && Array.isArray(built.order) && built.order.length > 0 && built.order.length <= items.length) {
       ordered = built.order.map((k) => keyToEntry.get(k)).filter(Boolean) as RoamEntry[];
     }
   } catch {

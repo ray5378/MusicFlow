@@ -22,6 +22,7 @@ import { getSourcePluginConfig } from "./index.js";
 import { deleteSongCover } from "../../playlistCover.js";
 import { deleteSongLyric } from "../../lyricsStore.js";
 import { cleanupOrphans } from "../scanner.js";
+import { reassignPlayHistoryBeforeDelete } from "../../playHistory.js";
 import { createLogger } from "../../../utils/logger.js";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -64,7 +65,6 @@ export function purgeExpiredWebSongs(providerId: string): PurgeResult {
       AND NOT EXISTS (SELECT 1 FROM user_favorite_songs uf WHERE uf.song_id = s.id)
   `).all(providerId, cutoff) as { id: string; cover_art: string | null }[];
 
-  const delHistory = sqlite.prepare("DELETE FROM play_history WHERE song_id = ?");
   const delSong = sqlite.prepare("DELETE FROM songs WHERE id = ?");
 
   let purged = 0, covers = 0, errors = 0;
@@ -72,7 +72,7 @@ export function purgeExpiredWebSongs(providerId: string): PurgeResult {
     const tx = sqlite.transaction((rows: { id: string; cover_art: string | null }[]) => {
       for (const s of rows) {
         // FK-first: dependent rows must go before the song itself.
-        delHistory.run(s.id);
+        reassignPlayHistoryBeforeDelete(sqlite, [s.id]);
         delSong.run(s.id);
       }
     });

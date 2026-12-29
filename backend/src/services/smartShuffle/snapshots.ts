@@ -345,7 +345,7 @@ export function materializeUserCopy(opts: MaterializeUserCopyOpts): MaterializeR
       mode: (opts.mode === "daily" ? "anchor" : "shuffle") as any,
       now: Date.now(),
     });
-    if (built && Array.isArray(built.order) && built.order.length === prepared.length) {
+    if (built && Array.isArray(built.order) && built.order.length > 0 && built.order.length <= prepared.length) {
       const byKey = new Map(prepared.map((it) => [it.entryKey, it]));
       const mapped = built.order.map((k: string) => byKey.get(k)).filter(Boolean) as SnapshotItem[];
       if (mapped.length === prepared.length) ordered = mapped;

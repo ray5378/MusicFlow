@@ -1811,7 +1811,7 @@ export class QueueController extends EventEmitter {
       this.ensureShuffleReady(q);
       const order = q.shuffleOrder || [];
       const pos = q.shufflePos ?? -1;
-      if (q.shuffleLen !== total || order.length !== total || pos < 0) return [];
+      if (q.shuffleLen !== total || order.length === 0 || order.length > total || pos < 0) return [];
       for (let k = pos + 1; k < order.length && out.length < want; k++) {
         push(q.items[order[k]]);
       }
@@ -1980,7 +1980,7 @@ export class QueueController extends EventEmitter {
     if (q.playMode === "shuffle") {
       const order = q.shuffleOrder || [];
       // 序列与队列不同步 ⇒ 播放顺序不可信，一律不认（与 peekNext 的重建判据同口径）。
-      if (q.shuffleLen !== q.items.length || order.length !== q.items.length) return null;
+      if (q.shuffleLen !== q.items.length || order.length === 0 || order.length > q.items.length) return null;
       const from = order.indexOf(expect);
       const to = order.indexOf(idx);
       if (from < 0 || to <= from) return null;
@@ -2135,7 +2135,7 @@ export class QueueController extends EventEmitter {
       const pos = q.shufflePos ?? -2;
       // 与 shuffleNextIndex 的「重建」判据同一口径:序列与队列不同步 / 走到尾 ⇒ 这一轮
       // 的下首取决于重建结果(随机),预判不可靠 ⇒ 放弃预取。
-      if (q.shuffleLen !== n || order.length !== n || pos + 1 >= order.length) return -1;
+      if (q.shuffleLen !== n || order.length === 0 || order.length > n || pos + 1 >= order.length) return -1;
       return order[pos + 1] ?? -1;
     }
     if (q.currentIndex + 1 < n) return q.currentIndex + 1;
@@ -2246,7 +2246,7 @@ export class QueueController extends EventEmitter {
         mode: keepAnchor ? "anchor" : "shuffle",
         anchorEntryKey: keepAnchor ? keyFor(q.currentIndex) : undefined,
       });
-      if (!result || !Array.isArray(result.order) || result.order.length !== items.length) return false;
+      if (!result || !Array.isArray(result.order) || result.order.length === 0 || result.order.length > items.length) return false;
       // entryKey → 原 index 映射(重复曲目按各自 key 精确区分)。
       const idxByKey = new Map<string, number>();
       for (const idx of idxs) idxByKey.set(keyFor(idx), idx);
@@ -3496,7 +3496,7 @@ export class QueueController extends EventEmitter {
     q.playMode = mode;
     if (mode === "shuffle") {
       const hasUsable =
-        Array.isArray(q.shuffleOrder) && q.shuffleOrder.length === q.items.length && q.shuffleLen === q.items.length;
+        Array.isArray(q.shuffleOrder) && q.shuffleOrder.length > 0 && q.shuffleOrder.length <= q.items.length && q.shuffleLen === q.items.length;
       if (!wasShuffle || !hasUsable) {
         // 切到 shuffle:按当前曲锚定重算,不复用旧序列/旧游标(文档 3.4/line 519)。
         if (q.items.length > 0) {
@@ -3601,7 +3601,7 @@ export class QueueController extends EventEmitter {
       // ① 序列与队列未对齐（从未洗牌 / 增删曲后过期）⇒ 退回顺序语义反向前一首。
       //    此处**绝不** rebuildShuffle：重建后当前曲被顶到序列头 pos=0，反向无位置，
       //    用户点「上一首」会毫无反应。保留旧序列，等下一次真正 next 时再重洗。
-      if (q.shuffleLen !== n || order.length !== n) {
+      if (q.shuffleLen !== n || order.length === 0 || order.length > n) {
         for (let i = q.currentIndex - 1; i >= 0; i--) if (playable(i)) return { index: i };
         return null;
       }

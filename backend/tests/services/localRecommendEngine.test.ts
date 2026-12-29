@@ -279,6 +279,19 @@ describe("参考歌单池路径:确定性抽取 + excludeRecent 真正生效", (
     for (const id of r.songIds) expect(["s2", "s3", "s4"]).toContain(id);
   });
 
+  it("同组多源按组剔除:播过 s1 后同组 s2 也一并排除", () => {
+    seedLibrary();
+    seedPlaylist("pl-pool", ["s1", "s2", "s3", "s4"]);
+    sqlite.prepare("UPDATE songs SET group_id = 'g-12' WHERE id IN ('s1','s2')").run();
+    seedHistory(owner, "s1", 1);
+    setCfg({ sourcePlaylists: ["pl-pool"], count: 2, excludeRecent: true });
+    const r = pickLocalRecommendSongs(NOW);
+    expect(r.songIds).toHaveLength(2);
+    expect(r.songIds).not.toContain("s1");
+    expect(r.songIds).not.toContain("s2");
+    expect([...r.songIds].sort()).toEqual(["s3", "s4"]);
+  });
+
   it("excludeRecent=false 时池内的近期播放歌照样入选(与口味路径口径不同)", () => {
     seedLibrary();
     seedPlaylist("pl-pool", ["s1", "s2", "s3", "s4"]);

@@ -1,6 +1,8 @@
 // ==================== 智能随机排序算法(纯函数 + 只读历史查询) ====================
 //
 // 输入:当前可播放候选池(每项带稳定 entryKey)、now、生效窗口 W、可选锚点 entryKey。
+// 0. 同组多源归一:候选池内同 group_id 的不同 songId 只留一个代表源(local>smb>webdav>web);
+//    播放历史按 group_id 聚合 lastPlayedAt,同一首歌的不同源不会各算一次。
 // 1. 分层:按用户全局 play_history 计算 lastPlayedAt;
 //    head:未播放或 now-lastPlayedAt >= W;tail:now-lastPlayedAt < W。
 // 2. head:随机打乱;打乱后的首元素即整列随机起播曲 order[0]。
@@ -120,24 +122,77 @@ function shuffleInPlace<T>(arr: T[], rng: () => number): T[] {
   return arr;
 }
 
-/** 读用户每首歌最近播放时间(只读,按用户隔离)。 */
+/** 组内代表源优先级:local > smb > webdav > web(与播放优选/展示合并同口径)。 */
+const SOURCE_RANK: Record<string, number> = { local: 0, smb: 1, webdav: 2, web: 3 };
+
+/** 读用户同曲多源组的最近播放时间(按 group_id 归一,无组兜底 song_id)。 */
 export function loadLastPlayedMap(userId: string): Map<string, number> {
   const map = new Map<string, number>();
   const uid = String(userId || "").trim();
   if (!uid) return map;
   try {
     const rows = sqlite
-      .prepare("SELECT song_id, MAX(played_at) AS last FROM play_history WHERE user_id = ? GROUP BY song_id")
-      .all(uid) as Array<{ song_id: string; last: string | null }>;
+      .prepare(`SELECT COALESCE(s.group_id, h.song_id) AS identity, MAX(h.played_at) AS last
+        FROM play_history h LEFT JOIN songs s ON s.id = h.song_id
+        WHERE h.user_id = ? GROUP BY identity`)
+      .all(uid) as Array<{ identity: string | null; last: string | null }>;
     for (const r of rows) {
-      if (!r?.song_id || !r?.last) continue;
+      if (!r?.identity || !r?.last) continue;
       const t = Date.parse(r.last);
-      if (Number.isFinite(t)) map.set(r.song_id, t);
+      if (Number.isFinite(t)) map.set(r.identity, t);
     }
   } catch {
     /* 表不存在(极简单测):按无历史处理 */
   }
   return map;
+}
+
+/** 批量读歌曲的组号与源类型,用于候选池按组归一与代表源优选。 */
+function loadSongMetaMap(songIds: string[]): Map<string, { groupId: string | null; type: string | null }> {
+  const map = new Map<string, { groupId: string | null; type: string | null }>();
+  const clean = Array.from(new Set(songIds.filter((x): x is string => !!x)));
+  for (let i = 0; i < clean.length; i += 500) {
+    const chunk = clean.slice(i, i + 500);
+    const rows = sqlite
+      .prepare(`SELECT id, group_id, type FROM songs WHERE id IN (${chunk.map(() => "?").join(",")})`)
+      .all(...chunk) as Array<{ id: string; group_id: string | null; type: string | null }>;
+    for (const r of rows) map.set(r.id, { groupId: r.group_id, type: r.type });
+  }
+  return map;
+}
+
+/** 同组多源去重:仅当组内存在多个不同 songId 时只留一个代表源;同一源的显式重复条目全部保留。 */
+function dedupeSongGroups(
+  items: Array<SmartShuffleItem & { entryKey: string }>,
+  meta: Map<string, { groupId: string | null; type: string | null }>,
+): { items: Array<SmartShuffleItem & { entryKey: string }>; identityOf: (it: SmartShuffleItem) => string } {
+  const identityOf = (it: SmartShuffleItem): string => {
+    const sid = typeof it.songId === "string" ? it.songId : "";
+    return (sid && meta.get(sid)?.groupId) || sid || entryKeyOf(it);
+  };
+  const buckets = new Map<string, Array<SmartShuffleItem & { entryKey: string }>>();
+  for (const it of items) {
+    const id = identityOf(it);
+    let list = buckets.get(id);
+    if (!list) { list = []; buckets.set(id, list); }
+    list.push(it);
+  }
+  const out: Array<SmartShuffleItem & { entryKey: string }> = [];
+  for (const list of buckets.values()) {
+    const distinct = Array.from(new Set(list.map((it) => it.songId).filter((x): x is string => !!x)));
+    if (distinct.length <= 1) {
+      out.push(...list);
+      continue;
+    }
+    let best = distinct[0];
+    let bestRank = Infinity;
+    for (const sid of distinct) {
+      const rank = SOURCE_RANK[meta.get(sid)?.type || ""] ?? 4;
+      if (rank < bestRank || (rank === bestRank && sid < best)) { bestRank = rank; best = sid; }
+    }
+    for (const it of list) if (it.songId === best) out.push(it);
+  }
+  return { items: out, identityOf };
 }
 
 /** 自适应 tail 块大小:clamp(ceil(tailLen/10),1,8)。 */
@@ -167,13 +222,15 @@ export function buildOrder(input: BuildOrderInput): BuildOrderResult {
   const logicalId = toLogicalPlaylistId(input.playlistId);
   const windowDays = getEffectiveWindowDays(logicalId);
   const windowMs = windowDays * DAY_MS;
+  const songMeta = loadSongMetaMap(normalized.map((it) => it.songId || ""));
+  const { items: deduped, identityOf } = dedupeSongGroups(normalized, songMeta);
   const lastPlayed = loadLastPlayedMap(input.userId);
 
-  if (normalized.length === 0) {
+  if (deduped.length === 0) {
     return { order: [], startPos: 0, windowDays, headCount: 0, tailCount: 0, anchorEntryKey: null };
   }
 
-  // ---- 锚点解析(entryKey 优先;兼容 anchorSongId 取首个) ----
+  // ---- 锚点解析(entryKey 优先;兼容 anchorSongId 取首个;被去重源改挂同组代表) ----
   const wantsAnchor =
     input.mode === "anchor" ||
     input.mode === "current" ||
@@ -182,21 +239,26 @@ export function buildOrder(input: BuildOrderInput): BuildOrderResult {
     !!input.anchorSongId;
   let anchor: (SmartShuffleItem & { entryKey: string }) | null = null;
   if (wantsAnchor) {
-    if (input.anchorEntryKey) {
-      anchor = normalized.find((it) => it.entryKey === input.anchorEntryKey) || null;
-    } else if (input.anchorSongId) {
-      anchor = normalized.find((it) => it.songId === input.anchorSongId) || null;
+    const requested = input.anchorEntryKey
+      ? normalized.find((it) => it.entryKey === input.anchorEntryKey)
+      : input.anchorSongId
+        ? normalized.find((it) => it.songId === input.anchorSongId)
+        : null;
+    if (requested) {
+      anchor = deduped.find((it) => it.entryKey === requested!.entryKey)
+        || deduped.find((it) => identityOf(it) === identityOf(requested))
+        || null;
     }
     // 锚点不在候选池内 → 回退整列随机(不抛错,保证可播)。
   }
 
-  const rest = anchor ? normalized.filter((it) => it.entryKey !== anchor!.entryKey) : normalized.slice();
+  const rest = anchor ? deduped.filter((it) => it.entryKey !== anchor!.entryKey) : deduped.slice();
 
   // ---- 分层 ----
   const head: Array<SmartShuffleItem & { entryKey: string }> = [];
   const tail: Array<{ item: SmartShuffleItem & { entryKey: string }; last: number; idx: number }> = [];
   rest.forEach((it, idx) => {
-    const last = it.songId ? lastPlayed.get(it.songId) : undefined;
+    const last = lastPlayed.get(identityOf(it));
     if (last !== undefined && now - last < windowMs) {
       tail.push({ item: it, last, idx });
     } else {
@@ -255,14 +317,14 @@ export function buildOrder(input: BuildOrderInput): BuildOrderResult {
     }
   }
 
-  // ---- 输出自校验:不漏、不重、不越界 ----
+  // ---- 输出自校验:去重后不漏、不重、不越界 ----
   const order = result.map((it) => it.entryKey);
-  if (order.length !== normalized.length) {
-    throw new SmartShuffleOrderError(`order length mismatch: ${order.length} != ${normalized.length}`);
+  if (order.length !== deduped.length) {
+    throw new SmartShuffleOrderError(`order length mismatch: ${order.length} != ${deduped.length}`);
   }
   const outSet = new Set(order);
-  if (outSet.size !== normalized.length) throw new SmartShuffleOrderError("order contains duplicates");
-  for (const k of normalized) {
+  if (outSet.size !== deduped.length) throw new SmartShuffleOrderError("order contains duplicates");
+  for (const k of deduped) {
     if (!outSet.has(k.entryKey)) throw new SmartShuffleOrderError(`order missing entryKey: ${k.entryKey}`);
   }
 

@@ -19,10 +19,10 @@ import {
 function freshDb(): Database.Database {
   const db = new Database(":memory:");
   db.exec(`
-    CREATE TABLE songs (id TEXT PRIMARY KEY, path TEXT);
+    CREATE TABLE songs (id TEXT PRIMARY KEY, path TEXT, group_id TEXT, type TEXT);
     CREATE TABLE playlist_songs (song_id TEXT);
     CREATE TABLE user_favorite_songs (song_id TEXT);
-    CREATE TABLE play_history (song_id TEXT);
+    CREATE TABLE play_history (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id TEXT, song_id TEXT, played_at TEXT);
     CREATE TABLE study_progress (song_id TEXT);
     CREATE TABLE study_playlist_progress (song_id TEXT);
     CREATE TABLE audio_analysis (row_id TEXT);
@@ -120,5 +120,15 @@ describe("countSourceSongs / runSourceDelete（批删内核）", () => {
     expect(() => finalizeSourceDelete(db, "A")).not.toThrow();
     expect((db.prepare("SELECT count(*) n FROM source_delete_jobs").get() as any).n).toBe(0);
     expect((db.prepare("SELECT count(*) n FROM media_sources WHERE id='A'").get() as any).n).toBe(0);
+  });
+
+  it("删源时组内仍有存活源:播放历史改挂存活源,组内全灭才删历史", async () => {
+    const db = freshDb();
+    db.prepare("INSERT INTO songs (id,path,group_id,type) VALUES ('s-A-0','s:A:/0.mp3','g1','webdav'),('w-B-0','w:B:/0.mp3','g1','web'),('s-A-1','s:A:/1.mp3','g2','local')").run();
+    db.prepare("INSERT INTO play_history (user_id,song_id,played_at) VALUES ('u','s-A-0','2026-12-29T00:00:00Z'),('u','s-A-1','2026-12-29T01:00:00Z')").run();
+    upsertDeleteJob(db, "A", 2);
+    await runSourceDelete(db, "A");
+    const rows = db.prepare("SELECT song_id FROM play_history ORDER BY id").all() as any[];
+    expect(rows).toEqual([{ song_id: "w-B-0" }]);
   });
 });

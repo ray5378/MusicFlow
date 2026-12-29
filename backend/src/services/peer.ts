@@ -807,7 +807,7 @@ export class PeerManager extends EventEmitter {
         mode: keepAnchor ? "anchor" : "shuffle",
         anchorEntryKey: keepAnchor ? keyFor(currentIndex) : undefined,
       });
-      if (!result || !Array.isArray(result.order) || result.order.length !== smartItems.length) return null;
+      if (!result || !Array.isArray(result.order) || result.order.length === 0 || result.order.length > smartItems.length) return null;
       const idxByKey = new Map<string, number>();
       for (const idx of idxs) idxByKey.set(keyFor(idx), idx);
       const ordered = result.order.map((k) => idxByKey.get(String(k)));
@@ -1614,7 +1614,7 @@ export class PeerManager extends EventEmitter {
           sourcePlaylistId: existing.sourcePlaylistId,
           userId: existing.userId || userIdOfLocalPeer(peerId),
         });
-        if (Array.isArray(sh.order) && sh.order.length === items.length) {
+        if (Array.isArray(sh.order) && sh.order.length > 0 && sh.order.length <= items.length) {
           const headIdx = sh.order[0] ?? 0;
           sh.pos = 0;
           this.localShuffle.set(peerId, sh);

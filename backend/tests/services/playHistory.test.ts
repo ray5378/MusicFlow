@@ -15,10 +15,13 @@ beforeAll(() => {
 });
 beforeEach(() => {
   sqlite.prepare("DELETE FROM play_history").run();
-  sqlite.prepare("DELETE FROM songs WHERE id IN ('ph-s1','ph-s2','ph-st')").run();
+  sqlite.prepare("DELETE FROM songs WHERE id IN ('ph-s1','ph-s2','ph-st','ph-g1','ph-g2','ph-g3')").run();
   sqlite.prepare("INSERT INTO songs (id,title,path,artist,album,duration,kind,play_count) VALUES ('ph-s1','歌','/p1','A','B',200,'music',0)").run();
   sqlite.prepare("INSERT INTO songs (id,title,path,artist,album,duration,kind,play_count) VALUES ('ph-s2','歌2','/p2','A','B',200,'music',0)").run();
   sqlite.prepare("INSERT INTO songs (id,title,path,artist,album,duration,kind,play_count) VALUES ('ph-st','学','/p3','A','B',200,'study',0)").run();
+  sqlite.prepare("INSERT INTO songs (id,title,path,artist,album,duration,kind,play_count,group_id,type) VALUES ('ph-g1','同曲','/p4','A','B',200,'music',0,'ph-group','webdav')").run();
+  sqlite.prepare("INSERT INTO songs (id,title,path,artist,album,duration,kind,play_count,group_id,type) VALUES ('ph-g2','同曲','/p5','A','B',200,'music',0,'ph-group','web')").run();
+  sqlite.prepare("INSERT INTO songs (id,title,path,artist,album,duration,kind,play_count,group_id,type) VALUES ('ph-g3','别曲','/p6','A','B',200,'music',0,'ph-other','web')").run();
 });
 
 describe("服务端出流记录播放历史(不采信设备侧上报)", () => {
@@ -58,5 +61,31 @@ describe("服务端出流记录播放历史(不采信设备侧上报)", () => {
   it("空 user/song 参数跳过", () => {
     expect(recordPlay("", "ph-s1")).toBe("skipped");
     expect(recordPlay("u-ph", "")).toBe("skipped");
+  });
+
+  it("同组多源 10min 内连播只记一条:保留原 song_id、只刷 played_at、playCount 不重复 +1", () => {
+    expect(recordPlay("u-ph", "ph-g1", { trigger: "stream" })).toBe("inserted");
+    expect(recordPlay("u-ph", "ph-g2", { trigger: "stream" })).toBe("refreshed");
+    const rows = db.select().from(playHistory).where(eq(playHistory.userId, "u-ph")).all() as any[];
+    expect(rows).toHaveLength(1);
+    expect(rows[0].songId).toBe("ph-g1");
+    expect((db.select().from(songs).where(eq(songs.id, "ph-g1")).get() as any).playCount).toBe(1);
+    expect((db.select().from(songs).where(eq(songs.id, "ph-g2")).get() as any).playCount).toBe(0);
+  });
+
+  it("同组超过 10min 再播算真实重听,新增一条历史", () => {
+    expect(recordPlay("u-ph", "ph-g1")).toBe("inserted");
+    sqlite.prepare("UPDATE play_history SET played_at = ? WHERE user_id = 'u-ph'").run(new Date(Date.now() - 11 * 60 * 1000).toISOString());
+    expect(recordPlay("u-ph", "ph-g2")).toBe("inserted");
+    expect((db.select().from(playHistory).where(eq(playHistory.userId, "u-ph")).all() as any[]).length).toBe(2);
+    expect((db.select().from(songs).where(eq(songs.id, "ph-g2")).get() as any).playCount).toBe(1);
+  });
+
+  it("不同组互不影响;无 group_id 仍按 song_id 去重", () => {
+    recordPlay("u-ph", "ph-g1");
+    recordPlay("u-ph", "ph-g3");
+    recordPlay("u-ph", "ph-s1");
+    expect(recordPlay("u-ph", "ph-s2")).toBe("inserted");
+    expect((db.select().from(playHistory).where(eq(playHistory.userId, "u-ph")).all() as any[]).length).toBe(4);
   });
 });

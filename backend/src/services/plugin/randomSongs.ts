@@ -317,7 +317,7 @@ export function generateRandomSongsForUser(
         mode: "shuffle",
         now: Date.now(),
       });
-      if (built && Array.isArray(built.order) && built.order.length === items.length) {
+      if (built && Array.isArray(built.order) && built.order.length > 0 && built.order.length <= items.length) {
         const keyToSong = new Map(items.map((it) => [it.entryKey, it.songId]));
         const mapped = built.order.map((k) => keyToSong.get(k)).filter(Boolean) as string[];
         if (mapped.length === items.length) ordered = mapped;

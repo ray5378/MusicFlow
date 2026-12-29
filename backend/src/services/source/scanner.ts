@@ -8,6 +8,7 @@ import { parseBuffer } from "music-metadata";
 import { getDataDir } from "../../utils/env.js";
 import { deleteSongLyric } from "../lyricsStore.js";
 import { deleteAnalysisMany } from "../audio/analysisStore.js";
+import { reassignPlayHistoryBeforeDelete } from "../playHistory.js";
 import { invalidateArtistList } from "../../utils/artistListCache.js";
 import { createLogger } from "../../utils/logger.js";
 import { recoverUnknownTags, isUnknownAlbum, needsAlbumConsensus } from "./tagRecovery.js";
@@ -1137,7 +1138,8 @@ function stripRoot(prefix: string, full: string): string | null {
 /** 删歌前清理所有引用 songs 的从表(FK 均无 CASCADE),按 400 一批避开 SQLite 变量上限。 */
 function deleteSongDependentsChunk(ids: string[]): void {
   const ph = ids.map(() => "?").join(",");
-  for (const table of ["playlist_songs", "user_favorite_songs", "play_history", "study_progress", "study_playlist_progress"]) {
+  reassignPlayHistoryBeforeDelete(sqlite, ids);
+  for (const table of ["playlist_songs", "user_favorite_songs", "study_progress", "study_playlist_progress"]) {
     sqlite.prepare(`DELETE FROM ${table} WHERE song_id IN (${ph})`).run(...ids);
   }
 }

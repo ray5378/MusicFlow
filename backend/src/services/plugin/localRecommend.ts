@@ -146,22 +146,27 @@ function buildTasteProfile(userId?: string): TasteProfile {
 
   const songScores = new Map<string, number>();
   const recentSongIds = new Set<string>();
+  const seenIdentity = new Set<string>();
   const nowMs = Date.now();
   const PLAY_HISTORY_BATCH = 2000;
   let cursor = 0;
   for (;;) {
     const playRows = sqlite.prepare(`
-      SELECT song_id, played_at, rowid AS rid FROM play_history
-      WHERE played_at >= ?${userCond} AND rowid > ?
-      ORDER BY rowid ASC LIMIT ?
-    `).all(since, ...userArgs, cursor, PLAY_HISTORY_BATCH) as { song_id: string; played_at: string; rid: number }[];
+      SELECT h.song_id, h.played_at, h.rowid AS rid, COALESCE(s.group_id, h.song_id) AS identity
+      FROM play_history h LEFT JOIN songs s ON s.id = h.song_id
+      WHERE h.played_at >= ?${userCond} AND h.rowid > ?
+      ORDER BY h.rowid ASC LIMIT ?
+    `).all(since, ...userArgs, cursor, PLAY_HISTORY_BATCH) as { song_id: string; played_at: string; rid: number; identity: string }[];
     if (playRows.length === 0) break;
     for (const r of playRows) {
+      const identity = r.identity || r.song_id;
+      recentSongIds.add(identity);
+      if (seenIdentity.has(identity)) continue; // 同组多源只计一次口味权重
+      seenIdentity.add(identity);
       const t = new Date(r.played_at).getTime() || nowMs;
       const ageDays = Math.max(0, (nowMs - t) / 86400000);
       const weight = Math.max(0.05, 1 - ageDays / windowDays);
       songScores.set(r.song_id, (songScores.get(r.song_id) || 0) + weight);
-      recentSongIds.add(r.song_id);
     }
     cursor = playRows[playRows.length - 1].rid;
     if (playRows.length < PLAY_HISTORY_BATCH) break;
@@ -222,11 +227,11 @@ function pickCandidateSongs(profile: TasteProfile, date: Date, excludeRecent: bo
     if (artistIds.length === 0) return;
     const placeholders = artistIds.map(() => "?").join(",");
     const rows = sqlite.prepare(`
-      SELECT id FROM songs
+      SELECT id, group_id FROM songs
       WHERE artist_id IN (${placeholders}) AND suffix IS NOT NULL AND path IS NOT NULL AND kind = 'music'
-    `).all(...artistIds) as { id: string }[];
+    `).all(...artistIds) as { id: string; group_id: string | null }[];
     for (const r of rows) {
-      if (excludeIds.has(r.id) || seen.has(r.id)) continue;
+      if (excludeIds.has(r.group_id || r.id) || seen.has(r.id)) continue;
       seen.add(r.id);
       candidates.push({ id: r.id, rank: weight });
     }
@@ -236,11 +241,11 @@ function pickCandidateSongs(profile: TasteProfile, date: Date, excludeRecent: bo
     if (albumIds.length === 0) return;
     const placeholders = albumIds.map(() => "?").join(",");
     const rows = sqlite.prepare(`
-      SELECT id FROM songs
+      SELECT id, group_id FROM songs
       WHERE album_id IN (${placeholders}) AND suffix IS NOT NULL AND path IS NOT NULL AND kind = 'music'
-    `).all(...albumIds) as { id: string }[];
+    `).all(...albumIds) as { id: string; group_id: string | null }[];
     for (const r of rows) {
-      if (excludeIds.has(r.id) || seen.has(r.id)) continue;
+      if (excludeIds.has(r.group_id || r.id) || seen.has(r.id)) continue;
       seen.add(r.id);
       candidates.push({ id: r.id, rank: weight });
     }
@@ -250,11 +255,11 @@ function pickCandidateSongs(profile: TasteProfile, date: Date, excludeRecent: bo
     if (genres.length === 0) return;
     const placeholders = genres.map(() => "?").join(",");
     const rows = sqlite.prepare(`
-      SELECT id FROM songs
+      SELECT id, group_id FROM songs
       WHERE genre IN (${placeholders}) AND suffix IS NOT NULL AND path IS NOT NULL AND kind = 'music'
-    `).all(...genres) as { id: string }[];
+    `).all(...genres) as { id: string; group_id: string | null }[];
     for (const r of rows) {
-      if (excludeIds.has(r.id) || seen.has(r.id)) continue;
+      if (excludeIds.has(r.group_id || r.id) || seen.has(r.id)) continue;
       seen.add(r.id);
       candidates.push({ id: r.id, rank: weight });
     }
@@ -359,10 +364,10 @@ function pickFromPlaylistPool(date: Date, playlistIds: string[], limit: number, 
     const since = new Date(Date.now() - windowDays * 86400000).toISOString();
     const uid = String(userId || "").trim();
     if (uid) {
-      recentCond = "AND ps.song_id NOT IN (SELECT DISTINCT song_id FROM play_history WHERE played_at >= ? AND user_id = ?)";
+      recentCond = "AND COALESCE(s.group_id, s.id) NOT IN (SELECT DISTINCT COALESCE(hs.group_id, h.song_id) FROM play_history h JOIN songs hs ON hs.id = h.song_id WHERE h.played_at >= ? AND h.user_id = ?)";
       params.push(since, uid);
     } else {
-      recentCond = "AND ps.song_id NOT IN (SELECT DISTINCT song_id FROM play_history WHERE played_at >= ?)";
+      recentCond = "AND COALESCE(s.group_id, s.id) NOT IN (SELECT DISTINCT COALESCE(hs.group_id, h.song_id) FROM play_history h JOIN songs hs ON hs.id = h.song_id WHERE h.played_at >= ?)";
       params.push(since);
     }
   }
@@ -546,7 +551,7 @@ export async function generateLocalForUser(
     let songIds = picked;
     try {
       const built = smartShuffleApi().buildOrder({ userId: uid, playlistId: logicalId, items, mode: "shuffle", now: Date.now() });
-      if (built && Array.isArray(built.order) && built.order.length === items.length) {
+      if (built && Array.isArray(built.order) && built.order.length > 0 && built.order.length <= items.length) {
         const keyToSong = new Map(items.map((it) => [it.entryKey, it.songId]));
         const mapped = built.order.map((k) => keyToSong.get(k)).filter(Boolean) as string[];
         if (mapped.length === items.length) songIds = mapped;

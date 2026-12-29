@@ -54,7 +54,8 @@ export const smartShuffleManifest: PluginManifest = {
   documentation: `### 功能介绍
 播放历史驱动的**分层约束洗牌**(参考 Music Assistant \`smart_shuffle\` 思路):
 
-- **分层**:按当前用户 \`play_history\` 计算每首歌最近播放时间;窗口内(默认 7 天)听过的歌归入 \`tail\`,未听过/已超窗口的归入 \`head\`;
+- **分层**:按当前用户 \`play_history\` 计算每个同曲多源组(\`songs.group_id\`,无组兜底 \`song.id\`)最近播放时间;窗口内(默认 7 天)听过的歌归入 \`tail\`,未听过/已超窗口的归入 \`head\`;
+- **同组多源**:候选池内同组的不同源只保留一个代表源(local > smb > webdav > web),同一首歌不会因多源重复入队;
 - **head**:随机打乱,打乱后的第一首即整列随机的起播曲;
 - **tail**:按最久未播升序,自适应分块(块大小 = clamp(ceil(tailLen/10), 1, 8)),块间最久未播在前、块内随机;
 - **同歌手间隔 8 首**:严格分层优先(head 永远在 tail 前),层内/块内降级不跨层;

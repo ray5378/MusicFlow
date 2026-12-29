@@ -64,9 +64,14 @@ describe("MA 预灌项选取", () => {
     ).toEqual(["a", "d", "b"]);
   });
 
-  it("shuffle：序列未就绪（长度不一致 / pos<0）⇒ 空（退回冷路径）", () => {
-    expect(pick({ playMode: "shuffle", currentIndex: 2, shuffleOrder: [2, 0], shufflePos: 0, shuffleLen: 4 })).toEqual([]);
+  it("shuffle：序列未就绪（空 / 超长 / pos<0）⇒ 空（退回冷路径）", () => {
+    expect(pick({ playMode: "shuffle", currentIndex: 2, shuffleOrder: [], shufflePos: 0, shuffleLen: 4 })).toEqual([]);
+    expect(pick({ playMode: "shuffle", currentIndex: 2, shuffleOrder: [2, 0, 3, 1, 5], shufflePos: 0, shuffleLen: 4 })).toEqual([]);
     expect(pick({ playMode: "shuffle", currentIndex: 2, shuffleOrder: [2, 0, 3, 1], shufflePos: -1, shuffleLen: 4 })).toEqual([]);
+  });
+
+  it("shuffle：同组多源去重后的子集序列合法,沿子集取", () => {
+    expect(pick({ playMode: "shuffle", currentIndex: 2, shuffleOrder: [2, 0], shufflePos: 0, shuffleLen: 4 })).toEqual(["a"]);
   });
 
   it("shuffle：序列走到尾 ⇒ 空（下一轮要重洗，预判不可靠）", () => {
