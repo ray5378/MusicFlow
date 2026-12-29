@@ -111,3 +111,194 @@ export async function isBlockedCoverProxyUrl(rawUrl: string): Promise<boolean> {
     return true;
   }
 }
+
+// ==================== 插件出网守卫（与「允许本项目访问的内网服务」同源） ====================
+// 背景:插件 host.http / host.net / host.ws 过去直接出网(host.http 只走 proxyFetch,
+// host.net/ws 直连 socket),未经过「允许本项目访问的内网服务」校验;被挟持/恶意的
+// 插件可绕过核心下载器的 SSRF 边界扫描 192.168.10.0/24 或访问云元数据。
+//
+// 策略与核心下载器一致:
+//   - 协议仅允许 http/https(ws/wss 用于 host.ws);
+//   - 目标命中「允许本项目访问的内网服务」(严格 IP:端口 精确匹配)→ 放行;
+//   - 其余按 DNS 解析后的全部 IP 判定:回环/私网/链路本地/组播/保留一律拦截;
+//   - 解析失败/空结果 → 保守拦截;以解析结果而非域名字面量判定(阻止域名解析到内网 IP)。
+
+export interface OutboundGuardResult {
+  allowed: boolean;
+  reason?: string;
+}
+
+/** 解析单条可信内网主机条目(`IP:端口` / `[IPv6]:端口`)。非法返回 null。 */
+export function parseTrustedHostEntry(raw: unknown): { host: string; port: string } | null {
+  const s = String(raw ?? "").trim();
+  if (!isValidTrustedHostEntry(s)) return null;
+  if (s.startsWith("[")) {
+    const m = /^\[([^\]]+)\]:(\d{1,5})$/.exec(s)!;
+    return { host: m[1].toLowerCase(), port: m[2] };
+  }
+  const i = s.lastIndexOf(":");
+  return { host: s.slice(0, i).toLowerCase(), port: s.slice(i + 1) };
+}
+
+/** hostname+port 是否命中可信内网主机列表(严格 IP:端口 精确匹配,不做域名通配)。 */
+export function matchTrustedHost(hostname: string, port: string | number, trustedHosts: string[]): boolean {
+  const h = String(hostname ?? "").trim().replace(/^\[/, "").replace(/\]$/, "").toLowerCase();
+  const p = String(port ?? "").trim();
+  if (!h || !p) return false;
+  for (const raw of trustedHosts || []) {
+    const e = parseTrustedHostEntry(raw);
+    if (e && e.host === h && e.port === p) return true;
+  }
+  return false;
+}
+
+/** 检查 host:port 目标是否允许插件访问。 */
+export async function checkOutboundHostAllowed(
+  host: string,
+  port: number | string,
+  trustedHosts: string[],
+): Promise<OutboundGuardResult> {
+  const h = String(host ?? "").trim().replace(/^\[/, "").replace(/\]$/, "").toLowerCase();
+  const pNum = Number(port);
+  if (!h || !Number.isInteger(pNum) || pNum < 1 || pNum > 65535) {
+    return { allowed: false, reason: "目标地址或端口非法" };
+  }
+  if (matchTrustedHost(h, pNum, trustedHosts)) return { allowed: true };
+  if (net.isIP(h)) {
+    if (isBlockedIp(h)) return { allowed: false, reason: `目标地址 ${h}:${pNum} 属于内网/保留网段` };
+    return { allowed: true };
+  }
+  let addrs: Array<{ address: string }>;
+  try {
+    addrs = await lookup(h, { all: true, verbatim: false });
+  } catch (e) {
+    return { allowed: false, reason: `域名 ${h} 解析失败: ${(e as Error).message}` };
+  }
+  if (!addrs || addrs.length === 0) return { allowed: false, reason: `域名 ${h} 解析结果为空` };
+  for (const a of addrs) {
+    if (isBlockedIp(a.address)) {
+      return { allowed: false, reason: `域名 ${h} 解析到内网/保留地址 ${a.address}` };
+    }
+  }
+  return { allowed: true };
+}
+
+/** 检查 URL 目标是否允许插件访问(默认 http/https;host.ws 传 ["ws:", "wss:"])。 */
+export async function checkOutboundUrlAllowed(
+  rawUrl: string,
+  trustedHosts: string[],
+  opts?: { protocols?: string[] },
+): Promise<OutboundGuardResult> {
+  let url: URL;
+  try {
+    url = new URL(String(rawUrl ?? ""));
+  } catch {
+    return { allowed: false, reason: "非法 URL" };
+  }
+  const protos = opts?.protocols || ["http:", "https:"];
+  if (!protos.includes(url.protocol)) return { allowed: false, reason: `不支持的协议 ${url.protocol}` };
+  const host = url.hostname.replace(/^\[/, "").replace(/\]$/, "");
+  if (!host) return { allowed: false, reason: "URL 缺少主机名" };
+  const port = url.port || (url.protocol === "https:" || url.protocol === "wss:" ? "443" : "80");
+  return checkOutboundHostAllowed(host, port, trustedHosts);
+}
+
+// ==================== 重定向逐跳守卫（host.http 用） ====================
+// Node fetch 默认自动跟随 3xx:若只校验首个 URL,公网地址 302 到内网即可绕过出网
+// 守卫。这里改为手动跟随:每一跳目标都重新过 checkOutboundUrlAllowed;跨源跳转
+// 剥离 Authorization/Cookie(与浏览器 fetch 语义一致);并限制跳数防重定向环。
+
+export const MAX_GUARDED_REDIRECTS = 5;
+
+export type GuardedFetchResult =
+  | { blocked: false; res: Response; finalUrl: string }
+  | { blocked: true; reason: string };
+
+function stripHeaders(headers: any, names: Set<string>): any {
+  if (!headers) return headers;
+  if (Array.isArray(headers)) {
+    return headers.filter((pair: any) => !names.has(String(pair?.[0] || "").toLowerCase()));
+  }
+  if (typeof headers === "object" && typeof headers.entries !== "function") {
+    const out: any = {};
+    for (const [k, v] of Object.entries(headers)) {
+      if (!names.has(k.toLowerCase())) out[k] = v;
+    }
+    return out;
+  }
+  return headers;
+}
+
+function isRedirectStatus(status: number): boolean {
+  return status === 301 || status === 302 || status === 303 || status === 307 || status === 308;
+}
+
+/**
+ * 带逐跳出网守卫的 fetch。
+ * - init.redirect = "follow"(默认)时由本函数手动跟随,每跳重查可信表;
+ * - "manual" / "error" 原样交给 fetchImpl(插件自己再请求会重新过守卫);
+ * - 跨源跳转剥离敏感头;301/302 的 POST 与 303 改写为 GET 并移除 body/内容头;
+ * - 最多 MAX_GUARDED_REDIRECTS 跳。
+ */
+export async function guardedFetch(
+  rawUrl: string,
+  init: any,
+  opts: {
+    trustedHosts: string[];
+    signal?: AbortSignal;
+    fetchImpl: (url: string, init: any) => Promise<any>;
+  },
+): Promise<GuardedFetchResult> {
+  const baseInit = init || {};
+  const mode = baseInit.redirect ?? "follow";
+  if (mode !== "follow") {
+    const res = await opts.fetchImpl(rawUrl, { ...baseInit, signal: opts.signal ?? baseInit.signal });
+    return { blocked: false, res, finalUrl: rawUrl };
+  }
+  let url = rawUrl;
+  let method = String(baseInit.method || "GET").toUpperCase();
+  let body = baseInit.body;
+  let headers = baseInit.headers && typeof baseInit.headers === "object" && !Array.isArray(baseInit.headers)
+    ? { ...baseInit.headers }
+    : baseInit.headers;
+  for (let hop = 0; ; hop++) {
+    const res = await opts.fetchImpl(url, {
+      ...baseInit,
+      method,
+      body,
+      headers,
+      redirect: "manual",
+      signal: opts.signal ?? baseInit.signal,
+    });
+    const status = Number(res?.status || 0);
+    const location = isRedirectStatus(status) ? res.headers?.get?.("location") : null;
+    if (!location) return { blocked: false, res, finalUrl: url };
+    try { await res.body?.cancel?.(); } catch { /* ignore */ }
+    if (hop >= MAX_GUARDED_REDIRECTS) {
+      return { blocked: true, reason: `重定向次数超过上限(${MAX_GUARDED_REDIRECTS})` };
+    }
+    let nextUrl: string;
+    try {
+      nextUrl = new URL(String(location), url).toString();
+    } catch {
+      return { blocked: true, reason: "重定向 Location 非法" };
+    }
+    const g = await checkOutboundUrlAllowed(nextUrl, opts.trustedHosts);
+    if (!g.allowed) {
+      return { blocked: true, reason: `重定向目标 ${nextUrl} 不可访问(${g.reason || "内网/保留地址"})` };
+    }
+    if (status === 303 || ((status === 301 || status === 302) && method === "POST")) {
+      if (method !== "GET" && method !== "HEAD") {
+        method = "GET";
+        body = undefined;
+        headers = stripHeaders(headers, new Set(["content-type", "content-length", "content-encoding"]));
+      }
+    }
+    let crossOrigin = true;
+    try { crossOrigin = new URL(url).origin !== new URL(nextUrl).origin; } catch { /* keep strip */ }
+    if (crossOrigin) {
+      headers = stripHeaders(headers, new Set(["authorization", "cookie", "proxy-authorization"]));
+    }
+    url = nextUrl;
+  }
+}

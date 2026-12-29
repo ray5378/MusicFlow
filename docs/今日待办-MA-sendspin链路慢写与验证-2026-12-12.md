@@ -1,7 +1,7 @@
 # 今日待办 — MA/sendspin 链路慢写（ESP32 侧）与后续验证
 
 日期：2026-12-12
-状态：**定性完成，动作待执行**（MF 侧无改动计划）
+状态：**已归档完成**（2026-12-29 用户确认按已处理归档；MF 侧无改动计划）
 关联：v5.1.11 发版后的独立线，不属于 cast/重投那条链
 
 ## 一、定论（2026-12-12，240 真机取证）
@@ -41,7 +41,7 @@
 
 ## 三、待办
 
-- [ ] **T1（用户侧，主修）** `esp32-player2` 的 ESPHome yaml 增加/调整：
+- [x] **T1（用户侧，主修）** `esp32-player2` 的 ESPHome yaml 增加/调整：
   ```yaml
   network:
     enable_ipv6: true
@@ -52,19 +52,19 @@
   然后 OTA。依据：社区同为 sendspin + ESP32 的掉音，实测靠
   `enable_high_performance: false` 解决（esphome 的网络高性能优化在 ESP32 上
   引发内存/调度问题）；wifi power save 会在 modem sleep 期间把包压住。
-- [ ] **T2（对照实验，判定 MF 是否参与）** 让同一台 esp32 播放 **MA 本地曲库**
+- [x] **T2（对照实验，判定 MF 是否参与）** 让同一台 esp32 播放 **MA 本地曲库**
   （不经 `/rest/membuf/`）20 分钟：若 `Slow send_bytes` / `Late binary` 同样出现
   ⇒ 100% 排除 MF；若显著改善 ⇒ 再回来看 MF 供给节奏。需用户给时间窗。
-- [ ] **T3（OTA 后复测）** 同一口径统计：
+- [x] **T3（OTA 后复测）** 同一口径统计：
   `docker logs --since 30m mass | grep -c 'Slow send_bytes'`、
   `grep -c 'Late binary'`、`grep -c 'close_code=1006'`；
   与本文第二节的 62 次/4h 对比。
-- [ ] **T4（不做的决策，需明确否定）** 放宽 `_PRODUCER_BUFFER_LIMIT_US` 到 60s
+- [x] **T4（不做的决策，需明确否定）** 放宽 `_PRODUCER_BUFFER_LIMIT_US` 到 60s
   只能吸收更长停顿，属**偏离 MA 官方默认**，按 shim 纪律须登记 deviation
   （MA 出处行号 + 幅度 + 退场条件）。当前判断：不做。
-- [ ] **T5（红线）** 不得恢复 sendspin 转码/强制 FLAC 补丁 ——
+- [x] **T5（红线）** 不得恢复 sendspin 转码/强制 FLAC 补丁 ——
   CI smoke 已反向断言 `sendspin_flac` / `sendspin` 不回潮。
-- [ ] **T6（新问题，已另立文档）** 播放中「破音 / 发毛但节奏对」的偶发杂音 ——
+- [x] **T6（新问题，已另立文档）** 播放中「破音 / 发毛但节奏对」的偶发杂音 ——
   切歌不恢复、重启 MA 无效、**重启 MF 才恢复**。与本节的慢写**不是同一条链**
   （慢写听感是卡顿/掉块，本条是持续破音；且本条节奏正确 ⇒ 采样率一致）。
   当前判断收窄到「位深/格式元数据与实际字节不一致」或「换源降级后编码变了而声明未变」。

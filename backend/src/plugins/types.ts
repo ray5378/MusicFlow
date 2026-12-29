@@ -267,6 +267,11 @@ export interface PluginManifest {
   /** Declared permissions (see host.KNOWN_PERMISSIONS). Unknown perms are
    *  rejected at manifest-validation time. */
   permissions?: string[];
+  /** 运行时标注:权限/能力声明的权威来源。
+   *  "plugin.json" = 外置插件带 plugin.json 且与 index.js 校验一致;
+   *  "index.js" = 裸目录插件(未提供 plugin.json,页面须标注权限清单不完整)。
+   *  内置插件不设置该字段。 */
+  declaredIn?: "plugin.json" | "index.js";
   /** Metadata (for the admin UI / marketplace). All optional. */
   author?: string;
   homepage?: string;

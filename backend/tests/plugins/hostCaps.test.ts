@@ -2,7 +2,7 @@
 // the backend opens its SQLite DB at module-load time.
 import "../plugins/_env.js";
 
-import { describe, it, expect, afterAll } from "vitest";
+import { describe, it, expect, afterAll, beforeAll } from "vitest";
 import fs from "fs";
 import path from "path";
 import os from "os";
@@ -10,6 +10,16 @@ import { WebSocketServer } from "ws";
 import { makeFsApi, makeCommandApi, makeNetApi, makeWsApi, makeJsenvApi } from "../../src/plugins/discovery.js";
 import { loadSandboxedPlugin } from "../../src/plugins/sandbox.js";
 import type { SandboxHostEnv } from "../../src/plugins/sandbox.js";
+import { initDatabase } from "../../src/db/index.js";
+import { readFetchConfigOverride, saveFetchConfigOverride } from "../../src/services/fetch/configStore.js";
+
+/** 把本地回环目标加入「允许本项目访问的内网服务」，让出网守卫放行测试用 socket。 */
+function trustHosts(entries: string[]) {
+  const prev = readFetchConfigOverride();
+  const cur = Array.isArray(prev.ssrfTrustedHosts) ? prev.ssrfTrustedHosts : [];
+  saveFetchConfigOverride({ ...prev, ssrfTrustedHosts: [...new Set([...cur, ...entries])] });
+}
+beforeAll(() => { initDatabase(); });
 
 const TMP = path.join(os.tmpdir(), `mf-hostcaps-${Date.now()}`);
 fs.mkdirSync(TMP, { recursive: true });
@@ -115,6 +125,7 @@ describe("host.net(宿主实现)", () => {
     const a = await api.udpBind({ port: 0 });
     const b = await api.udpBind({ port: 0 });
     api.udpOnData(a.socketId, (d: any) => recv.push(d));
+    trustHosts([`127.0.0.1:${a.port}`]);
     await api.udpSend(b.socketId, Buffer.from("ping-42").toString("base64"), { address: "127.0.0.1", port: a.port });
     await new Promise((r) => setTimeout(r, 200));
     expect(recv.length).toBe(1);
@@ -133,6 +144,7 @@ describe("host.ws(宿主实现)", () => {
       ws.on("message", (m) => { got.push(String(m)); ws.send("echo:" + String(m)); });
     });
     try {
+      trustHosts([`127.0.0.1:${port}`]);
       const api = makeWsApi();
       const info = await api.connect(`ws://127.0.0.1:${port}`);
       const msgs: any[] = [];

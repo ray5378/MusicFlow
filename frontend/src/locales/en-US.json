@@ -1309,6 +1309,8 @@
       "capSep": ": ",
       "capList": "Capabilities",
       "permissionsTitle": "Permissions",
+      "noPluginJson": "No plugin.json",
+      "noPluginJsonHint": "This plugin directory has no plugin.json; permissions are read from index.js and the author/source is unknown. Please verify trust yourself.",
       "pluginTypeTitle": "Type: {type}",
       "saveConfig": "Save Config",
       "resetConfig": "Reset to Default",

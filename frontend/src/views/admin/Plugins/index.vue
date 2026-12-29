@@ -49,7 +49,9 @@
         <el-tag size="small" :type="typeTagColor(editing)" effect="light">{{ typeLabel(editing) }}</el-tag>
         <el-tag v-if="editing?.builtin" size="small" type="warning" effect="light">{{ t('admin.plugins.builtin') }}</el-tag>
         <el-tag v-else-if="editing" size="small" type="info" effect="light">{{ t('admin.plugins.external') }}</el-tag>
+        <el-tag v-if="manifestDeclaredIn(editing) === 'index.js'" size="small" type="danger" effect="light">{{ t('admin.plugins.noPluginJson') }}</el-tag>
       </div>
+      <p v-if="manifestDeclaredIn(editing) === 'index.js'" class="pd-hint">{{ t('admin.plugins.noPluginJsonHint') }}</p>
 
       <div class="pd-section">
         <h4>{{ t('admin.plugins.funcIntro') }}</h4>
@@ -964,6 +966,11 @@ function capabilityList(plugin: any): string[] {
 
 function permissionList(plugin: any): string[] {
   return parseManifest(plugin).permissions || [];
+}
+
+/** 声明来源:"index.js" = 裸目录插件(未提供 plugin.json)，页面须如实标注。 */
+function manifestDeclaredIn(plugin: any): string {
+  return parseManifest(plugin).declaredIn || "";
 }
 
 /** 平台标签:优先 manifest.platformLabels 的中文名,缺省回退 slug。 */

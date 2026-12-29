@@ -1309,6 +1309,8 @@
       "capSep": "：",
       "capList": "能力清单",
       "permissionsTitle": "权限",
+      "noPluginJson": "未提供 plugin.json",
+      "noPluginJsonHint": "该插件目录没有 plugin.json，权限清单取自 index.js，作者与来源未知，请自行确认是否信任。",
       "pluginTypeTitle": "类型: {type}",
       "saveConfig": "保存配置",
       "resetConfig": "恢复默认",

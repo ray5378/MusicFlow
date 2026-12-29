@@ -59,6 +59,14 @@ import { passesImportGate } from "../services/source/online/importGate.js";
 import { isSearchNegativeCached, markSearchNegative, clearSearchNegativeCache } from "../services/source/online/searchNegativeCache.js";
 import { createLogger, isBatchChildProcess } from "../utils/logger.js";
 import { isBackgroundTask } from "../utils/backgroundTaskContext.js";
+import { checkOutboundUrlAllowed, checkOutboundHostAllowed, guardedFetch } from "../utils/ssrf.js";
+import { currentFetchConfig } from "../services/fetch/configStore.js";
+import { derivePermissions } from "./permissionDerivation.js";
+import { checkManifestContract, effectivePermissions } from "./manifestConsistency.js";
+
+// 能力→权限推导表已下沉到 permissionDerivation.ts(与 manifestConsistency.ts 共用);
+// discovery 仍导出 derivePermissions 保持既有引用不变。
+export { derivePermissions };
 
 // 外置插件可用的类型/能力 = 单一清单(types.ts PLUGIN_TYPES / PLUGIN_CAPABILITIES)
 // 去掉「内置专用」项;一致性由 tests/plugins/manifestLists.test.ts 钉死。
@@ -68,52 +76,14 @@ const VALID_CAPS: readonly PluginCapability[] = PLUGIN_CAPABILITIES.filter(
 );
 const VALID_CONFIG_FIELD_TYPES = new Set<string>(CONFIG_FIELD_TYPES);
 
-// 能力 → 该能力实现「必然需要」的宿主权限。
-//
-// 根因修复(P0):外置插件若漏写 plugin.json 的 permissions(尤其 `net`),
-// 沙箱里所有走 host.http / host.net 的能力(搜索/歌词/封面/推荐…)会被权限
-// 门控静默拒绝 —— 表现为「音乐能播(streamUrl 是同步纯构造不碰网络)但歌词
-// 拿不到 / 测试连接 HTTP undefined / 无可用音源」。这里按 capabilities 推导
-// 出必需权限,与 plugin.json 声明的 permissions 取并集,**无论开发者是否手写
-// 对权限,平台都自动补齐**,根除整类「漏写 permissions 静默失效」问题。
-//
-// 映射依据(backend/src/plugins/sandbox.ts 的 hostAsync 调用点):
-//   host.http → net,host.storage → storage,host.fs → fs,host.command → command,
-//   host.net → net,host.ws → websocket,host.jsenv → jsenv,host.songs → songs:read,
-//   host.comm → inter-plugin。具体能力的 impl 内部会调用哪些 host.* 由插件决定,
-// 这里取「该能力可能用到」的最小权限集(网络型能力一律 net)。
-const CAP_PERMISSIONS: Record<string, string[]> = {
-  // qrLogin:扫码登录走 host.http 取/轮询平台二维码 + host.storage 存会话与绑定态。
-  qrLogin: ["net", "storage"],
-  // 源 / 在线能力:实现几乎都走 host.http 取数据 → net
-  search: ["net"],
-  playlistSearch: ["net"],  // searchPlaylists 走 host.http
-  songSearch: ["net"],      // searchSongs 走 host.http
-  artistSearch: ["net"],    // searchArtists 走 host.http
-  albumSearch: ["net"],     // searchAlbums 走 host.http
-  recommend: ["net"],
-  playlistSongs: ["net"],
-  stream: ["net"],          // 兜底流可能走 host.http;即使仅构造 URL,补 net 也无害
-  webRotation: [],          // 核心 purge 定时器触发,插件无需权限
-  autoMatch: ["net"],
-  lyricProvider: ["net"],   // searchLyrics 走 host.http
-  coverProvider: ["net"],   // searchCover 走 host.http
-  lyrics: ["net"],          // legacy source-lyrics
-  scrobbler: ["net"],       // onPlay/onScrobble 通常上报到外部服务
-  artistInfo: ["net"],      // fetchArtistInfo 走 host.http
-  playlistImport: ["net"],  // fetchPlaylist 走 host.http
-  // 文件型:解析上传的歌单文件需要 host.fs
-  playlistFile: ["fs"],
-  // 调度型:持久化候选池 / 重新拉取需要 storage,部分实现会联网
-  dailyPlaylist: ["storage", "net"],
-  localPlaylist: ["storage"],
-  playlistSync: ["storage", "net"],
-  playlistCleanup: ["playlists:read", "playlists:write"],
-  // 设备投射:发现/投送设备走网络
-  renderer: ["net"],
-};
-
-/** 按 capabilities 推导插件需要的权限集合(去重)。 */
+// 权限口径(开放第三方生态 = 用户自担信任、系统守边界):
+//   - plugin.json 是唯一授权契约(展示给用户看的清单即实际能用的权限);
+//   - index.js 的 capabilities 必须与 plugin.json 一致,permissions 不得超出
+//     plugin.json 声明 ∪ 能力推导权限 —— 越界在加载期拒绝(checkManifestContract);
+//   - 能力推导(derivePermissions,见 permissionDerivation.ts)仍自动补齐必需权限,
+//     解决「漏写 net 导致搜索/歌词静默失效」的 P0 问题;
+//   - 无 plugin.json 的裸目录插件允许加载,但 manifest.declaredIn = "index.js",
+//     插件页据实标注「未提供 plugin.json」。
 const log = createLogger("auto-match");
 
 // 宿主 HTTP 429 指标(2026-12-24):按 pluginId + host 聚合,供日志收敛/排查/测试读取。
@@ -155,14 +125,22 @@ function pluginLog(id: string): ReturnType<typeof createLogger> {
   if (!l) { l = createLogger(`PLUGIN:${id}`); pluginLogs.set(id, l); }
   return l;
 }
-export function derivePermissions(caps: string[] | undefined): string[] {
-  const out = new Set<string>();
-  for (const c of caps || []) {
-    for (const p of CAP_PERMISSIONS[c] || []) out.add(p);
+
+/** 插件出网守卫的信任表来源:「允许本项目访问的内网服务」= fetch.config.ssrfTrustedHosts。
+ *  与核心下载器共用同一份设置;读取失败/表未就绪按空表处理(从严,只放行公网)。
+ *  host.http / host.net / host.ws 三处统一用它,未授权内网一律拦截。 */
+function pluginTrustedHosts(): string[] {
+  try {
+    const cfg = currentFetchConfig();
+    return Array.isArray(cfg.ssrfTrustedHosts) ? cfg.ssrfTrustedHosts : [];
+  } catch {
+    return [];
   }
-  return [...out];
 }
 
+function outboundBlockedError(reason?: string): string {
+  return `插件出网被内网访问守卫拦截: ${reason || "目标地址不可访问"}`;
+}
 /** 已加载外置插件的沙箱实例(id → SandboxedPlugin),热重载/卸载时 dispose。 */
 export const pluginSandboxes = new Map<string, SandboxedPlugin>();
 
@@ -348,28 +326,32 @@ async function finishExternalLoad(
     const manifest: PluginManifest = sandbox.manifest;
     const expectedManifest = rec.expected;
     const appVersion = rec.appVersion;
+    // 权威契约:plugin.json 存在时,index.js 的 capabilities 必须一致、permissions
+    // 不得越界(否则「展示权限」失真)。越界直接拒绝加载,不做静默并集扩权。
+    if (expectedManifest) {
+      const contractErr = checkManifestContract(expectedManifest, manifest);
+      if (contractErr) {
+        sandbox.dispose();
+        log.warn(`[PLUGIN] 跳过外置插件 ${rec.id}: ${contractErr}`);
+        return false;
+      }
+    }
     // plugin.json 的 schedules 声明优先于 index.js(让外置插件无需改 index.js
     // 就能在 plugin.json 里声明定时开关能力)。index.js 未声明时用 plugin.json 的。
     if (manifest.schedules === undefined && expectedManifest?.schedules !== undefined) {
       manifest.schedules = expectedManifest.schedules;
     }
-    // P0 根因修复(权威来源 = index.js manifest.capabilities):无论 plugin.json
-    // 是否声明 permissions,凡声明了网络型能力的插件都自动获得 `net`(同理
-    // 文件型→fs、调度型→storage),与 plugin.json 声明权限、index.js 自身
-    // 声明的 permissions 三者取并集。彻底根除「漏写 permissions 静默失效」
-    // (测试连接 HTTP undefined / 歌词拿不到 / 无可用音源)整类问题。
-    // 沙箱 hasPerm 每次调用读 this.env.permissions 同一引用,此处修改即时生效。
-    const derived = derivePermissions(manifest.capabilities);
-    const merged = new Set<string>([...env.permissions, ...(manifest.permissions ?? []), ...derived]);
-    // 源插件按契约必然需要联网(source 的职责就是从远端取数据);
-    // 即使插件文件老旧、未声明 capabilities/permissions,也保证能联网,
-    // 兜住「HTTP undefined」整类静默失效(实测:net 未授权时 host.http 返回
-    // {ok:false,error} 无 status 字段 → 插件读 r.status 得 undefined)。
-    // 注意:仅补 net/storage/fs 这类最小必要权限,绝不动用 jsenv/command/*。
-    if (manifest.type === "source") merged.add("net");
-    const added = [...merged].filter((p) => !env.permissions.includes(p));
+    // 生效权限 = 权威声明 ∪ 能力推导(plugin.json 为唯一权威;裸目录以 index.js 为权威)。
+    // 展示清单(manifest.permissions)与沙箱实际 env.permissions 保持同一份值,
+    // 不并入 index.js 的额外声明 —— 「页面看到的权限」永远等于「实际能用的权限」。
+    const authority = expectedManifest ?? manifest;
+    const effective = effectivePermissions(authority);
+    env.permissions = effective;
+    manifest.permissions = effective;
+    manifest.declaredIn = expectedManifest ? "plugin.json" : "index.js";
+    if (Array.isArray(authority.capabilities)) manifest.capabilities = authority.capabilities;
+    const added = effective.filter((p) => !(authority.permissions ?? []).includes(p));
     if (added.length) {
-      env.permissions = [...merged];
       log.warn(`[PLUGIN] ${rec.id}: 按能力/类型推导自动补齐权限: ${added.join(",")}`);
     }
     const reason = validateManifest(manifest);
@@ -610,8 +592,12 @@ export function makeNetApi(): any {
     udpSend: async (socketId: string, data: string, addr?: any) => {
       const sock = udps.get(String(socketId));
       if (!sock) throw new Error("UDP socket 不存在");
+      const targetHost = String(addr?.address || "127.0.0.1");
+      const targetPort = Number(addr?.port) || 0;
+      const guard = await checkOutboundHostAllowed(targetHost, targetPort, pluginTrustedHosts());
+      if (!guard.allowed) throw new Error(outboundBlockedError(guard.reason));
       await new Promise((resolve, reject) => {
-        sock.send(Buffer.from(String(data), "base64"), Number(addr?.port) || 0, String(addr?.address || "127.0.0.1"), (err: any) => err ? reject(err) : resolve(null));
+        sock.send(Buffer.from(String(data), "base64"), targetPort, targetHost, (err: any) => err ? reject(err) : resolve(null));
       });
       return null;
     },
@@ -622,6 +608,8 @@ export function makeNetApi(): any {
     },
     udpOnData: (socketId: string, handler: (data: any) => void) => udpHooks.set(String(socketId), handler),
     tcpConnect: async (host: string, port: number, options?: any) => {
+      const guard = await checkOutboundHostAllowed(String(host), Number(port), pluginTrustedHosts());
+      if (!guard.allowed) throw new Error(outboundBlockedError(guard.reason));
       if (overLimit()) throw limitErr();
       return new Promise((resolve, reject) => {
         const sock = net.connect({ host: String(host), port: Number(port) });
@@ -687,6 +675,10 @@ export function makeWsApi(): any {
   const overLimit = () => sockets.size + pendingWs.size >= maxSockets;
   return {
     connect: async (url: string, options?: any) => {
+      const guard = await checkOutboundUrlAllowed(String(url), pluginTrustedHosts(), {
+        protocols: ["ws:", "wss:"],
+      });
+      if (!guard.allowed) throw new Error(outboundBlockedError(guard.reason));
       if (overLimit()) throw new Error(`沙箱限制:插件 WebSocket 数量已达上限(${maxSockets})`);
       return new Promise((resolve, reject) => {
         const ws = new WebSocket(String(url), options?.protocols, {
@@ -1206,6 +1198,12 @@ export async function discoverExternalPlugins(
       if (fs.existsSync(jsonPath)) {
         try { expectedManifest = JSON.parse(fs.readFileSync(jsonPath, "utf8")) as PluginManifest; } catch { /* ignore */ }
       }
+      // 归一 plugin.json 的权限展示口径 = 实际生效权限(声明 ∪ 能力推导),并标注来源。
+      // 懒加载首调前前端读的就是这份注册 manifest,必须与运行期 env.permissions 同源。
+      if (expectedManifest && typeof expectedManifest === "object") {
+        expectedManifest.permissions = effectivePermissions(expectedManifest);
+        expectedManifest.declaredIn = "plugin.json";
+      }
       // 版本预检:用 plugin.json 的 manifest 提前判定,不兼容则根本不必创建 QuickJS 沙箱。
       // 这是必须的——若等沙箱建好再 dispose,QuickJS JS_FreeRuntime 的 gc 断言
       // (list_empty(&rt->gc_obj_list))会以 abort 终止整个进程(实测崩溃,容器退出)。
@@ -1290,6 +1288,14 @@ export async function discoverExternalPlugins(
           const hostKey = host || "_default";
           const state = getHost429State(hostKey);
           const stat = http429Stat(id, hostKey);
+          // 内网访问守卫(与核心下载器同一份「允许本项目访问的内网服务」):
+          // 公网放行;内网/回环/保留地址只有命中可信 IP:端口才放行。必须在发起
+          // 网络请求前做(DNS 解析后判定),否则被挟持插件可借 host.http 扫内网。
+          const guard = await checkOutboundUrlAllowed(urlStr, pluginTrustedHosts());
+          if (!guard.allowed) {
+            log.warn(`[PLUGIN] ${id} host.http 被内网访问守卫拦截: ${urlStr} (${guard.reason})`);
+            return { ok: false, status: 0, headers: {}, body: "", error: outboundBlockedError(guard.reason) };
+          }
           if (state.until > Date.now()) {
             // 冷却期:直接快速失败,不打上游(避免每个调用点都去撞 429 再退避)。
             stat.cooldownFastFails++;
@@ -1316,7 +1322,18 @@ export async function discoverExternalPlugins(
             }
             const { timeout: _t, ...rest } = init || {};
             // 走系统「网络代理」(启用时),与内置插件 host.http 一致;未配置则直连。
-            const res = await proxyFetch(urlStr, { ...rest, signal: AbortSignal.timeout(timeout) });
+            // 手动跟随重定向并逐跳复查内网守卫(Node fetch 默认自动跟随会绕过出网守卫)。
+            const signal = AbortSignal.timeout(timeout);
+            const outcome = await guardedFetch(urlStr, rest, {
+              trustedHosts: pluginTrustedHosts(),
+              signal,
+              fetchImpl: (u, i) => proxyFetch(u, i),
+            });
+            if (outcome.blocked) {
+              log.warn(`[PLUGIN] ${id} host.http 重定向被内网访问守卫拦截: ${outcome.reason}`);
+              return { ok: false, status: 0, headers: {}, body: "", error: outboundBlockedError(outcome.reason) };
+            }
+            const res = outcome.res;
             if (res.status === 429) {
               // 429:按 host 维度指数退避;响应仍按原样回给插件(ok:false,status:429)。只记状态转移日志。
               state.strikes += 1;

@@ -25,7 +25,16 @@ import { runAsBackgroundTask } from "../../src/utils/backgroundTaskContext.js";
 import netMod from "net";
 import { WebSocketServer } from "ws";
 import { getPlugin, registerPlugin, unregisterPlugin } from "../../src/plugins/registry.js";
+import { readFetchConfigOverride, saveFetchConfigOverride } from "../../src/services/fetch/configStore.js";
 import { TMP_DATA_DIR } from "./_env.js";
+
+/** 把目标（IP:端口）追加进「允许本项目访问的内网服务」：与真实设置在同一个 store，
+ *  让 host.http / host.net / host.ws 的内网访问守卫放行测试用的本地/固定地址。 */
+function trustHosts(entries: string[]) {
+  const prev = readFetchConfigOverride();
+  const cur = Array.isArray(prev.ssrfTrustedHosts) ? prev.ssrfTrustedHosts : [];
+  saveFetchConfigOverride({ ...prev, ssrfTrustedHosts: [...new Set([...cur, ...entries])] });
+}
 
 // 共享句柄:mock 工厂被提升到 import 之前,只能通过 vi.hoisted 拿到。
 const H = vi.hoisted(() => ({
@@ -88,10 +97,14 @@ function writePlugin(dir: string, body: string, json?: any) {
   if (json) fs.writeFileSync(path.join(dir, "plugin.json"), JSON.stringify(json), "utf8");
 }
 
-const KIT_JS = `globalThis.__mfPlugin = {
-  manifest: ${JSON.stringify(MANIFEST)},
+function kitJs(manifest: any): string {
+  return `globalThis.__mfPlugin = {
+  manifest: ${JSON.stringify(manifest)},
   create() { return { runDailyJob: async () => "ok" }; },
 };`;
+}
+
+const KIT_JS = kitJs(MANIFEST);
 
 /** 满足 host.http 用到的 headers.get / headers.forEach。 */
 function fakeHeaders(entries: Record<string, string> = {}): any {
@@ -133,6 +146,14 @@ beforeAll(async () => {
   initDatabase();
   process.env.APP_VERSION = APP;
   H.bgMatch = async () => null;
+  // 插件出网守卫测试用固定可信 IP:端口(host.http 的 5 个假 host 场景)。
+  trustHosts([
+    "192.168.10.240:18180",
+    "192.168.10.240:18181",
+    "192.168.10.240:18182",
+    "192.168.10.240:18183",
+    "192.168.10.240:18184",
+  ]);
 
   if (!db.select().from(users).where(eq(users.username, "b29-admin")).get()) {
     db.insert(users).values({
@@ -682,13 +703,13 @@ describe("host.http(代理转发与 20MB 体积护栏)", () => {
 
   it("正常响应原样透传 ok/status/headers/body", async () => {
     H.proxy = async () => fakeResponse({ status: 201, body: "hello" });
-    const r: any = await http()("http://x/a", { method: "GET" });
+    const r: any = await http()("http://192.168.10.240:18180/a", { method: "GET" });
     expect(r).toMatchObject({ ok: true, status: 201, body: "hello" });
   });
 
   it("headers 原样透给插件(插件靠 content-type 区分 json/text)", async () => {
     H.proxy = async () => ({ ok: true, status: 200, headers: fakeHeaders({ "content-type": "application/json" }), text: async () => "{}" });
-    const r: any = await http()("http://x/a");
+    const r: any = await http()("http://192.168.10.240:18180/a");
     expect(r.headers["content-type"]).toBe("application/json");
   });
 
@@ -699,7 +720,7 @@ describe("host.http(代理转发与 20MB 体积护栏)", () => {
       onText: () => { textCalls++; },
       body: "x".repeat(MAX_BODY + 1),
     });
-    const r: any = await http()("http://x/big", { timeout: 5 });
+    const r: any = await http()("http://192.168.10.240:18180/big", { timeout: 5 });
     expect(r).toMatchObject({ ok: false, status: 0, body: "" });
     expect(String(r.error)).toMatch(/响应过大/);
     expect(textCalls).toBe(0); // 关键:正文根本没被读
@@ -707,20 +728,20 @@ describe("host.http(代理转发与 20MB 体积护栏)", () => {
 
   it("无 content-length 但 body 超 20MB:读完发现超限也拒绝", async () => {
     H.proxy = async () => fakeResponse({ body: "x".repeat(MAX_BODY + 1) });
-    const r: any = await http()("http://x/big2");
+    const r: any = await http()("http://192.168.10.240:18180/big2");
     expect(r).toMatchObject({ ok: false, status: 0 });
     expect(String(r.error)).toMatch(/响应过大/);
   });
 
   it("恰好 20MB 放行(边界不误伤正常大歌单)", async () => {
     H.proxy = async () => fakeResponse({ len: MAX_BODY, body: "y".repeat(MAX_BODY) });
-    const r: any = await http()("http://x/fine");
+    const r: any = await http()("http://192.168.10.240:18180/fine");
     expect(r).toMatchObject({ ok: true, status: 200 });
   });
 
   it("代理层抛错/超时一律收敛为 {ok:false,status:0,error},不给插件抛异常", async () => {
     H.proxy = async () => { throw new Error("ECONNREFUSED"); };
-    const r: any = await http()("http://x/dead");
+    const r: any = await http()("http://192.168.10.240:18180/dead");
     expect(r).toMatchObject({ ok: false, status: 0 });
     expect(String(r.error)).toMatch(/ECONNREFUSED/);
   });
@@ -728,7 +749,7 @@ describe("host.http(代理转发与 20MB 体积护栏)", () => {
   it("init.timeout 只用于超时,绝不漏进转发给代理的查询参数", async () => {
     let seen: any = null;
     H.proxy = async (_url: string, init: any) => { seen = init; return fakeResponse({ body: "" }); };
-    await http()("http://x/t", { timeout: 1234, method: "POST" });
+    await http()("http://192.168.10.240:18180/t", { timeout: 1234, method: "POST" });
     expect(seen).toBeTruthy();
     expect(seen.timeout).toBeUndefined();
     expect(seen.method).toBe("POST");
@@ -808,7 +829,8 @@ describe("discoverExternalPlugins 跳过路径", () => {
     const id = "derive-kit";
     // dailyPlaylist 需要 storage+net,但 permissions 里只写了 songs:read
     const json = { ...MANIFEST, id, name: "Derive Kit", permissions: ["songs:read"] };
-    writePlugin(path.join(root, id), KIT_JS.replace(PLUG_ID, id), json);
+    // index.js 的 manifest 必须与 plugin.json 契约一致(以 plugin.json 为权威)。
+    writePlugin(path.join(root, id), kitJs(json), json);
     expect(await discoverExternalPlugins(APP, root)).toBe(1);
     const env: any = (pluginSandboxes.get(id) as any)?.env;
     expect(env?.permissions).toContain("net");
@@ -821,15 +843,13 @@ describe("discoverExternalPlugins 跳过路径", () => {
     const idA = "idem-full";
     const idB = "idem-bare";
     // ① 显式写全 net/storage
-    writePlugin(path.join(root, idA), KIT_JS.replace(PLUG_ID, idA), {
-      ...MANIFEST, id: idA, name: "Idem Full", permissions: ["net", "storage"],
-    });
+    const jsonA = { ...MANIFEST, id: idA, name: "Idem Full", permissions: ["net", "storage"] };
+    writePlugin(path.join(root, idA), kitJs(jsonA), jsonA);
     await discoverExternalPlugins(APP, root);
     const permsA: string[] = (pluginSandboxes.get(idA) as any)?.env?.permissions ?? [];
     // ② 一个都不写,全靠 dailyPlaylist 推导
-    writePlugin(path.join(root, idB), KIT_JS.replace(PLUG_ID, idB), {
-      ...MANIFEST, id: idB, name: "Idem Bare", permissions: [],
-    });
+    const jsonB = { ...MANIFEST, id: idB, name: "Idem Bare", permissions: [] };
+    writePlugin(path.join(root, idB), kitJs(jsonB), jsonB);
     await discoverExternalPlugins(APP, root);
     const permsB: string[] = (pluginSandboxes.get(idB) as any)?.env?.permissions ?? [];
     console.log("[b29] perms(写全) =", permsA.join(","), "| perms(漏写) =", permsB.join(","));
@@ -1022,6 +1042,7 @@ describe("makeNetApi(本机 UDP/TCP,收发均为 base64 字符串)", () => {
     const got: any[] = [];
     api.udpOnData(b.socketId, (d) => got.push(d));
     const payload = Buffer.from("ping").toString("base64"); // cGluZw==
+    trustHosts([`127.0.0.1:${b.port}`]);
     await api.udpSend(a.socketId, payload, { address: "127.0.0.1", port: b.port });
     await sleep(150);
     expect(got).toHaveLength(1);
@@ -1037,6 +1058,7 @@ describe("makeNetApi(本机 UDP/TCP,收发均为 base64 字符串)", () => {
     const got: any[] = [];
     api.udpOnData(b.socketId, (d) => got.push(d));
     const raw = Buffer.from([0xff, 0xfe, 0x00, 0x41]);
+    trustHosts([`127.0.0.1:${b.port}`]);
     await api.udpSend(a.socketId, raw.toString("base64"), { address: "127.0.0.1", port: b.port });
     await sleep(150);
     expect(got).toHaveLength(1);
@@ -1050,6 +1072,7 @@ describe("makeNetApi(本机 UDP/TCP,收发均为 base64 字符串)", () => {
     const b = await api.udpBind({ port: 0, address: "127.0.0.1" });
     const got: any[] = [];
     api.udpOnData(b.socketId, (d) => got.push(d));
+    trustHosts([`127.0.0.1:${b.port}`]);
     await api.udpSend(a.socketId, Buffer.from("ping").toString("base64"), { address: "127.0.0.1", port: b.port });
     await api.udpSend(a.socketId, Buffer.from("中文标题", "utf8").toString("base64"), { address: "127.0.0.1", port: b.port });
     await sleep(200);
@@ -1067,6 +1090,7 @@ describe("makeNetApi(本机 UDP/TCP,收发均为 base64 字符串)", () => {
     const server = netMod.createServer((s) => { s.on("data", (d) => s.write(d)); });
     await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
     const port = (server.address() as any).port;
+    trustHosts([`127.0.0.1:${port}`]);
 
     const c: any = await api.tcpConnect("127.0.0.1", port, { timeout: 3000 });
     expect(c.remoteAddr).toBe(`127.0.0.1:${port}`);
@@ -1084,6 +1108,7 @@ describe("makeNetApi(本机 UDP/TCP,收发均为 base64 字符串)", () => {
     const server = netMod.createServer((s) => { s.on("data", (d) => s.write(d)); });
     await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
     const port = (server.address() as any).port;
+    trustHosts([`127.0.0.1:${port}`]);
     const c: any = await api.tcpConnect("127.0.0.1", port, { timeout: 3000 });
     const got: any[] = [];
     api.tcpOnData(c.socketId, (d) => got.push(d));
@@ -1106,6 +1131,7 @@ describe("makeNetApi(本机 UDP/TCP,收发均为 base64 字符串)", () => {
     await new Promise<void>((r) => dead.listen(0, "127.0.0.1", r));
     const port = (dead.address() as any).port;
     await dead.close();
+    trustHosts([`127.0.0.1:${port}`]);
     await expect(api.tcpConnect("127.0.0.1", port, { timeout: 1000 })).rejects.toThrow();
   });
 
@@ -1131,6 +1157,7 @@ describe("makeWsApi(回环 WebSocket 服务)", () => {
     wss.on("connection", (ws: any) => { ws.on("message", (m: any) => ws.send(String(m).toUpperCase())); });
     await new Promise<void>((r) => wss.on("listening", r));
     url = `ws://127.0.0.1:${(wss.address() as any).port}`;
+    trustHosts([`127.0.0.1:${(wss.address() as any).port}`]);
   });
 
   afterAll(() => { try { wss.close(); } catch { /* ignore */ } });
@@ -1276,7 +1303,7 @@ describe("host.http 429 退避/告警与超时细分(F4)", () => {
       proxyCalls += 1;
       return fakeResponse({ status: 429, ok: false, body: "too many" });
     };
-    const first: any = await http("https://api.example.com/v1/track", { method: "GET" });
+    const first: any = await http("http://192.168.10.240:18180/v1/track", { method: "GET" });
     expect(first).toMatchObject({ ok: false, status: 429 });
     expect(proxyCalls).toBe(1);
     // 2026-12-22:限流只写日志,不再写 plugin_notices(不在打开 MF 时弹窗;表未创建也算无行)
@@ -1287,7 +1314,7 @@ describe("host.http 429 退避/告警与超时细分(F4)", () => {
     expect(row).toBeUndefined();
 
     // 冷却期内再次请求:不再打上游,直接快速失败(429)
-    const second: any = await http("https://api.example.com/other", { method: "GET" });
+    const second: any = await http("http://192.168.10.240:18180/other", { method: "GET" });
     expect(second).toMatchObject({ ok: false, status: 429 });
     expect(String(second.error)).toMatch(/冷却/);
     expect(proxyCalls).toBe(1);
@@ -1295,7 +1322,7 @@ describe("host.http 429 退避/告警与超时细分(F4)", () => {
     // 退避结束 + 上游恢复 → 成功响应清零退避
     await new Promise((r) => setTimeout(r, 350));
     H.proxy = async () => { proxyCalls += 1; return fakeResponse({ status: 200, body: "ok" }); };
-    const third: any = await http("https://api.example.com/v1/track", { method: "GET" });
+    const third: any = await http("http://192.168.10.240:18180/v1/track", { method: "GET" });
     expect(third).toMatchObject({ ok: true, status: 200, body: "ok" });
     expect(proxyCalls).toBe(2);
     const noticeTable2 = sqlite.prepare("SELECT 1 AS x FROM sqlite_master WHERE type = 'table' AND name = 'plugin_notices'").get();
@@ -1316,9 +1343,9 @@ describe("host.http 429 退避/告警与超时细分(F4)", () => {
     const t0 = Date.now();
     // 并发发 3 个请求:必须串行,第 2/3 个各至少等一个间隔,总耗时 ≥ 2 个间隔
     await Promise.all([
-      http("https://api.example.com/a", { method: "GET" }),
-      http("https://api.example.com/b", { method: "GET" }),
-      http("https://api.example.com/c", { method: "GET" }),
+      http("http://192.168.10.240:18180/a", { method: "GET" }),
+      http("http://192.168.10.240:18180/b", { method: "GET" }),
+      http("http://192.168.10.240:18180/c", { method: "GET" }),
     ]);
     const elapsed = Date.now() - t0;
     // 定时器与 Date.now 存在 1~2ms 抖动；留 10ms 容差仍能证明串行节流生效。
@@ -1343,28 +1370,28 @@ describe("host.http 429 退避/告警与超时细分(F4)", () => {
     const calls: string[] = [];
     H.proxy = async (url: string) => {
       calls.push(url);
-      if (url.includes("a.example")) return fakeResponse({ status: 429, ok: false, body: "too many" });
+      if (url.includes(":18181/")) return fakeResponse({ status: 429, ok: false, body: "too many" });
       return fakeResponse({ status: 200, body: "ok" });
     };
-    const a1: any = await http("https://a.example/1", { method: "GET" });
+    const a1: any = await http("http://192.168.10.240:18181/1", { method: "GET" });
     expect(a1.status).toBe(429);
     // 其它 host 不受 A 冷却影响,正常打上游
-    const b1: any = await http("https://b.example/1", { method: "GET" });
+    const b1: any = await http("http://192.168.10.240:18182/1", { method: "GET" });
     expect(b1).toMatchObject({ ok: true, status: 200 });
     // b 的成功不能清掉 A 的冷却:再次请求 A 应快速失败,不打上游
-    const a2: any = await http("https://a.example/2", { method: "GET" });
+    const a2: any = await http("http://192.168.10.240:18181/2", { method: "GET" });
     expect(a2.status).toBe(429);
     expect(String(a2.error)).toMatch(/冷却/);
-    expect(calls.filter((u) => u.includes("a.example")).length).toBe(1);
-    const sa = getPluginHttp429Stats().find((s) => s.pluginId === id && s.host === "a.example");
+    expect(calls.filter((u) => u.includes(":18181/")).length).toBe(1);
+    const sa = getPluginHttp429Stats().find((s) => s.pluginId === id && s.host === "192.168.10.240:18181");
     expect(sa?.rateLimited).toBe(1);
     expect(sa?.cooldownFastFails).toBeGreaterThanOrEqual(1);
     // 冷却到期后 A 成功 → 只清 A 的退避,后续可正常请求
     await new Promise((r) => setTimeout(r, 120));
     H.proxy = async () => fakeResponse({ status: 200, body: "ok" });
-    const a3: any = await http("https://a.example/3", { method: "GET" });
+    const a3: any = await http("http://192.168.10.240:18181/3", { method: "GET" });
     expect(a3).toMatchObject({ ok: true, status: 200 });
-    const saAfter = getPluginHttp429Stats().find((s) => s.pluginId === id && s.host === "a.example");
+    const saAfter = getPluginHttp429Stats().find((s) => s.pluginId === id && s.host === "192.168.10.240:18181");
     expect(saAfter?.recovered).toBe(1);
     expect(saAfter?.strikes).toBe(0);
   });
@@ -1387,17 +1414,17 @@ describe("host.http 429 退避/告警与超时细分(F4)", () => {
     const t0 = Date.now();
     await runAsBackgroundTask("auto-match", () =>
       Promise.all([
-        http("https://bg.example/a", { method: "GET" }),
-        http("https://bg.example/b", { method: "GET" }),
-        http("https://bg.example/c", { method: "GET" }),
+        http("http://192.168.10.240:18183/a", { method: "GET" }),
+        http("http://192.168.10.240:18183/b", { method: "GET" }),
+        http("http://192.168.10.240:18183/c", { method: "GET" }),
       ]),
     );
     expect(Date.now() - t0).toBeGreaterThanOrEqual(90);
     const t1 = Date.now();
     await Promise.all([
-      http("https://fg.example/a", { method: "GET" }),
-      http("https://fg.example/b", { method: "GET" }),
-      http("https://fg.example/c", { method: "GET" }),
+      http("http://192.168.10.240:18184/a", { method: "GET" }),
+      http("http://192.168.10.240:18184/b", { method: "GET" }),
+      http("http://192.168.10.240:18184/c", { method: "GET" }),
     ]);
     expect(Date.now() - t1).toBeLessThan(100);
   });
@@ -1412,13 +1439,13 @@ describe("host.http 429 退避/告警与超时细分(F4)", () => {
     H.proxy = async () => fakeResponse({ status: 200, body: "{}" });
     const spy = vi.spyOn(AbortSignal, "timeout");
     try {
-      await http("https://api.example.com/music/search?k=1", { timeout: 30000 });
+      await http("http://192.168.10.240:18180/music/search?k=1", { timeout: 30000 });
       expect(spy).toHaveBeenLastCalledWith(12000);
-      await http("https://api.example.com/music/search?k=1");
+      await http("http://192.168.10.240:18180/music/search?k=1");
       expect(spy).toHaveBeenLastCalledWith(10000);
-      await http("https://api.example.com/playlist/all");
+      await http("http://192.168.10.240:18180/playlist/all");
       expect(spy).toHaveBeenLastCalledWith(20000);
-      await http("https://api.example.com/playlist/all", { timeout: 5000 });
+      await http("http://192.168.10.240:18180/playlist/all", { timeout: 5000 });
       expect(spy).toHaveBeenLastCalledWith(5000);
     } finally {
       spy.mockRestore();

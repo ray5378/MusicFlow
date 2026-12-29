@@ -12,7 +12,7 @@
 //
 // 📌 TODO（能力化，终局形态）：最终应由聚合源插件经新 capability 直接声明
 //   「extra → 档位」映射（核心经 `services/pluginAccess` 门面调用），本字典降级为
-//   内置兜底。该改动要同步 `plugins/types.ts` / `plugins/discovery.ts` /
+//   内置兜底。（2026-12-29 评估：暂挂起，按需再排，TODO 保留）该改动要同步 `plugins/types.ts` / `plugins/discovery.ts` /
 //   `plugins/sandbox.ts` / 插件仓 `check.mjs` **四处**并联动插件版本发布，故本批
 //   先完成「平台知识与核心解耦」这一步，对外函数签名保持稳定。
 //

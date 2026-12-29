@@ -2,10 +2,20 @@
 // dispose 联动释放。每个用例通过 env 调小上限(工厂调用时读取)并用独立实例,互不干扰。
 import "../plugins/_env.js";
 
-import { describe, it, expect, afterEach } from "vitest";
+import { describe, it, expect, afterEach, beforeAll } from "vitest";
 import { WebSocketServer } from "ws";
 import { makeCommandApi, makeNetApi, makeWsApi, makeJsenvApi } from "../../src/plugins/discovery.js";
 import { loadSandboxedPlugin, type SandboxHostEnv } from "../../src/plugins/sandbox.js";
+import { initDatabase } from "../../src/db/index.js";
+import { readFetchConfigOverride, saveFetchConfigOverride } from "../../src/services/fetch/configStore.js";
+
+/** 把本地回环目标加入「允许本项目访问的内网服务」，让出网守卫放行测试用 socket。 */
+function trustHosts(entries: string[]) {
+  const prev = readFetchConfigOverride();
+  const cur = Array.isArray(prev.ssrfTrustedHosts) ? prev.ssrfTrustedHosts : [];
+  saveFetchConfigOverride({ ...prev, ssrfTrustedHosts: [...new Set([...cur, ...entries])] });
+}
+beforeAll(() => { initDatabase(); });
 
 const ENV_KEYS = ["MF_MAX_JSENV_ENVS", "MF_MAX_PLUGIN_PROCS", "MF_MAX_PLUGIN_SOCKETS"] as const;
 const saved: Partial<Record<(typeof ENV_KEYS)[number], string | undefined>> = {};
@@ -81,6 +91,7 @@ describe("资源治理:host.command 常驻进程/并发命令上限与 dispose �
 describe("资源治理:host.net socket 上限与 dispose 关闭", () => {
   it("达到 MF_MAX_PLUGIN_SOCKETS 后 udpBind/tcpConnect 明确拒绝;dispose 清理全部并释放名额", async () => {
     process.env.MF_MAX_PLUGIN_SOCKETS = "1";
+    trustHosts(["127.0.0.1:1"]);
     const api = makeNetApi();
     const a: any = await api.udpBind({ port: 0, address: "127.0.0.1" });
     await expect(api.udpBind({ port: 0, address: "127.0.0.1" })).rejects.toThrow(/网络 socket 数量已达上限\(1\)/);
@@ -100,6 +111,7 @@ describe("资源治理:host.ws 连接上限与 dispose 终止", () => {
     const wss = new WebSocketServer({ host: "127.0.0.1", port: 0 });
     await new Promise<void>((r) => wss.on("listening", r));
     const url = `ws://127.0.0.1:${(wss.address() as any).port}`;
+    trustHosts([`127.0.0.1:${(wss.address() as any).port}`]);
     const api = makeWsApi();
     try {
       const c: any = await api.connect(url, { timeout: 2000 });
