@@ -415,7 +415,7 @@ function showTestResponse(data: any, mode = "") {
   testMode.value = mode;
   testError.value = data?.error || (data?.ok === false ? t("notify.fail") : "");
   testDetails.value = data?.details || [];
-  testMessage.value = data?.payload?.message || "";
+  testMessage.value = data?.sentMessage || data?.payload?.message || "";
   const rs = Array.isArray(data?.results) ? data.results : (data?.result ? [data.result] : []);
   testResults.value = rs.map((r: any) => ({
     url: r?.request?.url || r?.url || "",

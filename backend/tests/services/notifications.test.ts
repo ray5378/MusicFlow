@@ -11,6 +11,7 @@ import {
   createNotifyHook,
   deleteNotifyHook,
   detectNotifyType,
+  formatNotifyMessage,
   getNotifyHook,
   isHomeAssistantWebhook,
   isWecomBotUrl,
@@ -43,6 +44,7 @@ interface TestServer {
 }
 
 const servers: TestServer[] = [];
+const PREFIX = "MusicFlow通知：";
 
 async function startServer(opts: { status?: number; hang?: boolean; responseBody?: string } = {}): Promise<TestServer> {
   const bodies: string[] = [];
@@ -176,7 +178,7 @@ describe("HTTP 发送与投递记录", () => {
     enqueueMonitorPayload(hook, payload);
     for (let i = 0; i < 200 && listNotifyDeliveries(hook.id).length < 1; i++) await new Promise<void>((r) => setImmediate(r));
     expect(srv.count).toBe(1);
-    expect(srv.bodies[0]).toBe("音源插件 go-music-dl 异常");
+    expect(srv.bodies[0]).toBe(PREFIX + "音源插件 go-music-dl 异常");
     expect(srv.contentTypes[0]).toContain("text/plain");
     const d = listNotifyDeliveries(hook.id, 20);
     expect(d[0].category).toBe("source_plugin");
@@ -197,8 +199,8 @@ describe("HTTP 发送与投递记录", () => {
     for (let i = 0; i < 400 && listNotifyDeliveries(hook.id).length < 2; i++) await new Promise<void>((r) => setImmediate(r));
     expect(badSrv.count).toBe(1);
     expect(okSrv.count).toBe(1);
-    expect(okSrv.bodies[0]).toBe("媒体源 天翼云盘 连接失败");
-    expect(badSrv.bodies[0]).toBe("媒体源 天翼云盘 连接失败");
+    expect(okSrv.bodies[0]).toBe(PREFIX + "媒体源 天翼云盘 连接失败");
+    expect(badSrv.bodies[0]).toBe(PREFIX + "媒体源 天翼云盘 连接失败");
     const ds = listNotifyDeliveries(hook.id, 20);
     expect(ds).toHaveLength(2);
     const okDelivery = ds.find((d) => d.url === okSrv.url);
@@ -247,14 +249,14 @@ describe("逐对象测试连接两种传参", () => {
     expect(r.results?.[0].ok).toBe(true);
     expect(r.results?.[1].ok).toBe(false);
     expect(r.results?.[1].statusCode).toBe(500);
-    expect(a.bodies[0]).toBe("MA 后端 测试");
-    expect(b.bodies[0]).toBe("MA 后端 测试");
+    expect(a.bodies[0]).toBe(PREFIX + "MA 后端 测试");
+    expect(b.bodies[0]).toBe(PREFIX + "MA 后端 测试");
     expect(a.count).toBe(1);
     expect(b.count).toBe(1);
     const sim = await testMonitorTarget({ hookId: hook.id, targetId: "ma:backend", simulate: "error" });
     expect(sim.results).toHaveLength(2);
     expect(sim.payload?.message).toBe("MA 后端 断开");
-    expect(a.bodies[1]).toBe("MA 后端 断开");
+    expect(a.bodies[1]).toBe(PREFIX + "MA 后端 断开");
   });
 });
 
@@ -404,7 +406,7 @@ describe("通知类型与企业微信群机器人", () => {
     const r = await postWecomBotText(okSrv.url, "MA 后端 断开\n第二行");
     expect(r.ok).toBe(true);
     expect(r.request.headers["Content-Type"]).toContain("application/json");
-    expect(JSON.parse(okSrv.bodies[0])).toEqual({ msgtype: "text", text: { content: "MA 后端 断开 第二行" } });
+    expect(JSON.parse(okSrv.bodies[0])).toEqual({ msgtype: "text", text: { content: PREFIX + "MA 后端 断开 第二行" } });
 
     const errSrv = await startServer({ responseBody: WECOM_ERR });
     const bad = await postWecomBotText(errSrv.url, "MA 后端 断开");
@@ -430,9 +432,9 @@ describe("通知类型与企业微信群机器人", () => {
     for (let i = 0; i < 300 && (listNotifyDeliveries(whHook.id).length < 1 || listNotifyDeliveries(wcHook.id).length < 1); i++) {
       await new Promise<void>((r) => setImmediate(r));
     }
-    expect(wh.bodies[0]).toBe(msg);
+    expect(wh.bodies[0]).toBe(PREFIX + msg);
     expect(wh.contentTypes[0]).toContain("text/plain");
-    expect(JSON.parse(wc.bodies[0])).toEqual({ msgtype: "text", text: { content: msg } });
+    expect(JSON.parse(wc.bodies[0])).toEqual({ msgtype: "text", text: { content: PREFIX + msg } });
     expect(wc.contentTypes[0]).toContain("application/json");
     expect(listNotifyDeliveries(wcHook.id)[0].ok).toBe(true);
     expect(listNotifyDeliveries(wcHook.id)[0].url).toBe(wc.url);
@@ -454,12 +456,23 @@ describe("通知类型与企业微信群机器人", () => {
     expect(temp.ok).toBe(true);
     expect(temp.detected?.type).toBe("wecom_bot");
     expect(temp.detected?.homeAssistant).toBe(false);
-    expect(JSON.parse(okSrv.bodies[0])).toEqual({ msgtype: "text", text: { content: "MA 后端 测试" } });
+    expect(temp.sentMessage).toBe(PREFIX + "MA 后端 测试");
+    expect(JSON.parse(okSrv.bodies[0])).toEqual({ msgtype: "text", text: { content: PREFIX + "MA 后端 测试" } });
     const sim = await testMonitorTarget({ hookId: hook.id, targetId: "ma:backend", simulate: "error" });
     expect(sim.ok).toBe(false);
-    expect(JSON.parse(errSrv.bodies[1])).toEqual({ msgtype: "text", text: { content: "MA 后端 断开" } });
+    expect(sim.sentMessage).toBe(PREFIX + "MA 后端 断开");
+    expect(JSON.parse(errSrv.bodies[1])).toEqual({ msgtype: "text", text: { content: PREFIX + "MA 后端 断开" } });
     const wr = await sendToHook({ type: "webhook", headers: {}, ignoreTls: false }, okSrv.url, "同一句");
     expect(wr.ok).toBe(true);
-    expect(okSrv.bodies[1]).toBe("同一句");
+    expect(okSrv.bodies[1]).toBe(PREFIX + "同一句");
+  });
+});
+
+describe("统一应用身份前缀", () => {
+  it("所有对外报文均带 MusicFlow通知：前缀，幂等且单行", () => {
+    expect(formatNotifyMessage("媒体源 天翼云盘 已恢复")).toBe("MusicFlow通知：媒体源 天翼云盘 已恢复");
+    expect(formatNotifyMessage("MusicFlow通知：MA 后端 断开")).toBe("MusicFlow通知：MA 后端 断开");
+    expect(formatNotifyMessage("MA 后端\n断开")).toBe("MusicFlow通知：MA 后端 断开");
+    expect(formatNotifyMessage("")).toBe("MusicFlow通知：");
   });
 });

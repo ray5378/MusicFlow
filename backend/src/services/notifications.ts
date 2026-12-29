@@ -2,7 +2,8 @@
 // 2026-12-28 按「通知与监控」任务文档重写:MA-Only 设备监控,不再 ping 设备 IP,
 // 不再使用旧 device_unavailable / device_recovered 口径。
 // 2026-12-29 增加通知类型(type: webhook / wecom_bot):所有类型共用同一句纯文本
-//   payload.message,由 sendToHook 按类型分派报文格式,保证在不同接收端一样可读。
+//   payload.message,由 sendToHook 按类型分派报文格式,保证在不同接收端一样可读;
+//   所有实际发出的报文统一加「MusicFlow通知：」前缀标明应用身份。
 //   - 每条通知可开启「接收运行监控告警」(默认关闭)并订阅若干监控对象;
 //   - 每条通知支持多个通知地址(urls_json),名称/请求头/忽略证书/开关/订阅对象共用;
 //   - webhook 发纯文本单行短句(text/plain);wecom_bot 发 JSON msgtype:text,
@@ -419,6 +420,16 @@ export function buildMonitorPayload(
   };
 }
 
+/** 所有对外通知统一携带的应用身份前缀。 */
+export const NOTIFY_MESSAGE_PREFIX = "MusicFlow通知：";
+
+/** 统一报文文案：单行纯文本 + 应用身份前缀（幂等，不重复加前缀）。 */
+export function formatNotifyMessage(message: unknown): string {
+  const body = String(message ?? "").replace(/[\r\n]+/g, " ").trim();
+  if (!body) return NOTIFY_MESSAGE_PREFIX;
+  return body.startsWith(NOTIFY_MESSAGE_PREFIX) ? body : `${NOTIFY_MESSAGE_PREFIX}${body}`;
+}
+
 /** 统一 POST 发送原始报文，返回完整请求/响应/错误信息。 */
 function postNotifyRaw(
   url: string,
@@ -510,8 +521,7 @@ export function postNotifyText(
   ignoreTls: boolean,
   timeoutMs = SEND_TIMEOUT_MS,
 ): Promise<SendResult> {
-  const body = String(message ?? "").replace(/[\r\n]+/g, " ").trim();
-  return postNotifyRaw(url, headers, body, ignoreTls, timeoutMs);
+  return postNotifyRaw(url, headers, formatNotifyMessage(message), ignoreTls, timeoutMs);
 }
 
 /** POST 企业微信群机器人 JSON 报文(msgtype:text),严格校验 errcode===0。 */
@@ -521,8 +531,7 @@ export async function postWecomBotText(
   ignoreTls = false,
   timeoutMs = SEND_TIMEOUT_MS,
 ): Promise<SendResult> {
-  const content = String(message ?? "").replace(/[\r\n]+/g, " ").trim();
-  const body = JSON.stringify({ msgtype: "text", text: { content } });
+  const body = JSON.stringify({ msgtype: "text", text: { content: formatNotifyMessage(message) } });
   const r = await postNotifyRaw(url, { "Content-Type": "application/json; charset=utf-8" }, body, ignoreTls, timeoutMs);
   if (!r.ok) return r;
   let parsed: any = null;
@@ -540,7 +549,7 @@ export async function postWecomBotText(
   return r;
 }
 
-/** 按通知类型统一分派发送:所有类型共用同一句 message 纯文本。 */
+/** 按通知类型统一分派发送:所有类型共用同一句带身份前缀的纯文本。 */
 export function sendToHook(
   hook: Pick<NotifyHook, "type" | "headers" | "ignoreTls">,
   url: string,
@@ -640,6 +649,8 @@ export interface MonitorTestRequest {
 export interface MonitorTestResponse {
   ok: boolean;
   payload?: MonitorPayload;
+  /** 真正对外发送的带应用身份前缀的报文文本。 */
+  sentMessage?: string;
   /** 逐地址发送结果(与请求 urls 顺序一致)。 */
   results?: SendResult[];
   /** 首个地址的发送结果(兼容字段)。 */
@@ -802,7 +813,7 @@ export async function testMonitorTarget(input: MonitorTestRequest): Promise<Moni
   const results = await sendPayloadToUrls(hook, payload);
   const ok = results.every((r) => r.ok);
   log.info(`[notify] 测试发送: target=${targetId} urls=${results.length} ok=${ok} results=${results.map((r) => `${r.request.url}:${r.ok ? "ok" : (r.errorCode || r.statusCode)}`).join(",")}`);
-  return { ok, payload, results, result: results[0], details, detected };
+  return { ok, payload, sentMessage: formatNotifyMessage(payload.message), results, result: results[0], details, detected };
 }
 
 function simulatedNameOf(targetId: string, category: MonitorCategory): string {
@@ -874,5 +885,5 @@ async function simulateMonitorTarget(
   const results = await sendPayloadToUrls(hook, payload);
   const ok = results.every((r) => r.ok);
   log.info(`[notify] 模拟信号发送: target=${targetId} simulate=${simulate} urls=${results.length} ok=${ok} results=${results.map((r) => `${r.request.url}:${r.ok ? "ok" : (r.errorCode || r.statusCode)}`).join(",")}`);
-  return { ok, payload, results, result: results[0], details, detected };
+  return { ok, payload, sentMessage: formatNotifyMessage(payload.message), results, result: results[0], details, detected };
 }
