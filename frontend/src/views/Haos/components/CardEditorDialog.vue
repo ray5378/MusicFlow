@@ -19,7 +19,7 @@
           :model-value="draft.title ?? ''"
           :placeholder="t('haos.editor.titlePlaceholder')"
           maxlength="100"
-          @update:model-value="(v) => setDraftTitle(String(v))"
+          @update:model-value="(v: string) => setDraftTitle(String(v))"
         />
       </div>
 
@@ -58,7 +58,7 @@
                 :model-value="rowNames[id] ?? ''"
                 :placeholder="t('haos.editor.namePlaceholder')"
                 maxlength="100"
-                @update:model-value="(v) => (rowNames[id] = String(v))"
+                @update:model-value="(v: string) => (rowNames[id] = String(v))"
               />
             </label>
             <label class="haos-editor__field">
@@ -84,7 +84,7 @@
                   :model-value="store.getEntityOverride(id)?.name ?? ''"
                   :placeholder="t('haos.editor.namePlaceholder')"
                   maxlength="100"
-                  @update:model-value="(v) => onEntityOverrideName(id, String(v))"
+                  @update:model-value="(v: string) => onEntityOverrideName(id, String(v))"
                 />
               </label>
               <label class="haos-editor__field">
