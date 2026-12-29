@@ -350,7 +350,7 @@ describe("模拟成功/失败信号", () => {
 describe("通知类型与企业微信群机器人", () => {
   const WECOM_OK = JSON.stringify({ errcode: 0, errmsg: "ok" });
   const WECOM_ERR = JSON.stringify({ errcode: 40008, errmsg: "invalid msgtype" });
-  const WECOM_URL = "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=0f3832d4-1bb9-4472-aa42-42850eaa9f54";
+  const WECOM_URL = "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=test_placeholder";
 
   it("类型识别与校验", () => {
     expect(isWecomBotUrl(WECOM_URL)).toBe(true);
