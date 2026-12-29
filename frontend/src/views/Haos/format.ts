@@ -15,8 +15,12 @@ const SIMPLE_ON_OFF_DOMAINS = new Set([
   "light",
 ]);
 
+/**
+ * 仅 `unavailable` 视为不可用(灰显/禁用控件)。
+ * `unknown` 只是状态未知(如 button.* 域的正常状态),实体仍可操作,不能因此禁用按钮/开关。
+ */
 export function isEntityUnavailable(entity: HaEntity): boolean {
-  return entity.state === "unavailable" || entity.state === "unknown";
+  return entity.state === "unavailable";
 }
 
 export function isEntityActive(entity: HaEntity): boolean {
@@ -27,6 +31,7 @@ export function isEntityActive(entity: HaEntity): boolean {
 /** 状态着色语义:on(高亮/琥珀) / off(灰) / unavailable(灰显) / 传感器按 device_class。 */
 export function stateTone(entity: HaEntity): string {
   if (isEntityUnavailable(entity)) return "unavailable";
+  if (entity.state === "unknown") return "neutral";
   if (entity.domain === "sensor" || entity.domain === "binary_sensor") {
     const dc = typeof entity.attributes?.device_class === "string" ? entity.attributes.device_class : "";
     if (dc === "temperature") return "temperature";

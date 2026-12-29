@@ -452,7 +452,8 @@
       "entityUnavailable": "实体不可用",
       "actionFailed": "操作失败",
       "lock": "锁定",
-      "unlock": "解锁"
+      "unlock": "解锁",
+      "noAction": "该实体不支持按钮操作"
     },
     "picker": {
       "entityTitle": "选择实体",

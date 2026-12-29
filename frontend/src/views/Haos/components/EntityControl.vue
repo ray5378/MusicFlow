@@ -6,7 +6,7 @@
         :model-value="isOn"
         :disabled="disabled || busy"
         :loading="busy && pendingKind === 'toggle'"
-        @change="run('toggle', undefined, 'toggle')"
+        @update:model-value="onToggle"
       />
       <span class="haos-ctl-hint" v-if="disabled">{{ disabledReason }}</span>
     </div>
@@ -236,7 +236,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, ref, watch } from "vue";
+import { computed, onBeforeUnmount, ref, watch } from "vue";
 import { useI18n } from "vue-i18n";
 import { isEntityUnavailable } from "../format";
 import { RGB_PRESETS, getEntityCapabilities } from "../entityControl";
@@ -257,7 +257,21 @@ const pendingKind = ref("");
 
 const attrs = computed<Record<string, any>>(() => props.entity.attributes || {});
 const isLightOn = computed(() => props.entity.domain === "light" && props.entity.state === "on");
-const isOn = computed(() => props.entity.state === "on");
+
+// 开关乐观状态:点击即切换视觉,等 WS 推送/动作失败/超时后回退到实体真实状态。
+const optimisticOn = ref<boolean | null>(null);
+let optimisticTimer: ReturnType<typeof setTimeout> | null = null;
+const isOn = computed(() => (optimisticOn.value !== null ? optimisticOn.value : props.entity.state === "on"));
+
+function clearOptimisticOn(): void {
+  if (optimisticTimer) {
+    clearTimeout(optimisticTimer);
+    optimisticTimer = null;
+  }
+  optimisticOn.value = null;
+}
+watch(() => props.entity.state, clearOptimisticOn);
+onBeforeUnmount(clearOptimisticOn);
 const isMediaPlaying = computed(() => props.entity.state === "playing");
 const isMuted = computed(() => !!attrs.value.is_volume_muted);
 const tempUnit = computed(() => (typeof attrs.value.unit_of_measurement === "string" ? attrs.value.unit_of_measurement : "°C"));
@@ -337,16 +351,29 @@ function toNumber(v: unknown): number {
   return Number(v);
 }
 
-async function run(action: string, value?: unknown, kind = "act"): Promise<void> {
-  if (disabled.value || busy.value) return;
+async function run(action: string, value?: unknown, kind = "act"): Promise<boolean> {
+  if (disabled.value || busy.value) return false;
   busy.value = true;
   pendingKind.value = kind;
   try {
-    await store.runAction(props.entity.entity_id, action, value);
+    return await store.runAction(props.entity.entity_id, action, value);
   } finally {
     busy.value = false;
     pendingKind.value = "";
   }
+}
+
+async function onToggle(next: unknown): Promise<void> {
+  if (disabled.value || busy.value) return;
+  const want = !!next;
+  if (optimisticTimer) clearTimeout(optimisticTimer);
+  optimisticOn.value = want;
+  // 若实体状态长时间未被 WS 推送变更(如不反映状态的虚拟实体),超时回退到真实状态
+  optimisticTimer = setTimeout(() => {
+    if (optimisticOn.value !== null) clearOptimisticOn();
+  }, 3000);
+  const ok = await run("toggle", undefined, "toggle");
+  if (!ok) clearOptimisticOn();
 }
 
 function onBrightnessInput(v: unknown) {

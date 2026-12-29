@@ -1,6 +1,13 @@
 <template>
   <div class="haos-card haos-button" :class="['haos-tone--' + tone, { 'is-disabled': disabled }]">
-    <button type="button" class="haos-button__btn" :disabled="disabled || busy" @click="onPress">
+    <button
+      type="button"
+      class="haos-button__btn"
+      :class="{ 'is-pressed': pressed }"
+      :disabled="disabled || busy"
+      :title="hint"
+      @click="onPress"
+    >
       <span class="haos-button__icon">
         <HaosIcon :name="icon" :size="38" />
       </span>
@@ -11,7 +18,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, ref } from "vue";
+import { computed, onBeforeUnmount, ref } from "vue";
 import { useI18n } from "vue-i18n";
 import HaosIcon from "./HaosIcon.vue";
 import { normalizeIconRef, resolveEntityIcon, resolveEntityName } from "../iconMap";
@@ -24,6 +31,12 @@ const props = defineProps<{ card: HaosCard }>();
 const { t } = useI18n();
 const store = useHaosStore();
 const busy = ref(false);
+// 按钮类实体(button.*)状态恒为 unknown/无状态变化,点击后给短暂按下反馈
+const pressed = ref(false);
+let pressedTimer: ReturnType<typeof setTimeout> | null = null;
+onBeforeUnmount(() => {
+  if (pressedTimer) clearTimeout(pressedTimer);
+});
 
 const entityId = computed(() => props.card.entities?.[0] ?? "");
 const entity = computed(() => (entityId.value ? store.entities[entityId.value] : undefined));
@@ -46,15 +59,28 @@ const icon = computed(() => {
 
 const tone = computed(() => (entity.value ? stateTone(entity.value) : "unavailable"));
 const stateText = computed(() => (entity.value ? formatStateText(entity.value, t) : t("haos.state.unavailable")));
-const disabled = computed(() => !store.status.connected || !entity.value || isEntityUnavailable(entity.value));
+const action = computed(() => (entity.value ? getPrimaryAction(entity.value) : null));
+const disabled = computed(() => !store.status.connected || !entity.value || isEntityUnavailable(entity.value) || !action.value);
+const hint = computed(() => {
+  if (!store.status.connected) return t("haos.control.notConnected");
+  if (entity.value && isEntityUnavailable(entity.value)) return t("haos.control.entityUnavailable");
+  if (entity.value && !action.value) return t("haos.control.noAction");
+  return undefined;
+});
 
 async function onPress(): Promise<void> {
-  if (!entity.value || disabled.value || busy.value) return;
-  const action = getPrimaryAction(entity.value);
-  if (!action) return;
+  if (!entity.value || disabled.value || busy.value || !action.value) return;
   busy.value = true;
   try {
-    await store.runAction(entity.value.entity_id, action);
+    const ok = await store.runAction(entity.value.entity_id, action.value);
+    if (ok) {
+      pressed.value = true;
+      if (pressedTimer) clearTimeout(pressedTimer);
+      pressedTimer = setTimeout(() => {
+        pressed.value = false;
+        pressedTimer = null;
+      }, 600);
+    }
   } finally {
     busy.value = false;
   }
@@ -89,6 +115,13 @@ async function onPress(): Promise<void> {
 }
 .haos-button__btn:active:not(:disabled) {
   transform: scale(0.98);
+}
+.haos-button__btn.is-pressed {
+  background: var(--mf-fill-2);
+}
+.haos-button__btn.is-pressed .haos-button__icon {
+  background: var(--mf-blue-soft);
+  color: var(--fnos-blue);
 }
 .haos-button__btn:disabled {
   cursor: not-allowed;

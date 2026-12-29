@@ -452,7 +452,8 @@
       "entityUnavailable": "Entity unavailable",
       "actionFailed": "Operation failed",
       "lock": "Lock",
-      "unlock": "Unlock"
+      "unlock": "Unlock",
+      "noAction": "This entity has no button action"
     },
     "picker": {
       "entityTitle": "Select entity",

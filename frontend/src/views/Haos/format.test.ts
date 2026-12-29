@@ -23,7 +23,9 @@ function entity(partial: Partial<HaEntity> & { entity_id: string }): HaEntity {
 describe("haos format", () => {
   it("isEntityUnavailable / isEntityActive", () => {
     expect(isEntityUnavailable(entity({ entity_id: "light.a", state: "unavailable" }))).toBe(true);
-    expect(isEntityUnavailable(entity({ entity_id: "light.a", state: "unknown" }))).toBe(true);
+    // unknown 仅表示状态未知(button.* 域常态),不应禁用控件
+    expect(isEntityUnavailable(entity({ entity_id: "light.a", state: "unknown" }))).toBe(false);
+    expect(isEntityUnavailable(entity({ entity_id: "button.a", state: "unknown" }))).toBe(false);
     expect(isEntityUnavailable(entity({ entity_id: "light.a", state: "on" }))).toBe(false);
     expect(isEntityActive(entity({ entity_id: "light.a", state: "on" }))).toBe(true);
     expect(isEntityActive(entity({ entity_id: "lock.a", state: "locked" }))).toBe(true);
@@ -45,7 +47,7 @@ describe("haos format", () => {
     expect(stateTone(entity({ entity_id: "lock.a", state: "locked" }))).toBe("on");
     expect(stateTone(entity({ entity_id: "media_player.a", state: "playing" }))).toBe("on");
     expect(stateTone(entity({ entity_id: "media_player.a", state: "idle" }))).toBe("neutral");
-    expect(stateTone(entity({ entity_id: "scene.a", state: "unknown" }))).toBe("unavailable");
+    expect(stateTone(entity({ entity_id: "scene.a", state: "unknown" }))).toBe("neutral");
   });
 
   it("formatStateText 处理不可用/单位/binary_sensor/媒体/温度/人物", () => {

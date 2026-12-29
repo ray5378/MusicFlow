@@ -213,7 +213,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from "vue";
+import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref } from "vue";
 import { onBeforeRouteLeave, useRouter } from "vue-router";
 import { ElMessage, ElMessageBox } from "element-plus";
 import { useI18n } from "vue-i18n";
@@ -473,23 +473,53 @@ async function deleteView(): Promise<void> {
   store.activeViewId = store.dashboard.views[0]?.id ?? "";
 }
 
-onMounted(async () => {
+// ----- 页面生命周期(主布局 keep-alive 缓存复用:返回时不会重新 onMounted) -----
+let pageActive = false;
+let entering: Promise<void> | null = null;
+
+function enterPage(): void {
   if (!canUse.value) {
     void router.replace("/");
     return;
   }
-  await store.load();
-  if (!store.loadError) store.connectSocket();
-  else ElMessage.error(store.loadError);
+  if (entering) return;
+  entering = (async () => {
+    if (!store.loaded) {
+      await store.load();
+      if (store.loadError) ElMessage.error(store.loadError);
+    } else {
+      // 从其他页面返回:刷新状态并重新建立 /ws/haos 实时通道
+      await store.refreshStatus();
+    }
+    if (pageActive && !store.loadError) store.connectSocket();
+  })().finally(() => {
+    entering = null;
+  });
+}
+
+onMounted(() => {
+  pageActive = true;
+  enterPage();
+});
+
+onActivated(() => {
+  pageActive = true;
+  enterPage();
+});
+
+// 离开页面即断开实时通道(保留编辑态与仪表板内存状态),返回时由 onActivated 重连
+onDeactivated(() => {
+  pageActive = false;
+  store.disconnectSocket();
 });
 
 onBeforeRouteLeave(async () => {
   await store.flushSave();
-  store.teardown();
 });
 
 onBeforeUnmount(() => {
-  store.disconnectSocket();
+  pageActive = false;
+  store.teardown();
 });
 </script>
 
