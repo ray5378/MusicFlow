@@ -14,7 +14,7 @@ import {
 } from "./api";
 import { SaveQueue, type SaveState } from "./saveQueue";
 import { cleanOverride } from "./iconMap";
-import { nextViewId } from "./iconWall";
+import { createSection, nextViewId } from "./iconWall";
 import type {
   HaArea,
   HaEntity,
@@ -22,6 +22,7 @@ import type {
   HaosDashboard,
   HaosEntityOverride,
   HaosRowOverride,
+  HaosSection,
   HaosStatus,
   HaosView,
   HaosWsMessage,
@@ -48,32 +49,58 @@ function cloneDashboard(d: HaosDashboard): HaosDashboard {
   return JSON.parse(JSON.stringify(d ?? { views: [] })) as HaosDashboard;
 }
 
+function normalizeCard(c: any): HaosCard | null {
+  if (!c || typeof c !== "object" || typeof c.id !== "string" || typeof c.type !== "string") return null;
+  if (c.type === "grid") {
+    // 网格卡片:整体一张卡片,内部只保留 tile/button 子卡片(对齐 HA grid card + 只收 1×1 小按钮)
+    const cards: HaosCard[] = [];
+    for (const child of Array.isArray(c.cards) ? c.cards : []) {
+      const nc = normalizeCard(child);
+      if (nc && (nc.type === "tile" || nc.type === "button")) cards.push(nc);
+    }
+    return {
+      id: c.id,
+      type: "grid",
+      ...(Number.isInteger(c.columns) && c.columns >= 1 && c.columns <= 12 ? { columns: c.columns } : {}),
+      ...(typeof c.square === "boolean" ? { square: c.square } : {}),
+      cards,
+    };
+  }
+  return {
+    id: c.id,
+    type: c.type,
+    ...(typeof c.title === "string" ? { title: c.title } : {}),
+    ...(typeof c.icon === "string" ? { icon: c.icon } : {}),
+    ...(Array.isArray(c.entities) ? { entities: c.entities.filter((x: unknown) => typeof x === "string") } : {}),
+    ...(c.rows && typeof c.rows === "object" ? { rows: { ...c.rows } } : {}),
+    ...(typeof c.showName === "boolean" ? { showName: c.showName } : {}),
+    ...(typeof c.showState === "boolean" ? { showState: c.showState } : {}),
+    ...(typeof c.showIcon === "boolean" ? { showIcon: c.showIcon } : {}),
+    ...(Number.isInteger(c.iconHeight) && c.iconHeight >= 28 && c.iconHeight <= 64 ? { iconHeight: c.iconHeight } : {}),
+    ...(typeof c.color === "string" ? { color: c.color } : {}),
+  };
+}
+
 function normalizeDashboard(raw: any): HaosDashboard {
   const out: HaosDashboard = { views: [], entityOverrides: {} };
   const views = Array.isArray(raw?.views) ? raw.views : [];
   for (const v of views) {
     if (!v || typeof v !== "object" || typeof v.id !== "string") continue;
-    const cards: HaosCard[] = [];
-    for (const c of Array.isArray(v.cards) ? v.cards : []) {
-      if (!c || typeof c !== "object" || typeof c.id !== "string") continue;
-      cards.push({
-        id: c.id,
-        type: c.type,
-        ...(typeof c.title === "string" ? { title: c.title } : {}),
-        ...(typeof c.icon === "string" ? { icon: c.icon } : {}),
-        ...(Array.isArray(c.entities) ? { entities: c.entities.filter((x: unknown) => typeof x === "string") } : {}),
-        ...(c.rows && typeof c.rows === "object" ? { rows: { ...c.rows } } : {}),
-        ...(typeof c.showName === "boolean" ? { showName: c.showName } : {}),
-        ...(typeof c.showState === "boolean" ? { showState: c.showState } : {}),
-        ...(typeof c.showIcon === "boolean" ? { showIcon: c.showIcon } : {}),
-        ...(Number.isInteger(c.iconHeight) && c.iconHeight >= 28 && c.iconHeight <= 64 ? { iconHeight: c.iconHeight } : {}),
-        ...(typeof c.color === "string" ? { color: c.color } : {}),
-      });
+    // 视图 = 匿名分区列表(无标题;不对旧扁平 cards 结构做迁移)
+    const sections: HaosSection[] = [];
+    for (const s of Array.isArray(v.sections) ? v.sections : []) {
+      if (!s || typeof s !== "object" || typeof s.id !== "string") continue;
+      const cards: HaosCard[] = [];
+      for (const c of Array.isArray(s.cards) ? s.cards : []) {
+        const nc = normalizeCard(c);
+        if (nc) cards.push(nc);
+      }
+      sections.push({ id: s.id, cards });
     }
     out.views.push({
       id: v.id,
       title: typeof v.title === "string" ? v.title : "",
-      cards,
+      sections,
       ...(v.columns === null || (Number.isInteger(v.columns) && v.columns >= 1 && v.columns <= 12) ? { columns: v.columns } : {}),
     });
   }
@@ -175,8 +202,11 @@ export const useHaosStore = defineStore("haos", () => {
     if (!dashboard.value.views.length) {
       dashboard.value = {
         ...dashboard.value,
-        views: [{ id: nextViewId([]), title: "", cards: [] }],
+        views: [{ id: nextViewId([]), title: "", sections: [createSection()] }],
       };
+    }
+    for (const v of dashboard.value.views) {
+      if (!Array.isArray(v.sections) || !v.sections.length) v.sections = [createSection()];
     }
     if (!dashboard.value.views.some((v) => v.id === activeViewId.value)) {
       activeViewId.value = dashboard.value.views[0]?.id ?? "";

@@ -60,14 +60,16 @@ export interface HaosSnapshot {
 /** HA 服务表:domain -> serviceName -> 服务定义(仅用于校验服务是否存在)。 */
 export type HaServicesMap = Record<string, Record<string, any>>;
 
-/** 仪表板卡片类型(首批 5 种,与任务文档 D7 一致)。 */
-export type HaosCardType = "tile" | "entities" | "heading" | "button" | "camera";
+/** 仪表板卡片类型(分区级独立卡片 tile/entities/heading/button/camera + 网格卡片 grid)。 */
+export type HaosCardType = "tile" | "entities" | "heading" | "button" | "camera" | "grid";
 
-export const HAOS_CARD_TYPES: readonly HaosCardType[] = ["tile", "entities", "heading", "button", "camera"];
+export const HAOS_CARD_TYPES: readonly HaosCardType[] = ["tile", "entities", "heading", "button", "camera", "grid"];
+/** 网格卡片内部允许的子卡片类型:只收 1×1 小按钮(tile/button),摄像头/媒体播放器等占多行多列的卡片不能放进去。 */
+export const HAOS_GRID_CHILD_TYPES: readonly HaosCardType[] = ["tile", "button"];
 export const HAOS_ENTITY_ID_RE = /^[a-z0-9_]+\.[a-z0-9_]+$/;
 export const HAOS_MDI_ICON_RE = /^mdi:[a-z0-9-]+$/;
 
-/** 图标墙列数范围(对齐 HA 12 列网格;缺省/null = 自动按容器宽度推导,自由网格已删除 D49)。 */
+/** 图标墙/网格卡片列数范围(对齐 HA 12 列网格;视图缺省/null = 自动按容器宽度推导)。 */
 export const HAOS_ICON_WALL_MIN_COLUMNS = 1;
 export const HAOS_ICON_WALL_MAX_COLUMNS = 12;
 

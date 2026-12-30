@@ -51,12 +51,29 @@ const validDashboard = {
     {
       id: "v_1",
       title: "总览",
-      cards: [
-        { id: "c_tile", type: "tile", title: "客厅灯", icon: "mdi:lightbulb", entities: ["light.living_room"], rows: { "light.living_room": { name: "主灯", icon: "mdi:ceiling-light" } } },
-        { id: "c_list", type: "entities", title: "开关", entities: ["switch.a", "switch.b"], rows: {} },
-        { id: "c_head", type: "heading", title: "客厅" },
-        { id: "c_btn", type: "button", entities: ["scene.movie"] },
-        { id: "c_cam", type: "camera", entities: ["camera.front"] },
+      columns: 4,
+      sections: [
+        {
+          id: "s_1",
+          cards: [
+            { id: "c_tile", type: "tile", title: "客厅灯", icon: "mdi:lightbulb", entities: ["light.living_room"], rows: { "light.living_room": { name: "主灯", icon: "mdi:ceiling-light" } } },
+            { id: "c_list", type: "entities", title: "开关", entities: ["switch.a", "switch.b"], rows: {} },
+            { id: "c_head", type: "heading", title: "客厅" },
+            { id: "c_btn", type: "button", entities: ["scene.movie"] },
+            { id: "c_cam", type: "camera", entities: ["camera.front"] },
+            {
+              id: "c_grid",
+              type: "grid",
+              columns: 3,
+              square: true,
+              cards: [
+                { id: "k_tile", type: "tile", entities: ["switch.a"], showName: true, color: "amber" },
+                { id: "k_btn", type: "button", entities: ["scene.movie"], showState: true },
+              ],
+            },
+          ],
+        },
+        { id: "s_2", cards: [] },
       ],
     },
   ],
@@ -100,7 +117,7 @@ describe("validateHaosDashboard", () => {
     expect(validateHaosDashboard(null)).toMatch(/必须是对象/);
     expect(validateHaosDashboard({ views: "x" })).toMatch(/views 必须是数组/);
     expect(validateHaosDashboard({ views: [], extra: 1 })).toMatch(/未知字段/);
-    const withCard = (card: any, viewExtra: any = {}) => ({ views: [{ id: "v", title: "", cards: [card], ...viewExtra }] });
+    const withCard = (card: any, viewExtra: any = {}) => ({ views: [{ id: "v", title: "", sections: [{ id: "s", cards: [card] }], ...viewExtra }] });
     expect(validateHaosDashboard(withCard({ id: "c", type: "nope" }))).toMatch(/type/);
     // 自由网格已删除(D49):x/y/w/h 不再接受(旧前端字段/旧数据写入被拒)
     expect(validateHaosDashboard(withCard({ id: "c", type: "heading", x: 0, y: 0, w: 1, h: 1 }))).toMatch(/未知字段/);
@@ -111,42 +128,117 @@ describe("validateHaosDashboard", () => {
     expect(validateHaosDashboard(withCard({ id: "c", type: "entities", entities: ["bad id"] }))).toMatch(/entity_id/);
     expect(validateHaosDashboard(withCard({ id: "c", type: "heading", entities: ["light.a"] }))).toMatch(/heading/);
     expect(validateHaosDashboard(withCard({ id: "c", type: "tile", entities: ["light.a"], unknown: 1 }))).toMatch(/未知字段/);
-    expect(validateHaosDashboard({ views: [{ id: "v1", title: "", cards: [] }, { id: "v1", title: "", cards: [] }] })).toMatch(/重复/);
+    expect(validateHaosDashboard({ views: [{ id: "v1", title: "", sections: [] }, { id: "v1", title: "", sections: [] }] })).toMatch(/重复/);
     expect(validateHaosDashboard({ views: [], entityOverrides: { "bad": { name: "x" } } })).toMatch(/entity_id/);
     expect(validateHaosDashboard({ views: [], entityOverrides: { "light.a": { foo: 1 } } })).toMatch(/未知字段/);
   });
+
+  it("视图/分区结构:接受 sections,拒绝旧扁平 cards、分区带标题字段、非法分区与重复 id", () => {
+    const v = (view: any) => ({ views: [{ id: "v", title: "", ...view }] });
+    // 旧扁平结构(无 sections)被拒:views[].cards 是未知字段(D55)
+    expect(validateHaosDashboard(v({ cards: [] }))).toMatch(/未知字段/);
+    expect(validateHaosDashboard(v({ cards: [{ id: "c", type: "tile", entities: ["switch.a"] }] }))).toMatch(/未知字段/);
+    // 分区无标题:title 字段被拒
+    expect(validateHaosDashboard({ views: [{ id: "v", title: "", sections: [{ id: "s", title: "客厅", cards: [] }] }] })).toMatch(/未知字段/);
+    // sections 必须是数组,空 sections 合法
+    expect(validateHaosDashboard(v({}))).toMatch(/sections 必须是数组/);
+    expect(validateHaosDashboard(v({ sections: [] }))).toBeNull();
+    expect(validateHaosDashboard(v({ sections: [{ id: "s", cards: [] }] }))).toBeNull();
+    // 分区 id 必填/格式/唯一
+    expect(validateHaosDashboard(v({ sections: [{ id: "s 1", cards: [] }] }))).toMatch(/id 只能包含/);
+    expect(validateHaosDashboard(v({ sections: [{ cards: [] }] }))).toMatch(/必填/);
+    expect(validateHaosDashboard(v({ sections: [{ id: "s", cards: [] }, { id: "s", cards: [] }] }))).toMatch(/重复/);
+    // 跨分区卡片 id 在视图内唯一
+    expect(
+      validateHaosDashboard(v({
+        sections: [
+          { id: "s1", cards: [{ id: "c1", type: "tile", entities: ["switch.a"] }] },
+          { id: "s2", cards: [{ id: "c1", type: "tile", entities: ["switch.b"] }] },
+        ],
+      })),
+    ).toMatch(/视图内重复/);
+    // 分区 cards 必须是数组
+    expect(validateHaosDashboard(v({ sections: [{ id: "s", cards: "x" }] }))).toMatch(/cards 必须是数组/);
+  });
+
+  it("网格卡片 grid:只收 tile/button 子卡片(1×1),拒绝摄像头/entities/heading/嵌套/实体", () => {
+    const grid = (extra: any) => ({ views: [{ id: "v", title: "", sections: [{ id: "s", cards: [{ id: "g", type: "grid", ...extra }] }] }] });
+    const child = (extra: any) => ({ id: "k", type: "tile", entities: ["switch.a"], ...extra });
+    // 合法:columns/square/cards 可缺省;可空 cards;子卡片仅 tile/button
+    expect(validateHaosDashboard(grid({}))).toBeNull();
+    expect(validateHaosDashboard(grid({ cards: [] }))).toBeNull();
+    expect(validateHaosDashboard(grid({ columns: 3, square: true, cards: [child({}), { id: "k2", type: "button", entities: ["scene.x"] }] }))).toBeNull();
+    expect(validateHaosDashboard(grid({ columns: 12, square: false }))).toBeNull();
+    // 拒绝多行多列/容器卡片放进网格卡片
+    expect(validateHaosDashboard(grid({ cards: [{ id: "k", type: "camera", entities: ["camera.front"] }] }))).toMatch(/网格卡片内只能放 tile \/ button/);
+    expect(validateHaosDashboard(grid({ cards: [{ id: "k", type: "entities", entities: ["switch.a"] }] }))).toMatch(/网格卡片内只能放/);
+    expect(validateHaosDashboard(grid({ cards: [{ id: "k", type: "heading", title: "x" }] }))).toMatch(/网格卡片内只能放/);
+    // 不可嵌套 grid
+    expect(validateHaosDashboard(grid({ cards: [{ id: "k", type: "grid", cards: [] }] }))).toMatch(/网格卡片内只能放/);
+    // 子卡片不能再带 cards/columns/square
+    expect(validateHaosDashboard(grid({ cards: [child({ cards: [] })] }))).toMatch(/未知字段/);
+    expect(validateHaosDashboard(grid({ cards: [child({ columns: 3 })] }))).toMatch(/未知字段/);
+    // 子卡片同样要求 tile/button 必须有且仅有 1 个实体
+    expect(validateHaosDashboard(grid({ cards: [{ id: "k", type: "tile", entities: [] }] }))).toMatch(/1 个实体/);
+    // 子卡片 id 在网格卡片内唯一
+    expect(validateHaosDashboard(grid({ cards: [child({}), child({})] }))).toMatch(/网格卡片内重复/);
+    // grid 本身不能带实体/rows
+    expect(validateHaosDashboard(grid({ entities: ["switch.a"] }))).toMatch(/grid 卡片不能包含实体/);
+    expect(validateHaosDashboard(grid({ rows: {} }))).toMatch(/不能包含 rows/);
+    // columns/square/cards 类型校验
+    expect(validateHaosDashboard(grid({ columns: 0 }))).toMatch(/columns 必须在 1-12/);
+    expect(validateHaosDashboard(grid({ columns: 13 }))).toMatch(/columns 必须在 1-12/);
+    expect(validateHaosDashboard(grid({ columns: 4.5 }))).toMatch(/columns 必须是整数/);
+    expect(validateHaosDashboard(grid({ square: "yes" }))).toMatch(/square 必须是布尔值/);
+    expect(validateHaosDashboard(grid({ cards: "x" }))).toMatch(/cards 必须是数组/);
+  });
+
+  it("非 grid 卡片不接受 grid 专属字段(columns/square/cards)", () => {
+    const tile = (extra: any) => ({ views: [{ id: "v", title: "", sections: [{ id: "s", cards: [{ id: "c", type: "tile", entities: ["switch.a"], ...extra }] }] }] });
+    expect(validateHaosDashboard(tile({ cards: [] }))).toMatch(/未知字段/);
+    expect(validateHaosDashboard(tile({ columns: 3 }))).toMatch(/未知字段/);
+    expect(validateHaosDashboard(tile({ square: true }))).toMatch(/未知字段/);
+  });
 });
 
-describe("validateHaosDashboard: HA 原生对齐字段(D25-D36)", () => {
+describe("validateHaosDashboard: HA 原生对齐字段(D25-D36/D55)", () => {
   const base = () => ({
     views: [
       {
         id: "v_wall",
         title: "图标墙",
         columns: 4,
-        cards: [
-          { id: "c_sw", type: "tile", entities: ["switch.a"], showName: true, showState: false, showIcon: true, iconHeight: 40, color: "state" },
-          { id: "c_amber", type: "button", entities: ["scene.x"], color: "#FFAA00" },
+        sections: [
+          {
+            id: "s_1",
+            cards: [
+              { id: "c_sw", type: "tile", entities: ["switch.a"], showName: true, showState: false, showIcon: true, iconHeight: 40, color: "state" },
+              { id: "c_amber", type: "button", entities: ["scene.x"], color: "#FFAA00" },
+            ],
+          },
+          { id: "s_2", cards: [] },
         ],
       },
     ],
   });
 
-  it("接受合法图标墙视图与卡片显示项(无 x/y/w/h 坐标)", () => {
+  it("接受合法视图/分区/卡片显示项(无 x/y/w/h 坐标)", () => {
     expect(validateHaosDashboard(base())).toBeNull();
-    expect(validateHaosDashboard({ views: [{ id: "v", title: "", cards: [], columns: null }] })).toBeNull();
-    expect(validateHaosDashboard({ views: [{ id: "v", title: "", cards: [], columns: 12 }] })).toBeNull();
+    expect(validateHaosDashboard({ views: [{ id: "v", title: "", sections: [] }] })).toBeNull();
+    expect(validateHaosDashboard({ views: [{ id: "v", title: "", sections: [], columns: null }] })).toBeNull();
+    expect(validateHaosDashboard({ views: [{ id: "v", title: "", sections: [], columns: 12 }] })).toBeNull();
     for (const color of ["state", "none", "amber", "red", "orange", "green", "blue", "purple", "cyan", "#0011ff"]) {
-      expect(validateHaosDashboard({ views: [{ id: "v", title: "", cards: [{ id: "c", type: "tile", entities: ["switch.a"], color }] }] })).toBeNull();
+      expect(validateHaosDashboard({ views: [{ id: "v", title: "", sections: [{ id: "s", cards: [{ id: "c", type: "tile", entities: ["switch.a"], color }] }] }] })).toBeNull();
     }
   });
 
-  it("拒绝旧自由网格字段(mode/square/x/y/w/h)/非法 columns/显示项/颜色", () => {
-    const v = (extra: any) => ({ views: [{ id: "v", title: "", cards: [], ...extra }] });
-    const c = (extra: any) => ({ views: [{ id: "v", title: "", cards: [{ id: "c", type: "tile", entities: ["switch.a"], ...extra }] }] });
+  it("拒绝旧自由网格字段(mode/square/x/y/w/h)/旧扁平 cards/非法 columns/显示项/颜色", () => {
+    const v = (extra: any) => ({ views: [{ id: "v", title: "", sections: [], ...extra }] });
+    const c = (extra: any) => ({ views: [{ id: "v", title: "", sections: [{ id: "s", cards: [{ id: "c", type: "tile", entities: ["switch.a"], ...extra }] }] }] });
     // 旧 mode/square 字段(D49 删除自由网格)不再被接受
     expect(validateHaosDashboard(v({ mode: "free" }))).toMatch(/未知字段/);
     expect(validateHaosDashboard(v({ square: true }))).toMatch(/未知字段/);
+    expect(validateHaosDashboard(v({ cards: [] }))).toMatch(/未知字段/);
     expect(validateHaosDashboard(v({ columns: 0 }))).toMatch(/columns 必须在 1-12/);
     expect(validateHaosDashboard(v({ columns: 13 }))).toMatch(/columns 必须在 1-12/);
     expect(validateHaosDashboard(v({ columns: 4.5 }))).toMatch(/columns 必须是整数/);
@@ -164,7 +256,7 @@ describe("validateHaosDashboard: HA 原生对齐字段(D25-D36)", () => {
     expect(validateHaosDashboard(c({ color: "#GGG000" }))).toMatch(/不是合法颜色/);
   });
 
-  it("前端现格式(无 mode/square/x/y/w/h)随 PUT 落库并读回,409 冲突机制不变", async () => {
+  it("sections + grid 卡片随 PUT 落库并原样读回,409 冲突机制不变", async () => {
     const uid = seedUser();
     const headers = headersFor(uid);
     const res = await app.request("/rest/api/v1/haos/dashboard", {
@@ -174,28 +266,46 @@ describe("validateHaosDashboard: HA 原生对齐字段(D25-D36)", () => {
     const read = await app.request("/rest/api/v1/haos/dashboard", { headers });
     const body = await read.json();
     expect(body.dashboard.views[0]).toMatchObject({ id: "v_wall", columns: 4 });
+    expect(body.dashboard.views[0].cards).toBeUndefined();
     expect(body.dashboard.views[0].mode).toBeUndefined();
     expect(body.dashboard.views[0].square).toBeUndefined();
-    expect(body.dashboard.views[0].cards[0]).toMatchObject({ showName: true, showState: false, showIcon: true, iconHeight: 40, color: "state" });
-    expect(body.dashboard.views[0].cards[0].x).toBeUndefined();
+    expect(body.dashboard.views[0].sections).toHaveLength(2);
+    expect(body.dashboard.views[0].sections[0].cards[0]).toMatchObject({ showName: true, showState: false, showIcon: true, iconHeight: 40, color: "state" });
+    expect(body.dashboard.views[0].sections[0].cards[0].x).toBeUndefined();
     const conflict = await app.request("/rest/api/v1/haos/dashboard", {
       method: "PUT", headers, body: JSON.stringify({ baseVersion: 0, dashboard: base() }),
     });
     expect(conflict.status).toBe(409);
+
+    // 含 grid 卡片整体落库读回
+    const withGrid = {
+      views: [{
+        id: "v_grid", title: "", columns: null,
+        sections: [{ id: "s1", cards: [{ id: "g1", type: "grid", columns: 3, square: true, cards: [{ id: "k1", type: "tile", entities: ["switch.a"] }] }] }],
+      }],
+    };
+    const res2 = await app.request("/rest/api/v1/haos/dashboard", {
+      method: "PUT", headers, body: JSON.stringify({ baseVersion: 1, dashboard: withGrid }),
+    });
+    expect(res2.status).toBe(200);
+    const read2 = await (await app.request("/rest/api/v1/haos/dashboard", { headers })).json();
+    expect(read2.dashboard.views[0].sections[0].cards[0]).toMatchObject({
+      id: "g1", type: "grid", columns: 3, square: true,
+      cards: [{ id: "k1", type: "tile", entities: ["switch.a"] }],
+    });
   });
 
-  it("回归:带 x/y/w/h 的旧载荷 PUT 返回 400 且不落库(修复 P0 保存失败)", async () => {
+  it("回归:旧扁平 cards 载荷 PUT 返回 400 且不落库;新 sections 结构可保存", async () => {
     const uid = seedUser();
     const headers = headersFor(uid);
-    const legacy = { views: [{ id: "v1", title: "", cards: [{ id: "c1", type: "tile", entities: ["switch.a"], x: 0, y: 0, w: 1, h: 1 }] }] };
+    const legacy = { views: [{ id: "v1", title: "", cards: [{ id: "c1", type: "tile", entities: ["switch.a"] }] }] };
     const res = await app.request("/rest/api/v1/haos/dashboard", {
       method: "PUT", headers, body: JSON.stringify({ baseVersion: 0, dashboard: legacy }),
     });
     expect(res.status).toBe(400);
     expect((await res.json()).error).toMatch(/未知字段/);
     expect(getHaosDashboard(uid).version).toBe(0);
-    // 去掉坐标后同样内容可保存
-    const ok = { views: [{ id: "v1", title: "", cards: [{ id: "c1", type: "tile", entities: ["switch.a"] }] }] };
+    const ok = { views: [{ id: "v1", title: "", sections: [{ id: "s1", cards: [{ id: "c1", type: "tile", entities: ["switch.a"] }] }] }] };
     const res2 = await app.request("/rest/api/v1/haos/dashboard", {
       method: "PUT", headers, body: JSON.stringify({ baseVersion: 0, dashboard: ok }),
     });

@@ -1,23 +1,33 @@
 import { describe, expect, it } from "vitest";
 import {
   buildSampleIconWallView,
-  deleteSectionCards,
+  clearSection,
+  cloneCardWithNewIds,
+  createSection,
+  deleteSection,
+  gridCardCellWidth,
+  GRID_CARD_DEFAULT_COLUMNS,
   iconWallCellWidth,
   iconWallLayoutWidth,
   iconWallSpan,
-  insertHeadingAtSection,
-  moveSectionCards,
+  moveCardToSection,
+  moveSection,
   reorderCards,
+  reorderSectionCards,
+  resolveGridCardColumns,
   resolveIconWallColumns,
   resolveIconWallSectionsLayout,
-  sectionInsertIndex,
-  splitIconWallSections,
-  visibleIconWallSections,
 } from "./iconWall";
-import type { HaEntity, HaosCard } from "./types";
+import type { HaEntity, HaosCard, HaosSection } from "./types";
 
 function card(id: string, type: HaosCard["type"]): HaosCard {
-  return { id, type, ...(type === "heading" ? {} : { entities: type === "entities" ? ["switch.a", "switch.b"] : ["switch.a"] }) };
+  if (type === "grid") return { id, type, cards: [] };
+  if (type === "heading") return { id, type };
+  return { id, type, entities: type === "entities" ? ["switch.a", "switch.b"] : ["switch.a"] };
+}
+
+function section(id: string, cards: HaosCard[] = []): HaosSection {
+  return { id, cards };
 }
 
 function entity(entity_id: string, state = "off", extra: Partial<HaEntity> = {}): HaEntity {
@@ -70,13 +80,28 @@ describe("haos iconWall", () => {
     expect(iconWallCellWidth(351, 4)).toBeCloseTo((351 - 8 * 3) / 4, 5);
   });
 
-  it("占格规则:单实体 1 格、标题/列表整行、摄像头 2×2", () => {
+  it("占格规则:单实体 1 格、标题/列表/网格卡片整行、摄像头 2×2", () => {
     expect(iconWallSpan(card("a", "tile"), 8)).toEqual({ colSpan: 1, rowSpan: 1, fullRow: false });
     expect(iconWallSpan(card("b", "button"), 8)).toEqual({ colSpan: 1, rowSpan: 1, fullRow: false });
     expect(iconWallSpan(card("c", "heading"), 8)).toEqual({ colSpan: 8, rowSpan: 1, fullRow: true });
     expect(iconWallSpan(card("d", "entities"), 8)).toEqual({ colSpan: 8, rowSpan: 1, fullRow: true });
+    expect(iconWallSpan(card("g", "grid"), 4)).toEqual({ colSpan: 4, rowSpan: 1, fullRow: true });
     expect(iconWallSpan(card("e", "camera"), 8)).toEqual({ colSpan: 2, rowSpan: 2, fullRow: false });
     expect(iconWallSpan(card("f", "camera"), 1)).toEqual({ colSpan: 1, rowSpan: 2, fullRow: true });
+  });
+
+  it("网格卡片列数默认 3(clamp 1-12),单格宽度按分区块宽推导", () => {
+    expect(GRID_CARD_DEFAULT_COLUMNS).toBe(3);
+    expect(resolveGridCardColumns()).toBe(3);
+    expect(resolveGridCardColumns(null)).toBe(3);
+    expect(resolveGridCardColumns(0)).toBe(1);
+    expect(resolveGridCardColumns(99)).toBe(12);
+    expect(resolveGridCardColumns(4)).toBe(4);
+    expect(gridCardCellWidth(500)).toBeCloseTo((500 - 8 * 2) / 3, 5);
+    expect(gridCardCellWidth(500, 1)).toBeCloseTo(500, 5);
+    expect(gridCardCellWidth(500, 4)).toBeCloseTo((500 - 8 * 3) / 4, 5);
+    expect(gridCardCellWidth(366, 3)).toBeCloseTo((366 - 8 * 2) / 3, 5);
+    expect(gridCardCellWidth(0, 3)).toBe(0);
   });
 
   it("顺序移动保持稳定,越界返回原序副本", () => {
@@ -85,7 +110,65 @@ describe("haos iconWall", () => {
     expect(reorderCards(cards, 5, 1).map((c) => c.id)).toEqual(["a", "b", "c"]);
   });
 
-  it("示例布局按当前可用可控实体生成,不写死 entity_id", () => {
+  it("分区纯函数:新建/移动/清空/删除/分区内重排/跨分区搬移", () => {
+    const s1 = section("s1", [card("a", "tile"), card("b", "tile")]);
+    const s2 = section("s2", [card("c", "camera")]);
+    const s3 = section("s3");
+    expect(createSection().cards).toEqual([]);
+    expect(createSection().id).toMatch(/^s_/);
+
+    // 分区整体左右交换
+    expect(moveSection([s1, s2, s3], "s2", -1).map((s) => s.id)).toEqual(["s2", "s1", "s3"]);
+    expect(moveSection([s1, s2, s3], "s2", 1).map((s) => s.id)).toEqual(["s1", "s3", "s2"]);
+    expect(moveSection([s1, s2], "s1", -1).map((s) => s.id)).toEqual(["s1", "s2"]);
+    expect(moveSection([s1, s2], "s2", 1).map((s) => s.id)).toEqual(["s1", "s2"]);
+
+    // 清空保留空分区 / 删除移除分区
+    expect(clearSection([s1, s2], "s1").map((s) => [s.id, s.cards.length])).toEqual([["s1", 0], ["s2", 1]]);
+    expect(deleteSection([s1, s2], "s1").map((s) => s.id)).toEqual(["s2"]);
+    // 不修改入参
+    expect(s1.cards.length).toBe(2);
+
+    // 分区内重排
+    expect(reorderSectionCards([s1, s2], "s1", 0, 1)[0].cards.map((c) => c.id)).toEqual(["b", "a"]);
+
+    // 同分区跨位置移动等价重排
+    expect(moveCardToSection([s1, s2], "a", "s1", "s1", 1)[0].cards.map((c) => c.id)).toEqual(["b", "a"]);
+    // 跨分区移动:追加/指定下标/越界追加
+    expect(moveCardToSection([s1, s2], "a", "s1", "s2", 99).map((s) => [s.id, s.cards.map((c) => c.id)])).toEqual([
+      ["s1", ["b"]],
+      ["s2", ["c", "a"]],
+    ]);
+    expect(moveCardToSection([s1, s2], "a", "s1", "s2", 0).map((s) => [s.id, s.cards.map((c) => c.id)])).toEqual([
+      ["s1", ["b"]],
+      ["s2", ["a", "c"]],
+    ]);
+    // 目标分区不存在/卡片不存在时不变
+    expect(moveCardToSection([s1, s2], "a", "s1", "nope", 0).map((s) => s.cards.map((c) => c.id))).toEqual([["a", "b"], ["c"]]);
+    expect(moveCardToSection([s1, s2], "zzz", "s1", "s2", 0).map((s) => s.cards.map((c) => c.id))).toEqual([["a", "b"], ["c"]]);
+  });
+
+  it("复制卡片:grid 卡片递归重生成子卡片 id,原卡片不变", () => {
+    const grid: HaosCard = {
+      id: "g1",
+      type: "grid",
+      columns: 3,
+      square: true,
+      cards: [card("k1", "tile"), card("k2", "button")],
+    };
+    const copy = cloneCardWithNewIds(grid);
+    expect(copy.id).not.toBe("g1");
+    expect(copy.type).toBe("grid");
+    expect(copy.columns).toBe(3);
+    expect(copy.square).toBe(true);
+    expect(copy.cards?.map((c) => c.id)).toHaveLength(2);
+    expect(copy.cards!.every((c) => c.id !== "k1" && c.id !== "k2")).toBe(true);
+    expect(copy.cards!.map((c) => c.entities?.[0])).toEqual(["switch.a", "switch.a"]);
+    // 原卡片不受影响
+    expect(grid.cards!.map((c) => c.id)).toEqual(["k1", "k2"]);
+  });
+
+  it("示例布局:一个匿名分区 + 一张网格卡片(最多 12 个 tile 子按钮),无标题/mode/square/坐标", () => {
     const view = buildSampleIconWallView([
       entity("sensor.temp"),
       entity("switch.lamp"),
@@ -95,44 +178,22 @@ describe("haos iconWall", () => {
       entity("light.bed", "on", { hidden: true }),
     ]);
     expect(view.columns).toBeNull();
-    expect(view.cards[0].type).toBe("heading");
-    expect(view.cards.slice(1).map((c) => c.entities?.[0])).toEqual(["switch.lamp", "input_boolean.h5_wifi", "scene.movie"]);
-    expect(view.cards.length).toBeLessThanOrEqual(13);
     expect("mode" in view).toBe(false);
     expect("square" in view).toBe(false);
-    expect((view.cards[1] as unknown as Record<string, unknown>).x).toBeUndefined();
-  });
-
-  it("按 heading 拆分区,支持分区插入/清空/删除/整体移动", () => {
-    const heading = { ...card("h1", "heading"), title: "客厅" };
-    const cards = [card("a", "tile"), card("b", "tile"), heading, card("c", "tile"), card("d", "tile")];
-    const sections = splitIconWallSections(cards);
-    expect(sections.map((s) => [s.id, s.title, s.startIndex, s.endIndex, s.cards.length])).toEqual([
-      ["__head__", "", 0, 2, 2],
-      ["h1", "客厅", 2, 5, 2],
-    ]);
-    expect(sectionInsertIndex(sections, "__head__")).toBe(2);
-    expect(sectionInsertIndex(sections, "h1")).toBe(5);
-    expect(sectionInsertIndex(sections, null)).toBe(-1);
-
-    // 卡片插入指定分区末尾(下一个 heading 之前)
-    const inserted = [...cards];
-    const idx = sectionInsertIndex(sections, "__head__");
-    inserted.splice(idx, 0, card("e", "tile"));
-    expect(inserted.map((c) => c.id)).toEqual(["a", "b", "e", "h1", "c", "d"]);
-
-    // 清空/删除分区
-    expect(deleteSectionCards(cards, "h1", true).map((c) => c.id)).toEqual(["a", "b", "h1"]);
-    expect(deleteSectionCards(cards, "h1", false).map((c) => c.id)).toEqual(["a", "b"]);
-
-    // 分区整体移动
-    expect(moveSectionCards(cards, "h1", -1).map((c) => c.id)).toEqual(["h1", "c", "d", "a", "b"]);
-    expect(moveSectionCards(cards, "__head__", 1).map((c) => c.id)).toEqual(["h1", "c", "d", "a", "b"]);
-
-    // 在分区末尾插入新标题,开启新分区
-    const newHead = card("h2", "heading");
-    expect(insertHeadingAtSection(cards, "__head__", newHead).map((c) => c.id)).toEqual(["a", "b", "h2", "h1", "c", "d"]);
-    expect(splitIconWallSections(insertHeadingAtSection(cards, "h1", newHead)).map((s) => s.id)).toEqual(["__head__", "h1", "h2"]);
+    expect("cards" in view).toBe(false);
+    expect(view.sections).toHaveLength(1);
+    const sec = view.sections[0];
+    expect(sec.id).toMatch(/^s_/);
+    expect("title" in sec).toBe(false);
+    expect(sec.cards).toHaveLength(1);
+    const grid = sec.cards[0];
+    expect(grid.type).toBe("grid");
+    expect(grid.columns).toBe(3);
+    expect(grid.square).toBe(true);
+    expect(grid.cards?.map((c) => c.entities?.[0])).toEqual(["switch.lamp", "input_boolean.h5_wifi", "scene.movie"]);
+    expect(grid.cards!.every((c) => c.type === "tile")).toBe(true);
+    expect(grid.cards!.length).toBeLessThanOrEqual(12);
+    expect((grid as unknown as Record<string, unknown>).x).toBeUndefined();
   });
 
   it("分区列布局:单分区与旧行为完全一致(整块 500 居中)", () => {
@@ -214,27 +275,5 @@ describe("haos iconWall", () => {
     expect(zero.perRow).toBe(1);
     expect(zero.blockWidth).toBe(0);
     expect(zero.cellWidth).toBe(0);
-  });
-
-  it("只渲染有内容的分区:无标题且无卡片的隐式首分区不占列", () => {
-    const heading = { ...card("h1", "heading"), title: "客厅" };
-    // 只有卡片、无标题:1 个隐式分区
-    expect(visibleIconWallSections([card("a", "tile"), card("b", "tile")]).map((s) => s.id)).toEqual(["__head__"]);
-    // 标题打头:隐式空分区被丢弃,只剩标题分区
-    expect(visibleIconWallSections([heading, card("a", "tile")]).map((s) => s.id)).toEqual(["h1"]);
-    // 卡片 + 标题 + 卡片:2 个分区
-    expect(visibleIconWallSections([card("a", "tile"), heading, card("b", "tile")]).map((s) => s.id)).toEqual(["__head__", "h1"]);
-    // 仅标题卡(无卡片)也保留
-    expect(visibleIconWallSections([heading]).map((s) => s.id)).toEqual(["h1"]);
-    // 空列表:0 个分区
-    expect(visibleIconWallSections([])).toEqual([]);
-    // 标题开头 + 第二个分区:2 列并排
-    const h2 = { ...card("h2", "heading"), title: "监控" };
-    const secs = visibleIconWallSections([heading, card("a", "tile"), h2, card("b", "camera")]);
-    expect(secs.map((s) => s.id)).toEqual(["h1", "h2"]);
-    expect(secs.map((s) => s.cards.length)).toEqual([1, 1]);
-    const layout = resolveIconWallSectionsLayout(1144, secs.length, 4);
-    expect(layout.perRow).toBe(2);
-    expect(layout.blockWidth).toBe(500);
   });
 });

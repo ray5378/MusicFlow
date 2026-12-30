@@ -424,7 +424,8 @@
       "entities": "实体列表",
       "heading": "标题",
       "button": "按钮",
-      "camera": "摄像头"
+      "camera": "摄像头",
+      "grid": "网格卡片"
     },
     "state": {
       "unavailable": "不可用",
@@ -575,16 +576,21 @@
       "emptyHint": "还没有卡片，点「添加卡片」或「载入示例布局」",
       "addCardToSection": "在此分区添加卡片",
       "sectionMenu": "分区操作",
-      "editSection": "编辑分区",
-      "addSectionBelow": "在后方新增分区",
       "moveSectionLeft": "分区左移",
       "moveSectionRight": "分区右移",
       "clearSection": "清空此分区卡片",
       "deleteSection": "删除分区",
-      "clearSectionConfirm": "清空分区「{name}」中的 {count} 张卡片？",
-      "deleteSectionConfirm": "删除分区「{name}」及其中的 {count} 张卡片？",
-      "newSection": "新分区",
-      "unnamedSection": "未命名分区"
+      "clearSectionConfirm": "清空此分区中的 {count} 张卡片？",
+      "deleteSectionConfirm": "删除此分区及其中的 {count} 张卡片？",
+      "square": "正方形",
+      "gridConfigTitle": "网格卡片配置",
+      "gridButtons": "按钮（{count}）",
+      "addButton": "添加按钮",
+      "gridEmpty": "还没有按钮，点「添加按钮」放入小按钮",
+      "gridScopeHint": "网格卡片只能放 1×1 的小按钮；摄像头、媒体播放器等占多行多列的卡片请单独添加到分区。",
+      "addSection": "添加分区",
+      "moveUpChild": "上移",
+      "moveDownChild": "下移"
     },
     "domain": {
       "light": "灯",

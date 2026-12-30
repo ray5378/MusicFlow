@@ -108,6 +108,11 @@
             <span>{{ saveLabel }}</span>
           </button>
 
+          <el-button v-if="store.editing && activeView" size="small" @click="addSection">
+            <MfIcon name="Plus" :size="13" />
+            {{ t("haos.wall.addSection") }}
+          </el-button>
+
           <el-button v-if="store.editing && activeView" size="small" @click="openViewSettings">
             <MfIcon name="Settings" :size="13" />
             {{ t("haos.toolbar.viewSettings") }}
@@ -122,7 +127,7 @@
 
       <!-- ===== 桌面:图标墙 ===== -->
       <div v-if="!isMobile" class="haos-content">
-        <div v-if="cards.length === 0" class="haos-empty">
+        <div v-if="totalCards === 0 && !store.editing" class="haos-empty">
           <HaosIcon name="mdi:view-dashboard-outline" :size="42" />
           <span>{{ t("haos.wall.emptyHint") }}</span>
           <el-button
@@ -150,7 +155,7 @@
 
       <!-- ===== 移动端:图标墙(与桌面同一套列数/宽度规则) ===== -->
       <div v-else class="haos-mobile">
-        <div v-if="cards.length === 0" class="haos-empty">
+        <div v-if="totalCards === 0 && !store.editing" class="haos-empty">
           <HaosIcon name="mdi:view-dashboard-outline" :size="42" />
           <span>{{ t("haos.wall.emptyHint") }}</span>
           <el-button
@@ -189,6 +194,15 @@
       :initial-entities="haCardInitialEntities"
       :mobile="isMobile"
       @submit="onHaCardSubmit"
+    />
+
+    <!-- ===== 网格卡片编辑弹窗(整张卡一个整体,内部只放 1×1 小按钮) ===== -->
+    <GridCardDialog
+      v-model="gridCardOpen"
+      :mode="gridCardMode"
+      :card="gridCardEditCard"
+      :mobile="isMobile"
+      @submit="onGridCardSubmit"
     />
 
     <!-- ===== 移动卡片到其它视图 ===== -->
@@ -268,21 +282,20 @@ import HaosIcon from "./components/HaosIcon.vue";
 import IconWall from "./components/IconWall.vue";
 import AddCardDialog from "./components/AddCardDialog.vue";
 import HaCardDialog from "./components/HaCardDialog.vue";
+import GridCardDialog from "./components/GridCardDialog.vue";
 import HaosConnectionDialog from "./components/HaosConnectionDialog.vue";
 import { useHaosStore } from "./store";
 import { useIsMobile } from "@/composables/useIsMobile";
 import {
   buildSampleIconWallView,
-  deleteSectionCards,
-  genHaosId,
-  insertHeadingAtSection,
-  moveSectionCards,
+  clearSection,
+  cloneCardWithNewIds,
+  createSection,
+  deleteSection,
+  moveSection,
   nextViewId,
-  sectionInsertIndex,
-  splitIconWallSections,
 } from "./iconWall";
-import type { IconWallSection } from "./iconWall";
-import type { HaosCard, HaosCardType, HaosStatus, HaosView } from "./types";
+import type { HaosCard, HaosCardType, HaosSection, HaosStatus, HaosView } from "./types";
 
 const { t } = useI18n();
 const store = useHaosStore();
@@ -302,15 +315,17 @@ const haCardMode = ref<"add" | "edit">("add");
 const haCardType = ref<HaosCardType>("tile");
 const haCardEditCard = ref<HaosCard | null>(null);
 const haCardInitialEntities = ref<string[]>([]);
+const gridCardOpen = ref(false);
+const gridCardMode = ref<"add" | "edit">("add");
+const gridCardEditCard = ref<HaosCard | null>(null);
 const addCardSectionId = ref<string | null>(null);
-const addCardAtStart = ref(false);
 const moveDialogOpen = ref(false);
 const moveTargetViewId = ref("");
 const movingCard = ref<HaosCard | null>(null);
 
 const views = computed(() => store.dashboard.views);
 const activeView = computed(() => store.activeView);
-const cards = computed(() => activeView.value?.cards ?? []);
+const totalCards = computed(() => activeView.value?.sections.reduce((n, s) => n + s.cards.length, 0) ?? 0);
 const viewPreview = computed<HaosView | null>(() => {
   if (!activeView.value) return null;
   return {
@@ -409,7 +424,8 @@ async function confirmDeleteCard(card: HaosCard): Promise<void> {
   const viewId = store.activeViewId;
   store.updateDashboard((draft) => {
     const view = draft.views.find((v) => v.id === viewId);
-    if (view) view.cards = view.cards.filter((c) => c.id !== card.id);
+    if (!view) return;
+    for (const sec of view.sections) sec.cards = sec.cards.filter((c) => c.id !== card.id);
   });
 }
 
@@ -419,10 +435,19 @@ function addView(): void {
     draft.views.push({
       id,
       title: t("haos.views.defaultName", { index: draft.views.length + 1 }),
-      cards: [],
+      sections: [createSection()],
     });
   });
   store.activeViewId = id;
+}
+
+/** 视图内新增一个匿名空分区(对齐 HA 添加分区:分区无标题字段)。 */
+function addSection(): void {
+  const viewId = store.activeViewId;
+  store.updateDashboard((draft) => {
+    const view = draft.views.find((v) => v.id === viewId);
+    if (view) view.sections.push(createSection());
+  });
 }
 
 function openViewSettings(): void {
@@ -452,11 +477,16 @@ function saveViewName(): void {
 
 function openAddCardDialog(_?: unknown, sectionId?: string): void {
   addCardSectionId.value = sectionId ?? null;
-  addCardAtStart.value = false;
   addCardDialogOpen.value = true;
 }
 
 function onAddCardPick(type: HaosCardType, entities: string[]): void {
+  if (type === "grid") {
+    gridCardMode.value = "add";
+    gridCardEditCard.value = null;
+    gridCardOpen.value = true;
+    return;
+  }
   haCardMode.value = "add";
   haCardType.value = type;
   haCardEditCard.value = null;
@@ -465,6 +495,13 @@ function onAddCardPick(type: HaosCardType, entities: string[]): void {
 }
 
 function openHaEditCard(card: HaosCard): void {
+  addCardSectionId.value = null;
+  if (card.type === "grid") {
+    gridCardMode.value = "edit";
+    gridCardEditCard.value = JSON.parse(JSON.stringify(card)) as HaosCard;
+    gridCardOpen.value = true;
+    return;
+  }
   haCardMode.value = "edit";
   haCardType.value = card.type;
   haCardEditCard.value = JSON.parse(JSON.stringify(card)) as HaosCard;
@@ -472,70 +509,67 @@ function openHaEditCard(card: HaosCard): void {
   haCardOpen.value = true;
 }
 
+/** 往视图的指定分区末尾追加卡片;未指定分区/分区不存在时放进最后一个分区。 */
+function insertCardIntoView(view: HaosView, card: HaosCard, sectionId: string | null): void {
+  if (!view.sections.length) view.sections.push(createSection());
+  const target =
+    (sectionId ? view.sections.find((s) => s.id === sectionId) : undefined) ?? view.sections[view.sections.length - 1];
+  target.cards.push(card);
+}
+
+/** 在所有分区中按 id 替换卡片(编辑保存)。 */
+function replaceCardInView(view: HaosView, card: HaosCard): void {
+  for (const sec of view.sections) {
+    const idx = sec.cards.findIndex((c) => c.id === card.id);
+    if (idx >= 0) {
+      sec.cards.splice(idx, 1, card);
+      return;
+    }
+  }
+}
+
 function onHaCardSubmit(card: HaosCard): void {
   const viewId = store.activeViewId;
   const isAdd = haCardMode.value === "add";
   const targetSectionId = addCardSectionId.value;
-  const atStart = addCardAtStart.value;
   store.updateDashboard((draft) => {
     const view = draft.views.find((v) => v.id === viewId) ?? draft.views[0];
     if (!view) return;
-    if (isAdd) {
-      const sections = splitIconWallSections(view.cards);
-      const insertIdx = targetSectionId
-        ? (atStart ? (sections.find((s) => s.id === targetSectionId)?.startIndex ?? -1) : sectionInsertIndex(sections, targetSectionId))
-        : -1;
-      view.cards.splice(insertIdx < 0 ? view.cards.length : insertIdx, 0, card);
-    } else {
-      const idx = view.cards.findIndex((c) => c.id === card.id);
-      if (idx >= 0) view.cards.splice(idx, 1, card);
-    }
+    if (isAdd) insertCardIntoView(view, card, targetSectionId);
+    else replaceCardInView(view, card);
   });
   addCardSectionId.value = null;
-  addCardAtStart.value = false;
 }
 
-/** 分区末尾菜单:编辑分区标题 / 在下方新增分区 / 移动分区 / 清空或删除分区。 */
-async function onSectionCommand(cmd: string, section: IconWallSection): Promise<void> {
+function onGridCardSubmit(card: HaosCard): void {
   const viewId = store.activeViewId;
-  if (cmd === "edit") {
-    if (section.headingCard) {
-      openHaEditCard(section.headingCard);
-    } else {
-      addCardSectionId.value = section.id;
-      addCardAtStart.value = true;
-      onAddCardPick("heading", []);
-    }
-    return;
-  }
-  if (cmd === "addBelow") {
-    const heading: HaosCard = {
-      id: genHaosId("c"),
-      type: "heading",
-      title: t("haos.wall.newSection"),
-    };
-    store.updateDashboard((draft) => {
-      const v = draft.views.find((x) => x.id === viewId);
-      if (!v) return;
-      v.cards = insertHeadingAtSection(v.cards, section.id, heading);
-    });
-    openHaEditCard(heading);
-    return;
-  }
+  const isAdd = gridCardMode.value === "add";
+  const targetSectionId = addCardSectionId.value;
+  store.updateDashboard((draft) => {
+    const view = draft.views.find((v) => v.id === viewId) ?? draft.views[0];
+    if (!view) return;
+    if (isAdd) insertCardIntoView(view, card, targetSectionId);
+    else replaceCardInView(view, card);
+  });
+  addCardSectionId.value = null;
+}
+
+/** 分区末尾菜单:移动分区 / 清空或删除分区(分区无标题,不再有编辑标题/在后方新增分区)。 */
+async function onSectionCommand(cmd: string, section: HaosSection): Promise<void> {
+  const viewId = store.activeViewId;
   if (cmd === "moveLeft" || cmd === "moveRight") {
     store.updateDashboard((draft) => {
       const v = draft.views.find((x) => x.id === viewId);
       if (!v) return;
-      v.cards = moveSectionCards(v.cards, section.id, cmd === "moveLeft" ? -1 : 1);
+      v.sections = moveSection(v.sections, section.id, cmd === "moveLeft" ? -1 : 1);
     });
     return;
   }
   if (cmd === "clear" || cmd === "delete") {
-    const name = section.title || t("haos.wall.unnamedSection");
     const key = cmd === "clear" ? "haos.wall.clearSectionConfirm" : "haos.wall.deleteSectionConfirm";
     const title = cmd === "clear" ? t("haos.wall.clearSection") : t("haos.wall.deleteSection");
     try {
-      await ElMessageBox.confirm(t(key, { name, count: section.cards.length }), title, {
+      await ElMessageBox.confirm(t(key, { count: section.cards.length }), title, {
         type: "warning",
         confirmButtonText: t("haos.editor.delete"),
         cancelButtonText: t("haos.editor.cancel"),
@@ -546,16 +580,16 @@ async function onSectionCommand(cmd: string, section: IconWallSection): Promise<
     store.updateDashboard((draft) => {
       const v = draft.views.find((x) => x.id === viewId);
       if (!v) return;
-      v.cards = deleteSectionCards(v.cards, section.id, cmd === "clear");
+      v.sections = cmd === "clear" ? clearSection(v.sections, section.id) : deleteSection(v.sections, section.id);
     });
   }
 }
 
-function onIconWallReorder(nextCards: HaosCard[]): void {
+function onIconWallReorder(nextSections: HaosSection[]): void {
   const viewId = store.activeViewId;
   store.updateDashboard((draft) => {
     const view = draft.views.find((v) => v.id === viewId);
-    if (view) view.cards = nextCards.map((c) => ({ ...c }));
+    if (view) view.sections = nextSections;
   });
 }
 
@@ -564,11 +598,14 @@ function duplicateCard(card: HaosCard): void {
   store.updateDashboard((draft) => {
     const view = draft.views.find((v) => v.id === viewId);
     if (!view) return;
-    const idx = view.cards.findIndex((c) => c.id === card.id);
-    if (idx < 0) return;
-    const copy: HaosCard = JSON.parse(JSON.stringify(card));
-    copy.id = `c_${Math.random().toString(36).slice(2, 10)}`;
-    view.cards.splice(idx + 1, 0, copy);
+    for (const sec of view.sections) {
+      const idx = sec.cards.findIndex((c) => c.id === card.id);
+      if (idx >= 0) {
+        // grid 卡片复制:整卡复制且内部按钮重新生成 id
+        sec.cards.splice(idx + 1, 0, cloneCardWithNewIds(card));
+        return;
+      }
+    }
   });
 }
 
@@ -586,8 +623,8 @@ function confirmMoveToView(): void {
     const from = draft.views.find((v) => v.id === store.activeViewId);
     const to = draft.views.find((v) => v.id === targetId);
     if (!from || !to) return;
-    from.cards = from.cards.filter((c) => c.id !== card.id);
-    to.cards.push(card);
+    for (const sec of from.sections) sec.cards = sec.cards.filter((c) => c.id !== card.id);
+    insertCardIntoView(to, card, null);
   });
   moveDialogOpen.value = false;
   movingCard.value = null;
@@ -614,7 +651,7 @@ async function loadSampleLayout(): Promise<void> {
     const view = draft.views.find((v) => v.id === viewId);
     if (view) {
       view.columns = null;
-      view.cards = sample.cards;
+      view.sections = sample.sections;
     }
   });
 }

@@ -424,7 +424,8 @@
       "entities": "Entities",
       "heading": "Heading",
       "button": "Button",
-      "camera": "Camera"
+      "camera": "Camera",
+      "grid": "Grid card"
     },
     "state": {
       "unavailable": "Unavailable",
@@ -575,16 +576,21 @@
       "emptyHint": "No cards yet. Click \"Add card\" or \"Load sample layout\"",
       "addCardToSection": "Add card to this section",
       "sectionMenu": "Section actions",
-      "editSection": "Edit section",
-      "addSectionBelow": "Add section after",
       "moveSectionLeft": "Move section left",
       "moveSectionRight": "Move section right",
       "clearSection": "Clear cards in this section",
       "deleteSection": "Delete section",
-      "clearSectionConfirm": "Clear {count} cards in section \"{name}\"?",
-      "deleteSectionConfirm": "Delete section \"{name}\" and its {count} cards?",
-      "newSection": "New section",
-      "unnamedSection": "Untitled section"
+      "clearSectionConfirm": "Clear {count} cards in this section?",
+      "deleteSectionConfirm": "Delete this section and its {count} cards?",
+      "square": "Square",
+      "gridConfigTitle": "Grid card configuration",
+      "gridButtons": "Buttons ({count})",
+      "addButton": "Add button",
+      "gridEmpty": "No buttons yet. Click \"Add button\" to add small buttons",
+      "gridScopeHint": "A grid card only holds 1×1 buttons. Multi-row/column cards such as cameras or media players must be added to the section separately.",
+      "addSection": "Add section",
+      "moveUpChild": "Move up",
+      "moveDownChild": "Move down"
     },
     "domain": {
       "light": "Light",

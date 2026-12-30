@@ -9,6 +9,7 @@ import {
   HAOS_COLOR_HEX_RE,
   HAOS_COLOR_KEYS,
   HAOS_ENTITY_ID_RE,
+  HAOS_GRID_CHILD_TYPES,
   HAOS_ICON_WALL_MAX_COLUMNS,
   HAOS_ICON_WALL_MIN_COLUMNS,
   HAOS_MDI_ICON_RE,
@@ -16,12 +17,19 @@ import {
 
 export const HAOS_DASHBOARD_MAX_BYTES = 512 * 1024;
 const MAX_VIEWS = 30;
-const MAX_CARDS_PER_VIEW = 200;
+const MAX_SECTIONS_PER_VIEW = 30;
+const MAX_CARDS_PER_SECTION = 200;
+const MAX_GRID_CHILDREN = 100;
 const MAX_ENTITIES_PER_CARD = 50;
 const MAX_ENTITY_OVERRIDES = 2000;
 const MAX_TITLE_LEN = 100;
 const MAX_ICON_LEN = 64;
 const MAX_ID_LEN = 64;
+
+/** 卡片通用字段(分区级独立卡片)。 */
+const CARD_KEYS = ["id", "type", "title", "icon", "entities", "rows", "showName", "showState", "showIcon", "iconHeight", "color"] as const;
+/** 网格卡片额外字段(对齐 HA grid card:columns / square / cards);非 grid 卡片出现这些字段按未知字段拒绝。 */
+const GRID_CARD_KEYS = [...CARD_KEYS, "columns", "square", "cards"] as const;
 
 export class HaosDashboardValidationError extends Error {
   constructor(message: string) {
@@ -101,20 +109,28 @@ function validateColor(value: unknown, path: string): void {
   }
 }
 
-function validateCard(raw: unknown, path: string): void {
+/**
+ * 校验单张卡片:
+ * - 分区级卡片:tile/button/camera/entities/heading/grid;
+ * - grid 网格卡片:columns(1-12)/square/cards,子卡片只允许 tile/button(1×1 小按钮,不可嵌套、不可放摄像头/entities/heading 等多行多列卡片);
+ * - gridChild=true 时处于网格卡片内部,只接受 HAOS_GRID_CHILD_TYPES。
+ */
+function validateCard(raw: unknown, path: string, gridChild = false): void {
   if (!isPlainObject(raw)) throw new HaosDashboardValidationError(`${path} 必须是对象`);
-  // 图标墙卡片显示项(对齐 HA 按钮卡片 show_name/show_state/show_icon/icon_height/color)
-  // 自由网格已移除(D49):不再接受/要求 x/y/w/h 坐标字段,卡片顺序即展示顺序(heading 划分分区)。
-  checkAllowedKeys(
-    raw,
-    ["id", "type", "title", "icon", "entities", "rows", "showName", "showState", "showIcon", "iconHeight", "color"],
-    path,
-  );
-  const id = validateText(raw.id, `${path}.id`, MAX_ID_LEN, true)!;
-  if (!/^[A-Za-z0-9_-]+$/.test(id)) throw new HaosDashboardValidationError(`${path}.id 只能包含字母、数字、下划线和短横线`);
   if (typeof raw.type !== "string" || !(HAOS_CARD_TYPES as readonly string[]).includes(raw.type)) {
     throw new HaosDashboardValidationError(`${path}.type 必须是 ${HAOS_CARD_TYPES.join(" / ")} 之一`);
   }
+  const type = raw.type;
+  if (gridChild && !(HAOS_GRID_CHILD_TYPES as readonly string[]).includes(type)) {
+    throw new HaosDashboardValidationError(
+      `${path}: 网格卡片内只能放 ${HAOS_GRID_CHILD_TYPES.join(" / ")} 卡片(${type} 不能放进网格卡片)`,
+    );
+  }
+  const isGrid = type === "grid";
+  // 自由网格已移除(D49)/选区分区改造(D55):不接受 x/y/w/h、mode/square 视图字段;卡片顺序即展示顺序
+  checkAllowedKeys(raw, isGrid ? GRID_CARD_KEYS : CARD_KEYS, path);
+  const id = validateText(raw.id, `${path}.id`, MAX_ID_LEN, true)!;
+  if (!/^[A-Za-z0-9_-]+$/.test(id)) throw new HaosDashboardValidationError(`${path}.id 只能包含字母、数字、下划线和短横线`);
   validateText(raw.title, `${path}.title`, MAX_TITLE_LEN);
   validateIcon(raw.icon, `${path}.icon`);
   if (raw.showName !== undefined) validateBoolean(raw.showName, `${path}.showName`);
@@ -132,12 +148,32 @@ function validateCard(raw: unknown, path: string): void {
     entities = raw.entities.map((e: unknown, i: number) => validateEntityId(e, `${path}.entities[${i}]`));
     if (new Set(entities).size !== entities.length) throw new HaosDashboardValidationError(`${path}.entities 不能重复`);
   }
-  if (raw.type === "tile" || raw.type === "button" || raw.type === "camera") {
-    if (entities.length !== 1) throw new HaosDashboardValidationError(`${path}: ${raw.type} 卡片必须且只能包含 1 个实体`);
-  } else if (raw.type === "entities") {
+  if (type === "tile" || type === "button" || type === "camera") {
+    if (entities.length !== 1) throw new HaosDashboardValidationError(`${path}: ${type} 卡片必须且只能包含 1 个实体`);
+  } else if (type === "entities") {
     if (entities.length < 1) throw new HaosDashboardValidationError(`${path}: entities 卡片至少需要 1 个实体`);
-  } else if (raw.type === "heading") {
-    if (entities.length > 0) throw new HaosDashboardValidationError(`${path}: heading 卡片不能包含实体`);
+  } else if (type === "heading" || type === "grid") {
+    if (entities.length > 0) throw new HaosDashboardValidationError(`${path}: ${type} 卡片不能包含实体`);
+  }
+
+  if (isGrid) {
+    if (raw.rows !== undefined) throw new HaosDashboardValidationError(`${path}: grid 卡片不能包含 rows`);
+    // 网格卡片(对齐 HA hui-grid-card:columns 默认 3 / square 默认 true / cards 子卡片)
+    if (raw.columns !== undefined) validateGridInt(raw.columns, `${path}.columns`, HAOS_ICON_WALL_MIN_COLUMNS, HAOS_ICON_WALL_MAX_COLUMNS);
+    if (raw.square !== undefined) validateBoolean(raw.square, `${path}.square`);
+    if (raw.cards !== undefined) {
+      if (!Array.isArray(raw.cards)) throw new HaosDashboardValidationError(`${path}.cards 必须是数组`);
+      if (raw.cards.length > MAX_GRID_CHILDREN) throw new HaosDashboardValidationError(`${path}.cards 数量不能超过 ${MAX_GRID_CHILDREN}`);
+      const childIds = new Set<string>();
+      for (let ci = 0; ci < raw.cards.length; ci++) {
+        const cp = `${path}.cards[${ci}]`;
+        validateCard(raw.cards[ci], cp, true);
+        const cid = raw.cards[ci].id as string;
+        if (childIds.has(cid)) throw new HaosDashboardValidationError(`${cp}.id 在网格卡片内重复: ${cid}`);
+        childIds.add(cid);
+      }
+    }
+    return;
   }
 
   if (raw.rows !== undefined) {
@@ -163,25 +199,39 @@ export function validateHaosDashboard(raw: unknown): string | null {
       const v = raw.views[vi];
       const p = `views[${vi}]`;
       if (!isPlainObject(v)) throw new HaosDashboardValidationError(`${p} 必须是对象`);
-      checkAllowedKeys(v, ["id", "title", "cards", "columns"], p);
+      // 视图 = 匿名分区列表 sections[](分区无标题字段;旧扁平 cards / mode / square / x/y/w/h 不再接受,D49/D55)
+      checkAllowedKeys(v, ["id", "title", "sections", "columns"], p);
       const id = validateText(v.id, `${p}.id`, MAX_ID_LEN, true)!;
       if (!/^[A-Za-z0-9_-]+$/.test(id)) throw new HaosDashboardValidationError(`${p}.id 只能包含字母、数字、下划线和短横线`);
       if (viewIds.has(id)) throw new HaosDashboardValidationError(`${p}.id 重复: ${id}`);
       viewIds.add(id);
       validateText(v.title, `${p}.title`, MAX_TITLE_LEN);
-      // 图标墙列数(手动 1-12 / null=自动按容器宽度);旧 mode/square 已随自由网格删除(D49),不再接受
+      // 分区内独立卡片网格列数(手动 1-12 / null=自动按容器宽度)
       if (v.columns !== undefined && v.columns !== null) {
         validateGridInt(v.columns, `${p}.columns`, HAOS_ICON_WALL_MIN_COLUMNS, HAOS_ICON_WALL_MAX_COLUMNS);
       }
-      if (!Array.isArray(v.cards)) throw new HaosDashboardValidationError(`${p}.cards 必须是数组`);
-      if (v.cards.length > MAX_CARDS_PER_VIEW) throw new HaosDashboardValidationError(`${p}.cards 数量不能超过 ${MAX_CARDS_PER_VIEW}`);
+      if (!Array.isArray(v.sections)) throw new HaosDashboardValidationError(`${p}.sections 必须是数组`);
+      if (v.sections.length > MAX_SECTIONS_PER_VIEW) throw new HaosDashboardValidationError(`${p}.sections 数量不能超过 ${MAX_SECTIONS_PER_VIEW}`);
+      const sectionIds = new Set<string>();
       const cardIds = new Set<string>();
-      for (let ci = 0; ci < v.cards.length; ci++) {
-        const cp = `${p}.cards[${ci}]`;
-        validateCard(v.cards[ci], cp);
-        const cid = v.cards[ci].id as string;
-        if (cardIds.has(cid)) throw new HaosDashboardValidationError(`${cp}.id 在视图内重复: ${cid}`);
-        cardIds.add(cid);
+      for (let si = 0; si < v.sections.length; si++) {
+        const s = v.sections[si];
+        const sp = `${p}.sections[${si}]`;
+        if (!isPlainObject(s)) throw new HaosDashboardValidationError(`${sp} 必须是对象`);
+        checkAllowedKeys(s, ["id", "cards"], sp);
+        const sid = validateText(s.id, `${sp}.id`, MAX_ID_LEN, true)!;
+        if (!/^[A-Za-z0-9_-]+$/.test(sid)) throw new HaosDashboardValidationError(`${sp}.id 只能包含字母、数字、下划线和短横线`);
+        if (sectionIds.has(sid)) throw new HaosDashboardValidationError(`${sp}.id 重复: ${sid}`);
+        sectionIds.add(sid);
+        if (!Array.isArray(s.cards)) throw new HaosDashboardValidationError(`${sp}.cards 必须是数组`);
+        if (s.cards.length > MAX_CARDS_PER_SECTION) throw new HaosDashboardValidationError(`${sp}.cards 数量不能超过 ${MAX_CARDS_PER_SECTION}`);
+        for (let ci = 0; ci < s.cards.length; ci++) {
+          const cp = `${sp}.cards[${ci}]`;
+          validateCard(s.cards[ci], cp);
+          const cid = s.cards[ci].id as string;
+          if (cardIds.has(cid)) throw new HaosDashboardValidationError(`${cp}.id 在视图内重复: ${cid}`);
+          cardIds.add(cid);
+        }
       }
     }
     if (raw.entityOverrides !== undefined) {

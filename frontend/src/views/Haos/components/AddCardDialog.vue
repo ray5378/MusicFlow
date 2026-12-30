@@ -54,9 +54,10 @@ import HaosIcon from "./HaosIcon.vue";
 import EntityPicker from "./EntityPicker.vue";
 import type { HaosCardType } from "../types";
 
-const CARD_TYPES: HaosCardType[] = ["tile", "button", "entities", "heading", "camera"];
+const CARD_TYPES: HaosCardType[] = ["grid", "tile", "button", "entities", "heading", "camera"];
 const SINGLE_TYPES: HaosCardType[] = ["tile", "button", "entities", "camera"];
 const CARD_ICONS: Record<HaosCardType, string> = {
+  grid: "mdi:view-grid-plus-outline",
   tile: "mdi:view-grid-outline",
   button: "mdi:gesture-tap-button",
   entities: "mdi:format-list-bulleted",
