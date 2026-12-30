@@ -14,7 +14,7 @@ import {
 } from "./api";
 import { SaveQueue, type SaveState } from "./saveQueue";
 import { cleanOverride } from "./iconMap";
-import { nextViewId } from "./grid";
+import { nextViewId } from "./iconWall";
 import type {
   HaArea,
   HaEntity,
@@ -59,10 +59,6 @@ function normalizeDashboard(raw: any): HaosDashboard {
       cards.push({
         id: c.id,
         type: c.type,
-        x: Number(c.x) || 0,
-        y: Number(c.y) || 0,
-        w: Math.max(1, Number(c.w) || 1),
-        h: Math.max(1, Number(c.h) || 1),
         ...(typeof c.title === "string" ? { title: c.title } : {}),
         ...(typeof c.icon === "string" ? { icon: c.icon } : {}),
         ...(Array.isArray(c.entities) ? { entities: c.entities.filter((x: unknown) => typeof x === "string") } : {}),
@@ -78,9 +74,7 @@ function normalizeDashboard(raw: any): HaosDashboard {
       id: v.id,
       title: typeof v.title === "string" ? v.title : "",
       cards,
-      ...(v.mode === "icon-wall" || v.mode === "free" ? { mode: v.mode } : {}),
       ...(v.columns === null || (Number.isInteger(v.columns) && v.columns >= 1 && v.columns <= 12) ? { columns: v.columns } : {}),
-      ...(typeof v.square === "boolean" ? { square: v.square } : {}),
     });
   }
   if (raw?.entityOverrides && typeof raw.entityOverrides === "object") {

@@ -2,7 +2,6 @@
   <div
     class="haos-wall__cell"
     :class="{
-      'is-square': square,
       'is-readonly': !clickable,
       'is-unavailable': unavailable,
       'is-editing': editing || preview,
@@ -37,12 +36,13 @@ import type { HaosCard } from "../types";
 const props = withDefaults(
   defineProps<{
     card: HaosCard;
-    square?: boolean;
+    /** 当前单元格像素宽度(用于图标小幅自适应;不传则用卡片设置值) */
+    cellWidth?: number;
     editing?: boolean;
     /** 弹窗内实时预览:不触发真实设备动作 */
     preview?: boolean;
   }>(),
-  { square: true, editing: false, preview: false },
+  { cellWidth: 0, editing: false, preview: false },
 );
 
 const { t } = useI18n();
@@ -63,7 +63,13 @@ const showIcon = computed(() => props.card.showIcon !== false);
 const showState = computed(() => props.card.showState === true);
 const iconHeight = computed(() => {
   const h = props.card.iconHeight;
-  return typeof h === "number" && h >= 28 && h <= 64 ? h : 40;
+  const base = typeof h === "number" && h >= 28 && h <= 64 ? h : 40;
+  // 窄格(列数多/手机窄屏)时图标小幅缩小,避免图标挤占名称与状态空间
+  if (props.cellWidth > 0) {
+    const fitted = Math.max(20, Math.round(props.cellWidth * 0.44));
+    return Math.min(base, fitted);
+  }
+  return base;
 });
 
 const displayName = computed(() => {
@@ -144,6 +150,8 @@ async function onClick(): Promise<void> {
   gap: 6px;
   width: 100%;
   height: 100%;
+  /* 3A: 以格宽作为最小高度(宽时保持方形观感),内容更高时自动往下长高,保证名称/状态完整显示 */
+  min-height: var(--wall-cell-w, 0px);
   padding: 8px;
   box-sizing: border-box;
   text-align: center;
@@ -161,9 +169,6 @@ async function onClick(): Promise<void> {
   &:focus-visible {
     outline: 2px solid var(--fnos-blue);
     outline-offset: 2px;
-  }
-  &.is-square {
-    aspect-ratio: 1;
   }
   &.is-readonly {
     cursor: default;

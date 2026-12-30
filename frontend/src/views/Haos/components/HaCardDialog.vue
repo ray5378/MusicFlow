@@ -115,7 +115,6 @@
           <IconWallCell
             v-if="previewCard.type === 'tile' || previewCard.type === 'button'"
             :card="previewCard"
-            :square="square"
             preview
           />
           <CardHost v-else :card="previewCard" :editing="false" :zoomable="false" />
@@ -156,7 +155,7 @@ import IconWallCell from "./IconWallCell.vue";
 import CardHost from "./CardHost.vue";
 import EntityPicker from "./EntityPicker.vue";
 import IconPicker from "./IconPicker.vue";
-import { HAOS_CARD_DEFAULT_SIZE, HAOS_GRID_COLS, genHaosId } from "../grid";
+import { genHaosId } from "../iconWall";
 import { cleanOverride, domainDefaultIcon, resolveEntityIcon, resolveEntityName } from "../iconMap";
 import { useHaosStore } from "../store";
 import type { HaosCard, HaosCardColor, HaosCardType, HaosEntityOverride, HaosRowOverride } from "../types";
@@ -184,9 +183,8 @@ const props = withDefaults(
     card?: HaosCard | null;
     initialEntities?: string[];
     mobile?: boolean;
-    square?: boolean;
   }>(),
-  { cardType: "tile", card: null, initialEntities: () => [], mobile: false, square: true },
+  { cardType: "tile", card: null, initialEntities: () => [], mobile: false },
 );
 const emit = defineEmits<{
   (e: "update:modelValue", value: boolean): void;
@@ -283,7 +281,7 @@ const iconPickerEntity = computed(() => {
 /** 预览卡片:合并表单草稿中的标题/图标/显示项/覆盖,但不修改 store。 */
 const previewCard = computed<HaosCard>(() => {
   const base = draft.value;
-  if (!base) return { id: "preview", type: type.value, x: 0, y: 0, w: 4, h: 2 };
+  if (!base) return { id: "preview", type: type.value };
   const out: HaosCard = { ...base };
   const rows: Record<string, HaosRowOverride> = { ...(base.rows ?? {}) };
   for (const id of entityIds.value) {
@@ -344,14 +342,9 @@ function initDraft(): void {
   if (props.mode === "edit" && props.card) {
     base = JSON.parse(JSON.stringify(props.card)) as HaosCard;
   } else {
-    const size = HAOS_CARD_DEFAULT_SIZE[props.cardType];
     base = {
       id: genHaosId("c"),
       type: props.cardType,
-      x: 0,
-      y: 0,
-      w: props.mobile ? HAOS_GRID_COLS : size.w,
-      h: size.h,
       title: "",
       icon: "",
       showName: true,

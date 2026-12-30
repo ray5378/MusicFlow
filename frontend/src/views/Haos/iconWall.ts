@@ -1,12 +1,18 @@
-// 图标墙布局引擎(纯函数):自适应列数、占格规则、卡片排序、示例布局生成。
-// 对齐 HA 原生网格卡片(容器级 columns / square)与按钮卡片(点击切换状态),便于单测。
+// 图标墙布局引擎(纯函数):对齐 HA sections 视图的网格规则。
+// 列数:手动 1-12 优先;自动按 HA 最小列宽 320px 的容器宽度公式推导(同 hui-sections-view._computeColumnCount)。
+// 占格规则、分区拆分、卡片排序与示例布局在此维护,便于单测。
 import { getIconWallAction } from "./entityControl";
-import { HAOS_GRID_COLS, genHaosId } from "./grid";
-import type { HaEntity, HaosCard, HaosViewMode } from "./types";
+import type { HaEntity, HaosCard, HaosView } from "./types";
 
-/** 自动列数断点(按容器宽度):手机 4 / 平板 6 / 桌面 8。 */
-export const ICON_WALL_BREAKPOINTS = { mobile: 640, tablet: 1024 } as const;
-export const ICON_WALL_AUTO = { mobile: 4, tablet: 6, desktop: 8 } as const;
+/** HA sections 视图原值:单列最小宽度 320px;列间距桌面 32px、≤600px 视口 8px。 */
+export const ICON_WALL_COLUMN_MIN_WIDTH = 320;
+export const ICON_WALL_COLUMN_GAP = 32;
+export const ICON_WALL_COLUMN_GAP_NARROW = 8;
+export const ICON_WALL_NARROW_BREAKPOINT = 600;
+/** 图标墙整块最大宽度:对应 HA sections 单列(section)上限 500px,超出居中留白,列数越多每格越窄。 */
+export const ICON_WALL_MAX_WIDTH = 500;
+/** 图标墙格间距:对应 HA grid section 内部 --column-gap / --row-gap 默认 8px。 */
+export const ICON_WALL_GAP = 8;
 export const ICON_WALL_MIN_COLUMNS = 1;
 export const ICON_WALL_MAX_COLUMNS = 12;
 
@@ -21,6 +27,20 @@ export type IconWallSection = {
   endIndex: number;
   cards: HaosCard[];
 };
+
+/** 卡片/视图 ID 生成(原 grid.ts,自由网格移除后并入此处)。 */
+export function genHaosId(prefix: string): string {
+  const rand = Math.random().toString(36).slice(2, 8);
+  return `${prefix}_${Date.now().toString(36)}${rand}`;
+}
+
+/** 找到新视图 id(避免与现有重复)。 */
+export function nextViewId(views: HaosView[]): string {
+  const ids = new Set(views.map((v) => v.id));
+  let id = genHaosId("v");
+  while (ids.has(id)) id = genHaosId("v");
+  return id;
+}
 
 /** 按 heading 把扁平卡片列表拆成分区,供每个分区末尾渲染 HA 式编辑/添加入口。 */
 export function splitIconWallSections(cards: HaosCard[]): IconWallSection[] {
@@ -97,14 +117,31 @@ export function insertHeadingAtSection(cards: HaosCard[], sectionId: string | nu
   return next;
 }
 
-/** 计算实际列数:手动值 1-12 全端统一;否则按容器宽度自适应 4/6/8。 */
+/**
+ * 计算实际列数:
+ * - 手动 1-12 全端统一,不受容器宽度影响(窄屏每格等比缩窄,由高度自适应兜底);
+ * - 自动:照 HA sections 视图公式 floor((容器宽 - 间距) / (320 + 间距)),clamp 1-12。
+ *   (间距:≤600px 视口取 8px,否则 32px)
+ */
 export function resolveIconWallColumns(containerWidth: number, manualColumns?: number | null): number {
   if (typeof manualColumns === "number" && Number.isInteger(manualColumns)) {
     return Math.min(ICON_WALL_MAX_COLUMNS, Math.max(ICON_WALL_MIN_COLUMNS, manualColumns));
   }
-  if (containerWidth < ICON_WALL_BREAKPOINTS.mobile) return ICON_WALL_AUTO.mobile;
-  if (containerWidth < ICON_WALL_BREAKPOINTS.tablet) return ICON_WALL_AUTO.tablet;
-  return ICON_WALL_AUTO.desktop;
+  const gap = containerWidth <= ICON_WALL_NARROW_BREAKPOINT ? ICON_WALL_COLUMN_GAP_NARROW : ICON_WALL_COLUMN_GAP;
+  const cols = Math.floor((containerWidth - gap) / (ICON_WALL_COLUMN_MIN_WIDTH + gap));
+  return Math.min(ICON_WALL_MAX_COLUMNS, Math.max(ICON_WALL_MIN_COLUMNS, cols));
+}
+
+/** 整块网格的布局宽度:不超过 HA 单列(section)上限 500px(容器更窄时取容器宽度)。 */
+export function iconWallLayoutWidth(containerWidth: number): number {
+  return Math.max(0, Math.min(containerWidth, ICON_WALL_MAX_WIDTH));
+}
+
+/** 单格宽度(用于图标自适应):(布局宽度 - 间距) / 列数。 */
+export function iconWallCellWidth(containerWidth: number, columns: number): number {
+  const cols = Math.min(ICON_WALL_MAX_COLUMNS, Math.max(ICON_WALL_MIN_COLUMNS, columns));
+  const content = iconWallLayoutWidth(containerWidth) - ICON_WALL_GAP * (cols - 1);
+  return Math.max(0, content / cols);
 }
 
 /** 图标墙占格规则(D28):单实体卡 1 格;heading/entities 整行;camera 2×2(不足 2 列占整行)。 */
@@ -119,39 +156,6 @@ export function iconWallSpan(card: HaosCard, columns: number): IconWallSpan {
   return { colSpan: 1, rowSpan: 1, fullRow: false };
 }
 
-/**
- * 按当前列数把卡片顺序重排成整齐网格,并同步写回 x/y/w/h,
- * 保证用户切换到自由网格视图时不重叠、不乱位。
- */
-export function reflowIconWallCards(cards: HaosCard[], columns: number): HaosCard[] {
-  const cols = Math.min(ICON_WALL_MAX_COLUMNS, Math.max(ICON_WALL_MIN_COLUMNS, columns));
-  let row = 0;
-  let col = 0;
-  return cards.map((card) => {
-    const span = iconWallSpan(card, cols);
-    if (span.fullRow && col > 0) {
-      row += 1;
-      col = 0;
-    }
-    // 将 cols 等分映射到 12 列自由网格,保证 x/w 为整数且 x+w<=12、行内铺满
-    const x = span.fullRow ? 0 : Math.floor((col * HAOS_GRID_COLS) / cols);
-    const nextX = span.fullRow ? HAOS_GRID_COLS : Math.floor(((col + span.colSpan) * HAOS_GRID_COLS) / cols);
-    const w = Math.max(1, nextX - x);
-    const out: HaosCard = { ...card, x, y: row * 2, w, h: span.rowSpan * 2 };
-    if (span.fullRow) {
-      row += span.rowSpan;
-      col = 0;
-    } else {
-      col += span.colSpan;
-      if (col >= cols) {
-        row += 1;
-        col = 0;
-      }
-    }
-    return out;
-  });
-}
-
 /** 顺序移动(from→to),返回新数组(不修改入参)。 */
 export function reorderCards(cards: HaosCard[], fromIndex: number, toIndex: number): HaosCard[] {
   if (fromIndex < 0 || fromIndex >= cards.length || toIndex < 0 || toIndex >= cards.length) {
@@ -163,11 +167,6 @@ export function reorderCards(cards: HaosCard[], fromIndex: number, toIndex: numb
   return next;
 }
 
-/** 视图默认模式:旧视图缺 mode 按 free,新建视图按 icon-wall(D25)。 */
-export function viewModeOf(view: { mode?: HaosViewMode } | null | undefined): HaosViewMode {
-  return view?.mode === "icon-wall" ? "icon-wall" : "free";
-}
-
 /** 从当前可用实体生成示例图标墙布局(D36):不写死 entity_id,最多 12 张可控实体卡。 */
 export function buildSampleIconWallView(
   entities: HaEntity[],
@@ -176,9 +175,7 @@ export function buildSampleIconWallView(
 ): {
   id: string;
   title: string;
-  mode: "icon-wall";
   columns: null;
-  square: true;
   cards: HaosCard[];
 } {
   const priority = ["light", "switch", "input_boolean", "fan", "scene", "cover", "climate", "media_player", "button", "input_button", "script"];
@@ -193,27 +190,17 @@ export function buildSampleIconWallView(
   const heading: HaosCard = {
     id: genHaosId("c"),
     type: "heading",
-    x: 0,
-    y: 0,
-    w: HAOS_GRID_COLS,
-    h: 1,
     title,
   };
   const cards: HaosCard[] = usable.map((e) => ({
     id: `c_${e.entity_id.replace(/[^A-Za-z0-9_-]/g, "_")}`,
     type: "tile",
-    x: 0,
-    y: 0,
-    w: 4,
-    h: 2,
     entities: [e.entity_id],
   }));
   return {
     id: genHaosId("v"),
     title,
-    mode: "icon-wall",
     columns: null,
-    square: true,
-    cards: reflowIconWallCards([heading, ...cards], ICON_WALL_AUTO.desktop),
+    cards: [heading, ...cards],
   };
 }

@@ -365,7 +365,7 @@
       "connected": "Connected",
       "connectedVersion": "Connected to HA {version}",
       "connecting": "Connecting…",
-      "disconnected": "Disconnected, reconnecting",
+      "disconnected": "HA connection cleared",
       "disconnectedAttempt": "Disconnected, reconnecting (attempt {count})",
       "retry": "Retry now",
       "notConfiguredHint": "Enter your own Home Assistant URL and long-lived access token to get started; the token's permissions in HA determine which entities you can see and control.",
@@ -384,7 +384,6 @@
       "urlInvalid": "Enter a valid HA URL (http/https/ws/wss)",
       "tokenRequired": "Enter a long-lived access token",
       "saved": "HA connection saved",
-      "disconnected": "HA connection cleared",
       "saveFailed": "Failed to save HA connection"
     },
     "header": {
@@ -418,8 +417,7 @@
     "toolbar": {
       "untitledView": "Untitled view",
       "viewSettings": "View settings",
-      "addCard": "Add card",
-      "emptyHint": "No cards yet. Click \"Edit\" at the top right, then \"Add card\"."
+      "addCard": "Add card"
     },
     "cards": {
       "tile": "Tile",
@@ -532,18 +530,12 @@
       "deleteConfirm": "Delete this card?",
       "delete": "Delete",
       "editCard": "Edit",
-      "moveUp": "Move up",
-      "moveDown": "Move down",
       "save": "Save",
       "resize": "Drag to resize"
     },
     "wall": {
-      "mode": "View mode",
-      "modeIconWall": "Icon wall (HA grid)",
-      "modeFree": "Free grid (12 columns)",
       "columns": "Columns",
-      "auto": "Auto (4/6/8)",
-      "square": "Render cards as squares",
+      "auto": "Auto (fit width)",
       "showName": "Show name",
       "showState": "Show state",
       "showIcon": "Show icon",

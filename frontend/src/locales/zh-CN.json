@@ -365,7 +365,7 @@
       "connected": "已连接",
       "connectedVersion": "已连接 HA {version}",
       "connecting": "连接中…",
-      "disconnected": "已断开，重连中",
+      "disconnected": "已断开 HA 连接",
       "disconnectedAttempt": "已断开，重连中（第 {count} 次）",
       "retry": "立即重试",
       "notConfiguredHint": "填写你自己的 Home Assistant 地址和长期访问令牌后即可使用；可看可控制哪些设备由该令牌在 HA 中的权限决定。",
@@ -384,7 +384,6 @@
       "urlInvalid": "请输入合法的 HA 地址（http/https/ws/wss）",
       "tokenRequired": "请填写长期访问令牌",
       "saved": "HA 连接已保存",
-      "disconnected": "已断开 HA 连接",
       "saveFailed": "保存 HA 连接失败"
     },
     "header": {
@@ -418,8 +417,7 @@
     "toolbar": {
       "untitledView": "未命名视图",
       "viewSettings": "视图设置",
-      "addCard": "添加卡片",
-      "emptyHint": "还没有卡片，点右上角「编辑」→「添加卡片」"
+      "addCard": "添加卡片"
     },
     "cards": {
       "tile": "磁贴",
@@ -532,18 +530,12 @@
       "deleteConfirm": "删除这张卡片？",
       "delete": "删除",
       "editCard": "编辑",
-      "moveUp": "上移",
-      "moveDown": "下移",
       "save": "保存",
       "resize": "拖动缩放"
     },
     "wall": {
-      "mode": "视图模式",
-      "modeIconWall": "图标墙（HA 网格）",
-      "modeFree": "自由网格（12 列）",
       "columns": "列数",
-      "auto": "自动（4/6/8）",
-      "square": "正方形卡片",
+      "auto": "自动（按屏幕宽度）",
       "showName": "显示名称",
       "showState": "显示状态",
       "showIcon": "显示图标",

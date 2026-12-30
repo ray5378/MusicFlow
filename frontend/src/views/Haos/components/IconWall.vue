@@ -63,9 +63,9 @@
           <IconWallCell
             v-if="card.type === 'tile' || card.type === 'button'"
             :card="card"
-            :square="square"
             :editing="editing"
             :preview="preview"
+            :cell-width="cellWidth"
           />
           <CardHost v-else :card="card" :editing="editing" />
         </div>
@@ -143,7 +143,15 @@ import { computed, onBeforeUnmount, onMounted, ref } from "vue";
 import { useI18n } from "vue-i18n";
 import IconWallCell from "./IconWallCell.vue";
 import CardHost from "./CardHost.vue";
-import { iconWallSpan, reorderCards, resolveIconWallColumns, splitIconWallSections } from "../iconWall";
+import {
+  ICON_WALL_GAP,
+  ICON_WALL_MAX_WIDTH,
+  iconWallCellWidth,
+  iconWallSpan,
+  reorderCards,
+  resolveIconWallColumns,
+  splitIconWallSections,
+} from "../iconWall";
 import type { IconWallSection } from "../iconWall";
 import type { HaosCard, HaosView } from "../types";
 
@@ -167,26 +175,33 @@ const containerWidth = ref(1200);
 const dragIndex = ref(-1);
 let observer: ResizeObserver | null = null;
 
+// 容器宽度取父级可用宽度(网格自身受 500px 上限约束,不能拿它当容器宽度):
+// 自动列数按 HA 320px 最小列宽公式推导,列间距 8px。
+const measuredHost = (): HTMLElement | null => rootRef.value?.parentElement ?? rootRef.value;
+
 onMounted(() => {
-  if (!rootRef.value) return;
-  containerWidth.value = rootRef.value.clientWidth || 1200;
+  const el = measuredHost();
+  if (!el) return;
+  containerWidth.value = el.clientWidth || 1200;
   if (typeof ResizeObserver !== "undefined") {
     observer = new ResizeObserver((entries) => {
       const w = entries[0]?.contentRect.width;
       if (w) containerWidth.value = w;
     });
-    observer.observe(rootRef.value);
+    observer.observe(el);
   }
 });
 onBeforeUnmount(() => observer?.disconnect());
 
 const sections = computed(() => splitIconWallSections(props.view.cards));
 const columns = computed(() => resolveIconWallColumns(containerWidth.value, props.view.columns));
-const square = computed(() => props.view.square !== false);
+const cellWidth = computed(() => iconWallCellWidth(containerWidth.value, columns.value));
 
 const gridStyle = computed<Record<string, string>>(() => ({
   "--wall-cols": String(columns.value),
-  "--wall-gap": "8px",
+  "--wall-gap": `${ICON_WALL_GAP}px`,
+  "--wall-cell-w": `${Math.round(cellWidth.value * 100) / 100}px`,
+  maxWidth: `${ICON_WALL_MAX_WIDTH}px`,
 }));
 
 function itemStyle(card: HaosCard): Record<string, string | undefined> {
@@ -228,13 +243,18 @@ function onCommand(cmd: string, card: HaosCard, idx: number): void {
   gap: var(--wall-gap, 8px);
   align-items: stretch;
   min-width: 0;
+  /* 对齐 HA sections 视图:整块宽度上限 500px(单列 section 上限),居中留白 */
+  width: 100%;
+  max-width: 500px;
+  margin-inline: auto;
 }
 .haos-wall__item {
   position: relative;
   min-width: 0;
   min-height: 96px;
   border-radius: var(--fnos-radius-lg);
-  &:has(.haos-wall__cell.is-square) {
+  /* 图标墙卡片:高度由内容/格宽自适应(见 IconWallCell --wall-cell-w),不再强制正方形 */
+  &:has(.haos-wall__cell) {
     min-height: 0;
   }
   &.is-dragging {
