@@ -1086,6 +1086,11 @@ export function validateManifest(manifest: any): string | null {
     }
     if (!VALID_CAPS.includes(c)) return `manifest.capabilities 含非法能力: ${String(c)}`;
   }
+  // navEntry(可插拔导航入口,2026-12-30):只允许随主程序发版的内置插件声明;
+  // 外置沙箱插件没有前端页面/路由加载能力,声明即拒绝(避免清单展示与实际能力不符)。
+  if (manifest.navEntry !== undefined) {
+    return "manifest.navEntry 仅内置插件可声明(外置插件无前端页面能力)";
+  }
   if (!Array.isArray(manifest.configSchema)) return "manifest.configSchema 必须是数组";
   const seenKeys = new Set<string>();
   for (let i = 0; i < manifest.configSchema.length; i++) {

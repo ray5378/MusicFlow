@@ -322,6 +322,17 @@ app.put("/v1/plugins/:id/reset-config", adminMiddleware, async (c) => {
   if (contentJudge) {
     await clearPlaybackCachesForContentJudge();
   }
+  // 2026-12-30:恢复默认配置后同样执行「保存后钩子」,与 PUT 保存配置链路一致
+  // (如 HAOS 开关恢复默认关闭时立刻断开已有 HA 会话/WS,不靠路由里再加特判)。
+  let prevResetCfg: any = {};
+  try { prevResetCfg = p.config ? JSON.parse(p.config) : {}; } catch { /* keep {} */ }
+  await runConfigAfterSaveHooks({
+    row: p,
+    manifest,
+    prevConfig: prevResetCfg,
+    body: { config: fresh },
+    nextConfig: fresh,
+  });
   return c.json({ success: true, config: fresh });
 });
 

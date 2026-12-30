@@ -38,5 +38,5 @@ export const ROUTE_PERM: Record<string, PermKey | undefined> = {
   "/groups": undefined, // 管理页仍按 requiresAdmin
   "/flows": PERM.FLOW_MANAGE,
   "/study": PERM.STUDY_BROWSE,
-  "/haos": undefined, // HAOS 所有登录用户可见,权限由各自 HA 令牌决定
+  // 插件提供的页面条目(如 HAOS)不入此表:可见性由插件 manifest.navEntry + 启用开关决定。
 };

@@ -1000,6 +1000,11 @@ export function initDatabase() {
       updated_at INTEGER NOT NULL,
       updated_by TEXT
     );
+    CREATE TABLE IF NOT EXISTS user_nav_order (
+      user_id TEXT PRIMARY KEY,
+      order_json TEXT NOT NULL DEFAULT '[]',
+      updated_at INTEGER NOT NULL
+    );
     CREATE INDEX IF NOT EXISTS idx_playlists_plugin_logical ON playlists(plugin_logical_id);
     CREATE INDEX IF NOT EXISTS idx_play_history_user_played ON play_history(user_id, played_at);
     CREATE INDEX IF NOT EXISTS idx_plugin_auto_match_jobs_status ON plugin_auto_match_jobs(status, priority, requested_at);

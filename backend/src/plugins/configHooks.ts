@@ -18,6 +18,9 @@ import { SMART_SHUFFLE_PLUGIN_ID } from "../services/smartShuffle/constants.js";
 import { CONTENT_JUDGE_PLUGIN_ID } from "../services/plugin/core/contentJudge.js";
 import { validateCron } from "../utils/cron.js";
 import { apiError, apiErrorStatus, BusinessErrorCode } from "../utils/errors.js";
+import { HAOS_ENABLED_CONFIG_KEY, HAOS_PLUGIN_ID } from "../services/plugin/core/haos.js";
+import { closeAllHaosClients } from "../services/haos/ws.js";
+import { stopAllHaosSessions } from "../services/haos/session.js";
 
 export interface PluginRowLike {
   id?: string | null;
@@ -168,6 +171,19 @@ const HOOKS: PluginConfigSaveHook[] = [
     },
     async afterSave(ctx) {
       if (ctx.body.config !== undefined) await clearPlaybackCachesForContentJudge();
+    },
+  },
+  {
+    // HAOS 全局开关(2026-12-30):关闭后立即断开所有用户已建立的 HA 实时通道(WS)
+    // 与按用户会话(含 HA 长连接);打开无副作用(用户进入页面时按需重连)。
+    // 仅当本次确实保存了配置才处理;每用户连接配置与仪表板数据不动。
+    id: HAOS_PLUGIN_ID,
+    afterSave(ctx) {
+      if (ctx.body?.config === undefined) return;
+      const cfg = ctx.nextConfig;
+      if (cfg && typeof cfg === "object" && (cfg as any)[HAOS_ENABLED_CONFIG_KEY] === true) return;
+      closeAllHaosClients();
+      stopAllHaosSessions();
     },
   },
   {

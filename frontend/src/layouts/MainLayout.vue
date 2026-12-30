@@ -24,30 +24,50 @@
         <img src="/favicon.png" loading="lazy" decoding="async" alt="MusicFlow" class="logo-img" />
         <span v-if="!sidebarCollapsed || isMobile" class="logo-text">MusicFlow</span>
       </div>
-      <el-menu :default-active="activeMenu" :collapse="!isMobile && sidebarCollapsed" router class="sidebar-menu" @select="closeMobileNav">
-        <el-menu-item index="/"><MfIcon name="Home" /><template #title>{{ t('layout.home') }}</template></el-menu-item>
-        <el-menu-item v-if="authStore.hasPerm(PERM.PLAYLIST_VIEW)" index="/playlists" @mouseenter="prefetchRoute('/playlists')"><MfIcon name="List" /><template #title>{{ t('layout.playlists') }}</template></el-menu-item>
-        <el-menu-item v-if="authStore.hasPerm(PERM.LIBRARY_BROWSE)" index="/songs" @mouseenter="prefetchRoute('/songs')"><MfIcon name="Headphones" /><template #title>{{ t('layout.music') }}</template></el-menu-item>
-        <el-menu-item v-if="authStore.hasPerm(PERM.LIBRARY_BROWSE)" index="/artists" @mouseenter="prefetchRoute('/artists')"><MfIcon name="User" /><template #title>{{ t('layout.artists') }}</template></el-menu-item>
-        <el-menu-item v-if="authStore.hasPerm(PERM.LIBRARY_BROWSE)" index="/albums" @mouseenter="prefetchRoute('/albums')"><MfIcon name="Disc3" /><template #title>{{ t('layout.albums') }}</template></el-menu-item>
-        <el-menu-item v-if="authStore.hasPerm(PERM.FAVORITES_MANAGE)" index="/favorites" @mouseenter="prefetchRoute('/favorites')"><MfIcon name="Heart" :filled="true" :size="16" /><template #title>{{ t('layout.favorites') }}</template></el-menu-item>
-        <el-menu-item v-if="authStore.hasPerm(PERM.LIBRARY_BROWSE)" index="/genres" @mouseenter="prefetchRoute('/genres')"><MfIcon name="Library" /><template #title>{{ t('layout.genres') }}</template></el-menu-item>
-        <el-menu-item v-if="authStore.isAdmin || authStore.hasPerm(PERM.RENDERER_MANAGE) || authStore.hasPerm(PERM.RENDERER_USE)" index="/groups" @mouseenter="prefetchRoute('/groups')"><MfIcon name="Speaker" /><template #title>{{ t('layout.players') }}</template></el-menu-item>
-        <el-menu-item v-if="authStore.isAdmin || authStore.hasPerm(PERM.FLOW_MANAGE)" index="/flows" @mouseenter="prefetchRoute('/flows')"><MfIcon name="Workflow" /><template #title>{{ t('layout.flows') }}</template></el-menu-item>
-        <el-menu-item v-if="authStore.hasPerm(PERM.HISTORY_MANAGE)" index="/history" @mouseenter="prefetchRoute('/history')"><MfIcon name="Clock" /><template #title>{{ t('layout.playHistory') }}</template></el-menu-item>
-        <el-menu-item v-if="authStore.hasPerm(PERM.STUDY_BROWSE)" index="/study" @mouseenter="prefetchRoute('/study')"><MfIcon name="BookOpen" /><template #title>{{ t('layout.study') }}</template></el-menu-item>
-        <!-- HAOS 所有登录用户均可见:各自填写 HA 地址与令牌,权限由 HA 端令牌决定 -->
-        <el-menu-item index="/haos" @mouseenter="prefetchRoute('/haos')"><MfIcon name="HomeAssistant" /><template #title>{{ t('layout.haos') }}</template></el-menu-item>
-        <el-divider v-if="authStore.isAdmin" />
-        <el-menu-item v-if="authStore.isAdmin" index="/admin/plugins" @mouseenter="prefetchRoute('/admin/plugins')"><MfIcon name="Cable" /><template #title>{{ t('layout.pluginManage') }}</template></el-menu-item>
-        <el-menu-item v-if="authStore.isAdmin" index="/admin/sources" @mouseenter="prefetchRoute('/admin/sources')"><MfIcon name="FolderOpen" /><template #title>{{ t('layout.mediaSources') }}</template></el-menu-item>
-        <el-menu-item v-if="authStore.isAdmin" index="/admin/fetch" @mouseenter="prefetchRoute('/admin/fetch')"><MfIcon name="Download" /><template #title>{{ t('layout.fetchManage') }}</template></el-menu-item>
-        <el-menu-item v-if="authStore.hasPerm(PERM.RENDERER_USE)" index="/audio" @mouseenter="prefetchRoute('/audio')"><MfIcon name="SlidersHorizontal" /><template #title>{{ t('layout.audio') }}</template></el-menu-item>
-        <el-menu-item v-if="authStore.isAdmin" index="/admin/notify" @mouseenter="prefetchRoute('/admin/notify')"><MfIcon name="Bell" /><template #title>{{ t('layout.notifyManage') }}</template></el-menu-item>
-        <el-menu-item v-if="authStore.isAdmin" index="/admin/users" @mouseenter="prefetchRoute('/admin/users')"><MfIcon name="User" /><template #title>{{ t('layout.userManage') }}</template></el-menu-item>
-        <el-menu-item index="/settings" @mouseenter="prefetchRoute('/settings')"><MfIcon name="Settings" /><template #title>{{ t('layout.systemSettings') }}</template></el-menu-item>
+      <!-- 可插拔导航(2026-12-30):条目 = 核心页面表 + 插件 manifest.navEntry,标题/图标/显隐
+           不再写死在模板里;编辑态可拖拽排序(手机端用上下移按钮),顺序按用户存服务端。 -->
+      <el-menu :default-active="activeMenu" :collapse="!isMobile && sidebarCollapsed" class="sidebar-menu" @select="onMenuSelect">
+        <el-menu-item
+          v-for="(item, idx) in visibleNavEntries"
+          :key="item.id"
+          :index="item.path"
+          :draggable="navEditing"
+          :class="{ 'nav-item-editing': navEditing, 'nav-drag-over': dragOverId === item.id && dragNavId !== item.id }"
+          @mouseenter="prefetchRoute(item.path)"
+          @dragstart="onNavDragStart($event, item)"
+          @dragover.prevent="onNavDragOver(item)"
+          @dragleave="onNavDragLeave(item)"
+          @drop.prevent="onNavDrop(item)"
+          @dragend="onNavDragEnd"
+        >
+          <MfIcon :name="item.icon" :filled="item.filled" :size="item.size" />
+          <template #title>
+            <span class="nav-title-row">
+              <span class="nav-title-text">{{ item.label }}</span>
+              <span v-if="navEditing && isMobile" class="nav-move-btns">
+                <button type="button" class="nav-move-btn" :disabled="idx === 0" :aria-label="t('layout.moveUp')" @click.stop="moveNavItem(idx, -1)"><MfIcon name="ChevronUp" :size="14" /></button>
+                <button type="button" class="nav-move-btn" :disabled="idx === visibleNavEntries.length - 1" :aria-label="t('layout.moveDown')" @click.stop="moveNavItem(idx, 1)"><MfIcon name="ChevronDown" :size="14" /></button>
+              </span>
+            </span>
+          </template>
+        </el-menu-item>
       </el-menu>
       <div class="sidebar-footer">
+        <div class="nav-edit-row">
+          <template v-if="!navEditing">
+            <button type="button" class="nav-edit-btn" :title="t('layout.editNav')" :aria-label="t('layout.editNav')" @click="startNavEdit">
+              <MfIcon name="Pencil" :size="14" /><span v-if="!sidebarCollapsed || isMobile" class="nav-edit-label">{{ t('layout.editNav') }}</span>
+            </button>
+          </template>
+          <template v-else>
+            <button type="button" class="nav-edit-btn nav-edit-done" :title="t('layout.navDone')" :aria-label="t('layout.navDone')" @click="finishNavEdit">
+              <MfIcon name="Check" :size="14" /><span v-if="!sidebarCollapsed || isMobile" class="nav-edit-label">{{ t('layout.navDone') }}</span>
+            </button>
+            <button type="button" class="nav-edit-btn" :title="t('layout.navReset')" :aria-label="t('layout.navReset')" @click="resetNavOrder">
+              <MfIcon name="RotateCcw" :size="14" /><span v-if="!sidebarCollapsed || isMobile" class="nav-edit-label">{{ t('layout.navReset') }}</span>
+            </button>
+          </template>
+        </div>
         <el-dropdown @command="handleCommand">
           <span class="user-info"><MfIcon name="User" /><span v-if="!sidebarCollapsed || isMobile">{{ authStore.username }}</span></span>
           <template #dropdown>
@@ -466,15 +486,17 @@ import PlayerSwitcher from "@/components/PlayerSwitcher.vue";
 import { ElMessage } from "element-plus";
 import api from "@/api";
 import { usePagedPlaylists } from "@/composables/usePagedPlaylists";
-import { PERM } from "@/utils/perms";
 import { coverUrl as coverArtUrl } from "@/utils/cover";
+import { buildNavItems, CORE_NAV_ENTRIES, type NavItem, type NavPluginEntry } from "@/nav/navEntries";
+import { useNavStore } from "@/stores/nav";
 
-const { t } = useI18n();
+const { t, locale } = useI18n();
 const route = useRoute();
 const router = useRouter();
 const authStore = useAuthStore();
 const playerStore = usePlayerStore();
 const favoritesStore = useFavoritesStore();
+const navStore = useNavStore();
 
 // 流转播放初始化(恢复投屏目标 + 注册本机 peer + 连 WS + 建 20s 轮询)会打两次全量
 // /v1/peers:实测单次 809ms / 329KB,与首页首屏的 3 个关键 XHR 同时发出会争用
@@ -556,6 +578,8 @@ function prefetchRoute(path: string): void {
 onMounted(() => {
   if (!authStore.isLoggedIn) return;
   schedulePlayerPeers();
+  navStore.load().catch(() => {});
+  window.addEventListener("mf:plugin-config-saved", onPluginConfigSaved);
 });
 const sidebarCollapsed = ref(false);
 
@@ -621,6 +645,7 @@ onUnmounted(() => {
   window.removeEventListener("pagehide", pauseForGesture);
   window.removeEventListener("pagehide", reportOfflineOnPageHide);
   window.removeEventListener("freeze", pauseForGesture);
+  window.removeEventListener("mf:plugin-config-saved", onPluginConfigSaved);
   document.documentElement.classList.remove("tab-hidden");
 });
 
@@ -646,6 +671,109 @@ const isCurrentFavorite = computed(() => {
 });
 
 const activeMenu = computed(() => route.path);
+
+// ===== 可插拔导航 + 编辑态拖拽排序(2026-12-30) =====
+// 条目 = 核心页面表(按权限过滤) + 插件 manifest 声明的条目(由 /v1/nav 下发),
+// 顺序 = 用户保存的顺序优先、新条目按默认位次追加;改序走 PUT /v1/nav/order。
+const navEditing = ref(false);
+const dragNavId = ref("");
+const dragOverId = ref("");
+
+const visibleNavEntries = computed<NavItem[]>(() =>
+  buildNavItems({
+    core: CORE_NAV_ENTRIES,
+    pluginEntries: navStore.pluginEntries as NavPluginEntry[],
+    order: navStore.order,
+    ctx: {
+      isAdmin: authStore.isAdmin,
+      hasPerm: (p) => authStore.hasPerm(p),
+    },
+    t,
+    lang: String(locale.value || "zh-CN"),
+  }),
+);
+
+function onMenuSelect(index: string) {
+  // 编辑导航时点击条目不跳转(拖拽/点选不误触路由);退出编辑后恢复正常跳转。
+  if (navEditing.value) return;
+  closeMobileNav();
+  if (route.path !== index) router.push(index);
+}
+function startNavEdit() {
+  navEditing.value = true;
+  dragNavId.value = "";
+  dragOverId.value = "";
+}
+function finishNavEdit() {
+  navEditing.value = false;
+  dragNavId.value = "";
+  dragOverId.value = "";
+}
+async function persistNavOrder(ids: string[]): Promise<void> {
+  try {
+    await navStore.saveOrder(ids);
+  } catch {
+    ElMessage.error(t("common.operationFailed"));
+  }
+}
+async function moveNavItem(fromIdx: number, dir: number): Promise<void> {
+  const ids = visibleNavEntries.value.map((i) => i.id);
+  const to = fromIdx + dir;
+  if (fromIdx < 0 || to < 0 || to >= ids.length) return;
+  const next = ids.slice();
+  const [moved] = next.splice(fromIdx, 1);
+  next.splice(to, 0, moved);
+  await persistNavOrder(next);
+}
+function onNavDragStart(e: DragEvent, item: NavItem) {
+  if (!navEditing.value) {
+    e.preventDefault();
+    return;
+  }
+  dragNavId.value = item.id;
+  dragOverId.value = "";
+  try {
+    e.dataTransfer?.setData("text/plain", item.id);
+    if (e.dataTransfer) e.dataTransfer.effectAllowed = "move";
+  } catch { /* ignore */ }
+}
+function onNavDragOver(item: NavItem) {
+  if (!navEditing.value || !dragNavId.value || dragNavId.value === item.id) return;
+  dragOverId.value = item.id;
+}
+function onNavDragLeave(item: NavItem) {
+  if (dragOverId.value === item.id) dragOverId.value = "";
+}
+async function onNavDrop(item: NavItem) {
+  const from = dragNavId.value;
+  dragNavId.value = "";
+  dragOverId.value = "";
+  if (!navEditing.value || !from || from === item.id) return;
+  const ids = visibleNavEntries.value.map((i) => i.id);
+  const fromIdx = ids.indexOf(from);
+  const toIdx = ids.indexOf(item.id);
+  if (fromIdx < 0 || toIdx < 0) return;
+  const next = ids.slice();
+  next.splice(fromIdx, 1);
+  next.splice(toIdx, 0, from);
+  await persistNavOrder(next);
+}
+function onNavDragEnd() {
+  dragNavId.value = "";
+  dragOverId.value = "";
+}
+async function resetNavOrder(): Promise<void> {
+  try {
+    await navStore.resetOrder();
+    ElMessage.success(t("layout.navResetDone"));
+  } catch {
+    ElMessage.error(t("common.operationFailed"));
+  }
+}
+// 管理端保存插件配置后(如打开/关闭 HAOS 开关)广播事件 → 重新拉取导航条目即时生效。
+function onPluginConfigSaved() {
+  navStore.load(true).catch(() => {});
+}
 
 // 按路由映射主题：favorites→红, history→绿, 其余→蓝
 const pageTheme = computed(() => {
@@ -683,7 +811,7 @@ const playModeTooltip = computed(() => {
 function formatTime(seconds: number) { const m = Math.floor(seconds / 60); const s = Math.floor(seconds % 60); return `${m}:${s.toString().padStart(2, "0")}`; }
 
 function handleCommand(cmd: string) {
-  if (cmd === "logout") { authStore.logout(); router.push("/login"); }
+  if (cmd === "logout") { navStore.resetLocal(); authStore.logout(); router.push("/login"); }
 }
 
 function playFromQueue(idx: number) {
@@ -1013,6 +1141,50 @@ watch(controlsDrawerOpen, (open) => {
       border-color: var(--mf-border-1);
       margin: 12px 16px;
     }
+    /* ===== 可插拔导航编辑态(2026-12-30) ===== */
+    :deep(.el-menu-item.nav-item-editing) {
+      cursor: grab;
+      user-select: none;
+      -webkit-user-drag: element;
+    }
+    :deep(.el-menu-item.nav-item-editing:active) { cursor: grabbing; }
+    :deep(.el-menu-item.nav-drag-over) {
+      box-shadow: inset 0 2px 0 0 var(--fnos-red);
+    }
+    .nav-title-row {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      flex: 1;
+      min-width: 0;
+    }
+    .nav-title-text {
+      flex: 1;
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .nav-move-btns {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      flex-shrink: 0;
+    }
+    .nav-move-btn {
+      width: 24px;
+      height: 24px;
+      padding: 0;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      background: transparent;
+      border: 1px solid var(--mf-border-1);
+      border-radius: 6px;
+      color: var(--fnos-text-secondary);
+      cursor: pointer;
+      &:disabled { opacity: 0.35; cursor: not-allowed; }
+    }
   }
 
   .sidebar-footer {
@@ -1020,6 +1192,39 @@ watch(controlsDrawerOpen, (open) => {
     /* 移除 border-top —— 侧栏底部与上方菜单区是一整块连续画布 */
     border-top: none;
     flex-shrink: 0;
+    .nav-edit-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin-bottom: 6px;
+    }
+    .nav-edit-btn {
+      flex: 1;
+      min-width: 0;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      padding: 6px 8px;
+      background: transparent;
+      border: 1px solid var(--mf-border-1);
+      border-radius: 8px;
+      color: var(--fnos-text-secondary);
+      font-size: 12px;
+      cursor: pointer;
+      white-space: nowrap;
+      &:hover { background: var(--mf-fill-2); color: var(--fnos-text-primary); }
+    }
+    .nav-edit-done {
+      color: var(--fnos-red);
+      border-color: var(--mf-red-active-bg);
+      background: var(--fnos-red-soft);
+      &:hover { background: var(--fnos-red-soft); color: var(--fnos-red); }
+    }
+    .nav-edit-label {
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
     .user-info {
       display: flex;
       align-items: center;

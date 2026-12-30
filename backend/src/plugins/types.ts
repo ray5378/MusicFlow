@@ -209,6 +209,18 @@ export interface PluginLimits {
   cpuIdleMs: number;
 }
 
+export interface PluginNavEntry {
+  id: string;
+  path: string;
+  icon: string;
+  title: string;
+  i18n?: { en?: { title?: string } };
+  /** 关联的插件配置开关 key(boolean):须为 true 才显示入口(缺省 false)。 */
+  configSwitch?: string;
+  /** 默认位次(越小越靠前);缺省排在内建管理项之后。 */
+  order?: number;
+}
+
 export interface PluginManifest {
   id: string; // unique, e.g. "go-music-dl"
   name: string; // display name
@@ -249,6 +261,22 @@ export interface PluginManifest {
    *  旧聚合接口已下线，核心不再读取该字段；保留声明以兼容既有插件 manifest。 */
   recommendDisabledWhen?: { key: string; values: string[] };
   minAppVersion?: string;
+  /**
+   * 导航栏入口声明(2026-12-30,可插拔导航):
+   * 插件自己声明「在左侧导航栏出现的条目」——标题/图标/路由都归插件所有,
+   * 核心只负责渲染与用户拖拽排序,不再写死任何插件的菜单项。
+   * 仅内置(随主程序发版、页面组件在主包内)插件可声明;外置沙箱插件无页面能力,
+   * 加载校验直接拒绝(validateManifest)。前端路由组件映射仍由核心按 path 提供,
+   * 但标题/图标/是否显示完全由本声明 + 插件配置开关决定。
+   * 字段:
+   *  - id: 稳定条目 id(用户排序按它保存;全局唯一,勿改)
+   *  - path: 前端路由路径(如 "/haos")
+   *  - icon: MfIcon 注册表里的图标名
+   *  - title: 默认标题(中文);i18n.en.title 为英文标题
+   *  - configSwitch: 关联的插件配置开关 key(boolean);存在时须该配置为 true 才显示入口
+   *  - order: 未自定义顺序时的默认位次(越小越靠前)
+   */
+  navEntry?: PluginNavEntry;
   /** 插件歌单写入策略(合法值仅两值;缺失则宿主桥写歌单被拒绝 fail-closed):
    *  - user-scoped:写声明逻辑歌单 → 快照 + 活跃用户物理副本 + 生成时智能排序;
    *  - shared-source:平台/榜单/账号同步共享歌单(owner=system、公开、sourceUrl 非空)。 */

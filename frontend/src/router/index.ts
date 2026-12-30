@@ -1,6 +1,7 @@
 import MainLayout from "@/layouts/MainLayout.vue";
 import { createRouter, createWebHistory } from "vue-router";
 import { useAuthStore } from "@/stores/auth";
+import { useNavStore } from "@/stores/nav";
 import { PERM } from "@/utils/perms";
 
 const routes = [
@@ -34,8 +35,9 @@ const routes = [
       // 学习模块(P1 Web):学习源目录浏览 / 学习歌单。音乐面不可见,权限独立。
       { path: "study", name: "Study", component: () => import("@/views/Study/index.vue"), meta: { perm: PERM.STUDY_BROWSE } },
       { path: "study/playlists/:id", name: "StudyPlaylistDetail", component: () => import("@/views/Study/PlaylistDetail.vue"), meta: { perm: PERM.STUDY_BROWSE } },
-      // HAOS 内置智能家居控制台:所有登录用户可见,连接与权限按用户隔离。
-      { path: "haos", name: "Haos", component: () => import("@/views/Haos/index.vue") },
+      // 插件页面路由(页面代码随主包发版,但「是否可进」由插件条目是否启用决定):
+      // 路由 meta.pluginEntry=true → 守卫按 /v1/nav 是否存在同 path 的插件条目放行/重定向。
+      { path: "haos", name: "Haos", component: () => import("@/views/Haos/index.vue"), meta: { pluginEntry: true } },
       // 「音频」：② 响度归一化 + 滤镜链开关（均 admin 可见）+ ③ 设备音色（renderer.use）。
       { path: "audio", name: "Audio", component: () => import("@/views/Audio/index.vue"), meta: { perm: PERM.RENDERER_USE } },
       { path: "settings", name: "Settings", component: () => import("@/views/Settings/index.vue") },
@@ -59,7 +61,8 @@ const router = createRouter({
   routes,
 });
 
-router.beforeEach((to, _from, next) => {
+// 全局路由守卫(异步:插件页面入口需等待 /v1/nav 条目就绪再判定是否放行)。
+router.beforeEach(async (to, _from, next) => {
   const authStore = useAuthStore();
   if (to.meta.requiresAuth !== false && !authStore.isLoggedIn) {
     next("/login");
@@ -69,6 +72,19 @@ router.beforeEach((to, _from, next) => {
     next("/");
   } else if (to.meta.perms && !(to.meta.perms as string[]).some(p => authStore.hasPerm(p))) {
     next("/");
+  } else if (to.meta.pluginEntry) {
+    // 插件页面(如 HAOS):只有插件条目当前启用(开关打开)才可出现/进入。
+    // 拉取失败按「不可用」处理(fail-closed),重定向首页。
+    const navStore = useNavStore();
+    let allowed = false;
+    try {
+      await navStore.ensureLoaded();
+      allowed = navStore.hasPluginPath(to.path);
+    } catch {
+      allowed = false;
+    }
+    if (allowed) next();
+    else next("/");
   } else {
     next();
   }

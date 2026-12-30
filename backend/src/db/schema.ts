@@ -775,6 +775,13 @@ export const haosUserDashboard = sqliteTable("haos_user_dashboard", {
   updatedBy: text("updated_by"),
 });
 
+/** 每用户自定义左侧导航顺序(可插拔导航,2026-12-30):order_json 为条目 id 数组。 */
+export const userNavOrder = sqliteTable("user_nav_order", {
+  userId: text("user_id").primaryKey(),
+  orderJson: text("order_json").notNull().default("[]"),
+  updatedAt: integer("updated_at").notNull(),
+});
+
 /** 插件歌单内部快照:按逻辑 id 保存最新生成期状态(不按天删有效逻辑 id)。 */
 export const pluginPlaylistSnapshots = sqliteTable("plugin_playlist_snapshots", {
   logicalId: text("logical_id").primaryKey(),

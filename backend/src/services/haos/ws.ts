@@ -10,6 +10,7 @@ import type { Server } from "node:http";
 import { WebSocketServer, WebSocket } from "ws";
 import { authenticateWsToken } from "../ws/auth.js";
 import { createLogger } from "../../utils/logger.js";
+import { isHaosEnabled } from "./enabled.js";
 import {
   HaosSessionLimitError,
   getOrCreateHaosSession,
@@ -41,11 +42,15 @@ export function closeAllHaosClients(): void {
     try { ws.close(1001, "server shutting down"); } catch { /* ignore */ }
   }
   wsToSession.clear();
-  if (haosWss) {
-    try { haosWss.close(); } catch { /* ignore */ }
-    haosWss = null;
-  }
-  if (keepaliveTimer) { clearInterval(keepaliveTimer); keepaliveTimer = null; }
+  // 注意:这里只断开现有客户端,绝不关闭/置空 haosWss,也不停 keepaliveTimer ——
+  // initHaosWs 挂在 HTTP server 上的 upgrade 监听器会一直在。若把 haosWss 置空,
+  // 管理员关掉再打开 HAOS 开关后,首次 /ws/haos 升级会读到 null 抛 TypeError 直接崩掉后端进程
+  // (2026-12-30 240 真机实测踩中)。开关关闭期间的拒绝由 upgrade 里的 isHaosEnabled() 兜底。
+}
+
+/** 升级处理器是否就绪(回归测试用:closeAllHaosClients 后仍必须为 true)。 */
+export function haosWsServerReady(): boolean {
+  return haosWss !== null;
 }
 
 export function haosWsClientCount(): number {
@@ -81,6 +86,12 @@ export function initHaosWs(server: Server): void {
       socket.destroy();
       return;
     }
+    if (!isHaosEnabled()) {
+      // 全局开关关闭:升级阶段直接 403 拒绝,不建会话、不建 HA 连接。
+      socket.write("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
+      socket.destroy();
+      return;
+    }
     let session: HaosSession;
     try {
       session = getOrCreateHaosSession(user.id);
@@ -90,7 +101,14 @@ export function initHaosWs(server: Server): void {
       socket.destroy();
       return;
     }
-    haosWss!.handleUpgrade(req, socket, head, (ws) => {
+    const wss = haosWss;
+    if (!wss) {
+      // 防御:initHaosWs 挂监听后 haosWss 不应为空;万一出现也只拒绝本次升级,不抛异常拖垮进程。
+      socket.write("HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n");
+      socket.destroy();
+      return;
+    }
+    wss.handleUpgrade(req, socket, head, (ws) => {
       const sock = ws as any;
       sock.__isAlive = true;
       sock.__user = user;

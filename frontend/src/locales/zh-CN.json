@@ -287,7 +287,6 @@
     "flows": "音流",
     "playHistory": "播放历史",
     "study": "学习",
-    "haos": "HAOS",
     "audio": "音频",
     "pluginManage": "插件管理",
     "mediaSources": "媒体源",
@@ -354,7 +353,13 @@
     "favAdded": "已添加到我喜欢的音乐",
     "favRemoved": "已从我喜欢的音乐移除",
     "operationFailed": "操作失败",
-    "scanFailed": "扫描失败"
+    "scanFailed": "扫描失败",
+    "editNav": "编辑导航",
+    "navDone": "完成",
+    "navReset": "恢复默认",
+    "navResetDone": "已恢复默认导航顺序",
+    "moveUp": "上移",
+    "moveDown": "下移"
   },
   "haos": {
     "title": "HAOS",

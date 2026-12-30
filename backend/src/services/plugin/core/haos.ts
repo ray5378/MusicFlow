@@ -22,23 +22,51 @@ The **HAOS** entry is visible to every signed-in user without admin grants. On f
 - **Dashboard**: an independent dashboard per user with multiple views; desktop uses a 12-column grid with drag/resize/collision push, mobile falls back to a single column with basic editing; 5 card types (tile, entities, heading, button, camera) cover every HA entity domain.
 - **Not included**: reading/writing HA's own Lovelace dashboard config; camera snapshot fallback, WebRTC or PTZ; image icon upload (icons use MDI names matching HA's \`mdi:\`).`;
 
+export const HAOS_ENABLED_CONFIG_KEY = "haosEnabled";
+
 export const haosManifest: PluginManifest = {
   id: HAOS_PLUGIN_ID,
   name: "HAOS",
-  version: "1.0.0",
+  version: "1.1.0",
   type: "core",
   description:
     "接入 Home Assistant：每位用户在 HAOS 页面自行填写 HA 地址与长期访问令牌，在 MusicFlow 内获得独立的 Lovelace 风格智能家居控制台。",
   capabilities: ["haos"],
   defaultEnabled: true,
-  // 无全局配置面:连接设置由每个用户在 HAOS 页面自行填写,见 /v1/haos/config。
-  configSchema: [],
+  // 插件配置面(管理后台「插件管理 → HAOS → 配置」):
+  //  haosEnabled 是管理员全局开关,默认关闭;打开后左侧导航才出现 HAOS 入口,
+  //  /v1/haos/* 与 /ws/haos 才放行。每用户 HA 地址/令牌仍在 HAOS 页面各自填写。
+  configSchema: [
+    {
+      key: HAOS_ENABLED_CONFIG_KEY,
+      label: "启用 HAOS 智能家居控制台",
+      type: "switch",
+      default: false,
+      help: "打开后左侧导航栏才会出现「HAOS」标题与页面入口；关闭后入口隐藏、HAOS 接口与实时通道不可用（各用户已保存的连接配置与仪表板保留，重新打开即可恢复）。",
+    },
+  ],
+  // 可插拔导航:HAOS 菜单条目的标题/图标/路由由插件自己声明,核心不写死。
+  navEntry: {
+    id: HAOS_PLUGIN_ID,
+    path: "/haos",
+    icon: "HomeAssistant",
+    title: "HAOS",
+    i18n: { en: { title: "HAOS" } },
+    configSwitch: HAOS_ENABLED_CONFIG_KEY,
+    order: 150,
+  },
   i18n: {
     en: {
       name: "HAOS",
       description:
         "Connect to Home Assistant: each user enters their own HA URL and long-lived access token to get an independent Lovelace-style smart home dashboard inside MusicFlow.",
       documentation: DOC_EN,
+      fields: {
+        [HAOS_ENABLED_CONFIG_KEY]: {
+          label: "Enable HAOS smart home console",
+          help: "When enabled, the HAOS title and page entry appear in the left navigation. When disabled, the entry is hidden and all HAOS APIs / live channels are unavailable (per-user connection settings and dashboards are kept and restored when re-enabled).",
+        },
+      },
     },
   },
   documentation: DOC_ZH,

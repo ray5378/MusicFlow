@@ -48,6 +48,8 @@ export enum BusinessErrorCode {
   HAOS_HA_ERROR = "HAOS_HA_ERROR",
   /** HAOS:摄像头不支持实时流或取流失败 */
   HAOS_CAMERA_NO_STREAM = "HAOS_CAMERA_NO_STREAM",
+  /** HAOS:管理员在插件配置里关闭了 HAOS 开关(入口/接口/WS 全部拒绝) */
+  HAOS_DISABLED = "HAOS_DISABLED",
 }
 
 /** 业务 API 错误响应体(与既有 { success:false, error } 兼容,新增 code 字段)。 */
@@ -84,6 +86,7 @@ export const ERROR_STATUS: Record<BusinessErrorCode, ApiErrorStatus> = {
   [BusinessErrorCode.HAOS_HA_UNAVAILABLE]: 503,
   [BusinessErrorCode.HAOS_HA_ERROR]: 502,
   [BusinessErrorCode.HAOS_CAMERA_NO_STREAM]: 422,
+  [BusinessErrorCode.HAOS_DISABLED]: 403,
 };
 
 /** 取业务错误码对应的 HTTP 状态码(未知码回落 500 —— 不能静默降级成 200)。 */

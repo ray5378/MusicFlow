@@ -287,7 +287,6 @@
     "flows": "Flows",
     "playHistory": "History",
     "study": "Study",
-    "haos": "HAOS",
     "audio": "Audio",
     "pluginManage": "Plugins",
     "mediaSources": "Media Sources",
@@ -354,7 +353,13 @@
     "favAdded": "Added to my favorites",
     "favRemoved": "Removed from my favorites",
     "operationFailed": "Operation failed",
-    "scanFailed": "Scan failed"
+    "scanFailed": "Scan failed",
+    "editNav": "Edit navigation",
+    "navDone": "Done",
+    "navReset": "Reset",
+    "navResetDone": "Default navigation order restored",
+    "moveUp": "Move up",
+    "moveDown": "Move down"
   },
   "haos": {
     "title": "HAOS",

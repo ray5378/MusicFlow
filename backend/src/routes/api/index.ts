@@ -35,6 +35,7 @@ import { registerSystem } from "./system.js";
 import { registerStudy } from "./study.js";
 import { registerKeywords } from "./keywords.js";
 import { registerHaos } from "./haos.js";
+import { registerNav } from "./nav.js";
 
 export const apiRoutes = new Hono();
 
@@ -78,6 +79,7 @@ registerWebhook(apiRoutes);
 registerNotify(apiRoutes);
 registerMonitor(apiRoutes);
 registerHaos(apiRoutes);
+registerNav(apiRoutes);
 registerSystem(apiRoutes);
 
 // 对外契约保持与拆分前一致

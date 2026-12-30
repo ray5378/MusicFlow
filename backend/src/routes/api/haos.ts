@@ -33,6 +33,7 @@ import {
   type HaosSession,
 } from "../../services/haos/session.js";
 import { HaosCameraNoStreamError } from "../../services/haos/cameraProxy.js";
+import { isHaosEnabled } from "../../services/haos/enabled.js";
 
 const log = createLogger("HAOS");
 
@@ -54,6 +55,16 @@ function sessionFor(c: any): { session: HaosSession } | { error: Response } {
 }
 
 export function registerHaos(app: Hono): void {
+  // 全局管理开关(插件管理 → HAOS → 配置「启用 HAOS 智能家居控制台」,默认关闭):
+  // 关闭时所有 HAOS 接口一律 403 HAOS_DISABLED(导航入口也已由 /v1/nav 隐藏)。
+  // 必须注册在所有 /v1/haos/* 路由之前才生效。
+  app.use("/v1/haos/*", async (c, next) => {
+    if (!isHaosEnabled()) {
+      return c.json(apiError(BusinessErrorCode.HAOS_DISABLED, "HAOS 智能家居控制台已被管理员停用"), 403);
+    }
+    await next();
+  });
+
   // ---- 当前用户连接状态 ----
   app.get("/v1/haos/status", (c) => {
     const r = sessionFor(c);

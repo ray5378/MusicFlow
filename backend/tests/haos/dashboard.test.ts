@@ -19,6 +19,8 @@ import {
 } from "../../src/services/haos/dashboard.js";
 import { stopHaosRuntime } from "../../src/services/haos/runtime.js";
 import { __setHaosTestClientFactory, getOrCreateHaosSession } from "../../src/services/haos/session.js";
+import { invalidatePluginCatalog } from "../../src/plugins/registry.js";
+import { haosManifest, HAOS_ENABLED_CONFIG_KEY, HAOS_PLUGIN_ID } from "../../src/services/plugin/core/haos.js";
 
 const app = new Hono();
 app.use("/rest/api/*", authMiddleware);
@@ -85,6 +87,27 @@ beforeAll(() => {
   initDatabase();
 });
 
+// 2026-12-30:HAOS 增加管理员全局开关(navEntry.configSwitch=haosEnabled,默认关闭)。
+// 本文件原有路由测试针对「开关打开」状态,统一在 beforeEach 打开;开关关闭的门控
+// 断言在 tests/nav/nav.test.ts。
+function setHaosEnabledForTest(on: boolean) {
+  const now = new Date().toISOString();
+  sqlite.prepare(
+    `INSERT INTO plugins (id, name, version, description, manifest, enabled, config, created_at, updated_at)
+     VALUES (?, ?, ?, '', ?, 1, ?, ?, ?)
+     ON CONFLICT(id) DO UPDATE SET enabled = 1, config = excluded.config, manifest = excluded.manifest, updated_at = excluded.updated_at`,
+  ).run(
+    HAOS_PLUGIN_ID,
+    HAOS_PLUGIN_ID,
+    haosManifest.version,
+    JSON.stringify(haosManifest),
+    JSON.stringify({ [HAOS_ENABLED_CONFIG_KEY]: on, baseUrl: "" }),
+    now,
+    now,
+  );
+  invalidatePluginCatalog();
+}
+
 beforeEach(() => {
   invalidateAccessCaches();
   db.delete(userPermissions).run();
@@ -92,6 +115,7 @@ beforeEach(() => {
   clearHaosDashboardForTest();
   sqlite.prepare("DELETE FROM haos_user_config").run();
   stopHaosRuntime();
+  setHaosEnabledForTest(true);
   __setHaosTestClientFactory(() => ({ callService: async () => ({}), start: () => {}, stop: () => {}, getCameraStreamUrl: async () => "" }));
 });
 

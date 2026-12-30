@@ -1410,6 +1410,7 @@ async function resetConfig() {
   try {
     await putPluginWithRetentionConfirm(`/rest/api/v1/plugins/${editing.value.id}/reset-config`, {});
     ElMessage.success(t('admin.plugins.resetConfigDone'));
+    window.dispatchEvent(new Event("mf:plugin-config-saved"));
     showConfigDialog.value = false;
     loadPlugins();
   } catch (e: any) {
@@ -1452,6 +1453,8 @@ async function saveConfig(opts?: { silent?: boolean }) {
       cfg[f.key] = v;
     }
     await putPluginWithRetentionConfirm(`/rest/api/v1/plugins/${editing.value.id}`, { config: cfg });
+    // 插件配置可能改变可插拔导航条目(如 HAOS 开关)→ 通知外壳刷新 /v1/nav。
+    window.dispatchEvent(new Event("mf:plugin-config-saved"));
     if (!opts?.silent) {
       ElMessage.success(t('common.saveSuccess'));
       showConfigDialog.value = false;
