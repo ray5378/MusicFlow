@@ -1,6 +1,13 @@
 <template>
-  <div ref="rootRef" class="haos-wall" :class="{ 'is-editing': editing, 'is-preview': preview }" :style="gridStyle">
-    <template v-for="section in sections" :key="section.id">
+  <!-- 分区列布局:每个分区是一个独立列块,从左到右并排(对齐 HA sections 视图 .content) -->
+  <div ref="rootRef" class="haos-sections" :class="{ 'is-editing': editing, 'is-preview': preview }" :style="sectionsStyle">
+    <div
+      v-for="section in sections"
+      :key="section.id"
+      class="haos-wall"
+      :class="{ 'is-editing': editing, 'is-preview': preview }"
+      :style="gridStyle"
+    >
       <!-- 分区标题卡(heading,整行) -->
       <div
         v-if="section.headingCard"
@@ -134,7 +141,7 @@
           </template>
         </el-dropdown>
       </div>
-    </template>
+    </div>
   </div>
 </template>
 
@@ -145,12 +152,11 @@ import IconWallCell from "./IconWallCell.vue";
 import CardHost from "./CardHost.vue";
 import {
   ICON_WALL_GAP,
-  ICON_WALL_MAX_WIDTH,
-  iconWallCellWidth,
+  ICON_WALL_SECTION_ROW_GAP,
   iconWallSpan,
   reorderCards,
-  resolveIconWallColumns,
-  splitIconWallSections,
+  resolveIconWallSectionsLayout,
+  visibleIconWallSections,
 } from "../iconWall";
 import type { IconWallSection } from "../iconWall";
 import type { HaosCard, HaosView } from "../types";
@@ -175,8 +181,8 @@ const containerWidth = ref(1200);
 const dragIndex = ref(-1);
 let observer: ResizeObserver | null = null;
 
-// 容器宽度取父级可用宽度(网格自身受 500px 上限约束,不能拿它当容器宽度):
-// 自动列数按 HA 320px 最小列宽公式推导,列间距 8px。
+// 容器宽度取父级可用宽度(整组自身受每行列数x500px 上限约束,不能拿它当容器宽度):
+// 每行分区数/列数按 HA 320px 最小列宽公式推导。
 const measuredHost = (): HTMLElement | null => rootRef.value?.parentElement ?? rootRef.value;
 
 onMounted(() => {
@@ -193,15 +199,25 @@ onMounted(() => {
 });
 onBeforeUnmount(() => observer?.disconnect());
 
-const sections = computed(() => splitIconWallSections(props.view.cards));
-const columns = computed(() => resolveIconWallColumns(containerWidth.value, props.view.columns));
-const cellWidth = computed(() => iconWallCellWidth(containerWidth.value, columns.value));
+// 只渲染有内容的分区:无标题且无卡片的隐式首分区不占列。
+const sections = computed(() => visibleIconWallSections(props.view.cards));
+const layout = computed(() => resolveIconWallSectionsLayout(containerWidth.value, sections.value.length, props.view.columns));
+const columns = computed(() => layout.value.columns);
+const cellWidth = computed(() => layout.value.cellWidth);
 
+// 整组(分区并排容器)样式:每行列数、分区间距、整组宽度上限(居中)
+const sectionsStyle = computed<Record<string, string>>(() => ({
+  "--sections-per-row": String(layout.value.perRow),
+  "--sections-col-gap": `${layout.value.gap}px`,
+  "--sections-row-gap": `${ICON_WALL_SECTION_ROW_GAP}px`,
+  maxWidth: `${Math.round(layout.value.wrapperWidth * 100) / 100}px`,
+}));
+
+// 单个分区块(内部小格网格)样式
 const gridStyle = computed<Record<string, string>>(() => ({
   "--wall-cols": String(columns.value),
   "--wall-gap": `${ICON_WALL_GAP}px`,
   "--wall-cell-w": `${Math.round(cellWidth.value * 100) / 100}px`,
-  maxWidth: `${ICON_WALL_MAX_WIDTH}px`,
 }));
 
 function itemStyle(card: HaosCard): Record<string, string | undefined> {
@@ -237,13 +253,26 @@ function onCommand(cmd: string, card: HaosCard, idx: number): void {
 </script>
 
 <style lang="scss" scoped>
+/* 分区并排容器:对齐 HA sections 视图 .content(grid-auto-flow: row,居中,align-items:start) */
+.haos-sections {
+  display: grid;
+  grid-template-columns: repeat(var(--sections-per-row, 1), minmax(0, 1fr));
+  column-gap: var(--sections-col-gap, 32px);
+  row-gap: var(--sections-row-gap, 24px);
+  align-items: start;
+  justify-content: center;
+  width: 100%;
+  margin-inline: auto;
+  min-width: 0;
+}
+/* 单个分区块:块内小格网格,上限 500px(对应 HA 单列 section 上限) */
 .haos-wall {
   display: grid;
   grid-template-columns: repeat(var(--wall-cols, 4), minmax(0, 1fr));
   gap: var(--wall-gap, 8px);
+  align-content: start;
   align-items: stretch;
   min-width: 0;
-  /* 对齐 HA sections 视图:整块宽度上限 500px(单列 section 上限),居中留白 */
   width: 100%;
   max-width: 500px;
   margin-inline: auto;

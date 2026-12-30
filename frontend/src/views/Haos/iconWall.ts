@@ -15,6 +15,10 @@ export const ICON_WALL_MAX_WIDTH = 500;
 export const ICON_WALL_GAP = 8;
 export const ICON_WALL_MIN_COLUMNS = 1;
 export const ICON_WALL_MAX_COLUMNS = 12;
+/** 每行最多并排的分区(section)列数:对应 HA sections 视图 DEFAULT_MAX_COLUMNS = 4。 */
+export const ICON_WALL_MAX_SECTION_COLUMNS = 4;
+/** 分区换行时的行间距:对应 HA sections 视图 --row-gap 默认 24px。 */
+export const ICON_WALL_SECTION_ROW_GAP = 24;
 
 export type IconWallSpan = { colSpan: number; rowSpan: number; fullRow: boolean };
 
@@ -142,6 +146,49 @@ export function iconWallCellWidth(containerWidth: number, columns: number): numb
   const cols = Math.min(ICON_WALL_MAX_COLUMNS, Math.max(ICON_WALL_MIN_COLUMNS, columns));
   const content = iconWallLayoutWidth(containerWidth) - ICON_WALL_GAP * (cols - 1);
   return Math.max(0, content / cols);
+}
+
+/** 只保留有内容的分区(无标题且无卡片的隐式首分区不占列),供列布局计数与渲染使用。 */
+export function visibleIconWallSections(cards: HaosCard[]): IconWallSection[] {
+  return splitIconWallSections(cards).filter((s) => s.headingCard !== null || s.cards.length > 0);
+}
+
+export type IconWallSectionsLayout = {
+  /** 每行并排分区数(1..4):min(分区数, 宽度可容纳列数, HA 默认上限 4) */
+  perRow: number;
+  /** 分区之间的列间距(桌面 32px / 容器 ≤600px 时 8px) */
+  gap: number;
+  /** 整组最大宽度(≤容器宽):perRow*500 + (perRow-1)*gap,超出换行,居中 */
+  wrapperWidth: number;
+  /** 单个分区块宽度(≤500px,同行等分;容器不够时按 1fr 等比缩窄) */
+  blockWidth: number;
+  /** 分区内部小格列数(视图「列数」设置/自动) */
+  columns: number;
+  /** 分区内部单格宽度(用于图标自适应与 min-height) */
+  cellWidth: number;
+};
+
+/**
+ * PC 端分区列布局(D50-D52):对齐 HA sections 视图(.content grid + grid-auto-flow: row):
+ * 每个分区是一个独立列块,按顺序从左到右并排,每行最多 min(可用列数, 4) 个,放不下换行;
+ * 可用列数照 HA 公式 floor((容器宽 - gap)/(320 + gap));整组与列块均居中。
+ * 手机/窄屏可用列数=1,自然退化为现有的自上而下堆叠。
+ */
+export function resolveIconWallSectionsLayout(
+  containerWidth: number,
+  sectionCount: number,
+  manualColumns?: number | null,
+): IconWallSectionsLayout {
+  const count = Math.max(1, sectionCount);
+  const gap = containerWidth <= ICON_WALL_NARROW_BREAKPOINT ? ICON_WALL_COLUMN_GAP_NARROW : ICON_WALL_COLUMN_GAP;
+  const measured = Math.floor((containerWidth - gap) / (ICON_WALL_COLUMN_MIN_WIDTH + gap));
+  const perRow = Math.min(count, ICON_WALL_MAX_SECTION_COLUMNS, Math.max(1, measured));
+  const maxWidth = perRow * ICON_WALL_MAX_WIDTH + (perRow - 1) * gap;
+  const wrapperWidth = Math.max(0, Math.min(containerWidth, maxWidth));
+  const blockWidth = Math.max(0, (wrapperWidth - (perRow - 1) * gap) / perRow);
+  const columns = resolveIconWallColumns(containerWidth, manualColumns);
+  const cellWidth = Math.max(0, (blockWidth - ICON_WALL_GAP * (columns - 1)) / columns);
+  return { perRow, gap, wrapperWidth, blockWidth, columns, cellWidth };
 }
 
 /** 图标墙占格规则(D28):单实体卡 1 格;heading/entities 整行;camera 2×2(不足 2 列占整行)。 */
