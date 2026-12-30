@@ -2,6 +2,33 @@
 
 本文件记录各版本的主要变更。版本号遵循语义化版本，仅在打 `vX.Y.Z` tag 时由 CI 构建并发布（产物：Docker 镜像）。
 
+## [5.8.1] - 2026-12-31
+
+### Feat 可插拔导航与 HAOS 插件开关
+
+- 左侧导航栏改为可插拔：核心页面条目（18 项）收进前端 `nav/navEntries.ts`，插件条目的标题 / 图标 / 路由 / 默认位次由插件 `manifest.navEntry` 声明；`MainLayout.vue` 不再写死任何 HAOS 入口；后端新增 `GET /rest/api/v1/nav` 下发已启用插件的可见条目与本用户保存的顺序，`PUT /rest/api/v1/nav/order` 保存顺序（新表 `user_nav_order`，空数组 = 恢复默认并删除记录）；外置插件禁止声明 `navEntry`。
+- 导航拖拽排序：侧栏底部「编辑导航」进入编辑态，桌面端整行拖拽（落点顶部红线），手机端每条「上移 / 下移」按钮；「完成」保存、「恢复默认」清空；顺序按用户存服务端，新条目按默认位次追加，核心条目与插件条目 id 冲突时核心优先，不可见条目的已保存 id 自动忽略。
+- HAOS 插件新增「启用 HAOS 智能家居控制台」开关（插件管理 → HAOS → 配置，`haosEnabled`，**默认关闭**，manifest 1.1.0）：关闭时导航不出现 HAOS 入口、`/haos` 直访重定向回首页、`/rest/api/v1/haos/*` 返回 403 `HAOS_DISABLED`、`/ws/haos` 升级阶段 403 并断开全部 HA 实时连接；各用户已保存的 HA 连接配置与仪表板保留、重新打开即恢复；保存配置或恢复默认后同页即时生效（`mf:plugin-config-saved` 事件刷新导航，无需刷新页面）。
+- 修复 HAOS 开关「关 → 再开」后 `/ws/haos` 升级读空指针导致 Node 进程崩溃：`closeAllHaosClients()` 只断客户端并保留 WebSocketServer，升级回调先判空（空则 503）；新增回归测试 `tests/haos/wsToggle.test.ts` 与守卫 R7。
+
+### Feat HAOS 分区与网格卡片
+
+- 视图数据模型对齐 HAOS：改为匿名分区 `sections[]`（分区无标题，标题由 `heading` 卡片承担），旧扁平 `view.cards` 不再接受；编辑态新增「添加分区」，每个视图至少 1 个分区。
+- 新增「网格卡片」`grid`（列数 1–12 默认 3、正方形默认开、子卡片只允许 1×1 的 `tile` / `button`）：整张网格卡片在分区内占满整行，拖动 / 移动 / 复制 / 跨视图 / 删除都是整块一起走，内部按钮无独立覆盖层；配套「网格卡片配置」弹窗（按钮列表增删改排序 + 右栏实时预览）；`square=true` 时单元格宽高相等，文字放不下自动长高不裁切。
+- 图标墙宽度对齐 HAOS 并去掉裁切，彻底移除自由网格；PC 端分区按 HA sections 列布局左右并排（每行最多 4 列），手机端单列不变；监控卡片（摄像头）支持单击原地放大查看，再点 / ESC / 遮罩恢复原状。
+
+### Fix
+
+- 修复巡检服务 `setInterval` 自复制导致的约 20 分钟 V8 堆溢出崩溃（v5.6.0–v5.8.0 受影响）：`healthMonitor.start()` 改为 `setTimeout` 链式自调度单定时器（回调先置空 `this.timer` 再按最新 `intervalSec` 重挂），任意时刻最多 1 个 timer；`intervalSec` 热改下一周期生效；`stop()` 改用 `clearTimeout`。
+- 修复 HAOS 新格式视图保存 400：后端卡片校验移除已删除的 `x/y/w/h` 与 `mode/square` 字段；`heading` 保留为可选普通卡片，网格卡片子项仅允许 `tile` / `button`。
+- 修复 HAOS 卡片弹窗保存后误弹取消确认框、以及脏数据确认放弃后二次弹确认框的问题。
+
+### 验证
+
+- 后端 `tsc --noEmit` 与 `tsconfig.scripts.json` 0 错；定向 vitest（nav / plugins / haos / monitor）全部通过，新增 `tests/monitor/healthMonitor.test.ts` 定时器生命周期 4 例与 `tests/haos/wsToggle.test.ts`；前端 `vue-tsc --noEmit` 0 错、`vite build` 成功、`check-i18n.mjs` 2218 shared keys；`run-all-guards.mjs` 42/42 PASS（新增 `check-nav-decoupled.mjs` R1–R7 与 `check-timer-self-replicate.mjs` R1–R4，后者负向自测命中旧代码 5 项违规）。
+- 240 真机 Playwright E2E：HAOS 匿名分区 + 网格卡片 8/8；可插拔导航 + HAOS 开关 14/14（默认关无入口且 `/haos` 重定向、管理端开开关同页即时出现 HAOS、拖拽落库刷新保持、恢复默认、手机端上下移、关→再开→进 HAOS 不崩、0 console error）。
+- 巡检定时器修复热补丁后观察 40 分钟（越过旧版约 20 分钟崩溃点两次）：`RestartCount=0`、`OOMKilled=false`、无 `heap out of memory`/`FATAL ERROR`，空闲 `heapUsed` 稳定在 39–49MB 锯齿（修复前 53→61→78→112→180MB 后崩）。详细证据见 `docs/HAOS-内置智能家居控制台-任务文档-20261230.md` §10.14–§10.15 与 `docs/通知与监控-任务文档-20261228.md` §12。
+
 ## [5.8.0] - 2026-12-30
 
 ### Feat HAOS 原生对齐与按用户隔离
