@@ -167,6 +167,22 @@ describe("本机队列:洗牌序列", () => {
 });
 
 describe("跨端队列流转(transfer-from)", () => {
+  it("重洗后以当前曲为起点整队起播:startIndex 不被洗牌游标改写(顺序无关回归)", async () => {
+    // 复现 2026-12-31 CI 偶发:同队列 reshuffle(shufflePos=-1) 后 jump 到末曲,
+    // 再以同一首为 startIndex 整队起播;旧实现走增量分支时沿用陈旧游标把 currentIndex
+    // 改写为洗牌序头那首。循环 10 轮抵消随机洗牌偶然性。
+    for (let i = 0; i < 10; i++) {
+      await call("POST", PEER + "/queue/play", { body: { items: ITEMS } });
+      await call("POST", PEER + "/queue/reshuffle");
+      await call("POST", PEER + "/queue/jump", { body: { index: 2 } });
+      const r = await call("POST", PEER + "/queue/play", { body: { items: ITEMS, startIndex: 2 } });
+      expect(r.status, r.text.slice(0, 200)).toBe(200);
+      expect(r.body).toMatchObject({ success: true });
+      const snap = await call("GET", PEER + "/queue");
+      expect(snap.body.currentIndex, `round=${i}`).toBe(2);
+    }
+  });
+
   it("缺 from / from 与目标相同 / 源端不存在 → 400", async () => {
     const noFrom = await call("POST", PEER2 + "/queue/transfer-from", { body: {}, cid: "ls2" });
     expect(noFrom.status).toBe(400);

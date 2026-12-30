@@ -1264,21 +1264,16 @@ export class PeerManager extends EventEmitter {
             newKeys.forEach((k, i) => { if (!idxByKey.has(k)) idxByKey.set(k, i); });
             const mapped = inc.order.map((k) => idxByKey.get(k));
             if (mapped.every((v) => typeof v === "number")) {
-              // 请求显式指定了另一首起点(同队列换歌起播)→ 尊重 startIndex,不沿用旧游标。
+              // 起点一律以请求的 startIndex 为准,并同步把洗牌游标指向该曲在序列中的位置。
+              // 旧实现只在「请求起点曲 !== 旧当前曲」时才尊重 startIndex,同曲时沿用
+              // inc.pos 映射下标;而 reshuffle 后 shufflePos=-1 会被钳成 0 → 映射到洗牌
+              // 序头那首,把 currentIndex 改写成别的曲(2026-12-31 CI 偶发:同队列 3 首
+              // reshuffle 后以当前曲为起点整队起播,startIndex 2 被改写为 0/1,约 2/3 概率)。
               const reqStart = Math.max(0, Math.min(Number(startIndex) || 0, items.length - 1));
-              const oldCurKey = oldKeys[Math.max(0, Math.min(Number(prevRow.currentIndex) || 0, oldKeys.length - 1))];
               const reqKey = newKeys[reqStart];
-              const honorStart = !!reqKey && reqKey !== oldCurKey;
-              let pos: number;
-              let curIdx: number;
-              if (honorStart) {
-                const reqOrderPos = inc.order.indexOf(reqKey);
-                pos = reqOrderPos >= 0 ? reqOrderPos : 0;
-                curIdx = reqStart;
-              } else {
-                pos = Math.max(0, Math.min(Number(inc.pos) || 0, mapped.length - 1));
-                curIdx = (mapped as number[])[pos] ?? 0;
-              }
+              const reqOrderPos = inc.order.indexOf(reqKey);
+              const pos = reqOrderPos >= 0 ? reqOrderPos : 0;
+              const curIdx = reqStart;
               const orderIdx = mapped as number[];
               const nextEntry = { order: orderIdx, pos, len: items.length, epoch: oldEpoch + 1 };
               this.localShuffle.set(peerId, nextEntry);
