@@ -204,6 +204,10 @@ onBeforeUnmount(cleanupDrag);
   z-index: 5;
 }
 .haos-grid__card {
+  /* 用相对定位 top 实现悬停上浮, 不用 transform: 卡片内含 HLS video, transform 会把卡片提升为独立 GPU 合成层,
+     视频帧刷新时会与 hover 阴影/背景合成层竞态, 导致阴影周期性单帧丢失(底部闪烁). top 走常规绘制, 视觉等价且无竞态. */
+  position: relative;
+  top: 0;
   width: 100%;
   height: 100%;
   background: var(--mf-surface-2);
@@ -211,16 +215,16 @@ onBeforeUnmount(cleanupDrag);
   border-radius: var(--fnos-radius-lg);
   overflow: hidden;
   box-shadow: var(--mf-shadow-card);
-  transition: transform 0.22s ease, background 0.22s ease, box-shadow 0.22s ease;
+  transition: top 0.22s ease, background 0.22s ease, box-shadow 0.22s ease;
 }
 @media (hover: hover) {
   .haos-grid__item:not(.is-editing):not(.is-heading):hover .haos-grid__card {
-    transform: translateY(-5px);
+    top: -5px;
     background: var(--mf-fill-3);
     box-shadow: var(--mf-shadow-card-hover);
   }
   .haos-grid__item:not(.is-editing):not(.is-heading):active .haos-grid__card {
-    transform: translateY(-2px) scale(0.98);
+    top: -2px;
   }
 }
 @media (prefers-reduced-motion: reduce) {
@@ -228,7 +232,7 @@ onBeforeUnmount(cleanupDrag);
     transition: background 0.22s ease, box-shadow 0.22s ease;
   }
   .haos-grid__item:hover .haos-grid__card {
-    transform: none;
+    top: 0;
   }
 }
 .haos-grid__item.is-editing .haos-grid__card {
