@@ -118,7 +118,7 @@
             :square="square"
             preview
           />
-          <CardHost v-else :card="previewCard" :editing="false" />
+          <CardHost v-else :card="previewCard" :editing="false" :zoomable="false" />
         </div>
       </div>
     </div>

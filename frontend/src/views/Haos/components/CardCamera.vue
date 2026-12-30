@@ -1,24 +1,30 @@
 <template>
-  <div ref="rootRef" class="haos-card haos-camera">
+  <div
+    ref="rootRef"
+    class="haos-card haos-camera"
+    :class="{ 'is-expanded': expanded, 'is-zoomable': canZoom }"
+    @click="onRootClick"
+    @wheel="onWheel"
+  >
     <div v-if="editing" class="haos-camera__placeholder">
       <HaosIcon name="mdi:video" :size="36" />
       <span>{{ t("haos.camera.editPlaceholder") }}</span>
     </div>
     <template v-else>
-      <div v-show="showVideo" class="haos-camera__stage">
-        <video ref="videoRef" class="haos-camera__video" muted playsinline autoplay />
-        <div class="haos-camera__bar">
+      <div v-show="showVideo" class="haos-camera__stage" :style="stageStyle">
+        <video ref="videoRef" class="haos-camera__video" muted playsinline autoplay @loadedmetadata="onVideoMeta" />
+        <div class="haos-camera__bar" @click.stop>
           <span class="haos-camera__name">{{ displayName }}</span>
           <span class="haos-camera__actions">
             <el-button
               size="small"
               circle
               :aria-label="muted ? t('haos.camera.unmute') : t('haos.camera.mute')"
-              @click="toggleMute"
+              @click.stop="toggleMute"
             >
               <MfIcon :name="muted ? 'VolumeX' : 'Volume2'" :size="14" />
             </el-button>
-            <el-button size="small" circle :aria-label="t('haos.camera.fullscreen')" @click="toggleFullscreen">
+            <el-button size="small" circle :aria-label="t('haos.camera.fullscreen')" @click.stop="toggleFullscreen">
               <MfIcon name="Monitor" :size="14" />
             </el-button>
           </span>
@@ -38,7 +44,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { computed, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from "vue";
 import { useI18n } from "vue-i18n";
 import HaosIcon from "./HaosIcon.vue";
 import { cameraStreamUrl } from "../api";
@@ -46,7 +52,9 @@ import { useAuthStore } from "@/stores/auth";
 import { useHaosStore } from "../store";
 import type { HaosCard } from "../types";
 
-const props = defineProps<{ card: HaosCard; editing: boolean }>();
+const props = withDefaults(defineProps<{ card: HaosCard; editing: boolean; zoomable?: boolean }>(), {
+  zoomable: true,
+});
 const { t } = useI18n();
 const store = useHaosStore();
 const auth = useAuthStore();
@@ -59,6 +67,8 @@ const muted = ref(true);
 const inView = ref(false);
 const pageVisible = ref(typeof document === "undefined" ? true : document.visibilityState === "visible");
 const retryKey = ref(0);
+const expanded = ref(false);
+const videoAspect = ref(16 / 9);
 let hls: any = null;
 let observer: IntersectionObserver | null = null;
 
@@ -79,6 +89,13 @@ const canPlay = computed(
   () => !!entityId.value && !props.editing && inView.value && pageVisible.value && connected.value && !error.value,
 );
 const showVideo = computed(() => !props.editing && connected.value && !error.value);
+const canZoom = computed(() => props.zoomable && !props.editing && showVideo.value);
+// 放大态 stage 按视频真实宽高比在 92vw x 86vh 内取最大尺寸, 避免手机端出现高黑边
+const stageStyle = computed(() => {
+  if (!expanded.value) return undefined;
+  const a = videoAspect.value > 0 ? videoAspect.value : 16 / 9;
+  return { width: `min(92vw, calc(86vh * ${a}))`, aspectRatio: String(a) };
+});
 
 function destroyPlayer(): void {
   if (hls) {
@@ -173,6 +190,51 @@ function toggleFullscreen(): void {
   }
 }
 
+function onVideoMeta(): void {
+  const v = videoRef.value;
+  if (v && v.videoWidth > 0 && v.videoHeight > 0) videoAspect.value = v.videoWidth / v.videoHeight;
+}
+
+// 放大灯箱: 原地 fixed 覆盖视口, 不移动 DOM(移动 video 节点会重置 MSE 导致断流重连)
+const ZOOM_BODY_CLASS = "haos-camera-zoomed";
+let prevBodyOverflow: string | null = null;
+
+function expand(): void {
+  if (expanded.value || !canZoom.value) return;
+  expanded.value = true;
+  prevBodyOverflow = document.body.style.overflow;
+  document.body.style.overflow = "hidden";
+  document.body.classList.add(ZOOM_BODY_CLASS);
+}
+
+function collapse(): void {
+  if (!expanded.value) return;
+  expanded.value = false;
+  if (prevBodyOverflow !== null) {
+    document.body.style.overflow = prevBodyOverflow;
+    prevBodyOverflow = null;
+  }
+  document.body.classList.remove(ZOOM_BODY_CLASS);
+}
+
+function onRootClick(): void {
+  if (!canZoom.value) return;
+  if (expanded.value) collapse();
+  else expand();
+}
+
+function onWheel(e: WheelEvent): void {
+  if (expanded.value) e.preventDefault();
+}
+
+function onKeydown(e: KeyboardEvent): void {
+  if (e.key !== "Escape" || !expanded.value) return;
+  const doc = document as any;
+  // 浏览器全屏状态下 ESC 先交给浏览器退出全屏, 再按一次才收起放大
+  if (doc.fullscreenElement || doc.webkitFullscreenElement) return;
+  collapse();
+}
+
 watch(
   () => [canPlay.value, entityId.value, retryKey.value] as const,
   () => {
@@ -182,8 +244,17 @@ watch(
   { flush: "post" },
 );
 
+watch(
+  () => [props.editing, showVideo.value] as const,
+  ([editing, video]) => {
+    if (editing || !video) collapse();
+  },
+);
+onDeactivated(collapse);
+
 onMounted(() => {
   document.addEventListener("visibilitychange", onVisibilityChange);
+  document.addEventListener("keydown", onKeydown);
   if (typeof IntersectionObserver !== "undefined" && rootRef.value) {
     observer = new IntersectionObserver(
       (entries) => {
@@ -199,8 +270,10 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   document.removeEventListener("visibilitychange", onVisibilityChange);
+  document.removeEventListener("keydown", onKeydown);
   observer?.disconnect();
   observer = null;
+  collapse();
   destroyPlayer();
 });
 </script>
@@ -211,6 +284,37 @@ onBeforeUnmount(() => {
   min-height: 0;
   overflow: hidden;
   position: relative;
+}
+.haos-camera.is-zoomable:not(.is-expanded) {
+  cursor: zoom-in;
+}
+/* 放大灯箱: 原地 fixed 覆盖视口(不移出 DOM, 避免 HLS video 重挂载断流) */
+.haos-camera.is-expanded {
+  position: fixed;
+  inset: 0;
+  z-index: 3000;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  box-sizing: border-box;
+  background: var(--mf-scrim-strong);
+  cursor: zoom-out;
+  overscroll-behavior: contain;
+}
+.haos-camera.is-expanded .haos-camera__stage {
+  width: min(92vw, 1700px);
+  height: auto;
+  max-width: 92vw;
+  max-height: 86vh;
+  border-radius: var(--fnos-radius-lg);
+  box-shadow: var(--mf-shadow-float);
+  cursor: zoom-out;
+}
+/* 灯箱位于 .main-content(z-index:1 + isolation)层叠上下文内, 放大期间临时抬高层级盖住侧栏与播放条 */
+:global(body.haos-camera-zoomed .main-content) {
+  z-index: 2000;
 }
 .haos-camera__placeholder {
   height: 100%;

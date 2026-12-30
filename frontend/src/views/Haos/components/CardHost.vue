@@ -3,7 +3,7 @@
   <CardTile v-else-if="card.type === 'tile'" :card="card" />
   <CardEntities v-else-if="card.type === 'entities'" :card="card" />
   <CardButton v-else-if="card.type === 'button'" :card="card" />
-  <CardCamera v-else-if="card.type === 'camera'" :card="card" :editing="editing" />
+  <CardCamera v-else-if="card.type === 'camera'" :card="card" :editing="editing" :zoomable="zoomable" />
 </template>
 
 <script setup lang="ts">
@@ -14,5 +14,7 @@ import CardButton from "./CardButton.vue";
 import CardCamera from "./CardCamera.vue";
 import type { HaosCard } from "../types";
 
-defineProps<{ card: HaosCard; editing: boolean }>();
+withDefaults(defineProps<{ card: HaosCard; editing: boolean; zoomable?: boolean }>(), {
+  zoomable: true,
+});
 </script>
