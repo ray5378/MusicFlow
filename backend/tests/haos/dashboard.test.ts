@@ -135,6 +135,69 @@ describe("validateHaosDashboard", () => {
   });
 });
 
+describe("validateHaosDashboard: HA 原生对齐字段(D25-D36)", () => {
+  const base = () => ({
+    views: [
+      {
+        id: "v_wall",
+        title: "图标墙",
+        mode: "icon-wall",
+        columns: 4,
+        square: true,
+        cards: [
+          { id: "c_sw", type: "tile", x: 0, y: 0, w: 4, h: 2, entities: ["switch.a"], showName: true, showState: false, showIcon: true, iconHeight: 40, color: "state" },
+          { id: "c_amber", type: "button", x: 0, y: 2, w: 3, h: 2, entities: ["scene.x"], color: "#FFAA00" },
+        ],
+      },
+    ],
+  });
+
+  it("接受合法图标墙视图与卡片显示项", () => {
+    expect(validateHaosDashboard(base())).toBeNull();
+    expect(validateHaosDashboard({ views: [{ id: "v", title: "", cards: [], mode: "free", columns: null, square: false }] })).toBeNull();
+    expect(validateHaosDashboard({ views: [{ id: "v", title: "", cards: [], columns: 12 }] })).toBeNull();
+    for (const color of ["state", "none", "amber", "red", "orange", "green", "blue", "purple", "cyan", "#0011ff"]) {
+      expect(validateHaosDashboard({ views: [{ id: "v", title: "", cards: [{ id: "c", type: "tile", x: 0, y: 0, w: 1, h: 1, entities: ["switch.a"], color }] }] })).toBeNull();
+    }
+  });
+
+  it("拒绝非法 mode / columns / square / 显示项 / 颜色", () => {
+    const v = (extra: any) => ({ views: [{ id: "v", title: "", cards: [], ...extra }] });
+    const c = (extra: any) => ({ views: [{ id: "v", title: "", cards: [{ id: "c", type: "tile", x: 0, y: 0, w: 1, h: 1, entities: ["switch.a"], ...extra }] }] });
+    expect(validateHaosDashboard(v({ mode: "grid" }))).toMatch(/mode/);
+    expect(validateHaosDashboard(v({ columns: 0 }))).toMatch(/columns 必须在 1-12/);
+    expect(validateHaosDashboard(v({ columns: 13 }))).toMatch(/columns 必须在 1-12/);
+    expect(validateHaosDashboard(v({ columns: 4.5 }))).toMatch(/columns 必须是整数/);
+    expect(validateHaosDashboard(v({ square: "yes" }))).toMatch(/square 必须是布尔值/);
+    expect(validateHaosDashboard(c({ showName: 1 }))).toMatch(/showName 必须是布尔值/);
+    expect(validateHaosDashboard(c({ showState: "no" }))).toMatch(/showState 必须是布尔值/);
+    expect(validateHaosDashboard(c({ showIcon: null }))).toMatch(/showIcon 必须是布尔值/);
+    expect(validateHaosDashboard(c({ iconHeight: 27 }))).toMatch(/iconHeight 必须在 28-64/);
+    expect(validateHaosDashboard(c({ iconHeight: 65 }))).toMatch(/iconHeight 必须在 28-64/);
+    expect(validateHaosDashboard(c({ color: "rainbow" }))).toMatch(/不是合法颜色/);
+    expect(validateHaosDashboard(c({ color: "#GGG000" }))).toMatch(/不是合法颜色/);
+  });
+
+  it("新字段随 PUT 落库并原样读回,409 冲突机制不变", () => {
+    const uid = seedUser({ isAdmin: 1 });
+    const headers = headersFor(uid);
+    let res = app.request("/rest/api/v1/haos/dashboard", {
+      method: "PUT", headers, body: JSON.stringify({ baseVersion: 0, dashboard: base() }),
+    });
+    return res.then(async (r) => {
+      expect(r.status).toBe(200);
+      const read = await app.request("/rest/api/v1/haos/dashboard", { headers });
+      const body = await read.json();
+      expect(body.dashboard.views[0]).toMatchObject({ mode: "icon-wall", columns: 4, square: true });
+      expect(body.dashboard.views[0].cards[0]).toMatchObject({ showName: true, showState: false, showIcon: true, iconHeight: 40, color: "state" });
+      const conflict = await app.request("/rest/api/v1/haos/dashboard", {
+        method: "PUT", headers, body: JSON.stringify({ baseVersion: 0, dashboard: base() }),
+      });
+      expect(conflict.status).toBe(409);
+    });
+  });
+});
+
 describe("仪表板存储与并发", () => {
   it("默认空;首次写入 version=1;连续保存递增;过期 baseVersion 冲突", () => {
     expect(getHaosDashboard()).toEqual({ version: 0, dashboard: { views: [] } });

@@ -207,6 +207,24 @@ export function getPrimaryAction(entity: HaEntity): string | null {
   return "toggle";
 }
 
+/**
+ * 图标墙点击主操作(D31):对齐 HA 按钮卡片「点击=切换状态」语义。
+ * 只读/无主操作域返回 null(卡片不可点);toggleDomains 用于 HA 服务表支持的未知域通用开关。
+ */
+export function getIconWallAction(entity: HaEntity, toggleDomains: string[] = []): string | null {
+  const domain = entity.domain;
+  if (READONLY_DOMAINS.has(domain)) return null;
+  if (domain === "scene") return "activate";
+  if (domain === "script") return "run";
+  if (domain === "button" || domain === "input_button") return "press";
+  if (domain === "lock") return entity.state === "locked" ? "unlock" : "lock";
+  if (domain === "cover") return entity.state === "open" ? "close_cover" : "open_cover";
+  if (domain === "select" || domain === "input_select") return "select_next";
+  if (domain === "number" || domain === "input_number" || domain === "text" || domain === "input_text") return null;
+  if (SIMPLE_TOGGLE_DOMAINS.has(domain) || domain === "light" || domain === "media_player" || domain === "climate") return "toggle";
+  return toggleDomains.includes(domain) ? "toggle" : null;
+}
+
 export const RGB_PRESETS: Array<{ key: string; rgb: [number, number, number] }> = [
   { key: "red", rgb: [246, 44, 85] },
   { key: "orange", rgb: [252, 94, 37] },

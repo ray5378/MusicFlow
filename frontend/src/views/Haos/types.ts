@@ -34,6 +34,9 @@ export interface HaosStatus {
 }
 
 export type HaosCardType = "tile" | "entities" | "heading" | "button" | "camera";
+export type HaosViewMode = "icon-wall" | "free";
+/** 卡片颜色:state(跟随状态)/none(无)/语义色板/#RRGGBB,与 HA 按钮卡片 color 一致。 */
+export type HaosCardColor = "state" | "none" | "amber" | "red" | "orange" | "green" | "blue" | "purple" | "cyan" | (string & {});
 
 export interface HaosRowOverride {
   name?: string;
@@ -51,12 +54,24 @@ export interface HaosCard {
   icon?: string;
   entities?: string[];
   rows?: Record<string, HaosRowOverride>;
+  /** 图标墙显示项(对齐 HA 按钮卡片 show_name/show_state/show_icon/icon_height/color)。 */
+  showName?: boolean;
+  showState?: boolean;
+  showIcon?: boolean;
+  iconHeight?: number;
+  color?: HaosCardColor;
 }
 
 export interface HaosView {
   id: string;
   title: string;
   cards: HaosCard[];
+  /** 视图渲染模式:缺省视为 free(兼容旧数据);新建视图默认 icon-wall。 */
+  mode?: HaosViewMode;
+  /** 图标墙手动列数(1-12);缺省/null 表示自动 4/6/8。 */
+  columns?: number | null;
+  /** 图标墙正方形开关(视图级,对齐 HA 网格卡片容器;默认 true)。 */
+  square?: boolean;
 }
 
 export interface HaosEntityOverride {

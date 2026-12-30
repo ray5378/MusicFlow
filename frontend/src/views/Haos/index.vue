@@ -106,7 +106,17 @@
             {{ t("haos.toolbar.viewSettings") }}
           </el-button>
 
-          <el-dropdown v-if="store.editing" trigger="click" @command="onAddCardCommand">
+          <el-button
+            v-if="store.editing && activeMode === 'icon-wall'"
+            size="small"
+            type="primary"
+            @click="openAddCardDialog"
+          >
+            <MfIcon name="Plus" :size="13" />
+            {{ t("haos.toolbar.addCard") }}
+          </el-button>
+
+          <el-dropdown v-else-if="store.editing" trigger="click" @command="onAddCardCommand">
             <el-button size="small" type="primary">
               <MfIcon name="Plus" :size="13" />
               {{ t("haos.toolbar.addCard") }}
@@ -122,12 +132,31 @@
         </div>
       </div>
 
-      <!-- ===== 桌面 12 列栅格 ===== -->
+      <!-- ===== 桌面:图标墙(默认)/自由网格 ===== -->
       <div v-if="!isMobile" class="haos-content">
         <div v-if="cards.length === 0" class="haos-empty">
           <HaosIcon name="mdi:view-dashboard-outline" :size="42" />
-          <span>{{ t("haos.toolbar.emptyHint") }}</span>
+          <span>{{ t(activeMode === "icon-wall" ? "haos.wall.emptyHint" : "haos.toolbar.emptyHint") }}</span>
+          <el-button
+            v-if="activeMode === 'icon-wall' && canManage && store.status.connected"
+            size="small"
+            type="primary"
+            @click="loadSampleLayout"
+          >
+            {{ t("haos.wall.loadSample") }}
+          </el-button>
         </div>
+        <IconWall
+          v-else-if="activeMode === 'icon-wall' && activeView"
+          :view="activeView"
+          :editing="store.editing"
+          @edit="openHaEditCard"
+          @delete="confirmDeleteCard"
+          @duplicate="duplicateCard"
+          @move-to-view="openMoveToView"
+          @add-card="openAddCardDialog"
+          @reorder="onIconWallReorder"
+        />
         <GridCanvas
           v-else
           :cards="cards"
@@ -138,12 +167,32 @@
         />
       </div>
 
-      <!-- ===== 移动端单列 + 基本编辑(无拖拽/缩放) ===== -->
+      <!-- ===== 移动端:图标墙自适应(4 列)或自由网格单列基本编辑 ===== -->
       <div v-else class="haos-mobile">
         <div v-if="sortedCards.length === 0" class="haos-empty">
           <HaosIcon name="mdi:view-dashboard-outline" :size="42" />
-          <span>{{ t("haos.toolbar.emptyHint") }}</span>
+          <span>{{ t(activeMode === "icon-wall" ? "haos.wall.emptyHint" : "haos.toolbar.emptyHint") }}</span>
+          <el-button
+            v-if="activeMode === 'icon-wall' && canManage && store.status.connected"
+            size="small"
+            type="primary"
+            @click="loadSampleLayout"
+          >
+            {{ t("haos.wall.loadSample") }}
+          </el-button>
         </div>
+        <IconWall
+          v-else-if="activeMode === 'icon-wall' && activeView"
+          :view="activeView"
+          :editing="store.editing"
+          @edit="openHaEditCard"
+          @delete="confirmDeleteCard"
+          @duplicate="duplicateCard"
+          @move-to-view="openMoveToView"
+          @add-card="openAddCardDialog"
+          @reorder="onIconWallReorder"
+        />
+        <template v-if="activeMode === 'free'">
         <div
           v-for="card in sortedCards"
           :key="card.id"
@@ -168,6 +217,7 @@
             </el-button>
           </div>
         </div>
+        </template>
       </div>
     </template>
 
@@ -181,17 +231,73 @@
       @submit="onCardSubmit"
     />
 
-    <!-- ===== 视图设置弹窗(改名/排序/删除) ===== -->
+    <!-- ===== HA 式添加卡片弹窗(按实体 / 按卡片) ===== -->
+    <AddCardDialog v-model="addCardDialogOpen" @pick="onAddCardPick" />
+
+    <!-- ===== HA 式编辑卡片弹窗(左表单 + 右实时预览) ===== -->
+    <HaCardDialog
+      v-model="haCardOpen"
+      :mode="haCardMode"
+      :card-type="haCardType"
+      :card="haCardEditCard"
+      :initial-entities="haCardInitialEntities"
+      :mobile="isMobile"
+      :square="activeView?.square !== false"
+      @submit="onHaCardSubmit"
+    />
+
+    <!-- ===== 移动卡片到其它视图 ===== -->
+    <el-dialog
+      v-model="moveDialogOpen"
+      :append-to-body="true"
+      :title="t('haos.wall.moveToView')"
+      width="360px"
+      class="haos-dialog"
+    >
+      <el-select v-model="moveTargetViewId" style="width: 100%">
+        <el-option v-for="v in views" :key="v.id" :label="v.title || t('haos.toolbar.untitledView')" :value="v.id" />
+      </el-select>
+      <template #footer>
+        <el-button @click="moveDialogOpen = false">{{ t("haos.editor.cancel") }}</el-button>
+        <el-button type="primary" :disabled="!moveTargetViewId" @click="confirmMoveToView">
+          {{ t("haos.editor.save") }}
+        </el-button>
+      </template>
+    </el-dialog>
+
+    <!-- ===== 视图设置弹窗(改名/模式/列数/正方形实时预览/排序/删除) ===== -->
     <el-dialog
       v-model="viewDialogOpen"
       :append-to-body="true"
       :title="t('haos.views.settings')"
-      width="420px"
+      :width="viewDraftMode === 'icon-wall' ? '860px' : '420px'"
       class="haos-dialog"
     >
       <div class="haos-viewdlg">
         <span class="haos-viewdlg__label">{{ t("haos.views.name") }}</span>
         <el-input v-model="viewDraftName" maxlength="100" @keyup.enter="saveViewName" />
+        <div class="haos-viewdlg__fields">
+          <span class="haos-viewdlg__label">{{ t("haos.wall.mode") }}</span>
+          <el-radio-group v-model="viewDraftMode">
+            <el-radio-button value="icon-wall">{{ t("haos.wall.modeIconWall") }}</el-radio-button>
+            <el-radio-button value="free">{{ t("haos.wall.modeFree") }}</el-radio-button>
+          </el-radio-group>
+        </div>
+        <template v-if="viewDraftMode === 'icon-wall'">
+          <div class="haos-viewdlg__fields">
+            <span class="haos-viewdlg__label">{{ t("haos.wall.columns") }}</span>
+            <el-select v-model="viewDraftColumns" size="small">
+              <el-option :label="t('haos.wall.auto')" :value="0" />
+              <el-option v-for="n in 12" :key="n" :label="String(n)" :value="n" />
+            </el-select>
+          </div>
+          <div class="haos-viewdlg__fields">
+            <el-switch v-model="viewDraftSquare" :active-text="t('haos.wall.square')" />
+          </div>
+          <div class="haos-viewdlg__preview">
+            <IconWall v-if="viewPreview" :view="viewPreview" preview />
+          </div>
+        </template>
         <div class="haos-viewdlg__actions">
           <el-button size="small" :disabled="activeViewIndex <= 0" @click="moveView(-1)">
             {{ t("haos.views.moveLeft") }}
@@ -220,7 +326,10 @@ import { useI18n } from "vue-i18n";
 import HaosIcon from "./components/HaosIcon.vue";
 import CardHost from "./components/CardHost.vue";
 import GridCanvas from "./components/GridCanvas.vue";
+import IconWall from "./components/IconWall.vue";
 import CardEditorDialog from "./components/CardEditorDialog.vue";
+import AddCardDialog from "./components/AddCardDialog.vue";
+import HaCardDialog from "./components/HaCardDialog.vue";
 import { useHaosStore } from "./store";
 import { useAuthStore } from "@/stores/auth";
 import { useIsMobile } from "@/composables/useIsMobile";
@@ -231,7 +340,13 @@ import {
   nextViewId,
   sortCardsForMobile,
 } from "./grid";
-import type { HaosCard, HaosCardType } from "./types";
+import {
+  buildSampleIconWallView,
+  reflowIconWallCards,
+  resolveIconWallColumns,
+  viewModeOf,
+} from "./iconWall";
+import type { HaosCard, HaosCardType, HaosView, HaosViewMode } from "./types";
 
 const CARD_TYPES: HaosCardType[] = ["tile", "entities", "heading", "button", "camera"];
 
@@ -251,10 +366,32 @@ const editorType = ref<HaosCardType>("tile");
 const editorCard = ref<HaosCard | null>(null);
 const viewDialogOpen = ref(false);
 const viewDraftName = ref("");
+const viewDraftMode = ref<HaosViewMode>("icon-wall");
+const viewDraftColumns = ref(0);
+const viewDraftSquare = ref(true);
+const addCardDialogOpen = ref(false);
+const haCardOpen = ref(false);
+const haCardMode = ref<"add" | "edit">("add");
+const haCardType = ref<HaosCardType>("tile");
+const haCardEditCard = ref<HaosCard | null>(null);
+const haCardInitialEntities = ref<string[]>([]);
+const moveDialogOpen = ref(false);
+const moveTargetViewId = ref("");
+const movingCard = ref<HaosCard | null>(null);
 
 const views = computed(() => store.dashboard.views);
 const activeView = computed(() => store.activeView);
+const activeMode = computed(() => viewModeOf(activeView.value));
 const cards = computed(() => activeView.value?.cards ?? []);
+const viewPreview = computed<HaosView | null>(() => {
+  if (!activeView.value || viewDraftMode.value !== "icon-wall") return null;
+  return {
+    ...activeView.value,
+    mode: "icon-wall",
+    columns: viewDraftColumns.value || null,
+    square: viewDraftSquare.value,
+  };
+});
 const sortedCards = computed(() => sortCardsForMobile(cards.value));
 const activeViewIndex = computed(() => views.value.findIndex((v) => v.id === activeView.value?.id));
 
@@ -409,14 +546,24 @@ function addView(): void {
     draft.views.push({
       id,
       title: t("haos.views.defaultName", { index: draft.views.length + 1 }),
+      mode: "icon-wall",
       cards: [],
     });
   });
   store.activeViewId = id;
 }
 
+/** 图标墙列数(用于重排 x/y/w/h):手动值优先;否则按当前视口宽度自动 4/6/8。 */
+function wallColumnsOf(view: HaosView | null): number {
+  return resolveIconWallColumns(typeof window === "undefined" ? 1200 : window.innerWidth - 56, view?.columns);
+}
+
 function openViewSettings(): void {
-  viewDraftName.value = activeView.value?.title ?? "";
+  const v = activeView.value;
+  viewDraftName.value = v?.title ?? "";
+  viewDraftMode.value = viewModeOf(v);
+  viewDraftColumns.value = typeof v?.columns === "number" ? v.columns : 0;
+  viewDraftSquare.value = v?.square !== false;
   viewDialogOpen.value = true;
 }
 
@@ -427,11 +574,136 @@ function saveViewName(): void {
     return;
   }
   const viewId = store.activeViewId;
+  const mode = viewDraftMode.value;
+  const columns = mode === "icon-wall" ? (viewDraftColumns.value || null) : null;
+  const square = viewDraftSquare.value;
   store.updateDashboard((draft) => {
     const view = draft.views.find((v) => v.id === viewId);
-    if (view) view.title = name;
+    if (!view) return;
+    view.title = name;
+    view.mode = mode;
+    if (columns === null) delete view.columns;
+    else view.columns = columns;
+    if (mode === "icon-wall") view.square = square;
+    else delete view.square;
+    if (mode === "icon-wall") view.cards = reflowIconWallCards(view.cards, wallColumnsOf(view));
   });
   viewDialogOpen.value = false;
+}
+
+function openAddCardDialog(): void {
+  addCardDialogOpen.value = true;
+}
+
+function onAddCardPick(type: HaosCardType, entities: string[]): void {
+  haCardMode.value = "add";
+  haCardType.value = type;
+  haCardEditCard.value = null;
+  haCardInitialEntities.value = entities;
+  haCardOpen.value = true;
+}
+
+function openHaEditCard(card: HaosCard): void {
+  haCardMode.value = "edit";
+  haCardType.value = card.type;
+  haCardEditCard.value = JSON.parse(JSON.stringify(card)) as HaosCard;
+  haCardInitialEntities.value = [];
+  haCardOpen.value = true;
+}
+
+function onHaCardSubmit(card: HaosCard): void {
+  const viewId = store.activeViewId;
+  const isAdd = haCardMode.value === "add";
+  store.updateDashboard((draft) => {
+    const view = draft.views.find((v) => v.id === viewId) ?? draft.views[0];
+    if (!view) return;
+    if (isAdd) {
+      const placed: HaosCard = {
+        ...card,
+        x: 0,
+        y: layoutBottom(view.cards),
+        ...(isMobile.value ? { w: 12 } : {}),
+      };
+      view.cards.push(placed);
+    } else {
+      const idx = view.cards.findIndex((c) => c.id === card.id);
+      if (idx >= 0) view.cards.splice(idx, 1, card);
+    }
+    if (viewModeOf(view) === "icon-wall") view.cards = reflowIconWallCards(view.cards, wallColumnsOf(view));
+  });
+}
+
+function onIconWallReorder(nextCards: HaosCard[]): void {
+  const viewId = store.activeViewId;
+  store.updateDashboard((draft) => {
+    const view = draft.views.find((v) => v.id === viewId);
+    if (view) view.cards = reflowIconWallCards(nextCards, wallColumnsOf(view));
+  });
+}
+
+function duplicateCard(card: HaosCard): void {
+  const viewId = store.activeViewId;
+  store.updateDashboard((draft) => {
+    const view = draft.views.find((v) => v.id === viewId);
+    if (!view) return;
+    const idx = view.cards.findIndex((c) => c.id === card.id);
+    if (idx < 0) return;
+    const copy: HaosCard = JSON.parse(JSON.stringify(card));
+    copy.id = `c_${Math.random().toString(36).slice(2, 10)}`;
+    view.cards.splice(idx + 1, 0, copy);
+    if (viewModeOf(view) === "icon-wall") view.cards = reflowIconWallCards(view.cards, wallColumnsOf(view));
+  });
+}
+
+function openMoveToView(card: HaosCard): void {
+  movingCard.value = card;
+  moveTargetViewId.value = views.value.find((v) => v.id !== store.activeViewId)?.id ?? "";
+  moveDialogOpen.value = true;
+}
+
+function confirmMoveToView(): void {
+  const card = movingCard.value;
+  const targetId = moveTargetViewId.value;
+  if (!card || !targetId) return;
+  store.updateDashboard((draft) => {
+    const from = draft.views.find((v) => v.id === store.activeViewId);
+    const to = draft.views.find((v) => v.id === targetId);
+    if (!from || !to) return;
+    from.cards = from.cards.filter((c) => c.id !== card.id);
+    to.cards.push(card);
+    if (viewModeOf(to) === "icon-wall") to.cards = reflowIconWallCards(to.cards, wallColumnsOf(to));
+  });
+  moveDialogOpen.value = false;
+  movingCard.value = null;
+}
+
+async function loadSampleLayout(): Promise<void> {
+  const hasUsable = store.entityList.some((e) => !e.hidden && !e.disabled && e.state !== "unavailable");
+  if (!hasUsable) {
+    ElMessage.warning(t("haos.wall.sampleEmpty"));
+    return;
+  }
+  try {
+    await ElMessageBox.confirm(t("haos.wall.sampleConfirm"), t("haos.wall.loadSample"), {
+      type: "info",
+      confirmButtonText: t("haos.wall.loadSample"),
+      cancelButtonText: t("haos.editor.cancel"),
+    });
+  } catch {
+    return;
+  }
+  const sample = buildSampleIconWallView(store.entityList, store.status.toggleDomains ?? [], t("haos.wall.sampleTitle"));
+  sample.cards = reflowIconWallCards(sample.cards, wallColumnsOf(sample));
+  const viewId = store.activeViewId;
+  store.updateDashboard((draft) => {
+    const view = draft.views.find((v) => v.id === viewId);
+    if (view) {
+      view.mode = "icon-wall";
+      view.columns = null;
+      view.square = true;
+      view.cards = sample.cards;
+    }
+  });
 }
 
 function moveView(dir: -1 | 1): void {
@@ -768,6 +1040,20 @@ onBeforeUnmount(() => {
 .haos-viewdlg__label {
   font-size: 12px;
   color: var(--fnos-text-secondary);
+}
+.haos-viewdlg__fields {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.haos-viewdlg__preview {
+  max-height: 320px;
+  overflow: auto;
+  padding: 10px;
+  border-radius: var(--fnos-radius-lg);
+  background: var(--mf-fill-1);
+  border: 1px solid var(--mf-border-1);
 }
 .haos-viewdlg__actions {
   display: flex;

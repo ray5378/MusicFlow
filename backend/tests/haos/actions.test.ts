@@ -15,13 +15,14 @@ function ent(entity_id: string, attributes: Record<string, any> = {}, state = "o
 const SERVICES: HaServicesMap = {
   light: { turn_on: {}, turn_off: {}, toggle: {} },
   switch: { turn_on: {}, turn_off: {}, toggle: {} },
-  climate: { set_temperature: {}, set_hvac_mode: {}, set_fan_mode: {}, set_preset_mode: {} },
+  climate: { turn_on: {}, turn_off: {}, set_temperature: {}, set_hvac_mode: {}, set_fan_mode: {}, set_preset_mode: {} },
   cover: { open_cover: {}, close_cover: {}, stop_cover: {}, set_cover_position: {} },
-  media_player: { media_play_pause: {}, media_play: {}, media_pause: {}, media_next_track: {}, media_previous_track: {}, volume_set: {}, volume_mute: {}, select_source: {} },
+  media_player: { turn_on: {}, turn_off: {}, media_play_pause: {}, media_play: {}, media_pause: {}, media_next_track: {}, media_previous_track: {}, volume_set: {}, volume_mute: {}, select_source: {} },
   lock: { lock: {}, unlock: {} },
   scene: { turn_on: {} },
   script: { turn_on: {} },
   button: { press: {} },
+  input_button: { press: {} },
   number: { set_value: {} },
   input_number: { set_value: {} },
   select: { select_option: {} },
@@ -33,6 +34,26 @@ const SERVICES: HaServicesMap = {
   custom_domain: { toggle: {} },
   sensor: {},
 };
+
+describe("图标墙主操作(D31)", () => {
+  it("climate/media_player 的 toggle 映射为 turn_on/turn_off", () => {
+    expect(resolveEntityAction(ent("climate.ac", {}, "off"), "toggle", undefined, SERVICES).service).toBe("turn_on");
+    expect(resolveEntityAction(ent("climate.ac", {}, "cool"), "toggle", undefined, SERVICES).service).toBe("turn_off");
+    expect(resolveEntityAction(ent("media_player.tv", {}, "off"), "toggle", undefined, SERVICES).service).toBe("turn_on");
+    expect(resolveEntityAction(ent("media_player.tv", {}, "idle"), "toggle", undefined, SERVICES).service).toBe("turn_off");
+  });
+
+  it("select/input_select 的 select_next 切到下一项并循环", () => {
+    const opts = { options: ["open_buzzer", "close_buzzer", "mute"] };
+    expect(resolveEntityAction(ent("select.voice", opts, "open_buzzer"), "select_next", undefined, SERVICES).data).toEqual({ entity_id: "select.voice", option: "close_buzzer" });
+    expect(resolveEntityAction(ent("select.voice", opts, "mute"), "select_next", undefined, SERVICES).data).toEqual({ entity_id: "select.voice", option: "open_buzzer" });
+    expect(() => resolveEntityAction(ent("select.voice", { options: [] }, "x"), "select_next", undefined, SERVICES)).toThrow(/选项不足/);
+  });
+
+  it("input_button 支持 press", () => {
+    expect(resolveEntityAction(ent("input_button.b", {}, "unknown"), "press", undefined, SERVICES)).toEqual({ domain: "input_button", service: "press", data: { entity_id: "input_button.b" } });
+  });
+});
 
 describe("resolveEntityAction", () => {
   it("开关域映射 turn_on/turn_off/toggle", () => {

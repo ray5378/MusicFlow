@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { getEntityCapabilities, getPrimaryAction, RGB_PRESETS } from "./entityControl";
+import { getEntityCapabilities, getIconWallAction, getPrimaryAction, RGB_PRESETS } from "./entityControl";
 import type { HaEntity } from "./types";
 
 function entity(partial: Partial<HaEntity> & { entity_id: string }): HaEntity {
@@ -131,6 +131,26 @@ describe("haos entityControl capabilities", () => {
     expect(getPrimaryAction(entity({ entity_id: "text.a" }))).toBeNull();
     expect(getPrimaryAction(entity({ entity_id: "sensor.a" }))).toBeNull();
     expect(getPrimaryAction(entity({ entity_id: "vacuum.a" }))).toBe("toggle");
+  });
+
+  it("getIconWallAction 按 D31 映射图标墙点击主操作,只读域禁用", () => {
+    expect(getIconWallAction(entity({ entity_id: "switch.a" }))).toBe("toggle");
+    expect(getIconWallAction(entity({ entity_id: "light.a" }))).toBe("toggle");
+    expect(getIconWallAction(entity({ entity_id: "media_player.a" }))).toBe("toggle");
+    expect(getIconWallAction(entity({ entity_id: "climate.a" }))).toBe("toggle");
+    expect(getIconWallAction(entity({ entity_id: "fan.a" }))).toBe("toggle");
+    expect(getIconWallAction(entity({ entity_id: "scene.a" }))).toBe("activate");
+    expect(getIconWallAction(entity({ entity_id: "script.a" }))).toBe("run");
+    expect(getIconWallAction(entity({ entity_id: "button.a" }))).toBe("press");
+    expect(getIconWallAction(entity({ entity_id: "input_button.a" }))).toBe("press");
+    expect(getIconWallAction(entity({ entity_id: "lock.a", state: "locked" }))).toBe("unlock");
+    expect(getIconWallAction(entity({ entity_id: "cover.a", state: "closed" }))).toBe("open_cover");
+    expect(getIconWallAction(entity({ entity_id: "select.a" }))).toBe("select_next");
+    expect(getIconWallAction(entity({ entity_id: "sensor.a" }))).toBeNull();
+    expect(getIconWallAction(entity({ entity_id: "camera.a" }))).toBeNull();
+    expect(getIconWallAction(entity({ entity_id: "input_number.a" }))).toBeNull();
+    expect(getIconWallAction(entity({ entity_id: "vacuum.a" }))).toBeNull();
+    expect(getIconWallAction(entity({ entity_id: "vacuum.a" }), ["vacuum"])).toBe("toggle");
   });
 
   it("RGB_PRESETS 包含 8 个预设颜色且分量合法", () => {

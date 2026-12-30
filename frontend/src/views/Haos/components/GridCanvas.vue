@@ -6,6 +6,7 @@
       class="haos-grid__item"
       :class="{
         'is-editing': editing,
+        'is-heading': card.type === 'heading',
         'is-active': dragId === card.id,
         'is-dragging': dragId === card.id && dragKind === 'move',
         'is-resizing': dragId === card.id && dragKind === 'resize',
@@ -210,6 +211,25 @@ onBeforeUnmount(cleanupDrag);
   border-radius: var(--fnos-radius-lg);
   overflow: hidden;
   box-shadow: var(--mf-shadow-card);
+  transition: transform 0.22s ease, background 0.22s ease, box-shadow 0.22s ease;
+}
+@media (hover: hover) {
+  .haos-grid__item:not(.is-editing):not(.is-heading):hover .haos-grid__card {
+    transform: translateY(-5px);
+    background: var(--mf-fill-3);
+    box-shadow: var(--mf-shadow-card-hover);
+  }
+  .haos-grid__item:not(.is-editing):not(.is-heading):active .haos-grid__card {
+    transform: translateY(-2px) scale(0.98);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .haos-grid__card {
+    transition: background 0.22s ease, box-shadow 0.22s ease;
+  }
+  .haos-grid__item:hover .haos-grid__card {
+    transform: none;
+  }
 }
 .haos-grid__item.is-editing .haos-grid__card {
   border-color: var(--mf-border-3);

@@ -67,9 +67,21 @@ function normalizeDashboard(raw: any): HaosDashboard {
         ...(typeof c.icon === "string" ? { icon: c.icon } : {}),
         ...(Array.isArray(c.entities) ? { entities: c.entities.filter((x: unknown) => typeof x === "string") } : {}),
         ...(c.rows && typeof c.rows === "object" ? { rows: { ...c.rows } } : {}),
+        ...(typeof c.showName === "boolean" ? { showName: c.showName } : {}),
+        ...(typeof c.showState === "boolean" ? { showState: c.showState } : {}),
+        ...(typeof c.showIcon === "boolean" ? { showIcon: c.showIcon } : {}),
+        ...(Number.isInteger(c.iconHeight) && c.iconHeight >= 28 && c.iconHeight <= 64 ? { iconHeight: c.iconHeight } : {}),
+        ...(typeof c.color === "string" ? { color: c.color } : {}),
       });
     }
-    out.views.push({ id: v.id, title: typeof v.title === "string" ? v.title : "", cards });
+    out.views.push({
+      id: v.id,
+      title: typeof v.title === "string" ? v.title : "",
+      cards,
+      ...(v.mode === "icon-wall" || v.mode === "free" ? { mode: v.mode } : {}),
+      ...(v.columns === null || (Number.isInteger(v.columns) && v.columns >= 1 && v.columns <= 12) ? { columns: v.columns } : {}),
+      ...(typeof v.square === "boolean" ? { square: v.square } : {}),
+    });
   }
   if (raw?.entityOverrides && typeof raw.entityOverrides === "object") {
     for (const [k, v] of Object.entries(raw.entityOverrides)) {

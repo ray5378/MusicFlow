@@ -110,6 +110,12 @@ export function resolveEntityAction(
       fail(`light 不支持动作 ${act}`);
     }
     case "climate": {
+      // 图标墙点击=切换开关(与 HA 按钮卡片 tap_action: toggle 语义一致)
+      if (act === "toggle") {
+        const svc = entity.state === "off" ? "turn_on" : "turn_off";
+        requireService(svc);
+        return { domain, service: svc, data: { entity_id } };
+      }
       if (act === "set_temperature") {
         const temp = requireNumber(value, "temperature");
         const min = typeof attrs.min_temp === "number" ? attrs.min_temp : -50;
@@ -155,6 +161,12 @@ export function resolveEntityAction(
       fail(`cover 不支持动作 ${act}`);
     }
     case "media_player": {
+      // 图标墙点击=电源开/关(播放/暂停仍保留在 tile 卡控件里)
+      if (act === "toggle") {
+        const svc = entity.state === "off" || entity.state === "standby" ? "turn_on" : "turn_off";
+        requireService(svc);
+        return { domain, service: svc, data: { entity_id } };
+      }
       const direct: Record<string, string> = {
         media_play_pause: "media_play_pause",
         media_play: "media_play",
@@ -207,12 +219,13 @@ export function resolveEntityAction(
       }
       fail(`script 不支持动作 ${act}`);
     }
-    case "button": {
+    case "button":
+    case "input_button": {
       if (act === "press") {
         requireService("press");
         return { domain, service: "press", data: { entity_id } };
       }
-      fail(`button 不支持动作 ${act}`);
+      fail(`${domain} 不支持动作 ${act}`);
     }
     case "number":
     case "input_number": {
@@ -228,6 +241,15 @@ export function resolveEntityAction(
     }
     case "select":
     case "input_select": {
+      // 图标墙点击=切到下一项(select_next)
+      if (act === "select_next") {
+        const options = supportedModes(attrs, "options");
+        if (options.length < 2) fail(`${domain} 选项不足,无法切换`);
+        const idx = options.indexOf(entity.state);
+        const option = options[(idx + 1) % options.length];
+        requireService("select_option");
+        return { domain, service: "select_option", data: { entity_id, option } };
+      }
       if (act === "select_option") {
         const option = requireString(value, "option");
         const options = supportedModes(attrs, "options");

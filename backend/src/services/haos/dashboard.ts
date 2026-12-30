@@ -4,7 +4,16 @@
 //  - PUT 严格校验(结构/边界/未知字段/大小),版本不符返回冲突(路由层转 409);
 //  - 写入用 `WHERE id=1 AND version=?` 原子更新,避免并发静默覆盖。
 import { sqlite } from "../../db/index.js";
-import { HAOS_CARD_TYPES, HAOS_ENTITY_ID_RE, HAOS_MDI_ICON_RE } from "./types.js";
+import {
+  HAOS_CARD_TYPES,
+  HAOS_COLOR_HEX_RE,
+  HAOS_COLOR_KEYS,
+  HAOS_ENTITY_ID_RE,
+  HAOS_ICON_WALL_MAX_COLUMNS,
+  HAOS_ICON_WALL_MIN_COLUMNS,
+  HAOS_MDI_ICON_RE,
+  HAOS_VIEW_MODES,
+} from "./types.js";
 
 export const HAOS_DASHBOARD_MAX_BYTES = 512 * 1024;
 const MAX_VIEWS = 30;
@@ -82,9 +91,26 @@ function validateGridInt(value: unknown, path: string, min: number, max: number)
   return value;
 }
 
+function validateBoolean(value: unknown, path: string): void {
+  if (typeof value !== "boolean") throw new HaosDashboardValidationError(`${path} 必须是布尔值`);
+}
+
+/** 图标墙卡片颜色:state/none/语义色板/#RRGGBB(对齐 HA 按钮卡片 color 语义)。 */
+function validateColor(value: unknown, path: string): void {
+  if (typeof value !== "string") throw new HaosDashboardValidationError(`${path} 必须是文本`);
+  if (!(HAOS_COLOR_KEYS as readonly string[]).includes(value) && !HAOS_COLOR_HEX_RE.test(value)) {
+    throw new HaosDashboardValidationError(`${path} 不是合法颜色`);
+  }
+}
+
 function validateCard(raw: unknown, path: string): void {
   if (!isPlainObject(raw)) throw new HaosDashboardValidationError(`${path} 必须是对象`);
-  checkAllowedKeys(raw, ["id", "type", "x", "y", "w", "h", "title", "icon", "entities", "rows"], path);
+  // 图标墙卡片显示项(对齐 HA 按钮卡片 show_name/show_state/show_icon/icon_height/color)
+  checkAllowedKeys(
+    raw,
+    ["id", "type", "x", "y", "w", "h", "title", "icon", "entities", "rows", "showName", "showState", "showIcon", "iconHeight", "color"],
+    path,
+  );
   const id = validateText(raw.id, `${path}.id`, MAX_ID_LEN, true)!;
   if (!/^[A-Za-z0-9_-]+$/.test(id)) throw new HaosDashboardValidationError(`${path}.id 只能包含字母、数字、下划线和短横线`);
   if (typeof raw.type !== "string" || !(HAOS_CARD_TYPES as readonly string[]).includes(raw.type)) {
@@ -97,6 +123,11 @@ function validateCard(raw: unknown, path: string): void {
   if (x + w > 12) throw new HaosDashboardValidationError(`${path}: x + w 不能超过 12 列`);
   validateText(raw.title, `${path}.title`, MAX_TITLE_LEN);
   validateIcon(raw.icon, `${path}.icon`);
+  if (raw.showName !== undefined) validateBoolean(raw.showName, `${path}.showName`);
+  if (raw.showState !== undefined) validateBoolean(raw.showState, `${path}.showState`);
+  if (raw.showIcon !== undefined) validateBoolean(raw.showIcon, `${path}.showIcon`);
+  if (raw.iconHeight !== undefined) validateGridInt(raw.iconHeight, `${path}.iconHeight`, 28, 64);
+  if (raw.color !== undefined) validateColor(raw.color, `${path}.color`);
 
   let entities: string[] = [];
   if (raw.entities !== undefined) {
@@ -138,12 +169,20 @@ export function validateHaosDashboard(raw: unknown): string | null {
       const v = raw.views[vi];
       const p = `views[${vi}]`;
       if (!isPlainObject(v)) throw new HaosDashboardValidationError(`${p} 必须是对象`);
-      checkAllowedKeys(v, ["id", "title", "cards"], p);
+      checkAllowedKeys(v, ["id", "title", "cards", "mode", "columns", "square"], p);
       const id = validateText(v.id, `${p}.id`, MAX_ID_LEN, true)!;
       if (!/^[A-Za-z0-9_-]+$/.test(id)) throw new HaosDashboardValidationError(`${p}.id 只能包含字母、数字、下划线和短横线`);
       if (viewIds.has(id)) throw new HaosDashboardValidationError(`${p}.id 重复: ${id}`);
       viewIds.add(id);
       validateText(v.title, `${p}.title`, MAX_TITLE_LEN);
+      // 视图模式 / 图标墙列数 / 正方形(对齐 HA 网格卡片容器)
+      if (v.mode !== undefined && !(HAOS_VIEW_MODES as readonly string[]).includes(v.mode)) {
+        throw new HaosDashboardValidationError(`${p}.mode 必须是 ${HAOS_VIEW_MODES.join(" / ")} 之一`);
+      }
+      if (v.columns !== undefined && v.columns !== null) {
+        validateGridInt(v.columns, `${p}.columns`, HAOS_ICON_WALL_MIN_COLUMNS, HAOS_ICON_WALL_MAX_COLUMNS);
+      }
+      if (v.square !== undefined) validateBoolean(v.square, `${p}.square`);
       if (!Array.isArray(v.cards)) throw new HaosDashboardValidationError(`${p}.cards 必须是数组`);
       if (v.cards.length > MAX_CARDS_PER_VIEW) throw new HaosDashboardValidationError(`${p}.cards 数量不能超过 ${MAX_CARDS_PER_VIEW}`);
       const cardIds = new Set<string>();

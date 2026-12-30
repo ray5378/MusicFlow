@@ -66,3 +66,15 @@ export type HaosCardType = "tile" | "entities" | "heading" | "button" | "camera"
 export const HAOS_CARD_TYPES: readonly HaosCardType[] = ["tile", "entities", "heading", "button", "camera"];
 export const HAOS_ENTITY_ID_RE = /^[a-z0-9_]+\.[a-z0-9_]+$/;
 export const HAOS_MDI_ICON_RE = /^mdi:[a-z0-9-]+$/;
+
+/** 视图渲染模式:icon-wall(HA 原生风格图标墙,新建默认) / free(12 列自由网格,旧数据缺省)。 */
+export const HAOS_VIEW_MODES = ["icon-wall", "free"] as const;
+export type HaosViewMode = (typeof HAOS_VIEW_MODES)[number];
+
+/** 图标墙列数范围(对齐 HA 12 列网格;缺省/null = 自动 4/6/8)。 */
+export const HAOS_ICON_WALL_MIN_COLUMNS = 1;
+export const HAOS_ICON_WALL_MAX_COLUMNS = 12;
+
+/** 卡片颜色:跟随状态 / 无 / 语义色板 / 自定义 hex(仅卡片级,与 HA 按钮卡片 color 语义一致)。 */
+export const HAOS_COLOR_KEYS = ["state", "none", "amber", "red", "orange", "green", "blue", "purple", "cyan"] as const;
+export const HAOS_COLOR_HEX_RE = /^#[0-9a-fA-F]{6}$/;
