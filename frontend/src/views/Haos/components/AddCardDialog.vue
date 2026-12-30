@@ -34,7 +34,7 @@
         :key="ct"
         type="button"
         class="haos-addcard__card"
-        @click="emit('pick', ct, [])"
+        @click="onPickCard(ct)"
       >
         <span class="haos-addcard__card-icon"><HaosIcon :name="CARD_ICONS[ct]" :size="26" /></span>
         <span class="haos-addcard__card-name">{{ t("haos.cards." + ct) }}</span>
@@ -79,6 +79,11 @@ const pickerOpen = ref(false);
 function onPicked(ids: string[]): void {
   if (!ids.length) return;
   emit("pick", pickType.value, ids);
+  emit("update:modelValue", false);
+}
+
+function onPickCard(ct: HaosCardType): void {
+  emit("pick", ct, []);
   emit("update:modelValue", false);
 }
 </script>

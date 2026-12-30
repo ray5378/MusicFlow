@@ -564,7 +564,19 @@
       "sampleConfirm": "Generate a sample icon wall from currently available entities?",
       "sampleEmpty": "No controllable entities available",
       "preview": "Live preview",
-      "emptyHint": "No cards yet. Click \"Add card\" or \"Load sample layout\""
+      "emptyHint": "No cards yet. Click \"Add card\" or \"Load sample layout\"",
+      "addCardToSection": "Add card to this section",
+      "sectionMenu": "Section actions",
+      "editSection": "Edit section",
+      "addSectionBelow": "Add section below",
+      "moveSectionLeft": "Move section up",
+      "moveSectionRight": "Move section down",
+      "clearSection": "Clear cards in this section",
+      "deleteSection": "Delete section",
+      "clearSectionConfirm": "Clear {count} cards in section \"{name}\"?",
+      "deleteSectionConfirm": "Delete section \"{name}\" and its {count} cards?",
+      "newSection": "New section",
+      "unnamedSection": "Untitled section"
     },
     "domain": {
       "light": "Light",

@@ -61,6 +61,7 @@ const stateText = computed(() => (entity.value ? formatStateText(entity.value, t
   height: 100%;
   min-height: 0;
   overflow: auto;
+  transition: background 0.22s ease, border-color 0.22s ease, color 0.22s ease;
 }
 .haos-tile__head {
   display: flex;
@@ -104,10 +105,16 @@ const stateText = computed(() => (entity.value ? formatStateText(entity.value, t
 .haos-tile__controls {
   margin-top: auto;
 }
+.haos-tile.haos-tone--on {
+  background: color-mix(in srgb, var(--fnos-yellow) 14%, var(--mf-surface-2));
+  border-color: color-mix(in srgb, var(--fnos-yellow) 50%, var(--mf-border-1));
+  color: var(--fnos-yellow);
+}
 .haos-tile.haos-tone--on .haos-tile__icon {
   background: var(--mf-yellow-soft);
   color: var(--fnos-yellow);
 }
+.haos-tile.haos-tone--on .haos-tile__name,
 .haos-tile.haos-tone--on .haos-tile__state {
   color: var(--fnos-yellow);
 }

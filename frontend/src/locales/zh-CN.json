@@ -564,7 +564,19 @@
       "sampleConfirm": "根据当前可用实体生成一套图标墙示例卡片？",
       "sampleEmpty": "当前没有可用的可控实体",
       "preview": "实时预览",
-      "emptyHint": "还没有卡片，点「添加卡片」或「载入示例布局」"
+      "emptyHint": "还没有卡片，点「添加卡片」或「载入示例布局」",
+      "addCardToSection": "在此分区添加卡片",
+      "sectionMenu": "分区操作",
+      "editSection": "编辑分区",
+      "addSectionBelow": "在下方新增分区",
+      "moveSectionLeft": "分区上移",
+      "moveSectionRight": "分区下移",
+      "clearSection": "清空此分区卡片",
+      "deleteSection": "删除分区",
+      "clearSectionConfirm": "清空分区「{name}」中的 {count} 张卡片？",
+      "deleteSectionConfirm": "删除分区「{name}」及其中的 {count} 张卡片？",
+      "newSection": "新分区",
+      "unnamedSection": "未命名分区"
     },
     "domain": {
       "light": "灯",

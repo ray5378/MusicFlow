@@ -1,70 +1,140 @@
 <template>
   <div ref="rootRef" class="haos-wall" :class="{ 'is-editing': editing, 'is-preview': preview }" :style="gridStyle">
-    <div
-      v-for="(card, idx) in view.cards"
-      :key="card.id"
-      class="haos-wall__item"
-      :class="{ 'is-dragging': dragIndex === idx }"
-      :style="itemStyle(card)"
-      :draggable="editing && !preview"
-      @dragstart="onDragStart(idx, $event)"
-      @dragover.prevent
-      @drop.prevent="onDrop(idx)"
-      @dragend="dragIndex = -1"
-    >
-      <div class="haos-wall__body">
-        <IconWallCell
-          v-if="card.type === 'tile' || card.type === 'button'"
-          :card="card"
-          :square="square"
-          :editing="editing"
-          :preview="preview"
-        />
-        <CardHost v-else :card="card" :editing="editing" />
-      </div>
-
-      <!-- HA 编辑态覆盖层:卡片内容 inert,hover/点击显示铅笔与更多菜单 -->
-      <div v-if="editing && !preview" class="haos-wall__overlay" @click.stop>
-        <div class="haos-wall__tools">
-          <button
-            type="button"
-            class="haos-wall__tool"
-            :aria-label="t('haos.editor.editCard')"
-            :title="t('haos.editor.editCard')"
-            @click.stop="emit('edit', card)"
-          >
-            <MfIcon name="Pencil" :size="13" />
-          </button>
-          <el-dropdown trigger="click" @command="(cmd: string) => onCommand(cmd, card)">
-            <button type="button" class="haos-wall__tool" :aria-label="t('haos.wall.more')" :title="t('haos.wall.more')">
-              <MfIcon name="MoreHorizontal" :size="13" />
+    <template v-for="section in sections" :key="section.id">
+      <!-- 分区标题卡(heading,整行) -->
+      <div
+        v-if="section.headingCard"
+        class="haos-wall__item"
+        :class="{ 'is-dragging': dragIndex === section.startIndex }"
+        :style="itemStyle(section.headingCard)"
+        :draggable="editing && !preview"
+        @dragstart="onDragStart(section.startIndex, $event)"
+        @dragover.prevent
+        @drop.prevent="onDrop(section.startIndex)"
+        @dragend="dragIndex = -1"
+      >
+        <div class="haos-wall__body">
+          <CardHost :card="section.headingCard" :editing="editing" />
+        </div>
+        <div v-if="editing && !preview" class="haos-wall__overlay" @click.stop>
+          <div class="haos-wall__tools">
+            <button
+              type="button"
+              class="haos-wall__tool"
+              :aria-label="t('haos.editor.editCard')"
+              :title="t('haos.editor.editCard')"
+              @click.stop="emit('edit', section.headingCard!)"
+            >
+              <MfIcon name="Pencil" :size="13" />
             </button>
-            <template #dropdown>
-              <el-dropdown-menu>
-                <el-dropdown-item command="edit">{{ t("haos.editor.editCard") }}</el-dropdown-item>
-                <el-dropdown-item command="duplicate">{{ t("haos.wall.duplicate") }}</el-dropdown-item>
-                <el-dropdown-item command="moveLeft" :disabled="idx === 0">{{ t("haos.wall.moveLeft") }}</el-dropdown-item>
-                <el-dropdown-item command="moveRight" :disabled="idx === view.cards.length - 1">{{ t("haos.wall.moveRight") }}</el-dropdown-item>
-                <el-dropdown-item command="moveToView">{{ t("haos.wall.moveToView") }}</el-dropdown-item>
-                <el-dropdown-item command="delete" divided>{{ t("haos.editor.deleteCard") }}</el-dropdown-item>
-              </el-dropdown-menu>
-            </template>
-          </el-dropdown>
+            <el-dropdown trigger="click" @command="(cmd: string) => onCommand(cmd, section.headingCard!, section.startIndex)">
+              <button type="button" class="haos-wall__tool" :aria-label="t('haos.wall.more')" :title="t('haos.wall.more')">
+                <MfIcon name="MoreHorizontal" :size="13" />
+              </button>
+              <template #dropdown>
+                <el-dropdown-menu>
+                  <el-dropdown-item command="edit">{{ t("haos.editor.editCard") }}</el-dropdown-item>
+                  <el-dropdown-item command="duplicate">{{ t("haos.wall.duplicate") }}</el-dropdown-item>
+                  <el-dropdown-item command="moveLeft" :disabled="section.startIndex === 0">{{ t("haos.wall.moveLeft") }}</el-dropdown-item>
+                  <el-dropdown-item command="moveRight" :disabled="section.startIndex >= view.cards.length - 1">{{ t("haos.wall.moveRight") }}</el-dropdown-item>
+                  <el-dropdown-item command="moveToView">{{ t("haos.wall.moveToView") }}</el-dropdown-item>
+                  <el-dropdown-item command="delete" divided>{{ t("haos.editor.deleteCard") }}</el-dropdown-item>
+                </el-dropdown-menu>
+              </template>
+            </el-dropdown>
+          </div>
         </div>
       </div>
-    </div>
 
-    <button
-      v-if="editing && !preview"
-      type="button"
-      class="haos-wall__add"
-      :aria-label="t('haos.toolbar.addCard')"
-      :title="t('haos.toolbar.addCard')"
-      @click.stop="emit('addCard')"
-    >
-      <MfIcon name="Plus" :size="20" />
-      <span>{{ t("haos.toolbar.addCard") }}</span>
-    </button>
+      <!-- 分区内卡片 -->
+      <div
+        v-for="(card, idx) in section.cards"
+        :key="card.id"
+        class="haos-wall__item"
+        :class="{ 'is-dragging': dragIndex === section.startIndex + (section.headingCard ? 1 : 0) + idx }"
+        :style="itemStyle(card)"
+        :draggable="editing && !preview"
+        @dragstart="onDragStart(section.startIndex + (section.headingCard ? 1 : 0) + idx, $event)"
+        @dragover.prevent
+        @drop.prevent="onDrop(section.startIndex + (section.headingCard ? 1 : 0) + idx)"
+        @dragend="dragIndex = -1"
+      >
+        <div class="haos-wall__body">
+          <IconWallCell
+            v-if="card.type === 'tile' || card.type === 'button'"
+            :card="card"
+            :square="square"
+            :editing="editing"
+            :preview="preview"
+          />
+          <CardHost v-else :card="card" :editing="editing" />
+        </div>
+
+        <!-- HA 编辑态覆盖层:卡片内容 inert,hover/点击显示铅笔与更多菜单 -->
+        <div v-if="editing && !preview" class="haos-wall__overlay" @click.stop>
+          <div class="haos-wall__tools">
+            <button
+              type="button"
+              class="haos-wall__tool"
+              :aria-label="t('haos.editor.editCard')"
+              :title="t('haos.editor.editCard')"
+              @click.stop="emit('edit', card)"
+            >
+              <MfIcon name="Pencil" :size="13" />
+            </button>
+            <el-dropdown trigger="click" @command="(cmd: string) => onCommand(cmd, card, section.startIndex + (section.headingCard ? 1 : 0) + idx)">
+              <button type="button" class="haos-wall__tool" :aria-label="t('haos.wall.more')" :title="t('haos.wall.more')">
+                <MfIcon name="MoreHorizontal" :size="13" />
+              </button>
+              <template #dropdown>
+                <el-dropdown-menu>
+                  <el-dropdown-item command="edit">{{ t("haos.editor.editCard") }}</el-dropdown-item>
+                  <el-dropdown-item command="duplicate">{{ t("haos.wall.duplicate") }}</el-dropdown-item>
+                  <el-dropdown-item command="moveLeft" :disabled="section.startIndex + (section.headingCard ? 1 : 0) + idx === 0">{{ t("haos.wall.moveLeft") }}</el-dropdown-item>
+                  <el-dropdown-item command="moveRight" :disabled="section.startIndex + (section.headingCard ? 1 : 0) + idx >= view.cards.length - 1">{{ t("haos.wall.moveRight") }}</el-dropdown-item>
+                  <el-dropdown-item command="moveToView">{{ t("haos.wall.moveToView") }}</el-dropdown-item>
+                  <el-dropdown-item command="delete" divided>{{ t("haos.editor.deleteCard") }}</el-dropdown-item>
+                </el-dropdown-menu>
+              </template>
+            </el-dropdown>
+          </div>
+        </div>
+      </div>
+
+      <!-- 每个分区末尾的 HA 式编辑条:添加卡片 + 分区增删移改菜单 -->
+      <div v-if="editing && !preview" class="haos-wall__section-bar">
+        <button
+          type="button"
+          class="haos-wall__add"
+          :aria-label="t('haos.wall.addCardToSection')"
+          :title="t('haos.wall.addCardToSection')"
+          @click.stop="emit('addCard', section.id)"
+        >
+          <MfIcon name="Plus" :size="18" />
+          <span>{{ t("haos.toolbar.addCard") }}</span>
+        </button>
+        <el-dropdown trigger="click" @command="(cmd: string) => emit('sectionCommand', cmd, section)">
+          <button
+            type="button"
+            class="haos-wall__section-tool"
+            :aria-label="t('haos.wall.sectionMenu')"
+            :title="t('haos.wall.sectionMenu')"
+          >
+            <MfIcon name="MoreHorizontal" :size="16" />
+          </button>
+          <template #dropdown>
+            <el-dropdown-menu>
+              <el-dropdown-item command="edit">{{ t("haos.wall.editSection") }}</el-dropdown-item>
+              <el-dropdown-item command="addBelow">{{ t("haos.wall.addSectionBelow") }}</el-dropdown-item>
+              <el-dropdown-item command="moveLeft" :disabled="sections[0]?.id === section.id">{{ t("haos.wall.moveSectionLeft") }}</el-dropdown-item>
+              <el-dropdown-item command="moveRight" :disabled="sections[sections.length - 1]?.id === section.id">{{ t("haos.wall.moveSectionRight") }}</el-dropdown-item>
+              <el-dropdown-item command="clear" divided :disabled="section.cards.length === 0">{{ t("haos.wall.clearSection") }}</el-dropdown-item>
+              <el-dropdown-item command="delete">{{ t("haos.wall.deleteSection") }}</el-dropdown-item>
+            </el-dropdown-menu>
+          </template>
+        </el-dropdown>
+      </div>
+    </template>
   </div>
 </template>
 
@@ -73,7 +143,8 @@ import { computed, onBeforeUnmount, onMounted, ref } from "vue";
 import { useI18n } from "vue-i18n";
 import IconWallCell from "./IconWallCell.vue";
 import CardHost from "./CardHost.vue";
-import { iconWallSpan, reorderCards, resolveIconWallColumns } from "../iconWall";
+import { iconWallSpan, reorderCards, resolveIconWallColumns, splitIconWallSections } from "../iconWall";
+import type { IconWallSection } from "../iconWall";
 import type { HaosCard, HaosView } from "../types";
 
 const props = withDefaults(
@@ -85,7 +156,8 @@ const emit = defineEmits<{
   (e: "delete", card: HaosCard): void;
   (e: "duplicate", card: HaosCard): void;
   (e: "moveToView", card: HaosCard): void;
-  (e: "addCard"): void;
+  (e: "addCard", sectionId: string): void;
+  (e: "sectionCommand", command: string, section: IconWallSection): void;
   (e: "reorder", cards: HaosCard[]): void;
 }>();
 
@@ -108,6 +180,7 @@ onMounted(() => {
 });
 onBeforeUnmount(() => observer?.disconnect());
 
+const sections = computed(() => splitIconWallSections(props.view.cards));
 const columns = computed(() => resolveIconWallColumns(containerWidth.value, props.view.columns));
 const square = computed(() => props.view.square !== false);
 
@@ -138,8 +211,7 @@ function onDrop(idx: number): void {
   emit("reorder", reorderCards(props.view.cards, from, idx));
 }
 
-function onCommand(cmd: string, card: HaosCard): void {
-  const idx = props.view.cards.findIndex((c) => c.id === card.id);
+function onCommand(cmd: string, card: HaosCard, idx: number): void {
   if (cmd === "edit") emit("edit", card);
   else if (cmd === "delete") emit("delete", card);
   else if (cmd === "duplicate") emit("duplicate", card);
@@ -216,8 +288,16 @@ function onCommand(cmd: string, card: HaosCard): void {
     background: var(--mf-fill-4);
   }
 }
-.haos-wall__add {
+// 每个分区末尾的 HA 式编辑条(虚线 + 添加卡片 + 分区菜单)
+.haos-wall__section-bar {
   grid-column: 1 / -1;
+  display: flex;
+  align-items: stretch;
+  gap: 6px;
+  min-width: 0;
+}
+.haos-wall__add {
+  flex: 1 1 auto;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -232,6 +312,22 @@ function onCommand(cmd: string, card: HaosCard): void {
   font-size: 13px;
   &:hover {
     background: var(--mf-blue-soft);
+  }
+}
+.haos-wall__section-tool {
+  flex: 0 0 auto;
+  width: 46px;
+  min-height: 56px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 2px dashed var(--mf-border-2);
+  border-radius: var(--fnos-radius-lg);
+  background: var(--mf-surface-2);
+  color: var(--fnos-text-primary);
+  cursor: pointer;
+  &:hover {
+    background: var(--mf-fill-3);
   }
 }
 .haos-wall.is-preview .haos-wall__item {

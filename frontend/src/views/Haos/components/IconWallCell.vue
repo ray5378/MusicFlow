@@ -104,13 +104,20 @@ const COLOR_TOKENS: Record<string, string> = {
 
 const cellStyle = computed<Record<string, string>>(() => {
   const color = props.card.color ?? "state";
-  let accent = "var(--fnos-text-primary)";
-  if (color === "state") accent = active.value ? "var(--fnos-yellow)" : "var(--fnos-text-primary)";
-  else if (color !== "none") accent = COLOR_TOKENS[color] ?? (/^#[0-9a-fA-F]{6}$/.test(color) ? color : "var(--fnos-text-primary)");
+  let accent = "var(--fnos-yellow)";
+  if (color !== "state" && color !== "none") {
+    accent = COLOR_TOKENS[color] ?? (/^#[0-9a-fA-F]{6}$/.test(color) ? color : "var(--fnos-yellow)");
+  }
+  const neutral = color === "none";
   return {
     "--cell-icon-height": `${iconHeight.value}px`,
-    "--cell-accent": active.value && color !== "none" ? accent : color === "none" ? "var(--fnos-text-secondary)" : "var(--fnos-text-primary)",
+    "--cell-accent": active.value && !neutral ? accent : neutral ? "var(--fnos-text-secondary)" : "var(--fnos-text-primary)",
     "--cell-active-color": accent,
+    // 状态为开时整卡随强调色变化:背景、边框、图标与文字同源
+    "--cell-active-bg": neutral ? "var(--mf-surface-2)" : `color-mix(in srgb, ${accent} 18%, var(--mf-surface-2))`,
+    "--cell-active-bg-hover": neutral ? "var(--mf-fill-3)" : `color-mix(in srgb, ${accent} 26%, var(--mf-fill-3))`,
+    "--cell-active-border": neutral ? "var(--mf-border-1)" : `color-mix(in srgb, ${accent} 55%, var(--mf-border-1))`,
+    "--cell-active-text": neutral ? "var(--fnos-text-primary)" : accent,
   };
 });
 
@@ -147,7 +154,8 @@ async function onClick(): Promise<void> {
   color: var(--fnos-text-primary);
   cursor: pointer;
   user-select: none;
-  transition: transform 0.22s ease, background 0.22s ease, box-shadow 0.22s ease;
+  transition: transform 0.22s ease, background 0.22s ease, border-color 0.22s ease,
+    box-shadow 0.22s ease, color 0.22s ease;
   animation: haos-wall-in 0.45s ease backwards;
   overflow: hidden;
   &:focus-visible {
@@ -166,14 +174,20 @@ async function onClick(): Promise<void> {
   &.is-editing {
     pointer-events: none;
   }
+  // 开关/灯等处于开启态:整张卡片(背景+边框+图标+文字)一起变色
+  &.is-on {
+    background: var(--cell-active-bg, var(--mf-surface-2));
+    border-color: var(--cell-active-border, var(--mf-border-1));
+    color: var(--cell-active-text, var(--fnos-text-primary));
+  }
   &.is-pressed {
-    background: var(--mf-fill-3);
+    background: var(--cell-active-bg-hover, var(--mf-fill-3));
   }
 }
 @media (hover: hover) {
   .haos-wall__cell:not(.is-readonly):not(.is-editing):hover {
     transform: translateY(-5px);
-    background: var(--mf-fill-3);
+    background: var(--cell-active-bg-hover, var(--mf-fill-3));
     box-shadow: var(--mf-shadow-card-hover);
   }
   .haos-wall__cell:not(.is-readonly):not(.is-editing):hover .haos-wall__icon {
@@ -200,7 +214,7 @@ async function onClick(): Promise<void> {
   font-size: 13px;
   font-weight: 600;
   line-height: 1.3;
-  color: var(--fnos-text-primary);
+  color: inherit;
   max-width: 100%;
   display: -webkit-box;
   -webkit-line-clamp: 2;
@@ -217,8 +231,9 @@ async function onClick(): Promise<void> {
   overflow: hidden;
   text-overflow: ellipsis;
 }
+.haos-wall__cell.is-on .haos-wall__name,
 .haos-wall__cell.is-on .haos-wall__state {
-  color: var(--cell-active-color, var(--fnos-yellow));
+  color: var(--cell-active-text, var(--fnos-yellow));
 }
 @keyframes haos-wall-in {
   from { opacity: 0; transform: translateY(14px); }

@@ -12,6 +12,91 @@ export const ICON_WALL_MAX_COLUMNS = 12;
 
 export type IconWallSpan = { colSpan: number; rowSpan: number; fullRow: boolean };
 
+/** 图标墙分区:以 heading 卡片为界;首个 heading 之前形成隐式分区(兼容旧布局)。 */
+export type IconWallSection = {
+  id: string;
+  title: string;
+  headingCard: HaosCard | null;
+  startIndex: number;
+  endIndex: number;
+  cards: HaosCard[];
+};
+
+/** 按 heading 把扁平卡片列表拆成分区,供每个分区末尾渲染 HA 式编辑/添加入口。 */
+export function splitIconWallSections(cards: HaosCard[]): IconWallSection[] {
+  const sections: IconWallSection[] = [];
+  let current: IconWallSection = {
+    id: "__head__",
+    title: "",
+    headingCard: null,
+    startIndex: 0,
+    endIndex: 0,
+    cards: [],
+  };
+  sections.push(current);
+  cards.forEach((card, idx) => {
+    if (card.type === "heading") {
+      current.endIndex = idx;
+      current = {
+        id: card.id,
+        title: typeof card.title === "string" ? card.title : "",
+        headingCard: card,
+        startIndex: idx,
+        endIndex: idx + 1,
+        cards: [],
+      };
+      sections.push(current);
+    } else {
+      current.cards.push(card);
+      current.endIndex = idx + 1;
+    }
+  });
+  return sections;
+}
+
+/** 卡片插入位置:指定分区末尾(下一个 heading 之前),否则视图末尾。 */
+export function sectionInsertIndex(sections: IconWallSection[], sectionId: string | null): number {
+  if (!sectionId) return -1;
+  const sec = sections.find((s) => s.id === sectionId);
+  return sec ? sec.endIndex : -1;
+}
+
+/** 删除分区卡片;keepHeading=true 时保留分区标题卡。 */
+export function deleteSectionCards(cards: HaosCard[], sectionId: string, keepHeading: boolean): HaosCard[] {
+  const sections = splitIconWallSections(cards);
+  const sec = sections.find((s) => s.id === sectionId);
+  if (!sec) return cards.map((c) => ({ ...c }));
+  const start = keepHeading && sec.headingCard ? sec.startIndex + 1 : sec.startIndex;
+  const next = [...cards];
+  next.splice(start, sec.endIndex - start);
+  return next;
+}
+
+/** 分区整体左移/右移(与相邻分区交换块),不改变分区内部顺序。 */
+export function moveSectionCards(cards: HaosCard[], sectionId: string, dir: -1 | 1): HaosCard[] {
+  const sections = splitIconWallSections(cards);
+  const idx = sections.findIndex((s) => s.id === sectionId);
+  const target = idx + dir;
+  if (idx < 0 || target < 0 || target >= sections.length) return cards.map((c) => ({ ...c }));
+  const a = sections[Math.min(idx, target)];
+  const b = sections[Math.max(idx, target)];
+  const prefix = cards.slice(0, a.startIndex);
+  const blockA = cards.slice(a.startIndex, a.endIndex);
+  const blockB = cards.slice(b.startIndex, b.endIndex);
+  const suffix = cards.slice(b.endIndex);
+  // a/b 按位置排序,无论上移还是下移,交换相邻两块均为 [blockB, blockA]
+  return [...prefix, ...blockB, ...blockA, ...suffix];
+}
+
+/** 在指定分区末尾插入新标题卡,开启一个新分区。 */
+export function insertHeadingAtSection(cards: HaosCard[], sectionId: string | null, heading: HaosCard): HaosCard[] {
+  const sections = splitIconWallSections(cards);
+  const idx = sectionInsertIndex(sections, sectionId);
+  const next = [...cards];
+  next.splice(idx < 0 ? cards.length : idx, 0, heading);
+  return next;
+}
+
 /** 计算实际列数:手动值 1-12 全端统一;否则按容器宽度自适应 4/6/8。 */
 export function resolveIconWallColumns(containerWidth: number, manualColumns?: number | null): number {
   if (typeof manualColumns === "number" && Number.isInteger(manualColumns)) {

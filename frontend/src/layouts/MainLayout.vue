@@ -36,7 +36,7 @@
         <el-menu-item v-if="authStore.isAdmin || authStore.hasPerm(PERM.FLOW_MANAGE)" index="/flows" @mouseenter="prefetchRoute('/flows')"><MfIcon name="Workflow" /><template #title>{{ t('layout.flows') }}</template></el-menu-item>
         <el-menu-item v-if="authStore.hasPerm(PERM.HISTORY_MANAGE)" index="/history" @mouseenter="prefetchRoute('/history')"><MfIcon name="Clock" /><template #title>{{ t('layout.playHistory') }}</template></el-menu-item>
         <el-menu-item v-if="authStore.hasPerm(PERM.STUDY_BROWSE)" index="/study" @mouseenter="prefetchRoute('/study')"><MfIcon name="BookOpen" /><template #title>{{ t('layout.study') }}</template></el-menu-item>
-        <el-menu-item v-if="authStore.hasPerm(PERM.HAOS_USE)" index="/haos" @mouseenter="prefetchRoute('/haos')"><MfIcon name="Zap" /><template #title>{{ t('layout.haos') }}</template></el-menu-item>
+        <el-menu-item v-if="authStore.hasPerm(PERM.HAOS_USE)" index="/haos" @mouseenter="prefetchRoute('/haos')"><MfIcon name="HomeAssistant" /><template #title>{{ t('layout.haos') }}</template></el-menu-item>
         <el-divider v-if="authStore.isAdmin" />
         <el-menu-item v-if="authStore.isAdmin" index="/admin/plugins" @mouseenter="prefetchRoute('/admin/plugins')"><MfIcon name="Cable" /><template #title>{{ t('layout.pluginManage') }}</template></el-menu-item>
         <el-menu-item v-if="authStore.isAdmin" index="/admin/sources" @mouseenter="prefetchRoute('/admin/sources')"><MfIcon name="FolderOpen" /><template #title>{{ t('layout.mediaSources') }}</template></el-menu-item>

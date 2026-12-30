@@ -106,7 +106,7 @@ const HASS_ICON_MAP: Record<string, string> = {
   "hass:gesture-tap-button": "mdi:gesture-tap-button",
   "hass:facebook": "mdi:facebook",
   "hass:home": "mdi:home",
-  "hass:home-assistant": "mdi:home",
+  "hass:home-assistant": "mdi:home-assistant",
 };
 
 /** 规范化外部传入的图标名:只接受 mdi:<name>;hass: 走近似表;其它返回 null。 */

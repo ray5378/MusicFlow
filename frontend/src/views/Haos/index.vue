@@ -3,7 +3,10 @@
     <!-- ===== 页头:大标题 + 连接状态 + 编辑/完成(不改浏览器标签标题) ===== -->
     <div class="page-header haos-header">
       <div class="page-title">
-        <h2>{{ t("haos.title") }}</h2>
+        <h2>
+          <MfIcon name="HomeAssistant" :size="24" class="haos-header__icon" />
+          {{ t("haos.title") }}
+        </h2>
       </div>
       <div class="haos-header__actions">
         <span class="haos-status" :class="'is-' + statusClass">
@@ -154,7 +157,8 @@
           @delete="confirmDeleteCard"
           @duplicate="duplicateCard"
           @move-to-view="openMoveToView"
-          @add-card="openAddCardDialog"
+          @add-card="openAddCardDialog(undefined, $event)"
+          @section-command="onSectionCommand"
           @reorder="onIconWallReorder"
         />
         <GridCanvas
@@ -189,7 +193,8 @@
           @delete="confirmDeleteCard"
           @duplicate="duplicateCard"
           @move-to-view="openMoveToView"
-          @add-card="openAddCardDialog"
+          @add-card="openAddCardDialog(undefined, $event)"
+          @section-command="onSectionCommand"
           @reorder="onIconWallReorder"
         />
         <template v-if="activeMode === 'free'">
@@ -335,6 +340,8 @@ import { useAuthStore } from "@/stores/auth";
 import { useIsMobile } from "@/composables/useIsMobile";
 import { PERM } from "@/utils/perms";
 import {
+  HAOS_GRID_COLS,
+  genHaosId,
   layoutBottom,
   moveCardOrder,
   nextViewId,
@@ -342,10 +349,16 @@ import {
 } from "./grid";
 import {
   buildSampleIconWallView,
+  deleteSectionCards,
+  insertHeadingAtSection,
+  moveSectionCards,
   reflowIconWallCards,
   resolveIconWallColumns,
+  sectionInsertIndex,
+  splitIconWallSections,
   viewModeOf,
 } from "./iconWall";
+import type { IconWallSection } from "./iconWall";
 import type { HaosCard, HaosCardType, HaosView, HaosViewMode } from "./types";
 
 const CARD_TYPES: HaosCardType[] = ["tile", "entities", "heading", "button", "camera"];
@@ -375,6 +388,8 @@ const haCardMode = ref<"add" | "edit">("add");
 const haCardType = ref<HaosCardType>("tile");
 const haCardEditCard = ref<HaosCard | null>(null);
 const haCardInitialEntities = ref<string[]>([]);
+const addCardSectionId = ref<string | null>(null);
+const addCardAtStart = ref(false);
 const moveDialogOpen = ref(false);
 const moveTargetViewId = ref("");
 const movingCard = ref<HaosCard | null>(null);
@@ -591,7 +606,9 @@ function saveViewName(): void {
   viewDialogOpen.value = false;
 }
 
-function openAddCardDialog(): void {
+function openAddCardDialog(_?: unknown, sectionId?: string): void {
+  addCardSectionId.value = sectionId ?? null;
+  addCardAtStart.value = false;
   addCardDialogOpen.value = true;
 }
 
@@ -614,6 +631,8 @@ function openHaEditCard(card: HaosCard): void {
 function onHaCardSubmit(card: HaosCard): void {
   const viewId = store.activeViewId;
   const isAdd = haCardMode.value === "add";
+  const targetSectionId = addCardSectionId.value;
+  const atStart = addCardAtStart.value;
   store.updateDashboard((draft) => {
     const view = draft.views.find((v) => v.id === viewId) ?? draft.views[0];
     if (!view) return;
@@ -624,13 +643,82 @@ function onHaCardSubmit(card: HaosCard): void {
         y: layoutBottom(view.cards),
         ...(isMobile.value ? { w: 12 } : {}),
       };
-      view.cards.push(placed);
+      const sections = splitIconWallSections(view.cards);
+      const insertIdx = targetSectionId
+        ? (atStart ? (sections.find((s) => s.id === targetSectionId)?.startIndex ?? -1) : sectionInsertIndex(sections, targetSectionId))
+        : -1;
+      view.cards.splice(insertIdx < 0 ? view.cards.length : insertIdx, 0, placed);
     } else {
       const idx = view.cards.findIndex((c) => c.id === card.id);
       if (idx >= 0) view.cards.splice(idx, 1, card);
     }
     if (viewModeOf(view) === "icon-wall") view.cards = reflowIconWallCards(view.cards, wallColumnsOf(view));
   });
+  addCardSectionId.value = null;
+  addCardAtStart.value = false;
+}
+
+/** 分区末尾菜单:编辑分区标题 / 在下方新增分区 / 移动分区 / 清空或删除分区。 */
+async function onSectionCommand(cmd: string, section: IconWallSection): Promise<void> {
+  const viewId = store.activeViewId;
+  if (cmd === "edit") {
+    if (section.headingCard) {
+      openHaEditCard(section.headingCard);
+    } else {
+      addCardSectionId.value = section.id;
+      addCardAtStart.value = true;
+      onAddCardPick("heading", []);
+    }
+    return;
+  }
+  if (cmd === "addBelow") {
+    const heading: HaosCard = {
+      id: genHaosId("c"),
+      type: "heading",
+      title: t("haos.wall.newSection"),
+      x: 0,
+      y: 0,
+      w: HAOS_GRID_COLS,
+      h: 1,
+    };
+    store.updateDashboard((draft) => {
+      const v = draft.views.find((x) => x.id === viewId);
+      if (!v) return;
+      v.cards = insertHeadingAtSection(v.cards, section.id, heading);
+      if (viewModeOf(v) === "icon-wall") v.cards = reflowIconWallCards(v.cards, wallColumnsOf(v));
+    });
+    openHaEditCard(heading);
+    return;
+  }
+  if (cmd === "moveLeft" || cmd === "moveRight") {
+    store.updateDashboard((draft) => {
+      const v = draft.views.find((x) => x.id === viewId);
+      if (!v) return;
+      v.cards = moveSectionCards(v.cards, section.id, cmd === "moveLeft" ? -1 : 1);
+      if (viewModeOf(v) === "icon-wall") v.cards = reflowIconWallCards(v.cards, wallColumnsOf(v));
+    });
+    return;
+  }
+  if (cmd === "clear" || cmd === "delete") {
+    const name = section.title || t("haos.wall.unnamedSection");
+    const key = cmd === "clear" ? "haos.wall.clearSectionConfirm" : "haos.wall.deleteSectionConfirm";
+    const title = cmd === "clear" ? t("haos.wall.clearSection") : t("haos.wall.deleteSection");
+    try {
+      await ElMessageBox.confirm(t(key, { name, count: section.cards.length }), title, {
+        type: "warning",
+        confirmButtonText: t("haos.editor.delete"),
+        cancelButtonText: t("haos.editor.cancel"),
+      });
+    } catch {
+      return;
+    }
+    store.updateDashboard((draft) => {
+      const v = draft.views.find((x) => x.id === viewId);
+      if (!v) return;
+      v.cards = deleteSectionCards(v.cards, section.id, cmd === "clear");
+      if (viewModeOf(v) === "icon-wall") v.cards = reflowIconWallCards(v.cards, wallColumnsOf(v));
+    });
+  }
 }
 
 function onIconWallReorder(nextCards: HaosCard[]): void {
@@ -811,9 +899,15 @@ onBeforeUnmount(() => {
   margin-bottom: 14px;
 }
 .haos-header .page-title h2 {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
   font-size: 28px;
   font-weight: 700;
   margin: 0;
+}
+.haos-header__icon {
+  color: currentColor;
 }
 .haos-header__actions {
   display: flex;

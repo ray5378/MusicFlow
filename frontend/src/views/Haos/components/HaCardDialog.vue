@@ -205,6 +205,8 @@ const entityOverrideDraft = reactive<Record<string, HaosEntityOverride>>({});
 const rowNames = reactive<Record<string, string>>({});
 const rowIcons = reactive<Record<string, string>>({});
 const customColor = ref("");
+/** 保存提交后关闭弹窗不应再走取消路径的脏数据确认 */
+const suppressCancel = ref(false);
 
 const type = computed(() => draft.value?.type ?? props.cardType);
 const entityIds = computed<string[]>(() => draft.value?.entities ?? []);
@@ -375,10 +377,20 @@ function initDraft(): void {
   const color = base.color ?? "state";
   customColor.value = /^#[0-9a-fA-F]{6}$/.test(color) ? color : "";
   enlarged.value = false;
+  suppressCancel.value = false;
+}
+
+function closeWithoutConfirm(): void {
+  suppressCancel.value = false;
+  emit("update:modelValue", false);
 }
 
 function onVisibleChange(v: boolean): void {
   if (!v) {
+    if (suppressCancel.value) {
+      closeWithoutConfirm();
+      return;
+    }
     void onCancel();
     return;
   }
@@ -386,6 +398,10 @@ function onVisibleChange(v: boolean): void {
 }
 
 async function onCancel(): Promise<void> {
+  if (suppressCancel.value) {
+    closeWithoutConfirm();
+    return;
+  }
   if (dirty.value) {
     try {
       await ElMessageBox.confirm(t("haos.wall.unsavedChanges"), t("haos.editor.cancel"), {
@@ -397,6 +413,7 @@ async function onCancel(): Promise<void> {
       return;
     }
   }
+  suppressCancel.value = true;
   emit("update:modelValue", false);
 }
 
@@ -425,6 +442,7 @@ function onSubmit(): void {
     }
     card.rows = rows;
   }
+  suppressCancel.value = true;
   emit("submit", card);
   emit("update:modelValue", false);
 }

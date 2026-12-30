@@ -1,8 +1,20 @@
 <template>
   <span class="mf-icon" :class="{ 'mf-icon--spin': spin }" :style="rootStyle">
+    <!-- Home Assistant 官方 logo 路径(取自 home-assistant/frontend src/resources/home-assistant-logo-svg.ts),
+         按项目图标风格以 currentColor 单色渲染,尺寸/对齐与其余菜单图标一致 -->
+    <svg
+      v-if="isHomeAssistant"
+      viewBox="0 0 24 24"
+      :width="pixel"
+      :height="pixel"
+      fill="currentColor"
+      aria-hidden="true"
+    >
+      <path :d="HASS_LOGO" />
+    </svg>
     <component
       :is="resolved"
-      v-if="resolved"
+      v-else-if="resolved"
       :size="pixel"
       :stroke-width="filled ? 0 : strokeWidth"
       :fill="filled ? 'currentColor' : 'none'"
@@ -64,6 +76,8 @@ const ALIAS: Record<string, string> = {
   RefreshLeft: "RotateCcw",
   Refresh: "RefreshCw",
   Close: "X",
+  // HAOS 官方 logo 走专属 SVG 渲染;注册表解析到 Home 作为基准/降级,保证静态 name 可解析
+  HomeAssistant: "Home",
 };
 
 // Curated lucide icon set (only the names referenced across the app). Keeping
@@ -97,6 +111,10 @@ const resolved = computed(() => {
     null
   );
 });
+
+const HASS_LOGO =
+  "m12.151 1.5882c-.3262 0-.6523.1291-.8996.3867l-8.3848 8.7354c-.0619.0644-.1223.1368-.1807.2154-.0588.0789-.1151.1638-.1688.2534-.2593.4325-.4552.9749-.5232 1.4555-.0026.018-.0076.0369-.0094.0548-.0121.0987-.0184.1944-.0184.2857v8.0124a1.2731 1.2731 0 001.2731 1.2731h7.8313l-3.4484-3.593a1.7399 1.7399 0 111.0803-1.125l2.6847 2.7972v-10.248a1.7399 1.7399 0 111.5276-0v7.187l2.6702-2.782a1.7399 1.7399 0 111.0566 1.1505l-3.7269 3.8831v2.7299h8.174a1.2471 1.2471 0 001.2471-1.2471v-8.0375c0-.0912-.0059-.1868-.0184-.2855-.0603-.4935-.2636-1.0617-.5326-1.5105-.0537-.0896-.1101-.1745-.1684-.253-.0588-.079-.1191-.1513-.181-.2158l-8.3848-8.7363c-.2473-.2577-.5735-.3866-.8995-.3864";
+const isHomeAssistant = computed(() => props.name === "HomeAssistant");
 
 const pixel = computed(() => {
   if (props.size == null) return 20;
