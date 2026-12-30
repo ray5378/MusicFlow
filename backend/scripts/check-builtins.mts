@@ -51,7 +51,7 @@ const CONFIG_ONLY_CAPS: Record<string, string> = {
   streamFallback: "services/source/online/streamFallback.ts(ensurePlayableStream/findFallbackStream)",
   playPreference: "routes/rest/index.ts(resolvePreferredSong)读 shouldPreferLocal/shouldFallbackToWeb",
   preProbe: "services/player/QueueController.ts 预探测调度器读 readPreProbeConfig()",
-  haos: "services/haos/config.ts(readHaosConfig) + runtime.ts(startHaosRuntime/reloadHaosRuntime) + routes/api/haos.ts(/rest/api/v1/haos/*) + /ws/haos",
+  haos: "services/haos/config.ts(readUserHaosConfig) + session.ts(getOrCreateHaosSession) + routes/api/haos.ts(/rest/api/v1/haos/*) + /ws/haos",
 };
 // 能力 → 方法映射:与 sandbox.ts CAP_METHODS 基本一致,但以核心真实消费点为准
 // （renderer 经 rendererHost/discover,sandbox.ts 未列;comboPlaylist 经

@@ -368,8 +368,24 @@
       "disconnected": "已断开，重连中",
       "disconnectedAttempt": "已断开，重连中（第 {count} 次）",
       "retry": "立即重试",
-      "notConfiguredHint": "请管理员到 插件管理 → HAOS 填写 Home Assistant 地址和长期访问令牌",
-      "goPlugins": "前往插件管理"
+      "notConfiguredHint": "填写你自己的 Home Assistant 地址和长期访问令牌后即可使用；可看可控制哪些设备由该令牌在 HA 中的权限决定。",
+      "settings": "HA 连接设置",
+      "setupNow": "设置我的 HA 连接",
+      "url": "Home Assistant 地址",
+      "urlPlaceholder": "例如 http://192.168.10.249:8123",
+      "token": "长期访问令牌",
+      "tokenPlaceholderNew": "在 HA「个人资料 → 安全 → 长期访问令牌」中创建",
+      "tokenPlaceholderKeep": "已保存，留空则保持原令牌",
+      "selfSigned": "允许自签/无效 HTTPS 证书",
+      "hint": "此连接与令牌仅属于当前账号，其他人看不到；你能看到和控制的实体由该令牌在 HA 中的权限决定。",
+      "save": "保存并连接",
+      "disconnect": "断开并清除",
+      "disconnectConfirm": "确定清除当前账号的 HA 地址和令牌并断开连接吗？",
+      "urlInvalid": "请输入合法的 HA 地址（http/https/ws/wss）",
+      "tokenRequired": "请填写长期访问令牌",
+      "saved": "HA 连接已保存",
+      "disconnected": "已断开 HA 连接",
+      "saveFailed": "保存 HA 连接失败"
     },
     "header": {
       "edit": "编辑",
@@ -1494,8 +1510,7 @@
           "interaction": "互动",
           "recommend": "推荐",
           "player": "播放器",
-          "system": "系统",
-          "haos": "智能家居"
+          "system": "系统"
         }
       }
     },

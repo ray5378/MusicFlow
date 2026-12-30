@@ -368,8 +368,24 @@
       "disconnected": "Disconnected, reconnecting",
       "disconnectedAttempt": "Disconnected, reconnecting (attempt {count})",
       "retry": "Retry now",
-      "notConfiguredHint": "Ask an administrator to fill in the Home Assistant URL and long-lived access token in Plugins → HAOS",
-      "goPlugins": "Go to plugin management"
+      "notConfiguredHint": "Enter your own Home Assistant URL and long-lived access token to get started; the token's permissions in HA determine which entities you can see and control.",
+      "settings": "HA connection settings",
+      "setupNow": "Set up my HA connection",
+      "url": "Home Assistant URL",
+      "urlPlaceholder": "e.g. http://192.168.10.249:8123",
+      "token": "Long-lived access token",
+      "tokenPlaceholderNew": "Create one under HA Profile → Security → Long-lived access tokens",
+      "tokenPlaceholderKeep": "Saved; leave blank to keep the current token",
+      "selfSigned": "Allow self-signed/invalid HTTPS certificates",
+      "hint": "This connection and token belong only to your account; the entities you can see and control are determined by this token's permissions in HA.",
+      "save": "Save and connect",
+      "disconnect": "Disconnect and clear",
+      "disconnectConfirm": "Clear your HA URL and token and disconnect?",
+      "urlInvalid": "Enter a valid HA URL (http/https/ws/wss)",
+      "tokenRequired": "Enter a long-lived access token",
+      "saved": "HA connection saved",
+      "disconnected": "HA connection cleared",
+      "saveFailed": "Failed to save HA connection"
     },
     "header": {
       "edit": "Edit",
@@ -1494,8 +1510,7 @@
           "interaction": "Interaction",
           "recommend": "Recommendations",
           "player": "Player",
-          "system": "System",
-          "haos": "Smart Home"
+          "system": "System"
         }
       }
     },

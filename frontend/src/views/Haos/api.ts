@@ -42,6 +42,37 @@ export async function postHaosReconnect(): Promise<void> {
   await api.post(`${BASE}/reconnect`);
 }
 
+/** 保存当前用户自己的 HA 连接设置(令牌只提交后端,响应不含令牌)。 */
+export async function saveHaosUserConfig(input: {
+  haUrl: string;
+  haToken?: string;
+  allowSelfSigned: boolean;
+}): Promise<HaosStatus> {
+  const res = await api.put(`${BASE}/config`, input);
+  return normalizeStatus(res.data || {});
+}
+
+/** 清空当前用户的 HA 连接设置并断开。 */
+export async function deleteHaosUserConfig(): Promise<HaosStatus> {
+  const res = await api.delete(`${BASE}/config`);
+  return normalizeStatus(res.data || {});
+}
+
+function normalizeStatus(d: Record<string, any>): HaosStatus {
+  return {
+    configured: !!d.configured,
+    connected: !!d.connected,
+    state: d.state || "unconfigured",
+    haVersion: d.haVersion || "",
+    lastError: d.lastError ?? null,
+    lastSyncAt: d.lastSyncAt ?? null,
+    reconnectAttempt: Number(d.reconnectAttempt ?? 0),
+    entityCount: Number(d.entityCount ?? 0),
+    areaCount: Number(d.areaCount ?? 0),
+    toggleDomains: Array.isArray(d.toggleDomains) ? d.toggleDomains : [],
+  };
+}
+
 /** 摄像头 HLS 代理入口(同源;hls.js 通过 xhrSetup 注入 Authorization 头)。 */
 export function cameraStreamUrl(entityId: string): string {
   return `${BASE}/camera/${encodeURIComponent(entityId)}/hls/master.m3u8`;

@@ -748,9 +748,27 @@ export const pluginAutoMatchJobs = sqliteTable("plugin_auto_match_jobs", {
   updatedAt: text("updated_at").default(""),
 });
 
-/** HAOS 全局仪表板(单行 id=1):layout 为仪表板 JSON,version 用于并发保存保护。 */
+/** HAOS 旧全局仪表板(单行 id=1):保留不删供回退,新代码改按用户隔离。 */
 export const haosDashboard = sqliteTable("haos_dashboard", {
   id: integer("id").primaryKey(),
+  layout: text("layout").notNull(),
+  version: integer("version").notNull().default(0),
+  updatedAt: integer("updated_at").notNull(),
+  updatedBy: text("updated_by"),
+});
+
+/** HAOS 每用户自己的 HA 连接配置(令牌 AES-256-GCM 加密落库,绝不返回前端)。 */
+export const haosUserConfig = sqliteTable("haos_user_config", {
+  userId: text("user_id").primaryKey(),
+  haUrl: text("ha_url").notNull().default(""),
+  haTokenEnc: text("ha_token_enc").notNull().default(""),
+  allowSelfSigned: integer("allow_self_signed").notNull().default(0),
+  updatedAt: integer("updated_at").notNull(),
+});
+
+/** HAOS 每用户自己的仪表板:layout 为仪表板 JSON,version 用于并发保存保护。 */
+export const haosUserDashboard = sqliteTable("haos_user_dashboard", {
+  userId: text("user_id").primaryKey(),
   layout: text("layout").notNull(),
   version: integer("version").notNull().default(0),
   updatedAt: integer("updated_at").notNull(),

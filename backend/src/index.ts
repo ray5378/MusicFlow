@@ -42,7 +42,7 @@ import {
   setDailyRunner, startDailyScheduler, getDailyMasterEnabled, formatDailyTime,
 } from "./services/dailyScheduler.js";
 import { startPluginJobScheduler } from "./services/plugin/jobScheduler.js";
-import { startHaosRuntime, stopHaosRuntime } from "./services/haos/runtime.js";
+import { stopHaosRuntime } from "./services/haos/runtime.js";
 import { smartShuffleAdmin } from "./services/pluginAccess.js";
 import { seedPreloadedPlugins } from "./services/system/preloadedPlugins.js";
 import { runWithLocale, parseLocale, translate } from "./i18n.js";
@@ -332,7 +332,6 @@ log.info(`[DAILY-SCHEDULER] 每日同步时刻: ${formatDailyTime()}`);
 startPluginJobScheduler();
 // HAOS 智能家居控制台:按插件配置连接 Home Assistant(get_states + state_changed 实时推送);
 // 未配置时保持空闲,不阻断启动;配置保存后由 configHooks 触发重连。
-startHaosRuntime();
 
 // 启动补拉:原先「只要总开关开就无条件全量跑一次」,改为 boot-sync——
 // 只跑把「容器启动时拉取一次」(runOnBoot)显式打开的插件,**默认一个都不跑**。

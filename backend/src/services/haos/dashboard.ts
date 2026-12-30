@@ -1,5 +1,5 @@
 // ==================== HAOS 仪表板存储与并发保护 ====================
-// 单行表 haos_dashboard(id=1):layout 存整份仪表板 JSON,version 用于乐观并发控制。
+// 按用户隔离表 haos_user_dashboard(user_id PK):layout 存整份仪表板 JSON,version 用于乐观并发控制。
 //  - GET 无记录时返回 { version: 0, dashboard: { views: [] } }(不落库);
 //  - PUT 严格校验(结构/边界/未知字段/大小),版本不符返回冲突(路由层转 409);
 //  - 写入用 `WHERE id=1 AND version=?` 原子更新,避免并发静默覆盖。
@@ -35,7 +35,7 @@ export class HaosDashboardValidationError extends Error {
 export class HaosDashboardConflictError extends Error {
   currentVersion: number;
   constructor(currentVersion: number) {
-    super(`仪表板已被其他管理员修改(当前版本 ${currentVersion})`);
+    super(`仪表板已在其他窗口修改(当前版本 ${currentVersion})`);
     this.name = "HaosDashboardConflictError";
     this.currentVersion = currentVersion;
   }
@@ -219,8 +219,8 @@ interface DashboardRow {
   version: number;
 }
 
-function readRow(): DashboardRow | undefined {
-  return sqlite.prepare("SELECT layout, version FROM haos_dashboard WHERE id = 1").get() as DashboardRow | undefined;
+function readRow(userId: string): DashboardRow | undefined {
+  return sqlite.prepare("SELECT layout, version FROM haos_user_dashboard WHERE user_id = ?").get(userId) as DashboardRow | undefined;
 }
 
 export interface HaosDashboardView {
@@ -230,9 +230,10 @@ export interface HaosDashboardView {
 
 export const EMPTY_DASHBOARD = { views: [] as any[] };
 
-/** 读取仪表板;无记录返回空仪表板 version=0(不落库)。 */
-export function getHaosDashboard(): HaosDashboardView {
-  const row = readRow();
+/** 读取指定用户的仪表板;无记录返回空仪表板 version=0(不落库)。 */
+export function getHaosDashboard(userId: string): HaosDashboardView {
+  if (!userId) return { version: 0, dashboard: { views: [] } };
+  const row = readRow(userId);
   if (!row) return { version: 0, dashboard: { views: [] } };
   let dashboard: any = { views: [] };
   try {
@@ -243,10 +244,11 @@ export function getHaosDashboard(): HaosDashboardView {
 }
 
 /**
- * 保存仪表板(baseVersion 必须等于当前版本,否则抛 HaosDashboardConflictError)。
+ * 保存指定用户的仪表板(baseVersion 必须等于当前版本,否则抛 HaosDashboardConflictError)。
  * 成功返回新版本号。
  */
-export function saveHaosDashboard(baseVersion: number, dashboard: unknown, updatedBy?: string | null): number {
+export function saveHaosDashboard(userId: string, baseVersion: number, dashboard: unknown, updatedBy?: string | null): number {
+  if (!userId) throw new HaosDashboardValidationError("缺少用户标识");
   if (typeof baseVersion !== "number" || !Number.isInteger(baseVersion) || baseVersion < 0) {
     throw new HaosDashboardValidationError("baseVersion 必须是非负整数");
   }
@@ -254,14 +256,14 @@ export function saveHaosDashboard(baseVersion: number, dashboard: unknown, updat
   if (err) throw new HaosDashboardValidationError(err);
   const layout = JSON.stringify(dashboard);
   const now = Date.now();
-  const row = readRow();
+  const row = readRow(userId);
   if (!row) {
     if (baseVersion !== 0) throw new HaosDashboardConflictError(0);
     try {
-      sqlite.prepare("INSERT INTO haos_dashboard (id, layout, version, updated_at, updated_by) VALUES (1, ?, 1, ?, ?)")
-        .run(layout, now, updatedBy ?? null);
+      sqlite.prepare("INSERT INTO haos_user_dashboard (user_id, layout, version, updated_at, updated_by) VALUES (?, ?, 1, ?, ?)")
+        .run(userId, layout, now, updatedBy ?? null);
     } catch {
-      const cur = readRow();
+      const cur = readRow(userId);
       throw new HaosDashboardConflictError(cur ? Number(cur.version) || 0 : 1);
     }
     return 1;
@@ -269,16 +271,19 @@ export function saveHaosDashboard(baseVersion: number, dashboard: unknown, updat
   const current = Number(row.version) || 0;
   if (baseVersion !== current) throw new HaosDashboardConflictError(current);
   const result = sqlite.prepare(
-    "UPDATE haos_dashboard SET layout = ?, version = version + 1, updated_at = ?, updated_by = ? WHERE id = 1 AND version = ?",
-  ).run(layout, now, updatedBy ?? null, current);
+    "UPDATE haos_user_dashboard SET layout = ?, version = version + 1, updated_at = ?, updated_by = ? WHERE user_id = ? AND version = ?",
+  ).run(layout, now, updatedBy ?? null, userId, current);
   if (!result || result.changes === 0) {
-    const cur = readRow();
+    const cur = readRow(userId);
     throw new HaosDashboardConflictError(cur ? Number(cur.version) || 0 : current);
   }
   return current + 1;
 }
 
-/** 测试专用:清空仪表板行。 */
-export function clearHaosDashboardForTest(): void {
-  try { sqlite.prepare("DELETE FROM haos_dashboard").run(); } catch { /* ignore */ }
+/** 测试专用:清空仪表板行(可指定用户)。 */
+export function clearHaosDashboardForTest(userId?: string): void {
+  try {
+    if (userId) sqlite.prepare("DELETE FROM haos_user_dashboard WHERE user_id = ?").run(userId);
+    else sqlite.prepare("DELETE FROM haos_user_dashboard").run();
+  } catch { /* ignore */ }
 }

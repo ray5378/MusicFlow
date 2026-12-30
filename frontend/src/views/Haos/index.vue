@@ -21,6 +21,10 @@
         >
           {{ t("haos.connection.retry") }}
         </el-button>
+        <el-button size="small" @click="connDialogOpen = true">
+          <MfIcon name="Settings" :size="13" />
+          {{ t("haos.connection.settings") }}
+        </el-button>
         <el-button
           v-if="canManage"
           size="small"
@@ -38,8 +42,8 @@
     <div v-if="store.loaded && !store.status.configured" class="haos-banner haos-banner--info">
       <MfIcon name="Info" :size="16" />
       <span class="haos-banner__text">{{ t("haos.connection.notConfiguredHint") }}</span>
-      <el-button v-if="auth.isAdmin" size="small" type="primary" @click="goPlugins">
-        {{ t("haos.connection.goPlugins") }}
+      <el-button size="small" type="primary" @click="connDialogOpen = true">
+        {{ t("haos.connection.setupNow") }}
       </el-button>
     </div>
 
@@ -320,12 +324,20 @@
         <el-button type="primary" @click="saveViewName">{{ t("haos.editor.save") }}</el-button>
       </template>
     </el-dialog>
+
+    <!-- ===== 每个用户自己的 HA 连接设置 ===== -->
+    <HaosConnectionDialog
+      v-model="connDialogOpen"
+      :configured="store.status.configured"
+      @saved="onConnSaved"
+      @disconnected="onConnDisconnected"
+    />
   </div>
 </template>
 
 <script setup lang="ts">
 import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref } from "vue";
-import { onBeforeRouteLeave, useRouter } from "vue-router";
+import { onBeforeRouteLeave } from "vue-router";
 import { ElMessage, ElMessageBox } from "element-plus";
 import { useI18n } from "vue-i18n";
 import HaosIcon from "./components/HaosIcon.vue";
@@ -335,10 +347,9 @@ import IconWall from "./components/IconWall.vue";
 import CardEditorDialog from "./components/CardEditorDialog.vue";
 import AddCardDialog from "./components/AddCardDialog.vue";
 import HaCardDialog from "./components/HaCardDialog.vue";
+import HaosConnectionDialog from "./components/HaosConnectionDialog.vue";
 import { useHaosStore } from "./store";
-import { useAuthStore } from "@/stores/auth";
 import { useIsMobile } from "@/composables/useIsMobile";
-import { PERM } from "@/utils/perms";
 import {
   HAOS_GRID_COLS,
   genHaosId,
@@ -359,18 +370,16 @@ import {
   viewModeOf,
 } from "./iconWall";
 import type { IconWallSection } from "./iconWall";
-import type { HaosCard, HaosCardType, HaosView, HaosViewMode } from "./types";
+import type { HaosCard, HaosCardType, HaosStatus, HaosView, HaosViewMode } from "./types";
 
 const CARD_TYPES: HaosCardType[] = ["tile", "entities", "heading", "button", "camera"];
 
 const { t } = useI18n();
-const router = useRouter();
 const store = useHaosStore();
-const auth = useAuthStore();
 const isMobile = useIsMobile();
 
-const canUse = computed(() => auth.isAdmin || auth.permissions?.[PERM.HAOS_USE] === true);
-const canManage = computed(() => auth.isAdmin || auth.permissions?.[PERM.HAOS_MANAGE] === true);
+// 所有登录用户均可见并可编辑自己的仪表板;HA 端权限由各自令牌决定。
+const canManage = computed(() => true);
 
 const finishing = ref(false);
 const editorOpen = ref(false);
@@ -383,6 +392,7 @@ const viewDraftMode = ref<HaosViewMode>("icon-wall");
 const viewDraftColumns = ref(0);
 const viewDraftSquare = ref(true);
 const addCardDialogOpen = ref(false);
+const connDialogOpen = ref(false);
 const haCardOpen = ref(false);
 const haCardMode = ref<"add" | "edit">("add");
 const haCardType = ref<HaosCardType>("tile");
@@ -438,8 +448,16 @@ const saveLabel = computed(() => {
   return "";
 });
 
-function goPlugins(): void {
-  void router.push("/admin/plugins");
+function onConnSaved(status: HaosStatus): void {
+  store.applyStatus(status);
+  store.clearRuntimeState();
+  void store.reloadDashboard();
+  store.connectSocket();
+}
+
+function onConnDisconnected(status: HaosStatus): void {
+  store.applyStatus(status);
+  store.clearRuntimeState();
 }
 
 async function reloadPage(): Promise<void> {
@@ -838,10 +856,6 @@ let pageActive = false;
 let entering: Promise<void> | null = null;
 
 function enterPage(): void {
-  if (!canUse.value) {
-    void router.replace("/");
-    return;
-  }
   if (entering) return;
   entering = (async () => {
     if (!store.loaded) {

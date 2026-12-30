@@ -62,8 +62,6 @@ export const PERM = {
   FLOW_MANAGE: "flow.manage",         // 音流(自动化流程)
   SETTINGS_MANAGE: "settings.manage", // 系统设置
   USER_MANAGE: "user.manage",         // 用户管理
-  HAOS_USE: "haos.use",               // HAOS 使用(菜单可见/看实体/控制实体)
-  HAOS_MANAGE: "haos.manage",         // HAOS 仪表板编辑(视图/卡片/布局/图标)
 } as const;
 
 export const PERMISSION_CATALOG: PermDefinition[] = [
@@ -86,10 +84,6 @@ export const PERMISSION_CATALOG: PermDefinition[] = [
   { key: PERM.FLOW_MANAGE, label: "音流管理", category: "system", desc: "音流自动化流程的创建与触发", defaultGranted: false },
   { key: PERM.SETTINGS_MANAGE, label: "系统设置", category: "system", desc: "系统设置 / 代理 / 内存 / 歌词封面配置", defaultGranted: false },
   { key: PERM.USER_MANAGE, label: "用户管理", category: "system", desc: "用户增删改、API Key、权限分配", defaultGranted: false },
-  // HAOS 内置智能家居控制台:默认不授予,普通账号需管理员在用户管理里显式勾选;
-  // 管理员始终直通(hasPerm 短路)。
-  { key: PERM.HAOS_USE, label: "HAOS 使用", category: "haos", desc: "左侧菜单显示 HAOS、打开页面、查看实体状态并控制实体", defaultGranted: false },
-  { key: PERM.HAOS_MANAGE, label: "HAOS 仪表板编辑", category: "haos", desc: "进入编辑模式:增删视图与卡片、拖拽/缩放布局、改图标与实体覆盖", defaultGranted: false },
 ];
 
 const DEFAULTS: Record<string, boolean> = {};

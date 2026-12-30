@@ -984,6 +984,22 @@ export function initDatabase() {
       updated_at INTEGER NOT NULL,
       updated_by TEXT
     );
+    -- HAOS 按用户隔离:每个用户自己的 HA 地址/加密令牌/自签开关,以及自己的仪表板。
+    -- 旧 haos_dashboard 全局表单行保留不删,便于回退,新代码不再读写它。
+    CREATE TABLE IF NOT EXISTS haos_user_config (
+      user_id TEXT PRIMARY KEY,
+      ha_url TEXT NOT NULL DEFAULT '',
+      ha_token_enc TEXT NOT NULL DEFAULT '',
+      allow_self_signed INTEGER NOT NULL DEFAULT 0,
+      updated_at INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS haos_user_dashboard (
+      user_id TEXT PRIMARY KEY,
+      layout TEXT NOT NULL,
+      version INTEGER NOT NULL DEFAULT 0,
+      updated_at INTEGER NOT NULL,
+      updated_by TEXT
+    );
     CREATE INDEX IF NOT EXISTS idx_playlists_plugin_logical ON playlists(plugin_logical_id);
     CREATE INDEX IF NOT EXISTS idx_play_history_user_played ON play_history(user_id, played_at);
     CREATE INDEX IF NOT EXISTS idx_plugin_auto_match_jobs_status ON plugin_auto_match_jobs(status, priority, requested_at);

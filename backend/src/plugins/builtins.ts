@@ -156,7 +156,7 @@ export const BUILTIN_CORE_PLUGINS: BuiltinPlugin[] = [
   { manifest: smartShuffleManifest, impl: smartShufflePlugin },
   // 运行监控(2026-12-28):全局巡检参数与五类总开关。
   { manifest: monitorManifest, impl: monitorPlugin },
-  // HAOS 内置智能家居控制台(2026-12-30):HA 地址/令牌 + Lovelace 风格仪表板(权限 haos.use / haos.manage)。
+  // HAOS 内置智能家居控制台(2026-12-30):每用户自填 HA 地址/令牌 + 独立 Lovelace 风格仪表板,无权限位门禁。
   { manifest: haosManifest, impl: haosPlugin },
 ];
 

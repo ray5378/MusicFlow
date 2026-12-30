@@ -11,14 +11,9 @@
 import WebSocket from "ws";
 import { createLogger } from "../../utils/logger.js";
 import {
-  applyHaosSnapshot,
-  applyStateChange,
-  getHaosServices,
-  getHaosSnapshot,
-  getHaosStatus,
+  HaosStore,
+  defaultHaosStore,
   normalizeServices,
-  removeEntityState,
-  setHaosConnection,
   type RawHaState,
 } from "./store.js";
 import type { HaEntityView, HaosConfig, HaosSnapshot, HaosStatus, HaServicesMap } from "./types.js";
@@ -67,7 +62,7 @@ export class HaClient {
   private haVersion = "";
   private syncing = false;
 
-  constructor(private hooks: HaClientHooks) {}
+  constructor(private hooks: HaClientHooks, private store: HaosStore = defaultHaosStore) {}
 
   /** 启动(幂等):读取当前配置并连接。 */
   start(): void {
@@ -153,7 +148,7 @@ export class HaClient {
 
   /** 服务表(用于动作校验)。 */
   getServices(): HaServicesMap {
-    return getHaosServices();
+    return this.store.getHaosServices();
   }
 
   // ==================== 内部:连接生命周期 ====================
@@ -165,7 +160,7 @@ export class HaClient {
   private buildStatus(): HaosStatus {
     // 避免循环依赖:直接按内存状态拼装(与 store.getHaosStatus 同源字段)。
     const cfg = this.hooks.getConfig();
-    const st = getHaosStatus();
+    const st = this.store.getHaosStatus();
     let state: HaosStatus["state"] = "unconfigured";
     if (cfg.configured) {
       if (this.isConnected()) state = "connected";
@@ -199,13 +194,13 @@ export class HaClient {
     if (!cfg.configured) {
       this.authenticated = false;
       this.lastError = null;
-      setHaosConnection({ configured: false, connected: false, state: "unconfigured", lastError: null, reconnectAttempt: 0, haVersion: "" });
+      this.store.setHaosConnection({ configured: false, connected: false, state: "unconfigured", lastError: null, reconnectAttempt: 0, haVersion: "" });
       this.emitStatus();
       return;
     }
     this.syncing = false;
     this.authenticated = false;
-    setHaosConnection({
+    this.store.setHaosConnection({
       configured: true,
       connected: false,
       state: "connecting",
@@ -291,7 +286,7 @@ export class HaClient {
       if (this.stopped) return;
       // 认证失败或连接断开:保留可读原因并自动重连(指数退避)。
       if (!this.lastError) this.lastError = wasConnected ? "与 HA 的连接已断开" : this.lastError;
-      setHaosConnection({
+      this.store.setHaosConnection({
         configured: true,
         connected: false,
         state: "disconnected",
@@ -320,7 +315,7 @@ export class HaClient {
       const services = normalizeServices(rawServices);
       await this.request("subscribe_events", { event_type: "state_changed" });
       if (this.ws !== ws) return;
-      applyHaosSnapshot({
+      this.store.applyHaosSnapshot({
         states: Array.isArray(states) ? (states as RawHaState[]) : [],
         areas: Array.isArray(areas) ? (areas as any[]) : [],
         deviceRegistry: Array.isArray(devices) ? (devices as any[]) : [],
@@ -331,7 +326,7 @@ export class HaClient {
       this.syncing = false;
       this.reconnectAttempt = 0;
       this.lastError = null;
-      setHaosConnection({
+      this.store.setHaosConnection({
         configured: true,
         connected: true,
         state: "connected",
@@ -363,8 +358,8 @@ export class HaClient {
   }
 
   private getSnapshot(): HaosSnapshot {
-    const st = getHaosStatus();
-    return { ...getHaosSnapshot(), haVersion: this.haVersion, lastSyncAt: st.lastSyncAt };
+    const st = this.store.getHaosStatus();
+    return { ...this.store.getHaosSnapshot(), haVersion: this.haVersion, lastSyncAt: st.lastSyncAt };
   }
 
   private handleEvent(event: any): void {
@@ -375,7 +370,7 @@ export class HaClient {
     const newState = data.new_state;
     let view: HaEntityView | null;
     if (newState && typeof newState === "object") {
-      view = applyStateChange({
+      view = this.store.applyStateChange({
         entity_id: entityId,
         state: typeof newState.state === "string" ? newState.state : "unknown",
         attributes: newState.attributes && typeof newState.attributes === "object" ? newState.attributes : {},
@@ -383,7 +378,7 @@ export class HaClient {
         last_updated: typeof newState.last_updated === "string" ? newState.last_updated : "",
       });
     } else {
-      view = removeEntityState(entityId);
+      view = this.store.removeEntityState(entityId);
     }
     if (!view) return;
     // 同一实体在 150ms 内多次变化合并为最后一次(避免高频传感器刷屏)。
@@ -413,7 +408,7 @@ export class HaClient {
     const base = RECONNECT_DELAYS_MS[Math.min(this.reconnectAttempt - 1, RECONNECT_DELAYS_MS.length - 1)];
     const jitter = Math.floor(Math.random() * 300);
     const delay = base + jitter;
-    setHaosConnection({ reconnectAttempt: this.reconnectAttempt, lastError: this.lastError });
+    this.store.setHaosConnection({ reconnectAttempt: this.reconnectAttempt, lastError: this.lastError });
     this.emitStatus();
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
@@ -440,6 +435,8 @@ export class HaClient {
     this.rejectPending("HA 连接已重置");
     if (ws) {
       try { ws.removeAllListeners(); } catch { /* ignore */ }
+      // 关闭尚未建连的 socket 时 ws 库可能异步 emit error;补一个空监听避免未捕获异常。
+      try { ws.on("error", () => {}); } catch { /* ignore */ }
       try { ws.close(); } catch { /* ignore */ }
       try { ws.terminate(); } catch { /* ignore */ }
     }

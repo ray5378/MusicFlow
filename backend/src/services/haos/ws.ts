@@ -4,19 +4,24 @@
 //   { type: "haos_status", ...HaosStatus }
 //   { type: "haos_snapshot", entities, areas, haVersion, lastSyncAt }
 //   { type: "haos_state_changed", entity_id, state, attributes, last_changed, last_updated }
-// 鉴权:?token=<apiKey|jwt>(与 /ws 相同),并要求 haos.use 权限(管理员直通)。
+// 鉴权:?token=<apiKey|jwt>(与 /ws 相同);所有登录用户均可连接,
+// 连接后按 user.id 挂入对应 HAOS 会话,只接收该用户自己 HA 的推送。
 import type { Server } from "node:http";
 import { WebSocketServer, WebSocket } from "ws";
 import { authenticateWsToken } from "../ws/auth.js";
-import { hasPerm, PERM } from "../access.js";
 import { createLogger } from "../../utils/logger.js";
-import { getHaosSnapshot, getHaosStatus, getHaosToggleDomains } from "./store.js";
+import {
+  HaosSessionLimitError,
+  getOrCreateHaosSession,
+  haosSnapshotOf,
+  haosStatusOf,
+  type HaosSession,
+} from "./session.js";
 
 const log = createLogger("HAOS");
 
 let haosWss: WebSocketServer | null = null;
 let keepaliveTimer: ReturnType<typeof setInterval> | null = null;
-const clients = new Set<WebSocket>();
 const WS_PING_INTERVAL_MS = 30_000;
 
 function send(ws: WebSocket, msg: unknown): void {
@@ -24,16 +29,18 @@ function send(ws: WebSocket, msg: unknown): void {
   try { ws.send(JSON.stringify(msg)); } catch { /* 单个连接发送失败不影响其它连接 */ }
 }
 
-/** 向全部已连接的 HAOS 页面客户端广播。 */
-export function broadcastHaos(msg: unknown): void {
-  for (const ws of clients) send(ws, msg);
+function allClients(): WebSocket[] {
+  // 通过 ws 上挂的 __session 引用汇总,避免另存一份全局集合造成状态双源。
+  return [...wsToSession.keys()];
 }
 
+const wsToSession = new Map<WebSocket, HaosSession>();
+
 export function closeAllHaosClients(): void {
-  for (const ws of clients) {
+  for (const ws of allClients()) {
     try { ws.close(1001, "server shutting down"); } catch { /* ignore */ }
   }
-  clients.clear();
+  wsToSession.clear();
   if (haosWss) {
     try { haosWss.close(); } catch { /* ignore */ }
     haosWss = null;
@@ -42,7 +49,7 @@ export function closeAllHaosClients(): void {
 }
 
 export function haosWsClientCount(): number {
-  return clients.size;
+  return wsToSession.size;
 }
 
 /** 挂载 /ws/haos 升级处理(与既有 initWebSocketServer 并存,按 pathname 分流)。 */
@@ -51,7 +58,7 @@ export function initHaosWs(server: Server): void {
   haosWss = new WebSocketServer({ noServer: true, maxPayload: 1024 * 1024 });
 
   keepaliveTimer = setInterval(() => {
-    for (const ws of clients) {
+    for (const ws of allClients()) {
       const sock = ws as any;
       if (sock.__isAlive === false) {
         try { ws.terminate(); } catch { /* ignore */ }
@@ -74,8 +81,12 @@ export function initHaosWs(server: Server): void {
       socket.destroy();
       return;
     }
-    if (!hasPerm(user.id, !!user.isAdmin, PERM.HAOS_USE)) {
-      socket.write("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
+    let session: HaosSession;
+    try {
+      session = getOrCreateHaosSession(user.id);
+    } catch (e: any) {
+      const code = e instanceof HaosSessionLimitError ? "429 Too Many Requests" : "503 Service Unavailable";
+      socket.write(`HTTP/1.1 ${code}\r\nConnection: close\r\n\r\n`);
       socket.destroy();
       return;
     }
@@ -84,24 +95,29 @@ export function initHaosWs(server: Server): void {
       sock.__isAlive = true;
       sock.__user = user;
       ws.on("pong", () => { sock.__isAlive = true; });
-      clients.add(ws);
-      log.info(`haos ws open user=${user.id} total=${clients.size}`);
-      ws.on("close", () => {
-        clients.delete(ws);
-        log.debug(`haos ws close user=${user.id} total=${clients.size}`);
-      });
-      ws.on("error", () => { clients.delete(ws); });
+      session.wsClients.add(ws);
+      wsToSession.set(ws, session);
+      session.idleSince = 0;
+      log.info(`haos ws open user=${user.id} total=${wsToSession.size}`);
+      const detach = () => {
+        session.wsClients.delete(ws);
+        wsToSession.delete(ws);
+        if (session.activeRequests === 0 && session.wsClients.size === 0) session.idleSince = Date.now();
+        log.debug(`haos ws close user=${user.id} total=${wsToSession.size}`);
+      };
+      ws.on("close", detach);
+      ws.on("error", detach);
       ws.on("message", (data) => {
         try {
           const msg = JSON.parse(String(data));
           if (msg && msg.type === "ping") send(ws, { type: "pong" });
         } catch { /* 忽略非法帧 */ }
       });
-      // 连接建立立即下发状态 + 已连接时的完整快照。
-      send(ws, { type: "haos_status", ...getHaosStatus(), toggleDomains: getHaosToggleDomains() });
-      const status = getHaosStatus();
+      // 连接建立立即下发该用户自己的状态 + 已连接时的完整快照。
+      send(ws, { type: "haos_status", ...haosStatusOf(session) });
+      const status = session.store.getHaosStatus();
       if (status.connected) {
-        const snap = getHaosSnapshot();
+        const snap = haosSnapshotOf(session);
         send(ws, { type: "haos_snapshot", entities: snap.entities, areas: snap.areas, haVersion: snap.haVersion, lastSyncAt: snap.lastSyncAt });
       }
     });

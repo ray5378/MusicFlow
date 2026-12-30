@@ -34,8 +34,8 @@ const routes = [
       // 学习模块(P1 Web):学习源目录浏览 / 学习歌单。音乐面不可见,权限独立。
       { path: "study", name: "Study", component: () => import("@/views/Study/index.vue"), meta: { perm: PERM.STUDY_BROWSE } },
       { path: "study/playlists/:id", name: "StudyPlaylistDetail", component: () => import("@/views/Study/PlaylistDetail.vue"), meta: { perm: PERM.STUDY_BROWSE } },
-      // HAOS 内置智能家居控制台(需 haos.use;编辑仪表板另需 haos.manage)。
-      { path: "haos", name: "Haos", component: () => import("@/views/Haos/index.vue"), meta: { perm: PERM.HAOS_USE } },
+      // HAOS 内置智能家居控制台:所有登录用户可见,连接与权限按用户隔离。
+      { path: "haos", name: "Haos", component: () => import("@/views/Haos/index.vue") },
       // 「音频」：② 响度归一化 + 滤镜链开关（均 admin 可见）+ ③ 设备音色（renderer.use）。
       { path: "audio", name: "Audio", component: () => import("@/views/Audio/index.vue"), meta: { perm: PERM.RENDERER_USE } },
       { path: "settings", name: "Settings", component: () => import("@/views/Settings/index.vue") },

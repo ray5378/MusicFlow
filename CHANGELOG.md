@@ -2,6 +2,25 @@
 
 本文件记录各版本的主要变更。版本号遵循语义化版本，仅在打 `vX.Y.Z` tag 时由 CI 构建并发布（产物：Docker 镜像）。
 
+## [5.8.0] - 2026-12-30
+
+### Feat HAOS 原生对齐与按用户隔离
+
+- HAOS 页面与 HA 原生网格卡片对齐：图标墙默认视图（自适应 4/6/8 列与手动 1–8 列、容器级正方形、占格规则），自由网格保留；显示名称/状态/图标、图标高度、卡片级颜色与互动配置归入按钮卡片语义；添加卡片改为「按实体 / 按卡片」双页签两步流；编辑卡片改为居中大弹窗「左表单 + 右实时预览」，取消 / ESC 回滚，保存落库；编辑态 `inert` + 铅笔 / `⋮` 菜单 + 虚线「+ 添加卡片」。
+- 整卡随状态变色：图标墙单卡与自由网格内容卡在开/激活时整张卡片的背景、边框、名称、图标、状态文字同步切换强调色；每个分区末尾提供 HA 式编辑条（虚线「+ 添加卡片」与分区菜单：编辑标题 / 下方新增分区 / 上移下移 / 清空本分区 / 删除分区）。
+- 左侧菜单与 HAOS 页头改用 HA 前端官方 `mdiHomeAssistant` 图标路径，按项目 `currentColor` 单色风格渲染（菜单 20px、页头 24px）。
+- **按用户隔离 HA 连接与权限（破坏性模型变更）**：所有登录用户可见 HAOS 菜单与 `/haos` 路由，废弃 `haos.use` / `haos.manage`；彻底移除插件管理页全局 HA 配置，改为每位用户在 HAOS 页头「HA 连接设置」自填 HA 地址与自己的长期访问令牌；令牌 AES-256-GCM 加密落库 `haos_user_config`，绝不回显前端；后端按 `user.id` 维护独立 `HaosSession`（`HaosStore` / `HaClient` / 摄像头代理 / `/ws/haos` 定向广播）；仪表板改为每用户独立 `haos_user_dashboard` 与乐观并发 409，空态起步并提供「载入示例布局」；可看/可控实体由用户自己的 HA 令牌权限决定。
+
+### Fix
+
+- 修复 HA 卡片弹窗保存后误弹「取消确认框」，以及脏数据确认放弃后二次弹确认框；修复「按卡片」页签选中后添加弹窗未关闭导致遮罩残留。
+- 修复 `HaClient.detachSocket()` 在 socket 尚未建连时关闭触发未捕获 `WebSocket was closed before the connection was established` 异常。
+
+### 验证
+
+- 后端 `tsc --noEmit` 与 `tsconfig.scripts.json` 0 错；HAOS 定向 6 文件 41 passed；全量 vitest 560 文件 7167 passed / 13 skipped；前端 `vue-tsc --noEmit` 0 错、96 passed、`vite build` 成功、`check-i18n.mjs` 2214 shared keys、`run-all-guards.mjs` 40/40 PASS。
+- 240 真机 Playwright E2E 82 步 + 官方图标检查全过（新增多用户隔离 8/8、核心 19/19、编辑器 17/17、分区 10/10、图标墙 13/13、整卡变色 5/5、移动端+按用户权限 10/10）；升级前 DB 备份 `/app/backend/data/backups/pre-haos-user-isolation.db`；详细证据见 `docs/HAOS-内置智能家居控制台-任务文档-20261230.md` §9.6 与 §10。
+
 ## [5.7.0] - 2026-12-30
 
 ### Feat HAOS 内置智能家居控制台

@@ -1,5 +1,6 @@
 // ==================== HAOS 内存快照(实体 / 区域 / 服务 / 连接状态) ====================
-// 后端统一维护一份 HA 状态,页面连上 /ws/haos 即可拿快照,断线重连后整体替换。
+// 每个用户会话持有独立 HaosStore 实例,避免不同 HA 连接的实体/状态互相串台。
+// 文件底部的模块级导出仅为兼容旧单测(委托给 defaultHaosStore),生产代码一律使用实例。
 // 这里不直接碰网络/WS,仅做数据合并与状态查询,便于单测。
 import type {
   HaArea,
@@ -56,21 +57,19 @@ export interface SnapshotInput {
   haVersion?: string;
 }
 
-let entities = new Map<string, HaEntityView>();
-let metas = new Map<string, EntityMeta>();
-let areas: HaArea[] = [];
-let services: HaServicesMap = {};
-let status: HaosStatus = {
-  configured: false,
-  connected: false,
-  state: "unconfigured",
-  haVersion: "",
-  lastError: null,
-  lastSyncAt: null,
-  reconnectAttempt: 0,
-  entityCount: 0,
-  areaCount: 0,
-};
+function emptyStatus(): HaosStatus {
+  return {
+    configured: false,
+    connected: false,
+    state: "unconfigured",
+    haVersion: "",
+    lastError: null,
+    lastSyncAt: null,
+    reconnectAttempt: 0,
+    entityCount: 0,
+    areaCount: 0,
+  };
+}
 
 function domainOf(entityId: string): string {
   const i = entityId.indexOf(".");
@@ -103,109 +102,163 @@ function buildView(entityId: string, raw: Omit<RawHaState, "entity_id"> | null, 
   };
 }
 
-/** 用一次完整快照(重)建内存状态:实体注册表 → 设备/区域归属 → 合并 states。 */
-export function applyHaosSnapshot(input: SnapshotInput): void {
-  const areaById = new Map<string, string>();
-  areas = [];
-  for (const a of input.areas ?? []) {
-    if (!a || typeof a.area_id !== "string") continue;
-    const name = typeof a.name === "string" && a.name ? a.name : a.area_id;
-    areas.push({ area_id: a.area_id, name });
-    areaById.set(a.area_id, name);
-  }
-  areas.sort((a, b) => a.name.localeCompare(b.name));
+export class HaosStore {
+  private entities = new Map<string, HaEntityView>();
+  private metas = new Map<string, EntityMeta>();
+  private areas: HaArea[] = [];
+  private services: HaServicesMap = {};
+  private status: HaosStatus = emptyStatus();
 
-  const deviceArea = new Map<string, string>();
-  for (const d of input.deviceRegistry ?? []) {
-    if (d && typeof d.id === "string" && typeof d.area_id === "string" && d.area_id) {
-      deviceArea.set(d.id, d.area_id);
+  /** 用一次完整快照(重)建内存状态:实体注册表 → 设备/区域归属 → 合并 states。 */
+  applyHaosSnapshot(input: SnapshotInput): void {
+    const areaById = new Map<string, string>();
+    this.areas = [];
+    for (const a of input.areas ?? []) {
+      if (!a || typeof a.area_id !== "string") continue;
+      const name = typeof a.name === "string" && a.name ? a.name : a.area_id;
+      this.areas.push({ area_id: a.area_id, name });
+      areaById.set(a.area_id, name);
     }
+    this.areas.sort((a, b) => a.name.localeCompare(b.name));
+
+    const deviceArea = new Map<string, string>();
+    for (const d of input.deviceRegistry ?? []) {
+      if (d && typeof d.id === "string" && typeof d.area_id === "string" && d.area_id) {
+        deviceArea.set(d.id, d.area_id);
+      }
+    }
+
+    const newMetas = new Map<string, EntityMeta>();
+    const newEntities = new Map<string, HaEntityView>();
+
+    // 1) 实体注册表:区域归属(实体优先,其次设备)、隐藏/禁用、注册表名称。
+    for (const reg of input.entityRegistry ?? []) {
+      if (!reg || typeof reg.entity_id !== "string") continue;
+      const areaId = reg.area_id || (reg.device_id ? deviceArea.get(reg.device_id) : null) || null;
+      const regName = typeof reg.name === "string" && reg.name.trim()
+        ? reg.name
+        : typeof reg.original_name === "string" && reg.original_name.trim()
+          ? reg.original_name
+          : null;
+      const meta: EntityMeta = {
+        area_id: areaId,
+        area_name: areaId ? (areaById.get(areaId) ?? null) : null,
+        hidden: !!reg.hidden_by,
+        disabled: !!reg.disabled_by,
+        reg_name: regName,
+      };
+      newMetas.set(reg.entity_id, meta);
+    }
+
+    // 2) 全量状态。
+    for (const st of input.states ?? []) {
+      if (!st || typeof st.entity_id !== "string") continue;
+      newEntities.set(st.entity_id, buildView(st.entity_id, st, newMetas.get(st.entity_id)));
+    }
+
+    // 3) 注册表里存在但 get_states 没有的实体(隐藏/禁用常见):补占位条目,
+    //    选择器打开「显示已隐藏/已禁用」时可见,状态记为 unavailable。
+    for (const [entityId, meta] of newMetas) {
+      if (newEntities.has(entityId)) continue;
+      if (!meta.hidden && !meta.disabled) continue;
+      newEntities.set(entityId, buildView(entityId, null, meta));
+    }
+
+    this.entities = newEntities;
+    this.metas = newMetas;
+    if (input.services) this.services = input.services;
+    if (input.haVersion !== undefined) this.status.haVersion = input.haVersion;
+    this.status.lastSyncAt = new Date().toISOString();
+    this.status.entityCount = this.entities.size;
+    this.status.areaCount = this.areas.length;
   }
 
-  const newMetas = new Map<string, EntityMeta>();
-  const newEntities = new Map<string, HaEntityView>();
+  /** 单个实体状态变化(state_changed 事件)。返回合并后的实体视图。 */
+  applyStateChange(raw: RawHaState): HaEntityView {
+    const meta = this.metas.get(raw.entity_id);
+    const view = buildView(raw.entity_id, raw, meta);
+    this.entities.set(raw.entity_id, view);
+    this.status.entityCount = this.entities.size;
+    return view;
+  }
 
-  // 1) 实体注册表:区域归属(实体优先,其次设备)、隐藏/禁用、注册表名称。
-  for (const reg of input.entityRegistry ?? []) {
-    if (!reg || typeof reg.entity_id !== "string") continue;
-    const areaId = reg.area_id || (reg.device_id ? deviceArea.get(reg.device_id) : null) || null;
-    const regName = typeof reg.name === "string" && reg.name.trim()
-      ? reg.name
-      : typeof reg.original_name === "string" && reg.original_name.trim()
-        ? reg.original_name
-        : null;
-    const meta: EntityMeta = {
-      area_id: areaId,
-      area_name: areaId ? (areaById.get(areaId) ?? null) : null,
-      hidden: !!reg.hidden_by,
-      disabled: !!reg.disabled_by,
-      reg_name: regName,
+  removeEntityState(entityId: string): HaEntityView | null {
+    const existing = this.entities.get(entityId);
+    if (!existing) return null;
+    const next = { ...existing, state: "unavailable", attributes: {}, last_changed: new Date().toISOString(), last_updated: new Date().toISOString() };
+    this.entities.set(entityId, next);
+    return next;
+  }
+
+  /** 仅在建连初始化阶段使用:服务表决定未知域是否可通用开关/动作是否可用。 */
+  setHaosServices(next: HaServicesMap): void {
+    this.services = next && typeof next === "object" ? next : {};
+  }
+  getHaosServices(): HaServicesMap {
+    return this.services;
+  }
+
+  /** 服务表中含开关类服务(turn_on/turn_off/toggle)的域列表。 */
+  getHaosToggleDomains(): string[] {
+    const out: string[] = [];
+    for (const [domain, svcs] of Object.entries(this.services)) {
+      if (!svcs || typeof svcs !== "object") continue;
+      if (
+        Object.prototype.hasOwnProperty.call(svcs, "turn_on") ||
+        Object.prototype.hasOwnProperty.call(svcs, "turn_off") ||
+        Object.prototype.hasOwnProperty.call(svcs, "toggle")
+      ) {
+        out.push(domain);
+      }
+    }
+    return out.sort();
+  }
+
+  setHaosConnection(patch: Partial<Pick<HaosStatus, "configured" | "connected" | "state" | "haVersion" | "lastError" | "lastSyncAt" | "reconnectAttempt">>): void {
+    this.status = { ...this.status, ...patch };
+    this.status.entityCount = this.entities.size;
+    this.status.areaCount = this.areas.length;
+  }
+
+  /** 连接状态 + 计数视图(复制一份,避免调用方改内部状态)。 */
+  getHaosStatus(): HaosStatus {
+    return { ...this.status, entityCount: this.entities.size, areaCount: this.areas.length };
+  }
+
+  getHaosSnapshot(): HaosSnapshot {
+    return {
+      entities: [...this.entities.values()],
+      areas: this.areas.map((a) => ({ ...a })),
+      haVersion: this.status.haVersion,
+      lastSyncAt: this.status.lastSyncAt,
     };
-    newMetas.set(reg.entity_id, meta);
   }
 
-  // 2) 全量状态。
-  for (const st of input.states ?? []) {
-    if (!st || typeof st.entity_id !== "string") continue;
-    newEntities.set(st.entity_id, buildView(st.entity_id, st, newMetas.get(st.entity_id)));
+  getHaosEntity(entityId: string): HaEntityView | null {
+    return this.entities.get(entityId) ?? null;
   }
 
-  // 3) 注册表里存在但 get_states 没有的实体(隐藏/禁用常见):补占位条目,
-  //    选择器打开「显示已隐藏/已禁用」时可见,状态记为 unavailable。
-  for (const [entityId, meta] of newMetas) {
-    if (newEntities.has(entityId)) continue;
-    if (!meta.hidden && !meta.disabled) continue;
-    newEntities.set(entityId, buildView(entityId, null, meta));
+  listHaosEntities(): HaEntityView[] {
+    return [...this.entities.values()];
   }
 
-  entities = newEntities;
-  metas = newMetas;
-  if (input.services) services = input.services;
-  if (input.haVersion !== undefined) status.haVersion = input.haVersion;
-  status.lastSyncAt = new Date().toISOString();
-  status.entityCount = entities.size;
-  status.areaCount = areas.length;
-}
-
-/** 单个实体状态变化(state_changed 事件)。返回合并后的实体视图。 */
-export function applyStateChange(raw: RawHaState): HaEntityView {
-  const meta = metas.get(raw.entity_id);
-  const view = buildView(raw.entity_id, raw, meta);
-  entities.set(raw.entity_id, view);
-  status.entityCount = entities.size;
-  return view;
-}
-
-export function removeEntityState(entityId: string): HaEntityView | null {
-  const existing = entities.get(entityId);
-  if (!existing) return null;
-  const next = { ...existing, state: "unavailable", attributes: {}, last_changed: new Date().toISOString(), last_updated: new Date().toISOString() };
-  entities.set(entityId, next);
-  return next;
-}
-
-/** 仅在建连初始化阶段使用:服务表决定未知域是否可通用开关/动作是否可用。 */
-export function setHaosServices(next: HaServicesMap): void {
-  services = next && typeof next === "object" ? next : {};
-}
-export function getHaosServices(): HaServicesMap {
-  return services;
-}
-
-/** 服务表中含开关类服务(turn_on/turn_off/toggle)的域列表。 */
-export function getHaosToggleDomains(): string[] {
-  const out: string[] = [];
-  for (const [domain, svcs] of Object.entries(services)) {
-    if (!svcs || typeof svcs !== "object") continue;
-    if (
-      Object.prototype.hasOwnProperty.call(svcs, "turn_on") ||
-      Object.prototype.hasOwnProperty.call(svcs, "turn_off") ||
-      Object.prototype.hasOwnProperty.call(svcs, "toggle")
-    ) {
-      out.push(domain);
-    }
+  /** 清空快照(重连前/关闭时),保留连接状态字段。 */
+  clearHaosSnapshot(): void {
+    this.entities = new Map();
+    this.metas = new Map();
+    this.areas = [];
+    this.services = {};
+    this.status = { ...this.status, entityCount: 0, areaCount: 0 };
   }
-  return out.sort();
+
+  /** 测试专用:完全复位内存状态。 */
+  resetForTest(): void {
+    this.entities = new Map();
+    this.metas = new Map();
+    this.areas = [];
+    this.services = {};
+    this.status = emptyStatus();
+  }
 }
 
 /** 把 HA get_services 的数组响应(或已映射对象)归一为 domain→service→定义。 */
@@ -228,62 +281,6 @@ export function normalizeServices(raw: unknown): HaServicesMap {
   return out;
 }
 
-export function setHaosConnection(patch: Partial<Pick<HaosStatus, "configured" | "connected" | "state" | "haVersion" | "lastError" | "lastSyncAt" | "reconnectAttempt">>): void {
-  status = { ...status, ...patch };
-  status.entityCount = entities.size;
-  status.areaCount = areas.length;
-}
-
-/** 连接状态 + 计数视图(复制一份,避免调用方改内部状态)。 */
-export function getHaosStatus(): HaosStatus {
-  return { ...status, entityCount: entities.size, areaCount: areas.length };
-}
-
-export function getHaosSnapshot(): HaosSnapshot {
-  return {
-    entities: [...entities.values()],
-    areas: areas.map((a) => ({ ...a })),
-    haVersion: status.haVersion,
-    lastSyncAt: status.lastSyncAt,
-  };
-}
-
-export function getHaosEntity(entityId: string): HaEntityView | null {
-  return entities.get(entityId) ?? null;
-}
-
-export function listHaosEntities(): HaEntityView[] {
-  return [...entities.values()];
-}
-
-/** 清空快照(重连前/关闭时),保留连接状态字段。 */
-export function clearHaosSnapshot(): void {
-  entities = new Map();
-  metas = new Map();
-  areas = [];
-  services = {};
-  status = { ...status, entityCount: 0, areaCount: 0 };
-}
-
-/** 测试专用:完全复位内存状态。 */
-export function resetHaosStoreForTest(): void {
-  entities = new Map();
-  metas = new Map();
-  areas = [];
-  services = {};
-  status = {
-    configured: false,
-    connected: false,
-    state: "unconfigured",
-    haVersion: "",
-    lastError: null,
-    lastSyncAt: null,
-    reconnectAttempt: 0,
-    entityCount: 0,
-    areaCount: 0,
-  };
-}
-
 /** 把连接字段与状态机对齐:configured/connected/attempt → state 字符串。 */
 export function connectionStateFrom(configured: boolean, connected: boolean, reconnectAttempt: number, connecting = false): HaosConnectionState {
   if (!configured) return "unconfigured";
@@ -291,3 +288,20 @@ export function connectionStateFrom(configured: boolean, connected: boolean, rec
   if (connecting || reconnectAttempt > 0) return "disconnected";
   return "disconnected";
 }
+
+// ==================== 兼容层(旧单测与历史调用点委托到默认实例) ====================
+export const defaultHaosStore = new HaosStore();
+
+export function applyHaosSnapshot(input: SnapshotInput): void { defaultHaosStore.applyHaosSnapshot(input); }
+export function applyStateChange(raw: RawHaState): HaEntityView { return defaultHaosStore.applyStateChange(raw); }
+export function removeEntityState(entityId: string): HaEntityView | null { return defaultHaosStore.removeEntityState(entityId); }
+export function setHaosServices(next: HaServicesMap): void { defaultHaosStore.setHaosServices(next); }
+export function getHaosServices(): HaServicesMap { return defaultHaosStore.getHaosServices(); }
+export function getHaosToggleDomains(): string[] { return defaultHaosStore.getHaosToggleDomains(); }
+export function setHaosConnection(patch: Parameters<HaosStore["setHaosConnection"]>[0]): void { defaultHaosStore.setHaosConnection(patch); }
+export function getHaosStatus(): HaosStatus { return defaultHaosStore.getHaosStatus(); }
+export function getHaosSnapshot(): HaosSnapshot { return defaultHaosStore.getHaosSnapshot(); }
+export function getHaosEntity(entityId: string): HaEntityView | null { return defaultHaosStore.getHaosEntity(entityId); }
+export function listHaosEntities(): HaEntityView[] { return defaultHaosStore.listHaosEntities(); }
+export function clearHaosSnapshot(): void { defaultHaosStore.clearHaosSnapshot(); }
+export function resetHaosStoreForTest(): void { defaultHaosStore.resetForTest(); }

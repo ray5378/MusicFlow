@@ -1,14 +1,14 @@
-// HAOS 仪表板存储/校验/并发 + 路由权限 + 动作接口集成测试。
+// HAOS 仪表板存储/校验/并发 + 按用户隔离路由 + 动作接口集成测试。
 import "../plugins/_env.js";
 import { describe, it, expect, beforeAll, beforeEach, afterEach, vi } from "vitest";
 import { Hono } from "hono";
 import { v4 as uuidv4 } from "uuid";
-import { db, initDatabase, encryptPassword } from "../../src/db/index.js";
+import { db, initDatabase, encryptPassword, sqlite } from "../../src/db/index.js";
 import { users, userPermissions } from "../../src/db/schema.js";
 import { authMiddleware } from "../../src/middleware/auth.js";
 import { apiRoutes } from "../../src/routes/api/index.js";
 import { generateToken } from "../../src/utils/auth.js";
-import { hasPerm, invalidateAccessCaches, PERM, PERMISSION_CATALOG } from "../../src/services/access.js";
+import { invalidateAccessCaches, PERM, PERMISSION_CATALOG } from "../../src/services/access.js";
 import {
   clearHaosDashboardForTest,
   getHaosDashboard,
@@ -17,16 +17,8 @@ import {
   saveHaosDashboard,
   validateHaosDashboard,
 } from "../../src/services/haos/dashboard.js";
-import {
-  applyHaosSnapshot,
-  resetHaosStoreForTest,
-  setHaosConnection,
-} from "../../src/services/haos/store.js";
-import {
-  __resetHaosRuntimeForTest,
-  __setHaosTestOverrides,
-} from "../../src/services/haos/runtime.js";
-import type { HaosConfig } from "../../src/services/haos/types.js";
+import { stopHaosRuntime } from "../../src/services/haos/runtime.js";
+import { __setHaosTestClientFactory, getOrCreateHaosSession } from "../../src/services/haos/session.js";
 
 const app = new Hono();
 app.use("/rest/api/*", authMiddleware);
@@ -52,15 +44,6 @@ function seedUser(over: Record<string, unknown> = {}) {
 function headersFor(uid: string) {
   const token = generateToken(uid, "tester", false);
   return { Authorization: `Bearer ${token}`, "content-type": "application/json" };
-}
-
-function grantHaos(uid: string, use = true, manage = false) {
-  for (const [key, granted] of [[PERM.HAOS_USE, use], [PERM.HAOS_MANAGE, manage]] as const) {
-    db.insert(userPermissions).values({ userId: uid, permKey: key, granted: granted ? 1 : 0, updatedAt: new Date().toISOString() })
-      .onConflictDoUpdate({ target: [userPermissions.userId, userPermissions.permKey], set: { granted: granted ? 1 : 0 } })
-      .run();
-  }
-  invalidateAccessCaches(uid);
 }
 
 const validDashboard = {
@@ -90,23 +73,21 @@ beforeEach(() => {
   db.delete(userPermissions).run();
   db.delete(users).run();
   clearHaosDashboardForTest();
-  resetHaosStoreForTest();
-  __resetHaosRuntimeForTest();
+  sqlite.prepare("DELETE FROM haos_user_config").run();
+  stopHaosRuntime();
+  __setHaosTestClientFactory(() => ({ callService: async () => ({}), start: () => {}, stop: () => {}, getCameraStreamUrl: async () => "" }));
 });
 
 afterEach(() => {
-  __resetHaosRuntimeForTest();
+  stopHaosRuntime();
+  __setHaosTestClientFactory(null);
 });
 
 describe("HAOS 权限目录", () => {
-  it("包含 haos.use / haos.manage 且默认不授予", () => {
-    const use = PERMISSION_CATALOG.find((p) => p.key === PERM.HAOS_USE);
-    const manage = PERMISSION_CATALOG.find((p) => p.key === PERM.HAOS_MANAGE);
-    expect(use).toMatchObject({ category: "haos", defaultGranted: false });
-    expect(manage).toMatchObject({ category: "haos", defaultGranted: false });
-    const uid = seedUser();
-    expect(hasPerm(uid, false, PERM.HAOS_USE)).toBe(false);
-    expect(hasPerm(uid, true, PERM.HAOS_USE)).toBe(true); // 管理员直通
+  it("已废弃 haos.use / haos.manage,所有登录用户无需授权", () => {
+    expect(PERMISSION_CATALOG.some((p) => p.key === "haos.use" || p.key === "haos.manage")).toBe(false);
+    expect((PERM as Record<string, unknown>).HAOS_USE).toBeUndefined();
+    expect((PERM as Record<string, unknown>).HAOS_MANAGE).toBeUndefined();
   });
 });
 
@@ -178,115 +159,152 @@ describe("validateHaosDashboard: HA 原生对齐字段(D25-D36)", () => {
     expect(validateHaosDashboard(c({ color: "#GGG000" }))).toMatch(/不是合法颜色/);
   });
 
-  it("新字段随 PUT 落库并原样读回,409 冲突机制不变", () => {
-    const uid = seedUser({ isAdmin: 1 });
+  it("新字段随 PUT 落库并原样读回,409 冲突机制不变", async () => {
+    const uid = seedUser();
     const headers = headersFor(uid);
-    let res = app.request("/rest/api/v1/haos/dashboard", {
+    const res = await app.request("/rest/api/v1/haos/dashboard", {
       method: "PUT", headers, body: JSON.stringify({ baseVersion: 0, dashboard: base() }),
     });
-    return res.then(async (r) => {
-      expect(r.status).toBe(200);
-      const read = await app.request("/rest/api/v1/haos/dashboard", { headers });
-      const body = await read.json();
-      expect(body.dashboard.views[0]).toMatchObject({ mode: "icon-wall", columns: 4, square: true });
-      expect(body.dashboard.views[0].cards[0]).toMatchObject({ showName: true, showState: false, showIcon: true, iconHeight: 40, color: "state" });
-      const conflict = await app.request("/rest/api/v1/haos/dashboard", {
-        method: "PUT", headers, body: JSON.stringify({ baseVersion: 0, dashboard: base() }),
-      });
-      expect(conflict.status).toBe(409);
+    expect(res.status).toBe(200);
+    const read = await app.request("/rest/api/v1/haos/dashboard", { headers });
+    const body = await read.json();
+    expect(body.dashboard.views[0]).toMatchObject({ mode: "icon-wall", columns: 4, square: true });
+    expect(body.dashboard.views[0].cards[0]).toMatchObject({ showName: true, showState: false, showIcon: true, iconHeight: 40, color: "state" });
+    const conflict = await app.request("/rest/api/v1/haos/dashboard", {
+      method: "PUT", headers, body: JSON.stringify({ baseVersion: 0, dashboard: base() }),
     });
+    expect(conflict.status).toBe(409);
   });
 });
 
-describe("仪表板存储与并发", () => {
-  it("默认空;首次写入 version=1;连续保存递增;过期 baseVersion 冲突", () => {
-    expect(getHaosDashboard()).toEqual({ version: 0, dashboard: { views: [] } });
-    const v1 = saveHaosDashboard(0, validDashboard, "admin");
+describe("仪表板存储与并发(按用户)", () => {
+  it("默认空;首次写入 version=1;连续保存递增;过期 baseVersion 冲突;用户间互不影响", () => {
+    const a = seedUser();
+    const b = seedUser();
+    expect(getHaosDashboard(a)).toEqual({ version: 0, dashboard: { views: [] } });
+    const v1 = saveHaosDashboard(a, 0, validDashboard, a);
     expect(v1).toBe(1);
-    expect(getHaosDashboard().version).toBe(1);
-    expect(getHaosDashboard().dashboard.views[0].id).toBe("v_1");
-    expect(() => saveHaosDashboard(0, validDashboard, "admin")).toThrow(HaosDashboardConflictError);
-    const v2 = saveHaosDashboard(1, { views: [] }, "admin");
+    expect(getHaosDashboard(a).version).toBe(1);
+    expect(getHaosDashboard(a).dashboard.views[0].id).toBe("v_1");
+    expect(getHaosDashboard(b)).toEqual({ version: 0, dashboard: { views: [] } });
+    expect(() => saveHaosDashboard(a, 0, validDashboard, a)).toThrow(HaosDashboardConflictError);
+    const v2 = saveHaosDashboard(a, 1, { views: [] }, a);
     expect(v2).toBe(2);
-    expect(getHaosDashboard()).toEqual({ version: 2, dashboard: { views: [] } });
-    expect(() => saveHaosDashboard(-1, { views: [] })).toThrow(HaosDashboardValidationError);
-    expect(() => saveHaosDashboard(2, { views: "bad" })).toThrow(HaosDashboardValidationError);
+    expect(getHaosDashboard(a)).toEqual({ version: 2, dashboard: { views: [] } });
+    expect(() => saveHaosDashboard(a, -1, { views: [] })).toThrow(HaosDashboardValidationError);
+    expect(() => saveHaosDashboard(a, 2, { views: "bad" })).toThrow(HaosDashboardValidationError);
   });
 });
 
-describe("HAOS 路由", () => {
-  it("权限门禁:无 haos.use 403;haos.use 可读不可写;haos.manage 可写;管理员直通", async () => {
-    const admin = seedUser({ isAdmin: 1 });
+describe("HAOS 路由(所有登录用户开放+按用户隔离)", () => {
+  it("普通用户无需授权即可读写自己的仪表板,409 冲突带 currentVersion", async () => {
     const user = seedUser();
-    const viewer = seedUser();
-    grantHaos(viewer, true, false);
-    const manager = seedUser();
-    grantHaos(manager, true, true);
+    const other = seedUser();
+    const headers = headersFor(user);
+    let res = await app.request("/rest/api/v1/haos/status", { headers });
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject({ success: true, configured: false, state: "unconfigured" });
 
-    // 无权限
-    let res = await app.request("/rest/api/v1/haos/status", { headers: headersFor(user) });
-    expect(res.status).toBe(403);
-    res = await app.request("/rest/api/v1/haos/dashboard", { headers: headersFor(user) });
-    expect(res.status).toBe(403);
-
-    // 只读
-    res = await app.request("/rest/api/v1/haos/dashboard", { headers: headersFor(viewer) });
+    res = await app.request("/rest/api/v1/haos/dashboard", { headers });
     expect(res.status).toBe(200);
     expect(await res.json()).toMatchObject({ success: true, version: 0, dashboard: { views: [] } });
-    res = await app.request("/rest/api/v1/haos/dashboard", {
-      method: "PUT", headers: headersFor(viewer), body: JSON.stringify({ baseVersion: 0, dashboard: validDashboard }),
-    });
-    expect(res.status).toBe(403);
 
-    // haos.manage 可写
     res = await app.request("/rest/api/v1/haos/dashboard", {
-      method: "PUT", headers: headersFor(manager), body: JSON.stringify({ baseVersion: 0, dashboard: validDashboard }),
+      method: "PUT", headers, body: JSON.stringify({ baseVersion: 0, dashboard: validDashboard }),
     });
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({ success: true, version: 1 });
 
-    // 冲突 409 带 currentVersion
+    res = await app.request("/rest/api/v1/haos/dashboard", { headers: headersFor(other) });
+    expect(await res.json()).toMatchObject({ version: 0, dashboard: { views: [] } });
+
     res = await app.request("/rest/api/v1/haos/dashboard", {
-      method: "PUT", headers: headersFor(manager), body: JSON.stringify({ baseVersion: 0, dashboard: validDashboard }),
+      method: "PUT", headers, body: JSON.stringify({ baseVersion: 0, dashboard: validDashboard }),
     });
     expect(res.status).toBe(409);
     const conflict = await res.json();
     expect(conflict.code).toBe("HAOS_DASHBOARD_CONFLICT");
     expect(conflict.currentVersion).toBe(1);
 
-    // 非法 JSON / 非法结构 400
     res = await app.request("/rest/api/v1/haos/dashboard", {
-      method: "PUT", headers: headersFor(manager), body: JSON.stringify({ baseVersion: 1, dashboard: { views: "bad" } }),
+      method: "PUT", headers, body: JSON.stringify({ baseVersion: 1, dashboard: { views: "bad" } }),
     });
     expect(res.status).toBe(400);
     expect((await res.json()).code).toBe("INVALID_PARAM");
-
-    // 管理员直通
-    res = await app.request("/rest/api/v1/haos/status", { headers: headersFor(admin) });
-    expect(res.status).toBe(200);
-    expect((await res.json()).success).toBe(true);
   });
 
-  it("动作接口:未连接 503;未知实体/非法动作 400;上游失败 502;成功 200 并调用映射后的服务", async () => {
-    const admin = seedUser({ isAdmin: 1 });
-    const cfg: HaosConfig = { configured: true, url: "http://127.0.0.1:1", wsUrl: "ws://127.0.0.1:1", token: "t", allowSelfSigned: false };
-    const callService = vi.fn(async () => ({}));
-    __setHaosTestOverrides({
-      config: () => cfg,
-      client: { callService, getCameraStreamUrl: async () => "/api/hls/x/master.m3u8" },
+  it("连接设置加密落库、响应不含令牌、留空保持原令牌、跨用户隔离", async () => {
+    const a = seedUser();
+    const b = seedUser();
+    const ha = headersFor(a);
+    const hb = headersFor(b);
+
+    let res = await app.request("/rest/api/v1/haos/config", {
+      method: "PUT", headers: ha, body: JSON.stringify({ haUrl: "http://127.0.0.1:8123/", haToken: "SECRET_TOKEN_A", allowSelfSigned: false }),
     });
-    const headers = { ...headersFor(admin), "content-type": "application/json" };
+    expect(res.status).toBe(200);
+    const body = await res.text();
+    expect(body).not.toContain("SECRET_TOKEN_A");
+    expect(JSON.parse(body)).toMatchObject({ success: true, configured: true, state: "connecting" });
+
+    const row = sqlite.prepare("SELECT ha_url, ha_token_enc FROM haos_user_config WHERE user_id = ?").get(a) as any;
+    expect(row.ha_url).toBe("http://127.0.0.1:8123");
+    expect(row.ha_token_enc).toMatch(/^enc:v1:/);
+    expect(row.ha_token_enc).not.toContain("SECRET_TOKEN_A");
+
+    expect(await (await app.request("/rest/api/v1/haos/status", { headers: hb })).json())
+      .toMatchObject({ configured: false, state: "unconfigured" });
+
+    // 留空令牌保持原令牌
+    res = await app.request("/rest/api/v1/haos/config", {
+      method: "PUT", headers: ha, body: JSON.stringify({ haUrl: "http://127.0.0.1:8124", allowSelfSigned: true }),
+    });
+    expect(res.status).toBe(200);
+    const row2 = sqlite.prepare("SELECT ha_url, ha_token_enc, allow_self_signed FROM haos_user_config WHERE user_id = ?").get(a) as any;
+    expect(row2.ha_url).toBe("http://127.0.0.1:8124");
+    expect(row2.ha_token_enc).toBe(row.ha_token_enc);
+    expect(row2.allow_self_signed).toBe(1);
+
+    // 非法地址/缺令牌拒绝
+    res = await app.request("/rest/api/v1/haos/config", {
+      method: "PUT", headers: hb, body: JSON.stringify({ haUrl: "file:///etc/passwd", haToken: "x", allowSelfSigned: false }),
+    });
+    expect(res.status).toBe(400);
+    res = await app.request("/rest/api/v1/haos/config", {
+      method: "PUT", headers: hb, body: JSON.stringify({ haUrl: "http://127.0.0.1:8123", allowSelfSigned: false }),
+    });
+    expect(res.status).toBe(200);
+    expect((await res.json()).configured).toBe(false);
+
+    // 清空
+    res = await app.request("/rest/api/v1/haos/config", { method: "DELETE", headers: ha });
+    expect(res.status).toBe(200);
+    expect((await res.json()).configured).toBe(false);
+    expect(sqlite.prepare("SELECT * FROM haos_user_config WHERE user_id = ?").get(a)).toBeUndefined();
+  });
+
+  it("动作接口:未连接 503;未知实体/非法动作 400;上游失败 502;成功调用当前用户的 HA 服务", async () => {
+    const a = seedUser();
+    const b = seedUser();
+    const callService = vi.fn(async () => ({}));
+    __setHaosTestClientFactory(() => ({ callService, getCameraStreamUrl: async () => "/api/hls/x/master.m3u8" }));
+    await app.request("/rest/api/v1/haos/config", {
+      method: "PUT", headers: headersFor(a), body: JSON.stringify({ haUrl: "http://127.0.0.1:8123", haToken: "TOKEN_A", allowSelfSigned: false }),
+    });
+    const ha = headersFor(a);
+    const hb = headersFor(b);
 
     // 未连接
     let res = await app.request("/rest/api/v1/haos/entities/switch.a/actions", {
-      method: "POST", headers, body: JSON.stringify({ action: "turn_on" }),
+      method: "POST", headers: ha, body: JSON.stringify({ action: "turn_on" }),
     });
     expect(res.status).toBe(503);
     expect((await res.json()).code).toBe("HAOS_HA_UNAVAILABLE");
 
-    // 已连接 + 实体快照
-    setHaosConnection({ configured: true, connected: true, state: "connected" });
-    applyHaosSnapshot({
+    // 注入 A 的实体快照
+    const sessionA = getOrCreateHaosSession(a);
+    sessionA.store.setHaosConnection({ configured: true, connected: true, state: "connected" });
+    sessionA.store.applyHaosSnapshot({
       states: [
         { entity_id: "switch.a", state: "off", attributes: { friendly_name: "A" } },
         { entity_id: "light.b", state: "on", attributes: {} },
@@ -296,35 +314,39 @@ describe("HAOS 路由", () => {
     });
 
     res = await app.request("/rest/api/v1/haos/entities/switch.missing/actions", {
-      method: "POST", headers, body: JSON.stringify({ action: "turn_on" }),
+      method: "POST", headers: ha, body: JSON.stringify({ action: "turn_on" }),
     });
     expect(res.status).toBe(400);
-
     res = await app.request("/rest/api/v1/haos/entities/switch.a/actions", {
-      method: "POST", headers, body: JSON.stringify({ action: "explode" }),
+      method: "POST", headers: ha, body: JSON.stringify({ action: "explode" }),
     });
     expect(res.status).toBe(400);
     expect((await res.json()).code).toBe("HAOS_ACTION_UNSUPPORTED");
 
+    // B 看不到 A 的实体,也调不通
     res = await app.request("/rest/api/v1/haos/entities/switch.a/actions", {
-      method: "POST", headers, body: JSON.stringify({ action: "turn_on" }),
+      method: "POST", headers: hb, body: JSON.stringify({ action: "turn_on" }),
+    });
+    expect(res.status).toBe(503);
+    const stB = await (await app.request("/rest/api/v1/haos/status", { headers: hb })).json();
+    expect(stB.entityCount).toBe(0);
+
+    res = await app.request("/rest/api/v1/haos/entities/switch.a/actions", {
+      method: "POST", headers: ha, body: JSON.stringify({ action: "turn_on" }),
     });
     expect(res.status).toBe(200);
     expect(await res.json()).toMatchObject({ success: true, ok: true });
     expect(callService).toHaveBeenCalledWith("switch", "turn_on", { entity_id: "switch.a" });
 
-    // 上游失败 502
     callService.mockRejectedValueOnce(Object.assign(new Error("boom"), { code: "HAOS_HA_ERROR" }));
     res = await app.request("/rest/api/v1/haos/entities/switch.a/actions", {
-      method: "POST", headers, body: JSON.stringify({ action: "turn_on" }),
+      method: "POST", headers: ha, body: JSON.stringify({ action: "turn_on" }),
     });
     expect(res.status).toBe(502);
     expect((await res.json()).code).toBe("HAOS_HA_ERROR");
 
-    // 状态接口含实体计数
-    res = await app.request("/rest/api/v1/haos/status", { headers: headersFor(admin) });
-    const status = await res.json();
-    expect(status).toMatchObject({ success: true, configured: true, connected: true, haVersion: "2025.1.0" });
-    expect(status.entityCount).toBe(2);
+    const stA = await (await app.request("/rest/api/v1/haos/status", { headers: ha })).json();
+    expect(stA).toMatchObject({ success: true, configured: true, connected: true, haVersion: "2025.1.0" });
+    expect(stA.entityCount).toBe(2);
   });
 });

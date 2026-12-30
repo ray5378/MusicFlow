@@ -322,11 +322,6 @@ app.put("/v1/plugins/:id/reset-config", adminMiddleware, async (c) => {
   if (contentJudge) {
     await clearPlaybackCachesForContentJudge();
   }
-  // HAOS:恢复默认配置后清空 HA 地址/令牌,立即断开连接(与保存配置后重载同口径)。
-  if (p.id === "haos" || p.name === "haos") {
-    const { reloadHaosRuntime } = await import("../../services/haos/runtime.js");
-    reloadHaosRuntime();
-  }
   return c.json({ success: true, config: fresh });
 });
 

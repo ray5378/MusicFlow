@@ -1,30 +1,26 @@
 // ==================== Core plugin: HAOS 内置智能家居控制台(haos) ====================
-// config-only 内置插件:只承载配置面(HA 地址 / 长期访问令牌 / 自签证书开关),
-// 连接、实体同步、动作代理、摄像头 HLS 代理与仪表板存储都在 services/haos/ 下。
-// 恒启用、不可卸载;页面能否使用由 haos.use / haos.manage 两个权限位控制。
+// 恒启用、不可卸载的入口插件:不承载全局配置面。
+// 每个用户在 HAOS 页面自行填写 HA 地址/长期访问令牌/自签开关,
+// 连接、实体同步、动作代理、摄像头 HLS 代理与仪表板存储都在 services/haos/ 下按用户隔离。
 import type { PluginManifest } from "../../../plugins/types.js";
 
 export const HAOS_PLUGIN_ID = "haos";
 
 const DOC_ZH = `### HAOS（内置智能家居控制台）
-在插件管理 → HAOS 填写 Home Assistant 地址与长期访问令牌后，左侧菜单会出现 **HAOS** 入口（需管理员授予 \`haos.use\` 权限）。
+所有登录用户左侧菜单均可见 **HAOS** 入口，无需管理员授权。首次打开时在自己的 **HA 连接设置** 中填写 Home Assistant 地址与自己的长期访问令牌即可使用。
 
-- **连接方式**：MusicFlow 后端与 Home Assistant 建立 WebSocket 长连接（实时推送实体状态），所有控制请求与摄像头 HLS 实时流都由后端代理，令牌不会下发到浏览器。
-- **仪表板**：一套全局仪表板，可建多个视图；桌面端 12 列栅格可拖拽/缩放/避让，手机端单列并支持基本编辑；支持磁贴、实体列表、标题、按钮、摄像头 5 种卡片，覆盖全部 HA 实体域。
-- **权限**：\`haos.use\` 可打开页面、查看与控制实体；\`haos.manage\` 可编辑仪表板；默认都不授予，管理员始终可用。
-- **不做**：不读写 HA 自带的 Lovelace 仪表板配置；摄像头只走 HLS 实时流（无快照兜底、无 WebRTC/PTZ）；不上传图片图标（使用 MDI 图标，命名与 HA 的 \`mdi:\` 一致）。
-
-保存 \`haUrl\` / \`haToken\` 后立即按新配置重连，无需重启容器。`;
+- **连接方式**：每个用户与自己的 Home Assistant 建立独立 WebSocket 长连接（实时推送实体状态），所有控制请求与摄像头 HLS 实时流都由后端按当前用户令牌代理，令牌加密保存于服务端、不会下发到浏览器。
+- **权限**：能看到哪些实体、能控制哪些设备完全由该用户自己的 HA 令牌在 Home Assistant 中的权限决定；用户之间配置、实体快照、实时推送、仪表板互不影响。
+- **仪表板**：每人一份独立仪表板，可建多个视图；桌面端 12 列栅格可拖拽/缩放/避让，手机端单列并支持基本编辑；支持磁贴、实体列表、标题、按钮、摄像头 5 种卡片，覆盖全部 HA 实体域。
+- **不做**：不读写 HA 自带的 Lovelace 仪表板配置；摄像头只走 HLS 实时流（无快照兜底、无 WebRTC/PTZ）；不上传图片图标（使用 MDI 图标，命名与 HA 的 \`mdi:\` 一致）。`;
 
 const DOC_EN = `### HAOS (built-in smart home console)
-Fill in the Home Assistant URL and a long-lived access token under Plugins → HAOS; an **HAOS** entry then appears in the left menu (requires the \`haos.use\` permission granted by an admin).
+The **HAOS** entry is visible to every signed-in user without admin grants. On first open, enter your own Home Assistant URL and long-lived access token in **HA connection settings**.
 
-- **Connection**: the MusicFlow backend keeps a WebSocket connection to Home Assistant (real-time entity updates) and proxies all control requests and camera HLS streams; the token never reaches the browser.
-- **Dashboard**: one global dashboard with multiple views; desktop uses a 12-column grid with drag/resize/collision push, mobile falls back to a single column with basic editing; 5 card types (tile, entities, heading, button, camera) cover every HA entity domain.
-- **Permissions**: \`haos.use\` opens the page and controls entities; \`haos.manage\` edits the dashboard; both default to off and admins always have access.
-- **Not included**: reading/writing HA's own Lovelace dashboard config; camera snapshot fallback, WebRTC or PTZ; image icon upload (icons use MDI names matching HA's \`mdi:\`).
-
-Saving \`haUrl\` / \`haToken\` reconnects immediately with the new config without restarting the container.`;
+- **Connection**: each user maintains an independent WebSocket connection to their Home Assistant (real-time entity updates); all control requests and camera HLS streams are proxied with that user's token, which is encrypted on the server and never sent to the browser.
+- **Permissions**: visible entities and allowed controls are determined solely by the user's own token permissions in Home Assistant; configurations, snapshots, live pushes and dashboards are isolated per user.
+- **Dashboard**: an independent dashboard per user with multiple views; desktop uses a 12-column grid with drag/resize/collision push, mobile falls back to a single column with basic editing; 5 card types (tile, entities, heading, button, camera) cover every HA entity domain.
+- **Not included**: reading/writing HA's own Lovelace dashboard config; camera snapshot fallback, WebRTC or PTZ; image icon upload (icons use MDI names matching HA's \`mdi:\`).`;
 
 export const haosManifest: PluginManifest = {
   id: HAOS_PLUGIN_ID,
@@ -32,57 +28,16 @@ export const haosManifest: PluginManifest = {
   version: "1.0.0",
   type: "core",
   description:
-    "接入 Home Assistant：填写 HA 地址与长期访问令牌后，在 MusicFlow 内提供类似 Lovelace 的可编辑智能家居控制台（左侧菜单 HAOS 页面）。",
+    "接入 Home Assistant：每位用户在 HAOS 页面自行填写 HA 地址与长期访问令牌，在 MusicFlow 内获得独立的 Lovelace 风格智能家居控制台。",
   capabilities: ["haos"],
   defaultEnabled: true,
-  configSchema: [
-    {
-      key: "haUrl",
-      label: "Home Assistant 地址",
-      type: "url",
-      required: true,
-      default: "",
-      help:
-        "Home Assistant 的访问地址，例如 http://192.168.10.249:8123；支持 http/https/ws/wss，末尾斜杠会被自动忽略。只连接一个 HA 实例。",
-    },
-    {
-      key: "haToken",
-      label: "长期访问令牌",
-      type: "password",
-      required: true,
-      default: "",
-      help:
-        "Home Assistant「个人资料 → 安全 → 长期访问令牌」里创建的令牌。只保存在 MusicFlow 服务端，不会下发到浏览器；HA 断开后会自动重连。",
-    },
-    {
-      key: "haAllowSelfSigned",
-      label: "允许自签/无效 HTTPS 证书",
-      type: "switch",
-      default: false,
-      help: "仅当 HA 使用 https 且证书为自签/无效时打开；只影响本插件到 HA 的连接。",
-    },
-  ],
+  // 无全局配置面:连接设置由每个用户在 HAOS 页面自行填写,见 /v1/haos/config。
+  configSchema: [],
   i18n: {
     en: {
       name: "HAOS",
       description:
-        "Connect to Home Assistant: fill in the HA URL and a long-lived access token to get an editable Lovelace-style smart home dashboard inside MusicFlow (HAOS page in the left menu).",
-      fields: {
-        haUrl: {
-          label: "Home Assistant URL",
-          help:
-            "Home Assistant base URL, e.g. http://192.168.10.249:8123. Supports http/https/ws/wss; a trailing slash is ignored. Only one HA instance is supported.",
-        },
-        haToken: {
-          label: "Long-lived access token",
-          help:
-            "Create it in Home Assistant under Profile → Security → Long-lived access tokens. It is stored on the MusicFlow server only and never sent to the browser; the connection reconnects automatically.",
-        },
-        haAllowSelfSigned: {
-          label: "Allow self-signed/invalid HTTPS certificates",
-          help: "Turn on only when HA uses https with a self-signed/invalid certificate. Affects this plugin's connection to HA only.",
-        },
-      },
+        "Connect to Home Assistant: each user enters their own HA URL and long-lived access token to get an independent Lovelace-style smart home dashboard inside MusicFlow.",
       documentation: DOC_EN,
     },
   },

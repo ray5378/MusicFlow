@@ -155,6 +155,12 @@ export const useHaosStore = defineStore("haos", () => {
 
   const entityList = computed<HaEntity[]>(() => Object.values(entities.value));
 
+  /** 断开/清除当前用户 HA 配置时清空实体快照,避免残留上一个连接的实体。 */
+  function clearRuntimeState(): void {
+    entities.value = {};
+    areas.value = [];
+  }
+
   function applyStatus(raw: any): void {
     const prev = status.value;
     status.value = {
@@ -265,6 +271,7 @@ export const useHaosStore = defineStore("haos", () => {
     if (!msg || typeof msg !== "object") return;
     if (msg.type === "haos_status") {
       applyStatus(msg);
+      if (msg.configured === false) clearRuntimeState();
     } else if (msg.type === "haos_snapshot") {
       const map: Record<string, HaEntity> = {};
       for (const e of (msg as any).entities ?? []) {
@@ -449,6 +456,7 @@ export const useHaosStore = defineStore("haos", () => {
     connectSocket,
     disconnectSocket,
     applyStatus,
+    clearRuntimeState,
     updateDashboard,
     flushSave,
     retrySave,
