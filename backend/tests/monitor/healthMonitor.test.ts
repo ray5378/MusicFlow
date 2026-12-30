@@ -1,4 +1,4 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi, afterEach } from "vitest";
 import { MonitorEngine, type MonitorDeps, type MonitorHookView } from "../../src/services/monitor/healthMonitor.js";
 import { checkMaDevice } from "../../src/services/monitor/checkers/maDevice.js";
 import { defaultMonitorConfig } from "../../src/services/monitor/config.js";
@@ -478,5 +478,94 @@ describe("同项告警次数上限(maxAlerts)与冷却上限", () => {
   it("cooldownSec 支持配置到 1 天(86400),默认仍 300", () => {
     expect(defaultMonitorConfig().cooldownSec).toBe(300);
     expect(defaultMonitorConfig().maxAlerts).toBe(5);
+  });
+});
+
+
+describe("巡检定时器生命周期(防自复制堆泄漏回归)", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  function makeTimedEnv(opts: { intervalSec?: number; hooks?: MonitorHookView[] } = {}) {
+    let intervalSec = opts.intervalSec ?? 60;
+    const engine = new MonitorEngine({
+      now: () => 1_000_000,
+      graceMs: 0,
+      getConfig: () => ({ ...defaultMonitorConfig(), intervalSec }),
+      getHooks: () => opts.hooks || [],
+      getDevices: () => [],
+      getSourcePlugins: () => [{ id: "gmdl", name: "go-music-dl", impl: { health: async () => ({ status: "ok" }) } }],
+      getMediaSources: () => [],
+      getExpiredCredentials: () => [],
+      send: () => {},
+    });
+    return {
+      engine,
+      setIntervalSec: (n: number) => { intervalSec = n; },
+    };
+  }
+
+  it("start 后推进 10 个周期,定时器数量恒为 1 且每周期只触发一次", async () => {
+    vi.useFakeTimers();
+    const { engine } = makeTimedEnv({ intervalSec: 60 });
+    const spy = vi.spyOn(engine, "runCycle").mockResolvedValue(undefined);
+    engine.start();
+    expect(vi.getTimerCount()).toBe(1);
+    for (let i = 1; i <= 10; i++) {
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(vi.getTimerCount()).toBe(1);
+      expect(spy).toHaveBeenCalledTimes(i);
+    }
+    engine.stop();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("重复 start 不会叠加定时器;stop 后再 start 也仅有一个", async () => {
+    vi.useFakeTimers();
+    const { engine } = makeTimedEnv({ intervalSec: 60 });
+    const spy = vi.spyOn(engine, "runCycle").mockResolvedValue(undefined);
+    engine.start();
+    engine.start();
+    expect(vi.getTimerCount()).toBe(1);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(spy).toHaveBeenCalledTimes(1);
+    engine.stop();
+    expect(vi.getTimerCount()).toBe(0);
+    await vi.advanceTimersByTimeAsync(300_000);
+    expect(spy).toHaveBeenCalledTimes(1);
+    engine.start();
+    expect(vi.getTimerCount()).toBe(1);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(spy).toHaveBeenCalledTimes(2);
+    engine.stop();
+  });
+
+  it("热改 intervalSec 后仍只有一个定时器,并按新周期触发", async () => {
+    vi.useFakeTimers();
+    const { engine, setIntervalSec } = makeTimedEnv({ intervalSec: 60 });
+    const spy = vi.spyOn(engine, "runCycle").mockResolvedValue(undefined);
+    engine.start();
+    setIntervalSec(10);
+    await vi.advanceTimersByTimeAsync(60_000); // t=60s 触发,下一拍按新周期 10s 排期
+    expect(spy).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(30_000); // t=70/80/90s
+    expect(spy).toHaveBeenCalledTimes(4);
+    expect(vi.getTimerCount()).toBe(1);
+    engine.stop();
+  });
+
+  it("真实 runCycle 路径下周期触发正常且不堆积定时器", async () => {
+    vi.useFakeTimers();
+    const { engine } = makeTimedEnv({ intervalSec: 60, hooks: [hook("h1", ["source:gmdl"])] });
+    const spy = vi.spyOn(engine, "runCycle");
+    engine.start();
+    for (let i = 1; i <= 3; i++) {
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(vi.getTimerCount()).toBe(1);
+      expect(spy).toHaveBeenCalledTimes(i);
+    }
+    engine.stop();
+    expect(vi.getTimerCount()).toBe(0);
   });
 });

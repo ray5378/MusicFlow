@@ -231,19 +231,24 @@ export class MonitorEngine {
       });
     };
     // 启动后先等 1 个周期再首轮,给 MA 首轮同步留时间;intervalSec 变更热生效。
-    let intervalMs = this.getConfig().intervalSec * 1000;
-    const arm = () => {
-      const next = this.getConfig().intervalSec * 1000;
-      if (next !== intervalMs) { clearInterval(this.timer!); intervalMs = next; }
-      this.timer = setInterval(() => { arm(); tick(); }, intervalMs);
+    // 链式自调度:每轮回调先把 this.timer 置空(当前 timer 已触发),再重读配置挂下一个 timer。
+    // 任何时刻只允许存在 1 个 timer——禁止在回调里对旧 timer 未清理时直接 setInterval,
+    // 否则回调每触发一次定时器数就翻倍(1→2→4→…→2^n),约 20 分钟即可把 V8 堆撑爆。
+    const arm = (ms: number) => {
+      this.timer = setTimeout(() => {
+        this.timer = null;
+        arm(this.getConfig().intervalSec * 1000);
+        tick();
+      }, ms);
       this.timer.unref?.();
     };
-    arm();
+    const intervalMs = this.getConfig().intervalSec * 1000;
+    arm(intervalMs);
     log.info("[monitor] 巡检服务已启动", { intervalSec: intervalMs / 1000, graceMs: this.deps.graceMs ?? 90_000 });
   }
 
   stop(): void {
-    if (this.timer) { clearInterval(this.timer); this.timer = null; }
+    if (this.timer) { clearTimeout(this.timer); this.timer = null; }
   }
 
   private getConfig(): MonitorConfig {
