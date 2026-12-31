@@ -12,10 +12,10 @@
 // （240 升级时旧 core-prefetch 的判官字段会一次性迁移过去）。
 // DATA_DIR 隔离由 vitest 的 tests/setup.ts 统一负责（每文件独立 SQLite 库）。
 import { beforeAll, afterAll, afterEach, describe, expect, it, vi } from "vitest";
-import { initDatabase, sqlite } from "../../../src/db/index.js";
-import { invalidatePluginCatalog } from "../../../src/plugins/registry.js";
-import { CONTENT_JUDGE_PLUGIN_ID } from "../../../src/services/plugin/core/contentJudge.js";
-import { judgeBuffer } from "../../../src/services/contentJudge/judge.js";
+import { initDatabase, sqlite } from "../../src/db/index.js";
+import { invalidatePluginCatalog } from "../../src/plugins/registry.js";
+import { CONTENT_JUDGE_PLUGIN_ID } from "../../src/services/plugin/core/contentJudge.js";
+import { judgeBuffer } from "../../src/services/contentJudge/judge.js";
 
 /** 240 生产实例迁移后的实际值（minAudioKB=2048）。 */
 const JUDGE_SETTINGS_240 = JSON.stringify({

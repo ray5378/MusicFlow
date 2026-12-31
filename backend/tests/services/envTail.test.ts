@@ -11,6 +11,11 @@ import { getPlayHistoryRetentionDays } from "../../src/utils/env.js";
 
 const TOUCHED = ["TAIL_DOTENV_A", "TAIL_DOTENV_QUOTED", "TAIL_DOTENV_EXISTING", "PLAY_HISTORY_RETENTION_DAYS"];
 
+// vitest setup（initDatabase → getJwtSecret）会触发 loadDotEnv，把开发机真实
+// backend/.env 的值（如 PLAY_HISTORY_RETENTION_DAYS=180）灌进 process.env；
+// 不清掉会让「文件值生效」「回落默认」两类断言全部读到泄漏值。
+for (const k of TOUCHED) delete process.env[k];
+
 afterEach(() => {
   for (const k of TOUCHED) delete process.env[k];
   vi.restoreAllMocks();
@@ -69,11 +74,20 @@ describe("getPlayHistoryRetentionDays", () => {
   });
 
   it("未配置 / 非法 / 负数 → 回落默认 3", () => {
-    delete process.env.PLAY_HISTORY_RETENTION_DAYS;
-    expect(getPlayHistoryRetentionDays()).toBe(3);
-    process.env.PLAY_HISTORY_RETENTION_DAYS = "abc";
-    expect(getPlayHistoryRetentionDays()).toBe(3);
-    process.env.PLAY_HISTORY_RETENTION_DAYS = "-1";
-    expect(getPlayHistoryRetentionDays()).toBe(3);
+    // mock cwd 到空临时目录：开发机真实 backend/.env 会被 loadDotEnv 回读，
+    // 「未配置」分支必须与真实 .env 隔离。
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "env-tail-default-"));
+    const cwdSpy = vi.spyOn(process, "cwd").mockReturnValue(dir);
+    try {
+      delete process.env.PLAY_HISTORY_RETENTION_DAYS;
+      expect(getPlayHistoryRetentionDays()).toBe(3);
+      process.env.PLAY_HISTORY_RETENTION_DAYS = "abc";
+      expect(getPlayHistoryRetentionDays()).toBe(3);
+      process.env.PLAY_HISTORY_RETENTION_DAYS = "-1";
+      expect(getPlayHistoryRetentionDays()).toBe(3);
+    } finally {
+      cwdSpy.mockRestore();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

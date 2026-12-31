@@ -164,7 +164,8 @@ export function finalizeFile(opts: FinalizeOptions): FinalizeResult {
     return {
       action: rc.action,
       finalPath,
-      relativePath: path.relative(destRoot, finalPath),
+      // 与 buildRelativePath 同口径：相对路径统一正斜杠（Windows path.relative 给反斜杠）。
+      relativePath: path.relative(destRoot, finalPath).replace(/\\/g, "/"),
       reusedExisting: true,
       warnings,
     };
@@ -202,7 +203,8 @@ export function finalizeFile(opts: FinalizeOptions): FinalizeResult {
   return {
     action: "write",
     finalPath,
-    relativePath: path.relative(destRoot, finalPath),
+    // 与 buildRelativePath 同口径：相对路径统一正斜杠（Windows path.relative 给反斜杠）。
+    relativePath: path.relative(destRoot, finalPath).replace(/\\/g, "/"),
     warnings,
   };
 }

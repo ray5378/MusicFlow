@@ -29,7 +29,7 @@
 //   - ffmpeg 二进制一律走 `resolveFfmpeg()`（支持 FFMPEG_PATH 注入，便于测试隔离）。
 import { spawn } from "node:child_process";
 import { existsSync, renameSync, rmSync, statSync } from "node:fs";
-import { basename, dirname, extname, join } from "node:path";
+import { basename, dirname, extname } from "node:path";
 import { createLogger } from "../../utils/logger.js";
 import { resolveFfmpeg } from "../transcode.js";
 import { DEFAULT_TARGET_LUFS, clampTargetLufs } from "../audio/normalization.js";
@@ -121,7 +121,12 @@ export function tmpPathFor(target: string, marker: string): string {
   const b = basename(target);
   const ext = extname(b);
   const stem = ext ? b.slice(0, b.length - ext.length) : b;
-  return join(dirname(target), `${stem}.${marker}${ext}`);
+  const dir = dirname(target);
+  if (!dir) return `${stem}.${marker}${ext}`;
+  // 保留输入路径的分隔符风格：纯反斜杠（Windows 原生）沿用 `\`，其余按 `/`。
+  // 避免 join 在 Windows 上把 `/` 输入统一改成 `\`（纯函数单测锁定两种形态）。
+  const sep = dir.includes("\\") && !dir.includes("/") ? "\\" : "/";
+  return dir.endsWith(sep) ? `${dir}${stem}.${marker}${ext}` : `${dir}${sep}${stem}.${marker}${ext}`;
 }
 
 /** loudnorm 第一遍实测到的完整报告（两遍 linear 模式需要全部五值）。 */

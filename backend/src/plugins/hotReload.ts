@@ -6,7 +6,7 @@
 // the manifest, and reseeds the DB row. So editing a plugin file + saving is
 // picked up within a second. A debounce coalesces editor save storms.
 
-import fs from "fs";
+import fs, { statSync } from "fs";
 import path from "path";
 import { getDataDir } from "../utils/env.js";
 import { discoverExternalPlugins, PLUGIN_FILES_DIR } from "./discovery.js";
@@ -108,17 +108,30 @@ export function startPluginHotReload(rootOverride?: string): void {
     // recursive: true is supported on Node >=16 (macOS/Windows) and Linux.
     watcher = fs.watch(root, { recursive: true }, (_event, filename) => {
       if (!filename) return;
+      const f = String(filename);
       // 仅 regression 测试用:临时短路 files/ 过滤,证明该守卫确有判别力
       // (生产恒为 false,见 tests/plugins/pluginHotReloadFiles.test.ts)。
       const filterDisabled = process.env.MF_HOTRELOAD_NO_FILES_FILTER === "1";
-      if (!filterDisabled && isPluginPrivateWrite(root, String(filename))) {
-        log.debug(`[PLUGIN-HOTRELOAD] 忽略插件运行期写入(非代码变更): ${String(filename)}`);
+      if (!filterDisabled && isPluginPrivateWrite(root, f)) {
+        log.debug(`[PLUGIN-HOTRELOAD] 忽略插件运行期写入(非代码变更): ${f}`);
         return;
       }
+      // Windows 递归 watch 会对**深层文件变更**额外冒出祖先目录的 change 事件
+      // (写 <id>/files/cache/x.js 也报一条 change <id>,绕过 files/ 过滤)。
+      // 目录 change 是冗余信号(深层文件有自己的事件);目录 rename(新插件经
+      // 移动/改名落位)必须保留。故仅忽略「change 且确为目录」的事件。
+      if (_event === "change") {
+        const abs = path.isAbsolute(f) ? f : path.join(root, f);
+        try {
+          if (statSync(abs).isDirectory()) return;
+        } catch {
+          /* ENOENT(已删除):不拦截,交由伴随的 rename 事件调度 */
+        }
+      }
       // 忽略隐藏/暂存路径(.install-* 安装暂存目录等),收集变更的插件目录 id 做增量重载。
-      const id = pluginIdFromWatchEvent(root, String(filename));
+      const id = pluginIdFromWatchEvent(root, f);
       if (!id) {
-        log.debug(`[PLUGIN-HOTRELOAD] 忽略隐藏/暂存路径事件: ${String(filename)}`);
+        log.debug(`[PLUGIN-HOTRELOAD] 忽略隐藏/暂存路径事件: ${f}`);
         return;
       }
       pendingIds.add(id);

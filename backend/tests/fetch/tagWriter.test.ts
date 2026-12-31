@@ -235,8 +235,11 @@ describe("tagWriter 补充分支", () => {
   });
 
   it("tmpPathFor：标记插在扩展名之前；无扩展名时直接后缀", () => {
-    expect(tmpPathFor("/a/b/c.mp3", "tagtmp")).toBe(join("/a/b", "c.tagtmp.mp3"));
-    expect(tmpPathFor("/a/b/noext", "tagtmp")).toBe(join("/a/b", "noext.tagtmp"));
+    // 与 transcode.tmpPathFor 同口径（两处实现保持一致）：保留输入路径的分隔符风格，
+    // 不经 join 统一成平台分隔符（Windows 上 `/` 输入不再被改写成 `\`）。
+    expect(tmpPathFor("/a/b/c.mp3", "tagtmp")).toBe("/a/b/c.tagtmp.mp3");
+    expect(tmpPathFor("/a/b/noext", "tagtmp")).toBe("/a/b/noext.tagtmp");
+    expect(tmpPathFor("\\a\\b\\c.mp3", "tagtmp")).toBe("\\a\\b\\c.tagtmp.mp3");
   });
 
   it("containerOf：按扩展名归一化容器名", () => {

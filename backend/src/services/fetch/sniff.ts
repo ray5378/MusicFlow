@@ -32,6 +32,13 @@ export interface SniffResult {
 
 /** 只读头部若干字节（不加载整个文件）。 */
 export function readHead(file: string, n: number): Buffer {
+  // Windows 上 openSync(目录,'r') 不抛错且 readSync 返回 0 字节，会把「读头失败」
+  // 伪装成「空文件」走 SOURCE_INVALID；这里显式拒绝目录，统一走异常分支。
+  if (statSync(file).isDirectory()) {
+    const e = new Error(`EISDIR: illegal operation on a directory, read: ${file}`) as NodeJS.ErrnoException;
+    e.code = "EISDIR";
+    throw e;
+  }
   const fd = openSync(file, "r");
   try {
     const size = statSync(file).size;

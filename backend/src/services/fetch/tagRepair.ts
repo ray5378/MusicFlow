@@ -326,10 +326,18 @@ function escapeLike(s: string): string {
   return s.replace(/[\\%_]/g, "\\$&");
 }
 
+/** Windows 路径分隔符归一化：统一按 `/` 做根前缀比较（mkdtempSync / 用户配置
+ *  在 Windows 上给的是反斜杠路径，原样 startsWith(root + "/") 永远不匹配）。 */
+function normSep(p: string): string {
+  return p.replace(/\\/g, "/");
+}
+
 /** 去掉被其它根包含的根（如 losslessRoot 在 downloadRoot 之下时只保留外层），
  *  保证「落在任一根内」的并集计数不重复。 */
 function dedupeRoots(roots: string[]): string[] {
-  const norm = roots.map((r) => (r.length > 1 && r.endsWith("/") ? r.slice(0, -1) : r)).filter(Boolean);
+  const norm = roots
+    .map((r) => normSep(r.length > 1 && r.endsWith("/") ? r.slice(0, -1) : r))
+    .filter(Boolean);
   norm.sort((a, b) => a.length - b.length);
   const kept: string[] = [];
   for (const r of norm) {
@@ -354,7 +362,8 @@ function countLocalInRoots(cfg: FetchConfig): number {
     const row = sqlite
       .prepare(
         "SELECT COUNT(*) AS n FROM (" +
-          "SELECT substr(path, instr(substr(path, 3), ':') + 3) AS fs FROM songs WHERE path >= 'l:' AND path < 'l;'" +
+          // Windows 存的是反斜杠路径：SQL 内先归一化成 `/` 再做根前缀 LIKE。
+          "SELECT replace(substr(path, instr(substr(path, 3), ':') + 3), '\\', '/') AS fs FROM songs WHERE path >= 'l:' AND path < 'l;'" +
           ") WHERE " +
           clauses.join(" OR "),
       )
@@ -620,8 +629,9 @@ export function fsPathOf(songPath: string): string | null {
 
 /** 该歌的 fsPath 是否落在两个下载目录之一（范围硬门禁）。 */
 function inDownloadRoots(fsPath: string, cfg: FetchConfig): boolean {
-  const roots = [cfg.downloadRoot, cfg.losslessRoot].filter(Boolean) as string[];
-  return roots.some((root) => fsPath === root || fsPath.startsWith(root.endsWith("/") ? root : root + "/"));
+  const roots = [cfg.downloadRoot, cfg.losslessRoot].filter(Boolean).map(normSep) as string[];
+  const p = normSep(fsPath);
+  return roots.some((root) => p === root || p.startsWith(root.endsWith("/") ? root : root + "/"));
 }
 
 /** 按用户选择的范围取要扫描的下载目录（download=仅下载根 / lossless=仅无损根 / both=两者）。 */
@@ -635,9 +645,11 @@ function rootsForScope(cfg: FetchConfig, scope: TagRepairScope): string[] {
 
 /** 该歌的 fsPath 是否落在指定范围内的下载目录（范围硬门禁）。 */
 function inScopeRoots(fsPath: string, cfg: FetchConfig, scope: TagRepairScope): boolean {
-  return rootsForScope(cfg, scope).some(
-    (root) => fsPath === root || fsPath.startsWith(root.endsWith("/") ? root : root + "/"),
-  );
+  const p = normSep(fsPath);
+  return rootsForScope(cfg, scope).some((root) => {
+    const r = normSep(root);
+    return p === r || p.startsWith(r.endsWith("/") ? r : r + "/");
+  });
 }
 
 // ---------------------------------------------------------------------------
