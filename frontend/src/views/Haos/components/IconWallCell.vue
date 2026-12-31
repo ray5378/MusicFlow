@@ -115,15 +115,19 @@ const cellStyle = computed<Record<string, string>>(() => {
     accent = COLOR_TOKENS[color] ?? (/^#[0-9a-fA-F]{6}$/.test(color) ? color : "var(--fnos-yellow)");
   }
   const neutral = color === "none";
+  // 开启态样式对齐效果图：accent 实底整卡填充，图标与文字用 onAccent（白），
+  // 与实体开关语义一致——「亮了就是亮了」；关闭态保持白底黑字。
+  const onAccent = active.value && !neutral;
+  const onAccentColor = "var(--fnos-text-on-accent)";
   return {
     "--cell-icon-height": `${iconHeight.value}px`,
-    "--cell-accent": active.value && !neutral ? accent : neutral ? "var(--fnos-text-secondary)" : "var(--fnos-text-primary)",
-    "--cell-active-color": accent,
+    "--cell-accent": onAccent ? onAccentColor : neutral ? "var(--fnos-text-secondary)" : "var(--fnos-text-primary)",
+    "--cell-active-color": onAccent ? onAccentColor : accent,
     // 状态为开时整卡随强调色变化:背景、边框、图标与文字同源
-    "--cell-active-bg": neutral ? "var(--mf-surface-2)" : `color-mix(in srgb, ${accent} 18%, var(--mf-surface-2))`,
-    "--cell-active-bg-hover": neutral ? "var(--mf-fill-3)" : `color-mix(in srgb, ${accent} 26%, var(--mf-fill-3))`,
-    "--cell-active-border": neutral ? "var(--mf-border-1)" : `color-mix(in srgb, ${accent} 55%, var(--mf-border-1))`,
-    "--cell-active-text": neutral ? "var(--fnos-text-primary)" : accent,
+    "--cell-active-bg": neutral ? "var(--mf-surface-2)" : accent,
+    "--cell-active-bg-hover": neutral ? "var(--mf-fill-3)" : `color-mix(in srgb, ${accent} 86%, #000)`,
+    "--cell-active-border": neutral ? "var(--mf-border-1)" : accent,
+    "--cell-active-text": onAccent ? onAccentColor : accent,
   };
 });
 
