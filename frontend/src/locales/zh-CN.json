@@ -422,7 +422,8 @@
     "toolbar": {
       "untitledView": "未命名视图",
       "viewSettings": "视图设置",
-      "addCard": "添加卡片"
+      "addCard": "添加卡片",
+      "more": "更多"
     },
     "cards": {
       "tile": "磁贴",

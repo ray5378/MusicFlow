@@ -108,20 +108,29 @@
             <span>{{ saveLabel }}</span>
           </button>
 
-          <el-button v-if="store.editing && activeView" size="small" @click="addSection">
-            <MfIcon name="Plus" :size="13" />
-            {{ t("haos.wall.addSection") }}
-          </el-button>
-
-          <el-button v-if="store.editing && activeView" size="small" @click="openViewSettings">
-            <MfIcon name="Settings" :size="13" />
-            {{ t("haos.toolbar.viewSettings") }}
-          </el-button>
-
-          <el-button v-if="store.editing" size="small" type="primary" @click="openAddCardDialog">
-            <MfIcon name="Plus" :size="13" />
-            {{ t("haos.toolbar.addCard") }}
-          </el-button>
+          <!-- 编辑操作收进「更多」菜单(对齐 Flutter 客户端):与页签同行,不换行 -->
+          <el-dropdown v-if="store.editing" trigger="click" @command="onMoreCommand">
+            <el-button size="small">
+              <MfIcon name="MoreHorizontal" :size="13" />
+              {{ t("haos.toolbar.more") }}
+            </el-button>
+            <template #dropdown>
+              <el-dropdown-menu>
+                <el-dropdown-item command="addSection" :disabled="!activeView">
+                  <MfIcon name="Plus" :size="13" />
+                  {{ t("haos.wall.addSection") }}
+                </el-dropdown-item>
+                <el-dropdown-item command="viewSettings" :disabled="!activeView">
+                  <MfIcon name="Settings" :size="13" />
+                  {{ t("haos.toolbar.viewSettings") }}
+                </el-dropdown-item>
+                <el-dropdown-item command="addCard" divided>
+                  <MfIcon name="Plus" :size="13" />
+                  {{ t("haos.toolbar.addCard") }}
+                </el-dropdown-item>
+              </el-dropdown-menu>
+            </template>
+          </el-dropdown>
         </div>
       </div>
 
@@ -455,6 +464,13 @@ function openViewSettings(): void {
   viewDraftName.value = v?.title ?? "";
   viewDraftColumns.value = typeof v?.columns === "number" ? v.columns : 0;
   viewDialogOpen.value = true;
+}
+
+/** 工具栏「更多」菜单(编辑态):添加分区 / 视图设置 / 添加卡片。 */
+function onMoreCommand(cmd: string): void {
+  if (cmd === "addSection") addSection();
+  else if (cmd === "viewSettings") openViewSettings();
+  else if (cmd === "addCard") openAddCardDialog();
 }
 
 function saveViewName(): void {
@@ -858,7 +874,9 @@ onBeforeUnmount(() => {
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  flex-wrap: wrap;
+  /* 页签行单行布局(对齐 Flutter 客户端):右侧轻操作组内联,不换行;
+     页签过多时由 .haos-tabs 横向滚动消化 */
+  flex-wrap: nowrap;
   margin-bottom: 14px;
   padding-bottom: 10px;
   border-bottom: 1px solid var(--mf-border-1);
@@ -912,7 +930,10 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   gap: 8px;
-  flex-wrap: wrap;
+  /* 轻操作组(保存状态 + 更多)保持单行,窄屏下不换行 */
+  flex: 0 0 auto;
+  flex-wrap: nowrap;
+  white-space: nowrap;
 }
 .haos-save {
   display: inline-flex;
@@ -997,15 +1018,9 @@ onBeforeUnmount(() => {
   .haos-header .page-title h2 {
     font-size: 24px;
   }
-  .haos-toolbar {
-    align-items: flex-start;
-  }
+  /* 工具栏保持单行(对齐 Flutter 客户端):页签横向滚动,右侧更多按钮内联 */
   .haos-tabs {
-    flex: 1 1 100%;
-  }
-  .haos-toolbar__right {
-    width: 100%;
-    justify-content: flex-start;
+    flex: 1 1 auto;
   }
 }
 </style>
