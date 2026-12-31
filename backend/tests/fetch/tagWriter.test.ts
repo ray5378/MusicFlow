@@ -239,7 +239,13 @@ describe("tagWriter 补充分支", () => {
     // 不经 join 统一成平台分隔符（Windows 上 `/` 输入不再被改写成 `\`）。
     expect(tmpPathFor("/a/b/c.mp3", "tagtmp")).toBe("/a/b/c.tagtmp.mp3");
     expect(tmpPathFor("/a/b/noext", "tagtmp")).toBe("/a/b/noext.tagtmp");
-    expect(tmpPathFor("\\a\\b\\c.mp3", "tagtmp")).toBe("\\a\\b\\c.tagtmp.mp3");
+    // 反斜杠输入保留 `\` 仅在 Windows 上成立：POSIX 里 `\` 不是分隔符，
+    // dirname("\\a\\b\\c.mp3") 得 "."，输出会带 `./` 前缀——按平台分别锁定。
+    if (process.platform === "win32") {
+      expect(tmpPathFor("\\a\\b\\c.mp3", "tagtmp")).toBe("\\a\\b\\c.tagtmp.mp3");
+    } else {
+      expect(tmpPathFor("\\a\\b\\c.mp3", "tagtmp")).toBe("./\\a\\b\\c.tagtmp.mp3");
+    }
   });
 
   it("containerOf：按扩展名归一化容器名", () => {
