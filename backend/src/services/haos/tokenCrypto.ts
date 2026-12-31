@@ -1,15 +1,16 @@
 // ==================== HAOS 用户令牌加密存储 ====================
-// 令牌只落库密文(AES-256-GCM),密钥由现有 JWT_SECRET 派生,不引入新依赖。
-// 任何响应体/日志都不输出令牌明文;密钥轮换会使旧密文失效,对应用户需重填令牌。
+// 令牌只落库密文(AES-256-GCM),密钥由数据加密主密钥(PASS_ENC_KEY,未配置回退 JWT_SECRET)派生,
+// 与 JWT 签名密钥分离(2027-01-01 安全加固)。
+// 任何响应体/日志都不输出令牌明文;密钥轮换会使旧密文失效(部署时用迁移脚本重加密),否则需重填令牌。
 import crypto from "node:crypto";
-import { getJwtSecret } from "../../utils/env.js";
+import { getPassEncKey } from "../../utils/env.js";
 
 const PREFIX = "enc:v1:";
 const IV_LEN = 12;
 const TAG_LEN = 16;
 
 function deriveKey(): Buffer {
-  return crypto.createHash("sha256").update(`mf-haos-token:${getJwtSecret()}`).digest();
+  return crypto.createHash("sha256").update(`mf-haos-token:${getPassEncKey()}`).digest();
 }
 
 /** 加密长期访问令牌;空串返回空串(表示未设置)。 */

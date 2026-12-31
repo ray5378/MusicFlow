@@ -25,7 +25,12 @@ export const REST_AUTH_EXEMPT_MARKERS = [
   "/smbstream/",
 ] as const;
 
-/** `/rest/*` 全局鉴权是否对该请求路径放行。入参是 `c.req.path`(含 `/rest` 前缀)。 */
+// 匹配口径(2027-01-01 安全加固):由 `includes` 收紧为「/rest + marker 前缀」。
+// 旧写法任何包含 `/membuf/` 的路径都会放行(如 `/rest/foo/membuf/x`);
+// 现在只认 `/rest` 之后紧跟白名单前缀的路径(忽略查询串),其余一律走鉴权。
 export function isRestAuthExemptPath(path: string): boolean {
-  return REST_AUTH_EXEMPT_MARKERS.some((marker) => path.includes(marker));
+  const p = String(path || "").split("?")[0];
+  if (!p.startsWith("/rest/")) return false;
+  const rest = p.slice("/rest".length);
+  return REST_AUTH_EXEMPT_MARKERS.some((marker) => rest.startsWith(marker));
 }

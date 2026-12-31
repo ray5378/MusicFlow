@@ -281,14 +281,9 @@ export const useHaosStore = defineStore("haos", () => {
   // ---------- WebSocket ----------
   function wsUrl(): string {
     const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
-    const token = (() => {
-      try {
-        return localStorage.getItem("token") || "";
-      } catch {
-        return "";
-      }
-    })();
-    return `${proto}//${window.location.host}/ws/haos?token=${encodeURIComponent(token)}`;
+    // 会话凭据由同源 HttpOnly cookie 随 upgrade 请求自动携带(2027-01-01);
+    // 浏览器 WebSocket 无法设置请求头,URL 也不再暴露 token。
+    return `${proto}//${window.location.host}/ws/haos`;
   }
 
   function handleWsMessage(msg: HaosWsMessage): void {

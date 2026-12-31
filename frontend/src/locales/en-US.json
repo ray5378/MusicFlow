@@ -57,7 +57,7 @@
       "newPlaceholder": "Enter new password",
       "confirmPlaceholder": "Enter the new password again",
       "submit": "Change password",
-      "minLen": "Password must be at least 6 characters",
+      "minLen": "Password must be at least 8 characters",
       "mismatch": "The two passwords do not match",
       "changed": "Password changed",
       "failed": "Change failed"
@@ -1493,7 +1493,9 @@
           "player": "Player",
           "system": "System"
         }
-      }
+      },
+      "oldPassword": "Current Password",
+      "enterOldPassword": "Please enter your current password"
     },
     "wish": {
       "album": "Album",

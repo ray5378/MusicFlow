@@ -3,23 +3,31 @@
 > 适用于 **v5.1.x（当前主线，本次校对基线 v5.1.27）**。三套接口面：
 > - **原生 API**：`/rest/api/v1/*`（内部 REST 别名，前端与 HA 集成使用；`/api/v1/*` 经 Navidrome 兼容层同样可达）
 > - **OpenSubsonic**：`/rest/*`（51 个端点，第三方 Subsonic 客户端）
-> - **WebSocket**：`/ws?token=`
+> - **WebSocket**：`/ws?token=`（或同源 `mf_token` Cookie）
 >
 > 基址：`http://<host>:46400`（addon 为 HA 地址 46400 端口）。
 
 ## 1. 鉴权
 
-`middleware/auth.ts` 统一支持（JWT 两种 + OpenSubsonic 两种 + token 参数，任选其一；长期 API Key 已于 2027-01-01 移除）：
+`middleware/auth.ts` 统一支持（Cookie 会话 + JWT + OpenSubsonic + token 参数，任选其一；长期 API Key 已于 2027-01-01 移除，旧版 u/t/s 的 valid1 口径 `md5(密码+盐)` 也已移除，仅保留 `md5(md5(密码)+盐)`）：
 
 | 方式 | 头/参数 | 适用 |
 |---|---|---|
-| Bearer JWT | `Authorization: Bearer <token>` | 登录后 24h 有效，前端/脚本 |
-| OpenSubsonic u/t/s | `?u=&t=&s=`（`t=md5(密码+盐)`） | Subsonic 客户端 |
+| Cookie 会话 | `Cookie: mf_token=<JWT>`（登录响应自动 `Set-Cookie`；`HttpOnly; SameSite=Lax`，HTTPS 下带 `Secure`） | Web 前端同源请求 |
+| Bearer JWT | `Authorization: Bearer <token>` | 登录后 24h 有效，脚本 / 集成 / Flutter 客户端 |
+| X-ND-Authorization | `X-ND-Authorization: Bearer <token>` | 兼容旧客户端与代理 |
+| OpenSubsonic u/t/s | `?u=&t=&s=`（`t=md5(md5(密码)+盐)`） | Subsonic 客户端 |
 | OpenSubsonic u/p | `?u=&p=enc:<base64>` | Subsonic 客户端 |
-| token 参数 | `?token=<jwt>` | WS 与代理兜底 |
+| token 参数 | `?token=<jwt>`（会话 token 任意路径；`typ:"media"` 票据仅 `/rest/stream`、`/rest/download`、`/rest/getCoverArt`、`/rest/getAvatar`、`/rest/getLyrics`） | WS / 封面与流媒体 URL |
+| 媒体票据 | `POST /rest/api/v1/auth/media-ticket`（需已登录）→ `{ ticket, expiresIn }`（1h） | 封面 / 播放流 URL 的短期票据 |
 
-登录：`POST /rest/api/v1/auth/login`（body `{ username, password }`）→ `{ token }`。
-首次启动自动创建 `admin / admin`（登录后强制改密）。
+登录：`POST /rest/api/v1/auth/login`（body `{ username, password }`）→ `{ id, username, isAdmin, permissions, rendererGrants, mustChangePassword, token }`，并同时下发 `Set-Cookie: mf_token=...`（不再返回 `subsonicToken` / `subsonicSalt`）。
+- Cookie 会话访问 JSON API（`/rest/api/*`、`/api/*`）时写请求需带 `X-MF-Requested-With: web`；OpenSubsonic 变更类端点不接受 Cookie，只接受 GET/HEAD 读请求。
+- 登录失败限流：单账号 5 次失败锁定 15 分钟，单 IP 30 次失败锁定 15 分钟（统计窗口 5 分钟）；被限流返回 401 并带 `Retry-After` 头。
+- 密码强度：至少 8 位，禁止重复字符与常见弱口令（建号、改密均校验）；自助改密需在 body 带 `oldPassword`，成功后 `token_version` 递增使旧 JWT 全部失效，并返回新 token（同时刷新 Cookie）。
+- `mustChangePassword=1` 的用户仅可访问 `GET /rest/api/v1/users/me`、`PUT /rest/api/v1/users/:id/password`、登录与登出，其余请求返回 403 `{ success:false, code:"MUST_CHANGE_PASSWORD", error:"Password change required" }`。
+- 所有响应附带安全头：`X-Content-Type-Options: nosniff`、`X-Frame-Options: SAMEORIGIN`、`Referrer-Policy: no-referrer`、`Strict-Transport-Security`。
+- 首次启动自动创建 `admin / admin`（登录后强制改密）。
 
 > 管理端点额外要求 `adminMiddleware`（isAdmin）。普通用户端点走 `authMiddleware`。
 
@@ -31,6 +39,8 @@
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | POST | `/auth/login` | 登录（见上；实际挂载 `/rest/api/v1/auth/login`） |
+| POST | `/auth/logout` | 登出（清除 `mf_token` Cookie） |
+| POST | `/auth/media-ticket` | 签发 1h 媒体票据 `{ ticket, expiresIn }`（需已登录） |
 | GET | `/users/me` | 当前用户信息（卡片直连用） |
 | GET/POST | `/users`、`/users/:id`、`PUT /users/:id/password`、`PUT /users/:id/username` | 用户管理（admin） |
 
@@ -145,17 +155,17 @@
 
 > 完整端点枚举见源码 `routes/rest/index.ts` 与 OpenSubsonic 规范。测试：`backend/tests/rest/opensubsonic.test.ts`。
 
-## 4. WebSocket（`/ws?token=`）
+## 4. WebSocket（`/ws?token=` 或 Cookie）
 
-- 连接：`ws://<host>:46400/ws?token=<jwt或apiKey>`；
+- 连接：`ws://<host>:46400/ws?token=<jwt>`；浏览器同源可自动携带 `mf_token` Cookie（优先 query token）；
 - 服务端推送播放状态事件（播放中曲目、进度、队列、设备/组变化），前端与 HA 集成订阅；
-- 认证同 REST（Bearer/API Key 均可放 token 参数）。
+- 仅接受 `typ:"session"` 的会话 JWT，校验账号启用状态与 `token_version`；媒体票据（`typ:"media"`）不可用于 WS。
 
 ## 5. 其他端点
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| GET | `/ping` | 存活（`{ status:"ok", version, commit }`） |
+| GET | `/ping` | 存活（`{ status:"ok", version }`；不再暴露 commit） |
 | GET | `/rest/ping` | OpenSubsonic 存活 |
 | POST | `/webhooks/flows/:token` | 场景流 webhook |
 | POST | `/webhook/player` | 播放 webhook |
@@ -174,7 +184,11 @@ curl -s http://host:46400/rest/api/v1/albums -H "Authorization: Bearer $TOKEN"
 # 播放器状态(注意 {peers:[]} 包裹)
 curl -s http://host:46400/rest/api/v1/peers -H "Authorization: Bearer $TOKEN"
 
-# OpenSubsonic 搜索(u/t/s)
-T=$(python -c "import hashlib;print(hashlib.md5(b'admin' + b'mysalt').hexdigest())")
+# 媒体票据(封面/播放流 URL 用)
+TICKET=$(curl -s -X POST http://host:46400/rest/api/v1/auth/media-ticket -H "Authorization: Bearer $TOKEN" | python -c "import json,sys;print(json.load(sys.stdin)['ticket'])")
+curl -s "http://host:46400/rest/getCoverArt?id=<coverId>&token=$TICKET"
+
+# OpenSubsonic 搜索(u/t/s：t = md5(md5(密码) + salt))
+T=$(python -c "import hashlib;print(hashlib.md5(hashlib.md5(b'admin').hexdigest().encode() + b'mysalt').hexdigest())")
 curl -s "http://host:46400/rest/search2?u=admin&t=$T&s=mysalt&query=周杰伦"
 ```

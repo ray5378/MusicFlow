@@ -1,12 +1,16 @@
 import { Context, Next } from "hono";
-import jwt from "jsonwebtoken";
 import md5 from "md5";
 import { db } from "../db/index.js";
 import { users } from "../db/schema.js";
 import { eq } from "drizzle-orm";
 import { decryptPassword } from "../db/index.js";
-import { getJwtSecret } from "../utils/env.js";
+import { verifyJwt, safeEqual } from "../utils/auth.js";
 import { createLogger } from "../utils/logger.js";
+import {
+  checkAuthBlocked,
+  recordAuthFailure,
+  getClientIp,
+} from "./authRateLimit.js";
 
 export const log = createLogger("auth");
 // 细粒度权限判定中间件与判定函数,集中放在 services/access.ts,这里只做转发
@@ -17,20 +21,32 @@ export interface AuthUser {
   id: string;
   username: string;
   isAdmin: boolean;
+  /** 是否强制改密(服务端强制:为 true 时除改密/me/登出外一律 403)。 */
+  mustChangePassword: boolean;
+  /** users.token_version:签发 JWT 时写入 tv,校验时与库/缓存比对实现吊销。 */
+  tokenVersion: number;
 }
+
+/** 认证来源:仅用于审计/调试(c.set("authMethod", ...))。 */
+export type AuthMethod = "bearer" | "cookie" | "nd-header" | "subsonic" | "legacy" | "basic" | "query-token" | "media-ticket";
 
 declare module "hono" {
   interface ContextVariableMap {
     user: AuthUser;
     mergedParams?: Record<string, any>;
+    authMethod?: AuthMethod;
   }
 }
 
+/** 会话 Cookie 名:HttpOnly,由服务端登录接口下发;封面/流媒体 <img>/<audio> 靠它鉴权。 */
+export const AUTH_COOKIE_NAME = "mf_token";
+const AUTH_COOKIE_MAX_AGE = 24 * 60 * 60; // 与 JWT 24h 对齐
+
 // ==================== 鉴权缓存(避免每请求查库) ====================
-// 用户缓存: userId → AuthUser + isActive,短 TTL(60s),替代 JWT 每请求查库。
+// 用户缓存: userId → AuthUser + isActive + tokenVersion,短 TTL(60s),替代 JWT 每请求查库。
 // 失效: 用户管理写操作后调用 invalidateAuthCaches()(见 api/index.ts 各端点)。
 const USER_CACHE_TTL_MS = 60_000;
-const userCache = new Map<string, { user: AuthUser; isActive: boolean; at: number }>();
+const userCache = new Map<string, { user: AuthUser; isActive: boolean; tokenVersion: number; at: number }>();
 
 // 用户缓存 TTL 清扫:TTL 只在读取时惰性校验,不扫的话被删/改名过的用户会一直
 // 留在 map 里(users 行数少,影响极小,但保持有界)。
@@ -51,8 +67,17 @@ export function invalidateAuthCaches(): void {
  *  同一用户 1 小时最多写一次 DB;写失败绝不阻断认证;不缓存失败(下小时还能重试)。 */
 const LAST_ACTIVE_UPDATE_MS = 60 * 60 * 1000;
 const lastActiveStamp = new Map<string, number>();
-function authSuccess(c: Context, user: AuthUser, next: Next): Promise<void> | void {
+function authSuccess(c: Context, user: AuthUser, method: AuthMethod, next: Next): Promise<any> | any {
   c.set("user", user);
+  c.set("authMethod", method);
+  // 服务端强制改密(M7):must_change_password=1 时只放行改密、/users/me、登出。
+  // 以前该标志只由前端提示,直接调接口可绕过。
+  if (user.mustChangePassword && !isMustChangeAllowedPath(c.req.path)) {
+    return c.json(
+      { success: false, code: "MUST_CHANGE_PASSWORD", error: "Password change required" },
+      403,
+    );
+  }
   try {
     const now = Date.now();
     const last = lastActiveStamp.get(user.id) ?? 0;
@@ -64,45 +89,139 @@ function authSuccess(c: Context, user: AuthUser, next: Next): Promise<void> | vo
   return next();
 }
 
+function isMustChangeAllowedPath(path: string): boolean {
+  const p = String(path || "").split("?")[0];
+  return (
+    p === "/rest/api/v1/users/me" ||
+    /^\/rest\/api\/v1\/users\/[^/]+\/password$/.test(p) ||
+    p === "/rest/api/v1/auth/logout" ||
+    p === "/rest/api/v1/auth/login" ||
+    p === "/rest/auth/logout" ||
+    p === "/rest/auth/login"
+  );
+}
+
+// ==================== Cookie 会话与 CSRF 边界 ====================
+// 浏览器封面 <img>/音频 <audio>/WS 无法带 Authorization 头,依赖 HttpOnly cookie。
+// cookie 会被浏览器自动携带 → 必须防 CSRF:
+//   1) `/rest/api/*`、`/api/*`:要求自定义头 `X-MF-Requested-With: web`(网页端 axios
+//      统一附加)。跨站页面无法在不触发 CORS 预检的情况下伪造该头,而 CORS 又不放行
+//      任意外部源,故跨站 CSRF 拿不到有效响应。
+//   2) `/rest/*` Subsonic 兼容面:cookie 只用于只读方法(GET/HEAD)且不在「有副作用
+//      的 Subsonic 接口」名单内;第三方客户端(MA 等)用 u/t/s 或 Basic,不依赖 cookie。
+const MUTATING_SUBSONIC_ENDPOINTS = new Set([
+  "star", "unstar", "setrating", "createplaylist", "updateplaylist", "deleteplaylist",
+  "saveplayqueue", "scrobble", "juxeboxcontrol", "jukeboxcontrol", "setsharing",
+  "createshare", "updateshare", "deleteshare", "setequalizer", "starenpoints",
+]);
+
+export function isCookieAuthAllowed(c: Context): boolean {
+  const p = String(c.req.path || "").split("?")[0];
+  const m = String(c.req.method || "GET").toUpperCase();
+  if (p.startsWith("/rest/api/") || p.startsWith("/api/")) {
+    return String(c.req.header("x-mf-requested-with") || "").toLowerCase() === "web";
+  }
+  if (p === "/rest" || p.startsWith("/rest/")) {
+    if (m !== "GET" && m !== "HEAD") return false;
+    const sub = p.slice("/rest/".length);
+    const ep = sub.split("/")[0].replace(/\.view$/i, "").toLowerCase();
+    if (MUTATING_SUBSONIC_ENDPOINTS.has(ep)) return false;
+    return true;
+  }
+  return true;
+}
+
+/** 读取请求 cookie(不引入额外依赖的极简解析)。 */
+export function getCookieValue(c: Context, name: string): string {
+  const raw = c.req.header("cookie") || "";
+  const re = new RegExp(`(?:^|;\\s*)${name}=([^;]*)`);
+  const m = raw.match(re);
+  if (!m) return "";
+  try { return decodeURIComponent(m[1]); } catch { return m[1]; }
+}
+
+function isHttpsRequest(c: Context): boolean {
+  const xfProto = String(c.req.header("x-forwarded-proto") || "").split(",")[0].trim().toLowerCase();
+  if (xfProto === "https") return true;
+  return String(c.req.url || "").startsWith("https://");
+}
+
+/** 生成会话 cookie 的 Set-Cookie 值(HttpOnly + SameSite=Lax;HTTPS 时加 Secure)。 */
+export function authCookieHeader(c: Context, token: string, maxAgeSeconds = AUTH_COOKIE_MAX_AGE): string {
+  const secure = isHttpsRequest(c) ? "; Secure" : "";
+  return `${AUTH_COOKIE_NAME}=${encodeURIComponent(token)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAgeSeconds}${secure}`;
+}
+
+/** 清除会话 cookie 的 Set-Cookie 值。 */
+export function clearAuthCookieHeader(c: Context): string {
+  const secure = isHttpsRequest(c) ? "; Secure" : "";
+  return `${AUTH_COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0${secure}`;
+}
+
+/** 媒体票据允许访问的只读端点(前缀,忽略查询串):封面/头像/音频流/下载/远程流。 */
+const MEDIA_TICKET_PREFIXES = [
+  "/rest/stream",
+  "/rest/download",
+  "/rest/getCoverArt",
+  "/rest/getAvatar",
+  "/rest/getLyrics",
+];
+export function isMediaTicketPath(path: string): boolean {
+  const p = String(path || "").split("?")[0];
+  return MEDIA_TICKET_PREFIXES.some((pre) => p === pre || p.startsWith(`${pre}.`) || p.startsWith(`${pre}/`));
+}
+
+function rejectUnauthorized(c: Context, retryAfterSeconds?: number): Response {
+  const headers: Record<string, string> = {};
+  if (retryAfterSeconds && retryAfterSeconds > 0) headers["Retry-After"] = String(retryAfterSeconds);
+  return c.json(
+    { "subsonic-response": { status: "failed", error: { code: 40, message: "Unauthorized" }, version: "1.16.1", type: "MusicFlow" } },
+    401,
+    headers,
+  );
+}
+
 export async function authMiddleware(c: Context, next: Next) {
-  // Bearer token: JWT only. 长期 API Key(X-API-Key 头、Bearer / ?token= 里的
-  // apiKey 回落)已于 2027-01-01 整体移除 —— Web、HA 集成/卡片、Flutter 客户端
-  // 均已改用用户名+密码登录换取 JWT。
+  const ip = getClientIp(c);
+  const earlyBlock = checkAuthBlocked(ip);
+  if (earlyBlock.blocked) {
+    log.warn("认证限流命中(IP)", { path: c.req.path, retryAfterSeconds: earlyBlock.retryAfterSeconds });
+    return rejectUnauthorized(c, earlyBlock.retryAfterSeconds);
+  }
+
+  // 1) Bearer token:会话 JWT only(长期 API Key 已于 2027-01-01 整体移除;媒体票据
+  //    typ=media 不得当作会话凭据用在请求头/cookie 上)。
   const authHeader = c.req.header("Authorization");
   if (authHeader?.startsWith("Bearer ")) {
     const token = authHeader.substring(7);
-    let user: AuthUser | null = null;
-    try {
-      const payload = jwt.verify(token, getJwtSecret()) as any;
-      user = await getUserById(payload.uid || payload.sub);
-    } catch {
-      // Not a valid JWT.
+    const payload = verifyJwt(token);
+    if (payload && (payload.typ === undefined || payload.typ === "session")) {
+      const user = await resolveUserFromPayload(payload);
+      if (user) return authSuccess(c, user, "bearer", next);
     }
-    if (user) { return authSuccess(c, user, next); }
   }
 
-  // mf_token cookie:封面等 <img> 请求无法自带 Authorization 头,登录后前端把 JWT
-  // 同步到该 cookie(2026-11-09)。这样封面 URL 可以不带 token —— URL 保持稳定,
-  // 浏览器缓存可跨会话复用。纯增量来源:没有该 cookie 时行为与之前完全一致。
-  const cookieToken = (c.req.header("cookie") || "").match(/(?:^|;\s*)mf_token=([^;]+)/)?.[1];
-  if (cookieToken) {
-    let user: AuthUser | null = null;
-    try {
-      const payload = jwt.verify(decodeURIComponent(cookieToken), getJwtSecret()) as any;
-      user = await getUserById(payload.uid || payload.sub);
-    } catch {}
-    if (user) { return authSuccess(c, user, next); }
+  // 2) mf_token cookie(HttpOnly,登录接口下发):仅按路径/方法规则放行(见 isCookieAuthAllowed)。
+  const cookieBlockedByCsrf = !!getCookieValue(c, AUTH_COOKIE_NAME) && !isCookieAuthAllowed(c);
+  if (!cookieBlockedByCsrf) {
+    const cookieToken = getCookieValue(c, AUTH_COOKIE_NAME);
+    if (cookieToken) {
+      const payload = verifyJwt(cookieToken);
+      if (payload && (payload.typ === undefined || payload.typ === "session")) {
+        const user = await resolveUserFromPayload(payload);
+        if (user) return authSuccess(c, user, "cookie", next);
+      }
+    }
   }
 
+  // 3) X-ND-Authorization: Bearer <会话 JWT>(兼容旧导航/集成)。
   const ndAuth = c.req.header("X-ND-Authorization");
   if (ndAuth?.startsWith("Bearer ")) {
-    const token = ndAuth.substring(7);
-    let user: AuthUser | null = null;
-    try {
-      const payload = jwt.verify(token, getJwtSecret()) as any;
-      user = await getUserById(payload.uid || payload.sub);
-    } catch {}
-    if (user) { return authSuccess(c, user, next); }
+    const payload = verifyJwt(ndAuth.substring(7));
+    if (payload && (payload.typ === undefined || payload.typ === "session")) {
+      const user = await resolveUserFromPayload(payload);
+      if (user) return authSuccess(c, user, "nd-header", next);
+    }
   }
 
   // Read OpenSubsonic auth params from query string OR form body (MA/libopensonic POSTs form data)
@@ -115,20 +234,24 @@ export async function authMiddleware(c: Context, next: Next) {
   const t = getParam("t");
   const s = getParam("s");
   const p = getParam("p");
+  if (u) {
+    const accountBlock = checkAuthBlocked(ip, u);
+    if (accountBlock.blocked) {
+      log.warn("认证限流命中(账号)", { path: c.req.path, user: u, retryAfterSeconds: accountBlock.retryAfterSeconds });
+      return rejectUnauthorized(c, accountBlock.retryAfterSeconds);
+    }
+  }
   if (u && t && s) {
     const user = await authenticateOpenSubsonic(u, t, s);
-    if (user) { return authSuccess(c, user, next); }
+    if (user) return authSuccess(c, user, "subsonic", next);
   }
   if (u && p) {
     const user = await authenticateLegacy(u, p);
-    if (user) { return authSuccess(c, user, next); }
+    if (user) return authSuccess(c, user, "legacy", next);
   }
 
   // HTTP Basic (RFC 7617): `Authorization: Basic base64(user:pass)`。
-  // 此前**完全不解析** Basic —— 老牌 Subsonic 客户端、curl、以及部分 Home Assistant
-  // 集成默认就走这一条,拿到的永远是 401(而且日志只印「认证失败,请检查账号密码」,
-  // 看不出是哪种凭据没被认,排查成本极高)。
-  // 位置放在最后:它只是补上这条缺口,既有六条凭据分支的优先级一字不动。
+  let basicUsername: string | null = null;
   if (authHeader?.startsWith("Basic ")) {
     let decoded = "";
     try {
@@ -136,33 +259,39 @@ export async function authMiddleware(c: Context, next: Next) {
     } catch {
       // 不是合法 base64 ⇒ 当作没带,继续走后面的分支
     }
-    // 只按**第一个**冒号切分:密码本身可能带 `:`(如 `enc:...` 或用户自己设的复杂口令),
-    // 用 `split(":")` 会把密码截掉后半截,那种口令永远认证不过。
     const sep = decoded.indexOf(":");
     if (sep > 0) {
-      const user = await authenticateLegacy(decoded.slice(0, sep), decoded.slice(sep + 1));
-      if (user) { return authSuccess(c, user, next); }
+      basicUsername = decoded.slice(0, sep);
+      const accountBlock = checkAuthBlocked(ip, basicUsername);
+      if (accountBlock.blocked) return rejectUnauthorized(c, accountBlock.retryAfterSeconds);
+      const user = await authenticateLegacy(basicUsername, decoded.slice(sep + 1));
+      if (user) return authSuccess(c, user, "basic", next);
     }
   }
 
-  // token via query param (for audio streaming). Accepts a JWT only — same
-  // contract as the WebSocket upgrade (?token=<jwt>). Needed because播放器/
-  // HA media_source 只能把凭据带在 URL 里(不能加请求头)。
+  // 4) token via query param(播放器 / HA media_source 只能把凭据带在 URL 里)。
+  //    - 会话 JWT(typ 缺省/session):任意受保护路径可用(兼容既有播放器 URL);
+  //    - 媒体票据(typ=media,1h):只允许只读媒体端点(isMediaTicketPath)。
   const tokenParam = getParam("token");
   if (tokenParam) {
-    try {
-      const payload = jwt.verify(tokenParam, getJwtSecret()) as any;
-      const user = await getUserById(payload.uid || payload.sub);
-      if (user) { return authSuccess(c, user, next); }
-    } catch {}
+    const payload = verifyJwt(tokenParam);
+    if (payload) {
+      if (payload.typ === "media") {
+        if (isMediaTicketPath(c.req.path)) {
+          const user = await resolveUserFromPayload(payload);
+          if (user) return authSuccess(c, user, "media-ticket", next);
+        }
+      } else if (payload.typ === undefined || payload.typ === "session") {
+        const user = await resolveUserFromPayload(payload);
+        if (user) return authSuccess(c, user, "query-token", next);
+      }
+    }
   }
 
   // D26:落一条**可诊断**的现场,密钥/口令一律不落日志。
-  // 此前这里只有一句固定中文提示「认证失败,请检查账号密码」,线上根本分不清是
-  // 「客户端用的是 Basic 而后端不认」「key 在服务端被重置过」「压根没带凭据」
-  // 「用户被停用」中的哪一种 —— 实际排查要靠抓包 + 翻库,成本极高。
+  recordAuthFailure(ip, u || basicUsername || null);
   log.warn("认证失败", credentialsProfile(c, getParam));
-  return c.json({ "subsonic-response": { status: "failed", error: { code: 40, message: "Unauthorized" }, version: "1.16.1", type: "MusicFlow" } }, 401);
+  return rejectUnauthorized(c);
 }
 
 /**
@@ -185,51 +314,81 @@ export function credentialsProfile(c: Context, getParam: (name: string) => strin
   };
 }
 
-async function getUserById(id: string): Promise<AuthUser | null> {
+/** 按 JWT 载荷解析用户:校验 isActive + tokenVersion(改密/重置后 tv 递增 → 旧 token 失效)。 */
+async function resolveUserFromPayload(payload: any): Promise<AuthUser | null> {
+  if (!payload || typeof payload !== "object") return null;
+  const uid = payload.uid || payload.sub;
+  if (typeof uid !== "string" || !uid) return null;
+  const rec = getAuthRecord(uid);
+  if (!rec || !rec.isActive) return null;
+  const tv = typeof payload.tv === "number" ? payload.tv : 0;
+  if (tv !== (rec.tokenVersion ?? 0)) return null;
+  return rec.user;
+}
+
+function getAuthRecord(id: string): { user: AuthUser; isActive: boolean; tokenVersion: number; at: number } | null {
   const now = Date.now();
   const cached = userCache.get(id);
-  if (cached && now - cached.at < USER_CACHE_TTL_MS) {
-    return cached.isActive ? cached.user : null;
-  }
-  const result = db.select().from(users).where(eq(users.id, id)).get();
+  if (cached && now - cached.at < USER_CACHE_TTL_MS) return cached;
+  const result = db.select().from(users).where(eq(users.id, id)).get() as any;
   if (!result) return null;
+  const tv = Number(result.tokenVersion ?? 0) || 0;
   const entry = {
-    user: { id: result.id, username: result.username, isAdmin: !!result.isAdmin },
+    user: {
+      id: result.id,
+      username: result.username,
+      isAdmin: !!result.isAdmin,
+      mustChangePassword: !!result.mustChangePassword,
+      tokenVersion: tv,
+    },
     isActive: !!result.isActive,
+    tokenVersion: tv,
     at: now,
   };
   userCache.set(id, entry);
-  return entry.isActive ? entry.user : null;
+  return entry;
 }
 
 // OpenSubsonic standard: token = md5(plaintext_password + clientSalt)
 async function authenticateOpenSubsonic(username: string, token: string, salt: string): Promise<AuthUser | null> {
-  const result = db.select().from(users).where(eq(users.username, username)).get();
+  const result = db.select().from(users).where(eq(users.username, username)).get() as any;
   if (!result || !result.isActive) return null;
+  const authUser = buildAuthUser(result);
   // Verify against the decrypted plaintext password (stored encrypted, like Navidrome)
   const plain = decryptPassword(result.passEnc);
   if (plain) {
-    if (md5(plain + salt) === token) return { id: result.id, username: result.username, isAdmin: !!result.isAdmin };
+    if (safeEqual(md5(plain + salt), token)) return authUser;
   }
-  // Fallbacks for users created before pass_enc existed
-  const valid1 = md5(result.password + salt) === token;
-  const valid2 = md5(md5(result.password) + salt) === token;
-  if (valid1 || valid2) return { id: result.id, username: result.username, isAdmin: !!result.isAdmin };
+  // 仅保留旧式双重 MD5 客户端回退(t = md5(md5(plain)+salt))。
+  // 旧 valid1(md5(存储的 password 哈希 + salt))已于 2027-01-01 删除:它等价于
+  // pass-the-hash —— 登录响应曾下发 md5(password+subsonicSalt) 使该哈希可被直接重放。
+  const valid2 = safeEqual(md5(md5(result.password) + salt), token);
+  if (valid2) return authUser;
   return null;
 }
 
 // Legacy: p = plaintext or enc:hex(password)
 async function authenticateLegacy(username: string, p: string): Promise<AuthUser | null> {
-  const result = db.select().from(users).where(eq(users.username, username)).get();
+  const result = db.select().from(users).where(eq(users.username, username)).get() as any;
   if (!result || !result.isActive) return null;
   let pass = p;
   if (pass.startsWith("enc:")) {
     try { pass = Buffer.from(pass.slice(4), "hex").toString("utf8"); } catch { return null; }
   }
   const plain = decryptPassword(result.passEnc);
-  if (plain && plain === pass) return { id: result.id, username: result.username, isAdmin: !!result.isAdmin };
-  if (result.password === md5(pass + result.subsonicSalt)) return { id: result.id, username: result.username, isAdmin: !!result.isAdmin };
+  if (plain && safeEqual(plain, pass)) return buildAuthUser(result);
+  if (safeEqual(result.password || "", md5(pass + result.subsonicSalt))) return buildAuthUser(result);
   return null;
+}
+
+function buildAuthUser(row: any): AuthUser {
+  return {
+    id: row.id,
+    username: row.username,
+    isAdmin: !!row.isAdmin,
+    mustChangePassword: !!row.mustChangePassword,
+    tokenVersion: Number(row.tokenVersion ?? 0) || 0,
+  };
 }
 
 export async function adminMiddleware(c: Context, next: Next) {

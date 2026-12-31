@@ -99,7 +99,7 @@ describe("长期 API Key 不再作为凭据", () => {
 describe("JWT 载荷只有 sub", () => {
   it("Authorization: Bearer 的 sub-only token → 通过", async () => {
     const id = insertUser();
-    const token = jwt.sign({ sub: id, username: "sub-only" }, getJwtSecret());
+    const token = jwt.sign({ sub: id, username: "sub-only" }, getJwtSecret(), { issuer: "ND" });
     const res = await makeApp().request("/ping", { headers: { Authorization: `Bearer ${token}` } });
     expect(res.status).toBe(200);
     expect((await body(res)).user.id).toBe(id);
@@ -107,7 +107,7 @@ describe("JWT 载荷只有 sub", () => {
 
   it("X-ND-Authorization 的 sub-only token → 通过(与 Bearer 头同一口径)", async () => {
     const id = insertUser();
-    const token = jwt.sign({ sub: id, username: "nd-sub-only" }, getJwtSecret());
+    const token = jwt.sign({ sub: id, username: "nd-sub-only" }, getJwtSecret(), { issuer: "ND" });
     const res = await makeApp().request("/ping", { headers: { "X-ND-Authorization": `Bearer ${token}` } });
     expect(res.status).toBe(200);
     expect((await body(res)).user.id).toBe(id);
@@ -116,7 +116,7 @@ describe("JWT 载荷只有 sub", () => {
   it("uid 与 sub 同时存在时以 uid 为准(sub 指向另一个用户也不认)", async () => {
     const real = insertUser();
     const other = insertUser();
-    const token = jwt.sign({ uid: real, sub: other }, getJwtSecret());
+    const token = jwt.sign({ uid: real, sub: other }, getJwtSecret(), { issuer: "ND" });
     const res = await makeApp().request("/ping", { headers: { Authorization: `Bearer ${token}` } });
     expect(res.status).toBe(200);
     expect((await body(res)).user.id).toBe(real);

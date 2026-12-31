@@ -38,10 +38,10 @@ function isRetryableNetworkError(error: any): boolean {
 }
 
 api.interceptors.request.use((config) => {
-  const authStore = useAuthStore();
-  if (authStore.token) {
-    config.headers.Authorization = `Bearer ${authStore.token}`;
-  }
+  // 会话鉴权走服务端下发的 HttpOnly cookie(2027-01-01 安全加固:JS 不再持有/存储 JWT)。
+  // 自定义头 X-MF-Requested-With 是服务端 cookie 鉴权的 CSRF 门槛:
+  // 跨站页面无法在不触发 CORS 预检的情况下伪造该头。
+  config.headers["X-MF-Requested-With"] = "web";
   // 随请求携带界面语言,后端据此渲染错误文案(默认 zh-CN)。
   config.headers["x-mf-lang"] = String(i18n.global.locale.value || "zh-CN");
   // 本播放端的临时端 ID:服务端用它把同账号多个播放端的队列隔离开
@@ -83,6 +83,11 @@ api.interceptors.response.use(
       }
     }
     if (error.response?.status === 401) {
+      const authStore = useAuthStore();
+      authStore.logout();
+      router.push("/login");
+    } else if (error.response?.status === 403 && error.response?.data?.code === "MUST_CHANGE_PASSWORD") {
+      // 服务端强制改密(M7):默认密码账号未改密前除改密/me/登出外一律 403 → 回登录页改密。
       const authStore = useAuthStore();
       authStore.logout();
       router.push("/login");

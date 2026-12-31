@@ -1,5 +1,8 @@
 // 自动生成 —— 由 index.ts 物理拆分而来（users 域，15 条路由）。零逻辑改动。
 import type { Hono } from "hono";
+import { randomBytes } from "node:crypto";
+import { generateToken, hashPasswordV2, passwordStrengthError, verifyPasswordRecord } from "../../utils/auth.js";
+import { authCookieHeader } from "../../middleware/auth.js";
 import {
   flows,
   localQueues,
@@ -56,23 +59,66 @@ app.get("/v1/users", adminMiddleware, (c) => {
 });
 
 app.post("/v1/users", adminMiddleware, async (c) => {
-  const body = await c.req.json();
+  const body = await c.req.json().catch(() => ({}));
   const { username, password } = body;
-  const subsonicSalt = Math.random().toString(16).substring(2, 10);
+  if (typeof username !== "string" || !username.trim()) {
+    return c.json(apiError(BusinessErrorCode.INVALID_PARAM, "errors.user.nameEmpty"), 400);
+  }
+  const strength = passwordStrengthError(password);
+  if (strength === "empty") return c.json(apiError(BusinessErrorCode.INVALID_PARAM, "errors.user.passwordEmpty"), 400);
+  if (strength === "tooWeak") return c.json(apiError(BusinessErrorCode.INVALID_PARAM, "errors.user.passwordTooWeak"), 400);
+  // 盐统一用 CSPRNG(原 Math.random 非密码学安全)。
+  const subsonicSalt = randomBytes(4).toString("hex");
   const id = uuidv4();
-  db.insert(users).values({ id, username, password: md5(password + subsonicSalt), salt: Math.random().toString(36).substring(2, 10), subsonicSalt, passEnc: encryptPassword(password), isAdmin: 0, isActive: 1 }).run();
-  return c.json({ id, username });
+  db.insert(users).values({
+    id,
+    username: username.trim(),
+    password: md5(password + subsonicSalt),
+    salt: randomBytes(8).toString("hex"),
+    subsonicSalt,
+    passEnc: encryptPassword(password),
+    passwordV2: hashPasswordV2(password),
+    isAdmin: 0,
+    isActive: 1,
+  }).run();
+  return c.json({ id, username: username.trim() });
 });
 
 app.put("/v1/users/:id/password", async (c) => {
   const user = c.get("user");
   const id = c.req.param("id")!;
   if (id !== user?.id && !user?.isAdmin) return c.json(apiError(BusinessErrorCode.FORBIDDEN, "errors.user.changePasswordForbidden"), 403);
-  const body = await c.req.json();
-  if (!body.newPassword) return c.json(apiError(BusinessErrorCode.INVALID_PARAM, "errors.user.passwordEmpty"), 400);
-  const newSubsonicSalt = Math.random().toString(16).substring(2, 10);
-  db.update(users).set({ password: md5(body.newPassword + newSubsonicSalt), subsonicSalt: newSubsonicSalt, passEnc: encryptPassword(body.newPassword), mustChangePassword: 0, updatedAt: new Date().toISOString() }).where(eq(users.id, id)).run();
+  const body = await c.req.json().catch(() => ({}));
+  const strength = passwordStrengthError(body.newPassword);
+  if (strength === "empty") return c.json(apiError(BusinessErrorCode.INVALID_PARAM, "errors.user.passwordEmpty"), 400);
+  if (strength === "tooWeak") return c.json(apiError(BusinessErrorCode.INVALID_PARAM, "errors.user.passwordTooWeak"), 400);
+  const target = db.select().from(users).where(eq(users.id, id)).get() as any;
+  if (!target) return c.json(apiError(BusinessErrorCode.NOT_FOUND, "errors.user.notFound"), 404);
+  const isSelf = id === user?.id;
+  // 自助改密必须验证原密码(管理员重置他人密码除外):防止会话被劫持后直接完成永久接管。
+  if (isSelf) {
+    const oldPassword = typeof body.oldPassword === "string" ? body.oldPassword : "";
+    const check = oldPassword ? verifyPasswordRecord(oldPassword, target) : { ok: false, needsUpgrade: false };
+    if (!check.ok) return c.json(apiError(BusinessErrorCode.INVALID_PARAM, "errors.user.oldPasswordWrong"), 400);
+  }
+  const newSubsonicSalt = randomBytes(4).toString("hex");
+  const nextTv = (Number(target.tokenVersion ?? 0) || 0) + 1;
+  db.update(users).set({
+    password: md5(body.newPassword + newSubsonicSalt),
+    subsonicSalt: newSubsonicSalt,
+    passEnc: encryptPassword(body.newPassword),
+    passwordV2: hashPasswordV2(body.newPassword),
+    mustChangePassword: 0,
+    tokenVersion: nextTv,
+    updatedAt: new Date().toISOString(),
+  }).where(eq(users.id, id)).run();
   invalidateAuthCaches(); // 密码变更后失效用户缓存
+  // 改密即吊销旧会话(token_version 递增):旧 JWT 全部失效;自助改密时给当前会话补发新 token。
+  if (isSelf) {
+    const token = generateToken(target.id, target.username, !!target.isAdmin, { tokenVersion: nextTv });
+    c.header("Set-Cookie", authCookieHeader(c, token));
+    return c.json({ success: true, token });
+  }
   return c.json({ success: true });
 });
 
@@ -220,6 +266,7 @@ app.get("/v1/users/me", (c) => {
     id: user.id,
     username: user.username,
     isAdmin,
+    mustChangePassword: !!user.mustChangePassword,
     permissions: isAdmin ? { admin: true } : getUserPermissions(user.id),
     rendererGrants: isAdmin ? null : [...getUserRendererGrants(user.id)].sort(),
   });

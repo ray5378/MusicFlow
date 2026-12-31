@@ -41,8 +41,12 @@
     </el-dialog>
 
     <el-dialog v-model="showPwdDialog" :title="t('admin.users.editPassword')" width="400px" :append-to-body="true">
-      <el-form label-width="80px">
-        <el-form-item :label="t('admin.users.newPassword')"><el-input v-model="pwdForm.newPassword" type="password" /></el-form-item>
+      <el-form label-width="90px">
+        <!-- 自助改密(管理员改自己密码)必须校验原密码(2027-01-01 安全加固 M5) -->
+        <el-form-item v-if="pwdForm.userId === authStore.userId" :label="t('admin.users.oldPassword')">
+          <el-input v-model="pwdForm.oldPassword" type="password" show-password />
+        </el-form-item>
+        <el-form-item :label="t('admin.users.newPassword')"><el-input v-model="pwdForm.newPassword" type="password" show-password /></el-form-item>
       </el-form>
       <template #footer>
         <el-button @click="showPwdDialog = false">{{ t('common.cancel') }}</el-button>
@@ -131,7 +135,7 @@ const showAddDialog = ref(false);
 const showPwdDialog = ref(false);
 const showNameDialog = ref(false);
 const newUser = reactive({ username: "", password: "" });
-const pwdForm = reactive({ userId: "", newPassword: "" });
+const pwdForm = reactive({ userId: "", oldPassword: "", newPassword: "" });
 const nameForm = reactive({ userId: "", username: "" });
 
 // 细粒度权限(功能权限 + 播放器授权);分类值来自后端("曲库/歌单/..." 数据契约),配置见 src/config/accessCategories.ts
@@ -222,12 +226,20 @@ async function addUser() {
   loadUsers();
 }
 
-function showPasswordDialog(user: any) { pwdForm.userId = user.id; pwdForm.newPassword = ""; showPwdDialog.value = true; }
+function showPasswordDialog(user: any) { pwdForm.userId = user.id; pwdForm.oldPassword = ""; pwdForm.newPassword = ""; showPwdDialog.value = true; }
 async function changePassword() {
   if (!pwdForm.newPassword) { ElMessage.warning(t("admin.users.enterNewPassword")); return; }
-  await api.put(`/rest/api/v1/users/${pwdForm.userId}/password`, { newPassword: pwdForm.newPassword });
-  showPwdDialog.value = false;
-  ElMessage.success(t("admin.users.passwordChanged"));
+  const isSelf = pwdForm.userId === authStore.userId;
+  if (isSelf && !pwdForm.oldPassword) { ElMessage.warning(t("admin.users.enterOldPassword")); return; }
+  try {
+    const payload: Record<string, string> = { newPassword: pwdForm.newPassword };
+    if (isSelf) payload.oldPassword = pwdForm.oldPassword;
+    await api.put(`/rest/api/v1/users/${pwdForm.userId}/password`, payload);
+    showPwdDialog.value = false;
+    ElMessage.success(t("admin.users.passwordChanged"));
+  } catch (e: any) {
+    ElMessage.error(e?.response?.data?.error || t("common.saveFailed"));
+  }
 }
 
 function showUsernameDialog(user: any) { nameForm.userId = user.id; nameForm.username = user.username; showNameDialog.value = true; }

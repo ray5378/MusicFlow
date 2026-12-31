@@ -57,7 +57,7 @@
       "newPlaceholder": "请输入新密码",
       "confirmPlaceholder": "请再次输入新密码",
       "submit": "确定修改",
-      "minLen": "密码至少 6 位",
+      "minLen": "密码至少 8 位",
       "mismatch": "两次输入的密码不一致",
       "changed": "密码已修改",
       "failed": "修改失败"
@@ -1493,7 +1493,9 @@
           "player": "播放器",
           "system": "系统"
         }
-      }
+      },
+      "oldPassword": "原密码",
+      "enterOldPassword": "请输入原密码"
     },
     "wish": {
       "album": "专辑",

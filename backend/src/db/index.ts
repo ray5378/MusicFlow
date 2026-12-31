@@ -7,7 +7,8 @@ import path from "path";
 import crypto from "crypto";
 import { v4 as uuidv4 } from "uuid";
 import md5 from "md5";
-import { getJwtSecret, registerJwtSecretStore, getDataDir } from "../utils/env.js";
+import { getJwtSecret, getPassEncKey, registerJwtSecretStore, getDataDir } from "../utils/env.js";
+import { hashPasswordV2 } from "../utils/auth.js";
 import { createLogger, isBatchChildProcess } from "../utils/logger.js";
 import { ensureSongsFts } from "./songsFts.js";
 import { ensureSongSearchText } from "./songSearchText.js";
@@ -81,7 +82,8 @@ function seedRegisteredPlugins(): void {
 
 let cachedEncKey: Buffer | null = null;
 function getEncKey(): Buffer {
-  if (!cachedEncKey) cachedEncKey = crypto.createHash("sha256").update(getJwtSecret()).digest();
+  // 数据加密密钥优先用 PASS_ENC_KEY(与签名密钥分离),未配置回退 JWT_SECRET 兼容旧部署。
+  if (!cachedEncKey) cachedEncKey = crypto.createHash("sha256").update(getPassEncKey()).digest();
   return cachedEncKey;
 }
 
@@ -125,10 +127,12 @@ export function initDatabase() {
       salt TEXT NOT NULL,
       subsonic_salt TEXT NOT NULL,
       pass_enc TEXT,
+      password_v2 TEXT,
       is_admin INTEGER DEFAULT 0,
       is_active INTEGER DEFAULT 1,
       email TEXT DEFAULT '',
       must_change_password INTEGER DEFAULT 0,
+      token_version INTEGER DEFAULT 0,
       last_active_at TEXT,
       created_at TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
       updated_at TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
@@ -1051,9 +1055,9 @@ export function initDatabase() {
     const passwordHash = md5("admin" + defaultSalt);
     const id = uuidv4();
     sqlite.prepare(`
-      INSERT INTO users (id, username, password, salt, subsonic_salt, is_admin, pass_enc, must_change_password)
-      VALUES (?, ?, ?, ?, ?, 1, ?, 1)
-    `).run(id, "admin", passwordHash, salt, defaultSalt, encryptPassword("admin"));
+      INSERT INTO users (id, username, password, salt, subsonic_salt, is_admin, pass_enc, password_v2, must_change_password)
+      VALUES (?, ?, ?, ?, ?, 1, ?, ?, 1)
+    `).run(id, "admin", passwordHash, salt, defaultSalt, encryptPassword("admin"), hashPasswordV2("admin"));
     log.info("Default admin user created (admin/admin) — 请尽快登录并修改密码");
   }
 

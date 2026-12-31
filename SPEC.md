@@ -409,7 +409,7 @@ MA（Music Assistant，经 `mf-ma` shim 部署）是**唯一**的播放器推流
 
 | 表                                                 | 主键                            | 关键字段 / 硬约束                                                                                                                                        |
 | ------------------------------------------------- | ----------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `users`                                           | id(text uuid)                 | username **unique notNull**；password/salt/subsonicSalt notNull；isAdmin/isActive 0/1；apiKey + apiKeyHash + apiKeyExpiresAt（API key 与 JWT 双通道）      |
+| `users`                                           | id(text uuid)                 | username **unique notNull**；password/salt/subsonicSalt notNull；isAdmin/isActive 0/1；passwordV2（scrypt 哈希，可空时回退旧 MD5）、tokenVersion（整数，JWT 失效版本号，默认 0）；原 apiKey 系列列已随 2027-01-01 登录安全加固移除 |
 | `songs`                                           | id(text uuid)                 | title/path notNull；type 默认 `"local"`（在线音源歌曲带 url/pluginEntry/sourceData/streamHeaders）；duration/bitRate/track/discNumber/size 为整数秒/字节；coverArt 可空 |
 | `albums` / `artists`                              | id(text uuid)                 | name notNull；playCount/songCount/duration 整数；coverArt/bio 可空                                                                                      |
 | `album_artists`                                   | (albumId, artistId) 复合        | role 默认 participant                                                                                                                               |
@@ -522,13 +522,15 @@ IDLE ⇄ PLAYING ⇄ PAUSED ⇄ BUFFERING
 ### 3.3 鉴权链（顺序固定，禁止跳过）
 
 ```
-X-API-Key → Authorization: Bearer(JWT→API key) → X-ND-Authorization: Bearer → 
-OpenSubsonic 参数(u+t+s / u+p) → token 参数(流媒体 URL 场景)
+IP 登录限流 → Cookie mf_token（写请求需 X-MF-Requested-With: web，OpenSubsonic 变更端点不接受 Cookie）
+→ Authorization: Bearer(JWT) → X-ND-Authorization: Bearer →
+OpenSubsonic 参数(u+t+s 仅 valid2=md5(md5(明文)+salt) / u+p) → token 参数(session 任意路径；media 票据仅 /rest/stream|download|getCoverArt|getAvatar|getLyrics)
 ```
 
-中间件：`backend/src/middleware/auth.ts`。WS 用 `authenticateWsToken`。
+中间件：`backend/src/middleware/auth.ts`（另有 `authRateLimit.ts` 登录失败限流、`securityHeaders.ts` 安全响应头、`restExempt.ts` 豁免路径前缀匹配）。
+JWT 固定 HS256 + `issuer:"ND"`（24h），载荷含 `uid/sub/adm/tv/typ`；验签后必须校验 `isActive` 与 `tokenVersion`，改密递增 `tokenVersion` 使旧 JWT 全部失效。WS 用 `authenticateWsToken`（仅 `typ:"session"`，token 可来自 `?token=` 或 `mf_token` Cookie）。
 
-**鉴权缓存（v1.13.42+）**：apiKey 用**内存索引**（`apiKeyHash(sha256) → { userId, expiresAt }`，懒构建 + 自愈回填存量明文），JWT 用户查库带 60s TTL 缓存，替代每请求全表扫。用户资料/apiKey 写操作后必须调用 `invalidateAuthCaches()`（生成/撤销 key、改密码、改名），否则缓存最多 60s 内过期收敛。
+**鉴权缓存（v1.13.42+）**：JWT 用户查库带 60s TTL 缓存，替代每请求全表扫。用户资料/改密/改状态写操作后必须调用 `invalidateAuthCaches()`，否则缓存最多 60s 内过期收敛。
 
 ### 3.4 幂等与并发（必须遵守，防止重复副作用）
 
@@ -636,8 +638,8 @@ Then  getAsyncTask 返回 null（FIFO 修剪生效）；最近 50 条仍可查
 | `batch/`            | 批量子进程（1.3）：types.ts（kind + IPC 协议）、jobs.ts（处理器映射）、child.ts（子进程引导）、runner.ts（父进程运行器：锁/看门狗/abort/pace/收尾）                                                       |
 | `services/`         | 其余服务（lyrics / covers / coverCache / coverImage / proxy / peer / ws / flows / discovery / playlist / playerPage / scraper / audio / study / system / memory 等） |
 | `plugins/`          | 插件框架：类型清单（`types.ts`）、内建插件注册（`builtins.ts` **23 个**）、注册表/快照（`registry.ts`）、发现/沙箱（`discovery.ts` `sandbox.ts` `sandboxWorker.ts`）、权限（`host.ts`）、`health.ts`、`notices.ts`、`storage.ts`、`comm.ts`、`providers.ts`、`renderers.ts`、`scrobblers.ts`、`registryCatalog.ts`、`hotReload.ts`、`pluginCrypto.ts` |
-| `utils/`            | auth（JWT/md5/hashApiKey）、env、errors（BusinessErrorCode/apiError/apiOk）、logger（createLogger 结构化日志）                                                              |
-| `middleware/`       | auth（鉴权链 + 缓存）、metrics（慢请求 + 端点计数，挂 app.use("\*")）                                                                                                            |
+| `utils/`            | auth（JWT/scrypt/md5）、env（JWT_SECRET/PASS_ENC_KEY/CORS_ORIGINS/TRUST_PROXY）、errors（BusinessErrorCode/apiError/apiOk）、logger（createLogger 结构化日志）                                                              |
+| `middleware/`       | auth（鉴权链 + 缓存）、authRateLimit（登录失败限流）、securityHeaders（安全响应头）、restExempt（OpenSubsonic 鉴权豁免路径）、metrics（慢请求 + 端点计数，挂 app.use("\*")）                                                                                                            |
 | `db/`               | schema.ts + 连接（唯一 `new Database`）                                                                                                                             |
 | `scripts/`          | e2e.sh（本地一键 e2e：临时 DATA\_DIR 起服 + 关键契约验证 + 自动清理）                                                                                                              |
 

@@ -574,9 +574,12 @@ restRoutes.get("/getCaptions", (c) => c.json(ok()));
 // ==================== Users ====================
 
 restRoutes.get("/getUser", (c) => {
-  const username = getParam(c, "username") || c.get("user")?.username;
+  const caller = c.get("user");
+  const username = getParam(c, "username") || caller?.username;
   const user = db.select().from(users).where(eq(users.username, username || "")).get();
   if (!user) return c.json(fail(70, "User not found"));
+  // 2027-01-01 安全加固:非管理员只能查自己(防用户/角色枚举)。
+  if (!caller?.isAdmin && user.id !== caller?.id) return c.json(fail(50, "Admin required"));
   const isAdmin = !!user.isAdmin;
   const roles = (b: boolean) => b;
   const can = (key: string) => hasPerm(user.id, isAdmin, key);
@@ -601,6 +604,8 @@ restRoutes.get("/getUser", (c) => {
 });
 
 restRoutes.get("/getUsers", (c) => {
+  // 2027-01-01 安全加固:用户/角色清单仅管理员可见(原实现任何登录用户可枚举全部账号与权限)。
+  if (!c.get("user")?.isAdmin) return c.json(fail(50, "Admin required"));
   const all = db.select().from(users).all();
   return c.json(ok({ users: { user: all.map(u => { const isAdmin = !!u.isAdmin; const can = (key: string) => hasPerm(u.id, isAdmin, key); return {
     username: u.username,

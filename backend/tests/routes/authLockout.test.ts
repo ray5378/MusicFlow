@@ -1,8 +1,9 @@
-// 登录防爆破限流测试(内存实现):
-//   - 连续 MAX_FAILS(5) 次口令错误后,账号进入 423(Too many attempts)锁定 24 小时
+// 登录防爆破限流测试(内存实现,2027-01-01 安全加固后口径):
+//   - 连续 5 次口令错误后,账号短锁 15 分钟;对外一律 401 Invalid credentials
+//     + Retry-After 头(不再返回可枚举/可被用来锁死管理员的 423 / 24h 长锁)
 //   - 锁定期内即使口令正确也拒绝
 //   - 计数/锁定保存在进程内 Map(非持久化),服务器重启即清零 —— 另用不同账号验证
-//     "成功登录清零失败计数"的行为。
+//     "账号维度隔离"的行为。
 import "../plugins/_env.js";
 import { describe, it, expect, beforeAll } from "vitest";
 import { Hono } from "hono";
@@ -50,22 +51,24 @@ describe("login lockout (in-memory)", () => {
     app.route("/rest", authRoutes);
   });
 
-  it("连续 5 次错误口令后进入 423 锁定且带 retryAfterSeconds", async () => {
+  it("连续 5 次错误口令后第 6 次被限流:401 + Retry-After(约 15 分钟短锁)", async () => {
     const username = seedUser();
     for (let i = 0; i < 5; i++) await login(username, "wrong");
     const res = await login(username, "wrong");
     const body = await res.json();
-    expect(res.status).toBe(423);
-    expect(body.error).toMatch(/Too many/i);
-    // 锁 24 小时 ≈ 86400 秒(秒级四舍五入允许 ±1)。
-    expect(Math.abs(body.retryAfterSeconds - 86400)).toBeLessThanOrEqual(1);
+    expect(res.status).toBe(401);
+    expect(body.error).toBe("Invalid credentials");
+    const retryAfter = Number(res.headers.get("retry-after") || "0");
+    // 短锁 15 分钟 = 900 秒(允许 ±2 秒取整误差)。
+    expect(Math.abs(retryAfter - 900)).toBeLessThanOrEqual(2);
   });
 
-  it("锁定期内即便口令正确也拒绝", async () => {
+  it("锁定期内即便口令正确也拒绝(401 + Retry-After)", async () => {
     const username = seedUser();
     for (let i = 0; i < 5; i++) await login(username, "wrong");
     const res = await login(username, password);
-    expect(res.status).toBe(423);
+    expect(res.status).toBe(401);
+    expect(Number(res.headers.get("retry-after") || "0")).toBeGreaterThan(0);
   });
 
   it("正确口令成功登录(未触发锁定时)见 username 维度独立", async () => {

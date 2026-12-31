@@ -84,11 +84,12 @@ async function handleLogin() {
 }
 
 async function submitPassword() {
-  if (pwdForm.newPassword.length < 6) { ElMessage.warning(t("login.pwd.minLen")); return; }
+  if (pwdForm.newPassword.length < 8) { ElMessage.warning(t("login.pwd.minLen")); return; }
   if (pwdForm.newPassword !== pwdForm.confirm) { ElMessage.warning(t("login.pwd.mismatch")); return; }
   pwdLoading.value = true;
   try {
-    await api.put(`/rest/api/v1/users/${authStore.userId}/password`, { newPassword: pwdForm.newPassword });
+    // 首次登录强制改密:原密码就是刚在登录框输入的口令(服务端 M5 要求自助改密校验原密码)。
+    await api.put(`/rest/api/v1/users/${authStore.userId}/password`, { oldPassword: form.password, newPassword: pwdForm.newPassword });
     await authStore.setPasswordChanged();
     ElMessage.success(t("login.pwd.changed"));
     showPwdDialog.value = false;

@@ -7,10 +7,14 @@ export const users = sqliteTable("users", {
   salt: text("salt").notNull(),
   subsonicSalt: text("subsonic_salt").notNull(),
   passEnc: text("pass_enc"),
+  /** scrypt 登录校验哈希(格式见 utils/auth.ts hashPasswordV2);空则回退旧 password MD5。 */
+  passwordV2: text("password_v2"),
   isAdmin: integer("is_admin").default(0),
   isActive: integer("is_active").default(1),
   email: text("email").default(""),
   mustChangePassword: integer("must_change_password").default(0),
+  /** 会话版本:改密/管理员重置密码时递增,使已签发 JWT 立即失效。 */
+  tokenVersion: integer("token_version").default(0),
   /** 最近活跃时间(任意认证请求节流更新;每日任务按 >= now-7d 选活跃用户)。 */
   lastActiveAt: text("last_active_at"),
   createdAt: text("created_at").default(""),

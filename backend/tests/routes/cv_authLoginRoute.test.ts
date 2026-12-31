@@ -52,7 +52,7 @@ describe("POST /auth/login(短路径入口)", () => {
     app.route("/", authRoutes);
   });
 
-  it("登录成功 → 200 + payload(token / subsonicToken / rendererGrants)", async () => {
+  it("登录成功 → 200 + payload(token / rendererGrants),不再下发 subsonicToken/subsonicSalt", async () => {
     const { uid, username } = seedUser();
     const res = await login(username, password);
     expect(res.status).toBe(200);
@@ -62,8 +62,9 @@ describe("POST /auth/login(短路径入口)", () => {
     expect(body.isAdmin).toBe(false);
     expect(typeof body.token).toBe("string");
     expect(body.token.length).toBeGreaterThan(0);
-    // subsonicToken = md5(存储口令哈希 + subsonicSalt),逐字节可推。
-    expect(body.subsonicToken).toBe(md5(md5(password + "subsalt") + "subsalt"));
+    // 2027-01-01 安全加固:不再下发 subsonicSalt / subsonicToken(等价 pass-the-hash 的永久凭据)。
+    expect(body).not.toHaveProperty("subsonicToken");
+    expect(body).not.toHaveProperty("subsonicSalt");
     expect(Array.isArray(body.rendererGrants)).toBe(true);
     expect(body.mustChangePassword).toBe(false);
   });

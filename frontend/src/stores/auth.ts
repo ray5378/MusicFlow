@@ -3,25 +3,13 @@ import { ref, computed } from "vue";
 import api from "@/api";
 
 export const useAuthStore = defineStore("auth", () => {
-  const token = ref(localStorage.getItem("token") || "");
-
-  /** 把 JWT 同步到 mf_token cookie:封面等 <img> 请求无法带 Authorization 头,
-   *  由浏览器自动携带 cookie 鉴权(2026-11-09)。非 HttpOnly,与 localStorage 同级。
-   *  页面启动时也调用一次,兼容"升级前已登录、本地有 token 但没有 cookie"的会话。 */
-  function syncAuthCookie(t: string) {
-    try {
-      document.cookie = t
-        ? `mf_token=${t}; path=/; max-age=604800; SameSite=Lax`
-        : "mf_token=; path=/; max-age=0; SameSite=Lax";
-    } catch { /* cookie 被禁用时 coverUrl 会回退到 URL 带 token */ }
-  }
-  syncAuthCookie(token.value);
+  // 会话凭据由服务端下发 HttpOnly cookie(2027-01-01 安全加固):JS 不可读、不落
+  // localStorage,杜绝 XSS 直接窃取 JWT。这里只保留界面渲染所需的非敏感画像。
   const username = ref(localStorage.getItem("username") || "");
   const isAdmin = ref(localStorage.getItem("isAdmin") === "true");
-  const userSalt = ref(localStorage.getItem("userSalt") || "");
   const userId = ref(localStorage.getItem("userId") || "");
   const mustChangePassword = ref(localStorage.getItem("mustChangePassword") === "true");
-  const isLoggedIn = computed(() => !!token.value);
+  const isLoggedIn = computed(() => !!username.value);
 
   // 细粒度权限:管理员 { admin: true };普通用户为「默认值 + 显式覆盖」的有效权限表。
   const permissions = ref<Record<string, boolean>>(loadJson("permissions", {}));
@@ -54,19 +42,19 @@ export const useAuthStore = defineStore("auth", () => {
   async function login(u: string, p: string) {
     const res = await api.post("/rest/api/v1/auth/login", { username: u, password: p });
     const data = res.data;
-    token.value = data.token;
+    // 清理旧版本遗留在 localStorage 的明文 token / userSalt(升级后不再需要)。
+    try {
+      localStorage.removeItem("token");
+      localStorage.removeItem("userSalt");
+    } catch { /* ignore */ }
     username.value = data.username;
     isAdmin.value = data.isAdmin;
-    userSalt.value = data.subsonicToken;
     userId.value = data.id;
     mustChangePassword.value = !!data.mustChangePassword;
     permissions.value = isAdmin.value ? { admin: true } : (data.permissions || {});
     rendererGrants.value = isAdmin.value ? null : (data.rendererGrants || []);
-    localStorage.setItem("token", data.token);
-    syncAuthCookie(data.token);
     localStorage.setItem("username", data.username);
     localStorage.setItem("isAdmin", String(data.isAdmin));
-    localStorage.setItem("userSalt", data.subsonicToken);
     localStorage.setItem("userId", data.id);
     localStorage.setItem("mustChangePassword", String(!!data.mustChangePassword));
     localStorage.setItem("permissions", JSON.stringify(permissions.value));
@@ -88,23 +76,26 @@ export const useAuthStore = defineStore("auth", () => {
   }
 
   function logout() {
-    token.value = "";
+    // 通知服务端清 HttpOnly 会话 cookie(用原生 fetch 避免 axios 401 拦截器递归)。
+    try {
+      void fetch("/rest/api/v1/auth/logout", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "X-MF-Requested-With": "web" },
+      }).catch(() => {});
+    } catch { /* ignore */ }
     username.value = "";
     isAdmin.value = false;
-    userSalt.value = "";
     userId.value = "";
     mustChangePassword.value = false;
     permissions.value = {};
     rendererGrants.value = null;
-    localStorage.removeItem("token");
     localStorage.removeItem("username");
     localStorage.removeItem("isAdmin");
-    localStorage.removeItem("userSalt");
     localStorage.removeItem("userId");
     localStorage.removeItem("mustChangePassword");
     localStorage.removeItem("permissions");
     localStorage.removeItem("rendererGrants");
-    syncAuthCookie("");
     // Release memory: clear player queue/audio, favorites, cached preload data
     // (dynamic imports avoid circular dependency at module load time)
     import("@/stores/player").then(({ usePlayerStore }) => {
@@ -119,5 +110,5 @@ export const useAuthStore = defineStore("auth", () => {
     }).catch(() => {});
   }
 
-  return { token, username, isAdmin, userSalt, userId, mustChangePassword, isLoggedIn, permissions, rendererGrants, hasPerm, canUseRenderer, login, logout, setPasswordChanged, setUsername };
+  return { username, isAdmin, userId, mustChangePassword, isLoggedIn, permissions, rendererGrants, hasPerm, canUseRenderer, login, logout, setPasswordChanged, setUsername };
 });

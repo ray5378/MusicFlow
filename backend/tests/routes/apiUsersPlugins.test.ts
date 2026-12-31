@@ -65,7 +65,7 @@ describe("users 域", () => {
   });
 
   it("POST /v1/users 建号;缺参不得 2xx", async () => {
-    const created = await call("alice", "POST", "/v1/users", { username: "carol", password: "carolpw" });
+    const created = await call("alice", "POST", "/v1/users", { username: "carol", password: "carolpass123" });
     expect(created.status, created.text.slice(0, 200)).toBe(200);
     expect(created.body.username).toBe("carol");
     expect(db.select().from(users).where(eq(users.username, "carol")).get()).toBeTruthy();

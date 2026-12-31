@@ -566,15 +566,15 @@ export const usePlayerStore = defineStore("player", () => {
   // 播放源 URL:远程歌(带 streamUrl)直接用它(需补 token),否则走后端 /rest/stream?id=。
   // timeOffsetSec > 0 时追加 `timeOffset`(0.1s 粒度)让服务端 ffmpeg 从该位置起出流(P2-4)。
   function getStreamUrl(song: Song, timeOffsetSec = 0): string {
-    const authStore = useAuthStore();
-    const token = authStore.token || "";
     // 2026-12-10（B 方案收窄）：本机流必须**自报身份**。服务端 `resolveRequestAf`
     // 拿 peerId 才能查到「本机输出采样率」与 per-player 配置；URL 里不带就等于让
     // 面板配置永远落缺省值（收窄到 local 之后，这里是那条配置唯一的生效入口）。
+    // 鉴权:2027-01-01 起会话凭据是 HttpOnly cookie(<audio> 同源请求自动携带),
+    // URL 不再拼接 ?token=。
     const peer = encodeURIComponent(localPeerId.value);
     const base = song.streamUrl
-      ? `${song.streamUrl}${song.streamUrl.includes("?") ? "&" : "?"}token=${encodeURIComponent(token)}&peerId=${peer}`
-      : `/rest/stream?id=${song.id}&token=${encodeURIComponent(token)}&peerId=${peer}`;
+      ? `${song.streamUrl}${song.streamUrl.includes("?") ? "&" : "?"}peerId=${peer}`
+      : `/rest/stream?id=${song.id}&peerId=${peer}`;
     return withTimeOffset(base, timeOffsetSec);
   }
   function getCoverUrl(id: string | undefined) { return coverUrl(id, 300); }
@@ -2688,15 +2688,15 @@ export const usePlayerStore = defineStore("player", () => {
    */
   function reportOffline(): void {
     const pid = localPeerId.value;
-    const token = useAuthStore().token;
-    if (!pid || !token) return;
+    if (!pid || !useAuthStore().isLoggedIn) return;
     try {
       void fetch(`/rest/api/v1/peers/${encodeURIComponent(pid)}/offline`, {
         method: "POST",
         keepalive: true,
         headers: {
           "Content-Type": "application/json",
-          Authorization: `Bearer ${token}`,
+          // 2027-01-01:会话凭据改由 HttpOnly cookie 自动携带;自定义头用于过 CSRF 门槛。
+          "X-MF-Requested-With": "web",
           "x-mf-client-id": getClientId(),
         },
         body: "{}",
@@ -2810,12 +2810,13 @@ export const usePlayerStore = defineStore("player", () => {
   function connectPeerWs(): void {
     disconnectPeerWs();
     const authStore = useAuthStore();
-    if (!authStore.token) return;
+    if (!authStore.isLoggedIn) return;
     const proto = location.protocol === "https:" ? "wss:" : "ws:";
     try {
       // clientId = 本标签页的临时端 ID,WS 侧据此只推「本实例自己的」本机播放器事件
-      // (同账号其它标签页/客户端的队列变动不会串到这里)。
-      peerWs = new WebSocket(`${proto}//${location.host}/ws?token=${encodeURIComponent(authStore.token)}&clientId=${encodeURIComponent(getClientId())}`);
+      // (同账号其它标签页/客户端的队列变动不会串到这里)。会话凭据由同源 HttpOnly
+      // cookie 随 upgrade 请求自动携带(2027-01-01),URL 不再带 token。
+      peerWs = new WebSocket(`${proto}//${location.host}/ws?clientId=${encodeURIComponent(getClientId())}`);
     } catch { return; }
     peerWs.onmessage = (ev) => {
       peerWsLastMsgAt = Date.now();

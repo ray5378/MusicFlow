@@ -9,6 +9,7 @@
 import type { Server } from "node:http";
 import { WebSocketServer, WebSocket } from "ws";
 import { authenticateWsToken } from "../ws/auth.js";
+import { extractWsToken } from "../ws/wsToken.js";
 import { createLogger } from "../../utils/logger.js";
 import { isHaosEnabled } from "./enabled.js";
 import {
@@ -79,7 +80,7 @@ export function initHaosWs(server: Server): void {
     let url: URL;
     try { url = new URL(req.url || "", `http://${req.headers.host || "localhost"}`); } catch { return; }
     if (url.pathname !== "/ws/haos") return;
-    const token = url.searchParams.get("token") || "";
+    const token = extractWsToken(req, url);
     const user = authenticateWsToken(token);
     if (!user) {
       socket.write("HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n");

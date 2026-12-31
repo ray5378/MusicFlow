@@ -27,7 +27,8 @@
 //        接收端按自身实例身份执行;权威队列变更另由 peer_queue_changed 广播 + updatedAt 仲裁。
 //
 // Auth: ?token=<jwt> on the upgrade URL (JWT only; long-lived API keys were
-// removed 2027-01-01).
+// removed 2027-01-01), or the same-origin HttpOnly `mf_token` cookie (browsers
+// cannot set headers on WebSocket; cookie is sent automatically on upgrade).
 //
 // Mounting: index.ts attaches the upgrade handler to the underlying
 // http.Server from @hono/node-server (see initWebSocketServer).
@@ -43,6 +44,7 @@ import { getPeerManager } from "../peer.js";
 import { getQueueController } from "../player/index.js";
 import { getGroupManager } from "../group/index.js";
 import { authenticateWsToken, WsUser } from "./auth.js";
+import { extractWsToken } from "./wsToken.js";
 import { sanitizeClientId, maskLocalPeerId, buildLocalPeerId, clientIdOfLocalPeer, userIdOfLocalPeer } from "../../utils/peerId.js";
 import {
   canUseRenderer,
@@ -126,7 +128,7 @@ export function initWebSocketServer(server: import("http").Server): void {
       log.info(`upgrade ignored path=${url.pathname} from=${req.socket.remoteAddress}`);
       return; // other upgrades handled elsewhere
     }
-    const token = url.searchParams.get("token") || "";
+    const token = extractWsToken(req, url);
     const user = authenticateWsToken(token);
     if (!user) {
       // 只记参数名不记取值:token(JWT)在 query 里,原文落日志等于泄露会话凭据。

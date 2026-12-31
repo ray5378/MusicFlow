@@ -97,17 +97,15 @@ app.component("PlatformBadge", PlatformBadge);
 async function bootstrap() {
   // 在首帧渲染前落地界面语言偏好(默认 zh-CN)。必须在 mount 之前执行,
   // 否则 el-config-provider 第一次读取 locale 时拿不到持久化语言。
-  // 首屏数据预取(2026-11-09):必须早于 mount —— 让首屏 3 个 GET 与应用启动
-  // (路由解析/布局/Element Plus 初始化,实测 140ms+)并行,而不是等 Home 组件
-  // mount 后才发(实测首个业务请求在 304~584ms)。先实例化 auth store:它会把
-  // JWT 同步到 mf_token cookie,也让 api 拦截器读得到 token;没有 token 不预取。
+  // 会话凭据由服务端 HttpOnly cookie 承载(2027-01-01),前端不再持有 token;
+  // 未登录(无本地画像)时不预取。
   const auth = useAuthStore(pinia);
   // 皮肤首帧落地（与 index.html 内联脚本同源，防闪；同时绑定多标签页同步）
   useThemeStore(pinia).init();
   // 预取只在「落地页就是首页」时做(2026-11-10):此前无条件预取,导致其余 16 个
   // 路由首屏都白拉 /recommend/home-cards 与 /home/playlist-pool(实测后者可慢至
   // 2s),既拉回几十 KB 用不到的数据,又与渲染关键请求抢 HTTP/1.1 的 6 条连接。
-  if (auth.token && router.resolve(window.location.pathname).name === "Home") prefetchHomeData();
+  if (auth.isLoggedIn && router.resolve(window.location.pathname).name === "Home") prefetchHomeData();
   const localeStore = useLocaleStore(pinia);
   // 英文用户:先拉 en-US 语言包再首帧渲染,避免首屏回落到中文。
   await loadLocaleMessages(localeStore.lang);

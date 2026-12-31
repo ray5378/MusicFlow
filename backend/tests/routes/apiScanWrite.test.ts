@@ -141,7 +141,7 @@ const WRITES: Array<[string, string, any]> = [
 ];
 
 const KNOWN: Array<[string, string, number, string]> = [
-  ["POST", "/v1/users", 500, "缺 username/password 未校验 -> NOT NULL 约束冒泡成 500"],
+  ["POST", "/v1/users", 400, "缺 username 已补入参校验 -> 400(原 500,2027-01-01 加固修复)"],
   ["POST", "/v1/sources", 500, "缺 name 未校验 -> NOT NULL 约束冒泡成 500"],
   ["POST", "/v1/plugins", 500, "缺 name 未校验 -> NOT NULL 约束冒泡成 500"],
   ["POST", "/v1/wish", 500, "缺 song_title 未校验 -> NOT NULL 约束冒泡成 500"],

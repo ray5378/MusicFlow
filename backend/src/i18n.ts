@@ -211,6 +211,8 @@ const CATALOG: Record<BackendLocale, Catalog> = {
     "errors.token.notExist": "token 不存在",
 
     "errors.user.passwordEmpty": "新密码不能为空",
+    "errors.user.passwordTooWeak": "密码至少 8 位,且不能是常见弱口令或重复字符",
+    "errors.user.oldPasswordWrong": "原密码不正确",
     "errors.user.nameEmpty": "用户名不能为空",
     "errors.user.nameTaken": "用户名已被占用",
     "errors.user.selfDelete": "不能删除当前登录账号",
@@ -412,6 +414,8 @@ const CATALOG: Record<BackendLocale, Catalog> = {
     "errors.token.notExist": "Token does not exist",
 
     "errors.user.passwordEmpty": "The new password must not be empty",
+    "errors.user.passwordTooWeak": "Password must be at least 8 characters and not a common weak password",
+    "errors.user.oldPasswordWrong": "Current password is incorrect",
     "errors.user.nameEmpty": "The username must not be empty",
     "errors.user.nameTaken": "Username already taken",
     "errors.user.selfDelete": "Cannot delete the current logged-in account",

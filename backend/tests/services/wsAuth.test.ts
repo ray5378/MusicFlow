@@ -28,8 +28,8 @@ function makeUser(o: { id: string; username?: string; isAdmin?: 0 | 1; isActive?
   );
 }
 
-const tokenFor = (uid: string) => jwt.sign({ uid }, getJwtSecret(), { expiresIn: "1h" });
-const subTokenFor = (sub: string) => jwt.sign({ sub }, getJwtSecret(), { expiresIn: "1h" });
+const tokenFor = (uid: string) => jwt.sign({ uid }, getJwtSecret(), { expiresIn: "1h", issuer: "ND" });
+const subTokenFor = (sub: string) => jwt.sign({ sub }, getJwtSecret(), { expiresIn: "1h", issuer: "ND" });
 
 beforeAll(() => {
   initDatabase();

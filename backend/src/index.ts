@@ -26,6 +26,8 @@ import { applyLogLevelFromSettings } from "./services/logSettings.js";
 import { authMiddleware } from "./middleware/auth.js";
 import { subsonicCompat } from "./middleware/subsonicCompat.js";
 import { isRestAuthExemptPath } from "./middleware/restExempt.js";
+import { securityHeadersMiddleware } from "./middleware/securityHeaders.js";
+import { getCorsOrigins } from "./utils/env.js";
 import { registerBuiltinPlugins } from "./plugins/builtins.js";
 import { discoverExternalPlugins, startPluginIdleSweeper } from "./plugins/discovery.js";
 import { startPluginHotReload } from "./plugins/hotReload.js";
@@ -56,6 +58,10 @@ app.use("*", async (c, next) => {
   return runWithLocale(locale, () => next());
 });
 
+// 安全响应头(2027-01-01):全站兜底 X-Content-Type-Options / X-Frame-Options /
+// Referrer-Policy / HSTS(见 middleware/securityHeaders.ts)。反代已注入时以其为准。
+app.use("*", securityHeadersMiddleware);
+
 // 请求级追踪 id:API/webhook 请求生成一个短 id 放进 AsyncLocalStorage,
 // debug 日志自动附加 `tid=`(见 utils/logger.ts)。排查「一次拖动进度条」这类
 // 多层级联问题时,HTTP 入口 / QueueController / DLNA SOAP / sendspin 各层的
@@ -81,11 +87,22 @@ app.use("*", async (c, next) => {
   }
 });
 
-// 跨域固定「反射请求方 Origin」:同源页面(Web 管理端)不触发 CORS,跨域浏览器客户端
-// (如 Home Assistant Lovelace 卡片)需要把请求方 Origin 原样回写才能直接调用 REST/WS。
-// 鉴权是 token-in-URL 而非 cookie,因此 CORS 在此并非安全边界。
+// 跨域策略(2027-01-01 安全加固):
+//  - 配置了 env CORS_ORIGINS(逗号分隔白名单)时,仅白名单内的 Origin 允许跨域;
+//  - 未配置时保持兼容:反射请求方 Origin(Home Assistant Lovelace 卡片等浏览器端
+//    跨域直连 REST 需要用 Authorization: Bearer),但永不下发
+//    Access-Control-Allow-Credentials -- 浏览器跨域 fetch 默认不携带 cookie
+//    (credentials: same-origin),服务端也不返回 ACAC,故 cookie 会话无法被跨站读取;
+//    Web 管理端与页面同源,不依赖 CORS。
+const corsWhitelist = getCorsOrigins();
 app.use("*", cors({
-  origin: (origin) => origin,
+  origin: (origin) => {
+    if (!origin) return origin;
+    if (!corsWhitelist) return origin;
+    const normalized = String(origin).replace(/\/+$/, "");
+    return corsWhitelist.includes(normalized) ? origin : (null as any);
+  },
+  credentials: false,
 }));
 
 // Compress JSON/HTML responses (gzip) so list payloads over a phone's mobile
@@ -136,7 +153,8 @@ app.use("/rest/api/*", authMiddleware);
 app.route("/rest/api", apiRoutes);
 app.use("/api/*", authMiddleware);
 app.route("/api", navidromeRoutes);
-app.get("/ping", (c) => c.json({ status: "ok", version: APP_VERSION, commit: APP_COMMIT }));
+// /ping 为公开端点(反代健康检查/客户端探测):只回版本号,不回 commit hash(减少指纹信息)。
+app.get("/ping", (c) => c.json({ status: "ok", version: APP_VERSION }));
 
 // ==================== 音流 Webhook(免鉴权,凭「通用播放器控制」渠道 token 触发) ====================
 // 注册在 /rest、/api 鉴权中间件之外,外部工具(GET 或 POST)直接打开链接即可触发:

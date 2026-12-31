@@ -48,7 +48,6 @@ import { computed, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from 
 import { useI18n } from "vue-i18n";
 import HaosIcon from "./HaosIcon.vue";
 import { cameraStreamUrl } from "../api";
-import { useAuthStore } from "@/stores/auth";
 import { useHaosStore } from "../store";
 import type { HaosCard } from "../types";
 
@@ -57,7 +56,6 @@ const props = withDefaults(defineProps<{ card: HaosCard; editing: boolean; zooma
 });
 const { t } = useI18n();
 const store = useHaosStore();
-const auth = useAuthStore();
 
 const rootRef = ref<HTMLElement | null>(null);
 const videoRef = ref<HTMLVideoElement | null>(null);
@@ -134,11 +132,8 @@ async function startPlayer(): Promise<void> {
       loading.value = false;
       return;
     }
-    const instance = new Hls({
-      xhrSetup: (xhr: XMLHttpRequest) => {
-        if (auth.token) xhr.setRequestHeader("Authorization", `Bearer ${auth.token}`);
-      },
-    });
+    // 会话凭据为 HttpOnly cookie(2027-01-01),同源 XHR 由浏览器自动携带,不再注入 Authorization 头。
+    const instance = new Hls();
     hls = instance;
     instance.on(Hls.Events.ERROR, (_event: unknown, data: any) => {
       if (data?.fatal) {

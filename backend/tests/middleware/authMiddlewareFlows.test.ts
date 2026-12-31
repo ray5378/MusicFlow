@@ -83,7 +83,7 @@ describe("?token= 查询参数", () => {
 
   it("JWT 只带 sub(无 uid)→ 也能定位用户", async () => {
     const id = insertUser({ username: "subonly" });
-    const token = jwt.sign({ sub: id }, getJwtSecret());
+    const token = jwt.sign({ sub: id }, getJwtSecret(), { issuer: "ND" });
     const res = await makeApp().request(`/ping?token=${token}`);
     expect(res.status).toBe(200);
     expect((await body(res)).user.id).toBe(id);
@@ -129,12 +129,13 @@ describe("OpenSubsonic u/t/s(token = md5(明文口令 + 客户端盐))", () => {
     expect((await body(res)).user.id).toBe(id);
   });
 
-  it("历史用户无 pass_enc → 回落 md5(password+salt)", async () => {
-    const id = insertUser({ username: "legacy1", password: md5("secret"), passEnc: null });
+  it("历史用户无 pass_enc:旧 valid1(pass-the-hash,md5(存储哈希+salt))已移除 → 401", async () => {
+    // 2027-01-01 安全加固:valid1 等价于 pass-the-hash 已删除;无 pass_enc 的历史用户
+    // 只能走 valid2(见下一用例),登录一次后 pass_enc 会自动补齐。
+    insertUser({ username: "legacy1", password: md5("secret"), passEnc: null });
     const salt = "s1";
     const res = await makeApp().request(`/ping?u=legacy1&s=${salt}&t=${md5(md5("secret") + salt)}`);
-    expect(res.status).toBe(200);
-    expect((await body(res)).user.id).toBe(id);
+    expect(res.status).toBe(401);
   });
 
   it("历史用户另一种口径 → md5(md5(password)+salt) 也认", async () => {

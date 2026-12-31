@@ -61,6 +61,33 @@ export function getJwtSecret(): string {
   }
 }
 
+/** 数据加密主密钥(密码 AES 密文 `pass_enc`、HAOS 令牌密文共用,各自做域隔离派生)。
+ *  env `PASS_ENC_KEY`(>=32 字符)优先;未配置时回退 JWT_SECRET(旧行为,兼容未升级部署)。
+ *  与签名密钥分离后:数据库/备份泄露不再同时等于能伪造 JWT。 */
+export function getPassEncKey(): string {
+  loadDotEnv();
+  const key = process.env.PASS_ENC_KEY;
+  if (key && key.length >= 32) return key;
+  return getJwtSecret();
+}
+
+/** 是否信任反向代理传来的客户端 IP 头(X-Forwarded-For / X-Real-IP)。
+ *  默认关闭:直连部署时伪造这两个头可绕过按 IP 的限流。反向代理部署设 TRUST_PROXY=1。 */
+export function isTrustProxy(): boolean {
+  loadDotEnv();
+  return process.env.TRUST_PROXY === "1";
+}
+
+/** 跨域白名单(2027-01-01 安全加固):env `CORS_ORIGINS` 逗号分隔(如 `https://ha.example.com,http://192.168.10.249:8123`)。
+ *  未配置时返回 null —— 由 index.ts 决定兼容策略(反射 Origin 但不放行 cookie 凭据)。 */
+export function getCorsOrigins(): string[] | null {
+  loadDotEnv();
+  const raw = process.env.CORS_ORIGINS;
+  if (!raw || !raw.trim()) return null;
+  const list = raw.split(",").map((s) => s.trim().replace(/\/+$/, "")).filter(Boolean);
+  return list.length ? list : null;
+}
+
 export function getPlayHistoryRetentionDays(): number {
   loadDotEnv();
   const raw = process.env.PLAY_HISTORY_RETENTION_DAYS;
