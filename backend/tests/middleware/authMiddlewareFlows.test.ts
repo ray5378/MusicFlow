@@ -1,10 +1,13 @@
-// middleware/auth.ts 补测:既有 auth.test.ts 只覆盖了 apiKey 索引的命中/失效/过期
-// 与 JWT Bearer,本文件补齐其余入口与所有「假分支」。
+// middleware/auth.ts 补测:既有 auth.test.ts 只覆盖了 JWT Bearer 与用户缓存,
+// 本文件补齐其余入口与所有「假分支」。
 //
 // 为什么值得单独测:鉴权是唯一的信任边界,它的每个凭据入口(URL ?token=、OpenSubsonic
 // u/t/s、旧式 u/p、X-ND-Authorization)都直接决定「谁被当成谁」。而这些分支的真实触发
-// 需要造出「老版本用户行」「只有明文 apiKey 的存量行」等历史数据形态 —— 靠人工在真机上
+// 需要造出「老版本用户行」等历史数据形态 —— 靠人工在真机上
 // 复现几乎不可能,正好是测试该补的地方。
+//
+// 长期 API Key(users.api_key / X-API-Key / apiKey 回落)已于 2027-01-01 移除,
+// 旧式 `mf_...` 凭据在各入口均返回 401(authCredentialFallbacks.test.ts 钉住)。
 //
 // 一条实现层面的观察(可读性/死代码,非缺陷):getParam 的 `|| q[name]?.[0]` 第三级在
 // Hono 下不可达 —— c.req.query(name) 与 c.req.queries()[name][0] 同源,前者有值时后者
@@ -86,13 +89,11 @@ describe("?token= 查询参数", () => {
     expect((await body(res)).user.id).toBe(id);
   });
 
-  it("有效 apiKey → JWT 解析失败后回落 apiKey,通过", async () => {
+  it("旧式长期 apiKey 放进 ?token= → 401(不再回落 API Key)", async () => {
     const apiKey = `mf_${uuidv4().replace(/-/g, "")}`;
-    const id = insertUser({ apiKey, apiKeyExpiresAt: null });
-    invalidateAuthCaches();
+    insertUser();
     const res = await makeApp().request(`/ping?token=${apiKey}`);
-    expect(res.status).toBe(200);
-    expect((await body(res)).user.id).toBe(id);
+    expect(res.status).toBe(401);
   });
 
   it("JWT 合法但 uid 指向已删除用户 → 401(不回落成任何人)", async () => {
@@ -101,7 +102,7 @@ describe("?token= 查询参数", () => {
     expect(res.status).toBe(401);
   });
 
-  it("token 既不是 JWT 也不是 apiKey → 401", async () => {
+  it("token 不是有效 JWT → 401", async () => {
     insertUser();
     const res = await makeApp().request("/ping?token=not-a-credential");
     expect(res.status).toBe(401);
@@ -314,42 +315,6 @@ describe("mf_token cookie", () => {
   });
 });
 
-// ==================== apiKey 索引:存量自愈 / 过期 / 禁用 ====================
-
-describe("apiKey 索引", () => {
-  it("明文 apiKey 即可认证成功（索引内存现算 hash，不落库）", async () => {
-    const apiKey = `mf_${uuidv4().replace(/-/g, "")}`;
-    const id = insertUser({ apiKey, apiKeyExpiresAt: null });
-
-    const res = await makeApp().request("/ping", { headers: { "X-API-Key": apiKey } });
-    expect(res.status).toBe(200);
-    expect((await body(res)).user.id).toBe(id);
-  });
-
-  it("已过期的 apiKey → 401", async () => {
-    const apiKey = `mf_${uuidv4().replace(/-/g, "")}`;
-    insertUser({ apiKey, apiKeyExpiresAt: "2000-01-01T00:00:00.000Z" });
-    const res = await makeApp().request("/ping", { headers: { "X-API-Key": apiKey } });
-    expect(res.status).toBe(401);
-  });
-
-  it("凭据有效但用户被禁用 → 401", async () => {
-    const apiKey = `mf_${uuidv4().replace(/-/g, "")}`;
-    insertUser({ apiKey, apiKeyExpiresAt: null, isActive: 0 });
-    const res = await makeApp().request("/ping", { headers: { "X-API-Key": apiKey } });
-    expect(res.status).toBe(401);
-  });
-
-  it("X-API-Key 无效时继续尝试其它凭据(不直接 401)", async () => {
-    const id = insertUser({ username: "fallthrough" });
-    const res = await makeApp().request("/ping", {
-      headers: { "X-API-Key": "mf_bogus", Authorization: `Bearer ${generateToken(id, "fallthrough", false)}` },
-    });
-    expect(res.status).toBe(200);
-    expect((await body(res)).user.id).toBe(id);
-  });
-});
-
 // ==================== 用户缓存 ====================
 
 describe("用户缓存(60s TTL)", () => {
@@ -417,17 +382,6 @@ describe("adminMiddleware", () => {
 // 为什么合在一起:这两件事是**同一次排障**会一起用到的 ——
 // 「客户端走 Basic 而后端不认」既是功能缺口(D:Basic),也是 401 查不出原因的一半原因(D26)。
 
-/** 给指定用户配一个有效 apiKey,返回明文。 */
-function apiKeyFor(id: string): string {
-  const apiKey = `mf_${uuidv4().replace(/-/g, "")}`;
-  db.update(users)
-    .set({ apiKey, apiKeyExpiresAt: null })
-    .where(eq(users.id, id))
-    .run();
-  invalidateAuthCaches();
-  return apiKey;
-}
-
 describe("HTTP Basic 认证(Authorization: Basic)", () => {
   it("明文口令 → 通过", async () => {
     const id = insertUser({ username: "basicuser", passEnc: encryptPassword("pw") });
@@ -459,14 +413,14 @@ describe("HTTP Basic 认证(Authorization: Basic)", () => {
 
   it("Basic 解码后没有冒号时,不挡住后面的凭据分支", async () => {
     const id = insertUser({ passEnc: encryptPassword("pw") });
-    const apiKey = apiKeyFor(id);
-    const res = await makeApp().request("/ping", {
+    const token = generateToken(id, "basic-fallthrough", false);
+    const res = await makeApp().request(`/ping?token=${token}`, {
       headers: {
         Authorization: `Basic ${Buffer.from("no-colon-here").toString("base64")}`,
-        "X-API-Key": apiKey,
       },
     });
     expect(res.status).toBe(200);
+    expect((await body(res)).user.id).toBe(id);
   });
 });
 

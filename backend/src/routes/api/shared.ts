@@ -263,11 +263,6 @@ export function findLocalRemotePlaylist(remoteId: string, source: string, name: 
   return null;
 }
 
-export function assertKeyAccess(c: Context, id: string) {
-  const user = c.get("user");
-  return id === user?.id || user?.isAdmin;
-}
-
 // 媒体源扫描任务状态已抽到 services/source/scanRunner.ts（手动 POST /scan 与
 // 每日定时扫描共用同一份状态与进度），此处转出以保持既有引用面不变。
 export { scanJobs, SCAN_JOB_TTL_MS, scanJobsSweep } from "../../services/source/scanRunner.js";

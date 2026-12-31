@@ -60,7 +60,8 @@ describe("users 域", () => {
     expect(ok.status).toBe(200);
     expect(Array.isArray(ok.body)).toBe(true);
     expect(ok.body[0]).not.toHaveProperty("passEnc");
-    expect(ok.body[0]).toHaveProperty("apiKeySet");
+    expect(ok.body[0]).not.toHaveProperty("apiKeySet");
+    expect(ok.body[0]).not.toHaveProperty("apiKeyExpiresAt");
   });
 
   it("POST /v1/users 建号;缺参不得 2xx", async () => {
@@ -82,7 +83,6 @@ describe("users 域", () => {
     expect(ok.body).toMatchObject({ success: true });
     const row = db.select().from(users).where(eq(users.id, "u3")).get()!;
     expect(row.mustChangePassword).toBe(0);
-    expect(row.apiKey).toBeNull();
   });
 
   it("PUT /v1/users/:id/username 权限/空名/重名/成功", async () => {
@@ -147,40 +147,19 @@ describe("users 域", () => {
     expect(Array.isArray(normal.body.rendererGrants)).toBe(true);
   });
 
-  it("api-key 自助签发/读取/撤销(含有效期)", async () => {
-    const before = await call("bob", "GET", "/v1/users/me/api-key");
-    expect(before.body.apiKey).toBeNull();
-    const issued = await call("bob", "POST", "/v1/users/me/api-key", { expiresInDays: 7 });
-    expect(issued.body.apiKey).toMatch(/^mf_/);
-    expect(issued.body.expiresAt).toBeTruthy();
-    const readBack = await call("bob", "GET", "/v1/users/me/api-key");
-    expect(readBack.body.apiKey).toBe(issued.body.apiKey);
-    const revoked = await call("bob", "DELETE", "/v1/users/me/api-key");
-    expect(revoked.body).toMatchObject({ success: true });
-    expect((await call("bob", "GET", "/v1/users/me/api-key")).body.apiKey).toBeNull();
-    // 永不失效(expiresInDays 缺省/0)
-    const forever = await call("bob", "POST", "/v1/users/me/api-key", {});
-    expect(forever.body.expiresAt).toBeNull();
-  });
-
-  it("api-key 代为签发:本人可、他人不可、目标不存在 404", async () => {
-    const other = await call("bob", "GET", "/v1/users/u1/api-key");
-    expect(other.status).toBe(403);
-    const otherPost = await call("bob", "POST", "/v1/users/u1/api-key", {});
-    expect(otherPost.status).toBe(403);
-    const otherDel = await call("bob", "DELETE", "/v1/users/u1/api-key");
-    expect(otherDel.status).toBe(403);
-    const self = await call("bob", "GET", "/v1/users/u2/api-key");
-    expect(self.status).toBe(200);
-    const issued = await call("bob", "POST", "/v1/users/u2/api-key", { expiresInDays: 1 });
-    expect(issued.body.apiKey).toMatch(/^mf_/);
-    expect(issued.body.expiresAt).toBeTruthy();
-    const missing = await call("alice", "GET", "/v1/users/nope/api-key");
-    expect(missing.status).toBe(404);
-    const missingPost = await call("alice", "POST", "/v1/users/nope/api-key", {});
-    expect(missingPost.status).toBe(404);
-    const del = await call("bob", "DELETE", "/v1/users/u2/api-key");
-    expect(del.body).toMatchObject({ success: true });
+  it("API Key 管理端点已移除(长期 API Key 于 2027-01-01 删除)", async () => {
+    const cases: Array<[string, string]> = [
+      ["GET", "/v1/users/me/api-key"],
+      ["POST", "/v1/users/me/api-key"],
+      ["DELETE", "/v1/users/me/api-key"],
+      ["GET", "/v1/users/u1/api-key"],
+      ["POST", "/v1/users/u1/api-key"],
+      ["DELETE", "/v1/users/u1/api-key"],
+    ];
+    for (const [method, path] of cases) {
+      const r = await call("alice", method, path);
+      expect(r.status, `${method} ${path}`).toBe(404);
+    }
   });
 });
 

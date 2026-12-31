@@ -1,13 +1,12 @@
 // MUST be the first import:隔离 DATA_DIR 后再加载后端模块。
 import "../plugins/_env.js";
 
-// middleware/auth.ts 的「凭据入口兜底」补测。
+// middleware/auth.ts 的「凭据入口」补测。
 //
-// 既有 authMiddlewareFlows.test.ts 已把六条凭据分支逐条走过一遍;这里补的是它没
-// 覆盖的两处**真实线上形态**:
-//   ① `Authorization: Bearer <apiKey>` —— HA 集成与 /rest/* 客户端按惯例只发 Bearer,
-//      里面装的却是长期 apiKey(而不是 JWT)。这条链路必须靠 jwt.verify 抛错后回落
-//      apiKey 索引才能通;一旦回落被砍掉,HA 集成会集体 401。
+// 长期 API Key(users.api_key、X-API-Key 头、Bearer/apiKey 回落)已于 2027-01-01 移除,
+// Web / HA 集成与卡片 / 客户端统一用用户名+密码登录换取 JWT。这里钉两件事:
+//   ① 旧式 `mf_...` 长期 key 从任何入口(X-API-Key、Bearer、?token=、X-ND-Authorization)
+//      都不再被接受 —— 即使数据库里残留旧值也拿不到用户。
 //   ② JWT 载荷只有 `sub` 没有 `uid`(外部签发 / 老版本 token)—— Bearer 与
 //      X-ND-Authorization 两个头都必须认,不能只认 ?token= 那一条。
 import { describe, it, expect, beforeEach, beforeAll, afterEach, vi } from "vitest";
@@ -65,21 +64,32 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-// ==================== Authorization: Bearer <apiKey>(HA / OpenSubsonic 客户端) ====================
+// ==================== 长期 API Key 已移除:任何入口都不再接受 ====================
 
-describe("Bearer 头里装 apiKey(不是 JWT)", () => {
-  it("jwt.verify 抛错后回落 apiKey 索引 → 通过(HA 集成的常规形态)", async () => {
-    const apiKey = `mf_${uuidv4().replace(/-/g, "")}`;
-    const id = insertUser({ apiKey, apiKeyExpiresAt: null });
+describe("长期 API Key 不再作为凭据", () => {
+  const legacyKey = () => `mf_${uuidv4().replace(/-/g, "")}`;
 
-    const res = await makeApp().request("/ping", { headers: { Authorization: `Bearer ${apiKey}` } });
-    expect(res.status).toBe(200);
-    expect((await body(res)).user.id).toBe(id);
+  it("X-API-Key 头 → 401", async () => {
+    insertUser();
+    const res = await makeApp().request("/ping", { headers: { "X-API-Key": legacyKey() } });
+    expect(res.status).toBe(401);
   });
 
-  it("Bearer 装的是**无效** apiKey → 401(回落失败不得静默放行)", async () => {
+  it("Authorization: Bearer <旧 key>(不是 JWT) → 401", async () => {
     insertUser();
-    const res = await makeApp().request("/ping", { headers: { Authorization: "Bearer mf_not_a_real_key" } });
+    const res = await makeApp().request("/ping", { headers: { Authorization: `Bearer ${legacyKey()}` } });
+    expect(res.status).toBe(401);
+  });
+
+  it("?token=<旧 key> → 401", async () => {
+    insertUser();
+    const res = await makeApp().request(`/ping?token=${legacyKey()}`);
+    expect(res.status).toBe(401);
+  });
+
+  it("X-ND-Authorization: Bearer <旧 key> → 401", async () => {
+    insertUser();
+    const res = await makeApp().request("/ping", { headers: { "X-ND-Authorization": `Bearer ${legacyKey()}` } });
     expect(res.status).toBe(401);
   });
 });

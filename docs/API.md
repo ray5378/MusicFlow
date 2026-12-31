@@ -9,15 +9,14 @@
 
 ## 1. 鉴权
 
-`middleware/auth.ts` 统一支持（Bearer 两种 + OpenSubsonic 两种 + token 参数，任选其一）：
+`middleware/auth.ts` 统一支持（JWT 两种 + OpenSubsonic 两种 + token 参数，任选其一；长期 API Key 已于 2027-01-01 移除）：
 
 | 方式 | 头/参数 | 适用 |
 |---|---|---|
 | Bearer JWT | `Authorization: Bearer <token>` | 登录后 24h 有效，前端/脚本 |
-| Bearer API Key | `Authorization: Bearer <apiKey>` | 常驻客户端（HA 集成），`/v1/users/me/api-key` 生成，可吊销 |
 | OpenSubsonic u/t/s | `?u=&t=&s=`（`t=md5(密码+盐)`） | Subsonic 客户端 |
 | OpenSubsonic u/p | `?u=&p=enc:<base64>` | Subsonic 客户端 |
-| token 参数 | `?token=<jwt或apiKey>` | WS 与代理兜底 |
+| token 参数 | `?token=<jwt>` | WS 与代理兜底 |
 
 登录：`POST /rest/api/v1/auth/login`（body `{ username, password }`）→ `{ token }`。
 首次启动自动创建 `admin / admin`（登录后强制改密）。
@@ -34,7 +33,6 @@
 | POST | `/auth/login` | 登录（见上；实际挂载 `/rest/api/v1/auth/login`） |
 | GET | `/users/me` | 当前用户信息（卡片直连用） |
 | GET/POST | `/users`、`/users/:id`、`PUT /users/:id/password`、`PUT /users/:id/username` | 用户管理（admin） |
-| GET/POST/DELETE | `/users/me/api-key`、`/users/:id/api-key` | API Key 生成/吊销 |
 
 ### 2.2 曲库浏览（内容）
 | 方法 | 路径 | 说明 |

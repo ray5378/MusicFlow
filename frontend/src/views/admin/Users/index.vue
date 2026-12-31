@@ -12,7 +12,6 @@
             <div class="tags">
               <el-tag :type="user.isAdmin ? 'danger' : undefined" size="small">{{ user.isAdmin ? t('admin.users.admin') : t('admin.users.normal') }}</el-tag>
               <el-tag :type="user.isActive ? 'success' : 'info'" size="small">{{ user.isActive ? t('admin.users.active') : t('admin.users.inactive') }}</el-tag>
-              <el-tag v-if="user.apiKeySet" type="warning" size="small">API Key</el-tag>
             </div>
           </div>
         </div>
@@ -20,7 +19,6 @@
           <el-button size="small" type="primary" plain @click="openAccessDialog(user)">{{ t('admin.users.permission') }}</el-button>
           <el-button size="small" @click="showUsernameDialog(user)">{{ t('admin.users.editUsername') }}</el-button>
           <el-button size="small" @click="showPasswordDialog(user)">{{ t('admin.users.editPassword') }}</el-button>
-          <el-button size="small" @click="openKeyDialog(user)">API Key</el-button>
           <el-button size="small" type="danger" plain :disabled="user.id === authStore.userId" @click="deleteUser(user)">{{ t('admin.users.deleteUser') }}</el-button>
         </div>
       </el-card>
@@ -59,60 +57,6 @@
       <template #footer>
         <el-button @click="showNameDialog = false">{{ t('common.cancel') }}</el-button>
         <el-button type="primary" @click="changeUsername">{{ t('common.confirm') }}</el-button>
-      </template>
-    </el-dialog>
-
-    <el-dialog v-model="showKeyDialog" :title="`API Key — ${keyForm.username}`" width="520px" :append-to-body="true">
-      <div class="key-dialog" v-loading="keyForm.loading">
-        <p class="key-desc">
-          {{ t('admin.users.keyDesc') }}
-        </p>
-        <div v-if="keyForm.apiKey" class="key-box">
-          <el-input
-            v-model="keyForm.apiKey"
-            readonly
-            class="key-input"
-            :type="keyForm.visible ? 'text' : 'password'"
-          >
-            <template #append>
-              <el-button @click="keyForm.visible = !keyForm.visible">{{ keyForm.visible ? t('admin.users.hide') : t('admin.users.show') }}</el-button>
-            </template>
-          </el-input>
-          <el-button
-            class="key-copy"
-            type="primary"
-            plain
-            @click="copyKey"
-          >
-            {{ t('admin.users.copy') }}
-          </el-button>
-          <div class="key-meta">
-            {{ t('admin.users.keyExpiry', { date: keyForm.expiresAt ? keyForm.expiresAt.slice(0, 10) : '', expires: keyForm.expiresAt ? t('admin.users.expiresOn') : t('admin.users.neverExpires') }) }}
-          </div>
-        </div>
-        <el-empty v-else :description="t('admin.users.noApiKey')" :image-size="60" />
-
-        <el-form label-width="80px" class="key-form">
-          <el-form-item :label="t('admin.users.expiry')">
-            <el-select v-model="keyForm.expiresInDays" style="width: 160px">
-              <el-option :label="t('admin.users.neverExpires')" :value="0" />
-              <el-option :label="t('admin.users.expiryDays', { days: 30 })" :value="30" />
-              <el-option :label="t('admin.users.expiryDays', { days: 90 })" :value="90" />
-              <el-option :label="t('admin.users.expiryDays', { days: 365 })" :value="365" />
-            </el-select>
-          </el-form-item>
-        </el-form>
-
-        <el-alert type="warning" :closable="false" show-icon>
-          {{ t('admin.users.revokePwdHint') }}
-        </el-alert>
-      </div>
-      <template #footer>
-        <el-button @click="showKeyDialog = false">{{ t('common.close') }}</el-button>
-        <el-button v-if="keyForm.apiKey" type="danger" plain :loading="keyForm.loading" @click="revokeKey">{{ t('admin.users.revoke') }}</el-button>
-        <el-button type="primary" :loading="keyForm.loading" @click="generateKey">
-          {{ keyForm.apiKey ? t('admin.users.regenerate') : t('admin.users.generate') }}
-        </el-button>
       </template>
     </el-dialog>
 
@@ -177,7 +121,6 @@ import { ElMessage, ElMessageBox } from "element-plus";
 import EmptyState from "@/components/EmptyState.vue";
 import api from "@/api";
 import { useAuthStore } from "@/stores/auth";
-import { copyText } from "@/utils/clipboard";
 import { ACCESS_CATEGORIES, ACCESS_CATEGORY_LABEL_KEYS } from "@/config/accessCategories";
 import { peerTargetMeta } from "@/utils/playerTargetMeta";
 
@@ -190,17 +133,6 @@ const showNameDialog = ref(false);
 const newUser = reactive({ username: "", password: "" });
 const pwdForm = reactive({ userId: "", newPassword: "" });
 const nameForm = reactive({ userId: "", username: "" });
-
-const showKeyDialog = ref(false);
-const keyForm = reactive({
-  userId: "",
-  username: "",
-  apiKey: "",
-  expiresAt: null as string | null,
-  expiresInDays: 0,
-  visible: false,
-  loading: false,
-});
 
 // 细粒度权限(功能权限 + 播放器授权);分类值来自后端("曲库/歌单/..." 数据契约),配置见 src/config/accessCategories.ts
 const showAccessDialog = ref(false);
@@ -308,80 +240,6 @@ async function changeUsername() {
   loadUsers();
 }
 
-async function openKeyDialog(user: any) {
-  keyForm.userId = user.id;
-  keyForm.username = user.username;
-  keyForm.apiKey = "";
-  keyForm.expiresAt = null;
-  keyForm.expiresInDays = 0;
-  keyForm.visible = false;
-  showKeyDialog.value = true;
-  keyForm.loading = true;
-  try {
-    const res = await api.get(`/rest/api/v1/users/${user.id}/api-key`);
-    keyForm.apiKey = res.data.apiKey || "";
-    keyForm.expiresAt = res.data.expiresAt || null;
-  } catch {
-    ElMessage.error(t("admin.users.loadKeyFailed"));
-  } finally {
-    keyForm.loading = false;
-  }
-}
-
-async function generateKey() {
-  if (keyForm.apiKey) {
-    try {
-      await ElMessageBox.confirm(
-        t("admin.users.regenerateConfirm", { username: keyForm.username }),
-        t("admin.users.regenerateTitle"),
-        { type: "warning" },
-      );
-    } catch { return; }
-  }
-  keyForm.loading = true;
-  try {
-    const res = await api.post(`/rest/api/v1/users/${keyForm.userId}/api-key`, {
-      expiresInDays: keyForm.expiresInDays,
-    });
-    keyForm.apiKey = res.data.apiKey;
-    keyForm.expiresAt = res.data.expiresAt || null;
-    keyForm.visible = true;
-    ElMessage.success(t("admin.users.generated"));
-    loadUsers();
-  } catch {
-    ElMessage.error(t("admin.users.generateFailed"));
-  } finally {
-    keyForm.loading = false;
-  }
-}
-
-async function revokeKey() {
-  try {
-    await ElMessageBox.confirm(
-      t("admin.users.revokeConfirm", { username: keyForm.username }),
-      t("admin.users.revokeTitle"),
-      { type: "warning" },
-    );
-  } catch { return; }
-  keyForm.loading = true;
-  try {
-    await api.delete(`/rest/api/v1/users/${keyForm.userId}/api-key`);
-    keyForm.apiKey = "";
-    keyForm.expiresAt = null;
-    keyForm.visible = false;
-    ElMessage.success(t("admin.users.revoked"));
-    loadUsers();
-  } catch {
-    ElMessage.error(t("admin.users.revokeFailed"));
-  } finally {
-    keyForm.loading = false;
-  }
-}
-
-async function copyKey() {
-  await copyText(keyForm.apiKey);
-}
-
 async function deleteUser(user: any) {
   try {
     await ElMessageBox.confirm(t("admin.users.deleteUserConfirm", { username: user.username }), t("admin.users.deleteUser"), { type: "warning" });
@@ -407,14 +265,6 @@ onMounted(loadUsers);
     .user-info { h3 { margin: 0 0 10px; color: var(--fnos-text-primary); font-size: 16px; } .tags { display: flex; gap: 6px; flex-wrap: wrap; } }
   }
   .user-actions { margin-top: 16px; display: flex; gap: 8px; flex-wrap: wrap; }
-}
-.key-dialog {
-  .key-desc { margin: 0 0 14px; font-size: 13px; line-height: 1.6; color: var(--fnos-text-secondary); }
-  .key-box { margin-bottom: 8px; display: flex; gap: 8px; align-items: stretch; flex-wrap: wrap; }
-  .key-box .key-input { flex: 1 1 auto; min-width: 0; }
-  .key-box .key-copy { flex: 0 0 auto; }
-  .key-meta { flex-basis: 100%; margin-top: 8px; font-size: 12px; color: var(--fnos-text-tertiary); }
-  .key-form { margin-top: 12px; :deep(.el-form-item) { margin-bottom: 12px; } }
 }
 .access-dialog {
   .access-body { min-height: 120px; max-height: 60vh; overflow-y: auto; padding-right: 4px; }

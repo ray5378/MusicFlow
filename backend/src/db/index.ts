@@ -128,8 +128,6 @@ export function initDatabase() {
       is_admin INTEGER DEFAULT 0,
       is_active INTEGER DEFAULT 1,
       email TEXT DEFAULT '',
-      api_key TEXT,
-      api_key_expires_at TEXT,
       must_change_password INTEGER DEFAULT 0,
       last_active_at TEXT,
       created_at TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),

@@ -603,7 +603,7 @@ app.get("/v1/plugins/:id/runtime", adminMiddleware, async (c) => {
 //   ① method 在白名单内(与 sandbox.ts CAP_METHODS.qrLogin 对齐);
 //   ② 插件已启用且 manifest.capabilities 声明 "qrLogin"(getEnabledByCapability 枚举);
 //   ③ makeImpl 门面上真实存在该方法(插件未实现 → 不暴露)。
-// 合规:此端点只触发插件自定义交互,不修改 apiKey/密码,非「鉴权写操作」,
+// 合规:此端点只触发插件自定义交互,不修改密码/用户资料,非「鉴权写操作」,
 // 无需 invalidateAuthCaches(与 /v1/recommend/refresh 同判)。
 app.post("/v1/plugins/:id/action", adminMiddleware, async (c) => {
   const id = c.req.param("id");

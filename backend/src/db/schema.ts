@@ -10,8 +10,6 @@ export const users = sqliteTable("users", {
   isAdmin: integer("is_admin").default(0),
   isActive: integer("is_active").default(1),
   email: text("email").default(""),
-  apiKey: text("api_key"),
-  apiKeyExpiresAt: text("api_key_expires_at"),
   mustChangePassword: integer("must_change_password").default(0),
   /** 最近活跃时间(任意认证请求节流更新;每日任务按 >= now-7d 选活跃用户)。 */
   lastActiveAt: text("last_active_at"),

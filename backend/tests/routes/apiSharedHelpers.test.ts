@@ -25,7 +25,6 @@ import {
   genreIdFor,
   buildArtistList,
   normalizePlaylistName,
-  assertKeyAccess,
 } from "../../src/routes/api/shared.js";
 import { getPeerManager } from "../../src/services/peer.js";
 
@@ -39,14 +38,6 @@ describe("shared: 基础工具", () => {
   it("normalizePlaylistName 去空白/省略号/小写", () => {
     expect(normalizePlaylistName("  精选…  ")).toBe("精选");
     expect(normalizePlaylistName(null)).toBe("");
-  });
-
-  it("assertKeyAccess:本人或管理员放行,他人拒绝", () => {
-    const mk = (user: any) => ({ get: () => user }) as any;
-    // 返回的是 `id === user.id || user.isAdmin` 的原始值(0/1 或 boolean),只判真假。
-    expect(assertKeyAccess(mk({ id: "u1", isAdmin: 0 }), "u1")).toBeTruthy();
-    expect(assertKeyAccess(mk({ id: "u2", isAdmin: 0 }), "u1")).toBeFalsy();
-    expect(assertKeyAccess(mk({ id: "u9", isAdmin: 1 }), "u1")).toBeTruthy();
   });
 
   it("isBuiltinRow 按 id / name 命中内置插件集合(内置永久启用判定)", () => {

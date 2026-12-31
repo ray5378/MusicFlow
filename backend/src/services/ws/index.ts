@@ -26,9 +26,8 @@
 //        Web/HA 遥控安卓/Windows 客户端的通道:action ∈ play|pause|stop|next|prev|seek|volume。
 //        接收端按自身实例身份执行;权威队列变更另由 peer_queue_changed 广播 + updatedAt 仲裁。
 //
-// Auth: ?token=<apiKey|jwt> on the upgrade URL. The same Bearer logic as
-// auth.ts (JWT first, then API key) applies, so HA integrations present the
-// user's long-lived apiKey here.
+// Auth: ?token=<jwt> on the upgrade URL (JWT only; long-lived API keys were
+// removed 2027-01-01).
 //
 // Mounting: index.ts attaches the upgrade handler to the underlying
 // http.Server from @hono/node-server (see initWebSocketServer).
@@ -130,7 +129,8 @@ export function initWebSocketServer(server: import("http").Server): void {
     const token = url.searchParams.get("token") || "";
     const user = authenticateWsToken(token);
     if (!user) {
-      log.warn(`upgrade 401 from=${req.socket.remoteAddress} tokenLen=${token.length} q=${url.searchParams.toString().slice(0, 120)}`);
+      // 只记参数名不记取值:token(JWT)在 query 里,原文落日志等于泄露会话凭据。
+      log.warn(`upgrade 401 from=${req.socket.remoteAddress} tokenLen=${token.length} qkeys=${[...url.searchParams.keys()].join(",")}`);
       socket.write("HTTP/1.1 401 Unauthorized\r\n\r\n");
       socket.destroy();
       return;

@@ -4,7 +4,7 @@
 //   { type: "haos_status", ...HaosStatus }
 //   { type: "haos_snapshot", entities, areas, haVersion, lastSyncAt }
 //   { type: "haos_state_changed", entity_id, state, attributes, last_changed, last_updated }
-// 鉴权:?token=<apiKey|jwt>(与 /ws 相同);所有登录用户均可连接,
+// 鉴权:?token=<jwt>(与 /ws 相同,长期 API Key 已移除);所有登录用户均可连接,
 // 连接后按 user.id 挂入对应 HAOS 会话,只接收该用户自己 HA 的推送。
 import type { Server } from "node:http";
 import { WebSocketServer, WebSocket } from "ws";

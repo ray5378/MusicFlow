@@ -20,7 +20,6 @@ import {
   BusinessErrorCode,
   adminMiddleware,
   apiError,
-  assertKeyAccess,
   clearPlaylistCoverCache,
   db,
   effectiveAccessView,
@@ -41,7 +40,6 @@ import {
   playlistFavorites,
   playlistSongs,
   playlists,
-  randomBytes,
   replaceRendererGrants,
   replaceUserPermissions,
   userFavoriteAlbums,
@@ -54,7 +52,7 @@ import {
 
 export function registerUsers(app: Hono): void {
 app.get("/v1/users", adminMiddleware, (c) => {
-  return c.json(db.select().from(users).all().map(u => ({ id: u.id, username: u.username, isAdmin: !!u.isAdmin, isActive: !!u.isActive, apiKeySet: !!u.apiKey, apiKeyExpiresAt: u.apiKeyExpiresAt, createdAt: u.createdAt, updatedAt: u.updatedAt })));
+  return c.json(db.select().from(users).all().map(u => ({ id: u.id, username: u.username, isAdmin: !!u.isAdmin, isActive: !!u.isActive, createdAt: u.createdAt, updatedAt: u.updatedAt })));
 });
 
 app.post("/v1/users", adminMiddleware, async (c) => {
@@ -73,8 +71,8 @@ app.put("/v1/users/:id/password", async (c) => {
   const body = await c.req.json();
   if (!body.newPassword) return c.json(apiError(BusinessErrorCode.INVALID_PARAM, "errors.user.passwordEmpty"), 400);
   const newSubsonicSalt = Math.random().toString(16).substring(2, 10);
-  db.update(users).set({ password: md5(body.newPassword + newSubsonicSalt), subsonicSalt: newSubsonicSalt, passEnc: encryptPassword(body.newPassword), mustChangePassword: 0, apiKey: null, updatedAt: new Date().toISOString() }).where(eq(users.id, id)).run();
-  invalidateAuthCaches(); // 密码变更会清空 apiKey → 重建鉴权索引
+  db.update(users).set({ password: md5(body.newPassword + newSubsonicSalt), subsonicSalt: newSubsonicSalt, passEnc: encryptPassword(body.newPassword), mustChangePassword: 0, updatedAt: new Date().toISOString() }).where(eq(users.id, id)).run();
+  invalidateAuthCaches(); // 密码变更后失效用户缓存
   return c.json({ success: true });
 });
 
@@ -210,9 +208,9 @@ app.get("/v1/access/renderers", adminMiddleware, (c) => {
   return c.json({ success: true, renderers: [...dlna, ...airplay, ...groups] });
 });
 
-// ==================== Current user (HA integration health check) ====================
-// Used by the hass-musicflow config flow to verify the API key works.
-// 附带细粒度权限载荷(与登录一致),供前端刷新后恢复菜单/播放器可见性。
+// ==================== Current user (健康检查 / 权限恢复) ====================
+// 集成与现代客户端用用户名+密码登录换取 JWT 后调用;附带细粒度权限载荷(与登录一致),
+// 供前端刷新后恢复菜单/播放器可见性。
 
 app.get("/v1/users/me", (c) => {
   const user = c.get("user");
@@ -225,93 +223,6 @@ app.get("/v1/users/me", (c) => {
     permissions: isAdmin ? { admin: true } : getUserPermissions(user.id),
     rendererGrants: isAdmin ? null : [...getUserRendererGrants(user.id)].sort(),
   });
-});
-
-// ==================== API Key (long-lived token for third-party clients) ====================
-// JWT expires in 24h, which is useless for an always-on client like the Home
-// Assistant integration. middleware/auth.ts already accepts users.api_key as a
-// Bearer fallback — this is the missing management surface for it.
-// Stored in plaintext because authenticateApiKey() compares it directly; that
-// also lets the user re-read the key later instead of it being show-once.
-
-app.get("/v1/users/me/api-key", (c) => {
-  const user = c.get("user");
-  const row = db.select().from(users).where(eq(users.id, user!.id)).get();
-  return c.json({
-    apiKey: row?.apiKey || null,
-    expiresAt: row?.apiKeyExpiresAt || null,
-  });
-});
-
-// body: { expiresInDays?: number }  — omit or 0 for a key that never expires
-
-app.post("/v1/users/me/api-key", async (c) => {
-  const user = c.get("user");
-  const body = await c.req.json().catch(() => ({} as any));
-  const days = Number(body?.expiresInDays) || 0;
-  const apiKey = `mf_${randomBytes(24).toString("base64url")}`;
-  const expiresAt = days > 0
-    ? new Date(Date.now() + days * 86400_000).toISOString()
-    : null;
-  db.update(users)
-    .set({ apiKey, apiKeyExpiresAt: expiresAt, updatedAt: new Date().toISOString() })
-    .where(eq(users.id, user!.id))
-    .run();
-  invalidateAuthCaches(); // 新 key 生效前重建索引
-  return c.json({ apiKey, expiresAt });
-});
-
-app.delete("/v1/users/me/api-key", (c) => {
-  const user = c.get("user");
-  db.update(users)
-    .set({ apiKey: null, apiKeyExpiresAt: null, updatedAt: new Date().toISOString() })
-    .where(eq(users.id, user!.id))
-    .run();
-  invalidateAuthCaches(); // 撤销 key 后立即失效
-  return c.json({ success: true });
-});
-
-// Per-user variants, used by the admin user list so an admin can issue a key for
-// a dedicated service account (e.g. a "homeassistant" user) without logging in
-// as them. Declared after the /me routes so "me" is not captured by :id.
-// Self-service is allowed too, mirroring the password/username endpoints.
-
-app.get("/v1/users/:id/api-key", (c) => {
-  const id = c.req.param("id")!;
-  if (!assertKeyAccess(c, id)) return c.json(apiError(BusinessErrorCode.FORBIDDEN, "errors.apikey.viewForbidden"), 403);
-  const row = db.select().from(users).where(eq(users.id, id)).get();
-  if (!row) return c.json(apiError(BusinessErrorCode.NOT_FOUND, "errors.user.notFound"), 404);
-  return c.json({ apiKey: row.apiKey || null, expiresAt: row.apiKeyExpiresAt || null });
-});
-
-// body: { expiresInDays?: number }  — omit or 0 for a key that never expires
-
-app.post("/v1/users/:id/api-key", async (c) => {
-  const id = c.req.param("id")!;
-  if (!assertKeyAccess(c, id)) return c.json(apiError(BusinessErrorCode.FORBIDDEN, "errors.apikey.issueForbidden"), 403);
-  const row = db.select().from(users).where(eq(users.id, id)).get();
-  if (!row) return c.json(apiError(BusinessErrorCode.NOT_FOUND, "errors.user.notFound"), 404);
-  const body = await c.req.json().catch(() => ({} as any));
-  const days = Number(body?.expiresInDays) || 0;
-  const apiKey = `mf_${randomBytes(24).toString("base64url")}`;
-  const expiresAt = days > 0 ? new Date(Date.now() + days * 86400_000).toISOString() : null;
-  db.update(users)
-    .set({ apiKey, apiKeyExpiresAt: expiresAt, updatedAt: new Date().toISOString() })
-    .where(eq(users.id, id))
-    .run();
-  invalidateAuthCaches(); // 新 key 生效前重建索引
-  return c.json({ apiKey, expiresAt });
-});
-
-app.delete("/v1/users/:id/api-key", (c) => {
-  const id = c.req.param("id")!;
-  if (!assertKeyAccess(c, id)) return c.json(apiError(BusinessErrorCode.FORBIDDEN, "errors.apikey.revokeForbidden"), 403);
-  db.update(users)
-    .set({ apiKey: null, apiKeyExpiresAt: null, updatedAt: new Date().toISOString() })
-    .where(eq(users.id, id))
-    .run();
-  invalidateAuthCaches(); // 撤销 key 后立即失效
-  return c.json({ success: true });
 });
 
 // ==================== Sources ====================

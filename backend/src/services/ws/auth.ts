@@ -1,9 +1,8 @@
 // WebSocket auth helper.
 //
 // auth.ts's authMiddleware is Hono-bound and can't run on a raw http.Server
-// upgrade request, so this mirrors its JWT-then-API-key logic for the WS
-// handshake. Keeping it here avoids exposing authenticateApiKey/jwt logic
-// through auth.ts's public surface.
+// upgrade request, so this mirrors its JWT-only logic for the WS handshake.
+// 长期 API Key(明文比对 users.api_key)已于 2027-01-01 移除,握手只认 JWT。
 import jwt from "jsonwebtoken";
 import { db } from "../../db/index.js";
 import { users } from "../../db/schema.js";
@@ -16,34 +15,21 @@ export interface WsUser {
   isAdmin: boolean;
 }
 
-/** Validate a WS handshake token (JWT or long-lived API key). */
+/** Validate a WS handshake token (JWT only). */
 export function authenticateWsToken(token: string): WsUser | null {
   if (!token) return null;
-  // 1. Try JWT.
   try {
     const payload = jwt.verify(token, getJwtSecret()) as any;
-    const user = getUserById(payload.uid || payload.sub);
-    if (user) return user;
+    return getUserById(payload.uid || payload.sub);
   } catch {
-    // Not a JWT — fall through.
+    // Not a valid JWT — reject (no long-lived API-key fallback).
+    return null;
   }
-  // 2. Try API key (linear scan; user count is small for self-hosted).
-  return findByApiKey(token);
 }
 
 function getUserById(id: string): WsUser | null {
+  if (!id) return null;
   const row = db.select().from(users).where(eq(users.id, id)).get();
   if (!row || !row.isActive) return null;
   return { id: row.id, username: row.username, isAdmin: !!row.isAdmin };
-}
-
-function findByApiKey(key: string): WsUser | null {
-  for (const u of db.select().from(users).all()) {
-    if (u.apiKey && u.apiKey === key) {
-      if (!u.isActive) return null;
-      if (u.apiKeyExpiresAt && new Date(u.apiKeyExpiresAt) < new Date()) return null;
-      return { id: u.id, username: u.username, isAdmin: !!u.isAdmin };
-    }
-  }
-  return null;
 }

@@ -62,7 +62,6 @@ const GETS: string[] = [
   "/v1/batch-pace",
   "/v1/users",
   "/v1/users/me",
-  "/v1/users/me/api-key",
   "/v1/access/renderers",
   "/v1/sources",
   "/v1/plugins",
@@ -125,7 +124,6 @@ const GETS_ID: string[] = [
   "/v1/flows/no-such-flow",
   "/v1/plugins/no-such-plugin/job",
   "/v1/users/no-such-user/access",
-  "/v1/users/no-such-user/api-key",
   "/v1/sources/no-such-source/scan-status",
   "/v1/playlists/export-all",
 ];

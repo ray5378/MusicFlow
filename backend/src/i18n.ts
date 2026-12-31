@@ -32,9 +32,6 @@ const CATALOG: Record<BackendLocale, Catalog> = {
     "errors.user.notFound": "用户不存在",
     "errors.user.changePasswordForbidden": "无权修改该用户密码",
     "errors.user.changeNameForbidden": "无权修改该用户名",
-    "errors.apikey.viewForbidden": "无权查看该用户的 API Key",
-    "errors.apikey.issueForbidden": "无权签发该用户的 API Key",
-    "errors.apikey.revokeForbidden": "无权撤销该用户的 API Key",
 
     "errors.playlist.notFound": "歌单不存在",
     "errors.keyword.notFound": "类合歌单不存在",
@@ -237,9 +234,6 @@ const CATALOG: Record<BackendLocale, Catalog> = {
     "errors.user.notFound": "User not found",
     "errors.user.changePasswordForbidden": "Not allowed to change this user's password",
     "errors.user.changeNameForbidden": "Not allowed to change this user's name",
-    "errors.apikey.viewForbidden": "Not allowed to view this user's API keys",
-    "errors.apikey.issueForbidden": "Not allowed to issue an API key for this user",
-    "errors.apikey.revokeForbidden": "Not allowed to revoke this user's API key",
 
     "errors.playlist.notFound": "Playlist not found",
     "errors.keyword.notFound": "Merged playlist not found",

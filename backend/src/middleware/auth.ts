@@ -5,7 +5,6 @@ import { db } from "../db/index.js";
 import { users } from "../db/schema.js";
 import { eq } from "drizzle-orm";
 import { decryptPassword } from "../db/index.js";
-import { hashApiKey } from "../utils/auth.js";
 import { getJwtSecret } from "../utils/env.js";
 import { createLogger } from "../utils/logger.js";
 
@@ -27,14 +26,11 @@ declare module "hono" {
   }
 }
 
-// ==================== 鉴权缓存(避免每请求全表扫描 / 每请求查库) ====================
-// 1) apiKey 索引: sha256(apiKey) → { userId, expiresAt },O(1) 命中,
-//    替代原 authenticateApiKey 的 db.select().from(users).all() 逐行明文比对。
-// 2) 用户缓存: userId → AuthUser + isActive,短 TTL(60s),替代 JWT 每请求查库。
-// 失效: 用户管理/apiKey 写操作后调用 invalidateAuthCaches()(见 api/index.ts 各端点)。
+// ==================== 鉴权缓存(避免每请求查库) ====================
+// 用户缓存: userId → AuthUser + isActive,短 TTL(60s),替代 JWT 每请求查库。
+// 失效: 用户管理写操作后调用 invalidateAuthCaches()(见 api/index.ts 各端点)。
 const USER_CACHE_TTL_MS = 60_000;
 const userCache = new Map<string, { user: AuthUser; isActive: boolean; at: number }>();
-let apiKeyIndex: Map<string, { userId: string; expiresAt: string | null }> | null = null;
 
 // 用户缓存 TTL 清扫:TTL 只在读取时惰性校验,不扫的话被删/改名过的用户会一直
 // 留在 map 里(users 行数少,影响极小,但保持有界)。
@@ -46,22 +42,8 @@ const userCacheSweep = setInterval(() => {
 }, USER_CACHE_TTL_MS);
 (userCacheSweep as any).unref?.();
 
-function buildApiKeyIndex(): void {
-  const idx = new Map<string, { userId: string; expiresAt: string | null }>();
-  const rows = db.select().from(users).all();
-  for (const u of rows) {
-    if (u.apiKey) idx.set(hashApiKey(u.apiKey), { userId: u.id, expiresAt: u.apiKeyExpiresAt || null });
-  }
-  apiKeyIndex = idx;
-}
-
-function ensureApiKeyIndex(): void {
-  if (!apiKeyIndex) buildApiKeyIndex();
-}
-
-/** 用户资料 / apiKey 变更后调用:重建索引 + 清用户缓存。 */
+/** 用户资料变更后调用:清用户缓存。 */
 export function invalidateAuthCaches(): void {
-  apiKeyIndex = null;
   userCache.clear();
 }
 
@@ -83,16 +65,9 @@ function authSuccess(c: Context, user: AuthUser, next: Next): Promise<void> | vo
 }
 
 export async function authMiddleware(c: Context, next: Next) {
-  const apiKey = c.req.header("X-API-Key");
-  if (apiKey) {
-    const user = await authenticateApiKey(apiKey);
-    if (user) { return authSuccess(c, user, next); }
-  }
-
-  // Bearer token: first try JWT, then fall back to a long-lived API key.
-  // The API-key fallback lets the Home Assistant integration present the
-  // user's apiKey here (HA integrations conventionally use Authorization:
-  // Bearer) and also covers /rest/* OpenSubsonic calls from the integration.
+  // Bearer token: JWT only. 长期 API Key(X-API-Key 头、Bearer / ?token= 里的
+  // apiKey 回落)已于 2027-01-01 整体移除 —— Web、HA 集成/卡片、Flutter 客户端
+  // 均已改用用户名+密码登录换取 JWT。
   const authHeader = c.req.header("Authorization");
   if (authHeader?.startsWith("Bearer ")) {
     const token = authHeader.substring(7);
@@ -101,9 +76,8 @@ export async function authMiddleware(c: Context, next: Next) {
       const payload = jwt.verify(token, getJwtSecret()) as any;
       user = await getUserById(payload.uid || payload.sub);
     } catch {
-      // Not a valid JWT — fall through to API-key check below.
+      // Not a valid JWT.
     }
-    if (!user) user = await authenticateApiKey(token);
     if (user) { return authSuccess(c, user, next); }
   }
 
@@ -128,7 +102,6 @@ export async function authMiddleware(c: Context, next: Next) {
       const payload = jwt.verify(token, getJwtSecret()) as any;
       user = await getUserById(payload.uid || payload.sub);
     } catch {}
-    if (!user) user = await authenticateApiKey(token);
     if (user) { return authSuccess(c, user, next); }
   }
 
@@ -172,10 +145,9 @@ export async function authMiddleware(c: Context, next: Next) {
     }
   }
 
-  // token via query param (for audio streaming). Accepts a JWT first, then falls
-  // back to a long-lived API key — same order as the Bearer header branch above,
-  // and the same contract the WebSocket upgrade already uses (?token=<apiKey|jwt>).
-  // Needed because播放器/HA media_source 只能把凭据带在 URL 里(不能加请求头)。
+  // token via query param (for audio streaming). Accepts a JWT only — same
+  // contract as the WebSocket upgrade (?token=<jwt>). Needed because播放器/
+  // HA media_source 只能把凭据带在 URL 里(不能加请求头)。
   const tokenParam = getParam("token");
   if (tokenParam) {
     try {
@@ -183,8 +155,6 @@ export async function authMiddleware(c: Context, next: Next) {
       const user = await getUserById(payload.uid || payload.sub);
       if (user) { return authSuccess(c, user, next); }
     } catch {}
-    const user = await authenticateApiKey(tokenParam);
-    if (user) { return authSuccess(c, user, next); }
   }
 
   // D26:落一条**可诊断**的现场,密钥/口令一律不落日志。
@@ -204,6 +174,7 @@ export function credentialsProfile(c: Context, getParam: (name: string) => strin
   const auth = c.req.header("authorization");
   return {
     scheme: auth ? (auth.split(" ")[0]?.toLowerCase() ?? "none") : "none",
+    // 长期 API Key 已移除;仅保留「请求是否还带 X-API-Key」供 401 排查旧客户端,不再参与鉴权。
     apiKeyHeader: !!c.req.header("x-api-key"),
     queryToken: !!getParam("token"),
     subsonicUser: getParam("u") ?? null,
@@ -229,16 +200,6 @@ async function getUserById(id: string): Promise<AuthUser | null> {
   };
   userCache.set(id, entry);
   return entry.isActive ? entry.user : null;
-}
-
-async function authenticateApiKey(key: string): Promise<AuthUser | null> {
-  ensureApiKeyIndex();
-  const hit = apiKeyIndex!.get(hashApiKey(key));
-  if (!hit) return null;
-  if (hit.expiresAt && new Date(hit.expiresAt) < new Date()) return null;
-  // isActive 检查走用户缓存(getUserById 已处理);用户被禁用/改名后 TTL 内自动收敛,
-  // 且用户管理端点写操作会 invalidateAuthCaches() 立即生效。
-  return getUserById(hit.userId);
 }
 
 // OpenSubsonic standard: token = md5(plaintext_password + clientSalt)

@@ -1,4 +1,5 @@
-// 鉴权缓存测试:apiKey 内存索引命中/失效/过期 + JWT Bearer 走用户缓存。
+// 鉴权缓存测试:JWT Bearer 走用户缓存 + 认证节流更新 last_active_at。
+// 长期 API Key 已移除,旧凭据不再可用见 authCredentialFallbacks.test.ts。
 // 通过 authMiddleware 行为验证(公开 API),不触碰私有函数。
 import { describe, it, expect, beforeEach, beforeAll } from "vitest";
 import { Hono } from "hono";
@@ -48,51 +49,6 @@ function sqliteClean() {
   // 每个用例清理 users,避免跨用例缓存/数据残留
   db.delete(users).run();
 }
-
-describe("鉴权缓存: apiKey 索引", () => {
-  it("X-API-Key 命中索引并返回用户", async () => {
-    const apiKey = `mf_${uuidv4().replace(/-/g, "")}`;
-    insertUser({ apiKey, apiKeyExpiresAt: null });
-    invalidateAuthCaches(); // 确保索引重建看到新行
-
-    const app = makeApp();
-    const res = await app.request("/ping", { headers: { "X-API-Key": apiKey } });
-    expect(res.status).toBe(200);
-    const body = await res.json();
-    expect(body.ok).toBe(true);
-    expect(body.user).toBeTruthy();
-  });
-
-  it("未知 apiKey → 401", async () => {
-    const app = makeApp();
-    const res = await app.request("/ping", { headers: { "X-API-Key": "mf_unknown_key" } });
-    expect(res.status).toBe(401);
-  });
-
-  it("撤销(删 apiKey + invalidate)后立即失效 → 401", async () => {
-    const apiKey = `mf_${uuidv4().replace(/-/g, "")}`;
-    const id = insertUser({ apiKey, apiKeyExpiresAt: null });
-    invalidateAuthCaches();
-
-    const app = makeApp();
-    expect((await app.request("/ping", { headers: { "X-API-Key": apiKey } })).status).toBe(200);
-
-    // 撤销:清 apiKey + hash,并失效缓存(与 api/index.ts 写侧一致)
-    db.update(users).set({ apiKey: null, apiKeyExpiresAt: null }).where(eq(users.id, id)).run();
-    invalidateAuthCaches();
-    expect((await app.request("/ping", { headers: { "X-API-Key": apiKey } })).status).toBe(401);
-  });
-
-  it("过期 apiKey → 401", async () => {
-    const apiKey = `mf_${uuidv4().replace(/-/g, "")}`;
-    insertUser({ apiKey, apiKeyExpiresAt: new Date(Date.now() - 1000).toISOString() });
-    invalidateAuthCaches();
-
-    const app = makeApp();
-    expect((await app.request("/ping", { headers: { "X-API-Key": apiKey } })).status).toBe(401);
-  });
-
-});
 
 describe("鉴权缓存: JWT Bearer", () => {
   it("JWT 命中用户缓存并返回用户", async () => {

@@ -139,7 +139,7 @@ WS /ws?token= → 播放状态实时更新(播放中/进度/队列/设备)
 
 | 组 | 表 |
 |---|---|
-| 用户 | `users`（含 api_key）、`user_favorite_songs`、`user_favorite_albums`、`user_favorite_artists`、`user_ratings`、`user_permissions`、`user_play_queues`、`play_history` |
+| 用户 | `users`、`user_favorite_songs`、`user_favorite_albums`、`user_favorite_artists`、`user_ratings`、`user_permissions`、`user_play_queues`、`play_history` |
 | 曲库 | `artists`、`artist_alias`、`artist_alias_sync`、`albums`、`album_artists`、`songs`、`song_search_text`、`genres`、`media_sources`、`wishes`、`audio_analysis`、`tag_repair_done` |
 | 歌单 | `playlists`、`playlist_songs`、`playlist_favorites`、`recommend_pool`、`playlist_cover_claims`、`study_playlist_folders`、`study_playlist_progress` |
 | 播放 | `dlna_devices`、`airplay_devices`、`airplay_device_state`、`device_queues`、`local_queues`、`player_groups`、`group_queues`、`player_webhook_tokens`、`player_name_overrides`、`player_prefs`、`player_page_layouts`、`player_dsp_configs`、`player_output_configs`、`sendspin_device_state`、`raw_stream_tokens` |
@@ -173,8 +173,8 @@ frontend/src/
 
 `middleware/auth.ts` 统一支持：
 - **Bearer JWT**：登录 `POST /api/v1/auth/login`（内部 REST 别名 `/rest/api/v1/auth/login`）拿 `token`（24h）；
-- **Bearer API Key**：`/v1/users/me/api-key` 生成，常驻客户端（HA 集成）用，可随时吊销；
-- **OpenSubsonic**：`u/t/s`（`t=md5(password+salt)`）、`u/p` 明文、`?token=`（JWT/API Key）。
+- **OpenSubsonic**：`u/t/s`（`t=md5(password+salt)`）、`u/p` 明文、`?token=`（JWT）。
+  （长期 API Key 与 `users.api_key*` 列已于 2027-01-01 移除，Web / HA 集成与卡片 / 客户端统一用用户名+密码登录换取 JWT。）
 
 > HA 集成契约（对外兼容）：`/v1/peers*` + `/v1/groups` + `/v1/play` + `/rest/*`(OpenSubsonic)
 > + `/rest/api/*`(内部 REST 别名) 代理 + `/ws?token=`。**peers/groups 返回 `{"peers":[]}` 包裹对象**（不是裸数组）——写客户端时注意。
