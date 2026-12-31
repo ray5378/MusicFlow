@@ -125,7 +125,7 @@ const cellStyle = computed<Record<string, string>>(() => {
     "--cell-active-color": onAccent ? onAccentColor : accent,
     // 状态为开时整卡随强调色变化:背景、边框、图标与文字同源
     "--cell-active-bg": neutral ? "var(--mf-surface-2)" : accent,
-    "--cell-active-bg-hover": neutral ? "var(--mf-fill-3)" : `color-mix(in srgb, ${accent} 86%, #000)`,
+    "--cell-active-bg-hover": neutral ? "var(--mf-fill-3)" : `color-mix(in srgb, ${accent} 86%, #000)`, // theme-exempt: 暗端为固定物理黑(压暗强调色亮度),刻意不随皮肤变化
     "--cell-active-border": neutral ? "var(--mf-border-1)" : accent,
     "--cell-active-text": onAccent ? onAccentColor : accent,
   };
