@@ -15,6 +15,7 @@ import { checkMaDevice, type DeviceStatusReader } from "./checkers/maDevice.js";
 import { checkSourcePlugin } from "./checkers/sourcePlugin.js";
 import { checkMediaSource } from "./checkers/mediaSource.js";
 import { checkPlatformCredential, readExpiredCredentialPlatforms } from "./checkers/platformCredential.js";
+import { checkHaosBackend } from "./checkers/haos.js";
 import {
   isValidMonitorTargetId,
   type CheckResult,
@@ -60,6 +61,7 @@ export interface MonitorDeps {
   getExpiredCredentials?: () => string[];
   checkMaBackend?: () => Promise<CheckResult>;
   isMaReady?: () => boolean;
+  checkHaosBackend?: () => Promise<CheckResult>;
   readDeviceStatus?: DeviceStatusReader;
   send: (hook: MonitorHookView, payload: MonitorPayload) => void | Promise<void>;
   now?: () => number;
@@ -78,6 +80,7 @@ function categoryOf(id: string): MonitorCategory | null {
   if (id.startsWith("media:")) return "media_source";
   if (id === "ma:backend") return "ma_backend";
   if (id.startsWith("cookie:")) return "platform_credential";
+  if (id === "haos:backend") return "haos_backend";
   return null;
 }
 
@@ -92,6 +95,9 @@ export function monitorMessage(
   const suffix = recovered ? "已恢复" : issue ? "" : "测试";
   if (result.category === "ma_backend") {
     return recovered ? "MA 后端 已恢复" : issue ? "MA 后端 断开" : "MA 后端 测试";
+  }
+  if (result.category === "haos_backend") {
+    return recovered ? "HAOS 已恢复" : issue ? "HAOS 断开" : "HAOS 测试";
   }
   if (result.category === "platform_credential") {
     return `${result.name} ${recovered ? "已恢复" : issue ? "已过期" : "测试"}`;
@@ -291,6 +297,7 @@ export class MonitorEngine {
   private fallbackName(id: string): string {
     if (id === "ma-devices:all") return "全部 MA 设备";
     if (id === "ma:backend") return "MA 后端";
+    if (id === "haos:backend") return "HAOS 智能家居";
     const p = this.deps.getSourcePlugins().find((s) => s.id === id.slice("source:".length));
     if (p) return p.name;
     const m = this.deps.getMediaSources().find((s) => s.id === id.slice("media:".length));
@@ -378,6 +385,7 @@ export class MonitorEngine {
         media_source: cfg.monitorMediaSources,
         ma_backend: cfg.monitorMaBackend,
         platform_credential: cfg.monitorCredentials,
+        haos_backend: cfg.monitorHaos,
       };
       const hasDeviceTarget = [...subscribed].some((id) => categoryOf(id) === "ma_device");
       const hasBackendTarget = subscribed.has("ma:backend");
@@ -489,6 +497,20 @@ export class MonitorEngine {
             else if (ev === "recovered") await this.emitSingle(h, r, "monitor_recovered");
           }
         }
+      }
+      if (categoryEnabled.haos_backend && subscribed.has("haos:backend")) {
+        tasks.push((async () => {
+          const r = this.deps.checkHaosBackend
+            ? await this.deps.checkHaosBackend()
+            : await checkHaosBackend({ timeoutMs: cfg.probeTimeoutSec * 1000 });
+          this.statuses.set("haos:backend", r);
+          for (const h of hooks) {
+            if (!h.monitorTargets.includes("haos:backend")) continue;
+            const ev = this.evaluate(h, r, cfg);
+            if (ev === "issue") await this.emitSingle(h, r, "monitor_issue");
+            else if (ev === "recovered") await this.emitSingle(h, r, "monitor_recovered");
+          }
+        })());
       }
       await Promise.all(tasks);
     } finally {

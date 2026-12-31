@@ -60,6 +60,9 @@ export function registerMonitor(app: Hono): void {
       maBackend: [
         { id: "ma:backend", name: "MA 后端", category: "ma_backend", ...statusOf("ma:backend") },
       ],
+      haosBackend: [
+        { id: "haos:backend", name: "HAOS 智能家居", category: "haos_backend", ...statusOf("haos:backend") },
+      ],
       credentials: Object.entries(PLATFORM_NAMES).map(([platform, label]) => ({
         id: `cookie:${platform}`,
         name: `${label}凭据`,

@@ -49,15 +49,16 @@ describe("管理员权限", () => {
 });
 
 describe("监控对象与状态接口", () => {
-  it("targets 返回五类分组", async () => {
+  it("targets 返回六类分组(2026-12-31 起 HAOS 连接状态纳入监控)", async () => {
     const r = await req(adminApp, "/v1/monitor/targets");
     expect(r.status).toBe(200);
     const d: any = await r.json();
     expect(Object.keys(d.groups).sort()).toEqual([
-      "credentials", "maBackend", "maDevices", "mediaSources", "sourcePlugins",
+      "credentials", "haosBackend", "maBackend", "maDevices", "mediaSources", "sourcePlugins",
     ]);
     expect(d.groups.maBackend[0].id).toBe("ma:backend");
     expect(d.groups.maDevices[0].id).toBe("ma-devices:all");
+    expect(d.groups.haosBackend[0].id).toBe("haos:backend");
     expect(d.config.failThreshold).toBe(2);
   });
 

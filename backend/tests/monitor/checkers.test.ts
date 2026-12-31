@@ -4,6 +4,7 @@ import { checkSourcePlugin } from "../../src/services/monitor/checkers/sourcePlu
 import { checkMediaSource } from "../../src/services/monitor/checkers/mediaSource.js";
 import { checkMaDevice } from "../../src/services/monitor/checkers/maDevice.js";
 import { checkPlatformCredential } from "../../src/services/monitor/checkers/platformCredential.js";
+import { checkHaosBackend } from "../../src/services/monitor/checkers/haos.js";
 import { aggregatePhysicalDevices } from "../../src/services/monitor/deviceAggregation.js";
 import type { MaDiscoveredDevice } from "../../src/services/ma/devices.js";
 import type { PhysicalDevice } from "../../src/services/monitor/deviceAggregation.js";
@@ -142,5 +143,52 @@ describe("MA 设备三协议读面", () => {
       });
       expect(offline.health).toBe("error");
     }
+  });
+});
+
+describe("HAOS 检查器", () => {
+  const haosCfg = (url: string, token = "tok", allowSelfSigned = false) => ({
+    userId: "u1", url, token, allowSelfSigned,
+  });
+  const probeOk = async () => ({ ok: true, status: 200 });
+
+  it("插件未启用返回 unconfigured", async () => {
+    const r = await checkHaosBackend({ isEnabled: () => false });
+    expect(r.health).toBe("unconfigured");
+    expect(r.id).toBe("haos:backend");
+    expect(r.category).toBe("haos_backend");
+  });
+  it("无已配置用户返回 unconfigured", async () => {
+    const r = await checkHaosBackend({ isEnabled: () => true, listConfigs: () => [] });
+    expect(r.health).toBe("unconfigured");
+    expect(r.reason).toContain("未配置");
+  });
+  it("全部连接探测通过返回 ok", async () => {
+    const r = await checkHaosBackend({
+      isEnabled: () => true,
+      listConfigs: () => [haosCfg("http://ha1:8123"), haosCfg("https://ha2:8123", "t2", true)],
+      probe: probeOk,
+    });
+    expect(r.health).toBe("ok");
+    expect(r.reason).toBe("");
+  });
+  it("任一连接失败返回 error,reason 只含主机名不含令牌", async () => {
+    const r = await checkHaosBackend({
+      isEnabled: () => true,
+      listConfigs: () => [haosCfg("http://ha1:8123"), haosCfg("http://bad-host:8123")],
+      probe: async (t) => (t.url.includes("bad-host") ? { ok: false, status: 0, error: "connect ECONNREFUSED" } : probeOk()),
+    });
+    expect(r.health).toBe("error");
+    expect(r.reason).toContain("1/2");
+    expect(r.reason).toContain("bad-host:8123");
+    expect(r.reason).not.toContain("tok");
+  });
+  it("skipProbe 时全部视为正常(测试模式)", async () => {
+    const r = await checkHaosBackend({
+      isEnabled: () => true,
+      listConfigs: () => [haosCfg("http://ha1:8123")],
+      skipProbe: true,
+    });
+    expect(r.health).toBe("ok");
   });
 });

@@ -2432,6 +2432,7 @@
       "sourcePlugins": "音源插件",
       "mediaSources": "媒体源",
       "maBackend": "MA 后端",
+      "haosBackend": "HAOS 智能家居",
       "credentials": "平台账号凭据"
     }
   }

@@ -119,6 +119,43 @@ describe("状态机与发送", () => {
   });
 });
 
+describe("HAOS 巡检(断开告警与恢复)", () => {
+  it("连续失败 2 次发「HAOS 断开」,恢复后发「HAOS 已恢复」", async () => {
+    let haosHealth: "ok" | "error" = "error";
+    const clock = { now: 1_000_000 };
+    const sent: MonitorPayload[] = [];
+    const engine = new MonitorEngine({
+      now: () => clock.now,
+      graceMs: 0,
+      getConfig: () => ({ ...defaultMonitorConfig(), failThreshold: 2, recoverThreshold: 2 }),
+      getHooks: () => [hook("h1", ["haos:backend"])],
+      getDevices: () => [],
+      getSourcePlugins: () => [],
+      getMediaSources: () => [],
+      getExpiredCredentials: () => [],
+      checkMaBackend: async () => ({ id: "ma:backend", name: "MA 后端", category: "ma_backend", health: "ok", reason: "" }),
+      checkHaosBackend: async () => ({
+        id: "haos:backend", name: "HAOS 智能家居", category: "haos_backend",
+        health: haosHealth, reason: haosHealth === "error" ? "HA 连接异常：1/1 条失败（ha1:8123）" : "",
+      }),
+      send: (_h, p) => { sent.push(p); },
+    });
+    await engine.runCycle(); // fails=1
+    expect(sent).toHaveLength(0);
+    await engine.runCycle(); // fails=2 -> issue
+    expect(sent).toHaveLength(1);
+    expect(sent[0].event).toBe("monitor_issue");
+    expect(sent[0].category).toBe("haos_backend");
+    expect(sent[0].message).toBe("HAOS 断开");
+    haosHealth = "ok";
+    await engine.runCycle(); // oks=1
+    await engine.runCycle(); // oks=2 -> recovered
+    expect(sent).toHaveLength(2);
+    expect(sent[1].event).toBe("monitor_recovered");
+    expect(sent[1].message).toBe("HAOS 已恢复");
+  });
+});
+
 describe("设备基线、去重、合并与 MA 断线抑制", () => {
   it("全部设备首轮建基线不报离线,单台显式订阅按真实状态告警", async () => {
     const devices = [dev("airplay", "GGMM", "GGMM MUSIC", false, "up-ggmm")];

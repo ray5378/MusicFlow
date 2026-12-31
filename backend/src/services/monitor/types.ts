@@ -6,7 +6,8 @@ export type MonitorCategory =
   | "source_plugin"
   | "media_source"
   | "ma_backend"
-  | "platform_credential";
+  | "platform_credential"
+  | "haos_backend";
 
 export type MonitorEvent = "monitor_issue" | "monitor_recovered" | "monitor_test";
 
@@ -106,6 +107,7 @@ export const MONITOR_TARGET_PREFIXES = [
   "media:",
   "ma:backend",
   "cookie:",
+  "haos:backend",
 ] as const;
 
 export function isValidMonitorTargetId(id: unknown): id is string {

@@ -335,6 +335,7 @@ async function load() {
       { key: "sourcePlugins", items: g.sourcePlugins || [] },
       { key: "mediaSources", items: g.mediaSources || [] },
       { key: "maBackend", items: g.maBackend || [] },
+      { key: "haosBackend", items: g.haosBackend || [] },
       { key: "credentials", items: g.credentials || [] },
     ];
   } catch (e: any) {

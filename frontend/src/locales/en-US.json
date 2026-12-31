@@ -2432,6 +2432,7 @@
       "sourcePlugins": "Source plugins",
       "mediaSources": "Media sources",
       "maBackend": "MA backend",
+      "haosBackend": "HAOS smart home",
       "credentials": "Platform credentials"
     }
   }

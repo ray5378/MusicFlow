@@ -39,6 +39,7 @@ import { checkMaDevice } from "./monitor/checkers/maDevice.js";
 import { checkSourcePlugin } from "./monitor/checkers/sourcePlugin.js";
 import { checkMediaSource } from "./monitor/checkers/mediaSource.js";
 import { PLATFORM_NAMES, checkPlatformCredential, readExpiredCredentialPlatforms } from "./monitor/checkers/platformCredential.js";
+import { checkHaosBackend } from "./monitor/checkers/haos.js";
 import {
   isValidMonitorTargetId,
   redactText,
@@ -661,6 +662,7 @@ function categoryOfTarget(targetId: string): MonitorCategory | null {
   if (targetId.startsWith("media:")) return "media_source";
   if (targetId === "ma:backend") return "ma_backend";
   if (targetId.startsWith("cookie:")) return "platform_credential";
+  if (targetId === "haos:backend") return "haos_backend";
   return null;
 }
 
@@ -741,6 +743,8 @@ export async function testMonitorTarget(input: MonitorTestRequest): Promise<Moni
         : { id: targetId, name: sourceId, category, health: "unconfigured", reason: "媒体源不存在" };
     } else if (category === "ma_backend") {
       r = await checkMaBackend();
+    } else if (category === "haos_backend") {
+      r = await checkHaosBackend();
     } else {
       r = checkPlatformCredential(targetId.slice("cookie:".length), readExpiredCredentialPlatforms());
     }
@@ -778,6 +782,7 @@ function simulatedNameOf(targetId: string, category: MonitorCategory): string {
     return db.select().from(mediaSources).where(eq(mediaSources.id, sourceId)).get()?.name || sourceId;
   }
   if (category === "ma_backend") return "MA 后端";
+  if (category === "haos_backend") return "HAOS 智能家居";
   const platform = targetId.slice("cookie:".length);
   const label = PLATFORM_NAMES[platform];
   return label ? `${label}凭据` : platform;

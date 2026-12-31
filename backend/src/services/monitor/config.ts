@@ -19,6 +19,7 @@ export interface MonitorConfig {
   monitorMediaSources: boolean;
   monitorMaBackend: boolean;
   monitorCredentials: boolean;
+  monitorHaos: boolean;
 }
 
 interface NumSpec { min: number; max: number; def: number }
@@ -41,6 +42,7 @@ const BOOL_DEFAULTS: Record<string, boolean> = {
   monitorMediaSources: true,
   monitorMaBackend: true,
   monitorCredentials: true,
+  monitorHaos: true,
 };
 
 function readBool(raw: unknown, def: boolean): boolean {
