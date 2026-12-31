@@ -32,7 +32,7 @@
     "sharp": "^0.35.4",
     "undici": "^8.12.3",
     "uuid": "^11.1.1",
-    "ws": "^8.18.0"
+    "ws": "^8.23.4"
   },
   "devDependencies": {
     "@types/better-sqlite3": "^7.6.10",
