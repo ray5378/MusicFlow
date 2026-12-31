@@ -3,7 +3,10 @@
 // 设计目标:
 //   - 双维度:按 **IP** 滑动窗口(默认 5 分钟 30 次失败 → 锁 15 分钟)+ 按 **账号**
 //     (默认 5 次失败 → 锁 15 分钟,短锁避免被用来长期锁死管理员)。
-//   - 所有认证入口共用:JSON 登录口与 /rest、/api 的 JWT / u/t/s / u/p / Basic / ?token=。
+//   - IP 维度只在登录口(handleLogin)计数:普通受保护接口的缺凭据 401(未登录页面首屏、
+//     扫描器探测)不计入,否则一次首屏几十个 401 就能把出口 IP 锁死,且攻击者可借跨站
+//     请求刷 401 锁死用户 IP。
+//   - 账号维度同时用于登录口与 OpenSubsonic/Basic 口令校验失败(防绕过登录口爆破口令)。
 //   - 账号锁定与是否命中真实账号无关(不泄漏账号存在性);超限与普通失败对外表现一致
 //     (401 Invalid credentials + Retry-After 头),不返回 423 之类可枚举的信号。
 //   - 状态仅进程内存(重启清零),多实例各自独立;所有 Map 有上限防内存增长。
@@ -67,49 +70,62 @@ export function checkAuthBlocked(
   if (ipEntry && ipEntry.lockedUntil > now) {
     return { blocked: true, retryAfterSeconds: Math.ceil((ipEntry.lockedUntil - now) / 1000) };
   }
-  if (username) {
-    const acc = accountMap.get(accountKey(username));
-    if (acc && acc.lockedUntil > now) {
-      return { blocked: true, retryAfterSeconds: Math.ceil((acc.lockedUntil - now) / 1000) };
-    }
+  return username ? checkAccountBlocked(username) : { blocked: false };
+}
+
+/** 仅查询账号维度是否被锁(供受保护接口的 u/t/s、Basic 分支使用,不看 IP 锁)。 */
+export function checkAccountBlocked(username: string): { blocked: boolean; retryAfterSeconds?: number } {
+  const now = Date.now();
+  const acc = accountMap.get(accountKey(username));
+  if (acc && acc.lockedUntil > now) {
+    return { blocked: true, retryAfterSeconds: Math.ceil((acc.lockedUntil - now) / 1000) };
   }
   return { blocked: false };
 }
 
-/** 记录一次认证失败(IP + 可选账号)。 */
+function bumpIpFailure(ip: string, now: number): void {
+  let e = ipMap.get(ip);
+  if (!e) { e = { times: [], lockedUntil: 0, lastAt: now }; ipMap.set(ip, e); }
+  e.lastAt = now;
+  if (e.lockedUntil && e.lockedUntil <= now) { e.lockedUntil = 0; e.times = []; }
+  if (!e.lockedUntil) {
+    e.times = e.times.filter((t) => now - t < AUTH_FAIL_WINDOW_MS);
+    e.times.push(now);
+    if (e.times.length >= IP_MAX_FAILS) {
+      e.lockedUntil = now + AUTH_LOCK_MS;
+      e.times = [];
+    }
+  }
+}
+
+function bumpAccountFailure(username: string, now: number): void {
+  const key = accountKey(username);
+  let e = accountMap.get(key);
+  if (!e) { e = { failCount: 0, lockedUntil: 0, lastAt: now }; accountMap.set(key, e); }
+  e.lastAt = now;
+  if (e.lockedUntil && e.lockedUntil <= now) { e.failCount = 0; e.lockedUntil = 0; }
+  if (!e.lockedUntil) {
+    e.failCount += 1;
+    if (e.failCount >= ACCOUNT_MAX_FAILS) {
+      e.lockedUntil = now + AUTH_LOCK_MS;
+      e.failCount = 0;
+    }
+  }
+}
+
+/** 记录一次登录失败(IP + 账号双维度;仅登录口使用)。 */
 export function recordAuthFailure(ip: string, username?: string | null): void {
   const now = Date.now();
-  // IP 维度
-  {
-    let e = ipMap.get(ip);
-    if (!e) { e = { times: [], lockedUntil: 0, lastAt: now }; ipMap.set(ip, e); }
-    e.lastAt = now;
-    if (e.lockedUntil && e.lockedUntil <= now) { e.lockedUntil = 0; e.times = []; }
-    if (!e.lockedUntil || e.lockedUntil <= now) {
-      e.times = e.times.filter((t) => now - t < AUTH_FAIL_WINDOW_MS);
-      e.times.push(now);
-      if (e.times.length >= IP_MAX_FAILS) {
-        e.lockedUntil = now + AUTH_LOCK_MS;
-        e.times = [];
-      }
-    }
-  }
-  // 账号维度
-  if (username) {
-    const key = accountKey(username);
-    let e = accountMap.get(key);
-    if (!e) { e = { failCount: 0, lockedUntil: 0, lastAt: now }; accountMap.set(key, e); }
-    e.lastAt = now;
-    if (e.lockedUntil && e.lockedUntil <= now) { e.failCount = 0; e.lockedUntil = 0; }
-    if (!e.lockedUntil) {
-      e.failCount += 1;
-      if (e.failCount >= ACCOUNT_MAX_FAILS) {
-        e.lockedUntil = now + AUTH_LOCK_MS;
-        e.failCount = 0;
-      }
-    }
-  }
+  bumpIpFailure(ip, now);
+  if (username) bumpAccountFailure(username, now);
   pruneMap(ipMap, now);
+  pruneMap(accountMap, now);
+}
+
+/** 记录一次口令校验失败(仅账号维度,不动 IP 窗口;供受保护接口的 u/t/s、Basic 分支)。 */
+export function recordAccountFailure(username: string): void {
+  const now = Date.now();
+  bumpAccountFailure(username, now);
   pruneMap(accountMap, now);
 }
 

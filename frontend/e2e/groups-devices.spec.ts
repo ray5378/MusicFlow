@@ -1,4 +1,5 @@
 import { test, expect, type Page } from "@playwright/test";
+import { loginAsAdmin } from "./auth";
 
 // 播放器页(Groups)设备操作按钮的手机端守卫:
 //  1. 完整交互链路:设备初始启用 → 点击「禁用」(确认弹窗) → 后端状态翻转 →
@@ -14,7 +15,6 @@ import { test, expect, type Page } from "@playwright/test";
 //      否则断言全绿但链路早已断 —— 与 v5.1.5 删掉的 sendspin e2e 同类假绿)。
 //     「重命名」是前端本地动作(clientAction: rename-peer → playerPrefs),不发请求。
 
-const ADMIN = { username: "admin", password: "admin" };
 
 // 状态机:初始为「启用」态,PUT /disabled 翻转,rows 返回当前状态。
 // 设备2 初始离线 → 禁用后出现 恢复/重命名/删除 三按钮(最宽组合)。
@@ -122,19 +122,6 @@ const MODULES = [
   },
 ];
 
-async function loginAsAdmin(page: Page) {
-  const resp = await page.request.post("/rest/api/v1/auth/login", { data: ADMIN });
-  expect(resp.ok(), "登录接口应成功(admin/admin)").toBeTruthy();
-  const data = await resp.json();
-  await page.addInitScript((d) => {
-    localStorage.setItem("token", d.token);
-    localStorage.setItem("username", d.username);
-    localStorage.setItem("isAdmin", String(d.isAdmin));
-    localStorage.setItem("userSalt", d.subsonicSalt || d.subsonicToken || "");
-    localStorage.setItem("userId", String(d.id));
-    localStorage.setItem("mustChangePassword", "false");
-  }, data);
-}
 
 /** 在页面内测量设备行布局问题,返回问题描述数组(空 = 干净)。 */
 async function measureRows(page: Page): Promise<string[]> {

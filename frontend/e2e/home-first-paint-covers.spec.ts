@@ -1,4 +1,5 @@
 import { test, expect, type Page } from "@playwright/test";
+import { loginAsAdmin } from "./auth";
 
 // 首页首屏封面优先级回归守卫(2026-10-19 首页打开提速;2026-11-10 下半屏改为懒挂载)。
 //
@@ -24,7 +25,6 @@ import { test, expect, type Page } from "@playwright/test";
 // 双向可回归:上半屏改回 v-lazy-cover(high 封面将没有 src)判红;下半屏去掉 LazyMount
 // (首屏分区数达到总数)判红;下半屏任一封面改成 `:src`(挂载即带 src)判红。
 
-const ADMIN = { username: "admin", password: "admin" };
 
 /** 把 IntersectionObserver 换成只注册、永不回调的替身(见文件头说明)。 */
 async function stubIntersectionObserver(page: Page) {
@@ -44,19 +44,6 @@ async function stubIntersectionObserver(page: Page) {
   });
 }
 
-async function loginAsAdmin(page: Page) {
-  const resp = await page.request.post("/rest/api/v1/auth/login", { data: ADMIN });
-  expect(resp.ok(), "登录接口应成功(admin/admin)").toBeTruthy();
-  const data = await resp.json();
-  await page.addInitScript((d) => {
-    localStorage.setItem("token", d.token);
-    localStorage.setItem("username", d.username);
-    localStorage.setItem("isAdmin", String(d.isAdmin));
-    localStorage.setItem("userSalt", d.subsonicSalt || d.subsonicToken || "");
-    localStorage.setItem("userId", String(d.id));
-    localStorage.setItem("mustChangePassword", "false");
-  }, data);
-}
 
 // 8 张「为你推荐」卡片完全由服务端 GET /v1/home/recommend-section 给出:
 // 本轮 fixed=[]、random=8 条、homeCount=8 ⇒ 上半屏恰好 8 张。前端不再本地洗牌、

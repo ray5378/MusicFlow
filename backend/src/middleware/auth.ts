@@ -7,9 +7,8 @@ import { decryptPassword } from "../db/index.js";
 import { verifyJwt, safeEqual } from "../utils/auth.js";
 import { createLogger } from "../utils/logger.js";
 import {
-  checkAuthBlocked,
-  recordAuthFailure,
-  getClientIp,
+  checkAccountBlocked,
+  recordAccountFailure,
 } from "./authRateLimit.js";
 
 export const log = createLogger("auth");
@@ -182,12 +181,8 @@ function rejectUnauthorized(c: Context, retryAfterSeconds?: number): Response {
 }
 
 export async function authMiddleware(c: Context, next: Next) {
-  const ip = getClientIp(c);
-  const earlyBlock = checkAuthBlocked(ip);
-  if (earlyBlock.blocked) {
-    log.warn("认证限流命中(IP)", { path: c.req.path, retryAfterSeconds: earlyBlock.retryAfterSeconds });
-    return rejectUnauthorized(c, earlyBlock.retryAfterSeconds);
-  }
+  // 注意:IP 维度登录限流只在登录口(handleLogin)检查与计数;这里只对「用户名+口令」
+  // 类凭据失败做账号维度限流(防绕过登录口爆破 Subsonic/Basic 口令),缺凭据 401 不计数。
 
   // 1) Bearer token:会话 JWT only(长期 API Key 已于 2027-01-01 整体移除;媒体票据
   //    typ=media 不得当作会话凭据用在请求头/cookie 上)。
@@ -235,19 +230,22 @@ export async function authMiddleware(c: Context, next: Next) {
   const s = getParam("s");
   const p = getParam("p");
   if (u) {
-    const accountBlock = checkAuthBlocked(ip, u);
+    const accountBlock = checkAccountBlocked(u);
     if (accountBlock.blocked) {
       log.warn("认证限流命中(账号)", { path: c.req.path, user: u, retryAfterSeconds: accountBlock.retryAfterSeconds });
       return rejectUnauthorized(c, accountBlock.retryAfterSeconds);
     }
   }
+  let passwordAuthFailedUser: string | null = null;
   if (u && t && s) {
     const user = await authenticateOpenSubsonic(u, t, s);
     if (user) return authSuccess(c, user, "subsonic", next);
+    passwordAuthFailedUser = u;
   }
   if (u && p) {
     const user = await authenticateLegacy(u, p);
     if (user) return authSuccess(c, user, "legacy", next);
+    passwordAuthFailedUser = u;
   }
 
   // HTTP Basic (RFC 7617): `Authorization: Basic base64(user:pass)`。
@@ -262,10 +260,11 @@ export async function authMiddleware(c: Context, next: Next) {
     const sep = decoded.indexOf(":");
     if (sep > 0) {
       basicUsername = decoded.slice(0, sep);
-      const accountBlock = checkAuthBlocked(ip, basicUsername);
+      const accountBlock = checkAccountBlocked(basicUsername);
       if (accountBlock.blocked) return rejectUnauthorized(c, accountBlock.retryAfterSeconds);
       const user = await authenticateLegacy(basicUsername, decoded.slice(sep + 1));
       if (user) return authSuccess(c, user, "basic", next);
+      passwordAuthFailedUser = basicUsername;
     }
   }
 
@@ -289,7 +288,8 @@ export async function authMiddleware(c: Context, next: Next) {
   }
 
   // D26:落一条**可诊断**的现场,密钥/口令一律不落日志。
-  recordAuthFailure(ip, u || basicUsername || null);
+  // 仅「用户名+口令凭据错误」计入账号维度限流;缺凭据/失效 JWT 的 401 不计数(见上)。
+  if (passwordAuthFailedUser) recordAccountFailure(passwordAuthFailedUser);
   log.warn("认证失败", credentialsProfile(c, getParam));
   return rejectUnauthorized(c);
 }

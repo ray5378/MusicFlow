@@ -1,4 +1,5 @@
 import { test, expect, type Page, type Request } from "@playwright/test";
+import { loginAsAdmin } from "./auth";
 
 // T20:前端「首屏请求数」自动化断言防回归。
 //
@@ -11,25 +12,11 @@ import { test, expect, type Page, type Request } from "@playwright/test";
 //
 // 断言只用「端点出现/缺席」+ 宽松计数上界,不依赖具体数据量,避免 CI 抖动。
 
-const ADMIN = { username: "admin", password: "admin" };
 const UPGRADE_PLAN = "/rest/api/v1/fetch/upgrade/plan";
 const LIBRARY_PLAN = "/rest/api/v1/fetch/library/plan";
 // 首屏 REST 请求数宽松上界(实测约 4-6 个;给足余量,只拦「并发一堆」式回潮)。
 const FIRST_PAINT_BUDGET = 20;
 
-async function loginAsAdmin(page: Page) {
-  const resp = await page.request.post("/rest/api/v1/auth/login", { data: ADMIN });
-  expect(resp.ok(), "登录接口应成功(admin/admin)").toBeTruthy();
-  const data = await resp.json();
-  await page.addInitScript((d) => {
-    localStorage.setItem("token", d.token);
-    localStorage.setItem("username", d.username);
-    localStorage.setItem("isAdmin", String(d.isAdmin));
-    localStorage.setItem("userSalt", d.subsonicSalt || d.subsonicToken || "");
-    localStorage.setItem("userId", String(d.id));
-    localStorage.setItem("mustChangePassword", "false");
-  }, data);
-}
 
 /** 记录页面发起的 REST 请求路径(去掉查询串),按到达顺序入栈。 */
 function trackRest(page: Page, sink: string[]) {

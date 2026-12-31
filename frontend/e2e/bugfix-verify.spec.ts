@@ -1,32 +1,19 @@
 import { test, expect, type Page } from "@playwright/test";
+import { loginAsAdmin, WEB_HEADERS } from "./auth";
 
 // 4 项修复的实测验证:
 //  BUG1 Music 页滚动到 >200 行时后半段不空白(每 250 块 vs 后端 200 上限)
 //  BUG2 歌单/专辑/艺术家网格卡片纵向有间距(gap 生效)
 //  BUG3 三页标题旁展示总数(歌单 N 个 / 专辑 N 张 / 艺术家 N 位)
 //  BUG4 我喜欢页改无限滚动:滚到底自动加载下一批,无分页控件,行不空白
-const ADMIN = { username: "admin", password: "admin" };
 
-async function loginAsAdmin(page: Page) {
-  const resp = await page.request.post("/rest/api/v1/auth/login", { data: ADMIN });
-  expect(resp.ok()).toBeTruthy();
-  const data = await resp.json();
-  await page.addInitScript((d) => {
-    localStorage.setItem("token", d.token);
-    localStorage.setItem("username", d.username);
-    localStorage.setItem("isAdmin", String(d.isAdmin));
-    localStorage.setItem("userSalt", d.subsonicSalt || d.subsonicToken || "");
-    localStorage.setItem("userId", String(d.id));
-    localStorage.setItem("mustChangePassword", "false");
-  }, data);
-}
 
 test.beforeEach(async ({ page }) => {
   await loginAsAdmin(page);
   // CI 后端用临时空库(仅 seed admin/admin),无演示数据时本组测试无法产生
   // “滚过 200 行/网格多卡/我喜欢多首”的验证场景 → 整组跳过(与 responsive.spec
   // 的“无数据则跳过”守卫同款);本地用 seed-demo.mjs 填数后可跑真实回归。
-  const res = await page.request.get("/rest/api/v1/songs?page=1&pageSize=1");
+  const res = await page.request.get("/rest/api/v1/songs?page=1&pageSize=1", { headers: WEB_HEADERS });
   const total = res.ok() ? (await res.json()).total ?? 0 : 0;
   test.skip(total < 200, `歌曲数 ${total} < 200,跳过无限滚动/网格/总数验证(需要演示数据)`);
 });

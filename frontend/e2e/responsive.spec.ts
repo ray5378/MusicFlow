@@ -1,8 +1,6 @@
 import { test, expect, type Page } from "@playwright/test";
+import { loginAsAdmin, WEB_HEADERS } from "./auth";
 
-// 默认管理员(后端 seed:admin/admin)。mustChangePassword 在测试环境强制跳过,
-// 避免被重定向到改密页而遍历不到 admin 路由。
-const ADMIN = { username: "admin", password: "admin" };
 
 // 需检查移动端自适应的路由(列表/管理页)。详情页单独用 API 拿 id 后检查。
 const ROUTES = [
@@ -24,22 +22,6 @@ const ROUTES = [
   "/admin/wish",
 ];
 
-async function loginAsAdmin(page: Page) {
-  const resp = await page.request.post("/rest/api/v1/auth/login", { data: ADMIN });
-  expect(resp.ok(), "登录接口应成功(admin/admin)").toBeTruthy();
-  const data = await resp.json();
-  const authHeaders = { Authorization: `Bearer ${data.token}` };
-  // 每次导航前写入 localStorage,使 app 以 admin 身份启动且不跳改密页。
-  await page.addInitScript((d) => {
-    localStorage.setItem("token", d.token);
-    localStorage.setItem("username", d.username);
-    localStorage.setItem("isAdmin", String(d.isAdmin));
-    localStorage.setItem("userSalt", d.subsonicSalt || d.subsonicToken || "");
-    localStorage.setItem("userId", String(d.id));
-    localStorage.setItem("mustChangePassword", "false");
-  }, data);
-  return { data, authHeaders };
-}
 
 // 返回页面级 + 各 el-table 内部横向溢出的像素(>1 即视为非自适应)。
 // el-table 外层 .el-table 会 overflow:hidden 裁剪,需同时量内部 <table> 与滚动容器
@@ -153,7 +135,7 @@ test("插件配置/详情弹窗不被播放控件遮挡(层级回归守卫)", as
 });
 
 test("歌单详情页在手机端不应横向溢出", async ({ page }) => {
-  const res = await page.request.get("/rest/api/v1/playlists?page=1&pageSize=1");
+  const res = await page.request.get("/rest/api/v1/playlists?page=1&pageSize=1", { headers: WEB_HEADERS });
   if (!res.ok()) return; // 无数据则跳过(空态由列表测试覆盖)
   const body = await res.json();
   const id = body?.items?.[0]?.id;
