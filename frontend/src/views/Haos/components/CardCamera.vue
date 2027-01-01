@@ -132,8 +132,14 @@ async function startPlayer(): Promise<void> {
       loading.value = false;
       return;
     }
-    // 会话凭据为 HttpOnly cookie(2027-01-01),同源 XHR 由浏览器自动携带,不再注入 Authorization 头。
-    const instance = new Hls();
+    // 会话凭据为 HttpOnly cookie(2027-01-01),同源 XHR 由浏览器自动携带;
+    // /rest/api/* 的 cookie 鉴权要求 CSRF 自定义头,与全局 axios 保持一致。
+    // 注意: hls.js 的 master.m3u8 / 子 m3u8 / ts 分片全部走 xhrSetup,缺头会整条流 401。
+    const instance = new Hls({
+      xhrSetup: (xhr: XMLHttpRequest) => {
+        xhr.setRequestHeader("X-MF-Requested-With", "web");
+      },
+    });
     hls = instance;
     instance.on(Hls.Events.ERROR, (_event: unknown, data: any) => {
       if (data?.fatal) {

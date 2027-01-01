@@ -73,7 +73,7 @@ function normalizeStatus(d: Record<string, any>): HaosStatus {
   };
 }
 
-/** 摄像头 HLS 代理入口(同源;hls.js 通过 xhrSetup 注入 Authorization 头)。 */
+/** 摄像头 HLS 代理入口(同源;hls.js 通过 xhrSetup 注入 CSRF 头 + 浏览器自动带 HttpOnly cookie)。 */
 export function cameraStreamUrl(entityId: string): string {
   return `${BASE}/camera/${encodeURIComponent(entityId)}/hls/master.m3u8`;
 }
