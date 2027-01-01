@@ -341,7 +341,7 @@ describe("HaClient 连接与同步", () => {
 });
 
 describe("HaClient WebRTC/摄像头能力(对齐 HA camera/webrtc 信令)", () => {
-  it("camera/capabilities 透传 frontend_stream_types", async () => {
+  it("camera/capabilities 剥离 web_rtc（诊断 kill switch）并透传其余", async () => {
     mock = new MockHa({ cameraCapabilities: { frontend_stream_types: ["web_rtc", "hls"], two_way_audio: false } });
     await mock.ready;
     let cfg = cfgFor(mock);
@@ -349,7 +349,8 @@ describe("HaClient WebRTC/摄像头能力(对齐 HA camera/webrtc 信令)", () =
     client.start();
     await waitFor(() => client?.isConnected());
     const caps = await client.getCameraCapabilities("camera.front");
-    expect(caps.frontend_stream_types).toEqual(["web_rtc", "hls"]);
+    // 诊断 kill switch：服务端剥离 web_rtc（见 haClient.getCameraCapabilities 注释）。
+    expect(caps.frontend_stream_types).toEqual(["hls"]);
     expect(caps.two_way_audio).toBe(false);
   });
 

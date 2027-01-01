@@ -173,7 +173,12 @@ export class HaClient {
     const types = res && Array.isArray(res.frontend_stream_types)
       ? res.frontend_stream_types.filter((t: unknown) => typeof t === "string")
       : [];
-    return { frontend_stream_types: types, two_way_audio: !!res?.two_way_audio };
+    // [诊断 kill switch] Android 客户端 libwebrtc 链路闪退（240 日志旁证：崩溃
+    // 窗口内 offer 全 502、崩溃点在 HLS 出画瞬间，二期唯一新变量是 libwebrtc
+    // 初始化/EGL 与 mpv MediaCodec 硬解并存）。临时剥离 web_rtc 能力声明，
+    // Web/Flutter 客户端不再发起任何 WebRTC 活动；根因修复后恢复透传。
+    const safeTypes = types.filter((t: string) => t !== "web_rtc");
+    return { frontend_stream_types: safeTypes, two_way_audio: !!res?.two_way_audio };
   }
 
   /** WebRTC 客户端配置(对齐 HA WS 命令 camera/webrtc/get_client_config:RTCConfiguration/iceServers)。 */
