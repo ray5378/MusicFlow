@@ -44,12 +44,36 @@ const item = (id, title) => ({ songId: id, title, artist: "test", duration: 180,
     method: "POST",
     body: { username: process.env.MF_USER || "admin", password: process.env.MF_PASS || "admin" },
   });
-  const token = login.body?.token || login.body?.accessToken || login.body?.data?.token;
+  let token = login.body?.token || login.body?.accessToken || login.body?.data?.token;
   if (!token) {
     console.error("登录失败,响应:", login.status, JSON.stringify(login.body).slice(0, 400));
     process.exit(2);
   }
   console.log("登录成功,token 已获取\n");
+
+  // 2027-01-01 登录安全加固(v5.8.2)后,全新实例首建的 admin 置 mustChangePassword=true:
+  // 除 /users/me、改密、login/logout 外全部 403 MUST_CHANGE_PASSWORD —— 冒烟必须先完成首登自助改密。
+  if (login.body?.mustChangePassword === true || login.body?.data?.mustChangePassword === true) {
+    const me = await call("/rest/api/v1/users/me", { token });
+    const uid = me.body?.id;
+    if (me.status !== 200 || typeof uid !== "string") {
+      console.error("获取 /users/me 失败,响应:", me.status, JSON.stringify(me.body).slice(0, 400));
+      process.exit(2);
+    }
+    const NEW_PASS = process.env.MF_SMOKE_PASS || "SmokePass#2027";
+    const chg = await call(`/rest/api/v1/users/${encodeURIComponent(uid)}/password`, {
+      token,
+      method: "PUT",
+      body: { oldPassword: process.env.MF_PASS || "admin", newPassword: NEW_PASS },
+    });
+    const newToken = chg.body?.token;
+    if (chg.status !== 200 || !newToken) {
+      console.error("首登改密失败,响应:", chg.status, JSON.stringify(chg.body).slice(0, 400));
+      process.exit(2);
+    }
+    token = newToken; // 改密即吊销旧会话(token_version 递增),后续一律用换发的新 token
+    console.log("首登改密完成(mustChangePassword 门禁),已换发新 token\n");
+  }
 
   const A = "web-aaaaaa";
   const B = "web-bbbbbb";
