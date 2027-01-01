@@ -36,7 +36,13 @@
       </div>
       <div v-if="!showVideo" class="haos-camera__placeholder">
         <HaosIcon :name="connected ? 'mdi:video-off' : 'mdi:lan-disconnect'" :size="34" />
-        <span>{{ connected ? t("haos.camera.unsupported") : t("haos.control.notConnected") }}</span>
+        <span>{{
+          connected
+            ? reconnecting
+              ? t("haos.camera.reconnecting")
+              : t("haos.camera.unsupported")
+            : t("haos.control.notConnected")
+        }}</span>
         <el-button v-if="connected" size="small" :disabled="!entityId" @click="retry">{{ t("haos.camera.retry") }}</el-button>
       </div>
     </template>
@@ -48,6 +54,7 @@ import { computed, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from 
 import { useI18n } from "vue-i18n";
 import HaosIcon from "./HaosIcon.vue";
 import { cameraStreamUrl } from "../api";
+import { cameraReconnectDelayMs, isCameraAuthError } from "../cameraReconnect";
 import { useHaosStore } from "../store";
 import type { HaosCard } from "../types";
 
@@ -69,6 +76,11 @@ const expanded = ref(false);
 const videoAspect = ref(16 / 9);
 let hls: any = null;
 let observer: IntersectionObserver | null = null;
+const reconnecting = ref(false);
+let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+let reconnectAttempts = 0;
+// 401 立即重试仅允许一次；令牌确实失效时转入退避，避免 0ms 无限循环打爆后端。
+let authRetryUsed = false;
 
 const entityId = computed(() => props.card.entities?.[0] ?? "");
 const connected = computed(() => store.status.connected);
@@ -94,6 +106,44 @@ const stageStyle = computed(() => {
   const a = videoAspect.value > 0 ? videoAspect.value : 16 / 9;
   return { width: `min(92vw, calc(86vh * ${a}))`, aspectRatio: String(a) };
 });
+
+function cancelReconnect(): void {
+  if (reconnectTimer !== null) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }
+  reconnecting.value = false;
+}
+
+function scheduleReconnect(immediate = false): void {
+  cancelReconnect();
+  if (
+    !props.editing &&
+    entityId.value &&
+    connected.value &&
+    inView.value &&
+    pageVisible.value
+  ) {
+    reconnecting.value = true;
+    const delay = immediate
+      ? 0
+      : cameraReconnectDelayMs(reconnectAttempts++, (Math.random() - 0.5) * 0.4);
+    reconnectTimer = setTimeout(() => {
+      reconnectTimer = null;
+      if (
+        error.value !== true ||
+        !connected.value ||
+        !inView.value ||
+        !pageVisible.value ||
+        props.editing
+      ) {
+        return;
+      }
+      error.value = false;
+      retryKey.value += 1;
+    }, delay);
+  }
+}
 
 function destroyPlayer(): void {
   if (hls) {
@@ -139,16 +189,50 @@ async function startPlayer(): Promise<void> {
       xhrSetup: (xhr: XMLHttpRequest) => {
         xhr.setRequestHeader("X-MF-Requested-With", "web");
       },
+      // 关闭 hls.js 内置重试，统一走下方退避状态机，避免 1s 内置重试与退避叠加。
+      manifestLoadingMaxRetry: 0,
+      levelLoadingMaxRetry: 0,
+      fragLoadingMaxRetry: 0,
+      // 240 实测：冷流首次 camera/stream 启动 HA FFmpeg 需 7.4~7.6s（热流 19~27ms），
+      // hls.js 默认 manifestLoadingTimeOut=10s 仅余 ~2.4s；提到 20s 与 Flutter 首帧
+      // 超时对齐，并覆盖后端 15s 上游超时，避免冷流首拉误判失败进退避。
+      manifestLoadingTimeOut: 20000,
+      levelLoadingTimeOut: 20000,
+      fragLoadingTimeOut: 20000,
     });
     hls = instance;
     instance.on(Hls.Events.ERROR, (_event: unknown, data: any) => {
+      // 401 会话失效：首次立即重连不占退避预算；若刷新后仍 401 则转入退避，防 0ms 循环。
+      if (isCameraAuthError(data)) {
+        loading.value = false;
+        error.value = true;
+        destroyPlayer();
+        if (!authRetryUsed) {
+          authRetryUsed = true;
+          reconnectAttempts = 0;
+          scheduleReconnect(true);
+        } else {
+          scheduleReconnect();
+        }
+        return;
+      }
       if (data?.fatal) {
         loading.value = false;
         error.value = true;
         destroyPlayer();
+        scheduleReconnect();
+        return;
+      }
+      if (data?.type === Hls.ErrorTypes?.NETWORK_ERROR) {
+        instance.startLoad();
+      } else if (data?.type === Hls.ErrorTypes?.MEDIA_ERROR) {
+        instance.recoverMediaError();
       }
     });
     instance.on(Hls.Events.MANIFEST_PARSED, () => {
+      reconnectAttempts = 0;
+      authRetryUsed = false;
+      cancelReconnect();
       loading.value = false;
       const video = videoRef.value;
       if (video) {
@@ -163,6 +247,7 @@ async function startPlayer(): Promise<void> {
   } catch {
     loading.value = false;
     error.value = true;
+    scheduleReconnect();
   }
 }
 
@@ -171,6 +256,9 @@ function onVisibilityChange(): void {
 }
 
 function retry(): void {
+  reconnectAttempts = 0;
+  authRetryUsed = false;
+  cancelReconnect();
   error.value = false;
   retryKey.value += 1;
 }
@@ -240,9 +328,31 @@ watch(
   () => [canPlay.value, entityId.value, retryKey.value] as const,
   () => {
     if (canPlay.value) void startPlayer();
-    else destroyPlayer();
+    else if (
+      props.editing ||
+      !inView.value ||
+      !pageVisible.value ||
+      !connected.value ||
+      !entityId.value
+    ) {
+      cancelReconnect();
+      destroyPlayer();
+    }
   },
   { flush: "post" },
+);
+
+// 滚出视口/切回页面/HA 重连后处于失败占位时立即重连，不再依赖手动点重试。
+watch(
+  () => [inView.value, pageVisible.value, connected.value] as const,
+  ([inViewNow, pageNow, connectedNow]) => {
+    if (inViewNow && pageNow && connectedNow && error.value) {
+      reconnectAttempts = 0;
+      cancelReconnect();
+      error.value = false;
+      retryKey.value += 1;
+    }
+  },
 );
 
 watch(
@@ -251,7 +361,10 @@ watch(
     if (editing || !video) collapse();
   },
 );
-onDeactivated(collapse);
+onDeactivated(() => {
+  cancelReconnect();
+  collapse();
+});
 
 onMounted(() => {
   document.addEventListener("visibilitychange", onVisibilityChange);
@@ -270,6 +383,7 @@ onMounted(() => {
 });
 
 onBeforeUnmount(() => {
+  cancelReconnect();
   document.removeEventListener("visibilitychange", onVisibilityChange);
   document.removeEventListener("keydown", onKeydown);
   observer?.disconnect();

@@ -510,6 +510,7 @@
       "fullscreen": "Fullscreen",
       "loading": "Connecting live stream…",
       "unsupported": "This camera does not support live streaming (or failed to start)",
+      "reconnecting": "Connection failed, reconnecting automatically…",
       "retry": "Retry"
     },
     "editor": {

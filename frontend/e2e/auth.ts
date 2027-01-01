@@ -13,6 +13,9 @@ async function tryLogin(page: Page, password: string) {
   });
 }
 
+// 记住本 worker 上一次成功的口令，避免每个用例都先试旧口令触发登录限流锁号。
+let knownPassword: string | null = null;
+
 /**
  * 登录管理员并准备页面上下文:
  *  1) 2027-01-01 起登录下发 HttpOnly cookie(page.request 与浏览器上下文共享 cookie),
@@ -21,9 +24,17 @@ async function tryLogin(page: Page, password: string) {
  *     强口令再重新登录(两个并行 project 可能竞争改密,失败一方直接换新口令登录)。
  */
 export async function loginAsAdmin(page: Page) {
-  let resp = await tryLogin(page, ADMIN.password);
-  if (!resp.ok()) resp = await tryLogin(page, STRONG_PASSWORD);
+  const ordered = knownPassword === STRONG_PASSWORD
+    ? [STRONG_PASSWORD, ADMIN.password]
+    : [ADMIN.password, STRONG_PASSWORD];
+  let used = ordered[0];
+  let resp = await tryLogin(page, used);
+  if (!resp.ok()) {
+    used = ordered[1];
+    resp = await tryLogin(page, used);
+  }
   expect(resp.ok(), "登录接口应成功(admin/admin 或已改密的强口令)").toBeTruthy();
+  knownPassword = used;
   let data = await resp.json();
   if (data.mustChangePassword) {
     await page.request.put(`/rest/api/v1/users/${data.id}/password`, {
@@ -32,6 +43,7 @@ export async function loginAsAdmin(page: Page) {
     });
     resp = await tryLogin(page, STRONG_PASSWORD);
     expect(resp.ok(), "改密后应能用新口令登录").toBeTruthy();
+    knownPassword = STRONG_PASSWORD;
     data = await resp.json();
   }
   const authHeaders = { Authorization: `Bearer ${data.token}` };

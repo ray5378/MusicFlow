@@ -510,6 +510,7 @@
       "fullscreen": "全屏",
       "loading": "正在连接实时流…",
       "unsupported": "该摄像头不支持实时流（或取流失败）",
+      "reconnecting": "连接失败，正在自动重连…",
       "retry": "重试"
     },
     "editor": {
