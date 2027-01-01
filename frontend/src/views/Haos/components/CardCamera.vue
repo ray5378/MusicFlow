@@ -12,7 +12,10 @@
     </div>
     <template v-else>
       <div v-show="showVideo" class="haos-camera__stage" :style="stageStyle">
-        <video ref="videoRef" class="haos-camera__video" muted playsinline autoplay @loadedmetadata="onVideoMeta" />
+        <!-- 三种流载体:对齐 HA 前端 selectCameraStreams 双轨策略(hls 先显 + webrtc 升级 + mjpeg 兜底) -->
+        <video v-show="mode === 'hls'" ref="videoRef" class="haos-camera__video" muted playsinline autoplay @loadedmetadata="onVideoMeta" />
+        <video v-show="mode === 'webrtc'" ref="webrtcVideoRef" class="haos-camera__video" muted playsinline autoplay @loadedmetadata="onVideoMeta" />
+        <img v-if="mode === 'mjpeg' && mjpegUrl" :src="mjpegUrl" class="haos-camera__video" alt="" @error="onMjpegError" @load="onMjpegLoad" />
         <div class="haos-camera__bar" @click.stop>
           <span class="haos-camera__name">{{ displayName }}</span>
           <span class="haos-camera__actions">
@@ -53,8 +56,22 @@
 import { computed, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from "vue";
 import { useI18n } from "vue-i18n";
 import HaosIcon from "./HaosIcon.vue";
-import { cameraStreamUrl } from "../api";
-import { cameraReconnectDelayMs, isCameraAuthError } from "../cameraReconnect";
+import {
+  cameraMjpegUrl,
+  cameraStreamUrl,
+  fetchCameraCapabilities,
+  fetchCameraWebRtcClientConfig,
+  fetchMediaTicket,
+  postCameraWebRtcCandidate,
+  postCameraWebRtcOffer,
+} from "../api";
+import {
+  CAMERA_WEBRTC_FIRST_FRAME_TIMEOUT_MS,
+  cameraReconnectDelayMs,
+  canUseWebRtcPlayer,
+  isCameraAuthError,
+  supportsWebRtcStream,
+} from "../cameraReconnect";
 import { useHaosStore } from "../store";
 import type { HaosCard } from "../types";
 
@@ -66,6 +83,7 @@ const store = useHaosStore();
 
 const rootRef = ref<HTMLElement | null>(null);
 const videoRef = ref<HTMLVideoElement | null>(null);
+const webrtcVideoRef = ref<HTMLVideoElement | null>(null);
 const error = ref(false);
 const loading = ref(false);
 const muted = ref(true);
@@ -81,6 +99,15 @@ let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 let reconnectAttempts = 0;
 // 401 立即重试仅允许一次；令牌确实失效时转入退避，避免 0ms 无限循环打爆后端。
 let authRetryUsed = false;
+
+// ---- 双轨流载体状态(对齐 HA camera-streams.ts:HLS 先显,WebRTC 后台升级,MJPEG 兜底) ----
+type CamMode = "hls" | "webrtc" | "mjpeg";
+const mode = ref<CamMode>("hls");
+const mjpegUrl = ref("");
+let pc: RTCPeerConnection | null = null;
+let webrtcSessionId: string | null = null;
+// WebRTC 升级每实体只静默尝试一次,失败留在 HLS,避免反复协商打 HA。
+let webrtcFailed = false;
 
 const entityId = computed(() => props.card.entities?.[0] ?? "");
 const connected = computed(() => store.status.connected);
@@ -145,7 +172,28 @@ function scheduleReconnect(immediate = false): void {
   }
 }
 
-function destroyPlayer(): void {
+function closePc(): void {
+  if (pc) {
+    try {
+      pc.close();
+    } catch {
+      /* ignore */
+    }
+    pc = null;
+  }
+  webrtcSessionId = null;
+  const v = webrtcVideoRef.value;
+  if (v) {
+    try {
+      v.pause();
+      v.srcObject = null;
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
+function destroyHls(): void {
   if (hls) {
     try {
       hls.destroy();
@@ -166,10 +214,162 @@ function destroyPlayer(): void {
   loading.value = false;
 }
 
+function destroyPlayer(): void {
+  closePc();
+  destroyHls();
+  mjpegUrl.value = "";
+}
+
+/** WebRTC 升级首帧确认:超时未出帧返回 false(HEVC 在 WebRTC 无解,静默留在 HLS)。 */
+function waitWebRtcFirstFrame(video: HTMLVideoElement): Promise<boolean> {
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = (v: boolean) => {
+      if (done) return;
+      done = true;
+      resolve(v);
+    };
+    const timer = setTimeout(() => finish(false), CAMERA_WEBRTC_FIRST_FRAME_TIMEOUT_MS);
+    if (typeof (video as any).requestVideoFrameCallback === "function") {
+      (video as any).requestVideoFrameCallback(() => {
+        clearTimeout(timer);
+        finish(true);
+      });
+    } else {
+      video.addEventListener(
+        "loadeddata",
+        () => {
+          clearTimeout(timer);
+          finish(true);
+        },
+        { once: true },
+      );
+    }
+  });
+}
+
+/**
+ * WebRTC 后台升级(PoC 实测 H.264 冷流首帧 856ms vs HLS 冷流 8.5s):
+ * 信令经 MF REST 中继(offer→answer+候选一次性返回),媒体走客户端↔HA go2rtc 直连。
+ * 失败静默留在 HLS;成功出帧后切换显示并停掉 HLS(对齐 HA "lowest latency" 优先策略)。
+ */
+async function startWebrtcUpgrade(): Promise<void> {
+  if (webrtcFailed || pc || !canPlay.value || mode.value === "mjpeg") return;
+  const video = webrtcVideoRef.value;
+  if (!video) return;
+  try {
+    let configuration: Record<string, unknown> = {};
+    try {
+      const cc = await fetchCameraWebRtcClientConfig(entityId.value);
+      configuration = cc.configuration;
+    } catch {
+      /* 无配置也继续:LAN 下主机候选足够 */
+    }
+    const conn = new RTCPeerConnection(configuration as any);
+    pc = conn;
+    conn.ontrack = (ev) => {
+      video.srcObject = ev.streams[0] ?? null;
+      video.muted = muted.value;
+      void video.play().catch(() => {
+        /* 自动播放拦截时由用户交互恢复 */
+      });
+    };
+    conn.onicecandidate = (ev) => {
+      if (!ev.candidate || !webrtcSessionId) return;
+      // trickle 候选经 MF 中继转发给 HA;失败静默(ICE 还有本地候选兜底)。
+      void postCameraWebRtcCandidate(entityId.value, webrtcSessionId, ev.candidate.toJSON()).catch(() => {});
+    };
+    conn.onconnectionstatechange = () => {
+      if (pc !== conn) return;
+      // 升级成功后再断链:退回 HLS 重开,保持有画面。
+      if (conn.connectionState === "failed" || conn.connectionState === "disconnected") {
+        if (mode.value === "webrtc") {
+          closePc();
+          retryKey.value += 1;
+        }
+      }
+    };
+    conn.addTransceiver("video", { direction: "recvonly" });
+    conn.addTransceiver("audio", { direction: "recvonly" });
+    await conn.setLocalDescription(await conn.createOffer());
+    const res = await postCameraWebRtcOffer(entityId.value, conn.localDescription!.sdp);
+    webrtcSessionId = res.session_id;
+    await conn.setRemoteDescription({ type: "answer", sdp: res.answer });
+    for (const candidate of res.candidates) {
+      try {
+        await conn.addIceCandidate(candidate as any);
+      } catch {
+        /* 单条候选失败忽略 */
+      }
+    }
+    const got = await waitWebRtcFirstFrame(video);
+    if (!got || !canPlay.value) {
+      webrtcFailed = true;
+      closePc();
+      return;
+    }
+    mode.value = "webrtc";
+    destroyHls();
+    reconnectAttempts = 0;
+    authRetryUsed = false;
+    cancelReconnect();
+  } catch {
+    webrtcFailed = true;
+    closePc();
+  }
+}
+
+/**
+ * MJPEG 兜底(对齐 HA computeMJPEGStreamUrl):仅编解码类 fatal 触发,
+ * img 标签用媒体票据(typ=media,1h)鉴权——img 无法携带 CSRF 头。
+ */
+async function startMjpeg(): Promise<void> {
+  closePc();
+  destroyHls();
+  if (!canPlay.value) return;
+  loading.value = true;
+  try {
+    const ticket = await fetchMediaTicket();
+    if (!canPlay.value) return;
+    mjpegUrl.value = cameraMjpegUrl(entityId.value, ticket);
+    mode.value = "mjpeg";
+  } catch {
+    loading.value = false;
+    error.value = true;
+    scheduleReconnect();
+  }
+}
+
+function onMjpegError(): void {
+  // MJPEG 兜底也失败(HA 断连/实体不支持快照流):回到退避重连状态机。
+  if (mode.value !== "mjpeg") return;
+  mjpegUrl.value = "";
+  loading.value = false;
+  error.value = true;
+  scheduleReconnect();
+}
+
+function onMjpegLoad(): void {
+  if (mode.value !== "mjpeg") return;
+  loading.value = false;
+  reconnectAttempts = 0;
+  authRetryUsed = false;
+  cancelReconnect();
+}
+
 async function startPlayer(): Promise<void> {
   destroyPlayer();
   if (!canPlay.value || !videoRef.value) return;
+  mode.value = "hls";
   loading.value = true;
+  // 能力查询:web_rtc 支持时后台升级(出帧即切换);失败不影响 HLS 主路径。
+  void fetchCameraCapabilities(entityId.value)
+    .then((caps) => {
+      if (supportsWebRtcStream(caps.frontend_stream_types) && canUseWebRtcPlayer()) void startWebrtcUpgrade();
+    })
+    .catch(() => {
+      /* 能力查询失败按仅 HLS 处理 */
+    });
   try {
     const mod: any = await import("hls.js");
     const Hls = mod?.default ?? mod;
@@ -218,6 +418,13 @@ async function startPlayer(): Promise<void> {
       }
       if (data?.fatal) {
         loading.value = false;
+        // 对齐 HA:仅编解码类 fatal(浏览器解不了该编码,如无 HEVC 解码)降级 MJPEG 兜底;
+        // 网络类 fatal 仍走退避重连(配合 20s 首拉超时),避免把瞬时断流永久降级成图片流。
+        if (data?.type === Hls.ErrorTypes?.MEDIA_ERROR) {
+          destroyPlayer();
+          void startMjpeg();
+          return;
+        }
         error.value = true;
         destroyPlayer();
         scheduleReconnect();
@@ -259,6 +466,9 @@ function retry(): void {
   reconnectAttempts = 0;
   authRetryUsed = false;
   cancelReconnect();
+  closePc();
+  mjpegUrl.value = "";
+  mode.value = "hls";
   error.value = false;
   retryKey.value += 1;
 }
@@ -266,6 +476,7 @@ function retry(): void {
 function toggleMute(): void {
   muted.value = !muted.value;
   if (videoRef.value) videoRef.value.muted = muted.value;
+  if (webrtcVideoRef.value) webrtcVideoRef.value.muted = muted.value;
 }
 
 function toggleFullscreen(): void {
@@ -279,8 +490,8 @@ function toggleFullscreen(): void {
   }
 }
 
-function onVideoMeta(): void {
-  const v = videoRef.value;
+function onVideoMeta(e?: Event): void {
+  const v = ((e?.target as HTMLVideoElement | undefined) || videoRef.value) as HTMLVideoElement | null;
   if (v && v.videoWidth > 0 && v.videoHeight > 0) videoAspect.value = v.videoWidth / v.videoHeight;
 }
 

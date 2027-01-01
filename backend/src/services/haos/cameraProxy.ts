@@ -1,11 +1,13 @@
-// ==================== HAOS 摄像头 HLS 代理 ====================
-// 仅支持 HLS 实时流(不做快照轮询/WebRTC/PTZ):
-//   1. 通过 HA WebSocket `camera.stream (format=hls, return_response=true)` 取流地址;
-//   2. 只允许代理 HA 同源、路径以 `/api/hls/` 开头的资源(防 SSRF / 越权代理);
-//   3. 前端统一请求 `<代理前缀>/hls/master.m3u8`(映射到真实流地址),m3u8 内的
+// ==================== HAOS 摄像头 HLS/MJPEG 代理 ====================
+// 支持两类实时流(不做录像/PTZ):
+//   1. HLS:通过 HA WebSocket `camera.stream (format=hls, return_response=true)` 取流地址;
+//      只允许代理 HA 同源、路径以 `/api/hls/` 开头的资源(防 SSRF / 越权代理);
+//      前端统一请求 `<代理前缀>/hls/master.m3u8`(映射到真实流地址),m3u8 内的
 //      相对/绝对 URI(含 `URI="..."` 属性)重写为 `<代理前缀>/hls/<path under /api/hls/>`;
-//   4. 分片流式转发,带 `Cache-Control: no-store`;上游 404/410 清缓存重取一次;
-//   5. 同一实体 60 秒无访问清掉流地址缓存;不持久化任何录像。
+//   2. MJPEG:`/api/camera_proxy_stream/<entity>` 原样透传(浏览器编解码兜底,
+//      对齐 HA 前端 computeMJPEGStreamUrl);
+//   分片流式转发,带 `Cache-Control: no-store`;HLS 上游 404/410 清缓存重取一次;
+//   同一实体 60 秒无访问清掉流地址缓存;不持久化任何录像。
 import http from "node:http";
 import https from "node:https";
 import path from "node:path";
@@ -298,6 +300,43 @@ export class HaosCameraProxy {
       };
     }
     throw new HaosCameraNoStreamError("摄像头取流失败");
+  }
+
+  /**
+   * 代理 HA MJPEG 连续快照流(multipart/x-mixed-replace 原样透传):
+   * 对齐 HA 前端 computeMJPEGStreamUrl 的兜底路径(HA frontend src/data/camera.ts,
+   * `/api/camera_proxy_stream/<entity>?token=`,此处改用服务端 HA 令牌走 Bearer):
+   * 浏览器不支持流编解码(如无 HEVC 解码)时,任何浏览器都能显示的画质兜底。
+   * 不缓存、不落盘;断流由客户端重试逻辑负责。
+   */
+  async proxyMjpeg(entityId: string): Promise<CameraProxyResult> {
+    const cfg = this.opts.getConfig();
+    if (!cfg.url) throw new HaosCameraNoStreamError("HA 未配置");
+    let origin: string;
+    try { origin = new URL(cfg.url).origin; } catch { throw new HaosCameraNoStreamError("HA 地址非法"); }
+    const target = new URL(`/api/camera_proxy_stream/${encodeURIComponent(entityId)}`, origin);
+    let upstream: UpstreamResponse;
+    try {
+      upstream = await this.requestImpl(
+        target,
+        { Authorization: `Bearer ${cfg.token}`, Accept: "*/*", "User-Agent": "MusicFlow-HAOS" },
+        cfg.allowSelfSigned,
+      );
+    } catch (e: any) {
+      throw new HaosCameraNoStreamError(`取 MJPEG 流失败: ${e?.message || e}`);
+    }
+    if (upstream.status < 200 || upstream.status >= 300) {
+      upstream.stream.resume();
+      throw new HaosCameraNoStreamError(`摄像头 MJPEG 取流失败(HA 返回 HTTP ${upstream.status})`);
+    }
+    return {
+      status: upstream.status,
+      headers: {
+        "content-type": String(upstream.headers["content-type"] || "multipart/x-mixed-replace; boundary=frame"),
+        "cache-control": "no-store",
+      },
+      body: upstream.stream,
+    };
   }
 }
 

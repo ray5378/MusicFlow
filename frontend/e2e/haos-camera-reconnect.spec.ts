@@ -72,6 +72,14 @@ async function prepare(page: Page) {
   await page.route("**/rest/api/v1/haos/dashboard", (r) =>
     r.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(DASHBOARD) }),
   );
+  // 默认仅支持 hls:双轨升级路径不影响既有退避/鉴权用例;WebRTC 用例内自行覆盖为 web_rtc。
+  await page.route("**/rest/api/v1/haos/camera/**/capabilities", (r) =>
+    r.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({ frontend_stream_types: ["hls"], two_way_audio: false }),
+    }),
+  );
 }
 
 async function trackMasterRequests(page: Page, onAttempt: (attempt: number) => Promise<"fail500" | "fail401" | "ok">) {
@@ -152,4 +160,91 @@ test("页面隐藏期间取消重连定时器，恢复可见立即重连", async
     document.dispatchEvent(new Event("visibilitychange"));
   });
   await expect.poll(() => hits.length, { timeout: 6000 }).toBeGreaterThan(beforeHide);
+});
+
+// HEVC 播放列表(无 HEVC 解码的浏览器会 MSE 拒绝 → hls.js fatal MEDIA_ERROR):
+// 对齐 HA 的降级路径 —— 编解码类 fatal 切 MJPEG 兜底,而不是无限退避重连黑屏。
+const HEVC_MASTER = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000000,CODECS=\"hvc1.1.6.L150\"\nsub.m3u8\n";
+const HEVC_SUB =
+  "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:4\n#EXT-X-MEDIA-SEQUENCE:0\n#EXTINF:4.0,\nseg0.m4s\n";
+// 1x1 JPEG(最小合法图片,保证 <img> 可触发 load)。
+const TINY_JPEG_B64 =
+  "/9j/4AAQSkZJRgABAQEAYABgAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPDs0NDT/wAALCAABAAEBAREA/8QAFAABAAAAAAAAAAAAAAAAAAAACf/EABQQAQAAAAAAAAAAAAAAAAAAAAD/2gAIAQEAAD8AKp//2Q==";
+
+test("浏览器不支持流编码时降级 MJPEG 兜底(对齐 HA)", async ({ page }) => {
+  await prepare(page);
+  const masterHits: number[] = [];
+  await page.route("**/rest/api/v1/haos/camera/**/hls/master.m3u8", (r) => {
+    masterHits.push(Date.now());
+    void r.fulfill({ status: 200, contentType: "application/vnd.apple.mpegurl", body: HEVC_MASTER });
+  });
+  await page.route("**/rest/api/v1/haos/camera/**/hls/sub.m3u8", (r) =>
+    void r.fulfill({ status: 200, contentType: "application/vnd.apple.mpegurl", body: HEVC_SUB }),
+  );
+  await page.route("**/rest/api/v1/haos/camera/**/hls/seg0.m4s", (r) =>
+    void r.fulfill({ status: 200, contentType: "video/iso.segment", body: "segdata" }),
+  );
+  await page.route("**/rest/api/v1/auth/media-ticket", (r) =>
+    r.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ ticket: "t0", expiresIn: 3600 }) }),
+  );
+  await page.route("**/rest/api/v1/haos/camera/**/mjpeg*", (r) =>
+    r.fulfill({ status: 200, contentType: "image/jpeg", body: Buffer.from(TINY_JPEG_B64, "base64") }),
+  );
+  await page.goto("/haos");
+  await expect(page.locator("img.haos-camera__video"), "编解码失败后应切到 MJPEG 兜底").toBeVisible({ timeout: 20000 });
+  await page.waitForTimeout(4000);
+  expect(masterHits.length, "MJPEG 兜底成功后不再重试 HLS master").toBe(1);
+});
+
+// 有效 H.264 播放列表 + 真实 fMP4 分段(ffmpeg 生成,见 e2e/fixtures/camera/):
+// MSE 接受 avc 且分段可播,hls 正常挂载不报 fatal,用于验证「升级失败静默留在 HLS」。
+import { readFileSync } from "node:fs";
+import path from "node:path";
+const AVC_MASTER = '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000000,CODECS="avc1.64001f"\nsub.m3u8\n';
+const AVC_SUB_LIVE =
+  '#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-MAP:URI="init.m4s"\n#EXTINF:0.4,\nseg0.m4s\n#EXTINF:0.4,\nseg1.m4s\n';
+const FIXTURES = (name: string) => path.resolve(process.cwd(), "e2e/fixtures/camera", name);
+
+test("WebRTC 升级协商失败时静默留在 HLS", async ({ page }) => {
+  await prepare(page);
+  // 覆盖默认 capabilities:声明支持 web_rtc(触发后台升级),但 offer 接口失败。
+  await page.route("**/rest/api/v1/haos/camera/**/capabilities", (r) =>
+    r.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({ frontend_stream_types: ["web_rtc", "hls"], two_way_audio: false }),
+    }),
+  );
+  await page.route("**/rest/api/v1/haos/camera/**/webrtc/client-config", (r) =>
+    r.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ configuration: {} }) }),
+  );
+  const offerHits: number[] = [];
+  await page.route("**/rest/api/v1/haos/camera/**/webrtc/offer", (r) => {
+    offerHits.push(Date.now());
+    void r.fulfill({ status: 502, body: "relay down" });
+  });
+  const masterHits: number[] = [];
+  await page.route("**/rest/api/v1/haos/camera/**/hls/master.m3u8", (r) => {
+    masterHits.push(Date.now());
+    void r.fulfill({ status: 200, contentType: "application/vnd.apple.mpegurl", body: AVC_MASTER });
+  });
+  await page.route("**/rest/api/v1/haos/camera/**/hls/sub.m3u8", (r) =>
+    void r.fulfill({ status: 200, contentType: "application/vnd.apple.mpegurl", body: AVC_SUB_LIVE }),
+  );
+  await page.route("**/rest/api/v1/haos/camera/**/hls/init.m4s", (r) =>
+    void r.fulfill({ status: 200, contentType: "video/mp4", body: readFileSync(FIXTURES("init.mp4")) }),
+  );
+  await page.route("**/rest/api/v1/haos/camera/**/hls/seg0.m4s", (r) =>
+    void r.fulfill({ status: 200, contentType: "video/iso.segment", body: readFileSync(FIXTURES("seg0.m4s")) }),
+  );
+  await page.route("**/rest/api/v1/haos/camera/**/hls/seg1.m4s", (r) =>
+    void r.fulfill({ status: 200, contentType: "video/iso.segment", body: readFileSync(FIXTURES("seg1.m4s")) }),
+  );
+  await page.goto("/haos");
+  await expect.poll(() => masterHits.length, { timeout: 8000 }).toBeGreaterThanOrEqual(1);
+  await expect.poll(() => offerHits.length, { timeout: 8000 }).toBe(1, "升级失败只静默尝试一次");
+  await page.waitForTimeout(5000);
+  const placeholderVisible = await page.locator(".haos-camera__placeholder").isVisible().catch(() => false);
+  expect(placeholderVisible, "升级失败静默留在 HLS,不进错误占位").toBe(false);
+  expect(masterHits.length, "HLS 正常播放后不再重连").toBe(1);
 });

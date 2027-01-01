@@ -7,6 +7,11 @@
 //   PUT    /v1/haos/dashboard                     保存当前用户仪表板(乐观锁)
 //   POST   /v1/haos/entities/:entity_id/actions   用当前用户令牌调用 HA 服务
 //   GET    /v1/haos/camera/:entity_id/hls/*       当前用户的摄像头 HLS 代理
+//   GET    /v1/haos/camera/:entity_id/capabilities 摄像头能力(支持 hls/web_rtc 声明)
+//   POST   /v1/haos/camera/:entity_id/webrtc/offer    WebRTC 协商(offer→answer+候选)
+//   POST   /v1/haos/camera/:entity_id/webrtc/candidate WebRTC 候选 trickle 中继
+//   GET    /v1/haos/camera/:entity_id/webrtc/client-config WebRTC 客户端配置(ICE 服务器)
+//   GET    /v1/haos/camera/:entity_id/mjpeg       摄像头 MJPEG 兜底流代理
 //   POST   /v1/haos/reconnect                     重连当前用户会话
 import type { Hono } from "hono";
 import { Readable } from "node:stream";
@@ -226,6 +231,161 @@ export function registerHaos(app: Hono): void {
         return c.json(apiError(BusinessErrorCode.HAOS_CAMERA_NO_STREAM, e.message), 422);
       }
       log.warn(`摄像头 HLS 代理失败 user=${session.userId} ${entityId}/${rel}: ${e?.message || e}`);
+      return c.json(apiError(BusinessErrorCode.HAOS_CAMERA_NO_STREAM, "摄像头实时流获取失败"), 422);
+    } finally {
+      releaseHaosSession(session);
+    }
+  });
+
+  // ---- 摄像头能力(前端据此选流:web_rtc 优先、hls 次之,对齐 HA camera/capabilities) ----
+  app.get("/v1/haos/camera/:entity_id/capabilities", async (c) => {
+    const r = sessionFor(c);
+    if ("error" in r) return r.error;
+    const session = r.session;
+    const entityId = c.req.param("entity_id") ?? "";
+    if (!/^camera\.[a-z0-9_]+$/.test(entityId)) {
+      return c.json(apiError(BusinessErrorCode.INVALID_PARAM, "仅支持 camera 域的实体"), 400);
+    }
+    acquireHaosSession(session);
+    try {
+      if (!session.client.isConnected()) {
+        return c.json(apiError(BusinessErrorCode.HAOS_HA_UNAVAILABLE, "HA 未连接，请稍后重试"), apiErrorStatus(BusinessErrorCode.HAOS_HA_UNAVAILABLE));
+      }
+      const caps = await session.client.getCameraCapabilities(entityId);
+      return c.json({ success: true, ...caps });
+    } catch (e: any) {
+      if (e?.code === "HAOS_HA_UNAVAILABLE") {
+        return c.json(apiError(BusinessErrorCode.HAOS_HA_UNAVAILABLE, "HA 未连接，请稍后重试"), apiErrorStatus(BusinessErrorCode.HAOS_HA_UNAVAILABLE));
+      }
+      log.warn(`摄像头能力查询失败 user=${session.userId} ${entityId}: ${e?.message || e}`);
+      return c.json(apiError(BusinessErrorCode.HAOS_HA_ERROR, "摄像头能力查询失败"), apiErrorStatus(BusinessErrorCode.HAOS_HA_ERROR));
+    } finally {
+      releaseHaosSession(session);
+    }
+  });
+
+  // ---- WebRTC 协商中继(offer→answer+候选;信令经 MF,媒体走客户端↔HA 直连) ----
+  app.post("/v1/haos/camera/:entity_id/webrtc/offer", async (c) => {
+    const r = sessionFor(c);
+    if ("error" in r) return r.error;
+    const session = r.session;
+    const entityId = c.req.param("entity_id") ?? "";
+    if (!/^camera\.[a-z0-9_]+$/.test(entityId)) {
+      return c.json(apiError(BusinessErrorCode.INVALID_PARAM, "仅支持 camera 域的实体"), 400);
+    }
+    let body: any;
+    try { body = await c.req.json(); } catch {
+      return c.json(apiError(BusinessErrorCode.INVALID_PARAM, "请求体必须是合法 JSON"), 400);
+    }
+    const offer = typeof body?.offer === "string" ? body.offer : "";
+    if (!offer || !offer.includes("v=0")) {
+      return c.json(apiError(BusinessErrorCode.INVALID_PARAM, "缺少合法的 WebRTC offer SDP"), 400);
+    }
+    acquireHaosSession(session);
+    try {
+      if (!session.client.isConnected()) {
+        return c.json(apiError(BusinessErrorCode.HAOS_HA_UNAVAILABLE, "HA 未连接，请稍后重试"), apiErrorStatus(BusinessErrorCode.HAOS_HA_UNAVAILABLE));
+      }
+      const result = await session.client.webrtcOffer(entityId, offer);
+      return c.json({ success: true, ...result });
+    } catch (e: any) {
+      if (e?.code === "HAOS_HA_UNAVAILABLE") {
+        return c.json(apiError(BusinessErrorCode.HAOS_HA_UNAVAILABLE, "HA 未连接，请稍后重试"), apiErrorStatus(BusinessErrorCode.HAOS_HA_UNAVAILABLE));
+      }
+      log.warn(`WebRTC 协商失败 user=${session.userId} ${entityId}: ${e?.message || e}`);
+      return c.json(apiError(BusinessErrorCode.HAOS_HA_ERROR, "WebRTC 协商失败"), apiErrorStatus(BusinessErrorCode.HAOS_HA_ERROR));
+    } finally {
+      releaseHaosSession(session);
+    }
+  });
+
+  // ---- WebRTC 候选 trickle 中继 ----
+  app.post("/v1/haos/camera/:entity_id/webrtc/candidate", async (c) => {
+    const r = sessionFor(c);
+    if ("error" in r) return r.error;
+    const session = r.session;
+    const entityId = c.req.param("entity_id") ?? "";
+    if (!/^camera\.[a-z0-9_]+$/.test(entityId)) {
+      return c.json(apiError(BusinessErrorCode.INVALID_PARAM, "仅支持 camera 域的实体"), 400);
+    }
+    let body: any;
+    try { body = await c.req.json(); } catch {
+      return c.json(apiError(BusinessErrorCode.INVALID_PARAM, "请求体必须是合法 JSON"), 400);
+    }
+    const sessionId = typeof body?.session_id === "string" ? body.session_id : "";
+    if (!sessionId) {
+      return c.json(apiError(BusinessErrorCode.INVALID_PARAM, "缺少 session_id"), 400);
+    }
+    acquireHaosSession(session);
+    try {
+      await session.client.sendWebRtcCandidate(entityId, sessionId, body?.candidate ?? null);
+      return c.json({ success: true });
+    } catch (e: any) {
+      if (e?.code === "HAOS_HA_UNAVAILABLE") {
+        return c.json(apiError(BusinessErrorCode.HAOS_HA_UNAVAILABLE, "HA 未连接，请稍后重试"), apiErrorStatus(BusinessErrorCode.HAOS_HA_UNAVAILABLE));
+      }
+      // 候选转发失败不打断播放:ICE 有本地候选兜底。
+      log.warn(`WebRTC 候选转发失败 user=${session.userId} ${entityId}: ${e?.message || e}`);
+      return c.json({ success: false });
+    } finally {
+      releaseHaosSession(session);
+    }
+  });
+
+  // ---- WebRTC 客户端配置(ICE 服务器等,对齐 HA camera/webrtc/get_client_config) ----
+  app.get("/v1/haos/camera/:entity_id/webrtc/client-config", async (c) => {
+    const r = sessionFor(c);
+    if ("error" in r) return r.error;
+    const session = r.session;
+    const entityId = c.req.param("entity_id") ?? "";
+    if (!/^camera\.[a-z0-9_]+$/.test(entityId)) {
+      return c.json(apiError(BusinessErrorCode.INVALID_PARAM, "仅支持 camera 域的实体"), 400);
+    }
+    acquireHaosSession(session);
+    try {
+      if (!session.client.isConnected()) {
+        return c.json(apiError(BusinessErrorCode.HAOS_HA_UNAVAILABLE, "HA 未连接，请稍后重试"), apiErrorStatus(BusinessErrorCode.HAOS_HA_UNAVAILABLE));
+      }
+      const res = await session.client.getWebRtcClientConfig(entityId);
+      return c.json({
+        success: true,
+        configuration: res && typeof res.configuration === "object" && res.configuration ? res.configuration : {},
+      });
+    } catch (e: any) {
+      if (e?.code === "HAOS_HA_UNAVAILABLE") {
+        return c.json(apiError(BusinessErrorCode.HAOS_HA_UNAVAILABLE, "HA 未连接，请稍后重试"), apiErrorStatus(BusinessErrorCode.HAOS_HA_UNAVAILABLE));
+      }
+      // 配置缺失不阻断升级:前端拿不到就空配置直连(LAN 主机候选足够)。
+      log.warn(`WebRTC 客户端配置获取失败 user=${session.userId} ${entityId}: ${e?.message || e}`);
+      return c.json({ success: true, configuration: {} });
+    } finally {
+      releaseHaosSession(session);
+    }
+  });
+
+  // ---- 摄像头 MJPEG 兜底流代理(浏览器不支持流编解码时的画面兜底) ----
+  app.get("/v1/haos/camera/:entity_id/mjpeg", async (c) => {
+    const r = sessionFor(c);
+    if ("error" in r) return r.error;
+    const session = r.session;
+    const entityId = c.req.param("entity_id") ?? "";
+    if (!/^camera\.[a-z0-9_]+$/.test(entityId)) {
+      return c.json(apiError(BusinessErrorCode.INVALID_PARAM, "仅支持 camera 域的实体"), 400);
+    }
+    const proxy = session.cameraProxy;
+    acquireHaosSession(session);
+    try {
+      const result = await proxy.proxyMjpeg(entityId);
+      if (Buffer.isBuffer(result.body)) {
+        return c.body(result.body as any, result.status as any, result.headers);
+      }
+      const webStream = Readable.toWeb(result.body) as unknown as ReadableStream;
+      return new Response(webStream, { status: result.status, headers: result.headers });
+    } catch (e: any) {
+      if (e instanceof HaosCameraNoStreamError) {
+        return c.json(apiError(BusinessErrorCode.HAOS_CAMERA_NO_STREAM, e.message), 422);
+      }
+      log.warn(`摄像头 MJPEG 代理失败 user=${session.userId} ${entityId}: ${e?.message || e}`);
       return c.json(apiError(BusinessErrorCode.HAOS_CAMERA_NO_STREAM, "摄像头实时流获取失败"), 422);
     } finally {
       releaseHaosSession(session);

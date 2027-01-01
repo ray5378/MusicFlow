@@ -77,3 +77,54 @@ function normalizeStatus(d: Record<string, any>): HaosStatus {
 export function cameraStreamUrl(entityId: string): string {
   return `${BASE}/camera/${encodeURIComponent(entityId)}/hls/master.m3u8`;
 }
+
+/** 摄像头能力(对齐 HA camera/capabilities:frontend_stream_types 声明支持 hls/web_rtc)。 */
+export async function fetchCameraCapabilities(entityId: string): Promise<{ frontend_stream_types: string[]; two_way_audio: boolean }> {
+  const res = await api.get(`${BASE}/camera/${encodeURIComponent(entityId)}/capabilities`);
+  const d = res.data || {};
+  return {
+    frontend_stream_types: Array.isArray(d.frontend_stream_types) ? d.frontend_stream_types.map(String) : [],
+    two_way_audio: !!d.two_way_audio,
+  };
+}
+
+/** WebRTC 客户端配置(ICE 服务器等,对齐 HA camera/webrtc/get_client_config)。 */
+export async function fetchCameraWebRtcClientConfig(entityId: string): Promise<{ configuration: Record<string, unknown> }> {
+  const res = await api.get(`${BASE}/camera/${encodeURIComponent(entityId)}/webrtc/client-config`);
+  const d = res.data || {};
+  return { configuration: d.configuration && typeof d.configuration === "object" ? d.configuration : {} };
+}
+
+/** WebRTC 协商(信令经 MF 中继,媒体走客户端↔HA 直连;answer+候选一次性返回)。 */
+export async function postCameraWebRtcOffer(
+  entityId: string,
+  offer: string,
+): Promise<{ session_id: string | null; answer: string; candidates: unknown[] }> {
+  const res = await api.post(`${BASE}/camera/${encodeURIComponent(entityId)}/webrtc/offer`, { offer });
+  const d = res.data || {};
+  return {
+    session_id: typeof d.session_id === "string" ? d.session_id : null,
+    answer: typeof d.answer === "string" ? d.answer : "",
+    candidates: Array.isArray(d.candidates) ? d.candidates : [],
+  };
+}
+
+/** WebRTC 候选 trickle 中继(失败由调用方静默处理,ICE 有本地候选兜底)。 */
+export async function postCameraWebRtcCandidate(entityId: string, sessionId: string, candidate: unknown): Promise<void> {
+  await api.post(`${BASE}/camera/${encodeURIComponent(entityId)}/webrtc/candidate`, { session_id: sessionId, candidate });
+}
+
+/** 短时媒体票据(typ=media,1h,只读):给无法携带 CSRF 头的 <img> 摄像头流 URL 用。 */
+export async function fetchMediaTicket(): Promise<string> {
+  const res = await api.post("/rest/api/v1/auth/media-ticket");
+  return typeof res.data?.ticket === "string" ? res.data.ticket : "";
+}
+
+/**
+ * 摄像头 MJPEG 兜底流(对齐 HA 前端 computeMJPEGStreamUrl 的兜底路径):
+ * 浏览器不支持流编解码(如无 HEVC 解码)时任何浏览器都能显示的画质兜底。
+ * token 走媒体票据,img 标签无法携带 X-MF-Requested-With 头。
+ */
+export function cameraMjpegUrl(entityId: string, mediaTicket: string): string {
+  return `${BASE}/camera/${encodeURIComponent(entityId)}/mjpeg?token=${encodeURIComponent(mediaTicket)}`;
+}

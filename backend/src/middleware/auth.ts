@@ -157,13 +157,16 @@ export function clearAuthCookieHeader(c: Context): string {
   return `${AUTH_COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0${secure}`;
 }
 
-/** 媒体票据允许访问的只读端点(前缀,忽略查询串):封面/头像/音频流/下载/远程流。 */
+/** 媒体票据允许访问的只读端点(前缀,忽略查询串):封面/头像/音频流/下载/远程流/HAOS 摄像头流。 */
 const MEDIA_TICKET_PREFIXES = [
   "/rest/stream",
   "/rest/download",
   "/rest/getCoverArt",
   "/rest/getAvatar",
   "/rest/getLyrics",
+  // HAOS 摄像头 HLS/MJPEG 代理:<img> 标签无法携带 X-MF-Requested-With 头,
+  // 前端用 media-ticket(typ=media,1h,只读)以 query token 访问,与会话令牌隔离。
+  "/rest/api/v1/haos/camera",
 ];
 export function isMediaTicketPath(path: string): boolean {
   const p = String(path || "").split("?")[0];

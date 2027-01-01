@@ -13,3 +13,19 @@ export function isCameraAuthError(data: any): boolean {
   if (data?.response?.code === 401) return true;
   return /\b401\b|unauthorized/i.test(String(data?.details ?? ""));
 }
+
+/** 摄像头能力判定（对齐 HA frontend src/data/camera-streams.ts STREAM_TYPE_WEB_RTC）。 */
+export function supportsWebRtcStream(frontendStreamTypes: string[] | null | undefined): boolean {
+  return Array.isArray(frontendStreamTypes) && frontendStreamTypes.includes("web_rtc");
+}
+
+/** 浏览器侧 WebRTC 可用性（无 RTCPeerConnection 的环境直接走 HLS 主路径）。 */
+export function canUseWebRtcPlayer(): boolean {
+  return typeof RTCPeerConnection !== "undefined";
+}
+
+/**
+ * WebRTC 升级首帧超时：PoC 实测 H.264 冷流首帧 856ms（信令 answer 88~238ms），
+ * 12s 仍无帧即视为该路不可升级（如 HEVC 在 WebRTC 无解），静默留在 HLS。
+ */
+export const CAMERA_WEBRTC_FIRST_FRAME_TIMEOUT_MS = 12_000;

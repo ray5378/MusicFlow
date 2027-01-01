@@ -36,6 +36,19 @@ export interface HaClientHooks {
   onStateChanged: (entity: HaEntityView) => void;
 }
 
+/** 摄像头能力(对齐 HA camera/capabilities)。 */
+export interface HaosCameraCapabilities {
+  frontend_stream_types: string[];
+  two_way_audio: boolean;
+}
+
+/** WebRTC 协商结果(answer + 服务端代收的候选)。 */
+export interface HaosWebrtcOfferResult {
+  session_id: string | null;
+  answer: string;
+  candidates: unknown[];
+}
+
 const REQUEST_TIMEOUT_MS = 15_000;
 const AUTH_TIMEOUT_MS = 10_000;
 const RECONNECT_DELAYS_MS = [1_000, 2_000, 5_000, 10_000, 30_000];
@@ -47,9 +60,17 @@ interface PendingRequest {
   timer: ReturnType<typeof setTimeout>;
 }
 
+/** 订阅式请求(camera/webrtc/offer):HA 以同 id 的 event 回传 session/answer/candidate。 */
+interface PendingSubscription {
+  onEvent: (event: any) => void;
+  onResult?: (result: any) => void;
+  timer: ReturnType<typeof setTimeout>;
+}
+
 export class HaClient {
   private ws: WebSocket | null = null;
   private pending = new Map<number, PendingRequest>();
+  private pendingSubEvents = new Map<number, PendingSubscription>();
   private nextId = 1;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private authTimer: ReturnType<typeof setTimeout> | null = null;
@@ -144,6 +165,97 @@ export class HaClient {
       throw new HaosWsError("该摄像头不支持实时流", "HAOS_CAMERA_NO_STREAM");
     }
     return url;
+  }
+
+  /** 摄像头能力(对齐 HA WS 命令 camera/capabilities:frontend_stream_types 声明支持 hls/web_rtc)。 */
+  async getCameraCapabilities(entityId: string): Promise<HaosCameraCapabilities> {
+    const res = await this.request("camera/capabilities", { entity_id: entityId });
+    const types = res && Array.isArray(res.frontend_stream_types)
+      ? res.frontend_stream_types.filter((t: unknown) => typeof t === "string")
+      : [];
+    return { frontend_stream_types: types, two_way_audio: !!res?.two_way_audio };
+  }
+
+  /** WebRTC 客户端配置(对齐 HA WS 命令 camera/webrtc/get_client_config:RTCConfiguration/iceServers)。 */
+  async getWebRtcClientConfig(entityId: string): Promise<any> {
+    return this.request("camera/webrtc/get_client_config", { entity_id: entityId });
+  }
+
+  /** WebRTC 候选中继(对齐 HA WS 命令 camera/webrtc/candidate 的 trickle 通道)。 */
+  async sendWebRtcCandidate(entityId: string, sessionId: string, candidate: unknown): Promise<void> {
+    await this.request("camera/webrtc/candidate", { entity_id: entityId, session_id: sessionId, candidate });
+  }
+
+  /**
+   * WebRTC 协商(对齐 HA WS 命令 camera/webrtc/offer 的订阅式语义,事件形态见
+   * HA frontend src/data/camera.ts WebRtcOfferEvent:session/answer/candidate/error):
+   * 发送 offer 后收集 answer;answer 到达再等 candidateWindowMs 收集 go2rtc 主机候选,
+   * 一次性返回——MF 用 REST 转发信令,前端拿不到 trickle 后续事件,故由服务端代收。
+   */
+  async webrtcOffer(entityId: string, offerSdp: string, candidateWindowMs = 800): Promise<HaosWebrtcOfferResult> {
+    const ws = this.ws;
+    if (!ws || ws.readyState !== WebSocket.OPEN || !this.authenticated) {
+      throw new HaosWsError("HA 尚未连接", "HAOS_HA_UNAVAILABLE");
+    }
+    return new Promise<HaosWebrtcOfferResult>((resolve, reject) => {
+      const candidates: unknown[] = [];
+      let sessionId: string | null = null;
+      let answerSdp: string | null = null;
+      let answerTimer: ReturnType<typeof setTimeout> | null = null;
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      const id = this.nextId++;
+      const cleanup = () => {
+        if (answerTimer) { clearTimeout(answerTimer); answerTimer = null; }
+        if (timer) { clearTimeout(timer); timer = null; }
+        this.pendingSubEvents.delete(id);
+      };
+      timer = setTimeout(() => {
+        cleanup();
+        reject(new HaosWsError("HA 请求超时(camera/webrtc/offer)", "HAOS_HA_ERROR"));
+      }, 20_000);
+      timer.unref?.();
+      this.pendingSubEvents.set(id, {
+        onEvent: (ev: any) => {
+          const t = ev?.type;
+          if (t === "session") {
+            sessionId = typeof ev.session_id === "string" ? ev.session_id : null;
+          } else if (t === "answer") {
+            if (answerTimer) return; // 已收到 answer,忽略重复事件
+            answerSdp = typeof ev.answer === "string" ? ev.answer : null;
+            if (!answerSdp) {
+              cleanup();
+              reject(new HaosWsError("HA 返回的 WebRTC answer 为空", "HAOS_HA_ERROR"));
+              return;
+            }
+            // 收尾窗口:answer 后再收集一段候选(go2rtc 主机候选紧随 answer 到达)。
+            answerTimer = setTimeout(() => {
+              cleanup();
+              resolve({ session_id: sessionId, answer: answerSdp!, candidates });
+            }, candidateWindowMs);
+            answerTimer.unref?.();
+          } else if (t === "candidate") {
+            candidates.push(ev.candidate);
+          } else if (t === "error") {
+            cleanup();
+            reject(new HaosWsError(`HA WebRTC 协商失败: ${this.sanitize(String(ev?.message || ev?.code || "unknown"))}`, "HAOS_HA_ERROR"));
+          }
+        },
+        onResult: (result: any) => {
+          // HA 对订阅式命令先回 result;result 内直接携带 error 时也收尾。
+          if (result && typeof result === "object" && result.type === "error") {
+            cleanup();
+            reject(new HaosWsError(`HA WebRTC 协商失败: ${this.sanitize(String(result.message || result.code || "unknown"))}`, "HAOS_HA_ERROR"));
+          }
+        },
+        timer: timer!,
+      });
+      try {
+        ws.send(JSON.stringify({ id, type: "camera/webrtc/offer", entity_id: entityId, offer: offerSdp }));
+      } catch (e: any) {
+        cleanup();
+        reject(new HaosWsError(`发送 HA 请求失败: ${this.sanitize(e?.message)}`, "HAOS_HA_ERROR"));
+      }
+    });
   }
 
   /** 服务表(用于动作校验)。 */
@@ -257,14 +369,24 @@ export class HaClient {
       }
       if (msg.type === "result") {
         const p = this.pending.get(msg.id);
-        if (!p) return;
-        clearTimeout(p.timer);
-        this.pending.delete(msg.id);
-        if (msg.success) p.resolve(msg.result);
-        else p.reject(new HaosWsError(this.sanitize(msg.error?.message || "HA 请求失败"), "HAOS_HA_ERROR"));
+        if (p) {
+          clearTimeout(p.timer);
+          this.pending.delete(msg.id);
+          if (msg.success) p.resolve(msg.result);
+          else p.reject(new HaosWsError(this.sanitize(msg.error?.message || "HA 请求失败"), "HAOS_HA_ERROR"));
+        } else {
+          // 订阅式请求的 result(camera/webrtc/offer 先回订阅确认)。
+          const sub = this.pendingSubEvents.get(msg.id);
+          if (sub?.onResult) sub.onResult(msg.result);
+        }
         return;
       }
       if (msg.type === "event") {
+        const sub = this.pendingSubEvents.get(msg.id);
+        if (sub) {
+          try { sub.onEvent(msg.event); } catch { /* 回调异常不影响连接 */ }
+          return;
+        }
         this.handleEvent(msg.event);
       }
     });
@@ -423,6 +545,12 @@ export class HaClient {
       p.reject(new HaosWsError(reason, "HAOS_HA_UNAVAILABLE"));
     }
     this.pending.clear();
+    // 订阅式请求同样按 error 事件收尾,让上层 Promise 兜底 reject。
+    for (const [, s] of this.pendingSubEvents) {
+      clearTimeout(s.timer);
+      try { s.onEvent({ type: "error", code: "HAOS_HA_UNAVAILABLE", message: reason }); } catch { /* ignore */ }
+    }
+    this.pendingSubEvents.clear();
   }
 
   /** 断掉当前 socket 但不触发自动重连(旧 socket 的 close 回调因 ws !== this.ws 被忽略)。 */

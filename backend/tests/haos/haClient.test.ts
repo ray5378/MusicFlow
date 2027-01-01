@@ -20,6 +20,16 @@ interface MockHaOptions {
   entityRegistry?: any[];
   /** camera/stream 命令返回的 HLS 地址;不设置则按"无流"返回错误。 */
   cameraStreamUrl?: string;
+  /** camera/capabilities 返回;不设置则按 unknown_command 返回错误。 */
+  cameraCapabilities?: any;
+  /** camera/webrtc/get_client_config 返回的 configuration。 */
+  webrtcClientConfig?: any;
+  /** camera/webrtc/offer 回传的 answer SDP;不设置则不回 answer。 */
+  webrtcAnswer?: string;
+  /** camera/webrtc/offer 回传的候选列表。 */
+  webrtcCandidates?: any[];
+  /** camera/webrtc/offer 回传 error 事件时的 code/message。 */
+  webrtcError?: { code: string; message: string };
 }
 
 class MockHa {
@@ -28,6 +38,7 @@ class MockHa {
   connections: WebSocket[] = [];
   requests: Array<{ type: string; [k: string]: any }> = [];
   authTokens: string[] = [];
+  candidateRelays: Array<{ entity_id: string; session_id: string; candidate: any }> = [];
   options: MockHaOptions;
   private alive = new Set<WebSocket>();
 
@@ -71,6 +82,29 @@ class MockHa {
           case "camera/stream":
             if (this.options.cameraStreamUrl) return result({ url: this.options.cameraStreamUrl });
             return ws.send(JSON.stringify({ id: msg.id, type: "result", success: false, error: { code: "not_supported", message: "Camera does not support stream" } }));
+          case "camera/capabilities":
+            if (this.options.cameraCapabilities !== undefined) return result(this.options.cameraCapabilities);
+            return ws.send(JSON.stringify({ id: msg.id, type: "result", success: false, error: { code: "not_supported", message: "no caps" } }));
+          case "camera/webrtc/get_client_config":
+            return result({ configuration: this.options.webrtcClientConfig ?? {} });
+          case "camera/webrtc/candidate":
+            this.candidateRelays.push({ entity_id: msg.entity_id, session_id: msg.session_id, candidate: msg.candidate });
+            return result(null);
+          case "camera/webrtc/offer": {
+            ws.send(JSON.stringify({ id: msg.id, type: "result", success: true, result: null }));
+            if (this.options.webrtcError) {
+              ws.send(JSON.stringify({ id: msg.id, type: "event", event: { type: "error", code: this.options.webrtcError.code, message: this.options.webrtcError.message } }));
+              return;
+            }
+            ws.send(JSON.stringify({ id: msg.id, type: "event", event: { type: "session", session_id: "sess-1" } }));
+            if (this.options.webrtcAnswer !== undefined) {
+              ws.send(JSON.stringify({ id: msg.id, type: "event", event: { type: "answer", answer: this.options.webrtcAnswer } }));
+              for (const c of this.options.webrtcCandidates ?? []) {
+                ws.send(JSON.stringify({ id: msg.id, type: "event", event: { type: "candidate", candidate: c } }));
+              }
+            }
+            return;
+          }
           default:
             return ws.send(JSON.stringify({ id: msg.id, type: "result", success: false, error: { code: "unknown_command", message: "unknown" } }));
         }
@@ -303,5 +337,60 @@ describe("HaClient 连接与同步", () => {
     expect(statuses[statuses.length - 1].configured).toBe(false);
     expect(statuses[statuses.length - 1].state).toBe("unconfigured");
     expect(mock.connections.length).toBe(0);
+  });
+});
+
+describe("HaClient WebRTC/摄像头能力(对齐 HA camera/webrtc 信令)", () => {
+  it("camera/capabilities 透传 frontend_stream_types", async () => {
+    mock = new MockHa({ cameraCapabilities: { frontend_stream_types: ["web_rtc", "hls"], two_way_audio: false } });
+    await mock.ready;
+    let cfg = cfgFor(mock);
+    client = new HaClient({ getConfig: () => cfg, onStatus: () => {}, onSnapshot: () => {}, onStateChanged: () => {} });
+    client.start();
+    await waitFor(() => client?.isConnected());
+    const caps = await client.getCameraCapabilities("camera.front");
+    expect(caps.frontend_stream_types).toEqual(["web_rtc", "hls"]);
+    expect(caps.two_way_audio).toBe(false);
+  });
+
+  it("webrtcOffer 一次性收集 answer+候选;候选经 candidate 中继转发", async () => {
+    mock = new MockHa({
+      webrtcAnswer: "v=0\r\no=- answer\r\ns=-\r\n",
+      webrtcCandidates: [{ candidate: "candidate:1 udp 1.2.3.4 5000 typ host", sdpMid: "0" }],
+    });
+    await mock.ready;
+    let cfg = cfgFor(mock);
+    client = new HaClient({ getConfig: () => cfg, onStatus: () => {}, onSnapshot: () => {}, onStateChanged: () => {} });
+    client.start();
+    await waitFor(() => client?.isConnected());
+    const res = await client.webrtcOffer("camera.front", "v=0\r\no=- offer\r\n", 200);
+    expect(res.session_id).toBe("sess-1");
+    expect(res.answer).toContain("o=- answer");
+    expect(res.candidates).toHaveLength(1);
+    await client.sendWebRtcCandidate("camera.front", "sess-1", { candidate: "candidate:9 udp typ host" });
+    await waitFor(() => mock.candidateRelays.length > 0);
+    expect(mock.candidateRelays[0]).toMatchObject({ entity_id: "camera.front", session_id: "sess-1" });
+    expect(mock.requests.some((r) => r.type === "camera/webrtc/offer")).toBe(true);
+  });
+
+  it("webrtcOffer 收到 error 事件时 reject(带 HA 原始信息)", async () => {
+    mock = new MockHa({ webrtcError: { code: "webrtc_setup_failed", message: "no support" } });
+    await mock.ready;
+    let cfg = cfgFor(mock);
+    client = new HaClient({ getConfig: () => cfg, onStatus: () => {}, onSnapshot: () => {}, onStateChanged: () => {} });
+    client.start();
+    await waitFor(() => client?.isConnected());
+    await expect(client.webrtcOffer("camera.front", "v=0\r\no=- offer\r\n", 200)).rejects.toThrow(/no support/);
+  });
+
+  it("getWebRtcClientConfig 返回 HA 的 RTCConfiguration", async () => {
+    mock = new MockHa({ webrtcClientConfig: { iceServers: [{ urls: "stun:stun.home-assistant.io:3478" }] } });
+    await mock.ready;
+    let cfg = cfgFor(mock);
+    client = new HaClient({ getConfig: () => cfg, onStatus: () => {}, onSnapshot: () => {}, onStateChanged: () => {} });
+    client.start();
+    await waitFor(() => client?.isConnected());
+    const cc = await client.getWebRtcClientConfig("camera.front");
+    expect(cc.configuration.iceServers).toHaveLength(1);
   });
 });

@@ -1,5 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { cameraReconnectDelayMs, isCameraAuthError } from "./cameraReconnect";
+import {
+  CAMERA_WEBRTC_FIRST_FRAME_TIMEOUT_MS,
+  cameraReconnectDelayMs,
+  canUseWebRtcPlayer,
+  isCameraAuthError,
+  supportsWebRtcStream,
+} from "./cameraReconnect";
 
 describe("cameraReconnectDelayMs", () => {
   it("3/6/12/24/30s 指数退避，超出档位维持 30s 慢探活", () => {
@@ -29,5 +35,24 @@ describe("isCameraAuthError", () => {
   it("普通网络错误不判为鉴权失效", () => {
     expect(isCameraAuthError({ details: "networkError" })).toBe(false);
     expect(isCameraAuthError(undefined)).toBe(false);
+  });
+});
+
+describe("WebRTC 升级能力判定(对齐 HA camera/capabilities)", () => {
+  it("frontend_stream_types 含 web_rtc 才支持升级", () => {
+    expect(supportsWebRtcStream(["web_rtc", "hls"])).toBe(true);
+    expect(supportsWebRtcStream(["hls"])).toBe(false);
+    expect(supportsWebRtcStream([])).toBe(false);
+    expect(supportsWebRtcStream(null)).toBe(false);
+    expect(supportsWebRtcStream(undefined)).toBe(false);
+  });
+
+  it("浏览器侧以 RTCPeerConnection 存在与否判定", () => {
+    // Node 测试环境无 RTCPeerConnection,与真实浏览器(恒 true)互补。
+    expect(canUseWebRtcPlayer()).toBe(false);
+  });
+
+  it("首帧超时与 PoC 实测口径一致(12s 远大于实测 856ms)", () => {
+    expect(CAMERA_WEBRTC_FIRST_FRAME_TIMEOUT_MS).toBe(12000);
   });
 });

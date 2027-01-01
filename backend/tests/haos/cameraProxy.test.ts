@@ -84,6 +84,10 @@ describe("HAOS 摄像头代理(本地 mock HA)", () => {
   let masterHits = 0;
   let lastAuth = "";
   let segBytes = Buffer.from([1, 2, 3, 4, 5]);
+  const jpegBytes = Buffer.from(
+    "/9j/4AAQSkZJRgABAQEAYABgAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPDs0NDT/wAALCAABAAEBAREA/8QAFAABAAAAAAAAAAAAAAAAAAAACf/EABQQAQAAAAAAAAAAAAAAAAAAAAD/2gAIAQEAAD8AKp//2Q==",
+    "base64",
+  );
   let handler: (req: http.IncomingMessage, res: http.ServerResponse) => void;
 
   beforeAll(async () => {
@@ -126,6 +130,16 @@ describe("HAOS 摄像头代理(本地 mock HA)", () => {
       if (u.pathname === "/api/hls/v1/gone.ts") {
         res.writeHead(410, { "content-type": "text/plain" });
         res.end("gone");
+        return;
+      }
+      if (u.pathname === "/api/camera_proxy_stream/camera.ok") {
+        res.writeHead(200, { "content-type": "multipart/x-mixed-replace; boundary=frame" });
+        res.end(Buffer.from(jpegBytes));
+        return;
+      }
+      if (u.pathname === "/api/camera_proxy_stream/camera.gone") {
+        res.writeHead(404, { "content-type": "text/plain" });
+        res.end("no cam");
         return;
       }
       res.writeHead(404, { "content-type": "text/plain" });
@@ -240,6 +254,35 @@ describe("HAOS 摄像头代理(本地 mock HA)", () => {
     });
     try {
       await expect(proxy.proxy("camera.front", "master.m3u8")).rejects.toBeInstanceOf(HaosCameraNoStreamError);
+    } finally {
+      proxy.dispose();
+    }
+  });
+
+  it("proxyMjpeg 透传 multipart 流与 Bearer 令牌(对齐 HA computeMJPEGStreamUrl)", async () => {
+    const proxy = new HaosCameraProxy({
+      getStreamUrl: async () => "/api/hls/v1/master_playlist.m3u8",
+      getConfig: () => cfg(baseUrl),
+    });
+    try {
+      const result = await proxy.proxyMjpeg("camera.ok");
+      expect(result.status).toBe(200);
+      expect(String(result.headers["content-type"])).toContain("multipart/x-mixed-replace");
+      expect(lastAuth).toBe("Bearer secret-token");
+      const buf = await bodyToBuffer(result.body);
+      expect(buf.length).toBeGreaterThan(0);
+    } finally {
+      proxy.dispose();
+    }
+  });
+
+  it("proxyMjpeg 上游 404 时报 HaosCameraNoStreamError", async () => {
+    const proxy = new HaosCameraProxy({
+      getStreamUrl: async () => "/api/hls/v1/master_playlist.m3u8",
+      getConfig: () => cfg(baseUrl),
+    });
+    try {
+      await expect(proxy.proxyMjpeg("camera.gone")).rejects.toBeInstanceOf(HaosCameraNoStreamError);
     } finally {
       proxy.dispose();
     }
