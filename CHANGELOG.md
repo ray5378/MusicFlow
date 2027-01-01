@@ -2,6 +2,37 @@
 
 本文件记录各版本的主要变更。版本号遵循语义化版本，仅在打 `vX.Y.Z` tag 时由 CI 构建并发布（产物：Docker 镜像）。
 
+## [5.8.2] - 2027-01-01
+
+### Feat 登录安全加固
+
+- 移除长期 API Key 认证体系，各端统一用户名+密码换 JWT，WS 401 日志不再打印 query。
+- Cookie 会话 + 短时媒体票据、scrypt 密码哈希、登录限流、安全响应头与改密门禁；登录限流 IP 维度仅作用于登录口，受保护接口缺凭据 401 不计数。
+
+### Feat 摄像头 WebRTC 直通与 MJPEG 兜底（Web 端）
+
+- Web 端摄像头实时流升级为双轨：hls.js HLS 先显、画面稳定后升级 WebRTC 直通（对齐 HA `selectCameraStreams` 信令，recvonly），WebRTC 起流失败或超时自动回退 HLS，HLS 起流失败再试 MJPEG 兜底；240 真机实测出画约 1.3s（原约 7.5s）。
+- 服务端新增 capabilities、`/webrtc/offer`、`/webrtc/candidate`、`/webrtc/client-config` 端点透传 HA 信令与流能力。
+
+### Feat 监控与 HAOS 增强
+
+- 运行监控接入 HAOS 插件连接状态告警与恢复通知。
+- HAOS 工具栏编辑操作收进「更多」并与页签同行；卡片开启设备效果图（accent 实底+onAccent 白字）；开启态 hover 混色暗端为固定物理黑压暗（theme-exempt 豁免，通过 check-theme-tokens）。
+
+### Fix
+
+- 修复摄像头 HLS 首拉超时与失败重连自愈：首拉设超时上限、失败按 3/6/12/24/30s 退避重连，避免 HA 侧 FFmpeg 冷启动长时间黑屏且不再无限打满 HA。
+- 修复 hls.js XHR 未注入 CSRF 头导致摄像头监控 HLS 401 连接失败。
+- 修复本机队列增量起播沿用陈旧洗牌游标改写 startIndex（重构 reshuffle 后同曲起播落错）。
+- 修复 Windows 环境存量路径兼容缺陷并修正测试基线。
+- 依赖升级：backend ws 8.23.1→8.23.4（修复 GHSA-rx28-c24h-x234 内存耗尽 DoS 等 4 条 high）并补齐 package.json 声明；frontend overrides minimatch ^11.0.25（OSV GHSA-p9q2-3w37-w9wr）。
+
+### 验证
+
+- 后端 `tsc --noEmit` 与 `tsconfig.scripts.json` 0 错；定向 vitest（auth/haos/queue/monitor）全绿；前端 `vue-tsc --noEmit` 0 错、`vite build` 成功；`run-all-guards.mjs` 全过。
+- 240 真机 Playwright E2E：Web 端摄像头 WebRTC 直通 + MJPEG 兜底实测通过，HAOS 回归全过。
+- 说明：本轮曾按诊断需要上线 capabilities 剥离 `web_rtc` 的 kill switch（真机确认有效）后还原透传；Android 客户端 WebRTC 方案已整体回滚（libwebrtc 在部分 Android 设备原生栈初始化即崩，属插件/设备兼容性），服务端最终内容与摄像头二期一致。
+
 ## [5.8.1] - 2026-12-31
 
 ### Feat 可插拔导航与 HAOS 插件开关
