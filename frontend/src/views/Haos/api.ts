@@ -73,10 +73,7 @@ function normalizeStatus(d: Record<string, any>): HaosStatus {
   };
 }
 
-/** 摄像头 HLS 代理入口(同源;hls.js 通过 xhrSetup 注入 CSRF 头 + 浏览器自动带 HttpOnly cookie)。 */
-export function cameraStreamUrl(entityId: string): string {
-  return `${BASE}/camera/${encodeURIComponent(entityId)}/hls/master.m3u8`;
-}
+export { cameraStreamUrl, cameraMjpegUrl, cameraSnapshotUrl } from "./cameraUrls";
 
 /** 摄像头能力(对齐 HA camera/capabilities:frontend_stream_types 声明支持 hls/web_rtc)。 */
 export async function fetchCameraCapabilities(entityId: string): Promise<{ frontend_stream_types: string[]; two_way_audio: boolean }> {
@@ -120,21 +117,3 @@ export async function fetchMediaTicket(): Promise<string> {
   return typeof res.data?.ticket === "string" ? res.data.ticket : "";
 }
 
-/**
- * 摄像头 MJPEG 兜底流(对齐 HA 前端 computeMJPEGStreamUrl 的兜底路径):
- * 浏览器不支持流编解码(如无 HEVC 解码)时任何浏览器都能显示的画质兜底。
- * token 走媒体票据,img 标签无法携带 X-MF-Requested-With 头。
- */
-export function cameraMjpegUrl(entityId: string, mediaTicket: string): string {
-  return `${BASE}/camera/${encodeURIComponent(entityId)}/mjpeg?token=${encodeURIComponent(mediaTicket)}`;
-}
-
-/**
- * 摄像头单帧快照(对齐 HA 前端 hui-image.ts 的 UPDATE_INTERVAL = 10000 定时快照):
- * HLS 冷流未就绪/起流失败时的占位画面;token 走媒体票据,img 标签无法携带 CSRF 头。
- * bust 用于 10s 轮询时强制浏览器重新取图。
- */
-export function cameraSnapshotUrl(entityId: string, mediaTicket: string, bust = 0): string {
-  const base = `${BASE}/camera/${encodeURIComponent(entityId)}/snapshot?token=${encodeURIComponent(mediaTicket)}`;
-  return bust ? `${base}&t=${bust}` : base;
-}

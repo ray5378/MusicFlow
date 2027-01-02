@@ -7,6 +7,7 @@ import {
   isCameraAuthError,
   supportsWebRtcStream,
 } from "./cameraReconnect";
+import { cameraStreamUrl } from "./cameraUrls";
 
 describe("cameraReconnectDelayMs", () => {
   it("3/6/12/24/30s 指数退避，超出档位维持 30s 慢探活", () => {
@@ -59,5 +60,16 @@ describe("WebRTC 升级能力判定(对齐 HA camera/capabilities)", () => {
 
   it("快照轮询间隔对齐 HA 前端 hui-image.ts UPDATE_INTERVAL = 10000", () => {
     expect(CAMERA_SNAPSHOT_INTERVAL_MS).toBe(10000);
+  });
+});
+
+describe("cameraStreamUrl(media-ticket 鉴权)", () => {
+  it("带 media-ticket 时追加 token query,消除 hls.js 子清单 401 空转", () => {
+    expect(cameraStreamUrl("camera.men_kou_substream", "tk 1")).toBe(
+      "/rest/api/v1/haos/camera/camera.men_kou_substream/hls/master.m3u8?token=tk%201",
+    );
+    expect(cameraStreamUrl("camera.men_kou_substream")).toBe(
+      "/rest/api/v1/haos/camera/camera.men_kou_substream/hls/master.m3u8",
+    );
   });
 });

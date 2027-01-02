@@ -59,6 +59,89 @@ function sessionFor(c: any): { session: HaosSession } | { error: Response } {
   }
 }
 
+/**
+ * 透传上游摄像头可读流(HLS 分片 / MJPEG 长流)。
+ * 客户端提前断开(@hono/node-server 会把 outgoing close 映射为 req.signal abort),
+ * 或上游自身 close/error 时,都销毁上游 Node Readable 并摘除监听,避免 socket 悬挂。
+ *
+ * 不用 Node 22 的 `Readable.toWeb(body)`:该适配器在 Web stream cancel 后,上游
+ * IncomingMessage 已排队的 data 事件仍会调用已关闭 controller 的 enqueue,抛
+ * `ERR_INVALID_STATE: Controller is already closed` 未捕获异常直接终止 Node 进程
+ * (240 实测 Web HAOS 摄像头反复起停触发 16 次崩溃重启)。此处自管 settled 状态位
+ * 与 try/catch enqueue,并做背压 pause/resume,彻底消除该竞态。
+ */
+export function haosStreamResponse(
+  c: any,
+  body: Readable,
+  status: number,
+  headers: Record<string, string>,
+): Response {
+  const signal: AbortSignal | undefined = c?.req?.raw?.signal;
+  let controller: ReadableStreamDefaultController<Uint8Array> | null = null;
+  let settled = false;
+
+  const cleanup = () => {
+    signal?.removeEventListener?.("abort", onAbort);
+    body.off("data", onData);
+    body.off("end", onEnd);
+    body.off("error", onError);
+    body.off("close", onClose);
+    if (!body.destroyed) body.destroy();
+  };
+  const settleClose = () => {
+    if (settled) return;
+    settled = true;
+    try { controller?.close(); } catch { /* Web stream 已关闭 */ }
+    cleanup();
+  };
+  const onAbort = () => settleClose();
+  const onData = (chunk: Buffer | string) => {
+    if (settled) return;
+    try {
+      controller?.enqueue(typeof chunk === "string" ? new TextEncoder().encode(chunk) : new Uint8Array(chunk));
+      if (controller && controller.desiredSize !== null && controller.desiredSize <= 0) body.pause();
+    } catch {
+      settled = true;
+      cleanup();
+    }
+  };
+  const onEnd = () => settleClose();
+  const onError = (e: Error) => {
+    if (settled) return;
+    settled = true;
+    try { controller?.error(e); } catch { /* Web stream 已关闭 */ }
+    cleanup();
+  };
+  const onClose = () => {
+    if (settled) return;
+    settled = true;
+    // 上游未发 end 就 close:向 Web 侧报错,避免客户端永久悬挂
+    try { controller?.error(new Error("HAOS 摄像头上游流意外关闭")); } catch { /* Web stream 已关闭 */ }
+    cleanup();
+  };
+
+  const webStream = new ReadableStream<Uint8Array>({
+    start(ctrl) {
+      controller = ctrl;
+      body.on("data", onData);
+      body.on("end", onEnd);
+      body.on("error", onError);
+      body.on("close", onClose);
+      if (signal) {
+        if (signal.aborted) onAbort();
+        else signal.addEventListener("abort", onAbort, { once: true });
+      }
+    },
+    pull() {
+      if (!settled) body.resume();
+    },
+    cancel() {
+      onAbort();
+    },
+  });
+  return new Response(webStream, { status, headers });
+}
+
 export function registerHaos(app: Hono): void {
   // 全局管理开关(插件管理 → HAOS → 配置「启用 HAOS 智能家居控制台」,默认关闭):
   // 关闭时所有 HAOS 接口一律 403 HAOS_DISABLED(导航入口也已由 /v1/nav 隐藏)。
@@ -224,8 +307,7 @@ export function registerHaos(app: Hono): void {
       if (Buffer.isBuffer(result.body)) {
         return c.body(result.body as any, result.status as any, result.headers);
       }
-      const webStream = Readable.toWeb(result.body) as unknown as ReadableStream;
-      return new Response(webStream, { status: result.status, headers: result.headers });
+      return haosStreamResponse(c, result.body, result.status, result.headers);
     } catch (e: any) {
       if (e instanceof HaosCameraNoStreamError) {
         return c.json(apiError(BusinessErrorCode.HAOS_CAMERA_NO_STREAM, e.message), 422);
@@ -379,8 +461,7 @@ export function registerHaos(app: Hono): void {
       if (Buffer.isBuffer(result.body)) {
         return c.body(result.body as any, result.status as any, result.headers);
       }
-      const webStream = Readable.toWeb(result.body) as unknown as ReadableStream;
-      return new Response(webStream, { status: result.status, headers: result.headers });
+      return haosStreamResponse(c, result.body, result.status, result.headers);
     } catch (e: any) {
       if (e instanceof HaosCameraNoStreamError) {
         return c.json(apiError(BusinessErrorCode.HAOS_CAMERA_NO_STREAM, e.message), 422);

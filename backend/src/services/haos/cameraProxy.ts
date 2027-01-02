@@ -91,10 +91,20 @@ export function isSafeHlsRelPath(rel: string): boolean {
  * 传入时按「当前代理 URL 的相对目录」生成相对引用(子列表/分片落在同级或子目录),
  * 保证浏览器解析后的地址仍是 `<实体 hls 前缀>/<rel>`;不传时退化为 `proxyPrefix + rel`(单测用)。
  */
-export function rewriteM3u8(text: string, upstreamUrl: URL, proxyPrefix: string, currentRel = ""): string {
+export function rewriteM3u8(
+  text: string,
+  upstreamUrl: URL,
+  proxyPrefix: string,
+  currentRel = "",
+  proxySearch = "",
+): string {
   const origin = upstreamUrl.origin;
   const baseDir = currentRel ? path.posix.dirname(currentRel) : "";
   const fromDir = !currentRel || baseDir === "." || baseDir === "" ? "/" : "/" + baseDir;
+  // Web 端用 media-ticket(?token=...)鉴权:子清单/分片必须原样带上 MF 的 query,
+  // 否则浏览器 hls.js 请求子 m3u8 时 scheme=none 恒 401 并反复重试(空转);
+  // 同时不透传 HA 自身的签名 query(例:resolved.search),MF 代理统一用 Bearer 取上游。
+  const suffix = proxySearch || "";
   const toProxy = (uri: string): string => {
     const trimmed = uri.trim();
     if (!trimmed || trimmed.startsWith("data:") || trimmed.startsWith("skd:")) return uri;
@@ -106,10 +116,10 @@ export function rewriteM3u8(text: string, upstreamUrl: URL, proxyPrefix: string,
     if (!rel || rel.includes("..")) return uri;
     if (currentRel) {
       const ref = path.posix.relative(fromDir, "/" + rel);
-      return `${ref || rel}${resolved.search || ""}`;
+      return `${ref || rel}${suffix || resolved.search || ""}`;
     }
     const prefix = proxyPrefix.endsWith("/") ? proxyPrefix : proxyPrefix + "/";
-    return `${prefix}${rel}${resolved.search || ""}`;
+    return `${prefix}${rel}${suffix || resolved.search || ""}`;
   };
   return text
     .split(/\r?\n/)
@@ -152,17 +162,41 @@ function collectStream(stream: Readable, limit: number, label = "m3u8"): Promise
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = [];
     let size = 0;
-    stream.on("data", (c: Buffer) => {
+    let settled = false;
+    let onData: (c: Buffer) => void;
+    let onEnd: () => void;
+    let onError: (e: Error) => void;
+    let onClose: () => void;
+    // 单次结算并摘除全部监听:正常 end 先于 close,异常断流时 close 可能先于 end/error。
+    const finish = (settle: () => void) => {
+      if (settled) return;
+      settled = true;
+      stream.removeListener("data", onData);
+      stream.removeListener("end", onEnd);
+      stream.removeListener("error", onError);
+      stream.removeListener("close", onClose);
+      settle();
+    };
+    onData = (c: Buffer) => {
       size += c.length;
       if (size > limit) {
         stream.destroy();
-        reject(new HaosCameraNoStreamError(`${label} 文件过大`));
+        finish(() => reject(new HaosCameraNoStreamError(`${label} 文件过大`)));
         return;
       }
       chunks.push(c);
-    });
-    stream.on("end", () => resolve(Buffer.concat(chunks)));
-    stream.on("error", (e) => reject(e));
+    };
+    onEnd = () => finish(() => resolve(Buffer.concat(chunks)));
+    onError = (e: Error) => finish(() => reject(e));
+    onClose = () => {
+      stream.destroy();
+      // 防止上游在响应头之后异常断开时 Promise 永不 settle(致 snapshotInflight 滞留)。
+      finish(() => reject(new HaosCameraNoStreamError(`${label} 流意外中断`)));
+    };
+    stream.on("data", onData);
+    stream.on("end", onEnd);
+    stream.on("error", onError);
+    stream.on("close", onClose);
   });
 }
 
@@ -300,8 +334,9 @@ export class HaosCameraProxy {
           }
         }
         const text = buf.toString("utf8");
-        // 按当前代理 URL(`<实体 hls 前缀>/<rel>`)相对重写子列表/分片 URI
-        const rewritten = rewriteM3u8(text, target, "hls/", rel);
+        // 按当前代理 URL(`<实体 hls 前缀>/<rel>`)相对重写子列表/分片 URI,
+        // 并把 MF 原始 query(media-ticket)透传到所有子 URI,避免 hls.js 401 空转。
+        const rewritten = rewriteM3u8(text, target, "hls/", rel, search);
         return {
           status: 200,
           headers: { "content-type": "application/vnd.apple.mpegurl", "cache-control": "no-store" },

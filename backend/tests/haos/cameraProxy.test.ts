@@ -75,6 +75,23 @@ describe("HAOS 摄像头代理(纯函数)", () => {
     expect(playlistOut).toContain("\nseg.ts\n");
     expect(playlistOut).not.toContain("hls/");
   });
+
+  it("rewriteM3u8 透传 MF media-ticket query 到子清单/分片,避免 hls.js 401 空转", () => {
+    const masterUp = new URL("http://ha.local:8123/api/hls/abc/master_playlist.m3u8?token=mf-ticket");
+    const masterOut = rewriteM3u8("#EXTM3U\nplaylist.m3u8\n", masterUp, "hls/", "master.m3u8", "?token=mf-ticket");
+    expect(masterOut).toContain("\nabc/playlist.m3u8?token=mf-ticket\n");
+    const playlistUp = new URL("http://ha.local:8123/api/hls/abc/playlist.m3u8?token=mf-ticket");
+    const playlistOut = rewriteM3u8(
+      '#EXTM3U\n#EXT-X-KEY:URI="key.bin?token=ha-sig"\n#EXTINF:2,\nseg.ts?token=ha-sig\n',
+      playlistUp,
+      "hls/",
+      "abc/playlist.m3u8",
+      "?token=mf-ticket",
+    );
+    expect(playlistOut).toContain('URI="key.bin?token=mf-ticket"');
+    expect(playlistOut).toContain("\nseg.ts?token=mf-ticket\n");
+    expect(playlistOut).not.toContain("ha-sig");
+  });
 });
 
 describe("HAOS 摄像头代理(本地 mock HA)", () => {
@@ -334,6 +351,29 @@ describe("HAOS 摄像头代理(本地 mock HA)", () => {
     });
     try {
       await expect(proxy.proxySnapshot("camera.gone")).rejects.toBeInstanceOf(HaosCameraNoStreamError);
+    } finally {
+      proxy.dispose();
+    }
+  });
+
+  it("上游响应头后未结束即 close 时快照请求及时失败且不滞留单飞 Promise", async () => {
+    let hits = 0;
+    const proxy = new HaosCameraProxy({
+      getStreamUrl: async () => "/api/hls/v1/master_playlist.m3u8",
+      getConfig: () => cfg(baseUrl),
+      requestImpl: async () => {
+        hits += 1;
+        const stream = new Readable({ read() {} });
+        // 不发 data/end/error,直接关闭:模拟上游在响应头之后连接重置
+        queueMicrotask(() => stream.destroy());
+        return { status: 200, headers: { "content-type": "image/jpeg" }, stream };
+      },
+    });
+    try {
+      await expect(proxy.proxySnapshot("camera.abrupt")).rejects.toThrow("快照 流意外中断");
+      await expect(proxy.proxySnapshot("camera.abrupt")).rejects.toThrow("快照 流意外中断");
+      // 若 collectStream 未监听 close,第二次请求会复用挂起的单飞 Promise 而超时
+      expect(hits).toBe(2);
     } finally {
       proxy.dispose();
     }

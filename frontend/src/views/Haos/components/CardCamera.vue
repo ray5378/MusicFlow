@@ -474,9 +474,19 @@ async function startPlayer(): Promise<void> {
       loading.value = false;
       return;
     }
-    // 会话凭据为 HttpOnly cookie(2027-01-01),同源 XHR 由浏览器自动携带;
-    // /rest/api/* 的 cookie 鉴权要求 CSRF 自定义头,与全局 axios 保持一致。
-    // 注意: hls.js 的 master.m3u8 / 子 m3u8 / ts 分片全部走 xhrSetup,缺头会整条流 401。
+    // 统一走 media-ticket(?token=...):与 MJPEG/快照一致,服务端 rewriteM3u8 会把
+    // query 透传到所有子 m3u8/分片,不依赖 cookie/CSRF 头,消除子清单 401 空转。
+    const ticket = await fetchMediaTicket();
+    if (!canPlay.value || !videoRef.value) {
+      loading.value = false;
+      return;
+    }
+    if (!ticket) {
+      loading.value = false;
+      error.value = true;
+      scheduleReconnect();
+      return;
+    }
     const instance = new Hls({
       xhrSetup: (xhr: XMLHttpRequest) => {
         xhr.setRequestHeader("X-MF-Requested-With", "web");
@@ -542,7 +552,7 @@ async function startPlayer(): Promise<void> {
       }
     });
     instance.attachMedia(videoRef.value);
-    instance.loadSource(cameraStreamUrl(entityId.value));
+    instance.loadSource(cameraStreamUrl(entityId.value, ticket));
   } catch {
     loading.value = false;
     error.value = true;
