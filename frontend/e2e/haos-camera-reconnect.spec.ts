@@ -80,6 +80,10 @@ async function prepare(page: Page) {
       body: JSON.stringify({ frontend_stream_types: ["hls"], two_way_audio: false }),
     }),
   );
+  // 摄像头 HLS 统一走 media-ticket(?token=...):默认 mock 票据接口,避免用例依赖真实后端。
+  await page.route("**/rest/api/v1/auth/media-ticket", (r) =>
+    r.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ ticket: "t0", expiresIn: 3600 }) }),
+  );
 }
 
 async function trackMasterRequests(page: Page, onAttempt: (attempt: number) => Promise<"fail500" | "fail401" | "ok">) {
@@ -87,7 +91,8 @@ async function trackMasterRequests(page: Page, onAttempt: (attempt: number) => P
   let attempt = 0;
   await page.route("**/rest/api/v1/haos/camera/**/hls/**", async (route) => {
     const url = route.request().url();
-    if (url.endsWith("master.m3u8")) {
+    // 修复后 master 请求带 ?token=<media-ticket>,按 pathname 判定而非整串 endsWith。
+    if (new URL(url).pathname.endsWith("master.m3u8")) {
       hits.push(Date.now());
       attempt += 1;
       const action = await onAttempt(attempt);
@@ -174,7 +179,7 @@ const TINY_JPEG_B64 =
 test("浏览器不支持流编码时降级 MJPEG 兜底(对齐 HA)", async ({ page }) => {
   await prepare(page);
   const masterHits: number[] = [];
-  await page.route("**/rest/api/v1/haos/camera/**/hls/master.m3u8", (r) => {
+  await page.route("**/rest/api/v1/haos/camera/**/hls/master.m3u8*", (r) => {
     masterHits.push(Date.now());
     void r.fulfill({ status: 200, contentType: "application/vnd.apple.mpegurl", body: HEVC_MASTER });
   });
@@ -224,7 +229,7 @@ test("WebRTC 升级协商失败时静默留在 HLS", async ({ page }) => {
     void r.fulfill({ status: 502, body: "relay down" });
   });
   const masterHits: number[] = [];
-  await page.route("**/rest/api/v1/haos/camera/**/hls/master.m3u8", (r) => {
+  await page.route("**/rest/api/v1/haos/camera/**/hls/master.m3u8*", (r) => {
     masterHits.push(Date.now());
     void r.fulfill({ status: 200, contentType: "application/vnd.apple.mpegurl", body: AVC_MASTER });
   });
