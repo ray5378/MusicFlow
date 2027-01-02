@@ -26,9 +26,20 @@
           />
         </transition>
         <img v-if="mode === 'mjpeg' && mjpegUrl" :src="mjpegUrl" class="haos-camera__video" alt="" @error="onMjpegError" @load="onMjpegLoad" />
-        <div v-if="error && snapshotUrl" class="haos-camera__snapshot-tip" @click.stop>
-          <span>{{ t("haos.camera.reconnecting") }}</span>
-          <el-button size="small" :disabled="!entityId" @click="retry">{{ t("haos.camera.retry") }}</el-button>
+        <!-- 左上角连接状态角标:未出画=转圈+连接中(告知非实时),首帧出画=绿色实心圆点+实时 -->
+        <div class="haos-camera__live" :class="{ 'is-live': videoReady }" @click.stop>
+          <MfIcon v-if="!videoReady" name="Loader2" spin :size="12" />
+          <span v-else class="haos-camera__live-dot"></span>
+          <span>{{ videoReady ? t("haos.camera.live") : t("haos.camera.connecting") }}</span>
+          <button
+            v-if="error"
+            type="button"
+            class="haos-camera__live-retry"
+            :disabled="!entityId"
+            @click.stop="retry"
+          >
+            {{ t("haos.camera.retry") }}
+          </button>
         </div>
         <div class="haos-camera__bar" @click.stop>
           <span class="haos-camera__name">{{ displayName }}</span>
@@ -791,19 +802,39 @@ onBeforeUnmount(() => {
 .haos-camera-fade-leave-to {
   opacity: 0;
 }
-.haos-camera__snapshot-tip {
+/* 左上角连接状态角标:连接中(转圈+文字) / 实时(绿色实心圆点+文字) */
+.haos-camera__live {
   position: absolute;
   top: 8px;
   left: 8px;
-  z-index: 2;
+  z-index: 3;
   display: inline-flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
   padding: 4px 8px;
   border-radius: var(--fnos-radius-sm, 6px);
   background: var(--mf-scrim);
   color: var(--mf-on-media);
   font-size: 11px;
+  line-height: 1.1;
+}
+.haos-camera__live-dot {
+  flex: 0 0 auto;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--fnos-green);
+}
+.haos-camera__live-retry {
+  margin-left: 2px;
+  padding: 2px 6px;
+  border: 0;
+  border-radius: var(--fnos-radius-sm, 6px);
+  background: color-mix(in srgb, var(--mf-on-media) 18%, transparent);
+  color: var(--mf-on-media);
+  font-size: 11px;
+  line-height: 1.1;
+  cursor: pointer;
 }
 .haos-camera__bar {
   position: absolute;

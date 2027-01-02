@@ -508,6 +508,8 @@
       "unmute": "Unmute",
       "mute": "Mute",
       "fullscreen": "Fullscreen",
+      "connecting": "Connecting",
+      "live": "Live",
       "loading": "Connecting live stream…",
       "unsupported": "This camera does not support live streaming (or failed to start)",
       "reconnecting": "Connection failed, reconnecting automatically…",
