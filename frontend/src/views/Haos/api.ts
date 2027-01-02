@@ -128,3 +128,13 @@ export async function fetchMediaTicket(): Promise<string> {
 export function cameraMjpegUrl(entityId: string, mediaTicket: string): string {
   return `${BASE}/camera/${encodeURIComponent(entityId)}/mjpeg?token=${encodeURIComponent(mediaTicket)}`;
 }
+
+/**
+ * 摄像头单帧快照(对齐 HA 前端 hui-image.ts 的 UPDATE_INTERVAL = 10000 定时快照):
+ * HLS 冷流未就绪/起流失败时的占位画面;token 走媒体票据,img 标签无法携带 CSRF 头。
+ * bust 用于 10s 轮询时强制浏览器重新取图。
+ */
+export function cameraSnapshotUrl(entityId: string, mediaTicket: string, bust = 0): string {
+  const base = `${BASE}/camera/${encodeURIComponent(entityId)}/snapshot?token=${encodeURIComponent(mediaTicket)}`;
+  return bust ? `${base}&t=${bust}` : base;
+}

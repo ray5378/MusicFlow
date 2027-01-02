@@ -13,9 +13,23 @@
     <template v-else>
       <div v-show="showVideo" class="haos-camera__stage" :style="stageStyle">
         <!-- 三种流载体:对齐 HA 前端 selectCameraStreams 双轨策略(hls 先显 + webrtc 升级 + mjpeg 兜底) -->
-        <video v-show="mode === 'hls'" ref="videoRef" class="haos-camera__video" muted playsinline autoplay @loadedmetadata="onVideoMeta" />
+        <video v-show="mode === 'hls'" ref="videoRef" class="haos-camera__video" muted playsinline autoplay @loadedmetadata="onVideoMeta" @loadeddata="onVideoFirstFrame" />
         <video v-show="mode === 'webrtc'" ref="webrtcVideoRef" class="haos-camera__video" muted playsinline autoplay @loadedmetadata="onVideoMeta" />
+        <!-- 快照占位:对齐 HA 前端 hui-image.ts UPDATE_INTERVAL=10000,冷流/失败时覆盖在 video 之上,首帧到达淡出 -->
+        <transition name="haos-camera-fade">
+          <img
+            v-if="snapshotUrl && !videoReady && mode !== 'mjpeg'"
+            :src="snapshotUrl"
+            class="haos-camera__video haos-camera__snapshot"
+            alt=""
+            @error="onSnapshotError"
+          />
+        </transition>
         <img v-if="mode === 'mjpeg' && mjpegUrl" :src="mjpegUrl" class="haos-camera__video" alt="" @error="onMjpegError" @load="onMjpegLoad" />
+        <div v-if="error && snapshotUrl" class="haos-camera__snapshot-tip" @click.stop>
+          <span>{{ t("haos.camera.reconnecting") }}</span>
+          <el-button size="small" :disabled="!entityId" @click="retry">{{ t("haos.camera.retry") }}</el-button>
+        </div>
         <div class="haos-camera__bar" @click.stop>
           <span class="haos-camera__name">{{ displayName }}</span>
           <span class="haos-camera__actions">
@@ -32,7 +46,7 @@
             </el-button>
           </span>
         </div>
-        <div v-if="loading" class="haos-camera__overlay">
+        <div v-if="loading && !snapshotUrl" class="haos-camera__overlay">
           <MfIcon name="Loader2" spin :size="22" />
           <span>{{ t("haos.camera.loading") }}</span>
         </div>
@@ -58,6 +72,7 @@ import { useI18n } from "vue-i18n";
 import HaosIcon from "./HaosIcon.vue";
 import {
   cameraMjpegUrl,
+  cameraSnapshotUrl,
   cameraStreamUrl,
   fetchCameraCapabilities,
   fetchCameraWebRtcClientConfig,
@@ -66,6 +81,7 @@ import {
   postCameraWebRtcOffer,
 } from "../api";
 import {
+  CAMERA_SNAPSHOT_INTERVAL_MS,
   CAMERA_WEBRTC_FIRST_FRAME_TIMEOUT_MS,
   cameraReconnectDelayMs,
   canUseWebRtcPlayer,
@@ -104,6 +120,12 @@ let authRetryUsed = false;
 type CamMode = "hls" | "webrtc" | "mjpeg";
 const mode = ref<CamMode>("hls");
 const mjpegUrl = ref("");
+// 快照占位(对齐 HA hui-image.ts 10s 定时快照):冷流未就绪/起流失败时顶上,首帧到达淡出并停轮询
+const snapshotUrl = ref("");
+const videoReady = ref(false);
+let snapshotTimer: ReturnType<typeof setInterval> | null = null;
+let snapshotTicket = "";
+let snapshotBust = 0;
 let pc: RTCPeerConnection | null = null;
 let webrtcSessionId: string | null = null;
 // WebRTC 升级每实体只静默尝试一次,失败留在 HLS,避免反复协商打 HA。
@@ -125,7 +147,8 @@ const displayName = computed(() => {
 const canPlay = computed(
   () => !!entityId.value && !props.editing && inView.value && pageVisible.value && connected.value && !error.value,
 );
-const showVideo = computed(() => !props.editing && connected.value && !error.value);
+// 有快照时即使实时流起流失败也继续显示 stage(失败也顶着)
+const showVideo = computed(() => !props.editing && connected.value && (!error.value || !!snapshotUrl.value));
 const canZoom = computed(() => props.zoomable && !props.editing && showVideo.value);
 // 放大态 stage 按视频真实宽高比在 92vw x 86vh 内取最大尺寸, 避免手机端出现高黑边
 const stageStyle = computed(() => {
@@ -218,6 +241,65 @@ function destroyPlayer(): void {
   closePc();
   destroyHls();
   mjpegUrl.value = "";
+  // 快照保留:起流失败时继续顶着画面,由 clearSnapshot 在切实体/离开视口/卸载时清理
+}
+
+function stopSnapshotPoll(): void {
+  if (snapshotTimer !== null) {
+    clearInterval(snapshotTimer);
+    snapshotTimer = null;
+  }
+}
+
+function clearSnapshot(): void {
+  stopSnapshotPoll();
+  snapshotUrl.value = "";
+  snapshotTicket = "";
+  snapshotBust = 0;
+  videoReady.value = false;
+}
+
+function canPollSnapshot(): boolean {
+  return !props.editing && !!entityId.value && inView.value && pageVisible.value && connected.value && !videoReady.value;
+}
+
+async function refreshSnapshot(): Promise<void> {
+  if (!canPollSnapshot()) {
+    stopSnapshotPoll();
+    return;
+  }
+  try {
+    if (!snapshotTicket) snapshotTicket = await fetchMediaTicket();
+    if (!snapshotTicket || !canPollSnapshot()) return;
+    snapshotUrl.value = cameraSnapshotUrl(entityId.value, snapshotTicket, ++snapshotBust);
+  } catch {
+    // 快照失败不打断主播放链路,下一轮 10s 再试
+  }
+}
+
+/** 对齐 HA 前端 hui-image.ts UPDATE_INTERVAL=10000:冷流/失败时每 10s 刷新一次快照。 */
+function startSnapshotPoll(): void {
+  stopSnapshotPoll();
+  if (!canPollSnapshot()) return;
+  void refreshSnapshot();
+  snapshotTimer = setInterval(() => {
+    if (!canPollSnapshot()) {
+      stopSnapshotPoll();
+      return;
+    }
+    void refreshSnapshot();
+  }, CAMERA_SNAPSHOT_INTERVAL_MS);
+}
+
+function onSnapshotError(): void {
+  // 媒体票据过期或快照暂不可用:重置票据让下一轮重取,保留当前画面
+  snapshotTicket = "";
+}
+
+function onVideoFirstFrame(): void {
+  videoReady.value = true;
+  loading.value = false;
+  stopSnapshotPoll();
 }
 
 /** WebRTC 升级首帧确认:超时未出帧返回 false(HEVC 在 WebRTC 无解,静默留在 HLS)。 */
@@ -309,6 +391,8 @@ async function startWebrtcUpgrade(): Promise<void> {
       return;
     }
     mode.value = "webrtc";
+    videoReady.value = true;
+    stopSnapshotPoll();
     destroyHls();
     reconnectAttempts = 0;
     authRetryUsed = false;
@@ -333,19 +417,25 @@ async function startMjpeg(): Promise<void> {
     if (!canPlay.value) return;
     mjpegUrl.value = cameraMjpegUrl(entityId.value, ticket);
     mode.value = "mjpeg";
+    videoReady.value = true;
+    stopSnapshotPoll();
   } catch {
     loading.value = false;
     error.value = true;
+    videoReady.value = false;
+    startSnapshotPoll();
     scheduleReconnect();
   }
 }
 
 function onMjpegError(): void {
-  // MJPEG 兜底也失败(HA 断连/实体不支持快照流):回到退避重连状态机。
+  // MJPEG 兜底也失败(HA 断连/实体不支持快照流):回到退避重连状态机,快照继续顶着。
   if (mode.value !== "mjpeg") return;
   mjpegUrl.value = "";
   loading.value = false;
   error.value = true;
+  videoReady.value = false;
+  startSnapshotPoll();
   scheduleReconnect();
 }
 
@@ -359,6 +449,8 @@ function onMjpegLoad(): void {
 
 async function startPlayer(): Promise<void> {
   destroyPlayer();
+  videoReady.value = false;
+  startSnapshotPoll();
   if (!canPlay.value || !videoRef.value) return;
   mode.value = "hls";
   loading.value = true;
@@ -469,6 +561,8 @@ function retry(): void {
   closePc();
   mjpegUrl.value = "";
   mode.value = "hls";
+  videoReady.value = false;
+  snapshotBust = 0;
   error.value = false;
   retryKey.value += 1;
 }
@@ -548,6 +642,7 @@ watch(
     ) {
       cancelReconnect();
       destroyPlayer();
+      clearSnapshot();
     }
   },
   { flush: "post" },
@@ -575,6 +670,7 @@ watch(
 onDeactivated(() => {
   cancelReconnect();
   collapse();
+  clearSnapshot();
 });
 
 onMounted(() => {
@@ -601,6 +697,7 @@ onBeforeUnmount(() => {
   observer = null;
   collapse();
   destroyPlayer();
+  clearSnapshot();
 });
 </script>
 
@@ -670,8 +767,37 @@ onBeforeUnmount(() => {
   display: block;
   background: var(--mf-scrim-strong);
 }
+.haos-camera__snapshot {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+}
+/* 快照↔实时流交错淡入淡出(对齐用户偏好的丝滑过渡) */
+.haos-camera-fade-enter-active,
+.haos-camera-fade-leave-active {
+  transition: opacity 0.35s ease;
+}
+.haos-camera-fade-enter-from,
+.haos-camera-fade-leave-to {
+  opacity: 0;
+}
+.haos-camera__snapshot-tip {
+  position: absolute;
+  top: 8px;
+  left: 8px;
+  z-index: 2;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 8px;
+  border-radius: var(--fnos-radius-sm, 6px);
+  background: var(--mf-scrim);
+  color: var(--mf-on-media);
+  font-size: 11px;
+}
 .haos-camera__bar {
   position: absolute;
+  z-index: 2;
   left: 0;
   right: 0;
   bottom: 0;
@@ -699,6 +825,7 @@ onBeforeUnmount(() => {
 }
 .haos-camera__overlay {
   position: absolute;
+  z-index: 3;
   inset: 0;
   display: flex;
   flex-direction: column;

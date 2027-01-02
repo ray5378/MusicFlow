@@ -392,6 +392,31 @@ export function registerHaos(app: Hono): void {
     }
   });
 
+  // ---- 摄像头单帧快照代理(冷流占位 / 起流失败兜底,对齐 HA hui-image 10s 定时快照) ----
+  app.get("/v1/haos/camera/:entity_id/snapshot", async (c) => {
+    const r = sessionFor(c);
+    if ("error" in r) return r.error;
+    const session = r.session;
+    const entityId = c.req.param("entity_id") ?? "";
+    if (!/^camera\.[a-z0-9_]+$/.test(entityId)) {
+      return c.json(apiError(BusinessErrorCode.INVALID_PARAM, "仅支持 camera 域的实体"), 400);
+    }
+    const proxy = session.cameraProxy;
+    acquireHaosSession(session);
+    try {
+      const result = await proxy.proxySnapshot(entityId);
+      return c.body(result.body as any, result.status as any, result.headers);
+    } catch (e: any) {
+      if (e instanceof HaosCameraNoStreamError) {
+        return c.json(apiError(BusinessErrorCode.HAOS_CAMERA_NO_STREAM, e.message), 422);
+      }
+      log.warn(`摄像头快照代理失败 user=${session.userId} ${entityId}: ${e?.message || e}`);
+      return c.json(apiError(BusinessErrorCode.HAOS_CAMERA_NO_STREAM, "摄像头快照获取失败"), 422);
+    } finally {
+      releaseHaosSession(session);
+    }
+  });
+
   // ---- 手动重连(仅当前用户) ----
   app.post("/v1/haos/reconnect", (c) => {
     const userId = userIdOf(c);

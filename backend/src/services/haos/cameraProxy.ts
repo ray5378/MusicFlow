@@ -1,11 +1,13 @@
-// ==================== HAOS 摄像头 HLS/MJPEG 代理 ====================
-// 支持两类实时流(不做录像/PTZ):
+// ==================== HAOS 摄像头 HLS/MJPEG/快照 代理 ====================
+// 支持两类实时流 + 单帧快照(不做录像/PTZ):
 //   1. HLS:通过 HA WebSocket `camera.stream (format=hls, return_response=true)` 取流地址;
 //      只允许代理 HA 同源、路径以 `/api/hls/` 开头的资源(防 SSRF / 越权代理);
 //      前端统一请求 `<代理前缀>/hls/master.m3u8`(映射到真实流地址),m3u8 内的
 //      相对/绝对 URI(含 `URI="..."` 属性)重写为 `<代理前缀>/hls/<path under /api/hls/>`;
 //   2. MJPEG:`/api/camera_proxy_stream/<entity>` 原样透传(浏览器编解码兜底,
 //      对齐 HA 前端 computeMJPEGStreamUrl);
+//   3. 单帧快照:`/api/camera_proxy/<entity>` 代理(对齐 HA 前端 hui-image.ts
+//      的 UPDATE_INTERVAL = 10000 定时快照),用于 HLS 冷流未就绪/起流失败时的占位画面。
 //   分片流式转发,带 `Cache-Control: no-store`;HLS 上游 404/410 清缓存重取一次;
 //   同一实体 60 秒无访问清掉流地址缓存;不持久化任何录像。
 import http from "node:http";
@@ -20,7 +22,10 @@ const log = createLogger("HAOS");
 
 export const CAMERA_STREAM_CACHE_TTL_MS = 30_000;
 export const CAMERA_IDLE_TIMEOUT_MS = 60_000;
+/** 快照短缓存(防多端同时打开重复触发 HA 抓帧;对齐 HA 前端 10s 轮询节奏) */
+export const CAMERA_SNAPSHOT_CACHE_TTL_MS = 3_000;
 const MAX_M3U8_BYTES = 1024 * 1024;
+const MAX_SNAPSHOT_BYTES = 2 * 1024 * 1024;
 
 export class HaosCameraNoStreamError extends Error {
   constructor(message: string) {
@@ -143,7 +148,7 @@ function defaultRequest(url: URL, headers: Record<string, string>, allowSelfSign
   });
 }
 
-function collectStream(stream: Readable, limit: number): Promise<Buffer> {
+function collectStream(stream: Readable, limit: number, label = "m3u8"): Promise<Buffer> {
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = [];
     let size = 0;
@@ -151,7 +156,7 @@ function collectStream(stream: Readable, limit: number): Promise<Buffer> {
       size += c.length;
       if (size > limit) {
         stream.destroy();
-        reject(new HaosCameraNoStreamError("m3u8 文件过大"));
+        reject(new HaosCameraNoStreamError(`${label} 文件过大`));
         return;
       }
       chunks.push(c);
@@ -161,8 +166,16 @@ function collectStream(stream: Readable, limit: number): Promise<Buffer> {
   });
 }
 
+interface SnapshotEntry {
+  body: Buffer;
+  contentType: string;
+  fetchedAt: number;
+}
+
 export class HaosCameraProxy {
   private streams = new Map<string, StreamInfo>();
+  private snapshots = new Map<string, SnapshotEntry>();
+  private snapshotInflight = new Map<string, Promise<CameraProxyResult>>();
   private cleanupTimer: ReturnType<typeof setInterval> | null = null;
   private cacheTtlMs: number;
   private idleMs: number;
@@ -179,6 +192,8 @@ export class HaosCameraProxy {
   dispose(): void {
     if (this.cleanupTimer) { clearInterval(this.cleanupTimer); this.cleanupTimer = null; }
     this.streams.clear();
+    this.snapshots.clear();
+    this.snapshotInflight.clear();
   }
 
   /** 清掉某实体的流地址缓存(外部强制刷新/测试用)。 */
@@ -190,6 +205,9 @@ export class HaosCameraProxy {
     const now = Date.now();
     for (const [entityId, info] of this.streams) {
       if (now - info.lastAccess > this.idleMs) this.streams.delete(entityId);
+    }
+    for (const [entityId, snap] of this.snapshots) {
+      if (now - snap.fetchedAt > this.idleMs) this.snapshots.delete(entityId);
     }
   }
 
@@ -337,6 +355,59 @@ export class HaosCameraProxy {
       },
       body: upstream.stream,
     };
+  }
+
+  /**
+   * 代理 HA 单帧快照(`/api/camera_proxy/<entity>`):对齐 HA 前端
+   * `hui-image.ts` 的 `UPDATE_INTERVAL = 10000` 定时快照路径。
+   * 用于 HLS 冷流未就绪或起流失败时的占位画面(实测 0.4–2.4s,远快于
+   * HA FFmpeg 冷启 HLS 的 ~7.5s);同一实体短缓存 + 单飞去重,避免多端重复抓帧。
+   */
+  async proxySnapshot(entityId: string): Promise<CameraProxyResult> {
+    const cfg = this.opts.getConfig();
+    if (!cfg.url) throw new HaosCameraNoStreamError("HA 未配置");
+    let origin: string;
+    try { origin = new URL(cfg.url).origin; } catch { throw new HaosCameraNoStreamError("HA 地址非法"); }
+    const cached = this.snapshots.get(entityId);
+    if (cached && Date.now() - cached.fetchedAt < CAMERA_SNAPSHOT_CACHE_TTL_MS) {
+      return {
+        status: 200,
+        headers: { "content-type": cached.contentType, "cache-control": "no-store" },
+        body: cached.body,
+      };
+    }
+    const inflight = this.snapshotInflight.get(entityId);
+    if (inflight) return inflight;
+    const target = new URL(`/api/camera_proxy/${encodeURIComponent(entityId)}`, origin);
+    const task = (async (): Promise<CameraProxyResult> => {
+      let upstream: UpstreamResponse;
+      try {
+        upstream = await this.requestImpl(
+          target,
+          { Authorization: `Bearer ${cfg.token}`, Accept: "image/jpeg,image/*", "User-Agent": "MusicFlow-HAOS" },
+          cfg.allowSelfSigned,
+        );
+      } catch (e: any) {
+        throw new HaosCameraNoStreamError(`取摄像头快照失败: ${e?.message || e}`);
+      }
+      const body = await collectStream(upstream.stream, MAX_SNAPSHOT_BYTES, "快照");
+      if (upstream.status < 200 || upstream.status >= 300) {
+        throw new HaosCameraNoStreamError(`摄像头快照失败(HA 返回 HTTP ${upstream.status})`);
+      }
+      const contentType = String(upstream.headers["content-type"] || "image/jpeg");
+      this.snapshots.set(entityId, { body, contentType, fetchedAt: Date.now() });
+      return {
+        status: upstream.status,
+        headers: { "content-type": contentType, "cache-control": "no-store" },
+        body,
+      };
+    })();
+    this.snapshotInflight.set(entityId, task);
+    try {
+      return await task;
+    } finally {
+      this.snapshotInflight.delete(entityId);
+    }
   }
 }
 

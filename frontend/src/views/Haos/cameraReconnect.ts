@@ -29,3 +29,9 @@ export function canUseWebRtcPlayer(): boolean {
  * 12s 仍无帧即视为该路不可升级（如 HEVC 在 WebRTC 无解），静默留在 HLS。
  */
 export const CAMERA_WEBRTC_FIRST_FRAME_TIMEOUT_MS = 12_000;
+
+/**
+ * 快照轮询间隔:对齐 HA 前端 `hui-image.ts` 的 `UPDATE_INTERVAL = 10000`。
+ * HLS 冷流未就绪或起流失败时每 10s 拉一次单帧快照顶上,首帧到达即停。
+ */
+export const CAMERA_SNAPSHOT_INTERVAL_MS = 10_000;

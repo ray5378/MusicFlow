@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  CAMERA_SNAPSHOT_INTERVAL_MS,
   CAMERA_WEBRTC_FIRST_FRAME_TIMEOUT_MS,
   cameraReconnectDelayMs,
   canUseWebRtcPlayer,
@@ -54,5 +55,9 @@ describe("WebRTC 升级能力判定(对齐 HA camera/capabilities)", () => {
 
   it("首帧超时与 PoC 实测口径一致(12s 远大于实测 856ms)", () => {
     expect(CAMERA_WEBRTC_FIRST_FRAME_TIMEOUT_MS).toBe(12000);
+  });
+
+  it("快照轮询间隔对齐 HA 前端 hui-image.ts UPDATE_INTERVAL = 10000", () => {
+    expect(CAMERA_SNAPSHOT_INTERVAL_MS).toBe(10000);
   });
 });
