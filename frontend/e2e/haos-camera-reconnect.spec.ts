@@ -118,7 +118,9 @@ test("摄像头取流失败按退避自动重连，恢复后停止重试", async
   await prepare(page);
   const hits = await trackMasterRequests(page, async (n) => (n <= 2 ? "fail500" : "ok"));
   await page.goto("/haos");
-  await expect(page.getByText("连接失败，正在自动重连…")).toBeVisible({ timeout: 10000 });
+  // 失败态由画面左上角状态角标表达：仍显示「连接中」并出现「重试」按钮（旧「连接失败，正在自动重连…」提示已并入角标）。
+  await expect(page.locator(".haos-camera__live")).toContainText("连接中", { timeout: 10000 });
+  await expect(page.locator(".haos-camera__live-retry")).toBeVisible({ timeout: 10000 });
   await expect.poll(() => hits.length, { timeout: 22000 }).toBeGreaterThanOrEqual(3);
   const gap = hits[1] - hits[0];
   expect(gap, "首轮退避 3s ±20%").toBeGreaterThanOrEqual(2200);
