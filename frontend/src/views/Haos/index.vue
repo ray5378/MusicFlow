@@ -1,40 +1,12 @@
 <template>
   <div class="haos-page">
-    <!-- ===== 页头:大标题 + 连接状态 + 编辑/完成(不改浏览器标签标题) ===== -->
+    <!-- ===== 页头:大标题(不改浏览器标签标题);连接状态/重试/连接设置/编辑统一收进下方「更多」菜单 ===== -->
     <div class="page-header haos-header">
       <div class="page-title">
         <h2>
           <MfIcon name="HomeAssistant" :size="24" class="haos-header__icon" />
           {{ t("haos.title") }}
         </h2>
-      </div>
-      <div class="haos-header__actions">
-        <span class="haos-status" :class="'is-' + statusClass">
-          <span class="haos-status__dot" />
-          <span class="haos-status__text">{{ statusText }}</span>
-        </span>
-        <el-button
-          v-if="store.status.configured && !store.status.connected"
-          size="small"
-          :loading="store.reconnecting"
-          @click="store.reconnect()"
-        >
-          {{ t("haos.connection.retry") }}
-        </el-button>
-        <el-button size="small" @click="connDialogOpen = true">
-          <MfIcon name="Settings" :size="13" />
-          {{ t("haos.connection.settings") }}
-        </el-button>
-        <el-button
-          v-if="canManage"
-          size="small"
-          :type="store.editing ? 'primary' : 'default'"
-          :loading="finishing"
-          @click="toggleEditing"
-        >
-          <MfIcon :name="store.editing ? 'Check' : 'Pencil'" :size="13" />
-          {{ store.editing ? t("haos.header.done") : t("haos.header.edit") }}
-        </el-button>
       </div>
     </div>
 
@@ -93,6 +65,22 @@
           </button>
         </div>
 
+        <!-- 编辑操作(仅编辑态,对齐 Flutter 客户端):直接摆在「更多」按钮外面 -->
+        <div v-if="store.editing" class="haos-edit-actions">
+          <el-button size="small" :disabled="!activeView" @click="addSection">
+            <MfIcon name="Plus" :size="13" />
+            {{ t("haos.wall.addSection") }}
+          </el-button>
+          <el-button size="small" :disabled="!activeView" @click="openViewSettings">
+            <MfIcon name="Settings" :size="13" />
+            {{ t("haos.toolbar.viewSettings") }}
+          </el-button>
+          <el-button size="small" @click="openAddCardDialog()">
+            <MfIcon name="Plus" :size="13" />
+            {{ t("haos.toolbar.addCard") }}
+          </el-button>
+        </div>
+
         <div class="haos-toolbar__right">
           <button
             v-if="store.saveState !== 'idle'"
@@ -108,25 +96,48 @@
             <span>{{ saveLabel }}</span>
           </button>
 
-          <!-- 编辑操作收进「更多」菜单(对齐 Flutter 客户端):与页签同行,不换行 -->
-          <el-dropdown v-if="store.editing" trigger="click" @command="onMoreCommand">
+          <!-- 编辑态「完成」是主操作,留在外面;页头三件套(状态/重试/连接设置/编辑)收进「更多」菜单,编辑操作(添加分区/视图设置/添加卡片)摆在「更多」外面 -->
+          <el-button
+            v-if="store.editing && canManage"
+            size="small"
+            type="primary"
+            :loading="finishing"
+            @click="toggleEditing"
+          >
+            <MfIcon name="Check" :size="13" />
+            {{ t("haos.header.done") }}
+          </el-button>
+
+          <!-- 更多菜单(对齐 Flutter 客户端):与页签同行,不换行;通用项(状态/重试/连接设置/编辑) -->
+          <el-dropdown trigger="click" popper-class="haos-more-popper" @command="onMoreCommand">
             <el-button size="small">
               <MfIcon name="MoreHorizontal" :size="13" />
               {{ t("haos.toolbar.more") }}
             </el-button>
             <template #dropdown>
               <el-dropdown-menu>
-                <el-dropdown-item command="addSection" :disabled="!activeView">
-                  <MfIcon name="Plus" :size="13" />
-                  {{ t("haos.wall.addSection") }}
+                <!-- 连接状态:仅展示不可点(对齐 Flutter PopupMenuButton 的 disabled 状态行) -->
+                <li class="haos-more-status" role="presentation">
+                  <span class="haos-status" :class="'is-' + statusClass">
+                    <span class="haos-status__dot" />
+                    <span class="haos-status__text">{{ store.loaded ? statusText : t("haos.loading") }}</span>
+                  </span>
+                </li>
+                <el-dropdown-item
+                  v-if="store.status.configured && !store.status.connected"
+                  command="reconnect"
+                  :disabled="store.reconnecting"
+                >
+                  <MfIcon name="RefreshCw" :size="13" />
+                  {{ t("haos.connection.retry") }}
                 </el-dropdown-item>
-                <el-dropdown-item command="viewSettings" :disabled="!activeView">
+                <el-dropdown-item command="settings">
                   <MfIcon name="Settings" :size="13" />
-                  {{ t("haos.toolbar.viewSettings") }}
+                  {{ t("haos.connection.settings") }}
                 </el-dropdown-item>
-                <el-dropdown-item command="addCard" divided>
-                  <MfIcon name="Plus" :size="13" />
-                  {{ t("haos.toolbar.addCard") }}
+                <el-dropdown-item v-if="!store.editing && canManage" command="edit" divided>
+                  <MfIcon name="Pencil" :size="13" />
+                  {{ t("haos.header.edit") }}
                 </el-dropdown-item>
               </el-dropdown-menu>
             </template>
@@ -466,11 +477,15 @@ function openViewSettings(): void {
   viewDialogOpen.value = true;
 }
 
-/** 工具栏「更多」菜单(编辑态):添加分区 / 视图设置 / 添加卡片。 */
+/**
+ * 工具栏「更多」菜单(对齐 Flutter 客户端):通用项
+ * - 重试连接 / HA 连接设置 / 编辑(非编辑态;编辑态由外面的「完成」按钮承担)
+ * 编辑态的编辑操作(添加分区/视图设置/添加卡片)直接摆在工具栏「更多」按钮外面。
+ */
 function onMoreCommand(cmd: string): void {
-  if (cmd === "addSection") addSection();
-  else if (cmd === "viewSettings") openViewSettings();
-  else if (cmd === "addCard") openAddCardDialog();
+  if (cmd === "reconnect") void store.reconnect();
+  else if (cmd === "settings") connDialogOpen.value = true;
+  else if (cmd === "edit") void toggleEditing();
 }
 
 function saveViewName(): void {
@@ -783,12 +798,6 @@ onBeforeUnmount(() => {
 .haos-header__icon {
   color: currentColor;
 }
-.haos-header__actions {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  flex-wrap: wrap;
-}
 .haos-status {
   display: inline-flex;
   align-items: center;
@@ -828,6 +837,22 @@ onBeforeUnmount(() => {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+/* 「更多」菜单(popper teleport 到 body,用 :global 限定菜单宽度,窄屏不溢出) */
+:global(.haos-more-popper .el-dropdown-menu) {
+  min-width: 200px;
+  max-width: min(320px, calc(100vw - 24px));
+}
+/* 「更多」菜单顶部的连接状态行:仅展示,不可点击 */
+.haos-more-status {
+  list-style: none;
+  padding: 6px 12px 8px;
+}
+.haos-more-status .haos-status {
+  background: transparent;
+  border-color: transparent;
+  padding: 0;
+  font-size: 13px;
 }
 .haos-banner {
   display: flex;
@@ -930,7 +955,16 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   gap: 8px;
-  /* 轻操作组(保存状态 + 更多)保持单行,窄屏下不换行 */
+  /* 轻操作组(保存状态 + 完成 + 更多)保持单行,窄屏下不换行 */
+  flex: 0 0 auto;
+  flex-wrap: nowrap;
+  white-space: nowrap;
+}
+/* 编辑态编辑操作组(添加分区/视图设置/添加卡片):摆在「更多」按钮外面,宽屏与页签同行 */
+.haos-edit-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
   flex: 0 0 auto;
   flex-wrap: nowrap;
   white-space: nowrap;
@@ -1018,9 +1052,22 @@ onBeforeUnmount(() => {
   .haos-header .page-title h2 {
     font-size: 24px;
   }
-  /* 工具栏保持单行(对齐 Flutter 客户端):页签横向滚动,右侧更多按钮内联 */
+  /* 工具栏保持单行(对齐 Flutter 窄屏布局):页签横向滚动,轻操作组(保存/完成/更多)内联第一行;
+     编辑操作组(添加分区/视图设置/添加卡片)换到第二行 */
+  .haos-toolbar {
+    flex-wrap: wrap;
+  }
   .haos-tabs {
     flex: 1 1 auto;
+    order: 1;
+  }
+  .haos-toolbar__right {
+    order: 2;
+  }
+  .haos-edit-actions {
+    order: 3;
+    flex: 1 1 100%;
+    flex-wrap: wrap;
   }
 }
 </style>
